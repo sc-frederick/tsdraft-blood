@@ -6,6 +6,7 @@ import { fileOutsideText } from "../src/dimensions.ts";
 import { isBoolean, isNumber, isObjectOrArray, isString } from "../src/guards.ts";
 import { lintWithin } from "../src/lint.ts";
 import { textFontOf } from "../src/text-font.ts";
+import { isReadHandleList } from "./read-guard-lists.mjs";
 
 const { getOwnPropertyDescriptor, getPrototypeOf, ownKeys } = Reflect;
 
@@ -46,6 +47,7 @@ const standard = new Set([
 // lintWithin and the extents walk charge repeated reads by object
 // identity. JSON would give each use its own list and erase that work.
 const shaft = Symbol("shaft");
+const readItem = Symbol("read item with an optional handle");
 
 const chargeAt = new Map([
   // FREE in lint and SHARED in extents.
@@ -95,7 +97,7 @@ function held(value, key) {
 function written(
   source,
   depth,
-  authored,
+  mode,
   {
     omitUndefined = false,
     dictionaries = false,
@@ -109,6 +111,9 @@ function written(
   let omitted = 0;
   let seen;
   let sharedSpline = false;
+  // A top-level list spends one level on the root record and one on
+  // the list itself. For example, layouts holds records, only.layouts names.
+  const topListDepth = depth - 2;
 
   function remember(value) {
     if (seen.has(value)) throw declined;
@@ -188,7 +193,8 @@ function written(
     if (getPrototypeOf(value) !== arrays) throw declined;
     const { length } = value;
 
-    let member;
+    let member =
+      mode === "checkRead" && isReadHandleList(key, depth === topListDepth) ? readItem : undefined;
 
     if (seen && key !== undefined && length >= (chargeAt.get(key) ?? Infinity)) {
       // Short spline lists count in the extents walk even though the
@@ -230,7 +236,7 @@ function written(
     if (isProxy && getOwnPropertySymbols(value).length) throw declined;
     const keys = isProxy ? getOwnPropertyNames(value) : ownKeys(value);
 
-    if (authored && value === source && keys.includes("entities")) seen = new WeakSet();
+    if (mode === "drawing" && value === source && keys.includes("entities")) seen = new WeakSet();
 
     if (seen && (field === "title" || field === "attributes")) remember(value);
 
@@ -242,7 +248,7 @@ function written(
 
       if (picture && key === "kind" && item === "insert") picture.inserts++;
 
-      if (item === undefined && omitUndefined) {
+      if (item === undefined && (omitUndefined || (field === readItem && key === "handle"))) {
         // They add no text, so they count on their own towards the bound of the walk.
         if (++omitted > limit) throw declined;
         continue;
@@ -264,7 +270,10 @@ function written(
       plain(value === 0 && 1 / value < 0 ? "-0" : String(value));
     } else if (isString(value)) string(value);
     else if (isBoolean(value)) plain(String(value));
-    else if (value === null) plain("null");
+    // A present undefined record and null fail the same guard rule. A
+    // hole or accessor already failed held(), and nullable lists do not
+    // carry this marker.
+    else if (value === null || (value === undefined && key === readItem)) plain("null");
     else if (!isObjectOrArray(value) || depth === 0 || isProxy?.(value)) throw declined;
     else if (isArray(value)) list(value, depth - 1, key);
     else record(value, depth - 1, key);
@@ -304,10 +313,10 @@ function attachedXrefs(xrefs) {
   );
 }
 
-function snapshot(source, depth, hidden, options, authored = false) {
+function snapshot(source, depth, hidden, options, mode) {
   try {
     if (!ownKeys(objects).every((key) => standard.has(key))) return undefined;
-    const json = written(source, depth, authored, options);
+    const json = written(source, depth, mode, options);
 
     return hidden(source) ? undefined : json;
   } catch {
@@ -325,7 +334,7 @@ function snapshot(source, depth, hidden, options, authored = false) {
  * `limit` is the most bytes of JSON.
  */
 export function drawingBytes(drawing, options = {}) {
-  return snapshot(drawing, deepest, attached, options, true);
+  return snapshot(drawing, deepest, attached, options, "drawing");
 }
 
 /**
@@ -364,4 +373,19 @@ export function readBytes(read, omitUndefined = false, stats, initial) {
     stats,
     omitUndefined,
   });
+}
+
+// The guard checks only the data fields. It must also accept malformed
+// style lists as input, without trying to look up attached metrics.
+export function readGuardBytes(read) {
+  return snapshot(
+    read,
+    deepestXrefs,
+    () => false,
+    {
+      limit: 64 * 1024 * 1024,
+      dictionaries: true,
+    },
+    "checkRead",
+  );
 }

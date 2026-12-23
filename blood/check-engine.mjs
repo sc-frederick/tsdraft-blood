@@ -78,6 +78,7 @@ import { checkLintFields } from "./check-lint-fields.mjs";
 import { checkLintScaled } from "./check-lint-scaled.mjs";
 import { checkLintInput } from "./check-lint-input.mjs";
 import { checkLintLive } from "./check-lint-live.mjs";
+import { checkReadGuard } from "./check-read-guard-api.mjs";
 import { checkLiveRender } from "./check-live-render.mjs";
 import { checkLintContext } from "./check-lint-context.mjs";
 import { checkLint } from "./check-lint.mjs";
@@ -150,6 +151,7 @@ async function checkedEngine(call) {
   await checkReachAPI(call);
   checkLintInput(call);
   checkLintLive(call);
+  await checkReadGuard(call);
   checkLiveRender(call);
   checkLintFields(call);
   checkLintScaled(call);

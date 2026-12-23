@@ -2,7 +2,13 @@
 // the standalone commands. Preserve the host's treatment of accessors,
 // custom fonts, shared source locations and inputs outside the byte limits.
 import { isString } from "../src/guards.ts";
-import { drawingBytes, inspectionBytes, readBytes, plainBytes } from "./dwg-snapshot.mjs";
+import {
+  drawingBytes,
+  inspectionBytes,
+  readBytes,
+  readGuardBytes,
+  plainBytes,
+} from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { readSource } from "./imported.mjs";
 import { inspectionDrawing, toleranceOptions } from "./inspect-live.mjs";
@@ -23,8 +29,12 @@ export function reviewAPI(call, reference) {
     if (!data) return;
     const reports = JSON.parse(decoder.decode(data));
 
-    // A path in a diagnostic can be truncated in the middle of a surrogate pair.
+    // A path can end halfway through a surrogate pair. The read snapshot
+    // writes those pairs as four-byte UTF-8, so without one a replacement
+    // character in the report came from the input itself.
     if (!reports.some((p) => p.includes("\ufffd"))) return reports;
+
+    if (name === "tsdraft_check_read" && !bytes.some((byte) => byte >= 0xf0)) return reports;
   }
 
   function fieldsFor(settings, format) {
@@ -84,7 +94,7 @@ export function reviewAPI(call, reference) {
       return inspect(drawing, options, "intent", intent) ?? reference.checkIntent(drawing, options);
     },
     checkDrawingRead(read) {
-      return check("tsdraft_check_read", readBytes(read)) ?? reference.checkDrawingRead(read);
+      return check("tsdraft_check_read", readGuardBytes(read)) ?? reference.checkDrawingRead(read);
     },
     checkEdit(edit) {
       return (
