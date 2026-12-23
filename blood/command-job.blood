@@ -1,0 +1,168 @@
+// Keep originals read-only. A private copy joins the project only after its
+// four byte/geometry checks pass. The fifth check uses every copy at once.
+namespace tsdraft
+
+priv struct JobEdit {
+    entry: str
+    source: str
+    relative: str
+    text: str
+    answers: str
+    checks: str
+    diagnostics: str
+    sha256: str
+    plan: str
+    hosts: Vec<u64> = []
+    warnings: Vec<str> = []
+    log: str = ""
+}
+
+priv struct JobHost {
+    path: str
+    shows: Vec<str> = []
+    crops: Set<str> = Set.new()
+    report: str = ""
+    frames: Vec<str> = []
+    warnings: Vec<str> = []
+}
+
+priv struct JobBundle {
+    watched: DevFiles = DevFiles {}
+    copies: Vec<JobCopy> = []
+    changed: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    edits: Vec<JobEdit> = []
+    hosts: Vec<JobHost> = []
+    names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    input_left: u64 = 536870912
+    output_left: u64 = 536870912
+    report_left: u64 = DRAWING_JSON_LIMIT
+    work: u64 = 100000
+}
+
+priv fn job_host(mut job: JobBundle,path: str) -> u64 fails { DrawingError } {
+    if job.names.get_cloned(path) is .Some(i) { return i }
+    if job.hosts.len()>=4096 { fail drawing_error("Too many sheet files") }
+    let index = job.hosts.len()
+    job.names.insert(path.clone(),index)
+    job.hosts.push(JobHost { path:path.clone() })
+    index
+}
+
+priv fn job_crop_key(item: std.json.DocNode) -> str {
+    "${cad_str(item,"file")}\x00${dx_key(cad_str(item,"handle"))}"
+}
+
+priv fn job_sheets(mut job: JobBundle, mut item: JobEdit, edit: std.json.DocNode, parent: str, root: str) fails { DrawingError } {
+    let own = job_host(mut job,item.source)?
+    item.hosts.push(own)
+    let seen: Set<u64> = Set.new()
+    if edit.get("sheets") is .Some(sheets) {
+        let it = sheets.elems()
+        while it.next(sheets) is .Some(label) {
+            let path = shows_path(parent,proof_text(label)?)
+            job_cad(root,path)?
+            let index = job_host(mut job,path)?
+            if seen.contains(index) { continue }
+            let _ = seen.insert(index)
+            if index != own { item.hosts.push(index) }
+            job.hosts[index].shows.push(item.source.clone())
+        }
+    }
+    let answers = read_document(item.answers)?
+    let requests = answers.root()
+    if (requests.len()+1)*item.hosts.len()>job.work { fail drawing_error("Too many sheet or workbook requests") }
+    job.work -= (requests.len()+1)*item.hosts.len()
+    let it = requests.elems()
+    while it.next(requests) is .Some(answer) {
+        if cad_str(answer,"note").is_empty() { continue }
+        let key = job_crop_key(answer)
+        for index in item.hosts { let _ = job.hosts[index].crops.insert(key.clone()) }
+    }
+}
+
+priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let _ = job_timeout(req)?
+    let source = input.source.clone()
+    let path = input.entry
+    let parent = std.path.parent(path) ?? fail drawing_error("Missing edit folder")
+    let log = ""
+    let text = if source.is_empty() {
+        let run = RenderRequest { file:path.clone(), program:"edit-module",kind:"read",job:true,
+            project:req.root.clone(),project_xrefs:true,timeout_ms:req.timeout.to_f64() }
+        let files = RenderQueue {}
+        dev_files_record(mut files.sources,path,dev_version(path))?
+        let _ = edit_module(req.started,path,run,mut files)?
+        dev_files_include(mut job.watched,move files.sources)?
+        source = move files.defaults.source
+        log = move files.defaults.log
+        move files.defaults.edit
+    } else {
+        let bytes = job_load(path,16777216,mut job.watched)?
+        std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected a UTF-8 edit plan: $path")
+    }
+    let edit = edit_document(text)?
+    job_cad(req.root,source)?
+    if module_source(path,edit.root())? != source { fail drawing_error("The edit names a different source than $source") }
+    if job.changed.contains(source) { fail drawing_error("Two edits name the same source: $source") }
+    let original = job_load(source,DRAWING_JSON_LIMIT,mut job.watched)?
+    if text.len()+original.len()>job.input_left { fail drawing_error("Write job inputs exceed 512 MiB") }
+    job.input_left -= text.len()+original.len()
+    let dwg = source.ascii_lower_str().ends_with(".dwg")
+    let result = job_edit(original,edit,dwg)?
+    if result.written.len()>job.output_left { fail drawing_error("Write job copies exceed 512 MiB") }
+    job.output_left -= result.written.len()
+    let answers = job_workbooks(edit.root(),parent)?
+    let size = answers.len()+result.diagnostics.len()+result.checks.len()+log.len()
+    if size > job.report_left { fail drawing_error("Write reports exceed 64 MiB") }
+    job.report_left -= size
+    let relative = std.path.relative(req.root,source)
+    let item = JobEdit { entry:path.clone(),source:source.clone(),relative,text:text.clone(),answers,
+        diagnostics:move result.diagnostics,checks:move result.checks,sha256:move result.sha256,
+        plan:move result.plan,warnings:write_locks(source),log }
+    job_sheets(mut job,mut item,edit.root(),parent,req.root)?
+    job.changed.insert(source.clone(),job.edits.len())
+    job.edits.push(move item)
+    job.copies.push(JobCopy { source,data:move result.written })
+}
+
+priv fn job_report(req: JobRequest, item: JobEdit, hosts: [JobHost], mut left: u64) -> str fails { DrawingError } {
+    let reports: Vec<str> = []
+    let frames: Vec<str> = []
+    let warnings: Vec<str> = []
+    let room = DRAWING_JSON_LIMIT
+    for warning in item.warnings { proof_append(mut warnings,warning.clone(),mut room)? }
+    for index in item.hosts {
+        let host = hosts[index]
+        proof_append(mut reports,host.report.clone(),mut room)?
+        for frame in host.frames { proof_append(mut frames,frame.clone(),mut room)? }
+        for note in host.warnings { proof_append(mut warnings,note.clone(),mut room)? }
+    }
+    let check = cli_proof_check(item.source,read_document(dx_array(reports))?)?
+    let proof = read_document(check)?
+    if !cad_bool(proof.root(),"passed") {
+        let why = cad_field(proof.root(),"problems").at(0) ?? fail drawing_error("The written file failed the check sheets")
+        fail drawing_error("The written file failed the check sheets: ${proof_text(why)?}")
+    }
+    let answers = read_document(item.answers)?
+    let review = cli_proof_reviews(answers,read_document(dx_array(frames))?)?
+    let result = read_document(review)?
+    let notes = cad_field(result.root(),"warnings")
+    let it = notes.elems()
+    while it.next(notes) is .Some(note) { proof_append(mut warnings,standard_raw(note),mut room)? }
+    let row = DxJson {}
+    row.text("edit",item.entry)
+    row.text("source",item.source)
+    row.text("copy",std.path.join(req.out,item.relative))
+    row.text("sha256",item.sha256)
+    row.text("plan",item.plan)
+    row.flag("written",true)
+    row.optional("log",item.log)
+    row.array("warnings",warnings)
+    if item.diagnostics != "[]" { row.put("diagnostics",item.diagnostics) }
+    if cad_count(result.root(),"workbooks")>0 { row.put("workbooks",rp_raw(result.root(),"workbooks")) }
+    row.put("checks","${item.checks[0..item.checks.len()-1]},$check]")
+    if row.fields.len()+3>left { fail drawing_error("Combined write reports exceed 64 MiB") }
+    left -= row.fields.len()+3
+    row.json()
+}

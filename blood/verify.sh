@@ -44,6 +44,8 @@ if [ -x dist/resvg ]; then
     blood build tsdraft.project_fonts_check.main --dev -o dist/project-fonts-check
     node check-cli-project-fonts.mjs
     node check-render-png.mjs dist/tsdraft-blood
+    node check-write-job.mjs dist/tsdraft-blood
+    node check-write-job-parity.mjs dist/tsdraft-blood
 fi
 node check-cli-render-xrefs.mjs dist/tsdraft-blood
 blood build tsdraft.project_media_check.main --dev -o dist/project-media-check

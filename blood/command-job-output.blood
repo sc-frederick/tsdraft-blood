@@ -1,0 +1,119 @@
+namespace tsdraft
+
+priv struct JobOutput {
+    folder: str
+    fonts: CliProjectFonts
+    files: Vec<JobArtifact> = []
+    taken: Vec<str> = []
+    pictures: DxJson = DxJson {}
+    remaining: u64
+}
+
+priv fn job_artifact(mut out: JobOutput, path: str, move data: std.bytes.Bytes) fails { DrawingError } {
+    if data.len()>out.remaining || out.files.len()>=4096 { fail drawing_error("Write job exceeds 4096 files or 512 MiB") }
+    out.remaining -= data.len()
+    out.files.push(JobArtifact { path:path.clone(),data:move data })
+}
+
+priv fn job_picture(req: JobRequest, mut out: JobOutput, file: str, path: str, move data: std.bytes.Bytes) -> str fails { DrawingError } {
+    let record = DxJson {}
+    record.text("sheet",std.path.relative(req.out,file))
+    record.text("sha256",cw_hash(data))
+    out.pictures.put(path,record.json())
+    job_artifact(mut out,path,move data)?
+    std.path.join(req.out,path)
+}
+
+priv fn job_stem(mut out: JobOutput, name: str, layout: str) -> str fails { DrawingError } {
+    if out.taken.len()>=4096 { fail drawing_error("Too many sheet pictures") }
+    let path = plan_stem(name,layout,"${name.ascii_lower_str()}.layout-",out.taken)
+    if path.len()>4091 { fail drawing_error("Sheet name is too long") }
+    out.taken.push(path.ascii_lower_str())
+    move path
+}
+
+priv fn job_plot(req: JobRequest, mut out: JobOutput, file: str, sheet: LayoutPicture, stem: str) -> str
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock } fails { DrawingError } {
+    let image = cli_raster(out.folder,sheet.svg,1600.0,false,job_timeout(req)?,out.fonts)?
+    let plot = Plotter.new(true)
+    cli_project_plot(mut plot,out.fonts)?
+    plot.sheet(sheet.svg)?
+    let page = std.bytes.Bytes.from_vec(plot.finish()?)
+    let row = DxJson {}
+    row.text("file",file)
+    row.text("layout",sheet.name)
+    row.text("png",job_picture(req,mut out,file,"$stem.png",move image.png)?)
+    row.text("pdf",job_picture(req,mut out,file,"$stem.pdf",move page)?)
+    row.json()
+}
+
+priv fn job_frame(req: JobRequest, mut out: JobOutput, host: JobHost, name: str, sheet: LayoutPicture, frame: std.json.DocNode) -> str
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock } fails { DrawingError } {
+    if !host.crops.contains(job_crop_key(frame)) { return standard_raw(frame) }
+    let stem = job_stem(mut out,"$name.workbook-${cad_str(frame,"handle")}",sheet.name)?
+    let svg = cli_proof_crop(sheet.svg,frame)?
+    let image = cli_raster(out.folder,svg,960.0,false,job_timeout(req)?,out.fonts)?
+    let png = job_picture(req,mut out,host.path,"$stem.png",move image.png)?
+    inspect_replace(frame,"png",std.json.encode(png))
+}
+
+priv fn job_pages(req: JobRequest, mut out: JobOutput, mut host: JobHost, proof: JobProof, mut room: u64)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock } fails { DrawingError } {
+    let checked = read_document(proof.report)?
+    let report = checked.root()
+    let problems = cad_field(report,"problems")
+    if problems.len()>0 {
+        let problem = problems.at(0) ?? fail drawing_error("Missing sheet problem")
+        fail drawing_error("The written file failed the check sheets: ${cad_str(problem,"text")}")
+    }
+    let notes = cad_field(report,"warnings")
+    let warnings = notes.elems()
+    while warnings.next(notes) is .Some(note) { proof_append(mut host.warnings,standard_raw(note),mut room)? }
+    let changed: Set<u64> = Set.new()
+    let list = cad_field(report,"changed")
+    let it = list.elems()
+    while it.next(list) is .Some(index) { let _ = changed.insert(index.as_u64() ?? fail drawing_error("Invalid sheet index")) }
+    let relative = std.path.relative(req.root,host.path)
+    let name = relative[0..relative.len()-4].clone()
+    let saved: Vec<str> = []
+    let frames = cad_field(report,"frames")
+    let next = frames.elems()
+    let current = next.next(frames)
+    for i in 0..proof.pictures.layouts.len() {
+        let sheet = proof.pictures.layouts[i]
+        let first = changed.contains(i)
+        if !first && !(current is .Some(f) && cad_str(f,"layout")==sheet.name) { continue }
+        let stem = job_stem(mut out,name,sheet.name)?
+        if first { proof_append(mut saved,job_plot(req,mut out,host.path,sheet,stem)?,mut room)? }
+        while current is .Some(frame) {
+            if cad_str(frame,"layout") != sheet.name { break }
+            let row = job_frame(req,mut out,host,name,sheet,frame)?
+            proof_append(mut host.frames,move row,mut room)?
+            current = next.next(frames)
+        }
+    }
+    if current.is_some() { fail drawing_error("Missing sheet for workbook frame") }
+    host.report = "{\"problems\":[],\"sheets\":${dx_array(saved)}}"
+}
+
+// Describe the very bytes checked above in the npm writer's record format.
+// The record goes into the private stage with the copies and plots.
+priv fn job_record(req: JobRequest, mut out: JobOutput, edits: [JobEdit], move copies: Vec<JobCopy>) fails { DrawingError } {
+    let saved = DxJson {}
+    let i = 0u64
+    for copy in move copies {
+        let item = edits[i]
+        let record = DxJson {}
+        record.text("sha256",item.sha256)
+        record.text("source",std.path.relative(req.out,copy.source))
+        saved.put(item.relative,record.json())
+        job_artifact(mut out,item.relative,move copy.data)?
+        i += 1
+    }
+    let record = DxJson {}
+    record.put("copies",saved.json())
+    if !out.pictures.fields.is_empty() { record.put("pictures",out.pictures.json()) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(record.json())
+    job_artifact(mut out,".tsdraft-write.json",move bytes)?
+}

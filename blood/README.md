@@ -154,6 +154,38 @@ untouched records. It refuses additions on omitted layouts, existing
 destinations, and edits that require external sheet or workbook checks.
 For a saved JSON plan, only the command line selects the source file.
 
+### Write a project and check its changed sheets
+
+Use `write-job` for edits that share drawings, sheets, or workbook reviews.
+Each `--edit` takes a source and a saved plan. Each `--module` runs one
+trusted edit program as described below. Both forms can appear together.
+
+```sh
+"$cli" write-job --project-dir plans --out revisions/r1 \
+  --module plans/floor.edit.ts \
+  --edit plans/sheets/A101.dxf plans/host.json
+```
+
+Use a **new output directory** under an existing folder. Plan paths resolve
+relative to the plan. For `--edit` the resolved source must also match the
+explicit source argument. Keep CAD sources and sheet references inside the
+project, without symlinks. The command never changes an original drawing.
+Install resvg beside the command for sheet and workbook PNGs.
+
+The command checks each copy, substitutes all the copies together when
+redrawing references, and verifies which sheets show the edited files. It
+writes a PNG and compressed PDF per changed layout and a labelled crop for
+each stale workbook view, even on an otherwise unchanged sheet. Copies
+retain their project paths. `.tsdraft-write.json` records output hashes in
+the npm writer's format. The JSON response lists the five checks per edit.
+
+The default timeout is 120 seconds for the job. Use `--timeout MS` to set
+a limit from 1 to 600000 ms. A failed check, changed input, or conflicting
+destination leaves the new set unpublished. Publication uses an exclusive
+directory rename on Linux or macOS. The limits are 256 edits, 4096 output
+files and 512 MiB of output. Use the npm writer for in-place updates or
+external-reference repaths.
+
 ### Render inputs and outputs
 
 The standalone renderer takes explicit reference and asset maps. Pass a JSON
