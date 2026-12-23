@@ -414,6 +414,64 @@ export async function polylines(compare, refuse, plan) {
   const last = result.model.entities.filter((e) => e.heavy).at(-1);
   assert.notEqual(last.handle, main);
   compare("erase copied sequence", copied, result, (e) => e.erase(last.handle), "other");
+
+  // A level 3D polyline has world-space vertices even if the header faces down.
+  const level = [
+    record(
+      "POLYLINE",
+      main,
+      owner,
+      [100, "AcDb3dPolyline"],
+      [66, 1],
+      [10, 0],
+      [20, 0],
+      [30, 0],
+      [70, 8],
+      [210, 0],
+      [220, 0],
+      [230, -1],
+    ),
+    ...points.map(([x, y], i) =>
+      record(
+        "VERTEX",
+        "F0" + (i + 1),
+        main,
+        [100, "AcDbVertex"],
+        [100, "AcDb3dPolylineVertex"],
+        [10, x],
+        [20, y],
+        [30, 12],
+        [70, 32],
+      ),
+    ),
+    record("SEQEND", "F05", main),
+  ]
+    .flat(2)
+    .join("\r\n");
+
+  const world = Buffer.from(raw.slice(0, end) + level + "\r\n" + raw.slice(end));
+  const flat = await dxfEditor.read(world);
+  compare("move level 3D polyline", world, flat, (q) => q.move([main], { by: [2, 3] }));
+  compare("copy level 3D polyline", world, flat, (q) =>
+    q.copy([main], { rotate: 30, about: [1, 1] }),
+  );
+  compare("mirror level 3D polyline", world, flat, (q) =>
+    q.mirror(
+      [main],
+      [
+        [1, 0],
+        [1, 10],
+      ],
+    ),
+  );
+  compare("edit level 3D polyline", world, flat, (q) =>
+    q.vertices(main, { points: [[1, 0], ...points.slice(1)] }),
+  );
+  refuse(
+    world,
+    flat,
+    plan(flat, (q) => q.vertices(main, { points, bulges: [0.5, 0, 0] })),
+  );
 }
 
 export async function leaders(compare, refuse, plan) {

@@ -280,6 +280,24 @@ export async function checkLiveRewrite(call) {
     const full = reference.withTextFonts(await live.read(drawing, undefined, undefined, true), []);
     let callbacks = 0;
 
+    if (!dwg) {
+      const select = (kind) => full.model.entities.find((e) => e.kind === kind).handle;
+      const handles = ["line", "dimension", "multileader"].map(select);
+
+      const copy = reference
+        .editDrawing(source(full, format), (q) => q.copy(handles, { by: [2400, 0] }))
+        .build(full);
+
+      compare(
+        live.edit,
+        drawing,
+        copy,
+        full,
+        true,
+        "copy a dimension and its picture with a leader and line",
+      );
+    }
+
     const plan = addition(full, format, (m) => {
       callbacks++;
       line(m);
@@ -292,13 +310,7 @@ export async function checkLiveRewrite(call) {
     assert.equal(after.model.entities.length, full.model.entities.length + 1);
     assert.equal(after.edits[0].name, plan.name);
     compare(live.edit, out, addition(after, format, line), after);
-    compare(
-      live.edit,
-      out,
-      reference.editDrawing(source(after, format)).build(after),
-      after,
-      false,
-    );
+    compare(live.edit, out, reference.editDrawing(source(after, format)).build(after), after, true);
 
     if (!dwg) {
       const input = new Uint8Array(drawing);
@@ -392,15 +404,77 @@ export async function checkLiveRewrite(call) {
       { units: "mm" },
       { sheets: ["job.dwg"] },
       { workbooks: [] },
-      { ratio: 10 },
+      { ratio: -1 },
       { revision: {} },
       { format: 3 },
       { sha256: "0".repeat(64) },
     ])
       compare(live.edit, bytes, { ...normal, ...fields }, read, false);
+    compare(live.edit, bytes, { ...normal, ratio: 10 }, read);
+    compare(live.edit, bytes, { ...normal, revision: { number: "B" } }, read);
     compare(live.edit, bytes, normal, { ...read }, false);
     compare(live.edit, bytes, normal, await editor.read(new Uint8Array(bytes)), false);
-    compare(live.edit, bytes, normal, await live.read(bytes, only), false);
+    const area = await live.read(bytes, only);
+    compare(live.edit, bytes, normal, area, false);
+    compare(live.edit, bytes, { ...normal, only }, area);
+    compare(
+      live.edit,
+      bytes,
+      {
+        ...normal,
+        only: {
+          areas: [
+            [
+              [0, 0],
+              [200, 200],
+            ],
+          ],
+        },
+      },
+      area,
+      false,
+    );
+    const within = { ...moveHandles(handle), only };
+    compare(live.edit, bytes, within, area);
+
+    const outside = {
+      ...within,
+      statements: [{ ...within.statements[0], transform: { by: [100, 0] } }],
+    };
+
+    compare(live.edit, bytes, outside, area, false);
+
+    const scoped = await engine["read" + api](bytes, {
+      geometry: true,
+      only: structuredClone(only),
+    });
+
+    compare(write, bytes, within, scoped);
+    scoped.only.areas[0][0][0] = -10;
+    compare(write, bytes, within, scoped, false);
+
+    // Neither option discovery nor scope comparison may read a getter.
+    const optionReads = [];
+
+    const options = {
+      get geometry() {
+        optionReads.push("geometry");
+
+        return true;
+      },
+      get only() {
+        optionReads.push("only");
+
+        return only;
+      },
+    };
+
+    const expectedRead = await reference["read" + api](bytes, options);
+    const expectedOptions = optionReads.splice(0);
+    const supplied = await engine["read" + api](bytes, options);
+    assert.deepEqual(optionReads, expectedOptions);
+    assert.deepEqual(supplied, expectedRead);
+    compare(write, bytes, within, supplied, false);
     compare(live.edit, bytes, normal, await live.read(bytes, undefined, []), false);
     compare(write, bytes, normal, await engine["read" + api](bytes), false);
     const text = addition(read, format, (m) => m.text([1, 1], "Live"));
@@ -599,6 +673,9 @@ export async function checkLiveRewrite(call) {
     compare(write, mixed, make(cases.combination), whole);
     const filtered = await live.read(mixed, { layouts: ["S"] });
     compare(live.edit, mixed, make(cases.paper), filtered, false);
+    compare(live.edit, mixed, { ...make(cases.layoutCopy), only: filtered.only }, filtered);
+    const asked = await live.read(mixed, undefined, [whole.blocks[0].handle]);
+    compare(live.edit, mixed, make(cases.layoutCopy), asked, false);
 
     const first = compare(live.edit, mixed, make(addAcrossSpaces), whole);
     const previous = await live.read(first);
@@ -610,18 +687,33 @@ export async function checkLiveRewrite(call) {
     assert.deepEqual(revised.edits, previous.edits);
     assert.deepEqual(revised.model.entities.at(-1).to, [10, 15]);
     assert.deepEqual((await live.read(repeated)).edits, previous.edits);
-    compare(
+
+    const smaller = compare(
       live.edit,
       first,
       make((q) => q.model(line), previous),
       previous,
-      false,
     );
-    compare(live.edit, first, { ...again, name: "different" }, previous, false);
+
+    assert.equal((await live.read(smaller)).edits[0].additions.length, 1);
+    compare(live.edit, first, { ...again, name: "different" }, previous);
+    const dropped = compare(live.edit, first, make(undefined, previous), previous);
+    assert.deepEqual((await live.read(dropped)).edits[0].additions, []);
+
+    const moved = compare(
+      live.edit,
+      first,
+      make((q) => q.layout("S", (m) => m.line([1, 1], [2, 3], { id: "a" })), previous),
+      previous,
+    );
+
+    const next = (await live.read(moved)).edits[0].additions[0];
+    assert.notEqual(next.handle, previous.edits[0].additions.find((e) => e.id === "a").handle);
 
     // A manually moved addition still has its old mark. Replaying the
     // same id must report the conflict, even though the handle exists.
-    const changedByHand = editor.edit(
+    const changedByHand = compare(
+      live.edit,
       first,
       {
         ...make((q) => q.move([previous.edits[0].additions[2].handle], { by: [4, 5] }), previous),
@@ -644,17 +736,42 @@ export async function checkLiveRewrite(call) {
         q.change(edge, { color: 3 });
       },
       (q) => q.change(label, { text: { replace: ["absent", "new"] } }),
-      (q) =>
-        q.model((m) =>
-          m.paragraph("A note", {
-            at: [1, 2],
-            height: 1,
-            width: 4,
-            columns: { count: 2, height: 2, gutter: 1 },
-          }),
-        ),
     ])
       compare(live.edit, mixed, make(fn), whole, false);
+
+    const columns = (q) =>
+      q.model((m) =>
+        m.paragraph("A note", {
+          at: [1, 2],
+          height: 1,
+          width: 4,
+          columns: { count: 2, height: 2, gutter: 1 },
+        }),
+      );
+
+    const notes = compare(live.edit, mixed, make(columns), whole);
+    const priorNotes = await live.read(notes);
+    compare(live.edit, notes, make(columns, priorNotes), priorNotes);
+    const named = reference.createDrawing();
+    named.textStyle({ name: "CAPS", font: "romans.shx" });
+    named.text([0, 0], "Old", { align: "center", height: 0.5, style: "CAPS" });
+    const styled = file(named.build());
+    const styles = await live.read(styled);
+
+    const addNote = (q) =>
+      q.model((m) =>
+        m.paragraph("Title", { at: [1, 3], height: 1, width: 4, style: "CAPS", rotation: 15 }),
+      );
+
+    compare(live.edit, styled, make(addNote, styles), styles);
+
+    if (!dwg)
+      compare(
+        live.edit,
+        styled,
+        make((q) => q.change(styles.model.entities[0].handle, { text: "New" }), styles),
+        styles,
+      );
 
     // Check getter observations independently. The snapshot may not
     // evaluate these before the fallback runs.

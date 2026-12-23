@@ -21,6 +21,26 @@ import { blocks } from "./check-rewrite-dwg-blocks.mjs";
 import { pictures } from "./check-rewrite-dwg-pictures.mjs";
 import { placement } from "./check-rewrite-dwg-placement.mjs";
 
+// Some dictionaries retain unused slots. The next entry must precede
+// those slots so readers that stop at the first empty name can find it.
+function vacantRoot(bytes) {
+  const { document } = readDWGBytes(bytes);
+  const records = new Records(document);
+
+  const index = document.handles.findIndex(
+    (_, i) =>
+      records.kind(i) === "DICTIONARY" && records.decoded(i).rec.names.includes("ACAD_LAYOUT"),
+  );
+
+  assert.ok(index >= 0);
+  const { rec, pad } = records.decoded(index);
+  rec.names.push("", "");
+  rec.entries.push({ code: 2, value: 0 }, { code: 2, value: 0 });
+  rec.entryCount += 2;
+
+  return copyOf(document, { records: new Map([[index, records.encode(index, rec, pad)]]) });
+}
+
 function alteredMark(bytes, handle) {
   const { document } = readDWGBytes(bytes);
   const records = new Records(document);
@@ -70,6 +90,25 @@ export async function history(binary, fixture, reject, site) {
   await blocks(fixture, reject, readBack);
   await pictures(fixture, readBack);
   await placement(fixture, reject, readBack);
+
+  const sparseBase = createDrawing();
+  sparseBase.layout("Plan", { paper: "ARCH B" }, () => {});
+  const sparse = await fixture(vacantRoot(toDWG(sparseBase.build())));
+
+  const registered = sparse.compare(
+    "register media and marks before vacant dictionary slots",
+    (q) =>
+      q.model((m) => {
+        m.image("plan.png", [0, 0], { pixels: [40, 30], width: 4 });
+        m.underlay("detail.pdf", [2, 5], { pageSize: [11, 8] });
+      }),
+  );
+
+  await readBack(registered, "sparse dictionary");
+  const reopened = await fixture(registered);
+  assert.equal(reopened.read.edits[0].additions.length, 2);
+  assert.equal(reopened.read.images.length, 1);
+  assert.equal(reopened.read.underlays.length, 1);
 
   const sections = readContainer(toDWG(createDrawing().build())).sections.map((s) => ({
     name: s.name,

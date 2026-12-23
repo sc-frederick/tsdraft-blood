@@ -4,7 +4,7 @@
 import { fileOutsideText } from "../src/dimensions.ts";
 import { editableDXF } from "../src/edit/dxf.ts";
 import { checkEdit } from "../src/edit/model.ts";
-import { additionIds } from "../src/edit/replaced.ts";
+import { isPlaceId } from "../src/edit/replaced.ts";
 import { isPlainRecord, isString } from "../src/guards.ts";
 import { layerKey } from "../src/layers.ts";
 import { textFontOf } from "../src/text-font.ts";
@@ -84,8 +84,18 @@ function simpleBlock(blocks, name) {
   return block && !block.anonymous && !block.stateOf && !block.other?.["past the limit"];
 }
 
+const dimensions = new Set([
+  "dimension",
+  "radial-dimension",
+  "angular-dimension",
+  "ordinate-dimension",
+  "arc-length-dimension",
+]);
+
 function targetAllowed(s, e, blocks, dwg) {
-  if (e.mark) return false;
+  // Moving another edit's geometry leaves its original mark in place.
+  // A later replacement will see the changed geometry and diagnose it.
+  if (e.mark && !(s.kind === "move" && primitives.has(e.kind))) return false;
 
   if (!e.kind) {
     if (e.turnedView || e.clipBy) return false;
@@ -100,31 +110,56 @@ function targetAllowed(s, e, blocks, dwg) {
 
   if (s.kind === "vertices") return e.kind === "polyline";
 
-  if (s.kind === "stretch") return e.kind === "line" || e.kind === "polyline";
+  if (s.kind === "stretch")
+    return e.kind === "line" || e.kind === "polyline" || (!dwg && e.kind === "text");
 
   if (s.kind === "change" && (s.changes?.move || s.changes?.boxHeight !== undefined)) return false;
 
   if (s.transform?.mirror) {
-    if (primitives.has(e.kind)) return dwg || e.kind !== "ellipse";
+    if (primitives.has(e.kind)) return true;
+
+    if (!dwg && e.kind === "spline") return !e.periodic && !e.weights;
   } else {
+    if (!dwg) {
+      if (e.kind === "multileader") return true;
+
+      if (e.kind === "image" || e.kind === "underlay")
+        return s.kind === "move" || s.kind === "erase";
+
+      if (dimensions.has(e.kind)) return s.kind !== "change";
+
+      if (e.kind === "ole-frame") return s.kind === "copy";
+    }
+
     if (e.kind === "hatch") return !e.associative;
 
     if (e.kind === "spline") return !e.periodic && !e.weights;
   }
 
-  const mirrorText = dwg && Array.isArray(s.transform?.mirror);
+  const justified = !dwg || Array.isArray(s.transform?.mirror);
 
-  if (e.kind === "text") return e.startFrom === "file" && (mirrorText || (!e.align && !e.valign));
+  if (e.kind === "text")
+    return !dwg || (e.startFrom === "file" && (justified || (!e.align && !e.valign)));
 
   if (e.kind === "mtext") return !e.fieldText && !(s.transform?.mirror && e.columns);
 
-  if (e.kind === "insert")
+  if (e.kind === "insert") {
+    const block = blocks.get(e.block);
+
+    const anonymousCopy =
+      !dwg &&
+      s.kind === "copy" &&
+      block?.anonymous &&
+      !block.stateOf &&
+      !block.other?.["past the limit"];
+
     return (
-      simpleBlock(blocks, e.block) &&
+      (anonymousCopy || simpleBlock(blocks, e.block)) &&
       !e.array &&
       !e.clip &&
-      !e.attributes?.some((a) => a.paragraph || (!mirrorText && (a.align || a.valign)))
+      !e.attributes?.some((a) => a.paragraph || (!justified && (a.align || a.valign)))
     );
+  }
 
   return primitives.has(e.kind);
 }
@@ -151,6 +186,8 @@ function matchTargets(read, targets, allowed) {
   if (!match(read.model.entities, "")) return false;
 
   for (const layout of read.layouts) {
+    if (!layout.entities) continue;
+
     if (!match(layout.entities, layout.name) || !match(layout.viewports, layout.name)) return false;
   }
 
@@ -162,6 +199,7 @@ function matchTargets(read, targets, allowed) {
 function statementsSupported(statements, read, blocks, dwg, remaining) {
   const targets = new Map();
   const layers = new Set();
+  let needsMetrics = false;
 
   for (const s of statements) {
     if (s?.kind === "layer") {
@@ -173,7 +211,8 @@ function statementsSupported(statements, read, blocks, dwg, remaining) {
 
     if (!single.has(s?.kind) && !grouped.has(s?.kind)) return false;
 
-    if (s.transform?.mirror && !originalFaces()) return false;
+    if (s.transform?.mirror || (!dwg && (s.kind === "change" || s.kind === "stretch")))
+      needsMetrics = true;
     const handles = single.has(s.kind) ? [s.handle] : s.handles;
 
     if (!Array.isArray(handles) || !handles.length || handles.length > remaining) return false;
@@ -185,50 +224,57 @@ function statementsSupported(statements, read, blocks, dwg, remaining) {
     }
   }
 
+  if (needsMetrics && !originalFaces()) return false;
+
   if (remaining < 0 || read.fields.some((f) => targets.has(f.text.handle))) return false;
 
   for (const layer of read.layers) {
-    if (!layer.xref) layers.delete(layer.name);
+    if (!dwg || !layer.xref) layers.delete(layer.name);
   }
 
   return !layers.size && matchTargets(read, targets, (s, e) => targetAllowed(s, e, blocks, dwg));
 }
 
-// Only replace an exact, one-for-one set of additions in their original
-// spaces. Lint and the writer independently check the saved marks and hashes.
-function sameAdditions(edit, read, count) {
-  const [record] = read.edits;
-
-  if (
-    read.edits.length !== 1 ||
-    record.name !== edit.name ||
-    record.additions.length !== count ||
-    edit.statements.length ||
-    !count
-  )
-    return false;
-  const wanted = additionIds(edit);
+// Require a single intact record, with every listed entity still visible.
+// The writer checks each hash and decides which handles to reuse or retire.
+// A dropped entity and one moving between spaces both lose the old handle.
+function visibleHistory(record, read, dwg) {
+  if (record.additions.length > maxTargets) return false;
   const handles = new Map();
 
   for (const { id, handle } of record.additions) {
-    const next = wanted.get(id);
+    if (id.startsWith("@") && !isPlaceId(id)) continue;
 
-    if (!next || !handle || handles.has(handle)) return false;
-    wanted.delete(id);
-    handles.set(handle, { id, ...next });
+    if (!handle || handles.has(handle)) return false;
+    handles.set(handle, id);
   }
 
   return matchTargets(
     read,
     handles,
-    (next, e, space) =>
-      next.space === space &&
-      next.entity.kind === e.kind &&
-      e.mark &&
-      e.mark.name === edit.name &&
-      e.mark.id === next.id &&
-      e.mark.handle === e.handle,
+    (id, e) =>
+      e.mark?.name === record.name &&
+      e.mark.id === id &&
+      e.mark.handle === e.handle &&
+      (primitives.has(e.kind) ||
+        e.kind === "text" ||
+        e.kind === "mtext" ||
+        e.kind === "insert" ||
+        e.kind === "multileader" ||
+        e.kind === "table" ||
+        dimensions.has(e.kind) ||
+        (!dwg && (e.kind === "image" || e.kind === "underlay"))),
   );
+}
+
+// The standalone reader applies the plan's filter. It must be the same
+// filter the caller saw. Keep unfiltered and filtered reads separate.
+function sameScope(request, held) {
+  if (request === undefined || held === undefined) return request === held;
+  const a = plainBytes(request);
+  const b = plainBytes(held);
+
+  return a && b && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 // A path-only edit with no change returns the host's slice of the source.
@@ -265,6 +311,14 @@ const composite = new Set([
   "hatch",
   "spline",
   "linear-dimension",
+  "aligned-dimension",
+  "radius-dimension",
+  "diameter-dimension",
+  "jogged-radius-dimension",
+  "angular-dimension",
+  "ordinate-dimension",
+  "arc-length-dimension",
+  "paragraph",
   "leader",
   "table",
 ]);
@@ -315,14 +369,13 @@ function supported(edit, read, dwg) {
   if (
     !edit ||
     edit.sha256 !== read.sha256 ||
-    edit.only !== undefined ||
-    edit.revision !== undefined ||
+    !sameScope(edit.only, read.only) ||
     edit.units !== undefined ||
     edit.sheets !== undefined ||
     edit.workbooks !== undefined ||
-    edit.ratio !== undefined ||
     !Array.isArray(edit.statements) ||
-    edit.statements.length > maxTargets
+    edit.statements.length > maxTargets ||
+    ((edit.revision !== undefined || edit.ratio !== undefined) && checkEdit(edit).length !== 0)
   )
     return false;
 
@@ -330,6 +383,19 @@ function supported(edit, read, dwg) {
 
   if (edit.statements[0]?.kind === "xref")
     return !read.edits?.length && a === undefined && changedPaths(edit.statements, read);
+
+  let previous;
+
+  for (const record of read.edits ?? []) {
+    if (record.name !== edit.name) continue;
+
+    if (previous) return false;
+    previous = record;
+  }
+
+  const replacing = previous?.additions.length > 0;
+
+  if (replacing && (edit.statements.length || !visibleHistory(previous, read, dwg))) return false;
 
   const blocks = new Map();
 
@@ -340,7 +406,7 @@ function supported(edit, read, dwg) {
   let count = 0;
 
   if (a !== undefined) {
-    const fresh = !read.edits?.length && !edit.statements.length;
+    const fresh = !replacing && !edit.statements.length;
     let attributes = maxTargets;
 
     if (
@@ -351,15 +417,14 @@ function supported(edit, read, dwg) {
     )
       return false;
 
-    const layouts = new Set(read.layouts.map((l) => l.name));
-
     const names = Object.keys(a.layouts);
 
-    if (
-      names.length &&
-      (layouts.size !== read.layouts.length || names.some((name) => !layouts.has(name)))
-    )
-      return false;
+    if (names.length) {
+      const visible = read.layouts.filter((l) => l.entities);
+      const layouts = new Set(visible.map((l) => l.name));
+
+      if (layouts.size !== visible.length || names.some((name) => !layouts.has(name))) return false;
+    }
 
     for (const list of [a.model, ...Object.values(a.layouts)]) {
       if (!Array.isArray(list) || list.length > maxTargets - count) return false;
@@ -368,12 +433,7 @@ function supported(edit, read, dwg) {
       for (const e of list) {
         if (primitives.has(e?.kind) || e?.kind === "text") continue;
 
-        if (fresh) {
-          if (composite.has(e?.kind)) continue;
-
-          if (e?.kind === "paragraph" && !e.columns && (!e.style || e.style === "Standard"))
-            continue;
-        }
+        if (composite.has(e?.kind) && (!edit.statements.length || e.kind === "paragraph")) continue;
 
         if (e?.kind !== "insert" || !simpleBlock(blocks, e.block)) return false;
         const defs = blocks.get(e.block).attributeDefinitions;
@@ -386,17 +446,22 @@ function supported(edit, read, dwg) {
         if (
           attributes < 0 ||
           defs.some(
-            (d) => !d || d.kind === "paragraph" || d.paragraph || d.align || d.valign || d.constant,
+            (d) =>
+              !d ||
+              d.kind === "paragraph" ||
+              d.paragraph ||
+              (dwg && (d.align || d.valign)) ||
+              d.constant,
           )
         )
           return false;
       }
     }
 
-    if (!count) return false;
+    if (!count && !replacing) return false;
   }
 
-  if (read.edits?.length) return sameAdditions(edit, read, count);
+  if (replacing) return true;
 
   return (
     (count > 0 || edit.statements.length > 0) &&
@@ -418,10 +483,11 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
       read.fileFormat !== (dwg ? "dwg" : "dxf") ||
       read.version !== "AC1032" ||
       read.bytes > limit(dwg) ||
-      read.only !== undefined ||
+      // Each explicitly requested block has its own geometry allowance.
+      // The edit schema has no equivalent of that reader option.
       read.blocksAsked !== undefined ||
       !read.model.entities ||
-      read.layouts.some((l) => !l.entities || l.other?.["past the limit"]) ||
+      read.layouts.some((l) => (!read.only && !l.entities) || l.other?.["past the limit"]) ||
       !read.header.handseed ||
       Object.keys(read.unread.malformed).length ||
       read.model.other?.["past the limit"]
@@ -459,6 +525,9 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
       edit.revision === undefined &&
       read &&
       readBytes(read, true) &&
+      read.only === undefined &&
+      read.blocksAsked === undefined &&
+      edit.only === undefined &&
       read.sha256 === edit.sha256 &&
       (read.edits === undefined || (Array.isArray(read.edits) && !read.edits.length)) &&
       !checkEdit(edit).length
@@ -486,7 +555,9 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     )
       return;
 
-    if (!dwg && !uniformLines(file)) return;
+    // Repath changes only the existing group value. No new group needs
+    // a line ending, including when the original record mixes LF and CRLF.
+    if (!dwg && edit.statements[0]?.kind !== "xref" && !uniformLines(file)) return;
 
     // The standalone writer checks physical dependencies and hashes the
     // actual view, even when another alias changed it since read(). Keep
@@ -511,9 +582,7 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     read(bytes, only, blocks, fieldText) {
       const pending = editor.read(bytes, only, blocks, fieldText);
 
-      return only === undefined && blocks === undefined && !rewriteFallback(bytes)
-        ? pending.then(remember)
-        : pending;
+      return blocks === undefined && !rewriteFallback(bytes) ? pending.then(remember) : pending;
     },
     edit: editFile === editor.edit && !dwg ? edit : editDocument,
   };
@@ -530,16 +599,17 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
   }
 
   function reader(file, options) {
-    const complete =
+    const eligible =
       !isProxy?.(options) &&
       isPlainRecord(options) &&
       Object.hasOwn(options, "geometry") &&
+      plainBytes(options) &&
       options.geometry === true &&
-      Object.keys(options).every((k) => k === "geometry" || k === "fieldText");
+      Object.keys(options).every((k) => k === "geometry" || k === "fieldText" || k === "only");
 
     const pending = readFile(file, options);
 
-    return complete ? pending.then(remember) : pending;
+    return eligible ? pending.then(remember) : pending;
   }
 
   return { reader, edit, editor: live };
