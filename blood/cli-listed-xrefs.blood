@@ -1,0 +1,147 @@
+namespace tsdraft
+
+priv struct ListedRef {
+    priv name: str
+    priv path: str
+    priv attach: bool
+    priv inserts: u64
+    priv defined: bool
+}
+
+priv struct ListedDrawing {
+    priv units: str
+    priv refs: Vec<ListedRef> = []
+}
+
+// A drawing can be given in several places, with different attachments.
+// Keep the counts on the drawing and the choices on each occurrence.
+priv enum ListedTarget { Missing, Refused(str), Loaded(u64) }
+priv struct ListedGroup {
+    priv model: u64
+    priv children: Vec<ListedTarget> = []
+}
+
+priv struct ListedTree {
+    priv models: Vec<ListedDrawing> = []
+    priv groups: Vec<ListedGroup> = []
+    priv looks: u64 = 0
+}
+
+priv struct ListedBlocks {
+    priv by_name: Map<str,std.json.DocElems> = Map.new()
+    priv seen: Set<str> = Set.new()
+    priv queue: Vec<std.json.DocElems> = []
+    priv counts: Map<str,u64> = Map.new()
+}
+
+priv fn listed_name(item: std.json.DocNode, key: str) -> str fails { DrawingError } {
+    let value = cad_field(item,key).as_str() ?? fail drawing_error("Missing $key in reference listing")
+    if value.len() > 16384 { fail drawing_error("Reference listing name exceeds 16 KiB") }
+    value
+}
+
+priv fn listed_inserts(space: std.json.DocNode, mut blocks: ListedBlocks, follow: bool) fails { DrawingError } {
+    let list = cad_field(space,"entities")
+    if !list.is_array() { fail drawing_error("Expected entities in reference listing") }
+    let items = list.elems()
+    while items.next(list) is .Some(e) {
+        if cad_str(e,"kind") != "insert" { continue }
+        let key = author_key(listed_name(e,"block")?)
+        if blocks.by_name.get_cloned(key) is .Some(cursor) {
+            if follow && blocks.seen.insert(move key) { blocks.queue.push(cursor) }
+        } else {
+            let count = blocks.counts.get_cloned(key) ?? 0
+            blocks.counts.insert(move key,count+1)
+        }
+    }
+}
+
+priv fn listed_drawing(root: std.json.DocNode, referenced: bool) -> ListedDrawing fails { DrawingError } {
+    let drawing = ListedDrawing { units:listed_name(root,"units")? }
+    let refs = cad_field(root,"xrefs")
+    if !refs.is_array() || refs.len() == 0 { return drawing }
+    let blocks = ListedBlocks {}
+    let definitions = cad_field(root,"blocks")
+    let scan = definitions.elems()
+    loop {
+        let cursor = scan
+        let .Some(block) = scan.next(definitions) else { break }
+        let key = author_key(listed_name(block,"name")?)
+        if !blocks.by_name.contains(key) { blocks.by_name.insert(move key,cursor) }
+        if !referenced { blocks.queue.push(cursor) }
+    }
+
+    // The host counts every definition and sheet. Referenced drawings
+    // count only definitions reached from model space, once per definition.
+    listed_inserts(root,mut blocks,referenced)?
+    let i = 0u64
+    while i < blocks.queue.len() {
+        let cursor = blocks.queue[i]
+        let block = cursor.next(definitions) ?? fail drawing_error("Missing referenced block")
+        listed_inserts(block,mut blocks,referenced)?
+        i += 1
+    }
+    if !referenced {
+        let layouts = cad_field(root,"layouts")
+        let sheets = layouts.elems()
+        while sheets.next(layouts) is .Some(sheet) {
+            if cad_field(sheet,"entities").is_array() { listed_inserts(sheet,mut blocks,false)? }
+        }
+    }
+    let used: Set<str> = Set.new()
+    let each = refs.elems()
+    while each.next(refs) is .Some(x) {
+        let name = listed_name(x,"name")?
+        let key = author_key(name)
+        let defined = !blocks.by_name.contains(key) && used.insert(key.clone())
+        let inserts = if defined { blocks.counts.get_cloned(key) ?? 0 } else { 0 }
+        drawing.refs.push(ListedRef { name,path:listed_name(x,"path")?,attach:cad_bool(x,"attach"),inserts,defined })
+    }
+    drawing
+}
+
+// Children precede parents. After the nested lookup limit the renderer
+// retains only direct references. Their own xrefs still have listing rows.
+priv fn listed_xrefs(tree: ListedTree) -> str fails { DrawingError } {
+    let tables: Vec<str> = []
+    let budget = DRAWING_JSON_LIMIT
+    for group in tree.groups {
+        if group.model >= tree.models.len() { fail drawing_error("Missing xref drawing") }
+        let drawing = tree.models[group.model]
+        if group.children.len() != drawing.refs.len() { fail drawing_error("Missing xref choices") }
+        let rows: Vec<str> = []
+        for i in 0..drawing.refs.len() {
+            let x = drawing.refs[i]
+            let row = DxJson {}
+            row.text("name",x.name)
+            row.text("path",x.path)
+            row.flag("attach",x.attach)
+            row.put("inserts","${x.inserts}")
+            let units = "null"
+            let shown = false
+            let nested = "[]"
+            if tree.looks <= 4096 || tables.len()+1 == tree.groups.len() {
+                match group.children[i] {
+                    .Missing => {},
+                    .Refused(value) => units = std.json.encode(value),
+                    .Loaded(slot) => {
+                        if slot >= tables.len() { fail drawing_error("Invalid xref order") }
+                        if tables[slot].len() > budget { fail drawing_error("Reference listing exceeds 64 MiB") }
+                        shown = true
+                        units = std.json.encode(tree.models[tree.groups[slot].model].units)
+                        nested = tables[slot].clone()
+                    }
+                }
+            }
+            row.flag("shown",shown)
+            row.put("units",units)
+            row.put("xrefs",nested)
+            let size = row.fields.len()+3
+            if size > budget { fail drawing_error("Reference listing exceeds 64 MiB") }
+            budget -= size
+            rows.push(row.json())
+        }
+        tables.push(dx_array(rows))
+    }
+    tables.pop() ?? fail drawing_error("Missing root drawing")
+}

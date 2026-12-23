@@ -201,10 +201,9 @@ function prepare(drawing, options, format, compress) {
   if (!flags) return;
   const omitUndefined = format !== "dxf";
 
-  const checkSharedSplines =
-    format === "svg" && xrefs === undefined && options.layout === undefined;
-
-  const picture = format === "svg" ? { inserts: 0 } : undefined;
+  const svg = format === "svg" || format === "pictures";
+  const checkSharedSplines = svg && xrefs === undefined && options.layout === undefined;
+  const picture = svg ? { inserts: 0 } : undefined;
   const source = drawingBytes(drawing, { omitUndefined, checkSharedSplines, picture });
 
   if (!source) return;
@@ -213,7 +212,7 @@ function prepare(drawing, options, format, compress) {
   let refs = xrefs === undefined ? undefined : xrefBytes(xrefs, snapshot);
   let budget;
 
-  if (!refs && format === "svg" && xrefs !== undefined) {
+  if (!refs && svg && xrefs !== undefined) {
     budget = { left: libraryLimit, count: 0, imageMaps: new Set(), pageBytes: new Set() };
     const library = referencedFiles(drawing, xrefs, budget);
 
@@ -235,6 +234,40 @@ function prepare(drawing, options, format, compress) {
   return [source, refs, settings, assets, flags, expanded];
 }
 
+// A set uses a single snapshot, including references and picture files.
+// Lengths count UTF-8 bytes, which may include non-ASCII sheet names.
+function pictures(bytes) {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+
+  function length() {
+    const n = data.getUint32(at, true);
+    at += 4;
+
+    return n;
+  }
+
+  function string() {
+    const n = length();
+
+    if (n > bytes.length - at) throw new RangeError("Incomplete SVG set");
+    const text = decoder.decode(bytes.subarray(at, at + n));
+    at += n;
+
+    return text;
+  }
+
+  const count = length();
+  const model = string();
+  const layouts = [];
+
+  for (let i = 0; i < count; i++) layouts.push({ name: string(), svg: string() });
+
+  if (at !== bytes.length) throw new RangeError("Unexpected bytes after SVG set");
+
+  return { model, layouts };
+}
+
 export function liveOutput(call, compress) {
   return function output(format, drawing, options = {}) {
     let args;
@@ -251,6 +284,8 @@ export function liveOutput(call, compress) {
     const bytes = outputBytes(call, ...args);
 
     if (!bytes) return;
+
+    if (format === "pictures") return pictures(bytes);
 
     return format === "pdf" ? bytes : decoder.decode(bytes);
   };

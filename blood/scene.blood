@@ -621,6 +621,13 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
     let look = SceneLook { measure: true, dash: cad_num(root, "linetypeScale", 1.0) }
     scene_entities(mut pass, root, root, s, root, s, refs.root(), library, look, ScenePlace {}, mut bounds,layout.is_none() && options.view.is_none())?
     if layout is .Some(name) { return scene_sheet(mut pass, root, s, refs.root(), library, name,options)? }
+    scene_model_picture(mut pass,root,s,refs.root(),library,bounds,options)?
+}
+
+priv fn scene_model_picture(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode,
+    library: [Scene], measured: GeoBox, options: SceneOptions) -> str fails { DrawingError } {
+    let bounds = measured
+    let look = SceneLook { dash: cad_num(root,"linetypeScale",1.0) }
     if options.view is .Some(view) {
         bounds = view
         look.origin = view.low
@@ -635,7 +642,6 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
     let w = size.x + pad*2.0
     let h = size.y + pad*2.0
     look.points = scene_points_of(root,h)
-    look.measure = false
     look.transparency = options.transparency
     look.stroke = options.stroke
     look.ink = options.ink.clone()
@@ -644,7 +650,7 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
         look.window = GeoBox { low: GeoPoint { x, y: -(y+h) }, high: GeoPoint { x: x+w, y: -y } }
         look.reach = w.max(h)*look.stroke.max(1.0)
     }
-    scene_entities(mut pass, root, root, s, root, s, refs.root(), library, look, ScenePlace {}, mut bounds)?
+    scene_entities(mut pass, root, root, s, root, s, refs, library, look, ScenePlace {}, mut bounds)?
     let left = cad_round(x)-look.origin.x
     let top = cad_round(y)+look.origin.y
     let frame = "${coordinate(left)?} ${coordinate(top)?} ${coordinate(w)?} ${coordinate(h)?}"
@@ -672,29 +678,51 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
 /// set. Each sheet has its own clip ids, link targets and output budget.
 pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
     assets: Option<std.json.Doc> = .None, options: SceneOptions = SceneOptions {}) fails { DrawingError } {
+    let _ = scene_set(doc,layouts,refs,mut pdf,assets,options,false)?
+}
+
+// The PDF path consumes sheets immediately. A drawing preview needs the model
+// and the individual SVGs, with the same indexes and bounds as the PDF path.
+priv fn scene_set(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
+    assets: Option<std.json.Doc>, options: SceneOptions, retain: bool) -> DrawingPictures fails { DrawingError } {
     if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let root = doc.root()
     let library: Vec<Scene> = []
     let s = scene_plan(root,refs.root(),0,mut library,options,assets)?
     s.authored_svg = !options.reading
-    if s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
-    let pass = ScenePass { media: scene_media(root), shapes: scene_shapes(assets)? }
+    if !retain && s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
+    let pictures = DrawingPictures {}
+    let reading = retain && options.reading
+    let pass = ScenePass { read: ReadFragments { enabled: reading },
+        media: scene_media(root), shapes: scene_shapes(assets)? }
     pass.tree.record = s.plan.blocks.len() > WALK_FREE
     let bounds = cad_empty()
-    scene_entities(mut pass,root,root,s,root,s,refs.root(),library,SceneLook { measure: true },ScenePlace {},mut bounds)?
+    let look = SceneLook { measure: true, dash: cad_num(root,"linetypeScale",1.0) }
+    scene_entities(mut pass,root,root,s,root,s,refs.root(),library,look,ScenePlace {},mut bounds,retain)?
     let spent = pass.work
     let walks_left = pass.tree.walks.left
     let list = cad_field(root,"layouts")
     let it = list.elems()
-    let n = if layouts.len() == 0 { s.plan.sheets.len() } else { layouts.len() }
+    // Reads can carry layouts whose entities were never requested. A
+    // read supplies the exact list that has pictures, even when empty.
+    let all = layouts.len() == 0 && !reading
+    let n = if all { s.plan.sheets.len() } else { layouts.len() }
+    if retain {
+        pictures.model = scene_model_picture(mut pass,root,s,refs.root(),library,bounds,options)?
+        pictures.size += pictures.model.len()
+        if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+        pass.body = ""
+        pass.defs = ""
+    }
     if n > 1 && pass.boxes.len() >= 4*SCENE_RUN {
         scene_runs(mut pass,cad_field(root,"entities"))
     }
     for i in 0..n {
-        let name = if layouts.len() == 0 { cad_str(it.next(list) ?? root,"name") } else { layouts[i].clone() }
-        // Each PDF sheet is a separate picture and gets its own SHX budget.
-        if i > 0 && !pass.shapes.names.is_empty() { pass.shapes = scene_shapes(assets)? }
+        let name = if all { cad_str(it.next(list) ?? root,"name") } else { layouts[i].clone() }
+        if reading { pass.read = ReadFragments { enabled: true } }
+        // Each sheet is a separate picture and gets its own SHX budget.
+        if (retain || i > 0) && !pass.shapes.names.is_empty() { pass.shapes = scene_shapes(assets)? }
         pass.gradients = 0
         pass.media = scene_media(root)
         pass.ids.clear()
@@ -705,6 +733,13 @@ pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
         // Drop the fragments before reserving space for PDF operators.
         pass.body = ""
         pass.defs = ""
-        plot_append_sheet(mut pdf,svg,PLOT_LIMIT)?
+        if retain {
+            pictures.size += 8 + name.len() + svg.len()
+            if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+            pictures.layouts.push(LayoutPicture { name: move name, svg: move svg })
+        } else {
+            plot_append_sheet(mut pdf,svg,PLOT_LIMIT)?
+        }
     }
+    move pictures
 }

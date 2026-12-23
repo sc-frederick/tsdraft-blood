@@ -16,6 +16,9 @@ blood test
 blood test --engine native
 blood check
 blood lint
+# The comparison for "docs" uses the same generated reference as the
+# installed command. Its TypeScript implementation imports tsdraft by name.
+(cd .. && node_modules/.bin/tsc -p tsconfig.build.json && node scripts/builder-docs.ts)
 ./build.sh
 blood build tsdraft.author.main --release --opt 3 -o dist/author
 blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
@@ -32,6 +35,8 @@ node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
+node check-render-read.mjs dist/tsdraft-blood
+node check-render-command.mjs dist/tsdraft-blood
 node check-write-dwg.mjs dist/tsdraft-blood
 node check-empty-inserts.mjs dist/tsdraft-blood
 node check-many-attributes.mjs dist/tsdraft-blood

@@ -12,6 +12,23 @@ function trace(library, backend) {
     exports[name] = (...parameters) => {
       const written = library[name](...parameters);
 
+      // Distinguish a completed batch from an unrelated one-picture call.
+      if (name === "tsdraft_output" && written > 4 && !recorded.has("pictures")) {
+        const [input, size] = parameters;
+
+        const data =
+          backend === "wasm" ? new Uint8Array(library.memory.buffer, input >>> 0, size) : input;
+
+        const view = new DataView(data.buffer, data.byteOffset, data.length);
+        const at = 12 + view.getUint32(0, true) + view.getUint32(4, true) + view.getUint32(8, true);
+        const options = JSON.parse(new TextDecoder().decode(data.subarray(at)));
+
+        if (options.format === "pictures") {
+          recorded.add("pictures");
+          appendFileSync(new URL("./calls", import.meta.url), "tsdraft_output:pictures\n");
+        }
+      }
+
       if (written && !recorded.has(name)) {
         recorded.add(name);
         appendFileSync(new URL("./calls", import.meta.url), name + "\n");

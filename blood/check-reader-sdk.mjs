@@ -98,6 +98,17 @@ function checkRead(input, read, label) {
     return svg;
   });
 
+  const pictures = JSON.parse(run(input, ["pictures"]));
+  assert.equal(
+    pictures.model,
+    readPicture(read, { file: "-", margin: 0 }).svg,
+    label + " model without margin",
+  );
+  assert.deepEqual(
+    pictures.layouts,
+    read.layouts.map(({ name }, i) => ({ name, svg: sheets[i] })),
+    label + " all sheets",
+  );
   compare(run(input, ["pdf"]), svgToPDF(sheets), label + " PDF");
 }
 

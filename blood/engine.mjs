@@ -61,6 +61,10 @@ import { cliPlanAPI } from "./cli-plan.mjs";
 import { revisionKitAPI } from "./revision-kit.mjs";
 import { cliFontsAPI } from "./cli-fonts.mjs";
 import { cliWorkbookAPI } from "./cli-workbook.mjs";
+import { cliDocsAPI } from "./cli-docs.mjs";
+import { cliSummariesAPI } from "./cli-summaries.mjs";
+import { cliFrameAPI } from "./cli-frame.mjs";
+import { cliListedAPI } from "./cli-listed.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -119,6 +123,10 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_cli_listed",
+  "tsdraft_cli_frame",
+  "tsdraft_cli_summaries",
+  "tsdraft_cli_docs",
   "tsdraft_cli_workbook",
   "tsdraft_cli_fonts",
   "tsdraft_revision_kit",
@@ -253,6 +261,10 @@ export function createEngine(call) {
     ...preview,
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...cliListedAPI(call),
+    ...cliFrameAPI(call),
+    ...cliSummariesAPI(call),
+    ...cliDocsAPI(call),
     ...cliWorkbookAPI(call),
     ...cliFontsAPI(call),
     ...revisionKitAPI(call),
@@ -338,6 +350,9 @@ export function createEngine(call) {
     },
     async readDXF(input, options) {
       return readObject(call, input, options) ?? readDXF(input, options, call);
+    },
+    drawingPictures(drawing, options) {
+      return output("pictures", drawing, options);
     },
     toSVG(drawing, options) {
       return (

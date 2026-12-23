@@ -1,0 +1,125 @@
+namespace tsdraft
+
+priv fn render_view(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc,
+    refs: std.json.Doc, assets: Option<std.json.Doc>, opts: SceneOptions, mut files: RenderQueue)
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let .Some(box) = req.window else { fail drawing_error("Missing view rectangle") }
+    let placed = opts.clone()
+    placed.view = .Some(box)
+    let svg = if req.kind == "json" {
+        model_svg_with_refs(doc,req.layout,refs,assets,placed)?
+    } else { read_picture(doc,req.layout,refs,assets,placed)? }
+    let view = DxJson {}
+    if req.layout is .Some(tab) { view.text("layout",tab) } else { view.put("layout","null") }
+    view.put("box",render_bounds(box.low.x,box.low.y,box.high.x,box.high.y))
+    view.text("svg",render_queue_text(mut files,std.path.join(req.dir,"${req.stem}.view.svg"),svg)?)
+    render_png(mut view)
+    outputs.put("view",view.json())
+    outputs.put("svg","null")
+    outputs.put("layouts","[]")
+    outputs.put("pdf","null")
+}
+
+priv fn render_exports(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc, mut files: RenderQueue)
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    if req.snapshot {
+        outputs.text("drawingJson",render_queue_text(mut files,std.path.join(req.dir,"${req.stem}.drawing.json"),doc.raw())?)
+        outputs.put("drawingJsonError","null")
+    }
+    if !req.dxf.is_empty() {
+        let path = req.dxf
+        if cad_str(doc.root(),"dxf") == "R12" {
+            let bytes = Drawing.from_json(doc.raw())?.to_dxf_r12()?
+            outputs.text("dxf",render_queue_text(mut files,path,bytes)?)
+        } else { outputs.text("dxf",render_queue_text(mut files,path,model_dxf(doc)?)?) }
+        outputs.put("dxfError","null")
+    }
+    if !req.dwg.is_empty() {
+        dwg_require(dwg_refusals(doc.root())?)?
+        outputs.text("dwg",render_queue_add(mut files,req.dwg,dwg_document(doc)?)?)
+        outputs.put("dwgError","null")
+    }
+}
+
+priv fn render_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let req = render_request(args)?
+    let files = RenderQueue {}
+    render_queue_protect(mut files,req)?
+    let path = if req.file == "-" { "-" } else { std.sys.Fs.resolve(req.file)? }
+    let name = std.path.file_name(req.file) ?? fail drawing_error("Missing input filename")
+    let input = command_input(req.file)?
+    let from_file = req.kind == "dxf" || req.kind == "dwg"
+    let converted = if from_file {
+        let settings = read_settings("{\"geometry\":true,\"olePictures\":true}")?
+        read_file_with(input,settings,req.kind == "dwg")?
+    } else { "" }
+    let value = if from_file { converted } else {
+        std.text.from_utf8_slice(input) ?? fail drawing_error("Expected UTF-8 JSON")
+    }
+    let imported = req.kind != "json"
+    let doc = if imported { read_document(value)? } else {
+        decode_model(value) catch {
+            ModelError { problems, .. } => {
+                for problem in problems { std.sys.Stdio.eprintln("tsdraft-blood: $problem") }
+                return 1
+            }
+        }
+    }
+    let source = std.bytes.Bytes.new()
+    if !req.xrefs.is_empty() { source = command_input(req.xrefs)? } else { source.push_bytes(b"{}") }
+    let refs = std.json.Doc.parse_bytes_with(source,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Invalid xref JSON")
+    let data = std.bytes.Bytes.new()
+    let assets: Option<std.json.Doc> = .None
+    if !req.assets.is_empty() { data = command_input(req.assets)? }
+    let raw = std.text.from_utf8_slice(data) ?? fail drawing_error("Expected UTF-8 assets")
+    if !req.assets.is_empty() { assets = .Some(export_assets(raw)?) }
+    let timings = DxJson {}
+    timings.num("load",render_elapsed(start))
+    let opts = SceneOptions { margin:.Some(0.0), draw_no_plot:req.draw_no_plot, file:name.clone() }
+    let checked = std.sys.Clock.now()
+    let report = LintResult { complete:true, diagnostics:[] }
+    let listing = if imported {
+        let (rows,notes) = cli_read_notes(doc,refs,assets,opts,path)?
+        report.diagnostics = move notes
+        move rows
+    } else {
+        report = lint_decoded(doc)
+        if !report.complete { fail drawing_error("Blood cannot check every rule for this drawing yet") }
+        for d in report.diagnostics {
+            if d.severity == "error" || d.rule == "check-capped" { fail drawing_error("${d.rule}: ${d.message}") }
+        }
+        export_refs(refs.root(),1,true)?
+        render_listing(doc,refs)?
+    }
+    timings.num("lint",render_elapsed(checked))
+    let svg_start = std.sys.Clock.now()
+    let pictures = if req.window.is_some() {
+        let model = if imported { read_picture(doc,.None,refs,assets,opts)? } else { model_svg_with_refs(doc,.None,refs,assets,opts)? }
+        DrawingPictures { model:move model }
+    } else if imported { read_pictures(doc,refs,assets,opts)? }
+    else { drawing_pictures(doc,refs,assets,opts)? }
+    let framed = cli_frame(pictures.model)?
+    let outputs = DxJson {}
+    render_png(mut outputs)
+    outputs.put("changes","null")
+    outputs.put("pdfError","null")
+    if req.window.is_some() {
+        render_view(mut outputs,req,doc,refs,assets,opts,mut files)?
+    } else {
+        if cli_far_from_origin(framed.min,framed.max,framed.svg,req.width)? is .Some(warning) {
+            report.diagnostics.push(LintDiagnostic { rule:"picture-far-from-origin", severity:"warning", message:warning })
+        }
+    }
+    timings.num("svg",render_elapsed(svg_start))
+    let writing = std.sys.Clock.now()
+    let drawing = render_summary(listing,framed,report)?
+    if req.window.is_none() { render_sheets(mut outputs,req,doc,assets,framed,pictures,mut files)? }
+    if !imported { render_exports(mut outputs,req,doc,mut files)? }
+    timings.num("output",render_elapsed(writing))
+    let result = render_report(start,path,drawing,outputs,timings,report,req.brief)?
+    render_queue_commit(files)?
+    std.sys.Stdio.write_out(result)?
+    std.sys.Stdio.write_out("\n")?
+    0
+}

@@ -165,6 +165,11 @@ export { createSession, toPNG, fromBytes, dxf };
     // These workers prepare the image before the optional rasterizer and
     // summarize its pixels afterwards. Exercise both without native addons.
     const worker = (name) => import("./node_modules/tsdraft/cli/dist/" + name + ".js");
+    const batch = await worker("worker/drawing-set");
+    const other = { ...api, toSVG: (_, options) => "foreign " + (options.layout ?? "model") };
+    const external = batch.drawingPictures(other, sheet, {}, true);
+    assert.equal(external.model, "foreign model");
+    assert.equal(external.layouts[0].svg, "foreign A");
     const summary = {
       ok: true, file: "/tmp/test/plan.ts", ms: 0.125, log: "", diagnostics: [], error: null, drawing: null,
       outputs: { svg:null, png:null, pngError:null, pdf:null, pdfError:null, layouts:[], view:null, changes:null, pngFonts:[] },
@@ -298,6 +303,11 @@ export { createSession, toPNG, fromBytes, dxf };
   const render = (...args) =>
     JSON.parse(execFileSync(process.execPath, [cli, "render", ...args], traced));
 
+  const guide = execFileSync(process.execPath, [cli, "docs", "guide"], traced);
+  assert.equal(guide, readFileSync(join(root, "docs/guide.md"), "utf8"));
+  assert.ok(read("calls").split("\n").includes("tsdraft_cli_docs"), "CLI docs ran in Blood");
+  write("calls", "");
+
   const state = render("plan.ts", "--dxf", "plan.dxf");
 
   assert.equal(state.ok, true);
@@ -394,6 +404,15 @@ export default sheet.build();
   assert.equal(plot.outputs.layouts.length, 1);
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
+
+  for (const name of [
+    "tsdraft_output:pictures",
+    "tsdraft_cli_frame",
+    "tsdraft_cli_summaries",
+    "tsdraft_cli_listed",
+  ]) {
+    assert.ok(plotted.includes(name), "the installed render worker completed " + name);
+  }
 
   const used = new Set(read("backends").trim().split("\n"));
   assert.deepEqual([...used], [native ? "native" : "wasm"]);

@@ -38,17 +38,8 @@ import {
   standardSummary,
 } from "./exports.ts";
 import { shxFilesOf, rasterFiles, pageFiles } from "./picture-files.ts";
-import {
-  fontsIn,
-  layoutSummaries,
-  layerSummaries,
-  blockSummaries,
-  textSizes,
-  xrefSummaries,
-  insertSummaries,
-  dimensionSummaries,
-  swatches,
-} from "./summaries.ts";
+import { fontsIn, textSizes, xrefSummaries, swatches } from "./summaries.ts";
+import { drawingPictures, drawingSummaries } from "./drawing-set.ts";
 
 export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
   const { file, root, drawNoPlot, view, drawingJson, dxf, width, calls, textCheck } = request;
@@ -228,46 +219,25 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
 
       const fontsOf = fontsIn(library, [shown, ...drawingsOf(given)]);
 
-      const { svg, min, max } = framed(
-        library.toSVG(shown, {
-          margin: 0,
-          drawNoPlot: drawNoPlot === true,
-          xrefs: pictured,
-          ...images,
-          ...shxGiven,
-        }),
+      const pictures = drawingPictures(
+        library,
+        shown,
+        { drawNoPlot: drawNoPlot === true, xrefs: pictured, ...images, ...shxGiven },
+        !view,
       );
+
+      const { svg, min, max } = framed(pictures.model);
 
       // A view is drawn from its own corner, so only the whole picture can draw out of place,
       // unless the copy of tsdraft is from before that, which the view's own drawing judges.
       if (!view) diagnostics.push(...farFromOrigin(min, max, svg, width));
 
-      // Each layout's sheet. A copy of tsdraft from before layouts would draw model space for
-      // each, so it draws none. Two layouts of one name are one picture, the first's.
-      const drawnNames = new Set<string>();
-
-      const sheets =
-        library.viewportView === undefined || view
-          ? []
-          : (shown.layouts ?? []).flatMap((layout) => {
-              if (drawnNames.has(layout.name)) return [];
-              drawnNames.add(layout.name);
-
-              const options = {
-                layout: layout.name,
-                drawNoPlot: drawNoPlot === true,
-                xrefs: pictured,
-                ...images,
-                ...shxGiven,
-              };
-
-              const sheet = library.toSVG(shown, options);
-              const blank = layout.entities.length === 0 && layout.viewports.length === 0;
-
-              return [
-                { name: layout.name, svg: sheet, fonts: fontsOf(sheet), ...(blank && { blank }) },
-              ];
-            });
+      const sheets = pictures.layouts.map(({ name, svg: picture, blank }) => ({
+        name,
+        svg: picture,
+        fonts: fontsOf(picture),
+        ...(blank && { blank }),
+      }));
 
       // The one rectangle asked for, drawn with no margin around it.
       let viewed: WorkerResult["view"] = null;
@@ -338,7 +308,7 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
         },
       };
 
-      const layouts = layoutSummaries(library, shown);
+      const { layers, blocks, inserts, dimensions, layouts } = drawingSummaries(library, shown);
 
       const sizes =
         standard !== undefined && (!checked || refused)
@@ -354,10 +324,10 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
             );
 
       const listed = {
-        layers: layerSummaries(shown),
-        blocks: blockSummaries(library, shown),
-        inserts: insertSummaries(library, shown),
-        dimensions: dimensionSummaries(library, shown),
+        layers,
+        blocks,
+        inserts,
+        dimensions,
         xrefs: xrefSummaries(library, shown, given),
         layouts,
         ...(sizes !== undefined && { textSizes: sizes }),

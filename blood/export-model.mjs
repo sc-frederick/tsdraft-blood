@@ -150,19 +150,23 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
   request.set(options, at);
   const input = request.subarray(0, at + options.length);
 
+  // Model space and every viewport can repeat the same paths. Reserve
+  // for their expansion, with a cap on the speculative first allocation.
   const factor =
     settings.format === "picture"
       ? 5
-      : settings.format === "svg" || settings.format === "svg-read"
-        ? 4
-        : settings.format === "dxf"
-          ? 3
-          : settings.compress
-            ? 0.5
-            : 1.5;
+      : settings.format === "pictures"
+        ? 12
+        : settings.format === "svg" || settings.format === "svg-read"
+          ? 4
+          : settings.format === "dxf"
+            ? 3
+            : settings.compress
+              ? 0.5
+              : 1.5;
 
   const size = Math.min(
-    limit,
+    settings.format === "pictures" ? 32 * 1024 * 1024 : limit,
     65536 +
       Math.max(expanded, Math.ceil(factor * header.getUint32(0, true))) +
       header.getUint32(8, true),

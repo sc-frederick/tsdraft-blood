@@ -1,0 +1,94 @@
+// The standalone renderer reads only the supplied object of references.
+// A stored path is a key in that object, never a file to open.
+namespace tsdraft
+
+priv fn listed_source(root: std.json.DocNode, refs: Option<std.json.DocNode>, depth: u64,
+    mut tree: ListedTree) -> u64 fails { DrawingError } {
+    let drawing = listed_drawing(root,depth > 0)?
+    let children: Vec<ListedTarget> = []
+    let empty = read_json("{}")?
+    let sources = refs ?? empty.root()
+    if !sources.is_object() { fail drawing_error("Expected a map of xrefs") }
+    let names: Map<str,str> = Map.new()
+    let entries: Map<str,std.json.DocFields> = Map.new()
+    let items = sources.fields()
+    loop {
+        let cursor = items
+        let .Some(field) = items.next(sources) else { break }
+        let name = field.key_str()
+        if name.len() <= 1020 && lint_units16(name) <= 255 { names.insert(author_key(name),name.clone()) }
+        entries.insert(move name,cursor)
+    }
+    if depth > 0 { tree.looks += names.len() }
+
+    // Cache aliases of a stored path, just as the SVG scene shares the
+    // loaded drawing. Resolve a CAD name before falling back to its path.
+    let slots: Map<str,ListedTarget> = Map.new()
+    for x in drawing.refs {
+        let child = ListedTarget.Missing
+        if x.defined && depth < 16 && (depth == 0 || (x.attach && tree.looks <= 4096)) {
+            let source = names.get_cloned(author_key(x.name)) ?? x.path.clone()
+            if slots.get_cloned(source) is .Some(slot) { child = move slot }
+            else if entries.get_cloned(source) is .Some(cursor) {
+                let entry = cursor.next(sources) ?? fail drawing_error("Missing stored xref")
+                child = listed_given(entry.value,depth+1,mut tree)?
+                slots.insert(move source,child.clone())
+            }
+        }
+        children.push(move child)
+    }
+    let group = ListedGroup { model:tree.models.len(),children:move children }
+    tree.models.push(move drawing)
+    tree.groups.push(move group)
+    tree.groups.len()-1
+}
+
+priv fn listed_given(given: std.json.DocNode, depth: u64, mut tree: ListedTree) -> ListedTarget fails { DrawingError } {
+    let wrapped = given.get("drawing").is_some()
+    let drawing = given.get("drawing") ?? given
+    if !drawing.is_object() || !cad_field(drawing,"entities").is_array() ||
+        !cad_field(drawing,"layers").is_array() || !cad_field(drawing,"units").is_str() {
+        return .Missing
+    }
+    if wrapped {
+        for key in ["xrefs","images","underlays"] {
+            if given.get(key) is .Some(field) && !field.is_object() { return .Missing }
+        }
+    }
+    let units = listed_name(drawing,"units")?
+    let doc = read_json(standard_raw(drawing))?
+    if !validate_model(doc).is_empty() { return .Refused(units) }
+    let report = lint_decoded(doc)
+    if !report.complete { fail drawing_error("The supplied xref cannot be checked completely") }
+    for d in report.diagnostics {
+        if d.severity == "error" { return .Refused(units) }
+    }
+    let nested: Option<std.json.DocNode> = if wrapped { given.get("xrefs") } else { .None }
+    .Loaded(listed_source(drawing,nested,depth,mut tree)?)
+}
+
+priv fn listed_report(root: std.json.DocNode, refs: std.json.DocNode, summaries: std.json.DocNode,
+    options: std.json.DocNode) -> str fails { DrawingError } {
+    if !root.is_object() || !options.is_object() { fail drawing_error("Expected a drawing and report options") }
+    let tree = ListedTree {}
+    let _ = listed_source(root,.Some(refs),0,mut tree)?
+    let out = DxJson {}
+    out.put("xrefs",listed_xrefs(tree)?)
+    let layouts = cad_field(summaries,"layouts")
+    if listed_sizes(cad_str(root,"units"),layouts,options,true)? is .Some(sizes) { out.put("textSizes",sizes) }
+    if out.fields.len()+2 > DRAWING_JSON_LIMIT { fail drawing_error("Listing exceeds 64 MiB") }
+    out.json()
+}
+
+/// Complete the CLI report using the listed layouts in cli_drawing_summaries.
+/// Options accept ratio, paperUnits, minimum and issueSize, or a resolved
+/// standard. Set textSizes to false to suppress the optional table.
+pub fn cli_listed(model: std.json.Doc, refs: std.json.Doc, summaries: std.json.Doc,
+    options: std.json.Doc) -> str fails { DrawingError } {
+    if model.is_empty() || refs.is_empty() || summaries.is_empty() || options.is_empty() ||
+        model.raw().len > DRAWING_JSON_LIMIT || refs.raw().len > DRAWING_JSON_LIMIT ||
+        summaries.raw().len > DRAWING_JSON_LIMIT || options.raw().len > DRAWING_JSON_LIMIT {
+        fail drawing_error("Expected drawing report documents up to 64 MiB each")
+    }
+    listed_report(model.root(),refs.root(),summaries.root(),options.root())?
+}

@@ -2,7 +2,13 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p dist
-cp THIRD-PARTY-NOTICES.txt dist/
+cp THIRD-PARTY-NOTICES.txt ../docs/guide.md ../docs/command.md dist/
+if [ -f ../dist/builder.md ]; then
+    cp ../dist/builder.md dist/
+elif [ -d ../node_modules/typescript ]; then
+    (cd .. && mkdir -p dist && node scripts/builder-docs.ts)
+    cp ../dist/builder.md dist/
+fi
 blood build tsdraft.compress_page --release --opt 3 --emit cdylib --emit-header dist/tsdraft.h -o dist/tsdraft.so
 blood build tsdraft.compress_page --release --opt 3 --emit cdylib --target wasm32-unknown-unknown -o dist/tsdraft.wasm
 blood build tsdraft.main --release --opt 3 -o dist/tsdraft-blood

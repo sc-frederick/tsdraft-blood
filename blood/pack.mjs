@@ -117,7 +117,10 @@ export function readDrawingFile(chunks, name, options) {
   // wrapper. Positional parameters include optional arguments left out by
   // a caller, so the last argument always names the reference function.
   function dispatch(file, methods, dependency = "") {
-    renameSync(join(cli, file + ".js"), join(cli, "reference-" + file + ".js"));
+    const folder = dirname(join(cli, file));
+    const original = "reference-" + posix.basename(file) + ".js";
+    const entry = posix.relative(posix.dirname("cli/dist/" + file), "blood/node.js");
+    renameSync(join(cli, file + ".js"), join(folder, original));
 
     const exports = Object.entries(methods).map(([name, params]) => {
       const args = [params];
@@ -130,24 +133,90 @@ export function readDrawingFile(chunks, name, options) {
       if (name === "brief") args.push("relative");
 
       if (name === "workbookKey") args.push("realPath");
+
+      if (name === "docs") args.push("readBook");
+
+      if (name === "sizesFromReport") args.push("readReport");
       args.push("reference." + name);
 
       if (name === "xrefParts") args.push("reference.together");
+
+      if (file === "worker/summaries") {
+        return `export const ${name} = (${signature}) => library === installed
+  ? engine.${name}(${args.join(", ")})
+  : reference.${name}(${params});`;
+      }
 
       return `export const ${name} = (${signature}) => engine.${name}(${args.join(", ")});`;
     });
 
     writeFileSync(
       join(cli, file + ".js"),
-      `import { engine } from "../../blood/node.js";
-${dependency}import * as reference from "./reference-${file}.js";
-export * from "./reference-${file}.js";
+      `import { engine } from "${entry}";
+${dependency}import * as reference from "./${original}";
+export * from "./${original}";
 ${exports.join("\n")}
 `,
     );
   }
 
+  // A drawing may import another version or its own implementation of
+  // tsdraft. Only batch the calls on this package's exact module instance.
+  renameSync(join(cli, "worker/drawing-set.js"), join(cli, "worker/reference-set.js"));
+  writeFileSync(
+    join(cli, "worker/drawing-set.js"),
+    `import * as installed from "../../../blood/index.js";
+import { engine } from "../../../blood/node.js";
+import * as reference from "./reference-set.js";
+
+export function drawingPictures(library, drawing, options, sheets) {
+  if (sheets && library === installed) {
+    const pictures = engine.drawingPictures(drawing, { margin: 0, ...options });
+    if (pictures) {
+      for (const [i, sheet] of pictures.layouts.entries()) {
+        const layout = drawing.layouts[i];
+        if (layout.entities.length === 0 && layout.viewports.length === 0) sheet.blank = true;
+      }
+      return pictures;
+    }
+  }
+  return reference.drawingPictures(library, drawing, options, sheets);
+}
+
+export function drawingSummaries(library, drawing) {
+  if (library !== installed) return reference.drawingSummaries(library, drawing);
+  return engine.drawingSummaries(library, drawing, reference.drawingSummaries);
+}
+`,
+  );
+
   dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
+  dispatch("framed", { framed: "svg", fitted: "svg, width" });
+  dispatch("worker/diagnostics", { farFromOrigin: "min, max, svg, width, older" });
+  dispatch(
+    "worker/summaries",
+    {
+      textSizes: "library, units, layouts, ratio, paperUnits, minimum, issueSize",
+      xrefSummaries: "library, drawing, given",
+    },
+    `import * as installed from "../../../blood/index.js";\n`,
+  );
+  dispatch(
+    "docs",
+    { docs: "topic", sizesFromReport: "file" },
+    `import { readFileSync, statSync } from "node:fs";
+function readBook(name) {
+  const path = name === "builder" ? "dist/builder.md" : name === "command" ? "docs/command.md" : "docs/guide.md";
+  return readFileSync(new URL("../../" + path, import.meta.url));
+}
+
+function readReport(path) {
+  const stat = statSync(path);
+  if (!stat.isFile()) return;
+  return stat.size < 64 * 1024 * 1024 ? readFileSync(path) : null;
+}
+`,
+  );
   dispatch("mcp-protocol", { routeMcp: "line, host", renderInput: "options" });
   dispatch("font-metadata", { familyName: "bytes", capHeight: "bytes" });
   dispatch("font-choice", {

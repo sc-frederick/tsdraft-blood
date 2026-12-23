@@ -1,0 +1,109 @@
+namespace tsdraft
+
+priv fn summary_attributes(e: std.json.DocNode, block: SummaryBlock) -> str from {} fails { DrawingError } {
+    if block.tags.is_empty() { return "{}" }
+    let given: Map<str,str> = Map.new()
+    let source = e.get("attributes")
+    if source is .Some(attrs) && !attrs.is_null() {
+        if !attrs.is_object() { fail drawing_error("Expected insert attributes") }
+        let it = attrs.fields()
+        while it.next(attrs) is .Some(f) {
+            if !f.value.is_null() { given.insert(f.key_str(),standard_raw(f.value)) }
+        }
+    }
+    let values = DxJson {}
+    for (tag,default_value) in block.tags {
+        if given.get_view(tag) is .Some(value) { values.put(tag,value) }
+        else {
+            if source.is_some() && lint_has(["__proto__","constructor","toString","valueOf","hasOwnProperty","isPrototypeOf",
+                "propertyIsEnumerable","toLocaleString","__defineGetter__","__defineSetter__","__lookupGetter__","__lookupSetter__"],tag) {
+                fail drawing_error("Ambiguous inherited attribute")
+            }
+            values.put(tag,default_value)
+        }
+    }
+    values.json()
+}
+
+priv fn summary_insert(e: std.json.DocNode, index: u64, layer: str, mut s: SummaryIndex) -> str from {} fails { DrawingError } {
+    let name = summary_name(e,"block")?
+    let key = author_key(name)
+    s.placed.add(key)
+    let block = s.names.get_cloned(key)
+    let row = DxJson {}
+    row.put("entity","$index")
+    row.text("block",name)
+    row.flag("xref",block.is_none() && s.external.contains(key))
+    row.text("layer",layer)
+    row.put("id",rp_raw(e,"id"))
+    let at = e.get("at") ?? fail drawing_error("Expected insert location")
+    row.put("at",standard_raw(at))
+    row.put("scale",summary_default(e,"scale","[1,1]"))
+    row.put("rotation",summary_default(e,"rotation","0"))
+    if block is .Some(i) {
+        summary_spend(mut s,s.blocks[i].bytes)?
+        row.put("attributes",summary_attributes(e,s.blocks[i])?)
+    } else { row.put("attributes","{}") }
+    row.json()
+}
+
+// As in dimensionPicture, the public default font is independent of the
+// drawing's text style table. Keep the first label, above any second line.
+priv fn summary_read(e: std.json.DocNode, style: std.json.DocNode, angular: bool) -> (str,str) fails { DrawingError } {
+    let w = scene_scratch()
+    w.collect = true
+    let face = CadStyle { name:"",handle:"",face:0,font:cad_font("txt.shx")?.index,width:1.0,slant:0.0 }
+    let picture = cad_drawn_picture(mut w,e,style,face,1,"@")?
+    if picture.geometry.labels.is_empty() { fail drawing_error("Missing dimension text") }
+    let label = picture.geometry.labels[0].value
+    let value = if angular { picture.value*180.0/std.f64.PI } else { picture.value }
+    // The writer prepends its four-byte MTEXT alignment code.
+    let words = if label.is_empty() { "" } else { label[4..label.len()].clone() }
+    (lya_number(value)?,std.json.encode(words))
+}
+
+priv fn summary_dimension(e: std.json.DocNode, index: u64, layer: str, kind: str,
+    styles: std.json.DocNode, mut s: SummaryIndex) -> str from {} fails { DrawingError } {
+    let style = summary_name(e,"style")?
+    let key = author_key(style)
+    let row = DxJson {}
+    row.put("entity","$index")
+    row.put("id",rp_raw(e,"id"))
+    row.text("layer",layer)
+    row.text("kind",kind)
+    row.text("style",style)
+    let reading = ("null","null")
+    if s.styles.get_cloned(key) is .Some(cursor) {
+        let definition = cursor.next(styles) ?? fail drawing_error("Missing dimension style")
+        summary_spend(mut s,definition.raw_bytes().len())?
+        reading = summary_read(e,definition,kind == "angular") ?? ("null","null")
+    }
+    row.put("measurement",reading.0)
+    row.put("text",reading.1)
+    row.json()
+}
+
+priv fn summary_space(space: std.json.DocNode, styles: std.json.DocNode, mut s: SummaryIndex, model: bool) -> SummaryRows fails { DrawingError } {
+    let list = cad_field(space,"entities")
+    if !list.is_array() { fail drawing_error("Expected drawing entities") }
+    let rows = SummaryRows {}
+    let index: u64 = 0
+    let scan = list.elems()
+    while scan.next(list) is .Some(e) {
+        let layer = summary_name(e,"layer")?
+        if model { s.layers.add(layer) }
+        let kind = cad_str(e,"kind")
+        if kind == "insert" {
+            let row = summary_insert(e,index,layer,mut s)?
+            summary_spend(mut s,row.len()+1)?
+            rows.inserts.push(move row)
+        } else if (try kind.strip_suffix("-dimension")) is .Ok(short) &&
+            lint_has(["linear","aligned","radius","diameter","jogged-radius","angular","arc-length","ordinate"],short) {
+            let row = summary_dimension(e,index,layer,short,styles,mut s)?
+            summary_spend(mut s,row.len()+1)?
+            rows.dimensions.push(move row)
+        }
+        index += 1
+    }
+    rows
+}
