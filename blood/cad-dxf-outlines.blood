@@ -1,0 +1,211 @@
+namespace tsdraft
+
+// A leader attaches to the symbol's outline. Unlike the ordinary insert
+// box this excludes text and measures crossings of the base point's level.
+@derive(Copy)
+priv struct CadOutline {
+    priv box: GeoBox,
+    priv left: f64 = std.f64.INFINITY,
+    priv right: f64,
+}
+
+priv fn cad_segment(mut o: CadOutline, a: GeoPoint, b: GeoPoint) {
+    cad_include(mut o.box, a)
+    cad_include(mut o.box, b)
+    if (a.y > 0.0 && b.y > 0.0) || (a.y < 0.0 && b.y < 0.0) { return }
+    if a.y == b.y {
+        o.left = std.f64.min(o.left, std.f64.min(a.x, b.x))
+        o.right = std.f64.max(o.right, std.f64.max(a.x, b.x))
+    } else {
+        let x = a.x+(b.x-a.x)*(-a.y)/(b.y-a.y)
+        o.left = std.f64.min(o.left, x)
+        o.right = std.f64.max(o.right, x)
+    }
+}
+
+priv fn cad_outline_poly(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode) fails { DrawingError } {
+    let points = cad_field(e, "points")
+    let bulges = cad_field(e, "bulges")
+    let vertices = points.elems()
+    let arcs = bulges.elems()
+    let first = cad_pair(vertices.next(points) ?? fail drawing_error("Empty leader outline polyline"))
+    let a = first
+    let n = points.len()
+    let stop = if n > 2 && cad_bool(e, "closed") { n+1 } else { n }
+    for _ in 1..stop {
+        let b = if vertices.next(points) is .Some(pt) { cad_pair(pt) } else { first }
+        let bulge = if arcs.next(bulges) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+        if bulge == 0.0 { cad_segment(mut o, cad_map(m, a), cad_map(m, b)) }
+        else {
+            let dx = b.x-a.x
+            let dy = b.y-a.y
+            let chord = js_hypot(dx, dy)
+            if chord == 0.0 { fail drawing_error("Collapsed leader outline arc") }
+            let off = (1.0-bulge*bulge)/(2.0*bulge)*(chord/2.0)
+            let center = GeoPoint { x: (a.x+b.x)/2.0-dy/chord*off, y: (a.y+b.y)/2.0+dx/chord*off }
+            let radius = js_hypot(a.x-center.x, a.y-center.y)
+            let angle = js_atan2(a.y-center.y, a.x-center.x)
+            let sweep = 4.0*js_atan(bulge)
+            let last = cad_map(m, a)
+            for j in 1..33 {
+                let pt = cad_map(m, cad_shift(center, cad_vector(angle+sweep*j.to_f64()/32.0), radius))
+                cad_segment(mut o, last, pt)
+                last = pt
+            }
+        }
+        a = b
+    }
+}
+
+priv fn cad_outline_round(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode, ellipse: bool) {
+    let center = cad_point(e, "center")
+    let axis = cad_point(e, "majorAxis")
+    let ratio = cad_num(e, "ratio")
+    let radius = cad_num(e, "radius")
+    let start = if ellipse { cad_round(cad_num(e, "startParameter")) } else { cad_num(e, "startAngle") }
+    let finish = if ellipse { cad_round(cad_num(e, "endParameter")) } else { cad_num(e, "endAngle") }
+    let sweep = author_turn(finish-start)
+    if sweep == 0.0 { sweep = 360.0 }
+    let steps: u64 = if ellipse { 32 } else { 64 }
+    let last = center
+    for i in 0..steps+1 {
+        let d = cad_vector((start+sweep*i.to_f64()/steps.to_f64())*std.f64.PI/180.0)
+        let pt = if ellipse { GeoPoint { x: center.x+axis.x*d.x-axis.y*ratio*d.y, y: center.y+axis.y*d.x+axis.x*ratio*d.y } }
+            else { cad_shift(center, d, radius) }
+        let next = cad_map(m, pt)
+        if i != 0 { cad_segment(mut o, last, next) }
+        last = next
+    }
+}
+
+priv fn cad_outline_spline(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode) -> u64 fails { DrawingError } {
+    let fit = e.get("fitPoints").is_some()
+    let points = cad_field(e, if fit { "fitPoints" } else { "controlPoints" })
+    let degree = if fit { 3.0 } else { cad_num(e, "degree") }
+    if degree < 1.0 || degree > 11.0 || degree.round() != degree { fail drawing_error("Invalid leader spline degree") }
+    let d = degree.to_u64()
+    let knots: Vec<f64> = []
+    let poles: Vec<CurvePole> = []
+    if fit {
+        let extra = cad_flag(cad_bool(e, "closed"), 1).to_u64()
+        let n = points.len()+2+extra
+        let offset = 8*(n+4)
+        let size = offset+16*(n+extra)
+        let held = std.bytes.Bytes.zeroed(size)
+        cad_fit(e, points, extra, mut held, size)?
+        for i in 0..n+4 { knots.push(curve_number(held, 8*i)) }
+        for i in 0..n {
+            let pt = geo_point(held, offset+16*i)
+            poles.push(CurvePole { x: pt.x, y: pt.y, w: 1.0 })
+        }
+    } else {
+        let list = cad_field(e, "knots")
+        let weights = cad_field(e, "weights")
+        let values = list.elems()
+        let it = points.elems()
+        let ws = weights.elems()
+        while values.next(list) is .Some(k) { knots.push(k.as_f64() ?? 0.0) }
+        while it.next(points) is .Some(item) {
+            let weight = if ws.next(weights) is .Some(w) { w.as_f64() ?? 0.0 } else { 1.0 }
+            let pt = cad_pair(item)
+            poles.push(CurvePole { x: pt.x*weight, y: pt.y*weight, w: weight })
+        }
+    }
+    if poles.len() <= d || knots.len() != poles.len()+d+1 { fail drawing_error("Invalid leader spline knots") }
+    let count: u64 = 0
+    let last = GeoPoint { x: 0.0, y: 0.0 }
+    for i in d..poles.len() {
+        let a = knots[i]
+        let b = knots[i+1]
+        if b <= a { continue }
+        for j in 0..9 {
+            if count != 0 && j == 0 { continue }
+            let t = a+(b-a)*j.to_f64()/8.0
+            let sample = curve_blossom(knots, poles, d, i, t, t, 0)
+            if sample.w <= 0.0 { fail drawing_error("Invalid leader spline weight") }
+            let pt = cad_map(m, GeoPoint { x: sample.x/sample.w, y: sample.y/sample.w })
+            if count != 0 { cad_segment(mut o, last, pt) }
+            last = pt
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn cad_leader_block(p: CadPlan, name: str) -> u64 fails { DrawingError } {
+    let .Some(i) = p.by_name.get_cloned(author_key(name)) else { fail drawing_error("Unknown leader block $name") }
+    if p.blocks[i].xref { fail drawing_error("External reference as leader block") }
+    i
+}
+
+priv fn cad_outline(mut w: CadFile, root: std.json.DocNode, p: CadPlan, index: u64) -> CadOutline fails { DrawingError } {
+    while w.outlines.len() < p.blocks.len() { w.outlines.push(.None) }
+    if w.outlines[index] is .Some(known) { return known }
+    let blocks = cad_field(root, "blocks")
+    let base = p.blocks[index].base
+    let matrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: -base.x, y: -base.y }
+    let o = CadOutline { box: cad_empty(), right: -std.f64.INFINITY }
+    let pending: Vec<(u64, CadMatrix, u64)> = [(index, matrix, 0)]
+    let read: u64 = 0
+    loop {
+        let (i, m, depth) = pending.pop() ?? break
+        let cursor = p.blocks[i].cursor
+        let block = cursor.next(blocks) ?? fail drawing_error("Missing leader symbol definition")
+        let list = cad_field(block, "entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            let kind = cad_str(e, "kind")
+            read += 1
+            for key in ["points","fitPoints","controlPoints","knots","weights"] { read += cad_count(e, key) }
+            if read > 4096 || read > w.outline_budget { fail drawing_error("Leader outline exceeds geometry limit") }
+            match kind {
+                "line" => cad_segment(mut o, cad_map(m, cad_point(e, "from")), cad_map(m, cad_point(e, "to"))),
+                "polyline" => cad_outline_poly(mut o, m, e)?,
+                "circle" | "arc" => cad_outline_round(mut o, m, e, false),
+                "ellipse" => { cad_outline_round(mut o, m, e, true); read += 33 },
+                "spline" => { read += cad_outline_spline(mut o, m, e)? },
+                "insert" => {
+                    if depth >= 8 { fail drawing_error("Leader symbol nesting exceeds eight levels") }
+                    let j = cad_leader_block(p, cad_str(e, "block"))?
+                    let at = cad_point(e, "at")
+                    let inner = p.blocks[j].base
+                    let t = cad_matrix(at, cad_point(e, "scale", 1.0), cad_num(e, "rotation"), inner)
+                    t.x = at.x-(t.a*inner.x+t.c*inner.y)
+                    t.y = at.y-(t.b*inner.x+t.d*inner.y)
+                    pending.push((j, cad_compose(m, t), depth+1))
+                },
+                _ => {},
+            }
+        }
+    }
+    if read > w.outline_budget { fail drawing_error("Leader outline work limit exceeded") }
+    w.outline_budget -= read
+    if o.box.low.x > o.box.high.x { cad_include(mut o.box, GeoPoint { x: 0.0, y: 0.0 }) }
+    w.outlines[index] = .Some(o)
+    o
+}
+
+
+priv fn cad_leader_attributes(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, b: CadBlock) fails { DrawingError } {
+    let cursor = b.cursor
+    let block = cursor.next(cad_field(root, "blocks")) ?? fail drawing_error("Missing leader attribute definition")
+    let values: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if e.get("attributes") is .Some(set) {
+        let fields = set.fields()
+        while fields.next(set) is .Some(f) { values.insert(f.key_str(), f.value.as_str() ?? "") }
+    }
+    let defs = cad_field(block, "attributes")
+    cad_write_word(mut w, cad_count(block, "attributes"))
+    let it = defs.elems()
+    let used: u64 = 0
+    while it.next(defs) is .Some(d) {
+        let tag = cad_str(d, "tag")
+        let value = if values.get_cloned(tag) is .Some(v) { used += 1; v } else { cad_str(d, "value") }
+        let _ = author_text(value, false)?
+        cad_write_name(mut w, cad_attribute_handle("attdef:", b.name, tag))
+        cad_write_string(mut w, value)
+        w.capacity += 64
+        cad_write_check(w)?
+    }
+    if used != values.len() { fail drawing_error("Unknown leader attribute for ${b.name}") }
+}

@@ -102,9 +102,7 @@ priv fn cad_leader_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fa
             let name = cad_str(s, "name", "Standard")
             let handle = cad_hash("leader-style:", name)
             if pass == 0 { cad_write_entry(mut w, cad_escape(name), handle); cad_write_claim(mut w, handle); continue }
-            if s.get("block").is_some() {
-                fail drawing_error("Native R2018 does not yet support block leaders")
-            }
+            let content: Option<u64> = if s.get("block").is_some() { .Some(cad_leader_block(p, cad_str(s, "block"))?) } else { .None }
             let scale = cad_round(cad_num(s, "scale", 1.0))
             let attach = cad_attachment(cad_str(s, "attachment", "first-line"))?.to_f64()
             let vertical = if cad_str(s, "verticalAttachment") == "line" { 10.0 } else { 9.0 }
@@ -113,7 +111,7 @@ priv fn cad_leader_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fa
             cad_write_owned(mut w, handle, dict)
             cad_write_group(mut w, 100, "AcDbMLeaderStyle")
             cad_write_field(mut w, 179, 2.0)
-            cad_write_field(mut w, 170, 2.0)
+            cad_write_field(mut w, 170, if content.is_some() { 1.0 } else { 2.0 })
             cad_write_field(mut w, 171, 1.0)
             cad_write_field(mut w, 172, 0.0)
             cad_write_field(mut w, 90, 2.0)
@@ -142,6 +140,7 @@ priv fn cad_leader_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fa
             cad_write_field(mut w, 292, if cad_bool(s, "frame") { 1.0 } else { 0.0 })
             cad_write_field(mut w, 297, 0.0)
             cad_write_field(mut w, 46, 0.18*scale)
+            if content is .Some(j) { cad_write_group(mut w, 343, p.blocks[j].record) }
             cad_write_field(mut w, 94, -1056964608.0)
             for code in [47u64, 49, 140] { cad_write_field(mut w, code, cad_round(cad_num(s, "blockScale", 1.0))) }
             cad_write_field(mut w, 293, 1.0)
@@ -228,8 +227,11 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     let s = cursor.next(cad_field(root, "leaderStyles")) ?? root
     let head = cad_arrow(s)?
     let curved = cad_str(e, "shaft", cad_str(s, "shaft")) == "curved"
-    if e.get("block").is_some() || e.get("text").is_none() {
-        fail drawing_error("Native R2018 requires leaders with text")
+    let content: Option<u64> = .None
+    if e.get("text").is_none() {
+        content = .Some(cad_leader_block(p, cad_str(e, "block", cad_str(s, "block")))?)
+    } else if e.get("block").is_some() || e.get("attributes").is_some() {
+        fail drawing_error("A leader cannot mix text with a block or its attributes")
     }
     let shafts = cad_field(e, "shafts")
     let .Some(first) = shafts.at(0) else { fail drawing_error("Missing leader shaft") }
@@ -244,7 +246,7 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     let dir: f64 = if side == "right" || side == "above" { 1.0 } else { -1.0 }
     let attach = cad_attachment(cad_str(e, "attachment", cad_str(s, "attachment", "first-line")))?
     let va: u8 = if cad_str(e, "verticalAttachment", cad_str(s, "verticalAttachment")) == "line" { 10 } else { 9 }
-    let frame = cad_bool(e, "frame", cad_bool(s, "frame"))
+    let frame = content.is_none() && cad_bool(e, "frame", cad_bool(s, "frame"))
     let height = cad_leader_scaled(e, s, "textHeight", 0.0)
     let arrow = cad_leader_scaled(e, s, "arrowSize", 0.0)
     let gap = cad_leader_scaled(e, s, "gap", 0.0)
@@ -254,41 +256,70 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     let far = cad_count(e, "farShafts") > 0
     let text = cad_style(p, cad_str(e, "textStyle", cad_str(s, "textStyle", "Standard")))?
     let align: u8 = if vertical { if wraps { 0 } else { 1 } } else if dir > 0.0 { 0 } else { 2 }
-    let list = cad_field(e, "text")
-    let lines = list.elems()
-    let values: Vec<str> = []
-    while lines.next(list) is .Some(line) { values.push(line.as_str() ?? "") }
-    let value = std.text.join(values, "\\P")
-    if !vertical && attach == 8 { value = "\\L$value" }
-    let l = cad_layout(p.styles[text], value, CadNote { height, width, align })?
-    let wide = l.widest
-    let bottom = l.frame.low.y
-    let line = height + std.f64.max(0.0, l.baseline-bottom)
-    let above = [0.0f64, line/2.0, -bottom/2.0, -bottom-line/2.0, -bottom, -l.baseline+0.2*height, 1.2*height, line, 1.2*height]
-    let x = at.x + dir*(landing+gap)
-    let location = GeoPoint { x, y: at.y + above[attach.to_u64()] }
-    let base = GeoPoint { x: if dir > 0.0 { at.x + landing } else { x-wide-gap }, y: at.y }
-    if vertical {
-        location.x = if wraps { at.x-wide/2.0 } else { at.x }
-        location.y = if dir > 0.0 { at.y+gap-bottom } else { at.y-gap }
-        base = if dir > 0.0 { at } else { GeoPoint { x: at.x, y: location.y+bottom-gap } }
-        if va == 10 {
-            for sign in [-1.0f64, 1.0] { cad_include(mut box, GeoPoint { x: at.x+sign*wide/2.0, y: at.y }) }
-        }
-    } else if !frame && (attach == 5 || attach == 6 || attach == 8) {
-        cad_include(mut box, GeoPoint { x: x + dir*wide, y: at.y })
-    }
-    location = cad_rounded(location)
     let (color, factor) = cad_mask(e)?
-    let unit = GeoPoint { x: 1.0, y: 0.0 }
-    cad_add_box(mut box, l.ink, location, unit)
-    if frame || factor != 0.0 {
-        let left = -wide*align.to_f64()/2.0
-        let rect = GeoBox { low: GeoPoint { x: left, y: bottom }, high: GeoPoint { x: left+wide, y: l.frame.high.y } }
-        cad_add_box(mut box, rect, location, unit, std.f64.max(if frame { gap } else { 0.0 }, (factor-1.0)*height))
+    let insertion = content.is_some() && cad_str(s, "blockConnection") == "insertion"
+    let scale = cad_round(cad_num(s, "blockScale", 1.0))*cad_round(cad_num(s, "scale", 1.0))
+    let location = at
+    let base = at
+    let other = at
+    let value = ""
+    if content is .Some(i) {
+        if vertical || wraps || factor != 0.0 { fail drawing_error("Block leaders require horizontal placement without wrapping or masks") }
+        cad_positive(scale, "leader block scale")?
+        let outline = cad_outline(mut w, root, p, i)?
+        let cross = insertion && outline.left <= outline.right
+        let lo = outline.box.low
+        let hi = outline.box.high
+        let left = if cross { outline.left } else { lo.x }
+        let right = if cross { outline.right } else { hi.x }
+        let x = at.x+dir*landing-(if dir > 0.0 { left } else { right })*scale
+        let y = if cross { at.y } else { at.y-(lo.y+hi.y)/2.0*scale }
+        let low = GeoPoint { x: x+lo.x*scale, y: y+lo.y*scale }
+        let high = GeoPoint { x: x+hi.x*scale, y: y+hi.y*scale }
+        cad_include(mut box, low)
+        cad_include(mut box, high)
+        location = cad_rounded(GeoPoint { x, y })
+        base = GeoPoint { x: x+left*scale, y: at.y }
+        other = GeoPoint { x: (if dir > 0.0 { high.x } else { low.x })+dir*landing, y: at.y }
+    } else {
+        let list = cad_field(e, "text")
+        let lines = list.elems()
+        let values: Vec<str> = []
+        while lines.next(list) is .Some(line) { values.push(line.as_str() ?? "") }
+        value = std.text.join(values, "\\P")
+        if !vertical && attach == 8 { value = "\\L$value" }
+        let l = cad_layout(p.styles[text], value, CadNote { height, width, align })?
+        let wide = l.widest
+        let bottom = l.frame.low.y
+        let line = height + std.f64.max(0.0, l.baseline-bottom)
+        let above = [0.0f64, line/2.0, -bottom/2.0, -bottom-line/2.0, -bottom, -l.baseline+0.2*height, 1.2*height, line, 1.2*height]
+        let x = at.x + dir*(landing+gap)
+        location = GeoPoint { x, y: at.y + above[attach.to_u64()] }
+        base = GeoPoint { x: if dir > 0.0 { at.x + landing } else { x-wide-gap }, y: at.y }
+        if vertical {
+            location.x = if wraps { at.x-wide/2.0 } else { at.x }
+            location.y = if dir > 0.0 { at.y+gap-bottom } else { at.y-gap }
+            base = if dir > 0.0 { at } else { GeoPoint { x: at.x, y: location.y+bottom-gap } }
+            if va == 10 {
+                for sign in [-1.0f64, 1.0] { cad_include(mut box, GeoPoint { x: at.x+sign*wide/2.0, y: at.y }) }
+            }
+        } else if !frame && (attach == 5 || attach == 6 || attach == 8) {
+            cad_include(mut box, GeoPoint { x: x + dir*wide, y: at.y })
+        }
+        location = cad_rounded(location)
+        let unit = GeoPoint { x: 1.0, y: 0.0 }
+        cad_add_box(mut box, l.ink, location, unit)
+        if frame || factor != 0.0 {
+            let left = -wide*align.to_f64()/2.0
+            let rect = GeoBox { low: GeoPoint { x: left, y: bottom }, high: GeoPoint { x: left+wide, y: l.frame.high.y } }
+            cad_add_box(mut box, rect, location, unit, std.f64.max(if frame { gap } else { 0.0 }, (factor-1.0)*height))
+        }
+        other = if vertical {
+            GeoPoint { x: at.x, y: location.y + (if dir > 0.0 { l.frame.high.y+gap } else { bottom-gap }) }
+        } else { GeoPoint { x: location.x + dir*wide + dir*(gap+landing), y: at.y } }
     }
     w.capacity += 2048
-    cad_write_byte(mut w, cad_flag(vertical, 4) | cad_flag(curved, 8) | cad_flag(!head.is_empty(), 64) | cad_flag(frame, 16) | cad_flag(side == "left", 32) | cad_flag(far, 128))
+    cad_write_byte(mut w, cad_flag(content.is_some(), 1) | cad_flag(insertion, 2) | cad_flag(vertical, 4) | cad_flag(curved, 8) | cad_flag(!head.is_empty(), 64) | cad_flag(frame, 16) | cad_flag(side == "left", 32) | cad_flag(far, 128))
     cad_write_byte(mut w, attach)
     cad_write_byte(mut w, va)
     cad_write_name(mut w, p.styles[text].handle)
@@ -296,26 +327,30 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     cad_write_number(mut w, height)
     cad_write_number(mut w, arrow)
     cad_write_number(mut w, gap)
-    cad_write_byte(mut w, align+1)
-    cad_write_byte(mut w, if wraps { 1 } else if vertical { if dir > 0.0 { 8 } else { 2 } } else { align+1 })
-    cad_write_string(mut w, cad_escape(value))
-    cad_write_point(mut w, location)
-    cad_write_number(mut w, width)
-    cad_write_number(mut w, cad_held_color(e)?)
-    cad_write_byte(mut w, if factor == 0.0 { 0 } else if color == 0 { 1 } else { 2 })
-    cad_write_number(mut w, if color == 0 { -1073741824.0 } else { -1023410176.0 + color.to_f64() })
-    cad_write_number(mut w, factor)
+    if content is .Some(i) {
+        cad_write_name(mut w, p.blocks[i].record)
+        cad_write_point(mut w, location)
+        cad_write_number(mut w, scale)
+        w.capacity += 384
+    } else {
+        cad_write_byte(mut w, align+1)
+        cad_write_byte(mut w, if wraps { 1 } else if vertical { if dir > 0.0 { 8 } else { 2 } } else { align+1 })
+        cad_write_string(mut w, cad_escape(value))
+        cad_write_point(mut w, location)
+        cad_write_number(mut w, width)
+        cad_write_number(mut w, cad_held_color(e)?)
+        cad_write_byte(mut w, if factor == 0.0 { 0 } else if color == 0 { 1 } else { 2 })
+        cad_write_number(mut w, if color == 0 { -1073741824.0 } else { -1023410176.0 + color.to_f64() })
+        cad_write_number(mut w, factor)
+    }
     cad_write_point(mut w, cad_pair(first.at(0) ?? first))
     cad_write_number(mut w, landing)
     let reach = if vertical { 0.0 } else { landing }
     cad_leader_root(mut w, shafts, at, dir, arrow, reach, curved, head, mut box)?
     if far {
-        let other = if vertical {
-            GeoPoint { x: at.x, y: location.y + (if dir > 0.0 { l.frame.high.y+gap } else { bottom-gap }) }
-        } else { GeoPoint { x: location.x + dir*wide + dir*(gap+landing), y: at.y } }
         cad_leader_root(mut w, cad_field(e, "farShafts"), cad_rounded(other), -dir, arrow, reach, curved, head, mut box)?
     }
-    let flags: u64 = 279552
+    let flags: u64 = if content.is_some() { (1 << 10) | (1 << 19) | (1 << 21) | (1 << 22) } else { 279552 }
     for (field, bit) in [("shaft", 1u64), ("gap", 32), ("landing", 128), ("arrowSize", 512), ("textStyle", 2048),
         ("attachment", 33558528), ("textHeight", 65536), ("frame", 131072), ("verticalAttachment", 805306368)] {
         if e.get(field).is_some() { flags |= bit }
@@ -326,4 +361,5 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     cad_write_word(mut w, flags)
     cad_write_name(mut w, p.by_block)
     if !head.is_empty() { cad_write_name(mut w, cad_hash("block:", head)) }
+    if content is .Some(i) { cad_leader_attributes(mut w, root, e, p.blocks[i])? }
 }

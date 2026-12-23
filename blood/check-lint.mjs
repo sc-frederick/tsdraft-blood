@@ -196,6 +196,43 @@ export function* lintCases() {
     ],
   };
   yield { ...drawing, entities: [dimension, leader] };
+  const arrows = ["dot", "open", "none"];
+  yield {
+    ...plate,
+    layouts: [],
+    leaderStyles: arrows.map((arrowhead, i) => ({
+      ...plate.leaderStyles[0],
+      name: "L" + i,
+      arrowhead,
+    })),
+    entities: arrows.map((_, i) => ({
+      ...leader,
+      style: "L" + i,
+      shaft: "curved",
+      shafts: [
+        [
+          [0, -2],
+          [-5, 4],
+          [1, 4],
+          [-1, 7],
+        ],
+      ],
+    })),
+  };
+  const symbol = { kind: "leader", layer: "0", style: "NOTE", at: [2, 2], shafts: [[[1, 1]]] };
+  yield {
+    ...plate,
+    layouts: [],
+    leaderStyles: [
+      { ...plate.leaderStyles[0], block: "BORE", blockScale: 0.5, blockConnection: "insertion" },
+    ],
+    entities: [
+      symbol,
+      { ...symbol, block: "OTHER" },
+      { ...symbol, frame: true },
+      { ...symbol, attributes: { UNKNOWN: "1" } },
+    ],
+  };
   yield {
     ...plate,
     entities: [
@@ -364,6 +401,7 @@ export function* lintCases() {
   };
 
   const hatch = { kind: "hatch", layer: "0", loops: [{ points: tri }] };
+
   const tag = {
     layer: "0",
     tag: "NOTE",
@@ -374,6 +412,7 @@ export function* lintCases() {
     height: 0.2,
     width: 2,
   };
+
   yield {
     ...drawing,
     blocks: [{ name: "BORE", attributes: [tag], entities: [circle] }],
