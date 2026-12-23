@@ -70,7 +70,7 @@ export function mediaSnapshot(drawing) {
     return values;
   }
 
-  function list(values, convert, media = false) {
+  function list(values, convert, media = false, geometry = false) {
     if (
       isProxy(values) ||
       !Array.isArray(values) ||
@@ -95,15 +95,23 @@ export function mediaSnapshot(drawing) {
       }
     }
 
-    if (Reflect.ownKeys(values).length !== keys) throw unread;
+    if (Reflect.ownKeys(values).length !== keys) {
+      // Drawable points, pixel sizes and clips require plain indexed
+      // slots only. Never inspect an extra property or invoke an iterator.
+      if (!geometry) throw unread;
+      changed = true;
+
+      return null;
+    }
 
     return out;
   }
 
-  function field(value, depth = 2) {
+  function field(value, geometry, depth = 2) {
     if (isProxy(value)) throw unread;
 
-    if (depth && Array.isArray(value)) return list(value, (v) => field(v, depth - 1), true);
+    if (depth && Array.isArray(value))
+      return list(value, (v) => field(v, geometry, depth - 1), true, geometry);
 
     if (value !== undefined && (!isNumber(value) || Number.isFinite(value))) return value;
     changed = true;
@@ -150,7 +158,7 @@ export function mediaSnapshot(drawing) {
       if (key === "invertClip" && isNumber(value) && !Number.isFinite(value)) {
         changed = true;
         copy[key] = Boolean(value);
-      } else copy[key] = field(value);
+      } else copy[key] = field(value, ["pixels", "pageSize", "at", "clip"].includes(key));
     }
 
     return copy;

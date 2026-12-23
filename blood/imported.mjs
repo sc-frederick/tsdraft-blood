@@ -62,11 +62,13 @@ function pages(value, budget) {
 
 // walkXrefs gives every CLI attachment the entire name dictionary,
 // including itself. Only the listed links, minus nested overlays, form
-// the picture's tree. Leave real cycles and shared conversions to the
-// live identity cache. Never serialize the caller's graph wholesale.
-function attachments(host, library, reference, mode) {
+// the picture's tree. A host appearing as an xref is a new conversion.
+// Repeated raw reads at the root can share field decisions. Leave cycles
+// and shared subtrees to the live identity cache.
+function attachments(host, library, reference, mode, sources) {
   if (library === undefined) return;
-  const seen = new Set();
+  const seen = new Map();
+  let count = 0;
   const maps = new Map();
   const budget = { left: max };
 
@@ -120,13 +122,27 @@ function attachments(host, library, reference, mode) {
       if (wrapped && Object.keys(entry).some((k) => !wrapper.has(k))) throw decline;
       const read = wrapped ? entry.read : entry;
 
-      if (depth >= 16 || seen.size >= 256 || read === host || seen.has(read)) throw decline;
-      seen.add(read);
+      if (depth >= 16 || ++count > 256 || (read === host && mode !== "render")) throw decline;
+      const prior = seen.get(read);
+
+      if (prior) {
+        if (!sources || wrapped || depth || !prior.raw) throw decline;
+
+        // Count every serialized copy against both limits. The source
+        // identifier never comes from a caller's wrapper or a file hash.
+        if ((budget.left -= prior.length) < 0) throw decline;
+        sources[name] = sources[prior.name] = prior.id;
+        result[name] = { read };
+        continue;
+      }
+
       // Validate each read separately so hidden style metrics and unknown
       // undefined properties in a child cannot disappear into the request.
       const bytes = readSource(read, reference);
 
       if (!bytes || (budget.left -= bytes.length) < 0) throw decline;
+
+      seen.set(read, { name, id: count, length: bytes.length, raw: !depth && !wrapped });
 
       if (mode === "text") {
         // Preview targets are keyed by entity identity. The wire format
@@ -297,14 +313,17 @@ export function presentation(options, format, source, reference) {
     if (Object.hasOwn(style, key) && style[key] !== undefined && !isString(style[key])) return;
   }
 
+  if (source && assets !== undefined) return;
   const config = { format, ...style };
+  const sources = Object.create(null);
+  const library = source && attachments(source, xrefs, reference, "render", sources);
+
+  if (Object.keys(sources).length) config.fieldSources = sources;
   const flags = readBytes(config, true);
 
   if (!flags || flags.length > 2 * 1024 * 1024) return;
 
   if (source) {
-    if (assets !== undefined) return;
-    const library = attachments(source, xrefs, reference, "render");
     const refs = library && readBytes(library, true);
 
     if (library && !refs) return;

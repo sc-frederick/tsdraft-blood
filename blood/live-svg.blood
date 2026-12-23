@@ -27,13 +27,40 @@ priv fn live_svg_drawable(e: std.json.DocNode,pdf: bool) -> bool {
 
 // An image is transparent only for boolean true. Inversion is tested
 // only when there is a clip, and follows JavaScript's truth test there.
-priv fn live_svg_flags(e: std.json.DocNode,pdf: bool,magnitude: bool = false) -> str {
+priv fn live_svg_flags(e: std.json.DocNode,pdf: bool,svg: bool,checking: bool = false) -> str fails { DrawingError } {
     let out = DxJson {}
+    if svg && !checking && (try author_path(cad_str(e,"path"),false)).is_err() {
+        if e.get("_livePath").is_some() { fail drawing_error("Unexpected live path marker") }
+        out.flag("_livePath",true)
+    }
+    let project = svg && checking
+    let magnitude = checking && !pdf && e.get("clip").is_none()
     let it = e.fields()
     while it.next(e) is .Some(f) {
         let key = f.key_str()
         let v = f.value
-        if magnitude && (key == "width" || key == "height") { out.num(key,cad_num(e,key).abs()) }
+        // Only the validation copy is projected into file-writable
+        // geometry. The scene keeps the original path and every vertex.
+        if project && key == "path" {
+            let path = cad_str(e,key)
+            // A file needs a relative, nonempty name. A live lookup
+            // accepts absolute and empty keys too. Escape percent before
+            // the drive colon so pixel checks still distinguish paths.
+            let escaped = path.replace("%","%25").replace(":","%3A")
+            out.text(key,"./$escaped")
+        } else if project && key == "pageSize" && pdf {
+            let size = cad_point(e,key)
+            out.put(key,"[${model_number(size.x.max(0.000001))},${model_number(size.y.max(0.000001))}]")
+        } else if project && key == "clip" {
+            // The file clip needs distinct written corners and at most
+            // 10,000 points. SVG also draws coincident or longer paths.
+            if v.len() > 65536 { fail drawing_error("Live clip exceeds point limit") }
+            let points = v.elems()
+            while points.next(v) is .Some(point) {
+                if lint_far(point) { fail drawing_error("Live clip coordinate exceeds limit") }
+            }
+        } else if project && key == "invertClip" { continue }
+        else if magnitude && (key == "width" || key == "height") { out.num(key,cad_num(e,key).abs()) }
         else if key == "transparent" && !pdf { out.flag(key,v.as_bool() ?? false) }
         else if pdf && key == "monochrome" { out.flag(key,v.as_bool() ?? false) }
         else if pdf && key == "on" { out.flag(key,v.as_bool() ?? true) }
@@ -104,7 +131,7 @@ priv fn live_breaks(e: std.json.DocNode,value: str) -> (str,str) fails { Drawing
 // Keep a second copy with empty slots so data-entity indices, including
 // those shown by a viewport, still name the caller's original entities.
 // Only this walk can create a slot. Caller-supplied nulls fail validation.
-priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64) -> (str,str) fails { DrawingError } {
+priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -> (str,str) fails { DrawingError } {
     if !n.is_object() || left == 0 { fail drawing_error("Expected a bounded SVG space") }
     left -= 1
     let blocks = root && (cad_count(n,"blocks") > 0 || cad_count(n,"xrefs") > 0)
@@ -131,7 +158,7 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64) -> (str,str
         let it = list.elems()
         while it.next(list) is .Some(e) {
             if key != "entities" {
-                let (a,b) = live_svg_space(e,false,mut left)?
+                let (a,b) = live_svg_space(e,false,mut left,svg)?
                 kept.push(move a)
                 placed.push(move b)
                 continue
@@ -169,13 +196,14 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64) -> (str,str
                 placed.push(slot.json())
                 continue
             }
-            let value = if media { live_svg_flags(e,pdf) } else { standard_raw(e) }
+            let value = if media { live_svg_flags(e,pdf,svg)? } else { standard_raw(e) }
             // A reflection changes only the sign of the basis vectors
             // for an unclipped image. Require both magnitudes and all
             // other properties to pass the ordinary writer's checks.
-            if kind == "image" && e.get("clip").is_none() &&
-                (cad_num(e,"width") < 0.0 || cad_num(e,"height") < 0.0) {
-                kept.push(live_svg_flags(e,false,true))
+            let mirrored = kind == "image" && e.get("clip").is_none() &&
+                (cad_num(e,"width") < 0.0 || cad_num(e,"height") < 0.0)
+            if mirrored || (media && svg) {
+                kept.push(live_svg_flags(e,pdf,svg,true)?)
             } else { kept.push(value.clone()) }
             placed.push(move value)
         }
@@ -203,16 +231,19 @@ priv fn live_svg_model(text: str,refs: [u8],files: [u8],node: std.json.DocNode) 
     if validate_model(doc).is_empty() && (try export_check(doc,true)).is_ok() {
         return live_svg_picture(doc,refs,files,node)?
     }
-    let slots = live_media_slots(doc)?
+    let slots = live_media_slots(doc,true)?
     let shown = read_json(slots)?
     live_svg_picture(shown,refs,files,node)?
 }
 
 // Share the same repair bounds and validation for live SVG and PDF.
-priv fn live_media_slots(doc: std.json.Doc) -> str fails { DrawingError } {
+priv fn live_media_slots(doc: std.json.Doc,svg: bool = false) -> str fails { DrawingError } {
     if doc.raw().len > 4194304 { fail drawing_error("Unvalidated SVG drawing exceeds 4 MiB") }
     let left: u64 = 65536
-    let (filtered,slots) = live_svg_space(doc.root(),true,mut left)?
+    // Blocks retain their original media paths. Only project file keys
+    // when every image in the document participates in the same check.
+    let flat = svg && cad_count(doc.root(),"blocks") == 0
+    let (filtered,slots) = live_svg_space(doc.root(),true,mut left,flat)?
     let checked = decode_model(filtered) ?? fail drawing_error("Invalid live SVG model")
     export_check(checked,true)?
     slots

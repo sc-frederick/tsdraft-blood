@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { checkDrawingRead, createDrawing, toDXF, toPDF, toSVG } from "../src/index.ts";
+import { checkDrawingRead, createDrawing, readPicture, toDXF, toPDF, toSVG } from "../src/index.ts";
 import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
 import { readDXFNow } from "../src/read/dxf.ts";
 import { pictureDrawing } from "../src/read/picture.ts";
@@ -12,6 +12,7 @@ import { fileMap, liveOutput } from "./live-output.mjs";
 // would let its fallback mask a refusal by Blood.
 export function checkLiveRender(call) {
   const render = liveOutput(call);
+  checkReadFields(call);
 
   const strict = (drawing, assets, format = "svg") =>
     outputBytes(
@@ -193,6 +194,45 @@ export function checkLiveRender(call) {
     assert.equal(strict(underlay), undefined);
   }
 
+  // File naming and clip precision rules do not govern live lookup or
+  // screen geometry. The strict writer still rejects every such model.
+  for (const entity of [
+    { ...image, path: "" },
+    { ...image, path: "C:\\photos\\a.png" },
+    { ...plan, path: "/files/plan.pdf" },
+    { ...plan, pageSize: [1e-7, 1e-7] },
+    {
+      ...image,
+      clip: [
+        [1, 1],
+        [1, 1],
+      ],
+      invertClip: true,
+    },
+    {
+      ...plan,
+      clip: [
+        [1, 1],
+        [1, 1],
+        [1, 1],
+      ],
+    },
+    { ...image, clip: Array.from({ length: 10001 }, (_, i) => [i, i % 2]) },
+  ]) {
+    const model = { ...drawing, entities: [entity] };
+    compare(model, {});
+
+    if (entity.kind === "image") compare(model, { images: { [entity.path]: pixels } });
+    assert.equal(strict(model), undefined);
+    assert.equal(render("dxf", model), undefined);
+  }
+
+  const absolute = { ...image, path: "C:\\a.png" };
+  const markedImage = { ...drawing, entities: [{ ...absolute, _livePath: true }] };
+  assert.equal(render("svg", markedImage), undefined);
+  assert.equal(render("dxf", markedImage), undefined);
+  const disagree = { ...absolute, path: "C:/a.png", pixels: [5, 3] };
+  assert.equal(render("svg", { ...drawing, entities: [absolute, disagree] }), undefined);
   const wrong = { ...drawing, entities: [{ ...image, pixels: [5, 3] }] };
 
   const sharedMap = (drawing) => ({
@@ -363,6 +403,26 @@ export function checkLiveRender(call) {
 
   const entity = Object.defineProperties({ ...image }, Object.getOwnPropertyDescriptors(accessor));
   assert.equal(unavailable("svg", { ...drawing, entities: [entity] }), undefined);
+  // No getter, iterator or proxy trap while admitting non-index keys
+  // on media arrays as evidence that the geometry is undrawable.
+  const malformed = Object.assign([4, 3], { [Symbol.iterator]: null });
+
+  const boundary = Object.defineProperty(
+    [
+      [1, 1],
+      [2, 2],
+    ],
+    "map",
+    Object.getOwnPropertyDescriptor(accessor, "width"),
+  );
+
+  compare({ ...drawing, entities: [{ ...image, pixels: malformed }] });
+  compare({ ...drawing, entities: [{ ...image, clip: boundary }] });
+  assert.equal(
+    unavailable("svg", { ...drawing, entities: [{ ...image, clip: traps }] }),
+    undefined,
+  );
+  assert.equal(reads, 0);
   const view = [NaN, 0, 3, 4];
   Object.defineProperty(view, "3", Object.getOwnPropertyDescriptor(accessor, "width"));
   assert.equal(unavailable("svg", drawing, { view }), undefined);
@@ -510,4 +570,57 @@ export function checkLiveRender(call) {
   sparse[2] = set[0];
   assert.equal(unavailable("pdf", sparse), undefined);
   assert.equal(reads, 0);
+}
+
+// MTEXT is decided separately on the host and in its attachments.
+// Repeated names for the same raw read share decisions, not placements.
+function checkReadFields(call) {
+  const api = importedAPI(call, {
+    checkDrawingRead,
+    readPicture: () => assert.fail("readPicture fallback"),
+  });
+
+  const doc = createDrawing({ units: "in" });
+  doc.paragraph("A Model", { at: [1, 1], height: 0.2 });
+  doc.xref("A", "a.dwg", { attach: true });
+  doc.xref("B", "b.dwg");
+  doc.layout("S", { paper: "ANSI A" }, () => {
+    doc.insert("A", [0, 0]);
+    doc.insert("B", [2, 0]);
+  });
+  const read = readDXFNow(toDXF(doc.build()), { geometry: true });
+  const text = read.model.entities[0];
+
+  const field = (prefix, code) => ({
+    ...text,
+    value: prefix + "Model",
+    fieldText: {
+      template: prefix + "%<\\_FldIdx 0>%",
+      parts: [{ code, value: "Model", evaluation: 63 }],
+    },
+  });
+
+  const withField = (prefix, code = "\\AcVar ctab") => ({
+    ...read,
+    model: { ...read.model, entities: [field(prefix, code)] },
+  });
+
+  const compare = (source, xrefs, count) => {
+    const options = { layout: "S", file: "sheet.dxf", xrefs };
+    const expected = readPicture(source, options);
+    assert.equal(expected.notes.approximate["a field drawn as saved"], count);
+    assert.deepEqual(api.readPicture(source, options), expected);
+    assert.equal(api.importedSVG(source, options), expected.svg);
+  };
+
+  const self = withField("A ");
+  compare(self, { A: self }, 1);
+  const saved = withField("S ", "\\AcVar SaveDate");
+  compare(read, { A: saved, B: saved }, 1);
+  compare(read, { A: saved, B: structuredClone(saved) }, 2);
+  compare(read, { A: withField("\\U+00") }, 1);
+  const overlay = { ...read, xrefs: read.xrefs.map((x) => ({ ...x, overlay: true })) };
+  const cycle = {};
+  cycle.A = { read: overlay, xrefs: cycle };
+  compare(overlay, cycle, undefined);
 }

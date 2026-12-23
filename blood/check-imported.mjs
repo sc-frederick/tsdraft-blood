@@ -302,6 +302,10 @@ export async function checkImported(call) {
     );
   }
 
+  const twins = { ...source, xrefs: [...source.xrefs, { ...source.xrefs[0], name: "TWIN" }] };
+  const shared = { xrefs: { BASE: base, TWIN: base } };
+  check("shared raw read", () => engine.readPicture(twins, shared), readPicture(twins, shared));
+
   // Hidden keys, custom prototypes and accessors stay on the live route.
   const before = pictures;
   const expected = readPicture(source, { xrefs });
@@ -330,9 +334,9 @@ export async function checkImported(call) {
 
   const recursive = library({ BASE: { read: { ...source } } });
 
-  const twins = { ...source, xrefs: [...source.xrefs, { ...source.xrefs[0], name: "TWIN" }] };
-  const shared = { xrefs: { BASE: base, TWIN: base } };
-  assert.deepEqual(engine.readPicture(twins, shared), readPicture(twins, shared));
+  const wrapped = { read: base };
+  const repeated = { xrefs: { BASE: wrapped, TWIN: wrapped } };
+  assert.deepEqual(engine.readPicture(twins, repeated), readPicture(twins, repeated));
 
   const scaled = {
     scale: { ratio: 12, units: "in" },
