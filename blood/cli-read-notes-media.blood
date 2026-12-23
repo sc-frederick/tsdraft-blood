@@ -14,7 +14,23 @@ priv fn read_note_relative(path: str) -> bool {
 
 priv fn read_note_path(file: str, path: str) -> str {
     let folder = std.path.parent(file) ?? "."
-    std.path.normalize("$folder/${path.replace("\\","/")}")
+    // std.path.normalize pulls in a 128-bit division helper unavailable
+    // to the Wasm CLI exports. Fold these POSIX labels lexically instead.
+    let absolute = folder.starts_with("/")
+    let parts: Vec<str> = []
+    for item in "$folder/${path.replace("\\","/")}".split("/") {
+        if item == "." || item.is_empty() { continue }
+        if item == ".." {
+            if !parts.is_empty() && parts[parts.len()-1] != ".." {
+                parts.truncate(parts.len()-1)
+                continue
+            }
+            if absolute { continue }
+        }
+        parts.push(item.clone())
+    }
+    if absolute { return "/${std.text.join(parts,"/")}" }
+    if parts.is_empty() { "." } else { std.text.join(parts,"/") }
 }
 
 priv fn read_note_pixels(raw: std.json.DocNode, pdf: bool) -> Option<(u64,u64)> {
@@ -45,28 +61,38 @@ priv fn read_note_image(e: std.json.DocNode, files: std.json.DocNode, file: str,
     read_note(mut log,"$desc is not at $at, so the pictures draw its frame and its path, as the leading CAD app draws an image whose file it cannot find","image")?
 }
 
-// A page enters the live conversion as an underlay only when the caller
-// supplies its measured page size. Without a size it becomes a text label.
-priv fn read_note_page(e: std.json.DocNode, files: std.json.DocNode, file: str, path: str,
+@derive(Copy)
+priv enum NotePicture { Missing, Invalid, Pixels(u64,u64) }
+
+priv fn read_note_picture(files: std.json.DocNode, path: str, page: str) -> NotePicture {
+    if files.get("underlays") is .Some(pdfs) && pdfs.get(path) is .Some(pages) && pages.get(page) is .Some(raw) {
+        let (x,y) = read_note_pixels(raw,true) ?? return .Invalid
+        return .Pixels(x,y)
+    }
+    .Missing
+}
+
+// Read drawings have a measured size for every converted underlay.
+// Authored drawings may place the same picture at several page sizes.
+priv fn read_note_page(e: std.json.DocNode, picture: NotePicture, file: str, path: str,
     page: str, mut log: LintLog) fails { DrawingError } {
     let at = read_note_path(file,path)
     let png = "${at}.page$page"
     let label = std.json.encode(path)
     let command = "pdftocairo -png -transp -cropbox -r 150 -f $page -l $page -singlefile ${std.json.encode(at)} ${std.json.encode(png)}"
-    if files.get("underlays") is .Some(pdfs) && pdfs.get(path) is .Some(pages) && pages.get(page) is .Some(raw) {
-        if read_note_pixels(raw,true) is .Some(size) {
-            let (px,py) = size
-            let inches = cad_point(e,"pageSize")
-            let w = inches.x
-            let h = inches.y
-            let x = px.to_f64()
-            let y = py.to_f64()
-            if w > 0.0 && h > 0.0 && ((x-1.0)/w).max((y-1.0)/h) > ((x+1.0)/w).min((y+1.0)/h) {
-                let shape = "${model_number(w)} by ${model_number(h)}"
-                read_note(mut log,"The picture ${png}.png is $px by $py pixels, and page $page of the underlay $label is $shape inches: the picture must have the page's shape. Draw it from the page's crop box with: $command. Until then the pictures write that the file of each underlay of the page is missing","underlay","error")?
-            }
-            return
+    if picture is .Pixels(px,py) {
+        let inches = cad_point(e,"pageSize")
+        let w = inches.x
+        let h = inches.y
+        let x = px.to_f64()
+        let y = py.to_f64()
+        if w > 0.0 && h > 0.0 && ((x-1.0)/w).max((y-1.0)/h) > ((x+1.0)/w).min((y+1.0)/h) {
+            let shape = "${model_number(w)} by ${model_number(h)}"
+            read_note(mut log,"The picture ${png}.png is $px by $py pixels, and page $page of the underlay $label is $shape inches: the picture must have the page's shape. Draw it from the page's crop box with: $command. Until then the pictures write that the file of each underlay of the page is missing","underlay","error")?
         }
+        return
+    }
+    if picture is .Invalid {
         read_note(mut log,"The picture ${png}.png of page $page of the underlay $label is not a PNG the pictures can draw, so they write that its file is missing. Draw one with: $command","underlay")?
         return
     }
@@ -92,7 +118,7 @@ priv fn read_note_space(space: std.json.DocNode, files: std.json.DocNode, file: 
         if pass == 0 {
             if files.get("pageSizes") is .Some(sizes) && sizes.get(path) is .Some(pages) && pages.get(page).is_some() { continue }
             read_note(mut log,"The picture shows a missing reference because it could not read page $page of ${read_note_path(file,path)}","underlay")?
-        } else { read_note_page(e,files,file,path,page,mut log)? }
+        } else { read_note_page(e,read_note_picture(files,path,page),file,path,page,mut log)? }
     }
 }
 

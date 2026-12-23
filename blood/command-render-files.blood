@@ -14,9 +14,16 @@ priv struct RenderQueue {
     reserved: std.BTreeSet<str> = std.BTreeSet.new()
 }
 
-priv fn render_queue_protect(mut files: RenderQueue, req: RenderRequest) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for path in [req.file.clone(),req.xrefs.clone(),req.assets.clone()] {
+priv fn render_queue_protect(mut files: RenderQueue, req: RenderRequest) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    for path in render_sources(req) {
         if path != "-" && !path.is_empty() { files.reserved.insert(std.sys.Fs.resolve(path)?.ascii_lower_str()) }
+    }
+    // Reject conflicting explicit paths even when diagnostics would
+    // suppress one of the exports before it reaches the queue.
+    for path in [req.dxf.clone(),req.dwg.clone()] {
+        if !path.is_empty() && files.reserved.contains(std.sys.Fs.resolve(path)?.ascii_lower_str()) {
+            fail drawing_error("Output conflicts with an input file: $path")
+        }
     }
 }
 
@@ -72,13 +79,14 @@ priv fn render_plot(req: RenderRequest, assets: Option<std.json.Doc>) -> Plotter
 }
 
 priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc, assets: Option<std.json.Doc>,
-    framed: FramedPicture, pictures: DrawingPictures, mut files: RenderQueue) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    framed: FramedPicture, pictures: DrawingPictures, blocked: str, mut files: RenderQueue) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
     let name = req.stem
     outputs.text("svg",render_queue_text(mut files,std.path.join(req.dir,"$name.svg"),framed.svg)?)
     let sheets: Vec<str> = []
     let taken: Vec<str> = []
     let prefix = "${name.ascii_lower_str()}.layout-"
-    let set = if req.pdf { render_plot(req,assets)? } else { Plotter {} }
+    let plotting = req.pdf && blocked.is_empty()
+    let set = if plotting { render_plot(req,assets)? } else { Plotter {} }
     for i in 0..pictures.layouts.len() {
         let item = pictures.layouts[i]
         let stem = plan_stem(name,item.name,prefix,taken)
@@ -88,9 +96,9 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
         if req.kind == "json" && render_blank(doc,i) { entry.flag("blank",true) }
         entry.text("svg",render_queue_text(mut files,std.path.join(req.dir,"$stem.svg"),item.svg)?)
         render_png(mut entry)
-        entry.put("pdfError","null")
+        if blocked.is_empty() { entry.put("pdfError","null") } else { entry.text("pdfError",blocked) }
         entry.put("pdfFonts","[]")
-        if req.pdf {
+        if plotting {
             let one = render_plot(req,assets)?
             plot_append_sheet(mut one,item.svg,PLOT_LIMIT)?
             plot_append_sheet(mut set,item.svg,PLOT_LIMIT)?
@@ -103,7 +111,7 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
         }
         sheets.push(entry.json())
     }
-    if req.pdf {
+    if plotting {
         if sheets.is_empty() { fail drawing_error("The drawing has no layout to plot. Add a layout before requesting a PDF") }
         let pdf = set.finish()?
         outputs.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$name.pdf"),std.bytes.Bytes.from_vec(move pdf))?)

@@ -2,7 +2,7 @@
 // makes the pictures and diagnostics returned to the command.
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Diagnostic, Drawing, Intent } from "tsdraft";
+import type { Drawing, Intent } from "tsdraft";
 import type { BuildDiagnostic, BuildError } from "../state.ts";
 import { framed } from "../framed.ts";
 import { without } from "../omit.ts";
@@ -17,7 +17,6 @@ import { isEditFile, buildEdit } from "./edit.ts";
 import {
   farFromOrigin,
   writesViewsNearOrigin,
-  aboutEntity,
   textWarnings,
   textCheckOptions,
   dimensionWarnings,
@@ -39,7 +38,12 @@ import {
 } from "./exports.ts";
 import { shxFilesOf, rasterFiles, pageFiles } from "./picture-files.ts";
 import { fontsIn, textSizes, xrefSummaries, swatches } from "./summaries.ts";
-import { drawingPictures, drawingSummaries } from "./drawing-set.ts";
+import {
+  drawingDiagnostics,
+  drawingPictures,
+  drawingSummaries,
+  errorsFirst,
+} from "./drawing-set.ts";
 
 export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
   const { file, root, drawNoPlot, view, drawingJson, dxf, width, calls, textCheck } = request;
@@ -140,9 +144,6 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
     const size = (list: readonly unknown[] | undefined): number =>
       Array.isArray(list) ? list.length : 0;
 
-    const errorsFirst = (a: Diagnostic, b: Diagnostic) =>
-      Number(a.severity === "warning") - Number(b.severity === "warning");
-
     // The file drawn over is read once, for whichever drawing is reported.
     const textChecked = await textCheckOptions(drawing, textCheck);
 
@@ -151,9 +152,10 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
       const given = givenDrawings(library, shown, exported, previews);
       const drawn = drawnOf(given);
 
-      const linted = [...found, ...givenErrors(given, [])]
-        .sort(errorsFirst)
-        .map((d) => aboutEntity(library, shown, drawn, d));
+      const linted = drawingDiagnostics(library, shown, drawn, [
+        ...found,
+        ...givenErrors(given, []),
+      ]);
 
       timings.lint ??= now() - t;
       t = now();

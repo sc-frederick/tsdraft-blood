@@ -65,6 +65,12 @@ import { cliDocsAPI } from "./cli-docs.mjs";
 import { cliSummariesAPI } from "./cli-summaries.mjs";
 import { cliFrameAPI } from "./cli-frame.mjs";
 import { cliListedAPI } from "./cli-listed.mjs";
+import { cliOmitAPI } from "./cli-omit.mjs";
+import { cliReviewAPI } from "./cli-review.mjs";
+import { cliMediaAPI } from "./cli-media.mjs";
+import { cliReadSetAPI } from "./cli-read-set.mjs";
+import { cliEditChecksAPI } from "./cli-edit-checks.mjs";
+import { cliGivenAPI } from "./cli-given.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -123,6 +129,12 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_cli_given",
+  "tsdraft_cli_edit_checks",
+  "tsdraft_cli_read_set",
+  "tsdraft_cli_media",
+  "tsdraft_cli_review",
+  "tsdraft_cli_omit",
   "tsdraft_cli_listed",
   "tsdraft_cli_frame",
   "tsdraft_cli_summaries",
@@ -261,6 +273,12 @@ export function createEngine(call) {
     ...preview,
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...cliGivenAPI(call),
+    ...cliEditChecksAPI(call),
+    ...cliReadSetAPI(call),
+    ...cliMediaAPI(call),
+    ...cliReviewAPI(call),
+    ...cliOmitAPI(call),
     ...cliListedAPI(call),
     ...cliFrameAPI(call),
     ...cliSummariesAPI(call),

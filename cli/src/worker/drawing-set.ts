@@ -1,7 +1,8 @@
 // The project chooses the library. Keep the calls together so the installed
 // library can share a drawing snapshot across the sheets of one build.
-import type { Drawing } from "tsdraft";
-import type { Library, PictureOptions } from "./library.ts";
+import type { Diagnostic, Drawing } from "tsdraft";
+import { aboutEntity } from "./diagnostics.ts";
+import type { GivenXrefs, Library, PictureOptions } from "./library.ts";
 import {
   blockSummaries,
   dimensionSummaries,
@@ -9,6 +10,19 @@ import {
   layerSummaries,
   layoutSummaries,
 } from "./summaries.ts";
+
+export function errorsFirst(a: Diagnostic, b: Diagnostic) {
+  return Number(a.severity === "warning") - Number(b.severity === "warning");
+}
+
+export function drawingDiagnostics(
+  library: Library,
+  drawing: Drawing,
+  referenced: GivenXrefs,
+  found: readonly Diagnostic[],
+) {
+  return [...found].sort(errorsFirst).map((d) => aboutEntity(library, drawing, referenced, d));
+}
 
 export function drawingPictures(
   library: Library,

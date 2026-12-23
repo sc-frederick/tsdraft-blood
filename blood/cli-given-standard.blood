@@ -1,0 +1,112 @@
+namespace tsdraft
+
+priv fn given_summary(settings: std.json.DocNode) -> str {
+    let s = settings.get("standard") ?? return "null"
+    let summary = DxJson {}
+    for key in ["id","version","hash"] {
+        let value = s.get(key) ?? return "null"
+        if !value.is_str() { return "null" }
+        summary.put(key,standard_raw(value))
+    }
+    summary.flag("checked",true)
+    summary.json()
+}
+
+priv fn given_links(s: std.json.DocNode) -> bool {
+    let chain = s.get("chain") ?? return false
+    if !chain.is_array() { return false }
+    let it = chain.elems()
+    while it.next(chain) is .Some(link) {
+        if !link.is_object() { return false }
+        for key in ["id","version","hash"] {
+            if !cad_field(link,key).is_str() { return false }
+        }
+    }
+    true
+}
+
+priv fn given_standard_error(move report: LintResult, problem: str) -> LintResult {
+    let message = "The standard given to lint does not check, so lint held the drawing to none of its rules: $problem"
+    report.diagnostics.push(LintDiagnostic { rule:"standard",severity:"error",message })
+    move report
+}
+
+// readAgain checks the chain separately, then resolves the body and
+// compares its resulting hash. Never apply rules or previews from a
+// standard whose provenance fields are malformed or whose hash is stale.
+priv fn given_standard(doc: std.json.Doc, settings: std.json.DocNode, move report: LintResult) -> LintResult fails { DrawingError } {
+    let discipline = cad_field(settings,"discipline").as_str()
+    if settings.get("discipline").is_some() && discipline.is_none() { fail drawing_error("Expected a discipline name") }
+    if discipline is .Some(name) && name.len() > 65536 { fail drawing_error("Discipline name too long") }
+    let .Some(s) = settings.get("standard") else {
+        if discipline.is_some() { fail drawing_error("--discipline requires a standard") }
+        return move report
+    }
+    if s.raw_bytes().len() > 33554432 { fail drawing_error("Standard input exceeds 32 MiB") }
+    if !s.is_object() { return given_standard_error(move report,"A standard $MODEL_PLAIN") }
+    let problems: Vec<str> = []
+    if !cad_field(s,"hash").is_str() {
+        problems.push("hash: A standard holds its hash, the SHA-256 of what it states, as 64 hexadecimal digits. Give the standard as defineStandard returns it")
+    }
+    if !given_links(s) {
+        problems.push("chain: A standard holds its chain, a list of the id, version and hash of each parent. Give the standard as defineStandard returns it")
+    }
+    if s.get("extends").is_some() {
+        problems.push("extends: A standard is resolved, with its parent's entries in it, and has no extends. Give the standard as defineStandard returns it")
+    }
+    if !problems.is_empty() {
+        let more = match problems.len() { 1 => "", 2 => ", and 1 more problem", _ => ", and 2 more problems" }
+        return given_standard_error(move report,"${problems[0]}$more")
+    }
+    let body = DxJson {}
+    let fields = s.fields()
+    while fields.next(s) is .Some(field) {
+        if !field.key_eq("chain") && !field.key_eq("hash") { body.put(field.key_str(),standard_raw(field.value)) }
+    }
+    let checked = resolve_document(body.json(),b"",false)?
+    let standard = standard_document(checked)?
+    let hash = cad_str(standard.root(),"hash")
+    if hash != cad_str(s,"hash") {
+        return given_standard_error(move report,"hash: The standard's hash is not the hash of what it states, $hash: it changed after defineStandard made it. Give the standard as defineStandard returns it")
+    }
+    lint_standard_rules(doc,standard,discipline,move report)
+}
+
+// An explicitly supplied drawing takes its place even if its own lint
+// later refuses it. A preview is never an alternative to an invalid file.
+priv fn given_previews(root: std.json.DocNode, exported: std.json.DocNode, settings: std.json.DocNode,
+    report: LintResult, mut previews: std.BTreeSet<str>) -> Option<str> fails { DrawingError } {
+    let s = settings.get("standard") ?? return .None
+    for d in report.diagnostics {
+        if d.rule == "standard" && d.severity == "error" { return .None }
+    }
+    let titles = s.get("titleBlocks") ?? return .None
+    if titles.len() == 0 { return .None }
+    let names = given_names(root,true)
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let out = DxJson {}
+    let it = exported.fields()
+    while it.next(exported) is .Some(f) {
+        let key = f.key_str()
+        let _ = taken.insert(author_key(key))
+    }
+    for m in model_members(titles) {
+        let cursor = m.cursor
+        let f = cursor.next(titles) ?? fail drawing_error("Missing title block")
+        let xref = f.value.get("xref") ?? continue
+        let name = xref.get("name") ?? continue
+        let label = name.as_str() ?? continue
+        let preview = f.value.get("preview") ?? continue
+        if !given_drawing(preview) { continue }
+        let key = author_key(label)
+        if !names.by_name.contains(key) || !taken.insert(key.clone()) { continue }
+        let _ = previews.insert(move key)
+        out.put(label,standard_raw(preview))
+    }
+    if out.fields.is_empty() { return .None }
+    let given = standard_raw(exported)
+    if out.fields.len()+given.len()+1 > DRAWING_JSON_LIMIT { fail drawing_error("Xrefs and previews exceed 64 MiB") }
+    if exported.len() == 0 { return .Some(out.json()) }
+    // The exported map comes from DxJson, without trailing whitespace.
+    .Some("${given[0..given.len()-1]},${out.fields}}")
+}

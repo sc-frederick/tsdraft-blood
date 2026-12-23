@@ -1,0 +1,105 @@
+namespace tsdraft
+
+// A live edit shows the statements that apply. The writer and audit still
+// require the entire plan to pass. Only use complete preflight reports and
+// their structured statement and handle fields, never diagnostic wording.
+priv fn pv_accepted(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,mut p:LePlan,mut log:LeLog,mut v:PvPlan) fails { DrawingError } {
+    let seedless=false
+    if p.copies || p.extra || p.prior {
+        let (_,why)=le_seed(r,x)
+        seedless=!why.is_empty()
+        if !seedless && p.copies && p.prior {
+            // A previously marked record being replaced cannot also supply
+            // a copy. The additions pass checks the new IDs separately.
+            let old=LeDrawing {}
+            le_prior(a,r,x,p,mut old,mut log)?
+            // The implicit erase in a replacement and the explicit copy
+            // reach the same handle. Neither statement applies. A new
+            // entity may still take its slot when additions are overlaid.
+            for step in p.steps {
+                if step.kind!="copy" { continue }
+                for h in step.names {
+                    if old.going.contains(h) { let _=v.retained.insert(h.clone()) }
+                }
+            }
+        }
+    }
+    if !seedless && log.errors==0 { return }
+    if log.past!=0 || log.bytes>16777216 { fail drawing_error("Incomplete edit diagnostics") }
+    let omitted:std.BTreeSet<str> = std.BTreeSet.new()
+    let owners:std.BTreeSet<str> = std.BTreeSet.new()
+    for item in log.items {
+        let report=read_json(item)?
+        let d=report.root()
+        if cad_str(d,"severity")!="error" { continue }
+        let i=cad_num(d,"statement",-1.0)
+        if i<0.0 || i>=p.steps.len().to_f64() { fail drawing_error("Unresolved edit plan") }
+        let step=p.steps[i.to_u64()]
+        let rule=cad_str(d,"rule")
+        let h=cad_str(d,"handle")
+        if rule=="edit-twice" && p.conflicted.contains(h) { continue }
+        // A split leader/note is a copy refusal. Other operations on
+        // dependent records need their own placement rules.
+        if (rule=="edit-leader-note" && step.kind!="copy") || (rule=="edit-viewport" && step.kind=="move") {
+            fail drawing_error("Unresolved dependent placement")
+        }
+        if step.kind=="layer" || step.kind=="xref" {
+            let _=omitted.insert(step.names[0].clone())
+        } else if !h.is_empty() && (step.given.contains(h) || (step.names.len()==1 && step.names[0]==h)) {
+            let _=omitted.insert("${i.to_u64()}/$h")
+        } else { fail drawing_error("Unresolved indirect edit") }
+    }
+    // Redraw scope and order follow the original edit's reach, including
+    // rejected operations if some other statement still applies.
+    for pass in 0..3 {
+        for i in 0..p.steps.len() {
+            let step=p.steps[i]
+            if step.kind=="copy" || pv_group(step.kind)!=pass { continue }
+            if step.kind=="layer" || step.kind=="xref" { v.whole=true; continue }
+            for h in step.names {
+                if (p.first.get_cloned(h) ?? LE_GLOBAL)!=i { continue }
+                let .Some(j)=x.handles.get_cloned(h) else { continue }
+                let at=x.records[j]
+                if at.kind=="viewport" { v.redrawn.add(at.parent) }
+                if at.kind=="entity" && at.space=="block" { v.whole=true }
+            }
+        }
+    }
+    // Keep statement indices for revision handles. Rebuild the reach map
+    // so skipped inserts, pictures and clips cannot leave stale actions.
+    let selected=LePlan { extra:p.extra && !seedless, prior:p.prior && !seedless }
+    for i in 0..p.steps.len() {
+        let step=p.steps[i]
+        let kept=LeStep { kind:step.kind.clone(),cursor:step.cursor }
+        for h in step.names {
+            if step.kind=="copy" && seedless { continue }
+            let invalid=omitted.contains(h) || omitted.contains("$i/$h")
+            if invalid || p.conflicted.contains(h) {
+                if !invalid && (step.kind=="move" || step.kind=="erase") && (p.first.get_cloned(h) ?? LE_GLOBAL)==i {
+                    let _=owners.insert(h.clone())
+                }
+                continue
+            }
+            kept.names.push(h.clone())
+            if step.kind=="copy" { selected.copies=true }
+        }
+        selected.steps.push(move kept)
+    }
+    let before=log.errors
+    le_reach(a,r,x,mut selected,mut log)?
+    if log.errors!=before { fail drawing_error("Conflicting preview records") }
+    // A second statement reaching an owner does not necessarily reach
+    // its children. Keep the first move/erase on each unconflicted child.
+    if !owners.is_empty() {
+        for (h,i) in p.first.entries_cloned() {
+            let .Some(j)=x.handles.get_cloned(h) else { continue }
+            let at=x.records[j]
+            if at.kind!="attribute" && at.kind!="picture" { continue }
+            if !owners.contains(at.parent) || p.conflicted.contains(h) { continue }
+            if (p.first.get_cloned(at.parent) ?? LE_GLOBAL)!=i { continue }
+            selected.first.insert(h.clone(),i)
+            v.active=true
+        }
+    }
+    p=move selected
+}

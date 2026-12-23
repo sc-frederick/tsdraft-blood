@@ -141,14 +141,33 @@ function partial(full, drawn, additions, name) {
 }
 
 function resultOf(data, read, edit) {
-  const { origins, rows, fresh, ...preview } = JSON.parse(decoder.decode(data));
+  const {
+    origins,
+    rows,
+    fresh,
+    active,
+    attributes: handles,
+    ...preview
+  } = JSON.parse(decoder.decode(data));
 
   for (const key of sets) preview[key] = new Set(preview[key]);
+
+  if (active === false) {
+    preview.edited = read;
+    preview.drawn = read;
+
+    return preview;
+  }
+
   const attributes = new Map();
 
-  for (const step of edit.statements) {
-    if (step.kind === "change" && step.changes.attributes)
-      attributes.set(canonicalHandle(step.handle), undefined);
+  if (handles) {
+    for (const handle of handles) attributes.set(handle, undefined);
+  } else {
+    for (const step of edit.statements) {
+      if (step.kind === "change" && step.changes.attributes)
+        attributes.set(canonicalHandle(step.handle), undefined);
+    }
   }
 
   const links = {
@@ -158,6 +177,10 @@ function resultOf(data, read, edit) {
   };
 
   let edited = reconcile(read, preview.edited, links);
+
+  // Applying an edit can leave every visible value equal, for example
+  // when a move still reaches the attributes of a conflicted insert.
+  if (edited === read && active) edited = { ...read };
   preview.edited = edited;
 
   if (edited === read && !preview.whole && !sets.some((key) => preview[key].size)) {

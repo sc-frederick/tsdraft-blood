@@ -1,0 +1,132 @@
+// CLI check of authored drawings and their supplied attachments. These
+// requests hold parsed JSON, so there are no JS call sites or object cycles.
+namespace tsdraft
+
+priv struct GivenChain {
+    depth: u64 = 0
+    first: str = ""
+    path: str = ""
+    preview: bool = false
+}
+
+priv fn given_child(chain: GivenChain, name: str, preview: bool) -> GivenChain {
+    let quoted = std.json.encode(name)
+    let first = if chain.depth == 0 { name.clone() } else { chain.first.clone() }
+    let path = if chain.depth == 0 { quoted.clone() } else { "${chain.path} > $quoted" }
+    GivenChain { depth:chain.depth+1,first,path,preview }
+}
+
+// A diagnostic about a referenced drawing cannot name an entity number
+// in the host. The chain uses the declared spelling, regardless of the
+// name under which the drawing was supplied.
+priv fn given_errors(drawing: std.json.DocNode, chain: GivenChain, mut log: LintLog) -> bool fails { DrawingError } {
+    if drawing.raw_bytes().len() > DRAWING_BYTES { fail drawing_error("Referenced drawing exceeds 16 MiB") }
+    let doc = std.json.Doc.parse_bytes_with(drawing.raw_bytes(),std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Invalid referenced drawing")
+    let report = lint_input(doc)
+    if !report.complete { fail drawing_error("Blood cannot check every rule for xref ${chain.path} yet") }
+    let errors = false
+    let what = if chain.preview { "its title block's preview" } else { "the drawing given for it" }
+    for d in report.diagnostics {
+        if d.severity != "error" { continue }
+        errors = true
+        let at = LintAt { field:"xref",name:chain.first.clone(),id:d.id.clone() }
+        lint_error(mut log,at,d.rule,"Xref ${chain.path}: $what has an error, so it is not drawn. ${d.message}")
+        if !log.complete { fail drawing_error("Xref diagnostics exceed their work limit") }
+    }
+    errors
+}
+
+// The standalone renderer receives explicit files in the wrapper instead
+// of reading them from a folder. Only the picture and media walks need them.
+priv fn given_entry(drawing: str, children: str, nested: bool, files: Option<std.json.DocNode>) -> str {
+    let out = DxJson {}
+    if files is .Some(wrapper) && wrapper.get("drawing").is_some() {
+        for key in ["images","underlays","pageSizes"] {
+            if wrapper.get(key) is .Some(map) && map.is_object() { out.put(key,standard_raw(map)) }
+        }
+    }
+    if !nested && out.fields.is_empty() { return drawing.clone() }
+    out.put("drawing",drawing)
+    if nested { out.put("xrefs",children) }
+    out.json()
+}
+
+// Render only checked drawings. The listing additionally needs the units
+// of a refused drawing, but must not descend into that drawing's children.
+priv fn given_collect(root: std.json.DocNode, refs: std.json.DocNode, previews: std.BTreeSet<str>,
+    direct: bool, chain: GivenChain, mut log: LintLog) -> (str,str) fails { DrawingError } {
+    if refs.len() == 0 || chain.depth >= 16 || (chain.depth > 0 && direct) { return ("{}","{}") }
+    let names = given_names(root,true)
+    let drawn = DxJson {}
+    let listed = DxJson {}
+    for m in model_members(refs) {
+        let key = author_key(m.key)
+        let id = names.by_name.get_cloned(key) ?? continue
+        let ref = names.refs[id]
+        if chain.depth > 0 && !ref.attach { continue }
+        let cursor = m.cursor
+        let entry = cursor.next(refs) ?? fail drawing_error("Missing given xref")
+        let value = entry.value
+        if !given_usable(value) { continue }
+        let drawing = value.get("drawing") ?? value
+        let next = given_child(chain,ref.name,chain.depth == 0 && previews.contains(key))
+        let raw = standard_raw(drawing)
+        if given_errors(drawing,next,mut log)? {
+            listed.put(ref.name,raw)
+            continue
+        }
+        let children = if value.get("drawing").is_some() && value.get("xrefs") is .Some(nested) {
+            given_collect(drawing,nested,previews,direct,next,mut log)?
+        } else { ("{}","{}") }
+        // drawnOf keeps a nested map even if every child was refused.
+        let nested = children.1 != "{}"
+        drawn.put(ref.name,given_entry(raw,children.0,nested,.Some(value)))
+        listed.put(ref.name,given_entry(raw,children.1,nested,.None))
+        if drawn.fields.len()+2 > DRAWING_JSON_LIMIT || listed.fields.len()+2 > DRAWING_JSON_LIMIT {
+            fail drawing_error("Drawing references exceed 64 MiB")
+        }
+    }
+    (drawn.json(),listed.json())
+}
+
+priv fn given_host(doc: std.json.Doc, settings: std.json.DocNode) -> LintResult {
+    if settings.get("shx").is_none() { return lint_input(doc) }
+    let fast = ModelProblems { messages:[],remaining:0,probing:true }
+    model_validate(doc,mut fast)
+    lint_decoded(doc,false,.Some(settings),fast.overflow)
+}
+
+/// The report is in worker order before errorsFirst. Use the second value
+/// for pictures and review, the third for drawing.standard, and the fourth
+/// for cli_listed. Settings may include a resolved standard, discipline and
+/// a map of SHX files, supplied as base64. No paths are read from disk.
+pub fn cli_given_full(doc: std.json.Doc, refs: std.json.Doc, settings: std.json.Doc) -> (LintResult,str,str,str) fails { DrawingError } {
+    if doc.is_empty() || !doc.root().is_object() || refs.is_empty() || settings.is_empty() || !settings.root().is_object() {
+        fail drawing_error("Expected drawing, xrefs and render settings")
+    }
+    if doc.raw().len > DRAWING_BYTES { fail drawing_error("Expected a drawing up to 16 MiB for native checks") }
+    if settings.raw().len > DRAWING_JSON_LIMIT || !lint_context_size(refs.raw()) {
+        fail drawing_error("Drawing reference context is too large")
+    }
+    let work = GivenWork {}
+    given_validate(refs.root(),"",0,mut work)?
+    let root = doc.root()
+    let options = settings.root()
+    let supplied = given_expand(root,refs.root(),0,mut work)?
+    if !lint_context_size(supplied) { fail drawing_error("Too many expanded xref values") }
+    let exported = std.json.Doc.parse_with(supplied,std.json.ParseOptions { max_depth:128,surrogates:.Reject }) ?? fail drawing_error("Invalid expanded xrefs")
+    let host = given_host(doc,options)
+    if !host.complete { fail drawing_error("Blood cannot check every rule for this drawing yet") }
+    let report = given_standard(doc,options,move host)?
+    if !report.complete { fail drawing_error("Blood cannot check every standard rule for this drawing yet") }
+    let previews: std.BTreeSet<str> = std.BTreeSet.new()
+    let raw = given_previews(root,exported.root(),options,report,mut previews)?
+    let log = LintLog { diagnostics:report.diagnostics }
+    lint_referenced(root,exported.root(),false,mut log)?
+    if !log.complete { fail drawing_error("Incomplete xref diagnostics") }
+    let (drawn,listed) = if raw is .Some(text) {
+        let offered = std.json.Doc.parse_with(text,std.json.ParseOptions { max_depth:128,surrogates:.Reject }) ?? fail drawing_error("Invalid offered xrefs")
+        given_collect(root,offered.root(),previews,work.looks > 4096,GivenChain {},mut log)?
+    } else { given_collect(root,exported.root(),previews,work.looks > 4096,GivenChain {},mut log)? }
+    (LintResult { complete:true,diagnostics:log.diagnostics },move drawn,given_summary(options),move listed)
+}

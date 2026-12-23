@@ -170,6 +170,13 @@ export { createSession, toPNG, fromBytes, dxf };
     const external = batch.drawingPictures(other, sheet, {}, true);
     assert.equal(external.model, "foreign model");
     assert.equal(external.layouts[0].svg, "foreign A");
+    const warnings = await worker("worker/diagnostics");
+    other.inspectText = () => [{ rule: "custom", message: "used caller's library", severity: "warning" }];
+    assert.equal(warnings.textWarnings(other, sheet, {}, false)[0].rule, "custom");
+    const { without, LEFT_OUT } = await worker("omit");
+    const kept = without(sheet, new Set(["entities[0]"]));
+    assert.equal(kept.entities[0], LEFT_OUT);
+    assert.equal(kept.layouts[0].entities[0], sheet.layouts[0].entities[0]);
     const summary = {
       ok: true, file: "/tmp/test/plan.ts", ms: 0.125, log: "", diagnostics: [], error: null, drawing: null,
       outputs: { svg:null, png:null, pngError:null, pdf:null, pdfError:null, layouts:[], view:null, changes:null, pngFonts:[] },
@@ -355,6 +362,24 @@ export default sheet.build();
 
   write("calls", "");
 
+  // Imported layouts should come from one engine request. Both reader
+  // processes wrote the same source bytes used to compute the reference.
+  for (const type of ["dxf", "dwg"]) {
+    write("calls", "");
+    const imported = render("input." + type);
+    assert.equal(imported.ok, true);
+    assert.deepEqual(
+      imported.outputs.layouts.map((sheet) => sheet.name),
+      ["A"],
+    );
+    assert.ok(
+      read("calls").split("\n").includes("tsdraft_cli_read_set"),
+      type + " read worker skipped the set",
+    );
+  }
+
+  write("calls", "");
+
   // Use the installed entry and real stdio. Every request here completes
   // synchronously so closing stdin cannot cancel a pending worker operation.
   const requests = [
@@ -409,6 +434,8 @@ export default sheet.build();
     "tsdraft_output:pictures",
     "tsdraft_cli_frame",
     "tsdraft_cli_summaries",
+    "tsdraft_cli_omit",
+    "tsdraft_cli_review",
     "tsdraft_cli_listed",
   ]) {
     assert.ok(plotted.includes(name), "the installed render worker completed " + name);

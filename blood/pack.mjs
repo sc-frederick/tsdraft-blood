@@ -122,6 +122,12 @@ export function readDrawingFile(chunks, name, options) {
     const entry = posix.relative(posix.dirname("cli/dist/" + file), "blood/node.js");
     renameSync(join(cli, file + ".js"), join(folder, original));
 
+    const installed =
+      file.startsWith("worker/") &&
+      Object.values(methods).some((params) => params.startsWith("library, "));
+
+    if (installed) dependency += `import * as installed from "../../../blood/index.js";\n`;
+
     const exports = Object.entries(methods).map(([name, params]) => {
       const args = [params];
 
@@ -141,7 +147,7 @@ export function readDrawingFile(chunks, name, options) {
 
       if (name === "xrefParts") args.push("reference.together");
 
-      if (file === "worker/summaries") {
+      if (installed && params.startsWith("library, ")) {
         return `export const ${name} = (${signature}) => library === installed
   ? engine.${name}(${args.join(", ")})
   : reference.${name}(${params});`;
@@ -168,6 +174,15 @@ ${exports.join("\n")}
     `import * as installed from "../../../blood/index.js";
 import { engine } from "../../../blood/node.js";
 import * as reference from "./reference-set.js";
+import { LEFT_OUT } from "../omit.js";
+import { withPath } from "./errors.js";
+export { errorsFirst } from "./reference-set.js";
+
+export function drawingDiagnostics(library, drawing, refs, found) {
+  const fallback = () => reference.drawingDiagnostics(library, drawing, refs, found);
+  if (library !== installed) return fallback();
+  return engine.linted(drawing, refs, found, LEFT_OUT, withPath, fallback);
+}
 
 export function drawingPictures(library, drawing, options, sheets) {
   if (sheets && library === installed) {
@@ -191,16 +206,46 @@ export function drawingSummaries(library, drawing) {
   );
 
   dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
+  dispatch("worker/exports", {
+    exportedXrefs: "library, drawing, referenced",
+    givenDrawings: "library, drawing, referenced, previews",
+    givenErrors: "given, chain",
+  });
+  dispatch("worker/edit-checks", {
+    ofChangedBlocks: "library, read, after",
+    changedInPlace: "read, after",
+    placedOnly: "read, after, handles",
+    attributesOnly: "read, after, handles",
+    dimensionsByHandle: "read",
+    measuredOf: "entity",
+    scaleOf: "edit, read",
+    editDimensionWarnings: "library, after, handles, options",
+    editTextWarnings: "library, after, handles, drawn, options",
+  });
+  dispatch("worker/read-set", { readSet: "library, read, options, fontsOf, width" });
   dispatch("framed", { framed: "svg", fitted: "svg, width" });
-  dispatch("worker/diagnostics", { farFromOrigin: "min, max, svg, width, older" });
-  dispatch(
-    "worker/summaries",
-    {
-      textSizes: "library, units, layouts, ratio, paperUnits, minimum, issueSize",
-      xrefSummaries: "library, drawing, given",
-    },
-    `import * as installed from "../../../blood/index.js";\n`,
+  renameSync(join(cli, "omit.js"), join(cli, "reference-omit.js"));
+  writeFileSync(
+    join(cli, "omit.js"),
+    `import { engine } from "../../blood/node.js";
+import * as reference from "./reference-omit.js";
+export { LEFT_OUT } from "./reference-omit.js";
+
+export function without(drawing, items) {
+  return engine.without(drawing, items, reference.LEFT_OUT, () => reference.without(drawing, items));
+}
+`,
   );
+  dispatch("worker/diagnostics", {
+    farFromOrigin: "min, max, svg, width, older",
+    textWarnings: "library, drawing, referenced, drawNoPlot, checked",
+    dimensionWarnings: "library, drawing, referenced, drawNoPlot",
+    intentWarnings: "library, drawing, intent",
+  });
+  dispatch("worker/summaries", {
+    textSizes: "library, units, layouts, ratio, paperUnits, minimum, issueSize",
+    xrefSummaries: "library, drawing, given",
+  });
   dispatch(
     "docs",
     { docs: "topic", sizesFromReport: "file" },

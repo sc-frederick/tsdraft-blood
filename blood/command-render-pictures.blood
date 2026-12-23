@@ -1,0 +1,88 @@
+namespace tsdraft
+
+priv struct RenderSet {
+    pictures: DrawingPictures
+    framed: FramedPicture
+    view: str
+    drawing: str
+    diagnostics: RenderDiagnostics
+}
+
+priv fn render_authored(req: RenderRequest, original: std.json.Doc, shown: std.json.Doc, refs: std.json.Doc,
+    listed: std.json.Doc, assets: Option<std.json.Doc>, opts: SceneOptions, settings: std.json.Doc, standard: str,
+    found: LintResult, omitted: [str], path: str, mut timings: DxJson) -> RenderSet
+    needs { std.sys.Clock } fails { DrawingError } {
+    let problems = validate_model(shown)
+    if !problems.is_empty() { fail drawing_error(problems[0]) }
+    let checked = for d in found.diagnostics {
+        if d.rule == "standard" && d.severity == "error" { break false }
+    } else { true }
+    let report = RenderDiagnostics { recovered:opts.recovered }
+    render_include(mut report,cli_linted(found,shown,refs)?)?
+    if report.recovered && report.errors == 0 { fail drawing_error("Only errors can remove drawing items") }
+    let rows = render_listing(original,shown,listed,settings,standard,omitted,checked)?
+    let began = std.sys.Clock.now()
+    render_include(mut report,cli_review_shown(shown,refs,settings,opts.recovered)?)?
+    render_include(mut report,cli_media(shown,refs,assets,path)?)?
+    let pass = DxJson {}
+    pass.num("inspect",render_elapsed(began))
+    let made = render_pictures(req,shown,refs,assets,opts,rows,move report,mut pass)?
+    timings.fields.push(",")
+    timings.fields.push(pass.fields)
+    move made
+}
+
+priv fn render_pictures(req: RenderRequest, doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    opts: SceneOptions, listing: str, move report: RenderDiagnostics, mut timings: DxJson) -> RenderSet
+    needs { std.sys.Clock } fails { DrawingError } {
+    let start = std.sys.Clock.now()
+    let imported = req.kind != "json"
+    let pictures = if req.window.is_some() {
+        let model = if imported { read_picture(doc,.None,refs,assets,opts)? } else { model_svg_with_refs(doc,.None,refs,assets,opts)? }
+        DrawingPictures { model:move model }
+    } else if imported { read_pictures(doc,refs,assets,opts)? }
+    else { drawing_pictures(doc,refs,assets,opts)? }
+    let framed = cli_frame(pictures.model)?
+    let view = ""
+    if req.window is .Some(box) {
+        let placed = opts.clone()
+        placed.view = .Some(box)
+        view = if imported { read_picture(doc,req.layout,refs,assets,placed)? }
+            else { model_svg_with_refs(doc,req.layout,refs,assets,placed)? }
+    } else if cli_far_from_origin(framed.min,framed.max,framed.svg,req.width)? is .Some(warning) {
+        render_include(mut report,cli_review_stopped("picture-far-from-origin",warning))?
+    }
+    timings.num("svg",render_elapsed(start))
+    let drawing = render_summary(listing,framed,report)?
+    RenderSet { pictures:move pictures, framed:move framed, view:move view, drawing:move drawing, diagnostics:move report }
+}
+
+priv fn render_finish(start: u64, path: str, req: RenderRequest, doc: std.json.Doc, assets: Option<std.json.Doc>,
+    made: RenderSet, mut timings: DxJson, mut files: RenderQueue, edit: str = "") -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    let writing = std.sys.Clock.now()
+    let outputs = DxJson {}
+    render_png(mut outputs)
+    outputs.put("changes","null")
+    let report = made.diagnostics
+    let blocked = if req.pdf && report.recovered {
+        "The build left out what lint refused, which drawing.omitted lists, so its sheets are not plotted"
+    } else { "" }
+    if blocked.is_empty() { outputs.put("pdfError","null") } else { outputs.text("pdfError",blocked) }
+    if req.window.is_some() { render_view(mut outputs,req,made.view,mut files)? }
+    else { render_sheets(mut outputs,req,doc,assets,made.framed,made.pictures,blocked,mut files)? }
+    let refused = false
+    if req.kind == "json" {
+        if report.errors > 0 || report.capped || report.recovered {
+            render_no_exports(mut outputs,req,report.errors)
+            refused = req.snapshot || !req.dxf.is_empty() || !req.dwg.is_empty()
+        } else { render_exports(mut outputs,req,doc,mut files)? }
+    }
+    timings.num("output",render_elapsed(writing))
+    let code = if report.errors > 0 { 2u8 } else if refused { 1u8 } else { 0u8 }
+    let result = render_report(start,path,made.drawing,outputs,timings,report,req.brief,code,"",edit)?
+    render_queue_commit(files)?
+    std.sys.Stdio.write_out(result)?
+    std.sys.Stdio.write_out("\n")?
+    code
+}

@@ -3,14 +3,13 @@
 import { basename } from "node:path";
 import type { Drawing, DrawingRead, ReadPart, XrefDrawings, UnderlayPageSizes } from "tsdraft";
 import type { BuildDiagnostic, DrawingSummary } from "../state.ts";
-import { framed } from "../framed.ts";
 import { fileVersion } from "../version.ts";
 import { SAVED_FIELD } from "../fields-preview.ts";
 import { readShown, walkXrefs, XREFS_READ, type SheetHint } from "../xref-reads.ts";
 import { type BuildRequest, type WorkerResult, type Timings, now } from "./protocol.ts";
 import type { PictureFiles, Library, CoreLibrary } from "./library.ts";
 import { moduleCounts, track, readFiles } from "./imports.ts";
-import { farFromOrigin } from "./diagnostics.ts";
+import { readSet } from "./read-set.ts";
 import { pageSizesOf, shxFilesOf, rasterFiles, pageFiles } from "./picture-files.ts";
 import { fontsIn, layoutSummaries, layerSummaries } from "./summaries.ts";
 
@@ -368,30 +367,7 @@ export function readSummary(
   };
 }
 
-/** The names of a read's layouts that have a picture: a layout the read did not read is not empty. */
-export function pictured(read: DrawingRead): string[] {
-  const names = new Set<string>();
-
-  for (const layout of read.layouts) if (layout.entities !== undefined) names.add(layout.name);
-
-  return [...names];
-}
-
-/** The names of a read's layouts that hold nothing, no viewport and no entity. */
-function blankLayouts(read: DrawingRead): Set<string> {
-  const seen = new Set<string>();
-  const blank = new Set<string>();
-
-  // The first of a name is the one drawn, as in `pictured`.
-  for (const layout of read.layouts) {
-    if (layout.entities === undefined || seen.has(layout.name)) continue;
-    seen.add(layout.name);
-
-    if (layout.entities.length === 0 && layout.viewports.length === 0) blank.add(layout.name);
-  }
-
-  return blank;
-}
+export { pictured } from "./read-set.ts";
 
 /** A build that failed to read or draw a read file. */
 export function readFailed(
@@ -468,7 +444,8 @@ export async function buildRead({
     let min: [number, number] = [0, 0];
     let max: [number, number] = [0, 0];
     let far: BuildDiagnostic[] = [];
-    const sheets: { name: string; svg: string; fonts: string[]; blank?: true }[] = [];
+    let sheets: ReturnType<typeof readSet>["sheets"] = [];
+    let listing: ReturnType<typeof readSet>["listing"];
 
     if (view) {
       const one = library.readPicture(read, {
@@ -479,20 +456,7 @@ export async function buildRead({
 
       viewed = { layout: view.layout ?? null, svg: one, fonts: fontsOf(one) };
     } else {
-      ({ svg, min, max } = framed(library.readPicture(read, { ...options, margin: 0 }).svg));
-      far = farFromOrigin(min, max, svg, width);
-
-      const blank = blankLayouts(read);
-
-      for (const name of pictured(read)) {
-        const sheet = library.readPicture(read, { ...options, layout: name }).svg;
-        sheets.push({
-          name,
-          svg: sheet,
-          fonts: fontsOf(sheet),
-          ...(blank.has(name) && { blank: true }),
-        });
-      }
+      ({ svg, min, max, far, sheets, listing } = readSet(library, read, options, fontsOf, width));
     }
 
     timings.svg = now() - t;
@@ -525,7 +489,13 @@ export async function buildRead({
       ok: true,
       files: readFiles(file),
       timings,
-      drawing: readSummary(library, read, shown, { min, max }, warnings.length),
+      drawing: listing
+        ? {
+            ...listing,
+            extents: { min, max },
+            counts: { ...listing.counts, warnings: warnings.length },
+          }
+        : readSummary(library, read, shown, { min, max }, warnings.length),
       diagnostics: warnings,
       svg,
       fonts: svg === null ? [] : fontsOf(svg),

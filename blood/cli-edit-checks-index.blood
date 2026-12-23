@@ -1,0 +1,143 @@
+namespace tsdraft
+
+// Map iteration follows first insertion, but later occurrences replace
+// the value. Positions keep the matching reader records on their tapes.
+priv struct EcPosition {
+    priv layout: Option<std.json.DocElems>
+    priv entity: std.json.DocElems
+    priv space: u64
+    priv index: u64
+}
+
+priv struct EcEntities {
+    priv positions: Map<str,EcPosition> = Map.new()
+    priv order: Vec<str> = []
+}
+
+priv fn ec_index(root: std.json.DocNode, filter: str = "") -> EcEntities fails { DrawingError } {
+    let out = EcEntities {}
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    for s in 0..=layouts.len() {
+        let layout: Option<std.json.DocElems> = if s == 0 { .None } else { .Some(it) }
+        let space = if s == 0 { cad_field(root,"model") } else { it.next(layouts) ?? break }
+        let list = cad_field(space,"entities")
+        let scan = list.elems()
+        for i in 0..list.len() {
+            let cursor = scan
+            let e = scan.next(list) ?? break
+            let .Some(handle) = cad_field(e,"handle").as_str() else { continue }
+            if filter == "insert" && cad_str(e,"kind") != "insert" { continue }
+            if filter == "dimension" && !cad_str(e,"kind").contains("dimension") { continue }
+            if !out.positions.contains(handle) {
+                if out.order.len() >= 500000 { fail drawing_error("Too many entities for edit inspection") }
+                out.order.push(handle.clone())
+            }
+            out.positions.insert(move handle,EcPosition { layout,entity:cursor,space:s,index:i })
+        }
+    }
+    move out
+}
+
+priv fn ec_entity(root: std.json.DocNode, p: EcPosition) -> str fails { DrawingError } {
+    let space = if p.layout is .Some(cursor) { le_node(cad_field(root,"layouts"),cursor)? } else { cad_field(root,"model") }
+    standard_raw(le_node(cad_field(space,"entities"),p.entity)?)
+}
+
+// Return the field names as well as using them for comparison. JS can
+// then return the exact source tuples, including absent angular points.
+priv fn ec_measure_keys(kind: str) -> Vec<str> {
+    match kind {
+        "dimension" => ["from","to"],
+        "radial-dimension" => ["center","point"],
+        "angular-dimension" => ["vertex","from","to","first","second"],
+        "ordinate-dimension" => ["feature","origin"],
+        "arc-length-dimension" => ["center","radius","startAngle","endAngle"],
+        _ => []
+    }
+}
+
+priv fn ec_stringify(n: std.json.DocNode) -> str fails { DrawingError } {
+    // JSON.stringify preserves field order and writes both signs of zero as 0.
+    standard_canonical(n,n,false,0,true)?
+}
+
+priv fn ec_measure(e: std.json.DocNode) -> str fails { DrawingError } {
+    let values: Vec<str> = []
+    for key in ec_measure_keys(cad_str(e,"kind")) {
+        values.push(if e.get(key) is .Some(v) { ec_stringify(v)? } else { "null" })
+    }
+    dx_array(values)
+}
+
+priv fn ec_dimensions(before: std.json.DocNode, after: std.json.DocNode) -> str fails { DrawingError } {
+    let old = ec_index(before,"dimension")?
+    let now = ec_index(after,"dimension")?
+    let judged: Vec<str> = []
+    for h in now.order {
+        if old.positions.get_cloned(h) is .Some(p) {
+            let q = now.positions.get_cloned(h) ?? fail drawing_error("Missing dimension")
+            let a = read_json(ec_entity(before,p)?)?
+            let b = read_json(ec_entity(after,q)?)?
+            if ec_measure(a.root())? == ec_measure(b.root())? { continue }
+        }
+        judged.push(std.json.encode(h))
+    }
+    dx_array(judged)
+}
+
+// Only the entity's own appearance is ignored. A layer change may
+// reveal hidden notes. Attributes retain their full reader records.
+priv fn ec_placed(e: std.json.DocNode, omit_attributes: bool = false) -> str fails { DrawingError } {
+    let kept = DxJson {}
+    for m in model_members(e) {
+        if omit_attributes && m.key == "attributes" { continue }
+        if lint_has(["color","trueColor","linetype","linetypeScale","lineweight","transparency","plotStyle"],m.key) { continue }
+        let cursor = m.cursor
+        let f = cursor.next(e) ?? fail drawing_error("Missing entity field")
+        kept.put(m.key,ec_stringify(f.value)?)
+    }
+    kept.json()
+}
+
+priv fn ec_block(b: std.json.DocNode) -> str fails { DrawingError } {
+    let base = if b.get("base") is .Some(p) { ec_stringify(p)? } else { "null" }
+    let list = cad_field(b,"entities")
+    let scan = list.elems()
+    let items: Vec<str> = []
+    while scan.next(list) is .Some(e) { items.push(ec_placed(e)?) }
+    "[$base,${dx_array(items)}]"
+}
+
+priv fn ec_blocks(before: std.json.DocNode, after: std.json.DocNode) -> Vec<str> fails { DrawingError } {
+    let old: Map<str,str> = Map.new()
+    let blocks = cad_field(before,"blocks")
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(b) { old.insert(author_key(cad_str(b,"name")),ec_block(b)?) }
+    let changed: std.Set<str> = std.Set.new()
+    let current = cad_field(after,"blocks")
+    let scan = current.elems()
+    while scan.next(current) is .Some(b) {
+        let k = author_key(cad_str(b,"name"))
+        if old.get_view(k) is .Some(was) && was != ec_block(b)? { let _ = changed.insert(move k) }
+    }
+    let result: Vec<str> = []
+    if changed.is_empty() { return result }
+    let layouts = cad_field(after,"layouts")
+    let sheets = layouts.elems()
+    for i in 0..=layouts.len() {
+        let space = if i == 0 { cad_field(after,"model") } else { sheets.next(layouts) ?? break }
+        let list = cad_field(space,"entities")
+        let entries = list.elems()
+        while entries.next(list) is .Some(e) {
+            let .Some(h) = cad_field(e,"handle").as_str() else { continue }
+            let name = match cad_str(e,"kind") {
+                "insert" => cad_str(e,"block"),
+                "multileader" => cad_str(cad_field(e,"block"),"name"),
+                _ => continue
+            }
+            if !name.is_empty() && changed.contains(author_key(name)) { result.push(move h) }
+        }
+    }
+    move result
+}

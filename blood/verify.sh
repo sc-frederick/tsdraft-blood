@@ -37,9 +37,14 @@ node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
 node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
+node check-cli-given.mjs dist/tsdraft-blood
+node check-render-review.mjs dist/tsdraft-blood
+blood build tsdraft.edit_plan_check.main --dev -o dist/edit-plan-check
+node check-cli-edit-plan.mjs dist/edit-plan-check
 node check-write-dwg.mjs dist/tsdraft-blood
 node check-empty-inserts.mjs dist/tsdraft-blood
 node check-many-attributes.mjs dist/tsdraft-blood
+node check-dwg-attributes.mjs dist/tsdraft-blood 120
 node check-plot.mjs
 node check-embed.mjs dist/tsdraft-blood
 dist/author > dist/plate.json

@@ -187,7 +187,7 @@ const inspection = new Set([
 
 // Set membership is the only behavior used by the two inspectors.
 // A custom collection might implement different membership tests.
-function inspectionSettings(options, source, reference, dimensions) {
+export function inspectionSettings(options, source, reference, dimensions) {
   if (isProxy?.(options) || !isPlainRecord(options)) return;
   const copy = { __proto__: null, ...options };
 
@@ -283,7 +283,7 @@ const display = new Set([
   "plotTransparency",
 ]);
 
-function presentation(options, format, source, reference) {
+export function presentation(options, format, source, reference) {
   if (isProxy?.(options) || !isPlainRecord(options)) return;
 
   const { xrefs, assets, images, underlays, shx, pageSizes, ...style } = {

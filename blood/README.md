@@ -1,18 +1,23 @@
 # tsdraft in Blood
 
-The fork has a standalone Blood command and a hybrid engine for applications
-that use tsdraft's JavaScript API. The command works without Node. The engine
-uses Blood through Wasm or a native library, with TypeScript handling the
-features that have yet to move. The ordinary repository build still runs the
-reference implementation. Nothing in the following steps publishes a package.
+Use [the standalone command](#standalone-command) to turn a saved drawing,
+DXF or DWG into a set of pictures without starting Node. Use the [Blood
+SDK](#author-a-drawing-in-blood) to build, inspect or edit a drawing in code.
+The [local npm builds](#install-a-local-npm-build) keep the `tsdraft` import
+and the CLI for existing TypeScript projects. They run supported operations in
+Blood and keep the TypeScript implementations available for other inputs.
+
+This fork is experimental. An ordinary `pnpm build` builds the reference
+implementation. The commands below do not publish a package.
 
 ## Build and verify
 
 Install [Blood](../.repos/blood/README.md#get-started), Clang and LLD
-(`wasm-ld`). We verified Clang and LLD 20 and 23. Clang 18 rejects the
-`getelementptr nuw` instructions Blood writes for Wasm. The [manifest](package.blood) pins Blood 0.0.19. The native
-adapter uses experimental `node:ffi` on 64-bit Linux with Node 26. Run from
-the repository root.
+(`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.19. We tested
+Clang and LLD 20 and 23. Clang 18 rejects the `getelementptr nuw` instructions
+Blood writes for Wasm. The development tests use experimental `node:ffi` on
+64-bit Linux with Node 26. The standalone command and npm users do not need
+that flag. Run from the repository root.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -64,12 +69,69 @@ takes resolved styles and view references. `check` applies the drawing rules.
 `lint` prints the diagnostics as JSON and exits with status 1 for an error.
 The [standalone R2018 writer](cad-dxf.blood) checks the same rules before
 emitting DXF. Unsupported rules and entities stop the command before output.
-Full semantic checks currently accept up to 4 MiB of drawing JSON. After a
+Full semantic checks currently accept up to 16 MiB of drawing JSON. After a
 change to drawing types or validation, refresh the corresponding tables with
 `node generate-builder.mjs`, `node generate-model.mjs` and
 `node generate-rules.mjs` from `blood/`.
 
+### Inspect and edit in Blood
+
+Use `DrawingBuilder.into_model()` to check a drawing once or
+`DrawingModel.from_json()` to load saved JSON. The [model](builder-model.blood)
+owns the parsed drawing. It can inspect text, dimensions and intent, return
+model and layout SVGs together with `pictures()`, plot a PDF and write DXF and
+DWG. The DWG writer applies its additional format checks before emitting bytes.
+
+For existing CAD files, [ReadDrawing.open](reader-sdk.blood) takes the filename
+and the bytes. The [reader example](examples/reader/main.blood) shows queries,
+sheets, geometry, workbook data, previews and edits. Geometry retention defaults
+to on in the SDK. [Query](reader-sdk-query.blood) or inspect a small region with
+`near` and `shown` before making changes. The [edit builder](reader-sdk-edit.blood)
+ties edits to the source drawing. Finish the plan with `build()`, check it
+with `lint_edit`, then use `apply` to get new bytes. Keep the original file.
+For placement and annotation, see the [callout example](examples/annotate/main.blood).
+
 ## Standalone command
+
+Build and plot the [permit set](examples/author/main.blood) from the repository
+root. Its model and external border are both authored in Blood. These commands
+use only local files after the build.
+
+```sh
+cli=blood/dist/tsdraft-blood
+author=blood/dist/author
+"$author" permit > blood/dist/permit.json
+"$author" permit-xrefs > blood/dist/refs.json
+"$cli" render blood/dist/permit.json --xrefs blood/dist/refs.json \
+  --out blood/dist/sheets --pdf --compress \
+  --dxf blood/dist/permit.dxf --dwg blood/dist/permit.dwg > blood/dist/report.json
+"$cli" docs text-sizes blood/dist/report.json
+"$cli" render blood/dist/permit.dwg --out blood/dist/reopened --brief
+"$cli" read-dwg --geometry blood/dist/permit.dwg > blood/dist/read.json
+"$cli" inspect-read blood/dist/read.json > blood/dist/annotations.json
+```
+
+`render` uses `out` beside the input by default. It returns a schema-3 JSON
+report with diagnostics, extents, layer and sheet summaries and absolute output
+paths. `--brief` returns a shorter report. The normal output is a model SVG
+and an SVG per layout. `--pdf` adds one PDF per layout and the combined set.
+For the combined PDF alone, use [plot](#draw-and-plot-r2018-models-without-node).
+A crop such as `--view 0,0,8,10 --layout A1` writes only a view SVG.
+`--drawing-json` adds a copy of the source model. CAD and model exports need an
+authored drawing. Use `--input dxf`, `--input dwg` or `--input read` with `-`
+to pipe in a CAD file or a geometry read. `--help` lists the other commands,
+including `check-edit`, `edit-preview`, `edit-dxf` and `edit-dwg`.
+
+The standalone renderer takes explicit reference and asset maps. It never
+executes drawing code or loads a path from inside a drawing. Use the npm CLI
+for TypeScript programs, live preview, automatic project assets, PNGs or MCP.
+The command checks all requested files and keeps up to 512 MiB of generated
+content before writing. Each destination is replaced atomically. A filesystem
+failure during the final writes can leave a partially updated directory.
+Keep the three Markdown books from `blood/dist` beside the executable to
+use `docs`. The builder book is generated by `pnpm build:lib`.
+
+### A small R12 example
 
 From the repository root, try a plate with four holes or supply an R12
 drawing in the same JSON format that `createDrawing({ dxf: "R12" }).build()`
@@ -91,7 +153,7 @@ JSON
 `preview` accepts the [AC1009 dialect](drawing-read.blood) that tsdraft writes,
 with LF or CRLF line endings. It retains coordinates at DXF precision. The
 format omits units and IDs, so the reader uses inches and leaves IDs absent.
-Use the JavaScript reader for other DXF variants.
+Use `read-dxf --geometry` or `render` for other supported ASCII DXF versions.
 
 The [R12 drawing model](drawing.blood) supports layers with indexed colors,
 lines, plain polylines, circles, arcs and single-line text. The command
@@ -121,9 +183,8 @@ An xref file is a JSON object keyed by reference name or source path.
 Each value is a drawing, or an object with `drawing` and its own `xrefs`.
 The command never opens paths supplied inside the drawing. Use `-` for the
 drawing or for the xref file when piping in data. Missing references show
-as unloaded. The supported subset includes blocks, clipped viewports, text,
-dimensions, tables and hatches. It omits some custom leader configurations,
-dimension text placements, complex linetypes and external image data. Check
+as unloaded. Use `--assets files.json` for base64 images, rendered PDF underlays,
+SHX and TrueType files. Check
 the [scene comparisons](check-scene.mjs) for tested examples. Run
 `node blood/generate-scene.mjs` to refresh scene tables.
 
@@ -144,26 +205,44 @@ blood/dist/tsdraft-blood pdf --compress --title "Permit set" first.svg second.sv
 ```
 
 For a single picture on stdin use `pdf -`. The command accepts up to 4,096
-sheets, 64 MiB of input in total and 256 MiB of PDF output. It rejects
-unsupported SVG features, including raster images, transparency groups,
-links and gradients. The npm plotter handles these and user-supplied font
-files. The [comparison](check-plot.mjs) verifies all 15 permit sheets, every
-paper size, mixed Unicode labels and layers, and the contents of compressed
-streams. Compression uses Blood's zlib encoder and may differ from Node's.
+sheets, 64 MiB of input in total and 256 MiB of PDF output. It reads tsdraft's
+SVG dialect, including its images, links, gradients and layer groups. Use
+`--fonts files.json` for a map of font names to base64 TrueType files.
+[Plot comparisons](check-plot.mjs) cover the permit set, paper sizes, Unicode
+labels and compressed streams. Blood's zlib encoder can differ from Node's.
 
 ## Install a local npm build
 
-[check-package.mjs](check-package.mjs) packs a private prerelease into
-`blood/dist/`, installs it offline in a temporary directory and checks its
-API, CLI, declarations and Wasm calls. Run `node blood/pack.mjs` after
-both builds to just create the archive. Install that archive in a consumer
-with `npm install /path/to/tsdraft-0.9.1-blood.tgz`. The package name stays
-`tsdraft`. Node imports and the original Node CLI load Wasm automatically.
-Browser imports keep the regular library by default. Applications can load
-the exported `tsdraft/tsdraft.wasm` asset and pass its bytes to `wasmEngine`
-from `tsdraft/wasm`. The native shared library is separate. Keep the
-[third-party notice](THIRD-PARTY-NOTICES.txt) with redistributions of the
-compiled code. Both builds include it.
+Run `pnpm build` and `blood/verify.sh` first. Then choose an archive.
+
+```sh
+node blood/check-package.mjs
+node blood/check-package.mjs --native
+node blood/check-addon.mjs
+```
+
+[check-package.mjs](check-package.mjs) packs a private prerelease, installs it
+offline in a temporary directory, runs API and CLI examples, checks the types
+and browser entry point and traces calls to the selected engine. Use
+`node blood/pack.mjs` or `node blood/pack.mjs --native` to pack only.
+
+- `tsdraft-0.9.1-blood.tgz` uses Wasm in Node.
+- `tsdraft-0.9.1-blood.native.tgz` includes Wasm and a Node-API addon for
+  the builder's Linux architecture. The [build](build-addon.mjs) supports
+  x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
+  to the directory containing `node_api.h` if the build cannot find it.
+  We tested the Linux x64 archive on Node 22, 24 and 26. The addon can depend on
+  the builder's glibc version. There is no consumer install script.
+
+Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.1-blood.native.tgz`.
+The package name remains `tsdraft`. Node tries the addon included in a native
+archive first and uses Wasm if the platform or runtime cannot load it.
+`TSDRAFT_BACKEND=wasm` selects Wasm. `TSDRAFT_BACKEND=native` on a native
+archive requires the addon. Browser imports keep the regular library by
+default. Use the [Wasm entry point](#plot-a-saved-drawing-from-npm) to load
+the compiled engine explicitly. Both archives include the required
+[third-party notices](THIRD-PARTY-NOTICES.txt). Retain them when redistributing
+binaries.
 
 ## Try the engine
 
@@ -225,84 +304,76 @@ disk access and engine startup.
 
 ## What runs in Blood
 
-- **DWG writes** use [field encoding](fields.blood), [object framing](objects.blood),
-  [metadata sections](sections.blood),
-  [page compression](lz77.blood) and [container assembly](container.blood)
-  for standard AC1032 output. TypeScript builds the database and supplies field values.
-- **DWG reads** use a [container reader](read-container.blood) that validates maps,
-  decodes section pages and checks their checksums. It supports up to 128 MiB of input
-  and output through the adapter. Unsupported files use [page decoding](decode.blood) for standard full pages
-  and [handle maps and frame indexing](object-read.blood) for supported files.
-  [Schema decoding](object-read-fields.blood) reads registered field layouts.
-  TypeScript still parses geometry and diagnoses damaged or nonstandard input.
-- **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
-  for common entities, including inserts, paragraphs and hatches. The npm object adapter uses TypeScript for R2018 document structure and some records.
-  The [native JSON writer](cad-dxf.blood) also builds the document structure,
-  handles, dimensions, tables, viewports, block leaders and annotations. The [reader](dxf-read.blood) scans groups before
-  TypeScript interprets entities.
-- **Editing** uses [quick compression](quick.blood) for DWG pages and
-  [rebuilds the handle map](sections.blood) in both `editDWG` and `dwgEditor`.
-  Unchanged sections retain their original stored pages. [DXF rewriting](edit-dxf.blood)
-  applies the record plan and updates the header seed for `editDXF` and
-  `dxfEditor`. TypeScript checks the edit, resolves targets and prepares
-  the changed fields. DXF edits needing over 256 MiB of scratch input use
-  the reference writer.
-- **Geometry and text** include [polyline bounds and bulges](geometry.blood),
-  [ellipses and splines](curves.blood), [text measurements](measure.blood)
-  and [MTEXT parsing and formatting](paragraph.blood). [Paragraph layout](paragraph-layout.blood)
-  includes line breaks, glyph placement, wrapping and measurement for paragraphs,
-  dimensions and table cells. A synchronous drawing call shares repeated layouts.
-  Oversize or unsupported input uses the original text implementation.
-  Overrides apply to calls on the engine. Internal TypeScript calls can still
-  use the original functions. Trigonometric results can differ by a few ulps.
-- **SVG and PDF** use [viewport selection](views.blood) and [solid geometry](render.blood).
-  Blood plots a [complete vector page](page.blood) from the sheet SVG,
-  including transforms, clips, stroke and fill, layer order and standard fonts.
-  Only a completed page reserves resources. Embedded fonts, transparency,
-  images, links, gradients and other unsupported sheets use the TypeScript
-  page writer with Blood [markup scanning](svg-parser.blood), [paths](path.blood)
-  and [operators](operators.blood). Blood [assembles PDF objects](pdf.blood).
-  The object-based npm renderer still uses TypeScript to traverse the scene.
-  The standalone command handles drawing JSON, scene layout and output in Blood.
-  The caller supplies the optional deflater. Run `node generate-page.mjs` from
-  this directory to refresh the standard PDF font widths and encodings.
+- **Authoring and checks** include the [typed builder](builder.blood), [model
+  validation](model.blood), [lint](lint.blood), [standards](standard.blood),
+  intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
+  JS retains live call sites, object identity and callbacks.
+- **DWG** includes [AC1032 output](dwg.blood), [container and object
+  reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
+  handle maps, checksums and supported edits. The format-specific test
+  fixtures and readers follow the [clean-room rules](../docs/agents/reading.md#clean-room-rules-for-dwg).
+- **DXF** includes the [ASCII reader](import-dxf.blood), [R12 writer](dxf-r12.blood),
+  [R2018 document writer](cad-dxf.blood) and [record edits](rewrite-dxf.blood).
+  Editing covers validation, preview, rewriting and checks on the result.
+- **Pictures and plots** share a [scene](scene.blood) across layouts. It
+  handles block placement, clipping, hatches, dimensions, labels, tables
+  and embedded images. The [plotter](plot.blood) builds vector pages,
+  embeds fonts, manages layer order and assembles the PDF in Blood.
+  JS can still provide a custom deflater or a callback for missing glyphs.
+- **Host integration** includes Blood helpers for CLI arguments, reports,
+  image sizing, layout names, drawing summaries, docs and MCP routing.
+  The npm worker uses [one render per set](drawing-pictures.blood) when a
+  program uses the installed library. Projects providing a different library
+  keep that library's behavior.
 
-The byte functions accept disjoint input and output buffers. A zero return
-means failure and the caller must discard the output. The JavaScript adapters
-copy results out of scratch storage so later calls cannot overwrite them.
-[Integration checks](check-engine.mjs) compare both builds with tsdraft,
-including reading DWGs from chunks and rejecting a damaged page trailer.
+The byte interfaces use disjoint input and output buffers. A zero return
+declines the request. For variable-sized messages with size negotiation, a
+four-byte reply gives the needed capacity in little-endian order. The adapters
+copy results out of scratch storage before reuse. [Integration checks](check-engine.mjs)
+exercise native and Wasm calls directly. The [installed package check](check-package.mjs)
+also checks which operations reached Blood so a fallback cannot silently
+pass as a tested port.
 
 ## Plot benchmark
 
-Run `node bench-plot.mjs` from this directory on an idle machine. It checks
-every PDF against TypeScript and reports two medians for the 15-sheet permit
-set with xrefs and deflate. The full plot starts from the drawing. The second
-starts from reusable SVG pictures and still includes SVG parsing, page
-operators, deflate and file assembly. Neither measures disk I/O or process
-startup. Pass `--blood-deflate` to also time the built-in zlib encoder
-against Node's default. Each compressed stream is inflated and checked
-against TypeScript, then the complete PDF is checked with those streams.
-File sizes are reported separately because the compressed bytes differ.
+The benchmark entry points separate a fresh process from an in-memory call.
+Run on an idle machine from the repository root after `blood/verify.sh`.
 
-The following run used Linux, Node 26.15.1 and Blood 0.0.19 on a default
-Boat VM with an AMD EPYC 9355P. [Page checks](check-svg-parser.mjs) also
-assert all 15 vector pages completed in Blood on each backend.
-Each value is the median in milliseconds of 15 trials after three warmups.
-The engines rotated through the first position. All outputs matched the
-383,110-byte reference PDF. Load and CPU clock affect the absolute times.
+```sh
+node blood/bench-command.mjs
+node --experimental-ffi blood/bench-json.mjs
+node --experimental-ffi blood/bench-plot.mjs --blood-deflate
+node --experimental-ffi blood/bench-dwg.mjs
+```
 
-| Starting point                  | TypeScript | Native |  Wasm |
-| ------------------------------- | ---------: | -----: | ----: |
-| Drawing and external references |      402.6 |  116.5 | 119.1 |
-| Prepared SVG sheets             |      182.8 |   46.6 |  48.5 |
+One reference run used Linux, Node 26.15.1 and Blood 0.0.19 on a default
+Boat VM with an AMD EPYC 9355P. The model has 12,154 entities and 15 layouts.
+These are medians of 15 runs in milliseconds. In-memory tests warm up each
+engine three times. Their clocks exclude process startup and file I/O.
 
-Only the second row applies when the application already has up-to-date
-pictures of every sheet. For a fresh plot use the first row.
+| Work performed                                                 | TypeScript | Native |  Wasm |
+| -------------------------------------------------------------- | ---------: | -----: | ----: |
+| Compressed PDF from saved JSON and border, in memory           |      655.6 |   58.7 |  90.4 |
+| Compressed PDF from live JS drawing, Node deflate throughout   |      581.0 |  143.8 | 148.0 |
+| Compressed PDF from live JS drawing, each engine's deflate     |      581.0 |  121.0 | 135.5 |
+| Compressed PDF from existing SVG sheets, each engine's deflate |      285.1 |   23.9 |  48.1 |
+| R2018 DWG from saved JSON, in memory                           |      980.8 |  120.3 | 160.2 |
+
+The standalone command took 71.6 ms to plot the saved files, including
+startup, loading, checks, compression and writing the PDF through a pipe.
+The [Blood authoring example](examples/author/main.blood) took 87.5 ms in a
+fresh process to construct the model and border, validate and plot them.
+Neither command wrote individual SVGs or separate PDFs for each sheet.
+
+The DWG matched all 701,605 bytes. The plain PDFs matched all 1,540,680
+bytes. Default Node deflate produced a 383,110-byte PDF and Blood level 5
+produced 378,142 bytes. The checks inflate and compare each stream and then
+compare the entire document using the same compressed payloads. Absolute
+times vary with the machine, drawing and system load.
 
 ## DWG compression benchmark
 
-Run `node bench-compression.mjs` from this directory.
+Run `node --experimental-ffi bench-compression.mjs` from this directory.
 
 The [Blood compressor](lz77.blood) implements the default data-page parser in
 [tsdraft](../src/write/dwg/lz77.ts) for AC1018+ streams (ODA section 4.7).
@@ -348,12 +419,14 @@ specific implementations above, including their different memory layouts.
 
 ## Remaining work
 
-The full builder, lint and standards rules, advanced entities, layouts,
-edit planning and inspection still depend on TypeScript. The Node CLI, preview
-and MCP server still need a host. Keep using the reference tests and follow
-the [clean-room rules](../docs/agents/reading.md#clean-room-rules-for-dwg)
-as the DWG database, object fields and legacy readers move over.
-Measure complete plots as each additional stage moves into Blood.
+The native SDK and standalone commands can run without a JavaScript runtime.
+The npm package remains a hybrid. It keeps the TypeScript reference for
+unsupported drawing and edit cases and for operations involving live JS
+objects that cannot be represented faithfully by the byte interface.
+The development server, project loader, permissions, optional rasterizer,
+program execution and MCP transport still use Node. A successful public API
+test alone does not establish complete native coverage. Use the direct
+comparisons above when extending the port.
 
 ## Updating Blood
 

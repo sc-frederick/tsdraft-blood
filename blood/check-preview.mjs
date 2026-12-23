@@ -21,24 +21,27 @@ import {
 import permit from "../examples/plan-set/set.ts";
 
 import { checkPreviewAdditions } from "./check-preview-add.mjs";
+import { checkPreviewLive } from "./check-preview-live.mjs";
 import { createEngine } from "./engine.mjs";
 
 const hits = { preview: 0, audit: 0 };
 
-const live = process.argv.includes("--live")
-  ? (await import("./native.mjs")).nativeEngine((call) =>
-      createEngine((name, ...args) => {
-        const result = call(name, ...args);
+const native = process.argv.includes("--live")
+  ? (await import("./native.mjs")).nativeEngine((call) => call)
+  : undefined;
 
-        if (result?.length && result.length !== 4) {
-          if (name === "tsdraft_output") hits.preview++;
+const live = native
+  ? createEngine((name, ...args) => {
+      const result = native(name, ...args);
 
-          if (name === "tsdraft_edit_audit") hits.audit++;
-        }
+      if (result?.length && result.length !== 4) {
+        if (name === "tsdraft_output") hits.preview++;
 
-        return result;
-      }),
-    )
+        if (name === "tsdraft_edit_audit") hits.audit++;
+      }
+
+      return result;
+    })
   : undefined;
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
@@ -197,6 +200,8 @@ try {
   const line = { kind: "line", from: [1, 1], to: [3, 3], layer: "0", id: "A" };
   check("paper addition", r, [], adding([], { "A-101": [line] }));
   const previous = await readDWG(editDWG(bytes, plan, r), { geometry: true });
+
+  const compareLive = native && checkPreviewLive(native, r, previous, plan);
   check("replace in place", previous, [], adding([{ ...line, id: "wall" }]));
   check(
     "change kind",
@@ -488,6 +493,14 @@ try {
     const b = await reader(blocks.build());
     const [insert, dim, label, note] = b.model.entities.map((e) => e.handle);
     const child = b.blocks.find((o) => o.name === "ONCE").entities[0].handle;
+
+    if (compareLive) {
+      // A conflict on the owner need not cover its attributes or picture.
+      compareLive(b, [move([insert]), erase(insert)]);
+      compareLive(b, [move([dim]), erase(dim)]);
+      compareLive(b, [change(insert, { attributes: { MISSING: "X" } }), move([label])]);
+    }
+
     check(
       format + " add insert",
       b,
