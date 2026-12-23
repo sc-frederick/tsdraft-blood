@@ -1,6 +1,8 @@
 // Keep coercion at the live JS boundary. A view uses Number on each
 // corner. Calling valueOf on an object could run the caller's code.
 import { isBoolean, isNumber, isPlainRecord, isString } from "../src/guards.ts";
+import { paperInfo } from "../src/papers.ts";
+import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
 import { isProxy } from "./dwg-snapshot.mjs";
 
 const unread = Symbol();
@@ -45,6 +47,28 @@ export function mediaSnapshot(drawing) {
   const seen = new Set();
   let left = 65536;
   let changed = false;
+
+  // filled() stops at the first missing index. For a leading hole a
+  // standard array's slice(0, 0) cannot observe any later elements.
+  // Do not enumerate the remaining indices or call a custom slice.
+  function prefix(values) {
+    if (isProxy(values)) throw unread;
+
+    if (
+      Array.isArray(values) &&
+      values.length &&
+      Object.getPrototypeOf(values) === Array.prototype &&
+      !(0 in values) &&
+      !Object.hasOwn(values, "slice") &&
+      !Object.hasOwn(values, "constructor")
+    ) {
+      changed = true;
+
+      return [];
+    }
+
+    return values;
+  }
 
   function list(values, convert, media = false) {
     if (
@@ -132,15 +156,73 @@ export function mediaSnapshot(drawing) {
     return copy;
   }
 
+  // The reader attaches paper metadata even for the exact catalog
+  // object that an authored layout uses. Only that identity and the
+  // default scale travel losslessly without extra fields.
+  function layout(value) {
+    if (isProxy(value)) throw unread;
+
+    if (!Object.hasOwn(value, READ_PAPER)) return space(value);
+
+    if (Object.getPrototypeOf(value) !== Object.prototype || seen.has(value)) throw unread;
+    seen.add(value);
+
+    const keys = Reflect.ownKeys(value);
+
+    if (keys.length > left) throw unread;
+
+    for (const key of keys) {
+      if (key !== READ_PAPER && key !== READ_PLOT_SCALE && !isString(key)) throw unread;
+      item(value, key);
+    }
+
+    if (
+      !Object.hasOwn(value, "paper") ||
+      !isString(value.paper) ||
+      !value[READ_PAPER] ||
+      value[READ_PAPER] !== paperInfo(value.paper)
+    )
+      throw unread;
+
+    if (Object.hasOwn(value, READ_PLOT_SCALE) && value[READ_PLOT_SCALE] !== 1) throw unread;
+    const copy = { ...value };
+    delete copy[READ_PAPER];
+    delete copy[READ_PLOT_SCALE];
+    changed = true;
+
+    return space(copy);
+  }
+
   function space(value) {
     record(value);
 
-    return { ...value, entities: list(value.entities, entity) };
+    const copy = { ...value, entities: list(prefix(value.entities), entity) };
+
+    if (copy.viewports !== undefined) copy.viewports = prefix(copy.viewports);
+
+    return copy;
   }
 
   const copy = space(drawing);
 
-  if (copy.layouts !== undefined) copy.layouts = list(copy.layouts, space);
+  if (copy.layouts !== undefined) copy.layouts = list(prefix(copy.layouts), layout);
+
+  for (const key of ["layers", "textStyles", "linetypes", "dimensionStyles", "patterns", "xrefs"]) {
+    if (copy[key] !== undefined) copy[key] = prefix(copy[key]);
+  }
+
+  if (copy.blocks !== undefined) {
+    copy.blocks = list(prefix(copy.blocks), (block) => {
+      record(block);
+      const result = { ...block };
+
+      if (result.entities !== undefined) result.entities = prefix(result.entities);
+
+      if (result.attributes !== undefined) result.attributes = prefix(result.attributes);
+
+      return result;
+    });
+  }
 
   if (changed) return copy;
 }

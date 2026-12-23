@@ -19,6 +19,7 @@ import {
 import site, { intent } from "../examples/site-plan.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { dimensionCases, dimensionProblems } from "./dimension-cases.mjs";
+import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
 import { lintAPI } from "./lint.mjs";
 import { rasterSamples } from "./check-raster-samples.mjs";
@@ -334,9 +335,12 @@ export function checkOutput(call) {
   // definition. Serializing those objects by value would draw two.
   for (const shared of [{ images: loaded.PHOTO.images }, { underlays: files.underlays }]) {
     const opts = { ...linkedFiles, ...shared };
+    // Image maps may be probed for a visible pixel mismatch. The
+    // value-only SVG from that probe must never escape as a document.
+    assert.equal(liveOutput(call)("svg", withFiles, opts), undefined);
     const previous = complete;
     assert.equal(engine.toSVG(withFiles, opts), toSVG(withFiles, opts));
-    assert.equal(complete, previous);
+    assert.equal(complete, previous + (shared.images ? 1 : 0));
   }
 
   const protectedMap = Object.defineProperty({}, key, {

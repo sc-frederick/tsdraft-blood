@@ -32,16 +32,27 @@ priv fn cad_layout(s: CadStyle, value: str, note: CadNote, inspect_file: bool = 
     cad_layout_file(s,value,note,inspect_file,b"")?
 }
 
-priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bool, metrics: [u8]) -> CadLayout fails { DrawingError } {
+// A literal line feed and CRLF are paragraph breaks in a file. Only
+// plain text qualifies here so an earlier control character cannot
+// obscure a diagnostic about formatting later in the value.
+priv fn cad_plain_file_breaks(value: str) -> bool {
+    value.len() <= 1000000 && value.contains("\n") &&
+        !value.contains("\\") && !value.contains("{") && !value.contains("}") &&
+        !value.contains("\x7f") && !value.replace("\r\n","").contains("\r")
+}
+
+priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bool, metrics: [u8], allow_file_breaks: bool = false) -> CadLayout fails { DrawingError } {
     // A lint probe must see the offending point before rejecting an oversized
     // label. Only short dimension labels without wrapping qualify. The writer
     // still rejects every number at or above 1e100, including the label height.
     let probe = s.lint_dimension && value.len() <= 4100 && note.width == 0.0 &&
         note.columns == 0 && note.flags == 1 && note.height <= 1e120
     if value.len() > 1000000 || note.width >= 1e100 || (note.height >= 1e100 && !probe) { fail drawing_error("Paragraph exceeds native layout limits") }
+    let breaks = allow_file_breaks && cad_plain_file_breaks(value)
     let text = std.bytes.Bytes.new()
     for c in value.chars() {
-        if c > 65535 || (c < 32 && c != '\t') { fail drawing_error("Invalid paragraph character") }
+        let line_break = breaks && (c == '\n' || c == '\r')
+        if c > 65535 || (c < 32 && c != '\t' && !line_break) { fail drawing_error("Invalid paragraph character") }
         text.push_u16_le(c.to_u16())
     }
     let angles: Vec<f64> = []
@@ -92,7 +103,9 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
     let problem = lay_number(out, 0)
     let held = problem == PARA_UNKNOWN_FONT.to_f64() ||
         (problem >= PARA_PROPERTY.to_f64() && problem <= PARA_TAB_KIND.to_f64())
-    if problem != 0.0 && !(inspect_file && held) { fail drawing_error("Invalid or unsupported R2018 paragraph") }
+    if problem != 0.0 && !(inspect_file && held) && !(breaks && problem == PARA_CONTROL.to_f64()) {
+        fail drawing_error("Invalid or unsupported R2018 paragraph")
+    }
     let frame = GeoBox { low: geo_point(out, 72), high: geo_point(out, 88) }
     let ink = if lay_number(out, 13) == 0.0 { cad_empty() } else { GeoBox { low: geo_point(out, 112), high: geo_point(out, 128) } }
     let mask = frame
@@ -224,4 +237,21 @@ priv fn cad_compact_layout(mut layout: CadLayout) {
     let kept = std.bytes.Bytes.with_capacity(n)
     kept.push_bytes(layout.bytes)
     layout.bytes = move kept
+}
+
+test "file line feeds are opt in even when measuring a retained paragraph" {
+    let s = CadStyle { name:"Notes",handle:"",font:LAY_ARIAL,face:0,width:1.0,slant:0.0 }
+    let note = CadNote { height:1.0 }
+    let plain = "One\nTwo\r\nThree"
+    assert (try cad_layout(s,plain,note)).is_err()
+    assert (try cad_layout(s,plain,note,true)).is_err()
+    assert (try cad_layout_file(s,plain,note,false,b"")).is_err()
+    assert (try cad_layout_file(s,plain,note,true,b"")).is_err()
+    let original = cad_layout(s,"One\\PTwo\\PThree",note)?
+    let file = cad_layout_file(s,plain,note,true,b"",true)?
+    assert lay_whole(file.bytes,5) == 3 && lay_whole(original.bytes,5) == 3
+    assert file.frame.low.y == original.frame.low.y
+    for bad in ["A\rB","A\nB\x01","A\nB\x7f","A\n\\Q30;B","A\n{B"] {
+        assert (try cad_layout_file(s,bad,note,true,b"",true)).is_err()
+    }
 }

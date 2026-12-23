@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { createDrawing, toPDF, toSVG } from "../src/index.ts";
+import { checkDrawingRead, createDrawing, toDXF, toPDF, toSVG } from "../src/index.ts";
+import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
+import { readDXFNow } from "../src/read/dxf.ts";
+import { pictureDrawing } from "../src/read/picture.ts";
+import { importedAPI } from "./imported.mjs";
 import { storedPng } from "../src/raster.ts";
 import { outputBytes } from "./export-model.mjs";
 import { fileMap, liveOutput } from "./live-output.mjs";
@@ -81,6 +85,10 @@ export function checkLiveRender(call) {
   compare(photo, files);
   compare(photo, { images: 7, underlays: { "main.pdf": 7 } });
   compare(photo, { underlays: 7 });
+  const missing = { images: { "a.png": null }, underlays: { "main.pdf": { 2: "missing" } } };
+  compare(photo, missing);
+  assert.deepEqual(render("pdf", photo, missing), toPDF(photo, missing));
+  assert.throws(() => fileMap(missing));
   compare(photo, { ...files, layout: "S" });
   compare(photo, { view: ["-1", null, "10", true] });
   compare(drawing, { layout: "S", ink: [300, 1], background: false, strokeWidth: Infinity });
@@ -166,7 +174,34 @@ export function checkLiveRender(call) {
   ])
     failure(drawing, options);
 
+  // Live image transforms preserve the sign of both basis vectors.
+  // The strict model and DXF paths still require positive dimensions.
+  for (const change of [{ width: -4 }, { height: -3 }, { height: -3, width: -4, rotation: 20 }]) {
+    const mirrored = { ...drawing, entities: [{ ...image, ...change }] };
+    compare(mirrored, files);
+    compare(mirrored, {});
+    assert.deepEqual(render("pdf", mirrored, files), toPDF(mirrored, files));
+    assert.equal(strict(mirrored, files), undefined);
+    assert.equal(render("dxf", mirrored), undefined);
+  }
+
+  for (const options of [{}, files, { underlays: { "main.pdf": { 2: Uint8Array.of(7) } } }]) {
+    const bad = { ...plan, fade: { toString: 1, valueOf: 2 }, contrast: [], monochrome: 1, on: 0 };
+    const underlay = { ...drawing, entities: [bad] };
+    compare(underlay, options);
+    assert.deepEqual(render("pdf", underlay, options), toPDF(underlay, options));
+    assert.equal(strict(underlay), undefined);
+  }
+
   const wrong = { ...drawing, entities: [{ ...image, pixels: [5, 3] }] };
+
+  const sharedMap = (drawing) => ({
+    images: files.images,
+    xrefs: { PHOTO: { drawing, images: files.images } },
+  });
+
+  failure(host.build(), sharedMap(wrong));
+  assert.equal(render("svg", host.build(), sharedMap(photo)), undefined);
   failure(wrong, files);
   assert.equal(strict(wrong, files), undefined);
   assert.ok(strict(photo, files));
@@ -220,6 +255,76 @@ export function checkLiveRender(call) {
   };
 
   assert.equal(unavailable("svg", drawing, { view: [0, 0, shadow, 2] }), undefined);
+
+  const holes = Array(2 ** 32 - 1);
+  compare({ ...drawing, entities: holes });
+  compare({ ...drawing, layouts: [{ ...drawing.layouts[0], viewports: holes }] }, { layout: "S" });
+  failure({ ...drawing, layouts: holes }, { layout: "S" });
+  const custom = Array(2);
+  Object.defineProperty(custom, "slice", Object.getOwnPropertyDescriptor(accessor, "width"));
+  assert.equal(unavailable("svg", { ...drawing, entities: custom }), undefined);
+
+  // Exercise real reader marks, including the catalog paper identity.
+  const notes = createDrawing({ units: "in" });
+  notes.textStyle({ name: "NOTES", font: "Arial" });
+  notes.layout("Page", { paper: "ARCH D" }, () => {
+    notes.paragraph("One\nTwo\nThree", { at: [1, 20], height: 0.1, width: 3, style: "NOTES" });
+  });
+  const authored = notes.build();
+  const source = toDXF(authored).replace("One\\PTwo\\PThree", "One^JTwo^M^JThree");
+  const read = readDXFNow(source, { geometry: true });
+  const imported = pictureDrawing(read).drawing;
+  const paper = imported.layouts[0];
+  const literal = paper.entities[0].value;
+  assert.equal(literal, "One\nTwo\r\nThree");
+  const { importedSVG } = importedAPI(call, { checkDrawingRead });
+  const sheet = { layout: "Page" };
+  assert.equal(importedSVG(read, sheet), toSVG(read, sheet));
+  compare(imported, sheet);
+  assert.deepEqual(render("pdf", imported), toPDF(imported));
+  const fromFile = [{ drawing: imported, ...sheet }];
+  assert.deepEqual(render("pdf", fromFile), toPDF(fromFile));
+
+  const changed = (fields) => ({ ...imported, layouts: [{ ...paper, ...fields }] });
+  const other = changed({ [READ_PAPER]: { ...paper[READ_PAPER] } });
+  assert.equal(unavailable("svg", other, sheet), undefined);
+  assert.equal(unavailable("pdf", changed({ [READ_PLOT_SCALE]: 2 })), undefined);
+  const duplicate = { ...imported, textStyles: [...imported.textStyles, imported.textStyles[0]] };
+  assert.equal(render("svg", duplicate, sheet), undefined);
+  assert.equal(render("pdf", duplicate), undefined);
+  const hiddenPaper = changed({});
+  Object.defineProperty(
+    hiddenPaper.layouts[0],
+    READ_PAPER,
+    Object.getOwnPropertyDescriptor(accessor, "width"),
+  );
+  assert.equal(unavailable("svg", hiddenPaper, sheet), undefined);
+
+  const raw = structuredClone(authored);
+  raw.layouts[0].entities[0].value = literal;
+  assert.ok(strict(authored));
+  assert.equal(strict(raw), undefined);
+  assert.equal(strict(raw, undefined, "pdf"), undefined);
+  assert.equal(render("dxf", raw), undefined);
+  compare(raw, sheet);
+  const marked = structuredClone(raw);
+  marked.layouts[0].entities[0]._liveBreaks = true;
+  assert.equal(render("svg", marked, sheet), undefined);
+  assert.equal(strict(marked), undefined);
+  assert.equal(render("dxf", marked), undefined);
+
+  for (const value of [
+    "One\n\\Q45;Two",
+    "One\n{\r\nTwo",
+    "One\nTwo\u0001",
+    "One\rTwo",
+    "One\nTwo\u007f",
+  ]) {
+    const ambiguous = structuredClone(raw);
+    ambiguous.layouts[0].entities[0].value = value;
+    assert.equal(render("svg", ambiguous, sheet), undefined);
+    assert.equal(render("pdf", ambiguous), undefined);
+  }
 
   const set = [
     { drawing: photo, layout: "S", ...files },

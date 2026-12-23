@@ -1,7 +1,7 @@
 // One dispatch per document for ordinary data. Never call user code to
 // produce a snapshot. On refusal the caller has the original live drawing,
 // including its callbacks and any fields that don't travel in JSON.
-import { isBoolean, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
+import { isBoolean, isFunction, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
 import { base64, base64Length } from "../src/raster.ts";
 import { drawingBytes, xrefBytes, isProxy } from "./dwg-snapshot.mjs";
 import { sheetSnapshots } from "./live-pdf.mjs";
@@ -46,7 +46,11 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
   // SVG reuses image definitions by the identity of the image map, and
   // underlay definitions by page bytes. A JSON copy would separate them.
   if (images !== undefined && budget.imageMaps) {
-    if (budget.imageMaps.has(images)) throw unread;
+    if (budget.imageMaps.has(images)) {
+      if (!budget.probe) throw unread;
+      budget.sharedImages = true;
+    }
+
     budget.imageMaps.add(images);
   }
 
@@ -66,6 +70,10 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
     for (const [name, file] of Object.entries(map)) {
       if (++budget.count > 16384 || !name.isWellFormed() || (budget.left -= name.length + 3) < 0)
         throw unread;
+
+      // Raster lookups use an own Uint8Array value. A primitive
+      // placeholder in a live file map is exactly a missing entry.
+      if (media && budget.placeholders && !isObjectOrArray(file) && !isFunction(file)) continue;
       result.push([name, convert(file)]);
     }
 
@@ -257,7 +265,14 @@ function prepare(drawing, options, format, compress) {
   let budget;
 
   if (!refs && (live || svg) && xrefs !== undefined) {
-    budget = { left: libraryLimit, count: 0, imageMaps: new Set(), pageBytes: new Set() };
+    budget = {
+      left: libraryLimit,
+      count: 0,
+      imageMaps: new Set(),
+      pageBytes: new Set(),
+      probe: format === "svg",
+      placeholders: live,
+    };
     const library = referencedFiles(drawing, xrefs, budget);
 
     if (!budget.imageMaps.size && !budget.pageBytes.size) return;
@@ -269,6 +284,7 @@ function prepare(drawing, options, format, compress) {
   if (live && (images !== undefined || underlays !== undefined)) {
     budget ??= { left: libraryLimit, count: 0, pageBytes: new Set() };
     budget.live = format === "svg";
+    budget.placeholders = true;
   }
 
   const assets =
@@ -279,6 +295,11 @@ function prepare(drawing, options, format, compress) {
   // A small block definition can become thousands of paths. Reserve up
   // to 4 MiB for placements so the first call needn't render twice.
   const expanded = picture ? Math.min(4 * 1024 * 1024, picture.inserts * 4096) : 0;
+
+  // A shared map may change SVG definition reuse, but a file's pixel
+  // mismatch still applies independently to every visible placement.
+  // Keep this local to the adapter, after the settings have been encoded.
+  if (budget?.sharedImages) settings.diagnosticOnly = true;
 
   return [source, refs, settings, assets, flags, expanded];
 }
@@ -335,6 +356,8 @@ export function liveOutput(call, compress) {
     if (!bytes) return;
 
     if (format === "pictures") return pictures(bytes);
+
+    if (args[2].diagnosticOnly && bytes[0] !== 0x7b) return;
 
     if (format === "pdf" && bytes[0] !== 0x7b) return bytes;
     const result = decoder.decode(bytes);
