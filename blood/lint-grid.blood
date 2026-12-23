@@ -1,0 +1,383 @@
+namespace tsdraft
+
+// Per-column margin and the least height of each row, before any text
+// wraps. Reuse the same measurements for all tables drawn in this style.
+@derive(Copy)
+priv struct LintGridStyle {
+    priv margin: f64 = 0.0,
+    priv vertical: f64 = 0.0,
+    priv title: f64 = 0.0,
+    priv header: f64 = 0.0,
+    priv data: f64 = 0.0,
+}
+
+priv fn lint_grid_align(n: std.json.DocNode, prefix: str) -> str {
+    if n.get("align").is_some() && !lint_has(["left","center","right"], lint_str(n,"align")) {
+        return "${prefix}align must be \"left\", \"center\" or \"right\""
+    }
+    if n.get("valign").is_some() && !lint_has(["top","middle","bottom"], lint_str(n,"valign")) {
+        return "${prefix}valign must be \"top\", \"middle\" or \"bottom\""
+    }
+    ""
+}
+
+priv fn lint_grid_paint(n: std.json.DocNode, prefix: str) -> str {
+    for f in ["color", "fill"] {
+        if n.get(f).is_some() && !lint_int(lint_num(n,f,0.0),1.0,255.0) { return "$prefix$f: a color is a color index, an integer from 1 to 255" }
+    }
+    if n.get("lineweight") is .Some(v) {
+        let reason = "${prefix}lineweight must be one of LINEWEIGHTS, in millimetres"
+        let .Some(x) = v.as_f64() else { return reason }
+        for w in RULE_WEIGHTS { if x == w { return "" } }
+        return "Received ${model_number(x)} mm. $reason"
+    }
+    ""
+}
+
+priv fn lint_grid_style_issue(n: std.json.DocNode, mut log: LintLog) -> str {
+    for part in ["", "title", "header", "data"] {
+        if !part.is_empty() && n.get(part).is_none() { continue }
+        let style = if part.is_empty() { n } else { n.get(part) ?? return "" }
+        let prefix = if part.is_empty() { "" } else { "$part." }
+        if !part.is_empty() {
+            if !style.is_object() { log.complete = false; return "" }
+            for m in model_members(style) {
+                if !lint_has(["textStyle","textHeight","align","valign","color","fill","lineweight"],m.key) {
+                    return "$part has no field ${std.json.encode(m.key)}"
+                }
+            }
+        }
+        if style.get("textStyle") is .Some(v) {
+            let .Some(name) = v.as_str() else { log.complete = false; return "" }
+            let problem = rule_name_problem(name,rule_name(name,mut log),RULE_TEXT_NAME,false)
+            if !problem.is_empty() { return "${prefix}textStyle: $problem" }
+        }
+        if style.get("textHeight") is .Some(height) {
+            let .Some(x) = height.as_f64() else { log.complete = false; return "" }
+            let issue = lint_size(x)
+            if !issue.is_empty() { return "${prefix}textHeight: $issue" }
+        }
+        if part.is_empty() {
+            for f in ["horizontalMargin", "verticalMargin"] {
+                let x = lint_num(style,f,0.0)
+                if x < 0.0 { return "$f must be a finite number, 0 or more" }
+                if x >= 1e100 { return "$f: $RULE_LARGE" }
+            }
+        } else {
+            let align = lint_grid_align(style,prefix)
+            if !align.is_empty() { return align }
+            let paint = lint_grid_paint(style,prefix)
+            if !paint.is_empty() { return paint }
+        }
+    }
+    ""
+}
+
+priv fn lint_grid_style(n: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    let name = lint_str(n,"name")
+    let shown = std.json.encode(name)
+    let at = LintAt { field: "tableStyle", name: name.clone(), prefix: "Table style $shown: " }
+    if index.r12 { lint_error(mut log, at, "table-style", RULE_R12_TABLES); return }
+    let k = rule_name(name, mut log)
+    let problem = rule_name_problem(name,k,RULE_TABLE_NAME,false)
+    if !problem.is_empty() { lint_error(mut log, at, "table-style", problem); return }
+    if k.key == "standard" { lint_error(mut log, at, "table-style", RULE_TABLE_STANDARD); return }
+    let issue = lint_grid_style_issue(n,mut log)
+    lint_error(mut log, at, "table-style", issue)
+    let audit = "audit/table/${k.audit}"
+    if index.names.get_view(audit) is .Some(first) {
+        let tail = if rule_name(first,mut log).key == k.key { ". CAD ignores case in table style names and keeps the first" }
+            else { ", as ${std.json.encode(first)}. tsdraft holds table style names to the rules of dimension style names, which the leading CAD app's AUDIT takes for one name" }
+        lint_error(mut log, at, "duplicate-table-style", "The drawing already has a table style of this name$tail")
+        return
+    }
+    if !index.names.contains("table-dict") {
+        index.names.insert("table-dict", "")
+        lint_claim("table-style:standard", "the table style \"Standard\"", at, mut index, mut log)
+        lint_claim("dictionary:acad_tablestyle", "the dictionary of table styles", at, mut index, mut log)
+    }
+    index.names.insert(move audit,name.clone())
+    index.names.insert("table/${k.key}",name.clone())
+    let height = lint_num(n,"textHeight",0.0)
+    let vm = lint_num(n,"verticalMargin",height/3.0)
+    let style = LintGridStyle { vertical: vm, margin: lint_num(n,"horizontalMargin",height/3.0) }
+    let valid = issue.is_empty()
+    for part in ["", "title", "header", "data"] {
+        let sub = n.get(part) ?? n
+        let h = (4.0/3.0)*lint_num(sub,"textHeight",height) + 2.0*vm
+        if part == "title" { style.title = h }
+        if part == "header" { style.header = h }
+        if part == "data" { style.data = h }
+        if !part.is_empty() && n.get(part).is_none() { continue }
+        if sub.get("textStyle") is .Some(v) {
+            let .Some(text) = v.as_str() else { log.complete = false; return }
+            let key = rule_name(text,mut log)
+            if key.key != "standard" && rule_name_problem(text,key,RULE_TEXT_NAME,false).is_empty() && !index.names.contains("textStyle/${key.key}") {
+                lint_error(mut log,at,"undefined-text-style","Text style ${std.json.encode(text)} is not defined")
+                valid = false
+            }
+        }
+    }
+    lint_claim("table-style:${std.text.ascii_lower_str(name)}","the table style $shown",at,mut index,mut log)
+    if valid { index.table_styles.insert(k.key.clone(),style) }
+}
+
+
+priv fn lint_grid_text(value: str, mut log: LintLog) -> str {
+    if !rule_forbidden(value, "\\{}") && !value.contains("%%") && rule_text(value).is_empty() { return "" }
+    if value.contains("%%") { log.complete = false; return "" }
+    let (code, _) = lint_para_flags(value,mut log)
+    RULE_PARAGRAPH[code].clone()
+}
+
+priv struct LintGridFit {
+    priv largest: f64 = 0.0,
+    priv bounded: bool = true,
+}
+
+priv fn lint_grid_cell(v: std.json.DocNode, path: str, index: LintIndex, mut fit: LintGridFit, mut log: LintLog) -> str {
+    if v.as_str() is .Some(s) {
+        let issue = lint_grid_text(s,mut log)
+        return if issue.is_empty() { "" } else { "$path: $issue" }
+    }
+    if !v.is_object() { return "$path must be a string, an object or null" }
+    for m in model_members(v) {
+        if !lint_has(["text","block","blockScale","columnSpan","rowSpan","align","valign","textHeight","color","fill"],m.key) {
+            return "$path has no field ${std.json.encode(m.key)}"
+        }
+    }
+    if v.get("text") is .Some(text) {
+        let .Some(s) = text.as_str() else { return "$path.text must be a string" }
+        let issue = lint_grid_text(s,mut log)
+        if !issue.is_empty() { return "$path.text: $issue" }
+    }
+    if v.get("block") is .Some(block) {
+        let .Some(name) = block.as_str() else { return "$path.block: a block is named by a string" }
+        if v.get("text").is_some() { return "$path holds a text or a block, not both" }
+        let key = rule_name(name, mut log)
+        let problem = rule_name_problem(name, key, RULE_BLOCK_NAME, false)
+        if !problem.is_empty() { return "$path.block: $problem" }
+        let .Some(id) = index.ids.get_cloned("block/${key.key}") else {
+            return "$path.block: the block ${std.json.encode(name)} is not defined"
+        }
+        let bound: Option<LintFitBounds> = if id < index.fit_bounds.len() { index.fit_bounds[id] } else { .None }
+        if v.get("blockScale") is .Some(scale) {
+            let .Some(x) = scale.as_f64() else { return "$path.blockScale must be a finite number" }
+            let issue = lint_size(x)
+            if !issue.is_empty() { return "$path.blockScale: $issue" }
+            if bound is .Some(b) { if b.diameter*x > 1e6 { fit.bounded = false } }
+            else { fit.bounded = false }
+        } else if bound is .Some(b) { fit.largest = std.num.max(fit.largest, b.diameter) }
+        else { fit.largest = 1e100 }
+    } else if v.get("blockScale").is_some() { return "$path.blockScale is for a cell that holds a block" }
+    for f in ["columnSpan", "rowSpan"] {
+        if v.get(f).is_none() { continue }
+        let x = lint_num(v,f,0.0)
+        if x < 1.0 || x.round() != x { return "$path.$f must be a whole number, 1 or more" }
+    }
+    let place = lint_grid_align(v,"$path.")
+    if !place.is_empty() { return place }
+    if v.get("textHeight") is .Some(h) {
+        let .Some(x) = h.as_f64() else { return "$path.textHeight must be a finite number" }
+        let problem = lint_size(x)
+        if !problem.is_empty() { return "$path.textHeight: $problem" }
+    }
+    lint_grid_paint(v,"$path.")
+}
+
+// The coverage bitmap bounds the sum of successful spans by the grid's
+// area. The first overlap ends the scan, including a span over another.
+priv fn lint_grid_rows(n: std.json.DocNode, rows: std.json.DocNode, count: u64, index: LintIndex, mut fit: LintGridFit, mut log: LintLog) -> str {
+    if n.get("title") is .Some(title) {
+        if title.is_null() { return "title must be a string or an object" }
+        let issue = lint_grid_cell(title,"title",index,mut fit,mut log)
+        if !issue.is_empty() { return issue }
+        if title.get("columnSpan").is_some() || title.get("rowSpan").is_some() {
+            return "title spans every column and one row of its own, so it takes no columnSpan or rowSpan"
+        }
+    }
+    let extra: u64 = if n.get("header").is_some() { 1 } else { 0 }
+    let total = rows.len() + extra
+    let covered: Vec<bool> = Vec.filled(total*count,false)
+    let items = rows.elems()
+    for r in 0..total {
+        let header = r < extra
+        let part = if header { "header" } else { "rows[${r-extra}]" }
+        let cell_list = if header { n.get("header") } else { items.next(rows) }
+        let .Some(cells) = cell_list else { log.complete = false; return "" }
+        if !cells.is_array() || cells.len() != count {
+            return "$part must hold a cell for each of the $count columns, null for one another spans"
+        }
+        let it = cells.elems()
+        for c in 0..count {
+            if !log.complete { return "" }
+            let .Some(cell) = it.next(cells) else { log.complete = false; return "" }
+            let path = "$part[$c]"
+            if cell.is_null() {
+                if !covered[r*count+c] { return "$path is null, but no cell above or to its left spans it" }
+                continue
+            }
+            if covered[r*count+c] { return "$path is spanned by a cell above or to its left, so it must be null" }
+            let issue = lint_grid_cell(cell,path,index,mut fit,mut log)
+            if !issue.is_empty() || !log.complete { return issue }
+            let across = lint_num(cell,"columnSpan",1.0)
+            let down = lint_num(cell,"rowSpan",1.0)
+            if across > (count-c).to_f64() { return "$path spans past the table's last column" }
+            if down > (total-r).to_f64() { return "$path spans past the table's last row" }
+            if header && down > 1.0 { return "$path spans from the header into the data rows" }
+            if across == 1.0 && down == 1.0 { continue }
+            for y in r..(r+down.to_u64()) {
+                for x in c..(c+across.to_u64()) {
+                    if covered[y*count+x] { return "$path spans a cell another already spans" }
+                    covered[y*count+x] = true
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn lint_grid_problem(n: std.json.DocNode, columns: std.json.DocNode, style: LintGridStyle, index: LintIndex, mut fit: LintGridFit, mut log: LintLog) -> str {
+    if !columns.is_array() || columns.len() == 0 { return "columns must list the width of each column, one or more" }
+    if columns.len() > 1000 { return "A table has at most 1000 columns" }
+    let widths = columns.elems()
+    let width = 0.0
+    let col: u64 = 0
+    while widths.next(columns) is .Some(v) {
+        let .Some(w) = v.as_f64() else { return "columns[$col] must be a finite number" }
+        let issue = lint_size(w)
+        if !issue.is_empty() { return "columns[$col]: $issue" }
+        width += lint_written(w)
+        col += 1
+    }
+    if width >= 1e100 { return RULE_TABLE_WIDTHS }
+    let .Some(rows) = n.get("rows") else { log.complete = false; return "" }
+    if !rows.is_array() { return "rows must be a list of rows, each a list of cells" }
+    let count = rows.len()
+    if n.get("title").is_some() { count += 1 }
+    if n.get("header").is_some() { count += 1 }
+    if count == 0 { return "A table needs a row: a title, a header or a data row" }
+    if count * columns.len() > 100000 { return "A table has at most 100000 cells, its rows times its columns" }
+    let height = 0.0
+    for f in ["titleHeight","headerHeight"] {
+        if n.get(f).is_none() { continue }
+        let problem = lint_size(lint_num(n,f,0.0))
+        if !problem.is_empty() { return "$f: $problem" }
+    }
+    if n.get("titleHeight").is_some() && n.get("title").is_none() { return "titleHeight is for a table with a title" }
+    if n.get("headerHeight").is_some() && n.get("header").is_none() { return "headerHeight is for a table with a header" }
+    if n.get("title").is_some() { height += lint_written(std.num.max(lint_num(n,"titleHeight",0.0),style.title)) }
+    if n.get("header").is_some() { height += lint_written(std.num.max(lint_num(n,"headerHeight",0.0),style.header)) }
+    if n.get("rowHeights") is .Some(heights) {
+        if !heights.is_array() || heights.len() != rows.len() { return "rowHeights must give a height or null for each data row" }
+        let it = heights.elems()
+        let r: u64 = 0
+        while it.next(heights) is .Some(v) {
+            let h = 0.0
+            if !v.is_null() {
+                let .Some(value) = v.as_f64() else { return "rowHeights[$r] must be a finite number" }
+                h = value
+                let issue = lint_size(h)
+                if !issue.is_empty() { return "rowHeights[$r]: $issue" }
+            }
+            height += lint_written(std.num.max(h,style.data))
+            r += 1
+        }
+    } else {
+        let row = lint_written(style.data)
+        for _ in 0..rows.len() { height += row }
+    }
+    if height >= 1e100 { return RULE_TABLE_HEIGHTS }
+    let p = lint_point(n,"at")
+    if p.x.abs() >= 1e100 || p.y.abs() >= 1e100 { return RULE_TABLE_CORNERS }
+    if width + height + std.num.max(p.x.abs(),p.y.abs()) >= 1e100 {
+        if lint_num(n,"rotation",0.0) != 0.0 { log.complete = false; return "" }
+        if (p.x+width).abs() >= 1e100 || (p.y-height).abs() >= 1e100 { return RULE_TABLE_CORNERS }
+    }
+    if width > 1e7 || height > 1e7 { fit.bounded = false }
+    lint_grid_rows(n,rows,columns.len(),index,mut fit,mut log)
+}
+
+priv fn lint_grid(n: std.json.DocNode, at: LintAt, index: LintIndex, mut log: LintLog) {
+    if at.field == "block" { lint_error(mut log,at,"table",RULE_TABLE_IN_BLOCK) }
+    let name = lint_str(n,"style")
+    let k = rule_name(name,mut log)
+    let issue = rule_name_problem(name,k,RULE_TABLE_NAME,false)
+    if !issue.is_empty() { lint_error(mut log,at,"undefined-table-style",issue) }
+    else if k.key == "standard" { lint_error(mut log,at,"undefined-table-style",RULE_TABLE_USED) }
+    else if !index.names.contains("table/${k.key}") {
+        lint_error(mut log,at,"undefined-table-style","Table style ${std.json.encode(name)} is not defined")
+    }
+    let .Some(columns) = n.get("columns") else { log.complete = false; return }
+    let style = index.table_styles.get_cloned(k.key) ?? LintGridStyle {}
+    let fit = LintGridFit {}
+    let problem = lint_grid_problem(n,columns,style,index,mut fit,mut log)
+    if !problem.is_empty() { lint_error(mut log,at,"table",problem); return }
+    if !log.complete || !index.table_styles.contains(k.key) { return }
+    let minimum = std.num.min(style.data, std.num.min(style.title, style.header)) - 2.0*style.vertical
+    let margin = style.margin
+    let it = columns.elems()
+    let i: u64 = 0
+    while it.next(columns) is .Some(v) {
+        let w = v.as_f64() ?? 0.0
+        minimum = std.num.min(minimum, w - 2.0*margin)
+        if lint_written(w - 2.0*margin) <= 0.0 {
+            lint_error(mut log,at,"table","columns[$i] is ${model_number(w)} wide, no wider than its two margins of ${model_number(margin)}, which leave its text no width")
+            return
+        }
+        i += 1
+    }
+    // A fitted symbol can only grow as a row expands or cells merge. Check
+    // that even the least available space gives a scale above DXF rounding.
+    if fit.largest > 0.0 && (!fit.bounded || minimum < 1e-4 || minimum <= 2e-6 * fit.largest) {
+        log.complete = false
+    }
+}
+
+// A circle or line witnesses a nonzero span. Enclosing the geometry about
+// its block base also bounds a rotated or nonuniformly scaled child. Store
+// each result once in definition order. Unknown or forward dependencies
+// need full layout to certify an automatic fit.
+@derive(Copy)
+priv struct LintFitBounds {
+    priv diameter: f64,
+    priv span: f64,
+}
+
+priv fn lint_fit_bound(block: std.json.DocNode, id: u64, index: LintIndex, mut log: LintLog) -> Option<LintFitBounds> {
+    if !index.tags[id].is_empty() { return .None }
+    let .Some(list) = block.get("entities") else { return .None }
+    let base = index.bases[id]
+    let radius = 0.0
+    let span = 0.0
+    let items = list.elems()
+    while items.next(list) is .Some(n) {
+        let kind = lint_str(n,"kind")
+        let p = lint_point(n, if kind == "circle" { "center" } else if kind == "line" { "from" } else { "at" })
+        let distance = lint_hypot(LintPoint { x: p.x-base.x, y: p.y-base.y })
+        if kind == "circle" {
+            let r = lint_num(n,"radius",0.0)
+            if r <= 0.0 { return .None }
+            radius = std.num.max(radius, distance + r)
+            span = std.num.max(span, 2.0*r)
+        } else if kind == "line" {
+            let q = lint_point(n,"to")
+            let length = lint_hypot(LintPoint { x: q.x-p.x, y: q.y-p.y })
+            radius = std.num.max(radius, distance + length)
+            span = std.num.max(span, length)
+        } else if kind == "insert" {
+            let key = rule_name(lint_str(n,"block"), mut log)
+            let .Some(i) = index.ids.get_cloned("block/${key.key}") else { return .None }
+            if i >= index.fit_bounds.len() { return .None }
+            let .Some(child) = index.fit_bounds[i] else { return .None }
+            let scale = lint_insert_scale(n)
+            let low = std.num.min(scale.x.abs(), scale.y.abs())
+            let high = std.num.max(scale.x.abs(), scale.y.abs())
+            if low < 1e-4 || high > 1e4 { return .None }
+            radius = std.num.max(radius, distance + high*child.diameter)
+            span = std.num.max(span, low*child.span)
+        } else { return .None }
+    }
+    if radius > 1e8 || span < 1e-4 { return .None }
+    .Some(LintFitBounds { diameter: 2.0*radius, span })
+}

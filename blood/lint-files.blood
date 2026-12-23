@@ -1,13 +1,13 @@
 namespace tsdraft
 
-priv fn lint_image(n: std.json.DocNode, at: LintAt, named: bool, mut index: LintIndex, mut log: LintLog) {
+priv fn lint_image(n: std.json.DocNode, at: LintAt, named: bool, sound: bool, mut index: LintIndex, mut log: LintLog) {
     let path = lint_str(n, "path")
     let problem = rule_file_path(path, "image")
     lint_error(mut log, at, "image", problem)
     let pixels = lint_point(n, "pixels")
     let valid = lint_int(pixels.x, 1.0, 2147483647.0) && lint_int(pixels.y, 1.0, 2147483647.0)
     if !valid { lint_error(mut log, at, "image", "pixels: $RULE_PIXELS") }
-    if lint_bool(n, "invertClip", false) { lint_error(mut log, at, "image", RULE_IMAGE_INVERT_WITHOUT_CLIP) }
+    if n.get("clip").is_none() && lint_bool(n, "invertClip", false) { lint_error(mut log, at, "image", RULE_IMAGE_INVERT_WITHOUT_CLIP) }
     if valid && problem.is_empty() {
         let normalized = path.replace("\\", "/")
         let key = "image/$normalized"
@@ -16,6 +16,7 @@ priv fn lint_image(n: std.json.DocNode, at: LintAt, named: bool, mut index: Lint
             if size != first { lint_error(mut log, at, "image", RULE_IMAGE_PIXELS_SAME) }
         } else { index.names.insert(move key, move size) }
     }
+    if sound && valid { lint_clip(n, at, true, mut index, mut log) }
     if named {
         let .Some(id) = at.id else { return }
         lint_claim("image-reactor:${std.text.ascii_lower_str(id)}", "the reactor of the image ${std.json.encode(id)}", at, mut index, mut log)
@@ -33,7 +34,7 @@ priv fn lint_page(page: str) -> bool {
     n <= 2147483647
 }
 
-priv fn lint_underlay(n: std.json.DocNode, at: LintAt, sound: bool, mut log: LintLog) {
+priv fn lint_underlay(n: std.json.DocNode, at: LintAt, sound: bool, mut index: LintIndex, mut log: LintLog) {
     lint_error(mut log, at, "underlay", rule_file_path(lint_str(n, "path"), "underlay"))
     if n.get("page").is_some() && !lint_page(lint_str(n, "page")) { lint_error(mut log, at, "underlay", RULE_PAGE) }
     let page = lint_point(n, "pageSize")
@@ -48,5 +49,71 @@ priv fn lint_underlay(n: std.json.DocNode, at: LintAt, sound: bool, mut log: Lin
     }
     if !lint_int(lint_num(n, "fade", 0.0), 0.0, 80.0) { lint_error(mut log, at, "underlay", RULE_FADE) }
     if !lint_int(lint_num(n, "contrast", 100.0), 20.0, 100.0) { lint_error(mut log, at, "underlay", RULE_CONTRAST) }
-    if lint_bool(n, "invertClip", false) { lint_error(mut log, at, "underlay", RULE_UNDERLAY_INVERT_WITHOUT_CLIP) }
+    if n.get("clip").is_none() && lint_bool(n, "invertClip", false) { lint_error(mut log, at, "underlay", RULE_UNDERLAY_INVERT_WITHOUT_CLIP) }
+    if sound && lint_size(scale).is_empty() { lint_clip(n, at, false, mut index, mut log) }
+}
+
+priv fn lint_clip(n: std.json.DocNode, at: LintAt, image: bool, mut index: LintIndex, mut log: LintLog) {
+    let .Some(clip) = n.get("clip") else { return }
+    let kind = if image { "image" } else { "underlay" }
+    let issue = if image { RULE_IMAGE_CLIP } else { RULE_UNDERLAY_CLIP }
+    if clip.len() > 10000 { lint_error(mut log, at, kind, "clip: ${issue[3]}"); return }
+    if clip.len() < 2 { lint_error(mut log, at, kind, "clip: ${issue[0]}"); return }
+    if clip.len() > 64 {
+        if clip.len()/8 > index.budget { log.complete = false; return }
+        index.budget -= clip.len()/8
+    }
+    // Keep only enough distinct points to decide whether the polygon
+    // survives rounding. Every coordinate still needs a magnitude check.
+    let distinct: Vec<LintPoint> = []
+    let items = clip.elems()
+    while items.next(clip) is .Some(point) {
+        if lint_far(point) { lint_error(mut log, at, kind, "clip: $RULE_LARGE"); return }
+        if distinct.len() == 3 { continue }
+        let x = lint_written(lint_xy(point, 0))
+        let y = lint_written(lint_xy(point, 1))
+        let seen = false
+        for p in distinct { if x == p.x && y == p.y { seen = true } }
+        if !seen { distinct.push(LintPoint { x, y }) }
+    }
+    if clip.len() != 2 {
+        if distinct.len() < 3 { lint_error(mut log, at, kind, "clip: ${issue[2]}") }
+        return
+    }
+    if distinct.len() < 2 || !lint_clip_rectangle(n, image, distinct, mut log) {
+        lint_error(mut log, at, kind, "clip: ${issue[1]}")
+    }
+}
+
+// A two-point clip is measured along the raster's pixels or the page's
+// inches. A quarter turn has exact axes, including after six-place writing.
+priv fn lint_clip_rectangle(n: std.json.DocNode, image: bool, points: [LintPoint], mut log: LintLog) -> bool {
+    let angle = lint_num(n, "rotation", 0.0)
+    if angle.abs() > 1e6 { log.complete = false; return false }
+    let turn = angle * std.f64.PI / 180.0
+    let sin = js_sin(turn)
+    let cos = js_cos(turn)
+    if angle / 90.0 == (angle / 90.0).round() { sin = sin.round(); cos = cos.round() }
+    let du = lint_written(lint_num(n, "scale", 1.0))
+    let dv = du
+    if image {
+        let pixels = lint_point(n, "pixels")
+        du = lint_num(n, "width", 0.0) / pixels.x
+        dv = lint_num(n, "height", 0.0) / pixels.y
+    }
+    let u = LintPoint { x: du*cos, y: du*sin }
+    let v = LintPoint { x: -dv*sin, y: dv*cos }
+    let det = u.x*v.y - u.y*v.x
+    let origin = lint_point(n, "at")
+    let local: Vec<LintPoint> = []
+    for p in points {
+        let x = p.x - lint_written(origin.x)
+        let y = p.y - lint_written(origin.y)
+        local.push(LintPoint { x: (x*v.y-y*v.x)/det, y: (u.x*y-u.y*x)/det })
+    }
+    lint_apart(local[0].x, local[1].x) && lint_apart(local[0].y, local[1].y)
+}
+
+priv fn lint_apart(a: f64, b: f64) -> bool {
+    (a-b).abs() > 1e-6 * std.num.max(1.0, std.num.max(a.abs(), b.abs()))
 }

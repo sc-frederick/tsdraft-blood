@@ -1,0 +1,113 @@
+namespace tsdraft
+
+priv const LINT_RADIANS: f64 = std.f64.PI / 180.0
+
+priv fn lint_angle(degrees: f64) -> f64 {
+    ((degrees % 360.0) + 360.0) % 360.0
+}
+
+priv fn lint_ray(degrees: f64) -> LintPoint {
+    let angle = lint_angle(degrees)
+    if angle == 0.0 { return LintPoint { x: 1.0, y: 0.0 } }
+    if angle == 90.0 { return LintPoint { x: 0.0, y: 1.0 } }
+    if angle == 180.0 { return LintPoint { x: -1.0, y: 0.0 } }
+    if angle == 270.0 { return LintPoint { x: 0.0, y: -1.0 } }
+    let t = degrees * std.f64.PI / 180.0
+    LintPoint { x: js_cos(t), y: js_sin(t) }
+}
+
+priv fn lint_bearing(p: LintPoint) -> f64 {
+    let a = js_atan2(p.y, p.x) / LINT_RADIANS
+    if a < 0.0 { a + 360.0 } else { a }
+}
+
+priv fn lint_relative(p: LintPoint, center: LintPoint) -> LintPoint {
+    LintPoint { x: lint_written(p.x) - center.x, y: lint_written(p.y) - center.y }
+}
+
+priv fn lint_arc_end(center: LintPoint, angle: f64, radius: f64) -> LintPoint {
+    let ray = lint_ray(lint_written(angle))
+    lint_relative(LintPoint { x: center.x + radius * ray.x, y: center.y + radius * ray.y }, center)
+}
+
+// For a short sweep the extension lines run parallel to the bisector.
+// Intersect that line with the dimension circle to recover each foot.
+priv fn lint_arc_foot(p: LintPoint, axis: LintPoint, reach: f64) -> LintPoint {
+    let along = p.x * axis.x + p.y * axis.y
+    let distance = (along * along - (p.x*p.x + p.y*p.y) + reach*reach).sqrt() - along
+    LintPoint { x: p.x + axis.x * distance, y: p.y + axis.y * distance }
+}
+
+priv fn lint_arc_dimension(n: std.json.DocNode, angular: bool, s: LintDimStyle, mut log: LintLog) -> str {
+    let center = lint_point(n, if angular { "vertex" } else { "center" })
+    center.x = lint_written(center.x)
+    center.y = lint_written(center.y)
+    let at = lint_relative(lint_point(n,"at"), center)
+    let reach = lint_hypot(at)
+    let scale = lint_written(lint_num(n, "scale", s.scale))
+    let centered = if n.get("textPlacement").is_some() { lint_str(n, "textPlacement") == "centered" } else { s.centered }
+    let start = 0.0
+    let sweep = 0.0
+    let length = 0.0
+    if angular {
+        let first = lint_relative(lint_point(n,"from"), center)
+        let second = lint_relative(lint_point(n,"to"), center)
+        if lint_hypot(first) == 0.0 || lint_hypot(second) == 0.0 { return RULE_ANGULAR_NO_SIDE }
+        if reach == 0.0 { return RULE_ANGULAR_NO_ARC }
+        let a = lint_bearing(first)
+        let b = lint_bearing(second)
+        let inside = lint_angle(lint_bearing(at) - a) <= lint_angle(b - a)
+        start = if inside { a } else { b }
+        sweep = if inside { lint_angle(b-a) } else { lint_angle(a-b) }
+        if sweep <= 0.0 || sweep >= 360.0 { return RULE_ANGULAR_NO_ANGLE }
+        for side in [first, second] {
+            let cross = side.x * at.y - side.y * at.x
+            if side.x * at.x + side.y * at.y > 0.0 && cross.abs() <= 1e-12 * lint_hypot(side) * reach { return RULE_ANGULAR_ARC_ON_LINE }
+        }
+        for side in [first, second] {
+            if (lint_hypot(side)-reach).abs() <= 1e-9 * std.num.max(1.0,reach) { return RULE_ANGULAR_ARC_ON_POINT }
+        }
+        if std.num.max(lint_hypot(first), lint_hypot(second)) > 1e15 { log.complete = false; return "" }
+    } else {
+        let r = lint_written(lint_num(n,"radius",0.0))
+        let a = lint_num(n, "startAngle", 0.0)
+        let b = lint_num(n, "endAngle", 0.0)
+        if a.abs() > 1e6 || b.abs() > 1e6 { log.complete = false; return "" }
+        let first = lint_arc_end(center,a,r)
+        let second = lint_arc_end(center,b,r)
+        start = lint_bearing(first)
+        sweep = lint_angle(lint_bearing(second) - start)
+        let radius = lint_hypot(first)
+        if r <= 0.0 || radius <= 0.0 || sweep <= 0.0 || sweep >= 360.0 { return RULE_ARC_LENGTH_NO_ARC }
+        if reach <= 0.0 { return RULE_ARC_LENGTH_NO_REACH }
+        if (reach-radius).abs() <= 1e-6 * std.num.max(1.0, radius) { return RULE_ARC_LENGTH_ON_ARC }
+        length = radius * sweep * LINT_RADIANS
+        if sweep < 90.0 - 1e-6 / LINT_RADIANS {
+            if reach < radius { return RULE_ARC_LENGTH_INSIDE_SHORT }
+            let axis = lint_ray(start + sweep / 2.0)
+            start = lint_bearing(lint_arc_foot(first,axis,reach))
+            sweep = lint_angle(lint_bearing(lint_arc_foot(second,axis,reach)) - start)
+        }
+        if n.get("textBelow").is_some() {
+            if s.arc_symbol { return RULE_ARC_LENGTH_SYMBOL_BELOW }
+            if centered { return RULE_ANGULAR_CENTERED_BELOW }
+        }
+    }
+    let size = s.arrow * scale
+    if s.closed && size >= 2.0 * reach { return RULE_ANGULAR_ARROWS_LONG }
+    // With inside, unbroken text a closed mark shortens the dimension arc
+    // by the angle subtended by its chord at each end. Centered or outside
+    // text can break the arc and reverse the marks, requiring a full layout.
+    if centered || !s.simple || scale <= 0.0 || scale > 1e15 || reach > 1e15 ||
+        lint_hypot(center) > 1e15 || (s.closed && size > 0.0 && size < 1e-12 * (reach + lint_hypot(center))) {
+        log.complete = false
+        return ""
+    }
+    let chord = if s.closed && size > 0.0 { 2.0 * js_asin(size / (2.0 * reach)) / LINT_RADIANS } else { 0.0 }
+    let from = lint_angle(start + chord)
+    let to = lint_angle(start + sweep - chord)
+    if lint_same_angle(from, to) && lint_angle(to-from) > 180.0 { return RULE_ANGULAR_ARC_LOST }
+    if angular { return "" }
+    if lint_written(length) == 0.0 { return RULE_ALIGNED_ZERO }
+    lint_digit_problem(length * s.measurement, s)
+}

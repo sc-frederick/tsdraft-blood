@@ -1,0 +1,495 @@
+namespace tsdraft
+
+// Grid ownership is indexed by row and column, including the cells
+// covered by a span. A border runs until the owner or weight changes.
+priv struct CadGrid {
+    priv name: str,
+    priv record: str,
+    priv style: str,
+    priv data: std.bytes.Bytes,
+    priv bounds: GeoBox,
+}
+
+priv struct CadCellStyle {
+    priv font: str,
+    priv height: f64,
+    priv align: u8,
+    priv down: u8,
+    priv color: f64,
+    priv fill: f64,
+    priv weight: f64,
+}
+
+priv fn cad_cell_style(style: std.json.DocNode, kind: str, standard: bool) -> CadCellStyle fails { DrawingError } {
+    let own = cad_field(style, kind)
+    let height = if standard { if kind == "title" { 0.25 } else { 0.18 } }
+        else { cad_num(own, "textHeight", cad_num(style, "textHeight")) }
+    cad_positive(height, "table text height")?
+    CadCellStyle {
+        font: cad_str(own, "textStyle", cad_str(style, "textStyle", "Standard")), height,
+        align: match cad_str(own, "align") { "left" => 0, "right" => 2, _ => 1 },
+        down: match cad_str(own, "valign") { "top" => 0, "middle" => 1, "bottom" => 2, _ => if kind == "data" { 0 } else { 1 } },
+        weight: if own.get("lineweight").is_some() { cad_weight(own)? } else { -2.0 },
+        fill: cad_num(own, "fill", -1.0), color: cad_num(own, "color")
+    }
+}
+
+priv fn cad_grid_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fails { DrawingError } {
+    if p.table_styles.len() == 0 { return }
+    let dict = cad_hash("dictionary:", "acad_tablestyle")
+    cad_write_claim(mut w, dict)
+    cad_write_dictionary(mut w, dict)
+    let styles = cad_field(root, "tableStyles")
+    let users: Vec<Vec<u64>> = []
+    let ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for pass in 0..2 {
+        if pass == 1 {
+            for j in 0..p.grids.len() {
+                let .Some(i) = ids.get_cloned(p.grids[j].style) else { fail drawing_error("Missing table style") }
+                users[i].push(j)
+            }
+        }
+        let it = styles.elems()
+        for i in 0..p.table_styles.len()+1 {
+            let s = if i == 0 { root } else { it.next(styles) ?? root }
+            let name = if i == 0 { "Standard" } else { cad_str(s, "name") }
+            let handle = cad_hash("table-style:", name)
+            if pass == 0 {
+                cad_write_claim(mut w, handle)
+                cad_write_entry(mut w, cad_escape(name), handle)
+                ids.insert(handle, i)
+                users.push([])
+                continue
+            }
+            cad_write_group(mut w, 0, "TABLESTYLE")
+            cad_write_group(mut w, 5, handle)
+            cad_write_group(mut w, 102, "{ACAD_REACTORS")
+            cad_write_group(mut w, 330, dict)
+            for j in users[i] {
+                let h = w.table_handles[j].clone()
+                cad_write_group(mut w, 330, h)
+            }
+            cad_write_group(mut w, 102, "}")
+            cad_write_group(mut w, 330, dict)
+            cad_write_group(mut w, 100, "AcDbTableStyle")
+            cad_write_field(mut w, 280, 0.0)
+            cad_write_group(mut w, 3, cad_escape(name))
+            cad_write_field(mut w, 70, 0.0)
+            cad_write_field(mut w, 71, 0.0)
+            let margin = cad_num(s, "textHeight", 0.18)/3.0
+            cad_write_field(mut w, 40, cad_num(s, "horizontalMargin", margin))
+            cad_write_field(mut w, 41, cad_num(s, "verticalMargin", margin))
+            cad_write_field(mut w, 280, 0.0)
+            cad_write_field(mut w, 281, 0.0)
+            for kind in ["data", "title", "header"] {
+                let c = cad_cell_style(s, kind, i == 0)?
+                let _ = cad_style(p, c.font)?
+                cad_write_group(mut w, 7, cad_escape(c.font))
+                cad_write_field(mut w, 140, c.height)
+                cad_write_field(mut w, 170, (1+c.align+3*c.down).to_f64())
+                cad_write_field(mut w, 62, c.color)
+                cad_write_field(mut w, 63, if c.fill < 0.0 { 7.0 } else { c.fill })
+                cad_write_field(mut w, 283, if c.fill < 0.0 { 0.0 } else { 1.0 })
+                cad_write_field(mut w, 90, 512.0)
+                cad_write_field(mut w, 91, 0.0)
+                cad_write_group(mut w, 1, "")
+                for k in 0..6 {
+                    cad_write_field(mut w, 274+k, c.weight)
+                    cad_write_field(mut w, 284+k, 1.0)
+                    cad_write_field(mut w, 64+k, 0.0)
+                }
+            }
+            cad_write_check(w)?
+        }
+    }
+}
+
+priv struct CadCell {
+    priv block: Option<u64>,
+    priv scale: f64,
+    priv row: u64,
+    priv col: u64,
+    priv rows: u64,
+    priv cols: u64,
+    priv width: f64,
+    priv value: str,
+    priv font: u64,
+    priv note: CadNote,
+    priv ink: GeoBox,
+    priv need: f64,
+    priv flags: u8,
+    priv color: f64,
+    priv fill: f64,
+}
+
+priv struct CadGridShape {
+    priv cols: Vec<f64> = [],
+    priv rows: Vec<f64> = [],
+    priv weights: Vec<f64> = [],
+    priv left: Vec<f64> = [0.0],
+    priv top: Vec<f64> = [0.0],
+    priv cells: Vec<CadCell> = [],
+    priv owner: Vec<u64>,
+    priv hm: f64,
+    priv vm: f64,
+    priv angle: f64,
+    priv dir: GeoPoint,
+    priv at: GeoPoint,
+    priv who: str,
+    priv layer: str,
+    priv record: str,
+}
+
+priv fn cad_grid_shape(e: std.json.DocNode, s: std.json.DocNode, p: CadPlan, who: str, record: str,
+    blocks: [CadSpace], mut symbols: std.BTreeMap<u64, GeoBox>, mut budget: u64) -> CadGridShape fails { DrawingError } {
+    let cols = cad_field(e, "columns")
+    let rows = cad_field(e, "rows")
+    let has_title = e.get("title").is_some()
+    let has_header = e.get("header").is_some()
+    let head = (cad_flag(has_title, 1)+cad_flag(has_header, 1)).to_u64()
+    let nr = rows.len()+head
+    let nc = cols.len()
+    if nr == 0 || nc == 0 || nr*nc > 200000 { fail drawing_error("Invalid or oversized R2018 table") }
+    let margin = cad_num(s, "textHeight")/3.0
+    let hm = cad_num(s, "horizontalMargin", margin)
+    let vm = cad_num(s, "verticalMargin", margin)
+    if hm < 0.0 || vm < 0.0 { fail drawing_error("Negative table margin") }
+    let g = CadGridShape { owner: Vec.filled(nr*nc, nr*nc), hm, vm, angle: cad_num(e, "rotation"), dir: cad_turn(cad_num(e, "rotation")),
+        at: cad_point(e, "at"), who: who.clone(), layer: cad_str(e, "layer"), record: record.clone() }
+    let columns = cols.elems()
+    for c in 0..nc {
+        let item = columns.next(cols) ?? e
+        let width = item.as_f64() ?? 0.0
+        cad_positive(width, "table column width")?
+        g.cols.push(width)
+        let x = g.left[c]+width
+        g.left.push(x)
+    }
+    let data_rows = rows.elems()
+    let sizes = cad_field(e, "rowHeights")
+    let heights = sizes.elems()
+    for r in 0..nr {
+        let title = has_title && r == 0
+        let kind = if title { "title" } else if r < head { "header" } else { "data" }
+        let style = cad_cell_style(s, kind, false)?
+        let cells = if r < head { cad_field(e, kind) } else { data_rows.next(rows) ?? e }
+        if !title && cells.len() != nc { fail drawing_error("Table row has wrong column count") }
+        let given = if title { cad_num(e, "titleHeight") } else if r < head { cad_num(e, "headerHeight") }
+            else if heights.next(sizes) is .Some(h) { h.as_f64() ?? 0.0 } else { 0.0 }
+        let font = cad_style(p, style.font)?
+        g.rows.push(std.f64.max(given, (4.0/3.0)*style.height+2.0*vm))
+        g.weights.push(style.weight)
+        let it = cells.elems()
+        for c in 0..nc {
+            let pos = r*nc+c
+            if title && c > 0 { continue }
+            let cell = if title { cells } else { it.next(cells) ?? e }
+            if cell.is_null() {
+                if g.owner[pos] == nr*nc { fail drawing_error("Uncovered null table cell") }
+                continue
+            }
+            let across = if title { nc.to_f64() } else { cad_num(cell, "columnSpan", 1.0) }
+            let down = cad_num(cell, "rowSpan", 1.0)
+            if across < 1.0 || across > (nc-c).to_f64() || across.round() != across ||
+                down < 1.0 || down > (nr-r).to_f64() || down.round() != down { fail drawing_error("Invalid table span") }
+            let count = across.to_u64()
+            let tall = down.to_u64()
+            let width = 0.0
+            for x in c..c+count {
+                width += g.cols[x]
+                for y in r..r+tall {
+                    if g.owner[y*nc+x] != nr*nc { fail drawing_error("Overlapping table cells") }
+                    g.owner[y*nc+x] = pos
+                }
+            }
+            let value = cell.as_str() ?? cad_str(cell, "text")
+            let note = CadNote { flags: 2, height: cad_num(cell, "textHeight", style.height), width: width-2.0*hm,
+                align: match cad_str(cell, "align") { "left" => 0, "center" => 1, "right" => 2, _ => style.align },
+                down: match cad_str(cell, "valign") { "top" => 0, "middle" => 1, "bottom" => 2, _ => style.down } }
+            let need = 0.0
+            let ink = cad_empty()
+            let block: Option<u64> = .None
+            let scale = cad_num(cell, "blockScale")
+            if cell.get("block").is_some() {
+                if !value.is_empty() { fail drawing_error("A table cell cannot contain both a block and text") }
+                let key = author_key(cad_str(cell, "block"))
+                let .Some(idx) = p.by_name.get_cloned(key) else { fail drawing_error("Unknown table block $key") }
+                if p.blocks[idx].xref { fail drawing_error("External reference as table cell") }
+                block = .Some(idx)
+                if symbols.get_cloned(idx) is .Some(known) { ink = known }
+                else {
+                    ink = cad_symbol_box(p.blocks[idx], idx, blocks, mut budget)?
+                    symbols.insert(idx, ink)
+                }
+                if cell.get("blockScale").is_some() {
+                    cad_positive(scale, "table block scale")?
+                    need = (ink.high.y-ink.low.y)*scale+2.0*vm
+                    if tall == 1 { g.rows[r] = std.f64.max(g.rows[r], need) }
+                }
+            } else if !value.is_empty() {
+                cad_positive(note.height, "table cell text height")?
+                cad_positive(note.width, "table text width")?
+                let layout = cad_layout(p.styles[font], value, note)?
+                need = std.f64.max(layout.frame.high.y-layout.frame.low.y, (4.0/3.0)*note.height)+2.0*vm
+                ink = layout.ink
+                if tall == 1 { g.rows[r] = std.f64.max(g.rows[r], need) }
+            }
+            let flags = cad_flag(cell.get("align").is_some() || cell.get("valign").is_some(), 1) |
+                cad_flag(cell.get("fill").is_some(), 6) | cad_flag(cell.get("color").is_some(), 8) |
+                cad_flag(cell.get("textHeight").is_some(), 32)
+            g.cells.push(CadCell { block, scale, row: r, col: c, rows: tall, cols: count, width, value, font, note, ink, need, flags,
+                fill: cad_num(cell, "fill", style.fill), color: cad_num(cell, "color", style.color) })
+        }
+    }
+    for cell in g.cells {
+        if cell.rows == 1 { continue }
+        let stop = cell.row+cell.rows
+        let sum = 0.0
+        for r in cell.row..stop { sum += g.rows[r] }
+        if cell.need > sum { g.rows[stop-1] += cell.need-sum }
+    }
+    let y = 0.0
+    for h in g.rows { y -= h; g.top.push(y) }
+    g
+}
+
+
+priv fn cad_grid_part(mut w: CadFile, g: CadGridShape, part: str, kind: str, class_name: str,
+    color: f64, weight: f64 = 0.0) {
+    let handle = cad_hash("table-picture:", "${g.who}/$part")
+    cad_write_claim(mut w, handle)
+    cad_write_group(mut w, 0, kind)
+    cad_write_group(mut w, 5, handle)
+    cad_write_group(mut w, 330, g.record)
+    cad_write_group(mut w, 100, "AcDbEntity")
+    cad_write_group(mut w, 8, g.layer)
+    cad_write_group(mut w, 6, "ByBlock")
+    cad_write_field(mut w, 62, color)
+    if kind == "LINE" { cad_write_field(mut w, 370, weight) }
+    cad_write_group(mut w, 100, class_name)
+}
+
+priv fn cad_grid_point(mut w: CadFile, g: CadGridShape, code: u64, x: f64, y: f64) {
+    cad_write_field(mut w, code, x*g.dir.x-y*g.dir.y)
+    cad_write_field(mut w, code+10, x*g.dir.y+y*g.dir.x)
+    cad_write_field(mut w, code+20, 0.0)
+}
+
+priv fn cad_grid_lines(mut w: CadFile, g: CadGridShape) fails { DrawingError } {
+    let nr = g.rows.len()
+    let nc = g.cols.len()
+    let line: u64 = 0
+    for vertical in [false, true] {
+        let bands = if vertical { nc } else { nr }
+        let count = if vertical { nr } else { nc }
+        for i in 0..=bands {
+            let drawing = false
+            let weight = 0.0
+            let start: u64 = 0
+            for j in 0..=count {
+                let row = if vertical { j } else { i }
+                let col = if vertical { i } else { j }
+                let pos = row*nc+col
+                let edge = j < count && (i == 0 || i == bands || g.owner[pos] != g.owner[pos-(if vertical { 1 } else { nc })])
+                let next = g.weights[std.num.min(row, nr-1)]
+                if drawing && (!edge || weight != next) {
+                    cad_grid_part(mut w, g, "line-$line", "LINE", "AcDbLine", 0.0, weight)
+                    if vertical {
+                        cad_grid_point(mut w, g, 10, g.left[i], g.top[start])
+                        cad_grid_point(mut w, g, 11, g.left[i], g.top[j])
+                    } else {
+                        cad_grid_point(mut w, g, 10, g.left[start], g.top[i])
+                        cad_grid_point(mut w, g, 11, g.left[j], g.top[i])
+                    }
+                    line += 1
+                    drawing = false
+                    cad_write_check(w)?
+                }
+                if edge && !drawing { drawing = true; weight = next; start = j }
+            }
+        }
+    }
+}
+
+priv fn cad_grid_picture(mut w: CadFile, p: CadPlan, g: CadGridShape, name: str) -> GeoBox fails { DrawingError } {
+    let begin = cad_hash("table-picture:", "${g.who}/begin")
+    let end = cad_hash("table-picture:", "${g.who}/end")
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_claim(mut w, g.record)
+    cad_write_open_block(mut w, begin, g.record, name, false, 1)
+    let bounds = cad_empty()
+    let rect = GeoBox { low: GeoPoint { x: 0.0, y: g.top[g.rows.len()] }, high: GeoPoint { x: g.left[g.cols.len()], y: 0.0 } }
+    cad_add_box(mut bounds, rect, g.at, g.dir)
+    for pass in 0..3 {
+        if pass == 1 { cad_grid_lines(mut w, g)? }
+        for c in g.cells {
+            if (pass == 0 && c.fill < 0.0) || (pass == 1 && c.value.is_empty()) || (pass == 2 && c.block.is_none()) { continue }
+            let left = g.left[c.col]
+            let right = left+c.width
+            let top = g.top[c.row]
+            let h = 0.0
+            for r in c.row..c.row+c.rows { h += g.rows[r] }
+            let bottom = top-h
+            if pass == 0 {
+                cad_grid_part(mut w, g, "fill-${c.row}-${c.col}", "SOLID", "AcDbTrace", c.fill)
+                cad_grid_point(mut w, g, 10, left, top)
+                cad_grid_point(mut w, g, 11, left, bottom)
+                cad_grid_point(mut w, g, 12, right, top)
+                cad_grid_point(mut w, g, 13, right, bottom)
+            } else if c.block is .Some(i) {
+                let sx = c.ink.high.x-c.ink.low.x
+                let sy = c.ink.high.y-c.ink.low.y
+                let scale = c.scale
+                if scale == 0.0 {
+                    let fit = if sx > 0.0 { (right-left-2.0*g.hm)/sx } else { std.f64.INFINITY }
+                    if sy > 0.0 { fit = std.f64.min(fit, (top-bottom-2.0*g.vm)/sy) }
+                    scale = if sx == 0.0 && sy == 0.0 { 1.0 } else { fit }
+                }
+                cad_positive(scale, "fitted table block scale")?
+                let lo = GeoPoint { x: c.ink.low.x*scale, y: c.ink.low.y*scale }
+                let hi = GeoPoint { x: c.ink.high.x*scale, y: c.ink.high.y*scale }
+                let x = match c.note.align { 0 => left+g.hm-lo.x, 2 => right-g.hm-hi.x, _ => (left+right)/2.0-(lo.x+hi.x)/2.0 }
+                let y = match c.note.down { 0 => top-g.vm-hi.y, 2 => bottom+g.vm-lo.y, _ => (top+bottom)/2.0-(lo.y+hi.y)/2.0 }
+                cad_grid_part(mut w, g, "block-${c.row}-${c.col}", "INSERT", "AcDbBlockReference", 0.0)
+                cad_write_group(mut w, 2, p.blocks[i].name)
+                cad_grid_point(mut w, g, 10, x, y)
+                for code in 41..44 { cad_write_field(mut w, code, scale) }
+                if g.angle != 0.0 {
+                    let angle = cad_round(g.angle)
+                    cad_write_field(mut w, 50, if angle >= 360.0 { angle-360.0 } else { angle })
+                }
+                cad_add_box(mut bounds, GeoBox { low: GeoPoint { x: x+lo.x, y: y+lo.y },
+                    high: GeoPoint { x: x+hi.x, y: y+hi.y } }, g.at, g.dir)
+            } else {
+                let x = match c.note.align { 0 => left+g.hm, 2 => right-g.hm, _ => (left+right)/2.0 }
+                let y = match c.note.down { 0 => top-g.vm, 2 => bottom+g.vm, _ => (top+bottom)/2.0 }
+                cad_grid_part(mut w, g, "text-${c.row}-${c.col}", "MTEXT", "AcDbMText", c.color)
+                cad_grid_point(mut w, g, 10, x, y)
+                cad_write_field(mut w, 40, c.note.height)
+                cad_write_field(mut w, 41, c.note.width)
+                cad_write_field(mut w, 46, 0.0)
+                cad_write_field(mut w, 71, (1+c.note.align+3*c.note.down).to_f64())
+                cad_write_field(mut w, 72, 1.0)
+                cad_write_byte(mut w, 45)
+                cad_write_string(mut w, c.value)
+                cad_write_group(mut w, 7, p.styles[c.font].name)
+                if g.dir.x != 1.0 || g.dir.y != 0.0 {
+                    cad_write_group(mut w, 11, cad_digits(g.dir.x))
+                    cad_write_group(mut w, 21, cad_digits(g.dir.y))
+                    cad_write_field(mut w, 31, 0.0)
+                }
+                cad_write_field(mut w, 73, 1.0)
+                cad_write_field(mut w, 44, 1.0)
+                let at = GeoPoint { x: x*g.dir.x-y*g.dir.y+g.at.x, y: x*g.dir.y+y*g.dir.x+g.at.y }
+                cad_add_box(mut bounds, c.ink, at, g.dir)
+            }
+            cad_write_check(w)?
+        }
+    }
+    cad_write_close_block(mut w, end, g.record, false)
+    bounds
+}
+
+priv fn cad_grid_data(mut w: CadFile, p: CadPlan, g: CadGridShape, e: std.json.DocNode, name: str, style: str) {
+    cad_write_name(mut w, name)
+    cad_write_point(mut w, g.at)
+    cad_write_name(mut w, style)
+    cad_write_name(mut w, g.record)
+    cad_write_literal(mut w, if g.dir.x == 1.0 { "1" } else { cad_digits(g.dir.x) })
+    cad_write_literal(mut w, if g.dir.y == 0.0 { "0" } else { cad_digits(g.dir.y) })
+    cad_write_word(mut w, g.rows.len())
+    cad_write_word(mut w, g.cols.len())
+    cad_write_byte(mut w, cad_flag(e.get("title").is_none(), 1) | cad_flag(e.get("header").is_none(), 2))
+    for h in g.rows { cad_write_number(mut w, h) }
+    for width in g.cols { cad_write_number(mut w, width) }
+    let i: u64 = 0
+    for pos in 0..g.owner.len() {
+        w.capacity += 288
+        if g.owner[pos] != pos {
+            cad_write_byte(mut w, 1)
+            cad_write_word(mut w, 1)
+            cad_write_word(mut w, 1)
+            cad_write_byte(mut w, 0)
+            cad_write_string(mut w, "")
+            continue
+        }
+        let c = g.cells[i]
+        i += 1
+        cad_write_byte(mut w, if c.block.is_none() { 0 } else if c.scale == 0.0 { 6 } else { 2 })
+        cad_write_word(mut w, c.cols)
+        cad_write_word(mut w, c.rows)
+        cad_write_byte(mut w, c.flags)
+        if c.block is .Some(j) {
+            cad_write_name(mut w, p.blocks[j].record)
+            cad_write_number(mut w, if c.scale == 0.0 { 1.0 } else { c.scale })
+        }
+        if c.flags & 1 != 0 { cad_write_byte(mut w, 1+c.note.align+3*c.note.down) }
+        if c.flags & 6 != 0 { cad_write_word(mut w, c.fill.to_u64()) }
+        if c.flags & 8 != 0 { cad_write_word(mut w, c.color.to_u64()) }
+        if c.flags & 32 != 0 { cad_write_number(mut w, c.note.height) }
+        if c.block.is_none() { cad_write_string(mut w, c.value) }
+        w.capacity += 3*c.value.len()
+    }
+}
+
+priv fn cad_grids(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan, spaces: [CadSpace], reserve: bool) fails { DrawingError } {
+    if p.table_styles.len() == 0 { return }
+    // Reserve names for BLOCK_RECORD first. Reuse the same measured block
+    // geometry as the drawing itself when preparing the table pictures.
+    let symbols: std.BTreeMap<u64, GeoBox> = std.BTreeMap.new()
+    let budget: u64 = 500000 + 16*w.count
+    let saved = std.mem.replace(mut w.data, std.bytes.Bytes.new())
+    let layouts = cad_field(root, "layouts")
+    let it = layouts.elems()
+    for i in 0..p.sheets.len()+1 {
+        let n = if i == 0 { root } else { it.next(layouts) ?? root }
+        let owner = if i == 0 { "5" } else { p.sheets[i-1].record.clone() }
+        let layout = if i == 0 { "" } else { cad_str(n, "name") }
+        let list = cad_field(n, "entities")
+        let entities = list.elems()
+        for index in 0..list.len() {
+            let e = entities.next(list) ?? break
+            if cad_str(e, "kind") != "table" { continue }
+            let key = author_key(cad_str(e, "style"))
+            let .Some(cursor) = p.table_styles.get_cloned(key) else { fail drawing_error("Unknown table style $key") }
+            let s = cursor.next(cad_field(root, "tableStyles")) ?? root
+            let who = cad_str(e, "id", "@$layout/$index")
+            let record = cad_hash("table-picture:", "$who/record")
+            let style = cad_hash("table-style:", cad_str(s, "name"))
+            if reserve {
+                let name = "*T${p.grids.len()+1}"
+                p.picture_index.insert("$owner/$index", p.grids.len())
+                p.grids.push(CadGrid { name, record, style, data: std.bytes.Bytes.new(), bounds: cad_empty() })
+                w.table_handles.push("")
+                continue
+            }
+            let j = p.picture_index.get_cloned("$owner/$index") ?? fail drawing_error("Unreserved table")
+            let name = p.grids[j].name.clone()
+            let g = cad_grid_shape(e, s, p, who, record, spaces, mut symbols, mut budget)?
+            let bounds = cad_grid_picture(mut w, p, g, name)?
+            let blocks = std.mem.replace(mut w.data, std.bytes.Bytes.new())
+            cad_grid_data(mut w, p, g, e, name, style)
+            let data = std.mem.replace(mut w.data, move blocks)
+            p.grids[j].data = move data
+            p.grids[j].bounds = bounds
+            cad_write_check(w)?
+        }
+    }
+    let pictures = std.mem.replace(mut w.data, move saved)
+    p.picture_data.push_bytes(pictures)
+}
+
+priv fn cad_grid_entity(mut w: CadFile, p: CadPlan, owner: str, index: u64, id: str, mut space: CadSpace) fails { DrawingError } {
+    let .Some(i) = p.picture_index.get_cloned("$owner/$index") else { fail drawing_error("Missing table picture or unsupported table in block") }
+    let grid = p.grids[i]
+    w.table_handles[i] = if id.is_empty() { cad_hex(w.seed-1) } else { cad_hash("", id) }
+    if grid.data.len() == 0 {
+        w.deferred.push((w.data.len(), i))
+        space.deferred.push(i)
+        return
+    }
+    w.data.push_bytes(grid.data)
+    cad_include(mut space.box, grid.bounds.low)
+    cad_include(mut space.box, grid.bounds.high)
+}

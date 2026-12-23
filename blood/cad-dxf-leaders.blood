@@ -44,9 +44,35 @@ priv fn cad_count_all(root: std.json.DocNode, kind: str) -> u64 {
 }
 
 priv fn cad_classes(mut w: CadFile, root: std.json.DocNode, p: CadPlan) {
+    let jogs = cad_count_all(root, "jogged-radius-dimension")
+    let arcs = cad_count_all(root, "arc-length-dimension")
+    if jogs > 0 { cad_class(mut w, "LARGE_RADIAL_DIMENSION", "AcDbRadialDimensionLarge", "ObjectDBX Classes", 1025, jogs, true) }
+    if arcs > 0 { cad_class(mut w, "ARC_DIMENSION", "AcDbArcDimension", "ObjectDBX Classes", 1025, arcs, true) }
     if p.leaders.len() > 0 {
         cad_class(mut w, "MLEADERSTYLE", "AcDbMLeaderStyle", "ACDB_MLEADERSTYLE_CLASS", 4095, p.leaders.len()+1, false)
         cad_class(mut w, "MULTILEADER", "AcDbMLeader", "ACDB_MLEADER_CLASS", 1025, cad_count_all(root, "leader"), true)
+    }
+    if p.table_styles.len() > 0 {
+        cad_class(mut w, "TABLESTYLE", "AcDbTableStyle", "ObjectDBX Classes", 4095, p.table_styles.len()+1, false)
+        cad_class(mut w, "ACAD_TABLE", "AcDbTable", "ObjectDBX Classes", 1025, cad_count_all(root, "table"), true)
+    }
+    if p.wipeouts > 0 {
+        cad_class(mut w, "WIPEOUT", "AcDbWipeout", "WipeOut", 2175, p.wipeouts, true)
+        cad_class(mut w, "WIPEOUTVARIABLES", "AcDbWipeoutVariables", "WipeOut", 0, 1, false)
+        cad_class(mut w, "DICTIONARYVAR", "AcDbDictionaryVar", "ObjectDBX Classes", 0, 1, false)
+    }
+    if p.pdf.count > 0 {
+        cad_class(mut w, "PDFDEFINITION", "AcDbPdfDefinition", "ObjectDBX Classes", 1153, p.pdf.definitions.len(), false)
+        cad_class(mut w, "PDFUNDERLAY", "AcDbPdfReference", "ObjectDBX Classes", 4095, p.pdf.count, true)
+        if p.wipeouts == 0 && cad_pdf_frame(root) != "1" {
+            cad_class(mut w, "DICTIONARYVAR", "AcDbDictionaryVar", "ObjectDBX Classes", 0, 1, false)
+        }
+    }
+    if p.images.count > 0 {
+        cad_class(mut w, "IMAGEDEF", "AcDbRasterImageDef", "ISM", 0, p.images.definitions.len(), false)
+        cad_class(mut w, "RASTERVARIABLES", "AcDbRasterVariables", "ISM", 0, 1, false)
+        cad_class(mut w, "IMAGEDEF_REACTOR", "AcDbRasterImageDefReactor", "ISM", 1, p.images.count, false)
+        cad_class(mut w, "IMAGE", "AcDbRasterImage", "ISM", 2175, p.images.count, true)
     }
 }
 
@@ -76,8 +102,8 @@ priv fn cad_leader_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fa
             let name = cad_str(s, "name", "Standard")
             let handle = cad_hash("leader-style:", name)
             if pass == 0 { cad_write_entry(mut w, cad_escape(name), handle); cad_write_claim(mut w, handle); continue }
-            if s.get("block").is_some() || cad_str(s, "arrowhead", "closed-filled") != "closed-filled" {
-                fail drawing_error("Native R2018 does not yet support block leaders or custom leader arrowheads")
+            if s.get("block").is_some() {
+                fail drawing_error("Native R2018 does not yet support block leaders")
             }
             let scale = cad_round(cad_num(s, "scale", 1.0))
             let attach = cad_attachment(cad_str(s, "attachment", "first-line"))?.to_f64()
@@ -102,6 +128,8 @@ priv fn cad_leader_styles(mut w: CadFile, root: std.json.DocNode, p: CadPlan) fa
             cad_write_field(mut w, 291, 1.0)
             cad_write_field(mut w, 43, cad_leader_scaled(s, s, "landing", 0.36))
             cad_write_group(mut w, 3, "")
+            let arrow = cad_arrow(s)?
+            if !arrow.is_empty() { cad_write_group(mut w, 341, cad_hash("block:", arrow)) }
             cad_write_field(mut w, 44, cad_leader_scaled(s, s, "arrowSize", 0.18))
             cad_write_group(mut w, 300, "")
             cad_write_group(mut w, 342, p.styles[text].handle)
@@ -139,30 +167,48 @@ priv fn cad_length(x: f64, y: f64) -> f64 {
 }
 
 priv fn cad_leader_root(mut w: CadFile, shafts: std.json.DocNode, at: GeoPoint, dir: f64, arrow: f64,
-    landing: f64, mut box: GeoBox) fails { DrawingError } {
+    landing: f64, curved: bool, head: str, mut box: GeoBox) fails { DrawingError } {
     cad_write_point(mut w, at)
     cad_write_number(mut w, dir)
     cad_write_word(mut w, shafts.len())
-    cad_include(mut box, at)
-    cad_include(mut box, GeoPoint { x: at.x + dir*landing, y: at.y })
+    let end = GeoPoint { x: at.x+dir*landing, y: at.y }
+    if !curved { cad_include(mut box, at) }
+    cad_include(mut box, end)
     let it = shafts.elems()
     while it.next(shafts) is .Some(shaft) {
-        if shaft.len() == 0 { fail drawing_error("Empty leader shaft") }
+        if shaft.len() == 0 || shaft.len() > 100000 { fail drawing_error("Invalid leader shaft length") }
         let tip = cad_rounded(cad_pair(shaft.at(0) ?? shaft))
-        let next = if shaft.at(1) is .Some(pt) { cad_rounded(cad_pair(pt)) } else { at }
+        let next = if shaft.at(1) is .Some(pt) { cad_rounded(cad_pair(pt)) } else if curved { end } else { at }
         let len = cad_length(tip.x-next.x, tip.y-next.y)
-        if len == 0.0 { fail drawing_error("Collapsed leader shaft") }
-        let x = (tip.x-next.x)/len
-        let y = (tip.y-next.y)/len
-        for side in [-1.0f64/6.0, 1.0/6.0] {
-            cad_include(mut box, GeoPoint { x: tip.x + (-x-y*side)*arrow, y: tip.y + (-y+x*side)*arrow })
+        if len == 0.0 && !curved { fail drawing_error("Collapsed leader shaft") }
+        let x = if len == 0.0 { 1.0 } else { (tip.x-next.x)/len }
+        let y = if len == 0.0 { 0.0 } else { (tip.y-next.y)/len }
+        let room = arrow > 0.0 && (!curved || len >= arrow)
+        let start = if !room || head == "_None" { tip } else { GeoPoint { x: tip.x-x*arrow, y: tip.y-y*arrow } }
+        if room {
+            if head == "_Dot" {
+                for side in [-0.5f64, 0.5] { cad_include(mut box, GeoPoint { x: tip.x+side*arrow, y: tip.y+side*arrow }) }
+            } else if head != "_None" {
+                cad_include(mut box, tip)
+                for side in [-1.0f64/6.0, 1.0/6.0] {
+                    cad_include(mut box, GeoPoint { x: tip.x + (-x-y*side)*arrow, y: tip.y + (-y+x*side)*arrow })
+                }
+            }
         }
+        let points: Vec<GeoPoint> = []
+        if curved { points.push(start) } else { cad_include(mut box, start) }
         cad_write_word(mut w, shaft.len())
         w.capacity += 64
         let vertices = shaft.elems()
-        while vertices.next(shaft) is .Some(pt) {
-            cad_write_point(mut w, cad_pair(pt))
-            cad_include(mut box, cad_rounded(cad_pair(pt)))
+        for i in 0..shaft.len() {
+            let pt = cad_pair(vertices.next(shaft) ?? shaft)
+            cad_write_point(mut w, pt)
+            if i == 0 { continue }
+            if curved { points.push(cad_rounded(pt)) } else { cad_include(mut box, cad_rounded(pt)) }
+        }
+        if curved {
+            points.push(end)
+            cad_shaft_curve(points, GeoPoint { x: -x, y: -y }, dir, mut box)?
         }
     }
 }
@@ -180,8 +226,10 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     let name = cad_str(e, "style")
     let .Some(cursor) = p.leaders.get_cloned(author_key(name)) else { fail drawing_error("Unknown leader style $name") }
     let s = cursor.next(cad_field(root, "leaderStyles")) ?? root
-    if e.get("block").is_some() || e.get("text").is_none() || cad_str(e, "shaft", cad_str(s, "shaft")) == "curved" {
-        fail drawing_error("Native R2018 requires straight leaders with text")
+    let head = cad_arrow(s)?
+    let curved = cad_str(e, "shaft", cad_str(s, "shaft")) == "curved"
+    if e.get("block").is_some() || e.get("text").is_none() {
+        fail drawing_error("Native R2018 requires leaders with text")
     }
     let shafts = cad_field(e, "shafts")
     let .Some(first) = shafts.at(0) else { fail drawing_error("Missing leader shaft") }
@@ -240,7 +288,7 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
         cad_add_box(mut box, rect, location, unit, std.f64.max(if frame { gap } else { 0.0 }, (factor-1.0)*height))
     }
     w.capacity += 2048
-    cad_write_byte(mut w, cad_flag(vertical, 4) | cad_flag(frame, 16) | cad_flag(side == "left", 32) | cad_flag(far, 128))
+    cad_write_byte(mut w, cad_flag(vertical, 4) | cad_flag(curved, 8) | cad_flag(!head.is_empty(), 64) | cad_flag(frame, 16) | cad_flag(side == "left", 32) | cad_flag(far, 128))
     cad_write_byte(mut w, attach)
     cad_write_byte(mut w, va)
     cad_write_name(mut w, p.styles[text].handle)
@@ -260,12 +308,12 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     cad_write_point(mut w, cad_pair(first.at(0) ?? first))
     cad_write_number(mut w, landing)
     let reach = if vertical { 0.0 } else { landing }
-    cad_leader_root(mut w, shafts, at, dir, arrow, reach, mut box)?
+    cad_leader_root(mut w, shafts, at, dir, arrow, reach, curved, head, mut box)?
     if far {
         let other = if vertical {
             GeoPoint { x: at.x, y: location.y + (if dir > 0.0 { l.frame.high.y+gap } else { bottom-gap }) }
         } else { GeoPoint { x: location.x + dir*wide + dir*(gap+landing), y: at.y } }
-        cad_leader_root(mut w, cad_field(e, "farShafts"), cad_rounded(other), -dir, arrow, reach, mut box)?
+        cad_leader_root(mut w, cad_field(e, "farShafts"), cad_rounded(other), -dir, arrow, reach, curved, head, mut box)?
     }
     let flags: u64 = 279552
     for (field, bit) in [("shaft", 1u64), ("gap", 32), ("landing", 128), ("arrowSize", 512), ("textStyle", 2048),
@@ -277,4 +325,5 @@ priv fn cad_leader(mut w: CadFile, root: std.json.DocNode, e: std.json.DocNode, 
     cad_write_name(mut w, cad_hash("leader-style:", cad_str(s, "name")))
     cad_write_word(mut w, flags)
     cad_write_name(mut w, p.by_block)
+    if !head.is_empty() { cad_write_name(mut w, cad_hash("block:", head)) }
 }

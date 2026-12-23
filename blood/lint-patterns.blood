@@ -1,0 +1,232 @@
+namespace tsdraft
+
+priv struct LintPattern {
+    priv valid: bool = true,
+    priv items: u64 = 0,
+    priv max_angle: f64 = 0.0,
+    priv base: f64 = 0.0,
+    priv reach: f64 = 0.0,
+    // Each family stores the angle in degrees and perpendicular spacing.
+    priv families: Vec<LintPoint>,
+}
+
+priv fn lint_pattern_line(line: std.json.DocNode, mut pattern: LintPattern) -> str {
+    let angle = lint_num(line,"angle",0.0)
+    let base = lint_point(line,"base")
+    let offset = lint_point(line,"offset")
+    if angle.abs() >= 1e100 { return "its angle: $RULE_LARGE" }
+    if base.x.abs() >= 1e100 || base.y.abs() >= 1e100 { return "its base: $RULE_LARGE" }
+    if offset.x.abs() >= 1e100 || offset.y.abs() >= 1e100 { return "its offset: $RULE_LARGE" }
+    if lint_written(offset.y) == 0.0 { return RULE_HATCH_LINES_TOGETHER }
+    pattern.max_angle = std.num.max(pattern.max_angle,angle.abs())
+    pattern.base = std.num.max(pattern.base,base.x.abs()+base.y.abs())
+    pattern.reach = std.num.max(pattern.reach,offset.x.abs()+offset.y.abs())
+    if line.get("dashes") is .Some(dashes) {
+        if dashes.len() > 32767 { return RULE_HATCH_MANY_DASHES }
+        let it = dashes.elems()
+        let any = dashes.len() == 0
+        while it.next(dashes) is .Some(v) {
+            let x = v.as_f64() ?? 0.0
+            if x.abs() >= 1e100 { return "its dashes: $RULE_LARGE" }
+            if x != 0.0 { any = true }
+            pattern.reach = std.num.max(pattern.reach,x.abs())
+        }
+        if !any { return RULE_HATCH_ZERO_DASHES }
+        pattern.items += dashes.len()
+    }
+    pattern.families.push(LintPoint { x: angle, y: offset.y })
+    ""
+}
+
+priv fn lint_pattern(n: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    let name = lint_str(n,"name")
+    let title = "Hatch pattern ${std.json.encode(name)}"
+    let at = LintAt { prefix: "$title: " }
+    let k = rule_name(name,mut log)
+    let head = rule_name_problem(name,k,RULE_HATCH_NAME,false)
+    if head.is_empty() {
+        let issue = rule_text(lint_str(n,"description"))
+        if !issue.is_empty() { head = "its description: $issue" }
+    }
+    let pattern = LintPattern { valid: head.is_empty(), families: [] }
+    lint_error(mut log,at,"hatch-pattern",head)
+    let .Some(lines) = n.get("lines") else { log.complete = false; return }
+    if lines.len() == 0 || lines.len() > 32767 {
+        lint_error(mut log,at,"hatch-pattern",if lines.len() == 0 { RULE_HATCH_NO_LINES } else { RULE_HATCH_MANY })
+        pattern.valid = false
+    } else {
+        pattern.items = lines.len()
+        let it = lines.elems()
+        let i: u64 = 0
+        while it.next(lines) is .Some(line) {
+            let issue = lint_pattern_line(line,mut pattern)
+            if !issue.is_empty() {
+                lint_error(mut log,at,"hatch-pattern","line $i: $issue")
+                pattern.valid = false
+                break
+            }
+            i += 1
+        }
+    }
+    if lint_units16(name) > 255 { return }
+    if index.patterns.contains(k.key) {
+        lint_error(mut log,LintAt {},"duplicate-hatch-pattern","$title is defined twice. A hatch finds its pattern by name whatever the case of its letters, as CAD programs do, and takes the first")
+    } else { index.patterns.insert(k.key.clone(),move pattern) }
+}
+
+priv fn lint_pattern_choice(c: std.json.DocNode) -> str {
+    if !c.is_object() { return RULE_HATCH_CHOICE }
+    for m in model_members(c) {
+        if !lint_has(["name","scale","spacing","angle","origin","crossed"],m.key) { return RULE_HATCH_CHOICE }
+    }
+    let named = c.get("name").is_some()
+    let spaced = c.get("spacing").is_some()
+    if named && spaced { return RULE_HATCH_BOTH }
+    if !named && !spaced { return RULE_HATCH_CHOICE }
+    if c.get("name") is .Some(v) {
+        let .Some(name) = v.as_str() else { return "pattern's name must be a string" }
+        if std.text.ascii_lower_str(name.replace("ſ","s").replace("ı","i")) == "solid" { return RULE_PATTERN_SOLID }
+        if c.get("crossed").is_some() { return RULE_HATCH_CROSS }
+    } else if c.get("scale").is_some() { return RULE_HATCH_SPACING }
+    let f = if named { "scale" } else { "spacing" }
+    if c.get(f) is .Some(v) {
+        let x = v.as_f64() ?? 0.0
+        if x <= 0.0 { return "pattern's $f must be a finite number greater than 0" }
+        let problem = lint_size(x)
+        if !problem.is_empty() { return "pattern's $f: $problem" }
+    }
+    if c.get("crossed") is .Some(v) { if !v.is_bool() { return "pattern's crossed must be true or false" } }
+    if c.get("angle") is .Some(v) {
+        let .Some(a) = v.as_f64() else { return "pattern's angle must be a finite number" }
+        if a.abs() >= 1e100 { return "pattern's angle: $RULE_LARGE" }
+    }
+    if c.get("origin") is .Some(p) {
+        if !p.is_array() || p.len() != 2 { return RULE_HATCH_ORIGIN }
+        for i in 0..2 {
+            let .Some(v) = p.at(i) else { return RULE_HATCH_ORIGIN }
+            if v.as_f64().is_none() { return RULE_HATCH_ORIGIN }
+        }
+        if lint_far(p) { return "pattern's origin: $RULE_LARGE" }
+    }
+    ""
+}
+
+priv fn lint_gradient_rgb(v: std.json.DocNode) -> bool {
+    if !v.is_array() || v.len() != 3 { return false }
+    let it = v.elems()
+    while it.next(v) is .Some(c) {
+        if !lint_int(c.as_f64() ?? -1.0,0.0,255.0) { return false }
+    }
+    true
+}
+
+priv fn lint_gradient(g: std.json.DocNode) -> str {
+    if !g.is_object() { return RULE_GRADIENT_CHOICE }
+    for m in model_members(g) {
+        if !lint_has(["name","angle","centered","color","colors","tint"],m.key) { return RULE_GRADIENT_CHOICE }
+    }
+    if !lint_has(RULE_GRADIENTS,lint_str(g,"name")) { return RULE_GRADIENT_NAME }
+    if g.get("angle") is .Some(v) {
+        let .Some(a) = v.as_f64() else { return "gradient's angle must be a finite number" }
+        if a.abs() >= 1e100 { return "gradient's angle: $RULE_LARGE" }
+    }
+    if g.get("centered") is .Some(v) { if !v.is_bool() { return "gradient's centered must be true or false" } }
+    if g.get("colors") is .Some(pair) {
+        if g.get("color").is_some() || g.get("tint").is_some() || !pair.is_array() || pair.len() != 2 { return RULE_GRADIENT_CHOICE }
+        let items = pair.elems()
+        while items.next(pair) is .Some(rgb) { if !lint_gradient_rgb(rgb) { return RULE_GRADIENT_COLOR } }
+    } else {
+        let .Some(rgb) = g.get("color") else { return RULE_GRADIENT_CHOICE }
+        let .Some(tint) = g.get("tint") else { return RULE_GRADIENT_CHOICE }
+        if !lint_gradient_rgb(rgb) { return RULE_GRADIENT_COLOR }
+        let t = tint.as_f64() ?? -1.0
+        if t < 0.0 || t > 1.0 { return RULE_GRADIENT_TINT }
+    }
+    ""
+}
+
+priv fn lint_loop_span(n: std.json.DocNode) -> LintPoint {
+    let .Some(loops) = n.get("loops") else { return LintPoint { x: 0.0, y: 0.0 } }
+    let low = LintPoint { x: 1e100, y: 1e100 }
+    let high = LintPoint { x: -1e100, y: -1e100 }
+    let it = loops.elems()
+    while it.next(loops) is .Some(boundary) {
+        let .Some(list) = boundary.get("points") else { continue }
+        let points: Vec<LintPoint> = []
+        let cursor = list.elems()
+        while cursor.next(list) is .Some(p) { points.push(LintPoint { x: lint_xy(p,0), y: lint_xy(p,1) }) }
+        let bulges: Vec<f64> = []
+        if boundary.get("bulges") is .Some(sides) {
+            let side = sides.elems()
+            while side.next(sides) is .Some(b) { bulges.push(b.as_f64() ?? 0.0) }
+        }
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i+1)%points.len()]
+            let grow = if i < bulges.len() { bulges[i].abs()*js_hypot(b.x-a.x,b.y-a.y)/2.0 } else { 0.0 }
+            low.x = std.num.min(low.x,std.num.min(a.x,b.x)-grow)
+            low.y = std.num.min(low.y,std.num.min(a.y,b.y)-grow)
+            high.x = std.num.max(high.x,std.num.max(a.x,b.x)+grow)
+            high.y = std.num.max(high.y,std.num.max(a.y,b.y)+grow)
+        }
+    }
+    LintPoint { x: high.x-low.x, y: high.y-low.y }
+}
+
+priv fn lint_family_count(span: LintPoint, angle: f64, apart: f64, mut log: LintLog) -> f64 {
+    let turn = ((angle%360.0)+360.0)%360.0
+    if turn == 0.0 || turn == 180.0 { return (span.y/apart.abs()).floor()+1.0 }
+    if turn == 90.0 || turn == 270.0 { return (span.x/apart.abs()).floor()+1.0 }
+    let a = angle * std.f64.PI / 180.0
+    if a.abs() >= 800000.0 { log.complete = false; return 0.0 }
+    ((span.x*js_sin(a).abs()+span.y*js_cos(a).abs()) / apart.abs()).floor()+1.0
+}
+
+priv fn lint_density(count: f64) -> str {
+    if count <= 1000000.0 { return "" }
+    let shown = "1e15 or more"
+    if count < 1e15 {
+        let digits = model_number(count)
+        shown = ""
+        for i in 0..digits.len() {
+            if i > 0 && (digits.len()-i)%3 == 0 { shown.push(",") }
+            shown.push(digits[i..i+1])
+        }
+    }
+    "its pattern draws $shown lines across its loops, more than the 1,000,000 tsdraft draws for one hatch: give it a larger scale or spacing"
+}
+
+priv fn lint_pattern_use(n: std.json.DocNode, c: std.json.DocNode, sound: bool, mut index: LintIndex, mut log: LintLog) -> str {
+    let problem = lint_pattern_choice(c)
+    if !problem.is_empty() { return problem }
+    let angle = lint_written(lint_num(c,"angle",0.0))
+    let origin = lint_point(c,"origin")
+    let away = std.num.max(lint_written(origin.x).abs(),lint_written(origin.y).abs())
+    let reach = std.num.max(away,angle.abs()+90.0)
+    let count = 0.0
+    if c.get("name").is_some() {
+        let name = lint_str(c,"name")
+        let key = rule_name(name,mut log).key
+        let .Some(pattern) = index.patterns.get_view(key) else {
+            return "Hatch pattern ${std.json.encode(name)} is not defined. tsdraft has no patterns of its own: pass the firm's pattern file through parsePatterns into the drawing's patterns"
+        }
+        if !sound || !pattern.valid { return "" }
+        let cost = 1 + pattern.items/8
+        if cost > index.budget { log.complete = false; return "" }
+        index.budget -= cost
+        let scale = lint_written(lint_num(c,"scale",1.0))
+        reach = std.num.max(pattern.max_angle+angle.abs(),std.num.max(pattern.base*scale+away,pattern.reach*scale))
+        let span = lint_loop_span(n)
+        for f in pattern.families { count += lint_family_count(span,f.x+angle,f.y*scale,mut log) }
+    } else {
+        if !sound { return "" }
+        let spacing = lint_written(lint_num(c,"spacing",0.0))
+        reach = std.num.max(reach,spacing)
+        let span = lint_loop_span(n)
+        count = lint_family_count(span,angle,spacing,mut log)
+        if lint_bool(c,"crossed",false) { count += lint_family_count(span,angle+90.0,spacing,mut log) }
+    }
+    if reach >= 1e100 { return RULE_PATTERN_REACH }
+    if reach > 9.9999999999999e99 { log.complete = false; return "" }
+    lint_density(count)
+}

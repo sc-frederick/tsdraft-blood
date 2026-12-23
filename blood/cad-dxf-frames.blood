@@ -1,0 +1,132 @@
+namespace tsdraft
+
+priv fn cad_pdf_frame(root: std.json.DocNode) -> str {
+    if cad_str(root, "underlayFrame") == "screen" { return "2" }
+    if cad_bool(root, "underlayFrame", true) { "1" } else { "0" }
+}
+
+priv fn cad_frame_entries(mut w: CadFile, p: CadPlan, root: std.json.DocNode) {
+    if p.pdf.count > 0 { cad_write_entry(mut w, "ACAD_PDFDEFINITIONS", cad_hash("dictionary:", "acad_pdfdefinitions")) }
+    if p.wipeouts > 0 {
+        let handle = cad_hash("wipeout-variables:", "")
+        cad_write_claim(mut w, handle)
+        cad_write_entry(mut w, "ACAD_WIPEOUT_VARS", handle)
+    }
+    if p.wipeouts > 0 || (p.pdf.count > 0 && cad_pdf_frame(root) != "1") {
+        let dict = cad_hash("dictionary:", "acdbvariabledictionary")
+        cad_write_claim(mut w, dict)
+        cad_write_entry(mut w, "AcDbVariableDictionary", dict)
+    }
+}
+
+priv fn cad_frame_objects(mut w: CadFile, p: CadPlan, root: std.json.DocNode) {
+    let pdf = p.pdf.count > 0 && cad_pdf_frame(root) != "1"
+    let frame = if cad_bool(root, "wipeoutFrame", true) { "1" } else { "0" }
+    if p.wipeouts > 0 {
+        cad_write_group(mut w, 0, "WIPEOUTVARIABLES")
+        cad_write_owned(mut w, cad_hash("wipeout-variables:", ""), "1")
+        cad_write_group(mut w, 100, "AcDbWipeoutVariables")
+        cad_write_group(mut w, 70, frame)
+    } else if !pdf { return }
+    let dict = cad_hash("dictionary:", "acdbvariabledictionary")
+    cad_write_dictionary(mut w, dict)
+    for pass in 0..2 {
+        for key in ["PDFFRAME", "WIPEOUTFRAME"] {
+            if key == "PDFFRAME" && !pdf || key == "WIPEOUTFRAME" && p.wipeouts == 0 { continue }
+            let handle = cad_hash("dictionary-variable:", key)
+            if pass == 0 { cad_write_claim(mut w, handle); cad_write_entry(mut w, key, handle); continue }
+            cad_write_group(mut w, 0, "DICTIONARYVAR")
+            cad_write_owned(mut w, handle, dict)
+            cad_write_group(mut w, 100, "DictionaryVariables")
+            cad_write_field(mut w, 280, 0.0)
+            cad_write_group(mut w, 1, if key == "PDFFRAME" { cad_pdf_frame(root) } else { frame.clone() })
+        }
+    }
+}
+
+priv fn cad_wipeout(mut w: CadFile, e: std.json.DocNode, mut box: GeoBox) fails { DrawingError } {
+    let points = cad_field(e, "points")
+    let it = points.elems()
+    let bounds = cad_empty()
+    if points.len() < 3 { fail drawing_error("Invalid wipeout polygon") }
+    while it.next(points) is .Some(pt) {
+        let xy = cad_pair(pt)
+        cad_include(mut box, xy)
+        cad_include(mut bounds, cad_rounded(xy))
+    }
+    let side = std.f64.max(bounds.high.x-bounds.low.x, bounds.high.y-bounds.low.y)
+    cad_positive(side, "wipeout size")?
+    cad_write_point(mut w, bounds.low)
+    cad_write_number(mut w, side)
+    cad_write_word(mut w, points.len()+1)
+    let vertices = points.elems()
+    for _ in 0..=points.len() {
+        let pt = cad_rounded(cad_pair(vertices.next(points) ?? (points.at(0) ?? e)))
+        cad_write_literal(mut w, cad_digits((pt.x-bounds.low.x)/side-0.5))
+        cad_write_literal(mut w, cad_digits(0.5-(pt.y-bounds.low.y)/side))
+    }
+}
+
+priv fn cad_pdf(mut w: CadFile, p: CadPlan, e: std.json.DocNode, id: str, mut box: GeoBox) fails { DrawingError } {
+    let path = cad_str(e, "path").replace("\\", "/")
+    let page = cad_str(e, "page", "1")
+    let .Some(i) = p.pdf.by_path.get_cloned("$path|$page") else { fail drawing_error("Unknown PDF definition") }
+    let def = p.pdf.definitions[i]
+    let own = if id.is_empty() { cad_hex(w.seed-1) } else { cad_hash("", id) }
+    w.users[def.users].push(move own)
+    let at = cad_rounded(cad_point(e, "at"))
+    let scale = cad_round(cad_num(e, "scale", 1.0))
+    cad_positive(scale, "PDF scale")?
+    let angle = cad_num(e, "rotation")
+    let turn = cad_round(author_turn(angle))
+    if turn == 360.0 { turn = 0.0 }
+    let dir = cad_direction(angle)
+    let u = GeoPoint { x: scale*dir.x, y: scale*dir.y }
+    let v = GeoPoint { x: -u.y, y: u.x }
+    for x in [0.0f64, def.pixels.x] {
+        for y in [0.0f64, def.pixels.y] { cad_include(mut box, cad_shift(cad_shift(at, u, x), v, y)) }
+    }
+    let clipped = e.get("clip").is_some()
+    let inverted = cad_bool(e, "invertClip")
+    let contrast = cad_num(e, "contrast", 100.0)
+    let fade = cad_num(e, "fade")
+    if (!clipped && inverted) || contrast < 20.0 || contrast > 100.0 || fade < 0.0 || fade > 80.0 {
+        fail drawing_error("Invalid PDF display options")
+    }
+    cad_write_name(mut w, def.handle)
+    cad_write_point(mut w, at)
+    cad_write_byte(mut w, cad_flag(scale != 1.0, 1) | cad_flag(turn != 0.0, 2))
+    if scale != 1.0 { cad_write_number(mut w, scale) }
+    if turn != 0.0 { cad_write_number(mut w, turn) }
+    cad_write_byte(mut w, cad_flag(clipped, 1) | cad_flag(cad_bool(e, "on", true), 2) | cad_flag(cad_bool(e, "monochrome"), 4) | cad_flag(inverted, 16))
+    cad_write_byte(mut w, contrast.to_u8())
+    cad_write_byte(mut w, fade.to_u8())
+    cad_write_word(mut w, cad_count(e, "clip"))
+    if !clipped { return }
+    let list = cad_field(e, "clip")
+    if list.len() < 2 { fail drawing_error("Invalid PDF clip") }
+    let it = list.elems()
+    let corners: Vec<GeoPoint> = []
+    let det = u.x*v.y-u.y*v.x
+    while it.next(list) is .Some(pt) {
+        let xy = cad_pair(pt)
+        let dx = cad_round(xy.x)-at.x
+        let dy = cad_round(xy.y)-at.y
+        let x = (dx*v.y-dy*v.x)/det
+        let y = (u.x*dy-u.y*dx)/det
+        if list.len() == 2 { corners.push(GeoPoint { x, y }) }
+        else {
+            cad_include(mut box, xy)
+            cad_write_literal(mut w, cad_digits(x))
+            cad_write_literal(mut w, cad_digits(y))
+        }
+    }
+    if corners.len() == 2 {
+        let a = corners[0]
+        let b = corners[1]
+        for x in [a.x, b.x] {
+            for y in [a.y, b.y] { cad_include(mut box, cad_shift(cad_shift(at, u, x), v, y)) }
+        }
+        for value in [a.x.min(b.x), a.y.max(b.y), a.x.max(b.x), a.y.min(b.y)] { cad_write_literal(mut w, cad_digits(value)) }
+    }
+}

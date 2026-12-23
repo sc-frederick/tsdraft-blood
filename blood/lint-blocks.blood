@@ -72,12 +72,19 @@ priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex
                 let h = lint_num(def, "height", 0.0)
                 let style = rule_name(lint_str(def, "style"), mut log)
                 let factors = index.style_factors.get_cloned(style.key) ?? LintPoint { x: 1.0, y: 0.0 }
-                if lint_str(def, "kind") == "paragraph" || lint_num(def, "rotation", 0.0).abs() > 1e8 ||
+                let wrap: Option<f64> = .None
+                if lint_str(def, "kind") == "paragraph" {
+                    let shx = def.get("style").is_none() || style.key == "standard" || index.names.contains("shx/${style.key}")
+                    index.ids.insert("para/$id/$tag", if shx { 1 } else { 0 })
+                    factors = LintPoint { x: 1.0, y: 0.0 }
+                    if def.get("width").is_some() { wrap = .Some(lint_written(lint_num(def, "width", 0.0))) }
+                }
+                if lint_num(def, "rotation", 0.0).abs() > 1e8 ||
                     lint_hypot(lint_point(def, "at")) > 1e30 || h > 1e30 || factors.x.abs() > 1e10 || factors.y.abs() > 85.0 {
                     index.names.insert("unsafe/${k.key}", "")
                 }
                 if lint_size(h).is_empty() {
-                    definitions.push(LintAttribute { tag: tag.clone(), height: lint_written(h), factors, rotation: lint_written(lint_num(def, "rotation", 0.0)) })
+                    definitions.push(LintAttribute { tag: tag.clone(), wrap, height: lint_written(h), factors, rotation: lint_written(lint_num(def, "rotation", 0.0)) })
                 }
             }
         }
@@ -108,18 +115,33 @@ priv fn lint_attributes(n: std.json.DocNode, name: str, mut index: LintIndex, mu
             tags.push(tag.clone())
             lint_claim("attdef:${std.text.ascii_lower_str(name)}/$tag", "the attribute $shown of the block $block", at, mut index, mut log)
         }
-        if lint_str(def, "kind") == "paragraph" { log.complete = false; return }
-        if def.get("kind").is_some() && lint_str(def, "kind") != "text" { lint_error(mut log, at, "attribute", RULE_ATTRIBUTE_KIND) }
+        let paragraph = lint_str(def, "kind") == "paragraph"
+        if !paragraph && def.get("kind").is_some() && lint_str(def, "kind") != "text" { lint_error(mut log, at, "attribute", RULE_ATTRIBUTE_KIND) }
         for field in ["width", "lineSpacing", "lineSpacingStyle"] {
-            if def.get(field).is_some() {
+            if !paragraph && def.get(field).is_some() {
                 lint_error(mut log, at, "attribute", "$field belongs to an attribute definition of paragraph text, which has kind \"paragraph\"")
             }
         }
-        for f in ["value", "prompt"] { lint_attribute_value(lint_str(def, f), "its $f", at, mut log) }
+        if !paragraph { lint_attribute_value(lint_str(def,"value"), "its value", at, mut log) }
+        lint_attribute_value(lint_str(def,"prompt"), "its prompt", at, mut log)
         let missing = lint_layer_ref(lint_str(def, "layer"), index, mut log)
         lint_error(mut log, at, "undefined-layer", missing)
         let _ = lint_geometry(def, "text", at, mut log)
-        lint_justify(def, at, false, index, mut log)
+        if paragraph {
+            let style = rule_name(lint_str(def, "style"), mut log)
+            let shx = def.get("style").is_none() || style.key == "standard" || index.names.contains("shx/${style.key}")
+            lint_attribute_paragraph(lint_str(def, "value"), "its value", shx, at, mut log)
+            if def.get("width").is_some() {
+                let problem = lint_size(lint_num(def, "width", 0.0))
+                if !problem.is_empty() { lint_error(mut log, at, "geometry", "width: $problem") }
+            }
+            if def.get("align").is_some() { lint_error(mut log, at, "text-align", rule_choice("pAlign", lint_str(def,"align"))) }
+            if def.get("valign").is_some() { lint_error(mut log, at, "text-align", rule_choice("pValign", lint_str(def,"valign"))) }
+            lint_error(mut log, at, "paragraph", lint_option(def,"lineSpacingStyle"))
+            let spacing = lint_num(def, "lineSpacing", 1.0)
+            if spacing < 0.25 || spacing > 4.0 { lint_error(mut log, at, "paragraph", RULE_SPACING) }
+        }
+        lint_justify(def, at, paragraph, index, mut log)
     }
 }
 
@@ -178,7 +200,14 @@ priv fn lint_insert(n: std.json.DocNode, at: LintAt, parent: Option<u64>, named:
             }
             let cursor = m.cursor
             if cursor.next(values) is .Some(f) {
-                lint_attribute_value(f.value.as_str() ?? "", "attribute $shown", at, mut log)
+                let value = f.value.as_str() ?? ""
+                if placed is .Some(id) {
+                    if index.ids.get_cloned("para/$id/${m.key}") is .Some(shx) {
+                        lint_attribute_paragraph(value, "attribute $shown", shx == 1, at, mut log)
+                        continue
+                    }
+                }
+                lint_attribute_value(value, "attribute $shown", at, mut log)
             }
         }
     }
@@ -268,6 +297,8 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
                 let name = index.blocks[id].clone()
                 lint_attributes(b, name, mut index, mut log)
                 lint_entities(b, "block", name, .Some(id), mut index, mut log)
+                let bound = lint_fit_bound(b, id, index, mut log)
+                index.fit_bounds.push(bound)
                 index.boxes.push(index.bounds)
                 index.bounds = .None
                 index.uncertain = false
@@ -289,6 +320,7 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
 
 priv struct LintAttribute {
     priv tag: str,
+    priv wrap: Option<f64>,
     priv height: f64,
     priv rotation: f64,
     priv factors: LintPoint,
@@ -304,13 +336,16 @@ priv fn lint_insert_scale(n: std.json.DocNode) -> LintPoint {
 priv fn lint_placed(def: LintAttribute, scale: LintPoint, mut log: LintLog) -> str {
     let x = lint_written(scale.x)
     let y = lint_written(scale.y)
-    let (sin, cos) = (def.rotation * std.f64.PI / 180.0).sin_cos()
-    let slant = (def.factors.y * std.f64.PI / 180.0).tan()
+    if def.rotation.abs() > 1e6 || def.factors.y.abs() > 85.0 { log.complete = false; return "" }
+    let radians = def.rotation * std.f64.PI / 180.0
+    let sin = js_sin(radians)
+    let cos = js_cos(radians)
+    let slant = js_tan(def.factors.y * std.f64.PI / 180.0)
     let along = LintPoint { x: x * cos, y: y * sin }
     let length = lint_hypot(along)
     let rise = (x * y).abs() / length
     let run = (along.x * x * (slant * cos - sin) + along.y * y * (slant * sin + cos)) / length
-    let angle = lint_written(std.f64.atan2(run, rise) * 180.0 / std.f64.PI)
+    let angle = lint_written(js_atan2(run, rise) * 180.0 / std.f64.PI)
     let width = lint_written(def.factors.x * length / rise)
     let h = def.height * rise
     if h < 0.000001 || width.abs() > 1e8 || std.num.max(x.abs(), y.abs()) > 1e5 * std.num.min(x.abs(), y.abs()) {
@@ -318,6 +353,14 @@ priv fn lint_placed(def: LintAttribute, scale: LintPoint, mut log: LintLog) -> s
         return ""
     }
     let about = "its scale makes the attribute ${std.json.encode(def.tag)}"
+    if def.wrap is .Some(w) {
+        let placed = w * rise
+        let issue = lint_size(placed)
+        if !issue.is_empty() {
+            if placed != 0.0 { log.complete = false; return "" }
+            return "$about wrap at a width of 0. $issue"
+        }
+    }
     if angle.abs() > 85.0 { return "$about slant by ${model_number(angle)} degrees. $RULE_OBLIQUE. Scale the insert more evenly" }
     if width < 0.01 || width > 100.0 {
         return "$about ${model_number(width)} times as wide as its font draws it. $RULE_FACTOR, and an attribute with one of 750000. Scale the insert more evenly"
@@ -330,7 +373,11 @@ priv fn lint_insert_bounds(n: std.json.DocNode, id: u64, mut index: LintIndex) {
     let base = index.bases[id]
     let scale = lint_insert_scale(n)
     let point = lint_point(n, "at")
-    let (sin, cos) = (lint_num(n, "rotation", 0.0) * std.f64.PI / 180.0).sin_cos()
+    let rotation = lint_num(n, "rotation", 0.0)
+    if rotation.abs() > 1e6 { index.uncertain = true; return }
+    let radians = rotation * std.f64.PI / 180.0
+    let sin = js_sin(radians)
+    let cos = js_cos(radians)
     let a = scale.x * cos
     let c = -scale.y * sin
     let d = scale.x * sin

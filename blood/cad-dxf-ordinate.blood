@@ -1,0 +1,130 @@
+namespace tsdraft
+
+// DXF decimal coordinates are read digit by digit and scaled by powers
+// of ten from the least significant bit up. That can differ by one ulp
+// from a direct conversion when a placed point is on a fit boundary.
+priv fn cad_held(value: f64) -> f64 fails { DrawingError } {
+    let s = coordinate(value)?
+    let num: f64 = 0.0
+    let fraction: u64 = 0
+    let dot = false
+    let exponent: u64 = 0
+    let exp = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' || c == '+' { continue }
+        if c == '.' { dot = true; continue }
+        if c == 'e' { exp = true; continue }
+        if exp { exponent = exponent*10+(c-48).to_u64(); continue }
+        num = num*10.0+(c-48).to_f64()
+        if dot { fraction += 1 }
+    }
+    let bits = if fraction > exponent { fraction-exponent } else { exponent-fraction }
+    let step: f64 = 10.0
+    while bits > 0 {
+        if bits & 1 != 0 { num = if fraction > exponent { num/step } else { num*step } }
+        step *= step
+        bits >>= 1
+    }
+    if value < 0.0 { -num } else { num }
+}
+
+priv fn cad_held_point(e: std.json.DocNode, key: str) -> GeoPoint fails { DrawingError } {
+    let pt = cad_point(e, key)
+    GeoPoint { x: cad_held(pt.x)?, y: cad_held(pt.y)? }
+}
+
+priv fn cad_ordinate(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p: CadPlan, who: str) -> CadPicture fails { DrawingError } {
+    let definition = cad_rounded(cad_point(e, "origin"))
+    let feature = cad_held_point(e, "feature")?
+    let xy = cad_rounded(cad_point(e, "feature"))
+    let along_x = cad_str(e, "axis") == "x"
+    let value = if along_x { (xy.x-definition.x).abs() } else { (xy.y-definition.y).abs() }
+    let measured = value*cad_round(cad_num(s, "measurementScale", 1.0))
+    let scale = cad_round(cad_num(e, "scale", cad_num(s, "scale", 1.0)))
+    let gap = cad_round(cad_num(s, "textGap"))*scale
+    let size = cad_round(cad_num(s, "arrowSize"))*scale
+    let height = cad_round(cad_num(s, "textHeight"))*scale
+    let offset = cad_round(cad_num(s, "extensionOffset"))*scale
+    let centered = cad_str(e, "textPlacement", cad_str(s, "textPlacement")) == "centered"
+    let placed = e.get("textAt").is_some()
+    let free = placed && cad_str(e, "textMove", cad_str(s, "textMove")) == "free"
+    let follows = placed && !free
+    let target = cad_held_point(e, if follows { "textAt" } else { "leaderEnd" })?
+    let run = if along_x { target.y-feature.y } else { target.x-feature.x }
+    let angle: f64 = if along_x { 90.0 } else { 0.0 }
+    let dir = cad_direction(angle)
+    let up = GeoPoint { x: -dir.y, y: dir.x }
+    let along = if run > 0.0 { dir } else { GeoPoint { x: -dir.x, y: -dir.y } }
+    let prefix = cad_str(s, "prefix")
+    let suffix = cad_str(s, "suffix")
+    let mark = "$prefix${cad_measure(measured, s)?}$suffix"
+    let text = cad_dim_file_text(e)
+    if (try text.find("<>")) is .Ok(i) { text = "${text[0..i]}$mark${text[i+2..text.len()]}" }
+    let lower = ""
+    let below = false
+    if (try text.find("\\X")) is .Ok(i) {
+        below = true
+        if i+2 < text.len() { lower = "\\A1;${text[i+2..text.len()]}" }
+        text = text[0..i].clone()
+    }
+    let label = "\\A1;$text"
+    let font = cad_style(p, cad_str(s, "textStyle", "Standard"))?
+    let note = CadNote { height, flags: 1, align: 1, down: 1 }
+    let layout = cad_layout(p.styles[font], label, note)?
+    let half = (layout.frame.high.y-layout.frame.low.y)/2.0
+    let width = layout.widest
+    let other: Option<CadLayout> = .None
+    if below {
+        let second = cad_layout(p.styles[font], lower, note)?
+        width = std.f64.max(width, second.widest)
+        other = .Some(move second)
+    }
+    let reach = gap+width/2.0
+    let rise: f64 = if centered || below { 0.0 } else { gap+half }
+    let point = if placed { cad_shift(cad_held_point(e, "textAt")?, up, -rise) } else { cad_shift(target, along, reach) }
+    let leader_end = if follows { cad_shift(point, along, -reach) } else { target }
+    let length = if follows { run.abs()-reach } else { run.abs() }
+    let jogged = if along_x { (leader_end.x-feature.x).abs() > 1e-10*feature.x.abs() }
+        else { (leader_end.y-feature.y).abs() > 1e-10*feature.y.abs() }
+    let past = cad_shift(leader_end, along, if free || centered { 0.0 } else { gap+width })
+    let start = cad_shift(feature, along, offset)
+    let lines: Vec<(GeoPoint, GeoPoint, str)> = []
+    if jogged {
+        let aligned = if along_x { GeoPoint { x: feature.x, y: leader_end.y } } else { GeoPoint { x: leader_end.x, y: feature.y } }
+        let bend = if length-4.0*size >= 2.0*size { cad_shift(aligned, along, -4.0*size) } else { cad_shift(feature, along, 2.0*size) }
+        let next = cad_shift(leader_end, along, -2.0*size)
+        lines.push((start, bend, "extension-1"))
+        lines.push((bend, next, "extension-2"))
+        lines.push((next, past, "dimension-line"))
+    } else { lines.push((start, past, "extension-1")) }
+    let name = "*D${p.pictures.len()+1}"
+    let layer = cad_str(e, "layer")
+    let record = cad_hash("dimension-picture:", "$who/record")
+    let begin = cad_hash("dimension-picture:", "$who/begin")
+    let end = cad_hash("dimension-picture:", "$who/end")
+    cad_write_claim(mut w, record)
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_open_block(mut w, begin, record, name, false, 1)
+    let bounds = cad_empty()
+    for (from, to, part) in lines {
+        cad_dim_part(mut w, 40, who, part, record, layer)
+        cad_write_number(mut w, cad_dim_weight(s, "extensionLineweight"))
+        if w.collect { w.geometry.extensions.push((from, to)) }
+        cad_dim_point(mut w, mut bounds, from)
+        cad_dim_point(mut w, mut bounds, to)
+    }
+    let middle = if below { cad_shift(point, up, gap+half) } else if placed { cad_held_point(e, "textAt")? } else { cad_shift(point, up, rise) }
+    cad_dim_part(mut w, 44, who, "text", record, layer)
+    cad_dim_label(mut w, mut bounds, s, move layout, middle, dir, angle, height, label, p.styles[font].name)?
+    if other is .Some(second) {
+        let at = cad_shift(point, up, -(gap+(second.frame.high.y-second.frame.low.y)/2.0))
+        cad_dim_part(mut w, 44, who, "text-below", record, layer)
+        cad_dim_label(mut w, mut bounds, s, move second, at, dir, angle, height, lower, p.styles[font].name)?
+    }
+    cad_write_close_block(mut w, end, record, false)
+    CadPicture { geometry: std.mem.replace(mut w.geometry, CadDimGeometry {}), name, record, style: cad_str(s, "name"),
+        definition, text: if below { point } else { middle }, angle, measured, bounds, horizontal: false, jog: 45.0,
+        ordinate_end: if follows { leader_end } else { cad_point(e, "leaderEnd") } }
+}

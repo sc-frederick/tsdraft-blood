@@ -49,14 +49,16 @@ priv fn lint_named(n: std.json.DocNode, field: str, kind: str, label: str, mut i
         lint_error(mut log, at, rule, if field == "linetype" { RULE_R12_LINETYPES } else { RULE_R12_TEXT })
         return
     } else if field == "linetype" {
-        lint_error(mut log, at, rule, rule_linetype(n, name, k))
-        if n.get("marks") is .Some(marks) {
-            if marks.len() > 0 { log.complete = false; return }
-        }
+        let problem = rule_linetype(n, name, k)
+        if problem.is_empty() { problem = lint_marks(n, name, mut index, mut log) }
+        lint_error(mut log, at, rule, problem)
     } else {
         lint_error(mut log, at, rule, rule_text_style(n, name, k))
         if !index.style_factors.contains(k.key) {
             let font = lint_str(n, "font")
+            for i in 0..RULE_FONTS.len() {
+                if font == RULE_FONTS[i] { index.ids.insert("font/${k.key}",i); break }
+            }
             if font.ends_with(".shx") && lint_has(RULE_FONTS, font) { index.names.insert("shx/${k.key}", "") }
             index.style_factors.insert(k.key.clone(), LintPoint { x: lint_written(lint_num(n, "widthFactor", 1.0)), y: lint_written(lint_num(n, "obliqueAngle", 0.0)) })
         }
@@ -109,24 +111,85 @@ priv fn lint_tables(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
                     "textStyles" => lint_named(n, "textStyle", "text style", "Text style", mut index, mut log),
                     "layers" => lint_named(n, "layer", "layer", "Layer", mut index, mut log),
                     "patterns" => {
-                        if !index.r12 { log.complete = false; return }
-                        lint_error(mut log, at, "hatch-pattern", "patterns: $RULE_R12_HATCHES")
-                        break
+                        if index.r12 {
+                            lint_error(mut log, at, "hatch-pattern", "patterns: $RULE_R12_HATCHES")
+                            break
+                        }
+                        lint_pattern(n,mut index,mut log)
                     },
                     "blocks" | "xrefs" => lint_block(n, i, table == "xrefs", mut index, mut log),
                     "dimensionStyles" | "leaderStyles" => lint_note_style(n, table == "leaderStyles", mut index, mut log),
-                    _ => {
-                        if !index.r12 { log.complete = false; return }
-                        let name = lint_str(n, "name")
-                        let shown = std.json.encode(name)
-                        lint_error(mut log, LintAt { field: "tableStyle", name, prefix: "Table style $shown: " }, "table-style", RULE_R12_TABLES)
-                    },
+                    _ => lint_grid_style(n, mut index, mut log),
                 }
                 i += 1
+            }
+        }
+        if table == "textStyles" {
+            for mark in index.marks {
+                if !log.complete { return }
+                let key = rule_name(mark.style, mut log).key
+                if key == "standard" || index.names.contains("textStyle/$key") { continue }
+                let location = LintAt { field: "linetype", name: mark.line.clone(), prefix: "Linetype ${std.json.encode(mark.line)}: " }
+                lint_error(mut log, location, "undefined-text-style", "Text style ${std.json.encode(mark.style)} is not defined. The leading CAD app puts a text that names a style it does not have in Standard, and reports nothing")
             }
         }
         if table == "layers" && !index.names.contains("layer/0") {
             lint_error(mut log, at, "undefined-layer", "Layer \"0\" is missing")
         }
     }
+}
+
+priv struct LintMark {
+    priv line: str,
+    priv style: str,
+}
+
+priv fn lint_units16(value: str) -> u64 {
+    let count: u64 = 0
+    for c in value.chars() { count += if c > 65535 { 2 } else { 1 } }
+    count
+}
+
+priv fn lint_marks(n: std.json.DocNode, name: str, mut index: LintIndex, mut log: LintLog) -> str {
+    let .Some(marks) = n.get("marks") else { return "" }
+    let .Some(pattern) = n.get("pattern") else { log.complete = false; return "" }
+    let end = pattern.len().to_f64() - 1.0
+    let prev = -1.0
+    let room: u64 = 0
+    let i: u64 = 0
+    let styles: Vec<str> = []
+    let it = marks.elems()
+    while it.next(marks) is .Some(m) {
+        let after = lint_num(m, "after", -1.0)
+        if !lint_int(after, 0.0, end) {
+            return "its mark $i: after must be the index of a length of the pattern, from 0 to ${model_number(end)}"
+        }
+        if after <= prev { return RULE_MARKS_ORDER }
+        prev = after
+        if m.get("glyph").is_some() { log.complete = false; return "" }
+        if lint_num(m, "rotation", 0.0).abs() >= 1e100 { return "its mark $i: rotation: $RULE_LARGE" }
+        if m.get("orient").is_some() && !lint_has(["relative","absolute","upright"],lint_str(m, "orient")) {
+            return "its mark $i: orient must be one of \"relative\", \"absolute\", \"upright\""
+        }
+        if m.get("offset") is .Some(p) { if lint_far(p) { return "its mark $i: offset: $RULE_LARGE" } }
+        let h = lint_num(m, "height", 0.0)
+        if lint_written(h) <= 0.0 { return "its mark $i: height must be a number greater than 0 as written" }
+        if h >= 1e100 { return "its mark $i: height: $RULE_LARGE" }
+        let text = lint_str(m, "text")
+        if text.is_empty() { return "its mark $i: text must be a string with a character" }
+        let units = lint_units16(text)
+        if units >= 256 { return RULE_MARK_TEXT_ROOM }
+        let issue = rule_text(text)
+        if !issue.is_empty() { return "its mark $i: $issue" }
+        room += units + 1
+        if m.get("style").is_some() {
+            let style = lint_str(m, "style")
+            if lint_units16(style) > 255 { return "its mark $i: a text style's name has at most 255 characters" }
+            styles.push(move style)
+        }
+        i += 1
+    }
+    if room > 256 { return RULE_MARK_TEXT_ROOM }
+    for style in styles { index.marks.push(LintMark { line: name.clone(), style: style.clone() }) }
+    ""
 }

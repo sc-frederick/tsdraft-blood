@@ -8,6 +8,7 @@ const drawing = { format: 0, units: "in", dxf: "R2018", layers: [zero], entities
 const line = { kind: "line", layer: "0", from: point, to: [4, 3] };
 const circle = { kind: "circle", layer: "0", center: point, radius: 1 };
 const insert = { kind: "insert", layer: "0", block: "BORE", at: point };
+
 const style = {
   name: "SHOP",
   textHeight: 0.125,
@@ -17,6 +18,7 @@ const style = {
   textGap: 0.04,
   precision: 3,
 };
+
 const dimension = {
   kind: "linear-dimension",
   style: "SHOP",
@@ -25,6 +27,7 @@ const dimension = {
   to: [8, 0.25],
   line: [0, -0.5],
 };
+
 const leader = {
   kind: "leader",
   style: "NOTE",
@@ -33,6 +36,7 @@ const leader = {
   text: ["4X DIA 0.250 THRU"],
   shafts: [[[0.575, 3.6]]],
 };
+
 const view = {
   id: "front",
   layer: "WINDOW",
@@ -42,6 +46,7 @@ const view = {
   center: [4, 2],
   ratio: 1,
 };
+
 const sheet = {
   name: "M-01",
   paper: "ANSI A",
@@ -58,6 +63,7 @@ const sheet = {
     },
   ],
 };
+
 const plate = {
   ...drawing,
   layers: [
@@ -150,6 +156,7 @@ export function* lintCases() {
       },
     ],
   };
+
   for (const dxf of ["R2018", "R12"]) {
     yield {
       ...drawing,
@@ -180,6 +187,7 @@ export function* lintCases() {
       ],
     };
   }
+
   yield {
     ...drawing,
     layouts: [
@@ -194,6 +202,16 @@ export function* lintCases() {
       { ...dimension, to: dimension.from },
       { ...dimension, to: [0.01, 0] },
       { ...leader, shafts: [] },
+      { ...leader, farShafts: [[[7, 1]]], frame: true },
+      {
+        ...leader,
+        farShafts: [
+          [
+            [1, 1],
+            [1, 1],
+          ],
+        ],
+      },
     ],
     layouts: [],
   };
@@ -204,6 +222,7 @@ export function* lintCases() {
       { ...style, precision: -1 },
     ],
   };
+
   const image = {
     kind: "image",
     path: "ref/a.png",
@@ -213,6 +232,7 @@ export function* lintCases() {
     height: 1,
     layer: "0",
   };
+
   const paragraph = {
     kind: "paragraph",
     at: point,
@@ -222,6 +242,7 @@ export function* lintCases() {
     layer: "0",
     value: "A\\PB\\N",
   };
+
   const tri = [point, [1, 0], [0, 1]];
   const spline = { kind: "spline", layer: "0" };
   yield {
@@ -230,6 +251,21 @@ export function* lintCases() {
       { kind: "hatch", layer: "0", loops: [{ points: tri }, { points: [point, point] }] },
       { kind: "wipeout", layer: "0", points: [point, [1, 1], [1, 0], [0, 1]] },
       { ...spline, fitPoints: tri, closed: true },
+      {
+        ...spline,
+        controlPoints: [
+          [0, 0],
+          [1, 2],
+          [2, 0],
+          [3, 2],
+          [0, 0],
+          [1, 2],
+          [2, 0],
+        ],
+        degree: 3,
+        closed: true,
+        knots: [-3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
+      },
       { ...spline, fitPoints: [point, point], startTangent: point },
       { ...spline, controlPoints: tri, degree: 2, knots: [0, 0, 0, 1, 1, 1], closed: true },
       { ...spline, controlPoints: tri, degree: 2, knots: [0, 0, 1, 0, 0, 0], weights: [0, 1, 2] },
@@ -245,6 +281,17 @@ export function* lintCases() {
         fade: 81,
       },
       paragraph,
+      { ...paragraph, value: "🚀" },
+      { ...image, clip: tri, invertClip: true },
+      { ...image, clip: [point, [1, 1]], rotation: 45 },
+      {
+        kind: "underlay",
+        path: "ref.pdf",
+        pageSize: [8.5, 11],
+        layer: "0",
+        at: point,
+        clip: [point, point, point],
+      },
       { ...paragraph, value: "a\nb", mask: true, columns: { height: 1, count: 2 } },
     ],
   };
@@ -264,6 +311,25 @@ export function* lintCases() {
         leaderEnd: [2, 1],
       },
       { ...dimension, angle: 30, layer: "0", textBelow: "SLOT" },
+      { ...note, kind: "angular-dimension", vertex: point, from: [4, 0], to: [0, 4], at: [5, 5] },
+      {
+        ...note,
+        kind: "arc-length-dimension",
+        center: point,
+        radius: 10,
+        startAngle: 30,
+        endAngle: 120,
+        at: [0, 13],
+      },
+      {
+        ...note,
+        kind: "ordinate-dimension",
+        axis: "y",
+        origin: point,
+        feature: [6, -5],
+        leaderEnd: [9, 8],
+        textAt: [10, 2],
+      },
     ],
   };
   yield {
@@ -282,6 +348,91 @@ export function* lintCases() {
     ],
   };
   yield { ...drawing, blocks: [{ name: "BORE", entities: [insert] }], entities: [insert] };
+
+  const schedule = {
+    kind: "table",
+    layer: "0",
+    style: "schedule",
+    at: point,
+    title: "DOORS",
+    columns: [2.75, 1.25],
+    header: ["DESCRIPTION", "COUNT"],
+    rows: [
+      [{ text: "EXTERIOR" }, { text: "3", align: "right" }],
+      [{ text: "END", columnSpan: 2 }, null],
+    ],
+  };
+
+  const hatch = { kind: "hatch", layer: "0", loops: [{ points: tri }] };
+  const tag = {
+    layer: "0",
+    tag: "NOTE",
+    at: point,
+    kind: "paragraph",
+    rotation: 15,
+    value: "DRAIN",
+    height: 0.2,
+    width: 2,
+  };
+  yield {
+    ...drawing,
+    blocks: [{ name: "BORE", attributes: [tag], entities: [circle] }],
+    entities: [
+      { ...insert, scale: [-2, 3], rotation: 30, attributes: { NOTE: "GROUND\\PLEVEL" } },
+      { ...insert, attributes: { NOTE: "FLOOR\\N" } },
+    ],
+  };
+  yield {
+    ...drawing,
+    tableStyles: [{ name: "Schedule", textHeight: 0.125 }],
+    blocks: [
+      { name: "BORE", entities: [circle] },
+      { name: "Assembly", entities: [{ ...insert, rotation: 26 }] },
+    ],
+    entities: [
+      { ...schedule, rows: [[{ block: "Assembly" }, { block: "Bore", blockScale: 0.5 }]] },
+      { ...schedule, rows: [[{ block: "unknown" }, "0"]] },
+    ],
+  };
+  yield {
+    ...drawing,
+    linetypes: [
+      {
+        name: "WATER",
+        description: "W",
+        pattern: [1, -1],
+        marks: [{ text: "W", style: "LABEL", after: 1, height: 0.1 }],
+      },
+    ],
+    tableStyles: [{ name: "Schedule", textHeight: 0.125, header: { lineweight: 0.35 } }],
+    patterns: [{ name: "Lines", lines: [{ angle: 30, base: point, offset: [0, 1] }] }],
+    entities: [
+      schedule,
+      { ...schedule, rows: [[{ columnSpan: 2 }, "covered"]] },
+      { ...schedule, columns: [0.01, 1] },
+      { ...hatch, pattern: { name: "LINES", scale: 3 } },
+      { ...hatch, pattern: { spacing: 1e-6, crossed: true } },
+      { ...hatch, gradient: { name: "linear", color: [0, 0, 0], tint: 2 } },
+    ],
+  };
+  yield {
+    ...drawing,
+    textStyles: [{ name: "Notes", font: "Arial" }],
+    dimensionStyles: [
+      {
+        ...style,
+        textStyle: "Notes",
+        textPlacement: "centered",
+        arrowhead: "architectural-tick",
+        units: "architectural",
+      },
+    ],
+    entities: [
+      { ...dimension, layer: "0" },
+      { ...dimension, layer: "0", to: [0.1, 0] },
+      { ...dimension, layer: "0", to: [1e50, 0] },
+    ],
+  };
 }
 
 function read(readJSON, json) {
@@ -289,6 +440,7 @@ function read(readJSON, json) {
     return readJSON(json);
   } catch (error) {
     assert.ok(error instanceof DrawingError);
+
     return error.diagnostics;
   }
 }
@@ -299,6 +451,7 @@ export function checkLint(engine) {
     assert.deepStrictEqual(engine.lintJSON(json), lint(value));
     assert.deepStrictEqual(read(engine.fromJSON, json), read(fromJSON, json));
   }
+
   const fallback = lintAPI(() => undefined);
   const json = JSON.stringify(plate);
   assert.deepStrictEqual(fallback.fromJSON(json), plate);
@@ -306,12 +459,15 @@ export function checkLint(engine) {
   const unsupported = { ...drawing, entities: [{ kind: "unknown" }] };
   assert.deepStrictEqual(engine.lintJSON(JSON.stringify(unsupported)), lint(unsupported));
   const noCall = lintAPI(() => assert.fail("object passed through the byte adapter"));
+
   const proxy = new Proxy(drawing, {
     get(target, key) {
       assert.notEqual(key, "toJSON");
-      return Reflect.get(target, key);
+
+      return target[key];
     },
   });
+
   assert.deepStrictEqual(noCall.lintJSON(proxy), lint(proxy));
   assert.equal(noCall.fromJSON(drawing), drawing);
   assert.deepStrictEqual(
