@@ -2,7 +2,14 @@
 // registry, source imports, native library or optional PNG renderer needed.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +23,46 @@ const installed = join(project, "node_modules/tsdraft");
 const write = (file, text) => writeFileSync(join(project, file), text);
 const read = (file) => readFileSync(join(project, file), "utf8");
 const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: project, encoding: "utf8" });
+
+function checkCommand(manifest) {
+  const executable = join(project, "node_modules/.bin/tsdraft-blood");
+  const folder = join(installed, "blood");
+  assert.equal(manifest.bin.tsdraft, "cli/dist/cli.js");
+  assert.equal(existsSync(executable), native);
+  assert.equal(existsSync(join(folder, "tsdraft-blood")), native);
+  assert.equal(existsSync(join(folder, "resvg")), false);
+
+  if (!native) {
+    assert.equal(manifest.bin["tsdraft-blood"], undefined);
+
+    return;
+  }
+
+  assert.equal(manifest.bin["tsdraft-blood"], "blood/tsdraft-blood");
+  const bytes = readFileSync(executable);
+  assert.equal(bytes.subarray(0, 4).toString("ascii"), "\x7fELF");
+  assert.ok(bytes.equals(readFileSync(join(root, "blood/dist/tsdraft-blood"))));
+
+  for (const file of [
+    "page.html",
+    "mark.svg",
+    "fonts/JetBrainsMono-Regular.ttf",
+    "fonts/OFL.txt",
+  ]) {
+    const source = readFileSync(join(root, "cli/assets", file));
+    assert.ok(readFileSync(join(folder, file)).equals(source), file);
+  }
+
+  // Node supplies the reference and assertions. The linked executable
+  // runs with an empty search path from outside the build tree.
+  for (const name of ["command", "render-command", "mcp-transport", "dev-command"]) {
+    execFileSync(process.execPath, [join(root, "blood", "check-" + name + ".mjs"), executable], {
+      cwd: project,
+      env: { ...process.env, PATH: "" },
+      stdio: "inherit",
+    });
+  }
+}
 
 function checkCalls() {
   const calls = read("calls").split("\n");
@@ -40,6 +87,7 @@ try {
   const manifest = JSON.parse(read("node_modules/tsdraft/package.json"));
   const original = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   assert.equal(manifest.private, true);
+  checkCommand(manifest);
   assert.equal(manifest.exports["."].types, original.exports["."].types);
   assert.equal(manifest.exports["."].default, original.exports["."].default);
 

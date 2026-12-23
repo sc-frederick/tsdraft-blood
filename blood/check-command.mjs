@@ -2,14 +2,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { createDrawing, lint, toDXF, toSVG } from "../src/index.ts";
 import permit from "../examples/plan-set/set.ts";
 import { docs } from "../cli/src/docs.ts";
 import { checkDrawingRead } from "./check-drawing-read.mjs";
 
-const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 
 function run(args, input = "", expected = 0) {
   const { status, stderr, stdout } = spawnSync(binary, args, {

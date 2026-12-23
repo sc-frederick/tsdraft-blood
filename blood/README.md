@@ -358,8 +358,9 @@ and browser entry point and traces calls to the selected engine. Use
 `node blood/pack.mjs` or `node blood/pack.mjs --native` to pack only.
 
 - `tsdraft-0.9.1-blood.tgz` uses Wasm in Node.
-- `tsdraft-0.9.1-blood.native.tgz` includes Wasm and a Node-API addon for
-  the builder's Linux architecture. The [build](build-addon.mjs) supports
+- `tsdraft-0.9.1-blood.native.tgz` includes Wasm, a Node-API addon and
+  the standalone `tsdraft-blood` command for the builder's Linux architecture.
+  The [build](build-addon.mjs) supports
   x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
   to the directory containing `node_api.h` if the build cannot find it.
   We tested the Linux x64 archive on Node 22, 24 and 26. The addon can depend on
@@ -374,6 +375,21 @@ default. Use the [Wasm entry point](#plot-a-saved-drawing-from-npm) to load
 the compiled engine explicitly. Both archives include the required
 [third-party notices](THIRD-PARTY-NOTICES.txt). Retain them when redistributing
 binaries.
+
+The native archive installs two commands. Use `tsdraft` to execute TypeScript
+projects and `tsdraft-blood` on a compatible Linux host to work with saved
+drawings or CAD files without Node. For example, run these after installation.
+
+```sh
+./node_modules/.bin/tsdraft-blood docs d.line
+./node_modules/.bin/tsdraft-blood render plan.json --pdf --compress
+./node_modules/.bin/tsdraft-blood dev plan.dwg --port 0
+```
+
+The executable finds its preview page, font, docs and MCP skill relative to
+itself. The optional `resvg` rasterizer is separate. Keep the executable with
+its files if you move it. The Wasm fallback covers the JS interface and the
+`tsdraft` command. The standalone executable requires a matching CPU and libc.
 
 ## Try the engine
 

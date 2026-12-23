@@ -342,6 +342,44 @@ export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typ
   );
 }
 
+// The executable resolves its own directory, including through npm's .bin
+// link. Stage a closed set of assets from this build. Never include other
+// local binaries, renderer installations, test drawings or saved reports.
+function addCommand(stage, manifest) {
+  const target = join(stage, "blood");
+  const skill = join(target, "skills/draw");
+  const assets = join(stage, "cli/assets");
+  mkdirSync(join(target, "fonts"), { recursive: true });
+  mkdirSync(skill, { recursive: true });
+  copyFileSync(join(output, "tsdraft-blood"), join(target, "tsdraft-blood"));
+
+  for (const file of [
+    "page.html",
+    "mark.svg",
+    "fonts/JetBrainsMono-Regular.ttf",
+    "fonts/OFL.txt",
+  ]) {
+    copyFileSync(join(assets, file), join(target, file));
+  }
+
+  copyFileSync(join(assets, "skills/draw/SKILL.md"), join(skill, "SKILL.md"));
+
+  for (const page of globSync("*.md", { cwd: join(stage, "docs") })) {
+    copyFileSync(join(stage, "docs", page), join(skill, page));
+  }
+
+  copyFileSync(join(stage, "docs/command.md"), join(target, "command.md"));
+  copyFileSync(join(stage, "docs/guide.md"), join(target, "guide.md"));
+  copyFileSync(join(stage, "dist/builder.md"), join(target, "builder.md"));
+
+  // Refuse a binary for another host or a distribution without its docs.
+  execFileSync(join(target, "tsdraft-blood"), ["docs", "d.line"], {
+    cwd: stage,
+    env: { PATH: "" },
+  });
+  manifest.bin["tsdraft-blood"] = "blood/tsdraft-blood";
+}
+
 export async function pack({ native = false } = {}) {
   const stage = mkdtempSync(join(tmpdir(), "tsdraft-blood-pack-"));
 
@@ -363,6 +401,9 @@ export async function pack({ native = false } = {}) {
     delete manifest.devDependencies;
     delete manifest.packageManager;
     manifest.files.push("blood");
+
+    if (native) addCommand(stage, manifest);
+
     const entry = manifest.exports["."];
     manifest.exports["."] = {
       types: entry.types,
