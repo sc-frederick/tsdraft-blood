@@ -35,8 +35,18 @@ priv fn render_exports(mut outputs: DxJson, req: RenderRequest, doc: std.json.Do
     }
 }
 
-priv fn render_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let req = render_request(args)?
+priv fn render_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let req = render_request(args,true)?
+    if !req.reader_name.is_empty() {
+        let reader = reader_authorize(req.reader_name,[req.file.clone()]) catch {
+            DrawingError { message } => {
+                let (json,code) = reader_failure(std.sys.Clock.now(),std.sys.Fs.resolve(req.file)?,req,message)?
+                std.sys.Stdio.write_out("$json\n")?
+                return code
+            }
+        }
+        req.reader = .Some(move reader)
+    }
     let files = RenderQueue {}
     let (report,code) = render_checked(req,mut files)?
     render_queue_commit(files,req)?
@@ -50,7 +60,7 @@ priv fn render_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
 priv fn render_checked(req: RenderRequest, mut files: RenderQueue) -> (str,u8)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     if req.ts_check { files.defaults.typescript = render_typescript(std.sys.Fs.resolve(req.file)?)? }
-    render_run(std.sys.Clock.now(),req,mut files)?
+    render_selected(std.sys.Clock.now(),req,mut files)?
 }
 
 // The MCP transport owns stdin and stdout. Only the command-line parser
@@ -68,7 +78,12 @@ priv fn render_run(start: u64, req: RenderRequest, mut files: RenderQueue) -> (s
     let from_file = req.kind == "dxf" || req.kind == "dwg"
     let converted = if from_file {
         let settings = read_settings("{\"geometry\":true,\"olePictures\":true}")?
-        read_file_with(input,settings,req.kind == "dwg")?
+        reader_cad(req.reader,path,input,settings,req.kind=="dwg") catch {
+            DrawingError { message } => {
+                if req.reader.is_some() { return reader_failure(start,path,req,message)? }
+                fail drawing_error(message)
+            }
+        }
     } else { "" }
     let value = if from_file { converted } else {
         std.text.from_utf8_slice(input) ?? fail drawing_error("Expected UTF-8 JSON")
@@ -98,15 +113,29 @@ priv fn render_document(value: str, imported: bool) -> std.json.Doc from { value
 }
 
 priv fn render_references(req: RenderRequest, host: str, doc: std.json.Doc, xrefs: str, mut files: RenderQueue) -> str
-    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if req.project_xrefs {
         let project = if req.job_auto { write_common(req.project,host)? } else { req.project.clone() }
         if req.job_auto && project=="/" { fail drawing_error("Expected a common directory for project references") }
+        if req.reader is .Some(reader) {
+            let selected = reader.clone()
+            let result = provide { SelectedXrefDecoder(move selected) } { px_selected(project,host,doc,false,[])? }
+            let (refs,sources,_) = move result
+            dev_files_include(mut files.sources,move sources)?
+            return move refs
+        }
         let (refs,sources) = cli_project_xrefs(project,host,doc)?
         dev_files_include(mut files.sources,move sources)?
         return move refs
     }
-    if req.xref_files.len() > 0 { return cli_render_xrefs(doc,host,req.xref_files)? }
+    if req.xref_files.len() > 0 {
+        if req.reader is .Some(reader) {
+            let selected = reader.clone()
+            let result = provide { SelectedXrefDecoder(move selected) } { render_given_refs(doc,host,req.xref_files)? }
+            return move result
+        }
+        return cli_render_xrefs(doc,host,req.xref_files)?
+    }
     if req.xrefs.is_empty() { return xrefs.clone() }
     std.text.from_utf8_slice(command_input(req.xrefs)?) ?? fail drawing_error("Invalid xref JSON")
 }

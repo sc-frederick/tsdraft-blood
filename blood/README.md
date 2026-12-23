@@ -137,6 +137,15 @@ with restricted file access and a two-minute time limit. Only select code
 you trust. DXF always uses the built-in reader. A drawing, JSON request or MCP
 client cannot select a reader.
 
+`render` and `dev` accept the same `--reader PACKAGE|DIR` option with a local
+CAD file or an explicit `--input edit-module`. The reader also applies to
+the project's CAD references. For example, to preview the host and its DWG
+reference together, run
+
+```sh
+"$cli" render host.dxf --xref Part=plan.dwg --reader ./my-reader --out preview
+```
+
 ### Preview and write a checked copy
 
 Use an edit plan from the [edit builder](reader-sdk-edit.blood) or the npm
@@ -181,7 +190,13 @@ of the edit programs. Use `--timeout MS` to change the five-minute job limit.
 The JSON result gives the resolved `root`, `out` and a `files` entry for each
 program. A refusal exits with status 2. Blood checks the whole job before
 publishing any copy. The npm command can still publish independent copies
-when a different edit fails. Use npm for custom `--reader` packages.
+when a different edit fails.
+
+To use a trusted reader for a DWG edit, pass `--reader PACKAGE|DIR` to `write`.
+The reader must provide a matching DWG editor. Blood must be able to read
+the file independently. It compares both readers' results, validates the
+edited copy and checks the sheets that show it. A matching file hash alone
+cannot establish that the geometry matches.
 
 **With `--in-place` the command replaces the original drawings.** For each
 file it moves the previous version to a sibling `.bak` with the same stem,

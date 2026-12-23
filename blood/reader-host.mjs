@@ -3,7 +3,15 @@
 // supervisor's first line, which describes the stream sent to the reader.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, fstatSync, realpathSync, statSync, writeSync } from "node:fs";
+import {
+  createReadStream,
+  fstatSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeSync,
+} from "node:fs";
+import { Readable } from "node:stream";
 import { Socket } from "node:net";
 import { basename, parse } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -58,15 +66,25 @@ function answer(value) {
   process.exit(0);
 }
 
-async function read(name, options, module) {
+async function read(name, options, module, action) {
   if (!process.permission) throw new Error("The reader needs Node permissions");
   setInterval(() => process.ppid !== parent && process.exit(1), 1000).unref();
   let fn;
+  let editor;
 
   try {
-    ({ readDrawingFile: fn } = await import(pathToFileURL(module).href));
+    const loaded = await import(pathToFileURL(module).href);
 
-    if (!isFunction(fn)) throw new Error(module + " exports no readDrawingFile");
+    if (action === "edit" || action === "editor-read") {
+      editor = loaded.editor;
+
+      if (!isFunction(editor?.read) || !isFunction(editor?.edit))
+        throw new Error(module + " exports no editor");
+    } else {
+      fn = loaded.readDrawingFile;
+
+      if (!isFunction(fn)) throw new Error(module + " exports no readDrawingFile");
+    }
   } catch (error) {
     answer({ error: loadingError(error), loading: true });
   }
@@ -79,7 +97,34 @@ async function read(name, options, module) {
       process.platform === "linux" && !(input instanceof Socket) && fstatSync(0).isSocket();
 
     const stream = socket ? createReadStream("", { fd: 0, autoClose: false }) : input;
-    answer({ read: await fn(stream, name, JSON.parse(options)) });
+
+    if (action === "supervise") answer({ read: await fn(stream, name, JSON.parse(options)) });
+
+    // The bounded config (possibly a full edit) precedes the source on
+    // stdin. Neither the edit nor its contents become command arguments.
+    const parts = [];
+
+    for await (const part of stream) parts.push(part);
+    const payload = Buffer.concat(parts);
+    const offset = Number(options);
+    const config = JSON.parse(payload.toString("utf8", 0, offset));
+    const inputBytes = payload.subarray(offset);
+
+    if (!editor) answer({ read: await fn(Readable.from(inputBytes), name, config) });
+
+    const read = await editor.read(
+      inputBytes,
+      config.only,
+      config.blocks,
+      action === "edit" || config.fieldText,
+    );
+
+    if (action === "editor-read") answer({ read });
+    const bytes = editor.edit(inputBytes, config, read);
+
+    if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64 * MB)
+      throw new Error("Expected an edited copy up to 64 MiB");
+    answer({ written: Buffer.from(bytes).toString("base64") });
   } catch (error) {
     answer({ error: message(error), loading: false });
   }
@@ -116,18 +161,32 @@ function supervise(own, folder, link, module, file, options) {
     if (path === parse(path).root || /[*,]/.test(path))
       return skip("Unsafe reader permission path");
 
-  let stat;
+  const pinned = mode !== "supervise" ? readFileSync(0) : undefined;
+  const offset = pinned ? Number(options) : 0;
 
-  try {
-    stat = statSync(file);
-  } catch (e) {
-    return skip("the file cannot be read: " + message(e));
+  if (pinned) {
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > pinned.length ||
+      offset > 64 * MB ||
+      pinned.length - offset > 64 * MB
+    )
+      return skip("Invalid reader input");
+  } else {
+    let stat;
+
+    try {
+      stat = statSync(file);
+    } catch (e) {
+      return skip("the file cannot be read: " + message(e));
+    }
+
+    if (!stat.isFile()) return skip("it is not a file");
+
+    if (stat.size > maxFile)
+      return skip(`the file is ${Math.round(stat.size / MB)} MB, over the limit of 1024 MB`);
   }
-
-  if (!stat.isFile()) return skip("it is not a file");
-
-  if (stat.size > maxFile)
-    return skip(`the file is ${Math.round(stat.size / MB)} MB, over the limit of 1024 MB`);
 
   const args = [
     "--max-old-space-size=2048",
@@ -138,6 +197,7 @@ function supervise(own, folder, link, module, file, options) {
     basename(file),
     options,
     module,
+    mode,
   ];
 
   const limits = ["--core=1:1", "--cpu=150:155", "--"];
@@ -149,7 +209,7 @@ function supervise(own, folder, link, module, file, options) {
     { stdio: ["pipe", "ignore", "pipe", "pipe"] },
   );
 
-  const source = createReadStream(file);
+  const source = pinned ? Readable.from(pinned) : createReadStream(file);
   const hash = createHash("sha256");
   const chunks = [];
   let bytes = 0;
@@ -183,6 +243,8 @@ function supervise(own, folder, link, module, file, options) {
 
   source.on("error", (e) => close("the file cannot be read: " + message(e)));
   source.on("data", (chunk) => {
+    // Pinned inputs arrive as one Buffer. Its config is outside the digest.
+    if (pinned) chunk = chunk.subarray(offset);
     bytes += chunk.length;
 
     if (bytes > maxFile) return close("the file grew over the limit of 1024 MB as it was read");
@@ -207,6 +269,6 @@ function supervise(own, folder, link, module, file, options) {
 
 const [mode, ...args] = process.argv.slice(2);
 
-if (mode === "supervise") supervise(...args);
+if (["supervise", "bytes", "editor-read", "edit"].includes(mode)) supervise(...args);
 else if (mode === "read") await read(...args);
 else process.exitCode = 64;
