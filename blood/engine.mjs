@@ -21,6 +21,7 @@ import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
 import { readAPI } from "./read-model.mjs";
+import { standardAPI } from "./export-standard.mjs";
 import { outputAPI } from "./export-model.mjs";
 import { pageSizesAPI } from "./pdf-pages.mjs";
 import { rasterAPI } from "./raster.mjs";
@@ -70,6 +71,7 @@ export const symbols = [
   "tsdraft_pdf_pages",
   "tsdraft_raster",
   "tsdraft_output",
+  "tsdraft_standard",
   "tsdraft_plot",
   "tsdraft_deflate",
   "tsdraft_vectors",
@@ -156,6 +158,7 @@ export function createEngine(call) {
   const engine = {
     ...tsdraft,
     ...lintAPI(call),
+    ...standardAPI(call),
     ...geometryAPI(call),
     ...curvesAPI(call),
     ...measureAPI(call),

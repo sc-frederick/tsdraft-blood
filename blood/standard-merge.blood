@@ -1,0 +1,188 @@
+// Build a complete symbol table before checking any reference. One child
+// entry replaces all the parent's fields but retains the parent's spelling.
+namespace tsdraft
+
+priv struct StandardIndex {
+    priv names: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv entries: u64 = 0,
+}
+
+priv struct StandardEntry {
+    priv name: str,
+    priv key: str,
+    priv value: str,
+    priv order: u64,
+}
+
+priv fn standard_lookup(index: StandardIndex, section: str, name: str) -> str {
+    if name.len() > 4096 { return "" }
+    let key = standard_key(section, name)
+    if section == "linetypes" && key == "continuous" { return "Continuous" }
+    index.names.get_cloned("$section/$key") ?? ""
+}
+
+priv fn standard_reference(index: StandardIndex, section: str, name: str, path: str) -> str fails { DrawingError } {
+    let spelling = standard_lookup(index, section, name)
+    if spelling.is_empty() {
+        fail standard_error(path, "No entry ${edit_quoted(name, 128)} in $section")
+    }
+    spelling
+}
+
+priv fn standard_merge(section: str, parent: std.json.DocNode, child: std.json.DocNode,
+    mut index: StandardIndex) -> str fails { DrawingError } {
+    let positions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let entries: Vec<StandardEntry> = []
+    for source in 0..2 {
+        let list = if source == 0 { parent } else { child }
+        let it = list.fields()
+        while it.next(list) is .Some(f) {
+            let name = f.key_str()
+            let key = standard_key(section, name)
+            if positions.get_cloned(key) is .Some(i) {
+                entries[i].value = if f.value.is_null() { "" } else { standard_raw(f.value) }
+            } else {
+                if f.value.is_null() {
+                    fail standard_error("$section[${std.json.encode(name)}]", "null removes an entry the parent must have")
+                }
+                positions.insert(key.clone(), entries.len())
+                let order = model_order(name, 0)
+                entries.push(StandardEntry { name: move name, key: move key, value: standard_raw(f.value), order: order })
+            }
+        }
+    }
+    entries.sort_by() { a, b =>
+        if a.order != b.order { std.Ord.cmp(a.order, b.order) }
+        else { std.Ord.cmp(a.key, b.key) }
+    }
+    let audit: std.BTreeSet<str> = std.BTreeSet.new()
+    let out = DxJson {}
+    for entry in entries {
+        if entry.value.is_empty() { continue }
+        if section == "layers" || section == "linetypes" {
+            let name = standard_name(entry.name)
+            if !audit.insert(name.audit.clone()) {
+                fail standard_error(section, "Two names are the same to AUDIT: ${entry.name}")
+            }
+        }
+        index.entries += 1
+        if index.entries > 50000 { fail standard_error(section, "Too many standard entries") }
+        index.names.insert("$section/${entry.key}", entry.name.clone())
+        out.put(entry.name, entry.value)
+    }
+    out.json()
+}
+
+priv fn standard_target(field: str) -> str {
+    match field {
+        "defaultSheetFormat" => "sheetFormats",
+        "defaultDimensionStyle" => "dimensionStyles",
+        "defaultLeaderStyle" => "leaderStyles",
+        "linetype" => "linetypes",
+        "pen" => "pens",
+        "discipline" => "disciplines",
+        "role" => "textRoles",
+        "layer" => "layers",
+        "titleBlock" => "titleBlocks",
+        _ => "",
+    }
+}
+
+priv fn standard_entry(n: std.json.DocNode, section: str, path: str, index: StandardIndex,
+    one: bool, minimum: f64, height: f64 = 0.0) -> str fails { DrawingError } {
+    let out = DxJson {}
+    let min = cad_num(n, "minTextHeight", minimum)
+    let h = cad_num(n, "height", height)
+    if section == "textRoles" && lint_written(h) < lint_written(min) {
+        fail standard_error("$path.height", "A text role's height is below minTextHeight")
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let name = f.key_str()
+        let target = standard_target(name)
+        if !target.is_empty() {
+            out.text(name, standard_reference(index, target, f.value.as_str() ?? "", "$path.$name")?)
+        } else if name == "byDiscipline" || name == "scaleNames" {
+            let by = name == "byDiscipline"
+            if by && (one || n.get("discipline").is_some()) {
+                fail standard_error("$path.byDiscipline", "byDiscipline requires a shared entry and sheet-per-file")
+            }
+            let entries = DxJson {}
+            let items = f.value.fields()
+            while items.next(f.value) is .Some(item) {
+                let key = item.key_str()
+                let at = "$path.$name[${std.json.encode(key)}]"
+                let spelled = standard_reference(index, if by { "disciplines" } else { "scales" }, key, at)?
+                if by {
+                    entries.put(spelled, standard_entry(item.value, section, at, index, one, min, h)?)
+                } else { entries.put(spelled, standard_raw(item.value)) }
+            }
+            out.put(name, entries.json())
+        } else { out.put(name, standard_raw(f.value)) }
+    }
+    out.json()
+}
+
+priv fn standard_body(input: std.json.DocNode, parent: std.json.DocNode, schema: std.json.DocNode,
+    files: std.json.DocNode, resolved: bool, mut index: StandardIndex) -> str fails { DrawingError } {
+    let work = StandardWork {}
+    standard_fields(input, schema, "standard", resolved, mut work)?
+    let fields = cad_field(schema, "fields")
+    let head = DxJson {}
+    let lists: Vec<str> = []
+    let it = fields.fields()
+    while it.next(fields) is .Some(f) {
+        let name = f.key_str()
+        if cad_bool(f.value, "dropped") {
+            if name != "extends" && input.get(name) is .Some(value) {
+                if !value.is_str() { fail standard_error(name, "Expected a string") }
+            }
+            continue
+        }
+        if cad_str(f.value, "kind") == "map" {
+            let own = if input.get(name) is .Some(v) {
+                standard_read(v, f.value, name, name, files, mut work)?
+            } else { "{}" }
+            let child = standard_parse(own)?
+            let base = parent.get(name) ?? cad_field(f.value, "default")
+            lists.push(standard_merge(name, base, child.root(), mut index)?)
+        } else if input.get(name) is .Some(value) {
+            head.put(name, standard_read(value, f.value, name, name, files, mut work)?)
+        } else if name == "title" {
+            head.text(name, cad_str(input, "id"))
+        } else if parent.get(name) is .Some(value) {
+            head.put(name, standard_raw(value))
+        } else if f.value.get("default") is .Some(value) { head.put(name, standard_raw(value)) }
+    }
+    let header = head.json()
+    let doc = standard_parse(header)?
+    let root = doc.root()
+    let units = cad_str(root, "paperUnits")
+    if cad_str(parent, "paperUnits", units) != units {
+        fail standard_error("paperUnits", "A standard keeps its parent's paperUnits")
+    }
+    let one = cad_str(root, "sheetFiles") == "one-drawing"
+    let minimum = cad_num(root, "minTextHeight")
+    let out = DxJson {}
+    let props = root.fields()
+    while props.next(root) is .Some(f) {
+        let name = f.key_str()
+        let target = standard_target(name)
+        if target.is_empty() { out.put(name, standard_raw(f.value)) }
+        else { out.text(name, standard_reference(index, target, f.value.as_str() ?? "", name)?) }
+    }
+    for i in 0..lists.len() {
+        let section = STANDARD_SECTIONS[i]
+        let doc_list = standard_parse(lists[i])?
+        let n = doc_list.root()
+        let items = n.fields()
+        let result = DxJson {}
+        while items.next(n) is .Some(item) {
+            let name = item.key_str()
+            let path = "$section[${std.json.encode(name)}]"
+            result.put(name, standard_entry(item.value, section, path, index, one, minimum)?)
+        }
+        out.put(section, result.json())
+    }
+    out.json()
+}

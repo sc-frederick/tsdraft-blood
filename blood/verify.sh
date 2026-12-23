@@ -7,6 +7,7 @@ node generate-page.mjs --check
 node generate-rules.mjs --check
 node generate-cad-dxf.mjs --check
 node generate-scene.mjs --check
+node generate-standard.mjs --check
 node generate-import-dwg.mjs --check
 blood test
 blood test --engine native
@@ -17,6 +18,7 @@ blood build tsdraft.author.main --dev -o dist/author
 blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
 node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
+node check-standard.mjs dist/tsdraft-blood
 node check-command.mjs
 node check-plot.mjs
 node check-embed.mjs dist/tsdraft-blood

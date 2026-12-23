@@ -1,0 +1,185 @@
+// Check the definitions a title block would bring into a drawing, including
+// inserted blocks and used text styles, even when a child kept the title.
+namespace tsdraft
+
+priv struct StandardTitles {
+    priv roles: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv blocks: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv styles: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv xrefs: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv lines: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv formats: std.BTreeMap<str, StandardPage> = std.BTreeMap.new(),
+}
+
+priv struct StandardPage {
+    priv paper: str,
+    priv rotated: bool,
+    priv area: [f64; 4],
+}
+
+priv fn standard_box(n: std.json.DocNode, outer: [f64; 4], path: str) -> [f64; 4] fails { DrawingError } {
+    let b = [lint_written(cad_at(n, 0)), lint_written(cad_at(n, 1)), lint_written(cad_at(n, 2)), lint_written(cad_at(n, 3))]
+    if b[0] >= b[2] || b[1] >= b[3] { fail standard_error(path, "Expected left < right and bottom < top") }
+    if b[0] < outer[0] || b[1] < outer[1] || b[2] > outer[2] || b[3] > outer[3] {
+        fail standard_error(path, "The box reaches past its containing area")
+    }
+    b
+}
+
+priv fn standard_definition(mut names: std.BTreeMap<str, str>, name: str, json: str, path: str) fails { DrawingError } {
+    if names.get_view(name) is .Some(previous) {
+        if previous != json { fail standard_error(path, "Conflicting definitions for $name") }
+    } else { names.insert(name.clone(), json.clone()) }
+}
+
+priv fn standard_contents(n: std.json.DocNode, path: str) fails { DrawingError } {
+    let list = cad_field(n, "entities")
+    let it = list.elems()
+    while it.next(list) is .Some(entity) {
+        let kind = cad_str(entity, "kind")
+        if kind.ends_with("-dimension") || kind == "leader" {
+            fail standard_error(path, "A title block cannot contain a dimension or leader")
+        }
+    }
+}
+
+priv fn standard_title_drawing(d: std.json.DocNode, block: str, path: str, index: StandardIndex,
+    mut titles: StandardTitles) -> std.BTreeSet<str> fails { DrawingError } {
+    for field in ["dimensionStyles", "leaderStyles", "layouts", "xrefs"] {
+        if cad_count(d, field) > 0 { fail standard_error(path, "A title block cannot contain $field") }
+    }
+    standard_contents(d, path)?
+    let blocks = cad_field(d, "blocks")
+    let scan = blocks.elems()
+    while scan.next(blocks) is .Some(b) { standard_contents(b, path)? }
+    let lines = cad_field(d, "linetypes")
+    let it = lines.elems()
+    while it.next(lines) is .Some(line) {
+        let name = author_key(cad_str(line, "name"))
+        let expected = titles.lines.get_view(name) ?? fail standard_error(path, "Unknown linetype $name")
+        let actual = DxJson {}
+        if line.get("description") is .Some(desc) { actual.put("description", standard_canonical(desc, desc, false)?) }
+        let pattern = cad_field(line, "pattern")
+        actual.put("pattern", standard_canonical(pattern, pattern, false)?)
+        if actual.json() != expected { fail standard_error(path, "The linetype $name differs from the standard") }
+    }
+    let by_name = cad_index(d, "blocks")?
+    let todo: Vec<str> = [author_key(block)]
+    let reached: std.BTreeSet<str> = std.BTreeSet.new()
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let tags: std.BTreeSet<str> = std.BTreeSet.new()
+    let i: u64 = 0
+    while i < todo.len() {
+        let key = todo[i]
+        i += 1
+        if !reached.insert(key.clone()) { continue }
+        let cursor = by_name.get_cloned(key) ?? fail standard_error(path, "Missing block $key")
+        let b = cursor.next(blocks) ?? fail standard_error(path, "Missing block $key")
+        let audit = standard_name(cad_str(b, "name")).audit
+        if titles.xrefs.contains(audit) { fail standard_error(path, "The block $key has the name of an xref") }
+        standard_definition(mut titles.blocks, audit, standard_canonical(b, b, false)?, path)?
+        for field in ["entities", "attributes"] {
+            let list = cad_field(b, field)
+            let items = list.elems()
+            while items.next(list) is .Some(e) {
+                let layer = cad_str(e, "layer")
+                if layer != "0" && standard_lookup(index, "layers", layer).is_empty() {
+                    fail standard_error(path, "A title block draws on an unknown layer $layer")
+                }
+                let kind = cad_str(e, "kind")
+                if kind == "insert" { todo.push(author_key(cad_str(e, "block"))) }
+                if field == "attributes" && i == 1 { let _ = tags.insert(cad_str(e, "tag")) }
+                if field == "attributes" || kind == "text" || kind == "paragraph" {
+                    if e.get("style").is_some() { let _ = used.insert(author_key(cad_str(e, "style"))) }
+                }
+            }
+        }
+    }
+    let styles = cad_field(d, "textStyles")
+    let style_it = styles.elems()
+    while style_it.next(styles) is .Some(style) {
+        let name = cad_str(style, "name")
+        if !used.contains(author_key(name)) { continue }
+        let audit = standard_name(name).audit
+        if titles.roles.contains(audit) { fail standard_error(path, "The text style $name has the name of a role's style") }
+        standard_definition(mut titles.styles, audit, standard_canonical(style, style, false)?, path)?
+    }
+    tags
+}
+
+priv fn standard_title(n: std.json.DocNode, id: str, units: str, one: bool, index: StandardIndex,
+    mut titles: StandardTitles) fails { DrawingError } {
+    let path = "titleBlocks[${std.json.encode(id)}]"
+    let paper = cad_paper(cad_str(n, "paper"))?
+    if paper.inches != (units == "in") { fail standard_error("$path.paper", "Paper units differ from the standard") }
+    let outer: [f64; 4] = [0.0, 0.0, paper.width, paper.height]
+    let area = standard_box(cad_field(n, "drawingArea"), outer, "$path.drawingArea")?
+    if n.get("box") is .Some(b) { let _ = standard_box(b, area, "$path.box")? }
+    let has_block = n.get("block").is_some()
+    let xref = n.get("xref").is_some()
+    if !has_block && !xref { fail standard_error(path, "A title block needs a block or xref") }
+    if has_block != n.get("blockName").is_some() { fail standard_error(path, "Give block and blockName together") }
+    if n.get("preview") is .Some(preview) {
+        if !xref || cad_str(preview, "units") != units { fail standard_error("$path.preview", "A preview requires an xref and paper units") }
+    }
+    if n.get("xref") is .Some(ref) {
+        let key = standard_name(cad_str(ref, "name")).audit
+        if titles.blocks.contains(key) { fail standard_error("$path.xref", "An xref has the name of a title block") }
+        standard_definition(mut titles.xrefs, key, cad_str(ref, "path"), "$path.xref")?
+    }
+    let tags: std.BTreeSet<str> = std.BTreeSet.new()
+    if n.get("block") is .Some(d) {
+        if cad_str(d, "units") != units { fail standard_error("$path.block", "A title block is drawn in paper units") }
+        tags = standard_title_drawing(d, cad_str(n, "blockName"), "$path.block", index, mut titles)?
+    }
+    let fields = cad_field(n, "fields")
+    let list = fields.fields()
+    while list.next(fields) is .Some(f) {
+        let tag = f.key_str()
+        let at = "$path.fields[${edit_quoted(tag, 64)}]"
+        if f.value.get("box") is .Some(b) { let _ = standard_box(b, outer, "$at.box")? }
+        let source = cad_str(f.value, "source")
+        if source == "attribute" {
+            if !tags.contains(tag) { fail standard_error(at, "No such attribute on the title block") }
+        } else if !xref { fail standard_error(at, "This field needs an xref") }
+        else if one && (source == "fileName" || source == "layoutName") {
+            fail standard_error(at, "This source requires sheet-per-file")
+        }
+    }
+    titles.formats.insert(id.clone(), StandardPage { paper: paper.media.clone(), rotated: paper.rotated, area: area })
+}
+
+priv fn standard_title_blocks(root: std.json.DocNode, index: StandardIndex) fails { DrawingError } {
+    let titles = StandardTitles {}
+    let roles = cad_field(root, "textRoles")
+    let role_it = roles.fields()
+    while role_it.next(roles) is .Some(role) {
+        let style = cad_str(role.value, "styleName", role.key_str().ascii_upper_str())
+        let _ = titles.roles.insert(standard_name(style).audit.clone())
+    }
+    let lines = cad_field(root, "linetypes")
+    let line_it = lines.fields()
+    while line_it.next(lines) is .Some(line) {
+        titles.lines.insert(author_key(line.key_str()), standard_canonical(line.value, line.value, false)?)
+    }
+    let units = cad_str(root, "paperUnits")
+    let one = cad_str(root, "sheetFiles") == "one-drawing"
+    let blocks = cad_field(root, "titleBlocks")
+    let it = blocks.fields()
+    while it.next(blocks) is .Some(b) {
+        standard_title(b.value, b.key_str(), units, one, index, mut titles)?
+    }
+    let formats = cad_field(root, "sheetFormats")
+    let fmt = formats.fields()
+    while fmt.next(formats) is .Some(f) {
+        let path = "sheetFormats[${std.json.encode(f.key_str())}]"
+        let paper = cad_paper(cad_str(f.value, "paper"))?
+        let page = titles.formats.get_view(cad_str(f.value, "titleBlock")) ?? fail standard_error(path, "Missing title block")
+        if page.paper != paper.media || page.rotated != paper.rotated { fail standard_error("$path.paper", "Use the title block's paper") }
+        let zones = cad_field(f.value, "zones")
+        let zone_it = zones.fields()
+        while zone_it.next(zones) is .Some(zone) {
+            let _ = standard_box(zone.value, page.area, "$path.zones[${std.json.encode(zone.key_str())}]")?
+        }
+    }
+}

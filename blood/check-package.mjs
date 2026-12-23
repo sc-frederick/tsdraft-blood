@@ -66,11 +66,12 @@ const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => {
   const engine = await wasmEngine(bytes);
   const json = engine.toJSON(drawing);
   const dxf: string = engine.dxfJSON(json);
-  const svg: string = engine.svgJSON(json);
+  const standard: string = engine.standardJSON(json,{files:"{}"});
+  const svg: string = engine.svgJSON(json, {view:[0,0,1,2],ink:[3,2,1],plotTransparency:true});
   const diagnostics: ReturnType<typeof api.lint> = engine.lintJSON(json);
   const labels: ReturnType<typeof api.inspectText> = engine.inspectTextJSON(json);
   const dimensions: ReturnType<typeof api.inspectDimensions> = engine.inspectDimensionsJSON(json);
-  const pdf: Uint8Array = engine.plotJSON(json, {title: "A", layouts: ["A"], compress:true});
+  const pdf: Uint8Array = engine.plotJSON(json, {title: "A", layouts: ["A"], compress:true, plotTransparency:true});
   return engine;
 };
 // @ts-expect-error R12 layer names cannot contain spaces.
@@ -136,6 +137,10 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.deepEqual(api.svgToPDF(pictures), original.svgToPDF(pictures));
     const special = api.toSVG(sheet, {layout:"A"}).replace(/<circle [^>]*\\/>/, '<g opacity="0.25"><path d="M 0 0 L 1 1" stroke="#000000"/></g>');
     assert.deepEqual(api.svgToPDF([special], {fonts:{}}), original.svgToPDF([special], {fonts:{}}));
+    // A caller who asks for missing glyphs also exercises the per-page
+    // path, including the opacity group's host callbacks.
+    const callbacks = { fonts:{}, missing() {} };
+    assert.deepEqual(api.svgToPDF([special], callbacks), original.svgToPDF([special], callbacks));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
     assert.deepEqual(api.layoutParagraph(paragraph), original.layoutParagraph(paragraph));
     assert.deepEqual(api.fromJSON(JSON.stringify(sheet)), sheet);
