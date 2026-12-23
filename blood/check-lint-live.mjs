@@ -266,13 +266,99 @@ function checkSharedLists(check, strict) {
   assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
 }
 
+function checkExceptional(check) {
+  const d = createDrawing({ recordCalls: true });
+  d.layout("S", { paper: "ANSI B" }, () => {
+    d.image("a.png", [1, 1], { pixels: [4, 4], width: 2 });
+    d.text([0, 0], "NOTE", { height: 1 });
+  });
+  const drawing = d.build();
+  const entities = drawing.layouts[0].entities;
+  const [image, text] = entities;
+  const page = { kind: "underlay", layer: "0", path: "a.pdf", at: [1, 1], pageSize: [4, 4] };
+  const position = ["at", "rotation"];
+  const file = [...position, "path", "invertClip", "clip"];
+
+  const cases = [
+    [image, [...file, "width", "height", "pixels", "transparent"]],
+    [page, [...file, "pageSize", "page", "monochrome", "on"]],
+    [text, [...position, "height"]],
+  ];
+
+  let count = 0;
+
+  for (const [entity, fields] of cases) {
+    for (const key of fields) {
+      for (const value of [
+        NaN,
+        Infinity,
+        -Infinity,
+        [NaN, 1],
+        [undefined, 1],
+        [
+          [0, 0],
+          [Infinity, 1],
+        ],
+        [undefined, [1, 1]],
+        [new Array(2), [1, 1]],
+        ...(key === "clip" ? [] : [new Array(2)]),
+      ]) {
+        entities[0] = { ...entity, [key]: value };
+        const before = Object.getOwnPropertyDescriptors(entities[0]);
+        const issues = check(drawing);
+        assert.ok(issues.some((issue) => issue.call));
+        assert.equal(entities[0][key], value);
+        assert.deepEqual(Object.getOwnPropertyDescriptors(entities[0]), before);
+        count++;
+      }
+    }
+  }
+
+  entities[0] = { ...image, width: NaN, pixels: [Infinity, 1] };
+  entities[1] = { ...text, height: -Infinity };
+  const issues = check(drawing);
+  assert.notEqual(issues[0].call.line, issues.at(-1).call.line);
+  assert.ok(issues.every((issue) => issue.item === undefined));
+  // A live-only representation never authorizes strict input or a DWG.
+  const fallback = lintAPI(() => assert.fail("not representable"));
+  assert.deepEqual(decode(fallback.fromJSON, drawing), decode(fromJSON, drawing));
+  assert.deepEqual(fallback.lintDWG(drawing), lintDWG(drawing));
+
+  // The same list may be safe at one occurrence but not another.
+  const sparse = new Array(2);
+  const shared = [NaN, 1];
+
+  for (const pair of [
+    [
+      { ...image, pixels: sparse },
+      { ...image, clip: sparse },
+    ],
+    [
+      { ...image, at: shared },
+      { kind: "line", layer: "0", from: shared, to: [0, 1] },
+    ],
+    [{ ...image, pixels: Object.assign([NaN, 1], { extra: 1 }) }, text],
+    [{ ...image, width: NaN, misspelled: undefined }, text],
+  ]) {
+    [entities[0], entities[1]] = pair;
+    assert.deepEqual(fallback.lint(drawing), lint(drawing));
+  }
+
+  console.log("Matched " + (count + 1) + " exceptional live drawings directly in Blood.");
+}
+
 export function checkLintLive(call) {
   const completed = [];
+  const decoder = new TextDecoder();
+  let report;
 
   const api = lintAPI((name, ...args) => {
     const bytes = call(name, ...args);
 
-    if (bytes && (name === "tsdraft_model" || bytes.length !== 4)) completed.push(name);
+    if (bytes && (name === "tsdraft_model" || bytes.length !== 4)) {
+      completed.push(name);
+      report = bytes;
+    }
 
     return bytes;
   });
@@ -280,8 +366,12 @@ export function checkLintLive(call) {
   function check(drawing, options, symbol = "tsdraft_lint_input") {
     completed.length = 0;
     const actual = api.lint(drawing, options);
-    assert.deepEqual(actual, lint(drawing, options));
+    const expected = lint(drawing, options);
     assert.deepEqual(completed, [symbol]);
+    // A completed export can still be declined for ambiguous call sites.
+    // Check its located report independently of the public fallback.
+    assert.deepEqual(located(drawing, JSON.parse(decoder.decode(report)), true), expected);
+    assert.deepEqual(actual, expected);
 
     return actual;
   }
@@ -335,6 +425,7 @@ export function checkLintLive(call) {
   assert.ok(refusals.length && refusals.every((d) => !d.call));
 
   for (const value of malformed()) dwg(value);
+  checkExceptional(check);
   checkSharedLists(check, strict);
   checkRings(check);
   checkLeaderScale(check);
@@ -380,7 +471,7 @@ export function checkLintLive(call) {
     assert.deepEqual(decode(original.fromJSON, drawing), decode(fromJSON, drawing));
   }
 
-  function observe(read) {
+  function observe(read, exceptional = false) {
     const log = [];
 
     const proxy = new Proxy(line, {
@@ -410,12 +501,18 @@ export function checkLintLive(call) {
       },
     };
 
-    const result = read({ ...base, entities: [proxy, getter] });
+    const first = { ...missing.entities[0], width: NaN };
+
+    const result = read({
+      ...base,
+      entities: exceptional ? [first, proxy, getter] : [proxy, getter],
+    });
 
     return { log, result };
   }
 
   assert.deepEqual(observe(original.lint), observe(lint));
+  assert.deepEqual(observe(original.lint, true), observe(lint, true));
   assert.deepEqual(observe(original.lintDWG), observe(lintDWG));
   assert.deepEqual(
     observe((d) => decode(original.fromJSON, d)),

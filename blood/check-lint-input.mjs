@@ -214,8 +214,7 @@ export function checkLintInput(call) {
   const decoder = new TextDecoder();
   let count = 0;
 
-  for (const sample of malformed()) {
-    const text = JSON.stringify(sample);
+  function compare(text) {
     const bytes = encoder.encode(text);
     const expected = lint(JSON.parse(text));
     assert.ok(expected.length, text);
@@ -226,6 +225,26 @@ export function checkLintInput(call) {
     assert.deepStrictEqual(api.lint(JSON.parse(text)), expected, text);
     assert.deepStrictEqual(read(api.fromJSON, text), read(fromJSON, text), text);
     count++;
+  }
+
+  for (const sample of malformed()) compare(JSON.stringify(sample));
+
+  // JSON.parse accepts overflowing exponents as numbers. A live rule
+  // can diagnose those even though the strict decoder must refuse them.
+  for (const bad of [
+    { ...image, width: "overflow", rotation: "overflow" },
+    { ...image, pixels: [1, "overflow"] },
+    {
+      ...image,
+      clip: [
+        [1, 1],
+        ["overflow", 2],
+      ],
+    },
+    { ...underlay, pageSize: ["overflow", 2] },
+    { ...underlay, at: [1, "overflow"] },
+  ]) {
+    compare(JSON.stringify({ ...base, entities: [bad] }).replaceAll('"overflow"', "-1e999"));
   }
 
   console.log("Matched " + count + " malformed drawings through lint and strict decoding.");

@@ -105,10 +105,12 @@ function written(
     stats,
     initial = 65536,
     checkSharedSplines = false,
+    liveLint = false,
     picture,
   },
 ) {
   let omitted = 0;
+  let exceptional = 0;
   let seen;
   let sharedSpline = false;
   // A top-level list spends one level on the root record and one on
@@ -210,13 +212,35 @@ function written(
       else if (key === "shafts" || key === "farShafts") member = shaft;
     }
 
-    // No holes, and no properties besides the items and the length.
-    if (length > limit || ownKeys(value).length !== length + 1) throw declined;
+    // Only live lint can represent a missing coordinate. Reject inherited
+    // values and any extra keys, including one that balances a missing slot.
+    if (length > limit) throw declined;
+    const size = ownKeys(value).length;
     byte(0x5b);
 
-    for (let i = 0; i < length; i++) {
-      if (i > 0) byte(0x2c);
-      write(held(value, i), depth, member);
+    if (size !== length + 1) {
+      if (!liveLint || size > length || length > 64 || getPrototypeOf(arrays) !== objects)
+        throw declined;
+      let holes = 0;
+
+      for (let i = 0; i < length; i++) {
+        if (i > 0) byte(0x2c);
+
+        if (Object.hasOwn(value, i)) write(held(value, i), depth, member);
+        else {
+          if (Object.hasOwn(arrays, i)) throw declined;
+          holes++;
+          exceptional++;
+          plain("null");
+        }
+      }
+
+      if (size + holes !== length + 1) throw declined;
+    } else {
+      for (let i = 0; i < length; i++) {
+        if (i > 0) byte(0x2c);
+        write(held(value, i), depth, member);
+      }
     }
 
     byte(0x5d);
@@ -265,16 +289,26 @@ function written(
 
   function write(value, depth, key) {
     if (isNumber(value)) {
-      // JSON has no NaN or Infinity, and String(-0) has no sign.
-      if (!Number.isFinite(value)) throw declined;
+      // An overflowing exponent is still a number. Only live lint can
+      // use this encoding, and only after accounting for every occurrence.
+      if (!Number.isFinite(value)) {
+        if (!liveLint) throw declined;
+        exceptional++;
+        plain("1e999");
+
+        return;
+      }
+
       plain(value === 0 && 1 / value < 0 ? "-0" : String(value));
     } else if (isString(value)) string(value);
     else if (isBoolean(value)) plain(String(value));
-    // A present undefined record and null fail the same guard rule. A
-    // hole or accessor already failed held(), and nullable lists do not
-    // carry this marker.
+    // In the read guard a present undefined record fails the same
+    // rule as null. Only live lint can accept other undefined slots.
     else if (value === null || (value === undefined && key === readItem)) plain("null");
-    else if (!isObjectOrArray(value) || depth === 0 || isProxy?.(value)) throw declined;
+    else if (value === undefined && liveLint) {
+      exceptional++;
+      plain("null");
+    } else if (!isObjectOrArray(value) || depth === 0 || isProxy?.(value)) throw declined;
     else if (isArray(value)) list(value, depth - 1, key);
     else record(value, depth - 1, key);
   }
@@ -290,6 +324,8 @@ function written(
     }
 
     if (stats) stats.omitted = omitted;
+
+    if (liveLint) stats.exceptional = exceptional;
 
     return out === reuse ? out.slice(0, at) : out.subarray(0, at);
   } finally {

@@ -1,4 +1,5 @@
 import { callOf } from "../src/callsite.ts";
+import { representable } from "./lint-live.mjs";
 import { lintContext } from "./lint-context.mjs";
 import { drawingBytes, drawingLimit, isProxy, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
@@ -232,14 +233,16 @@ function smallDrawing(drawing, options) {
   if (drawingBytes({ textStyles, dimensionStyles })) return input;
 }
 
-function liveBytes(drawing, options) {
+function liveBytes(drawing, options, liveLint = false) {
   // Revisit keys only when the host can exclude proxies, and only after
   // the bounded snapshot has verified all descriptors, including omissions.
   if (!isProxy) return drawingBytes(drawing);
   const stats = {};
-  const input = drawingBytes(drawing, { dictionaries: true, omitUndefined: true, stats });
+  const input = drawingBytes(drawing, { dictionaries: true, omitUndefined: true, stats, liveLint });
 
   if (!input) return smallDrawing(drawing, options);
+
+  if (stats.exceptional && !representable(drawing, stats.exceptional)) return;
 
   if (!stats.omitted) return input;
 
@@ -333,7 +336,7 @@ export function lintAPI(call) {
     },
 
     lint(drawing, options) {
-      const result = native(liveBytes(drawing, options), options, drawing);
+      const result = native(liveBytes(drawing, options, options === undefined), options, drawing);
 
       if (result) return located(drawing, result, true) ?? lint(drawing, options);
 
