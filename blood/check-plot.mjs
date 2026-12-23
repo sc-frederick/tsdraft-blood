@@ -132,6 +132,71 @@ try {
   const pages = model.layouts.map(({ name }) => toSVG(model, { layout: name }));
   check(pages);
 
+  const shades = createDrawing();
+  const profiles = [
+    "linear",
+    "cylinder",
+    "inverted-cylinder",
+    "spherical",
+    "inverted-spherical",
+    "hemispherical",
+    "inverted-hemispherical",
+    "curved",
+    "inverted-curved",
+  ];
+
+  shades.layout("Gradients", { paper: "ANSI A" }, () => {
+    for (const [i, name] of profiles.entries()) {
+      shades.hatch(
+        [
+          {
+            points: [
+              [i, 0],
+              [i + 0.75, 0],
+              [i + 0.75, 2],
+              [i, 1],
+            ],
+            bulges: [0, 0, 0.6, 0],
+          },
+        ],
+        {
+          gradient: {
+            name,
+            angle: 15 * i,
+            centered: i % 2 === 0,
+            colors: [
+              [10, 20, 30],
+              [255, 127, 0],
+            ],
+          },
+        },
+      );
+    }
+
+    shades.text([0, 3], "Hatch profiles", { height: 0.28 });
+  });
+  const colored = shades.build();
+  const svg = toSVG(colored, { layout: "Gradients" });
+  const expected = check([svg], "Gradients");
+  same(plot(["--compress", "--title", "Gradients", "-"], JSON.stringify(colored)), expected);
+
+  // Choose the same gradient twice. One shading dictionary serves both paths.
+  const shading =
+    '<linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1" y2="0" spreadMethod="pad" gradientTransform="matrix(2 0 0 3 0 0)"><stop offset="0" stop-color="#bbaacc"/><stop offset="1" stop-color="#0102ff"/></linearGradient>';
+  const mark = '<path d="M 0 0 L 2 0 L 1 2 Z" fill="url(#shade)" stroke="none"/>';
+  const reuse = pages[0].replace("</svg>", "<defs>" + shading + "</defs>" + mark + mark + "</svg>");
+  check([reuse, reuse]);
+
+  for (const invalid of [
+    reuse.replace('offset="1"', 'offset="0"'),
+    reuse.replace("#bbaacc", "#123"),
+    reuse.replace('id="shade"', 'id="other"'),
+    reuse.replace('spreadMethod="pad"', 'spreadMethod="reflect"'),
+    reuse.replace("</defs>", shading + "</defs>"),
+  ]) {
+    run(["-"], invalid, false);
+  }
+
   const groups = ["Z", "𝄞", "Ä", "Ｗ", "A&amp;B", "𝄞A"].map(
     (layer) => `<line x1="1" y1="3" x2="1" y2="2" stroke="#123456" data-layer="${layer}"/>`,
   );

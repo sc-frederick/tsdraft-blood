@@ -1,0 +1,162 @@
+// A gradient lives in an SVG definition. Reserve a PDF shading only when
+// a visible path first uses it. A second path reuses that page's object.
+namespace tsdraft
+
+priv struct PageGradient {
+    frame: PageMatrix
+    body: str
+    number: u64 = 0
+}
+
+priv struct PageDefinitions {
+    indices: Map<str,u64> = Map.new()
+    gradients: Vec<PageGradient> = []
+    bytes: u64 = 0
+}
+
+priv struct PageShading {
+    object: u32
+    body: str
+}
+
+priv fn gradient_decimal(value: f64, places: u8) -> str fails { PageError } {
+    if !(value.abs() < 1e15) { fail PageError {} }
+    let s = ""
+    std.text.push_f64_trimmed(mut s, value, places)
+    if s == "-0" { "0" } else { s }
+}
+
+priv fn gradient_color(raw: [u8]) -> str fails { PageError } {
+    if raw.len() != 7 || raw[0] != '#' { fail PageError {} }
+    for i in 1..7 {
+        if !page_digit(raw[i]) && (raw[i] < 'a' || raw[i] > 'f') { fail PageError {} }
+    }
+    let color = page_color(raw, page_span(0, 7))?
+    let r = gradient_decimal((color >> 16).to_f64() / 255.0, 5)?
+    let g = gradient_decimal(((color >> 8) & 255).to_f64() / 255.0, 5)?
+    let b = gradient_decimal((color & 255).to_f64() / 255.0, 5)?
+    "$r $g $b"
+}
+
+priv fn gradient_field(mut t: PageTag, name: [u8], value: [u8], span: u64) fails { PageError } {
+    if t.kind == .Stop {
+        if std.bytes.eq(name,b"offset") { t.x = span }
+        else if std.bytes.eq(name,b"stop-color") { t.fill = span }
+        else { fail PageError {} }
+    } else if std.bytes.eq(name,b"id") { t.id = span }
+    else if std.bytes.eq(name,b"gradientTransform") { t.transform = span }
+    else if std.bytes.eq(name,b"gradientUnits") && std.bytes.eq(value,b"userSpaceOnUse") { t.pen = span }
+    else if std.bytes.eq(name,b"spreadMethod") && std.bytes.eq(value,b"pad") { t.stroke = span }
+    else if t.kind == .Linear {
+        if std.bytes.eq(name,b"x1") && std.bytes.eq(value,b"0") { t.x = span }
+        else if std.bytes.eq(name,b"y1") && std.bytes.eq(value,b"0") { t.y = span }
+        else if std.bytes.eq(name,b"x2") && std.bytes.eq(value,b"1") { t.w = span }
+        else if std.bytes.eq(name,b"y2") && std.bytes.eq(value,b"0") { t.h = span }
+        else { fail PageError {} }
+    } else {
+        if std.bytes.eq(name,b"cx") && std.bytes.eq(value,b"0") { t.x = span }
+        else if std.bytes.eq(name,b"cy") && std.bytes.eq(value,b"0") { t.y = span }
+        else if std.bytes.eq(name,b"r") && std.bytes.eq(value,b"1") { t.w = span }
+        else { fail PageError {} }
+    }
+}
+
+priv fn gradient_read(mut scan: PageScan, data: [u8], tag: PageTag, mut defs: PageDefinitions) fails { PageError } {
+    if tag.single || tag.closing || tag.id == 0 || tag.transform == 0 || tag.pen == 0 || tag.stroke == 0 ||
+        tag.x == 0 || tag.y == 0 || tag.w == 0 || (tag.kind == .Linear && tag.h == 0) { fail PageError {} }
+    let raw = page_bytes(data, tag.transform)
+    if raw.len() < 8 || !std.bytes.eq(raw[0..7], b"matrix(") || raw[raw.len()-1] != ')' { fail PageError {} }
+    for i in 7..raw.len()-1 { if raw[i] == '(' || raw[i] == ')' { fail PageError {} } }
+    let frame = page_transform(raw)?
+    let id = page_str(page_bytes(data, tag.id))?
+    if defs.indices.contains(id) || defs.gradients.len() >= 16384 { fail PageError {} }
+    let count: u64 = 0
+    let last = -1.0
+    let previous = ""
+    let parts = ""
+    let bounds = ""
+    let encode = ""
+    loop {
+        let t = page_tag(mut scan,data)?
+        if t.closing && t.kind == tag.kind { break }
+        if count == 33 || t.kind != .Stop || !t.single || t.x == 0 || t.fill == 0 { fail PageError {} }
+        let offset = gradient_decimal(page_number(page_bytes(data,t.x))?, 9)?
+        let n = page_number(offset)?
+        if (count == 0 && n != 0.0) || !(n > last && n <= 1.0) { fail PageError {} }
+        let current = gradient_color(page_bytes(data,t.fill))?
+        if count != 0 {
+            if count > 1 { parts.push(" "); encode.push(" ") }
+            parts.push("<< /FunctionType 2 /Domain [0 1] /C0 [$previous] /C1 [$current] /N 1 >>")
+            encode.push("0 1")
+            if n != 1.0 {
+                if !bounds.is_empty() { bounds.push(" ") }
+                bounds.push(offset)
+            }
+        }
+        previous = move current
+        last = n
+        count += 1
+    }
+    if count < 2 || last != 1.0 { fail PageError {} }
+    let function = if count == 2 { move parts } else {
+        "<< /FunctionType 3 /Domain [0 1] /Functions [$parts] /Bounds [$bounds] /Encode [$encode] >>"
+    }
+    let kind = if tag.kind == .Linear { "2" } else { "3" }
+    let coords = if tag.kind == .Linear { "[0 0 1 0]" } else { "[0 0 0 0 0 1]" }
+    let body = "<< /ShadingType $kind /ColorSpace /DeviceRGB /Coords $coords /Function $function /Extend [true true] >>"
+    defs.bytes += body.len()
+    if defs.bytes > 67108864 { fail PageError {} }
+    defs.indices.insert(move id, defs.gradients.len())
+    defs.gradients.push(PageGradient { frame, body: move body })
+}
+
+priv fn page_definitions(mut scan: PageScan, data: [u8], mut defs: PageDefinitions) fails { PageError } {
+    loop {
+        let tag = page_tag(mut scan,data)?
+        if tag.closing && tag.kind == .Defs { return }
+        if tag.kind != .Linear && tag.kind != .Radial { fail PageError {} }
+        gradient_read(mut scan,data,tag,mut defs)?
+    }
+}
+
+priv fn page_matrix_operator(mut w: PageWriter, mut out: [u8], m: PageMatrix) fails { PageError } {
+    for value in [m.a,m.b,m.c,m.d] {
+        page_real(mut w,mut out,value,9)?
+        w.at = pdf_put(mut out,w.at,b" ")
+    }
+    page_coordinate(mut w,mut out,m.x)?
+    w.at = pdf_put(mut out,w.at,b" ")
+    page_coordinate(mut w,mut out,m.y)?
+    w.at = pdf_put(mut out,w.at,b" cm\n")
+}
+
+priv fn page_shade(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, group: PageGroup,
+    mut defs: PageDefinitions, mut scratch: std.bytes.Bytes) fails { PageError } {
+    let named = page_bytes(data,t.fill)
+    if !w.document || t.kind != .Path || !std.bytes.eq(page_bytes(data,t.stroke),b"none") ||
+        named.len() < 7 || !std.bytes.eq(named[0..5],b"url(#") || named[named.len()-1] != ')' { fail PageError {} }
+    let id = page_str(named[5..named.len()-1])?
+    let index = defs.indices.get(id) ?? { fail PageError {} }
+    let m = page_compose(group.matrix,defs.gradients[index].frame)
+    if m.a*m.d == m.b*m.c { return }
+    let number = defs.gradients[index].number
+    if number == 0 {
+        number = w.shadings.len() + 1
+        defs.gradients[index].number = number
+        let body = std.mem.replace(mut defs.gradients[index].body, "")
+        w.shadings.push(PageShading { object: w.next, body: move body })
+        w.next += 1
+    }
+    page_mark(mut w,mut out,data,group.layer)?
+    w.at = pdf_put(mut out,w.at,b"q\n")
+    let raw = page_bytes(data,t.path)
+    let scale = page_stretch(group.matrix)
+    if raw.len() == 0 || raw.len() > 2097152 || !scale.is_finite() { fail PageError {} }
+    let want = std.num.max(4096u64,raw.len()*14+16)
+    if scratch.len() < want { scratch.resize(want,0) }
+    let n = page_pieces(raw,false,scale,mut scratch.slice_mut(0,want)) ?? { fail PageError {} }
+    page_outline(mut w,mut out,group.matrix,scratch.view_range(0,n))?
+    w.at = pdf_put(mut out,w.at,if t.even { "W* n\n" } else { "W n\n" })
+    page_matrix_operator(mut w,mut out,m)?
+    w.at = pdf_put(mut out,w.at,"/Sh$number sh\nQ\n")
+}
