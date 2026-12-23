@@ -140,7 +140,6 @@ as an ES module in that directory.
 
 ```js
 import { readFileSync, writeFileSync } from "node:fs";
-import { deflateSync } from "node:zlib";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { wasmEngine } from "./wasm.mjs";
 
@@ -148,7 +147,7 @@ const draft = await wasmEngine(readFileSync("./dist/tsdraft.wasm"));
 const dwg = draft.toDWG(permit);
 const read = await draft.readDWG(dwg);
 console.log(read.version, dwg.length);
-writeFileSync("./dist/permit.pdf", draft.toPDF(permit, { xrefs, deflate: deflateSync }));
+writeFileSync("./dist/permit.pdf", draft.toPDF(permit, { xrefs, deflate: draft.deflatePDF }));
 ```
 
 For native use, import `nativeEngine` from [native.mjs](native.mjs) and set
@@ -156,6 +155,15 @@ For native use, import `nativeEngine` from [native.mjs](native.mjs) and set
 [Wasm adapter](wasm.mjs) accepts bytes, imports no Node modules and requires
 no host functions. This checkout uses TypeScript source imports, so a browser
 application needs a bundler that handles them. The comparison tests run in Node.
+
+`deflatePDF` is an opt-in synchronous zlib encoder on engine instances.
+It defaults to level 5. For a custom level use `deflate: bytes => draft.deflatePDF(bytes, 3)`.
+Leaving out `deflate` keeps the original plain streams. A custom callback,
+including Node's `deflateSync`, retains control over the compressed bytes.
+For standard vector sheets, `draft.svgToPDF` with plain streams or
+`deflate: draft.deflatePDF` can plot the [entire document](document.blood)
+in one call. Fonts, missing-character callbacks and unsupported features
+use the general page writer.
 
 ## What runs in Blood
 
@@ -211,7 +219,10 @@ every PDF against TypeScript and reports two medians for the 15-sheet permit
 set with xrefs and deflate. The full plot starts from the drawing. The second
 starts from reusable SVG pictures and still includes SVG parsing, page
 operators, deflate and file assembly. Neither measures disk I/O or process
-startup. A compression speedup alone cannot predict either time.
+startup. Pass `--blood-deflate` to also time the built-in zlib encoder
+against Node's default. Each compressed stream is inflated and checked
+against TypeScript, then the complete PDF is checked with those streams.
+File sizes are reported separately because the compressed bytes differ.
 
 The following run used Linux, Node 26.15.1 and Blood 0.0.19 on a default
 Boat VM with an AMD EPYC 9355P. [Page checks](check-svg-parser.mjs) also

@@ -18,6 +18,7 @@ import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
+import { plotAPI } from "./document.mjs";
 import { pdfAssembly } from "./pdf.mjs";
 import { plotPDF, plotPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
@@ -52,6 +53,8 @@ export const symbols = [
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
+  "tsdraft_plot",
+  "tsdraft_deflate",
   "tsdraft_vectors",
   "tsdraft_pdf",
 ];
@@ -99,6 +102,7 @@ export function createEngine(call) {
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
   const codes = paragraphAPI(call);
+  const plots = plotAPI(call);
   const reader = objectReader(call);
   const { within, outside, ...paragraphs } = paragraphLayoutAPI(call);
 
@@ -128,7 +132,7 @@ export function createEngine(call) {
   }
 
   function assembly() {
-    return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call);
+    return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call, outside);
   }
 
   return {
@@ -140,6 +144,9 @@ export function createEngine(call) {
     ...codes,
     ...dwgEdits(call, storedPage, reader),
     ...paragraphs,
+    deflatePDF: plots.deflatePDF,
+    layoutMtext: (...args) => within(() => tsdraft.layoutMtext(...args)),
+    measureMtext: (...args) => within(() => tsdraft.measureMtext(...args)),
     compressPage,
     decompressPage,
     toDWG(drawing) {
@@ -180,16 +187,10 @@ export function createEngine(call) {
       return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
     },
     toPDF(drawing, options = {}) {
-      const own = {
-        ...options,
-        ...(options.deflate && { deflate: outside(options.deflate) }),
-        ...(options.missing && { missing: outside(options.missing) }),
-      };
-
-      return within(() => plotPDF(drawing, own, assembly(), renderer()));
+      return within(() => plotPDF(drawing, options, assembly(), renderer()));
     },
     svgToPDF(pictures, options = {}) {
-      return plotPictures(pictures, options, assembly());
+      return plots.document(pictures, options) ?? plotPictures(pictures, options, assembly());
     },
   };
 }

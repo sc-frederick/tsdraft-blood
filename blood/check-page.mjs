@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { inflateSync } from "node:zlib";
 import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
 import { createEngine } from "./engine.mjs";
 
@@ -7,12 +8,14 @@ import { createEngine } from "./engine.mjs";
 const counters = new WeakMap();
 
 export function tracedEngine(call) {
-  const trace = { pages: 0 };
+  const trace = { pages: 0, documents: 0 };
 
   const engine = createEngine((name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_vectors" && result) trace.pages++;
+
+    if (name === "tsdraft_plot" && result) trace.documents++;
 
     return result;
   });
@@ -64,6 +67,58 @@ export function checkPage(engine) {
   }
 
   check(examples, examples.length, "native vector features");
+
+  const trace = counters.get(engine);
+  const before = trace?.documents;
+  const title = "A & B — 𝄞";
+  const full = engine.svgToPDF(examples, { title });
+  assert.deepEqual(full, svgToPDF(examples, { title }));
+  const compressed = engine.svgToPDF(examples, { title, deflate: engine.deflatePDF });
+
+  const expected = svgToPDF(examples, {
+    title,
+    deflate(raw) {
+      const stream = engine.deflatePDF(raw);
+      assert.deepEqual(inflateSync(stream), Buffer.from(raw));
+
+      return stream;
+    },
+  });
+
+  assert.deepEqual(compressed, expected);
+
+  if (trace) assert.equal(trace.documents - before, 2, "both complete documents written by Blood");
+  const bytes = new Uint8Array(131071);
+  let seed = 1842;
+
+  for (let i = 0; i < bytes.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    bytes[i] = seed >>> 24;
+  }
+
+  for (const level of [0, 1, 3, 5, 6, 9]) {
+    for (const sample of [bytes.subarray(0, 0), bytes.subarray(15, 16), bytes]) {
+      const encoded = engine.deflatePDF(sample, level);
+      assert.deepEqual(inflateSync(encoded), Buffer.from(sample));
+    }
+  }
+
+  for (const level of [-1, 1.5, NaN, 10])
+    assert.throws(() => engine.deflatePDF(bytes, level), RangeError);
+
+  const inherited = Object.create({ title });
+  assert.deepEqual(engine.svgToPDF(examples, inherited), full);
+  let reads = 0;
+  const withGetter = {
+    get title() {
+      reads++;
+
+      return title;
+    },
+  };
+  assert.deepEqual(engine.svgToPDF(examples, withGetter), full);
+  assert.equal(reads, 1);
+
   const opacity = picture(`<g opacity="0.25">${text("Arial", "A∆")}${line}</g>`);
   check([examples[1], opacity, examples[1]], 2, "shared resources across a declined page");
   check([picture(line + text("Arial", "x\uD800"))], 0, "unpaired surrogate");

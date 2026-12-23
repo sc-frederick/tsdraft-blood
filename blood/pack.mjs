@@ -78,7 +78,9 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   );
   writeFileSync(
     join(dir, "wasm.d.mts"),
-    `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js")>;
+    `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
+  deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
+}>;
 `,
   );
 }

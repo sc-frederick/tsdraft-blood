@@ -1,0 +1,66 @@
+// A self-contained plot from SVG pages. Little endian header: compression
+// level (zero for plain streams), sheet count, title length (0xffffffff for
+// absent), title bytes, and a u32 length and UTF-8 picture for each sheet.
+namespace tsdraft
+
+priv fn document_plot(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
+    if data.len() < 12 || data.len() > PLOT_INPUT + 2097152 || out.len() < 32 { return 0 }
+    let level = std.bytes.load_u32_le(data, 0)
+    let sheets = std.bytes.load_u32_le(data, 4).to_u64()
+    let title = std.bytes.load_u32_le(data, 8).to_u64()
+    if level > 9 || sheets == 0 || sheets > 4096 { return 0 }
+    let p = Plotter { compress: level != 0, level: level.to_u8() }
+    let at: u64 = 12
+    if title != 0xffffffff {
+        if title > 1048576 || at + title > data.len() { return 0 }
+        let value = std.text.from_utf8_slice(data[at..at+title]) ?? return 0
+        p.title = .Some(move value)
+        at += title
+    }
+    for _ in 0..sheets {
+        if at + 4 > data.len() { return 0 }
+        let length = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if at + length > data.len() { return 0 }
+        p.sheet(data[at..at+length])?
+        at += length
+    }
+    if at != data.len() { return 0 }
+    let bytes = p.finish()?
+    if bytes.len() > out.len() { return 0 }
+    std.slice.copy_bytes(mut out, bytes).to_u32()
+}
+
+@export("tsdraft_plot")
+pub fn plot(data: [u8], mut out: [u8]) -> u32 {
+    document_plot(data, mut out) ?? 0
+}
+
+// Byte zero is the zlib compression level. A well-formed compressed
+// empty stream has nonzero length, hence zero always signals a refusal.
+@export("tsdraft_deflate")
+pub fn deflate_pdf(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() == 0 || data.len() > PLOT_LIMIT + 1 || data[0] > 9 { return 0 }
+    let stream = std.compress.deflate.deflate_zlib_level(data[1..], data[0])
+    if stream.len() > out.len() { return 0 }
+    std.slice.copy_bytes(mut out, stream).to_u32()
+}
+
+test "complete document ABI rejects invalid lengths and leaves extra capacity alone" {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(0)
+    data.push_u32_le(1)
+    data.push_u32_le(0xffffffff)
+    let picture = b"<svg data-layout=\"L1\" data-paper=\"ANSI A\" data-picture=\"3\" viewBox=\"0 -8 11 8\"></svg>"
+    data.push_u32_le(picture.len().to_u32())
+    data.push_bytes(picture)
+    let out = [0x99u8; 2048]
+    let n = plot(data, mut out).to_u64()
+    assert n > 200 && n < out.len() && out[n] == 0x99
+    assert std.bytes.eq(out[0..8], b"%PDF-1.7")
+    assert plot(data, mut out[0..n - 1]) == 0
+    let raw = data.view_of()
+    for i in 0..raw.len() { assert plot(raw[0..i], mut out) == 0 }
+    assert deflate_pdf(b"\x0a", mut out) == 0
+    assert deflate_pdf(b"\x01", mut out) == 8
+}

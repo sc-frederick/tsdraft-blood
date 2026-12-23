@@ -123,6 +123,8 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
 /** Internal alternate file writer. Object numbers are reserved before use and
  * may arrive out of order. Each plot owns one instance. */
 export interface PdfAssembly {
+  /** Run user callbacks outside a synchronous renderer's shared layout state. */
+  outside?<T>(callback: T): T;
   /** A complete vector sheet. No resource is reserved until the whole sheet succeeds. */
   vectors?(
     body: string,
@@ -1253,8 +1255,8 @@ class PdfWriter {
     assembly?: PdfAssembly,
   ) {
     this.assembly = assembly;
-    this.deflate = deflate;
-    this.missing = missing;
+    this.deflate = assembly?.outside ? assembly.outside(deflate) : deflate;
+    this.missing = assembly?.outside ? assembly.outside(missing) : missing;
     this.files = isObjectOrArray(fonts) ? fonts : undefined;
     this.title = isString(title) ? title : undefined;
 

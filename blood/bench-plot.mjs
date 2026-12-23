@@ -3,23 +3,39 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { cpus } from "node:os";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import * as tsdraft from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
+const native = nativeEngine();
+const wasm = await wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)));
+const pictures = permit.layouts.map(({ name }) => tsdraft.toSVG(permit, { layout: name, xrefs }));
+const plot = (engine, deflate) => engine.toPDF(permit, { deflate, xrefs });
+const fromPictures = (engine, deflate) => engine.svgToPDF(pictures, { deflate });
+const reference = plot(tsdraft, deflateSync);
+
 const engines = [
-  ["TypeScript", tsdraft],
-  ["Blood native", nativeEngine()],
-  ["Blood Wasm", await wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)))],
+  ["TypeScript", tsdraft, deflateSync, reference],
+  ["Blood native", native, deflateSync, reference],
+  ["Blood Wasm", wasm, deflateSync, reference],
 ];
 
-const pictures = permit.layouts.map(({ name }) => tsdraft.toSVG(permit, { layout: name, xrefs }));
-const options = { deflate: deflateSync };
-const plot = (engine) => engine.toPDF(permit, { ...options, xrefs });
-const fromPictures = (engine) => engine.svgToPDF(pictures, options);
-const reference = plot(tsdraft);
+if (process.argv.includes("--blood-deflate")) {
+  // The compressed bytes can differ. Rebuild the control in TypeScript with
+  // individually verified streams and compare the *entire* PDF on every run.
+  const compressed = plot(tsdraft, (raw) => {
+    const bytes = native.deflatePDF(raw);
+    assert.deepEqual(inflateSync(bytes), Buffer.from(raw));
+
+    return bytes;
+  });
+
+  engines.push(["Blood native + Blood deflate", native, native.deflatePDF, compressed]);
+  engines.push(["Blood Wasm + Blood deflate", wasm, wasm.deflatePDF, compressed]);
+}
+
 const warmups = 3;
 const rounds = 15;
 
@@ -36,11 +52,11 @@ for (const run of [plot, fromPictures]) {
   for (let round = 0; round < warmups + rounds; round++) {
     for (let offset = 0; offset < engines.length; offset++) {
       const index = (round + offset) % engines.length;
-      const [engine, api] = engines[index];
+      const [engine, api, deflate, expected] = engines[index];
       const start = performance.now();
-      const output = run(api);
+      const output = run(api, deflate);
       const elapsed = performance.now() - start;
-      assert.deepEqual(output, reference, engine + " " + run.name);
+      assert.deepEqual(output, expected, engine + " " + run.name);
 
       if (round >= warmups) samples[index].push(elapsed);
     }
@@ -49,6 +65,8 @@ for (const run of [plot, fromPictures]) {
   for (const [index, [engine]] of engines.entries()) {
     const times = samples[index].sort((a, b) => a - b);
     const medianMs = times[Math.floor(times.length / 2)];
-    console.log(JSON.stringify({ test: run.name, engine, medianMs, times }));
+    console.log(
+      JSON.stringify({ test: run.name, engine, medianMs, bytes: engines[index][3].length, times }),
+    );
   }
 }

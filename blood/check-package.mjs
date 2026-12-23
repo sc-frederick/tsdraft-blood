@@ -122,6 +122,8 @@ export { createSession, toPNG, fromBytes, dxf };
       assert.deepEqual(api[key](bytes, change, read), expected);
     }
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
+    const pictures = [api.toSVG(sheet, { layout: "A" })];
+    assert.deepEqual(api.svgToPDF(pictures), original.svgToPDF(pictures));
     const special = api.toSVG(sheet, {layout:"A"}).replace(/<circle [^>]*\\/>/, '<g opacity="0.25"><path d="M 0 0 L 1 1" stroke="#000000"/></g>');
     assert.deepEqual(api.svgToPDF([special], {fonts:{}}), original.svgToPDF([special], {fonts:{}}));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
@@ -143,6 +145,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "paragraph_layout",
     "lint",
     "vectors",
+    "plot",
     "fields",
     "object_read",
     "quick",
