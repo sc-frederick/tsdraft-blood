@@ -1,0 +1,154 @@
+namespace tsdraft
+
+// A plot has no raster or frame for media without usable geometry. This
+// is narrower than lint: a bad relative path or a negative image width
+// does not make the image disappear. Leave such cases to the host.
+priv fn live_svg_drawable(e: std.json.DocNode,pdf: bool) -> bool {
+    if !lint_file_string(e,"path") || !lint_file_pair(e,"at") { return false }
+    if e.get("rotation") is .Some(rotation) && rotation.as_f64().is_none() { return false }
+    if pdf {
+        if e.get("page") is .Some(page) && !page.is_str() { return false }
+        if !lint_file_pair(e,"pageSize") || cad_num(e,"scale",1.0) == 0.0 { return false }
+        if e.get("scale") is .Some(scale) && scale.as_f64().is_none() { return false }
+        let size = cad_point(e,"pageSize")
+        if size.x <= 0.0 || size.y <= 0.0 { return false }
+    } else {
+        if !lint_file_pair(e,"pixels") || cad_num(e,"width") == 0.0 || cad_num(e,"height") == 0.0 { return false }
+        let size = cad_point(e,"pixels")
+        if !lint_int(size.x,1.0,2147483647.0) || !lint_int(size.y,1.0,2147483647.0) { return false }
+    }
+    if e.get("clip") is .Some(clip) {
+        if !clip.is_array() || clip.len() < 2 { return false }
+        let it = clip.elems()
+        while it.next(clip) is .Some(point) { if !model_tuple(point,2) { return false } }
+    }
+    true
+}
+
+// An image is transparent only for boolean true. Inversion is tested
+// only when there is a clip, and follows JavaScript's truth test there.
+priv fn live_svg_flags(e: std.json.DocNode,pdf: bool) -> str {
+    let out = DxJson {}
+    let it = e.fields()
+    while it.next(e) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        if key == "transparent" && !pdf { out.flag(key,v.as_bool() ?? false) }
+        else if key == "invertClip" {
+            if e.get("clip").is_some() {
+                let empty = v.is_str() && (v.as_str() ?? "").is_empty()
+                out.flag(key,!v.is_null() && !empty && (v.as_bool() ?? true) && (v.as_f64() ?? 1.0) != 0.0)
+            }
+        } else { out.put(key,standard_raw(v)) }
+    }
+    out.json()
+}
+
+// Keep a second copy with empty slots so data-entity indices, including
+// those shown by a viewport, still name the caller's original entities.
+// Only this walk can create a slot. Caller-supplied nulls fail validation.
+priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64) -> (str,str) fails { DrawingError } {
+    if !n.is_object() || left == 0 { fail drawing_error("Expected a bounded SVG space") }
+    left -= 1
+    let blocks = root && (cad_count(n,"blocks") > 0 || cad_count(n,"xrefs") > 0)
+    let checked = DxJson {}
+    let shown = DxJson {}
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        let key = f.key_str()
+        let list = f.value
+        if !list.is_array() || (key != "entities" && !(root && key == "layouts")) {
+            let value = standard_raw(list)
+            checked.put(key,value)
+            shown.put(key,value)
+            continue
+        }
+        let kept: Vec<str> = []
+        let placed: Vec<str> = []
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if key != "entities" {
+                let (a,b) = live_svg_space(e,false,mut left)?
+                kept.push(move a)
+                placed.push(move b)
+                continue
+            }
+            if !e.is_object() || left == 0 { fail drawing_error("Expected a bounded SVG entity list") }
+            left -= 1
+            let kind = cad_str(e,"kind")
+            let pdf = kind == "underlay"
+            let media = pdf || kind == "image"
+            if media && !live_svg_drawable(e,pdf) {
+                // Even a malformed underlay in model space can turn
+                // off viewport culling of nested inserts.
+                if pdf && blocks { fail drawing_error("Ambiguous underlay visibility in blocks") }
+                // A visible, unculled image still writes a line, and
+                // possibly an opacity group, even without geometry.
+                let slot = DxJson {}
+                let layer = e.get("layer") ?? fail drawing_error("Expected a layer")
+                if !layer.is_str() { fail drawing_error("Expected a layer name") }
+                slot.put("layer",standard_raw(layer))
+                if e.get("transparency") is .Some(alpha) {
+                    if (alpha.as_u64() ?? 91) > 90 && (alpha.as_str() ?? "") != "ByBlock" {
+                        fail drawing_error("Invalid image transparency")
+                    }
+                    slot.put("transparency",standard_raw(alpha))
+                }
+                placed.push(slot.json())
+                continue
+            }
+            let value = if media { live_svg_flags(e,pdf) } else { standard_raw(e) }
+            kept.push(value.clone())
+            placed.push(move value)
+        }
+        checked.array(key,kept)
+        shown.array(key,placed)
+    }
+    (checked.json(),shown.json())
+}
+
+priv fn live_svg_picture(doc: std.json.Doc,refs: [u8],files: [u8],node: std.json.DocNode) -> str fails { DrawingError } {
+    let json = if refs.len == 0 { "{}" } else { std.text.from_utf8_slice(refs) ?? fail drawing_error("Invalid SVG library") }
+    let library = std.json.Doc.parse_with(json,std.json.ParseOptions { surrogates: .Reject }) ?? fail drawing_error("Invalid SVG xrefs")
+    export_refs(library.root(),1,true)?
+    let assets: Option<std.json.Doc> = .None
+    let raw = std.text.from_utf8_slice(files) ?? fail drawing_error("Invalid SVG files")
+    if files.len > 0 { assets = .Some(export_assets(raw)?) }
+    let layout: Option<str> = .None
+    if node.get("layout") is .Some(name) { layout = .Some(name.as_str() ?? fail drawing_error("Invalid layout")) }
+    let options = scene_options(node)?
+    model_svg_with_refs(doc,layout,library,assets,options,true)?
+}
+
+priv fn live_svg_model(text: str,refs: [u8],files: [u8],node: std.json.DocNode) -> str fails { DrawingError } {
+    let doc = model_document(text,false) ?? fail drawing_error("Invalid SVG drawing")
+    if validate_model(doc).is_empty() && (try export_check(doc,true)).is_ok() {
+        return live_svg_picture(doc,refs,files,node)?
+    }
+    if text.len() > 4194304 { fail drawing_error("Unvalidated SVG drawing exceeds 4 MiB") }
+    let left: u64 = 65536
+    let (filtered,slots) = live_svg_space(doc.root(),true,mut left)?
+    let checked = decode_model(filtered) ?? fail drawing_error("Invalid live SVG model")
+    export_check(checked,true)?
+    let shown = read_json(slots)?
+    live_svg_picture(shown,refs,files,node)?
+}
+
+// Only public RangeErrors are final. A failure to represent the drawing
+// or a renderer limit is a refusal, handled with the original live data.
+priv fn live_svg_input(text: str,refs: [u8],files: [u8],node: std.json.DocNode) -> str fails { DrawingError } {
+    live_svg_model(text,refs,files,node) catch {
+        DrawingError { message } => {
+            let error = DxJson {}
+            if message == "The drawing has no layout named ${cad_str(node,"layout")}" {
+                error.text("rangeError","The drawing has no layout named ${rp_raw(node,"layout")}")
+            } else if message == SCENE_WINDOW_ERROR ||
+                message == "ink must be an RGB color, three whole numbers from 0 to 255" ||
+                message == "background must be an RGB color, three whole numbers from 0 to 255" ||
+                message.starts_with("The file of the image ") || message.starts_with("The picture of page ") {
+                error.text("rangeError",message)
+            } else { fail drawing_error(message) }
+            error.json()
+        }
+    }
+}

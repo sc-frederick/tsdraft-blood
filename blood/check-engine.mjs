@@ -77,6 +77,8 @@ import { checkSVGParser } from "./check-svg-parser.mjs";
 import { checkLintFields } from "./check-lint-fields.mjs";
 import { checkLintScaled } from "./check-lint-scaled.mjs";
 import { checkLintInput } from "./check-lint-input.mjs";
+import { checkLintLive } from "./check-lint-live.mjs";
+import { checkLiveRender } from "./check-live-render.mjs";
 import { checkLintContext } from "./check-lint-context.mjs";
 import { checkLint } from "./check-lint.mjs";
 import { checkModel } from "./check-model.mjs";
@@ -147,6 +149,8 @@ async function checkedEngine(call) {
   checkPartAPI(call);
   await checkReachAPI(call);
   checkLintInput(call);
+  checkLintLive(call);
+  checkLiveRender(call);
   checkLintFields(call);
   checkLintScaled(call);
   checkLintContext(call);

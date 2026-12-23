@@ -1,9 +1,10 @@
 // One dispatch per document for ordinary data. Never call user code to
 // produce a snapshot. On refusal the caller has the original live drawing,
 // including its callbacks and any fields that don't travel in JSON.
-import { isBoolean, isPlainRecord, isString } from "../src/guards.ts";
+import { isBoolean, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
 import { base64, base64Length } from "../src/raster.ts";
 import { drawingBytes, xrefBytes, isProxy } from "./dwg-snapshot.mjs";
+import { liveView, mediaSnapshot } from "./live-svg.mjs";
 import { outputBytes } from "./export-model.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -55,8 +56,8 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
     return encode(file);
   }
 
-  function copy(map, convert) {
-    if (map === undefined) return;
+  function copy(map, convert, media = false) {
+    if (map === undefined || (media && budget.live && !isObjectOrArray(map))) return;
 
     if (isProxy?.(map) || !isPlainRecord(map)) throw unread;
     const result = [];
@@ -100,9 +101,9 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
   }
 
   return {
-    images: copy(images, encode),
+    images: copy(images, encode, true),
     fonts: copy(fonts, encode),
-    underlays: copy(underlays, (pages) => copy(pages, page)),
+    underlays: copy(underlays, (pages) => copy(pages, page, true), true),
     shx: copy(shx, glyphs),
   };
 }
@@ -196,6 +197,20 @@ function prepare(drawing, options, format, compress) {
 
   const { xrefs, images, underlays, fonts, shx, deflate, version: _version, ...display } = options;
   const settings = { format, ...display, byNameOnly: true, compress: deflate === compress };
+
+  if (format === "svg") {
+    settings.live = true;
+
+    if (settings.view !== undefined) settings.view = liveView(settings.view, settingsLimit);
+
+    // A layout uses the sheet's plot style and lineweights.
+    if (settings.layout !== undefined) {
+      delete settings.background;
+      delete settings.ink;
+      delete settings.strokeWidth;
+    }
+  }
+
   const flags = drawingBytes(settings, { omitUndefined: true, limit: settingsLimit });
 
   if (!flags) return;
@@ -204,7 +219,16 @@ function prepare(drawing, options, format, compress) {
   const svg = format === "svg" || format === "pictures";
   const checkSharedSplines = svg && xrefs === undefined && options.layout === undefined;
   const picture = svg ? { inserts: 0 } : undefined;
-  const source = drawingBytes(drawing, { omitUndefined, checkSharedSplines, picture });
+  const capture = { omitUndefined, checkSharedSplines, picture };
+  let source = drawingBytes(drawing, capture);
+
+  if (!source && format === "svg") {
+    const copy = mediaSnapshot(drawing);
+
+    if (!copy) return;
+    picture.inserts = 0;
+    source = drawingBytes(copy, capture);
+  }
 
   if (!source) return;
 
@@ -221,6 +245,11 @@ function prepare(drawing, options, format, compress) {
   }
 
   if (xrefs !== undefined && !refs) return;
+
+  if (format === "svg" && (images !== undefined || underlays !== undefined)) {
+    budget ??= { left: libraryLimit, count: 0, pageBytes: new Set() };
+    budget.live = true;
+  }
 
   const assets =
     images === undefined && underlays === undefined && fonts === undefined && shx === undefined
@@ -287,6 +316,17 @@ export function liveOutput(call, compress) {
 
     if (format === "pictures") return pictures(bytes);
 
-    return format === "pdf" ? bytes : decoder.decode(bytes);
+    if (format === "pdf") return bytes;
+    const result = decoder.decode(bytes);
+
+    if (format === "svg" && result.startsWith("{")) {
+      const failure = JSON.parse(result);
+
+      if (isString(failure.rangeError)) throw new RangeError(failure.rangeError);
+
+      return;
+    }
+
+    return result;
   };
 }

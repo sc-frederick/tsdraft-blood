@@ -112,16 +112,15 @@ export function lintContext(options, drawing) {
     if (Object.keys(options).some((key) => !supported.has(key))) return;
 
     for (const key of supported) if (key in options && !Object.hasOwn(options, key)) return;
-    const { standard, discipline, version, xrefs, shx, sheets } = options;
+    const { standard, version, xrefs, shx, sheets } = options;
+    // Without a standard there are no discipline-specific rules.
+    const discipline = standard === undefined ? undefined : options.discipline;
 
     if (version !== undefined && version !== "R12" && version !== "R2018") return;
 
     if (
       discipline !== undefined &&
-      (!isString(discipline) ||
-        !discipline.isWellFormed() ||
-        discipline.length > 65536 ||
-        standard === undefined)
+      (!isString(discipline) || !discipline.isWellFormed() || discipline.length > 65536)
     )
       return;
     const settings = { standard, discipline, version };
@@ -131,7 +130,20 @@ export function lintContext(options, drawing) {
 
     if (sheets !== undefined) data.sheets = sheets;
 
-    if (xrefs !== undefined) data.xrefs = xrefs;
+    if (xrefs !== undefined) {
+      // The loader builds dictionaries without a prototype. Copy only the
+      // outer map, after verifying every property is a plain data property.
+      // Keep the actual drawings for the ancestry comparison below.
+      if (
+        isProxy &&
+        !isProxy(xrefs) &&
+        isObjectOrArray(xrefs) &&
+        Object.getPrototypeOf(xrefs) === null
+      ) {
+        if (!isPlainRecord(xrefs) || Object.keys(xrefs).length > 16384) return;
+        data.xrefs = { ...xrefs };
+      } else data.xrefs = xrefs;
+    }
 
     if (shx !== undefined) {
       const records = library(shx);
