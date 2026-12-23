@@ -51,6 +51,7 @@ import { editBuilderAPI } from "./edit-builder.mjs";
 import { pictureAPI } from "./picture-api.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
+import { authorAPI } from "./author-api.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -108,6 +109,7 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_author",
   "tsdraft_markup",
   "tsdraft_auxiliary",
   "tsdraft_picture",
@@ -228,13 +230,13 @@ export function createEngine(call) {
     ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...authorAPI(call),
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...pictureAPI(call),
     ...editBuilderAPI(call),
     ...additionsAPI(call),
     ...copyAPI(call),
-    ...scalarAPI(call),
     ...cliOptionsAPI(call),
     ...protocolAPI(call),
     ...changesAPI(call),
@@ -245,6 +247,7 @@ export function createEngine(call) {
     ...editAuditAPI(call),
     ...questionsAPI(call),
     ...leaderAPI(call),
+    ...scalarAPI(call),
     ...layoutAPI(call),
     ...mediaAPI(call),
     ...tableAPI(call),

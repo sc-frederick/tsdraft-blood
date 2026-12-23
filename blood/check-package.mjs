@@ -19,7 +19,8 @@ const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: project, encoding: 
 function checkCalls() {
   const calls = read("calls").split("\n");
   assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
-  assert.ok(calls.includes("tsdraft_render"), "Blood rendered SVG");
+  assert.ok(calls.includes("tsdraft_author"), "Blood built the line");
+  assert.ok(calls.includes("tsdraft_output"), "Blood rendered the drawing");
 }
 
 try {
@@ -111,6 +112,11 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.deepEqual(Object.keys(api), Object.keys(original));
     assert.equal(dxf, original.toDXF(drawing));
     assert.equal(api.toSVG(drawing), original.toSVG(drawing));
+    const indirect = { ...drawing, get entities(){return drawing.entities;} };
+    assert.equal(api.toSVG(indirect), original.toSVG(drawing));
+    assert.equal(api.leaderArrowheadInfo("open"), original.leaderArrowheadInfo("open"));
+    assert.ok(api.createDrawing() instanceof api.DrawingBuilder);
+    assert.ok(new api.DrawingBuilder() instanceof original.DrawingBuilder);
     assert.deepEqual(await api.readDXF(dxf), await original.readDXF(dxf));
     const plan = api.createDrawing();
     plan.line([0, 0], [4, 5]);
@@ -163,6 +169,8 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "output",
+    "scalar",
+    "render",
     "dwg",
     "measure",
     "curves",

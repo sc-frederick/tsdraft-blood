@@ -49,6 +49,7 @@ priv fn lint_arc_dimension(n: std.json.DocNode, angular: bool, s: LintDimStyle, 
     let start = 0.0
     let sweep = 0.0
     let length = 0.0
+    let bisector = 0.0
     if angular {
         let first = lint_relative(lint_point(n,"from"), center)
         let second = lint_relative(lint_point(n,"to"), center)
@@ -82,6 +83,7 @@ priv fn lint_arc_dimension(n: std.json.DocNode, angular: bool, s: LintDimStyle, 
         if reach <= 0.0 { return RULE_ARC_LENGTH_NO_REACH }
         if (reach-radius).abs() <= 1e-6 * std.num.max(1.0, radius) { return RULE_ARC_LENGTH_ON_ARC }
         length = radius * sweep * LINT_RADIANS
+        bisector = start + sweep / 2.0
         if sweep < 90.0 - 1e-6 / LINT_RADIANS {
             if reach < radius { return RULE_ARC_LENGTH_INSIDE_SHORT }
             let axis = lint_ray(start + sweep / 2.0)
@@ -95,19 +97,78 @@ priv fn lint_arc_dimension(n: std.json.DocNode, angular: bool, s: LintDimStyle, 
     }
     let size = s.arrow * scale
     if s.closed && size >= 2.0 * reach { return RULE_ANGULAR_ARROWS_LONG }
-    // With inside, unbroken text a closed mark shortens the dimension arc
-    // by the angle subtended by its chord at each end. Centered or outside
-    // text can break the arc and reverse the marks, requiring a full layout.
-    if centered || s.outside || !s.simple || scale <= 0.0 || scale > 1e15 || reach > 1e15 ||
+    if !s.simple || scale <= 0.0 || scale > 1e15 || reach > 1e15 ||
         lint_hypot(center) > 1e15 || (s.closed && size > 0.0 && size < 1e-12 * (reach + lint_hypot(center))) {
         log.complete = false
         return ""
     }
-    let chord = if s.closed && size > 0.0 { 2.0 * js_asin(size / (2.0 * reach)) / LINT_RADIANS } else { 0.0 }
-    let from = lint_angle(start + chord)
-    let to = lint_angle(start + sweep - chord)
-    if lint_same_angle(from, to) && lint_angle(to-from) > 180.0 { return RULE_ANGULAR_ARC_LOST }
-    if angular { return "" }
+    let problem = lint_arc_pieces(n, s, LintArc { start, sweep, reach, bisector, length, angular, centered, scale }, mut log)
+    if !problem.is_empty() || !log.complete || angular { return problem }
     if lint_written(length) == 0.0 { return RULE_ALIGNED_ZERO }
     lint_digit_problem(length * s.measurement, s)
+}
+
+@derive(Copy)
+priv struct LintArc {
+    priv start: f64,
+    priv sweep: f64,
+    priv reach: f64,
+    // The middle of the arc measured, which its text stands on.
+    priv bisector: f64,
+    priv length: f64,
+    priv angular: bool,
+    priv centered: bool,
+    priv scale: f64,
+}
+
+priv fn lint_arc_lost(from: f64, to: f64) -> bool {
+    let a = lint_angle(from)
+    let b = lint_angle(to)
+    lint_same_angle(a, b) && lint_angle(b-a) > 180.0
+}
+
+// A closed mark shortens the arc by the angle its chord spans at each end. A
+// centered text breaks it in two. Where the marks have no room they turn
+// outward, each with a tail, and leave the arc whole between them.
+priv fn lint_arc_pieces(n: std.json.DocNode, s: LintDimStyle, a: LintArc, mut log: LintLog) -> str {
+    let size = s.arrow * a.scale
+    let gap = s.gap * a.scale
+    let finish = a.start + a.sweep
+    let tail = if size > 0.0 { 2.0 * js_asin(std.num.min(1.0, size / (2.0 * a.reach))) / LINT_RADIANS } else { 0.0 }
+    let chord = if s.closed { tail } else { 0.0 }
+    if !a.centered && !s.outside {
+        return if lint_arc_lost(a.start + chord, finish - chord) { RULE_ANGULAR_ARC_LOST } else { "" }
+    }
+    let measured = if a.angular {
+        "${s.prefix}${cad_angle_text(a.sweep * LINT_RADIANS, s.angle_units, s.angle_precision, s.angle_zeros)}${s.suffix}"
+    } else { "" }
+    let (text, below) = if a.angular { lint_label_texts(n, measured) } else { lint_dim_texts(n, s, a.length * s.measurement) }
+    let box = lint_dimension_box(if below.is_empty() { text } else { "$text\\P$below" }, s, a.scale, mut log)
+    if !log.complete { return "" }
+    // A symbol before the text is counted on both sides of it.
+    let before = if !a.angular && s.symbol_before { 3.6 * (box.y / 2.0) } else { 0.0 }
+    let room = a.reach * a.sweep * LINT_RADIANS
+    let needs = box.x + 2.0 * before + 2.0 * gap
+    let marks = if s.closed { 2.0 * size } else { 0.0 }
+    let flipped = size > 0.0 && (a.centered || s.closed) && room <= needs + marks
+    let broken = a.centered && !flipped && below.is_empty()
+    let near = js_asin(std.num.min(1.0, (gap + box.x / 2.0) / a.reach)) / LINT_RADIANS
+    let far = js_asin(std.num.min(1.0, (gap + box.x / 2.0 + before) / a.reach)) / LINT_RADIANS
+    let lost = false
+    if flipped {
+        lost = lint_arc_lost(a.start - chord - tail, a.start - chord) || lint_arc_lost(finish + chord, finish + chord + tail) ||
+            lint_arc_lost(a.start, finish)
+    } else if broken {
+        let turned = a.bisector - 90.0
+        let against = (((cad_read_angle(turned) - turned) % 360.0 + 540.0) % 360.0 - 180.0).abs() > 90.0
+        let middle = a.start + a.sweep / 2.0
+        lost = lint_arc_lost(a.start + chord, middle - (if against { far } else { near })) ||
+            lint_arc_lost(middle + (if against { near } else { far }), finish - chord)
+    } else { lost = lint_arc_lost(a.start + chord, finish - chord) }
+    if lost { return RULE_ANGULAR_ARC_LOST }
+    if s.outside && room <= needs { return RULE_ANGULAR_TEXT_OUT }
+    if flipped && a.sweep + 2.0 * (chord + tail) >= 360.0 { return RULE_ANGULAR_TAILS_MEET }
+    if broken && far + chord > a.sweep / 2.0 + 1e-9 { return RULE_ANGULAR_CENTERED_SHORT }
+    if a.centered && !below.is_empty() { return RULE_ANGULAR_CENTERED_BELOW }
+    ""
 }

@@ -9,6 +9,7 @@ import { layerKey } from "../src/layers.ts";
 import { STANDARD_FONT, STANDARD_TEXT_STYLE } from "../src/fonts.ts";
 import { written } from "../src/format.ts";
 import { isString } from "../src/guards.ts";
+import { authoredPrototype } from "./author-api.mjs";
 import { drawingBytes, isProxy, readBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -124,7 +125,8 @@ function requestFor(d, read, callouts, options) {
   if (
     !d ||
     isProxy?.(d) ||
-    Object.getPrototypeOf(d) !== DrawingBuilder.prototype ||
+    (Object.getPrototypeOf(d) !== DrawingBuilder.prototype &&
+      !authoredPrototype(Object.getPrototypeOf(d))) ||
     get(read, "format") !== READ_FORMAT ||
     Object.hasOwn(d, "build") ||
     DrawingBuilder.prototype.build !== build ||

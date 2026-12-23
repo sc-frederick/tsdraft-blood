@@ -1,0 +1,190 @@
+namespace tsdraft
+
+// What a cell's automatic fit needs to know of a block, worked out once in
+// definition order: an upper bound of its size about its base, which also
+// bounds a rotated or unevenly scaled child, and a size it surely has. A
+// block with neither can still draw at a scale only full layout knows.
+@derive(Copy)
+priv struct LintFitBounds {
+    priv diameter: f64,
+    priv span: f64,
+    // An insert can give its attributes other words, so they are held apart:
+    // the most a letter of them takes, and the size of their default words.
+    priv letter: f64 = 0.0,
+    priv words: f64 = 0.0,
+    priv drawn: bool = false,
+}
+
+// A bound of 1e-4 or more keeps a fitted scale far below the 1e100 lint
+// refuses. A block that draws nothing keeps a scale of 1.
+priv fn lint_fits(b: LintFitBounds) -> bool {
+    !b.drawn || std.num.max(b.span, b.words) >= 1e-4
+}
+
+@derive(Copy)
+priv struct LintFitWords {
+    priv reach: f64,
+    priv letter: f64,
+    priv span: f64,
+}
+
+// No font draws a letter, its slant or its line spacing near 30 heights.
+// Codes that change a paragraph's height, width or tabs are left to layout.
+// A plain letter or digit always has ink, a tenth of its height or more.
+priv fn lint_fit_words(n: std.json.DocNode, index: LintIndex, mut log: LintLog) -> Option<LintFitWords> {
+    if n.get("columns").is_some() { return .None }
+    let value = lint_str(n, "value")
+    let paragraph = lint_str(n, "kind") == "paragraph"
+    let height = lint_num(n, "height", 0.0)
+    let shown = false
+    let plain = !value.contains("%%")
+    let code = false
+    let letters: f64 = 2.0
+    for c in value.chars() {
+        letters += 1.0
+        if code {
+            if c == 'H' || c == 'W' || c == 'T' || c == 'p' { return .None }
+            if c != 'P' { plain = false }
+            code = false
+        } else if paragraph && c == '\\' { code = true }
+        else if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { shown = true }
+    }
+    let key = rule_name(lint_str(n, "style"), mut log)
+    let factors = index.style_factors.get_cloned(key.key) ?? LintPoint { x: 1.0, y: 0.0 }
+    let letter = 30.0*height*std.num.max(1.0, factors.x)
+    .Some(LintFitWords { letter, span: if shown && plain { 0.1*height } else { 0.0 },
+        reach: letter*letters + lint_num(n, "width", 0.0) })
+}
+
+// The points of a polyline or a hatch's loop. An arc between two of them
+// strays from the first by no more than its chord times 1 + its bulge.
+priv fn lint_fit_points(n: std.json.DocNode, base: LintPoint) -> LintPoint {
+    let .Some(points) = n.get("points") else { return LintPoint { x: 0.0, y: 0.0 } }
+    let radius = 0.0
+    let span = 0.0
+    let chord = 0.0
+    let first: Option<LintPoint> = .None
+    let last = base
+    let it = points.elems()
+    while it.next(points) is .Some(v) {
+        let p = LintPoint { x: lint_xy(v, 0), y: lint_xy(v, 1) }
+        radius = std.num.max(radius, lint_hypot(LintPoint { x: p.x-base.x, y: p.y-base.y }))
+        if first is .Some(q) {
+            span = std.num.max(span, lint_hypot(LintPoint { x: p.x-q.x, y: p.y-q.y }))
+            chord = std.num.max(chord, lint_hypot(LintPoint { x: p.x-last.x, y: p.y-last.y }))
+        } else { first = .Some(p) }
+        last = p
+    }
+    let bulge = 0.0
+    if n.get("bulges") is .Some(list) {
+        let values = list.elems()
+        while values.next(list) is .Some(v) { bulge = std.num.max(bulge, (v.as_f64() ?? 0.0).abs()) }
+    }
+    if bulge > 0.0 { radius += std.num.max(chord, span)*(1.0 + bulge) }
+    LintPoint { x: radius, y: span }
+}
+
+priv fn lint_fit_bound(block: std.json.DocNode, id: u64, index: LintIndex, mut log: LintLog) -> Option<LintFitBounds> {
+    let .Some(list) = block.get("entities") else { return .None }
+    let base = index.bases[id]
+    let radius = 0.0
+    let span = 0.0
+    let drawn = false
+    let items = list.elems()
+    while items.next(list) is .Some(n) {
+        let kind = lint_str(n,"kind")
+        drawn = drawn || kind != "insert"
+        let field = match kind { "circle" | "arc" | "ellipse" => "center", "line" => "from", _ => "at" }
+        let p = lint_point(n, field)
+        let distance = lint_hypot(LintPoint { x: p.x-base.x, y: p.y-base.y })
+        match kind {
+            "point" => { radius = std.num.max(radius, distance) },
+            "circle" | "arc" => {
+                let r = lint_num(n,"radius",0.0)
+                if r <= 0.0 { return .None }
+                radius = std.num.max(radius, distance + r)
+                if kind == "circle" { span = std.num.max(span, 2.0*r) }
+                else {
+                    let sweep = author_turn(lint_num(n,"endAngle",0.0) - lint_num(n,"startAngle",0.0))
+                    span = std.num.max(span, if sweep >= 180.0 { r } else { r*sweep/180.0 })
+                }
+            },
+            "ellipse" => {
+                let long = lint_hypot(lint_point(n,"majorAxis"))
+                radius = std.num.max(radius, distance + long)
+                if n.get("startParameter").is_none() { span = std.num.max(span, long) }
+            },
+            "line" => {
+                let q = lint_point(n,"to")
+                let length = lint_hypot(LintPoint { x: q.x-p.x, y: q.y-p.y })
+                radius = std.num.max(radius, distance + length)
+                span = std.num.max(span, length)
+            },
+            "polyline" | "wipeout" => {
+                let widest = lint_num(n,"width",0.0)
+                if n.get("widths") is .Some(widths) {
+                    let pairs = widths.elems()
+                    while pairs.next(widths) is .Some(w) { widest = std.num.max(widest, std.num.max(lint_xy(w, 0), lint_xy(w, 1))) }
+                }
+                let box = lint_fit_points(n, base)
+                radius = std.num.max(radius, box.x + widest)
+                span = std.num.max(span, box.y)
+            },
+            "hatch" => {
+                let .Some(loops) = n.get("loops") else { return .None }
+                let it = loops.elems()
+                while it.next(loops) is .Some(boundary) {
+                    let box = lint_fit_points(boundary, base)
+                    radius = std.num.max(radius, box.x)
+                    span = std.num.max(span, box.y)
+                }
+            },
+            "text" | "paragraph" => {
+                let .Some(w) = lint_fit_words(n, index, mut log) else { return .None }
+                radius = std.num.max(radius, distance + w.reach)
+                span = std.num.max(span, w.span)
+            },
+            "insert" => {
+                let key = rule_name(lint_str(n,"block"), mut log)
+                let .Some(i) = index.ids.get_cloned("block/${key.key}") else { return .None }
+                if i >= index.fit_bounds.len() { return .None }
+                let .Some(child) = index.fit_bounds[i] else { return .None }
+                let scale = lint_insert_scale(n)
+                let low = std.num.min(scale.x.abs(), scale.y.abs())
+                let high = std.num.max(scale.x.abs(), scale.y.abs())
+                if low < 1e-4 || high > 1e4 { return .None }
+                let reach = child.diameter
+                let least = std.num.max(child.span, child.words)
+                if n.get("attributes") is .Some(values) {
+                    least = child.span
+                    for m in model_members(values) {
+                        let cursor = m.cursor
+                        let .Some(f) = cursor.next(values) else { continue }
+                        let words = f.value.as_str() ?? ""
+                        for code in ["\\H", "\\W", "\\T", "\\p"] { if words.contains(code) { return .None } }
+                        reach = std.num.max(reach, child.diameter + child.letter*(words.len() + 2).to_f64())
+                    }
+                }
+                drawn = drawn || child.drawn
+                radius = std.num.max(radius, distance + high*reach)
+                span = std.num.max(span, low*least)
+            },
+            _ => return .None,
+        }
+    }
+    let letter = 0.0
+    let words = 0.0
+    if block.get("attributes") is .Some(tags) {
+        let it = tags.elems()
+        while it.next(tags) is .Some(n) {
+            let .Some(w) = lint_fit_words(n, index, mut log) else { return .None }
+            let p = lint_point(n,"at")
+            radius = std.num.max(radius, lint_hypot(LintPoint { x: p.x-base.x, y: p.y-base.y }) + w.reach)
+            drawn = true
+            letter = std.num.max(letter, w.letter)
+            words = std.num.max(words, w.span)
+        }
+    }
+    if radius > 1e8 { return .None }
+    .Some(LintFitBounds { diameter: 2.0*radius, span, letter, words, drawn })
+}

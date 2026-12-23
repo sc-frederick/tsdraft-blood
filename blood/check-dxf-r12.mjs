@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createDrawing } from "../src/drawing.ts";
 import { toDXF } from "../src/dxf.ts";
 import { DrawingError } from "../src/lint.ts";
+import { toSVG } from "../src/svg.ts";
+import { toPDF } from "../src/pdf.ts";
 
 export function checkDXFR12(engine) {
   function check(drawing) {
@@ -49,6 +51,64 @@ export function checkDXFR12(engine) {
   sample.text([2, 2], "微".repeat(512), { rotation: 0.0000001 });
   const drawing = sample.build();
   check(drawing);
+
+  const defaults = {
+    ...drawing,
+    layers: drawing.layers.map((layer) => ({
+      ...layer,
+      linetype: "Continuous",
+      lineweight: "Default",
+      plot: true,
+      off: false,
+      locked: false,
+      frozen: false,
+    })),
+    entities: drawing.entities.map((entity) => ({
+      ...entity,
+      color: "ByLayer",
+      transparency: "ByLayer",
+      linetype: "BYLAYER",
+      lineweight: "ByLayer",
+      linetypeScale: 1,
+      ...(entity.kind === "text" && { style: "STANDARD", align: "left", valign: "baseline" }),
+    })),
+  };
+
+  check(defaults);
+  assert.equal(engine.dxfJSON(JSON.stringify(defaults)), toDXF(defaults));
+  const options = { background: [19, 11, 7], strokeWidth: 2, margin: 1, plotTransparency: true };
+
+  for (const settings of [{}, options]) {
+    const expected = toSVG(defaults, settings);
+    assert.equal(engine.svgJSON(JSON.stringify(defaults), settings), expected);
+    assert.equal(engine.toSVG(defaults, settings), expected);
+  }
+
+  assert.throws(() => engine.toPDF(defaults), /There is no layout to plot/);
+
+  // A DXF target does not constrain display. Unknown viewport layers use
+  // the default pen, and a missing block leaves an empty group.
+  const loose = {
+    ...empty,
+    dxf: "R12",
+    layouts: [
+      {
+        name: "A",
+        paper: "ANSI A",
+        viewports: [
+          { layer: "FRAME", corner: [1, 1], width: 5, height: 4, center: [0, 0], ratio: 1 },
+        ],
+        entities: [{ kind: "insert", layer: "0", block: "PENDING", at: [2, 1], id: "legend" }],
+      },
+    ],
+  };
+
+  reject(loose);
+  const sheet = { layout: "A" };
+  assert.equal(engine.toSVG(loose, sheet), toSVG(loose, sheet));
+  assert.equal(engine.svgJSON(JSON.stringify(loose), sheet), toSVG(loose, sheet));
+  assert.deepEqual(engine.toPDF(loose), toPDF(loose));
+  assert.deepEqual(engine.plotJSON(JSON.stringify(loose)), toPDF(loose));
   assert.equal(engine.toDXF(drawing), toDXF(drawing));
   assert.equal(engine.toDXF(empty, { version: "R12" }), toDXF(empty, { version: "R12" }));
   assert.equal(engine.toDXF(empty), toDXF(empty));

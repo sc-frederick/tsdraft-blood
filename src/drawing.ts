@@ -3723,6 +3723,53 @@ type EntityStyle = Pick<Line, "linetype" | "lineweight" | "linetypeScale">;
 /** A function whose call `holdCall` finds on the stack. */
 type Method = Parameters<typeof holdCall>[0];
 
+// Geometry can be prepared by the engine selected for this constructor.
+// The builder owns mutations, style lookups and call sites. A declined
+// request runs the original constructor once, inside the same transaction.
+type GeometryArgument =
+  | Point
+  | readonly Point[]
+  | readonly HatchLoop[]
+  | readonly string[]
+  | number
+  | string
+  | boolean;
+
+interface GeometryContext {
+  readonly pattern?: (name: string) => HatchPattern | undefined;
+  readonly textStyle?: (name: string) => TextStyle | undefined;
+  readonly tableStyle?: TableStyle;
+  readonly textStyles?: readonly TextStyle[];
+  readonly blocks?: readonly string[];
+  readonly leaderStyle?: (name: string) => LeaderStyle | undefined;
+}
+
+type GeometryOptions = EntityGiven | R12Dimensions | R12Leaders | undefined;
+
+type MakeGeometry = (
+  method: string,
+  dxf: DxfVersion,
+  layer: string,
+  args: readonly GeometryArgument[],
+  options: GeometryOptions,
+  context?: GeometryContext,
+) => Entity | undefined;
+
+interface GeometryMaker {
+  readonly make: MakeGeometry;
+  readonly calls: readonly Method[];
+}
+
+const geometryMakers = new WeakMap<typeof DrawingBuilder, GeometryMaker>();
+
+/** @internal Bind a geometry implementation to one engine's builder class. */
+export function registerGeometry(
+  constructor: typeof DrawingBuilder,
+  geometry: GeometryMaker,
+): void {
+  geometryMakers.set(constructor, geometry);
+}
+
 /** A block while its `draw` runs. */
 interface OpenBlock {
   readonly name: string;
@@ -3968,8 +4015,11 @@ export class DrawingBuilder<
   /** What the file an edit adds to holds, by table and `layerKey`: each is the file's as it is. */
   readonly #file: FileKeys | undefined;
   #current = "0";
+  readonly #geometry: MakeGeometry | undefined;
 
   constructor(options: DrawingOptions<V, S, Z, D> = {}) {
+    const geometry = geometryMakers.get(new.target);
+    this.#geometry = geometry?.make;
     const units = options.units ?? "in";
 
     if (!UNITS.includes(units)) throw new Error(`Unknown units: ${JSON.stringify(units)}`);
@@ -3991,7 +4041,7 @@ export class DrawingBuilder<
     } catch (thrown) {
       // SAFETY: a call site is read from the stack, where the constructor is as a method is.
       const constructed = DrawingBuilder.prototype.constructor as Method;
-      throw located(thrown, [createDrawing, constructed], {});
+      throw located(thrown, geometry?.calls ?? [createDrawing, constructed], {});
     }
 
     const scale: unknown = options.linetypeScale;
@@ -4055,7 +4105,7 @@ export class DrawingBuilder<
       } catch (thrown) {
         // SAFETY: the stack locates a constructor by its function, like any method.
         const constructed = DrawingBuilder.prototype.constructor as Method;
-        throw located(thrown, [createDrawing, constructed], {});
+        throw located(thrown, geometry?.calls ?? [createDrawing, constructed], {});
       }
     }
   }
@@ -4552,7 +4602,7 @@ export class DrawingBuilder<
     to: Point,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("line", options, () => ({
+    return this.#add("line", options, this.#geometry && [from, to], () => ({
       kind: "line",
       layer: this.#current,
       from: pt(from),
@@ -4579,7 +4629,7 @@ export class DrawingBuilder<
     closed = false,
     options: PolylineOptions<V, T, W, L, I, Z, P, N, R, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("polyline", options, () => {
+    return this.#add("polyline", options, this.#geometry && [points, closed], () => {
       if (points.length < 2) refuse("geometry", "A polyline needs at least 2 points");
 
       // An options object here is the commonest wrong call, and lint would only see a bad `closed`.
@@ -4619,7 +4669,7 @@ export class DrawingBuilder<
     height: Positive<H>,
     options: RectOptions<V, T, LW, L, I, Z, P, R, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("rect", options, () => {
+    return this.#add("rect", options, this.#geometry && [corner, width, height], () => {
       const [x, y] = pt(corner);
       const w = positive(width, "width");
       const h = positive(height, "height");
@@ -4673,7 +4723,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as CloudOptions;
 
-    return this.#add("cloud", o, () => {
+    return this.#add("cloud", o, this.#geometry && [outline], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.polylines);
 
       if (outline.length < 3) refuse("geometry", "A cloud's outline needs at least 3 points");
@@ -4726,7 +4776,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = (options ?? {}) as DonutOptions;
 
-    return this.#add("donut", o, () => {
+    return this.#add("donut", o, this.#geometry && [center, outside], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.polylines);
       const [x, y] = pt(center);
       const across = positive(outside, "outside");
@@ -4805,7 +4855,7 @@ export class DrawingBuilder<
     boundary: readonly Point[] | readonly HatchLoop[],
     options: HatchOptions<V, T, W, L, I, Z, P, S, G, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("hatch", options, () => {
+    return this.#add("hatch", options, this.#geometry && [boundary], () => {
       if (this.dxf === "R12") refuse("hatch", R12_ONLY.hatches);
 
       if (!Array.isArray(boundary))
@@ -4920,7 +4970,7 @@ export class DrawingBuilder<
     points: readonly Point[],
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("wipeout", options, () => {
+    return this.#add("wipeout", options, this.#geometry && [points], () => {
       if (this.dxf === "R12") refuse("wipeout", R12_ONLY.hatches);
 
       if (!Array.isArray(points) || points.length < 3)
@@ -4969,7 +5019,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as ImageOptions;
 
-    return this.#add("image", o, () => {
+    return this.#add("image", o, this.#geometry && [path, at], () => {
       if (this.dxf === "R12") refuse("image", R12_ONLY.images);
       const pathProblem = imagePathProblem(path);
 
@@ -5053,7 +5103,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as UnderlayOptions;
 
-    return this.#add("underlay", o, () => {
+    return this.#add("underlay", o, this.#geometry && [path, at], () => {
       if (this.dxf === "R12") refuse("underlay", R12_ONLY.underlays);
       const pathProblem = underlayPathProblem(path);
 
@@ -5217,7 +5267,7 @@ export class DrawingBuilder<
     radius: Positive<R>,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("circle", options, () => ({
+    return this.#add("circle", options, this.#geometry && [center, radius], () => ({
       kind: "circle",
       layer: this.#current,
       center: pt(center),
@@ -5242,7 +5292,7 @@ export class DrawingBuilder<
     I extends string = string,
     P extends string = string,
   >(at: Point, options: PointOptions<V, T, W, L, I, Z, P, X> = {}): this {
-    return this.#add("point", options, () => {
+    return this.#add("point", options, this.#geometry && [at], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.points);
       const rotation = options.rotation === undefined ? 0 : turn(num(options.rotation, "rotation"));
 
@@ -5276,24 +5326,29 @@ export class DrawingBuilder<
     endAngle: number,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("arc", options, () => {
-      const start = turn(num(startAngle, "startAngle"));
-      const end = turn(num(endAngle, "endAngle"));
+    return this.#add(
+      "arc",
+      options,
+      this.#geometry && [center, radius, startAngle, endAngle],
+      () => {
+        const start = turn(num(startAngle, "startAngle"));
+        const end = turn(num(endAngle, "endAngle"));
 
-      if (start === end) refuse("geometry", "An arc's start and end angles must differ");
-      const problem = arcProblem(start, end);
+        if (start === end) refuse("geometry", "An arc's start and end angles must differ");
+        const problem = arcProblem(start, end);
 
-      if (problem) refuse("geometry", problem);
+        if (problem) refuse("geometry", problem);
 
-      return {
-        kind: "arc",
-        layer: this.#current,
-        center: pt(center),
-        radius: positive(radius, "radius"),
-        startAngle: start,
-        endAngle: end,
-      };
-    });
+        return {
+          kind: "arc",
+          layer: this.#current,
+          center: pt(center),
+          radius: positive(radius, "radius"),
+          startAngle: start,
+          endAngle: end,
+        };
+      },
+    );
   }
 
   /**
@@ -5321,7 +5376,7 @@ export class DrawingBuilder<
     ratio: EllipseRatio<R>,
     options: EllipseOptions<V, T, W, L, I, Z, P, O, X> & ColorInput<O> = {},
   ): this {
-    return this.#add("ellipse", options, () => {
+    return this.#add("ellipse", options, this.#geometry && [center, majorAxis, ratio], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
       const axis = pt(majorAxis);
       const { startParameter, endParameter } = options;
@@ -5371,7 +5426,7 @@ export class DrawingBuilder<
     options?: SplineOptions<V, T, W, L, I, Z, P, S, E, C, O, X> & ColorInput<O>,
   ): this;
   spline(fitPoints: FitPoints<readonly Point[]>, options: SplineGiven = {}): this {
-    return this.#add("spline", options, () => {
+    return this.#add("spline", options, this.#geometry && [fitPoints], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
 
       if (!Array.isArray(fitPoints))
@@ -5432,7 +5487,7 @@ export class DrawingBuilder<
     options?: ControlSplineOptions<V, T, W, L, I, Z, P, D, K, C, H, O, X> & ColorInput<O>,
   ): this;
   controlSpline(controlPoints: readonly Point[], options: ControlSplineGiven = {}): this {
-    return this.#add("controlSpline", options, () => {
+    return this.#add("controlSpline", options, this.#geometry && [controlPoints], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
 
       if (!Array.isArray(controlPoints))
@@ -5534,13 +5589,18 @@ export class DrawingBuilder<
       Standard | undefined
     > = {},
   ): this {
-    return this.#add("text", options, () => ({
-      kind: "text",
-      layer: this.#current,
-      // SAFETY: the other types are messages that make a literal a compile error; a value of any
-      // shape is checked field by field below, as one from plain JavaScript is.
-      ...this.#textFields(at, value, options as TextOptions),
-    }));
+    return this.#add(
+      "text",
+      options,
+      this.#geometry && !this.#standard ? [at, value] : undefined,
+      () => ({
+        kind: "text",
+        layer: this.#current,
+        // SAFETY: the other types are messages that make a literal a compile error; a value of any
+        // shape is checked field by field below, as one from plain JavaScript is.
+        ...this.#textFields(at, value, options as TextOptions),
+      }),
+    );
   }
 
   /**
@@ -5597,11 +5657,16 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as ParagraphOptions;
 
-    return this.#add("paragraph", o, () => {
-      if (this.dxf === "R12") refuse("paragraph", R12_ONLY.paragraphs);
+    return this.#add(
+      "paragraph",
+      o,
+      this.#geometry && !this.#standard ? [value] : undefined,
+      () => {
+        if (this.dxf === "R12") refuse("paragraph", R12_ONLY.paragraphs);
 
-      return this.#paragraph(value, o);
-    });
+        return this.#paragraph(value, o);
+      },
+    );
   }
 
   /** Checks a paragraph and returns it on the current layer. */
@@ -6047,7 +6112,7 @@ export class DrawingBuilder<
     at: Point,
     options: InsertOptions<S, I, Z, C> & ColorInput<C> = {},
   ): this {
-    return this.#add("insert", options, () => this.#placed(block, at, options));
+    return this.#add("insert", options, undefined, () => this.#placed(block, at, options));
   }
 
   /** Checks an insert of a block or an xref, and returns it on the current layer. */
@@ -6436,7 +6501,7 @@ export class DrawingBuilder<
       | LinearDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("linearDimension", options, () => {
+    return this.#add("linearDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as LinearDimensionOptions | undefined;
@@ -6502,7 +6567,7 @@ export class DrawingBuilder<
       | AlignedDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("alignedDimension", options, () => {
+    return this.#add("alignedDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as AlignedDimensionOptions | undefined;
@@ -6539,7 +6604,7 @@ export class DrawingBuilder<
         ? R12Dimensions
         : RadiusDimensionOptions<S, T, I, C> & ColorInput<C>,
   ): this {
-    return this.#add("radiusDimension", options, () =>
+    return this.#add("radiusDimension", options, undefined, () =>
       this.#radial("radius-dimension", center, point, options),
     );
   }
@@ -6564,7 +6629,7 @@ export class DrawingBuilder<
         ? R12Dimensions
         : DiameterDimensionOptions<S, T, I, C> & ColorInput<C>,
   ): this {
-    return this.#add("diameterDimension", options, () =>
+    return this.#add("diameterDimension", options, undefined, () =>
       this.#radial("diameter-dimension", center, point, options),
     );
   }
@@ -6601,7 +6666,7 @@ export class DrawingBuilder<
       | JoggedRadiusDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("joggedRadiusDimension", options, () =>
+    return this.#add("joggedRadiusDimension", options, undefined, () =>
       this.#dimension(
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
@@ -6652,7 +6717,7 @@ export class DrawingBuilder<
       | AngularDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("angularDimension", options, () =>
+    return this.#add("angularDimension", options, undefined, () =>
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       this.#dimension(options as AngularDimensionOptions | undefined, (style, text) => ({
@@ -6702,7 +6767,7 @@ export class DrawingBuilder<
       | ArcLengthDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("arcLengthDimension", options, () =>
+    return this.#add("arcLengthDimension", options, undefined, () =>
       this.#dimension(
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
@@ -6750,7 +6815,7 @@ export class DrawingBuilder<
       | OrdinateDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("ordinateDimension", options, () => {
+    return this.#add("ordinateDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as OrdinateDimensionOptions | undefined;
@@ -7322,7 +7387,7 @@ export class DrawingBuilder<
    * ```
    */
   table(options: TableOptions): this {
-    return this.#add("table", options, () => this.#table(options));
+    return this.#add("table", options, undefined, () => this.#table(options));
   }
 
   /** Checks a table and what it names, and returns it. */
@@ -7353,6 +7418,16 @@ export class DrawingBuilder<
         "undefined-table-style",
         `Table style ${JSON.stringify(named)} is not defined. Define it with tableStyle() first`,
       );
+    }
+
+    if (this.#geometry && style) {
+      const table = this.#geometry("table", this.dxf, this.#current, [], given, {
+        tableStyle: style,
+        blocks: Array.from(this.#blocks.values(), (block) => block.name),
+        textStyles: [...this.#textStyles.values()],
+      });
+
+      if (table?.kind === "table") return table;
     }
 
     const problem = tableProblem(o, (name) => this.#blocks.has(layerKey(name)), style);
@@ -7441,7 +7516,16 @@ export class DrawingBuilder<
         ? R12Leaders
         : LeaderOptions<S, I, TS, H, AS, L, G, TO, W, C> & ColorInput<C>,
   ): this {
-    return this.#add("leader", options, () => this.#leader(text, options));
+    const args =
+      this.#geometry &&
+      !this.#standard &&
+      !this.#open &&
+      !this.#file &&
+      (isString(text) || Array.isArray(text))
+        ? [text]
+        : undefined;
+
+    return this.#add("leader", options, args, () => this.#leader(text, options));
   }
 
   static {
@@ -7449,7 +7533,7 @@ export class DrawingBuilder<
     madeLeader = (d, text, options) => d.#leader(text, options);
 
     drawnNote = (d, note, label) => {
-      d.#add(DrawingBuilder.prototype.paragraph, {}, () => {
+      d.#add(DrawingBuilder.prototype.paragraph, {}, undefined, () => {
         if (d.#open && label) refuse("paragraph", LABEL_IN_BLOCK);
 
         if (d.#open) refuse("leader", LEADER_IN_BLOCK);
@@ -8211,13 +8295,15 @@ export class DrawingBuilder<
           const { name, path, at } = block.xref;
           this.#defineXref(name, path, true);
           const border = idWith(`${open.name}.border`);
-          this.#add(method, border, () => this.#placed(name, at, border));
+          this.#add(method, border, undefined, () => this.#placed(name, at, border));
         }
 
         if (copied !== undefined) {
           index = target.length;
           const fields = idWith(`${open.name}.title-block`);
-          this.#add(method, fields, () => this.#placed(copied, [0, 0], { ...fields, attributes }));
+          this.#add(method, fields, undefined, () =>
+            this.#placed(copied, [0, 0], { ...fields, attributes }),
+          );
         }
       } catch (thrown) {
         // A refused insert leaves nothing on the layout.
@@ -8950,6 +9036,25 @@ export class DrawingBuilder<
     return shown;
   }
 
+  #geometryContext(call: string): GeometryContext | undefined {
+    if (call === "hatch") {
+      return { pattern: (name) => this.#patterns.get(layerKey(name))?.[0] };
+    }
+
+    if (call === "text" || call === "paragraph") {
+      return { textStyle: (name) => this.#textStyles.get(layerKey(name)) };
+    }
+
+    if (call === "leader") {
+      return {
+        leaderStyle: (name) => this.#leaderStyles.get(layerKey(name)),
+        textStyles: [...this.#textStyles.values()],
+      };
+    }
+
+    return undefined;
+  }
+
   /**
    * Checks the entity that `make` gives and the `EntityOptions` it was drawn with, whose type
    * parameters differ from method to method, and stores it. `method` is the builder method the
@@ -8957,7 +9062,8 @@ export class DrawingBuilder<
    */
   #add(
     call: (keyof DrawingBuilder & keyof typeof OPTION_KEYS) | Method,
-    options: EntityGiven | R12Dimensions | R12Leaders | undefined,
+    options: GeometryOptions,
+    args: readonly GeometryArgument[] | undefined,
     make: () => Entity,
   ): this {
     // Internal calls for a title block or a note pass the method to credit directly.
@@ -8981,10 +9087,22 @@ export class DrawingBuilder<
       const color = this.#color(o);
       const transparency = this.#transparency(o);
 
+      const prepared =
+        this.#geometry && args && isString(call)
+          ? this.#geometry(
+              call,
+              this.dxf,
+              this.#current,
+              args,
+              options,
+              this.#geometryContext(call),
+            )
+          : undefined;
+
       // SAFETY: an entity with an id, a view, a linetype, a lineweight, a color and a transparency
       // its checks passed is an entity of its kind.
       const made = {
-        ...make(),
+        ...(prepared ?? make()),
         ...named,
         ...this.#viewOf(o),
         ...this.#style(o),

@@ -1,0 +1,190 @@
+// A builder callback can read its own work, catch an error and continue.
+// Issue each command inside the original handle transaction. The backend
+// only sees plain inputs and never calls the user's code or holds references.
+import { DrawingBuilder as StandardBuilder, registerGeometry } from "../src/drawing.ts";
+import { isNumber, isObjectOrArray, isString } from "../src/guards.ts";
+import { textFontOf } from "../src/text-font.ts";
+import { isProxy, readBytes } from "./dwg-snapshot.mjs";
+import { requestBytes } from "./response.mjs";
+
+const prototypes = new WeakSet();
+const unavailable = Symbol("unavailable");
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function authoredPrototype(prototype) {
+  return (
+    prototypes.has(prototype) &&
+    Object.getPrototypeOf(prototype) === StandardBuilder.prototype &&
+    !Object.hasOwn(prototype, "build")
+  );
+}
+
+function field(o, key) {
+  if (!isObjectOrArray(o) || isProxy?.(o)) return unavailable;
+  const prop = Object.getOwnPropertyDescriptor(o, key);
+
+  if (!prop) return key in o ? unavailable : undefined;
+
+  return "value" in prop ? prop.value : unavailable;
+}
+
+function point(view, offset, p) {
+  if (isProxy?.(p) || !Array.isArray(p) || p.length !== 2) return false;
+  const x = field(p, 0);
+  const y = field(p, 1);
+
+  if (!isNumber(x) || !isNumber(y)) return false;
+  view.setFloat64(offset, x, true);
+  view.setFloat64(offset + 8, y, true);
+
+  return true;
+}
+
+// Fixed-width records keep the per-segment cost independent of the
+// number of digits in a coordinate. Nothing here coerces a JS value.
+function primitive(call, op, dxf, layer, args, options) {
+  const data = new Uint8Array(64);
+  const view = new DataView(data.buffer);
+
+  if (!point(view, 8, args[0])) return;
+  let start;
+  let end;
+  const radius = args[1];
+
+  if (op === 129) {
+    if (!point(view, 24, args[1])) return;
+  } else if (op === 130 || op === 131) {
+    if (!isNumber(radius)) return;
+    view.setFloat64(24, radius, true);
+
+    if (op === 131) {
+      if (!isNumber(args[2]) || !isNumber(args[3])) return;
+      view.setFloat64(32, args[2], true);
+      view.setFloat64(40, args[3], true);
+    }
+  } else if (op === 132) {
+    const rotation = field(options, "rotation");
+
+    if (rotation !== undefined && !isNumber(rotation)) return;
+    view.setFloat64(24, rotation ?? 0, true);
+  } else {
+    if (!point(view, 24, args[1]) || !isNumber(args[2])) return;
+    view.setFloat64(40, args[2], true);
+    start = field(options, "startParameter");
+    end = field(options, "endParameter");
+
+    if (start !== undefined || end !== undefined) {
+      if (!isNumber(start) || !isNumber(end)) return;
+      op = 134;
+      view.setFloat64(48, start, true);
+      view.setFloat64(56, end, true);
+    }
+  }
+
+  data[0] = op;
+  data[1] = dxf === "R12" ? 1 : 0;
+  const answer = call("tsdraft_author", data, 16, true);
+
+  if (answer?.length !== 16) return;
+  const result = new DataView(answer.buffer, answer.byteOffset, answer.byteLength);
+  const center = [view.getFloat64(8, true), view.getFloat64(16, true)];
+
+  if (op === 130) return { kind: "circle", layer, center, radius };
+  start = result.getFloat64(0, true);
+
+  if (op === 132) {
+    const dot = { kind: "point", layer, at: center };
+
+    return start === 0 ? dot : { ...dot, rotation: start };
+  }
+
+  end = result.getFloat64(8, true);
+
+  if (op === 131) return { kind: "arc", layer, center, radius, startAngle: start, endAngle: end };
+  const axis = [view.getFloat64(24, true), view.getFloat64(32, true)];
+
+  if (op === 129) return { kind: "line", layer, from: center, to: axis };
+  const ellipse = { kind: "ellipse", layer, center, majorAxis: axis, ratio: args[2] };
+
+  return op === 133 ? ellipse : { ...ellipse, startParameter: start, endParameter: end };
+}
+
+const compact = { line: 129, circle: 130, arc: 131, point: 132, ellipse: 133 };
+
+export function authorAPI(call) {
+  class DrawingBuilder extends StandardBuilder {}
+
+  function createDrawing(options) {
+    return new DrawingBuilder(options);
+  }
+
+  function make(op, dxf, layer, args, options, context) {
+    const code = compact[op];
+
+    if (code) return primitive(call, code, dxf, layer, args, options);
+    const req = { op, dxf, layer, args, options };
+
+    if (context?.pattern) {
+      const name = field(field(options, "pattern"), "name");
+
+      if (isString(name)) {
+        const pattern = context.pattern(name);
+
+        if (!pattern) return;
+        req.registeredPattern = pattern;
+      }
+    } else if (context?.textStyle) {
+      const name = field(options, "style");
+
+      if (name !== undefined) {
+        if (!isString(name)) return;
+        const style = context.textStyle(name);
+
+        if (style && textFontOf(style)) return;
+
+        if (style) req.textStyle = style;
+      }
+    } else if (context?.leaderStyle) {
+      const name = field(options, "style");
+
+      if (!isString(name)) return;
+      const style = context.leaderStyle(name);
+
+      if (!style) return;
+      req.leaderStyle = style;
+      req.textStyles = context.textStyles;
+    } else if (context?.tableStyle) {
+      req.tableStyle = context.tableStyle;
+      req.blocks = context.blocks;
+      req.textStyles = context.textStyles;
+    }
+
+    // An explicitly undefined table-cell field is visible to the schema.
+    const bytes = readBytes(req, op !== "table", undefined, 1024);
+
+    if (!bytes || bytes.length > 32 << 20) return;
+
+    const answer = requestBytes(
+      call,
+      "tsdraft_author",
+      bytes,
+      Math.max(bytes.length, 1024),
+      64 << 20,
+    );
+
+    if (!answer) return;
+
+    try {
+      const entity = JSON.parse(decoder.decode(answer));
+
+      if (entity?.layer === layer && isString(entity.kind)) return entity;
+    } catch {
+      return;
+    }
+  }
+
+  prototypes.add(DrawingBuilder.prototype);
+  registerGeometry(DrawingBuilder, { make, calls: [createDrawing, DrawingBuilder] });
+
+  return { createDrawing, DrawingBuilder };
+}

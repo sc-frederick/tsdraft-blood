@@ -1,0 +1,179 @@
+namespace tsdraft
+
+// Widths and holes are judged at DXF precision, but the resulting entity
+// retains the caller's numbers, even a tiny negative that writes as zero.
+priv fn abpath_number(n: std.json.DocNode) -> f64 fails { DrawingError } {
+    let x = n.as_f64() ?? fail drawing_error("Expected a path number")
+    if !(x.abs() < 1e100) { fail drawing_error("Path number out of range") }
+    x
+}
+
+priv fn abpath_width(n: std.json.DocNode) -> f64 fails { DrawingError } {
+    let x = abpath_number(n)?
+    if x < 0.0 && svg_written(x)? < 0.0 { fail drawing_error("Negative path width") }
+    x
+}
+
+priv fn abpath_point(n: std.json.DocNode) -> Point fails { DrawingError } {
+    if !n.is_array() || n.len() != 2 { fail drawing_error("Expected [x,y]") }
+    xy(abpath_number(n.at(0) ?? n)?, abpath_number(n.at(1) ?? n)?)
+}
+
+priv fn abpath_points(list: std.json.DocNode) -> Vec<Point> fails { DrawingError } {
+    let out: Vec<Point> = []
+    let it = list.elems()
+    while it.next(list) is .Some(p) { out.push(abpath_point(p)?) }
+    out
+}
+
+priv fn abpath_sides(mut entity: DxJson, o: std.json.DocNode, sides: u64) fails { DrawingError } {
+    if o.get("bulges") is .Some(list) {
+        if !list.is_array() || list.len() != sides { fail drawing_error("Give one bulge per side") }
+        let it = list.elems()
+        while it.next(list) is .Some(v) { let _ = abpath_number(v)? }
+        entity.put("bulges",standard_raw(list))
+    }
+    if o.get("widths") is .Some(list) {
+        if o.get("width").is_some() || !list.is_array() || list.len() != sides {
+            fail drawing_error("Give either width or one pair of widths per side")
+        }
+        let it = list.elems()
+        while it.next(list) is .Some(pair) {
+            if !pair.is_array() || pair.len() != 2 { fail drawing_error("Expected a pair of widths") }
+            let _ = abpath_width(pair.at(0) ?? pair)?
+            let _ = abpath_width(pair.at(1) ?? pair)?
+        }
+        entity.put("widths",standard_raw(list))
+    }
+}
+
+priv fn abpath_donut(mut d: DrawingBuilder, args: std.json.DocNode, o: std.json.DocNode) fails { DrawingError } {
+    let center = abpath_point(args.at(0) ?? args)?
+    let outside = abpath_number(args.at(1) ?? args)?
+    let _ = author_size(outside,"outside")?
+    let inside = if o.get("inside") is .Some(v) && !v.is_null() { abpath_width(v)? } else { 0.0 }
+    if inside >= outside { fail drawing_error("Donut hole must be smaller than the outside") }
+
+    // Use division by 100 as in the builder in drawing.ts. Multiplication
+    // by .01 can round the other way at the one percent cutoff.
+    let middle = (outside + inside) / 2.0
+    let width = (outside - inside) / 2.0
+    let left = xy(center.x - middle / 2.0,center.y)
+    let right = xy(center.x + middle / 2.0,center.y)
+    let chord = svg_written(right.x)? - svg_written(left.x)?
+    if (chord-middle).abs() > middle/100.0 || (svg_written(width)?-width).abs() > width/100.0 {
+        fail drawing_error("Donut loses precision")
+    }
+    if inside < 0.0 {
+        // The typed builder checks the unrounded hole. This one is zero
+        // as written, but still contributes to the two computed diameters.
+        d.polyline([left,right],PolylineOptions { closed:true,bulges:.Some([1.0,1.0]),width:.Some(width) })?
+    } else { d.donut(center,outside,inside)? }
+}
+
+priv fn abpath_cloud(mut d: DrawingBuilder, outline: std.json.DocNode, o: std.json.DocNode) fails { DrawingError } {
+    if !outline.is_array() || outline.len() < 3 || outline.len() > 10000 {
+        fail drawing_error("Invalid cloud outline")
+    }
+    let arc = abpath_number(o.get("arc") ?? fail drawing_error("Missing cloud arc"))?
+    let points = abpath_points(outline)?
+    let origin = points[0]
+    for i in 0..points.len() {
+        let p = points[i]
+        let q = points[(i+1)%points.len()]
+        let a = author_delta(p,origin)
+        let b = author_delta(q,origin)
+        // The typed cloud uses the original walls. Decline if translating
+        // to local coordinates and back would change the written walls,
+        // or a skipped edge would remain a wall in the crossing test.
+        if !author_same(p,xy(a.x+origin.x,a.y+origin.y))? ||
+            (svg_written(js_hypot(b.x-a.x,b.y-a.y))? == 0.0 && !author_same(p,q)?) {
+            fail drawing_error("Ambiguous cloud wall at six decimals")
+        }
+    }
+    d.cloud(points,arc)?
+}
+
+// The typed builder writes one complete entity in a private model. Keep
+// only its generated geometry, in the same field order as #polyline.
+priv fn abpath_generated(mut entity: DxJson, d: DrawingBuilder) fails { DrawingError } {
+    if d.model.len() != 1 { fail drawing_error("Expected a single path") }
+    let doc = read_json(d.model[0])?
+    let n = doc.root()
+    entity.put("points",rp_raw(n,"points"))
+    entity.flag("closed",cad_bool(n,"closed"))
+    entity.fields.push(rp_fields(n,["bulges","width"]))
+}
+
+priv fn abpath_polyline(mut entity: DxJson, mut d: DrawingBuilder, args: std.json.DocNode,
+    o: std.json.DocNode) -> bool fails { DrawingError } {
+    let list = args.at(0) ?? fail drawing_error("Missing polyline points")
+    if args.len() > 2 || !list.is_array() || list.len() < 2 || list.len() > 500000 {
+        fail drawing_error("Invalid polyline points")
+    }
+    let closed = if args.at(1) is .Some(v) { v.as_bool() ?? fail drawing_error("Expected closed boolean") } else { false }
+    if d.dxf == "R12" {
+        for field in ["bulges","width","widths","radius","linetypeGeneration"] {
+            if o.get(field).is_some() { fail drawing_error("Polyline options require R2018") }
+        }
+    }
+    let generate = if o.get("linetypeGeneration") is .Some(v) {
+        v.as_bool() ?? fail drawing_error("Expected linetypeGeneration boolean")
+    } else { false }
+    if o.get("radius") is .Some(v) {
+        if o.get("bulges").is_some() || o.get("widths").is_some() {
+            fail drawing_error("Rounded corners replace per-side options")
+        }
+        let r = abpath_number(v)?
+        d.polyline(abpath_points(list)?,PolylineOptions { closed,radius:.Some(r) })?
+        abpath_generated(mut entity,d)?
+    } else {
+        // Unchanged paths are common. Validate in place and retain the
+        // original number tokens, including -0, without a second point list.
+        let it = list.elems()
+        while it.next(list) is .Some(p) { let _ = abpath_point(p)? }
+        entity.put("points",standard_raw(list))
+        entity.flag("closed",closed)
+        abpath_sides(mut entity,o,if closed { list.len() } else { list.len()-1 })?
+    }
+    generate
+}
+
+priv fn ab_path(n: std.json.DocNode) -> str fails { DrawingError } {
+    let op = cad_str(n,"op")
+    let dxf = cad_str(n,"dxf")
+    let layer = n.get("layer") ?? fail drawing_error("Missing path layer")
+    let args = n.get("args") ?? fail drawing_error("Missing path arguments")
+    let o = n.get("options") ?? fail drawing_error("Missing path options")
+    if (dxf != "R12" && dxf != "R2018") || !layer.is_str() || !args.is_array() || !o.is_object() {
+        fail drawing_error("Invalid path request")
+    }
+    let d = DrawingBuilder { units:"in",dxf,scale:"1" }
+    let entity = DxJson {}
+    entity.text("kind","polyline")
+    entity.put("layer",standard_raw(layer))
+    let generate = false
+    if op == "polyline" {
+        generate = abpath_polyline(mut entity,mut d,args,o)?
+    } else {
+        if op == "rect" && args.len() == 3 {
+            let corner = abpath_point(args.at(0) ?? args)?
+            let w = abpath_number(args.at(1) ?? args)?
+            let h = abpath_number(args.at(2) ?? args)?
+            let style = PolylineOptions {}
+            if o.get("radius") is .Some(v) { style.radius = .Some(abpath_number(v)?) }
+            d.rect(corner,w,h,style)?
+        } else if op == "cloud" && args.len() == 1 && d.dxf == "R2018" {
+            abpath_cloud(mut d,args.at(0) ?? args,o)?
+        } else if op == "donut" && args.len() == 2 && d.dxf == "R2018" {
+            abpath_donut(mut d,args,o)?
+        } else { fail drawing_error("Invalid path operation") }
+        abpath_generated(mut entity,d)?
+    }
+    if (op == "polyline" || op == "cloud") && o.get("width") is .Some(width) {
+        let _ = abpath_width(width)?
+        entity.put("width",standard_raw(width))
+    }
+    if generate { entity.flag("linetypeGeneration",true) }
+    entity.json()
+}

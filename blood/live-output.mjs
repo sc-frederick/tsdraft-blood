@@ -106,9 +106,9 @@ function prepare(drawing, options, format, compress) {
 
   if (Object.getOwnPropertyDescriptor(drawing, "format")?.value !== 0) return;
 
-  if (Object.getOwnPropertyDescriptor(drawing, "dxf")?.value === "R12") return;
-
   if (format === "dxf") {
+    if (Object.getOwnPropertyDescriptor(drawing, "dxf")?.value === "R12") return;
+
     if (Object.keys(options).some((key) => key !== "version")) return;
 
     if (options.version !== undefined && options.version !== "R2018") return;

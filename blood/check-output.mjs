@@ -18,7 +18,9 @@ import {
 } from "../src/index.ts";
 import site, { intent } from "../examples/site-plan.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
+import { dimensionCases, dimensionProblems } from "./dimension-cases.mjs";
 import { outputAPI } from "./export-model.mjs";
+import { lintAPI } from "./lint.mjs";
 import { rasterSamples } from "./check-raster-samples.mjs";
 import { createEngine } from "./engine.mjs";
 
@@ -92,6 +94,21 @@ export function checkOutput(call) {
   compare(() => engine.toSVG(edit), toSVG(edit), "initial model");
   edit.entities[0].to[1] = 0.25;
   compare(() => engine.toSVG(edit), toSVG(edit), "changed model");
+
+  for (const [name, drawing] of Object.entries(dimensionCases())) {
+    const json = toJSON(drawing);
+    compare(() => engine.dxfJSON(json), toDXF(drawing), name + " DXF");
+    compare(() => engine.svgJSON(json), toSVG(drawing), name + " SVG");
+    const before = complete;
+    assert.deepEqual(engine.inspectTextJSON(json), inspectText(drawing), name + " texts");
+    assert.equal(complete, before + 1, "native inspection required for " + name);
+  }
+
+  const strict = lintAPI((...args) => call(...args) ?? assert.fail("native lint required"));
+
+  for (const drawing of dimensionProblems()) {
+    assert.deepEqual(strict.lintJSON(JSON.stringify(drawing)), lint(drawing));
+  }
 
   // Extra metadata can be cyclic and accessors can have side effects.
   const before = complete;

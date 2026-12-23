@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { DrawingError, fromJSON, lint } from "../src/index.ts";
+import { dimensionCases, dimensionProblems } from "./dimension-cases.mjs";
 import { lintAPI } from "./lint.mjs";
 
 const zero = { name: "0", color: 7 };
@@ -578,6 +579,8 @@ export function* lintCases() {
       { ...dimension, layer: "0", to: [1e50, 0] },
     ],
   };
+  yield* Object.values(dimensionCases());
+  yield* dimensionProblems();
 }
 
 function read(readJSON, json) {

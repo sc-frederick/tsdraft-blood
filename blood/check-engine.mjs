@@ -33,6 +33,7 @@ import { checkEditBuilder } from "./check-edit-builder.mjs";
 import { checkPictureAPI } from "./check-picture-api.mjs";
 import { checkAuxiliaryAPI } from "./check-auxiliary-api.mjs";
 import { checkMarkupAPI } from "./check-markup-api.mjs";
+import { checkAuthorAPI } from "./check-author-api.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
@@ -83,6 +84,7 @@ async function checkedEngine(call) {
   checkOutput(call);
   checkDWG(call);
   checkStandard(call);
+  checkAuthorAPI(call);
   await checkMarkupAPI(call);
   checkAuxiliaryAPI(call);
   await checkPictureAPI(call);
@@ -109,7 +111,24 @@ async function checkedEngine(call) {
   checkDefinitions(call);
   checkShxReader(call);
 
-  return tracedEngine(call);
+  // Both leader lookups also exist on the host. Verify the final engine
+  // dispatches them to Blood even when several adapters share a name.
+  const scalar = [];
+
+  const engine = tracedEngine((name, input, ...args) => {
+    const result = call(name, input, ...args);
+
+    if (name === "tsdraft_scalar" && result?.length) scalar.push(input[0]);
+
+    return result;
+  });
+
+  assert.equal(engine.leaderArrowheadInfo("open"), reference.LEADER_ARROWHEADS.open);
+  const tag = { kind: "line" };
+  assert.deepEqual(engine.heldByBlock([tag]), reference.heldByBlock([tag]));
+  assert.deepEqual(scalar, [6, 7]);
+
+  return engine;
 }
 
 const engines = [await nativeEngine(checkedEngine), await wasmEngine(wasm, checkedEngine)];

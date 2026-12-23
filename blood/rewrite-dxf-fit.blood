@@ -1,0 +1,69 @@
+namespace tsdraft
+
+// A style imported from a file can move text outside for some dimensions
+// but not others. Newly defined styles do not have these restrictions.
+priv fn rw_dxf_file_outside(s: std.json.DocNode, e: std.json.DocNode) -> bool fails { DrawingError } {
+    let move_code = cad_num(s, "textMove")
+    let closed = cad_str(s, "arrowheadBlock").is_empty()
+    if cad_num(s, "textInside") != 0.0 || !lint_int(move_code, 0.0, 2.0) ||
+        cad_num(s, "lineInside") != 1.0 || cad_num(s, "fitOrder", 3.0) != 3.0 ||
+        cad_num(s, "suppressOutsideLines") == 1.0 ||
+        (move_code == 1.0 && cad_num(s, "textVertical") == 0.0 && closed) ||
+        lint_written(cad_num(s, "arrowSize", 0.18)) >= 2.0*lint_written(cad_num(s, "textHeight", 0.18)) {
+        return false
+    }
+    let kind = cad_str(e, "kind")
+    let linear = kind == "linear-dimension" || kind == "aligned-dimension"
+    if !linear && move_code != 1.0 { return false }
+    if cad_num(s, "textLevelOutside", 1.0) != 1.0 { return true }
+    let angle = match kind {
+        "linear-dimension" | "aligned-dimension" => cad_course(e, kind == "aligned-dimension", "free")?.angle,
+        "angular-dimension" | "arc-length-dimension" => {
+            let arc = cad_sweep(e)?
+            arc.start + arc.sweep/2.0 - 90.0
+        },
+        "ordinate-dimension" => if cad_str(e, "axis") == "x" { 0.0 } else { 90.0 },
+        _ => cad_radial_course(e, false)?.angle,
+    }
+    lint_written(angle) % 180.0 == 0.0
+}
+
+// Both lint and DXF output consume a temporary drawing with just one
+// record per style. Never apply one entity's decision to a different one
+// when a space needs both placements for the same file style.
+priv fn rw_dxf_file_fits(read: std.json.DocNode, list: std.json.DocNode,
+    sources: std.BTreeMap<str, std.json.DocElems>, own: std.BTreeSet<str>,
+    mut w: RwDxfWork, checking: bool) -> std.BTreeMap<str, bool> fails { DrawingError } {
+    let fits: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let styles = cad_field(read, "dimensionStyles")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if !cad_str(e, "kind").ends_with("-dimension") { continue }
+        let id = "dimensionStyles:${cad_str(e, "style").ascii_upper_str()}"
+        if own.contains(id) { continue }
+        let cursor = sources.get_cloned(id) ?? fail drawing_error("Missing dimension style")
+        let s = cursor.next(styles) ?? fail drawing_error("Invalid dimension style")
+        w.steps += s.raw_bytes().len
+        if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many dimension style lookups") }
+        // The edit linter can report these settings after assigning handles.
+        // A direct rewrite must refuse them even without a prior lint call.
+        if !checking {
+            let vertical = cad_num(s, "textVertical")
+            if cad_num(s, "textJustification") != 0.0 ||
+                (e.get("textPlacement").is_none() && vertical != 0.0 && vertical != 1.0) {
+                fail drawing_error("Unsupported file dimension text placement")
+            }
+        }
+        let kind = cad_str(e, "kind")
+        if (kind == "linear-dimension" || kind == "aligned-dimension") && cad_num(s, "textLevelInside", 1.0) == 1.0 {
+            let c = cad_course(e, kind == "aligned-dimension", "free")?
+            if c.angle % 180.0 != 0.0 { fail drawing_error("Level dimension text needs the file's drawn angle") }
+        }
+        let outside = rw_dxf_file_outside(s, e)?
+        if fits.get_cloned(id) is .Some(previous) && previous != outside {
+            fail drawing_error("A file dimension style needs different placements in this space")
+        }
+        fits.insert(move id, outside)
+    }
+    fits
+}

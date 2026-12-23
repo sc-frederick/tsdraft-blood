@@ -308,6 +308,74 @@ try {
   );
   const line = { kind: "line", from: [1, 1], to: [3, 3], layer: "OUTLINE", id: "A" };
   const adding = (model, layouts = {}) => ({ additions: { model, layouts, definitions: {} } });
+  const dimensions = createDrawing({ units: "in" });
+  dimensions.layer("DIM");
+  dimensions.dimensionStyle({
+    name: "DIMS",
+    textHeight: 1,
+    arrowhead: "architectural-tick",
+    arrowSize: 0.25,
+    extensionOffset: 0.25,
+    extensionBeyond: 0.25,
+    textGap: 0.25,
+    precision: 0,
+    textFit: "leader",
+  });
+  const fitSource = toDXF(dimensions.build());
+  const fitRead = (source) => readDXF(source, { geometry: true });
+  const leader = await fitRead(fitSource);
+  const free = await fitRead(fitSource.replace("\r\n279\r\n1\r\n", "\r\n279\r\n2\r\n"));
+  assert.equal(free.dimensionStyles.find((s) => s.name === "DIMS").textMove, 2);
+  const dim = { layer: "DIM", style: "DIMS", text: "WIDE" };
+
+  for (const reach of [1, 8]) {
+    const at = [reach, reach];
+
+    const arcs = [
+      { ...dim, kind: "angular-dimension", vertex: [0, 0], from: [4, 0], to: [0, 4], at },
+      {
+        ...dim,
+        kind: "arc-length-dimension",
+        center: [0, 0],
+        radius: 4,
+        startAngle: 0,
+        endAngle: 90,
+        at,
+      },
+    ];
+
+    check("DIMTMOVE 2 arcs at " + reach, free, [], adding(arcs));
+    check("DIMTMOVE 1 arcs at " + reach, leader, [], adding(arcs));
+  }
+
+  const span = {
+    ...dim,
+    kind: "linear-dimension",
+    from: [0, 0],
+    to: [4, 0],
+    line: [0, 4],
+    id: "span",
+  };
+
+  const upright = { ...span, to: [0, 4], line: [6, 0], angle: 90, id: "upright" };
+  const level = await fitRead(fitSource.replace("\r\n74\r\n0\r\n", "\r\n"));
+  check("DIMTOH 1 upright", level, [], adding([upright]));
+  check("mixed DIMTOH 1 placement", level, [], adding([span, upright]), true);
+
+  for (const [label, before, after] of [
+    ["unknown DIMTMOVE", "279\r\n1", "279\r\n3"],
+    ["DIMJUST", "279\r\n1", "279\r\n1\r\n280\r\n2"],
+    ["DIMTAD", "77\r\n1", "77\r\n4"],
+    ["DIMTOFL", "172\r\n1", "172\r\n0"],
+    ["DIMSOXD", "174\r\n0", "174\r\n0\r\n175\r\n1"],
+    ["DIMATFIT", "279\r\n1", "279\r\n1\r\n289\r\n2"],
+    ["DIMGAP", "147\r\n0.25", "147\r\n0"],
+  ]) {
+    const file = fitSource.replace("\r\n" + before + "\r\n", "\r\n" + after + "\r\n");
+    assert.notEqual(file, fitSource, label);
+    check(label, await fitRead(file), [], adding([span]));
+  }
+
   check("duplicate id", r, [], adding([line, { ...line, id: "a" }]));
   check("cross space duplicate", r, [], adding([line], { "A-101": [line] }));
   check("missing layout", r, [], adding([], { "No sheet": [line] }));

@@ -57,11 +57,11 @@ function held(value, key) {
 function written(
   source,
   depth,
-  { omitUndefined = false, dictionaries = false, limit = most, stats },
+  { omitUndefined = false, dictionaries = false, limit = most, stats, initial = 65536 },
 ) {
   const names = new Map();
   let omitted = 0;
-  let out = new Uint8Array(Math.min(limit, 65536));
+  let out = new Uint8Array(Math.min(limit, initial));
   let at = 0;
 
   function reserve(size) {
@@ -257,10 +257,11 @@ export function plainBytes(value, limit = most) {
 
 // Readers return null-prototype count maps. Unlike authored diagrams, these
 // carry optional handles as own undefined properties as well as omitted ones.
-export function readBytes(read, omitUndefined = false, stats) {
+export function readBytes(read, omitUndefined = false, stats, initial) {
   return snapshot(read, deepestXrefs, attached, {
     limit: 64 * 1024 * 1024,
     dictionaries: true,
+    initial,
     stats,
     omitUndefined,
   });

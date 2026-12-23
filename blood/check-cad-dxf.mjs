@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { createDrawing, fromJSON, toDXF } from "../src/index.ts";
 import { PAPERS } from "../src/papers.ts";
 import { FONTS } from "../src/fonts.ts";
+import { dimensionCases } from "./dimension-cases.mjs";
 
 // Some builders continue after an intermediate check. Snapshot each model
 // at that point so the standalone reader and writer test the same files.
@@ -418,6 +419,8 @@ for (const [i, arrowhead] of ["architectural-tick", "oblique"].entries()) {
 }
 
 fixture("architectural and oblique ticks", ticks.build());
+
+for (const [name, drawn] of Object.entries(dimensionCases())) fixture(name, drawn);
 
 plan.tableStyle({
   name: "Schedule",

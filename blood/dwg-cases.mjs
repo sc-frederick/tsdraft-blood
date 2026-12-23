@@ -1,5 +1,6 @@
 // Small drawings that between them hold each kind of entity, style and object of a DWG.
 import { createDrawing } from "../src/index.ts";
+import { dimensionCases } from "./dimension-cases.mjs";
 
 const layers = [
   { name: "0", color: 7 },
@@ -417,17 +418,11 @@ function tables() {
   return d.build();
 }
 
-/** Drawings that Blood doesn't write yet, so their files still come from TypeScript. */
+/** Drawings that Blood doesn't write, so their files still come from TypeScript. */
 export function standardCases() {
-  const outside = createDrawing();
-  outside.dimensionStyle({ ...dimensioned, name: "Out", precision: 2, textFit: "outside" });
-  outside.linearDimension([0, 0], [0.2, 0], [0, 1], { style: "Out" });
+  const note = on({ kind: "paragraph", at: [0, 0], height: 1, value: "A" });
 
-  const placed = createDrawing();
-  placed.dimensionStyle({ ...dimensioned, name: "D", precision: 2 });
-  placed.linearDimension([0, 0], [6, 0], [0, 1], { style: "D", textAt: [2, 3] });
-
-  return { "text outside": outside.build(), "placed text": placed.build() };
+  return { "a paragraph past what Blood lays out": base({ entities: [{ ...note, width: 1e16 }] }) };
 }
 
 export function dwgCases() {
@@ -450,5 +445,6 @@ export function dwgCases() {
     dimensions: dimensions(),
     leaders: leaders(),
     tables: tables(),
+    ...dimensionCases(),
   };
 }
