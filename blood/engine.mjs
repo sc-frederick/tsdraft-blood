@@ -1,5 +1,6 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
+import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
@@ -8,6 +9,8 @@ import { readDXF } from "./dxf-read.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { objectReader } from "./object-read.mjs";
 import { geometryAPI } from "./geometry.mjs";
+import { layoutWithCodes, measured } from "../src/paragraphs.ts";
+import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
@@ -27,6 +30,9 @@ export const symbols = [
   "tsdraft_curves",
   "tsdraft_object_read",
   "tsdraft_measure",
+  "tsdraft_operators",
+  "tsdraft_path",
+  "tsdraft_paragraph",
   "tsdraft_container",
   "tsdraft_sections",
   "tsdraft_objects",
@@ -78,8 +84,32 @@ export function createEngine(call) {
     return toDXFR12(drawing, call);
   }
 
-  function render(drawing, options) {
-    return toSVG(drawing, options, call);
+  const codes = paragraphAPI(call);
+  const layoutParagraph = (p) => layoutWithCodes(p, codes.parseParagraph);
+  const layoutDimensionText = (p) => layoutWithCodes(p, codes.parseParagraph, "dimension");
+
+  // Sheet labels, dimensions and table cells repeat across viewports. Keep
+  // parsed codes private to one plot. Layout still uses each instance's style.
+  function renderer() {
+    const labels = new Map();
+    let remaining = 65536;
+
+    function parse(value) {
+      if (!isString(value) || value.length > 256) return codes.parseParagraph(value);
+      const held = labels.get(value);
+
+      if (held) return held;
+      const parsed = codes.parseParagraph(value);
+
+      if (labels.size < 2048 && remaining >= value.length) {
+        remaining -= value.length;
+        labels.set(value, parsed);
+      }
+
+      return parsed;
+    }
+
+    return (drawing, options) => toSVG(drawing, options, call, parse);
   }
 
   function assembly() {
@@ -91,6 +121,12 @@ export function createEngine(call) {
     ...geometryAPI(call),
     ...curvesAPI(call),
     ...measureAPI(call),
+    ...codes,
+    layoutParagraph,
+    layoutDimensionText,
+    layoutCellText: (p) => layoutWithCodes(p, codes.parseParagraph, "cell"),
+    measureParagraph: (p) => measured(p, layoutParagraph(p)),
+    measureDimensionText: (p) => measured(p, layoutDimensionText(p)),
     compressPage,
     decompressPage,
     toDWG(drawing) {
@@ -110,7 +146,9 @@ export function createEngine(call) {
     readDXF(input, options) {
       return readDXF(input, options, call);
     },
-    toSVG: render,
+    toSVG(drawing, options) {
+      return renderer()(drawing, options);
+    },
     toDXFR12: r12,
     toDXF(drawing, options = {}) {
       const version = options.version === undefined ? drawing?.dxf : options.version;
@@ -118,7 +156,7 @@ export function createEngine(call) {
       return version === "R12" ? r12(drawing) : toDXFR2018(drawing, options, call);
     },
     toPDF(drawing, options = {}) {
-      return plotPDF(drawing, options, assembly(), render);
+      return plotPDF(drawing, options, assembly(), renderer());
     },
     svgToPDF(pictures, options = {}) {
       return plotPictures(pictures, options, assembly());

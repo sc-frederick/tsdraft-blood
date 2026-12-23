@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { readDWG, toDWG } from "../src/index.ts";
+import * as reference from "../src/index.ts";
+
 import { readContainer } from "../src/read/dwg/container.ts";
 import site from "../examples/site-plan.ts";
 import permit from "../examples/plan-set/set.ts";
@@ -16,10 +17,13 @@ import { checkGeometry } from "./check-geometry.mjs";
 import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
+import { checkParagraph } from "./check-paragraph.mjs";
+import { checkPath } from "./check-path.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
+const { readDWG, toDWG } = reference;
 const wasm = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
 
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
@@ -39,6 +43,29 @@ for (const engine of engines) {
   checkMeasure(engine);
   checkDecode(engine);
   checkDXFR12(engine);
+  checkParagraph(engine);
+
+  for (const value of [
+    "",
+    "Note",
+    "Line 1\\PLine 2",
+    "a {\\H0.6x;small} fraction \\S1/2;",
+    "a".repeat(650),
+  ]) {
+    const note = { value, at: [0, 1], rotation: 15, height: 0.25, width: 2 };
+
+    for (const key of [
+      "measureParagraph",
+      "layoutParagraph",
+      "layoutCellText",
+      "layoutDimensionText",
+      "measureDimensionText",
+    ]) {
+      assert.deepEqual(engine[key](note), reference[key](note), key);
+    }
+  }
+
+  checkPath(engine);
   checkPDF(engine);
 }
 

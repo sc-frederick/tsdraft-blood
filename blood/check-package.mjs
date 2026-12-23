@@ -100,13 +100,15 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.deepEqual(await api.readDXF(dxf), await original.readDXF(dxf));
     const plan = api.createDrawing();
     plan.line([0, 0], [4, 5]);
-    plan.layout("A", { paper: "ANSI A" }, () => plan.circle([1, 1], 0.25));
+    plan.layout("A", { paper: "ANSI A" }, () => { plan.circle([1, 1], 0.25); plan.rect([1, 1], 2, 3); });
     const sheet = plan.build();
     assert.equal(api.toDXF(sheet), original.toDXF(sheet));
     const dwg = api.toDWG(sheet);
     assert.deepEqual(dwg, original.toDWG(sheet));
     assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
+    assert.deepEqual(api.ellipsePoint([0, 0], [3, 0], 0.5, 0), original.ellipsePoint([0, 0], [3, 0], 0.5, 0));
+    assert.deepEqual(api.parseParagraph("sample"), original.parseParagraph("sample"));
     assert.equal(api.lineSpacing(2), original.lineSpacing(2));
     assert.equal(api.bulgeThrough([0, 0], [1, 1], [2, 0]), original.bulgeThrough([0, 0], [1, 1], [2, 0]));
   `,
@@ -116,6 +118,11 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "measure",
+    "curves",
+    "paragraph",
+    "object_read",
+    "operators",
+    "path",
     "geometry",
     "dxf_r2018",
     "dxf_read",

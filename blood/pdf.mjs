@@ -1,3 +1,5 @@
+import { pageContent } from "./operators.mjs";
+import { parsePath } from "./path.mjs";
 import { parseSVG } from "./svg-parser.mjs";
 
 // One call per document. Object numbers can arrive out of order and a zero-byte
@@ -7,8 +9,14 @@ export function pdfAssembly(encode, call) {
   let size = 12;
 
   return {
+    content(limit) {
+      return pageContent(call, limit);
+    },
     parseSVG(svg) {
       return parseSVG(svg, call);
+    },
+    parsePath(value, scale) {
+      return parsePath(value, scale, call);
     },
     object(number, body, stream) {
       size += 12 + body.length + (stream?.length ?? 0);

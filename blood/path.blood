@@ -1,0 +1,243 @@
+// The closed SVG path grammar used by the sheet plotter in src/pdf.ts.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PathError {}
+
+@derive(Copy)
+priv struct PathPoint {
+    priv x: f64
+    priv y: f64
+}
+
+@derive(Copy)
+priv struct PathCursor {
+    priv read: u64
+    priv written: u64
+}
+
+// The adapter trims the attribute. Split on runs of commas and whitespace,
+// keeping leading and trailing empty tokens invalid as in String.split.
+priv fn PathCursor.token(mut c: PathCursor, data: [u8]) -> [u8] from { data } fails { PathError } {
+    let start = c.read
+    while c.read < data.len() && data[c.read] != ',' && !std.bytes.is_space(data[c.read]) {
+        if data[c.read] == 'E' { fail PathError {} }
+        c.read += 1
+    }
+    let end = c.read
+    if start == end { fail PathError {} }
+    while c.read < data.len() && (data[c.read] == ',' || std.bytes.is_space(data[c.read])) {
+        c.read += 1
+    }
+    if end != data.len() && c.read == data.len() { fail PathError {} }
+    data[start..end]
+}
+
+priv fn PathCursor.number(mut c: PathCursor, data: [u8]) -> f64 fails { PathError } {
+    let text = c.token(data)?
+    // numeral() allows lowercase e and a sign on the exponent, but no leading +.
+    if text[0] == '+' { fail PathError {} }
+    let value = std.num.parse_f64_bytes(text) catch { std.Malformed { .. } => fail PathError {} }
+    if !value.is_finite() { fail PathError {} }
+    value
+}
+
+priv fn PathCursor.point(mut c: PathCursor, data: [u8]) -> PathPoint fails { PathError } {
+    let x = c.number(data)?
+    PathPoint { x, y: c.number(data)? }
+}
+
+priv fn PathCursor.command(mut c: PathCursor, mut out: [u8], kind: u8) fails { PathError } {
+    if c.written == out.len() { fail PathError {} }
+    out[c.written] = kind
+    c.written += 1
+}
+
+priv fn PathCursor.write(mut c: PathCursor, mut out: [u8], p: PathPoint) fails { PathError } {
+    if out.len() - c.written < 16 || !p.x.is_finite() || !p.y.is_finite() { fail PathError {} }
+    std.bytes.store_u64_le_slice(mut out, c.written, p.x.to_bits())
+    std.bytes.store_u64_le_slice(mut out, c.written + 8, p.y.to_bits())
+    c.written += 16
+}
+
+@derive(Copy)
+priv struct PathEllipse {
+    priv center: PathPoint
+    priv rx: f64
+    priv ry: f64
+    priv cos: f64
+    priv sin: f64
+}
+
+priv fn PathEllipse.at(e: PathEllipse, x: f64, y: f64) -> PathPoint {
+    PathPoint {
+        x: e.center.x + e.rx * x * e.cos - e.ry * y * e.sin,
+        y: e.center.y + e.rx * x * e.sin + e.ry * y * e.cos
+    }
+}
+
+priv fn PathCursor.arc(mut c: PathCursor, mut out: [u8], p: PathPoint, to: PathPoint,
+    radii: PathPoint, turn: f64, large: bool, sweep: bool, scale: f64) fails { PathError } {
+    if p.x == to.x && p.y == to.y { return }
+    let rx = radii.x.abs()
+    let ry = radii.y.abs()
+    if rx == 0.0 || ry == 0.0 {
+        c.command(mut out, 'L')?
+        c.write(mut out, to)?
+        return
+    }
+
+    // SVG endpoint form. Scale undersized radii before choosing the center.
+    let phi = turn * std.f64.PI / 180.0
+    let (sin, cos) = phi.sin_cos()
+    // The center involves a difference of nearly equal products when the
+    // endpoints span a diameter. Let the host check its rotation agrees
+    // bit for bit before using any of the resulting curves.
+    if turn != 0.0 {
+        c.command(mut out, 'R')?
+        if out.len() - c.written < 8 { fail PathError {} }
+        std.bytes.store_u64_le_slice(mut out, c.written, phi.to_bits())
+        c.written += 8
+        c.write(mut out, PathPoint { x: sin, y: cos })?
+    }
+    let dx = (p.x - to.x) / 2.0
+    let dy = (p.y - to.y) / 2.0
+    let x = cos * dx + sin * dy
+    let y = -sin * dx + cos * dy
+    let reach = x * x / (rx * rx) + y * y / (ry * ry)
+    if reach > 1.0 {
+        rx *= reach.sqrt()
+        ry *= reach.sqrt()
+    }
+    let numerator = rx * rx * ry * ry - rx * rx * y * y - ry * ry * x * x
+    let denominator = rx * rx * y * y + ry * ry * x * x
+    let root = std.f64.maximum(0.0, numerator / denominator).sqrt() * (if large == sweep { -1.0 } else { 1.0 })
+    let cx = root * rx * y / ry
+    let cy = -root * ry * x / rx
+    let center = PathPoint {
+        x: cos * cx - sin * cy + (p.x + to.x) / 2.0,
+        y: sin * cx + cos * cy + (p.y + to.y) / 2.0
+    }
+    let e = PathEllipse { center, rx, ry, sin, cos }
+    let ux = (x - cx) / rx
+    let uy = (y - cy) / ry
+    let vx = (-x - cx) / rx
+    let vy = (-y - cy) / ry
+    let from = std.f64.atan2(uy - 0.0 * ux, ux + 0.0 * uy)
+    let delta = std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+    if !sweep && delta > 0.0 { delta -= 2.0 * std.f64.PI }
+    if sweep && delta < 0.0 { delta += 2.0 * std.f64.PI }
+
+    // ellipseCurves reserves 0.001 point for rounding. A quarter turn's
+    // error falls with the sixth power of its angle when subdivided.
+    // Very large radii amplify last-bit differences in the control points.
+    let radius = std.f64.max(rx, ry) * scale
+    if radius > 1e6 { fail PathError {} }
+    let error = radius * 0.000273
+    let quarter = std.f64.PI / 2.0
+    let limit = quarter * std.f64.min(1.0, ((0.072 - 0.001) / error).pow(1.0 / 6.0))
+    let n = (delta.abs() / (if limit > 0.0 { limit } else { quarter }) - 1e-9).ceil()
+    if !n.is_finite() || n > 4096.0 { fail PathError {} }
+    let count = std.f64.max(1.0, n).to_u64()
+    let step = delta / count.to_f64()
+    let k = (4.0 / 3.0) * (step / 4.0).tan()
+    for i in 0..count {
+        let (sa, ca) = (from + step * i.to_f64()).sin_cos()
+        let (sb, cb) = (from + step * (i + 1).to_f64()).sin_cos()
+        c.command(mut out, 'C')?
+        c.write(mut out, e.at(ca - k * sa, sa + k * ca))?
+        c.write(mut out, e.at(cb + k * sb, sb - k * cb))?
+        c.write(mut out, if i + 1 == count { to } else { e.at(cb, sb) })?
+    }
+}
+
+priv fn PathCursor.parse(mut c: PathCursor, data: [u8], mut out: [u8], points: bool, scale: f64) fails { PathError } {
+    let at = PathPoint { x: 0.0, y: 0.0 }
+    let start = at
+    if !points && data.is_empty() { fail PathError {} }
+    while c.read < data.len() {
+        let kind = if points {
+            if c.read == 0 { 'M' } else { 'L' }
+        } else {
+            let token = c.token(data)?
+            if token.len() != 1 { fail PathError {} }
+            token[0]
+        }
+        if kind == 'M' || kind == 'L' {
+            at = c.point(data)?
+            if kind == 'M' { start = at }
+            c.command(mut out, kind)?
+            c.write(mut out, at)?
+        } else if kind == 'Z' {
+            c.command(mut out, kind)?
+            at = start
+        } else if kind == 'C' {
+            c.command(mut out, kind)?
+            for _ in 0..3 {
+                at = c.point(data)?
+                c.write(mut out, at)?
+            }
+        } else if kind == 'A' {
+            let radii = c.point(data)?
+            let turn = c.number(data)?
+            let large = c.number(data)? == 1.0
+            let sweep = c.number(data)? == 1.0
+            let to = c.point(data)?
+            c.arc(mut out, at, to, radii, turn, large, sweep, scale)?
+            at = to
+        } else { fail PathError {} }
+    }
+}
+
+/// Input: 'P' (points) or 'D' (path), little-endian f64 scale, trimmed ASCII.
+/// Output: success byte then M/L/C/Z followed by 1/1/3/0 pairs of f64s.
+/// R carries the rotation in radians and its sine and cosine as three f64s.
+/// Zero means discard the whole result and use the plotter's diagnostics.
+@export("tsdraft_path")
+pub fn path(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 9 || out.is_empty() || (data[0] != 'P' && data[0] != 'D') { return 0 }
+    let scale = std.f64.from_bits(std.bytes.load_u64_le(data, 1))
+    if !scale.is_finite() || scale < 0.0 { return 0 }
+    let c = PathCursor { read: 0, written: 1 }
+    c.parse(data[9..], mut out, data[0] == 'P', scale) catch { PathError {} => return 0 }
+    if c.written > 0xffffffff { return 0 }
+    out[0] = 1
+    c.written.to_u32()
+}
+
+test "path numeric grammar, commands and output bounds" {
+    let data = b"D\x00\x00\x00\x00\x00\x00\xf0\x3fM -.5 2e-1 L 1. 2 C 3 4 5 6 7 8 Z"
+    let out = [0u8; 85]
+    assert path(data, mut out) == 85
+    assert out[1] == 'M' && out[18] == 'L' && out[35] == 'C' && out[84] == 'Z'
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 2)) == -0.5
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 10)) == 0.2
+    for i in 0..out.len() { assert path(data, mut out[0..i]) == 0 }
+}
+
+test "path arcs use exact endpoints and reset after close" {
+    let data = b"D\x00\x00\x00\x00\x00\x00\xf0\x3fM 1 0 L 0 1 Z A 1 1 0 0 1 0 1 A 1 1 0 0 1 0 1 A 0 1 0 0 1 2 3"
+    let out = [0u8; 102]
+    assert path(data, mut out) == 102
+    assert out[35] == 'Z' && out[36] == 'C' && out[85] == 'L'
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 37)) == 1.0
+    assert (std.f64.from_bits(std.bytes.load_u64_le(out, 45)) - 0.5522847498307933).abs() < 1e-14
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 69)) == 0.0
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 77)) == 1.0
+    for i in 0..out.len() { assert path(data, mut out[0..i]) == 0 }
+}
+
+test "path points and invalid tokens" {
+    let out = [0u8; 128]
+    assert path(b"P\0\0\0\0\0\0\0\0", mut out) == 1
+    assert path(b"P\0\0\0\0\0\0\0\01,,2 3,4", mut out) == 35
+    assert out[1] == 'M' && out[18] == 'L'
+    assert path(b"P\0\0\0\0\0\0\0\01 2 3", mut out) == 0
+    for bad in ["", "M", "M 1", "M1 2", "M 1 2 L 3 4,", "M 1 2 Q 1 2", "M +1 2", "M 1E2 3", "M 1e999 0", "A 1 1 0 1 1 0"] {
+        let data = std.bytes.Bytes.new()
+        data.push_byte('D')
+        data.push_u64_le(1.0f64.to_bits())
+        data.push_str(bad)
+        assert path(data, mut out) == 0
+    }
+}

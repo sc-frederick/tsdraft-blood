@@ -1,0 +1,1097 @@
+// MTEXT codes. See src/paragraph-codes.ts for the reference and paragraph.mjs
+// for the decoder. Text crosses as UTF-16 offsets into the caller's string, so
+// lone surrogates survive and no run is copied. Only number printing allocates.
+namespace tsdraft
+
+priv const PARA_NESTING: u64 = 16
+priv const PARA_NONE: u32 = 0xffffffff
+priv const PARA_LITERAL: u32 = 0x80000000
+priv const PARA_HEADER: u64 = 16
+
+// The longest number read here. JavaScript reads anything longer.
+priv const PARA_DIGITS: u64 = 96
+
+// A format's word, as its record holds it above the tag.
+priv const PARA_UNDERLINE: u32 = 0x10
+priv const PARA_OVERLINE: u32 = 0x20
+priv const PARA_STRIKE: u32 = 0x40
+priv const PARA_BOLD: u32 = 0x80
+priv const PARA_STAND_IN: u32 = 0x100
+priv const PARA_HEIGHT: u32 = 0x200
+priv const PARA_WIDTH: u32 = 0x400
+priv const PARA_OBLIQUE: u32 = 0x800
+priv const PARA_COLOR: u32 = 0x1000
+priv const PARA_ALIGN: u32 = 0x6000
+priv const PARA_FONT: u32 = 0xff0000
+
+priv const PARA_OWN_DIAMETER: u32 = 1
+priv const PARA_COLUMN: u32 = 2
+priv const PARA_MALFORMED: u32 = 4
+
+// Places in the `problems` table of paragraph.mjs.
+priv const PARA_CONTROL: u32 = 1
+priv const PARA_ASTRAL: u32 = 2
+priv const PARA_PRIVATE_USE: u32 = 3
+priv const PARA_TOO_DEEP: u32 = 4
+priv const PARA_NEVER_OPENED: u32 = 5
+priv const PARA_NEVER_CLOSED: u32 = 6
+priv const PARA_TRAILING: u32 = 7
+priv const PARA_NOT_LAID_OUT: u32 = 8
+priv const PARA_NO_SEMICOLON: u32 = 9
+priv const PARA_UNKNOWN_CODE: u32 = 10
+priv const PARA_ARGUMENT: u32 = 11
+priv const PARA_UNKNOWN_FONT: u32 = 12
+priv const PARA_SHX_BOLD: u32 = 13
+priv const PARA_NO_BOLD: u32 = 14
+priv const PARA_ITALIC: u32 = 15
+priv const PARA_FONT_OPTION: u32 = 16
+priv const PARA_OPTION_TWICE: u32 = 17
+priv const PARA_SEPARATOR: u32 = 18
+priv const PARA_LINED: u32 = 19
+priv const PARA_PART: u32 = 20
+priv const PARA_SHX_DIAMETER: u32 = 21
+priv const PARA_PROPERTY: u32 = 22
+priv const PARA_AT_LEAST: u32 = 23
+priv const PARA_TAB_KIND: u32 = 24
+
+// FONTS in order, and the file of each in lower case without its extension.
+// The SHX fonts come first. check-paragraph.mjs compares every name.
+priv const PARA_SHX_FONTS: u32 = 11
+priv const PARA_SIMPLEX: u32 = 3
+priv const PARA_ARIAL: u32 = 12
+priv const PARA_BASKERVILLE: u32 = 14
+priv const PARA_NAMES: [str; 22] = [
+    "txt.shx", "monotxt.shx", "simplex.shx", "romans.shx", "romand.shx", "romanc.shx",
+    "romant.shx", "complex.shx", "italic.shx", "isocp.shx", "isoct.shx", "Arial", "Calibri",
+    "Baskerville Old Face", "Consolas", "Courier New", "Georgia", "Segoe UI", "Tahoma",
+    "Times New Roman", "Trebuchet MS", "Verdana",
+]
+priv const PARA_FILES: [str; 22] = [
+    "txt", "monotxt", "simplex", "romans", "romand", "romanc", "romant", "complex", "italic",
+    "isocp", "isoct", "arial", "calibri", "baskvill", "consola", "cour", "georgia", "segoeui",
+    "tahoma", "times", "trebuc", "verdana",
+]
+
+/// The output is full, or the value holds something the reference must read.
+@derive(Copy)
+priv struct ParaRefused {}
+
+/// Where the next record goes, and the source offset that would extend the last stretch.
+@derive(Copy)
+priv struct ParaWriter {
+    at: u64
+    next: u32 = PARA_NONE
+}
+
+/// The state a run draws in. `font` sits in `flags`, from 1, and 0 is the paragraph's own.
+@derive(Copy)
+priv struct ParaFormat {
+    flags: u32 = 0
+    color: u32 = 0
+    size: f64 = 1.0
+    height: f64 = 0.0
+    width: f64 = 0.0
+    oblique: f64 = 0.0
+    // `serial` tells formats apart and `slot` is the place of its record, once it has one.
+    serial: u32 = 0
+    slot: u32 = PARA_NONE
+}
+
+priv struct ParaParser {
+    w: ParaWriter
+    format: ParaFormat
+    saved: [ParaFormat; 16]
+    depth: u64 = 0
+    deeper: u64 = 0
+    serial: u32 = 0
+    slots: u32 = 0
+    // The open text record, or 0.
+    run: u64 = 0
+    diameter: bool = false
+    flags: u32 = 0
+    problem: u32 = 0
+    letter: u32 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+priv fn para_len(text: [u8]) -> u64 { text.len() / 2 }
+
+/// The unit at `i`, or a value no unit has past the end.
+priv fn para_unit(text: [u8], i: u64) -> u32 {
+    if i >= para_len(text) { return PARA_NONE }
+    std.bytes.load_u16_le(text, 2 * i).to_u32()
+}
+
+priv fn para_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn para_lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn para_find(text: [u8], from: u64, to: u64, c: u32) -> u64 {
+    let i = from
+    while i < to && para_unit(text, i) != c { i += 1 }
+    i
+}
+
+/// Whether `text` holds `s` at `from`, before `to`. `fold` compares in lower case.
+priv fn para_starts(text: [u8], from: u64, to: u64, s: str, fold: bool) -> bool {
+    if s.len() > to - from { return false }
+    for i in 0..s.len() {
+        let a = para_unit(text, from + i)
+        let b = s.byte(i).to_u32()
+        if a != b && !(fold && para_lower(a) == para_lower(b)) { return false }
+    }
+    true
+}
+
+priv fn para_is(text: [u8], from: u64, to: u64, s: str, fold: bool) -> bool {
+    to - from == s.len() && para_starts(text, from, to, s, fold)
+}
+
+priv fn ParaWriter.word(mut w: ParaWriter, mut out: [u8], value: u32) fails { ParaRefused } {
+    if w.at + 4 > out.len() { fail ParaRefused {} }
+    std.bytes.store_u32_le_slice(mut out, w.at, value)
+    w.at += 4
+}
+
+priv fn ParaWriter.number(mut w: ParaWriter, mut out: [u8], value: f64) fails { ParaRefused } {
+    if w.at + 8 > out.len() { fail ParaRefused {} }
+    std.bytes.store_u64_le_slice(mut out, w.at, value.to_bits())
+    w.at += 8
+}
+
+/// A stretch of the source, as its start and end. Stretches that touch become one.
+priv fn ParaWriter.stretch(mut w: ParaWriter, mut out: [u8], from: u64, to: u64) fails { ParaRefused } {
+    if from == to { return }
+    if w.next == from.to_u32() {
+        std.bytes.store_u32_le_slice(mut out, w.at - 4, to.to_u32())
+    } else {
+        w.word(mut out, from.to_u32())?
+        w.word(mut out, to.to_u32())?
+    }
+    w.next = to.to_u32()
+}
+
+/// A unit the source does not hold in its place.
+priv fn ParaWriter.literal(mut w: ParaWriter, mut out: [u8], unit: u32) fails { ParaRefused } {
+    w.word(mut out, PARA_LITERAL | unit)?
+    w.next = PARA_NONE
+}
+
+priv fn ParaWriter.ascii(mut w: ParaWriter, mut out: [u8], s: str) fails { ParaRefused } {
+    for i in 0..s.len() { w.literal(mut out, s.byte(i).to_u32())? }
+}
+
+/// Keeps the first problem alone, with the stretch of the value it quotes.
+priv fn ParaParser.refuse(mut p: ParaParser, problem: u32, letter: u32, from: u64, to: u64) {
+    if p.problem != 0 { return }
+    p.problem = problem
+    p.letter = letter
+    p.from = from
+    p.to = to
+}
+
+priv fn ParaParser.broke(mut p: ParaParser, problem: u32, letter: u32) {
+    p.flags = p.flags | PARA_MALFORMED
+    p.refuse(problem, letter, 0, 0)
+}
+
+priv fn ParaParser.character(mut p: ParaParser, c: u32, tab: bool) -> bool {
+    let problem: u32 = 0
+    if (c < 32 && !(tab && c == '\t')) || c == 127 { problem = PARA_CONTROL }
+    if c >= 0xd800 && c <= 0xdfff { problem = PARA_ASTRAL }
+    if c >= 0xe800 && c <= 0xe8ff { problem = PARA_PRIVATE_USE }
+    if problem != 0 { p.refuse(problem, 0, 0, 0) }
+    problem == 0
+}
+
+/// The place of the current format's record, written on first use.
+priv fn ParaParser.slot(mut p: ParaParser, mut out: [u8]) -> u32 fails { ParaRefused } {
+    let f = p.format
+    if f.slot != PARA_NONE { return f.slot }
+    p.w.word(mut out, 1 | f.flags)?
+    p.w.word(mut out, f.color)?
+    p.w.number(mut out, f.size)?
+    p.w.number(mut out, f.height)?
+    p.w.number(mut out, f.width)?
+    p.w.number(mut out, f.oblique)?
+    let slot = p.slots
+    p.slots += 1
+    p.format.slot = slot
+    // The braces around may hold this format too. Its later runs share the record.
+    for i in 0..p.depth {
+        if p.saved[i].serial == f.serial { p.saved[i].slot = slot }
+    }
+    slot
+}
+
+priv fn ParaParser.open(mut p: ParaParser, mut out: [u8]) fails { ParaRefused } {
+    if p.run != 0 { return }
+    let slot = p.slot(mut out)?
+    p.run = p.w.at
+    p.w.word(mut out, 2)?
+    p.w.word(mut out, slot)?
+    p.w.word(mut out, 0)?
+    p.w.next = PARA_NONE
+}
+
+priv fn ParaParser.source(mut p: ParaParser, mut out: [u8], from: u64, to: u64) fails { ParaRefused } {
+    p.open(mut out)?
+    p.w.stretch(mut out, from, to)?
+}
+
+priv fn ParaParser.literal(mut p: ParaParser, mut out: [u8], unit: u32) fails { ParaRefused } {
+    p.open(mut out)?
+    p.w.literal(mut out, unit)?
+}
+
+/// Closes the open run, which counts its words and says whether it holds a `%%c`.
+priv fn ParaParser.flush(mut p: ParaParser, mut out: [u8]) {
+    if p.run == 0 { return }
+    if p.diameter && (p.format.flags & PARA_STAND_IN) == 0 {
+        let font = (p.format.flags & PARA_FONT) >> 16
+        if font == 0 {
+            p.flags = p.flags | PARA_OWN_DIAMETER
+        } else if font <= PARA_SHX_FONTS {
+            p.refuse(PARA_SHX_DIAMETER, 0, 0, 0)
+        }
+    }
+    if p.diameter { std.bytes.store_u32_le_slice(mut out, p.run, 2 | 16) }
+    std.bytes.store_u32_le_slice(mut out, p.run + 8, ((p.w.at - p.run) / 4 - 3).to_u32())
+    p.run = 0
+    p.diameter = false
+}
+
+/// Moves to `next` unless it draws alike, so runs join across codes that change nothing.
+priv fn ParaParser.set(mut p: ParaParser, mut out: [u8], next: ParaFormat) {
+    let f = p.format
+    if f.flags == next.flags && f.color == next.color && f.size == next.size &&
+        f.height == next.height && f.width == next.width && f.oblique == next.oblique { return }
+    p.flush(mut out)
+    p.format = next
+}
+
+priv fn ParaParser.fresh(mut p: ParaParser) -> ParaFormat {
+    p.serial += 1
+    ParaFormat { serial: p.serial, slot: PARA_NONE, ..p.format }
+}
+
+/// Bit 4 of the record marks the next column.
+priv fn ParaParser.line(mut p: ParaParser, mut out: [u8], column: u32) fails { ParaRefused } {
+    p.flush(mut out)
+    p.w.word(mut out, 3 | column)?
+}
+
+/// The sign `%%` and a letter at `i` draw, or 0.
+priv fn para_percent(text: [u8], i: u64) -> u32 {
+    if para_unit(text, i) != '%' || para_unit(text, i + 1) != '%' { return 0 }
+    let c = para_lower(para_unit(text, i + 2))
+    if c == 'd' { return 0xb0 }
+    if c == 'p' { return 0xb1 }
+    if c == 'c' { return 0xd8 }
+    0
+}
+
+/// Four hex digits at `at`, or a value no unit has.
+priv fn para_hex(text: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for i in at..at + 4 {
+        let c = para_unit(text, i)
+        let l = para_lower(c)
+        if para_digit(c) {
+            n = n * 16 + c - '0'
+        } else if l >= 'a' && l <= 'f' {
+            n = n * 16 + l - 'a' + 10
+        } else {
+            return PARA_NONE
+        }
+    }
+    n
+}
+
+/// The number written from `from` to `to`, which a caller has held to digits and a point.
+priv fn para_read(text: [u8], from: u64, to: u64) -> f64 fails { ParaRefused } {
+    if to - from > PARA_DIGITS { fail ParaRefused {} }
+    let digits = [0u8; 96]
+    for i in from..to { digits[i - from] = para_unit(text, i).to_u8() }
+    std.num.parse_f64_bytes(digits[0..to - from]) catch { std.Malformed { .. } => fail ParaRefused {} }
+}
+
+/// Whether 1 to `most` digits, and a point and 1 to 64 digits or neither, fill the stretch.
+priv fn para_decimal(text: [u8], from: u64, to: u64, most: u64) -> bool {
+    let i = from
+    while i < to && para_digit(para_unit(text, i)) { i += 1 }
+    if i == from || i - from > most { return false }
+    if i == to { return true }
+    if para_unit(text, i) != '.' { return false }
+    let point = i + 1
+    i = point
+    while i < to && para_digit(para_unit(text, i)) { i += 1 }
+    i == to && i > point && i - point <= 64
+}
+
+priv fn para_whole(text: [u8], from: u64, to: u64) -> u32 {
+    let n: u32 = 0
+    for i in from..to { n = n * 10 + para_unit(text, i) - '0' }
+    n
+}
+
+/// An angle from -85 to 85 with no leading zero, judged by its digits and never its rounding.
+priv fn para_angle(text: [u8], from: u64, to: u64) -> bool {
+    let start = if para_unit(text, from) == '-' { from + 1 } else { from }
+    if start >= to || !para_decimal(text, start, to, 2) { return false }
+    let point = para_find(text, start, to, '.')
+    let n = para_whole(text, start, point)
+    if n > 85 || (point - start == 2 && n < 10) { return false }
+    if n == 85 {
+        for i in point..to {
+            if para_unit(text, i) != '.' && para_unit(text, i) != '0' { return false }
+        }
+    }
+    true
+}
+
+/// What a `\H`, `\W`, `\Q`, `\A`, `\C` or `\c` sets, or none for an argument it does not take.
+priv fn ParaParser.argument(mut p: ParaParser, text: [u8], letter: u32, from: u64, to: u64) -> Option<ParaFormat> fails { ParaRefused } {
+    let f = p.fresh()
+    let size = to - from
+    if letter == 'H' {
+        let times = size > 0 && para_unit(text, to - 1) == 'x'
+        let end = if times { to - 1 } else { to }
+        if !para_decimal(text, from, end, 15) { return .None }
+        let n = para_read(text, from, end)?
+        if !(n > 0.0) { return .None }
+        if !times {
+            f.flags = f.flags | PARA_HEIGHT
+            f.height = n
+            f.size = 1.0
+        } else if (f.flags & PARA_HEIGHT) != 0 {
+            f.height = f.height * n
+        } else {
+            f.size = f.size * n
+        }
+        return .Some(f)
+    }
+    if letter == 'W' {
+        if !para_decimal(text, from, to, 15) { return .None }
+        f.width = para_read(text, from, to)?
+        f.flags = f.flags | PARA_WIDTH
+        if !(f.width > 0.0) { return .None }
+        return .Some(f)
+    }
+    if letter == 'Q' {
+        if !para_angle(text, from, to) { return .None }
+        f.oblique = para_read(text, from, to)?
+        f.flags = f.flags | PARA_OBLIQUE
+        return .Some(f)
+    }
+    if size == 0 || size > 8 { return .None }
+    for i in from..to {
+        if !para_digit(para_unit(text, i)) { return .None }
+    }
+    let n = para_whole(text, from, to)
+    if letter == 'A' {
+        if size != 1 || n > 2 { return .None }
+        f.flags = (f.flags & (PARA_NONE ^ PARA_ALIGN)) | (n << 13)
+        return .Some(f)
+    }
+    f.flags = f.flags | PARA_COLOR
+    if letter == 'C' {
+        if n > 257 || (size > 1 && para_unit(text, from) == '0') { return .None }
+        f.color = n
+        return .Some(f)
+    }
+    // A true color holds its blue first.
+    if n > 0xffffff { return .None }
+    f.color = 0x1000000 + (((n & 0xff) << 16) | (n & 0xff00) | (n >> 16))
+    .Some(f)
+}
+
+/// The font of FONTS nearest a name it does not hold, from 1, and whether it is that font by
+/// its file or in another case. JavaScript trims and lowers a few names in ways of its own.
+priv fn para_nearest(text: [u8], start: u64, stop: u64) -> (u32, bool) fails { ParaRefused } {
+    let from = start
+    let to = stop
+    while from < to && para_space(para_unit(text, from)) { from += 1 }
+    while to > from && para_space(para_unit(text, to - 1)) { to -= 1 }
+    let key = from
+    for i in from..to {
+        let c = para_unit(text, i)
+        // A line's end stops the search for a folder, and a Kelvin sign lowers to a k.
+        if c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 || c == 0x212a { fail ParaRefused {} }
+        if c == '\\' || c == '/' { key = i + 1 }
+    }
+    for i in 0..PARA_NAMES.len() {
+        let file = PARA_FILES[i].len()
+        let ext = if i < PARA_SHX_FONTS.to_u64() { ".shx" } else { ".ttf" }
+        if para_is(text, key, to, PARA_NAMES[i], true) { return (i.to_u32() + 1, true) }
+        if para_starts(text, key, to, PARA_FILES[i], true) &&
+            (to - key == file || para_is(text, key + file, to, ext, true)) { return (i.to_u32() + 1, true) }
+    }
+    if to - key >= 4 && para_unit(text, to - 4) == '.' {
+        let bare = true
+        for i in to - 3..to {
+            let c = para_lower(para_unit(text, i))
+            if !para_digit(c) && !(c >= 'a' && c <= 'z') { bare = false }
+        }
+        if bare { to -= 4 }
+    }
+    // The longest start wins: the first word of a name, or a file without its extension.
+    let best: u64 = 0
+    let font = PARA_ARIAL
+    for i in 0..PARA_NAMES.len() {
+        let name: view str = PARA_NAMES[i]
+        let word: u64 = 0
+        while word < name.len() && name.byte(word) != ' ' && name.byte(word) != '.' { word += 1 }
+        if word > best && para_starts(text, key, to, name[0..word], true) {
+            best = word
+            font = i.to_u32() + 1
+        }
+        if PARA_FILES[i].len() > best && para_starts(text, key, to, PARA_FILES[i], true) {
+            best = PARA_FILES[i].len()
+            font = i.to_u32() + 1
+        }
+    }
+    (font, false)
+}
+
+/// JavaScript's white space, each one unit.
+priv fn para_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || svg_space(c)
+}
+
+/// A `\f` or `\F` code between its letter and its `;`.
+priv fn ParaParser.font(mut p: ParaParser, text: [u8], mut out: [u8], letter: u32, from: u64, to: u64) fails { ParaRefused } {
+    let stop = para_find(text, from, to, '|')
+    let known: u32 = 0
+    for i in 0..PARA_NAMES.len() {
+        if para_is(text, from, stop, PARA_NAMES[i], false) { known = i.to_u32() + 1 }
+    }
+    let drawn = known
+    if known == 0 {
+        p.refuse(PARA_UNKNOWN_FONT, letter, from, stop)
+        let (nearest, exact) = para_nearest(text, from, stop)?
+        let around = (p.format.flags & PARA_FONT) >> 16
+        drawn = nearest
+        // A `\F` names an SHX font, so one stands in for it: the one around it, or simplex.
+        if !exact && letter == 'F' && around > PARA_SHX_FONTS { drawn = PARA_SIMPLEX }
+        if !exact && letter == 'F' && around <= PARA_SHX_FONTS { drawn = around }
+    }
+    let shx = drawn <= PARA_SHX_FONTS
+    let bold = false
+    let given: u32 = 0
+    let at = stop
+    while at < to {
+        let option = at + 1
+        at = para_find(text, option, to, '|')
+        let c = para_unit(text, option)
+        let digit = para_unit(text, option + 1)
+        let size = at - option
+        let bit: u32 = 0
+        if size == 2 && (c == 'b' || c == 'i') && (digit == '0' || digit == '1') {
+            bit = if c == 'b' { 1 } else { 2 }
+        } else if size >= 2 && (c == 'c' || c == 'p') {
+            bit = if c == 'c' { 4 } else { 8 }
+            for i in option + 1..at {
+                if !para_digit(para_unit(text, i)) { bit = 0 }
+            }
+        }
+        if bit == 0 {
+            p.refuse(PARA_FONT_OPTION, letter, option, at)
+            continue
+        }
+        if bit == 1 && digit == '1' {
+            bold = true
+            if known != 0 && shx { p.refuse(PARA_SHX_BOLD, letter, from, stop) }
+            if known == PARA_BASKERVILLE { p.refuse(PARA_NO_BOLD, letter, from, stop) }
+        }
+        if bit == 2 && digit == '1' { p.refuse(PARA_ITALIC, letter, 0, 0) }
+        if (given & bit) != 0 { p.refuse(PARA_OPTION_TWICE, letter, option, option + 1) }
+        given = given | bit
+    }
+    let f = p.fresh()
+    f.flags = (f.flags & (PARA_NONE ^ (PARA_FONT | PARA_BOLD | PARA_STAND_IN))) | (drawn << 16)
+    if known == 0 { f.flags = f.flags | PARA_STAND_IN }
+    if bold && (known != 0 || !shx) { f.flags = f.flags | PARA_BOLD }
+    p.set(mut out, f)
+}
+
+/// Whether the tables hold where a stacked part's ink stands: digits or capitals with a sign or
+/// a point beside them, or spaces alone.
+@derive(Copy)
+priv struct ParaPart {
+    count: u64 = 0
+    spaces: u64 = 0
+    tall: bool = false
+    odd: bool = false
+}
+
+priv fn ParaPart.take(mut part: ParaPart, c: u32) {
+    part.count += 1
+    if c == ' ' {
+        part.spaces += 1
+    } else if para_digit(c) || (c >= 'A' && c <= 'Z') {
+        part.tall = true
+    } else if c != '.' && c != ',' && c != '+' && c != '-' {
+        part.odd = true
+    }
+}
+
+priv fn ParaPart.stackable(part: ParaPart) -> bool {
+    !part.odd && (part.spaces == part.count || (part.tall && part.spaces == 0))
+}
+
+/// One character of a stack: the unit it draws, whether the source holds it, and where the next is.
+@derive(Copy)
+priv struct ParaTaken {
+    unit: u32
+    escaped: bool = false
+    drawn: bool = false
+    next: u64
+}
+
+priv fn para_take(text: [u8], k: u64) -> ParaTaken {
+    let c = para_unit(text, k)
+    if c == '\\' && k + 1 < para_len(text) {
+        return ParaTaken { unit: para_unit(text, k + 1), escaped: true, next: k + 2 }
+    }
+    let sign = para_percent(text, k)
+    if sign != 0 { return ParaTaken { unit: sign, drawn: true, next: k + 3 } }
+    ParaTaken { unit: c, next: k + 1 }
+}
+
+priv fn ParaTaken.divides(t: ParaTaken) -> bool {
+    !t.escaped && (t.unit == '/' || t.unit == '#' || t.unit == '^')
+}
+
+/// Writes the characters from `from` to `to` that draw. Each comes from the unit before `next`.
+priv fn ParaWriter.part(mut w: ParaWriter, text: [u8], mut out: [u8], from: u64, to: u64) fails { ParaRefused } {
+    let k = from
+    while k < to {
+        let t = para_take(text, k)
+        k = t.next
+        if (t.unit < 32 && t.unit != '\t') || t.unit == 127 { continue }
+        if t.drawn { w.literal(mut out, t.unit)? } else { w.stretch(mut out, k - 1, k)? }
+    }
+}
+
+/// A `\S` code from after its letter. Gives where the value goes on.
+priv fn ParaParser.stack(mut p: ParaParser, text: [u8], mut out: [u8], from: u64) -> u64 fails { ParaRefused } {
+    let n = para_len(text)
+    let divider = PARA_NONE
+    let middle: u64 = 0
+    let top = ParaPart {}
+    let bottom = ParaPart {}
+    let k = from
+    while k < n && para_unit(text, k) != ';' {
+        let t = para_take(text, k)
+        if divider == PARA_NONE && t.divides() {
+            divider = t.unit
+            middle = k
+        } else {
+            let _ = p.character(t.unit, true)
+            if (t.unit >= 32 && t.unit != 127) || t.unit == '\t' {
+                if divider == PARA_NONE { top.take(t.unit) } else { bottom.take(t.unit) }
+            }
+        }
+        k = t.next
+    }
+    if k >= n {
+        p.broke(PARA_NO_SEMICOLON, 'S')
+        return n
+    }
+    if divider == PARA_NONE {
+        p.refuse(PARA_SEPARATOR, 0, 0, 0)
+        if top.count > 0 {
+            p.open(mut out)?
+            p.w.part(text, mut out, from, k)?
+        }
+        return k + 1
+    }
+    if (p.format.flags & (PARA_UNDERLINE | PARA_STRIKE)) != 0 {
+        p.refuse(PARA_LINED, 0, 0, 0)
+    } else if !top.stackable() || !bottom.stackable() {
+        p.refuse(PARA_PART, 0, 0, 0)
+    }
+    p.flush(mut out)
+    let slot = p.slot(mut out)?
+    let head = p.w.at
+    p.w.word(mut out, 4 | (divider << 8))?
+    p.w.word(mut out, slot)?
+    p.w.word(mut out, 0)?
+    p.w.word(mut out, 0)?
+    p.w.next = PARA_NONE
+    p.w.part(text, mut out, from, middle)?
+    let half = p.w.at
+    p.w.next = PARA_NONE
+    p.w.part(text, mut out, middle + 1, k)?
+    std.bytes.store_u32_le_slice(mut out, head + 8, ((half - head) / 4 - 4).to_u32())
+    std.bytes.store_u32_le_slice(mut out, head + 12, ((p.w.at - half) / 4).to_u32())
+    k + 1
+}
+
+/// Where the number of a `\p` code at `from` ends, or `from` for none.
+priv fn para_number_end(text: [u8], from: u64, to: u64) -> u64 {
+    let i = if from < to && para_unit(text, from) == '-' { from + 1 } else { from }
+    let start = i
+    while i < to && para_digit(para_unit(text, i)) { i += 1 }
+    let whole = i > start
+    if i < to && para_unit(text, i) == '.' {
+        let point = i + 1
+        let k = point
+        while k < to && para_digit(para_unit(text, k)) { k += 1 }
+        if whole || k > point { return k }
+        return from
+    }
+    if whole { i } else { from }
+}
+
+/// The options of a `\p` code, each as a word of its letter and what follows it, and its number.
+/// They keep their order: a later one takes the place of an earlier one.
+priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from: u64, to: u64) fails { ParaRefused } {
+    let clean = p.problem == 0
+    p.flush(mut out)
+    let head = p.w.at
+    p.w.word(mut out, 5)?
+    p.w.word(mut out, 0)?
+    let k = from
+    if k < to && para_unit(text, k) == 'x' {
+        p.w.word(mut out, 'x')?
+        k += 1
+    }
+    let problem: u32 = 0
+    while k < to && problem == 0 {
+        let start = k
+        let letter = para_unit(text, k)
+        k += 1
+        if letter == ',' { continue }
+        let c = if k < to { para_unit(text, k) } else { PARA_NONE }
+        let star = c == '*'
+        problem = PARA_PROPERTY
+        if letter == 'i' || letter == 'l' || letter == 'r' || letter == 'b' || letter == 'a' {
+            let end = para_number_end(text, k, to)
+            if star || end > k {
+                p.w.word(mut out, letter)?
+                p.w.number(mut out, if star { 0.0 } else { para_read(text, k, end)? })?
+                k = if star { k + 1 } else { end }
+                problem = 0
+            }
+        } else if letter == 'q' {
+            if star || c == 'l' || c == 'c' || c == 'r' || c == 'j' || c == 'd' {
+                p.w.word(mut out, letter | (c << 8))?
+                k += 1
+                problem = 0
+            }
+        } else if letter == 's' {
+            if star {
+                p.w.word(mut out, letter | (c << 8))?
+                k += 1
+                problem = 0
+            } else if c == 'a' {
+                problem = PARA_AT_LEAST
+            } else if c == 'm' || c == 'e' {
+                let end = para_number_end(text, k + 1, to)
+                if end > k + 1 {
+                    p.w.word(mut out, letter | (c << 8))?
+                    p.w.number(mut out, para_read(text, k + 1, end)?)?
+                    k = end
+                    problem = 0
+                }
+            }
+        } else if letter == 't' {
+            if star || c == 'z' || c == ',' || c == PARA_NONE {
+                p.w.word(mut out, letter)?
+                if star || c == 'z' { k += 1 }
+                problem = 0
+            } else if c == 'r' || c == 'c' || c == 'd' {
+                problem = PARA_TAB_KIND
+            } else {
+                problem = p.tabs(text, mut out, mut k, to)?
+            }
+        }
+        if problem != 0 {
+            // The reference reads the options before the run closes, so their problem comes first.
+            if clean { p.problem = 0 }
+            let end = std.num.min(start + 2, to)
+            p.refuse(problem, 0, start, end)
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, head + 4, ((p.w.at - head) / 4 - 2).to_u32())
+}
+
+/// The numbers of a `t` option from `k`. A comma before a letter starts another option. The stops
+/// before a bad one still stand.
+priv fn ParaParser.tabs(mut p: ParaParser, text: [u8], mut out: [u8], mut k: u64, to: u64) -> u32 fails { ParaRefused } {
+    let end = para_number_end(text, k, to)
+    if end == k { return PARA_PROPERTY }
+    let head = p.w.at
+    let count: u32 = 0
+    let problem: u32 = 0
+    p.w.word(mut out, 0)?
+    loop {
+        p.w.number(mut out, para_read(text, k, end)?)?
+        count += 1
+        k = end
+        if k + 1 >= to || para_unit(text, k) != ',' { break }
+        let c = para_unit(text, k + 1)
+        if c == 'r' || c == 'c' || c == 'd' {
+            problem = PARA_TAB_KIND
+            break
+        }
+        if c != '-' && c != '.' && !para_digit(c) { break }
+        k += 1
+        end = para_number_end(text, k, to)
+        if end == k {
+            problem = PARA_PROPERTY
+            break
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, head, 't' | (count << 8))
+    problem
+}
+
+/// The code after a backslash at `at`. Gives where the value goes on.
+priv fn ParaParser.code(mut p: ParaParser, text: [u8], mut out: [u8], at: u64) -> u64 fails { ParaRefused } {
+    let n = para_len(text)
+    if at >= n {
+        p.broke(PARA_TRAILING, 0)
+        return n
+    }
+    let c = para_unit(text, at)
+    if c == 'P' {
+        p.line(mut out, 0)?
+        return at + 1
+    }
+    if c == 'N' {
+        p.flags = p.flags | PARA_COLUMN
+        p.line(mut out, 16)?
+        return at + 1
+    }
+    if c == 'X' {
+        p.refuse(PARA_NOT_LAID_OUT, c, 0, 0)
+        p.line(mut out, 0)?
+        return at + 1
+    }
+    if c == '~' {
+        p.literal(mut out, 0xa0)?
+        return at + 1
+    }
+    if c == '\\' || c == '{' || c == '}' {
+        p.source(mut out, at, at + 1)?
+        return at + 1
+    }
+    if c == 'S' { return p.stack(text, mut out, at + 1)? }
+    if (c == 'U' || c == 'u') && para_unit(text, at + 1) == '+' {
+        let unit = para_hex(text, at + 2)
+        if unit != PARA_NONE {
+            if p.character(unit, false) { p.literal(mut out, unit)? }
+            return at + 6
+        }
+    }
+    if (c == 'M' || c == 'm') && para_unit(text, at + 1) == '+' {
+        let page = para_unit(text, at + 2)
+        if page >= '1' && page <= '5' && para_hex(text, at + 3) != PARA_NONE {
+            p.refuse(PARA_NOT_LAID_OUT, c, 0, 0)
+            return at + 7
+        }
+    }
+    let line: u32 = 0
+    if c == 'L' || c == 'l' { line = PARA_UNDERLINE }
+    if c == 'O' || c == 'o' { line = PARA_OVERLINE }
+    if c == 'K' || c == 'k' { line = PARA_STRIKE }
+    if line != 0 {
+        if c == 'O' { p.refuse(PARA_NOT_LAID_OUT, c, 0, 0) }
+        let f = p.fresh()
+        f.flags = if c < 'a' { f.flags | line } else { f.flags & (PARA_NONE ^ line) }
+        p.set(mut out, f)
+        return at + 1
+    }
+    let font = c == 'f' || c == 'F'
+    let takes = c == 'H' || c == 'W' || c == 'Q' || c == 'A' || c == 'C' || c == 'c'
+    if !font && !takes && c != 'T' && c != 'p' {
+        p.refuse(PARA_UNKNOWN_CODE, 0, at, at + 1)
+        return at + 1
+    }
+    let end = para_find(text, at + 1, n, ';')
+    if end == n {
+        p.broke(PARA_NO_SEMICOLON, c)
+        return n
+    }
+    if font {
+        p.font(text, mut out, c, at + 1, end)?
+    } else if c == 'p' {
+        p.properties(text, mut out, at + 1, end)?
+    } else if c == 'T' {
+        p.refuse(PARA_NOT_LAID_OUT, c, 0, 0)
+    } else if p.argument(text, c, at + 1, end)? is .Some(f) {
+        p.set(mut out, f)
+    } else {
+        p.refuse(PARA_ARGUMENT, c, 0, 0)
+    }
+    end + 1
+}
+
+priv fn para_parse(text: [u8], mut out: [u8]) -> u64 fails { ParaRefused } {
+    if out.len() < PARA_HEADER { fail ParaRefused {} }
+    let p = ParaParser { w: ParaWriter { at: PARA_HEADER }, format: ParaFormat {}, saved: [ParaFormat {}; 16] }
+    let n = para_len(text)
+    let i: u64 = 0
+    while i < n {
+        let c = para_unit(text, i)
+        if c == '\\' {
+            i = p.code(text, mut out, i + 1)?
+            continue
+        }
+        if c == '{' {
+            if p.depth < PARA_NESTING {
+                p.saved[p.depth] = p.format
+                p.depth += 1
+            } else {
+                p.deeper += 1
+                p.broke(PARA_TOO_DEEP, 0)
+            }
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if p.deeper > 0 {
+                p.deeper -= 1
+            } else if p.depth > 0 {
+                p.depth -= 1
+                let f = p.saved[p.depth]
+                p.set(mut out, f)
+            } else {
+                p.broke(PARA_NEVER_OPENED, 0)
+            }
+            i += 1
+            continue
+        }
+        let sign = para_percent(text, i)
+        if sign != 0 {
+            p.literal(mut out, sign)?
+            if sign == 0xd8 { p.diameter = true }
+            i += 3
+            continue
+        }
+        let _ = p.character(c, true)
+        // A file may hold a line feed as itself. Other control characters draw nothing.
+        if c == '\n' {
+            p.line(mut out, 0)?
+        } else if (c >= 32 && c != 127) || c == '\t' {
+            p.source(mut out, i, i + 1)?
+        }
+        i += 1
+    }
+    p.flush(mut out)
+    if p.depth > 0 || p.deeper > 0 { p.broke(PARA_NEVER_CLOSED, 0) }
+    std.bytes.store_u32_le_slice(mut out, 0, p.problem | (p.flags << 8))
+    std.bytes.store_u32_le_slice(mut out, 4, p.letter)
+    std.bytes.store_u32_le_slice(mut out, 8, p.from.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 12, p.to.to_u32())
+    p.w.at
+}
+
+/// Escapes text that draws as written, or a part of a stack.
+priv fn para_escape(text: [u8], mut out: [u8], stacked: bool) -> u64 fails { ParaRefused } {
+    let w = ParaWriter { at: 4 }
+    let i: u64 = 0
+    while i < para_len(text) {
+        let c = para_unit(text, i)
+        let own = if stacked { c == ';' || c == '/' || c == '#' || c == '^' } else { c == '{' || c == '}' }
+        if own || c == '\\' { w.literal(mut out, '\\')? }
+        w.stretch(mut out, i, i + 1)?
+        i += 1
+        // The second percent sign as a code, so the two start none.
+        if !stacked && para_percent(text, i - 1) != 0 {
+            w.ascii(mut out, "\\U+0025")?
+            i += 1
+        }
+    }
+    w.at
+}
+
+/// A number of a `\p` code: up to 6 decimals and never an exponent, ties up as Math.round.
+priv fn ParaWriter.decimal(mut w: ParaWriter, mut out: [u8], value: f64) fails { ParaRefused } {
+    if !value.is_finite() || value.abs() >= 1e15 { fail ParaRefused {} }
+    let scaled = value * 1e6
+    let whole = scaled.floor()
+    if scaled - whole >= 0.5 { whole += 1.0 }
+    let rounded = whole / 1e6
+    if rounded == 0.0 { return w.literal(mut out, '0')? }
+    let s = ""
+    // Below 2^32 six decimals tell every number apart, so trimming gives the shortest spelling.
+    if rounded.abs() < 4294967296.0 {
+        std.text.push_f64_trimmed(mut s, rounded, 6)
+    } else {
+        std.text.push_f64_shortest_compact(mut s, rounded)
+    }
+    w.ascii(mut out, s)?
+}
+
+/// A `\p` code from the options as `properties` writes them.
+priv fn para_format(data: [u8], mut out: [u8]) -> u64 fails { ParaRefused } {
+    let w = ParaWriter { at: 4 }
+    w.ascii(mut out, "\\px")?
+    let at: u64 = 4
+    while at + 4 <= data.len() {
+        if at > 4 { w.literal(mut out, ',')? }
+        let word = std.bytes.load_u32_le(data, at)
+        let letter = word & 0xff
+        let extra = word >> 8
+        at += 4
+        w.literal(mut out, letter)?
+        let count: u64 = if letter == 't' { extra.to_u64() } else if letter == 'q' { 0 } else { 1 }
+        if letter == 't' && count == 0 { w.literal(mut out, 'z')? }
+        if letter == 'q' || letter == 's' { w.literal(mut out, extra)? }
+        if at + 8 * count > data.len() { fail ParaRefused {} }
+        for i in 0..count {
+            if i > 0 { w.literal(mut out, ',')? }
+            w.decimal(mut out, std.f64.from_bits(std.bytes.load_u64_le(data, at)))?
+            at += 8
+        }
+    }
+    if at != data.len() { fail ParaRefused {} }
+    w.literal(mut out, ';')?
+    w.at
+}
+
+/// The paragraph before an item's text: its indents, its mark and a tab.
+priv fn ParaWriter.item(mut w: ParaWriter, mut out: [u8], indent: f64, depth: f64, marks: u32, n: u32) fails { ParaRefused } {
+    if w.at > 4 { w.ascii(mut out, "\\P")? }
+    w.ascii(mut out, "\\pxi")?
+    w.decimal(mut out, -indent)?
+    w.ascii(mut out, ",l")?
+    w.decimal(mut out, indent * depth)?
+    w.ascii(mut out, ",t")?
+    w.decimal(mut out, indent * depth)?
+    w.literal(mut out, ';')?
+    let first = marks & 0xff
+    if first == '1' {
+        w.ascii(mut out, "$n")?
+    } else {
+        // Letters run A to Z, then AA. Seven hold every count.
+        let letters = [0u32; 8]
+        let count: u64 = 0
+        let k = n
+        while k > 0 {
+            letters[count] = first + (k - 1) % 26
+            count += 1
+            k = (k - 1) / 26
+        }
+        while count > 0 {
+            count -= 1
+            w.literal(mut out, letters[count])?
+        }
+    }
+    w.literal(mut out, marks >> 8)?
+    w.literal(mut out, '\t')?
+}
+
+/// The two marks, the indent, then for each item the length of its text, how many items are
+/// under it and the length of each. The texts stand end to end in the caller's string.
+priv fn para_list(data: [u8], mut out: [u8]) -> u64 fails { ParaRefused } {
+    if data.len() < 20 { fail ParaRefused {} }
+    let w = ParaWriter { at: 4 }
+    let marks = std.bytes.load_u32_le(data, 4)
+    let under = std.bytes.load_u32_le(data, 8)
+    let indent = std.f64.from_bits(std.bytes.load_u64_le(data, 12))
+    let at: u64 = 20
+    let text: u64 = 0
+    let n: u32 = 0
+    while at + 8 <= data.len() {
+        n += 1
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        let count = std.bytes.load_u32_le(data, at + 4)
+        at += 8
+        w.item(mut out, indent, 1.0, marks, n)?
+        w.stretch(mut out, text, text + size)?
+        text += size
+        if at + 4 * count.to_u64() > data.len() { fail ParaRefused {} }
+        for i in 1..=count {
+            let part = std.bytes.load_u32_le(data, at).to_u64()
+            at += 4
+            w.item(mut out, indent, 2.0, under, i)?
+            w.stretch(mut out, text, text + part)?
+            text += part
+        }
+    }
+    if at != data.len() { fail ParaRefused {} }
+    w.at
+}
+
+/// Little-endian words. The first picks parse 0, plain 1, a stack's part 2, a format 3 or a
+/// list 4. The first three take UTF-16 units after it. A parse gives its problem and flags, the
+/// letter and the stretch the message quotes, then records. The rest give text after a zero
+/// word. Discard the output on zero and call the reference.
+@export("tsdraft_paragraph")
+pub fn paragraph(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 4 || data.len() > 0x3fffffff || out.len() < 4 { return 0 }
+    let op = std.bytes.load_u32_le(data, 0)
+    if op < 3 && data.len() % 2 != 0 { return 0 }
+    let text = data[4..data.len()]
+    std.bytes.store_u32_le_slice(mut out, 0, 0)
+    let size = try {
+        if op == 0 {
+            para_parse(text, mut out)?
+        } else if op <= 2 {
+            para_escape(text, mut out, op == 2)?
+        } else if op == 3 {
+            para_format(data, mut out)?
+        } else if op == 4 {
+            para_list(data, mut out)?
+        } else { 0 }
+    } catch { ParaRefused { .. } => 0 }
+    if size > 0xffffffff { return 0 }
+    size.to_u32()
+}
+
+priv fn para_input(op: u32, value: str) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(op)
+    for i in 0..value.len() { data.push_u16_le(value.byte(i).to_u16()) }
+    data
+}
+
+test "a paragraph's runs, breaks and stack as records" {
+    let data = para_input(0, "A\\P{\\LB}\\S1/2;")
+    let out = [0u8; 256]
+    // A run and a break; the brace's format and run; then the first format again for the stack.
+    assert paragraph(data, mut out) == 16 + 40 + 20 + 4 + 40 + 20 + 32
+    let words = [2u32, 0, 2, 0, 1, 3, 1 | PARA_UNDERLINE]
+    for i in 0..words.len() { assert std.bytes.load_u32_le(out, 56 + 4 * i) == words[i] }
+    let stack = [4u32 | (47 << 8), 0, 2, 2, 10, 11, 12, 13]
+    for i in 0..stack.len() { assert std.bytes.load_u32_le(out, 140 + 4 * i) == stack[i] }
+    assert std.bytes.load_u32_le(out, 0) == 0
+    for n in 0..172 { assert paragraph(data, mut out[0..n]) == 0 }
+}
+
+test "the first problem of a paragraph stands" {
+    let out = [0u8; 256]
+    assert paragraph(para_input(0, "\\H0;\\Z}"), mut out) == 16
+    assert std.bytes.load_u32_le(out, 0) == PARA_ARGUMENT | (PARA_MALFORMED << 8)
+    assert std.bytes.load_u32_le(out, 4) == 72
+    assert paragraph(para_input(0, "\\pi1,zz;"), mut out) == 16 + 8 + 12
+    assert std.bytes.load_u32_le(out, 0) == PARA_PROPERTY
+    assert std.bytes.load_u32_le(out, 8) == 5
+    assert std.bytes.load_u32_le(out, 12) == 7
+}
+
+test "numbers and names left to the reference" {
+    let out = [0u8; 4096]
+    let long = "\\pi"
+    for _ in 0..97 { long.push("0") }
+    long.push(";")
+    assert paragraph(para_input(0, long), mut out) == 0
+    assert paragraph(para_input(0, "\\fa\nb;"), mut out) == 0
+    assert paragraph(para_input(5, ""), mut out) == 0
+    assert paragraph(para_input(1, "a"), mut out[0..11]) == 0
+    assert paragraph(para_input(1, "a"), mut out) == 12
+    let data = para_input(0, "ab")
+    for n in [0u64, 1, 2, 3, 5, 7] { assert paragraph(data.view_of()[0..n], mut out) == 0 }
+    let format = para_input(3, "")
+    format.push_u32_le('i')
+    assert paragraph(format, mut out) == 0
+    format.push_u64_le(1e15f64.to_bits())
+    assert paragraph(format, mut out) == 0
+    assert paragraph(para_input(4, "\t"), mut out) == 0
+}

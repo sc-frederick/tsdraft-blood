@@ -93,8 +93,8 @@ function renderBatch(items, call, decoder) {
   return tags.length === items.length ? tags : undefined;
 }
 
-export function toSVG(drawing, options, call) {
+export function toSVG(drawing, options, call, parse) {
   const decoder = new TextDecoder();
 
-  return renderSvg(drawing, options, (items) => renderBatch(items, call, decoder));
+  return renderSvg(drawing, options, (items) => renderBatch(items, call, decoder), parse);
 }

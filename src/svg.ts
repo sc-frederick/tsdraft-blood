@@ -1,5 +1,5 @@
 import { alphaOf, entityTransparencyProblem } from "./transparency.ts";
-import { TRUE_COLOR } from "./paragraph-codes.ts";
+import { TRUE_COLOR, parseParagraph } from "./paragraph-codes.ts";
 import { isRgb } from "./colors.ts";
 import {
   blocksByKey,
@@ -153,8 +153,7 @@ import {
 import { builtInLinetype, LINEWEIGHTS, lineweightCode } from "./linetypes.ts";
 import { drawnValue, inStyle, layoutText } from "./measure.ts";
 import {
-  layoutCellText,
-  layoutDimensionText,
+  layoutWithCodes,
   paragraphInStyle,
   paragraphMeasurer,
   paragraphTurn,
@@ -907,6 +906,7 @@ export function renderSvg(
   drawing: Drawing | DrawingRead,
   options: SvgOptions | ReadSvgOptions = {},
   render?: GeometryRenderer,
+  parse = parseParagraph,
 ): string {
   if (isDrawingRead(drawing)) {
     // SAFETY: the overloads give a read the options of a read, and a drawing a drawing's.
@@ -914,7 +914,7 @@ export function renderSvg(
   }
 
   // SAFETY: as above: what is not a read is a drawing, given a drawing's options.
-  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render);
+  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render, parse);
 }
 
 /** A picture of a drawing `toSVG` draws in full, with its pieces kept in `parts`. */
@@ -943,6 +943,7 @@ export function svgWithin(
   most: number,
   collected?: PictureParts,
   render?: GeometryRenderer,
+  parse = parseParagraph,
 ): string {
   const xrefs = referencedByKey(drawing, options.xrefs);
 
@@ -1207,7 +1208,7 @@ export function svgWithin(
   };
 
   /** The layout of each paragraph, a long value laid out once for the picture. */
-  const paragraphs = paragraphMeasurer();
+  const paragraphs = paragraphMeasurer(parse);
 
   /**
    * Each raster file the picture holds, by the files it was given in and the path it was given
@@ -1702,7 +1703,7 @@ export function svgWithin(
       // A table's cell in a read file's picture breaks a word wider than its width.
       // SAFETY: only the picture of a read sets `CELL_TEXT`, as true; no caller can name it.
       const layout = (e as { readonly [CELL_TEXT]?: true })[CELL_TEXT]
-        ? () => layoutCellText(paragraphInStyle(e, style))
+        ? () => layoutWithCodes(paragraphInStyle(e, style), parse, "cell")
         : () => paragraphs.layout(paragraphInStyle(e, style));
 
       return paragraphToSvg(e, layout, mark, drawnPen, look, matrix, room);
@@ -2725,6 +2726,7 @@ export function svgWithin(
     const modelDashes = (drawing as { readonly [MODEL_DASHES]?: true })[MODEL_DASHES] === true;
 
     const plotted = (scale: number, indent: string, points: PointLook, origin?: Point): Look => ({
+      parse,
       ...(origin !== undefined && { origin }),
       color,
       background: "#ffffff",
@@ -3055,6 +3057,7 @@ export function svgWithin(
   // On a screen each layer draws in its own color, and every line keeps its width in pixels
   // however far the picture is zoomed.
   const onScreen: Look = {
+    parse,
     color: (index) => (index === 7 && ink !== undefined ? ink : aciColor(index)),
     background: background ?? "#ffffff",
     dashScale: linetypeScale,
@@ -3149,6 +3152,7 @@ function runColor(color: number, pen: Pen, look: Look): string {
 
 /** How a space is drawn: on a screen, or as it plots on paper. */
 interface Look {
+  readonly parse: typeof parseParagraph;
   /** The color of an ACI index. */
   readonly color: (index: number) => string;
   /** The color of a wipeout or a text mask without a color of its own. */
@@ -3629,7 +3633,8 @@ function tableToSvg(
     add((left) =>
       paragraphToSvg(
         paragraph,
-        () => layoutCellText(paragraphInStyle(paragraph, styleOf(text.textStyle))),
+        () =>
+          layoutWithCodes(paragraphInStyle(paragraph, styleOf(text.textStyle)), look.parse, "cell"),
         `data-part="text"`,
         lettered,
         look,
@@ -4042,7 +4047,7 @@ function dimensionToSvg(
 
       return paragraphToSvg(
         mask === undefined ? drawn : { ...drawn, mask },
-        () => layoutDimensionText(text),
+        () => layoutWithCodes(text, look.parse, "dimension"),
         `data-part="text"`,
         pen,
         look,

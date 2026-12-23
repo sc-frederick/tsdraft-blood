@@ -45,6 +45,7 @@ produces.
 ```sh
 cli=./blood/dist/tsdraft-blood
 "$cli" example > plate.dxf
+"$cli" preview plate.dxf > plate.svg
 cat > line.json <<'JSON'
 {"format":0,"units":"in","dxf":"R12","layers":[{"name":"0","color":7}],
  "entities":[{"kind":"line","layer":"0","from":[0,0],"to":[8,4]}]}
@@ -53,6 +54,11 @@ JSON
 "$cli" write line.json > line.dxf
 "$cli" svg - < line.json > line.svg
 ```
+
+`preview` accepts the [AC1009 dialect](drawing-read.blood) that tsdraft writes,
+with LF or CRLF line endings. It retains coordinates at DXF precision. The
+format omits units and IDs, so the reader uses inches and leaves IDs absent.
+Use the JavaScript reader for other DXF variants.
 
 The [drawing model](drawing.blood) supports layers with indexed colors,
 lines, plain polylines, circles, arcs and single-line text. The command
@@ -113,13 +119,17 @@ application needs a bundler that handles them. The comparison tests run in Node.
   and unsupported records. The [reader](dxf-read.blood) scans groups before
   TypeScript interprets entities.
 - **Geometry and text** include [polyline bounds and bulges](geometry.blood),
-  [ellipses and splines](curves.blood) and [text measurements](measure.blood).
+  [ellipses and splines](curves.blood), [text measurements](measure.blood)
+  and [MTEXT parsing and formatting](paragraph.blood). Paragraph, dimension
+  and cell layout use the Blood parser, including in SVG and PDF rendering.
+  Line breaking, glyph placement and wrapping remain in TypeScript.
   Overrides apply to calls on the engine. Internal TypeScript calls can still
   use the original functions. Trigonometric results can differ by a few ulps.
 - **SVG and PDF** batch [solid geometry](render.blood), [scan SVG markup](svg-parser.blood)
-  and [assemble PDF objects, streams and cross-references](pdf.blood).
+  and [read paths and points](path.blood). Blood writes [page path operators](operators.blood)
+  and [assembles PDF objects, streams and cross-references](pdf.blood).
   TypeScript still controls sheet layout, clipping, styles, text, images
-  and page painting. The caller supplies the optional deflater.
+  and paint order. The caller supplies the optional deflater.
 
 The byte functions accept disjoint input and output buffers. A zero return
 means failure and the caller must discard the output. The JavaScript adapters

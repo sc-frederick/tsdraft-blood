@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDrawing, toDXF, toSVG } from "../src/index.ts";
+import { checkDrawingRead } from "./check-drawing-read.mjs";
 
 const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
 
@@ -34,6 +35,10 @@ for (const x of [0.5, 7.5]) {
 }
 
 assert.equal(run(["example"]), toDXF(plate.build()));
+
+assert.equal(run(["preview", "-"], run(["example"])), toSVG(plate.build()));
+
+run(["preview", "-"], run(["example"]).slice(0, -9), 1);
 
 assert.match(run(["--help"]), /R12/);
 
@@ -92,6 +97,19 @@ assert.equal(run(["write", "-"], input + "\n"), expected);
 
 assert.equal(run(["check", "-"], input), "");
 
+const named = plate.build();
+
+named.entities[0].id = "Plate-1";
+
+named.entities[1].id = "plate-1";
+
+run(["check", "-"], JSON.stringify(named), 1);
+
+for (const bad of ["", "bad id", "x".repeat(65), "a\u0000b"]) {
+  named.entities[1].id = bad;
+  run(["svg", "-"], JSON.stringify(named), 1);
+}
+
 const folder = mkdtempSync(join(tmpdir(), "tsdraft-blood-"));
 
 try {
@@ -117,5 +135,7 @@ for (const invalid of [
   input.replace('"closed":true', '"closed":true,"width":1'),
 ])
   run(["write", "-"], invalid, 1);
+
+checkDrawingRead(binary);
 
 console.log("Standalone drawing, JSON, stdin, file and error checks passed");

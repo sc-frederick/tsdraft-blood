@@ -123,8 +123,12 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
 /** Internal alternate file writer. Object numbers are reserved before use and
  * may arrive out of order. Each plot owns one instance. */
 export interface PdfAssembly {
+  /** An optional batch writer for the operators of a page or transparency group. */
+  content?(limit: number): PageContent;
   /** Scan once per sheet, or decline the whole sheet for the built-in diagnostics. */
   parseSVG?(svg: string): PictureMarkup | undefined;
+  /** Read a path at page scale, or a points list when the scale is omitted. */
+  parsePath?(value: string, scale?: number): Piece[] | undefined;
   object(number: number, body: string, stream?: Uint8Array): void;
   finish(catalog: number, info: number): Uint8Array;
 }
@@ -896,6 +900,14 @@ function ascii(text: string): Uint8Array {
   return bytes;
 }
 
+interface PageContent {
+  readonly length: number;
+  readonly pending: number;
+  add(line: string): void;
+  path(pieces: readonly Piece[], matrix: Matrix, include: (x: number, y: number) => void): void;
+  bytes(): Uint8Array;
+}
+
 /** Content written in pieces, joined into bytes now and then, so no string grows too long. */
 class Content {
   private readonly chunks: Uint8Array[] = [];
@@ -913,6 +925,24 @@ class Content {
 
     if (this.length + this.pending > MAX_PAGE) {
       throw new RangeError(`A page would be longer than svgToPDF writes, ${MAX_PAGE} bytes`);
+    }
+  }
+
+  path(pieces: readonly Piece[], m: Matrix, include: (x: number, y: number) => void): void {
+    // Each piece is a line of its own, so no string grows with the path.
+    const p = (point: readonly [number, number]) => {
+      const [x, y] = apply(m, point[0], point[1]);
+      include(x, y);
+
+      return [x, y].map(num).join(" ");
+    };
+
+    for (const piece of pieces) {
+      if (piece.kind === "move") this.add(`${p(piece.to)} m`);
+      else if (piece.kind === "line") this.add(`${p(piece.to)} l`);
+      else if (piece.kind === "curve") {
+        this.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
+      } else this.add("h");
     }
   }
 
@@ -949,7 +979,7 @@ interface Inherited {
   /** True when the group around it opened a `q` that its end closes. */
   readonly saved: boolean;
   /** For a group with an opacity: the content around it, and the opacity it is painted at. */
-  readonly faded?: { readonly outer: Content; readonly opacity: string };
+  readonly faded?: { readonly outer: PageContent; readonly opacity: string };
 }
 
 /** A color as `#rrggbb`, as three parts from 0 to 1, or undefined for `none`. */
@@ -1481,7 +1511,8 @@ class PdfWriter {
 
   /** Adds a page drawn from a picture `toSVG` made of a layout. */
   page(svg: string): void {
-    let content = new Content();
+    const newContent = (): PageContent => this.assembly?.content?.(MAX_PAGE) ?? new Content();
+    let content = newContent();
     /** The forms of the groups with an opacity, and the graphics states that paint them. */
     const forms = new Map<string, number>();
     const opacities = new Map<string, string>();
@@ -1626,27 +1657,16 @@ class PdfWriter {
       // Half the pen and a point more, for its joins and caps.
       const pad = state.stroke === undefined ? 1 : state.width / 2 + 1;
 
-      // Each piece is a line of its own, so no string grows with the path.
-      const p = (point: readonly [number, number]) => {
-        const [x, y] = apply(m, point[0], point[1]);
-        grow(x, y, pad);
-
-        return [x, y].map(num).join(" ");
-      };
-
-      for (const piece of pieces) {
-        if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-        else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-        else if (piece.kind === "curve") {
-          content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-        } else content.add("h");
-      }
+      content.path(pieces, m, (x, y) => grow(x, y, pad));
 
       const rule = state.evenOdd ? "*" : "";
       content.add(
         state.fill === undefined ? "S" : state.stroke === undefined ? `f${rule}` : `B${rule}`,
       );
     };
+
+    const readPath = (d: string, scale: number): Piece[] =>
+      this.assembly?.parsePath?.(d, scale) ?? pathPieces(d, where("path"), scale);
 
     const markup = this.assembly?.parseSVG?.(svg) ?? pictureMarkup(svg, page);
     let text: { element: Record<string, string>; inherited: Inherited; value: string } | undefined;
@@ -2026,7 +2046,7 @@ class PdfWriter {
           if (rule !== undefined && rule !== "evenodd")
             throw refuse(`the clip-rule ${rule}`, where(tag));
           clips.set(inClip, {
-            pieces: pathPieces(element.d ?? "", where(tag), 1),
+            pieces: readPath(element.d ?? "", 1),
             evenOdd: rule === "evenodd",
           });
           continue;
@@ -2103,21 +2123,7 @@ class PdfWriter {
             content.add("q");
             const outline: (readonly [number, number])[] = [];
 
-            const p = (point: readonly [number, number]) => {
-              const placed = apply(matrix, point[0], point[1]);
-              outline.push(placed);
-
-              return placed.map(num).join(" ");
-            };
-
-            for (const piece of rect.pieces) {
-              if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-              else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-              else if (piece.kind === "curve")
-                content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-              else content.add("h");
-            }
-
+            content.path(rect.pieces, matrix, (x, y) => outline.push([x, y]));
             content.add(rect.evenOdd ? "W* n" : "W n");
             openClip(outline);
           } else {
@@ -2152,7 +2158,7 @@ class PdfWriter {
           // A form sets its own pen: some readers carry no width, cap or join into one.
           pen = {};
           stack.push({ ...inherited, saved, faded: { outer: content, opacity } });
-          content = new Content();
+          content = newContent();
           content.add("1 J\n1 j");
           boxes.push([Infinity, Infinity, -Infinity, -Infinity]);
           names.push("g");
@@ -2277,21 +2283,11 @@ class PdfWriter {
         mark(inherited.layer);
         content.add("q");
 
-        const p = (point: readonly [number, number]) => {
-          const [x, y] = apply(inherited.matrix, point[0], point[1]);
-          grow(x, y, 1);
-
-          return [x, y].map(num).join(" ");
-        };
-
-        for (const piece of pathPieces(element.d ?? "", where(tag), stretchOf(inherited.matrix))) {
-          if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-          else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-          else if (piece.kind === "curve")
-            content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-          else content.add("h");
-        }
-
+        content.path(
+          readPath(element.d ?? "", stretchOf(inherited.matrix)),
+          inherited.matrix,
+          (x, y) => grow(x, y, 1),
+        );
         content.add(rule === "evenodd" ? "W* n" : "W n");
         content.add(`${m.map((v, i) => (i < 4 ? real(v, 9) : num(v))).join(" ")} cm`);
         content.add(`/${key} sh`);
@@ -2327,10 +2323,12 @@ class PdfWriter {
           break;
         case "polyline":
         case "polygon": {
-          const points = pointsOf(element.points ?? "", where(tag));
-          pieces = points.map((to, i) => ({ kind: i === 0 ? "move" : "line", to }));
+          const value = element.points ?? "";
+          pieces =
+            this.assembly?.parsePath?.(value) ??
+            pointsOf(value, where(tag)).map((to, i) => ({ kind: i === 0 ? "move" : "line", to }));
 
-          if (tag === "polygon" && points.length > 0) pieces.push({ kind: "close" });
+          if (tag === "polygon" && pieces.length > 0) pieces.push({ kind: "close" });
           break;
         }
 
@@ -2372,7 +2370,7 @@ class PdfWriter {
         }
 
         case "path":
-          pieces = pathPieces(element.d ?? "", where(tag), stretchOf(inherited.matrix));
+          pieces = readPath(element.d ?? "", stretchOf(inherited.matrix));
           break;
         default:
           throw refuse(`<${tag}> as a shape`, where(tag));
