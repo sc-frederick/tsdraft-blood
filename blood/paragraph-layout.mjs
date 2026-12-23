@@ -93,7 +93,7 @@ function drawnText(bytes, count, value) {
     : textOf(new Uint16Array(bytes.buffer, bytes.byteOffset + bytes.length - 2 * count, count));
 }
 
-function layoutOf({ bytes, numbers: n }, value, settings, lean) {
+export function layoutOf({ bytes, numbers: n }, value, settings, lean) {
   const text = drawnText(bytes, n[8], value);
   const lines = [];
   const strokes = [];
@@ -175,7 +175,7 @@ function cornersOf(n, at) {
   ];
 }
 
-function measureOf({ bytes, numbers: n }, paragraph) {
+export function measureOf({ bytes, numbers: n }, paragraph) {
   const text = drawnText(bytes, n[2], paragraph.value);
   const lines = [];
 

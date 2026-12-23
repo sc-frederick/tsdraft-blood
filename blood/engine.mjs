@@ -35,6 +35,7 @@ import { definitionsAPI } from "./definitions.mjs";
 import { tableAPI } from "./table-api.mjs";
 import { mediaAPI } from "./media-api.mjs";
 import { layoutAPI } from "./layout-api.mjs";
+import { mtextAPI } from "./mtext-api.mjs";
 import { leaderAPI } from "./leader-api.mjs";
 import { questionsAPI } from "./questions.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
@@ -326,8 +327,7 @@ export function createEngine(call) {
     ...dwgEdits(call, storedPage, reader, decodeContainer),
     ...paragraphs,
     deflatePDF: plots.deflatePDF,
-    layoutMtext: (...args) => within(() => tsdraft.layoutMtext(...args)),
-    measureMtext: (...args) => within(() => tsdraft.measureMtext(...args)),
+    ...mtextAPI(call, within),
     compressPage,
     decompressPage,
     dwgJSON(json) {

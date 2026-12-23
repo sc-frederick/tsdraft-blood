@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { FONT_METRICS_RANGES } from "../src/font-metrics.ts";
 import { FONTS } from "../src/fonts.ts";
 import * as reference from "../src/paragraphs.ts";
-import { readTextFont } from "../src/text-font.ts";
+import { readTextFont, registerTextFont, textInk } from "../src/text-font.ts";
 import { fontTables } from "./paragraph-fonts.mjs";
 import { layoutScopes } from "./paragraph-layout.mjs";
 
@@ -259,6 +259,11 @@ export function checkParagraphLayout(engine, { cases = 5000, seed = 20261224 } =
     fontTables(),
     "Run node blood/paragraph-fonts.mjs",
   );
+
+  const alias = registerTextFont({ ...fileFont, family: "Arial" }, textInk(fileFont));
+
+  for (const value of ["A{\\fArial;BC}D", "{\\fArial;AB}CD", "W{\\fArial; i} X"])
+    check({ value, height: 1, fileFont: alias });
 
   // Every character of every face, first and last on its line, leaned each way, and in a stack.
   const faces = [...fonts.map((font) => ({ font })), { fileFont }];

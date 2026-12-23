@@ -16,6 +16,7 @@ import { checkDefinitions } from "./check-definitions.mjs";
 import { checkTableAPI } from "./check-table-api.mjs";
 import { checkMediaAPI } from "./check-media-api.mjs";
 import { checkLayoutAPI } from "./check-layout-api.mjs";
+import { checkMtextAPI } from "./check-mtext-api.mjs";
 import { checkLeaderAPI } from "./check-leader-api.mjs";
 import { checkQuestions } from "./check-questions.mjs";
 import { checkEditAudit } from "./check-edit-audit.mjs";
@@ -160,6 +161,7 @@ async function checkedEngine(call) {
   await checkQuestions(call);
   checkLeaderAPI(call);
   checkLayoutAPI(call);
+  checkMtextAPI(call);
   checkMediaAPI(call);
   checkTableAPI(call);
   checkCanonical(call);

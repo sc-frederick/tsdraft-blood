@@ -1,0 +1,148 @@
+// Read MTEXT has a numbered attachment, its own column settings and a
+// style supplied by the caller. Construct the ordinary paragraph input,
+// including file-only codes. Authoring restrictions do not apply here.
+namespace tsdraft
+
+priv const MTEXT_UNITS: u64 = 0x400000
+priv const MTEXT_COLUMNS: u64 = 1000
+priv const MTEXT_PREFIX: u64 = 24
+priv const MTEXT_ROOM: u64 = 67108864
+
+priv fn mt_size(n:f64) -> f64 fails { DrawingError } {
+    let x=cad_round(n)
+    if !x.is_finite() || x>LAY_MOST { fail drawing_error("MTEXT size exceeds layout bounds") }
+    if x>0.0 { x } else { 0.0 }
+}
+
+// The parser reads these arguments as UTF-16. Include both signs of
+// zero, which Lay.tangent looks up by the bits of the angle.
+priv fn mt_angles(text:[u8]) -> Vec<f64> fails { DrawingError } {
+    let angles:Vec<f64> = []
+    let n=text.len()/2
+    let i=0u64
+    while i+3<n {
+        if para_unit(text,i)!='\\' || para_unit(text,i+1)!='Q' { i+=1; continue }
+        let start=i+2
+        i=start
+        while i<n && i-start<=PARA_DIGITS {
+            let c=para_unit(text,i)
+            if c==';' || !(para_digit(c) || c=='.' || c=='-') { break }
+            i+=1
+        }
+        if i>=n || para_unit(text,i)!=';' || !para_angle(text,start,i) { continue }
+        let angle=para_read(text,start,i) ?? fail drawing_error("Invalid MTEXT oblique angle")
+        let seen=for a in angles { if a.to_bits()==angle.to_bits() { break true } } else { false }
+        if !seen {
+            if angles.len()>=64 { fail drawing_error("Too many MTEXT oblique angles") }
+            angles.push(angle)
+        }
+    }
+    move angles
+}
+
+priv fn mt_input(label:ReadLabel,style:Option<ReadTextStyle>,measure:bool,family:str,table:[u8]) -> std.bytes.Bytes fails { DrawingError } {
+    let .Some(boxed)=label.paragraph else { fail drawing_error("Expected a read MTEXT label") }
+    let p=boxed.view()
+    if label.value.len()>4*MTEXT_UNITS { fail drawing_error("MTEXT exceeds layout limit") }
+    let text=std.bytes.Bytes.new()
+    dwg_units(mut text,label.value,false)
+    if text.len()/2>MTEXT_UNITS { fail drawing_error("MTEXT exceeds layout limit") }
+    let height=mt_size(label.height)?
+    let width=mt_size(p.width)?
+    let spacing=cad_round(p.line_spacing)
+    if !(spacing>=0.25 && spacing<=4.0) { spacing=1.0 }
+    let flags=if p.line_spacing_style=="exactly" { LAY_EXACTLY } else { 0u32 }
+    let place=p.attachment
+    if place<1 || place>9 { place=1; flags=flags | LAY_UNKNOWN_FONT }
+    let name=""
+    let factor=1.0
+    let angle=0.0
+    if style is .Some(s) {
+        if s.family is .Some(f) { name=f.clone() } else if s.font is .Some(f) { name=f.clone() }
+        factor=cad_round(s.width_factor ?? 1.0)
+        angle=cad_round(s.oblique ?? 0.0)
+    }
+    let lean=js_tan(angle*std.f64.PI/180.0)
+    if !lean.is_finite() || !factor.is_finite() || factor.abs()>LAY_MOST || name.len()>65536 { fail drawing_error("Unsupported MTEXT style") }
+    let font=0u64
+    let alias=LAY_REGULAR
+    if table.len()!=0 {
+        if table.len()!=LAY_FACE_SIZE || family.is_empty() { fail drawing_error("Invalid MTEXT metrics") }
+        for i in 0..LAY_FACE_NUMBERS {
+            if !lay_number(table,i).is_finite() { fail drawing_error("Nonfinite MTEXT metrics") }
+        }
+        flags=flags | LAY_SUPPLIED
+        for i in 0..LAY_REGULAR { if RULE_FONTS[i]==family { alias=i; break } }
+    } else {
+        let units=std.bytes.Bytes.new()
+        dwg_units(mut units,name,false)
+        let (index,exact)=para_nearest(units,0,units.len()/2) ?? fail drawing_error("Unsupported MTEXT font name")
+        font=index.to_u64()-1
+        if !exact { flags=flags | LAY_UNKNOWN_FONT }
+    }
+    let count=0u64
+    let gutter=0.0
+    let heights:Vec<f64> = []
+    if p.columns is .Some(c) {
+        gutter=mt_size(c.gutter ?? (5.0*height))?
+        count=MTEXT_COLUMNS
+        if c.heights.len()>0 {
+            for h in c.heights {
+                if heights.len()==MTEXT_COLUMNS { break }
+                heights.push(mt_size(h)?)
+            }
+        } else {
+            flags=flags | LAY_REPEAT
+            if c.count is .Some(k) {
+                flags=flags | LAY_FIXED
+                count=std.num.min(MTEXT_COLUMNS,std.num.max(1u64,k))
+            }
+            heights.push(mt_size(c.height ?? 0.0)?)
+        }
+    }
+    let angles=mt_angles(text)?
+    let dir=cad_turn(label.rotation)
+    let data=std.bytes.Bytes.with_capacity(8*(LAY_INPUT+heights.len()+2*angles.len())+table.len()+text.len())
+    for v in [lay_flag(measure),flags.to_f64(),font.to_f64(),((place-1)%3).to_f64(),((place-1)/3).to_f64(),
+        height,factor,angle,lean,width,spacing,count.to_f64(),gutter,heights.len().to_f64(),angles.len().to_f64(),
+        alias.to_f64(),label.at.x,label.at.y,dir.x,dir.y,(text.len()/2).to_f64()] { data.push_u64_le(v.to_bits()) }
+    for h in heights { data.push_u64_le(h.to_bits()) }
+    for a in angles { data.push_u64_le(a.to_bits()); data.push_u64_le(js_tan(a*std.f64.PI/180.0).to_bits()) }
+    data.push_bytes(table)
+    data.push_bytes(text)
+    move data
+}
+
+// Retain the normalized width, oblique angle and tangent alongside the
+// paragraph result. A measure needs only its own frame and placed lines.
+priv fn mt_run(label:ReadLabel,style:Option<ReadTextStyle>,measure:bool,family:str,table:[u8]) -> std.bytes.Bytes fails { DrawingError } {
+    let data=mt_input(label,style,measure,family,table)?
+    let capacity=std.num.min(MTEXT_ROOM,8192+16*label.value.len())
+    let out=std.bytes.Bytes.zeroed(MTEXT_PREFIX+capacity)
+    let used=lay_run(data,mut out.slice_mut(MTEXT_PREFIX,out.len())) ?? 0
+    if used==8 {
+        capacity=lay_whole(out,MTEXT_PREFIX/8)
+        if capacity>MTEXT_ROOM || capacity<=8 { fail drawing_error("MTEXT output exceeds 64 MiB") }
+        out=std.bytes.Bytes.zeroed(MTEXT_PREFIX+capacity)
+        used=lay_run(data,mut out.slice_mut(MTEXT_PREFIX,out.len())) ?? 0
+    }
+    if used<=8 { fail drawing_error("Unsupported MTEXT layout") }
+    let _=std.slice.copy_bytes(mut out.slice_mut(0,MTEXT_PREFIX),data.view_range(8*LAY_FACTOR,8*(LAY_FACTOR+3)))
+    out.truncate(MTEXT_PREFIX+used)
+    move out
+}
+
+// Opcodes 17 and 18 carry a length-prefixed JSON projection of the label
+// and style, followed by the optional supplied paragraph table.
+priv fn mtext_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len()<7 { return 0 }
+    let end=5+std.bytes.load_u32_le(input,1).to_u64()
+    if end>input.len() || (end!=input.len() && input.len()-end!=LAY_FACE_SIZE) { return 0 }
+    let doc=std.json.Doc.parse_bytes_with(input[5..end],std.json.ParseOptions { max_depth:8,surrogates:.Reject }) ?? return 0
+    let root=doc.root()
+    let e=root.get("entity") ?? return 0
+    if !cad_field(e,"value").is_str() || cad_count(cad_field(e,"columns"),"heights")>MTEXT_COLUMNS { return 0 }
+    let style:Option<ReadTextStyle> = if root.get("style") is .Some(s) { .Some(sdk_text_style(s)) } else { .None }
+    let result=mt_run(sdk_label(e,"mtext"),style,input[0]==18,cad_str(root,"family"),input[end..input.len()]) ?? return 0
+    export_bytes(result,mut out)
+}
