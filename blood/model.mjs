@@ -29,6 +29,7 @@ export function modelAPI(call) {
       }
 
       const drawing = JSON.parse(json);
+
       const errors = lint(drawing).filter(
         (d) => d.severity === "error" || d.rule === "check-capped",
       );

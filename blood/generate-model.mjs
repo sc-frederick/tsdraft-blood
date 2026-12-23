@@ -16,8 +16,8 @@ function declarations() {
   try {
     const config = file("tsconfig.json");
     const snapshot = api.updateSnapshot({ openProjects: [config] });
-    const shape = snapshot.getProject(config).program.getSourceFile(file("src/shape.ts"));
-    const form = shape.statements.find((s) => s.name?.text === "formChecks");
+    const schema = snapshot.getProject(config).program.getSourceFile(file("src/shape.ts"));
+    const form = schema.statements.find((s) => s.name?.text === "formChecks");
     const entries = form.body.statements.flatMap((s) => s.declarationList?.declarations ?? []);
 
     return new Map(entries.map((d) => [d.name.text, d.initializer]));
@@ -27,6 +27,7 @@ function declarations() {
 }
 
 const definitions = declarations();
+
 const special = {
   kind: "Left",
   LEFT: "Left",
@@ -35,6 +36,7 @@ const special = {
   mark: "Mark",
   xref: "Xref",
 };
+
 const records = new Map();
 const fields = new Set();
 const capitalize = (s) => s[0].toUpperCase() + s.slice(1);
@@ -42,11 +44,14 @@ const capitalize = (s) => s[0].toUpperCase() + s.slice(1);
 function properties(e) {
   if (e.kind === K.AsExpression || e.kind === K.SatisfiesExpression)
     return properties(e.expression);
+
   if (e.kind === K.Identifier) return properties(definitions.get(e.text));
   assert.equal(e.kind, K.ObjectLiteralExpression);
+
   return e.properties.flatMap((p) => {
     if (p.kind === K.SpreadAssignment) return properties(p.expression);
     assert.ok(p.kind === K.PropertyAssignment || p.kind === K.ShorthandPropertyAssignment);
+
     return [[p.name.text, p.initializer ?? p.name]];
   });
 }
@@ -56,13 +61,16 @@ function rule(e, depth = 0) {
     if (Object.hasOwn(special, e.text)) return [special[e.text], depth];
     const value = definitions.get(e.text);
     assert.ok(value, e.text);
+
     if (value.kind === K.ArrowFunction || value.expression?.text === "pair")
       return [capitalize(e.text), depth];
+
     return rule(value, depth);
   }
 
   assert.equal(e.kind, K.CallExpression);
   const [first, second] = e.arguments;
+
   switch (e.expression.text) {
     case "ruled":
     case "record":
@@ -72,28 +80,36 @@ function rule(e, depth = 0) {
       return rule(first, depth + 1);
     case "map":
       assert.equal(first.text, "string");
+
       return ["StringMap", depth];
     case "oneOf":
       assert.deepEqual(
         e.arguments.map((v) => v.text),
         ["R12", "R2018"],
       );
+
       return ["Dxf", depth];
     case "fields": {
       const type = e.typeArguments[0].typeName.text;
+
       if (!records.has(type)) {
         const required = properties(first);
         const names = [...required, ...properties(second)];
         assert.equal(new Set(names.map(([name]) => name)).size, names.length);
+
         const entries = names.map(([name, check]) => {
           fields.add(name.toLowerCase());
           const [kind, lists] = rule(check);
+
           return `    ModelField { name: "${name}", check: .${kind}, lists: ${lists} },`;
         });
+
         records.set(type, { entries, required: required.length });
       }
+
       return [type, depth];
     }
+
     default:
       throw new Error("Unhandled shape check " + e.expression.text);
   }
@@ -104,10 +120,12 @@ for (const name of ["drawing", "fitSpline", "controlSpline", "textMark", "glyphM
 
 const entities = properties(definitions.get("ENTITIES"));
 const kinds = entities.map(([name, check]) => `        "${name}" => .Some(.${rule(check)[0]}),`);
+
 const choices = entities
   .map(([name]) => JSON.stringify(name))
   .join(", ")
   .replace(/, ([^,]*)$/, " or $1");
+
 const quoted = JSON.stringify;
 const tables = [];
 const cases = [];
@@ -162,6 +180,7 @@ ${cases.join("\n")}
 `;
 
 const output = new URL("./model-schema.blood", import.meta.url);
+
 if (process.argv.includes("--check")) {
   assert.ok(readFileSync(output, "utf8") === source, "Run node blood/generate-model.mjs");
 } else {

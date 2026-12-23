@@ -9,6 +9,7 @@ function outcome(read, input) {
     return { drawing: read(input) };
   } catch (error) {
     assert.ok(error instanceof DrawingError, String(error));
+
     return { message: error.message, diagnostics: error.diagnostics };
   }
 }
@@ -32,13 +33,16 @@ export function checkModel(engine) {
     layers: [{ name: "0", color: 7 }],
     entities: [],
   };
+
   assert.equal(engine.fromJSON(drawing), drawing);
+
   const getter = {
     ...drawing,
     get extra() {
       throw new Error("unexpected getter");
     },
   };
+
   assert.deepStrictEqual(outcome(engine.fromJSON, getter), outcome(fromJSON, getter));
 
   for (const text of [
@@ -116,7 +120,7 @@ export function checkModel(engine) {
       ],
     },
     { xrefs: [{ attributes: 0, base: 0, entities: 0, attach: null, path: false, nam: 1 }] },
-    { linetypes: [{ marks: [{ shape: 1 }, { text: null, shape: 1 }, { glyph: true }] }] },
+    { linetypes: [{ marks: [{ ["shape"]: 1 }, { text: null, ["shape"]: 1 }, { glyph: true }] }] },
     { entities: [{ kind: "circle", layer: "0", center: [0, 0], radius: -2 }] },
     { ["X".repeat(18000)]: true },
     { entities: Array.from({ length: 50 }, () => ({})) },
@@ -128,6 +132,7 @@ export function checkModel(engine) {
   for (const { smallest, value, whole, count } of cases()) {
     if (process.env.TSDRAFT_MODEL_SWEEP !== "all" && !whole) continue;
     let text;
+
     try {
       text = JSON.stringify(replaced(smallest.drawing, smallest.path, value));
     } catch (error) {
@@ -135,6 +140,7 @@ export function checkModel(engine) {
       // Cycles and BigInts have no JSON spelling.
       continue;
     }
+
     if (text !== undefined) compare(text, `shape sweep ${count} at ${smallest.path.join(".")}`);
   }
 }
