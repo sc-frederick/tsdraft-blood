@@ -39,6 +39,14 @@ node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
 node check-cli-given.mjs dist/tsdraft-blood
 node check-render-review.mjs dist/tsdraft-blood
+node check-cli-media-ready.mjs dist/tsdraft-blood
+node check-cli-shows.mjs dist/tsdraft-blood
+node check-render-edit.mjs dist/tsdraft-blood
+node check-command-write.mjs dist/tsdraft-blood
+blood build tsdraft.write_check.main --dev -o dist/write-check
+node check-cli-write.mjs dist/write-check
+blood build tsdraft.edit_pictures_check.main --dev -o dist/edit-pictures-check
+node check-cli-edit-pictures.mjs dist/edit-pictures-check
 blood build tsdraft.edit_plan_check.main --dev -o dist/edit-plan-check
 node check-cli-edit-plan.mjs dist/edit-plan-check
 node check-write-dwg.mjs dist/tsdraft-blood

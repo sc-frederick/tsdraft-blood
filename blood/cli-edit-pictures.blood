@@ -1,0 +1,213 @@
+// Compose the source fragments and the sparse edit in the same picture
+// slots as the CLI preview. Only the caller frames the final model SVGs.
+namespace tsdraft
+
+priv struct EditPictureScene {
+    model: std.json.Doc = std.json.Doc.new()
+    library: std.json.Doc = std.json.Doc.new()
+    notes: str = ""
+}
+
+priv fn ep_scene(mut scene: EditPictureScene, doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    opts: SceneOptions) fails { DrawingError } {
+    let (model,library,notes) = rp_scene(doc,refs,assets,.None,opts.file)?
+    let strict = std.json.ParseOptions { surrogates:.Reject }
+    scene.model.parse_into_with(model,strict) catch {
+        std.json.Bad { .. } => fail drawing_error("Invalid edit picture model")
+    }
+    scene.library.parse_into_with(library,strict) catch {
+        std.json.Bad { .. } => fail drawing_error("Invalid edit picture references")
+    }
+    scene.notes = notes.clone()
+}
+
+// Title blocks can refer to the current sheet. Otherwise keep both
+// converted drawings across layouts, and release fragments after each one.
+priv fn ep_draw(scene: EditPictureScene, source: std.json.Doc, layout: Option<str>, refs: std.json.Doc,
+    assets: Option<std.json.Doc>, opts: SceneOptions, dynamic: bool, pieces: bool) -> str fails { DrawingError } {
+    if dynamic && layout.is_some() { return read_picture(source,layout,refs,assets,opts,pieces)? }
+    let config = opts.clone()
+    if pieces { config.notes = scene.notes.clone() }
+    model_svg_with_refs(scene.model,layout,scene.library,assets,config)?
+}
+
+priv fn ep_new_fields(space: std.json.DocNode, added: std.Set<str>) -> bool {
+    let list = cad_field(space,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") == "mtext" && e.get("fieldText") is .Some(f) && f.is_object() &&
+            added.contains(le_handle(e)) { return true }
+    }
+    false
+}
+
+// A move retains a field, editing its text removes the field, and a copy
+// allocates a new handle. The preview's added set thus identifies new
+// field occurrences without relying on object identity across JSON.
+priv fn ep_fields(notes: str, shown: std.json.DocNode) -> bool fails { DrawingError } {
+    let report = read_json(notes)?
+    if cad_field(report.root(),"approximate").get("a field drawn as saved past the picture's limit").is_some() {
+        return true
+    }
+    if cad_count(shown,"added") == 0 { return false }
+    let added = ma_keys(shown,"added")?
+    let after = cad_field(shown,"edited")
+    if ep_new_fields(cad_field(after,"model"),added) { return true }
+    for key in ["layouts","blocks"] {
+        let spaces = cad_field(after,key)
+        let it = spaces.elems()
+        while it.next(spaces) is .Some(space) { if ep_new_fields(space,added) { return true } }
+    }
+    false
+}
+
+priv fn ep_append(mut set: DrawingPictures, layout: Option<str>, svg: str) fails { DrawingError } {
+    set.size += svg.len()
+    if layout is .Some(name) { set.size += name.len()+8 }
+    if set.size > PLOT_LIMIT { fail drawing_error("The edit SVG set exceeds 256 MiB") }
+    if layout is .Some(name) { set.layouts.push(LayoutPicture { name:name.clone(), svg:svg.clone() }) }
+    else { set.model = svg.clone() }
+}
+
+priv fn ep_parts(picture: std.json.DocNode) -> str {
+    "{\"pieces\":${rp_raw(picture,"pieces")},\"defs\":${rp_raw(picture,"defs")}}"
+}
+
+priv struct EditPicturePlan {
+    changed: bool
+    whole: bool
+    fields: bool
+    changes: bool
+    dynamic: bool
+    redrawn: std.Set<str> = std.Set.new()
+    marks: str = ""
+}
+
+// The sizes of unchanged entities never affect a dash. Pass only the
+// selected sizes to each markup request, especially for large plans.
+priv fn ep_sizes(read: std.json.DocNode, shown: std.json.DocNode) -> str fails { DrawingError } {
+    let sizes = read_json(ma_sizes(read)?)?
+    let moved = ma_keys(shown,"moved")?
+    let erased = ma_keys(shown,"erased")?
+    let selected = DxJson {}
+    let root = sizes.root()
+    let it = root.fields()
+    while it.next(root) is .Some(entry) {
+        let key = entry.key_str()
+        if moved.contains(key) || erased.contains(key) { selected.put(key,standard_raw(entry.value)) }
+    }
+    selected.json()
+}
+
+priv fn ep_plan(read: std.json.Doc, shown: std.json.DocNode, changes: bool) -> EditPicturePlan fails { DrawingError } {
+    let whole = cad_field(shown,"whole").as_bool() ?? fail drawing_error("Expected a whole-picture flag")
+    for key in ["edited","drawn"] {
+        let item = shown.get(key) ?? fail drawing_error("Missing $key read in edit preview")
+        if item.raw_bytes().len() > DRAWING_JSON_LIMIT || !rp_valid(item) ||
+            cad_str(item,"sha256") != cad_str(read.root(),"sha256") { fail drawing_error("Invalid $key read in edit preview") }
+    }
+    let plan = EditPicturePlan { changes, whole, changed:false, fields:false, dynamic:false }
+    let data = DxJson {}
+    for key in ["redrawn","moved","erased","added"] {
+        let list = cad_field(shown,key)
+        if !list.is_array() { fail drawing_error("Missing $key in edit preview") }
+        if list.len() > 0 { plan.changed = true }
+        if key == "redrawn" {
+            let it = list.elems()
+            while it.next(list) is .Some(name) {
+                let _ = plan.redrawn.insert(name.as_str() ?? fail drawing_error("Invalid redraw layout"))
+            }
+        } else { data.put(key,standard_raw(list)) }
+    }
+    plan.changed = plan.changed || plan.whole || rp_raw(shown,"edited") != standard_raw(read.root())
+    data.put("changed",rp_raw(shown,"moved"))
+    if changes && (cad_count(shown,"erased") > 0 || cad_count(shown,"moved") > 0) {
+        data.put("sizes",ep_sizes(read.root(),shown)?)
+    }
+    plan.marks = move data.fields
+    move plan
+}
+
+// Redrawing a layer, block or viewport invalidates its old fragments.
+// A field-only redraw still uses the entire new picture as the source of
+// moved and added marks. Unchanged entities there must never be overlaid.
+priv fn ep_join(plan: EditPicturePlan, kept: str, fresh: str, redraw: bool) -> (str,str) fails { DrawingError } {
+    if redraw && !plan.changes { return (fresh.clone(),"") }
+    let before = read_json(kept)?
+    let input = "{\"kept\":${ep_parts(before.root())},${plan.marks}"
+    let svg = ""
+    if !plan.changed { svg = mod_part(before.root(),"svg")? }
+    else if redraw { svg = fresh.clone() }
+    else {
+        let drawn = read_json(fresh)?
+        input.push(",\"drawn\":${ep_parts(drawn.root())}")
+        if plan.fields { svg = mod_part(drawn.root(),"svg")? }
+    }
+    input.push("}")
+    let request = read_json(input)?
+    if plan.changed && !redraw && !plan.fields { svg = ma_picture(request.root(),false)? }
+    let marked = if plan.changes { ma_picture(request.root(),true)? } else { "" }
+    (move svg,move marked)
+}
+
+/// Draw the stored cli_edit_plan preview with caller-supplied references
+/// and files. Pass changes=false for repaths, which have no change picture.
+pub fn cli_edit_pictures(read: std.json.Doc, shown: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    opts: SceneOptions, changes: bool) -> (DrawingPictures,DrawingPictures) fails { DrawingError } {
+    if opts.view.is_some() || shown.is_empty() || shown.raw().len > PLOT_LIMIT {
+        fail drawing_error("Expected a complete edit preview without a view")
+    }
+    render_read_input(read,refs,assets)?
+    let preview = shown.root()
+    let plan = ep_plan(read,preview,changes)?
+    let config = opts.clone()
+    config.reading = true
+    config.by_name = true
+    config.margin = .Some(0.0)
+    config.notes = ""
+    let (names,duplicates) = render_read_names(read.root())
+    if duplicates {
+        let first = read_document(render_read_first(read.root()))?
+        return ep_set(first,preview,refs,assets,config,names,mut plan)?
+    }
+    ep_set(read,preview,refs,assets,config,names,mut plan)?
+}
+
+priv fn ep_set(source: std.json.Doc, preview: std.json.DocNode, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    config: SceneOptions, names: [str], mut plan: EditPicturePlan) -> (DrawingPictures,DrawingPictures) fails { DrawingError } {
+    let changes = plan.changes
+    if !changes && !plan.changed {
+        return (render_read_set(source,names,refs,assets,config)?,DrawingPictures {})
+    }
+    let original = EditPictureScene {}
+    if changes || !plan.whole { ep_scene(mut original,source,refs,assets,config)? }
+    plan.dynamic = !names.is_empty() && render_read_dynamic(refs.root())
+    plan.fields = plan.changed && !plan.whole && ep_fields(original.notes,preview)?
+    let full = plan.whole || plan.fields
+    let after = if full || !plan.redrawn.is_empty() { read_document(rp_raw(preview,"edited"))? } else { std.json.Doc.new() }
+    if full && !changes {
+        return (render_read_set(after,names,refs,assets,config)?,DrawingPictures {})
+    }
+    let sparse = if plan.changed && !full { read_document(rp_raw(preview,"drawn"))? } else { std.json.Doc.new() }
+    let edited = EditPictureScene {}
+    let drawn = EditPictureScene {}
+    if full || !plan.redrawn.is_empty() { ep_scene(mut edited,after,refs,assets,config)? }
+    if plan.changed && !full { ep_scene(mut drawn,sparse,refs,assets,config)? }
+    let pictures = DrawingPictures {}
+    let marked = DrawingPictures {}
+    for i in 0..names.len()+1 {
+        let layout: Option<str> = if i == 0 { .None } else { .Some(names[i-1].clone()) }
+        let redraw = plan.whole || (i > 0 && plan.redrawn.contains(names[i-1]))
+        let kept = if redraw && !changes { "" } else { ep_draw(original,source,layout,refs,assets,config,plan.dynamic,true)? }
+        let fresh = ""
+        if redraw || plan.fields {
+            fresh = ep_draw(edited,after,layout,refs,assets,config,plan.dynamic,!redraw)?
+        } else if plan.changed {
+            fresh = ep_draw(drawn,sparse,layout,refs,assets,config,plan.dynamic,true)?
+        }
+        let (svg,marks) = ep_join(plan,kept,fresh,redraw)?
+        ep_append(mut pictures,layout,svg)?
+        if changes { ep_append(mut marked,layout,marks)? }
+    }
+    (move pictures,move marked)
+}

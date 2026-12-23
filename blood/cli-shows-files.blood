@@ -1,0 +1,112 @@
+namespace tsdraft
+
+// Paths in an imported file are labels, never instructions to open a file.
+// Compare the supplied absolute paths lexically, also for a link or a cycle.
+priv fn shows_path(cwd: str,path: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor,std.path.join_in(flavor,cwd,path))
+}
+
+priv fn shows_load(path: str) -> str needs { std.sys.Fs } fails { DrawingError } {
+    let name = (std.path.file_name(path) ?? "").ascii_lower_str()
+    let dwg = name.ends_with(".dwg")
+    if name.len() <= 4 || (!dwg && !name.ends_with(".dxf")) {
+        fail drawing_error("The built-in reader accepts .dxf and .dwg files only")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path,DRAWING_JSON_LIMIT) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.IsDir { fail drawing_error("it is not a file") }
+            if kind is std.sys.IoKind.NotFound {
+                fail drawing_error("the file cannot be read: ENOENT: no such file or directory, stat '$path'")
+            }
+            if kind is std.sys.IoKind.NotDir {
+                fail drawing_error("the file cannot be read: ENOTDIR: not a directory, stat '$path'")
+            }
+            fail drawing_error("the file cannot be read: expected a readable regular file up to 64 MiB")
+        }
+    }
+    let options = read_settings("{\"geometry\":true,\"oleObjects\":true}")?
+    let raw = read_file_with(bytes,options,dwg)?
+    let doc = read_document(raw)?
+    inspect_checked_read(doc)?
+    move raw
+}
+
+priv struct ShowsWalk {
+    given: Map<str,str> = Map.new()
+    chain: Vec<str> = []
+    reads: Map<str,str> = Map.new()
+    skipped: Vec<str> = []
+    capped: bool = false
+    nodes: u64 = 0
+    left: u64 = DRAWING_JSON_LIMIT
+}
+
+priv fn shows_given(mut walk: ShowsWalk,cwd: str,n: std.json.DocNode) fails { DrawingError } {
+    let .Some(refs) = n.get("xrefs") else { return }
+    let why = "xrefs maps each xref's name to its file"
+    if !refs.is_object() { fail drawing_error(why) }
+    if refs.len() > 100000 { fail drawing_error("Too many xref arguments") }
+    let size = 0u64
+    // Last assignment to a name wins, without changing its position.
+    // Fold case only after that step, as in Object.entries then Map.
+    for m in model_members(refs) {
+        let it = m.cursor
+        let field = it.next(refs) ?? fail drawing_error(why)
+        let path = shows_path(cwd,field.value.as_str() ?? fail drawing_error(why))
+        size += path.len()
+        if size > DRAWING_JSON_LIMIT { fail drawing_error("Xref paths exceed 64 MiB") }
+        walk.given.insert(m.key.ascii_upper_str(),move path)
+    }
+}
+
+priv fn shows_charge(mut walk: ShowsWalk,bytes: u64) fails { DrawingError } {
+    if bytes > walk.left { fail drawing_error("The combined xref request exceeds 64 MiB") }
+    walk.left -= bytes
+}
+
+// Cache a source only for this question. Repeated placements still count
+// against the attachment and byte budgets, even on a cache hit.
+priv fn shows_refs(mut walk: ShowsWalk,host: std.json.DocNode,depth: u64) -> str needs { std.sys.Fs } fails { DrawingError } {
+    let result = DxJson {}
+    let refs = cad_field(host,"xrefs")
+    let it = refs.elems()
+    while it.next(refs) is .Some(ref) {
+        if depth > 0 && cad_bool(ref,"overlay") { continue }
+        let name = cad_str(ref,"name")
+        let key = name.ascii_upper_str()
+        if !walk.given.contains(key) { continue }
+        if depth >= 16 { walk.capped = true; break }
+        let path = walk.given.get_cloned(key) ?? continue
+        if walk.chain.contains(path) { continue }
+        if walk.nodes >= 64 { walk.capped = true; break }
+        walk.nodes += 1
+        let raw = ""
+        if walk.reads.get_cloned(path) is .Some(saved) { raw = move saved }
+        else {
+            let why = ""
+            raw = shows_load(path) catch { DrawingError { message } => { why = move message; "" } }
+            if raw.is_empty() {
+                let item = DxJson {}
+                item.text("xref",name)
+                item.text("file",path)
+                item.text("skipped",why)
+                shows_charge(mut walk,item.fields.len()+3)?
+                walk.skipped.push(item.json())
+                continue
+            }
+            if raw.len() <= walk.left { walk.reads.insert(path.clone(),raw.clone()) }
+        }
+        shows_charge(mut walk,raw.len()+std.json.encode(name).len()+2)?
+        walk.chain.push(move path)
+        let doc = read_document(raw)?
+        let below = shows_refs(mut walk,doc.root(),depth+1)?
+        walk.chain.truncate(depth+1)
+        if below == "{}" { result.put(name,raw) }
+        else {
+            shows_charge(mut walk,20)?
+            result.put(name,"{\"read\":$raw,\"xrefs\":$below}")
+        }
+    }
+    result.json()
+}

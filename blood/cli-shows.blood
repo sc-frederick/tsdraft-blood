@@ -1,0 +1,77 @@
+namespace tsdraft
+
+priv const SHOWS_EXTERNAL: str = "--reader selects an external package. tsdraft-blood uses its built-in DXF and DWG readers only."
+
+/// Answer one ShowsRequest using only its file and explicit xrefs. Returns
+/// the JSON answer and CLI status, without writing to either stream. A
+/// skipped host or unknown layout is an answer with status 1.
+pub fn cli_shows_request(request: std.json.Doc) -> (str,u8) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    if request.is_empty() || request.raw().len > 8388608 { fail drawing_error("Expected a shows request up to 8 MiB") }
+    let n = request.root()
+    shows_validate(n)?
+    let cwd = std.sys.Fs.resolve(".")?
+    let path = shows_path(cwd,cad_str(n,"file"))
+    let walk = ShowsWalk {}
+    shows_given(mut walk,cwd,n)?
+    let base = DxJson {}
+    base.text("file",path)
+    let raw = shows_load(path) catch {
+        DrawingError { message } => {
+            base.text("skipped",message)
+            return (base.json(),1u8)
+        }
+    }
+    let read = read_document(raw)?
+    walk.chain.push(move path)
+    let refs = shows_refs(mut walk,read.root(),0)?
+    base.put("reader","{\"name\":\"tsdraft-blood\",\"version\":\"0.1.0\"}")
+    base.text("from","file")
+    let question = read_json(shows_question(n,refs,mut base))?
+    let names: Vec<str> = []
+    for m in model_members(cad_field(question.root(),"xrefs")) { names.push(std.json.encode(m.key)) }
+    base.array("xrefs",names)
+    if walk.capped { base.flag("xrefsCapped",true) }
+    if !walk.skipped.is_empty() { base.array("skipped",walk.skipped) }
+    let answer = read_question(read,question)?
+    if answer.starts_with("null") {
+        let page = cad_str(n,"sheet",cad_str(n,"layout"))
+        base.text("error","the file has no layout $page")
+        return (base.json(),1u8)
+    }
+    if base.fields.len()+answer.len()+1 > DRAWING_JSON_LIMIT { fail drawing_error("Shows response exceeds 64 MiB") }
+    ("{${base.fields},${answer[1..answer.len()]}",0u8)
+}
+
+priv fn shows_usage(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$reason\nRun tsdraft-blood shows --help for usage.")
+    64
+}
+
+pub fn cli_shows(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { DrawingError,std.sys.IoError } {
+    let raw = shows_arguments(args) catch { DrawingError { message } => return shows_usage(message) }
+    if raw.is_empty() {
+        std.sys.Stdio.write_out("""
+            Usage: tsdraft-blood shows <file.dxf|file.dwg> [options]
+
+            List entities as JSON. By default, search model space.
+              --sheet <name>          Search the sheet including its viewports
+              --layout <name>         Search paper space only
+              --near <x,y>            Sort by distance from this point
+              --within <d>            Limit the search radius around --near
+              --xref <name>=<file>    Follow this external reference (repeatable)
+
+            Only explicitly supplied files are read. The built-in readers accept up to 64 MiB each.
+            """)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let request = read_json(raw)?
+    if request.root().get("reader").is_some() {
+        return shows_usage(SHOWS_EXTERNAL)
+    }
+    let (json,code) = cli_shows_request(request)?
+    let pretty = std.json.format_pretty(json) ?? fail drawing_error("Cannot format shows result")
+    std.sys.Stdio.write_out(pretty)?
+    std.sys.Stdio.write_out("\n")?
+    code
+}

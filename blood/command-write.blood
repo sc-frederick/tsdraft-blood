@@ -1,0 +1,175 @@
+// One checked copy, with no in-place mode or ownership record. Only paths
+// from argv are opened. An edit's file name cannot redirect the command.
+namespace tsdraft
+
+priv fn write_locks(source: str) -> Vec<str> needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let name = std.path.file_name(source) ?? return warnings
+    let dir = std.path.parent(source) ?? return warnings
+    let lower = name.ascii_lower_str()
+    if !lower.ends_with(".dxf") && !lower.ends_with(".dwg") { return warnings }
+    let stem = lower[0..lower.len()-4].clone()
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        let key = entry.name.ascii_lower_str()
+        if key == "$stem.dwl" || key == "$stem.dwl2" {
+            warnings.push(std.json.encode("${entry.name} beside the file says a CAD program has it open. The edited copy is written; the firm's file would not be"))
+        }
+    }
+    move warnings
+}
+
+priv fn write_free(path: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let found = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind:.NotFound, .. } => return
+        e => fail e
+    }
+    if found.kind == .Symlink { fail drawing_error("$path is a link, which a write never replaces") }
+    if found.kind != .File { fail drawing_error("$path is there and is no file") }
+    fail drawing_error("$path already exists. Choose a new destination for the edited copy")
+}
+
+priv fn write_identity(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File { fail drawing_error("Expected a regular file: $path") }
+    st.file_id() ?? fail drawing_error("Cannot verify the identity of $path")
+}
+
+// A prior absence check alone cannot authorize rename. Close and read back
+// the staged file, then link it into a vacant name in one filesystem step.
+// Cleanup never removes the destination, even if a concurrent writer wins.
+priv fn write_publish(copy: str, data: [u8], source: str, original: [u8], id: std.sys.FileId)
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let dir = std.path.parent(copy) ?? fail drawing_error("Expected an output directory")
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.resolve(dir)? != dir { fail drawing_error("Output directory changed: $dir") }
+    let staged = std.sys.AtomicFile.create(copy,384u32)?
+    let (tmp,fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let held = {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data)?
+        std.sys.Fs.sync(fd,.Ordered)?
+        std.sys.Fs.stat_fd(fd)?
+    }
+    std.sys.Fs.close(move fd)?
+    let path = tmp.to_str() ?? fail drawing_error("Invalid temporary file path")
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(path,data.len)?
+    if !std.bytes.eq(saved,data) { fail drawing_error("The staged copy differs from the checked bytes") }
+    let current = std.sys.Fs.read_regular_bounded_nofollow(source,DRAWING_JSON_LIMIT)?
+    if !std.bytes.eq(current,original) || write_identity(source)? != id {
+        fail drawing_error("The source changed while writing: $source")
+    }
+    if held.file_id() != .Some(write_identity(path)?) || std.sys.Fs.resolve(dir)? != dir {
+        fail drawing_error("The staged file or its directory changed before publication")
+    }
+    std.sys.Fs.link_os(tmp,std.path.OsPath.from_str(copy)) catch {
+        std.sys.IoError { kind:.Exists, .. } => fail drawing_error("$copy already exists. Choose a new destination for the edited copy")
+        e => fail e
+    }
+}
+
+priv fn write_paths(source: str, plan: str, path: str) -> str needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let leaf = std.path.file_name(path) ?? fail drawing_error("Missing output filename")
+    let copy = std.path.normalize(path)
+    let ext = (std.path.extension(source) ?? "").ascii_lower_str()
+    if ext != "dxf" && ext != "dwg" { fail drawing_error("Expected a .dxf or .dwg source") }
+    if (std.path.extension(leaf) ?? "").ascii_lower_str() != ext || path.ends_with("/") {
+        fail drawing_error("The edited copy must keep the source's .$ext extension")
+    }
+    if source == copy || plan == copy { fail drawing_error("Choose an output distinct from the source and edit file") }
+    let dir = std.path.parent(path) ?? fail drawing_error("Missing output directory")
+    if std.sys.Fs.resolve(dir)? != std.path.normalize(dir) { fail drawing_error("The output directory contains a symbolic link: $dir") }
+    write_free(copy)?
+    move copy
+}
+
+// The pure writer returns a DrawingError on lint refusal. Recover the full
+// diagnostic list only in that case, using the same in-memory source bytes.
+priv fn write_lint_errors(input: [u8], edit: std.json.Doc, dwg: bool) -> str fails { DrawingError } {
+    let raw = cw_source(input,edit,dwg)?
+    let diagnostics = lint_edit_model(edit,read_document(raw)?)?
+    let doc = read_document(diagnostics)?
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let it = doc.root().elems()
+    while it.next(doc.root()) is .Some(item) {
+        if cad_str(item,"severity")=="error" { errors.push(standard_raw(item)) }
+        else { warnings.push(standard_raw(item)) }
+    }
+    for w in warnings { errors.push(w.clone()) }
+    dx_array(errors)
+}
+
+priv fn write_copy(source: str, plan: str, path: str, mut report: DxJson)
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let copy = write_paths(source,plan,path) catch {
+        DrawingError { message } => {
+            report.text("refusedBy","path")
+            fail drawing_error(message)
+        }
+        e => fail e
+    }
+    let id = write_identity(source)?
+    let input = std.sys.Fs.read_regular_bounded_nofollow(source,DRAWING_JSON_LIMIT)?
+    let json = std.sys.Fs.read_regular_bounded_nofollow(plan,16777216)?
+    let text = std.text.from_utf8_slice(json) ?? fail drawing_error("Expected UTF-8 edit JSON")
+    let edit = edit_document(text)?
+    let dwg = source.ascii_lower_str().ends_with(".dwg")
+    let checked = cli_write_edit(input,edit,dwg) catch {
+        DrawingError { message } => {
+            if message.starts_with("lintEdit gives ") && (try write_lint_errors(input,edit,dwg)) is .Ok(items) {
+                report.put("diagnostics",items)
+            }
+            if message.ends_with("it changed after the edit was planned") { report.text("refusedBy","sha256") }
+            fail drawing_error(message)
+        }
+    }
+    report.put("diagnostics",checked.diagnostics)
+    report.put("checks",checked.checks)
+    report.text("plan",checked.plan)
+    write_publish(copy,checked.written,source,input,id) catch {
+        DrawingError { message } => {
+            report.text("refusedBy",if message.starts_with("The source changed while writing:") { "sha256" } else { "path" })
+            fail drawing_error(message)
+        }
+        e => fail e
+    }
+    report.text("sha256",checked.sha256)
+}
+
+pub fn cli_write_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { DrawingError, std.sys.IoError } {
+    if args.len()!=5 || args[0]!="write-edit" || args[3]!="--out" {
+        fail drawing_error("Usage: write-edit source.dxf|.dwg plan.json --out destination.dxf|.dwg")
+    }
+    for i in [1u64,2u64,4u64] {
+        if args[i].is_empty() || args[i].starts_with("-") { fail drawing_error("Expected a file path for write-edit") }
+    }
+    let cwd = std.sys.Fs.resolve(".")?
+    let source = std.path.join(cwd,args[1])
+    let plan = std.path.join(cwd,args[2])
+    let copy = std.path.join(cwd,args[4])
+    let report = DxJson {}
+    report.text("edit",plan)
+    report.text("source",source)
+    report.text("copy",std.path.normalize(copy))
+    report.array("warnings",write_locks(source))
+    let reason = try {
+        write_copy(source,plan,copy,mut report)?
+        ""
+    } catch {
+        DrawingError { message } => message
+        std.sys.IoError { kind,path } => {
+            report.text("refusedBy","path")
+            "$path: ${kind.message()}"
+        }
+    }
+    report.flag("written",reason.is_empty())
+    if !reason.is_empty() {
+        report.text("reason",reason)
+        std.sys.Stdio.eprintln("tsdraft-blood: $reason")
+    }
+    std.sys.Stdio.write_out(report.json())?
+    std.sys.Stdio.write_out("\n")?
+    if reason.is_empty() { 0u8 } else { 1u8 }
+}

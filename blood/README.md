@@ -109,6 +109,7 @@ author=blood/dist/author
 "$cli" render blood/dist/permit.dwg --out blood/dist/reopened --brief
 "$cli" read-dwg --geometry blood/dist/permit.dwg > blood/dist/read.json
 "$cli" inspect-read blood/dist/read.json > blood/dist/annotations.json
+"$cli" shows blood/dist/permit.dwg --near 10,20 --within 4
 ```
 
 `render` uses `out` beside the input by default. It returns a schema-3 JSON
@@ -122,7 +123,41 @@ authored drawing. Use `--input dxf`, `--input dwg` or `--input read` with `-`
 to pipe in a CAD file or a geometry read. `--help` lists the other commands,
 including `check-edit`, `edit-preview`, `edit-dxf` and `edit-dwg`.
 
-The standalone renderer takes explicit reference and asset maps. It never
+Use `shows` to query a CAD file directly. Use `--sheet NAME` to include the
+model entities visible in each viewport, or `--layout NAME` for paper space
+alone. Attach references with `--xref NAME=FILE`. The built-in reader opens
+only the files you name. The original `shows REQUEST.json READ.json` form also
+works with a saved read.
+
+### Preview and write a checked copy
+
+Use an edit plan from the [edit builder](reader-sdk-edit.blood) or the npm
+API. Its SHA-256 must match the source. Preview it before saving the copy.
+
+```sh
+"$cli" render source.dwg --edit plan.json --changes --out preview
+"$cli" write-edit source.dwg plan.json --out revised.dwg
+```
+
+A preview includes statement locations and diagnostics in `edit` and
+`diagnostics`. `--changes` adds marked model and layout SVGs. A view only
+renders the selected rectangle, so omit `--changes` with `--view`. A stale
+plan leaves the source visible and reports the hash mismatch. External
+reference repaths have no change picture.
+
+`write-edit` requires the original DXF or DWG and a new path with the same
+extension. It checks the source again and verifies the result before linking
+the new file into place. The destination directory must exist and support
+hard links. Existing destinations, partial reads and unsupported operations
+are refused. It never follows an edit's own file path.
+
+### Render inputs and outputs
+
+The standalone renderer takes explicit reference and asset maps. Pass a JSON
+map with `--xrefs FILE` and a JSON object with `--assets FILE`. A reference may
+wrap the model in `drawing` and supply its own nested `xrefs` and media.
+The renderer checks supplied media before drawing and reports substitutions
+without changing the authored model or CAD exports. It never
 executes drawing code or loads a path from inside a drawing. Use the npm CLI
 for TypeScript programs, live preview, automatic project assets, PNGs or MCP.
 The command checks all requested files and keeps up to 512 MiB of generated

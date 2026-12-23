@@ -1,0 +1,290 @@
+// Build with blood build tsdraft.write_check.main --dev -o dist/write-check.
+// This oracle uses only synthetic source bytes. The driver has no writer
+// for files named by an edit and returns bytes in memory through stdout.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  checkEditedCopy,
+  createDrawing,
+  dxfEditor,
+  dwgEditor,
+  editDrawing,
+  lintEdit,
+  toDXF,
+  toDWG,
+} from "../src/index.ts";
+import { isString } from "../src/guards.ts";
+import permit from "../examples/plan-set/set.ts";
+import { editHash } from "../cli/src/edit-hash.ts";
+
+const driver = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/write-check"));
+const dir = mkdtempSync(join(tmpdir(), "tsdraft-write-"));
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+let checked = 0;
+let refused = 0;
+let verified = 0;
+
+function run(format, source, plan, read, copy, reason) {
+  const paths = [];
+
+  for (const [key, value] of Object.entries({ source, plan, read, copy })) {
+    if (value === undefined) continue;
+    const path = join(dir, key);
+
+    const data = isString(value) || value instanceof Uint8Array ? value : JSON.stringify(value);
+
+    writeFileSync(path, data);
+    paths.push(path);
+  }
+
+  const p = spawnSync(driver, [format, ...paths], {
+    encoding: "utf8",
+    maxBuffer: 128 * 1024 * 1024,
+  });
+
+  assert.ifError(p.error);
+
+  if (reason) {
+    assert.equal(p.status, 1, format + " " + p.stderr);
+    assert.equal(p.stdout, "");
+
+    if (reason instanceof RegExp) assert.match(p.stderr, reason);
+    else assert.equal(p.stderr.trim(), reason);
+    refused++;
+
+    return;
+  }
+
+  assert.equal(p.status, 0, format + " " + p.stderr);
+
+  return JSON.parse(p.stdout);
+}
+
+const move = (handle) => ({ kind: "move", handles: [handle], transform: { by: [1.25, -2] } });
+const erase = (handle) => ({ kind: "erase", handles: [handle] });
+const change = (handle, changes) => ({ kind: "change", handle, changes });
+
+async function compareWrite(format, editor, bytes, read, edit) {
+  const expected = editor.edit(bytes, edit, read);
+  const actual = run(format, bytes, edit);
+  const copy = Buffer.from(actual.written, "base64");
+  assert.equal(
+    digest(copy),
+    digest(expected),
+    format + " output for " + JSON.stringify(edit.statements),
+  );
+  assert.equal(actual.sha256, digest(copy));
+  assert.equal(actual.plan, editHash(edit));
+  assert.deepEqual(actual.diagnostics, lintEdit(edit, read));
+  const checks = await checkEditedCopy(editor, bytes, read, edit, copy);
+  assert.deepEqual(actual.checks, checks);
+  assert.ok(checks.every((c) => c.passed));
+  checked++;
+
+  return copy;
+}
+
+async function exercise(format, editor, bytes) {
+  const read = await editor.read(bytes, undefined, undefined, true);
+  const file = "closed/source." + format;
+
+  const plan = (...statements) => ({
+    format: 0,
+    file,
+    sha256: read.sha256,
+    name: "rev-1",
+    statements,
+  });
+
+  const [line, circle, text] = read.model.entities.map((e) => e.handle);
+  const written = (edit) => editor.edit(bytes, edit, read);
+
+  function reject(edit, reason) {
+    run(format, bytes, edit, undefined, undefined, reason);
+  }
+
+  const compare = (edit) => compareWrite(format, editor, bytes, read, edit);
+
+  async function audit(edit, copy, passed) {
+    const report = run(format, bytes, edit, read, copy);
+    const expected = await checkEditedCopy(editor, bytes, read, edit, copy);
+    assert.deepEqual(report, expected);
+    assert.equal(
+      report.every((c) => c.passed),
+      passed,
+    );
+    verified++;
+  }
+
+  const action = plan(move(line));
+  const copy = await compare(action);
+  await audit(action, copy, true);
+  await audit(action, bytes, false);
+  await audit(action, written(plan(move(line), move(circle))), false);
+  await compare(plan());
+  await compare(plan(erase(circle)));
+  await compare(plan(change(text, { text: "Replacement" })));
+  await compare(plan({ kind: "layer", name: "Ink", changes: { color: 3 } }));
+  await compare(plan({ kind: "copy", handles: [circle], transform: { by: [4, 5] } }));
+  await compare(
+    editDrawing({ file, name: "rev-1", sha256: read.sha256 }, (e) =>
+      e.model((m) => m.layer("0", () => m.line([8, 9], [10, 11]))),
+    ).build(read),
+  );
+
+  for (const invalid of [
+    plan(erase("FFFFFF")),
+    plan(move(line), erase(line)),
+    plan(change(circle, { layer: "Absent" }), erase("FFFFFF")),
+  ]) {
+    const errors = lintEdit(invalid, read).filter((d) => d.severity === "error");
+    const first = errors[0];
+
+    const reason =
+      "lintEdit gives " +
+      (errors.length === 1 ? "an error" : errors.length + " errors") +
+      " for the edit, the first " +
+      first.rule +
+      ": " +
+      first.message;
+
+    reject(invalid, reason);
+  }
+
+  const stale = "0".repeat(64);
+  reject(
+    { ...action, sha256: stale },
+    file +
+      " has the SHA-256 " +
+      digest(bytes) +
+      ", not the " +
+      stale +
+      " the edit was planned on: it changed after the edit was planned",
+  );
+  reject(
+    {
+      ...action,
+      only: {
+        areas: [
+          [
+            [0, 0],
+            [5, 6],
+          ],
+        ],
+      },
+    },
+    /whole drawing/,
+  );
+  reject({ ...action, sheets: ["must-not-open.dxf"] }, /external sheet/);
+  reject(
+    {
+      ...action,
+      workbooks: [{ file: "closed/source." + format, handle: line, status: "unchanged" }],
+    },
+    /external sheet/,
+  );
+  reject(plan(erase("invalid!")), /malformed/);
+  reject(JSON.stringify(action).replace('"kind":', '"kind":"erase","kind":'), /key twice/);
+  const forged = structuredClone(read);
+  forged.model.entities[0].from = [42, 42];
+  run(format, bytes, action, forged, copy, /does not match/);
+  const truncated = structuredClone(read);
+  truncated.model.other = { "past the limit": 1 };
+  run(format, bytes, action, truncated, copy, /complete geometry/);
+  run(format, bytes, action, read, new Uint8Array(), /edited copy/);
+}
+
+// A single paper-space mark on a large model used to be charged once
+// per model entity on every sheet, including sheets it never reached.
+async function permitSheet(format, editor, bytes) {
+  const read = await editor.read(bytes, undefined, undefined, true);
+  const source = { file: "set." + format, name: "R1", sha256: read.sha256 };
+
+  const edit = editDrawing(source, (e) =>
+    e.layout("C-101", (sheet) => sheet.layer("0", () => sheet.line([1, 2], [4, 5]))),
+  ).build(read);
+
+  await compareWrite(format, editor, bytes, read, edit);
+}
+
+async function screeningLimit() {
+  // The work is real here. Every sheet has a viewport, so model
+  // additions alone require over 100,000 screening decisions.
+  const d = createDrawing();
+
+  for (let i = 0; i < 200; i++) {
+    d.layout("Page" + i, { paper: "ARCH D" }, (sheet) =>
+      sheet.viewport([1, 1], 8, 8, { center: [1, 1], ratio: 1 }),
+    );
+  }
+
+  const bytes = new TextEncoder().encode(toDXF(d.build()));
+  const read = await dxfEditor.read(bytes);
+  const source = { file: "many.dxf", name: "R1", sha256: read.sha256 };
+
+  const plan = editDrawing(source, (e) =>
+    e.model((m) =>
+      m.layer("0", () => {
+        for (let i = 0; i < 501; i++) m.line([i, 1], [i, 2]);
+      }),
+    ),
+  ).build(read);
+
+  run("dxf", bytes, plan, undefined, undefined, /Sheet screening exceeds native work budget/);
+}
+
+function guardedDrawings() {
+  const d = createDrawing();
+  d.xref("BASE", "base.dwg");
+  d.insert("BASE", [0, 0]);
+  const withRef = d.build();
+  const repath = { kind: "xref", name: "BASE", changes: { path: "new.dwg" } };
+
+  for (const [fmt, file] of [
+    ["dxf", new TextEncoder().encode(toDXF(withRef))],
+    ["dwg", toDWG(withRef)],
+  ]) {
+    run(
+      fmt,
+      file,
+      { format: 0, file: "xref." + fmt, name: "R1", sha256: digest(file), statements: [repath] },
+      undefined,
+      undefined,
+      /cannot check a new xref path/,
+    );
+  }
+
+  const old = createDrawing({ dxf: "R12" }).line([0, 0], [1, 2]).build();
+  const bytes = new TextEncoder().encode(toDXF(old));
+  run(
+    "dxf",
+    bytes,
+    { format: 0, file: "old.dxf", name: "R1", sha256: digest(bytes), statements: [] },
+    undefined,
+    undefined,
+    /edit-format/,
+  );
+}
+
+try {
+  const d = createDrawing();
+  d.layer("Ink", { color: 1 }, () => d.line([1, 2], [3, 4]));
+  d.circle([7, 8], 2);
+  d.text([10, 12], "Check", { height: 1 });
+  const drawing = d.build();
+  await exercise("dxf", dxfEditor, new TextEncoder().encode(toDXF(drawing)));
+  await exercise("dwg", dwgEditor, toDWG(drawing));
+  guardedDrawings();
+  await screeningLimit();
+  await permitSheet("dxf", dxfEditor, new TextEncoder().encode(toDXF(permit)));
+  await permitSheet("dwg", dwgEditor, toDWG(permit));
+  console.log(
+    "CLI write agrees on " + checked + " writes, " + verified + " audits, " + refused + " refusals",
+  );
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

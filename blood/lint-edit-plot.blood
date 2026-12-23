@@ -24,12 +24,44 @@ priv fn le_gray(table:str,pen:LeLayer) -> u64 fails { DrawingError } {
 priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
     let sheets=cad_field(r,"layouts")
     if sheets.len()==0 { return }
-    if sheets.len()*(sheets.len()+cad_count(cad_field(r,"model"),"entities")+d.items.len())>100000 || x.order.len()>90000 {
+    // Index visible additions once. Unchanged model entities never enter
+    // the screening loop. Paper additions belong only to their own sheet.
+    // Keep the existing sheet and handle ceilings, and charge the actual
+    // candidates and viewport visits against the screening budget.
+    let left=100000u64
+    if sheets.len()>316 || x.order.len()>90000 || d.items.len()>left {
         fail drawing_error("Sheet screening exceeds native work budget")
     }
+    let slots:Map<str,u64> = Map.new()
+    let groups:Vec<Vec<(u64,LeLayer)>> = [[]]
+    for i in 0..d.items.len() {
+        let item=d.items[i]
+        let key=author_key(item.layer)
+        if !le_visible(d,key) { continue }
+        let slot=0u64
+        if !item.space.is_empty() {
+            let name=author_key(item.space)
+            slot=slots.get_cloned(name) ?? {
+                slots.insert(move name,groups.len())
+                groups.push([])
+                groups.len()-1
+            }
+        }
+        let doc=read_json(item.raw)?
+        let layer=d.layers.get_cloned(key) ?? LeLayer {}
+        groups[slot].push((i,le_pen(doc.root(),layer)))
+    }
+    left-=sheets.len()
     let it=sheets.elems()
     while it.next(sheets) is .Some(sheet) {
         let layout=author_key(cad_str(sheet,"name"))
+        let views=cad_field(sheet,"viewports")
+        let model=if views.len()==0 { 0u64 } else { groups[0].len() }
+        let slot=slots.get_cloned(layout) ?? 0
+        let paper=if slot==0 { 0u64 } else { groups[slot].len() }
+        if model+paper==0 { continue }
+        if model+paper>left { fail drawing_error("Sheet screening exceeds native work budget") }
+        left-=model+paper
         let name=std.json.encode(cad_str(sheet,"name"))
         let path=cad_str(sheet,"plotStyleTable")
         let table=if path.is_empty() { "acad.ctb" } else { path.clone() }
@@ -38,26 +70,23 @@ priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog)
         // Sheet queries visit paper first, then model entities in source
         // order through each viewport. File each handle by its first view.
         let ordered:Vec<(u64,u64,u64)> = []
-        for i in 0..d.items.len() {
-            let item=d.items[i]
-            if !item.space.is_empty() && author_key(item.space)!=layout { continue }
-            let key=author_key(item.layer)
-            if !le_visible(d,key) { continue }
-            let doc=read_json(item.raw)?
-            let e=doc.root()
-            let layer=d.layers.get_cloned(key) ?? LeLayer {}
-            let pen=le_pen(e,layer)
+        le_spend(mut log,(model+paper)*(name.len()+quoted.len()))?
+        for pos in 0..model+paper {
+            let (i,pen)=if pos<model { groups[0][pos] } else { groups[slot][pos-model] }
             let gray=le_gray(table,pen)?
             if gray<=204 { continue }
             let order=0u64
-            if item.space.is_empty() {
-                let views=cad_field(sheet,"viewports")
+            if pos<model {
+                let item=d.items[i]
+                let key=author_key(item.layer)
+                let doc=read_json(item.raw)?
                 le_spend(mut log,views.raw_bytes().len()+views.len()*item.raw.len())?
                 let each=views.elems()
                 let visible=false
-                if views.len()==0 { continue }
-                let piece=le_piece(e,"",item.layer,RwDwgTransform {},true)?
+                let piece=le_piece(doc.root(),"",item.layer,RwDwgTransform {},true)?
                 while each.next(views) is .Some(v) {
+                    if left==0 { fail drawing_error("Sheet screening exceeds native work budget") }
+                    left-=1
                     order+=1
                     if p.first.contains(le_handle(v)) { fail drawing_error("Screening needs updated viewport") }
                     if !cad_bool(v,"on") || le_is_frozen(v,key) { continue }
