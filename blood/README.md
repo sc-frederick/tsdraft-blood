@@ -134,8 +134,8 @@ or name an installed package instead of a directory. The package declares
 `tsdraft.readers` in its manifest and exports `readDrawingFile` for each
 supported extension. The command starts the reader in a separate Node process
 with restricted file access and a two-minute time limit. Only select code
-you trust. DXF always uses the built-in reader. A drawing, JSON request or MCP
-client cannot select a reader.
+you trust. DXF always uses the built-in reader. Only the operator can choose
+a reader package.
 
 `render` and `dev` accept the same `--reader PACKAGE|DIR` option with a local
 CAD file or an explicit `--input edit-module`. The reader also applies to
@@ -470,7 +470,18 @@ preview. The edit source and output must be in the project.
 ```
 
 These calls need the same module host and optional render tools as the CLI.
-Use the npm server for `execute`, third-party readers and feedback.
+
+### Register a trusted reader with MCP
+
+Start the server with `tsdraft-blood mcp --reader ./my-reader` to read DWG
+files and DWG references with that package. The server resolves the package
+once, relative to its working directory. Both `shows` and `render` use it
+automatically. A client can include `"reader": "./my-reader"` to require
+the exact registration. Other names or spellings fail. Clients cannot
+register a package. DWG edits also need a trusted edit module, a paired
+editor and a new output path.
+
+Use the npm server for `execute` and feedback.
 
 ### A small R12 example
 

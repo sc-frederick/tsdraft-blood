@@ -2,7 +2,8 @@
 // module must be named both at startup and with its kind in a render call.
 namespace tsdraft
 
-priv fn mcp_native_tools(kinds: Vec<str>, check: bool) -> str {
+priv fn mcp_native_tools(kinds: Vec<str>, check: bool, registered: bool) -> str {
+    let selector = if registered { "\"reader\":{\"type\":\"string\",\"description\":\"Optional exact startup --reader argument. The registered reader is used for DWG files by default.\"}," } else { "" }
     let compiler = if check { "\"check\":{\"type\":\"boolean\",\"description\":\"Run the project TypeScript compiler for a registered module\"}," } else { "" }
     let trusted = if kinds.len() > 4 { " For a trusted module registered at startup, pass its exact input kind and path to run it." } else { "" }
     """
@@ -14,6 +15,7 @@ priv fn mcp_native_tools(kinds: Vec<str>, check: bool) -> str {
           "type":"object","required":["file"],"additionalProperties":false,
           "properties":{
             "file":{"type":"string","minLength":1},
+            $selector
             "input":{"enum":${std.json.encode(kinds)}},
             $compiler
             "edit":{"type":"string","description":"Edit plan JSON for a preview"},
@@ -41,6 +43,7 @@ priv fn mcp_native_tools(kinds: Vec<str>, check: bool) -> str {
           "type":"object","required":["file"],"additionalProperties":false,
           "properties":{
             "file":{"type":"string","minLength":1},
+            $selector
             "sheet":{"type":"string"},
             "layout":{"type":"string"},
             "near":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
@@ -72,8 +75,10 @@ priv fn mcp_cad_file(cwd: str, name: str) -> str needs { std.sys.Fs } fails { Dr
     move file
 }
 
-priv fn mcp_shows(cwd: str, n: std.json.DocNode) -> (str,u8) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
-    shows_validate(n)?
+priv fn mcp_shows(cwd: str, n: std.json.DocNode, registration: McpReader) -> (str,u8)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    mcp_reader_check(registration,n)?
+    shows_validate(n,registration.reader.is_some())?
     let request = DxJson {}
     request.text("file",mcp_cad_file(cwd,cad_str(n,"file"))?)
     for key in ["sheet","layout","near","within"] {
@@ -89,16 +94,17 @@ priv fn mcp_shows(cwd: str, n: std.json.DocNode) -> (str,u8) needs { std.sys.Fs 
         request.put("xrefs",supplied.json())
     }
     let data = read_document(request.json())?
-    cli_shows_request(data)?
+    mcp_reader_shows(data,registration)?
 }
 
-priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode) -> str
+priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode, registration: McpReader) -> str
     needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
     let cwd = cad_str(host,"cwd")
     let folder = cad_str(host,"folder")
+    let input = cad_field(tool,"input")
+    mcp_reader_check(registration,input)?
     let file = mcp_project_path(cwd,cad_str(tool,"file"))?
     let ext = (std.path.extension(file) ?? "").ascii_lower_str()
-    let input = cad_field(tool,"input")
     let kind = cad_str(tool,"kind")
     let module = kind == "module" || kind == "edit-module"
     if module {
@@ -164,6 +170,9 @@ priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode) -> str
     args.push("--")
     args.push(move file)
     let req = render_request(args)?
+    if req.kind=="dwg" || req.kind=="dxf" || req.program=="edit-module" || req.xref_files.len()>0 {
+        req.reader = registration.reader.clone()
+    }
     if module { req.mcp_root = cwd.clone() }
     req.dir = mcp_project_path(cwd,req.dir)?
     req.new_cad = true
@@ -180,13 +189,13 @@ priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode) -> str
     move answer
 }
 
-priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
+priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode, registration: McpReader) -> str
     needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
     let cwd = cad_str(host,"cwd")
     let (text,code) = try {
         match cad_str(tool,"name") {
-            "render" => { return mcp_render(tool,host)? },
-            "shows" => mcp_shows(cwd,cad_field(tool,"request"))?,
+            "render" => { return mcp_render(tool,host,registration)? },
+            "shows" => mcp_shows(cwd,cad_field(tool,"request"),registration)?,
             _ => fail drawing_error("Unknown native tool")
         }
     } catch {
@@ -199,20 +208,33 @@ priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
     result.json()
 }
 
-priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.os.Libc }
+priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.os.Libc }
     fails { DrawingError,std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let kinds: Vec<str> = ["json","read","dxf","dwg"]
     let modules = DxJson {}
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let registration = McpReader {}
     let check = false
     let i = 1u64
     while i < args.len() {
         let flag = args[i]
         i += 1
+        if flag == "--reader" || flag.starts_with("--reader=") {
+            if registration.reader.is_some() { fail drawing_error("Register only one --reader") }
+            let choice = if flag == "--reader" {
+                if i>=args.len() || args[i].starts_with("--") { fail drawing_error("Missing --reader value") }
+                i+=1
+                args[i-1].clone()
+            } else { flag[9..flag.len()].clone() }
+            if choice.is_empty() { fail drawing_error("Missing --reader value") }
+            registration.reader = .Some(reader_authorize(choice,[])?)
+            registration.choice = move choice
+            continue
+        }
         if flag == "--check" && !check { check = true; continue }
         if (flag != "--module" && flag != "--edit-module") || i >= args.len() {
-            fail drawing_error("Expected mcp [--module FILE | --edit-module FILE]... [--check]")
+            fail drawing_error("Expected mcp [--module FILE | --edit-module FILE]... [--check] [--reader PACKAGE|DIR]")
         }
         let kind = flag[2..flag.len()]
         let path = mcp_project_path(cwd,args[i])?
@@ -237,10 +259,10 @@ priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Process,std.sys.Fs,st
     config.put("library",cli_mcp_skills(folder) ?? "null")
     config.flag("nativeOnly",true)
     config.flag("feedback",false)
-    config.put("tools",mcp_native_tools(kinds,check))
+    config.put("tools",mcp_native_tools(kinds,check,registration.reader.is_some()))
     let help = if kinds.len() > 4 { "For trusted modules, set input to the module or edit-module kind registered at server startup." }
         else { "Use the npm host for TypeScript programs." }
     config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. $help")
     let host = read_document(config.json())?
-    cli_mcp_serve(host)?
+    mct_serve(host,registration)?
 }
