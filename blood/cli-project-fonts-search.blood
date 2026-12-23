@@ -1,0 +1,108 @@
+// Keep directory descriptors pinned through each read, including every
+// intermediate component of a standard's relative path. The discovery
+// budget includes missing, invalid and duplicate files.
+namespace tsdraft
+
+priv struct CpfSearch {
+    entries: u64 = 4096
+    left: u64 = PLOT_INPUT
+    seen: Set<str> = Set.new()
+}
+
+priv fn cpf_files(files: std.json.DocNode) -> Vec<str> {
+    let paths: Vec<str> = []
+    if !files.is_array() || files.len() > 64 { return [] }
+    let it = files.elems()
+    while it.next(files) is .Some(item) {
+        let path = item.as_str() ?? return []
+        if lint_units16(path) > 512 { return [] }
+        if !path.ascii_lower_str().ends_with(".ttf") { continue }
+        let valid = true
+        for c in path.chars() {
+            if c == 0 || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+                valid = false
+            }
+        }
+        for part in path.split("/") {
+            let ordinary = false
+            for c in part.chars() { if c != ' ' && c != '.' { ordinary = true } }
+            if !ordinary { valid = false }
+        }
+        if valid { paths.push(path) }
+    }
+    move paths
+}
+
+priv fn cpf_file(mut fonts: CliProjectFonts, mut state: CpfSearch, dir: std.os.DirFd, name: str)
+    needs { std.sys.Fs,std.os.Libc } {
+    if !fta_file(name) { return }
+    let fd = dir.open_at_bytes(name,std.sys.open_flags(.ReadNonBlockNoFollow),0) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return
+    if stat.kind != .File || stat.len == 0 || stat.len > state.left { return }
+    state.left -= stat.len
+    let bytes = std.sys.Fs.read_exact_at(fd,0,stat.len) ?? return
+    let face = cpf_face("",std.bytes.Bytes.from_vec(move bytes)) ?? return
+    if !state.seen.insert(std.text.lower(face.key)) || fonts.index.contains(face.key) { return }
+    face.file = name.clone()
+    cpf_add(mut fonts,move face)
+}
+
+priv fn cpf_named(mut fonts: CliProjectFonts, mut state: CpfSearch, dir: std.os.DirFd, path: str, parts: [str], i: u64)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
+    let name = parts[i]
+    let next = std.path.join(path,name)
+    let meta = dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW) ?? {
+        let missing = next.clone()
+        for k in i+1..parts.len() { missing = std.path.join(missing,parts[k]) }
+        dev_files_record(mut fonts.sources,missing,.None)?
+        return
+    }
+    let kind = std.sys.stat_meta(meta).kind
+    if kind == .Symlink { return }
+    if i+1 == parts.len() {
+        dev_files_record(mut fonts.sources,next,dev_version(next))?
+        if kind == .File { cpf_file(mut fonts,mut state,dir,name) }
+        return
+    }
+    if kind != .Dir { return }
+    let child = dir.open_dir_at_nofollow(name) ?? return
+    defer std.os.DirFd.close_quiet(move child)
+    cpf_named(mut fonts,mut state,child,next,parts,i+1)?
+}
+
+priv fn cpf_scan(mut fonts: CliProjectFonts, mut state: CpfSearch, dir: std.os.DirFd, path: str, name: str, depth: u64)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
+    if state.entries == 0 || state.left == 0 { return }
+    state.entries -= 1
+    let next = std.path.join(path,name)
+    let meta = dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW) ?? {
+        if depth == 0 { dev_files_record(mut fonts.sources,next,.None)? }
+        return
+    }
+    let kind = std.sys.stat_meta(meta).kind
+    if kind == .File && fta_file(name) {
+        dev_files_record(mut fonts.sources,next,dev_version(next))?
+        cpf_file(mut fonts,mut state,dir,name)
+        return
+    }
+    if kind != .Dir || depth > 4 { return }
+    dev_files_record(mut fonts.sources,next,dev_version(next))?
+    let child = dir.open_dir_at_nofollow(name) ?? return
+    defer std.os.DirFd.close_quiet(move child)
+    let cursor = std.os.DirCursor.new()
+    let scratch = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    for _ in 0..state.entries {
+        let item = cursor.next(child,mut scratch,16384) ?? return
+        let .Some(entry) = item else { break }
+        let raw = scratch.view_range(entry.name_off,entry.name_off+entry.name_len)
+        let leaf = std.text.from_utf8_slice(raw) ?? continue
+        names.push(move leaf)
+    }
+    names.sort_by() { a,b => canonical_order(a,b) }
+    for leaf in names {
+        if state.entries == 0 || state.left == 0 { break }
+        cpf_scan(mut fonts,mut state,child,next,leaf,depth+1)?
+    }
+}

@@ -41,9 +41,16 @@ node check-mcp-native.mjs dist/tsdraft-blood
 if [ -x dist/resvg ]; then
     blood build tsdraft.raster_check.main --dev -o dist/raster-check
     node check-cli-raster.mjs
+    blood build tsdraft.project_fonts_check.main --dev -o dist/project-fonts-check
+    node check-cli-project-fonts.mjs
     node check-render-png.mjs dist/tsdraft-blood
 fi
 node check-cli-render-xrefs.mjs dist/tsdraft-blood
+blood build tsdraft.project_media_check.main --dev -o dist/project-media-check
+node check-cli-project-media.mjs dist/project-media-check
+blood build tsdraft.read_fonts_check.main --dev -o dist/read-fonts-check
+node check-read-picture-fonts.mjs
+node check-render-project.mjs dist/tsdraft-blood
 blood build tsdraft.dev_watch_check.main --dev -o dist/dev-watch-check
 node check-cli-dev-watch.mjs dist/dev-watch-check
 blood build tsdraft.dev_state_check.main --dev -o dist/dev-state-check

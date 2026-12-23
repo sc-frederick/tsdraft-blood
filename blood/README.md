@@ -157,9 +157,29 @@ The standalone renderer takes explicit reference and asset maps. Pass a JSON
 map with `--xrefs FILE` and a JSON object with `--assets FILE`. A reference may
 wrap the model in `drawing` and supply its own nested `xrefs` and media.
 The renderer checks supplied media before drawing and reports substitutions
-without changing the authored model or CAD exports. It never
-executes drawing code or loads a path from inside a drawing. Use the npm CLI
-for TypeScript programs and automatic project assets.
+without changing the authored model or CAD exports. By default it opens
+only the files on the command line. Use the npm CLI for TypeScript programs.
+
+Pass `--project-dir DIR` to `render` or `dev` to look up local media on a
+POSIX filesystem. Keep the drawing inside this directory. For example,
+
+```sh
+"$cli" render plans/permit.json --project-dir . --pdf --out out
+"$cli" dev plans/survey.dwg --project-dir . --port 0
+```
+
+Images, PDF page sizes, prerendered `file.pdf.page1.png` pages and SHX shapes
+are resolved relative to each drawing. CAD references still require explicit
+input. Paths in a drawing cannot select files outside the project. An explicit
+`--assets` entry wins for its image or PDF page. A supplied SHX map replaces
+the whole discovered map so its alias indices stay valid.
+
+The command searches the project's `fonts/` tree and relative `fontFiles` from
+an authored standard. Eligible TrueType files supply the text metrics for
+imported drawings. The renderer keeps a snapshot of each face for PDF subsets
+and PNG rasterization. Explicit font substitutions affect output only.
+The preview watches discovered files and missing inputs as well as the
+arguments. Its downloads use the font bytes held by the displayed build.
 
 With a DXF, DWG or saved geometry read, supply individual files with
 `--xref Border=border.dwg --xref Plan=plan.dxf` in place of `--xrefs FILE`.
@@ -200,7 +220,7 @@ same viewer as the npm command and binds only to `127.0.0.1`.
 
 Open the URL in the banner. Omit `--port` to try ports 4610 through 4619
 before asking the OS for one. Use `--port 0` for an OS-assigned port directly.
-Save any input to rebuild. The viewer keeps the last good drawing and its
+Save any input to rebuild, including files found with `--project-dir`. The viewer keeps the last good drawing and its
 downloads if a build fails. It shows the latest diagnostics alongside them.
 The server creates no output folder. It plots PDFs and rasterizes PNGs on
 request and discards the cache when a new drawing replaces the old one.

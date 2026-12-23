@@ -6,6 +6,7 @@ import { once } from "node:events";
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -18,6 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createDrawing, readDXF, toJSON, toDXF, toDWG } from "../src/index.ts";
+import { grayPng } from "../cli/test/pixels.ts";
 import { timeLimit } from "../test/time-limit.ts";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
@@ -274,10 +276,91 @@ async function unavailable() {
   );
 }
 
+async function projectInputs() {
+  const file = "with-files.json";
+  const doc = drawing(2);
+  const logo = grayPng(2, 2);
+  const image = "logo.png";
+  const name = "JetBrainsMono-Regular.ttf";
+  const font = readFileSync(new URL("../cli/assets/fonts/" + name, import.meta.url));
+  const args = [file, "--project-dir", cwd];
+  const input = JSON.parse(toJSON(doc));
+  input.entities.push({
+    kind: "image",
+    layer: "0",
+    path: image,
+    pixels: [2, 2],
+    at: [0, 0],
+    width: 3,
+    height: 2,
+  });
+  save(file, JSON.stringify(input, null, 2));
+  await serve(args, async (base) => {
+    const first = await state(base);
+    const body = async (snap) => (await get(snap.outputs.svg)).text();
+    const present = Buffer.from(logo).toString("base64");
+    assert.equal(first.ok, true, first.error?.message);
+    assert.ok(!(await body(first)).includes(present));
+    save(image, logo);
+    const loaded = await state(base, first.build);
+    assert.ok((await body(loaded)).includes(present));
+    save(image, grayPng(3, 2));
+    const wrong = await state(base, loaded.build);
+    assert.ok(wrong.diagnostics.some((d) => d.message.includes("3 by 2")));
+    assert.ok(!(await body(wrong)).includes(present));
+
+    save(file, toJSON(doc));
+    const clean = await state(base, wrong.build);
+    assert.equal(clean.ok, true);
+    assert.ok(!clean.diagnostics.some((d) => d.message.includes(image)));
+  });
+
+  // Start a second server before the requested project font exists.
+  {
+    const drawing = createDrawing({ units: "in" });
+    drawing.textStyle({ name: "Notes", font: "Arial" });
+    drawing.text([2, 3], "Scale", { height: 0.35, style: "Notes" });
+    drawing.layout("Page", { paper: "ANSI A" }, (s) =>
+      s.viewport([0, 0], 10, 8, { center: [3, 2], ratio: 1 }),
+    );
+
+    const dxf = toDXF(drawing.build())
+      .replace("arial.ttf", name)
+      .replace("Arial", "JetBrains Mono");
+
+    const read = await readDXF(dxf, { geometry: true, olePictures: true });
+    save("book.read", JSON.stringify(read));
+  }
+
+  const read = ["book.read", "--input", "read", "--project-dir", cwd];
+  await serve(read, async (base) => {
+    const first = await state(base);
+    assert.equal(first.ok, true, first.error?.message);
+    const before = await (await get(first.outputs.svg)).text();
+    mkdirSync(local("fonts"));
+    save("fonts/" + name, font);
+    const selected = await state(base, first.build);
+    assert.equal(selected.ok, true, selected.error?.message);
+    const after = await (await get(selected.outputs.svg)).text();
+    assert.notEqual(after, before);
+    assert.ok(after.includes('data-font="JetBrains Mono"'));
+    const exact = render([...read, "--pdf", ...(png ? ["--pngs", "2", "--width", "256"] : [])]);
+    assert.deepEqual(selected.outputs.layouts[0].pdfFonts, exact.layouts[0].pdfFonts);
+    await picture(selected.outputs.pdf, exact.pdf, "application/pdf", selected.build);
+
+    if (png)
+      await picture(selected.outputs.png + "&width=256", exact.png, "image/png", selected.build);
+    rmSync(local("fonts/" + name));
+    const again = await state(base, selected.build);
+    assert.equal(await (await get(again.outputs.svg)).text(), before);
+  });
+}
+
 try {
   await authored();
   await unavailable();
   await imported();
+  await projectInputs();
 
   for (const option of [
     ["-"],
@@ -292,7 +375,7 @@ try {
   }
 
   console.log(
-    "Live dev downloads, stale requests, last good build, edits, reference changes, recovery and option checks passed",
+    "Live dev downloads, stale requests, last good build, edits, reference changes, project inputs, recovery and option checks passed",
   );
 } finally {
   rmSync(cwd, { recursive: true, force: true });
