@@ -2,9 +2,10 @@
 // the three field streams without a type or any framing.
 namespace tsdraft
 
-// ODA 2.14.1, reflected CRC-16. Generate the table once per batch.
-priv fn object_crc_table() -> [u16; 256] {
-    let table = [0u16; 256]
+// ODA 2.14.1, reflected CRC-16. Generate the table once per batch: 256 entries for a byte, then
+// as many for the same byte with one to seven more after it.
+priv fn object_crc_table() -> [u16; 2048] {
+    let table = [0u16; 2048]
     for i in 0..256 {
         let c = i.to_u16()
         for _ in 0..8 {
@@ -12,13 +13,26 @@ priv fn object_crc_table() -> [u16; 256] {
         }
         table[i] = c
     }
+    for i in 256..2048 {
+        let c = table[i - 256]
+        table[i] = (c >> 8) ^ table[(c & 255).to_u64()]
+    }
     table
 }
 
 priv fn object_crc(bytes: [u8], table: [u16]) -> u16 {
+    let t = table[0..2048]
     let crc: u16 = 0xc0c1
-    for byte in bytes {
-        crc = (crc >> 8) ^ table[((crc ^ byte.to_u16()) & 255).to_u64()]
+    let n = bytes.len() / 8 * 8
+    let i: u64 = 0
+    while i < n {
+        let w = std.bytes.load_u64_le(bytes, i) ^ crc.to_u64()
+        crc = t[1792 + (w & 255)] ^ t[1536 + ((w >> 8) & 255)] ^ t[1280 + ((w >> 16) & 255)] ^ t[1024 + ((w >> 24) & 255)] ^
+            t[768 + ((w >> 32) & 255)] ^ t[512 + ((w >> 40) & 255)] ^ t[256 + ((w >> 48) & 255)] ^ t[w >> 56]
+        i += 8
+    }
+    for byte in bytes[n..bytes.len()] {
+        crc = (crc >> 8) ^ t[((crc ^ byte.to_u16()) & 255).to_u64()]
     }
     crc
 }
@@ -53,7 +67,17 @@ priv fn object_stream(mut out: [u8], start: u64, bytes: [u8], count: u64) -> u64
     if shift == 0 {
         let _ = std.slice.copy_bytes(mut out[at..at + whole], bytes[0..whole])
     } else {
-        for i in 0..whole {
+        // Eight at a time, with the bits the last byte starts with.
+        let i: u64 = 0
+        let held = out[at].to_u64() << 56
+        while i + 8 <= whole {
+            let word = std.bytes.load_u64_be(bytes, i)
+            std.bytes.store_u64_be_slice(mut out, at + i, held | (word >> shift))
+            held = word << (64 - shift)
+            i += 8
+        }
+        out[at + i] = (held >> 56).to_u8()
+        for i in i..whole {
             let b = bytes[i].to_u64()
             out[at + i] = out[at + i] | (b >> shift).to_u8()
             out[at + i + 1] = ((b << (8 - shift)) & 255).to_u8()
@@ -214,4 +238,31 @@ test "object framing preserves type codes and restarts the checksum" {
     assert std.bytes.eq(out[15..22], b"\x02\x00\x05\x40\x1f\x18\x18")
     assert std.bytes.load_u32_le(out, 22) == 8
     assert std.bytes.eq(out[26..34], b"\x03\x00\x05\xbc\x00\x9f\x91\xb3")
+}
+
+test "the CRC takes eight bytes at a time as it takes one" {
+    let table = object_crc_table()
+    let data = [0u8; 67]
+    for i in 0..67 { data[i] = ((i * 151 + 29) & 255).to_u8() }
+    for n in 0..67 {
+        let crc: u16 = 0xc0c1
+        for byte in data[0..n] { crc = (crc >> 8) ^ table[((crc ^ byte.to_u16()) & 255).to_u64()] }
+        assert object_crc(data[0..n], table) == crc
+    }
+}
+
+test "a stream lands on every bit as its bits do one by one" {
+    let data = [0u8; 40]
+    for i in 0..40 { data[i] = ((i * 197 + 91) & 255).to_u8() }
+    for start in 0..17 {
+        for count in [0u64, 1, 8, 63, 64, 65, 127, 128, 200, 311, 320] {
+            let fast = [0xffu8; 48]
+            let slow = [0xffu8; 48]
+            let _ = object_bits(mut fast, 0, 0x15555, start)
+            let at = object_bits(mut slow, 0, 0x15555, start)
+            for k in 0..count { at = object_bits(mut slow, at, data[k / 8].to_u64() >> (7 - k % 8), 1) }
+            assert object_stream(mut fast, start, data, count) == at
+            assert std.bytes.eq(fast[0..(at + 7) / 8], slow[0..(at + 7) / 8])
+        }
+    }
 }

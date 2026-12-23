@@ -136,23 +136,41 @@ pub fn DwgReach.arc(mut r: DwgReach, e: std.json.DocNode, whole: bool) {
     }
 }
 
-/// A set attribute's own text, or its definition's.
-pub fn DwgDefinition.set_by(d: DwgDefinition, e: std.json.DocNode) -> str {
-    let .Some(set) = e.get("attributes") else { return d.value.clone() }
-    let .Some(v) = set.get(d.tag) else { return d.value.clone() }
-    v.as_str() ?? d.value.clone()
+/// The text an insert's attributes set for a tag, or none where its definition's stands. Without
+/// `given` it sets none.
+priv fn dwg_set(set: std.json.DocNode, given: bool, tag: str) -> Option<std.json.DocNode> from { set } {
+    if !given { return .None }
+    let v = set.get(tag) ?? return .None
+    if v.as_str_bytes().is_none() { .None } else { .Some(v) }
 }
 
 /// The ink of an attribute's text where its block has it.
-pub fn DwgPlan.definition_ink(p: DwgPlan, d: DwgDefinition, value: [u8], m: CadMatrix, mut box: GeoBox) fails { DrawingError } {
-    let style = p.styles[d.text.style]
+pub fn DwgPlan.definition_ink(p: DwgPlan, d: DwgDefinition, set: Option<std.json.DocNode>, m: CadMatrix, mut box: GeoBox) fails { DrawingError } {
     if d.paragraph {
-        let laid = dwg_laid(dwg_lay(d.note, style, value)?)
+        let laid = if set is .Some(v) { dwg_laid(dwg_lay(d.note, p.styles[d.text.style], dwg_bytes(v))?) } else { d.laid }
         if !laid.inked { return }
         for c in d.note.at.corners(dwg_direction(d.note.rotation), laid.ink) { box.widen(cad_map(m, c)) }
         return
     }
-    for c in d.text.box(style, value) { box.widen(cad_map(m, c)) }
+    let corners = if set is .Some(v) { d.text.box(p.styles[d.text.style], dwg_bytes(v)) } else { d.ink }
+    for c in corners { box.widen(cad_map(m, c)) }
+}
+
+/// The ink of each definition's own value.
+pub fn DwgPlan.settle(mut p: DwgPlan) fails { DrawingError } {
+    for i in 0..p.blocks.len() {
+        for k in 0..p.blocks[i].definitions.len() {
+            let d = p.blocks[i].definitions[k]
+            let s = p.styles[d.text.style]
+            if d.paragraph {
+                let laid = dwg_laid(dwg_lay(d.note, s, d.value)?)
+                p.blocks[i].definitions[k].laid = laid
+            } else {
+                let ink = d.text.box(s, d.value)
+                p.blocks[i].definitions[k].ink = ink
+            }
+        }
+    }
 }
 
 priv const DWG_IDENTITY: CadMatrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
@@ -163,13 +181,17 @@ pub fn DwgPlan.child(p: DwgPlan, mut r: DwgReach, e: std.json.DocNode, block: u6
     let b = p.blocks[block]
     let child = DwgChild { block, matrix: cad_matrix(cad_point(e, "at"), cad_point(e, "scale", 1.0), cad_num(e, "rotation"), b.base),
         ink: DWG_NOWHERE, points: r.points.len(), corners: r.corners.len() }
+    let set = cad_field(e, "attributes")
+    let given = e.get("attributes").is_some()
     for d in b.definitions {
-        let value = d.set_by(e)
-        if r.inside { p.definition_ink(d, value, DWG_IDENTITY, mut child.ink)? }
-        else if r.viewed { p.definition_ink(d, value, child.matrix, mut r.view)? }
+        let own = dwg_set(set, given, d.tag)
+        if r.inside { p.definition_ink(d, own, DWG_IDENTITY, mut child.ink)? }
+        else if r.viewed { p.definition_ink(d, own, child.matrix, mut r.view)? }
         if !d.paragraph { continue }
-        let placed = d.place(p.styles[d.text.style], e, b.base)
+        let turn = dwg_turn(e, b.base)
+        let placed = d.place(turn, turn.shape(d.lean))
         let note = placed.note(d)
+        let value: [u8] = if own is .Some(v) { dwg_bytes(v) } else { d.value }
         let laid = dwg_laid(dwg_lay(note, p.styles[note.style], placed.value(d, value))?)
         for c in note.at.corners(dwg_direction(note.rotation), laid.ink) {
             let nan = std.f64.NAN
@@ -445,6 +467,7 @@ pub fn DwgPlan.count_draws(mut p: DwgPlan) fails { DrawingError } {
 }
 
 pub fn DwgPlan.measure_blocks(mut p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    p.settle()?
     let blocks = cad_field(root, "blocks")
     for i in 0..cad_count(root, "blocks") {
         let at = p.blocks[i].cursor
