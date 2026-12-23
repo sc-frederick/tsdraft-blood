@@ -1,6 +1,5 @@
 // Inserts of nested blocks that draw nothing, past the blocks a DWG's opening view walks one by
-// one. Blood leaves them out of the view. TypeScript maps their empty box, and its writer throws
-// a RangeError. Once it leaves them out too, both must write the same bytes.
+// one. They must leave the view unchanged and both writers must agree on the complete file.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -68,15 +67,7 @@ export async function checkEmptyInserts(write) {
   for (const [name, entities] of Object.entries(cases)) {
     const model = drawing(entities);
     const file = write(model);
-    let expected;
-
-    try {
-      expected = toDWG(model);
-    } catch (error) {
-      assert.equal(error.message, "not a decimal number: NaN", name);
-    }
-
-    if (expected) assert.deepEqual(Buffer.from(file), Buffer.from(expected), name);
+    assert.deepEqual(Buffer.from(file), Buffer.from(toDWG(model)), name);
 
     const read = await readDWG(file, { geometry: true });
 
