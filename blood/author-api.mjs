@@ -33,6 +33,31 @@ function field(o, key) {
   return "value" in prop ? prop.value : unavailable;
 }
 
+// A declared view carries a paper() method and stays with its builder.
+// Once the builder has checked identity, send the resulting style and
+// paper sizes with the other data properties, without reading any getter.
+function resolvedOptions(options, resolved) {
+  if (options === undefined) return resolved;
+
+  if (!isProxy || !isObjectOrArray(options) || isProxy(options)) return;
+  const proto = Object.getPrototypeOf(options);
+
+  if (proto !== Object.prototype && proto !== null) return;
+
+  if (Object.getOwnPropertySymbols(options).length) return;
+  const result = Object.create(null);
+
+  for (const key of Object.getOwnPropertyNames(options)) {
+    const value = field(options, key);
+
+    if (value === unavailable) return;
+
+    if (key !== "view" && key !== "role") result[key] = value;
+  }
+
+  return Object.assign(result, resolved);
+}
+
 function point(view, offset, p) {
   if (isProxy?.(p) || !Array.isArray(p) || p.length !== 2) return false;
   const x = field(p, 0);
@@ -153,6 +178,13 @@ export function authorAPI(call) {
     const code = compact[op];
 
     if (code) return primitive(call, code, dxf, layer, args, options);
+
+    if (context?.resolved) {
+      options = resolvedOptions(options, context.resolved);
+
+      if (!options) return;
+    }
+
     const req = { op, dxf, layer, args, options };
 
     if (context?.pattern) {

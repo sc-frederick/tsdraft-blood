@@ -159,6 +159,106 @@ export function checkAuthorSettings(call) {
   layer(builtIn, "C-BLDG", {});
   painted(builtIn, { pen: "fine" }, ["penStroke"]);
 
+  const dimensions = reference.BUILT_IN_STANDARD.dimensionStyles.dims;
+
+  const plans = reference.defineStandard({
+    id: "plans",
+    version: "1",
+    extends: reference.BUILT_IN_STANDARD,
+    sheetFiles: "sheet-per-file",
+    dimensionStyles: {
+      dims: {
+        ...dimensions,
+        scaleNames: { "1in-10ft": "Plan dimensions" },
+        layoutName: "Paper dimensions",
+        byDiscipline: { C: { arrowSize: 0.25 } },
+      },
+    },
+    textRoles: {
+      note: { font: "Arial", height: 0.1, byDiscipline: { C: { font: "romans.shx" } } },
+    },
+  });
+
+  const annotations = start({
+    standard: plans,
+    units: "ft",
+    discipline: "c",
+    fields: { number: "A-1" },
+  });
+
+  for (const d of annotations) {
+    const plan = d.view("south", { scale: "1in-10ft" });
+
+    function notes(where) {
+      d.text([-0, 1], "Door", { role: "NOTE", align: "center", ...where });
+      d.paragraph("Door\nSchedule", { at: [1, -0], role: "label", width: 8, ...where });
+      d.linearDimension([0, 0], [40, 0], [-0, -3], where);
+      d.leader("NOTE", { at: [30, 14], to: [28, 8], role: "title", ...where });
+    }
+
+    notes({ view: plan });
+    d.alignedDimension([3, 3], [31, 6], 2, { style: "dims", view: plan });
+    d.layout("A-1", () => notes({}));
+    d.block("TAG", {}, () => {
+      d.text([0, 0], "N", { role: "heading" });
+      d.attribute("LABEL", [2, 3], { value: "Code", role: "note" });
+    });
+  }
+
+  const native = replies.splice(0);
+
+  for (const [op, count] of Object.entries({
+    dimensionRole: 2,
+    leaderRole: 2,
+    text: 4,
+    paragraph: 2,
+    leader: 2,
+    linearDimension: 2,
+    alignedDimension: 1,
+  })) {
+    assert.equal(native.filter((name) => name === op).length, count, op);
+  }
+
+  const paper = annotations[1].build();
+  assert.deepEqual(paper, annotations[0].build());
+  assert.equal(JSON.stringify(paper), JSON.stringify(annotations[0].build()));
+  assert.deepEqual(
+    paper.dimensionStyles.map((s) => [s.name, s.arrowSize, s.suffix]),
+    [
+      ["Plan dimensions", 0.25, "'"],
+      ["Paper dimensions", 0.25, '"'],
+    ],
+  );
+
+  // A lookalike view must fail the builder's identity check before a style
+  // or entity reaches the engine. Getters must run only in the host.
+  const other = annotations[0].view("other", { scale: "1in-10ft" });
+  const own = annotations[1].view("other", { scale: "1in-10ft" });
+  assert.throws(
+    () => annotations[1].text([0, 0], "x", { role: "note", view: other }),
+    reference.DrawingError,
+  );
+  assert.deepEqual(replies.splice(0), []);
+
+  const counts = annotations.map((d, i) => {
+    let count = 0;
+    d.paragraph("ABC", {
+      role: "note",
+      view: i ? own : other,
+      get at() {
+        count++;
+
+        return [1, 2];
+      },
+    });
+
+    return count;
+  });
+
+  assert.equal(counts[1], counts[0]);
+  assert.deepEqual(annotations[1].build(), annotations[0].build());
+  assert(!replies.splice(0).includes("paragraph"));
+
   for (const options of [
     { discipline: "" },
     { discipline: "Y" },

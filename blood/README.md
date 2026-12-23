@@ -653,8 +653,10 @@ disk access and engine startup.
   changes, geometry, colors, transparency and strokes to Blood as it draws.
   Blood validates and copies linetypes, text styles, annotation styles and
   hatch definitions. With a resolved standard, it checks discipline selection,
-  title fields and pen assignments. JS retains live registries, adopts standards
-  from other library copies and tracks call sites, identity and callbacks.
+  title fields and pen assignments. Blood selects the dimension writing for
+  model or paper units and builds styled dimensions, leaders and text. JS
+  retains live registries, adopts standards from other library copies and
+  tracks view identity, call sites and callbacks.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test

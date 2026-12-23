@@ -3744,6 +3744,12 @@ interface InsertGiven extends EntityGiven {
 }
 
 interface GeometryContext {
+  readonly resolved?: {
+    readonly style: string;
+    readonly height?: number;
+    readonly textStyle?: string;
+    readonly textHeight?: number;
+  };
   readonly pattern?: (name: string) => HatchPattern | undefined;
   readonly textStyle?: (name: string) => TextStyle | undefined;
   readonly tableStyle?: TableStyle;
@@ -3797,14 +3803,30 @@ interface PreparedStyle<T> {
   readonly arrow?: string;
 }
 
-type AnnotationMethod = "dimensionStyle" | "leaderStyle" | "tableStyle";
+type AnnotationMethod =
+  | "dimensionStyle"
+  | "leaderStyle"
+  | "tableStyle"
+  | "dimensionRole"
+  | "leaderRole";
+
+// The live builder resolves the view and the discipline. The engine selects
+// the matching writing and plans the style with the usual handle checks.
+interface StandardAnnotation {
+  readonly name: string;
+  readonly textStyle: string;
+  readonly textHeight: number;
+  readonly scale: number;
+  readonly fields: StandardDimensionStyle | StandardLeaderStyle;
+  readonly units?: string;
+}
 
 type AnnotationStyle = DimensionStyle | LeaderStyle | TableStyle;
 
 interface GeometryMaker {
   readonly annotation?: <T extends AnnotationStyle>(
     op: AnnotationMethod,
-    definition: T,
+    definition: T | StandardAnnotation,
     first: boolean,
     arrows: readonly string[],
     fonts: readonly string[],
@@ -5829,6 +5851,15 @@ export class DrawingBuilder<
 
     const role = this.#role(o);
 
+    if (role && this.#geometry && !this.#file) {
+      const made = this.#geometry.make("paragraph", this.dxf, this.#current, [given], o, {
+        ...this.#geometryContext("paragraph"),
+        resolved: role,
+      });
+
+      if (made?.kind === "paragraph") return made;
+    }
+
     const paragraph: { -readonly [K in keyof Paragraph]?: Paragraph[K] } & Pick<
       Paragraph,
       "kind" | "layer" | "at" | "value" | "height" | "rotation"
@@ -6472,7 +6503,7 @@ export class DrawingBuilder<
   // them to the live maps only after every handle has an available slot.
   #prepareAnnotation<T extends AnnotationStyle>(
     op: AnnotationMethod,
-    definition: T,
+    definition: T | StandardAnnotation,
     styles: Map<string, T>,
     audited: Map<string, string>,
     arrows?: Set<string>,
@@ -6481,7 +6512,7 @@ export class DrawingBuilder<
 
     if (!prepare || this.#file || this.#textStyles.size > 256) return false;
 
-    const made = prepare(
+    const made = prepare<T>(
       op,
       definition,
       styles.size === 0,
@@ -7171,6 +7202,7 @@ export class DrawingBuilder<
       this.#geometry && args
         ? this.#geometry.make(method, this.dxf, this.#current, args, options, {
             dimensionStyle: style!,
+            ...(this.#standard && { resolved: { style: style!.name } }),
           })
         : undefined;
 
@@ -7267,13 +7299,27 @@ export class DrawingBuilder<
 
     if (existing !== undefined) return existing;
     const role = drawn.textRoles.get(idKey(fields.role))!;
+    const textStyle = this.#roleStyle(role);
+    const textHeight = this.#roleFields(role).height;
+
+    if (
+      this.#prepareAnnotation(
+        "dimensionRole",
+        { name, textStyle, textHeight, scale, fields, units },
+        this.#dimensionStyles,
+        this.#dimensionStylesAudited,
+        this.#arrowheadBlocks,
+      )
+    )
+      return this.#dimensionStyles.get(layerKey(name))!;
+
     const { units: writes, precision, prefix, suffix, suppressZeros, feetInchZeros } = writing!;
     const { fraction, fractionScale } = writing!;
     const { dimensionLineweight, extensionLineweight } = fields;
     const given: Writable<Partial<DimensionStyle>> = {};
     given.name = name;
-    given.textStyle = this.#roleStyle(role);
-    given.textHeight = this.#roleFields(role).height;
+    given.textStyle = textStyle;
+    given.textHeight = textHeight;
     given.arrowhead = fields.arrowhead;
     given.arrowSize = fields.arrowSize;
     given.extensionOffset = fields.extensionOffset;
@@ -7873,6 +7919,15 @@ export class DrawingBuilder<
       }
 
       if (o.role !== undefined) own = this.#leaderRole(o.role, o.style);
+
+      if (this.#geometry && !this.#file && (isString(text) || Array.isArray(text))) {
+        const made = this.#geometry.make("leader", this.dxf, this.#current, [text], o, {
+          ...this.#geometryContext("leader"),
+          resolved: { style: style.name, ...own },
+        });
+
+        if (made?.kind === "leader") return made;
+      }
     } else {
       if (o.view !== undefined) refuse("leader-style", DRAWN.viewWithoutStandard);
 
@@ -8053,10 +8108,24 @@ export class DrawingBuilder<
 
     if (existing !== undefined) return existing;
     const role = drawn.textRoles.get(idKey(fields.role))!;
+    const textStyle = this.#roleStyle(role);
+    const textHeight = this.#roleFields(role).height;
+
+    if (
+      this.#prepareAnnotation(
+        "leaderRole",
+        { name, textStyle, textHeight, scale, fields },
+        this.#leaderStyles,
+        this.#leaderStylesAudited,
+        this.#leaderArrowheadBlocks,
+      )
+    )
+      return this.#leaderStyles.get(layerKey(name))!;
+
     this.#defineLeaderStyle({
       name,
-      textStyle: this.#roleStyle(role),
-      textHeight: this.#roleFields(role).height,
+      textStyle,
+      textHeight,
       arrowhead: fields.arrowhead,
       arrowSize: fields.arrowSize,
       landing: fields.landing,
@@ -9013,6 +9082,20 @@ export class DrawingBuilder<
     if (problem) refuse("text", problem);
     const role = this.#role(options);
 
+    if (role && this.#geometry && !this.#file) {
+      const made = this.#geometry.make("text", this.dxf, this.#current, [at, value], options, {
+        ...this.#geometryContext("text"),
+        resolved: role,
+      });
+
+      if (made?.kind === "text") {
+        // These fields also serve attribute definitions, which keep their own kind.
+        const { kind: _kind, layer: _layer, ...fields } = made;
+
+        return fields;
+      }
+    }
+
     const text: { -readonly [K in keyof Text]?: Text[K] } & Pick<
       Text,
       "at" | "value" | "height" | "rotation"
@@ -9234,7 +9317,10 @@ export class DrawingBuilder<
 
     if (own !== undefined) return own.name;
 
-    return this.#defineTextStyle({ name, font, widthFactor, obliqueAngle }, true);
+    return this.#defineTextStyle(
+      { name, font, widthFactor: widthFactor ?? 1, obliqueAngle: obliqueAngle ?? 0 },
+      true,
+    );
   }
 
   /**
