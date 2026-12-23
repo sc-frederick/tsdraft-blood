@@ -5,6 +5,7 @@ import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
 import { modelViews } from "./views.mjs";
+import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
@@ -60,6 +61,9 @@ export const symbols = [
   "tsdraft_import_dxf_geometry",
   "tsdraft_dxf_read",
   "tsdraft_edit_dxf",
+  "tsdraft_check_edit",
+  "tsdraft_rewrite_dwg",
+  "tsdraft_rewrite_dxf",
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
@@ -217,7 +221,12 @@ export function createEngine(call) {
     },
   };
 
-  return Object.assign(engine, outputAPI(call, engine), readAPI(call, engine));
+  return Object.assign(
+    engine,
+    outputAPI(call, engine),
+    readAPI(call, engine),
+    rewriteAPI(call, engine),
+  );
 }
 
 export function result(symbol, output, written, optional) {

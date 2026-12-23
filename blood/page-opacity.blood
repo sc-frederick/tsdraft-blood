@@ -1,0 +1,150 @@
+// Translucent groups paint into isolated forms so overlapping strokes in
+// a group are composited exactly once. Keep bounds in physical PDF points.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageBounds {
+    x0: f64 = 1e300
+    y0: f64 = 1e300
+    x1: f64 = -1e300
+    y1: f64 = -1e300
+}
+
+priv struct PagePaint {
+    width: f64 = 0.0
+    height: f64 = 0.0
+    resources: u32 = 0
+    forms: Vec<u32> = []
+    states: Map<str,u64> = Map.new()
+    opacities: Vec<str> = []
+    boxes: Vec<PageBounds> = []
+    clips: Vec<PageBounds> = []
+    tracing: bool = false
+    pad: f64 = 1.0
+    size: u64 = 0
+}
+
+priv fn page_grow(mut paint: PagePaint, x: f64, y: f64, pad: f64) {
+    if paint.tracing {
+        let i = paint.clips.len()-1
+        paint.clips[i].x0 = paint.clips[i].x0.min(x)
+        paint.clips[i].y0 = paint.clips[i].y0.min(y)
+        paint.clips[i].x1 = paint.clips[i].x1.max(x)
+        paint.clips[i].y1 = paint.clips[i].y1.max(y)
+        return
+    }
+    if paint.boxes.is_empty() { return }
+    let i = paint.boxes.len()-1
+    let left = x-pad
+    let bottom = y-pad
+    let right = x+pad
+    let top = y+pad
+    if !paint.clips.is_empty() {
+        let clip = paint.clips[paint.clips.len()-1]
+        left = left.max(clip.x0).min(clip.x1)
+        bottom = bottom.max(clip.y0).min(clip.y1)
+        right = right.max(clip.x0).min(clip.x1)
+        top = top.max(clip.y0).min(clip.y1)
+    }
+    paint.boxes[i].x0 = paint.boxes[i].x0.min(left)
+    paint.boxes[i].y0 = paint.boxes[i].y0.min(bottom)
+    paint.boxes[i].x1 = paint.boxes[i].x1.max(right)
+    paint.boxes[i].y1 = paint.boxes[i].y1.max(top)
+}
+
+priv fn page_clip_bounds(mut paint: PagePaint) {
+    let i = paint.clips.len()-1
+    let b = paint.clips[i]
+    let next = PageBounds { x0: b.x0-1.0, y0: b.y0-1.0, x1: b.x1+1.0, y1: b.y1+1.0 }
+    if i > 0 {
+        let outer = paint.clips[i-1]
+        next.x0 = next.x0.max(outer.x0)
+        next.x1 = next.x1.min(outer.x1)
+        next.y0 = next.y0.max(outer.y0)
+        next.y1 = next.y1.min(outer.y1)
+    }
+    paint.clips[i] = next
+    paint.tracing = false
+}
+
+priv fn page_text_bounds(mut w: PageWriter, group: PageGroup, size: f64, length: f64,
+        stretch: f64, ink: [f64;4]) fails { PageError } {
+    if w.paint.boxes.is_empty() { return }
+    let left = stretch*size*ink[0].min(0.0)
+    let right = length+stretch*size*ink[2].max(0.0)
+    for x in [left,right] {
+        for y in [-size*ink[3].max(0.0),-size*ink[1].min(0.0)] {
+            let p = page_apply(group.matrix,x,y)
+            if !p.x.is_finite() || !p.y.is_finite() { fail PageError {} }
+            page_grow(mut w.paint,p.x,p.y,1.0)
+        }
+    }
+}
+
+// A decimal fraction, at most five places, with an optional leading zero.
+// The original spelling is part of the graphics state in the file.
+priv fn page_opacity(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > 7 { return false }
+    if raw.len() == 1 { return raw[0] == '0' || raw[0] == '1' }
+    let dot = if raw[0] == '0' { 1u64 } else { 0u64 }
+    if raw[dot] != '.' || raw.len() < dot+2 || raw.len() > dot+6 { return false }
+    for i in dot+1..raw.len() { if raw[i] < '0' || raw[i] > '9' { return false } }
+    true
+}
+
+priv fn page_fade(mut w: PageWriter,mut out: [u8],mut child: PageGroup,raw: [u8],span: u64) fails { PageError } {
+    if !w.document || !page_opacity(raw) { fail PageError {} }
+    page_close(mut w,mut out)
+    child.opacity = span
+    child.start = w.at
+    child.pen = w.pen
+    w.pen = PagePen {}
+    w.paint.boxes.push(PageBounds {})
+    w.at = pdf_put(mut out,w.at,b"1 J\n1 j\n")
+}
+
+priv fn page_bounds_str(box: PageBounds) -> str {
+    let out = [0u8;104]
+    let at: u64 = 0
+    for v in [box.x0,box.y0,box.x1,box.y1] {
+        if at != 0 { out[at] = ' '; at += 1 }
+        at = pdf_coord(mut out,at,v)
+    }
+    std.text.from_utf8_slice(out[0..at]) ?? ""
+}
+
+priv fn page_form(mut w: PageWriter,mut out: [u8],data: [u8],group: PageGroup) fails { PageError } {
+    page_close(mut w,mut out)
+    if w.at > out.len() || w.at < group.start || w.paint.forms.len() >= 1000000 { fail PageError {} }
+    w.paint.size += w.at-group.start
+    if w.paint.size > 268435456 { fail PageError {} }
+    let stream = std.bytes.Bytes.with_capacity(w.at-group.start)
+    stream.push_bytes(out[group.start..w.at])
+    w.at = group.start
+    w.pen = group.pen
+    let b = w.paint.boxes.pop() ?? { fail PageError {} }
+    let box = PageBounds { x0: b.x0.max(0.0),y0: b.y0.max(0.0),x1: b.x1.min(w.paint.width),y1: b.y1.min(w.paint.height) }
+    let bounds = "0 0 0 0"
+    if box.x0 < box.x1 && box.y0 < box.y1 {
+        bounds = page_bounds_str(box)
+        page_grow(mut w.paint,box.x0,box.y0,0.0)
+        page_grow(mut w.paint,box.x1,box.y1,0.0)
+    }
+    let body = "/Type /XObject /Subtype /Form /BBox [$bounds] /Group << /S /Transparency >> /Resources ${w.paint.resources} 0 R"
+    w.paint.forms.push(w.next)
+    w.records.push(PageRecord { object: w.next,body,stream: move stream,encode: true,form: true })
+    w.next += 1
+    let opacity = page_str(page_bytes(data,group.opacity))?
+    let state = w.paint.states.get(opacity) ?? 0
+    if state == 0 {
+        state = w.paint.opacities.len()+1
+        w.paint.states.insert(opacity.clone(),state)
+        w.paint.opacities.push(opacity)
+    }
+    w.at = pdf_put(mut out,w.at,"q\n/Gs$state gs\n/Fm${w.paint.forms.len()} Do\nQ\n")
+}
+
+test "opacity uses the SVG precision and keeps textually distinct states" {
+    for value in ["0","1",".1","0.00000",".12345"] { assert page_opacity(value) }
+    for value in ["","-0.1","1.0","1.1","0.",".123456","2","0e0"] { assert !page_opacity(value) }
+}

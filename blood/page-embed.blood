@@ -1,0 +1,123 @@
+// Keep documents independent. A file is tried once on first use and a
+// successful face accumulates character codes across all sheets.
+namespace tsdraft
+
+priv struct PageFontFile {
+    data: std.bytes.Bytes
+    face: Option<u64> = .None
+}
+
+priv struct PageFonts {
+    files: Map<str,u64> = Map.new()
+    sources: Vec<PageFontFile> = []
+    faces: Vec<PageEmbedded> = []
+}
+
+priv struct PageEmbedded {
+    font: TrueType
+    capital: f64
+    object: u32
+    codes: Map<u32,u16> = Map.new()
+    points: Vec<u32> = []
+    // CID 0 is the empty glyph, and has no mapping in ToUnicode.
+    glyphs: Vec<u64> = [0]
+}
+
+// Validate the transport here. A valid byte string that isn't an
+// embeddable font still falls back to a standard PDF face.
+priv fn page_font_files(mut w: PageWriter, files: std.json.DocNode) fails { DrawingError } {
+    if !files.is_object() { fail drawing_error("Expected an object of base64 fonts") }
+    let it = files.fields()
+    let size: u64 = 0
+    while it.next(files) is .Some(field) {
+        let name = field.key_str()
+        let .Some(encoded) = field.value.as_str() else { fail drawing_error("Expected base64 for font $name") }
+        size += name.len()+encoded.len()
+        if size > PLOT_INPUT { fail drawing_error("Font files exceed 64 MiB") }
+        let bytes = std.enc.base64_decode_vec(encoded,.Standard) ?? { fail drawing_error("Invalid base64 for font $name") }
+        w.embeds.files.insert(name,w.embeds.sources.len())
+        w.embeds.sources.push(PageFontFile { data: std.bytes.Bytes.from_vec(move bytes) })
+    }
+}
+
+// Built-in TrueType families allow a substitute. Other families need
+// their own regular face, whose A sets the cap height. Never embed SHX.
+priv fn page_read_face(name: str, bold: bool, data: [u8], object: u32) -> Option<PageEmbedded> {
+    if std.utf16.utf8_to_utf16(name).len() > 127 { return .None }
+    let own: f64 = 0.0
+    if (try cad_font(name)) is .Ok(info) {
+        let index = if bold && LAY_BOLD[info.index] != 0 { LAY_BOLD[info.index].to_u64() } else { info.index }
+        let face = scene_font(index) ?? return .None
+        if !face.ttf { return .None }
+        own = face.cap
+    } else if bold { return .None }
+    let font = truetype_read(data) ?? return .None
+    let same = if font.family is .Some(family) { family == name } else { false }
+    let capital = own
+    if own == 0.0 {
+        if !same || !font.regular { return .None }
+        let box = font.ink(font.glyph(65)) ?? return .None
+        if box[3] <= 0.0 { return .None }
+        capital = box[3]/font.units_per_em
+    } else if !same {
+        capital = font.cap_height ?? own
+    }
+    .Some(PageEmbedded { font: move font,capital,object })
+}
+
+priv fn page_embedded(mut w: PageWriter, raw: [u8], bold: bool) -> Option<u64> fails { PageError } {
+    // Even an XML-escaped quote takes only six bytes per UTF-16 unit.
+    if w.embeds.files.is_empty() || raw.len() > 127*6 { return .None }
+    let name = page_str(raw)?
+    let key = if bold { "$name Bold" } else { name.clone() }
+    let slot = w.embeds.files.get(key) ?? return .None
+    if w.embeds.sources[slot].data.is_empty() { return w.embeds.sources[slot].face }
+    let data = std.mem.replace(mut w.embeds.sources[slot].data,std.bytes.Bytes.new())
+    let face = page_read_face(name,bold,data,w.next) ?? return .None
+    let index = w.embeds.faces.len()
+    w.next += 1
+    w.embeds.sources[slot].face = .Some(index)
+    w.embeds.faces.push(move face)
+    .Some(index)
+}
+
+priv fn PageEmbedded.assign(mut e: PageEmbedded, point: u32, glyph: u64) -> u16 {
+    let code = e.glyphs.len().to_u16()
+    e.codes.insert(point,code)
+    e.points.push(point)
+    e.glyphs.push(glyph)
+    code
+}
+
+// Codes name characters, not glyphs. Different characters may share one
+// outline and must still be copied from the PDF as distinct characters.
+priv fn page_font_code(mut e: PageEmbedded, point: u32, mut absent: Set<u32>, mut missing: str) -> u16 {
+    if e.codes.get_cloned(point) is .Some(code) { return code }
+    let control = point < 32 || (point >= 127 && point <= 159)
+    let glyph = if control { 0u64 } else { e.font.glyph(point.to_u64()) }
+    let c = point
+    if glyph == 0 && point == 0x2205 {
+        // CAD diameter sign, plotted as Ø only if the latter exists.
+        if e.codes.get_cloned(0xd8) is .Some(code) { return code }
+        glyph = e.font.glyph(0xd8)
+        if glyph != 0 { c = 0xd8 }
+    }
+    if glyph != 0 && (e.points.len() < 65000 || c == 63) { return e.assign(c,glyph) }
+    if absent.insert(c) { missing.push_scalar(c) }
+    if c == 63 { return 0 }
+    if e.codes.get_cloned(63) is .Some(code) { return code }
+    let question = e.font.glyph(63)
+    if question == 0 { 0 } else { e.assign(63,question) }
+}
+
+priv fn page_font_run(mut e: PageEmbedded, value: str, mut codes: std.bytes.Bytes,
+    mut absent: Set<u32>, mut missing: str) -> f64 {
+    let advance = 0.0f64
+    codes.reserve(2*value.len())
+    for c: u32 in value.chars() {
+        let code = page_font_code(mut e,c,mut absent,mut missing)
+        codes.push_u16_be(code)
+        advance += e.font.advance(e.glyphs[code.to_u64()])
+    }
+    advance / e.font.units_per_em
+}

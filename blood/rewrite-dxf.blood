@@ -1,0 +1,269 @@
+// The caller checks the edit schema and digest. All document-specific
+// checks happen here, before the first output byte is returned.
+namespace tsdraft
+
+priv struct RwDxfWork {
+    priv plan: RwDxfPlan = RwDxfPlan {},
+    priv visible: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv reached: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv erased: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv moved: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv pending: Vec<RwDxfEnd> = [],
+    priv paper: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv spaces: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv views: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv next: u64,
+    priv steps: u64 = 0,
+}
+
+priv fn rw_dxf_take(mut w: RwDxfWork, d: RwDxfDoc) -> str fails { DrawingError } {
+    if w.next <= d.high || w.next == std.u64.MAX { fail drawing_error("Missing, stale or exhausted DXF handle seed") }
+    let h = cad_hex(w.next)
+    w.next += 1
+    h
+}
+
+priv fn rw_dxf_ref(c: i64) -> bool {
+    (c >= 320 && c <= 369) || (c >= 390 && c <= 399) || c == 480 || c == 481 || c == 1005
+}
+
+priv fn rw_dxf_check_refs(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } {
+    if w.erased.len() == 0 && w.moved.len() == 0 { return }
+    for i in 0..d.records.len() {
+        if w.erased.contains(i) { continue }
+        let braces = ""
+        let r = d.records[i]
+        let data = false
+        for j in 0..r.groups.len() {
+            let g = r.groups[j]
+            if g.code == 102 { braces = g.text.trim(); continue }
+            if g.code == 1001 { data = true }
+            if !rw_dxf_ref(g.code) { continue }
+            let target = d.handles.get_cloned(dx_key(g.text.trim())) ?? continue
+            if w.moved.contains(target) && (r.kind == "HATCH" || r.kind == "DIMASSOC" ||
+                r.kind == "LEADER" || r.kind == "VIEWPORT" || r.kind == "FIELD") {
+                fail drawing_error("DXF movement would break an association")
+            }
+            if !w.erased.contains(target) { continue }
+            if data { fail drawing_error("Extended data references an erased entity") }
+            let first = g.start
+            let end = g.end
+            if r.kind == "DICTIONARY" && (g.code == 350 || g.code == 360) && j > 0 && r.groups[j-1].code == 3 {
+                first = r.groups[j-1].start
+            } else if r.kind == "SORTENTSTABLE" && g.code == 331 {
+                if j+1 < r.groups.len() && r.groups[j+1].code == 5 { end = r.groups[j+1].end }
+            } else if !((braces == "{ACAD_REACTORS" && g.code == 330) ||
+                (braces == "{BLKREFS" && r.kind == "BLOCK_RECORD" && g.code == 331) ||
+                (r.kind == "GROUP" && g.code == 340)) {
+                fail drawing_error("Cannot erase a DXF object referenced by ${r.kind}")
+            }
+            rw_dxf_put(mut w.plan, first, end, "")?
+        }
+    }
+}
+
+priv fn rw_dxf_simple(r: RwDxfRecord) -> bool {
+    match r.kind {
+        "LINE" | "CIRCLE" | "ARC" | "POINT" | "SOLID" | "TRACE" | "LWPOLYLINE" |
+        "TEXT" | "MTEXT" | "ELLIPSE" | "SPLINE" | "INSERT" => true
+        _ => false
+    }
+}
+
+priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, mut w: RwDxfWork, s: std.json.DocNode, handle: str) fails { DrawingError } {
+    let h = dx_key(handle)
+    let i = d.handles.get_cloned(h) ?? fail drawing_error("Missing DXF handle $h")
+    let r = d.records[i]
+    let kind = cad_str(s, "kind")
+    if kind == "move" && w.views.contains(h) {
+        let t = rw_dxf_transform(s)?
+        if t.scale != 1.0 || t.reflected || t.degrees != 0.0 || rw_dxf_find(r, 340) != RW_DXF_NONE ||
+            !w.reached.insert(i) || r.kind != "VIEWPORT" {
+            fail drawing_error("Expected one translation of an unclipped viewport")
+        }
+        rw_dxf_view_set(r, mut w.plan, 10, rw_dxf_view_number(r, 10)?+t.by.x, true)?
+        rw_dxf_view_set(r, mut w.plan, 20, rw_dxf_view_number(r, 20)?+t.by.y, true)?
+        return
+    }
+    if !w.visible.contains(h) || !rw_dxf_simple(r) || (r.section != "ENTITIES" && r.section != "BLOCKS") {
+        fail drawing_error("DXF handle $h is not an editable entity")
+    }
+    w.steps += r.end-r.start
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF edit work") }
+    let _ = rw_dxf_space_end(d, r.owner)?
+    if r.kind == "INSERT" && (rw_dxf_get(r, 70, "1") != "1" || rw_dxf_get(r, 71, "1") != "1") {
+        fail drawing_error("Array inserts are unsupported")
+    }
+    if !w.reached.insert(i) { fail drawing_error("Multiple statements reach DXF handle $h") }
+    if kind == "stretch" && !rw_dxf_stretches(r, s)? { return }
+    if kind == "copy" { rw_dxf_copy(file, d, i, s, mut w)?; return }
+    if kind == "erase" {
+        let _ = w.erased.insert(i)
+        rw_dxf_put(mut w.plan, r.start, r.end, "")?
+    } else if kind == "change" {
+        rw_dxf_change(d, r, cad_field(s, "changes"), false, mut w.plan)?
+    } else {
+        let _ = w.moved.insert(i)
+        if kind == "vertices" { rw_dxf_vertices(r, s, mut w.plan)? }
+        else { rw_dxf_move(r, s, mut w.plan)? }
+    }
+    for g in r.groups {
+        if g.code == 102 && g.text.trim().starts_with("{") && kind != "erase" {
+            fail drawing_error("Unsupported DXF entity reactors or extension dictionary")
+        }
+    }
+    let changes = cad_field(s, "changes")
+    if kind == "change" && changes.get("attributes").is_some() && rw_dxf_get(r, 66) != "1" {
+        fail drawing_error("DXF insert has no attributes")
+    }
+    if r.kind == "INSERT" && rw_dxf_get(r, 66) == "1" {
+        let tags: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        let j = i+1
+        while j < d.records.len() {
+            let child = d.records[j]
+            if child.kind != "ATTRIB" && child.kind != "SEQEND" { break }
+            if child.owner != h || !w.reached.insert(j) { fail drawing_error("Invalid DXF attribute ownership") }
+            if kind == "erase" {
+                let _ = w.erased.insert(j)
+                rw_dxf_put(mut w.plan, child.start, child.end, "")?
+            } else if child.kind == "ATTRIB" && (kind == "move" || kind == "stretch") {
+                for g in child.groups {
+                    if g.code == 102 { fail drawing_error("Unsupported DXF attribute dependency") }
+                }
+                let _ = w.moved.insert(j)
+                rw_dxf_move(child, s, mut w.plan)?
+            }
+            if kind == "change" {
+                if child.kind == "ATTRIB" {
+                    let tag = rw_dxf_get(child, 2).ascii_upper_str()
+                    if tags.contains(tag) { fail drawing_error("Ambiguous DXF attribute tag") }
+                    tags.insert(move tag, j)
+                } else {
+                    rw_dxf_change(d, child, changes, false, mut w.plan)?
+                    if changes.get("attributes") is .Some(attrs) {
+                        let it = attrs.fields()
+                        while it.next(attrs) is .Some(f) {
+                            let key = f.key_str().ascii_upper_str()
+                            let k = tags.get_cloned(key) ?? fail drawing_error("Unknown DXF attribute $key")
+                            let attribute = d.records[k]
+                            for g in attribute.groups {
+                                if g.code == 102 { fail drawing_error("DXF attribute has a dependent record") }
+                            }
+                            let o = DxJson {}
+                            o.put("text", std.text.from_utf8_slice(f.value.raw_bytes()) ?? fail drawing_error("Invalid DXF attribute"))
+                            let json = o.json()
+                            let change = std.json.Doc.parse(json) ?? fail drawing_error("Invalid DXF attribute")
+                            rw_dxf_text_change(attribute, change.root(), mut w.plan)?
+                        }
+                    }
+                }
+            }
+            if child.kind == "SEQEND" { return }
+            j += 1
+        }
+        fail drawing_error("Incomplete DXF insert sequence")
+    }
+}
+
+priv fn rw_dxf_visible(space: std.json.DocNode, mut w: RwDxfWork, layout: u64 = RW_DXF_NONE) {
+    let entities = cad_field(space, "entities")
+    let it = entities.elems()
+    let i: u64 = 0
+    while it.next(entities) is .Some(e) {
+        let h = dx_key(cad_str(e, "handle"))
+        if !h.is_empty() {
+            w.visible.insert(h.clone(), i)
+            if layout != RW_DXF_NONE { w.paper.insert(h.clone(), layout) }
+        }
+        i += 1
+    }
+}
+
+pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
+    if edit.is_empty() || edit.raw().len > DX_INPUT_LIMIT { fail drawing_error("Invalid DXF edit size") }
+    let root = edit.root()
+    let s = root.get("statements") ?? fail drawing_error("Missing DXF statements")
+    let d = rw_dxf_scan(file)?
+    let w = RwDxfWork { next: d.seed }
+    let dict = rw_dxf_dictionary(d, d.root, "TSDRAFT")?
+    let history = rw_dxf_dictionary(d, dict, cad_str(root, "name"))?
+    let additions = root.get("additions").is_some() || history != RW_DXF_NONE
+    if s.len() == 0 && !additions { return rw_dxf_apply(file, 0, file.len(), mut w.plan)? }
+    if root.get("only").is_some() || root.get("revision").is_some() {
+        fail drawing_error("Partial reads or revision checks are unsupported in DXF editing")
+    }
+    let json = import_dxf_geometry(d.clean.view_of())?
+    let read = std.json.Doc.parse(json) ?? fail drawing_error("Invalid DXF read model")
+    let model = cad_field(read.root(), "model")
+    rw_dxf_visible(model, mut w)
+    let layouts = cad_field(read.root(), "layouts")
+    let papers = layouts.elems()
+    let index: u64 = 0
+    while papers.next(layouts) is .Some(layout) {
+        rw_dxf_visible(layout, mut w, index)
+        w.spaces.insert(cad_str(layout, "name").ascii_upper_str(), index)
+        index += 1
+        let views = cad_field(layout, "viewports")
+        let vi = views.elems()
+        while vi.next(views) is .Some(view) { let _ = w.views.insert(dx_key(cad_str(view, "handle"))) }
+    }
+    let paths = cad_str(s.at(0) ?? root, "kind") == "xref"
+    if paths && (additions || cad_count(root, "sheets") > 0) { fail drawing_error("DXF repath must stand alone") }
+    let retain = false
+    let it = s.elems()
+    while it.next(s) is .Some(statement) {
+        let kind = cad_str(statement, "kind")
+        if paths != (kind == "xref") { fail drawing_error("DXF repath must stand alone") }
+        if paths { rw_dxf_xref(d, statement, mut w)? }
+        else if kind == "viewport" {
+            let h = dx_key(cad_str(statement, "handle"))
+            let i = d.handles.get_cloned(h) ?? fail drawing_error("Unknown DXF viewport")
+            if !w.views.contains(h) || !w.reached.insert(i) { fail drawing_error("Unknown or repeated paper viewport") }
+            rw_dxf_viewport(d, d.records[i], cad_field(statement, "changes"), mut w.plan)?
+        } else if kind == "layer" {
+            let name = cad_str(statement, "name").ascii_upper_str()
+            let current = cad_str(cad_field(read.root(), "header"), "clayer", "0")
+            if name == current.ascii_upper_str() && cad_bool(cad_field(statement, "changes"), "frozen") {
+                fail drawing_error("Cannot freeze the current DXF layer")
+            }
+            let i = d.tables.get_cloned("LAYER:$name") ?? fail drawing_error("Missing DXF layer $name")
+            if rw_dxf_xref_layer(d.records[i]) { retain = true }
+            if !w.reached.insert(i) { fail drawing_error("Multiple layer changes") }
+            rw_dxf_change(d, d.records[i], cad_field(statement, "changes"), true, mut w.plan)?
+        } else if kind == "change" || kind == "vertices" {
+            rw_dxf_reach(file, d, mut w, statement, cad_str(statement, "handle"))?
+        } else if kind == "copy" || kind == "move" || kind == "erase" || kind == "stretch" {
+            let handles = cad_field(statement, "handles")
+            let list = handles.elems()
+            let seen: std.BTreeSet<str> = std.BTreeSet.new()
+            while list.next(handles) is .Some(v) {
+                let handle = v.as_str() ?? fail drawing_error("Invalid DXF handle")
+                if !seen.insert(dx_key(handle)) {
+                    if kind == "copy" { fail drawing_error("Duplicate DXF copy source") }
+                    continue
+                }
+                rw_dxf_reach(file, d, mut w, statement, handle)?
+            }
+        } else { fail drawing_error("Unsupported DXF edit statement $kind") }
+    }
+    if additions { rw_dxf_additions(d, root, read.root(), dict, history, mut w)? }
+    rw_dxf_end_copies(file, d, mut w)?
+    rw_dxf_check_refs(d, mut w)?
+    let changed_header = retain && rw_dxf_retain(d.records[d.header], mut w.plan)?
+    if w.next != d.seed {
+        if d.header == RW_DXF_NONE { fail drawing_error("Missing DXF header") }
+        let header = d.records[d.header]
+        let found = false
+        for i in 0..header.groups.len()-1 {
+            if header.groups[i].code != 9 || header.groups[i].text.trim() != "\x24HANDSEED" { continue }
+            let g = header.groups[i+1]
+            if found || g.code != 5 { fail drawing_error("Invalid DXF seed variable") }
+            let start = edit_seed(file[header.groups[i].start..g.end], changed_header) ?? fail drawing_error("Missing DXF seed")
+            let (a, b) = start
+            rw_dxf_put(mut w.plan, header.groups[i].start+a, header.groups[i].start+b, cad_hex(w.next))?
+            found = true
+        }
+        if !found { fail drawing_error("Missing DXF handle seed") }
+    }
+    rw_dxf_apply(file, 0, file.len(), mut w.plan)?
+}

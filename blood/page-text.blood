@@ -12,6 +12,12 @@ priv fn page_real(mut w: PageWriter, mut out: [u8], value: f64, decimals: u8) fa
     w.at = pdf_put(mut out, w.at, if s == "-0" { "0" } else { s })
 }
 
+// Font boxes from the standard PDF descriptors, in em units.
+priv const PAGE_INK: [[f64;4];6] = [
+    [-0.166,-0.225,1.0,0.931], [-0.168,-0.218,1.0,0.898], [-0.023,-0.250,0.715,0.805],
+    [-0.170,-0.228,1.003,0.962], [-0.168,-0.218,1.0,0.935], [-0.113,-0.250,0.749,0.801]
+]
+
 priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, group: PageGroup, raw: [u8]) fails { PageError } {
     let value = page_str(raw)?
     let fill = page_color(data, group.fill)?
@@ -20,22 +26,42 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
     if t.font == 0 || height <= 0.0 { fail PageError {} }
     let bold = t.weight != 0
     if bold && !std.bytes.eq(page_bytes(data, t.weight), b"bold") { fail PageError {} }
-    if value.is_empty() { return }
     let font = page_bytes(data, t.font)
-    let face = page_face(font, bold)
-    let same = std.bytes.eq(font, PAGE_FONTS[face])
-    let size = height / (if same { PAGE_CAP[face] } else { PAGE_OTHER_CAP[face] })
-    let advance = 0.0f64
+    let embedded = page_embedded(mut w,font,bold)?
+    if value.is_empty() { return }
+    let size = 0.0f64
+    let natural = 0.0f64
+    let ink = [0.0f64;4]
+    let object = 0u32
     let codes = std.bytes.Bytes.new()
-    codes.reserve(value.len())
-    for c: u32 in value.chars() {
-        let code = if (c >= 32 && c < 127) || (c >= 160 && c <= 255) { c.to_u8() } else { page_special(c) }
-        if code == 63 && c != 63 && w.absent.insert(c) { w.missing.push_scalar(c) }
-        codes.push_byte(code)
-        advance += PAGE_WIDTHS[face][code.to_u64() - 32]
+    let piece: u64 = 32768
+    if embedded is .Some(i) {
+        piece *= 2
+        let em = w.embeds.faces[i].font.units_per_em
+        size = height / w.embeds.faces[i].capital
+        natural = page_font_run(mut w.embeds.faces[i],value,mut codes,mut w.absent,mut w.missing) * size
+        for j in 0..4 { ink[j] = w.embeds.faces[i].font.box[j] / em }
+        object = w.embeds.faces[i].object
+        if w.used.insert(object) {
+            w.resources.push_u32_le(0xffffffff)
+            w.resources.push_u32_le(object)
+        }
+    } else {
+        let face = page_face(font, bold)
+        let same = std.bytes.eq(font, PAGE_FONTS[face])
+        size = height / (if same { PAGE_CAP[face] } else { PAGE_OTHER_CAP[face] })
+        let advance = 0.0f64
+        codes.reserve(value.len())
+        for c: u32 in value.chars() {
+            let code = if (c >= 32 && c < 127) || (c >= 160 && c <= 255) { c.to_u8() } else { page_special(c) }
+            if code == 63 && c != 63 && w.absent.insert(c) { w.missing.push_scalar(c) }
+            codes.push_byte(code)
+            advance += PAGE_WIDTHS[face][code.to_u64() - 32]
+        }
+        natural = advance * (size / 1000.0)
+        ink = PAGE_INK[face]
+        object = page_face_number(mut w, face)
     }
-    let natural = advance * (size / 1000.0)
-    let object = page_face_number(mut w, face)
     let held = if t.length != 0 { page_number(page_bytes(data, t.length))? } else { 0.0 }
     let stretch = if held > 0.0 && natural > 0.0 { (held / natural) * 100.0 } else { 100.0 }
     let m = page_compose(group.matrix, PageMatrix { d: -1.0 })
@@ -43,6 +69,7 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
     if k == 0.0 { return }
     if !k.is_finite() { fail PageError {} }
 
+    page_text_bounds(mut w,group,size,natural * stretch / 100.0,stretch / 100.0,ink)?
     page_mark(mut w, mut out, data, group.layer)?
     page_rgb(mut w, mut out, fill, false)
     w.at = pdf_put(mut out, w.at, b"BT\n/F")
@@ -66,7 +93,7 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
     let start: u64 = 0
     let bytes = codes.view_of()
     while start < bytes.len() {
-        let end = std.num.min(start + 32768, bytes.len())
+        let end = std.num.min(start + piece, bytes.len())
         if w.at + 2 * (end - start) + 6 > out.len() { fail PageError {} }
         w.at = pdf_put(mut out, w.at, b"<")
         for i in start..end {

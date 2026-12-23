@@ -1,0 +1,115 @@
+// PDF Type 0 fonts, written in order of first use. The subset keeps a
+// single copy of each glyph. Its CID map and widths have one entry per
+// character, even when the corresponding glyphs coincide.
+namespace tsdraft
+
+priv fn page_subset_tag(program: [u8]) -> str {
+    let digest = std.crypto.sha256(program)
+    let tag = ""
+    for i in 0..6 { tag.push_scalar(65+digest[i].to_u32()%26) }
+    tag
+}
+
+priv fn page_hex_unit(mut out: std.bytes.Bytes, unit: u32) {
+    let hex = b"0123456789ABCDEF"
+    for shift in [12u32,8,4,0] { out.push_byte(hex[((unit >> shift)&15).to_u64()]) }
+}
+
+priv fn page_unicode(points: [u32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(400+points.len()*19)
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    out.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let at: u64 = 0
+    while at < points.len() {
+        let end = std.num.min(at+100,points.len())
+        out.push_u64(end-at)
+        out.push_str(" beginbfchar\n")
+        for i in at..end {
+            out.push_byte('<')
+            page_hex_unit(mut out,(i+1).to_u32())
+            out.push_str("> <")
+            let point = points[i]
+            if point <= 65535 {
+                page_hex_unit(mut out,point)
+            } else {
+                let pair = point-65536
+                page_hex_unit(mut out,0xd800+(pair>>10))
+                page_hex_unit(mut out,0xdc00+(pair&1023))
+            }
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        at = end
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    move out
+}
+
+priv fn page_font_round(value: f64) -> i64 {
+    let base = value.floor()
+    if value-base >= 0.5 { base.to_i64()+1 } else { base.to_i64() }
+}
+
+priv fn page_embed_records(face: PageEmbedded, start: u32, mut records: Vec<PageRecord>) fails { DrawingError } {
+    let descendant = start
+    let descriptor = start+1
+    let file = start+2
+    let unicode = start+3
+    let glyph_map = start+4
+    let list = start+5
+
+    let order: Vec<u64> = [0]
+    let index = Vec.filled(face.font.glyphs,0u16)
+    let map = std.bytes.Bytes.with_capacity(2*face.glyphs.len())
+    let per = 1000.0/face.font.units_per_em
+    let nominal = ""
+    nominal.push_f64_trimmed(face.font.advance(0)*per,3)
+    let widths = "[0 ["
+    for glyph in face.glyphs {
+        if glyph != 0 && index[glyph] == 0 {
+            index[glyph] = order.len().to_u16()
+            order.push(glyph)
+        }
+        if !map.is_empty() { widths.push(" ") }
+        widths.push_f64_trimmed(face.font.advance(glyph)*per,3)
+        map.push_u16_be(index[glyph])
+    }
+    widths.push("]]")
+    let program = face.font.subset(order)?
+    let name = "${page_subset_tag(program)}+${face.font.name}"
+    let base = "<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$descendant 0 R] /ToUnicode $unicode 0 R >>"
+    let cid = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor $descriptor 0 R /DW $nominal /W $list 0 R /CIDToGIDMap $glyph_map 0 R >>"
+    records.push(PageRecord { object: face.object,body: move base })
+    records.push(PageRecord { object: descendant,body: move cid })
+    records.push(PageRecord { object: list,body: move widths })
+
+    let box = ""
+    for v in face.font.box {
+        if !box.is_empty() { box.push(" ") }
+        box.push("${page_font_round(v*per)}")
+    }
+    let angle = ""
+    angle.push_f64_trimmed(face.font.italic_angle,3)
+    if angle == "-0" { angle = "0" }
+    let ascent = page_font_round(face.font.ascent*per)
+    let descent = page_font_round(face.font.descent*per)
+    let cap = page_font_round(face.capital*1000.0)
+    let desc = "<< /Type /FontDescriptor /FontName /$name /Flags 4 /FontBBox [$box] /ItalicAngle $angle /Ascent $ascent /Descent $descent /CapHeight $cap /StemV 80 /FontFile2 $file 0 R >>"
+    records.push(PageRecord { object: descriptor,body: move desc })
+    records.push(PageRecord { object: file,body: " /Length1 ${program.len()}",stream: move program,encode: true })
+    records.push(PageRecord { object: unicode,body: "",stream: page_unicode(face.points),encode: true })
+    records.push(PageRecord { object: glyph_map,body: "",stream: move map,encode: true })
+}
+
+priv fn page_embed_all(mut w: PageWriter) fails { DrawingError } {
+    // Release unused files before allocating any subset programs.
+    w.embeds.sources.clear()
+    w.embeds.files = Map.new()
+    let faces = std.mem.replace(mut w.embeds.faces,[])
+    for face in faces {
+        page_embed_records(face,w.next,mut w.records)?
+        w.next += 6
+    }
+}

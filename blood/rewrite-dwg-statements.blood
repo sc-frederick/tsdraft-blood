@@ -1,0 +1,161 @@
+namespace tsdraft
+
+priv fn rw_dwg_str(n:std.json.DocNode,k:str) -> str fails { DrawingError } {
+    let v=n.get(k) ?? fail drawing_error("Missing edit field $k")
+    v.as_str() ?? fail drawing_error("Expected edit string $k")
+}
+
+priv fn rw_dwg_num(n:std.json.DocNode,k:str,fallback:f64=0.0) -> f64 fails { DrawingError } {
+    let v=n.get(k) ?? return fallback
+    let x=v.as_f64() ?? fail drawing_error("Expected edit number $k")
+    if !x.is_finite() || x.abs()>=1e100 { fail drawing_error("Invalid edit number") }
+    x
+}
+
+priv fn rw_dwg_lookup(db:DwDb,h:str) -> u64 fails { DrawingError } {
+    let key=0u64
+    for i in 0..h.len() {
+        let b=h.byte(i)
+        if !std.text.is_ascii_hexdigit(b) || key>=1u64<<50 { fail drawing_error("Invalid DWG handle $h") }
+        let digit=if b<58 { b-48 } else { (b|32)-87 }
+        key=16*key+digit.to_u64()
+    }
+    db.lookup(rw_dwg_key(key))?
+}
+
+priv fn rw_dwg_named(db:DwDb,kind:str,name:str) -> u64 fails { DrawingError } {
+    let key=name.ascii_upper_str()
+    let found=db.records.len()
+    for i in 0..db.records.len() {
+        let r=db.records[i]
+        if r.key==kind && r.s("name").ascii_upper_str()==key {
+            if found!=db.records.len() { fail drawing_error("Ambiguous DWG $kind $name") }
+            found=i
+        }
+    }
+    if found<db.records.len() { return found }
+    fail drawing_error("Missing DWG $kind $name")
+}
+
+priv fn rw_dwg_allowed(db:DwDb,ed:RwDwgEdit,i:u64) -> u64 fails { DrawingError } {
+    let parent=ed.owners[i]
+    if parent>=db.records.len() { fail drawing_error("DWG target is not a space entity") }
+    let owner=db.records[parent]
+    let name=owner.s("name").ascii_upper_str()
+    if !(name=="*MODEL_SPACE" || name.starts_with("*PAPER_SPACE")) {
+        fail drawing_error("Unsupported edit inside DWG block $name")
+    }
+    let r=db.records[i]
+    if r.n("invisible")!=0.0 || r.n("reactorCount")!=0.0 || r.n("noXDictionary")!=1.0 ||
+       r.n("hasGraphics")!=0.0 || r.n("hasDataStoreData")!=0.0 {
+        fail drawing_error("Unsupported DWG entity dependencies")
+    }
+    let layer=db.object(r.n("layer"))?
+    if layer.key!="LAYER" || (layer.bits("values")&8)!=0 { fail drawing_error("DWG layer missing or locked") }
+    parent
+}
+
+priv fn rw_dwg_erase(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,i:u64,parent:u64) fails { DrawingError } {
+    if ed.slots.contains(i) { fail drawing_error("Cannot edit and erase a DWG record") }
+    let r=db.records[i]
+    match r.key {
+        "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "POINT" | "TEXT" | "MTEXT" | "SPLINE" | "SOLID" | "LWPOLYLINE" => {}
+        "HATCH" => { if r.n("associative")!=0.0 { fail drawing_error("Associative DWG hatch") } }
+        _ => fail drawing_error("Unsupported DWG erasure ${r.key}")
+    }
+    let j=rw_dwg_touch(mut ed,db,c,parent)?
+    let rec=ed.touched[j].value
+    let k=rec.find("ownedEntities")
+    let list=rec.list("ownedEntities")
+    let index=list.len()
+    for a in 0..list.len() { if list[a].x==r.n("handle") { index=a; break } }
+    let size=list.len()
+    if index==size { fail drawing_error("Missing owned DWG entity") }
+    let _=ed.touched[j].value.children[k].children.remove(index) ?? fail drawing_error("Bad DWG ownership")
+    rw_dwg_set(mut ed.touched[j].value,"ownedCount",(size-1).to_f64())
+    ed.erased.insert(dw_handle(r.n("handle")),true)
+    ed.changed.insert(i,[])
+}
+
+priv fn rw_dwg_statement(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,s:std.json.DocNode) fails { DrawingError } {
+    let kind=rw_dwg_str(s,"kind")?
+    if kind=="layer" || kind=="change" || kind=="viewport" || kind=="xref" || kind=="vertices" {
+        rw_dwg_change(mut ed,db,c,s,kind)?
+        return
+    }
+    let list=s.get("handles") ?? fail drawing_error("Missing edit handles")
+    if !list.is_array() || list.len()==0 { fail drawing_error("Expected DWG edit targets") }
+    let it=list.elems()
+    while it.next(list) is .Some(v) {
+        let handle=v.as_str() ?? fail drawing_error("Expected DWG handle")
+        let i=rw_dwg_lookup(db,handle)?
+        let parent=rw_dwg_allowed(db,ed,i)?
+        if ed.selected.contains(i) { fail drawing_error("Overlapping DWG edits") }
+        ed.selected.insert(i,1)
+        if kind=="erase" { rw_dwg_erase(mut ed,db,c,i,parent)? }
+        else { rw_dwg_move(mut ed,db,c,s,i,parent,kind)? }
+    }
+}
+
+priv fn rw_dwg_keys(node:std.json.DocNode,keys:[str]) fails { DrawingError } {
+    let it=node.fields()
+    while it.next(node) is .Some(f) {
+        let seen=for k in keys { if f.key_eq(k) { break true } } else { false }
+        if !seen { fail drawing_error("Unsupported DWG edit field ${f.key_str()}") }
+    }
+}
+
+@derive(Copy)
+priv struct RwDwgPoint { x:f64=0.0,y:f64=0.0 }
+
+priv fn rw_dwg_xy(v:std.json.DocNode) -> RwDwgPoint fails { DrawingError } {
+    if !v.is_array() || v.len()!=2 { fail drawing_error("Expected a two-coordinate DWG point") }
+    let a=v.at(0) ?? fail drawing_error("Missing edit point")
+    let b=v.at(1) ?? fail drawing_error("Missing edit point")
+    let x=a.as_f64() ?? fail drawing_error("Invalid edit coordinate")
+    let y=b.as_f64() ?? fail drawing_error("Invalid edit coordinate")
+    if !x.is_finite() || !y.is_finite() || x.abs()>=1e100 || y.abs()>=1e100 { fail drawing_error("Invalid edit point") }
+    RwDwgPoint { x,y }
+}
+
+priv fn rw_dwg_point(node:std.json.DocNode,key:str) -> RwDwgPoint fails { DrawingError } {
+    let v=node.get(key) ?? fail drawing_error("Missing point $key")
+    rw_dwg_xy(v)?
+}
+
+// An erased entity can occur in a viewport clip, a hatch boundary, a
+// dimension or another object besides its space's ownership list. The
+// space has already been rewritten. Reject every unhandled inbound link.
+priv fn rw_dwg_check_refs(r:DwValue,fields:Vec<DwField>,gone:std.BTreeMap<u64,bool>) fails { DrawingError } {
+    for f in fields {
+        if f.kind!=0 && f.kind!=20 && f.kind!=21 { continue }
+        let i=r.find(f.key)
+        if i==r.children.len() { continue }
+        let value=r.children[i]
+        if f.list {
+            for item in value.children {
+                if f.kind==0 { rw_dwg_check_refs(item,f.nested,gone)? }
+                else if gone.contains(dw_handle(item.x)) { fail drawing_error("Erased DWG entity is referenced by ${f.key}") }
+            }
+        } else if f.kind==0 { rw_dwg_check_refs(value,f.nested,gone)? }
+        else if gone.contains(dw_handle(value.x)) { fail drawing_error("Erased DWG entity is referenced by ${f.key}") }
+    }
+}
+
+priv fn rw_dwg_check_erasure(db:DwDb,ed:RwDwgEdit) fails { DrawingError } {
+    let plans:std.BTreeMap<u64,DwPlan> = std.BTreeMap.new()
+    rw_dwg_check_refs(db.header,dw_schema("header")?.fields,ed.erased)?
+    for i in 0..db.records.len() {
+        let r=db.records[i]
+        if ed.erased.contains(dw_handle(r.n("handle"))) { continue }
+        if ed.slots.get_cloned(i) is .Some(slot) {
+            let rec=ed.touched[slot]
+            rw_dwg_check_refs(rec.value,rec.plan.fields,ed.erased)?
+            continue
+        }
+        let code=r.z.to_u64()
+        if !plans.contains(code) { plans.insert(code,dw_schema(if code>=500 { r.key.clone() } else { "$code" })?) }
+        let .Some(plan)=plans.get_view(code) else { fail drawing_error("Missing DWG erasure plan") }
+        rw_dwg_check_refs(r,plan.fields,ed.erased)?
+    }
+}

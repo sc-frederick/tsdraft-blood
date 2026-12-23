@@ -72,7 +72,12 @@ priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingErro
     while at < data.len() {
         let tag = std.bytes.load_u32_le(data, at).to_u64()
         at += 4
-        if tag < 6 {
+        if tag == 0xffffffff {
+            let n = std.bytes.load_u32_le(data,at)
+            at += 4
+            if fonts.is_empty() { fonts.push("/Font <<") }
+            fonts.push(" /F$n $n 0 R")
+        } else if tag < 6 {
             let n = p.w.faces[tag]
             if n >= first { p.face_order.push(tag) }
             if fonts.is_empty() { fonts.push("/Font <<") }
@@ -93,10 +98,11 @@ priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingErro
         fonts.push(layers)
         fonts.push(" >>")
     }
-    if !p.w.images.is_empty() {
+    if !p.w.images.is_empty() || !p.w.paint.forms.is_empty() {
         if !fonts.is_empty() { fonts.push(" ") }
         fonts.push("/XObject <<")
         for image in p.w.images { fonts.push(" /Im${image.number} ${image.object} 0 R") }
+        for i in 0..p.w.paint.forms.len() { fonts.push(" /Fm${i+1} ${p.w.paint.forms[i]} 0 R") }
         fonts.push(" >>")
     }
     if !p.w.shadings.is_empty() {
@@ -107,19 +113,49 @@ priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingErro
         }
         fonts.push(" >>")
     }
+    let states = std.mem.replace(mut p.w.paint.opacities,[])
+    if !states.is_empty() {
+        if !fonts.is_empty() { fonts.push(" ") }
+        fonts.push("/ExtGState <<")
+        for i in 0..states.len() {
+            let n = p.reserve()
+            let opacity = states[i]
+            p.object(n,"<< /Type /ExtGState /CA $opacity /ca $opacity >>")?
+            fonts.push(" /Gs${i+1} $n 0 R")
+        }
+        fonts.push(" >>")
+    }
     "<< $fonts >>"
 }
 
-priv fn Plotter.stream(mut p: Plotter, number: u32, raw: [u8], entries: str = "") fails { DrawingError } {
+priv fn Plotter.stream(mut p: Plotter, number: u32, raw: [u8], entries: str = "", form: bool = false) fails { DrawingError } {
+    let prefix = if form { "$entries " } else { "" }
+    let suffix = if form { "" } else { entries }
     if p.compress {
         p.encoded.clear()
         let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, p.level, mut p.scratch, mut p.encoded)
         let bytes = std.mem.replace(mut p.encoded, [])
-        p.record(number, "<< /Length $size /Filter /FlateDecode$entries >>", bytes)?
+        p.record(number, "<< ${prefix}/Length $size /Filter /FlateDecode$suffix >>", bytes)?
         p.encoded = move bytes
     } else {
-        p.record(number, "<< /Length ${raw.len()}$entries >>", raw)?
+        p.record(number, "<< ${prefix}/Length ${raw.len()}$suffix >>", raw)?
     }
+}
+
+priv fn Plotter.flush(mut p: Plotter) fails { DrawingError } {
+    let records = std.mem.replace(mut p.w.records, [])
+    for record in records {
+        if record.encode { p.stream(record.object, record.stream, record.body, record.form)? }
+        else { p.record(record.object, record.body, record.stream)? }
+    }
+}
+
+/// Assign explicit file bytes before the first sheet. No system font search.
+pub fn Plotter.font_files(mut p: Plotter, files: std.json.DocNode) fails { DrawingError } {
+    if !p.pages.is_empty() || p.failed { fail drawing_error("Supply fonts before plotting the first sheet") }
+    p.failed = true
+    page_font_files(mut p.w,files)?
+    p.failed = false
 }
 
 /// Add one sheet in the SVG format written by tsdraft. A refusal invalidates
@@ -140,21 +176,19 @@ pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
     p.w.resources.clear()
     p.w.shadings.clear()
     p.w.images.clear()
+    p.w.paint = PagePaint { resources, width: paper.point_width,height: paper.point_height }
     p.w.used = Set.new()
     p.w.absent = Set.new()
     p.w.missing = ""
     let raw = std.bytes.Bytes.new()
-    let capacity = std.num.max(8192u64, picture.len()*3)
+    let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
+    let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
     raw.resize(capacity, 0)
     page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
         PageError {} => { fail drawing_error("Unsupported or malformed vector content on sheet $page (${paper.layout})") }
     }
     if p.w.at > capacity { fail drawing_error("Vector stream for sheet $page is too large") }
-    let records = std.mem.replace(mut p.w.records, [])
-    for record in records {
-        if record.encode { p.stream(record.object, record.stream, record.body)? }
-        else { p.record(record.object, record.body, record.stream)? }
-    }
+    p.flush()?
     let content = p.reserve()
     let obj = p.reserve()
     p.stream(content, raw.view_range(8, p.w.at))?
@@ -219,6 +253,8 @@ priv fn Plotter.outlines(mut p: Plotter, groups: str) fails { DrawingError } {
 pub fn Plotter.finish(mut p: Plotter) -> Vec<u8> fails { DrawingError } {
     if p.failed || p.pages.len() == 0 { fail drawing_error("A PDF needs at least one complete picture") }
     p.failed = true
+    page_embed_all(mut p.w)?
+    p.flush()?
     p.fonts()?
     let groups = p.layers()?
     p.outlines(groups)?

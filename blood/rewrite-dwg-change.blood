@@ -1,0 +1,287 @@
+// Edit decoded records in place. Only named change properties can be
+// applied, so a new or unsupported property never silently disappears.
+namespace tsdraft
+
+priv fn rw_dwg_weight(v:std.json.DocNode) -> i64 fails { DrawingError } {
+    if v.as_str() is .Some(name) {
+        match name {
+            "ByLayer" => return 29
+            "ByBlock" => return 30
+            "Default" => return 31
+            _ => fail drawing_error("Invalid DWG lineweight")
+        }
+    }
+    let n=v.as_f64() ?? fail drawing_error("Invalid lineweight")
+    for i in 0..24 { if dw_weight(i.to_i64())==n { return i.to_i64() } }
+    fail drawing_error("Invalid DWG lineweight")
+}
+
+priv fn rw_dwg_bit(c:std.json.DocNode,k:str,x:i64,mask:i64,reverse:bool=false) -> i64 fails { DrawingError } {
+    let v=c.get(k) ?? return x
+    let flag=v.as_bool() ?? fail drawing_error("Invalid edit flag $k")
+    if flag!=reverse { x|mask } else { x& ~mask }
+}
+
+priv fn rw_dwg_pen(mut r:DwValue,c:std.json.DocNode,db:DwDb,layer:bool) fails { DrawingError } {
+    if c.get("color").is_some() || c.get("trueColor").is_some() {
+        let rgb=c.get("trueColor").is_some()
+        let n=rw_dwg_num(c,if rgb { "trueColor" } else { "color" })?
+        if n<0.0 || n>16777215.0 || (!rgb && n>256.0) { fail drawing_error("Invalid DWG color") }
+        let value=n.to_u64()
+        if layer {
+            let high=if rgb { 0xc2000000u64 } else { 0xc3000000u64 }
+            rw_dwg_set(mut r,"color",0.0,(high|value).to_f64())
+        } else {
+            let old=r.field("color")?
+            let faded=old.x.to_u64()&0x2000
+            let alpha=old.z
+            let raw=if rgb { 0x8000|dw_nearest(value).to_u64() } else { value }
+            let packed=if rgb { (0xc2000000|value).to_f64() } else { 0.0 }
+            rw_dwg_set(mut r,"color",(raw|faded).to_f64(),packed,alpha)
+            rw_dwg_drop(mut r,"colorBook")
+        }
+    }
+    if c.get("linetype").is_some() {
+        let name=rw_dwg_str(c,"linetype")?
+        let key=name.ascii_upper_str()
+        let flags=if key=="BYLAYER" { 0.0 } else if key=="BYBLOCK" { 1.0 } else if key=="CONTINUOUS" { 2.0 } else { 3.0 }
+        if !layer { rw_dwg_set(mut r,"linetypeFlags",flags) }
+        if layer && flags<2.0 { fail drawing_error("Invalid layer linetype") }
+        if layer || flags==3.0 {
+            let line=db.records[rw_dwg_named(db,"LTYPE",name)?]
+            rw_dwg_set(mut r,"linetype",line.n("handle"),5.0)
+        } else { rw_dwg_drop(mut r,"linetype") }
+    }
+    if layer {
+        if r.s("name").contains("|") { fail drawing_error("Unsupported DWG xref layer overrides") }
+        let bits=rw_dwg_bit(c,"frozen",r.bits("values"),1)?
+        if bits&1!=0 && r.n("handle")==db.variable("CLAYER") { fail drawing_error("Cannot freeze current DWG layer") }
+        bits=rw_dwg_bit(c,"on",bits,2,true)?
+        bits=rw_dwg_bit(c,"locked",bits,8)?
+        bits=rw_dwg_bit(c,"plot",bits,16)?
+        if c.get("lineweight") is .Some(v) { bits=(bits& ~992)|(rw_dwg_weight(v)?<<5) }
+        rw_dwg_set(mut r,"values",bits.to_f64())
+    } else {
+        if c.get("layer").is_some() {
+            let line=db.records[rw_dwg_named(db,"LAYER",rw_dwg_str(c,"layer")?)?]
+            if (line.bits("values")&8)!=0 || line.s("name").contains("|") { fail drawing_error("Unavailable DWG layer") }
+            rw_dwg_set(mut r,"layer",line.n("handle"),5.0)
+        }
+        if c.get("lineweight") is .Some(v) { rw_dwg_set(mut r,"lineweight",rw_dwg_weight(v)?.to_f64()) }
+        if c.get("linetypeScale").is_some() { rw_dwg_set(mut r,"linetypeScale",rw_dwg_num(c,"linetypeScale")?) }
+    }
+}
+
+priv fn rw_dwg_line_text(before:str,edit:std.json.DocNode,paragraph:bool) -> str fails { DrawingError } {
+    let text=""
+    if edit.as_str() is .Some(value) { text=value.clone() }
+    else {
+        let pair=edit.get("replace") ?? fail drawing_error("Expected text replacement")
+        let a=pair.at(0) ?? fail drawing_error("Missing replacement")
+        let b=pair.at(1) ?? fail drawing_error("Missing replacement")
+        let from=a.as_str() ?? fail drawing_error("Missing replacement")
+        let to=b.as_str() ?? fail drawing_error("Missing replacement")
+        if paragraph && (before.contains("\\") || before.contains("{") || before.contains("}")) { fail drawing_error("Unsupported formatted paragraph replacement") }
+        if from.is_empty() || before.contains("\\M+") { fail drawing_error("Unsupported DWG replacement") }
+        let at=before.find(from) ?? fail drawing_error("Missing DWG replacement text")
+        let next=at+1
+        while next<before.len() && (before.byte(next)&192)==128 { next+=1 }
+        if before[next..before.len()].contains(from) { fail drawing_error("Ambiguous DWG replacement") }
+        text=before.replace(from,to)
+    }
+    if text.contains("\\M+") || text.contains("\\m+") || text.contains("%<") { fail drawing_error("Unsupported DWG text escape") }
+    for i in 0..text.len() { if text.byte(i)<32 { fail drawing_error("Unsupported DWG text control") } }
+    text
+}
+
+priv fn rw_dwg_text(mut r:DwValue,c:std.json.DocNode) fails { DrawingError } {
+    let paragraph=r.key=="MTEXT"
+    if !paragraph && r.key!="TEXT" { fail drawing_error("Expected a text record") }
+    if !paragraph && (r.n("horizontalAlignment")!=0.0 || r.n("verticalAlignment")!=0.0) { fail drawing_error("Justified DWG text requires ink metrics") }
+    if c.get("text") is .Some(v) {
+        let i=r.find("text")
+        if i==r.children.len() { fail drawing_error("Missing DWG text field") }
+        let next=rw_dwg_line_text(r.children[i].text,v,paragraph)?
+        r.children[i].text=move next
+    }
+    if c.get("height").is_some() { rw_dwg_set(mut r,if paragraph { "textHeight" } else { "height" },rw_dwg_num(c,"height")?) }
+    if c.get("width").is_some() {
+        if !paragraph { fail drawing_error("Only paragraphs have a width") }
+        let w=rw_dwg_num(c,"width")?
+        for key in ["rectWidth","rectWidthAgain","columnWidth"] { if r.has(key) { rw_dwg_set(mut r,key,w) } }
+    }
+}
+
+priv fn rw_dwg_vertices(mut r:DwValue,s:std.json.DocNode) fails { DrawingError } {
+    if r.key!="LWPOLYLINE" || (r.bits("flag")&1)!=0 { fail drawing_error("Expected a plan-view lightweight polyline") }
+    let points=s.get("points") ?? fail drawing_error("Missing DWG vertices")
+    let n=points.len()
+    let old=r.n("pointCount").to_u64()
+    let flag=r.bits("flag")
+    let closed=(flag&512)!=0
+    if n<2 || n>65536 || (old!=n && (flag&1056)!=0) { fail drawing_error("Unsupported DWG vertex count") }
+    let sides=if closed { n } else { n-1 }
+    if s.get("bulges") is .Some(values) && values.len()!=sides { fail drawing_error("Wrong DWG bulge count") }
+    if !s.get("bulges").is_some() && n!=old && (flag&16)!=0 { fail drawing_error("Recounted curved polyline requires bulges") }
+    let list=DwValue { key:"points" }
+    let arcs=DwValue { key:"bulges" }
+    let first=RwDwgPoint {}
+    let last=RwDwgPoint {}
+    let it=points.elems()
+    let i=0u64
+    while it.next(points) is .Some(node) {
+        let p=rw_dwg_xy(node)?
+        if i==0 { first=p }
+        else if p.x==last.x && p.y==last.y { fail drawing_error("Duplicate adjacent DWG vertices") }
+        last=p
+        let v=DwValue {}
+        rw_dwg_set(mut v,if i==0 { "x" } else { "dx" },p.x)
+        rw_dwg_set(mut v,if i==0 { "y" } else { "dy" },p.y)
+        list.children.push(move v)
+        let b:f64=0.0
+        if i<sides {
+            if s.get("bulges") is .Some(values) {
+                let value=values.at(i) ?? fail drawing_error("Invalid DWG bulge")
+                b=value.as_f64() ?? fail drawing_error("Invalid DWG bulge")
+            } else if i<r.list("bulges").len() { b=r.list("bulges")[i].x }
+        }
+        if b!=0.0 { flag|=16 }
+        arcs.children.push(DwValue { x:b })
+        i+=1
+    }
+    if closed && first.x==last.x && first.y==last.y { fail drawing_error("Closing DWG vertex repeats the first") }
+    rw_dwg_set(mut r,"pointCount",n.to_f64())
+    rw_dwg_drop(mut r,"points")
+    r.children.push(move list)
+    if (flag&16)!=0 {
+        rw_dwg_set(mut r,"flag",flag.to_f64())
+        rw_dwg_set(mut r,"bulgeCount",n.to_f64())
+        rw_dwg_drop(mut r,"bulges")
+        r.children.push(move arcs)
+    }
+}
+
+priv fn rw_dwg_change(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,s:std.json.DocNode,kind:str) fails { DrawingError } {
+    if kind=="xref" || kind=="viewport" {
+        let changes=s.get("changes") ?? fail drawing_error("Missing DWG changes")
+        if kind=="xref" {
+            let index=rw_dwg_named(db,"BLOCK_RECORD",rw_dwg_str(s,"name")?)?
+            let pos=rw_dwg_touch(mut ed,db,c,index)?
+            rw_dwg_xref(mut ed.touched[pos].value,changes)?
+        } else {
+            let index=rw_dwg_lookup(db,rw_dwg_str(s,"handle")?)?
+            let parent=ed.owners[index]
+            if parent>=db.records.len() || !db.records[parent].s("name").ascii_upper_str().starts_with("*PAPER_SPACE") { fail drawing_error("Expected paper space viewport") }
+            for h in db.records[parent].list("ownedEntities") {
+                if db.object(h.x)?.key=="VIEWPORT" {
+                    if h.x==db.records[index].n("handle") { fail drawing_error("Cannot edit the paper space view") }
+                    break
+                }
+            }
+            let pos=rw_dwg_touch(mut ed,db,c,index)?
+            rw_dwg_viewport(mut ed.touched[pos].value,changes,db)?
+        }
+        return
+    }
+    let layer=kind=="layer"
+    let i=if layer { rw_dwg_named(db,"LAYER",rw_dwg_str(s,"name")?)? } else { rw_dwg_lookup(db,rw_dwg_str(s,"handle")?)? }
+    if !layer { let _=rw_dwg_allowed(db,ed,i)? }
+    let j=rw_dwg_touch(mut ed,db,c,i)?
+    if kind=="vertices" {
+        if ed.selected.contains(i) { fail drawing_error("Overlapping DWG edits") }
+        ed.selected.insert(i,1)
+        rw_dwg_vertices(mut ed.touched[j].value,s)?
+        return
+    }
+    let changes=s.get("changes") ?? fail drawing_error("Missing DWG changes")
+    if layer { rw_dwg_keys(changes,["frozen","on","locked","plot","color","trueColor","linetype","lineweight"])? }
+    else { rw_dwg_keys(changes,["text","width","height","layer","color","trueColor","linetype","lineweight","linetypeScale"])? }
+    rw_dwg_pen(mut ed.touched[j].value,changes,db,layer)?
+    if changes.get("text").is_some() || changes.get("height").is_some() || changes.get("width").is_some() {
+        rw_dwg_text(mut ed.touched[j].value,changes)?
+    }
+}
+
+priv fn rw_dwg_xref(mut r:DwValue,c:std.json.DocNode) fails { DrawingError } {
+    rw_dwg_keys(c,["path"])?
+    if r.n("isXref")!=1.0 || r.s("name").contains("|") || !r.has("xrefPath") { fail drawing_error("Not a direct DWG xref") }
+    let path=rw_dwg_str(c,"path")?
+    if !path.ascii_upper_str().ends_with(".DWG") || path.contains("\\M+") || path.contains("\\m+") { fail drawing_error("Unsupported DWG xref path") }
+    let j=r.find("xrefPath")
+    r.children[j].text=move path
+}
+
+priv fn rw_dwg_frozen(mut r:DwValue,c:std.json.DocNode,db:DwDb) fails { DrawingError } {
+    let names:std.BTreeMap<u64,bool> = std.BTreeMap.new()
+    let frozen=DwValue { key:"frozenLayers" }
+    if c.get("thaw") is .Some(list) {
+        let it=list.elems()
+        while it.next(list) is .Some(v) {
+            let name=v.as_str() ?? fail drawing_error("Expected DWG layer")
+            let i=rw_dwg_named(db,"LAYER",name)?
+            names.insert(dw_handle(db.records[i].n("handle")),false)
+        }
+    }
+    for layer in r.list("frozenLayers") {
+        let h=dw_handle(layer.x)
+        if !names.contains(h) { frozen.children.push(DwValue { x:layer.x,y:layer.y }); names.insert(h,true) }
+    }
+    if c.get("freeze") is .Some(list) {
+        let it=list.elems()
+        while it.next(list) is .Some(v) {
+            let name=v.as_str() ?? fail drawing_error("Expected DWG layer")
+            let i=rw_dwg_named(db,"LAYER",name)?
+            let h=dw_handle(db.records[i].n("handle"))
+            if !(names.get_cloned(h) ?? false) { frozen.children.push(DwValue { x:rw_dwg_key(h),y:4.0 }); names.insert(h,true) }
+        }
+    }
+    rw_dwg_set(mut r,"frozenLayerCount",frozen.children.len().to_f64())
+    rw_dwg_drop(mut r,"frozenLayers")
+    r.children.push(move frozen)
+}
+
+priv fn rw_dwg_viewport(mut r:DwValue,c:std.json.DocNode,db:DwDb) fails { DrawingError } {
+    rw_dwg_keys(c,["center","twist","ratio","corner","width","height","on","freeze","thaw"])?
+    if r.key!="VIEWPORT" { fail drawing_error("Expected DWG viewport") }
+    if c.get("center").is_some() || c.get("twist").is_some() {
+        let target=r.field("viewTarget")?
+        let view=r.field("viewCenter")?
+        let was=dw_degrees(r.n("viewTwist"))
+        let angle=rw_dwg_num(c,"twist",was)?*std.f64.PI/180.0
+        if was.abs()>360000.0 || angle.abs()>65536.0 { fail drawing_error("DWG twist exceeds limit") }
+        let old= -was*std.f64.PI/180.0
+        let center=if c.get("center").is_some() { rw_dwg_point(c,"center")? } else {
+            RwDwgPoint { x:target.x+view.x*js_cos(old)-view.y*js_sin(old),y:target.y+view.x*js_sin(old)+view.y*js_cos(old) }
+        }
+        let dx=center.x-target.x
+        let dy=center.y-target.y
+        rw_dwg_set(mut r,"viewCenter",dx*js_cos(angle)-dy*js_sin(angle),dx*js_sin(angle)+dy*js_cos(angle))
+        if c.get("twist").is_some() { rw_dwg_set(mut r,"viewTwist",angle) }
+    }
+    let was=r.n("height")
+    let height=rw_dwg_num(c,"height",was)?
+    let width=rw_dwg_num(c,"width",r.n("width"))?
+    if was<=0.0 || r.n("viewHeight")<=0.0 || width<=0.0 || height<=0.0 { fail drawing_error("Invalid DWG viewport") }
+    if c.get("ratio").is_some() {
+        let ratio=rw_dwg_num(c,"ratio")?
+        if ratio<=0.0 { fail drawing_error("Invalid DWG viewport ratio") }
+        rw_dwg_set(mut r,"viewHeight",height/ratio)
+    } else if c.get("height").is_some() {
+        let view=r.n("viewHeight")*height/was
+        rw_dwg_set(mut r,"viewHeight",view)
+    }
+    if c.get("corner").is_some() || c.get("height").is_some() || c.get("width").is_some() {
+        if (r.bits("status")&65536)!=0 && r.n("clipBoundary")!=0.0 { fail drawing_error("Cannot resize clipped viewport") }
+        let p=r.field("center")?
+        let z=p.z
+        let origin=if c.get("corner").is_some() { rw_dwg_point(c,"corner")? } else {
+            RwDwgPoint { x:p.x-r.n("width")/2.0,y:p.y-was/2.0 }
+        }
+        rw_dwg_set(mut r,"center",origin.x+width/2.0,origin.y+height/2.0,z)
+        rw_dwg_set(mut r,"width",width)
+        rw_dwg_set(mut r,"height",height)
+    }
+    let status=rw_dwg_bit(c,"on",r.bits("status"),131072,true)?
+    rw_dwg_set(mut r,"status",status.to_f64())
+    if c.get("freeze").is_some() || c.get("thaw").is_some() { rw_dwg_frozen(mut r,c,db)? }
+}

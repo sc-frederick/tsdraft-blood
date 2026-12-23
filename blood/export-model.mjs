@@ -33,6 +33,7 @@ function assetsOf(source) {
 
   const files = {};
 
+  if (Object.hasOwn(source, "fonts")) files.fonts = entries(source.fonts, decode);
   if (Object.hasOwn(source, "images")) files.images = entries(source.images, decode);
 
   if (Object.hasOwn(source, "underlays"))

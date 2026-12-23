@@ -15,6 +15,7 @@ import { checkReadContainer } from "./check-read-container.mjs";
 import { checkObjectRead } from "./check-object-read.mjs";
 import { checkObjects } from "./check-objects.mjs";
 import { checkFields } from "./check-fields.mjs";
+import { checkRewrite } from "./check-rewrite.mjs";
 import { checkEditDWG } from "./check-edit-dwg.mjs";
 import { checkEditDXF } from "./check-edit-dxf.mjs";
 import { checkQuick } from "./check-quick.mjs";
@@ -42,6 +43,7 @@ assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 
 async function checkedEngine(call) {
   await checkReadModel(call);
+  await checkRewrite(call);
   checkReadContainer(call);
   checkOutput(call);
 

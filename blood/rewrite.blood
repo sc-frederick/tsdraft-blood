@@ -1,0 +1,72 @@
+// Edit the supplied source only. The file and sheet paths carried in an
+// edit describe the plan and never give this module permission to open files.
+namespace tsdraft
+
+priv fn edit_document(text: str) -> std.json.Doc from { text } fails { DrawingError } {
+    if text.len() > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) ?? {
+        fail drawing_error("Expected an edit in JSON")
+    }
+}
+
+priv fn edit_validate(edit: std.json.Doc) fails { DrawingError } {
+    let problems = check_edit(edit)
+    if !problems.is_empty() { fail drawing_error("The edit is malformed: ${std.text.join(problems,"; ")}") }
+}
+
+priv fn edit_checked_file(file: [u8], edit: std.json.Doc, dwg: bool) -> std.bytes.Bytes fails { DrawingError } {
+    if file.len() > 67108864 { fail drawing_error("The source exceeds 64 MiB") }
+    let expected = cad_str(edit.root(),"sha256")
+    let hash = std.enc.hex_str_in(std.crypto.sha256(file),.Lower)
+    if expected != hash {
+        fail drawing_error("The file's SHA-256 is $hash, not the $expected the edit was planned on: it changed after the edit was planned")
+    }
+    // Cropped reads and revision scopes can change the meaning of handles.
+    // Do not infer either of them from a complete, unfiltered read.
+    if !adds_nothing(edit) || cad_count(edit.root(),"statements") != 0 {
+        if edit.root().get("only").is_some() || edit.root().get("revision").is_some() {
+            fail drawing_error("The standalone editor needs a full read without a revision scope")
+        }
+    }
+    if dwg { rewrite_dwg(file,edit)? } else { rewrite_dxf(file,edit)? }
+}
+
+// One little-endian size, UTF-8 edit JSON and the original file. Keep the
+// length independent of both parsers. A four-byte response requests a retry.
+priv fn edit_export(data: [u8], dwg: bool, mut out: [u8]) -> u32 fails { DrawingError } {
+    if data.len() < 6 || out.len() < 4 { return 0 }
+    let n = std.bytes.load_u32_le(data,0).to_u64()
+    if n == 0 || n > 16777216 || n+4 >= data.len() { return 0 }
+    let text = std.text.from_utf8_slice(data[4..4+n]) ?? return 0
+    let edit = edit_document(text)?
+    edit_validate(edit)?
+    let result = edit_checked_file(data[4+n..],edit,dwg)?
+    export_bytes(result,mut out)
+}
+
+@export("tsdraft_check_edit")
+pub fn edit_problems(data: [u8], mut out: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let edit = edit_document(text) ?? return 0
+    export_bytes(std.json.encode(check_edit(edit)),mut out)
+}
+
+@export("tsdraft_rewrite_dwg")
+pub fn edit_dwg_file(data: [u8], mut out: [u8]) -> u32 {
+    edit_export(data,true,mut out) ?? 0
+}
+
+@export("tsdraft_rewrite_dxf")
+pub fn edit_dxf_file(data: [u8], mut out: [u8]) -> u32 {
+    edit_export(data,false,mut out) ?? 0
+}
+
+test "edit requests keep the source and the edit separate" {
+    let out = [0xc5u8; 64]
+    let src = b"\x02\x00\x00\x00{}abc"
+    assert (edit_export(b"\xff\xff\xff\xff{}abc",false,mut out) ?? 0) == 0
+    for i in 0..src.len()+1 {
+        assert (edit_export(src[0..i],true,mut out) ?? 0) == 0
+        assert out[0] == 0xc5 && out[63] == 0xc5
+    }
+}

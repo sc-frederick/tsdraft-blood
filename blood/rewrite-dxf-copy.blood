@@ -1,0 +1,78 @@
+namespace tsdraft
+
+// Copy handles for the picked entities and their attributes come first.
+// Reserve each SEQEND's position now and assign its handle after additions.
+priv struct RwDxfEnd {
+    priv patch: u64,
+    priv index: u64,
+    priv owner: str,
+}
+
+priv fn rw_dxf_clone(file: [u8], r: RwDxfRecord, h: str, owner: str, mut plan: RwDxfPlan) -> str fails { DrawingError } {
+    if r.handle.is_empty() || r.owner.is_empty() { fail drawing_error("Unowned DXF copy source") }
+    let mark = false
+    for g in r.groups {
+        if g.code == 1001 { mark = g.text.trim() == "TSDRAFT" }
+        if mark { rw_dxf_put(mut plan, g.start, g.end, "")? }
+        else if g.code == 5 { rw_dxf_put(mut plan, g.value, g.stop, h)? }
+        else if g.code == 330 && !owner.is_empty() { rw_dxf_put(mut plan, g.value, g.stop, owner)? }
+        else if g.code == 102 || (rw_dxf_ref(g.code) && g.code != 330 && g.code != 390) {
+            fail drawing_error("Cannot copy this DXF dependency")
+        }
+    }
+    let bytes = rw_dxf_apply(file, r.start, r.end, mut plan)?
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail drawing_error("Copy requires UTF-8 DXF records")
+}
+
+priv fn rw_dxf_copy(file: [u8], d: RwDxfDoc, i: u64, s: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let r = d.records[i]
+    let at = rw_dxf_space_end(d, r.owner)?
+    let h = rw_dxf_take(mut w, d)?
+    let plan = RwDxfPlan {}
+    rw_dxf_move(r, s, mut plan)?
+    let text = rw_dxf_clone(file, r, h, "", mut plan)?
+    rw_dxf_put(mut w.plan, at, at, text)?
+    if r.kind != "INSERT" { return }
+    let block = rw_dxf_get(r, 2).ascii_upper_str()
+    let index = d.tables.get_cloned("BLOCK_RECORD:$block") ?? fail drawing_error("Missing DXF block $block")
+    let record = d.records[index]
+    w.steps += record.end-record.start
+    if block.starts_with("*") || block.contains("|") || w.steps > RW_DXF_OUTPUT {
+        fail drawing_error("Unsupported DXF block copy")
+    }
+    let open = false
+    for g in record.groups {
+        if g.code != 102 { continue }
+        if open && g.text.trim() == "}" { rw_dxf_put(mut w.plan, g.start, g.start, rw_dxf_pair(331, h, d.eol))? }
+        open = g.text.trim() == "{BLKREFS"
+    }
+    if rw_dxf_get(r, 66) != "1" { return }
+    for j in i+1..d.records.len() {
+        let child = d.records[j]
+        if child.owner != r.handle || !w.reached.insert(j) { fail drawing_error("Invalid DXF copy sequence") }
+        if child.kind == "SEQEND" {
+            w.pending.push(RwDxfEnd { patch: w.plan.patches.len(), index: j, owner: h.clone() })
+            rw_dxf_put(mut w.plan, at, at, "")?
+            return
+        }
+        if child.kind != "ATTRIB" { break }
+        let next = rw_dxf_take(mut w, d)?
+        let p = RwDxfPlan {}
+        rw_dxf_move(child, s, mut p)?
+        let body = rw_dxf_clone(file, child, next, h, mut p)?
+        rw_dxf_put(mut w.plan, at, at, body)?
+    }
+    fail drawing_error("Missing DXF sequence end")
+}
+
+priv fn rw_dxf_end_copies(file: [u8], d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } {
+    for i in 0..w.pending.len() {
+        let end = w.pending[i]
+        let h = rw_dxf_take(mut w, d)?
+        let p = RwDxfPlan {}
+        let text = rw_dxf_clone(file, d.records[end.index], h, end.owner, mut p)?
+        w.plan.size += text.len()
+        if w.plan.size > RW_DXF_OUTPUT { fail drawing_error("DXF copies exceed output limit") }
+        w.plan.patches[end.patch].text = move text
+    }
+}

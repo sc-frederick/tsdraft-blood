@@ -1,0 +1,61 @@
+namespace tsdraft
+
+priv fn rw_dxf_mark(name: str, id: str, mut a: RwDxfNew, handle: str, digest: str, eol: str) -> str {
+    a.entries.push(rw_dxf_pair(1, id, eol))
+    a.entries.push(rw_dxf_pair(2, handle, eol))
+    let text = rw_dxf_pair(1001, "TSDRAFT", eol)
+    text.push(rw_dxf_pair(1000, "1", eol))
+    text.push(rw_dxf_pair(1000, name, eol))
+    text.push(rw_dxf_pair(1000, id, eol))
+    text.push(rw_dxf_pair(1000, handle, eol))
+    text.push(rw_dxf_pair(1000, digest, eol))
+    text
+}
+
+// New table entries are allocated after the entity handles. They keep
+// their own marks and become file definitions on subsequent edits.
+priv fn rw_dxf_add_layers(d: RwDxfDoc, source: RwDxfDoc, read: std.json.DocNode, name: str,
+    mut a: RwDxfNew, mut w: RwDxfWork) fails { DrawingError } {
+    let table = d.tables.get_cloned("TABLE:LAYER") ?? fail drawing_error("Missing DXF layer table")
+    let styles = rw_dxf_dictionary(d, d.root, "ACAD_PLOTSTYLENAME")?
+    let normal = rw_dxf_dictionary(d, styles, "Normal")?
+    if normal == RW_DXF_NONE { fail drawing_error("Missing Normal DXF plot style") }
+    let plot = d.records[normal].handle
+    let layers = cad_field(read, "layers")
+    let items = layers.elems()
+    let count: u64 = 0
+    while items.next(layers) is .Some(layer) {
+        let label = cad_str(layer, "name")
+        let key = label.ascii_upper_str()
+        if d.tables.contains("LAYER:$key") { continue }
+        if !a.layers.contains(key) || label.len() > 240 || cad_bad_field(label) { fail drawing_error("Unexpected new DXF layer") }
+        let i = source.handles.get_cloned(dx_key(cad_str(layer, "handle"))) ?? fail drawing_error("Missing DXF layer record")
+        let h = rw_dxf_take(mut w, d)?
+        let body = ""
+        let r = source.records[i]
+        let _ = rw_dxf_table(d, "LTYPE", rw_dxf_get(r, 6))?
+        for g in r.groups {
+            if g.code == 5 { body.push(rw_dxf_pair(5, h, d.eol)) }
+            else if g.code == 330 { body.push(rw_dxf_pair(330, d.records[table].handle, d.eol)) }
+            else if g.code == 390 && !plot.is_empty() && d.handles.contains(dx_key(plot)) {
+                body.push(rw_dxf_pair(390, plot, d.eol))
+            } else if rw_dxf_ref(g.code) { fail drawing_error("Missing DXF layer dependency") }
+            else { body.push(rw_dxf_pair(g.code, g.text, d.eol)) }
+        }
+        let o = DxJson {}
+        let fields = layer.fields()
+        while fields.next(layer) is .Some(f) {
+            if f.key_str() == "handle" { continue }
+            o.put(f.key_str(), std.text.from_utf8_slice(f.value.raw_bytes()) ?? fail drawing_error("Invalid DXF layer"))
+        }
+        let digest = std.enc.hex_str_in(std.crypto.sha256(o.json()), .Lower)
+        body.push(rw_dxf_mark(name, "@layers/$label", mut a, h, digest[0..32], d.eol))
+        rw_dxf_put(mut w.plan, d.layer_end, d.layer_end, body)?
+        count += 1
+    }
+    if count != a.layers.len() { fail drawing_error("Unused layer definitions in DXF edit") }
+    let k = rw_dxf_find(d.records[table], 70)
+    if k == RW_DXF_NONE { fail drawing_error("Missing DXF layer count") }
+    let group = d.records[table].groups[k]
+    rw_dxf_set(mut w.plan, group, rw_dxf_number(group)?+count.to_f64())?
+}
