@@ -10,7 +10,7 @@ import {
   withLayoutBackend,
 } from "../src/paragraphs.ts";
 import { textInk } from "../src/text-font.ts";
-import { COLUMNS, facesOf } from "./paragraph-fonts.mjs";
+import { COLUMNS, facesOf } from "./paragraph-faces.mjs";
 import { problems } from "./paragraph.mjs";
 
 // The input's first numbers, as paragraph-layout.blood names their places.
