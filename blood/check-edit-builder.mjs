@@ -44,9 +44,53 @@ function sheet() {
   return readDXFNow(ts.toDXF(d.build()), { geometry: true });
 }
 
+function schedules() {
+  const d = ts.createDrawing({ units: "in" });
+
+  function table() {
+    d.polyline(
+      [
+        [0, 0],
+        [12, 0],
+        [12, 8],
+        [0, 8],
+      ],
+      true,
+    );
+    d.line([0, 4], [12, 4]);
+    d.line([6, 0], [6, 8]);
+    d.text([1, 6], "%%uTitle%%u", { height: 0.4 });
+    d.paragraph("{\\C2;List}", { at: [7, 7], height: 0.4, width: 3 });
+    d.text([1, 2], "One", { height: 0.4 });
+    d.text([7, 2], "Two", { height: 0.4 });
+    d.circle([4, 6], 0.3, { color: [31, 72, 94], lineweight: 0.25 });
+    d.arc([9, 6], 0.4, 30, 150);
+    d.ellipse([3, 5], [0.5, 0], 0.4);
+    d.polyline(
+      [
+        [10, 5],
+        [11, 5],
+        [11, 6],
+      ],
+      true,
+    );
+  }
+
+  table();
+  d.layout("Detail", { paper: "ARCH D" }, table);
+  const drawing = d.build();
+
+  return [
+    readDXFNow(ts.toDXF(drawing), { geometry: true }),
+    readDWGBytes(ts.toDWG(drawing), { geometry: true }).read,
+  ];
+}
+
 export function checkEditBuilder(call) {
   const ops = [];
   const revisions = [];
+  const planned = [];
+  let conflicts = 0;
 
   const api = editBuilderAPI((symbol, input, capacity, optional) => {
     if (symbol === "tsdraft_revision_kit") {
@@ -60,7 +104,14 @@ export function checkEditBuilder(call) {
     assert.equal(symbol, "tsdraft_edit_builder");
     const reply = call(symbol, input, capacity, optional);
 
-    if (reply?.length > 4) ops.push(JSON.parse(decoder.decode(input)).op);
+    if (reply?.length > 4) {
+      const op = JSON.parse(decoder.decode(input)).op;
+      ops.push(op);
+
+      if (op === "row") planned.push(JSON.parse(decoder.decode(reply)));
+
+      if (op === "additions" && JSON.parse(decoder.decode(reply)).conflict) conflicts++;
+    }
 
     return reply;
   });
@@ -206,7 +257,7 @@ export function checkEditBuilder(call) {
 
   assert.equal(drawing.additions.layouts["A-01"].length, 2);
   assert.equal(drawing.additions.definitions.layers.length, 1);
-  assert.deepEqual(ops.slice(-3), ["model", "additions", "finish"]);
+  assert.deepEqual(ops.slice(-4), ["model", "layout", "additions", "finish"]);
 
   const row = compare((b) =>
     b.row(
@@ -221,6 +272,170 @@ export function checkEditBuilder(call) {
   );
 
   assert.ok(row.statements.length);
+  assert.deepEqual(ops.slice(-4), ["row", "model", "additions", "finish"]);
+
+  for (const i of row.statements.keys())
+    assert.deepEqual(api.statementCall(row, i), api.statementCall(row, 0));
+
+  // Check both file readers, both spaces and all kinds of copies. A
+  // partial native implementation cannot pass just by falling back.
+  const window = [
+    [13, 9],
+    [-1, -1],
+  ];
+
+  for (const file of schedules()) {
+    for (const where of [{ window }, { window, layout: "DETAIL" }]) {
+      const start = planned.length;
+
+      const mixedRows = compare((b) => {
+        b.erase("A");
+        b.row(
+          where,
+          [
+            { before: 0, cells: [undefined, "First"] },
+            { after: 1, cells: ["Last", undefined] },
+          ],
+          { revise: [{ row: 1, cells: ["Revised", ""] }] },
+        );
+        b.erase("B");
+      }, file);
+
+      assert.equal(planned.length, start + 1);
+      const { copies, statements: made } = planned[start];
+      assert.deepEqual(
+        new Set(copies.map((c) => c.method)),
+        new Set(["text", "paragraph", "line", "polyline", "circle", "arc", "ellipse"]),
+      );
+      assert.ok(made.length);
+      assert.equal(mixedRows.statements.length, made.length + 2);
+
+      for (let i = 1; i <= made.length; i++)
+        assert.deepEqual(api.statementCall(mixedRows, i), api.statementCall(mixedRows, 1));
+      assert.notDeepEqual(api.statementCall(mixedRows, 0), api.statementCall(mixedRows, 1));
+      assert.notDeepEqual(
+        api.statementCall(mixedRows, made.length + 1),
+        api.statementCall(mixedRows, 1),
+      );
+
+      const revised = compare(
+        (b) => b.row(where, [], { revise: [{ row: 0, cells: ["New", "π\nA"] }] }),
+        file,
+      );
+
+      assert.equal(planned.length, start + 2);
+      assert.equal(revised.additions, undefined);
+      assert.deepEqual(
+        revised.statements.map((s) => s.kind),
+        ["change", "change"],
+      );
+    }
+  }
+
+  const invalid = compare((b) => {
+    b.erase("1");
+    b.row({ window }, [], { bogus: 1 });
+  });
+
+  assert.equal(invalid.statement, 1);
+  assert.match(planned.at(-1).problem, /row options/);
+
+  const old = planned.length;
+
+  const recovered = compare((b) => {
+    b.erase("1");
+
+    for (const cells of [[null], []]) {
+      const failed = result(() =>
+        b.row(
+          {
+            window: [
+              [-1, -1],
+              [11, 21],
+            ],
+          },
+          { after: 0, cells },
+        ),
+      );
+
+      assert.equal(failed.statement, 1);
+      assert.match(failed.error, /^row: schedule:/);
+    }
+
+    b.erase("2");
+  });
+
+  assert.equal(recovered.statements.length, 2);
+  assert.equal(planned.length, old);
+
+  const where = {
+    window: [
+      [-1, -1],
+      [11, 21],
+    ],
+  };
+
+  let reads = 0;
+  compare((b) =>
+    b.row(where, {
+      after: 0,
+      get cells() {
+        reads++;
+
+        return ["Getter"];
+      },
+    }),
+  );
+  assert.equal(reads, 2);
+  assert.equal(planned.length, old);
+
+  // A failed drawing method occurs after row statements are recorded.
+  // Catching it must leave those statements at the row's original site.
+  const partial = compare((b) => {
+    b.model((d) => {
+      d.text = () => {
+        throw new Error("stopped");
+      };
+    });
+    const failure = result(() => b.row(where, { after: 0, cells: ["B"] }));
+    assert.match(failure.error, /is not copied: stopped/);
+    assert.equal(failure.statement, row.statements.length);
+    b.erase("1");
+  });
+
+  assert.equal(planned.length, old + 1);
+  assert.equal(partial.statements.length, row.statements.length + 1);
+
+  const layoutSource = {
+    ...read,
+    layouts: [
+      { ...read.layouts[0], name: "A-É", paperUnits: 1 },
+      { ...read.layouts[0], name: "a-é", paperUnits: 0 },
+    ],
+  };
+
+  const layout = compare(
+    (b) =>
+      b.layout("a-é", (d) => {
+        assert.equal(d.build().units, "mm");
+        d.line([0, 0], [1, 1]);
+      }),
+    layoutSource,
+  );
+
+  assert.ok(layout.additions.layouts["A-É"]);
+  assert.deepEqual(ops.slice(-3), ["layout", "additions", "finish"]);
+
+  let lookups = 0;
+  compare((b) => b.layout("A-01", (d) => d.line([0, 0], [2, 1])), {
+    ...read,
+    get layouts() {
+      lookups++;
+
+      return read.layouts;
+    },
+  });
+  assert.equal(lookups, 4);
 
   const rev = compare((b, r) => {
     const revision = b.revision({
@@ -332,6 +547,7 @@ export function checkEditBuilder(call) {
   });
 
   assert.match(conflict.error, /spaces define/);
+  assert.equal(conflicts, 1);
 
   // A deterministic mix of valid and invalid calls, including recovery
   // after a caught failure. Check the statement offset on every rejection.

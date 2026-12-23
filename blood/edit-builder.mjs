@@ -3,8 +3,7 @@
 // Never replay the callback, even if one argument needs host semantics.
 import { holdCall } from "../src/callsite.ts";
 import { createDrawingInFile } from "../src/drawing.ts";
-import { isFunction, isNumber, isString } from "../src/guards.ts";
-import { canonical } from "../src/json.ts";
+import { isFunction, isNumber, isPlainRecord, isString } from "../src/guards.ts";
 import { layerKey } from "../src/layers.ts";
 import { plotRatioProblem } from "../src/paper.ts";
 import {
@@ -34,9 +33,9 @@ import {
 import { editedRead as referenceEditedRead } from "../src/edit/edited.ts";
 import { fileTables } from "../src/edit/file-tables.ts";
 import { revisionKitAPI } from "./revision-kit.mjs";
-import { drawCopy, rowPlan } from "../src/edit/schedule.ts";
+import { drawCopy, rowPlan, SCHEDULE_LIMITS } from "../src/edit/schedule.ts";
 import { recordEditSpace } from "../src/edit/spaces.ts";
-import { isProxy, plainBytes } from "./dwg-snapshot.mjs";
+import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -56,6 +55,90 @@ const tables = [
 const advice =
   "Make the sheet a new drawing that attaches this file as an xref: d.xref and d.insert at [0, 0], then d.layout with its viewports";
 
+// Inspect only data properties. A getter must run exactly when the host
+// planner asks for it, even when a previous row or layout already matched.
+function mapped(list, maximum, project) {
+  if (
+    isProxy?.(list) ||
+    !Array.isArray(list) ||
+    list.length > maximum ||
+    Object.getPrototypeOf(list) !== Array.prototype
+  )
+    return;
+  const out = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const entry = Object.getOwnPropertyDescriptor(list, i);
+
+    if (!entry || !("value" in entry) || isProxy?.(entry.value)) return;
+    const value = project(entry.value);
+
+    if (value === undefined) return;
+    out.push(value);
+  }
+
+  return out;
+}
+
+function sheetNames(layouts) {
+  if (isProxy?.(layouts) || !Array.isArray(layouts) || Object.hasOwn(layouts, "find")) return;
+
+  return mapped(layouts, 200000, (sheet) => {
+    if (!isPlainRecord(sheet) || !isString(sheet.name)) return;
+    const { name, paperUnits } = sheet;
+
+    return paperUnits === undefined ? { name } : { name, paperUnits };
+  });
+}
+
+// Only an undefined live cell means "keep". A literal null must still
+// reach the public row error. Do not elide unknown or undefined options.
+function rowInput(read, where, given, options = {}) {
+  if (isProxy?.(given) || isProxy?.(options) || !isPlainRecord(options)) return;
+  let remaining = SCHEDULE_LIMITS.cells;
+
+  function row(item) {
+    if (!isPlainRecord(item)) return;
+
+    const cells = mapped(item.cells, remaining, (value) =>
+      value === undefined ? null : isString(value) ? value : undefined,
+    );
+
+    if (!cells) return;
+    remaining -= cells.length;
+
+    return { ...item, cells };
+  }
+
+  const rows = mapped(Array.isArray(given) ? given : [given], SCHEDULE_LIMITS.edges, row);
+
+  if (!rows) return;
+
+  if (options.revise !== undefined) {
+    const revise = mapped(options.revise, SCHEDULE_LIMITS.cells, row);
+
+    if (!revise) return;
+    options = { ...options, revise };
+  }
+
+  const request = { op: "row", where, rows, options };
+
+  if (!plainBytes(request)) return;
+  // DrawingRead has optional undefined fields and non-JSON font metrics.
+  const input = readBytes({ ...request, read }, true);
+
+  if (!input || input.length > limit || !read) return;
+
+  if (!readBytes({ textStyles: read.textStyles, dimensionStyles: read.dimensionStyles }, true))
+    return;
+
+  return input;
+}
+
+function paintRow(d, copy) {
+  d.layer(copy.layer, () => d[copy.method](...copy.args));
+}
+
 function invoke(call, request, fail) {
   // Refuse a large list before enumerating even its first handle.
   const list = request.handles;
@@ -65,9 +148,15 @@ function invoke(call, request, fail) {
     (isProxy?.(list) || !Array.isArray(list) || list.length > EDIT_LIMITS.handles)
   )
     return;
-  const input = plainBytes(request, limit);
 
-  if (!input) return;
+  let input;
+
+  if (request.op === "row")
+    input = rowInput(request.read, request.where, request.rows, request.options);
+  else if (request.op === "additions") input = readBytes(request, true);
+  else input = plainBytes(request, limit);
+
+  if (!input || input.length > limit) return;
 
   const bytes = requestBytes(
     call,
@@ -189,7 +278,6 @@ function localStatement(request, fail, hold) {
 
 function additions(spaces, file, send) {
   const held = [];
-  const items = [];
   const definitions = [];
   const styles = [];
   const aliases = [...file.aliases.values()];
@@ -217,18 +305,19 @@ function additions(spaces, file, send) {
 
     for (const table of tables)
       for (const item of built[table] ?? []) {
-        if (items.length >= most || isProxy?.(item)) return additionsOf(spaces, file);
+        if (definitions.length >= most || isProxy?.(item)) return additionsOf(spaces, file);
         const name = Object.getOwnPropertyDescriptor(item, "name");
 
         if (!name || !("value" in name) || !isString(name.value)) return additionsOf(spaces, file);
-        definitions.push([table, name.value]);
-        items.push(item);
+        definitions.push([table, name.value, item]);
       }
   }
 
   const result = send({ op: "additions", held, definitions, styles, aliases });
 
   if (!result) return additionsOf(spaces, file);
+
+  if (result.conflict !== undefined) throw new EditError(result.conflict);
   const standard = new Set(result.standard);
   const out = { model: [], layouts: {}, definitions: {} };
   let index = 0;
@@ -242,20 +331,10 @@ function additions(spaces, file, send) {
     else out.layouts[name] = entities;
   }
 
-  const json = new Map();
-
   for (const [i, owner] of result.owners.entries()) {
-    if (owner === -1) continue;
-    const [table, name] = definitions[i];
-    const value = canonical(items[i]);
-
-    if (owner === i) {
-      json.set(i, value);
-      (out.definitions[table] ??= []).push(items[i]);
-    } else if (json.get(owner) !== value)
-      throw new EditError(
-        `The spaces define ${JSON.stringify(name)} of ${table} otherwise: define it once, the same in each`,
-      );
+    if (owner !== i) continue;
+    const [table, , item] = definitions[i];
+    (out.definitions[table] ??= []).push(item);
   }
 
   return out;
@@ -316,6 +395,7 @@ export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) 
           if (space) return space.d;
           const r = load();
           let units;
+          let sheet;
 
           if (layout === undefined) {
             const given = source.units;
@@ -328,15 +408,31 @@ export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) 
 
             units = made ? made.units : unitsOf({ header: { insunits } }, given, fail);
           } else {
-            const sheet = r.layouts.find((l) => layerKey(l.name) === key);
+            const layouts = r.layouts;
 
-            if (sheet === undefined)
-              fail(
-                "layout: the file has no layout " +
-                  JSON.stringify(layout) +
-                  ", and an edit adds no layout",
-              );
-            units = sheet.paperUnits === 1 ? "mm" : "in";
+            // An accessor can return a different layout table on the
+            // second lookup, after drawing creation. Keep both reads.
+            const names =
+              !isProxy?.(r) &&
+              isPlainRecord(r) &&
+              !isProxy?.(source) &&
+              isPlainRecord(source) &&
+              sheetNames(layouts);
+
+            if (names) sheet = send({ op: "layout", name: layout, layouts: names });
+
+            if (sheet) units = sheet.units;
+            else {
+              const found = layouts.find((l) => layerKey(l.name) === key);
+
+              if (found === undefined)
+                fail(
+                  "layout: the file has no layout " +
+                    JSON.stringify(layout) +
+                    ", and an edit adds no layout",
+                );
+              units = found.paperUnits === 1 ? "mm" : "in";
+            }
           }
 
           file ??= fileTables(r);
@@ -358,7 +454,7 @@ export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) 
           const name =
             layout === undefined
               ? ""
-              : (r.layouts.find((l) => layerKey(l.name) === key)?.name ?? layout);
+              : (sheet?.name ?? r.layouts.find((l) => layerKey(l.name) === key)?.name ?? layout);
 
           spaces.set(key, { name, d });
 
@@ -490,14 +586,23 @@ export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) 
           },
           row(schedule, rows, options) {
             let plan;
+            let native;
 
             try {
-              plan = rowPlan(load(), schedule, rows, options);
+              const read = load();
+              native = invoke(
+                call,
+                { op: "row", read, where: schedule, rows, options },
+                (message) => {
+                  throw new EditError(message);
+                },
+              );
+              plan = native ?? rowPlan(read, schedule, rows, options);
             } catch (error) {
               fail(error instanceof Error ? "row: " + error.message : "row: refused");
             }
 
-            applyRow(plan, holdCall(builder.row));
+            applyRow(plan, holdCall(builder.row), native && paintRow);
           },
           viewport(handle, changes) {
             issue({ op: "viewport", handles: [handle], changes });
