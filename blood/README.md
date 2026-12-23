@@ -419,7 +419,34 @@ Choose a trusted project directory. Paths are resolved within it, including
 reference maps, edits and export destinations. The server processes tool calls
 one at a time, checks the render time limit before writing and can cancel a
 queued call in the same input batch. It cannot interrupt an active build.
-Use the npm server for TypeScript execution, third-party readers and feedback.
+
+### Register a trusted module with MCP
+
+By default, the standalone server never runs project code. To let clients
+run particular drawing or edit files, name them at startup. Only do this
+for a trusted project and trusted clients. The Node process can access your
+files and environment. Registration trusts the current code at each path,
+including changes and imports, for the life of the server.
+
+```sh
+blood/dist/tsdraft-blood mcp --module plan.ts --edit-module revision.mjs --check
+```
+
+Each `render` request must give both `file` and the registered `input` kind.
+The first example runs the project compiler because the operator also gave
+`--check`. The second saves a new copy of an edited drawing and returns the
+preview. The edit source and output must be in the project.
+
+```json
+{ "file": "plan.ts", "input": "module", "check": true, "pdf": true }
+```
+
+```json
+{ "file": "revision.mjs", "input": "edit-module", "dxf": "result.dxf" }
+```
+
+These calls need the same module host and optional render tools as the CLI.
+Use the npm server for `execute`, third-party readers and feedback.
 
 ### A small R12 example
 

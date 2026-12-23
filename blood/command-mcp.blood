@@ -1,17 +1,21 @@
-// The standalone service accepts saved models and explicit CAD inputs. The
-// only request-controlled paths go through the same local project check.
+// The default server accepts saved models and explicit CAD inputs. A
+// module must be named both at startup and with its kind in a render call.
 namespace tsdraft
 
-priv const MCP_NATIVE_TOOLS: str = """
+priv fn mcp_native_tools(kinds: Vec<str>, check: bool) -> str {
+    let compiler = if check { "\"check\":{\"type\":\"boolean\",\"description\":\"Run the project TypeScript compiler for a registered module\"}," } else { "" }
+    let trusted = if kinds.len() > 4 { " For a trusted module registered at startup, pass its exact input kind and path to run it." } else { "" }
+    """
     [
       {
         "name":"render",
-        "description":"Draw saved drawing JSON, DXF, DWG or a geometry read in this project. Writes SVGs beside the input in out/ and returns a JSON brief. Use pdf for sheet plots. Only explicitly supplied maps are opened.",
+        "description":"Draw saved drawing JSON, DXF, DWG or a geometry read in this project. Writes SVGs beside the input in out/ and returns a JSON brief. Use pdf for sheet plots. Only explicitly supplied maps are opened.$trusted",
         "inputSchema":{
           "type":"object","required":["file"],"additionalProperties":false,
           "properties":{
             "file":{"type":"string","minLength":1},
-            "input":{"enum":["json","read","dxf","dwg"]},
+            "input":{"enum":${std.json.encode(kinds)}},
+            $compiler
             "edit":{"type":"string","description":"Edit plan JSON for a preview"},
             "changes":{"type":"boolean"},
             "xrefs":{"oneOf":[{"type":"string"},{"type":"object","additionalProperties":{"type":"string"}}],"description":"A JSON map file or an object of xref names and local CAD paths"},
@@ -47,6 +51,7 @@ priv const MCP_NATIVE_TOOLS: str = """
       }
     ]
     """
+}
 
 priv fn mcp_project_path(cwd: str, path: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
     if path == "-" || path.is_empty() || path.len() > 16384 { fail drawing_error("Expected a project file path") }
@@ -87,20 +92,30 @@ priv fn mcp_shows(cwd: str, n: std.json.DocNode) -> (str,u8) needs { std.sys.Fs 
     cli_shows_request(data)?
 }
 
-priv fn mcp_render(cwd: str, tool: std.json.DocNode, folder: str) -> str
+priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode) -> str
     needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
-    let start = std.sys.Clock.now()
+    let cwd = cad_str(host,"cwd")
+    let folder = cad_str(host,"folder")
     let file = mcp_project_path(cwd,cad_str(tool,"file"))?
     let ext = (std.path.extension(file) ?? "").ascii_lower_str()
-    if !lint_has(["dxf","dwg","json"],ext) { fail drawing_error("Render a saved JSON model, DXF or DWG file") }
     let input = cad_field(tool,"input")
-    if input.get("reader").is_some() || cad_bool(input,"check") {
-        fail drawing_error("External readers and TypeScript checks require the npm host")
+    let kind = cad_str(tool,"kind")
+    let module = kind == "module" || kind == "edit-module"
+    if module {
+        if cad_str(cad_field(host,"modules"),file) != kind {
+            fail drawing_error("This file is not registered for $kind at server startup")
+        }
+    } else if !lint_has(["dxf","dwg","json"],ext) {
+        fail drawing_error("Render a saved JSON model, DXF or DWG file")
+    } else if tool.get("kind").is_some() && kind != ext && !(kind == "read" && ext == "json") {
+        fail drawing_error("Input format must match the drawing file")
     }
     let args: Vec<str> = ["render","--brief"]
+    if cad_bool(input,"check") {
+        if !module || !cad_bool(host,"checkModules") { fail drawing_error("TypeScript checks require a registered module and mcp --check") }
+        args.push("--check")
+    }
     if tool.get("kind").is_some() {
-        let kind = cad_str(tool,"kind")
-        if kind != ext && !(kind == "read" && ext == "json") { fail drawing_error("Input format must match the drawing file") }
         args.push("--input")
         args.push(kind)
     }
@@ -149,7 +164,7 @@ priv fn mcp_render(cwd: str, tool: std.json.DocNode, folder: str) -> str
     args.push("--")
     args.push(move file)
     let req = render_request(args)?
-    if !req.program.is_empty() { fail drawing_error("MCP does not run drawing programs") }
+    if module { req.mcp_root = cwd.clone() }
     req.dir = mcp_project_path(cwd,req.dir)?
     req.new_cad = true
     req.width = cad_num(input,"width",1600.0)
@@ -159,7 +174,7 @@ priv fn mcp_render(cwd: str, tool: std.json.DocNode, folder: str) -> str
         req.pngs = .Some(images)
     }
     let files = RenderQueue {}
-    let (text,code) = render_run(start,req,mut files)?
+    let (text,code) = render_checked(req,mut files)?
     let answer = mcp_picture_reply(text,code,files,cwd,images)?
     render_queue_commit(files,req)?
     move answer
@@ -170,7 +185,7 @@ priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
     let cwd = cad_str(host,"cwd")
     let (text,code) = try {
         match cad_str(tool,"name") {
-            "render" => { return mcp_render(cwd,tool,cad_str(host,"folder"))? },
+            "render" => { return mcp_render(tool,host)? },
             "shows" => mcp_shows(cwd,cad_field(tool,"request"))?,
             _ => fail drawing_error("Unknown native tool")
         }
@@ -186,18 +201,46 @@ priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
 
 priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.os.Libc }
     fails { DrawingError,std.sys.IoError } {
-    if args.len() != 1 { fail drawing_error("Expected mcp without arguments") }
+    let cwd = std.sys.Fs.resolve(".")?
+    let kinds: Vec<str> = ["json","read","dxf","dwg"]
+    let modules = DxJson {}
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let check = false
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--check" && !check { check = true; continue }
+        if (flag != "--module" && flag != "--edit-module") || i >= args.len() {
+            fail drawing_error("Expected mcp [--module FILE | --edit-module FILE]... [--check]")
+        }
+        let kind = flag[2..flag.len()]
+        let path = mcp_project_path(cwd,args[i])?
+        i += 1
+        if !write_program_name(path) || std.sys.Fs.lstat(path)?.kind != .File {
+            fail drawing_error("Expected a local TypeScript or JavaScript module")
+        }
+        if seen.contains(path) { fail drawing_error("Register each module only once") }
+        seen.insert(path.clone())
+        if !lint_has(kinds,kind) { kinds.push(kind.clone()) }
+        modules.text(path,kind)
+    }
+    if check && kinds.len() == 4 { fail drawing_error("mcp --check needs a trusted module") }
     let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot locate the installed docs")
     let config = DxJson {}
     config.put("empty","{}")
     config.put("serverInfo","{\"name\":\"tsdraft-blood\",\"version\":\"0.1.0\"}")
-    config.text("cwd",std.sys.Fs.resolve(".")?)
+    config.text("cwd",cwd)
+    config.put("modules",modules.json())
+    config.flag("checkModules",check)
     config.text("folder",folder)
     config.put("library",cli_mcp_skills(folder) ?? "null")
     config.flag("nativeOnly",true)
     config.flag("feedback",false)
-    config.put("tools",MCP_NATIVE_TOOLS)
-    config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. Use the npm host for TypeScript programs.")
+    config.put("tools",mcp_native_tools(kinds,check))
+    let help = if kinds.len() > 4 { "For trusted modules, set input to the module or edit-module kind registered at server startup." }
+        else { "Use the npm host for TypeScript programs." }
+    config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. $help")
     let host = read_document(config.json())?
     cli_mcp_serve(host)?
 }
