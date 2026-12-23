@@ -136,3 +136,5 @@ for (const [name, offset] of [
 }
 
 console.log("Checked " + count + " standalone DWG reads and 8 rejected files.");
+
+await import("./check-import-dwg-options.mjs");

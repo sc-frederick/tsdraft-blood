@@ -1,0 +1,379 @@
+// Conservative bounds for selective reads. Unknown bounds always survive
+// selection, including cycles and blocks that contain undrawn records.
+namespace tsdraft
+
+@derive(Copy)
+pub struct ReadBox {
+    x0: f64 = 1.0
+    y0: f64 = 1.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    unknown: bool = false
+}
+
+pub fn ReadBox.known(b: ReadBox) -> bool {
+    !b.unknown && b.x0 <= b.x1 && b.y0 <= b.y1
+}
+
+pub fn ReadBox.point(mut b: ReadBox, p: GeoPoint, pad: f64 = 0.0) {
+    if !p.x.is_finite() || !p.y.is_finite() || !pad.is_finite() { b.unknown = true; return }
+    if b.x0 > b.x1 {
+        b.x0 = p.x
+        b.y0 = p.y
+        b.x1 = p.x
+        b.y1 = p.y
+    }
+    let r = pad.abs()
+    b.x0 = b.x0.min(p.x-r)
+    b.y0 = b.y0.min(p.y-r)
+    b.x1 = b.x1.max(p.x+r)
+    b.y1 = b.y1.max(p.y+r)
+}
+
+pub fn ReadBox.at(mut b: ReadBox, e: std.json.DocNode, key: str, pad: f64 = 0.0) {
+    if e.get(key) is .Some(p) { b.point(cad_pair(p),pad) }
+}
+
+pub fn ReadBox.points(mut b: ReadBox, list: std.json.DocNode, pad: f64 = 0.0) {
+    let it = list.elems()
+    while it.next(list) is .Some(p) { b.point(cad_pair(p),pad) }
+}
+
+pub fn ReadBox.include(mut b: ReadBox, other: ReadBox) {
+    if !other.known() { b.unknown = true; return }
+    b.point(GeoPoint { x:other.x0,y:other.y0 })
+    b.point(GeoPoint { x:other.x1,y:other.y1 })
+}
+
+pub fn ReadBox.sides(mut b: ReadBox, e: std.json.DocNode, closed: bool) {
+    let pad = cad_num(e,"width")/2.0
+    let widths = cad_field(e,"widths")
+    let pairs = widths.elems()
+    while pairs.next(widths) is .Some(w) { pad = pad.max(cad_at(w,0).abs()/2.0).max(cad_at(w,1).abs()/2.0) }
+    let points = cad_field(e,"points")
+    let bulges = cad_field(e,"bulges")
+    let it = points.elems()
+    let arcs = bulges.elems()
+    let .Some(start) = it.next(points) else { return }
+    let first = cad_pair(start)
+    let a = first
+    while true {
+        b.point(a,pad)
+        let next = it.next(points)
+        if next.is_none() && !closed { break }
+        let end = if next is .Some(p) { cad_pair(p) } else { first }
+        if arcs.next(bulges) is .Some(v) {
+            let rise = v.as_f64() ?? 0.0
+            if rise != 0.0 {
+                let mid = GeoPoint { x:(a.x+end.x)/2.0,y:(a.y+end.y)/2.0 }
+                b.point(mid,js_hypot(end.x-a.x,end.y-a.y)/2.0*(1.0+rise.abs())+pad)
+            }
+        }
+        if next.is_none() { break }
+        a = end
+    }
+}
+
+@derive(Copy)
+pub struct ReadStyle {
+    width: f64 = 1.0
+    slant: f64 = 0.0
+    arrow: f64 = 0.18
+    text: f64 = 0.18
+    annotative: bool = false
+}
+
+@derive(Copy)
+pub struct ReadBlockBox {
+    bounds: ReadBox = ReadBox { unknown:true }
+    base: GeoPoint = GeoPoint { x:0.0, y:0.0 }
+    started: bool = false
+}
+
+pub struct ReadBoxes {
+    styles: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
+    dimensions: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
+    widest: ReadStyle = ReadStyle {}
+    late_leader_blocks: bool = false
+    fields: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    handles: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    cache: Vec<ReadBlockBox> = []
+    keys: Vec<str> = []
+}
+
+priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str]) -> ReadBoxes fails { DrawingError } {
+    let index = ReadBoxes {}
+    for raw in styles {
+        let doc = read_json(raw)?
+        let t = doc.root()
+        let key = author_key(cad_str(t,"name"))
+        let v = index.styles.get_cloned(key) ?? ReadStyle {}
+        v.width = v.width.max(cad_num(t,"widthFactor",1.0).abs())
+        v.slant = v.slant.max(cad_num(t,"oblique").abs())
+        index.widest.width = index.widest.width.max(v.width)
+        index.widest.slant = index.widest.slant.max(v.slant)
+        index.styles.insert(move key,v)
+    }
+    for raw in dimensions {
+        let doc = read_json(raw)?
+        let d = doc.root()
+        let key = author_key(cad_str(d,"name"))
+        let v = index.dimensions.get_cloned(key) ?? ReadStyle { arrow:0.0,text:0.0 }
+        let scale = cad_num(d,"scale",1.0).abs()
+        if scale == 0.0 { scale = 1.0 }
+        v.arrow = v.arrow.max(cad_num(d,"arrowSize",0.18).abs()*scale)
+        v.text = v.text.max(cad_num(d,"textHeight",0.18).abs()*scale)
+        v.annotative = v.annotative || cad_bool(d,"annotative")
+        index.dimensions.insert(move key,v)
+    }
+    for i in 0..blocks.len() {
+        index.cache.push(ReadBlockBox {})
+        let doc = read_json(blocks[i])?
+        let n = doc.root()
+        let key = author_key(cad_str(n,"name"))
+        index.keys.push(key.clone())
+        if dx_picture(key.ascii_upper_str()) { continue }
+        let id = if index.names.contains(key) { blocks.len() } else { i }
+        index.names.insert(move key,id)
+        let handle = dx_key(cad_str(n,"handle"))
+        if !handle.is_empty() && !index.handles.contains(handle) { index.handles.insert(move handle,i) }
+    }
+    index
+}
+
+priv fn read_growth(value: str, height: f64) -> f64 {
+    let result = 1.0
+    let i: u64 = 0
+    while i+3 < value.len() {
+        i += 1
+        if value.byte(i-1) != '\\' { continue }
+        let code = value.byte(i)
+        if code != 'H' && code != 'W' && code != 'T' { continue }
+        let start = i+1
+        let end = start
+        while end < value.len() {
+            let c = value.byte(end)
+            if !((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') { break }
+            end += 1
+        }
+        let relative = end < value.len() && value.byte(end) == 'x'
+        let stop = if relative { end+1 } else { end }
+        if stop >= value.len() || value.byte(stop) != ';' { continue }
+        let factor = dx_num(value[start..end]).abs()
+        if code == 'H' && !relative && height != 0.0 { factor /= height.abs() }
+        if factor > 1.0 { result *= factor }
+        i = stop+1
+    }
+    result
+}
+
+pub fn ReadBoxes.reach(index: ReadBoxes, e: std.json.DocNode, length: f64, leader: bool = false) -> f64 {
+    let style = if leader || e.get("style").is_none() { index.widest }
+        else { index.styles.get_cloned(author_key(cad_str(e,"style"))) ?? ReadStyle {} }
+    let width = if leader { style.width } else { style.width.max(cad_num(e,"widthFactor",1.0).abs()) }
+    let slant = if leader { style.slant } else { style.slant.max(cad_num(e,"oblique").abs()) }
+    let height = cad_num(e,if leader { "textHeight" } else { "height" }).abs()
+    height*(1.0+js_tan(slant.min(85.0)*std.f64.PI/180.0)+2.0*width*length.max(1.0))
+}
+
+priv fn read_columns(e: std.json.DocNode, length: f64) -> f64 {
+    let .Some(columns) = e.get("columns") else { return 0.0 }
+    let count = cad_num(columns,"count",length.max(1.0))
+    let tallest = cad_num(columns,"height").abs()
+    if columns.get("heights") is .Some(heights) {
+        count = heights.len().to_f64()
+        tallest = 0.0
+        let it = heights.elems()
+        while it.next(heights) is .Some(n) { tallest = tallest.max((n.as_f64() ?? 0.0).abs()) }
+    }
+    count*(cad_num(e,"width").abs()+cad_num(columns,"gutter",5.0*cad_num(e,"height")).abs())+tallest
+}
+
+pub fn ReadBoxes.block(mut index: ReadBoxes, blocks: [str], name: str, handle: str, depth: u64) -> ReadBlockBox fails { DrawingError } {
+    let key = author_key(name)
+    let i = index.handles.get_cloned(dx_key(handle)) ?? blocks.len()
+    if i == blocks.len() || (!name.is_empty() && index.keys[i] != key) {
+        i = index.names.get_cloned(key) ?? blocks.len()
+    }
+    if i == blocks.len() { return ReadBlockBox {} }
+    if index.cache[i].started { return index.cache[i] }
+    if depth >= 64 { return ReadBlockBox {} }
+    index.cache[i].started = true
+    let doc = read_json(blocks[i])?
+    let block = doc.root()
+    let other = cad_field(block,"other")
+    if other.len() > 1 || (other.len() == 1 && other.get("invisible").is_none()) { return ReadBlockBox {} }
+    let b = ReadBox {}
+    let entities = cad_field(block,"entities")
+    let it = entities.elems()
+    while it.next(entities) is .Some(e) {
+        b.include(index.entity(blocks,e,depth+1)?)
+        if b.unknown { return ReadBlockBox {} }
+    }
+    let defs = cad_field(block,"attributeDefinitions")
+    let each = defs.elems()
+    while each.next(defs) is .Some(a) {
+        b.at(a,"at",index.reach(a,lint_units16(cad_str(a,"default")).to_f64()))
+    }
+    if !b.known() { b.point(GeoPoint { x:0.0,y:0.0 }) }
+    index.cache[i] = ReadBlockBox { started:true, bounds:b, base:cad_point(block,"base") }
+    index.cache[i]
+}
+
+pub fn ReadBox.placed(mut b: ReadBox, block: ReadBlockBox, e: std.json.DocNode, leader: bool) {
+    if !block.bounds.known() { b.unknown = true; return }
+    let at = cad_point(e,"at")
+    let scale = cad_point(e,"scale")
+    if leader {
+        let n = cad_num(e,"scale")
+        scale = GeoPoint { x:n,y:n }
+    }
+    let turn = cad_num(e,"rotation")*std.f64.PI/180.0
+    let c = js_cos(turn)
+    let s = js_sin(turn)
+    let dx = 0.0
+    let dy = 0.0
+    if e.get("array") is .Some(grid) {
+        dx = (cad_num(grid,"columns")-1.0)*cad_num(grid,"columnSpacing")
+        dy = (cad_num(grid,"rows")-1.0)*cad_num(grid,"rowSpacing")
+    }
+    for x in [block.bounds.x0,block.bounds.x1] {
+        for y in [block.bounds.y0,block.bounds.y1] {
+            let sx = (x-block.base.x)*scale.x
+            let sy = (y-block.base.y)*scale.y
+            for u in [0.0f64,dx] {
+                for v in [0.0f64,dy] {
+                    b.point(GeoPoint { x:at.x+u*c-v*s+sx*c-sy*s, y:at.y+u*s+v*c+sx*s+sy*c })
+                }
+            }
+        }
+    }
+}
+
+pub fn ReadBox.shafts(mut b: ReadBox, e: std.json.DocNode, arrow: f64) {
+    b.at(e,"at",cad_num(e,"landing").abs()+arrow)
+    let shafts = cad_field(e,"shafts")
+    let it = shafts.elems()
+    while it.next(shafts) is .Some(s) { b.points(s,arrow) }
+}
+
+priv fn read_sum(list: std.json.DocNode) -> f64 {
+    let sum = 0.0
+    let it = list.elems()
+    while it.next(list) is .Some(v) { sum += (v.as_f64() ?? 0.0).abs() }
+    sum
+}
+
+pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode, depth: u64 = 0) -> ReadBox fails { DrawingError } {
+    let b = ReadBox {}
+    let kind = cad_str(e,"kind")
+    match kind {
+        "line" => { b.at(e,"from"); b.at(e,"to") }
+        "point" => { b.at(e,"at") }
+        "polyline" => { b.sides(e,cad_bool(e,"closed")) }
+        "circle" | "arc" => { b.at(e,"center",cad_num(e,"radius")) }
+        "ellipse" => { b.at(e,"center",inspect_length(cad_point(e,"majorAxis"))) }
+        "spline" => {
+            if cad_count(e,"controlPoints") > 0 {
+                b.points(cad_field(e,"controlPoints"))
+                b.points(cad_field(e,"fitPoints"))
+            }
+        }
+        "solid" | "wipeout" => { b.points(cad_field(e,"points")) }
+        "ole-frame" => { b.points(cad_field(e,"corners")) }
+        "hatch" => {
+            let loops = cad_field(e,"loops")
+            let it = loops.elems()
+            while it.next(loops) is .Some(item) { b.sides(item,true) }
+        }
+        "image" => {
+            let pixels = cad_point(e,"pixels")
+            let at = cad_point(e,"at")
+            let u = cad_point(e,"u")
+            let v = cad_point(e,"v")
+            b.point(at)
+            b.point(GeoPoint { x:at.x+u.x*pixels.x,y:at.y+u.y*pixels.x })
+            b.point(GeoPoint { x:at.x+v.x*pixels.y,y:at.y+v.y*pixels.y })
+            b.point(GeoPoint { x:at.x+u.x*pixels.x+v.x*pixels.y,y:at.y+u.y*pixels.x+v.y*pixels.y })
+        }
+        "text" | "mtext" => {
+            let value = cad_str(e,"value")
+            let length = lint_units16(value).to_f64()
+            if kind == "mtext" { length += 255.0*(index.fields.get_cloned(dx_key(cad_str(e,"handle"))) ?? 0).to_f64() }
+            let pad = index.reach(e,length)
+            if kind == "mtext" {
+                pad = cad_num(e,"width").abs()+pad*cad_num(e,"lineSpacing").abs().max(1.0)*
+                    read_growth(value,cad_num(e,"height"))+read_columns(e,length)
+            } else {
+                b.at(e,"stored",pad)
+                b.at(e,"alignAt",pad)
+            }
+            // The DXF reader tests model-space entities before it
+            // computes justified starts from font widths. At that point
+            // the text still starts at its alignment point. Block bounds
+            // use the finished first pass and include the computed start.
+            if depth != 0 || kind != "text" || cad_str(e,"startFrom") != "widths" { b.at(e,"at",pad) }
+        }
+        "insert" => {
+            let block = index.block(blocks,cad_str(e,"block"),cad_str(e,"blockHandle"),depth)?
+            b.placed(block,e,false)
+            let attrs = cad_field(e,"attributes")
+            let it = attrs.elems()
+            while it.next(attrs) is .Some(a) {
+                let radius = index.reach(a,lint_units16(cad_str(a,"value")).to_f64())
+                if depth != 0 || cad_str(a,"startFrom") != "widths" { b.at(a,"at",radius) }
+                b.at(a,"stored",radius)
+            }
+        }
+        "leader" => {
+            let style = index.dimensions.get_cloned(author_key(cad_str(e,"style"))) ?? ReadStyle {}
+            if !style.annotative { b.points(cad_field(e,"points"),2.0*style.arrow) }
+        }
+        "multileader" => {
+            let arrow = cad_num(e,"arrowSize").abs()
+            b.shafts(e,arrow)
+            let roots = cad_field(e,"roots")
+            let it = roots.elems()
+            while it.next(roots) is .Some(root) { b.shafts(root,arrow) }
+            let frame = cad_bool(e,"frame")
+            if frame && e.get("landingGap").is_none() { b.unknown = true }
+            let text = cad_str(e,"text")
+            let pad = cad_num(e,"width").abs()+index.reach(e,lint_units16(text).to_f64(),true)*
+                read_growth(text,cad_num(e,"textHeight"))
+            if frame { pad += 2.0*cad_num(e,"landingGap").abs() }
+            b.at(e,"textAt",pad)
+            if e.get("block") is .Some(item) {
+                // DXF resolves this block by handle only after selection.
+                if index.late_leader_blocks { return ReadBox { unknown:true } }
+                let block = index.block(blocks,cad_str(item,"name"),"",depth)?
+                b.placed(block,item,true)
+            }
+        }
+        "dimension" | "arc-length-dimension" | "radial-dimension" | "angular-dimension" |
+        "ordinate-dimension" | "table" => {
+            let name = cad_str(e,"block")
+            let handle = cad_str(e,"blockHandle")
+            let picture = !name.is_empty() || !handle.is_empty()
+            if kind == "table" {
+                b.at(e,"at",js_hypot(read_sum(cad_field(e,"columns")),read_sum(cad_field(e,"rows"))))
+            } else {
+                let style = index.dimensions.get_cloned(author_key(cad_str(e,"style"))) ?? ReadStyle {}
+                if style.annotative && !picture { b.unknown = true }
+                for key in ["from","to","line","textAt","point","start","jog","at","vertex","origin","feature","leaderEnd"] {
+                    b.at(e,key,style.arrow)
+                }
+                b.at(e,"center",cad_num(e,"radius").abs()+style.arrow)
+                b.points(cad_field(e,"first"),style.arrow)
+                b.points(cad_field(e,"second"),style.arrow)
+                b.at(e,"textAt",style.text*(1.0+2.0*(lint_units16(cad_str(e,"text")).to_f64()+16.0)))
+            }
+            if picture {
+                let block = index.block(blocks,name,handle,depth)?
+                b.include(block.bounds)
+            }
+        }
+        _ => { b.unknown = true }
+    }
+    b
+}

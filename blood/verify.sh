@@ -9,6 +9,7 @@ node generate-cad-dxf.mjs --check
 node generate-scene.mjs --check
 node generate-standard.mjs --check
 node generate-import-dwg.mjs --check
+node generate-read-guard.mjs --check
 blood test
 blood test --engine native
 blood check
@@ -30,7 +31,9 @@ node check-scene.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-scene-options.mjs dist/tsdraft-blood
 node check-shx.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
+node check-import-dxf-options.mjs dist/tsdraft-blood --examples
 node check-import-dwg.mjs dist/tsdraft-blood
+node check-read-guard.mjs dist/tsdraft-blood --examples
 node check-inspect.mjs dist/tsdraft-blood --examples --dense
 node check-intent.mjs dist/tsdraft-blood
 node check-edit-shape.mjs dist/tsdraft-blood

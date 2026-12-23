@@ -266,6 +266,12 @@ export default sheet.build();
     const dwg = api.toDWG(sheet);
     assert.deepEqual(JSON.parse(await engine.readDWGJSON(dwg, {geometry:true})),
       JSON.parse(JSON.stringify(await api.readDWG(dwg,{geometry:true}))));
+    const part = {geometry:true,only:{areas:[[[0,0],[3,3]]]}};
+    for(const [snapshot,read,file] of [[engine.readDXFJSON,api.readDXF,bytes],[engine.readDWGJSON,api.readDWG,dwg]]){
+      const view = await snapshot(file,part);
+      assert.deepEqual(engine.checkDrawingReadJSON(view),[]);
+      assert.deepEqual(JSON.parse(view),JSON.parse(JSON.stringify(await read(file,part))));
+    }
     assert.equal(engine.svgJSON(json, {layout:"A"}), api.toSVG(sheet, {layout:"A"}));
     assert.deepEqual(engine.inspectTextJSON(json), api.inspectText(sheet));
     assert.deepEqual(engine.inspectDimensionsJSON(json), api.inspectDimensions(sheet));

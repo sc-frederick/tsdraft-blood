@@ -8,7 +8,10 @@ priv const DX_OUTPUT_LIMIT: u64 = 67108864
 
 priv struct DxImport {
     priv geometry: bool,
+    priv part: ReadPart = ReadPart {},
+    priv fields: DxFieldRead = DxFieldRead {},
     priv spaces: Vec<DxSpace> = [],
+    priv order: Vec<DxQueued> = [],
     priv index: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     priv layouts: Vec<DxLayout> = [],
     priv active: str = "",
@@ -50,7 +53,7 @@ priv fn dx_known(kind: str) -> bool {
 }
 
 priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], s: DxSymbols,
-    geometry: bool, block: bool, paper: bool) -> u64 fails { DrawingError } {
+    geometry: bool, block: bool, paper: bool, field_text: str, ole: [u8], part: ReadPart) -> u64 fails { DrawingError } {
     let layer = r.name(8,"0")?
     let sign = dx_sign(r)
     if !block { dx_count(mut space,r,layer,sign)? }
@@ -76,7 +79,7 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], s: DxSy
         }
         return o.fields.len()
     }
-    if !dx_known(r.kind) {
+    if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) {
         space.other.add(r.kind)
         if !block && !r.handle().is_empty() {
             o.text("handle",r.handle())
@@ -106,9 +109,14 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], s: DxSy
         if paper { space.paper_inserts.push(o.json()) }
         if hidden || (!geometry && !block) { return o.fields.len() }
         if geometry { o.array("attributes",attrs) }
+    } else if r.kind == "OLE2FRAME" {
+        o.text("kind","ole-frame")
+        o.array("corners",[dx_ole_point(ole,2),dx_ole_point(ole,50)])
+        if geometry { read_ole(mut o,ole,part.ole_objects,part.ole_pictures) }
     } else if !dx_geometry(mut o,r,children,s,sign)? {
         fail drawing_error("Unsupported DXF geometry: ${r.kind}")
     }
+    if !field_text.is_empty() { o.put("fieldText",field_text) }
     space.entities.push(o.json())
     o.fields.len()
 }
@@ -139,7 +147,8 @@ priv fn dx_metadata(mut d: DxImport, r: DxRecord, s: DxSymbols, table: bool) fai
         return
     }
     match r.kind {
-        "FIELD" | "SPATIAL_FILTER" | "SORTENTSTABLE" => { fail drawing_error("Unsupported DXF object ${r.kind}") }
+        "FIELD" => {}
+        "SPATIAL_FILTER" | "SORTENTSTABLE" => { fail drawing_error("Unsupported DXF object ${r.kind}") }
         "LAYOUT" => {
             if d.layouts.len() >= 4096 { fail drawing_error("Too many DXF layouts") }
             d.layouts.push(dx_layout(r,s)?)
@@ -211,6 +220,10 @@ priv fn dx_picture(name: str) -> bool {
 
 priv fn dx_read_file(input: [u8], mut d: DxImport, s: DxSymbols) fails { DrawingError } {
     let scan = DxScan { legacy:s.legacy }
+    d.fields.chars = s.fields.chars
+    let block_name = ""
+    let room = ReadRoom {}
+    let asked = false
     let in_table = false
     let _ = dx_index(mut d,"*MODEL_SPACE")?
     let in_block = false
@@ -242,6 +255,8 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, s: DxSymbols) fails { Drawing
             if in_block || scan.section != "BLOCKS" { fail drawing_error("Unexpected DXF BLOCK") }
             in_block = true
             let name = r.name(2,r.raw(3))?
+            block_name = name.clone()
+            asked = d.part.own.contains(dx_key(r.owner()))
             let upper = name.ascii_upper_str()
             let flags = r.bits()
             target = 4096
@@ -280,7 +295,8 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, s: DxSymbols) fails { Drawing
             continue
         }
         if scan.section == "BLOCKS" && !in_block { fail drawing_error("DXF record outside BLOCK") }
-        if !dx_known(r.kind) { d.unknown.add(r.kind) }
+        let ole: Vec<u8> = if r.kind == "OLE2FRAME" { dx_ole_data(r) } else { [] }
+        if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) { d.unknown.add(r.kind) }
         if skip { continue }
         if !in_block {
             let owner = s.lookup("BLOCK_RECORD",r.owner()).ascii_upper_str()
@@ -301,10 +317,34 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, s: DxSymbols) fails { Drawing
         } else if r.kind == "ATTRIB" || r.kind == "VERTEX" || r.kind == "SEQEND" {
             fail drawing_error("Unowned DXF ${r.kind}")
         }
+        let field_text = dx_fields(mut d,s,r,target,block_name)?
         if target == 4096 {
-            d.size += dx_entity(mut block,r,children,s,d.geometry,true,false)?
+            let entities = block.entities.len()
+            let defs = block.definitions.len()
+            d.size += dx_entity(mut block,r,children,s,d.geometry,true,false,field_text,ole,d.part)?
+            if block.entities.len() > entities {
+                let doc = read_json(block.entities[entities])?
+                if !room.take(read_entity_cost(doc.root()),asked) {
+                    let _ = block.entities.pop() ?? ""
+                    block.other.add("past the limit")
+                }
+            } else if block.definitions.len() > defs {
+                let doc = read_json(block.definitions[defs])?
+                if !room.take(read_definition_cost(doc.root()),asked) {
+                    let _ = block.definitions.pop() ?? ""
+                    block.other.add("past the limit")
+                }
+            }
         } else {
-            d.size += dx_entity(mut d.spaces[target],r,children,s,d.geometry,false,target != 0)?
+            d.size += dx_entity(mut d.spaces[target],r,children,s,d.geometry,false,target != 0,field_text,ole,d.part)?
+            // Defer the shared geometry budget until the selected windows are known.
+            if !d.spaces[target].entities.is_empty() {
+                let value = d.spaces[target].entities.pop() ?? fail drawing_error("Missing DXF entity")
+                d.order.push(DxQueued { target, value:move value })
+            } else if !d.spaces[target].unread.is_empty() {
+                let value = d.spaces[target].unread.pop() ?? fail drawing_error("Missing unread DXF entity")
+                d.order.push(DxQueued { target, value:move value, unread:true })
+            }
         }
         if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF geometry exceeds output limit") }
     }
@@ -337,12 +377,8 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     o.array("xrefs",d.xrefs)
     o.array("images",dx_definitions(mut d.images))
     o.array("underlays",dx_definitions(mut d.pdfs))
-    o.put("fields","[]")
-    o.put("otherFields","{}")
+    dx_finish_fields(mut o,mut d.fields,s.fields)
     o.put("edits","[]")
-    let model = DxJson {}
-    dx_space_json(mut model,d.spaces[0],d.geometry,false)
-    o.put("model",model.json())
     if d.layouts.is_empty() && d.index.contains("*PAPER_SPACE") {
         let info = DxJson {}
         info.num("plotRotation",0.0)
@@ -350,6 +386,11 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     }
     if s.paper { d.active = "" }
     d.layouts.sort_by() { a,b => if a.tab < b.tab { .Less } else if a.tab > b.tab { .Greater } else { .Equal } }
+    if d.geometry { dx_select(mut d)? }
+    d.part.describe(mut o)
+    let model = DxJson {}
+    dx_space_json(mut model,d.spaces[0],d.geometry,false)
+    o.put("model",model.json())
     let layouts: Vec<str> = []
     let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
     for layout in mut d.layouts {
@@ -358,13 +399,14 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
         let tab = layout.tab
         layout.info.text("name",layout_name)
         layout.info.num("tab",tab)
+        let drawn = d.geometry && (!d.part.active || d.part.kept.contains(author_record_key("layouts",layout.name)))
         let id = d.index.get_cloned(layout.space) ?? 0
         if id == 0 || seen.contains(layout.space) {
             if id != 0 { s.malformed.add("LAYOUT of a paper space another layout has") }
-            dx_space_json(mut layout.info,DxSpace {},d.geometry,true)
+            dx_space_json(mut layout.info,DxSpace {},drawn,true)
         } else {
             seen.insert(layout.space.clone(),true)
-            dx_space_json(mut layout.info,d.spaces[id],d.geometry,true)
+            dx_space_json(mut layout.info,d.spaces[id],drawn,true)
             if s.paper && layout.space == "*PAPER_SPACE" && !d.spaces[id].sheet.fields.is_empty() {
                 d.spaces[id].sheet.text("layout",layout.name)
                 d.active = d.spaces[id].sheet.json()
@@ -384,13 +426,21 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     o.json()
 }
 
-priv fn dx_import(input: [u8], geometry: bool) -> str fails { DrawingError } {
+priv fn dx_import_part(input: [u8], move part: ReadPart) -> str fails { DrawingError } {
     if input.is_empty() || input.len() > DX_INPUT_LIMIT { fail drawing_error("Expected DXF input of 1 to 16777216 bytes") }
     let s = DxSymbols { legacy:dx_legacy(input)? }
     dx_index_file(input,mut s)?
-    let d = DxImport { geometry }
+    let d = DxImport { geometry:part.geometry, part:move part }
     dx_read_file(input,mut d,s)?
     dx_finish(input,mut d,mut s)?
+}
+
+priv fn dx_import(input: [u8], geometry: bool) -> str fails { DrawingError } {
+    dx_import_part(input, ReadPart { geometry })?
+}
+
+pub fn import_dxf_with(input: [u8], options: std.json.Doc) -> str fails { DrawingError } {
+    dx_import_part(input,read_options(options.root())?)?
 }
 
 pub fn import_dxf(input: [u8]) -> str fails { DrawingError } { dx_import(input,false)? }

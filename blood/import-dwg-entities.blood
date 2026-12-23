@@ -86,20 +86,41 @@ priv fn dw_text(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
     } else { o.text("value",text) }
 }
 
-priv fn dw_scale(r:DwValue) -> str {
+// Geometry and the insert census use the same projected origin and scale.
+priv fn dw_insert_face(r:DwValue) -> f64 fails { DrawingError } {
+    let normal=r.field("extrusion")?
+    if normal.x.abs()>1e-9 || normal.y.abs()>1e-9 || normal.z==0.0 { return 0.0 }
+    if normal.z<0.0 { -1.0 } else { 1.0 }
+}
+
+priv fn dw_insert_placement(r:DwValue,face:f64,mut o:DxJson) fails { DrawingError } {
+    let p=r.field("insertion")?
+    let sign=if face<0.0 { -1.0 } else { 1.0 }
     let flags = r.bits("scaleFlags")
     let x = if (flags&1)==0 { r.n("scaleX",1.0) } else { 1.0 }
     let y = if (flags&2)==0 { r.n("scaleY",1.0) } else { x }
-    dx_xy(x,y)
+    o.put("at",dx_xy(if p.x==0.0 { 0.0 } else { p.x*sign },p.y))
+    o.put("scale",dx_xy(if x==0.0 { 0.0 } else { x*sign },y))
 }
 
 priv fn dw_insert(mut d:DwDrawing,db:DwDb,r:DwValue,mut o:DxJson,mut space:DxSpace,paper:bool) fails { DrawingError } {
+    let face=dw_insert_face(r)?
+    let columns=r.n("columns").max(1.0)
+    let rows=r.n("rows").max(1.0)
+    if columns>1.0 || rows>1.0 {
+        let grid=DxJson {}
+        grid.num("columns",columns)
+        grid.num("rows",rows)
+        grid.num("columnSpacing",if face<0.0 && r.n("columnSpacing")!=0.0 { -r.n("columnSpacing") } else { r.n("columnSpacing") })
+        grid.num("rowSpacing",r.n("rowSpacing"))
+        o.put("array",grid.json())
+    }
     o.text("kind","insert")
     o.text("block",db.name(r.n("block"))?)
     o.text("blockHandle",dw_hex(r.n("block")))
-    o.put("at",r.xy("insertion"))
-    o.put("scale",dw_scale(r))
-    o.num("rotation",dw_degrees(r.n("rotation")))
+    dw_insert_placement(r,face,mut o)?
+    let turn=dw_degrees(r.n("rotation"))
+    o.num("rotation",if face<0.0 { dw_angle(-turn) } else { turn })
     let tags = DxJson {}
     let attrs: Vec<str> = []
     if r.list("attributes").len()>1000 { fail drawing_error("Too many DWG attributes") }
@@ -161,8 +182,7 @@ priv fn dw_count(mut d:DwDrawing,mut space:DxSpace,db:DwDb,r:DwValue,layer:str,c
         }
         "INSERT" => {
             item.text("block",db.name(r.n("block"))?)
-            item.put("at",r.xy("insertion"))
-            item.put("scale",dw_scale(r))
+            dw_insert_placement(r,dw_insert_face(r)?,mut item)?
             d.charge(item.fields.len())?
             space.inserts.push(item.json())
         }
@@ -186,54 +206,6 @@ priv fn dw_linetype(db:DwDb,r:DwValue) -> str fails { DrawingError } {
     }
 }
 
-// Bound geometry conservatively against the reader's separate block and
-// model/paper limits. Serialized bytes overcount the cost of names and text.
-priv fn dw_geometry_items(r:DwValue,bytes:u64) -> u64 {
-    let cost = 1+bytes/32
-    match r.key {
-        "LINE" => { cost+=2 }
-        "CIRCLE" | "ARC" | "POINT" | "ELLIPSE" => { cost+=1 }
-        "SPLINE" => {
-            cost+=r.list("knots").len()+2*r.list("controls").len()+3*r.list("fitPoints").len()+8
-        }
-        "LWPOLYLINE" => { cost+=3*r.list("points").len() }
-        "MTEXT" => { cost+=1+r.list("columnHeights").len() }
-        "ATTRIB" | "ATTDEF" | "TEXT" => { cost+=6 }
-        "INSERT" => { cost+=2+10*r.list("attributes").len() }
-        "HATCH" => {
-            for path in r.list("paths") { cost+=1+2*path.list("points").len() }
-            for line in r.list("patternLines") { cost+=3+line.list("dashes").len() }
-            cost+=6
-        }
-        "ACAD_TABLE" => {
-            for row in r.list("content") {
-                if row.key=="rows" { for item in row.children { cost+=1+item.list("cells").len() } }
-                if row.key=="columns" { cost+=row.children.len() }
-            }
-        }
-        "MULTILEADER" => {
-            cost+=3+r.list("labels").len()
-            for field in r.list("context") {
-                if field.key!="roots" { continue }
-                for root in field.children {
-                    cost+=3
-                    for line in root.list("lines") { cost+=1+line.list("points").len() }
-                }
-            }
-        }
-        "IMAGE" | "PDFUNDERLAY" | "WIPEOUT" => { cost+=8+r.list("clip").len()+r.list("clipPoints").len() }
-        _ => { cost+=6 }
-    }
-    cost
-}
-
-priv fn dw_charge_entity(mut d:DwDrawing,r:DwValue,block:bool,bytes:u64) fails { DrawingError } {
-    d.charge(bytes)?
-    let cost = dw_geometry_items(r,bytes)
-    if block { d.block_items+=cost } else { d.space_items+=cost }
-    if d.block_items>400000 || d.space_items>400000 { fail drawing_error("DWG geometry exceeds read budget") }
-}
-
 priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool,paper:bool) fails { DrawingError } {
     let layer = db.name(r.n("layer"))?
     let color = r.field("color")?
@@ -249,15 +221,19 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         return
     }
     if !block && !d.geometry && !(paper && r.key=="INSERT") { return }
-    if r.n("invisible")==1.0 && r.key!="ATTDEF" { space.other.add("invisible"); return }
+    if r.n("invisible")==1.0 && !(block && r.key=="ATTDEF") && r.key!="INSERT" { space.other.add("invisible"); return }
     let o = DxJson {}
     o.text("handle",r.id())
     o.text("layer",layer)
     if r.key=="ATTDEF" {
         if block {
             dw_text(db,r,mut o)?
-            space.definitions.push(o.json())
-            dw_charge_entity(mut d,r,block,o.fields.len())?
+            let json=o.json()
+            let doc=read_json(json)?
+            if d.block_room.take(read_definition_cost(doc.root()),d.own_room) {
+                d.charge(json.len())?
+                space.definitions.push(move json)
+            } else { space.other.add("past the limit") }
         }
         return
     }
@@ -266,7 +242,11 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         for e in r.list("eed") { if e.x==db.edit_app { o.put("mark",dw_mark_json(e)) } }
     }
     match r.key {
-        "INSERT" => { dw_insert(mut d,db,r,mut o,mut space,paper)? }
+        "INSERT" => {
+            dw_insert(mut d,db,r,mut o,mut space,paper)?
+            if r.n("invisible")==1.0 { space.other.add("invisible"); return }
+            if dw_insert_face(r)?==0.0 { space.other.add("INSERT in 3D"); return }
+        }
         "TEXT" => { o.text("kind","text"); dw_text(db,r,mut o)? }
         "MTEXT" => {
             o.text("kind","mtext")
@@ -293,6 +273,21 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
             let angle = dw_angle(-dw_degrees(r.n("xAngle")))
             if angle!=0.0 { o.num("rotation",angle) }
         }
+        "LEADER" => {
+            let axis=r.field("extrusion")?
+            if axis.x.abs()>1e-9 || axis.y.abs()>1e-9 || axis.z==0.0 {
+                space.other.add("LEADER in 3D")
+                return
+            }
+            dw_classic_leader(db,r,mut o)?
+        }
+        "OLE2FRAME" => {
+            let corners=r.list("corners")
+            let a=corners[0]
+            let b=corners[2]
+            o.text("kind","ole-frame")
+            o.array("corners",[dx_xy(a.x,a.y),dx_xy(b.x,b.y)])
+        }
         "SOLID" | "TRACE" => {
             o.text("kind","solid")
             let corners:Vec<str> = []
@@ -313,8 +308,45 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         "PDFUNDERLAY" => { dw_pdf(db,r,mut o)? }
         _ => { dw_geometry(db,r,mut o)? }
     }
-    dw_charge_entity(mut d,r,block,o.fields.len())?
-    if block || d.geometry { space.entities.push(o.json()) }
+    if !block && !d.geometry { d.charge(o.fields.len())?; return }
+    let json = o.json()
+    let filter=!paper && !block && d.part.active && !d.part.everything
+    // Skip a JSON round trip for common fixed-size geometry. Keep the
+    // same character charges as read_entity_cost for the pen names.
+    let cost=0u64
+    if !filter {
+        match r.key {
+            "LINE" => { cost=3 }
+            "CIRCLE" | "ARC" | "ELLIPSE" | "POINT" => { cost=2 }
+            _ => {}
+        }
+    }
+    if cost>0 { cost+=lint_units16(layer)/32+lint_units16(line)/32 }
+    else {
+        let doc=read_json(json)?
+        if filter && !d.part.keeps(d.boxes.entity(d.blocks,doc.root())?) {
+            space.other.add("outside what was read")
+            return
+        }
+        cost=read_entity_cost(doc.root())
+    }
+    let fits=if block { d.block_room.take(cost,d.own_room) } else { d.space_room.take(cost,false) }
+    if !fits { space.other.add("past the limit"); return }
+    if r.key=="OLE2FRAME" && d.geometry {
+        if db.frames.get_view(dw_handle(r.n("handle"))) is .Some(data) {
+            read_ole(mut o,data.view_of(),d.part.ole_objects,d.part.ole_pictures)
+            json=o.json()
+        }
+    }
+    if r.key=="MTEXT" && d.part.field_text {
+        if d.text_roots.get_cloned(dw_handle(r.n("handle"))) is .Some(id) {
+            let text=dx_field_text(mut d.fields,d.field_index,d.field_index.records[id],r.s("text"))
+            o.put("fieldText",text)
+            json=o.json()
+        }
+    }
+    d.charge(json.len())?
+    space.entities.push(move json)
 }
 
 priv fn dw_angle(deg:f64) -> f64 { ((deg%360.0)+360.0)%360.0 }

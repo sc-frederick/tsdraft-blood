@@ -1,0 +1,136 @@
+// Shared read options and spatial selection. Keep the complete census and
+// paper metadata. Only the drawing entities are subject to the selection.
+namespace tsdraft
+
+pub struct ReadPart {
+    geometry: bool = false
+    field_text: bool = true
+    ole_objects: bool = false
+    ole_pictures: bool = false
+    own: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    asked: Vec<str> = []
+    active: bool = false
+    everything: bool = false
+    requested: Vec<str> = []
+    kept: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    spelled: Vec<str> = []
+    areas: Vec<str> = []
+    windows: Vec<ReadBox> = []
+}
+
+priv fn read_json(value: str) -> std.json.Doc fails { DrawingError } {
+    std.json.Doc.parse(value) ?? fail drawing_error("Invalid record in read model")
+}
+
+pub fn ReadPart.window(mut part: ReadPart, box: ReadBox) fails { DrawingError } {
+    if part.windows.len() >= 1024 { fail drawing_error("only exceeds 1024 windows and areas") }
+    let by_size = (box.x1-box.x0).max(box.y1-box.y0)/50.0
+    let by_value = box.x0.abs().max(box.x1.abs()).max(box.y0.abs()).max(box.y1.abs()).max(1.0)*1e-9
+    let pad = by_size.max(by_value)
+    part.windows.push(ReadBox { x0:box.x0-pad, y0:box.y0-pad, x1:box.x1+pad, y1:box.y1+pad })
+}
+
+priv fn read_corner(area: std.json.DocNode, index: u64) -> GeoPoint fails { DrawingError } {
+    let p = area.at(index) ?? fail drawing_error("Expected two area corners")
+    let x = p.at(0) ?? fail drawing_error("Expected area x coordinate")
+    let y = p.at(1) ?? fail drawing_error("Expected area y coordinate")
+    let a = x.as_f64() ?? fail drawing_error("Expected finite area x coordinate")
+    let b = y.as_f64() ?? fail drawing_error("Expected finite area y coordinate")
+    if !a.is_finite() || !b.is_finite() { fail drawing_error("Expected finite area coordinates") }
+    GeoPoint { x:a, y:b }
+}
+
+priv fn read_options(n: std.json.DocNode) -> ReadPart fails { DrawingError } {
+    if !n.is_object() { fail drawing_error("Expected a read options object") }
+    let options = n.fields()
+    while options.next(n) is .Some(f) {
+        if f.key_eq("only") || f.key_eq("blocks") { continue }
+        if !(f.key_eq("geometry") || f.key_eq("fieldText") || f.key_eq("oleObjects") || f.key_eq("olePictures")) ||
+            f.value.as_bool().is_none() { fail drawing_error("Unsupported read option or invalid flag") }
+    }
+    let part = ReadPart { geometry:cad_bool(n,"geometry"), field_text:cad_bool(n,"fieldText",true),
+        ole_objects:cad_bool(n,"oleObjects"), ole_pictures:cad_bool(n,"olePictures") }
+    if n.get("blocks") is .Some(blocks) {
+        if !blocks.is_array() || blocks.len() > 6000 { fail drawing_error("blocks must list at most 6000 handles") }
+        let it = blocks.elems()
+        while it.next(blocks) is .Some(v) {
+            let h = v.as_str() ?? ""
+            if dx_handle(h).is_empty() { fail drawing_error("Invalid block handle") }
+            let key = dx_key(h)
+            if !part.own.contains(key) {
+                part.asked.push(std.json.encode(key))
+                part.own.insert(move key,true)
+            }
+        }
+    }
+    if !part.geometry { return part }
+    let .Some(only) = n.get("only") else { return part }
+    if !only.is_object() { fail drawing_error("Expected an object of layouts and areas for only") }
+    for key in ["layouts","areas"] {
+        if only.get(key) is .Some(list) {
+            if !list.is_null() && !list.is_array() { fail drawing_error("Expected a list of $key") }
+        }
+    }
+    let count = cad_count(only,"layouts")+cad_count(only,"areas")
+    if count == 0 || count > 1024 { fail drawing_error("only must name 1 to 1024 layouts and areas") }
+    part.active = true
+    let names = cad_field(only,"layouts")
+    let it = names.elems()
+    while it.next(names) is .Some(v) {
+        let name = v.as_str() ?? fail drawing_error("Expected a layout name")
+        let key = author_record_key("layouts",name)
+        if !part.kept.contains(key) {
+            part.requested.push(name)
+            part.kept.insert(move key,true)
+        }
+    }
+    let areas = cad_field(only,"areas")
+    let each = areas.elems()
+    while each.next(areas) is .Some(area) {
+        let a = read_corner(area,0)?
+        let b = read_corner(area,1)?
+        let box = ReadBox {}
+        box.point(a)
+        box.point(b)
+        part.areas.push("[${dx_xy(box.x0,box.y0)},${dx_xy(box.x1,box.y1)}]")
+        part.window(box)?
+    }
+    part
+}
+
+pub fn ReadPart.viewport(mut part: ReadPart, v: std.json.DocNode) fails { DrawingError } {
+    if cad_bool(v,"turnedView") { part.everything = true }
+    let ratio = cad_num(v,"ratio")
+    if ratio <= 0.0 { return }
+    let center = cad_point(v,"viewCenter")
+    let width = cad_num(v,"width")/ratio/2.0
+    let height = cad_num(v,"viewHeight")/2.0
+    let turn = cad_num(v,"twist")*std.f64.PI/180.0
+    let c = js_cos(turn)
+    let s = js_sin(turn)
+    let b = ReadBox {}
+    for x in [-width,width] {
+        for y in [-height,height] {
+            b.point(GeoPoint { x:center.x+x*c+y*s, y:center.y-x*s+y*c })
+        }
+    }
+    part.window(b)?
+}
+
+pub fn ReadPart.keeps(p: ReadPart, box: ReadBox) -> bool {
+    if p.everything || !box.known() { return true }
+    for w in p.windows {
+        if box.x0 <= w.x1 && box.x1 >= w.x0 && box.y0 <= w.y1 && box.y1 >= w.y0 { return true }
+    }
+    false
+}
+
+pub fn ReadPart.describe(part: ReadPart, mut out: DxJson) {
+    if !part.asked.is_empty() { out.array("blocksAsked",part.asked) }
+    if part.active {
+        let only = DxJson {}
+        if !part.spelled.is_empty() { only.array("layouts",part.spelled) }
+        if !part.areas.is_empty() { only.array("areas",part.areas) }
+        out.put("only",only.json())
+    }
+}

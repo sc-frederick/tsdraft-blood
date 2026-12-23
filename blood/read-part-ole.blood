@@ -1,0 +1,273 @@
+// Read only the root class, its link metadata, or the static bitmap stream.
+// All offsets are relative to the bounded compound file carried by the
+// frame. Neither class names nor path strings are used to open anything.
+namespace tsdraft
+
+priv const READ_OLE_END: u64 = 4294967294
+priv const READ_OLE_LINK: str = "00000300-0000-0000-c000-000000000046"
+priv const READ_OLE_DIB: str = "00000316-0000-0000-c000-000000000046"
+
+priv fn ole_word(data: [u8], at: u64) -> u64 { std.bytes.load_u16_le(data,at).to_u64() }
+priv fn ole_uint(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data,at).to_u64() }
+
+priv fn ole_class(data: [u8], at: u64) -> str {
+    let a = std.text.fmt_hex_u64_upper(ole_uint(data,at),8)
+    let b = std.text.fmt_hex_u64_upper(ole_word(data,at+4),4)
+    let c = std.text.fmt_hex_u64_upper(ole_word(data,at+6),4)
+    let d = std.enc.hex_str_in(data[at+8..at+10],.Lower)
+    let e = std.enc.hex_str_in(data[at+10..at+16],.Lower)
+    "$a-$b-$c-$d-$e".ascii_lower_str()
+}
+
+priv fn ole_identity(mut out: DxJson, id: str, linked: bool, source: str = "") {
+    let kind = match id {
+        "00020810-0000-0000-c000-000000000046" | "00020820-0000-0000-c000-000000000046" |
+        "00020830-0000-0000-c000-000000000046" | "00020832-0000-0000-c000-000000000046" |
+        "00020833-0000-0000-c000-000000000046" => "workbook"
+        "00000315-0000-0000-c000-000000000046" | "00000316-0000-0000-c000-000000000046" |
+        "00000319-0000-0000-c000-000000000046" | "d3e34b21-9d75-101a-8c3d-00aa001a1652" => "picture"
+        _ => "other"
+    }
+    let item = DxJson {}
+    item.text("kind",kind)
+    item.text("classId",id)
+    item.flag("linked",linked)
+    item.optional("source",source)
+    out.put("object",item.json())
+}
+
+priv fn ole_file(data: [u8]) -> str {
+    if data.len() < 16 { return "" }
+    let pos: u64 = 0
+    if ole_class(data,0) == "00000309-0000-0000-c000-000000000046" {
+        if data.len() < 36 || ole_uint(data,16) != 2 { return "" }
+        pos = 20
+    }
+    if pos+22 > data.len() || ole_class(data,pos) != "00000303-0000-0000-c000-000000000046" ||
+        ole_word(data,pos+16) != 0 { return "" }
+    let chars = ole_uint(data,pos+18)
+    let start = pos+22
+    let end = start+chars
+    if chars < 2 || chars > 32767 || end+28 > data.len() || data[end-1] != 0 || ole_word(data,end+2) != 0xdead { return "" }
+    let wide = ole_uint(data,end+24)
+    let next = end+28+wide
+    if pos != 0 && (next+16 > data.len() || ole_class(data,next) != "00000304-0000-0000-c000-000000000046") { return "" }
+    let path = ""
+    if wide == 0 {
+        for i in start..end-1 { if data[i] >= 128 { return "" } }
+        path = std.text.from_utf8_slice(data[start..end-1]) ?? return ""
+    } else {
+        if wide < 8 || wide > 65540 || wide%2 != 0 || next > data.len() ||
+            ole_uint(data,end+28) != wide-6 || ole_word(data,end+32) != 3 { return "" }
+        let units: Vec<u16> = []
+        for i in 0..(wide-6)/2 { units.push(std.bytes.load_u16_le(data,end+34+i*2)) }
+        path = std.utf16.utf16_to_utf8_strict(units) ?? return ""
+    }
+    for c in path.chars() { if c < 32 { return "" } }
+    path
+}
+
+priv fn ole_link(mut out: DxJson, data: [u8]) {
+    if data.len() < 20 || ole_uint(data,0) != 0x02000001 || ole_uint(data,4) != 1 || ole_uint(data,12) != 0 { return }
+    let pos: u64 = 16
+    for _ in 0..2 {
+        if pos+4 > data.len() { return }
+        let size = ole_uint(data,pos)
+        if size != 0 && size < 20 { return }
+        pos += if size == 0 { 4 } else { size }
+    }
+    if pos+4 > data.len() { return }
+    let size = ole_uint(data,pos)
+    let end = pos+size
+    if size < 20 || end+52 > data.len() || ole_uint(data,end) != 0xffffffff ||
+        ole_uint(data,end+20)*2 > data.len()-end-52 { return }
+    ole_identity(mut out,ole_class(data,end+4),true,ole_file(data[pos+4..end]))
+}
+
+priv fn ole_bitmap(mut out: DxJson, data: [u8]) {
+    if data.len() < 66 || ole_word(data,0) != 0x4d42 || ole_uint(data,2) != data.len() ||
+        ole_uint(data,14) != 40 || ole_word(data,26) != 1 { return }
+    let start = ole_uint(data,10)
+    let width = ole_uint(data,18)
+    let rows = ole_uint(data,22)
+    let reverse = rows < 2147483648
+    let height = if reverse { rows } else { 4294967296-rows }
+    let bits = ole_word(data,28)
+    let mode = ole_uint(data,30)
+    if width == 0 || height == 0 || width*height > 16777216 || (bits != 24 && bits != 32) { return }
+    if mode == 3 {
+        if bits != 32 || start < 66 || ole_uint(data,54) != 0xff0000 ||
+            ole_uint(data,58) != 0xff00 || ole_uint(data,62) != 0xff { return }
+    } else if mode != 0 || start < 54 { return }
+    let stride = (width*bits+31)/32*4
+    if start+stride*height > data.len() { return }
+    let rgb = std.bytes.Bytes.with_capacity(width*height*3)
+    for y in 0..height {
+        let p = start+(if reverse { height-1-y } else { y })*stride
+        for _ in 0..width {
+            rgb.push_byte(data[p+2])
+            rgb.push_byte(data[p+1])
+            rgb.push_byte(data[p])
+            p += bits/8
+        }
+    }
+    let image = DxJson {}
+    image.num("width",width.to_f64())
+    image.num("height",height.to_f64())
+    image.text("rgb",std.enc.base64_str(rgb,.Standard))
+    out.put("bitmap",image.json())
+}
+
+priv struct OleSectors {
+    size: u64
+    count: u64
+    fat: Vec<u64> = []
+    used: Vec<u8> = []
+}
+
+priv fn OleSectors.take(mut file: OleSectors, n: u64) -> bool {
+    if n >= file.count || file.used[n] != 0 { return false }
+    file.used[n] = 1
+    true
+}
+
+priv fn OleSectors.next(file: OleSectors, data: [u8], n: u64) -> u64 {
+    let per = file.size/4
+    ole_uint(data,file.fat[n/per]+(n%per)*4)
+}
+
+// A chain may not overlap another chain or visit its own sectors twice.
+priv fn OleSectors.chain(mut file: OleSectors, data: [u8], start: u64, length: u64, mut pages: Vec<u64>) -> bool {
+    if length > file.count*file.size { return false }
+    let n = start
+    for _ in 0..(length+file.size-1)/file.size {
+        if !file.take(n) { return false }
+        pages.push((n+1)*file.size)
+        n = file.next(data,n)
+    }
+    n == READ_OLE_END
+}
+
+priv fn ole_stream(mut file: OleSectors, data: [u8], root: u64, found: u64, link: bool) -> std.bytes.Bytes {
+    let empty = std.bytes.Bytes.new()
+    let length = ole_uint(data,found+120)
+    if ole_uint(data,found+124) != 0 || length == 0 || length > file.count*file.size || (link && length > 1048576) { return empty }
+    let start = ole_uint(data,found+116)
+    let stream = std.bytes.Bytes.with_capacity(length)
+    let pages: Vec<u64> = []
+    if length >= 4096 {
+        if !file.chain(data,start,length,mut pages) { return empty }
+        for offset in pages {
+            let amount = if length-stream.len() < file.size { length-stream.len() } else { file.size }
+            stream.push_bytes(data[offset..offset+amount])
+        }
+        return stream
+    }
+    if !link || ole_uint(data,root+124) != 0 { return empty }
+    let room = ole_uint(data,root+120)
+    let table: Vec<u64> = []
+    if !file.chain(data,ole_uint(data,root+116),room,mut pages) ||
+        !file.chain(data,ole_uint(data,60),ole_uint(data,64)*file.size,mut table) { return empty }
+    let per = file.size/4
+    let n = start
+    let seen: std.BTreeMap<u64,bool> = std.BTreeMap.new()
+    while stream.len() < length {
+        let block = n*64
+        if block+64 > room || n/per >= table.len() || seen.contains(n) { return empty }
+        seen.insert(n,true)
+        let offset = pages[block/file.size]+block%file.size
+        let amount = if length-stream.len() < 64 { length-stream.len() } else { 64 }
+        stream.push_bytes(data[offset..offset+amount])
+        n = ole_uint(data,table[n/per]+4*(n%per))
+    }
+    if n != READ_OLE_END { return empty }
+    stream
+}
+
+priv fn read_ole(mut o: DxJson, data: [u8], objects: bool, pictures: bool) {
+    if !objects && !pictures { return }
+    let least: u64 = if objects { 1536 } else { 4608 }
+    if data.len() < 128+least || data.len() > 100663296 || ole_word(data,0) != 0x5580 { return }
+    if ole_uint(data,124) != data.len()-128 { return }
+    ole_compound(mut o,data[128..],objects,pictures)
+}
+
+priv fn ole_compound(mut out: DxJson, data: [u8], objects: bool, pictures: bool) {
+    if data.len() < 512 || ole_uint(data,0) != 0xe011cfd0 || ole_uint(data,4) != 0xe11ab1a1 ||
+        ole_word(data,28) != 0xfffe || ole_word(data,32) != 6 || ole_uint(data,56) != 4096 { return }
+    let major = ole_word(data,26)
+    let shift = ole_word(data,30)
+    if !((major == 3 && shift == 9) || (major == 4 && shift == 12)) { return }
+    let size: u64 = if shift == 9 { 512 } else { 4096 }
+    if data.len()%size != 0 { return }
+    let count = data.len()/size-1
+    let per = size/4
+    let pages = ole_uint(data,44)
+    if pages < (count+per-1)/per || pages > count { return }
+    let file = OleSectors { size,count }
+    file.used.resize_u8(count,0)
+    let more = ole_uint(data,68)
+    let start: u64 = 76
+    let slots: u64 = 109
+    for i in 0..ole_uint(data,72)+1 {
+        if i > 0 {
+            if file.fat.len() == pages || !file.take(more) { return }
+            start = (more+1)*size
+            slots = per-1
+            more = ole_uint(data,start+size-4)
+        }
+        for j in 0..slots {
+            if file.fat.len() >= pages { break }
+            let n = ole_uint(data,start+4*j)
+            if !file.take(n) { return }
+            file.fat.push((n+1)*size)
+        }
+    }
+    if more != READ_OLE_END || file.fat.len() != pages { return }
+    for offset in file.fat {
+        if file.next(data,offset/size-1) != 0xfffffffd { return }
+    }
+    let directory: Vec<u64> = []
+    let n = ole_uint(data,48)
+    while n != READ_OLE_END {
+        if !file.take(n) { return }
+        directory.push((n+1)*size)
+        n = file.next(data,n)
+    }
+    if directory.is_empty() { return }
+    let root = directory[0]
+    if data[root+66] != 5 { return }
+    let id = ole_class(data,root+80)
+    if id == "00000000-0000-0000-0000-000000000000" { return }
+    let link = id == READ_OLE_LINK
+    if !(link && objects || id == READ_OLE_DIB && pictures) {
+        if objects { ole_identity(mut out,id,false) }
+        return
+    }
+    let wanted = if link { "\x01Ole" } else { "CONTENTS" }
+    let pending: Vec<u64> = [ole_uint(data,root+76)]
+    let seen: Vec<u8> = []
+    seen.resize_u8(directory.len()*(size/128),0)
+    let found: u64 = 0
+    while !pending.is_empty() {
+        let entry = pending.pop() ?? break
+        if entry == 0xffffffff { continue }
+        if entry == 0 || entry >= seen.len() || seen[entry] != 0 { return }
+        seen[entry] = 1
+        let at = directory[entry*128/size]+entry*128%size
+        pending.push(ole_uint(data,at+68))
+        pending.push(ole_uint(data,at+72))
+        if data[at+66] != 2 || ole_word(data,at+64) != 2*(wanted.len()+1) || ole_word(data,at+2*wanted.len()) != 0 { continue }
+        let matches = for k in 0..wanted.len() {
+            if ole_word(data,at+2*k) != wanted.byte(k).to_u64() { break false }
+        } else { true }
+        if !matches { continue }
+        if found != 0 { return }
+        found = at
+    }
+    if !link && objects { ole_identity(mut out,id,false) }
+    if found == 0 { return }
+    let stream = ole_stream(mut file,data,root,found,link)
+    if link { ole_link(mut out,stream) }
+    else { ole_bitmap(mut out,stream) }
+}

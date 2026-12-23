@@ -5,10 +5,16 @@ namespace tsdraft
 
 pub struct DwDrawing {
     geometry: bool
+    part: ReadPart = ReadPart { field_text:false }
+    field_index: DxFieldIndex = DxFieldIndex {}
+    fields: DxFieldRead = DxFieldRead {}
+    text_roots: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    boxes: ReadBoxes = ReadBoxes {}
+    own_room: bool = false
+    block_room: ReadRoom = ReadRoom {}
+    space_room: ReadRoom = ReadRoom {}
     claimed: Vec<u8>
     bytes: u64 = 0
-    block_items: u64 = 0
-    space_items: u64 = 0
     active: str = ""
     model: str = ""
     blocks: Vec<str> = []
@@ -77,7 +83,7 @@ priv fn dw_view(mut d:DwDrawing,mut space:DxSpace,r:DwValue,db:DwDb,layer:str) f
     space.viewports.push(o.json())
 }
 
-priv fn dw_layout(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace) fails { DrawingError } {
+priv fn dw_layout(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,order:str) fails { DrawingError } {
     let o = DxJson {}
     if d.sheets.len()>=10000 { fail drawing_error("Too many DWG layouts") }
     o.text("handle",r.id())
@@ -95,6 +101,7 @@ priv fn dw_layout(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace) fails { D
         d.active = space.sheet.json()
     }
     dx_space_json(mut o,space,d.geometry,true)
+    if !order.is_empty() { o.put("drawOrder",order) }
     d.sheets.push(DwSheet { tab:r.n("tabOrder"),json:o.json() })
 }
 
@@ -114,21 +121,28 @@ priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
             d.xrefs.push(info.json())
             return
         }
-        if !d.geometry && upper.starts_with("*D") {
-            let picture = true
-            for i in 2..upper.len() {
-                if upper.byte(i) < '0' || upper.byte(i) > '9' { picture = false }
-            }
-            if picture { return }
-        }
+        if !d.geometry && dw_dimension_picture(upper) { return }
         info.flag("anonymous",r.n("anonymous")==1.0 || name.starts_with("*"))
         info.put("base",r.xy("basePoint"))
     }
     let space = DxSpace {}
+    d.own_room = block && d.part.own.contains(r.id())
+    let full = d.geometry
+    if paper && d.part.active && r.n("layout")!=0.0 {
+        let layout = db.object(r.n("layout"))?
+        let key = author_record_key("layouts",layout.s("name"))
+        d.geometry = d.part.kept.contains(key)
+    }
+    let ordered=(block || d.geometry) && r.n("xDictionary")!=0.0
+    let retained:Vec<u64> = []
     for child in r.list("ownedEntities") {
+        let before=space.entities.len()
         let i = d.claim(db,child.x)?
         dw_entity(mut d,db,db.records[i],mut space,block,paper)?
+        if ordered && space.entities.len()>before { retained.push(dw_handle(child.x)) }
     }
+    let order=if ordered { dw_order(db,r,retained)? } else { "" }
+    if !paper && !order.is_empty() { info.put("drawOrder",order) }
     if model {
         dx_space_json(mut info,space,d.geometry,false)
         d.model = info.json()
@@ -136,7 +150,7 @@ priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
         if r.n("layout") != 0.0 {
             let layout = db.object(r.n("layout"))?
             if layout.key != "LAYOUT" || layout.n("blockRecord") != r.n("handle") { fail drawing_error("Inconsistent DWG layout") }
-            dw_layout(mut d,db,layout,mut space)?
+            dw_layout(mut d,db,layout,mut space,order)?
         }
     } else {
         info.array("entities",space.entities)
@@ -144,13 +158,15 @@ priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
         info.put("other",space.other.json())
         d.blocks.push(info.json())
     }
+    d.geometry = full
+    d.own_room = false
 }
 
-priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
+priv fn dw_read_part(input:[u8],move part:ReadPart) -> str fails { DrawingError } {
     if input.len() > 67108864 { fail drawing_error("DWG exceeds 64 MiB input limit") }
     let .Some(c) = dwg_read_bounded(input,134217728,262144) else { fail drawing_error("Expected a complete AC1032 DWG container") }
-    let db = dw_database(c,input.len())?
-    let d = DwDrawing { geometry,claimed:Vec.filled(db.records.len(),0) }
+    let db = dw_database(c,input.len(),true,part.geometry && (part.ole_objects || part.ole_pictures))?
+    let d = DwDrawing { geometry:part.geometry,part:move part,claimed:Vec.filled(db.records.len(),0) }
     let o = DxJson {}
     o.num("format",1.0)
     o.text("sha256",std.enc.hex_str_in(std.crypto.sha256(input),.Lower))
@@ -161,6 +177,8 @@ priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
     o.put("header",dw_header(db)?)
     let kinds = ["LAYER","LTYPE","STYLE","DIMSTYLE","MLEADERSTYLE","TABLESTYLE","IMAGEDEF","PDFDEFINITION"]
     let keys = ["layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","images","underlays"]
+    let styles:Vec<str> = []
+    let dims:Vec<str> = []
     for i in 0..kinds.len() {
         let values: Vec<str> = []
         let controls = ["layerControl","linetypeControl","styleControl","dimstyleControl","ACAD_MLEADERSTYLE","ACAD_TABLESTYLE","ACAD_IMAGE_DICT","ACAD_PDFDEFINITIONS"]
@@ -186,6 +204,10 @@ priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
             }
         }
         o.array(keys[i],values)
+        if d.part.active {
+            if i==2 { styles=move values }
+            else if i==3 { dims=move values }
+        }
     }
     for r in db.records {
         if r.key=="DICTIONARYVAR" && db.name(r.n("handle"))?=="PDFFRAME" {
@@ -204,12 +226,21 @@ priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
     if control.key!="BLOCK_CONTROL" { fail drawing_error("Invalid DWG block control") }
     let handles:Vec<f64> = []
     for entry in control.list("entries") { handles.push(entry.x) }
-    for key in ["modelSpace","paperSpace"] { handles.push(control.n(key)) }
+    // All paper windows and block bounds must be known before deciding
+    // whether to spend geometry budget on a model entity.
+    handles.push(control.n("modelSpace"))
+    handles.push(control.n("paperSpace"))
+    dw_field_inventory(mut d,db,handles)?
+
     for handle in handles {
         let record = db.records[d.claim(db,handle)?]
         if record.key!="BLOCK_RECORD" { fail drawing_error("Invalid DWG block entry") }
+        if d.part.active && handle==control.n("modelSpace") {
+            dw_select(mut d,db,handles,styles,dims)?
+        }
         dw_block(mut d,db,record)?
     }
+    d.part.describe(mut o)
     if d.model.is_empty() { fail drawing_error("Missing DWG model space") }
     d.sheets.sort_by() { a,b => if a.tab<b.tab { .Less } else if a.tab>b.tab { .Greater } else { .Equal } }
     let layouts: Vec<str> = []
@@ -220,11 +251,14 @@ priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
     o.array("layouts",layouts)
     if !d.active.is_empty() { o.put("opensAt",d.active) }
     o.put("edits",dw_edits(db)?)
-    o.put("fields","[]")
-    o.put("otherFields","{}")
+    dx_finish_fields(mut o,mut d.fields,d.field_index)
     o.put("unread","{\"entities\":{},\"objects\":{},\"malformed\":{}}")
     if o.fields.len()+2 > 67108864 { fail drawing_error("DWG read exceeds 64 MiB output limit") }
     o.json()
+}
+
+priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
+    dw_read_part(input, ReadPart { geometry,field_text:false })?
 }
 
 pub fn import_dwg(input:[u8]) -> str fails { DrawingError } { dw_read(input,false)? }
