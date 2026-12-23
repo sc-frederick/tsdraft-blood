@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createDrawing, dwgEditor, dxfEditor, editDrawing, toDWG, toDXF } from "../src/index.ts";
+import { frameData, frameFile } from "../test/ole-drawing.ts";
 import { timeLimit } from "../test/time-limit.ts";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
@@ -147,6 +148,44 @@ try {
   const drawing = d.build();
   await check("dxf", dxfEditor, new TextEncoder().encode(toDXF(drawing)));
   await check("dwg", dwgEditor, toDWG(drawing));
+
+  // The edit callback receives geometry only, but its preview must retain
+  // the optional bitmap. Compare the full preview with the saved plan.
+  const framed = new TextEncoder().encode(frameFile(frameData()));
+  const framedRead = await dxfEditor.read(framed, undefined, undefined, true);
+  const frameHeader = { file: "frame.dxf", sha256: framedRead.sha256, name: "Image" };
+  const line = framedRead.model.entities.find((e) => e.kind === "line").handle;
+  const moveLine = `e.move([${JSON.stringify(line)}], { by: [1, 2] });`;
+
+  const framedEdit = editDrawing(frameHeader, (e) => {
+    e.move([line], { by: [1, 2] });
+  }).build(framedRead);
+
+  put("frame.dxf", framed);
+  put("frame.json", JSON.stringify(framedEdit));
+  put(
+    "frame.ts",
+    load +
+      `export default editDrawing(${JSON.stringify(frameHeader)}, (e, r) => {
+    const frame = r.model.entities.find(x => x.kind === "ole-frame");
+    if (!frame || "bitmap" in frame || "object" in frame) throw new Error("Preview payload changed builder input");
+    ${moveLine}
+  });`,
+  );
+  const fromPlan = invoke(["render", "frame.dxf", "--edit", "frame.json", "--out", "images"]);
+
+  const fromCode = invoke([
+    "render",
+    "frame.ts",
+    "--input",
+    "edit-module",
+    "--out",
+    "module-images",
+  ]);
+
+  const svg = readFileSync(fromCode.outputs.svg, "utf8");
+  assert.match(svg, /data:image\/png;base64,/);
+  assert.equal(svg, readFileSync(fromPlan.outputs.svg, "utf8"));
 
   const entry = "problem.ts";
   const render = ["render", entry, "--input", "edit-module"];
