@@ -151,6 +151,35 @@ function checkNestedText(check, base) {
   );
 }
 
+function checkStandards(check, drawing) {
+  const base = BUILT_IN_STANDARD;
+
+  // A supplied object must pass the same adoption checks as parsed JSON.
+  // The ordinary drawing diagnostics retain their builder sites and order.
+  for (const standard of [
+    5,
+    null,
+    {},
+    { hash: null, chain: [null], extends: base },
+    { hash: "x", chain: [] },
+    { ...base, hash: "stale" },
+    { ...base, chain: [{ id: "old", version: "1" }] },
+    { ...base, extends: base },
+    { ...base, minTextHeight: 0.07 },
+    { ...base, layers: 3 },
+    { ...base, layers: { A: { color: "red", pen: false } } },
+    { ...base, layers: { A: {} } },
+    { ...base, layers: { A: { color: 1 }, a: { color: 2 } } },
+    { ...base, minTextHeight: -1 },
+    { ...base, fontFiles: ["../bad.ttf", "bad.txt"] },
+  ]) {
+    const found = check(drawing, { standard }, "tsdraft_output");
+    assert.equal(found.at(-1).rule, "standard");
+    assert.ok(found.some((d) => d.call));
+    check(drawing, { standard, sheets: [], version: "R12" }, "tsdraft_output");
+  }
+}
+
 export function checkLintLive(call) {
   const completed = [];
 
@@ -289,6 +318,7 @@ export function checkLintLive(call) {
   assert.deepEqual(api.lint(repeated), lint(repeated));
   assert.deepEqual(decode(api.fromJSON, repeated), decode(fromJSON, repeated));
 
+  checkStandards(check, invalid);
   checkNestedText(check, base);
   checkViews(check);
 }

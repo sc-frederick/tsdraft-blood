@@ -1,0 +1,167 @@
+// The resolver stops at its first failure. Only on that path, walk the
+// document schema in input order to recover the first error and the count
+// readDocument reports. If a check has no exact explanation here, decline
+// the entire summary. A failed resolution never becomes an accepted input.
+namespace tsdraft
+
+priv struct StandardProblems {
+    priv count: u64 = 0
+    priv shown: Vec<str> = []
+    priv left: u64 = 100000
+    priv complete: bool = true
+}
+
+priv fn StandardProblems.add(mut problems: StandardProblems, path: str, message: str) {
+    problems.count += 1
+    if problems.count <= 10 {
+        problems.shown.push(if path.is_empty() { message.clone() } else { "$path: $message" })
+    }
+}
+
+priv fn standard_problem_message(problems: StandardProblems) -> str {
+    let count = if problems.count == 1 { "1 problem" } else { "${problems.count} problems" }
+    let text = "The standard has $count:"
+    for line in problems.shown { text.push("\n- $line") }
+    if problems.count > 10 { text.push("\n- and ${problems.count-10} more") }
+    move text
+}
+
+priv fn standard_shape_summary(input: std.json.DocNode, schema: std.json.DocNode) -> Option<str> {
+    let problems = standard_problems(input,schema,true) ?? return .None
+    let more = match problems.count {
+        1 => "",
+        2 => ", and 1 more problem",
+        _ => ", and ${problems.count-1} more problems",
+    }
+    .Some("${problems.shown[0]}$more")
+}
+
+priv fn standard_problems(input: std.json.DocNode,schema: std.json.DocNode,adopted: bool) -> Option<StandardProblems> {
+    if input.raw_bytes().len() > 4194304 { return .None }
+    let problems = StandardProblems {}
+    standard_explain(input,schema,"","The standard",adopted,mut problems)
+    if !problems.complete || problems.count == 0 { return .None }
+    .Some(move problems)
+}
+
+// Only fields of the fixed schema are followed. An embedded drawing is
+// opaque at this stage. Its own checks belong to resolution.
+priv fn standard_explain(n: std.json.DocNode,spec: std.json.DocNode,path: str,field: str,
+    adopted: bool,mut problems: StandardProblems) {
+    if problems.left == 0 || path.len()>4096 { problems.complete=false; return }
+    problems.left -= 1
+    let kind = cad_str(spec,"kind")
+    if kind == "record" {
+        if !n.is_object() { problems.add(path,"$field $MODEL_PLAIN"); return }
+        let before = problems.count
+        let fields = cad_field(spec,"fields")
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            if adopted && (f.key_eq("hash") || f.key_eq("chain")) { continue }
+            let name = f.key_str()
+            let at = if path.is_empty() { name.clone() } else { "$path.$name" }
+            if name == "\x24comment" {
+                if !f.value.is_str() { problems.add(at,"\x24comment must be a string") }
+                continue
+            }
+            // Unknown-field wording depends on the running package version
+            // and the URL of the document's schema.
+            let child = fields.get(name) ?? { problems.complete=false; return }
+            standard_explain(f.value,child,at,name,false,mut problems)
+            if !problems.complete { return }
+        }
+        let alone = path.is_empty() && n.get("extends").is_none()
+        let required = fields.fields()
+        while required.next(fields) is .Some(f) {
+            let name = f.key_str()
+            if n.get(name).is_some() { continue }
+            let at = if path.is_empty() { name.clone() } else { "$path.$name" }
+            if cad_bool(f.value,"required") {
+                let what = cad_str(spec,"what")
+                if what.is_empty() || what.byte(0) < 'a' || what.byte(0) > 'z' { problems.complete=false; return }
+                let title = "${std.text.from_scalar(what.byte(0).to_u32()-32)}${what[1..what.len()]}"
+                problems.add(at,"$title must have the field ${std.json.encode(name)}")
+            } else if alone && cad_bool(f.value,"root") {
+                problems.add(at,"A standard that extends nothing must have the field ${std.json.encode(name)}")
+            }
+        }
+        if before == problems.count && !standard_record_problem(cad_str(spec,"name"),n).is_empty() { problems.complete=false }
+        return
+    }
+    if kind == "map" {
+        if !n.is_object() { problems.add(path,"$field $MODEL_PLAIN"); return }
+        if n.len()>problems.left { problems.complete=false; return }
+        let element = cad_field(spec,"element")
+        let nullable = cad_bool(spec,"nullable")
+        let names: std.BTreeMap<str,str> = std.BTreeMap.new()
+        for m in model_members(n) {
+            let name = m.key
+            if name.len()>512 || !standard_key_problem(field,name).is_empty() { problems.complete=false; return }
+            let label = std.json.encode(name)
+            let at = "$path[$label]"
+            if field != "fields" {
+                let key = standard_key(field,name)
+                if names.get_cloned(key) is .Some(first) {
+                    if field!="layers" && field!="linetypes" { problems.complete=false; return }
+                    let what = if field=="layers" { "layer" } else { "linetype" }
+                    problems.add(at,"The standard already has a $what of this name, as ${std.json.encode(first)}. The leading CAD app takes the two names for one")
+                } else { names.insert(move key,name.clone()) }
+            }
+            let cursor = m.cursor
+            let entry = cursor.next(n) ?? { problems.complete=false; return }
+            if nullable && entry.value.is_null() { continue }
+            standard_explain(entry.value,element,at,label,false,mut problems)
+            if !problems.complete { return }
+        }
+        return
+    }
+    if kind == "drawing" {
+        if !n.is_str() && !n.is_object() { problems.add(path,"$field must be a drawing as JSON, or a string that names one") }
+        return
+    }
+    if kind == "extends" {
+        if !n.is_str() && !n.is_object() && !n.is_array() { problems.add(path,"$field must be a standard, or a string that names one") }
+        return
+    }
+    if kind == "string" && !n.is_str() { problems.add(path,"$field must be a string"); return }
+    if kind == "number" && n.as_f64().is_none() { problems.add(path,"$field must be a finite number"); return }
+    if kind == "boolean" && !n.is_bool() { problems.add(path,"$field must be true or false"); return }
+    if kind == "numbers" && (!n.is_array() || !model_tuple(n,n.len())) {
+        problems.add(path,"$field must be an array of finite numbers")
+        return
+    }
+    if kind == "font-files" {
+        if !n.is_array() || n.len()>64 {
+            problems.add(path,"fontFiles must be a list of up to 64 TrueType files")
+            return
+        }
+        let it = n.elems()
+        let i = 0u64
+        while it.next(n) is .Some(file) {
+            if !standard_font_file(file.as_str() ?? "") {
+                problems.add("${path}[$i]","Use a project-relative .ttf file such as type/Notes.ttf")
+            }
+            i += 1
+        }
+        return
+    }
+    if kind == "numbers" && spec.get("size") is .Some(size) && size.as_f64() != .Some(n.len().to_f64()) {
+        problems.add(path,if size.as_f64() == .Some(2.0) { "A point is two numbers: [x, y]" }
+            else { "A box is four numbers: [left, bottom, right, top]" })
+        return
+    }
+    if (try standard_scalar(n,spec,field,path,kind)).is_err() {
+        let message = match field {
+            "id" => "A standard's id has 1 to 128 characters, each a letter A to Z or a to z, a digit, ., -, _, @ or /",
+            "version" => "A standard's version has 1 to 64 characters, none of them a control character or a character above U+FFFF",
+            "label" => "A scale's label has 1 to 64 characters, none of them a control character or a character above U+FFFF",
+            "paperUnits" => "paperUnits must be \"in\" or \"mm\"",
+            "sheetFiles" => "sheetFiles must be \"one-drawing\" or \"sheet-per-file\"",
+            "issueSize" => "issueSize must be \"full\" or \"half\"",
+            "color" => "A layer color must be a color index, an integer from 1 to 255",
+            "minTextHeight" | "height" => lint_size(n.as_f64() ?? 0.0),
+            _ => { problems.complete=false; return },
+        }
+        problems.add(path,message)
+    }
+}
