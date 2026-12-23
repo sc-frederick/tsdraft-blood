@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { createDrawing, toSVG } from "../src/index.ts";
+import { createDrawing, toSVG, toPDF } from "../src/index.ts";
 import sitePlan from "../examples/site-plan.ts";
 import permitSet, { xrefs } from "../examples/plan-set/set.ts";
 import { toSVG as render } from "./render.mjs";
+import { modelViews } from "./views.mjs";
 
 export function checkRender(engine) {
   assert.notEqual(engine.toSVG, toSVG);
@@ -80,6 +81,72 @@ export function checkRender(engine) {
   }
 
   assert.equal(render(drawing, { layout: "A" }, refused), toSVG(drawing, { layout: "A" }));
+
+  // The renderer may retain geometry only for adjacent sheets in one plot.
+  // Declining an index must restart the sheet using the drawing's own walk.
+  let requests = 0;
+
+  const decline = (name) => {
+    if (name === "tsdraft_views") requests++;
+
+    return undefined;
+  };
+
+  const views = modelViews(decline);
+  const args = { layout: "A" };
+  assert.equal(
+    render(drawing, args, decline, undefined, views(drawing, args)),
+    toSVG(drawing, args),
+  );
+  assert.equal(requests, 1);
+
+  const source = createDrawing({ units: "in" });
+  source.xref("Base", "base.dwg");
+  source.insert("Base", [0, 0]);
+
+  for (const name of ["Left", "Right"]) {
+    source.layout(name, { paper: "ANSI A" }, (page) => {
+      page.viewport([1, 1], 4, 4, { center: [name === "Left" ? 0 : 50, 0], ratio: 1 });
+    });
+  }
+
+  const sheet = source.build();
+  const near = { Base: createDrawing().circle([0, 0], 1).build() };
+  const far = { Base: createDrawing().circle([50, 0], 1).build() };
+
+  const sheets = [
+    { drawing: sheet, layout: "Left", xrefs: near },
+    { drawing: sheet, layout: "Right", xrefs: far },
+    { drawing, layout: "A" },
+    { drawing: sheet, layout: "Right", xrefs: near },
+    { drawing: sheet, layout: "Left", xrefs: near },
+  ];
+
+  assert.deepEqual(engine.toPDF(sheets), toPDF(sheets));
+
+  for (const size of [0.25, { percent: 6 }]) {
+    const trial = createDrawing({ pointStyle: { figure: "cross", circle: true, size } });
+    trial.block("MARK", {}, () => trial.point([0, 0]));
+    trial.layer("GRID", { color: 4 }, () => {
+      for (let i = -20; i <= 20; i++) {
+        trial.line([i, 7], [i, -7]);
+        trial.arc([i, i / 2], 0.2, 80, 135);
+        trial.insert("MARK", [i + 0.1, 1.9], { scale: [-3, 2] });
+      }
+    });
+
+    for (const angle of [0, 30, 90, 215]) {
+      trial.layout("Sheet-" + angle, { paper: "ANSI A" }, (page) => {
+        page.viewport([0, 0], 4, 4, { center: [0, 0], ratio: 1, twist: angle });
+        page.viewport([4, 0], 4, 4, { center: [1, 1], ratio: 2, frozenLayers: ["GRID"] });
+      });
+    }
+
+    const model = trial.build();
+    assert.deepEqual(engine.toPDF(model), toPDF(model));
+    model.entities[0].from[0] = 0;
+    assert.deepEqual(engine.toPDF(model), toPDF(model));
+  }
 
   const points = Array.from({ length: 4096 }, (_, i) => [i + 0.0078125, i / 3]);
   const path = { kind: "polyline", points, layer: "0", closed: true };

@@ -1,6 +1,7 @@
 import { sweep } from "../src/drawing.ts";
 import { filled } from "../src/shape.ts";
 import { renderSvg } from "../src/svg.ts";
+import { declinedView } from "./views.mjs";
 
 // Each record starts with kind, matrix length, sweep flag, large-arc flag,
 // and a little-endian u32 point count. All following numbers are LE doubles.
@@ -93,8 +94,16 @@ function renderBatch(items, call, decoder) {
   return tags.length === items.length ? tags : undefined;
 }
 
-export function toSVG(drawing, options, call, parse) {
+export function toSVG(drawing, options, call, parse, views) {
   const decoder = new TextDecoder();
 
-  return renderSvg(drawing, options, (items) => renderBatch(items, call, decoder), parse);
+  const render = (items) => renderBatch(items, call, decoder);
+
+  try {
+    return renderSvg(drawing, options, render, parse, views);
+  } catch (error) {
+    if (error !== declinedView) throw error;
+
+    return renderSvg(drawing, options, render, parse);
+  }
 }

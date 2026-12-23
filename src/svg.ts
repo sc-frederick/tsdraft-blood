@@ -901,12 +901,35 @@ interface Primitive {
 /** One SVG opening tag through its geometry attributes per solid, in drawing order. */
 type GeometryRenderer = (items: readonly Primitive[]) => readonly string[] | undefined;
 
+interface BoxedModelItem {
+  readonly shown: [number, Entity];
+  readonly box: readonly [number, number, number, number];
+  readonly slack: number;
+  readonly figure: FigureReach;
+}
+
+interface ViewIndex {
+  readonly count: number;
+  select(rect: readonly number[], pen: number, reach: number): [number, Entity][];
+}
+
+/** The same model can be seen through many viewports in a single plot. */
+interface ModelViews {
+  prepared?: ViewIndex;
+  build(
+    items: readonly [number, Entity][],
+    measure: (shown: [number, Entity]) => BoxedModelItem | undefined,
+    relative: boolean,
+  ): ViewIndex | undefined;
+}
+
 /** Supply a geometry renderer for one picture. Reads keep their fragment-aware walk. */
 export function renderSvg(
   drawing: Drawing | DrawingRead,
   options: SvgOptions | ReadSvgOptions = {},
   render?: GeometryRenderer,
   parse = parseParagraph,
+  model?: ModelViews,
 ): string {
   if (isDrawingRead(drawing)) {
     // SAFETY: the overloads give a read the options of a read, and a drawing a drawing's.
@@ -914,7 +937,7 @@ export function renderSvg(
   }
 
   // SAFETY: as above: what is not a read is a drawing, given a drawing's options.
-  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render, parse);
+  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render, parse, model);
 }
 
 /** A picture of a drawing `toSVG` draws in full, with its pieces kept in `parts`. */
@@ -944,6 +967,7 @@ export function svgWithin(
   collected?: PictureParts,
   render?: GeometryRenderer,
   parse = parseParagraph,
+  model?: ModelViews,
 ): string {
   const xrefs = referencedByKey(drawing, options.xrefs);
 
@@ -2569,16 +2593,32 @@ export function svgWithin(
    * reach past its box, as one that hangs below the baseline does, and so may the texts of a
    * block.
    */
-  let boxed:
-    | {
-        shown: [number, Entity];
-        box: readonly [number, number, number, number];
-        slack: number;
-        figure: FigureReach;
-      }[]
-    | undefined;
-
+  let indexed = model?.prepared;
+  let boxed: BoxedModelItem[] | undefined;
   const figures = figureReaches(drawing);
+
+  const measureModel = (shown: [number, Entity]): BoxedModelItem | undefined => {
+    const box = boxOf([shown[1]], (e) => entityAt(shown[0], e, "model space"));
+
+    if (!box) return undefined;
+
+    const lettered =
+      shown[1].kind === "text" ||
+      shown[1].kind === "paragraph" ||
+      shown[1].kind === "insert" ||
+      isDimension(shown[1]) ||
+      shown[1].kind === "leader";
+
+    const slack = lettered
+      ? Math.max(box[2] - box[0], box[3] - box[1])
+      : // The lines of a missing file reach from the page's corner past its box.
+        shown[1].kind === "underlay"
+        ? missingReach(shown[1])
+        : 0;
+
+    return { shown, box, slack, figure: figures(shown[1]) };
+  };
+
   /** How many times model space has been looked through. */
   let views = 0;
 
@@ -2592,36 +2632,39 @@ export function svgWithin(
     where: string,
     height: number,
   ): [number, Entity][] => {
-    if (!boxed) {
-      boxed = shownOf(drawing.entities).flatMap((shown) => {
-        const box = boxOf([shown[1]], (e) => entityAt(shown[0], e, "model space"));
-
-        if (!box) return [];
-
-        const lettered =
-          shown[1].kind === "text" ||
-          shown[1].kind === "paragraph" ||
-          shown[1].kind === "insert" ||
-          isDimension(shown[1]) ||
-          shown[1].kind === "leader";
-
-        const slack = lettered
-          ? Math.max(box[2] - box[0], box[3] - box[1])
-          : // The lines of a missing file reach from the page's corner past its box.
-            shown[1].kind === "underlay"
-            ? missingReach(shown[1])
-            : 0;
-
-        return [{ shown, box, slack, figure: figures(shown[1]) }];
-      });
-    }
-
-    if (++views > FREE_VIEWS && !spend(Math.floor(boxed.length / 64))) refuse(where);
-    // A point's figure reaches past its point, by a share of the view for a relative size.
-    const reach = pointReach(pointStyle, height) ?? 0;
     const relative = !isNumber(pointStyle.size);
 
-    return boxed
+    if (!indexed && !boxed) {
+      const before = work;
+      const shown = shownOf(drawing.entities);
+
+      indexed = model?.build(shown, measureModel, relative);
+
+      // Share only a completed projection of the model. A walk that spent
+      // units placing table cells or exceeded the free depth of an insert
+      // must be accounted for afresh against each picture's limits.
+      if (indexed && model && work === before && !boxes?.walked) model.prepared = indexed;
+
+      if (!indexed) {
+        boxed = [];
+
+        for (const item of shown) {
+          const measured = measureModel(item);
+
+          if (measured) boxed.push(measured);
+        }
+      }
+    }
+
+    const count = indexed?.count ?? boxed!.length;
+
+    if (++views > FREE_VIEWS && !spend(Math.floor(count / 64))) refuse(where);
+    // A point's figure reaches past its point, by a share of the view for a relative size.
+    const reach = pointReach(pointStyle, height) ?? 0;
+
+    if (indexed) return indexed.select(rect, pen, reach);
+
+    return boxed!
       .filter(({ box: b, slack, figure }) => {
         const by = pen + slack + reach * (relative ? figure.relative : figure.absolute);
 

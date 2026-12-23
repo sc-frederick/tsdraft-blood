@@ -4,6 +4,7 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
+import { modelViews } from "./views.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
@@ -45,6 +46,7 @@ export const symbols = [
   "tsdraft_dxf_read",
   "tsdraft_edit_dxf",
   "tsdraft_render",
+  "tsdraft_views",
   "tsdraft_dxf_r2018",
   "tsdraft_pdf",
 ];
@@ -99,6 +101,7 @@ export function createEngine(call) {
   // Sheet labels, dimensions and table cells repeat across viewports. Keep
   // parsed codes private to one plot. Layout still uses each instance's style.
   function renderer() {
+    const views = modelViews(call);
     const labels = new Map();
     let remaining = 65536;
 
@@ -117,7 +120,7 @@ export function createEngine(call) {
       return parsed;
     }
 
-    return (drawing, options) => toSVG(drawing, options, call, parse);
+    return (drawing, options) => toSVG(drawing, options, call, parse, views(drawing, options));
   }
 
   function assembly() {

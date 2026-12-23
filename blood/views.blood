@@ -1,0 +1,97 @@
+// A sheet has several views. Preserve model order and err on the side
+// of drawing where the widest pen or a letter can meet a clip edge.
+namespace tsdraft
+
+@derive(Copy)
+pub struct ViewRect {
+    pub left: f64
+    pub bottom: f64
+    pub right: f64
+    pub top: f64
+}
+
+pub fn ViewRect.reaches(box: ViewRect, view: ViewRect, by: f64) -> bool {
+    box.left - by <= view.right && box.right + by >= view.left
+        && box.bottom - by <= view.top && box.top + by >= view.bottom
+}
+
+priv fn view_value(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn view_rect(data: [u8], at: u64) -> ViewRect {
+    ViewRect {
+        left: view_value(data, at),
+        bottom: view_value(data, at + 8),
+        right: view_value(data, at + 16),
+        top: view_value(data, at + 24),
+    }
+}
+
+// Each row is an XYXY box, slack and point figure multiplier. Two
+// negative slack values pass the primitive geometry directly, avoiding
+// the allocation of a host box for every line, arc and circle.
+priv fn view_match(data: [u8], at: u64, view: ViewRect, pen: f64, point: f64) -> bool {
+    let slack = view_value(data, at + 32)
+    let b = view_rect(data, at)
+    if slack == -1.0 {
+        let bounds = ViewRect {
+            left: b.left.min(b.right), bottom: b.bottom.min(b.top),
+            right: b.left.max(b.right), top: b.bottom.max(b.top)
+        }
+        return bounds.reaches(view, pen)
+    }
+    if slack == -2.0 {
+        // Arcs count their full circle.
+        let r = b.right.abs()
+        let bounds = ViewRect {
+            left: b.left - r, bottom: b.bottom - r,
+            right: b.left + r, top: b.bottom + r
+        }
+        return bounds.reaches(view, pen)
+    }
+    b.reaches(view, pen + slack + point * view_value(data, at + 40))
+}
+
+/// The first six LE doubles hold the viewport box, pen reach and
+/// point reach. Return the count and zero-based row indices as LE u32.
+@export("tsdraft_views")
+pub fn visible_rows(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 48 || data.len() % 48 != 0 || out.len() < 4 { return 0 }
+    let count = data.len() / 48 - 1
+    if count > 0x3ffffffe { return 0 }
+    let view = view_rect(data, 0)
+    let pen = view_value(data, 32)
+    let point = view_value(data, 40)
+    let seen: u64 = 0
+    for i in 0..count {
+        if view_match(data, 48 + i * 48, view, pen, point) {
+            if out.len() - seen * 4 < 8 { return 0 }
+            std.bytes.store_u32_le_slice(mut out, 4 + seen * 4, i.to_u32())
+            seen += 1
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, 0, seen.to_u32())
+    (4 + seen * 4).to_u32()
+}
+
+test "viewport edges, reversed lines, circles, letter overhang and scaled point figures" {
+    let values = [
+        0.0f64, 0.0, 10.0, 10.0, 0.5, 2.0,
+        15.0, 1.0, 10.5, 1.0, -1.0, 0.0,
+        11.0, 2.0, 12.0, 3.0, 0.0, 0.0,
+        13.5, 3.0, 3.0, 0.0, -2.0, 0.0,
+        12.0, 4.0, 13.0, 4.0, 1.5, 0.0,
+        16.5, 4.0, 16.5, 4.0, 0.0, 3.0,
+        -4.50001, 3.0, 4.0, 0.0, -2.0, 0.0
+    ]
+    let data = [0u8; 336]
+    for i in 0..values.len() { std.bytes.store_u64_le_slice(mut data, i * 8, values[i].to_bits()) }
+    let out = [0u8; 20]
+    assert visible_rows(data, mut out) == 20
+    assert out[0] == 4 && out[4] == 0 && out[8] == 2 && out[12] == 3 && out[16] == 4
+    assert visible_rows(data, mut out[0..19]) == 0
+    assert visible_rows(data[0..335], mut out) == 0
+    assert visible_rows(data[0..0], mut out) == 0
+    assert visible_rows(data[0..48], mut out) == 4 && out[0] == 0
+}
