@@ -1,3 +1,5 @@
+> **tsdraft-blood** is an experimental fork. See the [Blood setup](blood/README.md) and [agent guide](AGENTS.md). The TypeScript library below remains the reference implementation.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Surfside-Software/tsdraft/main/docs/assets/tsdraft-logo-dark.svg">
   <img src="https://raw.githubusercontent.com/Surfside-Software/tsdraft/main/docs/assets/tsdraft-logo-light.svg" alt="tsdraft" width="292" height="64">
