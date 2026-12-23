@@ -5,6 +5,7 @@ import * as reference from "../src/index.ts";
 import site from "../examples/site-plan.ts";
 import { readOperations } from "./read-operations.mjs";
 import { checkLiveDXF } from "./check-live-rewrite-dxf.mjs";
+import { checkRewritePolicy } from "./check-live-rewrite-policy.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 
@@ -202,8 +203,22 @@ export async function checkLiveRewrite(call) {
       fallback = 0;
 
     let decline = false;
+    let declineSupport = false;
+    let deferLint = false;
+    const policy = [];
 
     function invoke(symbol, ...args) {
+      if (symbol === "tsdraft_rewrite_supported") {
+        if (declineSupport) return;
+
+        if (deferLint) args[0][5] = 1;
+        const result = call(symbol, ...args);
+        assert.equal(result?.length, 2);
+        policy.push(result[0]);
+
+        return result;
+      }
+
       if (dwg || symbol !== "tsdraft_rewrite_dxf_read")
         assert.equal(symbol, "tsdraft_rewrite_" + format);
       attempts++;
@@ -352,7 +367,16 @@ export async function checkLiveRewrite(call) {
       },
     };
 
+    const checked = policy.length;
     compare(live.edit, bytes, broken, read, false);
+    assert.equal(policy.length, checked + 1);
+    assert.equal(policy.at(-1), 3, "combined lint must refuse the missing layer");
+    deferLint = true;
+    compare(live.edit, bytes, broken, read, false);
+    assert.equal(policy.at(-1), 2, "host lint must also refuse the missing layer");
+    compare(live.edit, bytes, normal, read);
+    assert.equal(policy.at(-1), 2, "a clean host lint still allows a rewrite");
+    deferLint = false;
     const publicRead = await engine["read" + api](bytes, { geometry: true });
     compare(write, bytes, normal, publicRead);
     compare(live.edit, bytes, normal, read);
@@ -378,7 +402,10 @@ export async function checkLiveRewrite(call) {
       .editDrawing(source(read, format), (e) => e.move([handle], { by: [1.25, -2] }))
       .build(read);
 
+    const beforeMove = policy.length;
     compare(live.edit, bytes, move, read);
+    assert.equal(policy.length, beforeMove + 1);
+    assert.equal(policy.at(-1), 1, "ordinary move uses the combined lint pass");
 
     const moveHandles = (...handles) => ({
       ...move,
@@ -392,6 +419,8 @@ export async function checkLiveRewrite(call) {
       moveHandles("bad-handle"),
     ])
       compare(live.edit, bytes, bad, read, false);
+
+    assert.equal(policy.at(-1), 0);
 
     const only = {
       areas: [
@@ -415,8 +444,10 @@ export async function checkLiveRewrite(call) {
       compare(live.edit, bytes, { ...normal, ...fields }, read, false);
     compare(live.edit, bytes, { ...normal, ratio: 10 }, read);
     compare(live.edit, bytes, { ...normal, revision: { number: "B" } }, read);
+    const beforeForeign = policy.length;
     compare(live.edit, bytes, normal, { ...read }, false);
     compare(live.edit, bytes, normal, await editor.read(new Uint8Array(bytes)), false);
+    assert.equal(policy.length, beforeForeign, "foreign reads must not reach the policy");
     const area = await live.read(bytes, only);
     compare(live.edit, bytes, normal, area, false);
     compare(live.edit, bytes, { ...normal, only }, area);
@@ -683,7 +714,11 @@ export async function checkLiveRewrite(call) {
     const first = compare(live.edit, mixed, make(addAcrossSpaces), whole);
     const previous = await live.read(first);
     const again = make(addAcrossSpaces, previous);
+    checkRewritePolicy(call, dwg, read, move, previous, again);
+    const beforeReplay = policy.length;
     const repeated = compare(live.edit, first, again, previous);
+    assert.equal(policy.length, beforeReplay + 1);
+    assert.ok([1, 2].includes(policy.at(-1)));
     const redraw = structuredClone(again);
     redraw.additions.model[2].to = [10, 15];
     const revised = await live.read(compare(live.edit, first, redraw, previous));
@@ -793,6 +828,7 @@ export async function checkLiveRewrite(call) {
     const seen = observed;
     observed = 0;
     const start = attempts;
+    const guarded = policy.length;
     assert.deepEqual(live.edit(bytes, getter, read), expected);
     assert.equal(observed, seen);
     assert.equal(attempts, start);
@@ -820,6 +856,7 @@ export async function checkLiveRewrite(call) {
     assert.deepEqual(traps, recorded);
     assert.equal(attempts, start);
 
+    assert.equal(policy.length, guarded, "accessors and proxies must stay on the host");
     const alias = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     alias[bytes.length - 1] ^= 1;
     const count = completed;
@@ -829,6 +866,7 @@ export async function checkLiveRewrite(call) {
 
     const changed = await live.read(bytes);
     const old = changed.model.entities[0].handle;
+    const beforeMutation = policy.length;
     changed.model.entities[0].handle = "BEEF";
     compare(live.edit, bytes, normal, changed, false);
 
@@ -840,6 +878,7 @@ export async function checkLiveRewrite(call) {
     changed.model.entities[0].handle = old;
     changed.layers.find((l) => l.name === "0").locked = true;
     compare(live.edit, bytes, normal, changed, false);
+    assert.equal(policy.length, beforeMutation, "a mutated read must not reach the policy");
     const clean = file(small);
     const fresh = await live.read(clean);
 
@@ -851,6 +890,11 @@ export async function checkLiveRewrite(call) {
       compare(live.edit, held, normal, cached, false);
     }
 
+    declineSupport = true;
+    const beforeDecline = fallback;
+    compare(live.edit, clean, normal, fresh, false);
+    assert.equal(fallback, beforeDecline + 1);
+    declineSupport = false;
     decline = true;
     const prior = [attempts, fallback, reads];
     const wanted = editor.edit(clean, normal, fresh);

@@ -4,9 +4,8 @@
 import { fileOutsideText } from "../src/dimensions.ts";
 import { editableDXF } from "../src/edit/dxf.ts";
 import { checkEdit } from "../src/edit/model.ts";
-import { isPlaceId } from "../src/edit/replaced.ts";
-import { isPlainRecord, isString } from "../src/guards.ts";
-import { layerKey } from "../src/layers.ts";
+import { isPlainRecord } from "../src/guards.ts";
+import { checkDrawingRead } from "../src/read/check.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { isProxy, plainBytes, readBytes, readGuardBytes } from "./dwg-snapshot.mjs";
 import { editInk } from "./edit-ink.mjs";
@@ -16,7 +15,6 @@ import { rewriteBytes, rewriteFallback } from "./rewrite.mjs";
 
 const mb = 1024 * 1024;
 const limit = (dwg) => (dwg ? 64 : 16) * mb;
-const primitives = new Set(["line", "circle", "arc", "polyline", "point", "ellipse"]);
 
 const viewFields = [
   "buffer",
@@ -111,406 +109,39 @@ function unchanged(read, original) {
   );
 }
 
-const maxTargets = 4096;
-const grouped = new Set(["move", "copy", "erase", "stretch"]);
-const single = new Set(["vertices", "change", "viewport"]);
+// Only identities and non-JSON properties are checked here. Blood uses
+// the same parsed plan and snapshot for eligibility and regular edit lint.
+// Only the live lint API can resolve the measured styles on this read.
+function supported(call, plan, original, dwg, edit, read, lintEdit) {
+  const defs = edit?.additions?.definitions;
 
-// Never infer a block by the state of a dynamic reference, a path or a
-// partial read. The writers also check the physical block ownership lists.
-function simpleBlock(blocks, name) {
-  const block = blocks.get(name);
+  if (Array.isArray(defs?.textStyles) && defs.textStyles.some(textFontOf)) return false;
 
-  return block && !block.anonymous && !block.stateOf && !block.other?.["past the limit"];
-}
-
-const dimensions = new Set([
-  "dimension",
-  "radial-dimension",
-  "angular-dimension",
-  "ordinate-dimension",
-  "arc-length-dimension",
-]);
-
-function targetAllowed(s, e, blocks, dwg) {
-  // Moving geometry or editing a note retains the original mark.
-  // A later replacement will see the changed geometry and diagnose it.
   if (
-    e.mark &&
-    !(s.kind === "move" && primitives.has(e.kind)) &&
-    (dwg || s.kind !== "change" || e.kind !== "multileader")
+    Array.isArray(defs?.dimensionStyles) &&
+    defs.dimensionStyles.some((s) => fileOutsideText.has(s))
   )
     return false;
 
-  if (!e.kind) {
-    if (e.turnedView || e.clipBy) return false;
-
-    return (
-      s.kind === "viewport" ||
-      (s.kind === "move" && Array.isArray(s.transform?.by) && Object.keys(s.transform).length === 1)
-    );
-  }
-
-  if (s.kind === "viewport") return false;
-
-  if (s.kind === "vertices") return e.kind === "polyline";
-
-  if (s.kind === "stretch")
-    return e.kind === "line" || e.kind === "polyline" || (!dwg && e.kind === "text");
-
-  if (s.kind === "change" && (s.changes?.move || s.changes?.boxHeight !== undefined)) return false;
-
-  if (s.transform?.mirror) {
-    if (primitives.has(e.kind)) return true;
-
-    if (!dwg && e.kind === "spline") return !e.periodic && !e.weights;
-  } else {
-    if (!dwg) {
-      if (e.kind === "multileader") return true;
-
-      if (e.kind === "image" || e.kind === "underlay")
-        return s.kind === "move" || s.kind === "erase";
-
-      if (dimensions.has(e.kind)) return s.kind !== "change";
-
-      if (e.kind === "ole-frame") return s.kind === "copy";
-    }
-
-    if (e.kind === "hatch") return !e.associative;
-
-    if (e.kind === "spline") return !e.periodic && !e.weights;
-  }
-
-  const justified = !dwg || Array.isArray(s.transform?.mirror);
-
-  if (e.kind === "text")
-    return !dwg || (e.startFrom === "file" && (justified || (!e.align && !e.valign)));
-
-  if (e.kind === "mtext") return !e.fieldText && !(s.transform?.mirror && e.columns);
-
-  if (e.kind === "insert") {
-    const block = blocks.get(e.block);
-
-    const anonymousCopy =
-      !dwg &&
-      s.kind === "copy" &&
-      block?.anonymous &&
-      !block.stateOf &&
-      !block.other?.["past the limit"];
-
-    return (
-      (anonymousCopy || simpleBlock(blocks, e.block)) &&
-      !e.array &&
-      !e.clip &&
-      !e.attributes?.some((a) => a.paragraph || (!justified && (a.align || a.valign)))
-    );
-  }
-
-  return primitives.has(e.kind);
-}
-
-// Require exactly one match per target, across both model and paper space.
-// A repeated handle in the read is ambiguous even if its first use fits.
-function matchTargets(read, targets, allowed) {
-  if (!targets.size) return true;
-  const seen = new Set();
-
-  function match(entities, space) {
-    for (const e of entities) {
-      const target = targets.get(e.handle);
-
-      if (!target) continue;
-
-      if (seen.has(e.handle) || !allowed(target, e, space)) return false;
-      seen.add(e.handle);
-    }
-
-    return true;
-  }
-
-  if (!match(read.model.entities, "")) return false;
-
-  for (const layout of read.layouts) {
-    if (!layout.entities) continue;
-
-    if (!match(layout.entities, layout.name) || !match(layout.viewports, layout.name)) return false;
-  }
-
-  return seen.size === targets.size;
-}
-
-// Collect only the handles the plan actually needs. A file can have many
-// more entities than an edit, and block contents are never direct targets.
-function statementsSupported(statements, read, blocks, dwg, remaining) {
-  const targets = new Map();
-  const layers = new Set();
-  let needsMetrics = false;
-
-  for (const s of statements) {
-    if (s?.kind === "layer") {
-      if (layers.has(s.name)) return false;
-      layers.add(s.name);
-      remaining--;
-      continue;
-    }
-
-    if (!single.has(s?.kind) && !grouped.has(s?.kind)) return false;
-
-    if (s.transform?.mirror || (!dwg && (s.kind === "change" || s.kind === "stretch")))
-      needsMetrics = true;
-    const handles = single.has(s.kind) ? [s.handle] : s.handles;
-
-    if (!Array.isArray(handles) || !handles.length || handles.length > remaining) return false;
-    remaining -= handles.length;
-
-    for (const h of handles) {
-      if (!h || targets.has(h)) return false;
-      targets.set(h, s);
-    }
-  }
-
-  if (needsMetrics && !originalFaces()) return false;
-
-  if (remaining < 0 || read.fields.some((f) => targets.has(f.text.handle))) return false;
-
-  for (const layer of read.layers) {
-    if (!dwg || !layer.xref) layers.delete(layer.name);
-  }
-
-  return !layers.size && matchTargets(read, targets, (s, e) => targetAllowed(s, e, blocks, dwg));
-}
-
-// Require a single intact record, with every listed entity still visible.
-// The writer checks each hash and decides which handles to reuse or retire.
-// A dropped entity and one moving between spaces both lose the old handle.
-function visibleHistory(record, read, dwg) {
-  if (record.additions.length > maxTargets) return false;
-  const handles = new Map();
-
-  for (const { id, handle } of record.additions) {
-    if (id.startsWith("@") && !isPlaceId(id)) continue;
-
-    if (!handle || handles.has(handle)) return false;
-    handles.set(handle, id);
-  }
-
-  return matchTargets(
-    read,
-    handles,
-    (id, e) =>
-      e.mark?.name === record.name &&
-      e.mark.id === id &&
-      e.mark.handle === e.handle &&
-      (primitives.has(e.kind) ||
-        e.kind === "text" ||
-        e.kind === "mtext" ||
-        e.kind === "insert" ||
-        e.kind === "multileader" ||
-        e.kind === "table" ||
-        dimensions.has(e.kind) ||
-        (!dwg && (e.kind === "image" || e.kind === "underlay"))),
-  );
-}
-
-// The standalone reader applies the plan's filter. It must be the same
-// filter the caller saw. Keep unfiltered and filtered reads separate.
-function sameScope(request, held) {
-  if (request === undefined || held === undefined) return request === held;
-  const a = plainBytes(request);
-  const b = plainBytes(held);
-
-  return a && b && a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
-// A path-only edit with no change returns the host's slice of the source.
-// In particular a DXF Buffer still aliases the caller's file in that case.
-function changedPaths(statements, read) {
-  const paths = new Map();
-
-  for (const x of read.xrefs) {
-    const key = layerKey(x.name);
-    paths.set(key, paths.has(key) ? undefined : x);
-  }
-
-  let changed = false;
-
-  for (const s of statements) {
-    if (s?.kind !== "xref" || !isString(s.name) || !isString(s.changes?.path)) return false;
-    const key = layerKey(s.name);
-    const x = paths.get(key);
-
-    if (!x?.handle || !x.path || x.paths > 1 || x.name.includes("|")) return false;
-    paths.delete(key);
-
-    if (x.path !== s.changes.path) changed = true;
-  }
-
-  return changed;
-}
-
-const styleLists = new Set(["textStyles", "dimensionStyles", "leaderStyles", "tableStyles"]);
-
-const composite = new Set([
-  "image",
-  "underlay",
-  "hatch",
-  "spline",
-  "linear-dimension",
-  "aligned-dimension",
-  "radius-dimension",
-  "diameter-dimension",
-  "jogged-radius-dimension",
-  "angular-dimension",
-  "ordinate-dimension",
-  "arc-length-dimension",
-  "paragraph",
-  "leader",
-  "table",
-]);
-
-// New definitions are local to one fresh set of additions. Keep nested
-// inserts, replacements and references to dynamic states on the host.
-function definitionsSupported(definitions, blocks, fresh) {
-  let remaining = maxTargets;
-
-  for (const [field, list] of Object.entries(definitions)) {
-    if (!Array.isArray(list) || list.length > remaining) return false;
-    remaining -= list.length;
-
-    if (field === "layers") continue;
-
-    if (!fresh) return false;
-
-    // Style measurements attached by identity disappear from the plan's JSON.
-    if (field === "textStyles" && list.some(textFontOf)) return false;
-
-    if (field === "dimensionStyles" && list.some((s) => fileOutsideText.has(s))) return false;
-
-    if (styleLists.has(field)) continue;
-
-    if (field !== "blocks") return false;
-
-    for (const block of list) {
-      if (!isString(block?.name) || blocks.has(block.name) || !Array.isArray(block.entities))
-        return false;
-      const attributes = block.attributes === undefined ? [] : block.attributes;
-
-      if (!Array.isArray(attributes)) return false;
-      remaining -= block.entities.length + attributes.length;
-
-      if (
-        remaining < 0 ||
-        !block.entities.every((e) => primitives.has(e?.kind) || e?.kind === "text")
-      )
-        return false;
-      blocks.set(block.name, { attributeDefinitions: attributes });
-    }
-  }
-
-  return true;
-}
-
-function supported(edit, read, dwg) {
-  if (
-    !edit ||
-    edit.sha256 !== read.sha256 ||
-    !sameScope(edit.only, read.only) ||
-    edit.units !== undefined ||
-    edit.sheets !== undefined ||
-    edit.workbooks !== undefined ||
-    !Array.isArray(edit.statements) ||
-    edit.statements.length > maxTargets ||
-    ((edit.revision !== undefined || edit.ratio !== undefined) && checkEdit(edit).length !== 0)
-  )
-    return false;
-
-  const a = edit.additions;
-
-  if (edit.statements[0]?.kind === "xref")
-    return !read.edits?.length && a === undefined && changedPaths(edit.statements, read);
-
-  let previous;
-
-  for (const record of read.edits ?? []) {
-    if (record.name !== edit.name) continue;
-
-    if (previous) return false;
-    previous = record;
-  }
-
-  const replacing = previous?.additions.length > 0;
-
-  if (replacing && (edit.statements.length || !visibleHistory(previous, read, dwg))) return false;
-
-  const blocks = new Map();
-
-  for (const block of read.blocks) {
-    blocks.set(block.name, blocks.has(block.name) ? undefined : block);
-  }
-
-  let count = 0;
-
-  if (a !== undefined) {
-    const fresh = !replacing && !edit.statements.length;
-    let attributes = maxTargets;
-
-    if (
-      !isPlainRecord(a?.layouts) ||
-      !isPlainRecord(a.definitions) ||
-      !originalFaces() ||
-      !definitionsSupported(a.definitions, blocks, fresh)
-    )
-      return false;
-
-    const names = Object.keys(a.layouts);
-
-    if (names.length) {
-      const visible = read.layouts.filter((l) => l.entities);
-      const layouts = new Set(visible.map((l) => l.name));
-
-      if (layouts.size !== visible.length || names.some((name) => !layouts.has(name))) return false;
-    }
-
-    for (const list of [a.model, ...Object.values(a.layouts)]) {
-      if (!Array.isArray(list) || list.length > maxTargets - count) return false;
-      count += list.length;
-
-      for (const e of list) {
-        if (primitives.has(e?.kind) || e?.kind === "text") continue;
-
-        if (composite.has(e?.kind) && (!edit.statements.length || e.kind === "paragraph")) continue;
-
-        if (e?.kind !== "insert" || !simpleBlock(blocks, e.block)) return false;
-        const defs = blocks.get(e.block).attributeDefinitions;
-
-        if (!defs.length && e.attributes === undefined) continue;
-
-        if (!fresh || (e.attributes !== undefined && !isPlainRecord(e.attributes))) return false;
-        attributes -= defs.length;
-
-        if (
-          attributes < 0 ||
-          defs.some(
-            (d) =>
-              !d ||
-              d.kind === "paragraph" ||
-              d.paragraph ||
-              (dwg && (d.align || d.valign)) ||
-              d.constant,
-          )
-        )
-          return false;
-      }
-    }
-
-    if (!count && !replacing) return false;
-  }
-
-  if (replacing) return true;
-
-  return (
-    (count > 0 || edit.statements.length > 0) &&
-    statementsSupported(edit.statements, read, blocks, dwg, maxTargets - count)
-  );
+  // A read snapshot may omit undefined properties or preserve dictionary
+  // prototypes. Its filter must itself have been eligible for plan JSON.
+  if (read.only !== undefined && !plainBytes(read.only)) return false;
+
+  const data = new Uint8Array(6 + plan.length + original.bytes.length);
+  new DataView(data.buffer).setUint32(0, plan.length, true);
+  data[4] = Number(dwg);
+  // Match readSource's check for unknown own properties set to undefined.
+  // A matching count alone cannot distinguish them from optional handles.
+  data[5] = Number(Boolean(original.fonts || (original.omitted && checkDrawingRead(read).length)));
+  data.set(plan, 6);
+  data.set(original.bytes, 6 + plan.length);
+  const status = call("tsdraft_rewrite_supported", data, 2, true);
+
+  if (status?.length !== 2 || (status[1] && !originalFaces())) return false;
+
+  if (status[0] !== 1 && status[0] !== 2) return false;
+
+  return status[0] === 1 || !lintEdit(edit, read).some((d) => d.severity === "error");
 }
 
 function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
@@ -616,16 +247,14 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
       !original ||
       !unchanged(read, original) ||
       file.length !== read.bytes ||
-      !supported(edit, read, dwg)
+      !supported(call, plan, original, dwg, edit, read, lintEdit)
     )
       return;
 
     if (!dwg && edit.additions && !metadataDelimiter(file)) return;
 
     // The standalone writer checks physical dependencies and hashes the
-    // actual view, even when another alias changed it since read(). Keep
-    // the host's refusals for invalid additions and locked or missing layers.
-    if (lintEdit(edit, read).some((d) => d.severity === "error")) return;
+    // actual view, even when another alias changed it since read().
 
     if (original.fonts) return measuredRewrite(call, file, plan, read.textStyles);
 

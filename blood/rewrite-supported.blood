@@ -1,0 +1,405 @@
+// Eligibility for a live editor, after the host has verified ownership
+// and equality of its snapshot. Raw JSON rewrites have no caller's read.
+// The writer still checks the actual file, dependencies and mark hashes.
+namespace tsdraft
+
+priv const RW_LIVE_LIMIT: u64 = 4096
+
+priv fn rw_live_set(n: std.json.DocNode, key: str) -> bool {
+    let v = n.get(key) ?? return false
+    if v.is_null() { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.is_number() { return (v.as_f64() ?? 0.0) != 0.0 }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    true
+}
+
+priv fn rw_live_primitive(kind: str) -> bool {
+    match kind {
+        "line" | "circle" | "arc" | "polyline" | "point" | "ellipse" => true
+        _ => false
+    }
+}
+
+priv fn rw_live_dimension(kind: str) -> bool {
+    match kind {
+        "dimension" | "radial-dimension" | "angular-dimension" | "ordinate-dimension" | "arc-length-dimension" => true
+        _ => false
+    }
+}
+
+// An ambiguous block name is never a usable definition. Store just
+// the flags and count needed for each insert, including new definitions.
+priv struct RwLiveBlock {
+    usable: bool = false
+    anonymous: bool = false
+    attributes: u64 = 0
+    plain: bool = true
+}
+
+priv fn rw_live_block(b: std.json.DocNode, added: bool, dwg: bool) -> RwLiveBlock {
+    let name = if added { "attributes" } else { "attributeDefinitions" }
+    let block = RwLiveBlock { usable: added || (!rw_live_set(b,"stateOf") &&
+        !rw_live_set(cad_field(b,"other"),"past the limit")), anonymous: !added && rw_live_set(b,"anonymous") }
+    let list = b.get(name) ?? return block
+    block.attributes = list.len()
+    let it = list.elems()
+    while it.next(list) is .Some(a) {
+        if !a.is_object() || cad_str(a,"kind") == "paragraph" || rw_live_set(a,"paragraph") ||
+            rw_live_set(a,"constant") || (dwg && (rw_live_set(a,"align") || rw_live_set(a,"valign"))) {
+            block.plain = false
+            break
+        }
+    }
+    block
+}
+
+priv struct RwLiveStep {
+    kind: str
+    mirror: bool = false
+    axis: bool = false
+    translation: bool = false
+    mark_id: str = ""
+}
+
+priv struct RwLive {
+    dwg: bool
+    metrics: bool = false
+    prior: str = ""
+    remaining: u64 = RW_LIVE_LIMIT
+    attributes: u64 = RW_LIVE_LIMIT
+    blocks: std.BTreeMap<str,RwLiveBlock> = std.BTreeMap.new()
+    steps: Vec<RwLiveStep> = []
+    targets: std.BTreeMap<str,u64> = std.BTreeMap.new()
+}
+
+priv fn rw_live_target(state: RwLive, s: RwLiveStep, e: std.json.DocNode) -> bool {
+    let kind = cad_str(e,"kind")
+    let dwg = state.dwg
+    let simple = rw_live_primitive(kind)
+    if !state.prior.is_empty() {
+        let mark = e.get("mark") ?? return false
+        if cad_str(mark,"name") != state.prior || cad_str(mark,"id") != s.mark_id || cad_str(mark,"handle") != cad_str(e,"handle") {
+            return false
+        }
+        return simple || kind == "text" || kind == "mtext" || kind == "insert" || kind == "multileader" ||
+            kind == "table" || rw_live_dimension(kind) || (!dwg && (kind == "image" || kind == "underlay"))
+    }
+    let action = s.kind
+    // A later replacement still has to diagnose a stale mark.
+    if rw_live_set(e,"mark") && !(action == "move" && simple) && (dwg || action != "change" || kind != "multileader") {
+        return false
+    }
+    if kind.is_empty() {
+        return !rw_live_set(e,"turnedView") && !rw_live_set(e,"clipBy") &&
+            (action == "viewport" || (action == "move" && s.translation))
+    }
+    if action == "viewport" { return false }
+    if action == "vertices" { return kind == "polyline" }
+    if action == "stretch" { return kind == "line" || kind == "polyline" || (!dwg && kind == "text") }
+    if simple { return true }
+    if kind == "spline" && (!s.mirror || !dwg) { return !rw_live_set(e,"periodic") && !rw_live_set(e,"weights") }
+    if !s.mirror {
+        if !dwg {
+            if kind == "multileader" { return true }
+            if kind == "image" || kind == "underlay" { return action == "move" || action == "erase" }
+            if rw_live_dimension(kind) { return action != "change" }
+            if kind == "ole-frame" { return action == "copy" }
+        }
+        if kind == "hatch" { return !rw_live_set(e,"associative") }
+    }
+    let justified = !dwg || s.axis
+    if kind == "text" {
+        return !dwg || (cad_str(e,"startFrom") == "file" && (justified || (!rw_live_set(e,"align") && !rw_live_set(e,"valign"))))
+    }
+    if kind == "mtext" { return !rw_live_set(e,"fieldText") && !(s.mirror && rw_live_set(e,"columns")) }
+    if kind != "insert" || rw_live_set(e,"array") || rw_live_set(e,"clip") { return false }
+    let block = state.blocks.get_view(cad_str(e,"block")) ?? return false
+    if !block.usable || (block.anonymous && (dwg || action != "copy")) { return false }
+    let attrs = e.get("attributes") ?? return true
+    let it = attrs.elems()
+    while it.next(attrs) is .Some(a) {
+        if rw_live_set(a,"paragraph") || (!justified && (rw_live_set(a,"align") || rw_live_set(a,"valign"))) { return false }
+    }
+    true
+}
+
+// Only model space and the layouts actually retained by this read are
+// eligible. A duplicate handle in a later space invalidates the match.
+priv fn rw_live_match(state: RwLive, list: std.json.DocNode, mut seen: std.BTreeSet<str>) -> bool {
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let h = cad_str(e,"handle")
+        let i = state.targets.get_cloned(h) ?? continue
+        if !seen.insert(move h) || !rw_live_target(state,state.steps[i],e) { return false }
+    }
+    true
+}
+
+priv fn rw_live_visible(state: RwLive, r: std.json.DocNode) -> bool {
+    if state.targets.len() == 0 { return true }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if !rw_live_match(state,cad_field(cad_field(r,"model"),"entities"),mut seen) { return false }
+    let layouts = cad_field(r,"layouts")
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(l) {
+        let list = l.get("entities") ?? continue
+        if !rw_live_match(state,list,mut seen) || !rw_live_match(state,cad_field(l,"viewports"),mut seen) { return false }
+    }
+    seen.len() == state.targets.len()
+}
+
+priv fn rw_live_history(r: std.json.DocNode, name: str, statements: u64, mut state: RwLive) -> bool {
+    let edits = r.get("edits") ?? return true
+    let records = edits.elems()
+    let found = false
+    while records.next(edits) is .Some(record) {
+        if cad_str(record,"name") != name { continue }
+        if found { return false }
+        found = true
+        let list = record.get("additions") ?? return false
+        if list.len() == 0 { continue }
+        if statements != 0 || list.len() > RW_LIVE_LIMIT { return false }
+        state.prior = name.clone()
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let id = cad_str(item,"id")
+            if id.starts_with("@") && !edit_place_id(id) { continue }
+            let h = cad_str(item,"handle")
+            if h.is_empty() || state.targets.contains(h) { return false }
+            state.targets.insert(move h,state.steps.len())
+            state.steps.push(RwLiveStep { kind:"",mark_id:move id })
+        }
+    }
+    true
+}
+
+priv fn rw_live_handle(mut state: RwLive, move h: str) -> bool {
+    if h.is_empty() || state.targets.contains(h) || state.remaining == 0 { return false }
+    state.remaining -= 1
+    state.targets.insert(move h,state.steps.len())
+    true
+}
+
+priv fn rw_live_statements(r: std.json.DocNode, statements: std.json.DocNode, mut state: RwLive) -> bool {
+    let layers: std.BTreeSet<str> = std.BTreeSet.new()
+    let it = statements.elems()
+    while it.next(statements) is .Some(s) {
+        let kind = cad_str(s,"kind")
+        if kind == "layer" {
+            if state.remaining == 0 || !layers.insert(cad_str(s,"name")) { return false }
+            state.remaining -= 1
+            continue
+        }
+        if kind == "change" {
+            let c = cad_field(s,"changes")
+            if rw_live_set(c,"move") || c.get("boxHeight").is_some() { return false }
+        }
+        if kind == "vertices" || kind == "change" || kind == "viewport" {
+            if !rw_live_handle(mut state,cad_str(s,"handle")) { return false }
+        } else if kind == "move" || kind == "copy" || kind == "erase" || kind == "stretch" {
+            let handles = s.get("handles") ?? return false
+            if !handles.is_array() || handles.len() == 0 || handles.len() > state.remaining { return false }
+            let list = handles.elems()
+            while list.next(handles) is .Some(h) {
+                if !rw_live_handle(mut state,h.as_str() ?? return false) { return false }
+            }
+        } else { return false }
+        let step = RwLiveStep { kind:kind.clone() }
+        if s.get("transform") is .Some(t) {
+            step.mirror = rw_live_set(t,"mirror")
+            if t.get("mirror") is .Some(axis) { step.axis = axis.is_array() }
+            if t.get("by") is .Some(by) { step.translation = t.len() == 1 && by.is_array() }
+        }
+        if step.mirror || (!state.dwg && (kind == "change" || kind == "stretch")) { state.metrics = true }
+        state.steps.push(move step)
+    }
+    let fields = cad_field(r,"fields")
+    let each = fields.elems()
+    while each.next(fields) is .Some(f) {
+        if state.targets.contains(cad_str(cad_field(f,"text"),"handle")) { return false }
+    }
+    if layers.len() == 0 { return true }
+    let visible: std.BTreeSet<str> = std.BTreeSet.new()
+    let table = cad_field(r,"layers")
+    let rows = table.elems()
+    while rows.next(table) is .Some(layer) {
+        if state.dwg && rw_live_set(layer,"xref") { continue }
+        let name = cad_str(layer,"name")
+        if layers.contains(name) { let _ = visible.insert(move name) }
+    }
+    visible.len() == layers.len()
+}
+
+// Path-only edits that do not change a path return a slice, which may
+// alias the input. Require an unambiguous, genuinely changed path.
+priv fn rw_live_paths(r: std.json.DocNode, statements: std.json.DocNode) -> bool {
+    let paths: std.BTreeMap<str,str> = std.BTreeMap.new()
+    let list = cad_field(r,"xrefs")
+    let it = list.elems()
+    while it.next(list) is .Some(x) {
+        let name = cad_str(x,"name")
+        let key = author_key(name)
+        let usable = !paths.contains(key) && rw_live_set(x,"handle") && cad_num(x,"paths") <= 1.0 && !name.contains("|")
+        paths.insert(move key,if usable { cad_str(x,"path") } else { "" })
+    }
+    let changed = false
+    let steps = statements.elems()
+    while steps.next(statements) is .Some(s) {
+        if cad_str(s,"kind") != "xref" { return false }
+        let key = author_key(cad_str(s,"name"))
+        let before = paths.remove(key) ?? return false
+        if before.is_empty() { return false }
+        if before != cad_str(cad_field(s,"changes"),"path") { changed = true }
+    }
+    changed
+}
+
+priv fn rw_live_definitions(defs: std.json.DocNode, fresh: bool, mut state: RwLive) -> bool {
+    let remaining = RW_LIVE_LIMIT
+    let fields = defs.fields()
+    while fields.next(defs) is .Some(f) {
+        let key = f.key_str()
+        let list = f.value
+        if !list.is_array() || list.len() > remaining { return false }
+        remaining -= list.len()
+        if key == "layers" { continue }
+        if !fresh { return false }
+        if key == "textStyles" || key == "dimensionStyles" || key == "leaderStyles" || key == "tableStyles" { continue }
+        if key != "blocks" { return false }
+        let it = list.elems()
+        while it.next(list) is .Some(b) {
+            let name = (b.get("name") ?? return false).as_str() ?? return false
+            if b.get("attributes") is .Some(attrs) && !attrs.is_array() { return false }
+            if state.blocks.contains(name) { return false }
+            let entities = b.get("entities") ?? return false
+            let count = entities.len()+cad_count(b,"attributes")
+            if !entities.is_array() || count > remaining { return false }
+            remaining -= count
+            let items = entities.elems()
+            while items.next(entities) is .Some(e) {
+                let kind = cad_str(e,"kind")
+                if kind != "text" && !rw_live_primitive(kind) { return false }
+            }
+            state.blocks.insert(move name,rw_live_block(b,true,state.dwg))
+        }
+    }
+    true
+}
+
+priv fn rw_live_items(list: std.json.DocNode, mixed: bool, mut state: RwLive) -> bool {
+    if !list.is_array() || list.len() > state.remaining { return false }
+    state.remaining -= list.len()
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e,"kind")
+        if rw_live_primitive(kind) || kind == "text" || kind == "paragraph" { continue }
+        if kind == "insert" {
+            let block = state.blocks.get_view(cad_str(e,"block")) ?? return false
+            if !block.usable || block.anonymous { return false }
+            if block.attributes == 0 && e.get("attributes").is_none() { continue }
+            if mixed || !state.prior.is_empty() || !block.plain || block.attributes > state.attributes { return false }
+            if e.get("attributes") is .Some(attrs) {
+                if !attrs.is_object() { return false }
+            }
+            state.attributes -= block.attributes
+            continue
+        }
+        if mixed { return false }
+        match kind {
+            "image" | "underlay" | "hatch" | "spline" | "leader" | "table" |
+            "linear-dimension" | "aligned-dimension" | "radius-dimension" | "diameter-dimension" |
+            "jogged-radius-dimension" | "angular-dimension" | "ordinate-dimension" | "arc-length-dimension" => {}
+            _ => { return false }
+        }
+    }
+    true
+}
+
+priv fn rw_live_additions(a: std.json.DocNode, r: std.json.DocNode, mixed: bool, mut state: RwLive) -> bool {
+    let defs = a.get("definitions") ?? return false
+    let layouts = a.get("layouts") ?? return false
+    if !defs.is_object() || !layouts.is_object() || !rw_live_definitions(defs,!mixed && state.prior.is_empty(),mut state) { return false }
+    if !rw_live_items(cad_field(a,"model"),mixed,mut state) { return false }
+    if layouts.len() != 0 {
+        let names: std.BTreeSet<str> = std.BTreeSet.new()
+        let spaces = cad_field(r,"layouts")
+        let it = spaces.elems()
+        while it.next(spaces) is .Some(l) {
+            if l.get("entities").is_some() && !names.insert(cad_str(l,"name")) { return false }
+        }
+        let fields = layouts.fields()
+        while fields.next(layouts) is .Some(f) {
+            if !names.contains(f.key_str()) || !rw_live_items(f.value,mixed,mut state) { return false }
+        }
+    }
+    state.metrics = true
+    state.remaining < RW_LIVE_LIMIT || !state.prior.is_empty()
+}
+
+priv fn rw_live_policy(a: std.json.DocNode, r: std.json.DocNode, mut state: RwLive) -> bool {
+    if cad_str(a,"sha256") != cad_str(r,"sha256") || a.get("units").is_some() || a.get("sheets").is_some() ||
+        a.get("workbooks").is_some() || a.get("only").is_some() != r.get("only").is_some() { return false }
+    if a.get("only") is .Some(only) {
+        if only.raw_bytes().len > 4194304 || !std.bytes.eq(only.raw_bytes(),cad_field(r,"only").raw_bytes()) { return false }
+    }
+    let statements = a.get("statements") ?? return false
+    if !statements.is_array() || statements.len() > RW_LIVE_LIMIT { return false }
+    if statements.at(0) is .Some(first) && cad_str(first,"kind") == "xref" {
+        return cad_count(r,"edits") == 0 && a.get("additions").is_none() && rw_live_paths(r,statements)
+    }
+    if !rw_live_history(r,cad_str(a,"name"),statements.len(),mut state) { return false }
+    let blocks = cad_field(r,"blocks")
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(b) {
+        let key = cad_str(b,"name")
+        let block = if state.blocks.contains(key) { RwLiveBlock {} } else { rw_live_block(b,false,state.dwg) }
+        state.blocks.insert(move key,move block)
+    }
+    if a.get("additions") is .Some(add) {
+        if !rw_live_additions(add,r,statements.len() != 0,mut state) { return false }
+    } else if statements.len() == 0 && state.prior.is_empty() { return false }
+    if state.prior.is_empty() && !rw_live_statements(r,statements,mut state) { return false }
+    rw_live_visible(state,r)
+}
+
+// Run the same live lint pass on these parsed documents. Refusal to
+// lint is distinct from an error in the edit. The former still needs
+// the original lint API, including any face tables held by identity.
+priv fn rw_live_clean(edit: std.json.Doc, read: std.json.Doc) -> bool fails { DrawingError } {
+    inspect_checked_read(read)?
+    let raw = lint_edit_model(edit,read)?
+    let report = read_document(raw)?
+    let list = report.root()
+    let it = list.elems()
+    while it.next(list) is .Some(issue) {
+        if cad_str(issue,"severity") == "error" { return false }
+    }
+    true
+}
+
+// u32 plan length, DWG and host-lint flags, then plan and snapshot.
+// Reply: eligibility (0 refused, 1 clean, 2 needs host lint, 3 lint
+// error) and whether to verify the built-in faces on the host.
+@export("tsdraft_rewrite_supported")
+pub fn rewrite_supported(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 8 || out.len() < 2 || data[4] > 1 || data[5] > 1 { return 0 }
+    let n = std.bytes.load_u32_le(data,0).to_u64()
+    if n == 0 || n > 16777216 || 6+n >= data.len() || data.len()-6-n > 67108864 { return 0 }
+    let plan = std.text.from_utf8_slice(data[6..6+n]) ?? return 0
+    let text = std.text.from_utf8_slice(data[6+n..data.len()]) ?? return 0
+    let edit = edit_document(plan) ?? return 0
+    let read = read_document(text) ?? return 0
+    let state = RwLive { dwg:data[4] != 0 }
+    out[0] = 0
+    out[1] = 0
+    if cad_count(edit.root(),"statements") > RW_LIVE_LIMIT { return 2 }
+    if !check_edit(edit).is_empty() || !rw_live_policy(edit.root(),read.root(),mut state) { return 2 }
+    if state.metrics { out[1] = 1 }
+    out[0] = 2
+    if data[5] == 0 {
+        let clean = rw_live_clean(edit,read) ?? return 2
+        out[0] = if clean { 1 } else { 3 }
+    }
+    2
+}
