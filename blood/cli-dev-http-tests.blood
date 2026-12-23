@@ -1,0 +1,61 @@
+namespace tsdraft
+
+test "dev HTTP accepts only one local request without a body" {
+    let head = "GET / HTTP/1.1\r\nHost: localhost:4610"
+    for host in ["localhost","127.0.0.1:90","[::1]:65535"] {
+        assert dh_request("GET / HTTP/1.1\r\nhOsT: $host").status==200
+    }
+    for host in ["[::1","localhost:","localhost.example","localhost:9x","127.0.0.10","LOCALHOST"] {
+        assert dh_request("GET / HTTP/1.1\r\nHost: $host").status==403
+    }
+    assert dh_request("GET / HTTP/1.1").status==403
+    assert dh_request("$head\r\nHOST: localhost").status==403
+    assert dh_request("$head\r\nSec-Fetch-Site: cross-site").status==403
+    assert dh_request("$head\r\nSec-Fetch-Site: same-site\r\nsec-fetch-site: cross-site").status==403
+    assert dh_request("$head\r\nContent-Length: 9").status==400
+    assert dh_request("$head\r\nTransfer-Encoding: chunked").status==400
+    assert dh_request("$head\r\nBad : line").status==400
+    assert dh_request("POST / HTTP/1.1\r\nHost: localhost").status==405
+    assert dh_request("GET http://example.org/ HTTP/1.1\r\nHost: localhost").status==400
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("$head\r\n\r")
+    assert dh_scan(bytes,0).is_none()
+    let previous = bytes.len()
+    bytes.push_byte(10)
+    assert (dh_scan(bytes,previous) ?? DevRequest {}).status==200
+    bytes.push_byte(10)
+    assert (dh_scan(bytes,0) ?? DevRequest {}).status==400
+}
+
+test "dev HTTP keeps first query values and bounds long polls to the session" {
+    let q = dh_request("GET /state.json?after=4&%61fter=5&layout=Caf%C3%A9+%26+%2B&timeout=1e9 HTTP/1.1\r\nHost: localhost")
+    assert q.status==200 && q.path=="/state.json"
+    let doc = read_document(q.query)?
+    assert cad_str(doc.root(),"layout")=="Café & +"
+    let w = dh_wait(doc.root(),"s",900) ?? fail drawing_error("wait")
+    assert w.after==4.0 && w.delay==120000
+    let previous = read_document("{\"after\":\"no\",\"session\":\"old\"}")?
+    assert dh_wait(previous.root(),"old",900).is_none()
+    let stale = dh_wait(previous.root(),"new",900) ?? fail drawing_error("session")
+    assert stale.after==0.0 && stale.delay==5900
+}
+
+test "dev HTTP frames byte lengths and restricts extra fields" {
+    let reply = dev_text("é")
+    reply.build = .Some(4)
+    reply.headers.push(("retry-after","1"))
+    let data = dh_headers(reply,"session",false) ?? fail drawing_error("headers")
+    let wire = data.to_str()?
+    assert wire.contains("content-length: 2\r\n")
+    assert wire.contains("x-tsdraft-session: session\r\n")
+    assert wire.contains("x-tsdraft-build: 4\r\n")
+    assert wire.contains("retry-after: 1\r\n")
+    reply.headers.push(("Content-Length","0"))
+    assert dh_headers(reply,"session",false).is_none()
+    assert dh_headers(dev_text("","text/html\r\nx-other: value"),"s",false).is_none()
+    let frames = dh_frames([DevEvent { name: "start", data: "{}" }]) ?? fail drawing_error("events")
+    assert frames=="event: start\ndata: {}\n\n"
+    let chunk = std.bytes.Bytes.new()
+    assert dh_chunk(mut chunk,frames)
+    assert chunk.to_str()?=="17\r\nevent: start\ndata: {}\n\n\r\n"
+}

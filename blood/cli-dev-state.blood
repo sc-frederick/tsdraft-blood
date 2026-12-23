@@ -1,0 +1,165 @@
+// Project a complete standalone render report onto /state.json. Only
+// the build on screen supplies picture URLs. The rest of the state always
+// belongs to the latest build, including its diagnostics and edit.
+namespace tsdraft
+
+// encodeURIComponent leaves five punctuation marks that RFC 3986's
+// unreserved set omits. Encode the UTF-8 bytes, including literal '+'.
+priv fn dev_state_component(name: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' ||
+            b == '!' || b == '*' || b == 39 || b == '(' || b == ')' {
+            bytes.push_byte(b)
+        } else {
+            bytes.push_byte('%')
+            bytes.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4))
+            bytes.push_byte(std.enc.hex_digit_upper(b.to_u64()))
+        }
+    }
+    bytes.into_str_lossy()
+}
+
+priv struct DevStateUrls {
+    base: str
+    query: str
+    png_error: Option<str>
+    pdf_error: Option<str>
+}
+
+priv fn DevStateUrls.picture(urls: DevStateUrls,mut out: DxJson,layout: str,changes: bool) {
+    let query = urls.query.clone()
+    query.push(layout)
+    if changes { query.push("&changes=1") }
+    out.text("svg","${urls.base}/drawing.svg$query")
+    if urls.png_error is .Some(reason) {
+        out.put("png","null")
+        out.text("pngError",reason)
+    } else {
+        out.text("png","${urls.base}/drawing.png$query")
+        out.put("pngError","null")
+    }
+}
+
+priv fn DevStateUrls.pdf(urls: DevStateUrls,mut out: DxJson,layout: str) {
+    if urls.pdf_error is .Some(reason) {
+        out.put("pdf","null")
+        out.text("pdfError",reason)
+    } else {
+        out.text("pdf","${urls.base}/drawing.pdf${urls.query}$layout")
+        out.put("pdfError","null")
+    }
+}
+
+priv fn dev_state_outputs(report: std.json.DocNode,base: str,session: str,build: u64,png_error: Option<str>) -> str fails { DrawingError } {
+    let files = report.get("outputs") ?? fail drawing_error("Missing render outputs")
+    let layouts = cad_field(files,"layouts")
+    if !layouts.is_array() || cad_str(files,"svg").is_empty() {
+        fail drawing_error("Expected a full render with a model picture")
+    }
+    // The dev server can plot on demand even when render wrote no PDFs.
+    let blocked = cad_field(files,"pdfError").as_str()
+    if blocked.is_none() && cad_count(cad_field(report,"drawing"),"omitted") > 0 {
+        blocked = .Some("The build left out what lint refused, which drawing.omitted lists, so its sheets are not plotted")
+    }
+    let urls = DevStateUrls { base:base.clone(),query:"?session=$session&build=$build",png_error:png_error.clone(),pdf_error:move blocked }
+    let out = DxJson {}
+    urls.picture(mut out,"",false)
+    out.put("pngFonts",rp_raw(files,"pngFonts","[]"))
+    let edited = files.get("changes") is .Some(marks) && marks.is_object()
+    // Edit-supplied sheets have no change overlay.
+    let sheets: Vec<str> = []
+    let changed: Vec<str> = []
+    let size = 0u64
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(sheet) {
+        let name = cad_field(sheet,"name").as_str() ?? fail drawing_error("Expected a layout name")
+        let layout = "&layout=${dev_state_component(name)}"
+        let entry = DxJson {}
+        entry.text("name",name)
+        if sheet.get("file") is .Some(file) { entry.put("file",standard_raw(file)) }
+        else if edited {
+            let change = DxJson {}
+            change.text("name",name)
+            urls.picture(mut change,layout,true)
+            size += change.fields.len()+3
+            changed.push(change.json())
+        }
+        urls.picture(mut entry,layout,false)
+        entry.put("pngFonts",rp_raw(sheet,"pngFonts","[]"))
+        urls.pdf(mut entry,layout)
+        entry.put("pdfFonts",rp_raw(sheet,"pdfFonts","[]"))
+        entry.put("pdfMissing","null")
+        size += entry.fields.len()+3
+        if size > DRAWING_JSON_LIMIT { fail drawing_error("Dev state exceeds 64 MiB") }
+        sheets.push(entry.json())
+    }
+    out.array("layouts",sheets)
+    out.put("view","null")
+    if sheets.is_empty() {
+        out.put("pdf","null")
+        out.put("pdfError","null")
+    } else { urls.pdf(mut out,"") }
+    if edited {
+        let changes = DxJson {}
+        urls.picture(mut changes,"",true)
+        changes.array("layouts",changed)
+        out.put("changes",changes.json())
+    } else { out.put("changes","null") }
+    out.json()
+}
+
+priv fn dev_state_empty() -> str {
+    let out = DxJson {}
+    for key in ["svg","png","pngError","view","pdf","pdfError","changes"] { out.put(key,"null") }
+    out.put("pngFonts","[]")
+    out.put("layouts","[]")
+    out.json()
+}
+
+priv fn dev_state_error(error: std.json.DocNode) -> str fails { DrawingError } {
+    if !error.is_object() || error.get("message").is_none() { fail drawing_error("Expected a failed build's error") }
+    let out = DxJson {}
+    for key in ["name","message","code","file","line","column"] { out.put(key,rp_raw(error,key)) }
+    out.put("stack",rp_raw(error,"stack","\"\""))
+    out.json()
+}
+
+priv fn dev_state(report: std.json.DocNode,previous: Option<std.json.DocNode>,base: str,session: str,build: u64,
+    png_error: Option<str>) -> str fails { DrawingError } {
+    if cad_num(report,"schema") != 3.0 || build == 0 || session.is_empty() {
+        fail drawing_error("Expected a schema 3 render and a numbered dev build")
+    }
+    let ok = cad_field(report,"ok").as_bool() ?? fail drawing_error("Expected a render result")
+    let out = DxJson {}
+    out.put("schema","3")
+    out.flag("ok",ok)
+    out.put("build","$build")
+    out.text("session",session)
+    out.put("pending","null")
+    let outputs = if ok {
+        out.put("shownBuild","$build")
+        dev_state_outputs(report,base,session,build,png_error)?
+    } else if previous is .Some(shown) {
+        let number = cad_field(shown,"shownBuild").as_u64() ?? fail drawing_error("Missing shown build")
+        if !cad_bool(shown,"ok") || cad_str(shown,"session") != session || number == 0 || number >= build ||
+            cad_field(shown,"build").as_u64() != .Some(number) || cad_str(cad_field(shown,"outputs"),"svg").is_empty() {
+            fail drawing_error("Expected the last successful build of this dev session")
+        }
+        out.put("shownBuild","$number")
+        rp_raw(shown,"outputs")
+    } else {
+        out.put("shownBuild","null")
+        dev_state_empty()
+    }
+    for key in ["file","finishedAt","ms","timings","drawing","diagnostics"] {
+        out.put(key,rp_raw(report,key))
+    }
+    out.put("error",if ok { "null" } else { dev_state_error(cad_field(report,"error"))? })
+    out.put("outputs",outputs)
+    if report.get("edit") is .Some(edit) && edit.is_object() { out.put("edit",standard_raw(edit)) }
+    out.put("log",rp_raw(report,"log","\"\""))
+    if out.fields.len()+2 > DRAWING_JSON_LIMIT { fail drawing_error("Dev state exceeds 64 MiB") }
+    out.json()
+}

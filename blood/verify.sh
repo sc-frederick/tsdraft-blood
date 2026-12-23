@@ -44,6 +44,12 @@ if [ -x dist/resvg ]; then
     node check-render-png.mjs dist/tsdraft-blood
 fi
 node check-cli-render-xrefs.mjs dist/tsdraft-blood
+blood build tsdraft.dev_watch_check.main --dev -o dist/dev-watch-check
+node check-cli-dev-watch.mjs dist/dev-watch-check
+blood build tsdraft.dev_state_check.main --dev -o dist/dev-state-check
+node check-cli-dev-state.mjs dist/dev-state-check
+node check-cli-dev-http.mjs dist/tsdraft-blood
+node check-dev-command.mjs dist/tsdraft-blood
 node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
 node check-cli-given.mjs dist/tsdraft-blood
