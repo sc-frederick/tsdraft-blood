@@ -59,6 +59,8 @@ node check-cli-dev-http.mjs dist/tsdraft-blood
 node check-dev-command.mjs dist/tsdraft-blood
 node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
+node check-module-host.mjs
+node check-render-program.mjs dist/tsdraft-blood dist/author
 node check-cli-given.mjs dist/tsdraft-blood
 node check-render-review.mjs dist/tsdraft-blood
 node check-cli-media-ready.mjs dist/tsdraft-blood

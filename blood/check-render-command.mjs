@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import * as lib from "../src/index.ts";
 import { brief } from "../cli/src/brief.ts";
 import { sizesFromReport } from "../cli/src/docs.ts";
@@ -26,12 +26,12 @@ const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsd
 const cwd = mkdtempSync(join(tmpdir(), "render set "));
 const here = (...values) => join(cwd, ...values);
 
-function run(args, input = "", fails = false) {
+function run(args, input = "", fails = false, path = "") {
   const { status, stderr, stdout, signal } = spawnSync(binary, args, {
     cwd,
     input,
     encoding: "utf8",
-    env: { ...process.env, PATH: "" },
+    env: { ...process.env, PATH: path },
     maxBuffer: 64 * 1024 * 1024,
   });
 
@@ -226,6 +226,28 @@ function completeSet() {
 
   assert.equal(built.status, 0);
   compare(report.outputs.pdf, built.stdout);
+  const module = resolve(import.meta.dirname, "../examples/plan-set/set.ts");
+
+  const loaded = JSON.parse(
+    run(
+      ["render", module, "--input", "module", "--out", "from-module", "--pdf", "--compress"],
+      "",
+      false,
+      dirname(process.execPath),
+    ),
+  );
+
+  assert.deepEqual(loaded.drawing, report.drawing);
+
+  for (const kind of ["svg", "pdf"]) {
+    compare(loaded.outputs[kind], readFileSync(report.outputs[kind]));
+
+    for (const [index, layout] of report.outputs.layouts.entries()) {
+      const page = loaded.outputs.layouts[index];
+      assert.equal(page.name, layout.name);
+      compare(page[kind], readFileSync(layout[kind]));
+    }
+  }
 }
 
 try {

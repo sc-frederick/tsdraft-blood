@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 mkdir -p dist/skills/draw dist/fonts
 cp ../cli/assets/fonts/JetBrainsMono-Regular.ttf ../cli/assets/fonts/OFL.txt dist/fonts/
 cp ../cli/assets/skills/draw/SKILL.md ../docs/*.md dist/skills/draw/
+if command -v node >/dev/null; then node build-module-host.mjs; fi
 cp ../cli/assets/page.html ../cli/assets/mark.svg dist/
 cp THIRD-PARTY-NOTICES.txt ../docs/guide.md ../docs/command.md dist/
 if [ -f ../dist/builder.md ]; then

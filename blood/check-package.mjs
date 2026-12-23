@@ -31,6 +31,7 @@ function checkCommand(manifest) {
   assert.equal(existsSync(executable), native);
   assert.equal(existsSync(join(folder, "tsdraft-blood")), native);
   assert.equal(existsSync(join(folder, "resvg")), false);
+  assert.equal(existsSync(join(folder, "module-host.mjs")), native);
 
   if (!native) {
     assert.equal(manifest.bin["tsdraft-blood"], undefined);
@@ -53,8 +54,8 @@ function checkCommand(manifest) {
     assert.ok(readFileSync(join(folder, file)).equals(source), file);
   }
 
-  // Node supplies the reference and assertions. The linked executable
-  // runs with an empty search path from outside the build tree.
+  // Start from outside the build tree with an empty path. Only the trusted
+  // module test explicitly gives its child process a path to Node.
   for (const name of ["command", "render-command", "mcp-transport", "dev-command"]) {
     execFileSync(process.execPath, [join(root, "blood", "check-" + name + ".mjs"), executable], {
       cwd: project,
@@ -104,6 +105,26 @@ const drawing: Drawing = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]).buil
 export default drawing;
 `,
   );
+
+  if (native) {
+    const reply = JSON.parse(
+      run(
+        join(project, "node_modules/.bin/tsdraft-blood"),
+        "render",
+        "plan.ts",
+        "--input",
+        "module",
+        "--out",
+        "from-module",
+        "--drawing-json",
+      ),
+    );
+
+    assert.equal(reply.ok, true, JSON.stringify(reply.error));
+    assert.equal(JSON.parse(readFileSync(reply.outputs.drawingJson, "utf8")).dxf, "R12");
+    assert.ok(existsSync(reply.outputs.svg));
+  }
+
   write(
     "consumer.ts",
     `import drawing from "./plan.ts";

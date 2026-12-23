@@ -1,0 +1,120 @@
+// Execution is available only for an explicit trusted command-line input.
+// Never choose a program from a message, drawing, xref or project asset.
+namespace tsdraft
+
+priv struct RenderDefaults {
+    log: str = ""
+    standard: str = ""
+    intent: str = ""
+}
+
+priv fn program_output(mut child: std.sys.IoChild) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    while child.read_stdout_some(mut out)? > 0 {
+        if out.len() > DRAWING_JSON_LIMIT { fail drawing_error("Drawing program output exceeds 64 MiB") }
+    }
+    move out
+}
+
+priv fn program_run(path: str, module: bool, timeout: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    if !std.path.is_abs_in(std.path.host_flavor(),path) || std.sys.Fs.stat(path)?.kind != .File {
+        fail drawing_error("Expected a local drawing program")
+    }
+    let cmd = std.sys.command(if module { "node" } else { path })
+    if module {
+        let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the module host")
+        cmd.args = ["--max-old-space-size=512",std.path.join(folder,"module-host.mjs"),path.clone()]
+    }
+    cmd.timeout_ns = timeout
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,options)?
+    let bytes = program_output(mut child) catch {
+        std.sys.IoError { kind,path } => { child.abort(); fail std.sys.IoError { kind,path } }
+        DrawingError { message } => { child.abort(); fail drawing_error(message) }
+    }
+    let exit = child.wait()?
+    if !(exit is std.sys.Exit.Code { code:0 }) { fail drawing_error("Drawing program failed ($exit)") }
+    move bytes
+}
+
+// Compare with the first observation by the module loader. A save during
+// import invalidates the build even on first discovery, before the watch
+// knew about this path. A missing import can be created to fix a failure.
+priv fn program_files(mut sources: DevFiles, root: std.json.DocNode)
+    needs { std.sys.Fs } fails { DrawingError } {
+    let listed = root.get("files") ?? fail drawing_error("Missing module dependencies")
+    if !listed.is_array() || listed.len() > 4096 { fail drawing_error("Invalid module dependencies") }
+    for i in 0..listed.len() {
+        let item = listed.at(i) ?? fail drawing_error("Missing module dependency")
+        let name = item.at(0) ?? fail drawing_error("Missing module path")
+        let expected = item.at(1) ?? fail drawing_error("Missing module version")
+        let file = name.as_str() ?? ""
+        if !item.is_array() || item.len()!=2 || !std.path.is_abs_in(std.path.host_flavor(),file) ||
+            file.len()>16384 || file.contains("\x00") || (!expected.is_null() && !expected.is_str()) {
+            fail drawing_error("Invalid module dependency")
+        }
+        let current = dev_version(file)
+        if current is .Some(v) {
+            let s = v.metadata
+            let stamp = "${s.inode}:${s.len}:${s.modified.ns}:${s.changed.ns}:${v.target}"
+            if (expected.as_str() ?? "") != stamp { sources.mixed = true }
+        } else if !expected.is_null() { sources.mixed = true }
+        dev_files_record(mut sources,file,move current)?
+    }
+}
+
+priv fn program_load(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let module = req.program == "module"
+    let allowed = if req.timeout_ms > 0.0 { req.timeout_ms } else { 120000.0 }
+    let remaining = allowed-render_elapsed(start)
+    if remaining <= 0.0 { fail drawing_error("Drawing program timed out") }
+    let raw = program_run(path,module,(remaining*1000000.0).to_u64()+1) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { fail drawing_error("Drawing program timed out") }
+            let runner = if module { "Node module host" } else { "drawing executable" }
+            fail drawing_error("Could not run $runner: ${kind.message()}")
+        },
+        _ => ?
+    }
+    let text = std.text.from_utf8_slice(raw) ?? fail drawing_error("Expected UTF-8 drawing program output")
+    let input = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates:.Reject }) ?? {
+        fail drawing_error("Expected a drawing program to write one JSON document")
+    }
+    let root = input.root()
+    if module {
+        program_files(mut files.sources,root)?
+        files.defaults.log = cad_str(root,"log")
+        if root.get("error") is .Some(error) {
+            fail drawing_error(error.as_str() ?? "Module loading failed")
+        }
+    }
+    // Native programs can pipe the ordinary format 0 model straight through.
+    if !module && root.get("format").is_some() {
+        let model = render_document(text,false)?
+        return render_inputs(start,path,req,model,"{}",mut files)?
+    }
+    let drawing = root.get("drawing") ?? fail drawing_error("Expected a drawing program to return a drawing")
+    let value = standard_raw(drawing)
+    let model = render_document(value,false)?
+    if root.get("intent") is .Some(intent) { files.defaults.intent = standard_raw(intent) }
+    if root.get("standard") is .Some(standard) { files.defaults.standard = standard_raw(standard) }
+    let refs = if root.get("xrefs") is .Some(library) { standard_raw(library) } else { "{}" }
+    render_inputs(start,path,req,model,refs,mut files)?
+}
+
+priv fn render_program(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    program_load(start,path,req,mut files) catch {
+        DrawingError { message } => {
+            files.items = []
+            let report = render_report(start,path,"null",DxJson {},DxJson {},RenderDiagnostics {},req.brief,2,message,"",files.defaults.log)?
+            (move report,2u8)
+        },
+        _ => ?
+    }
+}

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -176,6 +176,25 @@ async function session() {
   assert.equal(refused.isError, true);
   assert.equal(refused.ttlMs, 0);
   assert.deepEqual(refused._meta["io.modelcontextprotocol/serverInfo"], host.serverInfo);
+
+  // Even an executable named like a saved model is only data in MCP.
+  writeFileSync(join(cwd, "inert.json"), "#!/bin/sh\necho wrong > ran\necho '{}'\n", {
+    mode: 0o755,
+  });
+
+  for (const kind of ["program", "module", "json"]) {
+    const id = count + 1;
+    await write(
+      request(id, "tools/call", { name: "render", arguments: { file: "inert.json", kind } }) + "\n",
+    );
+    const reply = await read();
+    assert.equal(reply.id, id);
+    assert.ok(
+      reply.result?.isError === true || reply.error?.code === -32602,
+      JSON.stringify(reply),
+    );
+    assert.equal(existsSync(join(cwd, "ran")), false);
+  }
 
   // Once oversized, consume the whole rest of this line. A request-shaped
   // suffix is data to discard, even when the next read begins there.

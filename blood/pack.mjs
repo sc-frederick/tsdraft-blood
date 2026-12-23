@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
+import { writeModuleHost } from "./build-module-host.mjs";
 
 const blood = import.meta.dirname;
 const root = dirname(blood);
@@ -352,6 +353,7 @@ function addCommand(stage, manifest) {
   mkdirSync(join(target, "fonts"), { recursive: true });
   mkdirSync(skill, { recursive: true });
   copyFileSync(join(output, "tsdraft-blood"), join(target, "tsdraft-blood"));
+  writeModuleHost(target);
 
   for (const file of [
     "page.html",

@@ -158,7 +158,7 @@ map with `--xrefs FILE` and a JSON object with `--assets FILE`. A reference may
 wrap the model in `drawing` and supply its own nested `xrefs` and media.
 The renderer checks supplied media before drawing and reports substitutions
 without changing the authored model or CAD exports. By default it opens
-only the files on the command line. Use the npm CLI for TypeScript programs.
+only the files on the command line.
 
 Pass `--project-dir DIR` to `render` or `dev` to look up local media on a
 POSIX filesystem. Keep the drawing inside this directory. For example,
@@ -185,6 +185,37 @@ With a DXF, DWG or saved geometry read, supply individual files with
 `--xref Border=border.dwg --xref Plan=plan.dxf` in place of `--xrefs FILE`.
 The loader matches declared references by name, including nested attachments.
 It reads up to 32 files over 16 levels. The report identifies omitted branches.
+
+### Run a trusted drawing program
+
+Both commands below **execute code with your account’s permissions**. Only use
+them for programs you trust. Saved JSON and CAD inputs never select a program.
+The standalone MCP server accepts data files only.
+
+```sh
+"$cli" render --input program ./blood/dist/author --out figures --pdf
+"$cli" dev --input module examples/plan-set/set.ts --port 0
+```
+
+Use `--input program` for an executable built with Blood. It runs from the
+current directory with no arguments, closed stdin and no shell. Write one
+format 0 drawing to stdout, or an object containing `drawing` and optional
+`xrefs`, `intent` and `standard`. Send logs to stderr. The command checks and
+renders the result in Blood. Rebuild the executable to update a live preview.
+
+Use `--input module` for TypeScript or JavaScript. Keep `module-host.mjs` and
+`module-guards.mjs` next to the executable and make Node 22.18 or newer available on `PATH`. The module
+can export a drawing or a zero-argument function returning one, including an
+async function. Named exports `xrefs`, `intent` and `standard` supply the same
+inputs as the program form. Export plain data. Explicit maps and checks on
+the command line take precedence. Preview tracks local module imports,
+including missing files. Use the npm CLI for TypeScript edit programs and
+compiler checks.
+
+The program has 120 seconds for `render` or 10 seconds for `dev` by default.
+Set `--timeout MS` from 1 to 600000 to change the budget. A timed-out program
+is terminated with its process group. Blood rejects output over 64 MiB,
+including the drawing, which must fit in 16 MiB.
 
 ### Optional PNGs
 

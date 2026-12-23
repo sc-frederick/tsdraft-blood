@@ -86,10 +86,10 @@ async function state(base, after = 0) {
   return document;
 }
 
-async function serve(args, visit, program = binary) {
+async function serve(args, visit, program = binary, environment = env) {
   const child = spawn(program, ["dev", "--port", "0", ...args], {
     cwd,
-    env,
+    env: environment,
     timeout,
     killSignal: "SIGKILL",
   });
@@ -356,8 +356,57 @@ async function projectInputs() {
   });
 }
 
+async function modules() {
+  save("package.json", '{"type":"module"}');
+  const name = "sketch.ts";
+  const entry = 'import d from "./geometry.ts";export default async () => d;';
+  save(name, entry);
+
+  const geometry = (n) =>
+    'console.log("radius ' + n + '");export default ' + toJSON(drawing(n)) + ";";
+
+  const args = [name, "--input", "module", "--timeout", String(Math.min(600000, timeLimit(12000)))];
+
+  await serve(
+    args,
+    async (base) => {
+      const missing = await state(base);
+      assert.equal(missing.ok, false);
+      assert.match(missing.error.message, /geometry\.ts/);
+      save("geometry.ts", geometry(1));
+      const first = await state(base, missing.build);
+      assert.ok(first.ok, JSON.stringify(first.error));
+      assert.match(first.log, /radius 1/);
+      const svg = await (await get(first.outputs.svg)).text();
+      save("geometry.ts", 'throw new Error("broken dependency");export default {};');
+      const broken = await state(base, first.build);
+      assert.equal(broken.ok, false);
+      assert.match(broken.error.message, /broken dependency/);
+      assert.equal(broken.shownBuild, first.build);
+      assert.equal(await (await get(broken.outputs.svg)).text(), svg);
+
+      // Change the imported module while loading it for the first time.
+      // Only the replacement may become visible.
+      save(
+        "geometry.ts",
+        'import { writeFileSync } from "node:fs";writeFileSync(new URL("./geometry.ts", import.meta.url),' +
+          JSON.stringify(geometry(4)) +
+          ");" +
+          geometry(2),
+      );
+      const latest = await state(base, broken.build);
+      assert.ok(latest.ok, JSON.stringify(latest.error));
+      assert.match(latest.log, /radius 4/);
+      assert.notEqual(await (await get(latest.outputs.svg)).text(), svg);
+    },
+    binary,
+    { PATH: dirname(process.execPath) },
+  );
+}
+
 try {
   await authored();
+  await modules();
   await unavailable();
   await imported();
   await projectInputs();
