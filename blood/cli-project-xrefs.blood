@@ -5,6 +5,7 @@ namespace tsdraft
 priv struct ProjectXrefs {
     root: str
     sources: DevFiles = DevFiles {}
+    job: JobXrefIndex = JobXrefIndex {}
     graph: RenderXrefGraph = RenderXrefGraph {}
     origins: Vec<(str,u64)> = []
     pending: Vec<Vec<(str,str)>> = []
@@ -32,7 +33,7 @@ priv fn px_enqueue(mut state: ProjectXrefs, file: str, doc: std.json.Doc, move e
     let scan = refs.elems()
     while scan.next(refs) is .Some(x) {
         if nested && cad_bool(x,"overlay") { continue }
-        requests.push((author_key(cad_str(x,"name")),cad_str(x,"path")))
+        requests.push((cad_str(x,"name"),cad_str(x,"path")))
     }
     entry.names = render_xref_names(doc,nested)
     state.graph.files.push(move entry)
@@ -41,36 +42,47 @@ priv fn px_enqueue(mut state: ProjectXrefs, file: str, doc: std.json.Doc, move e
     px_origin(mut state,file,slot)
 }
 
-priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, path: str) -> u64
+priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, name: str, path: str, copies: [JobCopy]) -> u64
     needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
     if state.graph.reads >= 32 || state.remaining == 0 { return 0 }
     let (file,stat) = px_find(anchor,mut state,parent,path)? ?? return 0
     let id = stat.file_id() ?? return 0
+    let copy = jx_copy(state.job,file,id)?
     if state.graph.files[0].id == .Some(id) { return 0 }
     let dwg = file.ascii_lower_str().ends_with(".dwg")
     state.graph.reads += 1
     for i in 1..state.graph.files.len() {
         let known = state.graph.files[i]
         if known.id == .Some(id) && known.dwg == dwg {
+            jx_found(mut state.job,name,file,i)
             px_origin(mut state,file,i)
             return i
         }
     }
-    let relative = px_relative(state.root,file)
-    let bytes = pm_read(anchor,relative,DRAWING_JSON_LIMIT,mut state.remaining) ?? return 0
-    if (px_stat(anchor,relative) ?? return 0) != stat {
-        state.sources.mixed = true
-        return 0
+    let settings = read_settings(if state.job.enabled { "{\"geometry\":true,\"oleObjects\":true,\"olePictures\":true}" }
+        else { "{\"geometry\":true,\"olePictures\":true}" })?
+    let raw = if copy is .Some(i) {
+        let bytes = copies[i].data.view_of()
+        if bytes.len > state.remaining { fail drawing_error("The combined xref input exceeds 64 MiB") }
+        state.remaining -= bytes.len
+        read_file_with(bytes,settings,dwg)?
+    } else {
+        // Omit missing or malformed attachments on disk, as in a preview.
+        let relative = px_relative(state.root,file)
+        let bytes = pm_read(anchor,relative,DRAWING_JSON_LIMIT,mut state.remaining) ?? return 0
+        if (px_stat(anchor,relative) ?? return 0) != stat {
+            state.sources.mixed = true
+            return 0
+        }
+        read_file_with(bytes,settings,dwg) ?? return 0
     }
-    // A missing, malformed or unsupported attachment is omitted. The
-    // picture pass counts these in the normal read diagnostics.
-    let settings = read_settings("{\"geometry\":true,\"olePictures\":true}")?
-    let raw = read_file_with(bytes,settings,dwg) ?? return 0
     if raw.len() > DRAWING_JSON_LIMIT-state.graph.bytes { fail drawing_error("The combined xref request exceeds 64 MiB") }
     let doc = read_document(raw) ?? return 0
-    inspect_checked_read(doc) ?? return 0
+    if copy.is_some() { inspect_checked_read(doc)? } else { inspect_checked_read(doc) ?? return 0 }
     state.graph.bytes += raw.len()
     let slot = state.graph.files.len()
+    if copy.is_some() && jx_truncated(doc) { let _ = state.job.truncated.insert(slot) }
+    jx_found(mut state.job,name,file,slot)
     px_enqueue(mut state,file,doc,RenderXrefFile { id:.Some(id),dwg })?
     state.graph.files[slot].read = move raw
     slot
@@ -79,7 +91,7 @@ priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, path
 // First successful name wins breadth first. A miss under one parent
 // leaves the name available to a later parent. Bind edges only after the
 // search, so siblings also see attachments discovered through each other.
-priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs) needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
+priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs, copies: [JobCopy]) needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
     let start = 0u64
     for _ in 0..16 {
         let end = state.origins.len()
@@ -87,10 +99,11 @@ priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs) needs { std.sys.F
         for i in start..end {
             let (parent,source) = state.origins[i].clone()
             let requests = std.mem.replace(mut state.pending[source],[])
-            for (key,path) in requests {
+            for (name,path) in requests {
+                let key = author_key(name)
                 if state.graph.chosen.contains(key) { continue }
-                let slot = px_load(anchor,mut state,parent,path)?
-                if slot != 0 { state.graph.chosen.insert(key.clone(),slot) }
+                let slot = px_load(anchor,mut state,parent,name,path,copies)?
+                if slot != 0 { state.graph.chosen.insert(move key,slot) }
             }
             state.pending[source] = move requests
         }
@@ -107,10 +120,17 @@ priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs) needs { std.sys.F
 
 priv fn cli_project_xrefs(root: str, host: str, doc: std.json.Doc) -> (str,DevFiles)
     needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let (out,files,_) = px_discover(root,host,doc,false,[])?
+    (move out,move files)
+}
+
+priv fn px_discover(root: str, host: str, doc: std.json.Doc, proof: bool, copies: [JobCopy]) -> (str,DevFiles,str)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if root.is_empty() || host.is_empty() || host == "-" { fail drawing_error("Project xrefs require a local project and drawing") }
     inspect_checked_read(doc)?
     let folder = std.sys.Fs.resolve(root)?
     let file = std.sys.Fs.resolve(host)?
+    if proof && (folder != root || file != host) { fail drawing_error("Expected a project and host without symbolic links") }
     if !folder.starts_with("/") || !pm_inside(folder,file) { fail drawing_error("The drawing must be inside the project directory") }
     let system = std.os.DirFd.open_dir_nofollow("/") ?? fail drawing_error("Cannot open the filesystem root")
     defer std.os.DirFd.close_quiet(move system)
@@ -119,12 +139,17 @@ priv fn cli_project_xrefs(root: str, host: str, doc: std.json.Doc) -> (str,DevFi
     let stat = px_stat(anchor,px_relative(folder,file)) ?? fail drawing_error("Cannot identify the host drawing")
     let id = stat.file_id() ?? fail drawing_error("Missing host drawing identity")
     if stat.kind != .File { fail drawing_error("Expected a regular host drawing") }
-    let state = ProjectXrefs { root:move folder }
+    let state = ProjectXrefs { root:move folder,job:JobXrefIndex { enabled:proof } }
+    if proof {
+        dev_files_record(mut state.sources,file,.Some(DevVersion { metadata:stat,target:file.clone() }))?
+        jx_index(anchor,mut state,file,id,copies)?
+    }
     px_enqueue(mut state,file,doc,RenderXrefFile { id:.Some(id) })?
-    px_walk(anchor,mut state)?
+    px_walk(anchor,mut state,copies)?
     let chain: Vec<u64> = []
     let budget = ShowsWalk {}
     let out = ""
     render_xref_map(state.graph,0,0,mut chain,mut budget,mut out)?
-    (move out,move state.sources)
+    let metadata = if proof { jx_metadata(state.job) } else { "" }
+    (move out,move state.sources,move metadata)
 }

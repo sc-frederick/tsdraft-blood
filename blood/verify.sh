@@ -75,6 +75,8 @@ blood build tsdraft.proof_check.main --dev -o dist/proof-check
 node check-cli-proof.mjs dist/proof-check
 blood build tsdraft.publish_check.main --dev -o dist/publish-check
 node check-cli-publish.mjs dist/publish-check
+blood build tsdraft.job_xrefs_check.main --dev -o dist/job-xrefs-check
+node check-job-xrefs.mjs dist/job-xrefs-check
 blood build tsdraft.edit_pictures_check.main --dev -o dist/edit-pictures-check
 node check-cli-edit-pictures.mjs dist/edit-pictures-check
 blood build tsdraft.edit_plan_check.main --dev -o dist/edit-plan-check
