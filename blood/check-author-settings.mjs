@@ -25,19 +25,19 @@ export function checkAuthorSettings(call) {
   function start(options) {
     const a = reference.createDrawing(options);
     const b = api.createDrawing(options);
-    assert.equal(replies.pop(), "begin");
+    assert.equal(replies.pop(), options?.standard ? "adopt" : "begin");
     assert.deepEqual(b.build(), a.build());
     assert.equal(JSON.stringify(b.build()), JSON.stringify(a.build()));
 
     return [a, b];
   }
 
-  function layer([a, b], name, options) {
+  function layer([a, b], name, options, expected = ["layer"]) {
     const before = b.build();
     const old = JSON.stringify(before);
     a.layer(name, options);
     assert.equal(b.layer(name, options), b);
-    assert.equal(replies.pop(), "layer", name + JSON.stringify(options));
+    assert.deepEqual(replies.splice(0), expected, name + JSON.stringify(options));
     assert.deepEqual(b.build(), a.build());
     assert.equal(JSON.stringify(b.build()), JSON.stringify(a.build()));
     assert.equal(JSON.stringify(before), old, "earlier snapshot changed");
@@ -136,6 +136,75 @@ export function checkAuthorSettings(call) {
     assert.deepEqual(accelerated.build(), plain.build());
     assert.equal(JSON.stringify(accelerated.build()), JSON.stringify(plain.build()));
   }
+
+  const standard = reference.defineStandard({
+    id: "per-file",
+    version: "1",
+    extends: reference.BUILT_IN_STANDARD,
+    sheetFiles: "sheet-per-file",
+    layers: {
+      "C-PROP": { color: 7, linetype: "PHANTOM", pen: "heavy", byDiscipline: { C: { color: 1 } } },
+    },
+  });
+
+  const firm = start({ standard, discipline: "c", fields: { number: "C-2", title: "Façade" } });
+  layer(firm, "c-prop", { locked: true }, ["layer", "linetype"]);
+  assert.equal(firm[1].build().layers.find((entry) => entry.name === "C-PROP").color, 1);
+  layer(firm, "C-PROP", { off: true });
+  layer(firm, "C-BLDG", {});
+  painted(firm, { pen: "HeAvY", linetype: "pHaNtOm" }, ["penStroke"]);
+  painted(firm, { lineweight: "ByBlock", linetypeScale: 4 }, ["penStroke"]);
+  painted(firm, { lineweight: "ByLayer" }, ["penStroke"]);
+  const builtIn = start({ standard: reference.BUILT_IN_STANDARD });
+  layer(builtIn, "C-BLDG", {});
+  painted(builtIn, { pen: "fine" }, ["penStroke"]);
+
+  for (const options of [
+    { discipline: "" },
+    { discipline: "Y" },
+    { discipline: 1 },
+    { dxf: "R12" },
+    { linetypes: [] },
+    { linetypeScale: 1 },
+    { fields: { number: "C/4" } },
+    { fields: { project: "x\t" } },
+    { fields: { extra: "?" } },
+    { fields: { title: 3 } },
+    { fields: [1] },
+    { oops: true },
+  ]) {
+    const make = (lib) => lib.createDrawing({ standard, ...options });
+    assert.deepEqual(
+      failure(() => make(api)),
+      failure(() => make(reference)),
+    );
+    assert.deepEqual(replies.splice(0), []);
+  }
+
+  for (const options of [
+    { pen: "fake" },
+    { pen: "fine", lineweight: "ByLayer" },
+    { lineweight: 0.15 },
+    { pen: 4 },
+    { linetype: { name: "new", pattern: [2, -1] } },
+    { linetype: "Missing" },
+  ]) {
+    const draw = (d) => d.line([0, 0], [1, 1], { id: "beam", ...options });
+    assert.deepEqual(
+      failure(() => draw(firm[1])),
+      failure(() => draw(firm[0])),
+    );
+    assert.deepEqual(firm[1].build(), firm[0].build());
+  }
+
+  replies.length = 0;
+  // A foreign standard is checked by the library that owns the builder.
+  const foreign = structuredClone(standard);
+  assert.deepEqual(
+    api.createDrawing({ standard: foreign }).build(),
+    reference.createDrawing({ standard: foreign }).build(),
+  );
+  assert.deepEqual(replies, []);
 
   const defaults = {
     color: "ByLayer",

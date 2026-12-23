@@ -3,6 +3,8 @@
 // only sees plain inputs and never calls the user's code or holds references.
 import { DrawingBuilder as StandardBuilder, registerGeometry } from "../src/drawing.ts";
 import { isNumber, isObjectOrArray, isString } from "../src/guards.ts";
+import { idKey } from "../src/rules.ts";
+import { MADE } from "../src/standard/made.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { dimensionRules } from "./dimension-api.mjs";
 import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
@@ -229,7 +231,7 @@ export function authorAPI(call) {
 
   // Each stage reads only its own data fields. A coordinate getter may
   // change the next stage's inputs. Plain unstyled entities need no call.
-  function style(dxf, o, op, keys) {
+  function style(dxf, o, op, keys, pens) {
     if (!isProxy || !isObjectOrArray(o) || isProxy(o)) return;
     const prototype = Object.getPrototypeOf(o);
 
@@ -243,10 +245,23 @@ export function authorAPI(call) {
       if (value === unavailable) return;
 
       if (value !== undefined) {
-        if (key === "pen") return;
+        if (key === "pen" && !pens) return;
         options ??= {};
         options[key] = value;
       }
+    }
+
+    if (options && pens) {
+      const request = { op: "penStroke", dxf, options, bind: true };
+
+      if (isString(options.pen)) {
+        const weight = pens.get(idKey(options.pen));
+
+        if (weight === undefined) return;
+        request.penWeight = weight;
+      }
+
+      return record(request);
     }
 
     if (options) return record({ op, dxf, options, bind: op === "stroke" });
@@ -259,8 +274,21 @@ export function authorAPI(call) {
     settings(options) {
       if (!isProxy) return;
 
-      if (field(options, "standard") !== undefined || field(options, "linetypes") === unavailable)
-        return;
+      const standard = field(options, "standard");
+
+      // Foreign standards must first be adopted and checked by the host.
+      // Never substitute a deserialized copy for a live standard.
+      if (standard !== undefined) {
+        if (!MADE.has(standard)) return;
+        const result = record({ op: "adopt", options }, 1024 * 1024);
+
+        if (!result) return;
+        const { fields, discipline, ...settings } = result;
+
+        return { ...settings, drawn: { standard, fields, discipline } };
+      }
+
+      if (field(options, "linetypes") === unavailable) return;
 
       return record({ op: "begin", options });
     },
@@ -280,7 +308,7 @@ export function authorAPI(call) {
     linetype: (definition) => record({ op: "linetype", definition }),
     textStyle: (definition) => record({ op: "textStyle", definition }),
     ink: (dxf, options) => style(dxf, options, "ink", inks),
-    stroke: (dxf, options) => style(dxf, options, "stroke", strokes),
+    stroke: (dxf, options, pens) => style(dxf, options, "stroke", strokes, pens),
     make,
     ...dimensionRules(call),
     calls: [createDrawing, DrawingBuilder],

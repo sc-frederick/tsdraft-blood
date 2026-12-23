@@ -3773,6 +3773,7 @@ interface DrawingGiven extends StandardGiven {
 }
 
 interface BuilderSettings {
+  readonly drawn?: Pick<Drawn, "standard" | "fields" | "discipline">;
   readonly units: Units;
   readonly dxf: DxfVersion;
   readonly linetypeScale: number;
@@ -3824,6 +3825,7 @@ interface GeometryMaker {
   readonly stroke?: (
     dxf: DxfVersion,
     options: EntityGiven,
+    pens: Drawn["pens"] | undefined,
   ) => StyledRecord<EntityStyle> | undefined;
   readonly make: MakeGeometry;
   readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
@@ -4099,6 +4101,11 @@ export class DrawingBuilder<
       this.dxf = settings.dxf as V;
       this.linetypeScale = settings.linetypeScale;
       this.#pointStyle = settings.pointStyle;
+
+      if (settings.drawn) {
+        this.#standard = { ...drawnIndex(settings.drawn.standard), ...settings.drawn };
+      }
+
       this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
 
       if (settings.linetypes) this.#initialLines(options, settings.linetypes);
@@ -4621,14 +4628,16 @@ export class DrawingBuilder<
     const fields: StandardLayer = this.#inDiscipline("Layer", name, entry);
     const pen = fields.pen === undefined ? undefined : drawn.standard.pens[fields.pen];
 
+    const { off, frozen, locked } = o;
+
     return this.#layer(name, {
       color: fields.color,
-      linetype: fields.linetype,
+      ...(fields.linetype !== undefined && { linetype: fields.linetype }),
       lineweight: pen?.lineweight ?? "Default",
-      plot: fields.plot,
-      off: o.off,
-      frozen: o.frozen,
-      locked: o.locked,
+      ...(fields.plot !== undefined && { plot: fields.plot }),
+      ...(off !== undefined && { off }),
+      ...(frozen !== undefined && { frozen }),
+      ...(locked !== undefined && { locked }),
     });
   }
 
@@ -9483,8 +9492,8 @@ export class DrawingBuilder<
 
   /** The linetype, lineweight and linetype scale an entity is stored with. */
   #style(options: EntityGiven): EntityStyle {
-    if (!this.#file && !this.#standard) {
-      const prepared = this.#geometry?.stroke?.(this.dxf, options);
+    if (!this.#file) {
+      const prepared = this.#geometry?.stroke?.(this.dxf, options, this.#standard?.pens);
 
       if (prepared) return this.#bindLine(prepared, refuse);
     }
@@ -9861,7 +9870,34 @@ interface Drawn {
 /** The maps of each standard a drawing has been drawn to. */
 const drawnStandards = new WeakMap<Standard, Drawn>();
 
-/** The standard `options` draws the drawing to, checked with the options it rules out. */
+// The WeakMap and the live objects belong to this copy of the library.
+// Share the same index whether Blood or JS checked the drawing's settings.
+function drawnIndex(standard: Standard): Drawn {
+  let drawn = drawnStandards.get(standard);
+
+  if (!drawn) {
+    const byKey = <T>(entries: Readonly<Record<string, T>>, key: (name: string) => string) =>
+      new Map(Object.entries(entries).map(([name, entry]) => [key(name), [name, entry] as const]));
+
+    drawn = {
+      standard,
+      layers: byKey(standard.layers, layerKey),
+      linetypes: byKey(standard.linetypes, layerKey),
+      pens: new Map(Object.entries(standard.pens).map(([id, pen]) => [idKey(id), pen.lineweight])),
+      textRoles: byKey(standard.textRoles, idKey),
+      scales: byKey(standard.scales, idKey),
+      dimensionStyles: byKey(standard.dimensionStyles, idKey),
+      leaderStyles: byKey(standard.leaderStyles, idKey),
+      sheetFormats: byKey(standard.sheetFormats, idKey),
+      titleBlocks: byKey(standard.titleBlocks, idKey),
+      fields: {},
+    };
+    drawnStandards.set(standard, drawn);
+  }
+
+  return drawn;
+}
+
 /** The options of a drawing that say what standard it is drawn to, each as given. */
 interface StandardGiven {
   readonly standard?: unknown;
@@ -9889,28 +9925,7 @@ function drawnTo(options: StandardGiven, dxf: string): Drawn | undefined {
   if (dxf === "R12") refuse("standard", DRAWN.r12);
 
   if (options.linetypeScale !== undefined) refuse("standard", DRAWN.linetypeScale);
-  let drawn = drawnStandards.get(standard);
-
-  if (!drawn) {
-    const byKey = <T>(entries: Readonly<Record<string, T>>, key: (name: string) => string) =>
-      new Map(Object.entries(entries).map(([name, entry]) => [key(name), [name, entry] as const]));
-
-    drawn = {
-      standard,
-      layers: byKey(standard.layers, layerKey),
-      linetypes: byKey(standard.linetypes, layerKey),
-      pens: new Map(Object.entries(standard.pens).map(([id, pen]) => [idKey(id), pen.lineweight])),
-      textRoles: byKey(standard.textRoles, idKey),
-      scales: byKey(standard.scales, idKey),
-      dimensionStyles: byKey(standard.dimensionStyles, idKey),
-      leaderStyles: byKey(standard.leaderStyles, idKey),
-      sheetFormats: byKey(standard.sheetFormats, idKey),
-      titleBlocks: byKey(standard.titleBlocks, idKey),
-      fields: {},
-    };
-    drawnStandards.set(standard, drawn);
-  }
-
+  const drawn = drawnIndex(standard);
   const fields = drawingFields(options.fields, standard);
 
   if (discipline === undefined) return { ...drawn, fields };
