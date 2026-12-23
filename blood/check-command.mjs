@@ -29,17 +29,28 @@ function run(args, input = "", expected = 0) {
 
 const modern = createDrawing().line([0, 1], [4, 3], { id: "base" }).build();
 const json = JSON.stringify(modern);
+
 assert.equal(run(["check", "-"], json), "");
+
 assert.deepEqual(JSON.parse(run(["lint", "-"], json)), lint(modern));
+
 assert.equal(run(["write", "-"], json), toDXF(modern));
+
 const broken = { ...modern, entities: [{ ...modern.entities[0], layer: "ABSENT" }] };
 const badModel = JSON.stringify(broken);
+
 assert.equal(run(["shape", "-"], badModel), "");
+
 run(["check", "-"], badModel, 1);
+
 run(["write", "-"], badModel, 1);
+
 const diagnosed = spawnSync(binary, ["lint", "-"], { input: badModel, encoding: "utf8" });
+
 assert.equal(diagnosed.status, 1);
+
 assert.equal(diagnosed.stderr, "");
+
 assert.deepEqual(JSON.parse(diagnosed.stdout), lint(broken));
 
 const plate = createDrawing({ dxf: "R12" });

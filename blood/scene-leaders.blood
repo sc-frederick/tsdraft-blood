@@ -6,12 +6,12 @@ priv fn scene_rectangle(x0: f64, y0: f64, x1: f64, y1: f64, by: f64) -> Vec<GeoP
 }
 
 priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix,
-    l: SceneLook, pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    l: SceneLook, pen: ScenePen, mark: str, mut symbols: Vec<SceneSymbol>, mut box: GeoBox) -> str fails { DrawingError } {
     let name = cad_str(e,"style")
     let .Some(cursor) = p.leaders.get_cloned(author_key(name)) else { fail drawing_error("Unknown leader style $name") }
     let s = cursor.next(cad_field(root,"leaderStyles")) ?? root
-    if e.get("block").is_some() || s.get("block").is_some() { fail drawing_error("SVG does not support block leaders") }
-    if cad_str(e,"shaft",cad_str(s,"shaft")) == "curved" { fail drawing_error("SVG does not support curved leaders") }
+    let block = e.get("text").is_none()
+    let curved = cad_str(e,"shaft",cad_str(s,"shaft")) == "curved"
     let shafts = cad_field(e,"shafts")
     let .Some(first) = shafts.at(0) else { fail drawing_error("Missing leader shaft") }
     if first.len() == 0 { fail drawing_error("Empty leader shaft") }
@@ -23,7 +23,7 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     let vertical = side == "above" || side == "below"
     let dir: f64 = if side == "right" || side == "above" { 1.0 } else { -1.0 }
     let attach = cad_attachment(cad_str(e,"attachment",cad_str(s,"attachment","first-line")))?
-    let frame = cad_bool(e,"frame",cad_bool(s,"frame"))
+    let frame = !block && cad_bool(e,"frame",cad_bool(s,"frame"))
     let h = cad_leader_scaled(e,s,"textHeight",0.0)
     let size = cad_leader_scaled(e,s,"arrowSize",0.0)
     let gap = cad_leader_scaled(e,s,"gap",0.0)
@@ -37,7 +37,7 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     let lines: Vec<str> = []
     while it.next(list) is .Some(line) { lines.push(line.as_str() ?? "") }
     let value = std.text.join(lines,"\\P")
-    if !vertical && attach == 8 { value = "\\L$value" }
+    if !block && !vertical && attach == 8 { value = "\\L$value" }
     let layout = cad_layout(p.styles[font],value,CadNote { height: h, width, align })?
     let wide = layout.widest
     let bottom = layout.frame.low.y
@@ -54,6 +54,26 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     let far = cad_count(e,"farShafts") > 0
     let other = if vertical { GeoPoint { x: at.x, y: if dir > 0.0 { high+gap } else { low-gap } } }
         else { GeoPoint { x: location.x+dir*wide+dir*(gap+landing), y: at.y } }
+    if block {
+        let id = cad_leader_block(p,cad_str(e,"block",cad_str(s,"block")))?
+        let scale = cad_round(cad_num(s,"blockScale",1.0))*cad_round(cad_num(s,"scale",1.0))
+        cad_positive(scale,"leader block scale")?
+        let scratch = scene_scratch()
+        let outline = cad_outline(mut scratch,root,p,id)?
+        let cross = cad_str(s,"blockConnection") == "insertion" && outline.left <= outline.right
+        let lo = outline.box.low
+        let hi = outline.box.high
+        let near = if cross { outline.left } else { lo.x }
+        let distant = if cross { outline.right } else { hi.x }
+        let bx = at.x+dir*landing-(if dir > 0.0 { near } else { distant })*scale
+        let by = if cross { at.y } else { at.y-(lo.y+hi.y)/2.0*scale }
+        let origin = GeoPoint { x: bx, y: by }
+        cad_include(mut box,cad_shift(origin,lo,scale))
+        cad_include(mut box,cad_shift(origin,hi,scale))
+        location = cad_rounded(origin)
+        other.x = bx+(if dir > 0.0 { hi.x } else { lo.x })*scale+dir*landing
+        symbols.push(SceneSymbol { id, origin: location, scale, angle: 0.0 })
+    }
     let (c,factor) = cad_mask(e)?
     let parts: Vec<str> = []
     let landings: Vec<str> = []
@@ -68,6 +88,8 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     for k in 0..2 {
         if k == 1 && !far { break }
         let end = if k == 0 { at } else { cad_rounded(other) }
+        let level = if k == 0 { dir } else { -dir }
+        if curved && !vertical { end.x += level*landing }
         let input = if k == 0 { shafts } else { cad_field(e,"farShafts") }
         let all = input.elems()
         while all.next(input) is .Some(shaft) {
@@ -75,7 +97,6 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
             let vertices = shaft.elems()
             while vertices.next(shaft) is .Some(v) {
                 let pt = cad_rounded(cad_pair(v))
-                cad_include(mut box,pt)
                 points.push(pt)
             }
             if points.is_empty() { fail drawing_error("Empty leader shaft") }
@@ -83,10 +104,11 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
             let tip = points[0]
             let d = scene_minus(tip,points[1])
             let length = js_hypot(d.x,d.y)
-            if length <= 0.0 { fail drawing_error("Collapsed leader shaft") }
-            let a = d.x/length
-            let b = d.y/length
-            if size > 0.0 && arrow != "none" {
+            if length <= 0.0 && !curved { fail drawing_error("Collapsed leader shaft") }
+            let a = if length > 0.0 { d.x/length } else { 1.0 }
+            let b = if length > 0.0 { d.y/length } else { 0.0 }
+            if size > 0.0 && arrow != "none" && (!curved || length >= size) {
+                if arrow != "dot" { cad_include(mut box,tip) }
                 let u = GeoPoint { x: tip.x+(-a-b*(1.0/6.0))*size, y: tip.y+(-b+a*(1.0/6.0))*size }
                 let v = GeoPoint { x: tip.x+(-a+b*(1.0/6.0))*size, y: tip.y+(-b-a*(1.0/6.0))*size }
                 let base = GeoPoint { x: tip.x-a*size, y: tip.y-b*size }
@@ -115,12 +137,18 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
                     }
                 }
             }
+            if curved {
+                if points.len() > 100001 { fail drawing_error("Curved leader exceeds sample limit") }
+                let samples: Vec<GeoPoint> = []
+                cad_shaft_samples(points,GeoPoint { x: -a,y: -b },level,mut box,mut samples,!l.measure)?
+                points = move samples
+            } else { for pt in points { cad_include(mut box,pt) } }
             if !l.measure {
                 parts.push("<polyline points=\"${scene_points(m,l,points)?}\" stroke=\"${pen.color}\"$stroke data-part=\"shaft\"/>")
             }
         }
         cad_include(mut box,end)
-        if !vertical && landing > 0.0 {
+        if !curved && !vertical && landing > 0.0 {
             let last = GeoPoint { x: end.x+(if k == 0 { dir } else { -dir })*landing, y: end.y }
             cad_include(mut box,last)
             if !l.measure { landings.push(scene_line(m,l,end,last,pen.color,pen.weight,"landing")?) }
@@ -129,7 +157,7 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     for part in landings { parts.push(part.clone()) }
     for part in arrows { parts.push(part.clone()) }
     if (vertical && cad_str(e,"verticalAttachment",cad_str(s,"verticalAttachment")) == "line") ||
-        (!vertical && !frame && (attach == 5 || attach == 6 || attach == 8)) {
+        (!block && !vertical && !frame && (attach == 5 || attach == 6 || attach == 8)) {
         let a = GeoPoint { x: if vertical { at.x-wide/2.0 } else { at.x+dir*landing }, y: at.y }
         let b = GeoPoint { x: if vertical { at.x+wide/2.0 } else { x+dir*wide+(if far { dir*(gap+landing) } else { 0.0 }) }, y: at.y }
         cad_include(mut box,a)

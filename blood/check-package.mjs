@@ -237,6 +237,9 @@ export default sheet.build();
     const sheet = d.build();
     const json = api.toJSON(sheet);
     assert.equal(engine.dxfJSON(json), api.toDXF(sheet));
+    const bytes = new TextEncoder().encode(api.toDXF(sheet));
+    assert.deepEqual(JSON.parse(await engine.readDXFJSON(bytes, {geometry:true})),
+      JSON.parse(JSON.stringify(await api.readDXF(bytes,{geometry:true}))));
     assert.equal(engine.svgJSON(json, {layout:"A"}), api.toSVG(sheet, {layout:"A"}));
     assert.deepEqual(engine.plotJSON(json), api.toPDF(sheet));
     assert.deepEqual(engine.plotJSON(json, {compress:true}), api.toPDF(sheet, {deflate:engine.deflatePDF}));

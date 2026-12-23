@@ -1,0 +1,180 @@
+namespace tsdraft
+
+priv fn dx_values(r: DxRecord, code: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.groups { if p.code == code { out.push(model_number(dx_num(p.value))) } }
+    out
+}
+
+priv fn dx_points(r: DxRecord, code: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.groups.len() {
+        if r.groups[i].code != code { continue }
+        let y = if i+1 < r.groups.len() && r.groups[i+1].code == code+10 { dx_num(r.groups[i+1].value) } else { 0.0 }
+        out.push(dx_xy(dx_num(r.groups[i].value),y))
+    }
+    out
+}
+
+priv fn dx_spline(mut o: DxJson, r: DxRecord) fails { DrawingError } {
+    let flags = r.bits()
+    let degree = r.n(71,3.0)
+    let knots = dx_values(r,40)
+    let weights = dx_values(r,41)
+    let controls = dx_points(r,10)
+    let fit = dx_points(r,11)
+    if degree < 1.0 || degree > 32.0 || degree != degree.trunc() ||
+        r.n(72) != knots.len().to_f64() || r.n(73) != controls.len().to_f64() || r.n(74) != fit.len().to_f64() ||
+        (!controls.is_empty() && knots.len().to_f64() != controls.len().to_f64()+degree+1.0) ||
+        (controls.is_empty() && fit.len() < 2) { fail drawing_error("Inconsistent DXF SPLINE counts") }
+    for p in r.groups {
+        if (p.code == 30 || p.code == 31) && dx_num(p.value).abs() > 1e-9 { fail drawing_error("Unsupported 3D DXF SPLINE") }
+    }
+    o.text("kind","spline")
+    o.num("degree",degree)
+    o.array("knots",knots)
+    o.array("controlPoints",controls)
+    if (flags & 4) != 0 && !weights.is_empty() {
+        if weights.len() != controls.len() { fail drawing_error("Inconsistent DXF SPLINE weights") }
+        o.array("weights",weights)
+    }
+    let closed = (flags & 1) != 0
+    o.flag("closed",closed)
+    if (flags & 2) != 0 { o.flag("periodic",true) }
+    if !fit.is_empty() {
+        if closed && fit.len() > 2 && fit[0] == fit[fit.len()-1] { let _ = fit.pop() ?? "" }
+        o.array("fitPoints",fit)
+        o.number("fitTolerance",r,44)
+    }
+    if r.has(12) { o.put("startTangent",r.xy(12)) }
+    if r.has(13) { o.put("endTangent",r.xy(13)) }
+    if (flags & 1024) != 0 {
+        if (flags & 64) != 0 { o.text("knotSpacing","square-root") }
+        else if (flags & 128) != 0 { o.text("knotSpacing","uniform") }
+        else if (flags & 32) != 0 { o.text("knotSpacing","chord") }
+    }
+}
+
+priv fn dx_hatch(mut o: DxJson, r: DxRecord, sign: f64) fails { DrawingError } {
+    o.text("kind","hatch")
+    o.text("pattern",r.name(2)?)
+    let solid = r.n(70) == 1.0
+    let associative = r.n(71) == 1.0
+    o.flag("solid",solid)
+    o.text("style",if r.n(75) == 1.0 { "outer" } else if r.n(75) == 2.0 { "ignore" } else { "normal" })
+    if associative { o.flag("associative",true) }
+    let loops: Vec<str> = []
+    let end_loops = r.find(75)
+    let pos = r.find(92)
+    while pos < end_loops {
+        let end = std.num.min(r.find(92,pos+1),end_loops)
+        let path = r.part(pos,end)
+        let flags = path.bits(92)
+        if (flags & 2) == 0 { fail drawing_error("Unsupported DXF HATCH edge path") }
+        let item = DxJson {}
+        item.num("flags",flags.to_f64())
+        let points: Vec<str> = []
+        let bulges: Vec<str> = []
+        let boundaries: Vec<str> = []
+        let bent = false
+        for i in 0..path.groups.len() {
+            let code = path.groups[i].code
+            if code == 330 { boundaries.push(std.json.encode(path.groups[i].value.trim().ascii_upper_str())) }
+            if code != 10 { continue }
+            if i+1 == path.groups.len() || path.groups[i+1].code != 20 { fail drawing_error("Incomplete DXF HATCH point") }
+            points.push(dx_xy(sign*dx_num(path.groups[i].value),dx_num(path.groups[i+1].value)))
+            let b = if i+2 < path.groups.len() && path.groups[i+2].code == 42 { sign*dx_num(path.groups[i+2].value) } else { 0.0 }
+            if b != 0.0 { bent = true }
+            bulges.push(model_number(b))
+        }
+        if points.len().to_f64() != path.n(93) { fail drawing_error("Inconsistent DXF HATCH vertex count") }
+        item.array("points",points)
+        if bent { item.array("bulges",bulges) }
+        if associative && !boundaries.is_empty() { item.array("boundaries",boundaries) }
+        loops.push(item.json())
+        pos = end
+    }
+    if loops.len().to_f64() != r.n(91,-1.0) { fail drawing_error("Inconsistent DXF HATCH loop count") }
+    o.array("loops",loops)
+    if !solid {
+        o.number("patternType",r,76)
+        o.number("patternAngle",r,52)
+        o.number("patternScale",r,41)
+        if r.n(77) == 1.0 { o.flag("crossed",true) }
+        let lines: Vec<str> = []
+        pos = r.find(53)
+        while pos < r.groups.len() {
+            let end = r.find(53,pos+1)
+            let line = r.part(pos,end)
+            let item = DxJson {}
+            item.num("angle",if sign < 0.0 { 180.0-line.n(53) } else { line.n(53) })
+            item.put("base",dx_xy(sign*line.n(43),line.n(44)))
+            item.put("offset",dx_xy(sign*line.n(45),line.n(46)))
+            let dashes = dx_values(line,49)
+            if dashes.len().to_f64() != line.n(79) { fail drawing_error("Inconsistent DXF HATCH dash count") }
+            if !dashes.is_empty() { item.array("dashes",dashes) }
+            lines.push(item.json())
+            pos = end
+        }
+        if lines.len().to_f64() != r.n(78) { fail drawing_error("Inconsistent DXF HATCH pattern count") }
+        o.array("patternLines",lines)
+    }
+    if r.n(450) != 0.0 {
+        let g = DxJson {}
+        g.text("name",r.raw(470))
+        let angle = dx_num(std.text.fmt_f64_sci(r.n(460)*(180.0/std.f64.PI),11))
+        g.num("angle",if sign < 0.0 { 180.0-angle } else { angle })
+        g.flag("centered",r.n(461) == 0.0)
+        let colors: Vec<str> = []
+        for p in r.groups {
+            if p.code == 421 && colors.len() < 2 { colors.push(model_number(((std.num.parse_i64(p.value) ?? 0) & 0xffffff).to_f64())) }
+        }
+        g.array("colors",colors)
+        if r.n(452) == 1.0 {
+            if r.n(462).abs() > 1e30 { fail drawing_error("Invalid DXF gradient tint") }
+            g.num("tint",r.n(462).to_f32().to_f64())
+        }
+        o.put("gradient",g.json())
+    }
+}
+
+priv fn dx_image(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
+    let h = r.handle(340)
+    let flags = r.bits()
+    if r.n(30).abs() > 1e-9 || r.n(31).abs() > 1e-9 || r.n(32).abs() > 1e-9 { fail drawing_error("Unsupported 3D DXF IMAGE") }
+    o.text("kind","image")
+    o.text("path",s.lookup("IMAGEDEF",h))
+    o.optional("definition",h)
+    o.put("pixels",r.xy(13))
+    o.put("at",r.xy(10))
+    o.put("u",r.xy(11))
+    o.put("v",r.xy(12))
+    let clip: Vec<str> = []
+    let full = r.n(71,1.0) == 1.0
+    let x0 = r.n(10)
+    let y0 = r.n(20)
+    let ux = r.n(11)
+    let uy = r.n(21)
+    let vx = r.n(12)
+    let vy = r.n(22)
+    let width = r.n(13)
+    let height = r.n(23)
+    for i in 0..r.groups.len() {
+        if r.groups[i].code != 14 { continue }
+        if i+1 == r.groups.len() || r.groups[i+1].code != 24 { fail drawing_error("Incomplete DXF IMAGE clip") }
+        let x = dx_num(r.groups[i].value)+0.5
+        let y = height-dx_num(r.groups[i+1].value)-0.5
+        if clip.is_empty() { full = full && x == 0.0 && y == height }
+        else { full = full && x == width && y == 0.0 }
+        clip.push(dx_xy(x0+x*ux+y*vx,y0+x*uy+y*vy))
+    }
+    if r.n(71,1.0) != 1.0 && clip.len() > 1 && clip[0] == clip[clip.len()-1] { let _ = clip.pop() ?? "" }
+    if !clip.is_empty() && (!full || clip.len() != 2 || r.n(280) != 0.0 || r.n(290) != 0.0) { o.array("clip",clip) }
+    if r.n(290) != 0.0 { o.flag("invertClip",true) }
+    if (flags & 8) != 0 { o.flag("transparent",true) }
+    if (flags & 1) == 0 { o.flag("hidden",true) }
+    if (flags & 4) == 0 { o.flag("unclipped",true) }
+    if r.n(281,50.0) != 50.0 { o.num("brightness",r.n(281)) }
+    if r.n(282,50.0) != 50.0 { o.num("contrast",r.n(282)) }
+    if r.n(283) != 0.0 { o.num("fade",r.n(283)) }
+}

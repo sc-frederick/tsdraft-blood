@@ -30,26 +30,60 @@ priv fn scene_borders(g: CadGridShape, m: CadMatrix, l: SceneLook, pen: ScenePen
     }
 }
 
-priv fn scene_table(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
-    pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
-    let name = cad_str(e,"style")
-    let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else { fail drawing_error("Unknown SVG table style $name") }
-    let style = cursor.next(cad_field(root,"tableStyles")) ?? root
+priv fn scene_has_block_cell(e: std.json.DocNode) -> bool {
     for key in ["title","header","rows"] {
         let group = cad_field(e,key)
-        if group.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+        if group.get("block").is_some() { return true }
         let it = group.elems()
         while it.next(group) is .Some(row) {
-            if row.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+            if row.get("block").is_some() { return true }
             let cells = row.elems()
             while cells.next(row) is .Some(cell) {
-                if cell.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+                if cell.get("block").is_some() { return true }
             }
         }
     }
+    false
+}
+
+// Only drawings with blocks in cells need the CAD block extent index.
+// Build it once even when the same symbol is fitted in many tables.
+priv fn scene_table_spaces(root: std.json.DocNode, mut p: CadPlan) -> Vec<CadSpace> fails { DrawingError } {
+    let layouts = cad_field(root,"layouts")
+    let sheets = layouts.elems()
+    let needed = false
+    for i in 0..p.sheets.len()+1 {
+        let space = if i == 0 { root } else { sheets.next(layouts) ?? break }
+        let list = cad_field(space,"entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if e.get("rows").is_some() && scene_has_block_cell(e) { needed = true; break }
+        }
+        if needed { break }
+    }
+    if !needed { return [] }
+    let scratch = scene_scratch()
+    cad_write_linetypes(mut scratch,root,mut p)?
+    cad_write_layers(mut scratch,root,mut p)?
+    let blocks: Vec<CadSpace> = []
+    for b in p.blocks {
+        let cursor = b.cursor
+        let list = cad_field(root,if b.xref { "xrefs" } else { "blocks" })
+        let record = cursor.next(list) ?? root
+        blocks.push(cad_write_space(mut scratch,root,p,record,b.record,false,cad_empty())?)
+    }
+    cad_check_graph(blocks)?
+    blocks
+}
+
+priv fn scene_table(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, blocks: [CadSpace], m: CadMatrix, l: SceneLook,
+    pen: ScenePen, mark: str, mut inserts: Vec<SceneSymbol>, mut box: GeoBox) -> str fails { DrawingError } {
+    let name = cad_str(e,"style")
+    let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else { fail drawing_error("Unknown SVG table style $name") }
+    let style = cursor.next(cad_field(root,"tableStyles")) ?? root
     let symbols: std.BTreeMap<u64,GeoBox> = std.BTreeMap.new()
     let budget: u64 = 2000000
-    let g = cad_grid_shape(e,style,p,"","",[],mut symbols,mut budget,!l.measure)?
+    let g = cad_grid_shape(e,style,p,"","",blocks,mut symbols,mut budget,!l.measure)?
     let own = CadMatrix { a: g.dir.x, b: g.dir.y, c: -g.dir.y, d: g.dir.x, x: g.at.x, y: g.at.y }
     let placed = scene_compose(m,own)
     let rect = GeoBox { low: GeoPoint { x: 0.0, y: g.top[g.rows.len()] }, high: GeoPoint { x: g.left[g.cols.len()], y: 0.0 } }
@@ -67,13 +101,33 @@ priv fn scene_table(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         scene_borders(g,placed,l,pen,mut parts)?
     }
     for cell in g.cells {
-        if cell.value.is_empty() { continue }
+        if cell.value.is_empty() && cell.block.is_none() { continue }
         let left = g.left[cell.col]
         let right = left+cell.width
         let top = g.top[cell.row]
         let bottom = g.top[cell.row+cell.rows]
         let x = match cell.note.align { 0 => left+g.hm, 2 => right-g.hm, _ => (left+right)/2.0 }
         let y = match cell.note.down { 0 => top-g.vm, 2 => bottom+g.vm, _ => (top+bottom)/2.0 }
+        if cell.block is .Some(id) {
+            let sx = cell.ink.high.x-cell.ink.low.x
+            let sy = cell.ink.high.y-cell.ink.low.y
+            let scale = cell.scale
+            if scale == 0.0 {
+                let fit = if sx > 0.0 { (right-left-2.0*g.hm)/sx } else { std.f64.INFINITY }
+                if sy > 0.0 { fit = fit.min((top-bottom-2.0*g.vm)/sy) }
+                scale = if sx == 0.0 && sy == 0.0 { 1.0 } else { fit }
+            }
+            cad_positive(scale,"fitted table block scale")?
+            let lo = GeoPoint { x: cell.ink.low.x*scale,y: cell.ink.low.y*scale }
+            let hi = GeoPoint { x: cell.ink.high.x*scale,y: cell.ink.high.y*scale }
+            x -= match cell.note.align { 0 => lo.x, 2 => hi.x, _ => (lo.x+hi.x)/2.0 }
+            y -= match cell.note.down { 0 => hi.y, 2 => lo.y, _ => (lo.y+hi.y)/2.0 }
+            let rect = GeoBox { low: GeoPoint { x: x+lo.x,y: y+lo.y },high: GeoPoint { x: x+hi.x,y: y+hi.y } }
+            scene_corners(own,rect,mut box)?
+            let origin = cad_map(own,GeoPoint { x,y })
+            inserts.push(SceneSymbol { id, origin, scale, angle: g.angle })
+            continue
+        }
         let at = cad_map(own,GeoPoint { x,y })
         cad_add_box(mut box,cell.ink,at,g.dir)
         if l.measure { continue }

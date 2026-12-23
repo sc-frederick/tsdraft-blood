@@ -1,0 +1,296 @@
+// The standalone reader already has the file's bytes. Walk them directly,
+// retaining only one record at a time, without making a UTF-16 copy.
+namespace tsdraft
+
+pub struct DxPair {
+    priv code: i64,
+    priv value: str,
+}
+
+pub struct DxRecord {
+    priv kind: str = "",
+    priv groups: Vec<DxPair> = [],
+}
+
+pub struct DxScan {
+    priv at: u64 = 0,
+    priv section: str = "",
+    priv count: u64 = 0,
+    priv eof: bool = false,
+    priv legacy: bool = false,
+    priv groups: u64 = 0,
+    priv blocks: u64 = 0,
+    priv entities: u64 = 0,
+    priv sections: u64 = 0,
+}
+
+// Header keywords are ASCII even in a legacy drawing. For AC1009 read
+// the unescaped upper half of a value in the file's Windows code page.
+priv fn dx_ansi(bytes: [u8]) -> str {
+    let high = [8364u32,129,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,141,381,143,
+        144,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,157,382,376]
+    let value = ""
+    for c in bytes {
+        if c >= 128 && c < 160 { value.push_scalar(high[(c-128).to_u64()]) }
+        else { value.push_scalar(c.to_u32()) }
+    }
+    value
+}
+
+priv fn DxScan.line(mut s: DxScan, input: [u8], limit: u64) -> str fails { DrawingError } {
+    let start = s.at
+    if start >= input.len() { fail drawing_error("Incomplete DXF group at byte $start") }
+    while s.at < input.len() && input[s.at] != '\n' {
+        if s.at-start >= limit { fail drawing_error("DXF line exceeds $limit bytes") }
+        s.at += 1
+    }
+    let end = s.at
+    if s.at < input.len() { s.at += 1 }
+    if end > start && input[end-1] == '\r' { end -= 1 }
+    if s.legacy { return dx_ansi(input[start..end]) }
+    std.text.from_utf8_slice(input[start..end]) catch {
+        std.Malformed { .. } => { fail drawing_error("Expected UTF-8 DXF at byte $start") }
+    }
+}
+
+pub fn DxScan.next(mut s: DxScan, input: [u8]) -> DxRecord fails { DrawingError } {
+    let r = DxRecord {}
+    let work: u64 = 4
+    if s.at == 0 && input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { s.at = 3 }
+    while s.at < input.len() {
+        let start = s.at
+        let key = s.line(input, 64)?.trim()
+        let code = std.num.parse_i64(key) ?? fail drawing_error("Invalid DXF group at byte $start")
+        if key.starts_with("+") || key.len() > (if key.starts_with("-") { 7 } else { 6 }) {
+            fail drawing_error("Invalid DXF group at byte $start")
+        }
+        if code == 0 && !r.kind.is_empty() {
+            s.at = start
+            break
+        }
+        s.groups += 1
+        if s.groups > 1000000 { fail drawing_error("DXF exceeds one million groups") }
+        let value = s.line(input, 1048576)?
+        work += 1 + value.len()/32
+        if code == 999 || code == 310 || code == 311 { continue }
+        if code == 0 {
+            if value.is_empty() || value.len() > 256 { fail drawing_error("Invalid DXF record name") }
+            r.kind = if value == "MLEADER" { "MULTILEADER" } else { value.trim() }
+        } else {
+            if r.kind.is_empty() { fail drawing_error("Expected DXF record at byte $start") }
+            if r.groups.len() >= 200000 { fail drawing_error("Too many groups in DXF record") }
+            r.groups.push(DxPair { code, value: move value })
+        }
+    }
+    // Charge input groups and text before retaining anything in a space.
+    // These conservative limits also cover a sequence split over records.
+    if s.section == "BLOCKS" { s.blocks += work }
+    if s.section == "ENTITIES" { s.entities += work }
+    if s.blocks > 400000 || s.entities > 400000 { fail drawing_error("DXF exceeds block or geometry budget") }
+    s.count += 1
+    if s.count > 200000 { fail drawing_error("Too many DXF records") }
+    if r.kind == "SECTION" {
+        if !s.section.is_empty() || !r.has(2) { fail drawing_error("Invalid DXF SECTION") }
+        s.sections += 1
+        if r.raw(2).len() > 256 { fail drawing_error("Invalid DXF section name") }
+        s.section = r.raw(2).trim().ascii_upper_str()
+        if s.section.is_empty() { fail drawing_error("Missing DXF section name") }
+    } else if r.kind == "ENDSEC" {
+        if s.section.is_empty() { fail drawing_error("Unexpected DXF ENDSEC") }
+        s.section = ""
+    } else if r.kind == "EOF" {
+        if s.sections == 0 { fail drawing_error("DXF has no sections") }
+        if !s.section.is_empty() || !r.groups.is_empty() || s.at != input.len() {
+            fail drawing_error("Unclosed DXF section or trailing records")
+        }
+        s.eof = true
+    } else if r.kind.is_empty() || s.section.is_empty() {
+        fail drawing_error("Incomplete DXF or record outside section")
+    }
+    r
+}
+
+pub fn DxRecord.find(r: DxRecord, code: i64, start: u64 = 0) -> u64 {
+    for i in start..r.groups.len() {
+        if r.groups[i].code == code { return i }
+    }
+    r.groups.len()
+}
+
+pub fn DxRecord.has(r: DxRecord, code: i64) -> bool { r.find(code) < r.groups.len() }
+
+pub fn DxRecord.raw(r: DxRecord, code: i64, fallback: str = "") -> str {
+    let i = r.find(code)
+    if i == r.groups.len() { return fallback.clone() }
+    r.groups[i].value.clone()
+}
+
+pub fn DxRecord.part(r: DxRecord, start: u64, end: u64) -> DxRecord {
+    let out = DxRecord {}
+    if end > r.groups.len() { return out }
+    for i in start..end {
+        out.groups.push(DxPair { code: r.groups[i].code, value: r.groups[i].value.clone() })
+    }
+    out
+}
+
+pub fn DxRecord.section(r: DxRecord, name: str, code: i64 = 100) -> DxRecord {
+    for i in 0..r.groups.len() {
+        if r.groups[i].code == code && r.groups[i].value == name {
+            return r.part(i+1, r.find(code, i+1))
+        }
+    }
+    DxRecord {}
+}
+
+pub fn DxRecord.owner(r: DxRecord) -> str {
+    let inside = false
+    for p in r.groups {
+        if p.code == 102 { inside = p.value.starts_with("{") }
+        if !inside && p.code == 330 { return p.value.clone() }
+    }
+    ""
+}
+
+priv fn dx_handle(value: str) -> str {
+    if value.len() > 16 { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return "" }
+    }
+    value.clone()
+}
+
+priv fn dx_key(value: str) -> str {
+    let start: u64 = 0
+    while start+1 < value.len() && value.byte(start) == '0' { start += 1 }
+    value[start..value.len()].clone().ascii_upper_str()
+}
+
+pub fn DxRecord.handle(r: DxRecord, code: i64 = 5) -> str { dx_handle(r.raw(code)) }
+
+priv fn dx_num(value: str, fallback: f64 = 0.0) -> f64 {
+    let n = std.num.parse_f64(value.trim()) ?? return fallback
+    if n.is_finite() { n } else { fallback }
+}
+
+pub fn DxRecord.n(r: DxRecord, code: i64, fallback: f64 = 0.0) -> f64 {
+    let i = r.find(code)
+    if i == r.groups.len() { return fallback }
+    dx_num(r.groups[i].value, fallback)
+}
+
+pub fn DxRecord.bits(r: DxRecord, code: i64 = 70) -> i64 {
+    std.num.parse_i64(r.raw(code).trim()) ?? 0
+}
+
+priv fn dx_xy(x: f64, y: f64) -> str { "[${model_number(x)},${model_number(y)}]" }
+
+pub fn DxRecord.xy(r: DxRecord, code: i64, sign: f64 = 1.0) -> str {
+    dx_xy(sign*r.n(code), r.n(code+10))
+}
+
+priv fn dx_hex4(text: str, at: u64) -> u32 {
+    let n: u32 = 0
+    for k in at..at+4 {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(k)) else { return 0 }
+        n = 16*n+digit.to_u32()
+    }
+    n
+}
+
+priv fn dx_pass(value: str, multibyte: bool) -> str fails { DrawingError } {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let slash = value.find_from("\\", i) ?? value.len()
+        out.push(value[i..slash])
+        if slash == value.len() { break }
+        i = slash + 1
+        if i+6 <= value.len() && value.byte(i+1) == '+' {
+            let letter = value.byte(i)
+            if letter == 'U' || letter == 'u' {
+                let unit = dx_hex4(value,i+2)
+                if unit != 0 {
+                    i += 6
+                    out.push_scalar(if unit >= 0xd800 && unit <= 0xdfff { 0xfffd } else { unit })
+                    continue
+                }
+            }
+            if multibyte && (letter == 'M' || letter == 'm') && i+7 <= value.len() && value.byte(i+2) >= '1' && value.byte(i+2) <= '5' {
+                let unit = dx_hex4(value,i+3)
+                if unit > 127 { fail drawing_error("Unsupported DXF multibyte text escape") }
+                if unit != 0 { out.push_scalar(unit); i += 7; continue }
+            }
+        }
+        out.push("\\")
+    }
+    out
+}
+
+priv fn dx_text(raw: str, twice: bool = false, multibyte: bool = true) -> str fails { DrawingError } {
+    let value = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let at = raw.find_from("^", i) ?? raw.len()
+        value.push(raw[i..at])
+        if at == raw.len() { break }
+        i = at + 1
+        if i < raw.len() && raw.byte(i) == 32 { value.push("^"); i += 1 }
+        else if i < raw.len() && raw.byte(i) >= 64 && raw.byte(i) < 128 {
+            value.push_scalar((raw.byte(i)-64).to_u32())
+            i += 1
+        } else { value.push("^") }
+    }
+    if !value.contains("\\") { return value }
+    let once = dx_pass(value, multibyte && !twice)?
+    if twice { return dx_pass(once,true)? }
+    once
+}
+
+pub fn DxRecord.name(r: DxRecord, code: i64, fallback: str = "") -> str fails { DrawingError } {
+    let raw = r.raw(code, fallback)
+    if raw.len() > 4096 { fail drawing_error("DXF name too long") }
+    dx_text(raw,false,false)?
+}
+
+// Keep string values separate from JSON fragments. Only keys and strings
+// originating in the file go through the JSON encoder.
+pub struct DxJson { priv fields: str = "" }
+
+pub fn DxJson.put(mut o: DxJson, key: str, json: str) {
+    if !o.fields.is_empty() { o.fields.push(",") }
+    o.fields.push(std.json.encode(key))
+    o.fields.push(":")
+    o.fields.push(json)
+}
+
+pub fn DxJson.text(mut o: DxJson, key: str, value: str) { o.put(key, std.json.encode(value)) }
+pub fn DxJson.optional(mut o: DxJson, key: str, value: str) {
+    if !value.is_empty() { o.text(key, value) }
+}
+pub fn DxJson.num(mut o: DxJson, key: str, n: f64) { o.put(key, model_number(n)) }
+pub fn DxJson.number(mut o: DxJson, key: str, r: DxRecord, code: i64) {
+    if r.has(code) { o.num(key, r.n(code)) }
+}
+pub fn DxJson.flag(mut o: DxJson, key: str, b: bool) { o.put(key, if b { "true" } else { "false" }) }
+pub fn DxJson.array(mut o: DxJson, key: str, items: Vec<str>) { o.put(key, dx_array(items)) }
+pub fn DxJson.json(o: DxJson) -> str { "{${o.fields}}" }
+priv fn dx_array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+pub struct DxCounts {
+    priv by_name: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv names: Vec<str> = [],
+}
+
+pub fn DxCounts.add(mut c: DxCounts, name: str) {
+    let count = c.by_name.get_cloned(name) ?? 0
+    if count == 0 { c.names.push(name.clone()) }
+    c.by_name.insert(name.clone(), count+1)
+}
+
+pub fn DxCounts.json(c: DxCounts) -> str {
+    let o = DxJson {}
+    for name in c.names { o.num(name, (c.by_name.get_cloned(name) ?? 0).to_f64()) }
+    o.json()
+}

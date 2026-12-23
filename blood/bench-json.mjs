@@ -25,15 +25,18 @@ function measured(call) {
 }
 
 const native = nativeEngine(measured);
+
 const wasm = await wasmEngine(
   readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)),
   measured,
 );
+
 const model = JSON.stringify(permit);
 const refs = JSON.stringify(xrefs);
 
 function source(compress) {
   const drawing = tsdraft.fromJSON(model);
+
   const loaded = Object.fromEntries(
     Object.entries(JSON.parse(refs)).map(([k, v]) => [k, tsdraft.fromJSON(v)]),
   );

@@ -10,6 +10,7 @@ import { checkDXFR2018 } from "./check-dxf-r2018.mjs";
 import { checkContainer } from "./check-container.mjs";
 import { checkCurves } from "./check-curves.mjs";
 import { checkOutput } from "./check-output.mjs";
+import { checkReadModel } from "./check-read-model.mjs";
 import { checkReadContainer } from "./check-read-container.mjs";
 import { checkObjectRead } from "./check-object-read.mjs";
 import { checkObjects } from "./check-objects.mjs";
@@ -38,14 +39,15 @@ const wasm = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
 
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 
-function checkedEngine(call) {
+async function checkedEngine(call) {
+  await checkReadModel(call);
   checkReadContainer(call);
   checkOutput(call);
 
   return tracedEngine(call);
 }
 
-const engines = [nativeEngine(checkedEngine), await wasmEngine(wasm, checkedEngine)];
+const engines = [await nativeEngine(checkedEngine), await wasmEngine(wasm, checkedEngine)];
 
 for (const engine of engines) {
   checkDXFR2018(engine);

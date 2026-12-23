@@ -109,6 +109,7 @@ export function checkPage(engine) {
   const inherited = Object.create({ title });
   assert.deepEqual(engine.svgToPDF(examples, inherited), full);
   let reads = 0;
+
   const withGetter = {
     get title() {
       reads++;
@@ -116,6 +117,7 @@ export function checkPage(engine) {
       return title;
     },
   };
+
   assert.deepEqual(engine.svgToPDF(examples, withGetter), full);
   assert.equal(reads, 1);
 

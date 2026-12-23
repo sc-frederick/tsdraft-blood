@@ -12,9 +12,49 @@ priv fn scene_order(a: f64, b: f64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
+// Split the sweep at its two possible intersections with a hatch line.
+// A tangency has the same sign on both sides and contributes no crossing.
+priv fn scene_arc_cuts(mut cuts: Vec<f64>, arc: SceneArc, origin: GeoPoint, d: GeoPoint,
+    normal: GeoPoint, a: GeoPoint, b: GeoPoint, p: f64, q: f64) {
+    let distance = cad_dot(origin,arc.center,normal)
+    let span = arc.sweep.abs()
+    let events = [0.0f64,span,span,span]
+    let n: u64 = 1
+    if distance.abs() < arc.radius {
+        let base = js_atan2(normal.y,normal.x)
+        let turn = (-distance/arc.radius).acos()
+        for angle in [base+turn,base-turn] {
+            let u = scene_sweep(arc,angle)
+            if u > 0.0 && u < span { events[n] = u; n += 1 }
+        }
+        if events[1] > events[2] {
+            let x = events[1]
+            events[1] = events[2]
+            events[2] = x
+        }
+    }
+    let above = p > 0.0
+    let sign = if arc.sweep > 0.0 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let most = 0.0
+        for f in [0.25f64,0.5,0.75] {
+            let t = events[i]+(events[i+1]-events[i])*f
+            let pt = cad_shift(arc.center,cad_vector(arc.start+sign*t),arc.radius)
+            let off = cad_dot(origin,pt,normal)
+            if off.abs() > most.abs() { most = off }
+        }
+        if (most > 0.0) != above {
+            let pt = if i == 0 { a } else { cad_shift(arc.center,cad_vector(arc.start+sign*events[i]),arc.radius) }
+            cuts.push(cad_dot(origin,pt,d))
+        }
+        above = most > 0.0
+    }
+    if (q > 0.0) != above { cuts.push(cad_dot(origin,b,d)) }
+}
+
 // Clip a parallel family to the even-odd interior. An edge on the line
 // itself is removed from the spans before fitting dashes in pattern space.
-priv fn scene_family(mut path: str, m: CadMatrix, l: SceneLook, sides: [(GeoPoint,GeoPoint)], box: GeoBox,
+priv fn scene_family(mut path: str, m: CadMatrix, l: SceneLook, sides: [(GeoPoint,GeoPoint,Option<SceneArc>)], box: GeoBox,
     base: GeoPoint, offset: GeoPoint, angle: f64, dashes: [f64], mut budget: u64) fails { DrawingError } {
     let d = cad_direction(angle)
     let normal = GeoPoint { x: -d.y, y: d.x }
@@ -46,9 +86,13 @@ priv fn scene_family(mut path: str, m: CadMatrix, l: SceneLook, sides: [(GeoPoin
         cuts.clear()
         runs.clear()
         spans.clear()
-        for (a,b) in sides {
+        for (a,b,arc) in sides {
             let p = cad_dot(origin,a,normal)
             let q = cad_dot(origin,b,normal)
+            if arc is .Some(curve) {
+                scene_arc_cuts(mut cuts,curve,origin,d,normal,a,b,p,q)
+                continue
+            }
             if p.abs() <= tiny && q.abs() <= tiny {
                 let u = cad_dot(origin,a,d)
                 let v = cad_dot(origin,b,d)
@@ -98,13 +142,23 @@ priv fn scene_family(mut path: str, m: CadMatrix, l: SceneLook, sides: [(GeoPoin
 }
 
 priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
-    pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
-    if e.get("gradient").is_some() { fail drawing_error("SVG does not support gradient hatches") }
+    pen: ScenePen, mark: str, gradient: u64, mut definition: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let shade = SceneShade {}
+    let shaded = e.get("gradient").is_some()
+    if shaded && l.measure {
+        let scratch = scene_scratch()
+        cad_gradient(mut scratch,cad_field(e,"gradient"))?
+    }
+    if shaded && !l.measure {
+        shade.angle = scene_fifteen(cad_round(cad_num(cad_field(e,"gradient"),"angle"))*std.f64.PI/180.0)
+        let quarter = std.f64.PI/2.0
+        shade.reduced = shade.angle-quarter*(shade.angle/quarter+0.5).floor()
+        shade.dir = cad_vector(shade.reduced)
+    }
     let loops = cad_field(e,"loops")
     let reader = loops.elems()
     let path = ""
-    let sides: Vec<(GeoPoint,GeoPoint)> = []
-    let written = cad_empty()
+    let sides: Vec<(GeoPoint,GeoPoint,Option<SceneArc>)> = []
     let patterned = e.get("pattern").is_some()
     while reader.next(loops) is .Some(ring) {
         let list = cad_field(ring,"points")
@@ -114,14 +168,12 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
             let pt = cad_pair(a)
             cad_include(mut box,pt)
             let v = cad_rounded(pt)
-            cad_include(mut written,v)
             all.push(v)
         }
         if all.len() < 2 { fail drawing_error("Invalid hatch loop") }
         if ring.get("bulges").is_some() {
             let scratch = scene_scratch()
             cad_polyline(mut scratch,ring,true,mut box)?
-            if patterned { fail drawing_error("SVG does not support curved patterned hatches") }
         }
         if l.measure { continue }
         if !patterned {
@@ -129,38 +181,41 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
             path.push("M ${scene_pair(m,l,all[0])?}")
         }
         let arcs = cad_field(ring,"bulges")
+        let bends = arcs.elems()
         for i in 0..all.len() {
             let a = all[i]
             let b = all[(i+1)%all.len()]
-            if patterned { sides.push((a,b)); continue }
-            let bulge = cad_round(cad_at(arcs,i))
-            let delta = scene_minus(b,a)
-            if bulge == 0.0 || (delta.x == 0.0 && delta.y == 0.0) { path.push(" L ${scene_pair(m,l,b)?}"); continue }
-            let r = js_hypot(delta.x,delta.y)/4.0*(bulge.abs()+1.0/bulge.abs())
-            let (rx,ry,turn) = scene_round(m,r)?
-            let flag = cad_flag((bulge > 0.0) == (m.a*m.d >= m.b*m.c),1)
-            let arc = " A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(turn)?} 0 $flag "
-            if bulge.abs() > 1.0 {
-                let mid = GeoPoint { x: (a.x+b.x+delta.y*bulge)/2.0, y: (a.y+b.y-delta.x*bulge)/2.0 }
-                path.push("$arc${scene_pair(m,l,mid)?}")
+            let bulge = if bends.next(arcs) is .Some(bend) { cad_round(bend.as_f64() ?? 0.0) } else { 0.0 }
+            let curve = scene_bulge(a,b,bulge)
+            if patterned || shaded {
+                scene_shade_point(mut shade,a)
+                if curve is .Some(v) { scene_shade_arc(mut shade,v) }
             }
-            path.push("$arc${scene_pair(m,l,b)?}")
+            if patterned { sides.push((a,b,curve)); continue }
+            if curve is .Some(arc) { path.push(scene_edge(arc,m,l,0.0,1.0,0.0,.Some(b))?) }
+            else { path.push(" L ${scene_pair(m,l,b)?}") }
         }
         if !patterned { path.push(" Z") }
     }
     if l.measure { return "" }
+    if shaded {
+        let id = "tsdraft-gradient-$gradient"
+        definition = scene_gradient(cad_field(e,"gradient"),shade,id,m,l)?
+        if definition.is_empty() { return "<g $mark/>" }
+        return "<path d=\"$path\" fill=\"url(#$id)\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\" data-gradient=\"\"/>"
+    }
     if !patterned { return "<path d=\"$path\" fill=\"${pen.color}\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\"/>" }
     let pattern = cad_field(e,"pattern")
     let user = pattern.get("spacing").is_some()
     let angle = cad_round(cad_num(pattern,"angle"))
     let scale = cad_round(cad_num(pattern,if user { "spacing" } else { "scale" },1.0))
     let origin = cad_rounded(cad_point(pattern,"origin"))
-    let definition = if user { root } else {
+    let source = if user { root } else {
         let name = cad_str(pattern,"name")
         let .Some(c) = p.patterns.get_cloned(author_key(name)) else { fail drawing_error("Unknown hatch pattern $name") }
         c.next(cad_field(root,"patterns")) ?? root
     }
-    let lines = cad_field(definition,"lines")
+    let lines = cad_field(source,"lines")
     let count: u64 = if user { if cad_bool(pattern,"crossed") { 2 } else { 1 } } else { lines.len() }
     let it = lines.elems()
     let budget: u64 = 2000000
@@ -175,7 +230,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         let dash = runs.elems()
         let pattern_dashes: Vec<f64> = []
         while dash.next(runs) is .Some(item) { pattern_dashes.push(scene_fifteen((item.as_f64() ?? 0.0)*scale)) }
-        scene_family(mut path,m,l,sides,written,base,offset,scene_fifteen(turn),pattern_dashes,mut budget)?
+        scene_family(mut path,m,l,sides,shade.plain,base,offset,scene_fifteen(turn),pattern_dashes,mut budget)?
     }
     if path.is_empty() { return "<g $mark/>" }
     "<path d=\"$path\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} stroke-linecap=\"round\" $mark data-hatch=\"\"/>"

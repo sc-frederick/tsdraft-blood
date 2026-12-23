@@ -1,0 +1,277 @@
+namespace tsdraft
+
+pub struct DxSymbols {
+    priv names: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv handles: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv fonts: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv faces: Vec<std.bytes.Bytes> = [],
+    priv malformed: DxCounts = DxCounts {},
+    priv order: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv uses: DxCounts = DxCounts {},
+    priv version: str = "",
+    priv codepage: str = "",
+    priv paper: bool = false,
+    priv legacy: bool = false,
+    priv header: DxJson = DxJson {},
+}
+
+pub fn DxSymbols.lookup(s: DxSymbols, kind: str, handle: str) -> str {
+    if handle.is_empty() { return "" }
+    s.names.get_cloned("$kind:${dx_key(handle)}") ?? ""
+}
+
+pub fn DxSymbols.variables(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..r.groups.len() {
+        if r.groups[i].code != 9 || i+1 == r.groups.len() { continue }
+        let key = r.groups[i].value.trim().ascii_upper_str()
+        if !key.starts_with("\x24") || seen.contains(key) { continue }
+        seen.insert(key.clone(), true)
+        let field = key[1..key.len()].clone().ascii_lower_str()
+        let v = r.groups[i+1].value.clone()
+        match field {
+            "acadver" => { if r.groups[i+1].code == 1 { s.version = v.trim() } }
+            "dwgcodepage" => { if r.groups[i+1].code == 3 { s.codepage = v.trim() } }
+            "handseed" => { s.header.optional(field, dx_key(dx_handle(v.trim()))) }
+            "tilemode" => { s.paper = dx_num(v, 1.0) == 0.0 }
+            "clayer" | "textstyle" | "dimstyle" => { s.header.text(field, dx_text(v)?) }
+            "insunits" | "measurement" | "ltscale" | "psltscale" | "msltscale" | "dimscale" | "pdmode" | "pdsize" => {
+                if dx_optional_number(v) is .Some(n) { s.header.num(field, n) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn dx_optional_number(v: str) -> Option<f64> {
+    let n = std.num.parse_f64(v.trim()) ?? return .None
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn dx_family(r: DxRecord) -> str fails { DrawingError } {
+    r.section("ACAD", 1001).name(1000)?
+}
+
+pub fn DxSymbols.record(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let h = dx_key(r.handle())
+    if r.kind == "DICTIONARY" {
+        for i in 1..r.groups.len() {
+            let code = r.groups[i].code
+            if r.groups[i-1].code != 3 || (code != 350 && code != 360) { continue }
+            let k = dx_key(dx_handle(r.groups[i].value))
+            if k.is_empty() { continue }
+            if k == h { s.malformed.add("DICTIONARY entry that points at itself"); continue }
+            if r.groups[i-1].value.len() > 4096 { fail drawing_error("DXF dictionary key too long") }
+            let name = dx_text(r.groups[i-1].value)?
+            if !s.order.contains(k) {
+                let order = s.order.len()
+                s.order.insert(k.clone(),order)
+            }
+            s.names.insert("DICT:$k", name.clone())
+            s.handles.insert("DICT:$name", k.clone())
+        }
+        return
+    }
+    if r.kind == "DICTIONARYVAR" {
+        s.names.insert("VAR:$h",r.name(1)?)
+        return
+    }
+    if r.kind == "ATTDEF" {
+        if !h.is_empty() && !s.names.contains("TAG:$h") {
+            if r.raw(2).len() > 4096 { fail drawing_error("DXF tag too long") }
+            s.names.insert("TAG:$h",dx_text(r.raw(2),true)?)
+        }
+        return
+    }
+    if r.kind == "TABLESTYLE" {
+        let first = r.find(280)
+        if first < r.groups.len() {
+            let second = r.find(280,first+1)
+            if second < r.groups.len() { s.names.insert("TITLE:$h",r.groups[second].value.clone()) }
+        }
+        s.names.insert("HEADER:$h",r.raw(281))
+        return
+    }
+    if r.kind == "IMAGEDEF" || r.kind == "PDFDEFINITION" {
+        s.names.insert("${r.kind}:$h", r.name(1)?)
+        if r.kind == "PDFDEFINITION" { s.names.insert("PAGE:$h", r.name(2)?) }
+        return
+    }
+    if r.kind != "STYLE" && r.kind != "LTYPE" && r.kind != "BLOCK_RECORD" && r.kind != "LAYER" { return }
+    if r.kind == "BLOCK_RECORD" && !h.is_empty() {
+        let inside = false
+        for p in r.groups {
+            if p.code == 1001 { inside = p.value.trim().ascii_upper_str() == "ACDBBLOCKREPBTAG" }
+            if inside && p.code == 1005 {
+                let state = dx_key(dx_handle(p.value.trim()))
+                if state != "0" { s.names.insert("STATE:$h",state.clone()) }
+                break
+            }
+        }
+    }
+    let name = r.name(2)?
+    let key = "${r.kind}:$h"
+    if !h.is_empty() {
+        if s.names.contains(key) { s.malformed.add("${r.kind} of a handle another has") }
+        else {
+            s.names.insert(move key, name.clone())
+            if r.kind == "STYLE" {
+                s.names.insert("FILE:$h", r.name(3)?)
+                s.names.insert("HEIGHT:$h", r.raw(40))
+            }
+        }
+    }
+    let by_name = "${r.kind}:${author_key(name)}"
+    if s.handles.contains(by_name) {
+        if r.kind == "LTYPE" { s.malformed.add("LTYPE with a name another has") }
+        return
+    }
+    s.handles.insert(move by_name, r.handle())
+    if r.kind == "STYLE" {
+        let family = dx_family(r)?
+        let file = r.name(3)?
+        let font = cad_font(if family.is_empty() { if file == "txt" { "txt.shx" } else { file.clone() } } else { family.clone() }) ?? return
+        let id = "FONT:${font.index}"
+        let index = s.fonts.get_cloned(id) ?? s.faces.len()
+        if index == s.faces.len() {
+            s.fonts.insert(move id, index)
+            s.faces.push(cad_face(font))
+        }
+        s.fonts.insert(author_key(name), index)
+    }
+}
+
+priv fn dx_annotative(r: DxRecord) -> bool {
+    let x = r.section("AcadAnnotative", 1001)
+    let first = x.find(1070)
+    if first == x.groups.len() { return false }
+    let second = x.find(1070, first+1)
+    second < x.groups.len() && x.groups[second].value.trim() == "1"
+}
+
+priv fn dx_ltype(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
+    let pattern: Vec<str> = []
+    let marks: Vec<str> = []
+    let complex = false
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < r.groups.len() {
+        let code = r.groups[i].code
+        if code == 49 { pattern.push(model_number(dx_num(r.groups[i].value))) }
+        if code == 74 && !pattern.is_empty() {
+            let flags = std.num.parse_i64(r.groups[i].value.trim()) ?? 0
+            if flags != 0 { complex = true }
+            if (flags & 6) != 0 {
+                let end = r.find(49, i+1)
+                let m = r.part(i+1, end)
+                let h = m.handle(340)
+                let a = DxJson {}
+                a.num("after", (pattern.len()-1).to_f64())
+                if m.n(50) != 0.0 { a.num("rotation", m.n(50)) }
+                if (flags & 1) != 0 { a.text("orient", "absolute") }
+                else if (flags & 8) != 0 { a.text("orient", "upright") }
+                if m.n(44) != 0.0 || m.n(45) != 0.0 { a.put("offset", dx_xy(m.n(44), m.n(45))) }
+                if (flags & 2) != 0 {
+                    a.text("text", m.name(9)?)
+                    a.text("style", s.lookup("STYLE", h))
+                    let fixed = dx_num(s.lookup("HEIGHT", h))
+                    a.num("height", m.n(46, 1.0) * (if fixed > 0.0 { fixed } else { 1.0 }))
+                } else {
+                    a.num("glyph", m.n(75))
+                    a.text("file", s.lookup("FILE", h))
+                    a.num("scale", m.n(46, 1.0))
+                }
+                size += a.fields.len()
+                if size > 1048576 { fail drawing_error("DXF linetype marks exceed limit") }
+                if s.names.contains("STYLE:${dx_key(h)}") { marks.push(a.json()) }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if r.has(3) { o.text("description", r.name(3)?) }
+    o.array("pattern", pattern)
+    o.flag("complex", complex)
+    if !marks.is_empty() { o.array("marks", marks) }
+}
+
+priv fn dx_table(r: DxRecord, s: DxSymbols) -> str fails { DrawingError } {
+    let o = DxJson {}
+    let h = r.handle()
+    o.optional("handle", if h.is_empty() { r.handle(105) } else { h.clone() })
+    let name = r.name(2)?
+    o.text("name", name)
+    let flags = r.bits()
+    match r.kind {
+        "LAYER" => {
+            if r.has(62) { o.num("color", r.n(62).abs()) }
+            o.number("trueColor", r, 420)
+            if r.has(6) { o.text("linetype", r.name(6)?) }
+            o.number("lineweight", r, 370)
+            o.flag("on", r.n(62) >= 0.0)
+            o.flag("frozen", (flags & 1) != 0)
+            o.flag("locked", (flags & 4) != 0)
+            o.flag("plot", r.n(290, 1.0) != 0.0)
+            o.flag("xref", (flags & 16) != 0 || name.contains("|"))
+        }
+        "LTYPE" => { dx_ltype(mut o, r, s)? }
+        "STYLE" => {
+            if r.has(3) { o.text("font", r.name(3)?) }
+            o.optional("bigFont", r.name(4)?)
+            o.optional("family", dx_family(r)?)
+            o.number("height", r, 40)
+            o.number("widthFactor", r, 41)
+            o.number("oblique", r, 50)
+            o.flag("annotative", dx_annotative(r))
+            o.flag("glyphFile", (flags & 1) != 0)
+        }
+        "DIMSTYLE" => {
+            o.flag("annotative", dx_annotative(r))
+            o.number("scale", r, 40)
+            o.number("textHeight", r, 140)
+            o.number("arrowSize", r, 41)
+            o.number("lengthUnits", r, 277)
+            o.number("precision", r, 271)
+            o.number("lengthFactor", r, 144)
+            o.number("textVertical", r, 77)
+            o.number("textInside", r, 174)
+            o.number("textMove", r, 279)
+            o.number("fraction", r, 276)
+            o.number("fractionScale", r, 146)
+            o.number("dimensionLineweight", r, 371)
+            o.number("extensionLineweight", r, 372)
+            o.number("rounding", r, 45)
+            o.number("alternateUnits", r, 170)
+            o.number("tolerances", r, 71)
+            o.number("limits", r, 72)
+            o.number("tickSize", r, 142)
+            o.number("separateArrows", r, 173)
+            o.number("lineColor", r, 176)
+            o.num("extensionOffset", r.n(42, 0.0625))
+            o.num("extensionBeyond", r.n(44, 0.18))
+            o.num("textGap", r.n(147, 0.09))
+            o.num("lineExtension", r.n(46))
+            o.num("zeros", r.n(78))
+            o.num("textLevelInside", r.n(73, 1.0))
+            o.num("textLevelOutside", r.n(74, 1.0))
+            o.num("lineInside", r.n(172))
+            o.num("fitOrder", r.n(289, 3.0))
+            o.num("textJustification", r.n(280))
+            o.num("suppressOutsideLines", r.n(175))
+            o.optional("suffix", r.name(3)?)
+            o.optional("textStyle", s.lookup("STYLE", r.handle(340)))
+            o.optional("arrowheadBlock", s.lookup("BLOCK_RECORD", r.handle(342)))
+            o.optional("firstArrowheadBlock", s.lookup("BLOCK_RECORD", r.handle(343)))
+            o.optional("secondArrowheadBlock", s.lookup("BLOCK_RECORD", r.handle(344)))
+            o.optional("lineLinetype", s.lookup("LTYPE", r.handle(345)))
+            if r.n(69) != 0.0 {
+                o.num("textFill", r.n(69))
+                let color = r.find(70, r.find(69)+1)
+                if r.n(69) == 2.0 && color < r.groups.len() { o.num("textFillColor", dx_num(r.groups[color].value)) }
+            }
+        }
+        _ => {}
+    }
+    o.json()
+}

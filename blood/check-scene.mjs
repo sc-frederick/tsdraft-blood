@@ -13,23 +13,30 @@ function compare(name, drawing, xrefs) {
   const input = JSON.stringify(drawing);
   const model = fromJSON(input);
   const refs = [];
+
   if (xrefs) {
     const path = join(temp, "references.json");
     writeFileSync(path, JSON.stringify(xrefs));
     refs.push("--xrefs", path);
   }
+
   for (const layout of [undefined, ...(model.layouts ?? []).map((l) => l.name)]) {
     const options = layout === undefined ? [] : ["--layout", layout];
     const expected = toSVG(model, { layout, xrefs });
+
     const { stdout, stderr, status } = spawnSync(binary, ["svg", ...options, ...refs, "-"], {
       input,
       encoding: "utf8",
       maxBuffer: 128 * 1024 * 1024,
     });
+
     const title = name + " " + (layout ?? "model");
+
     if (status !== 0) throw Error(title + " failed (" + status + ") " + stderr);
+
     if (stdout !== expected) {
       let offset = 0;
+
       while (stdout[offset] === expected[offset]) offset++;
       const around = (s) => s.slice(Math.max(0, offset - 60), offset + 120);
       throw Error(
@@ -42,6 +49,7 @@ function compare(name, drawing, xrefs) {
           around(expected),
       );
     }
+
     count++;
   }
 }
@@ -68,6 +76,321 @@ try {
     d.text([0.5, 0.5], "M-01", { height: 0.2 });
   });
   compare("nested inserts", d.build());
+  const notes = createDrawing();
+  notes.block("KEY", { base: [1, 2] }, () => {
+    notes.circle([1, 2], 0.3, { color: "ByBlock" });
+    notes.attribute("NUM", [1, 2], { value: "0", height: 0.1, align: "center" });
+  });
+  notes.leaderStyle({ name: "NOTES", textHeight: 0.1, arrowSize: 0.12, landing: 0.2, gap: 0.05 });
+  notes.leaderStyle({
+    name: "CALL",
+    textHeight: 0.1,
+    arrowSize: 0.12,
+    landing: 0.2,
+    gap: 0.05,
+    block: "KEY",
+    blockConnection: "insertion",
+    blockScale: 1.5,
+  });
+  notes.leader(
+    { block: "KEY", attributes: { NUM: "21" } },
+    { style: "NOTES", at: [2, 2], to: [0, 1], color: 1 },
+  );
+  notes.leader(
+    { block: "KEY" },
+    { style: "CALL", at: [4, 4], to: [6, 1], toFarSide: [2, 3], shaft: "curved" },
+  );
+  notes.leader("TYP.", { style: "NOTES", at: [4, 2], to: [1, 1], shaft: "curved" });
+  notes.line([0, 1], [6, 1]);
+  notes.layout("Tags", { paper: "ANSI A" }, (sheet) =>
+    sheet.viewport([0.5, 0.5], 9, 6, { center: [3, 2], ratio: 1, twist: 18 }),
+  );
+  notes.layout("Short", { paper: "ANSI A" }, (sheet) =>
+    sheet.viewport([1, 1], 1, 1, { center: [0, 1], ratio: 1 }),
+  );
+  compare("leader symbols", notes.build());
+  const fields = createDrawing();
+  fields.block("NOTE", { base: [1, 0] }, () =>
+    fields.attribute("DESC", [1, 1], {
+      kind: "paragraph",
+      value: "AB",
+      width: 2,
+      height: 0.2,
+      align: "center",
+      valign: "middle",
+      rotation: 15,
+    }),
+  );
+  fields.insert("NOTE", [5, 3], {
+    rotation: 30,
+    scale: [-2, 1],
+    attributes: { DESC: "ONE TWO THREE" },
+  });
+  fields.insert("NOTE", [2, 1], { rotation: -60, scale: [2, 2] });
+  compare("paragraph attributes", fields.build());
+  const grid = createDrawing();
+  grid.block("RING", { base: [1, 1] }, () => grid.circle([1.5, 1], 0.3));
+  grid.block("PAIR", {}, () => {
+    grid.insert("RING", [0, 0]);
+    grid.insert("RING", [0, 1], { rotation: 30 });
+  });
+  grid.tableStyle({ name: "LIST", textHeight: 0.15 });
+  grid.table({
+    style: "LIST",
+    at: [0, 2],
+    rotation: 24,
+    columns: [2, 3],
+    rows: [
+      [{ block: "RING", blockScale: 1.25, align: "right" }, "DETAIL"],
+      ["TYPE", { block: "PAIR", valign: "bottom" }],
+    ],
+  });
+  grid.line([0, 0], [6, 0]);
+  grid.layout("Schedule", { paper: "ANSI A" }, (sheet) =>
+    sheet.viewport([1, 1], 9, 6, { center: [2, 2], ratio: 1, twist: 12 }),
+  );
+  grid.layout("Detail", { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([1, 1], 2, 3, { center: [0, 1], ratio: 1 });
+    sheet.viewport([4, 1], 2, 3, { center: [5, 1], ratio: 1 });
+  });
+  compare("table cells", grid.build());
+  const assembly = createDrawing();
+  assembly.xref("NOTES", "notes.dwg");
+  assembly.xref("KEYS", "keys.dwg");
+  assembly.insert("NOTES", [2, 1], { rotation: 15, scale: [-1.5, 1] });
+  assembly.insert("KEYS", [4, 2], { rotation: -20, scale: [1.2, 1] });
+  compare("oriented reference symbols", assembly.build(), {
+    NOTES: notes.build(),
+    KEYS: grid.build(),
+  });
+  const fills = createDrawing();
+  fills.block("SHADING", {}, () => {
+    const names = [
+      "linear",
+      "cylinder",
+      "inverted-cylinder",
+      "spherical",
+      "inverted-spherical",
+      "hemispherical",
+      "inverted-hemispherical",
+      "curved",
+      "inverted-curved",
+    ];
+
+    for (const [i, name] of names.entries()) {
+      fills.hatch(
+        [
+          {
+            points: [
+              [i, 0],
+              [i + 0.8, 0],
+              [i + 0.8, 2],
+              [i, 1],
+            ],
+            bulges: [0, 0, 0.6, 0],
+          },
+        ],
+        {
+          gradient: {
+            name,
+            angle: 15 * i,
+            centered: i % 2 === 0,
+            colors: [
+              [0, 0, 0],
+              [245, 123, 50],
+            ],
+          },
+        },
+      );
+    }
+
+    fills.hatch(
+      [
+        [1, 2],
+        [5, 2],
+        [5, 3],
+        [1, 3],
+      ],
+      {
+        gradient: { name: "linear", angle: 37, color: [32, 111, 254], tint: 0.6, centered: false },
+      },
+    );
+  });
+  fills.insert("SHADING", [9, 0], { rotation: 12, scale: [-1, 1.5] });
+  fills.line([0, 0], [9, 0]);
+  fills.layout("Gradients", { paper: "ANSI A" }, (sheet) =>
+    sheet.viewport([1, 1], 9, 6, { center: [4, 1], ratio: 1, twist: 7 }),
+  );
+  compare("gradient hatches", fills.build());
+  const curves = createDrawing();
+  curves.hatch(
+    [
+      {
+        points: [
+          [0, 0],
+          [4, 0],
+        ],
+        bulges: [1, 1],
+      },
+      {
+        points: [
+          [1, 0],
+          [3, 0],
+        ],
+        bulges: [1, 1],
+      },
+    ],
+    { pattern: { spacing: 0.2, angle: 20, crossed: true } },
+  );
+  curves.hatch(
+    [
+      {
+        points: [
+          [5, 0],
+          [5, 2],
+          [8, 2],
+          [8, 0],
+        ],
+        bulges: [0, -0.5, 0, -1.25],
+      },
+    ],
+    { pattern: { spacing: 0.25, angle: 0, crossed: true } },
+  );
+  compare("patterned arcs", curves.build());
+  const bands = createDrawing();
+  bands.linetype({ name: "BREAK", pattern: [0.35, -0.15] });
+  bands.block("TRACK", {}, () => {
+    bands.polyline(
+      [
+        [0, -1],
+        [2, -1],
+        [3, -2],
+      ],
+      false,
+      {
+        widths: [
+          [0, 0],
+          [0, 0],
+        ],
+      },
+    );
+    bands.polyline(
+      [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [3, 1],
+      ],
+      false,
+      { width: 0.15 },
+    );
+    bands.polyline(
+      [
+        [0, 2],
+        [3, 2],
+        [4, 3],
+        [5, 1],
+      ],
+      false,
+      {
+        widths: [
+          [0.15, 0.05],
+          [0.05, 0.3],
+          [0, 0],
+        ],
+        bulges: [0, 0.9, -1.5],
+      },
+    );
+    bands.polyline(
+      [
+        [1, 3],
+        [3, 3],
+        [3, 4],
+        [1, 4],
+      ],
+      true,
+      { width: 0.2, bulges: [0, 1, 0, 1] },
+    );
+  });
+  bands.insert("TRACK", [3, 0], { scale: [-1.2, 0.75], rotation: 30 });
+  compare("wide curves", bands.build());
+
+  for (const linetypeGeneration of [false, true]) {
+    const dashed = createDrawing();
+    dashed.linetype({ name: "BREAK", pattern: [0.35, -0.15] });
+    const opts = { linetype: "BREAK", linetypeGeneration };
+    dashed.polyline(
+      [
+        [0, 2],
+        [1, 2],
+        [2, 3],
+      ],
+      false,
+      { ...opts, bulges: [0, 0] },
+    );
+    dashed.polyline(
+      [
+        [0, 0],
+        [3, 1],
+        [4, 4],
+      ],
+      false,
+      { ...opts, bulges: [0.7, 0] },
+    );
+    dashed.polyline(
+      [
+        [2, 3],
+        [4, 3],
+        [4, 4],
+        [2, 4],
+      ],
+      true,
+      { ...opts, width: 0.15, bulges: [0, 1, 0, 1] },
+    );
+    dashed.polyline(
+      [
+        [0, 0],
+        [1, 0],
+        [1, 2],
+      ],
+      false,
+      {
+        ...opts,
+        widths: [
+          [0.3, 0.2],
+          [0.2, 0.05],
+        ],
+        bulges: [-0.5, 0],
+      },
+    );
+    compare("dashed curves " + linetypeGeneration, dashed.build());
+  }
+
+  const pipe = createDrawing();
+  pipe.textStyle({ name: "LT", font: "Arial" });
+  pipe.linetype({
+    name: "WATER",
+    pattern: [0.75, -0.1, -0.1],
+    marks: [
+      { after: 1, text: "W", style: "LT", height: 0.1, offset: [-0.035, -0.05], orient: "upright" },
+    ],
+  });
+  pipe.block("RUN", {}, () => {
+    pipe.polyline(
+      [
+        [0, 0],
+        [4, 0],
+        [2, 1],
+        [0, 3],
+      ],
+      false,
+      { width: 0.08, bulges: [1, 0, -0.5], linetype: "WATER", linetypeGeneration: true },
+    );
+    pipe.arc([0, 0], 2, 60, 270, { linetype: "WATER" });
+    pipe.circle([2, 0], 1, { linetype: "WATER" });
+  });
+  pipe.insert("RUN", [1, 1], { scale: [-2, 1.25], rotation: 27 });
+  compare("oriented marks", pipe.build());
   const marks = createDrawing({ pointStyle: { figure: "plus", square: true, circle: true } });
   marks.point([1, 2], { rotation: 20 });
   marks.ellipse([1, 2], [2, 1], 0.5);
@@ -145,6 +468,7 @@ try {
   compare("nested xref", host.build(), {
     BASE: { drawing: site.build(), xrefs: { LOCAL: detail.build() } },
   });
+
   for (const path of process.argv.slice(3)) {
     if (path === "--examples") {
       for (const name of ["outdoor-kitchen", "shower/shower", "site-plan", "plan-set/set"]) {
@@ -153,6 +477,7 @@ try {
       }
     } else compare(path, fromJSON(readFileSync(path, "utf8")));
   }
+
   console.log("Matched " + count + " native SVG pictures byte for byte.");
 } finally {
   rmSync(temp, { recursive: true, force: true });

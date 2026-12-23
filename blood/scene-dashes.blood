@@ -76,14 +76,22 @@ priv fn scene_gauge(m: CadMatrix, d: GeoPoint, length: f64) -> f64 {
     if g.is_finite() && g > 0.0 && (g-1.0).abs() > 1e-9 { g } else { 1.0 }
 }
 
-priv fn scene_dash_round(mut path: str, p: SceneDashes, m: CadMatrix, l: SceneLook, center: GeoPoint, radius: f64,
-    start: f64, sweep: f64, closed: bool) fails { DrawingError } {
+priv fn scene_arc_steps(m: CadMatrix,l: SceneLook,radius: f64,sweep: f64) -> f64 {
     let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
     let chord = (if l.unit == 0.01 { 25.4 } else { 1.0 })/1200.0/l.scale/shrink
     let most = if chord > 0.0 && chord < radius { 2.0*(1.0-chord/radius).acos() } else { std.f64.PI }
     let step = most.min(2.0*std.f64.PI/32.0)
-    let count = (sweep.abs()/step-1e-9).ceil().min(10000.0).max(1.0)
-    let length = 2.0*radius*count*js_sin(sweep.abs()/(2.0*count))
+    (sweep.abs()/step-1e-9).ceil().min(10000.0).max(1.0)
+}
+
+priv fn scene_arc_length(m: CadMatrix,l: SceneLook,radius: f64,sweep: f64) -> f64 {
+    let count = scene_arc_steps(m,l,radius,sweep)
+    2.0*radius*count*js_sin(sweep.abs()/(2.0*count))
+}
+
+priv fn scene_dash_round(mut path: str, p: SceneDashes, m: CadMatrix, l: SceneLook, center: GeoPoint, radius: f64,
+    start: f64, sweep: f64, closed: bool) fails { DrawingError } {
+    let length = scene_arc_length(m,l,radius,sweep)
     if length <= 0.0 || (closed && length < p.total) { return }
     let k = radius*sweep.abs()/length
     let (rx,ry,angle) = scene_round(m,radius)?
@@ -91,6 +99,7 @@ priv fn scene_dash_round(mut path: str, p: SceneDashes, m: CadMatrix, l: SceneLo
     let arc = "A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(angle)?}"
     let way: f64 = if sweep < 0.0 { -1.0 } else { 1.0 }
     for span in scene_cut(p,length,closed)? {
+        if path.len() > 500000000 { fail drawing_error("SVG dash path exceeds output limit") }
         let from = span.x*k
         let to = span.y*k
         let a = scene_pair(m,l,cad_shift(center,cad_vector(start+way*from/radius),radius))?
@@ -116,9 +125,10 @@ priv fn scene_step(ends: [f64], t: f64, flat: bool) -> u64 {
 }
 
 priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDashes, values: [f64], s: Scene,
-    m: CadMatrix, l: SceneLook, pen: ScenePen, pts: [GeoPoint], ends: [f64], closed: bool) fails { DrawingError } {
+    m: CadMatrix, l: SceneLook, pen: ScenePen, pts: [GeoPoint], ends: [f64], closed: bool, pieces: [SceneSide]) fails { DrawingError } {
     let length = ends[ends.len()-1]
-    if length < p.total*(1.0-1e-9) || length/p.total > 10000.0 { return }
+    if (!closed && length < p.total*(1.0-1e-9)) || length/p.total > 10000.0 { return }
+    if !s.marked.contains(pen.line) { return }
     let types = cad_field(root,"linetypes")
     let names = types.elems()
     while names.next(types) is .Some(line) {
@@ -149,11 +159,24 @@ priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDash
                 let spot = if last { p.total } else { (((end-shift)%total+total)%total)*p.scale }
                 let distance = if repeat == count.to_u64() { length } else { (start+repeat.to_f64()*p.total+spot)*stretch }
                 let i = scene_step(ends,distance,false)
-                let a = pts[i]
-                let delta = scene_minus(pts[i+1],a)
+                let a = if pieces.len() > 0 { pieces[i].a } else { pts[i] }
+                let b = if pieces.len() > 0 { pieces[i].b } else { pts[i+1] }
+                let delta = scene_minus(b,a)
                 let size = js_hypot(delta.x,delta.y)
+                let along = (distance-ends[i])/scene_gauge(m,delta,size)/size
+                if pieces.len() > 0 && pieces[i].arc is .Some(arc) {
+                    let count = scene_arc_steps(m,l,arc.radius,arc.sweep)
+                    let u = ((distance-ends[i])/(ends[i+1]-ends[i])*count).max(0.0).min(count)
+                    let k = u.floor().min(count-1.0)
+                    a = cad_shift(arc.center,cad_vector(arc.start+arc.sweep*k/count),arc.radius)
+                    b = cad_shift(arc.center,cad_vector(arc.start+arc.sweep*(k+1.0)/count),arc.radius)
+                    delta = scene_minus(b,a)
+                    size = js_hypot(delta.x,delta.y)
+                    along = u-k
+                }
+                if size <= 0.0 { continue }
                 let dir = GeoPoint { x: delta.x/size, y: delta.y/size }
-                let here = cad_map(m,cad_shift(a,dir,(distance-ends[i])/scene_gauge(m,delta,size)))
+                let here = cad_map(m,cad_shift(a,delta,along))
                 let dx = m.a*dir.x+m.c*dir.y
                 let dy = m.b*dir.x+m.d*dir.y
                 let mag = js_hypot(dx,dy)
@@ -169,8 +192,19 @@ priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDash
                 let height = cad_num(mark,"height")*l.dash
                 let text = CadText { at: GeoPoint { x,y }, value: cad_str(mark,"text"), height, angle: rotation, style,
                     width: 1.0, slant: 0.0, align: 0, vertical: 0 }
+                if orient == "upright" {
+                    let local = author_turn(js_atan2(dir.y,dir.x)*180.0/std.f64.PI)
+                    if local > 90.0+1e-9 && local < 270.0-1e-9 {
+                        let metrics = scene_text_layout(text,s.plan)?
+                        let font = scene_font(s.plan.styles[style].font)?
+                        let width = if font.ttf { text_number(metrics,24) } else { text_number(metrics,8)-text_number(metrics,0) }
+                        text.at = scene_local(text.at,cad_vector(rotation*std.f64.PI/180.0),width,height)
+                        text.angle += 180.0
+                    }
+                }
                 let box = cad_empty()
                 let plain = ScenePlace {}
+                if letters.len() >= 1000000 { fail drawing_error("SVG linetype mark limit exceeded") }
                 letters.push(scene_text(text,s.plan,plain.matrix,l,pen.color,"",mut box)?)
             }
         }
@@ -209,6 +243,16 @@ priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: 
         let sweep = if kind == "circle" { 360.0 } else { author_turn(cad_num(e,"endAngle")-start) }
         scene_dash_round(mut path,p,m,l,cad_point(e,"center"),cad_num(e,"radius"),start*std.f64.PI/180.0,
             sweep*std.f64.PI/180.0,kind == "circle")?
+        if s.marked.contains(pen.line) && !path.is_empty() {
+            let arc = SceneArc { center: cad_point(e,"center"), radius: cad_num(e,"radius"),
+                start: start*std.f64.PI/180.0, sweep: sweep*std.f64.PI/180.0 }
+            let span = scene_arc_length(m,l,arc.radius,arc.sweep)
+            let first = scene_arc_at(arc,0.0)
+            let zero = GeoPoint { x: 0.0,y: 0.0 }
+            let side = SceneSide { a: first,b: scene_arc_at(arc,1.0),arc: .Some(arc),widths: zero,normal: zero,
+                chord: 0.0,length: span,wide: false }
+            scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[],[0.0,span],kind == "circle",[side])?
+        }
     } else {
         let pts: Vec<GeoPoint> = []
         let closed = cad_bool(e,"closed") || (kind == "ellipse" && e.get("startParameter").is_none())
@@ -216,7 +260,6 @@ priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: 
         if flat.len() > 0 { for pt in flat { pts.push(pt) } }
         else if kind == "line" { pts.push(cad_point(e,"from")); pts.push(cad_point(e,"to")) }
         else {
-            if e.get("bulges").is_some() { fail drawing_error("SVG does not support dashed bulged sides") }
             let list = cad_field(e,"points")
             let it = list.elems()
             while it.next(list) is .Some(v) { pts.push(cad_pair(v)) }
@@ -255,12 +298,12 @@ priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: 
                     let y = GeoPoint { x: a.x+d.x*span.y/gauge/size,y: a.y+d.y*span.y/gauge/size }
                     scene_path_line(mut path,m,l,x,y)?
                 }
-                scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[a,b],[0.0,distance],false)?
+                scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[a,b],[0.0,distance],false,[])?
             }
         }
         if ends.len() > 1 {
             scene_course(mut path,p,clean,ends,closed,flat.len() > 0,m,l)?
-            if continuous { scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,clean,ends,closed)? }
+            if continuous { scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,clean,ends,closed,[])? }
         }
     }
     if path.is_empty() { return solid.clone() }
