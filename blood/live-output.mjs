@@ -4,6 +4,7 @@
 import { isBoolean, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
 import { base64, base64Length } from "../src/raster.ts";
 import { drawingBytes, xrefBytes, isProxy } from "./dwg-snapshot.mjs";
+import { sheetSnapshots } from "./live-pdf.mjs";
 import { liveView, mediaSnapshot } from "./live-svg.mjs";
 import { outputBytes } from "./export-model.mjs";
 
@@ -162,16 +163,13 @@ function referencedFiles(host, xrefs, budget) {
 }
 
 function prepare(drawing, options, format, compress) {
-  if (
-    isProxy?.(options) ||
-    isProxy?.(drawing) ||
-    !isPlainRecord(options) ||
-    !drawing ||
-    Array.isArray(drawing)
-  )
-    return;
+  if (isProxy?.(options) || isProxy?.(drawing) || !isPlainRecord(options) || !drawing) return;
 
-  if (Object.getOwnPropertyDescriptor(drawing, "format")?.value !== 0) return;
+  const sheets = Array.isArray(drawing);
+
+  if (sheets && format !== "pdf") return;
+
+  if (!sheets && Object.getOwnPropertyDescriptor(drawing, "format")?.value !== 0) return;
 
   if (format === "dxf") {
     if (Object.getOwnPropertyDescriptor(drawing, "dxf")?.value === "R12") return;
@@ -196,11 +194,21 @@ function prepare(drawing, options, format, compress) {
   }
 
   const { xrefs, images, underlays, fonts, shx, deflate, version: _version, ...display } = options;
-  const settings = { format, ...display, byNameOnly: true, compress: deflate === compress };
+
+  const settings = {
+    format,
+    ...display,
+    byNameOnly: true,
+    compress: deflate !== undefined && deflate === compress,
+  };
+
+  const live = format === "svg" || format === "pdf";
+
+  if (live) settings.live = true;
+
+  if (sheets) settings.sheets = true;
 
   if (format === "svg") {
-    settings.live = true;
-
     if (settings.view !== undefined) settings.view = liveView(settings.view, settingsLimit);
 
     // A layout uses the sheet's plot style and lineweights.
@@ -214,6 +222,17 @@ function prepare(drawing, options, format, compress) {
   const flags = drawingBytes(settings, { omitUndefined: true, limit: settingsLimit });
 
   if (!flags) return;
+
+  if (sheets) {
+    if (xrefs !== undefined || options.layouts !== undefined) return;
+    const source = sheetSnapshots(drawing, { images, underlays, shx }, prepare);
+
+    if (!source) return;
+    const assets = fonts === undefined ? undefined : fileMap({ fonts });
+
+    return [source, undefined, settings, assets, flags];
+  }
+
   const omitUndefined = format !== "dxf";
 
   const svg = format === "svg" || format === "pictures";
@@ -222,11 +241,12 @@ function prepare(drawing, options, format, compress) {
   const capture = { omitUndefined, checkSharedSplines, picture };
   let source = drawingBytes(drawing, capture);
 
-  if (!source && format === "svg") {
+  if (!source && live) {
     const copy = mediaSnapshot(drawing);
 
     if (!copy) return;
-    picture.inserts = 0;
+
+    if (picture) picture.inserts = 0;
     source = drawingBytes(copy, capture);
   }
 
@@ -236,7 +256,7 @@ function prepare(drawing, options, format, compress) {
   let refs = xrefs === undefined ? undefined : xrefBytes(xrefs, snapshot);
   let budget;
 
-  if (!refs && svg && xrefs !== undefined) {
+  if (!refs && (live || svg) && xrefs !== undefined) {
     budget = { left: libraryLimit, count: 0, imageMaps: new Set(), pageBytes: new Set() };
     const library = referencedFiles(drawing, xrefs, budget);
 
@@ -246,9 +266,9 @@ function prepare(drawing, options, format, compress) {
 
   if (xrefs !== undefined && !refs) return;
 
-  if (format === "svg" && (images !== undefined || underlays !== undefined)) {
+  if (live && (images !== undefined || underlays !== undefined)) {
     budget ??= { left: libraryLimit, count: 0, pageBytes: new Set() };
-    budget.live = true;
+    budget.live = format === "svg";
   }
 
   const assets =
@@ -316,10 +336,10 @@ export function liveOutput(call, compress) {
 
     if (format === "pictures") return pictures(bytes);
 
-    if (format === "pdf") return bytes;
+    if (format === "pdf" && bytes[0] !== 0x7b) return bytes;
     const result = decoder.decode(bytes);
 
-    if (format === "svg" && result.startsWith("{")) {
+    if ((format === "svg" || format === "pdf") && result.startsWith("{")) {
       const failure = JSON.parse(result);
 
       if (isString(failure.rangeError)) throw new RangeError(failure.rangeError);

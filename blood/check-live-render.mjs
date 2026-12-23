@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createDrawing, toSVG } from "../src/index.ts";
+import { createDrawing, toPDF, toSVG } from "../src/index.ts";
 import { storedPng } from "../src/raster.ts";
 import { outputBytes } from "./export-model.mjs";
 import { fileMap, liveOutput } from "./live-output.mjs";
@@ -9,14 +9,14 @@ import { fileMap, liveOutput } from "./live-output.mjs";
 export function checkLiveRender(call) {
   const render = liveOutput(call);
 
-  const strict = (drawing, assets) =>
+  const strict = (drawing, assets, format = "svg") =>
     outputBytes(
       call,
       JSON.stringify(drawing),
       undefined,
-      { format: "svg" },
+      { format },
       assets === undefined ? undefined : fileMap(assets),
-      new TextEncoder().encode('{"format":"svg"}'),
+      new TextEncoder().encode(JSON.stringify({ format })),
     );
 
   function compare(drawing, options) {
@@ -26,18 +26,21 @@ export function checkLiveRender(call) {
     return expected;
   }
 
-  function failure(drawing, options) {
+  function failure(drawing, options, format = "svg") {
     let expected;
 
     assert.throws(
-      () => toSVG(drawing, options),
+      () => (format === "pdf" ? toPDF : toSVG)(drawing, options),
       (error) => {
         expected = error.message;
 
         return error instanceof RangeError;
       },
     );
-    assert.throws(() => render("svg", drawing, options), { name: "RangeError", message: expected });
+    assert.throws(() => render(format, drawing, options), {
+      name: "RangeError",
+      message: expected,
+    });
   }
 
   const page = createDrawing({ units: "in" });
@@ -111,6 +114,10 @@ export function checkLiveRender(call) {
     compare(model, { layout: "S" });
     compare(model, { view: [-1, -1, 8, 8] });
     compare(paper, { layout: "S", plotTransparency: true });
+    assert.deepEqual(render("pdf", model, files), toPDF(model, files));
+    const settings = { ...files, plotTransparency: true };
+    assert.deepEqual(render("pdf", paper, settings), toPDF(paper, settings));
+    assert.equal(strict(paper, files, "pdf"), undefined);
     assert.deepEqual(model, before);
     assert.equal(strict(model), undefined);
   }
@@ -213,5 +220,65 @@ export function checkLiveRender(call) {
   };
 
   assert.equal(unavailable("svg", drawing, { view: [0, 0, shadow, 2] }), undefined);
+
+  const set = [
+    { drawing: photo, layout: "S", ...files },
+    { drawing, layout: "S" },
+  ];
+
+  const title = { title: "Étage 2" };
+  assert.deepEqual(small("pdf", set, title), toPDF(set, title));
+  assert.deepEqual(render("pdf", photo, files), toPDF(photo, files));
+  assert.deepEqual(render("pdf", drawing, { layouts: ["S", "S"] }), toPDF([set[1], set[1]]));
+  assert.deepEqual(render("pdf", [set[1], set[1], set[0]]), toPDF([set[1], set[1], set[0]]));
+  failure([set[1], set[1], null], {}, "pdf");
+  failure(createDrawing().build(), {}, "pdf");
+  failure([], {}, "pdf");
+  failure([null], {}, "pdf");
+  failure([{ layout: "S" }], {}, "pdf");
+  failure([{ drawing, layout: "Missing" }, null], {}, "pdf");
+  failure(drawing, { layouts: [] }, "pdf");
+  failure(drawing, { layouts: ['Missing "sheet"'] }, "pdf");
+  failure(wrong, files, "pdf");
+  assert.equal(strict(wrong, files, "pdf"), undefined);
+
+  const index = createDrawing();
+  index.layout("Index", { paper: "ARCH D" }, (sheet) => sheet.link([1, 1, 2, 2], { layout: "S" }));
+  const linked = [{ drawing: index.build(), layout: "Index" }, set[1]];
+  assert.deepEqual(render("pdf", linked), toPDF(linked));
+
+  host.layout("Plot", { paper: "ANSI B" }, (sheet) => {
+    sheet.viewport([1, 1], 8, 6, { center: [2, 1], ratio: 1 });
+  });
+  const library = { PHOTO: { drawing: photo, ...files } };
+  const drawingSet = [{ drawing: host.build(), layout: "Plot", xrefs: library }, set[1]];
+  assert.deepEqual(render("pdf", drawingSet), toPDF(drawingSet));
+  assert.deepEqual(
+    render("pdf", host.build(), { xrefs: library }),
+    toPDF(host.build(), { xrefs: library }),
+  );
+
+  const overrides = [
+    { drawing: photo, layout: "S", images: {} },
+    { drawing: photo, layout: "S", underlays: {} },
+  ];
+
+  assert.deepEqual(render("pdf", overrides, files), toPDF(overrides, files));
+
+  const callback = () => assert.fail("unexpected callback");
+  assert.equal(unavailable("pdf", set, { deflate: callback }), undefined);
+  assert.equal(unavailable("pdf", photo, { underlays: shared }), undefined);
+  assert.equal(unavailable("pdf", photo, { images: 1 }), undefined);
+  assert.equal(unavailable("pdf", drawing, { missing: callback }), undefined);
+  assert.equal(unavailable("pdf", [{ drawing, layout: "S", images: accessor }]), undefined);
+  const cycle = { drawing, layout: "S", xrefs: {} };
+  cycle.xrefs.Loop = cycle;
+  assert.equal(unavailable("pdf", [cycle]), undefined);
+  const held = [set[1]];
+  Object.defineProperty(held, 0, Object.getOwnPropertyDescriptor(accessor, "width"));
+  assert.equal(unavailable("pdf", held), undefined);
+  const sparse = [set[1]];
+  sparse[2] = set[0];
+  assert.equal(unavailable("pdf", sparse), undefined);
   assert.equal(reads, 0);
 }

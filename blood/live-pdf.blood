@@ -1,0 +1,113 @@
+namespace tsdraft
+
+// A live PDF has the same pictures as toSVG(layout), including empty
+// parts for media whose geometry cannot be drawn. A single Plotter owns
+// links, fonts and object numbers across drawings.
+priv fn live_pdf_pages(doc: std.json.Doc, names: [str], refs: std.json.Doc,
+    files: Option<std.json.Doc>, options: SceneOptions, repaired: bool, mut plot: Plotter) fails { DrawingError } {
+    let layouts = cad_field(doc.root(),"layouts")
+    let count = if names.len() == 0 { cad_count(doc.root(),"layouts") } else { names.len() }
+    if count == 0 { fail drawing_error("There is no layout to plot") }
+    if count > 4096 { fail drawing_error("Too many layouts") }
+
+    // Keep the shared model projection and visibility index for sets.
+    if !repaired && count > 1 {
+        model_plot(doc,names,refs,mut plot,files,options)?
+        return
+    }
+    // A repaired sheet uses the live scene walk, retaining source indices
+    // and transparency groups. Bound the work of repeated projections.
+    if repaired && count > 1 { fail drawing_error("Repeated live media projection") }
+    let name = if names.len() == 0 { cad_str(layouts.at(0) ?? doc.root(),"name") } else { names[0].clone() }
+    let svg = model_svg_with_refs(doc,.Some(name),refs,files,options,true)?
+    plot_append_sheet(mut plot,svg,PLOT_LIMIT)?
+}
+
+priv fn live_pdf_drawing(text: str, names: [str], library: str, assets: str,
+    options: SceneOptions, own_fonts: bool, mut plot: Plotter) fails { DrawingError } {
+    let doc = model_document(text,false) ?? fail drawing_error("Invalid live PDF drawing")
+    let refs = std.json.Doc.parse_with(library,std.json.ParseOptions { surrogates: .Reject }) ?? fail drawing_error("Invalid live PDF references")
+    export_refs(refs.root(),1,true)?
+    let files: Option<std.json.Doc> = .None
+    if !assets.is_empty() {
+        let supplied = export_assets(assets)?
+        if own_fonts && supplied.root().get("fonts") is .Some(fonts) { plot.font_files(fonts)? }
+        files = .Some(move supplied)
+    }
+    if validate_model(doc).is_empty() && (try export_check(doc,true)).is_ok() {
+        live_pdf_pages(doc,names,refs,files,options,false,mut plot)?
+        return
+    }
+    let slots = live_media_slots(doc)?
+    let shown = read_json(slots)?
+    live_pdf_pages(shown,names,refs,files,options,true,mut plot)?
+}
+
+priv fn live_pdf_document(text: str,refs: [u8],files: [u8],node: std.json.DocNode,mut out: [u8]) -> u32 fails { DrawingError } {
+    let options = scene_options(node)?
+    let plot = Plotter { compress: cad_bool(node,"compress") }
+    if node.get("title") is .Some(v) { plot.title = .Some(v.as_str() ?? return 0) }
+    let raw = std.text.from_utf8_slice(files) ?? return 0
+    if cad_bool(node,"sheets") {
+        if files.len > 0 {
+            let assets = export_assets(raw)?
+            if assets.root().get("fonts") is .Some(map) { plot.font_files(map)? }
+        }
+        if refs.len != 0 || node.get("layouts").is_some() { return 0 }
+        let list = read_json(text)?
+        let sheets = list.root()
+        if !sheets.is_array() || sheets.len() > 4096 { return 0 }
+        if sheets.len() == 0 { fail drawing_error("There is no layout to plot") }
+        // Check the entire list before rendering any page.
+        let check = sheets.elems()
+        let index: u64 = 0
+        while check.next(sheets) is .Some(sheet) {
+            if sheet.get("drawing").is_none() || !cad_field(sheet,"drawing").is_object() {
+                fail drawing_error("Sheet $index to plot is not a drawing and the name of its layout")
+            }
+            let layouts = sheet.get("layouts") ?? return 0
+            if !layouts.is_array() || layouts.len() == 0 || layouts.len() > 4096-index { return 0 }
+            index += layouts.len()
+        }
+        let it = sheets.elems()
+        while it.next(sheets) is .Some(sheet) {
+            let names: Vec<str> = []
+            let layouts = cad_field(sheet,"layouts")
+            let read = layouts.elems()
+            while read.next(layouts) is .Some(name) { names.push(name.as_str() ?? return 0) }
+            live_pdf_drawing(rp_raw(sheet,"drawing"),names,rp_raw(sheet,"refs"),rp_raw(sheet,"files"),options,false,mut plot)?
+        }
+    } else {
+        let names: Vec<str> = []
+        if node.get("layouts") is .Some(list) {
+            if !list.is_array() || list.len() > 4096 { return 0 }
+            if list.len() == 0 { fail drawing_error("There is no layout to plot") }
+            let it = list.elems()
+            while it.next(list) is .Some(name) { names.push(name.as_str() ?? return 0) }
+        }
+        let library = if refs.len == 0 { "{}" } else { std.text.from_utf8_slice(refs) ?? return 0 }
+        live_pdf_drawing(text,names,library,raw,options,true,mut plot)?
+    }
+    let pdf = plot.finish()?
+    export_bytes(pdf,mut out)
+}
+
+// Successful replies always start with %PDF. Only public, reproducible
+// errors travel as JSON. Any other refusal leaves the live data to JS.
+priv fn live_pdf_input(text: str,refs: [u8],files: [u8],node: std.json.DocNode,mut out: [u8]) -> u32 {
+    live_pdf_document(text,refs,files,node,mut out) catch {
+        DrawingError { message } => {
+            let error = DxJson {}
+            let prefix = "The drawing has no layout named "
+            if message.starts_with(prefix) {
+                let name = message[prefix.len()..message.len()]
+                error.text("rangeError","$prefix${std.json.encode(name)}")
+            } else if message == "There is no layout to plot" ||
+                (message.starts_with("Sheet ") && message.ends_with(" to plot is not a drawing and the name of its layout")) ||
+                message.starts_with("The file of the image ") || message.starts_with("The picture of page ") {
+                error.text("rangeError",message)
+            } else { return 0 }
+            export_bytes(error.json(),mut out)
+        }
+    }
+}
