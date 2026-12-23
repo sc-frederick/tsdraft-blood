@@ -3788,7 +3788,26 @@ interface StyledRecord<T> {
   readonly definition?: Linetype;
 }
 
+interface PreparedStyle<T> {
+  readonly fields: T;
+  readonly key: string;
+  readonly audit: string;
+  readonly claims: readonly (readonly [string, string])[];
+  readonly arrow?: string;
+}
+
+type AnnotationMethod = "dimensionStyle" | "leaderStyle" | "tableStyle";
+
+type AnnotationStyle = DimensionStyle | LeaderStyle | TableStyle;
+
 interface GeometryMaker {
+  readonly annotation?: <T extends AnnotationStyle>(
+    op: AnnotationMethod,
+    definition: T,
+    first: boolean,
+    arrows: readonly string[],
+    fonts: readonly string[],
+  ) => PreparedStyle<T> | undefined;
   readonly settings?: (options: DrawingGiven) => BuilderSettings | undefined;
   readonly layer?: (
     dxf: DxfVersion,
@@ -6440,6 +6459,44 @@ export class DrawingBuilder<
     return this;
   }
 
+  // The engine plans the style and its shared resources together. Commit
+  // them to the live maps only after every handle has an available slot.
+  #prepareAnnotation<T extends AnnotationStyle>(
+    op: AnnotationMethod,
+    definition: T,
+    styles: Map<string, T>,
+    audited: Map<string, string>,
+    arrows?: Set<string>,
+  ): boolean {
+    const prepare = this.#geometry?.annotation;
+
+    if (!prepare || this.#file || this.#textStyles.size > 256) return false;
+
+    const made = prepare(
+      op,
+      definition,
+      styles.size === 0,
+      arrows ? [...arrows] : [],
+      Array.from(this.#textStyles.values(), (font) => font.name),
+    );
+
+    if (!made || audited.has(made.audit)) return false;
+    const taken: string[] = [];
+
+    try {
+      for (const [handle, what] of made.claims) this.#claim(handle, what, undefined, taken);
+    } catch (thrown) {
+      for (const handle of taken) this.#handles.delete(handle);
+      throw thrown;
+    }
+
+    if (made.arrow !== undefined) arrows?.add(made.arrow);
+    styles.set(made.key, made.fields);
+    audited.set(made.audit, made.fields.name);
+
+    return true;
+  }
+
   /** Checks a dimension style and stores it. */
   #defineDimensionStyle(definition: DimensionStyle): void {
     const name: unknown = definition?.name;
@@ -6451,6 +6508,16 @@ export class DrawingBuilder<
         `Dimension style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation(
+        "dimensionStyle",
+        definition,
+        this.#dimensionStyles,
+        this.#dimensionStylesAudited,
+        this.#arrowheadBlocks,
+      )
+    )
+      return;
     const problem = dimensionStyleProblem(definition);
 
     if (problem) fail("dimension-style", problem);
@@ -7305,6 +7372,16 @@ export class DrawingBuilder<
         `Leader style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation(
+        "leaderStyle",
+        definition,
+        this.#leaderStyles,
+        this.#leaderStylesAudited,
+        this.#leaderArrowheadBlocks,
+      )
+    )
+      return;
     const problem = leaderStyleProblem(definition);
 
     if (problem) fail("leader-style", problem);
@@ -7436,6 +7513,10 @@ export class DrawingBuilder<
         `Table style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation("tableStyle", definition, this.#tableStyles, this.#tableStylesAudited)
+    )
+      return;
     const problem = tableStyleProblem(definition);
 
     if (problem) fail("table-style", problem);

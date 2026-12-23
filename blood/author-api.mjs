@@ -274,6 +274,8 @@ export function authorAPI(call) {
         ...(existing && { existing }),
       });
     },
+    annotation: (op, definition, first, arrows, fonts) =>
+      record({ op, definition, first, arrows, fonts }, 256 << 10),
     patterns: (file) => record({ op: "patterns", file }, 16 << 20),
     linetype: (definition) => record({ op: "linetype", definition }),
     textStyle: (definition) => record({ op: "textStyle", definition }),

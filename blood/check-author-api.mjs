@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import * as ts from "../src/index.ts";
 import { authorAPI } from "./author-api.mjs";
+import { checkAuthorAnnotation } from "./check-author-annotation.mjs";
 import { checkAuthorDimension } from "./check-author-dimension.mjs";
 import { checkAuthorHatch } from "./check-author-hatch.mjs";
 import { checkAuthorLeader } from "./check-author-leader.mjs";
@@ -219,6 +220,7 @@ function live(api) {
 export function checkAuthorAPI(call) {
   checkAuthorDimension(call);
   checkAuthorSettings(call);
+  checkAuthorAnnotation(call);
   checkAuthorPath(call);
   checkAuthorSpline(call);
   checkAuthorHatch(call);
