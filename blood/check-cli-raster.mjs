@@ -43,6 +43,13 @@ function compare(svg, width, measure) {
   assert.equal(meta.width, fit.width);
   const input = pngInput(svg, fit.width, [], capHeight(readFileSync(font)));
 
+  const rows = Math.max(1, Math.round((fit.width * input.h) / input.w));
+
+  const sized = input.source.replace(
+    "<svg ",
+    `<svg width="${fit.width}" height="${rows}" preserveAspectRatio="none" `,
+  );
+
   const direct = spawnSync(
     resvg,
     [
@@ -64,7 +71,7 @@ function compare(svg, width, measure) {
       "-",
       "-c",
     ],
-    { input: input.source, maxBuffer: 80 * 1024 * 1024 },
+    { input: sized, maxBuffer: 80 * 1024 * 1024 },
   );
 
   assert.equal(direct.status, 0, direct.stderr.toString());
@@ -74,6 +81,7 @@ function compare(svg, width, measure) {
   );
   const info = rasterInfo(bytes);
   assert.equal(info.width, fit.width);
+  assert.equal(info.height, rows);
 
   if (measure) {
     const p = pngPixels(info);

@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FONTS, svgToPDF } from "../src/index.ts";
+import { Resvg } from "@resvg/resvg-js";
+import { pngPixels, rasterInfo } from "../src/raster.ts";
 import { pngInput } from "../cli/src/png-input.ts";
 import { standardFontFiles } from "../cli/src/font-files.ts";
 
@@ -123,6 +125,15 @@ function compare(fontFiles, withAssets = false) {
   const faces = ts.pictureFaces(svg, known);
   const input = pngInput(svg, 513, faces, ts.shippedCap());
 
+  // npm rounds to an integer canvas. The command-line renderer alone
+  // rounds up. Check both the direct bytes and the actual npm pixels.
+  const height = Math.max(1, Math.round((513 * input.h) / input.w));
+
+  const sized = input.source.replace(
+    "<svg ",
+    `<svg width="513" height="${height}" preserveAspectRatio="none" `,
+  );
+
   const direct = spawnSync(
     join(dist, "resvg"),
     [
@@ -150,11 +161,33 @@ function compare(fontFiles, withAssets = false) {
       "-",
       "-c",
     ],
-    { input: input.source },
+    { input: sized },
   );
 
   assert.equal(direct.status, 0, direct.stderr.toString());
-  assert.ok(Buffer.from(result.png, "base64").equals(direct.stdout), "PNG bytes");
+  const png = Buffer.from(result.png, "base64");
+  assert.ok(png.equals(direct.stdout), "PNG bytes");
+
+  const npm = new Resvg(input.source, {
+    fitTo: { mode: "width", value: 513 },
+    background: "#0b0b0c",
+    font: {
+      fontFiles: [
+        ts.SHIPPED.file,
+        ...faces.flatMap((face) => [face.file, ...(face.bold ? [face.bold.file] : [])]),
+      ],
+      loadSystemFonts: false,
+      defaultFontFamily: family,
+      monospaceFamily: family,
+      sansSerifFamily: family,
+      serifFamily: family,
+    },
+  }).render();
+
+  const decoded = pngPixels(rasterInfo(png));
+  assert.equal(decoded.width, npm.width);
+  assert.equal(decoded.height, npm.height);
+  assert.ok(Buffer.from(decoded.samples).equals(npm.pixels), "npm project-font pixels");
 
   return result;
 }
