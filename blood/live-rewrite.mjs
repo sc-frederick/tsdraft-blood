@@ -8,7 +8,9 @@ import { isPlaceId } from "../src/edit/replaced.ts";
 import { isPlainRecord, isString } from "../src/guards.ts";
 import { layerKey } from "../src/layers.ts";
 import { textFontOf } from "../src/text-font.ts";
-import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
+import { isProxy, plainBytes, readBytes, readGuardBytes } from "./dwg-snapshot.mjs";
+import { editInk } from "./edit-ink.mjs";
+import { requestBytes } from "./response.mjs";
 import { originalFaces } from "./paragraph-faces.mjs";
 import { rewriteBytes, rewriteFallback } from "./rewrite.mjs";
 
@@ -44,32 +46,69 @@ function ordinaryFile(file, dwg) {
   );
 }
 
-// Mixed DXF line endings are legal. The two writers can choose different
-// ends for inserted records in that case, so retain the record editor.
-function uniformLines(file) {
-  let crlf;
+// New metadata uses the delimiter chosen in the first 64 bytes. When
+// only the header has CRLF, the record editor cannot split any later
+// table or dictionary by that delimiter. Keep its precise behavior.
+// Blood checks individual metadata records in other mixed files.
+function metadataDelimiter(file) {
+  let crlf = false;
 
-  for (let i = 0; i < file.length; i++) {
-    if (file[i] !== 10) continue;
-    const next = file[i - 1] === 13;
-
-    if (crlf === undefined) crlf = next;
-    else if (crlf !== next) return false;
+  for (let i = 1; i < Math.min(64, file.length); i++) {
+    if (file[i - 1] === 13 && file[i] === 10) {
+      crlf = true;
+      break;
+    }
   }
 
-  return true;
+  if (!crlf) return true;
+
+  for (let i = 64; i < file.length; i++) {
+    if (file[i - 1] === 13 && file[i] === 10) return true;
+  }
+
+  return false;
+}
+
+// Keep the private face tables out of edit JSON. Blood checks the digest
+// and rebuilds the original scope from the file before consulting them.
+function measuredRewrite(call, file, plan, styles) {
+  const faces = editInk(styles);
+
+  if (!faces?.length) return;
+  const metrics = plainBytes(faces, 16 * mb);
+
+  if (!metrics) return;
+  const bytes = new Uint8Array(8 + plan.length + metrics.length + file.length);
+  const header = new DataView(bytes.buffer);
+  header.setUint32(0, plan.length, true);
+  header.setUint32(4, metrics.length, true);
+  bytes.set(plan, 8);
+  bytes.set(metrics, 8 + plan.length);
+  bytes.set(file, 8 + plan.length + metrics.length);
+
+  return requestBytes(call, "tsdraft_rewrite_dxf_read", bytes, file.length + 65536, 64 * mb);
 }
 
 function unchanged(read, original) {
   const stats = {};
-  const data = readBytes(read, true, stats, original.bytes.length);
+
+  const data = original.fonts
+    ? readGuardBytes(read)
+    : readBytes(read, true, stats, original.bytes.length);
 
   if (!data || data.length !== original.bytes.length || stats.omitted !== original.omitted)
     return false;
 
   for (let i = 0; i < data.length; i++) if (data[i] !== original.bytes[i]) return false;
 
-  return true;
+  return (
+    !original.fonts ||
+    (read.textStyles.length === original.fonts.length &&
+      read.textStyles.every(
+        (s, i) => s === original.styles[i] && textFontOf(s) === original.fonts[i],
+      ) &&
+      !read.dimensionStyles.some((s) => fileOutsideText.has(s)))
+  );
 }
 
 const maxTargets = 4096;
@@ -93,9 +132,14 @@ const dimensions = new Set([
 ]);
 
 function targetAllowed(s, e, blocks, dwg) {
-  // Moving another edit's geometry leaves its original mark in place.
+  // Moving geometry or editing a note retains the original mark.
   // A later replacement will see the changed geometry and diagnose it.
-  if (e.mark && !(s.kind === "move" && primitives.has(e.kind))) return false;
+  if (
+    e.mark &&
+    !(s.kind === "move" && primitives.has(e.kind)) &&
+    (dwg || s.kind !== "change" || e.kind !== "multileader")
+  )
+    return false;
 
   if (!e.kind) {
     if (e.turnedView || e.clipBy) return false;
@@ -502,6 +546,27 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     return read;
   }
 
+  // withTextFonts clones the read and changed styles. Only follow the
+  // returned identity when its plain data still matches our own snapshot.
+  function attached(before, after) {
+    if (before === after || !isProxy || originals.has(after)) return;
+    const source = originals.get(before);
+
+    if (!source || !unchanged(before, source)) return;
+    const bytes = readGuardBytes(after);
+
+    if (
+      !bytes ||
+      bytes.length !== source.bytes.length ||
+      !bytes.every((v, i) => v === source.bytes[i])
+    )
+      return;
+    const fonts = after.textStyles.map(textFontOf);
+
+    if (fonts.some(Boolean))
+      originals.set(after, { bytes, fonts, styles: after.textStyles.slice() });
+  }
+
   function direct(file, edit, read) {
     const original = originals.get(read);
 
@@ -555,14 +620,14 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     )
       return;
 
-    // Repath changes only the existing group value. No new group needs
-    // a line ending, including when the original record mixes LF and CRLF.
-    if (!dwg && edit.statements[0]?.kind !== "xref" && !uniformLines(file)) return;
+    if (!dwg && edit.additions && !metadataDelimiter(file)) return;
 
     // The standalone writer checks physical dependencies and hashes the
     // actual view, even when another alias changed it since read(). Keep
     // the host's refusals for invalid additions and locked or missing layers.
     if (lintEdit(edit, read).some((d) => d.severity === "error")) return;
+
+    if (original.fonts) return measuredRewrite(call, file, plan, read.textStyles);
 
     return rewriteBytes(call, file, plan, dwg);
   }
@@ -612,10 +677,12 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     return eligible ? pending.then(remember) : pending;
   }
 
-  return { reader, edit, editor: live };
+  return { reader, edit, editor: live, attached };
 }
 
 export function liveRewriteAPI(call, engine) {
+  const attach = engine.withTextFonts;
+
   const dxf = liveFormat(
     call,
     engine.readDXF,
@@ -635,6 +702,12 @@ export function liveRewriteAPI(call, engine) {
   );
 
   return {
+    withTextFonts(read, fonts) {
+      const measured = attach(read, fonts);
+      dxf.attached(read, measured);
+
+      return measured;
+    },
     readDXF: dxf.reader,
     editDXF: dxf.edit,
     dxfEditor: dxf.editor,

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import * as reference from "../src/index.ts";
 import site from "../examples/site-plan.ts";
 import { readOperations } from "./read-operations.mjs";
+import { checkLiveDXF } from "./check-live-rewrite-dxf.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 
@@ -203,7 +204,8 @@ export async function checkLiveRewrite(call) {
     let decline = false;
 
     function invoke(symbol, ...args) {
-      assert.equal(symbol, "tsdraft_rewrite_" + format);
+      if (dwg || symbol !== "tsdraft_rewrite_dxf_read")
+        assert.equal(symbol, "tsdraft_rewrite_" + format);
       attempts++;
 
       if (decline) return;
@@ -275,6 +277,7 @@ export async function checkLiveRewrite(call) {
       return written;
     }
 
+    if (!dwg) await checkLiveDXF(engine, live, compare);
     const drawing = file(site);
     // Mirror the CLI, including field text, with the normal builder callback.
     const full = reference.withTextFonts(await live.read(drawing, undefined, undefined, true), []);

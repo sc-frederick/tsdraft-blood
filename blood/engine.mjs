@@ -121,6 +121,7 @@ export const symbols = [
   "tsdraft_check_edit",
   "tsdraft_rewrite_dwg",
   "tsdraft_rewrite_dxf",
+  "tsdraft_rewrite_dxf_read",
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
