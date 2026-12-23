@@ -1,0 +1,115 @@
+namespace tsdraft
+
+// The builder resolves the style before construction. After construction it
+// checks the picture at that style and reserves the picture's handles.
+priv fn abdimen_fields(op: str) -> (str, Vec<str>) fails { DrawingError } {
+    match op {
+        "linearDimension" => ("linear-dimension", ["from", "to", "line"]),
+        "alignedDimension" => ("aligned-dimension", ["from", "to", "offset"]),
+        "radiusDimension" => ("radius-dimension", ["center", "point"]),
+        "diameterDimension" => ("diameter-dimension", ["center", "point"]),
+        "joggedRadiusDimension" => ("jogged-radius-dimension", ["center", "point", "start", "jog"]),
+        "angularDimension" => ("angular-dimension", ["vertex", "from", "to", "at"]),
+        "arcLengthDimension" => ("arc-length-dimension", ["center", "radius", "startAngle", "endAngle", "at"]),
+        "ordinateDimension" => ("ordinate-dimension", ["feature", "leaderEnd"]),
+        _ => fail drawing_error("Unknown dimension method"),
+    }
+}
+
+// Copy the original JSON tokens after validation. In particular a point,
+// offset, or distance can hold -0, and arc angles keep every supplied turn.
+priv fn abdimen_field(mut entity: DxJson, field: str, value: std.json.DocNode) fails { DrawingError } {
+    match field {
+        "radius" | "scale" => {
+            let size = value.as_f64() ?? fail drawing_error("Expected a dimension size")
+            if !lint_size(size).is_empty() { fail drawing_error("Invalid dimension size") }
+        },
+        "offset" | "startAngle" | "endAngle" | "textFromCenter" => {
+            if value.as_f64().is_none() || lint_far(value) { fail drawing_error("Invalid dimension number") }
+        },
+        _ => {
+            if !model_tuple(value, 2) || lint_far(value) { fail drawing_error("Invalid dimension point") }
+        },
+    }
+    entity.put(field, standard_raw(value))
+}
+
+// Only the direction of a linear dimension is normalized. The one-turn
+// limit and the direction itself both use the six-decimal written angle.
+priv fn abdimen_along(mut entity: DxJson, along: std.json.DocNode) fails { DrawingError } {
+    if along.as_str() is .Some(axis) {
+        if axis == "x" { return }
+        if axis != "y" { fail drawing_error("Unknown dimension direction") }
+        entity.num("angle", 90.0)
+        return
+    }
+    let angle = along.as_f64() ?? fail drawing_error("Invalid dimension direction")
+    if !(lint_written(angle).abs() <= 360.0) { fail drawing_error("Dimension angle exceeds a turn") }
+    let turned = author_angle(angle, true)?
+    if !turned.is_empty() { entity.put("angle", turned) }
+}
+
+priv fn abdimen_choice(mut entity: DxJson, o: std.json.DocNode, field: str) fails { DrawingError } {
+    let v = o.get(field) ?? return
+    let choice = v.as_str() ?? fail drawing_error("Expected a dimension option")
+    if !rule_choice(field, choice).is_empty() { fail drawing_error("Invalid dimension option") }
+    entity.text(field, choice)
+}
+
+priv fn ab_dimension(n: std.json.DocNode) -> str fails { DrawingError } {
+    let op = cad_str(n, "op")
+    let (kind, fields) = abdimen_fields(op)?
+    let args = cad_field(n, "args")
+    let layer = cad_str(n, "layer")
+    let o = n.get("options") ?? fail drawing_error("Missing dimension options")
+    let style = n.get("dimensionStyle") ?? fail drawing_error("Missing resolved dimension style")
+    let name = cad_str(style, "name")
+    if cad_str(n, "dxf") != "R2018" || layer.is_empty() || name.is_empty() || !o.is_object() ||
+        !args.is_array() || args.len() != fields.len() {
+        fail drawing_error("Invalid dimension arguments")
+    }
+
+    let entity = DxJson {}
+    entity.text("kind", kind)
+    entity.text("layer", layer)
+    entity.text("style", name)
+    let ordinate = op == "ordinateDimension"
+    if ordinate {
+        let axis = cad_str(o, "axis")
+        if axis != "x" && axis != "y" { fail drawing_error(RULE_ORDINATE_AXIS) }
+        entity.text("axis", axis)
+        if o.get("origin") is .Some(origin) && !origin.is_null() {
+            abdimen_field(mut entity, "origin", origin)?
+        } else { entity.put("origin", "[0,0]") }
+    } else if o.get("axis").is_some() || o.get("origin").is_some() {
+        fail drawing_error("Only ordinate dimensions take an axis and origin")
+    }
+    for i in 0..fields.len() {
+        let value = args.at(i) ?? fail drawing_error("Missing dimension argument")
+        abdimen_field(mut entity, fields[i], value)?
+    }
+    if o.get("along") is .Some(along) {
+        if op != "linearDimension" { fail drawing_error("Only linear dimensions take a direction") }
+        abdimen_along(mut entity, along)?
+    }
+    if o.get("textFromCenter") is .Some(distance) {
+        if op != "radiusDimension" && op != "diameterDimension" { fail drawing_error("Expected a radial dimension") }
+        abdimen_field(mut entity, "textFromCenter", distance)?
+    }
+    if ordinate || op == "linearDimension" || op == "alignedDimension" {
+        if o.get("textAt") is .Some(at) { abdimen_field(mut entity, "textAt", at)? }
+        abdimen_choice(mut entity, o, "textMove")?
+    } else if o.get("textAt").is_some() || o.get("textMove").is_some() {
+        fail drawing_error("This dimension does not take positioned text")
+    }
+    for field in ["text", "textBelow"] {
+        if o.get(field) is .Some(v) {
+            let text = v.as_str() ?? fail drawing_error("Expected dimension text")
+            if !rule_dim_text(text, true).is_empty() { fail drawing_error("Invalid dimension text") }
+            entity.text(field, text)
+        }
+    }
+    if o.get("scale") is .Some(scale) { abdimen_field(mut entity, "scale", scale)? }
+    abdimen_choice(mut entity, o, "textPlacement")?
+    entity.json()
+}

@@ -43,6 +43,9 @@ const standard = new Set([
 
 const declined = Symbol("declined");
 
+// Most requests are small, and clearing a buffer this large takes longer than writing one.
+let spare = new Uint8Array(65536);
+
 // The value of an ordinary property. A getter has none.
 function held(value, key) {
   const property = getOwnPropertyDescriptor(value, key);
@@ -59,23 +62,28 @@ function written(
   depth,
   { omitUndefined = false, dictionaries = false, limit = most, stats, initial = 65536 },
 ) {
-  const names = new Map();
   let omitted = 0;
-  let out = new Uint8Array(Math.min(limit, initial));
+  // A nested call, from a proxy that this host can't tell, finds no spare one.
+  const reuse = initial <= 65536 ? spare : undefined;
+
+  if (reuse) spare = undefined;
+  let out = reuse ?? new Uint8Array(Math.min(limit, initial));
+  let room = Math.min(limit, out.length);
   let at = 0;
 
   function reserve(size) {
-    if (at + size <= out.length) return;
+    if (at + size <= room) return;
 
     // Shared values are written each time they are met, so this also bounds the walk.
     if (at + size > limit) throw declined;
     const grown = new Uint8Array(Math.min(limit, Math.max(at + size, 2 * out.length)));
     grown.set(out);
     out = grown;
+    room = out.length;
   }
 
   function byte(value) {
-    if (at === out.length) reserve(1);
+    if (at === room) reserve(1);
     out[at++] = value;
   }
 
@@ -115,16 +123,8 @@ function written(
   }
 
   function name(key) {
-    let known = names.get(key);
-
-    if (known === undefined) {
-      if (!key.isWellFormed()) throw declined;
-      names.set(key, (known = encoder.encode(stringify(key) + ":")));
-    }
-
-    reserve(known.length);
-
-    for (let i = 0; i < known.length; i++) out[at++] = known[i];
+    string(key);
+    byte(0x3a);
   }
 
   function list(value, depth) {
@@ -182,11 +182,15 @@ function written(
     else record(value, depth - 1);
   }
 
-  write(source, depth);
+  try {
+    write(source, depth);
 
-  if (stats) stats.omitted = omitted;
+    if (stats) stats.omitted = omitted;
 
-  return out.subarray(0, at);
+    return out === reuse ? out.slice(0, at) : out.subarray(0, at);
+  } finally {
+    if (reuse) spare = reuse;
+  }
 }
 
 // A reader can attach a font's measurements or a rule to a style, which JSON doesn't show. The

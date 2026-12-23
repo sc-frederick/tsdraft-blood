@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   createDrawing,
   inspectReadDimensions,
   inspectReadText,
   readPicture,
+  rasterSize,
   readDXF,
   readDWG,
   toDXF,
   toDWG,
   toSVG,
+  withTextFonts,
+  readTextFont,
 } from "../src/index.ts";
 import { leaderTargets } from "../src/picture-marks.ts";
 import { createEngine } from "./engine.mjs";
@@ -76,6 +80,30 @@ export async function checkImported(call) {
       check("live picture", () => engine.readPicture(file, options), readPicture(file, options));
     }
 
+    // The CLI worker passes these maps even when it finds no referenced
+    // files. Exercise the public live APIs, including toSVG's dispatch.
+    for (const empty of [() => ({}), () => Object.create(null)]) {
+      const cli = Object.freeze({
+        file: "plan.dwg",
+        drawNoPlot: false,
+        xrefs: Object.freeze(empty()),
+        pageSizes: Object.freeze(empty()),
+      });
+
+      const model = { ...cli, margin: 0 };
+      const paper = { ...cli, layout: "P-1" };
+      const text = { ...cli, scale: { ratio: 12, units: "in" } };
+      check("CLI model", () => engine.readPicture(file, model), readPicture(file, model));
+      check("CLI layout", () => engine.readPicture(file, paper), readPicture(file, paper));
+      check("CLI SVG", () => engine.toSVG(file, paper), toSVG(file, paper));
+      check("CLI read text", () => engine.inspectReadText(file, text), inspectReadText(file, text));
+      check(
+        "CLI read dimensions",
+        () => engine.inspectReadDimensions(file, cli),
+        inspectReadDimensions(file, cli),
+      );
+    }
+
     const handles = new Set([file.model.entities[1].handle]);
 
     for (const options of [
@@ -122,6 +150,289 @@ export async function checkImported(call) {
     () => engine.readPictureJSON(json, options),
     readPicture(source, { xrefs }),
   );
+
+  const map = readFileSync(new URL("../examples/vicinity-map.png", import.meta.url));
+  const maps = { xrefs: {}, pageSizes: Object.create(null) };
+  const photo = createDrawing();
+  photo.image("vicinity-map.png", [0, 0], { pixels: rasterSize(map), width: 2 });
+  const withMap = await readDXF(toDXF(photo.build()), { geometry: true });
+
+  for (const file of [map, new Uint8Array(map)]) {
+    const withImage = { ...maps, images: { "vicinity-map.png": file } };
+    const picture = readPicture(withMap, withImage);
+    assert(picture.svg.includes("base64,"));
+    check("CLI file bytes", () => engine.readPicture(withMap, withImage), picture);
+  }
+
+  function live(label, read, options) {
+    check(label + " picture", () => engine.readPicture(read, options), readPicture(read, options));
+    check(label + " SVG", () => engine.toSVG(read, options), toSVG(read, options));
+    check(
+      label + " text",
+      () => engine.inspectReadText(read, options),
+      inspectReadText(read, options),
+    );
+    check(
+      label + " dimensions",
+      () => engine.inspectReadDimensions(read, options),
+      inspectReadDimensions(read, options),
+    );
+  }
+
+  live("bare read", source, { xrefs });
+
+  const override = {
+    ...source,
+    layers: [
+      ...source.layers,
+      {
+        name: "BASE|TRACE",
+        color: 2,
+        on: true,
+        plot: true,
+        frozen: false,
+        locked: false,
+        xref: true,
+      },
+    ],
+  };
+
+  const traced = {
+    ...base,
+    layers: [...base.layers, { ...base.layers[0], name: "TRACE" }],
+    model: { ...base.model, entities: base.model.entities.map((e) => ({ ...e, layer: "TRACE" })) },
+  };
+
+  const folded = { xrefs: { base: traced } };
+  assert.notEqual(readPicture(override, folded).svg, readPicture(source, folded).svg);
+  live("host layer override", override, folded);
+  live("xref image", source, {
+    xrefs: { base: { read: withMap, images: { "vicinity-map.png": map } } },
+  });
+
+  // As in the CLI's walkXrefs, every entry holds the same dictionary.
+  function library(reads) {
+    const all = Object.create(null);
+
+    for (const [key, entry] of Object.entries(reads)) all[key] = { ...entry, xrefs: all };
+
+    return all;
+  }
+
+  const pages = createDrawing({ units: "in" });
+  pages.underlay("plan.pdf", [0, 0], { pageSize: [16, 12], scale: 0.2, page: "3" });
+  pages.line([0, 0], [4, 3]);
+  pages.text([1, 1], "SUBJECT", { height: 0.2 });
+  const page = pages.build();
+
+  const measurements = {
+    pageSizes: { "plan.pdf": { 3: [16, 12] } },
+    underlays: { "plan.pdf": { 3: map } },
+  };
+
+  const measured = createDrawing({ units: "in" });
+  measured.xref("BASE", "base.dwg", { attach: true });
+  measured.insert("BASE", [0, 0]);
+  measured.text([1, 1], "HOST", { height: 0.2 });
+  measured.dimensionStyle({
+    name: "D",
+    textHeight: 0.125,
+    arrowSize: 0.1,
+    extensionOffset: 0.04,
+    extensionBeyond: 0.08,
+    textGap: 0.04,
+    precision: 3,
+  });
+  measured.linearDimension([0, 0], [4, 3], [0, -1], { style: "D" });
+  const model = measured.build();
+  const nested = createDrawing({ units: "in" });
+  nested.xref("SUB", "sub.dwg", { attach: true });
+  nested.insert("SUB", [0, 0]);
+  const linked = nested.build();
+
+  for (const [format, load] of [
+    ["DXF", (d) => readDXF(toDXF(d), { geometry: true })],
+    ["DWG", (d) => readDWG(toDWG(d), { geometry: true })],
+  ]) {
+    const read = await load(page);
+    const parent = await load(model);
+    const cli = { drawNoPlot: false, file: "host.dwg", pageSizes: Object.create(null) };
+    const supplied = { ...cli, xrefs: library({ base: { read, ...measurements } }) };
+    assert.ok(readPicture(read, measurements).svg.includes("base64,"));
+    live(format + " PDF", read, { ...cli, ...measurements });
+    live(format + " xref", parent, supplied);
+    const scaled = { ...supplied, scale: { units: "in", ratio: 12 } };
+    check(
+      format + " CLI text",
+      () => engine.inspectReadText(parent, scaled),
+      inspectReadText(parent, scaled),
+    );
+    const sized = { ...cli, pageSizes: measurements.pageSizes };
+    check(
+      format + " page without PNG",
+      () => engine.readPicture(read, sized),
+      readPicture(read, sized),
+    );
+    assert.notDeepEqual(inspectReadText(parent, supplied), inspectReadText(parent));
+    assert.notDeepEqual(inspectReadDimensions(parent, supplied), inspectReadDimensions(parent));
+    live(format + " nested", parent, {
+      ...cli,
+      xrefs: library({ BASE: { read: await load(linked) }, SUB: { read, ...measurements } }),
+    });
+  }
+
+  if (process.argv.includes("--examples")) {
+    const example = await import("../examples/plan-set/set.ts");
+    const files = Object.create(null);
+    const load = (drawing) => readDXF(toDXF(drawing), { geometry: true });
+
+    for (const [name, drawing] of Object.entries(example.xrefs))
+      files[name] = { read: await load(drawing) };
+
+    const plan = await load(example.default);
+    const cli = { file: "plan-set.dxf", drawNoPlot: false, pageSizes: {}, xrefs: library(files) };
+    const cover = { ...cli, layout: example.default.layouts[0].name };
+    check("plan set cover", () => engine.readPicture(plan, cover), readPicture(plan, cover));
+    const text = { ...cli, scale: { units: "in", ratio: 48 } };
+    check("plan set text", () => engine.inspectReadText(plan, text), inspectReadText(plan, text));
+    check(
+      "plan set dimensions",
+      () => engine.inspectReadDimensions(plan, cli),
+      inspectReadDimensions(plan, cli),
+    );
+  }
+
+  // Hidden keys, custom prototypes and accessors stay on the live route.
+  const before = pictures;
+  const expected = readPicture(source, { xrefs });
+  const hidden = Object.defineProperty({}, "plan.pdf", { value: {} });
+
+  for (const pageSizes of [hidden, new Map(), Object.create({ inherited: true })]) {
+    assert.deepEqual(engine.readPicture(base, { pageSizes }), readPicture(base, { pageSizes }));
+  }
+
+  const font = readTextFont(
+    "test.ttf",
+    readFileSync(new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url)),
+  );
+
+  const attached = withTextFonts(
+    {
+      ...base,
+      textStyles: base.textStyles.map((style) => ({
+        ...style,
+        font: font.file,
+        family: font.family,
+      })),
+    },
+    [font],
+  );
+
+  const recursive = library({ BASE: { read: { ...source } } });
+
+  const twins = { ...source, xrefs: [...source.xrefs, { ...source.xrefs[0], name: "TWIN" }] };
+  const shared = { xrefs: { BASE: base, TWIN: base } };
+  assert.deepEqual(engine.readPicture(twins, shared), readPicture(twins, shared));
+
+  const scaled = {
+    scale: { ratio: 12, units: "in" },
+    xrefs: library({
+      BASE: { read: await readDXF(toDXF(linked), { geometry: true }) },
+      SUB: { read: base },
+    }),
+  };
+
+  assert.deepEqual(engine.inspectReadText(source, scaled), inspectReadText(source, scaled));
+  const targeted = { ...tips, xrefs: { BASE: preview } };
+  assert.deepEqual(engine.inspectReadText(source, targeted), inspectReadText(source, targeted));
+
+  for (const xrefs of [
+    recursive,
+    { BASE: { read: attached } },
+    { BASE: base, base: withMap },
+    { BASE: { read: base, fonts: {} } },
+  ]) {
+    assert.deepEqual(engine.readPicture(source, { xrefs }), readPicture(source, { xrefs }));
+    assert.deepEqual(engine.inspectReadText(source, { xrefs }), inspectReadText(source, { xrefs }));
+    assert.deepEqual(
+      engine.inspectReadDimensions(source, { xrefs }),
+      inspectReadDimensions(source, { xrefs }),
+    );
+  }
+
+  let reads = 0;
+
+  function unused() {
+    reads++;
+    throw new Error("unexpected access to an unused image");
+  }
+
+  const proxy = new Proxy({}, { getPrototypeOf: unused });
+  assert.deepEqual(engine.readPicture(base, { xrefs: proxy }), readPicture(base));
+  assert.equal(reads, 0);
+
+  class CustomBytes extends Uint8Array {
+    get byteLength() {
+      return unused();
+    }
+  }
+
+  const unusedFiles = ["buffer", "byteLength", "byteOffset"].map((key) =>
+    Object.defineProperty(new Uint8Array(map), key, { get: unused }),
+  );
+
+  for (const image of [...unusedFiles, new CustomBytes(map)]) {
+    const options = { ...maps, images: { unused: image } };
+    assert.deepEqual(engine.readPicture(base, options), readPicture(base));
+    assert.equal(reads, 0);
+  }
+
+  const sizes = {
+    "plan.pdf": {
+      get 3() {
+        return unused();
+      },
+    },
+  };
+
+  const nestedPages = { BASE: { read: base, pageSizes: sizes } };
+  assert.deepEqual(engine.readPicture(source, { xrefs: nestedPages }), expected);
+  assert.deepEqual(
+    engine.inspectReadText(source, { xrefs: nestedPages }),
+    inspectReadText(source, { xrefs }),
+  );
+  assert.equal(reads, 0);
+
+  const getter = {
+    get BASE() {
+      reads++;
+
+      return base;
+    },
+  };
+
+  assert.deepEqual(engine.readPicture(source, { xrefs: getter }), expected);
+  assert.equal(reads, 1);
+  const trap = new Error("option getter");
+
+  const accessor = {
+    get xrefs() {
+      reads++;
+      throw trap;
+    },
+  };
+
+  for (const read of [engine.readPicture, engine.inspectReadText, engine.inspectReadDimensions]) {
+    const calls = reads;
+    assert.throws(
+      () => read(source, accessor),
+      (error) => error === trap,
+    );
+    assert.equal(reads, calls + 1);
+  }
+
+  assert.equal(pictures, before);
+
   const fallback = createEngine(() => undefined);
   assert.deepEqual(fallback.readPictureJSON(json, options), readPicture(source, { xrefs }));
 }

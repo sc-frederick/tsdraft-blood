@@ -17,26 +17,37 @@ function planBytes(text) {
   if (bytes.length <= maxPlan) return bytes;
 }
 
+// One request format for live plans and the JSON entry points. Blood
+// checks the file digest before applying a plan and declines incomplete edits.
+export function rewriteBytes(call, file, plan, dwg) {
+  if (!plan || plan.length > maxPlan || file.length > maxFile) return;
+  const data = new Uint8Array(4 + plan.length + file.length);
+  new DataView(data.buffer).setUint32(0, plan.length, true);
+  data.set(plan, 4);
+  data.set(file, 4 + plan.length);
+
+  return requestBytes(
+    call,
+    dwg ? "tsdraft_rewrite_dwg" : "tsdraft_rewrite_dxf",
+    data,
+    file.length + Math.min(plan.length * 2, 1048576) + 65536,
+  );
+}
+
+// Keep looking up the installed editor at call time, including any host
+// overrides. Its private fallback copy must not start a second rewrite.
+const fallback = new WeakSet();
+
+export function rewriteFallback(file) {
+  return fallback.has(file);
+}
+
 export function rewriteAPI(call, engine) {
   async function apply(file, text, dwg) {
     if (!(file instanceof Uint8Array)) throw new TypeError("Expected drawing file bytes");
-    const plan = planBytes(text);
+    const result = rewriteBytes(call, file, planBytes(text), dwg);
 
-    if (plan && file.length <= maxFile) {
-      const data = new Uint8Array(4 + plan.length + file.length);
-      new DataView(data.buffer).setUint32(0, plan.length, true);
-      data.set(plan, 4);
-      data.set(file, 4 + plan.length);
-
-      const result = requestBytes(
-        call,
-        dwg ? "tsdraft_rewrite_dwg" : "tsdraft_rewrite_dxf",
-        data,
-        file.length + Math.min(plan.length * 2, 1048576) + 65536,
-      );
-
-      if (result) return result;
-    }
+    if (result) return result;
 
     const edit = JSON.parse(text);
     const problems = engine.checkEdit(edit);
@@ -45,9 +56,15 @@ export function rewriteAPI(call, engine) {
       throw new engine.EditError("The edit is malformed: " + problems.join("; "));
     const editor = dwg ? engine.dwgEditor : engine.dxfEditor;
     const copy = new Uint8Array(file);
-    const read = await editor.read(copy, edit.only);
+    fallback.add(copy);
 
-    return editor.edit(copy, edit, read);
+    try {
+      const read = await editor.read(copy, edit.only);
+
+      return editor.edit(copy, edit, read);
+    } finally {
+      fallback.delete(copy);
+    }
   }
 
   return {

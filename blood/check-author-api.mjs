@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import * as ts from "../src/index.ts";
 import { authorAPI } from "./author-api.mjs";
+import { checkAuthorDimension } from "./check-author-dimension.mjs";
 import { checkAuthorHatch } from "./check-author-hatch.mjs";
 import { checkAuthorLeader } from "./check-author-leader.mjs";
 import { checkAuthorMedia } from "./check-author-media.mjs";
@@ -69,8 +70,38 @@ function draw(api, complete) {
   });
 
   const earlier = d.build();
+  d.dimensionStyle({
+    name: "Plan",
+    textStyle: "Body",
+    textHeight: 1,
+    arrowSize: 1,
+    extensionOffset: 0.5,
+    extensionBeyond: 1,
+    textGap: 0.5,
+    precision: 2,
+    jogAngle: 30,
+  });
+  const style = { style: "PLAN" };
+  const start = complete?.();
+  d.linearDimension([-0, 0], [50, 30], [0, 5], { ...style, along: -35 });
+  d.alignedDimension([2, 0], [40, 0], -5.123456789, style);
+  d.radiusDimension([0, 0], [30, 40], style);
+  d.diameterDimension([10, 0], [10, 20], style);
+  d.joggedRadiusDimension([0, 0], [30, 40], [20, 20], [24, 30], style);
+  d.angularDimension([0, 0], [2, 0], [0, 2], [3, 3], style);
+  d.arcLengthDimension([0, 0], 10, 30, 120, [0, 13], style);
+  d.ordinateDimension([3, 2], [3, 12], { ...style, axis: "x" });
+
+  if (complete) assert.equal(complete(), start + 8, "Blood declined a dimension");
+
   d.block("Tag", { base: [1, 0] }, () => d.line([1, 0], [2, 0]));
+  const before = complete?.();
   d.insert("Tag", [1, 2]);
+  d.insert("tag", [-0, 1], { scale: [1, -2], rotation: -111.25 });
+  d.insert("TAG", [2, 1], { scale: -1, rotation: 0 });
+
+  if (complete) assert.equal(complete(), before + 3, "Blood declined an insert");
+  assert.throws(() => d.insert("TAG", [0, 1], { scale: [1, 0] }), ts.DrawingError);
   d.layout("Sheet A", { paper: "ARCH D" }, () => d.circle([7, 9], 4));
 
   return [earlier, d.build()];
@@ -185,6 +216,7 @@ function live(api) {
 }
 
 export function checkAuthorAPI(call) {
+  checkAuthorDimension(call);
   checkAuthorPath(call);
   checkAuthorSpline(call);
   checkAuthorHatch(call);
@@ -193,11 +225,14 @@ export function checkAuthorAPI(call) {
   checkAuthorTable(call);
   checkAuthorLeader(call);
   let completed = 0;
+  let checked = 0;
 
   const api = authorAPI((...args) => {
     const bytes = call(...args);
 
     if (args[0] === "tsdraft_author" && bytes?.length > 4) completed++;
+
+    if (args[0] === "tsdraft_dimension" && bytes?.length > 4) checked++;
 
     return bytes;
   });
@@ -205,6 +240,7 @@ export function checkAuthorAPI(call) {
   const expected = draw(ts);
   const actual = draw(api, () => completed);
   assert.deepEqual(actual, expected);
+  assert.equal(checked, 8, "Blood must check the fit of every dimension");
   assert.equal(ts.toJSON(actual[1]), ts.toJSON(expected[1]));
   primitiveChecks(api);
   live(api);

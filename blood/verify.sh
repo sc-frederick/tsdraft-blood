@@ -15,10 +15,11 @@ blood test --engine native
 blood check
 blood lint
 ./build.sh
-blood build tsdraft.author.main --dev -o dist/author
+blood build tsdraft.author.main --release --opt 3 -o dist/author
 blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
 node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
+node check-builder-permit.mjs dist/author
 node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples

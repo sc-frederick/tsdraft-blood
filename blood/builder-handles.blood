@@ -1,0 +1,125 @@
+namespace tsdraft
+
+// A named entity can own more handles than its own. DrawingBuilder and
+// lint use the same keys, including the parts a dimension may need if its
+// picture changes later. A failed append releases everything it took.
+priv enum AuthorOwner { Entity, Image, Dimension, Insert(str) }
+
+priv fn author_hold(mut d: DrawingBuilder, mut taken: Vec<u64>, key: str, what: str) fails { DrawingError } {
+    let h = rule_key_handle(key)
+    if d.handles.get_view(h) is .Some(first) { fail drawing_error(rule_handle_problem(h, what, first)) }
+    d.handles.insert(h, what.clone())
+    taken.push(h)
+}
+
+priv fn author_release(mut d: DrawingBuilder, taken: [u64]) {
+    for h in taken { let _ = d.handles.remove(h) }
+}
+
+priv fn author_keep(mut d: DrawingBuilder, taken: [u64]) {
+    if d.space.name.is_empty() { return }
+    for h in taken { d.space.handles.push(h) }
+}
+
+priv fn author_block_handles(mut d: DrawingBuilder, mut taken: Vec<u64>, name: str, what: str) fails { DrawingError } {
+    let key = std.text.ascii_lower_str(name)
+    for prefix in BLOCK_HANDLE_PREFIXES { author_hold(mut d,mut taken,"$prefix:$key",what)? }
+}
+
+priv fn author_space_handles(mut d: DrawingBuilder, name: str, layout: bool) -> Vec<u64> fails { DrawingError } {
+    let taken: Vec<u64> = []
+    errdefer { author_release(mut d, taken) }
+    if layout {
+        let key = std.text.ascii_lower_str(name)
+        let what = "the layout ${std.json.encode(name)}"
+        for prefix in LAYOUT_HANDLE_PREFIXES { author_hold(mut d,mut taken,"$prefix:$key",what)? }
+    } else {
+        author_block_handles(mut d,mut taken,name,"the block ${std.json.encode(name)}")?
+    }
+    move taken
+}
+
+priv fn author_definition_handle(mut d: DrawingBuilder, name: str, tag: str, permanent: bool = false) fails { DrawingError } {
+    let taken: Vec<u64> = []
+    author_hold(mut d,mut taken,"attdef:${std.text.ascii_lower_str(name)}/$tag",
+        "the attribute ${std.json.encode(tag)} of the block ${std.json.encode(name)}")?
+    if !permanent { author_keep(mut d,taken) }
+}
+
+// Definitions outlive failed layout callbacks. Store a shared arrowhead
+// and the standard style dictionary once, with the first style that uses them.
+priv fn author_style_handles(mut d: DrawingBuilder, group: str, name: str, arrow: str) fails { DrawingError } {
+    let taken: Vec<u64> = []
+    errdefer { author_release(mut d,taken) }
+    let shown = std.json.encode(name)
+    if group == "xrefs" {
+        author_block_handles(mut d,mut taken,name,"the xref $shown")?
+        return
+    }
+    let kind = if group == "dimensionStyles" { "dimension" } else if group == "leaderStyles" { "leader" } else { "table" }
+    author_hold(mut d,mut taken,"$kind-style:${std.text.ascii_lower_str(name)}","the $kind style $shown")?
+    let first = kind != "dimension" && !d.names.contains("dictionary/$kind")
+    if first {
+        let dictionary = if kind == "leader" { "acad_mleaderstyle" } else { "acad_tablestyle" }
+        author_hold(mut d,mut taken,"$kind-style:standard","the $kind style \"Standard\"")?
+        author_hold(mut d,mut taken,"dictionary:$dictionary","the dictionary of $kind styles")?
+    }
+    if !arrow.is_empty() && arrow != "closed-filled" && !d.names.contains("arrow/$arrow") {
+        let block = if arrow == "architectural-tick" { "_archtick" } else { "_$arrow" }
+        let what = "the arrowhead ${std.json.encode(arrow)}"
+        author_block_handles(mut d,mut taken,block,what)?
+        let strokes: u64 = if kind == "dimension" { 1 } else if arrow == "open" { 3 } else if arrow == "dot" { 2 } else { 0 }
+        for i in 0..strokes {
+            let tail = if i == 0 { "" } else { "/$i" }
+            author_hold(mut d,mut taken,"arrowhead:$block$tail",what)?
+        }
+        d.names.insert("arrow/$arrow",block.clone())
+    }
+    if first { d.names.insert("dictionary/$kind","") }
+}
+
+priv fn author_entity_handles(mut d: DrawingBuilder, id: Option<str>, owner: AuthorOwner, view_id: bool = false) -> Vec<u64> fails { DrawingError } {
+    let taken: Vec<u64> = []
+    errdefer { author_release(mut d,taken) }
+    if owner is .Dimension {
+        let i = if d.space.name.is_empty() { d.model.len() } else { d.space.entities.len() }
+        let key = "@${std.text.ascii_lower_str(d.space.name)}/$i"
+        let what = "the picture of dimension #$i"
+        if id is .Some(name) {
+            key = std.text.ascii_lower_str(name)
+            what = "the picture of the dimension ${std.json.encode(name)}"
+        } else if !d.space.name.is_empty() { what.push(" of layout ${std.json.encode(d.space.name)}") }
+        for part in DIMENSION_HANDLE_PARTS { author_hold(mut d,mut taken,"dimension-picture:$key/$part",what)? }
+    }
+    if id is .Some(name) && !view_id {
+        let key = std.text.ascii_lower_str(name)
+        let shown = std.json.encode(name)
+        if owner is .Image {
+            author_hold(mut d,mut taken,"image-reactor:$key","the reactor of the image $shown")?
+        } else if owner is .Insert(block) {
+            if d.tags.get_cloned(author_key(block)) is .Some(tags) && !tags.is_empty() {
+                for tag in tags.keys_view() {
+                    author_hold(mut d,mut taken,"attrib:$key/$tag","the attribute ${std.json.encode(tag)} of the insert $shown")?
+                }
+                author_hold(mut d,mut taken,"attrib-end:$key","the end of the attributes of the insert $shown")?
+            }
+        }
+        author_hold(mut d,mut taken,key,"the id $shown")?
+    }
+    move taken
+}
+
+// The sheet title is built in a temporary builder. Check all its claims
+// before committing any. Objects in an imported block survive the sheet.
+priv fn author_accept_title(mut d: DrawingBuilder, stage: DrawingBuilder) fails { DrawingError } {
+    for h in stage.handles.keys_view() {
+        if d.handles.get_view(h) is .Some(first) {
+            let what = stage.handles.get_cloned(h) ?? ""
+            fail drawing_error(rule_handle_problem(h,what,first))
+        }
+    }
+    for h in stage.handles.keys_view() {
+        if stage.handles.get_cloned(h) is .Some(what) { d.handles.insert(h,move what) }
+    }
+    author_keep(mut d,stage.space.handles)
+}

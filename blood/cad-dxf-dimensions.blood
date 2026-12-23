@@ -14,7 +14,14 @@ priv struct CadPicture {
     priv bounds: GeoBox,
     priv horizontal: bool,
     priv jog: f64,
-    priv ordinate_end: GeoPoint = GeoPoint { x: 0.0, y: 0.0 },
+    // Where an ordinate leader ends when its text pulls it from its own point.
+    priv ordinate_end: Option<GeoPoint> = .None,
+    // What it measures before the style's measurement scale, the width of the
+    // wider text, the way up from the text, and the line between its marks.
+    priv value: f64,
+    priv width: f64,
+    priv up: GeoPoint,
+    priv line: (GeoPoint, GeoPoint),
 }
 
 priv fn cad_tick(s: std.json.DocNode) -> str fails { DrawingError } {
@@ -234,10 +241,34 @@ priv fn cad_dim_file_text(e: std.json.DocNode) -> str {
     "$own\\X$lower"
 }
 
+// What a dimension draws above its line and below it, each as an MTEXT holds
+// it. Empty words below still take their place.
+priv fn cad_dim_labels(e: std.json.DocNode, mark: str) -> (str, str, bool) {
+    let (upper, lower) = cad_dim_words(e, mark)
+    let .Some(words) = lower else { return ("\\A1;$upper", "", false) }
+    ("\\A1;$upper", if words.is_empty() { "" } else { "\\A1;$words" }, true)
+}
+
+// The first <> stands for the measurement, and the first \X starts the words
+// below, wherever either comes from.
+priv fn cad_dim_words(e: std.json.DocNode, mark: str) -> (str, Option<str>) {
+    let text = cad_dim_file_text(e)
+    if (try text.find("<>")) is .Ok(i) { text = "${text[0..i]}$mark${text[i+2..text.len()]}" }
+    if (try text.find("\\X")) is .Ok(i) { return (text[0..i].clone(), .Some(text[i+2..text.len()].clone())) }
+    (text, .None)
+}
+
 priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p: CadPlan, who: str) -> CadPicture fails { DrawingError } {
+    let style = cad_style(p, cad_str(s, "textStyle", "Standard"))?
+    cad_drawn_picture(mut w, e, s, p.styles[style], p.pictures.len()+1, who)?
+}
+
+// The picture of a dimension whose text is in `face`. Its block is the
+// drawing's anonymous block of this number.
+priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, face: CadStyle, number: u64, who: str) -> CadPicture fails { DrawingError } {
     let kind = cad_str(e, "kind")
-    if kind == "ordinate-dimension" { return cad_ordinate(mut w, e, s, p, who)? }
-    if kind == "angular-dimension" || kind == "arc-length-dimension" { return cad_arc_picture(mut w, e, s, p, who)? }
+    if kind == "ordinate-dimension" { return cad_ordinate(mut w, e, s, face, number, who)? }
+    if kind == "angular-dimension" || kind == "arc-length-dimension" { return cad_arc_picture(mut w, e, s, face, number, who)? }
     let jogged = kind == "jogged-radius-dimension"
     let diameter = kind == "diameter-dimension"
     let radial = diameter || jogged || kind == "radius-dimension"
@@ -249,7 +280,8 @@ priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p:
     let angle = c.angle
     let normal = c.across
     let definition = c.definition
-    let measured = (if diameter { 2.0*c.value } else { c.value })*cad_round(cad_num(s, "measurementScale", 1.0))
+    let value = if diameter { 2.0*c.value } else { c.value }
+    let measured = value*cad_round(cad_num(s, "measurementScale", 1.0))
     let rotation = cad_read_angle(angle)
     let f = cad_span(c, rotation)
     cad_positive(f.length, "projected dimension span")?
@@ -271,33 +303,24 @@ priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p:
     let suffix = cad_str(s, "suffix")
     let radial_prefix = if diameter { "∅" } else if radial { "R" } else { "" }
     let mark = "$radial_prefix$prefix${cad_measure(measured, s)?}$suffix"
-    let value_text = cad_dim_file_text(e)
-    if (try value_text.find("<>")) is .Ok(i) { value_text = "${value_text[0..i]}$mark${value_text[i+2..value_text.len()]}" }
-    let lower = ""
-    let below = false
-    if (try value_text.find("\\X")) is .Ok(i) {
-        below = true
-        if i+2 < value_text.len() { lower = "\\A1;${value_text[i+2..value_text.len()]}" }
-        value_text = value_text[0..i].clone()
-    }
-    let label = "\\A1;$value_text"
-    let style = cad_style(p, cad_str(s, "textStyle", "Standard"))?
+    let (label, lower, below) = cad_dim_labels(e, mark)
     let note = CadNote { height, flags: 1, align: 1, down: 1 }
-    let l = cad_layout(p.styles[style], label, note)?
+    let l = cad_layout(face, label, note)?
     let half = (l.frame.high.y-l.frame.low.y)/2.0
     let width = l.widest
     let lower_layout: Option<CadLayout> = .None
     if below {
-        let second_layout = cad_layout(p.styles[style], lower, note)?
+        let second_layout = cad_layout(face, lower, note)?
         width = std.f64.max(width, second_layout.widest)
         lower_layout = .Some(move second_layout)
     }
     let text = if centered && !below { mid } else { cad_shift(mid, up, gap+half) }
     let saved = text
     let outward = false
+    let line = (a, b)
     let horizontal = radial && cad_str(s, "radialText") == "horizontal"
     let jog = if jogged { cad_round(cad_num(s, "jogAngle", 45.0)) } else { 45.0 }
-    let name = "*D${p.pictures.len()+1}"
+    let name = "*D$number"
     let layer = cad_str(e, "layer")
     let record = cad_hash("dimension-picture:", "$who/record")
     let begin = cad_hash("dimension-picture:", "$who/begin")
@@ -401,6 +424,7 @@ priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p:
         lines = move drawn.lines
         leaders = move drawn.leaders
         outward = drawn.outward
+        line = drawn.span
         text = drawn.middle
         saved = drawn.saved
     }
@@ -425,7 +449,6 @@ priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p:
     }
     if size > 0.0 {
         let side = GeoPoint { x: -run.y, y: run.x }
-        w.geometry.against = run.x*c.along.x + run.y*c.along.y < 0.0
         for (tip, inward, part) in arrows {
             if tick {
                 cad_dim_part(mut w, 43, who, part, record, layer)
@@ -436,22 +459,20 @@ priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p:
             } else {
                 cad_dim_part(mut w, 42, who, part, record, layer)
                 let base = cad_shift(tip, run, inward*(if outward { -size } else { size }))
-                if w.collect { w.geometry.arrows.push([tip, cad_shift(base, side, size/6.0), cad_shift(base, side, -size/6.0)]) }
-                cad_dim_point(mut w, mut bounds, cad_shift(base, normal, size/6.0))
-                cad_dim_point(mut w, mut bounds, cad_shift(base, normal, -size/6.0))
-                cad_dim_point(mut w, mut bounds, tip)
+                cad_solid_at(mut w, mut bounds, tip, base, side, normal, size/6.0)
             }
         }
     }
     cad_dim_part(mut w, 44, who, "text", record, layer)
-    cad_dim_label(mut w, mut bounds, s, move l, text, dir, rotation, height, label, p.styles[style].name)?
+    cad_dim_label(mut w, mut bounds, s, move l, text, dir, rotation, height, label, face.name)?
     if lower_layout is .Some(layout) {
         let at = cad_shift(mid, up, -(gap+(layout.frame.high.y-layout.frame.low.y)/2.0))
         cad_dim_part(mut w, 44, who, "text-below", record, layer)
-        cad_dim_label(mut w, mut bounds, s, move layout, at, dir, rotation, height, lower, p.styles[style].name)?
+        cad_dim_label(mut w, mut bounds, s, move layout, at, dir, rotation, height, lower, face.name)?
     }
     cad_write_close_block(mut w, end, record, false)
-    CadPicture { geometry: std.mem.replace(mut w.geometry, CadDimGeometry {}), name, record, style: cad_str(s, "name"), definition, text: saved, angle, measured, bounds, horizontal, jog }
+    CadPicture { geometry: std.mem.replace(mut w.geometry, CadDimGeometry {}), name, record, style: cad_str(s, "name"), definition, text: saved, angle, measured, bounds, horizontal, jog,
+        value, width, up, line }
 }
 
 priv fn cad_pictures(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) fails { DrawingError } {
@@ -521,7 +542,7 @@ priv fn cad_dimension(mut w: CadFile, e: std.json.DocNode, p: CadPlan, op: u8, o
     }
     if op == 22 {
         cad_write_point(mut w, cad_point(e, "feature"))
-        cad_write_point(mut w, picture.ordinate_end)
+        cad_write_point(mut w, picture.ordinate_end ?? cad_point(e, "leaderEnd"))
     } else if op == 21 {
         let a = cad_sweep(e)?
         cad_write_point(mut w, a.first)

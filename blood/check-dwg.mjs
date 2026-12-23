@@ -282,6 +282,24 @@ function checkOptions() {
   assert.equal(drawingBytes(loose), undefined);
   assert.equal(text(drawingBytes(loose, omit)), JSON.stringify(loose).replace("[0,0]", "[-0,0]"));
   assert.equal(drawingBytes(plain({ entities: [line, undefined] }), omit), undefined);
+
+  // Requests share a buffer while they are written, and each still keeps its own bytes.
+  const first = drawingBytes({ a: 1 });
+  let inner;
+
+  const stats = {
+    set omitted(count) {
+      inner = drawingBytes({ nested: count });
+    },
+  };
+
+  const outer = drawingBytes({ outer: 2, dropped: undefined }, { ...omit, stats });
+  assert.deepEqual([outer, inner].map(text), ['{"outer":2}', '{"nested":1}']);
+  assert.equal(drawingBytes({ a: NaN }), undefined);
+  assert.equal(drawingBytes({ a: "x".repeat(80) }, { limit: 64 }), undefined);
+  assert.equal(drawingBytes({ a: "x".repeat(65536) }).length, 65544);
+  assert.equal(drawingBytes({ a: 2 }, { initial: 65537 }).length, 7);
+  assert.deepEqual([first, drawingBytes({ a: 2 })].map(text), ['{"a":1}', '{"a":2}']);
   assert.equal(
     drawingBytes(
       Object.defineProperty(plain(), "blocks", { get: () => undefined, enumerable: true }),

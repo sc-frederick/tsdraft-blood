@@ -20,8 +20,8 @@ priv struct DxImport {
     priv lines: Vec<str> = [],
     priv styles: Vec<str> = [],
     priv dims: Vec<str> = [],
-    priv leaders: Vec<str> = [],
-    priv tables: Vec<str> = [],
+    priv leaders: Vec<DxDefinition> = [],
+    priv tables: Vec<DxDefinition> = [],
     priv definitions: std.BTreeSet<str> = std.BTreeSet.new(),
     priv images: Vec<DxDefinition> = [],
     priv pdfs: Vec<DxDefinition> = [],
@@ -106,7 +106,6 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
     if r.kind == "POLYLINE" && (r.bits() & 88) != 0 { fail drawing_error("Unsupported 3D DXF POLYLINE") }
     if r.kind == "MTEXT" && r.n(230,1.0) < 0.0 { space.other.add("MTEXT seen from below"); return 0 }
     dx_pen(mut o,r,layer,geometry || block)?
-    if geometry || block { ea_mark(mut o,r) }
     if r.kind == "INSERT" {
         let attrs = dx_insert(mut o,r,children,s,sign,geometry)?
         if paper { space.paper_inserts.push(o.json()) }
@@ -162,8 +161,15 @@ priv fn dx_metadata(mut d: DxImport, r: DxRecord, s: DxSymbols, table: bool) fai
             if d.layouts.len() >= 4096 { fail drawing_error("Too many DXF layouts") }
             d.layouts.push(dx_layout(r,s)?)
         }
-        "MLEADERSTYLE" => { if !s.lookup("DICT",r.handle()).is_empty() { dx_save(mut d.leaders,mut d.size,dx_object(r,s)?) } }
-        "TABLESTYLE" => { if !s.lookup("DICT",r.handle()).is_empty() { dx_save(mut d.tables,mut d.size,dx_object(r,s)?) } }
+        "MLEADERSTYLE" | "TABLESTYLE" => {
+            // The first edit adding a leader writes its style object before
+            // Standard. The style list follows the dictionary, as images do.
+            if s.lookup("DICT",r.handle()).is_empty() { return }
+            let def = dx_definition(r,s)?
+            d.size += def.value.len()
+            if r.kind == "MLEADERSTYLE" { d.leaders.push(move def) }
+            else { d.tables.push(move def) }
+        }
         "IMAGEDEF" | "PDFDEFINITION" => {
             let handle = dx_key(r.handle())
             if handle.is_empty() || !d.definitions.insert("${r.kind}:$handle") { return }
@@ -267,13 +273,15 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
             in_block = true
             let name = r.name(2,r.raw(3))?
             block_name = name.clone()
-            asked = d.part.own.contains(dx_key(r.owner()))
+            let owner = r.owner()
+            let handle = dx_handle(owner)
+            asked = d.part.own.contains(dx_key(handle))
             let upper = name.ascii_upper_str()
             let flags = r.bits()
             target = 4096
             info = DxJson {}
             block = DxSpace {}
-            info.optional("handle",r.owner())
+            info.optional("handle",owner)
             info.text("name",name)
             if upper == "*MODEL_SPACE" || upper.starts_with("*PAPER_SPACE") {
                 target = dx_index(mut d,upper)?
@@ -288,7 +296,7 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
             } else if !d.geometry && dx_picture(upper) { skip = true }
             else {
                 info.put("base",r.xy(10))
-                info.optional("stateOf",s.lookup("STATE",r.owner()))
+                info.optional("stateOf",s.lookup("STATE",handle))
                 info.flag("anonymous",(flags & 1) != 0 || name.starts_with("*"))
             }
             continue
@@ -310,7 +318,9 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
         if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) { d.unknown.add(r.kind) }
         if skip { continue }
         if !in_block {
-            let owner = s.lookup("BLOCK_RECORD",r.owner()).ascii_upper_str()
+            // Validate before stripping leading zeroes. An overlong
+            // owner cannot put a marked entity on somebody else's sheet.
+            let owner = s.lookup("BLOCK_RECORD",dx_handle(r.owner())).ascii_upper_str()
             target = if owner.starts_with("*PAPER_SPACE") { dx_index(mut d,owner)? }
                 else if r.n(67) == 1.0 { dx_index(mut d,"*PAPER_SPACE")? }
                 else { 0 }
@@ -382,8 +392,8 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     o.array("linetypes",d.lines)
     o.array("textStyles",d.styles)
     o.array("dimensionStyles",d.dims)
-    o.array("leaderStyles",d.leaders)
-    o.array("tableStyles",d.tables)
+    o.array("leaderStyles",dx_definitions(mut d.leaders))
+    o.array("tableStyles",dx_definitions(mut d.tables))
     o.array("blocks",d.blocks)
     o.array("xrefs",d.xrefs)
     o.array("images",dx_definitions(mut d.images))

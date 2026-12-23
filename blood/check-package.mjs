@@ -1,7 +1,7 @@
 // Pack, install and exercise the local variant outside the checkout. No
 // registry, source imports, native library or optional PNG renderer needed.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -105,6 +105,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "-e",
     `
     import assert from "node:assert/strict";
+    import { writeFileSync } from "node:fs";
     import { dxf } from "./consumer.ts";
     import drawing from "./plan.ts";
     import * as api from "tsdraft";
@@ -118,6 +119,12 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.ok(api.createDrawing() instanceof api.DrawingBuilder);
     assert.ok(new api.DrawingBuilder() instanceof original.DrawingBuilder);
     assert.deepEqual(await api.readDXF(dxf), await original.readDXF(dxf));
+    async function* chunks() {
+      const bytes = new TextEncoder().encode(dxf);
+      yield bytes.subarray(0, 13);
+      yield bytes.subarray(13);
+    }
+    assert.deepEqual(await api.readDXF(chunks()), await original.readDXF(chunks()));
     const plan = api.createDrawing();
     plan.line([0, 0], [4, 5]);
     plan.layout("A", { paper: "ANSI A" }, () => { plan.circle([1, 1], 0.25); plan.rect([1, 1], 2, 3); });
@@ -135,6 +142,10 @@ export { createSession, toPNG, fromBytes, dxf };
     for (const extension of ["dwg", "dxf"]) {
       const binary = extension === "dwg";
       const bytes = binary ? dwg : new TextEncoder().encode(api.toDXF(sheet));
+      writeFileSync("input." + extension, bytes);
+      const options = {geometry: true, fieldText: true, olePictures: true};
+      const result = await (binary ? original.readDWG : original.readDXF)(bytes, options);
+      writeFileSync(extension + ".json", JSON.stringify({read: result}));
       const editor = binary ? api.dwgEditor : api.dxfEditor;
       const read = await editor.read(bytes);
       assert.deepEqual(read, await (binary ? original.dwgEditor : original.dxfEditor).read(bytes));
@@ -144,6 +155,9 @@ export { createSession, toPNG, fromBytes, dxf };
       const expected = original[key](bytes, change, read);
       assert.deepEqual(editor.edit(bytes, change, read), expected);
       assert.deepEqual(api[key](bytes, change, read), expected);
+      // Reads not made by this editor use the ordinary record path.
+      const external = await (binary ? original.dwgEditor : original.dxfEditor).read(bytes);
+      assert.deepEqual(api[key](bytes, change, external), expected);
     }
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
     const pictures = [api.toSVG(sheet, { layout: "A" })];
@@ -169,6 +183,8 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "output",
+    "rewrite_dxf",
+    "rewrite_dwg",
     "scalar",
     "render",
     "dwg",
@@ -223,6 +239,36 @@ export default sheet.build();
   // PDF workers never import the drawing. Preload the same observer in
   // those processes too, only for this throwaway CLI invocation.
   const trace = pathToFileURL(join(project, "trace.mjs")).href;
+
+  // Exercise the packaged worker's stdin and its dedicated answer channel.
+  for (const type of ["dxf", "dwg"]) {
+    write("calls", "");
+    const name = "input." + type;
+    const options = { geometry: true, fieldText: true, olePictures: true };
+
+    const job = spawnSync(
+      process.execPath,
+      ["--import", trace, join(installed, "cli/dist/read-child.js"), name, JSON.stringify(options)],
+      {
+        cwd: project,
+        input: readFileSync(join(project, name)),
+        stdio: ["pipe", "ignore", "pipe", "pipe"],
+        timeout: 30000,
+      },
+    );
+
+    assert.ifError(job.error);
+    assert.equal(job.status, 0, String(job.stderr));
+    assert.deepEqual(JSON.parse(String(job.output[3])), JSON.parse(read(type + ".json")));
+    assert.ok(
+      read("calls")
+        .split("\n")
+        .includes("tsdraft_import_" + type + "_with"),
+      type + " worker skipped Blood",
+    );
+  }
+
+  write("calls", "");
 
   // Use the installed entry and real stdio. Every request here completes
   // synchronously so closing stdin cannot cancel a pending worker operation.

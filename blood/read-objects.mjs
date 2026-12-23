@@ -1,11 +1,11 @@
 // The snapshot is the file reader. Restore only the parts of a live
 // DrawingRead which cannot survive serialization (notably shared points).
 import { isBoolean, isPlainRecord, isString } from "../src/guards.ts";
+import { canonicalHandle } from "../src/read/model.ts";
 import { isProxy } from "./dwg-snapshot.mjs";
 import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
 
 const utf8 = new TextEncoder();
-const editApplication = utf8.encode("TSDRAFT");
 const mb = 1024 * 1024;
 const bufferPrototype = globalThis.Buffer?.prototype;
 
@@ -34,20 +34,6 @@ function bytesOf(input, dwg) {
     return;
 
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-}
-
-// The DXF snapshot does not inventory marks and edit XRECORDs yet. Check
-// for the application name without decoding a second copy of the file.
-function marked(file) {
-  for (
-    let i = file.indexOf(editApplication[0]);
-    i >= 0;
-    i = file.indexOf(editApplication[0], i + 1)
-  ) {
-    if (editApplication.every((c, j) => c === file[i + j])) return true;
-  }
-
-  return false;
 }
 
 function dictionary(value) {
@@ -210,6 +196,18 @@ function restore(read, dwg) {
   dictionary(read.unread.malformed);
 
   if (!dwg) {
+    // Different dictionary entries can name the same XRECORD. Each
+    // keeps its own spelling of the handle, but shares the additions.
+    const records = new Map();
+
+    for (const edit of read.edits) {
+      const key = canonicalHandle(edit.handle);
+      const held = records.get(key);
+
+      if (held) edit.additions = held;
+      else records.set(key, edit.additions);
+    }
+
     for (const list of [
       read.layers,
       read.linetypes,
@@ -236,7 +234,7 @@ function restore(read, dwg) {
 export function readObject(call, input, options, dwg = false) {
   const file = bytesOf(input, dwg);
 
-  if (!file || (!dwg && marked(file))) return;
+  if (!file) return;
   const symbol = dwg ? "tsdraft_import_dwg" : "tsdraft_import_dxf";
   let json;
 

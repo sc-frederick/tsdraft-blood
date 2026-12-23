@@ -2,6 +2,7 @@
 // drawings. Keep that distinction at the boundary, including reference maps
 // and the dictionary prototypes of the returned picture.
 import { isPlainRecord, isString } from "../src/guards.ts";
+import { layerKey } from "../src/layers.ts";
 import { leaderTargets } from "../src/picture-marks.ts";
 import { READ_FORMAT } from "../src/read/model.ts";
 import { isProxy, readBytes } from "./dwg-snapshot.mjs";
@@ -27,11 +28,170 @@ function picture(data) {
   return result;
 }
 
+const decline = Symbol("live read fallback");
+const wrapper = new Set(["read", "xrefs", "images", "underlays", "pageSizes"]);
+
+function dictionary(value) {
+  if (!isProxy || isProxy(value) || !isPlainRecord(value)) throw decline;
+
+  return value;
+}
+
+// Page lookup uses own keys, including ones JSON would leave out. Check
+// the complete map before looking at a single page or its dimensions.
+function pages(value, budget) {
+  if (value === undefined || !Object.keys(dictionary(value)).length) return;
+
+  const bytes = readBytes(value);
+
+  if (!bytes || (budget && (budget.left -= bytes.length) < 0)) throw decline;
+
+  for (const byPage of Object.values(value)) {
+    for (const size of Object.values(dictionary(byPage))) {
+      if (
+        !Array.isArray(size) ||
+        size.length !== 2 ||
+        !size.every((n) => Number.isFinite(n) && n > 0)
+      )
+        throw decline;
+    }
+  }
+
+  return value;
+}
+
+// walkXrefs gives every CLI attachment the entire name dictionary,
+// including itself. Only the listed links, minus nested overlays, form
+// the picture's tree. Leave real cycles and shared conversions to the
+// live identity cache. Never serialize the caller's graph wholesale.
+function attachments(host, library, reference, mode) {
+  if (library === undefined) return;
+  const seen = new Set();
+  const maps = new Map();
+  const budget = { left: max };
+
+  function entries(map) {
+    if (maps.has(map)) return maps.get(map);
+    const names = Object.keys(dictionary(map));
+
+    if (names.length > 256) throw decline;
+    const keyed = new Map();
+
+    for (const name of names) {
+      if (name.length > 2049) throw decline;
+      const key = layerKey(name);
+
+      if (keyed.has(key)) throw decline;
+      keyed.set(key, { name, used: false });
+    }
+
+    maps.set(map, keyed);
+
+    return keyed;
+  }
+
+  function visit(parent, map, depth) {
+    if (map === undefined) return;
+    const given = entries(map);
+
+    if (!given.size) return;
+
+    if (!parent || !Array.isArray(parent.xrefs)) throw decline;
+    const listed = new Set();
+
+    for (const item of parent.xrefs) {
+      if (!isString(item.name) || item.name.length > 2049) throw decline;
+
+      const key = layerKey(item.name);
+
+      if (!depth || !item.overlay) listed.add(key);
+      else if (mode === "dimensions" && given.has(key)) throw decline;
+    }
+
+    const result = Object.create(null);
+
+    for (const [key, match] of given) {
+      if (!listed.has(key)) continue;
+      match.used = true;
+      const { name } = match;
+      const entry = dictionary(map[name]);
+      const wrapped = Object.hasOwn(entry, "read");
+
+      if (wrapped && Object.keys(entry).some((k) => !wrapper.has(k))) throw decline;
+      const read = wrapped ? entry.read : entry;
+
+      if (depth >= 16 || seen.size >= 256 || read === host || seen.has(read)) throw decline;
+      seen.add(read);
+      // Validate each read separately so hidden style metrics and unknown
+      // undefined properties in a child cannot disappear into the request.
+      const bytes = readSource(read, reference);
+
+      if (!bytes || (budget.left -= bytes.length) < 0) throw decline;
+
+      if (mode === "text") {
+        // Preview targets are keyed by entity identity. The wire format
+        // only carries those for the host, whose handles have one scope.
+        for (const space of [read.model, ...read.blocks, ...read.layouts])
+          if (space.entities?.some((e) => leaderTargets.has(e))) throw decline;
+      }
+
+      const child = { read };
+
+      if (wrapped) {
+        child.pageSizes = pages(entry.pageSizes, budget);
+        child.xrefs = visit(read, entry.xrefs, depth + 1);
+
+        if (mode === "render" && (entry.images !== undefined || entry.underlays !== undefined)) {
+          const files = fileMap({ images: entry.images, underlays: entry.underlays });
+
+          if ((budget.left -= files.length) < 0) throw decline;
+          Object.assign(child, JSON.parse(files));
+        }
+      }
+
+      result[name] = child;
+    }
+
+    return Object.keys(result).length ? result : undefined;
+  }
+
+  const tree = visit(host, library, 0);
+
+  // Unlike display, the dimension check consults every given read for
+  // geometry it could not locate, even if an insert never draws it.
+  if (mode === "dimensions") {
+    for (const map of maps.values())
+      for (const entry of map.values()) if (!entry.used) throw decline;
+  }
+
+  return tree;
+}
+
+const inspection = new Set([
+  "xrefs",
+  "pageSizes",
+  "file",
+  "images",
+  "underlays",
+  "shx",
+  "drawNoPlot",
+  "handles",
+  "drawn",
+  "added",
+  "scale",
+  "units",
+  "checkLeaderTips",
+  "leaderTipTolerance",
+  "warnOnScreening",
+]);
+
 // Set membership is the only behavior used by the two inspectors.
 // A custom collection might implement different membership tests.
-function inspectionSettings(options, source) {
+function inspectionSettings(options, source, reference, dimensions) {
   if (isProxy?.(options) || !isPlainRecord(options)) return;
-  const copy = { ...options };
+  const copy = { __proto__: null, ...options };
+
+  if (Object.keys(copy).some((key) => !inspection.has(key))) return;
 
   for (const key of ["handles", "drawn", "added"]) {
     const set = copy[key];
@@ -49,12 +209,34 @@ function inspectionSettings(options, source) {
     copy[key] = [...Set.prototype.values.call(set)];
   }
 
-  // Live xrefs may have shared reads, file fonts and binary assets.
-  if (copy.xrefs !== undefined) return;
+  copy.xrefs = attachments(source, copy.xrefs, reference, dimensions ? "dimensions" : "text");
 
+  if (!dimensions && copy.xrefs) {
+    // The text walk ends at the host's direct references. Geometry
+    // checks can still see nested attachments through those inserts.
+    for (const entry of Object.values(copy.xrefs)) {
+      if (!entry.xrefs) continue;
+
+      if (
+        copy.scale ||
+        copy.checkLeaderTips ||
+        source.layouts.some((l) => l.entities?.length || l.viewports?.length)
+      )
+        throw decline;
+      delete entry.xrefs;
+    }
+  }
+
+  copy.pageSizes = pages(copy.pageSizes);
+
+  // The CLI passes its render options to both inspectors. Neither uses
+  // image bytes or shape files to judge the drawing.
+  delete copy.images;
+  delete copy.underlays;
+  delete copy.shx;
   delete copy._previewTargets;
 
-  if (source && copy.checkLeaderTips) {
+  if (source && !dimensions && copy.checkLeaderTips) {
     const targets = Object.create(null);
 
     for (const space of [source.model, ...source.layouts]) {
@@ -101,29 +283,44 @@ const display = new Set([
   "plotTransparency",
 ]);
 
-function presentation(options, format, live) {
+function presentation(options, format, source, reference) {
   if (isProxy?.(options) || !isPlainRecord(options)) return;
-  const { xrefs, assets, images, underlays, shx, pageSizes, ...style } = options;
+
+  const { xrefs, assets, images, underlays, shx, pageSizes, ...style } = {
+    __proto__: null,
+    ...options,
+  };
 
   if (Object.keys(style).some((key) => !display.has(key))) return;
 
-  if (style.layout !== undefined && !isString(style.layout)) return;
+  for (const key of ["layout", "file"]) {
+    if (Object.hasOwn(style, key) && style[key] !== undefined && !isString(style[key])) return;
+  }
 
-  if (style.file !== undefined && !isString(style.file)) return;
   const config = { format, ...style };
   const flags = readBytes(config, true);
 
   if (!flags || flags.length > 2 * 1024 * 1024) return;
 
-  if (live) {
-    if (xrefs !== undefined || assets !== undefined || pageSizes !== undefined) return;
+  if (source) {
+    if (assets !== undefined) return;
+    const library = attachments(source, xrefs, reference, "render");
+    const refs = library && readBytes(library, true);
 
-    const files =
-      images === undefined && underlays === undefined && shx === undefined
-        ? undefined
-        : fileMap({ images, underlays, shx });
+    if (library && !refs) return;
+    const sizes = pages(pageSizes);
+    let files;
 
-    return [undefined, config, files, flags];
+    if (images !== undefined || underlays !== undefined || shx !== undefined)
+      files = fileMap({ images, underlays, shx });
+
+    if (sizes) {
+      files = readBytes({ ...(files && JSON.parse(files)), pageSizes: sizes });
+
+      if (!files) return;
+    }
+
+    return [refs, config, files, flags];
   }
 
   if (
@@ -146,21 +343,15 @@ export function importedAPI(call, reference) {
 
     if (live) {
       try {
-        if (
-          !input ||
-          isProxy?.(input) ||
-          Object.getOwnPropertyDescriptor(input, "format")?.value !== READ_FORMAT
-        )
-          return;
-        request = presentation(options, format, true);
+        source = readSource(input, reference);
 
-        if (request) source = readSource(input, reference);
+        if (source) request = presentation(options, format, input, reference);
       } catch {
         return;
       }
     } else {
       if (asJSON(input)) source = input;
-      request = presentation(options, format, false);
+      request = presentation(options, format);
     }
 
     if (source && request) {
@@ -186,7 +377,8 @@ export function importedAPI(call, reference) {
     try {
       source = live ? readSource(input, reference) : asJSON(input) ? input : undefined;
 
-      if (source) fields = inspectionSettings(options, live && !dimensions ? input : undefined);
+      if (source)
+        fields = inspectionSettings(options, live ? input : undefined, reference, dimensions);
     } catch {
       // The original API owns all validation of non-data options.
     }

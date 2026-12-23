@@ -95,6 +95,24 @@ try {
   }
 }
 
+// Adding the first style to an existing drawing writes Standard as well.
+// Its dictionary order differs from the order of MLEADERSTYLE objects.
+{
+  const bytes = Buffer.from(toDXF(createDrawing().line([0, 0], [1, 1]).build()));
+  const read = await dxfEditor.read(bytes);
+  const style = { textHeight: 0.1, arrowSize: 0.1, landing: 0.2, gap: 0.05 };
+
+  const edit = editDrawing({ file: "notes.dxf", name: "Leaders", sha256: read.sha256 }, (e) =>
+    e.model((m) => {
+      m.leaderStyle({ name: "NOTES", ...style });
+      m.layer("0", () => m.leader("OWN", { style: "NOTES", at: [10, 10], to: [5, 5] }));
+    }),
+  ).build(read);
+
+  const written = dxfEditor.edit(bytes, edit, read);
+  await compare("edited leader style dictionary", written);
+}
+
 const notes = createDrawing();
 
 for (const [i, columns] of [

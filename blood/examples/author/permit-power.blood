@@ -1,0 +1,232 @@
+// E-101. The floor device schedules drive both the symbol placement
+// and the wiring. All routing uses local model inches.
+namespace tsdraft.author
+
+priv struct PermitDevice {
+    at: tsdraft.Point
+    block: str
+    angle: f64
+    circuit: str
+    tag: str
+    group: str
+}
+
+priv fn outlet(at: tsdraft.Point, move block: str, angle: f64, move circuit: str,
+    move tag: str, move group: str) -> PermitDevice {
+    PermitDevice { at, block:move block, angle, circuit:move circuit, tag:move tag, group:move group }
+}
+
+priv fn permit_switch(block: str) -> bool { block == "E-SWITCH" || block == "E-SWITCH3" }
+priv fn permit_receptacle(block: str) -> bool { block == "E-GFCI" || block == "E-DUPLEX" }
+
+priv fn permit_light(block: str) -> bool {
+    block == "E-CEILING" || block == "E-RECESSED" || block == "E-FAN" || block == "E-WALLLIGHT" || block == "E-EXHAUST"
+}
+
+priv fn permit_label_box(role: tsdraft.DrawingRole, at: tsdraft.Point, value: str, ratio: f64,
+    align: str) -> (f64,f64,f64,f64) fails { tsdraft.DrawingError } {
+    let h = ratio*role.height
+    let w = role.length(value)?*h/role.height
+    let x = if align == "center" { at.x-w*0.5 } else if align == "right" { at.x-w } else { at.x }
+    (x,at.y,x+w,at.y+h)
+}
+
+priv fn permit_hits(taken: [(f64,f64,f64,f64)], box: (f64,f64,f64,f64)) -> bool {
+    let (a,b,c,e) = box
+    for (left,bottom,right,top) in taken {
+        if left < c && a < right && bottom < e && b < top { return true }
+    }
+    false
+}
+
+// Keep the home run and its label clear of equipment and earlier labels.
+priv fn permit_home(mut d: tsdraft.DrawingBuilder, ratio: f64, from: tsdraft.Point, panel: tsdraft.Point,
+    text: str, role: tsdraft.DrawingRole, mut taken: Vec<(f64,f64,f64,f64)>) fails { tsdraft.DrawingError } {
+    let length = from.distance_to(panel)
+    if length < ratio*0.3 { return }
+    let x = (panel.x-from.x)/length
+    let y = (panel.y-from.y)/length
+    let h = role.height*ratio
+    let g = ratio*0.04
+    let tip = from
+    let at = from
+    let align = "left"
+    let box = (0.0f64,0.0f64,0.0f64,0.0f64)
+    for reach in [0.42f64,0.6,0.8] {
+        tip = p(from.x+x*(ratio*reach),from.y+y*(ratio*reach))
+        let right = if x < 0.0 { -g } else { g }
+        for (dx,dy) in [(right,g),(-right,g),(g,-g-h),(-g,-g-h)] {
+            let pos = p(tip.x+dx,tip.y+dy)
+            let side = if dx < 0.0 { "right" } else { "left" }
+            let bounds = permit_label_box(role,pos,text,ratio,side)?
+            let free = !permit_hits(taken,bounds)
+            if free || dx == right && dy == g {
+                at = pos
+                align = move side
+                box = bounds
+            }
+            if free { break }
+        }
+        if !permit_hits(taken,box) { break }
+    }
+    let start = p(from.x+x*(ratio*0.1),from.y+y*(ratio*0.1))
+    d.line(start,tip)?
+    permit_arrowhead(mut d,tip,start,ratio*0.08)?
+    d.use_layer("E-ANNO-TEXT")?
+    permit_text(mut d,at,text,h,align)?
+    taken.push(box)
+    d.use_layer("E-POWR-CIRC")?
+}
+
+priv fn permit_wire(mut d: tsdraft.DrawingBuilder, origin: tsdraft.Point, ratio: f64,
+    a: tsdraft.Point, b: tsdraft.Point, bulge: f64, hidden: bool) fails { tsdraft.DrawingError } {
+    let start = floor_at(origin,a.x,a.y)
+    let end = floor_at(origin,b.x,b.y)
+    let length = start.distance_to(end)
+    let trim = ratio*0.1
+    let chord = length-2.0*trim
+    if chord <= length*0.05 { return }
+    let ux = (end.x-start.x)/length
+    let uy = (end.y-start.y)/length
+    let first = p(start.x+ux*trim,start.y+uy*trim)
+    let last = p(end.x-ux*trim,end.y-uy*trim)
+    let sag = (bulge*chord).min(ratio*(if hidden { 0.14 } else { 0.12 }))
+    let r = chord*chord/4.0/(2.0*sag)+sag/2.0
+    let center = p((first.x+last.x)/2.0+uy*(r-sag),(first.y+last.y)/2.0-ux*(r-sag))
+    let opts = tsdraft.ArcOptions {}
+    if hidden { opts.linetype = .Some("HIDDEN") }
+    d.arc(center,r,center.angle_to(last)*180.0/std.f64.PI,center.angle_to(first)*180.0/std.f64.PI,opts)?
+}
+
+priv fn permit_nearest(points: [tsdraft.Point], at: tsdraft.Point) -> u64 {
+    let best = 0u64
+    let length = 1e100
+    for i in 0..points.len() {
+        let distance = points[i].distance_to(at)
+        if distance < length { best = i; length = distance }
+    }
+    best
+}
+
+// Wire lights in nearest-neighbour order starting at their first switch.
+priv fn permit_switch_legs(mut d: tsdraft.DrawingBuilder, origin: tsdraft.Point, ratio: f64,
+    devices: [PermitDevice]) fails { tsdraft.DrawingError } {
+    let seen: Set<str> = Set.new()
+    for dev in devices {
+        if dev.group.is_empty() || !seen.insert("${dev.circuit}/${dev.group}") { continue }
+        let switches: Vec<tsdraft.Point> = []
+        let fixtures: Vec<tsdraft.Point> = []
+        for item in devices {
+            if item.circuit != dev.circuit || item.group != dev.group { continue }
+            if permit_switch(item.block) { switches.push(item.at) }
+            else if !permit_receptacle(item.block) { fixtures.push(item.at) }
+        }
+        if switches.is_empty() { continue }
+        let at = switches[0]
+        while !fixtures.is_empty() {
+            let i = permit_nearest(fixtures,at)
+            let next = fixtures.remove(i) ?? fail tsdraft.drawing_error("Missing light")
+            permit_wire(mut d,origin,ratio,at,next,0.18,true)?
+            at = next
+        }
+        for i in 1..switches.len() { permit_wire(mut d,origin,ratio,switches[0],switches[i],0.12,true)? }
+    }
+}
+
+// Grow a minimum spanning tree from the device closest to the panel.
+priv fn permit_tree(mut d: tsdraft.DrawingBuilder, origin: tsdraft.Point, ratio: f64,
+    move nodes: Vec<tsdraft.Point>, panel: tsdraft.Point) -> tsdraft.Point fails { tsdraft.DrawingError } {
+    let index = permit_nearest(nodes,panel)
+    let root = nodes.remove(index) ?? fail tsdraft.drawing_error("Empty branch circuit")
+    let tree: Vec<tsdraft.Point> = [root]
+    while !nodes.is_empty() {
+        let from = root
+        let best = 0u64
+        let length = 1e100
+        for a in tree {
+            let i = permit_nearest(nodes,a)
+            let distance = a.distance_to(nodes[i])
+            if distance < length { length = distance; best = i; from = a }
+        }
+        let to = nodes.remove(best) ?? fail tsdraft.drawing_error("Missing circuit node")
+        permit_wire(mut d,origin,ratio,from,to,0.15,false)?
+        tree.push(to)
+    }
+    root
+}
+
+priv fn permit_branches(mut d: tsdraft.DrawingBuilder, origin: tsdraft.Point, ratio: f64, devices: [PermitDevice],
+    circuits: [(str,str)], role: tsdraft.DrawingRole, mut taken: Vec<(f64,f64,f64,f64)>) fails { tsdraft.DrawingError } {
+    let panel = p(12.0,192.0)
+    for (key,label) in circuits {
+        let seen: Set<str> = Set.new()
+        let left: Vec<tsdraft.Point> = []
+        for item in devices {
+            if item.circuit != key || item.block == "E-PANEL" { continue }
+            if item.group.is_empty() || permit_switch(item.block) && seen.insert(item.group.clone()) { left.push(item.at) }
+        }
+        // Split at jumps greater than 25 feet. Each cluster gets a home run.
+        let start = 0u64
+        while start < left.len() {
+            let first = left[start]
+            start += 1
+            let cluster: Vec<tsdraft.Point> = [first]
+            let i = 0u64
+            while i < cluster.len() {
+                let j = left.len()
+                while j > start {
+                    j -= 1
+                    if cluster[i].distance_to(left[j]) <= 300.0 {
+                        let next = left.remove(j) ?? fail tsdraft.drawing_error("Missing outlet")
+                        cluster.push(next)
+                    }
+                }
+                i += 1
+            }
+            let root = permit_tree(mut d,origin,ratio,move cluster,panel)?
+            permit_home(mut d,ratio,floor_at(origin,root.x,root.y),floor_at(origin,panel.x,panel.y),label,role,mut taken)?
+        }
+    }
+}
+
+priv fn permit_power(mut d: tsdraft.DrawingBuilder, origin: tsdraft.Point, ratio: f64,
+    rooms: [(tsdraft.Point,str,f64)], devices: [PermitDevice], circuits: [(str,str)]) fails { tsdraft.DrawingError } {
+    let note = tsdraft.DrawingRole.new("Arial",0.09375)?
+    let small = tsdraft.DrawingRole.new("Arial",0.0625)?
+    let taken: Vec<(f64,f64,f64,f64)> = []
+    d.use_layer("E-BASE")?
+    for (pos,name,width) in rooms {
+        let at = floor_at(origin,pos.x,pos.y)
+        if width >= ratio*(note.length(name)?+0.1) { permit_text(mut d,at,name,ratio*note.height,"center")? }
+        taken.push(permit_label_box(note,at,name,ratio,"center")?)
+    }
+    for item in devices {
+        let at = floor_at(origin,item.at.x,item.at.y)
+        let block = item.block.clone()
+        let r = ratio*(if block == "E-FAN" { 0.3 } else { 0.12 })
+        taken.push((at.x-r,at.y-r,at.x+r,at.y+r))
+        if item.circuit.is_empty() { d.use_layer("E-ANNO-TEXT")? }
+        else if permit_receptacle(block) || block == "E-220" || block == "E-PANEL" || block == "E-DISC" { d.use_layer("E-POWR")? }
+        else { d.use_layer("E-LITE")? }
+        permit_symbol(mut d,block,at,ratio,item.angle)?
+    }
+    d.use_layer("E-ANNO-TEXT")?
+    for item in devices {
+        if item.tag.is_empty() { continue }
+        let switch = permit_switch(item.block)
+        let (dx,dy) = if switch { (0.07f64,0.03f64) }
+            else if item.angle.abs() == 90.0 { (0.13f64,-0.03f64) } else { (0.12f64,0.06f64) }
+        let pos = floor_at(origin,item.at.x+ratio*dx,item.at.y+ratio*dy)
+        permit_text(mut d,pos,item.tag,small.height*ratio)?
+        if !switch { taken.push(permit_label_box(small,pos,item.tag,ratio,"left")?) }
+    }
+    for item in devices {
+        if permit_light(item.block) && !item.group.is_empty() && item.group.len() <= 2 {
+            let pos = floor_at(origin,item.at.x+ratio*0.1,item.at.y-ratio*0.16)
+            permit_text(mut d,pos,item.group,small.height*ratio)?
+        }
+    }
+    d.use_layer("E-POWR-CIRC")?
+    permit_switch_legs(mut d,origin,ratio,devices)?
+    permit_branches(mut d,origin,ratio,devices,circuits,small,mut taken)?
+}

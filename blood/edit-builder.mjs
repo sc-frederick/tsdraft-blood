@@ -279,7 +279,7 @@ function header(source, send) {
   return { format: EDIT_FORMAT, file, sha256: hash.toLowerCase(), name };
 }
 
-export function editBuilderAPI(call) {
+export function editBuilderAPI(call, Builder) {
   function editDrawing(source, edit = () => {}) {
     return {
       source,
@@ -338,7 +338,7 @@ export function editBuilderAPI(call) {
           }
 
           file ??= fileTables(r);
-          const d = createDrawingInFile({ units, standard: source.standard }, file);
+          const d = createDrawingInFile({ units, standard: source.standard }, file, Builder);
           Object.defineProperty(d, "layout", {
             value: () => fail("layout: an edit adds no layout. " + advice),
           });

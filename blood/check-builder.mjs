@@ -2,14 +2,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
+import { sitePlan, standard } from "../examples/site-plan.ts";
 import { bulgeThrough } from "../src/polylines.ts";
 import { createDrawing, fromJSON, toJSON } from "../src/index.ts";
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/author"));
 
 function compare(d, ...args) {
+  compareDrawing(d.build(), ...args);
+}
+
+function compareDrawing(expected, ...args) {
   const json = execFileSync(binary, args, { encoding: "utf8" });
-  const expected = d.build();
   assert.deepStrictEqual(fromJSON(json), expected);
   assert.equal(json, toJSON(expected));
   execFileSync(resolve(import.meta.dirname, "dist/tsdraft-blood"), ["shape", "-"], { input: json });
@@ -164,6 +168,7 @@ function catalog() {
     mask: { color: 4, offsetFactor: 1.2 },
   });
   d.patterns([{ name: "BARS", lines: [{ angle: 0, base: [0, 0], offset: [0, 0.25] }] }]);
+  d.patterns("*PAVING, Running bond\n0,0,0,0,0.5\n90,0,0,0.5,0.5,0.5,-0.5");
   d.hatch(points, { pattern: { name: "bars", scale: 2 } });
   d.hatch(points, { gradient: { name: "linear", color: [40, 50, 220], tint: 0.4 } });
   d.wipeout(points);
@@ -180,6 +185,24 @@ function catalog() {
     rows: [["1", { text: "WATER", color: 5 }]],
     rowHeights: [null],
   });
+  d.table({
+    style: "schedule",
+    at: [20, 4],
+    columns: [3, 3],
+    header: [{ text: "NOTES", columnSpan: 2 }, null],
+    rows: [
+      [{ text: "P-1", rowSpan: 2 }, "TEST"],
+      [null, "FLUSH"],
+    ],
+  });
+  d.leaderStyle({ name: "CALLOUT", textHeight: 0.15, arrowSize: 0.1, landing: 0.2, gap: 0.05 });
+  d.leader("BOTH SIDES", {
+    style: "CALLOUT",
+    at: [12, 2],
+    to: [10, 0],
+    toFarSide: [18, 1],
+    shaft: "curved",
+  });
   d.layout("PLAN", { paper: "ARCH D" }, (sheet) => {
     sheet.viewport([1, 1], 34, 22, {
       center: [20, 10],
@@ -194,10 +217,29 @@ function catalog() {
   compare(d, "catalog");
 }
 
+function siteTag() {
+  const d = createDrawing({ standard, units: "ft", pointStyle: { figure: "cross", size: 1 } });
+  d.block("SITE NOTE", {}, () =>
+    d.attribute("NOTE", [0, 0], { kind: "paragraph", role: "note", width: 2, value: "NOTES" }),
+  );
+  d.layout("C-102", { sheetFormat: "arch-d" }, () => {
+    d.layer("C-ANNO-TEXT", () =>
+      d.insert("SITE NOTE", [1, 20], { attributes: { NOTE: "FIELD VERIFY\nBEFORE EXCAVATION" } }),
+    );
+  });
+  compare(d, "site-tag");
+}
+
 plate();
+
+siteTag();
 
 legacy();
 
 catalog();
 
-console.log("Native authoring matches tsdraft for R12, R2018, and the entity catalog.");
+for (const scale of ["1in-10ft", "1in-20ft"]) {
+  compareDrawing(sitePlan(scale).drawing, "site", scale);
+}
+
+console.log("Native authoring matches R12, R2018, the entity catalog and both site-plan scales.");

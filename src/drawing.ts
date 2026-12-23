@@ -32,6 +32,7 @@ import {
   arrowheadEntityHandle,
   dimensionAngle,
   dimensionDrawnProblem,
+  isDimension,
   pictureHandleList,
   pictureOwner,
   validDimensionPictureHandles,
@@ -2005,11 +2006,12 @@ export function leaderAsDrawn(
 export function createDrawingInFile(
   options: { readonly units: Units; readonly standard?: Standard | undefined },
   file: FileDefinitions,
+  Builder: typeof DrawingBuilder = DrawingBuilder,
 ): DrawingBuilder<"R2018", number, undefined, string, string> {
   const own: DrawingOptions<"R2018", number, undefined> = { units: options.units };
   fileDefinitionsOf.set(own, { file, standard: options.standard });
 
-  return new DrawingBuilder<"R2018", number, undefined, string, string>(own);
+  return new Builder<"R2018", number, undefined, string, string>(own);
 }
 
 /** A standard's entry named `Standard`, which is a firm's file's own and no new drawing's. */
@@ -3735,10 +3737,17 @@ type GeometryArgument =
   | string
   | boolean;
 
+interface InsertGiven extends EntityGiven {
+  readonly scale?: unknown;
+  readonly rotation?: number;
+  readonly attributes?: unknown;
+}
+
 interface GeometryContext {
   readonly pattern?: (name: string) => HatchPattern | undefined;
   readonly textStyle?: (name: string) => TextStyle | undefined;
   readonly tableStyle?: TableStyle;
+  readonly dimensionStyle?: DimensionStyle;
   readonly textStyles?: readonly TextStyle[];
   readonly blocks?: readonly string[];
   readonly leaderStyle?: (name: string) => LeaderStyle | undefined;
@@ -3757,6 +3766,7 @@ type MakeGeometry = (
 
 interface GeometryMaker {
   readonly make: MakeGeometry;
+  readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
   readonly calls: readonly Method[];
 }
 
@@ -4016,10 +4026,12 @@ export class DrawingBuilder<
   readonly #file: FileKeys | undefined;
   #current = "0";
   readonly #geometry: MakeGeometry | undefined;
+  readonly #dimensionProblem: typeof dimensionDrawnProblem;
 
   constructor(options: DrawingOptions<V, S, Z, D> = {}) {
     const geometry = geometryMakers.get(new.target);
     this.#geometry = geometry?.make;
+    this.#dimensionProblem = geometry?.dimensionDrawnProblem ?? dimensionDrawnProblem;
     const units = options.units ?? "in";
 
     if (!UNITS.includes(units)) throw new Error(`Unknown units: ${JSON.stringify(units)}`);
@@ -6115,45 +6127,18 @@ export class DrawingBuilder<
     return this.#add("insert", options, undefined, () => this.#placed(block, at, options));
   }
 
-  /** Checks an insert of a block or an xref, and returns it on the current layer. */
-  #placed(
-    block: unknown,
-    at: Point,
-    options: {
-      readonly scale?: unknown;
-      readonly view?: unknown;
-      readonly rotation?: number;
-      readonly attributes?: unknown;
-      readonly id?: unknown;
-    },
-  ): Insert {
-    if (this.dxf === "R12") refuse("block", R12_ONLY.blocks);
-    const requested: unknown = block;
+  /** The block's placement, before resolving its attributes and their handles. */
+  #positioned(name: string, placed: Block | undefined, at: Point, options: InsertGiven): Insert {
+    if (this.#geometry && !this.#standard) {
+      const result = this.#geometry("insert", this.dxf, this.#current, [name, at], options);
 
-    if (!isString(requested)) return refuse("undefined-block", "A block is named by a string");
-    const nameProblem = blockNameProblem(requested);
-
-    if (nameProblem)
-      refuse("undefined-block", `Block ${JSON.stringify(requested)}: ${nameProblem}`);
-
-    if (this.#open && layerAuditKey(this.#open.name) === layerAuditKey(requested)) {
-      refuse("block-cycle", blockCycleProblem([this.#open.name, this.#open.name]));
-    }
-
-    const xref = this.#xrefs.get(layerKey(requested));
-    const placed = this.#blocks.get(layerKey(requested));
-
-    if (!placed && !xref) {
-      refuse(
-        "undefined-block",
-        `${undefinedBlockProblem(requested)}. Define it with block() or xref() first`,
-      );
+      if (result?.kind === "insert") return result;
     }
 
     let insert: Insert = {
       kind: "insert",
       layer: this.#current,
-      block: (placed ?? xref)!.name,
+      block: name,
       at: pt(at),
     };
 
@@ -6191,6 +6176,36 @@ export class DrawingBuilder<
     const rotation = kept(options.rotation ?? 0, "rotation");
 
     if (rotation !== 0) insert = { ...insert, rotation };
+
+    return insert;
+  }
+
+  /** Checks an insert of a block or an xref, and returns it on the current layer. */
+  #placed(block: unknown, at: Point, options: InsertGiven): Insert {
+    if (this.dxf === "R12") refuse("block", R12_ONLY.blocks);
+    const requested: unknown = block;
+
+    if (!isString(requested)) return refuse("undefined-block", "A block is named by a string");
+    const nameProblem = blockNameProblem(requested);
+
+    if (nameProblem)
+      refuse("undefined-block", `Block ${JSON.stringify(requested)}: ${nameProblem}`);
+
+    if (this.#open && layerAuditKey(this.#open.name) === layerAuditKey(requested)) {
+      refuse("block-cycle", blockCycleProblem([this.#open.name, this.#open.name]));
+    }
+
+    const xref = this.#xrefs.get(layerKey(requested));
+    const placed = this.#blocks.get(layerKey(requested));
+
+    if (!placed && !xref) {
+      refuse(
+        "undefined-block",
+        `${undefinedBlockProblem(requested)}. Define it with block() or xref() first`,
+      );
+    }
+
+    let insert = this.#positioned((placed ?? xref)!.name, placed, at, options);
     const set: unknown = options.attributes;
 
     if (set !== undefined && (!isObjectOrArray(set) || Array.isArray(set))) {
@@ -6529,11 +6544,16 @@ export class DrawingBuilder<
         return angle === 0 ? dimension : { ...dimension, angle };
       };
 
-      return this.#dimension(o, (style, text) => ({
-        ...linear(style),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "linearDimension",
+        this.#geometry && [from, to, line],
+        o,
+        (style, text) => ({
+          ...linear(style),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6572,16 +6592,21 @@ export class DrawingBuilder<
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as AlignedDimensionOptions | undefined;
 
-      return this.#dimension(o, (style, text) => ({
-        kind: "aligned-dimension",
-        layer: this.#current,
-        style,
-        from: pt(from),
-        to: pt(to),
-        offset: kept(offset, "offset"),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "alignedDimension",
+        this.#geometry && [from, to, offset],
+        o,
+        (style, text) => ({
+          kind: "aligned-dimension",
+          layer: this.#current,
+          style,
+          from: pt(from),
+          to: pt(to),
+          offset: kept(offset, "offset"),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6668,6 +6693,8 @@ export class DrawingBuilder<
   ): this {
     return this.#add("joggedRadiusDimension", options, undefined, () =>
       this.#dimension(
+        "joggedRadiusDimension",
+        this.#geometry && [center, point, start, jog],
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
         options as JoggedRadiusDimensionOptions | undefined,
@@ -6720,16 +6747,21 @@ export class DrawingBuilder<
     return this.#add("angularDimension", options, undefined, () =>
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
-      this.#dimension(options as AngularDimensionOptions | undefined, (style, text) => ({
-        kind: "angular-dimension",
-        layer: this.#current,
-        style,
-        vertex: pt(vertex),
-        from: pt(from),
-        to: pt(to),
-        at: pt(at),
-        ...text,
-      })),
+      this.#dimension(
+        "angularDimension",
+        this.#geometry && [vertex, from, to, at],
+        options as AngularDimensionOptions | undefined,
+        (style, text) => ({
+          kind: "angular-dimension",
+          layer: this.#current,
+          style,
+          vertex: pt(vertex),
+          from: pt(from),
+          to: pt(to),
+          at: pt(at),
+          ...text,
+        }),
+      ),
     );
   }
 
@@ -6769,6 +6801,8 @@ export class DrawingBuilder<
   ): this {
     return this.#add("arcLengthDimension", options, undefined, () =>
       this.#dimension(
+        "arcLengthDimension",
+        this.#geometry && [center, radius, startAngle, endAngle, at],
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
         options as ArcLengthDimensionOptions | undefined,
@@ -6824,17 +6858,22 @@ export class DrawingBuilder<
       if (axis !== "x" && axis !== "y") refuse("dimension", ORDINATE_AXIS);
       const origin = o?.origin ?? [0, 0];
 
-      return this.#dimension(o, (style, text) => ({
-        kind: "ordinate-dimension",
-        layer: this.#current,
-        style,
-        axis,
-        origin: pt(origin),
-        feature: pt(feature),
-        leaderEnd: pt(leaderEnd),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "ordinateDimension",
+        this.#geometry && [feature, leaderEnd],
+        o,
+        (style, text) => ({
+          kind: "ordinate-dimension",
+          layer: this.#current,
+          style,
+          axis,
+          origin: pt(origin),
+          feature: pt(feature),
+          leaderEnd: pt(leaderEnd),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6844,28 +6883,41 @@ export class DrawingBuilder<
     center: Point,
     point: Point,
     options: unknown,
-  ): RadiusDimension | DiameterDimension {
+  ): Dimension {
     // SAFETY: the other types of the options are messages that make a literal a compile error; a
     // value of any shape is checked field by field, as one from plain JavaScript is.
     const o = options as RadiusDimensionOptions | undefined;
     // SAFETY: `kept` refuses a value that is not a finite number.
     const along = o?.textFromCenter as number | undefined;
 
-    return this.#dimension(o, (style, text) => {
-      const dimension = { kind, layer: this.#current, style, center: pt(center), point: pt(point) };
+    return this.#dimension(
+      kind === "radius-dimension" ? "radiusDimension" : "diameterDimension",
+      this.#geometry && [center, point],
+      o,
+      (style, text) => {
+        const dimension = {
+          kind,
+          layer: this.#current,
+          style,
+          center: pt(center),
+          point: pt(point),
+        };
 
-      const placed =
-        along === undefined
-          ? dimension
-          : { ...dimension, textFromCenter: kept(along, "textFromCenter") };
+        const placed =
+          along === undefined
+            ? dimension
+            : { ...dimension, textFromCenter: kept(along, "textFromCenter") };
 
-      // SAFETY: `kind` is one of the two, whose dimensions have the same fields.
-      return { ...placed, ...text } as RadiusDimension | DiameterDimension;
-    });
+        // SAFETY: `kind` is one of the two, whose dimensions have the same fields.
+        return { ...placed, ...text } as RadiusDimension | DiameterDimension;
+      },
+    );
   }
 
   /** Checks what a dimension names and what it measures, and returns the dimension `make` gives. */
-  #dimension<D extends Dimension>(
+  #dimension(
+    method: string,
+    args: readonly GeometryArgument[] | undefined,
     options:
       | {
           readonly style?: unknown;
@@ -6877,8 +6929,11 @@ export class DrawingBuilder<
           readonly textPlacement?: DimensionStyle["textPlacement"];
         }
       | undefined,
-    make: (style: string, text: { readonly text?: string; readonly textBelow?: string }) => D,
-  ): D {
+    make: (
+      style: string,
+      text: { readonly text?: string; readonly textBelow?: string },
+    ) => Dimension,
+  ): Dimension {
     if (this.dxf === "R12") refuse("dimension", R12_ONLY.dimensions);
 
     if (this.#open) refuse("dimension", DIMENSION_IN_BLOCK);
@@ -6947,16 +7002,24 @@ export class DrawingBuilder<
       if (problem) refuse("dimension", problem);
     }
 
-    const made = {
-      ...make(style!.name, texts),
-      ...(isNumber(scale) && { scale }),
-      ...(textPlacement !== undefined && { textPlacement }),
-    };
+    const prepared =
+      this.#geometry && args
+        ? this.#geometry(method, this.dxf, this.#current, args, options, { dimensionStyle: style! })
+        : undefined;
+
+    const made =
+      prepared && isDimension(prepared)
+        ? prepared
+        : {
+            ...make(style!.name, texts),
+            ...(isNumber(scale) && { scale }),
+            ...(textPlacement !== undefined && { textPlacement }),
+          };
 
     const textStyle =
       style!.textStyle === undefined ? undefined : this.#textStyles.get(layerKey(style!.textStyle));
 
-    const problem = dimensionDrawnProblem(made, style!, textStyle);
+    const problem = this.#dimensionProblem(made, style!, textStyle);
 
     if (problem) refuse("dimension", problem);
     // The block of the dimension's picture takes handles from its id, or else from its place.

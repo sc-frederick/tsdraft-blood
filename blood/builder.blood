@@ -27,6 +27,7 @@ pub struct LayerOptions {
 }
 
 priv struct AuthorSpace {
+    priv sheet: AuthorSheet = AuthorSheet {}
     priv name: str = ""
     priv previous: str = "0"
     priv paper: str = ""
@@ -39,9 +40,11 @@ priv struct AuthorSpace {
     priv tags: Map<str, bool> = Map.new()
     priv ids: Map<str, str> = Map.new()
     priv claimed: Vec<str> = []
+    priv handles: Vec<u64> = []
 }
 
 pub struct DrawingBuilder {
+    priv standard: Option<AuthorStandard> = .None
     priv units: str
     priv dxf: str
     priv scale: str
@@ -54,7 +57,8 @@ pub struct DrawingBuilder {
     priv records: Map<str, str> = Map.new()
     priv layers: Map<str, LayerOptions> = Map.new()
     priv ids: Set<str> = Set.new()
-    priv tags: Map<str, bool> = Map.new()
+    priv handles: Map<u64, str> = Map.new()
+    priv tags: Map<str, Map<str, bool>> = Map.new()
     priv model: Vec<str> = []
     priv space: AuthorSpace = AuthorSpace {}
 }
@@ -254,16 +258,20 @@ pub fn DrawingBuilder.on_layer(mut d: DrawingBuilder, name: str, draw: (mut Draw
     draw(mut d)?
 }
 
-priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, viewport: bool, line: Option<str>) fails { DrawingError } {
+priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, viewport: bool,
+    line: Option<str>, owner: AuthorOwner = .Entity) fails { DrawingError } {
+    let view_id = false
     if id is .Some(name) {
-        if name.is_empty() || name.len() > 64 { fail drawing_error("An id needs 1 to 64 characters") }
-        for c in name.chars() {
-            if !author_word(c) && c != 46 { fail drawing_error("Invalid id $name") }
-        }
+        let issue = rule_id(name)
+        if !issue.is_empty() { fail drawing_error(issue) }
         let key = author_key(name)
         if d.ids.contains(key) { fail drawing_error("Duplicate id $name") }
+        view_id = viewport && d.names.contains("views/$key")
     }
+    let taken = author_entity_handles(mut d, id, owner, view_id)?
+    errdefer { author_release(mut d, taken) }
     author_keep_line(mut d, line)?
+    author_keep(mut d,taken)
     if id is .Some(name) {
         let key = author_key(name)
         let _ = d.ids.insert(key.clone())
@@ -280,6 +288,7 @@ priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, v
 priv fn author_discard_space(mut d: DrawingBuilder) {
     if d.space.name.is_empty() { return }
     for key in d.space.claimed { let _ = d.ids.remove(key) }
+    for h in d.space.handles { let _ = d.handles.remove(h) }
     d.current = d.space.previous.clone()
     d.space = AuthorSpace {}
 }
@@ -305,7 +314,8 @@ pub fn DrawingBuilder.begin_block(mut d: DrawingBuilder, name: str, base: Point 
     if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
     let first = author_definition(d, "blocks", name, false)?
     let _ = author_point(base)?
-    d.space = AuthorSpace { name: move first, previous: d.current.clone(), base }
+    let handles = author_space_handles(mut d, first, false)?
+    d.space = AuthorSpace { name: move first, previous: d.current.clone(), base, handles: move handles }
     d.current = "0"
 }
 
@@ -319,7 +329,7 @@ pub fn DrawingBuilder.end_block(mut d: DrawingBuilder) fails { DrawingError } {
     out.push("}")
     let name = d.space.name.clone()
     let key = author_key(name)
-    for tag in d.space.tags.keys_view() { d.tags.insert("$key/$tag", d.space.tags.lookup(tag) ?? false) }
+    if !d.space.tags.is_empty() { d.tags.insert(move key, d.space.tags.clone()) }
     author_store_record(mut d, "blocks", name, move out)
     d.current = d.space.previous.clone()
     d.space = AuthorSpace {}
@@ -333,7 +343,9 @@ priv fn author_check_tag(d: DrawingBuilder, tag: str) fails { DrawingError } {
     }
 }
 
-priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move record: str) {
+priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move record: str) fails { DrawingError } {
+    let name = d.space.name.clone()
+    author_definition_handle(mut d,name,tag)?
     d.space.tags.insert(tag.clone(), paragraph)
     d.space.attributes.push(move record)
 }
@@ -345,8 +357,10 @@ priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, 
     let tags: Vec<str> = []
     for tag in values.keys_view() { tags.push(tag.clone()) }
     tags.sort()
+    let defined = d.tags.get_view(key)
     for tag in tags {
-        let .Some(paragraph) = d.tags.lookup("$key/$tag") else { fail drawing_error("No attribute $tag in $block") }
+        let .Some(group) = defined else { fail drawing_error("No attribute $tag in $block") }
+        let .Some(paragraph) = group.lookup(tag) else { fail drawing_error("No attribute $tag in $block") }
         let s = values.lookup(tag) ?? ""
         author_field(mut out, tag, author_text(s, paragraph && !leader)?)
     }
@@ -360,7 +374,8 @@ pub fn DrawingBuilder.begin_layout(mut d: DrawingBuilder, name: str, paper: str,
     let first = author_definition(d, "layouts", name, false)?
     let _ = author_paper(paper)?
     if plot_style is .Some(plot) { author_plot(plot)? }
-    d.space = AuthorSpace { name: move first, previous: d.current.clone(), paper: paper.clone(), plot: plot_style.clone() }
+    let handles = author_space_handles(mut d, first, true)?
+    d.space = AuthorSpace { name: move first, previous: d.current.clone(), paper: paper.clone(), plot: plot_style.clone(), handles: move handles }
     d.current = "0"
 }
 
@@ -371,6 +386,7 @@ pub fn DrawingBuilder.sheet_size(d: DrawingBuilder) -> Point fails { DrawingErro
 
 pub fn DrawingBuilder.end_layout(mut d: DrawingBuilder) fails { DrawingError } {
     author_require_sheet(d)?
+    author_finish_sheet(mut d)?
     let out = "{"
     author_field(mut out, "entities", author_array(d.space.entities))
     if !d.space.links.is_empty() { author_field(mut out, "links", author_array(d.space.links)) }

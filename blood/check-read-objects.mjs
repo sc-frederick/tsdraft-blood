@@ -5,10 +5,12 @@ import { readFileSync } from "node:fs";
 import {
   checkDrawingRead,
   createDrawing,
+  dxfEditor,
   editDrawing,
   editPreview,
   fromJSON,
   inspectReadText,
+  markUnchanged,
   readDWG,
   readDXF,
   readPicture,
@@ -49,6 +51,129 @@ function identities(expected, actual, label) {
   visit(expected, actual);
 }
 
+// Use the ordinary editor to produce both the original and replacement
+// records. Passing the snapshot back to it must give identical file bytes.
+async function revisions(compare) {
+  const drawing = createDrawing();
+  drawing.text([0, 0], "TSDRAFT");
+  drawing.layout("Sheet1", { paper: "ARCH D" }, () => drawing.line([1, 1], [2, 2]));
+  const source = toDXF(drawing.build());
+  await compare("literal application name", source, { geometry: true });
+  let bytes = Buffer.from(source);
+  let prior;
+
+  for (const [name, x] of [
+    ["rev", 4],
+    ["other", 6],
+    ["rev", 8],
+  ]) {
+    const held = Buffer.from(bytes);
+    const { actual, expected } = await compare("before " + x, bytes, { geometry: true });
+
+    const plan = editDrawing({ name, file: "notes.dxf", sha256: actual.sha256 }, (e) => {
+      e.model((m) => m.layer("0", () => m.line([1, 2], [x, 3], { id: "line" })));
+      e.layout("Sheet1", (p) => p.layer("0", () => p.circle([x, 2], 1, { id: "circle" })));
+    }).build(expected);
+
+    const out = dxfEditor.edit(bytes, plan, actual);
+    assert.deepStrictEqual(out, dxfEditor.edit(bytes, plan, expected));
+    assert.deepStrictEqual(Buffer.from(bytes), held);
+    bytes = out;
+    const before = Buffer.from(bytes);
+    await compare("edit census " + x, bytes);
+
+    const { actual: next, expected: original } = await compare("edit geometry " + x, bytes, {
+      geometry: true,
+      fieldText: true,
+      olePictures: true,
+    });
+
+    await compare("edit selection " + x, bytes, { geometry: true, only: { layouts: ["Sheet1"] } });
+    const entry = next.edits.find((edit) => edit.name === "rev");
+
+    if (prior) assert.deepStrictEqual(entry, prior);
+    prior = entry;
+
+    for (const space of [next.model, ...next.layouts]) {
+      for (const entity of space.entities) {
+        if (!entity.mark) continue;
+        assert.ok(markUnchanged(entity));
+        assert.equal(entity.mark.handle, entity.handle);
+      }
+    }
+
+    const again = (await compare("independent read " + x, bytes, { geometry: true })).actual;
+    again.edits[0].additions[0].id = "changed";
+    again.model.entities.find((e) => e.mark).mark.hash = "";
+    assert.deepStrictEqual(next, original);
+    assert.deepStrictEqual(Buffer.from(bytes), before);
+  }
+}
+
+async function marks(compare, call) {
+  const start = "0\nSECTION\n2\nENTITIES\n";
+  const objects = "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n";
+  const end = "0\nENDSEC\n0\nEOF\n";
+  const mark = "1001\nTSDRAFT\n1000\n1\n1000\nrev\n1000\nid\n1000\n01f\n1000\nhash\n";
+  const line = start + "0\nLINE\n5\n01f\n";
+
+  for (const data of [
+    "1001\nTSDRAFT\n",
+    mark.replace("TSDRAFT", "tsDraft"),
+    mark.replace("TSDRAFT", "TſDRAFT"),
+    mark.replace("01f", "not hex"),
+    mark.replace("1000\nhash", "1004\nFF"),
+    mark + "999\nextra\n",
+    mark + "1001\nOTHER\n1000\nextra\n",
+    mark + mark,
+  ])
+    await compare("entity xdata " + data, line + data + end, { geometry: true });
+
+  const sheet =
+    "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n0\nBLOCK_RECORD\n5\nA\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n" +
+    start +
+    "0\nINSERT\n5\n01f\n330\nA\n67\n1\n2\nTest\n66\n1\n" +
+    mark +
+    "0\nATTRIB\n5\n20\n2\nTAG\n1\nOK\n" +
+    mark.replace("01f", "20") +
+    "0\nSEQEND\n" +
+    objects +
+    "0\nLAYOUT\n100\nAcDbLayout\n1\nS1\n71\n1\n330\nA\n" +
+    end;
+
+  await compare("marked layout insert census", sheet);
+  const { actual } = await compare("marked layout insert and attribute", sheet, { geometry: true });
+  const layout = actual.layouts[0];
+  assert.equal(layout.inserts[0].mark, layout.entities[0].mark);
+  assert.equal(layout.entities[0].attributes[0].mark.handle, "20");
+  const misplaced = sheet.replace("330\nA\n67\n1", "330\n0000000000000000A");
+  await compare("invalid paper owner", misplaced, { geometry: true });
+
+  const root = line + mark + objects + "0\nDICTIONARY\n5\n0A\n3\nTSDRAFT\n350\n00b\n";
+  const entries = "0\nDICTIONARY\n5\nB\n3\nrev\\U+002D1\n350\n00c\n3\nalias\n360\nC\n";
+
+  const record =
+    "0\nXRECORD\n5\n0C\n102\n{ACAD_REACTORS\n330\nA\n102\n}\n330\n0B\n" +
+    "1\nid\n2\n\u00a0001f \n1\nskip\n2\nxyz\n2\nD\n1\nlast\n2\nD\n";
+
+  const history = root + entries + record + end;
+  const { actual: read } = await compare("aliased record with reactor", history);
+  assert.equal(read.edits[0].additions, read.edits[1].additions);
+  assert.equal(read.edits[0].handle, "00C");
+  assert.equal(read.edits[0].additions[0].handle, "1F");
+  await compare("owner mismatch", history.replace("330\n0B", "330\nA"));
+  await compare("invalid owner", history.replace("330\n0B", "330\n0000000000000000B"));
+  await compare("unrelated dictionary", history.replace("3\nTSDRAFT", "3\nOTHER"));
+  await compare("interrupted entry", history.replace("350\n00b", "999\ncomment\n350\n00b"));
+
+  for (const ambiguous of [
+    root + entries + record + record + end,
+    root + entries + entries + record + end,
+    root + "3\nACAD_TABLESTYLE\n350\nB\n" + entries + record + end,
+  ])
+    assert.equal(readObject(call, ambiguous, { geometry: true }), undefined);
+}
+
 export async function checkReadObjects(call, examples = false) {
   async function compare(label, input, options, dwg = false) {
     const expected = await (dwg ? readDWG : readDXF)(input, options);
@@ -61,6 +186,8 @@ export async function checkReadObjects(call, examples = false) {
     return { actual, expected };
   }
 
+  await revisions(compare);
+  await marks(compare, call);
   const old = createDrawing({ dxf: "R12" });
   old.line([0, 0], [1, 2]);
   old.text([1, 1], "Lot 3");
@@ -243,7 +370,6 @@ export async function checkReadObjects(call, examples = false) {
     undefined,
   );
   assert.equal(readObject(never, text, {}, true), undefined);
-  assert.equal(readObject(never, start + "0\nLINE\n1001\nTSDRAFT\n" + end), undefined);
   assert.equal(
     readObject(call, text, { geometry: true, only: { layouts: ["missing"] } }),
     undefined,

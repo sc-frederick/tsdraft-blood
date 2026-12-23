@@ -281,6 +281,71 @@ function pages() {
   };
 }
 
+/** Points just under an axis, which are written as on it: a zero with a sign would turn them round. */
+function signs() {
+  const under = -1e-7;
+
+  const entities = [
+    { kind: "aligned-dimension", from: [0, 0], to: [-5, under], offset: 1 },
+    { kind: "aligned-dimension", from: [9, 0], to: [under, under], offset: -1, textAt: [4, under] },
+    { kind: "linear-dimension", from: [0, under], to: [-5, 0], line: [0, under], angle: under },
+    { kind: "radius-dimension", center: [0, 0], point: [-3, under] },
+    { kind: "diameter-dimension", center: [0, 0], point: [-2, under] },
+    { kind: "angular-dimension", vertex: [0, 0], from: [-2, under], to: [0, 2], at: [-1, 1] },
+    {
+      kind: "arc-length-dimension",
+      center: [0, 0],
+      radius: 2,
+      startAngle: 90,
+      endAngle: 180,
+      at: [-2, 2],
+    },
+    {
+      kind: "ordinate-dimension",
+      origin: [0, 0],
+      feature: [-3, under],
+      leaderEnd: [-5, under],
+      axis: "y",
+    },
+  ];
+
+  return drawing(
+    arrowheads.map((arrowhead) => ({ ...sizes, name: arrowhead, arrowhead })),
+    arrowheads.flatMap((style, i) =>
+      entities.map((entity) => ({ ...entity, style, id: `${entity.kind}-${i}-${entity.offset}` })),
+    ),
+  );
+}
+
+/** A line drawn against its angle, with a corner of an arrowhead halfway between two last digits. */
+function halfway() {
+  return drawing(
+    [
+      {
+        ...sizes,
+        name: "D",
+        arrowSize: 0.505951,
+        extensionOffset: 0,
+        extensionBeyond: 0,
+        textGap: 0,
+      },
+    ],
+    [
+      {
+        kind: "linear-dimension",
+        style: "D",
+        scale: 1.5,
+        text: "W",
+        from: [-3.375, -4.875],
+        to: [-3.875, 0.376058],
+        line: [3.125, -6.26411],
+        textAt: [-7.701837, -10.25],
+        textMove: "free",
+      },
+    ],
+  );
+}
+
 /** Drawings each writer draws. */
 export function dimensionCases() {
   return {
@@ -293,6 +358,8 @@ export function dimensionCases() {
     "attributes in cells": cells(),
     "fitted cells": fitted(),
     "images and pages": pages(),
+    "points just under an axis": signs(),
+    "a corner halfway between digits": halfway(),
   };
 }
 

@@ -1,0 +1,145 @@
+namespace tsdraft
+
+priv struct AuthorSheet {
+    format: str = ""
+    title: bool = false
+    number: str = ""
+    label: str = ""
+    mixed: bool = false
+    scale_tags: Vec<str> = []
+    title_index: u64 = 0
+}
+
+@derive(Copy)
+pub struct SheetZone {
+    pub left: f64
+    pub bottom: f64
+    pub right: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub struct ViewportOptions {
+    pub id: Option<str> = .None
+    pub frozen_layers: Option<Vec<str>> = .None
+    pub twist: Option<f64> = .None
+}
+
+pub fn DrawingBuilder.begin_standard_layout(mut d: DrawingBuilder,name: str,format: str = "") fails { DrawingError } {
+    let (id,json) = author_standard_entry(d,"sheetFormats",format)?
+    let doc = read_json(json)?
+    let .Some(s) = d.standard else { fail drawing_error("Missing standard") }
+    let audit = standard_name(name).audit
+    for key in d.names.keys_view() {
+        if !key.starts_with("layouts/") { continue }
+        if s.single { fail drawing_error("This standard allows one sheet per file") }
+        if standard_name(d.names.get_cloned(key) ?? "").audit == audit { fail drawing_error("Duplicate layout name") }
+    }
+    let table = cad_str(doc.root(),"plotStyle",s.plot)
+    let plot: Option<str> = if table == "monochrome.ctb" { .None } else { .Some(move table) }
+    d.begin_layout(name,cad_str(doc.root(),"paper"),plot)?
+    d.space.sheet.format = move id
+}
+
+pub fn DrawingBuilder.standard_layout(mut d: DrawingBuilder,name: str,format: str,
+    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
+    d.begin_standard_layout(name,format)?
+    errdefer { author_discard_space(mut d) }
+    draw(mut d)?
+    d.end_layout()?
+}
+
+priv fn author_sheet_format(d: DrawingBuilder) -> str fails { DrawingError } {
+    author_require_sheet(d)?
+    if d.space.sheet.format.is_empty() { fail drawing_error("Open a standard layout first") }
+    let (_,json) = author_standard_entry(d,"sheetFormats",d.space.sheet.format)?
+    json
+}
+
+pub fn DrawingBuilder.zone(d: DrawingBuilder,name: str) -> SheetZone fails { DrawingError } {
+    author_require_sheet(d)?
+    if d.space.sheet.format.is_empty() { fail drawing_error("Open a standard layout first") }
+    d.standard_zone(d.space.sheet.format,name)?
+}
+
+/// Query a zone before opening a sheet, for sizing model geometry.
+pub fn DrawingBuilder.standard_zone(d: DrawingBuilder, sheet_format: str, name: str) -> SheetZone fails { DrawingError } {
+    let (_,json) = author_standard_entry(d,"sheetFormats",sheet_format)?
+    let format = read_json(json)?
+    let zones = cad_field(format.root(),"zones")
+    let it = zones.fields()
+    while it.next(zones) is .Some(f) {
+        if standard_key("zones",f.key_str()) != standard_key("zones",name) { continue }
+        let left = cad_at(f.value,0)
+        let bottom = cad_at(f.value,1)
+        let right = cad_at(f.value,2)
+        let top = cad_at(f.value,3)
+        return SheetZone { left,bottom,right,top,width:right-left,height:top-bottom }
+    }
+    fail drawing_error("No zone $name in this sheet format")
+}
+
+/// A named view supplies the ratio, canonical id and default viewport id.
+/// The latter can be used once, even across multiple layouts.
+pub fn DrawingBuilder.standard_viewport(mut d: DrawingBuilder,view: str,corner: Point,width: f64,height: f64,center: Point,
+    options: ViewportOptions = ViewportOptions {}) fails { DrawingError } {
+    author_require_sheet(d)?
+    let v = author_declared_view(d,view)?
+    let (paper,_,_) = rule_paper(d.space.paper)
+    let ask = DxJson {}
+    ask.text("paper",paper)
+    ask.text("units",d.units)
+    ask.put("corner",author_point(corner)?)
+    ask.put("center",author_point(center)?)
+    ask.put("width",author_size(width,"width")?)
+    ask.put("height",author_size(height,"height")?)
+    ask.num("ratio",v.ratio)
+    if options.twist is .Some(turn) { ask.put("twist",author_number(turn)?) }
+    let doc = read_json(ask.json())?
+    let checked = read_json(lya_view(doc.root(),false)?)?
+    if checked.root().get("problem").is_some() { fail drawing_error(cad_str(checked.root(),"problem")) }
+    let item = Viewport { id:.Some(options.id.clone() ?? v.id.clone()),view:.Some(v.id.clone()),corner,width,height,center,
+        ratio:v.ratio,frozen_layers:options.frozen_layers.clone(),twist:options.twist }
+    if options.id.is_none() {
+        let key = author_key(v.id)
+        let shown = "shown/$key"
+        if d.ids.contains(shown) { fail drawing_error("Give this viewport an id of its own") }
+        // Temporarily lend the declaration's id to the normal viewport
+        // writer. A discarded sheet releases only the borrowed use.
+        let _ = d.ids.remove(key)
+        errdefer { let _ = d.ids.insert(key.clone()) }
+        d.viewport(move item)?
+        let last = d.space.claimed.len()-1
+        d.space.claimed[last] = shown.clone()
+        let _ = d.ids.insert(move shown)
+    } else { d.viewport(move item)? }
+    if d.space.sheet.label.is_empty() { d.space.sheet.label = v.label.clone() }
+    else if d.space.sheet.label != v.label { d.space.sheet.mixed = true }
+}
+
+priv fn author_finish_sheet(mut d: DrawingBuilder) fails { DrawingError } {
+    if d.space.sheet.format.is_empty() { return }
+    if d.standard is .Some(s) && s.single && d.space.sheet.number.is_empty() && !s.fields.contains("number") {
+        fail drawing_error("A sheet-per-file drawing requires a sheet number")
+    }
+    if d.space.sheet.scale_tags.is_empty() || d.space.sheet.label.is_empty() { return }
+    let label = if d.space.sheet.mixed { "AS NOTED" } else { d.space.sheet.label.clone() }
+    let i = d.space.sheet.title_index
+    let item = read_json(d.space.entities[i])?
+    let attrs = DxJson {}
+    if item.root().get("attributes") is .Some(values) {
+        let fields = values.fields()
+        while fields.next(values) is .Some(f) { attrs.put(f.key_str(),standard_raw(f.value)) }
+    }
+    for tag in d.space.sheet.scale_tags { attrs.text(tag,label) }
+    let insert = DxJson {}
+    let root = item.root()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !f.key_eq("attributes") { insert.put(f.key_str(),standard_raw(f.value)) }
+    }
+    insert.put("attributes",attrs.json())
+    let filled = read_json(insert.json())?
+    d.space.entities[i] = canonical_value(filled.root())?
+}

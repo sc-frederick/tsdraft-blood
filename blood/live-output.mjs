@@ -57,14 +57,19 @@ export function fileMap({ images, underlays, fonts, shx }) {
   }
 
   function encode(file) {
-    if (
-      !ArrayBuffer.isView(file) ||
-      !(file instanceof Uint8Array) ||
-      (left -= base64Length(file.byteLength)) < 0
-    )
-      throw unread;
+    // The renderer may never use a supplied asset. Reading a shadowed
+    // byte range here would invoke user code before the fallback.
+    if (!ArrayBuffer.isView(file)) throw unread;
+    const proto = Object.getPrototypeOf(file);
 
-    // Read the byte range itself, even when handed a Buffer subclass.
+    if (proto !== Uint8Array.prototype && proto !== globalThis.Buffer?.prototype) throw unread;
+
+    for (const key of ["buffer", "byteOffset", "byteLength"]) {
+      if (Object.hasOwn(file, key)) throw unread;
+    }
+
+    if ((left -= base64Length(file.byteLength)) < 0) throw unread;
+
     return base64(new Uint8Array(file.buffer, file.byteOffset, file.byteLength));
   }
 

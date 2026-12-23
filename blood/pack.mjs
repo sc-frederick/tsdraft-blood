@@ -20,10 +20,10 @@ const blood = import.meta.dirname;
 const root = dirname(blood);
 const output = join(blood, "dist");
 
-// Follow only the browser adapter's static imports and re-exports. Resolve
+// Follow static imports and re-exports from the Wasm and CLI adapters. Resolve
 // source imports to the same compiled modules as the public API.
 function copyAdapters(stage) {
-  const files = new Set(["blood/wasm.mjs"]);
+  const files = new Set(["blood/wasm.mjs", "blood/stream-read.mjs"]);
 
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
@@ -88,6 +88,16 @@ export const { ${overrides.join(", ")} } = engine;
   // private to the packaged CLI. Keep its original parser for inputs the
   // UTF-8 transport cannot express, such as unpaired UTF-16 surrogates.
   const cli = join(stage, "cli/dist");
+  writeFileSync(
+    join(cli, "read-built-in.js"),
+    `import { engine } from "../../blood/node.js";
+import { streamRead } from "../../blood/stream-read.mjs";
+export function readDrawingFile(chunks, name, options) {
+  const dwg = /\\.dwg$/i.test(name);
+  return streamRead(dwg ? engine.readDWG : engine.readDXF, chunks, options, dwg);
+}
+`,
+  );
   renameSync(join(cli, "cli-options.js"), join(cli, "reference-cli-options.js"));
   writeFileSync(
     join(cli, "cli-options.js"),

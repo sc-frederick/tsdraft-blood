@@ -541,14 +541,44 @@ for (const name of [...nested, ...Object.keys(tables), ...special, ...entities])
 
   put('    out.push("}")');
 
+  if (["HatchPattern", "LeaderStyle", "Leader", "TableStyle", "Table"].includes(name))
+    put("    author_validate_" + snake(name) + "(d, out)?");
+
+  if (name.endsWith("Dimension")) put("    author_validate_dimension(d, out)?");
+
   if (nestedRecord) put("    move out");
-  else if (group) put('    author_store_record(mut d, "' + group + '", o.name, move out)');
-  else if (name.endsWith("AttributeDefinition"))
-    put("    author_store_tag(mut d, o.tag, " + name.startsWith("Paragraph") + ", move out)");
+  else if (group) {
+    if (["dimensionStyles", "leaderStyles", "tableStyles", "xrefs"].includes(group)) {
+      const arrow = members.some(([field]) => field === "arrowhead")
+        ? 'o.arrowhead.clone() ?? ""'
+        : '""';
+
+      put('    author_style_handles(mut d, "' + group + '", o.name, ' + arrow + ")?");
+    }
+
+    put('    author_store_record(mut d, "' + group + '", o.name, move out)');
+  } else if (name.endsWith("AttributeDefinition"))
+    put("    author_store_tag(mut d, o.tag, " + name.startsWith("Paragraph") + ", move out)?");
   else if (name === "SheetLink") put("    d.space.links.push(move out)");
   else {
     const line = members.some(([field]) => field === "linetype") ? "o.linetype" : ".None";
-    put("    author_place(mut d, o.id, move out, " + (name === "Viewport") + ", " + line + ")?");
+
+    const owner = name.endsWith("Dimension")
+      ? ", .Dimension"
+      : name === "Image"
+        ? ", .Image"
+        : name === "Insert"
+          ? ", .Insert(o.block.clone())"
+          : "";
+
+    put(
+      "    author_place(mut d, o.id, move out, " +
+        (name === "Viewport") +
+        ", " +
+        line +
+        owner +
+        ")?",
+    );
   }
 
   put("}");

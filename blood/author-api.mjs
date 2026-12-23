@@ -4,6 +4,7 @@
 import { DrawingBuilder as StandardBuilder, registerGeometry } from "../src/drawing.ts";
 import { isNumber, isObjectOrArray, isString } from "../src/guards.ts";
 import { textFontOf } from "../src/text-font.ts";
+import { dimensionRules } from "./dimension-api.mjs";
 import { isProxy, readBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -46,7 +47,7 @@ function primitive(call, op, dxf, layer, args, options) {
   const data = new Uint8Array(64);
   const view = new DataView(data.buffer);
 
-  if (!point(view, 8, args[0])) return;
+  if (!point(view, 8, args[op === 135 ? 1 : 0])) return;
   let start;
   let end;
   const radius = args[1];
@@ -67,6 +68,21 @@ function primitive(call, op, dxf, layer, args, options) {
 
     if (rotation !== undefined && !isNumber(rotation)) return;
     view.setFloat64(24, rotation ?? 0, true);
+  } else if (op === 135) {
+    if (field(options, "view") !== undefined) return;
+    const scale = field(options, "scale");
+    const rotation = field(options, "rotation") ?? 0;
+
+    if (!isNumber(rotation)) return;
+
+    if (isNumber(scale) || scale === undefined) {
+      view.setFloat64(24, scale ?? 1, true);
+      view.setFloat64(32, scale ?? 1, true);
+    } else if (!point(view, 24, scale)) {
+      return;
+    }
+
+    view.setFloat64(40, rotation, true);
   } else {
     if (!point(view, 24, args[1]) || !isNumber(args[2])) return;
     view.setFloat64(40, args[2], true);
@@ -104,12 +120,23 @@ function primitive(call, op, dxf, layer, args, options) {
   const axis = [view.getFloat64(24, true), view.getFloat64(32, true)];
 
   if (op === 129) return { kind: "line", layer, from: center, to: axis };
+
+  if (op === 135) {
+    const insert = { kind: "insert", layer, block: args[0], at: center };
+
+    if (start !== 0) insert.scale = axis;
+
+    if (end !== 0) insert.rotation = end;
+
+    return insert;
+  }
+
   const ellipse = { kind: "ellipse", layer, center, majorAxis: axis, ratio: args[2] };
 
   return op === 133 ? ellipse : { ...ellipse, startParameter: start, endParameter: end };
 }
 
-const compact = { line: 129, circle: 130, arc: 131, point: 132, ellipse: 133 };
+const compact = { line: 129, circle: 130, arc: 131, point: 132, ellipse: 133, insert: 135 };
 
 export function authorAPI(call) {
   class DrawingBuilder extends StandardBuilder {}
@@ -144,6 +171,9 @@ export function authorAPI(call) {
 
         if (style) req.textStyle = style;
       }
+    } else if (context?.dimensionStyle) {
+      req.options = options ?? {};
+      req.dimensionStyle = context.dimensionStyle;
     } else if (context?.leaderStyle) {
       const name = field(options, "style");
 
@@ -184,7 +214,11 @@ export function authorAPI(call) {
   }
 
   prototypes.add(DrawingBuilder.prototype);
-  registerGeometry(DrawingBuilder, { make, calls: [createDrawing, DrawingBuilder] });
+  registerGeometry(DrawingBuilder, {
+    make,
+    ...dimensionRules(call),
+    calls: [createDrawing, DrawingBuilder],
+  });
 
   return { createDrawing, DrawingBuilder };
 }

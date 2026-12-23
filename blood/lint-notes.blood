@@ -214,7 +214,7 @@ priv fn lint_note_style(n: std.json.DocNode, leader: bool, mut index: LintIndex,
     if leader && lint_has(["open", "dot", "none"], arrow) && !index.names.contains("arrow/$arrow") {
         index.names.insert("arrow/$arrow", "")
         let block = "_$arrow"
-        for prefix in ["block", "block-begin", "block-end"] {
+        for prefix in BLOCK_HANDLE_PREFIXES {
             lint_claim("$prefix:$block", "the arrowhead ${std.json.encode(arrow)}", at, mut index, mut log)
         }
         let strokes: u64 = if arrow == "open" { 3 } else if arrow == "dot" { 2 } else { 0 }
@@ -236,12 +236,19 @@ priv fn lint_note_style(n: std.json.DocNode, leader: bool, mut index: LintIndex,
         return
     }
     let factors = index.style_factors.get_cloned(t.key) ?? LintPoint { x: 1.0, y: 0.0 }
-    let architectural = lint_str(n, "units") == "architectural"
     let font = index.ids.get_cloned("font/${t.key}") ?? 0
+    index.dims.insert(k.key.clone(), lint_dim_style(n, factors, font))
+}
+
+// What a sound style holds as written, with its text style's width factor and
+// lean, and the place of its font in RULE_FONTS.
+priv fn lint_dim_style(n: std.json.DocNode, factors: LintPoint, font: u64) -> LintDimStyle {
+    let arrow = lint_str(n, "arrowhead")
+    let architectural = lint_str(n, "units") == "architectural"
     let simple = factors.x >= 0.01 && factors.x <= 100.0 && factors.y.abs() <= 85.0
     let outside = !lint_has(["", "inside"], lint_str(n, "textFit"))
     let lead = if n.get("textMove").is_some() { lint_str(n, "textMove") == "leader" } else { lint_str(n, "textFit") == "leader" }
-    index.dims.insert(k.key.clone(), LintDimStyle {
+    LintDimStyle {
         height: lint_written(lint_num(n, "textHeight", 0.0)), arrow: lint_written(lint_num(n, "arrowSize", 0.0)),
         gap: lint_written(lint_num(n, "textGap", 0.0)), scale: lint_written(lint_num(n, "scale", 1.0)),
         measurement: lint_written(lint_num(n, "measurementScale", 1.0)), precision: lint_num(n, "precision", 0.0).to_u64(),
@@ -253,7 +260,7 @@ priv fn lint_note_style(n: std.json.DocNode, leader: bool, mut index: LintIndex,
         font, architectural, free: lint_str(n,"textMove") == "free", arc_symbol: lint_str(n, "arcSymbol") != "none",
         beyond: lint_written(lint_num(n, "extensionBeyond", 0.0)), symbol_before: cad_str(n, "arcSymbol", "before") == "before",
         angle_units: cad_str(n, "angleUnits", "degrees"), angle_precision: lint_num(n, "anglePrecision", 0.0).to_u64(),
-        angle_zeros: lint_str(n, "suppressAngleZeros"), zeros: lint_str(n, if architectural { "feetInchZeros" } else { "suppressZeros" }), simple })
+        angle_zeros: lint_str(n, "suppressAngleZeros"), zeros: lint_str(n, if architectural { "feetInchZeros" } else { "suppressZeros" }), simple }
 }
 
 priv fn lint_leader(n: std.json.DocNode, at: LintAt, index: LintIndex, mut log: LintLog) {
@@ -426,6 +433,27 @@ priv fn lint_measure(n: std.json.DocNode, aligned: bool, s: LintDimStyle, at: Li
     }
 }
 
+priv fn lint_dim_angle(n: std.json.DocNode) -> str {
+    let angle = lint_written(lint_num(n, "angle", 0.0))
+    if angle.abs() <= 360.0 { return "" }
+    "The angle a dimension measures along must be from -360 to 360 degrees, not ${model_number(angle)}. tsdraft takes no angle of more than a turn, so that one direction has one angle less than a turn. Give the same direction less a whole number of turns"
+}
+
+// What is wrong with a sound dimension as a sound style draws it.
+priv fn lint_dim_drawn(n: std.json.DocNode, kind: str, s: LintDimStyle, at: LintAt, mut log: LintLog) {
+    match kind {
+        "linear-dimension" | "aligned-dimension" => { lint_measure(n, kind == "aligned-dimension", s, at, mut log) },
+        "angular-dimension" | "arc-length-dimension" => {
+            let problem = lint_arc_dimension(n, kind == "angular-dimension", s, mut log)
+            lint_error(mut log, at, "dimension", problem)
+        },
+        "radius-dimension" | "diameter-dimension" | "jogged-radius-dimension" | "ordinate-dimension" => {
+            lint_other_measure(n, kind, s, at, mut log)
+        },
+        _ => { log.complete = false }
+    }
+}
+
 priv fn lint_dim_body(n: std.json.DocNode, kind: str, at: LintAt, sound: bool, mut index: LintIndex, mut log: LintLog) {
     if index.r12 { lint_error(mut log, at, "dimension", RULE_R12_DIMENSIONS); return }
     if at.field == "block" { lint_error(mut log, at, "dimension", RULE_DIMENSION_IN_BLOCK) }
@@ -448,10 +476,9 @@ priv fn lint_dim_body(n: std.json.DocNode, kind: str, at: LintAt, sound: bool, m
         let problem = lint_option(n, field)
         if !problem.is_empty() { lint_error(mut log, at, "dimension", problem); return }
     }
-    let angle = lint_written(lint_num(n, "angle", 0.0))
-    if sound && kind == "linear-dimension" && angle.abs() > 360.0 {
-        lint_error(mut log, at, "dimension", "The angle a dimension measures along must be from -360 to 360 degrees, not ${model_number(angle)}. tsdraft takes no angle of more than a turn, so that one direction has one angle less than a turn. Give the same direction less a whole number of turns")
-        return
+    if sound && kind == "linear-dimension" {
+        let problem = lint_dim_angle(n)
+        if !problem.is_empty() { lint_error(mut log, at, "dimension", problem); return }
     }
     if kind == "ordinate-dimension" && !lint_has(["x", "y"], lint_str(n, "axis")) {
         lint_error(mut log, at, "dimension", RULE_ORDINATE_AXIS)
@@ -462,13 +489,7 @@ priv fn lint_dim_body(n: std.json.DocNode, kind: str, at: LintAt, sound: bool, m
         let reads = 1 + (s.prefix.len() + s.suffix.len() + n.raw_bytes().len) / 16
         if reads > index.budget { log.complete = false; return }
         index.budget -= reads
-        if kind == "linear-dimension" || kind == "aligned-dimension" { lint_measure(n, kind == "aligned-dimension", s, at, mut log) }
-        else if kind == "radius-dimension" || kind == "jogged-radius-dimension" || kind == "diameter-dimension" || kind == "ordinate-dimension" {
-            lint_other_measure(n, kind, s, at, mut log)
-        } else if kind == "angular-dimension" || kind == "arc-length-dimension" {
-            let problem = lint_arc_dimension(n, kind == "angular-dimension", s, mut log)
-            lint_error(mut log, at, "dimension", problem)
-        } else { log.complete = false }
+        lint_dim_drawn(n, kind, s, at, mut log)
     }
 }
 
@@ -486,8 +507,7 @@ priv fn lint_dimension(n: std.json.DocNode, kind: str, at: LintAt, named: bool, 
         key = std.text.ascii_lower_str(id)
         what = "the picture of the dimension ${std.json.encode(id)}"
     } else if at.field == "layout" { what.push(" of layout ${std.json.encode(at.name)}") }
-    for part in ["record", "begin", "end", "extension-1", "extension-2", "dimension-line", "arrowhead-1", "arrowhead-2",
-        "text", "dimension-line-2", "dimension-line-3", "dimension-line-4", "leader-1", "leader-2", "text-below", "arc-1", "arc-2", "arc-3", "arc-4"] {
+    for part in DIMENSION_HANDLE_PARTS {
         let before = log.diagnostics.len()
         lint_claim("dimension-picture:$key/$part", what, at, mut index, mut log)
         if log.diagnostics.len() != before { break }

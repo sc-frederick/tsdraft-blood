@@ -1,0 +1,195 @@
+// Index a resolved standard once. Each entry retains its spelling and
+// its selected discipline's fields. Nothing is emitted until it is used.
+namespace tsdraft
+
+priv struct AuthorStandard {
+    paper: str
+    plot: str
+    single: bool
+    fields: Map<str,str> = Map.new()
+    entries: Map<str,(str,str)> = Map.new()
+    defaults: Map<str,str> = Map.new()
+}
+
+pub struct DrawingView {
+    pub id: str
+    pub scale: str
+    pub label: str
+    pub ratio: f64
+    priv paper_units: str
+    priv units: str
+}
+
+/// Convert a plotted length into drawing units, with or without a standard.
+pub fn from_paper(length: f64,paper_units: str,ratio: f64,units: str) -> f64 fails { DrawingError } {
+    author_choice("paper units",paper_units,["in","mm"])?
+    author_choice("units",units,["in","ft","mm","cm","m"])?
+    if !length.is_finite() || length < 0.0 { fail drawing_error("Invalid paper length") }
+    if !ratio.is_finite() || ratio <= 0.0 { fail drawing_error("Invalid view ratio") }
+    let x = lya_length(length,ratio,paper_units,units)
+    if !(x < 1e100) { fail drawing_error("Paper length exceeds drawing limits") }
+    if lint_written(x) == 0.0 { 0.0 } else { x }
+}
+
+pub fn DrawingView.paper(v: DrawingView, length: f64) -> f64 fails { DrawingError } {
+    from_paper(length,v.paper_units,v.ratio,v.units)?
+}
+
+priv fn author_selected(entry: std.json.DocNode, discipline: str) -> str {
+    let choices = entry.get("byDiscipline") ?? return standard_raw(entry)
+    // A missing discipline is an error only when this entry is used.
+    if discipline.is_empty() { return "" }
+    let chosen = choices.get(discipline) ?? return standard_raw(entry)
+    let out = DxJson {}
+    let fields = entry.fields()
+    while fields.next(entry) is .Some(f) {
+        let key = f.key_str()
+        if key != "byDiscipline" && chosen.get(key).is_none() { out.put(key,standard_raw(f.value)) }
+    }
+    let overrides = chosen.fields()
+    while overrides.next(chosen) is .Some(f) { out.put(f.key_str(),standard_raw(f.value)) }
+    out.json()
+}
+
+/// Start an R2018 drawing from the validated result of define_standard.
+/// Use standard_layer, view and role_text for standard-controlled records.
+pub fn DrawingBuilder.from_standard(resolved: std.json.Doc, options: DrawingOptions = DrawingOptions {},
+    discipline: str = "",fields: Map<str,str> = Map.new()) -> DrawingBuilder fails { DrawingError } {
+    if options.dxf != "R2018" || !options.linetypes.is_empty() || options.linetype_scale != 1.0 {
+        fail drawing_error("A standard requires R2018 and supplies the linetypes and scale")
+    }
+    let checked = read_standard(resolved)?
+    let doc = standard_parse(checked)?
+    let s = doc.root()
+    let data = AuthorStandard { paper: cad_str(s,"paperUnits"),plot: cad_str(s,"plotStyle"),
+        single: cad_str(s,"sheetFiles") == "sheet-per-file" }
+    let selected = ""
+    if !discipline.is_empty() {
+        let list = cad_field(s,"disciplines")
+        let it = list.fields()
+        while it.next(list) is .Some(item) {
+            if standard_key("disciplines",item.key_str()) == standard_key("disciplines",discipline) {
+                selected = item.key_str()
+                break
+            }
+        }
+        if selected.is_empty() { fail drawing_error("Unknown discipline $discipline") }
+        if !data.single { fail drawing_error("Only a sheet-per-file standard accepts a discipline") }
+    }
+    for section in ["layers","linetypes","pens","textRoles","dimensionStyles","leaderStyles","scales","sheetFormats","titleBlocks"] {
+        let list = cad_field(s,section)
+        let it = list.fields()
+        while it.next(list) is .Some(item) {
+            let key = standard_key(section,item.key_str())
+            data.entries.insert("$section/$key",(item.key_str(),author_selected(item.value,selected)))
+        }
+    }
+    data.defaults.insert("dimensionStyles",cad_str(s,"defaultDimensionStyle"))
+    data.defaults.insert("leaderStyles",cad_str(s,"defaultLeaderStyle"))
+    data.defaults.insert("sheetFormats",cad_str(s,"defaultSheetFormat"))
+    author_title_defaults(mut data,s,fields)?
+    let config = options.clone()
+    config.linetype_scale = cad_num(s,"linetypeScale",1.0)
+    let d = DrawingBuilder.new(config)?
+    d.standard = .Some(move data)
+    move d
+}
+
+priv fn author_standard_entry(d: DrawingBuilder, section: str, requested: str) -> (str,str) fails { DrawingError } {
+    let .Some(s) = d.standard else { fail drawing_error("This drawing has no standard") }
+    let name = if requested.is_empty() { s.defaults.get_cloned(section) ?? "" } else { requested.clone() }
+    let key = standard_key(section,name)
+    let .Some((id,value)) = s.entries.get_cloned("$section/$key") else { fail drawing_error("Unknown $section entry $name") }
+    if value.is_empty() { fail drawing_error("Select a discipline for $section entry $name") }
+    (move id,move value)
+}
+
+/// Resolve a pen for use in entity options.
+pub fn DrawingBuilder.standard_pen(d: DrawingBuilder, requested: str) -> Lineweight fails { DrawingError } {
+    let (_,text) = author_standard_entry(d,"pens",requested)?
+    let pen = read_json(text)?
+    .Mm(cad_num(pen.root(),"lineweight"))
+}
+
+/// Define a named standard linetype on first use and return its spelling.
+pub fn DrawingBuilder.standard_linetype(mut d: DrawingBuilder, requested: str) -> str fails { DrawingError } {
+    if author_key(requested) == "continuous" { return "Continuous" }
+    let (name,json) = author_standard_entry(d,"linetypes",requested)?
+    if d.names.contains(author_record_key("linetypes",name)) { return name }
+    let doc = read_json(json)?
+    let n = doc.root()
+    let pattern: Vec<f64> = []
+    let list = cad_field(n,"pattern")
+    let it = list.elems()
+    while it.next(list) is .Some(value) { pattern.push(value.as_f64() ?? fail drawing_error("Invalid line pattern")) }
+    d.linetype(Linetype { name: name.clone(),description: cad_str(n,"description"),pattern: move pattern })?
+    name
+}
+
+/// Define and select a layer, resolving its pen and linetype on first use.
+pub fn DrawingBuilder.standard_layer(mut d: DrawingBuilder, requested: str, options: LayerOptions = LayerOptions {}) fails { DrawingError } {
+    if options.color.is_some() || options.linetype.is_some() || options.lineweight.is_some() || options.plot.is_some() {
+        fail drawing_error("The standard supplies the layer properties")
+    }
+    let (name,json) = author_standard_entry(d,"layers",requested)?
+    let doc = read_json(json)?
+    let n = doc.root()
+    let layer = options.clone()
+    layer.color = .Some(cad_num(n,"color").to_u8())
+    layer.plot = .Some(cad_bool(n,"plot",true))
+    if n.get("pen").is_some() {
+        layer.lineweight = .Some(d.standard_pen(cad_str(n,"pen"))?)
+    }
+    layer.linetype = .Some(d.standard_linetype(cad_str(n,"linetype","Continuous"))?)
+    d.layer(name,layer)?
+    d.use_layer(name)?
+}
+
+priv fn author_view(d: DrawingBuilder,id: str,scale: str) -> DrawingView fails { DrawingError } {
+    let (name,json) = author_standard_entry(d,"scales",scale)?
+    let .Some(s) = d.standard else { fail drawing_error("Declare views with a standard") }
+    let doc = read_json(json)?
+    DrawingView { id:id.clone(),scale:move name,label:cad_str(doc.root(),"label"),ratio:cad_num(doc.root(),"ratio"),
+        paper_units:s.paper.clone(),units:d.units.clone() }
+}
+
+/// Reserve a drawing-wide id. A view is drawing metadata, never a JSON table.
+pub fn DrawingBuilder.view(mut d: DrawingBuilder, id: str, scale: str) -> DrawingView fails { DrawingError } {
+    let issue = rule_id(id)
+    if !issue.is_empty() { fail drawing_error(issue) }
+    let key = author_key(id)
+    if d.ids.contains(key) { fail drawing_error("Duplicate id $id") }
+    let view = author_view(d,id,scale)?
+    let _ = author_entity_handles(mut d,.Some(id.clone()),.Entity)?
+    let _ = d.ids.insert(key)
+    author_store_record(mut d,"views",id,view.scale.clone())
+    move view
+}
+
+priv fn author_declared_view(d: DrawingBuilder, id: str) -> DrawingView fails { DrawingError } {
+    let name = author_reference(d,"views",id)?
+    let scale = d.records.get_cloned(author_record_key("views",name)) ?? fail drawing_error("Missing scale for $name")
+    author_view(d,name,scale)?
+}
+
+pub fn DrawingBuilder.on_standard_layer(mut d: DrawingBuilder,name: str,
+    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError,E } {
+    let previous = d.current.clone()
+    d.standard_layer(name)?
+    defer { d.current = move previous }
+    draw(mut d)?
+}
+
+/// A block drawn in paper units scales uniformly in its declared view.
+pub fn DrawingBuilder.view_insert(mut d: DrawingBuilder,block: str,at: Point,view: str,
+    options: InsertOptions = InsertOptions {}) fails { DrawingError } {
+    if !d.space.name.is_empty() || options.scale.is_some() || options.view.is_some() {
+        fail drawing_error("A view insert is placed in model space at its view's scale")
+    }
+    let v = author_declared_view(d,view)?
+    let size = v.paper(1.0)?
+    let o = options.clone()
+    o.view = .Some(v.id.clone())
+    o.scale = .Some(xy(size,size))
+    d.insert(block,at,o)?
+}

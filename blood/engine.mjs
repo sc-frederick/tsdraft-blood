@@ -5,6 +5,7 @@ import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
 import { modelViews } from "./views.mjs";
+import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
@@ -52,6 +53,7 @@ import { pictureAPI } from "./picture-api.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
 import { authorAPI } from "./author-api.mjs";
+import { dimensionAPI } from "./dimension-api.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -109,6 +111,7 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_dimension",
   "tsdraft_author",
   "tsdraft_markup",
   "tsdraft_auxiliary",
@@ -183,6 +186,7 @@ export function createEngine(call) {
   }
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
+  const author = authorAPI(call);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
   const output = liveOutput(call, plots.deflatePDF);
@@ -230,11 +234,12 @@ export function createEngine(call) {
     ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
-    ...authorAPI(call),
+    ...dimensionAPI(call),
+    ...author,
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...pictureAPI(call),
-    ...editBuilderAPI(call),
+    ...editBuilderAPI(call, author.DrawingBuilder),
     ...additionsAPI(call),
     ...copyAPI(call),
     ...cliOptionsAPI(call),
@@ -294,17 +299,15 @@ export function createEngine(call) {
     dxfEditor: {
       ...tsdraft.dxfEditor,
       edit: editDxf,
-      read(bytes, only, blocks, fieldText) {
-        return readDXF(
-          bytes,
-          {
-            geometry: true,
-            ...(only !== undefined && { only }),
-            ...(blocks !== undefined && { blocks }),
-            ...(fieldText !== undefined && { fieldText }),
-          },
-          call,
-        );
+      async read(bytes, only, blocks, fieldText) {
+        const options = {
+          geometry: true,
+          ...(only !== undefined && { only }),
+          ...(blocks !== undefined && { blocks }),
+          ...(fieldText !== undefined && { fieldText }),
+        };
+
+        return readObject(call, bytes, options) ?? readDXF(bytes, options, call);
       },
     },
     async readDXF(input, options) {
@@ -338,6 +341,7 @@ export function createEngine(call) {
   };
 
   Object.assign(engine, outputAPI(call, engine), readAPI(call, engine), rewriteAPI(call, engine));
+  Object.assign(engine, liveRewriteAPI(call, engine));
   engine.dxfEditor.structure = engine.dxfStructure;
   registerAuditEditors(engine.dxfEditor, engine.dwgEditor);
 

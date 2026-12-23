@@ -34,12 +34,15 @@ import { checkPictureAPI } from "./check-picture-api.mjs";
 import { checkAuxiliaryAPI } from "./check-auxiliary-api.mjs";
 import { checkMarkupAPI } from "./check-markup-api.mjs";
 import { checkAuthorAPI } from "./check-author-api.mjs";
+import { checkDimensionAPI } from "./check-dimension-api.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
 import { checkReadObjects } from "./check-read-objects.mjs";
 import { checkSchedule } from "./check-schedule.mjs";
 import { checkReview } from "./check-review.mjs";
+import { checkLiveRewrite } from "./check-live-rewrite.mjs";
+import { checkStreamRead } from "./check-stream-read.mjs";
 import { checkImported } from "./check-imported.mjs";
 import { checkReadModel } from "./check-read-model.mjs";
 import { checkReadContainer } from "./check-read-container.mjs";
@@ -77,6 +80,8 @@ async function checkedEngine(call) {
   await checkReadModel(call);
   await checkReadObjects(call);
   await checkImported(call);
+  await checkStreamRead(call);
+  await checkLiveRewrite(call);
   await checkReview(call);
   await checkSchedule(call);
   await checkRewrite(call);
@@ -84,6 +89,7 @@ async function checkedEngine(call) {
   checkOutput(call);
   checkDWG(call);
   checkStandard(call);
+  checkDimensionAPI(call);
   checkAuthorAPI(call);
   await checkMarkupAPI(call);
   checkAuxiliaryAPI(call);
@@ -114,11 +120,14 @@ async function checkedEngine(call) {
   // Both leader lookups also exist on the host. Verify the final engine
   // dispatches them to Blood even when several adapters share a name.
   const scalar = [];
+  const built = [];
 
   const engine = tracedEngine((name, input, ...args) => {
     const result = call(name, input, ...args);
 
     if (name === "tsdraft_scalar" && result?.length) scalar.push(input[0]);
+
+    if (name === "tsdraft_author" && result?.length > 4) built.push(input[0]);
 
     return result;
   });
@@ -127,6 +136,18 @@ async function checkedEngine(call) {
   const tag = { kind: "line" };
   assert.deepEqual(engine.heldByBlock([tag]), reference.heldByBlock([tag]));
   assert.deepEqual(scalar, [6, 7]);
+
+  const drawing = reference.createDrawing({ units: "in" }).line([0, 0], [3, 4]).build();
+
+  const read = await engine.readDXF(new TextEncoder().encode(reference.toDXF(drawing)), {
+    geometry: true,
+  });
+
+  const header = { name: "new", file: "base.dxf", sha256: read.sha256 };
+  const revise = (e) => e.model((m) => m.layer("0", () => m.line([2, 3], [4, 5])));
+  const edit = engine.editDrawing(header, revise).build(read);
+  assert.deepEqual(built, [129], "edits must use the registered builder");
+  assert.deepEqual(edit, reference.editDrawing(header, revise).build(read));
 
   return engine;
 }
