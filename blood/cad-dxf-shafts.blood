@@ -1,0 +1,125 @@
+namespace tsdraft
+
+priv fn cad_arrow(s: std.json.DocNode) -> str fails { DrawingError } {
+    match cad_str(s, "arrowhead", "closed-filled") {
+        "closed-filled" => "",
+        "open" => "_Open",
+        "dot" => "_Dot",
+        "none" => "_None",
+        _ => { fail drawing_error("Invalid leader arrowhead") }
+    }
+}
+
+priv fn cad_arrow_block(mut w: CadFile, block: str) {
+    let record = cad_hash("block:", block)
+    let begin = cad_hash("block-begin:", block)
+    let end = cad_hash("block-end:", block)
+    cad_write_claim(mut w, record)
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_open_block(mut w, begin, record, block, false)
+    let count: u64 = match block { "_Dot" => 2, "_Open" => 3, _ => 0 }
+    for i in 0..count {
+        let handle = cad_hash("arrowhead:", if i == 0 { block } else { "$block/$i" })
+        cad_write_claim(mut w, handle)
+        if block == "_Dot" && i == 0 {
+            cad_write_group(mut w, 0, "LWPOLYLINE")
+            cad_write_group(mut w, 5, handle)
+            cad_write_group(mut w, 330, record)
+            cad_write_group(mut w, 100, "AcDbEntity")
+            cad_write_group(mut w, 8, "0")
+            cad_write_group(mut w, 6, "ByBlock")
+            cad_write_field(mut w, 62, 0.0)
+            cad_write_group(mut w, 100, "AcDbPolyline")
+            cad_write_field(mut w, 90, 2.0)
+            cad_write_field(mut w, 70, 1.0)
+            cad_write_field(mut w, 43, 0.5)
+            for x in [-0.25f64, 0.25] { cad_write_field(mut w, 10, x); cad_write_field(mut w, 20, 0.0); cad_write_field(mut w, 42, 1.0) }
+        } else {
+            let origin = GeoPoint { x: 0.0, y: 0.0 }
+            if block == "_Open" && i < 2 {
+                cad_arrow_line(mut w, handle, record, GeoPoint { x: -1.0, y: if i == 0 { 1.0/6.0 } else { -1.0/6.0 } }, origin)
+            } else {
+                cad_arrow_line(mut w, handle, record, GeoPoint { x: if block == "_Dot" { -0.5 } else { 0.0 }, y: 0.0 }, GeoPoint { x: -1.0, y: 0.0 })
+            }
+        }
+    }
+    cad_write_close_block(mut w, end, record, false)
+}
+
+// A curved leader uses the spline solver with unit endpoint derivatives
+// and chord-length knots. Its extents include the same 32 samples on
+// each span as the plotted curve, including any overshoot past a bend.
+priv fn cad_shaft_curve(points: [GeoPoint], start: GeoPoint, level: f64, mut box: GeoBox) fails { DrawingError } {
+    let samples: Vec<GeoPoint> = []
+    cad_shaft_samples(points,start,level,mut box,mut samples,false)?
+}
+
+priv fn cad_shaft_samples(points: [GeoPoint], start: GeoPoint, level: f64, mut box: GeoBox,
+    mut samples: Vec<GeoPoint>, collect: bool) fails { DrawingError } {
+    let fit: Vec<GeoPoint> = [points[0]]
+    let knots: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    for i in 1..points.len() {
+        let a = fit[fit.len()-1]
+        let b = points[i]
+        let distance = js_hypot(b.x-a.x, b.y-a.y)
+        if distance == 0.0 { continue }
+        if total+distance <= total { fail drawing_error("Lost precision in leader knot") }
+        total += distance
+        knots.push(total)
+        fit.push(b)
+    }
+    cad_include(mut box, fit[0])
+    let n = fit.len()-1
+    if collect { samples.reserve(1+32*n); samples.push(fit[0]) }
+    if n == 0 { return }
+    for _ in 0..3 { knots.push(total) }
+    let poles = Vec.filled(n+3, fit[0])
+    poles[1] = cad_shift(fit[0], start, knots[4]/3.0)
+    poles[n+1] = GeoPoint { x: fit[n].x-(total-knots[n+2])/3.0*level, y: fit[n].y }
+    poles[n+2] = fit[n]
+    if n > 1 {
+        let rows: Vec<CurveRow> = []
+        for i in 1..n {
+            let row = curve_interior(knots, i+3, CurvePoint { x: fit[i].x, y: fit[i].y })
+            if i == 1 { row.value.x -= row.before*poles[1].x; row.value.y -= row.before*poles[1].y }
+            if i == n-1 { row.value.x -= row.next*poles[n+1].x; row.value.y -= row.next*poles[n+1].y }
+            rows.push(row)
+        }
+        curve_solve(mut rows)
+        for i in 0..rows.len() { poles[i+2] = GeoPoint { x: rows[i].value.x, y: rows[i].value.y } }
+    }
+    let controls: Vec<CurvePole> = []
+    for p in poles { controls.push(CurvePole { x: p.x, y: p.y, w: 1.0 }) }
+    for span in 3..n+3 {
+        let a = knots[span]
+        let b = knots[span+1]
+        for step in 1..33 {
+            let t = a+(b-a)*step.to_f64()/32.0
+            let sample = curve_blossom(knots, controls, 3, span, t, t, 0)
+            if !sample.x.is_finite() || !sample.y.is_finite() { fail drawing_error("Invalid curved leader geometry") }
+            let pt = if step == 32 && span == n+2 { fit[n] } else { GeoPoint { x: sample.x, y: sample.y } }
+            cad_include(mut box, pt)
+            if collect { samples.push(pt) }
+        }
+    }
+}
+
+priv fn cad_arrow_line(mut w: CadFile, handle: str, record: str, a: GeoPoint, b: GeoPoint) {
+    cad_write_group(mut w, 0, "LINE")
+    cad_write_group(mut w, 5, handle)
+    cad_write_group(mut w, 330, record)
+    cad_write_group(mut w, 100, "AcDbEntity")
+    cad_write_group(mut w, 8, "0")
+    cad_write_group(mut w, 6, "ByBlock")
+    cad_write_field(mut w, 62, 0.0)
+    cad_write_field(mut w, 370, -2.0)
+    cad_write_group(mut w, 100, "AcDbLine")
+    cad_write_field(mut w, 10, a.x)
+    cad_write_field(mut w, 20, a.y)
+    cad_write_field(mut w, 30, 0.0)
+    cad_write_field(mut w, 11, b.x)
+    cad_write_field(mut w, 21, b.y)
+    cad_write_field(mut w, 31, 0.0)
+}

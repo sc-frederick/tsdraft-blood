@@ -1,0 +1,153 @@
+// Replacements exchange names with their backups. New files use an
+// exclusive rename. Retired plots move to the same private directory.
+// In all three cases the reverse operation restores the previous names.
+namespace tsdraft
+
+priv const JU_LOCK: str = ".tsdraft-update.lock"
+
+priv struct JobChange {
+    path: str
+    folder: str
+    leaf: str
+    slot: str
+    index: Option<u64>
+    prior: Option<std.sys.Stat>
+    digest: str
+    parent: Option<std.sys.FileId> = .None
+    staged: Option<std.sys.Stat> = .None
+    installed: Option<std.sys.Stat> = .None
+    backup: Option<std.sys.Stat> = .None
+    done: bool = false
+}
+
+priv struct JobFolder {
+    path: str
+    stat: std.sys.Stat
+}
+
+priv fn ju_changed(path: str) -> DrawingError { drawing_error("Job output changed during the update: $path") }
+
+priv fn ju_change(req: JobRequest, state: JobUpdate, mut rows: Vec<JobChange>, path: str, index: Option<u64>) fails { DrawingError } {
+    let parts = job_parts(path)?
+    if author_key(parts[0])==JU_LOCK { fail drawing_error("Reserved write lock path: $path") }
+    let record = path==RECORD_NAME
+    let prior = state.record
+    let digest = ""
+    if record {
+        if state.old is .Some(text) { digest = cw_hash(text) }
+    } else {
+        let full = std.path.join(req.out,path)
+        let i = state.paths.get_cloned(author_key(full)) ?? fail ju_changed(path)
+        if state.files[i].path!=full { fail ju_changed(path) }
+        prior = state.versions[i]
+        digest = state.files[i].sha256.clone() ?? ""
+    }
+    if index.is_none() && prior.is_none() { fail ju_changed(path) }
+    rows.push(JobChange { path:path.clone(),folder:ju_folder(path),leaf:ju_leaf(path)?,slot:"item-${rows.len()}",index,prior,digest })
+}
+
+priv fn ju_changes(req: JobRequest, state: JobUpdate, files: [JobArtifact], plan: CliRecordPlan) -> Vec<JobChange> fails { DrawingError } {
+    let _ = job_plan(req.out,files)?
+    let rows: Vec<JobChange> = []
+    let last = files.len-1
+    if files[last].path!=RECORD_NAME { fail drawing_error("Missing final write record") }
+    for i in 0..last { ju_change(req,state,mut rows,files[i].path,.Some(i))? }
+    for remove in plan.remove { ju_change(req,state,mut rows,std.path.relative(req.out,remove),.None)? }
+    ju_change(req,state,mut rows,RECORD_NAME,.Some(last))?
+    move rows
+}
+
+// Record paths for recovery if the process is interrupted. A numbered
+// slot can hold either the staged bytes or the previous version.
+priv fn ju_journal(rows: [JobChange], places: JobPlacements) -> JobArtifact fails { DrawingError } {
+    let data = std.bytes.Bytes.new()
+    for row in rows {
+        let item = DxJson {}
+        item.text("slot",row.slot)
+        item.text("path",row.path)
+        item.text("priorSha256",row.digest)
+        item.flag("remove",row.index.is_none())
+        data.push_bytes(item.json())
+        data.push_byte(10)
+        if data.len()>16777216 { fail drawing_error("Write journal exceeds 16 MiB") }
+    }
+    for place in places.rows {
+        let item = DxJson {}
+        item.text("source",place.source.path)
+        item.text("backup",place.saved.path)
+        item.text("slot",std.path.join(place.source.folder,"${place.lock}/file"))
+        item.text("priorSha256",place.source.digest)
+        item.text("backupSha256",place.saved.digest)
+        data.push_bytes(item.json())
+        data.push_byte(10)
+        if data.len()>16777216 { fail drawing_error("Write journal exceeds 16 MiB") }
+    }
+    JobArtifact { path:"journal.jsonl",data:move data }
+}
+
+priv fn ju_stage(stage: std.os.DirFd, slot: str, files: [JobArtifact], index: u64) -> std.sys.Stat
+    needs { std.os.Libc,std.sys.Fs } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    let nodes: Vec<JobNode> = [JobNode { name:slot.clone(),artifact:.Some(index) }]
+    let saved: Vec<Option<std.sys.Stat>> = [.None]
+    errdefer job_cleanup(stage,nodes,saved,0)
+    job_stage(stage,nodes,files,mut saved,0)?
+    let buf = std.bytes.Bytes.new()
+    job_verify(stage,nodes,files,saved,0,mut buf)?
+    saved[0] ?? fail ju_changed(slot)
+}
+
+priv fn ju_parent(dir: std.os.DirFd, path: str, mut made: Vec<JobFolder>) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno,DrawingError } {
+    let child = dir.open_dir_at_nofollow(".")?
+    errdefer std.os.DirFd.close_quiet(move child)
+    let at = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if !at.is_empty() { at.push("/") }
+        at.push(part)
+        let next = child.open_dir_at_nofollow(part) catch {
+            e => {
+                if e.code!=std.os.ENOENT { fail e }
+                if made.len()>=16384 { fail drawing_error("Too many new output folders") }
+                let stat = job_mkdir(child,part)?
+                made.push(JobFolder { path:at.clone(),stat })
+                job_open(child,part,stat)?
+            }
+        }
+        std.os.DirFd.close_quiet(move child)
+        child = move next
+    }
+    move child
+}
+
+// A rename can change ctime. Check the other metadata and the digest
+// of the actual file we moved, including one last check of its links.
+priv fn ju_same(before: std.sys.Stat, after: std.sys.Stat) -> bool {
+    before.file_id().is_some() && before.file_id()==after.file_id() && before.len==after.len &&
+        before.modified==after.modified && before.mode==after.mode && after.kind==.File
+}
+
+priv fn ju_install(dir: std.os.DirFd, stage: std.os.DirFd, mut row: JobChange)
+    needs { std.os.Libc,std.sys.Fs,JobRename } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    let parent = pm_directory(dir,row.folder)?
+    defer std.os.DirFd.close_quiet(move parent)
+    if Option.Some(job_id(parent)?) != row.parent || ju_stat(parent,row.leaf)?!=row.prior || ju_stat(stage,row.slot)?!=row.staged {
+        fail ju_changed(row.path)
+    }
+    if row.staged.is_some() {
+        job_rename(stage,row.slot,parent,row.leaf,row.prior.is_some())?
+    } else {
+        job_rename(parent,row.leaf,stage,row.slot,false)?
+    }
+    row.done = true
+    if row.staged is .Some(fresh) {
+        let actual = ju_stat(parent,row.leaf)? ?? fail ju_changed(row.path)
+        if !ju_same(fresh,actual) { fail ju_changed(row.path) }
+        row.installed = .Some(actual)
+    }
+    if row.prior is .Some(old) {
+        let actual = ju_stat(stage,row.slot)? ?? fail ju_changed(row.path)
+        if !ju_same(old,actual) || ju_digest(stage,row.slot,actual)?!=row.digest { fail ju_changed(row.path) }
+        row.backup = .Some(actual)
+    }
+}

@@ -27,18 +27,41 @@ export interface MapSection {
   entries: number;
 }
 
-/**
- * The entries of the object map, in the order of the map. Throws `Malformed` for a part whose
- * size or pairs run past the section, for a map with no empty part to end it, and for one of more
- * than `most` entries.
- */
 /** The object map's entries, and its sections. */
 export interface ObjectMap {
   entries: MapEntry[];
   sections: MapSection[];
 }
 
-export function readObjectMap(data: Uint8Array, most = Number.POSITIVE_INFINITY): ObjectMap {
+/** Optional per-read decoder. A refused part is read here for its precise diagnostic.
+ * Frames are requested in offset order, skipping those inside an earlier record.
+ * An undefined frame is broken. */
+export interface ObjectReader {
+  /** A complete result with its charge, or undefined to retry with field diagnostics. */
+  decode?(
+    raw: RawObject,
+    fields: readonly Field[],
+    remaining: number,
+  ): { rec: Rec; layout: StreamLayout; words: number } | undefined;
+  mapPart(data: Uint8Array, remaining: number): { entries: MapEntry[]; crcOk: boolean } | undefined;
+  frames(
+    data: Uint8Array,
+    entries: readonly MapEntry[],
+    order: readonly number[],
+    format: TextFormat,
+  ): (index: number) => RawObject | undefined;
+}
+
+/**
+ * The entries of the object map, in the order of the map. Throws `Malformed` for a part whose
+ * size or pairs run past the section, for a map with no empty part to end it, and for one of more
+ * than `most` entries.
+ */
+export function readObjectMap(
+  data: Uint8Array,
+  most = Number.POSITIVE_INFINITY,
+  reader?: ObjectReader,
+): ObjectMap {
   const entries: MapEntry[] = [];
   const sections: MapSection[] = [];
   let at = 0;
@@ -50,28 +73,36 @@ export function readObjectMap(data: Uint8Array, most = Number.POSITIVE_INFINITY)
 
     if (size < 2 || end + 2 > data.length)
       throw new Malformed(`a part of the object map at ${at} runs past the map`);
-    const crc = (data[end]! << 8) | data[end + 1]!;
-    const crcOk = crc16(0xc0c1, data, at, end) === crc;
-    let handle = 0n;
-    let offset = 0;
-    let p = at + 2;
-    let n = 0;
+    const first = entries.length;
+    const part = reader?.mapPart(data.subarray(at, end + 2), most - first);
+    let crcOk: boolean;
 
-    while (p < end) {
-      let dh: bigint;
-      let dl: number;
-      [dh, p] = modularHandle(data, p, end);
-      [dl, p] = modularChar(data, p, true, end);
-      handle += dh;
-      offset += dl;
+    if (part && part.entries.length <= Math.ceil(most - first)) {
+      crcOk = part.crcOk;
 
-      if (entries.length >= most)
-        throw new Malformed(`the object map lists more than ${most} objects`);
-      entries.push({ handle: keyOf(handle), offset });
-      n++;
+      for (const entry of part.entries) entries.push(entry);
+    } else {
+      const crc = (data[end]! << 8) | data[end + 1]!;
+      crcOk = crc16(0xc0c1, data, at, end) === crc;
+      let handle = 0n;
+      let offset = 0;
+      let p = at + 2;
+
+      while (p < end) {
+        let dh: bigint;
+        let dl: number;
+        [dh, p] = modularHandle(data, p, end);
+        [dl, p] = modularChar(data, p, true, end);
+        handle += dh;
+        offset += dl;
+
+        if (entries.length >= most)
+          throw new Malformed(`the object map lists more than ${most} objects`);
+        entries.push({ handle: keyOf(handle), offset });
+      }
     }
 
-    sections.push({ size, crcOk, entries: n });
+    sections.push({ size, crcOk, entries: entries.length - first });
     at = end + 2;
 
     if (size === 2) return { entries, sections };
@@ -173,11 +204,26 @@ export function decodeObject(
   fields: readonly Field[] | undefined = undefined,
   whole = true,
   budget?: DecodeBudget,
+  reader?: ObjectReader,
 ): DecodedObject {
   const className = classNames.get(raw.type);
   const layout = fields ?? schemaFor(raw.type, className);
 
   if (!layout) return { raw, className, rec: undefined, layout: undefined, problem: "no schema" };
+  const result = reader?.decode?.(raw, layout, budget?.left ?? Number.POSITIVE_INFINITY);
+
+  if (result) {
+    budget?.take(result.words, "");
+
+    return {
+      raw,
+      className,
+      rec: result.rec,
+      layout: result.layout,
+      problem: whole ? leftOver(result.layout) : undefined,
+    };
+  }
+
   const end = (raw.dataStart + raw.size) * 8;
   let rec: Rec | undefined;
   let streams: StreamLayout | undefined;

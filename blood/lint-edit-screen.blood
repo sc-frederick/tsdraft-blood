@@ -1,0 +1,125 @@
+namespace tsdraft
+
+// Retain clipping geometry and the added entities in transplant order.
+// A sheet query can then follow subentities through inserts and viewports
+// without paying to display the rest of the file.
+priv fn le_screen_space(n:std.json.DocNode,v:PvPlan,name:str) -> str {
+    let kept:Vec<str> = []
+    let clips:std.BTreeSet<str> = std.BTreeSet.new()
+    let views=cad_field(n,"viewports")
+    let vi=views.elems()
+    while vi.next(views) is .Some(view) {
+        if view.get("clipBy").is_some() { let _=clips.insert(le_handle(view,"clipBy")) }
+    }
+    if !clips.is_empty() {
+        let entities=cad_field(n,"entities")
+        let it=entities.elems()
+        while it.next(entities) is .Some(e) {
+            if clips.contains(le_handle(e)) { kept.push(standard_raw(e)) }
+        }
+    }
+    if v.names.get_cloned(author_key(name)) is .Some(i) {
+        for item in v.spaces[i].more {
+            if item.source.is_empty() { kept.push(item.entity.clone()) }
+        }
+    }
+    let patch=PvPatch {}
+    patch.put("entities",dx_array(kept))
+    patch.apply(n)
+}
+
+priv fn le_screen_read(after:std.json.DocNode,v:PvPlan) -> str {
+    let patch=PvPatch {}
+    patch.put("model",le_screen_space(cad_field(after,"model"),v,""))
+    let panels:Vec<str> = []
+    let sheets=cad_field(after,"layouts")
+    let it=sheets.elems()
+    while it.next(sheets) is .Some(l) { panels.push(le_screen_space(l,v,cad_str(l,"name"))) }
+    patch.put("layouts",dx_array(panels))
+    patch.apply(after)
+}
+
+priv fn le_sheet_ink(read:std.json.Doc,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+    let handles:Map<str,u64> = Map.new()
+    for i in 0..d.items.len() { handles.insert(d.items[i].handle.clone(),i) }
+    // Attributes can be emitted in paper space with their own handle.
+    // Report their ink against the owning insert, once per sheet.
+    for space in ["model","layouts"] {
+        let list=cad_field(read.root(),space)
+        let it=list.elems()
+        let count=if space=="model" { 1u64 } else { list.len() }
+        for _ in 0..count {
+            let n=if space=="model" { list } else { it.next(list) ?? break }
+            let records=cad_field(n,"entities")
+            let entities=records.elems()
+            while entities.next(records) is .Some(e) {
+                if cad_str(e,"kind")!="insert" { continue }
+                let i=handles.get_cloned(cad_str(e,"handle")) ?? continue
+                let tags=cad_field(e,"attributes")
+                let attrs=tags.elems()
+                while attrs.next(tags) is .Some(attr) {
+                    if attr.get("handle").is_some() { handles.insert(cad_str(attr,"handle"),i) }
+                }
+            }
+        }
+    }
+    let maximum=log.options.maximum
+    let sheets=cad_field(read.root(),"layouts")
+    let options=read_json("{}")?
+    let room=4000000u64
+    let it=sheets.elems()
+    while it.next(sheets) is .Some(sheet) {
+        let layout=cad_str(sheet,"name")
+        let name=std.json.encode(layout)
+        let path=cad_str(sheet,"plotStyleTable")
+        let table=le_table_name(path)
+        let quoted=std.json.encode(table)
+        let cost=sheets.len()+cad_count(cad_field(read.root(),"model"),"entities")+cad_count(sheet,"viewports")+
+            lint_units16(name)+lint_units16(if path.is_empty() { "acad.ctb" } else { path })
+        if cost>=room {
+            le_report(mut log,"edit-addition-layer","Screening was not checked from layout $name onward. The plot check reached its limit",LE_GLOBAL,"",true)
+            return
+        }
+        room-=cost
+        le_spend(mut log,read.raw().len)?
+        let book=q_picture(read,options.root(),.Some(layout))?
+        let answer=QAnswer {}
+        answer.log.left=room
+        for i in 0..book.paper.pieces.len() {
+            q_walk(book,std.u64.MAX,i,QView {},q_identity(),QLayer {},"7",mut answer)?
+            if answer.log.capped { break }
+        }
+        if !answer.log.capped { q_sheet(book,sheet,mut answer)? }
+        room=answer.log.left
+        // A missing pen warns once per sheet, before pale additions.
+        // Repeated strokes retain the first pale position and highest gray.
+        let unchecked=false
+        let order:Vec<u64> = []
+        let pale:Map<u64,(u64,str)> = Map.new()
+        for fields in answer.fields {
+            let shown=read_json("{$fields}")?
+            let e=shown.root()
+            let chain=cad_field(e,"through")
+            let h=if chain.at(0) is .Some(first) { first.as_str() ?? "" } else { cad_str(e,"handle") }
+            let i=handles.get_cloned(h) ?? continue
+            le_spend(mut log,fields.len()+name.len()+quoted.len())?
+            let gray=le_gray(table,le_pen(e,LeLayer {}),mut log.options)?
+            if gray==256 {
+                if !unchecked { le_unknown(name,quoted,d.items[i].handle,mut log); unchecked=true }
+            } else if gray.to_f64()>maximum {
+                if pale.get_cloned(i) is .Some((prior,_)) {
+                    if prior>=gray { continue }
+                } else { order.push(i) }
+                pale.insert(i,(gray,cad_str(e,"layer")))
+            }
+        }
+        for i in order {
+            let (gray,layer)=pale.get_cloned(i) ?? continue
+            le_pale(name,quoted,d.items[i],layer,gray,mut log)
+        }
+        if answer.log.capped {
+            le_report(mut log,"edit-addition-layer","Screening was not checked for every addition from layout $name onward. The plot check reached its limit",LE_GLOBAL,"",true)
+            return
+        }
+    }
+}

@@ -1,0 +1,297 @@
+namespace tsdraft
+
+priv fn rp_label(mut b: ReadBuild, mut notes: ReadNotes, base: std.json.DocNode, p: std.json.DocNode, value: str, id: str, pen: str, para: bool) -> str fails { DrawingError } {
+    if value.len() > 1000000 { fail drawing_error("Read text exceeds layout limit") }
+    let style = rp_style(b,cad_str(p,"style","Standard"))
+    let xflip = cad_bool(p,if para { "mirrored" } else { "backward" })
+    let yflip = !para && cad_bool(p,"upsideDown")
+    let mirror = xflip || yflip
+    let origin = cad_point(p,"at")
+    let angle = cad_num(p,"rotation")
+    let options = ""
+    let height = cad_num(p,"height")
+    let fitted = 0.0
+    if para {
+        if b.lettering.get_view(author_key(cad_str(p,"style"))) is .Some(base_style) && base_style.supplied {
+            rp_count(mut notes.near,"a paragraph measured from a supplied TrueType file")
+        }
+        let code = cad_num(p,"attachment")
+        let index = if code >= 1.0 && code <= 9.0 { code.to_u64()-1 } else { 0 }
+        let col = ["left","center","right"]
+        let row = ["top","middle","bottom"]
+        options.push(",\"align\":\"${col[index%3]}\",\"valign\":\"${row[index/3]}\"")
+        if cad_num(p,"width") > 0.0 { options.push(rp_fields(p,["width"])) }
+        options.push(rp_fields(p,["lineSpacing","lineSpacingStyle","columns"]))
+        if p.get("mask") is .Some(mask) {
+            if mask.get("trueColor") is .Some(rgb) {
+                let c = dw_nearest(rgb.as_u64() ?? 0)
+                options.push(",\"mask\":{\"color\":${model_number(c)}${rp_fields(mask,["offsetFactor"])} }")
+            } else { options.push(rp_fields(p,["mask"])) }
+        }
+        if mirror { angle -= 180.0 }
+    } else {
+        if !b.live { options.push(rp_fields(p,["widthFactor","oblique"])) }
+        let align = cad_str(p,"align")
+        if (align == "fit" || align == "aligned") && p.get("alignAt").is_some() {
+            let a = cad_point(p,"stored")
+            let z = cad_point(p,"alignAt")
+            let span = js_hypot(z.x-a.x,z.y-a.y)
+            origin = if xflip { z } else { a }
+            if b.live && mirror && span == 0.0 { angle = 0.0 }
+            if span > 0.0 {
+                angle = js_atan2(z.y-a.y,z.x-a.x)*180.0/std.f64.PI
+                if b.live { fitted = span }
+                else { options.push(",\"_fit\":${model_number(span)},\"_aligned\":${align == "aligned"}") }
+            }
+        } else if !mirror && cad_str(p,"startFrom") == "alignment" && p.get("alignAt").is_some() {
+            origin = cad_point(p,"alignAt")
+            if !b.supplied.is_empty() && pic_justified(b,p,value,align) {
+                rp_count(mut notes.near,"a justified label placed from a supplied TrueType file")
+                options.push(rp_fields(p,["align","valign"]))
+            } else {
+                rp_count(mut notes.near,"a text justified to its alignment point")
+                if !align.is_empty() { options.push(if align == "right" { ",\"align\":\"right\"" } else { ",\"align\":\"center\"" }) }
+                options.push(if align == "middle" { ",\"valign\":\"middle\"" } else { rp_fields(p,["valign"]) })
+            }
+        }
+    }
+    if b.live && !para { style = pic_text_style(mut b,p,value,fitted,mut height,mut angle)? }
+    let tall = if b.live { model_number(height) } else { rp_raw(p,"height") }
+    let kind = if para { "paragraph" } else { "text" }
+    let spec = "\"kind\":\"$kind\",\"value\":${std.json.encode(value)},\"style\":$style,\"height\":$tall$options"
+    if !mirror { return "$spec$pen,\"at\":${rp_pair(origin)},\"rotation\":${model_number(angle)}" }
+    let name = std.json.encode("\x01mirrored ${b.extras.len()}")
+    let sx: i64 = if xflip { -1 } else { 1 }
+    let sy: i64 = if yflip { -1 } else { 1 }
+    if b.live { spec.push(",\"rotation\":0") }
+    let inner = if id.is_empty() { pen.clone() } else { rp_pen(base,"") }
+    b.extras.push("{\"name\":$name,\"entities\":[{$spec$inner,\"at\":[0,0]}]}")
+    "\"kind\":\"insert\"${rp_pen(base,id,true)},\"block\":$name,\"at\":${rp_pair(origin)},\"scale\":[$sx,$sy],\"rotation\":${model_number(angle)}"
+}
+
+priv fn rp_inserts(mut b: ReadBuild, mut notes: ReadNotes, e: std.json.DocNode, id: str) -> Vec<str> fails { DrawingError } {
+    let name = rp_block(b,e)
+    let spec = "\"kind\":\"insert\"${rp_pen(e,id,true)},\"block\":${std.json.encode(name)}${rp_fields(e,["scale","rotation"])}"
+    let out: Vec<str> = []
+    if e.get("clip") is .Some(clip) { spec.push(",\"_clip\":${standard_raw(clip)}") }
+    if e.get("array") is .Some(array) {
+        let w = cad_num(array,"columns")
+        let h = cad_num(array,"rows")
+        if w < 1.0 || h < 1.0 { return out }
+        if w*h > 4096.0 { rp_count(mut notes.omitted,"INSERT with more than 4096 columns and rows"); return out }
+        if (spec.len()+70).to_f64()*w*h > 67108864.0 { fail drawing_error("Read insert array exceeds size limit") }
+        let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+        let at = cad_point(e,"at")
+        for row in 0..h.to_u64() {
+            for col in 0..w.to_u64() {
+                let p = scene_local(at,dir,col.to_f64()*cad_num(array,"columnSpacing"),row.to_f64()*cad_num(array,"rowSpacing"))
+                out.push("$spec,\"at\":${rp_pair(p)}")
+            }
+        }
+        return out
+    }
+    out.push("$spec${rp_fields(e,["at"])}")
+    let attrs = cad_field(e,"attributes")
+    let scan = attrs.elems()
+    while scan.next(attrs) is .Some(a) {
+        if cad_bool(a,"invisible") { continue }
+        let layer = cad_str(a,"layer")
+        if layer == "0" { layer = cad_str(e,"layer") }
+        let color = rp_color(a)
+        if cad_num(a,"color",-1.0) == 0.0 {
+            color = rp_color(e)
+            if color.is_empty() { color = b.colors.get_cloned(author_key(cad_str(e,"layer"))) ?? "" }
+            if color.contains("ByBlock") { color = "" }
+        }
+        let pen = ",\"layer\":${std.json.encode(layer)}$color"
+        if b.live { pen = rp_line_pen(a,false,move pen) }
+        out.push(rp_label(mut b,mut notes,a,cad_field(a,"paragraph"),cad_str(a,"value"),"",pen,a.get("paragraph").is_some())?)
+    }
+    out
+}
+
+// As in pic_gap, adjust along the landing from the rounded first
+// placement to the file's actual text origin. Only an upward leader
+// needs the height of the note to determine that coordinate.
+priv fn rp_read_gap(b: ReadBuild,e: std.json.DocNode,first: std.json.DocNode,gap: f64,vertical: bool,ahead: bool) -> f64 fails { DrawingError } {
+    let sign = if ahead { 1.0 } else { -1.0 }
+    let at = cad_rounded(cad_point(first,"at"))
+    let target = cad_point(e,"textAt")
+    let placed = at.x+sign*(cad_round(cad_num(first,"landing"))+cad_round(gap))
+    if vertical {
+        placed = at.y+sign*cad_round(gap)
+        if ahead {
+            let key = author_key(cad_str(e,"textStyle"))
+            let family = b.styles.get_cloned(key) ?? "txt.shx"
+            let face = CadStyle { name:"",handle:"",font:cad_font(family)?.index,face:0,width:1.0,slant:0.0 }
+            if b.lettering.get_view(key) is .Some(s) {
+                face.width = s.width
+                face.slant = s.slant
+            }
+            let width = cad_round(cad_num(e,"width")).max(0.0)
+            let note = CadNote { height:cad_round(cad_num(e,"textHeight")),width,align:if width > 0.0 { 0 } else { 1 } }
+            placed -= cad_layout_file(face,cad_str(e,"text"),note,false,rp_note_metrics(b,key))?.frame.low.y
+        }
+    }
+    let offset = ((if vertical { target.y } else { target.x })-cad_round(placed))*sign
+    if offset.is_finite() { (gap+offset).max(0.0) } else { gap }
+}
+
+priv fn rp_leader(mut b: ReadBuild, mut notes: ReadNotes, e: std.json.DocNode, pen: str,id: str) -> Vec<str> fails { DrawingError } {
+    let multi = cad_str(e,"kind") == "multileader"
+    let label_kind = if multi && b.live { "multileader" } else { "leader" }
+    let name = std.json.encode("\x01$label_kind ${b.leaders.len()}")
+    if !multi {
+        let pts = cad_field(e,"points")
+        if pts.len() < 2 { rp_count(mut notes.omitted,"a leader of fewer than two points"); return [] }
+        let size = if cad_bool(e,"arrowhead") { b.dims.get_cloned(author_key(cad_str(e,"style"))) ?? 0.18 } else { 0.0 }
+        let a = cad_pair(pts.at(0) ?? e)
+        let z = cad_pair(pts.at(1) ?? e)
+        if js_hypot(z.x-a.x,z.y-a.y) < 2.0*size { size = 0.0 }
+        let shaft: Vec<str> = []
+        let it = pts.elems()
+        for _ in 1..pts.len() { shaft.push(standard_raw(it.next(pts) ?? e)) }
+        let end = standard_raw(it.next(pts) ?? e)
+        b.leaders.push("{\"name\":$name,\"textHeight\":1,\"arrowSize\":${model_number(size)}${rp_fields(e,["shaft"])} }")
+        return ["\"kind\":\"leader\"$pen,\"style\":$name,\"at\":$end,\"shafts\":[${rp_array(shaft)}],\"text\":[],\"_plain\":true"]
+    }
+    let roots = cad_field(e,"roots")
+    let text = cad_str(e,"text")
+    let style = rp_style(b,cad_str(e,"textStyle"))
+    let spec = cad_field(e,"block")
+    let block = e.get("block").is_some()
+    let content = ""
+    if !block && !text.is_empty() && roots.len() > 0 &&
+        b.lettering.get_view(author_key(cad_str(e,"textStyle"))) is .Some(face) && face.supplied {
+        rp_count(mut notes.near,"a multileader measured from a supplied TrueType file")
+    }
+    if block {
+        let name = cad_str(spec,"name")
+        content = b.blocks.get_cloned(author_key(name)) ?? name.clone()
+        b.content.insert(author_key(content))
+        content.push("\x01content")
+    }
+    let .Some(first) = roots.at(0) else {
+        let ink = if block { spec } else { cad_field(e,"textColor") }
+        let override = rp_color(ink)
+        if override.contains("ByBlock") { override = "" }
+        let placed = rp_pen(e,if b.live { id.clone() } else { dx_handle(cad_str(e,"handle")) },block,override)
+        if block {
+            let scale = rp_raw(spec,"scale","1")
+            return ["\"kind\":\"insert\"$placed,\"block\":${std.json.encode(content)},\"scale\":[$scale,$scale]${rp_fields(spec,["at","rotation","attributes"])}"]
+        }
+        if text.is_empty() { rp_count(mut notes.omitted,"a multileader with no root"); return [] }
+        let dir = cad_point(e,"textDirection")
+        let angle = js_atan2(dir.y,dir.x)*180.0/std.f64.PI
+        let data = "{\"style\":${rp_raw(e,"textStyle")},\"attachment\":${rp_raw(e,"textAttachment")},\"height\":${rp_raw(e,"textHeight")},\"at\":${rp_raw(e,"textAt")},\"rotation\":${model_number(angle)}${rp_fields(e,["lineSpacing","lineSpacingStyle","width","mask"])} }"
+        let doc = std.json.Doc.parse(data) ?? fail drawing_error("Invalid detached multileader")
+        let label = rp_label(mut b,mut notes,e,doc.root(),text,"",placed,true)?
+        if !cad_bool(e,"frame") { return [label] }
+        let code = cad_num(e,"textAttachment",1.0)
+        let i = if code >= 1.0 && code <= 9.0 { code.to_u8()-1 } else { 0u8 }
+        let note = CadNote { height: cad_num(e,"textHeight"),width: cad_num(e,"width"),align: i%3,down: i/3,
+            spacing: cad_num(e,"lineSpacing",1.0),flags: cad_flag(cad_str(e,"lineSpacingStyle") == "exactly",4) }
+        let key = author_key(cad_str(e,"textStyle"))
+        let family = b.styles.get_cloned(key) ?? "txt.shx"
+        let font = cad_font(family)?
+        let face = CadStyle { font: font.index,face: 0,name: "",handle: "",slant: 0.0,width: 1.0 }
+        let metrics = rp_note_metrics(b,key)
+        if (b.live || metrics.len > 0) && b.lettering.get_view(key) is .Some(s) {
+            if s.supplied && metrics.len == TEXT_FACE { fail drawing_error("A supplied face must place its leader frame") }
+            face.width = s.width
+            face.slant = s.slant
+        }
+        let frame = cad_layout_file(face,text,note,false,metrics)?.frame
+        let gap = cad_num(e,"landingGap").max(0.0)
+        if e.get("landingGap").is_none() { rp_count(mut notes.near,"a multileader's frame with no gap given") }
+        let points: Vec<str> = []
+        let at = cad_point(e,"textAt")
+        let d = cad_turn(angle)
+        for p in scene_rectangle(frame.low.x,frame.low.y,frame.high.x,frame.high.y,gap) {
+            points.push(rp_pair(scene_local(at,d,p.x,p.y)))
+        }
+        return [label,"\"kind\":\"polyline\"$pen,\"closed\":true,\"points\":${rp_array(points)}"]
+    }
+    let vertical = cad_bool(e,"vertical")
+    let d = cad_point(first,"direction")
+    let ahead = if d.x != 0.0 { d.x > 0.0 } else { d.y >= 0.0 }
+    let side = if vertical { if ahead { "above" } else { "below" } } else { if ahead { "right" } else { "left" } }
+    let attach = cad_field(e,"attachments")
+    let code = cad_num(attach,if side == "left" { "right" } else { "left" },1.0)
+    let names = ["top-of-first","first-line","middle","last-line","bottom-of-last","underline-last","underline-first","bottom-of-first","underline-all"]
+    let attachment = if code >= 0.0 && code <= 8.0 { names[code.to_u64()].clone() } else { "first-line" }
+    let reach = scene_minus(cad_point(e,"textAt"),cad_point(first,"at"))
+    let gap = if block { 0.0 } else { ((if vertical { reach.y } else { reach.x })*(if ahead { 1.0 } else { -1.0 })-cad_num(first,"landing")).max(0.0) }
+    if !b.live && !block { gap = rp_read_gap(b,e,first,gap,vertical,ahead)? }
+    let line = vertical && cad_num(attach,if ahead { "bottom" } else { "top" }) == 10.0
+    let extra = if line { ",\"verticalAttachment\":\"line\"" } else { "" }
+    if block {
+        if cad_num(spec,"rotation") != 0.0 { rp_count(mut notes.near,"a multileader's block turned") }
+        extra.push(",\"block\":${std.json.encode(content)},\"blockScale\":${rp_raw(spec,"scale","1")},\"_target\":${rp_raw(spec,"at")}")
+    }
+    if !b.live { b.leaders.push("{\"name\":$name,\"textStyle\":$style,\"gap\":${model_number(gap)},\"attachment\":\"$attachment\"$extra${rp_fields(first,["landing"])}${rp_fields(e,["frame","textHeight","arrowSize","shaft"])} }") }
+    let none = cad_str(e,"shaft") == "none"
+    let far = if roots.at(1) is .Some(r) { ",\"farShafts\":${rp_raw(r,"shafts")}" } else { "" }
+    let label = if block { rp_fields(spec,["attributes"]) } else { ",\"text\":[${std.json.encode(text)}]" }
+    let shafts = if none { ",\"shafts\":[],\"_noShaft\":true" } else { "$far${rp_fields(first,["shafts"])}" }
+    let item = "\"kind\":\"leader\"$pen,\"style\":$name$label,\"side\":\"$side\"$shafts${rp_fields(first,["at"])}"
+    if !b.live { return ["$item${rp_fields(e,["width","mask"])}"] }
+    if cad_num(e,"width") > 0.0 { item.push(rp_fields(e,["width"])) }
+    if e.get("mask") is .Some(mask) {
+        item.push(",\"mask\":{\"offsetFactor\":${rp_raw(mask,"offsetFactor")}${rp_fields(mask,["color"])} }")
+    }
+    if vertical {
+        extra.push(",\"direction\":\"vertical\"")
+        if !line { extra.push(",\"verticalAttachment\":\"center\"") }
+    }
+    if cad_bool(e,"frame") { extra.push(",\"frame\":true") }
+    if cad_str(e,"shaft") == "curved" { extra.push(",\"shaft\":\"curved\"") }
+    let fields = "\"name\":$name,\"textStyle\":$style,\"attachment\":\"$attachment\"$extra${rp_fields(first,["landing"])}${rp_fields(e,["textHeight","arrowSize"])}"
+    let final_gap = if block { gap } else { pic_gap(b,e,item,fields,gap,vertical,ahead)? }
+    b.leaders.push("{$fields,\"gap\":${model_number(final_gap)}}")
+    [item]
+}
+
+priv fn rp_entity(mut b: ReadBuild,mut notes: ReadNotes,e: std.json.DocNode,id: str,pages: std.json.DocNode) -> Vec<str> fails { DrawingError } {
+    let kind = cad_str(e,"kind")
+    let pen = rp_pen(e,id)
+    let base = "\"kind\":${std.json.encode(kind)}$pen"
+    if kind == "line" { return ["$base${rp_fields(e,["from","to"])}"] }
+    if kind == "point" { return ["$base${rp_fields(e,["at","rotation"])}"] }
+    if kind == "polyline" { return ["$base${rp_fields(e,["points","closed","bulges","widths","width","linetypeGeneration"])}"] }
+    if kind == "circle" { return ["$base${rp_fields(e,["center","radius"])}"] }
+    if kind == "arc" { return ["$base${rp_fields(e,["center","radius"])},\"startAngle\":${rp_raw(e,"start")},\"endAngle\":${rp_raw(e,"end")}"] }
+    if kind == "ellipse" { return ["$base${rp_fields(e,["center","majorAxis","ratio","startParameter","endParameter"])}"] }
+    if kind == "spline" {
+        if cad_count(e,"controlPoints") > 0 { return ["$base${rp_fields(e,["controlPoints","degree","knots","weights"])}"] }
+        if cad_count(e,"fitPoints") < 2 { rp_count(mut notes.omitted,"a spline with no points"); return [] }
+        return ["$base${rp_fields(e,["fitPoints","closed","startTangent","endTangent"])}"]
+    }
+    if kind == "region" || kind == "body" || kind == "3dsolid" { return rp_edges(e,kind,pen,mut notes)? }
+    if kind == "ray" { rp_count(mut notes.omitted,if cad_bool(e,"both") { "XLINE" } else { "RAY" }); return [] }
+    if kind == "mline" {
+        let items = cad_field(e,"elements")
+        let scan = items.elems()
+        let list: Vec<str> = []
+        while scan.next(items) is .Some(points) { list.push("\"kind\":\"polyline\"$pen,\"points\":${standard_raw(points)}${rp_fields(e,["closed"])}") }
+        return list
+    }
+    if kind == "insert" { return rp_inserts(mut b,mut notes,e,id)? }
+    if kind == "table" || kind == "dimension" || kind.ends_with("-dimension") {
+        if e.get("block").is_none() { rp_count(mut notes.omitted,"a $kind with no block of its picture"); return [] }
+        let name = rp_block(b,e)
+        if kind == "table" { b.tables.insert(name.clone()) }
+        let at = if kind == "table" { rp_raw(e,"at") } else { "[0,0]" }
+        return ["\"kind\":\"insert\"${rp_pen(e,id,true)},\"block\":${std.json.encode(name)},\"at\":$at"]
+    }
+    if kind == "text" || kind == "mtext" {
+        let value = if kind == "mtext" { rp_display(mut notes,b.host,e) } else { cad_str(e,"value") }
+        return [rp_label(mut b,mut notes,e,e,value,id,pen,kind == "mtext")?]
+    }
+    if kind == "leader" || kind == "multileader" { return rp_leader(mut b,mut notes,e,pen,id)? }
+    if kind == "wipeout" { return ["$base${rp_fields(e,["points"])}"] }
+    if kind == "solid" || kind == "hatch" { return [rp_hatch(mut b,mut notes,e,pen)?] }
+    if kind == "image" || kind == "underlay" { return rp_image(mut b,mut notes,e,pages,id)? }
+    if kind == "ole-frame" { return [rp_ole(mut notes,e,pen)] }
+    fail drawing_error("Unsupported read picture entity $kind")
+}

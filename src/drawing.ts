@@ -32,6 +32,7 @@ import {
   arrowheadEntityHandle,
   dimensionAngle,
   dimensionDrawnProblem,
+  isDimension,
   pictureHandleList,
   pictureOwner,
   validDimensionPictureHandles,
@@ -1947,6 +1948,26 @@ let madeLeader:
     ) => Leader)
   | undefined;
 
+// A placement request needs the same standard, view identity and existing
+// file styles as #leader. Keep mutable registries private to the builder.
+interface CalloutContext {
+  readonly standard: Standard | undefined;
+  readonly discipline: string | undefined;
+  readonly declared: (view: View) => boolean;
+  readonly fileStyle: (name: string) => boolean;
+}
+
+let contextOf:
+  | ((d: DrawingBuilder<"R2018", number, undefined, string, string>) => CalloutContext)
+  | undefined;
+
+/** Internal access for the native callout planner. */
+export function calloutContext(
+  d: DrawingBuilder<"R2018", number, undefined, string, string>,
+): CalloutContext {
+  return contextOf!(d);
+}
+
 /** Why a label `drawCallouts` placed is not drawn in a block. */
 const LABEL_IN_BLOCK =
   "a label drawCallouts places is placed in model space, and cannot be drawn in a block. Call drawCallouts outside the block";
@@ -2005,11 +2026,12 @@ export function leaderAsDrawn(
 export function createDrawingInFile(
   options: { readonly units: Units; readonly standard?: Standard | undefined },
   file: FileDefinitions,
+  Builder: typeof DrawingBuilder = DrawingBuilder,
 ): DrawingBuilder<"R2018", number, undefined, string, string> {
   const own: DrawingOptions<"R2018", number, undefined> = { units: options.units };
   fileDefinitionsOf.set(own, { file, standard: options.standard });
 
-  return new DrawingBuilder<"R2018", number, undefined, string, string>(own);
+  return new Builder<"R2018", number, undefined, string, string>(own);
 }
 
 /** A standard's entry named `Standard`, which is a firm's file's own and no new drawing's. */
@@ -3723,6 +3745,257 @@ type EntityStyle = Pick<Line, "linetype" | "lineweight" | "linetypeScale">;
 /** A function whose call `holdCall` finds on the stack. */
 type Method = Parameters<typeof holdCall>[0];
 
+// Geometry can be prepared by the engine selected for this constructor.
+// The builder owns mutations, style lookups and call sites. A declined
+// request runs the original constructor once, inside the same transaction.
+type GeometryArgument =
+  | Point
+  | readonly Point[]
+  | readonly HatchLoop[]
+  | readonly string[]
+  | number
+  | string
+  | boolean;
+
+interface InsertGiven extends EntityGiven {
+  readonly scale?: unknown;
+  readonly rotation?: number;
+  readonly attributes?: InsertFields<string>["attributes"];
+}
+
+interface GeometryContext {
+  readonly resolved?:
+    | { readonly scale: unknown }
+    | {
+        readonly style: string;
+        readonly height?: number;
+        readonly textStyle?: string;
+        readonly textHeight?: number;
+      };
+  readonly pattern?: (name: string) => HatchPattern | undefined;
+  readonly textStyle?: (name: string) => TextStyle | undefined;
+  readonly tableStyle?: TableStyle;
+  readonly dimensionStyle?: DimensionStyle;
+  readonly textStyles?: readonly TextStyle[];
+  readonly blocks?: readonly string[];
+  readonly leaderStyle?: (name: string) => LeaderStyle | undefined;
+}
+
+type GeometryOptions = EntityGiven | R12Dimensions | R12Leaders | undefined;
+
+type MakeGeometry = (
+  method: string,
+  dxf: DxfVersion,
+  layer: string,
+  args: readonly GeometryArgument[],
+  options: GeometryOptions,
+  context?: GeometryContext,
+) => Entity | undefined;
+
+interface DrawingGiven extends StandardGiven {
+  readonly units?: Units;
+  readonly dxf?: string;
+  readonly linetypes?: unknown;
+  readonly pointStyle?: unknown;
+  readonly recordCalls?: boolean;
+}
+
+interface BuilderSettings {
+  readonly drawn?: Pick<Drawn, "standard" | "fields" | "discipline">;
+  readonly units: Units;
+  readonly dxf: DxfVersion;
+  readonly linetypeScale: number;
+  readonly pointStyle?: PointStyle;
+  readonly linetypes?: readonly Linetype[];
+}
+
+// The engine prepares the layer or stroke without changing a live table.
+// Commit an inline definition only once, after the entire record is ready.
+interface StyledRecord<T> {
+  readonly fields: T;
+  readonly reference?: string;
+  readonly definition?: Linetype;
+}
+
+interface PreparedName<T> {
+  readonly fields: T;
+  readonly key: string;
+  readonly audit: string;
+  readonly claims: readonly (readonly [string, string])[];
+}
+
+interface PreparedStyle<T> extends PreparedName<T> {
+  readonly arrow?: string;
+}
+
+type AnnotationMethod =
+  | "dimensionStyle"
+  | "leaderStyle"
+  | "tableStyle"
+  | "dimensionRole"
+  | "leaderRole";
+
+// The live builder resolves the view and the discipline. The engine selects
+// the matching writing and plans the style with the usual handle checks.
+interface StandardAnnotation {
+  readonly name: string;
+  readonly textStyle: string;
+  readonly textHeight: number;
+  readonly scale: number;
+  readonly fields: StandardDimensionStyle | StandardLeaderStyle;
+  readonly units?: string;
+}
+
+type AnnotationStyle = DimensionStyle | LeaderStyle | TableStyle;
+
+interface ViewportLayers {
+  readonly frozenLayers: readonly string[];
+  readonly dependent: Iterable<readonly [string, string]>;
+}
+
+type TitleInput = TitleBlockFields | TitleBlockWithoutStandard | undefined;
+
+interface PreparedTitle {
+  readonly attributes: Record<string, string>;
+  readonly tags: readonly string[];
+  readonly scaleTags: readonly string[];
+  readonly number?: string;
+  readonly border: { readonly id?: string };
+  readonly title: { readonly id?: string };
+}
+
+interface PreparedTitleBlock {
+  readonly block: Block;
+  readonly key: string;
+  readonly audit: string;
+  readonly claims: readonly (readonly [string, string, string?])[];
+  readonly layers: readonly string[];
+  readonly linetypes: readonly unknown[];
+}
+
+interface PreparedTitleBlocks {
+  readonly styles: readonly {
+    readonly style: TextStyle;
+    readonly key: string;
+    readonly audit: string;
+  }[];
+  readonly blocks: readonly PreparedTitleBlock[];
+}
+
+interface PreparedId {
+  readonly key: string;
+  readonly handle: string;
+}
+
+interface PreparedTextRole {
+  readonly height: number;
+  readonly style: TextStyle;
+}
+
+type AttributeGiven = AttributeOptions<number, string, TextStyleValue, Standard | undefined>;
+
+interface GeometryMaker {
+  readonly identity?: (id: string) => PreparedId | string | undefined;
+  readonly textRole?: (
+    id: string,
+    role: StandardTextRole,
+    discipline: string | undefined,
+  ) => PreparedTextRole | { readonly problem: string } | undefined;
+  readonly titleBlocks?: (title: StandardTitleBlock) => PreparedTitleBlocks | undefined;
+  readonly zone?: (
+    request:
+      | { readonly box: StandardTitleBlock["drawingArea"] }
+      | { readonly zones: StandardSheetFormat["zones"]; readonly name: string },
+  ) => Zone | undefined;
+  readonly fillScale?: (
+    tags: readonly string[],
+    scaleTags: readonly string[],
+    attributes: Readonly<Record<string, string>>,
+    labels: readonly string[],
+  ) => Record<string, string> | undefined;
+  readonly title?: (
+    name: string,
+    single: boolean,
+    fields: StandardTitleBlock["fields"],
+    defaults: Drawn["fields"],
+    values: TitleInput,
+  ) => PreparedTitle | undefined;
+  readonly fromPaper?: typeof fromPaper;
+  readonly block?: (
+    name: string,
+    options: BlockOptions,
+  ) => PreparedName<Pick<Block, "name" | "base">> | undefined;
+  readonly xref?: (
+    name: string,
+    path: string,
+    attach: boolean | undefined,
+  ) => PreparedName<Xref> | undefined;
+  readonly layout?: (name: string) => Omit<PreparedName<never>, "fields"> | undefined;
+  readonly paper?: (paper: string, plotStyle: string | undefined) => OpenLayout["info"] | undefined;
+  readonly link?: (at: SheetLink["at"], options: LinkOptions) => SheetLink | undefined;
+  readonly viewport?: (
+    given: ViewportGiven,
+    paper: PaperUnit,
+    units: Units,
+    layers: ReadonlyMap<string, Layer>,
+    xrefs: ReadonlyMap<string, Xref>,
+    audited: ReadonlyMap<string, string>,
+  ) => ViewportLayers | { readonly problem: string; readonly rule?: LintRule } | undefined;
+  readonly attribute?: (
+    block: string,
+    tag: string,
+    layer: string,
+    at: Point,
+    options: AttributeGiven,
+    resolve: (name: string) => TextStyle | undefined,
+  ) => { readonly handle: string; readonly fields: AttributeDefinition } | undefined;
+  readonly insertValues?: (
+    insert: Insert,
+    base: Point | undefined,
+    definitions: readonly AttributeDefinition[],
+    values: InsertGiven["attributes"],
+    resolve: (name: string) => TextStyle | undefined,
+  ) => Pick<Insert, "attributes"> | undefined;
+  readonly annotation?: <T extends AnnotationStyle>(
+    op: AnnotationMethod,
+    definition: T | StandardAnnotation,
+    first: boolean,
+    arrows: readonly string[],
+    fonts: readonly string[],
+  ) => PreparedStyle<T> | undefined;
+  readonly settings?: (options: DrawingGiven) => BuilderSettings | undefined;
+  readonly layer?: (
+    dxf: DxfVersion,
+    requested: string,
+    options: LayerGiven,
+    existing: Layer | undefined,
+  ) => StyledRecord<Layer> | undefined;
+  readonly patterns?: (
+    file: string | readonly HatchPattern[],
+  ) => readonly (readonly [HatchPattern, PatternSizes])[] | undefined;
+  readonly linetype?: (definition: LinetypeGiven) => Linetype | undefined;
+  readonly textStyle?: (definition: TextStyleGiven) => TextStyle | undefined;
+  readonly ink?: (dxf: DxfVersion, options: EntityGiven) => (Colored & Transparent) | undefined;
+  readonly stroke?: (
+    dxf: DxfVersion,
+    options: EntityGiven,
+    pens: Drawn["pens"] | undefined,
+  ) => StyledRecord<EntityStyle> | undefined;
+  readonly make: MakeGeometry;
+  readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
+  readonly calls: readonly Method[];
+}
+
+const geometryMakers = new WeakMap<typeof DrawingBuilder, GeometryMaker>();
+
+/** @internal Bind a geometry implementation to one engine's builder class. */
+export function registerGeometry(
+  constructor: typeof DrawingBuilder,
+  geometry: GeometryMaker,
+): void {
+  geometryMakers.set(constructor, geometry);
+}
+
 /** A block while its `draw` runs. */
 interface OpenBlock {
   readonly name: string;
@@ -3743,7 +4016,7 @@ interface OpenBlock {
 interface OpenLayout {
   readonly name: string;
   readonly paper: Paper;
-  readonly info: PaperInfo;
+  readonly info: Pick<PaperInfo, "units" | "width" | "height">;
   readonly plotStyle: PlotStyleTable | undefined;
   readonly viewports: Viewport[];
   readonly links: SheetLink[];
@@ -3918,6 +4191,9 @@ export class DrawingBuilder<
   );
   /** Keyed by `layerKey`: the leading CAD app compares text style names as it compares layer names. */
   readonly #textStyles = new Map<string, TextStyle>();
+  // A drawing's standard and discipline are fixed. Cache only the computed
+  // fields, never the result of looking up the style in the live tables.
+  #textRoles?: Map<string, PreparedTextRole>;
   /** Keyed by `layerKey`, with the sizes a hatch's check reads: a hatch finds its pattern so. */
   readonly #patterns = new Map<string, readonly [HatchPattern, PatternSizes]>();
   readonly #textStylesAudited = new Map<string, string>([
@@ -3968,8 +4244,32 @@ export class DrawingBuilder<
   /** What the file an edit adds to holds, by table and `layerKey`: each is the file's as it is. */
   readonly #file: FileKeys | undefined;
   #current = "0";
+  readonly #geometry: GeometryMaker | undefined;
 
   constructor(options: DrawingOptions<V, S, Z, D> = {}) {
+    const geometry = geometryMakers.get(new.target);
+    this.#geometry = geometry;
+    const inFile = fileDefinitionsOf.get(options);
+    const settings = inFile === undefined ? geometry?.settings?.(options) : undefined;
+
+    if (settings) {
+      this.units = settings.units;
+      // SAFETY: the engine checked the requested version V, or its default.
+      this.dxf = settings.dxf as V;
+      this.linetypeScale = settings.linetypeScale;
+      this.#pointStyle = settings.pointStyle;
+
+      if (settings.drawn) {
+        this.#standard = { ...drawnIndex(settings.drawn.standard), ...settings.drawn };
+      }
+
+      this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
+
+      if (settings.linetypes) this.#initialLines(options, settings.linetypes);
+
+      return;
+    }
+
     const units = options.units ?? "in";
 
     if (!UNITS.includes(units)) throw new Error(`Unknown units: ${JSON.stringify(units)}`);
@@ -3980,7 +4280,6 @@ export class DrawingBuilder<
     }
 
     let standard: Drawn | undefined;
-    const inFile = fileDefinitionsOf.get(options);
 
     try {
       checkOptions("createDrawing", options);
@@ -3991,7 +4290,7 @@ export class DrawingBuilder<
     } catch (thrown) {
       // SAFETY: a call site is read from the stack, where the constructor is as a method is.
       const constructed = DrawingBuilder.prototype.constructor as Method;
-      throw located(thrown, [createDrawing, constructed], {});
+      throw located(thrown, geometry?.calls ?? [createDrawing, constructed], {});
     }
 
     const scale: unknown = options.linetypeScale;
@@ -4036,27 +4335,36 @@ export class DrawingBuilder<
     this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
     this.#file = inFile === undefined ? undefined : this.#seed(inFile.file);
 
-    if (options.linetypes !== undefined) {
-      const list: unknown = options.linetypes;
+    if (options.linetypes !== undefined) this.#initialLines(options);
+  }
 
-      try {
-        if (dxf === "R12") refuse("linetype", R12_ONLY.linetypes);
+  #initialLines(options: DrawingGiven, prepared?: readonly Linetype[]): void {
+    const list: unknown = prepared ?? options.linetypes;
 
-        if (standard) refuse("linetype-outside-standard", DRAWN.linetypeDefined);
+    try {
+      if (prepared) {
+        for (const line of prepared)
+          this.#storeLinetype(`Linetype ${JSON.stringify(line.name)}`, line, false);
 
-        if (!Array.isArray(list)) refuse("linetype", "linetypes must be an array of definitions");
-
-        for (const item of list) {
-          if (!isObjectOrArray(item) || Array.isArray(item))
-            refuse("linetype", "Each linetype is a definition with a name and a pattern");
-          checkOptions("linetype", item);
-          this.#define(item);
-        }
-      } catch (thrown) {
-        // SAFETY: the stack locates a constructor by its function, like any method.
-        const constructed = DrawingBuilder.prototype.constructor as Method;
-        throw located(thrown, [createDrawing, constructed], {});
+        return;
       }
+
+      if (this.dxf === "R12") refuse("linetype", R12_ONLY.linetypes);
+
+      if (this.#standard) refuse("linetype-outside-standard", DRAWN.linetypeDefined);
+
+      if (!Array.isArray(list)) refuse("linetype", "linetypes must be an array of definitions");
+
+      for (const item of list) {
+        if (!isObjectOrArray(item) || Array.isArray(item))
+          refuse("linetype", "Each linetype is a definition with a name and a pattern");
+        checkOptions("linetype", item);
+        this.#define(item);
+      }
+    } catch (thrown) {
+      // SAFETY: the stack locates a constructor by its function, like any method.
+      const constructed = DrawingBuilder.prototype.constructor as Method;
+      throw located(thrown, this.#geometry?.calls ?? [createDrawing, constructed], {});
     }
   }
 
@@ -4187,6 +4495,18 @@ export class DrawingBuilder<
   patterns(file: string | readonly HatchPattern[]): this {
     try {
       if (this.dxf === "R12") refuse("hatch-pattern", R12_ONLY.hatches);
+      const prepared = this.#geometry?.patterns?.(file);
+
+      if (prepared) {
+        for (const [pattern, sizes] of prepared) {
+          const key = layerKey(pattern.name);
+          const name = this.#patterns.get(key)?.[0].name ?? pattern.name;
+          this.#patterns.set(key, [{ ...pattern, name }, sizes]);
+        }
+
+        return this;
+      }
+
       let given: unknown = file;
 
       if (isString(file)) {
@@ -4351,6 +4671,15 @@ export class DrawingBuilder<
     const twinProblem = layerTwinProblem(requested, this.#audited.get(auditKey) ?? requested);
 
     if (twinProblem) fail("duplicate-layer", twinProblem);
+
+    // The engine prepares a replacement without touching the live layer
+    // table. An edit must also enforce the source file's own definitions.
+    const prepared = this.#file
+      ? undefined
+      : this.#geometry?.layer?.(this.dxf, requested, o, existing);
+
+    if (prepared) return this.#storeLayer(key, auditKey, this.#bindLine(prepared, fail));
+
     // SAFETY: `layerColorProblem` refuses a value of any type that is not a color index.
     const color = (o.color as number | undefined) ?? existing?.color ?? 7;
     const colorProblem = layerColorProblem(color);
@@ -4419,6 +4748,11 @@ export class DrawingBuilder<
     const stateProblem = layerStateProblem(layer.name, layer.frozen);
 
     if (stateProblem) fail("layer-state", stateProblem);
+
+    return this.#storeLayer(key, auditKey, layer);
+  }
+
+  #storeLayer(key: string, auditKey: string, layer: Layer): Layer {
     this.#layers.set(key, layer);
 
     if (!this.#audited.has(auditKey)) this.#audited.set(auditKey, layer.name);
@@ -4451,14 +4785,16 @@ export class DrawingBuilder<
     const fields: StandardLayer = this.#inDiscipline("Layer", name, entry);
     const pen = fields.pen === undefined ? undefined : drawn.standard.pens[fields.pen];
 
+    const { off, frozen, locked } = o;
+
     return this.#layer(name, {
       color: fields.color,
-      linetype: fields.linetype,
+      ...(fields.linetype !== undefined && { linetype: fields.linetype }),
       lineweight: pen?.lineweight ?? "Default",
-      plot: fields.plot,
-      off: o.off,
-      frozen: o.frozen,
-      locked: o.locked,
+      ...(fields.plot !== undefined && { plot: fields.plot }),
+      ...(off !== undefined && { off }),
+      ...(frozen !== undefined && { frozen }),
+      ...(locked !== undefined && { locked }),
     });
   }
 
@@ -4485,8 +4821,8 @@ export class DrawingBuilder<
 
       if (!drawn) return refuse("scale-outside-standard", DRAWN.scaleWithoutStandard);
       checkOptions("view", options);
-      const key = this.#idKey(requested);
-      this.#freeIdHandle(requested);
+      const { key, handle } = this.#identity(requested);
+      this.#freeIdHandle(requested, handle);
       const scale: unknown = options?.scale;
       const found = isString(scale) ? drawn.scales.get(idKey(scale)) : undefined;
 
@@ -4502,11 +4838,12 @@ export class DrawingBuilder<
       const [scaleId, { label, ratio }] = found;
       const { units } = this;
       const { paperUnits } = drawn.standard;
+      const convert = this.#geometry?.fromPaper ?? fromPaper;
 
       const paper = <L extends number>(length: PaperLength<L>): number => {
         try {
           try {
-            return fromPaper(length, paperUnits, { ratio, units });
+            return convert(length, paperUnits, { ratio, units });
           } catch (thrown) {
             return refuse("geometry", thrown instanceof Error ? thrown.message : String(thrown));
           }
@@ -4526,7 +4863,7 @@ export class DrawingBuilder<
       });
 
       // The view belongs to the drawing, also when it is declared while a block or a layout is drawn.
-      this.#claim(validIdHandle(requested), `the id ${JSON.stringify(requested)}`, requested, []);
+      this.#claim(handle, `the id ${JSON.stringify(requested)}`, requested, []);
       this.#ids.set(key, requested);
       this.#views.set(key, { view, idTaken: false });
 
@@ -4552,7 +4889,7 @@ export class DrawingBuilder<
     to: Point,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("line", options, () => ({
+    return this.#add("line", options, this.#geometry && [from, to], () => ({
       kind: "line",
       layer: this.#current,
       from: pt(from),
@@ -4579,7 +4916,7 @@ export class DrawingBuilder<
     closed = false,
     options: PolylineOptions<V, T, W, L, I, Z, P, N, R, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("polyline", options, () => {
+    return this.#add("polyline", options, this.#geometry && [points, closed], () => {
       if (points.length < 2) refuse("geometry", "A polyline needs at least 2 points");
 
       // An options object here is the commonest wrong call, and lint would only see a bad `closed`.
@@ -4619,7 +4956,7 @@ export class DrawingBuilder<
     height: Positive<H>,
     options: RectOptions<V, T, LW, L, I, Z, P, R, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("rect", options, () => {
+    return this.#add("rect", options, this.#geometry && [corner, width, height], () => {
       const [x, y] = pt(corner);
       const w = positive(width, "width");
       const h = positive(height, "height");
@@ -4673,7 +5010,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as CloudOptions;
 
-    return this.#add("cloud", o, () => {
+    return this.#add("cloud", o, this.#geometry && [outline], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.polylines);
 
       if (outline.length < 3) refuse("geometry", "A cloud's outline needs at least 3 points");
@@ -4726,7 +5063,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = (options ?? {}) as DonutOptions;
 
-    return this.#add("donut", o, () => {
+    return this.#add("donut", o, this.#geometry && [center, outside], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.polylines);
       const [x, y] = pt(center);
       const across = positive(outside, "outside");
@@ -4805,7 +5142,7 @@ export class DrawingBuilder<
     boundary: readonly Point[] | readonly HatchLoop[],
     options: HatchOptions<V, T, W, L, I, Z, P, S, G, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("hatch", options, () => {
+    return this.#add("hatch", options, this.#geometry && [boundary], () => {
       if (this.dxf === "R12") refuse("hatch", R12_ONLY.hatches);
 
       if (!Array.isArray(boundary))
@@ -4920,7 +5257,7 @@ export class DrawingBuilder<
     points: readonly Point[],
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("wipeout", options, () => {
+    return this.#add("wipeout", options, this.#geometry && [points], () => {
       if (this.dxf === "R12") refuse("wipeout", R12_ONLY.hatches);
 
       if (!Array.isArray(points) || points.length < 3)
@@ -4969,7 +5306,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as ImageOptions;
 
-    return this.#add("image", o, () => {
+    return this.#add("image", o, this.#geometry && [path, at], () => {
       if (this.dxf === "R12") refuse("image", R12_ONLY.images);
       const pathProblem = imagePathProblem(path);
 
@@ -5053,7 +5390,7 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as UnderlayOptions;
 
-    return this.#add("underlay", o, () => {
+    return this.#add("underlay", o, this.#geometry && [path, at], () => {
       if (this.dxf === "R12") refuse("underlay", R12_ONLY.underlays);
       const pathProblem = underlayPathProblem(path);
 
@@ -5217,7 +5554,7 @@ export class DrawingBuilder<
     radius: Positive<R>,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("circle", options, () => ({
+    return this.#add("circle", options, this.#geometry && [center, radius], () => ({
       kind: "circle",
       layer: this.#current,
       center: pt(center),
@@ -5242,7 +5579,7 @@ export class DrawingBuilder<
     I extends string = string,
     P extends string = string,
   >(at: Point, options: PointOptions<V, T, W, L, I, Z, P, X> = {}): this {
-    return this.#add("point", options, () => {
+    return this.#add("point", options, this.#geometry && [at], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.points);
       const rotation = options.rotation === undefined ? 0 : turn(num(options.rotation, "rotation"));
 
@@ -5276,24 +5613,29 @@ export class DrawingBuilder<
     endAngle: number,
     options: EntityOptions<V, T, W, L, I, Z, P, C, X> & ColorInput<C> = {},
   ): this {
-    return this.#add("arc", options, () => {
-      const start = turn(num(startAngle, "startAngle"));
-      const end = turn(num(endAngle, "endAngle"));
+    return this.#add(
+      "arc",
+      options,
+      this.#geometry && [center, radius, startAngle, endAngle],
+      () => {
+        const start = turn(num(startAngle, "startAngle"));
+        const end = turn(num(endAngle, "endAngle"));
 
-      if (start === end) refuse("geometry", "An arc's start and end angles must differ");
-      const problem = arcProblem(start, end);
+        if (start === end) refuse("geometry", "An arc's start and end angles must differ");
+        const problem = arcProblem(start, end);
 
-      if (problem) refuse("geometry", problem);
+        if (problem) refuse("geometry", problem);
 
-      return {
-        kind: "arc",
-        layer: this.#current,
-        center: pt(center),
-        radius: positive(radius, "radius"),
-        startAngle: start,
-        endAngle: end,
-      };
-    });
+        return {
+          kind: "arc",
+          layer: this.#current,
+          center: pt(center),
+          radius: positive(radius, "radius"),
+          startAngle: start,
+          endAngle: end,
+        };
+      },
+    );
   }
 
   /**
@@ -5321,7 +5663,7 @@ export class DrawingBuilder<
     ratio: EllipseRatio<R>,
     options: EllipseOptions<V, T, W, L, I, Z, P, O, X> & ColorInput<O> = {},
   ): this {
-    return this.#add("ellipse", options, () => {
+    return this.#add("ellipse", options, this.#geometry && [center, majorAxis, ratio], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
       const axis = pt(majorAxis);
       const { startParameter, endParameter } = options;
@@ -5371,7 +5713,7 @@ export class DrawingBuilder<
     options?: SplineOptions<V, T, W, L, I, Z, P, S, E, C, O, X> & ColorInput<O>,
   ): this;
   spline(fitPoints: FitPoints<readonly Point[]>, options: SplineGiven = {}): this {
-    return this.#add("spline", options, () => {
+    return this.#add("spline", options, this.#geometry && [fitPoints], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
 
       if (!Array.isArray(fitPoints))
@@ -5432,7 +5774,7 @@ export class DrawingBuilder<
     options?: ControlSplineOptions<V, T, W, L, I, Z, P, D, K, C, H, O, X> & ColorInput<O>,
   ): this;
   controlSpline(controlPoints: readonly Point[], options: ControlSplineGiven = {}): this {
-    return this.#add("controlSpline", options, () => {
+    return this.#add("controlSpline", options, this.#geometry && [controlPoints], () => {
       if (this.dxf === "R12") refuse("geometry", R12_ONLY.curves);
 
       if (!Array.isArray(controlPoints))
@@ -5534,13 +5876,18 @@ export class DrawingBuilder<
       Standard | undefined
     > = {},
   ): this {
-    return this.#add("text", options, () => ({
-      kind: "text",
-      layer: this.#current,
-      // SAFETY: the other types are messages that make a literal a compile error; a value of any
-      // shape is checked field by field below, as one from plain JavaScript is.
-      ...this.#textFields(at, value, options as TextOptions),
-    }));
+    return this.#add(
+      "text",
+      options,
+      this.#geometry && !this.#standard ? [at, value] : undefined,
+      () => ({
+        kind: "text",
+        layer: this.#current,
+        // SAFETY: the other types are messages that make a literal a compile error; a value of any
+        // shape is checked field by field below, as one from plain JavaScript is.
+        ...this.#textFields(at, value, options as TextOptions),
+      }),
+    );
   }
 
   /**
@@ -5597,11 +5944,16 @@ export class DrawingBuilder<
     // shape is checked field by field below, as one from plain JavaScript is.
     const o = options as ParagraphOptions;
 
-    return this.#add("paragraph", o, () => {
-      if (this.dxf === "R12") refuse("paragraph", R12_ONLY.paragraphs);
+    return this.#add(
+      "paragraph",
+      o,
+      this.#geometry && !this.#standard ? [value] : undefined,
+      () => {
+        if (this.dxf === "R12") refuse("paragraph", R12_ONLY.paragraphs);
 
-      return this.#paragraph(value, o);
-    });
+        return this.#paragraph(value, o);
+      },
+    );
   }
 
   /** Checks a paragraph and returns it on the current layer. */
@@ -5634,6 +5986,15 @@ export class DrawingBuilder<
     }
 
     const role = this.#role(o);
+
+    if (role && this.#geometry && !this.#file) {
+      const made = this.#geometry.make("paragraph", this.dxf, this.#current, [given], o, {
+        ...this.#geometryContext("paragraph"),
+        resolved: role,
+      });
+
+      if (made?.kind === "paragraph") return made;
+    }
 
     const paragraph: { -readonly [K in keyof Paragraph]?: Paragraph[K] } & Pick<
       Paragraph,
@@ -5748,6 +6109,8 @@ export class DrawingBuilder<
     // The parameter type is the error message when a literal name is wrong, which is a string.
     const requested: string = name;
     let open: OpenBlock;
+    let auditKey: string;
+    let key: string;
 
     try {
       const fail = (rule: LintRule, problem: string): never =>
@@ -5756,7 +6119,8 @@ export class DrawingBuilder<
       if (this.dxf === "R12") fail("block", R12_ONLY.blocks);
       checkOptions("block", options);
       this.#notTheFiles("blocks", "Block", requested);
-      const nameProblem = blockNameProblem(requested);
+      const prepared = this.#geometry?.block?.(requested, options);
+      const nameProblem = prepared ? undefined : blockNameProblem(requested);
 
       if (nameProblem) fail("block", nameProblem);
 
@@ -5774,7 +6138,9 @@ export class DrawingBuilder<
         );
       }
 
-      const first = this.#blocksAudited.get(layerAuditKey(requested));
+      auditKey = prepared?.audit ?? layerAuditKey(requested);
+      key = prepared?.key ?? layerKey(requested);
+      const first = this.#blocksAudited.get(auditKey);
 
       if (first !== undefined) {
         fail(
@@ -5785,19 +6151,17 @@ export class DrawingBuilder<
         );
       }
 
-      const base = options?.base === undefined ? undefined : pt(options.base);
-      const handles = blockHandles(requested);
-      const what = `the block ${JSON.stringify(requested)}`;
-      const taken: string[] = [];
+      const base = prepared
+        ? prepared.fields.base
+        : options?.base === undefined
+          ? undefined
+          : pt(options.base);
 
-      for (const handle of [handles.record, handles.begin, handles.end]) {
-        this.#claim(handle, what, undefined, taken);
-      }
-
-      const named = { name: requested };
+      const taken = this.#claimBlock(requested, "block", prepared?.claims);
 
       open = {
-        ...(base && (base[0] !== 0 || base[1] !== 0) ? { ...named, base } : named),
+        name: requested,
+        ...(base && (base[0] !== 0 || base[1] !== 0) && { base }),
         entities: [],
         attributes: [],
         calls: this.#calls ? [] : undefined,
@@ -5811,7 +6175,6 @@ export class DrawingBuilder<
     }
 
     // The name is taken while the block is drawn, so nothing inside can take it too.
-    const auditKey = layerAuditKey(requested);
     this.#blocksAudited.set(auditKey, { name: requested, xref: false });
     const previous = this.#current;
     this.#current = "0";
@@ -5837,14 +6200,14 @@ export class DrawingBuilder<
       recordCalls(open.attributes, open.attributeCalls);
     }
 
-    if (open.roles) this.#roleBlocks.add(layerKey(requested));
+    if (open.roles) this.#roleBlocks.add(key);
 
     let block: Block = open.base
       ? { name: open.name, base: open.base, entities: open.entities }
       : { name: open.name, entities: open.entities };
 
     if (open.attributes.length > 0) block = { ...block, attributes: open.attributes };
-    this.#blocks.set(layerKey(requested), block);
+    this.#blocks.set(key, block);
 
     return this;
   }
@@ -5884,7 +6247,13 @@ export class DrawingBuilder<
       refuse(rule, `Xref ${JSON.stringify(requested)}: ${problem}`);
 
     if (this.dxf === "R12") fail("xref", R12_ONLY.xrefs);
-    const nameProblem = blockNameProblem(requested);
+
+    const prepared =
+      isString(path) && (attach === undefined || isBoolean(attach))
+        ? this.#geometry?.xref?.(requested, path, attach)
+        : undefined;
+
+    const nameProblem = prepared ? undefined : blockNameProblem(requested);
 
     if (nameProblem) fail("xref", nameProblem);
 
@@ -5892,8 +6261,11 @@ export class DrawingBuilder<
       fail("xref", "attach must be true or false");
     }
 
-    if (shared && this.#xrefs.get(layerKey(requested))?.path === path) return;
-    const first = this.#blocksAudited.get(layerAuditKey(requested));
+    const key = prepared?.key ?? layerKey(requested);
+
+    if (shared && this.#xrefs.get(key)?.path === path) return;
+    const audit = prepared?.audit ?? layerAuditKey(requested);
+    const first = this.#blocksAudited.get(audit);
 
     if (first !== undefined) {
       fail(
@@ -5902,21 +6274,43 @@ export class DrawingBuilder<
       );
     }
 
-    const pathProblem = xrefPathProblem(path);
+    const pathProblem = prepared ? undefined : xrefPathProblem(path);
 
     if (pathProblem) fail("xref", pathProblem);
-    const handles = blockHandles(requested);
-    const what = `the xref ${JSON.stringify(requested)}`;
 
-    // An xref belongs to the drawing, also when it is referenced while a block or a layout is drawn.
-    for (const handle of [handles.record, handles.begin, handles.end]) {
-      this.#claim(handle, what, undefined, []);
+    // Xrefs belong to the drawing even while a block or a layout is open.
+    this.#claimBlock(requested, "xref", prepared?.claims);
+
+    // SAFETY: the prepared record or xrefPathProblem has checked the path.
+    const xref: Xref = prepared?.fields ?? {
+      name: requested,
+      path: path as string,
+      ...(attach === true && { attach: true }),
+    };
+
+    this.#xrefs.set(key, xref);
+    this.#blocksAudited.set(audit, { name: requested, xref: true });
+  }
+
+  #claimBlock(
+    name: string,
+    kind: "block" | "xref",
+    claims: PreparedName<Block>["claims"] | undefined,
+  ): string[] {
+    const taken: string[] = [];
+
+    if (claims) {
+      for (const [handle, what] of claims) this.#claim(handle, what, undefined, taken);
+    } else {
+      const handles = blockHandles(name);
+      const what = `the ${kind} ${JSON.stringify(name)}`;
+
+      for (const handle of [handles.record, handles.begin, handles.end]) {
+        this.#claim(handle, what, undefined, taken);
+      }
     }
 
-    // SAFETY: `xrefPathProblem` has found the path to be a string.
-    const xref: Xref = { name: requested, path: path as string };
-    this.#xrefs.set(layerKey(requested), attach === true ? { ...xref, attach: true } : xref);
-    this.#blocksAudited.set(layerAuditKey(requested), { name: requested, xref: true });
+    return taken;
   }
 
   /**
@@ -5939,20 +6333,7 @@ export class DrawingBuilder<
     at: Point,
     options?: AttributeOptions<H, S, D, Z, R, Q, N, F>,
   ): this;
-  attribute(
-    tag: string,
-    at: Point,
-    options: AttributeOptions<
-      number,
-      string,
-      TextStyleValue,
-      Standard | undefined,
-      string,
-      string,
-      number,
-      number
-    > = {},
-  ): this {
+  attribute(tag: string, at: Point, options: AttributeGiven = {}): this {
     const requested = tag;
     const open = this.#open;
 
@@ -5967,7 +6348,16 @@ export class DrawingBuilder<
         );
       }
 
-      const tagProblem = attributeTagProblem(requested);
+      // A role can introduce a style as a side effect. Resolve it in the
+      // original order, after checking the tag, prompt and attribute kind.
+      const prepared =
+        this.#standard || this.#file
+          ? undefined
+          : this.#geometry?.attribute?.(open.name, requested, this.#current, at, options, (name) =>
+              this.#textStyles.get(layerKey(name)),
+            );
+
+      const tagProblem = prepared ? undefined : attributeTagProblem(requested);
 
       if (tagProblem) refuse("attribute", tagProblem);
       const named = requested;
@@ -5976,45 +6366,53 @@ export class DrawingBuilder<
         refuse("duplicate-attribute", duplicateAttributeProblem(named));
       }
 
-      const prompt: unknown = options.prompt;
+      let definition: AttributeDefinition;
 
-      if (prompt !== undefined) {
-        const problem = isString(prompt) ? textProblem(prompt) : "must be a string";
+      if (prepared) {
+        definition = prepared.fields;
+      } else {
+        const prompt: unknown = options.prompt;
 
-        if (problem) refuse("text", `prompt: ${problem}`);
-      }
+        if (prompt !== undefined) {
+          const problem = isString(prompt) ? textProblem(prompt) : "must be a string";
 
-      const kind: unknown = options.kind;
-
-      if (kind !== undefined && kind !== "text" && kind !== "paragraph") {
-        refuse("attribute", ATTRIBUTE_KIND);
-      }
-
-      if (kind !== "paragraph") {
-        for (const field of PARAGRAPH_ONLY) {
-          if (options[field] !== undefined) refuse("attribute", paragraphOnlyProblem(field));
+          if (problem) refuse("text", `prompt: ${problem}`);
         }
-      }
 
-      // SAFETY: the options of a definition of either kind are a text's or a paragraph's, which
-      // the fields of each check as from plain JavaScript.
-      const fields =
-        kind === "paragraph"
-          ? this.#paragraphFields(
-              at,
-              options as ParagraphAttributeFields<string, number, number> & TextOptions,
-            )
-          : this.#textFields(at, options.value ?? "", options as TextOptions);
+        const kind: unknown = options.kind;
+
+        if (kind !== undefined && kind !== "text" && kind !== "paragraph") {
+          refuse("attribute", ATTRIBUTE_KIND);
+        }
+
+        if (kind !== "paragraph") {
+          for (const field of PARAGRAPH_ONLY) {
+            if (options[field] !== undefined) refuse("attribute", paragraphOnlyProblem(field));
+          }
+        }
+
+        // SAFETY: the options of a definition of either kind are a text's or a paragraph's, which
+        // the fields of each check as from plain JavaScript.
+        const fields =
+          kind === "paragraph"
+            ? this.#paragraphFields(
+                at,
+                options as ParagraphAttributeFields<string, number, number> & TextOptions,
+              )
+            : this.#textFields(at, options.value ?? "", options as TextOptions);
+
+        const head = { tag: named };
+        // SAFETY: a prompt given has passed `textProblem` as a string.
+        const prompted = prompt === undefined ? head : { ...head, prompt: prompt as string };
+        // SAFETY: the fields are a text's or a paragraph's, as `kind` says.
+        definition = { ...prompted, layer: this.#current, ...fields } as AttributeDefinition;
+      }
 
       this.#claim(
-        definitionHandle(open.name, named),
+        prepared?.handle ?? definitionHandle(open.name, named),
         `the attribute ${JSON.stringify(named)} of the block ${JSON.stringify(open.name)}`,
       );
-      const head = { tag: named };
-      // SAFETY: a prompt given has passed `textProblem` as a string.
-      const prompted = prompt === undefined ? head : { ...head, prompt: prompt as string };
-      // SAFETY: the fields are a text's or a paragraph's, as `kind` says.
-      open.attributes.push({ ...prompted, layer: this.#current, ...fields } as AttributeDefinition);
+      open.attributes.push(definition);
 
       if (options.role !== undefined) open.roles = true;
     } catch (thrown) {
@@ -6047,21 +6445,79 @@ export class DrawingBuilder<
     at: Point,
     options: InsertOptions<S, I, Z, C> & ColorInput<C> = {},
   ): this {
-    return this.#add("insert", options, () => this.#placed(block, at, options));
+    return this.#add("insert", options, undefined, () => this.#placed(block, at, options));
+  }
+
+  /** The block's placement, before resolving its attributes and their handles. */
+  #positioned(name: string, placed: Block | undefined, at: Point, options: InsertGiven): Insert {
+    if (this.#geometry && !this.#standard) {
+      const result = this.#geometry.make("insert", this.dxf, this.#current, [name, at], options);
+
+      if (result?.kind === "insert") return result;
+    }
+
+    let insert: Insert = {
+      kind: "insert",
+      layer: this.#current,
+      block: name,
+      at: pt(at),
+    };
+
+    let scale: unknown = options.scale;
+    const view = options.view;
+    const inModel = !this.#open && !this.#sheet;
+
+    if (view !== undefined) {
+      if (!this.#standard) refuse("role", DRAWN.viewWithoutStandard);
+
+      if (!inModel) refuse("role", DRAWN.insertViewOnPaper);
+
+      if (scale !== undefined) refuse("role", DRAWN.insertViewAndScale);
+      scale = onPaper(this.#declared(view, "role").view, 1, "scale");
+    } else if (inModel && placed && this.#roleBlocks.has(layerKey(placed.name))) {
+      refuse("role", roleBlockWithoutView(placed.name));
+    }
+
+    if (this.#geometry && this.#standard) {
+      const made = this.#geometry.make(
+        "insert",
+        this.dxf,
+        this.#current,
+        [name, insert.at],
+        options,
+        {
+          resolved: { scale },
+        },
+      );
+
+      if (made?.kind === "insert") return made;
+    }
+
+    if (scale !== undefined) {
+      const pair: unknown = isNumber(scale) ? [scale, scale] : scale;
+
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        return refuse("geometry", "scale must be a number or [x, y]");
+      }
+
+      const [x, y]: readonly unknown[] = [pair[0], pair[1]];
+      const problem = scaleProblem(x) ?? scaleProblem(y);
+
+      if (problem) refuse("geometry", `scale: ${problem}`);
+
+      // A scale of no problem is a number.
+      if (isNumber(x) && isNumber(y) && (x !== 1 || y !== 1)) insert = { ...insert, scale: [x, y] };
+    }
+
+    const rotation = kept(options.rotation ?? 0, "rotation");
+
+    if (rotation !== 0) insert = { ...insert, rotation };
+
+    return insert;
   }
 
   /** Checks an insert of a block or an xref, and returns it on the current layer. */
-  #placed(
-    block: unknown,
-    at: Point,
-    options: {
-      readonly scale?: unknown;
-      readonly view?: unknown;
-      readonly rotation?: number;
-      readonly attributes?: unknown;
-      readonly id?: unknown;
-    },
-  ): Insert {
+  #placed(block: unknown, at: Point, options: InsertGiven): Insert {
     if (this.dxf === "R12") refuse("block", R12_ONLY.blocks);
     const requested: unknown = block;
 
@@ -6085,48 +6541,8 @@ export class DrawingBuilder<
       );
     }
 
-    let insert: Insert = {
-      kind: "insert",
-      layer: this.#current,
-      block: (placed ?? xref)!.name,
-      at: pt(at),
-    };
-
-    let scale: unknown = options.scale;
-    const view = options.view;
-    const inModel = !this.#open && !this.#sheet;
-
-    if (view !== undefined) {
-      if (!this.#standard) refuse("role", DRAWN.viewWithoutStandard);
-
-      if (!inModel) refuse("role", DRAWN.insertViewOnPaper);
-
-      if (scale !== undefined) refuse("role", DRAWN.insertViewAndScale);
-      scale = onPaper(this.#declared(view, "role").view, 1, "scale");
-    } else if (inModel && placed && this.#roleBlocks.has(layerKey(placed.name))) {
-      refuse("role", roleBlockWithoutView(placed.name));
-    }
-
-    if (scale !== undefined) {
-      const pair: unknown = isNumber(scale) ? [scale, scale] : scale;
-
-      if (!Array.isArray(pair) || pair.length !== 2) {
-        return refuse("geometry", "scale must be a number or [x, y]");
-      }
-
-      const [x, y]: readonly unknown[] = [pair[0], pair[1]];
-      const problem = scaleProblem(x) ?? scaleProblem(y);
-
-      if (problem) refuse("geometry", `scale: ${problem}`);
-
-      // A scale of no problem is a number.
-      if (isNumber(x) && isNumber(y) && (x !== 1 || y !== 1)) insert = { ...insert, scale: [x, y] };
-    }
-
-    const rotation = kept(options.rotation ?? 0, "rotation");
-
-    if (rotation !== 0) insert = { ...insert, rotation };
-    const set: unknown = options.attributes;
+    let insert = this.#positioned((placed ?? xref)!.name, placed, at, options);
+    const set = options.attributes;
 
     if (set !== undefined && (!isObjectOrArray(set) || Array.isArray(set))) {
       return refuse("undefined-attribute", ATTRIBUTES_TYPE);
@@ -6142,44 +6558,55 @@ export class DrawingBuilder<
 
     const definitions = placed.attributes ?? [];
 
-    if (set !== undefined) {
-      const values: Record<string, string> = {};
-
-      const entries: readonly (readonly [string, unknown])[] = Object.entries(set);
-
-      for (const [tag, value] of entries) {
-        const definition = definitions.find((d) => d.tag === tag);
-
-        if (!definition) refuse("undefined-attribute", undefinedAttributeProblem(tag, placed.name));
-
-        if (definition!.kind === "paragraph") {
-          const about = `attribute ${JSON.stringify(tag)}: `;
-          values[tag] = this.#paragraphValue(value, definition!.style, "paragraph", about);
-          continue;
-        }
-
-        const problem = isString(value) ? textProblem(value) : "must be a string";
-
-        if (problem || !isString(value))
-          refuse("text", `attribute ${JSON.stringify(tag)}: ${problem}`);
-        values[tag] = value;
-      }
-
-      if (Object.keys(values).length > 0) insert = { ...insert, attributes: values };
-    }
-
-    for (const definition of definitions) {
-      const style =
-        definition.style === undefined
-          ? undefined
-          : this.#textStyles.get(layerKey(definition.style));
-
-      const problem = placedAttributeProblem(
-        definition.tag,
-        placeAttribute(definition, style, insert, placed.base),
+    const checked =
+      definitions.length &&
+      this.#geometry?.insertValues?.(insert, placed.base, definitions, set, (style) =>
+        this.#textStyles.get(layerKey(style)),
       );
 
-      if (problem) refuse("geometry", problem);
+    if (checked) {
+      insert = { ...insert, ...checked };
+    } else {
+      if (set !== undefined) {
+        const values: Record<string, string> = {};
+
+        const entries: readonly (readonly [string, unknown])[] = Object.entries(set);
+
+        for (const [tag, value] of entries) {
+          const definition = definitions.find((d) => d.tag === tag);
+
+          if (!definition)
+            refuse("undefined-attribute", undefinedAttributeProblem(tag, placed.name));
+
+          if (definition!.kind === "paragraph") {
+            const about = `attribute ${JSON.stringify(tag)}: `;
+            values[tag] = this.#paragraphValue(value, definition!.style, "paragraph", about);
+            continue;
+          }
+
+          const problem = isString(value) ? textProblem(value) : "must be a string";
+
+          if (problem || !isString(value))
+            refuse("text", `attribute ${JSON.stringify(tag)}: ${problem}`);
+          values[tag] = value;
+        }
+
+        if (Object.keys(values).length > 0) insert = { ...insert, attributes: values };
+      }
+
+      for (const definition of definitions) {
+        const style =
+          definition.style === undefined
+            ? undefined
+            : this.#textStyles.get(layerKey(definition.style));
+
+        const problem = placedAttributeProblem(
+          definition.tag,
+          placeAttribute(definition, style, insert, placed.base),
+        );
+
+        if (problem) refuse("geometry", problem);
+      }
     }
 
     const id: unknown = options.id;
@@ -6271,6 +6698,44 @@ export class DrawingBuilder<
     return this;
   }
 
+  // The engine plans the style and its shared resources together. Commit
+  // them to the live maps only after every handle has an available slot.
+  #prepareAnnotation<T extends AnnotationStyle>(
+    op: AnnotationMethod,
+    definition: T | StandardAnnotation,
+    styles: Map<string, T>,
+    audited: Map<string, string>,
+    arrows?: Set<string>,
+  ): boolean {
+    const prepare = this.#geometry?.annotation;
+
+    if (!prepare || this.#file || this.#textStyles.size > 256) return false;
+
+    const made = prepare<T>(
+      op,
+      definition,
+      styles.size === 0,
+      arrows ? [...arrows] : [],
+      Array.from(this.#textStyles.values(), (font) => font.name),
+    );
+
+    if (!made || audited.has(made.audit)) return false;
+    const taken: string[] = [];
+
+    try {
+      for (const [handle, what] of made.claims) this.#claim(handle, what, undefined, taken);
+    } catch (thrown) {
+      for (const handle of taken) this.#handles.delete(handle);
+      throw thrown;
+    }
+
+    if (made.arrow !== undefined) arrows?.add(made.arrow);
+    styles.set(made.key, made.fields);
+    audited.set(made.audit, made.fields.name);
+
+    return true;
+  }
+
   /** Checks a dimension style and stores it. */
   #defineDimensionStyle(definition: DimensionStyle): void {
     const name: unknown = definition?.name;
@@ -6282,6 +6747,16 @@ export class DrawingBuilder<
         `Dimension style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation(
+        "dimensionStyle",
+        definition,
+        this.#dimensionStyles,
+        this.#dimensionStylesAudited,
+        this.#arrowheadBlocks,
+      )
+    )
+      return;
     const problem = dimensionStyleProblem(definition);
 
     if (problem) fail("dimension-style", problem);
@@ -6436,7 +6911,7 @@ export class DrawingBuilder<
       | LinearDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("linearDimension", options, () => {
+    return this.#add("linearDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as LinearDimensionOptions | undefined;
@@ -6464,11 +6939,16 @@ export class DrawingBuilder<
         return angle === 0 ? dimension : { ...dimension, angle };
       };
 
-      return this.#dimension(o, (style, text) => ({
-        ...linear(style),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "linearDimension",
+        this.#geometry && [from, to, line],
+        o,
+        (style, text) => ({
+          ...linear(style),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6502,21 +6982,26 @@ export class DrawingBuilder<
       | AlignedDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("alignedDimension", options, () => {
+    return this.#add("alignedDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as AlignedDimensionOptions | undefined;
 
-      return this.#dimension(o, (style, text) => ({
-        kind: "aligned-dimension",
-        layer: this.#current,
-        style,
-        from: pt(from),
-        to: pt(to),
-        offset: kept(offset, "offset"),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "alignedDimension",
+        this.#geometry && [from, to, offset],
+        o,
+        (style, text) => ({
+          kind: "aligned-dimension",
+          layer: this.#current,
+          style,
+          from: pt(from),
+          to: pt(to),
+          offset: kept(offset, "offset"),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6539,7 +7024,7 @@ export class DrawingBuilder<
         ? R12Dimensions
         : RadiusDimensionOptions<S, T, I, C> & ColorInput<C>,
   ): this {
-    return this.#add("radiusDimension", options, () =>
+    return this.#add("radiusDimension", options, undefined, () =>
       this.#radial("radius-dimension", center, point, options),
     );
   }
@@ -6564,7 +7049,7 @@ export class DrawingBuilder<
         ? R12Dimensions
         : DiameterDimensionOptions<S, T, I, C> & ColorInput<C>,
   ): this {
-    return this.#add("diameterDimension", options, () =>
+    return this.#add("diameterDimension", options, undefined, () =>
       this.#radial("diameter-dimension", center, point, options),
     );
   }
@@ -6601,8 +7086,10 @@ export class DrawingBuilder<
       | JoggedRadiusDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("joggedRadiusDimension", options, () =>
+    return this.#add("joggedRadiusDimension", options, undefined, () =>
       this.#dimension(
+        "joggedRadiusDimension",
+        this.#geometry && [center, point, start, jog],
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
         options as JoggedRadiusDimensionOptions | undefined,
@@ -6652,19 +7139,24 @@ export class DrawingBuilder<
       | AngularDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("angularDimension", options, () =>
+    return this.#add("angularDimension", options, undefined, () =>
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
-      this.#dimension(options as AngularDimensionOptions | undefined, (style, text) => ({
-        kind: "angular-dimension",
-        layer: this.#current,
-        style,
-        vertex: pt(vertex),
-        from: pt(from),
-        to: pt(to),
-        at: pt(at),
-        ...text,
-      })),
+      this.#dimension(
+        "angularDimension",
+        this.#geometry && [vertex, from, to, at],
+        options as AngularDimensionOptions | undefined,
+        (style, text) => ({
+          kind: "angular-dimension",
+          layer: this.#current,
+          style,
+          vertex: pt(vertex),
+          from: pt(from),
+          to: pt(to),
+          at: pt(at),
+          ...text,
+        }),
+      ),
     );
   }
 
@@ -6702,8 +7194,10 @@ export class DrawingBuilder<
       | ArcLengthDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("arcLengthDimension", options, () =>
+    return this.#add("arcLengthDimension", options, undefined, () =>
       this.#dimension(
+        "arcLengthDimension",
+        this.#geometry && [center, radius, startAngle, endAngle, at],
         // SAFETY: the other types are messages that make a literal a compile error; a value of any
         // shape is checked field by field below, as one from plain JavaScript is.
         options as ArcLengthDimensionOptions | undefined,
@@ -6750,7 +7244,7 @@ export class DrawingBuilder<
       | OrdinateDimensionOptions<string, string, string, EntityColorGiven>
       | undefined,
   ): this {
-    return this.#add("ordinateDimension", options, () => {
+    return this.#add("ordinateDimension", options, undefined, () => {
       // SAFETY: the other types are messages that make a literal a compile error; a value of any
       // shape is checked field by field below, as one from plain JavaScript is.
       const o = options as OrdinateDimensionOptions | undefined;
@@ -6759,17 +7253,22 @@ export class DrawingBuilder<
       if (axis !== "x" && axis !== "y") refuse("dimension", ORDINATE_AXIS);
       const origin = o?.origin ?? [0, 0];
 
-      return this.#dimension(o, (style, text) => ({
-        kind: "ordinate-dimension",
-        layer: this.#current,
-        style,
-        axis,
-        origin: pt(origin),
-        feature: pt(feature),
-        leaderEnd: pt(leaderEnd),
-        ...dimensionTextPosition(o),
-        ...text,
-      }));
+      return this.#dimension(
+        "ordinateDimension",
+        this.#geometry && [feature, leaderEnd],
+        o,
+        (style, text) => ({
+          kind: "ordinate-dimension",
+          layer: this.#current,
+          style,
+          axis,
+          origin: pt(origin),
+          feature: pt(feature),
+          leaderEnd: pt(leaderEnd),
+          ...dimensionTextPosition(o),
+          ...text,
+        }),
+      );
     });
   }
 
@@ -6779,28 +7278,41 @@ export class DrawingBuilder<
     center: Point,
     point: Point,
     options: unknown,
-  ): RadiusDimension | DiameterDimension {
+  ): Dimension {
     // SAFETY: the other types of the options are messages that make a literal a compile error; a
     // value of any shape is checked field by field, as one from plain JavaScript is.
     const o = options as RadiusDimensionOptions | undefined;
     // SAFETY: `kept` refuses a value that is not a finite number.
     const along = o?.textFromCenter as number | undefined;
 
-    return this.#dimension(o, (style, text) => {
-      const dimension = { kind, layer: this.#current, style, center: pt(center), point: pt(point) };
+    return this.#dimension(
+      kind === "radius-dimension" ? "radiusDimension" : "diameterDimension",
+      this.#geometry && [center, point],
+      o,
+      (style, text) => {
+        const dimension = {
+          kind,
+          layer: this.#current,
+          style,
+          center: pt(center),
+          point: pt(point),
+        };
 
-      const placed =
-        along === undefined
-          ? dimension
-          : { ...dimension, textFromCenter: kept(along, "textFromCenter") };
+        const placed =
+          along === undefined
+            ? dimension
+            : { ...dimension, textFromCenter: kept(along, "textFromCenter") };
 
-      // SAFETY: `kind` is one of the two, whose dimensions have the same fields.
-      return { ...placed, ...text } as RadiusDimension | DiameterDimension;
-    });
+        // SAFETY: `kind` is one of the two, whose dimensions have the same fields.
+        return { ...placed, ...text } as RadiusDimension | DiameterDimension;
+      },
+    );
   }
 
   /** Checks what a dimension names and what it measures, and returns the dimension `make` gives. */
-  #dimension<D extends Dimension>(
+  #dimension(
+    method: string,
+    args: readonly GeometryArgument[] | undefined,
     options:
       | {
           readonly style?: unknown;
@@ -6812,8 +7324,11 @@ export class DrawingBuilder<
           readonly textPlacement?: DimensionStyle["textPlacement"];
         }
       | undefined,
-    make: (style: string, text: { readonly text?: string; readonly textBelow?: string }) => D,
-  ): D {
+    make: (
+      style: string,
+      text: { readonly text?: string; readonly textBelow?: string },
+    ) => Dimension,
+  ): Dimension {
     if (this.dxf === "R12") refuse("dimension", R12_ONLY.dimensions);
 
     if (this.#open) refuse("dimension", DIMENSION_IN_BLOCK);
@@ -6882,16 +7397,28 @@ export class DrawingBuilder<
       if (problem) refuse("dimension", problem);
     }
 
-    const made = {
-      ...make(style!.name, texts),
-      ...(isNumber(scale) && { scale }),
-      ...(textPlacement !== undefined && { textPlacement }),
-    };
+    const prepared =
+      this.#geometry && args
+        ? this.#geometry.make(method, this.dxf, this.#current, args, options, {
+            dimensionStyle: style!,
+            ...(this.#standard && { resolved: { style: style!.name } }),
+          })
+        : undefined;
+
+    const made =
+      prepared && isDimension(prepared)
+        ? prepared
+        : {
+            ...make(style!.name, texts),
+            ...(isNumber(scale) && { scale }),
+            ...(textPlacement !== undefined && { textPlacement }),
+          };
 
     const textStyle =
       style!.textStyle === undefined ? undefined : this.#textStyles.get(layerKey(style!.textStyle));
 
-    const problem = dimensionDrawnProblem(made, style!, textStyle);
+    const fit = this.#geometry?.dimensionDrawnProblem ?? dimensionDrawnProblem;
+    const problem = fit(made, style!, textStyle);
 
     if (problem) refuse("dimension", problem);
     // The block of the dimension's picture takes handles from its id, or else from its place.
@@ -6971,13 +7498,28 @@ export class DrawingBuilder<
 
     if (existing !== undefined) return existing;
     const role = drawn.textRoles.get(idKey(fields.role))!;
+    const resolved = this.#roleFields(role);
+    const textStyle = this.#roleStyle(role[0], resolved);
+    const textHeight = resolved.height;
+
+    if (
+      this.#prepareAnnotation(
+        "dimensionRole",
+        { name, textStyle, textHeight, scale, fields, units },
+        this.#dimensionStyles,
+        this.#dimensionStylesAudited,
+        this.#arrowheadBlocks,
+      )
+    )
+      return this.#dimensionStyles.get(layerKey(name))!;
+
     const { units: writes, precision, prefix, suffix, suppressZeros, feetInchZeros } = writing!;
     const { fraction, fractionScale } = writing!;
     const { dimensionLineweight, extensionLineweight } = fields;
     const given: Writable<Partial<DimensionStyle>> = {};
     given.name = name;
-    given.textStyle = this.#roleStyle(role);
-    given.textHeight = this.#roleFields(role).height;
+    given.textStyle = textStyle;
+    given.textHeight = textHeight;
     given.arrowhead = fields.arrowhead;
     given.arrowSize = fields.arrowSize;
     given.extensionOffset = fields.extensionOffset;
@@ -7085,6 +7627,16 @@ export class DrawingBuilder<
         `Leader style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation(
+        "leaderStyle",
+        definition,
+        this.#leaderStyles,
+        this.#leaderStylesAudited,
+        this.#leaderArrowheadBlocks,
+      )
+    )
+      return;
     const problem = leaderStyleProblem(definition);
 
     if (problem) fail("leader-style", problem);
@@ -7216,6 +7768,10 @@ export class DrawingBuilder<
         `Table style ${isString(name) ? JSON.stringify(name) : "with no name"}: ${problem}`,
       );
 
+    if (
+      this.#prepareAnnotation("tableStyle", definition, this.#tableStyles, this.#tableStylesAudited)
+    )
+      return;
     const problem = tableStyleProblem(definition);
 
     if (problem) fail("table-style", problem);
@@ -7322,7 +7878,7 @@ export class DrawingBuilder<
    * ```
    */
   table(options: TableOptions): this {
-    return this.#add("table", options, () => this.#table(options));
+    return this.#add("table", options, undefined, () => this.#table(options));
   }
 
   /** Checks a table and what it names, and returns it. */
@@ -7353,6 +7909,16 @@ export class DrawingBuilder<
         "undefined-table-style",
         `Table style ${JSON.stringify(named)} is not defined. Define it with tableStyle() first`,
       );
+    }
+
+    if (this.#geometry && style) {
+      const table = this.#geometry.make("table", this.dxf, this.#current, [], given, {
+        tableStyle: style,
+        blocks: Array.from(this.#blocks.values(), (block) => block.name),
+        textStyles: [...this.#textStyles.values()],
+      });
+
+      if (table?.kind === "table") return table;
     }
 
     const problem = tableProblem(o, (name) => this.#blocks.has(layerKey(name)), style);
@@ -7441,15 +8007,31 @@ export class DrawingBuilder<
         ? R12Leaders
         : LeaderOptions<S, I, TS, H, AS, L, G, TO, W, C> & ColorInput<C>,
   ): this {
-    return this.#add("leader", options, () => this.#leader(text, options));
+    const args =
+      this.#geometry &&
+      !this.#standard &&
+      !this.#open &&
+      !this.#file &&
+      (isString(text) || Array.isArray(text))
+        ? [text]
+        : undefined;
+
+    return this.#add("leader", options, args, () => this.#leader(text, options));
   }
 
   static {
     // The leader `leader()` would draw, made by the same checks, for `leaderAsDrawn`.
     madeLeader = (d, text, options) => d.#leader(text, options);
+    contextOf = (d) => ({
+      standard: d.#standard?.standard,
+      discipline: d.#standard?.discipline,
+      declared: (view) => d.#views.get(idKey(view.id))?.view === view,
+      fileStyle: (name) =>
+        d.#file?.leaderStyles.has(layerKey(d.#aliased("leaderStyles", name))) ?? false,
+    });
 
     drawnNote = (d, note, label) => {
-      d.#add(DrawingBuilder.prototype.paragraph, {}, () => {
+      d.#add(DrawingBuilder.prototype.paragraph, {}, undefined, () => {
         if (d.#open && label) refuse("paragraph", LABEL_IN_BLOCK);
 
         if (d.#open) refuse("leader", LEADER_IN_BLOCK);
@@ -7544,6 +8126,15 @@ export class DrawingBuilder<
       }
 
       if (o.role !== undefined) own = this.#leaderRole(o.role, o.style);
+
+      if (this.#geometry && !this.#file && (isString(text) || Array.isArray(text))) {
+        const made = this.#geometry.make("leader", this.dxf, this.#current, [text], o, {
+          ...this.#geometryContext("leader"),
+          resolved: { style: style.name, ...own },
+        });
+
+        if (made?.kind === "leader") return made;
+      }
     } else {
       if (o.view !== undefined) refuse("leader-style", DRAWN.viewWithoutStandard);
 
@@ -7724,10 +8315,25 @@ export class DrawingBuilder<
 
     if (existing !== undefined) return existing;
     const role = drawn.textRoles.get(idKey(fields.role))!;
+    const resolved = this.#roleFields(role);
+    const textStyle = this.#roleStyle(role[0], resolved);
+    const textHeight = resolved.height;
+
+    if (
+      this.#prepareAnnotation(
+        "leaderRole",
+        { name, textStyle, textHeight, scale, fields },
+        this.#leaderStyles,
+        this.#leaderStylesAudited,
+        this.#leaderArrowheadBlocks,
+      )
+    )
+      return this.#leaderStyles.get(layerKey(name))!;
+
     this.#defineLeaderStyle({
       name,
-      textStyle: this.#roleStyle(role),
-      textHeight: this.#roleFields(role).height,
+      textStyle,
+      textHeight,
       arrowhead: fields.arrowhead,
       arrowSize: fields.arrowSize,
       landing: fields.landing,
@@ -7766,7 +8372,9 @@ export class DrawingBuilder<
 
     if (styleRole !== undefined && idKey(styleRole) === idKey(found[0])) return {};
 
-    return { textStyle: this.#roleStyle(found), textHeight: this.#roleFields(found).height };
+    const resolved = this.#roleFields(found);
+
+    return { textStyle: this.#roleStyle(found[0], resolved), textHeight: resolved.height };
   }
 
   /**
@@ -7804,6 +8412,7 @@ export class DrawingBuilder<
     // SAFETY: it is found to be a function below, before it is called.
     const draw = (drawFirst ? first : second) as (sheet: Sheet<Z>) => void;
     let open: OpenLayout;
+    let key: string;
     const taken: string[] = [];
 
     try {
@@ -7817,7 +8426,8 @@ export class DrawingBuilder<
       checkOptions("layout", given);
 
       if (this.dxf === "R12") fail("layout", R12_ONLY.layouts);
-      const nameProblem = layoutNameProblem(requested);
+      const prepared = this.#geometry?.layout?.(requested);
+      const nameProblem = prepared ? undefined : layoutNameProblem(requested);
 
       if (nameProblem) fail("layout", nameProblem);
 
@@ -7834,11 +8444,12 @@ export class DrawingBuilder<
         );
       }
 
-      for (const [key, other] of this.#layouts) {
-        // A layout that is being drawn holds its name too.
-        if (key === layoutNameKey(requested)) {
-          fail("duplicate-layout", layoutTwinProblem(requested, other?.name ?? requested)!);
-        }
+      key = prepared?.key ?? layoutNameKey(requested);
+
+      // A layout that is being drawn holds its name too.
+      if (this.#layouts.has(key)) {
+        const other = this.#layouts.get(key);
+        fail("duplicate-layout", layoutTwinProblem(requested, other?.name ?? requested)!);
       }
 
       const drawn = this.#standard;
@@ -7876,7 +8487,10 @@ export class DrawingBuilder<
         // The leading CAD app keeps two layouts apart whose names only its AUDIT takes for one, and
         // the record of each one's sheet format would have one key for the two.
         for (const other of this.#layouts.values()) {
-          if (other && layerAuditKey(other.name) === layerAuditKey(requested)) {
+          if (
+            other &&
+            layerAuditKey(other.name) === (prepared?.audit ?? layerAuditKey(requested))
+          ) {
             fail("duplicate-layout", layoutAuditTwin(other.name));
           }
         }
@@ -7892,18 +8506,23 @@ export class DrawingBuilder<
         }
       }
 
-      const problem = paperProblem(paper);
+      const media =
+        isString(paper) && (plotStyle === undefined || isString(plotStyle))
+          ? this.#geometry?.paper?.(paper, plotStyle)
+          : undefined;
+
+      const problem = media ? undefined : paperProblem(paper);
 
       if (problem) fail("layout", problem);
       // SAFETY: `paperProblem` has found the paper to be one of PAPERS.
       const sheetPaper = paper as Paper;
-      const info = paperInfo(sheetPaper)!;
+      const info = media ?? paperInfo(sheetPaper)!;
 
       if (drawn && info.units !== drawn.standard.paperUnits) {
         fail("layout", layoutPaperUnitsProblem(sheetPaper, info.units, drawn.standard));
       }
 
-      if (plotStyle !== undefined) {
+      if (!media && plotStyle !== undefined) {
         const styleProblem = plotStyleProblem(plotStyle);
 
         if (styleProblem) fail("layout", styleProblem);
@@ -7912,10 +8531,15 @@ export class DrawingBuilder<
       // SAFETY: `plotStyleProblem` has found a table given to be one of PLOT_STYLE_TABLES.
       const table = plotStyle as PlotStyleTable | undefined;
 
-      const handles = validLayoutHandles(requested);
-      const what = `the layout ${JSON.stringify(requested)}`;
+      if (prepared) {
+        for (const [handle, what] of prepared.claims) this.#claim(handle, what, undefined, taken);
+      } else {
+        const handles = validLayoutHandles(requested);
+        const what = `the layout ${JSON.stringify(requested)}`;
 
-      for (const handle of Object.values(handles)) this.#claim(handle, what, undefined, taken);
+        for (const handle of Object.values(handles)) this.#claim(handle, what, undefined, taken);
+      }
+
       open = {
         name: requested,
         paper: sheetPaper,
@@ -7941,7 +8565,6 @@ export class DrawingBuilder<
     }
 
     // The name is taken while the layout is drawn, and its place among the tabs is kept.
-    const key = layoutNameKey(requested);
     this.#layouts.set(key, undefined);
     const previous = this.#current;
     this.#current = "0";
@@ -7956,7 +8579,9 @@ export class DrawingBuilder<
       units: open.info.units,
       width: open.info.width,
       height: open.info.height,
-      drawingArea: (area ? zoneOf(area) : undefined) as Sheet<Z>["drawingArea"],
+      drawingArea: (area
+        ? (this.#geometry?.zone?.({ box: area }) ?? zoneOf(area))
+        : undefined) as Sheet<Z>["drawingArea"],
       zone: (zone) => {
         try {
           return this.#zone(open, zone);
@@ -8043,15 +8668,28 @@ export class DrawingBuilder<
     const o: { readonly layout?: unknown; readonly view?: unknown; readonly title?: unknown } =
       isObjectOrArray(target) ? target : {};
 
-    let place: SheetLink["at"];
+    let entity: string | undefined;
 
     if (isString(given)) {
       const key = idKey(given);
       const drawn = open.entities.find((e) => isString(e.id) && idKey(e.id) === key);
 
       if (!drawn) refuse("link", linkEntityLacks(given, open.name));
-      place = drawn.id!;
-    } else {
+      entity = drawn.id!;
+    }
+
+    const link = this.#geometry?.link?.(entity ?? at, options);
+
+    if (link) {
+      open.links.push(link);
+
+      return;
+    }
+
+    let place: SheetLink["at"];
+
+    if (entity !== undefined) place = entity;
+    else {
       if (!isPaperRect(given)) refuse("link", linkRectMalformed("at"));
       const problem = linkRectProblem(given, "at");
 
@@ -8101,6 +8739,12 @@ export class DrawingBuilder<
     if (!open.format) return refuse("layout", DRAWN.zoneWithoutStandard);
     const [id, format] = open.format;
 
+    if (isString(name)) {
+      const zone = this.#geometry?.zone?.({ name, zones: format.zones });
+
+      if (zone) return zone;
+    }
+
     const found = isString(name)
       ? Object.entries(format.zones).find(([zone]) => idKey(zone) === idKey(name))
       : undefined;
@@ -8121,7 +8765,7 @@ export class DrawingBuilder<
    * Places the title block of the layout being drawn: its xref, and the block of its fields over
    * it with the values the fields are filled with. `method` is the sheet's own.
    */
-  #titleBlock(method: Method, open: OpenLayout, given: unknown): void {
+  #titleBlock(method: Method, open: OpenLayout, given: TitleInput): void {
     try {
       const drawn = this.#standard;
 
@@ -8131,61 +8775,15 @@ export class DrawingBuilder<
 
       if (open.titleBlock) refuse("layout", DRAWN.titleBlockTwice);
       const [id, block] = this.#sheetTitleBlock(open.format!);
-      const { standard } = drawn!;
-      const oneDrawing = standard.sheetFiles === "one-drawing";
-      const fields = Object.entries(block.fields);
 
-      if (
-        oneDrawing &&
-        fields.some(([, f]) => f.source === "fileName" || f.source === "layoutName")
-      ) {
-        refuse("standard", READS_A_NAME);
-      }
-
-      const own = titleBlockValues(given, id, fields);
-
-      if (own.number !== undefined) {
-        if (oneDrawing && own.number !== open.name) {
-          refuse("layout", numberNotLayoutName(own.number, open.name));
-        }
-
-        const problem = oneDrawing ? undefined : sheetNumberProblem(own.number);
-
-        if (problem) refuse("sheet-per-file", sheetNumberOfFile(problem));
-      }
-
-      const values = { ...drawn!.fields, ...own };
-
-      if (oneDrawing) values.number = open.name;
-      const attributes: Record<string, string> = {};
-      const tags: string[] = [];
-      const scaleTags: string[] = [];
-
-      for (const [tag, field] of fields) {
-        const key = field.fills ?? tag;
-
-        if (field.source === "layoutName") {
-          // Such a field is in a file of one sheet, so the drawing's own value is this sheet's.
-          if (values[key] !== undefined && values[key] !== open.name) {
-            refuse("layout", layoutNameField(tag, key, open.name));
-          }
-        } else if (field.source === "currentDate") {
-          const taken = fields.some(([, f]) => f.source === "attribute" && (f.fills ?? "") === key);
-
-          if (own[key] !== undefined && !taken) {
-            refuse(
-              "layout",
-              filledByCad(tag, key, "the date the leading CAD app opens or plots the sheet"),
-            );
-          }
-        } else if (field.source === "attribute") {
-          tags.push(tag);
-          const value = values[key];
-
-          if (value !== undefined) attributes[tag] = value;
-          else if (key === "scale") scaleTags.push(tag);
-        }
-      }
+      const { attributes, tags, scaleTags, number, border, title } =
+        this.#geometry?.title?.(
+          open.name,
+          drawn!.standard.sheetFiles === "sheet-per-file",
+          block.fields,
+          drawn!.fields,
+          given,
+        ) ?? prepareTitle(drawn!, open.name, id, block, given);
 
       const [layer, copied] = this.#layersOrNone(
         () =>
@@ -8210,14 +8808,14 @@ export class DrawingBuilder<
         if (block.xref) {
           const { name, path, at } = block.xref;
           this.#defineXref(name, path, true);
-          const border = idWith(`${open.name}.border`);
-          this.#add(method, border, () => this.#placed(name, at, border));
+          this.#add(method, border, undefined, () => this.#placed(name, at, border));
         }
 
         if (copied !== undefined) {
           index = target.length;
-          const fields = idWith(`${open.name}.title-block`);
-          this.#add(method, fields, () => this.#placed(copied, [0, 0], { ...fields, attributes }));
+          this.#add(method, title, undefined, () =>
+            this.#placed(copied, [0, 0], { ...title, attributes }),
+          );
         }
       } catch (thrown) {
         // A refused insert leaves nothing on the layout.
@@ -8240,7 +8838,7 @@ export class DrawingBuilder<
         this.#current = previous;
       }
 
-      open.titleBlock = { index, tags, scaleTags, number: oneDrawing ? undefined : own.number };
+      open.titleBlock = { index, tags, scaleTags, number };
     } catch (thrown) {
       throw located(thrown, method, { layout: open.name });
     }
@@ -8255,18 +8853,29 @@ export class DrawingBuilder<
 
     if (!drawn) return;
     const block = open.titleBlock;
-    const labels = [...new Set(open.views.map(([shown]) => shown.view.label))];
 
-    if (block?.index !== undefined && block.scaleTags.length > 0 && labels.length > 0) {
-      const scale = labels.length === 1 ? labels[0]! : "AS NOTED";
+    if (block?.index !== undefined && block.scaleTags.length > 0 && open.views.length > 0) {
+      const labels = open.views.map(([shown]) => shown.view.label);
       // SAFETY: the entity at the title block's index is the insert of its fields.
       const insert = open.entities[block.index] as Insert;
-      const set: Record<string, string> = {};
 
-      for (const tag of block.tags) {
-        const value = block.scaleTags.includes(tag) ? scale : insert.attributes?.[tag];
+      const ready = this.#geometry?.fillScale?.(
+        block.tags,
+        block.scaleTags,
+        insert.attributes ?? {},
+        labels,
+      );
 
-        if (value !== undefined) set[tag] = value;
+      const set: Record<string, string> = ready ?? {};
+
+      if (!ready) {
+        const scale = new Set(labels).size === 1 ? labels[0]! : "AS NOTED";
+
+        for (const tag of block.tags) {
+          const value = block.scaleTags.includes(tag) ? scale : insert.attributes?.[tag];
+
+          if (value !== undefined) set[tag] = value;
+        }
       }
 
       const placed = this.#blocks.get(layerKey(insert.block))!;
@@ -8305,45 +8914,17 @@ export class DrawingBuilder<
    * one it has with another is refused. Returns the name of the block of the fields.
    */
   #copyTitleBlock(owner: string, titleBlock: StandardTitleBlock): string {
-    const drawing = titleBlock.block!;
     const what = `The title block ${JSON.stringify(owner)}`;
-    const byName = new Map((drawing.blocks ?? []).map((b) => [layerKey(b.name), b]));
-    const start = byName.get(layerKey(titleBlock.blockName!))!;
-    // Each block comes after the blocks it inserts.
-    const closure: Block[] = [];
-    const seen = new Set<Block>();
 
-    const visit = (block: Block): void => {
-      if (seen.has(block)) return;
-      seen.add(block);
-
-      for (const e of block.entities) {
-        const inner = e.kind === "insert" ? byName.get(layerKey(e.block)) : undefined;
-
-        if (inner) visit(inner);
-      }
-
-      closure.push(block);
-    };
-
-    visit(start);
-    const styles = new Set<string>();
-
-    for (const block of closure) {
-      for (const e of block.entities)
-        if ((e.kind === "text" || e.kind === "paragraph") && e.style) styles.add(layerKey(e.style));
-
-      for (const a of block.attributes ?? []) if (a.style) styles.add(layerKey(a.style));
-    }
+    const { blocks, styles } =
+      this.#geometry?.titleBlocks?.(titleBlock) ?? prepareTitleBlocks(titleBlock);
 
     // Every refusal comes before the drawing takes a text style, block, id or handle, and
     // #titleBlock gives back the layers and linetypes, so a refused copy leaves nothing.
-    const added: TextStyle[] = [];
+    const added: PreparedTitleBlocks["styles"][number][] = [];
 
-    for (const style of drawing.textStyles ?? []) {
-      const key = layerKey(style.name);
-
-      if (!styles.has(key)) continue;
+    for (const entry of styles) {
+      const { style, key, audit } = entry;
       const existing = this.#textStyles.get(key);
 
       if (existing) {
@@ -8357,7 +8938,7 @@ export class DrawingBuilder<
         continue;
       }
 
-      const twin = this.#textStylesAudited.get(layerAuditKey(style.name));
+      const twin = this.#textStylesAudited.get(audit);
 
       if (twin !== undefined) {
         refuse(
@@ -8366,10 +8947,10 @@ export class DrawingBuilder<
         );
       }
 
-      added.push(style);
+      added.push(entry);
     }
 
-    const copied: Block[] = [];
+    const copied: PreparedTitleBlock[] = [];
     const ids = new Map<string, string>();
     const claims = new Map<string, { readonly id?: string; readonly what: string }>();
 
@@ -8378,11 +8959,12 @@ export class DrawingBuilder<
       claims.set(handle, id === undefined ? { what } : { id, what });
     };
 
-    for (const block of closure) {
-      const first = this.#blocksAudited.get(layerAuditKey(block.name));
+    for (const item of blocks) {
+      const { block, key, audit } = item;
+      const first = this.#blocksAudited.get(audit);
 
       if (first !== undefined) {
-        const existing = first.xref ? undefined : this.#blocks.get(layerKey(block.name));
+        const existing = first.xref ? undefined : this.#blocks.get(key);
 
         if (existing && canonical(existing) === canonical(block)) continue;
         refuse(
@@ -8391,62 +8973,30 @@ export class DrawingBuilder<
         );
       }
 
-      copied.push(block);
-      const handles = blockHandles(block.name);
-      const named = `the block ${JSON.stringify(block.name)}`;
+      copied.push(item);
 
-      for (const handle of [handles.record, handles.begin, handles.end]) claim(handle, named);
+      for (const [handle, who, id] of item.claims) {
+        if (id !== undefined) {
+          const { key: folded } = this.#identity(id);
+          const first = ids.get(folded);
 
-      for (const { tag } of block.attributes ?? []) {
-        claim(
-          definitionHandle(block.name, tag),
-          `the attribute ${JSON.stringify(tag)} of ${named}`,
-        );
-      }
-
-      for (const e of block.entities) {
-        if (e.id === undefined) continue;
-        const key = this.#idKey(e.id);
-        const first = ids.get(key);
-
-        if (first !== undefined) refuse("duplicate-id", duplicateIdProblem(e.id, first));
-        ids.set(key, e.id);
-        claim(validIdHandle(e.id), `the id ${JSON.stringify(e.id)}`, e.id);
-        // The handles #placed takes for an insert with an id.
-        const tags = e.kind === "insert" ? (byName.get(layerKey(e.block))?.attributes ?? []) : [];
-
-        if (tags.length === 0) continue;
-        const insert = `the insert ${JSON.stringify(e.id)}`;
-
-        for (const { tag } of tags) {
-          claim(
-            insertAttributeHandle(e.id, tag),
-            `the attribute ${JSON.stringify(tag)} of ${insert}`,
-          );
+          if (first !== undefined) refuse("duplicate-id", duplicateIdProblem(id, first));
+          ids.set(folded, id);
         }
 
-        claim(insertEndHandle(e.id), `the end of the attributes of ${insert}`);
+        claim(handle, who, id);
       }
     }
 
-    for (const block of copied) {
-      const layers = [...block.entities, ...(block.attributes ?? [])].map((e) => e.layer);
+    for (const { layers, linetypes } of copied) {
+      for (const layer of layers) this.#standardLayer(layer, {});
 
-      for (const layer of new Set(layers)) {
-        if (layer !== "0") this.#standardLayer(layer, {});
-      }
-
-      for (const e of block.entities) {
-        const styled: { readonly layer: string; readonly linetype?: unknown } = e;
-        const linetype = styled.linetype;
-
-        if (linetype !== undefined) this.#linetypeName(linetype, refuse);
-      }
+      for (const line of linetypes) this.#linetypeName(line, refuse);
     }
 
-    for (const style of added) {
-      this.#textStyles.set(layerKey(style.name), style);
-      this.#textStylesAudited.set(layerAuditKey(style.name), style.name);
+    for (const { style, key, audit } of added) {
+      this.#textStyles.set(key, style);
+      this.#textStylesAudited.set(audit, style.name);
     }
 
     // The blocks belong to the drawing, also when a layout that is not finished copies them.
@@ -8454,12 +9004,12 @@ export class DrawingBuilder<
 
     for (const [key, id] of ids) this.#ids.set(key, id);
 
-    for (const block of copied) {
-      this.#blocks.set(layerKey(block.name), block);
-      this.#blocksAudited.set(layerAuditKey(block.name), { name: block.name, xref: false });
+    for (const { block, key, audit } of copied) {
+      this.#blocks.set(key, block);
+      this.#blocksAudited.set(audit, { name: block.name, xref: false });
     }
 
-    return start.name;
+    return blocks[blocks.length - 1]!.block.name;
   }
 
   /** Runs `take`, and gives back every layer and linetype it stored when it throws. */
@@ -8483,6 +9033,58 @@ export class DrawingBuilder<
       });
       throw thrown;
     }
+  }
+
+  // Check the whole viewport before updating the shared set of xref layer
+  // names. A sheet callback may catch a refusal and try a different view.
+  #prepareViewport(made: ViewportGiven, paper: PaperUnit): ViewportLayers {
+    const planned = this.#geometry?.viewport?.(
+      made,
+      paper,
+      this.units,
+      this.#layers,
+      this.#xrefs,
+      this.#audited,
+    );
+
+    if (planned) {
+      if ("problem" in planned) return refuse(planned.rule ?? "viewport", planned.problem);
+
+      return planned;
+    }
+
+    const problem = viewportProblem(made, paper, this.units);
+
+    if (problem) refuse("viewport", problem);
+    // Each frozen layer by the drawing's own spelling of its name, once.
+    const frozenLayers = new Map<string, string>();
+    const dependent = new Map<string, string>();
+
+    // SAFETY: `viewportProblem` has found it to be a viewport.
+    const viewport = made as Viewport;
+
+    for (const name of viewport.frozenLayers ?? []) {
+      const key = layerKey(name);
+
+      if (frozenLayers.has(key)) continue;
+      const layer = this.#layers.get(key) ?? frozenXrefLayer(name, this.#xrefs);
+
+      if (!layer) refuse("undefined-layer", frozenLayerAbsent(name));
+
+      if (name.includes("|")) {
+        const audit = layerAuditKey(name);
+        const first = dependent.get(audit) ?? this.#audited.get(audit);
+        const twin = first && layerTwinProblem(name, first);
+
+        if (twin) refuse("duplicate-layer", twin);
+
+        if (!first) dependent.set(audit, layer!.name);
+      }
+
+      frozenLayers.set(key, layer!.name);
+    }
+
+    return { frozenLayers: [...frozenLayers.values()], dependent };
   }
 
   /** Checks a viewport and adds it to the layout being drawn. `method` is the sheet's own. */
@@ -8534,10 +9136,9 @@ export class DrawingBuilder<
       }
 
       // A view's id was taken when view() declared it.
-      const key = id === undefined || takesViewId ? undefined : this.#idKey(id);
+      const identity = id === undefined || takesViewId ? undefined : this.#identity(id);
 
-      // An id `#idKey` takes, or a view's, is a string.
-      if (key !== undefined && isString(id)) this.#freeIdHandle(id);
+      if (identity && isString(id)) this.#freeIdHandle(id, identity.handle);
 
       const placed = {
         layer: this.#current,
@@ -8555,41 +9156,14 @@ export class DrawingBuilder<
 
       if (view?.twist !== undefined) made = { ...made, twist: view.twist };
 
-      const problem = viewportProblem(made, open.info.units, this.units);
+      const { frozenLayers, dependent } = this.#prepareViewport(made, open.info.units);
 
-      if (problem) refuse("viewport", problem);
-      // Each frozen layer by the drawing's own spelling of its name, once.
-      const frozenLayers = new Map<string, string>();
-      const dependent = new Map<string, string>();
-
-      // SAFETY: `viewportProblem` has found it to be a viewport.
+      // SAFETY: the checks above have validated the viewport and resolved its layers.
       const viewport = made as Viewport;
-
-      for (const name of viewport.frozenLayers ?? []) {
-        const key = layerKey(name);
-
-        if (frozenLayers.has(key)) continue;
-        const layer = this.#layers.get(key) ?? frozenXrefLayer(name, this.#xrefs);
-
-        if (!layer) refuse("undefined-layer", frozenLayerAbsent(name));
-
-        if (name.includes("|")) {
-          const audit = layerAuditKey(name);
-          const first = dependent.get(audit) ?? this.#audited.get(audit);
-          const twin = first && layerTwinProblem(name, first);
-
-          if (twin) refuse("duplicate-layer", twin);
-
-          if (!first) dependent.set(audit, layer!.name);
-        }
-
-        frozenLayers.set(key, layer!.name);
-      }
-
       let pushed: Viewport = { ...viewport, corner: pt(corner), center: pt(viewport.center) };
 
       if (viewport.frozenLayers !== undefined) {
-        pushed = { ...pushed, frozenLayers: [...frozenLayers.values()] };
+        pushed = { ...pushed, frozenLayers };
       }
 
       open.viewports.push(pushed);
@@ -8604,10 +9178,11 @@ export class DrawingBuilder<
         open.views.push([shown, takesViewId]);
       }
 
-      if (key !== undefined && isString(id)) {
+      if (identity && isString(id)) {
+        const { key, handle } = identity;
         this.#ids.set(key, id);
         open.ids.push(key);
-        this.#claim(validIdHandle(id), `the id ${JSON.stringify(id)}`, id);
+        this.#claim(handle, `the id ${JSON.stringify(id)}`, id);
       }
     } catch (thrown) {
       throw located(
@@ -8681,6 +9256,20 @@ export class DrawingBuilder<
 
     if (problem) refuse("text", problem);
     const role = this.#role(options);
+
+    if (role && this.#geometry && !this.#file) {
+      const made = this.#geometry.make("text", this.dxf, this.#current, [at, value], options, {
+        ...this.#geometryContext("text"),
+        resolved: role,
+      });
+
+      if (made?.kind === "text") {
+        // These fields also serve attribute definitions, which keep their own kind.
+        const { kind: _kind, layer: _layer, ...fields } = made;
+
+        return fields;
+      }
+    }
 
     const text: { -readonly [K in keyof Text]?: Text[K] } & Pick<
       Text,
@@ -8866,7 +9455,8 @@ export class DrawingBuilder<
     if (options.height !== undefined) refuse("role", DRAWN.roleAndHeight);
 
     if (options.style !== undefined) refuse("role", DRAWN.roleAndStyle);
-    let height = this.#roleFields(found).height;
+    const resolved = this.#roleFields(found);
+    let height = resolved.height;
 
     if (this.#open || this.#sheet) {
       if (view !== undefined) refuse("role", DRAWN.roleViewOnPaper);
@@ -8875,24 +9465,42 @@ export class DrawingBuilder<
       height = onPaper(this.#declared(view, "role").view, height, "height");
     }
 
-    return { height, style: this.#roleStyle(found) };
+    return { height, style: this.#roleStyle(found[0], resolved) };
   }
 
   /** A role's fields in the drawing's discipline. */
-  #roleFields([id, role]: readonly [string, StandardTextRole]): StandardTextRole {
-    return this.#inDiscipline("Text role", id, role);
+  #roleFields([id, role]: readonly [string, StandardTextRole]): PreparedTextRole {
+    const known = this.#textRoles?.get(id);
+
+    if (known) return known;
+    const prepared = this.#geometry?.textRole?.(id, role, this.#standard!.discipline);
+
+    if (prepared) {
+      if ("problem" in prepared) return refuse("standard", prepared.problem);
+      (this.#textRoles ??= new Map()).set(id, prepared);
+
+      return prepared;
+    }
+
+    const { height, font, widthFactor, obliqueAngle } = this.#inDiscipline("Text role", id, role);
+    const name = role.styleName ?? capitals(id);
+
+    return {
+      height,
+      style: { name, font, widthFactor: widthFactor ?? 1, obliqueAngle: obliqueAngle ?? 0 },
+    };
   }
 
   /**
    * The text style of a role, which enters the drawing when the role is first used: the firm's
    * style of its `styleName` in an edit of a file that holds it, and its own otherwise.
    */
-  #roleStyle(found: readonly [string, StandardTextRole]): string {
-    const { font, widthFactor, obliqueAngle } = this.#roleFields(found);
-    const name = found[1].styleName ?? capitals(found[0]);
+  #roleStyle(id: string, resolved: PreparedTextRole): string {
+    const { style } = resolved;
+    const { name } = style;
 
     if (layerKey(name) === layerKey(STANDARD_TEXT_STYLE)) {
-      if (this.#file === undefined) refuse("text-style", standardInEdit("text role", found[0]));
+      if (this.#file === undefined) refuse("text-style", standardInEdit("text role", id));
 
       return STANDARD_TEXT_STYLE;
     }
@@ -8903,7 +9511,11 @@ export class DrawingBuilder<
 
     if (own !== undefined) return own.name;
 
-    return this.#defineTextStyle({ name, font, widthFactor, obliqueAngle }, true);
+    if (!this.#textRoles?.has(id)) return this.#defineTextStyle(style, true);
+
+    this.#notTheFiles("textStyles", "Text style", name);
+
+    return this.#storeTextStyle(`Text style ${JSON.stringify(name)}`, style, true);
   }
 
   /**
@@ -8950,6 +9562,25 @@ export class DrawingBuilder<
     return shown;
   }
 
+  #geometryContext(call: string): GeometryContext | undefined {
+    if (call === "hatch") {
+      return { pattern: (name) => this.#patterns.get(layerKey(name))?.[0] };
+    }
+
+    if (call === "text" || call === "paragraph") {
+      return { textStyle: (name) => this.#textStyles.get(layerKey(name)) };
+    }
+
+    if (call === "leader") {
+      return {
+        leaderStyle: (name) => this.#leaderStyles.get(layerKey(name)),
+        textStyles: [...this.#textStyles.values()],
+      };
+    }
+
+    return undefined;
+  }
+
   /**
    * Checks the entity that `make` gives and the `EntityOptions` it was drawn with, whose type
    * parameters differ from method to method, and stores it. `method` is the builder method the
@@ -8957,7 +9588,8 @@ export class DrawingBuilder<
    */
   #add(
     call: (keyof DrawingBuilder & keyof typeof OPTION_KEYS) | Method,
-    options: EntityGiven | R12Dimensions | R12Leaders | undefined,
+    options: GeometryOptions,
+    args: readonly GeometryArgument[] | undefined,
     make: () => Entity,
   ): this {
     // Internal calls for a title block or a note pass the method to credit directly.
@@ -8972,19 +9604,31 @@ export class DrawingBuilder<
 
     try {
       if (isString(call)) checkOptions(call, options);
-      const key = id === undefined ? undefined : this.#idKey(id);
+      const identity = id === undefined ? undefined : this.#identity(id);
 
-      // An id `#idKey` takes is a string.
-      if (key !== undefined && isString(id)) this.#freeIdHandle(id);
+      if (identity && isString(id)) this.#freeIdHandle(id, identity.handle);
       const named = isString(id) ? { id } : {};
       // Before `make`, which takes a dimension's handles.
-      const color = this.#color(o);
-      const transparency = this.#transparency(o);
+      const ink = this.#file ? undefined : this.#geometry?.ink?.(this.dxf, o);
+      const color = ink ?? this.#color(o);
+      const transparency = ink ? undefined : this.#transparency(o);
+
+      const prepared =
+        this.#geometry && args && isString(call)
+          ? this.#geometry.make(
+              call,
+              this.dxf,
+              this.#current,
+              args,
+              options,
+              this.#geometryContext(call),
+            )
+          : undefined;
 
       // SAFETY: an entity with an id, a view, a linetype, a lineweight, a color and a transparency
       // its checks passed is an entity of its kind.
       const made = {
-        ...make(),
+        ...(prepared ?? make()),
         ...named,
         ...this.#viewOf(o),
         ...this.#style(o),
@@ -8996,10 +9640,11 @@ export class DrawingBuilder<
 
       if (this.#open && this.#drawsRoles(made, o)) this.#open.roles = true;
 
-      if (key !== undefined && isString(id)) {
+      if (identity && isString(id)) {
+        const { key, handle } = identity;
         this.#ids.set(key, id);
         (this.#open ?? this.#sheet)?.ids.push(key);
-        this.#claim(validIdHandle(id), `the id ${JSON.stringify(id)}`, id);
+        this.#claim(handle, `the id ${JSON.stringify(id)}`, id);
       }
     } catch (thrown) {
       // A refused entity holds no handle: those taken for it are free again.
@@ -9031,24 +9676,30 @@ export class DrawingBuilder<
     return made.kind === "insert" && this.#roleBlocks.has(layerKey(made.block));
   }
 
-  /** Checks an id the drawing does not have yet, and returns the key it is kept by. */
-  #idKey(id: unknown): string {
-    const problem = idProblem(id);
+  /** Check a name before the drawing claims its key or its stable CAD handle. */
+  #identity(id: unknown): PreparedId {
+    const prepared = isString(id) ? this.#geometry?.identity?.(id) : undefined;
 
-    if (problem) refuse("id", problem);
-    // SAFETY: an id of no problem is a string.
+    if (isString(prepared)) return refuse("id", prepared);
+
+    if (!prepared) {
+      const problem = idProblem(id);
+
+      if (problem) refuse("id", problem);
+    }
+
+    // SAFETY: the engine or idProblem has validated the id as a string.
     const name = id as string;
-    const key = idKey(name);
+    const key = prepared?.key ?? idKey(name);
     const first = this.#ids.get(key);
 
     if (first !== undefined) refuse("duplicate-id", duplicateIdProblem(name, first));
 
-    return key;
+    return prepared ?? { key, handle: validIdHandle(name) };
   }
 
   /** Refuses an id whose handle something else has. */
-  #freeIdHandle(id: string): void {
-    const handle = validIdHandle(id);
+  #freeIdHandle(id: string, handle: string): void {
     const other = this.#handles.get(handle);
 
     if (other === undefined) return;
@@ -9128,6 +9779,12 @@ export class DrawingBuilder<
 
   /** The linetype, lineweight and linetype scale an entity is stored with. */
   #style(options: EntityGiven): EntityStyle {
+    if (!this.#file) {
+      const prepared = this.#geometry?.stroke?.(this.dxf, options, this.#standard?.pens);
+
+      if (prepared) return this.#bindLine(prepared, refuse);
+    }
+
     const style: { -readonly [K in keyof EntityStyle]: EntityStyle[K] } = {};
     const scale: unknown = options.linetypeScale;
 
@@ -9192,6 +9849,24 @@ export class DrawingBuilder<
     return style;
   }
 
+  #bindLine<T extends Layer | EntityStyle>(
+    { fields, reference, definition }: StyledRecord<T>,
+    fail: (rule: LintRule, problem: string) => never,
+  ): T {
+    if (definition) {
+      if (this.#standard) fail("linetype-outside-standard", DRAWN.linetypeDefined);
+      const label = `Linetype ${JSON.stringify(definition.name)}`;
+      const linetype = this.#storeLinetype(label, definition, true);
+
+      return { ...fields, linetype };
+    }
+
+    if (reference !== undefined)
+      return { ...fields, linetype: this.#linetypeName(reference, fail) };
+
+    return fields;
+  }
+
   /**
    * The name of the linetype a layer or entity asks for, in the spelling the
    * drawing has it. A definition is defined first if the drawing does not have it.
@@ -9248,6 +9923,10 @@ export class DrawingBuilder<
       isString(definition.name) ? definition.name : undefined,
     );
 
+    const prepared = this.#geometry?.linetype?.(definition);
+
+    if (prepared) return this.#storeLinetype(label, prepared, inline);
+
     // SAFETY: `marksProblem` checks marks of any shape, as from plain JavaScript, once
     // `linetypeProblem` has found the pattern to be numbers.
     const problem =
@@ -9274,6 +9953,11 @@ export class DrawingBuilder<
       definition.pattern as readonly number[],
     ];
 
+    return this.#storeLinetype(label, { name, description, pattern: lengths, marks }, inline);
+  }
+
+  #storeLinetype(label: string, line: Linetype, inline: boolean): string {
+    const { name, description, pattern: lengths, marks = [] } = line;
     const key = layerKey(name);
     const auditKey = layerAuditKey(name);
     const twin = layerTwinProblem(name, this.#linetypesAudited.get(auditKey) ?? name, "linetype");
@@ -9363,6 +10047,10 @@ export class DrawingBuilder<
       isString(definition.name) ? definition.name : undefined,
     );
 
+    const prepared = this.#geometry?.textStyle?.(definition);
+
+    if (prepared) return this.#storeTextStyle(label, prepared, inline);
+
     const problem = textStyleProblem(
       definition.name,
       definition.font,
@@ -9381,6 +10069,11 @@ export class DrawingBuilder<
       (definition.obliqueAngle ?? 0) as number,
     ];
 
+    return this.#storeTextStyle(label, { name, font, widthFactor, obliqueAngle }, inline);
+  }
+
+  #storeTextStyle(label: string, definition: TextStyle, inline: boolean): string {
+    const { name, font, widthFactor = 1, obliqueAngle = 0 } = definition;
     const key = layerKey(name);
     const auditKey = layerAuditKey(name);
     const first = this.#textStylesAudited.get(auditKey) ?? name;
@@ -9464,7 +10157,34 @@ interface Drawn {
 /** The maps of each standard a drawing has been drawn to. */
 const drawnStandards = new WeakMap<Standard, Drawn>();
 
-/** The standard `options` draws the drawing to, checked with the options it rules out. */
+// The WeakMap and the live objects belong to this copy of the library.
+// Share the same index whether Blood or JS checked the drawing's settings.
+function drawnIndex(standard: Standard): Drawn {
+  let drawn = drawnStandards.get(standard);
+
+  if (!drawn) {
+    const byKey = <T>(entries: Readonly<Record<string, T>>, key: (name: string) => string) =>
+      new Map(Object.entries(entries).map(([name, entry]) => [key(name), [name, entry] as const]));
+
+    drawn = {
+      standard,
+      layers: byKey(standard.layers, layerKey),
+      linetypes: byKey(standard.linetypes, layerKey),
+      pens: new Map(Object.entries(standard.pens).map(([id, pen]) => [idKey(id), pen.lineweight])),
+      textRoles: byKey(standard.textRoles, idKey),
+      scales: byKey(standard.scales, idKey),
+      dimensionStyles: byKey(standard.dimensionStyles, idKey),
+      leaderStyles: byKey(standard.leaderStyles, idKey),
+      sheetFormats: byKey(standard.sheetFormats, idKey),
+      titleBlocks: byKey(standard.titleBlocks, idKey),
+      fields: {},
+    };
+    drawnStandards.set(standard, drawn);
+  }
+
+  return drawn;
+}
+
 /** The options of a drawing that say what standard it is drawn to, each as given. */
 interface StandardGiven {
   readonly standard?: unknown;
@@ -9492,28 +10212,7 @@ function drawnTo(options: StandardGiven, dxf: string): Drawn | undefined {
   if (dxf === "R12") refuse("standard", DRAWN.r12);
 
   if (options.linetypeScale !== undefined) refuse("standard", DRAWN.linetypeScale);
-  let drawn = drawnStandards.get(standard);
-
-  if (!drawn) {
-    const byKey = <T>(entries: Readonly<Record<string, T>>, key: (name: string) => string) =>
-      new Map(Object.entries(entries).map(([name, entry]) => [key(name), [name, entry] as const]));
-
-    drawn = {
-      standard,
-      layers: byKey(standard.layers, layerKey),
-      linetypes: byKey(standard.linetypes, layerKey),
-      pens: new Map(Object.entries(standard.pens).map(([id, pen]) => [idKey(id), pen.lineweight])),
-      textRoles: byKey(standard.textRoles, idKey),
-      scales: byKey(standard.scales, idKey),
-      dimensionStyles: byKey(standard.dimensionStyles, idKey),
-      leaderStyles: byKey(standard.leaderStyles, idKey),
-      sheetFormats: byKey(standard.sheetFormats, idKey),
-      titleBlocks: byKey(standard.titleBlocks, idKey),
-      fields: {},
-    };
-    drawnStandards.set(standard, drawn);
-  }
-
+  const drawn = drawnIndex(standard);
   const fields = drawingFields(options.fields, standard);
 
   if (discipline === undefined) return { ...drawn, fields };
@@ -9586,6 +10285,173 @@ function idWith(id: string): { readonly id?: string } {
 /** A box of a sheet format, `[left, bottom, right, top]`, as a `Zone`. */
 function zoneOf([left, bottom, right, top]: readonly [number, number, number, number]): Zone {
   return Object.freeze({ left, bottom, right, top, width: right - left, height: top - bottom });
+}
+
+// Plan the dependencies before checking the destination. Keep the source
+// definitions themselves so repeated use of a title preserves their identity.
+function prepareTitleBlocks(titleBlock: StandardTitleBlock): PreparedTitleBlocks {
+  const drawing = titleBlock.block!;
+  const byName = new Map((drawing.blocks ?? []).map((b) => [layerKey(b.name), b]));
+  const start = byName.get(layerKey(titleBlock.blockName!))!;
+  // Each block comes after the blocks it inserts.
+  const closure: Block[] = [];
+  const seen = new Set<Block>();
+
+  const visit = (block: Block): void => {
+    if (seen.has(block)) return;
+    seen.add(block);
+
+    for (const e of block.entities) {
+      const inner = e.kind === "insert" ? byName.get(layerKey(e.block)) : undefined;
+
+      if (inner) visit(inner);
+    }
+
+    closure.push(block);
+  };
+
+  visit(start);
+  const styles = new Set<string>();
+
+  for (const block of closure) {
+    for (const e of block.entities)
+      if ((e.kind === "text" || e.kind === "paragraph") && e.style) styles.add(layerKey(e.style));
+
+    for (const a of block.attributes ?? []) if (a.style) styles.add(layerKey(a.style));
+  }
+
+  return {
+    styles: (drawing.textStyles ?? [])
+      .filter((style) => styles.has(layerKey(style.name)))
+      .map((style) => ({ style, key: layerKey(style.name), audit: layerAuditKey(style.name) })),
+    blocks: closure.map((block) => {
+      const claims: [string, string, string?][] = [];
+
+      const claim = (handle: string, what: string, id?: string): void => {
+        claims.push(id === undefined ? [handle, what] : [handle, what, id]);
+      };
+
+      const handles = blockHandles(block.name);
+      const named = `the block ${JSON.stringify(block.name)}`;
+
+      for (const handle of [handles.record, handles.begin, handles.end]) claim(handle, named);
+
+      for (const { tag } of block.attributes ?? []) {
+        claim(
+          definitionHandle(block.name, tag),
+          `the attribute ${JSON.stringify(tag)} of ${named}`,
+        );
+      }
+
+      for (const e of block.entities) {
+        if (e.id === undefined) continue;
+        claim(validIdHandle(e.id), `the id ${JSON.stringify(e.id)}`, e.id);
+        // The handles #placed takes for an insert with an id.
+        const tags = e.kind === "insert" ? (byName.get(layerKey(e.block))?.attributes ?? []) : [];
+
+        if (tags.length === 0) continue;
+        const insert = `the insert ${JSON.stringify(e.id)}`;
+
+        for (const { tag } of tags) {
+          claim(
+            insertAttributeHandle(e.id, tag),
+            `the attribute ${JSON.stringify(tag)} of ${insert}`,
+          );
+        }
+
+        claim(insertEndHandle(e.id), `the end of the attributes of ${insert}`);
+      }
+
+      const layers = [...block.entities, ...(block.attributes ?? [])].map((e) => e.layer);
+      const linetypes: unknown[] = [];
+
+      for (const e of block.entities) {
+        const styled: { readonly layer: string; readonly linetype?: unknown } = e;
+        const linetype = styled.linetype;
+
+        if (linetype !== undefined) linetypes.push(linetype);
+      }
+
+      return {
+        block,
+        key: layerKey(block.name),
+        audit: layerAuditKey(block.name),
+        claims,
+        layers: [...new Set(layers)].filter((layer) => layer !== "0"),
+        linetypes,
+      };
+    }),
+  };
+}
+
+function prepareTitle(
+  drawn: Drawn,
+  name: string,
+  id: string,
+  block: StandardTitleBlock,
+  given: unknown,
+): PreparedTitle {
+  const { standard } = drawn;
+  const oneDrawing = standard.sheetFiles === "one-drawing";
+  const fields = Object.entries(block.fields);
+
+  if (oneDrawing && fields.some(([, f]) => f.source === "fileName" || f.source === "layoutName")) {
+    refuse("standard", READS_A_NAME);
+  }
+
+  const own = titleBlockValues(given, id, fields);
+
+  if (own.number !== undefined) {
+    if (oneDrawing && own.number !== name) {
+      refuse("layout", numberNotLayoutName(own.number, name));
+    }
+
+    const problem = oneDrawing ? undefined : sheetNumberProblem(own.number);
+
+    if (problem) refuse("sheet-per-file", sheetNumberOfFile(problem));
+  }
+
+  const values = { ...drawn.fields, ...own };
+
+  if (oneDrawing) values.number = name;
+  const attributes: Record<string, string> = {};
+  const tags: string[] = [];
+  const scaleTags: string[] = [];
+
+  for (const [tag, field] of fields) {
+    const key = field.fills ?? tag;
+
+    if (field.source === "layoutName") {
+      // Such a field is in a file of one sheet, so the drawing's own value is this sheet's.
+      if (values[key] !== undefined && values[key] !== name) {
+        refuse("layout", layoutNameField(tag, key, name));
+      }
+    } else if (field.source === "currentDate") {
+      const taken = fields.some(([, f]) => f.source === "attribute" && (f.fills ?? "") === key);
+
+      if (own[key] !== undefined && !taken) {
+        refuse(
+          "layout",
+          filledByCad(tag, key, "the date the leading CAD app opens or plots the sheet"),
+        );
+      }
+    } else if (field.source === "attribute") {
+      tags.push(tag);
+      const value = values[key];
+
+      if (value !== undefined) attributes[tag] = value;
+      else if (key === "scale") scaleTags.push(tag);
+    }
+  }
+
+  return {
+    attributes,
+    tags,
+    scaleTags,
+    ...(!oneDrawing && own.number !== undefined && { number: own.number }),
+    border: idWith(`${name}.border`),
+    title: idWith(`${name}.title-block`),
+  };
 }
 
 /**

@@ -1,0 +1,243 @@
+namespace tsdraft
+
+priv fn author_title_defaults(mut data: AuthorStandard,s: std.json.DocNode,fields: Map<str,str>) fails { DrawingError } {
+    if fields.is_empty() { return }
+    let allowed = Set.new<str>()
+    for key in ["number","title","project","date","scale","drawnBy","checkedBy"] { let _ = allowed.insert(key.clone()) }
+    let titles = cad_field(s,"titleBlocks")
+    let scan = titles.fields()
+    while scan.next(titles) is .Some(title) {
+        let list = cad_field(title.value,"fields")
+        let it = list.fields()
+        while it.next(list) is .Some(f) {
+            if f.value.get("fills").is_none() { let _ = allowed.insert(f.key_str()) }
+        }
+    }
+    for key in fields.keys_view() {
+        if !allowed.contains(key) { fail drawing_error("Unknown drawing field $key") }
+        let text = fields.get_cloned(key) ?? ""
+        let _ = author_text(text,false)?
+        if key == "number" {
+            if !data.single { fail drawing_error("The sheet number comes from the layout name") }
+            let issue = firm_number(text)
+            if !issue.is_empty() { fail drawing_error(issue) }
+        }
+        data.fields.insert(key.clone(),move text)
+    }
+}
+
+// Visit only referenced blocks, children before parents. The standard
+// validator already checked the drawing and its layers and linetypes.
+priv struct AuthorTitle {
+    blocks: std.BTreeMap<str,std.json.DocElems>
+    seen: Set<str> = Set.new()
+    order: Vec<str> = []
+    styles: Set<str> = Set.new()
+}
+
+priv fn author_title_definition(mut stage: DrawingBuilder, d: DrawingBuilder, group: str, item: std.json.DocNode) -> bool fails { DrawingError } {
+    let name = cad_str(item,"name")
+    let key = author_record_key(group,name)
+    let json = canonical_value(item)?
+    if d.records.get_view(key) is .Some(existing) {
+        let held = read_json(existing)?
+        if canonical_value(held.root())? != json { fail drawing_error("Conflicting title definition $name") }
+        return false
+    }
+    let _ = author_definition(stage,group,name,false)?
+    author_store_record(mut stage,group,name,move json)
+    true
+}
+
+priv fn author_title_graph(src: std.json.DocNode,name: str) -> AuthorTitle fails { DrawingError } {
+    let graph = AuthorTitle { blocks:cad_index(src,"blocks")? }
+    author_title_visit(src,mut graph,author_key(name),0)?
+    move graph
+}
+
+priv fn author_title_block(blocks: std.json.DocNode,graph: AuthorTitle,key: str) -> std.json.DocNode from { blocks } fails { DrawingError } {
+    let cursor = graph.blocks.get_cloned(key) ?? fail drawing_error("Missing title block $key")
+    cursor.next(blocks) ?? fail drawing_error("Invalid title block $key")
+}
+
+priv fn author_title_visit(src: std.json.DocNode,mut graph: AuthorTitle,key: str,depth: u64) fails { DrawingError } {
+    if depth > 64 { fail drawing_error("Title block nesting exceeds limit") }
+    if !graph.seen.insert(key.clone()) { return }
+    // Keep a cursor independent of the graph while descending into children.
+    let cursor = graph.blocks.get_cloned(key) ?? fail drawing_error("Missing title block $key")
+    let blocks = cad_field(src,"blocks")
+    let block = cursor.next(blocks) ?? fail drawing_error("Invalid title block $key")
+    for group in ["entities","attributes"] {
+        let items = cad_field(block,group)
+        let it = items.elems()
+        while it.next(items) is .Some(e) {
+            let kind = cad_str(e,"kind")
+            if kind == "insert" {
+                author_title_visit(src,mut graph,author_key(cad_str(e,"block")),depth+1)?
+            }
+            if group == "attributes" || kind == "text" || kind == "paragraph" {
+                if e.get("style").is_some() { let _ = graph.styles.insert(author_key(cad_str(e,"style"))) }
+            }
+        }
+    }
+    graph.order.push(key.clone())
+}
+
+priv fn author_copy_title(mut stage: DrawingBuilder,d: DrawingBuilder,src: std.json.DocNode,
+    name: str) fails { DrawingError } {
+    let graph = author_title_graph(src,name)?
+    let list = cad_field(src,"textStyles")
+    let styles = list.elems()
+    while styles.next(list) is .Some(style) {
+        if graph.styles.contains(author_key(cad_str(style,"name"))) {
+            let _ = author_title_definition(mut stage,d,"textStyles",style)?
+        }
+    }
+    for key in graph.order {
+        let block = author_title_block(cad_field(src,"blocks"),graph,key)?
+        author_copy_title_block(mut stage,d,block,key)?
+    }
+}
+
+priv fn author_copy_title_block(mut stage: DrawingBuilder,d: DrawingBuilder,block: std.json.DocNode,
+    key: str) fails { DrawingError } {
+    if !author_title_definition(mut stage,d,"blocks",block)? { return }
+    let name = cad_str(block,"name")
+    let _ = author_space_handles(mut stage,name,false)?
+    let tags: Map<str,bool> = Map.new()
+    for group in ["entities","attributes"] {
+        let items = cad_field(block,group)
+        let it = items.elems()
+        while it.next(items) is .Some(e) {
+            let layer = cad_str(e,"layer")
+            if layer != "0" { stage.standard_layer(layer)? }
+            if e.get("linetype").is_some() {
+                let line = cad_str(e,"linetype")
+                if !lint_has(["byblock","bylayer"],author_key(line)) { let _ = stage.standard_linetype(line)? }
+            }
+            if group == "attributes" {
+                let tag = cad_str(e,"tag")
+                author_definition_handle(mut stage,name,tag,true)?
+                tags.insert(tag.clone(),cad_str(e,"kind") == "paragraph")
+            } else if e.get("id").is_some() {
+                let id = cad_str(e,"id")
+                if !rule_id(id).is_empty() || !stage.ids.insert(author_key(id)) { fail drawing_error("Invalid or duplicate title entity id $id") }
+                let owner: AuthorOwner = if cad_str(e,"kind") == "insert" { .Insert(cad_str(e,"block")) } else { .Entity }
+                let _ = author_entity_handles(mut stage,.Some(id.clone()),owner)?
+            }
+        }
+    }
+    if !tags.is_empty() { stage.tags.insert(key.clone(),move tags) }
+}
+
+priv fn author_title_id(layout: str,suffix: str) -> Option<str> {
+    let id = "$layout.$suffix"
+    if rule_id(id).is_empty() { .Some(move id) } else { .None }
+}
+
+// Resolve the same title fields for the typed SDK and the npm builder.
+// The sheet keeps the keys whose scale is unknown until its last viewport.
+priv fn author_title_fields(mut sheet: AuthorSheet, layout: str, single: bool,
+    fields: std.json.DocNode, defaults: Map<str,str>, values: Map<str,str>) -> Map<str,str> fails { DrawingError } {
+    let given = defaults.clone()
+    let keys = Set.new<str>()
+    let attributes = Set.new<str>()
+    let scan = fields.fields()
+    while scan.next(fields) is .Some(f) {
+        let key = cad_str(f.value,"fills",f.key_str())
+        let source = cad_str(f.value,"source")
+        if !single && (source == "fileName" || source == "layoutName") {
+            fail drawing_error("A file or layout name field requires a sheet-per-file standard")
+        }
+        let _ = keys.insert(key.clone())
+        if source == "attribute" && f.value.get("fills").is_some() { let _ = attributes.insert(key.clone()) }
+    }
+    for key in values.keys_view() {
+        if !keys.contains(key) { fail drawing_error("Unknown title field $key") }
+        let text = values.get_cloned(key) ?? ""
+        let _ = author_text(text,false)?
+        given.insert(key.clone(),move text)
+    }
+    if single {
+        if given.get_cloned("number") is .Some(number) {
+            let issue = firm_number(number)
+            if !issue.is_empty() { fail drawing_error(issue) }
+            sheet.number = move number
+        }
+    } else {
+        if given.get_view("number") is .Some(number) && number != layout {
+            fail drawing_error("Sheet number differs from layout name")
+        }
+        given.insert("number",layout.clone())
+    }
+    let result = Map.new<str,str>()
+    let it = fields.fields()
+    while it.next(fields) is .Some(f) {
+        let tag = f.key_str()
+        let key = cad_str(f.value,"fills",tag)
+        let source = cad_str(f.value,"source")
+        if source == "attribute" {
+            if given.get_cloned(key) is .Some(text) { result.insert(tag.clone(),move text) }
+            else if key == "scale" { sheet.scale_tags.push(tag.clone()) }
+        } else if source == "layoutName" && given.get_view(key) is .Some(text) && text != layout {
+            fail drawing_error("Title field $tag must match the layout name")
+        } else if source == "currentDate" && values.contains(key) && !attributes.contains(key) {
+            fail drawing_error("CAD fills $tag with the current date")
+        }
+    }
+    move result
+}
+
+/// Place a standard's border and attribute block. Stage definitions and
+/// inserts together so a conflict cannot leave half a title on the sheet.
+pub fn DrawingBuilder.title_block(mut d: DrawingBuilder,values: Map<str,str> = Map.new()) fails { DrawingError } {
+    if d.space.sheet.title { fail drawing_error("This sheet already has a title block") }
+    let format = read_json(author_sheet_format(d)?)?
+    let (_,json) = author_standard_entry(d,"titleBlocks",cad_str(format.root(),"titleBlock"))?
+    let doc = read_json(json)?
+    let title = doc.root()
+    let stage = DrawingBuilder { units:d.units.clone(),dxf:d.dxf.clone(),scale:d.scale.clone(),standard:d.standard.clone(),
+        tags:d.tags.clone(),layers:d.layers.clone(),names:d.names.clone(),
+        space:AuthorSpace { name:d.space.name.clone(),paper:d.space.paper.clone(),sheet:d.space.sheet.clone() } }
+    let .Some(s) = d.standard else { fail drawing_error("Missing standard") }
+    let attrs = author_title_fields(mut stage.space.sheet,d.space.name,s.single,cad_field(title,"fields"),s.fields,values)?
+    stage.standard_layer(cad_str(title,"layer"))?
+    let layer = stage.current.clone()
+    let name = cad_str(title,"blockName")
+    if title.get("block") is .Some(src) {
+        author_copy_title(mut stage,d,src,name)?
+        stage.current = move layer
+    }
+    if title.get("xref") is .Some(x) {
+        let ref = cad_str(x,"name")
+        let path = cad_str(x,"path")
+        if d.records.get_view(author_record_key("xrefs",ref)) is .Some(record) {
+            let held = read_json(record)?
+            if cad_str(held.root(),"path") != path { fail drawing_error("Conflicting title border path") }
+        } else { stage.xref(Xref { name:ref.clone(),path:move path })? }
+        let point = cad_point(x,"at")
+        stage.insert(ref,xy(point.x,point.y),InsertOptions { id:author_title_id(d.space.name,"border") })?
+    }
+    if !name.is_empty() {
+        stage.space.sheet.title_index = d.space.entities.len()+stage.space.entities.len()
+        stage.insert(name,xy(0.0,0.0),InsertOptions { id:author_title_id(d.space.name,"title-block"),attributes:.Some(move attrs) })?
+    }
+    // Only new ids are staged. Copying every model id for each sheet
+    // would make the cost of a title depend on the size of the model.
+    for key in stage.ids.items_view() {
+        if d.ids.contains(key) { fail drawing_error("Duplicate title id $key") }
+    }
+    author_accept_title(mut d,stage)?
+    stage.space.sheet.title = true
+    for key in stage.records.keys_view() {
+        if stage.records.get_cloned(key) is .Some(record) { d.records.insert(key.clone(),move record) }
+    }
+    for key in stage.space.claimed { d.space.claimed.push(key.clone()) }
+    for key in stage.space.ids.keys_view() { d.space.ids.insert(key.clone(),stage.space.ids.get_cloned(key) ?? "") }
+    for entity in stage.space.entities { d.space.entities.push(entity.clone()) }
+    d.space.sheet = stage.space.sheet.clone()
+    d.names = stage.names.clone()
+    for key in stage.ids.items_view() { let _ = d.ids.insert(key.clone()) }
+    d.tags = stage.tags.clone()
+    d.layers = stage.layers.clone()
+}

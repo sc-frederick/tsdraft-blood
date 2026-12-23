@@ -1,0 +1,89 @@
+// Validate an assembled record before publishing it. Seed only the style,
+// fonts and block names used by this record, never a copy of the drawing.
+namespace tsdraft
+
+priv fn author_record_index(d: DrawingBuilder) -> LintIndex {
+    LintIndex {
+        r12:d.dxf == "R12", units:d.units.clone(), names:std.BTreeMap.new(), handles:std.BTreeMap.new(),
+        blocks:[], bases:[], boxes:[], fit_bounds:[], definitions:[], style_factors:std.BTreeMap.new(),
+        tags:[], ids:std.BTreeMap.new(), extent_cost:[], placed:[], edges:[], xrefs:[],
+        patterns:std.BTreeMap.new(), table_styles:std.BTreeMap.new(), marks:[], leader_blocks:[],
+        leader_scales:std.BTreeMap.new(), dims:std.BTreeMap.new()
+    }
+}
+
+priv fn author_checked(log: LintLog) fails { DrawingError } {
+    for issue in log.diagnostics {
+        if issue.severity == "error" { fail drawing_error(issue.message) }
+    }
+    if !log.complete { fail drawing_error("Record exceeds native validation limits") }
+}
+
+priv fn author_saved(d: DrawingBuilder, group: str, name: str) -> str from { d } fails { DrawingError } {
+    d.records.get_view(author_record_key(group,name)) ?? fail drawing_error("Unknown $group entry $name")
+}
+
+priv fn author_validate_table_style(d: DrawingBuilder, record: str) fails { DrawingError } {
+    let doc = read_json(record)?
+    let index = author_record_index(d)
+    author_grid_style(d,doc.root(),mut index)?
+}
+
+priv fn author_grid_style(d: DrawingBuilder, style: std.json.DocNode, mut index: LintIndex) fails { DrawingError } {
+    for part in ["","header","title","data"] {
+        let cell = style.get(part) ?? style
+        let name = cad_str(cell,"textStyle","Standard")
+        let key = author_key(name)
+        if key == "standard" || index.names.contains("textStyle/$key") { continue }
+        let font = read_json(author_saved(d,"textStyles",name)?)?
+        if cad_str(font.root(),"font").ends_with(".shx") { index.names.insert("shx/$key","") }
+        index.names.insert("textStyle/$key",name)
+    }
+    let log = LintLog { diagnostics:[] }
+    lint_grid_style(style,mut index,mut log)
+    author_checked(log)?
+}
+
+priv fn author_grid_symbol(cell: std.json.DocNode, mut index: LintIndex) {
+    // The generated writer has resolved each block to a defined name.
+    if cell.get("block") is .Some(name) {
+        index.ids.insert("block/${author_key(name.as_str() ?? "")}",0)
+    }
+}
+
+priv fn author_validate_table(d: DrawingBuilder, record: str) fails { DrawingError } {
+    let doc = read_json(record)?
+    let n = doc.root()
+    let name = cad_str(n,"style")
+    let definition = read_json(author_saved(d,"tableStyles",name)?)?
+    let index = author_record_index(d)
+    author_grid_style(d,definition.root(),mut index)?
+    let style = index.table_styles.get_cloned(author_key(name)) ?? fail drawing_error("Invalid table style $name")
+    if record.contains("\"block\":") {
+        if n.get("title") is .Some(title) { author_grid_symbol(title,mut index) }
+        let rows = cad_field(n,"rows")
+        let it = rows.elems()
+        let row = n.get("header")
+        loop {
+            let cells = row ?? it.next(rows) ?? break
+            row = .None
+            let scan = cells.elems()
+            while scan.next(cells) is .Some(cell) { author_grid_symbol(cell,mut index) }
+        }
+    }
+    // Symbol fitting is deferred until block extents are known. Text,
+    // coverage, row heights and the room between margins are known now.
+    let columns = cad_field(n,"columns")
+    let fit = LintGridFit { style }
+    let log = LintLog { diagnostics:[] }
+    let issue = lint_grid_problem(n,columns,style,index,mut fit,mut log)
+    if !issue.is_empty() { fail drawing_error(issue) }
+    author_checked(log)?
+    let it = columns.elems()
+    while it.next(columns) is .Some(width) {
+        if lint_written((width.as_f64() ?? 0.0)-2.0*style.margin) <= 0.0 {
+            fail drawing_error("A table column needs room for text between its margins")
+        }
+    }
+    if !fit.diameter.is_empty() { fail drawing_error(fit.diameter) }
+}

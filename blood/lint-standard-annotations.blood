@@ -1,0 +1,437 @@
+namespace tsdraft
+
+// Each pass is ordered like the reference: text, scaled annotation, then
+// explicitly view-specific model geometry. A layout has no clipping window.
+priv struct FirmWindow {
+    priv layout: str = ""
+    priv shown: str
+    priv own: str = ""
+    priv ratio: f64 = 0.0
+    priv scale: f64 = 1.0
+    priv view: Option<InspectView> = .None
+    priv warned: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+priv fn firm_annotations(root: std.json.DocNode,s: std.json.DocNode,mut p: CadPlan,mut f: FirmIndex,
+    mut log: LintLog) fails { DrawingError } {
+    if !firm_model_walk(root,mut f,mut log) { return }
+    let model = cad_field(root,"entities")
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    for sheet_index in 0..layouts.len() {
+        let sheet = it.next(layouts) ?? break
+        let name = cad_str(sheet,"name")
+        let paper = cad_str(sheet,"paper")
+        let (units,_,_) = rule_paper(paper)
+        if units != f.paper { continue }
+        let label = "layout ${std.json.encode(name)}"
+        let views = cad_field(sheet,"viewports")
+        // Every visible window scans the model for text and dimensions.
+        // A named view scans it a third time. Bail out before measuring any
+        // text if even the mandatory scans cannot fit the remaining budget.
+        let probe = views.elems()
+        let least = 0u64
+        for i in 0..views.len() {
+            let v = probe.next(views) ?? break
+            if f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
+            let own = cad_str(v,"view",cad_str(v,"id"))
+            let passes = if own.is_empty() || lint_units16(own) > 64 { 2u64 } else { 3u64 }
+            least += 512+model.raw_bytes().len+16*passes*model.len()
+            if least > f.left { log.complete = false; return }
+        }
+        let windows = views.elems()
+        for i in 0..views.len() {
+            let v = windows.next(views) ?? break
+            if f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
+            if !firm_spend(512+cad_field(root,"entities").raw_bytes().len,mut f,mut log) { return }
+            let view = inspect_view(v,cad_paper(paper)?,cad_units(root)?)?
+            let ratio = cad_num(v,"ratio")
+            let scale = f.scales.get_cloned(model_number(lint_written(ratio))) ?? "a ratio of ${model_number(ratio)}"
+            let which = if v.get("id").is_some() { std.json.encode(cad_str(v,"id")) } else { "#$i of $label" }
+            let own = cad_str(v,"view",cad_str(v,"id"))
+            let window = FirmWindow { shown: "in viewport $which at $scale",own: if lint_units16(own) <= 64 { std.text.ascii_lower_str(own) } else { "" },
+                ratio,scale: view.scale,view: .Some(move view) }
+            firm_lettering(root,s,root,mut p,mut window,mut f,mut log)?
+        }
+        let window = FirmWindow { shown: "on $label", layout: name.clone() }
+        firm_lettering(root,s,sheet,mut p,mut window,mut f,mut log)?
+    }
+}
+
+priv fn firm_visible(box: GeoBox,w: FirmWindow) -> bool {
+    let .Some(v) = w.view else { return true }
+    let b = LintBox { low: LintPoint { x: box.low.x,y: box.low.y }, high: LintPoint { x: box.high.x,y: box.high.y } }
+    lint_reaches(.Some(b),v.center.x,v.center.y,(v.frame.high.x-v.frame.low.x)/v.scale/2.0,
+        (v.frame.high.y-v.frame.low.y)/v.scale/2.0,v.dir.x,v.dir.y)
+}
+
+priv fn firm_frozen(layer: str,w: FirmWindow) -> bool {
+    if w.view is .Some(v) { return v.frozen.contains(layer) }
+    false
+}
+
+priv fn firm_wrong(view: str,at: LintAt,geometry: bool,mut w: FirmWindow,mut log: LintLog) {
+    if view.is_empty() || w.own.is_empty() || w.own == std.text.ascii_lower_str(view) || !w.warned.insert(at.entity ?? 0) { return }
+    let reason = if geometry { "which shows a different view" } else { "which shows another view at its scale" }
+    lint_warn(mut log,at,"viewport-shows-other-view","It is drawn for the view ${std.json.encode(view)}, and is shown ${w.shown}, $reason. Keep each view's drawing in its own part of model space, out of the other's viewport, or freeze its layer in this viewport")
+}
+
+priv fn firm_round(n: f64) -> str {
+    model_number(std.num.parse_f64(std.text.fmt_f64_fixed(n,3)) ?? n)
+}
+
+priv fn firm_height(s: std.json.DocNode,at: LintAt,what: str,height: f64,style: str,view: str,note: bool,
+    mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) {
+    let plotted = height*w.scale
+    let minimum = cad_num(s,"minTextHeight")
+    let source = "the standard's least height"
+    let correct = false
+    let key = author_key(style)
+    if f.entries.get_cloned("textRoles/$key") is .Some((id,_)) {
+        let text_roles_table = cad_field(s,"textRoles")
+        let text_roles_cursor = f.entries.get_cloned("textRoles/${key}")
+        let role = firm_entry(text_roles_table,text_roles_cursor) ?? return
+        let q = std.json.encode(id)
+        if !firm_spend(role.raw_bytes().len,mut f,mut log) { return }
+        if !firm_skip(role,"the text role $q",mut f) {
+            let role_groups = cad_field(role,"byDiscipline")
+            let fields = firm_override(role,role_groups,f.discipline)
+            let expected = cad_num(fields,"height",cad_num(role,"height"))
+            minimum = cad_num(fields,"minTextHeight",cad_num(role,"minTextHeight",minimum))
+            if minimum != cad_num(s,"minTextHeight") { source = "the least height for the role $q" }
+            correct = lint_written(plotted) == lint_written(expected)
+            if !correct {
+                let advice = if note { "a leader's note takes its text style and height from a role. Give the leader role, in place of textStyle and textHeight" }
+                    else if w.view.is_some() { "it was sized for another scale. Draw it in the view of the viewport that shows it" }
+                    else { "a text on a layout plots at its height. Draw it in its role, and insert its block at a scale of 1" }
+                lint_error(mut log,at,"height-off-role","$what of the role $q plots ${firm_round(plotted)} ${f.paper} tall ${w.shown}, and the role is ${firm_round(expected)} ${f.paper}: $advice")
+            }
+        }
+    }
+    if lint_written(plotted) < lint_written(minimum) {
+        lint_error(mut log,at,"height-below-standard","$what plots ${firm_round(plotted)} ${f.paper} tall ${w.shown}, below $source of ${model_number(minimum)} ${f.paper}")
+    }
+    if correct && !note { firm_wrong(view,at,false,mut w,mut log) }
+}
+
+priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.json.DocNode,mut p: CadPlan,
+    mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
+    let layout = w.view.is_none()
+    let suffix = if layout { " of layout ${std.json.encode(w.layout)}" } else { "" }
+    let base = if layout { LintAt { field: "layout",name: w.layout.clone() } } else { LintAt {} }
+    let list = cad_field(space,"entities")
+    let m = CadMatrix { a: 1.0,b: 0.0,c: 0.0,d: 1.0,x: 0.0,y: 0.0 }
+    for pass in 0..3 {
+        if pass == 2 && w.own.is_empty() { return }
+        let it = list.elems()
+        for i in 0..list.len() {
+            let e = it.next(list) ?? break
+            if !firm_spend(16,mut f,mut log) { return }
+            let kind = cad_str(e,"kind")
+            if pass == 0 && !lint_has(["leader","insert","text","paragraph"],kind) { continue }
+            if pass == 1 && kind != "leader" && !kind.ends_with("-dimension") { continue }
+            if pass == 2 && e.get("view").is_none() { continue }
+            let layer = author_key(cad_str(e,"layer"))
+            let insert = kind == "insert"
+            if firm_frozen(layer,w) || (if insert { f.seen.contains("frozen/$layer") } else { f.seen.contains("hidden/$layer") }) { continue }
+            let at = firm_at(e,i,base)
+            at.prefix = "$kind #$i$suffix: "
+            let view = cad_str(e,"view")
+            if lint_units16(view) > 64 { view = "" }
+            if insert || kind == "text" || kind == "paragraph" {
+                if pass == 0 {
+                    firm_text(root,s,e,p,m,layer,at,view,0,false,mut w,mut f,mut log)?
+                }
+                continue
+            }
+            if kind == "leader" || kind.ends_with("-dimension") {
+                let family = if kind == "leader" { "leader" } else { "dimension" }
+                let key = author_key(cad_str(e,"style"))
+                let .Some(style) = f.styles.get_cloned("$family/$key") else { continue }
+                let same = lint_written(w.ratio) == lint_written(style.ratio)
+                if pass == 0 && kind == "leader" {
+                    // Missing note styles are reported by the base rules.
+                    // Extents still measures that note with the default font.
+                    let styles = cad_field(root,"leaderStyles")
+                    let cursor = p.leaders.get_cloned(key) ?? fail drawing_error("Unknown leader style")
+                    let entry = cursor.next(styles) ?? fail drawing_error("Missing leader style")
+                    let font = author_key(cad_str(e,"textStyle",cad_str(entry,"textStyle","Standard")))
+                    if !p.style_index.contains(font) { p.style_index.insert(move font,0) }
+                    if same && e.get("text").is_some() {
+                        firm_leader(root,s,e,p,style,at,mut w,mut f,mut log)?
+                    }
+                }
+                if pass != 1 { continue }
+                if !layout {
+                    let bounds = cad_empty()
+                    if kind == "leader" {
+                        let scratch = scene_scratch()
+                        cad_leader(mut scratch,root,e,p,mut bounds)?
+                    } else {
+                        let .Some(index) = p.picture_index.get_cloned("5/$i") else { log.complete = false; return }
+                        bounds = p.pictures[index].bounds
+                    }
+                    if !firm_visible(bounds,w) { continue }
+                }
+                let q = std.json.encode(style.name)
+                if same { firm_wrong(view,at,false,mut w,mut log) }
+                else if layout {
+                    lint_error(mut log,at,"$family-off-scale","It is in the $family style $q, for ${style.label} in model space, and a layout plots it at 1:1. Give it the style of a layout: a $family on a layout names no view")
+                } else {
+                    let why = if style.ratio == 0.0 { "which is for a layout" } else { "for ${style.label}" }
+                    lint_error(mut log,at,"$family-off-scale","It is in the $family style $q, $why, and is shown ${w.shown}. Draw it in the view of the viewport that shows it")
+                }
+            } else if pass == 2 && !view.is_empty() && std.text.ascii_lower_str(view) != w.own && kind != "table" {
+                if firm_geometry(e,w,mut f,mut log) { firm_wrong(view,at,true,mut w,mut log) }
+            }
+        }
+    }
+}
+
+
+priv fn firm_text(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,m: CadMatrix,layer: str,
+    at: LintAt,view: str,depth: u64,title: bool,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
+    let kind = cad_str(e,"kind")
+    if kind != "insert" {
+        let what = if depth > 0 { "The text ${std.json.encode(cad_str(e,"value"))} of its block" }
+            else if kind == "paragraph" { "This paragraph" } else { "This text" }
+        firm_measure(s,e,p,m,at,view,title,what,cad_str(e,"value"),mut w,mut f,mut log)?
+        return
+    }
+    let key = author_key(cad_str(e,"block"))
+    if f.seen.contains("no-text/$key") { return }
+    if depth == 0 && w.view.is_none() && !f.seen.contains("lettered/$key") {
+        let walk = FirmWalk {}
+        let cost = firm_block_cost(cad_field(root,"blocks"),key,firm_state(layer,0,f),0,mut walk,mut f,mut log)
+        if cost == 0 { return }
+        let _ = f.seen.insert("lettered/$key")
+    }
+    if depth >= 96 { log.complete = false; return }
+    let blocks_table = cad_field(root,"blocks")
+    let blocks_cursor = f.drawn.get_cloned("blocks/${key}")
+    let .Some(b) = firm_drawn(blocks_table,blocks_cursor) else { return }
+    if !firm_spend(256+b.raw_bytes().len+e.raw_bytes().len,mut f,mut log) { return }
+    let own = if depth == 0 { f.seen.contains("title/$key") } else { title }
+    let local = cad_matrix(cad_point(e,"at"),cad_point(e,"scale",1.0),cad_num(e,"rotation"),cad_point(b,"base"))
+    let matrix = cad_compose(m,local)
+    let list = cad_field(b,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(child) {
+        if !log.complete { return }
+        let k = cad_str(child,"kind")
+        if k != "insert" && k != "text" && k != "paragraph" { continue }
+        let l = author_key(cad_str(child,"layer"))
+        if l == "0" { l = layer.clone() }
+        if firm_frozen(l,w) || (if k == "insert" { f.seen.contains("frozen/$l") } else { f.seen.contains("hidden/$l") }) { continue }
+        firm_text(root,s,child,p,matrix,l,at,view,depth+1,own,mut w,mut f,mut log)?
+    }
+    let attrs = cad_field(b,"attributes")
+    let defs = attrs.elems()
+    while defs.next(attrs) is .Some(d) {
+        if !firm_spend(128+e.raw_bytes().len,mut f,mut log) { return }
+        let l = author_key(cad_str(d,"layer"))
+        if l == "0" { l = layer.clone() }
+        if firm_frozen(l,w) || f.seen.contains("hidden/$l") { continue }
+        let tag = cad_str(d,"tag")
+        let value = cad_str(d,"value")
+        if e.get("attributes") is .Some(attrs_set) { value = cad_str(attrs_set,tag,value) }
+        firm_measure(s,d,p,matrix,at,view,own,"The attribute ${std.json.encode(tag)} of its block",value,mut w,mut f,mut log)?
+    }
+}
+
+priv fn firm_measure(s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,m: CadMatrix,at: LintAt,view: str,title: bool,
+    what: str,value: str,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
+    let height = cad_num(e,"height")
+    let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let along = js_hypot(m.a*dir.x+m.c*dir.y,m.b*dir.x+m.d*dir.y)
+    // A sufficiently deep chain of inserts can shrink the baseline to zero.
+    let across = if along==0.0 { 0.0 } else { height*(m.a*m.d-m.b*m.c).abs()/along }
+    if !across.is_finite() || height <= 0.0 { log.complete = false; return }
+    if w.view.is_some() {
+        let bounds = cad_empty()
+        if cad_str(e,"kind") == "paragraph" {
+            bounds = firm_paragraph(e,p,m,value)?
+        } else {
+            let t = cad_text(e,p,value.clone())?
+            cad_text_bounds(t,p,m,mut bounds)
+        }
+        if !firm_visible(bounds,w) { return }
+    }
+    let role = if title { "" } else { cad_str(e,"style") }
+    firm_height(s,at,what,across,role,view,false,mut w,mut f,mut log)
+}
+
+priv fn firm_leader(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,style: FirmStyle,
+    at: LintAt,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
+    let leader_styles_table = cad_field(root,"leaderStyles")
+    let leader_styles_cursor = f.drawn.get_cloned("leaderStyles/${author_key(style.name)}")
+    let .Some(entry) = firm_drawn(leader_styles_table,leader_styles_cursor) else { log.complete = false; return }
+    let roleless = e.get("textHeight").is_none() && (style.off_height || (e.get("textStyle").is_none() && style.off_style))
+    let role = if roleless { "" } else { cad_str(e,"textStyle",cad_str(entry,"textStyle")) }
+    let space = InspectSpace {}
+    let inspection = Inspection { left: f.left }
+    let m = CadMatrix { a: 1.0,b: 0.0,c: 0.0,d: 1.0,x: 0.0,y: 0.0 }
+    inspect_leader(mut space,InspectPlace {},root,e,p,m,mut inspection)?
+    if inspection.capped { log.complete = false; return }
+    f.left = inspection.left
+    let h = cad_leader_scaled(e,entry,"textHeight",0.0)
+    for line in space.texts {
+        if firm_visible(line.box,w) {
+            firm_height(s,at,"The line ${std.json.encode(line.value)} of its note",h,role,"",true,mut w,mut f,mut log)
+        }
+    }
+}
+
+priv fn firm_geometry(e: std.json.DocNode,w: FirmWindow,mut f: FirmIndex,mut log: LintLog) -> bool {
+    let .Some(v) = w.view else { return false }
+    let lo = v.frame.low
+    let hi = v.frame.high
+    let corners = [inspect_to_model(v,lo),inspect_to_model(v,GeoPoint { x: hi.x,y: lo.y }),
+        inspect_to_model(v,hi),inspect_to_model(v,GeoPoint { x: lo.x,y: hi.y })]
+    let kind = cad_str(e,"kind")
+    if kind == "circle" || kind == "arc" { return inspect_arc_into(corners,inspect_circle(e)) }
+    if kind == "line" { return firm_segment(corners,cad_point(e,"from"),cad_point(e,"to")) }
+    if kind == "polyline" {
+        let points = cad_field(e,"points")
+        let it = points.elems()
+        let first = it.next(points) ?? return false
+        let a = cad_pair(first)
+        let start = a
+        let closed = cad_bool(e,"closed")
+        let count = if closed { points.len() } else { points.len()-1 }
+        let bulges = cad_field(e,"bulges")
+        let next = bulges.elems()
+        let widths = cad_field(e,"widths")
+        let pairs = widths.elems()
+        let width = cad_num(e,"width")
+        let wide = width > 0.0 || widths.is_array()
+        let sides: Vec<SceneSide> = []
+        let bends: Vec<f64> = []
+        for _ in 0..count {
+            let b = if it.next(points) is .Some(pt) { cad_pair(pt) } else { start }
+            let bulge = if bulges.len() == count && next.next(bulges) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+            if scene_bulge(a,b,bulge) is .Some(arc) {
+                if inspect_arc_into(corners,arc) { return true }
+            } else if firm_segment(corners,a,b) { return true }
+            if wide {
+                let pair = if widths.len() == count && pairs.next(widths) is .Some(n) { cad_pair(n) } else { GeoPoint { x: width,y: width } }
+                sides.push(scene_side(a,b,bulge,pair))
+                bends.push(bulge)
+            }
+            a = b
+        }
+        return firm_bands(corners,sides,bends,closed)
+    }
+    if kind == "point" { return inspect_holds(corners,cad_point(e,"at")) }
+    if kind == "ellipse" { return firm_ellipse(e,corners,mut f,mut log) }
+    if kind == "spline" { return firm_spline(e,corners,mut f,mut log) ?? { log.complete = false; return false } }
+    if kind == "hatch" { return firm_fill(e,corners,mut f,mut log) }
+    if kind == "wipeout" {
+        let list = cad_field(e,"points")
+        if list.len()<3 || !firm_spend(384*list.len(),mut f,mut log) { log.complete = false; return false }
+        return firm_face(corners,q_points(list),0.0)
+    }
+    if kind == "underlay" && !cad_bool(e,"on",true) { return false }
+    if kind == "underlay" || kind == "image" {
+        return firm_attachment(e,corners,kind=="image",mut f,mut log)
+    }
+    log.complete = false
+    false
+}
+
+// A thick polyline can reach the window where its centreline does not.
+// Use the plotter's joins and five-degree chords for tapered arcs. The two
+// edges of a constant-width arc are circular, including a donut's inner rim.
+priv fn firm_bands(box: [GeoPoint],sides: [SceneSide],bends: [f64],closed: bool) -> bool {
+    let n = sides.len()
+    for i in 0..n {
+        let s = sides[i]
+        if !s.wide || s.chord == 0.0 { continue }
+        if s.arc is .Some(arc) && s.widths.x != s.widths.y {
+            let count = (arc.sweep.abs()/(std.f64.PI/36.0)).ceil().max(2.0).to_u64()
+            let face: Vec<GeoPoint> = []
+            for j in 0..=count { face.push(scene_side_point(s,j.to_f64()/count.to_f64(),1.0)) }
+            for j in 0..=count { face.push(scene_side_point(s,(count-j).to_f64()/count.to_f64(),-1.0)) }
+            if firm_face(box,face,0.0) { return true }
+            continue
+        }
+        let a = scene_side_point(s,0.0,1.0)
+        let b = scene_side_point(s,1.0,1.0)
+        let c = scene_side_point(s,1.0,-1.0)
+        let d = scene_side_point(s,0.0,-1.0)
+        if s.arc.is_none() && n > 1 {
+            if i > 0 || closed {
+                if scene_join(sides[(i+n-1)%n],s) is .Some((left,right)) { a = left; d = right }
+            }
+            if i+1 < n || closed {
+                if scene_join(s,sides[(i+1)%n]) is .Some((left,right)) { b = left; c = right }
+            }
+        }
+        if firm_face(box,[a,b,c,d],bends[i]) { return true }
+    }
+    false
+}
+
+priv fn firm_face(box: [GeoPoint],points: [GeoPoint],bend: f64) -> bool {
+    let p = box[0]
+    let held = inspect_inside(p,points)
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i+1)%points.len()]
+        let bulge = if i == 0 { bend } else if i == 2 { -bend } else { 0.0 }
+        if scene_bulge(a,b,bulge) is .Some(arc) {
+            if inspect_arc_into(box,arc) { return true }
+            if inspect_side(a,b,p)*bulge <= 0.0 && inspect_distance(p,arc.center) <= arc.radius { held = !held }
+        } else if firm_segment(box,a,b) { return true }
+    }
+    held
+}
+
+priv fn firm_segment(box: [GeoPoint],a: GeoPoint,b: GeoPoint) -> bool {
+    if inspect_holds(box,a) || inspect_holds(box,b) { return true }
+    for i in 0..4 {
+        if inspect_meeting(a,b,box[i],box[(i+1)%4]).is_some() { return true }
+    }
+    false
+}
+
+// The layout kernel returns ink and frame in the paragraph's coordinates.
+// Transform its four corners before taking the model-space bounding box.
+// A paragraph's mask contributes no lettering, even when it extends past the ink.
+priv fn firm_paragraph(e: std.json.DocNode,p: CadPlan,m: CadMatrix,value: str) -> GeoBox fails { DrawingError } {
+    let font = cad_style(p,cad_str(e,"style","Standard"))?
+    let note = CadNote { height: cad_num(e,"height"),width: cad_num(e,"width"),spacing: cad_num(e,"lineSpacing",1.0),
+        flags: cad_flag(cad_str(e,"lineSpacingStyle") == "exactly",4),
+        align: match cad_str(e,"align") { "center" => 1,"right" => 2,_ => 0 },
+        down: match cad_str(e,"valign") { "middle" => 1,"bottom" => 2,_ => 0 } }
+    cad_positive(note.height,"paragraph height")?
+    if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
+    if e.get("columns") is .Some(c) {
+        let count = cad_num(c,"count",1000.0)
+        if count < 1.0 || count > 1000.0 || count.round() != count || cad_count(c,"heights") > 1000 || note.width <= 0.0 {
+            fail drawing_error("Invalid paragraph columns")
+        }
+        note.columns = count.to_u64()
+        note.gutter = cad_round(cad_num(c,"gutter",5.0*cad_round(note.height)))
+        if c.get("heights") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(h) { note.heights.push(cad_round(h.as_f64() ?? 0.0)) }
+        } else {
+            note.flags |= 64 | cad_flag(c.get("count").is_some(),32)
+            note.heights.push(cad_round(cad_num(c,"height")))
+        }
+        if note.heights.is_empty() || note.gutter < 0.0 || note.gutter > 1e15 { fail drawing_error("Invalid paragraph gutter") }
+        for h in note.heights { if h < 0.0 || h > 1e15 { fail drawing_error("Invalid paragraph column height") } }
+    }
+    let layout = cad_layout(p.styles[font],value,note)?
+    let box = if layout.ink.low.x <= layout.ink.high.x { layout.ink } else { layout.frame }
+    let at = cad_point(e,"at")
+    let d = cad_turn(cad_num(e,"rotation"))
+    let result = cad_empty()
+    for x in [box.low.x,box.high.x] {
+        for y in [box.low.y,box.high.y] {
+            cad_include(mut result,cad_map(m,scene_local(at,d,x,y)))
+        }
+    }
+    result
+}

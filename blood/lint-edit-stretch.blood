@@ -1,0 +1,202 @@
+namespace tsdraft
+
+priv fn le_inside(w:ReadBox,p:GeoPoint,tol:f64=0.0) -> bool {
+    p.x>=w.x0-tol && p.x<=w.x1+tol && p.y>=w.y0-tol && p.y<=w.y1+tol
+}
+
+priv fn le_vertices(s:std.json.DocNode,e:std.json.DocNode) -> str fails { DrawingError } {
+    let kind=cad_str(e,"kind")
+    if kind!="polyline" { return "it is a $kind, which has no vertices: only a light or a 2D polyline takes them" }
+    let points=cad_field(s,"points")
+    let n=points.len()
+    if n<2 { fail drawing_error("Incomplete vertices") }
+    let closed=cad_bool(e,"closed")
+    let sides=if closed { n } else { n-1 }
+    let first=read_corner(points,0)?
+    let last=read_corner(points,n-1)?
+    if closed && first.x==last.x && first.y==last.y { return "the polyline is closed, and its last point repeats its first: leave it out" }
+    let count=cad_count(s,"bulges")
+    if s.get("bulges").is_some() && count!=sides { return "it gives $count bulges for $sides sides: one for each side" }
+    if n==cad_count(e,"points") { return "" }
+    if cad_bool(e,"heavy") { return "it gives a 2D polyline another number of vertices, whose records would be added or erased" }
+    if e.get("widths").is_some() { return "it gives a polyline with widths of each side another number of vertices" }
+    if s.get("bulges").is_none() {
+        let list=cad_field(e,"bulges")
+        let it=list.elems()
+        while it.next(list) is .Some(b) {
+            if (b.as_f64() ?? 0.0)!=0.0 { return "it gives a polyline with arcs another number of vertices and no bulges: give bulges, one for each side" }
+        }
+    }
+    ""
+}
+
+priv fn le_displace(p:GeoPoint,w:ReadBox,by:GeoPoint,tol:f64=0.0) -> GeoPoint {
+    if !le_inside(w,p,tol) { return p }
+    GeoPoint { x:p.x+by.x,y:p.y+by.y }
+}
+
+priv fn le_bad_side(a:GeoPoint,b:GeoPoint,u:GeoPoint,v:GeoPoint,bulge:f64) -> bool {
+    let was=js_hypot(b.x-a.x,b.y-a.y)
+    let now=js_hypot(v.x-u.x,v.y-u.y)
+    if now==0.0 && was!=0.0 { return true }
+    if bulge==0.0 || was==now { return false }
+    let ratio=(bulge*was)/now
+    !ratio.is_finite() || ratio.abs()>1e6
+}
+
+priv fn le_run(e:std.json.DocNode,closed:bool,w:ReadBox,by:GeoPoint) -> str {
+    let points=cad_field(e,"points")
+    let bulges=cad_field(e,"bulges")
+    let it=points.elems()
+    let arcs=bulges.elems()
+    let .Some(start)=it.next(points) else { return "unchanged" }
+    let first=cad_pair(start)
+    let a=first
+    let moved=false
+    loop {
+        if le_inside(w,a) { moved=true }
+        let next=it.next(points)
+        if next.is_none() && !closed { break }
+        let b=if next is .Some(n) { cad_pair(n) } else { first }
+        let bulge=if arcs.next(bulges) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+        if le_bad_side(a,b,le_displace(a,w,by),le_displace(b,w,by),bulge) { return "a side would come to nothing" }
+        if next.is_none() { break }
+        a=b
+    }
+    if moved { "" } else { "unchanged" }
+}
+
+priv fn le_arc(center:GeoPoint,radius:f64,degrees:f64) -> GeoPoint {
+    let t=degrees*std.f64.PI/180.0
+    GeoPoint { x:center.x+radius*js_cos(t),y:center.y+radius*js_sin(t) }
+}
+
+priv fn le_stretch(s:std.json.DocNode,e:std.json.DocNode,at:LeLocation) -> str fails { DrawingError } {
+    if cad_str(s,"kind")=="vertices" { return le_vertices(s,e)? }
+    let w=ReadBox {}
+    w.points(cad_field(s,"window"))
+    let by=cad_point(s,"by")
+    let kind=cad_str(e,"kind")
+    let inside=match kind {
+        "line"=>le_inside(w,cad_point(e,"from")) || le_inside(w,cad_point(e,"to")),
+        "circle"=>le_inside(w,cad_point(e,"center")),
+        "point" | "insert" | "mtext"=>le_inside(w,cad_point(e,"at")),
+        "text"=>{
+            let align=cad_str(e,"align")
+            let from=e.get("alignAt").is_none() || align=="aligned" || align=="fit"
+            (from && le_inside(w,cad_point(e,"stored"))) || (e.get("alignAt").is_some() && le_inside(w,cad_point(e,"alignAt")))
+        }
+        "ole-frame"=>return "it is an OLE frame, which the leading CAD app's STRETCH resizes rather than stretches: move it"
+        "polyline" | "solid"=>return le_run(e,kind=="solid" || cad_bool(e,"closed"),w,by)
+        "hatch"=>{
+            let loops=cad_field(e,"loops")
+            let each=loops.elems()
+            let some=false
+            let outside=false
+            while each.next(loops) is .Some(l) {
+                let points=cad_field(l,"points")
+                let it=points.elems()
+                while it.next(points) is .Some(p) { if le_inside(w,cad_pair(p)) { some=true } else { outside=true } }
+            }
+            if some && outside {
+                let walk=loops.elems()
+                while walk.next(loops) is .Some(l) {
+                    let edges=cad_field(l,"edges")
+                    let it=edges.elems()
+                    while it.next(edges) is .Some(edge) {
+                        if cad_str(edge,"kind")!="line" { return "a loop of the HATCH holds an edge that is not a line: move the hatch whole, or erase it and draw it again" }
+                    }
+                    let why=le_run(l,true,w,by)
+                    if why!="unchanged" && !why.is_empty() { return why }
+                }
+            }
+            some
+        }
+        "arc"=>{
+            let center=cad_point(e,"center")
+            let radius=cad_num(e,"radius")
+            let start=cad_num(e,"start")
+            let end=cad_num(e,"end")
+            let span=(end-start)%360.0
+            if span<=0.0 { span+=360.0 }
+            let a=le_arc(center,radius,start)
+            let b=le_arc(center,radius,end)
+            let tol=1.7763568394002505e-15*(center.x.abs()+center.y.abs()+radius).max(1.0)
+            let first=le_inside(w,a,tol)
+            let last=le_inside(w,b,tol)
+            if first && last { return "" }
+            if le_inside(w,le_arc(center,radius,start+span/2.0),tol) { return "its middle is in the window and an end is not" }
+            if !first && !last { return "unchanged" }
+            let angle=span*std.f64.PI/180.0/4.0
+            if le_bad_side(a,b,le_displace(a,w,by,tol),le_displace(b,w,by,tol),js_tan(angle)) { return "its ends would meet" }
+            true
+        }
+        "dimension"=>{
+            let n=0u64
+            for key in ["from","to","line","textAt"] { if le_inside(w,cad_point(e,key)) { n+=1 } }
+            if n>0 && n<4 { return le_dimension_stretch(e,w,by,at) }
+            n>0
+        }
+        _=>return "this version of tsdraft does not stretch a $kind: move it, or give each of its points with another edit"
+    }
+    if inside { "" } else { "unchanged" }
+}
+
+priv fn le_dimension_stretch(e:std.json.DocNode,w:ReadBox,by:GeoPoint,at:LeLocation) -> str {
+    let why="it is a dimension with some of its points in the window, whose picture would be drawn again: erase it and draw it again at the stretched points"
+    if at.space=="block" { return why }
+    for field in ["color","trueColor","alpha","linetype","lineweight","linetypeScale"] {
+        if e.get(field).is_some() { return why }
+    }
+    let placed=cad_bool(e,"placed")
+    if placed && e.get("textBelow").is_some() { return why }
+    let points:Vec<GeoPoint> = []
+    for key in ["from","to","line","textAt"] {
+        let p=le_displace(cad_point(e,key),w,by)
+        points.push(GeoPoint { x:lint_written(p.x),y:lint_written(p.y) })
+    }
+    let a=points[0]
+    let b=points[1]
+    let c=points[2]
+    let opts:Vec<str> = ["style: ${std.json.encode(cad_str(e,"style"))}"]
+    let method="linearDimension"
+    let third=dx_xy(c.x,c.y)
+    if cad_str(e,"type")=="aligned" {
+        let dx=b.x-a.x
+        let dy=b.y-a.y
+        let length=js_hypot(dx,dy)
+        if length==0.0 { return why }
+        third=model_number(lint_written((dx/length)*(c.y-b.y)-(dy/length)*(c.x-b.x)))
+        method="alignedDimension"
+    } else { opts.push("along: ${model_number(lint_written(cad_num(e,"angle")))}") }
+    for key in ["text","textBelow"] {
+        if e.get(key).is_some() {
+            let value=cad_str(e,key)
+            if !rule_dim_text(value,true).is_empty() { return why }
+            opts.push("$key: ${std.json.encode(value)}")
+        }
+    }
+    let movement=""
+    if e.get("overrides") is .Some(o) {
+        if !edit_unknown(o,["scale","textMove","textVertical"]).is_empty() { return why }
+        if o.get("scale").is_some() {
+            let k=cad_num(o,"scale")
+            if !lint_size(k).is_empty() || lint_written(k)!=k { return why }
+            opts.push("scale: ${model_number(k)}")
+        }
+        if o.get("textVertical").is_some() {
+            let v=cad_num(o,"textVertical")
+            if v!=0.0 && v!=1.0 { return why }
+            opts.push(if v==0.0 { "textPlacement: \"centered\"" } else { "textPlacement: \"above\"" })
+        }
+        if o.get("textMove").is_some() {
+            let m=cad_num(o,"textMove")
+            movement=if m==0.0 { "line" } else if m==1.0 { "leader" } else if m==2.0 { "free" } else { return why }
+        }
+    }
+    if placed { opts.push("textAt: ${dx_xy(points[3].x,points[3].y)}") }
+    if !movement.is_empty() { opts.push("textMove: \"$movement\"") }
+    let where=if at.space=="layout" { "e.layout(${std.json.encode(at.parent)}, …)" } else { "e.model" }
+    let args="${dx_xy(a.x,a.y)}, ${dx_xy(b.x,b.y)}, $third, { ${std.text.join(opts,", ")} }"
+    "it is a dimension with some of its points in the window: erase it, then in $where draw on layer ${std.json.encode(cad_str(e,"layer"))} with d.$method($args)"
+}

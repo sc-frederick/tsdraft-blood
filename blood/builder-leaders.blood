@@ -1,0 +1,135 @@
+namespace tsdraft
+
+priv fn author_validate_note_style(d: DrawingBuilder, record: str, leader: bool) fails { DrawingError } {
+    let doc = read_json(record)?
+    let n = doc.root()
+    let log = LintLog { diagnostics:[] }
+    let problem = lint_note_problem(n,"",leader,mut log)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    author_checked(log)?
+    if leader && n.get("block").is_some() { let _ = author_block_reference(d,cad_str(n,"block"),false)? }
+}
+
+priv fn author_leader_block(d: DrawingBuilder, n: std.json.DocNode) -> str fails { DrawingError } {
+    for key in ["attachment","verticalAttachment","width","frame","mask","textStyle","textHeight"] {
+        if n.get(key).is_some() { fail drawing_error("A block leader cannot take $key") }
+    }
+    let block = read_json(author_saved(d,"blocks",cad_str(n,"block"))?)?
+    let entities = cad_field(block.root(),"entities")
+    let it = entities.elems()
+    while it.next(entities) is .Some(entity) {
+        if entity.get("transparency") is .Some(value) && value.is_number() {
+            fail drawing_error("A leader block cannot contain an entity with percentage transparency")
+        }
+    }
+    if n.get("farShafts").is_none() { return "" }
+    // Gather just this symbol's definitions. The CAD outline walker applies
+    // insert bases, nonuniform scales and rotations to nested geometry.
+    let names: Vec<str> = [cad_str(n,"block")]
+    let seen = Set.new<str>()
+    let blocks: Vec<str> = []
+    let count: u64 = 0
+    loop {
+        let name = names.pop() ?? break
+        if !seen.insert(author_key(name)) { continue }
+        let record = author_saved(d,"blocks",name)?
+        let doc = read_json(record)?
+        let list = cad_field(doc.root(),"entities")
+        count += list.len()
+        if count > 4096 { fail drawing_error("Leader outline exceeds geometry limit") }
+        let scan = list.elems()
+        while scan.next(list) is .Some(child) {
+            if cad_str(child,"kind") == "insert" { names.push(cad_str(child,"block")) }
+        }
+        blocks.push(record.clone())
+    }
+    let input = DxJson {}
+    input.text("units",d.units)
+    input.array("blocks",blocks)
+    let model = read_json(input.json())?
+    let scratch = scene_scratch()
+    let plan = cad_plan(model.root(),mut scratch)?
+    let outline = cad_outline(mut scratch,model.root(),plan,0)?
+    let held = DxJson {}
+    held.text("name",cad_str(n,"block"))
+    held.put("box",la_box(outline.box))
+    if outline.left <= outline.right {
+        held.put("crossing","[${model_number(outline.left)},${model_number(outline.right)}]")
+    }
+    held.json()
+}
+
+priv fn author_leader_lines(n: std.json.DocNode) fails { DrawingError } {
+    if n.get("attributes").is_some() { fail drawing_error("Attributes require a block leader") }
+    let lines = cad_field(n,"text")
+    let blank = true
+    let it = lines.elems()
+    while it.next(lines) is .Some(line) {
+        let value = line.as_str() ?? ""
+        let issue = rule_text(value)
+        if !issue.is_empty() { fail drawing_error(issue) }
+        if rule_forbidden(value,"\\{}") { fail drawing_error(RULE_LEADER_FORMAT) }
+        if !value.replace(" ","").is_empty() { blank = false }
+    }
+    if blank { fail drawing_error(RULE_LEADER_BLANK) }
+}
+
+priv fn author_shaft_lengths(shafts: std.json.DocNode, at: LintPoint) fails { DrawingError } {
+    let log = LintLog { diagnostics:[] }
+    let issue = lint_shafts(shafts,at,false,false,mut log)
+    if !issue.is_empty() { fail drawing_error(issue) }
+    author_checked(log)?
+}
+
+priv fn author_validate_leader(d: DrawingBuilder, record: str) fails { DrawingError } {
+    let doc = read_json(record)?
+    let n = doc.root()
+    let style = read_json(author_saved(d,"leaderStyles",cad_str(n,"style"))?)?
+    let s = style.root()
+    let scale = lint_written(cad_num(s,"scale",1.0))
+    if n.get("target").is_some() && !rule_id(cad_str(n,"target")).is_empty() { fail drawing_error("Invalid leader target") }
+    if n.get("mask") is .Some(mask) {
+        let problem = lint_mask(mask)
+        if !problem.is_empty() { fail drawing_error(problem) }
+    }
+    for field in ["textHeight","arrowSize","landing","gap","width"] {
+        if n.get(field).is_none() { continue }
+        let size = lint_written(cad_num(n,field))
+        let scaled = size*scale
+        if size < 0.0 || scaled > 1e30 { fail drawing_error("Invalid scaled leader $field") }
+        if field != "landing" && field != "gap" && size > 0.0 && lint_written(scaled) == 0.0 {
+            fail drawing_error("Scaled leader $field rounds to zero")
+        }
+    }
+    let at = lint_point(n,"at")
+    if lint_hypot(at) > 1e30 { fail drawing_error("Leader anchor exceeds native geometry limits") }
+    author_shaft_lengths(cad_field(n,"shafts"),at)?
+    let far = n.get("farShafts").is_some()
+    let curved = cad_str(n,"shaft",cad_str(s,"shaft")) == "curved"
+    let request = DxJson {}
+    if n.get("block").is_some() {
+        let block = author_leader_block(d,n)?
+        if far { request.put("held",block) }
+    } else { author_leader_lines(n)? }
+    // Straight, one-sided shafts terminate at the supplied anchor. Only a
+    // far connection needs the placed note. Curved shafts also need the fit.
+    if !far && !curved { return }
+    if far && cad_count(n,"farShafts") == 0 { fail drawing_error(RULE_SHAFTS) }
+    let font = cad_str(n,"textStyle",cad_str(s,"textStyle","Standard"))
+    if author_key(font) != "standard" {
+        request.put("font",author_saved(d,"textStyles",font)?)
+    } else { request.put("font","{}") }
+    request.put("leader",record)
+    request.put("style",standard_raw(s))
+    let ask = read_json(request.json())?
+    let picture = read_json(la_picture(ask.root())?)?
+    if far { author_shaft_lengths(cad_field(n,"farShafts"),lint_point(picture.root(),"farConnection"))? }
+    if curved {
+        let shafts = cad_field(picture.root(),"shafts")
+        let it = shafts.elems()
+        while it.next(shafts) is .Some(shaft) {
+            let points = shaft.elems()
+            while points.next(shaft) is .Some(point) { let _ = la_pair(point)? }
+        }
+    }
+}

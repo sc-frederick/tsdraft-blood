@@ -1,0 +1,355 @@
+// How far what inserts place reaches, as extents.ts of the reference boxes it. A placement walks
+// the blocks its block inserts, with their matrices composed, while the walks last. Past that it
+// counts by the box of all its block draws, each block worked out once, so a drawing of blocks
+// nested to any number of placements takes no more than its inserts.
+namespace tsdraft
+
+// The blocks each walk enters free of the limit.
+priv const WALK_FREE: u64 = 64
+// More blocks than any limit, past which their number makes no difference, and a walk with no end.
+priv const WALK_MOST: u64 = 1u64 << 40
+priv const WALK_ENDLESS: u64 = 1u64 << 41
+priv const WALK_NONE: u64 = 0xffff_ffff_ffff_ffff
+priv const WALK_STILL: CadMatrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
+
+/// The box of all a block draws, with the largest size a number reached on the way, how deep the
+/// inserts went, and whether a number left the range that the slack for rounding covers.
+@derive(Copy)
+priv struct BlockReach {
+    box: GeoBox = cad_empty()
+    size: f64 = 0.0
+    depth: u64 = 0
+    rough: bool = false
+}
+
+priv struct BlockWalks {
+    // The blocks the walks may still enter, past the first of each.
+    left: u64
+    // The work left for blocks of a cycle, which are worked out again for each way in.
+    spare: u64 = 0
+    // The most blocks to box a block with, where each placement starts with nothing known.
+    most: u64 = WALK_NONE
+    // The blocks that the symbols of table cells may enter. The reference takes them off the walks
+    // where it meets each table, so a placement they could tip is left to it.
+    cells: u64 = 0
+    // How many blocks a walk of each enters. Zero while it is being counted.
+    counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    known: std.BTreeMap<u64, BlockReach> = std.BTreeMap.new()
+    // A block of a cycle placed at the top of a space, where no other block is open.
+    tops: std.BTreeMap<u64, BlockReach> = std.BTreeMap.new()
+    worked: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+priv struct ReachFrame {
+    block: u64
+    again: bool
+    next: u64 = 0
+    // The least place on the stack of an open block it skipped an insert of.
+    relied: u64 = WALK_NONE
+    reach: BlockReach
+}
+
+/// The entities and the block attributes a drawing holds.
+priv fn walk_items(root: std.json.DocNode) -> u64 {
+    let count = cad_count(root, "entities")
+    for group in ["blocks","layouts"] {
+        let list = cad_field(root, group)
+        let it = list.elems()
+        while it.next(list) is .Some(space) {
+            count += cad_count(space, "entities")
+            if group == "blocks" { count += cad_count(space, "attributes") }
+        }
+    }
+    count
+}
+
+/// The work the checks and the writers may do again for what a drawing repeats.
+priv fn walk_limit(root: std.json.DocNode) -> u64 { 500000 + 16 * walk_items(root) }
+
+priv fn walk_empty(b: GeoBox) -> bool { b.low.x == std.f64.INFINITY }
+
+/// The largest size of a number of a box.
+priv fn walk_size(b: GeoBox) -> f64 {
+    if walk_empty(b) { return 0.0 }
+    std.f64.maximum(std.f64.maximum(b.low.x.abs(), b.low.y.abs()), std.f64.maximum(b.high.x.abs(), b.high.y.abs()))
+}
+
+/// The most a number of this size can be where a matrix puts it.
+priv fn walk_grown(m: CadMatrix, size: f64) -> f64 {
+    std.f64.maximum(m.a.abs() + m.c.abs(), m.b.abs() + m.d.abs()) * size + std.f64.maximum(m.x.abs(), m.y.abs())
+}
+
+/// Whether a product is as exact as rounding makes one: not overflowed, nor nearer zero than the
+/// least normal number, where it loses digits.
+priv fn walk_kept(a: f64, b: f64) -> bool {
+    if a == 0.0 || b == 0.0 { return true }
+    let product = a * b
+    product.is_finite() && product.abs().to_bits() >= 0x0010000000000000u64
+}
+
+/// Adds the corners of a box where a matrix puts them. A corner that is no number adds nothing.
+priv fn walk_corners(m: CadMatrix, b: GeoBox, mut into: GeoBox) {
+    if walk_empty(b) { return }
+    for x in [b.low.x, b.high.x] {
+        for y in [b.low.y, b.high.y] {
+            let p = cad_map(m, GeoPoint { x, y })
+            if !p.x.is_nan() && !p.y.is_nan() { cad_include(mut into, p) }
+        }
+    }
+}
+
+/// The same, and whether every number on the way kept its digits.
+priv fn walk_map(m: CadMatrix, b: GeoBox, mut into: GeoBox) -> bool {
+    let sound = true
+    for x in [b.low.x, b.high.x] {
+        if !walk_kept(m.a, x) || !walk_kept(m.b, x) { sound = false }
+        for y in [b.low.y, b.high.y] {
+            let p = cad_map(m, GeoPoint { x, y })
+            if !p.x.is_finite() || !p.y.is_finite() { sound = false }
+            if !p.x.is_nan() && !p.y.is_nan() { cad_include(mut into, p) }
+        }
+    }
+    for y in [b.low.y, b.high.y] {
+        if !walk_kept(m.c, y) || !walk_kept(m.d, y) { sound = false }
+    }
+    sound
+}
+
+priv fn BlockReach.add(mut r: BlockReach, box: GeoBox, m: CadMatrix, size: f64, depth: u64, rough: bool) {
+    if walk_empty(box) { return }
+    if !walk_map(m, box, mut r.box) || rough { r.rough = true }
+    r.size = std.f64.maximum(r.size, walk_grown(m, size))
+    r.depth = std.num.max(r.depth, depth)
+}
+
+/// The angles past js_turn give no number, and nothing else does before the matrices are composed.
+priv fn walk_turned(m: CadMatrix) fails { DrawingError } {
+    if m.a.is_nan() || m.b.is_nan() || m.c.is_nan() || m.d.is_nan() { fail drawing_error("Native Blood cannot turn an insert this far") }
+}
+
+priv fn BlockWalks.pay(mut w: BlockWalks) -> bool {
+    if w.spare == 0 { return false }
+    w.spare -= 1
+    true
+}
+
+/// How many blocks a walk of a block enters, or WALK_ENDLESS where it meets a cycle.
+priv fn BlockWalks.count(mut w: BlockWalks, blocks: [CadSpace], start: u64) -> u64 fails { DrawingError } {
+    if w.counts.get_cloned(start) is .Some(n) { return n }
+    let stack: Vec<(u64, u64, u64)> = [(start, 0, 1)]
+    w.counts.insert(start, 0)
+    loop {
+        let (block, next, sum) = stack.pop() ?? break
+        if next == blocks[block].children.len() {
+            w.counts.insert(block, sum)
+            if stack.is_empty() { return sum }
+            continue
+        }
+        let child = blocks[block].children[next]
+        if blocks[child.index].outside { stack.push((block, next + 1, sum)); continue }
+        if w.counts.get_cloned(child.index) is .Some(n) {
+            walk_turned(child.matrix)?
+            let all = if n == 0 || n == WALK_ENDLESS || sum == WALK_ENDLESS { WALK_ENDLESS } else { std.num.min(sum + n, WALK_MOST) }
+            stack.push((block, next + 1, all))
+            continue
+        }
+        w.counts.insert(child.index, 0)
+        stack.push((block, next, sum))
+        stack.push((child.index, 0, 1))
+    }
+    WALK_ENDLESS
+}
+
+priv fn BlockWalks.frame(w: BlockWalks, blocks: [CadSpace], block: u64) -> ReachFrame {
+    let box = blocks[block].box
+    ReachFrame { block, again: w.worked.contains(block), reach: BlockReach { box, size: walk_size(box) } }
+}
+
+/// The box of all a block draws at the top of a space. A block of a cycle skips an insert of a
+/// block that is open, so its box holds only for the way in it was worked out on. None when the
+/// work for that ran out.
+priv fn walk_whole(mut w: BlockWalks, blocks: [CadSpace], start: u64) -> Option<BlockReach> {
+    if w.known.get_cloned(start) is .Some(r) { return .Some(r) }
+    if w.tops.get_cloned(start) is .Some(r) { return .Some(r) }
+    let first = w.frame(blocks, start)
+    if first.again && !w.pay() { return .None }
+    let open: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    open.insert(start, 0)
+    let stack: Vec<ReachFrame> = [move first]
+    loop {
+        let top = stack.len() - 1
+        let block = stack[top].block
+        let again = stack[top].again
+        if stack[top].next < blocks[block].children.len() {
+            let child = blocks[block].children[stack[top].next]
+            stack[top].next += 1
+            if blocks[child.index].outside { continue }
+            // A block worked out again pays for each insert it reads, one it skips as open too.
+            if again && !w.pay() { return .None }
+            if open.get_cloned(child.index) is .Some(at) {
+                if at != top { stack[top].relied = std.num.min(stack[top].relied, at) }
+                continue
+            }
+            if again && !w.pay() { return .None }
+            stack[top].reach.add(child.attrs, child.matrix, walk_size(child.attrs), 1, false)
+            stack[top].reach.add(child.notes, WALK_STILL, walk_size(child.notes), 0, false)
+            if w.known.get_cloned(child.index) is .Some(r) {
+                stack[top].reach.add(r.box, child.matrix, r.size, r.depth + 1, r.rough)
+                continue
+            }
+            let inner = w.frame(blocks, child.index)
+            if inner.again && !w.pay() { return .None }
+            open.insert(child.index, stack.len())
+            stack.push(move inner)
+            continue
+        }
+        let frame = stack.pop() ?? break
+        let _ = open.remove(block)
+        w.worked.insert(block)
+        let r = frame.reach
+        if !r.size.is_finite() { r.rough = true }
+        if frame.relied == WALK_NONE { w.known.insert(block, r) }
+        else if top == 0 { w.tops.insert(block, r) }
+        if top == 0 { return .Some(r) }
+        // What it drew depends on a block open above it, so it is worked out again elsewhere.
+        let parent = top - 1
+        if frame.relied < top { stack[parent].relied = std.num.min(stack[parent].relied, frame.relied) }
+        let placed = blocks[stack[parent].block].children[stack[parent].next - 1]
+        stack[parent].reach.add(r.box, placed.matrix, r.size, r.depth + 1, r.rough)
+    }
+    .None
+}
+
+/// Walks every block a placement draws. Its count has been taken, so it ends.
+priv fn walk_blocks(blocks: [CadSpace], placed: CadInsert, mut into: GeoBox) {
+    walk_corners(placed.matrix, placed.attrs, mut into)
+    let stack: Vec<(u64, CadMatrix)> = [(placed.index, placed.matrix)]
+    loop {
+        let (block, m) = stack.pop() ?? break
+        walk_corners(m, blocks[block].box, mut into)
+        for child in blocks[block].children {
+            if blocks[child.index].outside { continue }
+            let inner = cad_compose(m, child.matrix)
+            walk_corners(inner, child.attrs, mut into)
+            walk_corners(m, child.notes, mut into)
+            stack.push((child.index, inner))
+        }
+    }
+}
+
+/// The same where numbers left the range the slack covers, within what is left of the walks: a
+/// unit for each block and each insert. False when they run out. A block that is open is skipped.
+priv fn BlockWalks.follow(mut w: BlockWalks, blocks: [CadSpace], placed: CadInsert, mut into: GeoBox) -> bool {
+    let free = WALK_FREE - 1
+    walk_corners(placed.matrix, blocks[placed.index].box, mut into)
+    let open: std.BTreeSet<u64> = std.BTreeSet.new()
+    open.insert(placed.index)
+    let stack: Vec<(u64, CadMatrix, u64)> = [(placed.index, placed.matrix, 0)]
+    loop {
+        let (block, m, next) = stack.pop() ?? break
+        if next == blocks[block].children.len() { let _ = open.remove(block); continue }
+        stack.push((block, m, next + 1))
+        let child = blocks[block].children[next]
+        if blocks[child.index].outside { continue }
+        let skipped = open.contains(child.index)
+        let cost: u64 = if skipped { 1 } else { 2 }
+        let given = std.num.min(free, cost)
+        free -= given
+        if cost - given > w.left { return false }
+        w.left -= cost - given
+        if skipped { continue }
+        let inner = cad_compose(m, child.matrix)
+        walk_corners(inner, child.attrs, mut into)
+        walk_corners(m, child.notes, mut into)
+        walk_corners(inner, blocks[child.index].box, mut into)
+        if blocks[child.index].children.is_empty() { continue }
+        open.insert(child.index)
+        stack.push((child.index, inner, 0))
+    }
+    true
+}
+
+/// Adds what a placement at the top of a space draws to a box. False when it takes more work than
+/// the drawing is given, where the reference stops with a check-capped warning.
+priv fn walk_place(mut w: BlockWalks, blocks: [CadSpace], placed: CadInsert, mut into: GeoBox) -> bool fails { DrawingError } {
+    if blocks[placed.index].outside { return true }
+    walk_turned(placed.matrix)?
+    let count = w.count(blocks, placed.index)?
+    let past = std.num.max(count, WALK_FREE) - WALK_FREE
+    if past <= w.left && past + w.cells > w.left { fail drawing_error("Native Blood does not share out the last of the block walks") }
+    if past <= w.left {
+        w.left -= past
+        walk_blocks(blocks, placed, mut into)
+        return true
+    }
+    if w.counts.len() > w.most { fail drawing_error("Native Blood does not box so many nested blocks for each symbol") }
+    let .Some(all) = walk_whole(mut w, blocks, placed.index) else { return false }
+    if walk_empty(all.box) { return true }
+    let box = cad_empty()
+    let sound = walk_map(placed.matrix, all.box, mut box)
+    // Each step moves a number by at most a rounding of the largest size on the way.
+    let slack = if all.depth == 0 { 0.0 } else { std.f64.EPSILON * (6 * all.depth + 9).to_f64() * walk_grown(placed.matrix, all.size) }
+    if all.rough || !sound || !slack.is_finite() {
+        if w.cells > 0 { fail drawing_error("Native Blood does not share out the last of the block walks") }
+        return w.follow(blocks, placed, mut into)
+    }
+    cad_include(mut into, GeoPoint { x: box.low.x - slack, y: box.low.y - slack })
+    cad_include(mut into, GeoPoint { x: box.high.x + slack, y: box.high.y + slack })
+    true
+}
+
+/// The names of the blocks the cells of the drawing's tables hold, each once.
+priv fn walk_cell_blocks(root: std.json.DocNode) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    for space in 0..cad_count(root, "layouts") + 1 {
+        let list = cad_field(if space == 0 { root } else { sheets.next(layouts) ?? break }, "entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if cad_str(e, "kind") == "table" { walk_table_blocks(e, mut seen, mut names) }
+        }
+    }
+    names
+}
+
+/// Adds the names of the blocks the cells of one table hold, but for those seen before.
+priv fn walk_table_blocks(e: std.json.DocNode, mut seen: std.BTreeSet<str>, mut names: Vec<str>) {
+    let rows = cad_field(e, "rows")
+    let row = rows.elems()
+    for i in 0..rows.len() + 1 {
+        let cells = if i == 0 { cad_field(e, "header") } else { row.next(rows) ?? break }
+        let cell = cells.elems()
+        while cell.next(cells) is .Some(c) {
+            if !c.is_object() || c.get("block").is_none() { continue }
+            let name = cad_str(c, "block")
+            if seen.insert(name.clone()) { names.push(move name) }
+        }
+    }
+    let title = cad_field(e, "title")
+    if title.is_object() && title.get("block").is_some() {
+        let name = cad_str(title, "block")
+        if seen.insert(name.clone()) { names.push(move name) }
+    }
+}
+
+/// The most blocks that the walks for the symbols of the tables' cells enter past the free ones.
+priv fn walk_cells(root: std.json.DocNode, p: CadPlan, blocks: [CadSpace]) -> u64 fails { DrawingError } {
+    if p.table_styles.is_empty() { return 0 }
+    let limit = walk_limit(root)
+    let walks = BlockWalks { left: limit, spare: limit }
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    let sum: u64 = 0
+    for name in walk_cell_blocks(root) {
+        let id = p.by_name.get_cloned(author_key(name)) ?? continue
+        if id >= blocks.len() || blocks[id].outside || !seen.insert(id) { continue }
+        let past = std.num.max(walks.count(blocks, id)?, WALK_FREE) - WALK_FREE
+        if past <= limit { sum += past; continue }
+        // Past the walks a symbol takes none, unless its numbers left the range of the slack.
+        let .Some(all) = walk_whole(mut walks, blocks, id) else { fail drawing_error("Native Blood does not share out the last of the block walks") }
+        if all.rough { fail drawing_error("Native Blood does not share out the last of the block walks") }
+    }
+    if sum > limit { fail drawing_error("Native Blood does not share out the last of the block walks") }
+    sum
+}

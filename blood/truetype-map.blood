@@ -1,0 +1,133 @@
+namespace tsdraft
+
+@derive(Copy)
+priv struct TtCmap {
+    priv at: u64
+    priv end: u64
+    priv count: u64
+    priv full: bool
+}
+
+// Select the first Unicode map of the highest supported rank. Offsets
+// into a format 4 glyph array are relative to their own range word.
+priv fn tt_map(b: [u8], t: TtTable) -> TtCmap fails { DrawingError } {
+    let n = tt_u16(b,t.at+2)
+    if 4+8*n > t.length { fail drawing_error("its table cmap runs past its end") }
+    let at: u64 = 0
+    let end = t.at+t.length
+    let full = for i in 0..n {
+        let p = t.at+4+8*i
+        let platform = tt_u16(b,p)
+        let encoding = tt_u16(b,p+2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let start = t.at+tt_u32(b,p+4)
+        if start+2 > end { continue }
+        let form = tt_u16(b,start)
+        if form == 12 { at = start; break true }
+        if form == 4 && at == 0 { at = start }
+    } else { false }
+    if at == 0 { fail drawing_error("it maps no Unicode character to a glyph") }
+    if full {
+        if at+16 > end { fail drawing_error("its table cmap runs past its end") }
+        let count = tt_u32(b,at+12)
+        if count > (end-at-16)/12 { fail drawing_error("its table cmap counts more than it holds") }
+        return TtCmap { at: at+16,end,count,full }
+    }
+    if at+14 > end { fail drawing_error("its table cmap runs past its end") }
+    let twice = tt_u16(b,at+6)
+    if twice == 0 || twice%2 != 0 || at+16+4*twice > end {
+        fail drawing_error("its table cmap counts more than it holds")
+    }
+    TtCmap { at: at+14,end,count: twice/2,full }
+}
+
+priv fn tt_lookup(b: [u8], map: TtCmap, code: u64) -> u64 {
+    let lo: u64 = 0
+    if map.full {
+        let hi = map.count
+        while lo < hi {
+            let middle = (lo+hi-1)/2
+            let group = map.at+12*middle
+            let start = tt_u32(b,group)
+            if code < start { hi = middle }
+            else if code > tt_u32(b,group+4) { lo = middle+1 }
+            else { return tt_u32(b,group+8)+code-start }
+        }
+        return 0
+    }
+    if code > 65535 { return 0 }
+    let hi = map.count-1
+    while lo < hi {
+        let middle = (lo+hi)/2
+        if tt_u16(b,map.at+2*middle) < code { lo = middle+1 } else { hi = middle }
+    }
+    let last = map.at+2*lo
+    let stride = 2*map.count
+    let start = tt_u16(b,last+2+stride)
+    if start > code || tt_u16(b,last) < code { return 0 }
+    let delta = tt_u16(b,last+2+2*stride)
+    let range_at = last+2+3*stride
+    let range = tt_u16(b,range_at)
+    if range == 0 { return (code+delta)&65535 }
+    let p = range_at+range+2*(code-start)
+    if p+2 > map.end { return 0 }
+    let glyph = tt_u16(b,p)
+    if glyph == 0 { 0 } else { (glyph+delta)&65535 }
+}
+
+pub fn TrueType.glyph(font: TrueType, code: u64) -> u64 {
+    let g = tt_lookup(font.data,font.cmap,code)
+    if g < font.glyphs { g } else { 0 }
+}
+
+priv fn tt_name_text(b: [u8], strings: u64, record: u64) -> str {
+    let n = tt_u16(b,record+8)
+    let start = strings+tt_u16(b,record+10)
+    let units: Vec<u16> = []
+    if tt_u16(b,record) == 3 {
+        units.reserve(n/2)
+        for i in 0..n/2 { units.push(std.bytes.load_u16_be(b,start+2*i)) }
+    } else {
+        units.reserve(n)
+        for i in 0..n { units.push(b[start+i].to_u16()) }
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn tt_pdf_name(name: str) -> str {
+    let text = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 33 || c > 126 { continue }
+        match c {
+            35 | 37 | 40 | 41 | 47 | 60 | 62 | 91 | 93 | 123 | 125 => { continue },
+            _ => { text.push_byte(c) },
+        }
+        if text.len() == 63 { break }
+    }
+    text.into_str_lossy()
+}
+
+// Records can share a long string. Choose the pair of records before
+// decoding them, preferring a US English family on the Windows platform.
+priv fn tt_names(b: [u8], t: TtTable) -> (Option<str>,str) {
+    if t.length < 6 { return (.None,"Font") }
+    let count = std.num.min(tt_u16(b,t.at+2),(t.length-6)/12)
+    let strings = t.at+tt_u16(b,t.at+4)
+    let family_at: u64 = 0
+    let post_at: u64 = 0
+    for i in 0..count {
+        let r = t.at+6+12*i
+        if strings+tt_u16(b,r+10)+tt_u16(b,r+8) > t.at+t.length { continue }
+        let platform = tt_u16(b,r)
+        let id = tt_u16(b,r+6)
+        if id == 6 && (platform == 1 || platform == 3) && post_at == 0 { post_at = r }
+        if id == 1 && platform == 3 &&
+            (family_at == 0 || (tt_u16(b,r+4) == 0x409 && tt_u16(b,family_at+4) != 0x409)) { family_at = r }
+    }
+    let family: Option<str> = if family_at != 0 { .Some(tt_name_text(b,strings,family_at)) } else { .None }
+    let name = if post_at == 0 { "" } else { tt_pdf_name(tt_name_text(b,strings,post_at)) }
+    if name.is_empty() && family is .Some(text) { name = tt_pdf_name(text) }
+    if name.is_empty() { name = "Font" }
+    (move family,move name)
+}

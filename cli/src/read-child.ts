@@ -117,10 +117,8 @@ try {
     const reader: ReaderModule = await import(pathToFileURL(module).href);
     read = reader.readDrawingFile;
   } else {
-    const { readDWG, readDXF } = await import("tsdraft");
-    const builtIn = /\.dwg$/i.test(name) ? readDWG : readDXF;
-
-    read = (chunks, _name, options) => builtIn(chunks, options);
+    const reader = await import("./read-built-in.ts");
+    read = reader.readDrawingFile;
   }
 
   if (!isFunction(read)) throw new Error(`${module} exports no readDrawingFile`);

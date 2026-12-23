@@ -1,0 +1,136 @@
+namespace tsdraft
+
+priv fn cad_spline_extent(mut data: std.bytes.Bytes, mut box: GeoBox, offset: u64) fails { DrawingError } {
+    let reach = 0.0
+    let i = offset
+    while i < data.len() {
+        let point = geo_point(data, i)
+        reach = std.f64.max(reach, std.f64.max(point.x.abs(), point.y.abs()))
+        i += 24
+    }
+    data.put_u64_le(8, (1e-7+reach/17592186044416.0).to_bits())
+    let out = [0u8; 32]
+    if curve_spline(data, mut out) != 32 { fail drawing_error("Unable to bound R2018 spline") }
+    cad_include(mut box, geo_point(out, 0))
+    cad_include(mut box, geo_point(out, 16))
+}
+
+// Fit and clamp through the same native curve routines that produce the
+// spline's bounds. The file uses the clamped poles, the bounds the originals.
+priv fn cad_spline(mut w: CadFile, e: std.json.DocNode, mut box: GeoBox) fails { DrawingError } {
+    let fit = e.get("fitPoints").is_some()
+    let closed = cad_bool(e, "closed")
+    let weights = e.get("weights").is_some()
+    let start = e.get("startTangent").is_some()
+    let end = e.get("endTangent").is_some()
+    let points = cad_field(e, if fit { "fitPoints" } else { "controlPoints" })
+    let n = points.len()
+    let extra = cad_flag(closed, 1).to_u64()
+    let degree = if fit { 3.0 } else { cad_num(e, "degree") }
+    if degree < 1.0 || degree > 11.0 || degree.round() != degree { fail drawing_error("Invalid spline degree") }
+    let d = degree.to_u64()
+    let count = if fit { n+2+extra } else { n }
+    if n < 2 || count <= d || count+d+1 > 32767 { fail drawing_error("Invalid spline pole count") }
+    let knots = count+d+1
+    let offset = knots*8
+    let held = std.bytes.Bytes.zeroed(offset+24*count)
+    let exact = fit
+    let tangent = GeoPoint { x: 0.0, y: 0.0 }
+    let bounds = std.bytes.Bytes.new()
+    bounds.push_u64_le(5+(d << 8))
+    bounds.push_u64_le(0)
+    let it = points.elems()
+    if fit {
+        if weights || e.get("knots").is_some() || e.get("controlPoints").is_some() || (closed && (n < 3 || start || end)) {
+            fail drawing_error("Conflicting fit spline fields")
+        }
+        let size = offset+16*(count+extra)
+        cad_fit(e, points, extra, mut held, size)?
+        bounds.push_bytes(held.view_of()[0..offset])
+        for i in 0..count {
+            let pt = geo_point(held, offset+i*16)
+            if !(pt.x.abs() < 1e100 && pt.y.abs() < 1e100) { fail drawing_error("Spline fit overflow") }
+            bounds.push_u64_le(pt.x.to_bits())
+            bounds.push_u64_le(pt.y.to_bits())
+            bounds.push_u64_le(1.0f64.to_bits())
+        }
+        if closed { tangent = geo_point(held, size-16) }
+        cad_spline_extent(mut bounds, mut box, 16+offset)?
+    } else {
+        let list = cad_field(e, "knots")
+        let values = cad_field(e, "weights")
+        if start || end || knots != list.len() || (weights && values.len() != n) { fail drawing_error("Invalid control spline fields") }
+        let knots_it = list.elems()
+        while knots_it.next(list) is .Some(k) { bounds.push_u64_le((k.as_f64() ?? 0.0).to_bits()) }
+        let weights_it = values.elems()
+        while it.next(points) is .Some(point) {
+            let pt = cad_pair(point)
+            let weight = if weights_it.next(values) is .Some(item) { item.as_f64() ?? 0.0 } else { 1.0 }
+            cad_positive(weight, "spline weight")?
+            bounds.push_u64_le(pt.x.to_bits())
+            bounds.push_u64_le(pt.y.to_bits())
+            bounds.push_u64_le(weight.to_bits())
+        }
+        cad_spline_extent(mut bounds, mut box, 16+offset)?
+        bounds.put_u64_le(0, 6+(d << 8))
+        for i in 0..(3*count) {
+            let at = 16+offset+8*i
+            let rounded = cad_round(curve_number(bounds, at))
+            bounds.put_u64_le(at, rounded.to_bits())
+        }
+        let capacity = held.len()
+        let size = curve_spline(bounds, mut held.slice_mut(0, capacity)).to_u64()
+        if size < (d+1)*8 { fail drawing_error("Invalid R2018 spline knots") }
+        count = (size-(d+1)*8)/32
+        knots = count+d+1
+        exact = size != capacity
+        for i in 0..knots {
+            if curve_number(held, i*8) != curve_number(bounds, 16+i*8) { exact = true; break }
+        }
+        offset = knots*8
+    }
+    cad_write_byte(mut w, cad_flag(fit, 1) | cad_flag(closed, 2) | cad_flag(weights, 4) | cad_flag(exact, 8) |
+        cad_flag(start || (fit && closed), 16) | cad_flag(end || (fit && closed), 32))
+    cad_write_word(mut w, d)
+    cad_write_word(mut w, knots)
+    cad_write_word(mut w, count)
+    cad_write_word(mut w, if fit { n+extra } else { 0 })
+    for key in ["startTangent", "endTangent"] {
+        if !fit || (!closed && e.get(key).is_none()) { continue }
+        let pt = if closed { tangent } else { cad_point(e, key) }
+        let len = cad_length(pt.x, pt.y)
+        if len == 0.0 { fail drawing_error("Zero spline tangent") }
+        for v in [pt.x/len, pt.y/len] { cad_write_literal(mut w, if v == 0.0 { "0" } else { cad_digits(v) }) }
+    }
+    for i in 0..knots { cad_write_literal(mut w, cad_digits(curve_number(held, i*8), 16)) }
+    let stride: u64 = if fit { 16 } else { 24 }
+    let channels: u64 = if weights { 3 } else { 2 }
+    for i in 0..count {
+        for j in 0..channels {
+            let value = curve_number(held, offset+i*stride+8*j)
+            if exact { cad_write_literal(mut w, cad_digits(value, 16)) } else { cad_write_number(mut w, value) }
+        }
+    }
+    if fit {
+        let fit_it = points.elems()
+        while fit_it.next(points) is .Some(pt) { cad_write_point(mut w, cad_rounded(cad_pair(pt))) }
+        if closed { cad_write_point(mut w, cad_rounded(cad_pair(points.at(0) ?? e))) }
+    }
+}
+
+priv fn cad_fit(e: std.json.DocNode, points: std.json.DocNode, extra: u64, mut held: std.bytes.Bytes, size: u64) fails { DrawingError } {
+    let it = points.elems()
+    let input = std.bytes.Bytes.new()
+    input.push_u64_le(7+(extra << 16))
+    for key in ["startTangent", "endTangent"] {
+        let pt = cad_point(e, key)
+        input.push_u64_le(pt.x.to_bits())
+        input.push_u64_le(pt.y.to_bits())
+    }
+    while it.next(points) is .Some(point) {
+        let pt = cad_rounded(cad_pair(point))
+        input.push_u64_le(pt.x.to_bits())
+        input.push_u64_le(pt.y.to_bits())
+    }
+    if curve_fit(input, mut held.slice_mut(0, size)).to_u64() != size { fail drawing_error("Invalid R2018 spline fit") }
+}

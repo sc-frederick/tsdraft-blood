@@ -1,0 +1,223 @@
+namespace tsdraft
+
+// The read can account for handles the writer will allocate only if
+// every handle it lists precedes the seed, in the reference scan order.
+priv fn le_seed(r:std.json.DocNode,x:LeIndex) -> (u64,str) {
+    let raw=cad_str(cad_field(r,"header"),"handseed")
+    let seed=rw_dxf_hex(raw) ?? 0
+    if seed==0 { return (0,"The file states no \x24HANDSEED, which an addition's handle is counted from") }
+    let taken=""
+    for h in x.order {
+        if (rw_dxf_hex(h) ?? 0)>=seed { taken=h.clone(); break }
+    }
+    for field in ["blocks","layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","images","underlays","xrefs"] {
+        if !taken.is_empty() { break }
+        let list=cad_field(r,field)
+        let it=list.elems()
+        while it.next(list) is .Some(n) {
+            let h=cad_str(n,"handle")
+            if (rw_dxf_hex(h) ?? 0)>=seed { taken=dx_key(h); break }
+        }
+    }
+    if !taken.is_empty() { return (0,"The file's \x24HANDSEED, $raw, is not above its handle $taken, so an addition's handle could be one the file holds") }
+    (seed,"")
+}
+
+priv struct LeAddition {
+    id:str
+    space:str
+    raw:str
+    layer:str
+    kind:str
+    handle:str=""
+}
+
+@derive(Copy)
+priv struct LeLayer {
+    on:bool=true
+    frozen:bool=false
+    plot:bool=true
+    color:u64=7
+    rgb:bool=false
+}
+
+priv struct LeDrawing {
+    items:Vec<LeAddition> = []
+    ids:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    layers:std.BTreeMap<str,LeLayer> = std.BTreeMap.new()
+    original:std.BTreeMap<str,LeLayer> = std.BTreeMap.new()
+    frozen:std.BTreeSet<str> = std.BTreeSet.new()
+    going:std.BTreeSet<str> = std.BTreeSet.new()
+    invalid:str=""
+}
+
+priv fn le_collect(list:std.json.DocNode,space:str,mut d:LeDrawing) fails { DrawingError } {
+    if space.len()>4096 || list.len()*space.len()>8388608 { fail drawing_error("Addition layout name budget exceeded") }
+    let it=list.elems()
+    let i=0u64
+    while it.next(list) is .Some(e) {
+        let id=rw_dxf_id(e,i,space)
+        let key=id.ascii_lower_str()
+        if e.get("id").is_some() && (for c in id.chars() { if c>127 { break true } } else { false }) { fail drawing_error("Edit id needs Unicode case conversion") }
+        if d.invalid.is_empty() {
+            if cad_str(e,"id").starts_with("@") { d.invalid="The addition's id ${std.json.encode(id)} starts with @, as tsdraft names an addition by its place: give another" }
+            else if d.ids.contains(key) { d.invalid="The additions hold the id ${std.json.encode(id)} twice: an id names one" }
+        }
+        d.ids.insert(move key,d.items.len())
+        let kind=match cad_str(e,"kind") {
+            "paragraph"=>"mtext","leader"=>"multileader","linear-dimension" | "aligned-dimension"=>"dimension",
+            "radius-dimension" | "diameter-dimension" | "jogged-radius-dimension"=>"radial-dimension",
+            _=>cad_str(e,"kind")
+        }
+        d.items.push(LeAddition { id:move id,kind:move kind,space:space.clone(),layer:cad_str(e,"layer","0"),raw:standard_raw(e) })
+        i+=1
+    }
+}
+
+priv fn le_prior(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+    let name=cad_str(a,"name")
+    let erased:std.BTreeSet<str> = std.BTreeSet.new()
+    for step in p.steps {
+        if step.kind=="erase" { for h in step.names { let _=erased.insert(h.clone()) } }
+    }
+    let prior=cad_field(r,"edits")
+    let it=prior.elems()
+    let changed:Vec<str> = []
+    while it.next(prior) is .Some(record) {
+        if cad_str(record,"name")!=name { continue }
+        let items=cad_field(record,"additions")
+        let each=items.elems()
+        while each.next(items) is .Some(old) {
+            let id=cad_str(old,"id")
+            if id.starts_with("@") && !edit_place_id(id) { continue }
+            let h=le_handle(old)
+            if !erased.insert(h.clone()) { continue }
+            let key=id.ascii_lower_str()
+            let j=d.ids.get_cloned(key)
+            let idx=x.handles.get_cloned(h) ?? LE_GLOBAL
+            if idx==LE_GLOBAL || x.records[idx].space=="block" || x.records[idx].kind!="entity" {
+                if r.get("only").is_some() {
+                    le_report(mut log,"edit-only","The addition $id of the edit $name, $h, is not in what the edit's read keeps: read the part of the file that holds it",LE_GLOBAL,h)
+                } else if j.is_some() {
+                    le_report(mut log,"edit-mark-erased","The addition $id of the edit $name was $h, which a person erased. Give the addition another id",LE_GLOBAL,h)
+                }
+                continue
+            }
+            let at=x.records[idx]
+            let space=if at.owner is .Some(pos) { le_node(cad_field(r,"layouts"),pos)? } else { cad_field(r,"model") }
+            let e=le_node(cad_field(space,"entities"),at.cursor)?
+            let mark=cad_field(e,"mark")
+            let own=e.get("mark").is_some() && le_handle(mark)==h && cad_str(mark,"name")==name &&
+                cad_str(mark,"id").ascii_lower_str()==key && cad_str(mark,"hash")==rw_dxf_hash(e)?
+            if !own {
+                if j.is_some() {
+                    le_report(mut log,"edit-mark-changed","The addition $id of the edit $name is $h, which a person changed. Erase $h in this edit, or give the addition another id",LE_GLOBAL,h)
+                }
+                continue
+            }
+            let _=d.going.insert(h.clone())
+            if j is .Some(n) {
+                if d.items[n].kind==cad_str(e,"kind") && author_key(d.items[n].space)==author_key(at.parent) { d.items[n].handle=h.clone() }
+                else { changed.push(id.clone()) }
+            }
+        }
+        break
+    }
+    for i in 0..p.steps.len() {
+        if p.steps[i].kind!="copy" { continue }
+        for h in p.steps[i].names {
+            if d.going.contains(h) {
+                le_report(mut log,"edit-twice","$h is an addition of the edit $name before, which this edit replaces: copy what the edit adds by its id instead",i,h)
+            }
+        }
+    }
+    for id in changed {
+        le_report(mut log,"edit-id-kind-changed","The addition $id is of another kind than the one of its id the edit wrote before: the old one is erased, and the new one takes a new handle",LE_GLOBAL,"",true)
+    }
+}
+
+// Check the entity and definition schema as one drawing before checking
+// each space against the styles and layers actually used there.
+priv fn le_add_shape(d:LeDrawing,defs:std.json.DocNode) -> str fails { DrawingError } {
+    let entities:Vec<str> = []
+    for item in d.items { entities.push(item.raw.clone()) }
+    let o=DxJson {}
+    o.put("format","0")
+    o.text("units","in")
+    o.text("dxf","R2018")
+    if defs.get("layers").is_none() { o.put("layers","[]") }
+    let fields=defs.fields()
+    while fields.next(defs) is .Some(f) { o.put(f.key_str(),standard_raw(f.value)) }
+    o.array("entities",entities)
+    let raw=o.json()
+    let doc=read_json(raw)?
+    let problems=ModelProblems { messages:[],remaining:MODEL_LIMIT }
+    model_record(doc.root(),"additions",.Drawing,mut problems)
+    if problems.overflow { fail drawing_error("Addition model exceeds validation limit") }
+    if problems.messages.is_empty() { return "" }
+    let n=std.num.min(5u64,problems.messages.len())
+    let shown:Vec<str> = []
+    for i in 0..n { shown.push(problems.messages[i].clone()) }
+    "The additions are malformed: ${std.text.join(shown,"; ")}"
+}
+
+priv fn le_check_space(r:std.json.DocNode,defs:std.json.DocNode,list:std.json.DocNode,space:str,units:str,mut w:RwDxfWork) -> str fails { DrawingError } {
+    if list.len()==0 { return "" }
+    let o=DxJson {}
+    o.num("format",0.0)
+    o.text("units",units)
+    o.text("dxf","R2018")
+    le_draw_tables(mut o,r,defs,list,mut w)?
+    o.put("entities",rw_dxf_entities(list,w.fits)?)
+    let raw=o.json()
+    let doc=read_json(raw)?
+    let report=lint_model(doc)
+    if !report.complete { fail drawing_error("Incomplete addition drawing check") }
+    let problems:Vec<str> = []
+    let count=0u64
+    for issue in report.diagnostics {
+        if issue.rule=="check-capped" { fail drawing_error("Incomplete addition diagnostic list") }
+        if issue.severity=="error" {
+            count+=1
+            if count<=10 { problems.push("- ${issue.message}") }
+        }
+    }
+    if count==0 { return "" }
+    if count>10 { problems.push("- and ${count-10} more") }
+    let place=if space.is_empty() { "model space" } else { "the layout ${std.json.encode(space)}" }
+    let noun=if count==1 { "problem" } else { "problems" }
+    let details=std.text.join(problems,"\n")
+    "The additions of $place cannot be written: The drawing has $count $noun:\n$details"
+}
+
+priv fn le_plan_add(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,d:LeDrawing) -> str fails { DrawingError } {
+    let .Some(add)=a.get("additions") else { return "" }
+    let defs=cad_field(add,"definitions")
+    let why=le_add_shape(d,defs)?
+    if !why.is_empty() { return why }
+    let conflict=le_definitions(r,x,defs)?
+    if !conflict.is_empty() { return conflict }
+    if !d.invalid.is_empty() { return d.invalid.clone() }
+    let units=match cad_num(cad_field(r,"header"),"insunits").to_u64() {
+        1=>"in",2=>"ft",4=>"mm",5=>"cm",6=>"m",_=>cad_str(a,"units","in")
+    }
+    let work=RwDxfWork { next:0 }
+    let model=le_check_space(r,defs,cad_field(add,"model"),"",units,mut work)?
+    if !model.is_empty() { return model }
+    let layouts=cad_field(add,"layouts")
+    let missing=""
+    for m in edit_members(layouts) {
+        let cursor=m.cursor
+        let f=cursor.next(layouts) ?? continue
+        if f.value.len()==0 { continue }
+        let paper=if x.names.get_cloned("layouts/${author_key(m.key)}") is .Some(pos) {
+            if cad_num(le_node(cad_field(r,"layouts"),pos)?,"paperUnits")==1.0 { "mm" } else { "in" }
+        } else {
+            if missing.is_empty() { missing="The file has no layout ${std.json.encode(m.key)}" }
+            "in"
+        }
+        let problem=le_check_space(r,defs,f.value,m.key,paper,mut work)?
+        if !problem.is_empty() { return problem }
+    }
+    missing
+}

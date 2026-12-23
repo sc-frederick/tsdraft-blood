@@ -1,0 +1,203 @@
+namespace tsdraft
+
+priv struct InspectOptions {
+    priv ratio: f64 = 0.0
+    priv gap: f64 = 0.0
+    priv sizes: bool = false
+    priv tips: bool = false
+    priv tolerance: f64 = 0.05
+    priv screening: bool = false
+    priv layers: std.Set<str> = std.Set.new()
+}
+
+// Keep the full model length for clearances. Only plotted text height
+// comparisons and diagnostic coordinates use the written precision.
+priv fn inspect_inches(inches: f64,ratio: f64,units: str) -> f64 {
+    let value = inches*ratio
+    match units {
+        "in" => value,
+        "ft" => value/12.0,
+        "cm" => value*25.4/10.0,
+        "m" => value*25.4/1000.0,
+        _ => value*25.4
+    }
+}
+
+priv fn inspect_options(n: std.json.DocNode,units: str) -> InspectOptions fails { DrawingError } {
+    if !n.is_object() { fail drawing_error("Expected an object of inspection options") }
+
+    let out = InspectOptions { sizes: cad_bool(n,"checkTextSize"),tips: cad_bool(n,"checkLeaderTips"),
+        screening: cad_bool(n,"warnOnScreening") }
+    if n.get("scale") is .Some(scale) {
+        let ratio = cad_num(scale,"ratio")
+        if ratio < 0.01 || ratio > 1000000.0 { fail drawing_error("scale.ratio must be from 0.01 to 1,000,000") }
+        if cad_str(scale,"units") != units { fail drawing_error("scale.units must match the drawing's units, ${std.json.encode(units)}") }
+        out.ratio = ratio
+        out.gap = inspect_inches(1.0/32.0,ratio,units)
+    }
+    if out.tips && n.get("leaderTipTolerance").is_some() {
+        out.tolerance = cad_num(n,"leaderTipTolerance",-1.0)
+        if out.tolerance < 0.0 { fail drawing_error("leaderTipTolerance must be a finite, non-negative length in inches") }
+    }
+    if n.get("leaderLayers") is .Some(list) {
+        if !list.is_array() { fail drawing_error("Expected an array of leader layers") }
+        let it = list.elems()
+        while it.next(list) is .Some(layer) { let _ = out.layers.insert(author_key(layer.as_str() ?? "")) }
+    }
+    out
+}
+
+priv fn inspect_on_paper(apart: f64,gap: f64) -> str {
+    let n = fixed_magnitude(apart/gap/32.0,1000.0)
+    "0.${n/100}${(n/10)%10}${n%10} in"
+}
+
+priv fn inspect_segment_gap(box: [GeoPoint],a: GeoPoint,b: GeoPoint) -> f64 {
+    if inspect_holds(box,a) || inspect_holds(box,b) { return 0.0 }
+    let distance = std.f64.INFINITY
+    for i in 0..box.len() { distance = distance.min(inspect_side_gap(a,b,box[i],box[(i+1)%box.len()])) }
+    distance
+}
+
+priv fn inspect_text_gap(box: [GeoPoint],other: [GeoPoint]) -> f64 {
+    if inspect_holds(other,box[0]) { return 0.0 }
+    let distance = std.f64.INFINITY
+    for i in 0..other.len() {
+        distance = distance.min(inspect_segment_gap(box,other[i],other[(i+1)%other.len()]))
+        if distance == 0.0 { break }
+    }
+    distance
+}
+
+priv struct InspectSmall {
+    priv line: u64
+    priv minimum: f64
+    priv at: str
+}
+
+priv struct InspectSizes {
+    priv small: Vec<InspectSmall> = []
+    priv by_entity: Map<u64,u64> = Map.new()
+}
+
+priv fn inspect_consider(mut sizes: InspectSizes,space: InspectSpace,line: u64,minimum: f64,at: str) {
+    let t = space.texts[line]
+    if !t.place.measure || cad_round(t.height) >= cad_round(minimum) { return }
+    let index = sizes.by_entity.get_cloned(t.place.entity) ?? sizes.small.len()
+    if index == sizes.small.len() {
+        sizes.by_entity.insert(t.place.entity,index)
+        sizes.small.push(InspectSmall { line,minimum,at: at.clone() })
+    } else {
+        let held = sizes.small[index]
+        if t.height/minimum < space.texts[held.line].height/held.minimum {
+            sizes.small[index] = InspectSmall { line,minimum,at: at.clone() }
+        }
+    }
+}
+
+priv fn inspect_sizes(space: InspectSpace,units: str,ratio: f64) -> InspectSizes {
+    let sizes = InspectSizes {}
+    if ratio <= 0.0 { return sizes }
+    let minimum = inspect_inches(3.0/32.0,ratio,units)
+    let at = if space.name.is_empty() { "at 1:${model_number(ratio)}" } else { "on the layout" }
+    for i in 0..space.texts.len() { inspect_consider(mut sizes,space,i,minimum,at) }
+    sizes
+}
+
+priv fn inspect_frozen(place: InspectPlace,v: InspectView) -> bool {
+    if v.frozen.contains(author_key(place.layer)) { return true }
+    for layer in place.path { if v.frozen.contains(layer) { return true } }
+    false
+}
+
+priv fn inspect_sizes_in(mut sizes: InspectSizes,model: InspectSpace,v: InspectView,units: str,
+    ratio: f64,name: str,index: u64,mut log: Inspection) {
+    let minimum = inspect_inches(3.0/32.0,ratio,units)
+    let at = "in viewport #$index of layout ${std.json.encode(name)} at 1:${model_number(ratio)}"
+    if !inspect_spend(mut log,model.texts.len()) { return }
+    for i in 0..model.texts.len() {
+        let t = model.texts[i]
+        if cad_round(t.height) >= cad_round(minimum) || inspect_frozen(t.place,v) { continue }
+        if !inspect_spend(mut log,16) { return }
+        let projected: Vec<GeoPoint> = []
+        for p in t.corners { projected.push(inspect_to_sheet(v,p)) }
+        let clipped = inspect_clip(move projected,v.clip)
+        if !clipped.is_empty() { inspect_consider(mut sizes,model,i,minimum,at) }
+    }
+}
+
+priv fn inspect_report_sizes(space: InspectSpace,sizes: InspectSizes,units: str,mut log: Inspection) {
+    for small in sizes.small {
+        let t = space.texts[small.line]
+        if !inspect_spend(mut log,inspect_quotes(t)+small.at.len()) { return }
+        let height = model_number(cad_round(t.height))
+        let minimum = model_number(cad_round(small.minimum))
+        inspect_warn(mut log,space.name,"text-too-small",t.place,
+            "${inspect_named(t)} is $height $units tall. It needs at least $minimum $units to plot at 3/32 in ${small.at}",t.box)
+    }
+}
+
+// At a model plot scale, the clearance applies to a whole note. Keep the
+// separate lines for text-height checks, including sizes inside viewports.
+priv fn inspect_join(mut space: InspectSpace) {
+    let joined: Vec<InspectText> = []
+    let first: u64 = 0
+    while first < space.texts.len() {
+        let t = space.texts[first].clone()
+        let last = first+1
+        while last < space.texts.len() && space.texts[last].group == t.group {
+            t.value.push(" ")
+            t.value.push(space.texts[last].value)
+            last += 1
+        }
+        if last > first+1 {
+            let (box,_) = inspect_aim(space.texts,first,last)
+            t.box = inspect_box(box)
+            t.inner = inspect_inset(box,t.height,false)
+            t.corners = move box
+        }
+        joined.push(move t)
+        first = last
+    }
+    space.texts = move joined
+}
+
+priv fn inspect_figure_lines(root: std.json.DocNode,s: Scene,model: InspectSpace,mut log: Inspection) fails { DrawingError } {
+    let window = InspectWindow {}
+    let boxes: Vec<GeoBox> = []
+    for i in 0..model.texts.len() {
+        let t = model.texts[i]
+        if !t.place.dimension && !t.place.kind.ends_with("-dimension") { continue }
+        boxes.push(t.box)
+        window.notes.push(InspectNote { original: i,corners: t.corners.clone(),inner: t.inner.clone(),height: t.height })
+    }
+    if boxes.is_empty() { return }
+    window.grid = inspect_grid(move boxes)
+    let list = cad_field(root,"entities")
+    if !inspect_spend(mut log,list.len()) { return }
+    let it = list.elems()
+    for i in 0..list.len() {
+        let .Some(e) = it.next(list) else { break }
+        let kind = cad_str(e,"kind")
+        if kind != "line" && kind != "polyline" { continue }
+        if log.recovered && std.bytes.eq(e.raw_bytes(),OMIT_EMPTY) { continue }
+        let place = inspect_source(e,i)
+        if log.read.enabled { place.handle = cad_str(e,"handle") }
+        let layer = scene_layer(s,place.layer,ScenePlace {})?
+        if layer.off || layer.frozen { continue }
+        if kind == "line" { inspect_stroke(mut window,place,.Line(cad_point(e,"from"),cad_point(e,"to"),true),mut log) }
+        else {
+            let path = inspect_path(e,cad_bool(e,"closed"),mut log)
+            for part in path { inspect_stroke(mut window,place,part,mut log) }
+        }
+        if log.capped { return }
+    }
+    for note in window.notes {
+        if note.by is .Some(by) {
+            let t = model.texts[note.original]
+            if !inspect_spend(mut log,inspect_quotes(t)) { return }
+            inspect_warn(mut log,"","text-over-linework",t.place,
+                "${inspect_named(t)} plots over linework. Move it clear of the lines, or move what it covers",t.box,.Some(by.clone()))
+        }
+    }
+}

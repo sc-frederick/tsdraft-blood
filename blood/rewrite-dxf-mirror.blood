@@ -1,0 +1,182 @@
+namespace tsdraft
+
+// Mirroring an insert reverses its X scale. A paragraph stays readable,
+// so the opposite attachment must occupy the mirrored point instead.
+priv fn rw_dxf_mirror_angle(r: RwDxfRecord, index: u64, value: f64, anchors: [i64], mut p: RwDxfPlan) fails { DrawingError } {
+    if index != RW_DXF_NONE {
+        if rw_dxf_number(r.groups[index])? != value { rw_dxf_set(mut p,r.groups[index],value)? }
+    } else if value != 0.0 {
+        let at = rw_dxf_anchor(r,anchors)?
+        rw_dxf_put(mut p,at,at,rw_dxf_pair(50,rw_dxf_decimal(value)?,rw_dxf_ending(r)))?
+    }
+}
+
+priv fn rw_dxf_mirror_insert(r: RwDxfRecord, t: RwDxfTransform, mut p: RwDxfPlan) fails { DrawingError } {
+    let point = rw_dxf_find(r,10)
+    if point == RW_DXF_NONE { fail drawing_error("Missing DXF insertion point") }
+    rw_dxf_pair_move(r,point,t,1.0,false,false,mut p)?
+    let scale = rw_dxf_find(r,41)
+    if scale == RW_DXF_NONE {
+        let at = rw_dxf_anchor(r,[30,20])?
+        rw_dxf_put(mut p,at,at,rw_dxf_pair(41,"-1",rw_dxf_ending(r)))?
+    } else { rw_dxf_set(mut p,r.groups[scale],-rw_dxf_number(r.groups[scale])?)? }
+    let angle = rw_dxf_find(r,50)
+    let was = if angle == RW_DXF_NONE { 0.0 } else { rw_dxf_number(r.groups[angle])? }
+    rw_dxf_mirror_angle(r,angle,(t.degrees-was+180.0).rem_euclid(360.0),[43,42,41,30,20],mut p)?
+}
+
+priv fn rw_dxf_attachment(g: RwDxfGroup, reverse: bool, mut p: RwDxfPlan) fails { DrawingError } {
+    let n = std.num.parse_u64(g.text.trim()) ?? fail drawing_error("Invalid DXF paragraph attachment")
+    if n < 1 || n > 9 { fail drawing_error("Invalid DXF paragraph attachment") }
+    let changed = xf_attachment(n.to_f64(),reverse)
+    if changed != n.to_f64() { rw_dxf_set(mut p,g,changed)? }
+}
+
+priv fn rw_dxf_mirror_paragraph(r: RwDxfRecord, t: RwDxfTransform, mut p: RwDxfPlan) fails { DrawingError } {
+    let marker = rw_dxf_find(r,101)
+    let at = rw_dxf_find(r,10)
+    let attach = rw_dxf_find(r,71)
+    if at >= marker || attach >= marker { fail drawing_error("Incomplete DXF paragraph") }
+    let direction = rw_dxf_find(r,11)
+    let angle = rw_dxf_find(r,50)
+    let was = 0.0
+    if direction < marker {
+        if direction+1 >= r.groups.len() || r.groups[direction+1].code != 21 { fail drawing_error("Invalid DXF paragraph direction") }
+        was = (js_atan2(rw_dxf_number(r.groups[direction+1])?,rw_dxf_number(r.groups[direction])?)*180.0/std.f64.PI).rem_euclid(360.0)
+    } else if angle < marker { was = rw_dxf_number(r.groups[angle])? }
+    let reverse = xf_reverse(was,rw_dxf_axes(t))?
+    let axes = t
+    if reverse { axes.cos = -t.cos; axes.sin = -t.sin }
+    rw_dxf_pair_move(r,at,t,1.0,false,false,mut p)?
+    rw_dxf_attachment(r.groups[attach],reverse,mut p)?
+    if direction < marker { rw_dxf_pair_move(r,direction,axes,1.0,true,true,mut p)? }
+    if angle < marker || direction >= marker {
+        let turned = (t.degrees-was+(if reverse { 180.0 } else { 0.0 })).rem_euclid(360.0)
+        rw_dxf_mirror_angle(r,angle,turned,[43,42,31,21,7,30],mut p)?
+    }
+    if marker == RW_DXF_NONE { return }
+    for i in marker+1..r.groups.len() {
+        let g = r.groups[i]
+        if !g.own { continue }
+        if g.code == 70 { rw_dxf_attachment(g,reverse,mut p)? }
+        if g.code == 10 { rw_dxf_pair_move(r,i,axes,1.0,true,true,mut p)? }
+        if g.code == 11 { rw_dxf_pair_move(r,i,t,1.0,false,false,mut p)? }
+    }
+}
+
+priv fn rw_dxf_axes(t: RwDxfTransform) -> Xf {
+    Xf { about:t.about, by:t.by, rotate:t.degrees, scale:t.scale, axis:GeoPoint { x:t.cos,y:t.sin },
+        mirror:true, moves:t.by.x != 0.0 || t.by.y != 0.0 }
+}
+
+priv fn rw_dxf_move_visible(read: std.json.DocNode, r: RwDxfRecord, s: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    if !rw_dxf_reflects_text(r,s) { rw_dxf_move(r,s,mut w.plan)?; return }
+    let placed = rw_dxf_mirror_text(read,r,s,mut w)?
+    for patch in placed.patches { rw_dxf_put(mut w.plan,patch.start,patch.end,patch.text)? }
+}
+
+priv fn rw_dxf_reflects_text(r: RwDxfRecord, s: std.json.DocNode) -> bool {
+    (r.kind == "TEXT" || r.kind == "ATTRIB") && cad_field(s,"transform").get("mirror").is_some()
+}
+
+// A copied text and a moved text use the same original ink, but the
+// copy's patches must be applied to its own record before insertion.
+priv fn rw_dxf_mirror_text(read: std.json.DocNode, r: RwDxfRecord, s: std.json.DocNode, mut w: RwDxfWork) -> RwDxfPlan fails { DrawingError } {
+    let face = rw_dxf_face(r)?
+    if rw_dxf_find(r,101) != RW_DXF_NONE { fail drawing_error("Unsupported DXF text reflection") }
+    let raw = rw_dxf_text_source(read,r,mut w)?
+    let source = read_json(raw)?
+    let e = source.root()
+    let prepared = xf_prepare(cad_field(s,"transform"),if face < 0.0 { 2 } else { 1 })?
+    let axis = read_json(prepared)?
+    let t = xf_ready(axis.root())?
+    t.mirror = true
+    let angle = rw_dxf_find(r,50)
+    let was = if angle == RW_DXF_NONE { 0.0 } else { rw_dxf_number(r.groups[angle])? }
+    let align = dx_num(rw_dxf_get(r,72,"0"))
+    let vertical = dx_num(rw_dxf_get(r,if r.kind == "ATTRIB" { 74 } else { 73 },"0"))
+    let flags = std.num.parse_i64(rw_dxf_get(r,71,"0")) ?? fail drawing_error("Invalid text flags")
+    let key = author_key(cad_str(e,"style"))
+    let name = if w.styles.names.get_cloned("textStyles/$key") is .Some(pos) {
+        let style = le_node(cad_field(read,"textStyles"),pos)?
+        cad_str(style,"family",cad_str(style,"font","txt.shx"))
+    } else { "txt.shx" }
+    let (family,_) = le_font(name)?
+    let point = cad_point(e,"at")
+    point.x *= face
+    let text = DxJson {}
+    text.put("ink",rw_dxf_ink(e,family)?)
+    text.put("start",xf_pair(point)?)
+    text.num("rotation",was)
+    text.num("align",align)
+    text.num("valign",vertical)
+    text.flag("backward",(flags&2) != 0)
+    text.flag("upsideDown",(flags&4) != 0)
+    if align != 0.0 || vertical != 0.0 {
+        let anchor = GeoPoint { x:rw_dxf_view_number(r,11)?,y:rw_dxf_view_number(r,21)? }
+        text.put("alignAt",xf_pair(anchor)?)
+    }
+    let doc = read_json(text.json())?
+    let mirrored = read_json(xf_text(doc.root(),t,false)?)?
+    let made = mirrored.root()
+    let plan = RwDxfPlan {}
+    let start = cad_point(made,"start")
+    rw_dxf_view_set(r,mut plan,10,start.x,true)?
+    rw_dxf_view_set(r,mut plan,20,start.y,true)?
+    if made.get("alignAt").is_some() {
+        let anchor = cad_point(made,"alignAt")
+        rw_dxf_view_set(r,mut plan,11,anchor.x,true)?
+        rw_dxf_view_set(r,mut plan,21,anchor.y,true)?
+    }
+    rw_dxf_mirror_angle(r,angle,xf_value(made,"rotation")?,[1,40],mut plan)?
+    plan
+}
+
+// Single-line SHX ink uses its head and trailing bearing. TrueType
+// outlines use the first and last edge from the paragraph metric table.
+priv fn rw_dxf_glyph(face: u64, row: u64, column: u64) -> f64 {
+    let held = LAY_COLUMN[face*8+column].to_u64()
+    LAY_VALUE[LAY_FIRST[held].to_u64()+LAY_PLACE[held*LAY_ROWS+row].to_u64()]
+}
+
+priv fn rw_dxf_ink(e: std.json.DocNode, family: str) -> str fails { DrawingError } {
+    let font = cad_font(family)?
+    let face = font.index
+    if face >= LAY_FACE { fail drawing_error("Missing DXF font metrics") }
+    let h = cad_num(e,"height")
+    let along = h*cad_num(e,"widthFactor",1.0)
+    let value = cad_str(e,"value")
+    if value.contains("%%") {
+        value = value.replace("%%d","°").replace("%%D","°").replace("%%p","±")
+            .replace("%%P","±").replace("%%c","Ø").replace("%%C","Ø")
+    }
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let first = LAY_ROWS
+    let last = LAY_ROWS
+    let advance = 0.0
+    for ch in value.chars() {
+        let row = lay_row(ch).to_u64()
+        if row >= LAY_ROWS { row = 31 }
+        if first == LAY_ROWS { first = row }
+        if last != LAY_ROWS { advance += rw_dxf_glyph(face,last,LAY_ADVANCE) }
+        last = row
+        low = low.min(rw_dxf_glyph(face,row,LAY_BOTTOM))
+        high = high.max(rw_dxf_glyph(face,row,LAY_TOP))
+    }
+    let left = 0.0
+    let right = 0.0
+    if first != LAY_ROWS {
+        left = rw_dxf_glyph(face,first,LAY_HEAD)
+        if family.ends_with(".shx") {
+            right = advance+rw_dxf_glyph(face,last,LAY_ADVANCE)+rw_dxf_glyph(face,last,LAY_TAIL)
+        } else {
+            left += rw_dxf_glyph(face,first,LAY_LEFT)
+            right = advance+rw_dxf_glyph(face,last,LAY_RIGHT)
+        }
+    }
+    let ink = DxJson {}
+    ink.put("along",xf_pair(GeoPoint { x:left*along,y:right*along })?)
+    ink.put("up",xf_pair(GeoPoint { x:low*h,y:high*h })?)
+    ink.json()
+}

@@ -1,0 +1,210 @@
+namespace tsdraft
+
+priv fn dx_long_paragraph(r: DxRecord) -> bool {
+    let start: u64 = 0
+    if r.kind != "MTEXT" { start = r.find(101)+1 }
+    let units: u64 = 0
+    for i in start..r.groups.len() {
+        let code = r.groups[i].code
+        if code == 101 { break }
+        if code == 1 || code == 3 { units += lint_units16(r.groups[i].value) }
+        if units > 1048576 { return true }
+    }
+    false
+}
+
+priv fn dx_mtext(r: DxRecord) -> str fails { DrawingError } {
+    let value = ""
+    for p in r.groups {
+        if p.code == 101 { break }
+        if p.code == 1 || p.code == 3 { value.push(p.value) }
+        if value.len() > 3145728 { fail drawing_error("DXF MTEXT exceeds three MiB") }
+    }
+    dx_text(value)?
+}
+
+priv fn dx_heights(mut o: DxJson, value: str, height: f64) {
+    let sizes: Vec<str> = []
+    let stack: Vec<f64> = []
+    let current = height
+    let i: u64 = 0
+    while i < value.len() && sizes.len() < 64 {
+        let c = value.byte(i)
+        i += 1
+        if c == '{' { stack.push(current) }
+        if c == '}' { current = stack.pop() ?? current }
+        if c != '\\' || i == value.len() { continue }
+        let next = value.byte(i)
+        if next == '\\' || next == '{' || next == '}' { i += 1; continue }
+        if next != 'H' { continue }
+        i += 1
+        let start = i
+        while i < value.len() {
+            let b = value.byte(i)
+            if !(b >= '0' && b <= '9' || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-') { break }
+            i += 1
+        }
+        let n = dx_num(value[start..i])
+        if i < value.len() && value.byte(i) == 'x' { n *= current; i += 1 }
+        if i < value.len() && value.byte(i) == ';' && n.is_finite() && n > 0.0 {
+            sizes.push(model_number(n))
+            current = n
+        }
+    }
+    if !sizes.is_empty() { o.array("inlineHeights", sizes) }
+}
+
+priv fn dx_columns(mut o: DxJson, after: DxRecord, width: f64) -> f64 {
+    let kind = after.n(71)
+    let gutter = after.n(45)
+    if (kind != 1.0 && kind != 2.0) || after.n(44) <= 0.0 || !after.has(41) || gutter < 0.0 { return width }
+    let columns = DxJson {}
+    columns.num("gutter",gutter)
+    if kind == 1.0 {
+        if after.n(72) < 1.0 { return width }
+        columns.num("count",after.n(72).floor())
+        columns.num("height",after.n(41))
+    } else if after.n(73,1.0) != 0.0 {
+        columns.num("height",after.n(41))
+    } else {
+        let heights: Vec<str> = []
+        for p in after.groups {
+            if p.code != 46 { continue }
+            let h = dx_num(p.value)
+            if h <= 0.0 { break }
+            heights.push(model_number(h))
+        }
+        if heights.is_empty() { return width }
+        columns.array("heights",heights)
+    }
+    o.put("columns",columns.json())
+    after.n(44)
+}
+
+priv fn dx_paragraph(mut o: DxJson, r: DxRecord, after: DxRecord) fails { DrawingError } {
+    let turn = if r.has(11) && r.has(21) && (r.n(11) != 0.0 || r.n(21) != 0.0) {
+        js_atan2(r.n(21), r.n(11))*180.0/std.f64.PI
+    } else { r.n(50) }
+    if after.has(10) && after.has(20) && (after.n(10) != 0.0 || after.n(20) != 0.0) {
+        turn = js_atan2(after.n(20),after.n(10))*180.0/std.f64.PI
+    }
+    o.put("at", r.xy(10))
+    o.num("height", r.n(40))
+    let width = dx_columns(mut o,after,r.n(41))
+    o.num("width",width)
+    o.num("attachment", r.n(71, 1.0))
+    o.num("rotation", lint_angle(turn))
+    o.text("style", r.name(7, "Standard")?)
+    o.num("lineSpacing", r.n(44, 1.0))
+    o.text("lineSpacingStyle", if r.n(73) == 2.0 { "exactly" } else { "at-least" })
+    let flags = r.bits(90)
+    if (flags & 1) != 0 {
+        let mask = DxJson {}
+        if (flags & 2) == 0 {
+            if r.has(421) { mask.num("trueColor", r.n(421)) }
+            else { mask.number("color", r, 63) }
+        }
+        mask.num("offsetFactor", r.n(45, 1.5))
+        o.put("mask", mask.json())
+    }
+}
+
+priv fn dx_start(r: DxRecord, value: str, face: [u8], align: i64, vertical: i64, sign: f64) -> Option<str> {
+    let rec = std.bytes.Bytes.new()
+    rec.push_u64_le(0)
+    rec.push_byte(if align == 4 { 3 } else { align.to_u8() })
+    rec.push_byte(if vertical == 0 { 0 } else { (4-vertical).to_u8() })
+    for _ in 0..6 { rec.push_byte(0) }
+    rec.push_u64_le(r.n(40).to_bits())
+    rec.push_u64_le(r.n(41, 1.0).to_bits())
+    for _ in 0..5 { rec.push_u64_le(0) }
+    for c in value.chars() {
+        if c > 65535 { return .None }
+        rec.push_u16_le(c.to_u16())
+    }
+    let result = [0u8; 144]
+    text_layout(rec, face, mut result)
+    if text_number(result, 56) != 0.0 { return .None }
+    let along = text_number(result, 136)
+    let up = text_number(result, 32)
+    let turn = r.n(50)*std.f64.PI/180.0
+    let x = r.n(10)+along*js_cos(turn)-up*js_sin(turn)
+    let y = r.n(20)+along*js_sin(turn)+up*js_cos(turn)
+    .Some(dx_xy(sign*x,y))
+}
+
+priv fn dx_placement(mut o: DxJson, r: DxRecord, value: str, s: DxSymbols, sign: f64, attribute: bool, embedded: bool) fails { DrawingError } {
+    let align = r.bits(72)
+    if align < 0 || align > 5 { align = 0 }
+    let vertical = r.bits(if attribute { 74 } else { 73 })
+    if vertical < 0 || vertical > 3 || align > 2 { vertical = 0 }
+    let flags = r.bits(71)
+    let style = r.name(7, "Standard")?
+    let stored = r.xy(10, sign)
+    let at = stored.clone()
+    let source = "file"
+    if align != 0 || vertical != 0 {
+        // When group 11 is missing the two points can be the same object.
+        // That alias is indistinguishable from two equal points in a snapshot.
+        let explicit = r.has(11)
+        if !explicit && sign > 0.0 { fail drawing_error("DXF justified text without alignment point") }
+        let anchor = if explicit { r.xy(11, sign) } else { stored.clone() }
+        o.put("alignAt", anchor)
+        if !explicit || (r.n(10) == r.n(11) && r.n(20) == r.n(21)) {
+            at = anchor.clone()
+            source = "alignment"
+            if !embedded && align != 3 && align != 5 && (flags & 6) == 0 {
+                if s.fonts.get_cloned(author_key(style)) is .Some(i) {
+                    if dx_start(r, value, s.faces[i], align, vertical, sign) is .Some(start) {
+                        at = start.clone()
+                        source = "widths"
+                    }
+                }
+            }
+        }
+    }
+    o.put("at", at)
+    o.text("startFrom", source)
+    o.put("stored", stored)
+    o.num("height", r.n(40))
+    o.num("rotation", if sign < 0.0 { lint_angle(-r.n(50)) } else { r.n(50) })
+    o.text("style", style)
+    if align != 0 { o.text("align", ["left","center","right","aligned","middle","fit"][align.to_u64()]) }
+    if vertical != 0 { o.text("valign", ["baseline","bottom","middle","top"][vertical.to_u64()]) }
+    if r.n(41, 1.0) != 1.0 { o.num("widthFactor", r.n(41)) }
+    if r.n(51) != 0.0 { o.num("oblique", r.n(51)) }
+    if ((flags & 2) != 0) != (sign < 0.0) { o.flag("backward", true) }
+    if (flags & 4) != 0 { o.flag("upsideDown", true) }
+}
+
+priv fn dx_attribute(mut o: DxJson, r: DxRecord, s: DxSymbols, sign: f64) -> bool fails { DrawingError } {
+    let definition = r.kind == "ATTDEF"
+    let embedded = r.find(101)
+    let text = DxRecord {}
+    let subclass = false
+    for i in 0..embedded {
+        let code = r.groups[i].code
+        if code == 100 && (r.groups[i].value == "AcDbAttribute" || r.groups[i].value == "AcDbAttributeDefinition") { subclass = true }
+        if embedded < r.groups.len() && subclass && (code == 71 || code == 72) { continue }
+        text.groups.push(DxPair { code, value: r.groups[i].value.clone() })
+    }
+    let value = dx_text(text.raw(1), true)?
+    if embedded < r.groups.len() {
+        let para = r.part(embedded+1, r.groups.len())
+        value = dx_mtext(para)?
+        let p = DxJson {}
+        dx_paragraph(mut p, para, DxRecord {})?
+        if para.n(230, 1.0) < 0.0 { p.flag("mirrored", true) }
+        o.put("paragraph", p.json())
+    }
+    dx_placement(mut o, text, value, s, sign, true, embedded < r.groups.len())?
+    o.text("tag", dx_text(text.raw(2), true)?)
+    let hidden = (text.bits() & 1) != 0 || text.n(60) == 1.0
+    if definition {
+        if text.has(3) { o.text("prompt", dx_text(text.raw(3), true)?) }
+        o.text("default", value)
+        o.flag("constant", (text.bits() & 2) != 0)
+    } else { o.text("value", value) }
+    if definition || hidden { o.flag("invisible", hidden) }
+    !value.is_empty()
+}

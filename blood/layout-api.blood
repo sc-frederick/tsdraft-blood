@@ -1,0 +1,151 @@
+// Compact requests for the public block and layout functions. Drawing
+// objects stay on the host. Positions in the reply refer to its lists.
+namespace tsdraft
+
+priv fn lya_number(x: f64) -> str fails { DrawingError } {
+    if !x.is_finite() { fail drawing_error("Nonfinite layout result") }
+    let out = ""
+    def_push(mut out,x)
+    out
+}
+
+priv fn lya_point(p: GeoPoint) -> str fails { DrawingError } {
+    "[${lya_number(p.x)?},${lya_number(p.y)?}]"
+}
+
+priv fn lya_string(n: std.json.DocNode,key: str) -> str fails { DrawingError } {
+    let v = n.get(key) ?? fail drawing_error("Missing string")
+    v.as_str() ?? fail drawing_error("Expected a string")
+}
+
+priv fn lya_key(name: str,layout: bool) -> str {
+    if layout { author_fold(name,AUTHOR_LAYOUT_FOLDS) } else { author_key(name) }
+}
+
+priv fn lya_handle(op: u8,name: str,tag: str) -> str fails { DrawingError } {
+    if name.len() > 65536 { fail drawing_error("") }
+    if op == 3 || op == 6 {
+        let issue = rule_id(name)
+        if !issue.is_empty() { fail drawing_error(issue) }
+    } else {
+        let log = LintLog { diagnostics: [] }
+        let k = rule_name(name,mut log)
+        if !log.complete { fail drawing_error("") }
+        if op == 4 {
+            let issue = rule_layout_problem(name,k)
+            if !issue.is_empty() { fail drawing_error(issue) }
+            let fields: Vec<str> = []
+            for (key,prefix) in [("layout","layout:"),("record","layout-block:"),("begin","layout-begin:"),("end","layout-end:"),("sheet","layout-sheet:")] {
+                fields.push("\"$key\":\"${cad_hash(prefix,name)}\"")
+            }
+            return "{${std.text.join(fields,",")}}"
+        }
+        let issue = rule_name_problem(name,k,RULE_BLOCK_NAME,false)
+        if !issue.is_empty() { fail drawing_error(issue) }
+        if lint_has(RULE_RESERVED,k.key) { fail drawing_error(RULE_ARROW_BLOCK) }
+    }
+    if op == 2 { return std.json.encode(cad_hash("block:",name)) }
+    if op == 3 { return std.json.encode(cad_hash("attrib-end:",name)) }
+    if tag.is_empty() { fail drawing_error(RULE_TAG_EMPTY) }
+    for i in 0..tag.len() {
+        if std.text.is_ascii_lower(tag.byte(i)) { fail drawing_error(RULE_TAG_LOWER) }
+    }
+    let problem = rule_text(tag)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    std.json.encode(cad_attribute_handle(if op == 5 { "attdef:" } else { "attrib:" },name,tag))
+}
+
+priv fn lya_find(n: std.json.DocNode,layout: bool) -> str fails { DrawingError } {
+    let key = lya_key(lya_string(n,"name")?,layout)
+    let list = cad_field(n,"names")
+    if !list.is_array() { fail drawing_error("") }
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(item) {
+        let name = item.as_str() ?? fail drawing_error("")
+        if key == lya_key(name,layout) { return "$i" }
+        i += 1
+    }
+    "null"
+}
+
+priv fn lya_layers(n: std.json.DocNode) -> str fails { DrawingError } {
+    let layers = cad_field(n,"layers")
+    let refs = cad_field(n,"xrefs")
+    let frozen = cad_field(n,"frozen")
+    if !layers.is_array() || !refs.is_array() || !frozen.is_array() { fail drawing_error("") }
+    let order: Vec<str> = []
+    for zero in [true,false] {
+        let it = layers.elems()
+        let i: u64 = 0
+        while it.next(layers) is .Some(v) {
+            let name = v.as_str() ?? fail drawing_error("")
+            if (name == "0") == zero { order.push("$i") }
+            i += 1
+        }
+    }
+    let names: std.BTreeMap<str,str> = std.BTreeMap.new()
+    let files = refs.elems()
+    while files.next(refs) is .Some(v) {
+        let name = v.as_str() ?? fail drawing_error("")
+        names.insert(author_key(name),name)
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let extra: Vec<str> = []
+    let it = frozen.elems()
+    let log = LintLog { diagnostics: [] }
+    let bytes: u64 = 0
+    while it.next(frozen) is .Some(v) {
+        let given = v.as_str() ?? fail drawing_error("")
+        if lint_units16(given) > 255 { continue }
+        let bar = given.find("|") ?? continue
+        if bar == 0 { continue }
+        let .Some(xref) = names.get_view(author_key(given[0..bar].clone())) else { continue }
+        let layer = given[bar+1..given.len()]
+        if !rule_name_problem(layer,rule_name(layer,mut log),RULE_LAYER_NAME,false).is_empty() { continue }
+        if !log.complete { fail drawing_error("") }
+        let name = "$xref|$layer"
+        let key = author_key(name)
+        if seen.contains(key) { continue }
+        seen.insert(move key)
+        let entry = "{\"name\":${std.json.encode(name)},\"xref\":${std.json.encode(xref)},\"color\":7}"
+        bytes += entry.len()
+        if bytes > 33554432 { fail drawing_error("") }
+        extra.push(move entry)
+    }
+    "[${rp_array(order)},${rp_array(extra)}]"
+}
+
+priv fn lya_operation(op: u8,text: str) -> str fails { DrawingError } {
+    if op == 1 { return std.json.encode(author_key(text)) }
+    if op >= 2 && op <= 4 { return lya_handle(op,text,"")? }
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates: .Reject }) ?? fail drawing_error("")
+    let n = doc.root()
+    if !n.is_object() { fail drawing_error("") }
+    match op {
+        5 | 6 => lya_handle(op,lya_string(n,"name")?,lya_string(n,"tag")?)?,
+        7 | 8 | 9 => lya_find(n,op == 9)?,
+        10 => lya_layers(n)?,
+        11 => lya_references(n)?,
+        12 | 13 => lya_view(n,op == 12)?,
+        14 => lya_place(n)?,
+        15 => lya_start(n)?,
+        16 => lya_paragraph(n)?,
+        _ => fail drawing_error(""),
+    }
+}
+
+@export("tsdraft_layout")
+pub fn layout_into(input: [u8],mut out: [u8]) -> u32 {
+    if input.len < 1 || input.len > 33554433 || out.len < 4 { return 0 }
+    let op = input[0]
+    if op == 17 || op == 18 { return mtext_into(input,mut out) }
+    let text = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+    let value = lya_operation(op,text) catch {
+        DrawingError { message } => {
+            if message.is_empty() || op > 6 { return 0 }
+            return export_bytes("{\"error\":${std.json.encode(message)}}",mut out)
+        },
+    }
+    export_bytes("{\"value\":$value}",mut out)
+}

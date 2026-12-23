@@ -1,0 +1,276 @@
+// An owned source and its one parsed DrawingRead stay together. No path
+// found in an input or reference is ever opened by the SDK.
+namespace tsdraft
+
+@derive(Copy)
+pub enum ReadFormat { Auto, Dxf, Dwg }
+
+pub struct ReadOptions {
+    pub format: ReadFormat = .Auto
+    pub geometry: bool = true
+    pub layouts: Vec<str> = []
+    pub areas: Vec<(Point,Point)> = []
+    /// Extra retention budgets for these block record handles.
+    pub blocks: Vec<str> = []
+    pub field_text: Option<bool> = .None
+    pub ole_objects: bool = false
+    pub ole_pictures: bool = false
+}
+
+pub struct ReadDrawing {
+    priv file: str
+    priv source: Vec<u8>
+    priv data: std.json.Doc
+    priv dwg: bool
+}
+
+priv fn sdk_pair(a: Point, b: Point) -> str fails { DrawingError } {
+    let first = author_point(a)?
+    let last = author_point(b)?
+    "[$first,$last]"
+}
+
+priv fn sdk_strings(items: [str], count: u64, limit: u64) -> str fails { DrawingError } {
+    if items.len() > count { fail drawing_error("Too many names. The limit is $count") }
+    let out = "["
+    for item in items {
+        if item.len() > limit { fail drawing_error("Name exceeds the size limit") }
+        let value = std.json.encode(item)
+        if out.len() > 1 { out.push(",") }
+        if out.len()+value.len()+1 > 4194304 { fail drawing_error("Name list exceeds the size limit") }
+        out.push(value)
+    }
+    out.push("]")
+    move out
+}
+
+priv fn sdk_read_options(o: ReadOptions) -> str fails { DrawingError } {
+    let fields = DxJson {}
+    fields.flag("geometry",o.geometry)
+    fields.flag("oleObjects",o.ole_objects)
+    fields.flag("olePictures",o.ole_pictures)
+    if o.field_text is .Some(flag) { fields.flag("fieldText",flag) }
+    if !o.blocks.is_empty() { fields.put("blocks",sdk_strings(o.blocks,6000,16)?) }
+    if !o.layouts.is_empty() || !o.areas.is_empty() {
+        if !o.geometry { fail drawing_error("Layout and area selection requires geometry") }
+        if o.layouts.len()+o.areas.len() > 1024 { fail drawing_error("Expected at most 1024 layouts and areas") }
+        let only = DxJson {}
+        if !o.layouts.is_empty() { only.put("layouts",sdk_strings(o.layouts,1024,16384)?) }
+        if !o.areas.is_empty() {
+            let boxes: Vec<str> = []
+            for (a,b) in o.areas { boxes.push(sdk_pair(a,b)?) }
+            only.array("areas",boxes)
+        }
+        fields.put("only",only.json())
+    }
+    let json = fields.json()
+    if json.len() > 4194304 { fail drawing_error("Read options exceed 4 MiB") }
+    move json
+}
+
+/// The file label supplies the path recorded in edits. Detection uses
+/// source bytes. A full geometry read is the default for native callers.
+pub fn ReadDrawing.open(file: str, move bytes: Vec<u8>, options: ReadOptions = ReadOptions {}) -> ReadDrawing from {} fails { DrawingError } {
+    if bytes.is_empty() || bytes.len() > DRAWING_JSON_LIMIT { fail drawing_error("Expected drawing bytes up to 64 MiB") }
+    if file.is_empty() || file.len() > 16384 || file.contains("\x00") || lint_units16(file) > 4096 {
+        fail drawing_error("Expected a file name of 1 to 4096 characters")
+    }
+    let signature = bytes.len() >= 6 && bytes[0] == 'A' && bytes[1] == 'C' &&
+        std.text.is_ascii_digit(bytes[2]) && std.text.is_ascii_digit(bytes[3]) &&
+        std.text.is_ascii_digit(bytes[4]) && std.text.is_ascii_digit(bytes[5])
+    let dwg = match options.format {
+        .Auto => signature,
+        .Dxf => false,
+        .Dwg => true
+    }
+    if dwg != signature { fail drawing_error("The source does not match the requested drawing format") }
+    let settings = read_json(sdk_read_options(options)?)?
+    let json = read_file_with(bytes,settings,dwg)?
+    if json.len() > DRAWING_JSON_LIMIT { fail drawing_error("The read exceeds 64 MiB") }
+    let data = std.json.Doc.new()
+    data.parse_into_with(json,std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { .. } => fail drawing_error("Malformed read")
+    }
+    inspect_checked_read(data)?
+    ReadDrawing { file:file.clone(), source:move bytes, data:move data, dwg }
+}
+
+pub fn ReadDrawing.bytes(r: ReadDrawing) -> [u8] from { r } { r.source[0..r.source.len()] }
+pub fn ReadDrawing.json(r: ReadDrawing) -> [u8] from { r } { r.data.raw() }
+pub fn ReadDrawing.sha256(r: ReadDrawing) -> str { cad_str(r.data.root(),"sha256") }
+
+priv fn sdk_require_geometry(r: ReadDrawing) fails { DrawingError } {
+    if cad_field(r.data.root(),"model").get("entities").is_none() { fail drawing_error("Read with geometry first") }
+}
+
+pub struct ReadSummary {
+    pub file: str
+    pub format: ReadFormat
+    pub version: str
+    pub encoding: str
+    pub bytes: u64
+    pub units_code: u64
+    pub geometry: bool
+    pub selective: bool
+    pub layers: u64
+    pub blocks: u64
+    pub layouts: u64
+    pub xrefs: u64
+    /// Retained geometry counts are zero for a census-only read.
+    pub model_entities: u64
+    pub paper_entities: u64
+    pub model_census_capped: bool
+    pub model_texts: u64
+    pub model_inserts: u64
+    pub model_dimensions: u64
+}
+
+priv fn sdk_count(n: std.json.DocNode, key: str) -> u64 { cad_field(n,key).as_u64() ?? 0 }
+
+pub fn ReadDrawing.summary(r: ReadDrawing) -> ReadSummary {
+    let n = r.data.root()
+    let model = cad_field(n,"model")
+    let census = cad_field(model,"census")
+    let counts = cad_field(census,"counts")
+    let paper = 0u64
+    let list = cad_field(n,"layouts")
+    let it = list.elems()
+    while it.next(list) is .Some(sheet) { paper += cad_count(sheet,"entities") }
+    ReadSummary { file:r.file.clone(), format:if r.dwg { .Dwg } else { .Dxf },
+        version:cad_str(n,"version"), encoding:cad_str(n,"encoding"), bytes:r.source.len(),
+        units_code:sdk_count(cad_field(n,"header"),"insunits"), geometry:model.get("entities").is_some(),
+        selective:n.get("only").is_some(), layers:cad_count(n,"layers"), blocks:cad_count(n,"blocks"),
+        layouts:list.len(), xrefs:cad_count(n,"xrefs"), model_entities:cad_count(model,"entities"),
+        paper_entities:paper, model_census_capped:cad_bool(census,"capped"),
+        model_texts:sdk_count(counts,"texts"), model_inserts:sdk_count(counts,"inserts"),
+        model_dimensions:sdk_count(counts,"dimensions") }
+}
+
+pub struct ReadLayer {
+    pub name: str
+    pub handle: str
+    pub on: bool
+    pub frozen: bool
+    pub locked: bool
+    pub plot: bool
+    pub xref: bool
+    pub color: Option<u64>
+    pub true_color: Option<u64>
+    pub linetype: str
+    /// Hundredths of a millimeter, or -3 for the default.
+    pub lineweight: Option<f64>
+}
+
+pub fn ReadDrawing.layers(r: ReadDrawing) -> Vec<ReadLayer> {
+    let result: Vec<ReadLayer> = []
+    let list = cad_field(r.data.root(),"layers")
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        result.push(ReadLayer { name:cad_str(n,"name"), handle:cad_str(n,"handle"),
+            on:cad_bool(n,"on"), frozen:cad_bool(n,"frozen"), locked:cad_bool(n,"locked"),
+            plot:cad_bool(n,"plot"), xref:cad_bool(n,"xref"), color:cad_field(n,"color").as_u64(),
+            true_color:cad_field(n,"trueColor").as_u64(), linetype:cad_str(n,"linetype"),
+            lineweight:cad_field(n,"lineweight").as_f64() })
+    }
+    move result
+}
+
+pub struct ReadXref {
+    pub handle: str
+    pub name: str
+    pub path: str
+    pub overlay: bool
+    pub paths: u64
+}
+
+pub fn ReadDrawing.xrefs(r: ReadDrawing) -> Vec<ReadXref> {
+    let result: Vec<ReadXref> = []
+    let list = cad_field(r.data.root(),"xrefs")
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        result.push(ReadXref { name:cad_str(n,"name"), handle:cad_str(n,"handle"),
+            path:cad_str(n,"path"), overlay:cad_bool(n,"overlay"), paths:cad_field(n,"paths").as_u64() ?? 1 })
+    }
+    move result
+}
+
+priv fn sdk_xy(n: std.json.DocNode) -> Point { xy(cad_at(n,0),cad_at(n,1)) }
+
+pub struct ReadBlock {
+    pub handle: str
+    pub name: str
+    pub base: Point
+    pub anonymous: bool
+    pub entities: u64
+}
+
+pub fn ReadDrawing.blocks(r: ReadDrawing) -> Vec<ReadBlock> {
+    let result: Vec<ReadBlock> = []
+    let list = cad_field(r.data.root(),"blocks")
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        result.push(ReadBlock { name:cad_str(n,"name"), handle:cad_str(n,"handle"),
+            base:sdk_xy(cad_field(n,"base")), anonymous:cad_bool(n,"anonymous"), entities:cad_count(n,"entities") })
+    }
+    move result
+}
+
+pub struct ReadViewport {
+    pub handle: str
+    pub layer: str
+    pub center: Point
+    pub view_center: Point
+    pub view_height: f64
+    pub turned_view: bool
+    pub clip_by: Option<str>
+    pub width: f64
+    pub height: f64
+    pub ratio: f64
+    pub twist: f64
+    pub on: bool
+    pub frozen_layers: Vec<str>
+}
+
+pub struct ReadLayout {
+    pub handle: str
+    pub name: str
+    pub tab: u64
+    pub media: str
+    pub plot_style: str
+    pub paper_size: Option<Point>
+    pub paper_units: Option<u64>
+    pub plot_scale: Option<f64>
+    pub plot_rotation: u64
+    pub census_capped: bool
+    pub entities: u64
+    pub viewports: Vec<ReadViewport>
+}
+
+pub fn ReadDrawing.layouts(r: ReadDrawing) -> Vec<ReadLayout> {
+    let result: Vec<ReadLayout> = []
+    let list = cad_field(r.data.root(),"layouts")
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let sheet = ReadLayout { handle:cad_str(n,"handle"), name:cad_str(n,"name"), tab:sdk_count(n,"tab"),
+            media:cad_str(n,"media"), plot_style:cad_str(n,"plotStyleTable"), paper_size:.None,
+            paper_units:cad_field(n,"paperUnits").as_u64(), plot_scale:cad_field(n,"plotScale").as_f64(),
+            plot_rotation:sdk_count(n,"plotRotation"), census_capped:cad_bool(cad_field(n,"census"),"capped"),
+            entities:cad_count(n,"entities"), viewports:[] }
+        if n.get("paperSize") is .Some(size) { sheet.paper_size = .Some(sdk_xy(size)) }
+        let views = cad_field(n,"viewports")
+        let scan = views.elems()
+        while scan.next(views) is .Some(v) {
+            let names = cad_field(v,"frozenLayers")
+            let frozen: Vec<str> = []
+            let each = names.elems()
+            while each.next(names) is .Some(s) { frozen.push(s.as_str() ?? "") }
+            sheet.viewports.push(ReadViewport { handle:cad_str(v,"handle"), layer:cad_str(v,"layer"),
+                center:sdk_xy(cad_field(v,"center")), view_center:sdk_xy(cad_field(v,"viewCenter")),
+                view_height:cad_num(v,"viewHeight"), turned_view:cad_bool(v,"turnedView"), clip_by:cad_field(v,"clipBy").as_str(),
+                width:cad_num(v,"width"), height:cad_num(v,"height"), ratio:cad_num(v,"ratio"),
+                twist:cad_num(v,"twist"), on:cad_bool(v,"on"), frozen_layers:move frozen })
+        }
+        result.push(move sheet)
+    }
+    move result
+}

@@ -1,0 +1,189 @@
+// A record identifies outputs by both path and contents. Treat names from
+// disk only as hints. Never follow a link to recover a missing observation.
+namespace tsdraft
+
+priv struct JobUpdate {
+    id: std.sys.FileId
+    old: Option<str> = .None
+    record: Option<std.sys.Stat> = .None
+    sheets: Vec<str> = []
+    drawn: Set<str> = Set.new()
+    paths: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    files: Vec<CliRecordFile> = []
+    versions: Vec<Option<std.sys.Stat>> = []
+    protected: Set<str> = Set.new()
+    legacy: Vec<JobFolder> = []
+    present: std.BTreeSet<str> = std.BTreeSet.new()
+    absent: Vec<str> = []
+    remaining: u64 = 536870912
+}
+
+priv fn ju_folder(path: str) -> str {
+    let parent = std.path.parent(path) ?? return ""
+    if parent=="." { "" } else { move parent }
+}
+
+priv fn ju_leaf(path: str) -> str fails { DrawingError } {
+    std.path.file_name(path) ?? fail drawing_error("Missing job filename")
+}
+
+priv fn ju_stat(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno,DrawingError } {
+    let raw = dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => {
+            if e.code==std.os.ENOENT { return .None }
+            fail e
+        }
+    }
+    let stat = std.sys.stat_meta(raw)
+    if stat.kind!=.File || stat.file_id().is_none() || std.sys.stat_nlink(raw)!=1 {
+        fail drawing_error("A write never replaces a link or non-regular file: $name")
+    }
+    .Some(stat)
+}
+
+priv fn ju_lookup(dir: std.os.DirFd, path: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno,DrawingError } {
+    let _ = job_parts(path)?
+    let parent = pm_directory(dir,ju_folder(path)) catch {
+        e => {
+            if e.code==std.os.ENOENT { return .None }
+            fail e
+        }
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    ju_stat(parent,ju_leaf(path)?)?
+}
+
+priv fn ju_digest(dir: std.os.DirFd, name: str, stat: std.sys.Stat) -> str
+    needs { std.sys.Fs,std.os.Libc } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    let fd = dir.open_at_bytes(name,std.sys.open_flags(.ReadNonBlockNoFollow),0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != stat { fail drawing_error("File changed before reading: $name") }
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < stat.len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd,at,std.num.min(65536u64,stat.len-at),mut buf)?
+        if n==0 { fail drawing_error("File shortened while reading: $name") }
+        hash.update(buf.view_of())
+        at+=n
+    }
+    if std.sys.Fs.stat_fd(fd)?!=stat || ju_stat(dir,name)?!=.Some(stat) { fail drawing_error("File changed while reading: $name") }
+    std.enc.hex_str_in(hash.finish(),.Lower)
+}
+
+priv fn ju_start(dir: std.os.DirFd) -> JobUpdate
+    needs { std.sys.Fs,std.os.Libc } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    let state = JobUpdate { id:job_id(dir)?, record:ju_stat(dir,RECORD_NAME)? }
+    if state.record is .Some(stat) {
+        if stat.len > RECORD_BYTES { fail rec_limit() }
+        let fd = dir.open_at_bytes(RECORD_NAME,std.sys.open_flags(.ReadNonBlockNoFollow),0u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != stat { fail drawing_error("Write record changed before reading") }
+        let bytes = std.sys.Fs.read_exact_at(fd,0,stat.len)?
+        state.old = .Some(std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected a UTF-8 write record"))
+        if std.sys.Fs.stat_fd(fd)?!=stat || ju_stat(dir,RECORD_NAME)?!=state.record { fail drawing_error("Write record changed while reading") }
+    }
+    move state
+}
+
+priv fn ju_observation(mut state: JobUpdate, path: str, stat: Option<std.sys.Stat>, move digest: Option<str>) fails { DrawingError } {
+    let key = author_key(path)
+    if state.paths.contains(key) { return }
+    if state.files.len()>=65536 { fail drawing_error("Too many file observations for a write job") }
+    state.paths.insert(move key,state.files.len())
+    state.versions.push(stat)
+    state.files.push(CliRecordFile { path:path.clone(),sha256:move digest })
+}
+
+priv fn ju_owner(root: std.os.DirFd, sheet: str, mut state: JobUpdate, mut absent: std.BTreeSet<str>)
+    needs { std.os.Libc } fails { DrawingError } {
+    let source = sheet[1..sheet.len()].clone()
+    let stat = ju_lookup(root,source) ?? return
+    if stat is .Some(v) {
+        let _ = state.present.insert(sheet.clone())
+        state.legacy.push(JobFolder { path:move source,stat:v })
+    } else {
+        let _ = absent.insert(sheet.clone())
+        state.absent.push(move source)
+        ju_observation(mut state,sheet,.None,.None)?
+    }
+}
+
+priv fn ju_sheets(job: JobBundle, mut state: JobUpdate) {
+    for item in job.edits {
+        if state.drawn.insert(item.source.clone()) { state.sheets.push(item.source.clone()) }
+    }
+    for host in job.hosts {
+        if state.drawn.insert(host.path.clone()) { state.sheets.push(host.path.clone()) }
+    }
+}
+
+// Reserve stems of other sheets even if the picture cannot be inspected.
+// Only confirmed absence frees a stem. Never read the contents of a sheet
+// merely because its absolute name occurs in a legacy record.
+priv fn ju_reserve(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, mut state: JobUpdate, mut taken: std.BTreeSet<str>)
+    needs { std.os.Libc } fails { DrawingError } {
+    let old = cli_record_read(req.out,state.old)?
+    if old.pictures.len()>32768 { fail drawing_error("Too many previously recorded pictures for a write job") }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let absent: std.BTreeSet<str> = std.BTreeSet.new()
+    for pic in old.pictures {
+        if state.drawn.contains(pic.sheet) { continue }
+        if pic.legacy && pm_inside(req.root,pic.sheet) {
+            // Legacy records can name a drawing at its old, absolute
+            // location. Check existence under the project only, without
+            // following links or loading anything named by the record.
+            if seen.insert(pic.sheet.clone()) {
+                ju_owner(root,pic.sheet,mut state,mut absent)?
+            }
+            if absent.contains(pic.sheet) { continue }
+        }
+        let path = std.path.relative(req.out,pic.path)
+        let missing = try { ju_lookup(dir,path)?.is_none() } catch { DrawingError { .. } => false
+            std.os.Errno { .. } => false }
+        if missing {
+            ju_observation(mut state,pic.path,.None,.None)?
+            continue
+        }
+        let _ = taken.insert(rec_stem(path))
+    }
+}
+
+priv fn ju_probe(dir: std.os.DirFd, out: str, mut state: JobUpdate, path: str)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.os.Errno,std.sys.IoError } {
+    let key = author_key(path)
+    if state.protected.contains(key) { fail drawing_error("$path is an input, which a write never replaces") }
+    if state.paths.contains(key) { return }
+    let relative = std.path.relative(out,path)
+    let stat = ju_lookup(dir,relative)?
+    let sha: Option<str> = if stat is .Some(v) {
+        if v.len>state.remaining { fail drawing_error("Previously written files exceed 512 MiB") }
+        state.remaining-=v.len
+        let parent = pm_directory(dir,ju_folder(relative))?
+        defer std.os.DirFd.close_quiet(move parent)
+        .Some(ju_digest(parent,ju_leaf(relative)?,v)?)
+    } else { .None }
+    ju_observation(mut state,path,stat,move sha)?
+}
+
+priv fn ju_plan(req: JobRequest, dir: std.os.DirFd, mut state: JobUpdate, sources: DevFiles, files: [JobArtifact], fresh: str) -> CliRecordPlan
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.os.Errno,std.sys.IoError } {
+    let record = std.path.join(req.out,RECORD_NAME)
+    for item in sources.entries {
+        let _ = state.protected.insert(author_key(item.path))
+        if item.version is .Some(v) { let _ = state.protected.insert(author_key(v.target)) }
+    }
+    if state.protected.contains(author_key(record)) { fail drawing_error("The write record cannot be an input") }
+    for file in files { ju_probe(dir,req.out,mut state,std.path.join(req.out,file.path))? }
+    let old = cli_record_read(req.out,state.old)?
+    for pic in old.pictures {
+        if state.drawn.contains(pic.sheet) {
+            // A stale picture with uncertain ownership stays on disk.
+            ju_probe(dir,req.out,mut state,pic.path) ?? continue
+        }
+    }
+    rec_plan_seen(req.out,state.old,fresh,state.sheets,state.files,state.present)?
+}

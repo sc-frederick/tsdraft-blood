@@ -1,0 +1,96 @@
+// Shape checks see the object JSON.parse would leave. DocNode.get already
+// resolves duplicate fields. For-in also sorts array indices ahead of names.
+namespace tsdraft
+
+priv const EDIT_KEYS: u64 = 10000
+priv const EDIT_ADDITIONS: u64 = 100000
+priv const EDIT_HANDLES: u64 = 1000000
+priv const EDIT_TEXT: u64 = 1048576
+priv const EDIT_LIMIT: f64 = 1e15
+
+priv fn edit_string(n: std.json.DocNode, most: u64, empty: bool = false) -> bool {
+    if !n.is_str() || (!empty && n.len() == 0) { return false }
+    // UTF-8 takes at most three bytes per UTF-16 code unit.
+    if n.len() <= most { return true }
+    if n.len() > 3 * most { return false }
+    lint_units16(n.as_str() ?? "") <= most
+}
+
+priv fn edit_handle(n: std.json.DocNode) -> bool {
+    n.len() <= 16 && !dx_handle(n.as_str() ?? "").is_empty()
+}
+
+// JSON.stringify(key.slice(0, limit)), including a split surrogate pair.
+priv fn edit_quoted(key: str, limit: u64 = 40) -> str {
+    if key.len() <= limit { return std.json.encode(key) }
+    let prefix: str = ""
+    let used: u64 = 0
+    for c in key.chars() {
+        if used == limit { break }
+        used += if c > 65535 { 2 } else { 1 }
+        if used > limit {
+            let shown = std.json.encode(prefix)
+            let high = std.text.fmt_hex_u64(0xd800 + ((c.to_u64() - 65536) >> 10), 4)
+            return "${shown[0..shown.len()-1]}\\u$high\""
+        }
+        prefix.push_scalar(c)
+    }
+    std.json.encode(prefix)
+}
+
+// A fixed set of allowed names never contains an array index. Only one
+// unexpected key can be reported, even for a record with millions of fields.
+priv fn edit_unknown(n: std.json.DocNode, allowed: [str]) -> str {
+    let it = n.fields()
+    let first: str = ""
+    let best: u64 = 4294967296
+    while it.next(n) is .Some(f) {
+        let known = for name in allowed { if f.key_eq(name) { break true } } else { false }
+        if known { continue }
+        let key = f.key_str()
+        let order = model_order(key, 0)
+        if order < best {
+            first = edit_quoted(key)
+            best = order
+            if order == 0 { break }
+        }
+    }
+    first
+}
+
+// Additions and attributes need at most 10,001 distinct keys (the last
+// signals overflow). On an oversized record, keep the first names and the
+// smallest indices separately. Later duplicates still replace earlier values.
+priv fn edit_members(n: std.json.DocNode) -> Vec<ModelMember> {
+    if n.len() <= EDIT_KEYS + 1 { return model_members(n) }
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let numbers: std.BTreeMap<u64, std.json.DocFields> = std.BTreeMap.new()
+    let plain: Vec<ModelMember> = []
+    let it = n.fields()
+    loop {
+        let before = it
+        let .Some(f) = it.next(n) else { break }
+        let key = f.key_str()
+        let order = model_order(key, 0)
+        if order < 4294967295 {
+            numbers.insert(order, before)
+            if numbers.len() > EDIT_KEYS + 1 { let _ = numbers.pop_last() }
+        } else if names.get_cloned(key) is .Some(i) {
+            plain[i].cursor = before
+        } else if plain.len() <= EDIT_KEYS {
+            let i = plain.len()
+            names.insert(key.clone(), i)
+            plain.push(ModelMember { key: move key, order: order, index: i, cursor: before })
+        }
+    }
+    let result: Vec<ModelMember> = []
+    while numbers.pop_first() is .Some(entry) {
+        let (number, cursor) = entry
+        result.push(ModelMember { key: "$number", order: number, index: result.len(), cursor: cursor })
+    }
+    for item in plain {
+        if result.len() > EDIT_KEYS { break }
+        result.push(ModelMember { key: item.key.clone(), order: item.order, index: item.index, cursor: item.cursor })
+    }
+    result
+}

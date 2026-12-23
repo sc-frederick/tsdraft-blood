@@ -1,0 +1,382 @@
+// As in edit/transform.ts, rotate after scaling about the pivot. Keeping
+// each operation separate preserves JS rounding and exact quarter turns.
+namespace tsdraft
+
+priv struct RwDwgTransform {
+    about:RwDwgPoint=RwDwgPoint {}
+    by:RwDwgPoint=RwDwgPoint {}
+    scale:f64=1.0
+    turn:f64=0.0
+    cosine:f64=1.0
+    sine:f64=0.0
+    mirror:bool=false
+    stretch:bool=false
+    a:RwDwgPoint=RwDwgPoint {}
+    b:RwDwgPoint=RwDwgPoint {}
+}
+
+priv fn rw_dwg_transform(s:std.json.DocNode,kind:str) -> RwDwgTransform fails { DrawingError } {
+    let t=RwDwgTransform {}
+    if kind=="stretch" {
+        let w=s.get("window") ?? fail drawing_error("Missing DWG stretch window")
+        t.stretch=true
+        t.by=rw_dwg_point(s,"by")?
+        t.a=rw_dwg_xy(w.at(0) ?? fail drawing_error("Missing stretch corner"))?
+        t.b=rw_dwg_xy(w.at(1) ?? fail drawing_error("Missing stretch corner"))?
+        return t
+    }
+    if kind!="move" && kind!="copy" { fail drawing_error("Unsupported DWG operation $kind") }
+    let tr=s.get("transform") ?? fail drawing_error("Missing DWG transform")
+    if tr.get("by").is_some() { t.by=rw_dwg_point(tr,"by")? }
+    if tr.get("about").is_some() { t.about=rw_dwg_point(tr,"about")? }
+    t.turn=rw_dwg_num(tr,"rotate")?%360.0
+    t.scale=rw_dwg_num(tr,"scale",1.0)?
+    if t.scale<=0.0 { fail drawing_error("Invalid DWG scale") }
+    if tr.get("mirror") is .Some(line) {
+        t.mirror=true
+        t.about=rw_dwg_xy(line.at(0) ?? fail drawing_error("Missing mirror axis"))?
+        let b=rw_dwg_xy(line.at(1) ?? fail drawing_error("Missing mirror axis"))?
+        let dx=b.x-t.about.x
+        let dy=b.y-t.about.y
+        let most=if dx.abs()>dy.abs() { dx.abs() } else { dy.abs() }
+        if most==0.0 || t.turn!=0.0 || t.scale!=1.0 { fail drawing_error("Invalid DWG mirror") }
+        dx/=most
+        dy/=most
+        let length=dx*dx+dy*dy
+        t.cosine=(dx*dx-dy*dy)/length
+        t.sine=if dx==0.0 || dy==0.0 { 0.0 } else { 2.0*dx*dy/length }
+        t.turn=dw_degrees(js_atan2(t.sine,t.cosine))
+        if t.turn<0.0 { t.turn+=360.0 }
+    } else if t.turn==90.0 || t.turn== -270.0 { t.cosine=0.0; t.sine=1.0 }
+    else if t.turn.abs()==180.0 { t.cosine= -1.0 }
+    else if t.turn==270.0 || t.turn== -90.0 { t.cosine=0.0; t.sine= -1.0 }
+    else if t.turn!=0.0 {
+        let a=t.turn*std.f64.PI/180.0
+        t.cosine=js_cos(a)
+        t.sine=js_sin(a)
+    }
+    t
+}
+
+priv fn rw_dwg_between(x:f64,a:f64,b:f64) -> bool { (a<=x && x<=b) || (b<=x && x<=a) }
+
+priv fn rw_dwg_apply(t:RwDwgTransform,x:f64,y:f64,vector:bool=false,unit:bool=false) -> RwDwgPoint fails { DrawingError } {
+    let p=RwDwgPoint { x,y }
+    if t.stretch && !(rw_dwg_between(x,t.a.x,t.b.x) && rw_dwg_between(y,t.a.y,t.b.y)) { return p }
+    let a=if vector { RwDwgPoint {} } else { t.about }
+    if !vector && t.scale!=1.0 {
+        p.x=a.x+(p.x-a.x)*t.scale
+        p.y=a.y+(p.y-a.y)*t.scale
+    }
+    if t.mirror || t.turn!=0.0 {
+        let dx=p.x-a.x
+        let dy=p.y-a.y
+        if t.mirror {
+            p.x=a.x+(dx*t.cosine+dy*t.sine)
+            p.y=a.y+(dx*t.sine-dy*t.cosine)
+        } else {
+            p.x=a.x+(dx*t.cosine-dy*t.sine)
+            p.y=a.y+(dx*t.sine+dy*t.cosine)
+        }
+    }
+    if vector && !unit { p.x*=t.scale; p.y*=t.scale }
+    if !vector && (t.by.x!=0.0 || t.by.y!=0.0) { p.x+=t.by.x; p.y+=t.by.y }
+    if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("DWG transform overflow") }
+    p
+}
+
+priv fn rw_dwg_pair(mut r:DwValue,t:RwDwgTransform,x:str,y:str) -> bool fails { DrawingError } {
+    let a=r.n(x)
+    let b=r.n(y)
+    let p=rw_dwg_apply(t,a,b)?
+    rw_dwg_set(mut r,x,p.x)
+    rw_dwg_set(mut r,y,p.y)
+    p.x!=a || p.y!=b
+}
+
+priv fn rw_dwg_place(mut r:DwValue,t:RwDwgTransform,key:str,vector:bool=false,unit:bool=false) fails { DrawingError } {
+    let i=r.find(key)
+    if i>=r.children.len() { return }
+    let p=rw_dwg_apply(t,r.children[i].x,r.children[i].y,vector,unit)?
+    r.children[i].x=p.x
+    r.children[i].y=p.y
+    if !vector { r.children[i].z*=t.scale }
+}
+
+priv fn rw_dwg_turn(t:RwDwgTransform,angle:f64) -> f64 {
+    if t.mirror {
+        let turn=2.0*std.f64.PI
+        let a=(t.turn*std.f64.PI/180.0-angle)%turn
+        return if a<0.0 { a+turn } else { a }
+    }
+    let d=dw_degrees(angle)
+    if t.turn==0.0 && d>=0.0 && d<360.0 { return angle }
+    let a=(d+t.turn)%360.0
+    if a<0.0 { a+=360.0 }
+    a*std.f64.PI/180.0
+}
+
+priv fn rw_dwg_poly_transform(mut r:DwValue,t:RwDwgTransform) fails { DrawingError } {
+    let moved=false
+    if t.stretch {
+        let old:Vec<RwDwgPoint> = []
+        let next:Vec<RwDwgPoint> = []
+        for v in r.list("points") {
+            let x=v.n("x",v.n("dx"))
+            let y=v.n("y",v.n("dy"))
+            old.push(RwDwgPoint { x,y })
+            next.push(rw_dwg_apply(t,x,y)?)
+        }
+        if old.len()<2 { fail drawing_error("Invalid DWG polyline") }
+        let arcs=r.find("bulges")
+        let n=r.list("bulges").len()
+        let sides=if (r.bits("flag")&512)!=0 { old.len() } else { old.len()-1 }
+        for i in 0..sides {
+            let j=(i+1)%old.len()
+            let before=js_hypot(old[j].x-old[i].x,old[j].y-old[i].y)
+            let after=js_hypot(next[j].x-next[i].x,next[j].y-next[i].y)
+            if after==0.0 { fail drawing_error("Stretch collapses a DWG polyline side") }
+            if i<n && before!=after {
+                let b=r.children[arcs].children[i].x*before/after
+                if !b.is_finite() || b.abs()>1e6 { fail drawing_error("DWG stretch bulge exceeds limit") }
+                r.children[arcs].children[i].x=b
+            }
+        }
+    }
+    for child in mut r.children {
+        if child.key=="points" {
+            for j in 0..child.children.len() {
+                let x=if j==0 { "x" } else { "dx" }
+                let y=if j==0 { "y" } else { "dy" }
+                if rw_dwg_pair(mut child.children[j],t,x,y)? { moved=true }
+            }
+        } else if child.key=="widths" {
+            for p in mut child.children { p.x*=t.scale; p.y*=t.scale }
+        } else if child.key=="bulges" && t.mirror {
+            for p in mut child.children { if p.x!=0.0 { p.x= -p.x } }
+        }
+    }
+    if t.stretch && !moved { fail drawing_error("Stretch window misses polyline") }
+}
+
+priv fn rw_dwg_apply_record(mut r:DwValue,t:RwDwgTransform,db:DwDb) fails { DrawingError } {
+    if t.stretch && r.key!="LINE" && r.key!="LWPOLYLINE" && r.key!="SOLID" {
+        let point=match r.key {
+            "POINT" => "at"
+            "CIRCLE" => "center"
+            "TEXT" | "INSERT" | "MTEXT" => "insertion"
+            _ => fail drawing_error("Unsupported DWG stretch target")
+        }
+        let p=r.field(point)?
+        let x=p.x
+        let y=p.y
+        if r.key=="TEXT" && (r.n("horizontalAlignment")!=0.0 || r.n("verticalAlignment")!=0.0) {
+            if r.n("horizontalAlignment")==3.0 || r.n("horizontalAlignment")==5.0 { fail drawing_error("Unsupported aligned DWG stretch") }
+            x=r.n("alignmentX")
+            y=r.n("alignmentY")
+        }
+        if !rw_dwg_between(x,t.a.x,t.b.x) || !rw_dwg_between(y,t.a.y,t.b.y) { fail drawing_error("Stretch window misses DWG entity") }
+        let move_all=RwDwgTransform { by:t.by }
+        rw_dwg_apply_record(mut r,move_all,db)?
+        return
+    }
+    if t.mirror && (r.key=="TEXT" || r.key=="ATTRIB") {
+        rw_dwg_mirror_text(mut r,t,db)?
+        return
+    }
+    if r.find("extrusion")<r.children.len() {
+        let axis=r.field("extrusion")?
+        if axis.x!=0.0 || axis.y!=0.0 || axis.z<=0.0 { fail drawing_error("Unsupported DWG entity plane") }
+    }
+    for v in mut r.children {
+        match v.key {
+            "thickness" | "elevation" | "startZ" | "endZ" | "radius" | "constantWidth" | "height" |
+            "rectWidth" | "rectHeight" | "textHeight" | "extentsHeight" | "extentsWidth" |
+            "rectWidthAgain" | "rectHeightAgain" | "extentsWidthAgain" | "extentsHeightAgain" |
+            "columnWidth" | "gutter" => { v.x*=t.scale }
+            "columnHeights" => { for h in mut v.children { h.x*=t.scale } }
+            _ => {}
+        }
+    }
+    match r.key {
+        "LINE" => {
+            let a=rw_dwg_pair(mut r,t,"startX","startY")?
+            let b=rw_dwg_pair(mut r,t,"endX","endY")?
+            if t.stretch && !a && !b { fail drawing_error("Stretch window misses line") }
+            if r.n("startX")==r.n("endX") && r.n("startY")==r.n("endY") && r.n("startZ")==r.n("endZ") { fail drawing_error("Collapsed DWG line") }
+        }
+        "SOLID" | "TRACE" => {
+            for name in ["corner1","corner2","corner3","corner4"] { rw_dwg_place(mut r,t,name)? }
+        }
+        "HATCH" => { rw_dwg_hatch(mut r,t)? }
+        "CIRCLE" | "ARC" => {
+            rw_dwg_place(mut r,t,"center")?
+            if r.key=="ARC" {
+                let a=rw_dwg_turn(t,r.n("startAngle"))
+                let b=rw_dwg_turn(t,r.n("endAngle"))
+                rw_dwg_set(mut r,"startAngle",if t.mirror { b } else { a })
+                rw_dwg_set(mut r,"endAngle",if t.mirror { a } else { b })
+            }
+        }
+        "POINT" => {
+            rw_dwg_place(mut r,t,"at")?
+            let a=rw_dwg_turn(t,r.n("xAngle"))
+            rw_dwg_set(mut r,"xAngle",a)
+        }
+        "ELLIPSE" => {
+            rw_dwg_place(mut r,t,"center")?
+            rw_dwg_place(mut r,t,"majorAxis",true)?
+            if t.mirror && r.n("endParameter")-r.n("startParameter")<2.0*std.f64.PI-1e-12 {
+                let reflect=RwDwgTransform { mirror:true }
+                let a=rw_dwg_turn(reflect,r.n("startParameter"))
+                let b=rw_dwg_turn(reflect,r.n("endParameter"))
+                rw_dwg_set(mut r,"startParameter",b)
+                rw_dwg_set(mut r,"endParameter",a)
+            }
+        }
+        "LWPOLYLINE" => { rw_dwg_poly_transform(mut r,t)? }
+        "TEXT" | "ATTRIB" => {
+            rw_dwg_place(mut r,t,"insertion")?
+            let flags=r.bits("dataFlags")
+            if (flags&2)==0 || r.n("horizontalAlignment")!=0.0 || r.n("verticalAlignment")!=0.0 {
+                let _=rw_dwg_pair(mut r,t,"alignmentX","alignmentY")?
+                flags&= ~2
+            }
+            let angle=rw_dwg_turn(t,r.n("rotation"))
+            if angle==0.0 { flags|=8; rw_dwg_drop(mut r,"rotation") }
+            else { flags&= ~8; rw_dwg_set(mut r,"rotation",angle) }
+            rw_dwg_set(mut r,"dataFlags",flags.to_f64())
+        }
+        "MTEXT" => {
+            if t.mirror { rw_dwg_mirror_paragraph(mut r,t)?; return }
+            if t.scale!=1.0 && le_height(r.s("text")) { fail drawing_error("Absolute DWG paragraph height cannot be scaled") }
+            for key in ["insertion","insertionAgain"] { rw_dwg_place(mut r,t,key)? }
+            for key in ["xAxis","xAxisAgain"] { rw_dwg_place(mut r,t,key,true,true)? }
+        }
+        "SPLINE" => {
+            for v in mut r.children {
+                if v.key=="controls" { for p in mut v.children { rw_dwg_place(mut p,t,"point")? } }
+                if v.key=="fitPoints" {
+                    for p in mut v.children {
+                        let q=rw_dwg_apply(t,p.x,p.y)?
+                        p.x=q.x
+                        p.y=q.y
+                        p.z*=t.scale
+                    }
+                }
+            }
+            for key in ["startTangent","endTangent"] { rw_dwg_place(mut r,t,key,true,true)? }
+        }
+        "INSERT" => {
+            rw_dwg_place(mut r,t,"insertion")?
+            let angle=rw_dwg_turn(t,r.n("rotation"))
+            if t.mirror {
+                angle=(t.turn*std.f64.PI/180.0-r.n("rotation")+std.f64.PI)%(2.0*std.f64.PI)
+                if angle<0.0 { angle+=2.0*std.f64.PI }
+            }
+            rw_dwg_set(mut r,"rotation",angle)
+            if t.scale!=1.0 || t.mirror {
+                let x=r.n("scaleX",1.0)*t.scale
+                let y=r.n("scaleY",r.n("scaleX",1.0))*t.scale
+                let z=r.n("scaleZ",r.n("scaleX",1.0))*t.scale
+                if t.mirror { x= -x }
+                let flag=if x==y && y==z { if x==1.0 { 3.0 } else { 2.0 } } else if x==1.0 { 1.0 } else { 0.0 }
+                rw_dwg_set(mut r,"scaleFlags",flag)
+                if flag==0.0 || flag==2.0 { rw_dwg_set(mut r,"scaleX",x) } else { rw_dwg_drop(mut r,"scaleX") }
+                if flag<2.0 { rw_dwg_set(mut r,"scaleY",y); rw_dwg_set(mut r,"scaleZ",z) }
+                else { rw_dwg_drop(mut r,"scaleY"); rw_dwg_drop(mut r,"scaleZ") }
+            }
+        }
+        _ => fail drawing_error("Unsupported DWG transform of ${r.key}")
+    }
+}
+
+priv fn rw_dwg_move(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,s:std.json.DocNode,i:u64,parent:u64,kind:str) fails { DrawingError } {
+    let t=rw_dwg_transform(s,kind)?
+    if kind=="copy" {
+        let rec=rw_dwg_record(db,c,ed,i)?
+        if rec.value.field("eed")?.z!=0.0 {
+            let eed=rec.value.list("eed")
+            if eed.len()!=1 || db.edit_app==0.0 || eed[0].x!=db.edit_app { fail drawing_error("Unsupported DWG copy dependencies") }
+            rw_dwg_set(mut rec.value,"eed",0.0)
+        }
+        rw_dwg_apply_record(mut rec.value,t,db)?
+        let handle=ed.seed
+        if handle+1>=1u64<<54 { fail drawing_error("DWG handles exhausted") }
+        ed.seed+=1
+        rw_dwg_set(mut rec.value,"handle",rw_dwg_key(handle))
+        if rec.value.key=="INSERT" { rw_dwg_copy_insert(mut ed,db,c,i,t,move rec,handle)? }
+        else { ed.added.push(RwDwgAdded { handle,bytes:rw_dwg_encoded(rec)? }) }
+        let j=rw_dwg_touch(mut ed,db,c,parent)?
+        rw_dwg_append(mut ed.touched[j].value,"ownedEntities","ownedCount",handle,3)?
+    } else {
+        let j=rw_dwg_touch(mut ed,db,c,i)?
+        rw_dwg_apply_record(mut ed.touched[j].value,t,db)?
+        let r=db.records[i]
+        if r.key=="INSERT" {
+            t.stretch=false
+            for a in r.list("attributes") {
+                let idx=rw_dwg_child(db,r,a.x,"ATTRIB")?
+                let pos=rw_dwg_touch(mut ed,db,c,idx)?
+                rw_dwg_apply_record(mut ed.touched[pos].value,t,db)?
+            }
+        }
+    }
+}
+
+priv fn rw_dwg_hatch(mut r:DwValue,t:RwDwgTransform) fails { DrawingError } {
+    if t.mirror || r.n("associative")!=0.0 { fail drawing_error("Unsupported DWG hatch dependencies or mirror") }
+    let angle=t.turn*std.f64.PI/180.0
+    for field in mut r.children {
+        match field.key {
+            "paths" => {
+                for path in mut field.children {
+                    for part in mut path.children {
+                        if part.key=="points" {
+                            for p in mut part.children { rw_dwg_place(mut p,t,"point")? }
+                        } else if part.key=="edges" {
+                            for edge in mut part.children {
+                                if edge.n("type")==4.0 { fail drawing_error("Unsupported spline hatch edge") }
+                                for name in ["start","end","center"] { rw_dwg_place(mut edge,t,name)? }
+                                rw_dwg_place(mut edge,t,"majorEnd",true)?
+                                let delta=if edge.n("counterclockwise")==1.0 { angle } else { -angle }
+                                let circular=edge.n("type")==2.0
+                                for v in mut edge.children {
+                                    if v.key=="radius" { v.x*=t.scale }
+                                    if circular && angle!=0.0 && (v.key=="startAngle" || v.key=="endAngle") { v.x+=delta }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "patternScale" => { field.x*=t.scale }
+            "patternLines" => {
+                for line in mut field.children {
+                    rw_dwg_place(mut line,t,"through")?
+                    rw_dwg_place(mut line,t,"offset",true)?
+                    for p in mut line.children {
+                        if p.key=="angle" { p.x=rw_dwg_turn(t,p.x) }
+                        if p.key=="dashes" { for v in mut p.children { v.x*=t.scale } }
+                    }
+                }
+            }
+            "seeds" => {
+                for p in mut field.children {
+                    let q=rw_dwg_apply(t,p.x,p.y)?
+                    p.x=q.x
+                    p.y=q.y
+                }
+            }
+            _ => {}
+        }
+    }
+    if r.n("solid")==0.0 {
+        let a=rw_dwg_turn(t,r.n("patternAngle"))
+        rw_dwg_set(mut r,"patternAngle",a)
+    }
+    if r.n("gradient")!=0.0 {
+        let a=rw_dwg_turn(t,r.n("gradientAngle"))
+        rw_dwg_set(mut r,"gradientAngle",a)
+    }
+}

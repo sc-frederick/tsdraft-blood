@@ -1,0 +1,391 @@
+// The body of an SVG sheet after the root tag. Keep byte spans into the
+// input until we actually need a layer name, a text value or a clip id.
+// Refuse unsupported features before publishing any marks or resources.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageError {}
+
+@derive(Copy, std.Eq)
+priv enum PageElement {
+    Root, Group, Clip, Line, Polyline, Polygon, Circle, Ellipse, Path, Rect, Text, Defs, Linear, Radial, Stop, Image, Use,
+}
+
+@derive(Copy)
+priv struct PageTag {
+    kind: PageElement
+    closing: bool = false
+    single: bool = false
+    fields: u64 = 0
+    transform: u64 = 0
+    stroke: u64 = 0
+    fill: u64 = 0
+    pen: u64 = 0
+    layer: u64 = 0
+    clip: u64 = 0
+    id: u64 = 0
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    path: u64 = 0
+    href: u64 = 0
+    link: u64 = 0
+    view: u64 = 0
+    tooltip: u64 = 0
+    opaque: bool = false
+    opacity: u64 = 0
+    unit: bool = false
+    clip_even: bool = false
+    weight: u64 = 0
+    length: u64 = 0
+    height: u64 = 0
+    font: u64 = 0
+    thinnest: bool = false
+    hidden: bool = false
+    even: bool = false
+}
+
+@derive(Copy)
+priv struct PageScan {
+    at: u64 = 0
+    box: u64 = 0
+    version: u64 = 0
+    paper: u64 = 0
+    layout: u64 = 0
+    units: u64 = 0
+    rotation: u64 = 0
+}
+
+priv fn page_root_field(mut scan: PageScan, name: [u8], span: u64) fails { PageError } {
+    if std.bytes.eq(name, b"viewBox") { scan.box = span }
+    else if std.bytes.eq(name, b"data-picture") { scan.version = span }
+    else if std.bytes.eq(name, b"data-paper") { scan.paper = span }
+    else if std.bytes.eq(name, b"data-layout") { scan.layout = span }
+    else if std.bytes.eq(name, b"data-paper-units") { scan.units = span }
+    else if std.bytes.eq(name, b"data-medium-rotation") { scan.rotation = span }
+    else if !std.bytes.eq(name, b"xmlns") && !(name.len() >= 5 && std.bytes.eq(name[0..5], b"data-")) {
+        fail PageError {}
+    }
+}
+
+@inline
+priv fn page_span(start: u64, end: u64) -> u64 {
+    (start << 32) | end
+}
+
+@inline
+priv fn page_bytes(data: [u8], span: u64) -> [u8] from { data } {
+    data[span >> 32..span & 0xffffffff]
+}
+
+priv fn page_name(name: [u8]) -> PageElement fails { PageError } {
+    if std.bytes.eq(name, b"line") { return .Line }
+    if std.bytes.eq(name, b"text") { return .Text }
+    if std.bytes.eq(name, b"g") { return .Group }
+    if std.bytes.eq(name, b"polygon") { return .Polygon }
+    if std.bytes.eq(name, b"circle") { return .Circle }
+    if std.bytes.eq(name, b"path") { return .Path }
+    if std.bytes.eq(name, b"polyline") { return .Polyline }
+    if std.bytes.eq(name, b"rect") { return .Rect }
+    if std.bytes.eq(name, b"ellipse") { return .Ellipse }
+    if std.bytes.eq(name, b"clipPath") { return .Clip }
+    if std.bytes.eq(name, b"svg") { return .Root }
+    if std.bytes.eq(name, b"image") { return .Image }
+    if std.bytes.eq(name, b"use") { return .Use }
+    if std.bytes.eq(name, b"defs") { return .Defs }
+    if std.bytes.eq(name, b"linearGradient") { return .Linear }
+    if std.bytes.eq(name, b"radialGradient") { return .Radial }
+    if std.bytes.eq(name, b"stop") { return .Stop }
+    fail PageError {}
+}
+
+// The accepted entities are all ASCII. Validating them on metadata does
+// not require constructing the decoded string (it may never be used).
+priv fn page_escape(name: [u8]) -> u8 fails { PageError } {
+    if std.bytes.eq(name, b"amp") { return '&' }
+    if std.bytes.eq(name, b"lt") { return '<' }
+    if std.bytes.eq(name, b"gt") { return '>' }
+    if std.bytes.eq(name, b"quot") { return '"' }
+    if std.bytes.eq(name, b"#10") { return 10 }
+    if std.bytes.eq(name, b"#9") { return 9 }
+    fail PageError {}
+}
+
+priv fn page_entities(raw: [u8], first: u64, copy: bool) -> str fails { PageError } {
+    let decoded = std.bytes.Bytes.new()
+    let start = 0u64
+    let i = first
+    while i < raw.len() {
+        let end = std.bytes.find_byte(raw, i + 1, raw.len(), ';')
+        if end == raw.len() { fail PageError {} }
+        let code = page_escape(raw[i+1..end])?
+        if copy {
+            decoded.push_bytes(raw[start..i])
+            decoded.push_byte(code)
+        }
+        start = end + 1
+        i = std.bytes.find_byte(raw, start, raw.len(), '&')
+    }
+    if !copy {
+        if !std.bytes.is_valid_utf8(raw) { fail PageError {} }
+        return ""
+    }
+    decoded.push_bytes(raw[start..raw.len()])
+    decoded.into_str() ?? { fail PageError {} }
+}
+
+priv fn page_str(raw: [u8]) -> str fails { PageError } {
+    let first = std.bytes.find_byte(raw, 0, raw.len(), '&')
+    if first == raw.len() { return std.text.from_utf8_slice(raw) ?? { fail PageError {} } }
+    page_entities(raw, first, true)?
+}
+
+priv fn PageTag.field(mut t: PageTag, data: [u8], name: [u8], span: u64) fails { PageError } {
+    if t.kind == .Linear || t.kind == .Radial || t.kind == .Stop {
+        gradient_field(mut t, name, page_bytes(data, span), span)?
+    }
+    else if name.len() <= 2 {
+        if std.bytes.eq(name, b"x1") && t.kind == .Line { t.x = span }
+        else if std.bytes.eq(name, b"y1") && t.kind == .Line { t.y = span }
+        else if std.bytes.eq(name, b"x2") && t.kind == .Line { t.w = span }
+        else if std.bytes.eq(name, b"y2") && t.kind == .Line { t.h = span }
+        else if std.bytes.eq(name, b"d") && t.kind == .Path { t.path = span }
+        else if std.bytes.eq(name, b"id") { t.id = span }
+        else if std.bytes.eq(name, b"x") && t.kind == .Rect { t.x = span }
+        else if std.bytes.eq(name, b"y") && t.kind == .Rect { t.y = span }
+        else if std.bytes.eq(name, b"cx") && (t.kind == .Circle || t.kind == .Ellipse) { t.x = span }
+        else if std.bytes.eq(name, b"cy") && (t.kind == .Circle || t.kind == .Ellipse) { t.y = span }
+        else if std.bytes.eq(name, b"r") && t.kind == .Circle { t.w = span; t.h = span }
+        else if std.bytes.eq(name, b"rx") && t.kind == .Ellipse { t.w = span }
+        else if std.bytes.eq(name, b"ry") && t.kind == .Ellipse { t.h = span }
+        else { fail PageError {} }
+    }
+    else if name.len() >= 5 && std.bytes.eq(name[0..5], b"data-") {
+        // Most of these name an entity or its part and draw nothing.
+        if name.len() > 5 && (name[5] == 'e' || name[5] == 'b' || name[5] == 'i') {}
+        else if std.bytes.eq(name, b"data-layer") { t.layer = span }
+        else if std.bytes.eq(name, b"data-height") { t.height = span }
+        else if std.bytes.eq(name, b"data-font") { t.font = span }
+        else if std.bytes.eq(name, b"data-thinnest") { t.thinnest = true }
+        else if std.bytes.eq(name, b"data-paper-sheet") { t.hidden = true }
+        else if std.bytes.eq(name, b"data-opaque") { t.opaque = true }
+        else if std.bytes.eq(name, b"data-link") { t.link = span }
+        else if std.bytes.eq(name, b"data-link-view") { t.view = span }
+        else if std.bytes.eq(name, b"data-link-title") { t.tooltip = span }
+    }
+    else if std.bytes.eq(name,b"opacity") && t.kind == .Group { t.opacity = span }
+    else if std.bytes.eq(name, b"stroke") { t.stroke = span }
+    else if std.bytes.eq(name, b"stroke-width") { t.pen = span }
+    else if std.bytes.eq(name, b"fill") { t.fill = span }
+    else if std.bytes.eq(name, b"transform") { t.transform = span }
+    else if std.bytes.eq(name, b"href") && (t.kind == .Use || t.kind == .Image) { t.href = span }
+    else if std.bytes.eq(name, b"preserveAspectRatio") && t.kind == .Image { t.unit = std.bytes.eq(page_bytes(data, span), b"none") }
+    else if std.bytes.eq(name, b"clip-rule") && t.kind == .Path && std.bytes.eq(page_bytes(data, span), b"evenodd") { t.clip_even = true }
+    else if std.bytes.eq(name, b"font-weight") { t.weight = span }
+    else if std.bytes.eq(name, b"textLength") { t.length = span }
+    else if std.bytes.eq(name, b"points") && (t.kind == .Polyline || t.kind == .Polygon) { t.path = span }
+    else if std.bytes.eq(name, b"clip-path") { t.clip = span }
+    else if std.bytes.eq(name, b"visibility") && std.bytes.eq(page_bytes(data, span), b"hidden") { t.hidden = true }
+    else if std.bytes.eq(name, b"fill-rule") && std.bytes.eq(page_bytes(data, span), b"evenodd") { t.even = true }
+    else if std.bytes.eq(name, b"width") && (t.kind == .Rect || t.kind == .Image) { t.w = span }
+    else if std.bytes.eq(name, b"height") && (t.kind == .Rect || t.kind == .Image) { t.h = span }
+    else if !std.bytes.eq(name, b"stroke-linecap") && !std.bytes.eq(name, b"stroke-linejoin")
+        && !std.bytes.eq(name, b"font-size") && !std.bytes.eq(name, b"font-family")
+        && !std.bytes.eq(name, b"xml:space") && !std.bytes.eq(name, b"lengthAdjust") {
+        fail PageError {}
+    }
+    t.fields += 1
+}
+
+@inline
+priv fn page_spaces(mut s: PageScan, data: [u8]) {
+    let at = s.at
+    while at < data.len() {
+        let c = data[at]
+        if c != ' ' && !(c >= 9 && c <= 13) { break }
+        at += 1
+        // An indented line starts with a break and a run of spaces.
+        while at + 8 <= data.len() && std.bytes.load_u64_le(data, at) == 0x2020202020202020 { at += 8 }
+    }
+    s.at = at
+}
+
+@inline(always)
+priv fn page_after(data: [u8], at: u64, key: [u8]) -> bool {
+    let end = at + key.len()
+    end <= data.len() && std.bytes.eq(data[at..end], key)
+}
+
+// Consume one exact renderer spelling, including its leading separator.
+// Any other spelling or escape leaves the cursor at the previous quote.
+// The ordinary field loop can then read the rest, including overrides.
+@inline(always)
+priv fn page_value(data: [u8], mut at: u64, key: [u8]) -> u64 {
+    if !page_after(data, at, key) { return 0 }
+    let from = at + key.len()
+    let end = std.bytes.find_byte2(data, from, data.len(), '"', '&')
+    if end == data.len() || data[end] != '"' { return 0 }
+    at = end + 1
+    page_span(from, end)
+}
+
+@inline(always)
+priv fn page_take(mut s: PageScan, data: [u8], key: [u8], mut t: PageTag) -> u64 {
+    let span = page_value(data, mut s.at, key)
+    if span != 0 { t.fields += 1 }
+    span
+}
+
+priv fn page_common(mut s: PageScan, data: [u8], mut t: PageTag) {
+    if t.kind == .Group {
+        t.transform = page_take(mut s, data, b" transform=\"", mut t)
+        t.pen = page_take(mut s, data, b" stroke-width=\"", mut t)
+        t.layer = page_take(mut s, data, b" data-layer=\"", mut t)
+        let _ = page_take(mut s, data, b" data-entity=\"", mut t)
+        let _ = page_take(mut s, data, b" data-part=\"", mut t)
+        let _ = page_take(mut s, data, b" data-paragraph=\"", mut t)
+        return
+    }
+    if t.kind == .Line {
+        t.x = page_take(mut s, data, b" x1=\"", mut t)
+        t.y = page_take(mut s, data, b" y1=\"", mut t)
+        t.w = page_take(mut s, data, b" x2=\"", mut t)
+        t.h = page_take(mut s, data, b" y2=\"", mut t)
+    } else if t.kind == .Text {
+        t.transform = page_take(mut s, data, b" transform=\"", mut t)
+        let _ = page_take(mut s, data, b" font-size=\"", mut t)
+        let _ = page_take(mut s, data, b" font-family=\"", mut t)
+        t.height = page_take(mut s, data, b" data-height=\"", mut t)
+        t.length = page_take(mut s, data, b" textLength=\"", mut t)
+        let _ = page_take(mut s, data, b" lengthAdjust=\"", mut t)
+        let _ = page_take(mut s, data, b" xml:space=\"", mut t)
+    } else if t.kind == .Path {
+        t.path = page_take(mut s, data, b" d=\"", mut t)
+    } else if t.kind == .Polygon || t.kind == .Polyline {
+        t.path = page_take(mut s, data, b" points=\"", mut t)
+    } else if t.kind == .Circle {
+        t.x = page_take(mut s, data, b" cx=\"", mut t)
+        t.y = page_take(mut s, data, b" cy=\"", mut t)
+        t.w = page_take(mut s, data, b" r=\"", mut t)
+        t.h = t.w
+    } else { return }
+    t.fill = page_take(mut s, data, b" fill=\"", mut t)
+    t.stroke = page_take(mut s, data, b" stroke=\"", mut t)
+    if t.kind == .Text { t.font = page_take(mut s, data, b" data-font=\"", mut t) }
+    else { t.pen = page_take(mut s, data, b" stroke-width=\"", mut t) }
+    t.layer = page_take(mut s, data, b" data-layer=\"", mut t)
+    let _ = page_take(mut s, data, b" data-entity=\"", mut t)
+    let _ = page_take(mut s, data, b" data-part=\"", mut t)
+}
+
+priv fn page_tag(mut s: PageScan, data: [u8]) -> PageTag fails { PageError } {
+    page_spaces(mut s, data)
+    if s.at == data.len() || data[s.at] != '<' { fail PageError {} }
+    s.at += 1
+    let closing = s.at < data.len() && data[s.at] == '/'
+    if closing { s.at += 1 }
+    let start = s.at
+    while s.at < data.len() && svg_name(data[s.at]) { s.at += 1 }
+    let tag = PageTag { kind: page_name(data[start..s.at])?, closing }
+    if !closing { page_common(mut s, data, mut tag) }
+    loop {
+        let before = s.at
+        page_spaces(mut s, data)
+        if s.at == data.len() { fail PageError {} }
+        if data[s.at] == '/' {
+            if tag.closing { fail PageError {} }
+            tag.single = true
+            s.at += 1
+            if s.at == data.len() || data[s.at] != '>' { fail PageError {} }
+        }
+        if data[s.at] == '>' { s.at += 1; break }
+        if before == s.at || closing { fail PageError {} }
+        let key = s.at
+        while s.at < data.len() && svg_name(data[s.at]) { s.at += 1 }
+        let name = data[key..s.at]
+        if name.len() == 0 || s.at + 2 > data.len() || data[s.at] != '=' || data[s.at+1] != '"' { fail PageError {} }
+        s.at += 2
+        let from = s.at
+        // Coordinate lists and paths can extend for several MiB. Stop on
+        // the first ampersand as well, since escapes must still be checked.
+        s.at = std.bytes.find_byte2(data,from,data.len(),'"','&')
+        if s.at == data.len() { fail PageError {} }
+        if data[s.at] == '&' {
+            let first = s.at - from
+            s.at = std.bytes.find_byte(data,s.at+1,data.len(),'"')
+            if s.at == data.len() { fail PageError {} }
+            let _ = page_entities(data[from..s.at], first, false)?
+            // Numeric and style fields with escapes are left to the general parser.
+            let metadata = name.len() >= 5 && std.bytes.eq(name[0..5], b"data-")
+            if !metadata && !std.bytes.eq(name, b"font-family") { fail PageError {} }
+            if std.bytes.eq(name, b"data-height") || std.bytes.eq(name, b"data-font") { fail PageError {} }
+        }
+        if tag.kind == .Root { page_root_field(mut s, name, page_span(from, s.at))? }
+        else { tag.field(data, name, page_span(from, s.at))? }
+        s.at += 1
+    }
+    tag
+}
+
+test "page markup captures the last repeated field and checks all entity escapes" {
+    let scan = PageScan {}
+    let src = b"<g data-layer=\"A&amp;B\" data-leader=\"2&quot; PIPE&#10;TYP\" stroke=\"none\" stroke=\"#00ff00\">"
+    let tag = page_tag(mut scan, src)?
+    assert tag.kind == .Group && !tag.single && !tag.closing
+    assert (page_str(page_bytes(src, tag.layer)) ?? "") == "A&B"
+    assert std.bytes.eq(page_bytes(src, tag.stroke), b"#00ff00")
+    for bad in [
+        "<g data-id=\"&bad;\">", "<g other=\"\">", "</g/>", "<g ", "<",
+        "<g data-layer=\"unfinished", "<g data-layer=\"amp&amp;", "<g data-layer=\"&amp;&unknown;\">",
+        "<g id=\"a&amp;b\">", "<g zz=\"0\">", "<line x=\"1\"/>", "<circle rx=\"1\"/>"
+    ] {
+        let s = PageScan {}
+        let _ = page_tag(mut s, bad) catch { PageError {} => { continue } }
+        assert false
+    }
+}
+
+test "page markup reads generated prefixes and lets later fields override them" {
+    let line = b"<line x1=\"1\" y1=\"2\" x2=\"3\" y2=\"4\" stroke=\"none\" stroke-width=\"1\" data-layer=\"A\" data-entity=\"0\" stroke=\"#112233\" x2=\"5\"/>"
+    let s = PageScan {}
+    let t = page_tag(mut s, line)?
+    assert s.at == line.len() && t.kind == .Line && t.single && t.fields == 10
+    assert std.bytes.eq(page_bytes(line, t.w), b"5")
+    assert std.bytes.eq(page_bytes(line, t.stroke), b"#112233")
+    assert std.bytes.eq(page_bytes(line, t.layer), b"A")
+    let path = b"<path d=\"M 0 1\"  stroke=\"none\"\n d=\"M 3 4 L 5 6\" data-layer=\"A&amp;B\"/>"
+    s = PageScan {}
+    let p = page_tag(mut s, path)?
+    assert s.at == path.len() && p.fields == 4
+    assert std.bytes.eq(page_bytes(path, p.path), b"M 3 4 L 5 6")
+    assert (page_str(page_bytes(path, p.layer)) ?? "") == "A&B"
+}
+
+test "page markup checks escaping, separators and closing tags before any override" {
+    for bad in [
+        "<line x1=\"0\"y1=\"1\"/>", "<line x1=\"1\" y1=\"2", "</line x1=\"1\">",
+        "<line x1=\"&amp;\" x1=\"1\"/>", "<path d=\"M 1 2&amp;\" d=\"M 3 4\"/>",
+        "<polygon points=\"0,1\" stroke=\"&lt;\"/>", "<text transform=\"\" font-size=\"&gt;\">",
+        "<text data-height=\"&amp;\">", "<text data-font=\"&amp;\">",
+        "<text font-family=\"A&amp;&bad;\">", "<line data-layer=\"A&amp;B&\">"
+    ] {
+        let s = PageScan {}
+        let _ = page_tag(mut s, bad) catch { PageError {} => { continue } }
+        assert false
+    }
+    let scan = PageScan {}
+    let _ = page_tag(mut scan, b"<g data-note=\"&amp;\xff\">") catch { PageError {} => { return } }
+    assert false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn page_metadata_only(data: [u8]) -> bool {
+    let s = PageScan {}
+    let t = page_tag(mut s, data) ?? return false
+    t.fields == 2 && s.at == data.len()
+}
+
+test "page markup validates escaped metadata without allocating a decoded copy" {
+    assert page_metadata_only("<text font-family=\"A&amp;B\" data-note=\"A long label with a 12&quot; &amp; a 6&quot; pipe\"/>")
+}

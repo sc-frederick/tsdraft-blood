@@ -1,0 +1,191 @@
+namespace tsdraft
+
+priv fn rk_heading(value:str) -> u64 {
+    let s=def_trim(value).ascii_upper_str()
+    if s=="DATE" || s=="DATE." { return 1 }
+    let end=s.len()
+    if end>0 && s.byte(end-1)==':' { end-=1 }
+    if end>0 && s.byte(end-1)=='.' { end-=1 }
+    match s[0..end] {
+        "DESC"|"DESCRIPTION"|"REVISION"|"REVISIONS"|"REMARK"|"REMARKS"|"COMMENT"|"COMMENTS"|"ISSUE FOR"|"ISSUED FOR"|"ISSUE"|"ISSUES"=>return 2,
+        "BY"|"APP"|"APPR"|"APPROVED"|"DRN"|"CHK"|"INIT"|"INITIALS"|"INITS"=>return 3,
+        _=>{}
+    }
+    match s {
+        "NO"|"NO."|"NUM"|"NUM."|"NUMBER"|"NUMBER."|"#"|"MARK"|"DELTA"|"Δ"|"δ"=>return 0,
+        _=>{}
+    }
+    if s.starts_with("REV") {
+        let start=if s.starts_with("REVISION") { 8u64 } else { 3u64 }
+        if start<s.len() && s.byte(start)=='.' { start+=1 }
+        let rest=def_trim(s[start..s.len()])
+        if rest=="" || rest=="NO" || rest=="NO." { return 0 }
+    }
+    4
+}
+
+priv fn rk_columns(g:SchGrid,rows:[Vec<u64>],w:std.json.DocNode,labels:[str]) -> (u64,[u64;4]) fails { DrawingError } {
+    let count=g.axes[0].edges.len()-1
+    let heading=rows.len()
+    let high=0u64
+    let empty=[std.u64.MAX;4]
+    let map=empty
+    for i in 0..rows.len() {
+        let chosen=empty
+        let score=0u64
+        for j in rows[i] {
+            let c=g.cells[j]
+            if c.column!=c.right || c.row!=c.bottom { continue }
+            let role=rk_heading(labels[j])
+            if role<4 && chosen[role]==std.u64.MAX { chosen[role]=c.column; score+=1 }
+        }
+        if score>high { high=score; heading=i; map=chosen }
+    }
+    if w.get("columns") is .Some(o) {
+        map=empty
+        if o.get("number").is_some() {
+            let it=o.fields()
+            while it.next(o) is .Some(f) {
+                let k=f.value.as_f64() ?? -1.0
+                if k<0.0 || k>=count.to_f64() || k.trunc()!=k {
+                    fail rk_fail("row: the column of ${f.key_str()} is not one of the grid's $count")
+                }
+                for i in 0..4 { if f.key_eq(RK_FIELDS[i]) { map[i]=k.to_u64() } }
+            }
+        }
+    }
+    if map[0]==std.u64.MAX {
+        fail rk_fail("row: the grid names no column for the revision's number, such as REV or NO.: give columns, such as { number: 0, date: 1, description: 2, by: 3 }")
+    }
+    (heading,map)
+}
+
+priv fn rk_cover(g:SchGrid,row:[u64],column:u64) -> Option<u64> {
+    for i in row { if g.cells[i].column<=column && column<=g.cells[i].right { return .Some(i) } }
+    .None
+}
+
+priv fn rk_separate(g:SchGrid,row:[u64],at:u64,map:[u64;4],r:std.json.DocNode,advice:str) fails { DrawingError } {
+    for i in 0..4 {
+        let role=RK_FIELDS[i]
+        if map[i]==std.u64.MAX || r.get(role).is_none() { continue }
+        let bad="row: the cell of $role in row $at spans more than the row: give columns, or $advice"
+        let j=rk_cover(g,row,map[i]) ?? fail rk_fail(bad)
+        let c=g.cells[j]
+        if c.row!=c.bottom { fail rk_fail(bad) }
+        for k in 0..4 {
+            if i!=k && r.get(RK_FIELDS[k]).is_some() && c.column<=map[k] && map[k]<=c.right {
+                fail rk_fail("row: row $at holds $role and ${RK_FIELDS[k]} in one merged cell: give columns, or $advice")
+            }
+        }
+    }
+}
+
+priv fn rk_grid(n:std.json.DocNode,r:std.json.DocNode,read:std.json.DocNode,w:std.json.DocNode,grid:std.json.DocNode) -> str fails { DrawingError } {
+    if grid.get("layout") is .Some(l) && !l.is_str() { fail rk_fail("row: the grid's layout is the name of one of the file's layouts") }
+    if grid.is_null() { fail drawing_error("Null schedule request") }
+    let window=sch_window(grid) catch { DrawingError { message }=>fail rk_fail("row: $message") }
+    let supplied=cad_str(grid,"layout")
+    let space=if grid.get("layout").is_some() {
+        q_layout(cad_field(read,"layouts"),supplied) ?? fail rk_fail("row: schedule: the file has no layout ${rp_raw(grid,"layout")}")
+    } else { cad_field(read,"model") }
+    let list=space.get("entities") ?? fail rk_fail("row: schedule: the read holds no geometry: read the file with `geometry`")
+    let g=sch_extract(read,window,list) catch {
+        DrawingError { message }=>{
+            if message=="schedule: its window holds no grid of lines" { fail rk_fail("row: $message") }
+            fail drawing_error(message)
+        }
+    }
+    let layout=if grid.get("layout").is_some() { cad_str(space,"name") } else { "" }
+    let rows=sch_by_row(g)
+    let size=rows.len()
+    let labels:Vec<str> = []
+    for cell in g.cells {
+        let lines:Vec<str> = []
+        for i in cell.items { if g.held[i].text { lines.push(g.held[i].label.clone()) } }
+        labels.push(std.text.join(lines,"\n"))
+    }
+    let (heading,map)=rk_columns(g,rows,w,labels)?
+    let first=size
+    let last=size
+    let bands:Vec<bool> = []
+    let used:Vec<bool> = []
+    let empty=false
+    for i in 0..size {
+        let filled=for j in rows[i] { if def_nonblank(labels[j]) { break true } } else { false }
+        used.push(filled)
+        if i<heading && !filled && !rows[i].is_empty() { empty=true }
+        let band=false
+        if rk_cover(g,rows[i],map[0]) is .Some(j) {
+            let c=g.cells[j]
+            for k in 1..4 { if c.column<=map[k] && map[k]<=c.right { band=true } }
+            if !band && i!=heading && def_nonblank(labels[j]) { first=std.num.min(first,i); last=i }
+        }
+        bands.push(band)
+    }
+    let up=heading<size && last<heading
+    let advice=if up { "write the row with e.row, before the row it goes above" } else { "write the row with e.row, after the row it goes below" }
+    if heading<size && last==size && empty {
+        fail rk_fail("row: the grid has empty rows above its heading and no filled row, so whether its rows grow up or down is not clear: $advice")
+    }
+    let template=if up { first } else if last<size { last } else { heading }
+    if template==size { fail rk_fail("row: the grid has no heading and no filled row to take the row's place from") }
+    let next=if up { if first==0 { size } else { first-1 } } else { template+1 }
+    let i=next
+    while i<size {
+        if used[i] && !bands[i] {
+            let side=if up { "above" } else { "below" }
+            let other=if up { "below" } else { "above" }
+            fail rk_fail("row: row $i of the grid, $side its last numbered row, holds text but no number, as a description carried on from the row $other may: $advice")
+        }
+        if up && i==0 { break }
+        if up { i-=1 } else { i+=1 }
+    }
+    let key="grid ${rk_layout(layout)} ${model_number(g.axes[0].edges[0])} ${model_number(g.axes[1].edges[size])}"
+    rk_once(n,key,"this grid")?
+    let out=DxJson {}
+    out.text("key",key)
+    if !layout.is_empty() { out.text("layout",layout) }
+    out.text("place",if layout.is_empty() { "@model/" } else { "@layout/$layout/" })
+    let blank=next<size && !rows[next].is_empty() && !bands[next]
+    let dest=if blank { next } else { template }
+    // This point commits the grid key, even if the edit catches a
+    // refusal while opening or filling the row.
+    rk_separate(g,rows[dest],dest,map,r,advice) catch {
+        DrawingError { message }=>{
+            if !message.starts_with("revision-kit/") { fail drawing_error(message) }
+            out.text("refusal",message[13..message.len()])
+            return out.json()
+        }
+    }
+    if blank {
+        out.put("copies",rk_copies(g,rows[template],template,next,map,r,list,read,advice)?)
+    } else {
+        let cells:Vec<str> = []
+        for j in rows[template] {
+            let c=g.cells[j]
+            let value=if c.bottom>c.row { "null" } else { "\"\"" }
+            if c.bottom==c.row {
+                for k in 0..4 {
+                    if c.column<=map[k] && map[k]<=c.right && r.get(RK_FIELDS[k]) is .Some(v) {
+                        value=standard_raw(v)
+                        break
+                    }
+                }
+            }
+            cells.push(move value)
+        }
+        let row=DxJson {}
+        row.put(if up { "before" } else { "after" },"$template")
+        row.array("cells",cells)
+        out.put("row",row.json())
+        if cad_bool(n,"nativeRow") {
+            let request=DxJson {}
+            request.put("rows",row.json())
+            if !layout.is_empty() { request.text("layout",layout) }
+            let doc=read_document(request.json())?
+            if (try sch_plan(g,list,doc.root())) is .Ok(plan) { out.put("plan",rk_commands(plan,read)?) }
+        }
+    }
+    out.json()
+}

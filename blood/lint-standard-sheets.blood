@@ -1,0 +1,243 @@
+namespace tsdraft
+
+priv struct FirmFormat {
+    priv id: str
+    priv title: str
+    priv table: str
+}
+
+priv fn firm_views(root: std.json.DocNode, s: std.json.DocNode, mut f: FirmIndex, mut log: LintLog) fails { DrawingError } {
+    let p = cad_scene_plan(root)?
+    let layouts = cad_field(root,"layouts")
+    if !f.one {
+        let sheets = layouts.elems()
+        let _ = sheets.next(layouts)
+        while sheets.next(layouts) is .Some(sheet) {
+            let name = cad_str(sheet,"name")
+            lint_error(mut log,LintAt { field: "layout",name: name.clone() },"sheet-per-file","Layout ${std.json.encode(name)}: Under sheetFiles \"sheet-per-file\" a drawing is one sheet, with one layout, or a model drawing, with none. Draw each other sheet in a drawing of its own")
+        }
+    }
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(sheet) {
+        if !firm_spend(128+cad_field(s,"sheetFormats").raw_bytes().len,mut f,mut log) { return }
+        firm_sheet(root,s,sheet,p,mut f,mut log)?
+    }
+    if log.complete { firm_annotations(root,s,mut p,mut f,mut log)? }
+}
+
+priv fn firm_view_at(n: std.json.DocNode, i: u64, name: str) -> LintAt {
+    let at = LintAt { field: "layout",name: name.clone(),viewport: .Some(i),prefix: "viewport #$i of layout ${std.json.encode(name)}: " }
+    if n.get("id") is .Some(id) { at.id = id.as_str() }
+    at
+}
+
+priv fn firm_rect(r: std.json.DocNode) -> GeoBox {
+    GeoBox { low: cad_rounded(cad_pair(r)), high: GeoPoint { x: lint_written(cad_at(r,2)), y: lint_written(cad_at(r,3)) } }
+}
+
+priv fn firm_sheet(root: std.json.DocNode, s: std.json.DocNode, sheet: std.json.DocNode, p: CadPlan, mut f: FirmIndex,
+    mut log: LintLog) fails { DrawingError } {
+    let name = cad_str(sheet,"name")
+    let at = LintAt { field: "layout",name: name.clone(),prefix: "Layout ${std.json.encode(name)}: " }
+    let views = cad_field(sheet,"viewports")
+    let it = views.elems()
+    for i in 0..views.len() {
+        let v = it.next(views) ?? break
+        let ratio = cad_num(v,"ratio")
+        if !f.scales.contains(model_number(lint_written(ratio))) {
+            lint_error(mut log,firm_view_at(v,i,name),"scale-outside-standard","its ratio, ${model_number(ratio)}, is no scale of ${f.title}. Show a view at one of its scales, as sheet.viewport(corner, width, height, { view, center })")
+        }
+    }
+    let paper = cad_str(sheet,"paper")
+    let (units,w,h) = rule_paper(paper)
+    if units.is_empty() { return }
+    let list = cad_field(sheet,"entities")
+    let items = list.elems()
+    let placed: std.BTreeSet<str> = std.BTreeSet.new()
+    while items.next(list) is .Some(e) {
+        if cad_str(e,"kind") == "insert" { let _ = placed.insert(author_key(cad_str(e,"block"))) }
+    }
+    let table = cad_str(sheet,"plotStyle","monochrome.ctb")
+    let formats: Vec<FirmFormat> = []
+    let ids: Vec<str> = []
+    let with_table: std.BTreeSet<str> = std.BTreeSet.new()
+    let all = cad_field(s,"sheetFormats")
+    for m in model_members(all) {
+        let cursor = m.cursor
+        let item = cursor.next(all) ?? break
+        let n = item.value
+        let (u,a,b) = rule_paper(cad_str(n,"paper"))
+        if units != u || w != a || h != b { continue }
+        let title = cad_str(n,"titleBlock")
+        let plot = cad_str(n,"plotStyle",cad_str(s,"plotStyle"))
+        if plot == table { let _ = with_table.insert(title.clone()) }
+        ids.push(std.json.encode(m.key))
+        formats.push(FirmFormat { id: m.key.clone(),title,table: move plot })
+    }
+    let issue = "sheet-format-outside-standard"
+    if formats.is_empty() {
+        lint_error(mut log,at,issue,"${f.title} has no sheet format on the paper ${std.json.encode(paper)}. Put the layout on one of its sheet formats, as layout(name, { sheetFormat }, draw)")
+        return
+    }
+    let selected: Vec<u64> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let held = false
+    for i in 0..formats.len() {
+        let title = formats[i].title.clone()
+        if !seen.insert(title.clone()) { continue }
+        let title_blocks_table = cad_field(s,"titleBlocks")
+        let title_blocks_cursor = f.entries.get_cloned("titleBlocks/${author_key(title)}")
+        let .Some(b) = firm_entry(title_blocks_table,title_blocks_cursor) else { log.complete = false; return }
+        if formats.len() == 1 || placed.contains(author_key(cad_str(b,"blockName"))) ||
+            placed.contains(author_key(cad_str(cad_field(b,"xref"),"name"))) {
+            selected.push(i)
+            if with_table.contains(title) { held = true }
+        }
+    }
+    if selected.is_empty() { held = with_table.len() > 0 }
+    if !held {
+        let first = if selected.is_empty() { 0u64 } else { selected[0] }
+        lint_error(mut log,at,issue,"its plot style table is ${std.json.encode(table)}, and its sheet format gives it ${std.json.encode(formats[first].table)}. Leave the plot style table to the sheet format")
+    }
+    let names: Vec<str> = []
+    let id = ""
+    for i in selected {
+        let title = formats[i].title.clone()
+        if held && !with_table.contains(title) { continue }
+        names.push(std.json.encode(title))
+        id = move title
+    }
+    if names.len() != 1 {
+        let how = if names.is_empty() { "inserts the title block of none of them" } else { "inserts the title blocks ${firm_list(names)} of several of them" }
+        lint_warn(mut log,at,"sheet-format-ambiguous","the standard has the sheet formats ${firm_list(ids)} on the paper ${std.json.encode(paper)}, and the layout $how, so lint cannot tell which it is on, and checks neither its drawing area, its title block nor its fields. Insert the title block of its sheet format with sheet.titleBlock()")
+        return
+    }
+    let choices: Vec<str> = []
+    for fmt in formats {
+        if fmt.title == id && (!held || fmt.table == table) { choices.push(std.json.encode(fmt.id)) }
+    }
+    let format = if choices.len() == 1 { "sheet format ${choices[0]}" } else { "sheet formats ${firm_list(choices)}" }
+    let title_blocks_table = cad_field(s,"titleBlocks")
+    let title_blocks_cursor = f.entries.get_cloned("titleBlocks/${author_key(id)}")
+    let .Some(title) = firm_entry(title_blocks_table,title_blocks_cursor) else { log.complete = false; return }
+    if !firm_spend(title.raw_bytes().len,mut f,mut log) { return }
+    let area = cad_field(title,"drawingArea")
+    let rect = firm_rect(area)
+    let windows = views.elems()
+    for i in 0..views.len() {
+        if !log.complete { return }
+        let v = windows.next(views) ?? break
+        let place = firm_view_at(v,i,name)
+        let low = cad_rounded(cad_point(v,"corner"))
+        let x = lint_written(low.x+lint_written(cad_num(v,"width")))
+        let y = lint_written(low.y+lint_written(cad_num(v,"height")))
+        if low.x < rect.low.x || low.y < rect.low.y || x > rect.high.x || y > rect.high.y {
+            lint_error(mut log,place,"viewport-outside-drawing-area","it reaches past the drawing area of the $format, ${firm_array(area)}. Keep it inside, as the sheet's zones lay it out")
+        }
+        if title.get("box") is .Some(box) {
+            let r = firm_rect(box)
+            if low.x < r.high.x && x > r.low.x && low.y < r.high.y && y > r.low.y {
+                lint_error(mut log,place,"viewport-outside-drawing-area","it reaches into the title block's box, ${firm_array(box)}. Keep it out of the title block")
+            }
+        }
+    }
+    let own = cad_str(title,"blockName")
+    let xref = cad_str(cad_field(title,"xref"),"name")
+    let inserts = list.elems()
+    let first: Option<(u64,std.json.DocElems)> = .None
+    for i in 0..list.len() {
+        if !log.complete { return }
+        let cursor = inserts
+        let e = inserts.next(list) ?? break
+        if cad_str(e,"kind") != "insert" { continue }
+        let key = author_key(cad_str(e,"block"))
+        if key == author_key(own) {
+            if first.is_none() { first = .Some((i,cursor)) }
+            continue
+        }
+        if key == author_key(xref) { continue }
+        let .Some(other) = f.parts.get_cloned(key) else { continue }
+        let verb = if choices.len() == 1 { "has" } else { "have" }
+        let place = firm_at(e,i,at)
+        place.prefix = "insert #$i of layout ${std.json.encode(name)}: "
+        lint_error(mut log,place,"title-block-differs-from-standard","it places the title block ${std.json.encode(other)}, and the layout's $format $verb the title block ${std.json.encode(id)}. Place its title block with sheet.titleBlock()")
+    }
+    let missing: Vec<str> = []
+    if !own.is_empty() && !placed.contains(author_key(own)) { missing.push("its block ${std.json.encode(own)}") }
+    if !xref.is_empty() && !placed.contains(author_key(xref)) { missing.push("its xref ${std.json.encode(xref)}") }
+    if !missing.is_empty() {
+        lint_warn(mut log,at,"title-block-missing","it has no insert of ${std.text.join(missing," or ")}, of the title block ${std.json.encode(id)} of its $format. Place the title block with sheet.titleBlock()")
+    }
+    let .Some((i,cursor)) = first else { return }
+    let blocks_table = cad_field(root,"blocks")
+    let blocks_cursor = f.drawn.get_cloned("blocks/${author_key(own)}")
+    let .Some(block) = firm_drawn(blocks_table,blocks_cursor) else { return }
+    let e = cursor.next(list) ?? return
+    firm_fields(title,block,e,firm_at(e,i,at),p,mut f,mut log)?
+}
+
+priv fn firm_number(value: str) -> str {
+    if value.is_empty() || lint_units16(value) > 64 { return "A sheet number has 1 to 64 characters" }
+    for c in value.chars() {
+        if c < 32 || c == 127 || c > 65535 || rule_forbidden(std.text.from_scalar(c),"<>:\"/\\|?*") {
+            return "A sheet number cannot hold < > : \" / \\ | ? *, a control character or a character above U+FFFF. Windows names no file with one of them"
+        }
+    }
+    if value.ends_with(" ") || value.ends_with(".") { return "A sheet number cannot end with a space or a dot. Windows drops them from the end of a file's name, so the file would not have the number's name" }
+    let end = value.find(".") ?? value.len()
+    let base = std.text.ascii_lower_str(value[0..end].clone())
+    if lint_has(["con","prn","aux","nul"],base) || (base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3) >= '1' && base.byte(3) <= '9') {
+        return "A sheet number cannot be a name Windows keeps for a device: CON, PRN, AUX, NUL, COM1 to COM9 or LPT1 to LPT9, in any case and with any extension. Windows opens the device in place of a file of that name"
+    }
+    ""
+}
+
+priv fn firm_fields(title: std.json.DocNode, block: std.json.DocNode, e: std.json.DocNode, at: LintAt, p: CadPlan,
+    mut f: FirmIndex, mut log: LintLog) fails { DrawingError } {
+    let set = cad_field(e,"attributes")
+    let fields = cad_field(title,"fields")
+    let defs = cad_field(block,"attributes")
+    let matrix = cad_matrix(cad_rounded(cad_point(e,"at")),cad_rounded(cad_point(e,"scale",1.0)),cad_round(cad_num(e,"rotation")),cad_rounded(cad_point(block,"base")))
+    for m in model_members(fields) {
+        let cursor = m.cursor
+        let field = cursor.next(fields) ?? break
+        if cad_str(field.value,"source") != "attribute" { continue }
+        if !firm_spend(128+defs.raw_bytes().len+set.raw_bytes().len,mut f,mut log) { return }
+        let tag = std.json.encode(m.key)
+        let key = cad_str(field.value,"fills",m.key)
+        if e.get("attributes").is_none() || set.get(m.key).is_none() {
+            lint_warn(mut log,at,"title-block-field-unset","the title block's field $tag is not set, so it shows its attribute's default. Give $key in createDrawing's fields or in titleBlock()")
+            continue
+        }
+        let value = cad_str(set,m.key)
+        let q = std.json.encode(value)
+        if key == "number" {
+            let where = at.clone()
+            where.prefix = ""
+            if f.one && value != at.name {
+                lint_error(mut log,where,"layout","Under sheetFiles \"one-drawing\" a sheet's number is its layout's name, ${std.json.encode(at.name)}, and this one is $q. Name the layout $q, or leave number out")
+            } else if !f.one {
+                let problem = firm_number(value)
+                if !problem.is_empty() { lint_error(mut log,where,"sheet-per-file","Under sheetFiles \"sheet-per-file\" a sheet's number names its file. $problem") }
+            }
+        }
+        let .Some(box) = field.value.get("box") else { continue }
+        let r = firm_rect(box)
+        let attrs = defs.elems()
+        while attrs.next(defs) is .Some(d) {
+            if cad_str(d,"tag") != m.key { continue }
+            let t = cad_text(d,p,value.clone())?
+            let _ = cad_place(mut t,matrix)?
+            if t.mirror { break }
+            let layout = scene_text_layout(t,p)?
+            for i in 0..4 {
+                let point = cad_rounded(geo_point(layout,72+i*16))
+                if point.x < r.low.x || point.x > r.high.x || point.y < r.low.y || point.y > r.high.y {
+                    lint_warn(mut log,at,"title-block-field-overflow","the value $q of the title block's field $tag runs past its box, ${firm_array(box)}. Make it shorter")
+                    break
+                }
+            }
+            break
+        }
+    }
+}

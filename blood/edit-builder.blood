@@ -1,0 +1,173 @@
+// Each edit method is synchronous. Return a fresh statement or its first
+// error before the next callback can run. Neither a retry nor a rejected
+// input commits anything to the edit.
+namespace tsdraft
+
+priv fn eb_problem(message: str) -> str { "{\"problem\":${std.json.encode(message)}}" }
+
+priv fn eb_copy(mut out: DxJson, n: std.json.DocNode, key: str) {
+    if n.get(key) is .Some(v) { out.put(key, standard_raw(v)) }
+}
+
+priv fn eb_handles(list: std.json.DocNode, op: str) -> (str, str) fails { DrawingError } {
+    if !list.is_array() || list.len() > EDIT_HANDLES {
+        return ("", "$op takes a list of at most $EDIT_HANDLES handles")
+    }
+    let names = ""
+    let it = list.elems()
+    while it.next(list) is .Some(h) {
+        if !edit_handle(h) {
+            if h.is_array() || h.is_object() { fail drawing_error("Handle needs host coercion") }
+            let shown = h.as_str() ?? model_shown(h)
+            if h.is_number() && (h.as_f64() ?? 1.0)==0.0 { shown = "0" }
+            return ("", "${op}: ${edit_quoted(shown)} is not a handle")
+        }
+        if !names.is_empty() { names.push(",") }
+        names.push("\"")
+        names.push(dx_key(h.as_str() ?? ""))
+        names.push("\"")
+    }
+    (move names, "")
+}
+
+// The live builder copies text and attributes after the other pen fields,
+// and gives a mirror the same representation as a move.
+priv fn eb_changes(n: std.json.DocNode, op: str) -> str fails { DrawingError } {
+    if op != "change" { return standard_raw(n) }
+    let out = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        if !f.key_eq("text") && !f.key_eq("attributes") { out.put(f.key_str(),standard_raw(f.value)) }
+    }
+    eb_copy(mut out,n,"text")
+    if n.get("attributes") is .Some(tags) {
+        if tags.get("__proto__").is_some() { fail drawing_error("Host attribute assignment") }
+        out.put("attributes",standard_raw(tags))
+    }
+    out.json()
+}
+
+priv fn eb_statement(r: std.json.DocNode, op: str) -> str fails { DrawingError } {
+    let out = DxJson {}
+    out.text("kind", if op=="mirror" { "move" } else { op.clone() })
+    if op=="layer" || op=="xref" {
+        if !edit_string(cad_field(r,"name"),255) {
+            return eb_problem("${op}: the ${op}'s name is not 1 to 255 characters")
+        }
+        eb_copy(mut out,r,"name")
+    } else {
+        let list = cad_field(r,"handles")
+        let (handles,why) = eb_handles(list,op)?
+        if !why.is_empty() { return eb_problem(why) }
+        if op=="vertices" || op=="change" || op=="viewport" {
+            if list.len()!=1 { fail drawing_error("Expected one handle") }
+            out.put("handle",handles)
+        } else { out.put("handles","[$handles]") }
+    }
+    let why = ""
+    if op=="move" || op=="copy" || op=="mirror" {
+        let t = r.get("transform") ?? fail drawing_error("Missing transform")
+        if op=="mirror" && t.get("mirror").is_none() {
+            return eb_problem("mirror: give the line to mirror across, two points apart")
+        }
+        why = edit_transform_problem(t)
+        if why.is_empty() {
+            let transform = DxJson {}
+            for key in ["mirror","by","about","rotate","scale"] { eb_copy(mut transform,t,key) }
+            out.put("transform",transform.json())
+        }
+    } else if op=="stretch" {
+        let s = r.get("stretch") ?? fail drawing_error("Missing stretch")
+        why = edit_stretch_problem(s)
+        if why.is_empty() {
+            eb_copy(mut out,s,"window")
+            eb_copy(mut out,s,"by")
+        }
+    } else if op=="vertices" {
+        let v = r.get("vertices") ?? fail drawing_error("Missing vertices")
+        why = edit_vertices_problem(v)
+        if why.is_empty() {
+            eb_copy(mut out,v,"points")
+            eb_copy(mut out,v,"bulges")
+        }
+    } else if op!="erase" {
+        why = edit_changes_problem(r,op)
+        if why.is_empty() { out.put("changes",eb_changes(cad_field(r,"changes"),op)?) }
+    }
+    if !why.is_empty() { return eb_problem("${op}: $why") }
+    let made = DxJson {}
+    made.put("statement",out.json())
+    if op=="layer" { made.text("key", author_key(cad_str(r,"name"))) }
+    made.json()
+}
+
+priv fn eb_answer(r: std.json.DocNode) -> str fails { DrawingError } {
+    let op = cad_str(r,"op")
+    match op {
+        "erase" | "move" | "copy" | "mirror" | "stretch" | "vertices" |
+        "change" | "layer" | "xref" | "viewport" => eb_statement(r,op)?,
+        "begin" => {
+            if r.get("ratio") is .Some(ratio) {
+                let x = ratio.as_f64() ?? return eb_problem("ratio: it is not a number")
+                if x<0.01 || x>1000000.0 {
+                    let shown = if x==0.0 { "0" } else { model_number(x) }
+                    return eb_problem("ratio: $shown is not a plot ratio from 0.01 to 1000000, such as 240 for 1\" = 20'")
+                }
+            }
+            "{\"ok\":true}"
+        }
+        "workbook" => {
+            if cad_num(r,"count")>=1000.0 { return eb_problem("an edit takes at most 1000 workbook answers") }
+            let list = cad_field(r,"answers")
+            if list.len()!=1 { fail drawing_error("Expected one workbook answer") }
+            let why = edit_workbooks_problem(list)
+            if !why.is_empty() { return eb_problem(why) }
+            let item = list.at(0) ?? fail drawing_error("Missing workbook")
+            let answer = DxJson {}
+            eb_copy(mut answer,item,"file")
+            answer.text("handle",dx_key(cad_str(item,"handle")))
+            eb_copy(mut answer,item,"status")
+            eb_copy(mut answer,item,"note")
+            "{\"answer\":${answer.json()}}"
+        }
+        "model" => {
+            let x = cad_num(r,"insunits")
+            let given = r.get("units")
+            if x==0.0 {
+                let v = given ?? return eb_problem("model: the file states no units, \x24INSUNITS 0, so the edit gives its units")
+                return "{\"units\":${standard_raw(v)}}"
+            }
+            let code = model_number(x)
+            if given.is_some() { return eb_problem("units: the file states its units, \x24INSUNITS $code, and an edit gives none") }
+            let unit = if x==1.0 { "in" } else if x==2.0 { "ft" } else if x==4.0 { "mm" }
+                else if x==5.0 { "cm" } else if x==6.0 { "m" } else {
+                    return eb_problem("model: the file's units, \x24INSUNITS $code, are not ones tsdraft draws in")
+                }
+            "{\"units\":\"$unit\"}"
+        }
+        "finish" => {
+            let sha = cad_str(r,"sha256")
+            if !std.text.is_ascii(sha) { fail drawing_error("Unicode case conversion") }
+            let header = DxJson {}
+            header.put("format","0")
+            eb_copy(mut header,r,"file")
+            header.text("sha256",sha.ascii_lower_str())
+            eb_copy(mut header,r,"name")
+            header.json()
+        }
+        "layout" => eb_layout(r)?,
+        "fileTables" => eb_file_tables(r)?,
+        "row" => eb_row(r)?,
+        "additions" => eb_additions(r)?,
+        _ => fail drawing_error("Unknown edit method")
+    }
+}
+
+@export("tsdraft_edit_builder")
+pub fn edit_builder_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len>33554432 || out.len<4 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input,std.json.ParseOptions { max_depth:16, surrogates:.Reject }) ?? return 0
+    let reply = eb_answer(doc.root()) ?? return 0
+    if reply.len()>33554432 { return 0 }
+    export_bytes(reply,mut out)
+}

@@ -1,0 +1,348 @@
+// AC1032 records straight from the drawing. Each writer below puts its fields in the order of
+// src/read/dwg/object-schemas.ts. Three bit streams hold a record's data, texts and handles until
+// frame_record joins them, and they serve one record after another.
+namespace tsdraft
+
+pub struct DwgRecord {
+    d: FieldBits
+    t: FieldBits
+    h: FieldBits
+    units: std.bytes.Bytes
+    // A number that is not finite, or a text past the 65534 characters a DWG holds.
+    bad: bool = false
+}
+
+priv fn dwg_record() -> DwgRecord {
+    DwgRecord { d: FieldBits { bytes: std.bytes.Bytes.new() }, t: FieldBits { bytes: std.bytes.Bytes.new() },
+        h: FieldBits { bytes: std.bytes.Bytes.new() }, units: std.bytes.Bytes.new() }
+}
+
+/// ODA 2.13: a code, how many bytes the value takes and those bytes, highest first.
+pub fn FieldBits.handle(mut b: FieldBits, code: u64, value: u64) {
+    let n = 8 - value.leading_zeros() / 8
+    let head = (code << 4) | n
+    if n < 8 { b.put((head << (n * 8)) | value, 8 + n * 8); return }
+    b.put(head, 8)
+    b.put(value, 64)
+}
+
+pub fn DwgRecord.bit(mut r: DwgRecord, on: bool) { r.d.put(if on { 1 } else { 0 }, 1) }
+pub fn DwgRecord.bits(mut r: DwgRecord, value: u64, n: u64) { r.d.put(value, n) }
+pub fn DwgRecord.bs(mut r: DwgRecord, value: u64) { r.d.integer(value, true) }
+pub fn DwgRecord.bl(mut r: DwgRecord, value: u64) { r.d.integer(value, false) }
+pub fn DwgRecord.rc(mut r: DwgRecord, value: u64) { r.d.put(value, 8) }
+
+pub fn DwgRecord.bd(mut r: DwgRecord, value: f64) {
+    if !value.is_finite() { r.bad = true }
+    r.d.bd(value.to_bits())
+}
+
+pub fn DwgRecord.rd(mut r: DwgRecord, value: f64) {
+    if !value.is_finite() { r.bad = true }
+    r.d.put(value.to_bits().swap_bytes(), 64)
+}
+
+pub fn DwgRecord.dd(mut r: DwgRecord, value: f64, base: f64) {
+    if !value.is_finite() { r.bad = true }
+    r.d.dd(value.to_bits(), base.to_bits())
+}
+
+pub fn DwgRecord.xyz(mut r: DwgRecord, x: f64, y: f64, z: f64) {
+    r.bd(x)
+    r.bd(y)
+    r.bd(z)
+}
+
+pub fn DwgRecord.xy(mut r: DwgRecord, p: GeoPoint) {
+    r.rd(p.x)
+    r.rd(p.y)
+}
+
+/// A point of the plane as three BD.
+pub fn DwgRecord.flat(mut r: DwgRecord, p: GeoPoint) { r.xyz(p.x, p.y, 0.0) }
+
+/// Zero thickness and the default extrusion, a bit each.
+pub fn DwgRecord.level(mut r: DwgRecord) { r.d.put(3, 2) }
+
+/// CMC with no index or names.
+pub fn DwgRecord.color(mut r: DwgRecord, rgb: u64) {
+    r.bs(0)
+    r.bl(rgb)
+    r.rc(0)
+}
+
+pub fn DwgRecord.soft_owner(mut r: DwgRecord, value: u64) { r.h.handle(2, value) }
+pub fn DwgRecord.hard_owner(mut r: DwgRecord, value: u64) { r.h.handle(3, value) }
+pub fn DwgRecord.soft(mut r: DwgRecord, value: u64) { r.h.handle(4, value) }
+pub fn DwgRecord.hard(mut r: DwgRecord, value: u64) { r.h.handle(5, value) }
+
+/// An owner relative to the object that holds it, where the leading CAD app writes it so.
+pub fn DwgRecord.owned(mut r: DwgRecord, own: u64, owner: u64) {
+    if owner == own + 1 { r.h.handle(6, 0) }
+    else if owner + 1 == own { r.h.handle(8, 0) }
+    else if owner > own { r.h.handle(10, owner - own) }
+    else { r.h.handle(4, owner) }
+}
+
+/// A backslash that would start an `\M+` code stands as the code for a backslash, as `dwgText`
+/// writes it.
+priv fn dwg_multibyte(s: [u8], at: u64) -> bool {
+    if s.len() - at < 8 || (s[at + 1] | 32) != 'm' || s[at + 2] != '+' || s[at + 3] < '1' || s[at + 3] > '5' { return false }
+    for i in at + 4..at + 8 { if !r18_hex(s[i]) { return false } }
+    true
+}
+
+/// The UTF-16 units of valid UTF-8.
+priv fn dwg_units(mut units: std.bytes.Bytes, s: [u8], escaped: bool) {
+    units.clear()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b < 0x80 {
+            if escaped && b == '\\' && dwg_multibyte(s, i) {
+                for c in b"\\M+1005C" { units.push_u16_le(c.to_u16()) }
+            } else { units.push_u16_le(b.to_u16()) }
+            i += 1
+            continue
+        }
+        let more: u64 = if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+        let c = b.to_u32() & (0x3fu32 >> more.to_u32())
+        for j in 1..=more { c = (c << 6) | (s[i + j] & 0x3f).to_u32() }
+        i += more + 1
+        if c < 0x10000 { units.push_u16_le(c.to_u16()) }
+        else {
+            units.push_u16_le((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            units.push_u16_le((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+}
+
+/// TV: a count of UTF-16 units and the units.
+pub fn DwgRecord.text(mut r: DwgRecord, s: [u8], escaped: bool = false) {
+    let n = s.len()
+    let plain = n <= 65534
+    if plain {
+        for b in s { if b >= 0x80 || (escaped && b == '\\') { plain = false; break } }
+    }
+    if plain {
+        r.t.integer(n, true)
+        let i: u64 = 0
+        while n - i >= 4 {
+            let w = std.bytes.load_u32_le(s, i).to_u64()
+            r.t.put(((w & 0xff) << 56) | ((w & 0xff00) << 32) | ((w & 0xff0000) << 8) | ((w >> 24) << 8), 64)
+            i += 4
+        }
+        while i < n {
+            r.t.put(s[i].to_u64() << 8, 16)
+            i += 1
+        }
+        return
+    }
+    dwg_units(mut r.units, s, escaped)
+    let count = r.units.len() / 2
+    if count > 65534 { r.bad = true; return }
+    r.t.integer(count, true)
+    r.t.raw(r.units)
+}
+
+/// Extended data of an app: call it between `open` and the head.
+pub fn DwgRecord.extended(mut r: DwgRecord, app: u64, data: [u8]) {
+    r.bs(data.len())
+    r.d.handle(5, app)
+    r.d.raw(data)
+}
+
+pub fn DwgRecord.open(mut r: DwgRecord, handle: u64) { r.d.handle(0, handle) }
+
+/// The rest of an object's head after its own handle, without its owner and reactors.
+pub fn DwgRecord.object(mut r: DwgRecord, reactors: u64) {
+    r.bs(0)
+    r.bl(reactors)
+    // No extension dictionary and no data store.
+    r.bits(2, 2)
+}
+
+/// The head of a record of a symbol table, with its name.
+pub fn DwgRecord.entry(mut r: DwgRecord, handle: u64, table: u64, name: [u8], xref: bool = false) {
+    r.object(0)
+    r.owned(handle, table)
+    r.text(name)
+    r.bs(if xref { 0x100 } else { 0 })
+}
+
+/// How an entity looks, and what holds it.
+@derive(Copy)
+pub struct DwgLook {
+    layer: u64
+    color: u64 = 256
+    rgb: u64 = 0
+    faded: u64 = 0
+    // 0 by layer, 1 by block, 2 continuous, 3 the linetype below.
+    line: u64 = 0
+    linetype: u64 = 0
+    weight: u64 = 29
+    scale: f64 = 1.0
+    // 0 is a block's record, 1 the open paper space and 2 model space.
+    mode: u64 = 0
+    owner: u64 = 0
+}
+
+/// ENTITY_HEAD from the end of the extended data, and ENTITY_HANDLES.
+pub fn DwgRecord.entity(mut r: DwgRecord, handle: u64, look: DwgLook) {
+    // No more extended data and no picture.
+    r.bits(0b100, 3)
+    r.look(look)
+    if look.mode == 0 { r.owned(handle, look.owner) }
+    r.hard(look.layer)
+    if look.line == 3 { r.hard(look.linetype) }
+}
+
+/// ENTITY_HEAD from its mode on, which an attribute of paragraph text repeats.
+pub fn DwgRecord.look(mut r: DwgRecord, look: DwgLook) {
+    // No reactors, extension dictionary or data store.
+    let head = (look.mode << 4) | 0b1010
+    // Its material, plot style, shadows and visual styles are by layer, and it is visible.
+    let tail = (look.line << 25) | 0x200 | look.weight
+    let color = look.color | (if look.faded == 0 { 0 } else { 0x2000 })
+    if color == 256 && look.scale == 1.0 { r.bits((head << 31) | (0b1101 << 27) | tail, 37); return }
+    r.bits(head, 6)
+    r.bs(color)
+    if (color & 0x8000) != 0 { r.bl(look.rgb) }
+    if look.faded != 0 { r.bl(look.faded) }
+    r.bd(look.scale)
+    r.bits(tail, 27)
+}
+
+@derive(Copy)
+pub struct DwgEntry {
+    handle: u64
+    offset: u32
+}
+
+/// The objects of a DWG inside the packed input of container.blood, which takes a number, a name
+/// length, a data length, the name and the data of each section.
+pub struct DwgFile {
+    r: DwgRecord
+    out: std.bytes.Bytes
+    used: u64
+    // Where the objects section starts.
+    base: u64
+    table: [u16; 2048]
+    map: Vec<DwgEntry> = []
+    problem: str = ""
+}
+
+priv const DWG_REVISIONS: u64 = 16
+
+// The most bytes of the objects before they are packed. Only what inserts repeat comes near it.
+priv const DWG_OBJECTS: u64 = 250_000_000
+
+pub fn DwgFile.reserve(mut f: DwgFile, more: u64) {
+    let need = f.used + more
+    if need > f.out.len() { f.out.resize(std.num.max(need, 2 * f.out.len()), 0) }
+}
+
+pub fn DwgFile.section(mut f: DwgFile, id: u64, name: str, data: u64) {
+    f.reserve(12 + name.len() + data)
+    let at = f.used
+    f.out.put_u32_le(at, id.to_u32())
+    f.out.put_u32_le(at + 4, name.len().to_u32())
+    f.out.put_u32_le(at + 8, data.to_u32())
+    f.out.copy_from_str(at + 12, name, 0, name.len())
+    f.used = at + 12 + name.len()
+}
+
+pub fn DwgFile.bytes(mut f: DwgFile, data: [u8]) {
+    f.reserve(data.len())
+    f.out.copy_from_slice(f.used, data, 0, data.len())
+    f.used += data.len()
+}
+
+priv fn dwg_file(size: u64) -> DwgFile {
+    let f = DwgFile { r: dwg_record(), out: std.bytes.Bytes.zeroed(size + 65536), used: 4, base: 0, table: object_crc_table() }
+    f.out.put_u32_le(0, 9)
+    f.section(0, "", 0)
+    f.section(8, "AcDb:RevHistory", DWG_REVISIONS)
+    f.used += DWG_REVISIONS
+    f.section(7, "AcDb:AcDbObjects", 4)
+    f.base = f.used
+    f.out.put_u32_le(f.used, 0x0dca)
+    f.used += 4
+    f
+}
+
+/// Closes the record as the object with this handle.
+pub fn DwgFile.add(mut f: DwgFile, handle: u64, code: u64) {
+    let plain = f.r.d.finish()
+    let text = f.r.t.finish()
+    let refs = f.r.h.finish()
+    f.reserve(f.r.d.bytes.len() + f.r.t.bytes.len() + f.r.h.bytes.len() + 64)
+    // The frame starts with its length, which the objects section leaves out.
+    let at = f.used - 4
+    let kept = std.bytes.load_u32_le(f.out, at)
+    let room = f.out.len()
+    let end = frame_record(mut f.out.slice_mut(0, room), at, f.table, code, f.r.d.bytes, plain, f.r.t.bytes, text, f.r.h.bytes, refs)
+    f.out.put_u32_le(at, kept)
+    if (end == 0 || f.r.bad) && f.problem.is_empty() {
+        f.problem = "The object ${std.text.fmt_hex_u64_upper(handle, 1)} holds a number or a text a DWG cannot"
+    }
+    f.map.push(DwgEntry { handle, offset: (f.used - f.base).to_u32() })
+    if end != 0 { f.used = end }
+    f.r.clear()
+}
+
+pub fn DwgRecord.clear(mut r: DwgRecord) {
+    r.d.bytes.clear()
+    r.t.bytes.clear()
+    r.h.bytes.clear()
+}
+
+/// The payload of the header or the class list, as sections.blood takes it.
+pub fn DwgFile.payload(mut f: DwgFile, code: u64) -> std.bytes.Bytes {
+    if code == 0x10000 {
+        for _ in 0..4 { f.r.h.integer(0, true) }
+        f.r.h.put(0b10101, 5)
+    }
+    let plain = f.r.d.finish()
+    let text = f.r.t.finish()
+    let refs = f.r.h.finish()
+    let size = f.r.d.bytes.len() + f.r.t.bytes.len() + f.r.h.bytes.len() + 64
+    let out = std.bytes.Bytes.zeroed(size)
+    let end = frame_record(mut out.slice_mut(0, size), 0, f.table, code, f.r.d.bytes, plain, f.r.t.bytes, text, f.r.h.bytes, refs)
+    if end == 0 || f.r.bad { f.problem = "The header holds a number or a text a DWG cannot" }
+    f.r.clear()
+    if end < 4 { return std.bytes.Bytes.new() }
+    let payload = std.bytes.Bytes.with_capacity(end)
+    payload.push_bytes(out.view_of()[4..end])
+    payload
+}
+
+/// Closes the objects and adds the sections after them.
+pub fn DwgFile.finish(mut f: DwgFile, classes: [u8], header: [u8], metric: bool, seed: u64) {
+    f.out.put_u32_le(f.base - 20, (f.used - f.base).to_u32())
+    f.map.sort_by() { a, b => std.Ord.cmp(a.handle, b.handle) }
+    let input = std.bytes.Bytes.with_capacity(32 + classes.len() + header.len() + 12 * f.map.len())
+    for word in [if metric { 1u64 } else { 0 }, f.map.len(), 2451545, 0, seed & 0xffffffff, classes.len(), header.len(), f.map.len()] {
+        input.push_u32_le(word.to_u32())
+    }
+    input.push_bytes(classes)
+    input.push_bytes(header)
+    for entry in f.map {
+        input.push_u64_le(entry.handle)
+        input.push_u32_le(entry.offset)
+    }
+    let room = 336 + classes.len() + header.len() + 19 * f.map.len()
+    let out = std.bytes.Bytes.zeroed(room)
+    let size = metadata_sections(input, mut out.slice_mut(0, room)).to_u64()
+    if size == 0 { f.problem = "Two objects share a handle"; return }
+    let head = 290 + classes.len()
+    let map = head + 42 + header.len()
+    f.out.copy_from_slice(f.base - 12 - 16 - DWG_REVISIONS, out.view_of(), 0, DWG_REVISIONS)
+    for (id, name, from, to) in [
+        (6u64, "AcDb:ObjFreeSpace", 22u64, 111u64), (5, "AcDb:Template", 16, 22), (4, "AcDb:Handles", map, size),
+        (3, "AcDb:Classes", 240, head), (2, "AcDb:AuxHeader", 111, 240), (1, "AcDb:Header", head, map)
+    ] {
+        f.section(id, name, to - from)
+        f.bytes(out.view_of()[from..to])
+    }
+}

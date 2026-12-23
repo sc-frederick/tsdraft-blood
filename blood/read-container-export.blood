@@ -1,0 +1,98 @@
+// Binary bridge to read-container.mjs. Little-endian words except for the
+// byte strings and the 64-bit physical addresses of page-map entries.
+// Stored payloads remain in the input file and do not cross the ABI twice.
+namespace tsdraft
+
+priv const DWG_BRIDGE_LIMIT: u64 = 128 * 1024 * 1024
+
+priv fn dwg_flag(ok: bool) -> u32 { if ok { 1 } else { 0 } }
+
+priv fn dwg_emit_map(page: DwgSystemPage, mut out: [u8], mut at: u64) {
+    container_words(mut out, at, [
+        page.kind, page.address.to_u32(), page.data.len().to_u32(),
+        page.compressed_size.to_u32(), page.compression_type, page.checksum,
+        dwg_flag(page.checksum_ok), page.consumed.to_u32()
+    ])
+    at += 32
+    let _ = std.slice.copy_bytes(mut out[at..at + page.data.len()], page.data)
+    at += page.data.len()
+}
+
+priv fn dwg_emit_stream(stream: DwgStream, mut out: [u8], mut at: u64) {
+    container_words(mut out, at, [
+        stream.literal_bytes.to_u32(), stream.matches.to_u32(),
+        stream.max_offset.to_u32(), stream.max_length.to_u32(), stream.overlapping.to_u32()
+    ])
+    at += 20
+    for i in 0..5 {
+        container_words(mut out, at, [stream.classes[i].to_u32(), stream.counts[i]])
+        at += 8
+    }
+}
+
+priv fn dwg_emit_section(s: DwgSection, mut out: [u8], mut at: u64) {
+    container_words(mut out, at, [
+        s.name.len().to_u32(), s.id, s.data.len().to_u32(), s.pages.len().to_u32(),
+        s.max_page_size.to_u32(), s.unknown, s.compressed, s.encrypted
+    ])
+    at += 32
+    for i in 0..s.name.len() { out[at + i] = s.name.byte(i) }
+    at += s.name.len()
+    for p in s.pages {
+        container_words(mut out, at, [
+            p.number, p.data_size, p.start_offset.to_u32(), p.address.to_u32(), p.page_size,
+            p.header_checksum, p.data_checksum, dwg_flag(p.header_checksum_ok),
+            dwg_flag(p.data_checksum_ok), p.stored_size.to_u32(), p.stream.consumed.to_u32()
+        ])
+        at += 44
+        if s.compressed == 2 { dwg_emit_stream(p.stream, mut out, mut at) }
+    }
+    let _ = std.slice.copy_bytes(mut out[at..at + s.data.len()], s.data)
+    at += s.data.len()
+}
+
+/// Zero requests a reference read. Four bytes give the exact capacity for
+/// a single retry. Bound both the decoded data and the number of descriptors
+/// to leave room for the input and output copies in Wasm linear memory.
+@export("tsdraft_read_container")
+pub fn read_container_bytes(file: [u8], mut out: [u8]) -> u32 {
+    if out.len() < 4 || file.len() > DWG_BRIDGE_LIMIT { return 0 }
+    let .Some(c) = read_container(file, DWG_BRIDGE_LIMIT, 1 << 18) else { return 0 }
+    let size = 108 + 8 + 16 * c.pages.len() + 64 + c.page_map.data.len() + c.section_map.data.len()
+    for s in c.sections {
+        let stride: u64 = if s.compressed == 2 { 104 } else { 44 }
+        size += 32 + s.name.len() + stride * s.pages.len() + s.data.len()
+    }
+    if size > DWG_BRIDGE_LIMIT { return 0 }
+    if size > out.len() {
+        std.bytes.store_u32_le_slice(mut out, 0, size.to_u32())
+        return 4
+    }
+    let _ = std.slice.copy_bytes(mut out[0..108], c.header.data)
+    container_words(mut out, 108, [dwg_flag(c.header.crc_ok), c.pages.len().to_u32()])
+    let at: u64 = 116
+    for p in c.pages {
+        let number = if p.number < 0 { 0x100000000 + p.number } else { p.number }
+        container_words(mut out, at, [number.to_u32(), p.size.to_u32()])
+        std.bytes.store_u64_le_slice(mut out, at + 8, p.address)
+        at += 16
+    }
+    dwg_emit_map(c.page_map, mut out, mut at)
+    dwg_emit_map(c.section_map, mut out, mut at)
+    for s in c.sections { dwg_emit_section(s, mut out, mut at) }
+    at.to_u32()
+}
+
+test "read container export gives exact required capacity and bounds writes" {
+    let file: Vec<u8> = Vec.filled(4096, 0)
+    let n = container(container_fixture(), mut file.view_of_mut()).to_u64()
+    let input = file.view_of()[0..n]
+    let out: Vec<u8> = Vec.filled(4096, 42)
+    assert read_container_bytes(input, mut out.items.slice_mut(0, 3)) == 0
+    assert read_container_bytes(input, mut out.items.slice_mut(0, 4)) == 4
+    let size = std.bytes.load_u32_le(out, 0).to_u64()
+    assert size > 116 && size < out.len() && out[4] == 42
+    assert read_container_bytes(input, mut out.items.slice_mut(0, size - 1)) == 4
+    assert read_container_bytes(input, mut out.items.slice_mut(0, size)).to_u64() == size
+    assert out[size] == 42
+}

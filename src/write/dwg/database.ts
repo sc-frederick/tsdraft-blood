@@ -206,7 +206,8 @@ import {
 } from "./layouts.ts";
 import { foldDwgName } from "./names.ts";
 import { arcRadians, capped, dxfDouble, dxfNumber, radians, round6 } from "./numbers.ts";
-import { encodeObject } from "./object-frame.ts";
+import { encodeFields, newStreams } from "./encode-fields.ts";
+import { encodeObject, type ObjectFramer } from "./object-frame.ts";
 import * as S from "../../read/dwg/object-schemas.ts";
 import {
   fieldOf,
@@ -1590,7 +1591,10 @@ class ObjectStream {
   private length = 0;
   readonly map: MapEntry[] = [];
 
-  constructor() {
+  private readonly batch: ReturnType<ObjectFramer> | undefined;
+
+  constructor(frameObjects?: ObjectFramer) {
+    this.batch = frameObjects?.((handle, bytes) => this.write(handle, bytes));
     new DataView(this.buf.buffer).setUint32(0, OBJECTS_START, true);
     this.length = 4;
   }
@@ -1601,8 +1605,15 @@ class ObjectStream {
   }
 
   add(handle: number, type: number, fields: readonly Field[], rec: Rec): void {
-    const bytes = encodeObject(type, fields, rec);
+    if (this.batch && "record" in this.batch) this.batch.record(handle, type, fields, rec);
+    else if (this.batch) {
+      const streams = newStreams();
+      encodeFields(fields, rec, streams);
+      this.batch.add(handle, type, streams);
+    } else this.write(handle, encodeObject(type, fields, rec));
+  }
 
+  private write(handle: number, bytes: Uint8Array): void {
     if (this.length + bytes.length > this.buf.length) {
       const next = new Uint8Array(Math.max(this.buf.length * 2, this.length + bytes.length));
       next.set(this.buf.subarray(0, this.length));
@@ -1615,6 +1626,8 @@ class ObjectStream {
   }
 
   bytes(): Uint8Array {
+    this.batch?.flush();
+
     return this.buf.slice(0, this.length);
   }
 }
@@ -1625,6 +1638,7 @@ class ObjectStream {
 export function buildDatabase(
   drawing: Drawing,
   handleOf: (id: string) => number = idHandleNumber,
+  frameObjects?: ObjectFramer,
 ): Database {
   // Handles, in the order tsdraft's R2018 DXF writer assigns them.
   let seed = 1;
@@ -2103,7 +2117,7 @@ export function buildDatabase(
     drawnTables,
   );
 
-  const out = new ObjectStream();
+  const out = new ObjectStream(frameObjects);
 
   const tableRecord = (handle: number, table: number, name: string): Rec => ({
     ...objectHead(handle, ownerRef(handle, table)),

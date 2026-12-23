@@ -1,0 +1,119 @@
+namespace tsdraft
+
+// This is a hypothetical outside placement. The actual drawing has already
+// passed lint with the placement supported by the imported style.
+priv fn le_fit_out(e: std.json.DocNode, mut s: LintDimStyle, linear: bool, movement: str) -> bool fails { DrawingError } {
+    let check = LintLog { diagnostics: [] }
+    s.outside = true
+    let kind = cad_str(e, "kind")
+    if !linear {
+        let issue = lint_arc_dimension(e, kind == "angular-dimension", s, mut check)
+        if !check.complete { fail drawing_error("Incomplete dimension arc placement") }
+        return issue == RULE_ANGULAR_TEXT_OUT
+    }
+    let course = cad_course(e, kind == "aligned-dimension", movement)?
+    let scale = lint_written(cad_num(e, "scale", s.scale))
+    let (text, below) = lint_dim_texts(e, s, course.value * s.measurement)
+    let width = lint_dimension_width(text, s, scale, mut check)
+    if !below.is_empty() { width = std.num.max(width, lint_dimension_width(below, s, scale, mut check)) }
+    if !check.complete { fail drawing_error("Incomplete dimension text measurement") }
+    let fit = CadFit { size: s.arrow*scale, gap: s.gap*scale, beyond: s.beyond*scale, reach: 0.0,
+        width, half: 0.0, tick: !s.closed, centered: s.centered, outside: true,
+        below: !below.is_empty(), movement: movement.clone() }
+    let (outside, _) = cad_text_fit(fit, course.value)
+    outside
+}
+
+priv fn le_file_fit(item: LeAddition, e: std.json.DocNode, file: std.json.DocNode,
+    mut s: LintDimStyle, mut log: LeLog) fails { DrawingError } {
+    let linear = item.kind == "dimension"
+    let description = "The addition ${item.id} is in the file's dimension style ${std.json.encode(cad_str(file, "name"))}, which"
+    let horizontal = cad_num(file, "textJustification")
+    let vertical = cad_num(file, "textVertical")
+    if horizontal != 0.0 {
+        le_report(mut log, "edit-addition", "$description asks for noncentered horizontal text placement (DIMJUST ${model_number(horizontal)}); tsdraft does not draw yet", LE_GLOBAL, item.handle)
+        return
+    }
+    if e.get("textPlacement").is_none() && vertical != 0.0 && vertical != 1.0 {
+        le_report(mut log, "edit-addition", "$description asks for vertical text placement other than centered or above (DIMTAD ${model_number(vertical)}); tsdraft does not draw yet", LE_GLOBAL, item.handle)
+        return
+    }
+    // Only the linear and arc families get the outside-fit warning.
+    if item.kind=="radial-dimension" || item.kind=="ordinate-dimension" { return }
+    if cad_num(file, "textInside") != 0.0 || e.get("textAt").is_some() { return }
+    if rw_dxf_file_outside(file, e)? {
+        if linear && cad_num(file, "textGap", 0.09) == 0.0 {
+            s.outside = true
+            let check = LintLog { diagnostics: [] }
+            lint_measure(e, cad_str(e, "kind") == "aligned-dimension", s, LintAt {}, mut check)
+            if !check.complete { fail drawing_error("Incomplete leader clearance check") }
+            for issue in check.diagnostics {
+                if issue.severity == "warning" {
+                    le_report(mut log, "edit-addition", "Check addition ${item.id}. ${issue.message}", LE_GLOBAL, item.handle, true)
+                }
+            }
+        }
+        return
+    }
+    let code = cad_num(file, "textMove")
+    let line = cad_num(file, "lineInside")
+    let order = cad_num(file, "fitOrder", 3.0)
+    let movement = if code == 0.0 { "line" } else if code == 1.0 { "leader" } else if code == 2.0 { "free" } else { "" }
+    if linear { movement = cad_str(e, "textMove", movement) }
+    if !le_fit_out(e, mut s, linear, if movement.is_empty() { "line" } else { movement })? { return }
+    let why = if (if linear { movement.is_empty() } else { movement != "leader" }) || line != 1.0 || order != 3.0 {
+        "DIMTMOVE ${model_number(code)}, DIMTOFL ${model_number(line)} and DIMATFIT ${model_number(order)}"
+    } else if cad_num(file, "suppressOutsideLines") == 1.0 { "DIMSOXD 1" }
+    else if movement == "leader" && cad_str(e, "textPlacement", if s.centered { "centered" } else { "above" }) == "centered" && s.closed {
+        "centered text (DIMTAD 0) and closed filled arrows"
+    } else if s.arrow >= 2.0*s.height { "arrows (DIMASZ) at least twice the text height" }
+    else { "level text outside (DIMTOH 1) at this angle" }
+    le_report(mut log, "edit-addition", "$description asks to move text that does not fit between the extension lines, which tsdraft cannot place yet with $why, so it draws the text inside", LE_GLOBAL, item.handle, true)
+}
+
+// The handle phase numbers the entities before their picture blocks. Fit
+// warnings come before the per-layer diagnostics and name those handles.
+priv fn le_fit_warnings(r: std.json.DocNode, d: LeDrawing, mut log: LeLog) fails { DrawingError } {
+    if !(for item in d.items { if le_dimension(item.kind) { break true } } else { false }) { return }
+    let styles = cad_field(r, "dimensionStyles")
+    let sources: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    let it = styles.elems()
+    loop {
+        let cursor = it
+        let .Some(style) = it.next(styles) else { break }
+        sources.insert(author_key(cad_str(style, "name")), cursor)
+    }
+    let index = LintIndex {
+        r12: false, units: "", names: std.BTreeMap.new(), handles: std.BTreeMap.new(),
+        blocks: [], bases: [], boxes: [], fit_bounds: [], definitions: [], style_factors: std.BTreeMap.new(),
+        tags: [], ids: std.BTreeMap.new(), extent_cost: [], placed: [], edges: [], xrefs: [],
+        patterns: std.BTreeMap.new(), table_styles: std.BTreeMap.new(), marks: [], leader_blocks: [],
+        leader_scales: std.BTreeMap.new(), dims: std.BTreeMap.new()
+    }
+    for item in d.items {
+        if !le_dimension(item.kind) { continue }
+        let doc = read_json(item.raw)?
+        let e = doc.root()
+        let key = author_key(cad_str(e, "style"))
+        // The validated transplant has already resolved this style. An
+        // added style has no file-specific placement restrictions.
+        let cursor = sources.get_cloned(key) ?? continue
+        let file = le_node(styles, cursor)?
+        le_spend(mut log, file.raw_bytes().len + item.raw.len())?
+        if cad_num(file,"textJustification")==0.0 && (e.get("textPlacement").is_some() ||
+            cad_num(file,"textVertical")==0.0 || cad_num(file,"textVertical")==1.0) &&
+            (cad_num(file,"textInside")!=0.0 || e.get("textAt").is_some() ||
+            item.kind=="radial-dimension" || item.kind=="ordinate-dimension") { continue }
+        let font = cad_str(file, "textStyle", "Standard")
+        if author_key(font) != "standard" { fail drawing_error("Dimension requires a named text style") }
+        let name = if key == "standard" { author_key(RW_DXF_STANDARD) } else { key.clone() }
+        if !index.dims.contains(name) {
+            let style = read_json(rw_dxf_definition("dimensionStyles", file)?)?
+            let check = LintLog { diagnostics: [] }
+            lint_note_style(style.root(), false, mut index, mut check)
+            if !check.complete || !check.diagnostics.is_empty() { fail drawing_error("Incomplete dimension style") }
+        }
+        let s = index.dims.get_cloned(name) ?? fail drawing_error("Missing dimension metrics")
+        le_file_fit(item, e, file, mut s, mut log)?
+    }
+}

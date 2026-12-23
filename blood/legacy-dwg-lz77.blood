@@ -1,0 +1,130 @@
+// ODA 5.10. The AC1021 page codec differs from chapter 4. Each literal
+// chunk is read in reverse groups, preserving byte order inside a group.
+namespace tsdraft
+
+priv fn dw07_byte(src:[u8],mut at:u64) -> u64 fails { DrawingError } {
+    if at>=src.len() { fail drawing_error("Truncated DWG 2007 compressed page") }
+    at+=1
+    src[at-1].to_u64()
+}
+
+priv fn dw07_length(src:[u8],mut at:u64,op:u64) -> u64 fails { DrawingError } {
+    let n=op+8
+    if n==23 {
+        let more=dw07_byte(src,mut at)?
+        n+=more
+        if more==255 {
+            while true {
+                let lo=dw07_byte(src,mut at)?
+                let word=lo+(dw07_byte(src,mut at)?<<8)
+                n+=word
+                if word!=65535 { break }
+            }
+        }
+    }
+    n
+}
+
+priv fn dw07_expand(src:[u8],mut out:[u8]) fails { DrawingError } {
+    if src.len()>=out.len() {
+        let _=std.slice.copy_bytes(mut out,src)
+        return
+    }
+    let parts=["","1","11","111","4","41","141","1411","8","81","181","1811","84","841","1841","18411",
+        "88","818","1881","88111","884","8841","88411","884111","888","8818","88181","881811","8884","88841","888411","1188841","8888"]
+    let at=0u64
+    let written=0u64
+    let op=dw07_byte(src,mut at)?
+    let run=if op>>4==2 { at+=2; dw07_byte(src,mut at)?&7 } else { dw07_length(src,mut at,op)? }
+    while true {
+        if run>src.len()-at || run>out.len()-written { fail drawing_error("Oversized DWG 2007 literal") }
+        while run>0 {
+            let size=std.num.min(run,32u64)
+            let group=parts[size]
+            let from=at+size
+            for k in 0..group.len() {
+                let n=(group.byte(group.len()-1-k)-48).to_u64()
+                from-=n
+                let _=std.slice.copy_bytes(mut out[written..written+n],src[from..from+n])
+                written+=n
+            }
+            at+=size
+            run-=size
+        }
+        if at==src.len() { break }
+        op=dw07_byte(src,mut at)?
+        while run==0 {
+            let distance=0u64
+            let length=0u64
+            match op>>4 {
+                0 => {
+                    length=(op&15)+19
+                    distance=dw07_byte(src,mut at)?
+                    op=dw07_byte(src,mut at)?
+                    length+=(op>>3)&16
+                    distance+=((op&120)<<5)+1
+                }
+                1 => {
+                    length=(op&15)+3
+                    distance=dw07_byte(src,mut at)?
+                    op=dw07_byte(src,mut at)?
+                    distance+=((op&248)<<5)+1
+                }
+                2 => {
+                    distance=dw07_byte(src,mut at)?
+                    distance+=dw07_byte(src,mut at)?<<8
+                    length=op&7
+                    if (op&8)==0 {
+                        op=dw07_byte(src,mut at)?
+                        length+=op&248
+                    } else {
+                        distance+=1
+                        length+=dw07_byte(src,mut at)?<<3
+                        op=dw07_byte(src,mut at)?
+                        length+=((op&248)<<8)+256
+                    }
+                }
+                _ => {
+                    length=op>>4
+                    distance=op&15
+                    op=dw07_byte(src,mut at)?
+                    distance+=((op&248)<<1)+1
+                }
+            }
+            if distance==0 || distance>written || length>out.len()-written { fail drawing_error("Invalid DWG 2007 match") }
+            for i in written..written+length { out[i]=out[i-distance] }
+            written+=length
+            run=op&7
+            if run!=0 || at==src.len() { break }
+            op=dw07_byte(src,mut at)?
+            if op>>4==0 { run=dw07_length(src,mut at,op)? }
+            else if op>>4==15 { op&=15 }
+        }
+        if run==0 { break }
+    }
+    if written!=out.len() { fail drawing_error("Incomplete DWG 2007 page") }
+}
+
+test "legacy DWG 2007 literals, overlap, distances and truncation" {
+    let out=[0u8;32]
+    dw07_expand(b"\x00abcdefgh\x77\x00\x17\x00\x00",mut out[0..25])?
+    assert std.bytes.eq(out[0..25],b"abcdefghabcdefggggggggggg")
+    dw07_expand(b"\x20\x00\x00\x03cba\x0a\x02\x00",mut out)?
+    assert std.bytes.eq(out,b"abcabcabcabcabcabcabcabcabcabcab")
+    assert (try dw07_expand(b"\x20\x00\x00",mut out)).is_err()
+    assert (try dw07_expand(b"\x00abcdefgh\x09\x08\x00",mut out)).is_err()
+    assert (try dw07_expand(b"\x00abcdefgh\x09\x00\x00",mut out)).is_err()
+}
+
+// Distance is a raw short in both 0x2X forms. The long form adds one
+// and carries a third byte of length before the next instruction.
+test "legacy DWG 2007 short and long matches" {
+    let out=[0u8;264]
+    dw07_expand(b"\x00abcdefgh\x20\x08\x00\x10",mut out[0..24])?
+    assert std.bytes.eq(out[0..24],b"abcdefghabcdefghabcdefgh")
+    dw07_expand(b"\x00abcdefgh\x28\x07\x00\x00\x00",mut out)?
+    for i in 8..264 { assert out[i]==out[i-8] }
+    assert (try dw07_expand(b"\x00abcdefgh\x20\x00\x00\x10",mut out[0..24])).is_err()
+    assert (try dw07_expand(b"\x00abcdefgh\x28\x07\x00\x00",mut out)).is_err()
+    assert (try dw07_expand(b"\x0f\xff\xff\xff\x10",mut out)).is_err()
+}

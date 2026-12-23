@@ -1,0 +1,102 @@
+namespace tsdraft
+
+// The DXF and scene producers share annotation measurements. Collection is
+// opt-in, so ordinary writes never retain per-label paragraph buffers.
+priv struct CadDimLabel {
+    priv value: str,
+    priv middle: GeoPoint,
+    priv height: f64,
+    priv rotation: f64,
+    priv dir: GeoPoint,
+    priv layout: CadLayout,
+}
+
+priv struct CadDimGeometry {
+    priv extensions: Vec<(GeoPoint, GeoPoint)> = [],
+    priv lines: Vec<(GeoPoint, GeoPoint)> = [],
+    priv leaders: Vec<(GeoPoint, GeoPoint)> = [],
+    priv arrows: Vec<Vec<GeoPoint>> = [],
+    // Each closed arrowhead as a SOLID holds it: the corner to the left of the
+    // direction measured, the one to its right, then the tip.
+    priv solids: Vec<(GeoPoint, GeoPoint, GeoPoint)> = [],
+    priv arcs: Vec<(GeoPoint, f64, f64, f64)> = [],
+    // Each tick's tip, size and rotation, in the order of the arrows.
+    priv ticks: Vec<(GeoPoint, f64, f64)> = [],
+    priv labels: Vec<CadDimLabel> = [],
+}
+
+priv fn cad_scene_plan(root: std.json.DocNode) -> CadPlan fails { DrawingError } {
+    let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(), collect: true,
+        claimed: std.BTreeSet.new(), seed: if cad_count(root, "layouts") > 0 { 9 } else { 7 } }
+    let plan = cad_plan(root, mut w)?
+    let _ = cad_write_styles(mut w, root, mut plan)?
+    cad_pictures(mut w, root, mut plan)?
+    plan
+}
+
+priv fn cad_dim_label(mut w: CadFile, mut bounds: GeoBox, s: std.json.DocNode, move layout: CadLayout,
+    at: GeoPoint, dir: GeoPoint, rotation: f64, height: f64, value: str, font: str) fails { DrawingError } {
+    let (masked, color) = cad_dim_mask(s)?
+    cad_write_point(mut w, at)
+    cad_write_number(mut w, height)
+    cad_write_string(mut w, value)
+    cad_write_name(mut w, font)
+    let rotated = cad_round(rotation) != 0.0
+    cad_write_byte(mut w, cad_flag(rotated, 1) | cad_flag(masked, 2) | cad_flag(color != 0, 4))
+    if rotated { cad_write_literal(mut w, cad_digits(dir.x)); cad_write_literal(mut w, cad_digits(dir.y)) }
+    if color != 0 { cad_write_byte(mut w, color) }
+    // The text is measured turned as the file holds it, in 15 digits.
+    let way = cad_turn(rotation)
+    if masked {
+        cad_write_number(mut w, 1.25)
+        cad_add_box(mut bounds, layout.mask, at, way, height*0.25)
+    }
+    cad_add_box(mut bounds, layout.ink, at, way)
+    if w.collect {
+        cad_compact_layout(mut layout)
+        w.capacity += layout.bytes.cap()
+        w.geometry.labels.push(CadDimLabel { value: value.clone(), middle: at, dir, height, rotation, layout })
+    }
+}
+
+priv fn cad_tick_at(mut w: CadFile, mut bounds: GeoBox, block: str, tip: GeoPoint,
+    size: f64, turn: f64, weight: f64, way: GeoPoint) {
+    cad_write_number(mut w, weight)
+    cad_write_name(mut w, block)
+    cad_write_point(mut w, tip)
+    cad_write_number(mut w, size)
+    cad_write_byte(mut w, cad_flag(cad_round(turn) != 0.0, 1))
+    if cad_round(turn) != 0.0 { cad_write_number(mut w, turn) }
+    // The stroke runs across the corners of a square around the tip. The
+    // extents keep every digit of its corners, so sum them in this order.
+    let wide = if block == "_Oblique" { 0.0 } else { 0.15*size/2.0/2.0f64.sqrt() }
+    let half = GeoPoint { x: way.x*(0.5*size)+(-way.y)*(0.5*size), y: way.y*(0.5*size)+way.x*(0.5*size) }
+    let edge = GeoPoint { x: (way.x+way.y)*wide, y: (way.y-way.x)*wide }
+    let shape: Vec<GeoPoint> = []
+    for (end, side) in [(-1.0f64, 1.0f64), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let point = cad_shift(cad_shift(tip, half, end), edge, side)
+        cad_include(mut bounds, point)
+        if w.collect { shape.push(point) }
+    }
+    if w.collect { w.geometry.arrows.push(move shape); w.geometry.ticks.push((tip, size, turn)) }
+}
+
+// A filled arrowhead. Its outline follows the dimension line, and the corners
+// of its SOLID the direction measured, which can run the other way.
+priv fn cad_solid_at(mut w: CadFile, mut bounds: GeoBox, tip: GeoPoint, base: GeoPoint, side: GeoPoint, across: GeoPoint, half: f64) {
+    let left = cad_shift(base, across, half)
+    let right = cad_shift(base, across, -half)
+    if w.collect {
+        w.geometry.arrows.push([tip, cad_shift(base, side, half), cad_shift(base, side, -half)])
+        w.geometry.solids.push((left, right, tip))
+    }
+    for corner in [left, right, tip] { cad_dim_point(mut w, mut bounds, corner) }
+}
+
+priv fn cad_read_angle(angle: f64) -> f64 {
+    let rotation = angle%360.0
+    if rotation > 180.0 { rotation -= 360.0 }
+    if rotation <= -180.0 { rotation += 360.0 }
+    if rotation > 90.0 { rotation -= 180.0 } else if rotation <= -90.0 { rotation += 180.0 }
+    rotation
+}

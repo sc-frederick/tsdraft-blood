@@ -1,0 +1,579 @@
+namespace tsdraft
+
+@derive(Copy)
+priv struct CurvePoint {
+    priv x: f64
+    priv y: f64
+}
+
+priv fn curve_number(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn curve_point(data: [u8], at: u64) -> CurvePoint {
+    CurvePoint { x: curve_number(data, at), y: curve_number(data, at + 8) }
+}
+
+priv fn curve_write(mut out: [u8], at: u64, value: f64) {
+    std.bytes.store_u64_le_slice(mut out, at, value.to_bits())
+}
+
+priv fn CurvePoint.write(p: CurvePoint, mut out: [u8], at: u64) {
+    curve_write(mut out, at, p.x)
+    curve_write(mut out, at + 8, p.y)
+}
+
+@derive(Copy)
+priv struct CurveEllipse {
+    priv center: CurvePoint
+    priv major: CurvePoint
+    priv ratio: f64
+}
+
+priv fn CurveEllipse.point(e: CurveEllipse, t: f64) -> CurvePoint {
+    let (s, c) = geometry_sin_cos(t)
+    CurvePoint {
+        x: e.center.x + e.major.x * c - e.major.y * e.ratio * s,
+        y: e.center.y + e.major.y * c + e.major.x * e.ratio * s
+    }
+}
+
+priv fn curve_include(mut box: [f64], p: CurvePoint) {
+    box[0] = std.f64.min(box[0], p.x)
+    box[1] = std.f64.min(box[1], p.y)
+    box[2] = std.f64.max(box[2], p.x)
+    box[3] = std.f64.max(box[3], p.y)
+}
+
+priv fn curve_ellipse(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() != 64 || out.len() < 16 { return 0 }
+    let e = CurveEllipse {
+        center: curve_point(data, 8), major: curve_point(data, 24), ratio: curve_number(data, 40)
+    }
+    let start = curve_number(data, 48)
+    if data[0] == 1 {
+        e.point(start).write(mut out, 0)
+        return 16
+    }
+    if out.len() < 32 { return 0 }
+    let whole = data[0] == 2
+    let tau = 2.0 * std.f64.PI
+    let from = if whole { 0.0 } else { start.rem_euclid(tau) }
+    let sweep = curve_number(data, 56).rem_euclid(tau) - from
+    if sweep <= 0.0 { sweep += tau }
+    let inf = std.f64.INFINITY
+    let box = [inf, inf, -inf, -inf]
+    if !whole {
+        curve_include(mut box, e.point(from))
+        curve_include(mut box, e.point(from + sweep))
+    }
+    // The derivative of each coordinate vanishes twice per revolution.
+    let tx = js_atan2(-e.major.y * e.ratio, e.major.x)
+    let ty = js_atan2(e.major.x * e.ratio, e.major.y)
+    for t in [tx, tx + std.f64.PI, ty, ty + std.f64.PI] {
+        let on = (t - from).rem_euclid(tau)
+        if whole || on <= sweep { curve_include(mut box, e.point(from + on)) }
+    }
+    for i in 0..4 { curve_write(mut out, i * 8, box[i]) }
+    32
+}
+
+// Homogeneous coordinates throughout evaluation, subdivision and insertion.
+@derive(Copy)
+priv struct CurvePole {
+    priv x: f64
+    priv y: f64
+    priv w: f64
+}
+
+priv fn CurvePole.blend(p: CurvePole, q: CurvePole, f: f64) -> CurvePole {
+    CurvePole {
+        x: (1.0 - f) * p.x + f * q.x,
+        y: (1.0 - f) * p.y + f * q.y,
+        w: (1.0 - f) * p.w + f * q.w
+    }
+}
+
+priv fn CurvePole.project(p: CurvePole) -> CurvePoint {
+    CurvePoint { x: p.x / p.w, y: p.y / p.w }
+}
+
+// de Boor at a single parameter if j = 0. Otherwise take the blossom
+// at a repeated d-j times and b repeated j times for Bézier pole j.
+priv fn curve_blossom(knots: [f64], poles: [CurvePole], d: u64, span: u64, a: f64, b: f64, j: u64) -> CurvePole {
+    let row = [poles[span - d]; 12]
+    for k in 1..=d { row[k] = poles[span - d + k] }
+    for r in 1..=d {
+        let t = if r <= d - j { a } else { b }
+        let k = d
+        while k >= r {
+            let i = span - d + k
+            let width = knots[i + d - r + 1] - knots[i]
+            let f = if width == 0.0 { 0.0 } else { (t - knots[i]) / width }
+            row[k] = row[k - 1].blend(row[k], f)
+            k -= 1
+        }
+    }
+    row[d]
+}
+
+priv struct CurvePiece {
+    priv poles: [CurvePole; 12]
+}
+
+priv fn CurvePiece.split(part: CurvePiece, d: u64) -> (CurvePiece, CurvePiece) {
+    let row = part.poles
+    let left = CurvePiece { poles: row }
+    let right = CurvePiece { poles: row }
+    for r in 1..=d {
+        for i in 0..=(d - r) {
+            let a = row[i]
+            let b = row[i + 1]
+            row[i] = CurvePole {
+                x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, w: (a.w + b.w) / 2.0
+            }
+        }
+        left.poles[r] = row[0]
+        right.poles[d - r] = row[d - r]
+    }
+    (left, right)
+}
+
+priv fn CurvePole.value(p: CurvePole, side: u64, sign: f64) -> f64 {
+    let coordinate = if side % 2 == 0 { p.x } else { p.y }
+    sign * coordinate / p.w
+}
+
+// Each side has a separate budget of 64 de Casteljau cuts per piece.
+// Visit the right half first to take the same hull when that budget runs out.
+priv fn CurvePiece.bound(piece: CurvePiece, d: u64, side: u64, initial: f64, tolerance: f64, mut stack: Vec<CurvePiece>) -> f64 {
+    let sign = if side < 2 { -1.0 } else { 1.0 }
+    let best = sign * initial
+    let cuts: u64 = 0
+    stack.push(CurvePiece { poles: piece.poles })
+    loop {
+        let part: CurvePiece = try { stack.pop()? } catch { NotFound {} => break }
+        let first = part.poles[0].value(side, sign)
+        let last = part.poles[d].value(side, sign)
+        let ends = std.f64.max(first, last)
+        let reach = ends
+        for k in 1..d {
+            reach = std.f64.max(reach, part.poles[k].value(side, sign))
+        }
+        if reach <= best { continue }
+        best = std.f64.max(best, ends)
+        if reach - best <= tolerance || cuts >= 64 {
+            best = reach
+        } else {
+            cuts += 1
+            let (left, right) = part.split(d)
+            stack.push(move left)
+            stack.push(move right)
+        }
+    }
+    sign * best
+}
+
+priv fn curve_box(knots: [f64], poles: [CurvePole], d: u64, tolerance: f64, mut out: [u8]) -> u32 {
+    if out.len() < 32 { return 0 }
+    let inf = std.f64.INFINITY
+    let box = [inf, inf, -inf, -inf]
+    // Seed with every endpoint before refinement. Recompute the two ends
+    // on the second pass instead of keeping all the pieces in memory.
+    for i in d..poles.len() {
+        let a = knots[i]
+        let b = knots[i + 1]
+        if b <= a { continue }
+        curve_include(mut box, curve_blossom(knots, poles, d, i, a, b, 0).project())
+        curve_include(mut box, curve_blossom(knots, poles, d, i, a, b, d).project())
+    }
+    if box[0] == inf {
+        out[0] = 0
+        return 1
+    }
+    let stack: Vec<CurvePiece> = []
+    for i in d..poles.len() {
+        let a = knots[i]
+        let b = knots[i + 1]
+        if b <= a { continue }
+        let piece = CurvePiece { poles: [poles[i]; 12] }
+        for j in 0..=d { piece.poles[j] = curve_blossom(knots, poles, d, i, a, b, j) }
+        for side in 0..4 {
+            box[side] = piece.bound(d, side, box[side], tolerance, mut stack)
+        }
+    }
+    for i in 0..4 { curve_write(mut out, i * 8, box[i]) }
+    32
+}
+
+// Insert one knot in place, walking backwards so both old poles remain available.
+priv fn curve_insert(mut knots: Vec<f64>, mut poles: Vec<CurvePole>, d: u64, u: f64, k: u64) {
+    let i = poles.len()
+    let last = poles[i - 1]
+    poles.push(last)
+    while i > k - d {
+        if i > k {
+            poles[i] = poles[i - 1]
+        } else {
+            let f = (u - knots[i]) / (knots[i + d] - knots[i])
+            poles[i] = poles[i - 1].blend(poles[i], f)
+        }
+        i -= 1
+    }
+    i = knots.len()
+    knots.push(u)
+    while i > k + 1 {
+        knots[i] = knots[i - 1]
+        i -= 1
+    }
+    knots[i] = u
+}
+
+priv fn curve_clamp(mut knots: Vec<f64>, mut poles: Vec<CurvePole>, d: u64, mut out: [u8]) -> u32 {
+    let a = knots[d]
+    let b = knots[poles.len()]
+    if b <= a { return 0 }
+    let left: u64 = 0
+    let right: u64 = 0
+    let start = d
+    let end = poles.len()
+    for i in 0..knots.len() {
+        if knots[i] == a {
+            left += 1
+            start = i
+        }
+        if knots[i] == b {
+            if right == 0 { end = i }
+            right += 1
+        }
+    }
+    while left <= d {
+        curve_insert(mut knots, mut poles, d, a, start)
+        start += 1
+        end += 1
+        left += 1
+    }
+    while right <= d {
+        curve_insert(mut knots, mut poles, d, b, end - 1)
+        right += 1
+    }
+    // Drop the knots and poles outside the two clamped ends.
+    let first = start - d
+    let count = end - first
+    let offset = 8 * (count + d + 1)
+    let size = offset + 24 * count
+    if out.len() < size { return 0 }
+    for i in 0..(count + d + 1) { curve_write(mut out, 8 * i, knots[first + i]) }
+    for i in 0..count {
+        let p = poles[first + i]
+        p.project().write(mut out, offset + 24 * i)
+        curve_write(mut out, offset + 24 * i + 16, p.w)
+    }
+    size.to_u32()
+}
+
+priv fn curve_spline(data: [u8], mut out: [u8]) -> u32 {
+    let d = data[1].to_u64()
+    let fixed = 16 + 8 * (d + 1)
+    if d < 1 || d > 11 || data.len() < fixed || (data.len() - fixed) % 32 != 0 { return 0 }
+    let n = (data.len() - fixed) / 32
+    if n <= d || n > 32767 { return 0 }
+    let mode = data[0]
+    let parameter = curve_number(data, 8)
+    let knots: Vec<f64> = []
+    let poles: Vec<CurvePole> = []
+    for i in 0..(n + d + 1) {
+        let t = curve_number(data, 16 + 8 * i)
+        if mode != 4 && i > 0 && t < knots[i - 1] { return 0 }
+        knots.push(t)
+    }
+    for i in 0..n {
+        let at = 16 + 8 * knots.len() + 24 * i
+        let p = curve_point(data, at)
+        let w = curve_number(data, at + 16)
+        // Convex hull bounds require positive weights that stay nonzero when blended.
+        if mode == 5 && w < 2.2250738585072014e-308 { return 0 }
+        poles.push(CurvePole { x: p.x * w, y: p.y * w, w: w })
+    }
+    if mode == 4 {
+        if n != d + 1 || out.len() < 16 { return 0 }
+        curve_blossom(knots, poles, d, d, parameter, parameter, 0).project().write(mut out, 0)
+        return 16
+    }
+    if mode == 5 { return curve_box(knots, poles, d, parameter, mut out) }
+    curve_clamp(mut knots, mut poles, d, mut out)
+}
+
+priv fn CurvePoint.length(p: CurvePoint) -> f64 {
+    // Match the scaled two-argument Math.hypot used for chord lengths.
+    let scale = std.f64.max(p.x.abs(), p.y.abs())
+    if scale == 0.0 { return 0.0 }
+    let x = p.x / scale
+    let y = p.y / scale
+    (x * x + y * y).sqrt() * scale
+}
+
+priv fn CurvePoint.minus(p: CurvePoint, q: CurvePoint) -> CurvePoint {
+    CurvePoint { x: p.x - q.x, y: p.y - q.y }
+}
+
+// The Thomas solve shares one elimination for both coordinates and, for a
+// closed fit, the auxiliary right-hand side z of the cyclic correction.
+@derive(Copy)
+priv struct CurveRow {
+    priv before: f64
+    priv own: f64
+    priv next: f64
+    priv value: CurvePoint
+    priv z: f64 = 0.0
+}
+
+priv fn curve_solve(mut rows: Vec<CurveRow>) {
+    for i in 1..rows.len() {
+        let prev = rows[i - 1]
+        let w = rows[i].before / prev.own
+        rows[i].own -= w * prev.next
+        rows[i].value.x -= w * prev.value.x
+        rows[i].value.y -= w * prev.value.y
+        rows[i].z -= w * prev.z
+    }
+    let i = rows.len() - 1
+    let divisor = rows[i].own
+    rows[i].value.x /= divisor
+    rows[i].value.y /= divisor
+    rows[i].z /= divisor
+    while i > 0 {
+        let next = rows[i]
+        i -= 1
+        let r = rows[i]
+        rows[i].value.x = (r.value.x - r.next * next.value.x) / r.own
+        rows[i].value.y = (r.value.y - r.next * next.value.y) / r.own
+        rows[i].z = (r.z - r.next * next.z) / r.own
+    }
+}
+
+// Solve for the common tangent that makes the cubic smooth to second
+// derivative at the join. The ring repeats its first point at the end.
+priv fn curve_join(points: [CurvePoint], knots: [f64]) -> CurvePoint {
+    let m = points.len() - 1
+    let rows: Vec<CurveRow> = []
+    for i in 0..m {
+        let prev = if i == 0 { m - 1 } else { i - 1 }
+        let a = knots[prev + 4] - knots[prev + 3]
+        let b = knots[i + 4] - knots[i + 3]
+        let u = points[i].minus(points[prev])
+        let v = points[i + 1].minus(points[i])
+        let value = CurvePoint {
+            x: 3.0 * ((b / a) * u.x + (a / b) * v.x),
+            y: 3.0 * ((b / a) * u.y + (a / b) * v.y)
+        }
+        rows.push(CurveRow { before: b, own: 2.0 * (a + b), next: a, value: value })
+    }
+    // Remove the corners and apply Sherman-Morrison to the first solution.
+    let corner = rows[0].before
+    let last = rows[m - 1].next
+    let gamma = -rows[0].own
+    rows[0].own -= gamma
+    rows[0].z = gamma
+    rows[m - 1].own -= (last * corner) / gamma
+    rows[m - 1].z = last
+    curve_solve(mut rows)
+    let first = rows[0]
+    let tail = rows[m - 1]
+    let shared = 1.0 + first.z + (corner * tail.z) / gamma
+    let fx = (first.value.x + (corner * tail.value.x) / gamma) / shared
+    let fy = (first.value.y + (corner * tail.value.y) / gamma) / shared
+    CurvePoint { x: first.value.x - fx * first.z, y: first.value.y - fy * first.z }
+}
+
+// Evaluate the four cubic basis functions at a knot. The last is zero.
+priv fn curve_interior(knots: [f64], span: u64, p: CurvePoint) -> CurveRow {
+    let basis: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let t = knots[span]
+    for j in 1..=3 {
+        let saved = 0.0
+        for r in 0..j {
+            let right = knots[span + r + 1] - t
+            let left = t - knots[span + 1 - j + r]
+            let term = basis[r] / (right + left)
+            basis[r] = saved + right * term
+            saved = left * term
+        }
+        basis[j] = saved
+    }
+    CurveRow { before: basis[0], own: basis[1], next: basis[2], value: p }
+}
+
+priv fn curve_endpoint(p: CurvePoint, tangent: CurvePoint, pace: f64, a: f64, b: f64, start: bool) -> CurveRow {
+    let length = tangent.length()
+    if length > 0.0 {
+        let f = if start { a / 3.0 } else { -a / 3.0 }
+        let value = CurvePoint {
+            x: p.x + f * ((tangent.x / length) * pace),
+            y: p.y + f * ((tangent.y / length) * pace)
+        }
+        return CurveRow { before: 0.0, own: 1.0, next: 0.0, value: value }
+    }
+    // A missing or zero tangent requests a natural (zero bend) end.
+    CurveRow {
+        before: if start { 0.0 } else { 1.0 / b },
+        own: -(1.0 / a + 1.0 / b),
+        next: if start { 1.0 / b } else { 0.0 },
+        value: CurvePoint { x: -p.x / a, y: -p.y / a }
+    }
+}
+
+priv fn curve_fit(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 72 || (data.len() - 40) % 16 != 0 || data[1] > 2 || data[2] > 1 { return 0 }
+    let count = (data.len() - 40) / 16
+    let closed = data[2] == 1
+    let n = count - 1 + data[2].to_u64()
+    let offset = (n + 7) * 8
+    let size = offset + 16 * (n + 3 + data[2].to_u64())
+    if count > 32767 || out.len() < size { return 0 }
+    let points: Vec<CurvePoint> = []
+    for i in 0..count { points.push(curve_point(data, 40 + 16 * i)) }
+    if closed {
+        let first = points[0]
+        points.push(first)
+    }
+    let chords = 0.0
+    let t = 0.0
+    let knots: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    for i in 1..=n {
+        let chord = points[i].minus(points[i - 1]).length()
+        chords += chord
+        let step = if data[1] == 0 { chord } else if data[1] == 1 { chord.sqrt() } else { 1.0 }
+        t += step
+        knots.push(t)
+    }
+    for _ in 0..3 { knots.push(t) }
+    let pace = if t > 0.0 { chords / t } else { 1.0 }
+    let start = curve_point(data, 8)
+    let end = curve_point(data, 24)
+    if closed {
+        start = curve_join(points, knots)
+        end = start
+        start.write(mut out, size - 16)
+    }
+    let rows: Vec<CurveRow> = []
+    rows.push(curve_endpoint(points[0], start, pace, knots[4], knots[5], true))
+    for i in 1..n { rows.push(curve_interior(knots, i + 3, points[i])) }
+    rows.push(curve_endpoint(points[n], end, pace, t - knots[n + 2], t - knots[n + 1], false))
+    curve_solve(mut rows)
+    for i in 0..knots.len() { curve_write(mut out, i * 8, knots[i]) }
+    points[0].write(mut out, offset)
+    for i in 0..rows.len() { rows[i].value.write(mut out, offset + 16 * (i + 1)) }
+    points[n].write(mut out, offset + 16 * (n + 2))
+    size.to_u32()
+}
+
+/// The first eight bytes hold mode and options. All numbers following
+/// them are little-endian doubles. 1/2/3: ellipse point, whole box, arc
+/// box (center, major, ratio, start, end). 4/5/6: spline point on one
+/// span, box, clamp (degree in byte 1, then parameter, knots, XYW triples).
+/// 7: cubic fit (spacing and closed in bytes 1 and 2, two tangents, points).
+/// An empty box returns one byte. Zero requests the reference fallback.
+@export("tsdraft_curves")
+pub fn curves(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 8 || data.len() % 8 != 0 || data.len() > 16 + 8 * 12 + 32 * 32767 { return 0 }
+    for i in 1..(data.len() / 8) {
+        if !(curve_number(data, 8 * i).abs() < 1e100) { return 0 }
+    }
+    if data[0] == 7 { return curve_fit(data, mut out) }
+    if data[0] >= 1 && data[0] <= 3 { return curve_ellipse(data, mut out) }
+    if data[0] >= 4 && data[0] <= 6 { return curve_spline(data, mut out) }
+    0
+}
+
+test "a quadratic Bézier bulges halfway to its middle pole" {
+    let data = [0u8; 136]
+    data[0] = 4
+    data[1] = 2
+    curve_write(mut data, 8, 0.5)
+    for i in 3..6 { curve_write(mut data, 16 + 8 * i, 1.0) }
+    for i in 0..3 {
+        curve_write(mut data, 64 + 24 * i, i.to_f64())
+        curve_write(mut data, 80 + 24 * i, 1.0)
+    }
+    curve_write(mut data, 96, 6.0)
+    let out = [0u8; 32]
+    assert curves(data, mut out) == 16
+    assert curve_number(out, 0) == 1.0 && curve_number(out, 8) == 3.0
+    data[0] = 5
+    assert curves(data, mut out) == 32
+    assert curve_number(out, 16) == 2.0 && curve_number(out, 24) == 3.0
+    assert curves(data[0..128], mut out) == 0
+    assert curves(data, mut out[0..31]) == 0
+    data[1] = 12
+    assert curves(data, mut out) == 0
+}
+
+test "ellipse point supports large parameters without losing ordinary angles" {
+    let angles: [f64; 8] = [-800000.0, -1.0, -0.0, 0.1, 1.5, 3.14, 5.0, 800000.0]
+    for angle in angles {
+        let (s, c) = geometry_sin_cos(angle)
+        assert s.to_bits() == js_sin(angle).to_bits()
+        assert c.to_bits() == js_cos(angle).to_bits()
+    }
+    let data = [0u8; 64]
+    let out = [0u8; 16]
+    data[0] = 1
+    curve_write(mut data, 24, 4.0)
+    curve_write(mut data, 40, 1.0)
+    curve_write(mut data, 48, 1e75)
+    assert curves(data, mut out) == 16
+    assert (curve_number(out, 0) + 2.993060690500129).abs() < 1e-14
+}
+
+test "an ellipse arc crosses the positive x axis" {
+    let data = [0u8; 64]
+    let out = [0u8; 32]
+    data[0] = 3
+    curve_write(mut data, 24, 4.0)
+    curve_write(mut data, 40, 0.5)
+    curve_write(mut data, 48, -std.f64.PI / 2.0)
+    curve_write(mut data, 56, std.f64.PI / 2.0)
+    assert curves(data, mut out) == 32
+    assert curve_number(out, 0).abs() < 1e-14
+    assert curve_number(out, 8) == -2.0 && curve_number(out, 24) == 2.0
+    assert curve_number(out, 16) == 4.0
+    data[0] = 2
+    assert curves(data, mut out) == 32 && curve_number(out, 0) == -4.0
+    data[0] = 1
+    assert curves(data, mut out) == 16 && curve_number(out, 8) == -2.0
+    curve_write(mut data, 8, std.f64.NAN)
+    assert curves(data, mut out) == 0
+}
+
+test "clamping trims both exterior spans" {
+    let data = [0u8; 136]
+    data[0] = 6
+    data[1] = 2
+    for i in 0..6 { curve_write(mut data, 16 + 8 * i, i.to_f64()) }
+    for i in 0..3 {
+        curve_write(mut data, 64 + 24 * i, i.to_f64())
+        curve_write(mut data, 80 + 24 * i, 1.0)
+    }
+    let out = [0u8; 120]
+    assert curves(data, mut out) == 120
+    assert curve_number(out, 0) == 2.0 && curve_number(out, 40) == 3.0
+    assert curve_number(out, 48) == 0.5 && curve_number(out, 96) == 1.5
+    assert curves(data, mut out[0..119]) == 0
+    curve_write(mut data, 32, 4.0)
+    assert curves(data, mut out) == 0
+}
+
+test "a natural fit to two points is straight" {
+    let data = [0u8; 72]
+    data[0] = 7
+    curve_write(mut data, 56, 3.0)
+    curve_write(mut data, 64, 4.0)
+    let out = [0u8; 128]
+    assert curves(data, mut out) == 128
+    assert curve_number(out, 32) == 5.0
+    assert (curve_number(out, 80) - 1.0).abs() < 1e-14
+    assert (curve_number(out, 96) - 2.0).abs() < 1e-14
+    assert curves(data, mut out[0..127]) == 0
+    assert curves(data[0..56], mut out) == 0
+}

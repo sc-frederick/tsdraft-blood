@@ -1,0 +1,240 @@
+namespace tsdraft
+
+priv const CAD_RAD: f64 = std.f64.PI/180.0
+
+priv struct CadSweep {
+    priv center: GeoPoint,
+    priv first: GeoPoint,
+    priv second: GeoPoint,
+    priv start: f64,
+    priv sweep: f64,
+    priv radius: f64,
+    priv measured: f64,
+    priv angular: bool,
+}
+
+priv fn cad_bearing(center: GeoPoint, pt: GeoPoint) -> f64 {
+    let degrees = js_atan2(pt.y-center.y, pt.x-center.x)/CAD_RAD
+    if degrees < 0.0 { degrees+360.0 } else { degrees }
+}
+
+priv fn cad_polar(center: GeoPoint, degrees: f64, radius: f64) -> GeoPoint {
+    cad_shift(center, cad_direction(degrees), radius)
+}
+
+priv fn cad_sweep(e: std.json.DocNode) -> CadSweep fails { DrawingError } {
+    let angular = cad_str(e, "kind") == "angular-dimension"
+    let center = cad_rounded(cad_point(e, if angular { "vertex" } else { "center" }))
+    let at = cad_rounded(cad_point(e, "at"))
+    let radius = cad_round(cad_num(e, "radius"))
+    let first = if angular { cad_rounded(cad_point(e, "from")) }
+        else { cad_rounded(cad_polar(center, cad_round(cad_num(e, "startAngle")), radius)) }
+    let second = if angular { cad_rounded(cad_point(e, "to")) }
+        else { cad_rounded(cad_polar(center, cad_round(cad_num(e, "endAngle")), radius)) }
+    let start = cad_bearing(center, first)
+    let finish = cad_bearing(center, second)
+    if angular && author_turn(cad_bearing(center, at)-start) > author_turn(finish-start) {
+        let old = first
+        first = second
+        second = old
+        let angle = start
+        start = finish
+        finish = angle
+    }
+    let sweep = author_turn(finish-start)
+    radius = js_hypot(first.x-center.x, first.y-center.y)
+    if sweep == 0.0 || radius == 0.0 { fail drawing_error("Invalid dimension arc") }
+    let measured = if angular { sweep*CAD_RAD } else { radius*sweep*CAD_RAD }
+    CadSweep { angular, center, first, second, radius, start, sweep, measured }
+}
+
+priv fn cad_angle_label(radians: f64, s: std.json.DocNode) -> str fails { DrawingError } {
+    let places = cad_num(s, "anglePrecision")
+    if places < 0.0 || places > 8.0 || places.round() != places { fail drawing_error("Invalid angle precision") }
+    cad_angle_text(radians, cad_str(s, "angleUnits", "degrees"), places.to_u64(), cad_str(s, "suppressAngleZeros"))
+}
+
+priv fn cad_angle_text(radians: f64, unit: str, precision: u64, zeros: str) -> str {
+    let degrees = radians/CAD_RAD
+    if unit == "degrees-minutes-seconds" {
+        if precision == 0 { return "${std.text.fmt_f64_fixed(degrees+cad_tolerance(degrees), 0)}°" }
+        if precision <= 2 {
+            let t = degrees*60.0
+            let n = (t+cad_tolerance(t)).round().to_u64()
+            return "${n/60}°${n%60}'"
+        }
+        let decimals = std.num.max(4u64, precision)-4
+        let factor: u64 = 1
+        for _ in 0..decimals { factor *= 10 }
+        let t = degrees*3600.0*factor.to_f64()
+        let n = (t+cad_tolerance(t)).round().to_u64()
+        let whole = n/factor
+        let seconds = (whole%60).to_f64()+(n%factor).to_f64()/factor.to_f64()
+        return "${whole/3600}°${whole/60%60}'${std.text.fmt_f64_fixed(seconds, decimals)}\""
+    }
+    let value = if unit == "grads" { degrees*400.0/360.0 } else if unit == "radians" { radians } else { degrees }
+    let mark = if unit == "grads" { "g" } else if unit == "radians" { "r" } else { "°" }
+    let text = cad_decimal(value, precision, zeros)
+    "$text$mark"
+}
+
+priv fn cad_arc_foot(a: CadSweep, pt: GeoPoint, degrees: f64, reach: f64, parallel: bool) -> GeoPoint {
+    if !parallel { return cad_polar(a.center, degrees, reach) }
+    let bisector = cad_direction(a.start+a.sweep/2.0)
+    if reach < a.radius { return cad_shift(pt, bisector, reach-a.radius) }
+    let along = cad_dot(a.center, pt, bisector)
+    let x = pt.x-a.center.x
+    let y = pt.y-a.center.y
+    cad_shift(pt, bisector, -along+(along*along-(x*x+y*y)+reach*reach).sqrt())
+}
+
+priv fn cad_arc_extension(a: CadSweep, pt: GeoPoint, foot: GeoPoint, degrees: f64, reach: f64, offset: f64, beyond: f64) -> (GeoPoint, GeoPoint) {
+    if a.angular {
+        let r = js_hypot(pt.x-a.center.x, pt.y-a.center.y)
+        let sign: f64 = if reach > r { 1.0 } else { -1.0 }
+        return (cad_polar(a.center, degrees, r+sign*offset), cad_polar(a.center, degrees, reach+sign*beyond))
+    }
+    let length = js_hypot(foot.x-pt.x, foot.y-pt.y)
+    let way = if length > 0.0 { GeoPoint { x: (foot.x-pt.x)/length, y: (foot.y-pt.y)/length } } else { cad_direction(a.start) }
+    (cad_shift(pt, way, offset), cad_shift(foot, way, beyond))
+}
+
+// The points that bound a piece of an arc: its ends, and its points furthest
+// along each axis.
+priv fn cad_arc_points(center: GeoPoint, radius: f64, start: f64, end: f64) -> Vec<GeoPoint> {
+    let out: Vec<GeoPoint> = []
+    for angle in [start, end, 0.0, 90.0, 180.0, 270.0] {
+        if angle == start || angle == end || author_turn(angle-start) <= author_turn(end-start) {
+            out.push(cad_polar(center, angle, radius))
+        }
+    }
+    out
+}
+
+priv fn cad_arc_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, face: CadStyle, number: u64, who: str) -> CadPicture fails { DrawingError } {
+    let a = cad_sweep(e)?
+    let at = cad_rounded(cad_point(e, "at"))
+    let reach = js_hypot(at.x-a.center.x, at.y-a.center.y)
+    cad_positive(reach, "dimension arc radius")?
+    let middle = a.start+a.sweep/2.0
+    let parallel = !a.angular && a.sweep < 90.0-1e-6/CAD_RAD
+    let inside = parallel && reach < a.radius
+    let center = if inside { cad_polar(a.center, middle, reach-a.radius) } else { a.center }
+    let radius = if inside { a.radius } else { reach }
+    let first = cad_arc_foot(a, a.first, a.start, reach, parallel)
+    let second = cad_arc_foot(a, a.second, a.start+a.sweep, reach, parallel)
+    let start = if a.angular { a.start } else { cad_bearing(center, first) }
+    let sweep = if a.angular { a.sweep } else { author_turn(cad_bearing(center, second)-start) }
+    let finish = start+sweep
+    let measured = if a.angular { a.measured } else { a.measured*cad_round(cad_num(s, "measurementScale", 1.0)) }
+    let printed = if a.angular { cad_angle_label(measured, s)? } else { cad_measure(measured, s)? }
+    let prefix = cad_str(s, "prefix")
+    let suffix = cad_str(s, "suffix")
+    let (words, lower) = cad_dim_words(e, "$prefix$printed$suffix")
+    // Words below the arc are a second line of the one text, which stands on it.
+    let below = lower.is_some()
+    let label = if lower is .Some(line) { "\\A1;$words\\P$line" } else { "\\A1;$words" }
+    let scale = cad_round(cad_num(e, "scale", cad_num(s, "scale", 1.0)))
+    let height = cad_round(cad_num(s, "textHeight"))*scale
+    let size = cad_round(cad_num(s, "arrowSize"))*scale
+    let gap = cad_round(cad_num(s, "textGap"))*scale
+    let offset = cad_round(cad_num(s, "extensionOffset"))*scale
+    let beyond = cad_round(cad_num(s, "extensionBeyond"))*scale
+    let layout = cad_layout(face, label, CadNote { flags: 1, height, align: 1, down: 1 })?
+    let half = (layout.frame.high.y-layout.frame.low.y)/2.0
+    let width = layout.widest
+    let block = cad_tick(s)?
+    let tick = block != ""
+    let symbol = if a.angular { "none" } else { cad_str(s, "arcSymbol", "before") }
+    let before = if symbol == "before" { 3.6*half } else { 0.0 }
+    let centered = cad_str(e, "textPlacement", cad_str(s, "textPlacement")) == "centered"
+    let room = radius*sweep*CAD_RAD > width+2.0*before+2.0*gap+(if tick { 0.0 } else { 2.0*size })
+    // Closed marks also turn when the style lets a text move out.
+    let turns = centered || (!tick && cad_str(s, "textFit", "inside") != "inside")
+    let flipped = size > 0.0 && turns && !room
+    let sc = 2.0*js_asin(std.f64.min(1.0, size/(2.0*radius)))/CAD_RAD
+    let chord: f64 = if tick { 0.0 } else { sc }
+    let rotation = cad_read_angle(middle-90.0)
+    let dir = cad_direction(rotation)
+    let up = cad_above(rotation, dir)
+    let mid = cad_polar(center, middle, radius)
+    let text = if centered || below { mid } else { cad_shift(mid, up, gap+half) }
+    let name = "*D$number"
+    let layer = cad_str(e, "layer")
+    let record = cad_hash("dimension-picture:", "$who/record")
+    let begin = cad_hash("dimension-picture:", "$who/begin")
+    let end = cad_hash("dimension-picture:", "$who/end")
+    cad_write_claim(mut w, record)
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_open_block(mut w, begin, record, name, false, 1)
+    let bounds = cad_empty()
+    let weight = cad_dim_weight(s, "dimensionLineweight")
+    for (pt, foot, angle, part) in [(a.first, first, a.start, "extension-1"), (a.second, second, a.start+a.sweep, "extension-2")] {
+        let (from, to) = cad_arc_extension(a, pt, foot, angle, reach, offset, beyond)
+        cad_dim_part(mut w, 40, who, part, record, layer)
+        cad_write_number(mut w, cad_dim_weight(s, "extensionLineweight"))
+        if w.collect { w.geometry.extensions.push((from, to)) }
+        cad_dim_point(mut w, mut bounds, from)
+        cad_dim_point(mut w, mut bounds, to)
+    }
+    let arcs: Vec<(GeoPoint, f64, f64, f64)> = []
+    if flipped {
+        arcs.push((center, radius, start-chord-sc, start-chord))
+        arcs.push((center, radius, finish+chord, finish+chord+sc))
+        arcs.push((center, radius, start, finish))
+    } else if centered && !below {
+        let left = js_asin(std.f64.min(1.0, (gap+width/2.0+before)/radius))/CAD_RAD
+        let right = js_asin(std.f64.min(1.0, (gap+width/2.0)/radius))/CAD_RAD
+        let against = (((rotation-(middle-90.0))%360.0+540.0)%360.0-180.0).abs() > 90.0
+        let middle_angle = start+sweep/2.0
+        arcs.push((center, radius, start+chord, middle_angle-(if against { left } else { right })))
+        arcs.push((center, radius, middle_angle+(if against { right } else { left }), finish-chord))
+    } else { arcs.push((center, radius, start+chord, finish-chord)) }
+    if symbol == "before" {
+        let loc = cad_shift(cad_shift(text, dir, -width/2.0-2.0*half), up, -0.8*half)
+        arcs.push((loc, 1.6*half, rotation, rotation+180.0))
+    } else if symbol == "above" {
+        let lean = js_atan2(1.575, 1.5)/CAD_RAD
+        arcs.push((cad_shift(text, up, 0.025*half), 2.175*half, rotation+lean, rotation+180.0-lean))
+    }
+    let index: u64 = 1
+    for (loc, r, from, to) in arcs {
+        cad_dim_part(mut w, 41, who, "arc-$index", record, layer)
+        cad_write_number(mut w, weight)
+        cad_write_point(mut w, loc)
+        cad_write_number(mut w, r)
+        let lo = author_turn(from)
+        let hi = author_turn(to)
+        if w.collect { w.geometry.arcs.push((loc, r, lo, hi)) }
+        for angle in [lo, hi] {
+            let rounded = cad_round(angle)
+            cad_write_number(mut w, if rounded == 360.0 { 0.0 } else { rounded })
+        }
+        for point in cad_arc_points(loc, r, lo, hi) { cad_include(mut bounds, point) }
+        index += 1
+    }
+    if size > 0.0 {
+        let sign: f64 = if flipped { 1.0 } else { -1.0 }
+        for (degrees, turn, part) in [(start, sign, "arrowhead-1"), (finish, -sign, "arrowhead-2")] {
+            let tip = cad_polar(center, degrees, radius)
+            if tick {
+                let pointing = author_turn(degrees+turn*90.0)
+                cad_dim_part(mut w, 43, who, part, record, layer)
+                cad_tick_at(mut w, mut bounds, block, tip, size, pointing, weight, cad_direction(pointing))
+            } else {
+                let base = cad_polar(center, degrees-turn*chord, radius)
+                let len = js_hypot(tip.x-base.x, tip.y-base.y)
+                if len == 0.0 { fail drawing_error("Collapsed dimension arrow") }
+                let left = GeoPoint { x: (base.y-tip.y)/len, y: (tip.x-base.x)/len }
+                cad_dim_part(mut w, 42, who, part, record, layer)
+                cad_solid_at(mut w, mut bounds, tip, base, left, left, size/6.0)
+            }
+        }
+    }
+    cad_dim_part(mut w, 44, who, "text", record, layer)
+    cad_dim_label(mut w, mut bounds, s, move layout, text, dir, rotation, height, label, face.name)?
+    cad_write_close_block(mut w, end, record, false)
+    CadPicture { geometry: std.mem.replace(mut w.geometry, CadDimGeometry {}), name, record, style: cad_str(s, "name"), definition: at, text, angle: middle, measured, bounds, horizontal: false, jog: 45.0,
+        value: a.measured, width, up, line: (cad_polar(center, start, radius), cad_polar(center, finish, radius)) }
+}

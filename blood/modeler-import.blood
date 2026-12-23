@@ -1,0 +1,90 @@
+namespace tsdraft
+
+priv fn mod_kind(kind: str) -> bool {
+    kind == "3DSOLID" || kind == "REGION" || kind == "BODY"
+}
+
+priv fn mod_entity(mut o: DxJson,kind: str,result: ModResult) {
+    o.text("kind",kind.ascii_lower_str())
+    o.put("edges",result.edges)
+    if result.unread < 0 { o.flag("dataUnread",true) }
+    if result.unread > 0 { o.num("edgesUnread",result.unread.to_f64()) }
+}
+
+// DXF group 3 continues a line, group 1 finishes one. Work out caret
+// escapes separately for each group. Backslash escapes belong to display
+// text and must not change these encoded characters.
+priv fn mod_dxf(mut o: DxJson,r: DxRecord) -> bool fails { DrawingError } {
+    let text = ""
+    let inside = false
+    let stored = false
+    let ended = false
+    let units: u64 = 0
+    let complete: u64 = 0
+    for g in r.groups {
+        if g.code == 100 { inside = g.value == "AcDbModelerGeometry"; continue }
+        if !inside { continue }
+        if g.code == 290 { stored = true }
+        if g.code == 1001 { ended = true }
+        if ended || (g.code != 1 && g.code != 3) { continue }
+        let caret = false
+        for c in g.value.chars() {
+            if !caret && c == 94 { caret = true; continue }
+            let ch: u32 = c
+            if caret {
+                if c == 32 { ch = 94 }
+                else if c >= 64 && c < 128 { ch -= 64 }
+                else { text.push("^"); units += 1 }
+                caret = false
+            }
+            text.push_scalar(ch)
+            units += if ch > 65535 { 2 } else { 1 }
+        }
+        if caret { text.push("^"); units += 1 }
+        if g.code == 1 {
+            text.push("\n")
+            units += 1
+            complete = text.len()
+        }
+        if units > 1048576 { return false }
+    }
+    if complete == 0 {
+        mod_entity(mut o,r.kind,ModResult { unread: if stored { -1 } else { 0 } })
+    } else {
+        mod_entity(mut o,r.kind,mod_text(decipher_sat(text[0..complete]))?)
+    }
+    true
+}
+
+priv fn mod_chunk(field: DwValue,bytes: [u8]) -> [u8] from { bytes } fails { DrawingError } {
+    let start = field.x.to_u64()
+    let end = start+field.y.to_u64()
+    if end > bytes.len() { fail drawing_error("Incomplete DWG modeler payload") }
+    bytes[start..end]
+}
+
+// The AC1032 database keeps only the bounded payload. Build the edges
+// when geometry is requested, so a census need not expand a control net.
+priv fn mod_payload(r: DwValue,bytes: [u8]) -> Vec<u8> fails { DrawingError } {
+    if r.has("sab") { return mod_chunk(r.field("sab")?,bytes)?.to_vec() }
+    let out: Vec<u8> = []
+    for block in r.list("satBlocks") {
+        let data = mod_chunk(block.field("bytes")?,bytes)?
+        for b in data { out.push(b) }
+    }
+    out
+}
+
+priv fn mod_dwg(mut o: DxJson,db: DwDb,r: DwValue) fails { DrawingError } {
+    let result = ModResult {}
+    if db.solids.get_view(dw_handle(r.n("handle"))) is .Some(bytes) {
+        if r.n("modelerVersion") == 1.0 {
+            let text = ""
+            for b in bytes.view_of() { text.push_scalar(b.to_u32()) }
+            result = mod_text(decipher_sat(text))?
+        } else {
+            result = mod_binary(bytes.view_of())?
+        }
+    }
+    mod_entity(mut o,r.key,result)
+}

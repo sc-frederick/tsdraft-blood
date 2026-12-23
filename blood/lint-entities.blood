@@ -1,0 +1,259 @@
+namespace tsdraft
+
+priv fn lint_justify(n: std.json.DocNode, at: LintAt, paragraph: bool, index: LintIndex, mut log: LintLog) {
+    if n.get("style") is .Some(style) {
+        if !style.is_str() { lint_error(mut log,at,"undefined-text-style","a text style is named by a string") }
+        else { lint_text_style(lint_str(n,"style"),at,index,mut log) }
+    }
+    if paragraph { return }
+    lint_alignment(n,at,index,mut log)
+}
+
+priv fn lint_text_style(name: str, at: LintAt, index: LintIndex, mut log: LintLog) {
+    let key = rule_name(name, mut log)
+    let problem = rule_name_problem(name, key, RULE_TEXT_NAME, false)
+    if !problem.is_empty() { lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)}: $problem") }
+    else if key.key != "standard" {
+        if index.r12 { lint_error(mut log, at, "text-style", RULE_R12_TEXT) }
+        else if !index.names.contains("textStyle/${key.key}") {
+            lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)} is not defined. The leading CAD app puts a text that names a style it does not have in Standard, and reports nothing")
+        }
+    }
+}
+
+priv fn lint_alignment(n: std.json.DocNode, at: LintAt, index: LintIndex, mut log: LintLog) {
+    for field in ["align", "valign"] {
+        if n.get(field).is_none() { continue }
+        let value = lint_str(n, field)
+        let problem = rule_choice(field, value)
+        let plain = if field == "align" { "left" } else { "baseline" }
+        if !problem.is_empty() { lint_error(mut log, at, "text-align", problem) }
+        else if index.r12 && value != plain { lint_error(mut log, at, "text-align", RULE_R12_TEXT) }
+        else if field == "valign" && value != "baseline" && lint_str(n, "align") == "middle" {
+            lint_error(mut log, at, "text-align", RULE_MIDDLE_VERTICAL)
+        }
+    }
+}
+
+priv fn lint_mask(v: std.json.DocNode) -> str {
+    if v.is_bool() { return "" }
+    if !v.is_object() { return RULE_MASK }
+    for m in model_members(v) {
+        if m.key == "color" {
+            if !lint_int(lint_num(v, "color", 0.0), 1.0, 256.0) { return RULE_MASK }
+        } else if m.key == "offsetFactor" {
+            let x = lint_written(lint_num(v, "offsetFactor", 0.0))
+            if x < 1.0 || x > 5.0 { return RULE_MASK }
+        } else { return RULE_MASK }
+    }
+    ""
+}
+
+priv fn lint_text(n: std.json.DocNode, at: LintAt, paragraph: bool, index: LintIndex, mut log: LintLog) {
+    let i = at.entity ?? std.u64.MAX
+    if i < log.copies.len() && at.field.is_empty() && log.copies[i].units > 0 {
+        let copy = log.copies[i].clone()
+        lint_error(mut log,at,"text",copy.problem)
+        lint_justify(n,at,false,index,mut log)
+        lint_text_warnings(copy.percent,copy.code,at,mut log)
+        return
+    }
+    let value = lint_str(n, "value")
+    if paragraph {
+        if index.r12 { lint_error(mut log, at, "paragraph", RULE_R12_PARAGRAPHS); return }
+        lint_paragraph(n, value, at, index, mut log)
+        if n.get("align").is_some() { lint_error(mut log, at, "text-align", rule_choice("pAlign", lint_str(n, "align"))) }
+        if n.get("valign").is_some() { lint_error(mut log, at, "text-align", rule_choice("pValign", lint_str(n, "valign"))) }
+        lint_error(mut log, at, "paragraph", lint_option(n, "lineSpacingStyle"))
+        let spacing = lint_num(n, "lineSpacing", 1.0)
+        if spacing < 0.25 || spacing > 4.0 { lint_error(mut log, at, "paragraph", RULE_SPACING) }
+        if n.get("mask") is .Some(v) {
+            let problem = lint_mask(v)
+            if !problem.is_empty() { lint_error(mut log, at, "paragraph", problem) }
+            else if n.get("columns").is_some() && (v.as_bool() ?? true) { lint_error(mut log, at, "paragraph", RULE_PARAGRAPH_MASK_COLUMNS) }
+        }
+    } else { lint_error(mut log, at, "text", rule_text(value)) }
+    lint_justify(n, at, paragraph, index, mut log)
+    if paragraph { return }
+    lint_text_warnings(value.contains("%%"),lint_paragraph_code(value),at,mut log)
+}
+
+priv fn lint_text_warnings(percent: bool, code: bool, at: LintAt, mut log: LintLog) {
+    if percent { lint_warn(mut log, at, "text", RULE_PERCENT) }
+    if code {
+        lint_warn(mut log, at, "paragraph-code-in-text", "A single-line text prints paragraph codes literally. Use d.paragraph for formatted text or remove the codes")
+    }
+}
+
+// Single-line text prints formatting literally. A path anywhere in the
+// value suppresses the warning, even after an apparent formatting code.
+priv fn lint_paragraph_code(value: str) -> bool {
+    if !value.contains("\\") { return false }
+    let before: u32 = 32
+    let previous: u32 = 32
+    let last: u32 = 32
+    let escaped = false
+    let stack = false
+    let separator = false
+    let code = false
+    for c: u32 in value.chars() {
+        if c == '\\' {
+            let drive = last == ':' && ((previous >= 'A' && previous <= 'Z') || (previous >= 'a' && previous <= 'z'))
+            if para_space(previous) && (last == '.' || last == '\\') { return false }
+            if para_space(before) && (drive || (previous == '.' && last == '.')) { return false }
+        }
+        if escaped {
+            if c == 'P' || (previous == '{' && (c == 'L' || c == 'O' || c == 'K')) { code = true }
+            escaped = false
+            stack = c == 'S'
+            separator = false
+        } else if c == '\\' {
+            escaped = true
+            stack = false
+        } else if stack {
+            if c == ';' { code = code || separator; stack = false }
+            else if c == '/' || c == '#' || c == '^' { separator = true }
+        }
+        before = previous
+        previous = last
+        last = c
+    }
+    code
+}
+
+priv fn lint_color(v: std.json.DocNode, transparency: bool) -> bool {
+    let name = v.as_str() ?? ""
+    if name == "ByLayer" || name == "ByBlock" { return true }
+    if transparency { return lint_int(v.as_f64() ?? -1.0, 0.0, 90.0) }
+    if !v.is_array() { return lint_int(v.as_f64() ?? 0.0, 1.0, 255.0) }
+    if !model_tuple(v,3) { return false }
+    for i in 0..3 { if !lint_int(lint_xy(v, i), 0.0, 255.0) { return false } }
+    true
+}
+
+priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u64>, mut index: LintIndex, mut log: LintLog) {
+    if log.unchecked && at.id.is_none() && n.get("id").is_some() { lint_error(mut log,at,"id","An id must be a string") }
+    let named = lint_id(at, mut index, mut log)
+    let layer = lint_layer_ref(lint_str(n, "layer"), index, mut log)
+    lint_error(mut log, at, "undefined-layer", layer)
+    let before = log.diagnostics.len()
+    let collapsed = lint_geometry(n, kind, at, mut log)
+    let sound = before == log.diagnostics.len()
+    let r12 = index.r12
+    if n.get("color") is .Some(v) {
+        if !lint_color(v, false) { lint_error(mut log, at, "entity-color", RULE_ENTITY_COLOR) }
+        else if r12 && (v.as_str() ?? "") != "ByLayer" { lint_error(mut log, at, "entity-color", RULE_R12_ENTITY_COLOR) }
+        else if kind == "table" && (v.as_str() ?? "") != "ByLayer" { lint_error(mut log, at, "entity-color", RULE_TABLE_COLOR) }
+    }
+    if n.get("transparency") is .Some(v) {
+        if !lint_color(v, true) { lint_error(mut log, at, "entity-transparency", RULE_TRANSPARENCY) }
+        else if r12 && (v.as_str() ?? "") != "ByLayer" { lint_error(mut log, at, "entity-transparency", RULE_R12_ENTITY_TRANSPARENCY) }
+        else if kind == "table" && (v.as_str() ?? "") != "ByLayer" { lint_error(mut log, at, "entity-transparency", RULE_TABLE_TRANSPARENCY) }
+        else if v.is_number() {
+            if parent is .Some(id) {
+                if index.names.contains("leader-use/$id") { lint_error(mut log, at, "entity-transparency", RULE_LEADER_BLOCK_TRANSPARENCY) }
+            }
+        }
+    }
+    if r12 && kind == "polyline" && (n.get("width").is_some() || n.get("widths").is_some() ||
+        n.get("bulges").is_some() || n.get("linetypeGeneration").is_some()) { lint_error(mut log, at, "geometry", RULE_R12_POLYLINES) }
+    if kind == "insert" { lint_insert(n, at, parent, named, sound, mut index, mut log); return }
+    if kind == "leader" {
+        if sound { lint_leader(n, at, index, mut log) }
+        return
+    }
+    if kind.ends_with("-dimension") { lint_dimension(n, kind, at, named, sound, mut index, mut log); return }
+    if kind == "hatch" || kind == "wipeout" {
+        if r12 { lint_error(mut log, at, kind, RULE_R12_HATCHES); return }
+        if n.get("pattern") is .Some(choice) {
+            let problem = lint_pattern_use(n,choice,sound,mut index,mut log,at)
+            lint_error(mut log,at,"hatch-pattern",problem)
+        }
+        if n.get("gradient") is .Some(g) {
+            lint_error(mut log,at,"hatch-gradient",if n.get("pattern").is_some() { RULE_GRADIENT_WITH_PATTERN } else { lint_gradient(g) })
+        }
+        if sound && kind == "wipeout" {
+            let count = cad_count(n, "points")
+            let pairs = count * count / 2
+            if pairs > 4096 && !lint_spend(mut index, pairs / 64, at, mut log) { return }
+            if count > 3 { lint_wipeout(n, at, true, mut log) }
+        }
+    }
+    if kind == "image" || kind == "underlay" || kind == "table" {
+        if r12 {
+            lint_error(mut log, at, kind, if kind == "image" { RULE_R12_IMAGES } else if kind == "table" { RULE_R12_TABLES } else { RULE_R12_UNDERLAYS })
+            return
+        }
+        if kind == "table" { lint_grid(n, at, mut index, mut log); return }
+        if kind == "image" { lint_image(n, at, named, sound, mut index, mut log) }
+        else { lint_underlay(n, at, sound, mut index, mut log) }
+    }
+    if r12 && (kind == "ellipse" || kind == "spline") { lint_error(mut log, at, "geometry", RULE_R12_CURVES); return }
+    if r12 && kind == "point" { lint_error(mut log, at, "geometry", RULE_R12_POINTS); return }
+    lint_used_line(n, at, false, mut index, mut log)
+    if n.get("linetypeScale") is .Some(v) {
+        let scale = v.as_f64() ?? 0.0
+        let problem = if v.is_number() { lint_size(scale) } else { "An entity's linetypeScale is a finite number" }
+        if !problem.is_empty() { lint_error(mut log, at, "linetype", "linetypeScale: $problem") }
+        else if r12 && scale != 1.0 { lint_error(mut log, at, "linetype", "linetypeScale: $RULE_R12_ENTITY_STYLE") }
+    }
+    if n.get("lineweight") is .Some(v) { lint_error(mut log, at, "lineweight", rule_weight(v, "entity", r12)) }
+    if kind == "text" || kind == "paragraph" { lint_text(n, at, kind == "paragraph", index, mut log) }
+    if sound { lint_warn(mut log, at, "zero-length", collapsed) }
+}
+
+priv fn lint_entities(space: std.json.DocNode, field: str, name: str, parent: Option<u64>, mut index: LintIndex, mut log: LintLog) {
+    let .Some(list) = space.get("entities") else { if !log.unchecked { log.complete = false }; return }
+    if !list.is_array() { return }
+    let path = ""
+    if !log.irregular.is_empty() {
+        path = if parent is .Some(id) {
+            let source = index.ids.get_cloned("original/$id") ?? id
+            "blocks[$source].entities"
+        } else if field == "layout" { "layouts[${index.sheet-1}].entities" } else { "entities" }
+    }
+    let linked = if space.get("links") is .Some(links) { links.len() > 0 } else { false }
+    let suffix = if field.is_empty() { "" } else { " of $field ${std.json.encode(name)}" }
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(n) {
+        if !log.complete || !index.stopped.is_empty() { return }
+        let copied = if field.is_empty() && i < log.copies.len() { log.copies[i].charge } else { 0u64 }
+        if copied == 0 && !log.unchecked && lint_plain(n, field != "layout", mut index) { i += 1; continue }
+        let kind = lint_str(n, "kind")
+        let id: Option<str> = if n.get("id") is .Some(v) { v.as_str() } else { .None }
+        let at = LintAt { field: field.clone(), name: name.clone(), prefix: "$kind #$i$suffix: ", id: move id, entity: .Some(i) }
+        if !path.is_empty() && kind == "image" {
+            at.odd_clip = lint_has(log.irregular,"$path[$i].clip")
+            at.odd_pixels = lint_has(log.irregular,"$path[$i].pixels")
+        }
+        let again = copied + lint_entity_repeats(n, kind, mut index)
+        if again > 0 && !lint_spend(mut index, again, at, mut log) { return }
+        if log.unchecked {
+            let input = lint_input_entity(n,at,parent,i,mut index,mut log)
+            if input.skip {
+                // Bad metadata (for example a non-string view id) does not
+                // remove the entity from the viewport's model-space box.
+                if field != "layout" { lint_bounds(n,kind,mut index) }
+                i += 1
+                continue
+            }
+            let start = log.diagnostics.len()
+            lint_entity(n, at, kind, parent, mut index, mut log)
+            if input.item is .Some(path) { lint_input_mark(mut log,start,path) }
+        } else {
+            let found = log.diagnostics.len()
+            lint_entity(n, at, kind, parent, mut index, mut log)
+            if log.complete && found == log.diagnostics.len() { lint_learn(n, kind, mut index.known) }
+        }
+        if field != "layout" { lint_bounds(n, kind, mut index) }
+        if linked && at.id.is_some() {
+            let value = lint_str(n, "id")
+            if value.len() <= 64 { index.names.insert("sheet/${index.sheet}/${std.text.ascii_lower_str(value)}", "") }
+        }
+        i += 1
+    }
+    if !path.is_empty() {
+        lint_slot(path,i,"format",LintAt { field:field.clone(), name:name.clone() },mut log)
+    }
+}

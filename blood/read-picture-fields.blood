@@ -1,0 +1,151 @@
+namespace tsdraft
+
+// Only literal substitutions are allowed in a title block. The saved
+// values must reconstruct the complete MTEXT before changing any part.
+priv fn rp_field_name(value: str) -> bool {
+    if value.is_empty() || lint_units16(value) > 255 { return false }
+    for c in value.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn rp_literal(name: str) -> str {
+    name.replace("\\","\\\\").replace("{","\\{").replace("}","\\}").replace("%","\\U+0025")
+}
+
+priv fn rp_field_file(value: str) -> str {
+    if !rp_field_name(value) || value.contains("/") || value.contains("\\") { return "" }
+    let last = value.len()
+    for i in 1..value.len() { if value.byte(i) == '.' { last = i } }
+    value[0..last].clone()
+}
+
+priv fn rp_part(code: str,evaluation: f64) -> str {
+    let normalized = ""
+    let space = false
+    for c in code.trim().ascii_lower_str().chars() {
+        if c <= 32 { space = true; continue }
+        if space { normalized.push(" "); space = false }
+        normalized.push_scalar(c)
+    }
+    if evaluation == 32.0 {
+        if normalized == "\\acvar date" || normalized.starts_with("\\acvar date ") { return "date" }
+        return ""
+    }
+    if evaluation != 63.0 { return "" }
+    if normalized == "\\acvar ctab" { return "layout" }
+    if normalized == "\\acvar filename \\f \"%fn2\"" { return "file" }
+    if normalized == "\\acvar filename \\f \"%tc1%fn2\"" { return "capitals" }
+    if normalized.starts_with("\\acdiesel ") {
+        let command = normalized.replace(" ","")
+        if command == "\\acdiesel\x24(getvar,ctab)" || command == "\\acdiesel\x24(substr,\x24(getvar,ctab),1)" { return "layout" }
+    }
+    ""
+}
+
+// Do not introduce a name into a formatting escape or a partially written
+// Unicode sequence. A name adjacent to an incomplete code stays saved.
+priv fn rp_literal_place(before: str) -> bool {
+    if before.ends_with("%") { return false }
+    let escape = false
+    let formatting = false
+    for c in before.chars() {
+        if formatting {
+            if c == ';' { formatting = false }
+        } else if escape {
+            escape = false
+            if c == 'f' || c == 'F' || c == 'C' || c == 'c' || c == 'H' || c == 'W' || c == 'Q' ||
+                c == 'A' || c == 'p' || c == 'S' || c == 'T' { formatting = true }
+        } else if c == '\\' { escape = true }
+    }
+    if formatting || escape { return false }
+    for marker in ["\\U","\\u","\\M","\\m"] {
+        if before.ends_with(marker) { return false }
+        let at = before.find_from("$marker+",if before.len() < 7 { 0 } else { before.len()-7 }) ?? continue
+        let tail = before[at+3..before.len()].clone()
+        if tail.len() < 4 && (tail.is_empty() || !dx_handle(tail).is_empty()) { return false }
+    }
+    true
+}
+
+// A repeated read visits exactly the same MTEXT tape in the same order.
+// Reuse each decision, including a saved value after the budget ran out.
+priv fn rp_display(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
+    if notes.field_source == 0 || e.get("fieldText").is_none() { return rp_decide(mut notes,host,e) }
+    let key = "${notes.field_source}/${notes.field_index}"
+    notes.field_index += 1
+    if notes.field_values.get_cloned(key) is .Some(value) { return value }
+    let value = rp_decide(mut notes,host,e)
+    notes.field_values.insert(move key,value.clone())
+    value
+}
+
+priv fn rp_decide(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
+    let value = cad_str(e,"value")
+    let .Some(held) = e.get("fieldText") else { return value }
+    let template = cad_str(held,"template")
+    let parts = cad_field(held,"parts")
+    let saved = "a field drawn as saved"
+    let size = lint_units16(template)
+    if size > 4096 || parts.len() == 0 || parts.len() > 64 { rp_count(mut notes.near,saved); return value }
+    let limit = size
+    // Charge the saved text both for checking it and for rebuilding it.
+    // Lengths are UTF-16 code units, including for supplementary characters.
+    let units = lint_units16(value)
+    let cost = size+2*units
+    let reader = parts.elems()
+    let tokens: Vec<(str,str)> = []
+    while reader.next(parts) is .Some(part) {
+        let code = cad_str(part,"code")
+        let text = cad_str(part,"value")
+        let n = lint_units16(code)
+        let m = lint_units16(text)
+        if n > 4096 || m > 4096 { rp_count(mut notes.near,saved); return value }
+        limit += m
+        cost += n+m+1785
+        tokens.push((rp_part(code,cad_num(part,"evaluation")),move text))
+    }
+    if units > limit { rp_count(mut notes.near,saved); return value }
+    if cost > notes.fields {
+        notes.fields = 0
+        rp_count(mut notes.near,"a field drawn as saved past the picture's limit")
+        return value
+    }
+    notes.fields -= cost
+    let seen: std.Set<u64> = std.Set.new()
+    let marker = "%<\\_FldIdx "
+    let from: u64 = 0
+    let original = ""
+    let out = ""
+    let fallback = false
+    let allow = true
+    loop {
+        let at = template.find_from(marker,from) ?? break
+        let start = at+marker.len()
+        let end = template.find_from(">%",start) ?? break
+        if end > start+2 || end == start { break }
+        let index = std.num.parse_u64(template[start..end]) ?? break
+        if index >= tokens.len() || !seen.insert(index) { break }
+        let before = template[from..at]
+        let (kind,text) = tokens[index]
+        original.push(before)
+        original.push(text)
+        out.push(before)
+        if original.len() > value.len() { break }
+        if kind == "date" { out.push(text) }
+        else if host || kind.is_empty() || (kind != "layout" && notes.file.is_empty()) ||
+            (kind == "capitals" && !notes.ascii) { fallback = true; out.push(text) }
+        else {
+            if !rp_literal_place(before) { allow = false }
+            if kind == "layout" { out.push(rp_literal(notes.layout)) }
+            else if kind == "file" { out.push(rp_literal(notes.file)) }
+            else { out.push(rp_literal(notes.file.ascii_upper_str())) }
+        }
+        from = end+2
+    }
+    original.push(template[from..template.len()])
+    if seen.len() != parts.len() || original != value || !allow { rp_count(mut notes.near,saved); return value }
+    if fallback { rp_count(mut notes.near,saved) }
+    if !rp_field_name(notes.layout) { return value }
+    out.push(template[from..template.len()])
+    out
+}

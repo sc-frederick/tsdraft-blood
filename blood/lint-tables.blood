@@ -1,0 +1,280 @@
+namespace tsdraft
+
+// A field name in quotes, cut past 40 characters. The cut can fall within
+// a pair, whose first half JSON writes as an escape.
+priv fn lint_brief(text: str) -> str {
+    if lint_units16(text) <= 40 { return std.json.encode(text) }
+    let kept = ""
+    let half = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i == 40 { break }
+        if c > 65535 && i == 39 { half = "\\u${std.text.ascii_lower_str(std.text.fmt_hex_u64_upper((0xd800 + ((c - 0x10000) >> 10)).to_u64(), 4))}"; break }
+        kept.push(std.text.from_scalar(c))
+        i += if c > 65535 { 2 } else { 1 }
+    }
+    let quoted = std.json.encode(kept)
+    "${quoted[0..quoted.len() - 1]}$half…\""
+}
+
+priv fn lint_point_style(n: std.json.DocNode, r12: bool, mut log: LintLog) {
+    let at = LintAt { item: .Some("pointStyle") }
+    if r12 { lint_error(mut log, at, "geometry", RULE_R12_POINTS); return }
+    if !n.is_object() { lint_error(mut log, at, "geometry", "pointStyle must be a plain object"); return }
+    for m in model_members(n) {
+        if !lint_has(["figure", "circle", "square", "size"], m.key) {
+            lint_error(mut log, at, "geometry", "pointStyle has a field it does not know, ${lint_brief(m.key)}")
+            break
+        }
+    }
+    if !lint_has(["dot", "none", "plus", "cross", "tick"], lint_str(n, "figure")) {
+        lint_error(mut log, at, "geometry", RULE_POINT_FIGURE)
+    }
+    for flag in ["circle", "square"] {
+        if n.get(flag) is .Some(value) {
+            if !value.is_bool() { lint_error(mut log, at, "geometry", "pointStyle's $flag must be true or false") }
+        }
+    }
+    let .Some(size) = n.get("size") else { return }
+    if size.is_number() {
+        let problem = if size.as_f64() is .Some(x) { lint_size(x) } else { "it must be a finite number" }
+        if !problem.is_empty() { lint_error(mut log, at, "geometry", "pointStyle's size: $problem") }
+    } else if size.is_object() && model_members(size).len() == 1 && size.get("percent").is_some() {
+        let .Some(v) = size.get("percent") else { log.complete = false; return }
+        let problem = if v.as_f64() is .Some(x) { lint_size(x) } else { "it must be a finite number" }
+        if !problem.is_empty() { lint_error(mut log, at, "geometry", "pointStyle's size in percent: $problem") }
+    } else { lint_error(mut log, at, "geometry", "pointStyle's size must be a number, or { percent } of the view") }
+}
+
+priv fn lint_named(n: std.json.DocNode, field: str, kind: str, label: str, mut index: LintIndex, mut log: LintLog) {
+    let name = lint_str(n, "name")
+    let title = "$label ${std.json.encode(name)}"
+    let at = LintAt { field: field.clone(), name: name.clone(), prefix: "$title: " }
+    let k = rule_name(name, mut log)
+    let rule = if field == "textStyle" { "text-style" } else { field.clone() }
+    if field == "layer" {
+        lint_error(mut log, at, "layer-name", rule_name_problem(name, k, RULE_LAYER_NAME, index.r12))
+        if !lint_int(lint_num(n, "color", 0.0), 1.0, 255.0) { lint_error(mut log, at, "layer-color", RULE_COLOR) }
+        lint_used_line(n, at, true, mut index, mut log)
+        if n.get("lineweight") is .Some(v) { lint_error(mut log, at, "lineweight", rule_weight(v, "layer", index.r12)) }
+        if log.unchecked { lint_file_flags(n,at,"layer-state",["off","frozen","locked","plot"],mut log) }
+        let frozen = lint_bool(n, "frozen", false)
+        if index.r12 && (frozen || lint_bool(n, "off", false) || lint_bool(n, "locked", false) || !lint_bool(n, "plot", true)) {
+            lint_error(mut log, at, "layer-state", RULE_R12_LAYER_STATES)
+        } else if name == "0" && frozen { lint_error(mut log, at, "layer-state", RULE_FROZEN) }
+    } else if index.r12 {
+        lint_error(mut log, at, rule, if field == "linetype" { RULE_R12_LINETYPES } else { RULE_R12_TEXT })
+        return
+    } else if field == "linetype" {
+        let problem = rule_linetype(n, name, k)
+        if problem.is_empty() { problem = lint_marks(n, name, mut index.marks, mut log) }
+        lint_error(mut log, at, rule, problem)
+    } else {
+        lint_error(mut log, at, rule, rule_text_style(n, name, k))
+        if !index.style_factors.contains(k.key) {
+            let font = lint_str(n, "font")
+            for i in 0..RULE_FONTS.len() {
+                if font == RULE_FONTS[i] { index.ids.insert("font/${k.key}",i); break }
+            }
+            if font.ends_with(".shx") && lint_has(RULE_FONTS, font) { index.names.insert("shx/${k.key}", "") }
+            index.style_factors.insert(k.key.clone(), LintPoint { x: lint_written(lint_num(n, "widthFactor", 1.0)), y: lint_written(lint_num(n, "obliqueAngle", 0.0)) })
+        }
+    }
+    let key = "$field/${k.key}"
+    let audit = "audit/$field/${k.audit}"
+    if index.names.contains(key) {
+        let extra = if field == "layer" { "" } else { " and keeps the first" }
+        at.prefix = ""
+        lint_error(mut log, at, "duplicate-$rule", "$title is defined twice. CAD ignores case in $kind names$extra")
+    } else {
+        if index.names.get_cloned(audit) is .Some(first) {
+            if rule_name(first, mut log).key != k.key {
+                lint_error(mut log, at, "duplicate-$rule", "The leading CAD app keeps this $kind and ${std.json.encode(first)} as two ${kind}s, but its AUDIT reports them as one duplicate name")
+            }
+        } else { index.names.insert(move audit, name.clone()) }
+        index.names.insert(move key, name.clone())
+    }
+}
+
+priv fn lint_tables(root: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    let at = LintAt {}
+    if log.unchecked { lint_input_root(root,mut index,mut log) }
+    if !lint_has(["in", "ft", "mm", "cm", "m"], index.units) {
+        let shown = lint_input_shown(root,"units")
+        lint_error(mut log, at, "units", "Unknown units: $shown")
+        index.units = "in"
+    }
+    if root.get("linetypeScale") is .Some(scale) {
+        let x = scale.as_f64() ?? 0.0
+        let problem = if index.r12 && x != 1.0 { RULE_R12_LINETYPES }
+            else if !scale.is_number() { "This value must be a finite number" } else { lint_size(x) }
+        if !problem.is_empty() {
+            let location = if scale.is_number() { LintAt {} } else { LintAt { item: .Some("linetypeScale") } }
+            lint_error(mut log,location,"linetype","linetypeScale: $problem")
+        }
+    }
+    if log.unchecked { lint_input_frame(root,"imageFrame","image",mut log) }
+    if root.get("pointStyle") is .Some(n) { lint_point_style(n, index.r12, mut log) }
+    if root.get("underlayFrame") is .Some(v) {
+        if !v.is_bool() && (v.as_str() ?? "") != "screen" {
+            lint_error(mut log, LintAt { item: .Some("underlayFrame") }, "underlay", "underlayFrame must be true, false or \"screen\"")
+        }
+    }
+    if log.unchecked { lint_input_frame(root,"wipeoutFrame","wipeout",mut log) }
+    for value in ["ByLayer", "ByBlock", "Continuous"] {
+        index.names.insert("audit/linetype/${std.text.ascii_lower_str(value)}", value.clone())
+    }
+    index.names.insert("audit/textStyle/standard", "Standard")
+    for table in ["linetypes", "patterns", "textStyles", "layers", "dimensionStyles", "leaderStyles", "tableStyles", "blocks", "xrefs"] {
+        if log.unchecked {
+            let (_,rule) = lint_input_table(table)
+            let _ = lint_input_list(root,table,rule,mut log)
+        }
+        if root.get(table) is .Some(list) {
+            let items = list.elems()
+            let i: u64 = 0
+            while items.next(list) is .Some(n) {
+                if !log.complete { return }
+                let from = log.diagnostics.len()
+                let input = if log.unchecked { lint_input_row(n,table,i,mut index,mut log) } else { LintInput {} }
+                if input.skip { i += 1; continue }
+                match table {
+                    "linetypes" => lint_named(n, "linetype", "linetype", "Linetype", mut index, mut log),
+                    "textStyles" => lint_named(n, "textStyle", "text style", "Text style", mut index, mut log),
+                    "layers" => lint_named(n, "layer", "layer", "Layer", mut index, mut log),
+                    "patterns" => {
+                        if index.r12 {
+                            lint_error(mut log, at, "hatch-pattern", "patterns: $RULE_R12_HATCHES")
+                            break
+                        }
+                        lint_pattern(n,mut index,mut log,i)
+                    },
+                    "blocks" | "xrefs" => lint_block(n, i, table == "xrefs", mut index, mut log),
+                    "dimensionStyles" | "leaderStyles" => lint_note_style(n, table == "leaderStyles", mut index, mut log),
+                    _ => lint_grid_style(n, mut index, mut log),
+                }
+                if input.item is .Some(path) { lint_input_mark(mut log,from,path) }
+                i += 1
+            }
+        }
+        if lint_has(log.irregular,table) {
+            if index.r12 && table == "patterns" {
+                if cad_count(root,table) == 0 { lint_error(mut log, at, "hatch-pattern", "patterns: $RULE_R12_HATCHES") }
+            } else {
+                let (_,rule) = lint_input_table(table)
+                lint_slot(table,cad_count(root,table),rule,LintAt {},mut log)
+            }
+        }
+        if table == "blocks" && !index.r12 { lint_leader_blocks(root, mut index, mut log) }
+        if table == "textStyles" {
+            for mark in index.marks {
+                if !log.complete { return }
+                if !mark.glyphs.is_empty() { continue }
+                let key = rule_name(mark.style, mut log).key
+                if key == "standard" || index.names.contains("textStyle/$key") { continue }
+                let location = LintAt { field: "linetype", name: mark.line.clone(), prefix: "Linetype ${std.json.encode(mark.line)}: " }
+                lint_error(mut log, location, "undefined-text-style", "Text style ${std.json.encode(mark.style)} is not defined. The leading CAD app puts a text that names a style it does not have in Standard, and reports nothing")
+            }
+        }
+        if table == "layers" && !index.names.contains("layer/0") {
+            lint_error(mut log, at, "undefined-layer", "Layer \"0\" is missing")
+        }
+    }
+}
+
+priv struct LintMark {
+    priv line: str,
+    priv style: str = "",
+    priv glyphs: Vec<(str,u64)> = [],
+}
+
+// Only marks on linetypes referenced by a layer or an entity can leave
+// visible gaps. Record references in the same places that validate them.
+priv fn lint_used_line(n: std.json.DocNode, at: LintAt, layer: bool, mut index: LintIndex, mut log: LintLog) {
+    lint_line_ref(n, at, layer, index, mut log)
+    if !index.r12 && !index.marks.is_empty() && n.get("linetype").is_some() {
+        let key = rule_name(lint_str(n, "linetype"), mut log).key
+        index.names.insert("used-line/$key", "")
+    }
+}
+
+priv fn lint_units16(value: str) -> u64 {
+    let count: u64 = 0
+    for c in value.chars() { count += if c > 65535 { 2 } else { 1 } }
+    count
+}
+
+priv fn lint_marks(n: std.json.DocNode, name: str, mut refs: Vec<LintMark>, mut log: LintLog) -> str {
+    let .Some(marks) = n.get("marks") else { return "" }
+    let wrong = "A linetype's marks must be an array of objects, each a text or a shape"
+    if !marks.is_array() { return wrong }
+    let .Some(pattern) = n.get("pattern") else { log.complete = false; return "" }
+    let end = pattern.len().to_f64() - 1.0
+    let prev = -1.0
+    let room: u64 = 0
+    let i: u64 = 0
+    let styles: Vec<str> = []
+    let glyphs: Vec<(str,u64)> = []
+    let it = marks.elems()
+    while it.next(marks) is .Some(m) {
+        if !m.is_object() { return wrong }
+        let after = lint_num(m, "after", -1.0)
+        if !lint_int(after, 0.0, end) {
+            return "its mark $i: after must be the index of a length of the pattern, from 0 to ${model_number(end)}"
+        }
+        if after <= prev { return RULE_MARKS_ORDER }
+        prev = after
+        if log.unchecked {
+            let issue = lint_input_mark_fields(m)
+            if !issue.is_empty() { return "its mark $i: $issue" }
+        }
+        if lint_num(m, "rotation", 0.0).abs() >= 1e100 { return "its mark $i: rotation: $RULE_LARGE" }
+        if m.get("orient").is_some() && !lint_has(["relative","absolute","upright"],lint_str(m, "orient")) {
+            return "its mark $i: orient must be one of \"relative\", \"absolute\", \"upright\""
+        }
+        if m.get("offset") is .Some(p) {
+            if !model_tuple(p,2) { return "its mark $i: offset must be [along, left], two finite numbers" }
+            if lint_far(p) { return "its mark $i: offset: $RULE_LARGE" }
+        }
+        if m.get("glyph") is .Some(glyph) {
+            let scale = lint_num(m, "scale", 0.0)
+            if lint_written(scale) == 0.0 { return "its mark $i: scale must be a number other than 0 as written" }
+            if scale.abs() >= 1e100 { return "its mark $i: scale: $RULE_LARGE" }
+            if glyph.as_str().is_some() {
+                return "its mark $i: a shape by its name needs its shape file to number it: give the shape's number in the file, or give parseLinetypes the file"
+            }
+            let number = glyph.as_f64() ?? 0.0
+            if !lint_int(number, 1.0, 65535.0) { return "its mark $i: glyph must be a whole number from 1 to 65535" }
+            let file = lint_str(m, "file")
+            if lint_units16(file) > 255 { return "its mark $i: a shape file's name has at most 255 characters" }
+            let blank = for c: u32 in file.chars() { if !para_space(c) { break false } } else { true }
+            if blank { return "its mark $i: file must name a shape file" }
+            let issue = rule_text(file)
+            if !issue.is_empty() { return "its mark $i: file: $issue" }
+            glyphs.push((move file,number.to_u64()))
+            i += 1
+            continue
+        }
+        let h = lint_num(m, "height", 0.0)
+        if lint_written(h) <= 0.0 { return "its mark $i: height must be a number greater than 0 as written" }
+        if h >= 1e100 { return "its mark $i: height: $RULE_LARGE" }
+        let text = lint_str(m, "text")
+        if text.is_empty() { return "its mark $i: text must be a string with a character" }
+        let units = lint_units16(text)
+        if units >= 256 { return RULE_MARK_TEXT_ROOM }
+        let issue = rule_text(text)
+        if !issue.is_empty() { return "its mark $i: $issue" }
+        room += units + 1
+        if m.get("style").is_some() {
+            if !lint_file_string(m,"style") { return "its mark $i: style must be a string" }
+            let style = lint_str(m, "style")
+            if lint_units16(style) > 255 { return "its mark $i: a text style's name has at most 255 characters" }
+            styles.push(move style)
+        }
+        i += 1
+    }
+    if room > 256 { return RULE_MARK_TEXT_ROOM }
+    if !glyphs.is_empty() { refs.push(LintMark { line: name.clone(), glyphs: move glyphs }) }
+    for style in styles { refs.push(LintMark { line: name.clone(), style: style.clone() }) }
+    ""
+}

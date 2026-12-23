@@ -1,0 +1,302 @@
+namespace tsdraft
+
+priv fn pv_action(p:LePlan,h:str) -> str {
+    let j=p.first.get_cloned(h) ?? return ""
+    p.steps[j].kind.clone()
+}
+
+priv fn pv_place(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,e:std.json.DocNode,h:str,action:str,live:bool) -> str fails { DrawingError } {
+    let s=le_node(cad_field(a,"statements"),pv_cursor(p,h)?)?
+    if action=="change" { return pv_change(e,cad_field(s,"changes"),r,x)? }
+    if action=="vertices" || action=="stretch" { return pv_stretch(e,s)? }
+    if action!="move" { fail drawing_error("Unsupported placement") }
+    let t=rw_dxf_transform(s)?
+    if pv_identity(t) { return "" }
+    pv_transform(r,x,e,s,t,live)?
+}
+
+priv fn pv_viewports(l:std.json.DocNode,a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan) -> str fails { DrawingError } {
+    let out:Vec<str> = []
+    let list=cad_field(l,"viewports")
+    let it=list.elems()
+    while it.next(list) is .Some(view) {
+        let h=le_handle(view)
+        let k=pv_action(p,h)
+        if k=="viewport" {
+            let s=le_node(cad_field(a,"statements"),pv_cursor(p,h)?)?
+            out.push(pv_view(view,cad_field(s,"changes"),r,x)?)
+        } else if k=="move" {
+            out.push(pv_move(view,"viewport",rw_dxf_transform(le_node(cad_field(a,"statements"),pv_cursor(p,h)?)?)?)?)
+        } else { out.push(standard_raw(view)) }
+    }
+    dx_array(out)
+}
+
+priv fn pv_insert(e:std.json.DocNode) -> str {
+    let p=PvPatch {}
+    p.put("attributes","")
+    p.apply(e)
+}
+
+priv fn pv_space(n:std.json.DocNode,kind:str,a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) -> (str,str) fails { DrawingError } {
+    let patch=PvPatch {}
+    let sheet=kind=="layout"
+    let block=kind=="block"
+    if sheet { patch.put("viewports",pv_viewports(n,a,r,x,p)?) }
+    let name=if sheet { cad_str(n,"name") } else { "" }
+    let idx=v.space(name)
+    let .Some(list)=n.get("entities") else {
+        if !block && !v.spaces[idx].more.is_empty() { fail drawing_error("Geometry omitted from destination") }
+        let same=patch.apply(n)
+        return (same.clone(),move same)
+    }
+    let c=if block { PvCensus {} } else { pv_count_start(cad_field(n,"census")) }
+    let all:Vec<str> = []
+    let drawn:Vec<str> = []
+    let appends:Vec<str> = []
+    let handles:Vec<str> = []
+    let inserts:Vec<str> = []
+    let it=list.elems()
+    while it.next(list) is .Some(e) {
+        let h=le_handle(e)
+        let k=pv_action(p,h)
+        if (!k.is_empty() || v.going.contains(h)) && !v.reached.insert(h.clone()) {
+            fail drawing_error("Ambiguous entity handle")
+        }
+        if k=="erase" || v.going.contains(h) {
+            let retained=v.retained.contains(h)
+            if retained && !v.spaces[idx].reused.contains(h) {
+                all.push(standard_raw(e))
+                continue
+            }
+            // Repeating an edit can retire a marked image without an
+            // explicit erase statement. Count each removed use once.
+            let type_name=cad_str(e,"kind")
+            if !retained && (type_name=="image" || type_name=="underlay") {
+                let def=le_handle(e,"definition")
+                if !def.is_empty() {
+                    let key="${type_name}s/$def"
+                    let count=v.removed.get_cloned(key) ?? 0
+                    v.removed.insert(move key,count+1)
+                }
+            }
+            if !retained && v.going.contains(h) && type_name!="insert" {
+                let b=le_handle(e,"blockHandle")
+                if !b.is_empty() && (x.links.get_cloned("picture/$b") ?? "")==h { let _=v.pictures.insert(b) }
+            }
+            let _=c.gone.insert(h.clone())
+            if !block {
+                // censusPlus adds the replacement even if the implicit
+                // erase was skipped because a copy also named this handle.
+                if !retained { c.count(e,-1) }
+                if v.spaces[idx].reused.get_cloned(h) is .Some(j) {
+                    if v.live { v.fresh.add(h) }
+                    let text=v.spaces[idx].more[j].entity
+                    let doc=read_json(text)?
+                    c.count(doc.root(),1)
+                    all.push(text.clone())
+                }
+            }
+            continue
+        }
+        if k.is_empty() || k=="copy" || v.omit.contains(h) { all.push(standard_raw(e)); continue }
+        let text=if block && k=="stretch" && x.handles.get_cloned(h) is .Some(i) && x.records[i].kind=="picture" {
+            if v.omit.contains(x.records[i].parent) { all.push(standard_raw(e)); continue }
+            let s=le_node(cad_field(a,"statements"),pv_cursor(p,h)?)?
+            let t=RwDxfTransform { about:GeoPoint { x:0.0,y:0.0 },by:cad_point(s,"by"),scale:1.0,degrees:0.0 }
+            pv_transform(r,x,e,s,t,v.live)?
+        } else { pv_place(a,r,x,p,e,h,k,v.live)? }
+        if text.is_empty() { all.push(standard_raw(e)); continue }
+        if !block {
+            if k=="change" {
+                let doc=read_json(text)?
+                c.count(e,-1)
+                c.count(doc.root(),1)
+            }
+            if !c.after.contains(h) { c.after.insert(h.clone(),text.clone()) }
+            v.moved.add(cad_str(e,"handle"))
+            if cad_str(e,"kind")=="insert" { v.blocks.add(cad_str(e,"block")) }
+            drawn.push(text.clone())
+        }
+        all.push(move text)
+    }
+    if sheet {
+        let prior=cad_field(n,"inserts")
+        let ins=prior.elems()
+        let seen:std.BTreeSet<str> = std.BTreeSet.new()
+        while ins.next(prior) is .Some(i) {
+            let h=le_handle(i)
+            if !h.is_empty() && !seen.insert(h.clone()) { fail drawing_error("Duplicate paper insert") }
+            if c.gone.contains(h) { continue }
+            if c.after.get_cloned(h) is .Some(text) {
+                let doc=read_json(text)?
+                inserts.push(pv_insert(doc.root()))
+            } else { inserts.push(standard_raw(i)) }
+        }
+    }
+    if !block {
+        for h in v.spaces[idx].erased { v.erased.list.push(h.clone()) }
+        for more in v.spaces[idx].more {
+            let doc=read_json(more.entity)?
+            let e=doc.root()
+            if more.reuse {
+                if sheet && cad_str(e,"kind")=="insert" { inserts.push(pv_insert(e)) }
+                continue
+            }
+            let h=cad_str(e,"handle")
+            v.added.add(h)
+            handles.push(std.json.encode(h))
+            if cad_str(e,"kind")=="insert" {
+                v.blocks.add(cad_str(e,"block"))
+                if sheet { inserts.push(pv_insert(e)) }
+            }
+            c.count(e,1)
+            all.push(more.entity.clone())
+            appends.push(more.entity.clone())
+        }
+        if sheet { patch.put("inserts",dx_array(inserts)) }
+        if n.get("unread") is .Some(unread) {
+            let kept:Vec<str> = []
+            let ui=unread.elems()
+            let other=pv_counts(cad_field(n,"other"))
+            while ui.next(unread) is .Some(u) {
+                let h=le_handle(u)
+                if pv_action(p,h)=="erase" {
+                    let _=c.gone.insert(h.clone())
+                    c.count(u,-1,true)
+                    pv_tally(mut other,cad_str(u,"kind"),-1)
+                    pv_tally(mut v.unread,cad_str(u,"kind"),-1)
+                } else { kept.push(standard_raw(u)) }
+            }
+            if kept.len()!=unread.len() {
+                patch.put("unread",if kept.is_empty() { "" } else { dx_array(kept) })
+                patch.put("other",pv_numbers(other))
+            }
+        }
+        if v.live {
+            let names:Vec<str> = []
+            for (layer,i) in c.names.entries_cloned() {
+                if c.rows[i].touched { names.push(std.json.encode(layer)) }
+            }
+            if !names.is_empty() { v.rows.array(name,names) }
+        }
+        patch.put("census",pv_census(cad_field(n,"census"),c,v.spaces[idx],a,p)?)
+    }
+    if n.get("drawOrder") is .Some(order) {
+        let result:Vec<str> = []
+        let cursor=order.elems()
+        while cursor.next(order) is .Some(item) {
+            let h=dx_key(item.as_str() ?? "")
+            if !c.gone.contains(h) || (!block && v.spaces[idx].reused.contains(h)) { result.push(standard_raw(item)) }
+        }
+        for h in handles { result.push(h.clone()) }
+        patch.put("drawOrder",dx_array(result))
+    }
+    patch.put("entities",dx_array(all))
+    let edited=patch.apply(n)
+    if block { return (move edited,"") }
+    for text in appends { drawn.push(text.clone()) }
+    patch.put("entities",dx_array(drawn))
+    patch.put("census",dx_census(DxSpace {}))
+    (move edited,patch.apply(n))
+}
+
+priv fn pv_reads(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) -> str fails { DrawingError } {
+    let patch=PvPatch {}
+    v.unread=pv_counts(cad_field(cad_field(r,"unread"),"entities"))
+    let (model,partial)=pv_space(cad_field(r,"model"),"model",a,r,x,p,mut v)?
+    let layouts:Vec<str> = []
+    let drawn:Vec<str> = []
+    let sheets=cad_field(r,"layouts")
+    let it=sheets.elems()
+    let names:std.BTreeSet<str> = std.BTreeSet.new()
+    while it.next(sheets) is .Some(l) {
+        let key=author_key(cad_str(l,"name"))
+        if key.is_empty() || !names.insert(move key) { fail drawing_error("Ambiguous layout name") }
+        let (full,part)=pv_space(l,"layout",a,r,x,p,mut v)?
+        layouts.push(move full)
+        drawn.push(move part)
+    }
+    let unread=PvPatch {}
+    unread.put("entities",pv_numbers(v.unread))
+    patch.put("unread",unread.apply(cad_field(r,"unread")))
+    for field in ["layers","xrefs","blocks","fields","images","underlays","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles"] {
+        if r.get(field).is_none() && !v.definitions.contains(field) { continue }
+        let list=cad_field(r,field)
+        let items:Vec<str> = []
+        let cursor=list.elems()
+        while cursor.next(list) is .Some(n) {
+            let h=le_handle(n)
+            if field=="blocks" {
+                if v.pictures.contains(h) { continue }
+                let (text,_)=pv_space(n,"block",a,r,x,p,mut v)?
+                items.push(move text)
+                continue
+            }
+            let record=PvPatch {}
+            if field=="layers" || field=="xrefs" {
+                let k=if field=="layers" { "layer" } else { "xref" }
+                let key="$k:${author_key(cad_str(n,"name"))}"
+                if p.first.contains(key) {
+                    let changes=cad_field(le_node(cad_field(a,"statements"),pv_cursor(p,key)?)?,"changes")
+                    if k=="layer" { items.push(pv_change(n,changes,r,x,true)?); continue }
+                    record.take(changes,"path")
+                }
+            } else if field=="fields" {
+                let text=cad_field(n,"text")
+                let id=le_handle(text)
+                let action=pv_action(p,id)
+                if action=="erase" { continue }
+                if !action.is_empty() {
+                    let s=le_node(cad_field(a,"statements"),pv_cursor(p,id)?)?
+                    if action=="change" && cad_field(s,"changes").get("text") is .Some(value) && value.as_str().is_some() { continue }
+                    if action=="move" { record.put("text",pv_move(text,"field",rw_dxf_transform(s)?)?) }
+                }
+            } else if field=="images" || field=="underlays" {
+                let taken=v.removed.get_cloned("$field/$h") ?? 0
+                let placed=v.uses.get_cloned("$field/$h") ?? 0
+                if v.live && taken>0 && taken==placed { v.fresh.add(cad_str(n,"handle")) }
+                if taken!=placed { record.num(field,cad_num(n,field)-taken.to_f64()+placed.to_f64())? }
+            }
+            items.push(record.apply(n))
+        }
+        if field=="blocks" { for b in v.made { items.push(b.clone()) } }
+        if v.definitions.get_cloned(field) is .Some(more) {
+            for item in more {
+                if field!="images" && field!="underlays" { items.push(item.clone()); continue }
+                let doc=read_json(item)?
+                let count=v.uses.get_cloned("$field/${le_handle(doc.root())}") ?? fail drawing_error("Unused media definition")
+                let record=PvPatch {}
+                record.num(field,count.to_f64())?
+                items.push(record.apply(doc.root()))
+            }
+        }
+        patch.put(field,dx_array(items))
+    }
+    if v.seed!=0 {
+        let header=PvPatch {}
+        header.text("handseed",cad_hex(v.seed))
+        patch.put("header",header.apply(cad_field(r,"header")))
+    }
+    if p.extra || p.prior {
+        let name=cad_str(a,"name")
+        let old=cad_field(r,"edits")
+        let edits:Vec<str> = []
+        let rec=DxJson {}
+        rec.text("name",name)
+        rec.array("additions",v.record)
+        let each=old.elems()
+        while each.next(old) is .Some(item) {
+            if cad_str(item,"name")==name { rec.optional("handle",cad_str(item,"handle")) }
+            else { edits.push(standard_raw(item)) }
+        }
+        edits.push(rec.json())
+        patch.put("edits",dx_array(edits))
+    }
+    patch.put("model",model)
+    patch.put("layouts",dx_array(layouts))
+    let edited=patch.apply(r)
+    patch.put("model",partial)
+    patch.put("layouts",dx_array(drawn))
+    pv_result(edited,patch.apply(r),v)?
+}

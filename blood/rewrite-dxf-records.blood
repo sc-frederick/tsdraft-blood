@@ -1,0 +1,340 @@
+// Group offsets are into the original byte slice, including comments and
+// mixed line endings. Only the value of a changed group is rewritten.
+namespace tsdraft
+
+priv const RW_DXF_NONE: u64 = std.u64.MAX
+priv const RW_DXF_OUTPUT: u64 = 67108864
+
+priv struct RwDxfGroup {
+    priv code: i64,
+    priv start: u64,
+    priv value: u64,
+    priv stop: u64,
+    priv end: u64,
+    priv text: str,
+    priv own: bool,
+    priv crlf: bool,
+}
+
+priv struct RwDxfRecord {
+    priv start: u64,
+    priv end: u64,
+    priv kind: str,
+    priv section: str,
+    priv handle: str = "",
+    priv owner: str = "",
+    priv groups: Vec<RwDxfGroup> = [],
+    priv split_lines: bool = false,
+}
+
+priv struct RwDxfDoc {
+    priv records: Vec<RwDxfRecord> = [],
+    priv handles: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv tables: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv layouts: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv ends: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv root: u64 = RW_DXF_NONE,
+    priv table_ends: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv blocks: u64 = RW_DXF_NONE,
+    priv classes: u64 = RW_DXF_NONE,
+    priv app_end: u64 = RW_DXF_NONE,
+    priv entities: u64 = RW_DXF_NONE,
+    priv objects: u64 = RW_DXF_NONE,
+    priv header: u64 = RW_DXF_NONE,
+    priv version: str = "",
+    priv seed: u64 = 0,
+    priv high: u64 = 0,
+    priv eol: str = "\n",
+    priv clean: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn rw_dxf_find(r: RwDxfRecord, code: i64, from: u64 = 0) -> u64 {
+    for i in from..r.groups.len() {
+        if r.groups[i].own && r.groups[i].code == code { return i }
+    }
+    RW_DXF_NONE
+}
+
+priv fn rw_dxf_get(r: RwDxfRecord, code: i64, fallback: str = "") -> str {
+    let i = rw_dxf_find(r, code)
+    if i == RW_DXF_NONE { return fallback.clone() }
+    r.groups[i].text.trim()
+}
+
+priv fn rw_dxf_number(g: RwDxfGroup) -> f64 fails { DrawingError } {
+    let x = dx_num(g.text, std.f64.NAN)
+    if !x.is_finite() { fail drawing_error("Invalid DXF number at byte ${g.value}") }
+    x
+}
+
+priv fn rw_dxf_ending(r: RwDxfRecord) -> str {
+    if r.groups[0].crlf { "\r\n" } else { "\n" }
+}
+
+priv fn rw_dxf_metadata(r: RwDxfRecord) fails { DrawingError } {
+    if r.split_lines { fail drawing_error("Mixed line endings in a DXF list or count") }
+}
+
+priv fn rw_dxf_hex(s: str) -> u64 fails { DrawingError } {
+    if dx_handle(s).is_empty() { fail drawing_error("Invalid DXF handle") }
+    let at: u64 = 0
+    std.bytes.parse_u64(s, 16, mut at) ?? fail drawing_error("Invalid DXF handle")
+}
+
+priv fn rw_dxf_line(data: [u8], mut at: u64, limit: u64) -> u64 fails { DrawingError } {
+    let start = at
+    if at >= data.len() { fail drawing_error("Incomplete DXF group") }
+    while at < data.len() && data[at] != 10 {
+        at += 1
+        if at-start > limit { fail drawing_error("Overlong DXF line") }
+    }
+    let stop = at
+    if at < data.len() { at += 1 }
+    if stop > start && data[stop-1] == 13 { stop-1 } else { stop }
+}
+
+priv fn rw_dxf_index(mut doc: RwDxfDoc, move r: RwDxfRecord) fails { DrawingError } {
+    let i = doc.records.len()
+    if i >= 200000 { fail drawing_error("Too many DXF records") }
+    if r.kind == "SECTION" && r.section == "HEADER" {
+        if doc.header != RW_DXF_NONE { fail drawing_error("Duplicate DXF header") }
+        doc.header = i
+        for j in 0..r.groups.len()-1 {
+            if r.groups[j].code != 9 { continue }
+            let name = r.groups[j].text.trim()
+            if name == "\x24ACADVER" { doc.version = r.groups[j+1].text.trim() }
+            if name == "\x24HANDSEED" && r.groups[j+1].code == 5 {
+                doc.seed = rw_dxf_hex(r.groups[j+1].text.trim()) ?? 0
+            }
+        }
+    } else if r.kind == "ENDSEC" {
+        if r.section == "BLOCKS" { doc.blocks = r.start }
+        if r.section == "CLASSES" { doc.classes = r.start }
+        if r.section == "ENTITIES" { doc.entities = r.start }
+        if r.section == "OBJECTS" { doc.objects = r.start }
+    } else if r.kind != "SECTION" {
+        let h = rw_dxf_get(r, if r.kind == "DIMSTYLE" { 105 } else { 5 })
+        if !h.is_empty() {
+            if r.section == "ENTITIES" || r.section == "BLOCKS" || r.section == "TABLES" {
+                let code: i64 = if r.kind == "DIMSTYLE" { 105 } else { 5 }
+                if rw_dxf_find(r, code, rw_dxf_find(r, code)+1) != RW_DXF_NONE {
+                    fail drawing_error("Duplicate DXF identity group")
+                }
+            }
+            let n = rw_dxf_hex(h)?
+            r.handle = dx_key(h)
+            if doc.handles.contains(r.handle) { fail drawing_error("Duplicate DXF handle $h") }
+            doc.handles.insert(r.handle.clone(), i)
+            doc.high = std.num.max(doc.high, n)
+        }
+        r.owner = dx_key(rw_dxf_get(r, 330))
+        if (r.section == "TABLES" && r.kind != "ENDTAB") || (r.section == "BLOCKS" && r.kind == "BLOCK") {
+            let name = rw_dxf_get(r, 2).ascii_upper_str()
+            let key = "${r.kind}:$name"
+            if doc.tables.contains(key) { fail drawing_error("Ambiguous DXF table entry $key") }
+            doc.tables.insert(move key, i)
+        }
+        if r.kind == "ENDBLK" && r.section == "BLOCKS" && !r.owner.is_empty() {
+            if doc.ends.contains(r.owner) { fail drawing_error("Duplicate DXF block end") }
+            doc.ends.insert(r.owner.clone(), r.start)
+        }
+        if r.kind == "LAYOUT" && r.section == "OBJECTS" {
+            for j in 0..r.groups.len() {
+                if r.groups[j].code != 100 || r.groups[j].text.trim() != "AcDbLayout" { continue }
+                let label = rw_dxf_find(r, 1, j+1)
+                let link = rw_dxf_find(r, 330, j+1)
+                if label == RW_DXF_NONE || link == RW_DXF_NONE { break }
+                let key = dx_text(r.groups[label].text.trim())?.ascii_upper_str()
+                if doc.layouts.contains(key) { fail drawing_error("Duplicate DXF layout") }
+                doc.layouts.insert(move key, dx_key(r.groups[link].text.trim()))
+                break
+            }
+        }
+        if r.kind == "DICTIONARY" && r.section == "OBJECTS" && doc.root == RW_DXF_NONE { doc.root = i }
+    }
+    doc.records.push(move r)
+}
+
+priv fn rw_dxf_space_end(d: RwDxfDoc, owner: str) -> u64 fails { DrawingError } {
+    let i = d.handles.get_cloned(owner) ?? fail drawing_error("Unknown DXF space")
+    let r = d.records[i]
+    let name = rw_dxf_get(r, 2).ascii_upper_str()
+    if r.kind != "BLOCK_RECORD" { fail drawing_error("Invalid DXF space") }
+    if name == "*MODEL_SPACE" || name == "*PAPER_SPACE" { return d.entities }
+    if !name.starts_with("*PAPER_SPACE") { fail drawing_error("Editing block definitions is unsupported") }
+    d.ends.get_cloned(owner) ?? fail drawing_error("Missing DXF paper space end")
+}
+
+// Comments are skipped only in the reader's view. Their payload may be
+// non-UTF-8. The write pass copies every untouched byte from data itself.
+priv fn rw_dxf_scan(data: [u8]) -> RwDxfDoc fails { DrawingError } {
+    if data.len() > DX_INPUT_LIMIT { fail drawing_error("DXF edit input exceeds 16 MiB") }
+    let doc = RwDxfDoc {}
+    let at: u64 = 0
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { at = 3 }
+    for j in 1..std.num.min(64u64, data.len()) {
+        if data[j-1] == 13 && data[j] == 10 { doc.eol = "\r\n"; break }
+    }
+    let sections: std.BTreeSet<str> = std.BTreeSet.new()
+    let section = ""
+    let table = ""
+    let count: u64 = 0
+    while at < data.len() {
+        let r = RwDxfRecord { start: at, end: at, kind: "", section: section.clone() }
+        let braces = false
+        let xdata = false
+        while at < data.len() {
+            let start = at
+            let line = rw_dxf_line(data, mut at, 64)?
+            let key = std.text.from_utf8_slice(data[start..line]) ?? fail drawing_error("Invalid DXF group")
+            let code = std.num.parse_i64(key.trim()) ?? fail drawing_error("Invalid DXF code at byte $start")
+            if code == 0 && !r.kind.is_empty() { at = start; break }
+            let value = at
+            let stop = rw_dxf_line(data, mut at, 1048576)?
+            // Metadata edits split the record with the file's delimiter.
+            // LF splits either form, CRLF cannot split a lone LF.
+            if doc.eol == "\r\n" && (value != line+2 || at != stop+2) { r.split_lines = true }
+            count += 1
+            if count > 1000000 { fail drawing_error("Too many DXF groups") }
+            if code == 999 { continue }
+            let text = std.text.from_utf8_slice(data[value..stop]) ?? fail drawing_error("Invalid DXF value at byte $value")
+            if code == 0 {
+                r.start = start
+                r.kind = text.trim()
+                if r.kind.is_empty() || r.kind.len() > 256 { fail drawing_error("Invalid DXF record") }
+            } else if r.kind.is_empty() { fail drawing_error("Expected DXF record") }
+            if code == 102 { braces = text.trim().starts_with("{") }
+            if code == 1001 { xdata = true }
+            r.groups.push(RwDxfGroup { code, start, value, stop, end: at, text: move text,
+                own: !braces && !xdata && code != 102, crlf: value == line+2 })
+            doc.clean.push_bytes(data[start..at])
+            if r.kind == "EOF" { break }
+        }
+        r.end = at
+        if r.kind == "SECTION" {
+            if !section.is_empty() { fail drawing_error("Nested DXF sections") }
+            section = rw_dxf_get(r, 2).ascii_upper_str()
+            if section.is_empty() || section.len() > 256 || !sections.insert(section.clone()) { fail drawing_error("Invalid or duplicate DXF section") }
+            r.section = section.clone()
+        } else if r.kind == "ENDSEC" {
+            if section.is_empty() { fail drawing_error("Unexpected ENDSEC") }
+            section = ""
+        } else if r.kind == "EOF" {
+            if !section.is_empty() || doc.version != "AC1032" { fail drawing_error("Expected a complete AC1032 DXF") }
+            return doc
+        } else if section.is_empty() { fail drawing_error("Record outside DXF section") }
+        if r.kind == "TABLE" { table = rw_dxf_get(r, 2) }
+        if r.kind == "ENDTAB" { doc.table_ends.insert(table.ascii_upper_str(), r.start) }
+        if r.kind == "ENDTAB" && table == "APPID" { doc.app_end = r.start }
+        rw_dxf_index(mut doc, move r)?
+    }
+    fail drawing_error("Missing DXF EOF")
+}
+
+priv struct RwDxfPatch {
+    priv start: u64,
+    priv end: u64,
+    priv text: str,
+    priv order: u64,
+}
+
+priv struct RwDxfPlan {
+    priv patches: Vec<RwDxfPatch> = [],
+    priv size: u64 = 0,
+}
+
+priv fn rw_dxf_put(mut plan: RwDxfPlan, start: u64, end: u64, text: str) fails { DrawingError } {
+    let order = plan.patches.len()
+    plan.size += text.len()
+    if order >= 1000000 || plan.size > RW_DXF_OUTPUT || start == RW_DXF_NONE {
+        fail drawing_error("Missing DXF insertion point or oversized edit")
+    }
+    plan.patches.push(RwDxfPatch { start, end, text: text.clone(), order })
+}
+
+priv fn rw_dxf_apply(data: [u8], start: u64, end: u64, mut plan: RwDxfPlan) -> std.bytes.Bytes fails { DrawingError } {
+    plan.patches.sort_by() { a, b =>
+        if a.start != b.start { std.Ord.cmp(a.start, b.start) }
+        else if a.end != b.end { std.Ord.cmp(a.end, b.end) }
+        else { std.Ord.cmp(a.order, b.order) }
+    }
+    let at = start
+    let out = std.bytes.Bytes.new()
+    for p in plan.patches {
+        if p.start < at || p.end < p.start || p.end > end { fail drawing_error("Overlapping DXF edits") }
+        out.push_bytes(data[at..p.start])
+        out.push_str(p.text)
+        at = p.end
+    }
+    out.push_bytes(data[at..end])
+    if out.len() > RW_DXF_OUTPUT { fail drawing_error("DXF edit exceeds 64 MiB") }
+    out
+}
+
+priv fn rw_dxf_pad(text: str, width: u64) -> str {
+    let result = ""
+    while result.len()+text.len() < width { result.push(" ") }
+    result.push(text)
+    result
+}
+
+priv fn rw_dxf_pair(code: i64, value: str, eol: str) -> str {
+    "${rw_dxf_pad("$code",3)}$eol$value$eol"
+}
+
+priv fn rw_dxf_decimal(x: f64) -> str fails { DrawingError } {
+    if !x.is_finite() || x.abs() >= 1e100 { fail drawing_error("DXF coordinate out of range") }
+    if x == 0.0 { return "0" }
+    let s = model_number(x)
+    let e = s.find("e") ?? return s.clone()
+    let exp = std.num.parse_i64(s[e+1..s.len()].clone().replace("+", "")) ?? fail drawing_error("Invalid exponent")
+    let out = if x < 0.0 { "-" } else { "" }
+    let digits = s[out.len()..e].clone().replace(".", "")
+    if exp < 0 {
+        out.push("0.")
+        for _ in 0..(-1-exp).to_u64() { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits)
+        while out.len() < exp.to_u64()+1+(if x < 0.0 { 1u64 } else { 0u64 }) { out.push("0") }
+    }
+    out
+}
+
+priv fn rw_dxf_set(mut plan: RwDxfPlan, g: RwDxfGroup, x: f64) fails { DrawingError } {
+    let n: u64 = 0
+    while n < g.text.len() && (g.text.byte(n) == 32 || g.text.byte(n) == 9) { n += 1 }
+    rw_dxf_put(mut plan, g.value+n, g.stop, rw_dxf_decimal(x)?)?
+}
+
+test "DXF editing preserves raw bytes around a padded numeric replacement" {
+    let data = b"999\n\xff\n0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n9\n$HANDSEED\n5\nA\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nPOINT\n5\n1\n10\n  1.0\r\n20\n2\n0\nENDSEC\n0\nEOF\ntail"
+    let .Ok(d) = try rw_dxf_scan(data) else { assert false; return }
+    let r = d.handles.get_cloned("1") ?? 0
+    let plan = RwDxfPlan {}
+    let g = rw_dxf_find(d.records[r], 10)
+    assert g != RW_DXF_NONE
+    assert (try rw_dxf_set(mut plan, d.records[r].groups[g], 1e-7)).is_ok()
+    let .Ok(out) = try rw_dxf_apply(data, 0, data.len(), mut plan) else { assert false; return }
+    assert out.len() == data.len()+6 && out.view_of()[4] == 255
+    assert std.bytes.eq(out.view_of()[out.len()-4..], b"tail")
+}
+
+test "DXF raw editing rejects incomplete records and conflicting identities" {
+    let file = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n0\nEOF"
+    for n in 0..file.len() { assert !(try rw_dxf_scan(file[0..n])).is_ok() }
+    assert (try rw_dxf_scan(file)).is_ok()
+    let duplicate = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nA\n0\nPOINT\n5\n00a\n0\nENDSEC\n0\nEOF"
+    assert !(try rw_dxf_scan(duplicate)).is_ok()
+}
+
+test "DXF patches keep additions at an erasure and reject overlap" {
+    let plan = RwDxfPlan {}
+    assert (try rw_dxf_put(mut plan, 1, 3, "")).is_ok()
+    assert (try rw_dxf_put(mut plan, 1, 1, "foo")).is_ok()
+    assert (try rw_dxf_put(mut plan, 1, 1, "bar")).is_ok()
+    let .Ok(out) = try rw_dxf_apply(b"abcd", 0, 4, mut plan) else { assert false; return }
+    assert std.bytes.eq(out.view_of(), b"afoobard")
+    assert (try rw_dxf_put(mut plan, 2, 4, "")).is_ok()
+    assert !(try rw_dxf_apply(b"abcd", 0, 4, mut plan)).is_ok()
+}

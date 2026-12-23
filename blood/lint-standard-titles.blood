@@ -1,0 +1,142 @@
+namespace tsdraft
+
+// Canonical JSON equality without constructing either canonical string.
+// Object order is immaterial, but array order and signed zero are significant.
+priv fn firm_same(a: std.json.DocNode, b: std.json.DocNode, depth: u64 = 0) -> bool {
+    if depth > 32 || a.is_array() != b.is_array() || a.is_object() != b.is_object() { return false }
+    if a.is_array() {
+        if a.len() != b.len() { return false }
+        let left = a.elems()
+        let right = b.elems()
+        while left.next(a) is .Some(v) {
+            let w = right.next(b) ?? return false
+            if !firm_same(v,w,depth+1) { return false }
+        }
+        return true
+    }
+    if a.is_object() {
+        let fields: std.BTreeMap<str,std.json.DocFields> = std.BTreeMap.new()
+        for m in model_members(a) { fields.insert(m.key.clone(),m.cursor) }
+        let right = model_members(b)
+        if right.len() != fields.len() { return false }
+        for m in right {
+            let .Some(cursor) = fields.get_cloned(m.key) else { return false }
+            let other = m.cursor
+            let left = cursor.next(a) ?? return false
+            let item = other.next(b) ?? return false
+            if !firm_same(left.value,item.value,depth+1) { return false }
+        }
+        return true
+    }
+    if a.as_f64() is .Some(x) {
+        let .Some(y) = b.as_f64() else { return false }
+        return x.to_bits() == y.to_bits()
+    }
+    model_shown(a) == model_shown(b)
+}
+
+priv fn firm_compare(root: std.json.DocNode, n: std.json.DocNode, group: str, kind: str, mut f: FirmIndex, mut log: LintLog,
+    mut changed: Vec<str>, mut missing: Vec<str>) {
+    let name = cad_str(n,"name")
+    let label = "$kind ${std.json.encode(name)}"
+    let group_table = cad_field(root,group)
+    let group_cursor = f.drawn.get_cloned("$group/${author_key(name)}")
+    let .Some(found) = firm_drawn(group_table,group_cursor) else { missing.push(move label); return }
+    if !firm_spend(n.raw_bytes().len+found.raw_bytes().len,mut f,mut log) { return }
+    if !firm_same(n,found) { changed.push(move label) }
+}
+
+priv fn firm_title(root: std.json.DocNode, title: std.json.DocNode, id: str, mut f: FirmIndex, mut log: LintLog) {
+    let name = cad_str(title,"blockName")
+    let key = author_key(name)
+    let xref = cad_field(title,"xref")
+    let path = cad_str(xref,"name")
+    let ref_key = author_key(path)
+    for part in [key.clone(),ref_key.clone()] {
+        if !part.is_empty() && !f.parts.contains(part) { f.parts.insert(part.clone(),id.clone()) }
+    }
+    let placed = f.drawn.contains("blocks/$key") || f.drawn.contains("xrefs/$ref_key")
+    let changed: Vec<str> = []
+    let missing: Vec<str> = []
+    let queued: std.BTreeSet<str> = std.BTreeSet.new()
+    let queue: Vec<str> = []
+    let needed: std.BTreeSet<str> = std.BTreeSet.new()
+    if title.get("block") is .Some(drawing) {
+        let blocks = cad_field(drawing,"blocks")
+        let it = blocks.elems()
+        let map: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+        loop {
+            let cursor = it
+            let b = it.next(blocks) ?? break
+            map.insert(author_key(cad_str(b,"name")),cursor)
+        }
+        queue.push(key.clone())
+        let _ = queued.insert(key.clone())
+        let i: u64 = 0
+        while i < queue.len() {
+            let .Some(cursor) = map.get_cloned(queue[i]) else { log.complete = false; return }
+            let block = cursor.next(blocks) ?? return
+            i += 1
+            if placed { firm_compare(root,block,"blocks","block",mut f,mut log,mut changed,mut missing) }
+            for list in ["entities","attributes"] {
+                let entities = cad_field(block,list)
+                let items = entities.elems()
+                while items.next(entities) is .Some(e) {
+                    let kind = cad_str(e,"kind")
+                    if list == "attributes" || kind == "text" || kind == "paragraph" {
+                        let _ = needed.insert("textStyles/${author_key(cad_str(e,"style"))}")
+                    }
+                    let _ = needed.insert("linetypes/${author_key(cad_str(e,"linetype"))}")
+                    if kind == "insert" {
+                        let child = author_key(cad_str(e,"block"))
+                        if queued.insert(child.clone()) { queue.push(move child) }
+                    }
+                }
+            }
+        }
+        for (group,kind) in [("textStyles","text style"),("linetypes","linetype")] {
+            let list = cad_field(drawing,group)
+            let items = list.elems()
+            while items.next(list) is .Some(e) {
+                let k = author_key(cad_str(e,"name"))
+                if !needed.contains("$group/$k") { continue }
+                if group == "textStyles" { let _ = f.seen.insert("title-style/$k") }
+                if placed { firm_compare(root,e,group,kind,mut f,mut log,mut changed,mut missing) }
+            }
+        }
+    }
+    if !placed { return }
+    if !path.is_empty() {
+        let label = "xref ${std.json.encode(path)}"
+        let xrefs_table = cad_field(root,"xrefs")
+        let xrefs_cursor = f.drawn.get_cloned("xrefs/${ref_key}")
+        if firm_drawn(xrefs_table,xrefs_cursor) is .Some(x) {
+            if cad_str(x,"path") != cad_str(xref,"path") { changed.push(move label) }
+        } else { missing.push(move label) }
+    }
+    if changed.is_empty() && missing.is_empty() {
+        for k in queue { let _ = f.seen.insert("title/$k") }
+        return
+    }
+    let parts: Vec<str> = []
+    if !changed.is_empty() {
+        let verb = if changed.len() == 1 { "is" } else { "are" }
+        parts.push("its ${firm_list(changed)} $verb not the standard's")
+    }
+    if !missing.is_empty() { parts.push("the drawing has no ${firm_list(missing)} of it") }
+    let blocks_table = cad_field(root,"blocks")
+    let blocks_cursor = f.drawn.get_cloned("blocks/${key}")
+    let at = if firm_drawn(blocks_table,blocks_cursor) is .Some(b) { LintAt { field: "block", name: cad_str(b,"name") } }
+        else { LintAt { field: "xref", name: path.clone() } }
+    lint_error(mut log,at,"title-block-differs-from-standard","The title block ${std.json.encode(id)} of the standard: ${std.text.join(parts,", and ")}. Place it with sheet.titleBlock(), which copies it from the standard")
+}
+
+priv fn firm_titles(root: std.json.DocNode, s: std.json.DocNode, mut f: FirmIndex, mut log: LintLog) {
+    let list = cad_field(s,"titleBlocks")
+    for m in model_members(list) {
+        if !log.complete { return }
+        let cursor = m.cursor
+        let field = cursor.next(list) ?? break
+        firm_title(root,field.value,m.key,mut f,mut log)
+    }
+}

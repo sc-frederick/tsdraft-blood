@@ -1,0 +1,1038 @@
+// Dimensions, leaders, their styles and the blocks that draw them. The shared scene code works
+// out where a dimension's lines and text go, and these records hold the same points.
+namespace tsdraft
+
+priv const DWG_TYPE_DIMENSION_ORDINATE: u64 = 20
+priv const DWG_TYPE_DIMENSION_LINEAR: u64 = 21
+priv const DWG_TYPE_DIMENSION_ALIGNED: u64 = 22
+priv const DWG_TYPE_DIMENSION_ANGULAR: u64 = 23
+priv const DWG_TYPE_DIMENSION_RADIUS: u64 = 25
+priv const DWG_TYPE_DIMENSION_DIAMETER: u64 = 26
+priv const DWG_TYPE_SOLID: u64 = 31
+priv const DWG_TYPE_DIMENSION_STYLE: u64 = 69
+
+priv const DWG_COLOR_LAYER: u64 = 0xc0000000
+priv const DWG_COLOR_BLOCK: u64 = 0xc1000000
+// A lineweight by block, -2.
+priv const DWG_LEADER_WEIGHT: u64 = 0xfffffffe
+
+/// A style of dimensions, leaders or tables, with the entities that use it.
+pub struct DwgNoted {
+    name: str
+    handle: u64
+    // Its arrowhead's block, or 0 for the filled arrowhead that has none.
+    head: u64 = 0
+    cursor: std.json.DocElems
+    users: Vec<u64> = []
+}
+
+/// The block of an arrowhead other than the filled one.
+pub struct DwgHead {
+    block: str
+    record: u64
+    // A dimension's tick, whose inserts its record lists.
+    tick: bool
+    inserts: Vec<u64> = []
+}
+
+/// Where a leader's parts go, as `leaderPicture` finds them.
+pub struct DwgLeader {
+    side: u64
+    connection: GeoPoint
+    direction: f64
+    far: Option<GeoPoint> = .None
+    far_direction: f64 = 1.0
+    vertical: bool
+    curved: bool
+    attachment: u64
+    vertical_attachment: u64
+    height: f64
+    arrow: f64
+    landing: f64
+    gap: f64
+    // 1 to 3: left, center or right.
+    held: u64
+    note: str = ""
+    width: f64 = 0.0
+    frame: bool = false
+    mask: f64 = 0.0
+    mask_color: u64 = 256
+    location: GeoPoint
+    base: GeoPoint
+    // The block it places in the text's stead, and its scale.
+    block: Option<u64> = .None
+    scale: f64 = 1.0
+    insertion: bool = false
+}
+
+/// What the notes of a drawing look like, for their extents and their records.
+pub struct DwgScene {
+    pictures: Vec<CadPicture> = []
+    // The records and entity names of those pictures.
+    whos: Vec<str> = []
+    leaders: Vec<DwgLeader> = []
+    grids: Vec<CadGridShape> = []
+    grid_entities: Vec<std.json.DocElems> = []
+    // How far each leader reaches in the extents and in the view.
+    leader_boxes: Vec<(GeoBox, GeoBox)> = []
+}
+
+/// Whether a kind is a dimension.
+priv fn dwg_dimension(kind: u64) -> bool { kind == DWG_LINEAR || kind >= 17 }
+
+/// The styles in one list of the drawing, after a Standard one for leaders and tables.
+priv fn dwg_noted(root: std.json.DocNode, key: str, prefix: [u8], standard: bool, mut names: std.Map<str, u64>) -> Vec<DwgNoted> {
+    let out: Vec<DwgNoted> = []
+    let list = cad_field(root, key)
+    if cad_count(root, key) == 0 { return out }
+    let it = list.elems()
+    let at = it
+    if standard { out.push(DwgNoted { name: "Standard", handle: dwg_key(prefix, "Standard"), cursor: at }) }
+    while it.next(list) is .Some(s) {
+        let name = cad_str(s, "name")
+        dwg_learn(mut names, name, out.len())
+        out.push(DwgNoted { handle: dwg_key(prefix, name), name: move name, cursor: at })
+        at = it
+    }
+    out
+}
+
+/// The arrowheads that styles use and that have a block.
+pub fn DwgPlan.take_heads(mut p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    for ticks in [true, false] {
+        let list = cad_field(root, if ticks { "dimensionStyles" } else { "leaderStyles" })
+        let it = list.elems()
+        let i: u64 = if ticks { 0 } else { 1 }
+        while it.next(list) is .Some(s) {
+            let block = if ticks { cad_tick(s)? } else { cad_arrow(s)? }
+            if !block.is_empty() {
+                let record = dwg_key(b"block:", block)
+                if ticks { p.dims[i].head = record } else { p.leads[i].head = record }
+                let known = false
+                for h in p.heads { if h.record == record { known = true } }
+                if !known { p.heads.push(DwgHead { block: move block, record, tick: ticks }) }
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn GeoBox.at(mut b: GeoBox, x: f64, y: f64) { b.include(GeoPoint { x, y }) }
+
+/// Adds one box to another in the way `Math.min` and `Math.max` do.
+pub fn GeoBox.join_box(mut b: GeoBox, inner: GeoBox) {
+    if inner.low.x == std.f64.INFINITY { return }
+    b.widen(inner.low)
+    b.widen(inner.high)
+}
+
+// Dimensions.
+
+/// How far a dimension reaches: its lines, arcs, arrowheads and the middle of its text, or all of
+/// its text.
+priv fn dwg_picture_box(g: CadDimGeometry) -> (GeoBox, GeoBox) {
+    let box = DWG_NOWHERE
+    for lines in [g.extensions.view_of(), g.lines.view_of(), g.leaders.view_of()] {
+        for (from, to) in lines {
+            box.include(from)
+            box.include(to)
+        }
+    }
+    for (center, radius, start, end) in g.arcs {
+        let sweep = author_turn(end - start)
+        let list = [start, end, 0.0, 90.0, 180.0, 270.0]
+        for i in 0..6 {
+            if i > 1 && author_turn(list[i] - start) > sweep { continue }
+            let d = cad_direction(list[i])
+            box.at(center.x + d.x * radius, center.y + d.y * radius)
+        }
+    }
+    for shape in g.arrows { for corner in shape { box.include(corner) } }
+    let view = box
+    if !g.labels.is_empty() { box.include(g.labels[0].middle) }
+    for label in g.labels {
+        if label.layout.ink.low.x > label.layout.ink.high.x { continue }
+        for c in label.middle.corners(label.dir, label.layout.ink) { view.widen(c) }
+    }
+    (box, view)
+}
+
+/// `DIMZIN`'s and the other choices of a style, as DIMSTYLE holds them.
+priv fn dwg_dims(s: std.json.DocNode, tick: bool) -> DwgDims fails { DrawingError } {
+    let v = DwgDims { scale: dwg_double(cad_num(s, "scale", 1.0)), arrow: dwg_double(cad_num(s, "arrowSize")),
+        offset: dwg_double(cad_num(s, "extensionOffset")), beyond: dwg_double(cad_num(s, "extensionBeyond")), level: false,
+        above: if cad_str(s, "textPlacement") == "centered" { 0 } else { 1 }, text: dwg_double(cad_num(s, "textHeight")),
+        factor: dwg_double(cad_num(s, "measurementScale", 1.0)), gap: dwg_double(cad_num(s, "textGap")), line_inside: true,
+        text_inside: cad_str(s, "textFit", "inside") == "inside", digits: cad_num(s, "precision").to_u64() }
+    let prefix = cad_str(s, "prefix")
+    let suffix = cad_str(s, "suffix")
+    if !prefix.is_empty() || !suffix.is_empty() { v.affix = "$prefix<>$suffix" }
+    if tick { v.extend = dwg_double(cad_num(s, "lineExtension", cad_num(s, "arrowSize"))) }
+    let architectural = cad_str(s, "units") == "architectural"
+    if architectural {
+        v.zeros = match cad_str(s, "feetInchZeros") { "neither" => 0, "both" => 1, "feet" => 2, _ => 3 }
+        v.fraction = match cad_str(s, "fraction") { "stacked" => 0, "diagonal" => 1, _ => 2 }
+        v.length_units = 4
+    } else { v.zeros = match cad_str(s, "suppressZeros") { "leading" => 4, "trailing" => 8, "both" => 12, _ => 0 } }
+    if s.get("fractionScale").is_some() { v.fraction_scale = dwg_double(cad_num(s, "fractionScale")) }
+    v.moves = dwg_text_move(cad_str(s, "textMove", if cad_str(s, "textFit") == "leader" { "leader" } else { "" }))
+    v.angle_units = match cad_str(s, "angleUnits") { "degrees-minutes-seconds" => 1, "grads" => 2, "radians" => 3, _ => 0 }
+    v.angle_digits = cad_num(s, "anglePrecision").to_u64()
+    v.angle_zeros = match cad_str(s, "suppressAngleZeros") { "leading" => 1, "trailing" => 2, "both" => 3, _ => 0 }
+    v.arc_symbol = match cad_str(s, "arcSymbol") { "above" => 1, "none" => 2, _ => 0 }
+    if s.get("dimensionLineweight") is .Some(w) { v.line_weight = dwg_hundredths(w.as_f64() ?? 0.0) }
+    if s.get("extensionLineweight") is .Some(w) { v.extension_weight = dwg_hundredths(w.as_f64() ?? 0.0) }
+    let (masked, color) = cad_dim_mask(s)?
+    if masked { v.fill = if color == 0 { 1 } else { 2 } }
+    if color != 0 { v.fill_color = 0xc3000000 | color.to_u64() }
+    v
+}
+
+priv fn dwg_text_move(name: str) -> u64 { match name { "leader" => 1, "free" => 2, _ => 0 } }
+
+/// Math.round of a lineweight in hundredths.
+priv fn dwg_hundredths(x: f64) -> u64 { (x * 100.0 + 0.5).floor().to_u64() }
+
+priv fn DwgFile.dimension_style(mut f: DwgFile, p: DwgPlan, handle: u64, name: str, users: [u64], v: DwgDims, font: u64, tick: u64) {
+    f.r.open(handle)
+    f.r.object(users.len())
+    f.r.owned(handle, p.dimension_table)
+    for h in users { f.r.soft(h) }
+    f.r.text(name)
+    f.r.bs(0)
+    f.r.dimensions(v)
+    f.r.bs(v.line_weight)
+    f.r.bs(v.extension_weight)
+    f.r.bit(false)
+    f.r.hard(0)
+    f.r.hard(font)
+    f.r.hard(0)
+    f.r.hard(tick)
+    for _ in 0..5 { f.r.hard(0) }
+    f.add(handle, DWG_TYPE_DIMENSION_STYLE)
+}
+
+pub fn DwgFile.dimension_styles(mut f: DwgFile, p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    let list = cad_field(root, "dimensionStyles")
+    for d in p.dims {
+        let at = d.cursor
+        let s = at.next(list) ?? root
+        f.dimension_style(p, d.handle, d.name, d.users, dwg_dims(s, d.head != 0)?, p.styles[p.style(s, "textStyle")?].handle, d.head)
+    }
+    let count = if p.dims.is_empty() { 0 } else { p.dims.len() + 1 }
+    if count > 0 { f.dimension_style(p, p.dimension_standard, "Standard", [], DwgDims {}, p.first_style, 0) }
+    f.r.table(p.dimension_table, count)
+    f.r.rc(count)
+    if count > 0 {
+        f.r.soft_owner(p.dimension_standard)
+        for d in p.dims { f.r.soft_owner(d.handle) }
+        f.r.hard(p.dimension_standard)
+        for d in p.dims { f.r.hard(d.handle) }
+    }
+    f.add(p.dimension_table, DWG_TYPE_DIMENSION_CONTROL)
+}
+
+/// The variables a dimension sets itself, as extended data of the app, which DSTYLE starts.
+pub struct DwgOwn {
+    bytes: std.bytes.Bytes
+}
+
+pub fn DwgOwn.short(mut o: DwgOwn, value: u64) {
+    o.bytes.push_byte(70)
+    o.bytes.push_u16_le(value.to_u16())
+}
+
+pub fn DwgOwn.set(mut o: DwgOwn, code: u64, value: u64) {
+    o.short(code)
+    o.short(value)
+}
+
+pub fn DwgOwn.real(mut o: DwgOwn, code: u64, value: f64) {
+    o.short(code)
+    o.bytes.push_byte(40)
+    o.bytes.push_u64_le(value.to_bits())
+}
+
+priv fn dwg_own(e: std.json.DocNode, s: std.json.DocNode, kind: u64) -> std.bytes.Bytes {
+    let o = DwgOwn { bytes: std.bytes.Bytes.new() }
+    for b in b"\x00\x06\x00D\x00S\x00T\x00Y\x00L\x00E\x00\x02\x00" { o.bytes.push_byte(b) }
+    let start = o.bytes.len()
+    if e.get("scale") is .Some(v) { o.real(40, v.as_f64() ?? 1.0) }
+    if e.get("textPlacement").is_some() { o.set(77, if cad_str(e, "textPlacement") == "centered" { 0 } else { 1 }) }
+    if e.get("textMove").is_some() { o.set(279, dwg_text_move(cad_str(e, "textMove"))) }
+    if kind >= 18 && kind <= 20 {
+        let jog = dwg_round(cad_num(s, "jogAngle", 45.0))
+        if kind == 20 && jog != 45.0 { o.real(50, jog * std.f64.PI / 180.0) }
+        if cad_str(s, "radialText") == "horizontal" {
+            o.set(73, 1)
+            o.set(74, 1)
+        }
+    }
+    if o.bytes.len() == start { return std.bytes.Bytes.new() }
+    o.bytes.push_byte(2)
+    o.bytes.push_byte(1)
+    o.bytes
+}
+
+/// A dimension after its handle, and the code of its type.
+pub fn DwgFile.dimension(mut f: DwgFile, p: DwgPlan, scene: DwgScene, root: std.json.DocNode, e: std.json.DocNode, slot: DwgSlot, look: DwgLook) -> u64 fails { DrawingError } {
+    let picture = scene.pictures[slot.link]
+    let i = dwg_find(p.dim_names, dwg_bytes(cad_field(e, "style"))) ?? 0
+    let at = p.dims[i].cursor
+    let s = at.next(cad_field(root, "dimensionStyles")) ?? root
+    let own = dwg_own(e, s, slot.kind)
+    if own.len() > 0 { f.r.extended(p.app, own) }
+    f.r.entity(slot.handle, look)
+    f.r.rc(0)
+    f.r.xyz(0.0, 0.0, 1.0)
+    f.r.xy(dwg_point(picture.text))
+    f.r.bd(0.0)
+    let radial = slot.kind >= 18 && slot.kind <= 20
+    f.r.rc(if e.get("textAt").is_some() || (radial && e.get("textFromCenter").is_some()) { 10 } else { 11 })
+    f.r.text(if e.get("text").is_some() || e.get("textBelow").is_some() { cad_dim_file_text(e) } else { "" }, true)
+    f.r.bd(0.0)
+    f.r.bd(0.0)
+    f.r.xyz(1.0, 1.0, 1.0)
+    f.r.bd(0.0)
+    f.r.bs(5)
+    f.r.bs(1)
+    f.r.bd(1.0)
+    f.r.bd(dwg_fifteen(picture.measured))
+    f.r.bits(0, 3)
+    f.r.xy(GeoPoint { x: 0.0, y: 0.0 })
+    let definition = dwg_point(picture.definition)
+    let code = match slot.kind {
+        7 | 17 => {
+            f.r.flat(dwg_point(cad_point(e, "from")))
+            f.r.flat(dwg_point(cad_point(e, "to")))
+            f.r.flat(definition)
+            f.r.bd(0.0)
+            if slot.kind == 7 {
+                let angle = dwg_round(author_turn(dwg_round(cad_num(e, "angle"))))
+                f.r.bd(dwg_radians(if angle == 360.0 { 0.0 } else { angle }))
+                DWG_TYPE_DIMENSION_LINEAR
+            } else { DWG_TYPE_DIMENSION_ALIGNED }
+        },
+        18 | 20 => {
+            f.r.flat(definition)
+            f.r.flat(dwg_point(cad_point(e, "point")))
+            f.r.bd(0.0)
+            if slot.kind == 20 {
+                f.r.flat(dwg_point(cad_point(e, "start")))
+                f.r.flat(dwg_point(cad_point(e, "jog")))
+                p.class_radial
+            } else { DWG_TYPE_DIMENSION_RADIUS }
+        },
+        19 => {
+            f.r.flat(dwg_point(cad_point(e, "point")))
+            f.r.flat(definition)
+            f.r.bd(0.0)
+            DWG_TYPE_DIMENSION_DIAMETER
+        },
+        21 => {
+            for key in ["at", "from", "to", "vertex"] { f.r.flat(dwg_point(cad_point(e, key))) }
+            DWG_TYPE_DIMENSION_ANGULAR
+        },
+        22 => {
+            let arc = cad_sweep(e)?
+            f.r.flat(definition)
+            f.r.flat(dwg_point(arc.first))
+            f.r.flat(dwg_point(arc.second))
+            f.r.flat(dwg_point(arc.center))
+            f.r.bit(false)
+            f.r.bd(dwg_fifteen(arc.start * std.f64.PI / 180.0))
+            f.r.bd(dwg_fifteen(((arc.start + arc.sweep) % 360.0) * std.f64.PI / 180.0))
+            f.r.bit(false)
+            f.r.flat(dwg_point(arc.first))
+            f.r.flat(dwg_point(arc.second))
+            p.class_arc
+        },
+        _ => {
+            f.r.flat(dwg_point(cad_point(e, "origin")))
+            f.r.flat(dwg_point(cad_point(e, "feature")))
+            f.r.flat(dwg_point(picture.ordinate_end ?? cad_point(e, "leaderEnd")))
+            f.r.rc(if cad_str(e, "axis") == "x" { 1 } else { 0 })
+            DWG_TYPE_DIMENSION_ORDINATE
+        },
+    }
+    f.r.hard(p.dims[i].handle)
+    f.r.hard(dwg_part(b"dimension-picture:", scene.whos[slot.link], "record"))
+    code
+}
+
+priv fn dwg_part(prefix: [u8], who: str, part: str) -> u64 { dwg_key(prefix, "$who/$part") }
+
+/// The index a lineweight in hundredths has, by block below 0.
+priv fn dwg_drawn_weight(code: f64) -> u64 fails { DrawingError } {
+    if code < 0.0 { return DWG_BY_BLOCK }
+    for i in 0..DWG_WEIGHTS.len() { if DWG_WEIGHTS[i] == code / 100.0 { return i } }
+    fail drawing_error("The leading CAD app has no lineweight of ${code / 100.0}")
+}
+
+/// The block that draws a dimension.
+pub fn DwgFile.picture(mut f: DwgFile, p: DwgPlan, scene: DwgScene, root: std.json.DocNode, e: std.json.DocNode, k: u64) fails { DrawingError } {
+    let picture = scene.pictures[k]
+    let g = picture.geometry
+    let i = dwg_find(p.dim_names, dwg_bytes(cad_field(e, "style"))) ?? 0
+    let at = p.dims[i].cursor
+    let s = at.next(cad_field(root, "dimensionStyles")) ?? root
+    let who = scene.whos[k]
+    let prefix: [u8] = b"dimension-picture:"
+    let record = dwg_part(prefix, who, "record")
+    let owned: Vec<u64> = []
+    for part in 0..g.extensions.len() { owned.push(dwg_part(prefix, who, ["extension-1", "extension-2", "dimension-line"][part])) }
+    for part in 0..g.lines.len() { owned.push(dwg_part(prefix, who, if part == 0 { "dimension-line" } else { "dimension-line-${part + 1}" })) }
+    for part in 0..g.leaders.len() { owned.push(dwg_part(prefix, who, "leader-${part + 1}")) }
+    let arcs = owned.len()
+    for part in 0..g.arcs.len() { owned.push(dwg_part(prefix, who, "arc-${part + 1}")) }
+    let heads = owned.len()
+    for part in 0..g.arrows.len() { owned.push(dwg_part(prefix, who, "arrowhead-${part + 1}")) }
+    let texts = owned.len()
+    for part in 0..g.labels.len() { owned.push(dwg_part(prefix, who, if part == 0 { "text" } else { "text-below" })) }
+    f.block(p, DwgHeld { name: "*D", record, anonymous: true }, owned, [])
+    let extension = dwg_drawn_weight(cad_dim_weight(s, "extensionLineweight"))?
+    let drawn = dwg_drawn_weight(cad_dim_weight(s, "dimensionLineweight"))?
+    // By block, with the dimension's transparency.
+    let look = DwgLook { layer: p.layer(dwg_bytes(cad_field(e, "layer")))?, color: 0, faded: 0x1000000, owner: record, weight: extension }
+    let n: u64 = 0
+    for lines in [g.extensions.view_of(), g.lines.view_of(), g.leaders.view_of()] {
+        for (from, to) in lines {
+            f.r.open(owned[n])
+            f.r.entity(owned[n], look)
+            f.r.segment(dwg_point(from), dwg_point(to))
+            f.add(owned[n], DWG_TYPE_LINE)
+            n += 1
+        }
+        look.weight = drawn
+    }
+    for part in 0..g.arcs.len() {
+        let (center, radius, start, end) = g.arcs[part]
+        let handle = owned[arcs + part]
+        f.r.open(handle)
+        f.r.entity(handle, look)
+        f.r.circle(dwg_point(center), dwg_double(radius))
+        f.r.bd(dwg_arc_radians(start))
+        f.r.bd(dwg_arc_radians(end))
+        f.add(handle, DWG_TYPE_ARC)
+    }
+    for part in 0..g.arrows.len() {
+        let handle = owned[heads + part]
+        f.r.open(handle)
+        if g.ticks.is_empty() {
+            look.weight = DWG_BY_LAYER
+            f.r.entity(handle, look)
+            let (left, right, tip) = g.solids[part]
+            f.r.solid([dwg_point(left), dwg_point(right), dwg_point(tip), dwg_point(tip)])
+            f.add(handle, DWG_TYPE_SOLID)
+            continue
+        }
+        let (tip, size, turn) = g.ticks[part]
+        f.r.entity(handle, look)
+        let scale = dwg_double(size)
+        f.r.insert(dwg_point(tip), GeoPoint { x: scale, y: scale }, scale, dwg_radians(dwg_double(turn)))
+        f.r.bit(false)
+        f.r.hard(p.dims[i].head)
+        f.add(handle, DWG_TYPE_INSERT)
+    }
+    look.weight = DWG_BY_LAYER
+    let widest = 0.0
+    for label in g.labels { widest = std.f64.max(widest, label.layout.widest) }
+    let (masked, color) = cad_dim_mask(s)?
+    let font = p.styles[p.style(s, "textStyle")?].handle
+    for part in 0..g.labels.len() {
+        let label = g.labels[part]
+        let handle = owned[texts + part]
+        let height = dwg_double(label.height)
+        // Its box is as wide as the wider text and as tall as a letter.
+        let laid = DwgLaid { inked: true, ink: DWG_NOWHERE, widest: dwg_double(widest),
+            frame: GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 0.0, y: height } } }
+        f.r.open(handle)
+        f.r.entity(handle, look)
+        f.r.paragraph(DwgNote { at: label.middle, rotation: label.rotation, direction: if dwg_double(label.rotation) == 0.0 { GeoPoint { x: 1.0, y: 0.0 } } else { label.dir }, height: label.height, align: 1, valign: 1,
+            mask: if masked { 1.25 } else { 0.0 }, mask_color: if color == 0 { 256 } else { color.to_u64() } }, laid, font, label.value)
+        f.add(handle, DWG_TYPE_MTEXT)
+    }
+}
+
+/// SOLID after its head.
+pub fn DwgRecord.solid(mut r: DwgRecord, corners: [GeoPoint; 4]) {
+    r.bit(true)
+    r.bd(0.0)
+    for c in corners { r.xy(c) }
+    r.bit(true)
+}
+
+/// The blocks of ticks and leader arrowheads, whose strokes are by block on layer 0.
+pub fn DwgFile.heads(mut f: DwgFile, p: DwgPlan) {
+    for h in p.heads {
+        let count: u64 = match h.block { "_Open" => 3, "_Dot" => 2, "_None" => 0, _ => 1 }
+        let owned: Vec<u64> = []
+        if count > 0 { owned.push(dwg_key(b"arrowhead:", h.block)) }
+        for i in 1..std.num.max(count, 1) { owned.push(dwg_key(b"arrowhead:", "${h.block}/$i")) }
+        f.block(p, DwgHeld { name: h.block.clone(), record: h.record }, owned, h.inserts)
+        for i in 0..count {
+            let look = DwgLook { layer: p.layer_zero, color: 0, line: 1, owner: h.record }
+            let wide = h.block == "_ArchTick" || (h.block == "_Dot" && i == 0)
+            if !wide { look.weight = DWG_BY_BLOCK }
+            f.r.open(owned[i])
+            f.r.entity(owned[i], look)
+            if !wide {
+                let origin = GeoPoint { x: 0.0, y: 0.0 }
+                let (from, to) = match h.block {
+                    "_Oblique" => (GeoPoint { x: -0.5, y: -0.5 }, GeoPoint { x: 0.5, y: 0.5 }),
+                    "_Open" => if i == 2 { (origin, GeoPoint { x: -1.0, y: 0.0 }) }
+                        else { (GeoPoint { x: -1.0, y: if i == 0 { 1.0 / 6.0 } else { -1.0 / 6.0 } }, origin) },
+                    _ => (GeoPoint { x: -0.5, y: 0.0 }, GeoPoint { x: -1.0, y: 0.0 }),
+                }
+                f.r.segment(dwg_point(from), dwg_point(to))
+                f.add(owned[i], DWG_TYPE_LINE)
+                continue
+            }
+            // A stroke as wide as the tick, or a ring that fills itself.
+            let dot = h.block == "_Dot"
+            f.r.bs(if dot { 512 | 16 | 4 } else { 4 })
+            f.r.bd(dwg_double(if dot { 0.5 } else { 0.15 }))
+            f.r.bl(2)
+            if dot { f.r.bl(2) }
+            let from = if dot { GeoPoint { x: -0.25, y: 0.0 } } else { GeoPoint { x: -0.5, y: -0.5 } }
+            let to = GeoPoint { x: -from.x, y: if dot { 0.0 } else { 0.5 } }
+            f.r.xy(from)
+            f.r.dd(to.x, from.x)
+            f.r.dd(to.y, from.y)
+            if dot {
+                f.r.bd(1.0)
+                f.r.bd(1.0)
+            }
+            f.add(owned[i], DWG_TYPE_POLYLINE)
+        }
+    }
+}
+
+// Leaders.
+
+priv fn dwg_shaft(mut box: GeoBox, shafts: std.json.DocNode, end: GeoPoint, level: f64, size: f64, head: str, curved: bool) fails { DrawingError } {
+    let it = shafts.elems()
+    while it.next(shafts) is .Some(shaft) {
+        if shaft.len() == 0 { continue }
+        let points: Vec<GeoPoint> = []
+        let vertices = shaft.elems()
+        while vertices.next(shaft) is .Some(v) { points.push(cad_rounded(cad_pair(v))) }
+        points.push(end)
+        let tip = points[0]
+        let length = js_hypot(tip.x - points[1].x, tip.y - points[1].y)
+        let along = if length > 0.0 { GeoPoint { x: (tip.x - points[1].x) / length, y: (tip.y - points[1].y) / length } } else { GeoPoint { x: 1.0, y: 0.0 } }
+        let room = size > 0.0 && (!curved || length >= size)
+        let own = [(0.0f64, 0.0f64), (-1.0, 1.0 / 6.0), (-1.0, -1.0 / 6.0), (-1.0, 0.0), (-0.5, 0.0)]
+        let spots: Vec<GeoPoint> = []
+        for (x, y) in own { spots.push(GeoPoint { x: tip.x + (along.x * x - along.y * y) * size, y: tip.y + (along.y * x + along.x * y) * size }) }
+        if room {
+            match head {
+                "" => { box.include(tip); box.include(spots[1]); box.include(spots[2]) },
+                "_Open" => for i in [1u64, 0, 2, 3] { box.include(spots[i]) },
+                "_Dot" => {
+                    box.include(spots[4])
+                    box.include(spots[3])
+                    let center = spots[0]
+                    box.at(center.x - 0.5 * size, center.y - 0.5 * size)
+                    box.at(center.x + 0.5 * size, center.y + 0.5 * size)
+                },
+                _ => {},
+            }
+        }
+        if room && head != "_None" { points[0] = spots[3] }
+        if curved { cad_shaft_curve(points, GeoPoint { x: -along.x, y: -along.y }, level, mut box)? }
+        else { for c in points { box.include(c) } }
+    }
+}
+
+/// Lays a leader out and measures it.
+priv fn dwg_leader(mut w: CadFile, root: std.json.DocNode, cad: CadPlan, e: std.json.DocNode, s: std.json.DocNode) -> (DwgLeader, GeoBox, GeoBox) fails { DrawingError } {
+    let shafts = cad_field(e, "shafts")
+    let first = shafts.at(0) ?? { fail drawing_error("A leader has no shaft") }
+    let before = cad_rounded(cad_pair(first.at(first.len().saturating_sub(1)) ?? first))
+    let at = cad_rounded(cad_point(e, "at"))
+    let set = cad_str(e, "side")
+    let side: u64 = match set {
+        "right" => 0, "left" => 1, "above" => 2, "below" => 3,
+        _ => if cad_str(s, "direction") == "vertical" { if at.y >= before.y { 2 } else { 3 } } else if at.x >= before.x { 0 } else { 1 },
+    }
+    let vertical = side >= 2
+    let way: f64 = if side == 0 || side == 2 { 1.0 } else { -1.0 }
+    let wraps = e.get("width").is_some()
+    let l = DwgLeader { side, connection: at, direction: way, vertical, curved: cad_str(e, "shaft", cad_str(s, "shaft")) == "curved",
+        attachment: cad_attachment(cad_str(e, "attachment", cad_str(s, "attachment", "first-line")))?.to_u64(),
+        vertical_attachment: if cad_str(e, "verticalAttachment", cad_str(s, "verticalAttachment")) == "line" { 10 } else { 9 },
+        height: cad_leader_scaled(e, s, "textHeight", 0.0), arrow: cad_leader_scaled(e, s, "arrowSize", 0.0),
+        landing: cad_leader_scaled(e, s, "landing", 0.0), gap: cad_leader_scaled(e, s, "gap", 0.0),
+        held: if vertical { if wraps { 1 } else { 2 } } else if side == 0 { 1 } else { 3 }, location: at, base: at }
+    if wraps { l.width = cad_leader_scaled(e, s, "width", 0.0) }
+    let far = cad_count(e, "farShafts") > 0
+    let frame = cad_bool(e, "frame", cad_bool(s, "frame"))
+    let box = DWG_NOWHERE
+    let view = DWG_NOWHERE
+    let level = GeoPoint { x: 1.0, y: 0.0 }
+    let other = at
+    // The text's or the block's own box.
+    let around = DWG_NOWHERE
+    let text = e.get("text")
+    let name = if e.get("block").is_some() { cad_str(e, "block") } else if text.is_none() { cad_str(s, "block") } else { "" }
+    if !name.is_empty() {
+        let i = cad_leader_block(cad, name)?
+        let outline = cad_outline(mut w, root, cad, i)?
+        let scale = dwg_round(cad_num(s, "blockScale", 1.0)) * dwg_round(cad_num(s, "scale", 1.0))
+        let asked = cad_str(s, "blockConnection") == "insertion"
+        let crossing = asked && outline.left <= outline.right
+        let lo = outline.box.low
+        let hi = outline.box.high
+        let near = if crossing { outline.left } else { lo.x }
+        let past = if crossing { outline.right } else { hi.x }
+        let x = at.x + way * l.landing - (if side == 1 { past } else { near }) * scale
+        let y = if crossing { at.y } else { at.y - (lo.y + hi.y) / 2.0 * scale }
+        around = GeoBox { low: GeoPoint { x: x + lo.x * scale, y: y + lo.y * scale }, high: GeoPoint { x: x + hi.x * scale, y: y + hi.y * scale } }
+        l.block = .Some(i)
+        l.scale = scale
+        l.insertion = asked
+        l.location = cad_rounded(GeoPoint { x, y })
+        l.base = cad_rounded(GeoPoint { x: x + near * scale, y: at.y })
+        other = GeoPoint { x: (if side == 0 { around.high.x } else { around.low.x }) + way * l.landing, y: at.y }
+        box.include(around.low)
+        box.include(around.high)
+        view = box
+    } else {
+        let list = cad_field(e, "text")
+        let lines = list.elems()
+        let values: Vec<str> = []
+        while lines.next(list) is .Some(line) { values.push(line.as_str() ?? "") }
+        l.note = std.text.join(values, "\\P")
+        if !vertical && l.attachment == 8 { l.note = "\\L${l.note}" }
+        let font = cad_style(cad, cad_str(e, "textStyle", cad_str(s, "textStyle", "Standard")))?
+        let laid = cad_layout(cad.styles[font], l.note, CadNote { height: l.height, width: l.width, align: (l.held - 1).to_u8() })?
+        let wide = laid.widest
+        let bottom = laid.frame.low.y
+        let line = l.height + std.f64.max(0.0, laid.baseline - bottom)
+        let x = at.x + way * (l.landing + l.gap)
+        if vertical {
+            x = at.x - (if wraps { wide / 2.0 } else { 0.0 })
+            if side == 2 { l.location = GeoPoint { x, y: at.y + l.gap - bottom } }
+            else {
+                l.location = GeoPoint { x, y: at.y - l.gap }
+                l.base = GeoPoint { x: at.x, y: l.location.y + bottom - l.gap }
+            }
+            if l.vertical_attachment == 10 {
+                view.at(at.x - wide / 2.0, at.y)
+                view.at(at.x + wide / 2.0, at.y)
+            }
+        } else {
+            let above = [0.0f64, line / 2.0, -bottom / 2.0, -bottom - line / 2.0, -bottom, -laid.baseline + 0.2 * l.height,
+                1.2 * l.height, line, 1.2 * l.height]
+            l.location = GeoPoint { x, y: at.y + above[l.attachment] }
+            l.base = GeoPoint { x: if side == 0 { at.x + l.landing } else { x - wide - l.gap }, y: at.y }
+            if (l.attachment == 5 || l.attachment == 6 || l.attachment == 8) && !frame {
+                view.at(at.x + way * l.landing, at.y)
+                view.at(x + way * wide + (if far { way * (l.gap + l.landing) } else { 0.0 }), at.y)
+            }
+        }
+        l.location = cad_rounded(l.location)
+        l.base = cad_rounded(l.base)
+        let left = if l.held == 1 { 0.0 } else if l.held == 2 { -wide / 2.0 } else { -wide }
+        around = GeoBox { low: GeoPoint { x: l.location.x + left, y: l.location.y + bottom },
+            high: GeoPoint { x: l.location.x + left + wide, y: l.location.y + laid.frame.high.y } }
+        if laid.ink.low.x <= laid.ink.high.x { for c in l.location.corners(level, laid.ink) { view.widen(c) } }
+        other = if vertical {
+            GeoPoint { x: at.x, y: if side == 2 { l.location.y + laid.frame.high.y + l.gap } else { l.location.y + bottom - l.gap } }
+        } else { GeoPoint { x: (if side == 0 { l.location.x + wide } else { l.location.x - wide }) + way * (l.gap + l.landing), y: at.y } }
+        l.frame = frame
+    }
+    let (color, factor) = cad_mask(e)?
+    l.mask = factor
+    l.mask_color = if color == 0 { 256 } else { color.to_u64() }
+    let drawn = DWG_NOWHERE
+    let head = cad_arrow(s)?
+    let over = !vertical && l.landing > 0.0
+    dwg_shaft(mut drawn, shafts, if l.curved && !vertical { GeoPoint { x: at.x + way * l.landing, y: at.y } } else { at }, way, l.arrow, head, l.curved)?
+    if over && !l.curved {
+        drawn.include(at)
+        drawn.at(at.x + way * l.landing, at.y)
+    }
+    if far {
+        let end = cad_rounded(other)
+        l.far = .Some(end)
+        l.far_direction = -way
+        dwg_shaft(mut drawn, cad_field(e, "farShafts"), if l.curved && !vertical { GeoPoint { x: end.x - way * l.landing, y: end.y } } else { end }, -way, l.arrow, head, l.curved)?
+        if over && !l.curved {
+            drawn.include(end)
+            drawn.at(end.x - way * l.landing, end.y)
+        }
+    }
+    for by in [if l.frame { l.gap } else { std.f64.NAN }, if factor != 0.0 { (factor - 1.0) * l.height } else { std.f64.NAN }] {
+        if by.is_nan() { continue }
+        drawn.at(around.low.x - by, around.low.y - by)
+        drawn.at(around.high.x + by, around.high.y + by)
+    }
+    box.join_box(drawn)
+    view.join_box(drawn)
+    box.include(l.location)
+    (move l, box, view)
+}
+
+pub fn DwgFile.leader_styles(mut f: DwgFile, p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    if p.leads.is_empty() { return }
+    let dictionary = dwg_key(b"dictionary:", "acad_mleaderstyle")
+    f.style_dictionary(dictionary, p.root, p.leads)
+    let list = cad_field(root, "leaderStyles")
+    for i in 0..p.leads.len() {
+        let style = p.leads[i]
+        let at = style.cursor
+        // Standard sets none of its fields.
+        let s = if i == 0 { list } else { at.next(list) ?? list }
+        let scale = dwg_double(cad_num(s, "scale", 1.0))
+        let attachment = cad_attachment(cad_str(s, "attachment", "first-line"))?.to_u64()
+        let vertical: u64 = if cad_str(s, "verticalAttachment") == "line" { 10 } else { 9 }
+        let block: u64 = if s.get("block").is_some() {
+            p.blocks[dwg_find(p.block_names, dwg_bytes(cad_field(s, "block"))) ?? { fail drawing_error("Unknown block in leader style ${style.name}") }].record
+        } else { 0 }
+        f.r.open(style.handle)
+        f.r.object(1 + style.users.len())
+        f.r.owned(style.handle, dictionary)
+        f.r.soft(dictionary)
+        for h in style.users { f.r.soft(h) }
+        for v in [2u64, if block == 0 { 2 } else { 1 }, 1, 0] { f.r.bs(v) }
+        f.r.bl(2)
+        f.r.bd(0.0)
+        f.r.bd(0.0)
+        f.r.bs(if cad_str(s, "shaft") == "curved" { 2 } else { 1 })
+        f.r.color(DWG_COLOR_BLOCK)
+        f.r.hard(p.by_block)
+        f.r.bl(DWG_LEADER_WEIGHT)
+        f.r.bit(true)
+        f.r.bd(dwg_double(cad_leader_scaled(s, s, "gap", 0.09)))
+        f.r.bit(true)
+        f.r.bd(dwg_double(cad_leader_scaled(s, s, "landing", 0.36)))
+        f.r.text(b"")
+        f.r.hard(style.head)
+        f.r.bd(dwg_double(cad_leader_scaled(s, s, "arrowSize", 0.18)))
+        f.r.text(b"")
+        f.r.hard(p.styles[p.style(s, "textStyle")?].handle)
+        for v in [attachment, attachment, 1, 0] { f.r.bs(v) }
+        f.r.color(DWG_COLOR_BLOCK)
+        f.r.bd(dwg_double(cad_leader_scaled(s, s, "textHeight", 0.18)))
+        f.r.bit(cad_bool(s, "frame"))
+        f.r.bit(false)
+        f.r.bd(dwg_double(0.18 * scale))
+        f.r.hard(block)
+        f.r.color(DWG_COLOR_BLOCK)
+        let size = dwg_double(cad_num(s, "blockScale", 1.0))
+        f.r.xyz(size, size, size)
+        f.r.bit(true)
+        f.r.bd(0.0)
+        f.r.bit(true)
+        f.r.bs(if cad_str(s, "blockConnection") == "insertion" { 1 } else { 0 })
+        f.r.bd(1.0)
+        f.r.bits(0, 2)
+        f.r.bd(dwg_double(0.125 * scale))
+        f.r.bs(if cad_str(s, "direction") == "vertical" { 1 } else { 0 })
+        f.r.bs(vertical)
+        f.r.bs(vertical)
+        f.r.bit(false)
+        f.add(style.handle, 500)
+    }
+}
+
+/// A dictionary of styles, which the root holds.
+pub fn DwgFile.style_dictionary(mut f: DwgFile, handle: u64, root: u64, styles: [DwgNoted]) {
+    let names: Vec<DwgNamed> = Vec.with_capacity(styles.len())
+    for s in styles { names.push(DwgNamed { name: s.name.clone(), handle: s.handle }) }
+    f.dictionary(handle, root, names)
+}
+
+/// The shafts of a leader that end at one side of its text.
+pub fn DwgRecord.root(mut r: DwgRecord, l: DwgLeader, at: GeoPoint, direction: f64, shafts: std.json.DocNode, index: u64, first: u64) {
+    r.bits(3, 2)
+    r.flat(dwg_point(at))
+    r.xyz(direction, 0.0, 0.0)
+    r.bl(0)
+    r.bl(index)
+    r.bd(dwg_double(l.landing))
+    r.bl(shafts.len())
+    let it = shafts.elems()
+    let i = first
+    while it.next(shafts) is .Some(shaft) {
+        r.bl(shaft.len())
+        let points = shaft.elems()
+        while points.next(shaft) is .Some(v) { r.flat(dwg_point(cad_pair(v))) }
+        r.bl(0)
+        r.bl(i)
+        r.bs(1)
+        r.color(DWG_COLOR_BLOCK)
+        r.hard(0)
+        r.bl(DWG_LEADER_WEIGHT)
+        r.bd(0.0)
+        r.hard(0)
+        r.bl(0)
+        i += 1
+    }
+    r.bs(if l.vertical { 1 } else { 0 })
+}
+
+/// MULTILEADER after its head.
+pub fn DwgFile.leader(mut f: DwgFile, p: DwgPlan, l: DwgLeader, root: std.json.DocNode, e: std.json.DocNode) fails { DrawingError } {
+    let i = dwg_find(p.lead_names, dwg_bytes(cad_field(e, "style"))) ?? { fail drawing_error("Unknown leader style") }
+    let style = p.leads[i]
+    let at = style.cursor
+    let s = at.next(cad_field(root, "leaderStyles")) ?? root
+    let font = p.styles[if e.get("textStyle").is_some() { p.style(e, "textStyle")? } else { p.style(s, "textStyle")? }].handle
+    let height = dwg_double(l.height)
+    let arrow = dwg_double(l.arrow)
+    let block = l.block ?? 0
+    let placed = l.block.is_some()
+    let point = dwg_point(l.location)
+    f.r.bs(2)
+    let shafts = cad_field(e, "shafts")
+    f.r.bl(if l.far.is_some() { 2 } else { 1 })
+    f.r.root(l, l.connection, l.direction, shafts, 0, 0)
+    if l.far is .Some(end) { f.r.root(l, end, l.far_direction, cad_field(e, "farShafts"), 1, shafts.len()) }
+    f.r.bd(1.0)
+    f.r.flat(dwg_point(l.base))
+    for v in [height, arrow, dwg_double(l.gap)] { f.r.bd(v) }
+    f.r.bs(l.attachment)
+    f.r.bs(l.attachment)
+    f.r.bs(if placed { 0 } else if l.held == 2 { 1 } else if l.side == 1 { 2 } else { 0 })
+    f.r.bs(if l.insertion { 1 } else { 0 })
+    f.r.bit(!placed)
+    if placed {
+        f.r.bit(true)
+        f.r.hard(p.blocks[block].record)
+        f.r.xyz(0.0, 0.0, 1.0)
+        f.r.flat(point)
+        f.r.xyz(l.scale, l.scale, l.scale)
+        f.r.bd(0.0)
+        f.r.color(DWG_COLOR_LAYER)
+        for v in [l.scale, 0.0, 0.0, point.x, 0.0, l.scale, 0.0, point.y, 0.0, 0.0, l.scale, 0.0, 0.0, 0.0, 0.0, 1.0] { f.r.bd(v) }
+    } else {
+        f.r.text(l.note, true)
+        f.r.xyz(0.0, 0.0, 1.0)
+        f.r.hard(font)
+        f.r.flat(point)
+        f.r.xyz(1.0, 0.0, 0.0)
+        f.r.bd(0.0)
+        f.r.bd(dwg_double(l.width))
+        f.r.bd(0.0)
+        f.r.bd(1.0)
+        f.r.bs(1)
+        f.r.color(dwg_held_color(e)?)
+        f.r.bs(l.held)
+        f.r.bs(5)
+        if l.mask == 0.0 || l.mask_color == 256 { f.r.color(DWG_COLOR_LAYER) }
+        else {
+            f.r.bs(l.mask_color)
+            f.r.bl(0xc3000000 | l.mask_color)
+            f.r.rc(0)
+        }
+        f.r.bd(l.mask)
+        f.r.bl(0)
+        f.r.bit(l.mask != 0.0 && l.mask_color == 256)
+        f.r.bit(l.mask != 0.0)
+        f.r.bs(0)
+        f.r.bit(false)
+        f.r.bd(0.0)
+        f.r.bd(0.0)
+        f.r.bit(false)
+        f.r.bl(0)
+        f.r.bits(0, 2)
+    }
+    let first = shafts.at(0) ?? shafts
+    f.r.flat(dwg_point(cad_pair(first.at(0) ?? first)))
+    f.r.xyz(1.0, 0.0, 0.0)
+    f.r.xyz(0.0, 1.0, 0.0)
+    f.r.bit(false)
+    f.r.bs(l.vertical_attachment)
+    f.r.bs(l.vertical_attachment)
+    f.r.hard(style.handle)
+    f.r.bl(dwg_leader_own(e, s, placed))
+    f.r.bs(if l.curved { 2 } else { 1 })
+    f.r.color(DWG_COLOR_BLOCK)
+    f.r.hard(p.by_block)
+    f.r.bl(DWG_LEADER_WEIGHT)
+    f.r.bits(3, 2)
+    f.r.bd(dwg_double(l.landing))
+    f.r.hard(style.head)
+    f.r.bd(arrow)
+    f.r.bs(if placed { 1 } else { 2 })
+    f.r.hard(font)
+    for v in [l.attachment, l.attachment, 1, if !placed && l.side == 1 { 2 } else { 0 }] { f.r.bs(v) }
+    f.r.color(DWG_COLOR_BLOCK)
+    f.r.bit(l.frame)
+    f.r.hard(if placed { p.blocks[block].record } else { 0 })
+    f.r.color(DWG_COLOR_BLOCK)
+    f.r.xyz(1.0, 1.0, 1.0)
+    f.r.bd(0.0)
+    f.r.bs(if l.insertion { 1 } else { 0 })
+    f.r.bit(false)
+    if placed {
+        let b = p.blocks[block]
+        let set = cad_field(e, "attributes")
+        let given = e.get("attributes").is_some()
+        f.r.bl(b.definitions.len())
+        for k in 0..b.definitions.len() {
+            f.r.hard(dwg_tag_key(b"attdef:", b.name, b.definitions[k].tag))
+            f.r.text(if dwg_set(set, given, b.definitions[k].tag) is .Some(v) { dwg_bytes(v) } else { b.definitions[k].value }, true)
+            f.r.bs(k + 1)
+            f.r.bd(0.0)
+        }
+    } else { f.r.bl(0) }
+    f.r.bit(false)
+    f.r.bs(0)
+    f.r.bs(if placed || e.get("width").is_some() { 1 } else { match l.side { 0 => 1, 1 => 3, 2 => 8, _ => 2 } })
+    f.r.bd(1.0)
+    f.r.bs(if l.vertical { 1 } else { 0 })
+    f.r.bs(l.vertical_attachment)
+    f.r.bs(l.vertical_attachment)
+    f.r.bit(false)
+}
+
+/// A color as a leader's text holds it.
+priv fn dwg_held_color(e: std.json.DocNode) -> u64 fails { DrawingError } {
+    let .Some(c) = e.get("color") else { return DWG_COLOR_LAYER }
+    if c.is_array() {
+        let (_, rgb) = cad_rgb(c)?
+        return 0xc2000000 | rgb
+    }
+    if c.as_f64() is .Some(index) { return if index == 0.0 { DWG_COLOR_BLOCK } else { 0xc3000000 | index.to_u64() } }
+    if std.bytes.eq(c.as_str_bytes() ?? b"", "ByBlock") { DWG_COLOR_BLOCK } else { DWG_COLOR_LAYER }
+}
+
+/// The fields a leader sets itself, over its style's.
+priv fn dwg_leader_own(e: std.json.DocNode, s: std.json.DocNode, placed: bool) -> u64 {
+    let flags: u64 = if placed { (1 << 10) | (1 << 19) | (1 << 21) | (1 << 22) } else { (1 << 10) | (1 << 14) | (1 << 18) }
+    for (field, bits) in [("shaft", 1u64), ("gap", 1 << 5), ("landing", 1 << 7), ("arrowSize", 1 << 9), ("textStyle", 1 << 11),
+        ("attachment", (1 << 12) | (1 << 25)), ("textHeight", 1 << 16), ("frame", 1 << 17), ("verticalAttachment", (1 << 28) | (1 << 29))] {
+        if e.get(field).is_some() { flags |= bits }
+    }
+    let side = cad_str(e, "side")
+    let vertical = side == "above" || side == "below"
+    let styled = cad_str(s, "direction") == "vertical"
+    if e.get("side").is_some() && vertical != styled { flags |= 1 << 27 }
+    if e.get("width").is_none() && (vertical || (e.get("side").is_none() && styled)) { flags |= 1 << 26 }
+    flags
+}
+
+/// Whether a table of model space or a layout has a cell that holds a block.
+priv fn dwg_celled(root: std.json.DocNode) -> bool {
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    let n = root
+    loop {
+        let list = cad_field(n, "entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if !std.bytes.eq(dwg_bytes(cad_field(e, "kind")), "table") { continue }
+            for key in ["title", "header"] {
+                let part = cad_field(e, key)
+                if part.is_object() && e.get(key).is_some() && part.get("block").is_some() { return true }
+                if !part.is_array() { continue }
+                let cells = part.elems()
+                while cells.next(part) is .Some(c) { if c.is_object() && c.get("block").is_some() { return true } }
+            }
+            let rows = cad_field(e, "rows")
+            let row_at = rows.elems()
+            while row_at.next(rows) is .Some(row) {
+                let cells = row.elems()
+                while cells.next(row) is .Some(c) { if c.is_object() && c.get("block").is_some() { return true } }
+            }
+        }
+        n = sheets.next(layouts) ?? return false
+    }
+}
+
+/// Works out where the notes of model space and the layouts go. Only their own styles tell.
+pub fn DwgPlan.take_notes(mut p: DwgPlan, root: std.json.DocNode) -> DwgScene fails { DrawingError } {
+    let scene = DwgScene {}
+    if p.dims.is_empty() && p.leads.is_empty() && p.grid_styles.is_empty() { return scene }
+    let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(), collect: true,
+        claimed: std.BTreeSet.new(), seed: 9 }
+    let cad = cad_plan(root, mut w)?
+    // Cells that hold blocks fit them by their boxes, which take the layers and linetypes too.
+    let celled = !p.grid_styles.is_empty() && dwg_celled(root)
+    if celled {
+        cad_write_linetypes(mut w, root, mut cad)?
+        cad_write_layers(mut w, root, mut cad)?
+    }
+    let _ = cad_write_styles(mut w, root, mut cad)?
+    if !p.dims.is_empty() { cad_pictures(mut w, root, mut cad)? }
+    let spaces: Vec<CadSpace> = []
+    if celled {
+        let blocks = cad_field(root, "blocks")
+        for i in 0..cad.blocks.len() {
+            let cursor = cad.blocks[i].cursor
+            let n = if cad.blocks[i].xref { root } else { cursor.next(blocks) ?? root }
+            let record = cad.blocks[i].record.clone()
+            spaces.push(if cad.blocks[i].xref { CadSpace { box: cad_empty(), children: [], views: cad_empty(), nested: false, empty: true } }
+                else { cad_write_space(mut w, root, cad, n, record, false, cad_empty())? })
+        }
+        cad_check_graph(spaces)?
+    }
+    let symbols: std.BTreeMap<u64, GeoBox> = std.BTreeMap.new()
+    let budget: u64 = 4000000
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    let dim: u64 = 0
+    for space in 0..p.sheets.len() + 1 {
+        let n = if space == 0 { root } else { sheets.next(layouts) ?? root }
+        let layout = if space == 0 { "" } else { cad_str(n, "name") }
+        let slots: Vec<DwgSlot> = if space == 0 { std.mem.replace(mut p.slots, []) } else { std.mem.replace(mut p.sheets[space - 1].slots, []) }
+        let list = cad_field(n, "entities")
+        let it = list.elems()
+        let at = it
+        let index: u64 = 0
+        while it.next(list) is .Some(e) {
+            let slot = slots[index]
+            let who = if !dwg_dimension(slot.kind) && slot.kind != DWG_TABLE { "" }
+                else if e.get("id").is_some() { cad_str(e, "id") } else { "@$layout/$index" }
+            if dwg_dimension(slot.kind) {
+                let i = dwg_find(p.dim_names, dwg_bytes(cad_field(e, "style"))) ?? { fail drawing_error("Unknown dimension style") }
+                p.dims[i].users.push(slot.handle)
+                slots[index].link = dim
+                if p.dims[i].head != 0 {
+                    for h in 0..p.heads.len() {
+                        if p.heads[h].record != p.dims[i].head { continue }
+                        for part in 0..cad.pictures[dim].geometry.arrows.len() {
+                            p.heads[h].inserts.push(dwg_part(b"dimension-picture:", who, "arrowhead-${part + 1}"))
+                        }
+                    }
+                }
+                scene.whos.push(move who)
+                dim += 1
+            } else if slot.kind == DWG_LEADER {
+                let i = dwg_find(p.lead_names, dwg_bytes(cad_field(e, "style"))) ?? { fail drawing_error("Unknown leader style") }
+                p.leads[i].users.push(slot.handle)
+                let cursor = p.leads[i].cursor
+                let (leader, box, view) = dwg_leader(mut w, root, cad, e, cursor.next(cad_field(root, "leaderStyles")) ?? root)?
+                slots[index].link = scene.leaders.len()
+                scene.leaders.push(move leader)
+                scene.leader_boxes.push((box, view))
+            } else if slot.kind == DWG_TABLE {
+                let i = dwg_find(p.grid_names, dwg_bytes(cad_field(e, "style"))) ?? { fail drawing_error("Unknown table style") }
+                p.grid_styles[i].users.push(slot.handle)
+                let cursor = p.grid_styles[i].cursor
+                slots[index].link = scene.grids.len()
+                scene.grids.push(cad_grid_shape(e, cursor.next(cad_field(root, "tableStyles")) ?? root, cad, who, "", spaces, mut symbols, mut budget, true)?)
+                scene.grid_entities.push(at)
+            }
+            index += 1
+            at = it
+        }
+        if space == 0 { p.slots = move slots } else { p.sheets[space - 1].slots = move slots }
+    }
+    // The inserts of tables come before the drawing's own.
+    for i in 0..p.blocks.len() {
+        let own: Vec<u64> = []
+        for g in scene.grids {
+            for c in g.cells { if c.block is .Some(b) { if b == i { own.push(dwg_part(b"table-picture:", g.who, "block-${c.row}-${c.col}")) } } }
+        }
+        if own.is_empty() { continue }
+        for h in p.blocks[i].inserts { own.push(h) }
+        p.blocks[i].inserts = move own
+    }
+    scene.pictures = std.mem.replace(mut cad.pictures, [])
+    scene
+}

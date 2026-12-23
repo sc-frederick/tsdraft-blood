@@ -1,0 +1,168 @@
+// Judge each change separately on paper and in each viewport. A move
+// or copy counts only at its destination. Other changes need both states.
+namespace tsdraft
+
+priv struct LeSubject {
+    old:str=""
+    now:str=""
+    step:u64=LE_GLOBAL
+    handle:str
+    id:str=""
+    model:ReadBox=ReadBox {}
+    shown:bool=false
+    missed:Vec<str> = []
+}
+
+priv fn le_delta(id:str,prefix:str) -> bool {
+    if !id.starts_with(prefix) || id.len()==prefix.len() || id.byte(prefix.len())==48 { return false }
+    for i in prefix.len()..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
+}
+
+priv fn le_crossings(key:str,clouds:[LeCloud],texts:[ReadBox],mut hits:std.BTreeSet<str>,mut log:LeLog) fails { DrawingError } {
+    for cloud in clouds {
+        if cloud.space!=key || cloud.bands.is_empty() { continue }
+        le_spend(mut log,64*texts.len())?
+        let crosses=false
+        for b in texts {
+            for band in cloud.bands { if le_intersect(b,band).known() { crosses=true; break } }
+            if crosses { let _=hits.insert(cloud.id.clone()); break }
+        }
+    }
+}
+
+priv fn le_judge_sheet(l:std.json.DocNode,old:RkBoxes,now:RkBoxes,clouds:[LeCloud],mut subjects:Vec<LeSubject>,mut log:LeLog) fails { DrawingError } {
+    let name=cad_str(l,"name")
+    let key=author_key(name)
+    let views=cad_field(l,"viewports")
+    for item in mut subjects {
+        le_spend(mut log,128+name.len()+views.raw_bytes().len())?
+        let paper=le_join(old.boxes.get_cloned(item.old) ?? ReadBox {},now.boxes.get_cloned(item.now) ?? ReadBox {})
+        let failed=false
+        if paper.known() {
+            item.shown=true
+            failed=!le_covered(clouds,key,paper,l,false,mut log)?
+        }
+        let it=views.elems()
+        let i=0u64
+        while it.next(views) is .Some(v) {
+            let b=le_join(old.boxes.get_cloned("${item.old}/$i") ?? ReadBox {},now.boxes.get_cloned("${item.now}/$i") ?? ReadBox {})
+            i+=1
+            if !b.known() { continue }
+            item.shown=true
+            if !le_covered(clouds,key,b,l,false,mut log)? && !le_covered(clouds,"",item.model,v,true,mut log)? {
+                failed=true
+                break
+            }
+        }
+        if failed { item.missed.push(if name=="model space" { name.clone() } else { std.json.encode(name) }) }
+    }
+}
+
+priv fn le_revision(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut v:PvPlan,mut rendered:str,mut log:LeLog) fails { DrawingError } {
+
+    let revision=cad_field(a,"revision")
+    let number=cad_str(revision,"number")
+    let prefix=le_cloud_prefix(number)
+    let own:std.BTreeSet<u64> = std.BTreeSet.new()
+    let indices=cad_field(revision,"statements")
+    let indices_it=indices.elems()
+    while indices_it.next(indices) is .Some(n) { let _=own.insert((n.as_f64() ?? 0.0).to_u64()) }
+    let skip:std.BTreeSet<str> = std.BTreeSet.new()
+    let ids=cad_field(revision,"rowAdditions")
+    let rows=ids.elems()
+    while rows.next(ids) is .Some(n) { let _=skip.insert(n.as_str() ?? "") }
+    let clouds:Vec<LeCloud> = []
+    let kit:std.BTreeSet<str> = std.BTreeSet.new()
+    let delta="${prefix[0..prefix.len()-6]}delta-"
+    for item in d.items {
+        if item.id.starts_with(prefix) || item.id.starts_with(delta) { let _=kit.insert(item.handle.clone()) }
+        if item.kind=="insert" && le_delta(item.id,delta) { let _=skip.insert(item.id.clone()) }
+        if item.kind!="polyline" { continue }
+        let doc=read_json(item.raw)?
+        if le_cloud(doc.root(),item) is .Some(cloud) {
+            if item.id.starts_with(prefix) {
+                if le_visible(d,cloud.layer) { clouds.push(move cloud) }
+                let _=skip.insert(item.id.clone())
+            } else if le_hand_cloud(item.layer) { let _=skip.insert(item.id.clone()) }
+        }
+    }
+    let subjects:Vec<LeSubject> = []
+    let judged=0u64
+    let needs=false
+    for i in 0..p.steps.len() {
+        let step=p.steps[i]
+        let kind=step.kind
+        if kind=="xref" || kind=="layer" || kind=="viewport" || own.contains(i) { continue }
+        for h in step.names {
+            judged+=1
+            if judged>20000 { break }
+            let j=x.handles.get_cloned(h) ?? continue
+            let at=x.records[j]
+            if at.kind!="entity" || at.space=="block" { continue }
+            let old=if kind=="copy" || kind=="move" { "" } else { h.clone() }
+            let now=if kind=="copy" { v.copies.get_cloned("$i/$h") ?? fail drawing_error("Missing copied handle") }
+                else if kind=="erase" { "" } else { h.clone() }
+            if !old.is_empty() { needs=true }
+            subjects.push(LeSubject { old:move old,now:move now,step:i,handle:h.clone() })
+        }
+    }
+    for item in d.items {
+        if skip.contains(item.id) { continue }
+        judged+=1
+        if judged>20000 { break }
+        subjects.push(LeSubject { now:item.handle.clone(),handle:item.handle.clone(),id:item.id.clone() })
+    }
+    if subjects.is_empty() && clouds.is_empty() { return }
+    // Judge the original handles, including rejected stretches. The live
+    // preview applies each accepted operation and keeps refused geometry
+    // in place. Its own report is independent of the caller's listing limit.
+    if log.errors==0 {
+        if rendered.is_empty() { rendered=pv_reads(a,r,x,p,mut v)? }
+    } else {
+        if p.copies || p.extra || p.prior { fail drawing_error("Unresolved revision allocations") }
+        le_spend(mut log,a.raw_bytes().len()+r.raw_bytes().len())?
+        rendered=edit_preview(edit_document(standard_raw(a))?,read_document(standard_raw(r))?,true)?
+    }
+    let outcome=read_document(rendered)?
+    let after=read_document(standard_raw(cad_field(outcome.root(),"edited")))?
+    let kept=le_index(after.root())?
+    let prior=read_document(if needs { standard_raw(r) } else { "{}" })?
+    let before=if needs { le_index(prior.root())? } else { LeIndex {} }
+    let layouts=cad_field(after.root(),"layouts")
+    if layouts.len()>128 { fail drawing_error("Revision layout limit") }
+    le_spend(mut log,(layouts.len()+1)*(after.raw().len+prior.raw().len+128*subjects.len()))?
+    let crossed:std.BTreeSet<str> = std.BTreeSet.new()
+    let it=layouts.elems()
+    for i in 0..layouts.len()+1 {
+        let layout=if i==0 { after.root() } else { it.next(layouts) ?? fail drawing_error("Missing revision layout") }
+        let name=if i==0 { "" } else { cad_str(layout,"name") }
+        let now=rk_boxes(after,kept,name,mut log.left,true,kit)?
+        let old=if needs { rk_boxes(prior,before,name,mut log.left,true)? } else { RkBoxes {} }
+        le_crossings(author_key(name),clouds,now.texts,mut crossed,mut log)?
+        if i==0 {
+            for item in mut subjects {
+                item.model=le_join(old.boxes.get_cloned(item.old) ?? ReadBox {},now.boxes.get_cloned(item.now) ?? ReadBox {})
+            }
+        } else { le_judge_sheet(layout,old,now,clouds,mut subjects,mut log)? }
+    }
+    for cloud in clouds {
+        if !crossed.contains(cloud.id) { continue }
+        let n=d.ids.get_cloned(cloud.id.ascii_lower_str()) ?? fail drawing_error("Missing cloud id")
+        let where=if cloud.space.is_empty() { "in model space" } else { "on sheet ${std.json.encode(d.items[n].space)}" }
+        le_report(mut log,"edit-revision-cloud","Revision cloud ${cloud.id} crosses text $where: move or resize the window, or accept the crossing",LE_GLOBAL,"",true)
+    }
+    for item in subjects {
+        let missed=if !item.shown && item.model.known() && !le_covered(clouds,"",item.model,r,false,mut log)? {
+            "model space"
+        } else { std.text.join(item.missed,", ") }
+        if missed.is_empty() { continue }
+        let h=item.handle
+        if item.step==LE_GLOBAL {
+            le_report(mut log,"edit-revision-cloud","No cloud of revision $number encloses addition ${std.json.encode(item.id)} on $missed. Enclose it with e.cloud and a window.",LE_GLOBAL,h,true)
+        } else {
+            let verb=le_verb(p.steps[item.step].kind)
+            le_report(mut log,"edit-revision-cloud","The edit $verb $h, which no cloud of revision $number encloses on $missed: cloud it with e.cloud",item.step,h,true)
+        }
+    }
+}

@@ -1,0 +1,238 @@
+// Symbol table entries follow all layers. Dictionary objects come last,
+// ordered by first reference with named styles before their dictionaries.
+namespace tsdraft
+
+priv fn rw_dwg_control(kind:str) -> str {
+    match kind {
+        "BLOCK_RECORD"=>"blockControl","LTYPE"=>"linetypeControl","STYLE"=>"styleControl",
+        "DIMSTYLE"=>"dimstyleControl","LAYER"=>"layerControl","APPID"=>"appidControl",_=>""
+    }
+}
+
+// A later layout can extend a new dictionary or place another copy of a file.
+// Keep each placement's link in the order the spaces introduced them.
+priv struct RwDwgDictionaryLinks {
+    entries:std.BTreeMap<u64,Vec<(str,u64)>> = std.BTreeMap.new()
+    reactors:std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+}
+
+priv fn rw_dwg_entry(mut r:DwValue,label:str,h:u64) fails { DrawingError } {
+    let names=r.find("names")
+    let refs=r.find("entries")
+    if r.key!="DICTIONARY" || names>=r.children.len() || refs>=r.children.len() { fail drawing_error("Invalid DWG dictionary entries") }
+    let n=r.children[names].children.len()
+    if n!=r.children[refs].children.len() { fail drawing_error("Invalid DWG dictionary length") }
+    // Readers stop at the first empty slot. Insert before the vacant
+    // suffix, retaining the original slots and both lists' order.
+    let at=n
+    while at>0 && (r.children[names].children[at-1].text.is_empty() || r.children[refs].children[at-1].x==0.0) {
+        at-=1
+        if n-at>1024 { fail drawing_error("Too many vacant DWG dictionary entries") }
+    }
+    r.children[names].children.push(DwValue { text:label.clone() })
+    rw_dwg_append(mut r,"entries","entryCount",h,2)?
+    let i=n
+    while i>at {
+        r.children[names].children.swap(i,i-1)
+        r.children[refs].children.swap(i,i-1)
+        i-=1
+    }
+}
+
+priv fn rw_dwg_styles(mut lib:RwDwgLibrary,db:DwDb,mut next:u64) fails { DrawingError } {
+    for kind in ["LTYPE","STYLE","DIMSTYLE"] {
+        for s in 0..lib.scenes.len() {
+            // DXF always includes Standard. DWG only writes DIMSTYLE entries for drawings that use dimensions.
+            if kind=="DIMSTYLE" && !lib.scenes[s].dimensions { continue }
+            for i in 0..lib.scenes[s].source.records.len() {
+                let r=lib.scenes[s].source.records[i]
+                if r.section!="TABLES" || r.kind!=kind { continue }
+                let src=dw_mark_key(r.handle)?
+                if lib.scenes[s].handles.contains(src) { continue }
+                let key="$kind:${rw_dxf_get(r,2).ascii_upper_str()}"
+                if lib.styles.get_cloned(key) is .Some(h) {
+                    lib.scenes[s].handles.insert(src,h)
+                    continue
+                }
+                lib.styles.insert(key,next)
+                lib.scenes[s].handles.insert(src,next)
+                lib.scenes[s].take.push(RwDwgTake { index:i,handle:next })
+                next+=1
+            }
+        }
+    }
+    let content:std.BTreeMap<str,str> = std.BTreeMap.new()
+    for scene in mut lib.scenes {
+        rw_dwg_style_objects(mut scene,db,mut lib.styles,mut content,mut next)?
+        let positions:std.BTreeMap<u64,u64> = std.BTreeMap.new()
+        for i in scene.boundary..scene.take.len() {
+            let t=scene.take[i]
+            positions.insert(dw_mark_key(scene.source.records[t.index].handle)?,i)
+        }
+        if positions.is_empty() { continue }
+        let raw=std.mem.replace(mut scene.geometry,"")
+        let geometry=read_json(raw)?
+        for field in ["linetypes","textStyles","dimensionStyles"] {
+            let list=cad_field(geometry.root(),field)
+            let cursor=list.elems()
+            while cursor.next(list) is .Some(item) {
+                let handle=dw_mark_key(cad_str(item,"handle"))?
+                let i=positions.get_cloned(handle) ?? continue
+                let label=cad_str(item,"name")
+                let o=DxJson {}
+                let fields=item.fields()
+                while fields.next(item) is .Some(f) {
+                    if !f.key_eq("handle") { o.put(f.key_str(),rw_dxf_raw(f.value)?) }
+                }
+                scene.take[i].id="@$field/$label"
+                scene.take[i].hash=o.json()
+                scene.listed.push(i)
+            }
+        }
+    }
+}
+
+priv fn rw_dwg_style_objects(mut scene:RwDwgScene,db:DwDb,mut made:std.BTreeMap<str,u64>,mut content:std.BTreeMap<str,str>,mut next:u64) fails { DrawingError } {
+    let root=scene.source.root
+    if root==RW_DXF_NONE { fail drawing_error("Missing generated DWG dictionary") }
+    let paths:std.BTreeMap<str,str> = std.BTreeMap.new()
+    let first=scene.source.records[root].handle
+    scene.handles.insert(dw_mark_key(first)?,dw_handle(db.variable("namedObjectsDictionary")))
+    paths.insert(first.clone(),"root")
+    let dictionaries:Vec<u64> = [root]
+    let pos=0u64
+    while pos<dictionaries.len() {
+        let row=scene.source.records[dictionaries[pos]]
+        pos+=1
+        let prefix=paths.get_cloned(row.handle) ?? fail drawing_error("Missing DWG dictionary path")
+        let own=scene.handles.get_cloned(dw_mark_key(row.handle)?) ?? 0
+        for j in 1..row.groups.len() {
+            let g=row.groups[j]
+            if row.groups[j-1].code!=3 || (g.code!=350 && g.code!=360) { continue }
+            let key=dx_key(g.text.trim())
+            let i=scene.source.handles.get_cloned(key) ?? continue
+            let kind=scene.source.records[i].kind
+            if !lint_has(["DICTIONARY","MLEADERSTYLE","TABLESTYLE","IMAGEDEF","PDFDEFINITION"],kind) { continue }
+            let name=if kind=="IMAGEDEF" || kind=="PDFDEFINITION" {
+                scene.files.get_cloned(key) ?? fail drawing_error("Missing DWG media name")
+            } else { dx_text(row.groups[j-1].text)? }
+            if name==RW_DXF_STANDARD { name="Standard" }
+            let path="$prefix/${name.ascii_upper_str()}"
+            if paths.contains(key) || path.len()>4096 { fail drawing_error("Ambiguous DWG dictionary path") }
+            paths.insert(key.clone(),path)
+            if kind=="DICTIONARY" { dictionaries.push(i) }
+            if own==0 { continue }
+            let dict=db.object(rw_dwg_key(own))?
+            let names=dict.list("names")
+            let entries=dict.list("entries")
+            if dict.key!="DICTIONARY" || names.len()!=entries.len() { fail drawing_error("Invalid DWG style dictionary") }
+            let vacant=false
+            for k in 0..names.len() {
+                if names[k].text.is_empty() || entries[k].x==0.0 { vacant=true; continue }
+                if vacant { fail drawing_error("Hidden DWG dictionary entry") }
+                if names[k].text.ascii_upper_str()!=name.ascii_upper_str() { continue }
+                let h=dw_mark_key(key)?
+                if db.object(entries[k].x)?.key!=kind || scene.handles.contains(h) { fail drawing_error("Conflicting DWG style $name") }
+                scene.handles.insert(h,dw_handle(entries[k].x))
+            }
+        }
+    }
+    let queue:Vec<u64> = []
+    for t in scene.take { queue.push(t.index) }
+    let start=queue.len()
+    let added:std.BTreeSet<u64> = std.BTreeSet.new()
+    pos=0
+    while pos<queue.len() {
+        let r=scene.source.records[queue[pos]]
+        pos+=1
+        for g in r.groups {
+            if !rw_dxf_ref(g.code) { continue }
+            let key=dx_key(g.text.trim())
+            let i=scene.source.handles.get_cloned(key) ?? continue
+            if scene.source.records[i].section!="OBJECTS" || scene.handles.contains(dw_mark_key(key)?) { continue }
+            if added.insert(i) { queue.push(i) }
+        }
+    }
+    for pass in 0..2 {
+        for k in start..queue.len() {
+            let i=queue[k]
+            let r=scene.source.records[i]
+            // Named definitions come first. Reactors are private to the
+            // image and never take an entry in the dictionary.
+            if (pass==1)!=(r.kind=="DICTIONARY" || r.kind=="IMAGEDEF_REACTOR") { continue }
+            if r.kind=="IMAGEDEF_REACTOR" {
+                scene.handles.insert(dw_mark_key(r.handle)?,next)
+                scene.take.push(RwDwgTake { index:i,handle:next })
+                next+=1
+                continue
+            }
+            let key=paths.get_cloned(r.handle) ?? fail drawing_error("Unsupported DWG dependency ${r.kind}")
+            let src=dw_mark_key(r.handle)?
+            if r.kind!="DICTIONARY" {
+                let body=r.kind.clone()
+                for g in r.groups {
+                    if g.code==5 || g.code==105 || rw_dxf_ref(g.code) { continue }
+                    body.push("/${g.code}:${g.text.len()}:${g.text}")
+                }
+                if content.get_view(key) is .Some(old) {
+                    if old!=body { fail drawing_error("Conflicting DWG styles across spaces") }
+                } else { content.insert(key.clone(),move body) }
+            }
+            if made.get_cloned(key) is .Some(h) {
+                scene.handles.insert(src,h)
+                continue
+            }
+            made.insert(key,next)
+            scene.handles.insert(src,next)
+            scene.take.push(RwDwgTake { index:i,handle:next })
+            next+=1
+        }
+    }
+}
+
+// Each symbol that already existed receives the reactors of its new
+// placements. Only new dictionary entries are appended to the destination.
+priv fn rw_dwg_style_links(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,scene:RwDwgScene,mut more:RwDwgDictionaryLinks) fails { DrawingError } {
+    let own:std.BTreeSet<u64> = std.BTreeSet.new()
+    for t in scene.take { let _=own.insert(t.handle) }
+    for r in scene.source.records {
+        if r.handle.is_empty() || !lint_has(["DIMSTYLE","STYLE","LTYPE","MLEADERSTYLE","TABLESTYLE","DICTIONARY","IMAGEDEF","PDFDEFINITION"],r.kind) { continue }
+        let handle=scene.handles.get_cloned(dw_mark_key(r.handle)?) ?? continue
+        if own.contains(handle) { continue }
+        let links=false
+        for j in 0..r.groups.len() {
+            let g=r.groups[j]
+            if g.code==102 { links=g.text.trim()=="{ACAD_REACTORS"; continue }
+            let entry=r.kind=="DICTIONARY" && j>0 && r.groups[j-1].code==3 && (g.code==350 || g.code==360)
+            if !entry && !(links && rw_dxf_ref(g.code)) { continue }
+            let h=scene.handles.get_cloned(dw_mark_key(g.text.trim())?) ?? continue
+            if !own.contains(h) { continue }
+            let name=if entry { scene.files.get_cloned(dx_key(g.text.trim())) ?? dx_text(r.groups[j-1].text)? } else { "" }
+            let .Some(i)=db.index.get_cloned(handle) else {
+                if entry {
+                    let entries=more.entries.remove(handle) ?? []
+                    entries.push((move name,h))
+                    more.entries.insert(handle,move entries)
+                } else if r.kind=="IMAGEDEF" || r.kind=="PDFDEFINITION" {
+                    let list=more.reactors.remove(handle) ?? []
+                    list.push(h)
+                    more.reactors.insert(handle,move list)
+                }
+                continue
+            }
+            let slot=rw_dwg_touch(mut ed,db,c,i)?
+            if entry {
+                rw_dwg_entry(mut ed.touched[slot].value,name,h)?
+            } else {
+                rw_dwg_append(mut ed.touched[slot].value,"reactors","reactorCount",h,4)?
+            }
+        }
+    }
+}
+
+priv fn rw_dwg_style_control(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,kind:str,t:RwDwgTake) fails { DrawingError } {
+    let control=db.variable(rw_dwg_control(kind))
+    let slot=rw_dwg_touch(mut ed,db,c,db.lookup(control)?)?
+    rw_dwg_append(mut ed.touched[slot].value,"entries","entryCount",t.handle,2)?
+    if kind=="DIMSTYLE" { rw_dwg_append(mut ed.touched[slot].value,"pointers","pointerCount",t.handle,5)? }
+}

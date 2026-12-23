@@ -1,0 +1,228 @@
+// Standard PDF faces with their CAD advances. A supplied font file takes
+// the embedded-font path, which collects a subset across the whole document.
+namespace tsdraft
+
+// A font size in millionths, and a matrix element in billionths.
+priv fn page_size(mut out: std.bytes.Bytes, value: f64) fails { PageError } { page_real(mut out, value, 6)? }
+priv fn page_ratio(mut out: std.bytes.Bytes, value: f64) fails { PageError } { page_real(mut out, value, 9)? }
+
+@inline(always)
+@overflow(wrap)
+priv fn page_real(mut out: std.bytes.Bytes, value: f64, decimals: u64) fails { PageError } {
+    let size = value.abs()
+    if !(size < 1e15) || decimals > 9 { fail PageError {} }
+    if value == 0.0 { out.push_bytes(b"0"); return }
+    if value == 1.0 { out.push_bytes(b"1"); return }
+    if value == -1.0 { out.push_bytes(b"-1"); return }
+    let scale = PAGE_TENS[decimals]
+    if size * scale < 4503599627370496.0 {
+        let n = pdf_rounded(size, scale).to_u64()
+        if value < 0.0 && n != 0 { out.push_byte('-') }
+        let unit = scale.to_u64()
+        out.push_u64(n / unit)
+        page_fraction(mut out, (n % unit) * (1000000000 / unit))
+        return
+    }
+    let s = ""
+    std.text.push_f64_trimmed(mut s, value, decimals.to_u8())
+    out.push_bytes(if s == "-0" { "0" } else { s })
+}
+
+// Nine decimal places after their point, less the zeros at the end.
+@overflow(wrap)
+priv fn page_fraction(mut out: std.bytes.Bytes, billionths: u64) {
+    if billionths == 0 { return }
+    let first = billionths / 100000000
+    let rest = billionths - first * 100000000
+    out.push_byte('.')
+    out.push_byte(48 + first.to_u8())
+    let digits = pdf_digits((rest / 10000) | ((rest % 10000) << 32))
+    let end = out.len() + 8 - (digits.leading_zeros() >> 3)
+    out.push_u64_le(digits | 0x3030303030303030)
+    out.truncate(end)
+}
+
+// Four codes at a time as pairs of hexadecimal digits.
+@overflow(wrap)
+priv fn page_codes(mut out: std.bytes.Bytes, codes: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= codes.len() {
+        let c = std.bytes.load_u32_le(codes, i).to_u64()
+        c = (c | (c << 16)) & 0x0000ffff0000ffff
+        c = (c | (c << 8)) & 0x00ff00ff00ff00ff
+        let halves = ((c >> 4) & 0x000f000f000f000f) | ((c & 0x000f000f000f000f) << 8)
+        let letters = ((halves + 0x0606060606060606) >> 4) & 0x0101010101010101
+        out.push_u64_le(halves + 0x3030303030303030 + letters * 7)
+        i += 4
+    }
+    let hex = b"0123456789ABCDEF"
+    while i < codes.len() {
+        let code = codes[i].to_u64()
+        out.push_byte(hex[code >> 4])
+        out.push_byte(hex[code & 15])
+        i += 1
+    }
+}
+
+// Font boxes from the standard PDF descriptors, in em units.
+priv const PAGE_INK: [[f64;4];6] = [
+    [-0.166,-0.225,1.0,0.931], [-0.168,-0.218,1.0,0.898], [-0.023,-0.250,0.715,0.805],
+    [-0.170,-0.228,1.003,0.962], [-0.168,-0.218,1.0,0.935], [-0.113,-0.250,0.749,0.801]
+]
+
+// Printable ASCII is already encoded for every standard face. Keep it
+// borrowed through the width pass and PDF output. Other runs must decode
+// XML and UTF-8, map missing glyphs or use an embedded font's encoding.
+priv fn page_plain(raw: [u8]) -> bool {
+    for c in raw {
+        if c < 32 || c > 126 || c == '&' { return false }
+    }
+    true
+}
+
+priv fn page_text(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], t: PageTag, group: PageGroup, raw: [u8]) fails { PageError } {
+    let plain = w.embeds.files.is_empty() && page_plain(raw)
+    let value = if plain { "" } else { page_str(raw)? }
+    let fill = page_ink(mut w, data, group.fill)?
+    if fill == PAGE_NONE { return }
+    let height = page_field(data, t.height)?
+    if t.font == 0 || height <= 0.0 { fail PageError {} }
+    let bold = t.weight != 0
+    if bold && !std.bytes.eq(page_bytes(data, t.weight), b"bold") { fail PageError {} }
+    let font = page_bytes(data, t.font)
+    let embedded = page_embedded(mut w,font,bold)?
+    if raw.is_empty() { return }
+    let size = 0.0f64
+    let natural = 0.0f64
+    let ink = [0.0f64;4]
+    let object = 0u32
+    let codes = std.bytes.Bytes.new()
+    let piece: u64 = 32768
+    if embedded is .Some(i) {
+        piece *= 2
+        let em = w.embeds.faces[i].font.units_per_em
+        size = height / w.embeds.faces[i].capital
+        natural = page_font_run(mut w.embeds.faces[i],value,mut codes,mut w.absent,mut w.missing) * size
+        for j in 0..4 { ink[j] = w.embeds.faces[i].font.box[j] / em }
+        object = w.embeds.faces[i].object
+        if w.used.insert(object) {
+            w.resources.push_u32_le(0xffffffff)
+            w.resources.push_u32_le(object)
+        }
+    } else {
+        let face = page_face(font, bold)
+        let same = std.bytes.eq(font, PAGE_FONTS[face])
+        size = height / (if same { PAGE_CAP[face] } else { PAGE_OTHER_CAP[face] })
+        let advance = 0.0f64
+        if plain {
+            for code in raw { advance += PAGE_WIDTHS[face][code.to_u64() - 32] }
+        } else {
+            codes.reserve(value.len())
+            for c: u32 in value.chars() {
+                let code = if (c >= 32 && c < 127) || (c >= 160 && c <= 255) { c.to_u8() } else { page_special(c) }
+                if code == 63 && c != 63 && w.absent.insert(c) { w.missing.push_scalar(c) }
+                codes.push_byte(code)
+                advance += PAGE_WIDTHS[face][code.to_u64() - 32]
+            }
+        }
+        natural = advance * (size / 1000.0)
+        ink = PAGE_INK[face]
+        object = page_face_number(mut w, face)
+    }
+    let held = if t.length != 0 { page_field(data, t.length)? } else { 0.0 }
+    let stretch = if held > 0.0 && natural > 0.0 { (held / natural) * 100.0 } else { 100.0 }
+    let m = page_compose(group.matrix, PageMatrix { d: -1.0 })
+    let k = page_stretch(m)
+    if k == 0.0 { return }
+    if !k.is_finite() { fail PageError {} }
+
+    page_text_bounds(mut w,group,size,natural * stretch / 100.0,stretch / 100.0,ink)?
+    page_mark(mut w, mut out, data, group.layer)?
+    page_rgb(mut w, mut out, fill, false)
+    out.push_bytes(b"BT\n/F")
+    page_reference(mut w, mut out, object)
+    out.push_bytes(b" ")
+    page_size(mut out, size * k)?
+    out.push_bytes(b" Tf\n")
+    for part in [m.a, m.b, m.c, m.d] {
+        page_ratio(mut out, part / k)?
+        out.push_bytes(b" ")
+    }
+    page_coordinate(mut out, m.x)?
+    out.push_bytes(b" ")
+    page_coordinate(mut out, m.y)?
+    out.push_bytes(b" Tm\n")
+    page_coordinate(mut out, stretch)?
+    out.push_bytes(b" Tz\n")
+
+    // Long strings are split, keeping the text position across operators.
+    let start: u64 = 0
+    let bytes = if plain { raw } else { codes.view_of() }
+    while start < bytes.len() {
+        let end = std.num.min(start + piece, bytes.len())
+        if out.len() + 2 * (end - start) + 6 > w.limit { fail PageError {} }
+        out.push_bytes(b"<")
+        page_codes(mut out, bytes[start..end])
+        out.push_bytes(b"> Tj\n")
+        start = end
+    }
+    out.push_bytes(b"ET\n")
+}
+
+test "page text encodes Windows-1252, reports missing characters once and reserves its face first" {
+    let data = "<text data-font=\"Arial\" data-layer=\"Labels\" data-height=\"0.716\" fill=\"#000000\">"
+    let scan = PageScan {}
+    let tag = page_tag(mut scan, data)?
+    let matrix = PageMatrix { d: -1.0 }
+    let group = page_child(PageGroup { matrix }, data, tag)?
+    let out = std.bytes.Bytes.new()
+    let w = PageWriter { next: 4 }
+    page_text(mut w, mut out, data, tag, group, "&lt;A∅€∑∑?")?
+    assert w.missing == "∑" && w.faces[0] == 4 && w.next == 6
+    let result = std.text.from_utf8_slice(out.view_of()) ?? ""
+    assert result == "/OC /oc5 BDC\n0 0 0 rg\nBT\n/F4 1 Tf\n1 0 0 1 0 0 Tm\n100 Tz\n<3C41D8803F3F3F> Tj\nET\n"
+}
+
+test "page text borrows only printable ASCII without XML entities" {
+    assert page_plain(b"SHEET 001 / HVAC - SECTION A")
+    assert !page_plain(b"A&amp;B") && !page_plain(b"X\x7f")
+    assert !page_plain("10°") && !page_plain(b"\t")
+    let data = b"<text data-font=\"Arial\" data-height=\"1\" fill=\"#000000\">"
+    let scan = PageScan {}
+    let tag = page_tag(mut scan, data)?
+    let group = page_child(PageGroup { matrix: PageMatrix {} }, data, tag)?
+    let a = PageWriter {}
+    let b = PageWriter {}
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    page_text(mut a, mut x, data, tag, group, b"MECHANICAL > ELECTRICAL")?
+    page_text(mut b, mut y, data, tag, group, b"MECHANICAL &gt; ELECTRICAL")?
+    assert !x.is_empty() && std.bytes.eq(x.view_of(), y.view_of())
+}
+
+test "font sizes, matrix elements and codes have the characters of the general writers" {
+    let out = std.bytes.Bytes.new()
+    for i in 0..2000u64 {
+        let size = if i < 40 { i.to_f64() / 8e6 } else { (i * 104729).to_f64() / (if i % 2 == 0 { 1048576.0 } else { 3e7 }) }
+        for value in [size, -size, size * 1e9, 1.0 / (size + 1e-7)] {
+            for places in [6u64, 9] {
+                out.clear()
+                page_real(mut out, value, places)?
+                let full = ""
+                std.text.push_f64_trimmed(mut full, value, places.to_u8())
+                assert std.bytes.eq(out.view_of(), if full == "-0" { "0" } else { full })
+            }
+        }
+    }
+    let codes: Vec<u8> = []
+    for code in 0..256u32 { codes.push(code.to_u8()) }
+    for end in 247..257u64 {
+        out.clear()
+        page_codes(mut out, codes[0..end])
+        assert out.len() == end * 2
+        for i in 0..end {
+            let pair = std.text.from_utf8_slice(out.view_range(i * 2, i * 2 + 2)) ?? ""
+            assert pair == "${"0123456789ABCDEF"[i / 16..i / 16 + 1]}${"0123456789ABCDEF"[i % 16..i % 16 + 1]}"
+        }
+    }
+}

@@ -1,0 +1,287 @@
+// Keep runs instead of materializing a row for every object a trailer
+// claims to hold. The newest matching row wins, including a free row.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PdfRun {
+    priv start: u64,
+    priv count: u64,
+    priv offset: u64,
+}
+
+priv struct PdfSection {
+    priv runs: Vec<PdfRun> = [],
+    priv rows: Vec<u8> = [],
+    priv w0: u64 = 0,
+    priv w1: u64 = 0,
+    priv w2: u64 = 0,
+    priv hybrid: bool = false,
+    priv scan: bool = false,
+}
+
+@derive(Copy)
+priv struct PdfEntry {
+    priv at: u64 = PDF_INVALID,
+    priv generation: u64 = PDF_INVALID,
+    priv within: u64 = PDF_INVALID,
+    priv index: u64 = 0,
+}
+
+@derive(Copy)
+priv struct PdfObject {
+    priv value: PdfValue = PdfValue {},
+    priv stream: u64 = PDF_INVALID,
+    priv generation: u64 = PDF_INVALID,
+}
+
+priv struct PdfFile {
+    priv a: PdfArena,
+    priv root: PdfValue = PdfValue {},
+    priv encrypted: bool = false,
+    priv broken: bool = false,
+    priv sections: Vec<PdfSection> = [],
+    priv scanned: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+    priv objects: std.BTreeMap<u64, PdfObject> = std.BTreeMap.new(),
+    priv streams: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+    priv packs: Vec<PdfPack> = [],
+    priv runs: u64 = 0,
+    priv copied: u64 = 0,
+    priv headers: u64 = 0,
+    priv ends: Vec<u64> = [],
+    priv indexed: bool = false,
+}
+
+priv fn pdf_parse(mut f: PdfFile, data: [u8], at: u64, wanted: u64 = PDF_INVALID) -> PdfObject {
+    let l = PdfLexer { at }
+    let number = pdf_uint(pdf_next(mut f.a, data, mut l))
+    if number == PDF_INVALID || (wanted != PDF_INVALID && number != wanted) ||
+        pdf_next(mut f.a, data, mut l).kind != .Number || !pdf_keyword(mut f.a, data, mut l, b"obj") {
+        f.broken = true
+        return PdfObject {}
+    }
+    let v = pdf_value(mut f.a, data, mut l)
+    if v.kind == .Missing { f.broken = true }
+    if v.kind != .Dict || !pdf_keyword(mut f.a, data, mut l, b"stream") {
+        return PdfObject { value: v }
+    }
+    if l.at < data.len() && data[l.at] == 13 { l.at += 1 }
+    if l.at < data.len() && data[l.at] == 10 { l.at += 1 }
+    PdfObject { value: v, stream: l.at }
+}
+
+priv fn pdf_section(mut f: PdfFile, data: [u8], at: u64, scan: bool, hybrid: bool) -> PdfValue {
+    if at >= data.len() || f.sections.len() >= 2048 { return PdfValue {} }
+    let l = PdfLexer { at }
+    let section = PdfSection { scan, hybrid }
+    let trailer = PdfValue {}
+    if !scan && pdf_keyword(mut f.a, data, mut l, b"xref") {
+        while !f.a.stopped {
+            let v = pdf_next(mut f.a, data, mut l)
+            if v.kind == .Word && pdf_word(data, l, b"trailer") { break }
+            let start = pdf_uint(v)
+            let count = pdf_uint(pdf_next(mut f.a, data, mut l))
+            if start == PDF_INVALID || count == PDF_INVALID { return PdfValue {} }
+            let row = l.at
+            while row < data.len() && pdf_white(data[row]) { row += 1 }
+            if count > (data.len()-row)/20 || !pdf_charge(mut f.a, 3+row-l.at) { return PdfValue {} }
+            if f.runs+section.runs.len() >= 1_000_000 { f.a.stopped = true; return PdfValue {} }
+            section.runs.push(PdfRun { start, count, offset: row })
+            l.at = row + count*20
+        }
+        trailer = pdf_value(mut f.a, data, mut l)
+        if trailer.kind != .Dict { return PdfValue {} }
+    } else {
+        let obj = pdf_parse(mut f, data, at)
+        trailer = obj.value
+        let widths = pdf_get(f.a, trailer, .W)
+        if pdf_get(f.a, trailer, .Type).name != .XRef || widths.kind != .Array ||
+            widths.count != 3 || obj.stream == PDF_INVALID { return PdfValue {} }
+        section.w0 = pdf_uint(f.a.values[widths.start])
+        section.w1 = pdf_uint(f.a.values[widths.start+1])
+        section.w2 = pdf_uint(f.a.values[widths.start+2])
+        if section.w0 > 8 || section.w1 > 8 || section.w2 > 8 ||
+            section.w0+section.w1+section.w2 == 0 { return PdfValue {} }
+        let index = pdf_get(f.a, trailer, .Index)
+        if index.kind == .Missing || index.kind == .Null {
+            let count = pdf_uint(pdf_get(f.a, trailer, .Size))
+            if count == PDF_INVALID { return PdfValue {} }
+            section.runs.push(PdfRun { start: 0, count, offset: 0 })
+        } else {
+            if index.kind != .Array || index.count%2 != 0 || !pdf_charge(mut f.a, index.count) {
+                return PdfValue {}
+            }
+            let row: u64 = 0
+            for i in 0..index.count/2 {
+                let start = pdf_uint(f.a.values[index.start+2*i])
+                let count = pdf_uint(f.a.values[index.start+2*i+1])
+                if start == PDF_INVALID || count == PDF_INVALID || row > std.u64.MAX-count {
+                    return PdfValue {}
+                }
+                section.runs.push(PdfRun { start, count, offset: row })
+                row += count
+            }
+        }
+        section.rows = pdf_stream(mut f, data, obj, true, 0) ?? return PdfValue {}
+    }
+    let n = section.runs.len()
+    f.runs += n
+    if f.runs > 1_000_000 { f.a.stopped = true; return PdfValue {} }
+    let levels: u64 = 1
+    while (1u64 << levels) < n+1 { levels += 1 }
+    if !pdf_charge(mut f.a, n*(1+levels)) { return PdfValue {} }
+    section.runs.sort_by() { x, y => std.Ord.cmp(x.start, y.start) }
+    // A supplemental stream wins over its table, except for free rows.
+    if hybrid {
+        let table = f.sections.pop() ?? return PdfValue {}
+        f.sections.push(move section)
+        f.sections.push(move table)
+    } else { f.sections.push(move section) }
+    trailer
+}
+
+priv fn pdf_table(mut f: PdfFile, data: [u8]) -> bool {
+    let span = std.num.min(data.len(), 4096u64)
+    if span < 9 || !pdf_charge(mut f.a, span) { return false }
+    let l = PdfLexer { at: data.len()-9 }
+    while !pdf_matches(data, l.at, b"startxref") {
+        if l.at == data.len()-span { return false }
+        l.at -= 1
+    }
+    l.at += 9
+    let at = pdf_uint(pdf_next(mut f.a, data, mut l))
+    let seen: Vec<u64> = []
+    while at != PDF_INVALID && seen.len() < 1024 && !seen.contains(at) {
+        seen.push(at)
+        let trailer = pdf_section(mut f, data, at, false, false)
+        if trailer.kind != .Dict { return false }
+        if f.root.kind == .Missing || f.root.kind == .Null { f.root = pdf_get(f.a, trailer, .Root) }
+        if pdf_get(f.a, trailer, .Encrypt).kind != .Missing { f.encrypted = true }
+        let extra = pdf_uint(pdf_get(f.a, trailer, .XRefStm))
+        if extra != PDF_INVALID && !seen.contains(extra) {
+            seen.push(extra)
+            if pdf_section(mut f, data, extra, false, true).kind != .Dict { f.broken = true }
+        }
+        at = pdf_uint(pdf_get(f.a, trailer, .Prev))
+    }
+    f.root.kind != .Missing
+}
+
+priv fn pdf_big(bytes: [u8], at: u64, width: u64) -> u64 {
+    let result: u64 = 0
+    for i in at..at+width { result = result*256 + bytes[i].to_u64() }
+    result
+}
+
+priv fn pdf_lookup(mut a: PdfArena, data: [u8], s: PdfSection, n: u64) -> Option<PdfEntry> {
+    let low: u64 = 0
+    let high = s.runs.len()
+    let cost: u64 = 1
+    while low < high {
+        let mid = (low+high)/2
+        if s.runs[mid].start <= n { low = mid+1 } else { high = mid }
+        cost += 1
+    }
+    if !pdf_charge(mut a, cost) || low == 0 { return .None }
+    let run = s.runs[low-1]
+    let delta = n-run.start
+    if delta >= run.count { return .None }
+    let width = s.w0+s.w1+s.w2
+    if width == 0 {
+        let l = PdfLexer { at: run.offset + 20*delta }
+        let at = pdf_uint(pdf_next(mut a, data, mut l))
+        let generation = pdf_uint(pdf_next(mut a, data, mut l))
+        if at == PDF_INVALID || generation == PDF_INVALID || !pdf_keyword(mut a, data, mut l, b"n") {
+            return .Some(PdfEntry {})
+        }
+        return .Some(PdfEntry { at, generation })
+    }
+    let rows = s.rows.view_of()
+    if run.offset + delta >= rows.len()/width { return .None }
+    let row = (run.offset+delta)*width
+    let kind = if s.w0 == 0 { 1u64 } else { pdf_big(rows, row, s.w0) }
+    let first = pdf_big(rows, row+s.w0, s.w1)
+    let second = pdf_big(rows, row+s.w0+s.w1, s.w2)
+    if kind == 0 && !s.scan && !s.hybrid { return .Some(PdfEntry {}) }
+    if kind == 1 && !s.scan { return .Some(PdfEntry { at: first, generation: second }) }
+    if kind == 2 { return .Some(PdfEntry { within: first, index: second }) }
+    .None
+}
+
+priv fn pdf_entry(mut f: PdfFile, data: [u8], n: u64) -> PdfEntry {
+    if f.scanned.get_cloned(n) is .Some(at) { return PdfEntry { at } }
+    for i in 0..f.sections.len() {
+        if pdf_lookup(mut f.a, data, f.sections[i], n) is .Some(entry) { return entry }
+        if f.a.stopped { break }
+    }
+    PdfEntry {}
+}
+
+// During recovery walk back only far enough for an object header. This
+// keeps scanning linear even with arbitrary runs of whitespace and digits.
+priv fn pdf_header(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    let end = at
+    for stage in 0..4 {
+        let before = i
+        let limit = [8u64, 6, 8, 11][stage]
+        while i > 0 && before-i < limit {
+            let b = data[i-1]
+            if stage%2 == 0 { if !pdf_white(b) { break } }
+            else if !pdf_digit(b) { break }
+            i -= 1
+        }
+        if i == before { return .None }
+        if stage == 2 { end = i }
+    }
+    if i != 0 && pdf_regular(data[i-1]) { return .None }
+    let n: u64 = 0
+    for j in i..end { n = n*10 + (data[j]-'0').to_u64() }
+    .Some((n, i))
+}
+
+priv fn pdf_record_header(mut list: Vec<u64>, at: u64) {
+    if at != PDF_INVALID && (list.is_empty() || list[list.len()-1] != at) { list.push(at) }
+}
+
+priv fn pdf_scan(mut f: PdfFile, data: [u8]) -> bool {
+    if !pdf_charge(mut f.a, data.len()) { return false }
+    let trailers: Vec<u64> = []
+    let xrefs: Vec<u64> = []
+    let catalogs: Vec<u64> = []
+    let last = PDF_INVALID
+    for i in 0..data.len() {
+        let c = data[i]
+        if c == 'o' && pdf_word_at(data, i, b"obj") {
+            if pdf_header(data, i) is .Some(pair) {
+                let (number, start) = pair
+                last = start
+                if f.scanned.len() < 262144 || f.scanned.contains(number) {
+                    f.scanned.insert(number, start)
+                }
+            }
+        } else if c == 't' && pdf_word_at(data, i, b"trailer") { trailers.push(i+7) }
+        else if c == '/' {
+            if pdf_word_at(data, i+1, b"XRef") { pdf_record_header(mut xrefs, last) }
+            else if pdf_word_at(data, i+1, b"Catalog") { pdf_record_header(mut catalogs, last) }
+            else if pdf_word_at(data, i+1, b"Encrypt") { f.encrypted = true }
+        }
+        if trailers.len()+xrefs.len()+catalogs.len() > 262144 { return false }
+    }
+    while !f.a.stopped {
+        let at = xrefs.pop() ?? break
+        let d = pdf_section(mut f, data, at, true, false)
+        if f.root.kind == .Missing || f.root.kind == .Null { f.root = pdf_get(f.a, d, .Root) }
+    }
+    while !f.a.stopped && f.root.kind == .Missing {
+        let at = trailers.pop() ?? break
+        let l = PdfLexer { at }
+        let d = pdf_value(mut f.a, data, mut l)
+        f.root = pdf_get(f.a, d, .Root)
+    }
+    while !f.a.stopped && f.root.kind == .Missing {
+        let at = catalogs.pop() ?? break
+        let obj = pdf_parse(mut f, data, at)
+        if pdf_get(f.a, obj.value, .Pages).kind != .Missing { f.root = obj.value }
+    }
+    f.root.kind != .Missing
+}

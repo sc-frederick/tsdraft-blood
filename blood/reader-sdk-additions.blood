@@ -1,0 +1,191 @@
+namespace tsdraft
+
+/// Begin an independent additions drawing in the edit's model units.
+pub fn EditBuilder.addition_drawing(e: EditBuilder) -> DrawingBuilder from {} fails { DrawingError } {
+    if e.units.is_empty() { fail drawing_error("Specify supported model units before adding entities") }
+    DrawingBuilder.new(DrawingOptions { units:e.units.clone() })?
+}
+
+/// Append an independent batch. Each layout must already exist. Its paper
+/// settings stay in the source. Definitions shared by batches must agree.
+pub fn EditBuilder.additions(mut e: EditBuilder, drawing: DrawingBuilder) fails { DrawingError } {
+    if drawing.units != e.units { fail drawing_error("Drawing units must match the edit's model units") }
+    sdk_drawing(mut e,drawing,"",false)?
+}
+
+// Like additionsOf in src/edit/model.ts, retain first-use order for
+// definitions across spaces, then declaration order within each space.
+// Entities remain in call order even when schedule rows intervene.
+priv const SDK_TABLES: str = "layers linetypes textStyles blocks dimensionStyles leaderStyles tableStyles patterns"
+
+priv struct SdkSpace {
+    name: str
+    items: Vec<str> = []
+    keys: Set<str> = Set.new()
+}
+
+priv struct SdkSpaces {
+    active: bool = false
+    items: u64 = 0
+    slots: Map<str,u64> = Map.new()
+    spaces: Vec<SdkSpace> = []
+    definitions: Map<str,str> = Map.new()
+    tables: Set<str> = Set.new()
+    ids: Set<str> = Set.new()
+}
+
+priv fn sdk_space_count(s: SdkSpaces, name: str) -> u64 {
+    let slot = s.slots.get_cloned(name) ?? return 0
+    s.spaces[slot].items.len()
+}
+
+// Detached until every layout, definition, id and budget has been checked.
+// The common case (just adding entities) never copies the prior entities.
+priv struct SdkBatch {
+    spaces: Vec<SdkSpace> = []
+    ids: Set<str> = Set.new()
+    definitions: Map<str,str> = Map.new()
+    tables: Set<str> = Set.new()
+    count: u64 = 0
+    bytes: u64 = 0
+    sheets: u64 = 0
+}
+
+priv fn sdk_batch_space(mut b: SdkBatch, s: SdkSpaces, name: str, list: std.json.DocNode) fails { DrawingError } {
+    if !name.is_empty() && !s.slots.contains(name) {
+        let held = s.spaces.len() - (if s.slots.contains("") { 1u64 } else { 0u64 })
+        if held+b.sheets >= EDIT_KEYS { fail drawing_error("Too many addition layouts") }
+        b.bytes += std.json.encode(name).len()+3 + (if held+b.sheets == 0 { 0u64 } else { 1u64 })
+        b.sheets += 1
+    }
+    let space = SdkSpace { name:name.clone() }
+    let first = sdk_space_count(s,name)
+    let it = list.elems()
+    while it.next(list) is .Some(entity) {
+        if entity.get("id") is .Some(id) {
+            let value = id.as_str() ?? fail drawing_error("Invalid addition id")
+            let key = author_key(value)
+            if value.starts_with("@") || s.ids.contains(key) || !b.ids.insert(move key) {
+                fail drawing_error("Reserved or duplicate addition id $value")
+            }
+        }
+        if first+space.items.len() != 0 { b.bytes += 1 }
+        b.bytes += entity.raw_bytes().len()
+        b.count += 1
+        space.items.push(standard_raw(entity))
+    }
+    b.spaces.push(move space)
+}
+
+priv fn sdk_definition(mut b: SdkBatch, s: SdkSpaces, table: str, row: std.json.DocNode) fails { DrawingError } {
+    let name = cad_str(row,"name")
+    let key = author_record_key(table,name)
+    let value = canonical_value(row)?
+    let _ = b.spaces[0].keys.insert(key.clone())
+    if s.definitions.get_view(key) is .Some(held) {
+        if value != held { fail drawing_error("Conflicting definitions of $name in $table") }
+        return
+    }
+    if !s.tables.contains(table) && b.tables.insert(table.clone()) {
+        if !s.tables.is_empty() || b.tables.len()>1 { b.bytes += 1 }
+        b.bytes += std.json.encode(table).len()+3
+    } else { b.bytes += 1 }
+    b.bytes += value.len()
+    b.count += 1
+    b.definitions.insert(move key,move value)
+}
+
+priv fn sdk_accept(mut e: EditBuilder, b: SdkBatch, size: u64) fails { DrawingError } {
+    let total = size+b.bytes
+    if !e.extra.active { total += ",\"additions\":{\"model\":[],\"layouts\":{},\"definitions\":{}}".len() }
+    if total > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    if e.extra.items+b.count > EDIT_ADDITIONS { fail drawing_error("Too many additions") }
+    for space in b.spaces {
+        let slot = e.extra.slots.get_cloned(space.name) ?? e.extra.spaces.len()
+        if slot == e.extra.spaces.len() {
+            e.extra.slots.insert(space.name.clone(),slot)
+            e.extra.spaces.push(SdkSpace { name:space.name.clone() })
+        }
+        for item in space.items { e.extra.spaces[slot].items.push(item.clone()) }
+        for key in space.keys.items_view() { let _ = e.extra.spaces[slot].keys.insert(key.clone()) }
+    }
+    for id in b.ids.items_view() { let _ = e.extra.ids.insert(id.clone()) }
+    for key in b.definitions.keys_view() { e.extra.definitions.insert(key.clone(),b.definitions.get_cloned(key) ?? "") }
+    for table in b.tables.items_view() { let _ = e.extra.tables.insert(table.clone()) }
+    e.extra.active = true
+    e.extra.items += b.count
+    e.size = total
+}
+
+priv fn sdk_drawing(mut e: EditBuilder, drawing: DrawingBuilder, target: str, scoped: bool) fails { DrawingError } {
+    if drawing.dxf != "R2018" { fail drawing_error("Additions need an R2018 drawing") }
+    let json = drawing.build()?
+    if json.len() > 16777216 { fail drawing_error("Additions exceed the edit's 16 MiB limit") }
+    let doc = read_json(json)?
+    let root = doc.root()
+    if cad_count(root,"xrefs") != 0 { fail drawing_error("Additions cannot define external references") }
+    for key in ["imageFrame","wipeoutFrame","underlayFrame","pointStyle"] {
+        if root.get(key).is_some() { fail drawing_error("Additions cannot change $key") }
+    }
+    if cad_num(root,"linetypeScale",1.0) != 1.0 { fail drawing_error("Additions cannot set global linetype scale") }
+    let batch = SdkBatch {}
+    let pages = cad_field(root,"layouts")
+    if scoped && cad_count(root,"layouts")!=0 { fail drawing_error("A scoped edit draws in one existing space") }
+    let entities = cad_field(root,"entities")
+    if scoped || entities.len()!=0 || cad_count(root,"layouts")==0 { sdk_batch_space(mut batch,e.extra,target,entities)? }
+    let it = pages.elems()
+    while it.next(pages) is .Some(page) {
+        let key = author_record_key("layouts",cad_str(page,"name"))
+        let name = e.sheets.get_cloned(key) ?? fail drawing_error("An addition names no existing paper layout")
+        if cad_count(page,"viewports") != 0 || cad_count(page,"links") != 0 {
+            fail drawing_error("Add paper entities without links or new viewports")
+        }
+        sdk_batch_space(mut batch,e.extra,name,cad_field(page,"entities"))?
+    }
+    for table in SDK_TABLES.split(" ") {
+        let list = cad_field(root,table)
+        let scan = list.elems()
+        while scan.next(list) is .Some(row) {
+            if !e.held.contains(author_record_key(table,cad_str(row,"name"))) {
+                sdk_definition(mut batch,e.extra,table,row)?
+            }
+        }
+    }
+    let size = e.size
+    sdk_accept(mut e,batch,size)?
+}
+
+priv fn sdk_additions_json(s: SdkSpaces) -> str {
+    let layouts = DxJson {}
+    let model = "[]"
+    let order: Vec<(u64,u64)> = []
+    for i in 0..s.spaces.len() {
+        let sheet = s.spaces[i]
+        if sheet.name.is_empty() { model = dx_array(sheet.items) }
+        else { order.push((model_order(sheet.name,i),i)) }
+    }
+    // JavaScript enumerates integer layout keys ahead of ordinary names.
+    order.sort_by() { a,b => std.Ord.cmp(a.0,b.0) }
+    for index in order {
+        let sheet = s.spaces[index.1]
+        layouts.array(sheet.name,sheet.items)
+    }
+    let defs = DxJson {}
+    for table in SDK_TABLES.split(" ") {
+        if !s.tables.contains(table) { continue }
+        let seen: Set<str> = Set.new()
+        let list: Vec<str> = []
+        let prefix = "$table/"
+        for space in s.spaces {
+            for key in space.keys.items_view() {
+                if key.starts_with(prefix) && seen.insert(key.clone()) { list.push(s.definitions.get_cloned(key) ?? "") }
+            }
+        }
+        defs.array(table,list)
+    }
+    let out = DxJson {}
+    out.put("model",model)
+    out.put("layouts",layouts.json())
+    out.put("definitions",defs.json())
+    out.json()
+}

@@ -1,0 +1,238 @@
+namespace tsdraft
+
+priv fn scene_rect(x: f64, y: f64, width: f64, height: f64) -> str fails { DrawingError } {
+    "x=\"${coordinate(x)?}\" y=\"${coordinate(y)?}\" width=\"${coordinate(width)?}\" height=\"${coordinate(height)?}\""
+}
+
+priv fn scene_view(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode, library: [Scene],
+    sheet: CadSheet, v: std.json.DocNode, index: u64, unit: f64, base: f64,
+    picture: GeoBox, transparency: bool) fails { DrawingError } {
+    let paper = sheet.paper
+    let corner = cad_rounded(cad_point(v, "corner"))
+    let w = cad_round(cad_num(v,"width"))
+    let h = cad_round(cad_num(v,"height"))
+    // A nonpositive ratio has no view in a live SVG, but the viewport
+    // still owns a group and a border in the layout.
+    let ratio = cad_num(v,"ratio")
+    let border_only = pass.media.live && s.authored_svg && ratio <= 0.0
+    let mh = if border_only { h } else { cad_model_length(h*ratio,paper.inches,s.plan.units) }
+    if w <= 0.0 || h <= 0.0 || mh <= 0.0 { fail drawing_error("Invalid SVG viewport dimensions") }
+    let scale = h/mh
+    let x = cad_round(corner.x+w/2.0)
+    let y = cad_round(corner.y+h/2.0)
+    let left = x-w/2.0
+    let bottom = y-h/2.0
+    let twist = cad_round(cad_num(v,"twist"))
+    let d = cad_vector(twist*std.f64.PI/180.0)
+    let c = cad_rounded(cad_point(v,"center"))
+    let u = cad_round(c.x*d.x-c.y*d.y)
+    let t = cad_round(c.x*d.y+c.y*d.x)
+    let origin = GeoPoint { x: cad_round(u*d.x+t*d.y), y: cad_round(t*d.x-u*d.y) }
+    let shift_x = scene_precise(origin.x*d.x-origin.y*d.y-u)
+    let shift_y = scene_precise(origin.x*d.y+origin.y*d.x-t)
+    let place = "translate(${coordinate(x)?} ${coordinate(y)?}) scale(${scene_precise(scale)})"
+    if shift_x != "0" || shift_y != "0" { place.push(" translate($shift_x $shift_y)") }
+    if twist != 0.0 { place.push(" rotate(${coordinate(twist)?})") }
+    let x0 = cad_round(left.max(0.0).max(picture.low.x))
+    let y0 = cad_round(bottom.max(0.0).max(picture.low.y))
+    let x1 = cad_round((left+w).min(paper.width).min(picture.high.x))
+    let y1 = cad_round((bottom+h).min(paper.height).min(picture.high.y))
+    let id = scene_id(v)
+    let viewport = "data-viewport=\"$index\"$id"
+    let before = pass.count
+    // The placed entities are written straight after the opening of their
+    // group. Without any, an empty group takes its place.
+    let start = pass.body.len()
+    let first = pass.first
+    let visible = !border_only && x0.to_f32() < x1.to_f32() && y0.to_f32() < y1.to_f32()
+    if pass.read.enabled { pass.read.viewport = "$index" }
+    let open = ""
+    if visible {
+        let rect = scene_rect(x0,y0,cad_round(x1-x0),cad_round(y1-y0))?
+        let clip = "tsdraft-viewport-$index"
+        open = "\n    <clipPath id=\"$clip\"><rect $rect/></clipPath>\n    <g $viewport clip-path=\"url(#$clip)\">"
+        open.push("\n      <rect $rect visibility=\"hidden\" stroke=\"#000000\"/>")
+        open.push("\n      <g transform=\"$place\" stroke-width=\"${scene_precise(base*unit/scale)}\">")
+        pass.body.push_str(open)
+        pass.first = pass.body.len()
+        let look = SceneLook { table: sheet.plot.clone(), unit, scale, dash: cad_num(root,"linetypeScale",1.0)/(if s.reading && cad_bool(root,"_modelDashes") { 1.0 } else { scale }),
+            origin, view: true, transparency, reach: 211.0*unit/scale, up: GeoPoint { x: d.y, y: d.x }, indent: "        ",
+            points: scene_points_of(root,h/scale) }
+        for px in [x0,x1] {
+            for py in [y0,y1] {
+                let a = u+(px-x)/scale
+                let b = t+(py-y)/scale
+                cad_include(mut look.window, GeoPoint { x: a*d.x+b*d.y, y: b*d.x-a*d.y })
+            }
+        }
+        let frozen = cad_field(v,"frozenLayers")
+        let it = frozen.elems()
+        while it.next(frozen) is .Some(name) { let _ = look.frozen.insert(author_key(name.as_str() ?? "")) }
+        let box = cad_empty()
+        scene_entities(mut pass,root,root,s,root,s,refs,library,look,ScenePlace {},mut box)?
+    }
+    pass.first = first
+    let empty = "\n    <g $viewport/>"
+    if pass.count == before {
+        pass.body.truncate(start)
+        scene_push(mut pass,empty)?
+    }
+    if !visible && pass.read.collect { pass.read.pieces.push(std.json.encode(empty)) }
+    if pass.count != before || (visible && pass.read.collect) {
+        let close = "\n      </g>\n    </g>"
+        if pass.read.collect {
+            let run = rp_run(pass.read,ReadFrame { open: "$open\n        ",between: "\n        ",close: close.clone(),empty: empty.clone() })
+            pass.read.pieces.push(move run)
+        }
+        if pass.count != before { scene_push(mut pass,close)? }
+    }
+    pass.read.viewport = ""
+    let layer = scene_layer(s,cad_str(v,"layer"),ScenePlace {})?
+    if !layer.frozen && !layer.off {
+        let ink = scene_ink(SceneLook { table: sheet.plot.clone() },layer.color)
+        let fixed = sheet.plot == "DWF Virtual Pens.ctb"
+        let thin = if fixed { "" } else { " data-thinnest=\"\"" }
+        let width = coordinate((if fixed { 25.4 } else { 5.0 })*unit)?
+        let coords = scene_rect(left,bottom,w,h)?
+        let border = "\n    <rect $coords stroke=\"$ink\" stroke-width=\"$width\"$thin data-layer=\"${scene_xml(layer.name)}\" data-viewport-border=\"$index\"$id/>"
+        if pass.read.collect { pass.read.pieces.push(std.json.encode(border)) }
+        scene_push(mut pass,border)?
+    }
+}
+
+priv fn scene_links(mut pass: ScenePass, layout: std.json.DocNode, paper: CadPaper) fails { DrawingError } {
+    let links = cad_field(layout,"links")
+    let it = links.elems()
+    while it.next(links) is .Some(link) {
+        let .Some(place) = link.get("at") else { continue }
+        let b = if place.as_str() is .Some(id) { pass.ids.get(author_key(id)) ?? continue }
+            else { GeoBox { low: cad_pair(place), high: GeoPoint { x: cad_at(place,2), y: cad_at(place,3) } } }
+        let x = cad_round(b.low.x).max(0.0)
+        let y = cad_round(b.low.y).max(0.0)
+        let w = cad_round(b.high.x).min(paper.width)-x
+        let h = cad_round(b.high.y).min(paper.height)-y
+        if w <= 0.0 || h <= 0.0 { continue }
+        let to = scene_xml(cad_str(link,"layout"))
+        let rect = "\n    <rect ${scene_rect(x,y,w,h)?} visibility=\"hidden\" data-link=\"$to\""
+        if link.get("view") is .Some(v) {
+            rect.push(" data-link-view=\"${coordinate(cad_at(v,0))?} ${coordinate(cad_at(v,1))?} ${coordinate(cad_at(v,2))?} ${coordinate(cad_at(v,3))?}\"")
+        }
+        if link.get("title") is .Some(title) {
+            let label = scene_xml(title.as_str() ?? "")
+            rect.push(" data-link-title=\"$label\"")
+        }
+        scene_push(mut pass,"$rect/>")?
+    }
+}
+
+// Close the picture in the body, with its definitions after the first head
+// bytes. Only a picture with some is copied.
+priv fn scene_finish_svg(mut pass: ScenePass, head: u64, defs: str) -> str {
+    pass.body.push_bytes(b"\n  </g>\n</svg>\n")
+    pass.first = 0
+    let body = std.mem.replace(mut pass.body,std.bytes.Bytes.new())
+    if defs.is_empty() { return scene_str(move body) }
+    let out = std.bytes.Bytes.new()
+    out.reserve(body.len()+defs.len())
+    out.push_bytes(body.view_range(0,head))
+    out.push_str(defs)
+    out.push_bytes(body.view_range(head,body.len()))
+    scene_str(move out)
+}
+
+priv fn scene_sheet(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode, library: [Scene], name: str, options: SceneOptions) -> str fails { DrawingError } {
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    let key = author_record_key("layouts",name)
+    for original in s.plan.sheets {
+        let layout = it.next(layouts) ?? break
+        let actual = cad_str(layout,"name")
+        if author_record_key("layouts",actual) != key { continue }
+        let sheet = original.clone()
+        let custom = s.reading && layout.get("_media").is_some()
+        if custom {
+            sheet.paper = CadPaper { media: cad_str(layout,"_media"),width: cad_num(layout,"_w"),
+                height: cad_num(layout,"_h"),inches: cad_bool(layout,"_in"),rotated: cad_bool(layout,"_turn") }
+        }
+        let unit = if sheet.paper.inches { 1.0/2540.0 } else { 0.01 }
+        let base = if sheet.plot == "DWF Virtual Pens.ctb" { 25.4 } else { 25.0 }
+        let w = coordinate(sheet.paper.width)?
+        let h = coordinate(sheet.paper.height)?
+        let paper = scene_xml(if custom { sheet.paper.media.clone() } else { cad_str(layout,"paper") })
+        let units = if sheet.paper.inches { "in" } else { "mm" }
+        let turn = if sheet.paper.rotated { "1" } else { "0" }
+        let medium = if custom { " data-paper-units=\"$units\" data-medium-rotation=\"$turn\"" } else { "" }
+        let window = options.view ?? GeoBox { low: GeoPoint { x: 0.0,y: 0.0 }, high: GeoPoint { x: sheet.paper.width,y: sheet.paper.height } }
+        let pad = options.margin ?? 0.0
+        let x = cad_round(window.low.x-pad)
+        let y = cad_round(-window.high.y-pad)
+        let width = cad_round(window.high.x-window.low.x+pad*2.0)
+        let height = cad_round(window.high.y-window.low.y+pad*2.0)
+        let picture = GeoBox { low: GeoPoint { x,y: -(y+height) }, high: GeoPoint { x: x+width,y: -y } }
+        let frame = "${model_number(x)} ${model_number(y)} ${model_number(width)} ${model_number(height)}"
+        // Start with the sheet as it is without definitions, which few have.
+        let opening = "<svg xmlns=\"http://www.w3.org/2000/svg\" data-picture=\"3\" viewBox=\"$frame\" data-layout=\"${scene_xml(actual)}\" data-paper=\"$paper\"$medium>"
+        let head = opening.len()
+        opening.push("\n  <rect x=\"0\" y=\"-$h\" width=\"$w\" height=\"$h\" fill=\"#ffffff\" data-paper-sheet=\"\"/>")
+        opening.push("\n  <g transform=\"scale(1 -1)\" fill=\"none\" stroke-width=\"${coordinate(base*unit)?}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">")
+        pass.body.push_str(opening)
+        pass.first = opening.len()
+        let views = cad_field(layout,"viewports")
+        let reader = views.elems()
+        let i: u64 = 0
+        while reader.next(views) is .Some(v) {
+            scene_view(mut pass,root,s,refs,library,sheet,v,i,unit,base,picture,options.transparency)?
+            i += 1
+        }
+        let look = SceneLook { table: sheet.plot.clone(), unit, transparency: options.transparency, points: scene_points_of(root,sheet.paper.height), dash: cad_num(root,"linetypeScale",1.0) }
+        let box = cad_empty()
+        scene_entities(mut pass,root,layout,s,root,s,refs,library,look,ScenePlace { owner: sheet.record.clone() },mut box)?
+        scene_links(mut pass,layout,sheet.paper)?
+        if pass.read.collect {
+            let run = rp_run(pass.read,ReadFrame { space: "paper" })
+            pass.read.pieces.push(move run)
+        }
+        let defs = if pass.defs.is_empty() { "" } else { "\n  <defs>${pass.defs}</defs>" }
+        let out = scene_finish_svg(mut pass,head,defs)
+        if pass.read.collect { return rp_finish(pass.read,options.notes,out,head,head+defs.len(),opening.len()+defs.len()) }
+        return out
+    }
+    fail drawing_error("The drawing has no layout named $name")
+}
+
+// In a viewport the whole nested insert is tested before walking its
+// members, including attributes which do not have their own culling test.
+// Cache the unplaced box per source definition, then apply the outer
+// transform for each placement. Underlay labels can overhang their page.
+priv fn scene_nested_visible(mut pass: ScenePass, root: std.json.DocNode, e: std.json.DocNode, s: Scene,
+    refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, layer: SceneLayer,
+    k: u64, i: u64, name: str) -> bool fails { DrawingError } {
+    let key = scene_site_key(at,i,layer)
+    let local = cad_empty()
+    if pass.nested.get_cloned(key) is .Some(known) { local = known }
+    else if pass.tree.index.get_cloned(key) is .Some(site) {
+        let m = cad_matrix(cad_point(e,"at"),cad_point(e,"scale",1.0),cad_num(e,"rotation"),s.plan.blocks[k].base)
+        let placed = CadInsert { index: site, matrix: m, attrs: cad_empty() }
+        if !walk_place(mut pass.tree.walks,pass.tree.blocks,placed,mut local)? {
+            fail drawing_error("Cannot bound this viewport insert within the placement limit")
+        }
+    } else {
+        let probe = ScenePass { work: pass.work }
+        scene_insert(mut probe,root,e,s,root,s,refs,library,SceneLook { measure: true },ScenePlace { depth: 1 },
+            layer,"",scene_tag(b""),k,name,cad_point(e,"at"),cad_point(e,"scale",1.0),cad_num(e,"rotation"),mut local)?
+        pass.work = probe.work
+        pass.nested.insert(key,local)
+    }
+    let box = cad_empty()
+    scene_corners(at.matrix,local,mut box)?
+    scene_reaches(box,l,scene_slack(box,"insert"),1.0)
+}
+
+priv fn scene_has_underlay(space: std.json.DocNode) -> bool {
+    let items = cad_field(space,"entities")
+    let it = items.elems()
+    while it.next(items) is .Some(e) {
+        if cad_str(e,"kind") == "underlay" { return true }
+    }
+    false
+}

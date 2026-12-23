@@ -1,0 +1,157 @@
+namespace tsdraft
+
+@derive(Copy)
+priv struct SceneArc {
+    priv center: GeoPoint
+    priv radius: f64
+    priv start: f64
+    priv sweep: f64
+}
+
+priv fn scene_bulge(a: GeoPoint, b: GeoPoint, bulge: f64) -> Option<SceneArc> {
+    if bulge == 0.0 { return .None }
+    let d = scene_minus(b,a)
+    let chord = js_hypot(d.x,d.y)
+    if chord <= 0.0 { return .None }
+    let off = (1.0/bulge-bulge)/4.0
+    let center = GeoPoint { x: (a.x+b.x)/2.0-d.y*off, y: (a.y+b.y)/2.0+d.x*off }
+    let radius = chord/4.0*(bulge.abs()+1.0/bulge.abs())
+    .Some(SceneArc { center, radius, start: js_atan2(a.y-center.y,a.x-center.x), sweep: 4.0*js_atan(bulge) })
+}
+
+priv fn scene_sweep(arc: SceneArc, angle: f64) -> f64 {
+    let from = if arc.sweep > 0.0 { angle-arc.start } else { arc.start-angle }
+    let turn = 2.0*std.f64.PI
+    (from%turn+turn)%turn
+}
+
+priv fn scene_arc_at(arc: SceneArc, t: f64, offset: f64 = 0.0) -> GeoPoint {
+    cad_shift(arc.center,cad_vector(arc.start+arc.sweep*t),arc.radius+offset)
+}
+
+// The gradient is centered on the unturned box but sized by a second
+// pair of axes. Include arc extrema along all four axes, not just vertices.
+priv struct SceneShade {
+    priv plain: GeoBox = cad_empty()
+    priv turned: GeoBox = cad_empty()
+    priv angle: f64 = 0.0
+    priv reduced: f64 = 0.0
+    priv dir: GeoPoint = GeoPoint { x: 1.0,y: 0.0 }
+}
+
+priv fn scene_shade_point(mut shade: SceneShade, p: GeoPoint) {
+    cad_include(mut shade.plain,p)
+    let d = shade.dir
+    cad_include(mut shade.turned,GeoPoint { x: p.x*d.x+p.y*d.y,y: -p.x*d.y+p.y*d.x })
+}
+
+priv fn scene_shade_arc(mut shade: SceneShade, arc: SceneArc) {
+    let d = shade.dir
+    for v in [GeoPoint { x: 1.0,y: 0.0 },GeoPoint { x: 0.0,y: 1.0 },d,GeoPoint { x: -d.y,y: d.x }] {
+        for sign in [1.0f64,-1.0] {
+            if scene_sweep(arc,js_atan2(sign*v.y,sign*v.x)) <= arc.sweep.abs() {
+                scene_shade_point(mut shade,cad_shift(arc.center,v,sign*arc.radius))
+            }
+        }
+    }
+}
+
+priv fn scene_shade_color(g: std.json.DocNode, second: bool) -> [f64; 3] {
+    let single = g.get("colors").is_none()
+    let c = if single { cad_field(g,"color") } else { cad_field(g,"colors").at(if second { 1 } else { 0 }) ?? g }
+    let rgb = [cad_at(c,0),cad_at(c,1),cad_at(c,2)]
+    if single && second { rgb = cad_tint(rgb,cad_round(cad_num(g,"tint"))) }
+    if rgb[0] == 0.0 && rgb[1] == 0.0 && rgb[2] == 0.0 { rgb[2] = 1.0 }
+    rgb
+}
+
+// The public gradient picture and the plot use the same local frame
+// and the same rounded colors. Only the plot applies a drawing transform.
+priv struct SceneGradient {
+    priv frame: CadMatrix
+    priv radial: bool
+    priv linear: bool
+    priv centered: bool
+    priv from: [f64;3]
+    priv to: [f64;3]
+    priv count: u64
+}
+
+priv fn scene_gradient_plan(g: std.json.DocNode,shade: SceneShade) -> Option<SceneGradient> fails { DrawingError } {
+    let size = scene_minus(shade.plain.high,shade.plain.low)
+    let tilted = scene_minus(shade.turned.high,shade.turned.low)
+    if size.x <= 0.0 || size.y <= 0.0 || tilted.x <= 0.0 || tilted.y <= 0.0 { return .None }
+    let x = (shade.plain.high.x+shade.plain.low.x)/2.0
+    let y = (shade.plain.high.y+shade.plain.low.y)/2.0
+    let side = if (shade.reduced.abs()-std.f64.PI/4.0).abs() < 1e-9 { tilted.x.max(tilted.y) } else { size.x.max(size.y) }
+    let name = cad_str(g,"name")
+    let inverse = name.starts_with("inverted-")
+    let centered = cad_bool(g,"centered",true)
+    let linear = name == "linear"
+    let cylinder = name.ends_with("cylinder")
+    let radial = !linear && !cylinder
+    let sphere = name.ends_with("spherical")
+    if !linear && !cylinder && !sphere && !name.ends_with("curved") { fail drawing_error("Unknown SVG gradient $name") }
+    let turn = cad_vector(shade.angle)
+    let w = if sphere { side } else { tilted.x }
+    let h = if sphere { side } else { tilted.y }
+    let frame = CadMatrix { a: w*turn.x,b: h*turn.y,c: -w*turn.y,d: h*turn.x,x,y }
+    if linear && centered {
+        let u = 0.5+turn.x*(size.x/2.0)/w
+        let v = 0.5+turn.x*(-size.x/2.0)/w
+        let t = turn.y*(size.y/2.0)/h
+        let a = (u+t).max(0.0).min(1.0)-0.5
+        let b = (v+t).max(0.0).min(1.0)-0.5
+        let gx = (a-b)/size.x
+        let gy = (a+b)/size.y
+        let k = gx*gx+gy*gy
+        if k == 0.0 { return .None }
+        let ex = gx/k
+        let ey = gy/k
+        frame = CadMatrix { a: ex,b: ey,c: -ey,d: ex,x: x-ex/2.0,y: y-ey/2.0 }
+    } else {
+        let shift = if centered { 0.0 } else { 0.25 }
+        let shape: (f64,f64,f64,f64) = if !radial { (-0.5f64,0.0f64,1.0f64,1.0f64) }
+            else if name.ends_with("hemispherical") { (-2.0*shift,-0.5,1.0,1.0) }
+            else if sphere { (-shift,shift,0.5,0.5) }
+            else { (-shift,-0.5,if centered { 1.5 } else { 1.25 },1.0) }
+        let (dx,dy,sx,sy) = shape
+        frame = scene_compose(frame,CadMatrix { a: sx,b: 0.0,c: 0.0,d: sy,x: dx,y: dy })
+    }
+    let from = scene_shade_color(g,inverse)
+    let to = scene_shade_color(g,!inverse)
+    let count: u64 = if linear { if centered { 1 } else { 2 } } else { 32 }
+    .Some(SceneGradient { frame,radial,linear,centered,from,to,count })
+}
+
+priv fn scene_gradient_stop(plan: SceneGradient,i: u64) -> (f64,u64) {
+    let t = i.to_f64()/plan.count.to_f64()
+    let place = if plan.centered || plan.radial { t } else if t <= 0.5 { 0.6*t } else { 0.3+1.4*(t-0.5) }
+    let mix = if plan.linear { t } else if plan.radial { js_cos(std.f64.PI/2.0*t) } else { js_sin(std.f64.PI*t) }
+    let rgb: u64 = 0
+    for j in 0..3 {
+        let channel = plan.from[j]+(plan.to[j]-plan.from[j])*mix
+        rgb = rgb*256+(channel+0.5).floor().to_u64()
+    }
+    (place,rgb)
+}
+
+priv fn scene_gradient(g: std.json.DocNode, shade: SceneShade, id: str, m: CadMatrix, l: SceneLook) -> str fails { DrawingError } {
+    let .Some(plan) = scene_gradient_plan(g,shade)? else { return "" }
+    let radial = plan.radial
+    let f = scene_compose(m,plan.frame)
+    if l.view {
+        f.x = (std.num.parse_f64(scene_precise(f.x)) ?? f.x)-l.origin.x
+        f.y = (std.num.parse_f64(scene_precise(f.y)) ?? f.y)-l.origin.y
+    }
+    let matrix = "${scene_precise(f.a)} ${scene_precise(f.b)} ${scene_precise(f.c)} ${scene_precise(f.d)} ${scene_precise(f.x)} ${scene_precise(f.y)}"
+    let kind = if radial { "radialGradient" } else { "linearGradient" }
+    let coords = if radial { "cx=\"0\" cy=\"0\" r=\"1\"" } else { "x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"" }
+    let out = "<$kind id=\"$id\" gradientUnits=\"userSpaceOnUse\" $coords spreadMethod=\"pad\" gradientTransform=\"matrix($matrix)\">"
+    for i in 0..=plan.count {
+        let (place,rgb) = scene_gradient_stop(plan,i)
+        out.push("<stop offset=\"${scene_precise(place)}\" stop-color=\"#${std.text.fmt_hex_u64(rgb,6)}\"/>")
+    }
+    out.push("</$kind>")
+    out
+}

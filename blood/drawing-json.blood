@@ -1,0 +1,115 @@
+// Input is the public, version-zero Drawing JSON. The standalone command
+// refuses unsupported properties rather than quietly dropping their effects.
+namespace tsdraft
+
+pub const DRAWING_JSON_LIMIT: u64 = 67108864
+
+priv fn drawing_fields(node: std.json.Cursor, keys: [str], owner: R12Fields = .Entity) fails { std.json.Bad, DrawingError } {
+    let fields = node
+    let seen = Set.new<str>()
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let known = for name in keys { if name == key { break true } } else { false }
+        if !known && !r12_implicit(owner,key,f.value)? { fail drawing_error("unsupported R12 field: $key") }
+        if !seen.insert(move key) { fail drawing_error("duplicate JSON field") }
+    }
+}
+
+priv fn drawing_pair(node: std.json.Cursor) -> Point fails { std.json.Bad, DrawingError } {
+    let pair = node
+    let .Some(x) = pair.next_elem()? else { fail drawing_error("point needs an x coordinate") }
+    let first = x.as_f64()?
+    let .Some(y) = pair.next_elem()? else { fail drawing_error("point needs a y coordinate") }
+    let second = y.as_f64()?
+    if pair.next_elem()? is .Some(_) { fail drawing_error("expected a 2D point") }
+    Point { x: first, y: second }
+}
+
+priv fn drawing_shape(n: std.json.Cursor) -> Shape fails { std.json.Bad, DrawingError } {
+    let kind = n.field("kind")?.as_str()?
+    if kind == "line" {
+        drawing_fields(n, ["kind","layer","from","to","id"])?
+        return .Line { from: drawing_pair(n.field("from")?)?, to: drawing_pair(n.field("to")?)? }
+    }
+    if kind == "polyline" {
+        drawing_fields(n, ["kind","layer","points","closed","id"])?
+        let list = n.field("points")?
+        let points: Vec<Point> = []
+        while list.next_elem()? is .Some(p) {
+            if points.len() >= 1000000 { fail drawing_error("polyline exceeds one million vertices") }
+            points.push(drawing_pair(p)?)
+        }
+        return .Polyline { points: move points, closed: n.field("closed")?.as_bool()? }
+    }
+    if kind == "circle" {
+        drawing_fields(n, ["kind","layer","center","radius","id"])?
+        return .Circle { center: drawing_pair(n.field("center")?)?, radius: n.field("radius")?.as_f64()? }
+    }
+    if kind == "arc" {
+        drawing_fields(n, ["kind","layer","center","radius","startAngle","endAngle","id"])?
+        return .Arc {
+            center: drawing_pair(n.field("center")?)?, radius: n.field("radius")?.as_f64()?,
+            start: n.field("startAngle")?.as_f64()?, end: n.field("endAngle")?.as_f64()?
+        }
+    }
+    if kind == "text" {
+        drawing_fields(n, ["kind","layer","at","value","height","rotation","id"], .Text)?
+        return .Text {
+            at: drawing_pair(n.field("at")?)?, value: n.field("value")?.as_str()?,
+            height: n.field("height")?.as_f64()?, rotation: n.field("rotation")?.as_f64()?
+        }
+    }
+    fail drawing_error("unsupported R12 entity: $kind")
+}
+
+priv fn parse_drawing_json(data: [u8]) -> Drawing fails { std.json.Bad, DrawingError } {
+    if data.len() > DRAWING_JSON_LIMIT { fail drawing_error("drawing exceeds 64 MiB of JSON") }
+    let input = std.json.Cursor.new(data)
+    let .Some(root) = input.next_doc()? else { fail drawing_error("expected drawing JSON") }
+    drawing_fields(root, ["format","dxf","layers","entities","units"], .Drawing)?
+    if root.field("format")?.as_f64()?.to_bits() != 0 || root.field("dxf")?.as_str()? != "R12" {
+        fail drawing_error("expected format 0 and dxf R12")
+    }
+    let d = Drawing { units: root.field("units")?.as_str()?, layers: [], entities: [] }
+    let layers = root.field("layers")?
+    while layers.next_elem()? is .Some(layer) {
+        if d.layers.len() >= 65535 { fail drawing_error("too many layers") }
+        drawing_fields(layer, ["name","color"], .Layer)?
+        let color = layer.field("color")?.as_f64()?
+        if color < 1.0 || color > 255.0 || color.round() != color { fail drawing_error("layer color must be 1 through 255") }
+        d.layer(layer.field("name")?.as_str()?, color.to_u8())
+    }
+    let entities = root.field("entities")?
+    while entities.next_elem()? is .Some(entity) {
+        if d.entities.len() >= 1000000 { fail drawing_error("too many entities") }
+        let id: Option<str> = if entity.get_field("id")? is .Some(value) { .Some(value.as_str()?) } else { .None }
+        d.entities.push(Entity { layer: entity.field("layer")?.as_str()?, id: move id, shape: drawing_shape(entity)? })
+    }
+    if !input.at_end() { fail drawing_error("trailing input after drawing") }
+    d
+}
+
+pub fn Drawing.from_json(data: [u8]) -> Drawing fails { DrawingError } {
+    parse_drawing_json(data) catch {
+        std.json.Bad { .. } => { fail drawing_error("invalid JSON or a missing or mistyped drawing field") }
+        DrawingError { message } => { fail drawing_error(message) }
+    }
+}
+
+priv fn render_drawing(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
+    let d = Drawing.from_json(data)?
+    d.write_dxf_r12(mut out)?
+}
+
+@export("tsdraft_drawing_r12")
+pub fn drawing_r12(data: [u8], mut out: [u8]) -> u32 {
+    render_drawing(data, mut out) ?? 0
+}
+
+test "read the builder's R12 JSON with whitespace" {
+    let src = b" {\"format\":0,\"units\":\"in\",\"dxf\":\"R12\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"entities\":[],\"linetypes\":[],\"linetypeScale\":1}\n"
+    let out = [0u8; 400]
+    assert drawing_r12(src, mut out) == 328
+    assert drawing_r12(src[0..src.len()-2], mut out) == 0
+    assert drawing_r12(src, mut out[0..327]) == 0
+}

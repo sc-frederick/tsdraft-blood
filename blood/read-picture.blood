@@ -1,0 +1,355 @@
+// Convert a reader's immutable tape into the scene vocabulary. Source
+// positions travel with the entities, even when a read item expands into
+// several shapes, or draw order differs from the file order.
+namespace tsdraft
+
+priv struct ReadNotes {
+    live: bool = false
+    questions: bool = false
+    fonts: Vec<str> = []
+    index: ReadFontIndex = ReadFontIndex {}
+    seen: std.Set<str> = std.Set.new()
+    omitted: Map<str,u64> = Map.new()
+    near: Map<str,u64> = Map.new()
+    file: str = ""
+    layout: str = ""
+    fields: u64 = 4000000
+    field_sources: Map<str,u64> = Map.new()
+    field_source: u64 = 0
+    field_index: u64 = 0
+    field_values: Map<str,str> = Map.new()
+    ascii: bool = true
+    ole_left: u64 = 16777216
+    refs: u64 = 0
+    work: u64 = 0
+}
+
+priv struct ReadBuild {
+    live: bool = false
+    lettering: Map<str,PicStyle> = Map.new()
+    supplied: Map<u64,u64> = Map.new()
+    faces: Vec<std.bytes.Bytes> = []
+    blocks: Map<str,str> = Map.new()
+    handles: Map<str,(str,str)> = Map.new()
+    names: Vec<str> = []
+    styles: Map<str,str> = Map.new()
+    text: Vec<str> = []
+    leaders: Vec<str> = []
+    patterns: Vec<str> = []
+    extras: Vec<str> = []
+    colors: Map<str,str> = Map.new()
+    dims: Map<str,f64> = Map.new()
+    host: bool = true
+    units: u8 = 1
+    tables: std.Set<str> = std.Set.new()
+    content: std.Set<str> = std.Set.new()
+    unloaded: std.Set<str> = std.Set.new()
+}
+
+priv fn rp_count(mut counts: Map<str,u64>, key: str, n: u64 = 1) {
+    let old = counts.get_cloned(key) ?? 0
+    counts.insert(key.clone(),old+std.num.min(n,1000000000u64))
+}
+
+priv fn rp_other(mut notes: ReadNotes, space: std.json.DocNode, field: str, suffix: str = "") {
+    let .Some(items) = space.get(field) else { return }
+    let it = items.fields()
+    while it.next(items) is .Some(entry) { rp_count(mut notes.omitted,"${entry.key_str()}$suffix",entry.value.as_u64() ?? 0) }
+}
+
+priv fn rp_counts(counts: Map<str,u64>) -> str {
+    let out = "{"
+    for key in counts.keys_view() {
+        if out.len() > 1 { out.push(",") }
+        let n = counts.get_cloned(key) ?? 0
+        out.push("${std.json.encode(key)}:$n")
+    }
+    out.push("}")
+    out
+}
+
+priv fn rp_raw(item: std.json.DocNode, key: str, fallback: str = "null") -> str {
+    if item.get(key) is .Some(value) { return standard_raw(value) }
+    fallback.clone()
+}
+
+priv fn rp_fields(item: std.json.DocNode, keys: [str]) -> str {
+    let out = ""
+    for key in keys {
+        if item.get(key) is .Some(value) { out.push(",\"$key\":${standard_raw(value)}") }
+    }
+    out
+}
+
+priv fn rp_pair(p: GeoPoint) -> str { "[${model_number(p.x)},${model_number(p.y)}]" }
+
+priv fn rp_rgb(rgb: u64) -> str { "[${(rgb >> 16) & 255},${(rgb >> 8) & 255},${rgb & 255}]" }
+
+priv fn rp_color(e: std.json.DocNode) -> str {
+    if e.get("trueColor") is .Some(c) { return ",\"color\":${rp_rgb(c.as_u64() ?? 0)}" }
+    let .Some(c) = e.get("color") else { return "" }
+    let index = c.as_u64() ?? 256
+    if index == 0 { return ",\"color\":\"ByBlock\"" }
+    if index >= 256 { return "" }
+    ",\"color\":$index"
+}
+
+priv fn rp_pen(e: std.json.DocNode, id: str, insert: bool = false, ink: str = "") -> str {
+    let color = if ink.is_empty() { rp_color(e) } else { ink.clone() }
+    let out = ",\"layer\":${rp_raw(e,"layer","\"0\"")}$color"
+    if !id.is_empty() { out.push(",\"id\":\"$id\"") }
+    rp_line_pen(e,insert,out)
+}
+
+priv fn rp_line_pen(e: std.json.DocNode,insert: bool,move out: str) -> str {
+    if e.get("alpha") is .Some(a) {
+        if a.as_str() is .Some(_) { out.push(",\"transparency\":\"ByBlock\"") }
+        else {
+            let percent = (100.0-(a.as_f64() ?? 255.0)/2.55+0.5).floor()
+            out.push(",\"transparency\":${model_number(percent)}")
+        }
+    }
+    if insert { return out }
+    out.push(rp_fields(e,["linetype","linetypeScale"]))
+    let weight = cad_num(e,"lineweight",-1.0)
+    if weight >= 0.0 { out.push(",\"lineweight\":${model_number(weight/100.0)}") }
+    if weight == -2.0 { out.push(",\"lineweight\":\"ByBlock\"") }
+    if weight == -3.0 { out.push(",\"lineweight\":\"Default\"") }
+    out
+}
+
+priv fn rp_block(b: ReadBuild, e: std.json.DocNode) -> str {
+    let name = cad_str(e,"block")
+    let key = author_key(name)
+    let handle = dx_key(dx_handle(cad_str(e,"blockHandle")))
+    if b.handles.get_cloned(handle) is .Some((original,drawn)) && original == key { return drawn.clone() }
+    b.blocks.get_cloned(key) ?? name.clone()
+}
+
+priv fn rp_order(list: std.json.DocNode, order: std.json.DocNode) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let at: Map<str,u64> = Map.new()
+    let scan = list.elems()
+    let i: u64 = 0
+    while scan.next(list) is .Some(e) {
+        let key = dx_key(dx_handle(cad_str(e,"handle")))
+        if !key.is_empty() && !at.contains(key) { at.insert(key,i) }
+        i += 1
+    }
+    let used: std.Set<u64> = std.Set.new()
+    let it = order.elems()
+    while it.next(order) is .Some(h) {
+        let key = dx_key(dx_handle(h.as_str() ?? ""))
+        if at.get_cloned(key) is .Some(n) && used.insert(n) { indices.push(n) }
+    }
+    for n in 0..i { if !used.contains(n) { indices.push(n) } }
+    indices
+}
+
+priv fn rp_space(mut b: ReadBuild, mut notes: ReadNotes, space: std.json.DocNode, pages: std.json.DocNode, block: bool) -> str fails { DrawingError } {
+    rp_other(mut notes,space,"other",if block { " in a block" } else { "" })
+    let list = cad_field(space,"entities")
+    let out = ""
+    let sorted = cad_count(space,"drawOrder") > 0
+    let order: Vec<u64> = []
+    let positions: Vec<std.json.DocElems> = []
+    let scan = list.elems()
+    if sorted {
+        order = rp_order(list,cad_field(space,"drawOrder"))
+        for _ in 0..order.len() { positions.push(scan); let _ = scan.next(list) }
+    }
+    let it = list.elems()
+    let n: u64 = 0
+    while it.next(list) is .Some(entry) {
+        let i = if sorted { order[n] } else { n }
+        n += 1
+        let cursor = if sorted { positions[i] } else { scan }
+        let e = if sorted { cursor.next(list) ?? entry } else { entry }
+        let id = if block { "" } else { dx_handle(cad_str(e,"handle")) }
+        let shapes = rp_entity(mut b,mut notes,e,id,pages)?
+        // Questions keep block handles, the frame's object, and each
+        // placed attribute's own handle when one was supplied.
+        let source = if block && !notes.questions && !notes.live { "" } else { "\"_index\":$i${rp_fields(e,["handle"])}," }
+        if notes.questions && cad_str(e,"kind") == "ole-frame" { source = "\"_index\":$i${rp_fields(e,["handle","object"])}," }
+        let attributes = if (notes.questions || notes.live) && shapes.len() > 1 && e.get("array").is_none() { cad_field(e,"attributes") } else { e }
+        let attrs = attributes.elems()
+        let first = true
+        for shape in shapes {
+            if (notes.questions || notes.live) && !first {
+                while attrs.next(attributes) is .Some(a) {
+                    if cad_bool(a,"invisible") { continue }
+                    let owner = if a.get("handle").is_some() { a } else { e }
+                    source = "\"_index\":$i${rp_fields(owner,["handle"])},"
+                    break
+                }
+            }
+            first = false
+            notes.work += shape.len()+source.len()+2
+            if notes.work > 134217728 { fail drawing_error("Read picture exceeds conversion limit") }
+            if !out.is_empty() { out.push(",") }
+            out.push("{")
+            out.push(source)
+            out.push(shape)
+            out.push("}")
+        }
+    }
+    if block {
+        let defs = cad_field(space,"attributeDefinitions")
+        let attrs = defs.elems()
+        while attrs.next(defs) is .Some(d) {
+            if !cad_bool(d,"constant") || cad_bool(d,"invisible") { continue }
+            let shape = rp_label(mut b,mut notes,d,cad_field(d,"paragraph"),cad_str(d,"default"),"",rp_pen(d,""),d.get("paragraph").is_some())?
+            if !out.is_empty() { out.push(",") }
+            out.push("{$shape}")
+        }
+    }
+    out
+}
+
+priv fn rp_valid(root: std.json.DocNode) -> bool {
+    if cad_num(root,"format") != 1.0 || cad_str(root,"sha256").len() != 64 || !cad_field(root,"model").is_object() { return false }
+    for key in ["blocks","textStyles","linetypes","layers","layouts","xrefs","images","dimensionStyles"] {
+        if !cad_field(root,key).is_array() { return false }
+    }
+    root.get("header").is_some() && root.get("model").is_some() && root.get("unread").is_some()
+}
+
+priv fn rp_build(root: std.json.DocNode, given: std.json.DocNode, pages: std.json.DocNode,
+    host: Map<str,std.json.DocElems>, parent: std.json.DocNode, prefix: str, depth: u64, mut notes: ReadNotes,
+    supplied: Option<std.json.DocNode> = .None, measured: Vec<ReadInk> = []) -> (str,str) fails { DrawingError } {
+    if depth > 16 { fail drawing_error("Read xrefs exceed nesting limit") }
+    let b = ReadBuild { host: depth == 0,live: notes.live }
+    let header = cad_field(root,"header")
+    let units = cad_num(header,"insunits",1.0)
+    if units == 2.0 || units == 4.0 || units == 5.0 || units == 6.0 { b.units = units.to_u8() }
+    let unit = match b.units { 2 => "ft", 4 => "mm", 5 => "cm", 6 => "m", _ => "in" }
+    rp_other(mut notes,cad_field(root,"unread"),"entities")
+    let layers = rp_layers(mut b,root,host,parent,prefix)?
+    if measured.len() > 0 && depth == 0 { rp_font_index(mut notes.index,measured) }
+    if measured.len() == 0 && b.live && supplied is .Some(list) { pic_faces(mut b,list)? }
+    rp_styles(mut b,mut notes,root,measured)?
+    let images = cad_field(root,"images")
+    let defs = images.elems()
+    while defs.next(images) is .Some(def) {
+        if !cad_bool(def,"loaded",true) {
+            let key = dx_key(dx_handle(cad_str(def,"handle")))
+            if !key.is_empty() { b.unloaded.insert(key) }
+        }
+    }
+    let list = cad_field(root,"blocks")
+    let it = list.elems()
+    while it.next(list) is .Some(block) {
+        let name = cad_str(block,"name")
+        let key = author_key(name)
+        let h = dx_handle(cad_str(block,"handle"))
+        if b.blocks.contains(key) { name.push("\x01"); name.push(if h.is_empty() { "${b.names.len()}" } else { h.clone() }) }
+        else { b.blocks.insert(key.clone(),name.clone()) }
+        if !h.is_empty() && !b.handles.contains(dx_key(h)) { b.handles.insert(dx_key(h),(key,name.clone())) }
+        b.names.push(move name)
+    }
+    let bodies: Vec<str> = []
+    let scan = list.elems()
+    while scan.next(list) is .Some(block) {
+        let items = rp_space(mut b,mut notes,block,pages,true)?
+        bodies.push(",\"entities\":[$items]${rp_fields(block,["base"])}")
+    }
+    let entities = rp_space(mut b,mut notes,cad_field(root,"model"),pages,false)?
+    let layouts: Vec<str> = []
+    let sheets = cad_field(root,"layouts")
+    let reader = sheets.elems()
+    while reader.next(sheets) is .Some(sheet) {
+        if sheet.get("entities").is_none() { rp_count(mut notes.omitted,"a layout the read did not read") }
+        let items = rp_space(mut b,mut notes,sheet,pages,false)?
+        layouts.push(rp_layout(sheet,b.units,items,mut notes)?)
+    }
+    // Reuse the converted geometry for a leader's symbol. Only that
+    // placement keeps the attribute definitions for filling in its tags.
+    let blocks: Vec<str> = []
+    for i in 0..bodies.len() {
+        let name = std.json.encode(b.names[i])
+        let table = if b.tables.contains(b.names[i]) { ",\"_cells\":true" } else { "" }
+        blocks.push("{\"name\":$name$table${bodies[i]}}")
+    }
+    if !b.content.is_empty() {
+        let cursor = list.elems()
+        let i: u64 = 0
+        while cursor.next(list) is .Some(block) {
+            let name = b.names[i]
+            i += 1
+            if !b.content.contains(author_key(name)) { continue }
+            let attributes: Vec<str> = []
+            let defs = cad_field(block,"attributeDefinitions")
+            let attrs = defs.elems()
+            while attrs.next(defs) is .Some(d) {
+                if cad_bool(d,"constant") || cad_bool(d,"invisible") { continue }
+                let pen = if notes.live && d.get("paragraph").is_some() { "${rp_pen(d,"")}${rp_fields(d,["tag"])}" } else { rp_fields(d,["layer","tag"]) }
+                let label = rp_label(mut b,mut notes,d,cad_field(d,"paragraph"),cad_str(d,"default"),"",pen,d.get("paragraph").is_some())?
+                attributes.push("{$label}")
+            }
+            let alias = std.json.encode("$name\x01content")
+            let copy = "{\"name\":$alias,\"attributes\":${rp_array(attributes)}${bodies[i-1]}}"
+            blocks.push(move copy)
+        }
+    }
+    for extra in b.extras { blocks.push(extra.clone()) }
+    let (refs,library) = rp_refs(root,given,depth,mut notes,measured)?
+    let out = "{\"format\":0,\"units\":\"$unit\",\"layers\":[$layers],\"entities\":[$entities],\"xrefs\":[$refs]"
+    let lines = if notes.live { pic_linetypes(cad_field(root,"linetypes")) } else { rp_raw(root,"linetypes") }
+    out.push(",\"blocks\":${rp_array(blocks)},\"textStyles\":${rp_array(b.text)},\"linetypes\":$lines")
+    out.push(",\"leaderStyles\":${rp_array(b.leaders)},\"patterns\":${rp_array(b.patterns)},\"layouts\":${rp_array(layouts)}")
+    out.push(rp_header(header,notes.live))
+    out.push(rp_fields(root,["underlayFrame"]))
+    out.push("}")
+    (out,library)
+}
+
+priv fn rp_array(items: Vec<str>) -> str { "[${std.text.join(items,",")}]" }
+
+priv fn read_scene(doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc> = .None) -> (str,str,str) fails { DrawingError } {
+    rp_scene(doc,refs,assets,.None,"")?
+}
+
+priv fn rp_scene(doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>,layout: Option<str>,file: str,
+    measured: Vec<ReadInk> = [], sources: Option<std.json.DocNode> = .None) -> (str,str,str) fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 67108864 || !rp_valid(doc.root()) { fail drawing_error("The read is not a DrawingRead") }
+    if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected read xrefs up to 64 MiB") }
+    let empty = std.json.Doc.parse("{}") ?? fail drawing_error("Invalid empty page sizes")
+    let notes = ReadNotes { file: rp_field_file(file) }
+    if sources is .Some(ids) {
+        if !ids.is_object() || ids.len() > 256 { fail drawing_error("Invalid field sources") }
+        let it = ids.fields()
+        while it.next(ids) is .Some(f) {
+            let id = f.value.as_u64() ?? 0
+            if id == 0 || id > 256 { fail drawing_error("Invalid field source") }
+            notes.field_sources.insert(f.key_str(),id)
+        }
+    }
+    for c in file.chars() { if c > 127 { notes.ascii = false; break } }
+    if layout is .Some(asked) {
+        let list = cad_field(doc.root(),"layouts")
+        let it = list.elems()
+        let key = author_record_key("layouts",asked)
+        while it.next(list) is .Some(sheet) {
+            let name = cad_str(sheet,"name")
+            if author_record_key("layouts",name) == key { notes.layout = move name; break }
+        }
+    }
+    let host: Map<str,std.json.DocElems> = Map.new()
+    let pages = if assets is .Some(files) { files.root().get("pageSizes") ?? empty.root() } else { empty.root() }
+    let (model,library) = rp_build(doc.root(),refs.root(),pages,host,empty.root(),"",0,mut notes,.None,measured)?
+    let report = "{\"fonts\":${rp_array(notes.fonts)},\"notDrawn\":${rp_counts(notes.omitted)},\"approximate\":${rp_counts(notes.near)}}"
+    (model,library,report)
+}
+
+priv fn read_picture(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc,
+    assets: Option<std.json.Doc> = .None, options: SceneOptions = SceneOptions {}, pieces: bool = false,
+    sources: Option<std.json.DocNode> = .None) -> str fails { DrawingError } {
+    let (model,library,report) = rp_scene(doc,refs,assets,layout,options.file,options.measured,sources)?
+    let drawing = std.json.Doc.parse(model) ?? fail drawing_error("Could not convert read drawing")
+    let drawings = std.json.Doc.parse(library) ?? fail drawing_error("Could not convert read references")
+    let config = options.clone()
+    config.reading = true
+    config.by_name = true
+    if pieces { config.notes = report }
+    model_svg_with_refs(drawing,layout,drawings,assets,config)?
+}

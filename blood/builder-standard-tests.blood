@@ -1,0 +1,189 @@
+namespace tsdraft
+
+priv fn author_site() -> DrawingBuilder fails { DrawingError } {
+    let input = read_json("""
+        {"id":"site","version":"1","extends":"tsdraft/standard.json",
+        "layers":{"C-TOPO-BANK":{"color":30,"linetype":"HIDDEN","pen":"fine","discipline":"C"}}}
+        """)?
+    let files = read_json("{}")?
+    let resolved = read_json(define_standard(input,files)?)?
+    DrawingBuilder.from_standard(resolved,DrawingOptions { units:"ft" })?
+}
+
+test "site plan uses named layers, scaled text and unit-specific dimension writing" {
+    let d = author_site()?
+    assert (try d.view("plan","missing")).is_err()
+    let v = d.view("plan","1IN-10FT")?
+    assert v.scale == "1in-10ft" && v.paper(1.0)? == 10.0
+    assert (try v.paper(-1.0)).is_err()
+    assert (try d.view("PLAN","1in-10ft")).is_err()
+    assert (try d.standard_layer("unknown")).is_err()
+    assert (try d.standard_pen("missing")).is_err()
+    d.standard_layer("c-topo-bank")?
+    assert d.standard_linetype("hidden")? == "HIDDEN"
+    let at = xy(5.0,2.0)
+    assert (try d.role_text(at,"Grading","note")).is_err()
+    d.role_text(at,"Grading","NOTE",TextOptions { view:.Some("Plan") })?
+    let note = d.text_role("note")?
+    let (first,last) = note.baselines("A\nB",2.0)?
+    let (control,below) = note.baselines("A\\PB",2.0)?
+    assert first == control && last == below && last < first
+    d.role_paragraph("note",Paragraph { at,value:"Slope",view:.Some(v.id.clone()) })?
+    let style = d.standard_dimension_style(v.id)?
+    assert style == "DIMS-1in-10ft"
+    assert d.standard_dimension_style("plan","dims")? == style
+    assert d.standard_dimension_style("plan","feet-inches")? == "FEET-INCHES-1in-10ft"
+    assert d.standard_leader_style(v.id)? == "NOTES-1in-10ft"
+    d.linear_dimension(LinearDimension { style,view:.Some(v.id.clone()),from:at,to:xy(35.0,2.0),line:xy(5.0,8.0) })?
+    let doc = read_json(d.build()?)?
+    let root = doc.root()
+    assert validate_model(doc).is_empty()
+    assert cad_num(root,"linetypeScale") == 0.5 && cad_count(root,"linetypes") == 1
+    let layer = cad_field(root,"layers").at(1) ?? root
+    assert cad_str(layer,"name") == "C-TOPO-BANK" && cad_num(layer,"lineweight") == 0.18
+    assert cad_str(layer,"linetype") == "HIDDEN" && cad_num(layer,"color") == 30.0
+    let label = cad_field(root,"entities").at(0) ?? root
+    assert cad_str(label,"style") == "NOTE" && cad_num(label,"height") == 0.9375
+    assert cad_str(label,"view") == "plan"
+    let dims = cad_field(root,"dimensionStyles")
+    assert dims.len() == 2 && cad_num(dims.at(0) ?? root,"scale") == 10.0
+    assert cad_str(dims.at(0) ?? root,"suffix") == "'"
+    assert cad_num(dims.at(1) ?? root,"measurementScale") == 12.0
+    assert cad_num(cad_field(root,"leaderStyles").at(0) ?? root,"scale") == 10.0
+}
+
+test "discarded layouts release viewport use without releasing the model view id" {
+    let d = author_site()?
+    let _ = d.view("plan","1in-10ft")?
+    let p = xy(1.0,1.0)
+    d.begin_standard_layout("C-101","arch-d")?
+    let z = d.zone("VIEWTITLES")?
+    assert z.left == 0.5 && z.bottom == 0.5 && z.width == 27.0 && z.height == 1.5
+    assert (try d.standard_viewport("plan",p,20.0,15.0,p,ViewportOptions { twist:.Some(360.0) })).is_err()
+    assert (try d.standard_viewport("plan",p,20.0,15.0,p,ViewportOptions { frozen_layers:.Some(["MISSING"]) })).is_err()
+    assert d.ids.contains("plan")
+    d.standard_viewport("plan",p,20.0,15.0,p)?
+    assert (try d.standard_viewport("plan",p,20.0,15.0,p)).is_err()
+    author_discard_space(mut d)
+    assert (try d.line(p,xy(1.0,2.0),LineOptions { id:.Some("plan") })).is_err()
+    d.begin_standard_layout("C-101","arch-d")?
+    d.standard_viewport("plan",p,20.0,15.0,p)?
+    d.standard_viewport("plan",p,2.0,2.0,p,ViewportOptions { id:.Some("inset") })?
+    d.role_text(p,"Notes","note")?
+    d.end_layout()?
+    let doc = read_json(d.build()?)?
+    let sheet = cad_field(doc.root(),"layouts").at(0) ?? doc.root()
+    assert cad_num(cad_field(sheet,"entities").at(0) ?? sheet,"height") == 0.09375
+    assert cad_count(sheet,"viewports") == 2 && cad_str(sheet,"paper") == "ARCH D"
+    assert sheet.get("plotStyle").is_none()
+}
+
+test "sheet title block imports definitions once and fills the scale after viewport placement" {
+    let d = author_site()?
+    let v = d.view("plan","1in-10ft")?
+    let small = d.view("key-plan","1in-40ft")?
+    let fields = Map.new<str,str>()
+    fields.insert("title","SITE PLAN")
+    fields.insert("project","Lot 12")
+    d.line(xy(0.0,0.0),xy(1.0,1.0),LineOptions { id:.Some("C-100.title-block") })?
+    d.begin_standard_layout("C-100","arch-d")?
+    assert (try d.title_block(fields)).is_err()
+    assert d.space.entities.is_empty() && !d.names.contains("blocks/title block")
+    author_discard_space(mut d)
+    d.begin_standard_layout("C-101","arch-d")?
+    let bad = Map.new<str,str>()
+    bad.insert("number","C-102")
+    assert (try d.title_block(bad)).is_err()
+    assert d.space.entities.is_empty() && !d.names.contains("blocks/title block")
+    d.title_block(fields)?
+    assert (try d.title_block(fields)).is_err()
+    d.standard_layer("G-ANNO-NPLT")?
+    d.standard_viewport(v.id,xy(0.5,2.0),20.0,21.5,xy(50.0,45.0))?
+    d.standard_viewport(small.id,xy(21.0,2.0),6.5,6.5,xy(50.0,70.0),ViewportOptions { twist:.Some(30.0) })?
+    d.end_layout()?
+    d.begin_standard_layout("C-102","arch-d")?
+    d.title_block(fields)?
+    d.standard_viewport("plan",xy(1.0,1.0),5.0,6.0,xy(0.0,0.0),ViewportOptions { id:.Some("other") })?
+    d.end_layout()?
+    let doc = read_json(d.build()?)?
+    let root = doc.root()
+    assert validate_model(doc).is_empty()
+    assert cad_count(root,"blocks") == 1 && cad_count(root,"textStyles") == 1
+    let sheets = cad_field(root,"layouts")
+    let a = cad_field(sheets.at(0) ?? root,"entities").at(0) ?? root
+    let b = cad_field(sheets.at(1) ?? root,"entities").at(0) ?? root
+    assert cad_str(a,"id") == "C-101.title-block" && cad_str(a,"layer") == "G-ANNO-TTLB"
+    assert cad_str(cad_field(a,"attributes"),"TITLE") == "SITE PLAN"
+    assert cad_str(cad_field(a,"attributes"),"PROJECT") == "Lot 12"
+    assert cad_str(cad_field(a,"attributes"),"SHEET") == "C-101"
+    assert cad_str(cad_field(a,"attributes"),"SCALE") == "AS NOTED"
+    assert cad_str(cad_field(b,"attributes"),"SCALE") == v.label
+}
+
+test "a view insert scales the block once and leaves role attributes at paper height" {
+    assert from_paper(0.125,"in",48.0,"in")? == 6.0
+    assert (try from_paper(1.0,"mm",0.0,"m")).is_err()
+    let d = author_site()?
+    let _ = d.view("plan","1in-10ft")?
+    let p = xy(0.0,0.0)
+    d.begin_block("FLAG")?
+    d.role_attribute("note",Attribute { tag:"NAME",at:p })?
+    d.role_paragraph_attribute("note",ParagraphAttribute { tag:"DETAIL",at:xy(0.0,1.0) })?
+    d.end_block()?
+    assert (try d.view_insert("FLAG",p,"plan",InsertOptions { scale:.Some(xy(2.0,2.0)) })).is_err()
+    d.on_standard_layer("C-TOPO-BANK",|mut layer: DrawingBuilder| {
+        layer.view_insert("FLAG",xy(1.0,2.0),"PLAN")?
+    })?
+    assert d.current == "0"
+    let doc = read_json(d.build()?)?
+    let root = doc.root()
+    let block = cad_field(root,"blocks").at(0) ?? root
+    let attrs = cad_field(block,"attributes")
+    assert attrs.len() == 2 && cad_num(attrs.at(0) ?? root,"height") == 0.09375
+    assert cad_str(attrs.at(1) ?? root,"style") == "NOTE"
+    let item = cad_field(root,"entities").at(0) ?? root
+    assert cad_str(item,"view") == "plan" && cad_str(item,"layer") == "C-TOPO-BANK"
+    assert cad_at(cad_field(item,"scale"),0) == 10.0 && cad_at(cad_field(item,"scale"),1) == 10.0
+}
+
+test "sheet-per-file standards select discipline overrides and inherit drawing fields" {
+    let input = read_json("""
+        {"id":"shared","version":"1","extends":"tsdraft/standard.json","sheetFiles":"sheet-per-file",
+        "layers":{"TEXT":{"color":7,"pen":"light","byDiscipline":{"C":{"color":3,"pen":"fine"}}}}}
+        """)?
+    let resolved = read_json(define_standard(input,read_json("{}")?)?)?
+    let plain = DrawingBuilder.from_standard(resolved)?
+    assert (try plain.standard_layer("TEXT")).is_err()
+    let fields = Map.new<str,str>()
+    fields.insert("number","C-101")
+    fields.insert("project","Lot 12")
+    let d = DrawingBuilder.from_standard(resolved,DrawingOptions {},"c",fields)?
+    d.standard_layer("text")?
+    d.standard_layout("Paper","arch-d",|mut sheet: DrawingBuilder| {
+        sheet.title_block()?
+    })?
+    assert (try d.begin_standard_layout("Second","arch-d")).is_err()
+    let doc = read_json(d.build()?)?
+    let root = doc.root()
+    let layer = cad_field(root,"layers").at(1) ?? root
+    assert cad_num(layer,"color") == 3.0 && cad_num(layer,"lineweight") == 0.18
+    let sheet = cad_field(root,"layouts").at(0) ?? root
+    let item = cad_field(sheet,"entities").at(0) ?? root
+    assert cad_str(cad_field(item,"attributes"),"PROJECT") == "Lot 12"
+    assert cad_str(cad_field(item,"attributes"),"SHEET") == "C-101"
+}
+
+test "text role keeps existing spelling and rejects a conflicting style" {
+    let d = author_site()?
+    let _ = d.view("plan","1in-10ft")?
+    d.text_style(TextStyle { name:"Note",font:"Arial" })?
+    d.role_text(xy(0.0,0.0),"A","NOTE",TextOptions { view:.Some("plan") })?
+    let json = read_json(d.build()?)?
+    assert cad_count(json.root(),"textStyles")==1
+    let label = cad_field(json.root(),"entities").at(0) ?? json.root()
+    assert cad_str(label,"style")=="Note"
+    d.text_style(TextStyle { name:"NOTE",font:"Arial",width_factor:.Some(0.9) })?
+    let before = d.build()?
+    assert (try d.role_text(xy(0.0,1.0),"B","note",TextOptions { view:.Some("plan") })).is_err()
+    assert before == d.build()?
+}

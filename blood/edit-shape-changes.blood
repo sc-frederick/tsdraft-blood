@@ -1,0 +1,172 @@
+// The change may target an entity, a layer, a viewport or an xref. Reject
+// unknown keys first, then report only the first bad field in reference order.
+namespace tsdraft
+
+priv fn edit_text_problem(n: std.json.DocNode) -> str {
+    if n.is_str() {
+        return if edit_string(n, EDIT_TEXT, true) { "" } else { "the value is too long" }
+    }
+    if !n.is_object() { return "a text change is a value or { replace: [from, to] }" }
+    let unknown = edit_unknown(n, ["replace"])
+    if !unknown.is_empty() { return "it holds $unknown" }
+    let pair = cad_field(n, "replace")
+    if !pair.is_array() || pair.len() != 2 { return "replace is not [from, to]" }
+    if !edit_string(pair.at(0) ?? pair, EDIT_TEXT) {
+        return "replace's from is not a string of 1 or more characters"
+    }
+    if !edit_string(pair.at(1) ?? pair, EDIT_TEXT, true) { return "replace's to is not a string" }
+    ""
+}
+
+priv fn edit_attributes_problem(n: std.json.DocNode) -> str {
+    if !n.is_object() { return "attributes is not a record of tags" }
+    if n.len() == 0 { return "attributes names no tag" }
+    let count: u64 = 0
+    for member in edit_members(n) {
+        count += 1
+        if count > EDIT_KEYS { return "attributes names more than $EDIT_KEYS tags" }
+        let tag = member.key
+        if tag.is_empty() || lint_units16(tag) > 255 { return "an attribute's tag is empty or too long" }
+        let cursor = member.cursor
+        if cursor.next(n) is .Some(f) {
+            let problem = edit_text_problem(f.value)
+            if !problem.is_empty() { return "the attribute ${edit_quoted(tag)}: $problem" }
+        }
+    }
+    ""
+}
+
+priv fn edit_weight_allowed(w: std.json.DocNode, layer: bool) -> bool {
+    if w.as_f64() is .Some(number) {
+        for mm in RULE_WEIGHTS { if (mm * 100.0).round() == number { return true } }
+        return false
+    }
+    let name = w.as_str() ?? ""
+    name == "Default" || (!layer && (name == "ByLayer" || name == "ByBlock"))
+}
+
+priv fn edit_style_problem(n: std.json.DocNode, layer: bool) -> str {
+    if n.get("color") is .Some(value) {
+        let color = value.as_f64() ?? -1.0
+        if layer {
+            if !lint_int(color, 1.0, 255.0) { return "a layer's color is an index from 1 to 255" }
+        } else if !lint_int(color, 0.0, 256.0) {
+            return "color is not an index from 0, ByBlock, to 256, ByLayer"
+        }
+    }
+    if n.get("trueColor") is .Some(value) {
+        if !lint_int(value.as_f64() ?? -1.0, 0.0, 16777215.0) { return "trueColor is not a color 0xRRGGBB" }
+        if n.get("color").is_some() { return "color and trueColor both given: give one" }
+    }
+    if n.get("linetype") is .Some(v) {
+        if !edit_string(v, 255) { return "linetype is not a name" }
+    }
+    if n.get("lineweight") is .Some(w) {
+        if !edit_weight_allowed(w, layer) {
+            if layer { return "a layer's lineweight is one of a file's, in hundredths of a millimetre, or Default" }
+            return "lineweight is not one of a file's, in hundredths of a millimetre, nor ByLayer, ByBlock or Default"
+        }
+    }
+    if !layer && n.get("linetypeScale").is_some() {
+        let scale = cad_num(n, "linetypeScale")
+        if scale <= 0.0 || scale >= EDIT_LIMIT { return "linetypeScale is not a size above 0" }
+    }
+    ""
+}
+
+priv fn edit_entity_problem(n: std.json.DocNode) -> str {
+    let unknown = edit_unknown(n, ["move", "text", "height", "width", "boxHeight", "attributes",
+        "layer", "color", "trueColor", "linetype", "lineweight", "linetypeScale"])
+    if !unknown.is_empty() { return "the changes hold $unknown, which is not a change of an entity" }
+    if n.get("move").is_some() {
+        return "a change's move is not made by this version of tsdraft: move the entity in a statement of its own"
+    }
+    if n.get("text") is .Some(t) {
+        let problem = edit_text_problem(t)
+        if !problem.is_empty() { return "text: $problem" }
+    }
+    if n.get("height") is .Some(h) {
+        let height = h.as_f64() ?? 0.0
+        if height <= 0.0 || height >= EDIT_LIMIT { return "height is not a size above 0" }
+    }
+    if n.get("width") is .Some(w) {
+        let width = w.as_f64() ?? -1.0
+        if width < 0.0 || width >= EDIT_LIMIT { return "width is not 0 or more" }
+    }
+    if n.get("boxHeight") is .Some(box_height) {
+        if (box_height.as_f64() ?? -1.0) != 0.0 {
+            return "boxHeight is not 0, the one height set: 0 fits a multileader's note box to its text"
+        }
+    }
+    if n.get("attributes") is .Some(attrs) {
+        let problem = edit_attributes_problem(attrs)
+        if !problem.is_empty() { return problem }
+    }
+    if n.get("layer") is .Some(layer) {
+        if !edit_string(layer, 255) { return "layer is not a name" }
+    }
+    edit_style_problem(n, false)
+}
+
+priv fn edit_layer_problem(n: std.json.DocNode) -> str {
+    let unknown = edit_unknown(n, ["on", "frozen", "locked", "plot", "color", "trueColor", "linetype", "lineweight"])
+    if !unknown.is_empty() { return "the changes hold $unknown, which is not a change of a layer" }
+    for key in ["on", "frozen", "locked", "plot"] {
+        if n.get(key) is .Some(v) {
+            if !v.is_bool() { return "$key is not true or false" }
+        }
+    }
+    edit_style_problem(n, true)
+}
+
+priv fn edit_viewport_problem(n: std.json.DocNode) -> str {
+    let unknown = edit_unknown(n, ["center", "ratio", "twist", "on", "freeze", "thaw", "corner", "width", "height"])
+    if !unknown.is_empty() { return "the changes hold $unknown, which is not a change of a viewport" }
+    for key in ["center", "corner"] {
+        if n.get(key) is .Some(p) {
+            if !edit_point(p, true) { return "$key is not a point of two finite numbers" }
+        }
+    }
+    for key in ["width", "height", "ratio"] {
+        if n.get(key) is .Some(value) {
+            let size = value.as_f64() ?? 0.0
+            if size <= 1e-12 || size >= EDIT_LIMIT {
+                if key == "ratio" { return "ratio is not a scale above 0" }
+                return "$key is not a size above 0"
+            }
+        }
+    }
+    if n.get("twist") is .Some(v) {
+        if (v.as_f64() ?? EDIT_LIMIT).abs() >= EDIT_LIMIT { return "twist is not a finite number of degrees" }
+    }
+    if n.get("on") is .Some(v) {
+        if !v.is_bool() { return "on is not true or false" }
+    }
+    for key in ["freeze", "thaw"] {
+        if n.get(key) is .Some(list) {
+            if !list.is_array() || list.len() > EDIT_KEYS { return "$key is not a list of at most $EDIT_KEYS layers" }
+            let it = list.elems()
+            while it.next(list) is .Some(layer) {
+                if !edit_string(layer, 255) { return "$key holds a layer that is not a name" }
+            }
+        }
+    }
+    ""
+}
+
+priv fn edit_changes_problem(s: std.json.DocNode, kind: str) -> str {
+    if kind == "xref" {
+        let n = s.get("changes") ?? return "the changes are not { path }"
+        if !n.is_object() { return "the changes are not { path }" }
+        let unknown = edit_unknown(n, ["path"])
+        if !unknown.is_empty() { return "the changes hold $unknown, which is not path" }
+        if !edit_string(cad_field(n, "path"), 32000, true) { return "path is not a string of at most 32000 characters" }
+        return ""
+    }
+    let n = s.get("changes") ?? return "the changes are not an object"
+    if !n.is_object() { return "the changes are not an object" }
+    if n.len() == 0 { return "the changes change nothing" }
+    if kind == "change" { edit_entity_problem(n) }
+    else if kind == "layer" { edit_layer_problem(n) }
+    else { edit_viewport_problem(n) }
+}

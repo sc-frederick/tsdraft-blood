@@ -1,0 +1,119 @@
+namespace tsdraft
+
+priv fn inspect_ink_arc(box: [GeoPoint],arc: SceneArc) -> f64 {
+    if inspect_arc_into(box,arc) { return 0.0 }
+    let gap = std.f64.INFINITY
+    for i in 0..box.len() {
+        let a = box[i]
+        let b = box[(i+1)%box.len()]
+        let foot = intent_on(arc.center,a,b)
+        for p in [a,foot] { gap = gap.min(inspect_to_arc(p,arc,arc.sweep.abs() >= 2.0*std.f64.PI)) }
+        for p in [scene_arc_at(arc,0.0),scene_arc_at(arc,1.0)] { gap = gap.min(inspect_to_side(p,a,b)) }
+    }
+    gap
+}
+
+priv fn inspect_ink_symbol(items: [InspectTarget],first: u64,last: u64,gap: f64,mut log: Inspection) -> Vec<GeoPoint> {
+    let place = items[first].place
+    if !place.insert || place.dimension || gap == 0.0 { return [] }
+    let angle = place.angle*std.f64.PI/180.0
+    let u = cad_vector(angle)
+    let box = cad_empty()
+    for i in first..last {
+        if !inspect_spend(mut log,items[i].strokes.len()) { return [] }
+        for part in items[i].strokes {
+            let points: Vec<GeoPoint> = []
+            match part {
+                .Point(p) => points.push(p),
+                .Line(a,b,_) => { points.push(a); points.push(b) },
+                .Arc(r) => {
+                    points.push(scene_arc_at(r,0.0))
+                    points.push(scene_arc_at(r,1.0))
+                    for k in 0..4 {
+                        let a = angle+k.to_f64()*std.f64.PI/2.0
+                        if scene_sweep(r,a) <= r.sweep.abs() { points.push(cad_shift(r.center,cad_vector(a),r.radius)) }
+                    }
+                }
+            }
+            for p in points {
+                cad_include(mut box,GeoPoint { x: p.x*u.x+p.y*u.y,y: -p.x*u.y+p.y*u.x })
+            }
+        }
+    }
+    let size = scene_minus(box.high,box.low)
+    if size.x > gap*16.0 || size.y > gap*16.0 || size.x < 0.0 || size.y < 0.0 { return [] }
+    let corners = scene_rectangle(box.low.x,box.low.y,box.high.x,box.high.y,0.0)
+    for p in mut corners { p = GeoPoint { x: p.x*u.x-p.y*u.y,y: p.x*u.y+p.y*u.x } }
+    corners
+}
+
+// A scale measures a symbol by the box aligned to its insertion angle.
+// Large symbols and dimension pictures expose their strokes instead.
+priv fn inspect_ink(space: InspectSpace,mut log: Inspection) {
+    if space.ink.items.is_empty() || log.capped { return }
+    let boxes: Vec<GeoBox> = []
+    let ids: Vec<u64> = []
+    let found: Vec<u64> = []
+    let gaps: Vec<f64> = []
+    let symbols: Vec<bool> = []
+    let gap = space.ink_gap
+    for i in 0..space.texts.len() {
+        let text = space.texts[i]
+        if !text.place.selected || (text.masked && space.gap == 0.0) { continue }
+        boxes.push(inspect_grow(text.box,gap))
+        ids.push(i)
+        found.push(std.u64.MAX)
+        gaps.push(std.f64.INFINITY)
+        symbols.push(false)
+    }
+    if ids.is_empty() { return }
+    let grid = inspect_grid(move boxes)
+    let items = space.ink.items
+    let first: u64 = 0
+    while first < items.len() && !log.capped {
+        let place = items[first].place
+        let last = first+1
+        while last < items.len() && items[last].place.entity == place.entity { last += 1 }
+        let symbol = inspect_ink_symbol(items,first,last,gap,mut log)
+        for i in first..last {
+            if !symbol.is_empty() && i != first { break }
+            for stroke in items[i].strokes {
+                if log.capped { return }
+                let b = if !symbol.is_empty() { inspect_box(symbol) } else { match stroke {
+                    .Point(p) => GeoBox { low: p,high: p },
+                    .Line(a,b,_) => inspect_box([a,b]),
+                    .Arc(r) => inspect_grow(GeoBox { low: r.center,high: r.center },r.radius)
+                } }
+                let near = inspect_near(mut grid,b,mut log)
+                for k in near {
+                    if found[k] < first || gaps[k] == 0.0 { continue }
+                    let t = space.texts[ids[k]]
+                    if t.place.entity == place.entity || (!place.root.is_empty() && t.place.root == place.root) { continue }
+                    if !inspect_spend(mut log,16) { return }
+                    let distance = if !symbol.is_empty() { inspect_text_gap(t.corners,symbol) } else { match stroke {
+                        .Point(_) => std.f64.INFINITY,
+                        .Line(a,b,_) => inspect_segment_gap(t.corners,a,b),
+                        .Arc(r) => inspect_ink_arc(t.corners,r)
+                    } }
+                    if distance < gap && distance < gaps[k] {
+                        found[k] = first
+                        gaps[k] = distance
+                        symbols[k] = !symbol.is_empty()
+                    }
+                }
+                if !symbol.is_empty() { break }
+            }
+        }
+        first = last
+    }
+    for k in 0..ids.len() {
+        if found[k] == std.u64.MAX { continue }
+        let t = space.texts[ids[k]]
+        if !inspect_spend(mut log,inspect_quotes(t)) { return }
+        let what = if symbols[k] { "a symbol" } else { "linework" }
+        let message = if gaps[k] > 0.0 {
+            "${inspect_named(t)} comes within ${inspect_on_paper(gaps[k],gap)} on paper of $what, closer than 1/32 in. Move it clear, or move what it is near"
+        } else { "${inspect_named(t)} plots over $what. Move it clear of the lines, or move what it covers" }
+        inspect_warn(mut log,space.name,"text-over-linework",t.place,message,t.box,.Some(items[found[k]].place.clone()))
+    }
+}

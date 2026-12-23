@@ -1,0 +1,158 @@
+namespace tsdraft
+
+priv struct InspectRun {
+    priv place: InspectPlace
+    priv points: Vec<GeoPoint>
+    priv taken: bool = false
+}
+
+priv const INSPECT_OPEN: u64 = std.u64.MAX
+
+// A pair of coincident ends makes a joint. A third one makes a branch
+// and releases both earlier ends, so a chain stops at that vertex.
+priv fn inspect_link(key: str,mut first: Map<str,u64>,mut links: Vec<u64>) {
+    let slot = links.len()
+    links.push(INSPECT_OPEN)
+    if first.get_cloned(key) is .Some(i) {
+        if i == INSPECT_OPEN { return }
+        if links[i] == INSPECT_OPEN { links[i] = slot; links[slot] = i }
+        else {
+            let old = links[i]
+            links[old] = INSPECT_OPEN
+            links[i] = INSPECT_OPEN
+            first.insert(key.clone(),INSPECT_OPEN)
+        }
+    } else { first.insert(key.clone(),slot) }
+}
+
+priv fn inspect_chains(mut space: InspectSpace,record: std.json.DocNode,s: Scene,opt: InspectOptions,mut log: Inspection) fails { DrawingError } {
+    if opt.layers.is_empty() || log.capped { return }
+    let runs: Vec<InspectRun> = []
+    let links: Vec<u64> = []
+    let first: Map<str,u64> = Map.new()
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    for i in 0..list.len() {
+        let .Some(e) = it.next(list) else { break }
+        let kind = cad_str(e,"kind")
+        if kind != "line" && (kind != "polyline" || cad_bool(e,"closed") || cad_count(e,"points") > 64) { continue }
+        let place = inspect_source(e,i)
+        if !opt.layers.contains(author_key(place.layer)) { continue }
+        let layer = scene_layer(s,place.layer,ScenePlace {})?
+        if layer.off || layer.frozen { continue }
+        let points: Vec<GeoPoint> = []
+        if kind == "line" { points.push(cad_point(e,"from")); points.push(cad_point(e,"to")) }
+        else {
+            let pts = cad_field(e,"points")
+            let bulges = cad_field(e,"bulges")
+            let p = pts.elems()
+            let b = bulges.elems()
+            while p.next(pts) is .Some(v) {
+                if b.next(bulges) is .Some(turn) {
+                    if points.len()+1 < pts.len() && (turn.as_f64() ?? 0.0) != 0.0 { points.clear(); break }
+                }
+                points.push(cad_pair(v))
+            }
+        }
+        if points.len() < 2 || !inspect_spend(mut log,points.len()) { continue }
+        let a = inspect_xy(points[0])
+        let b = inspect_xy(points[points.len()-1])
+        if a == b { continue }
+        inspect_link(a,mut first,mut links)
+        inspect_link(b,mut first,mut links)
+        runs.push(InspectRun { place,points })
+    }
+    for i in 0..runs.len() {
+        if runs[i].taken { continue }
+        let slot = if links[i*2] == INSPECT_OPEN { i*2 } else { i*2+1 }
+        if links[slot] != INSPECT_OPEN { continue }
+        let points: Vec<GeoPoint> = []
+        let length: f64 = 0.0
+        while slot != INSPECT_OPEN && !runs[slot/2].taken {
+            runs[slot/2].taken = true
+            let vertices = runs[slot/2].points
+            let start: u64 = if points.is_empty() { 0 } else { 1 }
+            for j in start..vertices.len() {
+                let p = vertices[if slot%2 == 0 { j } else { vertices.len()-j-1 }]
+                if !points.is_empty() { length += inspect_distance(points[points.len()-1],p) }
+                points.push(p)
+            }
+            slot = links[slot ^ 1]
+        }
+        if !inspect_spend(mut log,(runs[i].place.id.len()+runs[i].place.layer.len())*points.len()) { return }
+        space.leaders += 1
+        let shaft = space.pieces.len()
+        for j in 1..points.len() {
+            space.pieces.push(InspectPiece { place: runs[i].place.clone(),owner: space.leaders,shaft,reach: length/1000.0,
+                tip: points[0],end: points[points.len()-1],bare: true,a: points[j-1],b: points[j] })
+        }
+    }
+}
+
+// A bare shaft claims the nearest untaken note at its loose end. A
+// chain has no arrowhead and can have its note at either end.
+priv fn inspect_assign(mut space: InspectSpace,mut log: Inspection) {
+    if space.gap == 0.0 || space.pieces.is_empty() { return }
+    let boxes: Vec<GeoBox> = []
+    let tallest: f64 = 0.0
+    for t in space.texts { boxes.push(t.box); tallest = tallest.max(t.height) }
+    let grid = inspect_grid(move boxes)
+    let named: Map<str,u64> = Map.new()
+    for i in 0..space.texts.len() {
+        let by = space.texts[i].place
+        if (by.kind == "text" || by.kind == "paragraph") && !by.handle.is_empty() && !named.contains(by.handle) {
+            named.insert(by.handle.clone(),i)
+        }
+    }
+    let taken: std.Set<u64> = std.Set.new()
+    let index: u64 = 0
+    while index < space.pieces.len() && !log.capped {
+        let first = index
+        let p = space.pieces[first]
+        while index < space.pieces.len() && space.pieces[index].shaft == first { index += 1 }
+        if !p.bare { continue }
+        let chain = p.place.kind == "line" || p.place.kind == "polyline"
+        let best = std.f64.INFINITY
+        let note = named.get_cloned(p.place.link) ?? INSPECT_OPEN
+        if note != INSPECT_OPEN {
+            let _ = taken.insert(note)
+            for j in first..index { space.pieces[j].note = note }
+            continue
+        }
+        for end in [p.end,p.tip] {
+            let near = inspect_near(mut grid,inspect_grow(GeoBox { low: end,high: end },tallest),mut log)
+            for j in near {
+                let t = space.texts[j]
+                if !t.place.selected || taken.contains(j) || t.owner > 0 || !inspect_spend(mut log,8) { continue }
+                if chain && t.place.kind != "text" && t.place.kind != "paragraph" { continue }
+                let apart = inspect_segment_gap(t.corners,end,end)
+                if apart <= t.height && (apart < best || (apart == best && j < note)) { note = j; best = apart }
+            }
+            if !chain { break }
+        }
+        if note == INSPECT_OPEN { continue }
+        let _ = taken.insert(note)
+        for j in first..index { space.pieces[j].note = note }
+    }
+}
+
+priv fn inspect_along(p: InspectPiece,q: InspectPiece) -> Option<(GeoPoint,f64)> {
+    let r = scene_minus(p.b,p.a)
+    let s = scene_minus(q.b,q.a)
+    let offset = scene_minus(q.a,p.a)
+    let cross = inspect_cross(r,s)
+    let length = inspect_length(r)
+    if cross.abs() > 1e-12*(length*inspect_length(s)).max(1.0) {
+        let t = inspect_cross(offset,s)/cross
+        let u = inspect_cross(offset,r)/cross
+        if t < -1e-9 || t > 1.0+1e-9 || u < -1e-9 || u > 1.0+1e-9 { return .None }
+        return .Some((cad_shift(p.a,r,t),-1.0))
+    }
+    if length == 0.0 || inspect_cross(r,offset).abs()/length > 1e-6 { return .None }
+    let unit = GeoPoint { x: r.x/length,y: r.y/length }
+    let a = cad_dot(p.a,q.a,unit)
+    let b = cad_dot(p.a,q.b,unit)
+    let lo = a.min(b).max(0.0)
+    let hi = a.max(b).min(length)
+    if hi >= lo { .Some((cad_shift(p.a,unit,lo),hi-lo)) } else { .None }
+}

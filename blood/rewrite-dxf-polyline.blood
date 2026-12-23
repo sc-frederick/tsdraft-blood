@@ -1,0 +1,103 @@
+namespace tsdraft
+
+// A level 3D polyline stores world coordinates regardless of the
+// header's extrusion. A 2D polyline stores vertices in its own plane.
+priv fn rw_dxf_world_vertices(r: RwDxfRecord) -> bool fails { DrawingError } {
+    let flags = std.num.parse_i64(rw_dxf_get(r, 70, "0")) ?? fail drawing_error("Invalid POLYLINE flags")
+    (flags&8) != 0
+}
+
+priv fn rw_dxf_vertex_face(r: RwDxfRecord) -> f64 fails { DrawingError } {
+    if rw_dxf_world_vertices(r)? { 1.0 } else { rw_dxf_face(r)? }
+}
+
+// A heavy POLYLINE owns a consecutive run of VERTEX records
+// followed by SEQEND. Validate the whole run before touching a child.
+priv fn rw_dxf_poly_end(d: RwDxfDoc, i: u64, mut w: RwDxfWork) -> u64 fails { DrawingError } {
+    let r = d.records[i]
+    let flags = std.num.parse_i64(rw_dxf_get(r, 70, "0")) ?? fail drawing_error("Invalid POLYLINE flags")
+    if flags&118 != 0 { fail drawing_error("Only unfitted planar DXF polylines can be edited") }
+    let world = (flags&8) != 0
+    let expected = if world { 32i64 } else { 0i64 }
+    let level: f64 = 0.0
+    for j in i+1..d.records.len() {
+        let v = d.records[j]
+        if v.owner != r.handle || v.section != r.section || v.handle.is_empty() || !w.reached.insert(j) {
+            fail drawing_error("Invalid DXF polyline ownership")
+        }
+        w.steps += v.end-v.start
+        if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF vertices") }
+        for g in v.groups {
+            if g.code == 102 { fail drawing_error("Unsupported DXF polyline vertex dependency") }
+        }
+        if v.kind == "SEQEND" && j >= i+3 { return j }
+        if v.kind != "VERTEX" || (std.num.parse_i64(rw_dxf_get(v, 70, "0")) ?? -1) != expected ||
+            rw_dxf_find(v, 10) == RW_DXF_NONE || rw_dxf_find(v, 20) == RW_DXF_NONE {
+            fail drawing_error("Expected a planar DXF polyline vertex")
+        }
+        if world {
+            let z = rw_dxf_find(v, 30)
+            if z == RW_DXF_NONE || rw_dxf_find(v, 42) != RW_DXF_NONE { fail drawing_error("Unsupported 3D DXF vertex") }
+            let height = rw_dxf_number(v.groups[z])?
+            if j == i+1 { level = height }
+            if height != level { fail drawing_error("DXF polyline is not level") }
+        }
+    }
+    fail drawing_error("Missing DXF polyline SEQEND")
+}
+
+// Moving the header scales its elevation and widths. Each vertex uses
+// its parent's plane, even though its own record has no extrusion.
+priv fn rw_dxf_poly_followers(d: RwDxfDoc, i: u64, end: u64, s: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let kind = cad_str(s, "kind")
+    let face = rw_dxf_vertex_face(d.records[i])?
+    for j in i+1..end+1 {
+        let v = d.records[j]
+        if kind == "erase" {
+            let _ = w.erased.insert(j)
+            rw_dxf_put(mut w.plan, v.start, v.end, "")?
+        } else if kind == "change" {
+            rw_dxf_change(d, v, cad_field(s, "changes"), false, mut w.plan)?
+        } else if j != end {
+            let _ = w.moved.insert(j)
+            rw_dxf_move(v, s, mut w.plan, face)?
+        }
+    }
+}
+
+priv fn rw_dxf_poly_points(d: RwDxfDoc, i: u64, end: u64, n: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let points = cad_field(n, "points")
+    if points.len() != end-i-1 { fail drawing_error("A heavy polyline keeps its vertex count") }
+    let vertices = points.elems()
+    let bulges = cad_field(n, "bulges")
+    if rw_dxf_world_vertices(d.records[i])? {
+        let check = bulges.elems()
+        while check.next(bulges) is .Some(v) {
+            if (v.as_f64() ?? 1.0) != 0.0 { fail drawing_error("A 3D polyline holds no bulges") }
+        }
+    }
+    let arcs = bulges.elems()
+    let face = rw_dxf_vertex_face(d.records[i])?
+    for j in i+1..end {
+        let v = d.records[j]
+        let _ = w.moved.insert(j)
+        let point = cad_pair(vertices.next(points) ?? fail drawing_error("Missing polyline point"))
+        let x = rw_dxf_find(v, 10)
+        let y = rw_dxf_find(v, 20)
+        if rw_dxf_number(v.groups[x])? != face*point.x { rw_dxf_set(mut w.plan, v.groups[x], face*point.x)? }
+        if rw_dxf_number(v.groups[y])? != point.y { rw_dxf_set(mut w.plan, v.groups[y], point.y)? }
+        let value = if arcs.next(bulges) is .Some(b) { face*(b.as_f64() ?? fail drawing_error("Invalid DXF vertex bulge")) } else { 0.0 }
+        let k = rw_dxf_find(v, 42)
+        if k != RW_DXF_NONE {
+            if value != rw_dxf_number(v.groups[k])? { rw_dxf_set(mut w.plan, v.groups[k], value)? }
+        } else if value != 0.0 {
+            let pos = rw_dxf_anchor(v, [41,40,30,20])?
+            // A heavy vertex takes the code line of its insertion anchor.
+            let eol = "\n"
+            for g in v.groups {
+                if g.end == pos && g.crlf { eol = "\r\n"; break }
+            }
+            rw_dxf_put(mut w.plan, pos, pos, rw_dxf_pair(42, rw_dxf_decimal(value)?, eol))?
+        }
+    }
+}

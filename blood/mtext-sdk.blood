@@ -1,0 +1,184 @@
+// The SDK accepts the .Text label of a read MTEXT entity. The caller can
+// supply an already measured file face. A font name never opens a file.
+namespace tsdraft
+
+pub struct MtextFace {
+    pub family: str
+    priv table: Vec<u8>
+}
+
+pub fn MtextFace.from_font(font:TrueType) -> MtextFace fails { DrawingError } {
+    let family=font.family ?? fail drawing_error("Missing MTEXT family")
+    let descent=font.win_descent ?? fail drawing_error("Missing MTEXT descent")
+    let cap=font.ink(font.glyph(65)) ?? fail drawing_error("Missing MTEXT cap height")
+    if !font.regular || cap[3]<1.0 { fail drawing_error("Expected a regular MTEXT face") }
+    let metrics=rp_metrics(font,cap[3],descent)
+    MtextFace { family:family.clone(),table:metrics.view_of()[TEXT_FACE..metrics.len()].to_vec() }
+}
+
+pub struct MtextRun {
+    pub value: str
+    pub x: f64
+    pub baseline: f64
+    pub height: f64
+    pub font: str
+    pub supplied: bool
+    pub bold: bool
+    pub advance: f64
+    pub start: f64
+    pub end: f64
+    pub width_factor: f64
+    pub oblique_angle: f64
+    pub color: Option<u32>
+}
+
+pub struct MtextLine {
+    pub value: str
+    pub runs: Vec<MtextRun>
+    pub baseline: f64
+    pub start: f64
+    pub end: f64
+    pub top: f64
+    pub column: u64
+}
+
+pub struct MtextStroke { pub kind:str, pub from:Point, pub to:Point }
+
+/// Coordinates in the note's own frame. A box is left, bottom, right, top.
+pub struct MtextLayout {
+    pub lines: Vec<MtextLine>
+    pub strokes: Vec<MtextStroke>
+    pub frame: [f64;4]
+    pub columns: Vec<[f64;4]>
+    pub ink: Option<[f64;4]>
+    pub lean: f64
+    pub width_factor: f64
+    pub oblique_angle: f64
+    pub approximate: bool
+    pub problem: Option<str>
+}
+
+pub struct MtextMeasuredLine { pub value:str, pub corners:[Point;4], pub column:u64 }
+
+/// The ink, frame and nonblank lines in drawing coordinates.
+pub struct MtextMeasure {
+    pub box: Option<[f64;4]>
+    pub height: f64
+    pub bottom: f64
+    pub corners: Option<[Point;4]>
+    pub frame: [Point;4]
+    pub lines: Vec<MtextMeasuredLine>
+    pub approximate: bool
+}
+
+priv fn mt_sdk(label:ReadLabel,style:Option<ReadTextStyle>,measure:bool,face:Option<MtextFace>) -> std.bytes.Bytes fails { DrawingError } {
+    if face is .Some(f) { return mt_run(label,style,measure,f.family,f.table)? }
+    mt_run(label,style,measure,"",b"")?
+}
+
+priv fn mt_box(data:[u8],i:u64) -> [f64;4] {
+    [lay_number(data,i),lay_number(data,i+1),lay_number(data,i+2),lay_number(data,i+3)]
+}
+
+priv fn mt_point(data:[u8],i:u64) -> Point { xy(lay_number(data,i),lay_number(data,i+1)) }
+
+priv fn mt_corners(data:[u8],i:u64) -> [Point;4] {
+    [mt_point(data,i),mt_point(data,i+2),mt_point(data,i+4),mt_point(data,i+6)]
+}
+
+// A negative length denotes unchanged source text. Otherwise the engine
+// emits the drawn characters after the records, indexed in UTF-16 units.
+priv fn mt_units(value:str,data:[u8],i:u64) -> Vec<u16> {
+    if lay_number(data,i)<0.0 { return std.utf16.utf8_to_utf16(value) }
+    let count=lay_whole(data,i)
+    let start=data.len()-2*count
+    let units:Vec<u16> = Vec.with_capacity(count)
+    for j in 0..count { units.push(std.bytes.load_u16_le(data,start+2*j)) }
+    move units
+}
+
+priv fn mt_span(text:[u16],data:[u8],i:u64) -> str fails { DrawingError } {
+    let a=lay_whole(data,i)
+    let b=lay_whole(data,i+1)
+    std.utf16.utf16_to_utf8_strict(text[a..b]) ?? fail drawing_error("Split UTF-16 pair in MTEXT")
+}
+
+priv fn mt_issue(value:str,data:[u8]) -> Option<str> {
+    let code=lay_whole(data,0)
+    if code==0 { return .None }
+    if !RULE_PARAGRAPH[code].is_empty() { return .Some(RULE_PARAGRAPH[code].clone()) }
+    let input=std.bytes.Bytes.new()
+    dwg_units(mut input,value,false)
+    let record=std.bytes.Bytes.new()
+    for i in 0..4 { record.push_u32_le(lay_whole(data,i).to_u32()) }
+    let log=LintLog { diagnostics:[] }
+    .Some(lint_para_issue(code,input,record,mut log))
+}
+
+pub fn layout_mtext(label:ReadLabel,style:Option<ReadTextStyle> = .None,face:Option<MtextFace> = .None) -> MtextLayout fails { DrawingError } {
+    let packed=mt_sdk(label,style,false,face)?
+    let data=packed.view_range(MTEXT_PREFIX,packed.len())
+    let text=mt_units(label.value,data,8)
+    let result=MtextLayout {
+        lines:[],strokes:[],frame:mt_box(data,9),columns:[],ink:.None,lean:lay_number(packed,2),
+        width_factor:lay_number(packed,0),oblique_angle:lay_number(packed,1),approximate:lay_number(data,4)!=0.0,
+        problem:mt_issue(label.value,data)
+    }
+    if lay_number(data,13)!=0.0 { result.ink = .Some(mt_box(data,14)) }
+    let i=LAY_LAYOUT
+    for _ in 0..lay_whole(data,7) { result.columns.push(mt_box(data,i)); i+=4 }
+    for _ in 0..lay_whole(data,5) {
+        let line=MtextLine {
+            value:mt_span(text,data,i)?,runs:[],baseline:lay_number(data,i+2),start:lay_number(data,i+3),
+            end:lay_number(data,i+4),top:lay_number(data,i+5),column:lay_whole(data,i+6)
+        }
+        let runs=lay_whole(data,i+7)
+        i+=8
+        for _ in 0..runs {
+            let index=lay_whole(data,i+5)
+            let supplied=index==LAY_FACE
+            let font=if supplied {
+                let .Some(f)=face else { fail drawing_error("Missing supplied MTEXT face") }
+                f.family.clone()
+            } else { RULE_FONTS[LAY_NAME[index].to_u64()].clone() }
+            let color=lay_number(data,i+11)
+            line.runs.push(MtextRun {
+                value:mt_span(text,data,i)?,x:lay_number(data,i+2),baseline:lay_number(data,i+3),
+                height:lay_number(data,i+4),font:move font,supplied,bold:!supplied && index>=LAY_REGULAR,
+                advance:lay_number(data,i+6),start:lay_number(data,i+7),end:lay_number(data,i+8),
+                width_factor:lay_number(data,i+9),oblique_angle:lay_number(data,i+10),
+                color:if color<0.0 { .None } else { .Some(color.to_u32()) }
+            })
+            i+=12
+        }
+        result.lines.push(move line)
+    }
+    let names=["underline","overline","strike-through","bar"]
+    for _ in 0..lay_whole(data,6) {
+        result.strokes.push(MtextStroke { kind:names[lay_whole(data,i)].clone(),from:mt_point(data,i+1),to:mt_point(data,i+3) })
+        i+=5
+    }
+    move result
+}
+
+pub fn measure_mtext(label:ReadLabel,style:Option<ReadTextStyle> = .None,face:Option<MtextFace> = .None) -> MtextMeasure fails { DrawingError } {
+    let packed=mt_sdk(label,style,true,face)?
+    let data=packed.view_range(MTEXT_PREFIX,packed.len())
+    let text=mt_units(label.value,data,2)
+    let result=MtextMeasure {
+        box:.None,height:0.0,bottom:label.at.y,corners:.None,frame:mt_corners(data,4),lines:[],
+        approximate:lay_number(data,0)!=0.0
+    }
+    if lay_number(data,3)!=0.0 {
+        result.box = .Some(mt_box(data,20))
+        result.corners = .Some(mt_corners(data,12))
+        result.bottom=lay_number(data,21)
+        result.height=lay_number(data,23)-result.bottom
+    }
+    let i=LAY_MEASURE
+    for _ in 0..lay_whole(data,1) {
+        result.lines.push(MtextMeasuredLine { value:mt_span(text,data,i)?,corners:mt_corners(data,i+3),column:lay_whole(data,i+2) })
+        i+=11
+    }
+    move result
+}

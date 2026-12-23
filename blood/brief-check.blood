@@ -1,0 +1,124 @@
+namespace tsdraft
+
+// tsc --pretty false prints the optional file and position before its
+// severity, followed by an identifier and any number of indented lines.
+priv struct BriefIssue {
+    priv file: str = ""
+    priv line: str = ""
+    priv column: str = ""
+    priv severity: str
+    priv code: str
+    priv message: str
+}
+
+priv fn BriefIssue.json(issue: BriefIssue) -> str {
+    let o = DxJson {}
+    if !issue.file.is_empty() {
+        o.text("file",issue.file)
+        o.put("line",issue.line)
+        o.put("column",issue.column)
+    }
+    o.text("severity",issue.severity)
+    o.text("code",issue.code)
+    o.text("message",issue.message)
+    o.json()
+}
+
+priv fn brief_digits(s: str, start: u64) -> u64 {
+    let end = start
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    end
+}
+
+// A decimal token is already Number's input. Remove leading zeroes for
+// JSON and let the JSON reader do the same binary64 conversion.
+priv fn brief_decimal(s: str) -> str {
+    let end = s.len()
+    let i: u64 = 0
+    while i+1 < end && s.byte(i) == '0' { i += 1 }
+    s[i..end].clone()
+}
+
+priv fn brief_message(s: str) -> Option<BriefIssue> {
+    let severity = if s.starts_with("error TS") { "error" }
+        else if s.starts_with("warning TS") { "warning" }
+        else if s.starts_with("message TS") { "message" }
+        else { return .None }
+    let digits = severity.len()+3
+    let end = brief_digits(s,digits)
+    if end == digits || !s[end..s.len()].starts_with(": ") { return .None }
+    .Some(BriefIssue { severity: severity.clone(), code: s[digits-2..end].clone(),
+        message: s[end+2..s.len()].clone() })
+}
+
+priv fn brief_issue(s: str) -> Option<BriefIssue> {
+    // JavaScript's "." does not include a bare CR or either line separator.
+    if s.contains("\r") || s.contains("\u{2028}") || s.contains("\u{2029}") { return .None }
+    // Try the rightmost valid location first. Parentheses and even other
+    // apparent diagnostics are legal inside a file name.
+    let start = s.len()
+    while start > 1 {
+        start -= 1
+        if s.byte(start) != '(' { continue }
+        let first = start+1
+        let comma = brief_digits(s,first)
+        if first == comma || comma == s.len() || s.byte(comma) != ',' { continue }
+        let end = brief_digits(s,comma+1)
+        if end == comma+1 || !s[end..s.len()].starts_with("): ") { continue }
+        let .Some(issue) = brief_message(s[end+3..s.len()]) else { continue }
+        issue.file = s[0..start].clone()
+        issue.line = brief_decimal(s[first..comma])
+        issue.column = brief_decimal(s[comma+1..end])
+        return .Some(move issue)
+    }
+    brief_message(s)
+}
+
+priv fn brief_indented(line: str) -> bool {
+    for c in line.chars() { return def_space(c) }
+    false
+}
+
+priv fn brief_check(n: std.json.DocNode, only: bool) -> str fails { DrawingError } {
+    let output = cad_str(n,"output")
+    let errors = false
+    let diagnostics: Vec<str> = []
+    let current = BriefIssue { severity: "", code: "", message: "" }
+    let start: u64 = 0
+    let size: u64 = 0
+    while start < output.len() {
+        let lf = output.find_from("\n",start) ?? output.len()
+        let end = if lf < output.len() && lf > start && output.byte(lf-1) == '\r' { lf-1 } else { lf }
+        let line = output[start..end]
+        start = lf+1
+        if brief_issue(line) is .Some(issue) {
+            if !current.severity.is_empty() {
+                let raw = current.json()
+                size += raw.len()
+                if size > 67108864 { fail drawing_error("Too many compiler diagnostics") }
+                diagnostics.push(move raw)
+            }
+            if issue.severity == "error" { errors = true }
+            current = move issue
+        } else if !current.severity.is_empty() && brief_indented(line) {
+            let more = def_trim(line)
+            if !more.is_empty() {
+                current.message.push("\n")
+                current.message.push(more)
+            }
+        }
+    }
+    if !current.severity.is_empty() { diagnostics.push(current.json()) }
+    if only { return dx_array(diagnostics) }
+    let code = cad_num(n,"code")
+    if code != 0.0 && diagnostics.is_empty() {
+        let message = "tsc ended with code ${model_number(code)} and reported no diagnostic. What it printed: "
+        let tail = brief_tail(def_trim(output),2000,"",message)
+        return "{\"kind\":\"check-failed\",\"message\":$tail}"
+    }
+    let result = DxJson {}
+    result.flag("ok",code == 0.0 && !errors)
+    result.text("typescript",cad_str(n,"version"))
+    result.array("diagnostics",diagnostics)
+    "{\"kind\":\"ok\",\"check\":${result.json()}}"
+}

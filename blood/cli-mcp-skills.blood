@@ -1,0 +1,104 @@
+// The installed draw skill is a closed set. Never list the executable's
+// folder or turn any part of a request URI into a file name. The comparison
+// against skillFiles() also checks for additions to the packaged docs.
+namespace tsdraft
+
+priv const MCP_DRAW_PAGES: [str;28] = [
+    "README.md","blocks.md","colors.md","command.md","curves.md","dimensions.md",
+    "editing.md","fills.md","format.md","guide.md","images.md","intent.md",
+    "layer-names.md","layouts.md","leaders.md","paragraphs.md","plotting.md",
+    "points.md","polylines.md","reading.md","rules.md","standard.md","tables.md",
+    "text.md","title-blocks.md","transparency.md","underlays.md","xrefs.md"
+]
+
+priv const MCP_DRAW_URI: str = "skill://draw/SKILL.md"
+
+priv fn mcs_frontmatter(text: str) -> str fails { DrawingError } {
+    let missing = "A SKILL.md has no frontmatter"
+    if !text.starts_with("---\n") { fail drawing_error(missing) }
+    let end = text.find_from("\n---\n",4) ?? fail drawing_error(missing)
+    if end > 65536 { fail drawing_error("Skill frontmatter exceeds 64 KiB") }
+    let fields = DxJson {}
+    // Values are literal strings. Only the first colon and space separate
+    // the field from its value, including any further colons or spaces.
+    let block = text[4..end].clone()
+    for line in block.split("\n") {
+        let colon = line.find(": ") ?? 0
+        if colon == 0 { fail drawing_error("A frontmatter line is no field: $line") }
+        fields.text(line[0..colon],line[colon+2..line.len()])
+    }
+    let raw = standard_stringify(fields.json())?
+    let doc = read_json(raw)?
+    if cad_str(doc.root(),"name") != "draw" { fail drawing_error("The skill draw names itself otherwise") }
+    move raw
+}
+
+priv fn mcs_page(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,name),2097152)?
+    std.text.from_utf8_lossy(data)
+}
+
+priv struct McsLibrary {
+    files: Vec<str> = []
+    manifest: Vec<str> = []
+    resources: DxJson = DxJson {}
+    remaining: u64 = 8388608
+}
+
+priv fn McsLibrary.add(mut lib: McsLibrary,name: str,text: str) fails { DrawingError } {
+    if text.len() > lib.remaining { fail drawing_error("Skill text exceeds 8 MiB") }
+    lib.remaining -= text.len()
+    let uri = "skill://draw/$name"
+    let ref = std.json.encode(uri)
+    let digest = std.enc.hex_str_in(std.crypto.sha256(text),.Lower)
+    let size = text.len()
+    lib.files.push("{\"uri\":$ref,\"size\":$size}")
+    lib.manifest.push("{\"uri\":$ref,\"digest\":\"sha256:$digest\",\"size\":$size}")
+    lib.resources.put(uri,"{\"uri\":$ref,\"text\":${std.json.encode(text)},\"size\":$size,\"digest\":\"sha256:$digest\"}")
+}
+
+/// Build the host's session-local library. The guide appears both in
+/// SKILL.md and as a linked resource, using the same bytes for both.
+pub fn cli_mcp_skills(folder: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    if !std.path.is_abs_in(std.path.host_flavor(),folder) { fail drawing_error("Expected the installed MCP folder") }
+    let dir = std.path.join(folder,"skills/draw")
+    if std.sys.Fs.resolve(dir)? != dir { fail drawing_error("The MCP skill folder must not contain symbolic links") }
+    let header = mcs_page(dir,"SKILL.md")?
+    let guide = mcs_page(dir,"guide.md")?
+    let main = "$header$guide"
+    let frontmatter = mcs_frontmatter(main)?
+    let lib = McsLibrary {}
+    lib.add("SKILL.md",main)?
+    for name in MCP_DRAW_PAGES {
+        if name == "guide.md" { lib.add(name,guide)? }
+        else { lib.add(name,mcs_page(dir,name)?)? }
+    }
+    let entry = "{\"uri\":\"$MCP_DRAW_URI\",\"frontmatter\":$frontmatter,\"resources\":${dx_array(lib.manifest)}}"
+    "{\"files\":${dx_array(lib.files)},\"skills\":[$entry],\"resources\":${lib.resources.json()}}"
+}
+
+priv fn mcs_lookup(field: str,uri: Option<str>,library: std.json.DocNode) -> str fails { DrawingError } {
+    if !library.is_object() { fail drawing_error("The packaged MCP skill is unavailable") }
+    if field == "files" || field == "skills" {
+        let list = library.get(field) ?? fail drawing_error("Missing MCP skill catalog")
+        return standard_raw(list)
+    }
+    let .Some(key) = uri else { return "null" }
+    if field == "skill" {
+        if key != MCP_DRAW_URI { return "null" }
+        let skills = library.get("skills") ?? return "null"
+        return standard_raw(skills.at(0) ?? return "null")
+    }
+    let resources = library.get("resources") ?? return "null"
+    standard_raw(resources.get(key) ?? return "null")
+}
+
+// An unavailable library affects only a request that needs skill data.
+// The stdio host supplies a snapshot. A one-shot caller can give a folder.
+priv fn cli_mcp_metadata(field: str,uri: Option<str>,host: std.json.DocNode) -> str
+    needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    if !lint_has(["files","skills","resource","skill"],field) { fail drawing_error("Unknown MCP metadata field") }
+    if host.get("library") is .Some(library) { return mcs_lookup(field,uri,library)? }
+    let loaded = read_document(cli_mcp_skills(cad_str(host,"folder"))?)?
+    mcs_lookup(field,uri,loaded.root())?
+}

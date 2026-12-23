@@ -87,22 +87,4 @@ export function drawSheets(job: SheetsJob): Promise<readonly DrawnSheet[] | stri
   });
 }
 
-/**
- * The stem of a layout's pictures, `<name>.layout-<layout>`, as `tsdraft render` names them, and
- * one not taken yet among `taken`, which holds the stems taken by their paths in lower case.
- */
-export function sheetStem(
-  folder: string,
-  name: string,
-  layout: string,
-  taken: Set<string>,
-): string {
-  const safe = layout.replaceAll(/[^A-Za-z0-9._-]/g, "_");
-  let stem = `${name}.layout-${safe}`;
-
-  for (let n = 2; taken.has(`${folder}/${stem}`.toLowerCase()); n++)
-    stem = `${name}.layout-${safe}-${n}`;
-  taken.add(`${folder}/${stem}`.toLowerCase());
-
-  return stem;
-}
+export { sheetStem } from "./sheet-names.ts";

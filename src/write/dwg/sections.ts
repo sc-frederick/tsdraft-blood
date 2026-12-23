@@ -69,7 +69,15 @@ export function encodeHeaderSection(
   vars: Rec,
   unknownShorts: readonly number[] = [0, 0, 0, 0],
 ): Uint8Array {
-  const data = sizedRecord(
+  return sentinelSection(HEADER_SENTINEL, headerPayload(vars, unknownShorts), 0);
+}
+
+/** The data between the size and CRC, for alternate section writers. */
+export function headerPayload(
+  vars: Rec,
+  unknownShorts: readonly number[] = [0, 0, 0, 0],
+): Uint8Array {
+  return sizedRecord(
     (s) => encodeFields(HEADER_FIELDS, vars, s),
     0,
     (w) => {
@@ -77,20 +85,20 @@ export function encodeHeaderSection(
       w.bits(0b10101, 5);
     },
   );
-
-  return sentinelSection(HEADER_SENTINEL, data, 0);
 }
 
 /** AcDb:Classes (spec 10.2). The section ends with eight zero bytes after the sentinel. */
 export function encodeClassesSection(classes: readonly Rec[]): Uint8Array {
-  const data = sizedRecord((s) => {
+  return sentinelSection(CLASSES_SENTINEL, classesPayload(classes), 8);
+}
+
+export function classesPayload(classes: readonly Rec[]): Uint8Array {
+  return sizedRecord((s) => {
     const max = classes.reduce((m, c) => Math.max(m, num(c, "classNumber")), 499);
     encodeFields(CLASSES_HEAD_FIELDS, { maxClassNumber: max, zero1: 0, zero2: 0, trueBit: 1 }, s);
 
     for (const c of classes) encodeFields(CLASS_FIELDS, c, s);
   }, 1);
-
-  return sentinelSection(CLASSES_SENTINEL, data, 8);
 }
 
 export interface MapEntry {

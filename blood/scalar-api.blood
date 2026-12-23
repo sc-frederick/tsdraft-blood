@@ -1,0 +1,135 @@
+// One operation byte, then raw UTF-8, RGB bytes or little-endian doubles.
+// A four-byte response is reserved for a short buffer. Text replies start
+// with text: or fail: so even a four-character number is unambiguous.
+namespace tsdraft
+
+priv fn scalar_number(n:f64, mut out:[u8]) -> u32 {
+    if out.len < 8 {
+        std.bytes.store_u32_le_slice(mut out,0,8)
+        return 4
+    }
+    std.bytes.store_u64_le_slice(mut out,0,n.to_bits())
+    8
+}
+
+priv fn scalar_flag(value:bool, mut out:[u8]) -> u32 {
+    out[0] = if value { 1 } else { 0 }
+    1
+}
+
+// The DXF writer limits geometry to magnitudes below 1e100. The public
+// formatter also accepts larger values, including rounding to infinity.
+priv fn scalar_digits(value:f64) -> str {
+    if value.is_nan() { return "NaN" }
+    if value.abs() < 1e100 { return cad_digits(value) }
+    let overflow = if value < 0.0 { "-Infinity" } else { "Infinity" }
+    if !value.is_finite() { return overflow }
+    let kept = std.num.parse_f64(std.text.fmt_f64_sci(value,14)) ?? return overflow
+    if !kept.is_finite() { return overflow }
+    model_number(kept)
+}
+
+// A color is absent (ByLayer), ByBlock, a numeric index or a triplet.
+// The multileader form stores RGB directly, without a palette lookup.
+priv fn scalar_color(input:[u8], mut out:[u8]) -> u32 {
+    let op = input[0]
+    if input.len == 4 {
+        if op == 4 {
+            let rgb = (input[1].to_u64()<<16) | (input[2].to_u64()<<8) | input[3].to_u64()
+            return scalar_number(-1040187392.0 + rgb.to_f64(),mut out)
+        }
+        let (index,rgb) = cad_channels([input[1].to_f64(),input[2].to_f64(),input[3].to_f64()]) ?? return 0
+        if op == 2 { out[0] = index; return 1 }
+        if out.len < 5 { std.bytes.store_u32_le_slice(mut out,0,5); return 4 }
+        out[0] = index
+        std.bytes.store_u32_le_slice(mut out,1,rgb.to_u32())
+        return 5
+    }
+    if op == 2 { return 0 }
+    if input.len == 2 {
+        if input[1] > 1 { return 0 }
+        if op == 4 {
+            return scalar_number(if input[1] == 0 { -1073741824.0 } else { -1056964608.0 },mut out)
+        }
+        if input[1] == 0 { out[0] = 0; return 1 }
+        return scalar_number(0.0,mut out)
+    }
+    if input.len != 9 { return 0 }
+    let index = view_value(input,1)
+    if op == 3 { return scalar_number(index,mut out) }
+    if index == 0.0 { return scalar_number(-1056964608.0,mut out) }
+    // Match JS's bitwise OR even for a fractional or out-of-range index.
+    let bits:u64 = 0
+    if index.is_finite() {
+        let n = index.trunc()
+        bits = (n-(n/4294967296.0).floor()*4294967296.0).to_u64()
+    }
+    scalar_number((0xc3000000 | bits).to_f64()-4294967296.0,mut out)
+}
+
+// Length-prefixed kind names keep the geometry and live references with
+// the caller. Each reply byte selects an original table or a shallow copy.
+priv fn scalar_block(input:[u8],mut out:[u8]) -> u32 {
+    if input.len < 5 || input.len > 67108864 { return 0 }
+    let count = std.bytes.load_u32_le(input,1).to_u64()
+    if count > 1000000 || count > input.len-5 { return 0 }
+    let size = std.num.max(count,5u64)
+    let pos:u64 = 5
+    for i in 0..count {
+        if pos >= input.len { return 0 }
+        let len = input[pos].to_u64()
+        pos += 1
+        if len > input.len-pos { return 0 }
+        if out.len >= size {
+            let table = std.bytes.eq(input[pos..pos+len],b"table")
+            out[i] = if table { 0 } else { 1 }
+        }
+        pos += len
+    }
+    if pos != input.len { return 0 }
+    if out.len < size {
+        std.bytes.store_u32_le_slice(mut out,0,size.to_u32())
+        return 4
+    }
+    for i in count..size { out[i] = 0 }
+    size.to_u32()
+}
+
+@export("tsdraft_scalar")
+pub fn scalar_output(input:[u8],mut out:[u8]) -> u32 {
+    if out.len < 4 || input.len == 0 { return 0 }
+    match input[0] {
+        1 => {
+            if input.len > 4097 { return 0 }
+            let id = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+            let problem = rule_id(id)
+            if !problem.is_empty() { return export_bytes("fail:$problem",mut out) }
+            let handle = cad_hash("",id)
+            export_bytes("text:$handle",mut out)
+        }
+        2 | 3 | 4 => scalar_color(input,mut out),
+        5 => {
+            if input.len != 9 { return 0 }
+            let digits = scalar_digits(view_value(input,1))
+            export_bytes("text:$digits",mut out)
+        }
+        6 => {
+            if input.len > 14 { return scalar_flag(false,mut out) }
+            let name = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+            scalar_flag(lint_has(["closed-filled","open","dot","none"],name),mut out)
+        }
+        7 => scalar_block(input,mut out),
+        8 => {
+            if input.len != 17 { return 0 }
+            let delta = view_value(input,9)-view_value(input,1)
+            scalar_number(if delta.is_finite() { author_turn(delta) } else { std.f64.NAN },mut out)
+        }
+        9 => {
+            // The fitPoints field is tagged by value type. Null, an empty
+            // array, and other defined values all designate a fit spline.
+            if input.len != 2 || input[1] > 3 { return 0 }
+            scalar_flag(input[1] != 0,mut out)
+        }
+        _ => 0
+    }
+}

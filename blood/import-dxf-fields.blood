@@ -1,0 +1,254 @@
+// Inventory FIELD records by dictionary membership. Their codes and saved
+// strings are data only. Never evaluate an expression or load its target.
+namespace tsdraft
+
+priv struct DxField {
+    handle: str
+    root: bool
+    code: str = ""
+    too_long: bool = false
+    value: str = ""
+    saved: bool = false
+    spent: bool = false
+    evaluation: f64 = -1.0
+    children: Vec<str> = []
+    worked: bool = false
+}
+
+priv struct DxFieldIndex {
+    ids: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    records: Vec<DxField> = []
+    chars: u64 = 4000000
+}
+
+priv struct DxFieldRead {
+    seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    reached: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    output: Vec<str> = []
+    other: DxCounts = DxCounts {}
+    work: u64 = 1000000
+    chars: u64 = 4000000
+}
+
+priv fn dx_word(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
+priv fn dx_field_kind(code: str) -> str {
+    let raw = code.trim()
+    if !raw.starts_with("\\") { return "" }
+    let i: u64 = 1
+    while i < raw.len() && dx_word(raw.byte(i)) { i += 1 }
+    if i == 1 { return "" }
+    let kind = raw[0..i].clone()
+    if kind.ascii_lower_str() != "\\acvar" || i == raw.len() || raw.byte(i) > 32 { return kind }
+    let rest = raw[i..raw.len()].trim()
+    if rest.is_empty() || !dx_word(rest.byte(0)) || (rest.byte(0) >= '0' && rest.byte(0) <= '9') { return kind }
+    let j: u64 = 1
+    while j < rest.len() && (dx_word(rest.byte(j)) || rest.byte(j) == '.') { j += 1 }
+    "$kind ${rest[0..j]}"
+}
+
+priv fn dx_field_kept(kind: str, code: str) -> bool {
+    let key = kind.ascii_lower_str()
+    if key != "\\acdiesel" {
+        for name in ["\\acvar ctab","\\acvar date","\\acvar filename"] {
+            if key == name || key.starts_with("$name.") { return true }
+        }
+        return false
+    }
+    let raw = code.ascii_lower_str()
+    let pos: u64 = 0
+    while true {
+        let at = raw.find_from("ctab",pos) ?? break
+        pos = at+4
+        if (at == 0 || !dx_word(raw.byte(at-1))) && (pos == raw.len() || !dx_word(raw.byte(pos))) { return true }
+    }
+    false
+}
+
+priv fn dx_worked(code: str) -> bool {
+    let raw = ""
+    for c in code.ascii_lower_str().chars() {
+        if c > 32 { raw.push_scalar(c) }
+    }
+    match raw {
+        "\\acvarctab" | "\\acvarfilename\\f\"%fn2\"" | "\\acvarfilename\\f\"%tc1%fn2\"" |
+        "\\acdiesel\x24(getvar,ctab)" | "\\acdiesel\x24(substr,\x24(getvar,ctab),1)" => true
+        _ => false
+    }
+}
+
+priv fn dx_field_record(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let handle = r.handle()
+    if handle.is_empty() { fail drawing_error("Missing DXF FIELD handle") }
+    let key = dx_key(handle)
+    if s.fields.ids.contains(key) { s.malformed.add("FIELD of a handle another has"); return }
+    let rec = r.section("AcDbField")
+    let field = DxField { handle:move handle, root:rec.raw(1) == "_text", evaluation:rec.n(91,-1.0) }
+    let code = ""
+    let value = ""
+    for p in rec.groups {
+        if p.code == 360 && !dx_handle(p.value).is_empty() { field.children.push(dx_key(p.value)) }
+        if p.code == 2 || p.code == 3 { code.push(p.value) }
+        if p.code == 304 && p.value == "ACVALUE_END" { value = ""; field.saved = true }
+        if field.saved && (p.code == 301 || p.code == 9) { value.push(p.value) }
+    }
+    field.too_long = lint_units16(code) > 4096
+    if !field.too_long {
+        field.worked = field.evaluation == 63.0 && dx_worked(code)
+        field.code = if field.root { dx_text(code)? } else { move code }
+    }
+    let length = lint_units16(value)
+    if length > 4096 { field.saved = false }
+    if field.saved {
+        if length > s.fields.chars {
+            s.fields.chars = 0
+            field.spent = true
+            field.saved = false
+        } else {
+            s.fields.chars -= length
+            field.value = dx_text(value)?
+        }
+    }
+    let i = s.fields.records.len()
+    s.fields.ids.insert(move key,i)
+    s.fields.records.push(move field)
+}
+
+// A template may reorder fields, but must use every one exactly once and
+// reconstruct the visible string. Keep it opaque on an ambiguous match.
+priv fn dx_placed(template: str, parts: [u64], index: DxFieldIndex, value: str) -> bool {
+    let seen = [false;64]
+    let count: u64 = 0
+    let from: u64 = 0
+    let pos: u64 = 0
+    let text = ""
+    let marker = "%<\\_FldIdx "
+    while true {
+        let at = template.find_from(marker,pos) ?? break
+        pos = at+marker.len()
+        let end = pos
+        while end < template.len() && end-pos < 2 && template.byte(end) >= '0' && template.byte(end) <= '9' { end += 1 }
+        if end == pos || end+2 > template.len() || template.byte(end) != '>' || template.byte(end+1) != '%' { continue }
+        let n = std.num.parse_u64(template[pos..end]) ?? return false
+        if n >= parts.len() || seen[n] { return false }
+        seen[n] = true
+        count += 1
+        text.push(template[from..at])
+        text.push(index.records[parts[n]].value)
+        from = end+2
+        pos = from
+    }
+    text.push(template[from..template.len()])
+    count == parts.len() && text == value
+}
+
+priv fn dx_field_text(mut state: DxFieldRead, fields: DxFieldIndex, root: DxField, value: str) -> str {
+    let count = root.children.len()
+    if !root.root || count == 0 || count > 64 || root.too_long { return "\"not kept\"" }
+    if state.work < count+2 { state.work = 0; return "\"not kept\"" }
+    state.work -= count+2
+    let ids: Vec<u64> = []
+    let chars = lint_units16(root.code)
+    for key in root.children {
+        let i = fields.ids.get_cloned(key) ?? return "\"not kept\""
+        let child = fields.records[i]
+        if child.spent { state.other.add("field text past the limit"); return "\"not kept\"" }
+        if !child.saved || child.too_long || !child.children.is_empty() || child.evaluation < 0.0 ||
+            child.evaluation > 9007199254740991.0 || child.evaluation != child.evaluation.trunc() { return "\"not kept\"" }
+        chars += lint_units16(child.code)+lint_units16(child.value)
+        ids.push(i)
+    }
+    if chars > state.chars {
+        state.chars = 0
+        state.other.add("field text past the limit")
+        return "\"not kept\""
+    }
+    state.chars -= chars
+    if !dx_placed(root.code,ids,fields,value) { return "\"not kept\"" }
+    let parts: Vec<str> = []
+    for i in ids {
+        let child = fields.records[i]
+        let o = DxJson {}
+        o.text("code",child.code)
+        o.text("value",child.value)
+        o.num("evaluation",child.evaluation)
+        parts.push(o.json())
+    }
+    let out = DxJson {}
+    out.text("template",root.code)
+    out.array("parts",parts)
+    out.json()
+}
+
+priv fn dx_fields(mut d: DxImport, s: DxSymbols, r: DxRecord, target: u64, block: str) -> str fails { DrawingError } {
+    if r.kind != "MTEXT" || !r.has(102) { return "" }
+    let dict = r.section("{ACAD_XDICTIONARY",102).handle(360)
+    if dict.is_empty() { return "" }
+    let group = s.lookup("ACAD_FIELD",dict)
+    if group.is_empty() { return "" }
+    let top = s.lookup("TEXT",group)
+    let attach = d.part.field_text && (d.geometry || target == 4096) && r.n(60) != 1.0
+    let missing = if attach { "\"not kept\"" } else { "" }
+    let root_id = s.fields.ids.get_cloned(top) ?? return missing
+    let stack: Vec<u64> = [root_id]
+    while !stack.is_empty() {
+        let id = stack.pop() ?? break
+        let field = s.fields.records[id]
+        let key = dx_key(field.handle)
+        if d.fields.seen.contains(key) { continue }
+        d.fields.seen.insert(move key,true)
+        let cost = field.children.len()+1
+        if cost > d.fields.work { fail drawing_error("DXF field traversal budget exceeded") }
+        d.fields.work -= cost
+        for j in 0..field.children.len() {
+            if s.fields.ids.get_cloned(field.children[field.children.len()-1-j]) is .Some(next) { stack.push(next) }
+        }
+        if field.root { continue }
+        let kind = dx_field_kind(field.code)
+        if field.too_long { d.fields.other.add("other") }
+        else if field.code.is_empty() { d.fields.other.add("empty") }
+        else if kind.is_empty() { d.fields.other.add("other") }
+        else if !dx_field_kept(kind,field.code) { d.fields.other.add(kind) }
+        else {
+            let text = DxJson {}
+            text.optional("handle",r.handle())
+            text.put("at",r.xy(10))
+            text.num("height",r.n(40))
+            text.num("width",r.n(41))
+            text.text("layer",r.name(8,"0")?)
+            if target == 4096 { text.text("block",block) }
+            else if target != 0 {
+                let layout = s.lookup("LAYOUT",r.owner())
+                text.optional("layout",if layout.is_empty() { s.lookup("LAYOUT",s.handles.get_cloned("BLOCK_RECORD:${author_key(block)}") ?? "") } else { move layout })
+            }
+            let o = DxJson {}
+            o.text("handle",field.handle)
+            o.text("code",field.code)
+            o.put("text",text.json())
+            dx_save(mut d.fields.output,mut d.size,o.json())
+            if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF field census exceeds output limit") }
+        }
+    }
+    if !attach { return "" }
+    let root = s.fields.records[root_id]
+    if root.children.len() <= 64 && d.part.active && !r.handle().is_empty() {
+        let shown: u64 = 0
+        for key in root.children {
+            if s.fields.ids.get_cloned(key) is .Some(id) {
+                if s.fields.records[id].worked { shown += 1 }
+            }
+        }
+        if shown > 0 { d.fields.reached.insert(dx_key(r.handle()),shown) }
+    }
+    dx_field_text(mut d.fields,s.fields,root,dx_mtext(r)?)
+}
+
+priv fn dx_finish_fields(mut o: DxJson, mut state: DxFieldRead, fields: DxFieldIndex) {
+    for field in fields.records {
+        if !field.root && !state.seen.contains(dx_key(field.handle)) { state.other.add("not on an MTEXT") }
+    }
+    o.array("fields",state.output)
+    o.put("otherFields",state.other.json())
+}

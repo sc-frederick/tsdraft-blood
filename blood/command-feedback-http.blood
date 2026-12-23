@@ -1,0 +1,118 @@
+namespace tsdraft
+
+priv const FB_NO_URL: str = "tsdraft has no feedback endpoint yet, so nothing was sent. The report is saved on this machine."
+priv const FB_BAD_URL: str = "TSDRAFT_FEEDBACK_URL may only name this machine, as http://127.0.0.1 or http://[::1], with no user, password, query or fragment, so nothing was sent."
+priv const FB_TIMEOUT: str = "the endpoint did not answer within 10 s"
+priv const FB_UNREACHED: str = "the endpoint could not be reached"
+
+priv struct FeedbackTarget {
+    v6: bool
+    port: u16
+    path: str
+}
+
+// There is no remote endpoint, proxy, DNS lookup or redirect. Carry just
+// a loopback family and port to the socket layer, never a supplied hostname.
+priv fn fb_endpoint(url: str) -> Option<FeedbackTarget> {
+    if !url.ascii_lower_str().starts_with("http://") || url.contains("@") || url.contains("?") || url.contains("#") { return .None }
+    let rest = url[7..url.len()]
+    let end = rest.find("/") ?? rest.len()
+    let authority = rest[0..end]
+    let v6 = authority.starts_with("[::1]")
+    let host = if v6 { "[::1]" } else { "127.0.0.1" }
+    let port = 80u64
+    if authority!=host {
+        if !authority.starts_with("$host:") { return .None }
+        let digits = authority[host.len()+1..authority.len()]
+        if !digits.is_empty() {
+            for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+            port = std.num.parse_u64(digits) ?? return .None
+            if port>65535 { return .None }
+        }
+    }
+    let path = ""
+    if end==rest.len() { path = "/" }
+    for i in end..rest.len() {
+        let b = rest.byte(i)
+        if b<=32 || b>=127 || b=='"' || b=='<' || b=='>' || b=='{' || b=='}' || b==96 || b=='^' {
+            path.push("%${std.text.fmt_hex_u64_upper(b.to_u64(),2)}")
+        } else if b==92 { path.push("/") }
+        else { path.push_byte(b) }
+    }
+    .Some(FeedbackTarget { v6,port:port.to_u16(),path:move path })
+}
+
+priv fn fb_request(target: FeedbackTarget,payload: str) -> std.bytes.Bytes {
+    let host = if target.v6 { "[::1]" } else { "127.0.0.1" }
+    let suffix = if target.port==80 { "" } else { ":${target.port}" }
+    let data = std.bytes.Bytes.new()
+    data.push_str("POST ${target.path} HTTP/1.1\r\nHost: $host$suffix\r\nConnection: close\r\n")
+    data.push_str("Content-Type: application/json\r\nContent-Length: ${payload.len()}\r\n\r\n")
+    data.push_str(payload)
+    move data
+}
+
+priv fn fb_response(head: str) -> str {
+    if !(head.starts_with("HTTP/1.1 ") || head.starts_with("HTTP/1.0 ")) || head.len()<13 { return FB_UNREACHED }
+    for i in 9..12 { if !std.text.is_ascii_digit(head.byte(i)) { return FB_UNREACHED } }
+    if head.byte(12)!=' ' && head.byte(12)!=13 { return FB_UNREACHED }
+    let code = head[9..12]
+    if code.starts_with("2") { return "" }
+    "the endpoint answered $code"
+}
+
+priv fn fb_exchange(target: FeedbackTarget,payload: str) -> str
+    needs { std.sys.Net,std.sys.Clock,std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now()+10000000000
+    let address = if target.v6 { std.sys.SocketAddr.localhost_v6(target.port) } else { std.sys.SocketAddr.localhost(target.port) }
+    let fd = std.sys.Net.connect(address,.Some(std.os.Timespec { sec:10,nsec:0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let token = std.sys.Token { raw:1 }
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Writable))?
+    let data = fb_request(target,payload)
+    let sent = 0u64
+    let reply = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now>=deadline { return FB_TIMEOUT }
+        if std.sys.Poll.wait(mut poll,mut events,.Some(deadline-now))?==0 { continue }
+        if sent<data.len() {
+            let n = std.sys.Net.send_from(fd,data,sent) catch {
+                e => { if e.kind is .WouldBlock { continue }; fail e }
+            }
+            if n==0 { return FB_UNREACHED }
+            sent+=n
+            if sent==data.len() { std.sys.Poll.modify_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Readable))? }
+            continue
+        }
+        let got = std.sys.Net.recv_upto(fd,mut reply,16384-reply.len()) catch {
+            e => { if e.kind is .WouldBlock { continue }; fail e }
+        }
+        if got==0 { return FB_UNREACHED }
+        let bytes = reply.view_of()
+        for i in reply.len()-got..reply.len() {
+            if i>=3 && bytes[i]==10 && bytes[i-1]==13 && bytes[i-2]==10 && bytes[i-3]==13 {
+                return fb_response(reply.to_str_range(0,i+1) ?? return FB_UNREACHED)
+            }
+        }
+        if reply.len()>=16384 { return FB_UNREACHED }
+    }
+}
+
+priv fn fb_send(payload: str) -> (str,str)
+    needs { std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll } {
+    let stopped = fb_stopped()
+    if !stopped.is_empty() { return ("not sent",move stopped) }
+    let url = def_trim(fb_env("TSDRAFT_FEEDBACK_URL"))
+    if url.is_empty() { return ("not sent",FB_NO_URL) }
+    let .Some(target) = fb_endpoint(url) else { return ("not sent",FB_BAD_URL) }
+    let reason = fb_exchange(target,payload) catch {
+        e => if e.kind is .TimedOut { FB_TIMEOUT } else { FB_UNREACHED }
+    }
+    if reason.is_empty() { return ("sent","") }
+    ("failed",move reason)
+}

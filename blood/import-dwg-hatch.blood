@@ -1,0 +1,130 @@
+// Section 20.4.75. Keep analytic edges and the points used to display
+// them. Unlike DXF, DWG stores its arc and ellipse angles in radians.
+namespace tsdraft
+
+priv fn dw_edge_point(mut path:DxEdgeLoop,x:f64,y:f64,bulge:f64=0.0) fails { DrawingError } {
+    if path.room==0 || !x.is_finite() || !y.is_finite() || !bulge.is_finite() { fail drawing_error("DWG hatch exceeds edge limits") }
+    path.room-=1
+    path.points.push(dx_xy(path.face*x+0.0,y))
+    if bulge!=0.0 { path.bent=true }
+    path.bulges.push(model_number(path.face*bulge+0.0))
+}
+
+priv fn dw_hatch_parameter(a:f64,ratio:f64,circle:bool) -> f64 {
+    if circle { return dw_degrees(a) }
+    let turn=2.0*std.f64.PI
+    let r=a%turn
+    let t=js_atan2(js_sin(r),ratio*js_cos(r))
+    dw_degrees(t+turn*((a-t)/turn+0.5).floor())
+}
+
+priv fn dw_round_edge(mut path:DxEdgeLoop,edge:DwValue,mut o:DxJson) fails { DrawingError } {
+    let circle=edge.bits("type")==2
+    let center=edge.field("center")?
+    let a=edge.n("startAngle")
+    let b=edge.n("endAngle")
+    let sign=if edge.n("counterclockwise")==1.0 { 1.0 } else { -1.0 }
+    let ratio=if circle { 1.0 } else { edge.n("ratio") }
+    let turn=2.0*std.f64.PI
+    let sweep=(((b-a)%turn)+turn)%turn
+    if sweep==0.0 && b!=a { sweep=turn }
+    let whole=((b-a).abs()-turn).abs()<=1e-9 || (circle && a==b)
+    let first=dw_hatch_parameter(a,ratio,circle)
+    o.text("kind","ellipse")
+    o.put("center",dx_world(path.face*center.x+0.0,center.y,path.height))
+    o.put("normal",dx_world(0.0,0.0,path.face*sign))
+    o.num("ratio",ratio)
+    o.num("startParameter",first)
+    o.num("endParameter",if whole { first+360.0 } else { dw_hatch_parameter(b,ratio,circle) })
+    if circle {
+        let radius=edge.n("radius")
+        o.put("majorAxis",dx_world(path.face*radius+0.0,0.0,0.0))
+        if a.abs()>65536.0 { fail drawing_error("Oversized DWG hatch angle") }
+        let pieces=if sweep>=turn { 2u64 } else { 1u64 }
+        let bulge=if pieces==2 { sign } else { sign*js_tan(sweep/4.0) }
+        for i in 0..pieces {
+            let t=sign*a+sign*i.to_f64()*std.f64.PI
+            dw_edge_point(mut path,center.x+radius*js_cos(t),center.y+radius*js_sin(t),bulge)?
+        }
+    } else {
+        let axis=edge.field("majorEnd")?
+        o.put("majorAxis",dx_world(path.face*axis.x+0.0,axis.y,0.0))
+        let steps=(64.0*sweep/turn).ceil().max(1.0).to_u64()
+        if a.abs()>65536.0 { fail drawing_error("Oversized DWG hatch angle") }
+        for i in 0..steps {
+            let t=sign*a+sign*sweep*i.to_f64()/steps.to_f64()
+            let p=scene_ellipse_point(GeoPoint { x:center.x,y:center.y },GeoPoint { x:axis.x,y:axis.y },ratio,t)
+            dw_edge_point(mut path,p.x,p.y)?
+        }
+    }
+}
+
+priv fn dw_hatch_spline(mut path:DxEdgeLoop,edge:DwValue,mut o:DxJson) fails { DrawingError } {
+    let degree=edge.n("degree").to_u64()
+    let knots:Vec<f64> = []
+    let poles:Vec<CurvePole> = []
+    let weights:Vec<str> = []
+    let controls:Vec<str> = []
+    let rational=edge.n("rational")==1.0
+    for knot in edge.list("knots") {
+        if !knots.is_empty() && knots[knots.len()-1]>knot.x { fail drawing_error("Unordered DWG hatch knots") }
+        knots.push(knot.x)
+    }
+    for control in edge.list("controls") {
+        let p=control.field("point")?
+        let w=control.n("weight",1.0)
+        if rational { weights.push(model_number(w)) }
+        poles.push(CurvePole { x:p.x*w,y:p.y*w,w })
+        controls.push(dx_world(path.face*p.x+0.0,p.y,path.height))
+    }
+    if degree<1 || degree>11 || degree>=poles.len() || knots.len()!=poles.len()+degree+1 ||
+        knots[degree]>=knots[poles.len()] { fail drawing_error("Invalid DWG hatch spline") }
+    for i in degree..poles.len() {
+        let start=knots[i]
+        let width=knots[i+1]-start
+        if width==0.0 { continue }
+        for j in 0..16 {
+            let p=curve_blossom(knots,poles,degree,i,start+width*j.to_f64()/16.0,0.0,0)
+            if p.w==0.0 { fail drawing_error("Invalid DWG hatch weight") }
+            dw_edge_point(mut path,p.x/p.w,p.y/p.w)?
+        }
+    }
+    o.text("kind","spline")
+    o.num("degree",degree.to_f64())
+    o.array("knots",dw_numbers(edge.list("knots")))
+    o.array("controlPoints",controls)
+    if rational { o.array("weights",weights) }
+}
+
+priv fn dw_hatch_loop(r:DwValue,face:f64,height:f64,mut room:u64,mut item:DxJson) fails { DrawingError } {
+    let path=DxEdgeLoop { face,height,room }
+    if (r.bits("flags")&2)!=0 {
+        for p in r.list("points") {
+            let xy=p.field("point")?
+            dw_edge_point(mut path,xy.x,xy.y,p.n("bulge"))?
+        }
+    } else {
+        let edges:Vec<str> = []
+        for edge in r.list("edges") {
+            let o=DxJson {}
+            match edge.bits("type") {
+                1 => {
+                    let a=edge.field("start")?
+                    let b=edge.field("end")?
+                    o.text("kind","line")
+                    o.put("from",dx_world(face*a.x+0.0,a.y,height))
+                    o.put("to",dx_world(face*b.x+0.0,b.y,height))
+                    dw_edge_point(mut path,a.x,a.y)?
+                }
+                2 | 3 => { dw_round_edge(mut path,edge,mut o)? }
+                4 => { dw_hatch_spline(mut path,edge,mut o)? }
+                _ => fail drawing_error("Invalid DWG hatch edge"),
+            }
+            edges.push(o.json())
+        }
+        item.array("edges",edges)
+    }
+    room=path.room
+    item.array("points",path.points)
+    if path.bent { item.array("bulges",path.bulges) }
+}

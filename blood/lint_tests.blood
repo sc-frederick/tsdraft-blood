@@ -1,0 +1,304 @@
+namespace tsdraft
+
+test "lint CAD names and text preserve the two distinct equivalence rules" {
+    let log = LintLog { diagnostics: [] }
+    let key = rule_name("Straße", mut log)
+    assert key.key == "straße"
+    assert key.audit == "strasse"
+    assert log.complete
+    assert rule_text("line\nbreak") == RULE_CONTROL
+    lint_error(mut log, LintAt { field: "layer", name: "0" }, "layer-state", RULE_FROZEN)
+    let result = LintResult { complete: log.complete, diagnostics: log.diagnostics }
+    assert lint_json(result).contains("\"layer\":\"0\"")
+}
+
+test "lint reports the size of a drawing diagnostic before a retry" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[],"entities":[
+          {"kind":"circle","center":[0,0],"radius":-1,"layer":"B","id":"c"}]}
+        """
+    let out = [0u8; 4096]
+    let n = tsdraft_lint(input, mut out)
+    assert n > 2
+    let s = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert s.contains("undefined-layer")
+    assert s.contains("radius: This value must be greater than 0")
+    assert tsdraft_lint(input, mut out[0..4]) == 4
+    assert std.bytes.load_u32_le(out,0) == n
+    assert tsdraft_lint(input, mut out[0..1]) == 0
+}
+
+test "lint checks named references and ordered paths in model space and layouts" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "blocks":[{"name":"B","entities":[{"kind":"line","layer":"0","from":[0,0],"to":[3,1]}]}],
+         "entities":[{"kind":"insert","block":"b","id":"Run","at":[0,0],"layer":"0"}],
+         "layouts":[{"name":"Sheet","paper":"ANSI A","entities":[],
+           "viewports":[{"id":"run","layer":"ABSENT","corner":[0,0],"center":[0,0],"width":3,"height":2,"ratio":0}]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 3
+    assert result.diagnostics[0].rule == "duplicate-id"
+    assert result.diagnostics[1].rule == "undefined-layer"
+    assert result.diagnostics[2].rule == "viewport"
+    assert result.diagnostics[2].item == .Some("layouts[0].viewports[0]")
+    assert result.diagnostics[2].layout == .Some("Sheet")
+    assert result.diagnostics[2].viewport == .Some(0)
+}
+
+test "lint recognizes plate geometry and a named dimension style" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "dimensionStyles":[{"name":"Shop","textHeight":0.125,"arrowSize":0.1,
+           "extensionOffset":0.04,"extensionBeyond":0.08,"textGap":0.04,"precision":3}],
+         "entities":[{"kind":"polyline","layer":"0","closed":true,"points":[[0,0],[8,0],[8,4],[0,4]]},
+          {"kind":"linear-dimension","layer":"0","style":"shop","from":[0,0],"to":[8,0],"line":[0,-0.5]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.is_empty()
+}
+
+test "lint checks DXF versions and clipped images at large rotations" {
+    let input = """
+        {"format":0,"dxf":"R12","units":"mm","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"hatch","layer":"0","loops":[]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 2
+    assert result.diagnostics[0].rule == "geometry"
+    assert result.diagnostics[1].rule == "hatch"
+    let rotated = """
+        {"format":0,"dxf":"R2018","units":"mm","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"image","layer":"0","path":"ref.png","pixels":[50,50],
+          "at":[0,0],"rotation":10000000,"width":1,"height":1,"clip":[[0,0],[1,1]]}]}
+        """
+    let checked = lint_test_input(rotated)
+    assert checked.complete
+    assert checked.diagnostics.is_empty()
+    assert !lint_test_input("{}").complete
+}
+
+priv fn lint_test_input(input: str) -> LintResult {
+    if (try std.json.Doc.parse(input)) is .Ok(doc) { return lint_model(doc) }
+    assert false
+    LintResult { complete: false, diagnostics: [] }
+}
+
+test "lint checks schedule spans, marks and hatch density" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "linetypes":[{"name":"WATER","description":"","pattern":[1,-1],
+           "marks":[{"text":"W","after":1,"height":0.1,"style":"Missing"}]}],
+         "tableStyles":[{"name":"Grid","textHeight":0.1}],
+         "entities":[{"kind":"table","layer":"0","style":"grid","at":[0,0],
+           "columns":[1,1],"rows":[[{"text":"abc","columnSpan":2},"x"]]},
+          {"kind":"hatch","layer":"0","loops":[{"points":[[0,0],[2,0],[0,1]]}],
+           "pattern":{"spacing":0.000001,"crossed":true}}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 3
+    assert result.diagnostics[0].rule == "undefined-text-style"
+    assert result.diagnostics[1].message.contains("spanned by a cell")
+    assert result.diagnostics[2].message.contains("3,000,002 lines")
+}
+
+test "lint compares ends and tangents of periodic weighted splines" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"mm","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"spline","layer":"0","degree":3,"closed":true,
+            "controlPoints":[[0,0],[1,2],[2,0],[3,2],[0,0],[1,2],[2,0]],
+            "weights":[1,2,1,2,1,2,1],"knots":[-3,-2,-1,0,1,2,3,4,5,6,7]},
+           {"kind":"spline","layer":"0","degree":3,"closed":true,
+            "controlPoints":[[0,0],[1,2],[2,0],[3,2],[0,0],[1,2],[2,1]],
+            "knots":[-3,-2,-1,0,1,2,3,4,5,6,7]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 1
+    assert result.diagnostics[0].entity == .Some(1)
+    assert result.diagnostics[0].message.contains(RULE_SPLINE_OPEN_CLOSED)
+}
+
+test "lint checks image and PDF clips in their own axes" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"image","layer":"0","path":"image.png","pixels":[64,32],
+             "width":4,"height":2,"rotation":45,"at":[0,0],"clip":[[0,0],[1,1]]},
+           {"kind":"underlay","layer":"0","path":"ref.pdf","pageSize":[17,11],
+             "scale":0.25,"at":[1,2],"rotation":-45,"clip":[[1.5,2.5],[3,2]]},
+           {"kind":"underlay","layer":"0","path":"ref.pdf","pageSize":[17,11],
+             "at":[1,2],"clip":[[0,0],[1,1],[0,0.0000001]],"invertClip":true}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 2
+    assert result.diagnostics[0].rule == "image"
+    assert result.diagnostics[0].message.contains(RULE_IMAGE_CLIP[1])
+    assert result.diagnostics[1].rule == "underlay"
+    assert result.diagnostics[1].entity == .Some(2)
+    assert result.diagnostics[1].message.contains(RULE_UNDERLAY_CLIP[2])
+}
+
+test "lint checks ordinate text placement, angular and arc length dimensions" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "dimensionStyles":[{"name":"D","textHeight":0.125,"arrowSize":0.1,"textGap":0.04,
+           "extensionOffset":0.04,"extensionBeyond":0.08,"precision":3,"suppressZeros":"trailing"}],
+         "entities":[{"kind":"angular-dimension","layer":"0","style":"D","vertex":[0,0],
+            "from":[4,0],"to":[0,4],"at":[5,5]},
+           {"kind":"arc-length-dimension","layer":"0","style":"D","center":[0,0],
+            "radius":10,"startAngle":30,"endAngle":120,"at":[0,13]},
+           {"kind":"ordinate-dimension","layer":"0","style":"D","axis":"y",
+            "origin":[0,0],"feature":[6,-5],"leaderEnd":[9,8],"textAt":[10,2]},
+           {"kind":"angular-dimension","layer":"0","style":"D","vertex":[0,0],
+            "from":[4,0],"to":[0,4],"at":[4,0]},
+           {"kind":"arc-length-dimension","layer":"0","style":"D","center":[0,0],
+            "radius":10,"startAngle":30,"endAngle":120,"at":[0,10]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 3
+    assert result.diagnostics[0].entity == .Some(2)
+    assert result.diagnostics[0].severity == "warning"
+    assert result.diagnostics[0].message.contains(RULE_ORDINATE_ACROSS)
+    assert result.diagnostics[1].message.contains(RULE_ANGULAR_ARC_ON_LINE)
+    assert result.diagnostics[2].message.contains(RULE_ARC_LENGTH_ON_ARC)
+}
+
+test "lint declines spline knot pairs needing 20-place rounding" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"spline","layer":"0","degree":1,"controlPoints":[[0,0],[1,1]],
+          "knots":[0,0,1e-23,1e-23]}]}
+        """
+    assert !lint_test_input(input).complete
+}
+
+test "lint validates nested block cells and paragraph attributes" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "tableStyles":[{"name":"Grid","textHeight":0.2}],
+         "blocks":[{"name":"Symbol","entities":[{"kind":"circle","layer":"0","center":[2,1],"radius":1}]},
+          {"name":"Group","entities":[{"kind":"insert","layer":"0","at":[1,1],"rotation":26,"block":"Symbol"}]},
+          {"name":"Tag","entities":[],"attributes":[{"tag":"NAME","kind":"paragraph","layer":"0",
+             "rotation":15,"width":2,"height":0.2,"value":"DRAIN","at":[0,0]}]}],
+         "entities":[{"kind":"table","layer":"0","style":"Grid","at":[0,0],"columns":[1,2],
+             "rows":[[{"block":"Group"},{"block":"Symbol","blockScale":0.5}]]},
+          {"kind":"insert","layer":"0","block":"Tag","at":[1,2],"scale":[-2,3],"attributes":{"NAME":"🚀"}}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 1
+    assert result.diagnostics[0].rule == "paragraph"
+    assert result.diagnostics[0].entity == .Some(1)
+    assert result.diagnostics[0].message.contains(RULE_PARAGRAPH[2])
+}
+
+test "lint checks curved shafts, style block references and block opacity" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "leaderStyles":[{"name":"Note","textHeight":0.2,"arrowSize":0.3,"gap":0.1,
+           "landing":0.5,"arrowhead":"open","block":"Device","blockConnection":"insertion"}],
+         "blocks":[{"name":"Ring","entities":[{"kind":"circle","layer":"0","center":[0,0],"radius":0.65}]},
+          {"name":"Device","attributes":[{"tag":"REF","layer":"0","value":"3","at":[0,0],"height":0.2,"rotation":0}],
+           "entities":[{"kind":"insert","layer":"0","block":"Ring","at":[0.1,0.2]},
+           {"kind":"circle","layer":"0",
+           "center":[0,0],"radius":1,"transparency":20}]}],
+         "entities":[{"kind":"leader","layer":"0","style":"Note","at":[5,4],
+            "shaft":"curved","shafts":[[[0,-2],[-5,4],[1,4],[-1,7]]],
+            "farShafts":[[[10,1]]],"attributes":{"REF":"42"}},
+           {"kind":"leader","layer":"0","style":"Note","at":[5,8],
+            "shaft":"curved","block":"Missing","shafts":[[[0,0],[0,0]]]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 3
+    assert result.diagnostics[0].rule == "entity-transparency"
+    assert result.diagnostics[0].block == .Some("Device")
+    assert result.diagnostics[1].rule == "undefined-block"
+    assert result.diagnostics[2].message.contains(RULE_LEADER_SHAFT_LENGTH)
+}
+
+test "lint composes inserted geometry before checking turned viewports" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "blocks":[{"name":"A","base":[1,2],"entities":[
+           {"kind":"insert","block":"B","at":[1,2],"rotation":-45,"layer":"0"}]},
+           {"name":"B","entities":[{"kind":"line","layer":"0","from":[0,0],"to":[10,0]}]}],
+         "entities":[{"kind":"insert","block":"a","layer":"0","at":[20,4],"rotation":45}],
+         "layouts":[{"name":"Detail","paper":"ANSI A","entities":[],
+           "viewports":[{"layer":"0","corner":[0,0],"width":2,"height":1,"center":[25,7],"ratio":1,"twist":30},
+            {"layer":"0","corner":[1,2],"width":2,"height":1,"center":[25,4],"ratio":1}]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 1
+    assert result.diagnostics[0].viewport == .Some(0)
+    assert result.diagnostics[0].message.contains("turned 30 degrees")
+}
+
+test "lint measures text and the unit box for unloaded xrefs" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "xrefs":[{"name":"Plan","path":"plan.dwg"}],
+         "entities":[{"kind":"insert","block":"Plan","layer":"0","at":[10,20]}],
+         "layouts":[{"name":"Detail","paper":"ANSI A","entities":[],
+           "viewports":[{"layer":"0","corner":[0,0],"width":2,"height":1,"center":[10,20],"ratio":1},
+            {"layer":"0","corner":[1,2],"width":2,"height":1,"center":[0,0],"ratio":1}]}]}
+        """
+    let unloaded = lint_test_input(input)
+    assert unloaded.complete
+    assert unloaded.diagnostics.len() == 1
+    assert unloaded.diagnostics[0].viewport == .Some(0)
+    let text = input.replace("\"insert\",\"block\":\"Plan\"", "\"text\",\"value\":\"Plan\",\"height\":1,\"rotation\":0")
+    let result = lint_test_input(text)
+    assert result.complete
+    assert result.diagnostics.len() == 2
+    assert result.diagnostics[0].viewport == .Some(1)
+    assert result.diagnostics[1].rule == "xref"
+}
+
+test "lint checks single-line escapes, shape marks and table fonts" {
+    assert lint_paragraph_code("1\\S1/2;")
+    assert !lint_paragraph_code("1\\S1/2")
+    assert !lint_paragraph_code("From C:\\Plans")
+    assert !lint_paragraph_code("Path \\\\Print")
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7,"linetype":"gas"}],
+         "tableStyles":[{"name":"Grid","textHeight":0.125}],
+         "linetypes":[{"name":"Gas","description":"","pattern":[1,-1],
+           "marks":[{"glyph":22,"file":"pipe.shx","scale":-1,"after":1}]}],
+         "entities":[{"kind":"table","layer":"0","style":"Grid","at":[0,0],"columns":[1],
+           "rows":[[{"text":"%%c"}]]}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 2
+    assert result.diagnostics[0].message.contains("rows[0][0]: ")
+    assert result.diagnostics[1].rule == "linetype-shape"
+    assert result.diagnostics[1].linetype == .Some("Gas")
+}
+
+test "lint sizes the stretch after a radius jog and checks placed text" {
+    let input = """
+        {"format":0,"dxf":"R2018","units":"in","layers":[{"name":"0","color":7}],
+         "dimensionStyles":[{"name":"D","textHeight":0.125,"arrowSize":0.1,"textGap":0.04,
+           "extensionOffset":0.04,"extensionBeyond":0.08,"precision":3}],
+         "entities":[{"kind":"jogged-radius-dimension","style":"D","layer":"0","center":[0,0],
+           "start":[0,2],"jog":[1,0],"point":[10,0]},
+           {"kind":"jogged-radius-dimension","style":"D","layer":"0","center":[0,0],
+           "start":[0,2],"jog":[9.8,0],"point":[10,0]},
+           {"kind":"linear-dimension","style":"D","layer":"0","from":[0,0],"to":[1,0],"line":[0,1],
+           "textAt":[2,2],"textBelow":"hole"}]}
+        """
+    let result = lint_test_input(input)
+    assert result.complete
+    assert result.diagnostics.len() == 2
+    assert result.diagnostics[0].entity == .Some(1)
+    assert result.diagnostics[0].message.contains("its jog leaves")
+    assert result.diagnostics[1].message.contains("placed measurement")
+}

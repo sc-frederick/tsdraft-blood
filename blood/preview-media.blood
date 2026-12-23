@@ -1,0 +1,172 @@
+// The read names objects but omits their dictionary and reactor handles.
+// Allocate the listed definitions of each space before its private objects,
+// after all spaces have their entity, block and table handles.
+namespace tsdraft
+
+priv struct PvMedia {
+    styles:std.BTreeMap<str,str> = std.BTreeMap.new()
+    style_order:Vec<str> = []
+    files:RwDxfMedia = RwDxfMedia {}
+    plot:bool=false
+    names:std.BTreeMap<str,str> = std.BTreeMap.new()
+    known:std.BTreeMap<str,str> = std.BTreeMap.new()
+    dictionaries:std.BTreeSet<str> = std.BTreeSet.new()
+    pending:Vec<PvMediaSpace> = []
+}
+
+priv struct PvMediaSpace {
+    plot:bool=false
+    records:std.BTreeMap<str,(str,str)> = std.BTreeMap.new()
+    order:Vec<str> = []
+    placements:Vec<(u64,u64,str)> = []
+}
+
+priv fn pv_media_space(r:std.json.DocNode,x:LeIndex,root:std.json.DocNode,mut lib:PvLibrary) fails { DrawingError } {
+    // A DXF layer references the Normal plot style. Its placeholder and
+    // default dictionary are shared across spaces. DWG omits these objects.
+    let plot=false
+    if !lib.media.plot && cad_str(r,"fileFormat")!="dwg" {
+        let layers=cad_field(root,"layers")
+        let it=layers.elems()
+        while it.next(layers) is .Some(layer) {
+            if lib.wanted.contains("layers/${author_key(cad_str(layer,"name"))}") {
+                plot=true
+                lib.media.plot=true
+                break
+            }
+        }
+    }
+    // A table or leader style is an object in a dictionary. The entity
+    // reserves its style before the dictionary reserves Standard.
+    for field in ["leaderStyles","tableStyles"] {
+        if cad_count(r,field)>0 { let _=lib.media.dictionaries.insert(field.clone()) }
+        let list=cad_field(root,field)
+        let each=list.elems()
+        while each.next(list) is .Some(row) {
+            let name=cad_str(row,"name")
+            let key="$field/${author_key(name)}"
+            if name==RW_DXF_STANDARD || x.names.contains(key) { continue }
+            if !lib.wanted.contains(key) && author_key(name)!="standard" { fail drawing_error("Missing style definition") }
+            if !lib.media.styles.contains(key) {
+                lib.media.styles.insert(key.clone(),standard_raw(row))
+                lib.media.style_order.push(key.clone())
+                if lib.wanted.contains(key) { let _=lib.seen.insert(key.clone()) }
+            }
+        }
+    }
+    if !plot && cad_count(root,"images")==0 && cad_count(root,"underlays")==0 && lib.media.styles.len()==0 { return }
+    if lib.media.pending.is_empty() {
+        rw_dxf_media_index(r,mut lib.media.files)
+        for field in ["images","underlays"] {
+            let list=cad_field(r,field)
+            if list.len()>0 { let _=lib.media.dictionaries.insert(field.clone()) }
+            let it=list.elems()
+            while it.next(list) is .Some(item) {
+                let name=cad_str(item,"name")
+                if name.is_empty() { continue }
+                let key="$field/${author_key(name)}"
+                if lib.media.known.contains(key) { fail drawing_error("Ambiguous file definition name") }
+                lib.media.names.insert(key.clone(),name.clone())
+                lib.media.known.insert(move key,cad_str(item,"handle"))
+            }
+        }
+    }
+    let names=rw_dxf_media_names(root,mut lib.media.files,mut lib.work)?
+    let space=PvMediaSpace { plot }
+    for field in ["images","underlays"] {
+        let list=cad_field(root,field)
+        let it=list.elems()
+        while it.next(list) is .Some(item) {
+            let h=le_handle(item)
+            let name=names.get_cloned(h) ?? fail drawing_error("Missing media dictionary name")
+            let key="$field/${author_key(name)}"
+            // The record writer reserves ASCII case variants. A second
+            // spelling with the same CAD key cannot bind to a different file.
+            if lib.media.names.get_cloned(key) is .Some(previous) && previous!=name {
+                fail drawing_error("Ambiguous media dictionary spelling")
+            }
+            lib.media.names.insert(key.clone(),name.clone())
+            let patch=PvPatch {}
+            patch.text("name",name)
+            space.order.push(h.clone())
+            space.records.insert(move h,(move key,patch.apply(item)))
+        }
+    }
+    lib.media.pending.push(move space)
+}
+
+priv fn pv_media_finish(mut media:PvMedia,mut v:PvPlan) fails { DrawingError } {
+    if media.pending.is_empty() { return }
+    let images:Vec<str> = []
+    let pages:Vec<str> = []
+    for space in media.pending {
+        let fresh:std.BTreeSet<str> = std.BTreeSet.new()
+        let local:std.BTreeMap<str,str> = std.BTreeMap.new()
+        let extra=if space.plot { 2u64 } else { 0u64 }
+        let defaults:Vec<str> = []
+        for (i,j,source) in space.placements {
+            if i==LE_GLOBAL {
+                if media.known.contains(source) { continue }
+                let field=if source.starts_with("leaderStyles/") { "leaderStyles" } else { "tableStyles" }
+                media.known.insert(source.clone(),v.next()?)
+                if media.dictionaries.insert(field.clone()) { extra+=1 }
+                let key="$field/standard"
+                if media.styles.contains(key) && !defaults.contains(key) { defaults.push(move key) }
+                continue
+            }
+            let handle=local.get_cloned(source) ?? ""
+            if handle.is_empty() {
+                let (key,_)=space.records.get_cloned(source) ?? fail drawing_error("Unresolved media placement")
+                handle=media.known.get_cloned(key) ?? {
+                    let next=v.next()?
+                    media.known.insert(key.clone(),next.clone())
+                    let _=fresh.insert(source.clone())
+                    let field=if key.starts_with("images/") { "images" } else { "underlays" }
+                    if media.dictionaries.insert(field.clone()) { extra+=1 }
+                    move next
+                }
+                if handle.is_empty() { fail drawing_error("File definition lacks a handle") }
+                local.insert(source.clone(),handle.clone())
+            }
+            let entity=read_json(v.spaces[i].more[j].entity)?
+            let kind=cad_str(entity.root(),"kind")
+            if kind=="image" { extra+=1 }
+            let key="${kind}s/${dx_key(handle)}"
+            let count=v.uses.get_cloned(key) ?? 0
+            v.uses.insert(move key,count+1)
+            let patch=PvPatch {}
+            patch.text("definition",handle)
+            let placed=patch.apply(entity.root())
+            v.spaces[i].more[j].entity=move placed
+        }
+        // Definition lists follow dictionary order even when the placements
+        // name them in a different order.
+        for h in space.order {
+            if !fresh.contains(h) { continue }
+            let (key,raw)=space.records.get_cloned(h) ?? fail drawing_error("Missing media record")
+            let doc=read_json(raw)?
+            let patch=PvPatch {}
+            patch.text("handle",local.get_cloned(h) ?? fail drawing_error("Missing media handle"))
+            if key.starts_with("images/") { images.push(patch.apply(doc.root())) }
+            else { pages.push(patch.apply(doc.root())) }
+        }
+        for key in defaults { if !media.known.contains(key) { media.known.insert(key.clone(),v.next()?) } }
+        for _ in 0..extra { let _=v.next()? }
+    }
+    for field in ["leaderStyles","tableStyles"] {
+        let rows:Vec<str> = []
+        let prefix="$field/"
+        for key in media.style_order {
+            if !key.starts_with(prefix) { continue }
+            let handle=media.known.get_cloned(key) ?? fail drawing_error("Unplaced dictionary style")
+            let raw=media.styles.get_cloned(key) ?? fail drawing_error("Missing dictionary entry")
+            let doc=read_json(raw)?
+            let patch=PvPatch {}
+            patch.text("handle",handle)
+            rows.push(patch.apply(doc.root()))
+        }
+        if !rows.is_empty() { v.definitions.insert(field.clone(),move rows) }
+    }
+    v.definitions.insert("images",move images)
+    v.definitions.insert("underlays",move pages)
+}

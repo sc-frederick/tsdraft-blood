@@ -1,0 +1,95 @@
+// One DrawingBuilder.hatch call. Preserve the input numbers (including
+// signed zero) in the copy. DXF rounding only affects validation.
+namespace tsdraft
+
+priv fn abhat_loop(mut out: str, points: std.json.DocNode, bulges: Option<std.json.DocNode>) fails { DrawingError } {
+    if !points.is_array() || points.len() < 2 { fail drawing_error("Invalid hatch loop") }
+    let count = points.len()
+    let it = points.elems()
+    while it.next(points) is .Some(p) {
+        if !model_tuple(p,2) || lint_far(p) { fail drawing_error("Invalid hatch point") }
+    }
+    out.push("{\"points\":")
+    out.push(standard_raw(points))
+    let curved = false
+    if bulges is .Some(sides) {
+        if !sides.is_array() || sides.len() != count { fail drawing_error("Give a bulge per hatch side") }
+        let scan = sides.elems()
+        while scan.next(sides) is .Some(side) {
+            let b = side.as_f64() ?? fail drawing_error("Invalid hatch bulge")
+            if b.abs() >= 1e100 { fail drawing_error("Hatch bulge out of range") }
+            if count == 2 && lint_written(b) != 0.0 { curved = true }
+        }
+        out.push(",\"bulges\":")
+        out.push(standard_raw(sides))
+    }
+    if count == 2 && !curved { fail drawing_error("Two hatch points need a curved side") }
+    out.push("}")
+}
+
+// The builder supplies only the definition it found, in the registered
+// spelling. Run the same line density and reach checks as drawing lint.
+priv fn abhat_pattern(n: std.json.DocNode, choice: std.json.DocNode, loops: str) -> str fails { DrawingError } {
+    let log = LintLog { diagnostics: [] }
+    let index = LintIndex {
+        r12: false, units: "", names: std.BTreeMap.new(), handles: std.BTreeMap.new(),
+        blocks: [], bases: [], boxes: [], fit_bounds: [], definitions: [], style_factors: std.BTreeMap.new(),
+        tags: [], ids: std.BTreeMap.new(), extent_cost: [], placed: [], edges: [], xrefs: [],
+        patterns: std.BTreeMap.new(), table_styles: std.BTreeMap.new(), marks: [], leader_blocks: [],
+        leader_scales: std.BTreeMap.new(), dims: std.BTreeMap.new()
+    }
+    let named = choice.get("name").is_some()
+    let name = ""
+    if named {
+        let definition = n.get("registeredPattern") ?? fail drawing_error("Unknown hatch pattern")
+        let check = ModelProblems { messages: [], remaining: 0, probing: true }
+        model_check(definition,"",.HatchPattern,0,mut check)
+        if check.overflow { fail drawing_error("Invalid hatch definition") }
+        lint_pattern(definition,mut index,mut log)
+        if !log.complete || !log.diagnostics.is_empty() { fail drawing_error("Invalid hatch pattern") }
+        name = rp_raw(definition,"name")
+    }
+    let hatch = read_json("{\"loops\":$loops}")?
+    let problem = lint_pattern_use(hatch.root(),choice,true,mut index,mut log)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    if !log.complete { fail drawing_error("Hatch pattern calculation exceeds limits") }
+    if named { return "{\"name\":$name${rp_fields(choice,["scale","angle","origin"])}}" }
+    "{\"spacing\":${rp_raw(choice,"spacing")}${rp_fields(choice,["angle","crossed","origin"])}}"
+}
+
+priv fn ab_hatch(n: std.json.DocNode) -> str fails { DrawingError } {
+    if cad_str(n,"op") != "hatch" || cad_str(n,"dxf") != "R2018" { fail drawing_error("Hatches require R2018") }
+    let args = n.get("args") ?? fail drawing_error("Missing hatch arguments")
+    let options = n.get("options") ?? fail drawing_error("Missing hatch options")
+    let layer = n.get("layer") ?? fail drawing_error("Missing hatch layer")
+    if !args.is_array() || args.len() != 1 || !options.is_object() || !layer.is_str() {
+        fail drawing_error("Invalid hatch arguments")
+    }
+    let boundary = args.at(0) ?? fail drawing_error("Missing hatch boundary")
+    if !boundary.is_array() || boundary.len() == 0 { fail drawing_error("Give a hatch at least one loop") }
+    let first = boundary.at(0) ?? fail drawing_error("Missing hatch loop")
+    let loops = "["
+    if first.is_array() {
+        abhat_loop(mut loops,boundary,.None)?
+    } else {
+        let it = boundary.elems()
+        while it.next(boundary) is .Some(ring) {
+            let points = ring.get("points") ?? fail drawing_error("Missing hatch loop points")
+            if loops.len() > 1 { loops.push(",") }
+            abhat_loop(mut loops,points,ring.get("bulges"))?
+        }
+    }
+    loops.push("]")
+    let out = "{\"kind\":\"hatch\",\"layer\":${standard_raw(layer)},\"loops\":$loops"
+    if options.get("pattern") is .Some(choice) {
+        if options.get("gradient").is_some() { fail drawing_error("Hatch cannot have both gradient and pattern") }
+        author_field(mut out,"pattern",abhat_pattern(n,choice,loops)?)
+    } else if options.get("gradient") is .Some(shade) {
+        let problem = lint_gradient(shade)
+        if !problem.is_empty() { fail drawing_error(problem) }
+        let gradient = "{\"name\":${rp_raw(shade,"name")}${rp_fields(shade,["angle","centered","colors","color","tint"])}}"
+        author_field(mut out,"gradient",gradient)
+    }
+    out.push("}")
+    out
+}

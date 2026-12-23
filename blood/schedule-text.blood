@@ -1,0 +1,150 @@
+namespace tsdraft
+
+priv fn sch_control(c: u8) -> bool { (c < 32 && c != 9) || c == 127 }
+
+// Keep the stack separator once. An escaped delimiter is literal, including
+// its backslash. A control character consumes its escape as well.
+priv fn sch_stack(value: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let divided = false
+    let i = start
+    while i < value.len() {
+        let c = value.byte(i)
+        i += 1
+        if c == ';' { break }
+        if sch_control(c) { continue }
+        if c == '\\' && i < value.len() {
+            let next = value.byte(i)
+            if !sch_control(next) { out.push_byte(c); out.push_byte(next) }
+            i += 1
+        } else if !divided && (c == '/' || c == '#' || c == '^') {
+            out.push_byte('/')
+            divided = true
+        } else { out.push_byte(c) }
+    }
+    i
+}
+
+priv fn sch_paragraph(value: str) -> str fails { DrawingError } {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        i += 1
+        if c == 10 { out.push_byte(c); continue }
+        if c == '{' || c == '}' || sch_control(c) { continue }
+        if c != '\\' { out.push_byte(c); continue }
+        if i == value.len() { break }
+        let code = value.byte(i)
+        i += 1
+        match code {
+            'P' => out.push_byte(10),
+            '~' => out.push_byte(' '),
+            '\\' | '{' | '}' => out.push_byte(code),
+            'S' => { i = sch_stack(value,i,mut out) },
+            'A' | 'C' | 'c' | 'f' | 'F' | 'H' | 'Q' | 'T' | 'W' | 'p' => {
+                while i < value.len() && value.byte(i) != ';' { i += 1 }
+                if i < value.len() { i += 1 }
+            },
+            'U' => {
+                if i+5 <= value.len() && value.byte(i) == '+' {
+                    let scalar = dx_hex4(value,i+1)
+                    if scalar == 0 && (value.byte(i+1) != 48 || value.byte(i+2) != 48 || value.byte(i+3) != 48 || value.byte(i+4) != 48) { continue }
+                    i += 5
+                    if scalar >= 0xd800 && scalar <= 0xdbff && i+7 <= value.len() &&
+                        value.byte(i) == '\\' && value.byte(i+1) == 'U' && value.byte(i+2) == '+' {
+                        let low = dx_hex4(value,i+3)
+                        if low >= 0xdc00 && low <= 0xdfff {
+                            scalar = 0x10000+(scalar-0xd800)*1024+(low-0xdc00)
+                            i += 7
+                        }
+                    }
+                    if scalar >= 0xd800 && scalar <= 0xdfff { fail sch_error("unpaired surrogate in a paragraph") }
+                    out.push_str(std.text.from_scalar(scalar))
+                }
+            },
+            _ => {
+                while i < value.len() && (value.byte(i) & 192) == 128 { i += 1 }
+            },
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? fail sch_error("invalid paragraph text")
+}
+
+priv struct SchFaces {
+    by_style: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    faces: Vec<std.bytes.Bytes> = []
+}
+
+priv fn sch_faces(read: std.json.DocNode) -> SchFaces fails { DrawingError } {
+    let fonts: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let result = SchFaces {}
+    result.faces.push(cad_face(cad_font("txt.shx")?))
+    fonts.insert("txt.shx",0)
+    let styles = cad_field(read,"textStyles")
+    let it = styles.elems()
+    while it.next(styles) is .Some(s) {
+        let key = author_key(cad_str(s,"name"))
+        if result.by_style.contains(key) { continue }
+        let name = cad_str(s,"font")
+        let index = fonts.get_cloned(name) ?? {
+            let n = if (try cad_font(name)) is .Ok(f) {
+                result.faces.push(cad_face(f))
+                result.faces.len()-1
+            } else { 0 }
+            fonts.insert(move name,n)
+            n
+        }
+        result.by_style.insert(move key,index)
+    }
+    result
+}
+
+// The same 3,000 UTF-16 units as the schedule reader. Decoration codes
+// consume the limit but do not contribute to the measured length.
+priv fn sch_length(e: std.json.DocNode, value: str, fonts: SchFaces) -> f64 {
+    let index = fonts.by_style.get_cloned(author_key(cad_str(e,"style"))) ?? 0
+    let units = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for c in value.chars() {
+        if count >= 3000 { break }
+        if c <= 65535 { units.push_u16_le(c.to_u16()); count += 1 }
+        else { units.push_u16_le(63); count += 2 }
+    }
+    let shown = std.bytes.Bytes.new()
+    let raw = units.view_of()
+    let i: u64 = 0
+    while i < raw.len() {
+        if i+6 <= raw.len() && std.bytes.load_u32_le(raw,i) == 0x00250025 {
+            let code = std.bytes.load_u16_le(raw,i+4) | 32
+            if code == 'u' || code == 'o' || code == 'k' { i += 6; continue }
+        }
+        shown.push_u16_le(std.bytes.load_u16_le(raw,i))
+        i += 2
+    }
+    let run = text_read(shown,fonts.faces[index],0,false)
+    let along = cad_num(e,"height")*cad_num(e,"widthFactor",1.0)
+    (run.advances+run.tail)*along-run.head*along
+}
+
+priv fn sch_place(e: std.json.DocNode, box: ReadBox, kind: str, fonts: SchFaces) -> GeoPoint {
+    if kind == "circle" { return cad_point(e,"center") }
+    if kind != "text" && kind != "mtext" {
+        return GeoPoint { x:(box.x0+box.x1)/2.0,y:(box.y0+box.y1)/2.0 }
+    }
+    let d = geo_direction(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let half = cad_num(e,"height")/2.0
+    if kind == "mtext" {
+        let a = cad_num(e,"attachment",1.0).trunc().max(1.0).min(9.0).to_u64()-1
+        return scene_local(cad_point(e,"at"),d,(1.0-(a%3).to_f64())*half,((a/3).to_f64()-1.0)*half)
+    }
+    if cad_str(e,"startFrom") != "alignment" {
+        let length = sch_length(e,cad_str(e,"value"),fonts)
+        if length.is_finite() { return scene_local(cad_point(e,"at"),d,length/2.0,half) }
+    }
+    let at = cad_point(e,if e.get("alignAt").is_some() { "alignAt" } else { "stored" })
+    let align = cad_str(e,"align")
+    let vertical = cad_str(e,"valign")
+    let x = if align == "right" { -half } else if align.is_empty() { half } else { 0.0 }
+    let y = if vertical == "top" { -half } else if vertical == "middle" || align == "middle" { 0.0 } else { half }
+    scene_local(at,d,x,y)
+}

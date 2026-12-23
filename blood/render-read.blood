@@ -1,0 +1,125 @@
+// Read-file rendering accepts decoded snapshots only. Neither reference
+// names nor paths in the snapshots are used for file access.
+namespace tsdraft
+
+priv fn render_read_input(doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>) fails { DrawingError } {
+    inspect_checked_read(doc)?
+    if refs.is_empty() || refs.raw().len > DRAWING_JSON_LIMIT { fail drawing_error("Expected read xrefs up to 64 MiB") }
+    let remaining: u64 = 256
+    inspect_read_refs(refs.root(),0,mut remaining)?
+    if assets is .Some(given) && (given.is_empty() || given.raw().len > DRAWING_JSON_LIMIT || !given.root().is_object()) {
+        fail drawing_error("Expected read assets up to 64 MiB")
+    }
+}
+
+// A retained empty array is a blank sheet. A missing array means the read
+// did not retain this layout. Like the worker's Set, compare names exactly.
+priv fn render_read_names(root: std.json.DocNode) -> (Vec<str>,bool) {
+    let keys: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    let layouts = cad_field(root,"layouts")
+    let scan = layouts.elems()
+    while scan.next(layouts) is .Some(layout) {
+        let name = cad_str(layout,"name")
+        let _ = keys.insert(author_record_key("layouts",name))
+        if layout.get("entities").is_some() && seen.insert(name.clone()) { names.push(move name) }
+    }
+    (move names,keys.len() != layouts.len())
+}
+
+// Scene plans require distinct CAD names. readPicture looks up the first
+// matching layout even for differing spellings. Keep those originals in
+// the scene while leaving both pictured names and the listing untouched.
+priv fn render_read_first(root: std.json.DocNode) -> str {
+    let seen: Set<str> = Set.new()
+    let sheets: Vec<str> = []
+    let layouts = cad_field(root,"layouts")
+    let scan = layouts.elems()
+    while scan.next(layouts) is .Some(layout) {
+        if seen.insert(author_record_key("layouts",cad_str(layout,"name"))) {
+            sheets.push(standard_raw(layout))
+        }
+    }
+    inspect_replace(root,"layouts",rp_array(sheets))
+}
+
+priv fn render_read_fields(space: std.json.DocNode) -> bool {
+    let entities = cad_field(space,"entities")
+    let it = entities.elems()
+    while it.next(entities) is .Some(e) {
+        if e.get("fieldText") is .Some(field) && field.is_object() { return true }
+    }
+    false
+}
+
+// Only attached drawings substitute a sheet name or file name for saved
+// field text. Follow explicit nested read maps after inspect_read_refs has
+// bounded their depth and count.
+priv fn render_read_dynamic(refs: std.json.DocNode) -> bool {
+    let items = refs.fields()
+    while items.next(refs) is .Some(entry) {
+        let read = cad_field(entry.value,"read")
+        if render_read_fields(cad_field(read,"model")) { return true }
+        for key in ["blocks","layouts"] {
+            let spaces = cad_field(read,key)
+            let it = spaces.elems()
+            while it.next(spaces) is .Some(space) { if render_read_fields(space) { return true } }
+        }
+        if entry.value.get("read").is_some() && entry.value.get("xrefs") is .Some(nested) &&
+            render_read_dynamic(nested) { return true }
+    }
+    false
+}
+
+/// Render model space without a margin, then each retained layout once in
+/// source order. The reporting layer adds the model frame and extents.
+pub fn read_pictures(doc: std.json.Doc, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    options: SceneOptions) -> DrawingPictures fails { DrawingError } {
+    if options.view.is_some() { fail drawing_error("A view selects a single picture") }
+    render_read_input(doc,refs,assets)?
+    let (names,duplicates) = render_read_names(doc.root())
+    if duplicates {
+        let first = read_json(render_read_first(doc.root()))?
+        return render_read_set(first,names,refs,assets,options)?
+    }
+    render_read_set(doc,names,refs,assets,options)?
+}
+
+priv fn render_read_set(doc: std.json.Doc, names: [str], refs: std.json.Doc,
+    assets: Option<std.json.Doc>, options: SceneOptions) -> DrawingPictures fails { DrawingError } {
+    let config = options.clone()
+    config.margin = .Some(0.0)
+    config.notes = ""
+    config.by_name = true
+    config.reading = true
+    if !names.is_empty() && render_read_dynamic(refs.root()) {
+        let pictures = DrawingPictures {}
+        pictures.model = read_picture(doc,.None,refs,assets,config)?
+        pictures.size += pictures.model.len()
+        if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+        for name in names {
+            let svg = read_picture(doc,.Some(name.clone()),refs,assets,config)?
+            pictures.size += 8 + name.len() + svg.len()
+            if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+            pictures.layouts.push(LayoutPicture { name:name.clone(), svg:move svg })
+        }
+        return move pictures
+    }
+    // Share one conversion, scene plan and set of measured bounds across
+    // all the pictures when the displayed strings are layout independent.
+    let (model,library,_) = rp_scene(doc,refs,assets,.None,config.file,config.measured)?
+    let drawing = read_json(model)?
+    let drawings = read_json(library)?
+    let unused = Plotter {}
+    scene_set(drawing,names,drawings,mut unused,assets,config,true)?
+}
+
+/// Return the unframed model and all retained layout SVGs for a geometry
+/// read. Unlike to_svg, this always uses zero margin and rejects a view.
+pub fn ReadDrawing.pictures(r: ReadDrawing, options: RenderOptions = RenderOptions {},
+    refs: ReadReferences = ReadReferences.new(), assets: str = "") -> DrawingPictures fails { DrawingError } {
+    sdk_require_geometry(r)?
+    let library = read_json(sdk_refs_json(refs))?
+    read_pictures(r.data,library,sdk_assets(assets)?,sdk_scene(r,options)?)?
+}

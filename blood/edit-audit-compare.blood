@@ -1,0 +1,171 @@
+// Compare the record spans and the links they encode separately. Changes
+// to links are allowed only when the edit accounts for their exact order.
+namespace tsdraft
+
+priv fn ea_counted(k:str) -> bool {
+    lint_has(["TABLE","#0","section AcDb:Header","section AcDb:Classes","section AcDb:AuxHeader"],k)
+}
+
+priv fn ea_references(may:EaAllowed,before:EaRecord,after:EaRecord,detached:bool) -> bool {
+    let less:Vec<str> = []
+    let dropped=false
+    for h in before.refs {
+        let key=dx_key(h)
+        if may.rewritten.contains(key) { continue }
+        if may.gone.contains(key) { dropped=true }
+        else { less.push(h.clone()) }
+    }
+    let pos=0u64
+    for h in after.refs {
+        let key=dx_key(h)
+        if may.rewritten.contains(key) || ea_new(may,key) { continue }
+        if pos>=less.len() || less[pos]!=h { return false }
+        pos+=1
+    }
+    let counted=may.adds && (ea_counted(before.key) || ea_counted(before.kind) || may.rewritten.contains(before.key))
+    pos==less.len() && (dropped || after.refs.len()>pos || counted || detached)
+}
+
+priv fn ea_definition(file:EaFile,row:EaRecord,kind:str) -> str {
+    for h in row.refs {
+        let i=file.index.get_cloned(h) ?? continue
+        if file.records[i].kind==kind && (kind!="IMAGEDEF_REACTOR" || file.records[i].owner==row.key) { return h.clone() }
+    }
+    ""
+}
+
+priv fn ea_links(may:EaAllowed,was:EaFile,now:EaFile,mut problems:Vec<str>) -> std.BTreeSet<str> {
+    let detached:std.BTreeSet<str> = std.BTreeSet.new()
+    if !may.adds { return move detached }
+    let pairs:std.BTreeSet<str> = std.BTreeSet.new()
+    for row in now.records {
+        if row.kind=="PDFDEFINITION" || row.kind=="IMAGEDEF" {
+            for ref in row.refs { let _=pairs.insert("${row.key}/$ref") }
+        }
+    }
+    for row in now.records {
+        if problems.len()>=50 { break }
+        let image=row.kind=="IMAGE"
+        if !image && row.kind!="PDFUNDERLAY" { continue }
+        let key=row.key
+        if !ea_new(may,key) && !may.rewritten.contains(key) { continue }
+        let kind=if image { "IMAGEDEF" } else { "PDFDEFINITION" }
+        let target=ea_definition(now,row,kind)
+        let reactor=if image { ea_definition(now,row,"IMAGEDEF_REACTOR") } else { key.clone() }
+        if target.is_empty() || reactor.is_empty() || !pairs.contains("$target/$reactor") {
+            problems.push("the added ${row.kind} $key and its definition lack a link")
+        }
+        if !image && may.rewritten.contains(key) {
+            let i=was.index.get_cloned(key) ?? continue
+            let old=ea_definition(was,was.records[i],kind)
+            if !old.is_empty() && old!=target {
+                if pairs.contains("$old/$key") { problems.push("the old definition $old still lists underlay $key") }
+                else { let _=detached.insert(old.clone()) }
+            }
+        }
+    }
+    move detached
+}
+
+priv fn ea_first_byte(a:[u8],b:[u8]) -> u64 {
+    let n=if a.len()<b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i]!=b[i] { return i } }
+    if a.len()!=b.len() { n } else { LE_GLOBAL }
+}
+
+// Header values occupy raw byte spans, even in legacy encodings. Skip
+// the values alone, preserving their group codes and line endings.
+priv fn ea_header(data:[u8],file:EaFile,seed:bool,vis:bool) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    if file.header_index==LE_GLOBAL { return move out }
+    let record=file.records[file.header_index]
+    let (a,b)=file.seed
+    let (c,d)=file.vis
+    let at=record.start
+    if vis && d>0 && (!seed || c<a) { out.push_bytes(data[at..c]); at=d }
+    if seed && b>0 { out.push_bytes(data[at..a]); at=b }
+    if seed && vis && d>0 && c>=a { out.push_bytes(data[at..c]); at=d }
+    out.push_bytes(data[at..record.end])
+    move out
+}
+
+priv fn ea_same_header(source:[u8],written:[u8],was:EaFile,now:EaFile,seed:bool,vis:bool) -> bool {
+    if was.header_index==LE_GLOBAL && now.header_index==LE_GLOBAL {
+        return if vis { was.retained==now.retained } else { was.header==now.header }
+    }
+    let a=ea_header(source,was,seed,vis)
+    let b=ea_header(written,now,seed,vis)
+    std.bytes.eq(a,b)
+}
+
+// Allow exactly the original BLOCK_RECORD with the requested path. The
+// frame decoder verifies the unmodified encoding before we touch the
+// string. le_reference excludes multibyte escape sequences, so the DWG
+// stores the supplied path literally.
+priv fn ea_path_only(row:EaRecord,original:[u8],copy:[u8],may:EaAllowed) -> bool fails { DrawingError } {
+    if row.kind!="BLOCK_RECORD" { return false }
+    let path=may.paths.get_cloned(row.key) ?? return false
+    let record=rw_dwg_frame(original,dw_mark_key(row.key)?,"BLOCK_RECORD")?
+    if record.value.key!="BLOCK_RECORD" || record.value.id()!=row.key ||
+        record.value.n("isXref")!=1.0 || record.value.s("name").contains("|") { return false }
+    let at=record.value.find("xrefPath")
+    if at==record.value.children.len() || record.value.children[at].text==path { return false }
+    record.value.children[at].text=move path
+    std.bytes.eq(rw_dwg_encoded(record)?,copy)
+}
+
+priv fn ea_compare(source:[u8],written:[u8],was:EaFile,now:EaFile,may:EaAllowed,edit:std.json.Doc,dwg:bool,mut problems:Vec<str>) fails { DrawingError } {
+    if may.xref && !dwg {
+        let expected=rewrite_dxf(source,edit)?
+        let at=ea_first_byte(expected,written)
+        if at!=LE_GLOBAL { problems.push("the written file is not the source with only its xrefs' paths replaced: it differs at byte $at") }
+        return
+    }
+    let detached=ea_links(may,was,now,mut problems)
+    for row in was.records {
+        if problems.len()>=50 { break }
+        let key=row.key
+        let .Some(i)=now.index.get_cloned(key) else {
+            if !may.gone.contains(key) { problems.push("the record $key is gone, and the edit does not erase it") }
+            continue
+        }
+        if may.gone.contains(key) {
+            if !may.rewritten.contains(key) { problems.push("the record $key is kept, and the edit erases it") }
+            continue
+        }
+        let copy=now.records[i]
+        let original=source[row.start..row.end]
+        let actual=written[copy.start..copy.end]
+        if std.bytes.eq(original,actual) { continue }
+        if may.xref {
+            if !ea_path_only(row,original,actual,may)? { problems.push("the record $key changed, and the edit does not change it") }
+            continue
+        }
+        if ea_moves(may,row) { continue }
+        if may.visretain && key.starts_with("#") && was.header_index!=LE_GLOBAL && was.records[was.header_index].key==key &&
+           now.header_index==i && ea_same_header(source,written,was,now,false,true) { continue }
+        if !ea_references(may,row,copy,detached.contains(key)) {
+            problems.push("the record $key changed, and the edit does not change it")
+        }
+    }
+    if may.adds && !ea_same_header(source,written,was,now,true,may.visretain) {
+        problems.push("the header changed past its \x24HANDSEED, and the edit does not change it")
+    }
+    for row in now.records {
+        if problems.len()>=50 { break }
+        let key=row.key
+        if was.index.contains(key) || ea_new(may,key) || may.adds && key.starts_with("CLASS:") { continue }
+        problems.push(if may.adds { "the record $key is new, and its handle is not one the additions give" } else { "the record $key is new, and the edit adds nothing" })
+    }
+    if problems.len()>=50 { return }
+    let i=0u64
+    for row in was.records {
+        if !now.index.contains(row.key) || may.rewritten.contains(row.key) { continue }
+        while i<now.records.len() && (!was.index.contains(now.records[i].key) || may.rewritten.contains(now.records[i].key)) { i+=1 }
+        if i>=now.records.len() || now.records[i].key!=row.key {
+            problems.push("the record ${row.key} is not in its place")
+            break
+        }
+        i+=1
+    }
+}

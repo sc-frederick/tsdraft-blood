@@ -1,0 +1,126 @@
+// DWG uses the same selection geometry as DXF. Field text is opt-in for
+// DWG. Unsupported options must be declined before emitting any output.
+namespace tsdraft
+
+pub fn import_dwg_with(input:[u8],options:std.json.Doc) -> str fails { DrawingError } {
+    let root=options.root()
+    if !root.is_object() { fail drawing_error("Expected DWG read options") }
+    let it=root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("only") || f.key_eq("blocks") { continue }
+        if !(f.key_eq("geometry") || f.key_eq("fieldText") || f.key_eq("oleObjects") || f.key_eq("olePictures")) ||
+           f.value.as_bool().is_none() {
+            fail drawing_error("Unsupported DWG read option")
+        }
+    }
+    let part=read_options(root)?
+    part.field_text=cad_bool(root,"fieldText")
+    dw_read_part(input,move part)?
+}
+
+// Scan only the requested paper viewports before the model. The main
+// pass still charges kept entities in block-table order, including the
+// current paper space, which follows model space in the DWG.
+priv fn dw_select(mut d:DwDrawing,db:DwDb,handles:[f64],styles:[str],dims:[str]) fails { DrawingError } {
+    let names:std.BTreeMap<str,str> = std.BTreeMap.new()
+    let window_read=DwDrawing { geometry:false,claimed:[] }
+    for h in handles {
+        let paper=db.object(h)?
+        if !paper.s("name").ascii_upper_str().starts_with("*PAPER_SPACE") || paper.n("layout")==0.0 { continue }
+        let layout=db.object(paper.n("layout"))?
+        let name=layout.s("name")
+        let key=author_record_key("layouts",name)
+        if !d.part.kept.contains(key) { continue }
+        if names.contains(key) { fail drawing_error("Ambiguous DWG layout") }
+        names.insert(move key,move name)
+        let space=DxSpace {}
+        for ref in paper.list("ownedEntities") {
+            let child=db.object(ref.x)?
+            if child.key!="VIEWPORT" { continue }
+            dw_view(mut window_read,mut space,child,db,db.name(child.n("layer"))?)?
+            if space.viewports.len()>1024 { fail drawing_error("Too many DWG viewport windows") }
+        }
+        for raw in space.viewports {
+            let doc=read_json(raw)?
+            d.part.viewport(doc.root())?
+        }
+    }
+    for name in d.part.requested {
+        let key=author_record_key("layouts",name)
+        let actual=names.get_view(key) ?? fail drawing_error("No DWG paper layout named $name")
+        d.part.spelled.push(std.json.encode(actual))
+    }
+    if !d.part.everything {
+        d.boxes=read_boxes(styles,dims,d.blocks)?
+        // The DWG census includes table pictures. DXF leaves them out
+        // along with dimension pictures, so restore only *T in this index.
+        for i in 0..d.boxes.keys.len() {
+            let key=d.boxes.keys[i].ascii_upper_str()
+            if !key.starts_with("*T") || !dx_picture(key) { continue }
+            let doc=read_json(d.blocks[i])?
+            let id=dx_key(cad_str(doc.root(),"handle"))
+            d.boxes.handles.insert(move id,i)
+            let name=author_key(key)
+            let at=if d.boxes.names.contains(name) { d.blocks.len() } else { i }
+            d.boxes.names.insert(move name,at)
+        }
+        d.boxes.fields=std.mem.replace(mut d.fields.reached,std.BTreeMap.new())
+    }
+}
+
+// The field interpreter has already decoded the marker and the four
+// corners. Reconstitute the frame for the shared static-picture reader
+// only when requested. Linked files are never opened.
+priv fn dw_frame_data(r:DwValue,raw:[u8],retain:bool) -> Vec<u8> fails { DrawingError } {
+    let object=r.field("object")?
+    let size=object.y.to_u64()
+    let start=object.x.to_u64()
+    let corners=r.list("corners")
+    if r.bits("mark")!=0x5580 || corners.len()!=4 || r.n("dataLength")!=(size+98).to_f64() || start+size>raw.len() {
+        fail drawing_error("Invalid DWG OLE frame")
+    }
+    for p in corners {
+        if p.x.abs()>1e15 || p.y.abs()>1e15 || p.z.abs()>1e15 { fail drawing_error("Invalid DWG OLE corner") }
+    }
+    if !retain || size<30+1536 || (size-30)%512!=0 { return [] }
+    if std.bytes.load_u32_le(raw,start+26).to_u64()!=size-30 { return [] }
+    let data=std.bytes.Bytes.with_capacity(98+size)
+    data.push_u16_le(0x5580)
+    for p in corners {
+        data.push_u64_le(p.x.to_bits())
+        data.push_u64_le(p.y.to_bits())
+        data.push_u64_le(p.z.to_bits())
+    }
+    data.push_bytes(raw[start..start+size])
+    data.into_vec()
+}
+
+@derive(Copy)
+priv struct DwSort { key:u64, handle:u64, index:u64 }
+
+// Keep entity order in the array itself. A present sort table adds a
+// parallel list, including only the geometry retained by this read.
+priv fn dw_order(db:DwDb,owner:DwValue,handles:[u64]) -> str fails { DrawingError } {
+    let link=dw_edit_link(db,owner.n("xDictionary"),"ACAD_SORTENTS")?
+    if link==0.0 { return "" }
+    let table=db.object(link)?
+    let entities=table.list("entities")
+    let keys=table.list("sortHandles")
+    if table.key!="SORTENTSTABLE" || table.n("block")!=owner.n("handle") || keys.len()!=entities.len() {
+        fail drawing_error("Invalid DWG sort table")
+    }
+    let sorts:std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for i in 0..keys.len() {
+        let h=dw_handle(entities[i].x)
+        if !sorts.contains(h) { sorts.insert(h,dw_handle(keys[i].x)) }
+    }
+    let list:Vec<DwSort> = []
+    for i in 0..handles.len() {
+        let h=handles[i]
+        list.push(DwSort { key:sorts.get_cloned(h) ?? h,handle:h,index:i })
+    }
+    list.sort_by() { a,b => if a.key==b.key { std.Ord.cmp(a.index,b.index) } else { std.Ord.cmp(a.key,b.key) } }
+    let order:Vec<str> = []
+    for item in list { order.push(std.json.encode(std.text.fmt_hex_u64_upper(item.handle,1))) }
+    dx_array(order)
+}

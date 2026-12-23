@@ -1,0 +1,193 @@
+// Apply extension data before projection so geometry, census and selections
+// agree. Claim only unique XRECORDs reached through the owner's dictionary.
+namespace tsdraft
+
+priv fn legacy_owner(db:DwDb,r:DwValue) -> f64 {
+    if r.n("entityMode")==2.0 { return db.variable("modelSpaceBlock") }
+    if r.n("entityMode")==1.0 { return db.variable("paperSpaceBlock") }
+    r.n("owner")
+}
+
+priv fn legacy_hide(mut db:DwDb,i:u64,h:f64,kind:str) -> bool {
+    let j=db.index.get_cloned(dw_handle(h)) ?? return false
+    if j==i || db.hidden.contains(j) { return false }
+    let key=db.records[j].key
+    if kind=="column" {
+        if key!="MTEXT" { return false }
+    } else if key!="LINE" && (kind!="paragraph" || (key!="ATTRIB" && key!="ATTDEF")) { return false }
+    let owner=legacy_owner(db,db.records[i])
+    if owner==0.0 || owner!=legacy_owner(db,db.records[j]) { return false }
+    db.hidden.insert(j,true)
+    true
+}
+
+priv fn legacy_attribute(mut r:DwValue,tag:str,kind:f64,body:[DwValue],styles:std.BTreeMap<str,f64>) fails { DrawingError } {
+    let p=DwValue { key:"paragraph" }
+    let style=r.n("style")
+    for g in body {
+        let name=match g.key {
+            "10"=>"insertion","11"=>"xAxis","210"=>"extrusion","41"=>"rectWidth","46"=>"rectHeight",
+            "40"=>"textHeight","71"=>"attachment","72"=>"drawingDirection","73"=>"lineSpacingStyle",
+            "44"=>"lineSpacingFactor","7"=>"styleName",_=>continue
+        }
+        if p.has(name) { continue }
+        if name=="styleName" { style=styles.get_cloned(g.text.ascii_upper_str()) ?? style }
+        p.children.push(DwValue { key:name.clone(),x:g.x,y:g.y,z:g.z })
+    }
+    if !p.has("insertion") { p.children.push(DwValue { key:"insertion" }) }
+    if !p.has("xAxis") { p.children.push(DwValue { key:"xAxis",x:1.0 }) }
+    if !p.has("extrusion") { p.children.push(DwValue { key:"extrusion",z:1.0 }) }
+    let text=legacy_join(body)?
+    let factor=r.n("widthFactor",1.0)
+    if factor!=1.0 && !text.starts_with("\\W") {
+        if factor.abs()>=1e21 { fail drawing_error("Oversize DWG width factor") }
+        text="\\W${std.text.fmt_f64_fixed(factor,4)};$text"
+    }
+    legacy_string(mut p,"text",text)
+    legacy_num(mut p,"style",style)
+    let attachment=p.n("attachment",1.0).to_i64()-1
+    let point=p.field("insertion")?
+    let mirror=r.n("extrusionIsDefault",1.0)==0.0 && r.field("extrusion")?.z<0.0
+    let flags=r.bits("dataFlags") & 61
+    legacy_num(mut r,"dataFlags",flags.to_f64())
+    legacy_num(mut r,"alignmentX",if mirror { -point.x } else { point.x })
+    legacy_num(mut r,"alignmentY",point.y)
+    legacy_num(mut r,"horizontalAlignment",if attachment>=0 { (attachment%3).to_f64() } else { 0.0 })
+    legacy_num(mut r,"verticalAlignment",if attachment>=0 && attachment<9 { (3-attachment/3).to_f64() } else { 0.0 })
+    legacy_string(mut r,"tag",tag)
+    legacy_num(mut r,"attributeType",kind)
+    legacy_put(mut r,move p)
+}
+
+priv fn legacy_paragraph(mut db:DwDb,i:u64,groups:[DwValue],styles:std.BTreeMap<str,f64>) fails { DrawingError } {
+    if groups.is_empty() || groups[0].key!="70" || (groups[0].x!=2.0 && groups[0].x!=4.0) {
+        fail drawing_error("Missing DWG paragraph type")
+    }
+    let start=for k in 0..groups.len() {
+        if groups[k].key=="1" && groups[k].text=="Embedded Object" { break k }
+    } else { fail drawing_error("Missing DWG embedded paragraph") }
+    let head=groups[0..start]
+    let tag=for g in head { if g.key=="2" { break g.text.clone() } } else { fail drawing_error("Missing DWG paragraph tag") }
+    if tag.len()>2049 { fail drawing_error("Long DWG paragraph tag") }
+    for g in head { if g.key=="340" { let _=legacy_hide(mut db,i,g.x,"paragraph") } }
+    legacy_attribute(mut db.records[i],tag,groups[0].x,groups[start+1..groups.len()],styles)?
+}
+
+priv fn legacy_clip(mut r:DwValue,groups:[DwValue]) {
+    let clip=DwValue { key:"clipPoints" }
+    let compare:Vec<DwValue> = []
+    let part=0u64
+    for g in groups {
+        if g.key=="102" {
+            part=match g.text {
+                "ACAD_INVERTEDCLIP_ROUNDTRIP"=>1,
+                "ACAD_INVERTEDCLIP_ROUNDTRIP_COMPARE"=>2,
+                _=>0
+            }
+        } else if g.key=="10" {
+            if part==1 { clip.children.push(DwValue { x:g.x,y:g.y }) }
+            if part==2 { compare.push(DwValue { x:g.x,y:g.y }) }
+        }
+    }
+    let held=r.list("clipPoints")
+    let n=held.len()
+    let m=clip.children.len()
+    if m<4 || compare.len()!=n+1 || compare[0].x!=compare[n].x || compare[0].y!=compare[n].y ||
+        clip.children[0].x!=clip.children[m-1].x || clip.children[0].y!=clip.children[m-1].y { return }
+    for k in 0..n { if held[k].x!=compare[k].x || held[k].y!=compare[k].y { return } }
+    let _=clip.children.pop() ?? return
+    legacy_num(mut r,"clipType",2.0)
+    legacy_num(mut r,"clipCount",(m-1).to_f64())
+    legacy_num(mut r,"clipMode",1.0)
+    legacy_put(mut r,move clip)
+}
+
+priv fn legacy_restore(mut db:DwDb,mut extensions:std.BTreeMap<u64,Vec<u8>>,mut left:u64) fails { DrawingError } {
+    let styles:std.BTreeMap<str,f64> = std.BTreeMap.new()
+    if !extensions.is_empty() {
+        for r in db.records {
+            if r.key=="STYLE" {
+                let name=r.s("name").ascii_upper_str()
+                if !styles.contains(name) { styles.insert(move name,r.n("handle")) }
+            }
+        }
+    }
+    let version=db.version
+    for i in 0..db.records.len() {
+        if db.records[i].key=="STYLE" || db.records[i].key=="DIMSTYLE" {
+            legacy_style_data(mut db,i)?
+        }
+        let dict=db.records[i].n("xDictionary")
+        if dict==0.0 { continue }
+        let key=db.records[i].key.clone()
+        if key!="MTEXT" && key!="ATTRIB" && key!="ATTDEF" && key!="MULTILEADER" && key!="IMAGE" && key!="WIPEOUT" { continue }
+        if db.object(dict)?.n("owner")!=db.records[i].n("handle") { fail drawing_error("Mismatched DWG extension owner") }
+        let newer=version>=21 && key=="MTEXT" && dw_edit_link(db,dict,"ACAD_MTEXT_2013_RT")?!=0.0
+        for name in ["ACAD_MTEXT_2013_RT","ACAD_MTEXT_2008_RT","ACAD_MTEXT_STRIKE_RT","ACAD_MLATT","ACAD_XREC_ROUNDTRIP"] {
+            let h=dw_edit_link(db,dict,name)?
+            if h==0.0 { continue }
+            if db.object(h)?.n("owner")!=dict { fail drawing_error("Invalid DWG round-trip owner") }
+            // R2000 omits noXDictionary. The reference does not restore
+            // this owner's paragraph or geometry in that case.
+            if version==15 { continue }
+            let groups=dw_extension(mut extensions,h,version,db.ansi,mut left)?
+            if !db.ansi && (name!="ACAD_MTEXT_2013_RT" && name!="ACAD_MTEXT_STRIKE_RT") {
+                for g in groups {
+                    if (g.key=="1" || g.key=="2" || g.key=="3" || g.key=="7" || g.key=="102") && g.x!=0.0 {
+                        db.record_warnings+=1
+                    }
+                }
+            }
+            if name=="ACAD_MLATT" && (key=="ATTRIB" || key=="ATTDEF") {
+                legacy_paragraph(mut db,i,groups,styles)?
+            } else if name=="ACAD_XREC_ROUNDTRIP" && (key=="IMAGE" || key=="WIPEOUT") {
+                legacy_clip(mut db.records[i],groups)
+            } else if name=="ACAD_XREC_ROUNDTRIP" && key=="MULTILEADER" {
+                legacy_leader(mut db.records[i],groups,version)?
+            } else if key=="MTEXT" && name=="ACAD_MTEXT_STRIKE_RT" {
+                if version>=21 {
+                    for g in groups { if g.key=="340" { let _=legacy_hide(mut db,i,g.x,"strike") } }
+                }
+            } else if key=="MTEXT" && (name=="ACAD_MTEXT_2008_RT" || name=="ACAD_MTEXT_2013_RT") {
+                if newer==(name=="ACAD_MTEXT_2013_RT") {
+                    let text=legacy_join(groups)?
+                    if !text.is_empty() { legacy_string(mut db.records[i],"text",text) }
+                }
+            } else { fail drawing_error("Unsupported DWG round-trip extension") }
+        }
+    }
+    legacy_columns(mut db)?
+}
+
+// Annotative flags and the pre-R2007 dimension linetype use separate
+// registered applications. A pair can straddle two chunks of one app.
+priv fn legacy_style_data(mut db:DwDb,i:u64) fails { DrawingError } {
+    let flags=0u64
+    let marked=false
+    let linetype=0.0
+    let next=false
+    let done=false
+    let warnings=0u64
+    let dim=db.records[i].key=="DIMSTYLE"
+    for chunk in db.records[i].list("eed") {
+        let app=db.name(chunk.x)?.ascii_upper_str()
+        if app!="ACADANNOTATIVE" && !(dim && db.version<21 && app=="ACAD_DSTYLE_DIM_LINETYPE") &&
+            !(!dim && app=="ACAD") { continue }
+        for g in chunk.children {
+            if g.key=="0" && g.x!=0.0 { warnings+=1 }
+            if app=="ACADANNOTATIVE" && g.key=="70" {
+                if flags==1 { marked=g.x==1.0 }
+                flags+=1
+            }
+            if app=="ACAD_DSTYLE_DIM_LINETYPE" && !done {
+                if next {
+                    if g.key=="5" { linetype=g.x }
+                    done=true
+                } else if g.key=="70" && g.x==380.0 { next=true }
+            }
+        }
+    }
+    db.record_warnings+=warnings
+    if marked { legacy_num(mut db.records[i],"annotative",1.0) }
+    if linetype!=0.0 { legacy_num(mut db.records[i],"DIMLTYPE",linetype) }
+}

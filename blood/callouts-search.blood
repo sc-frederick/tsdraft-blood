@@ -1,0 +1,357 @@
+namespace tsdraft
+
+priv struct CallChoice {
+    priv template: u64
+    priv tip: u64 = 0
+    priv at: GeoPoint
+    priv bend: Option<GeoPoint> = .None
+    priv turn: u64 = 0
+    priv score: f64 = 0.0
+    priv length: f64 = 0.0
+    priv angle: f64 = 0.0
+    priv order: u64 = 0
+}
+
+priv struct CallCache {
+    priv bands: Vec<Vec<CallChoice>> = []
+    priv clear: Map<str,bool> = Map.new()
+    priv legs: Map<u64,bool> = Map.new()
+    // Cache the first placed candidate that obstructed each part.
+    // Its request may still be placed in another round, but at a new spot.
+    priv spots: Map<str,(u64,u64)> = Map.new()
+    priv bends: Map<u64,(u64,u64)> = Map.new()
+    priv blocked: Map<u64,(u64,u64)> = Map.new()
+}
+
+priv fn call_rank(mut found:Vec<CallChoice>) {
+    found.sort_by() { a,b =>
+        if a.score == b.score { std.Ord.cmp(a.order,b.order) } else { scene_order(a.score,b.score) }
+    }
+}
+
+priv fn call_leads(from:GeoPoint,at:GeoPoint,t:CallTemplate,before:Option<GeoPoint>) -> bool {
+    let d = scene_minus(at,from)
+    let length = inspect_length(d)
+    if length <= 0.0 || (t.end.x != 0.0 && d.x*t.end.x <= 0.0) { return false }
+    let rise = if t.end.x == 0.0 { d.x.abs() } else { d.y.abs() }
+    if rise/length < js_sin(10.0*std.f64.PI/180.0) { return false }
+    if before is .Some(p) {
+        let b = scene_minus(from,p)
+        let n = inspect_length(b)
+        if n > 0.0 && (b.x*d.x+b.y*d.y)/(n*length) > js_cos(30.0*std.f64.PI/180.0) { return false }
+    }
+    true
+}
+
+priv fn call_spot_key(c:CallChoice) -> str { "${c.at.x.to_bits()}/${c.at.y.to_bits()}/${c.template}" }
+
+priv fn call_corners(t:CallTemplate,at:GeoPoint,rotation:f64 = 0.0) -> Vec<GeoPoint> {
+    let points: Vec<GeoPoint> = []
+    for p in t.corners { points.push(call_sum(call_rot(p,rotation),at)) }
+    points
+}
+
+priv fn call_free(mut site: CallSite,space:InspectSpace,t:CallTemplate,c:CallChoice,mut cache:CallCache) -> bool {
+    let key = call_spot_key(c)
+    if cache.clear.get_cloned(key) is .Some(known) { return known }
+    let corners = call_corners(t,c.at)
+    let end = call_sum(t.end,c.at)
+    let clear = call_clear_note(mut site,space,corners,[]) && call_clear_leg(mut site,space,c.at,end,end,end)
+    if !site.exhausted {
+        cache.clear.insert(move key,clear)
+    }
+    clear
+}
+
+priv fn call_bands(r:CallJob,unit:f64) -> u64 {
+    let tip: f64 = 0.0
+    let note: f64 = 0.0
+    for t in r.tips { tip = tip.max(t.cost) }
+    for t in r.templates { note = note.max(t.cost) }
+    ((tip+note+r.reach)/(unit/2.0)).ceil().to_u64()+1
+}
+
+// Traverse columns then rows in drawing coordinates. The open interior
+// of each annulus belongs to an earlier score band.
+priv fn call_ring(mut site: CallSite,r:CallJob,k:u64,band:u64,bending:bool,mut found:Vec<CallChoice>) {
+    let tip = r.tips[k]
+    let step = r.step
+    let low = band.to_f64()*site.unit/2.0
+    let high = low+site.unit/2.0
+    let dearest: f64 = 0.0
+    for t in r.templates { dearest = dearest.max(t.cost) }
+    let inner = if bending { 0.0 } else { (low-tip.cost-dearest).max(0.0) }
+    let radius = if bending { r.reach } else { r.reach.min(high-tip.cost) }
+    if radius < inner { return }
+    let sparse = bending || inner >= site.unit*1.5
+    let x = tip.at.x
+    let y = tip.at.y
+    let i = ((x-radius)/step).ceil().to_i64()
+    while i.to_f64()*step <= x+radius {
+        if !call_spend(mut site,1) { return }
+        let col = i
+        i += 1
+        if sparse && col%2 != 0 { continue }
+        let dx = col.to_f64()*step-x
+        let h = (radius*radius-dx*dx).max(0.0).sqrt()
+        let hole = if inner > dx.abs() { (inner*inner-dx*dx).sqrt() } else { -1.0 }
+        let j = ((y-h)/step).ceil().to_i64()
+        while j.to_f64()*step <= y+h {
+            let row = j
+            j += 1
+            if hole > 0.0 && row.to_f64() > (y-hole)/step && row.to_f64() < (y+hole)/step { continue }
+            if sparse && row%2 != 0 { continue }
+            if !call_spend(mut site,r.templates.len()) { return }
+            let at = GeoPoint { x:col.to_f64()*step,y:row.to_f64()*step }
+            let d = inspect_distance(at,tip.at)
+            for m in 0..r.templates.len() {
+                let t = r.templates[m]
+                let length = d+t.landing
+                let score = tip.cost+t.cost+length
+                if !bending {
+                    if score < low || score >= high || d < (site.unit/4.0).min((r.reach-t.landing)/2.0) || length > r.reach { continue }
+                    if !call_leads(tip.at,at,t,.None) { continue }
+                }
+                if found.len() >= 500000 { site.log.capped = true; site.exhausted = true; return }
+                let order = found.len()
+                found.push(CallChoice { order,at,tip:k,template:m,length,score })
+            }
+        }
+    }
+}
+
+priv fn call_bends(mut site:CallSite,space:InspectSpace,r:CallJob,mut cache:CallCache,mut found:Vec<CallChoice>) {
+    let free: Vec<CallChoice> = []
+    let seen: std.Set<str> = std.Set.new()
+    let tips: Vec<u64> = []
+    for k in 0..r.tips.len() {
+        if !r.tips[k].free { continue }
+        tips.push(k)
+        let spots: Vec<CallChoice> = []
+        call_ring(mut site,r,k,0,true,mut spots)
+        for c in spots {
+            if site.exhausted { return }
+            if seen.insert(call_spot_key(c)) && call_free(mut site,space,r.templates[c.template],c,mut cache) { free.push(c.clone()) }
+        }
+        if tips.len() == 2 { break }
+    }
+    let serial:u64 = 0
+    for k in tips {
+        let tip = r.tips[k]
+        for leg in [site.unit/4.0,site.unit*0.75,site.unit*1.5] {
+            if leg >= r.reach { continue }
+            for turn in 0..12 {
+                serial += 1
+                let bend = cad_shift(tip.at,cad_vector(turn.to_f64()*2.0*std.f64.PI/12.0),leg)
+                if !call_clear_leg(mut site,space,tip.at,bend,tip.at,tip.at) { continue }
+                for spot in free {
+                    if !call_spend(mut site,1) { return }
+                    let t = r.templates[spot.template]
+                    let d = inspect_distance(spot.at,bend)
+                    let length = leg+d+t.landing
+                    if d < (site.unit/4.0).min((r.reach-t.landing)/2.0) || length > r.reach { continue }
+                    if !call_leads(bend,spot.at,t,.Some(tip.at)) { continue }
+                    if found.len() >= 500000 { site.log.capped = true; site.exhausted = true; return }
+                    let order = found.len()
+                    found.push(CallChoice { order,template:spot.template,at:spot.at,tip:k,bend:.Some(bend),turn:serial,length,
+                        score:tip.cost+t.cost+site.unit/4.0+length })
+                }
+            }
+        }
+    }
+}
+
+priv fn call_band(mut site:CallSite,space:InspectSpace,r:CallJob,band:u64,bent:bool,mut cache:CallCache) {
+    if band < cache.bands.len() { return }
+    let found: Vec<CallChoice> = []
+    if bent { call_bends(mut site,space,r,mut cache,mut found) }
+    else {
+        for i in 0..r.tips.len() {
+            if r.tips[i].free { call_ring(mut site,r,i,band,false,mut found) }
+            if site.exhausted { break }
+        }
+    }
+    if call_spend(mut site,found.len()) { call_rank(mut found) }
+    cache.bands.push(move found)
+}
+
+priv fn call_crowd(mut site:CallSite,space:InspectSpace,r:CallJob,mut cache:CallCache) -> u64 {
+    let seen:std.Set<str> = std.Set.new()
+    let sample:Vec<CallChoice> = []
+    for band in 0..call_bands(r,site.unit) {
+        call_band(mut site,space,r,band,false,mut cache)
+        for i in 0..cache.bands[band].len() {
+            if !call_spend(mut site,1) { return 0 }
+            let c = cache.bands[band][i]
+            if seen.insert(call_spot_key(c)) { sample.push(c.clone()) }
+            if sample.len() >= 128 { break }
+        }
+        if site.exhausted || sample.len() >= 128 { break }
+    }
+    let count:u64 = 0
+    for c in sample {
+        if site.exhausted { break }
+        if call_free(mut site,space,r.templates[c.template],c,mut cache) { count += 1 }
+    }
+    count
+}
+
+priv fn call_tip_ok(mut site:CallSite,tip:GeoPoint,laid:[CallLaid]) -> bool {
+    if !call_spend(mut site,laid.len()) { return false }
+    for other in laid { if call_apart(tip,other.corners) < site.gap { return false } }
+    true
+}
+
+// A polyline touching a drawn end would join the chain. A bend of a
+// chain already on the drawing would become a branch.
+priv fn call_shared(mut site:CallSite,tip:GeoPoint,laid:[CallLaid]) -> bool {
+    if !site.lines { return false }
+    if site.ends.contains(inspect_xy(tip)) || !call_spend(mut site,laid.len()) { return true }
+    let p = cad_rounded(tip)
+    for other in laid {
+        if other.path.is_empty() { continue }
+        for i in [0u64,other.path.len()-1] {
+            let q = cad_rounded(other.path[i])
+            if q.x == p.x && q.y == p.y { return true }
+        }
+    }
+    false
+}
+
+priv fn call_nearest(mut site:CallSite,space:InspectSpace,p:GeoPoint,laid:[CallLaid]) -> str {
+    let each = site.unit/64.0
+    for i in 1..=64 {
+        for k in 0..16 {
+            let u = cad_vector(k.to_f64()*2.0*std.f64.PI/16.0)
+            let at = GeoPoint { x:p.x+u.x*i.to_f64()*each,y:p.y+u.y*i.to_f64()*each }
+            if !call_spend(mut site,laid.len()) { return "" }
+            let clear = call_clear_tip(mut site,space,at)
+            if clear {
+                for other in laid { if call_apart(at,other.corners) < site.gap { clear = false; break } }
+            }
+            if clear {
+                let away = model_number((i.to_f64()*each*100.0).ceil()/100.0)
+                let inches = model_number((i.to_f64()*1000.0/64.0).ceil()/1000.0)
+                return "; the nearest point clear of them is about $away drawing units away, $inches in on paper: `within` that or more may place it"
+            }
+            if site.exhausted { return "" }
+        }
+    }
+    "; no point within 1 in on paper of it is clear of them"
+}
+
+priv fn call_room(r: CallJob) -> CallLaid {
+    let within = if r.fixed && r.within == 0.0 { "`within`, " } else { "" }
+    let prefix = "no clear place within ${model_number(r.inches)} in on paper of its tip, along the leader through its landing, straight, bent once or routed with up to 3 bends"
+    let why = if r.extend && r.inches > 3.0 { "$prefix, at a reach the search lengthened by itself: try it again with ${within}`maxLines` or its note split" }
+        else { "$prefix: try it again with a longer `reachInches`, ${within}`maxLines` or its note split" }
+    call_failed(r,"no-room",why)
+}
+
+priv fn call_still(by:Option<(u64,u64)>,present:[u64]) -> bool {
+    let .Some((index,choice)) = by else { return false }
+    present[index] == choice
+}
+
+priv fn call_one(mut site:CallSite,space:InspectSpace,r:CallJob,mut cache:CallCache,laid:[CallLaid],later:[GeoPoint]) -> CallLaid {
+    let use_tip:Vec<bool> = []
+    let any = false
+    for tip in r.tips {
+        let ok = tip.free && call_tip_ok(mut site,tip.at,laid)
+        use_tip.push(ok)
+        if ok { any = true }
+    }
+    if site.exhausted { return call_limit(r,site) }
+    if !any {
+        let what = if !r.fixed { "every point tried along its path is" }
+            else if r.tips.len() > 1 { "its tip, and every point tried within `within` of it, is" } else { "its tip is" }
+        let nearest = if r.fixed { call_nearest(mut site,space,r.tips[0].at,laid) } else { "" }
+        return call_failed(r,"tip-on-text","$what within 5/128 in (1/32 in and a margin) on paper of a text$nearest")
+    }
+    if site.lines {
+        let unshared = false
+        for i in 0..r.tips.len() {
+            if use_tip[i] && call_shared(mut site,r.tips[i].at,laid) { use_tip[i] = false }
+            if use_tip[i] { unshared = true }
+        }
+        if site.exhausted { return call_limit(r,site) }
+        if !unshared {
+            let what = if r.tips.len() > 1 { "its tip, and every point tried for it, is" } else { "its tip is" }
+            return call_failed(r,"no-room","$what where another leader drawn as lines ends, which would join the two as one leader: give it `within`, or draw the callouts as multileaders")
+        }
+    }
+    // A covered tip returns immediately, before paying for the tips
+    // still to come. Only nearby reservations cost work per candidate.
+    let near:Vec<GeoPoint> = []
+    if later.len() > 0 {
+        if !call_spend(mut site,later.len()) { return call_limit(r,site) }
+        let origin = r.tips[0].at
+        let offset:f64 = 0.0
+        for t in r.tips { offset = offset.max(inspect_distance(t.at,origin)) }
+        let far = offset+r.reach+r.radius+site.gap
+        for p in later { if inspect_distance(p,origin) <= far { near.push(p) } }
+    }
+    let bands = call_bands(r,site.unit)
+    let present:Vec<u64> = Vec.filled(site.used.len(),0)
+    for other in laid { present[other.index] = other.choice }
+    for band in 0..=bands {
+        call_band(mut site,space,r,band,band == bands,mut cache)
+        for i in 0..cache.bands[band].len() {
+            if !call_spend(mut site,1) { return call_limit(r,site) }
+            let c = cache.bands[band][i].clone()
+            if !use_tip[c.tip] { continue }
+            let t = r.templates[c.template]
+            let key = call_spot_key(c)
+            // The stable band and sorted index identify this exact candidate.
+            let id = (band << 32)+i+1
+            if call_still(cache.spots.get_cloned(key),present) ||
+                call_still(cache.blocked.get_cloned(id),present) ||
+                !call_free(mut site,space,t,c,mut cache) { continue }
+            if c.turn != 0 && call_still(cache.bends.get_cloned(c.turn),present) { continue }
+            let tip = r.tips[c.tip].at
+            let end = call_sum(t.end,c.at)
+            let corners = call_corners(t,c.at)
+            let skip = false
+            if !near.is_empty() && !call_spend(mut site,near.len()) { return call_limit(r,site) }
+            for p in near { if call_apart(p,corners) < site.gap { skip = true; break } }
+            if skip { continue }
+            let by = call_note_laid(mut site,corners,laid)
+            if by.is_none() { by = call_leg_laid(mut site,c.at,end,tip,end,laid) }
+            if by is .Some(other) {
+                if site.exhausted { return call_limit(r,site) }
+                cache.spots.insert(move key,other)
+                continue
+            }
+            let shaft:Vec<GeoPoint> = [tip]
+            let from = tip
+            if c.bend is .Some(b) {
+                if call_leg_laid(mut site,tip,b,tip,tip,laid) is .Some(other) {
+                    if site.exhausted { return call_limit(r,site) }
+                    cache.bends.insert(c.turn,other)
+                    continue
+                }
+                shaft.push(b)
+                from = b
+            }
+            if call_leg_laid(mut site,from,c.at,tip,end,laid) is .Some(other) {
+                if site.exhausted { return call_limit(r,site) }
+                cache.blocked.insert(id,other)
+                continue
+            }
+            let free = if cache.legs.get_cloned(id) is .Some(ok) { ok } else {
+                let ok = call_clear_leg(mut site,space,from,c.at,tip,end) &&
+                    (c.bend.is_none() || call_clear_leg(mut site,space,tip,from,tip,end))
+                if site.exhausted { return call_limit(r,site) }
+                cache.legs.insert(id,ok)
+                ok
+            }
+            if free {
+                let result = call_result(r,t,c,shaft,corners,site.unit)
+                result.choice = id
+                return result
+            }
+        }
+        if site.exhausted { return call_limit(r,site) }
+    }
+    call_room(r)
+}

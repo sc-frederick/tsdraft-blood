@@ -1,0 +1,229 @@
+namespace tsdraft
+
+priv fn cad_empty() -> GeoBox {
+    let inf = std.f64.INFINITY
+    GeoBox { low: GeoPoint { x: inf, y: inf }, high: GeoPoint { x: -inf, y: -inf } }
+}
+
+priv fn cad_readable(v: f64) -> f64 { std.f64.max(-9.999999999999998e99, std.f64.min(9.999999999999998e99, v)) }
+
+@derive(Copy)
+priv struct CadMatrix {
+    priv a: f64, priv b: f64, priv c: f64, priv d: f64, priv x: f64, priv y: f64,
+}
+
+priv fn cad_matrix(at: GeoPoint, scale: GeoPoint, angle: f64, base: GeoPoint) -> CadMatrix {
+    let dir = cad_vector(angle * std.f64.PI / 180.0)
+    let a = scale.x * dir.x
+    let b = scale.x * dir.y
+    let c = -scale.y * dir.y
+    let d = scale.y * dir.x
+    CadMatrix { a, b, c, d, x: at.x - a*base.x - c*base.y, y: at.y - b*base.x - d*base.y }
+}
+
+priv fn cad_map(m: CadMatrix, p: GeoPoint) -> GeoPoint {
+    GeoPoint { x: m.a*p.x + m.c*p.y + m.x, y: m.b*p.x + m.d*p.y + m.y }
+}
+
+priv fn cad_compose(m: CadMatrix, n: CadMatrix) -> CadMatrix {
+    CadMatrix { a: m.a*n.a + m.c*n.b, b: m.b*n.a + m.d*n.b, c: m.a*n.c + m.c*n.d, d: m.b*n.c + m.d*n.d,
+        x: m.a*n.x + m.c*n.y + m.x, y: m.b*n.x + m.d*n.y + m.y }
+}
+
+priv struct CadInsert {
+    priv index: u64,
+    priv matrix: CadMatrix,
+    priv attrs: GeoBox,
+    // What its attributes of paragraph text draw, in the block that holds the insert.
+    priv notes: GeoBox = cad_empty(),
+}
+
+priv struct CadSpace {
+    priv box: GeoBox,
+    priv children: Vec<CadInsert>,
+    priv views: GeoBox,
+    priv empty: bool,
+    priv nested: bool,
+    // An external reference, which draws nothing here and enters no block.
+    priv outside: bool = false,
+    priv deferred: Vec<u64> = [],
+    // What a block's attributes draw at an insert at the origin, for the
+    // cells of tables that hold the block.
+    priv tagged: Option<GeoBox> = .None,
+}
+
+// Compose placements before mapping each block's own bounds. No recursion
+// through input references, and no repeated scan of a block's vertices.
+priv fn CadSpace.bounds(s: CadSpace, blocks: [CadSpace], sheet: bool, mut walks: BlockWalks) -> GeoBox fails { DrawingError } {
+    let box = s.box
+    for child in s.children {
+        if !walk_place(mut walks, blocks, child, mut box)? { fail drawing_error("R2018 block walk limit exceeded") }
+    }
+    if box.low.x > box.high.x && (!sheet || !s.empty) {
+        box = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
+    }
+    if s.views.low.x <= s.views.high.x { cad_include(mut box, s.views.low); cad_include(mut box, s.views.high) }
+    if box.low.x > box.high.x { return GeoBox { low: GeoPoint { x: 1e20, y: 1e20 }, high: GeoPoint { x: -1e20, y: -1e20 } } }
+    GeoBox { low: GeoPoint { x: cad_readable(box.low.x), y: cad_readable(box.low.y) },
+        high: GeoPoint { x: cad_readable(box.high.x), y: cad_readable(box.high.y) } }
+}
+
+priv fn cad_write_open_block(mut w: CadFile, begin: str, owner: str, name: str, paper: bool,
+    flags: u8 = 0, base: GeoPoint = GeoPoint { x: 0.0, y: 0.0 }, path: str = "") {
+    cad_write_byte(mut w, 32)
+    cad_write_name(mut w, begin)
+    cad_write_name(mut w, owner)
+    cad_write_byte(mut w, cad_flag(paper, 1))
+    cad_write_name(mut w, name)
+    cad_write_byte(mut w, flags)
+    cad_write_point(mut w, base)
+    cad_write_string(mut w, cad_escape(path))
+    w.capacity += 320 + name.len()
+}
+
+priv fn cad_write_close_block(mut w: CadFile, end: str, owner: str, paper: bool) {
+    cad_write_byte(mut w, 33)
+    cad_write_name(mut w, end)
+    cad_write_name(mut w, owner)
+    cad_write_byte(mut w, cad_flag(paper, 1))
+}
+
+priv fn cad_write_space(mut w: CadFile, root: std.json.DocNode, p: CadPlan, n: std.json.DocNode,
+    owner: str, paper: bool, views: GeoBox, measuring: bool = false) -> CadSpace fails { DrawingError } {
+    let space = CadSpace { box: cad_empty(), children: [], views, nested: !paper && owner != "5", empty: cad_count(n, "entities") == 0,
+        outside: n.get("entities").is_none() }
+    if space.nested && p.table_styles.len() > 0 && cad_count(n, "attributes") > 0 { space.tagged = .Some(cad_tag_box(p, n)?) }
+    let list = cad_field(n, "entities")
+    let it = list.elems()
+    let index: u64 = 0
+    while it.next(list) is .Some(e) {
+        cad_write_byte(mut w, 0)
+        cad_write_name(mut w, owner)
+        cad_write_byte(mut w, cad_flag(paper, 1))
+        cad_write_word(mut w, w.seed)
+        cad_write_entity(mut w, root, p, e, owner, index, mut space, measuring)?
+        index += 1
+        cad_write_check(w)?
+    }
+    space
+}
+
+priv fn cad_write_paper_space(mut w: CadFile, root: std.json.DocNode, p: CadPlan, n: std.json.DocNode, i: u64) -> CadSpace fails { DrawingError } {
+    let views = cad_write_views(mut w, p, p.sheets[i], n)?
+    cad_write_space(mut w, root, p, n, p.sheets[i].record, true, views)?
+}
+
+priv fn cad_write_spaces(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) -> Vec<GeoBox> fails { DrawingError } {
+    cad_write_byte(mut w, 46)
+    let begin = cad_write_take(mut w)
+    let end = cad_write_take(mut w)
+    cad_write_open_block(mut w, begin, "5", "*Model_Space", false)
+    cad_write_close_block(mut w, end, "5", false)
+    let paper_begin = cad_write_take(mut w)
+    let paper_end = cad_write_take(mut w)
+    if p.sheets.is_empty() {
+        cad_write_open_block(mut w, paper_begin, "6", "*Paper_Space", true)
+        cad_write_close_block(mut w, paper_end, "6", true)
+    }
+    let layouts = cad_field(root, "layouts")
+    let it = layouts.elems()
+    let later: Vec<CadSpace> = []
+    for i in 0..p.sheets.len() {
+        let layout = it.next(layouts) ?? root
+        let s = p.sheets[i]
+        cad_write_open_block(mut w, s.begin, s.record, s.block, true)
+        if i > 0 { later.push(cad_write_paper_space(mut w, root, p, layout, i)?) }
+        cad_write_close_block(mut w, s.end, s.record, true)
+    }
+    let blocks: Vec<CadSpace> = []
+    for b in p.blocks {
+        let cursor = b.cursor
+        let list = cad_field(root, if b.xref { "xrefs" } else { "blocks" })
+        let n = cursor.next(list) ?? root
+        let path = cad_str(n, "path")
+        if b.xref { author_path(path, true)? }
+        let flags: u8 = if b.xref { if cad_bool(n, "attach") { 4 } else { 12 } }
+            else { cad_flag(cad_count(n, "attributes") > 0, 2) }
+        cad_write_open_block(mut w, b.begin, b.record, b.name, false, flags, b.base, path)
+        blocks.push(cad_write_space(mut w, root, p, n, b.record, false, cad_empty())?)
+        cad_write_definitions(mut w, n, b, p)?
+        cad_write_close_block(mut w, b.end, b.record, false)
+    }
+    cad_check_graph(blocks)?
+    if !p.grids.is_empty() {
+        cad_grids(mut w, root, mut p, blocks, false)?
+        // Second and later paper spaces precede the named blocks. Complete
+        // their table records only after all symbol extents are available.
+        if !w.deferred.is_empty() {
+            let data = std.mem.replace(mut w.data, std.bytes.Bytes.new())
+            let bytes = data.view_of()
+            let at: u64 = 0
+            for (offset, i) in w.deferred {
+                w.data.push_bytes(bytes[at..offset])
+                w.data.push_bytes(p.grids[i].data)
+                at = offset
+            }
+            w.data.push_bytes(bytes[at..bytes.len()])
+        }
+    }
+    w.data.push_bytes(p.picture_data)
+    cad_write_byte(mut w, 46)
+    let model = cad_write_space(mut w, root, p, root, "5", false, cad_empty())?
+    let walks = BlockWalks { left: walk_limit(root), cells: walk_cells(root, p, blocks)? }
+    let boxes: Vec<GeoBox> = [model.bounds(blocks, false, mut walks)?]
+    if layouts.at(0) is .Some(first) {
+        let space = cad_write_paper_space(mut w, root, p, first, 0)?
+        boxes.push(space.bounds(blocks, true, mut walks)?)
+    }
+    for i in 0..later.len() {
+        for k in 0..later[i].deferred.len() {
+            let j = later[i].deferred[k]
+            cad_include(mut later[i].box, p.grids[j].bounds.low)
+            cad_include(mut later[i].box, p.grids[j].bounds.high)
+        }
+        boxes.push(later[i].bounds(blocks, true, mut walks)?)
+    }
+    boxes
+}
+priv fn cad_include(mut b: GeoBox, pt: GeoPoint) {
+    b.low.x = std.f64.min(b.low.x, pt.x)
+    b.low.y = std.f64.min(b.low.y, pt.y)
+    b.high.x = std.f64.max(b.high.x, pt.x)
+    b.high.y = std.f64.max(b.high.y, pt.y)
+}
+
+// Inspect definitions once even if no insert reaches them. Counting incoming
+// references detects a cycle without expanding shared subgraphs or recursing.
+priv fn cad_check_graph(blocks: [CadSpace]) fails { DrawingError } {
+    let incoming: Vec<u64> = Vec.filled(blocks.len(), 0)
+    for b in blocks {
+        for child in b.children { incoming[child.index] += 1 }
+    }
+    let ready: Vec<u64> = []
+    for i in 0..blocks.len() { if incoming[i] == 0 { ready.push(i) } }
+    let seen: u64 = 0
+    loop {
+        let i = ready.pop() ?? break
+        seen += 1
+        for child in blocks[i].children {
+            incoming[child.index] -= 1
+            if incoming[child.index] == 0 { ready.push(child.index) }
+        }
+    }
+    if seen != blocks.len() { fail drawing_error("Cyclic block reference") }
+}
+
+
+// A cell contains an insert at the origin, so measure from the block's
+// base and compose nested transforms before taking the enclosing box. Each
+// call reads the nested blocks again, so it takes only so many of them.
+priv fn cad_symbol_box(b: CadBlock, index: u64, blocks: [CadSpace], mut budget: u64) -> GeoBox fails { DrawingError } {
+    let zero = GeoPoint { x: 0.0, y: 0.0 }
+    let matrix = cad_matrix(zero, GeoPoint { x: 1.0, y: 1.0 }, 0.0, b.base)
+    let placed = CadInsert { index, matrix, attrs: cad_empty() }
+    let symbol = CadSpace { box: blocks[index].tagged ?? cad_empty(), children: [placed], views: cad_empty(), nested: false, empty: true }
+    let walks = BlockWalks { left: budget, most: 256 }
+    let box = symbol.bounds(blocks, true, mut walks)?
+    budget = walks.left
+    if box.low.x > box.high.x { GeoBox { low: zero, high: zero } } else { box }
+}

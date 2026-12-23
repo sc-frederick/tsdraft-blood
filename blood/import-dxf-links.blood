@@ -1,0 +1,103 @@
+namespace tsdraft
+
+// The first matrix following the optional front distance takes coordinates
+// in the clip's plane to the local coordinates of the inserted block.
+priv fn dx_spatial(r: DxRecord) -> str {
+    let count = r.n(70)
+    if count < 2.0 || count > 4096.0 || r.n(71,1.0) == 0.0 ||
+        r.n(210) != 0.0 || r.n(220) != 0.0 || r.n(230,1.0) <= 0.0 { return "" }
+    let origin = GeoPoint { x:r.n(11), y:r.n(21) }
+    let points: Vec<GeoPoint> = []
+    let m: Vec<f64> = []
+    let front = r.n(72) == 1.0
+    for i in 0..r.groups.len() {
+        let g = r.groups[i]
+        if g.code == 10 && points.len() < 4096 {
+            let y = if i+1 < r.groups.len() && r.groups[i+1].code == 20 { dx_num(r.groups[i+1].value) } else { 0.0 }
+            points.push(GeoPoint { x:dx_num(g.value)+origin.x, y:y+origin.y })
+        } else if g.code == 40 && m.len() < 12 {
+            if front { front = false } else { m.push(dx_num(g.value)) }
+        }
+    }
+    if points.len().to_f64() != count { return "" }
+    if points.len() == 2 {
+        let a = points[0]
+        let b = points[1]
+        points[1] = GeoPoint { x:b.x, y:a.y }
+        points.push(b)
+        points.push(GeoPoint { x:a.x, y:b.y })
+    }
+    let outline: Vec<str> = []
+    for p in points {
+        if m.len() != 12 { outline.push(dx_xy(p.x,p.y)); continue }
+        let x = m[0]*p.x+m[1]*p.y+m[3]
+        let y = m[4]*p.x+m[5]*p.y+m[7]
+        if !x.is_finite() || !y.is_finite() { return "" }
+        outline.push(dx_xy(x,y))
+    }
+    "{\"outline\":${dx_array(outline)}}"
+}
+
+priv fn dx_clip(r: DxRecord, s: DxSymbols) -> str {
+    if !r.has(102) { return "" }
+    let dict = r.section("{ACAD_XDICTIONARY",102).handle(360)
+    let filter = s.lookup("ACAD_FILTER",dict)
+    let spatial = s.lookup("SPATIAL",filter)
+    s.lookup("CLIP",spatial)
+}
+
+// Read in place: copying this subclass would duplicate up to 800k
+// groups, including every handle, on each pass through the file.
+priv fn dx_sort_owner(table: DxRecord) -> str {
+    let active = false
+    for g in table.groups {
+        if g.code == 100 { active = g.value == "AcDbSortentsTable" }
+        if active && g.code == 330 { return dx_key(dx_handle(g.value.trim())) }
+    }
+    ""
+}
+
+priv fn dx_sort_table(mut s: DxSymbols, table: DxRecord) {
+    let owner = dx_sort_owner(table)
+    if !s.names.contains("BLOCK_RECORD:$owner") { return }
+    s.names.insert("ORDER:$owner","")
+    let active = false
+    for i in 1..table.groups.len() {
+        if s.sort_entries >= 400000 { break }
+        let prior = table.groups[i-1]
+        if prior.code == 100 { active = prior.value == "AcDbSortentsTable" }
+        if !active || prior.code != 331 || table.groups[i].code != 5 { continue }
+        let entity = dx_key(dx_handle(table.groups[i-1].value.trim()))
+        let key = dx_key(dx_handle(table.groups[i].value.trim()))
+        if entity.is_empty() || key.is_empty() { continue }
+        s.sort_entries += 1
+        let slot = "SORT:$owner:$entity"
+        if !s.names.contains(slot) { s.names.insert(move slot, move key) }
+    }
+}
+
+priv struct DxSortEntry { handle:str, key:str, index:u64 }
+
+// Order just the retained geometry. Keep the original spelling of each
+// handle, using canonical hexadecimal magnitude and file order to sort.
+priv fn dx_draw_order(mut o: DxJson, s: DxSymbols, name: str, entities: [str]) fails { DrawingError } {
+    let owner = dx_key(s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") ?? return)
+    if !s.names.contains("ORDER:$owner") { return }
+    let list: Vec<DxSortEntry> = []
+    for i in 0..entities.len() {
+        let doc = read_json(entities[i])?
+        let handle = cad_str(doc.root(),"handle")
+        if handle.is_empty() { continue }
+        let id = dx_key(handle)
+        let key = s.names.get_cloned("SORT:$owner:$id") ?? id.clone()
+        list.push(DxSortEntry { handle:move handle, key:move key, index:i })
+    }
+    list.sort_by() { a,b =>
+        if a.key.len() != b.key.len() { std.Ord.cmp(a.key.len(),b.key.len()) }
+        else if a.key != b.key { std.Ord.cmp(a.key,b.key) }
+        else { std.Ord.cmp(a.index,b.index) }
+    }
+    let order: Vec<str> = []
+    for item in list { order.push(std.json.encode(item.handle)) }
+    o.array("drawOrder",order)
+}

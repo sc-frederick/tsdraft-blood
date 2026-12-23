@@ -3,7 +3,7 @@
 // job's sheets with every copy in place, so the command runs it once the copies are made. Each
 // compares with the source as it was, so a defect the firm's file already had is told from a new
 // one.
-import { isKeyed, isNumber, isString, type Json } from "../guards.ts";
+import { isKeyed, isNumber, isString } from "../guards.ts";
 import type { DrawingRead, ReadPart, ReadXref } from "../read/model.ts";
 import { DxfDocumentReader, type DxfDocument } from "../read/document.ts";
 import { readDXFDocument } from "../read/dxf.ts";
@@ -307,39 +307,6 @@ type ReadContent = Omit<DrawingRead, "sha256" | "bytes">;
 
 /** A read as the checks hold a copy's to its source's, as `content` below gives it. */
 type CopyContent = Omit<ReadContent, "otherFields">;
-
-/** The first place two reads, or their JSON, differ, as a path, or undefined when they agree. */
-export function firstDifference(
-  a: ReadContent | Json,
-  b: ReadContent | Json,
-  at = "read",
-): string | undefined {
-  const stack: [unknown, unknown, string][] = [[a, b, at]];
-
-  while (stack.length > 0) {
-    const [x, y, path] = stack.pop()!;
-
-    if (Object.is(x, y)) continue;
-
-    if (!isKeyed(x) || !isKeyed(y)) return `${path}: ${String(x)} and ${String(y)}`;
-
-    if (Array.isArray(x) !== Array.isArray(y)) return `${path}: a list and not a list`;
-    // The keys alone first: a value is read only once both hold its key.
-    const xs = Object.keys(x);
-    const ys = Object.keys(y);
-
-    if (xs.length !== ys.length) return `${path}: ${xs.length} and ${ys.length} items`;
-
-    for (let i = xs.length - 1; i >= 0; i--) {
-      const key = xs[i]!;
-
-      if (!Object.hasOwn(y, key)) return `${path}.${key}: held by one alone`;
-      stack.push([x[key], y[key], `${path}.${key}`]);
-    }
-  }
-
-  return undefined;
-}
 
 /** The field of an `MTEXT` the read-back comparison leaves out. */
 const FIELD_TEXT = "fieldText";

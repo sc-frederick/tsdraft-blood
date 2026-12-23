@@ -1,0 +1,261 @@
+namespace tsdraft
+
+priv fn dx_pen(mut o: DxJson, r: DxRecord, layer: str, book: bool = true) fails { DrawingError } {
+    o.optional("handle", r.handle())
+    o.text("layer", layer)
+    if r.n(62, 256.0) != 256.0 { o.num("color", r.n(62)) }
+    o.number("trueColor", r, 420)
+    if book && r.has(430) {
+        let v = r.name(430)?
+        if !v.is_empty() {
+            let color = DxJson {}
+            let at = v.find("\x24") ?? v.len()
+            color.text("book", if at == v.len() { "" } else { v[0..at].clone() })
+            color.text("name", if at == v.len() { v.clone() } else { v[at+1..v.len()].clone() })
+            o.put("colorBook", color.json())
+        }
+    }
+    let alpha = r.bits(440)
+    if (alpha >> 24) == 1 { o.text("alpha", "ByBlock") }
+    if (alpha >> 24) == 2 { o.num("alpha", (alpha & 255).to_f64()) }
+    if r.has(6) && r.raw(6).trim().ascii_upper_str() != "BYLAYER" { o.text("linetype", r.name(6)?) }
+    if r.n(370, -1.0) != -1.0 { o.num("lineweight", r.n(370)) }
+    if r.n(48, 1.0) != 1.0 { o.num("linetypeScale", r.n(48)) }
+    // The mark belongs to the entity base, including an INSERT in a
+    // layout's census and each ATTRIB retained with its geometry.
+    ea_mark(mut o, r)
+}
+
+priv fn dx_block_name(mut o: DxJson, s: DxSymbols, name: str) {
+    o.text("block", name)
+    o.optional("blockHandle", s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") ?? "")
+}
+
+priv fn dx_tilted(r: DxRecord) -> bool {
+    r.n(210).abs() > 1e-9 || r.n(220).abs() > 1e-9 || r.n(230,1.0) == 0.0
+}
+
+// Construction lines use a world-space direction. Raster and underlay
+// planes are checked with the coordinates in their own subclasses.
+priv fn dx_out_of_plane(r: DxRecord) -> bool {
+    match r.kind {
+        "LINE" | "POINT" | "IMAGE" | "WIPEOUT" | "PDFUNDERLAY" => false
+        "RAY" | "XLINE" => r.n(31) != 0.0 || (r.n(11) == 0.0 && r.n(21) == 0.0)
+        _ => dx_tilted(r)
+    }
+}
+
+priv fn dx_sign(r: DxRecord) -> f64 {
+    if r.kind == "POINT" && dx_tilted(r) { return 1.0 }
+    if r.kind == "POLYLINE" && (r.bits() & 8) != 0 { return 1.0 }
+    if r.kind == "LINE" || r.kind == "MTEXT" || r.kind == "MULTILEADER" { return 1.0 }
+    if r.n(230, 1.0) < 0.0 { -1.0 } else { 1.0 }
+}
+
+priv fn dx_polyline(mut o: DxJson, r: DxRecord, children: [DxRecord], sign: f64) fails { DrawingError } {
+    let flags = r.bits()
+    let heavy = r.kind == "POLYLINE"
+    let three = heavy && (flags & 8) != 0
+    let closed = (flags & 1) != 0
+    let points: Vec<str> = []
+    let bulges: Vec<str> = []
+    let widths: Vec<str> = []
+    let first_bend: u64 = 0
+    let first_width: u64 = 0
+    let pos = r.find(10)
+    let index: u64 = 0
+    let a = if heavy { r.n(40) } else { 0.0 }
+    let b = if heavy { r.n(41) } else { 0.0 }
+    while (heavy && index < children.len()) || (!heavy && pos < r.groups.len()) {
+        let end = if heavy { pos } else { r.find(10, pos+1) }
+        let part = if heavy { DxRecord {} } else { r.part(pos, end) }
+        let v = if heavy { children[index] } else { part }
+        index += 1
+        pos = end
+        if heavy && (v.bits() & 16) != 0 { continue }
+        if !heavy && (!v.has(10) || !v.has(20)) { fail drawing_error("Incomplete DXF polyline vertex") }
+        points.push(dx_xy(sign*v.n(10)+0.0,v.n(20)+0.0))
+        let bulge = sign*v.n(42)
+        let start = v.n(40, a)
+        let finish = v.n(41, b)
+        bulges.push(model_number(bulge+0.0))
+        widths.push(dx_xy(start, finish))
+        if first_bend == 0 && bulge != 0.0 { first_bend = points.len() }
+        if first_width == 0 && (start != 0.0 || finish != 0.0) { first_width = points.len() }
+    }
+    if !heavy && r.has(90) && r.n(90) != points.len().to_f64() { fail drawing_error("Inconsistent DXF LWPOLYLINE count") }
+    if !closed && !points.is_empty() {
+        let _ = widths.pop() ?? ""
+        let _ = bulges.pop() ?? ""
+    }
+    o.text("kind", "polyline")
+    o.array("points", points)
+    o.flag("closed", closed)
+    if first_bend != 0 && first_bend <= bulges.len() && !three { o.array("bulges", bulges) }
+    if first_width != 0 && first_width <= widths.len() && !three { o.array("widths", widths) }
+    else if !heavy && r.n(43) != 0.0 { o.num("width", r.n(43)) }
+    if (flags & 128) != 0 { o.flag("linetypeGeneration", true) }
+    if heavy { o.flag("heavy", true) }
+}
+
+priv fn dx_insert(mut o: DxJson, r: DxRecord, children: [DxRecord], mut s: DxSymbols, sign: f64, geometry: bool) -> Vec<str> fails { DrawingError } {
+    o.text("kind", "insert")
+    dx_block_name(mut o, s, r.name(2)?)
+    o.put("at", r.xy(10, sign))
+    o.put("scale", dx_xy(sign*r.n(41, 1.0), r.n(42, 1.0)))
+    o.num("rotation", if sign < 0.0 { lint_angle(-r.n(50)) } else { r.n(50) })
+    let columns = std.num.max(1.0, r.n(70).floor())
+    let rows = std.num.max(1.0, r.n(71).floor())
+    if columns > 1.0 || rows > 1.0 {
+        let array = DxJson {}
+        array.num("columns", columns)
+        array.num("rows", rows)
+        array.num("columnSpacing", sign*r.n(44))
+        array.num("rowSpacing", r.n(45))
+        o.put("array", array.json())
+    }
+    let names: Vec<str> = []
+    let tags: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let attributes: Vec<str> = []
+    for child in children {
+        let attr = DxJson {}
+        if geometry { dx_pen(mut attr, child, child.name(8,"0")?)? }
+        let long = dx_long_paragraph(child)
+        if long && geometry { s.malformed.add("ATTRIB of more than 1048576 characters") }
+        let filled = !long && dx_attribute(mut attr, child, s, dx_sign(child))?
+        if child.has(2) {
+            let tag = dx_text(child.raw(2), true)?
+            if tag.len() > 4096 { fail drawing_error("DXF attribute tag too long") }
+            if !tags.contains(tag) { names.push(tag.clone()) }
+            tags.insert(move tag, filled)
+        }
+        if geometry && !long { attributes.push(attr.json()) }
+    }
+    let listed = DxJson {}
+    for name in names { listed.flag(name, tags.get_cloned(name) ?? false) }
+    o.put("tags", listed.json())
+    attributes
+}
+
+priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
+    let flags = r.bits()
+    let kind = flags & 15
+    let measurement = r.n(42, 1.0)
+    if r.kind == "ARC_DIMENSION" {
+        let arc = r.section("AcDbArcDimension")
+        o.text("kind", "arc-length-dimension")
+        o.put("center", r.xy(15))
+        o.num("radius", js_hypot(r.n(13)-r.n(15), r.n(23)-r.n(25)))
+        o.num("startAngle", arc.n(40)*(180.0/std.f64.PI))
+        o.num("endAngle", arc.n(41)*(180.0/std.f64.PI))
+        o.put("at", r.xy(10))
+        if arc.n(70) != 0.0 { o.flag("partial", true) }
+    } else if kind <= 1 {
+        o.text("kind", "dimension")
+        o.text("type", if kind == 0 { "linear" } else { "aligned" })
+        o.put("from", r.xy(13))
+        o.put("to", r.xy(14))
+        o.put("line", r.xy(10))
+        if kind == 0 && r.n(50) != 0.0 { o.num("angle", r.n(50)) }
+    } else if kind == 3 || kind == 4 || kind == 9 {
+        o.text("kind", "radial-dimension")
+        o.text("type", if kind == 3 { "diameter" } else if kind == 4 { "radius" } else { "jogged-radius" })
+        o.put("center", if kind == 3 { dx_xy((r.n(10)+r.n(15))/2.0, (r.n(20)+r.n(25))/2.0) } else { r.xy(10) })
+        o.put("point", r.xy(15))
+        if kind == 9 { o.put("start", r.xy(13)); o.put("jog", r.xy(14)) }
+    } else if kind == 6 {
+        o.text("kind", "ordinate-dimension")
+        o.text("axis", if (flags & 64) != 0 { "x" } else { "y" })
+        o.put("origin", r.xy(10))
+        o.put("feature", r.xy(13))
+        o.put("leaderEnd", r.xy(14))
+    } else if kind == 2 || kind == 5 {
+        o.text("kind", "angular-dimension")
+        if kind == 5 {
+            o.text("type", "three-point")
+            o.put("vertex", r.xy(15))
+            o.put("from", r.xy(13))
+            o.put("to", r.xy(14))
+            o.put("at", r.xy(10))
+        } else {
+            o.text("type", "two-line")
+            o.array("first", [r.xy(13), r.xy(14)])
+            o.array("second", [r.xy(15), r.xy(10)])
+            o.put("at", r.xy(16))
+        }
+        if measurement != -1.0 { measurement *= 180.0/std.f64.PI }
+    } else { fail drawing_error("Unsupported DXF dimension type") }
+    o.put("textAt", r.xy(11))
+    if (flags & 128) != 0 { o.flag("placed", true) }
+    if measurement.is_finite() && (r.has(42) || s.version.is_empty() || s.version > "AC1009") {
+        o.num("measurement", measurement)
+    }
+    let text = dx_text(r.raw(1))?
+    let split = text.len()
+    let scan: u64 = 0
+    while scan+1 < text.len() {
+        if text.byte(scan) != '\\' { scan += 1; continue }
+        if text.byte(scan+1) == 'X' { split = scan; break }
+        scan += 2
+    }
+    if split < text.len() {
+        if text[0..split] != "<>" { o.text("text", text[0..split]) }
+        o.text("textBelow", text[split+2..text.len()])
+    } else if text != "<>" { o.optional("text", text) }
+    o.text("style", r.name(3, "Standard")?)
+    let block = r.name(2)?
+    if !block.is_empty() { dx_block_name(mut o, s, block) }
+    dx_overrides(mut o,r,s)
+}
+
+priv fn dx_geometry(mut o: DxJson, r: DxRecord, children: [DxRecord], s: DxSymbols, sign: f64) -> bool fails { DrawingError } {
+    match r.kind {
+        "LINE" => { o.text("kind","line"); o.put("from",r.xy(10)); o.put("to",r.xy(11)) }
+        "POINT" => {
+            o.text("kind","point")
+            o.put("at",r.xy(10))
+            let rotation = lint_angle(-sign*r.n(50))
+            if rotation != 0.0 { o.num("rotation", rotation) }
+        }
+        "CIRCLE" | "ARC" => {
+            o.text("kind", r.kind.ascii_lower_str())
+            o.put("center", r.xy(10,sign))
+            o.num("radius", r.n(40))
+            if r.kind == "ARC" {
+                o.num("start", if sign < 0.0 { lint_angle(180.0-r.n(51)) } else { r.n(50) })
+                o.num("end", if sign < 0.0 { lint_angle(180.0-r.n(50)) } else { r.n(51) })
+            }
+        }
+        "RAY" | "XLINE" => {
+            let length = js_hypot(r.n(11),r.n(21))
+            o.text("kind","ray")
+            o.put("at",r.xy(10))
+            o.put("direction",dx_xy(r.n(11)/length,r.n(21)/length))
+            o.flag("both",r.kind == "XLINE")
+        }
+        "SOLID" | "TRACE" => {
+            o.text("kind","solid")
+            o.array("points",[r.xy(10,sign),r.xy(11,sign),r.xy(if r.has(13) { 13 } else { 12 },sign),r.xy(12,sign)])
+            if r.kind == "TRACE" { o.flag("trace",true) }
+        }
+        "LEADER" => { dx_leader(mut o,r)?; dx_overrides(mut o,r,s) }
+        "ACAD_TABLE" => { dx_grid(mut o,r,s)? }
+        "POLYLINE" | "LWPOLYLINE" => { dx_polyline(mut o,r,children,sign)? }
+        "TEXT" => {
+            let value = dx_text(r.raw(1),true)?
+            o.text("kind","text")
+            dx_placement(mut o,r,value,s,sign,false,false)?
+            o.text("value",value)
+        }
+        "MTEXT" => {
+            o.text("kind","mtext")
+            let at = r.find(101)
+            if at < r.groups.len() { dx_paragraph(mut o,r.part(0,at),r.part(at+1,r.groups.len()))? }
+            else { dx_paragraph(mut o,r,DxRecord {})? }
+            o.text("value",dx_mtext(r)?)
+        }
+        "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => { dx_dimension(mut o,r,s)? }
+        _ => { return false }
+    }
+    true
+}

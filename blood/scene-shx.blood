@@ -1,0 +1,97 @@
+namespace tsdraft
+
+// Shape files belong to the picture, including its attached drawings.
+// Decode on first use, table a bad file as empty, share a single budget.
+priv struct SceneShapes {
+    names: Map<str,u64> = Map.new()
+    pending: Map<u64,str> = Map.new()
+    files: Map<u64,u64> = Map.new()
+    parsed: Vec<ShxFile> = []
+    budget: ShxBudget = ShxBudget {}
+    written: u64 = 0
+}
+
+priv fn scene_shapes(assets: Option<std.json.Doc>) -> SceneShapes fails { DrawingError } {
+    let cache = SceneShapes {}
+    let .Some(doc) = assets else { return cache }
+    let .Some(entries) = doc.root().get("shx") else { return cache }
+    if !entries.is_object() { fail drawing_error("Expected an object of shape files") }
+    let it = entries.fields()
+    let ids: Vec<u64> = []
+    while it.next(entries) is .Some(field) {
+        let name = field.key_str()
+        let key = cad_shape_key(name)
+        if cache.names.contains(key) {
+            fail drawing_error("The shape files ${std.json.encode(name)} and another are one file")
+        }
+        // The adapter can reference an earlier entry by index for aliases
+        // of the same byte array. Distinct arrays spend separately.
+        let slot = ids.len()
+        if field.value.as_u64() is .Some(index) {
+            if index >= ids.len() { fail drawing_error("Invalid shape file reference for $name") }
+            slot = ids[index]
+        } else if field.value.as_str() is .Some(text) {
+            if text.len() <= ((SHX_FILE_LENGTH+2)/3)*4 { cache.pending.insert(slot,text.clone()) }
+        } else { fail drawing_error("Expected base64 or an earlier shape file index for $name") }
+        ids.push(slot)
+        cache.names.insert(move key,slot)
+    }
+    cache
+}
+
+priv fn scene_read_shape(encoded: str, mut budget: ShxBudget) -> ShxFile fails { DrawingError } {
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(encoded),.Standard) ?? fail drawing_error("Expected base64 shape file bytes")
+    parse_shx(data,mut budget) ?? ShxFile {}
+}
+
+priv fn scene_glyph(mut cache: SceneShapes, mark: std.json.DocNode) -> Option<(u64,u64)> fails { DrawingError } {
+    if cache.names.is_empty() { return .None }
+    let .Some(slot) = cache.names.get_cloned(cad_shape_key(cad_str(mark,"file"))) else { return .None }
+    if cache.pending.remove(slot) is .Some(text) {
+        cache.files.insert(slot,cache.parsed.len())
+        cache.parsed.push(scene_read_shape(text,mut cache.budget)?)
+    }
+    let .Some(file) = cache.files.get_cloned(slot) else { return .None }
+    let .Some(glyph) = mark.get("glyph") else { return .None }
+    let .Some(number) = glyph.as_u64() else { return .None }
+    let .Some(i) = cache.parsed[file].index.get_cloned(number) else { return .None }
+    if cache.parsed[file].glyphs[i].path.is_empty() { return .None }
+    .Some((file,i))
+}
+
+// A mark follows the transformed tangent, but its size is in drawing
+// units. Its circular arcs stay circular under a nonuniform insert scale.
+priv fn scene_shape_path(glyph: ShxGlyph, mark: std.json.DocNode, l: SceneLook, pen: ScenePen,
+    x: f64, y: f64, u: f64, v: f64, flip: bool) -> str fails { DrawingError } {
+    let angle = if cad_str(mark,"orient") == "absolute" { 0.0 } else { js_atan2(v,u) }
+    angle += cad_num(mark,"rotation")*std.f64.PI/180.0
+    if flip { angle += std.f64.PI }
+    let size = cad_num(mark,"scale")*l.dash
+    let c = js_cos(angle)*size
+    let s = js_sin(angle)*size
+    let path = "<path d=\""
+    let previous = GeoPoint { x: 0.0,y: 0.0 }
+    let first = true
+    for point in glyph.path {
+        let p = point.at
+        if point.start {
+            if !first { path.push(" ") }
+            first = false
+            path.push("M ")
+        } else if point.bulge == 0.0 { path.push(" L ") }
+        else {
+            let turn = 4.0*js_atan(point.bulge.abs())
+            let r = js_hypot(p.x-previous.x,p.y-previous.y)*size.abs()/(2.0*js_sin(turn/2.0))
+            let radius = coordinate(r)?
+            let large = cad_flag(turn > std.f64.PI,1)
+            let sweep = cad_flag(point.bulge > 0.0,1)
+            path.push(" A $radius $radius 0 $large $sweep ")
+        }
+        let q = GeoPoint { x: x+p.x*c-p.y*s, y: y+p.x*s+p.y*c }
+        if l.view { q = scene_minus(cad_rounded(q),l.origin) }
+        path.push("${coordinate(q.x)?} ${coordinate(q.y)?}")
+        previous = p
+    }
+    path.push("\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?}/>")
+    path
+}

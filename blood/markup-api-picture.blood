@@ -1,0 +1,266 @@
+namespace tsdraft
+
+// Keep cursors into the input for the new runs. A replacement can precede
+// the first definition marker and its definition still wins over the old one.
+// A cursor belongs to one specific array. Keep both levels for an
+// xref so the inner cursor is always read against its original owner.
+@derive(Copy)
+priv struct MaSlot {
+    piece: std.json.DocElems
+    nested: Option<std.json.DocElems> = .None
+}
+
+priv struct MaPicture {
+    marked: bool
+    xref: Option<str>
+    erased: std.Set<str>
+    changed: std.Set<str>
+    added: std.Set<str>
+    sizes: Map<str,f64> = Map.new()
+    runs: Map<str,MaSlot> = Map.new()
+    left: u64 = 67108864
+}
+
+priv fn ma_keys(n:std.json.DocNode,key:str) -> std.Set<str> fails { DrawingError } {
+    let result:std.Set<str> = std.Set.new()
+    let .Some(list)=n.get(key) else { return result }
+    if !list.is_array() { fail drawing_error("Expected a list of handles") }
+    let it=list.elems()
+    while it.next(list) is .Some(v) {
+        let h=dx_handle(v.as_str() ?? "")
+        if !h.is_empty() { let _=result.insert(dx_key(h)) }
+    }
+    result
+}
+
+priv fn ma_handle(f:std.json.DocNode) -> str { dx_key(dx_handle(cad_str(f,"handle"))) }
+
+priv fn ma_slot(run:std.json.DocNode) -> str fails { DrawingError } {
+    let name=mod_part(run,"space")?
+    if name!="model" && name!="paper" { fail drawing_error("Invalid picture space") }
+    if run.get("viewport") is .Some(v) {
+        let i=v.as_u64() ?? fail drawing_error("Invalid viewport index")
+        return "$name:$i"
+    }
+    "$name:-"
+}
+
+priv fn ma_insert(slot:str,xref:str,f:std.json.DocNode) -> str fails { DrawingError } {
+    let h=ma_handle(f)
+    if !h.is_empty() { return "$slot|$xref|$h" }
+    let index=cad_field(f,"index").as_u64() ?? fail drawing_error("Missing insert index")
+    "$slot|$xref|#$index"
+}
+
+priv fn ma_defs(mut join:ModJoin,picture:std.json.DocNode) fails { DrawingError } {
+    let defs=cad_field(picture,"defs")
+    if !defs.is_object() { fail drawing_error("Invalid definitions") }
+    let it=defs.fields()
+    while it.next(defs) is .Some(field) {
+        let text=field.value.as_str() ?? fail drawing_error("Expected SVG definition")
+        join.defs.insert(field.key_str(),text.clone())
+    }
+}
+
+priv fn ma_index(mut pic:MaPicture,drawn:std.json.DocNode) fails { DrawingError } {
+    let pieces=cad_field(drawn,"pieces")
+    if !pieces.is_array() { fail drawing_error("Expected picture pieces") }
+    let it=pieces.elems()
+    loop {
+        let cursor=it
+        let .Some(piece)=it.next(pieces) else { break }
+        if cad_str(piece,"kind")!="fragments" { continue }
+        let slot=ma_slot(piece)?
+        if pic.xref is .Some(xref) {
+            let list=cad_field(piece,"fragments")
+            let items=list.elems()
+            loop {
+                let at=items
+                let .Some(f)=items.next(list) else { break }
+                let .Some(inner)=f.get("run") else { continue }
+                if inner.get("xref").is_none() || cad_str(inner,"xref")!=xref { continue }
+                let key=ma_insert(slot,xref,f)?
+                if !pic.runs.contains(key) { pic.runs.insert(move key,MaSlot { piece:cursor,nested:.Some(at) }) }
+            }
+        } else if !pic.runs.contains(slot) { pic.runs.insert(move slot,MaSlot { piece:cursor }) }
+    }
+}
+
+priv fn ma_mark(pic:MaPicture,key:str) -> str fails { DrawingError } {
+    let kind=if pic.erased.contains(key) { "erased" } else if pic.changed.contains(key) { "moved-from" }
+        else { return "<g opacity=\"0.3\">" }
+    let dash=""
+    if pic.sizes.get_cloned(key) is .Some(size) && size>0.0 {
+        dash=" stroke-dasharray=\"${ma_six(size/12.0)?} ${ma_six(size/24.0)?}\""
+    }
+    "<g class=\"tsdraft-$kind\"$dash data-change=\"$kind\">"
+}
+
+// A host fragment's definitions precede any used by its xref run.
+priv fn ma_use(mut join:ModJoin,f:std.json.DocNode) fails { DrawingError } {
+    let defs=cad_field(f,"defs")
+    if !defs.is_array() { fail drawing_error("Missing definition IDs") }
+    let names=defs.elems()
+    while names.next(defs) is .Some(v) {
+        let id=v.as_str() ?? fail drawing_error("Invalid definition ID")
+        if join.used.insert(id.clone()) && join.defs.get_view(id) is .Some(text) {
+            join.found=true
+            mod_append(mut join.selected,text)?
+        }
+    }
+}
+
+// Stream selected fragments into the same accumulator as joinPicture.
+// Empty SVGs still occupy a place between separators. For an added insert
+// the insert's own run wins over its SVG, including any new wrapper.
+priv fn ma_fragment(mut join:ModJoin,f:std.json.DocNode,wrap:str,added:bool) fails { DrawingError } {
+    ma_use(mut join,f)?
+    if f.get("run") is .Some(inner) {
+        if !added { mod_append(mut join.body,wrap)? }
+        mod_run(mut join,inner,1)?
+        if !added && !wrap.is_empty() { mod_append(mut join.body,"</g>")? }
+    } else if f.get("svg").is_some() {
+        let svg=mod_part(f,"svg")?
+        if svg.is_empty() { return }
+        mod_append(mut join.body,wrap)?
+        mod_append(mut join.body,svg)?
+        if !wrap.is_empty() { mod_append(mut join.body,"</g>")? }
+    }
+}
+
+priv fn ma_fragments(run:std.json.DocNode) -> std.json.DocNode from { run } fails { DrawingError } {
+    let list=cad_field(run,"fragments")
+    if !list.is_array() { fail drawing_error("Invalid run") }
+    list
+}
+
+priv fn ma_run(mut join:ModJoin,mut pic:MaPicture,root:std.json.DocNode,run:std.json.DocNode,slot:str) fails { DrawingError } {
+    let .Some(pos)=pic.runs.get_cloned(slot) else {
+        // The root is an object, with an empty elements cursor.
+        ma_merge(mut join,mut pic,run,root)?
+        return
+    }
+    let pieces=cad_field(cad_field(root,"drawn"),"pieces")
+    let owner=le_node(pieces,pos.piece)?
+    if pos.nested is .Some(at) {
+        let hosts=cad_field(owner,"fragments")
+        let insert=le_node(hosts,at)?
+        let inner=cad_field(insert,"run")
+        ma_merge(mut join,mut pic,run,ma_fragments(inner)?)?
+    } else {
+        ma_merge(mut join,mut pic,run,ma_fragments(owner)?)?
+    }
+}
+
+priv fn ma_merge(mut join:ModJoin,mut pic:MaPicture,run:std.json.DocNode,fresh:std.json.DocNode) fails { DrawingError } {
+    let list=ma_fragments(run)?
+    if fresh.is_array() {
+        if fresh.raw_bytes().len()>pic.left { fail drawing_error("Repeated run exceeds markup budget") }
+        pic.left-=fresh.raw_bytes().len()
+    }
+    let again:Map<str,std.json.DocElems> = Map.new()
+    if !pic.marked {
+        let scan=fresh.elems()
+        loop {
+            let cursor=scan
+            let .Some(f)=scan.next(fresh) else { break }
+            let h=ma_handle(f)
+            if !h.is_empty() && !again.contains(h) { again.insert(move h,cursor) }
+        }
+    }
+    let open=mod_part(run,"open")?
+    let between=mod_part(run,"between")?
+    let first=true
+    let it=list.elems()
+    while it.next(list) is .Some(f) {
+        let h=ma_handle(f)
+        if !pic.marked && pic.erased.contains(h) { continue }
+        let replacement=again.remove(h)
+        if !pic.marked && replacement.is_none() && pic.changed.contains(h) { continue }
+        mod_append(mut join.body,if first { open } else { between })?
+        first=false
+        if replacement is .Some(cursor) {
+            ma_fragment(mut join,le_node(fresh,cursor)?,"",false)?
+        } else {
+            let mark=if pic.marked { ma_mark(pic,h)? } else { "" }
+            ma_fragment(mut join,f,mark,false)?
+        }
+    }
+    let items=fresh.elems()
+    while items.next(fresh) is .Some(f) {
+        let h=ma_handle(f)
+        let wrap=""
+        if pic.marked {
+            let kind=if pic.changed.contains(h) { "moved" } else if pic.added.contains(h) { "added" } else { continue }
+            wrap="<g data-change=\"$kind\">"
+        } else if !h.is_empty() && again.remove(h).is_none() { continue }
+        mod_append(mut join.body,if first { open } else { between })?
+        first=false
+        ma_fragment(mut join,f,wrap,true)?
+    }
+    mod_append(mut join.body,mod_part(run,if first { "empty" } else { "close" })?)?
+}
+
+priv fn ma_host(mut join:ModJoin,mut pic:MaPicture,root:std.json.DocNode,run:std.json.DocNode,xref:str) fails { DrawingError } {
+    let slot=ma_slot(run)?
+    let list=ma_fragments(run)?
+    if list.len()==0 { mod_append(mut join.body,mod_part(run,"empty")?)?;return }
+    mod_append(mut join.body,mod_part(run,"open")?)?
+    let between=mod_part(run,"between")?
+    let it=list.elems()
+    for i in 0..list.len() {
+        let f=it.next(list) ?? fail drawing_error("Missing insert")
+        if i>0 { mod_append(mut join.body,between)? }
+        if f.get("run") is .Some(inner) && inner.get("xref").is_some() && cad_str(inner,"xref")==xref {
+            ma_use(mut join,f)?
+            ma_run(mut join,mut pic,root,inner,ma_insert(slot,xref,f)?)?
+        } else {
+            ma_fragment(mut join,f,if pic.marked { "<g opacity=\"0.3\">" } else { "" },false)?
+        }
+    }
+    mod_append(mut join.body,mod_part(run,"close")?)?
+}
+
+priv fn ma_picture(root:std.json.DocNode,marked:bool) -> str fails { DrawingError } {
+    let kept=cad_field(root,"kept")
+    let pieces=cad_field(kept,"pieces")
+    if !pieces.is_array() { fail drawing_error("Missing picture pieces") }
+    let join=ModJoin {}
+    ma_defs(mut join,kept)?
+    let xref:Option<str> = if root.get("xref").is_some() { .Some(mod_part(root,"xref")?) } else { .None }
+    let pic=MaPicture { marked,xref,erased:ma_keys(root,"erased")?,changed:ma_keys(root,if marked { "moved" } else { "changed" })?,added:ma_keys(root,"added")? }
+    if root.get("sizes") is .Some(sizes) {
+        let entries=sizes.fields()
+        while entries.next(sizes) is .Some(f) {
+            pic.sizes.insert(f.key_str(),f.value.as_f64() ?? fail drawing_error("Invalid dash size"))
+        }
+    }
+    if root.get("drawn") is .Some(drawn) {
+        ma_defs(mut join,drawn)?
+        ma_index(mut pic,drawn)?
+    }
+    let style="\n  <style>.tsdraft-erased *,.tsdraft-moved-from *{fill:none}"
+    style.push(".tsdraft-erased *{stroke:#e5484d}.tsdraft-erased text{fill:#e5484d;stroke:none}")
+    style.push(".tsdraft-moved-from *{stroke:#f5a524}.tsdraft-moved-from text{fill:#f5a524;stroke:none}</style>")
+    let it=pieces.elems()
+    while it.next(pieces) is .Some(piece) {
+        if piece.as_str() is .Some(text) { mod_append(mut join.body,text)? }
+        else if cad_str(piece,"kind")=="defs" {
+            join.slots.push(join.body.len())
+            if marked { mod_append(mut join.body,style)? }
+        } else if cad_str(piece,"kind")!="fragments" { fail drawing_error("Invalid picture piece") }
+        else if pic.xref is .Some(name) { ma_host(mut join,mut pic,root,piece,name)? }
+        else { ma_run(mut join,mut pic,root,piece,ma_slot(piece)?)? }
+    }
+    if !join.found || join.slots.is_empty() { return join.body.clone() }
+    let out=""
+    let block="\n  <defs>${join.selected}</defs>"
+    let pos:u64=0
+    for at in join.slots {
+        mod_append(mut out,join.body[pos..at])?
+        mod_append(mut out,block)?
+        pos=at
+    }
+    mod_append(mut out,join.body[pos..join.body.len()])?
+    out
+}

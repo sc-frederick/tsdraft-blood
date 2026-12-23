@@ -1,0 +1,136 @@
+namespace tsdraft
+
+priv fn scene_ellipse_point(center: GeoPoint, axis: GeoPoint, ratio: f64, t: f64) -> GeoPoint {
+    let d = cad_vector(t)
+    GeoPoint { x: center.x+axis.x*d.x-axis.y*ratio*d.y, y: center.y+axis.y*d.x+axis.x*ratio*d.y }
+}
+
+priv fn scene_ellipse(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, l: SceneLook, dashed: bool,
+    mut flat: Vec<GeoPoint>, mut box: GeoBox) fails { DrawingError } {
+    let scratch = scene_scratch()
+    cad_ellipse(mut scratch,e,mut box)?
+    if l.measure { return }
+    let center = cad_point(e,"center")
+    let axis = cad_point(e,"majorAxis")
+    let ratio = cad_num(e,"ratio")
+    let whole = e.get("startParameter").is_none()
+    let start = cad_round(cad_num(e,"startParameter"))%360.0*std.f64.PI/180.0
+    let end = cad_round(cad_num(e,"endParameter"))%360.0*std.f64.PI/180.0
+    let sweep = end-start
+    if sweep <= 0.0 { sweep += 2.0*std.f64.PI }
+    if dashed {
+        let count = (512.0*sweep/(2.0*std.f64.PI)).ceil().max(8.0).to_u64()
+        for i in 0..=count { flat.push(scene_ellipse_point(center,axis,ratio,start+sweep*i.to_f64()/count.to_f64())) }
+    }
+    let minor = GeoPoint { x: -axis.y*ratio, y: axis.x*ratio }
+    let frame = scene_compose(m,CadMatrix { a: axis.x, b: axis.y, c: minor.x, d: minor.y, x: center.x, y: center.y })
+    if !whole {
+        let a = scene_pair(m,l,scene_ellipse_point(center,axis,ratio,start))?
+        let b = scene_pair(m,l,scene_ellipse_point(center,axis,ratio,end))?
+        let large = cad_flag(sweep > std.f64.PI,1)
+        if a != b || large == 0 {
+            let (rx,ry,turn) = scene_round(frame,1.0)?
+            let flag = cad_flag(frame.a*frame.d >= frame.b*frame.c,1)
+            out.push_str("<path d=\"M $a A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(turn)?} $large $flag $b\"")
+            return
+        }
+    }
+    scene_arc(mut out,frame,l,GeoPoint { x: 0.0,y: 0.0 },1.0,0.0,0.0,true)?
+}
+
+priv fn scene_raise(a: GeoPoint, b: GeoPoint) -> GeoPoint {
+    GeoPoint { x: a.x+(b.x-a.x)*2.0/3.0, y: a.y+(b.y-a.y)*2.0/3.0 }
+}
+
+// Reuse the homogeneous blossom for Bézier poles and the samples of
+// rational and high-degree curves. Shared span endpoints are emitted once.
+priv fn scene_spline(e: std.json.DocNode, m: CadMatrix, l: SceneLook, dashed: bool,
+    mut flat: Vec<GeoPoint>, mut box: GeoBox) -> str fails { DrawingError } {
+    let scratch = scene_scratch()
+    cad_spline(mut scratch,e,mut box)?
+    if l.measure { return "" }
+    scene_spline_path(e,m,l,dashed,mut flat,false)?
+}
+
+// A dashed block spline needs the sampled points once, in block coordinates.
+// Defer formatting the solid curve until a linetype actually needs it.
+priv fn scene_spline_path(e: std.json.DocNode, m: CadMatrix, l: SceneLook, dashed: bool,
+    mut flat: Vec<GeoPoint>, samples_only: bool) -> str fails { DrawingError } {
+    let knots: Vec<f64> = []
+    let poles: Vec<CurvePole> = []
+    let d: u64 = 3
+    if e.get("fitPoints") is .Some(points) {
+        let extra = cad_flag(cad_bool(e,"closed"),1).to_u64()
+        let count = points.len()+2+extra
+        let offset = (count+4)*8
+        let size = offset+16*(count+extra)
+        let data = std.bytes.Bytes.zeroed(size)
+        cad_fit(e,points,extra,mut data,size)?
+        for i in 0..count+4 { knots.push(curve_number(data,i*8)) }
+        for i in 0..count {
+            let pt = geo_point(data,offset+i*16)
+            poles.push(CurvePole { x: pt.x,y: pt.y,w: 1.0 })
+        }
+    } else {
+        d = cad_num(e,"degree").to_u64()
+        let list = cad_field(e,"knots")
+        let it = list.elems()
+        while it.next(list) is .Some(v) { knots.push(v.as_f64() ?? 0.0) }
+        let controls = cad_field(e,"controlPoints")
+        let weights = cad_field(e,"weights")
+        let pts = controls.elems()
+        let factors = weights.elems()
+        while pts.next(controls) is .Some(v) {
+            let pt = cad_pair(v)
+            let w = if factors.next(weights) is .Some(factor) { factor.as_f64() ?? 1.0 } else { 1.0 }
+            poles.push(CurvePole { x: pt.x*w,y: pt.y*w,w })
+        }
+    }
+    let path = ""
+    let last = ""
+    let polygon = d > 3 || e.get("weights").is_some()
+    for i in d..poles.len() {
+        let a = knots[i]
+        let b = knots[i+1]
+        if a >= b { continue }
+        if dashed || polygon {
+            let start: u64 = if flat.is_empty() { 0 } else { 1 }
+            for j in start..=32 {
+                let u = a+(b-a)*j.to_f64()/32.0
+                let span = i
+                if u >= b {
+                    let next = i+1
+                    while next < poles.len() && knots[next+1] <= u { next += 1 }
+                    if next < poles.len() { span = next }
+                }
+                let pole = curve_blossom(knots,poles,d,span,u,u,0)
+                let pt = GeoPoint { x: pole.x/pole.w,y: pole.y/pole.w }
+                flat.push(pt)
+                if polygon && !samples_only {
+                    path.push(if path.is_empty() { "M " } else { " L " })
+                    path.push(scene_pair(m,l,pt)?)
+                }
+            }
+        }
+        if polygon || samples_only { continue }
+        let q = [GeoPoint { x: 0.0,y: 0.0 }; 4]
+        for j in 0..=d {
+            let pt = curve_blossom(knots,poles,d,i,a,b,j)
+            q[j] = GeoPoint { x: pt.x, y: pt.y }
+        }
+        let first = scene_pair(m,l,q[0])?
+        if first != last {
+            if !path.is_empty() { path.push(" ") }
+            path.push("M $first")
+        }
+        last = scene_pair(m,l,q[d])?
+        if d == 1 { path.push(" L $last") }
+        else {
+            let u = if d == 2 { scene_raise(q[0],q[1]) } else { q[1] }
+            let v = if d == 2 { scene_raise(q[2],q[1]) } else { q[2] }
+            path.push(" C ${scene_pair(m,l,u)?} ${scene_pair(m,l,v)?} $last")
+        }
+    }
+    if samples_only { return "" }
+    "<path d=\"$path\""
+}

@@ -1,0 +1,143 @@
+namespace tsdraft
+
+// Reuse the same cubic fit as the curve API. Tangents are given as-is,
+// while the fit points must be those that survive rounding to DXF.
+priv fn lint_fit(n: std.json.DocNode, points: std.json.DocNode, at: LintAt, mut log: LintLog) {
+    let closed = lint_bool(n, "closed", false)
+    let extra: u64 = if closed { 1 } else { 0 }
+    let count = points.len()
+    if count + extra + 6 > 32767 { lint_error(mut log, at, "geometry", RULE_SPLINE_MANY); return }
+    let before = log.diagnostics.len()
+    if count < 2 + extra { lint_error(mut log, at, "geometry", RULE_SPLINE_FIT_POINTS) }
+    let input: Vec<u8> = Vec.filled(40 + count * 16, 0)
+    input[0] = 7
+    input[2] = extra.to_u8()
+    let it = points.elems()
+    let i: u64 = 40
+    let large = false
+    let same = false
+    while it.next(points) is .Some(p) {
+        let x = lint_written(lint_xy(p,0))
+        let y = lint_written(lint_xy(p,1))
+        if x.abs() >= 1e100 || y.abs() >= 1e100 { large = true }
+        if i > 40 && x == curve_number(input,i-16) && y == curve_number(input,i-8) { same = true }
+        curve_write(mut input,i,x)
+        curve_write(mut input,i+8,y)
+        i += 16
+    }
+    if closed && count > 1 && curve_number(input,40) == curve_number(input,i-16) && curve_number(input,48) == curve_number(input,i-8) { same = true }
+    if large { lint_error(mut log, at, "geometry", "its fit points: $RULE_LARGE") }
+    else if same { lint_error(mut log, at, "geometry", RULE_SPLINE_FIT_SAME) }
+    for field in ["startTangent","endTangent"] {
+        let .Some(p) = n.get(field) else { continue }
+        if closed { lint_error(mut log, at, "geometry", RULE_SPLINE_CLOSED_TANGENT); break }
+        let x = lint_xy(p,0)
+        let y = lint_xy(p,1)
+        if lint_far(p) { lint_error(mut log, at, "geometry", "its tangents: $RULE_LARGE") }
+        else if lint_written(x) == 0.0 && lint_written(y) == 0.0 { lint_error(mut log, at, "geometry", RULE_SPLINE_TANGENT_ZERO) }
+        let start: u64 = if field == "startTangent" { 8 } else { 24 }
+        curve_write(mut input,start,x)
+        curve_write(mut input,start+8,y)
+    }
+    if !log.complete || before != log.diagnostics.len() { return }
+    let poles = count + 2 + extra
+    let offset = (poles + 4)*8
+    let out: Vec<u8> = Vec.filled(offset + (poles+extra)*16, 0)
+    if curve_fit(input, mut out) == 0 { log.complete = false; return }
+    for j in 0..(poles*2) {
+        if !(curve_number(out,offset+8*j).abs() < 1e100) { lint_error(mut log, at, "geometry", RULE_SPLINE_FIT_DRAWN); return }
+    }
+}
+
+priv fn lint_control(n: std.json.DocNode, at: LintAt, mut log: LintLog) {
+    let degree = lint_num(n, "degree", 0.0)
+    if !lint_int(degree, 1.0, 11.0) { lint_error(mut log, at, "geometry", RULE_SPLINE_DEGREE); return }
+    let d = degree.to_u64()
+    let .Some(points) = n.get("controlPoints") else { log.complete = false; return }
+    let .Some(list) = n.get("knots") else { log.complete = false; return }
+    let count = points.len()
+    let weight_count = if n.get("weights") is .Some(w) { w.len() } else { count }
+    if count+d+1 > 32767 || list.len() > 32767 || weight_count > 32767 {
+        lint_error(mut log, at, "geometry", RULE_SPLINE_MANY)
+        return
+    }
+    let before = log.diagnostics.len()
+    if count <= d { lint_error(mut log, at, "geometry", RULE_SPLINE_CONTROL_POINTS) }
+    let it = points.elems()
+    while it.next(points) is .Some(p) {
+        if lint_far(p) { lint_error(mut log, at, "geometry", "its control points: $RULE_LARGE"); break }
+    }
+    let knots: Vec<f64> = []
+    if list.len() != count + d + 1 { lint_error(mut log, at, "geometry", RULE_SPLINE_KNOT_COUNT) }
+    else {
+        let wrong = false
+        let items = list.elems()
+        let large = false
+        while items.next(list) is .Some(item) {
+            let t = item.as_f64() ?? 0.0
+            if t.abs() >= 1e100 { large = true; break }
+            if !knots.is_empty() {
+                let prev = knots[knots.len()-1]
+                if t < prev { wrong = true }
+                // The writers retain 16 significant digits, then cap tiny
+                // knots at 20 decimals. Decline pairs either step could merge.
+                let tolerance = std.num.max(2e-20, 1e-14 * std.num.max(t.abs(),prev.abs()))
+                if t > prev && t-prev < tolerance { log.complete = false; return }
+            }
+            knots.push(t)
+        }
+        if large { lint_error(mut log, at, "geometry", "its knots: $RULE_LARGE") }
+        else if wrong || (count > d && knots[d] == knots[count]) { lint_error(mut log, at, "geometry", RULE_SPLINE_KNOTS) }
+    }
+    let weights: Vec<f64> = []
+    if n.get("weights") is .Some(w) {
+        let cursor = w.elems()
+        while cursor.next(w) is .Some(v) {
+            let value = v.as_f64() ?? 0.0
+            if !lint_size(value).is_empty() { break }
+            weights.push(lint_written(value))
+        }
+        if weight_count != count || weights.len() != count { lint_error(mut log, at, "geometry", RULE_SPLINE_WEIGHTS) }
+    }
+    if !log.complete || before != log.diagnostics.len() || !lint_bool(n, "closed", false) { return }
+    // Translate the written poles to the first point before clamping. This
+    // makes the closure tolerance depend on the span, even far from zero.
+    let poles: Vec<CurvePole> = []
+    let items = points.elems()
+    let origin = LintPoint { x: 0.0, y: 0.0 }
+    while items.next(points) is .Some(item) {
+        let x = lint_written(lint_xy(item, 0))
+        let y = lint_written(lint_xy(item, 1))
+        if poles.is_empty() { origin = LintPoint { x, y } }
+        let w = if weights.is_empty() { 1.0 } else { weights[poles.len()] }
+        poles.push(CurvePole { x: (x-origin.x)*w, y: (y-origin.y)*w, w })
+    }
+    // The curve API returns (count + degree + 1) knots and count XYW triples.
+    let out: Vec<u8> = Vec.filled(32*(count + 2*d) + 8*(d+1), 0)
+    let size = curve_clamp(mut knots, mut poles, d, mut out).to_u64()
+    if size < 8*(d+1) + 64 { log.complete = false; return }
+    let held = (size - 8*(d+1)) / 32
+    let offset = 8*(held+d+1)
+    let p: Vec<LintPoint> = []
+    let reach = 1.0
+    for i in 0..held {
+        let x = curve_number(out, offset + 24*i)
+        let y = curve_number(out, offset + 24*i + 8)
+        if !x.is_finite() || !y.is_finite() { log.complete = false; return }
+        p.push(LintPoint { x, y })
+        reach = std.num.max(reach, std.num.max(x.abs(), y.abs()))
+    }
+    let near = 1e-9 * reach
+    let last = p[held-1]
+    let joins = (p[0].x-last.x).abs() <= near && (p[0].y-last.y).abs() <= near
+    if joins && d > 1 {
+        let a = LintPoint { x: p[1].x-p[0].x, y: p[1].y-p[0].y }
+        let b = LintPoint { x: last.x-p[held-2].x, y: last.y-p[held-2].y }
+        let la = lint_hypot(a)
+        let lb = lint_hypot(b)
+        joins = if la > near && lb > near {
+            (a.x*b.y - a.y*b.x).abs() <= 1e-9 * la * lb && a.x*b.x + a.y*b.y > 0.0
+        } else { la <= near && lb <= near }
+    }
+    if !joins { lint_error(mut log, at, "geometry", RULE_SPLINE_OPEN_CLOSED) }
+}

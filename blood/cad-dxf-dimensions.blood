@@ -1,0 +1,577 @@
+namespace tsdraft
+
+// Each anonymous picture lives in BLOCKS. Its DIMENSION in model or paper
+// space refers to the same projected points and the same measurement.
+priv struct CadPicture {
+    priv geometry: CadDimGeometry,
+    priv name: str,
+    priv record: str,
+    priv style: str,
+    priv definition: GeoPoint,
+    priv text: GeoPoint,
+    priv angle: f64,
+    priv measured: f64,
+    priv bounds: GeoBox,
+    priv horizontal: bool,
+    priv jog: f64,
+    // Where an ordinate leader ends when its text pulls it from its own point.
+    priv ordinate_end: Option<GeoPoint> = .None,
+    // What it measures before the style's measurement scale, the width of the
+    // wider text, the way up from the text, and the line between its marks.
+    priv value: f64,
+    priv width: f64,
+    priv up: GeoPoint,
+    priv line: (GeoPoint, GeoPoint),
+}
+
+priv fn cad_tick(s: std.json.DocNode) -> str fails { DrawingError } {
+    match cad_str(s, "arrowhead", "closed-filled") {
+        "architectural-tick" => "_ArchTick",
+        "oblique" => "_Oblique",
+        "closed-filled" => "",
+        _ => { fail drawing_error("Unknown dimension arrowhead") }
+    }
+}
+
+priv fn cad_dim_weight(s: std.json.DocNode, key: str) -> f64 {
+    if s.get(key).is_none() { return -2.0 }
+    (cad_num(s, key)*100.0+0.5).floor()
+}
+
+priv fn cad_dim_styles(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan, standard: str) fails { DrawingError } {
+    let dim = cad_write_take(mut w)
+    let table = cad_write_take(mut w)
+    cad_write_table(mut w, "DIMSTYLE", table, 1+p.dims.len())
+    cad_write_name(mut w, dim)
+    let styles = cad_field(root, "dimensionStyles")
+    let list = styles.elems()
+    while list.next(styles) is .Some(s) {
+        let h = cad_hash("dimension-style:", cad_str(s, "name"))
+        cad_write_claim(mut w, h)
+        cad_write_name(mut w, h)
+    }
+    cad_write_record(mut w, "DIMSTYLE", dim, table, "DimStyle", "Standard")
+    cad_write_group(mut w, 340, standard)
+    let it = styles.elems()
+    while it.next(styles) is .Some(s) {
+        let name = cad_str(s, "name")
+        let block = cad_tick(s)?
+        if block != "" && !p.ticks.contains(block) { p.ticks.push(block.clone()) }
+        let style = cad_style(p, cad_str(s, "textStyle", "Standard"))?
+        cad_write_record(mut w, "DIMSTYLE", cad_hash("dimension-style:", name), table, "DimStyle", name)
+        let prefix = cad_str(s, "prefix")
+        let suffix = cad_str(s, "suffix")
+        let affix = "$prefix<>$suffix"
+        if affix != "<>" { cad_write_group(mut w, 3, cad_escape(affix)) }
+        cad_write_field(mut w, 40, cad_num(s, "scale", 1.0))
+        cad_write_field(mut w, 41, cad_num(s, "arrowSize"))
+        cad_write_field(mut w, 42, cad_num(s, "extensionOffset"))
+        cad_write_field(mut w, 44, cad_num(s, "extensionBeyond"))
+        if block != "" { cad_write_field(mut w, 46, cad_num(s, "lineExtension", cad_num(s, "arrowSize"))) }
+        let (masked, color) = cad_dim_mask(s)?
+        if masked { cad_write_field(mut w, 69, if color == 0 { 1.0 } else { 2.0 }) }
+        if color != 0 { cad_write_field(mut w, 70, color.to_f64()) }
+        cad_write_field(mut w, 73, 0.0)
+        cad_write_field(mut w, 74, 0.0)
+        cad_write_field(mut w, 77, if cad_str(s, "textPlacement") == "centered" { 0.0 } else { 1.0 })
+        let arch = cad_str(s, "units") == "architectural"
+        let zeros: f64 = if arch {
+            match cad_str(s, "feetInchZeros", "inches") { "neither" => 0.0, "both" => 1.0, "feet" => 2.0, _ => 3.0 }
+        } else {
+            match cad_str(s, "suppressZeros") { "leading" => 4.0, "trailing" => 8.0, "both" => 12.0, _ => 0.0 }
+        }
+        cad_write_field(mut w, 78, zeros)
+        if s.get("suppressAngleZeros").is_some() {
+            cad_write_field(mut w, 79, match cad_str(s, "suppressAngleZeros") { "leading" => 1.0, "trailing" => 2.0, _ => 3.0 })
+        }
+        let symbol = cad_str(s, "arcSymbol", "before")
+        if symbol != "before" { cad_write_field(mut w, 90, if symbol == "above" { 1.0 } else { 2.0 }) }
+        cad_write_field(mut w, 140, cad_num(s, "textHeight"))
+        cad_write_field(mut w, 144, cad_num(s, "measurementScale", 1.0))
+        if s.get("fractionScale").is_some() { cad_write_field(mut w, 146, cad_num(s, "fractionScale")) }
+        cad_write_field(mut w, 147, cad_num(s, "textGap"))
+        cad_write_field(mut w, 172, 1.0)
+        cad_write_field(mut w, 174, if cad_str(s, "textFit", "inside") == "inside" { 1.0 } else { 0.0 })
+        if cad_num(s, "anglePrecision") != 0.0 { cad_write_field(mut w, 179, cad_num(s, "anglePrecision")) }
+        cad_write_field(mut w, 271, cad_num(s, "precision"))
+        let angle_units = cad_str(s, "angleUnits", "degrees")
+        if angle_units != "degrees" {
+            cad_write_field(mut w, 275, match angle_units { "degrees-minutes-seconds" => 1.0, "grads" => 2.0, _ => 3.0 })
+        }
+        if arch { cad_write_field(mut w, 276, match cad_str(s, "fraction") { "stacked" => 0.0, "diagonal" => 1.0, _ => 2.0 }) }
+        cad_write_field(mut w, 277, if arch { 4.0 } else { 2.0 })
+        cad_write_field(mut w, 278, 46.0)
+        let movement = cad_text_move(s, s)
+        if movement != "line" { cad_write_field(mut w, 279, if movement == "leader" { 1.0 } else { 2.0 }) }
+        cad_write_group(mut w, 340, p.styles[style].handle)
+        if block != "" { cad_write_group(mut w, 342, cad_hash("block:", block)) }
+        if s.get("dimensionLineweight").is_some() { cad_write_field(mut w, 371, cad_dim_weight(s, "dimensionLineweight")) }
+        if s.get("extensionLineweight").is_some() { cad_write_field(mut w, 372, cad_dim_weight(s, "extensionLineweight")) }
+    }
+    cad_write_byte(mut w, 36)
+}
+
+priv fn cad_tick_block(mut w: CadFile, block: str) {
+    let record = cad_hash("block:", block)
+    let begin = cad_hash("block-begin:", block)
+    let end = cad_hash("block-end:", block)
+    let stroke = cad_hash("arrowhead:", block)
+    cad_write_claim(mut w, record)
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_claim(mut w, stroke)
+    cad_write_open_block(mut w, begin, record, block, false)
+    if block == "_Oblique" {
+        cad_arrow_line(mut w, stroke, record, GeoPoint { x: -0.5, y: -0.5 }, GeoPoint { x: 0.5, y: 0.5 })
+    } else {
+        cad_write_group(mut w, 0, "LWPOLYLINE")
+        cad_write_group(mut w, 5, stroke)
+        cad_write_group(mut w, 330, record)
+        cad_write_group(mut w, 100, "AcDbEntity")
+        cad_write_group(mut w, 8, "0")
+        cad_write_group(mut w, 6, "ByBlock")
+        cad_write_field(mut w, 62, 0.0)
+        cad_write_group(mut w, 100, "AcDbPolyline")
+        cad_write_field(mut w, 90, 2.0)
+        cad_write_field(mut w, 70, 0.0)
+        cad_write_field(mut w, 43, 0.15)
+        for x in [-0.5f64, 0.5] { cad_write_field(mut w, 10, x); cad_write_field(mut w, 20, x) }
+    }
+    cad_write_close_block(mut w, end, record, false)
+}
+
+priv fn cad_tolerance(value: f64) -> f64 {
+    if value < 1.0 { return 1e-10*value }
+    let n: f64 = 10.0
+    while value >= n { n *= 10.0 }
+    1e-10 + 1.5 * n * 1e-16
+}
+
+priv fn cad_measure(value: f64, s: std.json.DocNode) -> str fails { DrawingError } {
+    let digits = cad_num(s, "precision")
+    if !(value >= 0.0 && value < 1e15 && digits >= 0.0 && digits <= 8.0 && digits.round() == digits) { fail drawing_error("Invalid dimension measurement or precision") }
+    let precision = digits.to_u64()
+    if cad_str(s, "units") == "architectural" {
+        let per = 1u64 << precision
+        let rounded = value*per.to_f64()+0.5
+        let steps = (rounded+cad_tolerance(rounded)).floor().to_u64()
+        let feet = steps/(12*per)
+        let rest = steps%(12*per)
+        let inches = rest/per
+        let num = rest%per
+        let den = per
+        while num > 0 && num%2 == 0 { num /= 2; den /= 2 }
+        let zeros = cad_str(s, "feetInchZeros", "inches")
+        let show = feet > 0 || zeros == "feet" || zeros == "both"
+        if rest == 0 && show && zeros != "inches" && zeros != "both" { return "$feet'" }
+        let out = if show { "$feet'-" } else { "" }
+        if num == 0 || inches > 0 || show { out = "$out$inches" }
+        if num > 0 {
+            let fraction = cad_str(s, "fraction", "inline")
+            if fraction == "inline" {
+                if inches > 0 || show { out = "$out " }
+                out = "$out$num/$den"
+            } else {
+                let height = model_number(cad_round(cad_num(s, "fractionScale", 1.0)))
+                let sep = if fraction == "stacked" { "/" } else { "#" }
+                out = "$out{\\H${height}x;\\S$num$sep$den;}"
+            }
+        }
+        return "$out\""
+    }
+    cad_decimal(value, precision, cad_str(s, "suppressZeros"))
+}
+
+priv fn cad_decimal(value: f64, precision: u64, zeros: str) -> str {
+    let text = std.text.fmt_f64_fixed(value+cad_tolerance(value), precision)
+    let end = text.len()
+    if precision > 0 && (zeros == "trailing" || zeros == "both") {
+        while end > 1 && text.byte(end-1) == '0' { end -= 1 }
+        if text.byte(end-1) == '.' { end -= 1 }
+    }
+    let start: u64 = if end > 1 && text.starts_with("0.") && (zeros == "both" || zeros == "leading") { 1 } else { 0 }
+    text[start..end].clone()
+}
+
+priv fn cad_shift(a: GeoPoint, b: GeoPoint, d: f64) -> GeoPoint {
+    GeoPoint { x: a.x + b.x*d, y: a.y + b.y*d }
+}
+
+priv fn cad_dot(a: GeoPoint, b: GeoPoint, d: GeoPoint) -> f64 {
+    (b.x-a.x)*d.x + (b.y-a.y)*d.y
+}
+
+priv fn cad_direction(angle: f64) -> GeoPoint {
+    let turn = author_turn(angle)
+    if turn == 0.0 { return GeoPoint { x: 1.0, y: 0.0 } }
+    if turn == 90.0 { return GeoPoint { x: 0.0, y: 1.0 } }
+    if turn == 180.0 { return GeoPoint { x: -1.0, y: 0.0 } }
+    if turn == 270.0 { return GeoPoint { x: 0.0, y: -1.0 } }
+    cad_vector(angle*std.f64.PI/180.0)
+}
+
+priv fn cad_dim_part(mut w: CadFile, op: u8, who: str, part: str, owner: str, layer: str) {
+    let handle = cad_hash("dimension-picture:", "$who/$part")
+    cad_write_claim(mut w, handle)
+    cad_write_byte(mut w, op)
+    cad_write_name(mut w, handle)
+    cad_write_name(mut w, owner)
+    cad_write_name(mut w, layer)
+    w.capacity += 512
+}
+
+priv fn cad_dim_point(mut w: CadFile, mut box: GeoBox, pt: GeoPoint) {
+    cad_write_point(mut w, pt)
+    cad_include(mut box, pt)
+}
+
+
+priv fn cad_dim_mask(s: std.json.DocNode) -> (bool, u8) fails { DrawingError } {
+    let .Some(mask) = s.get("textMask") else { return (false, 0) }
+    if mask.is_bool() { return (mask.as_bool() ?? false, 0) }
+    let color = cad_num(mask, "color")
+    if color < 1.0 || color > 255.0 || color.round() != color { fail drawing_error("Invalid dimension mask") }
+    (true, color.to_u8())
+}
+
+priv fn cad_dim_file_text(e: std.json.DocNode) -> str {
+    let own = cad_str(e, "text", "<>")
+    if e.get("textBelow").is_none() { return own }
+    let lower = cad_str(e, "textBelow")
+    "$own\\X$lower"
+}
+
+// What a dimension draws above its line and below it, each as an MTEXT holds
+// it. Empty words below still take their place.
+priv fn cad_dim_labels(e: std.json.DocNode, mark: str) -> (str, str, bool) {
+    let (upper, lower) = cad_dim_words(e, mark)
+    let .Some(words) = lower else { return ("\\A1;$upper", "", false) }
+    ("\\A1;$upper", if words.is_empty() { "" } else { "\\A1;$words" }, true)
+}
+
+// The first <> stands for the measurement, and the first \X starts the words
+// below, wherever either comes from.
+priv fn cad_dim_words(e: std.json.DocNode, mark: str) -> (str, Option<str>) {
+    let text = cad_dim_file_text(e)
+    if (try text.find("<>")) is .Ok(i) { text = "${text[0..i]}$mark${text[i+2..text.len()]}" }
+    if (try text.find("\\X")) is .Ok(i) { return (text[0..i].clone(), .Some(text[i+2..text.len()].clone())) }
+    (text, .None)
+}
+
+priv fn cad_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, p: CadPlan, who: str) -> CadPicture fails { DrawingError } {
+    let style = cad_style(p, cad_str(s, "textStyle", "Standard"))?
+    cad_drawn_picture(mut w, e, s, p.styles[style], p.pictures.len()+1, who)?
+}
+
+// The picture of a dimension whose text is in `face`. Its block is the
+// drawing's anonymous block of this number.
+priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNode, face: CadStyle, number: u64, who: str) -> CadPicture fails { DrawingError } {
+    let kind = cad_str(e, "kind")
+    if kind == "ordinate-dimension" { return cad_ordinate(mut w, e, s, face, number, who)? }
+    if kind == "angular-dimension" || kind == "arc-length-dimension" { return cad_arc_picture(mut w, e, s, face, number, who)? }
+    let jogged = kind == "jogged-radius-dimension"
+    let diameter = kind == "diameter-dimension"
+    let radial = diameter || jogged || kind == "radius-dimension"
+    let movement = cad_text_move(e, s)
+    let c = if radial { cad_radial_course(e, diameter)? } else { cad_course(e, kind == "aligned-dimension", movement)? }
+    let a = c.from
+    let b = c.to
+    let length = c.value
+    let angle = c.angle
+    let normal = c.across
+    let definition = c.definition
+    let value = if diameter { 2.0*c.value } else { c.value }
+    let measured = value*cad_round(cad_num(s, "measurementScale", 1.0))
+    let rotation = cad_read_angle(angle)
+    let f = cad_span(c, rotation)
+    cad_positive(f.length, "projected dimension span")?
+    let run = f.run
+    let mid = f.middle
+    let scale = cad_round(cad_num(e, "scale", cad_num(s, "scale", 1.0)))
+    let size = cad_round(cad_num(s, "arrowSize"))*scale
+    let gap = cad_round(cad_num(s, "textGap"))*scale
+    let height = cad_round(cad_num(s, "textHeight"))*scale
+    let offset = cad_round(cad_num(s, "extensionOffset"))*scale
+    let beyond = cad_round(cad_num(s, "extensionBeyond"))*scale
+    let block = cad_tick(s)?
+    let tick = block != ""
+    let reach = if tick { cad_round(cad_num(s, "lineExtension", cad_num(s, "arrowSize")))*scale } else { -size }
+    let centered = cad_str(e, "textPlacement", cad_str(s, "textPlacement")) == "centered"
+    let dir = f.quarter
+    let up = f.above
+    let prefix = cad_str(s, "prefix")
+    let suffix = cad_str(s, "suffix")
+    let radial_prefix = if diameter { "∅" } else if radial { "R" } else { "" }
+    let mark = "$radial_prefix$prefix${cad_measure(measured, s)?}$suffix"
+    let (label, lower, below) = cad_dim_labels(e, mark)
+    let note = CadNote { height, flags: 1, align: 1, down: 1 }
+    let l = cad_layout(face, label, note)?
+    let half = (l.frame.high.y-l.frame.low.y)/2.0
+    let width = l.widest
+    let lower_layout: Option<CadLayout> = .None
+    if below {
+        let second_layout = cad_layout(face, lower, note)?
+        width = std.f64.max(width, second_layout.widest)
+        lower_layout = .Some(move second_layout)
+    }
+    let text = if centered && !below { mid } else { cad_shift(mid, up, gap+half) }
+    let saved = text
+    let outward = false
+    let line = (a, b)
+    let horizontal = radial && cad_str(s, "radialText") == "horizontal"
+    let jog = if jogged { cad_round(cad_num(s, "jogAngle", 45.0)) } else { 45.0 }
+    let name = "*D$number"
+    let layer = cad_str(e, "layer")
+    let record = cad_hash("dimension-picture:", "$who/record")
+    let begin = cad_hash("dimension-picture:", "$who/begin")
+    let end = cad_hash("dimension-picture:", "$who/end")
+    cad_write_claim(mut w, record)
+    cad_write_claim(mut w, begin)
+    cad_write_claim(mut w, end)
+    cad_write_open_block(mut w, begin, record, name, false, 1)
+    let bounds = cad_empty()
+    let weight = cad_dim_weight(s, "dimensionLineweight")
+    let lines: Vec<(GeoPoint, GeoPoint)> = []
+    let leaders: Vec<(GeoPoint, GeoPoint)> = []
+    let arrows: Vec<(GeoPoint, f64, str)> = []
+    if radial {
+        run = c.along
+        let stop: f64 = if tick { 0.0 } else { size }
+        let placed = e.get("textFromCenter").is_some()
+        let distance = if placed { cad_round(cad_num(e, "textFromCenter")) } else { length+2.0*size+gap+width/2.0 }
+        if jogged {
+            let origin = cad_rounded(cad_point(e, "start"))
+            let bend = cad_rounded(cad_point(e, "jog"))
+            let across = cad_direction(angle+180.0-jog)
+            let denom = across.x*run.y-across.y*run.x
+            if denom == 0.0 { fail drawing_error("Invalid jog angle") }
+            let t = ((a.x-bend.x)*run.y-(a.y-bend.y)*run.x)/denom
+            let near = cad_shift(bend, across, t)
+            let far = cad_shift(bend, across, -t)
+            let last = cad_shift(a, run, length-stop)
+            let over: f64 = if tick { reach } else { 0.0 }
+            lines.push((origin, far))
+            lines.push((far, near))
+            arrows.push((b, -1.0, "arrowhead-1"))
+            mid = GeoPoint { x: (near.x+last.x)/2.0, y: (near.y+last.y)/2.0 }
+            if horizontal {
+                rotation = 0.0
+                dir = cad_direction(0.0)
+                up = cad_direction(90.0)
+                text = mid
+                let distance_along = cad_dot(a, mid, run)
+                let wide = if run.x == 0.0 { std.f64.INFINITY } else { (gap+width/2.0)/run.x.abs() }
+                let high = if run.y == 0.0 { std.f64.INFINITY } else { (gap+half)/run.y.abs() }
+                let out = std.f64.min(wide, high)
+                lines.push((cad_shift(a, run, distance_along-out-over), near))
+                lines.push((cad_shift(a, run, length-stop+over), cad_shift(a, run, distance_along+out)))
+            } else {
+                lines.push((near, cad_shift(a, run, length-stop+over)))
+                text = cad_shift(mid, up, gap+half)
+            }
+        } else if placed && distance < length {
+            let middle = std.f64.min(distance, length-2.0*size-gap-width/2.0)
+            mid = cad_shift(a, run, middle)
+            lines.push((cad_shift(a, run, middle-width/2.0-gap), cad_shift(a, run, length-stop)))
+            arrows.push((b, -1.0, "arrowhead-1"))
+            text = if centered { mid } else { cad_shift(mid, up, gap+half) }
+        } else {
+            let opposite = cad_shift(a, run, -length)
+            let last = cad_shift(a, run, length+stop)
+            if horizontal && run.y != 0.0 {
+                let drop = if !centered && run.y < 0.0 { 2.0*half } else { 0.0 }
+                let elbow = cad_shift(a, run, length+2.0*size+drop)
+                let level = GeoPoint { x: if run.x < 0.0 { -1.0 } else { 1.0 }, y: 0.0 }
+                let landing = cad_shift(elbow, level, size)
+                lines.push((landing, elbow))
+                lines.push((elbow, last))
+                rotation = 0.0
+                dir = cad_direction(0.0)
+                up = cad_direction(90.0)
+                mid = cad_shift(landing, level, gap+width/2.0)
+                text = mid
+            } else {
+                let start = if centered { length+2.0*size } else { distance+width/2.0+gap }
+                lines.push((cad_shift(a, run, start), last))
+                mid = cad_shift(a, run, distance)
+                text = if centered { mid } else { cad_shift(mid, up, gap+half) }
+            }
+            arrows.push((b, 1.0, "arrowhead-1"))
+            if diameter {
+                lines.push((opposite, b))
+                if !tick { lines.push((cad_shift(a, run, -length-stop), cad_shift(a, run, -length-stop-size))) }
+                arrows.push((opposite, -1.0, "arrowhead-2"))
+            } else { lines.push((a, b)) }
+        }
+        saved = if below || e.get("textFromCenter").is_some() { mid } else { text }
+    } else {
+        arrows.push((f.first, 1.0, "arrowhead-1"))
+        arrows.push((f.second, -1.0, "arrowhead-2"))
+        for (pt, foot, part) in [(a, f.first, "extension-1"), (b, f.second, "extension-2")] {
+            let sign: f64 = if cad_dot(pt, definition, normal) >= 0.0 { 1.0 } else { -1.0 }
+            let from = cad_shift(pt, normal, sign*offset)
+            let to = cad_shift(foot, normal, sign*beyond)
+            cad_dim_part(mut w, 40, who, part, record, layer)
+            cad_write_number(mut w, cad_dim_weight(s, "extensionLineweight"))
+            if w.collect { w.geometry.extensions.push((from, to)) }
+            cad_dim_point(mut w, mut bounds, from)
+            cad_dim_point(mut w, mut bounds, to)
+        }
+        let fit = CadFit { size, gap, beyond, width, half, tick, centered, below, movement,
+            outside: cad_str(s, "textFit", "inside") != "inside",
+            reach: cad_round(cad_num(s, "lineExtension", cad_num(s, "arrowSize")))*scale }
+        let drawn = if e.get("textAt").is_some() { cad_placed_strokes(cad_held_point(e, "textAt")?, f, fit) } else { cad_text_strokes(f, fit) }
+        lines = move drawn.lines
+        leaders = move drawn.leaders
+        outward = drawn.outward
+        line = drawn.span
+        text = drawn.middle
+        saved = drawn.saved
+    }
+    let index: u64 = 1
+    for (from, to) in lines {
+        let part = if index == 1 { "dimension-line" } else { "dimension-line-$index" }
+        cad_dim_part(mut w, 40, who, part, record, layer)
+        cad_write_number(mut w, weight)
+        if w.collect { w.geometry.lines.push((from, to)) }
+        cad_dim_point(mut w, mut bounds, from)
+        cad_dim_point(mut w, mut bounds, to)
+        index += 1
+    }
+    index = 1
+    for (from, to) in leaders {
+        cad_dim_part(mut w, 40, who, "leader-$index", record, layer)
+        cad_write_number(mut w, weight)
+        if w.collect { w.geometry.leaders.push((from, to)) }
+        cad_dim_point(mut w, mut bounds, from)
+        cad_dim_point(mut w, mut bounds, to)
+        index += 1
+    }
+    if size > 0.0 {
+        let side = GeoPoint { x: -run.y, y: run.x }
+        for (tip, inward, part) in arrows {
+            if tick {
+                cad_dim_part(mut w, 43, who, part, record, layer)
+                let back = (inward > 0.0) != outward
+                let turn = (if radial { angle } else { js_atan2(run.y, run.x)/CAD_RAD }) + (if back { 180.0 } else { 0.0 })
+                let way = if radial && back { GeoPoint { x: -run.x, y: -run.y } } else { run }
+                cad_tick_at(mut w, mut bounds, block, tip, size, author_turn(turn), weight, way)
+            } else {
+                cad_dim_part(mut w, 42, who, part, record, layer)
+                let base = cad_shift(tip, run, inward*(if outward { -size } else { size }))
+                cad_solid_at(mut w, mut bounds, tip, base, side, normal, size/6.0)
+            }
+        }
+    }
+    cad_dim_part(mut w, 44, who, "text", record, layer)
+    cad_dim_label(mut w, mut bounds, s, move l, text, dir, rotation, height, label, face.name)?
+    if lower_layout is .Some(layout) {
+        let at = cad_shift(mid, up, -(gap+(layout.frame.high.y-layout.frame.low.y)/2.0))
+        cad_dim_part(mut w, 44, who, "text-below", record, layer)
+        cad_dim_label(mut w, mut bounds, s, move layout, at, dir, rotation, height, lower, face.name)?
+    }
+    cad_write_close_block(mut w, end, record, false)
+    CadPicture { geometry: std.mem.replace(mut w.geometry, CadDimGeometry {}), name, record, style: cad_str(s, "name"), definition, text: saved, angle, measured, bounds, horizontal, jog,
+        value, width, up, line }
+}
+
+priv fn cad_pictures(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) fails { DrawingError } {
+    if p.dims.len() == 0 && p.leaders.len() == 0 { return }
+    let saved = std.mem.replace(mut w.data, std.bytes.Bytes.new())
+    for block in p.ticks { cad_tick_block(mut w, block) }
+    let leaders = cad_field(root, "leaderStyles")
+    let arrows = leaders.elems()
+    while arrows.next(leaders) is .Some(s) {
+        let block = cad_arrow(s)?
+        if block.is_empty() || p.ticks.contains(block) { continue }
+        cad_arrow_block(mut w, block)
+        p.ticks.push(move block)
+    }
+    let layouts = cad_field(root, "layouts")
+    let it = layouts.elems()
+    for i in 0..p.sheets.len()+1 {
+        let n = if i == 0 { root } else { it.next(layouts) ?? root }
+        let owner = if i == 0 { "5" } else { p.sheets[i-1].record.clone() }
+        let layout = if i == 0 { "" } else { cad_str(n, "name") }
+        let list = cad_field(n, "entities")
+        let entities = list.elems()
+        for index in 0..list.len() {
+            let e = entities.next(list) ?? break
+            let kind = cad_str(e, "kind")
+            // A symbol used as leader content inherits transparency, even
+            // when it also has an ordinary INSERT elsewhere in the drawing.
+            if !w.collect && kind == "leader" && e.get("text").is_none() {
+                let style = author_key(cad_str(e, "style"))
+                let .Some(leader) = p.leaders.get_cloned(style) else { fail drawing_error("Unknown leader style $style") }
+                let named = leader.next(cad_field(root, "leaderStyles")) ?? root
+                let j = cad_leader_block(p, cad_str(e, "block", cad_str(named, "block")))?
+                let record = p.blocks[j].record.clone()
+                p.leader_owners.insert(move record)
+            }
+            if !kind.ends_with("-dimension") { continue }
+            let style = cad_str(e, "style")
+            let .Some(cursor) = p.dims.get_cloned(author_key(style)) else { fail drawing_error("Unknown dimension style $style") }
+            let s = cursor.next(cad_field(root, "dimensionStyles")) ?? root
+            let who = cad_str(e, "id", "@$layout/$index")
+            let picture = cad_picture(mut w, e, s, p, who)?
+            p.picture_index.insert("$owner/$index", p.pictures.len())
+            p.pictures.push(move picture)
+            cad_write_check(w)?
+        }
+    }
+    let data = std.mem.replace(mut w.data, move saved)
+    if !w.collect { p.picture_data = move data }
+}
+
+priv fn cad_dimension(mut w: CadFile, e: std.json.DocNode, p: CadPlan, op: u8, owner: str, index: u64, mut box: GeoBox) fails { DrawingError } {
+    let .Some(i) = p.picture_index.get_cloned("$owner/$index") else { fail drawing_error("Missing dimension picture or unsupported dimension in block") }
+    let picture = p.pictures[i]
+    cad_include(mut box, picture.bounds.low)
+    cad_include(mut box, picture.bounds.high)
+    cad_write_name(mut w, picture.name)
+    cad_write_point(mut w, picture.definition)
+    cad_write_point(mut w, picture.text)
+    let custom = e.get("text").is_some() || e.get("textBelow").is_some()
+    cad_write_byte(mut w, cad_flag(custom, 4) | cad_flag(e.get("textFromCenter").is_some() || e.get("textAt").is_some(), 2) | cad_flag(cad_str(e, "axis") == "x", 1))
+    if custom { cad_write_string(mut w, cad_escape(cad_dim_file_text(e))) }
+    cad_write_literal(mut w, cad_digits(picture.measured))
+    cad_write_name(mut w, picture.style)
+    if op == 19 {
+        cad_write_point(mut w, cad_point(e, "start"))
+        cad_write_point(mut w, cad_point(e, "jog"))
+    }
+    if op == 22 {
+        cad_write_point(mut w, cad_point(e, "feature"))
+        cad_write_point(mut w, picture.ordinate_end ?? cad_point(e, "leaderEnd"))
+    } else if op == 21 {
+        let a = cad_sweep(e)?
+        cad_write_point(mut w, a.first)
+        cad_write_point(mut w, a.second)
+        cad_write_point(mut w, a.center)
+        cad_write_literal(mut w, cad_digits(a.start*std.f64.PI/180.0))
+        cad_write_literal(mut w, cad_digits(((a.start+a.sweep)%360.0)*std.f64.PI/180.0))
+    } else if op == 20 {
+        for field in ["from", "to", "vertex"] { cad_write_point(mut w, cad_point(e, field)) }
+    } else if op >= 17 { cad_write_point(mut w, cad_point(e, "point")) }
+    else {
+        cad_write_point(mut w, cad_point(e, "from"))
+        cad_write_point(mut w, cad_point(e, "to"))
+    }
+    if op == 15 {
+        cad_write_byte(mut w, cad_flag(picture.angle != 0.0, 1))
+        if picture.angle != 0.0 { cad_write_number(mut w, picture.angle) }
+    }
+    let scale = e.get("scale").is_some()
+    let placement = e.get("textPlacement").is_some()
+    cad_write_word(mut w, (cad_flag(scale, 1)+cad_flag(placement, 1)+cad_flag(e.get("textMove").is_some(), 1)+cad_flag(picture.horizontal, 2)+cad_flag(picture.jog != 45.0, 1)).to_u64())
+    if scale { cad_write_word(mut w, 40); cad_write_number(mut w, cad_num(e, "scale")) }
+    if placement { cad_write_word(mut w, 77); cad_write_number(mut w, if cad_str(e, "textPlacement") == "centered" { 0.0 } else { 1.0 }) }
+    if e.get("textMove").is_some() {
+        cad_write_word(mut w, 279)
+        cad_write_number(mut w, match cad_str(e, "textMove") { "line" => 0.0, "leader" => 1.0, _ => 2.0 })
+    }
+    if picture.jog != 45.0 { cad_write_word(mut w, 50); cad_write_number(mut w, picture.jog*std.f64.PI/180.0) }
+    if picture.horizontal {
+        for code in [73u64, 74] { cad_write_word(mut w, code); cad_write_number(mut w, 1.0) }
+    }
+}

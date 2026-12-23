@@ -1,0 +1,79 @@
+namespace tsdraft
+
+/// A library of explicit read snapshots keyed by xref name. Source bytes
+/// and paths are never consulted when resolving a reference.
+pub struct ReadReferences {
+    priv entries: DxJson = DxJson {}
+    priv names: Set<str> = Set.new()
+    priv count: u64 = 0
+    priv depth: u64 = 0
+}
+
+pub fn ReadReferences.new() -> ReadReferences { ReadReferences {} }
+priv fn sdk_refs_empty(refs: ReadReferences) -> bool { refs.count == 0 }
+priv fn sdk_refs_json(refs: ReadReferences) -> str { refs.entries.json() }
+
+pub fn ReadReferences.add(mut refs: ReadReferences, name: str, drawing: ReadDrawing,
+    nested: ReadReferences = ReadReferences.new()) fails { DrawingError } {
+    sdk_require_geometry(drawing)?
+    if name.is_empty() || name.len() > 16384 || name.contains("\x00") { fail drawing_error("Expected an xref name") }
+    let key = author_key(name)
+    if refs.names.contains(key) { fail drawing_error("Duplicate xref name") }
+    if refs.count+nested.count >= 256 || nested.depth >= 16 { fail drawing_error("Too many references or nesting levels") }
+    let bound = refs.entries.fields.len()+std.json.encode(name).len()+drawing.json().len()+nested.entries.fields.len()+32
+    if bound > DRAWING_JSON_LIMIT { fail drawing_error("Read references exceed 64 MiB") }
+    let raw = standard_raw(drawing.data.root())
+    if sdk_refs_empty(nested) { refs.entries.put(name,raw) }
+    else { refs.entries.put(name,"{\"read\":$raw,\"xrefs\":${sdk_refs_json(nested)}}") }
+    let _ = refs.names.insert(move key)
+    refs.count += nested.count+1
+    refs.depth = std.num.max(refs.depth,nested.depth+1)
+}
+
+priv fn sdk_scene(r: ReadDrawing, options: RenderOptions) -> SceneOptions fails { DrawingError } {
+    if options.file.len() > 16384 { fail drawing_error("File label too long") }
+    let config = render_scene(options)?
+    if config.file.is_empty() { config.file = r.file.clone() }
+    config
+}
+
+priv fn sdk_assets(raw: str) -> Option<std.json.Doc> from { raw } fails { DrawingError } {
+    if raw.is_empty() { return .None }
+    if raw.len() > DRAWING_JSON_LIMIT { fail drawing_error("Expected assets up to 64 MiB") }
+    .Some(export_assets(raw)?)
+}
+
+pub fn ReadDrawing.to_svg(r: ReadDrawing, layout: Option<str> = .None, options: RenderOptions = RenderOptions {},
+    refs: ReadReferences = ReadReferences.new(), assets: str = "") -> str fails { DrawingError } {
+    sdk_require_geometry(r)?
+    if layout is .Some(name) && name.len() > 16384 { fail drawing_error("Layout name too long") }
+    let library = read_json(sdk_refs_json(refs))?
+    read_picture(r.data,layout,library,sdk_assets(assets)?,sdk_scene(r,options)?)?
+}
+
+/// Render each requested paper layout in order, or every layout when omitted.
+/// Resolve fields separately per layout, as the interactive sheet view does.
+pub fn ReadDrawing.to_pdf(r: ReadDrawing, options: PdfOptions = PdfOptions {},
+    refs: ReadReferences = ReadReferences.new(), assets: str = "") -> Vec<u8> fails { DrawingError } {
+    sdk_require_geometry(r)?
+    let list = cad_field(r.data.root(),"layouts")
+    let count = if options.layouts.is_empty() { list.len() } else { options.layouts.len() }
+    if count == 0 || count > 4096 { fail drawing_error("A paper plot needs 1 to 4096 layouts") }
+    if options.title is .Some(title) && title.len() > 1048576 { fail drawing_error("Plot title exceeds 1 MiB") }
+    let plot = Plotter { compress:options.compress, title:options.title.clone() }
+    let files = sdk_assets(assets)?
+    if files is .Some(given) && given.root().get("fonts") is .Some(fonts) { plot.font_files(fonts)? }
+    let config = sdk_scene(r,options.render)?
+    let library = read_json(sdk_refs_json(refs))?
+    let it = list.elems()
+    for i in 0..count {
+        let name = if options.layouts.is_empty() {
+            let sheet = it.next(list) ?? fail drawing_error("Missing paper layout")
+            cad_str(sheet,"name")
+        } else { options.layouts[i].clone() }
+        if name.len() > 16384 { fail drawing_error("Layout name too long") }
+        let svg = read_picture(r.data,.Some(move name),library,files,config)?
+        plot.sheet(svg)?
+    }
+    plot.finish()?
+}

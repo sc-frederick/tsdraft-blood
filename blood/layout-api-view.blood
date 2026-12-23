@@ -1,0 +1,92 @@
+namespace tsdraft
+
+priv fn lya_length(length: f64,ratio: f64,paper: str,units: str) -> f64 {
+    let model = length*ratio
+    let imperial = units == "in" || units == "ft"
+    if paper == "in" && !imperial { model *= 25.4 }
+    if paper == "mm" && imperial { model /= 25.4 }
+    model / (match units { "ft" => 12.0,"cm" => 10.0,"m" => 1000.0,_ => 1.0 })
+}
+
+priv fn lya_issue(problem: str) -> str {
+    "{\"problem\":${std.json.encode(problem)}}"
+}
+
+priv fn lya_pair(n: std.json.DocNode,key: str) -> GeoPoint fails { DrawingError } {
+    let v = n.get(key) ?? fail drawing_error("")
+    if !v.is_array() || v.len() != 2 || !(v.at(0) ?? n).is_number() || !(v.at(1) ?? n).is_number() {
+        fail drawing_error("")
+    }
+    cad_pair(v)
+}
+
+priv fn lya_view(n: std.json.DocNode,convert: bool) -> str fails { DrawingError } {
+    let paper = lya_string(n,"paper")?
+    let units = lya_string(n,"units")?
+    if paper != "in" && paper != "mm" {
+        let why = "The paper unit must be \"in\" or \"mm\""
+        return lya_issue(if convert { "$why, not ${std.json.encode(paper)}" } else { why })
+    }
+    if !lint_has(["in","ft","mm","cm","m"],units) { return lya_issue("Unknown units: ${std.json.encode(units)}") }
+    let ratio = cad_num(n,"ratio")
+    if convert {
+        if !cad_field(n,"length").is_number() { return lya_issue("The paper length must be a finite number") }
+        if !cad_field(n,"ratio").is_number() { return lya_issue("The ratio must be a finite number") }
+        let length = cad_num(n,"length")
+        if length < 0.0 { return lya_issue("The paper length cannot be negative") }
+        if ratio <= 0.0 { return lya_issue(RULE_RATIO) }
+        let result = lya_length(length,ratio,paper,units)
+        if result >= 1e100 {
+            return lya_issue("The result is 1e100 drawing units or more, and the leading CAD app reads only two exponent digits from DXF. Use a shorter paper length or a smaller ratio")
+        }
+        return if dwg_round(result) == 0.0 { "0" } else { lya_number(result)? }
+    }
+    let twist = dwg_round(cad_num(n,"twist"))
+    if (n.get("twist").is_some() && !cad_field(n,"twist").is_number()) || twist.abs() >= 360.0 {
+        return lya_issue("its twist must be a number of degrees more than -360 and less than 360")
+    }
+    if n.get("frozenLayers") is .Some(list) {
+        let why = "its frozenLayers must be a list of the names of layers"
+        if !list.is_array() { return lya_issue(why) }
+        let it = list.elems()
+        while it.next(list) is .Some(v) { if !v.is_str() { return lya_issue(why) } }
+    }
+    let corner = lya_pair(n,"corner") ?? return lya_issue("its corner must be a point of finite numbers, [x, y]")
+    if corner.x.abs() >= 1e100 || corner.y.abs() >= 1e100 { return lya_issue("its corner: $RULE_LARGE") }
+    let model = lya_pair(n,"center") ?? return lya_issue("its center must be a point of finite numbers, [x, y]")
+    if model.x.abs() >= 1e100 || model.y.abs() >= 1e100 { return lya_issue("its center: $RULE_LARGE") }
+    // The file stores the center in rotated coordinates rounded to six
+    // decimals. Undo the rotation only after that second rounding.
+    let d = cad_vector(twist*std.f64.PI/180.0)
+    let x = dwg_round(model.x)
+    let y = dwg_round(model.y)
+    let u = dwg_round(x*d.x-y*d.y)
+    let v = dwg_round(x*d.y+y*d.x)
+    if u.abs() >= 1e100 || v.abs() >= 1e100 { return lya_issue("its center, turned by its twist as a file holds it: $RULE_LARGE") }
+    for field in ["width","height"] {
+        if !cad_field(n,field).is_number() { return lya_issue("$field must be a finite number") }
+        let problem = lint_size(cad_num(n,field))
+        if !problem.is_empty() { return lya_issue("$field: $problem") }
+    }
+    if !cad_field(n,"ratio").is_number() { return lya_issue("The ratio must be a finite number") }
+    if ratio <= 0.0 { return lya_issue(RULE_RATIO) }
+    let width = dwg_round(cad_num(n,"width"))
+    let height = dwg_round(cad_num(n,"height"))
+    let span = lya_length(height,ratio,paper,units)
+    if span >= 1e100 {
+        return lya_issue("At the ratio ${model_number(ratio)} the viewport shows 1e100 drawing units or more, and the leading CAD app reads only two exponent digits from DXF. Use a smaller ratio")
+    }
+    let view = dwg_round(span)
+    if view == 0.0 {
+        return lya_issue("At the ratio ${model_number(ratio)} the viewport shows ${model_number(span)} drawing units up and down, which is written as 0, because tsdraft writes 6 decimals. Use a larger ratio")
+    }
+    let scale = height/view
+    let hw = width/scale/2.0
+    let hh = view/2.0
+    let dx = d.x.abs()*hw+d.y.abs()*hh
+    let dy = d.y.abs()*hw+d.x.abs()*hh
+    let center = GeoPoint { x:u*d.x+v*d.y,y:v*d.x-u*d.y }
+    let box = "[${lya_number(center.x-dx)?},${lya_number(center.y-dy)?},${lya_number(center.x+dx)?},${lya_number(center.y+dy)?}]"
+    let placed = GeoPoint { x:dwg_round(dwg_round(corner.x)+width/2.0),y:dwg_round(dwg_round(corner.y)+height/2.0) }
+    "{\"paperCenter\":${lya_point(placed)?},\"width\":${lya_number(width)?},\"height\":${lya_number(height)?},\"center\":${lya_point(center)?},\"viewHeight\":${lya_number(view)?},\"box\":$box,\"scale\":${lya_number(scale)?},\"twist\":${lya_number(twist)?},\"displayCenter\":${lya_point(GeoPoint { x:u,y:v })?}}"
+}

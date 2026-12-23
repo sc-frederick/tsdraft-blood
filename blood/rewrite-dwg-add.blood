@@ -1,0 +1,520 @@
+// Append to existing spaces. New entities carry TSDRAFT extended data and
+// are listed in the edit's XRECORD, including for unnamed additions.
+namespace tsdraft
+
+priv fn rw_dwg_mark_text(mut b:std.bytes.Bytes,code:u8,text:str) fails { DrawingError } {
+    let units=std.utf16.utf8_to_utf16(text)
+    if units.len()>2049 { fail drawing_error("DWG mark string too long") }
+    b.push_byte(code)
+    if code!=0 { b.push_byte(0) }
+    b.push_u16_le(units.len().to_u16())
+    for u in units { b.push_u16_le(u) }
+}
+
+priv fn rw_dwg_mark_data(name:str,id:str,key:u64,plain:str,digest:bool=false) -> std.bytes.Bytes fails { DrawingError } {
+    let hash=if digest { plain.clone() } else { std.enc.hex_str_in(std.crypto.sha256(plain),.Lower) }
+    if hash.len()<32 { fail drawing_error("Incomplete DWG mark digest") }
+    let mark=std.bytes.Bytes.new()
+    for text in ["1",name.clone(),id.clone(),std.text.fmt_hex_u64_upper(key,1),hash[0..32].clone()] {
+        rw_dwg_mark_text(mut mark,0,text)?
+    }
+    mark
+}
+
+priv fn rw_dwg_mark(name:str,id:str,key:u64,app:u64,plain:str,digest:bool=false) -> Vec<u8> fails { DrawingError } {
+    let mark=rw_dwg_mark_data(name,id,key,plain,digest)?
+    let out=std.bytes.Bytes.new()
+    out.push_u32_le(mark.len().to_u32())
+    rw_dwg_ref(mut out,5,rw_dwg_key(app))
+    out.push_bytes(mark)
+    out.into_vec()
+}
+
+priv fn rw_dwg_link(mut b:std.bytes.Bytes,code:u8,key:u64) {
+    b.push_byte(19)
+    rw_dwg_ref(mut b,code,rw_dwg_key(key))
+}
+
+priv fn rw_dwg_word(mut b:std.bytes.Bytes,tag:u8,n:u64) {
+    b.push_byte(tag)
+    b.push_u32_le(n.to_u32())
+}
+
+priv fn rw_dwg_object(key:u64,parent:u64) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.zeroed(8)
+    b.push_byte(20)
+    rw_dwg_ref(mut b,0,rw_dwg_key(key))
+    rw_dwg_word(mut b,23,0)
+    rw_dwg_word(mut b,4,1)
+    b.push_bytes(b"\x01\x01\x01\x00")
+    rw_dwg_link(mut b,4,parent)
+    rw_dwg_link(mut b,4,parent)
+    b
+}
+
+// Match the decimal conversion used for a new drawing (numbers.ts).
+priv fn rw_dwg_decimal(x:f64) -> f64 fails { DrawingError } {
+    if x.abs()>=1e15 { fail drawing_error("DWG addition coordinate exceeds limit") }
+    let s=coordinate(x)?
+    let value:f64=0.0
+    let places=0u64
+    let fraction=false
+    for i in 0..s.len() {
+        let ch=s.byte(i)
+        if ch=='-' { continue }
+        if ch=='.' { fraction=true; continue }
+        if ch<'0' || ch>'9' { fail drawing_error("Unsupported DWG decimal") }
+        value=value*10.0+(ch-48u8).to_f64()
+        if fraction { places+=1 }
+    }
+    let step:f64=10.0
+    while places>0 {
+        if (places&1)!=0 { value/=step }
+        places>>=1
+        step*=step
+    }
+    if x<0.0 && value!=0.0 { -value } else { value }
+}
+
+priv fn rw_dwg_plain_point(p:RwDwgPoint) -> str fails { DrawingError } {
+    "[${coordinate(p.x)?},${coordinate(p.y)?}]"
+}
+
+priv fn rw_dwg_new_entity(mut ed:RwDwgEdit,c:DwgContainer,db:DwDb,node:std.json.DocNode,key:u64,name:str,id:str,app:u64,mode:f64,owner:f64,layers:std.BTreeMap<str,RwDwgLayer>) -> Vec<u8> fails { DrawingError } {
+    let kind=rw_dwg_str(node,"kind")?
+    let requested=rw_dwg_str(node,"layer")?
+    let .Some(layer)=layers.get_view(requested.ascii_upper_str()) else { fail drawing_error("Missing DWG layer $requested") }
+    if layer.locked || layer.name.contains("|") { fail drawing_error("Unavailable DWG addition layer") }
+    let r=DwValue {}
+    for field in ["hasGraphics","reactorCount","hasDataStoreData","linetypeFlags","materialFlags","plotStyleFlags","shadowFlags","hasFullVisualStyle","hasFaceVisualStyle","hasEdgeVisualStyle","invisible","thickness"] {
+        rw_dwg_set(mut r,field,0.0)
+    }
+    rw_dwg_set(mut r,"handle",rw_dwg_key(key))
+    rw_dwg_set(mut r,"entityMode",mode)
+    if mode==0.0 { rw_dwg_set(mut r,"owner",owner,4.0) }
+    rw_dwg_set(mut r,"noXDictionary",1.0)
+    rw_dwg_set(mut r,"color",256.0)
+    rw_dwg_set(mut r,"linetypeScale",1.0)
+    rw_dwg_set(mut r,"lineweight",29.0)
+    rw_dwg_set(mut r,"layer",layer.handle,5.0)
+    rw_dwg_set(mut r,"extrusion",0.0,0.0,1.0)
+    let plain=DxJson {}
+    let code:u64=0
+    if kind=="line" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","from","to"])?
+        code=19
+        let a=rw_dwg_point(node,"from")?
+        let b=rw_dwg_point(node,"to")?
+        let from=rw_dwg_plain_point(a)?
+        let to=rw_dwg_plain_point(b)?
+        if from==to { fail drawing_error("Degenerate DWG line") }
+        plain.put("from",from)
+        plain.text("kind",kind)
+        plain.text("layer",layer.name)
+        plain.put("to",to)
+        rw_dwg_set(mut r,"zIsZero",1.0)
+        rw_dwg_set(mut r,"startX",rw_dwg_decimal(a.x)?)
+        rw_dwg_set(mut r,"startY",rw_dwg_decimal(a.y)?)
+        rw_dwg_set(mut r,"endX",rw_dwg_decimal(b.x)?)
+        rw_dwg_set(mut r,"endY",rw_dwg_decimal(b.y)?)
+    } else if kind=="insert" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","block","at","rotation","scale"])?
+        code=7
+        rw_dwg_drop(mut r,"thickness")
+        let def=db.records[rw_dwg_named(db,"BLOCK_RECORD",rw_dwg_str(node,"block")?)?]
+        if def.n("hasAttributes")!=0.0 || def.s("name").starts_with("*") { fail drawing_error("Unsupported DWG block for addition") }
+        let p=rw_dwg_point(node,"at")?
+        let factor=if node.get("scale").is_some() { rw_dwg_point(node,"scale")? } else { RwDwgPoint { x:1.0,y:1.0 } }
+        let x=rw_dwg_decimal(factor.x)?
+        let y=rw_dwg_decimal(factor.y)?
+        let rotation=rw_dwg_num(node,"rotation")?
+        if x==0.0 || y==0.0 || rotation<0.0 || rotation>=360.0 { fail drawing_error("Invalid DWG insert transform") }
+        plain.put("at",rw_dwg_plain_point(p)?)
+        plain.put("attributes","[]")
+        plain.text("block",def.s("name"))
+        plain.text("kind",kind)
+        plain.text("layer",layer.name)
+        plain.put("rotation",coordinate(rotation)?)
+        plain.put("scale",rw_dwg_plain_point(factor)?)
+        rw_dwg_set(mut r,"insertion",rw_dwg_decimal(p.x)?,rw_dwg_decimal(p.y)?)
+        rw_dwg_set(mut r,"scaleFlags",if x==1.0 { if y==1.0 { 3.0 } else { 1.0 } } else { 0.0 })
+        if x!=1.0 { rw_dwg_set(mut r,"scaleX",x) }
+        if x!=1.0 || y!=1.0 { rw_dwg_set(mut r,"scaleY",y); rw_dwg_set(mut r,"scaleZ",1.0) }
+        rw_dwg_set(mut r,"rotation",rw_dwg_decimal(rotation)?/(180.0/std.f64.PI))
+        rw_dwg_set(mut r,"hasAttributes",0.0)
+        rw_dwg_set(mut r,"block",def.n("handle"),5.0)
+        rw_dwg_instance(mut ed,db,c,r,key,true)?
+    } else if kind=="point" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","at","rotation"])?
+        code=27
+        let p=rw_dwg_point(node,"at")?
+        let rotation=rw_dwg_num(node,"rotation")?
+        if rotation<0.0 || rotation>=360.0 { fail drawing_error("Unsupported DWG point angle") }
+        plain.put("at",rw_dwg_plain_point(p)?)
+        plain.text("kind",kind)
+        plain.text("layer",layer.name)
+        if coordinate(rotation)?!="0" { plain.put("rotation",coordinate(rotation)?) }
+        rw_dwg_set(mut r,"at",rw_dwg_decimal(p.x)?,rw_dwg_decimal(p.y)?)
+        let angle=if coordinate(rotation)?=="0" { 0.0 } else { rw_dwg_decimal(360.0-rotation)?*std.f64.PI/180.0 }
+        rw_dwg_set(mut r,"xAngle",angle)
+    } else if kind=="polyline" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","points","closed","width","widths","bulges","linetypeGeneration"])?
+        code=77
+        rw_dwg_drop(mut r,"thickness")
+        rw_dwg_drop(mut r,"extrusion")
+        let points=node.get("points") ?? fail drawing_error("Missing DWG polyline points")
+        let closed=if node.get("closed") is .Some(v) { v.as_bool() ?? fail drawing_error("Invalid polyline flag") } else { false }
+        if !points.is_array() || points.len()<2 || points.len()>65536 { fail drawing_error("Unsupported DWG polyline length") }
+        plain.text("layer",layer.name)
+        let list=DwValue { key:"points" }
+        let coords:Vec<str> = []
+        let each=points.elems()
+        while each.next(points) is .Some(item) {
+            let p=rw_dwg_xy(item)?
+            let coord=rw_dwg_plain_point(p)?
+            let first=coords.is_empty()
+            if !first && coords[coords.len()-1]==coord { fail drawing_error("Duplicate polyline vertices") }
+            coords.push(move coord)
+            let v=DwValue {}
+            rw_dwg_set(mut v,if first { "x" } else { "dx" },rw_dwg_decimal(p.x)?)
+            rw_dwg_set(mut v,if first { "y" } else { "dy" },rw_dwg_decimal(p.y)?)
+            list.children.push(move v)
+        }
+        if closed && coords[0]==coords[coords.len()-1] { fail drawing_error("Repeated closing vertex") }
+        rw_dwg_sides(mut r,node,points.len(),closed)?
+        rw_dwg_set(mut r,"pointCount",points.len().to_f64())
+        r.children.push(move list)
+        dw_polyline(r,mut plain)?
+    } else if kind=="paragraph" {
+        return rw_dwg_paragraph(db,node,key,name,id,app,mode,owner,layer)?
+    } else if kind=="text" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","at","height","value","style","rotation"])?
+        code=1
+        let p=rw_dwg_point(node,"at")?
+        let style=if node.get("style").is_some() { rw_dwg_str(node,"style")? } else { "Standard" }
+        let font=db.records[rw_dwg_named(db,"STYLE",style)?]
+        if font.n("widthFactor",1.0)!=1.0 || font.n("obliqueAngle")!=0.0 || font.n("fixedHeight")!=0.0 { fail drawing_error("Unsupported DWG text style metrics") }
+        let height=rw_dwg_num(node,"height")?
+        let rotation=rw_dwg_num(node,"rotation")?
+        let content=node.get("value") ?? fail drawing_error("Missing DWG text")
+        if !content.is_str() { fail drawing_error("Invalid DWG text") }
+        let value=rw_dwg_line_text("",content,false)?
+        if value.is_empty() || rw_dwg_decimal(height)?<=0.0 || rotation<0.0 || rotation>=360.0 { fail drawing_error("Invalid DWG text") }
+        plain.put("height",coordinate(height)?)
+        plain.text("kind",kind)
+        plain.text("layer",layer.name)
+        plain.put("point",rw_dwg_plain_point(p)?)
+        plain.put("rotation",coordinate(rotation)?)
+        plain.text("style",font.s("name"))
+        plain.text("value",value)
+        let angle=rw_dwg_decimal(rotation)?/(180.0/std.f64.PI)
+        rw_dwg_set(mut r,"dataFlags",if angle==0.0 { 255.0 } else { 247.0 })
+        rw_dwg_set(mut r,"insertion",rw_dwg_decimal(p.x)?,rw_dwg_decimal(p.y)?)
+        rw_dwg_set(mut r,"extrusionIsDefault",0.0)
+        if angle!=0.0 { rw_dwg_set(mut r,"rotation",angle) }
+        rw_dwg_set(mut r,"height",rw_dwg_decimal(height)?)
+        r.children.push(DwValue { key:"text",text:value })
+        rw_dwg_set(mut r,"style",font.n("handle"),5.0)
+    } else if kind=="ellipse" {
+        code=35
+        rw_dwg_ellipse(mut r,node,mut plain,layer.name)?
+    } else if kind=="circle" || kind=="arc" {
+        rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","center","radius","startAngle","endAngle"])?
+        code=if kind=="circle" { 18 } else { 17 }
+        let p=rw_dwg_point(node,"center")?
+        let radius=rw_dwg_num(node,"radius")?
+        if rw_dwg_decimal(radius)?<=0.0 { fail drawing_error("Invalid DWG circle radius") }
+        plain.put("center",rw_dwg_plain_point(p)?)
+        rw_dwg_set(mut r,"center",rw_dwg_decimal(p.x)?,rw_dwg_decimal(p.y)?)
+        rw_dwg_set(mut r,"radius",rw_dwg_decimal(radius)?)
+        if kind=="arc" {
+            if !node.get("startAngle").is_some() || !node.get("endAngle").is_some() { fail drawing_error("Missing DWG arc angles") }
+            let a=rw_dwg_num(node,"startAngle")?
+            let b=rw_dwg_num(node,"endAngle")?
+            if a<0.0 || b<0.0 || a>=360.0 || b>=360.0 || coordinate(a)?==coordinate(b)? { fail drawing_error("Invalid DWG arc") }
+            plain.put("end",coordinate(b)?)
+            rw_dwg_set(mut r,"startAngle",rw_dwg_decimal(a)?/(180.0/std.f64.PI))
+            rw_dwg_set(mut r,"endAngle",rw_dwg_decimal(b)?/(180.0/std.f64.PI))
+        }
+        if kind=="circle" && (node.get("startAngle").is_some() || node.get("endAngle").is_some()) { fail drawing_error("Unexpected circle angles") }
+        plain.text("kind",kind)
+        plain.text("layer",layer.name)
+        plain.put("radius",coordinate(radius)?)
+        if kind=="arc" { plain.put("start",coordinate(rw_dwg_num(node,"startAngle")?)?) }
+    } else { fail drawing_error("Unsupported DWG addition $kind") }
+    let json=if kind=="polyline" || node.get("color").is_some() || node.get("transparency").is_some() || node.get("linetype").is_some() || node.get("lineweight").is_some() || node.get("linetypeScale").is_some() {
+        rw_dwg_added_pen(mut r,db,node,mut plain)?
+        rw_dwg_plain_object(plain.json(),false)?
+    } else { plain.json() }
+    let raw=rw_dwg_mark(name,id,key,app,json)?
+    rw_dwg_set(mut r,"eed",0.0,raw.len().to_f64(),1.0)
+    let rec=RwDwgRecord { value:r,plan:dw_schema("$code")?,raw,code }
+    rw_dwg_encoded(rec)?
+}
+
+priv fn rw_dwg_unique_id(node:std.json.DocNode,layout:str,index:u64,mut ids:std.BTreeMap<str,bool>) -> str fails { DrawingError } {
+    let id=rw_dwg_id(node,layout,index)?
+    if node.get("id").is_some() {
+        if id.len()>64 { fail drawing_error("DWG addition id exceeds 64 characters") }
+        for i in 0..id.len() {
+            let b=id.byte(i)
+            if !(b>='0' && b<='9') && !((b|32)>='a' && (b|32)<='z') && b!='_' && b!='.' && b!='-' { fail drawing_error("Invalid DWG addition id") }
+        }
+    }
+    if id.is_empty() || ids.contains(id.ascii_upper_str()) { fail drawing_error("Invalid or duplicate DWG addition id") }
+    ids.insert(id.ascii_upper_str(),true)
+    id
+}
+
+priv fn rw_dwg_space(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,items:std.json.DocNode,name:str,layout:str,app:u64,layers:std.BTreeMap<str,RwDwgLayer>,
+    mut record:std.bytes.Bytes,mut ids:std.BTreeMap<str,bool>) fails { DrawingError } {
+    if items.len()==0 { return }
+    let (space,mode)=rw_dwg_target(db,layout)?
+    let owner=db.records[space].n("handle")
+    let parent=rw_dwg_touch(mut ed,db,c,space)?
+    let it=items.elems()
+    let index=0u64
+    while it.next(items) is .Some(node) {
+        let id=rw_dwg_unique_id(node,layout,index,mut ids)?
+        let reused=ed.reuse.get_cloned(id.ascii_upper_str())
+        let handle=reused ?? ed.seed
+        if !reused.is_some() { ed.seed+=1 }
+        let bytes=rw_dwg_new_entity(mut ed,c,db,node,handle,name,id,app,mode,owner,layers)?
+        ed.added.push(RwDwgAdded { handle,bytes })
+        if !reused.is_some() { rw_dwg_append(mut ed.touched[parent].value,"ownedEntities","ownedCount",handle,3)? }
+        rw_dwg_listing(mut record,id,handle)?
+        index+=1
+    }
+}
+
+priv fn rw_dwg_add(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode,add:std.json.DocNode,replace:bool,source:str) fails { DrawingError } {
+    let model=add.get("model") ?? fail drawing_error("Missing DWG addition list")
+    let layouts=add.get("layouts") ?? fail drawing_error("Missing layout additions")
+    let defs=add.get("definitions") ?? fail drawing_error("Missing DWG definitions")
+    rw_dwg_keys(defs,["layers","blocks","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles"])?
+    let layer_count=if defs.get("layers") is .Some(list) { list.len() } else { 0u64 }
+    if layer_count>256 { fail drawing_error("Too many DWG addition layers") }
+    let count=model.len()
+    let sheets=layouts.fields()
+    while sheets.next(layouts) is .Some(sheet) { count+=sheet.value.len() }
+    if count==0 && layer_count==0 && source.is_empty() {
+        if replace { rw_dwg_clear(mut ed,db,c,root)? }
+        return
+    }
+    if count>4096 { fail drawing_error("Too many DWG additions") }
+    let name=rw_dwg_str(root,"name")?
+    if ed.reuse.len()>count { fail drawing_error("Invalid DWG reuse count") }
+    let lib=RwDwgLibrary { work:RwDxfWork { next:0 } }
+    let order=if source.is_empty() { rw_dwg_layer_order(defs,model,layouts)? } else {
+        let read=read_document(source)?
+        rw_dwg_library(mut ed,db,root,read.root(),defs,model,layouts,mut lib)?
+    }
+    let layer_start=if source.is_empty() { ed.seed+count-ed.reuse.len() } else { ed.seed }
+    let layers=rw_dwg_layers(db,defs,layer_start,order)?
+    let after=layer_start+layer_count
+    if !source.is_empty() { rw_dwg_styles(mut lib,db,mut after)? }
+    let old=dw_edit_link(db,db.edit_dict,name)?
+    let next=after
+    let app=dw_handle(db.edit_app)
+    if app==0 { app=next; next+=1 }
+    let dict=dw_handle(db.edit_dict)
+    if dict==0 { dict=next; next+=1 }
+    let xrec=dw_handle(old)
+    if xrec==0 { xrec=next; next+=1 }
+    if next>=1u64<<54 { fail drawing_error("DWG handles exhausted") }
+    let record=std.bytes.Bytes.new()
+    record.push_bytes(b"\x46\x00\x01\x00")
+    if source.is_empty() {
+        let ids:std.BTreeMap<str,bool> = std.BTreeMap.new()
+        rw_dwg_space(mut ed,db,c,model,name,"",app,layers,mut record,mut ids)?
+        let index=0u64
+        let space=0u64
+        rw_dwg_new_layers(mut ed,db,c,defs,name,app,mut record,layer_start,order,space,mut index,lib.styles)?
+        let it=layouts.fields()
+        while it.next(layouts) is .Some(sheet) {
+            let layout=sheet.key_str()
+            if layout.is_empty() { fail drawing_error("Missing addition layout") }
+            rw_dwg_space(mut ed,db,c,sheet.value,name,layout,app,layers,mut record,mut ids)?
+            space+=1
+            rw_dwg_new_layers(mut ed,db,c,defs,name,app,mut record,layer_start,order,space,mut index,lib.styles)?
+        }
+        if ed.seed!=layer_start || index!=layer_count { fail drawing_error("Inconsistent DWG additions") }
+    } else {
+        rw_dwg_blocks(mut ed,db,c,mut lib,layers,defs,name,app,mut record,order)?
+    }
+    if db.edit_app==0.0 { rw_dwg_register(mut ed,db,c,app)? }
+    if db.edit_dict==0.0 { rw_dwg_dictionary(mut ed,db,c,name,dict,xrec)? }
+    else if old==0.0 {
+        let slot=rw_dwg_touch(mut ed,db,c,db.lookup(db.edit_dict)?)?
+        rw_dwg_entry(mut ed.touched[slot].value,name,xrec)?
+    }
+    if old==0.0 { rw_dwg_new_record(mut ed,xrec,dict,record)? }
+    else { rw_dwg_update_record(mut ed,db,c,old,record)? }
+    ed.seed=next
+}
+
+priv fn rw_dwg_clear(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode) fails { DrawingError } {
+    let old=dw_edit_link(db,db.edit_dict,rw_dwg_str(root,"name")?)?
+    let record=std.bytes.Bytes.new()
+    record.push_bytes(b"\x46\x00\x01\x00")
+    rw_dwg_update_record(mut ed,db,c,old,record)?
+}
+
+priv fn rw_dwg_update_record(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,key:f64,data:[u8]) fails { DrawingError } {
+    let i=db.lookup(key)?
+    let rec=rw_dwg_record(db,c,ed,i)?
+    if rec.value.key!="XRECORD" || rec.value.field("eed")?.z!=0.0 { fail drawing_error("Unsupported edit record dependencies") }
+    rw_dwg_set(mut rec.value,"eed",0.0)
+    rw_dwg_set(mut rec.value,"size",data.len().to_f64())
+    rw_dwg_set(mut rec.value,"editData",0.0,data.len().to_f64())
+    rec.raw=data.to_vec()
+    ed.changed.insert(i,rw_dwg_encoded(rec)?)
+}
+
+priv fn rw_dwg_register(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,app:u64) fails { DrawingError } {
+    let control=db.lookup(db.variable("appidControl"))?
+    let appslot=rw_dwg_touch(mut ed,db,c,control)?
+    rw_dwg_append(mut ed.touched[appslot].value,"entries","entryCount",app,2)?
+    let acad=rw_dwg_record(db,c,ed,rw_dwg_named(db,"APPID","ACAD")?)?
+    rw_dwg_set(mut acad.value,"handle",rw_dwg_key(app))
+    rw_dwg_set(mut acad.value,"eed",0.0)
+    rw_dwg_set(mut acad.value,"owner",db.variable("appidControl"),4.0)
+    if !acad.value.has("name") || acad.value.n("reactorCount")!=0.0 || acad.value.n("noXDictionary")!=1.0 { fail drawing_error("Unsupported DWG application dependencies") }
+    let label=acad.value.find("name")
+    acad.value.children[label].text="TSDRAFT"
+    ed.added.push(RwDwgAdded { handle:app,bytes:rw_dwg_encoded(acad)? })
+}
+
+priv fn rw_dwg_dictionary(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,name:str,dict:u64,xrec:u64) fails { DrawingError } {
+    let top=db.variable("namedObjectsDictionary")
+    let top_slot=rw_dwg_touch(mut ed,db,c,db.lookup(top)?)?
+    let names=ed.touched[top_slot].value.list("names")
+    let refs=ed.touched[top_slot].value.list("entries")
+    if names.len()!=refs.len() { fail drawing_error("Invalid DWG dictionary length") }
+    let vacant=false
+    for i in 0..names.len() {
+        if names[i].text=="TSDRAFT" { fail drawing_error("Unsupported existing DWG edit dictionary") }
+        if names[i].text.is_empty() || refs[i].x==0.0 { vacant=true; continue }
+        if vacant { fail drawing_error("Hidden DWG dictionary entry") }
+    }
+    rw_dwg_entry(mut ed.touched[top_slot].value,"TSDRAFT",dict)?
+    let directory=rw_dwg_object(dict,dw_handle(top))
+    rw_dwg_word(mut directory,4,1)
+    rw_dwg_word(mut directory,3,1)
+    directory.push_bytes(b"\x07\x00\x12")
+    rw_dwg_string(mut directory,name)?
+    rw_dwg_link(mut directory,2,xrec)
+    ed.added.push(RwDwgAdded { handle:dict,bytes:rw_dwg_encode(42,move directory)? })
+}
+
+priv fn rw_dwg_new_record(mut ed:RwDwgEdit,xrec:u64,dict:u64,record:[u8]) fails { DrawingError } {
+    let x=rw_dwg_object(xrec,dict)
+    rw_dwg_word(mut x,4,record.len())
+    rw_dwg_word(mut x,25,record.len())
+    x.push_bytes(record)
+    rw_dwg_word(mut x,3,1)
+    ed.added.push(RwDwgAdded { handle:xrec,bytes:rw_dwg_encode(79,move x)? })
+}
+
+// The addition uses drawing colors and percent transparency. Its mark
+// stores the read's indexed color, optional RGB, and byte alpha instead.
+priv fn rw_dwg_added_pen(mut r:DwValue,db:DwDb,node:std.json.DocNode,mut plain:DxJson) fails { DrawingError } {
+    let raw=256u64
+    let rgb=0u64
+    let alpha=0u64
+    if node.get("color") is .Some(v) {
+        if v.is_array() {
+            if v.len()!=3 { fail drawing_error("Invalid DWG RGB color") }
+            for i in 0..3 {
+                let component=v.at(i) ?? fail drawing_error("Missing DWG color channel")
+                let x=component.as_f64() ?? fail drawing_error("Invalid DWG color channel")
+                if x<0.0 || x>255.0 || x.to_u64().to_f64()!=x { fail drawing_error("Invalid DWG color channel") }
+                rgb=rgb*256+x.to_u64()
+            }
+            raw=32768|dw_nearest(rgb).to_u64()
+            rgb|=0xc2000000
+        } else if v.as_str() is .Some(label) {
+            if label=="ByBlock" { raw=0 } else if label!="ByLayer" { fail drawing_error("Invalid DWG addition color") }
+        } else {
+            let x=rw_dwg_num(node,"color")?
+            if x<1.0 || x>255.0 || x.to_u64().to_f64()!=x { fail drawing_error("Invalid DWG color index") }
+            raw=x.to_u64()
+        }
+    }
+    if node.get("transparency") is .Some(v) {
+        if v.as_str() is .Some(label) {
+            if label=="ByBlock" { alpha=0x1000000 } else if label!="ByLayer" { fail drawing_error("Invalid DWG transparency") }
+        } else {
+            let x=rw_dwg_num(node,"transparency")?
+            if x<0.0 || x>90.0 || x.to_u64().to_f64()!=x { fail drawing_error("Invalid DWG transparency") }
+            alpha=0x2000000|(255*(100-x.to_u64())/100)
+        }
+        if alpha!=0 { raw|=8192 }
+    }
+    rw_dwg_set(mut r,"color",raw.to_f64(),rgb.to_f64(),alpha.to_f64())
+    if node.get("lineweight") is .Some(v) && !v.as_f64().is_some() {
+        let value=rw_dwg_str(node,"lineweight")?
+        if value!="ByBlock" && value!="ByLayer" && value!="Default" { fail drawing_error("Invalid DWG lineweight") }
+    }
+    let weight=dwg_weight(node,"lineweight",29)?
+    let scale=rw_dwg_num(node,"linetypeScale",1.0)?
+    if scale<=0.0 { fail drawing_error("Invalid DWG linetype scale") }
+    rw_dwg_set(mut r,"lineweight",weight.to_f64())
+    rw_dwg_set(mut r,"linetypeScale",scale)
+    if node.get("linetype") is .Some(v) {
+        let line=v.as_str() ?? fail drawing_error("Invalid DWG linetype")
+        let key=line.ascii_upper_str()
+        let flags=if key=="BYLAYER" { 0.0 } else if key=="BYBLOCK" { 1.0 } else if key=="CONTINUOUS" { 2.0 } else { 3.0 }
+        rw_dwg_set(mut r,"linetypeFlags",flags)
+        if flags==3.0 {
+            let def=db.records[rw_dwg_named(db,"LTYPE",line)?]
+            rw_dwg_set(mut r,"linetype",def.n("handle"),5.0)
+        }
+    }
+    dw_pens(r,raw,rgb.to_f64(),alpha,dw_linetype(db,r)?,dw_weight(weight.to_i64()),mut plain)
+}
+
+// curves.ts stores the axis as a direction times a length and rounds
+// each arc parameter to 15 significant digits after conversion to radians.
+priv fn rw_dwg_ellipse(mut r:DwValue,node:std.json.DocNode,mut plain:DxJson,layer:str) fails { DrawingError } {
+    rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","center","majorAxis","ratio","startParameter","endParameter"])?
+    let p=rw_dwg_point(node,"center")?
+    let major=rw_dwg_point(node,"majorAxis")?
+    let x=rw_dwg_decimal(major.x)?
+    let y=rw_dwg_decimal(major.y)?
+    let length=(x*x+y*y).sqrt()
+    let ratio=rw_dwg_decimal(rw_dwg_num(node,"ratio")?)?
+    if length==0.0 || ratio<=0.0 || ratio>1.0 { fail drawing_error("Invalid DWG ellipse axis or ratio") }
+    let k=1.0/length
+    let ux=x*k
+    let uy=y*k
+    let tau=2.0*std.f64.PI
+    let start=0.0
+    let end=tau
+    let partial=node.get("startParameter").is_some()
+    if partial!=node.get("endParameter").is_some() { fail drawing_error("Missing DWG ellipse parameter") }
+    plain.put("center",rw_dwg_plain_point(p)?)
+    if partial {
+        let a=rw_dwg_decimal(rw_dwg_num(node,"startParameter")?)?
+        let b=rw_dwg_decimal(rw_dwg_num(node,"endParameter")?)?
+        if a<0.0 || b<0.0 || a>=360.0 || b>=360.0 || a==b { fail drawing_error("Invalid DWG ellipse parameters") }
+        start=a*std.f64.PI/180.0
+        end=b*std.f64.PI/180.0
+        if end<=start { end+=tau }
+        start=std.num.parse_f64(std.text.fmt_f64_sci(start,14)) ?? fail drawing_error("Invalid DWG ellipse start")
+        end=std.num.parse_f64(std.text.fmt_f64_sci(end,14)) ?? fail drawing_error("Invalid DWG ellipse end")
+        plain.put("endParameter",coordinate(b)?)
+    }
+    plain.text("kind","ellipse")
+    plain.text("layer",layer)
+    plain.put("majorAxis",rw_dwg_plain_point(major)?)
+    plain.put("ratio",coordinate(ratio)?)
+    if partial { plain.put("startParameter",coordinate(rw_dwg_num(node,"startParameter")?)?) }
+    rw_dwg_drop(mut r,"thickness")
+    rw_dwg_set(mut r,"center",rw_dwg_decimal(p.x)?,rw_dwg_decimal(p.y)?)
+    rw_dwg_set(mut r,"majorAxis",ux*length,uy*length)
+    rw_dwg_set(mut r,"extrusion",0.0,0.0,ux*ux+uy*uy)
+    rw_dwg_set(mut r,"ratio",ratio*length/length)
+    rw_dwg_set(mut r,"startParameter",start)
+    rw_dwg_set(mut r,"endParameter",end)
+}

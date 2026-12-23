@@ -1,0 +1,123 @@
+namespace tsdraft
+
+// A turned viewport must meet the box along both model and display axes.
+// Keep the preliminary rectangle comparison too, including its rounding.
+priv fn lint_reaches(bounds: Option<LintBox>, x: f64, y: f64, dx: f64, dy: f64, cos: f64, sin: f64) -> bool {
+    let .Some(b) = bounds else { return false }
+    let rx = (b.high.x - b.low.x) / 2.0
+    let ry = (b.high.y - b.low.y) / 2.0
+    let ax = (b.low.x + b.high.x) / 2.0 - x
+    let ay = (b.low.y + b.high.y) / 2.0 - y
+    let span_x = cos.abs() * dx + sin.abs() * dy
+    let span_y = sin.abs() * dx + cos.abs() * dy
+    b.low.x <= x + span_x && b.low.y <= y + span_y && b.high.x >= x - span_x && b.high.y >= y - span_y &&
+        (ax*cos - ay*sin).abs() <= dx + cos.abs()*rx + sin.abs()*ry &&
+        (ax*sin + ay*cos).abs() <= dy + sin.abs()*rx + cos.abs()*ry &&
+        ax.abs() <= rx + dx*cos.abs() + dy*sin.abs() && ay.abs() <= ry + dx*sin.abs() + dy*cos.abs()
+}
+
+// A block made of simple geometry has already had all its own vertices
+// measured by lint_bounds. It only needs the placements, even if a layer
+// or an inserted name is missing. Unresolved inserts add no geometry.
+priv fn lint_plain_space(n: std.json.DocNode, own: Option<LintBox>, index: LintIndex, mut log: LintLog) -> Option<CadSpace> {
+    let box = cad_empty()
+    if own is .Some(b) {
+        box.low = GeoPoint { x: b.low.x, y: b.low.y }
+        box.high = GeoPoint { x: b.high.x, y: b.high.y }
+    }
+    let children: Vec<CadInsert> = []
+    let entities = cad_field(n,"entities")
+    let it = entities.elems()
+    while it.next(entities) is .Some(e) {
+        let kind = lint_str(e,"kind")
+        if kind == "insert" {
+            let key = rule_name(lint_str(e,"block"),mut log).key
+            let .Some(id) = index.ids.get_cloned("block/$key") else { continue }
+            if !index.tags[id].is_empty() { return .None }
+            let base = index.bases[id]
+            let .Some(matrix) = lint_walk_matrix(e,base) else { log.complete = false; return .None }
+            children.push(CadInsert { index: id, matrix, attrs: cad_empty() })
+        } else if kind == "polyline" {
+            if e.get("bulges").is_some() || e.get("width").is_some() || e.get("widths").is_some() { return .None }
+        } else if !lint_has(["point","line","arc","circle","wipeout"],kind) && !lint_unstyled(e,kind,index,mut log) { return .None }
+    }
+    .Some(CadSpace { box, children: move children, views: cad_empty(), nested: false, empty: entities.len() == 0 })
+}
+
+// A leader, a dimension or a table draws nothing in a style that is not there or has an error.
+priv fn lint_unstyled(n: std.json.DocNode, kind: str, index: LintIndex, mut log: LintLog) -> bool {
+    if kind != "leader" && kind != "table" && !kind.ends_with("-dimension") { return false }
+    let key = rule_name(lint_str(n,"style"),mut log).key
+    if kind == "leader" { return !index.leader_scales.contains(key) }
+    if kind == "table" { return !index.table_styles.contains(key) }
+    !index.dims.contains(key)
+}
+
+priv fn lint_model_bounds(root: std.json.DocNode, index: LintIndex, mut log: LintLog) -> LintBox fails { DrawingError } {
+    if index.boxes.len() == cad_count(root,"blocks") {
+        if lint_plain_space(root,index.bounds,index,mut log) is .Some(model) {
+            let blocks: Vec<CadSpace> = []
+            let list = cad_field(root,"blocks")
+            let it = list.elems()
+            while it.next(list) is .Some(b) {
+                let .Some(space) = lint_plain_space(b,index.boxes[blocks.len()],index,mut log) else { break }
+                blocks.push(move space)
+            }
+            if blocks.len() == index.boxes.len() { return lint_walk_bounds(root,model,blocks,0)? }
+        }
+    }
+    lint_cad_bounds(root)?
+}
+
+// Reuse the CAD measurement pass, including text ink, attribute placement,
+// curves, dimensions and cells. Compose each chain of insert matrices before
+// mapping the corners. Mapping a child's enclosing rectangle at every level
+// would add empty corners when two rotations cancel.
+priv fn lint_cad_bounds(root: std.json.DocNode) -> LintBox fails { DrawingError } {
+    let w = scene_scratch()
+    // A bad paper definition must not hide a viewport warning. Measuring
+    // model-space ink doesn't need any sheet records.
+    let p = cad_plan(root, mut w, false)?
+    let blocks = lint_cad_spaces(root, mut w, mut p)?
+    cad_grids(mut w, root, mut p, [], true)?
+    if !p.grids.is_empty() { cad_grids(mut w, root, mut p, blocks, false)? }
+    let model = cad_write_space(mut w, root, p, root, "5", false, cad_empty(), true)?
+    lint_walk_bounds(root,model,blocks,walk_cells(root,p,blocks)?)?
+}
+
+priv fn lint_cad_spaces(root: std.json.DocNode, mut w: CadFile, mut p: CadPlan) -> Vec<CadSpace> fails { DrawingError } {
+    // The paper entities have not been validated yet and are never part
+    // of model extents. Limit the annotation passes to model space.
+    p.sheets = []
+    let _ = cad_write_styles(mut w, root, mut p)?
+    cad_write_linetypes(mut w, root, mut p)?
+    cad_write_layers(mut w, root, mut p)?
+    cad_pictures(mut w, root, mut p)?
+    let blocks: Vec<CadSpace> = []
+    for b in p.blocks {
+        let cursor = b.cursor
+        let list = cad_field(root, if b.xref { "xrefs" } else { "blocks" })
+        let record = cursor.next(list) ?? fail drawing_error("Missing block")
+        blocks.push(cad_write_space(mut w, root, p, record, b.record, false, cad_empty(), true)?)
+    }
+    blocks
+}
+
+// Validation also measures cyclic drawings. The walks ignore only the edge
+// back to an open block, keeping sibling placements of the same symbol.
+priv fn lint_walk_bounds(root: std.json.DocNode, model: CadSpace, blocks: [CadSpace], cells: u64) -> LintBox fails { DrawingError } {
+    let box = model.box
+    let walks = BlockWalks { left: walk_limit(root), spare: walk_limit(root), cells }
+    for placed in model.children {
+        if !walk_place(mut walks, blocks,placed,mut box)? { fail drawing_error("Viewport block walk limit exceeded") }
+    }
+    // A non-empty model containing only unloaded references or empty
+    // blocks uses the unit box. An empty model never asks for this pass.
+    if walk_empty(box) {
+        box = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
+    }
+    for n in [box.low.x, box.low.y, box.high.x, box.high.y] {
+        if !n.is_finite() { fail drawing_error("Viewport extent overflow") }
+    }
+    LintBox { low: LintPoint { x: box.low.x, y: box.low.y }, high: LintPoint { x: box.high.x, y: box.high.y } }
+}

@@ -1,0 +1,112 @@
+namespace tsdraft
+
+priv fn la_pair(n:std.json.DocNode) -> GeoPoint fails { DrawingError } {
+    if !n.is_array() || n.len() != 2 { fail drawing_error("Expected leader point") }
+    for i in 0..2 {
+        let v = (n.at(i) ?? n).as_f64() ?? fail drawing_error("Expected coordinate")
+        if !v.is_finite() || v.abs() > 1e50 { fail drawing_error("Large leader coordinate") }
+    }
+    cad_pair(n)
+}
+
+priv fn la_box(b:GeoBox) -> str {
+    "[${model_number(b.low.x)},${model_number(b.low.y)},${model_number(b.high.x)},${model_number(b.high.y)}]"
+}
+
+// Ellipse parameters are rounded in degrees and sampled in radians.
+priv fn la_outline_ellipse(mut o:CadOutline,m:CadMatrix,e:std.json.DocNode) fails { DrawingError } {
+    let center = la_pair(cad_field(e,"center"))?
+    let axis = la_pair(cad_field(e,"majorAxis"))?
+    let ratio = cad_num(e,"ratio")
+    let tau = 2.0*std.f64.PI
+    let start = cad_round(cad_num(e,"startParameter"))
+    let end = cad_round(cad_num(e,"endParameter"))
+    if start >= 360.0 { start -= 360.0 }
+    if end >= 360.0 { end -= 360.0 }
+    let from = start*std.f64.PI/180.0
+    let turn = (end*std.f64.PI/180.0-from)%tau
+    if turn <= 0.0 { turn += tau }
+    let last = center
+    for i in 0..33 {
+        let d = cad_vector(from+turn*i.to_f64()/32.0)
+        let point = GeoPoint {x:center.x+axis.x*d.x-axis.y*ratio*d.y,y:center.y+axis.y*d.x+axis.x*ratio*d.y}
+        let next = cad_map(m,point)
+        if i > 0 { cad_segment(mut o,last,next) }
+        last = next
+    }
+}
+
+// Measure the outline relative to the insertion base, including the
+// intersections with its horizontal axis. A nested insert needs the
+// callback's depth-first traversal and shared outline cache.
+priv fn la_outline(b:std.json.DocNode) -> str fails { DrawingError } {
+    let base = if b.get("base") is .Some(p) { la_pair(p)? } else { GeoPoint {x:0.0,y:0.0} }
+    let m = CadMatrix { a:1.0,b:0.0,c:0.0,d:1.0,x:-base.x,y:-base.y }
+    let o = CadOutline { box:cad_empty(),right:-std.f64.INFINITY }
+    let entities = cad_field(b,"entities")
+    if !entities.is_array() { fail drawing_error("Expected block entities") }
+    let count = entities.len()
+    let scan = entities.elems()
+    while scan.next(entities) is .Some(e) {
+        for k in ["points","knots","fitPoints","controlPoints","weights"] { count += cad_count(e,k) }
+        if count > 4096 { fail drawing_error("Large block outline") }
+        match cad_str(e,"kind") {
+            "line" => cad_segment(mut o,cad_map(m,la_pair(cad_field(e,"from"))?),cad_map(m,la_pair(cad_field(e,"to"))?)),
+            "polyline" => {
+                let points = cad_field(e,"points")
+                let pts = points.elems()
+                while pts.next(points) is .Some(p) { let _ = la_pair(p)? }
+                cad_outline_poly(mut o,m,e)?
+            },
+            "ellipse" => { la_outline_ellipse(mut o,m,e)?; count += 33 },
+            "circle" | "arc" => {
+                let kind = cad_str(e,"kind")
+                let _ = la_pair(cad_field(e,"center"))?
+                if !cad_field(e,"radius").is_number() { fail drawing_error("Invalid radius") }
+                if kind == "arc" && (!cad_field(e,"startAngle").is_number() || !cad_field(e,"endAngle").is_number()) {
+                    fail drawing_error("Invalid arc")
+                }
+                cad_outline_round(mut o,m,e,false)
+            },
+            "spline" => { count += cad_outline_spline(mut o,m,e)? },
+            "insert" => fail drawing_error("Need nested block resolver"),
+            _ => {}
+        }
+    }
+    if count > 4096 { fail drawing_error("Large block outline") }
+    let out = DxJson {}
+    if o.box.low.x <= o.box.high.x { out.put("box",la_box(o.box)) }
+    if o.left <= o.right { out.put("crossing","[${model_number(o.left)},${model_number(o.right)}]") }
+    out.json()
+}
+
+priv struct LaHeld {
+    priv insert:str
+    priv start:f64
+    priv at:GeoPoint
+    priv box:GeoBox
+}
+
+priv fn la_held(b:std.json.DocNode,s:std.json.DocNode,layer:str,side:str,at:GeoPoint,dir:f64,landing:f64) -> LaHeld {
+    let ext = cad_field(b,"box")
+    let x0 = cad_at(ext,0)
+    let y0 = cad_at(ext,1)
+    let x1 = cad_at(ext,2)
+    let y1 = cad_at(ext,3)
+    let scale = cad_round(cad_num(s,"blockScale",1.0))*cad_round(cad_num(s,"scale",1.0))
+    let use_axis = cad_str(s,"blockConnection") == "insertion" && b.get("crossing").is_some()
+    let axis = cad_field(b,"crossing")
+    let near = if use_axis { cad_at(axis,0) } else { x0 }
+    let far = if use_axis { cad_at(axis,1) } else { x1 }
+    let x = at.x+dir*landing-(if side == "left" { far } else { near })*scale
+    let y = if use_axis { at.y } else { at.y-(y0+y1)/2.0*scale }
+    let origin = la_written(GeoPoint {x,y})
+    let insert = DxJson {}
+    insert.text("kind","insert")
+    insert.text("layer",layer)
+    insert.text("block",cad_str(b,"name"))
+    insert.put("at",rp_pair(origin))
+    if scale != 1.0 { insert.put("scale",rp_pair(GeoPoint {x:scale,y:scale})) }
+    LaHeld { insert:insert.json(),at:origin,start:x+near*scale,
+        box:GeoBox {low:GeoPoint {x:x+x0*scale,y:y+y0*scale},high:GeoPoint {x:x+x1*scale,y:y+y1*scale}} }
+}

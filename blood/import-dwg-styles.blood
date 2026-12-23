@@ -1,0 +1,222 @@
+// Named records and header variables from the AC1032 schema in the
+// repository. Only handles used as references are resolved here.
+namespace tsdraft
+
+priv fn dw_degrees(angle:f64) -> f64 { angle*180.0/std.f64.PI }
+
+priv fn dw_weight(index:i64) -> f64 {
+    let weights: [f64; 24] = [0.0,5.0,9.0,13.0,15.0,18.0,20.0,25.0,30.0,35.0,40.0,50.0,
+        53.0,60.0,70.0,80.0,90.0,100.0,106.0,120.0,140.0,158.0,200.0,211.0]
+    if index >= 0 && index < 24 { return weights[index.to_u64()] }
+    if index == 29 { -1.0 } else if index == 30 { -2.0 } else { -3.0 }
+}
+
+priv fn dw_header(db:DwDb) -> str fails { DrawingError } {
+    let h = DxJson {}
+    for key in ["INSUNITS","LTSCALE","PSLTSCALE","DIMSCALE","PDMODE","PDSIZE"] {
+        h.num(key.ascii_lower_str(),db.variable(key))
+    }
+    h.text("handseed",dw_hex(db.variable("HANDSEED")))
+    if db.has_measurement { h.num("measurement",db.measurement.to_f64()) }
+    for key in ["DIMSTYLE","TEXTSTYLE","CLAYER"] {
+        h.optional(key.ascii_lower_str(),db.name(db.variable(key))?)
+    }
+    for r in db.records {
+        if r.key=="DICTIONARYVAR" {
+            let label = db.name(r.n("handle"))?
+            if label=="WIPEOUTFRAME" || label=="MSLTSCALE" {
+                let value = std.num.parse_i64(r.s("value")) ?? fail drawing_error("Invalid DWG frame setting")
+                h.num(if label=="WIPEOUTFRAME" { "wipeoutFrame" } else { "msltscale" },value.to_f64())
+            }
+        }
+    }
+    h.json()
+}
+
+// Recover the nearest indexed color beside a layer's RGB (src/colors.ts).
+priv fn dw_nearest(rgb:u64) -> f64 {
+    let initial = [0u64,0xff0000,0xffff00,0x00ff00,0x00ffff,0x0000ff,0xff00ff,0xffffff,0x808080,0xc0c0c0]
+    let shades = [255u64,204,153,127,76]
+    let best: u64 = 1
+    let nearest: i64 = 200000
+    for i in 1..256 {
+        let color: u64 = 0
+        if i < 10 { color = initial[i] }
+        else if i >= 250 { color = (255*(5+4*(i-250))/25)*0x010101 }
+        else {
+            let hue = i/10-1
+            let value = shades[(i%10)/2]
+            let low = i%2*4
+            let up = value*(4*low+(8-low)*(hue%4))/32
+            let down = value*(4*low+(8-low)*(4-hue%4))/32
+            let lo = value*low/8
+            let parts = [value,down,lo,lo,up,value]
+            let k = hue/4
+            color = (parts[k]<<16) | (parts[(k+4)%6]<<8) | parts[(k+2)%6]
+        }
+        let distance: i64 = 0
+        for shift in [0u64,8,16] {
+            let delta = ((rgb>>shift)&255).to_i64()-((color>>shift)&255).to_i64()
+            distance += delta*delta
+        }
+        if distance < nearest { best = i; nearest = distance }
+    }
+    best.to_f64()
+}
+
+priv fn dw_index(rgb:u64) -> f64 {
+    if rgb>>24 == 0xc1 { 0.0 } else if rgb>>24 == 0xc3 { (rgb&255).to_f64() } else { 256.0 }
+}
+
+priv fn dw_layer(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
+    let bits = r.bits("values")
+    let rgb = r.field("color")?.y.to_u64()
+    if rgb>>24 == 0xc2 {
+        o.num("color",dw_nearest(rgb))
+        o.num("trueColor",(rgb&0xffffff).to_f64())
+    } else if rgb>>24 == 0xc3 { o.num("color",dw_index(rgb)) }
+    o.optional("linetype",db.name(r.n("linetype"))?)
+    o.num("lineweight",dw_weight((bits>>5)&31))
+    o.flag("on",(bits&2)==0)
+    o.flag("frozen",(bits&1)!=0)
+    o.flag("locked",(bits&8)!=0)
+    o.flag("plot",(bits&16)!=0)
+    o.flag("xref",(r.bits("xrefIndexPlus1")&256)!=0 || r.s("name").contains("|"))
+}
+
+priv fn dw_dim_style(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
+    o.flag("annotative",r.n("annotative")==1.0)
+    let keys = ["scale","textHeight","arrowSize","lengthUnits","precision","lengthFactor",
+        "textVertical","textInside","textMove","fitOrder","textJustification","suppressOutsideLines",
+        "fraction","fractionScale","dimensionLineweight","extensionLineweight","extensionOffset",
+        "extensionBeyond","textGap","lineExtension","zeros","textLevelInside","textLevelOutside",
+        "lineInside","rounding","alternateUnits","tolerances","limits","tickSize","separateArrows"]
+    let vars = ["DIMSCALE","DIMTXT","DIMASZ","DIMLUNIT","DIMDEC","DIMLFAC",
+        "DIMTAD","DIMTIX","DIMTMOVE","DIMATFIT","DIMJUST","DIMSOXD",
+        "DIMFRAC","DIMTFAC","DIMLWD","DIMLWE","DIMEXO","DIMEXE","DIMGAP",
+        "DIMDLE","DIMZIN","DIMTIH","DIMTOH","DIMTOFL","DIMRND","DIMALT","DIMTOL","DIMLIM","DIMTSZ","DIMSAH"]
+    for i in 0..keys.len() { o.num(keys[i],r.n(vars[i])) }
+    o.optional("suffix",r.s("DIMPOST"))
+    if r.n("DIMTFILL") != 0.0 { o.num("textFill",r.n("DIMTFILL")) }
+    if r.n("DIMTFILL") == 2.0 { o.num("textFillColor",dw_index(r.field("DIMTFILLCLR")?.y.to_u64())) }
+    let rgb = r.field("DIMCLRD")?.y.to_u64()
+    if db.version<18 { o.num("lineColor",r.n("DIMCLRD")) }
+    else if rgb>>24 != 0xc2 { o.num("lineColor",dw_index(rgb)) }
+    o.optional("textStyle",db.name(r.n("DIMTXSTY"))?)
+    o.optional("arrowheadBlock",db.name(r.n("DIMBLK"))?)
+    o.optional("firstArrowheadBlock",db.name(r.n("DIMBLK1"))?)
+    o.optional("secondArrowheadBlock",db.name(r.n("DIMBLK2"))?)
+    o.optional("lineLinetype",db.name(r.n("DIMLTYPE"))?)
+}
+
+priv fn dw_shaft(v:f64) -> str {
+    if v == 0.0 { "none" } else if v == 2.0 { "curved" } else { "straight" }
+}
+
+priv fn dw_table_style(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
+    if db.version<24 { legacy_table_style(db,r,mut o)?; return }
+    let margins = r.field("table")?.field("style")?.list("margins")
+    if margins.len() < 2 { fail drawing_error("Missing DWG table margins") }
+    o.num("horizontalMargin",margins[1].x)
+    o.num("verticalMargin",margins[0].x)
+    for entry in r.list("styles") {
+        let name = match entry.bits("id") { 1 => "title", 2 => "header", 3 => "data", _ => continue }
+        let style = entry.field("style")?
+        let f = style.field("format")?
+        let cell = DxJson {}
+        cell.text("textStyle",db.name(f.n("textStyle"))?)
+        cell.num("textHeight",f.n("textHeight"))
+        cell.num("alignment",f.n("alignment"))
+        cell.num("color",dw_index(f.field("color")?.y.to_u64()))
+        let bg = style.field("background")?.y.to_u64()
+        if bg>>24 != 0xc8 { cell.num("fill",dw_index(bg)) }
+        let borders = style.list("borders")
+        cell.num("lineweight",if borders.is_empty() { -2.0 } else { borders[0].n("lineweight") })
+        o.put(name,cell.json())
+    }
+}
+
+priv fn dw_metadata(db:DwDb,r:DwValue) -> str fails { DrawingError } {
+    let o = DxJson {}
+    o.text("handle",r.id())
+    o.text("name",db.name(r.n("handle"))?)
+    match r.key {
+        "LAYER" => { dw_layer(db,r,mut o)? }
+        "LTYPE" => {
+            let pattern: Vec<str> = []
+            let marks: Vec<str> = []
+            let files = r.list("shxFiles")
+            for dash in r.list("dashes") {
+                let flags = dash.bits("elementFlags")
+                if (flags&6)!=0 {
+                    let i = pattern.len()
+                    if i>=files.len() { fail drawing_error("Missing DWG linetype style") }
+                    let style = db.object(files[i].x)?
+                    let mark = DxJson {}
+                    mark.num("after",i.to_f64())
+                    if (flags&2)!=0 {
+                        let text = ""
+                        for part in r.list("textArea") { if part.x==dash.n("glyphNumber") { text=part.text.clone() } }
+                        mark.text("text",text)
+                        mark.text("style",style.s("name"))
+                        let h = style.n("fixedHeight")
+                        mark.num("height",dash.n("scale")*(if h>0.0 { h } else { 1.0 }))
+                    } else {
+                        mark.num("glyph",(dash.bits("glyphNumber")&65535).to_f64())
+                        mark.text("file",style.s("fontName"))
+                        mark.num("scale",dash.n("scale"))
+                    }
+                    if dash.n("rotation")!=0.0 { mark.num("rotation",dw_degrees(dash.n("rotation"))) }
+                    if (flags&1)!=0 { mark.text("orient","absolute") }
+                    else if (flags&8)!=0 { mark.text("orient","upright") }
+                    if dash.n("offsetX")!=0.0 || dash.n("offsetY")!=0.0 { mark.put("offset",dx_xy(dash.n("offsetX"),dash.n("offsetY"))) }
+                    marks.push(mark.json())
+                }
+                pattern.push(model_number(dash.n("length")))
+            }
+            o.text("description",dw_held(r.s("description")))
+            o.array("pattern",pattern)
+            o.flag("complex",!marks.is_empty())
+            if !marks.is_empty() { o.array("marks",marks) }
+        }
+        "STYLE" => {
+            o.text("font",r.s("fontName"))
+            o.optional("bigFont",r.s("bigFontName"))
+            for chunk in r.list("eed") {
+                if db.name(chunk.x)?.ascii_upper_str()=="ACAD" && !chunk.text.is_empty() { o.optional("family",chunk.text); break }
+            }
+            o.num("height",r.n("fixedHeight"))
+            o.num("widthFactor",r.n("widthFactor"))
+            o.num("oblique",dw_degrees(r.n("oblique")))
+            o.flag("annotative",r.n("annotative")==1.0)
+            o.flag("glyphFile",r.n("shxFile")==1.0)
+        }
+        "DIMSTYLE" => { dw_dim_style(db,r,mut o)? }
+        "MLEADERSTYLE" => {
+            for key in ["textHeight","arrowSize","scale"] { o.num(key,r.n(key)) }
+            o.num("landing",r.n("doglegLength"))
+            o.num("gap",r.n("landingGap"))
+            o.num("attachment",r.n("leftAttachment"))
+            o.flag("frame",r.n("textFrame")!=0.0)
+            o.num("direction",r.n("attachmentDirection"))
+            o.text("shaft",dw_shaft(r.n("leaderType")))
+            o.flag("dogleg",r.n("doglegEnabled")==1.0)
+            o.optional("textStyle",db.name(r.n("textStyle"))?)
+            o.optional("arrowheadBlock",db.name(r.n("arrowhead"))?)
+        }
+        "TABLESTYLE" => { dw_table_style(db,r,mut o)? }
+        "PDFDEFINITION" => {
+            o.text("path",r.s("path"))
+            o.text("page",r.s("page"))
+            o.num("underlays",(db.uses.get_cloned(dw_handle(r.n("handle"))) ?? 0).to_f64())
+        }
+        "IMAGEDEF" => {
+            o.text("path",r.s("path"))
+            o.put("pixels",r.xy("pixels"))
+            o.flag("loaded",r.n("loaded")==1.0)
+            o.num("images",(db.uses.get_cloned(dw_handle(r.n("handle"))) ?? 0).to_f64())
+        }
+        _ => fail drawing_error("Unsupported DWG table ${r.key}")
+    }
+    o.json()
+}

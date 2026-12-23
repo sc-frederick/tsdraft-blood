@@ -1,0 +1,126 @@
+namespace tsdraft
+
+// Shared by the size probe, SVG image definitions and PDF image streams.
+// A size probe walks the chunks without copying or inflating any image data.
+priv const RASTER_PIXELS: u64 = 100000000
+
+priv struct RasterInfo {
+    priv jpeg: bool = false
+    priv width: u64
+    priv height: u64
+    priv components: u64 = 0
+    priv inverted: bool = false
+    priv depth: u64 = 8
+    priv color: u64 = 0
+    priv interlaced: bool = false
+    priv alpha: bool = false
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv palette: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv transparency: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn raster_jpeg(b: [u8]) -> Option<RasterInfo> {
+    let at: u64 = 2
+    let inverted = false
+    while at+4 <= b.len() {
+        if b[at] != 255 { return .None }
+        let marker = b[at+1]
+        if marker == 255 { at += 1; continue }
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd8) { at += 2; continue }
+        let n = std.bytes.load_u16_be(b,at+2).to_u64()
+        if n < 2 || at+2+n > b.len() || marker == 0xda || marker == 0xd9 { return .None }
+        if marker == 0xee && n >= 7 && std.bytes.eq(b[at+4..at+9],b"Adobe") { inverted = true }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            if n < 8 { return .None }
+            let height = std.bytes.load_u16_be(b,at+5).to_u64()
+            let width = std.bytes.load_u16_be(b,at+7).to_u64()
+            let components = b[at+9].to_u64()
+            if width == 0 || height == 0 || (components != 1 && components != 3 && components != 4) { return .None }
+            return .Some(RasterInfo { width,height,components,inverted,jpeg: true })
+        }
+        at += 2+n
+    }
+    .None
+}
+
+priv fn raster_info(b: [u8], collect: bool = true) -> Option<RasterInfo> {
+    if b.len() >= 4 && b[0] == 255 && b[1] == 216 { return raster_jpeg(b) }
+    if b.len() < 8 || !std.bytes.eq(b[0..8],b"\x89PNG\r\n\x1a\n") { return .None }
+    let r = RasterInfo { width: 0,height: 0 }
+    let at: u64 = 8
+    let header: u64 = 0
+    let palette: u64 = 0
+    let found = false
+    while at+8 <= b.len() {
+        let size = std.bytes.load_u32_be(b,at).to_u64()
+        let kind = std.bytes.load_u32_be(b,at+4)
+        let start = at+8
+        at = start+size+4
+        if at > b.len() { return .None }
+        match kind {
+            0x49484452 => { header = if size >= 13 { start } else { 0 } }, // IHDR
+            0x504c5445 => { palette = start }, // PLTE
+            0x74524e53 => { // tRNS
+                r.alpha = true
+                if collect {
+                    r.transparency.clear()
+                    r.transparency.push_bytes(b[start..start+size])
+                }
+            },
+            0x49444154 => { // IDAT
+                found = true
+                if collect { r.data.push_bytes(b[start..start+size]) }
+            },
+            0x49454e44 => { break }, // IEND
+            _ => {},
+        }
+    }
+    if header == 0 || !found { return .None }
+    r.width = std.bytes.load_u32_be(b,header).to_u64()
+    r.height = std.bytes.load_u32_be(b,header+4).to_u64()
+    if r.width == 0 || r.height == 0 || r.width > 0x7fffffff || r.height > 0x7fffffff { return .None }
+    if b[header+10] != 0 || b[header+11] != 0 || b[header+12] > 1 { return .None }
+    r.interlaced = b[header+12] == 1
+    r.depth = b[header+8].to_u64()
+    r.color = b[header+9].to_u64()
+    r.components = match r.color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => { return .None } }
+    r.alpha = r.alpha || r.color == 4 || r.color == 6
+    if r.depth != 8 && !(r.depth == 16 && r.color != 3) &&
+        !(r.components == 1 && (r.depth == 1 || r.depth == 2 || r.depth == 4)) { return .None }
+    if r.color == 3 {
+        if palette == 0 { return .None }
+        let size = std.bytes.load_u32_be(b,palette-8).to_u64()
+        if size == 0 || size%3 != 0 { return .None }
+        if collect { r.palette.push_bytes(b[palette..palette+size]) }
+    }
+    .Some(move r)
+}
+
+priv fn raster_without_exif(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 2
+    let kept: u64 = 0
+    while at+4 <= b.len() && b[at] == 255 {
+        let marker = b[at+1]
+        if marker == 0xda || marker == 0xd9 { break }
+        let size = std.bytes.load_u16_be(b,at+2).to_u64()
+        if size < 2 || at+2+size > b.len() { out.clear(); kept = 0; break }
+        if marker == 0xe1 && size >= 8 && std.bytes.eq(b[at+4..at+8],b"Exif") {
+            out.push_bytes(b[kept..at])
+            kept = at+2+size
+        }
+        at += 2+size
+    }
+    out.push_bytes(b[kept..b.len()])
+    out
+}
+
+/// PNG or JPEG file in, two little-endian u32 pixel dimensions out.
+@export("tsdraft_raster")
+pub fn raster(data: [u8], mut out: [u8]) -> u32 {
+    if out.len() < 8 { return 0 }
+    let .Some(info) = raster_info(data,false) else { return 0 }
+    std.bytes.store_u32_le_slice(mut out,0,info.width.to_u32())
+    std.bytes.store_u32_le_slice(mut out,4,info.height.to_u32())
+    8
+}

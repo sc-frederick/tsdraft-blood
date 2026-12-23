@@ -1,0 +1,130 @@
+// Render diagnostics for an authored drawing. Inspections already supply
+// bounds, occurrences and layers. Resolve the top-level owner's kind from
+// the space the warning belongs to, even for geometry inside an insert.
+namespace tsdraft
+
+priv struct CliWarnings {
+    priv spaces: Map<str,Vec<str>> = Map.new()
+    priv items: Vec<str> = []
+    priv bytes: u64 = 2
+}
+
+priv fn cli_review_index(space: std.json.DocNode, name: str, mut report: CliWarnings) {
+    if report.spaces.get_view(name).is_some() { return }
+    let entities = cad_field(space,"entities")
+    let scan = entities.elems()
+    let kinds: Vec<str> = []
+    while scan.next(entities) is .Some(e) { kinds.push(cad_str(e,"kind")) }
+    report.spaces.insert(name.clone(),move kinds)
+}
+
+priv fn cli_review_add(root: std.json.DocNode, raw: str, mut report: CliWarnings) fails { DrawingError } {
+    if raw == "[]" { return }
+    if raw.len() > DRAWING_JSON_LIMIT { fail drawing_error("Review warnings exceed 64 MiB") }
+    // DocNode.at would rescan the entity array for every warning. Index
+    // only once, and only if at least one check has something to report.
+    if report.spaces.len() == 0 {
+        cli_review_index(root,"",mut report)
+        let layouts = cad_field(root,"layouts")
+        let sheets = layouts.elems()
+        while sheets.next(layouts) is .Some(layout) { cli_review_index(layout,cad_str(layout,"name"),mut report) }
+    }
+    let warnings = read_json(raw)?
+    let list = warnings.root()
+    let scan = list.elems()
+    while scan.next(list) is .Some(w) {
+        let item = standard_raw(w)
+        if cad_field(w,"entity").as_u64() is .Some(i) &&
+            report.spaces.get_view(cad_str(w,"layout")) is .Some(kinds) && i < kinds.len() && !kinds[i].is_empty() {
+            item = inspect_replace(w,"kind",std.json.encode(kinds[i]))
+        }
+        if !report.items.is_empty() { report.bytes += 1 }
+        report.bytes += item.len()
+        if report.bytes > DRAWING_JSON_LIMIT { fail drawing_error("Review warnings exceed 64 MiB") }
+        report.items.push(move item)
+    }
+}
+
+priv fn cli_review_scene(refs: std.json.Doc, draw: bool) -> DxJson {
+    let options = DxJson {}
+    options.flag("drawNoPlot",draw)
+    if refs.root().len() != 0 { options.put("xrefs",standard_raw(refs.root())) }
+    move options
+}
+
+priv fn cli_review_scale(ratio: std.json.DocNode, units: str) -> str fails { DrawingError } {
+    let x = ratio.as_f64() ?? fail drawing_error("scale.ratio: it is not a number")
+    if x < 0.01 || x > 1000000.0 {
+        let shown = if x == 0.0 { "0" } else { model_number(x) }
+        fail drawing_error("scale.ratio: $shown is not a plot ratio from 0.01 to 1000000, such as 240 for 1\" = 20'")
+    }
+    let scale = DxJson {}
+    scale.put("ratio",standard_raw(ratio))
+    scale.text("units",units)
+    scale.json()
+}
+
+priv fn cli_review_text(doc: std.json.Doc, refs: std.json.Doc, settings: std.json.DocNode, recovered: bool) -> str fails { DrawingError } {
+    let options = cli_review_scene(refs,cad_bool(settings,"drawNoPlot"))
+    options.flag("checkLeaderTips",true)
+    options.flag("checkTextSize",settings.get("standard").is_none())
+    if settings.get("textCheck") is .Some(check) {
+        if !check.is_object() { fail drawing_error("Expected a textCheck object") }
+        if check.get("ratio") is .Some(ratio) { options.put("scale",cli_review_scale(ratio,cad_str(doc.root(),"units"))?) }
+        if check.get("leaderLayers") is .Some(layers) { options.put("leaderLayers",standard_raw(layers)) }
+        if check.get("over") is .Some(over) {
+            if !over.is_object() || over.get("read").is_none() { fail drawing_error("Expected an already read background in textCheck.over.read") }
+            if check.get("overSkip") is .Some(skip) { options.put("over",inspect_replace(over,"skipLayers",standard_raw(skip))) }
+            else { options.put("over",standard_raw(over)) }
+        }
+    }
+    let data = review_options(options)?
+    inspect_live_options(data.root())?
+    let log = Inspection { recovered:recovered }
+    inspect_run(doc.root(),data.root(),cad_field(data.root(),"xrefs"),mut log)?
+}
+
+priv fn cli_review_stopped(rule: str, message: str) -> str {
+    let warning = DxJson {}
+    warning.text("rule",rule)
+    warning.text("severity","warning")
+    warning.text("message",message)
+    "[${warning.json()}]"
+}
+
+/// Ordered text, dimension and intent warnings for a checked drawing.
+/// Pass {} for the renderer defaults, or supply drawNoPlot, textCheck,
+/// standard and intent. The presence of a standard disables the default
+/// text minimum. Backgrounds and xrefs are values, never files to open.
+pub fn cli_review(doc: std.json.Doc, refs: std.json.Doc, settings: std.json.Doc) -> str fails { DrawingError } {
+    cli_review_shown(doc,refs,settings,false)?
+}
+
+priv fn cli_review_shown(doc: std.json.Doc, refs: std.json.Doc, settings: std.json.Doc, recovered: bool) -> str fails { DrawingError } {
+    if doc.is_empty() || refs.is_empty() || settings.is_empty() || !doc.root().is_object() ||
+        !refs.root().is_object() || !settings.root().is_object() || doc.raw().len > DRAWING_JSON_LIMIT ||
+        refs.raw().len > DRAWING_JSON_LIMIT || settings.raw().len > DRAWING_JSON_LIMIT {
+        fail drawing_error("Expected drawing, references and review settings up to 64 MiB each")
+    }
+    let options = settings.root()
+    let report = CliWarnings {}
+    let text = cli_review_text(doc,refs,options,recovered) catch {
+        DrawingError { message } => cli_review_stopped("text-check-capped",
+            "inspectText stopped with an error, so the text was not checked: $message")
+    }
+    cli_review_add(doc.root(),text,mut report)?
+    let scene = review_options(cli_review_scene(refs,cad_bool(options,"drawNoPlot")))?
+    // Like dimensionWarnings, an exception from a measurement check
+    // contributes no warnings. A work cap is a diagnostic and stays.
+    let dimensions = inspect_dimensions_shown(doc,scene,recovered) ?? "[]"
+    cli_review_add(doc.root(),dimensions,mut report)?
+    if options.get("intent") is .Some(value) {
+        let intent = read_json(standard_raw(value))?
+        let checked = check_intent(doc,intent) catch {
+            DrawingError { message } => cli_review_stopped("intent-unchecked",
+                "checkIntent stopped with an error, so the export `intent` was not checked: $message")
+        }
+        cli_review_add(doc.root(),checked,mut report)?
+    }
+    dx_array(report.items)
+}

@@ -1,0 +1,148 @@
+namespace tsdraft
+
+// Both inspections charge repeats, grid probes, geometry and quoted values
+// to one allowance per call. An exhausted search never certifies a drawing.
+priv struct Inspection {
+    priv recovered: bool = false
+    priv unstyled_tables: bool = false
+    priv missing_layers: bool = false
+    priv read: InspectRead = InspectRead {}
+    priv left: u64 = 16000000
+    priv pool: u64 = 0
+    priv capped: bool = false
+    priv location: str = "model space"
+    priv warnings: Vec<str> = []
+    priv symbols: CadFile = scene_scratch()
+}
+
+priv fn inspect_spend(mut log: Inspection, cost: u64) -> bool {
+    if log.capped || cost > log.left { log.capped = true; return false }
+    log.left -= cost
+    true
+}
+
+priv fn inspect_finish(mut log: Inspection, dimensions: bool) -> str {
+    if log.capped {
+        let warning = DxJson {}
+        warning.text("severity","warning")
+        if dimensions {
+            warning.text("rule","dimension-check-capped")
+            warning.text("message","The drawing draws more than inspectDimensions checks: it stopped short in ${log.location}, so a dimension there or after it may measure blank paper with no warning")
+        } else {
+            warning.text("rule","text-check-capped")
+            warning.text("message","The drawing draws more text and closed polylines, or holds more near each other, than inspectText checks: it stopped short at ${log.location}, so a text from there on may overlap another or leave its outline with no warning")
+        }
+        log.warnings.push(warning.json())
+    }
+    "[${std.text.join(log.warnings,",")}]"
+}
+
+priv fn inspect_meets(a: GeoBox, b: GeoBox) -> bool {
+    a.low.x <= b.high.x && a.high.x >= b.low.x && a.low.y <= b.high.y && a.high.y >= b.low.y
+}
+
+priv fn inspect_grow(b: GeoBox, reach: f64) -> GeoBox {
+    GeoBox { low: GeoPoint { x: b.low.x-reach, y: b.low.y-reach },
+        high: GeoPoint { x: b.high.x+reach, y: b.high.y+reach } }
+}
+
+priv fn inspect_box(points: [GeoPoint]) -> GeoBox {
+    let b = cad_empty()
+    for p in points { cad_include(mut b,p) }
+    b
+}
+
+priv fn inspect_xy(p: GeoPoint) -> str {
+    "[${model_number(cad_round(p.x))},${model_number(cad_round(p.y))}]"
+}
+
+priv fn inspect_bounds(b: GeoBox) -> str {
+    "{\"min\":${inspect_xy(b.low)},\"max\":${inspect_xy(b.high)}}"
+}
+
+// Preserve insertion order in each cell. Query large boxes first and
+// suppress duplicate candidates only after charging for the repeated look.
+priv struct InspectGrid {
+    priv extent: GeoBox = cad_empty()
+    priv width: f64 = 0.0
+    priv height: f64 = 0.0
+    priv boxes: Vec<GeoBox>
+    priv lookup: Map<u64,u64> = Map.new()
+    priv cells: Vec<Vec<u64>> = []
+    priv large: Vec<u64> = []
+    priv seen: Vec<u64> = []
+    priv serial: u64 = 0
+}
+
+priv fn inspect_cell(x: f64, start: f64, size: f64) -> u64 {
+    ((x-start)/size).floor().max(0.0).min(1023.0).to_u64()
+}
+
+priv fn InspectGrid.range(g: InspectGrid, b: GeoBox) -> (u64,u64,u64,u64) {
+    (inspect_cell(b.low.x,g.extent.low.x,g.width),inspect_cell(b.high.x,g.extent.low.x,g.width),
+        inspect_cell(b.low.y,g.extent.low.y,g.height),inspect_cell(b.high.y,g.extent.low.y,g.height))
+}
+
+priv fn inspect_grid(move boxes: Vec<GeoBox>) -> InspectGrid {
+    let g = InspectGrid { boxes }
+    if g.boxes.is_empty() { return g }
+    for b in g.boxes {
+        cad_include(mut g.extent,b.low)
+        cad_include(mut g.extent,b.high)
+        g.width += b.high.x-b.low.x
+        g.height += b.high.y-b.low.y
+        g.seen.push(0)
+    }
+    let span = scene_minus(g.extent.high,g.extent.low)
+    g.width = (g.width/g.boxes.len().to_f64()).max(span.x/1024.0)
+    g.height = (g.height/g.boxes.len().to_f64()).max(span.y/1024.0)
+    if g.width == 0.0 { g.width = 1.0 }
+    if g.height == 0.0 { g.height = 1.0 }
+    for i in 0..g.boxes.len() {
+        let (x0,x1,y0,y1) = g.range(g.boxes[i])
+        if (x1-x0+1)*(y1-y0+1) > 64 { g.large.push(i); continue }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                let key = x*1024+y
+                let slot = g.lookup.get_cloned(key) ?? g.cells.len()
+                if slot == g.cells.len() { g.lookup.insert(key,slot); g.cells.push([]) }
+                g.cells[slot].push(i)
+            }
+        }
+    }
+    g
+}
+
+priv fn inspect_probe(indices: [u64], boxes: [GeoBox], mut seen: Vec<u64>, serial: u64,
+    b: GeoBox, below: u64, mut result: Vec<u64>, mut log: Inspection) {
+    for i in indices {
+        if i >= below || !inspect_spend(mut log,1) { break }
+        if seen[i] == serial { continue }
+        seen[i] = serial
+        if inspect_meets(b,boxes[i]) { result.push(i) }
+    }
+}
+
+priv fn inspect_near(mut g: InspectGrid, b: GeoBox, mut log: Inspection, below: u64 = std.u64.MAX) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if g.boxes.is_empty() || log.capped { return result }
+    g.serial += 1
+    inspect_probe(g.large,g.boxes,mut g.seen,g.serial,b,below,mut result,mut log)
+    if log.capped || !inspect_meets(b,g.extent) { return result }
+    let (x0,x1,y0,y1) = g.range(b)
+    if (x1-x0+1)*(y1-y0+1) > 64 {
+        for i in 0..std.num.min(below,g.boxes.len()) {
+            if !inspect_spend(mut log,1) { break }
+            if g.seen[i] != g.serial && inspect_meets(b,g.boxes[i]) { result.push(i) }
+        }
+        return result
+    }
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            if g.lookup.get_cloned(x*1024+y) is .Some(slot) {
+                inspect_probe(g.cells[slot],g.boxes,mut g.seen,g.serial,b,below,mut result,mut log)
+            }
+        }
+    }
+    result
+}

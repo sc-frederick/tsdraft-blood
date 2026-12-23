@@ -1,0 +1,122 @@
+// The CLI and explicitly registered MCP edit modules enter this protocol.
+// The host evaluates the trusted entry once, then waits for Blood to supply
+// a bounded read of the declared source. Never execute an input named by CAD.
+namespace tsdraft
+
+priv struct ModuleRead {
+    read: str
+    refs: str
+}
+
+priv fn module_metadata(root: std.json.DocNode, mut files: RenderQueue)
+    needs { std.sys.Fs } fails { DrawingError } {
+    program_files(mut files.sources,root)?
+    if root.get("log").is_some() { files.defaults.log = cad_str(root,"log") }
+    if root.get("error") is .Some(problem) {
+        if root.get("exception") is .Some(facts) && facts.is_object() && facts.raw_bytes().len<=1048576 {
+            files.defaults.exception = standard_raw(facts)
+        }
+        fail drawing_error(problem.as_str() ?? "Module loading failed")
+    }
+}
+
+priv fn module_source(path: str, declaration: std.json.DocNode) -> str fails { DrawingError } {
+    let name = cad_str(declaration,"file")
+    if name.is_empty() || name.len() > 16384 || name.contains("\x00") {
+        fail drawing_error("Expected the edit to name a local DXF or DWG source")
+    }
+    let lower = name.ascii_lower_str()
+    if !lower.ends_with(".dwg") && !lower.ends_with(".dxf") {
+        fail drawing_error("The edit names $name, which is not a DXF or a DWG")
+    }
+    let parent = std.path.parent(path) ?? fail drawing_error("Missing edit module directory")
+    shows_path(parent,name)
+}
+
+priv fn module_exchange(mut child: std.sys.IoChild, path: str, req: RenderRequest, mut files: RenderQueue) -> ModuleRead
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let (bytes,offset) = program_output(mut child,mut files,true)?
+    let head = std.json.Doc.parse_bytes_with(bytes.view_of()[offset..],std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit source from the module")
+    let root = head.root()
+    module_metadata(root,mut files)?
+    let spec = root.get("source") ?? fail drawing_error("Missing edit source")
+    let source = module_source(path,spec)?
+    if !req.mcp_root.is_empty() { job_cad(req.mcp_root,source)? }
+    files.defaults.source = source.clone()
+    if req.job { job_cad(if req.job_auto { "/" } else { req.project.clone() },source)? }
+    dev_files_record(mut files.sources,source,dev_version(source))?
+    let config = DxJson {}
+    config.flag("geometry",true)
+    if spec.get("only") is .Some(only) { config.put("only",standard_raw(only)) }
+    let options = read_settings(config.json())?
+    let dwg = source.ascii_lower_str().ends_with(".dwg")
+    if req.job && dwg && req.reader is .Some(reader) { reader_require_editor(reader)? }
+    let input = if req.job || !req.mcp_root.is_empty() { job_load(source,DRAWING_JSON_LIMIT,mut files.sources)? }
+        else { std.sys.Fs.read_regular_bounded_nofollow(source,DRAWING_JSON_LIMIT)? }
+    let read = if req.job && dwg && req.reader is .Some(reader) {
+        config.flag("fieldText",true)
+        reader_editor_read(reader,source,input,config.json())?
+    } else { reader_cad(req.reader,source,input,options,dwg)? }
+    let model = read_document(read)?
+    let given = cad_bool(root,"takesXrefs")
+    let refs = if req.job && !given { "{}" } else { render_references(req,source,model,"{}",mut files)? }
+    if given {
+        let check = read_document(refs)?
+        if !check.root().is_object() { fail drawing_error("Invalid edit references") }
+    }
+    if read.len()+(if given { refs.len() } else { 0u64 })+24 > 2*DRAWING_JSON_LIMIT {
+        fail drawing_error("Edit read and references exceed 128 MiB")
+    }
+    child.write_all("{\"read\":")?
+    child.write_all(read)?
+    if given {
+        child.write_all(",\"xrefs\":")?
+        child.write_all(refs)?
+    }
+    child.write_all("}")?
+    let (answer,body) = program_output(mut child,mut files)?
+    let reply = std.json.Doc.parse_bytes_with(answer.view_of()[body..],std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit plan from the module")
+    module_metadata(reply.root(),mut files)?
+    dev_files_record(mut files.sources,source,dev_version(source))?
+    let plan = reply.root().get("edit") ?? fail drawing_error("Missing edit plan")
+    if !plan.is_object() || cad_str(plan,"file") != cad_str(spec,"file") || cad_str(plan,"sha256") != cad_str(spec,"sha256") {
+        fail drawing_error("The module returned a plan for a different source")
+    }
+    if plan.raw_bytes().len > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    if reply.root().get("statementCalls") is .Some(calls) && calls.is_array() &&
+        calls.len() == cad_count(plan,"statements") && calls.len() <= 100000 && calls.raw_bytes().len <= DRAWING_BYTES {
+        let it = calls.elems()
+        while it.next(calls) is .Some(item) {
+            if item.is_object() && item.raw_bytes().len <= 65536 && !cad_str(item,"file").is_empty() &&
+                (cad_field(item,"line").as_u64() ?? 0) > 0 && (cad_field(item,"column").as_u64() ?? 0) > 0 {
+                files.defaults.statements.push(standard_raw(item))
+            } else { files.defaults.statements.push("null") }
+        }
+    }
+    files.defaults.edit = standard_raw(plan)
+    // The callback receives geometry alone for its source. Preview and
+    // xrefs also request pictures. Reuse the same source bytes if a frame
+    // needs decoding, so a concurrent save cannot change the preview.
+    if !req.job && ((dwg && req.reader.is_some()) || read.contains("\"ole-frame\"")) {
+        config.flag("olePictures",true)
+        return ModuleRead { read:reader_cad(req.reader,source,input,read_settings(config.json())?,dwg)?, refs:move refs }
+    }
+    ModuleRead { read:move read, refs:move refs }
+}
+
+priv fn edit_module(start: u64, entry: str, req: RenderRequest, mut files: RenderQueue,report: bool = false) -> ModuleRead
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let mode = if !report { "" } else if files.memory { "--watch" } else { "--report" }
+    let child = program_start(entry,true,"--edit",program_timeout(start,req)?,mode)?
+    let result = module_exchange(mut child,entry,req,mut files) catch {
+        std.sys.IoError { kind,path } => {
+            child.abort()
+            if kind == .TimedOut { fail drawing_error("Edit module timed out") }
+            fail drawing_error("Edit module: $path: ${kind.message()}")
+        },
+        DrawingError { message } => { child.abort(); fail drawing_error(message) }
+    }
+    let exit = child.wait()?
+    if !(exit is std.sys.Exit.Code { code:0 }) { fail drawing_error("Edit module failed ($exit)") }
+    move result
+}

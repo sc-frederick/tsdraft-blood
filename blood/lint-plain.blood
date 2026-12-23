@@ -1,0 +1,292 @@
+// The entities most drawings are made of, checked in one pass over their fields. One is plain
+// where nothing about it can be reported. Every other goes through lint_entity, which finds the
+// words and the order of its problems.
+namespace tsdraft
+
+// The names that entities checked in full gave without a problem, by a hash of each. Layers,
+// linetypes and text styles are all defined before the first entity.
+priv const LINT_KNOWN: u64 = 32
+
+priv struct LintKnown {
+    priv layers: Vec<str> = []
+    priv lines: Vec<str> = []
+    priv styles: Vec<str> = []
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn lint_known_slot(name: [u8]) -> u64 {
+    let n = name.len()
+    let tail = if n >= 4 { std.bytes.load_u32_le(name, n - 4) } else if n > 0 { name[0].to_u32() } else { 0 }
+    (((tail ^ n.to_u32()) * 0x9e3779b1) >> 27).to_u64()
+}
+
+@inline(always)
+priv fn lint_known(names: [str], name: [u8]) -> bool {
+    if names.len == 0 || name.len == 0 { return false }
+    let held: [u8] = names[lint_known_slot(name)]
+    std.bytes.eq(held, name)
+}
+
+priv fn lint_learn_name(mut names: Vec<str>, name: Option<std.json.DocNode>) {
+    let .Some(n) = name else { return }
+    // A long text costs the budget each time the checks read it again.
+    let bytes = n.as_str_bytes() ?? return
+    if bytes.len == 0 || bytes.len >= LINT_LONG { return }
+    if names.is_empty() { names = Vec.filled(LINT_KNOWN, "") }
+    names[lint_known_slot(bytes)] = n.as_str() ?? ""
+}
+
+/// Keeps the names of an entity that lint_entity found no problem with.
+priv fn lint_learn(n: std.json.DocNode, kind: str, mut known: LintKnown) {
+    if !lint_has(["line","text","polyline","arc","circle"],kind) { return }
+    lint_learn_name(mut known.layers,n.get("layer"))
+    lint_learn_name(mut known.lines,n.get("linetype"))
+    if kind == "text" { lint_learn_name(mut known.styles,n.get("style")) }
+}
+
+priv const PLAIN_KIND: u64 = 1
+priv const PLAIN_LAYER: u64 = 2
+priv const PLAIN_FROM: u64 = 4
+priv const PLAIN_TO: u64 = 8
+priv const PLAIN_AT: u64 = 16
+priv const PLAIN_CENTER: u64 = 32
+priv const PLAIN_RADIUS: u64 = 64
+priv const PLAIN_START: u64 = 128
+priv const PLAIN_END: u64 = 256
+priv const PLAIN_POINTS: u64 = 512
+priv const PLAIN_CLOSED: u64 = 1024
+priv const PLAIN_HEIGHT: u64 = 2048
+priv const PLAIN_ROTATION: u64 = 4096
+priv const PLAIN_VALUE: u64 = 8192
+priv const PLAIN_STYLE: u64 = 16384
+priv const PLAIN_ALIGN: u64 = 32768
+priv const PLAIN_VALIGN: u64 = 65536
+priv const PLAIN_LINE: u64 = 131072
+priv const PLAIN_WEIGHT: u64 = 262144
+
+/// The bit of a field a plain entity can have, or 0 for any other.
+@inline(always)
+priv fn lint_plain_field(f: std.json.DocField) -> u64 {
+    match f.key().len {
+        2 => if f.key_eq("to") { PLAIN_TO } else if f.key_eq("at") { PLAIN_AT } else { 0 },
+        4 => if f.key_eq("kind") { PLAIN_KIND } else if f.key_eq("from") { PLAIN_FROM } else { 0 },
+        5 => if f.key_eq("layer") { PLAIN_LAYER } else if f.key_eq("style") { PLAIN_STYLE }
+            else if f.key_eq("value") { PLAIN_VALUE } else if f.key_eq("align") { PLAIN_ALIGN } else { 0 },
+        6 => if f.key_eq("points") { PLAIN_POINTS } else if f.key_eq("closed") { PLAIN_CLOSED }
+            else if f.key_eq("height") { PLAIN_HEIGHT } else if f.key_eq("center") { PLAIN_CENTER }
+            else if f.key_eq("radius") { PLAIN_RADIUS } else if f.key_eq("valign") { PLAIN_VALIGN } else { 0 },
+        8 => if f.key_eq("rotation") { PLAIN_ROTATION } else if f.key_eq("endAngle") { PLAIN_END }
+            else if f.key_eq("linetype") { PLAIN_LINE } else { 0 },
+        10 => if f.key_eq("startAngle") { PLAIN_START } else if f.key_eq("lineweight") { PLAIN_WEIGHT } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Whether an entity has the fields of a plain one and no others, once each and of their types.
+/// The tables of the format check every other, and say what is wrong.
+priv fn model_plain(n: std.json.DocNode) -> bool {
+    let it = n.fields()
+    let seen: u64 = 0
+    let kind = n
+    while it.next(n) is .Some(f) {
+        let bit = lint_plain_field(f)
+        if bit == 0 || seen & bit != 0 { return false }
+        seen |= bit
+        let v = f.value
+        let sound = if bit & (PLAIN_FROM | PLAIN_TO | PLAIN_AT | PLAIN_CENTER) != 0 { model_tuple(v,2) }
+            else if bit & (PLAIN_RADIUS | PLAIN_HEIGHT | PLAIN_START | PLAIN_END | PLAIN_ROTATION) != 0 { v.as_f64().is_some() }
+            else if bit == PLAIN_WEIGHT { v.is_str() || v.as_f64().is_some() }
+            else if bit == PLAIN_CLOSED { v.is_bool() }
+            else if bit == PLAIN_POINTS { model_points(v) }
+            else { v.is_str() }
+        if !sound { return false }
+        if bit == PLAIN_KIND { kind = v }
+    }
+    let k = kind.as_str_bytes() ?? return false
+    let own = PLAIN_KIND | PLAIN_LAYER | PLAIN_LINE | PLAIN_WEIGHT
+    if seen & PLAIN_LAYER == 0 { return false }
+    if std.bytes.eq(k,b"line") { return (seen | own) == (own | PLAIN_FROM | PLAIN_TO) }
+    if std.bytes.eq(k,b"text") {
+        let more = PLAIN_AT | PLAIN_HEIGHT | PLAIN_ROTATION | PLAIN_VALUE
+        return seen & more == more && seen & ~(own | more | PLAIN_STYLE | PLAIN_ALIGN | PLAIN_VALIGN) == 0
+    }
+    if std.bytes.eq(k,b"polyline") { return (seen | own) == (own | PLAIN_POINTS | PLAIN_CLOSED) }
+    if std.bytes.eq(k,b"circle") { return (seen | own) == (own | PLAIN_CENTER | PLAIN_RADIUS) }
+    std.bytes.eq(k,b"arc") && (seen | own) == (own | PLAIN_CENTER | PLAIN_RADIUS | PLAIN_START | PLAIN_END)
+}
+
+priv fn model_points(n: std.json.DocNode) -> bool {
+    if !n.is_array() { return false }
+    let it = n.elems()
+    while it.next(n) is .Some(p) { if !model_tuple(p,2) { return false } }
+    true
+}
+
+/// Whether an entity's kind is this one, without a copy of it.
+@inline(always)
+priv fn lint_is(n: std.json.DocNode, kind: str) -> bool {
+    let .Some(v) = n.get("kind") else { return false }
+    std.bytes.eq(v.as_str_bytes() ?? return false,kind)
+}
+
+/// Whether the boxes lay nothing out for an entity, and count nothing: a figure, or a line of
+/// text short enough to be kept by its text.
+priv fn lint_unlaid(n: std.json.DocNode) -> bool {
+    let .Some(v) = n.get("kind") else { return false }
+    let kind = v.as_str_bytes() ?? return false
+    if std.bytes.eq(kind,b"line") || std.bytes.eq(kind,b"polyline") || std.bytes.eq(kind,b"arc") || std.bytes.eq(kind,b"circle") { return true }
+    if !std.bytes.eq(kind,b"text") { return false }
+    let .Some(value) = n.get("value") else { return true }
+    (value.as_str_bytes() ?? b"").len <= LINT_KEYED
+}
+
+/// A point of two numbers under the largest a DXF can hold.
+@inline(always)
+priv fn lint_plain_point(n: std.json.DocNode) -> Option<LintPoint> {
+    let it = n.elems()
+    let .Some(a) = it.next(n) else { return .None }
+    let .Some(b) = it.next(n) else { return .None }
+    let x = a.as_f64() ?? return .None
+    let y = b.as_f64() ?? return .None
+    if x.abs() < 1e100 && y.abs() < 1e100 { .Some(LintPoint { x,y }) } else { .None }
+}
+
+/// Whether two points are apart as written. Rounding moves no number of a drawing this far.
+@inline(always)
+priv fn lint_plain_apart(a: LintPoint, b: LintPoint) -> bool {
+    (a.x - b.x).abs() > 0.001 || (a.y - b.y).abs() > 0.001 || !lint_same_written(a,b)
+}
+
+/// A text of no control characters, codes or characters a DXF cannot hold.
+priv fn lint_plain_text(n: std.json.DocNode) -> bool {
+    let value = n.as_str_bytes() ?? return false
+    if value.len >= LINT_LONG { return false }
+    let wide = false
+    let last: u8 = 0
+    for b in value {
+        if b < 32 || b == 127 || b == '\\' || (b == '%' && last == '%') { return false }
+        if b >= 128 { wide = true }
+        last = b
+    }
+    !wide || rule_text(n.as_str() ?? "").is_empty()
+}
+
+/// Whether an entity is plain, and if so all that checking it does: `boxed` takes it into the box
+/// of its space. It leaves the index as it was where the entity is not.
+priv fn lint_plain(n: std.json.DocNode, boxed: bool, mut index: LintIndex) -> bool {
+    let it = n.fields()
+    let seen: u64 = 0
+    let kind = n
+    let layer = n
+    let line = n
+    let weight = n
+    // From or center or at, to or points, radius or height, and the angles.
+    let a = n
+    let b = n
+    let size = n
+    let start = n
+    let end = n
+    let value = n
+    let style = n
+    let align = n
+    let valign = n
+    while it.next(n) is .Some(f) {
+        let bit = lint_plain_field(f)
+        if bit == 0 || seen & bit != 0 { return false }
+        seen |= bit
+        match bit {
+            PLAIN_KIND => { kind = f.value },
+            PLAIN_LAYER => { layer = f.value },
+            PLAIN_FROM | PLAIN_CENTER | PLAIN_AT => { a = f.value },
+            PLAIN_TO | PLAIN_POINTS => { b = f.value },
+            PLAIN_RADIUS | PLAIN_HEIGHT => { size = f.value },
+            PLAIN_START | PLAIN_ROTATION => { start = f.value },
+            PLAIN_END => { end = f.value },
+            PLAIN_VALUE => { value = f.value },
+            PLAIN_STYLE => { style = f.value },
+            PLAIN_ALIGN => { align = f.value },
+            PLAIN_VALIGN => { valign = f.value },
+            PLAIN_LINE => { line = f.value },
+            PLAIN_WEIGHT => { weight = f.value },
+            _ => {},
+        }
+    }
+    if !lint_known(index.known.layers,layer.as_str_bytes() ?? return false) { return false }
+    if seen & PLAIN_LINE != 0 && !lint_known(index.known.lines,line.as_str_bytes() ?? return false) { return false }
+    if seen & PLAIN_WEIGHT != 0 {
+        // A long name costs the budget each time the checks read it again.
+        if (weight.as_str_bytes() ?? b"").len >= LINT_LONG || !rule_weight(weight,"entity",index.r12).is_empty() { return false }
+    }
+    let has = seen & ~(PLAIN_LINE | PLAIN_WEIGHT)
+    let k = kind.as_str_bytes() ?? return false
+    let want = PLAIN_KIND | PLAIN_LAYER
+    if std.bytes.eq(k,b"line") {
+        if has != (want | PLAIN_FROM | PLAIN_TO) { return false }
+        let p = lint_plain_point(a) ?? return false
+        let q = lint_plain_point(b) ?? return false
+        if !lint_plain_apart(p,q) { return false }
+        if boxed {
+            lint_extent(mut index,p)
+            lint_extent(mut index,q)
+        }
+        return true
+    }
+    if std.bytes.eq(k,b"text") {
+        want |= PLAIN_AT | PLAIN_HEIGHT | PLAIN_VALUE
+        if (has & want) != want || has & ~(want | PLAIN_ROTATION | PLAIN_STYLE | PLAIN_ALIGN | PLAIN_VALIGN) != 0 { return false }
+        if lint_plain_point(a).is_none() || !lint_size(size.as_f64() ?? return false).is_empty() { return false }
+        if has & PLAIN_ROTATION != 0 && !((start.as_f64() ?? return false).abs() < 1e100) { return false }
+        if has & PLAIN_STYLE != 0 && !lint_known(index.known.styles,style.as_str_bytes() ?? return false) { return false }
+        if has & (PLAIN_ALIGN | PLAIN_VALIGN) != 0 && index.r12 { return false }
+        if has & PLAIN_ALIGN != 0 {
+            // Middle takes no other place up and down.
+            let of = align.as_str_bytes() ?? return false
+            if !std.bytes.eq(of,b"left") && !std.bytes.eq(of,b"center") && !std.bytes.eq(of,b"right") { return false }
+        }
+        if has & PLAIN_VALIGN != 0 && !rule_choice("valign",valign.as_str() ?? return false).is_empty() { return false }
+        if !lint_plain_text(value) { return false }
+        if boxed { index.uncertain = true }
+        return true
+    }
+    if std.bytes.eq(k,b"polyline") {
+        if (has | PLAIN_CLOSED) != (want | PLAIN_POINTS | PLAIN_CLOSED) { return false }
+        return lint_plain_path(b,boxed,mut index)
+    }
+    let arc = std.bytes.eq(k,b"arc")
+    if !arc && !std.bytes.eq(k,b"circle") { return false }
+    want |= PLAIN_CENTER | PLAIN_RADIUS
+    if has != (if arc { want | PLAIN_START | PLAIN_END } else { want }) { return false }
+    let c = lint_plain_point(a) ?? return false
+    let r = size.as_f64() ?? return false
+    if !lint_size(r).is_empty() { return false }
+    if arc {
+        let from = start.as_f64() ?? return false
+        let to = end.as_f64() ?? return false
+        if from < 0.0 || to < 0.0 || from >= 360.0 || to >= 360.0 { return false }
+        let turn = (from - to).abs()
+        if turn < 0.001 || turn > 359.999 { return false }
+    }
+    if boxed {
+        lint_extent(mut index,LintPoint { x: c.x - r,y: c.y - r })
+        lint_extent(mut index,LintPoint { x: c.x + r,y: c.y + r })
+    }
+    true
+}
+
+/// A polyline of straight sides without a width.
+priv fn lint_plain_path(points: std.json.DocNode, boxed: bool, mut index: LintIndex) -> bool {
+    let it = points.elems()
+    let .Some(v) = it.next(points) else { return false }
+    let first = lint_plain_point(v) ?? return false
+    let apart = false
+    let before = index.bounds
+    if boxed { lint_extent(mut index,first) }
+    while it.next(points) is .Some(v) {
+        let .Some(p) = lint_plain_point(v) else { index.bounds = before; return false }
+        if !apart && lint_plain_apart(first,p) { apart = true }
+        if boxed { lint_extent(mut index,p) }
+    }
+    if !apart { index.bounds = before }
+    apart
+}

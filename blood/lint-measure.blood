@@ -1,0 +1,193 @@
+namespace tsdraft
+
+priv fn lint_below_half(value: f64) -> f64 {
+    if value < 1.0 { return value * 1e-10 }
+    let i: u64 = 0
+    while i + 16 < RULE_POWERS.len() && value >= RULE_POWERS[i + 16] { i += 1 }
+    1e-10 + 1.5 * RULE_POWERS[i]
+}
+
+priv fn lint_rounded(value: f64, s: LintDimStyle) -> str {
+    if s.architectural {
+        let per = (1u64 << s.precision).to_f64()
+        let half = value * per + 0.5
+        return model_number(((half + lint_below_half(half)).floor() / per).floor())
+    }
+    let biased = value + lint_below_half(value)
+    if biased >= 1e21 { return model_number(biased) }
+    std.text.fmt_f64_fixed(biased, s.precision)
+}
+
+// Test before suppressing zeros. toFixed switches to exponent notation at
+// 1e21, where the reference still splits on the decimal point.
+priv fn lint_digit_problem(value: f64, s: LintDimStyle) -> str {
+    if value < 9999999.0 { return "" }
+    let rounded = lint_rounded(value, s)
+    let point = rounded.find(".") ?? rounded.len()
+    let decimals = if point == rounded.len() { 0u64 } else { rounded.len() - point - 1 }
+    if point > 8 || (point == rounded.len() && rounded.contains("e")) {
+        return "it reads $rounded, and the leading CAD app writes 16 digits of a measurement: from 100,000,000 up it drops decimals at a precision of 8, and it writes 1e16 as 1.0E+16. Use a smaller measurement scale"
+    }
+    let digits = point + decimals
+    if digits <= 15 { return "" }
+    "it reads $rounded, which is $digits digits at a precision of $decimals. The leading CAD app works out the 16th digit of a measurement from its own arithmetic on the points, so it may end in another digit: it writes 99,999,999.5 at a precision of 8 as 99999999.50000002. Use a smaller precision or measurement scale"
+}
+
+priv fn lint_decimal(value: f64, s: LintDimStyle) -> str {
+    let digits = lint_rounded(value, s)
+    let end = digits.len()
+    if (s.zeros == "both" || s.zeros == "trailing") && digits.contains(".") {
+        while end > 0 && digits.byte(end - 1) == 48 { end -= 1 }
+        if end > 0 && digits.byte(end - 1) == 46 { end -= 1 }
+    }
+    let begin: u64 = if (s.zeros == "both" || s.zeros == "leading") && end > 1 && digits.starts_with("0.") { 1 } else { 0 }
+    digits[begin..end].clone()
+}
+
+// Decimal inches rounded to a binary fraction, reduced before converting
+// the result to text. The drawing style controls whether each zero shows.
+priv fn lint_inches(value: f64, s: LintDimStyle, mode: str) -> str {
+    let denominator: u64 = 1
+    for _ in 0..s.precision { denominator *= 2 }
+    let half = value * denominator.to_f64() + 0.5
+    let steps = (half + lint_below_half(half)).floor().to_u64()
+    let feet = steps / (12 * denominator)
+    let rest = steps % (12 * denominator)
+    let inches = rest / denominator
+    let numerator = rest % denominator
+    while numerator > 0 && numerator % 2 == 0 { numerator /= 2; denominator /= 2 }
+    let show_feet = feet > 0 || s.zeros == "feet" || s.zeros == "both"
+    let show_inches = rest > 0 || !show_feet || lint_has(["", "inches", "both"],s.zeros)
+    if !show_inches { return "$feet'" }
+    let text = if show_feet { "$feet'-" } else { "" }
+    if numerator == 0 || inches > 0 || show_feet {
+        text.push("$inches")
+        if numerator > 0 && (s.fraction == "inline" || mode == "inline") { text.push(" ") }
+    }
+    if numerator > 0 {
+        if mode == "layout" && s.fraction != "inline" {
+            let sep = if s.fraction == "stacked" { "/" } else { "#" }
+            text.push("{\\H${model_number(s.fraction_scale)}x;\\S$numerator$sep$denominator;}")
+        } else if mode == "width" && s.fraction == "stacked" {
+            // The denominator always has at least as many digits.
+            text.push("$denominator")
+        } else { text.push("$numerator/$denominator") }
+    }
+    text.push("\"")
+    text
+}
+
+// Centered text must fit at the width at which the drawing lays it out.
+// Use the dimension mode of the native paragraph engine. Its layout header
+// gives the counts of lines and columns, and each line its start and end in
+// slots 3 and 4. An arc's text holds its words below as a second line.
+priv fn lint_dimension_width(text: str, s: LintDimStyle, scale: f64, mut log: LintLog) -> f64 {
+    lint_dimension_box(text, s, scale, mut log).x
+}
+
+priv fn lint_dimension_box(text: str, s: LintDimStyle, scale: f64, mut log: LintLog) -> LintPoint {
+    let empty = LintPoint { x: 0.0, y: 0.0 }
+    // Laid out at the height the file holds, in 6 decimals.
+    let h = lint_written(s.height*scale)
+    // The paragraph formatter clamps each run's height, even when the
+    // effective height is nonpositive or beyond its property limit.
+    if !(h.abs() <= 1e120) || text.len() > 4096 { log.complete = false; return empty }
+    let value = "\\A1;$text"
+    let data = std.bytes.Bytes.new()
+    for x in [0.0f64,1.0,s.font.to_f64(),1.0,1.0,h,s.factors.x,s.factors.y,js_tan(s.factors.y*std.f64.PI/180.0),
+        0.0,1.0,0.0,0.0,0.0,0.0,RULE_FONTS.len().to_f64(),0.0,0.0,1.0,0.0,lint_units16(value).to_f64()] {
+        data.push_u64_le(x.to_bits())
+    }
+    for c in value.chars() {
+        if c > 65535 { log.complete = false; return empty }
+        data.push_u16_le(c.to_u16())
+    }
+    let out: Vec<u8> = Vec.filled(2048 + 16*value.len(),0)
+    let used = lay_run(data,mut out) ?? 0
+    if used < 144 || lay_number(out,0) != 0.0 { log.complete = false; return empty }
+    let line = 18 + 4*lay_whole(out,7)
+    let widest = 0.0
+    for _ in 0..lay_whole(out,5) {
+        if (line+8)*8 > used { log.complete = false; return empty }
+        widest = std.num.max(widest, lay_number(out,line+4) - lay_number(out,line+3))
+        line += 8 + 12*lay_whole(out,line+7)
+    }
+    LintPoint { x: widest, y: lay_number(out,12) - lay_number(out,10) }
+}
+
+priv fn lint_dim_texts(n: std.json.DocNode, s: LintDimStyle, value: f64, mode: str = "layout", radial: bool = false) -> (str,str) {
+    let digits = if s.architectural { lint_inches(value, s, mode) } else { lint_decimal(value, s) }
+    let prefix = if radial { "R" } else { s.prefix.clone() }
+    lint_label_texts(n, "$prefix$digits${s.suffix}")
+}
+
+priv fn lint_label_texts(n: std.json.DocNode, measured: str) -> (str,str) {
+    let text = lint_str(n, "text")
+    let below = lint_str(n, "textBelow")
+    if n.get("text").is_none() { text = measured.clone() }
+    else if (try text.find("<>")) is .Ok(i) { text = "${text[0..i]}$measured${text[i + 2..text.len()]}" }
+    else if (try below.find("<>")) is .Ok(i) { below = "${below[0..i]}$measured${below[i + 2..below.len()]}" }
+    (text, below)
+}
+
+// The ordinate warning comes before picture number validation. An
+// overflowing end may therefore be read back with just two exponent digits.
+// Match the CAD reader's digit accumulation and power-of-ten order here.
+priv fn lint_held_number(v: f64) -> f64 fails { DrawingError } {
+    if v.abs() < 1e100 { return cad_held(v)? }
+    let s = coordinate(v.abs())?
+    let e = s.find("e") ?? fail drawing_error("Missing exponent")
+    let power = std.num.parse_i64(s[e+2..e+4]) ?? fail drawing_error("Invalid exponent")
+    let num: f64 = 0.0
+    for i in 0..e {
+        if s.byte(i) == '.' { power -= (e-i-1).to_i64(); continue }
+        num = num*10.0 + (s.byte(i)-48).to_f64()
+    }
+    let step: f64 = 10.0
+    let bits = power.abs().to_u64()
+    while bits > 0 {
+        if bits & 1 != 0 { num = if power < 0 { num/step } else { num*step } }
+        step *= step
+        bits >>= 1
+    }
+    if v < 0.0 { -num } else { num }
+}
+
+priv fn lint_held(p: LintPoint, mut log: LintLog) -> LintPoint {
+    let x = lint_held_number(p.x) ?? { log.complete = false; return p }
+    let y = lint_held_number(p.y) ?? { log.complete = false; return p }
+    LintPoint { x, y }
+}
+
+// Intersect the jog through its midpoint with the radial line. A label
+// along that line needs its full width. A level label breaks the line
+// at the nearer edge of its padded rectangle on each side.
+priv fn lint_jog_fits(n: std.json.DocNode, s: LintDimStyle, scale: f64, radius: f64, value: f64, mut log: LintLog) -> bool {
+    let center = cad_rounded(cad_point(n,"center"))
+    let point = cad_rounded(cad_point(n,"point"))
+    let jog = cad_rounded(cad_point(n,"jog"))
+    if jog.x.abs() > 1e30 || jog.y.abs() > 1e30 { log.complete = false; return false }
+    let run = GeoPoint { x: (point.x-center.x)/radius, y: (point.y-center.y)/radius }
+    let angle = js_atan2(point.y-center.y, point.x-center.x) / LINT_RADIANS
+    let across = cad_direction(angle+180.0-s.jog)
+    let denom = across.x*run.y - across.y*run.x
+    let t = if denom == 0.0 { 0.0 } else { ((center.x-jog.x)*run.y - (center.y-jog.y)*run.x) / denom }
+    let near = cad_shift(jog,across,t)
+    let from = cad_dot(center,near,run)
+    let reach = if s.closed { radius-s.arrow*scale } else { radius }
+    let beyond = if s.closed { 0.0 } else { s.extension*scale }
+    let (top, lower) = lint_dim_texts(n,s,value,"layout",true)
+    let box = lint_dimension_box(top,s,scale,mut log)
+    let width = if lower.is_empty() { box.x } else { std.num.max(box.x,lint_dimension_width(lower,s,scale,mut log)) }
+    let gap = s.gap*scale
+    let end = cad_dot(center,cad_shift(center,run,reach+beyond),run)
+    if !s.horizontal { return end-beyond-from >= width+2.0*gap }
+    let last = cad_shift(center,run,reach)
+    let mid = GeoPoint { x: (near.x+last.x)/2.0, y: (near.y+last.y)/2.0 }
+    let middle = cad_dot(center,mid,run)
+    let wide = if run.x == 0.0 { std.f64.INFINITY } else { (gap+width/2.0)/run.x.abs() }
+    let high = if run.y == 0.0 { std.f64.INFINITY } else { (gap+box.y/2.0)/run.y.abs() }
+    let out = std.num.min(wide,high)
+    cad_dot(center,cad_shift(center,run,middle-out-beyond),run) >= from &&
+        cad_dot(center,cad_shift(center,run,middle+out),run) <= end
+}

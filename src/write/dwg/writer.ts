@@ -6,11 +6,13 @@ import type { Block, Drawing, Entity, Layout } from "../../drawing.ts";
 import {
   buildContainer,
   DEFAULT_PAGE_SIZE,
+  type ContainerBuilder,
   type PageCompressor,
   type SectionInput,
 } from "./container.ts";
+import type { ObjectFramer } from "./object-frame.ts";
 import { isString } from "./guards.ts";
-import { buildDatabase, FIXED_DATE, pictureTexts, isDimension } from "./database.ts";
+import { buildDatabase, type Database, FIXED_DATE, pictureTexts, isDimension } from "./database.ts";
 import {
   encodeAuxHeader,
   encodeClassesSection,
@@ -259,8 +261,33 @@ function guid(bytes: Uint8Array): string {
 export interface WriteOptions {
   /** Compresses a data page. toDWG uses lz77.ts. */
   compressPage?: PageCompressor;
+  /** Builds the file from its sections, in place of container.ts and `compressPage`. */
+  buildContainer?: ContainerBuilder;
+  /** Writes every section other than the object data. */
+  metadata?: (db: Database) => ReturnType<typeof metadata>;
+  /** Joins and frames batches of object streams in place of encodeObject. */
+  frameObjects?: ObjectFramer;
   /** The handle an id gives. */
   idHandle?: (id: string) => number;
+}
+
+function metadata(db: Database) {
+  return {
+    history: encodeRevHistory(),
+    freeSpace: encodeObjFreeSpace(db.objectCount, FIXED_DATE),
+    template: encodeTemplate(db.measurement),
+    handles: encodeObjectMap(db.map),
+    classes: encodeClassesSection(db.classes),
+    auxiliary: encodeAuxHeader({
+      versionCode: VERSION_CODE,
+      maintenanceVersion: 0,
+      saveCount: 1,
+      created: FIXED_DATE,
+      updated: FIXED_DATE,
+      handSeed: db.handSeed,
+    }),
+    header: encodeHeaderSection(db.header),
+  };
 }
 
 /** Writes the drawing as a DWG file of the 2018 format (AC1032). */
@@ -269,7 +296,7 @@ export function writeDwg(drawing: Drawing, options: WriteOptions = {}): Uint8Arr
 
   if (refused.length > 0) throw new DrawingError(refused);
 
-  const db = buildDatabase(drawing, options.idHandle);
+  const db = buildDatabase(drawing, options.idHandle, options.frameObjects);
   // The GUIDs the leading CAD app would make at random come from a hash of the drawing as it was
   // given.
   const digest = hashDrawing(drawing);
@@ -289,30 +316,25 @@ export function writeDwg(drawing: Drawing, options: WriteOptions = {}): Uint8Arr
 
   // Sections in the order the leading CAD app places them in the file, with the leading CAD app's
   // section numbers.
+  const parts = (options.metadata ?? metadata)(db);
+
+  const sections = [
+    // The leading CAD app's section map starts with an unnamed section that has no pages.
+    section("", 0, new Uint8Array(0)),
+    section("AcDb:RevHistory", 8, parts.history),
+    section("AcDb:AcDbObjects", 7, db.objects),
+    section("AcDb:ObjFreeSpace", 6, parts.freeSpace),
+    section("AcDb:Template", 5, parts.template),
+    section("AcDb:Handles", 4, parts.handles),
+    section("AcDb:Classes", 3, parts.classes),
+    section("AcDb:AuxHeader", 2, parts.auxiliary),
+    section("AcDb:Header", 1, parts.header),
+  ];
+
+  if (options.buildContainer) return options.buildContainer(sections);
+
   return buildContainer(
-    [
-      // The leading CAD app's section map starts with an unnamed section that has no pages.
-      section("", 0, new Uint8Array(0)),
-      section("AcDb:RevHistory", 8, encodeRevHistory()),
-      section("AcDb:AcDbObjects", 7, db.objects),
-      section("AcDb:ObjFreeSpace", 6, encodeObjFreeSpace(db.objectCount, FIXED_DATE)),
-      section("AcDb:Template", 5, encodeTemplate(db.measurement)),
-      section("AcDb:Handles", 4, encodeObjectMap(db.map)),
-      section("AcDb:Classes", 3, encodeClassesSection(db.classes)),
-      section(
-        "AcDb:AuxHeader",
-        2,
-        encodeAuxHeader({
-          versionCode: VERSION_CODE,
-          maintenanceVersion: 0,
-          saveCount: 1,
-          created: FIXED_DATE,
-          updated: FIXED_DATE,
-          handSeed: db.handSeed,
-        }),
-      ),
-      section("AcDb:Header", 1, encodeHeaderSection(db.header)),
-    ],
+    sections,
     options.compressPage ? { compressPage: options.compressPage } : {},
   );
 }

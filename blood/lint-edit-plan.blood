@@ -1,0 +1,219 @@
+namespace tsdraft
+
+priv fn le_pen(n:std.json.DocNode,base:LeLayer,definition:bool=false) -> LeLayer {
+    let l=base
+    l.on=if definition { !cad_bool(n,"off") } else { cad_bool(n,"on",l.on) }
+    l.frozen=cad_bool(n,"frozen",l.frozen)
+    l.plot=cad_bool(n,"plot",l.plot)
+    if n.get("trueColor").is_some() { l.rgb=true; l.color=cad_num(n,"trueColor").to_u64() }
+    else if n.get("color") is .Some(v) {
+        if v.is_array() {
+            l.rgb=true
+            l.color=(cad_at(v,0).to_u64()<<16)|(cad_at(v,1).to_u64()<<8)|cad_at(v,2).to_u64()
+        } else if v.as_f64() is .Some(value) {
+            if value>=1.0 && value<=255.0 { l.rgb=false; l.color=value.to_u64() }
+        }
+    }
+    l
+}
+
+priv fn le_layers(a:std.json.DocNode,r:std.json.DocNode,p:LePlan,mut d:LeDrawing) fails { DrawingError } {
+    let defs=cad_field(cad_field(a,"additions"),"definitions")
+    for source in 0..2 {
+        let root=if source==0 { r } else { defs }
+        let layers=cad_field(root,"layers")
+        let it=layers.elems()
+        while it.next(layers) is .Some(n) {
+            let name=author_key(cad_str(n,"name"))
+            let state=le_pen(n,LeLayer {},source==1)
+            if source==0 { d.original.insert(name.clone(),state) }
+            d.layers.insert(move name,state)
+        }
+    }
+    for step in p.steps {
+        if step.kind!="layer" { continue }
+        let s=le_node(cad_field(a,"statements"),step.cursor)?
+        let key=author_key(cad_str(s,"name"))
+        let base=d.layers.get_cloned(key) ?? continue
+        let state=le_pen(cad_field(s,"changes"),base)
+        d.layers.insert(move key,state)
+    }
+    let layouts=cad_field(r,"layouts")
+    let sheets=layouts.elems()
+    while sheets.next(layouts) is .Some(l) {
+        let views=cad_field(l,"viewports")
+        let it=views.elems()
+        while it.next(views) is .Some(v) {
+            let set:std.BTreeSet<str> = std.BTreeSet.new()
+            let names:Vec<str> = []
+            let frozen=cad_field(v,"frozenLayers")
+            let items=frozen.elems()
+            while items.next(frozen) is .Some(n) { names.push(author_key(n.as_str() ?? "")) }
+            if p.first.get_cloned(le_handle(v)) is .Some(i) {
+                if p.steps[i].kind=="viewport" {
+                    let s=le_node(cad_field(a,"statements"),p.steps[i].cursor)?
+                    let c=cad_field(s,"changes")
+                    let thaw=cad_field(c,"thaw")
+                    let thawing=thaw.elems()
+                    while thawing.next(thaw) is .Some(n) { let _=set.insert(author_key(n.as_str() ?? "")) }
+                    let freeze=cad_field(c,"freeze")
+                    let freezing=freeze.elems()
+                    while freezing.next(freeze) is .Some(n) { let _=d.frozen.insert(author_key(n.as_str() ?? "")) }
+                }
+            }
+            for name in names { if !set.contains(name) { let _=d.frozen.insert(name.clone()) } }
+        }
+    }
+}
+
+// Only a non-left placement in a font the file substitutes needs a
+// refusal. CAD places a plain left label directly from its own point.
+priv fn le_add_font(r:std.json.DocNode,x:LeIndex,item:LeAddition,mut log:LeLog) fails { DrawingError } {
+    let doc=read_json(item.raw)?
+    let e=doc.root()
+    if cad_str(e,"align","left")=="left" && cad_str(e,"valign","baseline")=="baseline" { return }
+    let key=author_key(cad_str(e,"style","Standard"))
+    let pos=x.names.get_cloned("textStyles/$key") ?? return
+    let style=le_node(cad_field(r,"textStyles"),pos)?
+    let name=cad_str(style,"name")
+    let font=cad_str(style,"font").ascii_lower_str()
+    let missing=key=="standard" && font!="txt" && font!="txt.shx"
+    if key!="standard" {
+        let (_,exact)=le_font(cad_str(style,"family",cad_str(style,"font","txt.shx")))?
+        missing=!exact
+    }
+    if missing && key!="standard" && x.ink.get_cloned(key) is .Some(slot) {
+        let align=cad_str(e,"align","left")
+        if align=="fit" || align=="aligned" { fail drawing_error("Measured addition needs two-point placement") }
+        let value=cad_str(e,"value")
+        let run=le_text_run(value,align,le_face_metrics(x,key))
+        if !run.approximate { return }
+        let why=le_approximate(value,x.families[slot],align)
+        le_report(mut log,"edit-addition","The addition ${item.id} cannot be placed in the file's $name because $why",LE_GLOBAL,item.handle)
+    } else if missing {
+        le_report(mut log,"edit-addition","The addition ${item.id} is a justified text in the file's $name, whose font tsdraft does not measure it in: justify it left, or name another of the file's styles",LE_GLOBAL,item.handle)
+    }
+}
+
+priv fn le_add_warnings(r:std.json.DocNode,x:LeIndex,d:LeDrawing,defs:std.json.DocNode,v:PvPlan,mut log:LeLog) fails { DrawingError } {
+    le_fit_warnings(r,d,mut log)?
+    let missing=if v.font_error { le_missing_placements(r,x,defs,v,mut log)? } else { std.BTreeMap.new() }
+    let reported=0u64
+    for item in d.items {
+        if item.kind=="text" { le_add_font(r,x,item,mut log)? }
+        if missing.get_cloned(item.handle) is .Some(style) {
+            reported+=1
+            if (item.kind=="mtext" || item.kind=="multileader") && x.ink.contains(author_key(style)) {
+                le_report(mut log,"edit-addition","The addition ${item.id} in the file's text style $style has a character or format whose size tsdraft can only estimate in the supplied face",LE_GLOBAL,item.handle)
+            } else {
+                le_report(mut log,"edit-addition","The addition ${item.id} is laid out by tsdraft in the file's text style $style, whose font tsdraft does not hold: only a text justified left and a paragraph of one column may be drawn in it",LE_GLOBAL,item.handle)
+            }
+        }
+        let key=author_key(item.layer)
+        let layer=d.layers.get_cloned(key) ?? LeLayer {}
+        let why=if key=="0" { "the layer 0, which takes the layer of what inserts it" }
+            else if key=="defpoints" { "Defpoints, which does not plot" }
+            else if !layer.on { "a layer that is off" }
+            else if layer.frozen { "a frozen layer" }
+            else if !layer.plot { "a layer set not to plot" }
+            else if item.space.is_empty() && d.frozen.contains(key) { "a layer a viewport of the file freezes" }
+            else { continue }
+        le_report(mut log,"edit-addition-layer","The addition ${item.id} is on ${std.json.encode(item.layer)}, $why",LE_GLOBAL,item.handle,true)
+    }
+    if reported!=missing.len() { fail drawing_error("Missing addition error") }
+}
+
+// Simple additions allocate one handle each. The preview plan numbers
+// compound additions, including every attached attribute and terminator.
+priv fn le_number(seed:u64,copied:u64,mut d:LeDrawing) fails { DrawingError } {
+    if copied>96000000 || d.items.len()>1000000 || seed>LE_GLOBAL-copied-d.items.len() { fail drawing_error("Addition handle overflow") }
+    let next=seed+copied
+    for item in mut d.items {
+        if !le_dimension(item.kind) && !lint_has(["text","mtext","line","circle","arc","point","polyline","solid","ellipse","spline","wipeout","hatch","image","underlay"],item.kind) {
+            fail drawing_error("Addition requires further layout checks")
+        }
+        if item.handle.is_empty() { item.handle=cad_hex(next); next+=1 }
+    }
+}
+
+priv fn le_composite(defs:std.json.DocNode,d:LeDrawing) -> bool fails { DrawingError } {
+    for key in ["leaderStyles","tableStyles","blocks","dimensionStyles"] {
+        if cad_count(defs,key)>0 { return true }
+    }
+    for item in d.items {
+        if item.kind=="insert" || item.kind=="multileader" || item.kind=="table" { return true }
+        if item.kind=="mtext" {
+            let doc=read_json(item.raw)?
+            if doc.root().get("columns").is_some() { return true }
+        }
+    }
+    false
+}
+
+priv fn le_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut log:LeLog) fails { DrawingError } {
+    let extra=p.extra || p.prior
+    let before=log.errors
+    let revision=a.get("revision").is_some()
+    if !extra && !revision && !p.copies { return }
+    let (seed,why)=le_seed(r,x)
+    if p.copies && !why.is_empty() { le_report(mut log,"edit-copy",why) }
+    if !extra && !revision { return }
+    let d=LeDrawing {}
+    let preview=PvPlan {}
+    let defs=cad_field(cad_field(a,"additions"),"definitions")
+    if extra {
+        if cad_field(r,"header").get("handseed").is_none() {
+            le_report(mut log,"edit-addition",why)
+            if revision { fail drawing_error("Unresolved revision seed") }
+            return
+        }
+        if a.get("additions") is .Some(add) {
+            le_collect(cad_field(add,"model"),"",mut d)?
+            let layouts=cad_field(add,"layouts")
+            for m in edit_members(layouts) {
+                let cursor=m.cursor
+                let f=cursor.next(layouts) ?? continue
+                le_collect(f.value,m.key,mut d)?
+            }
+        }
+        if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
+        let problem=if !why.is_empty() { why.clone() } else { le_plan_add(a,r,x,d)? }
+        if !problem.is_empty() {
+            if revision { fail drawing_error("Cannot place invalid revision additions") }
+            le_report(mut log,"edit-addition",problem)
+            return
+        }
+        if !d.items.is_empty() {
+            if p.copies && before>0 { fail drawing_error("Unresolved copy allocation") }
+            // Inserts may allocate attributes and a sequence terminator.
+            // Use the actual transplant plan for those handles, and require
+            // the same style and layout checks as the geometry preview.
+            let composite=le_composite(defs,d)?
+            if composite || (for item in d.items { if le_dimension(item.kind) { break true } } else { false }) {
+                preview.font_error=!(le_can_layout(r,defs,d) ?? false)
+            }
+            if composite || revision || preview.font_error {
+                pv_prepare(a,r,x,p,mut preview)?
+                for raw in preview.record {
+                    let rec=read_json(raw)?
+                    let id=cad_str(rec.root(),"id")
+                    let n=d.ids.get_cloned(id.ascii_lower_str()) ?? continue
+                    d.items[n].handle=cad_str(rec.root(),"handle")
+                }
+                for item in d.items {
+                    if item.handle.is_empty() { fail drawing_error("Unallocated addition handle") }
+                }
+            } else { le_number(seed,log.copied,mut d)? }
+        }
+    }
+    le_layers(a,r,p,mut d)?
+    le_add_warnings(r,x,d,defs,preview,mut log)?
+    // Rendering consumes the preview plan once. A revision can judge the
+    // same edited read that supplied the sheet's visible pens.
+    let rendered=""
+    if !d.items.is_empty() { le_plot(a,r,x,p,d,mut preview,mut rendered,mut log)? }
+    if revision {
+        if !preview.active { pv_prepare(a,r,x,p,mut preview)? }
+        le_revision(a,r,x,p,d,mut preview,mut rendered,mut log)?
+    }
+}

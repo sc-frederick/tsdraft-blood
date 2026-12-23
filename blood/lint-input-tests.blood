@@ -1,0 +1,100 @@
+namespace tsdraft
+
+test "lint reports input errors and keeps checking readable siblings" {
+    let data = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],"entities":[
+          null,
+          {"kind":"line","layer":"0","from":[0,0],"to":[2,1],"linetypeScale":"2"},
+          {"kind":"line","layer":"0","from":[0,0],"to":[0,0]}]}
+        """
+    let doc = std.json.Doc.parse(data) ?? fail drawing_error("Invalid test fixture")
+    assert !validate_model(doc).is_empty()
+    let report = lint_input(doc)
+    assert report.complete
+    assert report.diagnostics.len() == 3
+    assert report.diagnostics[0].item == .Some("entities[0]")
+    assert report.diagnostics[1].item == .Some("entities[1]")
+    assert report.diagnostics[1].rule == "linetype"
+    assert report.diagnostics[2].entity == .Some(2)
+    assert report.diagnostics[2].item.is_none()
+    let buf = [0u8;4096]
+    assert tsdraft_lint(data,mut buf) == 0
+    assert tsdraft_lint_input(data,mut buf[0..3]) == 0
+    assert tsdraft_lint_input(data,mut buf[0..4]) == 4
+    assert std.bytes.load_u32_le(buf,0).to_u64() == lint_json(report).len()
+}
+
+test "lint distinguishes an invalid JSON token from a non-drawing JSON value" {
+    let buf = [0u8;512]
+    assert tsdraft_lint_input("{",mut buf) == 0
+    let length = tsdraft_lint_input("null",mut buf)
+    assert length > 4
+    let text = std.text.from_utf8_slice(buf[0..length.to_u64()]) ?? ""
+    assert text.contains("The drawing must be a plain object")
+}
+
+test "live numeric fields keep their type when the number is not finite" {
+    let data = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],"entities":[
+          {"kind":"image","layer":"0","path":"a.png","width":1e999,"height":1,"at":[0,0],"pixels":[1,1]},
+          {"kind":"image","layer":"0","path":"a.png","width":1,"height":1,"at":[0,0],"pixels":[1,1],"clip":[[1,0],[0,-1e999]]},
+          {"kind":"text","layer":"0","rotation":1e999,"height":1,"at":[0,0],"value":"X"}]}
+        """
+    let doc = std.json.Doc.parse(data) ?? fail drawing_error("Invalid test fixture")
+    assert !validate_model(doc).is_empty()
+    let report = lint_input(doc)
+    assert report.complete
+    assert report.diagnostics.len() == 3
+    assert report.diagnostics[0].message == "image #0: width: This value must be finite"
+    assert report.diagnostics[1].rule == "image"
+    assert report.diagnostics[2].message == "text #2: its position and rotation must be finite numbers"
+    for diagnostic in report.diagnostics { assert diagnostic.item.is_none() }
+}
+
+test "a sparse live list reports its first missing slot and preserves siblings" {
+    let data = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[],"entities":[
+          {"kind":"polyline","layer":"0","points":[[1e101,0],[0,1e999]],"closed":false}]}
+        """
+    let meta = """
+        {"irregular":["layers","entities"]}
+        """
+    let request = std.bytes.Bytes.new()
+    request.push_bytes(b"\xff")
+    request.push_u32_le(meta.len().to_u32())
+    request.push_bytes(meta)
+    request.push_bytes(data)
+    let out = [0u8;2048]
+    assert tsdraft_lint_input(b"\xff\xff\xff\xff\xff",mut out) == 0
+    assert tsdraft_lint_input(request,mut out[0..4]) == 4
+    let size = tsdraft_lint_input(request,mut out)
+    assert size > 4
+    let text = std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+    assert text.contains("layers has no item at index 0")
+    assert text.contains("its points must be finite numbers")
+    assert text.contains("entities has no item at index 1")
+}
+
+test "strict label copies validate every record and keep text findings in place" {
+    let value = ""
+    for _ in 0..256 { value.push("a") }
+    let data = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],"entities":[
+        {"kind":"text","layer":"0","at":[0,0],"height":1,"rotation":0,"value":"$value%%"},
+        {"kind":"text","layer":"0","at":[1,0],"height":1,"rotation":0,"value":""}]}
+        """
+    let request = std.bytes.Bytes.new()
+    request.push_bytes(b"\xfe")
+    request.push_u32_le(2)
+    request.push_u32_le(1)
+    request.push_u32_le(1)
+    request.push_bytes(data)
+    let out = [0u8;2048]
+    assert tsdraft_lint(b"\xfe\xff\xff\xff\xff",mut out) == 0
+    assert tsdraft_lint(request,mut out[0..4]) == 4
+    let size = tsdraft_lint(request,mut out)
+    assert size > 4
+    let text = std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+    assert text.contains("text #0: ")
+    assert text.contains("text #1: ")
+}

@@ -1,0 +1,353 @@
+namespace tsdraft
+
+priv struct SchOpening {
+    row: u64 = 0
+    up: bool = false
+    height: f64 = 0.0
+    values: Vec<std.BTreeMap<u64,str>> = []
+}
+
+priv struct SchChange {
+    id: u64
+    value: str
+}
+
+priv struct SchMotion {
+    moved: bool = false
+    consumed: bool = false
+    dy: f64 = 0.0
+    shifts: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct SchShift {
+    window: ReadBox
+    dy: f64
+}
+
+priv struct SchPlan {
+    moves: Vec<u64> = []
+    stretched: Vec<u64> = []
+    motions: Vec<SchMotion> = []
+    shifts: Vec<SchShift> = []
+    changes: Vec<SchChange> = []
+    copies: Vec<str> = []
+    statements: Vec<str> = []
+    sides: u64 = 0
+    points: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn sch_entity(list: std.json.DocNode, item: SchHeld) -> std.json.DocNode from { list } fails { DrawingError } {
+    let cursor = item.cursor
+    cursor.next(list) ?? fail sch_error("missing row entity")
+}
+
+priv fn sch_height(g: SchGrid, row: u64) -> f64 {
+    let last = g.axes[1].edges.len()-1-row
+    g.axes[1].edges[last]-g.axes[1].edges[last-1]
+}
+
+priv fn sch_by_row(g: SchGrid) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = []
+    for _ in 0..g.axes[1].edges.len()-1 { rows.push([]) }
+    for j in 0..g.cells.len() {
+        for r in g.cells[j].row..g.cells[j].bottom+1 { rows[r].push(j) }
+    }
+    for row in mut rows { row.sort_by() { a,b => std.Ord.cmp(g.cells[a].column,g.cells[b].column) } }
+    rows
+}
+
+priv fn sch_row_number(row: std.json.DocNode, field: str, nr: u64) -> u64 fails { DrawingError } {
+    let k = cad_num(row,field,-1.0)
+    if k < 0.0 || k >= nr.to_f64() || k != k.trunc() { fail sch_error("$field is a row from 0 to ${nr-1}") }
+    k.to_u64()
+}
+
+priv fn sch_values(g: SchGrid, row: std.json.DocNode, mine: [u64], k: u64, mut count: u64) -> std.BTreeMap<u64,str> fails { DrawingError } {
+    let cells = cad_field(row,"cells")
+    if !cells.is_array() { fail sch_error("cells is a list of the row's values") }
+    if cells.len() != mine.len() { fail sch_error("row $k has ${mine.len()} cells and the row gives ${cells.len()} values") }
+    count += mine.len()
+    if count > 250000 { fail sch_error("give at most 250000 cell values") }
+    let result: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let it = cells.elems()
+    for j in 0..mine.len() {
+        let v = it.next(cells) ?? fail sch_error("missing cell")
+        if v.is_null() { continue }
+        let value = v.as_str() ?? fail sch_error("the value of cell $j is a string or null")
+        let id = mine[j]
+        if g.cells[id].bottom != g.cells[id].row { fail sch_error("cell $j spans more than row $k and takes no value") }
+        let items = g.cells[id].items.view_of()
+        if !value.is_empty() {
+            if items.is_empty() || !g.held[items[0]].text {
+                fail sch_error("cell ${g.cells[id].column} of row $k holds no text whose format the new one takes")
+            }
+            if items.len() > 1 && g.held[items[1]].text { fail sch_error("cell $j holds several texts; give it null to keep them") }
+        }
+        result.insert(id,move value)
+    }
+    result
+}
+
+priv fn sch_revise(g: SchGrid, request: std.json.DocNode, rows: [Vec<u64>], mut plan: SchPlan, mut count: u64) fails { DrawingError } {
+    let .Some(revise) = request.get("revise") else { return }
+    if !revise.is_array() || revise.len() > 250000 { fail sch_error("revise is a list of { row, cells }") }
+    let revised: std.BTreeSet<u64> = std.BTreeSet.new()
+    let it = revise.elems()
+    while it.next(revise) is .Some(r) {
+        if !r.is_object() || !edit_unknown(r,["row","cells"]).is_empty() { fail sch_error("each entry of revise is { row, cells }") }
+        let k = sch_row_number(r,"row",rows.len())?
+        let values = sch_values(g,r,rows[k],k,mut count)?
+        for j in rows[k] {
+            if !values.contains(j) { continue }
+            if !revised.insert(j) { fail sch_error("cell ${g.cells[j].column} of row $k is revised twice") }
+            let ids: Vec<u64> = []
+            for id in g.cells[j].items { if g.held[id].text { ids.push(id) } }
+            ids.sort()
+            for id in ids {
+                plan.changes.push(SchChange { id,value:values.get_cloned(j) ?? "" })
+            }
+        }
+    }
+}
+
+priv fn sch_plan(g: SchGrid, list: std.json.DocNode, request: std.json.DocNode) -> str fails { DrawingError } {
+    let rows = sch_by_row(g)
+    let plan = SchPlan {}
+    for _ in 0..g.held.len() { plan.motions.push(SchMotion {}) }
+    let count: u64 = 0
+    sch_revise(g,request,rows,mut plan,mut count)?
+    let given = request.get("rows") ?? fail sch_error("give a row or a list of at most 2000 rows")
+    if !given.is_object() && (!given.is_array() || given.len() > 2000) { fail sch_error("give a row or a list of at most 2000 rows") }
+    let openings: Vec<SchOpening> = []
+    for _ in 0..rows.len()+1 { openings.push(SchOpening {}) }
+    let offset = 0.0
+    let it = given.elems()
+    let total = if given.is_object() { 1 } else { given.len() }
+    for _ in 0..total {
+        let row = if given.is_object() { given } else { it.next(given) ?? break }
+        let up = row.get("before").is_some()
+        if up == row.get("after").is_some() { fail sch_error("give each row as { after, cells } or { before, cells }") }
+        let k = sch_row_number(row,if up { "before" } else { "after" },rows.len())?
+        let values = sch_values(g,row,rows[k],k,mut count)?
+        let edge = if up { k } else { k+1 }
+        if !openings[edge].values.is_empty() && openings[edge].up != up {
+            fail sch_error("before $edge and after ${edge-1} open the same edge in opposite directions")
+        }
+        openings[edge].row = k
+        openings[edge].up = up
+        openings[edge].height = sch_height(g,k)
+        openings[edge].values.push(move values)
+        if up { offset += openings[edge].height }
+    }
+    if total == 0 && plan.changes.is_empty() { fail sch_error("give a row to insert or a cell to revise") }
+    for i in 0..openings.len() {
+        if openings[i].values.is_empty() { continue }
+        let height = openings[i].height*openings[i].values.len().to_f64()
+        if !height.is_finite() || !offset.is_finite() { fail sch_error("its rows exceed the coordinate range") }
+        if openings[i].up { offset -= height }
+        sch_insert(g,list,openings[i],rows[openings[i].row],offset,mut plan)?
+        if !openings[i].up { offset -= height }
+    }
+    sch_statements(g,list,mut plan)?
+    let out = DxJson {}
+    out.array("statements",plan.statements)
+    out.array("copies",plan.copies)
+    if request.get("layout").is_some() { out.text("space",cad_str(request,"layout")) }
+    if out.fields.len()+2 > DRAWING_JSON_LIMIT { fail sch_error("its row plan exceeds 64 MiB") }
+    out.json()
+}
+
+priv fn sch_move(mut plan: SchPlan, id: u64, dy: f64) {
+    if !plan.motions[id].moved {
+        plan.moves.push(id)
+        plan.motions[id].moved = true
+    }
+    plan.motions[id].dy += dy
+}
+
+priv fn sch_copy(mut plan: SchPlan, entity: str, by: f64, value: Option<str>, sides: u64) fails { DrawingError } {
+    plan.sides += sides
+    if sides > 0 && (plan.sides > 200000 || plan.copies.len() >= 20000) {
+        fail sch_error("the new rows exceed the schedule's limits on sides or entities")
+    }
+    if !by.is_finite() { fail sch_error("the new row is outside the coordinate range") }
+    let out = DxJson {}
+    out.put("entity",entity)
+    out.num("by",by)
+    if value is .Some(text) { out.text("value",text) }
+    plan.bytes += out.fields.len()+3
+    if plan.bytes > DRAWING_JSON_LIMIT { fail sch_error("its row plan exceeds 64 MiB") }
+    plan.copies.push(out.json())
+}
+
+priv fn sch_cost(e: std.json.DocNode) -> u64 {
+    if cad_str(e,"kind") == "polyline" { cad_count(e,"points") } else { 1 }
+}
+
+// The template itself stays beside the opening. Displacements are summed
+// across every opening before a statement is emitted for an original handle.
+priv fn sch_insert(g: SchGrid, list: std.json.DocNode, opening: SchOpening, mine: [u64], offset: f64, mut plan: SchPlan) fails { DrawingError } {
+    let k = opening.row
+    let up = opening.up
+    let h = opening.height*opening.values.len().to_f64()
+    let dy = if up { h } else { -h }
+    let ys = g.axes[1].edges.view_of()
+    let t = ys[ys.len()-1-k]
+    let b = ys[ys.len()-2-k]
+    let tol = g.tolerance
+    let w = g.window
+    if up { w.y0 = t-tol } else { w.y1 = b+tol }
+    if !w.y0.is_finite() || !w.y1.is_finite() { fail sch_error("its window exceeds the coordinate range") }
+    let shift = plan.shifts.len()
+    plan.shifts.push(SchShift { window:w,dy })
+    for j in mine {
+        if g.cells[j].row != g.cells[j].bottom && (if up { g.cells[j].row == k } else { g.cells[j].bottom == k }) {
+            fail sch_error("a merged cell ends at the opening beside row $k; add the row beside another")
+        }
+    }
+    let kept: Vec<u64> = []
+    let state: Vec<u8> = []
+    let growing: Vec<u64> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..g.held.len() {
+        state.push(0)
+        let j = g.held[i].cell
+        let box = g.held[i].box
+        if j != std.u64.MAX {
+            let first = g.cells[j].row
+            let last = g.cells[j].bottom
+            if (up && last < k) || (!up && first > k) { sch_move(mut plan,i,dy) }
+            else if first <= k && last >= k {
+                if first == last { kept.push(i); state[i] = 1 }
+                else if seen.insert(j) { growing.push(j) }
+            }
+        } else if box.y0 >= b-tol && box.y1 <= t+tol &&
+            !(box.y1-box.y0 <= tol && (box.y0-(if up { b } else { t })).abs() <= tol) {
+            kept.push(i)
+            state[i] = 1
+        } else if (up && box.y0 >= t-tol) || (!up && box.y1 <= b+tol) {
+            sch_move(mut plan,i,dy)
+            state[i] = 2
+        } else if (up && box.y1 <= b+tol) || (!up && box.y0 >= t-tol) { continue }
+        else if (up && box.y1 >= t-tol) || (!up && box.y0 <= b+tol) {
+            let e = sch_entity(list,g.held[i])?
+            plan.points += if cad_str(e,"kind") == "polyline" { cad_count(e,"points") } else { 2 }
+            if plan.points > 10000000 { fail sch_error("the stretches exceed the schedule's point limit") }
+            if plan.motions[i].shifts.is_empty() { plan.stretched.push(i) }
+            plan.motions[i].shifts.push(shift)
+            state[i] = 2
+        } else { fail sch_error("${g.held[i].handle} ends inside row $k") }
+    }
+    for j in 0..opening.values.len() {
+        let by = offset+(if up { (opening.values.len()-j).to_f64() } else { -1.0-j.to_f64() })*opening.height
+        for i in kept {
+            let value: Option<str> = if g.held[i].text { opening.values[j].get_cloned(g.held[i].cell) } else { .None }
+            if value is .Some(text) { if text.is_empty() { continue } }
+            let e = sch_entity(list,g.held[i])?
+            sch_copy(mut plan,standard_raw(e),by,value,sch_cost(e))?
+        }
+    }
+    for j in growing {
+        let low = std.f64.INFINITY
+        let high = -low
+        let items: Vec<u64> = []
+        for i in g.cells[j].items {
+            low = low.min(g.held[i].y)
+            high = high.max(g.held[i].y)
+            items.push(i)
+        }
+        let y = (low+high)/2.0
+        let top = ys[ys.len()-1-g.cells[j].row]
+        let bottom = ys[ys.len()-2-g.cells[j].bottom]
+        let third = (top-bottom)/3.0
+        let down = if y >= top-third { 0.0 } else if y <= bottom+third { -h } else { -h/2.0 }
+        items.sort()
+        for i in items { sch_move(mut plan,i,if up { h+down } else { down }) }
+    }
+    sch_gaps(g,list,opening,mine,state,if up { t } else { b },offset,dy,mut plan)?
+}
+
+// Edges have already been sorted by start coordinate. The first side to
+// reach each point supplies the pen for a missing piece at that point.
+priv fn sch_painted(across: [SchSide], state: [u8], outer: bool, all: bool) -> Vec<SchSide> {
+    let out: Vec<SchSide> = []
+    let end = std.f64.NEG_INFINITY
+    for side in across {
+        if !all && state[side.held] != 1 && !(outer && state[side.held] == 2) { continue }
+        if side.high <= end { continue }
+        out.push(SchSide { at:side.at,low:end.max(side.low),high:side.high,held:side.held })
+        end = side.high
+    }
+    out
+}
+
+priv fn sch_gap(mut gaps: Vec<SchRun>, low: f64, high: f64, tol: f64) {
+    if high-low <= tol { return }
+    let n = gaps.len()
+    if n > 0 && low <= gaps[n-1].high+tol { gaps[n-1].high = high.max(gaps[n-1].high) }
+    else { gaps.push(SchRun { low,high }) }
+}
+
+priv fn sch_missing(g: SchGrid, mine: [u64], drawn: [SchSide]) -> Vec<SchRun> {
+    let tol = g.tolerance
+    let gaps: Vec<SchRun> = []
+    let p: u64 = 0
+    for j in mine {
+        if g.cells[j].bottom != g.cells[j].row { continue }
+        let low = g.axes[0].edges[g.cells[j].column]
+        let high = g.axes[0].edges[g.cells[j].right+1]
+        while p < drawn.len() && drawn[p].high <= low+tol { p += 1 }
+        let q = p
+        while q < drawn.len() && drawn[q].low < high-tol {
+            sch_gap(mut gaps,low,drawn[q].low,tol)
+            low = low.max(drawn[q].high)
+            q += 1
+        }
+        sch_gap(mut gaps,low,high,tol)
+    }
+    gaps
+}
+
+priv fn sch_gaps(g: SchGrid, list: std.json.DocNode, opening: SchOpening, mine: [u64], state: [u8],
+    edge: f64, offset: f64, dy: f64, mut plan: SchPlan) fails { DrawingError } {
+    let across: Vec<SchSide> = []
+    for side in g.axes[1].sides {
+        if (side.at-edge).abs() <= g.tolerance { across.push(side) }
+    }
+    let pieces = sch_painted(across,state,false,true)
+    for outer in [false,true] {
+        let drawn = sch_painted(across,state,outer,false)
+        let gaps = sch_missing(g,mine,drawn)
+        let p: u64 = 0
+        for gap in gaps {
+            while p < pieces.len() && pieces[p].high <= gap.low+g.tolerance { p += 1 }
+            let q = p
+            while q < pieces.len() && pieces[q].low < gap.high-g.tolerance {
+                let side = pieces[q]
+                q += 1
+                let low = side.low.max(gap.low)
+                let high = side.high.min(gap.high)
+                if high-low <= g.tolerance { continue }
+                let e = sch_entity(list,g.held[side.held])?
+                let line = DxJson {}
+                for key in ["color","trueColor","alpha","linetype","lineweight","linetypeScale"] {
+                    if e.get(key) is .Some(v) { line.put(key,standard_raw(v)) }
+                }
+                line.text("kind","line")
+                line.text("layer",cad_str(e,"layer"))
+                line.put("from",dx_xy(low,edge))
+                line.put("to",dx_xy(high,edge))
+                let json = line.json()
+                if outer { sch_copy(mut plan,json,offset+dy,.None,1)? }
+                else {
+                    for i in 0..opening.values.len() {
+                        let delta = if opening.up { i.to_f64() } else { -i.to_f64() }
+                        sch_copy(mut plan,json,offset+delta*opening.height,.None,1)?
+                    }
+                }
+            }
+        }
+    }
+}

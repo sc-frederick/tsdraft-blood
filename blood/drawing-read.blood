@@ -1,0 +1,248 @@
+// Read the ASCII AC1009 dialect emitted by Drawing.to_dxf_r12. Every
+// group is accounted for, including the elevations and POLYLINE children.
+namespace tsdraft
+
+@derive(Copy)
+priv struct R12Reader {
+    priv at: u64 = 0
+    priv line: u64 = 0
+}
+
+priv fn R12Reader.next_line(mut r: R12Reader, data: [u8], limit: u64) -> str fails { DrawingError } {
+    r.line += 1
+    let start = r.at
+    while r.at < data.len() && data[r.at] != '\n' && data[r.at] != '\r' {
+        if r.at - start >= limit { fail drawing_error("R12 line ${r.line} is too long") }
+        if data[r.at] < 32 || data[r.at] > 126 { fail drawing_error("expected printable ASCII at R12 line ${r.line}") }
+        r.at += 1
+    }
+    let end = r.at
+    if r.at < data.len() && data[r.at] == '\r' { r.at += 1 }
+    if r.at == data.len() || data[r.at] != '\n' { fail drawing_error("incomplete R12 line ${r.line}") }
+    r.at += 1
+    std.text.from_utf8_slice(data[start..end]) catch {
+        std.Malformed { .. } => { fail drawing_error("invalid R12 line ${r.line}") }
+    }
+}
+
+priv fn R12Reader.group(mut r: R12Reader, data: [u8], code: str) -> str fails { DrawingError } {
+    if r.next_line(data, 6)? != code { fail drawing_error("expected R12 group $code at line ${r.line}") }
+    // TEXT can expand from two UTF-8 bytes to seven ASCII bytes.
+    r.next_line(data, if code == "1" { 131072 * 4 } else { 32 })?
+}
+
+priv fn R12Reader.expect(mut r: R12Reader, data: [u8], code: str, value: str) fails { DrawingError } {
+    if r.group(data, code)? != value { fail drawing_error("expected R12 group $code value $value at line ${r.line}") }
+}
+
+priv fn R12Reader.layers(mut r: R12Reader, data: [u8], mut d: Drawing) fails { DrawingError } {
+    r.expect(data, "0", "SECTION")?
+    r.expect(data, "2", "HEADER")?
+    r.expect(data, "9", "\x24ACADVER")?
+    r.expect(data, "1", "AC1009")?
+    r.expect(data, "0", "ENDSEC")?
+    r.expect(data, "0", "SECTION")?
+    r.expect(data, "2", "TABLES")?
+    r.expect(data, "0", "TABLE")?
+    r.expect(data, "2", "LTYPE")?
+    r.expect(data, "70", "1")?
+    r.expect(data, "0", "LTYPE")?
+    r.expect(data, "2", "CONTINUOUS")?
+    r.expect(data, "70", "0")?
+    r.expect(data, "3", "Solid line")?
+    r.expect(data, "72", "65")?
+    r.expect(data, "73", "0")?
+    r.expect(data, "40", "0.0")?
+    r.expect(data, "0", "ENDTAB")?
+    r.expect(data, "0", "TABLE")?
+    r.expect(data, "2", "LAYER")?
+    let count = std.num.parse_u64(r.group(data, "70")?) ?? 0
+    if count == 0 || count > 65535 { fail drawing_error("invalid R12 layer count") }
+    for i in 0..count {
+        r.expect(data, "0", "LAYER")?
+        let name = r.group(data, "2")?
+        if i == 0 && name != "0" { fail drawing_error("expected R12 layer 0 first") }
+        r.expect(data, "70", "0")?
+        let color = std.num.parse_u64(r.group(data, "62")?) ?? 0
+        if color == 0 || color > 255 { fail drawing_error("R12 layer color must be 1 through 255") }
+        r.expect(data, "6", "CONTINUOUS")?
+        d.layer(name, color.to_u8())
+    }
+    r.expect(data, "0", "ENDTAB")?
+    r.expect(data, "0", "ENDSEC")?
+}
+
+priv fn R12Reader.number(mut r: R12Reader, data: [u8], code: str) -> f64 fails { DrawingError } {
+    let s = r.group(data, code)?
+    if !r12_numeric(s) { fail drawing_error("invalid R12 number at line ${r.line}") }
+    std.num.parse_f64(s) catch {
+        std.Malformed { .. } => { fail drawing_error("invalid R12 number at line ${r.line}") }
+    }
+}
+
+priv fn R12Reader.point(mut r: R12Reader, data: [u8]) -> Point fails { DrawingError } {
+    let x = r.number(data, "10")?
+    let y = r.number(data, "20")?
+    r.expect(data, "30", "0")?
+    Point { x, y }
+}
+
+priv fn R12Reader.polyline(mut r: R12Reader, data: [u8], layer: str) -> Shape fails { DrawingError } {
+    r.expect(data, "66", "1")?
+    r.expect(data, "10", "0")?
+    r.expect(data, "20", "0")?
+    r.expect(data, "30", "0")?
+    let flag = r.group(data, "70")?
+    if flag != "0" && flag != "1" { fail drawing_error("unsupported R12 POLYLINE flags") }
+    let points: Vec<Point> = []
+    while true {
+        let kind = r.group(data, "0")?
+        if kind != "VERTEX" && kind != "SEQEND" { fail drawing_error("expected VERTEX or SEQEND at line ${r.line}") }
+        r.expect(data, "8", layer)?
+        if kind == "SEQEND" { break }
+        if points.len() >= 1000000 { fail drawing_error("polyline exceeds one million vertices") }
+        points.push(r.point(data)?)
+    }
+    .Polyline { points: move points, closed: flag == "1" }
+}
+
+priv fn r12_unit(raw: str, i: u64) -> u32 fails { DrawingError } {
+    if i + 7 > raw.len() || raw[i..i+3] != "\\U+" { fail drawing_error("expected R12 Unicode escape") }
+    let n: u32 = 0
+    for k in i+3..i+7 {
+        let .Some(digit) = std.enc.hex_nibble(raw.byte(k)) else { fail drawing_error("invalid R12 Unicode escape") }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+priv fn r12_text(raw: str) -> str fails { DrawingError } {
+    let value = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '^' {
+            if i + 1 == raw.len() || raw.byte(i+1) != ' ' { fail drawing_error("invalid R12 caret escape") }
+            value.push("^")
+            i += 2
+        } else if c == '\\' && starts_escape(raw, i) {
+            // A protected literal backslash survives two CAD decoding passes.
+            if raw[i..raw.len()].starts_with("\\U+005CU+005C") {
+                value.push("\\")
+                i += 13
+            } else {
+                let n = r12_unit(raw, i)?
+                i += 7
+                if n >= 0xd800 && n <= 0xdbff {
+                    let low = r12_unit(raw, i)?
+                    if low < 0xdc00 || low > 0xdfff { fail drawing_error("invalid R12 surrogate pair") }
+                    n = 65536 + (n - 0xd800) * 1024 + (low - 0xdc00)
+                    i += 7
+                }
+                value.push_scalar(n)
+            }
+        } else {
+            value.push_scalar(c.to_u32())
+            i += 1
+        }
+        if value.len() > 131072 { fail drawing_error("R12 text too long") }
+    }
+    if !std.bytes.eq(drawing_text(value)?, raw) { fail drawing_error("unsupported R12 text escape") }
+    value
+}
+
+priv fn R12Reader.shape(mut r: R12Reader, data: [u8], kind: str, layer: str) -> Shape fails { DrawingError } {
+    if kind == "POLYLINE" { return r.polyline(data, layer)? }
+    let p = r.point(data)?
+    if kind == "LINE" {
+        let x = r.number(data, "11")?
+        let y = r.number(data, "21")?
+        r.expect(data, "31", "0")?
+        return .Line { from: p, to: Point { x, y } }
+    }
+    let size = r.number(data, "40")?
+    if kind == "CIRCLE" { return .Circle { center: p, radius: size } }
+    if kind == "ARC" {
+        let start = r.number(data, "50")?
+        let end = r.number(data, "51")?
+        return .Arc { center: p, radius: size, start, end }
+    }
+    let value = r12_text(r.group(data, "1")?)?
+    let rotation = if r.at < data.len() && data[r.at] == '5' { r.number(data, "50")? } else { 0.0 }
+    .Text { at: p, value: move value, height: size, rotation }
+}
+
+/// R12 carries neither drawing units nor entity IDs. Keep model coordinates
+/// unchanged and use the same inch default as tsdraft's read picture.
+pub fn Drawing.from_dxf_r12(data: [u8]) -> Drawing fails { DrawingError } {
+    if data.len() > R12_LIMIT { fail drawing_error("R12 input exceeds byte limit") }
+    let r = R12Reader {}
+    let d = Drawing { units: "in", layers: [], entities: [] }
+    r.layers(data, mut d)?
+    r.expect(data, "0", "SECTION")?
+    r.expect(data, "2", "ENTITIES")?
+    while true {
+        let kind = r.group(data, "0")?
+        if kind == "ENDSEC" { break }
+        if kind != "LINE" && kind != "POLYLINE" && kind != "CIRCLE" && kind != "ARC" && kind != "TEXT" {
+            fail drawing_error("unsupported R12 entity $kind at line ${r.line}")
+        }
+        if d.entities.len() >= 1000000 { fail drawing_error("too many R12 entities") }
+        let layer = r.group(data, "8")?
+        d.add(layer, r.shape(data, kind, layer)?)
+    }
+    r.expect(data, "0", "EOF")?
+    if r.at != data.len() { fail drawing_error("trailing data after R12 EOF") }
+    d.check_r12()?
+    d
+}
+
+test "R12 reads an empty drawing" {
+    let file = Drawing.new("ft").to_dxf_r12() ?? []
+    let d = Drawing.from_dxf_r12(file) ?? Drawing.new("mm")
+    assert d.units == "in"
+    assert std.bytes.eq(d.to_dxf_r12() ?? [], file)
+}
+
+test "R12 reading preserves layers, all shapes, expanded text and bytes" {
+    let d = Drawing.new("cm")
+    d.layer("WALL", 255)
+    let a = Point { x: -2.125, y: 0.000001 }
+    let b = Point { x: 1e21, y: -9.999999999999998e99 }
+    d.add("wall", .Line { from: a, to: b })
+    d.rect("0", a, 2.5, 3.0)
+    d.add("WALL", .Polyline { points: [a, b], closed: false })
+    d.add("0", .Circle { center: a, radius: 0.125 })
+    d.add("WALL", .Arc { center: a, radius: 0.5, start: 350.0, end: 0.75 })
+    d.add("0", .Text { at: a, value: "", height: 1.0, rotation: 0.0 })
+    let label = "  Ø^2 café 微 🏗 \\U+00A9 \\m+12345 \\u+1234 ^  \\U+xyz  "
+    d.add("WALL", .Text { at: a, value: label.clone(), height: 0.25, rotation: -45.0 })
+    let file = d.to_dxf_r12() ?? []
+    assert !file.is_empty()
+    let read = Drawing.from_dxf_r12(file) ?? Drawing.new("mm")
+    assert read.layers.len() == 2 && read.layers[1].color == 255
+    assert read.entities.len() == 7 && read.entities[0].layer == "wall"
+    let .Text { value, rotation, .. } = read.entities[6].shape else { assert false; return }
+    assert value == label && rotation == -45.0
+    assert std.bytes.eq(read.to_dxf_r12() ?? [], file)
+}
+
+test "R12 refuses incomplete files and trailing groups" {
+    let d = Drawing.new("in")
+    d.rect("0", Point { x: 1.0, y: 2.0 }, 8.0, 4.0)
+    let file = d.to_dxf_r12() ?? []
+    assert !file.is_empty()
+    for i in 0..file.len() {
+        if i == 0 || file[i-1] == '\n' || i + 1 == file.len() {
+            assert (try Drawing.from_dxf_r12(file[0..i])).is_err()
+        }
+    }
+    file.push(0)
+    assert (try Drawing.from_dxf_r12(file)).is_err()
+}
+
+test "R12 refuses malformed text escapes" {
+    for raw in ["^", "^A", "\\U+D800", "\\U+DC00", "\\U+D800\\U+00E9", "\\M+12345", "\\U+000A"] {
+        assert (try r12_text(raw)).is_err()
+    }
+}

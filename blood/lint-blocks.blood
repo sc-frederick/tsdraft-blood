@@ -1,0 +1,632 @@
+namespace tsdraft
+
+priv fn rule_file_path(path: str, kind: str) -> str {
+    let image = kind == "image"
+    let underlay = kind == "underlay"
+    if path.is_empty() { return if image { RULE_IMAGE_EMPTY } else if underlay { RULE_UNDERLAY_EMPTY } else { RULE_XREF_EMPTY } }
+    if path.starts_with("/") || path.starts_with("\\") || (path.len() >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == 58) { return if image { RULE_IMAGE_ABSOLUTE } else if underlay { RULE_UNDERLAY_ABSOLUTE } else { RULE_XREF_ABSOLUTE } }
+    if rule_forbidden(path, "*?<>|:\"") { return if image { RULE_IMAGE_CHARS } else if underlay { RULE_UNDERLAY_CHARS } else { RULE_XREF_CHARS } }
+    let key = std.text.ascii_lower_str(path)
+    if kind == "xref" && key.ends_with(".dxf") { return RULE_XREF_DXF }
+    if kind == "xref" && key.ends_with(".") && !key.ends_with(".dwg.") { return RULE_XREF_DOT }
+    let count: u64 = 0
+    for c in path.chars() { count += if c > 65535 { 2 } else { 1 } }
+    if count > 32000 { return if image { RULE_IMAGE_LENGTH } else if underlay { RULE_UNDERLAY_LENGTH } else { RULE_XREF_LENGTH } }
+    for i in 0..key.len() {
+        if key.byte(i) == 92 && i + 1 < key.len() && key.byte(i + 1) == 109 && r18_escape(key, i) {
+            return if image { RULE_IMAGE_MULTIBYTE } else if underlay { RULE_UNDERLAY_MULTIBYTE } else { RULE_XREF_MULTIBYTE }
+        }
+    }
+    rule_text(path)
+}
+
+priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex, mut log: LintLog) {
+    let name = lint_str(n, "name")
+    let kind = if xref { "xref" } else { "block" }
+    let label = if xref { "Xref" } else { "Block" }
+    let shown = std.json.encode(name)
+    let at = LintAt { field: kind.clone(), name: name.clone(), prefix: "$label $shown: " }
+    if index.r12 { lint_error(mut log, at, kind, if xref { RULE_R12_XREFS } else { RULE_R12_BLOCKS }); return }
+    let k = rule_name(name, mut log)
+    let problem = rule_name_problem(name, k, RULE_BLOCK_NAME, false)
+    if !problem.is_empty() { lint_error(mut log, at, kind, problem); return }
+    if lint_has(RULE_RESERVED, k.key) { lint_error(mut log, at, kind, RULE_ARROW_BLOCK); return }
+    let audit = "audit/block/${k.audit}"
+    if index.names.get_view(audit) is .Some(first) {
+        let as_name = if first == name { "" } else { ", as ${std.json.encode(first)}" }
+        if xref {
+            let other = if index.names.contains("audit/xref/${k.audit}") { "an xref" } else { "a block" }
+            lint_error(mut log, at, "duplicate-block", "The drawing already has $other of this name$as_name. An xref is a block to the leading CAD app, which takes the two names for one: it discards a drawing with two such names that differ in case, and makes one xref of any other two and reports nothing")
+        } else {
+            lint_error(mut log, at, "duplicate-block", "The drawing already has a block of this name$as_name. The leading CAD app takes the two for one block, puts the entities of both in it and reports nothing")
+        }
+        return
+    }
+    index.names.insert(move audit, name.clone())
+    if xref {
+        index.names.insert("audit/xref/${k.audit}", "")
+        index.names.insert("xref/${k.key}", name.clone())
+        index.xrefs.push(name.clone())
+        let problem = if log.unchecked && !lint_file_string(n,"path") { "An xref's path must be a string" }
+            else { rule_file_path(lint_str(n,"path"),"xref") }
+        lint_error(mut log,at,"xref",problem)
+        if log.unchecked {
+            for j in 0..MODEL_REFUSED.len() {
+                if n.get(MODEL_REFUSED[j]).is_some() { lint_error(mut log,at,"xref",MODEL_REFUSALS[j]) }
+            }
+        }
+    } else {
+        if n.get("base") is .Some(p) && (!log.unchecked || model_tuple(p,2)) {
+            if lint_far(p) { lint_error(mut log, at, "block", "its base point: $RULE_LARGE") }
+            if lint_xy(p, 0).abs() > 1e30 || lint_xy(p, 1).abs() > 1e30 { index.names.insert("unsafe/${k.key}", "") }
+        }
+        let id = index.blocks.len()
+        index.ids.insert("block/${k.key}", id)
+        index.ids.insert("source/$i", id)
+        if log.unchecked { index.ids.insert("original/$id",i) }
+        index.blocks.push(name.clone())
+        index.edges.push([])
+        index.extent_cost.push(0)
+        index.bases.push(lint_point(n, "base"))
+        let toll = LintToll {}
+        let definitions: Vec<LintAttribute> = []
+        let tags: Vec<str> = []
+        if n.get("attributes") is .Some(defs) {
+            let it = defs.elems()
+            let j: u64 = 0
+            while it.next(defs) is .Some(def) {
+                // An unreadable definition still reserves its tag. Keep the
+                // independent shape and value checks in their original passes.
+                let skip = false
+                if log.unchecked {
+                    let about = LintAt { field: "block", name: name.clone() }
+                    let shape = lint_input_record(def,.AttributeForm,"blocks[$i].attributes[$j]","attribute",about,mut index,mut log)
+                    if !log.complete { return }
+                    skip = shape.skip
+                    if skip { index.ids.insert("skip-definition/$i/$j",1) }
+                    else if shape.item.is_some() { index.ids.insert("mark-definition/$i/$j",1) }
+                    j += 1
+                    if !lint_file_string(def,"tag") { continue }
+                }
+                let tag = lint_str(def, "tag")
+                let value = lint_units16(lint_str(def,"value"))
+                let tag_key = "tag/$id/$tag"
+                if !index.ids.contains(tag_key) {
+                    index.ids.insert(move tag_key,tags.len())
+                    tags.push(tag.clone())
+                }
+                if skip { continue }
+                let h = lint_num(def, "height", 0.0)
+                let style = rule_name(lint_str(def, "style"), mut log)
+                toll.add(def,tag,value,style.key,mut index)
+                let factors = index.style_factors.get_cloned(style.key) ?? LintPoint { x: 1.0, y: 0.0 }
+                let wrap: Option<f64> = .None
+                if lint_str(def, "kind") == "paragraph" {
+                    let shx = def.get("style").is_none() || style.key == "standard" || index.names.contains("shx/${style.key}")
+                    index.ids.insert("para/$id/$tag", if shx { 1 } else { 0 })
+                    factors = LintPoint { x: 1.0, y: 0.0 }
+                    if def.get("width").is_some() { wrap = .Some(lint_written(lint_num(def, "width", 0.0))) }
+                }
+                if lint_num(def, "rotation", 0.0).abs() > 1e8 ||
+                    lint_hypot(lint_point(def, "at")) > 1e30 || h > 1e30 || factors.x.abs() > 1e10 || factors.y.abs() > 85.0 {
+                    index.names.insert("unsafe/${k.key}", "")
+                }
+                let point = lint_point(def,"at")
+                let rotation = lint_num(def,"rotation",0.0)
+                if lint_size(h).is_empty() && point.x.abs() < 1e100 && point.y.abs() < 1e100 && rotation.abs() < 1e100 {
+                    let near = factors.y.abs() <= 85.0
+                    let (sin,cos) = geometry_sin_cos(lint_written(rotation)*std.f64.PI/180.0)
+                    definitions.push(LintAttribute { lookup: lint_units16(tag)/256, reads: value/32, tag: move tag, wrap, height: lint_written(h),
+                        width: factors.x, point: LintPoint { x: lint_written(point.x), y: lint_written(point.y) }, near,
+                        sin, cos, slant: if near { js_tan(factors.y*std.f64.PI/180.0) } else { 0.0 } })
+                }
+            }
+        }
+        if !log.irregular.is_empty() {
+            lint_slot("blocks[$i].attributes",cad_count(n,"attributes"),"attribute",LintAt { field:"block",name:name.clone() },mut log)
+        }
+        index.tolls.push(move toll)
+        index.tags.push(move tags)
+        index.definitions.push(move definitions)
+    }
+    for prefix in BLOCK_HANDLE_PREFIXES {
+        lint_claim("$prefix:${std.text.ascii_lower_str(name)}", "the $kind $shown", at, mut index, mut log)
+    }
+}
+
+priv fn rule_attribute_tag(tag: str) -> str {
+    if tag.is_empty() { return RULE_TAG_EMPTY }
+    for i in 0..tag.len() {
+        if std.text.is_ascii_lower(tag.byte(i)) { return RULE_TAG_LOWER }
+    }
+    rule_text(tag)
+}
+
+priv fn lint_attributes(n: std.json.DocNode, name: str, source: u64, mut index: LintIndex, mut log: LintLog) {
+    let .Some(defs) = n.get("attributes") else { return }
+    let tags: std.BTreeSet<str> = std.BTreeSet.new()
+    let it = defs.elems()
+    let j: u64 = 0
+    while it.next(defs) is .Some(def) {
+        if !log.complete { return }
+        let i = j
+        j += 1
+        let from = log.diagnostics.len()
+        let skip = log.unchecked && index.ids.contains("skip-definition/$source/$i")
+        let named = !log.unchecked || lint_file_string(def,"tag")
+        if skip && !named { continue }
+        let tag = lint_str(def, "tag")
+        let shown = if named { std.json.encode(tag) } else { lint_input_shown(def,"tag") }
+        let block = std.json.encode(name)
+        let again = if skip { 0u64 } else { lint_repeats(def, ["tag", "value", "prompt", "layer", "style", "align", "valign"], mut index) }
+        if again > 0 && !lint_spend(mut index, again, LintAt { field: "block", prefix: "the attribute $shown of block $block: " }, mut log) { continue }
+        let at = LintAt { field: "block", name: name.clone(), attribute: .Some(tag.clone()), prefix: "Block $block, attribute $shown: " }
+        if !named { at.attribute = .None }
+        let problem = if !named { "An attribute's tag must be a string" }
+            else { rule_attribute_tag(tag) }
+        if !problem.is_empty() { lint_error(mut log, at, "attribute", problem) }
+        else if tags.contains(tag) {
+            lint_error(mut log, at, "duplicate-attribute", "The block already has an attribute with the tag $shown. An insert sets an attribute by its tag, and the tag gives the definition its handle: the leading CAD app discards a drawing in which two objects have one handle")
+        } else {
+            let _ = tags.insert(tag.clone())
+            lint_claim("attdef:${std.text.ascii_lower_str(name)}/$tag", "the attribute $shown of the block $block", at, mut index, mut log)
+        }
+        if skip { continue }
+        let paragraph = lint_str(def, "kind") == "paragraph"
+        if !paragraph && def.get("kind").is_some() && lint_str(def, "kind") != "text" { lint_error(mut log, at, "attribute", RULE_ATTRIBUTE_KIND) }
+        for field in ["width", "lineSpacing", "lineSpacingStyle"] {
+            if !paragraph && def.get(field).is_some() {
+                lint_error(mut log, at, "attribute", "$field belongs to an attribute definition of paragraph text, which has kind \"paragraph\"")
+            }
+        }
+        if !paragraph {
+            if log.unchecked && !lint_file_string(def,"value") { lint_error(mut log,at,"text","its value: must be a string") }
+            else { lint_attribute_value(lint_str(def,"value"), "its value", at, mut log) }
+        }
+        lint_attribute_value(lint_str(def,"prompt"), "its prompt", at, mut log)
+        let missing = lint_layer_ref(lint_str(def, "layer"), index, mut log)
+        lint_error(mut log, at, "undefined-layer", missing)
+        let _ = lint_geometry(def, "text", at, mut log)
+        if paragraph {
+            let style = rule_name(lint_str(def, "style"), mut log)
+            let shx = def.get("style").is_none() || style.key == "standard" || index.names.contains("shx/${style.key}")
+            if log.unchecked && !lint_file_string(def,"value") {
+                lint_error(mut log,at,"paragraph","its value: A paragraph's value must be a string")
+            } else { lint_attribute_paragraph(lint_str(def, "value"), "its value", shx, at, mut log) }
+            if def.get("width").is_some() {
+                let problem = lint_size(lint_num(def, "width", 0.0))
+                if !problem.is_empty() { lint_error(mut log, at, "geometry", "width: $problem") }
+            }
+            if def.get("align").is_some() { lint_error(mut log, at, "text-align", rule_choice("pAlign", lint_str(def,"align"))) }
+            if def.get("valign").is_some() { lint_error(mut log, at, "text-align", rule_choice("pValign", lint_str(def,"valign"))) }
+            lint_error(mut log, at, "paragraph", lint_option(def,"lineSpacingStyle"))
+            let spacing = lint_num(def, "lineSpacing", 1.0)
+            if spacing < 0.25 || spacing > 4.0 { lint_error(mut log, at, "paragraph", RULE_SPACING) }
+        }
+        lint_justify(def, at, paragraph, index, mut log)
+        if log.unchecked && index.ids.contains("mark-definition/$source/$i") {
+            lint_input_mark(mut log,from,"blocks[$source].attributes[$i]")
+        }
+    }
+}
+
+priv fn lint_attribute_value(value: str, label: str, at: LintAt, mut log: LintLog) {
+    let error = rule_text(value)
+    if !error.is_empty() { lint_error(mut log, at, "text", "$label: $error") }
+    if value.contains("%%") { lint_warn(mut log, at, "text", "$label: $RULE_PERCENT") }
+}
+
+priv fn lint_insert(n: std.json.DocNode, at: LintAt, parent: Option<u64>, named: bool, sound: bool, mut index: LintIndex, mut log: LintLog) {
+    if index.r12 { lint_error(mut log, at, "block", RULE_R12_BLOCKS); return }
+    let name = lint_str(n, "block")
+    let k = rule_name(name, mut log)
+    let placed = index.ids.get_cloned("block/${k.key}")
+    let xref = placed.is_none() && index.names.contains("xref/${k.key}")
+    if log.unchecked && !lint_file_string(n,"block") {
+        lint_error(mut log,at,"undefined-block","a block is named by a string")
+    } else if placed.is_none() && !xref {
+        let hint = if index.names.get_view("audit/block/${k.audit}") is .Some(first) { ". Name it as the drawing does, ${std.json.encode(first)}" } else { "" }
+        lint_error(mut log, at, "undefined-block", "Block ${std.json.encode(name)} is not defined. The leading CAD app's AUDIT reports an insert of a block the drawing does not have, and that app cannot save the drawing as DXF$hint")
+    }
+    if log.unchecked && n.get("attributes") is .Some(values) {
+        if !values.is_object() {
+            if xref { index.names.insert("placed/${k.key}", "") }
+            lint_error(mut log,at,"undefined-attribute","attributes must be an object of values by tag")
+            return
+        }
+    }
+    let again = lint_value_repeats(n, mut index)
+    if again > 0 && !lint_spend(mut index, again, at, mut log) { return }
+    if placed is .Some(id) {
+        let scale = lint_insert_scale(n)
+        let cost = lint_toll(index.tolls[id], n)
+        if cost > 0 || !index.tolls[id].notes.is_empty() { index.costly = true }
+        if parent is .Some(from) {
+            index.edges[from].push(id)
+            index.extent_cost[from] += cost
+        }
+        if at.field.is_empty() && id < index.boxes.len() {
+            lint_insert_bounds(n, id, mut index)
+        }
+        if sound && !index.tags[id].is_empty() {
+            let rotation = lint_written(lint_num(n,"rotation",0.0))
+            let at_point = lint_point(n,"at")
+            let base = index.bases[id]
+            let matrix = lint_attribute_matrix(at_point,scale,rotation,base)
+            let given = n.get("attributes").is_some()
+            // Which values the insert holds is only asked where another value costs something.
+            let held = if given && !index.tolls[id].texts.is_empty() { lint_keys(n) } else { std.BTreeSet.new() }
+            // Most of a block's attributes have one size, and most of its inserts one turn. Then
+            // only the place of each is new.
+            let last = index.turned
+            let turned = last.block == id && last.a == matrix.a && last.b == matrix.b && last.c == matrix.c && last.d == matrix.d
+            let sized = false
+            let clean = true
+            for i in 0..index.definitions[id].len() {
+                if !log.complete { return }
+                let lookup = if given { index.definitions[id][i].lookup } else { 0 }
+                let reads = index.definitions[id][i].reads
+                let cost = (if i >= WALK_FREE { 1 } else { 0 }) + lookup +
+                    (if reads > 0 && !held.contains(index.definitions[id][i].tag) { reads } else { 0 })
+                if cost > 0 && !lint_spend(mut index, cost, at, mut log) { clean = false; break }
+                sized = turned || (sized && lint_sized_alike(index.definitions[id][i - 1],index.definitions[id][i]))
+                if sized && lint_put(index.definitions[id][i],matrix) { continue }
+                let problem = lint_placed(index.definitions[id][i], matrix, mut log)
+                sized = log.complete && problem.is_empty()
+                clean = clean && sized
+                lint_error(mut log, at, "geometry", problem)
+            }
+            if clean { index.turned = LintTurn { block: id,a: matrix.a,b: matrix.b,c: matrix.c,d: matrix.d } }
+        }
+    } else if xref {
+        index.names.insert("placed/${k.key}", "")
+        if n.get("attributes") is .Some(v) {
+            if v.len() > 0 { lint_error(mut log, at, "undefined-attribute", RULE_XREF_ATTRIBUTES) }
+        }
+        return
+    }
+    if n.get("attributes") is .Some(values) {
+        for m in model_members(values) {
+            if !log.complete { return }
+            let shown = std.json.encode(m.key)
+            if placed is .Some(id) {
+                if !index.ids.contains("tag/$id/${m.key}") {
+                    lint_error(mut log, at, "undefined-attribute", "Block ${std.json.encode(index.blocks[id])} has no attribute with the tag $shown. An attribute's place, height and style come from its definition, so this value would not be written")
+                }
+            }
+            let cursor = m.cursor
+            if cursor.next(values) is .Some(f) {
+                let value = f.value.as_str() ?? ""
+                if placed is .Some(id) {
+                    if index.ids.get_cloned("para/$id/${m.key}") is .Some(shx) {
+                        if !f.value.is_str() {
+                            lint_error(mut log,at,"paragraph","attribute $shown: A paragraph's value must be a string")
+                        } else { lint_attribute_paragraph(value, "attribute $shown", shx == 1, at, mut log) }
+                        continue
+                    }
+                }
+                if !f.value.is_str() { lint_error(mut log,at,"text","attribute $shown: must be a string") }
+                else { lint_attribute_value(value, "attribute $shown", at, mut log) }
+            }
+        }
+    }
+    if !named { return }
+    let .Some(id) = placed else { return }
+    let .Some(owner) = at.id else { return }
+    if !index.tags[id].is_empty() { lint_claim_tags(owner, id, at, mut index, mut log) }
+}
+
+// Finish a depth-first walk using explicit frames, then visit the transpose
+// in reverse finish order. Only vertices in the same component can occur
+// on a path back to the root. Long acyclic chains stay linear.
+priv fn lint_components(index: LintIndex, mut order: Vec<u64>) -> Vec<u64> {
+    let count = index.blocks.len()
+    let seen: Vec<bool> = Vec.filled(count,false)
+    let reverse: Vec<Vec<u64>> = []
+    for _ in index.blocks { reverse.push([]) }
+    let stack: Vec<(u64,u64)> = []
+    for start in 0..count {
+        if seen[start] { continue }
+        seen[start] = true
+        stack.push((start,0))
+        loop {
+            let (v,next) = stack.pop() ?? break
+            if next == index.edges[v].len() { order.push(v); continue }
+            let child = index.edges[v][next]
+            reverse[child].push(v)
+            stack.push((v,next+1))
+            if !seen[child] { seen[child] = true; stack.push((child,0)) }
+        }
+    }
+    let groups: Vec<u64> = Vec.filled(count,count)
+    let pending: Vec<u64> = []
+    for i in 0..order.len() {
+        let start = order[order.len()-1-i]
+        if groups[start] != count { continue }
+        groups[start] = start
+        pending.push(start)
+        loop {
+            let v = pending.pop() ?? break
+            for parent in reverse[v] {
+                if groups[parent] != count { continue }
+                groups[parent] = start
+                pending.push(parent)
+            }
+        }
+    }
+    groups
+}
+
+// A breadth-first search gives the reference's shortest path, including
+// tie-breaking by insert order. Each block on the way costs its inserts of
+// blocks of the same cycle. Without room for that, a block names no path.
+// A generation number avoids clearing a block-sized array at every root.
+priv fn lint_cycles(mut index: LintIndex, groups: [u64], mut log: LintLog) {
+    let count = index.blocks.len()
+    let seen: Vec<u64> = Vec.filled(count, 0)
+    let parent: Vec<u64> = Vec.filled(count, 0)
+    let ahead: Vec<Vec<u64>> = []
+    for v in 0..count {
+        let list: Vec<u64> = []
+        for w in index.edges[v] { if groups[w] == groups[v] { list.push(w) } }
+        ahead.push(move list)
+    }
+    for root in 0..count {
+        if !log.complete { return }
+        if ahead[root].is_empty() { continue }
+        let name = index.blocks[root].clone()
+        let shown = std.json.encode(name)
+        let at = LintAt { field: "block", name: name.clone(), prefix: "the cycle of block $shown: " }
+        let message = "Block $shown holds an insert of itself"
+        let queue: Vec<u64> = [root]
+        let i: u64 = 0
+        while i < queue.len() {
+            let v = queue[i]
+            if !lint_spend(mut index, 1 + ahead[v].len(), at, mut log) { break }
+            let found = for w in ahead[v] {
+                if w == root { break true }
+                if seen[w] == root + 1 { continue }
+                seen[w] = root + 1
+                parent[w] = v
+                queue.push(w)
+            } else { false }
+            if found {
+                // The block is counted at both ends of its path.
+                let path: Vec<u64> = []
+                let length = 2 * lint_units16(name)
+                let x = v
+                while x != root { path.push(x); length += lint_units16(index.blocks[x]); x = parent[x] }
+                if !lint_spend(mut index, length / 32, at, mut log) { break }
+                for j in 0..path.len() {
+                    message.push(if j == 0 { ", through " } else { " and " })
+                    message.push(std.json.encode(index.blocks[path[path.len() - 1 - j]]))
+                }
+                break
+            }
+            i += 1
+        }
+        message.push(". The leading CAD app's AUDIT reports such blocks as self referencing")
+        lint_error(mut log, LintAt { field: "block", name }, "block-cycle", message)
+    }
+}
+
+priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    if root.get("blocks") is .Some(blocks) {
+        let it = blocks.elems()
+        let i: u64 = 0
+        while it.next(blocks) is .Some(b) {
+            if !log.complete { return }
+            if index.ids.get_cloned("source/$i") is .Some(id) {
+                let name = index.blocks[id].clone()
+                lint_attributes(b, name, i, mut index, mut log)
+                lint_entities(b, "block", name, .Some(id), mut index, mut log)
+                let bound: Option<LintFitBounds> = if index.stopped.is_empty() { lint_fit_bound(b, id, index, mut log) } else { .None }
+                index.fit_bounds.push(bound)
+                if index.has_leader_symbols {
+                    let radius = lint_leader_radius(b,id,index,mut log)
+                    index.leader_radii.push(radius)
+                }
+                index.boxes.push(index.bounds)
+                index.bounds = .None
+                index.uncertain = false
+            }
+            i += 1
+        }
+    }
+    let order: Vec<u64> = []
+    let groups = lint_components(index,mut order)
+    index.counts = lint_walk_counts(index,order,groups)
+    if !index.table_styles.is_empty() { lint_block_notes(root, mut index, mut log) }
+    if !log.unchecked || lint_input_list(root,"entities","format",mut log) {
+        lint_entities(root, "", "", .None, mut index, mut log)
+        // A sparse model still has positive length. As for a nonempty
+        // list of empty inserts, its viewports see the unit box.
+        if lint_has(log.irregular,"entities") && cad_count(root,"entities") == 0 {
+            index.bounds = .Some(LintBox { low:LintPoint { x:0.0, y:0.0 }, high:LintPoint { x:1.0, y:1.0 } })
+        }
+    }
+    if !log.complete { return }
+    if !log.unchecked || lint_input_list(root,"layouts","layout",mut log) {
+        if root.get("layouts") is .Some(list) { lint_layouts(root, list, mut index, mut log) }
+    }
+    lint_slot("layouts",cad_count(root,"layouts"),"layout",LintAt {},mut log)
+    lint_fitted(root, index.fittings, mut log) catch { DrawingError { .. } => { log.complete = false } }
+    if !log.complete { return }
+    lint_boxed(root, mut index, mut log)
+    if !log.complete || !index.stopped.is_empty() { return }
+    for name in index.xrefs {
+        let key = rule_name(name, mut log).key
+        if !index.names.contains("placed/$key") {
+            lint_warn(mut log, LintAt { field: "xref", name: name.clone(), prefix: "Xref ${std.json.encode(name)}: " }, "xref", RULE_XREF_UNPLACED)
+        }
+    }
+    lint_cycles(mut index, groups, mut log)
+}
+
+priv struct LintAttribute {
+    priv tag: str,
+    priv point: LintPoint,
+    priv wrap: Option<f64>,
+    priv height: f64,
+    // The width factor of its style, and its turn and its slant.
+    priv width: f64,
+    priv near: bool,
+    priv sin: f64,
+    priv cos: f64,
+    priv slant: f64,
+    // What looking its tag up costs, and what writing its value costs.
+    priv lookup: u64,
+    priv reads: u64,
+}
+
+/// What the boxes count for the attributes of an insert of a block, the first of them free.
+priv struct LintToll {
+    count: u64 = 0
+    past: u64 = 0
+    lookups: u64 = 0
+    // The tags of the definitions whose own value costs something to read again.
+    texts: Vec<(str, u64)> = []
+    // The definitions of paragraph text and of lines too long to be kept by their text.
+    notes: Vec<LintNote> = []
+    // Whether the value of one can be a long note.
+    long: bool = false
+}
+
+priv fn LintToll.add(mut t: LintToll, def: std.json.DocNode, tag: str, value: u64, style: str, mut index: LintIndex) {
+    if t.count >= WALK_FREE { t.past += 1 }
+    t.count += 1
+    t.lookups += lint_units16(tag)/256
+    if value >= 32 { t.texts.push((tag.clone(), std.num.min(value,256)/32)) }
+    let paragraph = lint_str(def,"kind") == "paragraph"
+    if !paragraph && value <= LINT_KEYED { return }
+    let long = value >= LINT_LONG - LINT_CODE
+    if long { t.long = true }
+    let text = if long { lint_str(def,"value") } else { "" }
+    let turn = lint_num(def,"rotation",0.0)
+    let radians = if turn.abs() <= 4e7 { lint_written(turn)*std.f64.PI/180.0 } else { 0.0 }
+    t.notes.push(LintNote { tag: tag.clone(), paragraph, note: if value >= LINT_LONG { lint_note(text,value,mut index) } else { LINT_SETTLED },
+        text: move text, length: value, height: lint_written(lint_num(def,"height",0.0)), wrap: lint_written(lint_num(def,"width",0.0)),
+        near: turn.abs() <= 4e7, sin: js_sin(radians), cos: js_cos(radians), style: lint_note_form(def,style,index) })
+}
+
+priv fn lint_toll(t: LintToll, insert: std.json.DocNode) -> u64 {
+    let given = insert.get("attributes").is_some()
+    let sum = t.past + (if given { t.lookups } else { 0 })
+    if t.texts.is_empty() { return sum }
+    let held = if given { lint_keys(insert) } else { std.BTreeSet.new() }
+    for text in t.texts { if !held.contains(text.0) { sum += text.1 } }
+    sum
+}
+
+/// The tags an insert gives a value.
+priv fn lint_keys(insert: std.json.DocNode) -> std.BTreeSet<str> {
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let .Some(values) = insert.get("attributes") else { return keys }
+    let it = values.fields()
+    while it.next(values) is .Some(f) { let _ = keys.insert(f.key_str()) }
+    keys
+}
+
+priv fn lint_insert_scale(n: std.json.DocNode) -> LintPoint {
+    if n.get("scale").is_some() { return lint_point(n, "scale") }
+    LintPoint { x: 1.0, y: 1.0 }
+}
+
+// Placement uses the written positions, not the input doubles. Reflect a
+// mirrored baseline before evaluating the text's slant and width factor.
+priv fn lint_attribute_matrix(at: LintPoint, scale: LintPoint, rotation: f64, base: LintPoint) -> CadMatrix {
+    let turn = rotation*std.f64.PI/180.0
+    let (sin,cos) = geometry_sin_cos(turn)
+    let a = lint_written(scale.x)*cos
+    let b = lint_written(scale.x)*sin
+    let c = -lint_written(scale.y)*sin
+    let d = lint_written(scale.y)*cos
+    let x = lint_written(at.x)-a*lint_written(base.x)-c*lint_written(base.y)
+    let y = lint_written(at.y)-b*lint_written(base.x)-d*lint_written(base.y)
+    if a*d-b*c < 0.0 { return CadMatrix { a: -a,b,c: -c,d,x: -x,y } }
+    CadMatrix { a,b,c,d,x,y }
+}
+
+/// The block and the matrix, less its place, of the last insert whose attributes all fit.
+@derive(Copy)
+priv struct LintTurn {
+    priv block: u64 = 0xffffffffffffffff
+    priv a: f64 = 0.0
+    priv b: f64 = 0.0
+    priv c: f64 = 0.0
+    priv d: f64 = 0.0
+}
+
+/// Whether two attributes come out the same size and slant from any insert.
+priv fn lint_sized_alike(a: LintAttribute, b: LintAttribute) -> bool {
+    a.near == b.near && a.sin == b.sin && a.cos == b.cos && a.slant == b.slant && a.width == b.width &&
+        a.height == b.height && a.wrap == b.wrap
+}
+
+/// Whether an insert puts an attribute at a point a DXF can hold.
+priv fn lint_put(def: LintAttribute, m: CadMatrix) -> bool {
+    let x = m.a*def.point.x+m.c*def.point.y+m.x
+    let y = m.b*def.point.x+m.d*def.point.y+m.y
+    x.abs() < 1e100 && y.abs() < 1e100
+}
+
+priv fn lint_scaled(def: LintAttribute) -> str { "its scale makes the attribute ${std.json.encode(def.tag)}" }
+
+priv fn lint_placed(def: LintAttribute, m: CadMatrix, mut log: LintLog) -> str {
+    let x = m.a*def.point.x+m.c*def.point.y+m.x
+    let y = m.b*def.point.x+m.d*def.point.y+m.y
+    if !x.is_finite() || !y.is_finite() { return "it puts the attribute ${std.json.encode(def.tag)} at no point" }
+    if x.abs() >= 1e100 || y.abs() >= 1e100 {
+        return "it puts the attribute ${std.json.encode(def.tag)} at ${model_number(x)}, ${model_number(y)}. $RULE_LARGE"
+    }
+    if !def.near { log.complete = false; return "" }
+    let sin = def.sin
+    let cos = def.cos
+    let slant = def.slant
+    let along = LintPoint { x: m.a*cos+m.c*sin, y: m.b*cos+m.d*sin }
+    let up_x = m.a*(slant*cos-sin)+m.c*(slant*sin+cos)
+    let up_y = m.b*(slant*cos-sin)+m.d*(slant*sin+cos)
+    let length = lint_hypot(along)
+    let rise = (along.x*up_y-along.y*up_x)/length
+    let run = (along.x*up_x+along.y*up_y)/length
+    let angle = lint_written(js_atan2(run,rise)*180.0/std.f64.PI)
+    let width = lint_written(def.width*length/rise)
+    let h = def.height*rise
+    if !h.is_finite() || !width.is_finite() || !angle.is_finite() { return "${lint_scaled(def)} a text of no size" }
+    let height = lint_size(h)
+    if !height.is_empty() { return "${lint_scaled(def)} ${model_number(h)} high. $height" }
+    if def.wrap is .Some(w) {
+        let placed = w*rise
+        let issue = lint_size(placed)
+        if !issue.is_empty() { return "${lint_scaled(def)} wrap at a width of ${model_number(placed)}. $issue" }
+    }
+    if angle.abs() > 85.0 { return "${lint_scaled(def)} slant by ${model_number(angle)} degrees. $RULE_OBLIQUE. Scale the insert more evenly" }
+    if width < 0.01 || width > 100.0 {
+        return "${lint_scaled(def)} ${model_number(width)} times as wide as its font draws it. $RULE_FACTOR, and an attribute with one of 750000. Scale the insert more evenly"
+    }
+    ""
+}
+
+priv fn lint_insert_bounds(n: std.json.DocNode, id: u64, mut index: LintIndex) {
+    let .Some(b) = index.boxes[id] else { return }
+    let base = index.bases[id]
+    let scale = lint_insert_scale(n)
+    let point = lint_point(n, "at")
+    let rotation = lint_num(n, "rotation", 0.0)
+    if rotation.abs() > 1e6 { index.uncertain = true; return }
+    let radians = rotation * std.f64.PI / 180.0
+    let sin = js_sin(radians)
+    let cos = js_cos(radians)
+    let a = scale.x * cos
+    let c = -scale.y * sin
+    let d = scale.x * sin
+    let e = scale.y * cos
+    let x0 = point.x - a * base.x - c * base.y
+    let y0 = point.y - d * base.x - e * base.y
+    for x in [b.low.x, b.high.x] {
+        for y in [b.low.y, b.high.y] {
+            let p = LintPoint { x: a*x + c*y + x0, y: d*x + e*y + y0 }
+            if p.x.is_finite() && p.y.is_finite() { lint_extent(mut index, p) }
+        }
+    }
+}

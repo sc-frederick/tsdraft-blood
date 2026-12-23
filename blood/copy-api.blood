@@ -1,0 +1,91 @@
+namespace tsdraft
+
+priv fn cp_context(kind:str) -> bool {
+    if !kind.starts_with("ACDB_") || !kind.ends_with("OBJECTCONTEXTDATA_CLASS") { return false }
+    for i in 5..kind.len() {
+        let c = kind.byte(i)
+        if !(std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || c == '_') { return false }
+    }
+    true
+}
+
+priv fn cp_key(statement:str,h:str,owner:str) -> str {
+    if owner.is_empty() { "$statement:${dx_key(h)}" } else { "$statement:${dx_key(owner)}:${dx_key(h)}" }
+}
+
+priv fn cp_public_key(n:std.json.DocNode) -> str fails { DrawingError } {
+    let x = xf_value(n,"statement")?
+    let prefix = if x == 0.0 { "0" } else { model_number(x) }
+    let h = cad_str(n,"handle")
+    if n.get("of").is_some() && cad_str(n,"of").is_empty() { return "$prefix::${dx_key(h)}" }
+    cp_key(prefix,h,cad_str(n,"of"))
+}
+
+priv fn cp_seed(n:std.json.DocNode) -> str {
+    let seed = rw_dxf_hex(cad_str(n,"seed")) ?? 0
+    if seed == 0 { return "null" }
+    let records = cad_field(n,"records")
+    let it = records.elems()
+    while it.next(records) is .Some(h) {
+        if (rw_dxf_hex(h.as_str() ?? "") ?? 0) >= seed { return "null" }
+    }
+    std.json.encode(cad_hex(seed))
+}
+
+// A copy's caller may supply a bigint wider than a file's 64-bit handle.
+// Count in hex, including carries past the last F of a file seed.
+priv fn cp_increment(n:str) -> str fails { DrawingError } {
+    let negative = n.starts_with("-")
+    let first = if negative { 1u64 } else { 0u64 }
+    if n.len() <= first || n.len() > 4096 { fail drawing_error("Invalid copy seed") }
+    let end = n.len()
+    while end > first {
+        end -= 1
+        let d = std.enc.hex_nibble(n.byte(end)) ?? fail drawing_error("Invalid copy seed")
+        if (!negative && d == 15) || (negative && d == 0) { continue }
+        let next = if negative { d-1 } else { d+1 }
+        let result = n[0..end].clone()
+        if !negative || next != 0 || end > first { result.push(cad_hex(next.to_u64())) }
+        for i in end+1..n.len() { result.push(if negative { "F" } else { "0" }) }
+        if result == "-" { return "0" }
+        return result
+    }
+    let result = "1"
+    for _ in 0..n.len() { result.push("0") }
+    result
+}
+
+priv fn cp_run(op:u8,doc:std.json.Doc) -> str fails { DrawingError } {
+    let n = doc.root()
+    if op == 1 || op == 9 {
+        if !n.is_array() { fail drawing_error("Expected a copy list") }
+    } else if op == 3 {
+        if n.as_str().is_none() { fail drawing_error("Expected a context name") }
+    } else if op != 8 && !n.is_object() { fail drawing_error("Expected copy data") }
+    match op {
+        1 => {
+            let it = n.elems()
+            while it.next(n) is .Some(k) { if (k.as_str() ?? "") == "copy" { return "true" } }
+            "false"
+        },
+        2 => std.json.encode(cp_public_key(n)?),
+        3 => if cp_context(n.as_str() ?? "") { "true" } else { "false" },
+        4 => cp_plan(n)?,
+        5 => cp_seed(n),
+        6 => cp_place(n)?,
+        7 => cp_rectangle(n)?,
+        8 => if check_edit(doc).is_empty() { "true" } else { "false" },
+        9 => cp_groups(n)?,
+        _ => fail drawing_error("Unknown copy operation")
+    }
+}
+
+@export("tsdraft_copy")
+pub fn copy_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len < 2 || input.len > 33554433 || out.len < 4 { return 0 }
+    let raw = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+    let doc = std.json.Doc.parse_with(raw,std.json.ParseOptions { surrogates:.Reject }) ?? return 0
+    let value = cp_run(input[0],doc) ?? return 0
+    if value.len() > 67108850 { return 0 }
+    export_bytes("{\"value\":$value}",mut out)
+}

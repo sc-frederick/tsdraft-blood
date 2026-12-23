@@ -1,0 +1,76 @@
+// An edit module already supplied its source, plan and import versions.
+// Reuse that exact plan for the checked copy. Never run the module twice.
+namespace tsdraft
+
+priv struct RenderCopy {
+    path: str
+    source: str
+    input: std.bytes.Bytes
+    id: std.sys.FileId
+}
+
+priv fn render_checked_copy(start: u64, path: str, req: RenderRequest, report: RenderDiagnostics, mut files: RenderQueue) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    if files.memory { fail drawing_error("A live preview cannot write files") }
+    if report.errors>0 || report.capped || report.recovered {
+        fail drawing_error("The build reported errors, so the edited copy is not written, and a file at the path is left as it was")
+    }
+    let dwg = !req.dwg.is_empty()
+    let source = files.defaults.source.clone()
+    if source.ascii_lower_str().ends_with(".dwg")!=dwg {
+        let ext = if dwg { "DXF" } else { "DWG" }
+        fail drawing_error("The edit's source, $source, is a $ext. An edited copy keeps the source format")
+    }
+    let arg = if dwg { req.dwg.clone() } else { req.dxf.clone() }
+    let cwd = std.sys.Fs.resolve(".")?
+    let copy = write_paths(source,path,std.path.join(cwd,arg))?
+    let folder = std.path.parent(path) ?? fail drawing_error("Missing edit directory")
+    let infer = req.project.is_empty()
+    let scope = if infer { folder.clone() } else { shows_path(cwd,req.project) }
+    let limit = if req.timeout_ms > 0.0 { req.timeout_ms.to_u64() } else { 120000u64 }
+    let options = JobRequest { started:start,timeout:limit,reader:req.reader.clone(),infer,root:scope.clone(),project:scope,
+        fonts:folder,out:std.path.parent(copy) ?? fail drawing_error("Missing copy directory") }
+    let id = write_identity(source)?
+    let job = JobBundle { watched:std.mem.replace(mut files.sources,DevFiles {}) }
+    let input = job_prepare(options,path,source.clone(),files.defaults.edit,"",mut job)?
+    write_infer(mut options,mut job)?
+    let watched = std.mem.replace(mut job.watched,DevFiles {})
+    let fonts = if job.repaths { CliProjectFonts {} } else { job_fonts(options,job)? }
+    dev_files_include(mut watched,std.mem.replace(mut fonts.sources,DevFiles {}))?
+    let renderer = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the installed renderer")
+    let out = JobOutput { folder:renderer,fonts,remaining:job.output_left }
+    let _ = job_prove(options,mut job,mut out,mut watched)?
+    let _ = job_timeout(options)?
+    // A missing reference may be the proposed copy. Making it appear at
+    // that path would change the very project whose sheets just passed.
+    if watched.mixed { fail drawing_error("Edit inputs changed during the build") }
+    let key = copy.ascii_lower_str()
+    for item in watched.entries {
+        if item.path.ascii_lower_str()==key { fail drawing_error("Output conflicts with an input file: $copy") }
+        if dev_version(item.path)!=item.version { fail drawing_error("Source changed while writing: ${item.path}") }
+    }
+    let checked = job.copies.pop() ?? fail drawing_error("Missing checked copy")
+    let absolute = render_queue_add(mut files,copy,move checked.data)?
+    files.sources = move watched
+    files.copy = .Some(RenderCopy { path:absolute.clone(),source,input,id })
+    move absolute
+}
+
+// A copy refusal leaves the preview intact. Later publication also checks
+// the source and all dependencies, after the render's own outputs succeed.
+priv fn render_copy(start: u64, path: str, req: RenderRequest, report: RenderDiagnostics, mut files: RenderQueue, mut outputs: DxJson) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let key = if req.dwg.is_empty() { "dxf" } else { "dwg" }
+    let why = try {
+        let copy = render_checked_copy(start,path,req,report,mut files)?
+        outputs.text(key,copy)
+        outputs.put("${key}Error","null")
+        return true
+    } catch {
+        DrawingError { message } => message
+        std.sys.IoError { path,kind } => "Could not write the edited copy: $path: ${kind.message()}"
+    }
+    outputs.put(key,"null")
+    outputs.text("${key}Error",why)
+    false
+}

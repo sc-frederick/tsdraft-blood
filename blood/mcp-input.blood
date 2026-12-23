@@ -1,0 +1,128 @@
+// Translate the MCP tools' argument objects to the host's typed jobs. This
+// validation is shared with render() inside an execute program.
+namespace tsdraft
+
+priv fn mcp_whole(n: std.json.DocNode, key: str, fallback: f64, low: f64, high: f64,
+    null_default: bool, message: str) -> f64 fails { DrawingError } {
+    let v = n.get(key) ?? return fallback
+    if null_default && v.is_null() { return fallback }
+    let x = v.as_f64() ?? fail drawing_error(message)
+    if !x.is_finite() || x < low || (high > 0.0 && x > high) || x.trunc() != x { fail drawing_error(message) }
+    x
+}
+
+priv fn mcp_switch(n: std.json.DocNode, key: str) -> bool fails { DrawingError } {
+    let v = n.get(key) ?? return false
+    if v.is_null() { return false }
+    v.as_bool() ?? fail drawing_error("$key is true or false.")
+}
+
+priv fn mcp_option(n: std.json.DocNode, key: str, message: str, mut result: DxJson) fails { DrawingError } {
+    if n.get(key) is .Some(value) {
+        let s = value.as_str() ?? fail drawing_error(message)
+        if key == "dxf" && s.is_empty() { fail drawing_error(message) }
+        result.text(key, s)
+    }
+}
+
+priv fn mcp_view(view: std.json.DocNode) -> bool {
+    if !view.is_array() || view.len() != 4 { return false }
+    let values: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let v = view.at(i) ?? return false
+        let x = v.as_f64() ?? return false
+        if !x.is_finite() { return false }
+        values[i] = x
+    }
+    values[2] > values[0] && values[3] > values[1]
+}
+
+priv fn mcp_render_input(n: std.json.DocNode) -> str fails { DrawingError } {
+    let width = mcp_whole(n, "width", 1600.0, 1.0, 0.0, true, "width must be a positive whole number.")?
+    let timeout = mcp_whole(n, "timeout", 10000.0, 1.0, 0.0, true, "timeout must be a positive whole number.")?
+    if timeout > 600000.0 { fail drawing_error("timeout is at most 600000 ms.") }
+    let result = DxJson {}
+    if n.get("pngs") is .Some(_) {
+        let count = mcp_whole(n, "pngs", 0.0, 0.0, 0.0, false, "pngs must be a whole number of 0 or more.")?
+        result.num("pngs", count)
+    }
+    let draw = mcp_switch(n, "drawNoPlot")?
+    let pdf = mcp_switch(n, "pdf")?
+    result.flag("drawNoPlot", draw)
+    result.flag("pdf", pdf)
+    result.flag("drawingJson", mcp_switch(n, "drawingJson")?)
+    mcp_option(n, "dxf", "dxf is the path to write the DXF to.", mut result)?
+    result.flag("check", mcp_switch(n, "check")?)
+    mcp_option(n, "layout", "layout is a layout's name.", mut result)?
+    mcp_option(n, "reader", "reader is a package's name or a folder.", mut result)?
+    result.num("width", width)
+    result.num("timeout", timeout)
+    if n.get("view") is .Some(view) {
+        if !mcp_view(view) {
+            fail drawing_error("view is [x0, y0, x1, y1]: the lower-left and the upper-right corner of a rectangle.")
+        }
+        if pdf { fail drawing_error("pdf plots whole sheets, and view draws one rectangle.") }
+        result.put("view", standard_raw(view))
+    } else if n.get("layout") is .Some(_) { fail drawing_error("layout goes with view.") }
+    if pdf && draw {
+        fail drawing_error("pdf plots the sheets as they plot, and drawNoPlot draws layers a plot leaves out.")
+    }
+    result.json()
+}
+
+// A valid job names exactly one host operation. The host never treats a
+// user-supplied method or path as a dispatch key.
+priv fn mcp_job(name: str, n: std.json.DocNode, native: bool, check: bool, program: bool = false) -> str fails { DrawingError } {
+    if native && name!="feedback" {
+        let iter = n.fields()
+        let selector = false
+        while iter.next(n) is .Some(member) {
+            let key = member.key_str()
+            // Carry the literal selector to the native dispatcher. Only
+            // it has the operator's registration, separate from host JSON.
+            if key=="reader" && (name=="render" || name=="shows") {
+                if selector { fail drawing_error("Specify reader only once") }
+                selector = true
+                continue
+            }
+            if name=="execute" && (key=="code" || key=="timeout") { continue }
+            if name=="render" && program && key=="pngs" { continue }
+            if name == "render" && check && key == "check" { continue }
+            if name == "render" && lint_has(["file","input","width","timeout","view","layout","pdf","drawingJson","drawNoPlot",
+                "xrefs","assets","changes","edit","dxf","dwg","compress","images"],key) { continue }
+            if name == "shows" && lint_has(["file","sheet","layout","near","within","xrefs"],key) { continue }
+            fail drawing_error("Unsupported $name option: $key")
+        }
+    }
+    let tool = DxJson {}
+    tool.text("name", name)
+    if name == "render" {
+        let file = cad_str(n, "file")
+        if file.is_empty() { fail drawing_error("Give file: the path of a drawing file.") }
+        tool.text("file", file)
+        tool.put("input", mcp_render_input(n)?)
+        let images = mcp_whole(n, "images", 2.0, 0.0, 8.0, true, "images must be a whole number from 0 to 8.")?
+        tool.num("images", images)
+        if native {
+            if n.get("input") is .Some(kind) { tool.text("kind",kind.as_str() ?? fail drawing_error("input must be a string.")) }
+            for key in ["edit","xrefs","assets","dwg"] {
+                if key == "xrefs" && n.get(key) is .Some(refs) && refs.is_object() {
+                    tool.put(key,standard_raw(refs))
+                } else { mcp_option(n,key,"$key must be a string.",mut tool)? }
+            }
+            for key in ["changes","compress"] { tool.flag(key,mcp_switch(n,key)?) }
+        }
+    } else if name == "shows" && native {
+        tool.put("request",standard_raw(n))
+    } else if name == "execute" {
+        let code = cad_str(n, "code")
+        if !def_nonblank(code) { fail drawing_error("Give code: the body of an async function.") }
+        let timeout = mcp_whole(n, "timeout", 120000.0, 1.0, 600000.0, true,
+            "timeout is a whole number of milliseconds, at most 600000.")?
+        tool.text("code", code)
+        tool.num("timeout", timeout)
+    } else if name == "feedback" {
+        tool.put("args", standard_raw(n))
+    } else { fail drawing_error("Unknown tool.") }
+    tool.json()
+}

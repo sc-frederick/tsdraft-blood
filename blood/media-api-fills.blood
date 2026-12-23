@@ -1,0 +1,153 @@
+namespace tsdraft
+
+priv fn media_mask(n: std.json.DocNode,dimension: bool) -> str fails { DrawingError } {
+    if dimension && n.get("textMask").is_none() { return "null" }
+    let m = if dimension { cad_field(n,"textMask") } else { n }
+    if !m.is_object() && !(m.as_bool() ?? false) { return "null" }
+    let color = cad_num(m,"color")
+    let index = lint_int(color,1.0,256.0)
+    if dimension && m.is_object() && !index { return "null" }
+    let field = if index { "\"color\":${color.to_u64()}," } else { "" }
+    let size = if dimension { 1.25 } else { dwg_round(cad_num(m,"offsetFactor",1.5)) }
+    "{$field\"offsetFactor\":${media_value(size)?}}"
+}
+
+priv fn media_bulged(n: std.json.DocNode) -> str fails { DrawingError } {
+    if n.is_null() { fail drawing_error("Expected a loop") }
+    let .Some(list) = n.get("bulges") else { return "false" }
+    if list.is_array() {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            if dwg_round(v.as_f64() ?? 0.0) != 0.0 { return "true" }
+        }
+    }
+    "false"
+}
+
+priv fn media_rgb(c: [f64;3]) -> str fails { DrawingError } {
+    "[${media_value(c[0])?},${media_value(c[1])?},${media_value(c[2])?}]"
+}
+
+priv fn media_gradient(n: std.json.DocNode,picture: bool) -> str fails { DrawingError } {
+    if picture && !n.is_object() { fail drawing_error("Expected a hatch") }
+    if picture && n.get("gradient").is_none() { return "null" }
+    let g = if picture { cad_field(n,"gradient") } else { n }
+    let name = cad_str(g,"name")
+    if !g.is_object() || !lint_has(RULE_GRADIENTS,name) { return "null" }
+    let single = g.get("colors").is_none()
+    let tint = 1.0
+    if single {
+        if !lint_gradient_rgb(cad_field(g,"color")) { return "null" }
+        let t = cad_num(g,"tint",-1.0)
+        if t < 0.0 || t > 1.0 { return "null" }
+        tint = cad_round(t)
+    } else {
+        let pair = cad_field(g,"colors")
+        if !pair.is_array() || pair.len() != 2 || !lint_gradient_rgb(pair.at(0) ?? g) ||
+            !lint_gradient_rgb(pair.at(1) ?? g) { return "null" }
+    }
+    let degrees = cad_num(g,"angle")
+    if degrees.abs() > 10000000.0 { fail drawing_error("Unsupported gradient angle") }
+    let angle = scene_fifteen(cad_round(degrees)*std.f64.PI/180.0)
+    if !picture {
+        let a = media_rgb(scene_shade_color(g,false))?
+        let b = media_rgb(scene_shade_color(g,true))?
+        let centered = cad_bool(g,"centered",true)
+        return "{\"name\":${std.json.encode(name)},\"angle\":${media_value(angle)?},\"centered\":$centered,\"single\":$single,\"tint\":${media_value(tint)?},\"colors\":[$a,$b]}"
+    }
+    let quarter = std.f64.PI/2.0
+    let reduced = angle-quarter*(angle/quarter+0.5).floor()
+    let shade = SceneShade { angle,reduced,dir:cad_vector(reduced) }
+    let loops = cad_field(n,"loops")
+    if !loops.is_array() { return "null" }
+    let it = loops.elems()
+    while it.next(loops) is .Some(ring) {
+        let points = cad_field(ring,"points")
+        if !ring.is_object() || !points.is_array() || points.len() == 0 { continue }
+        let bends = cad_field(ring,"bulges")
+        let has_arcs = bends.is_array() && bends.len() == points.len()
+        let vertices = points.elems()
+        let values = bends.elems()
+        let first = cad_rounded(media_point(vertices.next(points) ?? ring)?)
+        let a = first
+        for i in 0..points.len() {
+            let b = if i+1 == points.len() { first } else { cad_rounded(media_point(vertices.next(points) ?? ring)?) }
+            let bulge = if has_arcs { cad_round(media_number(values.next(bends) ?? ring)?) } else { 0.0 }
+            scene_shade_point(mut shade,a)
+            if scene_bulge(a,b,bulge) is .Some(arc) { scene_shade_arc(mut shade,arc) }
+            a = b
+        }
+    }
+    let .Some(plan) = scene_gradient_plan(g,shade)? else { return "null" }
+    let f = plan.frame
+    let frame: Vec<str> = []
+    for v in [f.a,f.b,f.c,f.d,f.x,f.y] { frame.push(media_value(v)?) }
+    let stops: Vec<str> = []
+    for i in 0..=plan.count {
+        let (offset,rgb) = scene_gradient_stop(plan,i)
+        stops.push("{\"offset\":${media_value(offset)?},\"color\":[${rgb>>16},${(rgb>>8)&255},${rgb&255}]}")
+    }
+    let kind = if plan.radial { "radial" } else { "linear" }
+    "{\"kind\":\"$kind\",\"frame\":${rp_array(frame)},\"stops\":${rp_array(stops)}}"
+}
+
+// Keep names in insertion order. The adapter retains references to the
+// first original object for each key, even if a name later changes.
+priv fn media_patterns(names: std.json.DocNode) -> str fails { DrawingError } {
+    if !names.is_array() { fail drawing_error("Expected pattern names") }
+    let keys: Vec<str> = []
+    let it = names.elems()
+    while it.next(names) is .Some(item) {
+        keys.push(std.json.encode(author_key(media_string(item)?)))
+    }
+    rp_array(keys)
+}
+
+priv fn media_line(line: std.json.DocNode,user: bool,origin: GeoPoint,scale: f64,angle: f64) -> str fails { DrawingError } {
+    let base = origin
+    let turn = angle
+    let offset = GeoPoint { x: 0.0,y:1.0 }
+    let dashes: Vec<str> = []
+    if !user {
+        let p = cad_rotate(media_point(cad_field(line,"base"))?,scale,angle)
+        base = GeoPoint { x:origin.x+p.x,y:origin.y+p.y }
+        turn += media_number(cad_field(line,"angle"))?
+        offset = media_point(cad_field(line,"offset"))?
+        if line.get("dashes") is .Some(items) {
+            if !items.is_array() { fail drawing_error("Invalid pattern dashes") }
+            let it = items.elems()
+            while it.next(items) is .Some(d) { dashes.push(media_value(media_number(d)?*scale)?) }
+        }
+    }
+    if turn.abs() > 10000000.0 { fail drawing_error("Pattern angle too large") }
+    let delta = cad_rotate(offset,scale,turn)
+    "{\"angle\":${media_value(turn)?},\"base\":${media_pair(base)?},\"offset\":${media_pair(delta)?},\"dashes\":${rp_array(dashes)}}"
+}
+
+priv fn media_hatch(n: std.json.DocNode) -> str fails { DrawingError } {
+    let choice = cad_field(n,"pattern")
+    if !choice.is_object() { return "null" }
+    let origin = GeoPoint { x:0.0,y:0.0 }
+    if choice.get("origin") is .Some(p) { origin = cad_rounded(media_point(p)?) }
+    let angle = dwg_round(cad_num(choice,"angle"))
+    if angle.abs() > 10000000.0 { fail drawing_error("Pattern angle too large") }
+    let user = cad_field(choice,"spacing").is_number()
+    let scale = dwg_round(if user { cad_num(choice,"spacing") } else { cad_num(choice,"scale",1.0) })
+    if scale <= 0.0 { return "null" }
+    let crossed = user && cad_bool(choice,"crossed")
+    let lines: Vec<str> = []
+    let name = "_U"
+    let kind: u8 = if user { 0 } else { 2 }
+    if user {
+        lines.push(media_line(choice,true,origin,scale,angle)?)
+        if crossed { lines.push(media_line(choice,true,origin,scale,angle+90.0)?) }
+    } else {
+        let .Some(pattern) = n.get("definition") else { return "null" }
+        name = media_string(cad_field(pattern,"name"))?
+        let list = cad_field(pattern,"lines")
+        if !list.is_array() || list.len() > 100000 { fail drawing_error("Invalid pattern lines") }
+        let it = list.elems()
+        while it.next(list) is .Some(line) { lines.push(media_line(line,false,origin,scale,angle)?) }
+    }
+    "{\"name\":${std.json.encode(name)},\"type\":$kind,\"angle\":${media_value(angle)?},\"scale\":${media_value(scale)?},\"crossed\":$crossed,\"lines\":${rp_array(lines)}}"
+}

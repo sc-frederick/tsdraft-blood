@@ -1,0 +1,77 @@
+// The scale each block in a table's cells is drawn at, where the bounds of lint-grid.blood leave
+// open whether a file would hold it as 0. The table is laid out as the DXF writer lays it out.
+namespace tsdraft
+
+// A table to lay out once every block is measured, and where in the report its message belongs.
+priv struct LintFitting {
+    at: LintAt
+    sheet: u64
+    place: u64
+}
+
+priv fn lint_symbol_scale(g: CadGridShape, c: CadCell) -> f64 {
+    if c.scale != 0.0 { return c.scale }
+    let x = c.ink.high.x - c.ink.low.x
+    let y = c.ink.high.y - c.ink.low.y
+    if x <= 0.0 && y <= 0.0 { return 1.0 }
+    let height = 0.0
+    for r in c.row..c.row + c.rows { height += g.rows[r] }
+    let left = g.left[c.col]
+    let top = g.top[c.row]
+    let across = if x > 0.0 { (left + c.width - left - 2.0*g.hm)/x } else { std.f64.INFINITY }
+    let down = if y > 0.0 { (top - (top - height) - 2.0*g.vm)/y } else { std.f64.INFINITY }
+    std.f64.min(across, down)
+}
+
+priv fn lint_symbol_name(e: std.json.DocNode, c: CadCell) -> str {
+    let head: u64 = 0
+    if e.get("title").is_some() {
+        if c.row == 0 { return cad_str(cad_field(e, "title"), "block") }
+        head += 1
+    }
+    let row = cad_field(e, "header")
+    if e.get("header").is_none() || c.row != head {
+        if e.get("header").is_some() { head += 1 }
+        row = cad_field(e, "rows").at(c.row - head) ?? row
+    }
+    cad_str(row.at(c.col) ?? row, "block")
+}
+
+/// What is wrong with the first block of a table that has no scale a file can hold.
+priv fn lint_symbol_problem(e: std.json.DocNode, g: CadGridShape) -> str fails { DrawingError } {
+    for c in g.cells {
+        if c.block.is_none() { continue }
+        let scale = lint_symbol_scale(g, c)
+        if !scale.is_finite() { fail drawing_error("Cannot scale the block of a table cell") }
+        let problem = if lint_written(scale) == 0.0 { RULE_SCALE_ZERO } else if scale.abs() >= 1e100 { RULE_LARGE } else { "" }
+        if problem.is_empty() { continue }
+        return "The block ${std.json.encode(lint_symbol_name(e, c))} in row ${c.row}, column ${c.col} of its grid is drawn at a scale of ${model_number(scale)}. $problem"
+    }
+    ""
+}
+
+/// Lays out the tables that were left open, the last first, so each message goes to its place.
+priv fn lint_fitted(root: std.json.DocNode, fittings: [LintFitting], mut log: LintLog) fails { DrawingError } {
+    if fittings.is_empty() || !log.complete { return }
+    let w = scene_scratch()
+    let p = cad_plan(root, mut w)?
+    let blocks = lint_cad_spaces(root, mut w, mut p)?
+    let symbols: std.BTreeMap<u64, GeoBox> = std.BTreeMap.new()
+    let budget = walk_limit(root)
+    let styles = cad_field(root, "tableStyles")
+    for i in 0..fittings.len() {
+        let f = fittings[fittings.len() - 1 - i].clone()
+        let space = if f.sheet == 0 { root } else { cad_field(root, "layouts").at(f.sheet - 1) ?? root }
+        let e = cad_field(space, "entities").at(f.at.entity ?? 0) ?? fail drawing_error("Missing table")
+        let cursor = p.table_styles.get_cloned(author_key(cad_str(e, "style"))) ?? fail drawing_error("Unknown table style")
+        let style = cursor.next(styles) ?? root
+        let g = cad_grid_shape(e, style, p, "", "", blocks, mut symbols, mut budget)?
+        let problem = lint_symbol_problem(e, g)?
+        if problem.is_empty() { continue }
+        // Reported as any other, then moved to where the table was checked.
+        lint_error(mut log, f.at, "table", problem)
+        if !log.complete { return }
+        let found = log.diagnostics.pop() ?? return
+        try { log.diagnostics.insert(f.place, move found)? } catch { std.NotFound { .. } => { log.complete = false; return } }
+    }
+}

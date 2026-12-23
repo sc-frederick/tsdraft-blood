@@ -1,0 +1,241 @@
+// The page compressor against compress_map, which weighs every length of every match. Only the
+// bytes can tell whether a search that skips some still finds the reference's parse.
+namespace tsdraft
+
+priv fn page_noise(mut seed: u64) -> u64 {
+    seed = (seed * 1664525 + 1013904223) & 0xffffffff
+    seed >> 8
+}
+
+/// A page of a few letters that copies earlier bytes, from near and far, for runs of many lengths.
+priv fn page_copies(size: u64, letters: u64, reach: u64, longest: u64, mut seed: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(size)
+    while data.len() < size {
+        if data.len() < 8 || page_noise(mut seed) % 4 == 0 {
+            for _ in 0..page_noise(mut seed) % 9 { data.push((page_noise(mut seed) % letters).to_u8()) }
+            continue
+        }
+        let back = 1 + page_noise(mut seed) % std.num.min(reach, data.len())
+        for _ in 0..page_noise(mut seed) % longest { data.push(data[data.len() - back]) }
+    }
+    data.truncate(size)
+    data
+}
+
+/// Records that differ in a few bytes, as a drawing's objects do.
+priv fn page_records(size: u64, length: u64, mut seed: u64) -> Vec<u8> {
+    let record: Vec<u8> = []
+    for _ in 0..length { record.push(if page_noise(mut seed) % 3 == 0 { 0 } else { (page_noise(mut seed) & 255).to_u8() }) }
+    let data: Vec<u8> = Vec.with_capacity(size + length)
+    let i: u64 = 0
+    while data.len() < size {
+        record[2] = (i & 255).to_u8()
+        record[3] = (i >> 8).to_u8()
+        if i % 5 == 0 { record[page_noise(mut seed) % length] = (page_noise(mut seed) & 255).to_u8() }
+        for b in record { data.push(b) }
+        i += 1
+    }
+    data.truncate(size)
+    data
+}
+
+priv fn page_agrees(mut room: PageRoom, data: [u8], mut a: [u8], mut b: [u8]) -> bool {
+    let n = compress_map(data, mut a)
+    n > 0 && n == page_stream(mut room, data, mut b).to_u64() && std.bytes.eq(a[0..n], b[0..n])
+}
+
+test "a page's pruned search keeps the parse of the whole one" {
+    let a: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    let b: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    // One room for every page, as a file has.
+    let room = page_room(PAGE_SIZE)
+    let seed: u64 = 23
+    for letters in [1u64, 2, 3, 7, 40, 256] {
+        for reach in [3u64, 90, 1100, 20000] {
+            for longest in [6u64, 40, 170] {
+                let size = 4 + page_noise(mut seed) % 2600
+                assert page_agrees(mut room, page_copies(size, letters, reach, longest, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+            }
+        }
+    }
+    for length in [9u64, 31, 74, 140, 700] {
+        assert page_agrees(mut room, page_records(6000, length, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // Far matches take a whole page.
+    assert page_agrees(mut room, page_copies(PAGE_SIZE, 200, 29000, 60, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+    assert page_agrees(mut room, page_records(PAGE_SIZE, 74, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+}
+
+priv fn page_fresh(mut data: Vec<u8>, n: u64, mut seed: u64) {
+    for _ in 0..n { data.push((page_noise(mut seed) & 255).to_u8()) }
+}
+
+/// Pages that reach the limits of a search: `kind` picks a text that repeats with a change every so
+/// often, runs of one byte, three bytes before many others, pieces of one text cut at any place,
+/// texts about as long as a match that is taken whole, or a little text before a tail of zeros.
+priv fn page_busy(kind: u64, size: u64, mut seed: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(size + 300)
+    let period = 2 + page_noise(mut seed) % 260
+    let letters = 1 + page_noise(mut seed) % 4
+    let every = 3 + page_noise(mut seed) % 140
+    let text: Vec<u8> = []
+    for _ in 0..period { text.push((page_noise(mut seed) % letters).to_u8()) }
+    let k: u64 = 0
+    while data.len() < size {
+        if kind == 0 { data.push(if k % every == 0 { (page_noise(mut seed) & 255).to_u8() } else { text[k % period] }) }
+        else if kind == 1 {
+            for _ in 0..every { data.push(7) }
+            data.push((page_noise(mut seed) % (20 * letters)).to_u8())
+        } else if kind == 2 {
+            for b in [1u8, 2, 3] { data.push(b) }
+            data.push((page_noise(mut seed) % (30 * letters)).to_u8())
+            for _ in 0..page_noise(mut seed) % 4 { data.push((page_noise(mut seed) & 7).to_u8()) }
+        } else if kind == 3 {
+            let at = page_noise(mut seed) % period
+            for j in 0..1 + page_noise(mut seed) % every { data.push(text[(at + j) % period]) }
+            if page_noise(mut seed) % 3 == 0 { data.push((page_noise(mut seed) & 255).to_u8()) }
+        } else if kind == 4 {
+            // An earlier text without its start, without its end and whole.
+            if k == 0 { for _ in 0..200 + period { data.push((page_noise(mut seed) % (4 * letters)).to_u8()) } }
+            let long = 122 + page_noise(mut seed) % 14
+            let at = page_noise(mut seed) % (data.len() - 200)
+            for (skip, cut) in [(1 + page_noise(mut seed) % 4, 0u64), (0, 1 + page_noise(mut seed) % 8), (0, 0)] {
+                for _ in 0..1 + page_noise(mut seed) % 6 { data.push((page_noise(mut seed) % (4 * letters)).to_u8()) }
+                for j in skip..long - cut { data.push(data[at + j]) }
+            }
+        } else { data.push(if k < period { (page_noise(mut seed) % (60 * letters)).to_u8() } else { 0 }) }
+        k += 1
+    }
+    data.truncate(size)
+    data
+}
+
+test "a page that reaches the limits of a search keeps the parse of the whole one" {
+    let a: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    let b: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    let room = page_room(PAGE_SIZE)
+    let seed: u64 = 5
+    for kind in 0..6u64 {
+        for _ in 0..8 {
+            let size = 4 + page_noise(mut seed) % 2400
+            assert page_agrees(mut room, page_busy(kind, size, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+        }
+    }
+    // The links of a page are made a part at a time, so its last bytes fall anywhere in a part.
+    for size in [4u64, 5, 6, 7, 127, 128, 129, 130, 131, LINKED + 3, LINKED + 4, LINKED + 5, LINKED + 6, LINKED + 7] {
+        assert page_agrees(mut room, page_busy(5, size, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+        assert page_agrees(mut room, page_busy(3, size, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // Pages where a match that starts inside one taken whole would change the parse.
+    for s in [338u64, 357, 386, 399] {
+        seed = s
+        assert page_agrees(mut room, page_busy(4, 3000, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // The run of so many literals has a header of 107 bytes. The match of 100 bytes from after three
+    // literals costs less than the one of 128 from the next byte, which is taken whole.
+    for after in [0u64, 6, 40] {
+        let data: Vec<u8> = []
+        page_fresh(mut data, 27128, mut seed)
+        data.push(9)
+        page_fresh(mut data, 4, mut seed)
+        for (literals, long) in [(3u64, 99u64), (after, 128)] {
+            data.push(data[7])
+            for j in 0..long { data.push(data[27000 + j]) }
+            page_fresh(mut data, literals, mut seed)
+        }
+        for j in 0..20 { data.push(data[90 + j]) }
+        assert page_agrees(mut room, data, mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // The last literals of a short page start at one of several places for nearly the same cost.
+    for _ in 0..600 {
+        let size = 4 + page_noise(mut seed) % 70
+        let letters = 2 + page_noise(mut seed) % 30
+        assert page_agrees(mut room, page_copies(size, letters, 60, 12, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // Three bytes from far back cost as much as literals, which then start sooner.
+    for after in 0..14u64 {
+        let data = page_copies(1200, 256, 1, 1, mut seed)
+        for j in 0..3 { data.push(data[5 + j]) }
+        for _ in 0..after { data.push((page_noise(mut seed) & 255).to_u8()) }
+        assert page_agrees(mut room, data, mut a.view_of_mut(), mut b.view_of_mut())
+    }
+    // Most pages of a small drawing are zeros.
+    assert page_agrees(mut room, page_busy(5, PAGE_SIZE, mut seed), mut a.view_of_mut(), mut b.view_of_mut())
+}
+
+priv fn page_part(mut data: Vec<u8>, head: [u8], tail: [u8]) {
+    for b in head { data.push(b) }
+    for _ in 0..90 { data.push(0) }
+    for b in tail { data.push(b) }
+}
+
+test "a look for the next match that takes too many steps misses none" {
+    // The zeros of each part are too many for the places of the last part's zeros to be tried.
+    let data: Vec<u8> = []
+    page_part(mut data, b"!abcdefgh", b"xyzABCDEFGH")
+    page_part(mut data, b"?abcdefgh", b"xw")
+    for k in 0..4u8 { page_part(mut data, [75 + k, 80 + k], b"xy.") }
+    // From ? on, the second part repeats up to x. From a on, only the first repeats past it.
+    page_part(mut data, b"?abcdefgh", b"xyzABCDEFGH")
+    let a: Vec<u8> = Vec.filled(data.len() + 256, 0)
+    let b: Vec<u8> = Vec.filled(data.len() + 256, 0)
+    let room = page_room(data.len())
+    assert page_agrees(mut room, data, mut a.view_of_mut(), mut b.view_of_mut())
+    let start = data.len() - 110
+    assert data[start] == b"?"[0]
+    assert quiet_from(data, room.links, start + 1, start + 100) == (start + 1, 0)
+}
+
+priv fn quiet_from(data: [u8], links: MatchLinks, from: u64, end: u64) -> (u64, u64) {
+    let left = AHEAD
+    match_quiet(data, links, from, end, mut left)
+}
+
+test "the next match starts where the bytes before its end repeat" {
+    //               0         1         2
+    //               0123456789012345678901234567
+    let data: [u8] = b"xxABCDEFGyyyyCDEFGzzABCDEFzz"
+    let room = page_room(data.len())
+    match_links(data, mut room.links, data.len())
+    // The four bytes that end past the match of ABCDEF at 20 are DEFz, and none before are.
+    assert quiet_from(data, room.links, 21, 26) == (24, 0)
+    // A match of CDEF at 13 can run on from 13, and from no place before. CDEF is also at 4.
+    assert quiet_from(data, room.links, 10, 17) == (13, 5)
+    assert quiet_from(data, room.links, 14, 17) == (14, 6)
+    // No match runs past the last byte.
+    assert quiet_from(data, room.links, 21, 28) == (26, 0)
+}
+
+test "a match follows no place before the last 64 of its bucket" {
+    for between in [CHAIN_DEPTH - 1, CHAIN_DEPTH] {
+        let data: Vec<u8> = b"abc!".to_vec()
+        for k in 0..between {
+            for b in b"abc" { data.push(b) }
+            data.push((128 + k).to_u8())
+        }
+        let at = data.len()
+        for b in b"abc!" { data.push(b) }
+        let room = page_room(data.len())
+        match_links(data, mut room.links, data.len())
+        // The first abc! is one of the last 64 only with 63 others between.
+        assert quiet_from(data, room.links, at, at + 3) == (if between < CHAIN_DEPTH { (at, 1) } else { (at + 1, 0) })
+        assert match_first(data, room.links, at) == at - 3
+    }
+}
+
+test "links made in parts are those made at once" {
+    let seed: u64 = 11
+    let data = page_busy(2, 3000, mut seed)
+    let whole = page_room(data.len())
+    match_links(data, mut whole.links, data.len())
+    let parts = page_room(data.len())
+    // What another page left behind changes nothing.
+    match_links(page_busy(3, 3000, mut seed), mut parts.links, 3000)
+    links_clear(mut parts.links)
+    for until in [1u64, 2, 600, 601, 2998, 3000] { match_links(data, mut parts.links, until) }
+    assert parts.links.linked == 2998
+    for i in 0..2998u64 {
+        assert parts.links.chain[i] == whole.links.chain[i] && parts.links.floor[i] == whole.links.floor[i]
+        assert parts.links.three[i] == whole.links.three[i] && parts.links.four[i] == whole.links.four[i]
+    }
+}

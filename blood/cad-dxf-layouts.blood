@@ -1,0 +1,201 @@
+namespace tsdraft
+
+priv struct CadPaper {
+    priv media: str,
+    priv width: f64,
+    priv height: f64,
+    priv inches: bool,
+    priv rotated: bool,
+}
+
+priv struct CadSheet {
+    priv name: str,
+    priv paper: CadPaper,
+    priv plot: str,
+    priv block: str,
+    priv layout: str,
+    priv record: str,
+    priv begin: str,
+    priv end: str,
+    priv sheet: str,
+}
+
+priv fn cad_sheet(s: std.json.DocNode, i: u64, mut w: CadFile) -> CadSheet fails { DrawingError } {
+    let name = cad_str(s, "name")
+    let plot = cad_str(s, "plotStyle", "monochrome.ctb")
+    author_plot(plot)?
+    let sheet = CadSheet { name: cad_escape(name), paper: cad_paper(cad_str(s, "paper"))?, plot: move plot,
+        block: if i == 0 { "*Paper_Space" } else { "*Paper_Space${i - 1}" },
+        layout: cad_hash("layout:", name), record: cad_hash("layout-block:", name),
+        begin: cad_hash("layout-begin:", name), end: cad_hash("layout-end:", name), sheet: cad_hash("layout-sheet:", name) }
+    cad_write_claim(mut w, sheet.layout)
+    cad_write_claim(mut w, sheet.record)
+    cad_write_claim(mut w, sheet.begin)
+    cad_write_claim(mut w, sheet.end)
+    cad_write_claim(mut w, sheet.sheet)
+    sheet
+}
+
+priv fn cad_mm(v: f64, inches: bool) -> f64 {
+    (if inches { v * 25.4 } else { v }).to_f32().to_f64()
+}
+
+priv fn cad_write_limits(mut w: CadFile, paper: CadPaper) {
+    let scale = if paper.inches { 25.4 } else { 1.0 }
+    cad_write_number(mut w, 0.0)
+    cad_write_number(mut w, 0.0)
+    cad_write_number(mut w, cad_mm(paper.width, paper.inches) / scale)
+    cad_write_number(mut w, cad_mm(paper.height, paper.inches) / scale)
+}
+
+priv fn cad_model_length(v: f64, inches: bool, units: u8) -> f64 {
+    let x = v
+    if inches && units >= 4 { x *= 25.4 }
+    if !inches && units <= 2 { x /= 25.4 }
+    cad_round(x / (match units { 2 => 12.0, 5 => 10.0, 6 => 1000.0, _ => 1.0 }))
+}
+
+priv fn cad_write_viewport(mut w: CadFile, handle: str, owner: str, layer: str, index: u64, center: GeoPoint,
+    width: f64, height: f64, display: GeoPoint, model: f64, twist: f64, frozen: [str]) {
+    cad_write_byte(mut w, 37)
+    cad_write_name(mut w, handle)
+    cad_write_name(mut w, owner)
+    cad_write_name(mut w, layer)
+    cad_write_point(mut w, center)
+    cad_write_number(mut w, width)
+    cad_write_number(mut w, height)
+    cad_write_word(mut w, index)
+    cad_write_point(mut w, display)
+    cad_write_number(mut w, model)
+    cad_write_number(mut w, twist)
+    cad_write_word(mut w, frozen.len())
+    for h in frozen { cad_write_name(mut w, h) }
+    w.capacity += 768 + 8 * frozen.len()
+}
+
+priv fn cad_write_views(mut w: CadFile, p: CadPlan, s: CadSheet, layout: std.json.DocNode) -> GeoBox fails { DrawingError } {
+    let mid = GeoPoint { x: s.paper.width / 2.0, y: s.paper.height / 2.0 }
+    let entire = std.f64.max(s.paper.height, s.paper.width / 1.6) * 1.1
+    cad_write_viewport(mut w, s.sheet, s.record, "0", 1, mid, entire * 1.6, entire, mid, entire, 0.0, [])
+    let box = cad_empty()
+    let views = cad_field(layout, "viewports")
+    let it = views.elems()
+    let i: u64 = 2
+    while it.next(views) is .Some(v) {
+        let id = cad_id(v)?
+        let handle = if id.is_empty() { cad_write_take(mut w) } else { cad_hash("", id) }
+        if !id.is_empty() { cad_write_claim(mut w, handle) }
+        let layer = cad_str(v, "layer")
+        if !p.layers.contains(author_key(layer)) { fail drawing_error("Unknown viewport layer $layer") }
+        let frozen: Vec<str> = []
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let list = cad_field(v, "frozenLayers")
+        let names = list.elems()
+        while names.next(list) is .Some(n) {
+            let name = n.as_str() ?? ""
+            let .Some(h) = p.layers.get_cloned(author_key(name)) else { fail drawing_error("Unknown frozen layer $name") }
+            if seen.insert(h.clone()) { frozen.push(move h) }
+        }
+        let a = cad_point(v, "corner")
+        let width = cad_round(cad_num(v, "width"))
+        let height = cad_round(cad_num(v, "height"))
+        let model = cad_model_length(height * cad_num(v, "ratio"), s.paper.inches, p.units)
+        cad_positive(width, "viewport width")?
+        cad_positive(height, "viewport height")?
+        cad_positive(model, "viewport model height")?
+        let center = GeoPoint { x: cad_round(cad_round(a.x) + width / 2.0), y: cad_round(cad_round(a.y) + height / 2.0) }
+        let twist = cad_round(cad_num(v, "twist"))
+        let d = geo_direction(twist * std.f64.PI / 180.0)
+        let xy = cad_point(v, "center")
+        let x = cad_round(xy.x)
+        let y = cad_round(xy.y)
+        let display = GeoPoint { x: cad_round(x*d.x - y*d.y), y: cad_round(x*d.y + y*d.x) }
+        cad_write_viewport(mut w, handle, s.record, layer, i, center, width, height, display, model, twist, frozen)
+        cad_include(mut box, GeoPoint { x: center.x - width / 2.0, y: center.y - height / 2.0 })
+        cad_include(mut box, GeoPoint { x: center.x + width / 2.0, y: center.y + height / 2.0 })
+        i += 1
+    }
+    box
+}
+
+priv fn cad_write_owned(mut w: CadFile, handle: str, owner: str) {
+    cad_write_byte(mut w, 38)
+    cad_write_name(mut w, handle)
+    cad_write_name(mut w, owner)
+    w.capacity += 96
+}
+
+priv fn cad_write_dictionary(mut w: CadFile, handle: str) {
+    cad_write_group(mut w, 0, if handle == "3" { "ACDBDICTIONARYWDFLT" } else { "DICTIONARY" })
+    if handle == "1" { cad_write_group(mut w, 5, "1"); cad_write_group(mut w, 330, "0") }
+    else { cad_write_owned(mut w, handle, "1") }
+    cad_write_group(mut w, 100, "AcDbDictionary")
+    cad_write_field(mut w, 281, 1.0)
+}
+
+priv fn cad_write_entry(mut w: CadFile, name: str, handle: str) {
+    cad_write_group(mut w, 3, name)
+    cad_write_group(mut w, 350, handle)
+}
+
+priv fn cad_write_objects(mut w: CadFile, root: std.json.DocNode, p: CadPlan, boxes: [GeoBox]) fails { DrawingError } {
+    cad_write_byte(mut w, 46)
+    cad_write_dictionary(mut w, "1")
+    cad_write_entry(mut w, "ACAD_GROUP", "2")
+    if p.images.count > 0 {
+        cad_write_entry(mut w, "ACAD_IMAGE_DICT", cad_hash("dictionary:", "acad_image_dict"))
+        cad_write_entry(mut w, "ACAD_IMAGE_VARS", cad_hash("raster-variables:", ""))
+    }
+    if root.get("layouts").is_some() && !p.sheets.is_empty() { cad_write_entry(mut w, "ACAD_LAYOUT", "7") }
+    if p.leaders.len() > 0 { cad_write_entry(mut w, "ACAD_MLEADERSTYLE", cad_hash("dictionary:", "acad_mleaderstyle")) }
+    cad_write_entry(mut w, "ACAD_PLOTSTYLENAME", "3")
+    if p.table_styles.len() > 0 { cad_write_entry(mut w, "ACAD_TABLESTYLE", cad_hash("dictionary:", "acad_tablestyle")) }
+    cad_frame_entries(mut w, p, root)
+    cad_write_dictionary(mut w, "2")
+    cad_write_dictionary(mut w, "3")
+    cad_write_entry(mut w, "Normal", "4")
+    cad_write_group(mut w, 100, "AcDbDictionaryWithDefault")
+    cad_write_group(mut w, 340, "4")
+    cad_write_group(mut w, 0, "ACDBPLACEHOLDER")
+    cad_write_owned(mut w, "4", "3")
+    cad_leader_styles(mut w, root, p)?
+    cad_grid_styles(mut w, root, p)?
+    cad_raster_objects(mut w, p, root)
+    cad_image_objects(mut w, p.pdf)
+    cad_frame_objects(mut w, p, root)
+    if p.sheets.is_empty() { return }
+    cad_write_dictionary(mut w, "7")
+    cad_write_entry(mut w, "Model", "8")
+    for s in p.sheets { cad_write_entry(mut w, s.name, s.layout) }
+    cad_write_byte(mut w, 47)
+    cad_write_name(mut w, "8")
+    cad_write_name(mut w, "7")
+    cad_write_word(mut w, 0)
+    cad_write_point(mut w, boxes[0].low)
+    cad_write_point(mut w, boxes[0].high)
+    cad_write_name(mut w, "5")
+    w.capacity += 768
+    for i in 0..p.sheets.len() {
+        let s = p.sheets[i]
+        let paper = s.paper
+        cad_write_byte(mut w, 47)
+        cad_write_name(mut w, s.layout)
+        cad_write_name(mut w, "7")
+        cad_write_word(mut w, i + 1)
+        cad_write_name(mut w, "DWG To PDF.pc3")
+        cad_write_name(mut w, paper.media)
+        for _ in 0..4 { cad_write_number(mut w, 0.0) }
+        cad_write_number(mut w, cad_mm(if paper.rotated { paper.height } else { paper.width }, paper.inches))
+        cad_write_number(mut w, cad_mm(if paper.rotated { paper.width } else { paper.height }, paper.inches))
+        cad_write_byte(mut w, cad_flag(!paper.inches, 1))
+        cad_write_byte(mut w, cad_flag(paper.rotated, 1))
+        cad_write_name(mut w, s.plot)
+        cad_write_string(mut w, s.name)
+        cad_write_limits(mut w, paper)
+        cad_write_point(mut w, boxes[i+1].low)
+        cad_write_point(mut w, boxes[i+1].high)
+        cad_write_name(mut w, s.record)
+        cad_write_name(mut w, s.sheet)
+        w.capacity += 768
+    }
+}

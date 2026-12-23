@@ -1,0 +1,244 @@
+namespace tsdraft
+
+priv struct CallRound {
+    priv placed: Vec<CallLaid> = []
+    priv failed: Vec<CallLaid> = []
+}
+
+priv fn call_try(mut site:CallSite,space:InspectSpace,r:CallJob,mut cache:CallCache,
+    laid:[CallLaid],later:[GeoPoint]) -> CallLaid {
+    let before = call_start(mut site,r.index)
+    let found = call_one(mut site,space,r,mut cache,laid,later)
+    call_stop(mut site,r.index,before)
+    found
+}
+
+// Try the most constrained notes first. Failed notes move to the front
+// of the next round, which can reserve the fixed tips still to be placed.
+priv fn call_rounds(mut site:CallSite,space:InspectSpace,jobs:[CallJob],mut caches:Vec<CallCache>,
+    base:Vec<CallLaid>,labels:bool) -> CallRound {
+    let ranks:Vec<(u64,u64)> = []
+    let tips:Vec<GeoPoint> = []
+    for r in jobs {
+        if !r.problem.is_empty() { continue }
+        if labels && !r.label && r.fixed { tips.push(r.path[0]) }
+        if labels != r.label { continue }
+        let rank:u64 = 0
+        if labels {
+            if !r.fixed { rank = 1 }
+        } else {
+            let before = call_start(mut site,r.index)
+            rank = call_crowd(mut site,space,r,mut caches[r.index])
+            call_stop(mut site,r.index,before)
+            if !r.fixed && r.tips.len() > 1 { rank += 129 }
+        }
+        ranks.push((rank,r.index))
+    }
+    ranks.sort_by() { a,b => if a.0 != b.0 { std.Ord.cmp(a.0,b.0) } else { std.Ord.cmp(a.1,b.1) } }
+    let order:Vec<u64> = []
+    for (_,i) in ranks { order.push(i) }
+    let best = CallRound { placed:base.clone() }
+    let first:u64 = 0
+    for round in 0..=4 {
+        if site.log.capped && round > 0 { break }
+        let start = site.log.left
+        let hold = !labels && round > 0 && start >= 3*first
+        let result = CallRound { placed:base.clone() }
+        let next:Vec<u64> = []
+        let done:Vec<u64> = []
+        for k in 0..order.len() {
+            let i = order[k]
+            let r = jobs[i]
+            let later:Vec<GeoPoint> = []
+            if hold {
+                for j in k+1..order.len() {
+                    let other = jobs[order[j]]
+                    if other.tips.len() == 1 && other.tips[0].free {
+                        later.push(other.tips[0].at)
+                    }
+                }
+            }
+            let found = if labels { call_label(mut site,space,jobs,r,mut caches[i],result.placed,tips) }
+                else { call_try(mut site,space,r,mut caches[i],result.placed,later) }
+            if found.code.is_empty() { done.push(i); result.placed.push(move found) }
+            else { next.push(i); result.failed.push(move found) }
+        }
+        if round == 0 { first = start-site.log.left }
+        if round == 0 || result.failed.len() < best.failed.len() { best = move result }
+        if best.failed.is_empty() { break }
+        for i in done { next.push(i) }
+        order = move next
+    }
+    best
+}
+
+// Move one nearby note out of the way, keeping the change only when
+// both requests can then be placed.
+priv fn call_evict(mut site:CallSite,space:InspectSpace,jobs:[CallJob],mut caches:Vec<CallCache>,mut best:CallRound) {
+    let left:Vec<CallLaid> = []
+    for failure in best.failed {
+        let r = jobs[failure.index]
+        let near:Vec<(f64,u64)> = []
+        for i in 0..best.placed.len() {
+            let other = jobs[best.placed[i].index]
+            if !other.label { near.push((inspect_distance(other.tips[0].at,r.tips[0].at),i)) }
+        }
+        near.sort_by() { a,b => if a.0 == b.0 { std.Ord.cmp(a.1,b.1) } else { scene_order(a.0,b.0) } }
+        let fixed = false
+        if call_spend(mut site,8*near.len()) {
+            for k in 0..std.num.min(near.len(),6u64) {
+                let slot = near[k].1
+                let p = jobs[best.placed[slot].index]
+                let others:Vec<CallLaid> = []
+                for i in 0..best.placed.len() { if i != slot { others.push(best.placed[i].clone()) } }
+                let mine = call_try(mut site,space,r,mut caches[r.index],others,[])
+                if !mine.code.is_empty() { continue }
+                others.push(move mine)
+                let theirs = call_try(mut site,space,p,mut caches[p.index],others,[])
+                if !theirs.code.is_empty() { continue }
+                others.push(move theirs)
+                best.placed = move others
+                fixed = true
+                break
+            }
+        }
+        if !fixed { left.push(failure.clone()) }
+    }
+    best.failed = move left
+}
+
+priv fn call_shorten(mut site:CallSite,space:InspectSpace,jobs:[CallJob],mut best:CallRound) {
+    let left:Vec<CallLaid> = []
+    for failure in best.failed {
+        let item = jobs[failure.index]
+        if failure.code == "no-room" && !item.fallback.is_empty() && !site.log.capped {
+            let r = item.clone()
+            r.templates = item.fallback.clone()
+            call_reach(mut r,item.inches,site.unit)
+            let cache = CallCache {}
+            site.used[r.index] = 0
+            let found = call_try(mut site,space,r,mut cache,best.placed,[])
+            if found.code.is_empty() { best.placed.push(move found); continue }
+        }
+        left.push(failure.clone())
+    }
+    best.failed = move left
+}
+
+priv fn call_attempt(mut site:CallSite,space:InspectSpace,jobs:[CallJob],labels:Vec<CallLaid>) -> CallRound {
+    let caches:Vec<CallCache> = []
+    for _ in jobs { caches.push(CallCache {}) }
+    let best = call_rounds(mut site,space,jobs,mut caches,labels,false)
+    if !best.failed.is_empty() && !site.log.capped {
+        call_evict(mut site,space,jobs,mut caches,mut best)
+        call_shorten(mut site,space,jobs,mut best)
+    }
+    best
+}
+
+priv fn call_reset(mut site:CallSite) {
+    site.log = Inspection { left:CALL_MAX }
+    site.exhausted = false
+    site.floor = 0
+    for v in mut site.used { v = 0 }
+}
+
+priv fn call_extend(mut site:CallSite,space:InspectSpace,jobs:[CallJob],labels:Vec<CallLaid>,mut best:CallRound) {
+    let left:Vec<CallLaid> = []
+    for f in best.failed {
+        let r = jobs[f.index].clone()
+        let latest = f.clone()
+        if f.code == "no-room" && r.extend {
+            for inches in [6.0f64,8.0] {
+                let cache = CallCache {}
+                call_reach(mut r,inches,site.unit)
+                site.used[r.index] = 0
+                let found = call_try(mut site,space,r,mut cache,best.placed,[])
+                if found.code != "work-limit" { latest = move found }
+                if latest.code.is_empty() { break }
+            }
+        }
+        if latest.code.is_empty() { best.placed.push(move latest) } else { left.push(move latest) }
+    }
+    best.failed = move left
+    for inches in [6.0f64,8.0] {
+        let retry = false
+        for f in best.failed { if f.code == "no-room" { retry = true } }
+        if !retry || site.log.capped { break }
+        call_reset(mut site)
+        let longer:Vec<CallJob> = []
+        for job in jobs {
+            let r = job.clone()
+            if job.extend { call_reach(mut r,inches,site.unit) }
+            longer.push(move r)
+        }
+        let next = call_attempt(mut site,space,longer,labels)
+        if site.log.capped { break }
+        let old_cost:f64 = 0.0
+        let cost:f64 = 0.0
+        for p in best.placed { old_cost += p.score }
+        for p in next.placed { cost += p.score }
+        if next.placed.len() > best.placed.len() || (next.placed.len() == best.placed.len() && cost < old_cost) { best = move next }
+    }
+}
+
+priv fn call_search(mut jobs:Vec<CallJob>,mut space:InspectSpace,unit:f64,lines:bool = false) -> str fails { DrawingError } {
+    let site = call_site(space,unit,jobs)?
+    if lines {
+        site.lines = true
+        for p in space.pieces {
+            if p.bare && (p.place.kind == "line" || p.place.kind == "polyline") {
+                let _ = site.ends.insert(inspect_xy(p.a))
+                let _ = site.ends.insert(inspect_xy(p.b))
+            }
+        }
+    }
+    let output:Vec<str> = []
+    let cache:Vec<CallCache> = []
+    let extend = false
+    for r in jobs {
+        cache.push(CallCache {})
+        if !r.problem.is_empty() { output.push(call_error(r.id,"bad-input",r.problem)); continue }
+        if r.extend && !r.label { extend = true }
+        output.push("")
+    }
+    let labels = call_rounds(mut site,space,jobs,mut cache,[],true)
+    for f in labels.failed { output[f.index] = f.result.clone() }
+    cache.clear()
+    // File tests for leader tips belong to the leader's share, after
+    // placing labels. Retries reuse them, including longer reaches.
+    for r in mut jobs {
+        if r.label || !r.problem.is_empty() { continue }
+        let before = call_start(mut site,r.index)
+        for tip in mut r.tips { tip.free = call_clear_tip(mut site,space,tip.at) }
+        call_stop(mut site,r.index,before)
+    }
+    let best = call_attempt(mut site,space,jobs,labels.placed)
+    if extend && !site.log.capped { call_extend(mut site,space,jobs,labels.placed,mut best) }
+    if !best.failed.is_empty() { call_route(mut site,space,jobs,mut best) }
+    for p in best.placed { output[p.index] = p.result.clone() }
+    for f in best.failed {
+        if f.code == "no-room" && site.log.capped {
+            output[f.index] = call_error(jobs[f.index].id,"work-limit","the search reached its limit of work before it could make room for it")
+        } else { output[f.index] = f.result.clone() }
+    }
+    let texts = space.texts.len()
+    let pieces = space.pieces.len()
+    let leaders = space.leaders
+    call_recheck(mut space,jobs,best.placed,mut output)?
+    if lines {
+        // A paragraph and polyline are separate records. Check the surviving
+        // paths again as bare shafts, using the same endpoint assignment as
+        // inspection. Restore the background instead of cloning its geometry.
+        space.texts.truncate(texts)
+        space.pieces.truncate(pieces)
+        space.leaders = leaders
+        let kept: Vec<CallLaid> = []
+        for p in best.placed {
+            if p.result == output[p.index] { kept.push(p.clone()) }
+        }
+        call_recheck(mut space,jobs,kept,mut output,true)?
+    }
+    for item in output { if item.is_empty() { fail drawing_error("Incomplete callout result") } }
+    dx_array(output)
+}

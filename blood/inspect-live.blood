@@ -1,0 +1,122 @@
+namespace tsdraft
+
+// Live inspection can see drawings a writer must reject. Keep all
+// validation except for the display cases below. The CLI and the
+// JSON and export APIs continue to require a writable drawing.
+priv fn inspect_live_options(n: std.json.DocNode) fails { DrawingError } {
+    if !n.is_object() { fail drawing_error("Expected inspection options") }
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        let ok = match key {
+            "checkTextSize" | "checkLeaderTips" | "warnOnScreening" | "drawNoPlot" => v.as_bool().is_some(),
+            "leaderTipTolerance" => v.as_f64().is_some(),
+            "scale" => v.is_object() && cad_num(v,"ratio") > 0.0 && !cad_str(v,"units").is_empty(),
+            "xrefs" => v.is_object(),
+            "over" => v.is_object() && v.get("read").is_some() && cad_field(v,"read").is_object(),
+            "leaderLayers" => {
+                let _ = inspect_names(n,key)?
+                true
+            },
+            _ => false
+        }
+        if !ok { fail drawing_error("Unexpected inspection option $key") }
+    }
+}
+
+// A legacy leader can be just an arrow and its shafts. Only accept the
+// missing-content diagnostic for such an entity, never a malformed note,
+// a missing block definition or a shaft marked as invisible by the reader.
+priv fn inspect_live_shafts(root: std.json.DocNode,indices: std.Set<u64>) fails { DrawingError } {
+    // DocNode.at walks from the start. Scan once even for many old leaders.
+    let list = cad_field(root,"entities")
+    let it = list.elems()
+    for i in 0..list.len() {
+        let e = it.next(list) ?? fail drawing_error("Missing model entity")
+        if !indices.contains(i) { continue }
+        if cad_str(e,"kind") != "leader" || e.get("text").is_some() || e.get("block").is_some() ||
+            e.get("attributes").is_some() || e.get("farShafts").is_some() || cad_count(e,"shafts") == 0 {
+            fail drawing_error("Expected a shaft-only leader")
+        }
+    }
+}
+
+// The picture looks up the last definition of each style name. Keep
+// the original order of those definitions and recheck the resulting model.
+priv fn inspect_live_styles(root: std.json.DocNode) -> str {
+    let styles = cad_field(root,"dimensionStyles")
+    let it = styles.elems()
+    let last: Map<str,u64> = Map.new()
+    for i in 0..styles.len() {
+        let s = it.next(styles) ?? break
+        last.insert(author_key(cad_str(s,"name")),i)
+    }
+    let keep: Vec<str> = []
+    let scan = styles.elems()
+    for i in 0..styles.len() {
+        let s = scan.next(styles) ?? break
+        if (last.get_cloned(author_key(cad_str(s,"name"))) ?? styles.len()) == i { keep.push(standard_raw(s)) }
+    }
+    inspect_replace(root,"dimensionStyles",dx_array(keep))
+}
+
+priv fn inspect_live_text(doc: std.json.Doc,fields: [u8],live: bool = false) -> str fails { DrawingError } {
+    let settings = if fields.len() == 0 { "{}" } else { std.text.from_utf8_slice(fields) ?? fail drawing_error("Invalid inspection options") }
+    let options = std.json.Doc.parse_with(settings,std.json.ParseOptions { surrogates: .Reject }) ?? fail drawing_error("Invalid inspection JSON")
+    if live {
+        let problem = inspect_live_range(doc.root(),options.root())?
+        if !problem.is_empty() {
+            let error = DxJson {}
+            error.text("rangeError",problem)
+            return error.json()
+        }
+    }
+    inspect_live_options(options.root())?
+    let report = lint_decoded(doc)
+    if !report.complete { fail drawing_error("Incomplete inspection checks") }
+    let shafts: std.Set<u64> = std.Set.new()
+    let duplicates = false
+    let unstyled = false
+    let missing_layers = false
+    let simple = live && fields.len() == 0
+    for d in report.diagnostics {
+        if d.rule == "check-capped" { fail drawing_error(d.message) }
+        if d.severity != "error" { continue }
+        if d.rule == "leader" && d.message.ends_with(RULE_LEADER_LINES) && d.block.is_none() && d.layout.is_none() {
+            let index = d.entity ?? fail drawing_error(d.message)
+            if index >= cad_count(doc.root(),"entities") { fail drawing_error(d.message) }
+            let _ = shafts.insert(index)
+            continue
+        }
+        // Line dash patterns have no bearing on the inspection geometry.
+        if simple && d.rule == "undefined-linetype" && cad_count(doc.root(),"linetypes") == 0 &&
+            d.message.ends_with("is not defined, and the leading CAD app discards a drawing that uses a linetype it does not have") { continue }
+        if simple && d.rule == "hatch-pattern" && d.message.ends_with(RULE_HATCH_NO_LINES) { continue }
+        // With no layer table the picture treats each named layer as
+        // visible. A partial table or malformed definition stays strict.
+        if simple && d.rule == "undefined-layer" && cad_field(doc.root(),"layers").is_array() && cad_count(doc.root(),"layers") == 0 &&
+            (d.message == "Layer \"0\" is missing" || d.message.ends_with(" is not defined")) {
+            missing_layers = true
+            continue
+        }
+        if live && d.rule == "undefined-table-style" {
+            unstyled = true
+            continue
+        }
+        if d.rule == "duplicate-dimension-style" { duplicates = true; continue }
+        fail drawing_error(d.message)
+    }
+    if shafts.len() > 0 { inspect_live_shafts(doc.root(),shafts)? }
+    if duplicates {
+        let raw = inspect_live_styles(doc.root())
+        let model = decode_model(raw) ?? fail drawing_error("Invalid dimension styles")
+        export_check(model)?
+        return inspect_model_with(model,options)?
+    }
+    if unstyled || missing_layers {
+        let log = Inspection { unstyled_tables: unstyled, missing_layers }
+        return inspect_run(doc.root(),options.root(),cad_field(options.root(),"xrefs"),mut log)?
+    }
+    inspect_model_with(doc,options)?
+}

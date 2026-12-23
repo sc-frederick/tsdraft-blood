@@ -1,0 +1,126 @@
+// The sticky markup grammar in PdfWriter.page, including text between tags.
+// The renderer still checks names, nesting and escapes in document order.
+namespace tsdraft
+
+@inline
+priv fn svg_name(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '-'
+}
+
+// The non-ASCII members of JavaScript's \s. Every one is a single UTF-16 unit.
+priv fn svg_space(c: u32) -> bool {
+    c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+    c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+// Keep offsets into the original JS string, including for astral characters.
+// TextEncoder replaces an unpaired surrogate with one scalar of the same width.
+priv fn svg_until(data: [u8], start: u64, stop: u8, mut extra: u64) -> u64 fails { std.Malformed } {
+    let i = start
+    while i < data.len() && data[i] != stop {
+        if data[i] < 128 {
+            i += 1
+        } else {
+            let d = std.bytes.decode_utf8_at(data, i)?
+            extra += d.len - (if d.len == 4 { 2 } else { 1 })
+            i += d.len
+        }
+    }
+    i
+}
+
+/// UTF-8 in, little-endian u32 records out. Text: exclusive end with bit 31 set.
+/// Tag: exclusive end, name end, attribute count with bits 31/30 for closing/self-closing.
+/// Each attribute: name start, name end, value end. Offsets count UTF-16 units.
+/// Discard all output on zero, including when a late tag fails to scan.
+@export("tsdraft_svg_parse")
+pub fn svg_parse(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() > 0x7fffffff { return 0 }
+    let i: u64 = 0
+    let extra: u64 = 0
+    let at: u64 = 0
+    while i < data.len() {
+        if data[i] != '<' {
+            if at + 4 > out.len() { return 0 }
+            i = svg_until(data, i, '<', mut extra) catch { std.Malformed { .. } => return 0 }
+            std.bytes.store_u32_le_slice(mut out, at, (i - extra).to_u32() | 0x80000000)
+            at += 4
+            continue
+        }
+        let head = at
+        if head + 12 > out.len() { return 0 }
+        at += 12
+        i += 1
+        let flags: u32 = 0
+        if i < data.len() && data[i] == '/' {
+            flags = 0x80000000
+            i += 1
+        }
+        if i == data.len() || !std.text.is_ascii_alpha(data[i]) { return 0 }
+        i += 1
+        while i < data.len() && svg_name(data[i]) { i += 1 }
+        std.bytes.store_u32_le_slice(mut out, head + 4, (i - extra).to_u32())
+        loop {
+            let before = i
+            while i < data.len() {
+                if std.bytes.is_space(data[i]) {
+                    i += 1
+                } else if data[i] >= 128 {
+                    let d = std.bytes.decode_utf8_at(data, i) catch { std.Malformed { .. } => return 0 }
+                    if !svg_space(d.c) { return 0 }
+                    extra += d.len - 1
+                    i += d.len
+                } else { break }
+            }
+            if i == data.len() { return 0 }
+            if data[i] == '/' {
+                flags = flags | 0x40000000
+                i += 1
+                break
+            }
+            if data[i] == '>' { break }
+            if i == before || !svg_name(data[i]) || at + 12 > out.len() { return 0 }
+            std.bytes.store_u32_le_slice(mut out, at, (i - extra).to_u32())
+            i += 1
+            while i < data.len() && svg_name(data[i]) { i += 1 }
+            if i + 2 > data.len() || data[i] != '=' || data[i + 1] != '"' { return 0 }
+            std.bytes.store_u32_le_slice(mut out, at + 4, (i - extra).to_u32())
+            i = svg_until(data, i + 2, '"', mut extra) catch { std.Malformed { .. } => return 0 }
+            if i == data.len() { return 0 }
+            std.bytes.store_u32_le_slice(mut out, at + 8, (i - extra).to_u32())
+            i += 1
+            at += 12
+            flags += 1
+        }
+        if i == data.len() || data[i] != '>' { return 0 }
+        i += 1
+        std.bytes.store_u32_le_slice(mut out, head, (i - extra).to_u32())
+        std.bytes.store_u32_le_slice(mut out, head + 8, flags)
+    }
+    if at > 0xffffffff { return 0 }
+    at.to_u32()
+}
+
+test "SVG tags, ordered attributes, text and UTF-16 offsets" {
+    let out = [0u8; 52]
+    let svg = "<g x=\"é\" y=\"\">🚀</g>"
+    assert svg_parse(svg, mut out) == out.len().to_u32()
+    let words = [14u32, 2, 2, 3, 4, 7, 9, 10, 12, 0x80000010, 20, 19, 0x80000000]
+    for i in 0..words.len() {
+        assert std.bytes.load_u32_le(out, 4 * i) == words[i]
+    }
+    for n in 0..out.len() {
+        assert svg_parse(svg, mut out[0..n]) == 0
+    }
+}
+
+test "SVG scanner refuses invalid syntax even after valid tokens" {
+    let out = [0u8; 128]
+    for svg in ["<", "</", "<1>", "<g", "<g ", "<g /", "<g / >", "<g !>", "<g x>", "<g x=", "<g x=''>", "<g x=\"a", "<g x=\"\"y=\"\">", "<g/>a<"] {
+        assert svg_parse(svg, mut out) == 0
+    }
+    assert svg_parse(b"<g/>\xff", mut out) == 0
+    assert svg_parse(b"<g x=\"\xff\"/>", mut out) == 0
+    assert svg_parse("<a:b\tdata-1=\"<>\" />", mut out) == 24
+    assert std.bytes.load_u32_le(out, 8) == 0x40000001
+}

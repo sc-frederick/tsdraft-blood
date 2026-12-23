@@ -1,0 +1,382 @@
+namespace tsdraft
+
+// The reference's boxes share one allowance between model space and the
+// sheets in drawing order. Only a placement at the top starts a fresh walk.
+// What an entity at the top of a space costs. One that is no insert has no block.
+priv struct LintPlacement {
+    id: u64 = WALK_NONE
+    matrix: Option<CadMatrix> = .None
+    sheet: u64
+    entity: u64
+    cost: u64 = 0
+    // The long texts it lays out, and the blocks in the cells of a table.
+    notes: Vec<LintLaid> = []
+    symbols: Vec<u64> = []
+}
+
+priv fn lint_walk_matrix(n: std.json.DocNode, base: LintPoint) -> Option<CadMatrix> {
+    let angle = cad_num(n,"rotation")
+    if angle.abs() > 4e7 { return .None }
+    .Some(cad_matrix(cad_point(n,"at"),cad_point(n,"scale",1.0),angle,GeoPoint { x: base.x,y: base.y }))
+}
+
+// Finish order puts children before their parents outside a component.
+// Zero denotes a cycle. Saturate far beyond the largest possible budget
+// of a 16 MiB model so even a chain doubling at every step cannot overflow.
+priv fn lint_walk_counts(index: LintIndex,order: [u64],groups: [u64]) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(order.len(),0)
+    for v in order {
+        let count = 1u64
+        for child in index.edges[v] {
+            if groups[v] == groups[child] || counts[child] == 0 { count = 0; break }
+            count += counts[child]
+            if count > 100000000 { count = 100000000 }
+        }
+        counts[v] = count
+    }
+    counts
+}
+
+// The CAD pass refuses a drawing with a missing layer or name. Measure one
+// of plain geometry and text without it, as far as its blocks have those.
+priv fn lint_loose_spaces(root: std.json.DocNode,index: LintIndex) -> Vec<CadSpace> fails { DrawingError } {
+    let list = cad_field(root,"blocks")
+    let it = list.elems()
+    let blocks: Vec<CadSpace> = []
+    let text: Vec<CadPlan> = []
+    if index.boxes.len() != index.blocks.len() { fail drawing_error("Unresolved block extent") }
+    while it.next(list) is .Some(block) {
+        let id = blocks.len()
+        if id >= index.boxes.len() { fail drawing_error("Unresolved block extent") }
+        let space = CadSpace { box: cad_empty(),children: [],views: cad_empty(),nested: true,empty: false }
+        if index.boxes[id] is .Some(box) {
+            space.box = GeoBox { low: GeoPoint { x: box.low.x,y: box.low.y }, high: GeoPoint { x: box.high.x,y: box.high.y } }
+        }
+        let entities = cad_field(block,"entities")
+        let items = entities.elems()
+        while items.next(entities) is .Some(e) {
+            let kind = cad_str(e,"kind")
+            if kind == "text" {
+                if text.is_empty() {
+                    let scratch = scene_scratch()
+                    let plan = cad_plan(root,mut scratch)?
+                    let _ = cad_write_styles(mut scratch,root,mut plan)?
+                    text.push(move plan)
+                }
+                let key = author_key(cad_str(e,"style","Standard"))
+                if !text[0].style_index.contains(key) { text[0].style_index.insert(move key,0) }
+                cad_text_bounds(cad_text(e,text[0],cad_str(e,"value"))?,text[0],WALK_STILL,mut space.box)
+            } else if kind == "insert" {
+                let child = index.ids.get_cloned("block/${author_key(cad_str(e,"block"))}") ?? continue
+                if !index.tags[child].is_empty() { fail drawing_error("Cannot bound these attributes") }
+                let matrix = lint_walk_matrix(e,index.bases[child]) ?? fail drawing_error("Cannot bound this rotation")
+                space.children.push(CadInsert { index: child,matrix,attrs: cad_empty() })
+            } else if kind == "polyline" {
+                if e.get("bulges").is_some() || e.get("width").is_some() || e.get("widths").is_some() { fail drawing_error("Cannot bound this polyline") }
+            } else if !lint_has(["point","line","arc","circle","wipeout"],kind) { fail drawing_error("Cannot bound this $kind") }
+        }
+        blocks.push(move space)
+    }
+    blocks
+}
+
+// What each block draws by itself and where it puts others, with the walks
+// of the drawing not yet begun. The spaces are those of the DXF writer.
+priv fn lint_walk_spaces(root: std.json.DocNode,index: LintIndex,mut walks: BlockWalks) -> Vec<CadSpace> fails { DrawingError } {
+    let w = scene_scratch()
+    let p = cad_plan(root,mut w)?
+    let blocks = lint_cad_spaces(root,mut w,mut p)?
+    if index.blocks.len() > blocks.len() { fail drawing_error("Unresolved block extent") }
+    walks.cells = walk_cells(root,p,blocks)?
+    blocks
+}
+
+// What the reference pays for at each insert, dimension and table of a space, in its order. A
+// placement keeps its matrix only where the walks may run out.
+priv fn lint_box_items(space: std.json.DocNode,sheet: u64,placing: bool,mut index: LintIndex,mut log: LintLog,mut out: Vec<LintPlacement>) {
+    let list = cad_field(space,"entities")
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(n) {
+        // The walk ends before the rest.
+        if index.ahead > index.budget { return }
+        i += 1
+        if lint_unlaid(n) { continue }
+        let item = LintPlacement { sheet,entity: i - 1 }
+        let kind = lint_str(n,"kind")
+        if kind == "insert" {
+            let id = index.ids.get_cloned("block/${rule_name(lint_str(n,"block"),mut log).key}") ?? continue
+            lint_insert_notes(n,id,mut index,mut item.notes)
+            item.id = id
+            item.cost = lint_toll(index.tolls[id], n)
+            if placing { item.matrix = lint_walk_matrix(n,index.bases[id]) }
+        } else if kind == "table" {
+            item.cost = lint_table_cost(n)
+            if index.sound_tables.contains((sheet,item.entity)) { item.symbols = lint_table_symbols(n,index,mut log) }
+        } else if kind.ends_with("-dimension") {
+            let key = rule_name(lint_str(n,"style"),mut log).key
+            let .Some(style) = index.dims.get_view(key) else { continue }
+            item.cost = lint_dim_cost(n,style)
+            if item.cost == 0 { continue }
+        } else {
+            lint_entity_notes(n,kind,mut index,mut log,mut item.notes)
+            if item.notes.is_empty() { continue }
+        }
+        out.push(move item)
+    }
+}
+
+/// Works out the boxes of the drawing's spaces as the reference counts them, once: where a
+/// viewport first asks for one, or after the last entity. It says where they stop, if they do.
+priv fn lint_boxed(root: std.json.DocNode,mut index: LintIndex,mut log: LintLog) {
+    if index.boxed || !log.complete || !index.stopped.is_empty() { return }
+    index.boxed = true
+    index.spare = index.budget
+    let cyclic = false
+    let deep = false
+    for count in index.counts {
+        if count == 0 { cyclic = true }
+        if count > WALK_FREE { deep = true }
+    }
+    if cyclic { index.costly = true }
+    // Most drawings end here. Their labels, tables and notes cost less than a unit for each byte.
+    // The blocks in the cells of tables are boxed apart, and count again.
+    let size = root.raw_bytes().len*(if index.table_styles.is_empty() { 1 } else { 3 })
+    if !deep && !index.costly && size <= index.most/2 && index.budget >= index.most/2 {
+        index.loose += size
+        return
+    }
+    lint_block_notes(root,mut index,mut log)
+    index.ahead = 0
+    let items: Vec<LintPlacement> = []
+    lint_box_items(root,0,deep || cyclic,mut index,mut log,mut items)
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    let sheet: u64 = 0
+    while it.next(layouts) is .Some(layout) {
+        sheet += 1
+        lint_box_items(layout,sheet,deep || cyclic,mut index,mut log,mut items)
+    }
+    lint_box_walk(root,items,mut index) catch { DrawingError { .. } => { log.complete = false } }
+}
+
+/// The long texts that the entities of each block lay out, found once.
+priv fn lint_block_notes(root: std.json.DocNode,mut index: LintIndex,mut log: LintLog) {
+    if !index.block_notes.is_empty() { return }
+    let blocks = cad_field(root,"blocks")
+    let it = blocks.elems()
+    let i: u64 = 0
+    while it.next(blocks) is .Some(b) {
+        let source = index.ids.contains("source/$i")
+        i += 1
+        if !source { continue }
+        let list = cad_field(b,"entities")
+        let entities = list.elems()
+        let notes: Vec<LintLaid> = []
+        while entities.next(list) is .Some(n) {
+            if lint_unlaid(n) { continue }
+            let kind = lint_str(n,"kind")
+            if kind != "insert" { lint_entity_notes(n,kind,mut index,mut log,mut notes); continue }
+            let id = index.ids.get_cloned("block/${rule_name(lint_str(n,"block"),mut log).key}") ?? continue
+            lint_insert_notes(n,id,mut index,mut notes)
+        }
+        for i in 0..notes.len() { if notes[i].laying == .Masked { notes[i].laying = .Veiled } }
+        index.block_notes.push(move notes)
+    }
+    while index.block_notes.len() < index.blocks.len() { index.block_notes.push([]) }
+}
+
+/// The boxes of the blocks in the cells of tables, which a boxer of their own makes.
+priv struct LintSymbols {
+    filled: Vec<bool> = []
+    laid: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    walks: BlockWalks = BlockWalks { left: 0 }
+}
+
+/// The blocks that the cells of a table hold, each once.
+priv fn lint_table_symbols(n: std.json.DocNode,index: LintIndex,mut log: LintLog) -> Vec<u64> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let names: Vec<str> = []
+    walk_table_blocks(n,mut seen,mut names)
+    let ids: Vec<u64> = []
+    for name in names { ids.push(index.ids.get_cloned("block/${rule_name(name,mut log).key}") ?? continue) }
+    ids
+}
+
+/// What boxing these blocks costs, each placed at the origin by an insert with no values of its
+/// own. One boxed before is known.
+priv fn lint_symbol_work(ids: [u64],fitting: bool,mut index: LintIndex) -> u64 {
+    if ids.len == 0 { return 0 }
+    let state = if fitting { std.mem.replace(mut index.fitted,LintSymbols {}) } else { std.mem.replace(mut index.celled,LintSymbols {}) }
+    if state.filled.is_empty() {
+        state.filled = Vec.filled(index.blocks.len(),false)
+        state.walks.spare = index.most
+    }
+    // The notes it has laid out are its own.
+    let laid = std.mem.replace(mut index.laid,std.mem.replace(mut state.laid,std.BTreeSet.new()))
+    let place = LintPlacing { uneven: false,near: true,matrix: WALK_STILL }
+    let work: u64 = 0
+    for id in ids {
+        if !state.seen.insert(id) { continue }
+        work += index.tolls[id].past
+        for text in index.tolls[id].texts { work += text.1 }
+        if index.tolls[id].long {
+            let notes = std.mem.replace(mut index.tolls[id].notes,[])
+            let out: Vec<LintLaid> = []
+            for own in notes { if !own.text.is_empty() { lint_placed_note(own,own.text,own.length,own.note,place,mut index,mut out) } }
+            index.tolls[id].notes = move notes
+            for note in out { work += lint_laid(note,mut index) }
+        }
+        work += lint_box_fill(mut index,id,mut state.filled)
+        let count = index.counts[id]
+        if count == 0 || count > WALK_FREE+index.most { index.deep_symbol = true }
+        if count != 0 { continue }
+        // Only its inserts decide how often a block of a cycle is worked out again.
+        if index.symbol_spaces.is_empty() {
+            for v in 0..index.blocks.len() {
+                let children: Vec<CadInsert> = []
+                for child in index.edges[v] { children.push(CadInsert { index: child,matrix: WALK_STILL,attrs: cad_empty() }) }
+                index.symbol_spaces.push(CadSpace { box: cad_empty(),children: move children,views: cad_empty(),nested: true,empty: true })
+            }
+        }
+        let before = state.walks.spare
+        if walk_whole(mut state.walks,index.symbol_spaces,id).is_none() { work = WALK_ENDLESS; break }
+        work += before-state.walks.spare
+    }
+    state.laid = std.mem.replace(mut index.laid,move laid)
+    if fitting { index.fitted = move state } else { index.celled = move state }
+    work
+}
+
+/// What the entities of the blocks a block reaches cost, each block of them read once.
+priv fn lint_box_fill(mut index: LintIndex,start: u64,mut filled: Vec<bool>) -> u64 {
+    if filled[start] { return 0 }
+    filled[start] = true
+    let cost: u64 = 0
+    let stack: Vec<u64> = [start]
+    loop {
+        let v = stack.pop() ?? break
+        cost += index.extent_cost[v]
+        for i in 0..index.block_notes[v].len() { cost += lint_laid(index.block_notes[v][i],mut index) }
+        for child in index.edges[v] {
+            if filled[child] { continue }
+            filled[child] = true
+            stack.push(child)
+        }
+    }
+    cost
+}
+
+// Most drawings need no more than the sums. Past the walks, each block is measured once and each
+// placement counts as the box of what its block draws.
+priv fn lint_box_walk(root: std.json.DocNode,items: [LintPlacement],mut index: LintIndex) fails { DrawingError } {
+    let left = index.most
+    let over = index.deep_symbol
+    for item in items {
+        if item.id == WALK_NONE { continue }
+        let count = index.counts[item.id]
+        if count != 0 && count <= WALK_FREE { continue }
+        if count == 0 || count-WALK_FREE > left { over = true; break }
+        left -= count-WALK_FREE
+    }
+    let walks = BlockWalks { left: index.most,spare: index.budget }
+    let blocks: Vec<CadSpace> = []
+    if over {
+        blocks = lint_walk_spaces(root,index,mut walks) catch {
+            DrawingError { .. } => {
+                if !index.table_styles.is_empty() { fail drawing_error("Cannot bound the blocks of these tables") }
+                lint_loose_spaces(root,index)?
+            }
+        }
+    }
+    let scrap = cad_empty()
+    let filled: Vec<bool> = Vec.filled(index.blocks.len(),false)
+    for item in items {
+        // The budget stays what it was before the step that has no room.
+        index.budget = walks.spare
+        let cost = item.cost
+        if item.id != WALK_NONE { cost += lint_box_fill(mut index,item.id,mut filled) }
+        for note in item.notes { cost += lint_laid(note,mut index) }
+        cost += lint_symbol_work(item.symbols,false,mut index)
+        if cost <= walks.spare {
+            walks.spare -= cost
+            if !over || item.id == WALK_NONE { continue }
+            let matrix = item.matrix ?? fail drawing_error("Cannot bound this rotation")
+            if walk_place(mut walks, blocks,CadInsert { index: item.id,matrix,attrs: cad_empty() },mut scrap)? { continue }
+        }
+        let sheet = if item.sheet == 0 { root } else { cad_field(root,"layouts").at(item.sheet-1) ?? fail drawing_error("Missing layout") }
+        let space = if item.sheet == 0 { "model space" } else { "layout ${std.json.encode(cad_str(sheet,"name"))}" }
+        let entity = cad_field(sheet,"entities").at(item.entity) ?? fail drawing_error("Missing entity")
+        index.stopped = "${cad_str(entity,"kind")} #${item.entity} of $space, in the box of what $space draws"
+        return
+    }
+    index.budget = walks.spare
+}
+
+/// What reading a table's cells costs, a unit each and one for each 32 characters.
+priv fn lint_table_cost(n: std.json.DocNode) -> u64 {
+    let columns = cad_field(n,"columns")
+    let rows = cad_field(n,"rows")
+    if !columns.is_array() || !rows.is_array() { return 0 }
+    let width = columns.len()
+    let height = rows.len()
+    if n.get("header").is_some() { height += 1 }
+    if n.get("title").is_some() { height += 1 }
+    if width == 0 || width*height > 100000 { return 0 }
+    let cost = lint_cell_cost(cad_field(n,"title")) + lint_row_cost(cad_field(n,"header"),width)
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) { cost += lint_row_cost(row,width) }
+    cost
+}
+
+priv fn lint_cell_cost(cell: std.json.DocNode) -> u64 {
+    // Few cells have a text long enough to count.
+    if cell.raw_bytes().len < 34 { return 1 }
+    1 + lint_units16(cell.as_str() ?? lint_str(cell,"text"))/32
+}
+
+priv fn lint_row_cost(row: std.json.DocNode,width: u64) -> u64 {
+    if !row.is_array() { return 0 }
+    let cost: u64 = 0
+    let it = row.elems()
+    for _ in 0..width { cost += lint_cell_cost(it.next(row) ?? break) }
+    cost
+}
+
+/// Leaves a drawing to the reference where work that is only bounded here could have stopped it
+/// sooner: a note laid out again, or the blocks of a table's cells.
+priv fn lint_settled(root: std.json.DocNode,index: LintIndex,mut log: LintLog) {
+    let work = index.loose
+    if index.unsound && !index.table_styles.is_empty() { work += 2*lint_cell_work(root,index,mut log) }
+    if work > index.budget { log.complete = false }
+}
+
+/// The most that boxing the blocks of the tables' cells by themselves costs.
+priv fn lint_cell_work(root: std.json.DocNode,index: LintIndex,mut log: LintLog) -> u64 {
+    let names = walk_cell_blocks(root)
+    if names.is_empty() { return 0 }
+    let work: u64 = 0
+    for cost in index.extent_cost { work += cost }
+    for notes in index.block_notes { for note in notes { work += note.length } }
+    let walks = BlockWalks { left: 0,spare: index.most }
+    let blocks: Vec<CadSpace> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for name in names {
+        let id = index.ids.get_cloned("block/${rule_name(name,mut log).key}") ?? continue
+        if !seen.insert(id) { continue }
+        work += index.tolls[id].past
+        for text in index.tolls[id].texts { work += text.1 }
+        if index.counts[id] != 0 { continue }
+        // Only the inserts decide how often a block of a cycle is worked out again.
+        if blocks.is_empty() {
+            for v in 0..index.blocks.len() {
+                let children: Vec<CadInsert> = []
+                for child in index.edges[v] { children.push(CadInsert { index: child,matrix: WALK_STILL,attrs: cad_empty() }) }
+                blocks.push(CadSpace { box: cad_empty(),children: move children,views: cad_empty(),nested: true,empty: true })
+            }
+        }
+        if walk_whole(mut walks, blocks, id).is_none() { return WALK_ENDLESS }
+    }
+    work + index.most-walks.spare
+}

@@ -1,0 +1,177 @@
+// One synchronous instruction at a time. A refusal is data the edit may
+// catch. An unsupported request declines before the host mutates anything.
+namespace tsdraft
+
+priv fn rk_fail(message:str) -> DrawingError { drawing_error("revision-kit/$message") }
+priv fn rk_layout(name:str) -> str { author_fold(name,AUTHOR_LAYOUT_FOLDS) }
+
+
+priv fn rk_entity(root:std.json.DocNode,at:LeLocation) -> str fails { DrawingError } {
+    let field=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+    if at.owner is .Some(cursor) {
+        let group=if at.space=="block" { "blocks" } else { "layouts" }
+        return standard_raw(le_node(cad_field(le_node(cad_field(root,group),cursor)?,field),at.cursor)?)
+    }
+    standard_raw(le_node(cad_field(cad_field(root,"model"),field),at.cursor)?)
+}
+
+priv fn rk_revision(n:std.json.DocNode) -> str fails { DrawingError } {
+    let r=n.get("value") ?? n
+    if n.get("value").is_none() || !r.is_object() {
+        fail rk_fail("revision: the record is an object, such as { number, date, description, by }")
+    }
+    let number=cad_str(r,"number")
+    if number.is_empty() || lint_units16(number)>64 { fail rk_fail("revision: number is 1 to 64 characters, such as \"2\" or \"B\"") }
+    for field in ["date","description","by","layer"] {
+        if r.get(field) is .Some(v) && !v.is_str() { fail rk_fail("revision: $field is a string") }
+    }
+    if r.get("delta") is .Some(v) && !v.is_object() { fail rk_fail("revision: delta is an object, such as { block, tag }") }
+    if n.get("current") is .Some(c) && cad_str(c,"number")!=number {
+        fail rk_fail("revision: the edit is of revision ${rp_raw(c,"number")}; an edit makes one revision")
+    }
+    "{\"number\":${std.json.encode(number)}}"
+}
+
+priv fn rk_handles(mut ask:DxJson,read:std.json.DocNode,a:std.json.DocNode,o:std.json.DocNode,layout:str) fails { DrawingError } {
+    if a.len()==0 { fail rk_fail("cloud: around names no handle, so there is nothing to cloud") }
+    if a.len()>100000 { fail rk_fail("cloud: around names more than 100000 handles") }
+    let ix=le_index(read)?
+    let models:Vec<str> = []
+    let paper:Vec<str> = []
+    let layouts:Vec<str> = []
+    let seen:std.Set<str> = std.Set.new()
+    let it=a.elems()
+    while it.next(a) is .Some(v) {
+        let s=v.as_str() ?? fail rk_fail("cloud: around holds a value that is not a handle string")
+        if !edit_handle(v) { fail rk_fail("cloud: ${edit_quoted(s)} is not a handle") }
+        let h=dx_key(s)
+        let i=ix.handles.get_cloned(h) ?? fail rk_fail("cloud: the read holds no entity $h")
+        let at=ix.records[i]
+        if at.kind=="picture" { fail rk_fail("cloud: $h is part of a dimension's or a table's picture: cloud ${at.parent}") }
+        if at.kind=="unread" {
+            let item=read_document(rk_entity(read,at)?)?
+            let kind=cad_str(item.root(),"kind")
+            fail rk_fail("cloud: $h is a $kind, whose extent tsdraft does not read: give a window")
+        }
+        if at.space=="model" { models.push(move h); continue }
+        let owner=le_node(cad_field(read,if at.space=="block" { "blocks" } else { "layouts" }),at.owner ?? fail drawing_error("Missing space"))?
+        let name=cad_str(owner,"name")
+        if at.space=="block" { fail rk_fail("cloud: $h is inside the block ${std.json.encode(name)}: cloud the insert") }
+        if !seen.contains(name) { let _=seen.insert(name.clone()); layouts.push(std.json.encode(name)) }
+        paper.push(move h)
+    }
+    if !paper.is_empty() {
+        if cad_bool(o,"model") { fail rk_fail("cloud: ${paper[0]} is on the paper of ${layouts[0]}, not in model space") }
+        if layouts.len()>1 { fail rk_fail("cloud: the handles are on different layouts, ${std.text.join(layouts," and ")}: draw a cloud on each sheet") }
+        if !layout.is_empty() && std.json.encode(layout)!=layouts[0] {
+            fail rk_fail("cloud: ${paper[0]} is on the layout ${layouts[0]}, not ${rp_raw(o,"layout")}")
+        }
+        if layout.is_empty() { ask.put("layout",layouts[0]) }
+    }
+    ask.put("model",std.json.encode(models))
+    ask.put("paper",std.json.encode(paper))
+}
+
+priv fn rk_cloud(n:std.json.DocNode,r:std.json.DocNode,read:std.json.DocNode,o:std.json.DocNode) -> str fails { DrawingError } {
+    if !o.is_object() { fail rk_fail("cloud: options is an object, such as { layout }") }
+    let model=cad_bool(o,"model")
+    let selected=o.get("layout").is_some()
+    if model && selected { fail rk_fail("cloud: give layout or model, not both") }
+    if selected && !cad_field(o,"layout").is_str() { fail rk_fail("cloud: layout is the name of one of the file's layouts") }
+    for key in ["arc","offset"] {
+        if o.get(key).is_some() && cad_num(o,key)<=0.0 { fail rk_fail("cloud: $key is a length above 0") }
+    }
+    let layout=""
+    if selected {
+        let l=q_layout(cad_field(read,"layouts"),cad_str(o,"layout")) ?? fail rk_fail("cloud: the file has no layout ${rp_raw(o,"layout")}")
+        layout=cad_str(l,"name")
+    }
+    let ask=DxJson {}
+    let a=cad_field(n,"around")
+    if a.is_array() { rk_handles(mut ask,read,a,o,layout)? }
+    else {
+        let w=cad_field(a,"window")
+        let bad="cloud: around is a list of handles or { window: [[x, y], [x, y]] }"
+        if !w.is_array() || w.len()!=2 { fail rk_fail(bad) }
+        let it=w.elems()
+        let b=ReadBox {}
+        while it.next(w) is .Some(p) {
+            if !model_tuple(p,2) { fail rk_fail(bad) }
+            b.point(cad_pair(p))
+        }
+        if b.x0==b.x1 || b.y0==b.y1 { fail rk_fail("cloud: the window encloses no area") }
+        if !model && !selected { fail rk_fail("cloud: a window is in the space the cloud is drawn in: give layout, or model: true") }
+        ask.put("box",rk_box_json(b))
+    }
+    if selected { ask.text("layout",layout) }
+    if cad_bool(n,"badRoute") { fail rk_fail("cloud: route is a function from the target to an outline") }
+    let result=DxJson {}
+    result.text("layer",rk_layer_of(n,read,r,"cloud")?)
+    let i=cad_num(n,"count").to_u64()+1
+    result.text("id","${le_cloud_prefix(cad_str(r,"number"))}$i")
+    result.put("ask",ask.json())
+    result.json()
+}
+
+priv fn rk_cloud_id(a:std.json.DocNode) -> str {
+    let c=a.get("cloud") ?? return "null"
+    if c.is_str() { standard_raw(c) } else { rp_raw(c,"id","null") }
+}
+
+priv fn rk_delta(n:std.json.DocNode,r:std.json.DocNode,read:std.json.DocNode,o:std.json.DocNode) -> str fails { DrawingError } {
+    if !o.is_object() { fail rk_fail("delta: options is an object, such as { layout }") }
+    let a=n.get("at") ?? fail rk_fail("delta: at is a point [x, y] or { cloud }")
+    if !a.is_array() && !a.is_object() { fail rk_fail("delta: at is a point [x, y] or { cloud }") }
+    let block=rk_block(read,cad_field(read,"blocks"),r)?
+    let _=rk_tag(block,r)?
+    if a.is_array() {
+        if !model_tuple(a,2) { fail rk_fail("delta: at is a point [x, y] of finite numbers") }
+        if !cad_bool(o,"model") && o.get("layout").is_none() {
+            fail rk_fail("delta: a point is in the space the delta goes in: give layout, or model: true")
+        }
+        if o.get("layout") is .Some(l) {
+            if !l.is_str() { fail rk_fail("delta: layout is the name of one of the file's layouts") }
+            if q_layout(cad_field(read,"layouts"),cad_str(o,"layout")).is_none() { fail rk_fail("delta: the file has no layout ${standard_raw(l)}") }
+        }
+    } else {
+        let id=rk_cloud_id(a)
+        let ids=cad_field(n,"ids")
+        let it=ids.elems()
+        let ok=false
+        while it.next(ids) is .Some(v) { if standard_raw(v)==id { ok=true; break } }
+        if !ok { fail rk_fail("delta: $id is no cloud this edit drew") }
+    }
+    if o.get("scale").is_some() && cad_num(o,"scale")<=0.0 { fail rk_fail("delta: scale is a number above 0") }
+    "{\"layer\":${std.json.encode(rk_layer_of(n,read,r,"delta")?)}}"
+}
+
+priv fn rk_answer(n:std.json.DocNode) -> str fails { DrawingError } {
+    let op=cad_str(n,"op")
+    if op=="revision" { return rk_revision(n)? }
+    if op=="outline" { return rk_outline(n)? }
+    let r=n.get("current") ?? fail rk_fail("${op}: declare the revision first, with e.revision({ number, date, description, by })")
+    let read=cad_field(n,"read")
+    let options=cad_field(n,"options")
+    match op {
+        "cloud"=>rk_cloud(n,r,read,options)?,
+        "delta"=>rk_delta(n,r,read,options)?,
+        "row"=>rk_row(n,r,read)?,
+        "plans"=>rk_plans(n,read,options)?,
+        "insert"=>rk_insert(n,r,read,options)?,
+        _=>fail drawing_error("Unknown revision instruction")
+    }
+}
+
+@export("tsdraft_revision_kit")
+pub fn revision_kit_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len>67108864 || out.len<4 { return 0 }
+    let doc=read_document(std.text.from_utf8_slice(input) ?? return 0) ?? return 0
+    let reply=rk_answer(doc.root()) catch {
+        DrawingError { message } => {
+            if !message.starts_with("revision-kit/") { return 0 }
+            eb_problem(message[13..message.len()])
+        }
+    }
+    if reply.len()>67108864 { return 0 }
+    export_bytes(reply,mut out)
+}

@@ -1,0 +1,170 @@
+// A diagnostic refers to the first space with the exact name, and to
+// an index in the drawing that was actually shown. Resolve those indexes
+// in one walk, even for many diagnostics about a single entity.
+namespace tsdraft
+
+priv struct OmitIndex {
+    priv spaces: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    priv targets: Map<str,u64> = Map.new()
+    priv details: Vec<str> = [""]
+    priv slots: Vec<u64> = []
+    priv selected: Vec<str> = []
+    priv selections: Vec<u64> = []
+    priv left: u64 = 500000
+}
+
+priv fn omit_target(d: std.json.DocNode, mut index: OmitIndex) -> u64 {
+    let view = cad_field(d,"viewport").as_u64()
+    let number = view ?? (cad_field(d,"entity").as_u64() ?? return 0)
+    let key = "m"
+    if view.is_none() && d.get("block") is .Some(b) { key = "b${b.as_str() ?? return 0}" }
+    else if d.get("layout") is .Some(l) { key = "l${l.as_str() ?? return 0}" }
+    else if view.is_some() { return 0 }
+    let id = index.spaces.get_cloned(key) ?? {
+        let next = index.spaces.len()+1
+        index.spaces.insert(move key,next)
+        next
+    }
+    let target = if view.is_some() { "v$id/$number" } else { "e$id/$number" }
+    if index.targets.get_cloned(target) is .Some(i) { return i }
+    let slot = index.details.len()
+    index.targets.insert(move target,slot)
+    index.details.push("")
+    slot
+}
+
+priv fn omit_scan(space: std.json.DocNode, key: str, units: str, mut index: OmitIndex) fails { DrawingError } {
+    // A second space with the same name cannot shadow the first.
+    let id = index.spaces.remove(key) ?? return
+    let entities = cad_field(space,"entities")
+    let it = entities.elems()
+    let i = 0u64
+    while it.next(entities) is .Some(e) {
+        if index.left == 0 { fail drawing_error("Too many drawing entities to annotate") }
+        index.left -= 1
+        let found = index.targets.get_cloned("e$id/$i")
+        i += 1
+        let slot = found ?? continue
+        if e.is_null() || std.bytes.eq(e.raw_bytes(),OMIT_EMPTY) { continue }
+        if !e.is_object() { fail drawing_error("Expected a drawing entity") }
+        index.selected.push(standard_raw(e))
+        index.selections.push(slot)
+    }
+    if !key.starts_with("l") { return }
+    let (paper,_,_) = rule_paper(cad_str(space,"paper"))
+    if paper.is_empty() { return }
+    let views = cad_field(space,"viewports")
+    let scan = views.elems()
+    i = 0
+    while scan.next(views) is .Some(v) {
+        if index.left == 0 { fail drawing_error("Too many viewports to annotate") }
+        index.left -= 1
+        let found = index.targets.get_cloned("v$id/$i")
+        i += 1
+        let slot = found ?? continue
+        index.details[slot] = omit_viewport(v,paper,units) ?? ""
+    }
+}
+
+// viewportBox ignores an invalid view. Layer, border and plot metadata
+// do not affect the paper rectangle, even when they triggered the error.
+priv fn omit_viewport(view: std.json.DocNode, paper: str, units: str) -> str fails { DrawingError } {
+    if !lint_has(["in","ft","mm","cm","m"],units) { return "" }
+    let fields = rp_fields(view,["corner","center","twist","ratio","width","height","frozenLayers"])
+    let request = read_json("{\"paper\":\"$paper\",\"units\":\"$units\"$fields}")?
+    let value = read_json(lya_view(request.root(),false)?)?
+    let n = value.root()
+    if n.get("problem").is_some() { return "" }
+    let c = cad_point(n,"paperCenter")
+    let x = cad_num(n,"width")/2.0
+    let y = cad_num(n,"height")/2.0
+    let a = lya_point(GeoPoint { x:c.x-x,y:c.y-y })?
+    let b = lya_point(GeoPoint { x:c.x+x,y:c.y+y })?
+    "\"bounds\":{\"min\":$a,\"max\":$b}"
+}
+
+// Exactly the same zero-margin frame as toSVG followed by framed(). The
+// SVG viewBox rounds the origin and span independently, then flips Y.
+priv fn omit_bounds(box: GeoBox) -> str fails { DrawingError } {
+    if box.low.x > box.high.x { return "{\"min\":[0,0],\"max\":[1,1]}" }
+    let frame = frame_patch(CliFrameBox {
+        x:svg_written(cad_round(box.low.x))?,y:svg_written(cad_round(-box.high.y))?,
+        w:svg_written(box.high.x-box.low.x)?,h:svg_written(box.high.y-box.low.y)?
+    })?
+    "{\"min\":[${model_number(frame.min.x)},${model_number(frame.min.y)}],\"max\":[${model_number(frame.max.x)},${model_number(frame.max.y)}]}"
+}
+
+// Put all selected items in model space once. The SVG measurement pass
+// records an independent box per top-level entity. Generated symbols of
+// tables and leaders have their own boxes and also belong to their parent.
+priv fn omit_measure(root: std.json.DocNode, refs: std.json.DocNode, mut index: OmitIndex) fails { DrawingError } {
+    if index.selected.is_empty() { return }
+    let source = DxJson {}
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        if !f.key_eq("layouts") && !f.key_eq("entities") { source.put(f.key_str(),standard_raw(f.value)) }
+    }
+    source.array("entities",index.selected)
+    let text = source.json()
+    let model = decode_model(text) ?? fail drawing_error("Cannot measure malformed drawing entities")
+    let n = model.root()
+    if refs.len() > 0 { export_refs(refs,0,true)? }
+    let library: Vec<Scene> = []
+    let scene = scene_plan(n,refs,0,mut library,SceneOptions {})?
+    scene.authored_svg = true
+    // Show hidden, frozen and non-plot layers of the drawing, leaving the
+    // referenced drawings' own visibility unchanged.
+    let layers = cad_field(n,"layers")
+    let scan = layers.elems()
+    while scan.next(layers) is .Some(layer) {
+        let key = author_key(cad_str(layer,"name"))
+        let shown = scene.layers.get_cloned(key) ?? continue
+        shown.off = false
+        shown.frozen = false
+        scene.layers.insert(move key,move shown)
+    }
+    let pass = ScenePass { media:scene_media(n) }
+    let look = SceneLook { measure:true,dash:cad_num(n,"linetypeScale",1.0) }
+    let all = cad_empty()
+    scene_entities(mut pass,n,n,scene,n,scene,refs,library,look,ScenePlace {},mut all)?
+    if pass.boxes.len() != index.selected.len() { fail drawing_error("Incomplete diagnostic extents") }
+    let list = cad_field(n,"entities")
+    let it = list.elems()
+    for i in 0..pass.boxes.len() {
+        let e = it.next(list) ?? fail drawing_error("Missing diagnostic entity")
+        let item = pass.boxes[i]
+        let bounds = item.bounds
+        for j in item.first..item.first+item.count { scene_merge(mut bounds,pass.symbols[j].bounds) }
+        let details = DxJson {}
+        details.text("kind",cad_str(e,"kind"))
+        details.text("layer",cad_str(e,"layer"))
+        details.put("bounds",omit_bounds(bounds)?)
+        index.details[index.selections[i]] = details.fields
+    }
+}
+
+priv fn omit_locations(list: std.json.DocNode, root: std.json.DocNode, refs: std.json.DocNode) -> OmitIndex fails { DrawingError } {
+    if !root.is_object() || !refs.is_object() { fail drawing_error("Expected drawing and xref objects") }
+    let index = OmitIndex {}
+    let scan = list.elems()
+    while scan.next(list) is .Some(d) {
+        let slot = omit_target(d,mut index)
+        index.slots.push(slot)
+    }
+    if index.targets.len() == 0 { return move index }
+    let units = cad_str(root,"units")
+    omit_scan(root,"m",units,mut index)?
+    for field in ["blocks","layouts"] {
+        let spaces = cad_field(root,field)
+        let it = spaces.elems()
+        while it.next(spaces) is .Some(n) {
+            if index.left == 0 { fail drawing_error("Too many drawing spaces to annotate") }
+            index.left -= 1
+            let name = cad_field(n,"name").as_str() ?? continue
+            let key = if field == "blocks" { "b$name" } else { "l$name" }
+            omit_scan(n,key,units,mut index)?
+        }
+    }
+    omit_measure(root,refs,mut index)?
+    move index
+}

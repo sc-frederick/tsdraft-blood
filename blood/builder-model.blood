@@ -1,0 +1,154 @@
+// A checked, immutable drawing snapshot. Keep its original JSON and parsed
+// document together so exports do not depend on the builder or its lifetime.
+namespace tsdraft
+
+pub struct DrawingModel {
+    priv doc: std.json.Doc
+}
+
+/// Shared display settings. Paper geometry comes from each selected layout.
+/// A view specifies [left, bottom, right, top] in drawing units.
+pub struct RenderOptions {
+    pub file: str = ""
+    pub by_name_only: bool = false
+    pub draw_no_plot: bool = false
+    pub plot_transparency: bool = false
+    pub stroke_width: f64 = 1.0
+    pub margin: Option<f64> = .None
+    pub view: Option<[f64;4]> = .None
+    pub ink: Option<Rgb> = .None
+    pub background: Option<Rgb> = .None
+}
+
+/// References and assets are explicit JSON maps in the same format as the
+/// standalone command. No path is opened implicitly by a rendering operation.
+pub struct RenderFiles {
+    pub xrefs: str = "{}"
+    pub assets: str = ""
+}
+
+pub struct PdfOptions {
+    pub layouts: Vec<str> = []
+    pub title: Option<str> = .None
+    pub compress: bool = false
+    pub render: RenderOptions = RenderOptions {}
+}
+
+/// The input can be dropped or reused immediately. Validation covers both the
+/// drawing format and the drawing rules, including the selected DXF version.
+pub fn DrawingModel.from_json(move text: str) -> DrawingModel from {} fails { DrawingError } {
+    let doc = std.json.Doc.new()
+    model_read_checked(mut doc,text)?
+    DrawingModel { doc:move doc }
+}
+
+pub fn DrawingBuilder.into_model(move d: DrawingBuilder) -> DrawingModel from {} fails { DrawingError } {
+    let doc = std.json.Doc.new()
+    let text = d.build()?
+    model_read_checked(mut doc,text)?
+    DrawingModel { doc:move doc }
+}
+
+priv fn model_read_checked(mut doc: std.json.Doc,text: str) fails { DrawingError } {
+    if text.len() > DRAWING_BYTES { fail drawing_error("Expected a drawing up to 16 MiB for native checks") }
+    doc.parse_into_with(text,std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { at, expected, .. } => {
+            fail drawing_error("The JSON cannot be parsed: expected $expected at byte $at")
+        }
+    }
+    let problems = validate_model(doc)
+    if !problems.is_empty() { fail drawing_error(problems[0]) }
+    export_check(doc)?
+}
+
+/// The unchanged format-0 representation, borrowed for the life of the model.
+pub fn DrawingModel.json(d: DrawingModel) -> [u8] from { d } { d.doc.raw() }
+
+pub fn DrawingModel.lint(d: DrawingModel) -> LintResult { lint_decoded(d.doc) }
+
+pub fn DrawingModel.inspect(d: DrawingModel) -> str fails { DrawingError } {
+    inspect_model(d.doc)?
+}
+
+pub fn DrawingModel.inspect_dimensions(d: DrawingModel) -> str fails { DrawingError } {
+    inspect_dimensions_model(d.doc)?
+}
+
+pub fn DrawingModel.to_dxf(d: DrawingModel) -> str fails { DrawingError } {
+    if cad_str(d.doc.root(),"dxf") == "R12" {
+        let bytes = Drawing.from_json(d.json())?.to_dxf_r12()?
+        let text = std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected UTF-8 R12 output")
+        return text.clone()
+    }
+    model_dxf(d.doc)?
+}
+
+/// A checked R2018 model has already passed the drawing rules. R12
+/// models need those rules applied with the target version as well.
+pub fn DrawingModel.lint_dwg(d: DrawingModel) -> LintResult fails { DrawingError } {
+    if cad_str(d.doc.root(),"dxf") == "R12" { return lint_dwg_decoded(d.doc)? }
+    dwg_refusals(d.doc.root())?
+}
+
+/// Apply the independent DWG rules before writing an AC1032 container.
+pub fn DrawingModel.to_dwg(d: DrawingModel) -> Vec<u8> fails { DrawingError } {
+    dwg_require(d.lint_dwg()?)?
+    let bytes = dwg_document(d.doc)?
+    bytes.into_vec()
+}
+
+priv fn render_color(c: Rgb) -> str {
+    let rgb = (c.red.to_u64()<<16) | (c.green.to_u64()<<8) | c.blue.to_u64()
+    "#${std.text.fmt_hex_u64(rgb,6)}"
+}
+
+priv fn render_scene(o: RenderOptions) -> SceneOptions fails { DrawingError } {
+    let s = SceneOptions { file:o.file.clone(), by_name:o.by_name_only, draw_no_plot:o.draw_no_plot,
+        transparency:o.plot_transparency, stroke:o.stroke_width, margin:o.margin }
+    if !s.stroke.is_finite() { fail drawing_error("Expected a finite SVG strokeWidth") }
+    if o.margin is .Some(margin) && !margin.is_finite() { fail drawing_error("Expected a finite SVG margin") }
+    if o.ink is .Some(c) { s.ink = render_color(c) }
+    if o.background is .Some(c) { s.background = render_color(c) }
+    if o.view is .Some(v) { s.view = .Some(scene_checked_window(v)?) }
+    s
+}
+
+priv fn RenderFiles.references(files: RenderFiles) -> std.json.Doc from { files } fails { DrawingError } {
+    if files.xrefs.len() > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
+    let refs = std.json.Doc.parse_with(files.xrefs,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Invalid xref JSON")
+    export_refs(refs.root(),1,true)?
+    refs
+}
+
+priv fn render_resources(files: RenderFiles) -> Option<std.json.Doc> from { files } fails { DrawingError } {
+    if files.assets.is_empty() { return .None }
+    if files.assets.len() > 67108864 { fail drawing_error("Expected an asset object up to 64 MiB") }
+    .Some(export_assets(files.assets)?)
+}
+
+pub fn DrawingModel.to_svg(d: DrawingModel, layout: Option<str> = .None, options: RenderOptions = RenderOptions {},
+    files: RenderFiles = RenderFiles {}) -> str fails { DrawingError } {
+    let refs = files.references()?
+    let assets = render_resources(files)?
+    model_svg_with_refs(d.doc,layout,refs,assets,render_scene(options)?)?
+}
+
+/// An empty layout list plots every sheet in drawing order.
+pub fn DrawingModel.to_pdf(d: DrawingModel, options: PdfOptions = PdfOptions {},
+    files: RenderFiles = RenderFiles {}) -> Vec<u8> fails { DrawingError } {
+    if options.layouts.len() > 4096 { fail drawing_error("Expected at most 4096 PDF sheets") }
+    let refs = files.references()?
+    let assets = render_resources(files)?
+    let plot = Plotter { compress:options.compress, title:options.title.clone() }
+    if assets is .Some(given) && given.root().get("fonts") is .Some(map) { plot.font_files(map)? }
+    model_plot(d.doc,options.layouts,refs,mut plot,assets,render_scene(options.render)?)?
+    plot.finish()?
+}
+
+/// Render model space and every paper layout together. For a cropped view use to_svg.
+pub fn DrawingModel.pictures(d: DrawingModel, options: RenderOptions = RenderOptions {},
+    files: RenderFiles = RenderFiles {}) -> DrawingPictures fails { DrawingError } {
+    let refs = files.references()?
+    let assets = render_resources(files)?
+    drawing_pictures(d.doc,refs,assets,render_scene(options)?)?
+}

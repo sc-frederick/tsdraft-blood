@@ -1,0 +1,147 @@
+// A CTB stores one zero-based plot_style record per indexed color.
+// A gray of 256 means the file has no usable pen for that index.
+namespace tsdraft
+
+@derive(Copy)
+priv struct LePen {
+    color:Option<i64> = .None
+    screen:Option<i64> = .None
+    policy:Option<i64> = .None
+}
+
+priv fn le_shade(color:u64,screen:u64) -> u64 {
+    let gray=(299*((color>>16)&255)+587*((color>>8)&255)+114*(color&255))/1000
+    (25500-(255-gray)*screen+50)/100
+}
+
+priv fn le_pen_gray(p:LePen,index:u64) -> u64 {
+    let screen=p.screen ?? return 256
+    let policy=p.policy ?? return 256
+    if screen<0 || screen>100 || policy<0 || policy>7 { return 256 }
+    let rgb=0u64
+    if (policy&4)!=0 {
+        let color=p.color ?? return 256
+        if color< -2147483648 || color>4294967295 || ((color>>24)&255)!=255 { return 256 }
+        rgb=(color&16777215).to_u64()
+    } else {
+        let table=if (policy&2)!=0 { "Grayscale.ctb" } else { "acad.ctb" }
+        let ink=scene_ink(SceneLook { table },index)
+        rgb=rw_dxf_hex(ink[1..ink.len()]) ?? return 256
+    }
+    le_shade(rgb,screen.to_u64())
+}
+
+priv fn le_decimal(text:str,digits:u64) -> Option<i64> {
+    let start=if digits==10 && text.starts_with("-") { 1u64 } else { 0u64 }
+    if text.len()<=start || text.len()>digits+start { return .None }
+    for i in start..text.len() { if text.byte(i)<'0' || text.byte(i)>'9' { return .None } }
+    .Some(std.num.parse_i64(text) ?? return .None)
+}
+
+priv fn le_table(data:str) -> Option<Vec<u64>> {
+    let values:Vec<u64> = Vec.filled(256,256)
+    let seen:Vec<bool> = Vec.filled(256,false)
+    let styles=false
+    let section=false
+    let depth=0u64
+    let index=0u64
+    let pen=LePen {}
+    let at=0u64
+    while at<data.len() {
+        let end=data.find_from("\n",at) ?? data.len()
+        let line=def_trim(data[at..end])
+        at=end+1
+        if line.is_empty() { continue }
+        if line=="}" {
+            if depth==0 { return .None }
+            if section && depth==2 { values[index]=le_pen_gray(pen,index) }
+            depth-=1
+            if depth==0 { section=false }
+            continue
+        }
+        // A string after '=' extends to the end of the physical line.
+        // Its braces cannot open or close a style record.
+        let eq=line.find("=") ?? line.len()
+        if eq<line.len() {
+            if !section || depth!=2 { continue }
+            let key=def_trim(line[0..eq])
+            if key!="color" && key!="screen" && key!="color_policy" { continue }
+            let value=le_decimal(def_trim(line[eq+1..line.len()]),10) ?? return .None
+            if key=="color" {
+                if pen.color.is_some() { return .None }
+                pen.color=.Some(value)
+            } else if key=="screen" {
+                if pen.screen.is_some() { return .None }
+                pen.screen=.Some(value)
+            } else {
+                if pen.policy.is_some() { return .None }
+                pen.policy=.Some(value)
+            }
+            continue
+        }
+        if !line.ends_with("{") || depth>=8 { return .None }
+        let key=def_trim(line[0..line.len()-1])
+        if depth==0 {
+            section=key=="plot_style"
+            if section && styles { return .None }
+            if section { styles=true }
+        } else if section {
+            if depth!=1 { return .None }
+            index=(le_decimal(key,3) ?? return .None).to_u64()+1
+            if index>255 || seen[index] { return .None }
+            seen[index]=true
+            pen=LePen {}
+        }
+        depth+=1
+    }
+    if depth!=0 { return .None }
+    .Some(move values)
+}
+
+priv fn le_ctb(bytes:[u8]) -> Option<Vec<u64>> {
+    if bytes.len()<=60 || bytes.len()>1048576 { return .None }
+    if !std.bytes.eq(bytes[0..48],b"PIAFILEVERSION_2.0,CTBVER1,compress\r\npmzlibcodec") { return .None }
+    let size=std.bytes.load_u32_le(bytes,52).to_u64()
+    if size==0 || size>2097152 || std.bytes.load_u32_le(bytes,56).to_u64()!=bytes.len()-60 { return .None }
+    if std.compress.deflate.adler32(bytes[60..])!=std.bytes.load_u32_le(bytes,48) { return .None }
+    let raw:Vec<u8> = []
+    let opts=std.compress.deflate.Options { max_out:size }
+    if (try std.compress.deflate.inflate_zlib_consumed_into(bytes[60..],opts,mut raw)).is_err() || raw.len()!=size { return .None }
+    le_table(dx_ansi(raw))
+}
+
+// Project tables take precedence even when damaged. Only tables actually
+// used for indexed colors count toward the sixteen-table decode budget.
+priv fn le_project_gray(mut o:LeOptions,key:str,color:u64) -> u64 fails { DrawingError } {
+    if color>255 { return 256 }
+    if o.loaded.get_cloned(key) is .Some(i) { return o.grays[i][color] }
+    if o.grays.len()>=16 { return 256 }
+    let encoded=o.supplied.get_view(key) ?? return 256
+    let values:Vec<u64> = []
+    if encoded.len()<=1398104 {
+        let bytes=std.enc.base64_decode_vec(encoded,.Standard) ?? fail drawing_error("Invalid plot table encoding")
+        values=le_ctb(bytes) ?? []
+    }
+    if values.is_empty() { values=Vec.filled(256,256) }
+    let gray=values[color]
+    o.loaded.insert(key.clone(),o.grays.len())
+    o.grays.push(move values)
+    gray
+}
+
+test "plot styles keep string contents opaque and reject duplicate indices" {
+    let grays=le_table("""
+        description="sample {
+        plot_style{
+          001{
+            name="} screen=50
+            color_policy=5
+            color=-16777216
+            screen=20
+          }
+        }
+        """) ?? fail drawing_error("Missing grays")
+    assert grays[2]==204 && grays[1]==256
+    assert le_table("plot_style{\n0{\n}\n00{\n}\n}").is_none()
+    assert le_table("plot_style{\n0{\ncolor=+3\n}\n}").is_none()
+}

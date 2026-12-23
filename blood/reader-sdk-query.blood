@@ -1,0 +1,272 @@
+namespace tsdraft
+
+/// Query unexpanded source entities, including geometry on hidden layers.
+/// A block query searches the definition once, independent of its inserts.
+pub enum ReadSpace { Model, Layout(str), Block(str) }
+
+pub struct EntityQuery {
+    pub space: ReadSpace = .Model
+    pub layer: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub handle: Option<str> = .None
+    /// Return at most this many matches in file order.
+    pub limit: u64 = 100000
+}
+
+/// XLINE is a Ray with both=true. Modeler kinds share 3D edge types.
+/// Text includes both one-line and paragraph labels. Use view() on the
+/// Multileader payload to borrow the record without copying its shafts.
+/// Other preserves the complete source record for unrecognized kinds.
+pub enum ReadGeometry {
+    Line(Point,Point),
+    Circle(Point,f64),
+    Arc(Point,f64,f64,f64),
+    Polyline(ReadPath),
+    Text(ReadLabel),
+    Insert(ReadPlacement),
+    Point(ReadPoint),
+    Ray(ReadRay),
+    Mline(ReadMline),
+    Solid(ReadSolid),
+    Ellipse(ReadEllipse),
+    Spline(ReadSpline),
+    Wipeout(Vec<Point>),
+    Hatch(ReadHatch),
+    Image(ReadImage),
+    Underlay(ReadUnderlay),
+    OleFrame(ReadOleFrame),
+    Modeler(ReadModeler),
+    Table(ReadTable),
+    Dimension(ReadDimension),
+    Leader(ReadLeader),
+    // Keep the largest record off the inline storage of every line.
+    Multileader(std.Box<ReadMultileader>),
+    Other(str)
+}
+
+/// One retained record. An empty handle means the source has no handle.
+/// The kind distinguishes records sharing geometry, such as text and mtext.
+pub struct ReadEntity {
+    pub handle: str
+    pub kind: str
+    pub layer: str
+    pub geometry: ReadGeometry
+    pub pen: ReadPen = ReadPen {}
+    pub mark: Option<std.Box<ReadMark>> = .None
+}
+
+priv fn sdk_shape(e: std.json.DocNode, kind: str) -> ReadGeometry {
+    match kind {
+        "line" => .Line(sdk_point(e,"from"),sdk_point(e,"to")),
+        "circle" => .Circle(sdk_point(e,"center"),cad_num(e,"radius")),
+        "arc" => .Arc(sdk_point(e,"center"),cad_num(e,"radius"),cad_num(e,"start"),cad_num(e,"end")),
+        "polyline" => .Polyline(sdk_path(e)),
+        "text" | "mtext" => .Text(sdk_label(e,kind)),
+        "insert" => .Insert(sdk_insert_geometry(e)),
+        "point" => .Point(ReadPoint { at:sdk_point(e,"at"), rotation:sdk_number(e,"rotation") }),
+        "ray" => .Ray(ReadRay { at:sdk_point(e,"at"), direction:sdk_point(e,"direction"), both:cad_bool(e,"both") }),
+        "mline" => .Mline(ReadMline { elements:sdk_paths(e,"elements"), closed:cad_bool(e,"closed") }),
+        "solid" => .Solid(ReadSolid { points:sdk_points(e,"points"), trace:cad_bool(e,"trace") }),
+        "ellipse" => .Ellipse(sdk_ellipse(e)),
+        "spline" => .Spline(sdk_spline(e)),
+        "wipeout" => .Wipeout(sdk_points(e,"points")),
+        "hatch" => .Hatch(sdk_hatch(e)),
+        "image" => .Image(sdk_image(e)),
+        "underlay" => .Underlay(sdk_underlay(e)),
+        "ole-frame" => .OleFrame(sdk_ole(e)),
+        "3dsolid" | "region" | "body" => .Modeler(ReadModeler {
+            edges:sdk_analytic_edges(e), edges_unread:sdk_count(e,"edgesUnread"),
+            data_unread:cad_bool(e,"dataUnread")
+        }),
+        "table" => .Table(sdk_table(e)),
+        "dimension" | "radial-dimension" | "angular-dimension" | "ordinate-dimension" | "arc-length-dimension" =>
+            .Dimension(sdk_dimension(e,kind)),
+        "leader" => .Leader(sdk_leader(e)),
+        "multileader" => .Multileader(std.Box.new(sdk_multileader(e))),
+        _ => .Other(standard_raw(e))
+    }
+}
+
+priv fn sdk_named(list: std.json.DocNode, table: str, name: str) -> std.json.DocNode from { list } fails { DrawingError } {
+    if name.len() > 16384 { fail drawing_error("Space name too long") }
+    let it = list.elems()
+    let key = author_record_key(table,name)
+    let found = false
+    let result = list
+    while it.next(list) is .Some(n) {
+        if author_record_key(table,cad_str(n,"name")) != key { continue }
+        if found { fail drawing_error("Ambiguous name in $table") }
+        result = n
+        found = true
+    }
+    if !found { fail drawing_error("No matching name in $table") }
+    result
+}
+
+/// Return retained entities in source order. Missing geometry (for example,
+/// a census) raises DrawingError. An empty space returns an empty vector.
+pub fn ReadDrawing.query(r: ReadDrawing, options: EntityQuery = EntityQuery {}) -> Vec<ReadEntity> fails { DrawingError } {
+    sdk_query(r.data.root(),options)?
+}
+
+priv fn sdk_query(root: std.json.DocNode, options: EntityQuery) -> Vec<ReadEntity> fails { DrawingError } {
+    if options.limit > 100000 { fail drawing_error("Query limit exceeds 100000") }
+    if options.layer is .Some(name) && name.len() > 16384 { fail drawing_error("Layer name too long") }
+    if options.kind is .Some(kind) && kind.len() > 256 { fail drawing_error("Entity kind too long") }
+    let space = match options.space {
+        .Model => cad_field(root,"model"),
+        .Layout(name) => sdk_named(cad_field(root,"layouts"),"layouts",name)?,
+        .Block(name) => sdk_named(cad_field(root,"blocks"),"blocks",name)?
+    }
+    let items = space.get("entities") ?? fail drawing_error("No geometry in the requested space")
+    let layer = if options.layer is .Some(name) { author_key(name) } else { "" }
+    let handle = if options.handle is .Some(raw) {
+        if dx_handle(raw).is_empty() { fail drawing_error("Invalid entity handle") }
+        dx_key(raw)
+    } else { "" }
+    let result: Vec<ReadEntity> = []
+    let scan = items.elems()
+    while result.len() < options.limit {
+        let .Some(e) = scan.next(items) else { break }
+        if !handle.is_empty() && dx_key(cad_str(e,"handle")) != handle { continue }
+        let kind = cad_str(e,"kind")
+        if options.kind is .Some(wanted) { if wanted != kind { continue } }
+        let actual = cad_str(e,"layer")
+        if options.layer.is_some() && author_key(actual) != layer { continue }
+        let geometry = sdk_shape(e,kind)
+        result.push(ReadEntity { handle:cad_str(e,"handle"), kind:move kind, layer:move actual,
+            geometry:move geometry, pen:sdk_entity_pen(e), mark:sdk_entity_mark(e) })
+    }
+    move result
+}
+
+pub struct ShownOptions {
+    pub layout: Option<str> = .None
+    pub sheet: bool = false
+    pub entities: u64 = 100000
+    pub work: u64 = 4000000
+}
+
+pub struct NearOptions {
+    pub layout: Option<str> = .None
+    /// Include model entities visible through this layout's viewports.
+    pub sheet: bool = false
+    pub within: f64 = 0.0
+    pub most: u64 = 100
+}
+
+pub struct ReadHit {
+    pub handle: str
+    pub kind: str
+    pub layer: str
+    pub low: Point
+    pub high: Point
+    pub color: EntityColor
+    pub distance: Option<f64>
+    pub tag: Option<str>
+    pub text: Option<str>
+    pub viewport: Option<u64>
+    pub through: Vec<str>
+    pub xrefs: Vec<str>
+}
+
+pub struct ReadHits {
+    pub entities: Vec<ReadHit>
+    pub capped: bool
+}
+
+priv fn sdk_values(list: std.json.DocNode) -> Vec<str> {
+    let values: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(v) { values.push(v.as_str() ?? "") }
+    move values
+}
+
+/// Hits are visible occurrences, in increasing distance from the point.
+/// The through and xrefs paths distinguish occurrences of the same entity.
+pub fn ReadDrawing.near(r: ReadDrawing, at: Point, options: NearOptions = NearOptions {},
+    refs: ReadReferences = ReadReferences.new()) -> ReadHits fails { DrawingError } {
+    sdk_require_geometry(r)?
+    if options.within < 0.0 || options.most > 100000 { fail drawing_error("Invalid distance or result count") }
+    let request = DxJson {}
+    request.text("kind","near")
+    request.put("at",author_point(at)?)
+    request.put("within",author_number(options.within)?)
+    request.put("most","${options.most}")
+    if options.layout is .Some(name) {
+        if name.len() > 16384 { fail drawing_error("Layout name too long") }
+        request.text(if options.sheet { "sheet" } else { "layout" },name)
+    } else if options.sheet { fail drawing_error("Specify a layout for a sheet query") }
+    sdk_hits(r,mut request,refs)?
+}
+
+/// Enumerate visible occurrences, optionally through viewports. Distances
+/// are supplied only for near(). Check capped before assuming coverage.
+pub fn ReadDrawing.shown(r: ReadDrawing, options: ShownOptions = ShownOptions {},
+    refs: ReadReferences = ReadReferences.new()) -> ReadHits fails { DrawingError } {
+    sdk_require_geometry(r)?
+    let request = DxJson {}
+    request.text("kind",if options.sheet { "sheet" } else { "space" })
+    if options.layout is .Some(name) {
+        if name.len() > 16384 { fail drawing_error("Layout name too long") }
+        request.text("layout",name)
+    }
+    request.put("limits","{\"entities\":${options.entities},\"work\":${options.work}}")
+    sdk_hits(r,mut request,refs)?
+}
+
+priv fn sdk_hits(r: ReadDrawing, mut request: DxJson, refs: ReadReferences) -> ReadHits fails { DrawingError } {
+    if !sdk_refs_empty(refs) { request.put("xrefs",sdk_refs_json(refs)) }
+    let input = read_json(request.json())?
+    let answer = read_json(read_question(r.data,input)?)?
+    let rows = answer.root().get("entities") ?? fail drawing_error("Unknown layout")
+    let result = ReadHits { entities:[], capped:cad_bool(answer.root(),"capped") }
+    let it = rows.elems()
+    while it.next(rows) is .Some(hit) {
+        let box = cad_field(hit,"box")
+        let ink = cad_field(hit,"color")
+        let color: EntityColor = if ink.is_array() {
+            .TrueColor(Rgb { red:cad_at(ink,0).to_u8(),green:cad_at(ink,1).to_u8(),blue:cad_at(ink,2).to_u8() })
+        } else { .Index((ink.as_u64() ?? 7).to_u8()) }
+        result.entities.push(ReadHit { handle:cad_str(hit,"handle"), kind:cad_str(hit,"kind"),
+            layer:cad_str(hit,"layer"), low:xy(cad_at(box,0),cad_at(box,1)), high:xy(cad_at(box,2),cad_at(box,3)),
+            color, distance:cad_field(hit,"distance").as_f64(), tag:cad_field(hit,"tag").as_str(), text:cad_field(hit,"text").as_str(),
+            viewport:cad_field(hit,"viewport").as_u64(), through:sdk_values(cad_field(hit,"through")),
+            xrefs:sdk_values(cad_field(hit,"xrefs")) })
+    }
+    move result
+}
+
+pub enum ReadRegion { Sheet(str), Areas(Vec<(Point,Point)>) }
+
+/// Map host viewports or model windows into a reference's coordinates.
+/// An empty answer means there is no window to load. An empty areas
+/// list in ReadOptions would instead request the whole model.
+pub fn ReadDrawing.xref_areas(r: ReadDrawing, name: str, selection: ReadRegion) -> Vec<(Point,Point)> fails { DrawingError } {
+    sdk_require_geometry(r)?
+    if name.is_empty() || name.len() > 16384 { fail drawing_error("Expected an xref name") }
+    let request = DxJson {}
+    request.text("kind","areas")
+    request.text("xref",name)
+    match selection {
+        .Sheet(layout) => {
+            if layout.len() > 16384 { fail drawing_error("Layout name too long") }
+            request.text("layout",layout)
+        }
+        .Areas(boxes) => {
+            if boxes.len() > 100000 { fail drawing_error("Too many xref areas") }
+            let items: Vec<str> = []
+            for (a,b) in boxes { items.push(sdk_pair(a,b)?) }
+            request.array("layout",items)
+        }
+    }
+    let input = read_json(request.json())?
+    let answer = read_json(read_question(r.data,input)?)?
+    let result: Vec<(Point,Point)> = []
+    let rows = answer.root()
+    let it = rows.elems()
+    while it.next(rows) is .Some(area) {
+        result.push((sdk_xy(area.at(0) ?? area),sdk_xy(area.at(1) ?? area)))
+    }
+    move result
+}

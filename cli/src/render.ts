@@ -7,6 +7,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { type Builder, type Outcome, projectRoot, round, toState } from "./build.ts";
 import type { BuildResult, RenderResult, RunError } from "./node-types.ts";
 import { CHECK_TIMEOUT, check } from "./check.ts";
+import { PNG_SKIPPED } from "./brief-constants.ts";
 import { faces, projectFaces, pdfFonts, pngFonts } from "./fonts.ts";
 import { editHash } from "./edit-hash.ts";
 import { isString } from "./guards.ts";
@@ -22,6 +23,7 @@ import type {
   ViewOutput,
 } from "./state.ts";
 import type { EditPlan } from "./worker/protocol.ts";
+import { layoutFile, pictureTwin } from "./sheet-names.ts";
 import { writeWhole } from "./write-whole.ts";
 
 export interface RenderOptions {
@@ -65,8 +67,7 @@ export interface RenderOptions {
   readonly pngs?: number;
 }
 
-/** The `pngError` of a picture `pngs` left without its PNG. */
-export const PNG_SKIPPED = "Not drawn: the render asked for fewer PNGs";
+export { PNG_SKIPPED };
 
 /** The `pngError` of a picture a cancel left without its PNG. */
 export const PNG_CANCELLED = "Not drawn: the render was cancelled";
@@ -804,29 +805,9 @@ function pictureName(file: string): string {
   // Without case, as a disk that ignores it would name the file itself.
   const own = basename(file).toLowerCase();
 
-  const twin = others.some(
-    (other) =>
-      other.toLowerCase() !== own &&
-      /\.(?:[cm]?[jt]sx?|dxf|dwg)$/i.test(other) &&
-      basename(other, extname(other)).toLowerCase() === stem.toLowerCase(),
-  );
+  const twin = pictureTwin(own, stem, others);
 
   return twin ? basename(file) : stem;
-}
-
-/**
- * The name of a layout's pictures, without an extension: the drawing file's name, `.layout-`
- * and the layout's name with every character a file name may not hold as `_`. A second layout
- * that comes to the same name has a number after it.
- */
-function layoutFile(name: string, layout: string, taken: Set<string>): string {
-  const safe = layout.replaceAll(/[^A-Za-z0-9._-]/g, "_");
-  let stem = `${name}.layout-${safe}`;
-
-  for (let n = 2; taken.has(stem.toLowerCase()); n++) stem = `${name}.layout-${safe}-${n}`;
-  taken.add(stem.toLowerCase());
-
-  return stem;
 }
 
 function outputError(what: string, cause: unknown): BuildError {

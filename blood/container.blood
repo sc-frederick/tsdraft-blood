@@ -1,0 +1,507 @@
+// AC1032 container (ODA 4). Match buildContainer in src/write/dwg/container.ts
+// with its default header, page size and compressor.
+namespace tsdraft
+
+priv const CONTAINER_LIMIT: u64 = 2_000_000_000
+// A reader refuses a section map with more entries.
+priv const CONTAINER_SECTIONS: u64 = 1024
+priv const CONTAINER_FIRST_PAGE: u64 = 0x100
+priv const CONTAINER_HEADER_DATA: u64 = 0x6c
+priv const CONTAINER_NAME: u64 = 63
+priv const DATA_PAGE_KIND: u32 = 0x4163043b
+priv const SECTION_MAP_KIND: u32 = 0x4163003b
+priv const PAGE_MAP_KIND: u32 = 0x41630e3b
+priv const DATA_HEADER_MASK: u32 = 0x4164536b
+priv const MAP_UNREACHED: u32 = 0xffffffff
+priv const MAP_REACH: u64 = 0x7fff
+
+// The name and data are offsets in the packed input.
+@derive(Copy)
+priv struct ContainerSection {
+    priv id: u32
+    priv name: u64
+    priv data: u64
+    priv end: u64
+    priv first_page: u64
+}
+
+// A long map does not fit the 16-bit costs of a data page.
+@derive(Copy)
+priv struct MapStep {
+    priv cost: u32
+    priv literals: u32
+    priv length: u16
+    priv distance: u16
+}
+
+// The bytes that mask the header data and pad pages (ODA 4.1).
+@overflow(wrap)
+priv fn container_magic() -> [u8; 256] {
+    let out = [0u8; 256]
+    let seed: u32 = 1
+    for i in 0..256 {
+        seed = seed * 0x343fd + 0x269ec3
+        out[i] = ((seed >> 16) & 0xff).to_u8()
+    }
+    out
+}
+
+priv fn container_words(mut out: [u8], at: u64, words: [u32]) {
+    for i in 0..words.len() { std.bytes.store_u32_le_slice(mut out, at + i * 4, words[i]) }
+}
+
+priv fn container_align(n: u64) -> u64 { (n + 31) / 32 * 32 }
+
+// Return the aligned end of the page, or zero if it does not fit.
+priv fn container_pad(mut out: [u8], at: u64, magic: [u8]) -> u64 {
+    let end = container_align(at)
+    if end > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[at..end], magic)
+    end
+}
+
+priv fn encode_map(data: [u8], steps: [MapStep], mut out: [u8]) -> u64 {
+    let n = data.len()
+    let end: u64 = 0
+    let size = n + header(n)
+    for i in 1..=n {
+        let run = n - i
+        let cost = steps[i].cost.to_u64() + run + header(run)
+        if cost < size {
+            end = i
+            size = cost
+        }
+    }
+    if out.len() < size + 3 { return 0 }
+    out[size] = 0x11
+    out[size + 1] = 0
+    out[size + 2] = 0
+
+    let literals = n - end
+    while true {
+        let step = steps[end]
+        let at = step.cost.to_u64()
+        if literals >= 4 {
+            if literals <= 18 {
+                out[at] = (literals - 3).to_u8()
+                at += 1
+            } else {
+                out[at] = 0
+                at = run_on(mut out, at + 1, literals - 18)
+            }
+        }
+        let _ = std.slice.copy_bytes(mut out[at..at + literals], data[end..end + literals])
+        if end == 0 { break }
+        let bytes = match_cost(step.length.to_u64(), step.distance.to_u64())
+        let start = step.cost.to_u64() - bytes
+        let token = Step { cost: bytes.to_u16(), literals: 0, length: step.length, distance: step.distance }
+        write_match(mut out[start..start + bytes], token, literals)
+        literals = step.literals.to_u64()
+        end -= step.length.to_u64() + literals
+    }
+    size + 3
+}
+
+// The parser of compress_page for maps of any length. Page numbers only grow,
+// so no match covers two whole records and every match length fits in 16 bits.
+priv fn compress_map(data: [u8], mut out: [u8]) -> u64 {
+    let n = data.len()
+    if n < 4 { return 0 }
+    let steps = Vec.filled(n + 1, MapStep { cost: MAP_UNREACHED, literals: 0, length: 0, distance: 0 })
+    steps[0].cost = 0
+    // One-based links reserve zero for an empty bucket.
+    let heads: Vec<u32> = Vec.filled(32768, 0)
+    let prev: Vec<u32> = Vec.filled(n, 0)
+    let candidates = Vec.filled(CHAIN_DEPTH, Candidate { length: 0, distance: 0 })
+    let best_base = MAP_UNREACHED.to_u64()
+    let best_at: u64 = 0
+    let skip: u64 = 0
+
+    for i in 0..(n - 2) {
+        let key = (data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()
+        let bucket = (key * 0x9e37) & 32767
+        let link = heads[bucket].to_u64()
+        prev[i] = heads[bucket]
+        heads[bucket] = (i + 1).to_u32()
+        if i < 4 { continue }
+
+        let b = i - 4
+        let base = steps[b].cost.to_u64() + n - b
+        if base < best_base {
+            best_base = base
+            best_at = b
+        }
+        if i < skip || link == 0 { continue }
+
+        let reach = steps[i].cost.to_u64()
+        let literals: u64 = 0
+        for k in 1..=3 {
+            let c = steps[i - k].cost.to_u64() + k
+            if c < reach {
+                reach = c
+                literals = k
+            }
+        }
+        let run = i - best_at
+        let long_cost = steps[best_at].cost.to_u64() + run + header(run)
+        if long_cost < reach {
+            reach = long_cost
+            literals = run
+        }
+
+        let count: u64 = 0
+        let best: u64 = 2
+        let remaining = n - i
+        for _ in 0..CHAIN_DEPTH {
+            if link == 0 || best == remaining { break }
+            let p = link - 1
+            if i - p > MAP_REACH { break }
+            link = prev[p].to_u64()
+            if data[p + best] != data[i + best] { continue }
+            let length = common_length(data, p, i)
+            if length <= best { continue }
+            candidates[count] = Candidate { length, distance: i - p }
+            count += 1
+            best = length
+            if best >= NICE { break }
+        }
+        if count == 0 { continue }
+
+        let first: u64 = 0
+        let low: u64 = 3
+        if best >= NICE {
+            first = count - 1
+            low = best
+            skip = i + best
+        }
+        for k in first..count {
+            let candidate = candidates[k]
+            for length in low..=candidate.length {
+                let bytes = match_cost(length, candidate.distance)
+                if bytes == 0 { continue }
+                let cost = reach + bytes
+                let stop = i + length
+                if cost < steps[stop].cost.to_u64() {
+                    steps[stop] = MapStep {
+                        cost: cost.to_u32(), literals: literals.to_u32(),
+                        length: length.to_u16(), distance: candidate.distance.to_u16()
+                    }
+                }
+            }
+            low = candidate.length + 1
+        }
+    }
+    encode_map(data, steps, mut out)
+}
+
+// Return the end of the page before its padding, or zero if it does not fit.
+priv fn system_page(mut out: [u8], at: u64, kind: u32, data: [u8]) -> u64 {
+    if out.len() - at < 40 { return 0 }
+    let body = at + 20
+    let room = out.len() - 20
+    let stored = compress_map(data, mut out[body..room])
+    if stored == 0 { return 0 }
+    let end = body + stored
+    container_words(mut out, at, [kind, data.len().to_u32(), stored.to_u32(), 2, 0])
+    // The checksum covers its own field while that is still zero.
+    let sum = std.compress.deflate.adler32_from(0, out[at..end])
+    std.bytes.store_u32_le_slice(mut out, at + 16, sum)
+    container_words(mut out, end, [kind, 0, 0, 2, 0])
+    end + 20
+}
+
+// The plain header points at the first page of these sections.
+priv fn container_pointer(name: [u8]) -> u64 {
+    if std.bytes.eq(name, b"AcDb:Preview") { return 0x0d }
+    if std.bytes.eq(name, b"AcDb:SummaryInfo") { return 0x20 }
+    if std.bytes.eq(name, b"AcDb:VBAProject") { return 0x24 }
+    if std.bytes.eq(name, b"AcDb:AppInfo") { return 0x2c }
+    if std.bytes.eq(name, b"AcDb:AppInfoHistory") { return 0x30 }
+    0
+}
+
+// An empty result means invalid input. A drawing always has sections.
+priv fn container_sections(data: [u8]) -> Vec<ContainerSection> {
+    let sections: Vec<ContainerSection> = []
+    if data.len() < 4 || data.len() > CONTAINER_LIMIT { return [] }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    if count > CONTAINER_SECTIONS { return [] }
+    let at: u64 = 4
+    let pages: u64 = 0
+    for _ in 0..count {
+        if data.len() - at < 12 { return [] }
+        let id = std.bytes.load_u32_le(data, at)
+        let name = at + 12
+        let start = name + std.bytes.load_u32_le(data, at + 4).to_u64()
+        let end = start + std.bytes.load_u32_le(data, at + 8).to_u64()
+        if start - name > CONTAINER_NAME || end > data.len() { return [] }
+        for i in 0..sections.len() {
+            if sections[i].id == id { return [] }
+        }
+        sections.push(ContainerSection { id, name, data: start, end, first_page: pages })
+        pages += (end - start + PAGE_SIZE - 1) / PAGE_SIZE
+        at = end
+    }
+    if at != data.len() { return [] }
+    sections
+}
+
+/// Write a whole AC1032 file from encoded sections in file order. The input is
+/// a little-endian u32 count, then a number, name length and data length per
+/// section followed by the name and the data. Section numbers are distinct.
+/// The slices must be disjoint. Discard output on zero.
+@export("tsdraft_container")
+pub fn container(data: [u8], mut out: [u8]) -> u32 { container_file(data, mut out) }
+
+priv fn container_file(data: [u8], mut out: [u8]) -> u32 {
+    let sections = container_sections(data)
+    if sections.len() == 0 || out.len() < CONTAINER_FIRST_PAGE { return 0 }
+    let magic = container_magic()
+    for i in 0..CONTAINER_FIRST_PAGE { out[i] = 0 }
+
+    // Data pages, numbered from 1 in file order. Keep each stored length.
+    let stored: Vec<u32> = []
+    let last: Vec<u8> = Vec.filled(PAGE_SIZE, 0)
+    let work = page_room(PAGE_SIZE)
+    let at = CONTAINER_FIRST_PAGE
+    for s in sections {
+        let pointer = container_pointer(data[s.name..s.data])
+        if pointer != 0 && s.data < s.end {
+            std.bytes.store_u32_le_slice(mut out, pointer, (at + 32).to_u32())
+        }
+        let from = s.data
+        while from < s.end {
+            if out.len() - at < 32 { return 0 }
+            let body = at + 32
+            let room = out.len()
+            let size: u64 = 0
+            if s.end - from >= PAGE_SIZE {
+                size = page_stream(mut work, data[from..from + PAGE_SIZE], mut out[body..room]).to_u64()
+            } else {
+                // Only the last page of a section is short. Zeros fill the rest.
+                let n = std.slice.copy_bytes(mut last.view_of_mut(), data[from..s.end])
+                for i in n..PAGE_SIZE { last[i] = 0 }
+                size = page_stream(mut work, last, mut out[body..room]).to_u64()
+            }
+            if size == 0 { return 0 }
+            let end = container_pad(mut out, body + size, magic)
+            if end == 0 || end > CONTAINER_LIMIT { return 0 }
+
+            let sum = std.compress.deflate.adler32_from(0, out[body..body + size])
+            container_words(mut out, at, [
+                DATA_PAGE_KIND, s.id, size.to_u32(), (end - at).to_u32(),
+                (from - s.data).to_u32(), 0, 0, sum
+            ])
+            // Seed the header checksum with that of the data, then mask the header.
+            let head = std.compress.deflate.adler32_from(sum, out[at..body])
+            std.bytes.store_u32_le_slice(mut out, at + 24, head)
+            let mask = DATA_HEADER_MASK ^ at.to_u32()
+            for k in 0..8 {
+                let word = std.bytes.load_u32_le(out, at + k * 4)
+                std.bytes.store_u32_le_slice(mut out, at + k * 4, word ^ mask)
+            }
+            stored.push(size.to_u32())
+            at = end
+            from += PAGE_SIZE
+        }
+    }
+    container_finish(data, sections, stored, at, mut out)
+}
+
+/// Write the maps, the header data and the plain header after the data pages, which end at
+/// `start`. `stored` holds the compressed length of each page. Return the size of the file.
+priv fn container_finish(data: [u8], sections: [ContainerSection], stored: [u32], start: u64, mut out: [u8]) -> u32 {
+    let section_map = section_table(data, sections, stored)
+    container_finish_map(section_map, stored, start, mut out)
+}
+
+// A rewrite can preserve sections with different storage modes. Both paths
+// number the new pages consecutively, followed by the same two maps.
+priv fn container_finish_map(section_map: [u8], stored: [u32], start: u64, mut out: [u8]) -> u32 {
+    let at = start
+    let magic = container_magic()
+    // Two page numbers stay unused before the two maps.
+    let pages = stored.len()
+    let section_map_id = (pages + 3).to_u32()
+    let page_map_id = (pages + 4).to_u32()
+    let section_map_at = at
+    at = system_page(mut out, at, SECTION_MAP_KIND, section_map)
+    if at == 0 { return 0 }
+    at = container_pad(mut out, at, magic)
+    if at == 0 { return 0 }
+
+    // The page map records a size derived from its unpacked length, not the
+    // space it takes.
+    let page_map_at = at
+    let page_map: Vec<u8> = Vec.filled((pages + 2) * 8, 0)
+    let extent = container_align(2 * page_map.len() + 1232)
+    for i in 0..pages {
+        let physical = container_align(32 + stored[i].to_u64())
+        container_words(mut page_map.view_of_mut(), i * 8, [(i + 1).to_u32(), physical.to_u32()])
+    }
+    container_words(mut page_map.view_of_mut(), pages * 8, [
+        section_map_id, (page_map_at - section_map_at).to_u32(), page_map_id, extent.to_u32()
+    ])
+    at = system_page(mut out, at, PAGE_MAP_KIND, page_map)
+    if at == 0 || out.len() - at < CONTAINER_HEADER_DATA { return 0 }
+    let end = at + CONTAINER_HEADER_DATA
+    if end > CONTAINER_LIMIT { return 0 }
+
+    // The masked header data ends the file, with a copy in the header.
+    let head = [0u8; 108]
+    let _ = std.slice.copy_bytes(mut head, b"AcFssFcAJMB")
+    container_words(mut head, 0x10, [
+        CONTAINER_HEADER_DATA.to_u32(), 4,
+        // The root and both gaps of the free space tree. There are no gaps.
+        0, 0, 0, 1,
+        page_map_id, (page_map_at + extent - CONTAINER_FIRST_PAGE).to_u32(), 0,
+        at.to_u32(), 0,
+        0, (pages + 2).to_u32(),
+        0x20, 0x80, 0x40,
+        page_map_id, (page_map_at - CONTAINER_FIRST_PAGE).to_u32(), 0,
+        section_map_id, page_map_id, 0
+    ])
+    let crc = std.hash.crc32(head)
+    std.bytes.store_u32_le_slice(mut head, 0x68, crc)
+    for i in 0..CONTAINER_HEADER_DATA { head[i] = head[i] ^ magic[i] }
+    let _ = std.slice.copy_bytes(mut out[at..end], head)
+    let _ = std.slice.copy_bytes(mut out[0x80..0xec], head)
+    let _ = std.slice.copy_bytes(mut out[0xec..0x100], magic[0xec..0x100])
+
+    // Format version, code page ANSI_1252 and the address of the header data.
+    let _ = std.slice.copy_bytes(mut out[0..6], b"AC1032")
+    out[0x0c] = 3
+    out[0x11] = 33
+    out[0x13] = 30
+    out[0x28] = 0x80
+    end.to_u32()
+}
+
+// A 20-byte head, then each section from the highest number down with its
+// pages. Section zero comes first.
+priv fn section_table(data: [u8], sections: [ContainerSection], stored: [u32]) -> Vec<u8> {
+    let count = sections.len()
+    let map: Vec<u8> = Vec.filled(20 + count * 96 + stored.len() * 16, 0)
+    container_words(mut map.view_of_mut(), 0, [count.to_u32(), 2, PAGE_SIZE.to_u32(), 0, count.to_u32()])
+    let ordered: Vec<ContainerSection> = []
+    for s in sections { ordered.push(s) }
+    // Subtracting one wraps zero to the highest number.
+    ordered.sort_by() { a, b => std.Ord.cmp(b.id.wrapping_sub(1), a.id.wrapping_sub(1)) }
+    let at: u64 = 20
+    for s in ordered {
+        let size = s.end - s.data
+        let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE
+        container_words(mut map.view_of_mut(), at, [
+            size.to_u32(), 0, pages.to_u32(), PAGE_SIZE.to_u32(), 1, 2, s.id, 0
+        ])
+        let _ = std.slice.copy_bytes(mut map.items.slice_mut(at + 32, at + 96), data[s.name..s.data])
+        at += 96
+        for i in 0..pages {
+            let page = s.first_page + i
+            container_words(mut map.view_of_mut(), at, [
+                (page + 1).to_u32(), stored[page], (i * PAGE_SIZE).to_u32(), 0
+            ])
+            at += 16
+        }
+    }
+    map
+}
+
+priv fn container_record(mut data: std.bytes.Bytes, id: u32, name: [u8], bytes: [u8]) {
+    data.push_u32_le(id)
+    data.push_u32_le(name.len().to_u32())
+    data.push_u32_le(bytes.len().to_u32())
+    data.push_bytes(name)
+    data.push_bytes(bytes)
+}
+
+priv fn container_fixture() -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(3)
+    container_record(mut data, 0, b"", b"")
+    container_record(mut data, 2, b"AcDb:Preview", b"abc")
+    container_record(mut data, 7, b"AcDb:AcDbObjects", b"abcdabcd")
+    data
+}
+
+test "container masks its header data and points at the first page" {
+    let magic = container_magic()
+    assert std.bytes.eq(magic[0..4], b"\x29\x23\xbe\x84")
+    let data = container_fixture()
+    let out: Vec<u8> = Vec.filled(4096, 42)
+    let size = container(data, mut out.view_of_mut()).to_u64()
+    assert size > 0
+    assert std.bytes.eq(out.view_of()[0..6], b"AC1032")
+    assert std.bytes.load_u32_le(out, 0x0d) == 0x120
+    assert std.bytes.load_u32_le(out, 0x100) == DATA_PAGE_KIND ^ DATA_HEADER_MASK ^ 0x100
+    let tail = size - CONTAINER_HEADER_DATA
+    assert std.bytes.eq(out.view_of()[0x80..0xec], out.view_of()[tail..size])
+    let head = [0u8; 108]
+    for i in 0..108 { head[i] = out[0x80 + i] ^ magic[i] }
+    assert std.bytes.eq(head[0..11], b"AcFssFcAJMB")
+    assert std.bytes.load_u32_le(head, 0x34) == tail.to_u32()
+    let crc = std.bytes.load_u32_le(head, 0x68)
+    std.bytes.store_u32_le_slice(mut head, 0x68, 0)
+    assert std.hash.crc32(head) == crc
+    assert out[size] == 42
+}
+
+test "container rejects truncation, surplus bytes and insufficient output" {
+    let data = container_fixture()
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let size = container(data, mut out.view_of_mut()).to_u64()
+    for n in 0..data.len() {
+        assert container(data.view_of()[0..n], mut out.view_of_mut()) == 0
+    }
+    for room in [0u64, 255, 256, 287, 288, 300, size - 109, size - 108, size - 1] {
+        assert container(data, mut out.items.slice_mut(0, room)) == 0
+    }
+    assert container(data, mut out.items.slice_mut(0, size)).to_u64() == size
+    data.push_byte(0)
+    assert container(data, mut out.view_of_mut()) == 0
+}
+
+test "container rejects repeated numbers, long names and oversized counts" {
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let data = container_fixture()
+    data.put_u32_le(4, 7)
+    assert container(data, mut out.view_of_mut()) == 0
+    data.put_u32_le(4, 0)
+    data.put_u32_le(8, 0xffffffff)
+    assert container(data, mut out.view_of_mut()) == 0
+    data.put_u32_le(8, 0)
+    data.put_u32_le(12, 0xffffffff)
+    assert container(data, mut out.view_of_mut()) == 0
+    data.put_u32_le(12, 0)
+    data.put_u32_le(0, 0xffffffff)
+    assert container(data, mut out.view_of_mut()) == 0
+    for extra in 0..2 {
+        let named = std.bytes.Bytes.new()
+        named.push_u32_le(1)
+        let name: Vec<u8> = Vec.filled(63 + extra, 'n')
+        container_record(mut named, 1, name, b"")
+        assert (container(named, mut out.view_of_mut()) == 0) == (extra == 1)
+    }
+}
+
+// The short parser is checked against TypeScript, so hold the long one to it.
+test "map compressor agrees with the page compressor" {
+    let a: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    let b: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 0)
+    let seed: u64 = 17
+    for size in [4u64, 5, 19, 274, 3000, PAGE_SIZE] {
+        for mask in [0u64, 1, 15, 255] {
+            let data: Vec<u8> = Vec.with_capacity(size)
+            for i in 0..size {
+                seed = (seed * 1664525 + 1013904223) & 0xffffffff
+                // Repeat some earlier bytes at a distance that changes.
+                let byte = if i > 40 && i % 700 > 300 { data[i - 40 + i % 700 / 100] } else { ((seed >> 24) & mask).to_u8() }
+                data.push(byte)
+            }
+            let n = compress_map(data, mut a.view_of_mut())
+            assert n > 0
+            assert n == compress_page(data, mut b.view_of_mut()).to_u64()
+            assert std.bytes.eq(a.view_of()[0..n], b.view_of()[0..n])
+        }
+    }
+}

@@ -1,0 +1,414 @@
+// Plan additions as an ordinary small drawing. Reuse the writer's exact
+// entity groups and read those groups back to compute the edit's marks.
+namespace tsdraft
+
+priv fn rw_dxf_plain(n: std.json.DocNode, depth: u64) -> str fails { DrawingError } {
+    if depth > 32 { fail drawing_error("DXF mark nesting limit exceeded") }
+    if n.is_array() {
+        let parts: Vec<str> = []
+        let it = n.elems()
+        while it.next(n) is .Some(v) { parts.push(rw_dxf_plain(v, depth+1)?) }
+        return dx_array(parts)
+    }
+    if n.is_object() {
+        let keys: Vec<str> = []
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            let key = f.key_str()
+            if key != "handle" && !key.ends_with("Handle") { keys.push(move key) }
+        }
+        keys.sort_by() { a, b => std.Ord.cmp(a, b) }
+        let o = DxJson {}
+        for k in keys { o.put(k, rw_dxf_plain(cad_field(n, k), depth+1)?) }
+        return o.json()
+    }
+    if n.as_f64() is .Some(x) {
+        // Mark format 1 uses JSON numbers after rounding to six decimals.
+        // Both an input -0 and a coordinate that rounded to -0 write as 0.
+        let rounded = lint_written(x)
+        if rounded == 0.0 { return "0" }
+        return model_number(rounded)
+    }
+    std.text.from_utf8_slice(n.raw_bytes()) ?? fail drawing_error("Invalid DXF mark value")
+}
+
+priv fn rw_dxf_hash(e: std.json.DocNode) -> str fails { DrawingError } {
+    let kind = cad_str(e, "kind")
+    let fields = match kind {
+        "line" => "from to"
+        "polyline" => "points closed bulges width widths linetypeGeneration heavy"
+        "circle" => "center radius"
+        "arc" => "center radius start end"
+        "text" => "value point backward upsideDown height rotation style align valign widthFactor oblique"
+        "mtext" => "at height width attachment rotation style value lineSpacing lineSpacingStyle columns mask"
+        "point" => "at rotation"
+        "insert" => "block at scale rotation attributes clip"
+        "dimension" => "type from to line angle textAt text textBelow style"
+        "radial-dimension" => "type center point start jog placed textAt text textBelow style"
+        "angular-dimension" => "type vertex from to first second at placed textAt text textBelow style"
+        "ordinate-dimension" => "axis origin feature leaderEnd placed textAt text textBelow style"
+        "arc-length-dimension" => "center radius startAngle endAngle at placed partial textAt text textBelow style"
+        "multileader" => "style shafts at direction landing shaft text textAttachment width textHeight textStyle arrowSize frame mask roots attachments left right top bottom vertical block name scale rotation attributes"
+        "table" => "style at direction rows columns title header cells"
+        "image" => "path pixels at u v clip invertClip transparent hidden brightness contrast fade"
+        "underlay" => "path page at scale rotation clip invertClip hidden monochrome fade contrast"
+        "solid" | "wipeout" => "points"
+        "hatch" => "pattern solid style loops patternType patternAngle patternScale crossed patternLines gradient"
+        "ellipse" => "center majorAxis ratio startParameter endParameter normal"
+        "spline" => "degree controlPoints weights closed periodic fitPoints startTangent endTangent fitTolerance knotSpacing"
+        _ => { fail drawing_error("Unsupported DXF addition mark for $kind") }
+    }
+    let keys = "kind layer color trueColor colorBook alpha linetype lineweight linetypeScale $fields".split(" ")
+    keys.sort_by() { a, b => std.Ord.cmp(a, b) }
+    let o = DxJson {}
+    for key in keys {
+        if key == "style" && cad_str(e, "style") == RW_DXF_STANDARD { o.text("style", "Standard") }
+        else if key == "point" && kind == "text" {
+            let point = e.get("alignAt") ?? cad_field(e, "at")
+            o.put(key, rw_dxf_plain(point, 0)?)
+        } else if (kind == "insert" && key == "attributes") || (kind == "multileader" && key == "roots") || (kind == "hatch" && key == "loops") {
+            let list = e.get(key) ?? continue
+            let parts: Vec<str> = []
+            let it = list.elems()
+            while it.next(list) is .Some(n) {
+                let item = DxJson {}
+                if kind == "hatch" {
+                    rw_dxf_fields(mut item, n, "points bulges flags boundaries")?
+                } else if kind == "insert" {
+                    rw_dxf_fields(mut item, n, "layer color trueColor colorBook alpha linetype lineweight linetypeScale height rotation style align valign widthFactor oblique tag value invisible paragraph backward upsideDown")?
+                    item.put("point", rw_dxf_raw(n.get("alignAt") ?? cad_field(n, "at"))?)
+                } else {
+                    rw_dxf_fields(mut item, n, "at direction landing shafts")?
+                }
+                let text = item.json()
+                let doc = std.json.Doc.parse(text) ?? fail drawing_error("Invalid nested DXF mark")
+                parts.push(rw_dxf_plain(doc.root(), 0)?)
+            }
+            o.array(key, parts)
+        } else if e.get(key) is .Some(v) { o.put(key, rw_dxf_plain(v, 0)?) }
+    }
+    let digest = std.enc.hex_str_in(std.crypto.sha256(o.json()), .Lower)
+    digest[0..32].clone()
+}
+
+priv fn rw_dxf_dictionary(d: RwDxfDoc, index: u64, name: str) -> u64 fails { DrawingError } {
+    if index == RW_DXF_NONE { return RW_DXF_NONE }
+    let r = d.records[index]
+    if r.kind != "DICTIONARY" && r.kind != "ACDBDICTIONARYWDFLT" { fail drawing_error("Invalid DXF dictionary") }
+    let found = RW_DXF_NONE
+    for i in 0..r.groups.len()-1 {
+        if r.groups[i].code != 3 || dx_text(r.groups[i].text)? != name { continue }
+        let g = r.groups[i+1]
+        if (g.code != 350 && g.code != 360) || found != RW_DXF_NONE { fail drawing_error("Ambiguous DXF dictionary entry") }
+        found = d.handles.get_cloned(dx_key(g.text.trim())) ?? fail drawing_error("Missing DXF dictionary target")
+    }
+    found
+}
+
+priv fn rw_dxf_entry(r: RwDxfRecord, name: str, h: str, eol: str, mut plan: RwDxfPlan, code: i64 = 350) fails { DrawingError } {
+    rw_dxf_metadata(r)?
+    let at = r.end
+    let found = false
+    for i in 0..r.groups.len()-1 {
+        let g = r.groups[i]
+        if g.code == 1001 { if !found { at = g.start }; break }
+        if g.code != 3 { continue }
+        let next = r.groups[i+1]
+        if next.code != 350 && next.code != 360 { continue }
+        if g.text.is_empty() || next.text.trim() == "0" { at = g.start; break }
+        at = next.end
+        found = true
+    }
+    let text = rw_dxf_pair(3, cad_escape(name), eol)
+    text.push(rw_dxf_pair(code, h, eol))
+    rw_dxf_put(mut plan, at, at, text)?
+}
+
+priv fn rw_dxf_owned(handle: str, owner: str, dictionary: bool, end: str) -> str {
+    let kind = if dictionary { "DICTIONARY" } else { "XRECORD" }
+    let subclass = if dictionary { "AcDbDictionary" } else { "AcDbXrecord" }
+    let text = rw_dxf_pair(0, kind, end)
+    text.push(rw_dxf_pair(5, handle, end))
+    text.push(rw_dxf_pair(102, "{ACAD_REACTORS", end))
+    text.push(rw_dxf_pair(330, owner, end))
+    text.push(rw_dxf_pair(102, "}", end))
+    text.push(rw_dxf_pair(330, owner, end))
+    text.push(rw_dxf_pair(100, subclass, end))
+    text
+}
+
+priv fn rw_dxf_register(d: RwDxfDoc, dict: u64, record: u64, name: str, entries: str, mut w: RwDxfWork) fails { DrawingError } {
+    if d.root == RW_DXF_NONE || d.seed <= d.high || d.records[d.root].handle.is_empty() { fail drawing_error("No DXF dictionary or invalid handle seed") }
+    let end = d.eol
+    let root = d.records[d.root].handle
+    if !d.tables.contains("APPID:TSDRAFT") {
+        let index = d.tables.get_cloned("TABLE:APPID") ?? fail drawing_error("Missing DXF APPID table")
+        let t = d.records[index]
+        rw_dxf_metadata(t)?
+        let count = rw_dxf_find(t, 70)
+        if count == RW_DXF_NONE { fail drawing_error("Missing DXF APPID count") }
+        let id = rw_dxf_take(mut w, d)?
+        let app = rw_dxf_pair(0, "APPID", end)
+        app.push(rw_dxf_pair(5, id, end))
+        app.push(rw_dxf_pair(330, t.handle, end))
+        app.push(rw_dxf_pair(100, "AcDbSymbolTableRecord", end))
+        app.push(rw_dxf_pair(100, "AcDbRegAppTableRecord", end))
+        app.push(rw_dxf_pair(2, "TSDRAFT", end))
+        app.push(rw_dxf_pair(70, "     0", end))
+        rw_dxf_put(mut w.plan, d.app_end, d.app_end, app)?
+        rw_dxf_set(mut w.plan, t.groups[count], rw_dxf_number(t.groups[count])?+1.0)?
+    }
+    let directory = if dict == RW_DXF_NONE { rw_dxf_take(mut w, d)? } else { d.records[dict].handle.clone() }
+    let h = if record == RW_DXF_NONE { rw_dxf_take(mut w, d)? } else { d.records[record].handle.clone() }
+    if dict == RW_DXF_NONE {
+        let text = rw_dxf_owned(directory, root, true, end)
+        text.push(rw_dxf_pair(281, "     1", end))
+        text.push(rw_dxf_pair(3, name, end))
+        text.push(rw_dxf_pair(350, h, end))
+        rw_dxf_put(mut w.plan, d.objects, d.objects, text)?
+        rw_dxf_entry(d.records[d.root], "TSDRAFT", directory, end, mut w.plan)?
+    } else if record == RW_DXF_NONE { rw_dxf_entry(d.records[dict], name, h, end, mut w.plan)? }
+    let body = rw_dxf_owned(h, directory, false, end)
+    body.push(rw_dxf_pair(280, "     1", end))
+    body.push(rw_dxf_pair(70, "     1", end))
+    body.push(entries)
+    if record == RW_DXF_NONE { rw_dxf_put(mut w.plan, d.objects, d.objects, body)? }
+    else { rw_dxf_put(mut w.plan, d.records[record].start, d.records[record].end, body)? }
+}
+
+priv fn rw_dxf_units(d: RwDxfDoc, edit: std.json.DocNode) -> str fails { DrawingError } {
+    let r = d.records[d.header]
+    let units = "0"
+    for i in 0..r.groups.len()-1 {
+        if r.groups[i].code == 9 && r.groups[i].text.trim() == "\x24INSUNITS" { units = r.groups[i+1].text.trim() }
+    }
+    if units == "0" { return cad_str(edit, "units", "in") }
+    if edit.get("units").is_some() { fail drawing_error("DXF already specifies its units") }
+    match units {
+        "1" => "in"
+        "2" => "ft"
+        "4" => "mm"
+        "5" => "cm"
+        "6" => "m"
+        _ => { fail drawing_error("Unsupported DXF insertion units") }
+    }
+}
+
+priv fn rw_dxf_draw(read: std.json.DocNode, defs: std.json.DocNode, units: str, list: std.json.DocNode, mut w: RwDxfWork) -> str fails { DrawingError } {
+    let o = DxJson {}
+    o.num("format", 0.0)
+    o.text("units", units)
+    o.text("dxf", "R2018")
+    rw_dxf_definitions(mut o, read, defs, list, mut w)?
+    o.put("entities", rw_dxf_entities(list,w.fits)?)
+    o.num("linetypeScale", 1.0)
+    let json = o.json()
+    let doc = decode_model(json) ?? fail drawing_error("Invalid DXF additions model")
+    let report = lint_model(doc)
+    if !report.complete { fail drawing_error("Cannot fully check the DXF additions") }
+    for issue in report.diagnostics {
+        if issue.severity == "error" || issue.rule == "check-capped" { fail drawing_error(issue.message) }
+    }
+    let file = model_dxf(doc)?
+    if w.fits.aliases.is_empty() { return file }
+    w.steps += file.len()
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF fit work") }
+    rw_dxf_restore_fits(file,w.fits)?
+}
+
+priv fn rw_dxf_id(e: std.json.DocNode, i: u64, space: str) -> str {
+    let auto = if space.is_empty() { "@model/$i" } else { "@layout/$space/$i" }
+    cad_str(e, "id", auto)
+}
+
+priv struct RwDxfNew {
+    priv ids: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv count: u64 = 0,
+    priv entries: str = "",
+}
+
+priv fn rw_dxf_ids(list: std.json.DocNode, space: str, mut a: RwDxfNew) fails { DrawingError } {
+    let it = list.elems()
+    let index: u64 = 0
+    while it.next(list) is .Some(e) {
+        if cad_str(e, "id").starts_with("@") { fail drawing_error("Reserved DXF addition id") }
+        let key = rw_dxf_id(e, index, space).ascii_upper_str()
+        if a.ids.contains(key) || key.len() > 255 || cad_bad_field(key) { fail drawing_error("Invalid or duplicate edit addition id") }
+        let kind = match cad_str(e, "kind") {
+            "paragraph" => "mtext"
+            "leader" => "multileader"
+            "linear-dimension" | "aligned-dimension" => "dimension"
+            "radius-dimension" | "diameter-dimension" | "jogged-radius-dimension" => "radial-dimension"
+            _ => cad_str(e, "kind")
+        }
+        a.ids.insert(move key, "$kind/${space.ascii_upper_str()}")
+        index += 1
+        a.count += 1
+    }
+}
+
+// Replay is conditional on both the XRECORD and an unchanged entity mark.
+// Never infer ownership from an id or from a handle alone.
+priv fn rw_dxf_reuse(d: RwDxfDoc, record: u64, name: str, read: std.json.DocNode,
+    additions: RwDxfNew, mut w: RwDxfWork) -> std.BTreeMap<str, u64> fails { DrawingError } {
+    let reuse: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    if record == RW_DXF_NONE { return reuse }
+    let r = d.records[record]
+    if r.kind != "XRECORD" || rw_dxf_get(r, 70) != "1" { fail drawing_error("Unsupported DXF mark format") }
+    for i in 0..rw_dxf_find(r, 70) {
+        let g = r.groups[i]
+        if g.code == 0 || g.code == 5 || g.code == 100 || g.code == 280 { continue }
+        if g.code == 330 && dx_key(g.text.trim()) == r.owner { continue }
+        if g.code == 102 && (g.text == "{ACAD_REACTORS" || g.text == "}") { continue }
+        fail drawing_error("DXF mark record has additional data")
+    }
+    let layouts = cad_field(read, "layouts")
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let j = rw_dxf_find(r, 70)+1
+    while j < r.groups.len() {
+        if j+1 >= r.groups.len() || r.groups[j].code != 1 || r.groups[j+1].code != 2 {
+            fail drawing_error("Invalid DXF edit history")
+        }
+        let id = r.groups[j].text.ascii_upper_str()
+        let h = dx_key(r.groups[j+1].text.trim())
+        j += 2
+        if id.starts_with("@") && !edit_place_id(r.groups[j-2].text) { continue }
+        // A repeated handle belongs to the first id in the history.
+        if !seen.insert(h.clone()) { continue }
+        let i = d.handles.get_cloned(h) ?? RW_DXF_NONE
+        if i == RW_DXF_NONE {
+            if additions.ids.contains(id) { fail drawing_error("Missing earlier DXF addition $h") }
+            continue
+        }
+        if w.erased.contains(i) { continue }
+        let held = d.records[i]
+        if held.section != "ENTITIES" && held.section != "BLOCKS" {
+            fail drawing_error("Conflicting DXF edit history")
+        }
+        let k = w.visible.get_cloned(h) ?? fail drawing_error("Unread earlier DXF addition $h")
+        let place = w.paper.get_cloned(h)
+        let space = if place is .Some(layout) {
+            layout.next(layouts) ?? fail drawing_error("Missing DXF paper space")
+        } else { cad_field(read, "model") }
+        let label = if place.is_none() { "" } else { cad_str(space, "name").ascii_upper_str() }
+        let old = k.next(cad_field(space, "entities")) ?? fail drawing_error("Missing earlier DXF addition")
+        if dx_key(cad_str(old, "handle")) != h { fail drawing_error("Earlier DXF addition moved between spaces") }
+        // Import checks the mark structure, including the table data
+        // boundary. A modified addition belongs to the user now.
+        let mark = cad_field(old, "mark")
+        let next = additions.ids.get_cloned(id) ?? ""
+        if old.get("mark").is_none() || cad_str(mark, "name") != name ||
+            cad_str(mark, "id").ascii_upper_str() != id || dx_key(cad_str(mark, "handle")) != h ||
+            cad_str(mark, "hash") != rw_dxf_hash(old)? {
+            if !next.is_empty() { fail drawing_error("Earlier DXF addition $h has changed") }
+            continue
+        }
+        if !w.reached.insert(i) { fail drawing_error("Conflicting DXF edit history") }
+        let data = false
+        for pos in 0..held.groups.len() {
+            let g = held.groups[pos]
+            if g.code == 102 { fail drawing_error("Earlier DXF addition owns additional records") }
+            if g.code != 1001 { continue }
+            if g.text.ascii_upper_str() != "TSDRAFT" && (data || !rw_dxf_fit_overrides(held,pos)) {
+                fail drawing_error("Unexpected DXF extended data")
+            }
+            data = true
+        }
+        let kind = cad_str(old, "kind")
+        if next == "$kind/$label" {
+            reuse.insert(id.clone(), i)
+        }
+        let _ = w.erased.insert(i)
+        rw_dxf_put(mut w.plan, held.start, held.end, "")?
+    }
+    reuse
+}
+
+priv fn rw_dxf_add_space(d: RwDxfDoc, edit: std.json.DocNode, read: std.json.DocNode, list: std.json.DocNode,
+    label: str, reuse: std.BTreeMap<str, u64>, mut scenes: Vec<RwDxfScene>, mut w: RwDxfWork) fails { DrawingError } {
+    let count = list.len()
+    if count == 0 { return }
+    let units = rw_dxf_units(d, edit)?
+    let owner = ""
+    if label.is_empty() {
+        let target = d.tables.get_cloned("BLOCK_RECORD:*MODEL_SPACE") ?? fail drawing_error("Missing DXF model space")
+        owner = d.records[target].handle.clone()
+    } else {
+        let key = label.ascii_upper_str()
+        let i = w.spaces.get_cloned(key) ?? fail drawing_error("Missing layout $label")
+        let layout = cad_field(read, "layouts").at(i) ?? fail drawing_error("Invalid DXF layout")
+        units = if cad_num(layout, "paperUnits") == 1.0 { "mm" } else { "in" }
+        owner = d.layouts.get_cloned(key) ?? fail drawing_error("Missing paper block")
+    }
+    let end = rw_dxf_space_end(d, owner)?
+    let defs = cad_field(cad_field(edit, "additions"), "definitions")
+    let text = rw_dxf_draw(read, defs, units, list, mut w)?
+    let source = rw_dxf_scan(text)?
+    let geometry = import_dxf_geometry(text)?
+    w.steps += text.len()+geometry.len()
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("DXF additions exceed the work limit") }
+    let target = source.tables.get_cloned("BLOCK_RECORD:*MODEL_SPACE") ?? fail drawing_error("Missing generated model space")
+    let id = source.records[target].handle.clone()
+    let scene = RwDxfScene { source: move source, geometry: move geometry, paper: !label.is_empty() }
+    scene.handles.insert(move id, move owner)
+    let i: u64 = 0
+    let at = end
+    for j in 0..scene.source.records.len() {
+        let r = scene.source.records[j]
+        if r.section != "ENTITIES" || r.kind == "SECTION" || r.kind == "ENDSEC" { continue }
+        let previous = RW_DXF_NONE
+        if r.kind != "ATTRIB" && r.kind != "SEQEND" {
+            let item = list.at(i) ?? fail drawing_error("Unexpected generated DXF entity")
+            let key = rw_dxf_id(item, i, label)
+            previous = reuse.get_cloned(key.ascii_upper_str()) ?? RW_DXF_NONE
+            at = if previous == RW_DXF_NONE { end } else { d.records[previous].start }
+            scene.ids.push(move key)
+            i += 1
+        }
+        let h = if previous == RW_DXF_NONE { rw_dxf_take(mut w, d)? } else { d.records[previous].handle.clone() }
+        rw_dxf_include(mut scene, j, at, h)?
+    }
+    if i != count { fail drawing_error("Missing addition records") }
+    scenes.push(move scene)
+}
+
+priv fn rw_dxf_additions(d: RwDxfDoc, edit: std.json.DocNode, read: std.json.DocNode, dict: u64, record: u64, mut w: RwDxfWork) fails { DrawingError } {
+    let name = cad_str(edit, "name")
+    let additions = cad_field(edit, "additions")
+    let a = RwDxfNew {}
+    if additions.get("definitions") is .Some(obj) {
+        let fields = obj.fields()
+        while fields.next(obj) is .Some(f) {
+            if f.value.len() == 0 { continue }
+            if !f.value.is_array() || !(" $RW_DXF_LISTS ").contains(" ${f.key_str()} ") {
+                fail drawing_error("Unsupported DXF addition definitions")
+            }
+        }
+    }
+    if additions.get("model") is .Some(list) { rw_dxf_ids(list, "", mut a)? }
+    if additions.get("layouts") is .Some(obj) {
+        let fields = obj.fields()
+        while fields.next(obj) is .Some(f) { rw_dxf_ids(f.value, f.key_str(), mut a)? }
+    }
+    if a.count == 0 && (record == RW_DXF_NONE || rw_dxf_find(d.records[record], 1) == RW_DXF_NONE) { return }
+    if (dict != RW_DXF_NONE && d.records[dict].owner != d.records[d.root].handle) ||
+        (record != RW_DXF_NONE && d.records[record].owner != d.records[dict].handle) {
+        fail drawing_error("Invalid DXF mark ownership")
+    }
+    let scenes: Vec<RwDxfScene> = []
+    let reuse = rw_dxf_reuse(d, record, name, read, a, mut w)?
+    if additions.get("model") is .Some(list) { rw_dxf_add_space(d, edit, read, list, "", reuse, mut scenes, mut w)? }
+    if additions.get("layouts") is .Some(obj) {
+        let fields = obj.fields()
+        while fields.next(obj) is .Some(f) {
+            rw_dxf_add_space(d, edit, read, f.value, f.key_str(), reuse, mut scenes, mut w)?
+        }
+    }
+    rw_dxf_finish_spaces(d, read, mut scenes, name, mut a, mut w)?
+    rw_dxf_register(d, dict, record, name, a.entries, mut w)?
+}
+
+test "edit marks normalize signed zeros after rounding without losing small nonzero values" {
+    let input = read_json("[-0.0,0,-0.00000049,0.00000049,-0.00000051,0.00000051,-2.125]")?
+    assert rw_dxf_plain(input.root(), 0)? == "[0,0,0,0,-0.000001,0.000001,-2.125]"
+}

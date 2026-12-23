@@ -1,0 +1,307 @@
+// Sheet coordinates stay in double precision until an operator is written.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageMatrix {
+    a: f64 = 1.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 1.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn page_compose(m: PageMatrix, inner: PageMatrix) -> PageMatrix {
+    PageMatrix {
+        a: m.a * inner.a + m.c * inner.b,
+        b: m.b * inner.a + m.d * inner.b,
+        c: m.a * inner.c + m.c * inner.d,
+        d: m.b * inner.c + m.d * inner.d,
+        x: m.a * inner.x + m.c * inner.y + m.x,
+        y: m.b * inner.x + m.d * inner.y + m.y
+    }
+}
+
+priv fn page_apply(m: PageMatrix, x: f64, y: f64) -> PathPoint {
+    PathPoint { x: m.a * x + m.c * y + m.x, y: m.b * x + m.d * y + m.y }
+}
+
+priv fn page_pen(m: PageMatrix) -> f64 {
+    (m.a * m.d - m.b * m.c).abs().sqrt()
+}
+
+priv fn page_stretch(m: PageMatrix) -> f64 {
+    let aa = m.a * m.a
+    let bb = m.b * m.b
+    let cc = m.c * m.c
+    let dd = m.d * m.d
+    let half = (aa + bb + cc + dd) / 2.0
+    let u = (aa + bb - cc - dd) / 2.0
+    let v = m.a * m.c + m.b * m.d
+    (half + js_hypot(u, v)).sqrt()
+}
+
+@inline
+priv fn page_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@derive(Copy)
+priv struct PagePlain {
+    value: f64 = 0.0
+    // Just past the last digit, zero if the number needs the full reader.
+    end: u64 = 0
+}
+
+priv const PAGE_POWERS: [u64; 9] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000]
+priv const PAGE_TENS: [f64; 19] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+]
+
+// The digits at the start of eight bytes: how many, and their value.
+@derive(Copy)
+priv struct PageDigits {
+    value: u64
+    count: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn page_digits(data: [u8], at: u64) -> PageDigits {
+    let digits = std.bytes.load_u64_le(data, at) ^ 0x3030303030303030
+    // A carry only reaches bytes past the first that isn't a digit.
+    let others = ((digits + 0x7676767676767676) | digits) & 0x8080808080808080
+    let count = others.trailing_zeros() >> 3
+    if count == 0 { return PageDigits { value: 0, count } }
+    // Put the last digit in the last byte, then add up pairs and fours.
+    let pairs = digits << ((8 - count) * 8)
+    pairs = pairs * 10 + (pairs >> 8)
+    let value = ((pairs & 0x000000ff000000ff) * 0x000f424000000064 +
+        ((pairs >> 16) & 0x000000ff000000ff) * 0x0000271000000001) >> 32
+    PageDigits { value, count }
+}
+
+// The numerals the renderer writes: digits, with digits after any point.
+// Both the digits read as a whole number and the power of ten are exact
+// doubles, so one division rounds as the full reader does.
+@inline
+@overflow(wrap)
+priv fn page_plain_number(data: [u8], from: u64) -> PagePlain {
+    if from + 32 > data.len() { return page_last_number(data, from) }
+    let negative = data[from] == '-'
+    let at = if negative { from + 1 } else { from }
+    let whole = page_digits(data, at)
+    if whole.count == 0 || whole.count == 8 { return page_last_number(data, from) }
+    at += whole.count
+    let n = whole.value
+    let places: u64 = 0
+    if data[at] == '.' {
+        let first = page_digits(data, at + 1)
+        if first.count == 0 { return PagePlain {} }
+        places = first.count
+        n = n * PAGE_POWERS[places] + first.value
+        at += 1 + places
+        if places == 8 {
+            let rest = page_digits(data, at)
+            // Eighteen digits always fit. After eight more there can be others.
+            if rest.count == 8 || whole.count + rest.count > 10 { return PagePlain {} }
+            places += rest.count
+            n = n * PAGE_POWERS[rest.count] + rest.value
+            at += rest.count
+        }
+        if n > 9007199254740992 { return PagePlain {} }
+    }
+    let value = n.to_i64().to_f64() / PAGE_TENS[places]
+    PagePlain { value: if negative { -value } else { value }, end: at }
+}
+
+// The same a digit at a time, near the end of the text or for long runs.
+@overflow(wrap)
+priv fn page_last_number(data: [u8], from: u64) -> PagePlain {
+    let at = from
+    let negative = at < data.len() && data[at] == '-'
+    if negative { at += 1 }
+    let first = at
+    let n: u64 = 0
+    while at < data.len() {
+        let digit = data[at] - 48
+        if digit > 9 { break }
+        n = n * 10 + digit.to_u64()
+        at += 1
+    }
+    let digits = at - first
+    if digits == 0 { return PagePlain {} }
+    let places: u64 = 0
+    if at < data.len() && data[at] == '.' {
+        at += 1
+        let point = at
+        while at < data.len() {
+            let digit = data[at] - 48
+            if digit > 9 { break }
+            n = n * 10 + digit.to_u64()
+            at += 1
+        }
+        places = at - point
+        if places == 0 { return PagePlain {} }
+        digits += places
+    }
+    if digits > 18 || n > 9007199254740992 { return PagePlain {} }
+    let value = n.to_f64() / PAGE_TENS[places]
+    PagePlain { value: if negative { -value } else { value }, end: at }
+}
+
+// A number that fills a field.
+@inline
+priv fn page_field(data: [u8], span: u64) -> f64 fails { PageError } {
+    let plain = page_plain_number(data, span >> 32)
+    if plain.end != 0 && plain.end == (span & 0xffffffff) { return plain.value }
+    page_number(page_bytes(data, span))?
+}
+
+// Accept just the numeral grammar of svgToPDF. A lower-case exponent is
+// allowed on transforms and pen widths. No prefix parsing or leading plus.
+priv fn page_number(raw: [u8]) -> f64 fails { PageError } {
+    let plain = page_last_number(raw, 0)
+    if plain.end != 0 && plain.end == raw.len() { return plain.value }
+    page_any_number(raw)?
+}
+
+priv fn page_any_number(raw: [u8]) -> f64 fails { PageError } {
+    let at: u64 = if raw.len() != 0 && raw[0] == '-' { 1 } else { 0 }
+    let start = at
+    while at < raw.len() && page_digit(raw[at]) { at += 1 }
+    if at < raw.len() && raw[at] == '.' {
+        at += 1
+        let fraction = at
+        while at < raw.len() && page_digit(raw[at]) { at += 1 }
+        if at == fraction && fraction == start + 1 { fail PageError {} }
+    } else if at == start { fail PageError {} }
+    if at < raw.len() && raw[at] == 'e' {
+        at += 1
+        if at < raw.len() && (raw[at] == '+' || raw[at] == '-') { at += 1 }
+        let first = at
+        while at < raw.len() && page_digit(raw[at]) { at += 1 }
+        if at == first { fail PageError {} }
+    }
+    if at != raw.len() { fail PageError {} }
+    let value = std.num.parse_f64_bytes(raw) ?? { fail PageError {} }
+    if !value.is_finite() { fail PageError {} }
+    value
+}
+
+priv fn page_transform(data: [u8]) -> PageMatrix fails { PageError } {
+    let cursor = PageScan {}
+    let current = PageMatrix {}
+    while cursor.at < data.len() {
+        page_spaces(mut cursor, data)
+        let start = cursor.at
+        while cursor.at < data.len() && std.text.is_ascii_alpha(data[cursor.at]) { cursor.at += 1 }
+        let name = data[start..cursor.at]
+        if cursor.at >= data.len() || data[cursor.at] != '(' { fail PageError {} }
+        cursor.at += 1
+        page_spaces(mut cursor, data)
+        let values = [0.0f64; 6]
+        let n: u64 = 0
+        loop {
+            let from = cursor.at
+            let plain = page_plain_number(data, from)
+            if plain.end != 0 && n < 6 && plain.end < data.len() {
+                // One space before the next number, or the end of the list.
+                let mark = data[plain.end]
+                let more = mark == ' ' && plain.end + 1 < data.len() && data[plain.end+1] > ','
+                if more || mark == ')' {
+                    values[n] = plain.value
+                    n += 1
+                    cursor.at = plain.end + 1
+                    if mark == ')' { break }
+                    continue
+                }
+            }
+            while cursor.at < data.len() && data[cursor.at] != ')' && data[cursor.at] != ',' && !std.bytes.is_space(data[cursor.at]) {
+                cursor.at += 1
+            }
+            if from == cursor.at || n == 6 { fail PageError {} }
+            values[n] = page_number(data[from..cursor.at])?
+            n += 1
+            page_spaces(mut cursor, data)
+            if cursor.at == data.len() { fail PageError {} }
+            if data[cursor.at] == ')' { cursor.at += 1; break }
+            if data[cursor.at] == ',' { cursor.at += 1; page_spaces(mut cursor, data) }
+        }
+        page_spaces(mut cursor, data)
+        let a = values[0]
+        let b = values[1]
+        let c = values[2]
+        let step = if std.bytes.eq(name, b"translate") && n <= 2 {
+            PageMatrix { x: a, y: b }
+        } else if std.bytes.eq(name, b"scale") && n <= 2 {
+            PageMatrix { a, d: if n == 2 { b } else { a } }
+        } else if std.bytes.eq(name, b"matrix") && n == 6 {
+            PageMatrix { a, b, c, d: values[3], x: values[4], y: values[5] }
+        } else if std.bytes.eq(name, b"rotate") && (n == 1 || n == 3) {
+            if a.abs() > 360000.0 { fail PageError {} }
+            let angle = a * std.f64.PI / 180.0
+            let sin = js_sin(angle)
+            let cos = js_cos(angle)
+            let turn = PageMatrix { a: cos, b: sin, c: -sin, d: cos }
+            let pivot = PageMatrix { x: b, y: c }
+            page_compose(pivot, page_compose(turn, PageMatrix { x: -b, y: -c }))
+        } else if std.bytes.eq(name, b"skewX") && n == 1 {
+            if a.abs() > 85.0 { fail PageError {} }
+            PageMatrix { c: js_tan(a * std.f64.PI / 180.0) }
+        } else { fail PageError {} }
+        current = page_compose(current, step)
+    }
+    current
+}
+
+test "sheet transforms apply inner maps first and rotate about a pivot" {
+    let m = page_transform(b"translate(4,3) scale(2) rotate(90 2 3)")?
+    let p = page_apply(m, 3.0, 3.0)
+    assert (p.x - 8.0).abs() < 1e-12 && (p.y - 11.0).abs() < 1e-12
+    assert page_pen(m) == 2.0 && page_stretch(m) == 2.0
+    assert page_stretch(page_transform(b" matrix(1, 0 0 -2 0 5) ")?) == 2.0
+    for spaced in ["translate(4,3) scale(2)", "translate(4 3 )scale(2 )", "translate( 4 ,3 )  scale( 2)", "translate(4  3) scale(2.0 )"] {
+        let q = page_apply(page_transform(spaced)?, 1.0, 1.0)
+        assert q.x == 6.0 && q.y == 5.0
+    }
+    for bad in ["rotate(4,5)", "scale(  )", "translate(,3)", "rotate(1.2E3)", "matrix(1 2 3 4 5 6 7)", "scale(4) text"] {
+        let _ = page_transform(bad) catch { PageError {} => { continue } }
+        assert false
+    }
+}
+
+test "plain numerals read as the full reader does" {
+    let state: u64 = 1
+    let text = ""
+    for whole in 0..12u64 {
+        for places in 0..14u64 {
+            for sign in ["", "-"] {
+                text.clear()
+                text.push(sign)
+                for i in 0..whole + places {
+                    if i == whole { text.push(".") }
+                    state = (state * 48271) % 2147483647
+                    text.push("${state % 10}")
+                }
+                let length = text.len()
+                let full = page_any_number(text) ?? -0.5
+                // Read again with markup after it, eight bytes at a time.
+                text.push("\" x2=\"1234567890123456789012345\"")
+                let given: [u8] = text
+                for end in [length, given.len()] {
+                    let data = given[0..end]
+                    let quick = page_plain_number(data, 0)
+                    assert quick.end == 0 || (quick.end == length && quick.value.to_bits() == full.to_bits())
+                    assert quick.end != 0 || whole == 0 || whole + places > 15
+                    assert (page_field(data, length) ?? -0.5).to_bits() == full.to_bits()
+                }
+            }
+        }
+    }
+    // Forms the quick reader leaves alone, and values no division can round.
+    for given in ["1.", ".5", "", "-", "+1", "1e3", "1.5e-2", "9007199254740993", "90237918.08918589", "0.1234567890123456789"] {
+        let full = page_any_number(given) ?? -0.5
+        let data = "$given\"                                "
+        assert (page_field(data, given.len()) ?? -0.5).to_bits() == full.to_bits()
+    }
+    assert (page_field(b"-0\"", 2)?).to_bits() == (-0.0f64).to_bits()
+}

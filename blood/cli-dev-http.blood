@@ -1,0 +1,333 @@
+// A single readiness queue owns the loopback listener and all clients.
+// Keep the pending state requests here, never in a blocking route handler.
+namespace tsdraft
+
+priv const DEV_CLIENTS: u64 = 64
+priv const DEV_WAITERS: u64 = 24
+priv const DEV_STREAMS: u64 = 12
+priv const DEV_OUTPUT: u64 = 96 * 1024 * 1024
+
+@derive(std.Eq,Copy)
+priv enum DevPhase { Reading, Ready, Waiting, Reply, Streaming, Closed }
+
+priv linear struct DevPeer {
+    fd: std.os.Fd
+    token: std.sys.Token
+    phase: DevPhase = .Reading
+    writing: bool = false
+    deadline: u64
+    request: DevRequest = DevRequest {}
+    after: f64 = 0.0
+    // Reuse the request buffer for the response head and SSE chunks.
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn dh_close(move peer: DevPeer) needs { std.sys.Net } {
+    let DevPeer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn dh_shutdown(move peers: Vec<DevPeer>) needs { std.sys.Net } {
+    for peer in move peers { dh_close(move peer) }
+}
+
+priv fn dh_accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut peers: Vec<DevPeer>, mut serial: u64, now: u64)
+    needs { std.sys.Net,std.sys.Poll } fails { std.sys.IoError } {
+    // Bound the backlog work in each turn, even under a connection flood.
+    for _ in 0..8 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            err => {
+                if err.kind is .WouldBlock { return }
+                if err.kind is .Other(code) && (code==std.os.EINTR || code==std.os.ECONNABORTED) { continue }
+                fail err
+            }
+        }
+        if peers.len()>=DEV_CLIENTS { std.sys.Net.close_quiet(move fd); continue }
+        serial += 1
+        let token = std.sys.Token { raw: serial }
+        std.sys.Poll.register_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Readable)) catch {
+            err => { std.sys.Net.close_quiet(move fd); fail err }
+        }
+        peers.push(DevPeer { fd: move fd, token, deadline: now+5000 })
+    }
+}
+
+priv fn dh_receive(mut p: DevPeer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let previous = p.data.len()
+    let got = std.sys.Net.recv_upto(p.fd,mut p.data,DEV_HEAD_LIMIT-previous)?
+    if got==0 { p.phase = .Closed; return }
+    if dh_scan(p.data,previous) is .Some(request) {
+        p.request = move request
+        p.phase = .Ready
+        p.data.clear()
+    }
+}
+
+priv fn dh_send(mut p: DevPeer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.send_from(p.fd,p.data,p.sent)?
+    if n==0 { p.phase = .Closed; return }
+    p.sent += n
+    if p.sent<p.data.len() { return }
+    p.sent = 0
+    if p.phase==.Streaming {
+        // Release old snapshots even for clients that stay connected for days.
+        if p.data.cap()>65536 { p.data = std.bytes.Bytes.new() } else { p.data.clear() }
+    } else if p.body.is_empty() {
+        p.phase = .Closed
+    } else {
+        p.data = std.mem.replace(mut p.body,std.bytes.Bytes.new())
+    }
+}
+
+priv fn dh_io(mut p: DevPeer, event: std.sys.PollEvent) needs { std.sys.Net } {
+    if event.error { p.phase = .Closed; return }
+    try {
+        if p.writing && event.writable { dh_send(mut p)? }
+        else if event.readable && p.phase==.Reading { dh_receive(mut p)? }
+        else if event.hangup || event.readable { p.phase = .Closed }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { p.phase = .Closed }
+        }
+    }
+}
+
+priv fn dh_arm(mut poll: std.sys.Poller, mut p: DevPeer, now: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let writing = !p.data.is_empty() && p.phase!=.Reading
+    if writing!=p.writing {
+        let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut poll,p.fd.borrow(),p.token,interest)?
+        p.writing = writing
+        if writing { p.deadline = now+15000 }
+    }
+}
+
+// Keep separate limits so a set of live tabs and long polls still leaves
+// room for requests for the viewer, drawings and pictures.
+@derive(Copy)
+priv struct DevBudget {
+    streams: u64 = 0
+    waits: u64 = 0
+    output: u64 = 0
+}
+
+priv fn dh_reply(mut p: DevPeer, session: str, move reply: DevReply, mut budget: DevBudget) {
+    let cache = p.request.path=="/mark.svg" && reply.status==200
+    let head = dh_headers(reply,session,cache)
+    if head.is_none() || reply.body.len()>DRAWING_JSON_LIMIT || reply.body.len()+budget.output>DEV_OUTPUT {
+        let status: u16 = if head.is_none() { 500 } else { 503 }
+        p.data = dh_base(status,session)
+        p.data.push_str("cache-control: no-store\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    } else {
+        p.data = head ?? return
+        p.body = std.mem.replace(mut reply.body,std.bytes.Bytes.new())
+    }
+    p.phase = .Reply
+    budget.output += p.data.len()+p.body.len()
+}
+
+priv fn dh_route(mut app: DevApp, path: str, query: std.json.DocNode) -> DevReply
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process } {
+    dev_route(mut app,path,query) catch {
+        DrawingError { message } => dev_text(message,"text/plain",500),
+        std.sys.IoError { kind, .. } => dev_text(kind.message(),"text/plain",500),
+    }
+}
+
+priv fn dh_dispatch(mut app: DevApp, mut p: DevPeer, now: u64, timeout_ms: u64, mut budget: DevBudget)
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process } {
+    if p.request.status!=200 {
+        dh_reply(mut p,app.session,DevReply { status: p.request.status, mime: "" },mut budget)
+        return
+    }
+    if p.request.path=="/events" {
+        if budget.streams>=DEV_STREAMS {
+            dh_reply(mut p,app.session,DevReply { status: 503 },mut budget)
+            return
+        }
+        let frames = dh_frames(dev_hello(app))
+        p.data = dh_stream(app.session)
+        if frames is .Some(text) && budget.output+p.data.len()+text.len()+16<=DEV_OUTPUT && dh_chunk(mut p.data,text) {
+            p.phase = .Streaming
+            budget.streams += 1
+            budget.output += p.data.len()
+        } else {
+            dh_reply(mut p,app.session,DevReply { status: 503 },mut budget)
+        }
+        return
+    }
+    let query = read_document(p.request.query) ?? {
+        dh_reply(mut p,app.session,DevReply { status: 400 },mut budget)
+        return
+    }
+    let q = query.root()
+    let expired = false
+    if p.request.path=="/state.json" && q.get("after").is_some() {
+        if p.phase==.Ready {
+            let wait = dh_wait(q,app.session,timeout_ms) ?? {
+                dh_reply(mut p,app.session,dev_text("after must be a build number, timeout milliseconds","",400),mut budget)
+                return
+            }
+            p.after = wait.after
+            p.deadline = now+wait.delay
+        }
+        if app.build.to_f64()<=p.after || app.pending.is_some() {
+            if p.deadline>now {
+                if budget.waits>=DEV_WAITERS {
+                    dh_reply(mut p,app.session,DevReply { status: 503 },mut budget)
+                    return
+                }
+                budget.waits += 1
+                p.phase = .Waiting
+                return
+            }
+            expired = true
+        }
+    }
+    let reply = dh_route(mut app,p.request.path,q)
+    if expired && reply.status==200 { reply.status = 202 }
+    dh_reply(mut p,app.session,move reply,mut budget)
+}
+
+priv fn dh_publish(mut peers: Vec<DevPeer>, frames: Option<str>, mut budget: DevBudget) {
+    for i in 0..peers.len() {
+        if peers[i].phase!=.Streaming { continue }
+        let before = peers[i].data.len()
+        if frames is .Some(text) && budget.output+text.len()+16<=DEV_OUTPUT && dh_chunk(mut peers[i].data,text) {
+            budget.output += peers[i].data.len()-before
+        } else {
+            peers[i].phase = .Closed
+        }
+    }
+}
+
+priv fn dh_maintenance(mut peers: Vec<DevPeer>, mut poll: std.sys.Poller, now: u64, wake: u64) -> u64
+    needs { std.sys.Net,std.sys.Poll } {
+    let next = wake
+    let i = 0u64
+    while i<peers.len() {
+        if peers[i].phase!=.Closed {
+            dh_arm(mut poll,mut peers[i],now) catch {
+                std.sys.IoError { .. } => { peers[i].phase = .Closed }
+            }
+        }
+        let timed = peers[i].phase!=.Streaming || peers[i].writing
+        if peers[i].phase==.Closed || (timed && peers[i].deadline<=now && peers[i].phase!=.Waiting) {
+            std.sys.Poll.deregister_fd(mut poll,peers[i].fd.borrow()) ?? ()
+            let peer = peers.swap_remove(i) ?? break
+            dh_close(move peer)
+            continue
+        }
+        if timed { next = std.num.min(next,peers[i].deadline) }
+        i += 1
+    }
+    next
+}
+
+priv fn dh_serve(mut app: DevApp, listener: std.os.Fd, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller, timeout_ms: u64)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Signals,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process, std.os.Libc }
+    fails { DrawingError,std.sys.IoError } {
+    let peers = Vec.new_linear<DevPeer>()
+    defer dh_shutdown(move peers)
+    let serial = 0u64
+    let ready: Vec<std.sys.PollEvent> = []
+    let tick = 0u64
+    let heartbeat = std.sys.Clock.now()/1000000+15000
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() { return }
+        let now = std.sys.Clock.now()/1000000
+        let force = false
+        let budget = DevBudget {}
+        for i in 0..peers.len() {
+            match peers[i].phase {
+                .Ready => if peers[i].request.path=="/state.json" { force = true },
+                .Waiting => {
+                    if now>=peers[i].deadline { force = true }
+                    budget.waits += 1
+                },
+                .Reply => { budget.output += peers[i].data.len()+peers[i].body.len() },
+                .Streaming => {
+                    budget.streams += 1
+                    budget.output += peers[i].data.len()
+                },
+                _ => {},
+            }
+        }
+        if force || now>=tick {
+            let events = dev_tick(mut app,force,budget.streams>0)?
+            if app.stop { return }
+            if budget.streams>0 && !events.is_empty() { dh_publish(mut peers,dh_frames(events),mut budget) }
+            now = std.sys.Clock.now()/1000000
+            tick = now+app.watch.delay_ms(std.sys.Clock.now())
+        }
+        if now>=heartbeat {
+            dh_publish(mut peers,.Some(": keep-alive\n\n"),mut budget)
+            heartbeat = now+15000
+        }
+        for i in 0..peers.len() {
+            if peers[i].phase==.Waiting {
+                if peers[i].deadline>now && (app.build.to_f64()<=peers[i].after || app.pending.is_some()) { continue }
+                budget.waits -= 1
+            } else if peers[i].phase!=.Ready { continue }
+            dh_dispatch(mut app,mut peers[i],now,timeout_ms,mut budget)
+            if app.stop { return }
+        }
+        now = std.sys.Clock.now()/1000000
+        let wake = dh_maintenance(mut peers,mut poll,now,std.num.min(tick,heartbeat))
+        let delay = std.num.max(now,wake)-now
+        let _ = std.sys.Poll.wait(mut poll,mut ready,.Some(delay*1000000))?
+        now = std.sys.Clock.now()/1000000
+        for event in ready {
+            if event.token.raw==0 {
+                dh_accept(listener,mut poll,mut peers,mut serial,now)?
+                continue
+            }
+            // Tokens never name a subsequent occupant of the same slot.
+            for i in 0..peers.len() {
+                if peers[i].token==event.token {
+                    dh_io(mut peers[i],event)
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn dh_bind(port: Option<u16>) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError,DrawingError } {
+    let options = std.sys.ListenOptions { backlog: 64 }
+    if port is .Some(n) {
+        if n!=0 && n<1024 { fail drawing_error("Cannot listen on a privileged port") }
+        return std.sys.Net.listen(std.sys.SocketAddr.localhost(n),options)?
+    }
+    for n in 4610..4620 {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(n.to_u16()),options) catch {
+            err => {
+                if err.kind is .Other(code) && code==std.os.EADDRINUSE { continue }
+                fail err
+            }
+        }
+        return move fd
+    }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0),options)?
+}
+
+priv fn cli_dev_http(mut app: DevApp, port: Option<u16>, timeout_ms: u64) -> u8
+    needs { std.sys.Net,std.sys.Poll,std.sys.Signals,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process, std.os.Libc }
+    fails { DrawingError,std.sys.IoError } {
+    if !dh_field(app.session) || app.session.len()>256 { fail drawing_error("Invalid dev session") }
+    let listener = dh_bind(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true)?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int,std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
+    if dev_bound(mut app,std.sys.Net.local_port(listener)?)? && !app.stop {
+        dh_serve(mut app,listener,signals,mut poll,timeout_ms)?
+    }
+    0
+}

@@ -1,0 +1,226 @@
+namespace tsdraft
+
+priv struct CadImage {
+    priv name: str,
+    priv path: str,
+    priv handle: str,
+    priv pixels: GeoPoint,
+    priv page: str,
+    priv users: u64,
+}
+
+priv struct CadImages {
+    priv pdf: bool,
+    priv definitions: Vec<CadImage> = [],
+    priv by_path: std.BTreeMap<str, u64>,
+    priv by_name: std.BTreeMap<str, u64>,
+    priv next: std.BTreeMap<str, u64>,
+    priv count: u64 = 0,
+}
+
+priv fn cad_scan_images(mut images: CadImages, mut w: CadFile, n: std.json.DocNode) fails { DrawingError } {
+    let list = cad_field(n, "entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let pdf = images.pdf
+        if cad_str(e, "kind") != (if pdf { "underlay" } else { "image" }) { continue }
+        images.count += 1
+        let path = cad_str(e, "path").replace("\\", "/")
+        // A live SVG can supply an absolute or empty resource key.
+        // Only the scene planner sees this marker. File output always
+        // requires a relative path, even on a marked entity.
+        if !w.collect || !cad_bool(e,"_livePath") { author_path(path, false)? }
+        let page = cad_str(e, "page", "1")
+        let reference = if pdf { "$path|$page" } else { path.clone() }
+        let pixels = cad_point(e, if pdf { "pageSize" } else { "pixels" })
+        if pixels.x <= 0.0 || pixels.y <= 0.0 || (!pdf && (pixels.x.round() != pixels.x || pixels.y.round() != pixels.y)) {
+            fail drawing_error("Invalid image pixels")
+        }
+        if images.by_path.get_cloned(reference) is .Some(i) {
+            let prev = images.definitions[i].pixels
+            // Raster pixels belong to the definition. A PDF definition
+            // identifies a file and page, with size on each placement.
+            if !pdf && (prev.x != pixels.x || prev.y != pixels.y) { fail drawing_error("Inconsistent image dimensions") }
+            continue
+        }
+        let start: u64 = 0
+        let end = path.len()
+        for i in 0..path.len() {
+            if path.byte(i) == '/' { start = i+1; end = path.len() }
+            if path.byte(i) == '.' && i > start { end = i }
+        }
+        let base = if start == end { "image" } else { path[start..end].clone() }
+        let name = if pdf { "$base - $page" } else { base.clone() }
+        let key = author_key(name)
+        if images.by_name.contains(key) {
+            let i = images.next.get_cloned(key) ?? 2
+            loop {
+                name = if pdf { "$base ($i) - $page" } else { "$base$i" }
+                if !images.by_name.contains(author_key(name)) { break }
+                i += 1
+            }
+            images.next.insert(key.clone(), i+1)
+        }
+        // Image paths are case sensitive, including the base name.
+        let handle = if pdf { cad_hash("underlay-definition:$reference", "") } else { cad_hash("image-definition:$path", "") }
+        cad_write_claim(mut w, handle)
+        images.by_path.insert(move reference, images.definitions.len())
+        images.by_name.insert(author_key(name), images.definitions.len())
+        images.definitions.push(CadImage { name, path, handle, pixels, page, users: w.users.len() })
+        w.users.push([])
+    }
+}
+
+// How many underlays, images and wipeouts a drawing holds in all its
+// spaces. Most have none, and need no further walk for them.
+@derive(Copy)
+priv struct CadPictureCounts {
+    priv underlays: u64 = 0
+    priv images: u64 = 0
+    priv wipeouts: u64 = 0
+}
+
+priv fn cad_count_pictures(root: std.json.DocNode) -> CadPictureCounts {
+    let n = CadPictureCounts {}
+    cad_count_space_pictures(mut n, root)
+    for key in ["layouts", "blocks"] {
+        let list = cad_field(root, key)
+        let it = list.elems()
+        while it.next(list) is .Some(space) { cad_count_space_pictures(mut n, space) }
+    }
+    n
+}
+
+priv fn cad_count_space_pictures(mut n: CadPictureCounts, space: std.json.DocNode) {
+    let list = cad_field(space, "entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let .Some(field) = e.get("kind") else { continue }
+        let .Some(kind) = field.as_str_bytes() else { continue }
+        if kind.len() == 5 && std.bytes.eq(kind, b"image") { n.images += 1 }
+        else if kind.len() == 7 && std.bytes.eq(kind, b"wipeout") { n.wipeouts += 1 }
+        else if kind.len() == 8 && std.bytes.eq(kind, b"underlay") { n.underlays += 1 }
+    }
+}
+
+priv fn cad_images(root: std.json.DocNode, mut w: CadFile, pdf: bool = false, expected: u64 = 1) -> CadImages fails { DrawingError } {
+    let images = CadImages { pdf, by_path: std.BTreeMap.new(), by_name: std.BTreeMap.new(), next: std.BTreeMap.new() }
+    if expected == 0 { return images }
+    cad_scan_images(mut images, mut w, root)?
+    for key in ["layouts", "blocks"] {
+        let list = cad_field(root, key)
+        let it = list.elems()
+        while it.next(list) is .Some(n) { cad_scan_images(mut images, mut w, n)? }
+    }
+    if images.count > 0 && pdf {
+        cad_write_claim(mut w, cad_hash("dictionary:", "acad_pdfdefinitions"))
+    } else if images.count > 0 {
+        cad_write_claim(mut w, cad_hash("dictionary:", "acad_image_dict"))
+        cad_write_claim(mut w, cad_hash("raster-variables:", ""))
+    }
+    images
+}
+
+priv fn cad_image_objects(mut w: CadFile, images: CadImages) {
+    if images.count == 0 { return }
+    let dict = cad_hash("dictionary:", if images.pdf { "acad_pdfdefinitions" } else { "acad_image_dict" })
+    cad_write_dictionary(mut w, dict)
+    for (_, i) in images.by_name.entries_cloned() {
+        let def = images.definitions[i]
+        cad_write_entry(mut w, cad_escape(def.name), def.handle)
+    }
+    for i in 0..images.definitions.len() {
+        let def = images.definitions[i]
+        cad_write_byte(mut w, if images.pdf { 49 } else { 48 })
+        cad_write_name(mut w, def.handle)
+        cad_write_name(mut w, dict)
+        cad_write_word(mut w, w.users[def.users].len())
+        for j in 0..w.users[def.users].len() {
+            let h = w.users[def.users][j].clone()
+            cad_write_name(mut w, h)
+        }
+        w.capacity += 256+8*w.users[def.users].len()
+        cad_write_string(mut w, cad_escape(def.path.replace("/", "\\")))
+        if images.pdf { cad_write_name(mut w, def.page); continue }
+        cad_write_point(mut w, def.pixels)
+        cad_write_literal(mut w, cad_digits(1.0/def.pixels.x))
+    }
+}
+
+priv fn cad_raster_objects(mut w: CadFile, p: CadPlan, root: std.json.DocNode) {
+    if p.images.count == 0 { return }
+    cad_image_objects(mut w, p.images)
+    for i in 0..w.reactors.len() {
+        let (handle, image) = w.reactors[i].clone()
+        cad_write_byte(mut w, 50)
+        cad_write_name(mut w, handle)
+        cad_write_name(mut w, image)
+        w.capacity += 144
+    }
+    cad_write_group(mut w, 0, "RASTERVARIABLES")
+    cad_write_owned(mut w, cad_hash("raster-variables:", ""), "1")
+    cad_write_group(mut w, 100, "AcDbRasterVariables")
+    cad_write_field(mut w, 90, 0.0)
+    cad_write_field(mut w, 70, if cad_bool(root, "imageFrame", true) { 1.0 } else { 0.0 })
+    cad_write_field(mut w, 71, 1.0)
+    cad_write_field(mut w, 72, match p.units { 1 => 5.0, 2 => 6.0, 4 => 1.0, 5 => 2.0, _ => 3.0 })
+}
+
+priv fn cad_image(mut w: CadFile, p: CadPlan, e: std.json.DocNode, id: str, mut box: GeoBox) fails { DrawingError } {
+    let path = cad_str(e, "path").replace("\\", "/")
+    let .Some(i) = p.images.by_path.get_cloned(path) else { fail drawing_error("Unknown image path") }
+    let def = p.images.definitions[i]
+    let pixels = def.pixels
+    let own = if id.is_empty() { cad_hex(w.seed-1) } else { cad_hash("", id) }
+    let reactor = if id.is_empty() { cad_write_take(mut w) } else { cad_hash("image-reactor:", id) }
+    if !id.is_empty() { cad_write_claim(mut w, reactor) }
+    w.users[def.users].push(reactor.clone())
+    w.reactors.push((reactor.clone(), own))
+    let dir = cad_direction(cad_num(e, "rotation"))
+    let width = cad_num(e, "width")
+    let height = cad_num(e, "height")
+    cad_positive(width, "image width")?
+    cad_positive(height, "image height")?
+    let u = GeoPoint { x: width/pixels.x*dir.x, y: width/pixels.x*dir.y }
+    let v = GeoPoint { x: -height/pixels.y*dir.y, y: height/pixels.y*dir.x }
+    let at = cad_rounded(cad_point(e, "at"))
+    for x in [0.0f64, pixels.x] {
+        for y in [0.0f64, pixels.y] { cad_include(mut box, cad_shift(cad_shift(at, u, x), v, y)) }
+    }
+    let clip = cad_field(e, "clip")
+    let cropped = e.get("clip").is_some()
+    let points: Vec<GeoPoint> = []
+    if cropped {
+        let det = u.x*v.y-u.y*v.x
+        if clip.len() < 2 || det == 0.0 { fail drawing_error("Invalid image clip") }
+        let it = clip.elems()
+        while it.next(clip) is .Some(pt) {
+            let xy = cad_pair(pt)
+            let dx = cad_round(xy.x)-at.x
+            let dy = cad_round(xy.y)-at.y
+            points.push(GeoPoint { x: (dx*v.y-dy*v.x)/det-0.5, y: pixels.y-(u.x*dy-u.y*dx)/det-0.5 })
+            if clip.len() > 2 { cad_include(mut box, xy) }
+        }
+        let a = points[0]
+        let b = points[points.len()-1]
+        if points.len() == 2 {
+            for x in [a.x, b.x] {
+                for y in [a.y, b.y] { cad_include(mut box, cad_shift(cad_shift(at, u, x+0.5), v, pixels.y-y-0.5)) }
+            }
+            points[0] = GeoPoint { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }
+            points[1] = GeoPoint { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }
+        } else if a.x != b.x || a.y != b.y { points.push(a) }
+    } else {
+        points.push(GeoPoint { x: -0.5, y: -0.5 })
+        points.push(GeoPoint { x: pixels.x-0.5, y: pixels.y-0.5 })
+    }
+    cad_write_point(mut w, at)
+    for value in [u.x, u.y, v.x, v.y] { cad_write_literal(mut w, cad_digits(value)) }
+    cad_write_point(mut w, pixels)
+    cad_write_name(mut w, def.handle)
+    cad_write_byte(mut w, cad_flag(cad_bool(e, "transparent"), 1) | cad_flag(cropped, 2) | cad_flag(cad_bool(e, "invertClip"), 4))
+    cad_write_name(mut w, reactor)
+    cad_write_byte(mut w, if points.len() == 2 { 1 } else { 2 })
+    cad_write_word(mut w, points.len())
+    for pt in points { cad_write_literal(mut w, cad_digits(pt.x)); cad_write_literal(mut w, cad_digits(pt.y)) }
+}

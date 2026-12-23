@@ -1,0 +1,885 @@
+// Cursors keep the source on its JSON tape. A sheet boxes the model once
+// and replays just the visible entities for each view.
+namespace tsdraft
+
+priv struct Scene {
+    priv authored_svg: bool = false
+    priv live_svg: bool = false
+    priv recovered: bool = false
+    priv reading: bool = false
+    priv underlays: bool = false
+    priv source_bytes: u64 = 0
+    priv sources: Map<str,std.bytes.Bytes> = Map.new()
+    priv aliases: Map<str,u64> = Map.new()
+    priv plan: CadPlan
+    priv spaces: Vec<CadSpace> = []
+    priv layers: Map<str, SceneLayer>
+    priv patterns: Map<str, Vec<f64>>
+    priv marked: std.Set<str> = std.Set.new()
+    priv loaded: Map<u64, (str,u64)> = Map.new()
+}
+
+priv struct SceneLayer {
+    priv rgb: str = ""
+    priv name: str = ""
+    priv color: u64 = 7
+    priv weight: f64 = 25.0
+    priv line: str = ""
+    priv off: bool = false
+    priv frozen: bool = false
+}
+
+priv struct SceneLook {
+    priv ink: str = ""
+    priv background: str = "#ffffff"
+    priv stroke: f64 = 1.0
+    priv reach: f64 = 0.0
+    priv transparency: bool = false
+    priv table: str = ""
+    priv unit: f64 = 0.0
+    priv scale: f64 = 1.0
+    priv dash: f64 = 1.0
+    priv points: ScenePoints = ScenePoints {}
+    priv indent: str = "    "
+    priv origin: GeoPoint = GeoPoint { x: 0.0, y: 0.0 }
+    priv up: GeoPoint = GeoPoint { x: 0.0, y: 1.0 }
+    priv window: GeoBox = cad_empty()
+    priv frozen: std.Set<str> = std.Set.new()
+    priv view: bool = false
+    priv measure: bool = false
+}
+
+priv struct ScenePlace {
+    priv cells: bool = false
+    priv alpha: u64 = 255
+    priv held: bool = false
+    priv matrix: CadMatrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
+    priv depth: u64 = 0
+    priv calls: u64 = 0
+    priv layer: SceneLayer = SceneLayer {}
+    priv block: str = ""
+    // Resource keys follow the full attachment path. CAD layer names
+    // refer only to the drawing declaring the layer.
+    priv prefix: str = ""
+    priv layer_prefix: str = ""
+    priv source: u64 = 0
+    priv owner: str = "5"
+    priv line: str = ""
+    priv weight: f64 = 25.0
+    priv figures: f64 = 1.0
+}
+
+@derive(Copy)
+priv struct SceneBox {
+    priv bounds: GeoBox = cad_empty()
+    priv slack: f64 = 0.0
+    priv figures: f64 = 0.0
+    priv first: u64 = 0
+    priv count: u64 = 0
+}
+
+priv struct ScenePass {
+    priv read: ReadFragments = ReadFragments {}
+    priv shapes: SceneShapes = SceneShapes {}
+    priv layouts: SceneLayouts = SceneLayouts {}
+    priv curves: SceneCurves = SceneCurves {}
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Where the picture at hand starts in the body, for the output limit.
+    priv first: u64 = 0
+    priv media: SceneMedia = SceneMedia {}
+    priv defs: str = ""
+    priv gradients: u64 = 0
+    priv work: u64 = 0
+    priv count: u64 = 0
+    priv boxes: Vec<SceneBox> = []
+    priv runs: Vec<SceneRun> = []
+    priv symbols: Vec<SceneBox> = []
+    priv figures: f64 = 0.0
+    priv relative: bool = true
+    priv nested: Map<str, GeoBox> = Map.new()
+    priv tree: SceneTree = SceneTree {}
+    priv ids: Map<str, GeoBox> = Map.new()
+}
+
+priv fn scene_prepare(root: std.json.DocNode, options: SceneOptions) -> Scene fails { DrawingError } {
+    let version = cad_str(root, "dxf", "R2018")
+    if version != "R2018" && version != "R12" { fail drawing_error("Expected an R12 or R2018 drawing") }
+    let scene = Scene { reading: options.reading, recovered:options.recovered, plan: cad_scene_plan(root)?, layers: Map.new(), patterns: Map.new() }
+    if options.reading && !options.measured.is_empty() { scene_read_fonts(root,mut scene.plan,options.measured)? }
+    if scene.plan.pdf.count > 0 {
+        scene.underlays = scene_has_underlay(root)
+        let blocks = cad_field(root,"blocks")
+        let reader = blocks.elems()
+        while !scene.underlays {
+            let .Some(block) = reader.next(blocks) else { break }
+            scene.underlays = scene_has_underlay(block)
+        }
+    }
+    if !scene.plan.table_styles.is_empty() { scene.spaces = scene_table_spaces(root,mut scene.plan)? }
+    if options.transparency && !scene.plan.leaders.is_empty() {
+        scene_held_blocks(root,root,mut scene.plan)
+        let layouts = cad_field(root,"layouts")
+        let reader = layouts.elems()
+        while reader.next(layouts) is .Some(sheet) { scene_held_blocks(root,sheet,mut scene.plan) }
+    }
+    let layers = cad_field(root, "layers")
+    let it = layers.elems()
+    while it.next(layers) is .Some(l) {
+        let name = cad_str(l, "name")
+        let c = cad_num(l, "color", 7.0)
+        if c < 1.0 || c > 255.0 { fail drawing_error("Invalid layer color for $name") }
+        let weight = cad_weight(l)?
+        let rgb = if options.reading && l.get("trueColor") is .Some(c) { "#${std.text.fmt_hex_u64(c.as_u64() ?? 0,6)}" } else { "" }
+        scene.layers.insert(author_key(name), SceneLayer { name, rgb, color: c.to_u64(),
+            line: author_key(cad_str(l, "linetype")), weight: if weight < 0.0 { 25.0 } else { weight },
+            off: cad_bool(l, "off"), frozen: cad_bool(l, "frozen") || (!options.draw_no_plot && !cad_bool(l, "plot", true)) })
+    }
+    let types = cad_field(root, "linetypes")
+    let lines = types.elems()
+    while lines.next(types) is .Some(line) {
+        let pattern: Vec<f64> = []
+        let items = cad_field(line, "pattern")
+        let runs = items.elems()
+        while runs.next(items) is .Some(run) {
+            let .Some(value) = run.as_f64() else { fail drawing_error("SVG does not support complex linetype marks") }
+            pattern.push(value)
+        }
+        let key = author_key(cad_str(line,"name"))
+        if cad_count(line,"marks") > 0 { let _ = scene.marked.insert(key.clone()) }
+        if !pattern.is_empty() { scene.patterns.insert(move key, move pattern) }
+    }
+    scene
+}
+
+// Plan each loaded drawing once. Indices into a flat array keep plans
+// stable across all viewport and layout passes, with no JSON copies.
+priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>, options: SceneOptions,
+    assets: Option<std.json.Doc> = .None, live: bool = false) -> Scene fails { DrawingError } {
+    let aliases = SceneAliases { live }
+    let looks: u64 = 0
+    let s = scene_references(root,refs,depth,mut library,options,assets,mut looks,mut aliases)?
+    // Once nested lookups exceed the picture budget, only direct xrefs
+    // survive. Keep their slots, but cut every link below them.
+    if looks > 4096 {
+        for item in mut library { item.loaded = Map.new() }
+    }
+    s
+}
+
+priv fn scene_references(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>,
+    options: SceneOptions, assets: Option<std.json.Doc>, mut looks: u64, mut aliases: SceneAliases) -> Scene fails { DrawingError } {
+    let s = scene_prepare(root,options)?
+    if assets is .Some(files) {
+        if files.is_empty() || files.raw().len > 67108864 { fail drawing_error("Expected assets up to 64 MiB") }
+        scene_sources(mut s,files.root(),mut aliases)?
+    }
+    if !refs.is_object() || refs.len() == 0 || (depth > 0 && looks > 4096) { return s }
+    let keys: Map<str,str> = Map.new()
+    let fields = refs.fields()
+    while fields.next(refs) is .Some(f) {
+        let name = f.key_str()
+        if name.len() > 1020 || (name.len() > 255 && std.utf16.utf8_to_utf16(name).len() > 255) { continue }
+        keys.insert(author_key(name),move name)
+    }
+    if depth > 0 {
+        looks += keys.len()
+        if looks > 4096 { return s }
+    }
+    if depth >= 16 || cad_count(root,"xrefs") == 0 { return s }
+    let slots: Map<str,u64> = Map.new()
+    for i in 0..s.plan.blocks.len() {
+        let b = s.plan.blocks[i]
+        if !b.xref { continue }
+        let cursor = b.cursor
+        let record = cursor.next(cad_field(root,"xrefs")) ?? root
+        if depth > 0 && !cad_bool(record,"attach") { continue }
+        let found = keys.get_cloned(author_key(b.name))
+        if found.is_none() && options.by_name { continue }
+        let source = found ?? cad_str(record,"path")
+        if slots.get_cloned(source) is .Some(slot) {
+            s.loaded.insert(i,(source,slot))
+            continue
+        }
+        let .Some(given) = refs.get(source) else { continue }
+        let external = given.get("drawing") ?? given
+        if !external.is_object() || !cad_field(external,"entities").is_array() || !cad_field(external,"layers").is_array() {
+            fail drawing_error("Expected drawing for SVG xref ${b.name}")
+        }
+        let child = if given.get("drawing").is_some() && given.get("xrefs").is_some() {
+            let nested = cad_field(given,"xrefs")
+            if !nested.is_object() { fail drawing_error("Expected an object of attached SVG references") }
+            scene_references(external,nested,depth+1,mut library,options,.None,mut looks,mut aliases)?
+        } else { scene_prepare(external,options)? }
+        if given.get("drawing").is_some() { scene_sources(mut child,given,mut aliases)? }
+        if child.underlays { s.underlays = true }
+        slots.insert(source.clone(),library.len())
+        s.loaded.insert(i,(source,library.len()))
+        library.push(move child)
+    }
+    s
+}
+
+priv fn scene_precise(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    model_number(std.num.parse_f64(std.text.fmt_f64_sci(x, 11)) ?? x)
+}
+
+priv fn scene_ink(l: SceneLook, color: u64) -> str {
+    if color < 1 || color > 255 { return "#000000" }
+    if color == 7 && !l.ink.is_empty() { return l.ink.clone() }
+    if l.table.is_empty() { return model_ink(color.to_u8()) }
+    if color == 7 || l.table == "monochrome.ctb" { return "#000000" }
+    let i = (color - 1)*6
+    if l.table == "Grayscale.ctb" { return "#${SCENE_GRAY[i..i+6]}" }
+    if l.table == "DWF Virtual Pens.ctb" { return "#${SCENE_PENS[i..i+6]}" }
+    model_ink(color.to_u8())
+}
+
+priv struct ScenePen {
+    priv inherited: bool = false
+    priv alpha: u64 = 255
+    priv color: str
+    priv layer: str
+    priv block: str
+    priv weight: f64
+    priv line: str
+    // The written stroke of this weight, once a plotted sheet has one.
+    priv stroke: Option<str> = .None
+}
+
+// The fields every picture asks of its entity, found in one pass over it.
+// As with get, the last of several equal keys counts.
+priv struct SceneFields {
+    priv kind: Option<std.json.DocNode> = .None
+    priv layer: Option<std.json.DocNode> = .None
+    priv id: Option<std.json.DocNode> = .None
+    priv color: Option<std.json.DocNode> = .None
+    priv weight: Option<std.json.DocNode> = .None
+    priv line: Option<std.json.DocNode> = .None
+    priv from: Option<std.json.DocNode> = .None
+    priv to: Option<std.json.DocNode> = .None
+}
+
+priv fn scene_fields(e: std.json.DocNode) -> SceneFields from { e } {
+    let f = SceneFields {}
+    let it = e.fields()
+    while it.next(e) is .Some(field) {
+        let key = field.key()
+        match key.len() {
+            2 => { if key[0] == 't' && key[1] == 'o' { f.to = .Some(field.value) } else if key[0] == 'i' && key[1] == 'd' { f.id = .Some(field.value) } }
+            4 => { if std.bytes.eq(key,b"kind") { f.kind = .Some(field.value) } else if std.bytes.eq(key,b"from") { f.from = .Some(field.value) } }
+            5 => { if std.bytes.eq(key,b"layer") { f.layer = .Some(field.value) } else if std.bytes.eq(key,b"color") { f.color = .Some(field.value) } }
+            8 => { if std.bytes.eq(key,b"linetype") { f.line = .Some(field.value) } }
+            10 => { if std.bytes.eq(key,b"lineweight") { f.weight = .Some(field.value) } }
+            _ => {}
+        }
+    }
+    f
+}
+
+priv fn scene_field_str(v: Option<std.json.DocNode>) -> str {
+    if v is .Some(n) { return n.as_str() ?? "" }
+    ""
+}
+
+priv fn scene_field_pair(v: Option<std.json.DocNode>) -> GeoPoint {
+    if v is .Some(n) { return cad_pair(n) }
+    GeoPoint { x: 0.0, y: 0.0 }
+}
+
+priv fn scene_pen(e: std.json.DocNode, f: SceneFields, l: SceneLook, layer: SceneLayer, place: ScenePlace) -> ScenePen fails { DrawingError } {
+    if l.measure { return ScenePen { color: "", layer: "", block: "", weight: 0.0, line: "" } }
+    let own = if layer.rgb.is_empty() { scene_ink(l,layer.color) } else { layer.rgb.clone() }
+    let block = if place.depth == 0 { scene_ink(l, 7) } else { place.block.clone() }
+    let color = own.clone()
+    if f.color is .Some(c) {
+        if c.is_array() {
+            let (_, rgb) = cad_rgb(c)?
+            color = "#${std.text.fmt_hex_u64(rgb, 6)}"
+        } else if c.as_u64() is .Some(index) { color = scene_ink(l, index) }
+        else if (c.as_str() ?? "") == "ByBlock" { color = block.clone() }
+    }
+    let weight = if f.weight.is_none() { -1.0 } else { cad_weight(e)? }
+    if weight == -1.0 { weight = layer.weight }
+    if weight == -2.0 { weight = place.weight }
+    let inherited = place.depth > 0 && scene_field_str(f.layer) == "0"
+    let line = layer.line.clone()
+    if f.line is .Some(value) {
+        let key = author_key(value.as_str() ?? "ByLayer")
+        if key == author_key("ByBlock") { line = place.line.clone(); inherited = place.depth > 0 }
+        else if key != author_key("ByLayer") { line = key.clone(); inherited = false }
+    }
+    ScenePen { inherited, color, layer: own, block, line, weight: if weight < 0.0 { 25.0 } else { weight } }
+}
+
+// What the entities of one layer share. A drawing tends to keep a layer's
+// entities together, so a walk only remembers the last of them.
+priv struct SceneStyle {
+    priv known: bool = false
+    priv name: str = ""
+    priv layer: SceneLayer = SceneLayer {}
+    priv hidden: bool = false
+    priv mark: str = ""
+    // The pen of the entity at hand. Those without a color, lineweight or
+    // linetype of their own all draw with the same one.
+    priv pen: ScenePen = ScenePen { color: "", layer: "", block: "", weight: 0.0, line: "" }
+    priv plain: bool = false
+    priv stroke: str = ""
+    priv weight: f64 = -1.0
+}
+
+priv fn scene_style_layer(mut style: SceneStyle, s: Scene, l: SceneLook, at: ScenePlace, move name: str) fails { DrawingError } {
+    if style.known && style.name == name { return }
+    style.layer = scene_layer(s,name,at)?
+    style.hidden = style.layer.frozen || (l.frozen.len() > 0 && l.frozen.contains(author_key(style.layer.name)))
+    if !l.measure { style.mark = scene_layer_mark(style.layer.name) }
+    style.name = move name
+    style.known = true
+    style.plain = false
+}
+
+priv fn scene_style_pen(mut style: SceneStyle, e: std.json.DocNode, f: SceneFields, l: SceneLook, at: ScenePlace) fails { DrawingError } {
+    if l.measure { return }
+    let plain = f.color.is_none() && f.weight.is_none() && f.line.is_none()
+    if !plain || !style.plain {
+        style.pen = scene_pen(e,f,l,style.layer,at)?
+        style.plain = plain
+        // Only a plotted sheet has written strokes that cannot fail.
+        if !l.table.is_empty() {
+            if style.weight != style.pen.weight {
+                style.weight = style.pen.weight
+                style.stroke = scene_stroke(l,style.weight)?
+            }
+            style.pen.stroke = .Some(style.stroke.clone())
+        }
+    }
+}
+
+priv fn scene_layer_mark(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"data-layer=\"")
+    scene_put_xml(mut out,name)
+    out.push_byte('"')
+    scene_str(move out)
+}
+
+priv fn scene_id(e: std.json.DocNode) -> str {
+    if e.get("id").is_none() { return "" }
+    let id = scene_xml(cad_str(e, "id"))
+    " data-id=\"$id\""
+}
+
+priv fn scene_merge(mut into: GeoBox, b: GeoBox) {
+    if b.low.x <= b.high.x { cad_include(mut into, b.low); cad_include(mut into, b.high) }
+}
+
+priv fn scene_slack(b: GeoBox, kind: str) -> f64 {
+    if kind == "text" || kind == "paragraph" || kind == "insert" || kind == "leader" || kind.ends_with("-dimension") {
+        return (b.high.x-b.low.x).max(b.high.y-b.low.y)
+    }
+    0.0
+}
+
+priv fn scene_reaches(b: GeoBox, l: SceneLook, extra: f64, figures: f64) -> bool {
+    if b.low.x > b.high.x { return false }
+    let slack = l.reach + extra + figures*l.points.reach
+    b.low.x-slack <= l.window.high.x && b.high.x+slack >= l.window.low.x &&
+        b.low.y-slack <= l.window.high.y && b.high.y+slack >= l.window.low.y
+}
+
+priv fn scene_check_size(pass: ScenePass) fails { DrawingError } {
+    if pass.body.len() - pass.first + pass.defs.len() > 500000000 { fail drawing_error("SVG exceeds output limit") }
+}
+
+priv fn scene_push(mut pass: ScenePass, value: [u8]) fails { DrawingError } {
+    pass.body.push_bytes(value)
+    scene_check_size(pass)?
+}
+
+priv fn scene_layer(s: Scene, name: str, at: ScenePlace) -> SceneLayer fails { DrawingError } {
+    if name == "0" && at.depth > 0 { return at.layer.clone() }
+    let .Some(layer) = s.layers.get_view(author_key(name)) else {
+        if s.reading || s.authored_svg { return SceneLayer { name: "${at.layer_prefix}$name" } }
+        fail drawing_error("Unknown SVG layer $name")
+    }
+    let held = layer.to_owned()
+    held.name = "${at.layer_prefix}$name"
+    held
+}
+
+@derive(Copy)
+priv struct SceneSymbol {
+    priv id: u64
+    priv origin: GeoPoint
+    priv scale: f64
+    priv angle: f64
+}
+
+priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.DocNode, s: Scene,
+    layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, layer: SceneLayer, color: str,
+    mark: SceneTag, k: u64, name: str, origin: GeoPoint, scale: GeoPoint, angle: f64, mut bounds: GeoBox) fails { DrawingError } {
+    let top = at.depth == 0
+    let start_site = pass.tree.entered
+    // Xrefs and generated symbols require their own placement rules.
+    if !top && l.measure && pass.tree.record { pass.tree.blocked += 1 }
+    let b = s.plan.blocks[k]
+    let cursor = b.cursor
+    let record = cursor.next(cad_field(root, if b.xref { "xrefs" } else { "blocks" })) ?? root
+    // Xrefs and generated symbols invoke another renderer. Ordinary
+    // nested blocks use the heap stack in scene_entities.
+    if at.calls >= 64 { fail drawing_error("SVG insert recursion limit at $name") }
+    let path = cad_str(record, "path")
+    let start = pass.body.len()+1+l.indent.len()
+    if top && !l.measure {
+        scene_open_insert(mut pass.body,l,mark,name)
+        if b.xref {
+            pass.body.push_bytes(b" data-xref=\"")
+            scene_put_xml(mut pass.body,path)
+            pass.body.push_byte('"')
+        }
+        pass.body.push_byte('>')
+        scene_check_size(pass)?
+        pass.count += 1
+    }
+    // A collapsed insert can't place text attributes. Its group remains
+    // even when the definition has no geometry. Nonempty definitions
+    // need a singular transform, which the scene walk cannot descend into.
+    if s.live_svg && top && !b.xref && (scale.x == 0.0 || scale.y == 0.0) && cad_count(record,"entities") == 0 {
+        if !l.measure { scene_push(mut pass,"</g>")? }
+        return
+    }
+    let child = scene_child(e,record,s,l,at,layer,color,b,origin,scale,angle,pass.relative)?
+    child.calls += 1
+    let before = pass.count
+    let clipped = pass.read.enabled && l.view && !l.table.is_empty() && rp_clip(mut pass.read,e,child.matrix)
+    if b.xref {
+        if s.loaded.get_cloned(k) is .Some((source,slot)) {
+            let .Some(given) = refs.get(source) else { fail drawing_error("Missing SVG reference $name") }
+            let external = given.get("drawing") ?? given
+            child.source = slot+1
+            child.prefix = "${at.prefix}${b.name}|"
+            child.layer_prefix = "${b.name}|"
+            let scope = pass.media.scope.clone()
+            let gradient = pass.gradients
+            let clips = pass.media.clips
+            let opened = pass.body.len()
+            scene_entities(mut pass,external,external,library[slot],layer_root,layer_scene,cad_field(given,"xrefs"),library,l,child,mut bounds)?
+            if top && !l.measure && pass.read.enabled {
+                pass.media.scope = move scope
+                pass.gradients = gradient
+                pass.media.clips = clips
+                if pass.read.collect {
+                    let open = scene_slice(pass.body,start,opened)
+                    let between = "\n${l.indent}  "
+                    pass.read.nested = rp_run(pass.read,ReadFrame { open: "$open$between",between,
+                        close: "\n${l.indent}</g>",empty: "$open</g>",xref: name.clone() })
+                }
+            }
+        }
+    } else {
+        scene_entities(mut pass,root,record,s,layer_root,layer_scene,refs,library,l,child,mut bounds)?
+        scene_attributes(mut pass,e,record,s,l,child,b.base,origin,scale,angle,at.matrix,mut bounds)?
+    }
+    if clipped {
+        let clip = pass.read.clips.pop() ?? fail drawing_error("Missing insert clip")
+        pass.read.vertices -= clip.points.len()
+    }
+    if top && l.measure && pass.tree.record {
+        let count = pass.tree.entered-start_site+1
+        if count > WALK_FREE && count-WALK_FREE <= pass.tree.walks.left {
+            pass.tree.walks.left -= count-WALK_FREE
+        }
+    }
+    if top && !l.measure {
+        if before != pass.count { scene_push(mut pass, "\n${l.indent}")? }
+        scene_push(mut pass, "</g>")?
+    }
+}
+
+priv fn scene_open_insert(mut out: std.bytes.Bytes, l: SceneLook, mark: SceneTag, name: str) {
+    out.push_byte('\n')
+    out.push_str(l.indent)
+    out.push_bytes(b"<g ")
+    scene_put_tag(mut out,mark)
+    out.push_bytes(b" data-block=\"")
+    scene_put_xml(mut out,name)
+    out.push_byte('"')
+}
+
+priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+    layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, mut box: GeoBox,
+    twice: bool, resume: Option<ScenePause>, through: bool) -> Option<SceneEntry> fails { DrawingError } {
+    let list = cad_field(space, "entities")
+    let entities = list.elems()
+    let index: u64 = 0
+    let top = at.depth == 0
+    if top && !l.view { scene_check_cost(root,space,s,refs,library,pass.work,twice)? }
+    // The reference box is the union of the block's own geometry in
+    // local coordinates. Each nested insert uses its composed transform.
+    let own = cad_empty()
+    if resume is .Some(saved) {
+        entities = saved.after
+        index = saved.index
+        own = saved.own
+    }
+    if top && l.measure {
+        pass.relative = !cad_field(cad_field(root,"pointStyle"),"size").is_number()
+        pass.boxes.reserve(list.len())
+    }
+    let inner = at.depth == 1 && !at.prefix.is_empty()
+    let track = pass.read.enabled && !l.measure && (top || inner)
+    let prefix = if !track { "" } else if inner { "${pass.media.scope}x" }
+        else if !pass.read.viewport.is_empty() { "v${pass.read.viewport}-" } else { "" }
+    let indent = l.indent.len()+(if inner { 2u64 } else { 0u64 })
+    let run = ReadRun {}
+    let grouped = top && l.view && !pass.runs.is_empty()
+    let style = SceneStyle {}
+    while index < list.len() {
+        if grouped && index%SCENE_RUN == 0 {
+            let group = pass.runs[index/SCENE_RUN]
+            if !scene_reaches(group.bounds,l,group.slack,group.figures) {
+                entities = group.next
+                index += SCENE_RUN
+                continue
+            }
+        }
+        let before = entities
+        let .Some(e) = entities.next(list) else { break }
+        let i = index
+        index += 1
+        let visible = true
+        if top && l.view {
+            let item = pass.boxes[i]
+            visible = scene_reaches(item.bounds,l,item.slack,item.figures)
+            if !visible {
+                for j in item.first..item.first+item.count {
+                    let child = pass.symbols[j]
+                    if scene_reaches(child.bounds,l,child.slack,child.figures) { break }
+                } else { continue }
+            }
+        }
+        if top && l.measure { pass.boxes.push(SceneBox {}); pass.figures = 0.0 }
+        let f = scene_fields(e)
+        let kind = scene_field_str(f.kind)
+        if l.measure && kind == "point" && at.prefix.is_empty() { pass.figures = pass.figures.max(at.figures) }
+        scene_style_layer(mut style,s,l,at,scene_field_str(f.layer))?
+        if style.hidden || (style.layer.off && kind != "insert") { continue }
+        if track { rp_begin(mut run,mut pass,e,indent,inner,prefix) }
+        // An insert reads its block again, so a long text or polyline in it
+        // pays for its length too. Visits alone allow 4,000,000 copies.
+        pass.work += if top { 1 } else { scene_visit_cost(mut pass.curves,e,kind,at,i) }
+        if pass.work > SCENE_WORK_LIMIT { fail drawing_error("SVG exceeds entity walk limit") }
+        let bounds = cad_empty()
+        scene_style_pen(mut style,e,f,l,at)?
+        let alpha: u64 = 255
+        if l.transparency && kind != "insert" && kind != "table" {
+            if kind == "leader" || kind.ends_with("-dimension") { style.pen.alpha = scene_alpha(e,at) }
+            else { alpha = scene_alpha(e,at) }
+        }
+        let id = if top && !l.measure && f.id.is_some() { scene_id(e) } else { "" }
+        let mark = SceneTag { text: style.mark, index: if top { .Some(i) } else { .None }, id }
+        // Undrawable live media keep a slot for their original index.
+        // Emit the empty part with the same layer and opacity rules.
+        if pass.media.live && kind.is_empty() {
+            if !l.measure {
+                scene_push(mut pass,"\n${l.indent}")?
+                if alpha < 255 { scene_push(mut pass,scene_fade(alpha))? }
+                if s.authored_svg && cad_bool(e,"_liveGroup") {
+                    scene_push(mut pass,"<g ${scene_tag_str(mark)}/>")?
+                }
+                if alpha < 255 { scene_push(mut pass,"</g>")? }
+                pass.count += 1
+            }
+            continue
+        }
+        let symbols: Vec<SceneSymbol> = []
+        if kind == "insert" {
+            let name = cad_str(e,"block")
+            let .Some(k) = s.plan.by_name.get_cloned(author_key(name)) else {
+                if !s.authored_svg { fail drawing_error("Unknown SVG block $name") }
+                // The top-level group identifies the insert even without a
+                // definition. There is no geometry to measure or descend into.
+                if top && !l.measure {
+                    scene_open_insert(mut pass.body,l,mark,name)
+                    scene_push(mut pass,"></g>")?
+                    pass.count += 1
+                }
+                continue
+            }
+            if !top && l.view && !l.table.is_empty() && !s.underlays &&
+                !scene_nested_visible(mut pass,root,e,s,refs,library,l,at,style.layer,k,i,name)? { continue }
+            // Layer 0 keeps the containing insert's layer, including the drawing
+            // that defines its dash pattern, across any number of nested xrefs.
+            let origin = cad_point(e,"at")
+            let scale = cad_point(e,"scale",1.0)
+            let angle = cad_num(e,"rotation")
+            if !top && !track && !s.plan.blocks[k].xref {
+                let record = scene_record(cad_field(root,"blocks"),s,k)?
+                let child = scene_child(e,record,s,l,at,style.layer,style.pen.color,s.plan.blocks[k],origin,scale,angle,pass.relative)?
+                let clipped = pass.read.enabled && l.view && !l.table.is_empty() && rp_clip(mut pass.read,e,child.matrix)
+                let saved = ScenePause { before, after: entities, index, own }
+                let ticket = false
+                if l.measure && pass.tree.record {
+                    ticket = scene_tree_enter(mut pass.tree,scene_site_key(at,i,style.layer),cad_matrix(origin,scale,angle,s.plan.blocks[k].base))
+                    // Text attributes can be measured in either coordinate
+                    // system. Keep the full probe for their containing branch.
+                    if cad_count(record,"attributes") > 0 { pass.tree.blocked += 1 }
+                }
+                return .Some(SceneEntry { k, saved, ticket, child: move child, clipped, through: through && style.name == "0" })
+            }
+            if !top && style.name == "0" {
+                scene_insert(mut pass,root,e,s,layer_root,layer_scene,refs,library,l,at,style.layer,style.pen.color,mark,k,name,origin,scale,angle,mut bounds)?
+            } else {
+                scene_insert(mut pass,root,e,s,root,s,refs,library,l,at,style.layer,style.pen.color,mark,k,name,origin,scale,angle,mut bounds)?
+            }
+        } else {
+            let local = cad_empty()
+            let def = ""
+            // Write the picture in its place. If it turns out not to show,
+            // drop it again.
+            let start = pass.body.len()
+            if !l.measure {
+                pass.body.push_byte('\n')
+                pass.body.push_str(l.indent)
+                if !top { pass.body.push_bytes(b"  ") }
+                if alpha < 255 { pass.body.push_str(scene_fade(alpha)) }
+            }
+            if !top && kind == "spline" && scene_placed_spline(mut pass.body,mut pass.curves,e,i,s,layer_scene,at,l,style.pen,mark,mut local)? {}
+            else if kind == "image" || kind == "underlay" {
+                pass.body.push_str(scene_image(e,kind == "underlay",s,at,l,style.pen,mark,mut pass.media,mut def,mut local)?)
+            } else { scene_figure(mut pass.body,mut pass.shapes,mut pass.layouts,root,e,f,kind,s,layer_root,layer_scene,l,at,style.pen,mark,i,mut symbols,pass.gradients,pass.media.scope,mut def,mut local)? }
+            if top { bounds = local }
+            else {
+                scene_merge(mut own,local)
+                if l.view && !l.table.is_empty() { scene_corners(at.matrix,local,mut bounds)? }
+            }
+            if !pass.read.clips.is_empty() && !rp_visible(mut pass.read,bounds,l,kind,style.pen)? { pass.body.truncate(start); continue }
+            if visible && !l.measure && (top || !l.view || l.table.is_empty() || kind == "leader" || kind == "underlay" || kind == "table" || kind.ends_with("-dimension") || scene_reaches(bounds,l,scene_slack(bounds,kind),1.0)) {
+                if !def.is_empty() {
+                    if pass.read.collect { rp_define(mut pass.read,def,kind == "hatch")? }
+                    pass.defs.push(def)
+                    if kind == "hatch" { pass.gradients += 1 }
+                }
+                if pass.read.collect && (kind == "image" || kind == "underlay") && !pass.media.used.is_empty() {
+                    pass.read.uses.push(pass.media.used.clone())
+                }
+                if alpha < 255 { pass.body.push_bytes(b"</g>") }
+                scene_check_size(pass)?
+                pass.count += 1
+            } else { pass.body.truncate(start) }
+        }
+        let own_bounds = bounds
+        let own_figures = pass.figures
+        let first = pass.symbols.len()
+        // Leader content and table-cell blocks are ordinary inserts with
+        // the source entity's index, drawn after its own geometry.
+        if !symbols.is_empty() {
+            let color = if kind == "table" { style.pen.layer.clone() } else { style.pen.color.clone() }
+            let part = SceneTag { text: style.mark, index: .Some(i), id: b"" }
+            for j in 0..symbols.len() {
+                let symbol = symbols[j]
+                if top && l.view {
+                    let item = pass.boxes[i]
+                    if j >= item.count { fail drawing_error("Inconsistent SVG symbol count") }
+                    let held = pass.symbols[item.first+j]
+                    if !scene_reaches(held.bounds,l,held.slack,held.figures) { continue }
+                }
+                if top && l.measure { pass.figures = 0.0 }
+                let piece = cad_empty()
+                let size = GeoPoint { x: symbol.scale, y: symbol.scale }
+                scene_insert(mut pass,root,e,s,root,s,refs,library,l,at,style.layer,color,part,symbol.id,s.plan.blocks[symbol.id].name,
+                    symbol.origin,size,symbol.angle,mut piece)?
+                if top && l.measure {
+                    pass.symbols.push(SceneBox { bounds: piece, slack: scene_slack(piece,"insert"), figures: pass.figures })
+                }
+                scene_merge(mut bounds,piece)
+                if !top { scene_merge(mut box,piece) }
+            }
+        }
+        if top && l.measure {
+            let extra = scene_slack(own_bounds,kind)
+            if kind == "underlay" {
+                let count = std.utf16.utf8_to_utf16(scene_path(e,s.reading)).len()
+                extra = (std.num.max(28u64,6+count)+1).to_f64()*0.2*cad_round(cad_num(e,"scale",1.0)).abs()
+            }
+            pass.boxes[i] = SceneBox { bounds: own_bounds, slack: extra, figures: own_figures, first, count: symbols.len() }
+        }
+        if top && !l.view && !l.measure && f.id.is_some() { pass.ids.insert(author_key(cad_str(e, "id")), own_bounds) }
+        if top || kind == "insert" { scene_merge(mut box, bounds) }
+    }
+    if track && pass.read.collect {
+        rp_close(mut run,mut pass,indent,inner)
+        pass.read.fragments = rp_array(run.parts)
+    }
+    if !top {
+        if l.measure && pass.tree.record { pass.tree.own = own }
+        scene_corners(at.matrix,own,mut box)?
+    }
+    .None
+}
+
+/// Render a checked format-0 drawing, optionally selecting a named paper layout.
+pub fn model_svg(doc: std.json.Doc, layout: Option<str> = .None) -> str fails { DrawingError } {
+    let empty = std.json.Doc.parse("{}") ?? { fail drawing_error("Invalid empty xref document") }
+    model_svg_with_refs(doc, layout, empty)?
+}
+
+/// Xrefs are decoded drawings keyed by reference name, or by source path.
+/// Assets supply base64 files at images[path] and page PNGs at underlays[path][page].
+/// Each xref wrapper may carry the same two maps alongside its drawing.
+pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc,
+    assets: Option<std.json.Doc> = .None, options: SceneOptions = SceneOptions {}, live: bool = false) -> str fails { DrawingError } {
+    scene_svg(doc,layout,refs,assets,options,live,.None)?
+}
+
+priv fn scene_svg(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc, assets: Option<std.json.Doc>,
+    options: SceneOptions, live: bool, faces: Option<std.json.DocNode>) -> str fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
+    let root = doc.root()
+    if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
+    let library: Vec<Scene> = []
+    let s = scene_plan(root,refs.root(),0,mut library,options,assets,live)?
+    s.authored_svg = !options.reading
+    s.live_svg = live && s.authored_svg
+    if faces is .Some(data) { live_style_ink(root,mut s.plan,data)? }
+    let pass = ScenePass { read: ReadFragments { enabled: options.reading, collect: !options.notes.is_empty() },
+        media: scene_media(root), shapes: scene_shapes(assets)? }
+    pass.media.live = live
+    let bounds = cad_empty()
+    pass.tree.record = layout.is_some() && s.plan.blocks.len() > WALK_FREE
+    let look = SceneLook { measure: true, dash: cad_num(root, "linetypeScale", 1.0) }
+    scene_entities(mut pass, root, root, s, root, s, refs.root(), library, look, ScenePlace {}, mut bounds,layout.is_none() && options.view.is_none())?
+    if layout is .Some(name) { return scene_sheet(mut pass, root, s, refs.root(), library, name,options)? }
+    scene_model_picture(mut pass,root,s,refs.root(),library,bounds,options)?
+}
+
+priv fn scene_model_picture(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode,
+    library: [Scene], measured: GeoBox, options: SceneOptions) -> str fails { DrawingError } {
+    let bounds = measured
+    let look = SceneLook { dash: cad_num(root,"linetypeScale",1.0) }
+    if options.view is .Some(view) {
+        bounds = view
+        look.origin = view.low
+        look.view = true
+    } else if bounds.low.x > bounds.high.x {
+        bounds = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
+    }
+    let size = scene_minus(bounds.high,bounds.low)
+    let pad = options.margin ?? (if look.view { 0.0 } else { size.x.max(size.y).max(1.0)*0.02 })
+    let x = bounds.low.x-pad
+    let y = -(bounds.high.y+pad)
+    let w = size.x + pad*2.0
+    let h = size.y + pad*2.0
+    look.points = scene_points_of(root,h)
+    look.transparency = options.transparency
+    look.stroke = options.stroke
+    look.ink = options.ink.clone()
+    if !options.background.is_empty() { look.background = options.background.clone() }
+    if look.view {
+        look.window = GeoBox { low: GeoPoint { x, y: -(y+h) }, high: GeoPoint { x: x+w, y: -y } }
+        look.reach = w.max(h)*look.stroke.max(1.0)
+    }
+    // An entity's own mistake comes before a picture frame that overflows.
+    let opening = try scene_model_opening(cad_round(x)-look.origin.x,cad_round(y)+look.origin.y,w,h,options)
+    if opening is .Ok((text,_)) {
+        pass.body.push_str(text)
+        pass.first = text.len()
+    }
+    scene_entities(mut pass, root, root, s, root, s, refs, library, look, ScenePlace {}, mut bounds)?
+    let (text,head) = opening?
+    if pass.count == 0 { pass.body.push_bytes(b"\n    ") }
+    let defs = if pass.defs.is_empty() { "" } else { "\n  <defs>${pass.defs}</defs>" }
+    let out = scene_finish_svg(mut pass,head,defs)
+    if pass.read.collect {
+        let run = rp_run(pass.read,ReadFrame { empty: "\n    " })
+        pass.read.pieces.push(move run)
+        return rp_finish(pass.read,options.notes,out,head,head+defs.len(),text.len()+defs.len())
+    }
+    out
+}
+
+// Everything before the first entity of a picture without definitions, and
+// the length of its opening tag, after which definitions would come.
+priv fn scene_model_opening(left: f64, top: f64, w: f64, h: f64, options: SceneOptions) -> (str,u64) fails { DrawingError } {
+    let frame = "${coordinate(left)?} ${coordinate(top)?} ${coordinate(w)?} ${coordinate(h)?}"
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$frame\">"
+    let head = out.len()
+    if !options.background.is_empty() {
+        out.push("\n  <rect data-background=\"\" ${scene_rect(left,top,w,h)?} fill=\"${options.background}\"/>")
+    }
+    out.push("\n  <g transform=\"scale(1 -1)\" fill=\"none\" stroke-width=\"${coordinate(options.stroke)?}\" vector-effect=\"non-scaling-stroke\">")
+    (out,head)
+}
+
+/// Reuse block, style and dimension indices and the model boxes for a whole
+/// set. Each sheet has its own clip ids, link targets and output budget.
+pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
+    assets: Option<std.json.Doc> = .None, options: SceneOptions = SceneOptions {}) fails { DrawingError } {
+    let _ = scene_set(doc,layouts,refs,mut pdf,assets,options,false)?
+}
+
+// The PDF path consumes sheets immediately. A drawing preview needs the model
+// and the individual SVGs, with the same indexes and bounds as the PDF path.
+priv fn scene_set(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
+    assets: Option<std.json.Doc>, options: SceneOptions, retain: bool, live: bool = false) -> DrawingPictures fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
+    if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
+    let root = doc.root()
+    let library: Vec<Scene> = []
+    let s = scene_plan(root,refs.root(),0,mut library,options,assets,live)?
+    s.authored_svg = !options.reading
+    if !retain && s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
+    let pictures = DrawingPictures {}
+    let reading = retain && options.reading
+    let pass = ScenePass { read: ReadFragments { enabled: reading },
+        media: scene_media(root), shapes: scene_shapes(assets)? }
+    pass.tree.record = s.plan.blocks.len() > WALK_FREE
+    let bounds = cad_empty()
+    let look = SceneLook { measure: true, dash: cad_num(root,"linetypeScale",1.0) }
+    scene_entities(mut pass,root,root,s,root,s,refs.root(),library,look,ScenePlace {},mut bounds,retain)?
+    let spent = pass.work
+    let walks_left = pass.tree.walks.left
+    let list = cad_field(root,"layouts")
+    let it = list.elems()
+    // Reads can carry layouts whose entities were never requested. A
+    // read supplies the exact list that has pictures, even when empty.
+    let all = layouts.len() == 0 && !reading
+    let n = if all { s.plan.sheets.len() } else { layouts.len() }
+    if retain {
+        pictures.model = scene_model_picture(mut pass,root,s,refs.root(),library,bounds,options)?
+        pictures.size += pictures.model.len()
+        if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+        pass.body.clear()
+        pass.first = 0
+        pass.defs = ""
+    }
+    if n > 1 && pass.boxes.len() >= 4*SCENE_RUN {
+        scene_runs(mut pass,cad_field(root,"entities"))
+    }
+    for i in 0..n {
+        let name = if all { cad_str(it.next(list) ?? root,"name") } else { layouts[i].clone() }
+        if reading { pass.read = ReadFragments { enabled: true } }
+        // Each sheet is a separate picture and gets its own SHX budget.
+        if (retain || i > 0) && !pass.shapes.names.is_empty() { pass.shapes = scene_shapes(assets)? }
+        pass.gradients = 0
+        pass.media = scene_media(root)
+        pass.media.live = live
+        pass.ids.clear()
+        pass.count = 0
+        pass.work = spent
+        pass.tree.walks.left = walks_left
+        let svg = scene_sheet(mut pass,root,s,refs.root(),library,name,options)?
+        // Drop the fragments before reserving space for PDF operators.
+        pass.body.clear()
+        pass.first = 0
+        pass.defs = ""
+        if retain {
+            pictures.size += 8 + name.len() + svg.len()
+            if pictures.size > PLOT_LIMIT { fail drawing_error("The SVG set exceeds 256 MiB") }
+            pictures.layouts.push(LayoutPicture { name: move name, svg: move svg })
+        } else {
+            plot_append_sheet(mut pdf,svg,PLOT_LIMIT)?
+        }
+    }
+    move pictures
+}

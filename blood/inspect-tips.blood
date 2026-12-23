@@ -1,0 +1,183 @@
+namespace tsdraft
+
+priv struct InspectRegion {
+    priv point: GeoPoint
+    priv inside: GeoPoint
+    priv radius: f64
+    priv clip: Vec<GeoPoint> = []
+}
+
+priv fn inspect_tip_line(q: InspectRegion,a: GeoPoint,b: GeoPoint) -> bool {
+    if q.clip.is_empty() { return inspect_to_side(q.point,a,b) <= q.radius }
+    let start: f64 = 0.0
+    let end: f64 = 1.0
+    for i in 0..4 {
+        let p = q.clip[i]
+        let r = q.clip[(i+1)%4]
+        let u = inspect_side(p,r,a)
+        let v = inspect_side(p,r,b)
+        if u < 0.0 && v < 0.0 { return false }
+        if u < 0.0 { start = start.max(u/(u-v)) }
+        if v < 0.0 { end = end.min(u/(u-v)) }
+    }
+    let d = scene_minus(b,a)
+    start <= end && inspect_to_side(q.point,cad_shift(a,d,start),cad_shift(a,d,end)) <= q.radius
+}
+
+priv fn inspect_tip_arc(q: InspectRegion,r: SceneArc) -> bool {
+    if inspect_to_arc(q.point,r,r.sweep.abs() >= 2.0*std.f64.PI-1e-12) > q.radius { return false }
+    if q.clip.is_empty() { return true }
+    let angle = js_atan2(q.point.y-r.center.y,q.point.x-r.center.x)
+    let nearest = cad_shift(r.center,cad_vector(angle),r.radius)
+    if scene_sweep(r,angle) <= r.sweep.abs() && inspect_holds(q.clip,nearest) { return true }
+    for p in [scene_arc_at(r,0.0),scene_arc_at(r,1.0)] {
+        if inspect_holds(q.clip,p) && inspect_distance(q.point,p) <= q.radius { return true }
+    }
+    // The nearest point on a clipped arc can also be a frame intersection.
+    for i in 0..4 {
+        let p = q.clip[i]
+        let d = scene_minus(q.clip[(i+1)%4],p)
+        let f = scene_minus(p,r.center)
+        let a = d.x*d.x+d.y*d.y
+        let b = f.x*d.x+f.y*d.y
+        let c = f.x*f.x+f.y*f.y-r.radius*r.radius
+        let det = b*b-a*c
+        if a <= 0.0 || det < 0.0 { continue }
+        for t in [(-b-det.sqrt())/a,(-b+det.sqrt())/a] {
+            if t >= 0.0 && t <= 1.0 && scene_sweep(r,js_atan2(f.y+t*d.y,f.x+t*d.x)) <= r.sweep.abs() &&
+                inspect_distance(q.point,cad_shift(p,d,t)) <= q.radius { return true }
+        }
+    }
+    false
+}
+
+priv fn inspect_tip_hit(t: InspectTarget,q: InspectRegion,mut log: Inspection) -> bool {
+    if !inspect_spend(mut log,t.strokes.len()) { return false }
+    for s in t.strokes {
+        let hit = match s {
+            .Line(a,b,_) => inspect_tip_line(q,a,b),
+            .Arc(r) => inspect_tip_arc(q,r),
+            .Point(p) => inspect_distance(q.point,p) <= q.radius && (q.clip.is_empty() || inspect_holds(q.clip,p))
+        }
+        if hit { return true }
+    }
+    let inside = false
+    for points in t.faces {
+        if !inspect_spend(mut log,points.len()) { return false }
+        for i in 0..points.len() {
+            if inspect_tip_line(q,points[i],points[(i+1)%points.len()]) { return true }
+        }
+        if inspect_inside(q.inside,points) {
+            if !t.parity { return true }
+            inside = !inside
+        }
+    }
+    inside
+}
+
+priv fn inspect_tip_search(targets: InspectTargets,mut grid: InspectGrid,arrow: InspectArrow,
+    point: GeoPoint,radius: f64,view: Option<InspectView>,through: bool,mut log: Inspection) -> bool {
+    let q = InspectRegion { point,inside: point,radius: radius+5e-7 }
+    if view is .Some(v) {
+        let p = inspect_to_sheet(v,point)
+        let reach = q.radius*v.scale
+        let a = v.clip.low
+        let b = v.clip.high
+        if p.x-reach < a.x || p.y-reach < a.y || p.x+reach > b.x || p.y+reach > b.y {
+            q.inside = inspect_to_model(v,GeoPoint { x: p.x.max(a.x).min(b.x),y: p.y.max(a.y).min(b.y) })
+            if inspect_distance(q.inside,point) > q.radius { return false }
+            q.clip = scene_rectangle(a.x,a.y,b.x,b.y,0.0)
+            for corner in mut q.clip { corner = inspect_to_model(v,corner) }
+        }
+    }
+    let near = inspect_near(mut grid,inspect_grow(GeoBox { low: point,high: point },q.radius),mut log)
+    for i in near {
+        let t = targets.items[i]
+        if !through && (t.place.entity == arrow.place.entity || (!arrow.place.link.is_empty() && arrow.place.link == t.place.handle)) { continue }
+        if !arrow.target.is_empty() && author_key(arrow.target) != author_key(if t.place.handle.is_empty() { t.place.id } else { t.place.handle }) { continue }
+        if view is .Some(v) { if inspect_frozen(t.place,v) { continue } }
+        if inspect_tip_hit(t,q,mut log) { return true }
+    }
+    false
+}
+
+priv fn inspect_tip_miss(arrow: InspectArrow,layout: str,at: str,tolerance: f64,mut log: Inspection) {
+    if !inspect_spend(mut log,arrow.target.len()+at.len()) { return }
+    let goal = if arrow.target.is_empty() { "visible geometry" } else { "target ${std.json.encode(arrow.target)}" }
+    let p = arrow.tip
+    let x = model_number(cad_round(p.x))
+    let y = model_number(cad_round(p.y))
+    inspect_warn(mut log,layout,"leader-tip-off-target",arrow.place,
+        "The leader tip at [$x, $y] does not reach $goal within ${model_number(tolerance)} in $at",GeoBox { low: p,high: p })
+}
+
+priv fn inspect_model_tips(model: InspectTargets,mut grid: InspectGrid,mut warned: std.Set<u64>,
+    opt: InspectOptions,units: str,mut log: Inspection) {
+    if !opt.tips || opt.ratio == 0.0 { return }
+    let radius = inspect_inches(opt.tolerance,opt.ratio,units)
+    let at = "at 1:${model_number(opt.ratio)} in model space"
+    for i in 0..model.arrows.len() {
+        let arrow = model.arrows[i]
+        if !inspect_spend(mut log,1) { return }
+        if !inspect_tip_search(model,mut grid,arrow,arrow.tip,radius,.None,false,mut log) {
+            inspect_tip_miss(arrow,"",at,opt.tolerance,mut log)
+            let _ = warned.insert(i)
+        }
+    }
+}
+
+priv fn inspect_sheet_tips(model: InspectTargets,mut grid: InspectGrid,mut warned: std.Set<u64>,paper: InspectSpace,
+    info: CadPaper,views: std.json.DocNode,units: u8,opt: InspectOptions,mut log: Inspection) fails { DrawingError } {
+    if !opt.tips || (model.arrows.is_empty() && paper.targets.arrows.is_empty()) { return }
+    let radius = if info.inches { opt.tolerance } else { opt.tolerance*25.4 }
+    let at = "on layout ${std.json.encode(paper.name)}"
+    let local = inspect_target_grid(paper.targets)
+    let found: Vec<bool> = []
+    for arrow in paper.targets.arrows {
+        if !inspect_spend(mut log,1) { return }
+        found.push(inspect_tip_search(paper.targets,mut local,arrow,arrow.tip,radius,.None,false,mut log))
+    }
+    // Query the model tips in grid order. A viewport spanning only a
+    // few cells visits columns, then rows, then arrows in insertion order.
+    let boxes: Vec<GeoBox> = []
+    if views.len() > 0 {
+        if !inspect_spend(mut log,model.arrows.len()+views.len()) { return }
+        for arrow in model.arrows { boxes.push(GeoBox { low: arrow.tip,high: arrow.tip }) }
+    }
+    let tips = inspect_grid(move boxes)
+    let it = views.elems()
+    for j in 0..views.len() {
+        let .Some(n) = it.next(views) else { break }
+        if !inspect_spend(mut log,1+lint_units16(at)+found.len()+cad_count(n,"frozenLayers")) { return }
+        let view = Option.Some(inspect_view(n,info,units)?)
+        let .Some(v) = view else { continue }
+        if v.clip.low.x >= v.clip.high.x || v.clip.low.y >= v.clip.high.y { continue }
+        for i in 0..found.len() {
+            if found[i] { continue }
+            let arrow = paper.targets.arrows[i]
+            if !inspect_meets(v.clip,inspect_grow(GeoBox { low: arrow.tip,high: arrow.tip },radius)) { continue }
+            found[i] = inspect_tip_search(model,mut grid,arrow,inspect_to_model(v,arrow.tip),radius/v.scale,view,true,mut log)
+        }
+        let where = "in viewport #$j $at at 1:${model_number(cad_num(n,"ratio"))}"
+        // The grid query covers the whole rotated frame. The clip below
+        // decides which tips actually appear on the printed sheet.
+        let w = cad_round(cad_num(n,"width"))/v.scale/2.0
+        let h = cad_model_length(cad_round(cad_num(n,"height"))*cad_num(n,"ratio"),info.inches,units)/2.0
+        let span = GeoPoint { x: v.dir.x.abs()*w+v.dir.y.abs()*h,y: v.dir.y.abs()*w+v.dir.x.abs()*h }
+        let frame = GeoBox { low: scene_minus(v.center,span),high: GeoPoint { x: v.center.x+span.x,y: v.center.y+span.y } }
+        let near = inspect_near(mut tips,frame,mut log)
+        for i in near {
+            let arrow = model.arrows[i]
+            if warned.contains(i) || inspect_frozen(arrow.place,v) { continue }
+            let p = inspect_to_sheet(v,arrow.tip)
+            if !inspect_meets(v.clip,GeoBox { low: p,high: p }) { continue }
+            if !inspect_tip_search(model,mut grid,arrow,arrow.tip,radius/v.scale,view,false,mut log) {
+                inspect_tip_miss(arrow,"",where,opt.tolerance,mut log)
+                let _ = warned.insert(i)
+            }
+        }
+    }
+    for i in 0..found.len() {
+        if !found[i] { inspect_tip_miss(paper.targets.arrows[i],paper.name,at,opt.tolerance,mut log) }
+    }
+}

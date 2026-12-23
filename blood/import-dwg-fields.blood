@@ -1,0 +1,421 @@
+// Materialize the typed output of object-read-fields.blood. The generated
+// plans describe fields in preorder. Lists and nested records retain file
+// order, including those referenced later by handle.
+namespace tsdraft
+
+priv struct DwField {
+    key: str
+    kind: u8
+    list: bool
+    nested: Vec<DwField>
+}
+
+priv struct DwPlan {
+    kind: str
+    code: Vec<u8>
+    fields: Vec<DwField>
+}
+
+priv fn dw_fields(code: [u8], names: Vec<str>, mut i: u64) -> Vec<DwField> {
+    let out: Vec<DwField> = []
+    let at: u64 = 0
+    while at < code.len() {
+        let end = at + std.bytes.load_u16_le(code,at+16).to_u64()
+        let kind = code[at]
+        let list = code[at+6]
+        let key = names[i].clone()
+        i += 1
+        let nested: Vec<DwField> = []
+        if kind == 0 {
+            let start = at + (if list > 0 && list < 6 { 28 } else { 20 })
+            nested = dw_fields(code[start..end],names,mut i)
+        }
+        out.push(DwField { key,kind,list:list != 0,nested })
+        at = end
+    }
+    out
+}
+
+priv fn dw_plan(kind: str, code: [u8], names: str) -> DwPlan {
+    let i: u64 = 0
+    DwPlan { kind:kind.clone(),code:code.to_vec(),fields:dw_fields(code,names.split(" "),mut i) }
+}
+
+pub struct DwValue {
+    key: str = ""
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    text: str = ""
+    children: Vec<DwValue> = []
+}
+
+pub fn DwValue.find(r: DwValue, key: str) -> u64 {
+    for i in 0..r.children.len() { if r.children[i].key == key { return i } }
+    r.children.len()
+}
+
+pub fn DwValue.has(r: DwValue,key: str) -> bool { r.find(key) < r.children.len() }
+
+pub fn DwValue.n(r: DwValue,key: str, fallback: f64 = 0.0) -> f64 {
+    let i = r.find(key)
+    if i < r.children.len() { r.children[i].x } else { fallback }
+}
+
+pub fn DwValue.bits(r: DwValue,key: str) -> i64 { r.n(key).to_i64() }
+
+pub fn DwValue.s(r: DwValue,key: str) -> str {
+    let i = r.find(key)
+    if i < r.children.len() { r.children[i].text.clone() } else { "" }
+}
+
+pub fn DwValue.field(r: DwValue,key: str) -> view DwValue from { r } fails { DrawingError } {
+    let i = r.find(key)
+    if i == r.children.len() { fail drawing_error("Missing DWG ${r.key} field $key") }
+    r.children[i]
+}
+
+pub fn DwValue.list(r: DwValue,key: str) -> [DwValue] from { r } {
+    let i = r.find(key)
+    if i == r.children.len() { return r.children.view_of()[0..0] }
+    r.children[i].children.view_of()
+}
+
+pub fn DwValue.xy(r: DwValue,key: str) -> str {
+    let i = r.find(key)
+    if i == r.children.len() { return "[0,0]" }
+    dx_xy(r.children[i].x,r.children[i].y)
+}
+
+priv fn dw_handle(v: f64) -> u64 {
+    if v < 0.0 { (1u64 << 53) + (-v).to_u64() - 1 } else { v.to_u64() }
+}
+
+priv fn dw_hex(v: f64) -> str { std.text.fmt_hex_u64_upper(dw_handle(v),1) }
+
+pub fn DwValue.id(r: DwValue) -> str { dw_hex(r.n("handle")) }
+
+// This cursor reads only complete output produced by the bounded interpreter
+// with the same plan. All input-dependent counts were checked there.
+@derive(Copy)
+priv struct DwValues {
+    at: u64 = 32
+    own: u64
+    version: u8 = 32
+    ansi: bool = true
+    extra: u64 = 0
+    unknown: u64 = 0
+    grouped: bool = false
+    dimension: bool = false
+}
+
+priv fn DwValues.byte(mut v: DwValues, data: [u8]) -> u8 {
+    v.at += 1
+    data[v.at-1]
+}
+
+priv fn DwValues.word(mut v: DwValues, data: [u8]) -> u64 {
+    v.at += 4
+    std.bytes.load_u32_le(data,v.at-4).to_u64()
+}
+
+priv fn DwValues.number(mut v: DwValues, data: [u8]) -> f64 fails { DrawingError } {
+    v.at += 8
+    let n = std.f64.from_bits(std.bytes.load_u64_le(data,v.at-8))
+    if !n.is_finite() || n.abs() > 1e110 { fail drawing_error("Unsupported DWG number") }
+    if n == 0.0 { 0.0 } else { n }
+}
+
+priv fn DwValues.string(mut v: DwValues,data: [u8]) -> str fails { DrawingError } {
+    let n = v.word(data)
+    if n >= 65536 { fail drawing_error("DWG text exceeds field limit") }
+    if v.version<21 {
+        let from=v.at
+        v.at+=n
+        let end=if n>0 && data[v.at-1]==0 { v.at-1 } else { v.at }
+        if !v.ansi {
+            for c in data[from..end] { if c>=128 { v.unknown+=1; break } }
+        }
+        let text=legacy_text(data[from..end])?
+        v.extra+=(text.len()+3)/4
+        return text
+    }
+    v.utf16(data,n)?
+}
+
+priv fn DwValues.utf16(mut v: DwValues,data: [u8],n: u64) -> str fails { DrawingError } {
+    let end = v.at + 2*n
+    let text = ""
+    while v.at < end {
+        let c = std.bytes.load_u16_le(data,v.at).to_u32()
+        v.at += 2
+        if c >= 0xd800 && c <= 0xdfff {
+            if c >= 0xdc00 || v.at == end { fail drawing_error("Unpaired DWG surrogate") }
+            let lo = std.bytes.load_u16_le(data,v.at).to_u32()
+            v.at += 2
+            if lo < 0xdc00 || lo >= 0xe000 { fail drawing_error("Unpaired DWG surrogate") }
+            c = 65536 + (c-0xd800)*1024 + lo-0xdc00
+        }
+        text.push_scalar(c)
+    }
+    text
+}
+
+priv fn DwValues.handle(mut v: DwValues,data: [u8]) -> f64 fails { DrawingError } {
+    let code = v.byte(data)
+    let n = v.number(data)?
+    if code <= 5 { return n }
+    let delta = if code == 6 || code == 8 { 1u64 } else { dw_handle(n) }
+    let h = v.own
+    if code == 6 || code == 10 { h += delta }
+    else if (code == 8 || code == 12) && h >= delta { h -= delta }
+    else { fail drawing_error("Invalid relative DWG handle") }
+    if h >= 1u64 << 54 { fail drawing_error("DWG handle too large") }
+    if h < 1u64 << 53 { h.to_f64() } else { -(h-(1u64<<53)+1).to_f64() }
+}
+
+// DSTYLE values are typed extended-data pairs. A mismatched value
+// terminates the list. The first occurrence of a field wins.
+priv fn dw_overrides(data:[u8],version:u8,ansi:bool,mut e:DwValue,mut unknown:u64) fails { DrawingError } {
+    let groups=legacy_groups(data,version,ansi,true)?
+    let begin=for k in 0..groups.len() {
+        if groups[k].key=="0" && groups[k].text=="DSTYLE" { break k+1 }
+    } else { return }
+    e.text="DSTYLE"
+    if begin>=groups.len() || groups[begin].key!="2" || groups[begin].x!=0.0 { return }
+    let i=begin+1
+    while i+1<groups.len() && groups[i].key=="70" && groups[i+1].key!="2" {
+        let code=groups[i].x.to_i64()
+        let key=dx_override(code)
+        let value=groups[i+1]
+        i+=2
+        if key.is_empty() { continue }
+        if code<10 {
+            if value.key!="0" { break }
+            if value.x!=0.0 { unknown+=1 }
+        } else if code>=340 && code<=345 {
+            if value.key!="5" { break }
+        } else if value.key!="70" && value.key!="40" { break }
+        if !e.has(key) { e.children.push(DwValue { key:key.clone(),x:value.x,y:code.to_f64(),text:value.text.clone() }) }
+    }
+}
+
+priv fn DwValues.scalar(mut v: DwValues,data: [u8],f: DwField,mut item: DwValue) fails { DrawingError } {
+    let kind = f.kind
+    match kind {
+        0 => { v.record(data,f.nested,mut item)? }
+        1 | 2 | 7 => { item.x = v.byte(data).to_f64() }
+        5 => { item.x = std.bytes.load_u64_le(data,v.at).to_f64(); v.at += 8 }
+        11 | 12 | 13 | 14 | 15 => {
+            item.x = v.number(data)?
+            item.y = v.number(data)?
+            if kind != 11 && kind != 13 { item.z = v.number(data)? }
+        }
+        18 | 19 => { item.text = v.string(data)? }
+        20 | 21 => { item.x = v.handle(data)? }
+        22 | 23 => {
+            item.x = v.word(data).to_f64()
+            item.y = v.word(data).to_f64()
+            let flags = v.byte(data)
+            if (flags & 1) != 0 { item.text = v.string(data)? }
+            if (flags & 2) != 0 {
+                let book=v.string(data)?
+                if kind==23 { item.children.push(DwValue { key:"book",text:book }) }
+            }
+        }
+        24 => {
+            let raw = v.word(data)
+            item.x = raw.to_f64()
+            if v.version<18 { return }
+            if (raw & 0xc000) == 0x8000 { item.y = v.word(data).to_f64() }
+            if (raw & 0x2000) != 0 { item.z = v.word(data).to_f64() }
+        }
+        25 => {
+            // An application's DSTYLE pairs can cross EED chunk boundaries.
+            // Keep other applications' marks separate and in their original order.
+            let apps:std.BTreeMap<u64,std.bytes.Bytes> = std.BTreeMap.new()
+            while true {
+                let n = v.word(data)
+                if n == 0 { break }
+                let app = v.handle(data)?
+                if v.grouped {
+                    let groups=legacy_groups(data[v.at..v.at+n],v.version,v.ansi,true)?
+                    v.extra+=24*groups.len()
+                    let chunk=DwValue { x:app,children:groups }
+                    for g in chunk.children {
+                        if g.key=="0" { chunk.text=g.text.clone(); break }
+                    }
+                    item.children.push(move chunk)
+                    v.at+=n
+                    continue
+                }
+                let text = ""
+                if v.version<21 && data[v.at]==0 {
+                    if n<4 { fail drawing_error("Short DWG extended string") }
+                    let len=data[v.at+1].to_u64()
+                    let offset=4+len
+                    if offset>n { fail drawing_error("Truncated DWG extended string") }
+                    text=legacy_text(data[v.at+4..v.at+offset],v.ansi)?
+                } else if n >= 3 && data[v.at] == 0 {
+                    let units = std.bytes.load_u16_le(data,v.at+1).to_u64()
+                    if 3 + 2*units > n { fail drawing_error("Truncated DWG extended data") }
+                    let eed = DwValues { own:v.own,at:v.at+3 }
+                    text = eed.utf16(data,units)?
+                }
+                let chunk = DwValue { x:app,text }
+                if v.dimension {
+                    let key=dw_handle(app)
+                    let bytes=apps.remove(key) ?? std.bytes.Bytes.new()
+                    bytes.push_bytes(data[v.at..v.at+n])
+                    apps.insert(key,move bytes)
+                }
+                if chunk.text=="1" { chunk.children=dw_mark_strings(data[v.at..v.at+n]) ?? [] }
+                item.children.push(chunk)
+                v.at += n
+            }
+            if v.dimension {
+                for e in mut item.children {
+                    if apps.remove(dw_handle(e.x)) is .Some(bytes) {
+                        dw_overrides(bytes.view_of(),v.version,v.ansi,mut e,mut v.unknown)?
+                    }
+                }
+            }
+        }
+        _ => { item.x = v.number(data)? }
+    }
+}
+
+priv fn DwValues.record(mut v: DwValues,data: [u8],fields: Vec<DwField>,mut r: DwValue) fails { DrawingError } {
+    while true {
+        let i = v.byte(data).to_u64()
+        if i == 255 { break }
+        if i >= fields.len() { fail drawing_error("Bad DWG field index") }
+        let field = DwValue { key:fields[i].key.clone() }
+        if fields[i].list {
+            let n = v.word(data)
+            if fields[i].kind == 7 {
+                if (field.key=="groups" && r.key=="ROUNDTRIP") || field.key=="sab" || (r.key=="satBlocks" && field.key=="bytes") {
+                    // Positions into this record's scratch buffer. The database
+                    // copies these bytes before decoding the next frame.
+                    field.x=v.at.to_f64()
+                    field.y=n.to_f64()
+                    v.at+=n
+                } else if field.key=="editData" {
+                    dw_edit_data(data[v.at..v.at+n],mut field)?
+                    v.at+=n
+                } else if v.version<21 && field.key=="textArea" {
+                    // A shape number is a byte offset, which can also
+                    // point into a shared suffix. Count each referenced
+                    // text independently, even if two dashes share it.
+                    if n!=256 { fail drawing_error("Bad DWG linetype area") }
+                    for dash in r.list("dashes") {
+                        if (dash.bits("elementFlags")&2)==0 { continue }
+                        let index=dash.bits("glyphNumber")
+                        if index<0 || index>=256 { fail drawing_error("Invalid DWG linetype offset") }
+                        let p=v.at+index.to_u64()
+                        let end=p
+                        while end<v.at+n && data[end]!=0 { end+=1 }
+                        if !v.ansi {
+                            for c in data[p..end] { if c>=128 { v.unknown+=1; break } }
+                        }
+                        let text=legacy_text(data[p..end])?
+                        v.extra+=(text.len()+3)/4
+                        field.children.push(DwValue { x:index.to_f64(),text })
+                    }
+                    v.at+=n
+                } else if field.key == "textArea" || field.key == "bytes" {
+                    let end = v.at+n
+                    while v.at+1<end {
+                        let start = v.at
+                        while v.at+1<end && std.bytes.load_u16_le(data,v.at)!=0 { v.at+=2 }
+                        let len = (v.at-start)/2
+                        if len>0 {
+                            let u = DwValues { own:v.own,at:start }
+                            field.children.push(DwValue { x:((start + n - end)/2).to_f64(),text:u.utf16(data,len)? })
+                        }
+                        v.at+=2
+                        if field.key == "bytes" { break }
+                    }
+                    v.at=end
+                } else {
+                    if (r.key=="OLE2FRAME" && field.key=="object") || (r.key=="AECC_COGO_POINT" && field.key=="graphics") {
+                        field.x=v.at.to_f64()
+                        field.y=n.to_f64()
+                    }
+                    v.at += n
+                }
+            } else {
+                if n > 200000 { fail drawing_error("DWG field list too long") }
+                field.children = Vec.with_capacity(n)
+                for _ in 0..n {
+                    let item = DwValue {}
+                    if field.key=="satBlocks" { item.key="satBlocks" }
+                    v.scalar(data,fields[i],mut item)?
+                    field.children.push(item)
+                }
+            }
+        } else { v.scalar(data,fields[i],mut field)? }
+        r.children.push(field)
+    }
+}
+
+priv fn dw_decode(plan: DwPlan, data: [u8], begin: u64, handles: u64, own: u64,
+    mut left: u64, mut buffer: Vec<u8>, version:u8=32, ansi:bool=true) -> DwValue fails { DrawingError } {
+    if data.len() > 4194304 { fail drawing_error("DWG object exceeds 4 MiB") }
+    let capacity = std.num.min(8388608u64,4096+data.len()*12)
+    if buffer.len() < capacity { buffer = Vec.filled(capacity,0) }
+    let size = read_object_fields(data,plan.code,version,version<21,begin,handles,left,mut buffer.view_of_mut()) catch {
+        BadField { .. } => { fail drawing_error("Invalid or oversized DWG ${plan.kind} record") }
+    }
+    let used = std.bytes.load_u32_le(buffer,4).to_u64()
+    let end = std.bytes.load_u32_le(buffer,8).to_u64()
+    let start = std.bytes.load_u32_le(buffer,12).to_u64()
+    let stop = if version<21 { data.len()*8-handles } else if start == 0 { data.len()*8-handles-1 } else { start }
+    let handle_end = std.bytes.load_u32_le(buffer,24).to_u64()
+    // MODELER_START consumes only the leading fields (ODA 20.4.41).
+    // The field reader still bounds each of the three streams separately.
+    // The inline header may have trailing system words. R2000 classes
+    // end at the next record, R2004 classes at whole-byte padding.
+    let inline_tail=version<21 && (plan.kind=="header" || plan.kind=="class" ||
+        (plan.kind=="classes" && end+8>stop))
+    let partial = mod_kind(plan.kind) || inline_tail || plan.kind=="AECC_POINT" ||
+        plan.kind=="AECC_COGO_POINT" || plan.kind=="HOUSEKEEPING"
+    if used > left || end > stop || (!partial && (end != stop ||
+        (plan.kind != "header" && handle_end + 8 <= data.len()*8) ||
+        std.bytes.load_u32_le(buffer,16) != std.bytes.load_u32_le(buffer,20))) {
+        fail drawing_error("Incomplete DWG ${plan.kind} record")
+    }
+    left -= used
+    let dimension=plan.kind=="DIMENSION" || plan.kind=="ARC_DIMENSION" || plan.kind=="LARGE_RADIAL_DIMENSION" || plan.kind=="LEADER"
+    let v = DwValues { own,version,ansi,dimension,grouped:version<32 && (plan.kind=="MTEXT" || plan.kind=="STYLE" || plan.kind=="DIMSTYLE") }
+    let r = DwValue { key:plan.kind.clone() }
+    v.record(buffer,plan.fields,mut r)?
+    if plan.kind=="AECC_POINT" { r.children.push(dw_civil_point(data,end,stop,mut left)?) }
+    if plan.kind=="AECC_COGO_POINT" {
+        let g=r.field("graphics")?
+        let p=g.x.to_u64()
+        let point=dw_cogo(buffer.view_of()[p..p+g.y.to_u64()])?
+        r.children.push(move point)
+    }
+    // A root record has no point. Keep its count of code-page warnings
+    // beside the type number until the database accounts for the record.
+    r.y=v.unknown.to_f64()
+    if v.extra>left { fail drawing_error("DWG text exceeds budget") }
+    left-=v.extra
+    if v.at != size { fail drawing_error("Inconsistent DWG field stream") }
+    r
+}
+
+priv fn dw_mark_string(mut v:DwValues,data:[u8],code:u8) -> str fails { DrawingError } {
+    let head=if code==0 { 3u64 } else { 4u64 }
+    if v.at+head>data.len() || v.byte(data)!=code { fail drawing_error("Invalid DWG edit group") }
+    if code!=0 && v.byte(data)!=0 { fail drawing_error("Invalid DWG edit group") }
+    let units=std.bytes.load_u16_le(data,v.at).to_u64()
+    v.at+=2
+    if units==0 || units>2049 || v.at+2*units>data.len() { fail drawing_error("Invalid DWG edit string") }
+    v.utf16(data,units)?
+}
+priv fn dw_utf16_name(bytes:[u8],at:u64,end:u64) -> str fails { DrawingError } {
+    let cursor=DwValues { own:0,at }
+    cursor.utf16(bytes,(end-at)/2)?
+}

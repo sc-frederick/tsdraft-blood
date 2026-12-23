@@ -1,0 +1,287 @@
+namespace tsdraft
+
+// A read's picture can expand a single source into several occurrences.
+// Attribute texts belong to their insert for selection, but keep their own
+// handle in diagnostics. Picture entity numbers remain local to each space.
+priv struct InspectRead {
+    priv enabled: bool = false
+    priv selective: bool = false
+    priv handles: std.Set<str> = std.Set.new()
+    priv drawn: std.Set<str> = std.Set.new()
+    priv added: std.Set<str> = std.Set.new()
+    priv inserts: std.Set<str> = std.Set.new()
+    priv notes: std.Set<str> = std.Set.new()
+    priv dimensions: std.Set<str> = std.Set.new()
+    priv tables: std.Set<str> = std.Set.new()
+    priv attrs: Map<str,str> = Map.new()
+    priv links: Map<str,str> = Map.new()
+    priv targets: Map<str,str> = Map.new()
+    priv scales: Map<str,f64> = Map.new()
+    priv viewport: str = ""
+    priv over: bool = false
+    priv offset: u64 = 0
+    priv skip: std.Set<str> = std.Set.new()
+}
+
+priv fn inspect_names(n: std.json.DocNode,key: str) -> std.Set<str> fails { DrawingError } {
+    let names: std.Set<str> = std.Set.new()
+    let .Some(list) = n.get(key) else { return names }
+    if !list.is_array() { fail drawing_error("$key must be an array of names") }
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let .Some(name) = v.as_str() else { fail drawing_error("$key must be an array of names") }
+        let _ = names.insert(if key == "skipLayers" { author_key(name) } else { name.clone() })
+    }
+    names
+}
+
+priv fn inspect_dimension_kind(kind: str) -> bool {
+    kind == "dimension" || kind == "radial-dimension" || kind == "angular-dimension" ||
+        kind == "ordinate-dimension" || kind == "arc-length-dimension"
+}
+
+priv fn inspect_read_index(mut frame: InspectRead,record: std.json.DocNode) {
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let id = cad_str(e,"handle")
+        let kind = cad_str(e,"kind")
+        if id.is_empty() { continue }
+        if inspect_dimension_kind(kind) { let _ = frame.dimensions.insert(id.clone()) }
+        if kind == "table" { let _ = frame.tables.insert(id.clone()) }
+        if kind == "text" || kind == "mtext" || kind == "multileader" { let _ = frame.notes.insert(id.clone()) }
+        if kind == "leader" { frame.links.insert(id.clone(),cad_str(e,"note",cad_str(e,"annotation"))) }
+        if kind != "insert" { continue }
+        let _ = frame.inserts.insert(id.clone())
+        let attrs = cad_field(e,"attributes")
+        let scan = attrs.elems()
+        let i: u64 = 0
+        while scan.next(attrs) is .Some(a) {
+            if cad_bool(a,"invisible") { continue }
+            frame.attrs.insert("$id/$i",cad_str(a,"handle"))
+            i += 1
+        }
+    }
+}
+
+priv fn inspect_read_place(mut place: InspectPlace,e: std.json.DocNode,frame: InspectRead,mut attr: u64) {
+    let owner = cad_str(e,"handle")
+    place.handle = owner.clone()
+    place.root = owner.clone()
+    place.over = frame.over
+    if frame.over { place.entity += frame.offset }
+    if place.insert { attr = 0 }
+    if frame.inserts.contains(owner) && !place.insert {
+        place.handle = frame.attrs.get_cloned("$owner/$attr") ?? ""
+        attr += 1
+    }
+    place.selected = !frame.over && (!frame.selective || frame.handles.contains(place.handle) || frame.handles.contains(owner))
+    place.measure = !frame.over && place.selected && (frame.added.contains(place.handle) || frame.added.contains(owner))
+    place.dimension = !frame.over && frame.dimensions.contains(owner)
+    place.table = !frame.over && frame.tables.contains(owner)
+    place.link = frame.links.get_cloned(owner) ?? ""
+}
+
+priv fn inspect_replace(n: std.json.DocNode,key: str,value: str) -> str {
+    let o = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        if f.key_str() != key { o.put(f.key_str(),standard_raw(f.value)) }
+    }
+    o.put(key,value)
+    o.json()
+}
+
+priv fn inspect_checked_read(doc: std.json.Doc) fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a DrawingRead up to 64 MiB") }
+    let problems = check_drawing_read(doc)
+    if !problems.is_empty() { fail drawing_error(problems[0]) }
+}
+
+priv fn inspect_read_input(doc: std.json.Doc,options: std.json.Doc,mut frame: InspectRead,text: bool) -> (str,str,str) fails { DrawingError } {
+    inspect_checked_read(doc)?
+    if options.is_empty() || options.raw().len > 67108864 || !options.root().is_object() {
+        fail drawing_error("Expected an object of read inspection options")
+    }
+    let n = options.root()
+    frame.enabled = true
+    frame.selective = n.get("handles").is_some()
+    frame.handles = inspect_names(n,"handles")?
+    frame.drawn = inspect_names(n,"drawn")?
+    frame.added = inspect_names(n,"added")?
+    // A live edit preview has target handles outside the serializable read.
+    if n.get("_previewTargets") is .Some(targets) {
+        let fields = targets.fields()
+        while fields.next(targets) is .Some(field) {
+            if field.value.as_str() is .Some(target) { frame.targets.insert(field.key_str(),target.clone()) }
+        }
+    }
+    let root = doc.root()
+    inspect_read_index(mut frame,cad_field(root,"model"))
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(layout) {
+        inspect_read_index(mut frame,layout)
+        let plot = cad_num(layout,"plotScale")
+        if plot > 0.0 && (25.4/plot).is_finite() { frame.scales.insert(cad_str(layout,"name"),plot) }
+    }
+    let raw = rp_raw(n,"xrefs","{}")
+    let refs = read_json(raw)?
+    let remaining: u64 = 256
+    inspect_read_refs(refs.root(),0,mut remaining)?
+    let sizes = "{\"pageSizes\":${rp_raw(n,"pageSizes","{}")}}"
+    let header = cad_field(root,"header")
+    let units = cad_num(header,"insunits")
+    if text && units != 1.0 && units != 2.0 && units != 4.0 && units != 5.0 && units != 6.0 {
+        let name = cad_str(cad_field(n,"scale"),"units",cad_str(n,"units"))
+        let code = match name { "ft" => "2","mm" => "4","cm" => "5","m" => "6",_ => "1" }
+        let updated = inspect_replace(root,"header",inspect_replace(header,"insunits",code))
+        let resolved = read_json(updated)?
+        return read_scene(resolved,refs,.Some(read_json(sizes)?))?
+    }
+    read_scene(doc,refs,.Some(read_json(sizes)?))?
+}
+
+/// Inspect the converted picture without applying authored-model validation
+/// to anonymous blocks, custom sheets, or reader-only drawing fields.
+pub fn inspect_read_text(doc: std.json.Doc,options: std.json.Doc) -> str fails { DrawingError } {
+    let log = Inspection {}
+    let (model,library,_) = inspect_read_input(doc,options,mut log.read,true)?
+    let drawing = read_json(model)?
+    let refs = read_json(library)?
+    if options.root().get("over").is_some() { fail drawing_error("over is for authored drawings only") }
+    inspect_run(drawing.root(),options.root(),refs.root(),mut log)?
+}
+
+priv struct InspectTally {
+    priv total: u64 = 0
+    priv most: u64 = 0
+    priv height: f64 = 0.0
+    priv counts: Map<u64,u64> = Map.new()
+}
+
+priv fn inspect_count_note(mut tally: InspectTally,h: f64) {
+    let count = (tally.counts.get_cloned(h.to_bits()) ?? 0)+1
+    tally.counts.insert(h.to_bits(),count)
+    tally.total += 1
+    if count > tally.most { tally.height = h; tally.most = count }
+}
+
+priv fn inspect_read_sizes(space: InspectSpace,units: str,mut log: Inspection) {
+    if log.read.added.is_empty() { return }
+    let seen: std.Set<u64> = std.Set.new()
+    let layers: Map<str,u64> = Map.new()
+    let tally: Vec<InspectTally> = [InspectTally {}]
+    let added: Vec<u64> = []
+    for i in 0..space.texts.len() {
+        let t = space.texts[i]
+        if !log.read.notes.contains(t.place.handle) || !seen.insert(t.place.entity) { continue }
+        if log.read.added.contains(t.place.handle) {
+            if t.place.selected { added.push(i) }
+            continue
+        }
+        let key = author_key(t.place.layer)
+        let index = layers.get_cloned(key) ?? tally.len()
+        if index == tally.len() { layers.insert(key.clone(),index); tally.push(InspectTally {}) }
+        inspect_count_note(mut tally[0],cad_round(t.height))
+        inspect_count_note(mut tally[index],cad_round(t.height))
+    }
+    for i in added {
+        let t = space.texts[i]
+        let at = layers.get_cloned(author_key(t.place.layer)) ?? 0
+        if tally[at].total < 2 { at = 0 }
+        let usual = tally[at]
+        if usual.total < 2 || usual.most*2 <= usual.total || cad_round(t.height) >= usual.height { continue }
+        let where = if at == 0 { "in this space" } else { "on this layer" }
+        let h = model_number(cad_round(t.height))
+        let desired = model_number(usual.height)
+        inspect_warn(mut log,space.name,"text-smaller-than-notes",t.place,
+            "${inspect_named(t)} is $h $units tall. Most existing notes $where are $desired $units tall",t.box)
+    }
+}
+
+// Attributes become separate texts in the picture. Drop them before that
+// expansion when the insert's layer is skipped, even if a tag names another
+// layer. Layer zero in a block inherits the containing insert's layer.
+priv fn inspect_skip_attributes(space: std.json.DocNode,skip: std.Set<str>,block: bool) -> str {
+    let .Some(list) = space.get("entities") else { return standard_raw(space) }
+    let items: Vec<str> = []
+    let it = list.elems()
+    let changed = false
+    while it.next(list) is .Some(e) {
+        let layer = author_key(cad_str(e,"layer"))
+        if cad_str(e,"kind") == "insert" && cad_count(e,"attributes") > 0 &&
+            skip.contains(layer) && !(block && layer == "0") {
+            items.push(inspect_replace(e,"attributes","[]"))
+            changed = true
+        } else { items.push(standard_raw(e)) }
+    }
+    if changed { inspect_replace(space,"entities",dx_array(items)) } else { standard_raw(space) }
+}
+
+priv fn inspect_over_read(over: std.json.DocNode,skip: std.Set<str>) -> str fails { DrawingError } {
+    let raw = rp_raw(over,"read")
+    if skip.is_empty() { return raw }
+    let doc = read_json(raw)?
+    inspect_checked_read(doc)?
+    let root = doc.root()
+    let list = cad_field(root,"blocks")
+    let it = list.elems()
+    let blocks: Vec<str> = []
+    while it.next(list) is .Some(b) { blocks.push(inspect_skip_attributes(b,skip,true)) }
+    let model = inspect_skip_attributes(cad_field(root,"model"),skip,false)
+    let changed = read_json(inspect_replace(root,"model",model))?
+    inspect_replace(changed.root(),"blocks",dx_array(blocks))
+}
+
+// Walk the background first so a conflict points back to the authored
+// entity. An offset keeps its top-level indices disjoint from the host's.
+priv fn inspect_background(root: std.json.DocNode,options: std.json.DocNode,over: std.json.DocNode,
+    mut space: InspectSpace,mut log: Inspection) fails { DrawingError } {
+    log.read.skip = inspect_names(over,"skipLayers")?
+    let raw = inspect_over_read(over,log.read.skip)?
+    let doc = read_json(raw)?
+    let empty = read_json("{}")?
+    let (model,_,_) = inspect_read_input(doc,empty,mut log.read,true)?
+    let drawing = read_json(model)?
+    let units = cad_num(cad_field(doc.root(),"header"),"insunits")
+    if (units == 1.0 || units == 2.0 || units == 4.0 || units == 5.0 || units == 6.0) &&
+        cad_str(drawing.root(),"units") != cad_str(root,"units") {
+        fail drawing_error("over: the file is drawn in ${rp_raw(drawing.root(),"units")}, and the drawing in ${rp_raw(root,"units")}")
+    }
+    let library: Vec<Scene> = []
+    let s = scene_plan(drawing.root(),empty.root(),0,mut library,SceneOptions { reading: true,draw_no_plot: cad_bool(options,"drawNoPlot") })?
+    log.read.over = true
+    log.read.offset = cad_count(root,"entities")
+    space.trace = space.gap > 0.0
+    inspect_collect(mut space,drawing.root(),drawing.root(),s,empty.root(),library,ScenePlace {},InspectPlace {},"the file drawn over",mut log)?
+    log.read = InspectRead { selective: true }
+    space.trace = false
+}
+
+priv fn inspect_read_papers(root: std.json.DocNode,mut s: Scene) {
+    let sheets = cad_field(root,"layouts")
+    let it = sheets.elems()
+    for i in 0..s.plan.sheets.len() {
+        let .Some(layout) = it.next(sheets) else { break }
+        if layout.get("_media").is_some() {
+            s.plan.sheets[i].paper = CadPaper { media: cad_str(layout,"_media"),width: cad_num(layout,"_w"),
+                height: cad_num(layout,"_h"),inches: cad_bool(layout,"_in"),rotated: cad_bool(layout,"_turn") }
+        }
+    }
+}
+
+priv fn inspect_read_refs(refs: std.json.DocNode,depth: u64,mut remaining: u64) fails { DrawingError } {
+    if !refs.is_object() || depth > 16 { fail drawing_error("Expected read references up to 16 levels deep") }
+    let fields = refs.fields()
+    while fields.next(refs) is .Some(f) {
+        if remaining == 0 { fail drawing_error("Inspection exceeds 256 read references") }
+        remaining -= 1
+        let raw = standard_raw(cad_field(f.value,"read"))
+        let doc = read_json(raw)?
+        inspect_checked_read(doc)?
+        if f.value.get("read").is_some() && f.value.get("xrefs").is_some() {
+            inspect_read_refs(cad_field(f.value,"xrefs"),depth+1,mut remaining)?
+        }
+    }
+}

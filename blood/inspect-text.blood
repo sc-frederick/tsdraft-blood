@@ -1,0 +1,261 @@
+namespace tsdraft
+
+priv struct InspectPlace {
+    priv entity: u64 = 0
+    priv layer: str = ""
+    priv id: str = ""
+    priv attribute: str = ""
+    priv insert: bool = false
+    priv path: Vec<str> = []
+    priv kind: str = ""
+    priv handle: str = ""
+    priv root: str = ""
+    priv link: str = ""
+    priv angle: f64 = 0.0
+    priv selected: bool = true
+    priv measure: bool = true
+    priv dimension: bool = false
+    priv table: bool = false
+    priv over: bool = false
+}
+
+priv struct InspectText {
+    priv place: InspectPlace
+    priv value: str
+    priv corners: Vec<GeoPoint>
+    priv inner: Vec<GeoPoint>
+    priv height: f64
+    priv at: GeoPoint
+    priv box: GeoBox
+    priv group: u64
+    priv owner: u64
+    priv mask: Vec<GeoPoint> = []
+    priv masked: bool
+}
+
+priv struct InspectOutline {
+    priv place: InspectPlace
+    priv points: Vec<GeoPoint>
+    priv area: f64
+    priv upright: bool
+    priv box: GeoBox
+}
+
+priv struct InspectPiece {
+    priv place: InspectPlace
+    priv owner: u64
+    priv reach: f64
+    priv tip: GeoPoint
+    priv end: GeoPoint
+    priv shaft: u64 = 0
+    priv note: u64 = std.u64.MAX
+    priv bare: bool
+    priv a: GeoPoint
+    priv b: GeoPoint
+}
+
+priv struct InspectSpace {
+    priv ink: InspectTargets = InspectTargets { enabled: true }
+    priv ink_gap: f64 = 0.0
+    priv trace: bool = false
+    priv targets: InspectTargets = InspectTargets {}
+    priv window: InspectWindow = InspectWindow {}
+    priv name: str = ""
+    priv paper: Option<GeoBox> = .None
+    priv texts: Vec<InspectText> = []
+    priv outlines: Vec<InspectOutline> = []
+    priv pieces: Vec<InspectPiece> = []
+    priv leaders: u64 = 0
+    priv gap: f64 = 0.0
+    priv keep_path: bool = false
+}
+
+priv fn inspect_keep(mut space: InspectSpace, place: InspectPlace, move value: str, move corners: Vec<GeoPoint>,
+    group: u64, owner: u64 = 0, masked: bool = false, anchor: Option<GeoPoint> = .None) {
+    let along = scene_minus(corners[1],corners[0])
+    let up = scene_minus(corners[3],corners[0])
+    let length = inspect_length(along)
+    let height = if length == 0.0 { inspect_length(up) } else { inspect_cross(along,up).abs()/length }
+    if !(height > 0.0 && (length+inspect_length(up)).is_finite()) { return }
+    let at = anchor ?? corners[0]
+    let box = inspect_box(corners)
+    let inner = inspect_inset(corners,height,false)
+    space.texts.push(InspectText { place: place.clone(),value,corners,inner,height,at,box,group,owner,masked })
+}
+
+priv fn inspect_single(mut space: InspectSpace,place: InspectPlace,t: CadText,p: CadPlan,m: CadMatrix) fails { DrawingError } {
+    let result = scene_text_layout(t,p)?
+    let corners: Vec<GeoPoint> = []
+    for i in 0..4 { corners.push(cad_map(m,geo_point(result,72+16*i))) }
+    let group = space.texts.len()
+    inspect_keep(mut space,place,t.value.clone(),move corners,group,0,false,.Some(cad_map(m,t.at)))
+}
+
+priv fn inspect_slice(text: [u8],data: [u8],offset: u64) -> str {
+    let out = ""
+    for j in lay_whole(data,offset)..lay_whole(data,offset+1) {
+        out.push(std.text.from_scalar(std.bytes.load_u16_le(text,2*j).to_u32()))
+    }
+    out
+}
+
+// Bound the ink of the nonblank runs at their actual baselines. The first
+// and last visible runs determine how far either end of a line can lean.
+priv fn inspect_line_sides(data: [u8],text: [u8],i: u64) -> (f64,f64,f64,f64) {
+    let base = lay_number(data,i+2)
+    let start = lay_number(data,i+3)
+    let end = lay_number(data,i+4)
+    let top = lay_number(data,i+5)
+    let tallest: f64 = 0.0
+    let runs: Vec<u64> = []
+    for j in 0..lay_whole(data,i+7) {
+        let r = i+8+j*12
+        tallest = tallest.max(lay_number(data,r+3)-base+lay_number(data,r+4))
+        if !inspect_slice(text,data,r).trim().is_empty() { runs.push(r) }
+    }
+    if top <= 0.0 || tallest <= 0.0 || runs.is_empty() { return (start,end,end,start) }
+    let last = runs[runs.len()-1]
+    let lean = js_tan(lay_number(data,last+10)*std.f64.PI/180.0)
+    let left = std.f64.INFINITY
+    let upright = end
+    let leaning = end
+    for r in runs {
+        let slant = js_tan(lay_number(data,r+10)*std.f64.PI/180.0)
+        let foot = lay_number(data,r+3)-base
+        let head = top.min(foot.max((foot+lay_number(data,r+4))*top/tallest))
+        if head <= 0.0 { continue }
+        let lo = if r == runs[0] { start } else { start.max(lay_number(data,r+7)) }
+        let hi = if r == last { end } else { end.min(lay_number(data,r+8)) }
+        for y in [foot.max(0.0),head] {
+            let x = hi+slant*(y-foot)
+            upright = upright.max(x)
+            leaning = leaning.max(x-lean*y)
+            if y > 0.0 { left = left.min((lo+slant*(y-foot)-start)/y) }
+        }
+    }
+    let high = start+(if left.is_finite() { left } else { 0.0 })*top
+    if upright <= leaning+lean*top/2.0 { (start,upright,upright,high) } else { (start,leaning,leaning+lean*top,high) }
+}
+
+priv fn inspect_lines(mut space: InspectSpace,place: InspectPlace,layout: CadLayout,value: str,at: GeoPoint,
+    dir: GeoPoint,m: CadMatrix,mut log: Inspection,owner: u64 = 0,masked: bool = false,dimension: bool = false) {
+    let data = layout.bytes.view_of()
+    let text = std.bytes.Bytes.new()
+    if lay_number(data,8) < 0.0 {
+        for c in value.chars() { text.push_u16_le(c.to_u16()) }
+    } else { text.push_bytes(data[data.len()-2*lay_whole(data,8)..data.len()]) }
+    let pos = 18+4*layout.count
+    let group = space.texts.len()
+    for _ in 0..lay_whole(data,5) {
+        let i = pos
+        let count = lay_whole(data,i+7)
+        pos += 8+12*count
+        if count == 0 { continue }
+        if !inspect_spend(mut log,16+count+place.id.len()+place.layer.len()+place.attribute.len()) { break }
+        let label = inspect_slice(text,data,i)
+        if dimension && label.trim().is_empty() { continue }
+        let (a,b,c,d) = inspect_line_sides(data,text,i)
+        let y = lay_number(data,i+2)
+        let top = y+lay_number(data,i+5)
+        let corners: Vec<GeoPoint> = []
+        for (x,h) in [(a,y),(b,y),(c,top),(d,top)] { corners.push(cad_map(m,scene_local(at,dir,x,h))) }
+        inspect_keep(mut space,place,move label,move corners,group,owner,masked)
+    }
+}
+
+priv fn inspect_paragraph(mut space: InspectSpace,place: InspectPlace,e: std.json.DocNode,p: CadPlan,m: CadMatrix,mut log: Inspection) fails { DrawingError } {
+    let style = cad_style(p, cad_str(e, "style", "Standard"))?
+    let at = cad_point(e, "at")
+    let angle = cad_num(e, "rotation")
+    let value = cad_str(e, "value")
+    let note = CadNote { height: cad_num(e, "height"), width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0),
+        flags: cad_flag(cad_str(e, "lineSpacingStyle") == "exactly", 4),
+        align: match cad_str(e, "align") { "center" => 1, "right" => 2, _ => 0 },
+        down: match cad_str(e, "valign") { "middle" => 1, "bottom" => 2, _ => 0 } }
+    cad_positive(note.height, "paragraph height")?
+    if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
+    if e.get("columns") is .Some(c) {
+        let count = cad_num(c, "count", 1000.0)
+        if count < 1.0 || count > 1000.0 || count.round() != count || cad_count(c, "heights") > 1000 || note.width <= 0.0 {
+            fail drawing_error("Invalid paragraph columns")
+        }
+        note.columns = count.to_u64()
+        note.gutter = cad_round(cad_num(c, "gutter", 5.0*cad_round(note.height)))
+        if c.get("heights") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(h) { note.heights.push(cad_round(h.as_f64() ?? 0.0)) }
+        } else {
+            note.flags |= 64 | cad_flag(c.get("count").is_some(), 32)
+            note.heights.push(cad_round(cad_num(c, "height")))
+        }
+        if note.heights.is_empty() || note.gutter < 0.0 || note.gutter > 1e15 { fail drawing_error("Invalid paragraph column dimensions") }
+        for h in note.heights { if h < 0.0 || h > 1e15 { fail drawing_error("Invalid column height") } }
+    }
+    let layout = cad_layout(p.styles[style], value, note, log.read.enabled)?
+    let dir = cad_turn(angle)
+    let (_,mask) = cad_mask(e)?
+    inspect_lines(mut space,place,layout,value,at,dir,m,mut log,0,mask > 0.0)
+}
+
+priv fn inspect_attribute(mut space: InspectSpace,place: InspectPlace,attr: std.json.DocNode, move t: CadText, p: CadPlan,
+    base: GeoPoint,origin: GeoPoint,scale: GeoPoint,angle: f64,outer: CadMatrix,mut log: Inspection) fails { DrawingError } {
+    let size = cad_rounded(scale)
+    let m = cad_matrix(cad_rounded(origin),size,cad_round(angle),cad_rounded(base))
+    let rise = cad_place(mut t,m)?
+    if size.x.abs() != size.y.abs() { t.value = "\\W${std.text.fmt_f64_fixed(t.width,4)};${t.value}" }
+    let note = CadNote { height: t.height, width: cad_round(cad_num(attr,"width"))*rise,
+        spacing: cad_num(attr,"lineSpacing",1.0), align: t.align, down: 3-t.vertical,
+        flags: cad_flag(cad_str(attr,"lineSpacingStyle") == "exactly",4) }
+    let placed = outer
+    if t.mirror { placed.a = -placed.a; placed.b = -placed.b }
+    let layout = cad_layout(p.styles[t.style],t.value,note)?
+    inspect_lines(mut space,place,layout,t.value,t.at,cad_turn(t.angle),placed,mut log)
+}
+
+priv fn inspect_table(mut space: InspectSpace,place: InspectPlace,root: std.json.DocNode,e: std.json.DocNode,
+    p: CadPlan,blocks: [CadSpace],m: CadMatrix,mut log: Inspection) fails { DrawingError } {
+    let name = cad_str(e,"style")
+    let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else {
+        // No table picture means neither cell text nor grid strokes.
+        if log.unstyled_tables { return }
+        fail drawing_error("Unknown inspection table style $name")
+    }
+    let style = cursor.next(cad_field(root,"tableStyles")) ?? root
+    let symbols: std.BTreeMap<u64,GeoBox> = std.BTreeMap.new()
+    let budget: u64 = 2000000
+    let g = cad_grid_shape(e,style,p,"","",blocks,mut symbols,mut budget,true)?
+    let own = CadMatrix { a: g.dir.x, b: g.dir.y, c: -g.dir.y, d: g.dir.x, x: g.at.x, y: g.at.y }
+    // The edges of merged cells bound only their exterior. A leader
+    // pointing into a blank cell does not reach its table's grid.
+    if inspect_plotted(space.targets,place) && inspect_spend(mut log,32*g.cells.len()) {
+        let grid = InspectTarget { place: place.clone() }
+        let matrix = cad_compose(m,own)
+        for cell in g.cells {
+            let left = g.left[cell.col]
+            let corners = scene_rectangle(left,g.top[cell.row+cell.rows],left+cell.width,g.top[cell.row],0.0)
+            for i in 0..4 { grid.strokes.push(.Line(cad_map(matrix,corners[i]),cad_map(matrix,corners[(i+1)%4]),true)) }
+        }
+        if !grid.strokes.is_empty() { space.targets.items.push(move grid) }
+    }
+    for cell in g.cells {
+        if cell.value.is_empty() || cell.block.is_some() { continue }
+        let left = g.left[cell.col]
+        let right = left+cell.width
+        let top = g.top[cell.row]
+        let bottom = g.top[cell.row+cell.rows]
+        let x = match cell.note.align { 0 => left+g.hm, 2 => right-g.hm, _ => (left+right)/2.0 }
+        let y = match cell.note.down { 0 => top-g.vm, 2 => bottom+g.vm, _ => (top+bottom)/2.0 }
+        let at = cad_map(own,GeoPoint { x,y })
+        let .Some(layout) = cell.layout else { fail drawing_error("Table cell lost its text layout") }
+        // A cell breaks a word wider than itself, but the reference inspects
+        // its text as a paragraph, which keeps the word whole.
+        if lay_whole(layout.bytes.view_of(),5) > 1 {
+            let note = cell.note
+            note.flags = 0
+            let whole = cad_layout(p.styles[cell.font],cell.value,note)?
+            inspect_lines(mut space,place,whole,cell.value,at,g.dir,m,mut log)
+            continue
+        }
+        inspect_lines(mut space,place,layout,cell.value,at,g.dir,m,mut log)
+    }
+}

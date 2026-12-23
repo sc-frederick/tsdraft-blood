@@ -1,0 +1,151 @@
+namespace tsdraft
+
+// A named style has already been looked up by the caller. Check its key
+// against the request and keep the spelling from the drawing's style table.
+// Return whether the paragraph's own font is SHX (including Standard).
+priv fn abtxt_style(n: std.json.DocNode, o: std.json.DocNode, r12: bool) -> (str, bool) fails { DrawingError } {
+    let choice = o.get("style") ?? return ("", true)
+    let requested = choice.as_str() ?? fail drawing_error("Expected a text style name")
+    let log = LintLog { diagnostics: [] }
+    let key = rule_name(requested, mut log)
+    if !log.complete || !rule_name_problem(requested, key, RULE_TEXT_NAME, false).is_empty() {
+        fail drawing_error("Invalid text style name")
+    }
+    if key.key == "standard" { return ("", true) }
+    if r12 { fail drawing_error(RULE_R12_TEXT) }
+    let style = n.get("textStyle") ?? fail drawing_error("Undefined text style")
+    let name = cad_str(style, "name")
+    let found = rule_name(name, mut log)
+    if !log.complete || found.key != key.key || !rule_text_style(style, name, found).is_empty() {
+        fail drawing_error("Invalid resolved text style")
+    }
+    for field in ["widthFactor", "obliqueAngle"] {
+        if style.get(field) is .Some(v) && v.as_f64().is_none() { fail drawing_error("Invalid text style size") }
+    }
+    (move name, cad_str(style, "font").ends_with(".shx"))
+}
+
+priv fn abtxt_size(mut entity: DxJson, o: std.json.DocNode, field: str) fails { DrawingError } {
+    if o.get(field) is .Some(v) {
+        let size = v.as_f64() ?? fail drawing_error("Expected a text size")
+        if !lint_size(size).is_empty() { fail drawing_error("Invalid text size") }
+        entity.put(field, standard_raw(v))
+    } else if field == "height" { entity.num(field, 0.125) }
+}
+
+priv fn abtxt_choice(mut entity: DxJson, o: std.json.DocNode, field: str, rule: str, plain: str, r12: bool) fails { DrawingError } {
+    let v = o.get(field) ?? return
+    let choice = v.as_str() ?? fail drawing_error("Expected a text option")
+    if choice == plain { return }
+    if r12 || !rule_choice(rule, choice).is_empty() { fail drawing_error("Invalid text option") }
+    entity.text(field, choice)
+}
+
+// Convert literal line feeds before parsing. An odd run of backslashes
+// before one would escape the new paragraph code's own backslash.
+priv fn abtxt_value(given: str, shx: bool) -> str fails { DrawingError } {
+    if given.len() > 262144 { fail drawing_error("Paragraph exceeds parser budget") }
+    let escaped = false
+    for c in given.chars() {
+        if c == '\n' && escaped { fail drawing_error("Escaped line feed in paragraph") }
+        escaped = c == '\\' && !escaped
+    }
+    let value = given.replace("\n", "\\P")
+    let log = LintLog { diagnostics: [] }
+    let (issue, flags) = lint_para_flags(value, mut log)
+    if !log.complete || !issue.is_empty() || (flags & 255) != 0 || (shx && (flags & 256) != 0) {
+        fail drawing_error("Invalid or unsupported paragraph")
+    }
+    value
+}
+
+priv fn abtxt_columns(mut entity: DxJson, columns: std.json.DocNode) fails { DrawingError } {
+    if !columns.is_object() || columns.len() > 4 { fail drawing_error(RULE_PARAGRAPH_COLUMNS) }
+    let fields = columns.fields()
+    while fields.next(columns) is .Some(f) {
+        let key = f.key_str()
+        if key == "heights" {
+            if !f.value.is_array() { fail drawing_error(RULE_PARAGRAPH_COLUMNS) }
+        } else if !lint_has(["height", "count", "gutter"], key) || f.value.as_f64().is_none() {
+            fail drawing_error(RULE_PARAGRAPH_COLUMNS)
+        }
+    }
+    // The default gutter depends on the effective height, even when the
+    // caller omitted it. Validate against the prepared width and height.
+    let prepared = read_json(entity.json())?
+    if !lint_columns(prepared.root(), columns).is_empty() { fail drawing_error(RULE_PARAGRAPH_COLUMNS) }
+    let copy = DxJson {}
+    for field in ["height", "heights", "count", "gutter"] {
+        if columns.get(field) is .Some(v) { copy.put(field, standard_raw(v)) }
+    }
+    entity.put("columns", copy.json())
+}
+
+priv fn abtxt_paragraph(mut entity: DxJson, o: std.json.DocNode) fails { DrawingError } {
+    abtxt_choice(mut entity, o, "align", "pAlign", "left", false)?
+    abtxt_choice(mut entity, o, "valign", "pValign", "top", false)?
+    abtxt_choice(mut entity, o, "lineSpacingStyle", "lineSpacingStyle", "at-least", false)?
+    if o.get("lineSpacing") is .Some(v) {
+        let spacing = v.as_f64() ?? fail drawing_error(RULE_SPACING)
+        if !(spacing >= 0.25 && spacing <= 4.0) { fail drawing_error(RULE_SPACING) }
+        if spacing != 1.0 { entity.put("lineSpacing", standard_raw(v)) }
+    }
+    if o.get("columns") is .Some(columns) { abtxt_columns(mut entity, columns)? }
+    if o.get("mask") is .Some(mask) {
+        if mask.len() > 2 || !lint_mask(mask).is_empty() { fail drawing_error(RULE_MASK) }
+        if mask.as_bool() ?? true {
+            if o.get("columns").is_some() { fail drawing_error(RULE_PARAGRAPH_MASK_COLUMNS) }
+            entity.put("mask", standard_raw(mask))
+        }
+    }
+}
+
+priv fn abtxt_place(mut entity: DxJson, o: std.json.DocNode) fails { DrawingError } {
+    abtxt_size(mut entity, o, "height")?
+    if o.get("rotation") is .Some(v) {
+        if v.as_f64().is_none() || lint_far(v) { fail drawing_error("Invalid text rotation") }
+        entity.put("rotation", standard_raw(v))
+    } else { entity.num("rotation", 0.0) }
+}
+
+priv fn abtxt_alignment(mut entity: DxJson, o: std.json.DocNode, paragraph: bool, r12: bool) fails { DrawingError } {
+    if paragraph { abtxt_paragraph(mut entity, o)? }
+    else {
+        abtxt_choice(mut entity, o, "align", "align", "left", r12)?
+        abtxt_choice(mut entity, o, "valign", "valign", "baseline", r12)?
+        if cad_str(o, "align") == "middle" && cad_str(o, "valign", "baseline") != "baseline" {
+            fail drawing_error(RULE_MIDDLE_VERTICAL)
+        }
+    }
+}
+
+priv fn ab_text(n: std.json.DocNode) -> str fails { DrawingError } {
+    let op = cad_str(n, "op")
+    let paragraph = op == "paragraph"
+    let version = cad_str(n, "dxf")
+    let r12 = version == "R12"
+    let layer = cad_str(n, "layer")
+    let args = cad_field(n, "args")
+    let o = n.get("options") ?? fail drawing_error("Expected text options")
+    if (!paragraph && op != "text") || (version != "R2018" && !r12) || (paragraph && r12) || layer.is_empty() ||
+        !args.is_array() || args.len() != (if paragraph { 1 } else { 2 }) || !o.is_object() ||
+        n.get("standard").is_some() || o.get("role").is_some() || o.get("view").is_some() {
+        fail drawing_error("Unsupported text arguments")
+    }
+    let at = if paragraph { cad_field(o, "at") } else { args.at(0) ?? args }
+    if !model_tuple(at, 2) || lint_far(at) { fail drawing_error("Invalid text point") }
+    let given = args.at(args.len()-1) ?? fail drawing_error("Missing text")
+    let value = given.as_str() ?? fail drawing_error("Expected a text string")
+    let entity = DxJson {}
+    entity.text("kind", op)
+    entity.text("layer", layer)
+    entity.put("at", standard_raw(at))
+    let (style, shx) = abtxt_style(n, o, r12)?
+    if paragraph { entity.text("value", abtxt_value(value, shx)?) }
+    else { entity.put("value", author_text(value, false)?) }
+    abtxt_place(mut entity,o)?
+    if paragraph { abtxt_size(mut entity, o, "width")? }
+    entity.optional("style", style)
+    abtxt_alignment(mut entity,o,paragraph,r12)?
+    entity.json()
+}

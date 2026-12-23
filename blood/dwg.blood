@@ -1,0 +1,211 @@
+// A drawing's JSON to a whole AC1032 DWG, byte for byte as src/write/dwg/writer.ts writes it.
+// Every record goes straight into the packed sections, without a database of objects between.
+namespace tsdraft
+
+// The DWG identifier hashes the canonical drawing. Its checked input must
+// have unique keys even though the JSON object API can take the last value.
+priv fn dwg_canonical(mut out: std.bytes.Bytes, n: std.json.DocNode) fails { DrawingError } {
+    canonical_write(mut out, n, true)?
+}
+
+/// The records that only layouts, blocks and styles refer to, in the order of the file.
+pub fn DwgFile.space_records(mut f: DwgFile, p: DwgPlan) {
+    let model: Vec<u64> = Vec.with_capacity(p.slots.len())
+    for slot in p.slots { model.push(slot.handle) }
+    f.block(p, DwgHeld { name: "*Model_Space", record: p.model, layout: p.model_layout }, model, [])
+    if p.sheets.is_empty() { f.block(p, DwgHeld { name: "*Paper_Space", record: p.paper }, [], []); return }
+    for s in p.sheets {
+        let owned: Vec<u64> = Vec.with_capacity(1 + s.viewports.len() + s.slots.len())
+        owned.push(s.viewport)
+        for h in s.viewports { owned.push(h) }
+        for slot in s.slots { owned.push(slot.handle) }
+        f.block(p, DwgHeld { name: "*Paper_Space", record: s.record, layout: s.object }, owned, [])
+    }
+}
+
+pub fn DwgFile.blocks(mut f: DwgFile, p: DwgPlan, scene: DwgScene, root: std.json.DocNode) fails { DrawingError } {
+    let extra: u64 = if p.sheets.is_empty() { 0 } else { p.sheets.len() - 1 }
+    f.r.table(p.block_table, extra + p.blocks.len() + p.heads.len() + scene.whos.len() + scene.grids.len())
+    for i in 0..extra { f.r.soft_owner(p.sheets[i + 1].record) }
+    for b in p.blocks { f.r.soft_owner(b.record) }
+    for h in p.heads { f.r.soft_owner(h.record) }
+    for who in scene.whos { f.r.soft_owner(dwg_part(b"dimension-picture:", who, "record")) }
+    for g in scene.grids { f.r.soft_owner(dwg_part(b"table-picture:", g.who, "record")) }
+    f.r.hard_owner(p.model)
+    f.r.hard_owner(if p.sheets.is_empty() { p.paper } else { p.sheets[0].record })
+    f.add(p.block_table, DWG_TYPE_BLOCK_CONTROL)
+    let lists = [cad_field(root, "blocks"), cad_field(root, "xrefs")]
+    for b in p.blocks {
+        let at = b.cursor
+        let n = at.next(lists[if b.xref { 1 } else { 0 }]) ?? root
+        if b.xref {
+            f.block(p, DwgHeld { name: b.name.clone(), record: b.record, xref: if cad_bool(n, "attach") { 1 } else { 2 }, path: cad_str(n, "path") }, [], b.inserts)
+            continue
+        }
+        let owned: Vec<u64> = Vec.with_capacity(b.slots.len() + b.definitions.len())
+        for slot in b.slots { owned.push(slot.handle) }
+        for d in b.definitions { owned.push(dwg_tag_key(b"attdef:", b.name, d.tag)) }
+        f.block(p, DwgHeld { name: b.name.clone(), record: b.record, attributes: !b.definitions.is_empty(), base: b.base, units: p.units }, owned, b.inserts)
+        f.entities(p, scene, root, n, b.slots, DwgOwner { mode: 0, record: b.record, led: b.led })?
+        f.definitions(p, b)?
+    }
+    f.heads(p)
+    f.pictures(p, scene, root, DWG_LINEAR)?
+    f.pictures(p, scene, root, DWG_TABLE)?
+}
+
+/// The blocks that draw the dimensions, or the tables.
+pub fn DwgFile.pictures(mut f: DwgFile, p: DwgPlan, scene: DwgScene, root: std.json.DocNode, kind: u64) fails { DrawingError } {
+    if (if kind == DWG_TABLE { scene.grids.len() } else { scene.whos.len() }) == 0 { return }
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    for space in 0..p.sheets.len() + 1 {
+        let n = if space == 0 { root } else { sheets.next(layouts) ?? root }
+        let slots: [DwgSlot] = if space == 0 { p.slots } else { p.sheets[space - 1].slots }
+        if kind == DWG_TABLE {
+            for slot in slots { if slot.kind == kind { f.grid_picture(p, scene.grids[slot.link], slot.handle)? } }
+            continue
+        }
+        let list = cad_field(n, "entities")
+        let it = list.elems()
+        let i: u64 = 0
+        while it.next(list) is .Some(e) {
+            i += 1
+            if dwg_dimension(slots[i - 1].kind) { f.picture(p, scene, root, e, slots[i - 1].link)? }
+        }
+    }
+}
+
+/// The packed sections of a drawing that passed its checks, for `container`.
+priv fn dwg_sections(root: std.json.DocNode, size: u64, hash: [u8; 32]) -> DwgFile fails { DrawingError } {
+    let p = dwg_plan(root)?
+    cad_check_attributes(root)?
+    let scene = p.take_notes(root)?
+    p.measure_blocks(root)?
+    let slots = std.mem.replace(mut p.slots, [])
+    let model = p.measure(scene, root, mut slots, false, true)?
+    p.slots = move slots
+    let boxes: Vec<GeoBox> = [model.box]
+    let layouts = cad_field(root, "layouts")
+    let it = layouts.elems()
+    let k: u64 = 0
+    while it.next(layouts) is .Some(sheet) {
+        slots = std.mem.replace(mut p.sheets[k].slots, [])
+        let reach = p.measure(scene, sheet, mut slots, false, false)?
+        p.sheets[k].slots = move slots
+        let views = cad_field(sheet, "viewports")
+        let at = views.elems()
+        while at.next(views) is .Some(v) {
+            let w = p.window(v, p.sheets[k].paper.inches)
+            reach.box.widen(GeoPoint { x: w.center.x - w.width / 2.0, y: w.center.y - w.height / 2.0 })
+            reach.box.widen(GeoPoint { x: w.center.x + w.width / 2.0, y: w.center.y + w.height / 2.0 })
+        }
+        boxes.push(reach.box)
+        k += 1
+    }
+
+    let f = dwg_file(size)
+    let names: Vec<DwgNamed> = []
+    if !p.images.is_empty() {
+        names.push(DwgNamed { name: "ACAD_IMAGE_DICT", handle: dwg_key(b"dictionary:", "acad_image_dict") })
+        names.push(DwgNamed { name: "ACAD_IMAGE_VARS", handle: dwg_key(b"raster-variables:", "") })
+    }
+    if p.layouts != 0 { names.push(DwgNamed { name: "ACAD_LAYOUT", handle: p.layouts }) }
+    if !p.leads.is_empty() { names.push(DwgNamed { name: "ACAD_MLEADERSTYLE", handle: dwg_key(b"dictionary:", "acad_mleaderstyle") }) }
+    if !p.pdfs.is_empty() { names.push(DwgNamed { name: "ACAD_PDFDEFINITIONS", handle: dwg_key(b"dictionary:", "acad_pdfdefinitions") }) }
+    if !p.grid_styles.is_empty() { names.push(DwgNamed { name: "ACAD_TABLESTYLE", handle: dwg_key(b"dictionary:", "acad_tablestyle") }) }
+    if p.wipeouts > 0 { names.push(DwgNamed { name: "ACAD_WIPEOUT_VARS", handle: dwg_key(b"wipeout-variables:", "") }) }
+    if p.wipeouts > 0 || p.pdf_frame != 1 { names.push(DwgNamed { name: "AcDbVariableDictionary", handle: dwg_key(b"dictionary:", "acdbvariabledictionary") }) }
+    f.dictionary(p.root, 0, names)
+    if p.layouts != 0 {
+        names = [DwgNamed { name: "Model", handle: p.model_layout }]
+        for s in p.sheets { names.push(DwgNamed { name: s.name.clone(), handle: s.object }) }
+        f.dictionary(p.layouts, p.root, names)
+    }
+    f.picture_objects(p, root)
+    f.space_records(p)
+    f.view(p, model.view)
+    f.linetypes(p, root)?
+    f.layers(p, root)?
+    f.styles(p, root)
+    f.dimension_styles(p, root)?
+    f.leader_styles(p, root)?
+    f.grid_styles(p, root)?
+    f.blocks(p, scene, root)?
+    f.entities(p, scene, root, root, p.slots, DwgOwner { mode: 2 })?
+    if p.layouts != 0 {
+        f.layout(p, p.model_layout, DwgPage { name: "Model", flags: 688 | 1024 | 8192, box: model.box, record: p.model })
+        it = layouts.elems()
+        k = 0
+        while it.next(layouts) is .Some(sheet) {
+            f.sheet(p, scene, root, k, sheet, boxes[k + 1])?
+            k += 1
+        }
+    }
+    let header = f.header(p, root, boxes, hash)
+    let classes = f.classes(p.classes)
+    f.finish(classes, header, p.units >= 4, if p.named { 1u64 << 53 } else { p.next })
+    if !f.problem.is_empty() { fail drawing_error(f.problem) }
+    f
+}
+
+priv fn dwg_capacity(size: u64) -> u64 {
+    let stream = 29696 + 4 + 117
+    let pages = size / 29696 + 9
+    // An all-literal stream is the longest the compressor writes, after a 20-byte header, and
+    // the two maps of the container have two such headers and up to 31 bytes of padding.
+    let map = 2 * (20 + 9 * 96 + pages * 16) + 2 * ((pages + 2) * 8)
+    0x100 + pages * (stream + 63) + map + 0x6c + 1024
+}
+
+// Both checked models and raw JSON must pass the DWG-specific rules.
+priv fn dwg_require(found: LintResult) fails { DrawingError } {
+    for d in found.diagnostics {
+        if d.severity == "error" || d.rule == "check-capped" { fail drawing_error(d.message) }
+    }
+    if !found.complete { fail drawing_error("Native DWG cannot check all of this drawing") }
+}
+
+priv fn dwg_checked(data: [u8]) -> std.json.Doc from { data } fails { DrawingError } {
+    let doc = std.json.Doc.parse_bytes_with(data, std.json.ParseOptions { surrogates: .Reject }) ?? { fail drawing_error("The JSON cannot be parsed") }
+    dwg_require(lint_dwg(doc)?)?
+    doc
+}
+
+/// The packed sections of a drawing that passed the DWG checks.
+priv fn dwg_packed(doc: std.json.Doc, size: u64) -> DwgFile fails { DrawingError } {
+    let text = std.bytes.Bytes.with_capacity(size)
+    dwg_canonical(mut text, doc.root())?
+    dwg_sections(doc.root(), 4 * size, std.crypto.sha256(text))?
+}
+
+/// A whole AC1032 DWG of a drawing's JSON. It refuses a drawing with any problem that `lintDWG`
+/// finds, and one that the native checks cannot finish.
+pub fn dwg_drawing(data: [u8]) -> std.bytes.Bytes fails { DrawingError } {
+    dwg_document(dwg_checked(data)?)?
+}
+
+priv fn dwg_document(doc: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
+    let f = dwg_packed(doc, doc.raw().len)?
+    let size = dwg_capacity(f.used)
+    let out = std.bytes.Bytes.zeroed(size)
+    let written = container_file(f.out.view_of()[0..f.used], mut out.slice_mut(0, size)).to_u64()
+    if written == 0 { fail drawing_error("The DWG is too large") }
+    out.truncate(written)
+    out
+}
+
+/// Eight bytes give the size the output needs when it does not fit. Zero leaves the drawing to
+/// the standard writer.
+@export("tsdraft_dwg")
+pub fn dwg_native(data: [u8], mut out: [u8]) -> u32 {
+    let doc = dwg_checked(data) ?? return 0
+    let f = dwg_packed(doc, data.len()) ?? return 0
+    let size = dwg_capacity(f.used)
+    if size > out.len() {
+        if out.len() < 8 || size > 0x7fffffff { return 0 }
+        std.bytes.store_u64_le_slice(mut out, 0, size)
+        return 8
+    }
+    container_file(f.out.view_of()[0..f.used], mut out)
+}

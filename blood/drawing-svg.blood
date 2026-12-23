@@ -1,0 +1,169 @@
+// Model space for the standalone Drawing API. Coordinates are in the
+// drawing's units. Paper layouts use the separate sheet renderer.
+namespace tsdraft
+
+@derive(Copy)
+priv struct ModelBounds {
+    priv left: f64 = std.f64.INFINITY
+    priv bottom: f64 = std.f64.INFINITY
+    priv right: f64 = std.f64.NEG_INFINITY
+    priv top: f64 = std.f64.NEG_INFINITY
+}
+
+priv fn ModelBounds.add(mut b: ModelBounds, x: f64, y: f64) {
+    b.left = b.left.min(x)
+    b.right = b.right.max(x)
+    b.bottom = b.bottom.min(y)
+    b.top = b.top.max(y)
+}
+
+priv fn model_ink(index: u8) -> str {
+    if index == 7 { return "currentColor" }
+    let start = (index.to_u64() - 1) * 6
+    let s = "#"
+    s.push(MODEL_RGB[start..start + 6])
+    s
+}
+
+priv fn model_code(value: str) -> str {
+    value.replace("%%d", "°").replace("%%D", "°").replace("%%p", "±").replace("%%P", "±").replace("%%c", "Ø").replace("%%C", "Ø")
+}
+
+priv fn model_xml(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("\u{fffe}", "�").replace("\u{ffff}", "�")
+}
+
+priv fn model_text(mut b: ModelBounds, at: Point, text: str, height: f64, rotation: f64, color: str, mark: str) -> str fails { DrawingError } {
+    let plain = model_code(text)
+    let first = true
+    let start = 0.0
+    let advances = 0.0
+    let tail = 0.0
+    for c in plain.chars() {
+        let row: u64 = if c >= 32 && c <= 126 { c.to_u64() - 32 } else if c >= 160 && c <= 255 {
+            c.to_u64() - 160 + 95
+        } else if c == 0x2205 { 191 } else { 31 }
+        if first {
+            start = MODEL_HEADS[(MODEL_HEADS_ROW.byte(row) - 48).to_u64()] * height
+            first = false
+        }
+        advances += MODEL_ADVANCES[(MODEL_ADVANCES_ROW.byte(row) - 48).to_u64()]
+        tail = MODEL_TAILS[(MODEL_TAILS_ROW.byte(row) - 48).to_u64()]
+    }
+    let end = (advances + tail) * height
+    let angle = rotation * (std.f64.PI / 180.0)
+    let (sin, cos) = geometry_sin_cos(angle)
+    for along in [start, end] {
+        for up in [-MODEL_BELOW * height, height] {
+            b.add(at.x + along * cos - up * sin, at.y + along * sin + up * cos)
+        }
+    }
+    let x = coordinate(at.x)?
+    let y = coordinate(at.y)?
+    let t = "translate($x $y) scale(1 -1)"
+    if rotation != 0.0 {
+        let turn = coordinate(-rotation)?
+        t.push(" rotate($turn)")
+    }
+    let size = coordinate(height / 0.7)?
+    let h = coordinate(height)?
+    let width = coordinate(end - start)?
+    let held = if width == "0" || end < start { "" } else { " textLength=\"$width\" lengthAdjust=\"spacingAndGlyphs\"" }
+    let value = model_xml(plain)
+    "<text transform=\"$t\" font-size=\"$size\" font-family=\"monospace\" data-height=\"$h\"$held xml:space=\"preserve\" fill=\"$color\" stroke=\"none\" data-font=\"txt.shx\" $mark>$value</text>"
+}
+
+priv fn model_pair(mut bytes: std.bytes.Bytes, p: Point) {
+    bytes.push_u64_le(p.x.to_bits())
+    bytes.push_u64_le(p.y.to_bits())
+}
+
+priv fn model_round(mut b: ModelBounds, mut bytes: std.bytes.Bytes, center: Point, r: f64) {
+    b.add(center.x - r, center.y - r)
+    b.add(center.x + r, center.y + r)
+    model_pair(mut bytes, center)
+    bytes.push_u64_le(r.to_bits())
+    bytes.push_u64_le(r.to_bits())
+    bytes.push_u64_le(0)
+}
+
+priv fn model_entity(mut b: ModelBounds, e: Entity, color: str, index: u64) -> str fails { DrawingError } {
+    let layer = e.layer
+    let mark = "data-layer=\"$layer\" data-entity=\"$index\""
+    if e.id is .Some(id) {
+        let escaped = model_xml(id)
+        mark.push(" data-id=\"$escaped\"")
+    }
+    let bytes = std.bytes.Bytes.new()
+    let kind: u8 = 0
+    let large: u8 = 0
+    match e.shape {
+        .Line { from, to } => {
+            kind = 1
+            for p in [from, to] {
+                b.add(p.x, p.y)
+                model_pair(mut bytes, p)
+            }
+        }
+        .Polyline { points, closed } => {
+            kind = if closed { 3 } else { 2 }
+            for p in points {
+                b.add(p.x, p.y)
+                model_pair(mut bytes, p)
+            }
+        }
+        .Circle { center, radius } => {
+            kind = 4
+            model_round(mut b, mut bytes, center, radius)
+        }
+        .Arc { center, radius, start, end } => {
+            kind = 5
+            let sweep = if end >= start { end - start } else { end + 360.0 - start }
+            if sweep > 180.0 { large = 1 }
+            model_round(mut b, mut bytes, center, radius)
+            bytes.push_u64_le(radius.to_bits())
+            for turn in [start, end] {
+                let angle = turn * std.f64.PI / 180.0
+                model_pair(mut bytes, Point { x: js_cos(angle), y: js_sin(angle) })
+            }
+        }
+        .Text { at, value, height, rotation } => {
+            return model_text(mut b, at, value, height, rotation, color, mark)?
+        }
+    }
+    let empty = b""
+    let tag = svg_tag(kind, empty, bytes, 1, large)?
+    "$tag stroke=\"$color\" vector-effect=\"non-scaling-stroke\" $mark/>"
+}
+
+pub fn Drawing.to_svg(d: Drawing) -> str fails { DrawingError } {
+    // Validate all layer references and numeric fields before drawing.
+    d.check_r12()?
+    let colors = Map.new<str, u8>()
+    for layer in d.layers { colors.insert(layer.name.ascii_upper_str(), layer.color) }
+    let b = ModelBounds {}
+    if d.entities.is_empty() {
+        b.add(0.0, 0.0)
+        b.add(1.0, 1.0)
+    }
+    let body = ""
+    for i in 0..d.entities.len() {
+        let e = d.entities[i]
+        let color = colors.get(e.layer.ascii_upper_str()) ?? 7
+        if i > 0 { body.push("\n    ") }
+        body.push(model_entity(mut b, e, model_ink(color), i)?)
+        if body.len() > 200000000 { fail drawing_error("SVG exceeds 200 million bytes") }
+    }
+    let width = b.right - b.left
+    let height = b.top - b.bottom
+    let margin = width.max(height).max(1.0) * 0.02
+    let left = coordinate(b.left - margin)?
+    let top = coordinate(-(b.top + margin))?
+    let w = coordinate(width + margin * 2.0)?
+    let h = coordinate(height + margin * 2.0)?
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$left $top $w $h\">\n"
+    s.push("  <g transform=\"scale(1 -1)\" fill=\"none\" stroke-width=\"1\" vector-effect=\"non-scaling-stroke\">\n    ")
+    s.push(body)
+    s.push("\n  </g>\n</svg>\n")
+    s
+}

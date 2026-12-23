@@ -1,0 +1,262 @@
+// A whole value can retain a font code anywhere in the read, but a
+// paragraph property only in its original paragraph. Both compare the
+// exact spelling, including the letter, options, and case.
+namespace tsdraft
+
+priv struct LeFileCodes {
+    ready:bool=false
+    fonts:std.BTreeSet<str> = std.BTreeSet.new()
+    first:std.BTreeMap<str,str> = std.BTreeMap.new()
+    styles:std.BTreeMap<str,str> = std.BTreeMap.new()
+    left:u64=100000
+}
+
+priv struct LeKept {
+    keys:std.BTreeSet<str> = std.BTreeSet.new()
+    fonts:Vec<str> = []
+    properties:Vec<str> = []
+    stored:Vec<str> = []
+    warning:str=""
+}
+
+// Use the paragraph token boundaries, including escaped backslashes
+// and stacks. A code with no terminator never authorizes a new value.
+priv fn le_record_fonts(mut file:LeFileCodes,value:str) fails { DrawingError } {
+    if !value.contains("\\f") && !value.contains("\\F") { return }
+    ch_escapes(value)?
+    let at=0u64
+    let seen=""
+    while at<value.len() {
+        let start=at
+        let (end,code)=le_read_code(value,start,mut seen)?
+        at=end
+        if code!=1 || value.byte(end-1)!=';' { continue }
+        let letter=value.byte(start+1)
+        if letter!='f' && letter!='F' { continue }
+        let body=value[start+2..end-1]
+        if body.len()>960 || lint_units16(body)>320 { continue }
+        let name=body[0..body.find("|") ?? body.len()]
+        if name.is_empty() || lint_units16(name)>255 { continue }
+        if file.left==0 { fail drawing_error("File font scan limit") }
+        file.left-=1
+        let key=value[start+1..start+2+name.len()]
+        if !file.first.contains(key) { file.first.insert(key.clone(),body.clone()) }
+        let _=file.fonts.insert(value[start+1..end-1].clone())
+    }
+}
+
+priv fn le_record_space(mut file:LeFileCodes,space:std.json.DocNode) fails { DrawingError } {
+    let list=cad_field(space,"entities")
+    let it=list.elems()
+    while it.next(list) is .Some(e) {
+        let kind=cad_str(e,"kind")
+        if kind=="mtext" { le_record_fonts(mut file,cad_str(e,"value"))? }
+        else if kind=="multileader" || le_dimension(kind) { le_record_fonts(mut file,cad_str(e,"text"))? }
+        else if kind=="table" || kind=="insert" {
+            let items=cad_field(e,if kind=="table" { "cells" } else { "attributes" })
+            let each=items.elems()
+            while each.next(items) is .Some(a) {
+                if kind=="table" { le_record_fonts(mut file,cad_str(a,"text"))? }
+                else if a.get("paragraph").is_some() { le_record_fonts(mut file,cad_str(a,"value"))? }
+            }
+        }
+    }
+}
+
+// The entire read fits in 64 MiB of UTF-8 JSON, so its long values
+// together fit within the host's 64 Mi UTF-16 unit scan limit.
+priv fn le_file_codes(mut file:LeFileCodes,r:std.json.DocNode) fails { DrawingError } {
+    if file.ready { return }
+    let styles=cad_field(r,"textStyles")
+    let rows=styles.elems()
+    while rows.next(styles) is .Some(s) {
+        if cad_bool(s,"glyphFile") { continue }
+        for key in ["family","font"] {
+            let name=cad_str(s,key)
+            if !name.is_empty() && name.len()<=765 && !file.styles.contains(name) {
+                file.styles.insert(move name,cad_str(s,"name"))
+            }
+        }
+    }
+    le_record_space(mut file,cad_field(r,"model"))?
+    for key in ["layouts","blocks"] {
+        let list=cad_field(r,key)
+        let it=list.elems()
+        while it.next(list) is .Some(space) {
+            le_record_space(mut file,space)?
+            if key=="blocks" {
+                let defs=cad_field(space,"attributeDefinitions")
+                let each=defs.elems()
+                while each.next(defs) is .Some(d) {
+                    if d.get("paragraph").is_some() { le_record_fonts(mut file,cad_str(d,"default"))? }
+                }
+            }
+        }
+    }
+    file.ready=true
+}
+
+priv fn le_named_code(file:LeFileCodes,letter:str,body:str,name:str) -> str {
+    let n=lint_units16(name)
+    let m=lint_units16(body)
+    if n==0 { return "A font code with no name is never one the file names" }
+    let why="A font code the file already holds may be kept as it is written"
+    if n>255 { return "$why, but the scan keeps names of 255 characters at most, and this one has $n" }
+    if m>320 { return "$why, but the scan keeps codes of 320 characters at most, and this one has $m" }
+    if file.fonts.contains("$letter$body") { return "" }
+    let out="$why, its letter, name and options alike, and the file does not hold \\$letter$body; as written."
+    let other=if letter=="F" { "f" } else { "F" }
+    if file.first.get_cloned("$letter$name") is .Some(code) { out.push(" It holds this name as \\$letter$code; with other options.") }
+    if file.first.contains("$other$name") { out.push(" It holds this name under \\$other, not \\$letter.") }
+    if file.styles.get_cloned(name) is .Some(style) { out.push(" The text style $style sets this font: a text in that style needs no font code.") }
+    out
+}
+
+priv fn le_property_name(body:str) -> str {
+    let short=edit_quoted(body,64)
+    "\"\\\\p${short[1..short.len()-1]};\""
+}
+
+priv fn le_paragraph_number(s:str,i:u64,code:u8) -> bool {
+    code=='P' || code=='N' || s.byte(i)==10 || s.byte(i)=='\\' && i+1<s.len() && s.byte(i+1)=='X'
+}
+
+priv fn le_held_properties(s:str) -> std.BTreeSet<str> fails { DrawingError } {
+    let held:std.BTreeSet<str> = std.BTreeSet.new()
+    if !s.contains("\\p") { return held }
+    ch_escapes(s)?
+    let at=0u64
+    let number=0u64
+    let seen=""
+    while at<s.len() {
+        let start=at
+        let (end,code)=le_read_code(s,start,mut seen)?
+        at=end
+        if le_paragraph_number(s,start,code) { number+=1 }
+        if code==1 && s.byte(start+1)=='p' && s.byte(end-1)==';' && end-start<=771 {
+            let body=s[start+2..end-1]
+            if held.len()>20000 { fail drawing_error("Too many stored paragraph properties") }
+            let _=held.insert("/$body")
+            let _=held.insert("$number/$body")
+        }
+    }
+    held
+}
+
+priv fn le_code_issue(s:str) -> (str,u32) fails { DrawingError } {
+    let log=LintLog { diagnostics:[] }
+    let (why,flags)=lint_para_flags(s,mut log)
+    if !log.complete { fail drawing_error("Cannot check paragraph codes") }
+    (move why,flags&255)
+}
+
+// Check the file exceptions individually. In the second parse the
+// accepted properties have no options and the accepted fonts use a
+// known face with bold support. All braces, escapes, option syntax,
+// duplicate options and the rest of the value still have to pass.
+priv fn le_context_value(r:std.json.DocNode,before:str,value:str,mut file:LeFileCodes,mut kept:LeKept) -> str fails { DrawingError } {
+    let wrong=le_unheld(value,"the new value",true)
+    if !wrong.is_empty() { return wrong }
+    let (initial,_)=le_code_issue(value)?
+    if initial.is_empty() { return "" }
+    let held=le_held_properties(before)?
+    let tokens:Vec<LeToken> = []
+    let _=le_paragraph(value,mut tokens,true)?
+    let number=0u64
+    let around=""
+    let stack:Vec<str> = []
+    let checked=""
+    let start=0u64
+    let left=4096u64
+    let reason=""
+    for token in tokens {
+        let i=token.start
+        let end=token.end
+        if le_paragraph_number(value,i,token.code) { number+=1 }
+        if token.code=='{' {
+            if stack.len()>=16 { fail drawing_error("Too many nested text formats") }
+            stack.push(around.clone())
+        }
+        if token.code=='}' { around=stack.pop() ?? fail drawing_error("Unmatched paragraph brace") }
+        if token.code!=1 || value.byte(end-1)!=';' { continue }
+        let letter=value[i+1..i+2]
+        if letter!="p" && letter!="f" && letter!="F" { continue }
+        if left==0 { fail drawing_error("Too many file codes") }
+        left-=1
+        let body=value[i+2..end-1]
+        let (why,kind)=le_code_issue(value[i..end])?
+        if letter=="p" {
+            if kind<PARA_PROPERTY || kind>PARA_TAB_KIND { continue }
+            if reason.is_empty() {
+                if lint_units16(body)>256 {
+                    reason="$why. A whole value keeps such a code only where the text holds it, and none longer than 256 characters"
+                } else if !held.contains("/$body") {
+                    reason="$why. A whole value keeps such a code only where the text holds it, in the same paragraph"
+                } else if !held.contains("$number/$body") {
+                    reason="$why. The text holds ${le_property_name(body)} in another paragraph: a whole value keeps such a code only in the same paragraph"
+                }
+            }
+            if kept.keys.insert("p$body") { kept.properties.push(le_property_name(body)) }
+            checked.push(value[start..i+2])
+            checked.push(";")
+        } else {
+            let name=body[0..body.find("|") ?? body.len()]
+            if kind!=PARA_UNKNOWN_FONT { around=name.clone(); continue }
+            le_file_codes(mut file,r)?
+            let issue=le_named_code(file,letter,body,name)
+            if !issue.is_empty() {
+                if reason.is_empty() { reason="$why. $issue" }
+            } else {
+                let (font,exact)=le_font(name)?
+                if letter=="f" || exact { around=move font }
+                else if !around.is_empty() && !around.ends_with(".shx") { around="simplex.shx" }
+                let face=if around.is_empty() { "the text's own font when that is an SHX font, else simplex.shx" } else { around.clone() }
+                if kept.keys.insert("$letter${name.len()}/$name$face") {
+                    kept.fonts.push("${std.json.encode(name)} (\\$letter) in $face")
+                }
+            }
+            checked.push(value[start..i+2])
+            checked.push("Arial")
+            checked.push(value[i+2+name.len()..end])
+        }
+        start=end
+    }
+    checked.push(value[start..value.len()])
+    let (why,_)=le_code_issue(checked)?
+    if !why.is_empty() {
+        if !reason.is_empty() { fail drawing_error("Multiple paragraph code problems") }
+        return "the new value: $why"
+    }
+    if !reason.is_empty() { return "the new value: $reason" }
+    ""
+}
+
+priv fn le_checked_value(r:std.json.DocNode,before:str,change:std.json.DocNode,paragraph:bool,
+    mut file:LeFileCodes,mut kept:LeKept) -> (str,str) fails { DrawingError } {
+    if paragraph && change.as_str() is .Some(value) {
+        if value.contains("\\f") || value.contains("\\F") || value.contains("\\p") {
+            let problem=le_context_value(r,before,value,mut file,mut kept)?
+            return (move value,move problem)
+        }
+    }
+    le_value(before,change,paragraph)?
+}
+
+priv fn le_list_codes(items:[str]) -> str {
+    let count=std.num.min(items.len(),4)
+    let text=""
+    for j in 0..count { if j>0 { text.push(", ") }; text.push(items[j]) }
+    if count<items.len() { text.push(" and ${items.len()-count} more") }
+    text
+}
+
+priv fn le_code_warnings(kept:LeKept,i:u64,h:str,mut log:LeLog) {
+    if !kept.fonts.is_empty() {
+        let listed=le_list_codes(kept.fonts)
+        le_change_report(mut log,"edit-font","$h: the new value keeps font codes the file holds whose fonts FONTS does not hold, so the copy keeps them as written and the pictures draw and measure $listed",i,h,true)
+    }
+    if !kept.properties.is_empty() {
+        let listed=le_list_codes(kept.properties)
+        le_change_report(mut log,"edit-paragraph-code","$h: the new value keeps $listed as the text holds it, which tsdraft does not lay out in full, so the pictures approximate the paragraph",i,h,true)
+    }
+}

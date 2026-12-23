@@ -117,6 +117,39 @@ export function toPDF(
   options?: Omit<PdfOptions, "layouts" | "xrefs">,
 ): Uint8Array;
 export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions = {}): Uint8Array {
+  return plotPDF(given, options);
+}
+
+/** Internal alternate file writer. Object numbers are reserved before use and
+ * may arrive out of order. Each plot owns one instance. */
+export interface PdfAssembly {
+  /** Run user callbacks outside a synchronous renderer's shared layout state. */
+  outside?<T>(callback: T): T;
+  /** A complete vector sheet. No resource is reserved until the whole sheet succeeds. */
+  vectors?(
+    body: string,
+    root: Matrix,
+    next: number,
+    faces: readonly number[],
+    layers: ReadonlyMap<string, number>,
+  ): { bytes: Uint8Array; resources: readonly (number | string)[]; missing: string } | undefined;
+  /** An optional batch writer for the operators of a page or transparency group. */
+  content?(limit: number): PageContent;
+  /** Scan once per sheet, or decline the whole sheet for the built-in diagnostics. */
+  parseSVG?(svg: string): PictureMarkup | undefined;
+  /** Read a path at page scale, or a points list when the scale is omitted. */
+  parsePath?(value: string, scale?: number): Piece[] | undefined;
+  object(number: number, body: string, stream?: Uint8Array): void;
+  finish(catalog: number, info: number): Uint8Array;
+}
+
+/** Plot the same sheets with either the built-in or a supplied file writer. */
+export function plotPDF(
+  given: Drawing | readonly PdfSheet[],
+  options: PdfOptions,
+  assembly?: PdfAssembly,
+  render: (drawing: Drawing, options: SvgOptions) => string = toSVG,
+): Uint8Array {
   // A list is read up to its first empty slot, as every list of the library is.
   const sheets: readonly PdfSheet[] = isSheets(given)
     ? filled(given)
@@ -139,7 +172,7 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
       throw new RangeError(`Sheet ${i} to plot is not a drawing and the name of its layout`);
     }
   });
-  const pdf = new PdfWriter(options);
+  const pdf = new PdfWriter(options, assembly);
 
   for (const sheet of sheets) {
     const { drawing, layout, xrefs } = sheet;
@@ -157,7 +190,7 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
     if (options.plotTransparency === true) asked.plotTransparency = true;
 
     if (ownPages) asked.underlays = ownPages;
-    pdf.page(toSVG(drawing, asked));
+    pdf.page(render(drawing, asked));
   }
 
   return pdf.finish();
@@ -175,8 +208,17 @@ export function svgToPDF(
   pictures: readonly string[],
   options: Omit<PdfOptions, "layouts" | "xrefs"> = {},
 ): Uint8Array {
+  return plotPictures(pictures, options);
+}
+
+/** The same file writer selection for callers that already rendered the sheets. */
+export function plotPictures(
+  pictures: readonly string[],
+  options: Omit<PdfOptions, "layouts" | "xrefs">,
+  assembly?: PdfAssembly,
+): Uint8Array {
   if (pictures.length === 0) throw new RangeError("A PDF needs at least one picture");
-  const pdf = new PdfWriter(options);
+  const pdf = new PdfWriter(options, assembly);
 
   for (const picture of pictures) pdf.page(picture);
 
@@ -292,6 +334,60 @@ function refuse(what: string, where: string): RangeError {
   return new RangeError(
     `svgToPDF draws only what toSVG draws of a layout, and not ${what}, in ${where}`,
   );
+}
+
+/** Raw spans in source order. A tag's attributes are read only after checking its placement. */
+interface PictureMarkup {
+  readonly offset?: number;
+  next():
+    | {
+        closing: string;
+        tag: string | undefined;
+        hasAttributes: boolean;
+        selfClosing: boolean;
+        between: string | undefined;
+      }
+    | undefined;
+  attributes(visit: (name: string, value: string) => void): void;
+}
+
+function pictureMarkup(svg: string, page: number): PictureMarkup {
+  // Sticky, so each match starts where the last ended: what it cannot read is refused, never
+  // skipped, and no match is looked for further on.
+  const tags = /<(\/?)([a-zA-Z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/y;
+  let attributes = "";
+
+  return {
+    get offset() {
+      return tags.lastIndex;
+    },
+    next() {
+      const from = tags.lastIndex;
+      const match = tags.exec(svg);
+
+      if (!match) {
+        if (from < svg.length)
+          throw refuse(`what it reads at character ${from}`, `picture ${page}`);
+
+        return undefined;
+      }
+
+      const [, closing, tag, attributeText, selfClosing, between] = match;
+      attributes = attributeText ?? "";
+
+      return {
+        closing: closing ?? "",
+        tag,
+        hasAttributes: attributes !== "",
+        selfClosing: selfClosing === "/",
+        between,
+      };
+    },
+    attributes(visit) {
+      for (const [, name, value] of attributes.matchAll(/([\w:-]+)="([^"]*)"/g))
+        visit(name!, value!);
+    },
+  };
 }
 
 /** The elements `toSVG` writes in a picture of a layout. */
@@ -674,6 +770,18 @@ function faceWidths(face: Face): number[] {
   return widths;
 }
 
+const standardFaces = Object.values(FACES);
+
+/** The standard metrics and encodings used to generate the standalone plotter's tables. */
+export function pdfFontData() {
+  return {
+    faces: standardFaces.map((face) => ({ ...face, widths: faceWidths(face) })),
+    fonts: [...FACE_OF_FONT].map(([name, face]) => [name, face.name]),
+    high: [...WIN_ANSI_HIGH],
+    substitutes: [...PLOTTED_AS],
+  };
+}
+
 /** A string as a PDF holds a text string: UTF-16 with its byte order mark, in hex. */
 function textString(value: string): string {
   let hex = "<FEFF";
@@ -818,6 +926,14 @@ function ascii(text: string): Uint8Array {
   return bytes;
 }
 
+interface PageContent {
+  readonly length: number;
+  readonly pending: number;
+  add(line: string): void;
+  path(pieces: readonly Piece[], matrix: Matrix, include: (x: number, y: number) => void): void;
+  bytes(): Uint8Array;
+}
+
 /** Content written in pieces, joined into bytes now and then, so no string grows too long. */
 class Content {
   private readonly chunks: Uint8Array[] = [];
@@ -835,6 +951,24 @@ class Content {
 
     if (this.length + this.pending > MAX_PAGE) {
       throw new RangeError(`A page would be longer than svgToPDF writes, ${MAX_PAGE} bytes`);
+    }
+  }
+
+  path(pieces: readonly Piece[], m: Matrix, include: (x: number, y: number) => void): void {
+    // Each piece is a line of its own, so no string grows with the path.
+    const p = (point: readonly [number, number]) => {
+      const [x, y] = apply(m, point[0], point[1]);
+      include(x, y);
+
+      return [x, y].map(num).join(" ");
+    };
+
+    for (const piece of pieces) {
+      if (piece.kind === "move") this.add(`${p(piece.to)} m`);
+      else if (piece.kind === "line") this.add(`${p(piece.to)} l`);
+      else if (piece.kind === "curve") {
+        this.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
+      } else this.add("h");
     }
   }
 
@@ -871,7 +1005,7 @@ interface Inherited {
   /** True when the group around it opened a `q` that its end closes. */
   readonly saved: boolean;
   /** For a group with an opacity: the content around it, and the opacity it is painted at. */
-  readonly faded?: { readonly outer: Content; readonly opacity: string };
+  readonly faded?: { readonly outer: PageContent; readonly opacity: string };
 }
 
 /** A color as `#rrggbb`, as three parts from 0 to 1, or undefined for `none`. */
@@ -1114,11 +1248,19 @@ class PdfWriter {
   /** The hash of every byte written, from which the file's id comes. */
   private readonly hash = new Sha256();
 
-  constructor({ deflate, missing, title, fonts }: Omit<PdfOptions, "layouts" | "xrefs">) {
-    this.deflate = deflate;
-    this.missing = missing;
+  private readonly assembly: PdfAssembly | undefined;
+
+  constructor(
+    { deflate, missing, title, fonts }: Omit<PdfOptions, "layouts" | "xrefs">,
+    assembly?: PdfAssembly,
+  ) {
+    this.assembly = assembly;
+    this.deflate = assembly?.outside ? assembly.outside(deflate) : deflate;
+    this.missing = assembly?.outside ? assembly.outside(missing) : missing;
     this.files = isObjectOrArray(fonts) ? fonts : undefined;
     this.title = isString(title) ? title : undefined;
+
+    if (assembly) return;
     // A comment of bytes above 127 on the second line tells a reader the file is binary.
     this.write(ascii("%PDF-1.7\n"));
     this.write(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
@@ -1142,6 +1284,7 @@ class PdfWriter {
 
   /** Writes an object with the number reserved for it. */
   private object(number: number, body: string, stream?: Uint8Array): void {
+    if (this.assembly) return this.assembly.object(number, body, stream);
     this.offsets[number] = this.offset;
 
     if (stream === undefined) {
@@ -1394,7 +1537,8 @@ class PdfWriter {
 
   /** Adds a page drawn from a picture `toSVG` made of a layout. */
   page(svg: string): void {
-    let content = new Content();
+    const newContent = (): PageContent => this.assembly?.content?.(MAX_PAGE) ?? new Content();
+    let content = newContent();
     /** The forms of the groups with an opacity, and the graphics states that paint them. */
     const forms = new Map<string, number>();
     const opacities = new Map<string, string>();
@@ -1539,21 +1683,7 @@ class PdfWriter {
       // Half the pen and a point more, for its joins and caps.
       const pad = state.stroke === undefined ? 1 : state.width / 2 + 1;
 
-      // Each piece is a line of its own, so no string grows with the path.
-      const p = (point: readonly [number, number]) => {
-        const [x, y] = apply(m, point[0], point[1]);
-        grow(x, y, pad);
-
-        return [x, y].map(num).join(" ");
-      };
-
-      for (const piece of pieces) {
-        if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-        else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-        else if (piece.kind === "curve") {
-          content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-        } else content.add("h");
-      }
+      content.path(pieces, m, (x, y) => grow(x, y, pad));
 
       const rule = state.evenOdd ? "*" : "";
       content.add(
@@ -1561,22 +1691,21 @@ class PdfWriter {
       );
     };
 
-    // Sticky, so each match starts where the last ended: what it cannot read is refused, never
-    // skipped, and no match is looked for further on.
-    const tags = /<(\/?)([a-zA-Z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/y;
+    const readPath = (d: string, scale: number): Piece[] =>
+      this.assembly?.parsePath?.(d, scale) ?? pathPieces(d, where("path"), scale);
+
+    // Read the root in the host for the paper, orientation and page limits.
+    // A declined sheet continues at the same cursor for exact diagnostics.
+    const vectors = this.files && svg.includes("<text") ? undefined : this.assembly?.vectors;
+    let markup = (!vectors && this.assembly?.parseSVG?.(svg)) || pictureMarkup(svg, page);
+    let vectorBytes: Uint8Array | undefined;
     let text: { element: Record<string, string>; inherited: Inherited; value: string } | undefined;
 
     for (;;) {
-      const from = tags.lastIndex;
-      const match = tags.exec(svg);
+      const match = markup.next();
 
-      if (!match) {
-        if (from < svg.length)
-          throw refuse(`what it reads at character ${from}`, `picture ${page}`);
-        break;
-      }
-
-      const [, closing, tag, attributeText, selfClosing, between] = match;
+      if (!match) break;
+      const { closing, tag, hasAttributes, selfClosing, between } = match;
 
       if (tag === undefined) {
         if (text) text.value += unescape(between ?? "", `picture ${page}`);
@@ -1602,11 +1731,7 @@ class PdfWriter {
       // What the picture holds in its definitions is kept there, and drawn where a use names it.
       const inDefs = names.includes("defs");
 
-      if (
-        ended ||
-        (closing && (!ends || attributeText!.trim() !== "")) ||
-        (!closing && text !== undefined)
-      ) {
+      if (ended || (closing && (!ends || hasAttributes)) || (!closing && text !== undefined)) {
         throw refuse(`<${closing}${tag}> where it is`, `picture ${page}`);
       }
 
@@ -1744,13 +1869,13 @@ class PdfWriter {
 
       const element: Record<string, string> = {};
 
-      for (const [, name, value] of attributeText!.matchAll(/([\w:-]+)="([^"]*)"/g)) {
-        if (!ATTRIBUTES.has(name!) && !name!.startsWith("data-")) {
+      markup.attributes((name, value) => {
+        if (!ATTRIBUTES.has(name) && !name.startsWith("data-")) {
           throw refuse(`the attribute ${name}`, where(tag));
         }
 
-        element[name!] = unescape(value!, where(tag));
-      }
+        element[name] = unescape(value, where(tag));
+      });
 
       // Only a group is drawn at an opacity: `toSVG` puts a faded entity in one.
       if (element.opacity !== undefined && tag !== "g") {
@@ -1829,6 +1954,35 @@ class PdfWriter {
           rotate: upright,
           toPage: compose(root, [1, 0, 0, -1, 0, 0]),
         };
+
+        if (vectors && !selfClosing && markup.offset !== undefined) {
+          const result = vectors(
+            svg.slice(markup.offset),
+            root,
+            this.next,
+            standardFaces.map((face) => this.faces.get(face) ?? 0),
+            this.layers,
+          );
+
+          if (result) {
+            for (const resource of result.resources) {
+              if (isString(resource)) marks.set(resource, `oc${this.layerObject(resource)}`);
+              else {
+                const face = standardFaces[resource]!;
+                fonts.set(face, `F${this.faceObject(face)}`);
+              }
+            }
+
+            for (const character of result.missing) missing.add(character);
+            vectorBytes = result.bytes;
+            break;
+          }
+
+          // Scan the remaining markup. The original cursor
+          // supplies location-aware diagnostics if scanning also declines.
+          markup = this.assembly?.parseSVG?.(svg.slice(markup.offset)) ?? markup;
+        }
+
         stack.push({
           matrix: root,
           stroke: undefined,
@@ -1951,7 +2105,7 @@ class PdfWriter {
           if (rule !== undefined && rule !== "evenodd")
             throw refuse(`the clip-rule ${rule}`, where(tag));
           clips.set(inClip, {
-            pieces: pathPieces(element.d ?? "", where(tag), 1),
+            pieces: readPath(element.d ?? "", 1),
             evenOdd: rule === "evenodd",
           });
           continue;
@@ -2028,21 +2182,7 @@ class PdfWriter {
             content.add("q");
             const outline: (readonly [number, number])[] = [];
 
-            const p = (point: readonly [number, number]) => {
-              const placed = apply(matrix, point[0], point[1]);
-              outline.push(placed);
-
-              return placed.map(num).join(" ");
-            };
-
-            for (const piece of rect.pieces) {
-              if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-              else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-              else if (piece.kind === "curve")
-                content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-              else content.add("h");
-            }
-
+            content.path(rect.pieces, matrix, (x, y) => outline.push([x, y]));
             content.add(rect.evenOdd ? "W* n" : "W n");
             openClip(outline);
           } else {
@@ -2077,7 +2217,7 @@ class PdfWriter {
           // A form sets its own pen: some readers carry no width, cap or join into one.
           pen = {};
           stack.push({ ...inherited, saved, faded: { outer: content, opacity } });
-          content = new Content();
+          content = newContent();
           content.add("1 J\n1 j");
           boxes.push([Infinity, Infinity, -Infinity, -Infinity]);
           names.push("g");
@@ -2202,21 +2342,11 @@ class PdfWriter {
         mark(inherited.layer);
         content.add("q");
 
-        const p = (point: readonly [number, number]) => {
-          const [x, y] = apply(inherited.matrix, point[0], point[1]);
-          grow(x, y, 1);
-
-          return [x, y].map(num).join(" ");
-        };
-
-        for (const piece of pathPieces(element.d ?? "", where(tag), stretchOf(inherited.matrix))) {
-          if (piece.kind === "move") content.add(`${p(piece.to)} m`);
-          else if (piece.kind === "line") content.add(`${p(piece.to)} l`);
-          else if (piece.kind === "curve")
-            content.add(`${p(piece.c1)} ${p(piece.c2)} ${p(piece.to)} c`);
-          else content.add("h");
-        }
-
+        content.path(
+          readPath(element.d ?? "", stretchOf(inherited.matrix)),
+          inherited.matrix,
+          (x, y) => grow(x, y, 1),
+        );
         content.add(rule === "evenodd" ? "W* n" : "W n");
         content.add(`${m.map((v, i) => (i < 4 ? real(v, 9) : num(v))).join(" ")} cm`);
         content.add(`/${key} sh`);
@@ -2252,10 +2382,12 @@ class PdfWriter {
           break;
         case "polyline":
         case "polygon": {
-          const points = pointsOf(element.points ?? "", where(tag));
-          pieces = points.map((to, i) => ({ kind: i === 0 ? "move" : "line", to }));
+          const value = element.points ?? "";
+          pieces =
+            this.assembly?.parsePath?.(value) ??
+            pointsOf(value, where(tag)).map((to, i) => ({ kind: i === 0 ? "move" : "line", to }));
 
-          if (tag === "polygon" && points.length > 0) pieces.push({ kind: "close" });
+          if (tag === "polygon" && pieces.length > 0) pieces.push({ kind: "close" });
           break;
         }
 
@@ -2297,7 +2429,7 @@ class PdfWriter {
         }
 
         case "path":
-          pieces = pathPieces(element.d ?? "", where(tag), stretchOf(inherited.matrix));
+          pieces = readPath(element.d ?? "", stretchOf(inherited.matrix));
           break;
         default:
           throw refuse(`<${tag}> as a shape`, where(tag));
@@ -2320,7 +2452,7 @@ class PdfWriter {
 
     const contentObject = this.reserve();
     const pageObject = this.reserve();
-    const raw = content.bytes();
+    const raw = vectorBytes ?? content.bytes();
     const stream = this.deflate ? this.deflate(raw) : raw;
     this.object(
       contentObject,
@@ -2620,6 +2752,8 @@ class PdfWriter {
     const info = this.reserve();
     const title = this.title === undefined ? "" : ` /Title ${textString(this.title)}`;
     this.object(info, `<< /Producer (tsdraft)${title} >>`);
+
+    if (this.assembly) return this.assembly.finish(this.catalog, info);
     // The file's id comes from what it holds, so the same pages give the same bytes.
     const id = this.hash.digest().slice(0, 32).toUpperCase();
     const start = this.offset;

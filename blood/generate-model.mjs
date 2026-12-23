@@ -1,0 +1,196 @@
+// Run node blood/generate-model.mjs [--check] with the repo's pinned TypeScript.
+// Read formChecks as data, retaining the fields left to lint and the lists
+// whose items it checks separately. Only the combinators below are understood.
+// A new one must fail generation until its semantics have been ported.
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { API } from "typescript/unstable/sync";
+import { SyntaxKind as K } from "typescript/unstable/ast";
+import { XREF_REFUSED_FIELDS, xrefFieldProblem } from "../src/rules.ts";
+import { PLAIN_OBJECT } from "../src/shape.ts";
+
+function declarations() {
+  const api = new API();
+  const file = (path) => resolve(import.meta.dirname, "..", path);
+
+  try {
+    const config = file("tsconfig.json");
+    const snapshot = api.updateSnapshot({ openProjects: [config] });
+    const schema = snapshot.getProject(config).program.getSourceFile(file("src/shape.ts"));
+    const form = schema.statements.find((s) => s.name?.text === "formChecks");
+    const entries = form.body.statements.flatMap((s) => s.declarationList?.declarations ?? []);
+
+    return new Map(entries.map((d) => [d.name.text, d.initializer]));
+  } finally {
+    api.close();
+  }
+}
+
+const definitions = declarations();
+
+const special = {
+  kind: "Left",
+  LEFT: "Left",
+  entity: "Entity",
+  splineFields: "Spline",
+  mark: "Mark",
+  xref: "Xref",
+};
+
+const records = new Map();
+const fields = new Set();
+const capitalize = (s) => s[0].toUpperCase() + s.slice(1);
+
+function properties(e) {
+  if (e.kind === K.AsExpression || e.kind === K.SatisfiesExpression)
+    return properties(e.expression);
+
+  if (e.kind === K.Identifier) return properties(definitions.get(e.text));
+  assert.equal(e.kind, K.ObjectLiteralExpression);
+
+  return e.properties.flatMap((p) => {
+    if (p.kind === K.SpreadAssignment) return properties(p.expression);
+    assert.ok(p.kind === K.PropertyAssignment || p.kind === K.ShorthandPropertyAssignment);
+
+    return [[p.name.text, p.initializer ?? p.name]];
+  });
+}
+
+function rule(e, depth = 0) {
+  if (e.kind === K.Identifier) {
+    if (Object.hasOwn(special, e.text)) return [special[e.text], depth];
+    const value = definitions.get(e.text);
+    assert.ok(value, e.text);
+
+    if (value.kind === K.ArrowFunction || value.expression?.text === "pair")
+      return [capitalize(e.text), depth];
+
+    return rule(value, depth);
+  }
+
+  assert.equal(e.kind, K.CallExpression);
+  const [first, second] = e.arguments;
+
+  switch (e.expression.text) {
+    case "ruled":
+    case "record":
+      return rule(first, depth);
+    case "table":
+    case "list":
+      return rule(first, depth + 1);
+    case "map":
+      assert.equal(first.text, "string");
+
+      return ["StringMap", depth];
+    case "oneOf":
+      assert.deepEqual(
+        e.arguments.map((v) => v.text),
+        ["R12", "R2018"],
+      );
+
+      return ["Dxf", depth];
+    case "fields": {
+      const type = e.typeArguments[0].typeName.text;
+
+      if (!records.has(type)) {
+        const required = properties(first);
+        const names = [...required, ...properties(second)];
+        assert.equal(new Set(names.map(([name]) => name)).size, names.length);
+
+        const entries = names.map(([name, check]) => {
+          fields.add(name.toLowerCase());
+          const [kind, lists] = rule(check);
+
+          const ruled = check.expression?.text === "ruled";
+          const inner = ruled ? check.arguments[0] : check;
+
+          const flags =
+            (ruled ? ", ruled: true" : "") +
+            (inner.expression?.text === "table" ? ", table: true" : "");
+
+          return `    ModelField { name: "${name}", check: .${kind}, lists: ${lists}${flags} },`;
+        });
+
+        records.set(type, { entries, required: required.length });
+      }
+
+      return [type, depth];
+    }
+
+    default:
+      throw new Error("Unhandled shape check " + e.expression.text);
+  }
+}
+
+for (const name of ["drawing", "fitSpline", "controlSpline", "textMark", "glyphMark", "xrefFields"])
+  rule(definitions.get(name));
+
+const entities = properties(definitions.get("ENTITIES"));
+const kinds = entities.map(([name, check]) => `        "${name}" => .Some(.${rule(check)[0]}),`);
+
+const choices = entities
+  .map(([name]) => JSON.stringify(name))
+  .join(", ")
+  .replace(/, ([^,]*)$/, " or $1");
+
+const quoted = JSON.stringify;
+const tables = [];
+const cases = [];
+
+for (const [type, { entries, required }] of records) {
+  const table = "MODEL_" + type.replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase();
+  tables.push(`priv const ${table}: [ModelField; ${entries.length}] = [\n${entries.join("\n")}\n]`);
+  cases.push(
+    `        .${type} => model_fields(n, at, ${table}, ${required}, ${type === "Xref"}, mut problems),`,
+  );
+}
+
+const source = `// Generated by node blood/generate-model.mjs from src/shape.ts and src/rules.ts.
+namespace tsdraft
+
+priv const MODEL_PLAIN: str = ${quoted(PLAIN_OBJECT)}
+priv const MODEL_KINDS: str = ${quoted(choices)}
+priv const MODEL_REFUSED: [str; ${XREF_REFUSED_FIELDS.length}] = [${XREF_REFUSED_FIELDS.map(quoted).join(", ")}]
+priv const MODEL_REFUSALS: [str; ${XREF_REFUSED_FIELDS.length}] = [
+${XREF_REFUSED_FIELDS.map((field) => "    " + quoted(xrefFieldProblem(field)) + ",").join("\n")}
+]
+priv const MODEL_LONGEST: u64 = ${Math.max(...[...fields].map((s) => s.length))}
+priv const MODEL_NAMES: [str; ${fields.size}] = [
+${[...fields]
+  .sort()
+  .map((name) => `    "${name}",`)
+  .join("\n")}
+]
+
+@derive(Copy, std.Eq)
+priv enum ModelCheck {
+    Left, String, Number, Boolean, NumberOrName, Point, Scale, SideWidths,
+    Rect, RectOrName, StringMap, EntityColor, Dxf, Entity, Spline, Mark,
+    ${[...records.keys()].join(",\n    ")},
+}
+
+priv fn model_kind(kind: str) -> Option<ModelCheck> {
+    match kind {
+${kinds.join("\n")}
+        _ => .None,
+    }
+}
+
+${tables.join("\n\n")}
+
+priv fn model_record(n: std.json.DocNode, at: str, check: ModelCheck, mut problems: ModelProblems) {
+    match check {
+${cases.join("\n")}
+        _ => { assert false },
+    }
+}
+`;
+
+const output = new URL("./model-schema.blood", import.meta.url);
+
+if (process.argv.includes("--check")) {
+  assert.ok(readFileSync(output, "utf8") === source, "Run node blood/generate-model.mjs");
+} else {
+  writeFileSync(output, source);
+}

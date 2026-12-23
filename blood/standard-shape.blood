@@ -1,0 +1,148 @@
+// Walk only the fixed, acyclic field table. Charge drawings by expanded
+// size on each use so repeated file references cannot amplify the input.
+namespace tsdraft
+
+@derive(Copy)
+priv struct StandardWork {
+    priv items: u64 = 300000,
+    priv bytes: u64 = 16777216,
+    priv lookups: u64 = 1000000,
+}
+
+priv fn standard_charge(mut work: StandardWork, count: u64) fails { DrawingError } {
+    if count > work.items { fail drawing_error("Too many fields in the standard") }
+    work.items -= count
+}
+
+priv fn standard_parse(text: str) -> std.json.Doc from { text } fails { DrawingError } {
+    std.json.Doc.parse(text) ?? fail drawing_error("Invalid JSON in the standard")
+}
+
+priv fn standard_raw(n: std.json.DocNode) -> str {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? ""
+}
+
+priv fn standard_drawing(n: std.json.DocNode, path: str, files: std.json.DocNode,
+    mut work: StandardWork) -> str fails { DrawingError } {
+    let json: str = ""
+    if n.is_str() {
+        let file = n.as_str() ?? ""
+        if file == STANDARD_PLAIN_SPECIFIER {
+            json = STANDARD_PLAIN.clone()
+        } else {
+            if files.len() > work.lookups { fail standard_error(path, "Too many drawing file lookups") }
+            work.lookups -= files.len()
+            let source = files.get(file) ?? fail standard_error(path, "Drawing not supplied in options.files")
+            if source.raw_bytes().len > work.bytes { fail standard_error(path, "Too much drawing data") }
+            json = if source.is_str() { source.as_str() ?? "" } else { standard_raw(source) }
+        }
+    } else { json = standard_raw(n) }
+    if json.len() > work.bytes { fail standard_error(path, "Too much drawing data") }
+    work.bytes -= json.len()
+    let doc = decode_model(json) ?? fail standard_error(path, "Invalid drawing")
+    export_check(doc)?
+    json
+}
+
+priv fn standard_fields(n: std.json.DocNode, spec: std.json.DocNode, path: str, resolved: bool,
+    mut work: StandardWork) fails { DrawingError } {
+    if !n.is_object() { fail standard_error(path, "Expected an object") }
+    standard_charge(mut work, n.len())?
+    let fields = cad_field(spec, "fields")
+    if n.get("\x24comment") is .Some(comment) {
+        if !comment.is_str() { fail standard_error(path, "A comment must be a string") }
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let name = f.key_str()
+        if resolved && (name == "hash" || name == "chain") { continue }
+        if name != "\x24comment" && fields.get(name).is_none() {
+            fail standard_error(path, "${edit_quoted(name)} is not a field of ${cad_str(spec, "what")}")
+        }
+    }
+    let required = fields.fields()
+    while required.next(fields) is .Some(f) {
+        if cad_bool(f.value, "required") || (cad_bool(f.value, "root") && n.get("extends").is_none()) {
+            let name = f.key_str()
+            if n.get(name).is_none() { fail standard_error(path, "Missing required field $name") }
+        }
+    }
+}
+
+priv fn standard_scalar(n: std.json.DocNode, spec: std.json.DocNode, field: str, path: str,
+    kind: str) -> str fails { DrawingError } {
+    if spec.get("values") is .Some(values) {
+        if n.len() > 1024 { fail standard_error(path, "Unknown value for $field") }
+        let found = false
+        let it = values.elems()
+        while it.next(values) is .Some(choice) {
+            if choice.is_str() && choice.as_str() == n.as_str() { found = true; break }
+            if choice.is_number() && choice.as_f64() == n.as_f64() { found = true; break }
+        }
+        if !found { fail standard_error(path, "Unknown value for $field") }
+    }
+    let problem: str = ""
+    if kind == "string" {
+        let value = n.as_str() ?? fail standard_error(path, "Expected a string")
+        problem = standard_string_problem(field, value)
+    } else if kind == "number" {
+        let x = n.as_f64() ?? fail standard_error(path, "Expected a finite number")
+        problem = standard_number_problem(field, x, spec)
+    } else if kind == "boolean" {
+        if !n.is_bool() { fail standard_error(path, "Expected true or false") }
+    } else if kind == "numbers" {
+        let size = cad_num(spec, "size")
+        if !n.is_array() || n.len() > 12 || (size != 0.0 && n.len().to_f64() != size) || !model_tuple(n, n.len()) {
+            fail standard_error(path, "Expected a list of finite numbers of the right length")
+        }
+    } else if kind == "font-files" {
+        if !n.is_array() || n.len() > 64 { fail standard_error(path, "Expected up to 64 TrueType files") }
+        let it = n.elems()
+        while it.next(n) is .Some(file) {
+            if !standard_font_file(file.as_str() ?? "") { fail standard_error(path, "Use a project-relative .ttf file such as type/Notes.ttf") }
+        }
+    } else { fail standard_error(path, "Unknown field type") }
+    if !problem.is_empty() { fail standard_error(path, problem) }
+    standard_raw(n)
+}
+
+priv fn standard_read(n: std.json.DocNode, spec: std.json.DocNode, field: str, path: str,
+    files: std.json.DocNode, mut work: StandardWork) -> str fails { DrawingError } {
+    let kind = cad_str(spec, "kind")
+    if kind == "drawing" { return standard_drawing(n, path, files, mut work)? }
+    let out = DxJson {}
+    if kind == "record" {
+        standard_fields(n, spec, path, false, mut work)?
+        let fields = cad_field(spec, "fields")
+        let it = fields.fields()
+        while it.next(fields) is .Some(f) {
+            let name = f.key_str()
+            if n.get(name) is .Some(own) {
+                out.put(name, standard_read(own, f.value, name, "$path.$name", files, mut work)?)
+            } else if f.value.get("default") is .Some(value) {
+                out.put(name, standard_raw(value))
+            }
+        }
+        let problem = standard_record_problem(cad_str(spec, "name"), n)
+        if !problem.is_empty() { fail standard_error(path, problem) }
+    } else if kind == "map" {
+        if !n.is_object() { fail standard_error(path, "Expected an object of named entries") }
+        standard_charge(mut work, n.len())?
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let item = cad_field(spec, "element")
+        for m in model_members(n) {
+            let name = m.key
+            let at = "$path[${edit_quoted(name, 128)}]"
+            let problem = standard_key_problem(field, name)
+            if !problem.is_empty() { fail standard_error(at, problem) }
+            if field != "fields" && !seen.insert(standard_key(field, name)) {
+                fail standard_error(at, "The standard already has an entry of this name")
+            }
+            let cursor = m.cursor
+            let f = cursor.next(n) ?? fail standard_error(at, "Missing entry")
+            if f.value.is_null() && cad_bool(spec, "nullable") { out.put(name, "null") }
+            else { out.put(name, standard_read(f.value, item, field, at, files, mut work)?) }
+        }
+    } else { return standard_scalar(n, spec, field, path, kind)? }
+    out.json()
+}

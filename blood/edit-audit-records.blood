@@ -1,0 +1,196 @@
+// The audit keeps the source spans untouched. A group's decoded value
+// drives the structure check. The document index uses only record heads,
+// as in DxfDocumentReader, and includes pointers in embedded records.
+namespace tsdraft
+
+priv fn ea_none() -> (u64,u64) { (0,0) }
+
+priv struct EaRecord {
+    kind:str=""
+    key:str=""
+    owner:str=""
+    refs:Vec<str> = []
+    field:str=""
+    start:u64=0
+    end:u64=0
+}
+
+priv struct EaFile {
+    report:EaDefects=EaDefects {}
+    records:Vec<EaRecord> = []
+    index:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    header:str=""
+    retained:str=""
+    header_index:u64=LE_GLOBAL
+    mentions:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    plain:u64=0
+    current:EaRecord=EaRecord {}
+    active:bool=false
+    grouped:bool=false
+    in_header:bool=false
+    expect:bool=false
+    after:str=""
+    seed:(u64,u64)=ea_none()
+    vis:(u64,u64)=ea_none()
+    class_name:Option<str> = .None
+    dictionary:bool=false
+}
+
+pub fn EaFile.close(mut f:EaFile,end:u64) fails { DrawingError } {
+    if !f.active { return }
+    let r=std.mem.replace(mut f.current,EaRecord {})
+    r.end=end
+    if f.in_header { f.header_index=f.records.len() }
+    if r.key.is_empty() && r.kind=="CLASS" {
+        r.key="CLASS:${f.class_name ?? model_number(f.records.len().to_f64())}"
+    } else if r.key.is_empty() {
+        r.key="#${f.plain}"
+        f.plain+=1
+    } else {
+        let n=f.mentions.get_cloned(r.key) ?? 0
+        f.mentions.insert(r.key.clone(),n+1)
+        if n>0 { r.key="${r.key}#$n" }
+    }
+    if f.index.contains(r.key) { fail drawing_error("Ambiguous class name") }
+    f.index.insert(r.key.clone(),f.records.len())
+    f.records.push(move r)
+    f.active=false
+    f.in_header=false
+    f.after=""
+    f.class_name=.None
+    f.dictionary=false
+    f.grouped=false
+}
+
+pub fn EaFile.group(mut f:EaFile,data:[u8],code:i64,value:str,start:u64,at:u64,end:u64) fails { DrawingError } {
+    if code==0 {
+        if !f.active && start>0 { f.active=true }
+        f.close(start)?
+        if f.records.len()>=200000 || value.len()>63 || value.trim()!=value { fail drawing_error("Unsupported DXF record head") }
+        f.active=true
+        f.current=EaRecord { start,kind:value.clone() }
+        f.expect=value=="SECTION"
+        return
+    }
+    if !f.active { return }
+    let v=value.trim()
+    if f.expect && code==2 {
+        f.expect=false
+        f.in_header=v.ascii_upper_str()=="HEADER"
+        if f.in_header && (value!="HEADER" || f.header_index!=LE_GLOBAL) { fail drawing_error("Ambiguous header") }
+        return
+    }
+    if code==102 { f.grouped=v.starts_with("{"); return }
+    if f.in_header {
+        let (_,seed_end)=f.seed
+        if code==5 && seed_end==0 && f.after=="\x24HANDSEED" { f.seed=(at,end) }
+        let (_,vis_end)=f.vis
+        if code==70 && vis_end==0 && f.after=="\x24VISRETAIN" { f.vis=(at,end) }
+        f.after=if code==9 { value.clone() } else { "" }
+    } else if code==(if f.current.kind=="DIMSTYLE" { 105 } else { 5 }) && f.current.key.is_empty() {
+        if value.len()>63 { fail drawing_error("Ambiguous DXF record handle") }
+        if !dx_handle(v).is_empty() { f.current.key=dx_key(v) }
+        return
+    }
+    if f.current.kind=="CLASS" && code==1 && f.class_name.is_none() && end-f.current.start<=4096 {
+        f.class_name=.Some(dx_ansi(data[at..end]).trim().clone())
+    }
+    if f.dictionary && (code==350 || code==360) { f.current.field=dx_key(v) }
+    f.dictionary=f.current.kind=="DICTIONARY" && code==3 && value=="ACAD_FIELD"
+    if !ea_pointer(code) && !(code>=320 && code<=329) && code!=1005 { return }
+    if value.len()>63 { fail drawing_error("Ambiguous DXF record pointer") }
+    if dx_handle(v).is_empty() { return }
+    let h=dx_key(v)
+    if code==330 && !f.grouped && f.current.owner.is_empty() { f.current.owner=h.clone() }
+    f.current.refs.push(move h)
+}
+
+priv fn ea_bad(mut a:EaStructure,why:str) {
+    ea_defect(mut a.report,"unreadable","the file's groups do not read: $why")
+}
+
+priv fn ea_scan(data:[u8],mut f:EaFile,ledger:bool) fails { DrawingError } {
+    if data.len()>67108864 { fail drawing_error("DXF audit input exceeds 64 MiB") }
+    let a=EaStructure {}
+    if data.len()>=18 && std.bytes.eq(data[0..18],b"AutoCAD Binary DXF") {
+        ea_bad(mut a,"This is a binary DXF, which tsdraft does not read. Save it as an ASCII DXF")
+        f.report=move a.report
+        return
+    }
+    let scan=DxScan {}
+    if data.len()>=3 && data[0]==239 && data[1]==187 && data[2]==191 { scan.at=3 }
+    let line=0u64
+    let invalid=false
+    let high=for c in data { if c>=128 { break true } } else { false }
+    if high && scan.at==0 && data.len()>0 { scan.legacy=dx_legacy(data)? }
+    while scan.at<data.len() {
+        let start=if line==0 { 0 } else { scan.at }
+        if line>=4000000 { fail drawing_error("DXF audit group budget exceeded") }
+        let raw=ea_line(mut scan,data)?
+        line+=1
+        let key=raw.trim()
+        if raw.len()>=1048576 && lint_units16(raw)>1048576 {
+            ea_bad(mut a,"Line $line is longer than 1048576 UTF-16 code units")
+            invalid=true
+            break
+        }
+        if scan.at==data.len() {
+            if !key.is_empty() {
+                ea_bad(mut a,"The file ends after group code ${edit_quoted(key,80)}, with no value")
+                invalid=true
+            }
+            break
+        }
+        let at=scan.at
+        let value=ea_line(mut scan,data)?
+        line+=1
+        if value.len()>=1048576 && lint_units16(value)>1048576 {
+            ea_bad(mut a,"Line $line is longer than 1048576 UTF-16 code units")
+            invalid=true
+            break
+        }
+        let digits=if key.starts_with("-") { 1u64 } else { 0u64 }
+        let good=key.len()>digits && key.len()<=digits+6
+        if good {
+            for i in digits..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { good=false; break } }
+        }
+        if !good {
+            ea_bad(mut a,"Line ${line-1} should hold a group code, an integer, and holds something else")
+            invalid=true
+            break
+        }
+        let code=std.num.parse_i64(key) ?? fail drawing_error("Invalid DXF group")
+        ea_group(mut a,code,value)?
+        if ledger {
+            if raw.len()>63 { fail drawing_error("Long DXF record code") }
+            let end=scan.at
+            if end>at && data[end-1]==10 { end-=1 }
+            if end>at && data[end-1]==13 { end-=1 }
+            f.group(data,code,value,start,at,end)?
+        }
+        if code==0 && value.trim()=="EOF" { break }
+    }
+    if invalid && ledger { fail drawing_error("Invalid DXF document") }
+    if !invalid { ea_finish(mut a)? }
+    if ledger { f.close(data.len())? }
+    f.report=move a.report
+}
+
+pub fn dxf_structure(bytes:[u8]) -> str fails { DrawingError } {
+    let file=EaFile {}
+    ea_scan(bytes,mut file,false)?
+    ea_report(file.report)
+}
+
+priv fn ea_line(mut scan:DxScan,input:[u8]) -> str fails { DrawingError } {
+    let start=scan.at
+    while scan.at<input.len() && input[scan.at]!=10 {
+        if scan.at-start>=4194304 { fail drawing_error("DXF line exceeds audit byte limit") }
+        scan.at+=1
+    }
+    let end=scan.at
+    if end>start && input[end-1]==13 { end-=1 }
+    if scan.at<input.len() { scan.at+=1 }
+    if scan.legacy { return dx_ansi(input[start..end]) }
+    std.text.from_utf8_slice(input[start..end]) ?? fail drawing_error("Expected UTF-8 DXF")
+}

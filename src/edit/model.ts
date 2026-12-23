@@ -836,6 +836,24 @@ export function additionsOf(
 /** The calls that made each edit's statements, by its `statements` array. */
 const statementCalls = new WeakMap<readonly EditStatement[], readonly (HeldCall | undefined)[]>();
 
+/** @internal Share the live builder's call sites with readers of either builder's statements. */
+export function recordStatementCalls(
+  statements: readonly EditStatement[],
+  calls: readonly (HeldCall | undefined)[],
+): void {
+  statementCalls.set(statements, calls);
+}
+
+// Internal to the live edit adapter. Keep host-only values and lazy reads on their usual path.
+export {
+  lazy as lazyEditRead,
+  unitsOf,
+  workbookProblem,
+  copyTransform,
+  copyEntityChanges,
+  copyViewportChanges,
+};
+
 /** The call that made the statement at `index` of an edit, when its builder recorded it. */
 export function statementCall(edit: Edit, index: number): CallSite | undefined {
   return readCall(statementCalls.get(edit.statements)?.[index]);

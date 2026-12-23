@@ -1,0 +1,458 @@
+namespace tsdraft
+
+priv fn inspect_scene(root: std.json.DocNode,options: std.json.DocNode,construction: bool,
+    mut library: Vec<Scene>) -> Scene fails { DrawingError } {
+    let draw = construction || cad_bool(options,"drawNoPlot")
+    if options.get("xrefs") is .Some(refs) {
+        if !refs.is_object() { fail drawing_error("Expected xref drawings by name") }
+        if cad_count(root,"xrefs") > 0 {
+            export_refs(refs,0)?
+            return scene_plan(root,refs,0,mut library,SceneOptions { draw_no_plot: draw })?
+        }
+    }
+    // Dimension endpoint checks do not need rendered dimension pictures.
+    let scratch = scene_scratch()
+    let plan = if construction { cad_plan(root,mut scratch)? } else { cad_scene_plan(root)? }
+    let s = Scene { plan,layers: Map.new(),patterns: Map.new() }
+    if !construction && !s.plan.table_styles.is_empty() { s.spaces = scene_table_spaces(root,mut s.plan)? }
+    let layers = cad_field(root,"layers")
+    let it = layers.elems()
+    while it.next(layers) is .Some(l) {
+        let name = cad_str(l,"name")
+        s.layers.insert(author_key(name),SceneLayer { name,off: cad_bool(l,"off"),
+            frozen: cad_bool(l,"frozen") || (!draw && !cad_bool(l,"plot",true)) })
+    }
+    s
+}
+
+priv fn inspect_where(name: str) -> str {
+    if name.is_empty() { "model space" } else { "layout ${std.json.encode(name)}" }
+}
+
+priv fn inspect_location(where: str,place: InspectPlace) -> str {
+    let kind = if place.insert { "insert" } else { "entity" }
+    "$kind #${place.entity} of $where"
+}
+
+priv fn inspect_source(e: std.json.DocNode,i: u64) -> InspectPlace {
+    InspectPlace { entity: i,id: cad_str(e,"id"),layer: cad_str(e,"layer"),kind: cad_str(e,"kind"),angle: cad_num(e,"rotation"),insert: cad_str(e,"kind") == "insert" }
+}
+
+priv fn inspect_outline(mut space: InspectSpace,place: InspectPlace,e: std.json.DocNode,m: CadMatrix,mut log: Inspection) {
+    let list = cad_field(e,"points")
+    if !cad_bool(e,"closed") || list.len() < 3 || !inspect_spend(mut log,list.len()) { return }
+    let points: Vec<GeoPoint> = []
+    let it = list.elems()
+    while it.next(list) is .Some(p) { points.push(cad_map(m,cad_pair(p))) }
+    let area = inspect_area(points)
+    if area <= 0.0 { return }
+    let box = inspect_box(points)
+    let span = scene_minus(box.high,box.low)
+    let upright = cad_round(area) == cad_round(2.0*span.x*span.y)
+    space.outlines.push(InspectOutline { place: place.clone(),points,box,area,upright })
+}
+
+priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: std.json.DocNode,s: Scene,
+    refs: std.json.DocNode,library: [Scene],at: ScenePlace,source: InspectPlace,where: str,mut log: Inspection) fails { DrawingError } {
+    inspect_walk(mut space,root,record,s,refs,library,at,source,where,[],0,0,mut log)?
+}
+
+priv fn inspect_walk(mut space: InspectSpace,root: std.json.DocNode,record: std.json.DocNode,s: Scene,
+    refs: std.json.DocNode,library: [Scene],at: ScenePlace,source: InspectPlace,where: str,
+    cuts: [InspectBlocks],scene: u64,group: u64,mut log: Inspection) fails { DrawingError } {
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    let reduced = !cuts.is_empty() && at.depth > 0
+    let count = if reduced { cuts[scene].blocks[group].members.len() } else { list.len() }
+    let place = source.clone()
+    let attr_index: u64 = 0
+    for j in 0..count {
+        if log.capped { break }
+        let i = j
+        if reduced {
+            let member = cuts[scene].blocks[group].members[j]
+            i = member.index
+            it = member.cursor
+        }
+        let .Some(e) = it.next(list) else { break }
+        if at.depth == 0 {
+            place = inspect_source(e,i)
+            if log.read.enabled { inspect_read_place(mut place,e,log.read,mut attr_index) }
+            log.location = inspect_location(where,place)
+        }
+        if !reduced && (at.depth > 0 || !space.window.notes.is_empty()) && !inspect_spend(mut log,16+e.raw_bytes().len()/16+place.id.len()+place.layer.len()) { break }
+        let kind = cad_str(e,"kind")
+        if log.recovered && kind == "polyline" && std.bytes.eq(e.raw_bytes(),OMIT_EMPTY) { continue }
+        let layer = scene_layer(s,cad_str(e,"layer"),at)?
+        if log.read.over && log.read.skip.contains(author_key(layer.name)) { continue }
+        if layer.frozen || (layer.off && kind != "insert") { continue }
+        if space.window.frozen.contains(author_key(layer.name)) { continue }
+        if at.depth > 0 && space.keep_path {
+            place = source.clone()
+            place.path.push(author_key(layer.name))
+        }
+        let m = at.matrix
+        if space.trace && !place.table && (!place.dimension || space.name.is_empty()) &&
+            (kind == "line" || kind == "polyline" || kind == "circle" || kind == "arc" || kind == "ellipse" || kind == "spline") {
+            inspect_target(mut space.ink,place,kind,e,m,mut log)?
+        }
+        if space.targets.enabled { inspect_target(mut space.targets,place,kind,e,m,mut log)? }
+        if !space.window.notes.is_empty() {
+            if kind == "line" {
+                inspect_model_stroke(mut space.window,place,.Line(cad_point(e,"from"),cad_point(e,"to"),true),m,mut log)
+                continue
+            }
+            if kind == "arc" || kind == "circle" {
+                inspect_model_stroke(mut space.window,place,.Arc(inspect_circle(e)),m,mut log)
+                continue
+            }
+            if kind == "polyline" {
+                let path = inspect_path(e,cad_bool(e,"closed"),mut log)
+                for part in path {
+                    if log.capped { break }
+                    inspect_model_stroke(mut space.window,place,part,m,mut log)
+                }
+                continue
+            }
+        }
+        if kind == "insert" {
+            if at.depth >= 64 { fail drawing_error("Inspection exceeds 64 levels of nested blocks") }
+            let name = cad_str(e,"block")
+            let .Some(k) = s.plan.by_name.get_cloned(author_key(name)) else { fail drawing_error("Unknown block $name") }
+            if !cuts.is_empty() {
+                let cut = cuts[scene].blocks[k]
+                if !cut.draws { continue }
+                if at.depth == 0 && !inspect_steps(mut log,cut.steps) { break }
+            }
+            let b = s.plan.blocks[k]
+            let origin = cad_point(e,"at")
+            let scale = cad_point(e,"scale",1.0)
+            let angle = cad_num(e,"rotation")
+            let matrix = cad_compose(m,cad_matrix(origin,scale,angle,b.base))
+            let child = ScenePlace { matrix,depth: at.depth+1,layer,prefix: at.prefix.clone() }
+            child.layer_prefix = at.layer_prefix.clone()
+            if b.xref {
+                let .Some((key,slot)) = s.loaded.get_cloned(k) else { continue }
+                let .Some(given) = refs.get(key) else { fail drawing_error("Missing xref drawing $name") }
+                let external = given.get("drawing") ?? given
+                child.layer_prefix = "${b.name}|"
+                child.prefix.push("${b.name}|")
+                inspect_walk(mut space,external,external,library[slot],cad_field(given,"xrefs"),library,child,place,where,cuts,slot,library[slot].plan.blocks.len(),mut log)?
+                continue
+            }
+            let cursor = b.cursor
+            let block = cursor.next(cad_field(root,"blocks")) ?? root
+            child.owner = b.record.clone()
+            inspect_walk(mut space,root,block,s,refs,library,child,place,where,cuts,scene,k,mut log)?
+            let attrs = cad_field(block,"attributes")
+            let definitions = attrs.elems()
+            while definitions.next(attrs) is .Some(attr) {
+                if !inspect_spend(mut log,16+attr.raw_bytes().len()/16+cad_count(e,"attributes")+place.id.len()+place.layer.len()) { break }
+                let used = scene_layer(s,cad_str(attr,"layer"),child)?
+                if used.off || used.frozen || space.window.frozen.contains(author_key(used.name)) { continue }
+                let tag = cad_str(attr,"tag")
+                let value = cad_str(cad_field(e,"attributes"),tag,cad_str(attr,"value"))
+                if !def_nonblank(value) { continue }
+                let by = place.clone()
+                if space.keep_path { by.path.push(author_key(used.name)) }
+                by.attribute = tag
+                let t = cad_text(attr,s.plan,move value)?
+                if cad_str(attr,"kind") == "paragraph" {
+                    inspect_attribute(mut space,by,attr,move t,s.plan,b.base,origin,scale,angle,m,mut log)?
+                } else { inspect_single(mut space,by,t,s.plan,matrix)? }
+            }
+        } else if kind == "text" || kind == "paragraph" {
+            let value = cad_str(e,"value")
+            if !def_nonblank(value) { continue }
+            if kind == "text" {
+                let t = cad_text(e,s.plan,move value)?
+                if s.reading {
+                    t.width = cad_num(e,"widthFactor",1.0)
+                    t.slant = cad_num(e,"oblique")
+                    let span = cad_num(e,"_fit")
+                    if span > 0.0 {
+                        let natural = text_number(scene_text_layout(t,s.plan)?,64)
+                        if natural > 0.0 {
+                            if cad_bool(e,"_aligned") { t.height *= span/natural }
+                            else { t.width *= span/natural }
+                        }
+                    }
+                }
+                inspect_single(mut space,place,t,s.plan,m)?
+            }
+            else { inspect_paragraph(mut space,place,e,s.plan,m,mut log)? }
+        } else if kind == "polyline" { inspect_outline(mut space,place,e,m,mut log) }
+        else if kind == "leader" { inspect_leader(mut space,place,root,e,s.plan,m,mut log)? }
+        else if kind == "table" { inspect_table(mut space,place,root,e,s.plan,s.spaces,m,mut log)? }
+        else if kind.ends_with("-dimension") {
+            let .Some(slot) = s.plan.picture_index.get_cloned("${at.owner}/$i") else { fail drawing_error("Missing dimension picture for inspection") }
+            inspect_target_dim(mut space.targets,place,s.plan.pictures[slot].geometry,m,mut log)
+            for t in s.plan.pictures[slot].geometry.labels {
+                inspect_lines(mut space,place,t.layout,t.value,t.middle,cad_turn(t.rotation),m,mut log,0,false,true)
+            }
+        }
+    }
+}
+
+priv fn inspect_occurrence(mut o: DxJson,place: InspectPlace) {
+    o.put("entity","${place.entity}")
+    o.optional("attribute",place.attribute)
+    o.optional("id",place.id)
+}
+
+priv fn inspect_warn(mut log: Inspection,layout: str,rule: str,place: InspectPlace,message: str,box: GeoBox,
+    other: Option<InspectPlace> = .None,viewport: Option<u64> = .None) {
+    if !inspect_spend(mut log,(layout.len()+place.id.len()+place.layer.len())/256) { return }
+    if log.read.selective {
+        if other is .Some(by) {
+            if !place.selected && !by.selected { return }
+            if !place.selected && rule != "text-overlaps-text" && rule != "text-crossed-by-leader" && rule != "leader-crosses-leader" { return }
+            if !place.root.is_empty() && place.root == by.root && log.read.inserts.contains(place.root) &&
+                !log.read.drawn.contains(place.root) {
+                let changed = (place.handle != place.root && log.read.handles.contains(place.handle)) ||
+                    (by.handle != by.root && log.read.handles.contains(by.handle))
+                if !changed || rule == "text-over-linework" { return }
+            }
+        } else if !place.selected { return }
+    }
+    let o = DxJson {}
+    o.text("rule",rule)
+    o.text("severity","warning")
+    o.text("message",message)
+    o.optional("layout",layout)
+    if viewport is .Some(index) { o.put("viewport","$index") }
+    if viewport.is_some() { o.optional("viewportHandle",log.read.viewport) }
+    let main = if place.over {
+        let .Some(by) = other else { return }
+        if by.over { return }
+        o.optional("overHandle",place.handle)
+        by.clone()
+    } else { place.clone() }
+    inspect_occurrence(mut o,main)
+    o.optional("handle",main.handle)
+    o.text("layer",main.layer)
+    o.put("bounds",inspect_bounds(box))
+    if other is .Some(by) {
+        if !inspect_spend(mut log,(by.id.len()+by.attribute.len())/256) { return }
+        if by.over { o.optional("overHandle",by.handle) }
+        else if !place.over {
+            let ref = DxJson {}
+            inspect_occurrence(mut ref,by)
+            o.put("other",ref.json())
+            o.optional("otherHandle",by.handle)
+        }
+    }
+    log.warnings.push(o.json())
+}
+
+// The reference charges the characters a warning quotes before building
+// its message. Count JS code units so diagnostics near the cap stay ordered.
+priv fn inspect_quotes(t: InspectText) -> u64 {
+    lint_units16(t.value)+lint_units16(t.place.attribute)
+}
+
+priv fn inspect_named(t: InspectText,first: bool = true) -> str {
+    let name = if t.place.attribute.is_empty() { if first { "Text" } else { "text" } }
+        else { if first { "Attribute" } else { "attribute" } }
+    if !t.place.attribute.is_empty() { name.push(" ${std.json.encode(t.place.attribute)}") }
+    "$name ${std.json.encode(t.value)}"
+}
+
+priv fn inspect_fits(t: InspectText,box: GeoBox) -> bool {
+    let b = inspect_grow(box,t.height*0.1)
+    inspect_meets(t.box,box) && t.box.low.x >= b.low.x && t.box.low.y >= b.low.y && t.box.high.x <= b.high.x && t.box.high.y <= b.high.y
+}
+
+priv fn inspect_left(t: InspectText,outlines: [InspectOutline],mut grid: InspectGrid,mut log: Inspection) -> Option<InspectPlace> {
+    if log.capped { return .None }
+    let near = inspect_near(mut grid,GeoBox { low: t.at,high: t.at },mut log)
+    let best = outlines.len()
+    for i in near {
+        if best < outlines.len() && outlines[best].area <= outlines[i].area { continue }
+        if outlines[i].upright || (inspect_spend(mut log,outlines[i].points.len()) && inspect_inside(t.at,outlines[i].points)) {
+            best = i
+        }
+    }
+    if log.capped || best == outlines.len() { return .None }
+    let o = outlines[best]
+    if o.upright {
+        if inspect_fits(t,o.box) { return .None }
+    } else if !inspect_spend(mut log,8*o.points.len()) || inspect_within(t.inner,o.points) { return .None }
+    .Some(o.place.clone())
+}
+
+priv fn inspect_judge(space: InspectSpace,mut log: Inspection) {
+    let boxes: Vec<GeoBox> = []
+    for t in space.texts { boxes.push(t.box) }
+    let texts = inspect_grid(move boxes)
+    let boundaries: Vec<GeoBox> = []
+    for o in space.outlines { boundaries.push(o.box) }
+    let outlines = inspect_grid(move boundaries)
+    let strokes: Vec<GeoBox> = []
+    for p in space.pieces { strokes.push(inspect_box([p.a,p.b])) }
+    let pieces = inspect_grid(move strokes)
+    let where = inspect_where(space.name)
+    let first: u64 = 0
+    while first < space.texts.len() && !log.capped {
+        let last = first+1
+        while last < space.texts.len() && space.texts[last].group == space.texts[first].group { last += 1 }
+        let (aim,grown) = inspect_aim(space.texts,first,last)
+        for i in first..last {
+            if log.capped { return }
+            let t = space.texts[i]
+            log.location = inspect_location(where,t.place)
+            let near = inspect_near(mut texts,inspect_grow(t.box,space.gap),mut log,i)
+            let apart: f64 = 0.0
+            let best = i
+            let matches: Vec<u64> = []
+            for j in near {
+                if (!log.read.selective && j >= best) || !inspect_spend(mut log,8) { continue }
+                let earlier = space.texts[j]
+                if !t.place.selected && !earlier.place.selected { continue }
+                let hit = false
+                if space.gap > 0.0 {
+                    if t.place.entity == earlier.place.entity { continue }
+                    let distance = inspect_text_gap(t.corners,earlier.corners)
+                    if distance < space.gap { hit = true }
+                } else if inspect_overlap(t.corners,earlier.corners,0.1*t.height.min(earlier.height)) { hit = true }
+                if hit {
+                    if log.read.selective { matches.push(j) } else { best = j }
+                }
+            }
+            if best < i { matches.push(best) }
+            matches.sort()
+            for j in matches {
+                let over = space.texts[j]
+                if space.gap > 0.0 { apart = inspect_text_gap(t.corners,over.corners) }
+                if !inspect_spend(mut log,inspect_quotes(t)+inspect_quotes(over)) { return }
+                let b = t.box
+                scene_merge(mut b,over.box)
+                let why = if apart > 0.0 {
+                    "comes within ${inspect_on_paper(apart,space.gap)} on paper of ${inspect_named(over,false)}, closer than 1/32 in"
+                } else { "plots over ${inspect_named(over,false)}" }
+                inspect_warn(mut log,space.name,"text-overlaps-text",t.place,
+                    "${inspect_named(t)} $why. Move one of them or make it shorter",b,.Some(over.place.clone()))
+            }
+            let around_text: Option<InspectPlace> = if t.place.selected { inspect_left(t,space.outlines,mut outlines,mut log) } else { .None }
+            if around_text is .Some(around) {
+                if !inspect_spend(mut log,inspect_quotes(t)) { return }
+                inspect_warn(mut log,space.name,"text-leaves-boundary",t.place,
+                    "${inspect_named(t)} starts inside a closed polyline and runs past it. Make it shorter, break it into lines that measureText says fit, or move it",t.box,.Some(around))
+            }
+            if space.paper is .Some(paper) {
+                if !inspect_fits(t,paper) {
+                    if !inspect_spend(mut log,inspect_quotes(t)+lint_units16(space.name)) { return }
+                    inspect_warn(mut log,space.name,"text-off-paper",t.place,
+                        "${inspect_named(t)} runs off the paper of layout ${std.json.encode(space.name)}, which is ${model_number(paper.high.x)} by ${model_number(paper.high.y)}",t.box)
+                }
+            }
+            if !space.pieces.is_empty() { inspect_through(space,t,i,aim,grown,mut pieces,mut log) }
+        }
+        first = last
+    }
+    inspect_crossings(space,mut pieces,mut log)
+}
+
+// Default inspectText, for a decoded format-0 drawing. The check is
+// independent of lint and only considers layers that would plot.
+pub fn inspect_model(doc: std.json.Doc) -> str fails { DrawingError } {
+    let options = std.json.Doc.parse("{}") ?? { fail drawing_error("Invalid empty inspection options") }
+    inspect_model_with(doc,options)?
+}
+
+pub fn inspect_model_with(doc: std.json.Doc,options: std.json.Doc) -> str fails { DrawingError } {
+    if options.is_empty() || options.raw().len > 67108864 { fail drawing_error("Expected inspection options up to 64 MiB") }
+    let log = Inspection {}
+    inspect_run(doc.root(),options.root(),cad_field(options.root(),"xrefs"),mut log)?
+}
+
+priv fn inspect_run(root: std.json.DocNode,options: std.json.DocNode,refs: std.json.DocNode,mut log: Inspection) -> str fails { DrawingError } {
+    let units = cad_str(root,"units")
+    let opt = inspect_options(options,units)?
+    if log.read.enabled { opt.sizes = !log.read.added.is_empty() }
+    let library: Vec<Scene> = []
+    let s = if log.read.enabled {
+        scene_plan(root,refs,0,mut library,SceneOptions { reading: true,draw_no_plot: cad_bool(options,"drawNoPlot") })?
+    } else { inspect_scene(root,options,false,mut library)? }
+    if log.read.enabled { inspect_read_papers(root,mut s) }
+    if log.missing_layers { s.authored_svg = true }
+    let model = InspectSpace { gap: opt.gap,targets: inspect_targets(root,opt.tips),keep_path: opt.sizes || opt.tips }
+    model.ink_gap = opt.gap
+    model.trace = log.read.selective && opt.gap > 0.0
+    if options.get("over") is .Some(over) { inspect_background(root,options,over,mut model,mut log)? }
+    let cuts: Vec<InspectBlocks> = []
+    if !opt.tips && !log.read.selective && !s.plan.blocks.is_empty() {
+        cuts = inspect_cuts(root,refs,s,library,mut log)
+    }
+    inspect_walk(mut model,root,root,s,refs,library,ScenePlace {},InspectPlace {},"model space",cuts,library.len(),0,mut log)?
+    inspect_target_letters(mut model,mut log)
+    inspect_chains(mut model,root,s,opt,mut log)?
+    let unjoined = InspectSpace {}
+    if model.gap > 0.0 {
+        if opt.sizes { unjoined.texts = model.texts.clone() }
+        inspect_join(mut model)
+        inspect_assign(mut model,mut log)
+    }
+    if !log.capped { inspect_read_sizes(model,units,mut log); inspect_judge(model,mut log) }
+    let measured = if opt.gap > 0.0 { unjoined } else { model }
+    let sizes = if opt.sizes { inspect_sizes(measured,units,opt.ratio) } else { InspectSizes {} }
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    let deferred: Vec<(u64,InspectSpace)> = []
+    for i in 0..s.plan.sheets.len() {
+        let sheet = s.plan.sheets[i]
+        if log.capped { break }
+        let .Some(record) = it.next(layouts) else { break }
+        let plot = log.read.scales.get_cloned(cad_str(record,"name")) ?? 1.0
+        let paper = GeoBox { low: GeoPoint { x: 0.0,y: 0.0 },high: GeoPoint { x: sheet.paper.width/plot,y: sheet.paper.height/plot } }
+        let space = InspectSpace { name: cad_str(record,"name"),targets: inspect_targets(root,opt.tips),keep_path: opt.tips,paper: .Some(paper) }
+        let where = inspect_where(space.name)
+        let paper_units = if sheet.paper.inches { "in" } else { "mm" }
+        space.trace = log.read.enabled && log.read.selective
+        space.ink_gap = inspect_inches(1.0/32.0,1.0,paper_units)/plot
+        inspect_walk(mut space,root,record,s,refs,library,ScenePlace { owner: sheet.record.clone() },InspectPlace {},where,cuts,library.len(),0,mut log)?
+        inspect_target_letters(mut space,mut log)
+        inspect_chains(mut space,record,s,opt,mut log)?
+        if !log.capped { inspect_read_sizes(space,paper_units,mut log); inspect_judge(space,mut log) }
+        if !log.capped && (space.trace || opt.sizes || opt.tips || (space.leaders > 0 && cad_count(record,"viewports") > 0)) {
+            deferred.push((i,move space))
+        }
+    }
+    // Viewport warnings follow every space's own checks, in sheet order.
+    let grid = inspect_target_grid(model.targets)
+    let warned: std.Set<u64> = std.Set.new()
+    inspect_model_tips(model.targets,mut grid,mut warned,opt,units,mut log)
+    if !log.capped && opt.gap > 0.0 { inspect_ink(model,mut log) }
+    if !log.capped && opt.gap > 0.0 && (!log.read.enabled || !log.read.selective) { inspect_figure_lines(root,s,model,mut log)? }
+    let sheets = layouts.elems()
+    let next: u64 = 0
+    for (i,paper) in deferred {
+        if log.capped { break }
+        while next < i { let _ = sheets.next(layouts); next += 1 }
+        let .Some(record) = sheets.next(layouts) else { break }
+        next += 1
+        let views = cad_field(record,"viewports")
+        inspect_sheet_tips(model.targets,mut grid,mut warned,paper,s.plan.sheets[i].paper,views,s.plan.units,opt,mut log)?
+        let items = views.elems()
+        for j in 0..views.len() {
+            let .Some(v) = items.next(views) else { break }
+            if !inspect_spend(mut log,1+cad_count(v,"frozenLayers")) { break }
+            let view = inspect_view(v,s.plan.sheets[i].paper,s.plan.units)?
+            if opt.sizes { inspect_sizes_in(mut sizes,measured,view,units,cad_num(v,"ratio"),paper.name,j,mut log) }
+            let vid = cad_str(v,"id")
+            log.read.viewport = if log.read.enabled && vid.starts_with("vp") { vid[2..vid.len()].clone() } else { "" }
+            if paper.leaders > 0 { inspect_view_notes(root,s,refs,library,paper,view,j,opt.screening,mut log)? }
+        }
+        if paper.trace { inspect_ink(paper,mut log) }
+    }
+    if opt.sizes && !log.capped {
+        inspect_report_sizes(measured,sizes,units,mut log)
+        for (i,paper) in deferred {
+            if log.capped { break }
+            let paper_units = if s.plan.sheets[i].paper.inches { "in" } else { "mm" }
+            let small = inspect_sizes(paper,paper_units,1.0)
+            inspect_report_sizes(paper,small,paper_units,mut log)
+        }
+    }
+    inspect_finish(mut log,false)
+}

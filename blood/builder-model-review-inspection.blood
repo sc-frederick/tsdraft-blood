@@ -1,0 +1,133 @@
+namespace tsdraft
+
+pub struct ModelOccurrence {
+    pub entity: u64
+    pub id: Option<str> = .None
+    pub attribute: Option<str> = .None
+}
+
+/// Missing occurrences are meaningful, including unchecked rules, work
+/// limits, and dimensions obscured by a missing external drawing.
+pub struct ModelWarning {
+    pub rule: str
+    pub severity: str
+    pub message: str
+    pub item: Option<str>
+    pub layout: Option<str>
+    pub viewport: Option<u64>
+    pub layer: Option<str>
+    pub occurrence: Option<ModelOccurrence>
+    pub other: Option<ModelOccurrence>
+    pub over_handle: Option<str>
+    pub bounds: Option<(Point,Point)>
+    pub point: Option<str>
+    pub at: Option<Point>
+    pub side: Option<u64>
+    pub required: Option<f64>
+    pub provided: Option<f64>
+}
+
+priv fn review_occurrence(n: std.json.DocNode) -> Option<ModelOccurrence> {
+    let entity = cad_field(n,"entity").as_u64() ?? return .None
+    .Some(ModelOccurrence { entity,id:cad_field(n,"id").as_str(),attribute:cad_field(n,"attribute").as_str() })
+}
+
+// Decode the diagnostic array only. The inspection and intent walkers
+// borrow the model's document and keep their own ordering and work limits.
+priv fn review_warnings(raw: str) -> Vec<ModelWarning> fails { DrawingError } {
+    let doc = read_json(raw)?
+    let list = doc.root()
+    if !list.is_array() { fail drawing_error("Expected a list of model warnings") }
+    let warnings: Vec<ModelWarning> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let bounds: Option<(Point,Point)> = .None
+        if n.get("bounds") is .Some(box) {
+            bounds = .Some((sdk_xy(cad_field(box,"min")),sdk_xy(cad_field(box,"max"))))
+        }
+        let at: Option<Point> = .None
+        if n.get("at") is .Some(position) { at = .Some(sdk_xy(position)) }
+        let other: Option<ModelOccurrence> = .None
+        if n.get("other") is .Some(by) { other = review_occurrence(by) }
+        warnings.push(ModelWarning {
+            rule:cad_str(n,"rule"), severity:cad_str(n,"severity"), message:cad_str(n,"message"),
+            item:cad_field(n,"item").as_str(), layout:cad_field(n,"layout").as_str(),
+            viewport:cad_field(n,"viewport").as_u64(), layer:cad_field(n,"layer").as_str(),
+            occurrence:review_occurrence(n), other, over_handle:cad_field(n,"overHandle").as_str(),
+            bounds, point:cad_field(n,"point").as_str(), at, side:cad_field(n,"side").as_u64(),
+            required:cad_field(n,"required").as_f64(), provided:cad_field(n,"provided").as_f64()
+        })
+    }
+    move warnings
+}
+
+pub struct ModelInspectionOptions {
+    /// Model-to-paper ratio. Units always come from this drawing.
+    pub ratio: Option<f64> = .None
+    pub draw_no_plot: bool = false
+    pub check_text_size: bool = false
+    pub check_leader_tips: bool = false
+    pub leader_tip_tolerance: Option<f64> = .None
+    pub leader_layers: Vec<str> = []
+    pub warn_on_screening: bool = false
+    pub xrefs: ModelReferences = ModelReferences.new()
+}
+
+priv fn review_scene(draw_no_plot: bool, refs: ModelReferences) -> DxJson {
+    let o = DxJson {}
+    o.flag("drawNoPlot",draw_no_plot)
+    if refs.count > 0 { o.put("xrefs",refs.entries.json()) }
+    move o
+}
+
+priv fn review_options(settings: DxJson) -> std.json.Doc from {} fails { DrawingError } {
+    if settings.fields.len()+2 > DRAWING_JSON_LIMIT { fail drawing_error("Inspection data exceeds 64 MiB") }
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(settings.json(),std.json.ParseOptions { max_depth:96, surrogates:.Reject }) catch {
+        std.json.Bad { .. } => { fail drawing_error("Invalid inspection data") }
+    }
+    move doc
+}
+
+priv fn review_text(d: DrawingModel, o: ModelInspectionOptions, over: str) -> Vec<ModelWarning> fails { DrawingError } {
+    let settings = review_scene(o.draw_no_plot,o.xrefs)
+    settings.flag("checkTextSize",o.check_text_size)
+    settings.flag("checkLeaderTips",o.check_leader_tips)
+    settings.flag("warnOnScreening",o.warn_on_screening)
+    if o.check_leader_tips && o.leader_tip_tolerance is .Some(t) {
+        if !t.is_finite() { fail drawing_error("leaderTipTolerance must be a finite, non-negative length in inches") }
+        settings.num("leaderTipTolerance",t)
+    }
+    if !o.leader_layers.is_empty() { settings.put("leaderLayers",sdk_strings(o.leader_layers,10000,16384)?) }
+    if o.ratio is .Some(ratio) {
+        if !ratio.is_finite() { fail drawing_error("scale.ratio must be from 0.01 to 1,000,000") }
+        let scale = DxJson {}
+        scale.text("units",cad_str(d.doc.root(),"units"))
+        scale.num("ratio",ratio)
+        settings.put("scale",scale.json())
+    }
+    if !over.is_empty() { settings.put("over",over) }
+    let doc = review_options(settings)?
+    review_warnings(inspect_model_with(d.doc,doc)?)?
+}
+
+pub fn DrawingModel.inspect_text(d: DrawingModel, options: ModelInspectionOptions = ModelInspectionOptions {}) -> Vec<ModelWarning> fails { DrawingError } {
+    review_text(d,options,"")?
+}
+
+pub fn DrawingModel.inspect_over(d: DrawingModel, background: ReadDrawing, options: ModelInspectionOptions = ModelInspectionOptions {},
+    skip_layers: [str] = []) -> Vec<ModelWarning> fails { DrawingError } {
+    sdk_require_geometry(background)?
+    if background.json().len() > DRAWING_JSON_LIMIT { fail drawing_error("Inspection data exceeds 64 MiB") }
+    let over = DxJson {}
+    over.put("read",standard_raw(background.data.root()))
+    over.put("skipLayers",sdk_strings(skip_layers,10000,16384)?)
+    review_text(d,options,over.json())?
+}
+
+pub fn DrawingModel.inspect_measurements(d: DrawingModel, draw_no_plot: bool = false,
+    xrefs: ModelReferences = ModelReferences.new()) -> Vec<ModelWarning> fails { DrawingError } {
+    let settings = review_scene(draw_no_plot,xrefs)
+    let doc = review_options(settings)?
+    review_warnings(inspect_dimensions_model_with(d.doc,doc)?)?
+}

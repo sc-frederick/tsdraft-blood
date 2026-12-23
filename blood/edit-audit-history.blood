@@ -1,0 +1,115 @@
+// DXF edit history belongs to the named object dictionary. Unrelated
+// XRECORDs and xdata from other applications cannot supply edit marks.
+namespace tsdraft
+
+priv struct EaHistory {
+    root:str=""
+    dictionary:str=""
+    dictionaries:std.BTreeSet<str> = std.BTreeSet.new()
+    entries:Vec<(str,str)> = []
+    records:std.BTreeMap<str,str> = std.BTreeMap.new()
+    budget:u64=16777216
+}
+
+priv fn ea_mark(mut o:DxJson,r:DxRecord) {
+    let held:Vec<str> = []
+    let inside=false
+    for g in r.groups {
+        // Table data is consumed separately, outside the entity's base.
+        if r.kind=="ACAD_TABLE" && g.code==100 && def_trim(g.value)=="AcDbTable" { break }
+        if g.code==1001 { inside=std.text.upper(g.value)=="TSDRAFT" }
+        else if inside {
+            // Binary xdata keeps an empty slot. Every mark field must
+            // be nonempty, so that slot or a sixth value rules it out.
+            if g.code==1004 || held.len()>=5 { return }
+            held.push(g.value.clone())
+        }
+    }
+    if held.len()!=5 || held[0]!="1" || held[1].is_empty() || held[2].is_empty() || dx_handle(held[3]).is_empty() || held[4].is_empty() { return }
+    let mark=DxJson {}
+    mark.text("format",held[0])
+    mark.text("name",held[1])
+    mark.text("id",held[2])
+    mark.text("handle",held[3])
+    mark.text("hash",held[4])
+    o.put("mark",mark.json())
+}
+
+priv fn ea_history(mut history:EaHistory,r:DxRecord) fails { DrawingError } {
+    let h=dx_key(r.handle())
+    if h.is_empty() { return }
+    if r.kind=="DICTIONARY" {
+        // The symbol pass indexes dictionary names by handle. If a
+        // second dictionary redefines one, defer to the first-wins reader.
+        if !history.dictionaries.insert(h.clone()) { fail drawing_error("Repeated DXF dictionary") }
+        if history.root.is_empty() { history.root=h.clone() }
+        if h!=history.root && h!=history.dictionary { return }
+        let table_styles=""
+        for i in 1..r.groups.len() {
+            let code=r.groups[i].code
+            if r.groups[i-1].code!=3 || code!=350 && code!=360 { continue }
+            let key=r.groups[i-1].value
+            let value=dx_handle(r.groups[i].value)
+            if value.is_empty() || dx_key(value)==h { continue }
+            if h==history.dictionary {
+                if history.entries.len()>=200000 || key.len()+64>history.budget { fail drawing_error("DXF edit dictionary exceeds limit") }
+                history.budget-=key.len()+64
+                history.entries.push((dx_text(key,false,false)?,value.ascii_upper_str()))
+            } else if key=="TSDRAFT" && history.dictionary.is_empty() { history.dictionary=dx_key(value) }
+            else if key=="ACAD_TABLESTYLE" && table_styles.is_empty() { table_styles=dx_key(value) }
+        }
+        if !table_styles.is_empty() && table_styles==history.dictionary {
+            fail drawing_error("DXF table style dictionary also used for edits")
+        }
+        return
+    }
+    if history.dictionary.is_empty() || dx_key(dx_handle(r.owner()))!=history.dictionary { return }
+    if history.records.contains(h) { fail drawing_error("Repeated DXF edit record") }
+    let additions:Vec<str> = []
+    let id=""
+    for g in r.groups {
+        if g.code==1 { id=g.value.clone() }
+        else if g.code==2 && !id.is_empty() {
+            let handle=dx_handle(def_trim(g.value))
+            if !handle.is_empty() {
+                let a=DxJson {}
+                a.text("id",id)
+                a.text("handle",dx_key(handle))
+                let value=a.json()
+                if value.len()+1>history.budget { fail drawing_error("DXF edit data exceeds limit") }
+                history.budget-=value.len()+1
+                additions.push(move value)
+            }
+            id=""
+        }
+    }
+    history.records.insert(h.clone(),dx_array(additions))
+}
+
+priv fn ea_edits(history:EaHistory) -> str fails { DrawingError } {
+    let items:Vec<str> = []
+    let bytes=0u64
+    for (name,h) in history.entries {
+        let additions=history.records.get_cloned(dx_key(h)) ?? continue
+        let entry=DxJson {}
+        entry.text("name",name)
+        entry.text("handle",h)
+        entry.put("additions",additions)
+        bytes+=entry.fields.len()+3
+        if bytes>16777216 { fail drawing_error("DXF edit history exceeds limit") }
+        items.push(entry.json())
+    }
+    dx_array(items)
+}
+
+test "DXF import keeps edit handle spellings separate from lookup keys" {
+    let text="0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nA\n"
+    text.push("1001\ntsDraft\n1000\n1\n1000\nrev\n1000\nline\n1000\n00a\n1000\nhash\n")
+    text.push("0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\nB\n3\nTSDRAFT\n350\n00c\n")
+    text.push("0\nDICTIONARY\n5\nC\n3\nrev\n360\n00d\n0\nXRECORD\n5\nD\n")
+    text.push("102\n{ACAD_REACTORS\n330\nB\n102\n}\n330\n0C\n1\nline\n2\n 00a \n0\nENDSEC\n0\nEOF\n")
+    let read=import_dxf_geometry(text) ?? ""
+    assert read.contains("\"handle\":\"00a\"")
+    assert read.contains("\"handle\":\"00D\"")
+    assert read.contains("\"additions\":[{\"id\":\"line\",\"handle\":\"A\"}]")
+}

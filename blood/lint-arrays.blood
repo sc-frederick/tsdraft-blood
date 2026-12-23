@@ -1,0 +1,64 @@
+// A live drawing can contain sparse arrays. The adapter supplies only
+// each prefix the rules may visit and records where a missing slot ended
+// it. A leading 0xff keeps this packet distinct from all UTF-8 JSON.
+namespace tsdraft
+
+priv fn lint_slot(path: str, i: u64, rule: str, at: LintAt, mut log: LintLog) {
+    if !lint_has(log.irregular,path) { return }
+    let location = LintAt { item:.Some(path.clone()), ..at.clone() }
+    lint_error(mut log,location,rule,"$path has no item at index $i. An array cannot have empty slots")
+}
+
+// A gap in a required list makes the entity unreadable. Keep the
+// shape diagnostic on the entity, before any of its semantic checks.
+priv fn lint_sparse_geometry(n: std.json.DocNode, path: str, at: LintAt, mut log: LintLog) -> bool {
+    let kind = lint_str(n,"kind")
+    if kind != "polyline" && kind != "wipeout" && kind != "hatch" { return false }
+    let field = if kind == "hatch" { "loops" } else { "points" }
+    let name = "$path.$field"
+    let list = cad_field(n,field)
+    let first = log.diagnostics.len()
+    if kind == "hatch" {
+        let it = list.elems()
+        let j = 0u64
+        while it.next(list) is .Some(boundary) {
+            lint_slot("$name[$j].points",cad_count(boundary,"points"),"format",at,mut log)
+            j += 1
+        }
+    }
+    lint_slot(name,list.len(),"format",at,mut log)
+    if first == log.diagnostics.len() { return false }
+    // Other faults in the same entity can interleave with slot errors.
+    if !lint_input_good(n,.Entity) { log.complete = false; return true }
+    for i in first..log.diagnostics.len() { log.diagnostics[i].item = .Some(path.clone()) }
+    true
+}
+
+priv fn lint_arrays(input: [u8], mut out: [u8]) -> u32 {
+    let end = 5 + std.bytes.load_u32_le(input,1).to_u64()
+    if end >= input.len { return 0 }
+    let options = std.json.ParseOptions { surrogates:.Reject }
+    let meta = std.json.Doc.parse_bytes_with(input[5..end],options) ?? return 0
+    let paths = meta.root().get("irregular") ?? return 0
+    if !paths.is_array() || paths.len() == 0 || paths.len() > 64 { return 0 }
+    let irregular: Vec<str> = []
+    let it = paths.elems()
+    while it.next(paths) is .Some(item) {
+        let path = item.as_str() ?? return 0
+        if path.len() > 128 { return 0 }
+        irregular.push(move path)
+    }
+    let doc = std.json.Doc.parse_bytes_with(input[end..input.len],options) ?? return 0
+    if !doc.root().is_object() { return 0 }
+    let result = lint_decoded(doc,false,.None,true,irregular)
+    if meta.root().get("standard") is .Some(s) {
+        // A standard needs a structurally readable drawing even when
+        // the plain rule pass can describe more malformed data.
+        let fast = ModelProblems { messages:[], remaining:0, probing:true }
+        model_validate(doc,mut fast)
+        if fast.overflow { return 0 }
+        result = lint_adopt(doc,s,sdk_string(meta.root(),"discipline"),move result) ?? return 0
+    }
+    if !result.complete { return 0 }
+    export_bytes(lint_json(result),mut out)
+}

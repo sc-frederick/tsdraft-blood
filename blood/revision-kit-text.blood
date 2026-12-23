@@ -1,0 +1,100 @@
+namespace tsdraft
+
+// The reference measures the new capitals before moving a label. Height
+// alone misses rotated text, Middle's baseline and newly wrapped lines.
+priv fn rk_measure(e:std.json.DocNode,value:str,read:std.json.DocNode) -> ReadBox fails { DrawingError } {
+    let para=cad_str(e,"kind")=="mtext"
+    let styles=cad_field(read,"textStyles")
+    let key=author_key(cad_str(e,"style"))
+    let it=styles.elems()
+    let family="txt.shx"
+    let width=1.0f64
+    let slant=0.0f64
+    while it.next(styles) is .Some(s) {
+        if author_key(cad_str(s,"name"))!=key { continue }
+        family=cad_str(s,"family",cad_str(s,"font","txt.shx"))
+        width=cad_num(s,"widthFactor",1.0)
+        slant=cad_num(s,"oblique")
+        break
+    }
+    let (name,exact)=le_font(family)?
+    let font=cad_font(if para || exact { name.clone() } else { "txt.shx" })?
+    let at=cad_point(e,"at")
+    let dir=cad_turn(cad_num(e,"rotation"))
+    let b=ReadBox {}
+    let height=cad_num(e,"height")
+    if para {
+        if e.get("columns").is_some() { fail drawing_error("Columnar revision text") }
+        let style=CadStyle { name:"",handle:"",width,slant,font:font.index,face:0 }
+        let attachment=cad_num(e,"attachment",1.0)
+        let k=if attachment>=1.0 && attachment<=9.0 { attachment.to_u64()-1 } else { 0u64 }
+        let note=CadNote { height,width:cad_num(e,"width"),spacing:cad_num(e,"lineSpacing",1.0),
+            flags:cad_flag(cad_str(e,"lineSpacingStyle")=="exactly",4),align:(k%3).to_u8(),down:(k/3).to_u8() }
+        let words=sch_paragraph_words(cad_str(e,"value"),value)?
+        let layout=cad_layout(style,words,note)?
+        let data=layout.bytes.view_of()
+        let text=std.bytes.Bytes.new()
+        if lay_number(data,8)<0.0 { for c in words.chars() { text.push_u16_le(c.to_u16()) } }
+        else { text.push_bytes(data[data.len()-2*lay_whole(data,8)..data.len()]) }
+        let pos=18+4*layout.count
+        for _ in 0..lay_whole(data,5) {
+            let i=pos
+            let count=lay_whole(data,i+7)
+            pos+=8+12*count
+            if count==0 { continue }
+            let (x0,x1,x2,x3)=inspect_line_sides(data,text,i)
+            let y=lay_number(data,i+2)
+            let high=y+lay_number(data,i+5)
+            for (x,h) in [(x0,y),(x1,y),(x2,high),(x3,high)] { b.point(scene_local(at,dir,x,h)) }
+        }
+    } else {
+        if e.get("alignAt").is_some() { at=cad_point(e,"alignAt") }
+        let rec=std.bytes.Bytes.new()
+        rec.push_u64_le(0)
+        rec.push_byte(match cad_str(e,"align") { "center"=>1,"right"=>2,"middle"=>3,"aligned"|"fit"=>return b,_=>0 })
+        rec.push_byte(match cad_str(e,"valign") { "top"=>1,"middle"=>2,"bottom"=>3,_=>0 })
+        for _ in 0..6 { rec.push_byte(0) }
+        for v in [height,cad_num(e,"widthFactor",1.0),js_tan(cad_num(e,"oblique")*std.f64.PI/180.0),at.x,at.y,dir.x,dir.y] {
+            rec.push_u64_le(v.to_bits())
+        }
+        for c in std.utf16.utf8_to_utf16(sch_words(cad_str(e,"value"),value)) { rec.push_u16_le(c) }
+        let result=[0u8;144]
+        text_layout(rec,cad_face(font),mut result)
+        for i in 0..4 { b.point(geo_point(result,72+16*i)) }
+    }
+    b
+}
+
+priv fn rk_copies(g:SchGrid,row:[u64],template:u64,next:u64,map:[u64;4],r:std.json.DocNode,
+    list:std.json.DocNode,read:std.json.DocNode,advice:str) -> str fails { DrawingError } {
+    let y=g.axes[1].edges.view_of()
+    let at=y.len()-1-next
+    let src=y.len()-1-template
+    let shift=y[at]-y[src]
+    let h=y[at]-y[at-1]
+    let source=y[src]-y[src-1]
+    let mid=(y[at]+y[at-1])/2.0
+    let copies:Vec<str> = []
+    for i in 0..4 {
+        let role=RK_FIELDS[i]
+        if map[i]==std.u64.MAX || r.get(role).is_none() { continue }
+        let value=cad_str(r,role)
+        let bad="row: the cell of $role in row $template holds no text to take the new one's style and place from"
+        let k=rk_cover(g,row,map[i]) ?? { copies.push(eb_problem(bad)); break }
+        let cell=g.cells[k]
+        if cell.row!=cell.bottom || cell.column!=cell.right || cell.items.is_empty() || !g.held[cell.items[0]].text { copies.push(eb_problem(bad)); break }
+        let e=sch_entity(list,g.held[cell.items[0]])?
+        let b=rk_measure(e,value,read)?
+        let dy=shift
+        if b.known() {
+            if b.y1-b.y0>h {
+                copies.push(eb_problem("row: row $next of the grid is ${ma_six(h)?} high and the new text of $role needs ${ma_six(b.y1-b.y0)?}: $advice"))
+                break
+            }
+            let stays=b.y0+shift>=y[at-1]-1e-9*h && b.y1+shift<=y[at]+1e-9*h
+            if h<source-1e-9*source || !stays { dy=mid-(b.y0+b.y1)/2.0 }
+        }
+        copies.push(rk_command(e,dy,.Some(value),read)?)
+    }
+    rp_array(copies)
+}

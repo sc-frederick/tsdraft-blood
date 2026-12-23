@@ -1,0 +1,241 @@
+namespace tsdraft
+
+priv const CALL_MAX: u64 = 8000000
+
+priv struct CallLaid {
+    priv index: u64
+    // Zero means absent. Labels keep the same placement for every leader pass.
+    priv choice: u64 = 1
+    priv score: f64 = 0.0
+    priv path: Vec<GeoPoint> = []
+    priv path_cost:u64 = 0
+    priv box:GeoBox = cad_empty()
+    priv corners: Vec<GeoPoint> = []
+    priv reach: GeoBox = cad_empty()
+    priv result: str = ""
+    priv code: str = ""
+}
+
+priv enum CallInk {
+    Symbol(Vec<GeoPoint>),
+    Line(GeoPoint,GeoPoint),
+    Arc(SceneArc),
+}
+
+priv struct CallSite {
+    priv lines: bool = false
+    priv ends: Set<str> = Set.new()
+    priv unit: f64
+    priv gap: f64
+    priv slack: f64
+    priv letters: InspectGrid
+    priv shafts: InspectGrid
+    priv drawing: InspectGrid
+    priv strokes: Vec<CallInk> = []
+    priv log: Inspection = Inspection { left: CALL_MAX }
+    priv floor: u64 = 0
+    priv exhausted: bool = false
+    priv share: u64 = CALL_MAX
+    priv used: Vec<u64> = []
+    priv count: u64 = 0
+}
+
+priv fn call_spend(mut site: CallSite,n: u64) -> bool {
+    if site.exhausted { return false }
+    if !inspect_spend(mut site.log,n) || site.log.left < site.floor { site.exhausted = true; return false }
+    true
+}
+
+priv fn call_start(mut site: CallSite,index: u64) -> u64 {
+    let used = site.used[index]
+    let remain = site.share-std.num.min(site.share,used)
+    site.floor = site.log.left-std.num.min(site.log.left,remain)
+    site.exhausted = used > site.share || site.log.capped
+    site.log.left
+}
+
+priv fn call_stop(mut site:CallSite,index:u64,before:u64) {
+    site.used[index] += before-site.log.left
+    site.exhausted = site.log.capped
+    site.floor = 0
+}
+
+priv fn call_failed(r: CallJob,code: str,reason: str) -> CallLaid {
+    CallLaid { index:r.index,code:code.clone(),result:call_error(r.id,code,reason) }
+}
+
+priv fn call_limit(r: CallJob,site: CallSite) -> CallLaid {
+    call_failed(r,"work-limit",if site.log.capped { "the search reached its limit of work" }
+        else { "it reached its share of the search's limit of work" })
+}
+
+priv fn call_site(space: InspectSpace,unit:f64,jobs:[CallJob]) -> CallSite fails { DrawingError } {
+    let letters: Vec<GeoBox> = []
+    let shafts: Vec<GeoBox> = []
+    let ink: Vec<GeoBox> = []
+    for t in space.texts { letters.push(t.box) }
+    for p in space.pieces { shafts.push(inspect_box([p.a,p.b])) }
+    let site = CallSite { unit,gap:unit*5.0/128.0,slack:unit/128.0,
+        letters:inspect_grid(move letters),shafts:inspect_grid(move shafts),drawing:inspect_grid([]) }
+    for j in jobs {
+        site.used.push(0)
+        if !j.label && j.problem.is_empty() { site.count += 1 }
+    }
+    site.share = std.num.max(CALL_MAX/8,2*CALL_MAX/std.num.max(1u64,site.count))
+    let items = space.ink.items
+    let first: u64 = 0
+    let log = Inspection {}
+    while first < items.len() {
+        let last = first+1
+        while last < items.len() && items[last].place.entity == items[first].place.entity { last += 1 }
+        let shape = inspect_ink_symbol(items,first,last,space.gap,mut log)
+        if log.capped { fail drawing_error("Symbol geometry exceeds inspection limits") }
+        if !shape.is_empty() {
+            ink.push(inspect_box(shape))
+            site.strokes.push(.Symbol(move shape))
+        } else {
+            for i in first..last {
+                for stroke in items[i].strokes {
+                    match stroke {
+                        .Line(a,b,_) => { ink.push(inspect_box([a,b])); site.strokes.push(.Line(a,b)) },
+                        .Arc(c) => { ink.push(inspect_grow(GeoBox {low:c.center,high:c.center},c.radius)); site.strokes.push(.Arc(c)) },
+                        .Point(_) => continue
+                    }
+                }
+            }
+        }
+        first = last
+    }
+    site.drawing = inspect_grid(move ink)
+    site
+}
+
+priv fn call_apart(p:GeoPoint,corners:[GeoPoint]) -> f64 {
+    if inspect_holds(corners,p) { return 0.0 }
+    let d = std.f64.INFINITY
+    for i in 0..corners.len() { d = d.min(inspect_to_side(p,corners[i],corners[(i+1)%corners.len()])) }
+    d
+}
+
+priv fn call_to_path(p:GeoPoint,path:[GeoPoint]) -> f64 {
+    let d = std.f64.INFINITY
+    for i in 1..path.len() { d = d.min(inspect_to_side(p,path[i-1],path[i])) }
+    d
+}
+
+priv fn call_inside_length(corners:[GeoPoint],a:GeoPoint,b:GeoPoint) -> f64 {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for i in 0..corners.len() {
+        let p = corners[i]
+        let q = corners[(i+1)%corners.len()]
+        let start = inspect_side(p,q,a)
+        let delta = inspect_cross(scene_minus(q,p),scene_minus(b,a))
+        if delta == 0.0 {
+            if start < 0.0 { return 0.0 }
+        } else if delta > 0.0 { lo = lo.max(-start/delta) }
+        else { hi = hi.min(-start/delta) }
+        if lo >= hi { return 0.0 }
+    }
+    (hi-lo)*inspect_distance(a,b)
+}
+
+priv fn call_clear_note(mut site:CallSite,space:InspectSpace,box:[GeoPoint],own:[GeoPoint]) -> bool {
+    let area = inspect_grow(inspect_box(box),site.gap)
+    let texts = inspect_near(mut site.letters,area,mut site.log)
+    for i in texts {
+        if !call_spend(mut site,1) || inspect_text_gap(space.texts[i].corners,box) < site.gap { return false }
+    }
+    let strokes = inspect_near(mut site.drawing,area,mut site.log)
+    let inside: f64 = 0.0
+    for i in strokes {
+        if !call_spend(mut site,1) { return false }
+        match site.strokes[i] {
+            .Symbol(points) => {
+                if inspect_text_gap(box,points) < site.gap { return false }
+            },
+            .Line(a,b) => {
+                if own.len > 0 {
+                    if !call_spend(mut site,own.len) { return false }
+                    let mid = cad_shift(a,scene_minus(b,a),0.5)
+                    if call_to_path(a,own) <= site.slack && call_to_path(b,own) <= site.slack && call_to_path(mid,own) <= site.slack {
+                        inside += call_inside_length(box,a,b)
+                        if inside > site.slack { return false }
+                        continue
+                    }
+                }
+                if inspect_segment_gap(box,a,b) < site.gap { return false }
+            },
+            .Arc(c) => { if inspect_ink_arc(box,c) < site.gap { return false } }
+        }
+    }
+    let pieces = inspect_near(mut site.shafts,area,mut site.log)
+    for i in pieces {
+        let p = space.pieces[i]
+        if !call_spend(mut site,1) || inspect_segment_gap(box,p.a,p.b) < site.gap { return false }
+    }
+    call_spend(mut site,0)
+}
+
+priv fn call_crosses(a:GeoPoint,b:GeoPoint,c:GeoPoint,d:GeoPoint,start:GeoPoint,end:GeoPoint,
+    tip:GeoPoint,last:GeoPoint,slack:f64) -> bool {
+    let first = InspectPiece { place:InspectPlace {},owner:0,reach:0.0,tip:start,end,bare:false,a,b }
+    let second = InspectPiece { place:InspectPlace {},owner:0,reach:0.0,tip,end:last,bare:false,a:c,b:d }
+    let .Some((at,length)) = inspect_along(first,second) else { return false }
+    length > 0.0 || inspect_distance(start,at).min(inspect_distance(end,at)).min(inspect_distance(tip,at)).min(inspect_distance(last,at)) > slack
+}
+
+priv fn call_clear_leg(mut site: CallSite,space: InspectSpace,a:GeoPoint,b:GeoPoint,start:GeoPoint,end:GeoPoint) -> bool {
+    if a.x == b.x && a.y == b.y { return true }
+    let box = inspect_box([a,b])
+    let texts = inspect_near(mut site.letters,inspect_grow(box,site.gap),mut site.log)
+    for i in texts {
+        if !call_spend(mut site,1) || inspect_segment_gap(space.texts[i].corners,a,b) < site.gap { return false }
+    }
+    let pieces = inspect_near(mut site.shafts,inspect_grow(box,1e-6),mut site.log)
+    for i in pieces {
+        let p = space.pieces[i]
+        if !call_spend(mut site,1) || call_crosses(a,b,p.a,p.b,start,end,p.tip,p.end,site.slack) { return false }
+    }
+    call_spend(mut site,0)
+}
+
+priv fn call_clear_tip(mut site:CallSite,space:InspectSpace,p:GeoPoint) -> bool {
+    let ids = inspect_near(mut site.letters,inspect_grow(GeoBox { low:p,high:p },site.gap),mut site.log)
+    for i in ids {
+        if !call_spend(mut site,1) || call_apart(p,space.texts[i].corners) < site.gap { return false }
+    }
+    call_spend(mut site,0)
+}
+
+priv fn call_note_laid(mut site:CallSite,box:[GeoPoint],laid:[CallLaid]) -> Option<(u64,u64)> {
+    let area = inspect_grow(inspect_box(box),site.gap)
+    for other in laid {
+        if !call_spend(mut site,1) { return .Some((other.index,other.choice)) }
+        if !inspect_meets(area,other.reach) { continue }
+        if !call_spend(mut site,other.path_cost) || (inspect_meets(area,other.box) && inspect_text_gap(other.corners,box) < site.gap) {
+            return .Some((other.index,other.choice))
+        }
+        for i in 1..other.path.len() {
+            if inspect_segment_gap(box,other.path[i-1],other.path[i]) < site.gap { return .Some((other.index,other.choice)) }
+        }
+    }
+    .None
+}
+
+priv fn call_leg_laid(mut site:CallSite,a:GeoPoint,b:GeoPoint,start:GeoPoint,end:GeoPoint,laid:[CallLaid]) -> Option<(u64,u64)> {
+    if a.x == b.x && a.y == b.y { return .None }
+    let area = inspect_box([a,b])
+    for other in laid {
+        if !call_spend(mut site,1) { return .Some((other.index,other.choice)) }
+        if !inspect_meets(area,other.reach) { continue }
+        let path = other.path
+        if !call_spend(mut site,other.path_cost) || (inspect_meets(area,other.box) && inspect_segment_gap(other.corners,a,b) < site.gap) {
+            return .Some((other.index,other.choice))
+        }
+        for i in 1..path.len() {
+            if call_crosses(a,b,path[i-1],path[i],start,end,path[0],path[path.len()-1],site.slack) { return .Some((other.index,other.choice)) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,184 @@
+namespace tsdraft
+
+priv fn rk_box_json(b:ReadBox) -> str {
+    "[${model_number(b.x0)},${model_number(b.y0)},${model_number(b.x1)},${model_number(b.y1)}]"
+}
+
+priv fn rk_box(b:std.json.DocNode) -> ReadBox {
+    ReadBox { x0:cad_at(b,0),y0:cad_at(b,1),x1:cad_at(b,2),y1:cad_at(b,3) }
+}
+
+priv fn rk_named(b:ReadBox) -> str fails { DrawingError } {
+    "(${ma_six(b.x0)?}, ${ma_six(b.y0)?}, ${ma_six(b.x1)?}, ${ma_six(b.y1)?})"
+}
+
+priv fn rk_grow(b:ReadBox,d:f64) -> ReadBox {
+    ReadBox { x0:b.x0-d,y0:b.y0-d,x1:b.x1+d,y1:b.y1+d }
+}
+
+priv fn rk_holds(a:ReadBox,b:ReadBox) -> bool {
+    a.known() && b.known() && a.x0<=b.x0 && a.y0<=b.y0 && a.x1>=b.x1 && a.y1>=b.y1
+}
+
+priv fn rk_frame(v:std.json.DocNode) -> ReadBox {
+    let p=cad_point(v,"center")
+    let x=cad_num(v,"width")/2.0
+    let y=cad_num(v,"height")/2.0
+    ReadBox { x0:p.x-x,y0:p.y-y,x1:p.x+x,y1:p.y+y }
+}
+
+priv fn rk_paper(v:std.json.DocNode) -> CadMatrix {
+    let p=cad_point(v,"center")
+    let c=cad_point(v,"viewCenter")
+    let angle=cad_num(v,"twist")*(std.f64.PI/180.0)
+    let a=js_cos(angle)*cad_num(v,"ratio")
+    let b=js_sin(angle)*cad_num(v,"ratio")
+    CadMatrix { a,b,c:-b,d:a,x:p.x-a*c.x+b*c.y,y:p.y-b*c.x-a*c.y }
+}
+
+priv fn rk_scale(read:std.json.DocNode,box:ReadBox) -> (f64,bool) {
+    let sheets=cad_field(read,"layouts")
+    let layouts=sheets.elems()
+    while layouts.next(sheets) is .Some(l) {
+        let views=cad_field(l,"viewports")
+        let it=views.elems()
+        while it.next(views) is .Some(v) {
+            if !cad_bool(v,"on") || cad_num(v,"ratio")<=0.0 || cad_bool(v,"turnedView") { continue }
+            let b=ReadBox {}
+            let m=rk_paper(v)
+            for p in le_corners(box) { b.point(cad_map(m,p)) }
+            if le_intersect(b,rk_frame(v)).known() { return (1.0/cad_num(v,"ratio"),cad_num(l,"paperUnits")==1.0) }
+        }
+    }
+    let h=cad_field(read,"header")
+    let metric=cad_num(h,"measurement")==1.0
+    let dim=cad_num(h,"dimscale")
+    let inches=match cad_num(h,"insunits").to_u64() {
+        1=>1.0,2=>12.0,4=>1.0/25.4,5=>1.0/2.54,6=>1.0/0.0254,_=>0.0
+    }
+    let unit=if inches==0.0 { 1.0 } else { (if metric { 1.0/25.4 } else { 1.0 })/inches }
+    ((if dim>0.0 { dim } else { 1.0 })*unit,metric)
+}
+
+// Clip the path itself, rather than the empty corners of its bounding box.
+// Each chord of an arc carries its own conservative amount of bow.
+priv fn rk_path(e:std.json.DocNode) -> LePiece fails { DrawingError } {
+    let path=LePiece {}
+    let kind=cad_str(e,"kind")
+    if kind=="line" { path.path=[cad_point(e,"from"),cad_point(e,"to")] }
+    else if kind=="circle" || kind=="arc" {
+        let start=if kind=="circle" { 0.0 } else { cad_num(e,"start") }
+        let turn=if kind=="circle" { 360.0 } else { (((cad_num(e,"end")-start)%360.0)+360.0)%360.0 }
+        let arc=SceneArc { center:cad_point(e,"center"),radius:cad_num(e,"radius"),start:start*std.f64.PI/180.0,
+            sweep:(if turn==0.0 { 360.0 } else { turn })*std.f64.PI/180.0 }
+        path.path.push(scene_arc_at(arc,0.0))
+        le_curve(mut path,arc)?
+    } else if kind=="polyline" && cad_count(e,"points")<=10000 {
+        let points=cad_field(e,"points")
+        let it=points.elems()
+        let first=cad_pair(it.next(points) ?? return path)
+        let prev=first
+        path.path.push(first)
+        let values=cad_field(e,"bulges")
+        let arcs=values.elems()
+        for _ in 0..points.len() {
+            let p=if it.next(points) is .Some(v) { cad_pair(v) } else if cad_bool(e,"closed") { first } else { break }
+            let bulge=if arcs.next(values) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            if scene_bulge(prev,p,bulge) is .Some(arc) { le_curve(mut path,arc)? }
+            else { path.path.push(p); path.bows.push(0.0) }
+            if path.path.len()>10000 { return LePiece {} }
+            prev=p
+        }
+    }
+    path
+}
+
+priv struct RkView {
+    frame:ReadBox
+    paper:CadMatrix
+    polygon:Vec<GeoPoint> = []
+}
+
+priv fn rk_view(v:std.json.DocNode,l:std.json.DocNode,mut left:u64) -> RkView fails { DrawingError } {
+    let view=RkView { frame:rk_frame(v),paper:rk_paper(v) }
+    if v.get("clipBy").is_none() { return view }
+    let h=le_handle(v,"clipBy")
+    let entities=cad_field(l,"entities")
+    let it=entities.elems()
+    while it.next(entities) is .Some(e) {
+        q_allow(mut left,1)?
+        if le_handle(e)!=h { continue }
+        q_allow(mut left,cad_count(e,"points"))?
+        let path=rk_path(e)?
+        let b=ReadBox {}
+        for p in path.path { b.point(p) }
+        let bow:f64=0.0
+        for rise in path.bows { bow=bow.max(rise) }
+        let n=cad_count(e,"points")
+        if cad_str(e,"kind")=="polyline" && cad_bool(e,"closed") && bow==0.0 && n>=3 && n<=64 {
+            view.polygon=q_points(cad_field(e,"points"))
+            view.frame=b
+        } else {
+            let clipped=le_intersect(rk_grow(b,bow),view.frame)
+            if b.known() && clipped.known() { view.frame=clipped }
+        }
+        break
+    }
+    view
+}
+
+priv fn rk_polygon(a:GeoPoint,b:GeoPoint,polygon:[GeoPoint],mut left:u64) -> ReadBox fails { DrawingError } {
+    let cuts:Vec<f64> = [0.0,1.0]
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let p=polygon[polygon.len()-1]
+    for q in polygon {
+        let x=q.x-p.x
+        let y=q.y-p.y
+        let cross=dx*y-dy*x
+        if cross!=0.0 {
+            let t=((p.x-a.x)*y-(p.y-a.y)*x)/cross
+            let u=((p.x-a.x)*dy-(p.y-a.y)*dx)/cross
+            if t>0.0 && t<1.0 && u>=0.0 && u<=1.0 { cuts.push(t) }
+        }
+        p=q
+    }
+    cuts.sort_by() { x,y=>scene_order(x,y) }
+    q_allow(mut left,polygon.len()*cuts.len())?
+    let seen=ReadBox {}
+    for i in 1..cuts.len() {
+        let mid=(cuts[i-1]+cuts[i])/2.0
+        let x=a.x+mid*dx
+        let y=a.y+mid*dy
+        let hit=false
+        for q in polygon {
+            if (q.y>y)!=(p.y>y) && x<(p.x-q.x)*(y-q.y)/(p.y-q.y)+q.x { hit=!hit }
+            p=q
+        }
+        if hit { for t in [cuts[i-1],cuts[i]] { seen.point(GeoPoint { x:a.x+t*dx,y:a.y+t*dy }) } }
+    }
+    seen
+}
+
+priv fn rk_seen(view:RkView,path:LePiece,box:ReadBox,mut left:u64) -> ReadBox fails { DrawingError } {
+    let clipped=le_intersect(box,view.frame)
+    if !clipped.known() || path.path.is_empty() { return clipped }
+    q_allow(mut left,path.path.len())?
+    let m=view.paper
+    let scale=js_hypot((m.a+m.x)-m.x,(m.b+m.y)-m.y)
+    let seen=ReadBox {}
+    let p=cad_map(m,path.path[0])
+    for i in 1..path.path.len() {
+        let q=cad_map(m,path.path[i])
+        let bow=if i<=path.bows.len() { path.bows[i-1]*scale } else { 0.0 }
+        if bow>0.0 {
+            let side=ReadBox {}
+            side.point(p,bow)
+            side.point(q,bow)
+            seen=le_join(seen,le_intersect(side,view.frame))
+        } else if view.polygon.is_empty() { seen=le_join(seen,le_segment(p,q,view.frame)) }
+        else { seen=le_join(seen,rk_polygon(p,q,view.polygon,mut left)?) }
+        p=q
+    }
+    le_intersect(clipped,seen)
+}

@@ -1,0 +1,103 @@
+namespace tsdraft
+
+// Lists and supplied file maps have their own identities. One list may
+// belong to several drawings and one file map may occur at many depths.
+priv struct LyaList {
+    names: std.BTreeMap<str,(str,bool)>
+}
+
+priv struct LyaFile {
+    key: str
+    drawing: u64
+    list: u64
+    nested: u64
+    slot: u64
+}
+
+priv struct LyaOpen {
+    list: u64
+    files: u64
+    parent: u64
+    above: Vec<u64>
+}
+
+priv fn lya_index(v: std.json.DocNode,i: u64) -> u64 fails { DrawingError } {
+    let x = v.at(i) ?? fail drawing_error("")
+    x.as_u64() ?? fail drawing_error("")
+}
+
+priv fn lya_list(list: std.json.DocNode) -> LyaList fails { DrawingError } {
+    if !list.is_array() { fail drawing_error("") }
+    let names: std.BTreeMap<str,(str,bool)> = std.BTreeMap.new()
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let name = (item.at(0) ?? list).as_str() ?? fail drawing_error("")
+        if lint_units16(name) > 255 { continue }
+        let key = author_key(name)
+        if !names.contains(key) { names.insert(move key,(move name,(item.at(1) ?? list).as_bool() ?? false)) }
+    }
+    LyaList { names }
+}
+
+priv fn lya_files(list: std.json.DocNode) -> Vec<LyaFile> fails { DrawingError } {
+    if !list.is_array() { fail drawing_error("") }
+    let seen: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let files: Vec<LyaFile> = []
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let name = (item.at(0) ?? list).as_str() ?? fail drawing_error("")
+        if lint_units16(name) > 255 { continue }
+        let key = author_key(name)
+        let file = if item.len() == 1 { LyaFile { key,drawing:0,list:0,nested:0,slot:0 } }
+            else { LyaFile { key,drawing:lya_index(item,1)?,list:lya_index(item,2)?,nested:lya_index(item,3)?,slot:lya_index(item,4)? } }
+        // A later value with the same folded name replaces the value at
+        // the original position. A declaration instead keeps its first.
+        if seen.get_cloned(file.key) is .Some(i) { files[i] = move file }
+        else { seen.insert(file.key.clone(),files.len()); files.push(move file) }
+    }
+    files
+}
+
+priv fn lya_references(n: std.json.DocNode) -> str fails { DrawingError } {
+    let raw = cad_field(n,"lists")
+    let values = cad_field(n,"maps")
+    if !raw.is_array() || !values.is_array() { fail drawing_error("") }
+    let lists: Vec<LyaList> = []
+    let maps: Vec<Vec<LyaFile>> = []
+    let it = raw.elems()
+    while it.next(raw) is .Some(v) { lists.push(lya_list(v)?) }
+    let files = values.elems()
+    while files.next(values) is .Some(v) { maps.push(lya_files(v)?) }
+    let queue: Vec<LyaOpen> = [LyaOpen { list:0,files:0,parent:0,above:[0] }]
+    let found: Vec<str> = []
+    let top: u64 = 0
+    let looks: u64 = 0
+    let at: u64 = 0
+    while at < queue.len() {
+        let open = queue[at].clone()
+        at += 1
+        if open.files >= maps.len() || open.list >= lists.len() { fail drawing_error("") }
+        for f in maps[open.files] {
+            let inside = open.parent != 0
+            if inside {
+                looks += 1
+                // Exceeding the limit drops every nested attachment,
+                // including ones accepted before the limit was reached.
+                if looks > 4096 {
+                    while found.len() > top { let _ = found.pop() ?? fail drawing_error("") }
+                    return rp_array(found)
+                }
+            }
+            let .Some((name,attach)) = lists[open.list].names.get_cloned(f.key) else { continue }
+            if (inside && !attach) || open.above.len() > 16 || open.above.contains(f.drawing) { continue }
+            found.push("[${open.parent},${f.slot},${std.json.encode(name)}]")
+            if !inside { top += 1 }
+            if f.nested != 0 {
+                let above = open.above.clone()
+                above.push(f.drawing)
+                queue.push(LyaOpen { list:f.list,files:f.nested-1,parent:found.len(),above })
+            }
+        }
+    }
+    rp_array(found)
+}

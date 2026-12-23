@@ -1,0 +1,186 @@
+// Format 0 Edit, before consulting the source file or interpreting entities.
+// Each optional section reports its first problem. Statements and additions
+// collect several problems, with the same ordering and budgets as checkEdit.
+namespace tsdraft
+
+priv fn edit_sha(value: std.json.DocNode) -> bool {
+    if value.len() != 64 { return false }
+    let bytes = value.as_str_bytes() ?? return false
+    for c in bytes {
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn edit_name(value: std.json.DocNode) -> bool {
+    if value.len() == 0 || value.len() > 64 { return false }
+    let bytes = value.as_str_bytes() ?? return false
+    for c in bytes {
+        if !std.text.is_ascii_digit(c) && !std.text.is_ascii_alpha(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn edit_workbooks_problem(list: std.json.DocNode) -> str {
+    if !list.is_array() || list.len() > 1000 { return "workbooks is not a list of at most 1000 answers" }
+    let answered: std.BTreeSet<str> = std.BTreeSet.new()
+    let it = list.elems()
+    while it.next(list) is .Some(frame) {
+        if !frame.is_object() || !edit_string(cad_field(frame, "file"), 4096) {
+            return "a workbook frame needs the path of the drawing that holds it"
+        }
+        let file = cad_str(frame, "file")
+        if file.contains("\x00") { return "a workbook frame needs the path of the drawing that holds it" }
+        if !edit_handle(cad_field(frame, "handle")) {
+            return "a workbook frame needs a handle of 1 to 16 hexadecimal digits"
+        }
+        let status = cad_str(frame, "status")
+        if status == "stale" {
+            let note = cad_field(frame, "note")
+            if !edit_string(note, 4096) || !(for c in (note.as_str() ?? "").chars() {
+                if !para_space(c) { break true }
+            } else { false }) {
+                return "a stale workbook needs a note of 1 to 4096 characters saying what to change"
+            }
+        } else if status != "unchanged" || frame.get("note").is_some() {
+            return "a workbook answer is stale with a note or unchanged without one"
+        }
+        let key = dx_key(cad_str(frame, "handle"))
+        if !answered.insert("$file\x00$key") { return "an edit answers the same workbook frame twice" }
+    }
+    ""
+}
+
+priv fn edit_only_problem(n: std.json.DocNode) -> str {
+    if !n.is_object() { return "is not { layouts, areas }" }
+    if n.get("layouts") is .Some(layouts) {
+        if !layouts.is_array() || layouts.len() > EDIT_KEYS { return "layouts is not a list of at most $EDIT_KEYS names" }
+        let it = layouts.elems()
+        while it.next(layouts) is .Some(layout) {
+            if !edit_string(layout, 4096, true) { return "names a layout that is not a name" }
+        }
+    }
+    if n.get("areas") is .Some(areas) {
+        if !areas.is_array() || areas.len() > EDIT_KEYS { return "areas is not a list of at most $EDIT_KEYS boxes" }
+        let it = areas.elems()
+        while it.next(areas) is .Some(area) {
+            if !edit_pair(area, false) { return "holds an area that is not two points" }
+        }
+    }
+    let unknown = edit_unknown(n, ["layouts", "areas"])
+    if !unknown.is_empty() { return "holds $unknown, which is not layouts or areas" }
+    ""
+}
+
+priv fn edit_header(n: std.json.DocNode, mut problems: Vec<str>) {
+    if cad_num(n, "format", 1.0) != 0.0 { problems.push("format is not 0") }
+    if !edit_string(cad_field(n, "file"), 4096) { problems.push("file is not a path") }
+    if !edit_sha(cad_field(n, "sha256")) { problems.push("sha256 is not 64 lower-case hexadecimal digits") }
+    if !edit_name(cad_field(n, "name")) { problems.push("name is not 1 to 64 letters, digits, - and _") }
+    if n.get("units") is .Some(value) {
+        let unit = value.as_str() ?? ""
+        if unit != "in" && unit != "ft" && unit != "mm" && unit != "cm" && unit != "m" {
+            problems.push("units is not in, ft, mm, cm or m")
+        }
+    }
+    if n.get("sheets") is .Some(sheets) {
+        if !sheets.is_array() || sheets.len() > 1000 {
+            problems.push("sheets is not a list of at most 1000 paths")
+        } else {
+            let it = sheets.elems()
+            while it.next(sheets) is .Some(sheet) {
+                if !edit_string(sheet, 4096) { problems.push("a sheet is not a path"); break }
+            }
+        }
+    }
+    if n.get("workbooks") is .Some(workbooks) {
+        let problem = edit_workbooks_problem(workbooks)
+        if !problem.is_empty() { problems.push(move problem) }
+    }
+    if n.get("ratio") is .Some(ratio) {
+        let x = ratio.as_f64() ?? 0.0
+        if !ratio.is_number() { problems.push("ratio: it is not a number") }
+        else if x < 0.01 || x > 1e6 {
+            let shown = if x == 0.0 && ratio.as_f64().is_some() { "0" } else { model_shown(ratio) }
+            problems.push("ratio: $shown is not a plot ratio from 0.01 to 1000000, such as 240 for 1\" = 20'")
+        }
+    }
+    if n.get("only") is .Some(only) {
+        let problem = edit_only_problem(only)
+        if !problem.is_empty() { problems.push("only $problem") }
+    }
+}
+
+priv fn edit_statement(s: std.json.DocNode, i: u64, mut handles: u64, mut problems: Vec<str>) {
+    let kind = cad_str(s, "kind")
+    let problem: str = ""
+    if kind == "erase" || kind == "move" || kind == "copy" || kind == "stretch" {
+        let list = cad_field(s, "handles")
+        if list.is_array() { handles += list.len() }
+        if !list.is_array() || handles > EDIT_HANDLES {
+            problems.push("statement $i's handles are not a list within the edit's limit")
+            return
+        }
+        let it = list.elems()
+        while it.next(list) is .Some(handle) {
+            if !edit_handle(handle) {
+                problems.push("statement $i names a handle that is not 1 to 16 hexadecimal digits")
+                break
+            }
+        }
+        if kind == "move" || kind == "copy" {
+            problem = if s.get("transform") is .Some(t) { edit_transform_problem(t) } else { "the transform is not an object" }
+        } else if kind == "stretch" { problem = edit_stretch_problem(s, true) }
+    } else if kind == "vertices" {
+        if !edit_handle(cad_field(s, "handle")) {
+            problems.push("statement $i names a handle that is not 1 to 16 hexadecimal digits")
+            return
+        }
+        let points = cad_field(s, "points")
+        if points.is_array() {
+            handles += points.len()
+            if handles > EDIT_HANDLES { problems.push("statement $i's points are past the edit's limit"); return }
+        }
+        problem = edit_vertices_problem(s, true)
+    } else if kind == "layer" || kind == "xref" {
+        if !edit_string(cad_field(s, "name"), 255) { problems.push("statement $i names no $kind") }
+        problem = edit_changes_problem(s, kind)
+    } else if kind == "change" || kind == "viewport" {
+        if !edit_handle(cad_field(s, "handle")) {
+            problems.push("statement $i names a handle that is not 1 to 16 hexadecimal digits")
+        }
+        problem = edit_changes_problem(s, kind)
+    } else {
+        problems.push("statement $i is not of a kind an edit states")
+    }
+    if !problem.is_empty() { problems.push("statement $i: $problem") }
+}
+
+/// Check an Edit decoded from JSON. A clean result says nothing about
+/// whether the drawing matches its hash or the writer can apply the edit.
+pub fn check_edit(edit: std.json.Doc) -> Vec<str> {
+    let n = edit.root()
+    let problems: Vec<str> = []
+    if !n.is_object() { problems.push("the edit is not an object"); return problems }
+    edit_header(n, mut problems)
+    let statements = cad_field(n, "statements")
+    let count = if statements.is_array() { statements.len() } else { 0 }
+    if !statements.is_array() || count > 100000 {
+        problems.push("statements is not a list of at most 100000")
+    } else {
+        let it = statements.elems()
+        let handles: u64 = 0
+        let i: u64 = 0
+        while problems.len() < 100 {
+            let .Some(s) = it.next(statements) else { break }
+            edit_statement(s, i, mut handles, mut problems)
+            i += 1
+        }
+    }
+    if n.get("revision") is .Some(revision) {
+        let problem = edit_revision_problem(revision, count)
+        if !problem.is_empty() { problems.push(move problem) }
+    }
+    if n.get("additions") is .Some(additions) { edit_additions(additions, mut problems) }
+    problems
+}

@@ -1,0 +1,115 @@
+// Single bytes occupy the first 128 positions. A lead byte indexes a
+// row of possible second bytes. The same table serves DXF M escapes.
+namespace tsdraft
+
+priv fn dx_digit(c: u8) -> u32 {
+    if c >= 'a' { return c.to_u32()-97+36 }
+    if c >= 'A' && c <= 'Z' { return c.to_u32()-65+10 }
+    if c == '-' { return 62 }
+    if c == '_' { return 63 }
+    c.to_u32()-48
+}
+
+priv fn dx_packed(data: str, index: u64) -> u32 {
+    let i = index*3
+    (dx_digit(data.byte(i))<<12) | (dx_digit(data.byte(i+1))<<6) | dx_digit(data.byte(i+2))
+}
+
+priv fn dx_page(version: str, name: str) -> u64 {
+    if version.is_empty() || version.ascii_upper_str() >= "AC1021" { return 0 }
+    let key = name.ascii_upper_str()
+    if key.starts_with("ANSI_125") && key.len() == 9 && key.byte(8) >= '0' && key.byte(8) <= '8' {
+        return 1250+(key.byte(8)-48).to_u64()
+    }
+    match key {
+        "UTF8" => 0
+        "ANSI_874" => 874
+        "ANSI_932" => 932
+        "ANSI_936" => 936
+        "ANSI_949" => 949
+        "ANSI_950" => 950
+        "DOS437" => 437
+        "DOS850" => 850
+        "ISO8859_1" => 1
+        "ISO8859_2" => 885902
+        "ISO8859_5" => 885905
+        "ISO8859_7" => 885907
+        "ISO8859_9" => 1254
+        _ => 1252
+    }
+}
+
+priv fn dx_encoding(page: u64) -> str {
+    match page {
+        0 => "utf-8"
+        1 => "iso-8859-1"
+        932 => "shift_jis"
+        936 => "gbk"
+        949 => "euc-kr"
+        950 => "big5"
+        437 | 850 => "ibm$page"
+        885902 | 885905 | 885907 => "iso-8859-${page%10}"
+        _ => "windows-$page"
+    }
+}
+
+// No decoder is assigned to M+4. Leave undefined and invalid escapes
+// intact, including two bytes that would make two characters.
+priv fn dx_multibyte(digit: u8, code: u32) -> u32 {
+    if code <= 127 { return code }
+    let page: u64 = match digit { '1' => 932, '2' => 950, '3' => 949, '5' => 936, _ => 0 }
+    if page == 0 { return 0 }
+    let high = (code>>8).to_u64()
+    let low = (code&255).to_u64()
+    if high > 0 && high < 128 { return 0 }
+    let value = if high == 0 { dx_page_unit(page,low-128) } else {
+        let lead = dx_page_unit(page,high-128)
+        if lead < 65536 || low < 64 { return 0 }
+        dx_page_unit(page,(lead-65536).to_u64()+128+low-64)
+    }
+    if value >= 65533 { 0 } else { value }
+}
+
+// Four-byte GB18030 sequences have two decimal and two base-126 digits.
+// The BMP is a succession of contiguous ranges with gaps for shorter forms.
+priv fn dx_gb_scalar(index: u32) -> u32 {
+    if index >= 189000 && index <= 1237575 { return index-189000+65536 }
+    if index >= 39420 { return 65533 }
+    let lo: u64 = 0
+    let hi = DX_GB_RANGES.len()/6
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if dx_packed(DX_GB_RANGES,2*mid) <= index { lo = mid } else { hi = mid }
+    }
+    dx_packed(DX_GB_RANGES,2*lo+1)+index-dx_packed(DX_GB_RANGES,2*lo)
+}
+
+priv fn dx_decode_bytes(input: [u8], page: u64) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < input.len() {
+        let first = input[i]
+        i += 1
+        if first < 128 { text.push_scalar(first.to_u32()); continue }
+        let lead = dx_page_unit(page,(first-128).to_u64())
+        if lead < 65536 { text.push_scalar(lead); continue }
+        if i == input.len() { text.push_scalar(65533); break }
+        let second = input[i]
+        if page == 936 && second >= 48 && second <= 57 && i+2 < input.len() {
+            let third = input[i+1]
+            let last = input[i+2]
+            if third >= 129 && third <= 254 && last >= 48 && last <= 57 {
+                let index = (first-129).to_u32()*12600+(second-48).to_u32()*1260+(third-129).to_u32()*10+(last-48).to_u32()
+                text.push_scalar(dx_gb_scalar(index))
+                i += 3
+                continue
+            }
+        }
+        if second < 64 { text.push_scalar(65533); continue }
+        let unit = dx_page_unit(page,128+(lead-65536).to_u64()+(second-64).to_u64())
+        if unit == 0 { text.push_scalar(65533); continue }
+        text.push_scalar(unit)
+        i += 1
+    }
+    text
+}

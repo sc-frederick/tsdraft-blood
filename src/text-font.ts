@@ -110,24 +110,31 @@ export function readTextFont(file: string, bytes: Uint8Array): TextFont {
       if (c === 48) afterStack = (advance - right) / height;
     }
 
-  const face = Object.freeze({ file, family, capHeight: height / font.unitsPerEm });
-  measurements.set(face, {
-    id: ++lastId,
-    unit: 1 / height,
-    below: winDescent / height,
-    advances,
-    heads,
-    tails,
-    available,
-    low,
-    high,
-    lefts,
-    rights,
-    tops,
-    bottoms,
-    stackTops,
-    afterStack,
-  });
+  return registerTextFont(
+    { file, family, capHeight: height / font.unitsPerEm },
+    {
+      unit: 1 / height,
+      below: winDescent / height,
+      advances,
+      heads,
+      tails,
+      available,
+      low,
+      high,
+      lefts,
+      rights,
+      tops,
+      bottoms,
+      stackTops,
+      afterStack,
+    },
+  );
+}
+
+/** The native and TypeScript readers share the same face and layout cache. */
+export function registerTextFont(face: TextFont, ink: Omit<TextInk, "id">): TextFont {
+  Object.freeze(face);
+  measurements.set(face, { id: ++lastId, ...ink });
 
   return face;
 }
@@ -136,6 +143,12 @@ type FontStyle = { readonly font?: string };
 
 // Keep the read a plain data object, with no symbol keys or hidden fields.
 const faces = new WeakMap<FontStyle, TextFont>();
+
+/** Associate a measured face without adding fields to the saved drawing. */
+export function attachTextFont(style: FontStyle, face: TextFont): void {
+  if (!measurements.has(face)) throw new TypeError("Supply a face made by readTextFont");
+  faces.set(style, face);
+}
 
 /** The measured face of a file style, if supplied. */
 export function textFontOf(style: FontStyle | undefined): TextFont | undefined {
@@ -199,7 +212,7 @@ export function withTextFonts(read: DrawingRead, fonts: readonly TextFont[]): Dr
     changed = true;
     const measured = { ...style };
 
-    if (face) faces.set(measured, face);
+    if (face) attachTextFont(measured, face);
 
     return measured;
   });

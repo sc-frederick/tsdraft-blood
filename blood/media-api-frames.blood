@@ -1,0 +1,106 @@
+namespace tsdraft
+
+priv fn media_pairs(points: [GeoPoint]) -> str fails { DrawingError } {
+    let out = "["
+    for p in points {
+        if out.len() > 1 { out.push(",") }
+        out.push(media_pair(p)?)
+    }
+    out.push("]")
+    out
+}
+
+priv fn media_frame(e: std.json.DocNode,op: u8) -> str fails { DrawingError } {
+    if !e.is_object() { fail drawing_error("Expected an image or a PDF page") }
+    let image = op <= 30
+    let vectors = op == 27 || op == 31
+    let clip = op == 29 || op == 33
+    let corners = op == 28 || op == 32 || (!vectors && !clip && e.get("clip").is_none())
+    if clip && e.get("clip").is_none() {
+        if !image { return "[]" }
+        let p = media_point(cad_field(e,"pixels"))?
+        return "{\"type\":1,\"points\":[[-0.5,-0.5],[${media_value(p.x-0.5)?},${media_value(p.y-0.5)?}]]}"
+    }
+    if !vectors { let _ = media_point(cad_field(e,"at"))? }
+    let size = GeoPoint { x:0.0,y:0.0 }
+    if image || corners { size = media_point(cad_field(e,if image { "pixels" } else { "pageSize" }))? }
+    if e.get("rotation") is .Some(a) {
+        let angle = media_number(a)?
+        let turn = author_turn(angle)
+        // The writer recognizes quadrants after reducing mod 360. Near
+        // a quadrant the public API checks the unreduced angle instead.
+        if angle.abs() > 10000000.0 || ((turn%90.0 == 0.0) != ((angle/90.0).round() == angle/90.0)) {
+            fail drawing_error("Unsupported media angle")
+        }
+    }
+    if image {
+        let _ = media_number(cad_field(e,"width"))?
+        let _ = media_number(cad_field(e,"height"))?
+    } else if e.get("scale") is .Some(s) { let _ = media_number(s)? }
+    let f = if image { dwg_image_frame(e) } else { dwg_page_frame(e) }
+    if vectors { return media_pairs([f.u,f.v])? }
+    if corners {
+        return media_pairs([f.at,f.place(size.x,0.0),f.place(size.x,size.y),f.place(0.0,size.y)])?
+    }
+    let list = cad_field(e,"clip")
+    if !list.is_array() || list.len() < 2 || list.len() > 500000 { fail drawing_error("Invalid media clip") }
+    let it = list.elems()
+    while it.next(list) is .Some(raw) { let _ = media_point(raw)? }
+    let points = dwg_clip(e,f,size.y,image)
+    let a = points[0]
+    let b = points[points.len()-1]
+    let rectangle = points.len() == 2
+    let closed = a.x == b.x && a.y == b.y
+    if clip {
+        if !image { return media_pairs(points)? }
+        if !rectangle && !closed { points.push(a) }
+        let kind: u8 = if rectangle { 1 } else { 2 }
+        return "{\"type\":$kind,\"points\":${media_pairs(points)?}}"
+    }
+    let ring: Vec<GeoPoint> = []
+    if rectangle {
+        // Pixel and page rectangles have opposite vertical directions.
+        for p in [GeoPoint { x:a.x,y:b.y },b,GeoPoint { x:b.x,y:a.y },a] {
+            ring.push(media_transform(f,p,size.y,image,false))
+        }
+    } else {
+        let n = if image && closed { points.len()-1 } else { points.len() }
+        for i in 0..n { ring.push(media_transform(f,points[i],size.y,image,false)) }
+    }
+    media_pairs(ring)?
+}
+
+priv fn media_whole(n: std.json.DocNode) -> str fails { DrawingError } {
+    let p = media_point(cad_field(n,"pixels"))?
+    let points = cad_field(n,"points")
+    if !points.is_array() { fail drawing_error("Expected a clip") }
+    if cad_num(n,"type") != 1.0 || points.len() != 2 { return "false" }
+    let a = media_point(points.at(0) ?? n)?
+    let b = media_point(points.at(1) ?? n)?
+    let dx = 1e-9*p.x.max(1.0)
+    let dy = 1e-9*p.y.max(1.0)
+    if (a.x.min(b.x)+0.5).abs() <= dx && (a.y.min(b.y)+0.5).abs() <= dy &&
+        (a.x.max(b.x)-(p.x-0.5)).abs() <= dx && (a.y.max(b.y)-(p.y-0.5)).abs() <= dy { "true" } else { "false" }
+}
+
+priv fn media_wipeout(list: std.json.DocNode,clip: bool) -> str fails { DrawingError } {
+    if !list.is_array() || list.len() == 0 || list.len() > 500000 { fail drawing_error("Invalid wipeout") }
+    let box = cad_empty()
+    let it = list.elems()
+    let points: Vec<GeoPoint> = []
+    while it.next(list) is .Some(item) {
+        let p = cad_rounded(media_point(item)?)
+        cad_include(mut box,p)
+        if clip { points.push(p) }
+    }
+    let side = (box.high.x-box.low.x).max(box.high.y-box.low.y)
+    if !clip { return "{\"corner\":${media_pair(box.low)?},\"side\":${media_value(side)?}}" }
+    if side == 0.0 { fail drawing_error("Empty wipeout extent") }
+    for point in mut points {
+        let d = scene_minus(point,box.low)
+        point = GeoPoint { x:d.x/side-0.5,y:0.5-d.y/side }
+    }
+    let first = points[0]
+    points.push(first)
+    media_pairs(points)?
+}

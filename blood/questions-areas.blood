@@ -1,0 +1,101 @@
+namespace tsdraft
+
+priv fn q_layout(layouts: std.json.DocNode,name: str) -> Option<std.json.DocNode> from { layouts } {
+    let key = author_record_key("layouts",name)
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(sheet) {
+        if author_record_key("layouts",cad_str(sheet,"name")) == key { return .Some(sheet) }
+    }
+    .None
+}
+
+priv struct QBack {
+    matrix: CadMatrix
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    clip: Option<GeoBox> = .None
+}
+
+priv fn q_back(e: std.json.DocNode) -> Option<QBack> {
+    let scale = cad_point(e,"scale",1.0)
+    let m = cad_matrix(cad_point(e,"at"),scale,cad_num(e,"rotation"),GeoPoint { x:0.0,y:0.0 })
+    let back = QBack { matrix:q_inverse(m) ?? return .None }
+    if e.get("array") is .Some(a) {
+        back.dx = (cad_num(a,"columns")-1.0)*cad_num(a,"columnSpacing")/scale.x
+        back.dy = (cad_num(a,"rows")-1.0)*cad_num(a,"rowSpacing")/scale.y
+    }
+    if e.get("clip") is .Some(c) && !cad_bool(c,"inverted") {
+        back.clip = .Some(inspect_box(q_points(cad_field(c,"outline"))))
+    }
+    .Some(back)
+}
+
+priv fn q_project(back: QBack,points: [GeoPoint]) -> Option<GeoBox> {
+    let b = cad_empty()
+    for p in points { cad_include(mut b,cad_map(back.matrix,p)) }
+    b.low.x -= back.dx.max(0.0)
+    b.high.x -= back.dx.min(0.0)
+    b.low.y -= back.dy.max(0.0)
+    b.high.y -= back.dy.min(0.0)
+    if back.clip is .Some(clip) {
+        if !inspect_meets(b,clip) { return .None }
+        b.low.x = b.low.x.max(clip.low.x)
+        b.low.y = b.low.y.max(clip.low.y)
+        b.high.x = b.high.x.min(clip.high.x)
+        b.high.y = b.high.y.min(clip.high.y)
+    }
+    if !q_finite(b) { return .None }
+    .Some(b)
+}
+
+priv fn q_area(b: GeoBox) -> str { "[${rp_pair(b.low)},${rp_pair(b.high)}]" }
+
+priv fn q_areas(root: std.json.DocNode,request: std.json.DocNode) -> str fails { DrawingError } {
+    let key = author_key(cad_field(request,"xref").as_str() ?? fail drawing_error("Expected xref name"))
+    let layout = cad_field(request,"layout")
+    let views: Vec<QView> = []
+    if layout.as_str() is .Some(name) {
+        views = q_views(q_layout(cad_field(root,"layouts"),name) ?? return "[]",true)?
+    } else {
+        if !layout.is_array() || layout.len() > 100000 { fail drawing_error("Expected layout name or up to 100000 areas") }
+        let it = layout.elems()
+        while it.next(layout) is .Some(area) {
+            if !area.is_array() || area.len() != 2 || !model_tuple(area.at(0) ?? area,2) || !model_tuple(area.at(1) ?? area,2) {
+                fail drawing_error("Each area holds two points")
+            }
+            let box = inspect_box(q_points(area))
+            views.push(QView { box,outline:q_corners(box) })
+        }
+    }
+    if views.is_empty() { return "[]" }
+    let items = cad_field(cad_field(root,"model"),"entities")
+    let scan = items.elems()
+    let count: u64 = 0
+    let placements: Vec<QBack> = []
+    while scan.next(items) is .Some(e) {
+        if cad_str(e,"kind") != "insert" || author_key(cad_str(e,"block")) != key { continue }
+        count += 1
+        if q_back(e) is .Some(back) { placements.push(move back) }
+    }
+    let areas: Vec<str> = []
+    if count*views.len() <= 1024 {
+        let left: u64 = 16000000
+        for view in views {
+            q_allow(mut left,view.outline.len()*placements.len())?
+            for placement in placements {
+                if q_project(placement,view.outline) is .Some(box) { areas.push(q_area(box)) }
+            }
+        }
+    } else {
+        // Bound the cross product conservatively, without losing any area.
+        let all = cad_empty()
+        for view in views { scene_merge(mut all,view.box) }
+        let corners = q_corners(all)
+        let merged = cad_empty()
+        for placement in placements {
+            if q_project(placement,corners) is .Some(box) { scene_merge(mut merged,box) }
+        }
+        if q_finite(merged) { areas.push(q_area(merged)) }
+    }
+    rp_array(areas)
+}

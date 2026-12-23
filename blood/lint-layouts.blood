@@ -1,0 +1,282 @@
+namespace tsdraft
+
+priv fn lint_layouts(root: std.json.DocNode, list: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    let targets = list.elems()
+    while targets.next(list) is .Some(n) {
+        if log.unchecked && !lint_file_string(n,"name") { continue }
+        let name = rule_name(lint_str(n, "name"), mut log)
+        let key = "target/${name.layout}"
+        if name.count <= 255 && !index.names.contains(key) {
+            index.names.insert(move key, lint_str(n, "paper"))
+        }
+    }
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(n) {
+        if !log.complete { return }
+        let path = "layouts[$i]"
+        i += 1
+        let from = log.diagnostics.len()
+        let input = if log.unchecked {
+            lint_input_record(n,.Layout,path,"layout",LintAt {},mut index,mut log)
+        } else { LintInput {} }
+        if !n.is_object() || !log.complete { continue }
+        let name = lint_str(n, "name")
+        let shown = lint_input_shown(n,"name")
+        let at = LintAt { field: "layout", name: name.clone(), prefix: "Layout $shown: ", item: input.item.clone() }
+        if log.unchecked && !lint_file_string(n,"name") {
+            at.field = ""
+            lint_error(mut log,at,"layout",if index.r12 { RULE_R12_LAYOUTS } else { "A layout's name must be a string" })
+            continue
+        }
+        if index.r12 { lint_error(mut log, at, "layout", RULE_R12_LAYOUTS); continue }
+        let k = rule_name(name, mut log)
+        let issue = rule_layout_problem(name, k)
+        if !issue.is_empty() { lint_error(mut log, at, "layout", issue); continue }
+        let key = "layout/${k.layout}"
+        if index.names.get_view(key) is .Some(first) {
+            let extra = if name == first { "" } else { ", as ${std.json.encode(first)}" }
+            lint_error(mut log, at, "duplicate-layout", "The drawing already has a layout of this name$extra. The leading CAD app takes the two for one layout, keeps one, and its AUDIT reports the other as missing from the dictionary of layouts")
+            continue
+        }
+        index.names.insert(move key, name.clone())
+        let paper = rule_paper(lint_str(n, "paper"))
+        let (units, _, _) = paper
+        if units.is_empty() {
+            at.item = .Some(path.clone())
+            lint_error(mut log, at, "layout", RULE_PAPER)
+            at.item = input.item.clone()
+        }
+        if n.get("plotStyle").is_some() && !lint_has(RULE_PLOTS, lint_str(n, "plotStyle")) { lint_error(mut log, at, "layout", RULE_PLOT) }
+        for prefix in LAYOUT_HANDLE_PREFIXES {
+            lint_claim("$prefix:${std.text.ascii_lower_str(name)}", "the layout $shown", at, mut index, mut log)
+        }
+        if n.get("viewports") is .Some(views) {
+            let cursor = views.elems()
+            let j: u64 = 0
+            while cursor.next(views) is .Some(view) {
+                if !log.complete { return }
+                let again = lint_frozen_repeats(view, mut index)
+                let frozen = LintAt { field: "layout", prefix: "the frozen layers of viewport #$j of layout $shown: " }
+                if again > 0 && !lint_spend(mut index, again, frozen, mut log) { j += 1; continue }
+                let v = LintAt { field: "layout", name: name.clone(), viewport: .Some(j), prefix: "viewport #$j of layout $shown: " }
+                let location = "$path.viewports[$j]"
+                let start = log.diagnostics.len()
+                let shape = if log.unchecked {
+                    let about = LintAt { field: "layout", name: name.clone(), viewport: .Some(j) }
+                    lint_input_record(view,.Viewport,location,"viewport",about,mut index,mut log)
+                } else { LintInput {} }
+                if shape.skip { j += 1; continue }
+                if view.get("id") is .Some(id) {
+                    v.id = id.as_str()
+                    if v.id.is_none() { lint_error(mut log,v,"id","An id must be a string") }
+                }
+                let _ = lint_id(v, mut index, mut log)
+                let absent = if log.unchecked && !lint_file_string(view,"layer") { "a layer is named by a string" }
+                    else { lint_layer_ref(lint_str(view,"layer"),index,mut log) }
+                lint_error(mut log, v, "undefined-layer", absent)
+                lint_view(root, view, v, location, paper, mut index, mut log)
+                if shape.item is .Some(item) { lint_input_mark(mut log,start,item) }
+                j += 1
+            }
+        }
+        if !log.irregular.is_empty() {
+            lint_slot("$path.viewports",cad_count(n,"viewports"),"viewport",LintAt { field:"layout",name:name.clone() },mut log)
+        }
+        index.sheet = i
+        lint_entities(n, "layout", name, .None, mut index, mut log)
+        if n.get("links") is .Some(links) {
+            lint_links(links, name, paper, cad_count(n, "entities"), mut index, mut log)
+        }
+        if input.item is .Some(item) { lint_input_mark(mut log,from,item) }
+    }
+}
+
+priv fn lint_view(root: std.json.DocNode, view: std.json.DocNode, at: LintAt, path: str, paper: (str, f64, f64), mut index: LintIndex, mut log: LintLog) {
+    let (units, pw, ph) = paper
+    let twist = lint_written(lint_num(view, "twist", 0.0))
+    let corner = lint_point(view, "corner")
+    let center = lint_point(view, "center")
+    let w = lint_num(view, "width", 0.0)
+    let h = lint_num(view, "height", 0.0)
+    let ratio = lint_num(view, "ratio", 0.0)
+    let width = lint_written(w)
+    let height = lint_written(h)
+    let imperial = index.units == "ft" || index.units == "in"
+    let vh = height * ratio
+    if units == "mm" && imperial { vh /= 25.4 }
+    if units != "mm" && !imperial { vh *= 25.4 }
+    if index.units == "ft" { vh /= 12.0 }
+    if index.units == "cm" { vh /= 10.0 }
+    if index.units == "m" { vh /= 1000.0 }
+    let radians = if twist.abs() < 360.0 { twist * std.f64.PI / 180.0 } else { 0.0 }
+    let sin = js_sin(radians)
+    let cos = js_cos(radians)
+    let cx0 = lint_written(center.x)
+    let cy0 = lint_written(center.y)
+    let u = lint_written(cx0 * cos - cy0 * sin)
+    let v = lint_written(cx0 * sin + cy0 * cos)
+    let problem = if twist.abs() >= 360.0 || (log.unchecked && view.get("twist").is_some() && !lint_input_number(view,"twist")) { "its twist must be a number of degrees more than -360 and less than 360" }
+        else if log.unchecked && !lint_input_frozen(view) { "its frozenLayers must be a list of the names of layers" }
+        else if log.unchecked && !lint_file_pair(view,"corner") { "its corner must be a point of finite numbers, [x, y]" }
+        else if corner.x.abs() >= 1e100 || corner.y.abs() >= 1e100 { "its corner: $RULE_LARGE" }
+        else if log.unchecked && !lint_file_pair(view,"center") { "its center must be a point of finite numbers, [x, y]" }
+        else if center.x.abs() >= 1e100 || center.y.abs() >= 1e100 { "its center: $RULE_LARGE" }
+        else if u.abs() >= 1e100 || v.abs() >= 1e100 { "its center, turned by its twist as a file holds it: $RULE_LARGE" }
+        else if log.unchecked && !lint_input_number(view,"width") { "width must be a finite number" }
+        else if !lint_size(w).is_empty() { "width: ${lint_size(w)}" }
+        else if log.unchecked && !lint_input_number(view,"height") { "height must be a finite number" }
+        else if !lint_size(h).is_empty() { "height: ${lint_size(h)}" }
+        else if log.unchecked && !lint_input_number(view,"ratio") { "The ratio must be a finite number" }
+        else if ratio <= 0.0 { RULE_RATIO }
+        else if vh >= 1e100 { "At the ratio ${model_number(ratio)} the viewport shows 1e100 drawing units or more, and the leading CAD app reads only two exponent digits from DXF. Use a smaller ratio" }
+        else if lint_written(vh) == 0.0 { "At the ratio ${model_number(ratio)} the viewport shows ${model_number(vh)} drawing units up and down, which is written as 0, because tsdraft writes 6 decimals. Use a larger ratio" }
+        else { "" }
+    if !problem.is_empty() {
+        let location = at.clone()
+        location.item = .Some(path.clone())
+        lint_error(mut log, location, "viewport", problem)
+        return
+    }
+    if view.get("frozenLayers") is .Some(frozen) {
+        let it = frozen.elems()
+        let j: u64 = 0
+        while it.next(frozen) is .Some(layer) {
+            let name = layer.as_str() ?? ""
+            if lint_frozen_ref(name, at, j, mut index, mut log) { j += 1; continue }
+            let absent = lint_layer_ref(name, index, mut log)
+            if !absent.is_empty() { lint_error(mut log, at, "undefined-layer", "its frozenLayers[$j]: $absent") }
+            j += 1
+        }
+    }
+    if units.is_empty() { return }
+    let cx = lint_written(lint_written(corner.x) + width / 2.0)
+    let cy = lint_written(lint_written(corner.y) + height / 2.0)
+    let x0 = cx - width / 2.0
+    let y0 = cy - height / 2.0
+    let x1 = cx + width / 2.0
+    let y1 = cy + height / 2.0
+    if x0 < 0.0 || y0 < 0.0 || x1 > pw || y1 > ph {
+        lint_warn(mut log, at, "viewport", "the viewport reaches from ${model_number(x0)}, ${model_number(y0)} to ${model_number(x1)}, ${model_number(y1)}, past the paper, which is ${model_number(lint_written(pw))} by ${model_number(lint_written(ph))}. The leading CAD app plots a layout as far as its paper goes")
+    }
+    let x = u*cos + v*sin
+    let y = v*cos - u*sin
+    let dx = width / (height / lint_written(vh)) / 2.0
+    let dy = lint_written(vh) / 2.0
+    lint_boxed(root, mut index, mut log)
+    if !index.stopped.is_empty() || lint_reaches(index.bounds, x, y, dx, dy, cos, sin) { return }
+    if index.uncertain {
+        // The cheap box can prove overlap. Before reporting an empty view,
+        // measure the whole model once and share it across all sheets.
+        let bounds = lint_model_bounds(root, index, mut log) catch {
+            DrawingError { .. } => { log.complete = false; return }
+        }
+        index.bounds = .Some(bounds)
+        index.uncertain = false
+        if lint_reaches(index.bounds, x, y, dx, dy, cos, sin) { return }
+    }
+    if twist != 0.0 {
+        lint_warn(mut log, at, "viewport", "the viewport shows none of the drawing: nothing in model space reaches into the rectangle it shows, ${model_number(lint_written(2.0*dx))} by ${model_number(2.0*dy)} about ${model_number(lint_written(x))}, ${model_number(lint_written(y))}, turned ${model_number(twist)} degrees")
+        return
+    }
+    lint_warn(mut log, at, "viewport", "the viewport shows none of the drawing: nothing in model space lies in the box it shows, from ${model_number(lint_written(x-dx))}, ${model_number(lint_written(y-dy))} to ${model_number(lint_written(x+dx))}, ${model_number(lint_written(y+dy))}")
+}
+
+priv fn lint_frozen_repeats(view: std.json.DocNode, mut index: LintIndex) -> u64 {
+    let list = cad_field(view, "frozenLayers")
+    let cost: u64 = 0
+    let it = list.elems()
+    while it.next(list) is .Some(name) { cost += lint_repeat(name.as_str() ?? "", mut index) }
+    cost
+}
+
+priv fn lint_frozen_ref(name: str, at: LintAt, i: u64, mut index: LintIndex, mut log: LintLog) -> bool {
+    let bar = name.find("|") ?? return false
+    if bar == 0 || rule_name(name, mut log).count > 255 { return false }
+    let key = rule_name(name[0..bar], mut log).key
+    let .Some(xref) = index.names.get_cloned("xref/$key") else { return false }
+    let layer = name[bar + 1..name.len()].clone()
+    if !rule_name_problem(layer, rule_name(layer, mut log), RULE_LAYER_NAME, false).is_empty() { return false }
+    let full = "$xref|$layer"
+    let k = rule_name(full, mut log)
+    let audit = "dependent/${k.audit}"
+    if index.names.get_view(audit) is .Some(first) {
+        if rule_name(first, mut log).key != k.key {
+            lint_error(mut log, at, "duplicate-layer", "its frozenLayers[$i]: The leading CAD app keeps this layer and ${std.json.encode(first)} as two layers, but its AUDIT reports them as one duplicate name")
+        }
+    } else { index.names.insert(move audit, move full) }
+    true
+}
+
+priv fn lint_link_rect(rect: std.json.DocNode, field: str, paper: (str, f64, f64), at: LintAt, mut log: LintLog) {
+    let (units, w, h) = paper
+    let x0 = lint_xy(rect, 0)
+    let y0 = lint_xy(rect, 1)
+    let x1 = lint_xy(rect, 2)
+    let y1 = lint_xy(rect, 3)
+    if !rule_link_extent(x0,y0,x1,y1) {
+        let tail = if field == "at" { "The PDF has no link there" } else { "The link shows the whole sheet" }
+        lint_warn(mut log, at, "link", "A link's $field, [${model_number(x0)}, ${model_number(y0)}, ${model_number(x1)}, ${model_number(y1)}], must run from its lower-left corner to its upper-right, with a width and a height. $tail")
+    } else if !units.is_empty() && (x0 < 0.0 || y0 < 0.0 || x1 > w || y1 > h) {
+        lint_warn(mut log, at, "link", "its $field reaches from ${model_number(x0)}, ${model_number(y0)} to ${model_number(x1)}, ${model_number(y1)}, past the paper, which is ${model_number(w)} by ${model_number(h)}. A PDF viewer cannot click or show what lies off the page")
+    }
+}
+
+priv fn lint_links(list: std.json.DocNode, name: str, paper: (str, f64, f64), entities: u64, mut index: LintIndex, mut log: LintLog) {
+    let read = false
+    let items = list.elems()
+    let i: u64 = 0
+    while items.next(list) is .Some(n) {
+        if !log.complete || !index.stopped.is_empty() { return }
+        let at = LintAt { field: "layout", name: name.clone(), prefix: "Link #$i of layout ${std.json.encode(name)}: " }
+        let item = "layouts[${index.sheet-1}].links[$i]"
+        if log.unchecked {
+            let about = LintAt { field: "layout", name: name.clone() }
+            let shape = lint_input_record(n,.SheetLink,item,"link",about,mut index,mut log)
+            if shape.skip { i += 1; continue }
+        }
+        let again = lint_repeats(n, ["at", "layout"], mut index)
+        let path = LintAt { field: "layout", prefix: "layouts[${index.sheet - 1}].links[$i]: " }
+        if again > 0 && !lint_spend(mut index, again, path, mut log) { return }
+        i += 1
+        if log.unchecked {
+            let location = at.clone()
+            location.item = .Some(item)
+            for field in ["at","view"] {
+                if n.get(field) is .Some(rect) {
+                    if (field == "at" && rect.is_str()) || model_tuple(rect,4) { continue }
+                } else if field == "view" { continue }
+                lint_error(mut log,location,"link","A link's $field must be a rectangle [x0, y0, x1, y1] of four finite numbers in paper units")
+            }
+        }
+        // The first link by an id reads the ids of the layout's entities.
+        if !read && cad_field(n, "at").as_str().is_some() {
+            read = true
+            let links = LintAt { field: "layout", prefix: "the links of layout ${std.json.encode(name)}: " }
+            if !lint_spend(mut index, entities, links, mut log) { return }
+        }
+        if n.get("at") is .Some(place) {
+            if place.as_str() is .Some(id) {
+                // Links use the layout's id lookup even when the entity
+                // itself has an invalid id. Unicode folding is host-only.
+                if id.len() <= 192 {
+                    for c in id.chars() { if c > 127 { log.complete = false; return } }
+                }
+                if id.len() > 64 || !index.names.contains("sheet/${index.sheet}/${std.text.ascii_lower_str(id)}") {
+                    lint_warn(mut log, at, "link", "its at names ${std.json.encode(id)}, which is no entity of the layout, so the PDF has no link there")
+                }
+            } else if !log.unchecked || model_tuple(place,4) { lint_link_rect(place, "at", paper, at, mut log) }
+        }
+        let target = lint_str(n, "layout")
+        let k = rule_name(target, mut log)
+        let key = "target/${k.layout}"
+        if k.count > 255 || (!index.names.contains(key) && !index.names.contains("other-sheet/${k.layout}")) {
+            lint_warn(mut log, at, "link", "it goes to the layout ${std.json.encode(target)}, which the drawing does not have, so the PDF has no link there. For a sheet of another drawing of the set, give lint the set's sheets")
+        }
+        if n.get("view") is .Some(view) {
+            if log.unchecked && !model_tuple(view,4) { continue }
+            let onto = index.names.get_cloned(key) ?? ""
+            lint_link_rect(view, "view", rule_paper(onto), at, mut log)
+        }
+    }
+}

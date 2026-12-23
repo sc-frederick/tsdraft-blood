@@ -1,0 +1,183 @@
+// A hatch and its boundaries can occur in either order. Index the copy
+// destinations before patching either end of an association. ATTRIBs
+// count here. Vertices and SEQENDs are numbered after additions.
+namespace tsdraft
+
+priv struct RwDxfLinks {
+    priv definitions: std.BTreeMap<str,Vec<u64>> = std.BTreeMap.new(),
+    priv copies: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    priv detached: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+priv fn rw_dxf_copy_links(d: RwDxfDoc, handles: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let links = RwDxfLinks {}
+    let next = w.next
+    let hatches: Vec<u64> = []
+    let it = handles.elems()
+    while it.next(handles) is .Some(v) {
+        let h = dx_key(v.as_str() ?? fail drawing_error("Invalid DXF copy source"))
+        let i = d.handles.get_cloned(h) ?? fail drawing_error("Missing DXF copy source")
+        if next == std.u64.MAX || links.copies.contains(h) { fail drawing_error("Invalid DXF copy allocation") }
+        links.copies.insert(move h, cad_hex(next))
+        next += 1
+        let r = d.records[i]
+        if r.kind == "HATCH" && dx_num(rw_dxf_get(r, 71)) == 1.0 { hatches.push(i) }
+        if r.kind == "INSERT" && rw_dxf_get(r, 66) == "1" {
+            for j in i+1..d.records.len() {
+                if d.records[j].kind != "ATTRIB" { break }
+                if next == std.u64.MAX { fail drawing_error("Exhausted DXF copy handles") }
+                next += 1
+            }
+        }
+        let extra = rw_dxf_copy_range(d,r,mut w,mut links)?
+        if extra > std.u64.MAX-next { fail drawing_error("Exhausted DXF copy handles") }
+        next += extra
+    }
+    for i in hatches {
+        let r = d.records[i]
+        let after = false
+        let count = 0u64
+        for g in r.groups {
+            if !g.own { continue }
+            if g.code == 100 { after = g.text.trim() == "AcDbHatch" }
+            if !after || g.code != 330 { continue }
+            if !links.copies.contains(dx_key(g.text.trim())) { count = 0; break }
+            count += 1
+        }
+        if count == 0 { let _ = links.detached.insert(r.handle.clone()) }
+    }
+    w.links = move links
+}
+
+// Keep leading and trailing padding, even when a writer uses zeroes
+// to pad a count. Flag 71 changes a single digit, 97 the whole count.
+priv fn rw_dxf_unlink_count(g: RwDxfGroup, mut p: RwDxfPlan) fails { DrawingError } {
+    let value = g.text.trim()
+    let n = std.num.parse_u64(value) ?? fail drawing_error("Invalid DXF hatch association count")
+    let first = g.text.find(value) ?? fail drawing_error("Missing DXF hatch association count")
+    let end = first+value.len()
+    if g.code == 71 {
+        if n != 1 { fail drawing_error("Invalid DXF hatch association flag") }
+        first = end-1
+    }
+    rw_dxf_put(mut p, g.value+first, g.value+end, "0")?
+}
+
+// A copied hatch with missing boundaries becomes non-associative. Drop
+// the matching reactor entries from any boundaries copied with it.
+priv fn rw_dxf_clone_links(d: RwDxfDoc, r: RwDxfRecord, mut w: RwDxfWork, mut p: RwDxfPlan) fails { DrawingError } {
+    let detached = w.links.detached.contains(r.handle)
+    let hatch = false
+    let open = RW_DXF_NONE
+    let kept = false
+    for i in 0..r.groups.len() {
+        let g = r.groups[i]
+        if g.code == 1001 { break }
+        if g.code == 102 {
+            if g.text.trim() == "{ACAD_REACTORS" && open == RW_DXF_NONE {
+                open = i
+                kept = false
+            } else if g.text.trim() == "}" && open != RW_DXF_NONE {
+                if !kept && i > open+1 {
+                    rw_dxf_put(mut p, r.groups[open].start, r.groups[open].end, "")?
+                    rw_dxf_put(mut p, g.start, g.end, "")?
+                }
+                open = RW_DXF_NONE
+            } else { fail drawing_error("Unsupported DXF copy dictionary") }
+            continue
+        }
+        if open != RW_DXF_NONE {
+            let id = dx_key(g.text.trim())
+            let at = d.handles.get_cloned(id) ?? fail drawing_error("Missing DXF reactor")
+            if g.code != 330 || !rw_dxf_supported_reactor(d.records[at], r.handle, mut w)? { fail drawing_error("Unsupported DXF copy reactor") }
+            if w.links.copies.get_cloned(id) is .Some(to) && !w.links.detached.contains(id) {
+                rw_dxf_put(mut p, g.value, g.stop, to)?
+                kept = true
+            } else { rw_dxf_put(mut p, g.start, g.end, "")? }
+        } else if g.code == 100 {
+            hatch = r.kind == "HATCH" && g.text.trim() == "AcDbHatch"
+        } else if r.kind == "MULTILEADER" && (g.code == 340 || g.code == 341 || g.code == 343) {
+            let target = d.handles.get_cloned(dx_key(g.text.trim())) ?? fail drawing_error("Missing DXF leader style")
+            let kind = d.records[target].kind
+            if kind != "MLEADERSTYLE" && kind != "STYLE" && kind != "LTYPE" { fail drawing_error("Invalid DXF leader style") }
+        } else if r.kind == "LEADER" && g.code == 340 {
+            if w.links.copies.get_cloned(dx_key(g.text.trim())) is .Some(to) { rw_dxf_put(mut p, g.value, g.stop, to)? }
+        } else if hatch && detached && (g.code == 71 || g.code == 97) {
+            rw_dxf_unlink_count(g, mut p)?
+        } else if hatch && g.code == 330 {
+            if detached { rw_dxf_put(mut p, g.start, g.end, "")? }
+            else {
+                let to = w.links.copies.get_cloned(dx_key(g.text.trim())) ?? fail drawing_error("Incomplete hatch copy")
+                rw_dxf_put(mut p, g.value, g.stop, to)?
+            }
+        }
+    }
+    if open != RW_DXF_NONE { fail drawing_error("Incomplete DXF reactor group") }
+}
+
+// Repointing linked loops requires one matching closed polyline per path.
+// The final reference pass verifies that both were stretched together.
+priv fn rw_dxf_loop_links(d: RwDxfDoc, i: u64, read: std.json.DocNode, e: std.json.DocNode,
+    changed: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let loops = cad_field(e, "loops")
+    let edited = changed.elems()
+    let it = loops.elems()
+    while it.next(loops) is .Some(path) {
+        let refs = cad_field(path, "boundaries")
+        if refs.len() != 1 { fail drawing_error("Expected one DXF boundary per loop") }
+        let first = refs.at(0) ?? fail drawing_error("Missing DXF loop boundary")
+        let h = dx_key(first.as_str() ?? "")
+        let j = d.handles.get_cloned(h) ?? fail drawing_error("Unknown DXF loop boundary")
+        let k = w.visible.get_cloned(h) ?? fail drawing_error("Missing DXF stretch boundary")
+        let space = if w.paper.get_cloned(h) is .Some(layout) {
+            le_node(cad_field(read, "layouts"), layout)?
+        } else { cad_field(read, "model") }
+        let b = le_node(cad_field(space, "entities"), k)?
+        if dx_key(cad_str(b, "handle")) != h { fail drawing_error("Mismatched DXF loop boundary") }
+        w.steps += b.raw_bytes().len
+        if w.steps > RW_DXF_OUTPUT || cad_str(b, "kind") != "polyline" || !xf_same(path, b)? {
+            fail drawing_error("DXF loop does not match its boundary")
+        }
+        let after = edited.next(changed) ?? fail drawing_error("Missing DXF stretched loop")
+        if xf_same(after, b)? { let _ = w.unchanged.insert("$i/$j") }
+    }
+}
+
+priv fn rw_dxf_moving_links(d: RwDxfDoc, r: RwDxfRecord, mut w: RwDxfWork) fails { DrawingError } {
+    let open = false
+    for g in r.groups {
+        if g.code == 1001 { break }
+        if g.code == 102 {
+            if !open && g.text.trim() == "{ACAD_REACTORS" { open = true }
+            else if open && g.text.trim() == "}" { open = false }
+            else { fail drawing_error("Unsupported DXF entity extension dictionary") }
+        } else if open {
+            let target = d.handles.get_cloned(dx_key(g.text.trim())) ?? fail drawing_error("Missing DXF reactor")
+            if g.code != 330 || !rw_dxf_supported_reactor(d.records[target], r.handle, mut w)? { fail drawing_error("Unsupported DXF entity reactor") }
+        }
+    }
+    if open { fail drawing_error("Incomplete DXF entity reactor") }
+}
+
+priv fn rw_dxf_supported_reactor(target: RwDxfRecord, h: str, mut w: RwDxfWork) -> bool fails { DrawingError } {
+    if target.kind != "LEADER" { return target.kind == "HATCH" }
+    w.steps += target.end-target.start
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF leader references") }
+    dx_key(rw_dxf_get(target, 340)) == h
+}
+
+// A LEADER stores its annotation separately. The pointer can be present
+// even with no annotation (type 3), in which case it is not a pair.
+priv fn rw_dxf_leader_pair(d: RwDxfDoc, i: u64, w: RwDxfWork) fails { DrawingError } {
+    let r = d.records[i]
+    if dx_num(rw_dxf_get(r, 73, "3")) == 3.0 { return }
+    let h = dx_key(rw_dxf_get(r, 340))
+    let other = d.handles.get_cloned(h) ?? return
+    if (w.copied.get_cloned(i) ?? 0) != (w.copied.get_cloned(other) ?? 0) {
+        fail drawing_error("Copy the DXF leader and its note together")
+    }
+    if (w.moves.get_cloned(i) ?? 0) != (w.moves.get_cloned(other) ?? 0) ||
+        w.moved.contains(i) != w.moved.contains(other) {
+        fail drawing_error("Move the DXF leader and its note together")
+    }
+}

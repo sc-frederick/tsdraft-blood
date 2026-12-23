@@ -1,0 +1,106 @@
+// The builder takes a copy of the color before it reads coordinates.
+// Stroke resolution happens later, when the view is known. Between those
+// steps a caller's getter can change the options or throw.
+namespace tsdraft
+
+priv fn ab_ink(n: std.json.DocNode) -> str fails { DrawingError } {
+    let o = n.get("options") ?? fail drawing_error("Missing color options")
+    ab_options(o,["color","transparency"])?
+    let version = cad_str(n,"dxf")
+    author_choice("DXF",version,["R12","R2018"])?
+    let out = DxJson {}
+    for key in ["color","transparency"] {
+        if o.get(key) is .Some(v) {
+            if !lint_color(v,key=="transparency") { fail drawing_error("Invalid entity $key") }
+            if v.as_str()==.Some("ByLayer") { continue }
+            if version=="R12" { fail drawing_error("Explicit $key requires R2018") }
+            // Keep -0 in RGB channels and explicit zero transparency.
+            out.put(key,standard_raw(v))
+        }
+    }
+    out.json()
+}
+
+priv fn ab_weight(value: std.json.DocNode) -> Lineweight fails { DrawingError } {
+    if value.as_str() is .Some(name) {
+        if name=="ByLayer" { return .ByLayer }
+        if name=="ByBlock" { return .ByBlock }
+        if name=="Default" { return .Default }
+        fail drawing_error("Invalid lineweight")
+    }
+    .Mm(value.as_f64() ?? fail drawing_error("Expected millimetres"))
+}
+
+priv fn ab_stroke(n: std.json.DocNode) -> str fails { DrawingError } {
+    let o = n.get("options") ?? fail drawing_error("Missing stroke options")
+    let standard = cad_str(n,"op")=="penStroke"
+    if standard {
+        ab_options(o,["linetypeScale","linetype","lineweight","pen"])?
+        if cad_str(n,"dxf")!="R2018" || (o.get("linetype") is .Some(v) && !v.is_str()) {
+            fail drawing_error("A standard supplies its own linetypes")
+        }
+    } else { ab_options(o,["linetypeScale","linetype","lineweight"])? }
+    let d = DrawingBuilder.new(DrawingOptions { dxf:cad_str(n,"dxf") })?
+    let binding = ab_line_binding(mut d,o)?
+    let out = "{"
+    if o.get("linetypeScale") is .Some(value) {
+        let scale = value.as_f64() ?? fail drawing_error("Invalid linetypeScale")
+        author_field(mut out,"linetypeScale",author_scale(d,scale)?)
+    }
+    if o.get("linetype") is .Some(value) {
+        author_field(mut out,"linetype",author_linetype(d,ab_line_name(value)?)?)
+    }
+    if o.get("pen") is .Some(pen) {
+        // The caller looks up the pen by the standard's case-folded id.
+        if !pen.is_str() || o.get("lineweight").is_some() { fail drawing_error("Expected a pen alone") }
+        let weight = n.get("penWeight") ?? fail drawing_error("Unknown pen")
+        let _ = author_weight(weight.as_f64() ?? fail drawing_error("Invalid pen"))?
+        author_field(mut out,"lineweight",standard_raw(weight))
+    } else if o.get("lineweight") is .Some(value) {
+        let weight = ab_weight(value)?
+        if standard && !(weight is .ByLayer || weight is .ByBlock) { fail drawing_error("Expected a standard pen") }
+        author_field(mut out,"lineweight",author_lineweight(d,weight)?)
+    }
+    out.push("}")
+    ab_line_reply(n,mut binding,move out)?
+}
+
+// Older callers accept only a finished layer or stroke. Never hand them a
+// reference that still needs the current drawing's linetype table.
+priv fn ab_line_reply(n: std.json.DocNode, mut binding: DxJson, move record: str) -> str fails { DrawingError } {
+    if !cad_bool(n,"bind") {
+        if !binding.fields.is_empty() { fail drawing_error("Needs the linetype registry") }
+        return move record
+    }
+    binding.put("fields",record)
+    binding.json()
+}
+
+priv fn ab_line_name(line: std.json.DocNode) -> str fails { DrawingError } {
+    if line.as_str() is .Some(name) { return name }
+    if line.is_object() { return lint_str(line,"name") }
+    fail drawing_error("Expected a linetype name or definition")
+}
+
+// The single-command builder sees only the requested line. A reply that
+// carries a reference or definition is provisional until the live host
+// resolves it in its own table. In particular the table may already carry
+// another spelling of the name, or a conflicting definition.
+priv fn ab_line_binding(mut d: DrawingBuilder, o: std.json.DocNode) -> DxJson fails { DrawingError } {
+    let out = DxJson {}
+    let line = o.get("linetype") ?? return out
+    let name = ab_line_name(line)?
+    let key = author_key(name)
+    if line.is_object() {
+        out.put("definition",ab_definition(line,false)?)
+    } else {
+        if rule_builtin(key) { return out }
+        let log = LintLog { diagnostics:[] }
+        let k = rule_name(name,mut log)
+        let issue = rule_name_problem(name,k,RULE_LINE_NAME,false)
+        if !log.complete || !issue.is_empty() { fail drawing_error("Invalid linetype name") }
+        out.text("reference",name)
+    }
+    d.names.insert("linetypes/$key",name)
+    move out
+}

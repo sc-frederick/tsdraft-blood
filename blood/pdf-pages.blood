@@ -1,0 +1,181 @@
+namespace tsdraft
+
+priv const PDF_INPUT: u64 = 134_217_728
+
+priv struct PdfBoxes {
+    priv media: PdfValue = PdfValue {},
+    priv crop: PdfValue = PdfValue {},
+    priv rotate: PdfValue = PdfValue {},
+}
+
+priv struct PdfBranch {
+    priv kids: PdfValue,
+    priv next: u64 = 0,
+    priv boxes: PdfBoxes,
+}
+
+@derive(Copy)
+priv struct PdfRect {
+    priv x0: f64,
+    priv y0: f64,
+    priv x1: f64,
+    priv y1: f64,
+}
+
+priv fn pdf_box(mut f: PdfFile, data: [u8], box: PdfValue) -> Option<PdfRect> {
+    if box.kind != .Array || box.count != 4 { return .None }
+    let xy = [0.0f64; 4]
+    for i in 0..4 {
+        let item = f.a.values[box.start+i]
+        let v = pdf_resolve(mut f, data, item)
+        if v.kind != .Number { return .None }
+        xy[i] = v.number
+    }
+    .Some(PdfRect {
+        x0: xy[0].min(xy[2]), y0: xy[1].min(xy[3]),
+        x1: xy[0].max(xy[2]), y1: xy[1].max(xy[3])
+    })
+}
+
+priv fn pdf_measure(mut f: PdfFile, data: [u8], page: PdfValue, boxes: PdfBoxes) -> Option<(f64, f64)> {
+    let media = pdf_box(mut f, data, boxes.media) ?? return .None
+    if pdf_box(mut f, data, boxes.crop) is .Some(crop) {
+        let cut = PdfRect {
+            x0: media.x0.max(crop.x0), y0: media.y0.max(crop.y0),
+            x1: media.x1.min(crop.x1), y1: media.y1.min(crop.y1)
+        }
+        if cut.x1 > cut.x0 && cut.y1 > cut.y0 { media = cut }
+    }
+    let unit = pdf_param(mut f, data, page, .UserUnit, false, 0)
+    let scale = if unit.kind == .Number && unit.number > 0.0 { unit.number } else { 1.0 }
+    let width = (media.x1-media.x0)/72.0*scale
+    let height = (media.y1-media.y0)/72.0*scale
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) { return .None }
+    if boxes.rotate.kind == .Number && boxes.rotate.number.abs().rem_euclid(180.0) == 90.0 {
+        return .Some((height, width))
+    }
+    .Some((width, height))
+}
+
+priv fn pdf_inherit(mut f: PdfFile, data: [u8], node: PdfValue, key: PdfName, above: PdfValue) -> PdfValue {
+    let v = pdf_param(mut f, data, node, key, false, 0)
+    if v.kind == .Null || v.kind == .Missing { above } else { v }
+}
+
+// Count leaves in document order. /Count may be stale after an incremental
+// edit. The explicit stack holds only the path to the current page.
+priv fn pdf_walk(mut f: PdfFile, data: [u8], wanted: u64) -> Option<(f64, f64)> {
+    let root = f.root
+    let catalog = pdf_resolve(mut f, data, root)
+    if catalog.kind != .Dict { return .None }
+    let next = pdf_get(f.a, catalog, .Pages)
+    let entered: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    let path: Vec<PdfBranch> = []
+    let left = wanted
+    let above = PdfBoxes {}
+    while !f.a.stopped {
+        if next.kind == .Reference {
+            if entered.contains(next.start) { return .None }
+            entered.insert(next.start, true)
+        }
+        let node = pdf_resolve(mut f, data, next)
+        if node.kind != .Dict { f.broken = true; return .None }
+        let boxes = PdfBoxes {
+            media: pdf_inherit(mut f, data, node, .MediaBox, above.media),
+            crop: pdf_inherit(mut f, data, node, .CropBox, above.crop),
+            rotate: pdf_inherit(mut f, data, node, .Rotate, above.rotate)
+        }
+        let kind = pdf_param(mut f, data, node, .Type, false, 0)
+        let children = pdf_get(f.a, node, .Kids)
+        let branch = if kind.kind == .Name { kind.name == .Pages } else { children.kind != .Missing }
+        if branch {
+            let kids = pdf_resolve(mut f, data, children)
+            if kids.kind != .Array { f.broken = true; return .None }
+            if path.len() >= PDF_DEPTH || !pdf_charge(mut f.a, kids.count) { return .None }
+            path.push(PdfBranch { kids, boxes })
+        } else {
+            left -= 1
+            if left == 0 { return pdf_measure(mut f, data, node, boxes) }
+        }
+        loop {
+            if path.is_empty() { return .None }
+            let top = path.len()-1
+            let kids = path[top].kids
+            let index = path[top].next
+            if index < kids.count {
+                next = f.a.values[kids.start+index]
+                path[top].next += 1
+                above = PdfBoxes { media: path[top].boxes.media, crop: path[top].boxes.crop, rotate: path[top].boxes.rotate }
+                break
+            }
+            let _ = path.pop() ?? return .None
+        }
+    }
+    .None
+}
+
+priv fn pdf_attempt(data: [u8], page: u64, scan: bool) -> (Option<(f64, f64)>, bool) {
+    let f = PdfFile { a: PdfArena { remaining: 4*data.len()+1_048_576 } }
+    let found = if scan { pdf_scan(mut f, data) } else { pdf_table(mut f, data) }
+    if !found { return (.None, true) }
+    let result = pdf_walk(mut f, data, page)
+    if f.a.stopped { return (.None, f.broken) }
+    (result, f.broken)
+}
+
+/// Displayed width and height in inches of a one-based underlay page.
+/// Each attempt allows 128 MiB of input, 64 MiB inflated, a million
+/// objects and a 256-level page tree. A scan keeps up to 262,144 headers.
+/// A missing or unreadable page has no size. Retry by object headers only
+/// if the cross-reference was broken and the first read found no size.
+pub fn pdf_page_size(data: [u8], page: u64) -> Option<(f64, f64)> {
+    if page == 0 || page > 9007199254740991 || data.len() > PDF_INPUT { return .None }
+    let prefix = data[0..std.num.min(1024u64, data.len())]
+    for i in 0..prefix.len() {
+        if prefix[i] == '%' && pdf_matches(prefix, i, b"%PDF-") {
+            let (size, broken) = pdf_attempt(data, page, false)
+            if !broken || size.is_some() { return size }
+            let (recovered, _) = pdf_attempt(data, page, true)
+            return recovered
+        }
+    }
+    .None
+}
+
+/// LE u64 page followed by PDF bytes. Return two LE doubles or zero.
+@export("tsdraft_pdf_pages")
+pub fn pdf_pages(input: [u8], mut out: [u8]) -> u32 {
+    if input.len() < 8 || out.len() < 16 { return 0 }
+    let page = std.bytes.load_u64_le(input, 0)
+    let (w, h) = pdf_page_size(input[8..], page) ?? return 0
+    std.bytes.store_u64_le_slice(mut out, 0, w.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 8, h.to_bits())
+    16
+}
+
+test "underlay pages, clipping, units, rotation and short ABI buffers" {
+    let data = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages << /Kids [ << /MediaBox [0 0 612 792] >> << /UserUnit 2 >> ] /Rotate -90 /MediaBox [0 0 1224 792] /CropBox [0 0 720 900] >> >> endobj"
+    let .Some(pair) = pdf_page_size(data, 1) else { assert false; return }
+    let (w, h) = pair
+    assert w == 11.0 && h == 8.5
+    assert pdf_page_size(data, 0).is_none() && pdf_page_size(data, 3).is_none()
+    let input = std.bytes.Bytes.new()
+    input.push_u64_le(2)
+    input.push_bytes(data)
+    let out = [0u8; 16]
+    assert pdf_pages(input.view_of(), mut out[0..15]) == 0
+    assert pdf_pages(data[0..7], mut out) == 0
+    assert pdf_pages(input.view_of(), mut out) == 16
+    assert std.bytes.load_u64_le(out, 0) == 22.0f64.to_bits()
+    assert std.bytes.load_u64_le(out, 8) == 20.0f64.to_bits()
+}
+
+test "a scanned PDF catalog resolves page tree references" {
+    let data = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Kids [] >> endobj"
+    let f = PdfFile { a: PdfArena { remaining: 1024 } }
+    assert !pdf_table(mut f, data)
+    assert pdf_scan(mut f, data)
+    let pages = pdf_get(f.a, f.root, .Pages)
+    let tree = pdf_resolve(mut f, data, pages)
+    assert pdf_get(f.a, tree, .Kids).kind == .Array
+}

@@ -1,0 +1,232 @@
+// The temporary writer gives every space a private set of handles. Allocate
+// the final handles by phase across all spaces before writing any reference.
+namespace tsdraft
+
+priv struct RwDxfScene {
+    priv source: RwDxfDoc,
+    priv geometry: str,
+    priv paper: bool,
+    priv handles: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv names: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv added: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv records: Vec<u64> = [],
+    priv at: Vec<u64> = [],
+    priv ids: Vec<str> = [],
+    priv starts: std.BTreeMap<str, GeoPoint> = std.BTreeMap.new(),
+    priv files: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv marks: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+priv struct RwDxfRegistry {
+    priv made: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv high: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv counts: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv classes: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv reactors: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv more: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+priv const RW_DXF_TABLES: str = "LAYER LTYPE STYLE DIMSTYLE APPID BLOCK_RECORD VPORT VIEW UCS"
+
+priv fn rw_dxf_anon(name: str) -> str {
+    if name.len() < 3 || name.byte(0) != '*' || !std.text.is_ascii_alpha(name.byte(1)) { return "" }
+    for i in 2..name.len() { if !std.text.is_ascii_digit(name.byte(i)) { return "" } }
+    name[0..2].clone()
+}
+
+priv fn rw_dxf_include(mut scene: RwDxfScene, index: u64, at: u64, handle: str) fails { DrawingError } {
+    if at == RW_DXF_NONE || !scene.added.insert(index) { fail drawing_error("Ambiguous DXF addition destination") }
+    if !handle.is_empty() {
+        let h = scene.source.records[index].handle
+        if h.is_empty() || scene.handles.contains(h) { fail drawing_error("Ambiguous generated DXF handle") }
+        scene.handles.insert(h.clone(), handle.clone())
+    }
+    scene.records.push(index)
+    scene.at.push(at)
+}
+
+priv fn rw_dxf_prepare(d: RwDxfDoc, mut registry: RwDxfRegistry) fails { DrawingError } {
+    for r in d.records {
+        if r.section == "CLASSES" && r.kind == "CLASS" { let _ = registry.classes.insert(rw_dxf_get(r, 1)) }
+        if r.section != "TABLES" || r.kind != "BLOCK_RECORD" { continue }
+        let name = rw_dxf_get(r, 2).ascii_upper_str()
+        let prefix = rw_dxf_anon(name)
+        if prefix.is_empty() { continue }
+        let n = std.num.parse_u64(name[2..name.len()]) ?? fail drawing_error("Invalid anonymous block number")
+        if n >= 9007199254740991 { fail drawing_error("DXF block numbers exhausted") }
+        if n > (registry.high.get_cloned(prefix) ?? 0) { registry.high.insert(move prefix, n) }
+    }
+}
+
+priv fn rw_dxf_count(mut registry: RwDxfRegistry, kind: str) {
+    let n = registry.counts.get_cloned(kind) ?? 0
+    registry.counts.insert(kind.clone(), n+1)
+}
+
+priv fn rw_dxf_blocks(d: RwDxfDoc, mut scene: RwDxfScene, mut reg: RwDxfRegistry, mut w: RwDxfWork) fails { DrawingError } {
+    let fresh: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..scene.source.records.len() {
+        let r = scene.source.records[i]
+        if r.kind != "BLOCK_RECORD" || r.section != "TABLES" { continue }
+        let key = rw_dxf_get(r, 2).ascii_upper_str()
+        if key == "*MODEL_SPACE" || key.starts_with("*PAPER_SPACE") { continue }
+        let prefix = rw_dxf_anon(key)
+        let id = "BLOCK_RECORD:$key"
+        if !prefix.is_empty() {
+            let n = (reg.high.get_cloned(prefix) ?? 0)+1
+            reg.high.insert(prefix.clone(), n)
+            scene.names.insert(key.clone(), "$prefix$n")
+        } else if d.tables.get_cloned(id) is .Some(j) {
+            scene.handles.insert(r.handle.clone(), d.records[j].handle.clone())
+            continue
+        } else if reg.made.get_cloned(id) is .Some(h) {
+            scene.handles.insert(r.handle.clone(), move h)
+            continue
+        }
+        fresh.insert(r.handle.clone(), i)
+    }
+    let take = false
+    for i in 0..scene.source.records.len() {
+        let r = scene.source.records[i]
+        if r.section != "BLOCKS" { continue }
+        if r.kind == "BLOCK" {
+            let j = fresh.get_cloned(r.owner) ?? continue
+            let h = rw_dxf_take(mut w, d)?
+            let name = rw_dxf_get(r, 2).ascii_upper_str()
+            if !name.starts_with("*") { reg.made.insert("BLOCK_RECORD:$name", h.clone()) }
+            let at = d.table_ends.get_cloned("BLOCK_RECORD") ?? fail drawing_error("Missing DXF block table")
+            rw_dxf_include(mut scene, j, at, h)?
+            rw_dxf_count(mut reg, "BLOCK_RECORD")
+            take = true
+        }
+        if !take { continue }
+        if r.kind == "ENDBLK" { take = false }
+        rw_dxf_include(mut scene, i, d.blocks, rw_dxf_take(mut w, d)?)?
+    }
+    if take { fail drawing_error("Incomplete generated DXF block") }
+}
+
+priv fn rw_dxf_tables(d: RwDxfDoc, mut scene: RwDxfScene, kind: str, mut reg: RwDxfRegistry, mut w: RwDxfWork) fails { DrawingError } {
+    for i in 0..scene.source.records.len() {
+        let r = scene.source.records[i]
+        if r.section != "TABLES" || r.kind != kind { continue }
+        let name = rw_dxf_get(r, 2).ascii_upper_str()
+        let key = if kind == "DIMSTYLE" && name == RW_DXF_STANDARD { "DIMSTYLE:STANDARD" } else { "$kind:$name" }
+        if d.tables.get_cloned(key) is .Some(j) {
+            scene.handles.insert(r.handle.clone(), d.records[j].handle.clone())
+        } else if kind == "TABLE" {
+            fail drawing_error("Missing DXF table $name")
+        } else if reg.made.get_cloned(key) is .Some(h) {
+            scene.handles.insert(r.handle.clone(), move h)
+        } else {
+            let at = d.table_ends.get_cloned(kind) ?? fail drawing_error("Missing DXF table end $kind")
+            let h = rw_dxf_take(mut w, d)?
+            rw_dxf_include(mut scene, i, at, h)?
+            reg.made.insert(move key, move h)
+            rw_dxf_count(mut reg, kind)
+        }
+    }
+}
+
+priv fn rw_dxf_emit(d: RwDxfDoc, scene: RwDxfScene, reg: RwDxfRegistry, mut w: RwDxfWork) fails { DrawingError } {
+    for i in 0..scene.records.len() {
+        let r = scene.source.records[scene.records[i]]
+        let at = scene.at[i]
+        if r.kind == "INSERT" {
+            let block = rw_dxf_get(r, 2).ascii_upper_str()
+            if d.tables.get_cloned("BLOCK_RECORD:$block") is .Some(index) {
+                let h = scene.handles.get_cloned(r.handle) ?? fail drawing_error("Missing DXF insert handle")
+                rw_dxf_list_insert(d, index, h, mut w)?
+            }
+        }
+        let body = ""
+        let links = false
+        for g in r.groups {
+            if g.code == 102 && (r.kind == "IMAGEDEF" || r.kind == "PDFDEFINITION") {
+                if links && g.text.trim() == "}" {
+                    let own = scene.handles.get_cloned(r.handle) ?? fail drawing_error("Missing DXF media definition")
+                    if reg.reactors.get_view(own) is .Some(extra) { body.push(extra) }
+                }
+                links = g.text.trim() == "{ACAD_REACTORS"
+            }
+            let c = g.code
+            if c == 5 || c == 105 || rw_dxf_ref(c) {
+                let original = dx_key(g.text.trim())
+                if original != "0" {
+                    let mapped = scene.handles.get_cloned(original) ?? fail drawing_error("Unmapped DXF ${r.kind} reference $original")
+                    if mapped.is_empty() { fail drawing_error("Missing destination DXF handle") }
+                    body.push(rw_dxf_pair(c, mapped, d.eol))
+                    continue
+                }
+            }
+            if (c == 10 || c == 20) && scene.starts.get_cloned(r.handle) is .Some(start) {
+                let v = if c == 10 { start.x } else { start.y }
+                body.push(rw_dxf_pair(c, rw_dxf_decimal(v)?, d.eol))
+                continue
+            }
+            if c == 3 && r.kind.ends_with("DIMENSION") && g.text == RW_DXF_STANDARD {
+                body.push(rw_dxf_pair(c, "Standard", d.eol))
+                continue
+            }
+            if c == 2 || c == 3 {
+                if scene.names.get_cloned(g.text.trim().ascii_upper_str()) is .Some(label) {
+                    body.push(rw_dxf_pair(c, label, d.eol))
+                    continue
+                }
+            }
+            body.push(rw_dxf_pair(c, g.text, d.eol))
+            if scene.paper && r.section == "ENTITIES" && c == 100 && g.text == "AcDbEntity" {
+                body.push(rw_dxf_pair(67, "1", d.eol))
+            }
+        }
+        if scene.marks.get_view(r.handle) is .Some(mark) { body.push(mark) }
+        if r.kind == "DICTIONARY" {
+            let id = scene.handles.get_cloned(r.handle) ?? fail drawing_error("Missing DXF dictionary handle")
+            if reg.more.get_view(id) is .Some(extra) { body.push(extra) }
+        }
+        rw_dxf_put(mut w.plan, at, at, body)?
+    }
+}
+
+priv fn rw_dxf_finish_spaces(d: RwDxfDoc, read: std.json.DocNode, mut scenes: Vec<RwDxfScene>, name: str, mut a: RwDxfNew, mut w: RwDxfWork) fails { DrawingError } {
+    if scenes.is_empty() { return }
+    let reg = RwDxfRegistry {}
+    if w.copy_count != 0 {
+        reg = move w.copy_registry
+        w.copy_registry = RwDxfRegistry {}
+        reg.counts.insert("BLOCK_RECORD",w.copy_count)
+        w.copy_count = 0
+    } else { rw_dxf_prepare(d, mut reg)? }
+    for i in 0..scenes.len() {
+        rw_dxf_blocks(d, mut scenes[i], mut reg, mut w)?
+        rw_dxf_tables(d, mut scenes[i], "TABLE", mut reg, mut w)?
+    }
+    for table in RW_DXF_TABLES.split(" ") {
+        if table == "BLOCK_RECORD" { continue }
+        for i in 0..scenes.len() { rw_dxf_tables(d, mut scenes[i], table, mut reg, mut w)? }
+    }
+    let files = RwDxfMedia {}
+    let indexed = false
+    for i in 0..scenes.len() {
+        let text = std.mem.take(mut scenes[i].geometry)
+        let geometry = read_json(text)?
+        let root = geometry.root()
+        if cad_count(root, "images") != 0 || cad_count(root, "underlays") != 0 {
+            if !indexed { rw_dxf_media_index(read, mut files); indexed = true }
+            let labels = rw_dxf_media_names(root, mut files, mut w)?
+            scenes[i].files = move labels
+        }
+        rw_dxf_objects(d, mut scenes[i], mut reg, mut w)?
+        rw_dxf_marks(d, mut scenes[i], root, name, mut a, read, w.styles)?
+    }
+    for table in RW_DXF_TABLES.split(" ") {
+        let count = reg.counts.get_cloned(table) ?? continue
+        let i = d.tables.get_cloned("TABLE:$table") ?? fail drawing_error("Missing DXF table $table")
+        rw_dxf_metadata(d.records[i])?
+        let j = rw_dxf_find(d.records[i], 70)
+        if j == RW_DXF_NONE { fail drawing_error("Missing DXF table count") }
+        let g = d.records[i].groups[j]
+        rw_dxf_set(mut w.plan, g, rw_dxf_number(g)?+count.to_f64())?
+    }
+    for scene in scenes { rw_dxf_emit(d, scene, reg, mut w)? }
+}

@@ -1,0 +1,162 @@
+namespace tsdraft
+
+priv fn author_callout_text(mut o: DxJson, id: str, lines: [str], most: Option<u64>) fails { DrawingError } {
+    if id.len() > 16384 { fail drawing_error("Callout id exceeds 16 KiB") }
+    o.text("id",id)
+    o.put("text",sdk_strings(lines,1000,1048576)?)
+    if most is .Some(n) { o.put("maxLines","$n") }
+}
+
+priv fn author_callout_size(mut o: DxJson, key: str, size: Option<f64>) fails { DrawingError } {
+    if size is .Some(v) { o.put(key,author_number(v)?) }
+}
+
+priv fn author_callout_path(d: DrawingBuilder, points: Vec<Point>) -> str fails { DrawingError } {
+    // Let the search report the per-note point count error before encoding
+    // an unbounded list. It reads neither coordinate of an overlong path.
+    if points.len() > 1000 { return "[]" }
+    author_vec_point(d,points)?
+}
+
+priv fn author_label(d: DrawingBuilder, l: Label) -> str fails { DrawingError } {
+    let o = DxJson {}
+    author_callout_text(mut o,l.id,l.text,l.max_lines)?
+    o.text("kind","label")
+    o.put("textHeight",author_number(l.text_height)?)
+    o.put("within",author_number(l.within)?)
+    if l.text_style is .Some(name) { o.text("textStyle",name) }
+    if l.layer is .Some(name) { o.text("layer",name) }
+    match l.anchor {
+        .Near(p) => o.put("near",author_point(p)?),
+        .Rotated(p,angle) => { o.put("near",author_point(p)?); o.put("rotation",author_number(angle)?) },
+        .Along(path) => {
+            o.put("along",author_callout_path(d,path.points)?)
+            o.text("turn",match path.turn { .Level => "level", .Along => "along", .Either => "either" })
+            o.flag("nearest",path.nearest)
+            o.flag("onPath",path.on_path)
+        }
+    }
+    o.json()
+}
+
+// Resolve a standard's model-space style in the declared view. A role
+// overriding the style sets paper height, scaled by the style just once.
+priv fn author_callout_style(mut d: DrawingBuilder, c: Callout, mut o: DxJson) fails { DrawingError } {
+    if d.standard.is_none() {
+        o.text("style",c.style)
+        if c.view is .Some(view) { o.text("view",view) }
+        if c.role is .Some(role) { o.text("role",role) }
+        if c.text_style is .Some(name) { o.text("textStyle",name) }
+        author_callout_size(mut o,"textHeight",c.text_height)?
+        return
+    }
+    let id = c.view ?? fail drawing_error("A leader of model space under a standard names the view it is read in, whose scale sizes its style: give it view, which view() returns")
+    let v = author_declared_view(d,id)?
+    let name = d.standard_leader_style(v.id,c.style)?
+    o.text("style",name)
+    // A placed leader is ready to draw with its resolved definition. The
+    // public placement JSON also preserves the caller's style id and view.
+    let view = DxJson {}
+    view.text("id",v.id)
+    view.text("label",v.label)
+    view.text("scale",v.scale)
+    view.num("ratio",v.ratio)
+    let source = DxJson {}
+    source.put("view",view.json())
+    source.text("style",c.style)
+    if c.role is .Some(role) { source.text("role",role) }
+    o.put("_source",source.json())
+    if c.text_height.is_some() || c.text_style.is_some() {
+        fail drawing_error("Under a standard a leader's note takes its text style and height from a role: give it role, in place of textStyle and textHeight")
+    }
+    if c.role is .Some(role) {
+        let (_,entry) = author_standard_entry(d,"leaderStyles",c.style)?
+        let spec = read_json(entry)?
+        if standard_key("textRoles",role) != standard_key("textRoles",cad_str(spec.root(),"role")) {
+            let (text,h) = author_role(mut d,role)?
+            o.text("textStyle",text)
+            o.put("textHeight",author_number(h)?)
+        }
+    }
+}
+
+priv fn author_callout(mut d: DrawingBuilder, c: Callout) -> str fails { DrawingError } {
+    let o = DxJson {}
+    author_callout_text(mut o,c.id,c.text,c.max_lines)?
+    match c.target {
+        .To(p) => o.put("to",author_point(p)?),
+        .Within(p,r) => { o.put("to",author_point(p)?); o.put("within",author_number(r)?) },
+        .Along(points) => o.put("along",author_callout_path(d,points)?)
+    }
+    if c.side is .Some(side) { o.text("side",side) }
+    author_callout_size(mut o,"width",c.width)?
+    author_callout_size(mut o,"arrowSize",c.arrow_size)?
+    author_callout_size(mut o,"landing",c.landing)?
+    author_callout_size(mut o,"gap",c.gap)?
+    author_callout_size(mut o,"reachInches",c.reach_inches)?
+    author_callout_style(mut d,c,mut o) catch {
+        DrawingError { message } => o.text("_problem",message)
+    }
+    o.json()
+}
+
+priv fn author_callout_pages(files: Map<str,Map<str,Point>>) -> str fails { DrawingError } {
+    let sizes = DxJson {}
+    let remaining: u64 = 4096
+    if files.len() > remaining { fail drawing_error("Too many underlay files") }
+    for path in files.keys_view() {
+        let pages = files.get_view(path) ?? fail drawing_error("Missing underlay pages")
+        if pages.len() > remaining || path.len() > 16384 { fail drawing_error("Underlay page table exceeds the limit") }
+        remaining -= pages.len()
+        let rows = DxJson {}
+        for name in pages.keys_view() {
+            let size = pages.get_view(name) ?? fail drawing_error("Missing page size")
+            if name.len() > 4096 || size.x <= 0.0 || size.y <= 0.0 { fail drawing_error("Invalid underlay page size") }
+            rows.put(name,author_point(size)?)
+        }
+        sizes.put(path,rows.json())
+        if sizes.fields.len() > 4194304 { fail drawing_error("Page sizes exceed 4 MiB") }
+    }
+    sizes.json()
+}
+
+priv fn author_callouts(mut d: DrawingBuilder, file: ReadDrawing, requests: [Placeable],
+    options: CalloutOptions, refs: ReadReferences, overlay: bool = true) -> CalloutReport from {} fails { DrawingError } {
+    author_modern(d,"Callouts")?
+    if !d.space.name.is_empty() { fail drawing_error("Draw callouts in model space, outside a block or layout") }
+    sdk_require_geometry(file)?
+    if requests.len() > 1000 { fail drawing_error("callouts: a list of at most 1000") }
+    let unit = sdk_units(file.summary().units_code)
+    if !unit.is_empty() && unit != d.units { fail drawing_error("units: the builder draws in ${d.units}, and the file is in $unit") }
+    let config = DxJson {}
+    config.text("units",d.units)
+    config.put("ratio",author_number(options.ratio)?)
+    config.flag("tryLongerReaches",options.try_longer_reaches)
+    config.flag("drawNoPlot",options.draw_no_plot)
+    let layers = options.leader_layers.clone()
+    if options.mode is .Lines(layer) {
+        if layer is .Some(name) { layers.push(name.clone()) }
+    }
+    config.put("leaderLayers",sdk_strings(layers,1000,16384)?)
+    if !options.page_sizes.is_empty() { config.put("pageSizes",author_callout_pages(options.page_sizes)?) }
+    if !sdk_refs_empty(refs) { config.put("xrefs",sdk_refs_json(refs)) }
+    let batch = "["
+    for request in requests {
+        let row = match request {
+            .Callout(c) => author_callout(mut d,c)?,
+            .Label(l) => author_label(d,l)?
+        }
+        if batch.len() > 1 { batch.push(",") }
+        if batch.len()+row.len()+1 > DRAWING_JSON_LIMIT { fail drawing_error("Callout requests exceed 64 MiB") }
+        batch.push(row)
+    }
+    batch.push("]")
+    if overlay { config.put("drawing",d.build()?) }
+    let list = read_json(batch)?
+    let settings = read_json(config.json())?
+    let raw = call_place(file.data,list,settings,overlay,!(options.mode is .Multileader))?
+    let result = read_json(raw)?
+    let items = author_placements(d,result.root(),list.root(),requests)?
+    if overlay { author_apply_callouts(mut d,requests,items,options.mode)? }
+    CalloutReport { items:move items,raw:move raw }
+}

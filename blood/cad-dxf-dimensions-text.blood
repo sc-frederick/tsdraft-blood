@@ -1,0 +1,300 @@
+namespace tsdraft
+
+// Where a linear or aligned dimension runs. A dimension with a placed text is
+// laid out from the numbers the file will hold, since that text can stand
+// exactly on a boundary where the marks turn. What it measures always comes
+// from the rounded points.
+priv struct CadCourse {
+    priv from: GeoPoint,
+    priv to: GeoPoint,
+    priv angle: f64,
+    priv value: f64,
+    priv along: GeoPoint,
+    priv across: GeoPoint,
+    // The way the points are projected onto the line: across, or for a placed
+    // text on a quarter turn the same way before its cosine is taken as zero.
+    priv square: GeoPoint,
+    priv definition: GeoPoint,
+}
+
+// The line between the feet of the extension lines, and the way the text reads.
+priv struct CadSpan {
+    priv first: GeoPoint,
+    priv second: GeoPoint,
+    priv middle: GeoPoint,
+    priv run: GeoPoint,
+    priv above: GeoPoint,
+    priv quarter: GeoPoint,
+    // Across the line, away from the points measured.
+    priv away: GeoPoint,
+    priv length: f64,
+}
+
+// What has to fit along the line, in the units of the dimension's space.
+priv struct CadFit {
+    priv size: f64,
+    priv gap: f64,
+    priv beyond: f64,
+    priv reach: f64,
+    priv width: f64,
+    priv half: f64,
+    priv tick: bool,
+    priv centered: bool,
+    priv outside: bool,
+    priv below: bool,
+    priv movement: str,
+}
+
+priv struct CadStrokes {
+    priv lines: Vec<(GeoPoint, GeoPoint)> = [],
+    priv leaders: Vec<(GeoPoint, GeoPoint)> = [],
+    priv outward: bool,
+    // The line between the marks, before the text stretches or breaks it.
+    priv span: (GeoPoint, GeoPoint),
+    // The point the file saves for the text, and the middle of the text as drawn.
+    priv saved: GeoPoint,
+    priv middle: GeoPoint,
+}
+
+// The older "leader" fit sets the movement as well.
+priv fn cad_text_move(e: std.json.DocNode, s: std.json.DocNode) -> str {
+    let usual = if cad_str(s, "textFit") == "leader" { "leader" } else { "line" }
+    cad_str(e, "textMove", cad_str(s, "textMove", usual))
+}
+
+// The way up from a text turned by `rotation`, whose own way along is `quarter`.
+priv fn cad_above(rotation: f64, quarter: GeoPoint) -> GeoPoint {
+    if rotation % 90.0 == 0.0 { return GeoPoint { x: -quarter.y, y: quarter.x } }
+    GeoPoint { x: -js_sin(rotation*CAD_RAD), y: js_cos(rotation*CAD_RAD) }
+}
+
+// The angle a linear dimension measures along, from 0 up to 360 as written.
+priv fn cad_linear_angle(angle: f64) -> f64 {
+    let turn = cad_round(author_turn(cad_round(angle)))
+    if turn == 360.0 { 0.0 } else { turn }
+}
+
+priv fn cad_course(e: std.json.DocNode, aligned: bool, movement: str) -> CadCourse fails { DrawingError } {
+    let a = cad_rounded(cad_point(e, "from"))
+    let b = cad_rounded(cad_point(e, "to"))
+    let from = a
+    let to = b
+    let placed = e.get("textAt").is_some()
+    if placed {
+        from = cad_held_point(e, "from")?
+        to = cad_held_point(e, "to")?
+    }
+    let length = js_hypot(to.x-from.x, to.y-from.y)
+    cad_positive(length, "dimension span")?
+    let angle = if aligned { js_atan2(b.y-a.y, b.x-a.x)/CAD_RAD } else { cad_linear_angle(cad_num(e, "angle")) }
+    let along = if aligned { GeoPoint { x: (to.x-from.x)/length, y: (to.y-from.y)/length } } else { cad_direction(angle) }
+    let across = GeoPoint { x: -along.y, y: along.x }
+    let square = across
+    if placed && angle % 90.0 == 0.0 {
+        let normal = ((if angle < 0.0 { angle+360.0 } else { angle })+90.0)*CAD_RAD
+        square = GeoPoint { x: js_cos(normal), y: js_sin(normal) }
+    }
+    let through = if placed && movement == "line" { cad_held_point(e, "textAt")? }
+        else if aligned { cad_shift(to, across, cad_round(cad_num(e, "offset"))) }
+        else { cad_rounded(cad_point(e, "line")) }
+    let foot = cad_shift(to, across, cad_dot(to, through, across))
+    let definition = if placed { GeoPoint { x: cad_held(foot.x)?, y: cad_held(foot.y)? } } else { cad_rounded(foot) }
+    let value = if aligned { js_hypot(b.x-a.x, b.y-a.y) } else { cad_dot(a, b, along).abs() }
+    CadCourse { from, to, angle, value, along, across, square, definition }
+}
+
+priv fn cad_radial_course(e: std.json.DocNode, diameter: bool) -> CadCourse fails { DrawingError } {
+    let from = cad_rounded(cad_point(e, "center"))
+    let to = cad_rounded(cad_point(e, "point"))
+    let value = js_hypot(to.x-from.x, to.y-from.y)
+    cad_positive(value, "dimension span")?
+    let along = GeoPoint { x: (to.x-from.x)/value, y: (to.y-from.y)/value }
+    let across = GeoPoint { x: -along.y, y: along.x }
+    CadCourse { from, to, angle: js_atan2(to.y-from.y, to.x-from.x)/CAD_RAD, value, along, across, square: across,
+        definition: if diameter { cad_rounded(cad_shift(from, along, -value)) } else { from } }
+}
+
+priv fn cad_span(c: CadCourse, rotation: f64) -> CadSpan {
+    let first = cad_shift(c.from, c.square, cad_dot(c.from, c.definition, c.across))
+    let second = cad_shift(c.to, c.square, cad_dot(c.to, c.definition, c.across))
+    let length = js_hypot(second.x-first.x, second.y-first.y)
+    let quarter = cad_direction(rotation)
+    CadSpan { first, second, length, quarter, above: cad_above(rotation, quarter),
+        run: if length > 0.0 { GeoPoint { x: (second.x-first.x)/length, y: (second.y-first.y)/length } } else { c.along },
+        middle: GeoPoint { x: (first.x+second.x)/2.0, y: (first.y+second.y)/2.0 },
+        away: if cad_dot(c.to, c.definition, c.across) >= 0.0 { c.across } else { GeoPoint { x: -c.across.x, y: -c.across.y } } }
+}
+
+priv fn cad_facing(f: CadSpan) -> bool { f.above.x*f.away.x + f.above.y*f.away.y > 0.0 }
+
+// An elbow must clear both a mark and the end of an extension line before a
+// leader is drawn to it.
+priv fn cad_leader_clearance(k: CadFit) -> f64 {
+    k.gap + std.f64.max(k.size, k.beyond+k.half)
+}
+
+// How far a text moved off the line stands from it. On the far side, which
+// faces the points measured, the text needs its whole height again.
+priv fn cad_text_rise(k: CadFit, facing: bool) -> f64 {
+    std.f64.max(k.size, k.beyond + 1.5*k.gap + (if facing { k.half } else { 3.0*k.half }))
+}
+
+// Whether the text moves out, and whether the marks turn outward.
+priv fn cad_text_fit(k: CadFit, span: f64) -> (bool, bool) {
+    let arrows = 2.0*k.size
+    let gaps = 2.0*k.gap
+    if !k.outside {
+        let fits = if k.centered { span >= k.width+arrows } else { k.width <= span-gaps }
+        return (false, k.tick && !fits)
+    }
+    // A tick has no length along the line, but both gaps still go between them.
+    let out = k.width+gaps > span
+    if k.tick {
+        return (out, if out { span < gaps } else { k.centered && (span < k.width+arrows || span <= arrows+gaps) })
+    }
+    if arrows == 0.0 || k.movement == "leader" { return (out, false) }
+    if out { return (true, span+1e-6 < arrows+gaps) }
+    if span <= arrows+gaps { return (false, true) }
+    if !k.centered || span >= arrows+k.width+2.0*gaps { return (false, false) }
+    // Only one of the two fits between the extension lines: the wider stays.
+    (arrows > k.width, arrows <= k.width)
+}
+
+priv fn cad_text_strokes(f: CadSpan, k: CadFit) -> CadStrokes {
+    let (out, outward) = cad_text_fit(k, f.length)
+    let on_line = out && k.movement == "line"
+    let size = k.size
+    let gap = k.gap
+    let reach = if k.tick { if outward && out && k.movement == "leader" { size } else { k.reach } }
+        else if outward { 2.0*size } else { -size }
+    let start = cad_shift(f.first, f.run, -reach)
+    let finish = cad_shift(f.second, f.run, reach)
+    let span = (start, finish)
+    let base = if !k.tick && outward { size } else { 0.0 }
+    let lines: Vec<(GeoPoint, GeoPoint)> = []
+    if outward {
+        lines.push((cad_shift(f.first, f.run, -base), start))
+        if !on_line { lines.push((cad_shift(f.second, f.run, base), finish)) }
+        start = f.first
+        finish = f.second
+    }
+    let leaders: Vec<(GeoPoint, GeoPoint)> = []
+    let middle = if k.centered && !k.below { f.middle } else { cad_shift(f.middle, f.above, gap+k.half) }
+    let saved = if k.below { f.middle } else { middle }
+    if on_line {
+        // The line goes on from the second point, even where the text reads back.
+        let tail = size*(if outward { 2.0 } else { 1.0 })
+        let center = cad_shift(f.second, f.run, tail+gap+k.width/2.0)
+        middle = if k.centered { center } else { cad_shift(center, f.above, gap+k.half) }
+        saved = middle
+        let end = tail+(if k.centered { 0.0 } else { k.width+2.0*gap })
+        if !outward { lines.push((start, if k.tick { f.second } else { finish })) }
+        if end > base { lines.push((cad_shift(f.second, f.run, base), cad_shift(f.second, f.run, end))) }
+        if outward { lines.push((start, finish)) }
+    } else if out {
+        let facing = cad_facing(f)
+        let rise = cad_text_rise(k, facing)
+        saved = cad_shift(f.middle, f.away, rise)
+        middle = saved
+        lines.push((start, finish))
+        if k.movement == "leader" {
+            let elbow = cad_shift(saved, f.quarter, 0.3*rise)
+            // Compared as heights in the dimension's own frame, where rounding decides
+            // an elbow that is exactly at the clearance.
+            let level = f.second.x*f.above.x + f.second.y*f.above.y
+            let lifted = ((level+(if facing { rise } else { -rise }))-level).abs() >= cad_leader_clearance(k)
+            let landing = if k.centered { 2.0*gap } else { k.width+2.0*gap }
+            if lifted {
+                leaders.push((f.middle, elbow))
+                if landing > 0.0 { leaders.push((elbow, cad_shift(elbow, f.quarter, landing))) }
+            }
+            let near = cad_shift(elbow, f.quarter, if k.centered { landing+gap } else { gap })
+            saved = if k.centered { near } else { cad_shift(near, f.above, gap+k.half) }
+            middle = if lifted { cad_shift(saved, f.quarter, k.width/2.0) } else { saved }
+            // A leader draws the line between outward ticks a second time.
+            if outward && lifted { lines.push((start, finish)) }
+        }
+    } else if k.centered {
+        let half = gap+k.width/2.0
+        lines.push((start, cad_shift(f.middle, f.run, -half)))
+        lines.push((finish, cad_shift(f.middle, f.run, half)))
+    } else { lines.push((start, finish)) }
+    CadStrokes { lines, leaders, outward, span, saved, middle }
+}
+
+// A text the drawing places. "line" stretches the line to it, "leader" leads
+// to it once it stands clear, and "free" leaves the line as it is.
+priv fn cad_placed_strokes(at: GeoPoint, f: CadSpan, k: CadFit) -> CadStrokes {
+    let centered = k.centered || k.movement == "free"
+    let size = k.size
+    let gap = k.gap
+    let half = k.width/2.0+gap
+    let lift = k.half+gap
+    let span = f.length
+    let x = cad_dot(f.first, at, f.run)
+    let y = cad_dot(f.first, at, f.above).abs()
+    // At the midpoint the last bit of a coordinate picks the side of a leader,
+    // so project from the middle without rounding either distance to an end.
+    let axis = f.run
+    if axis.x == 0.0 || axis.y == 0.0 {
+        let angle = js_atan2(axis.y, axis.x)
+        let turn = if angle < 0.0 { angle+2.0*std.f64.PI } else { angle }
+        axis = GeoPoint { x: js_cos(turn), y: js_sin(turn) }
+    }
+    let sign: f64 = if cad_dot(f.middle, at, axis) < 0.0 { -1.0 } else { 1.0 }
+    let past = std.f64.max(-x, x-span)
+    let inside = past < 0.0
+    let on_line = k.movement == "line"
+    let crosses = centered && inside && (on_line || y < lift)
+    let near = x-half
+    let far = x+half
+    let mark = if k.tick { 0.0 } else { size }
+    let clips = crosses && (near > 0.0 || far < span) && (near < mark || far > span-mark)
+    let outward = span < 2.0*(mark+gap) || clips
+    let reach = if outward { 0.0 } else if k.tick { k.reach } else { -size }
+    let lines: Vec<(GeoPoint, GeoPoint)> = []
+    let leaders: Vec<(GeoPoint, GeoPoint)> = []
+    let saved = at
+    let center = at
+    let tail = if outward { size+mark } else { size }
+    let extend = on_line && !inside
+    let tip = if sign < 0.0 { f.first } else { f.second }
+    let extension = std.f64.max(past, tail+half)
+    if extend {
+        // The text keeps at least a tail and a gap past the last mark.
+        saved = cad_shift(tip, f.run, sign*extension)
+        center = saved
+    } else if k.movement == "leader" && y >= cad_leader_clearance(k) {
+        let elbow = cad_shift(at, f.run, -sign*(if centered { 3.0 } else { 1.0 })*gap)
+        let landing = if centered { 2.0*gap } else { 2.0*half }
+        leaders.push((f.middle, elbow))
+        if landing > 0.0 { leaders.push((elbow, cad_shift(elbow, f.run, sign*landing))) }
+        center = cad_shift(at, f.run, sign*k.width/2.0)
+    } else if k.movement == "leader" && past >= size+half {
+        center = cad_shift(f.first, f.run, x)
+        leaders.push((cad_shift(center, f.run, sign*(if centered { -half } else { half })), tip))
+    }
+    if outward {
+        for (end, side) in [(f.first, -1.0f64), (f.second, 1.0)] {
+            if extend && sign == side { continue }
+            lines.push((cad_shift(end, f.run, side*mark), cad_shift(end, f.run, side*tail)))
+        }
+    }
+    let shown = if outward { if k.tick { size } else { 2.0*size } } else { reach }
+    let ends = (cad_shift(f.first, f.run, -shown), cad_shift(f.second, f.run, shown))
+    let start = cad_shift(f.first, f.run, -reach)
+    let finish = if extend && k.tick { f.second } else { cad_shift(f.first, f.run, span+reach) }
+    if extend {
+        let length = extension+(if centered { -half } else { half })
+        lines.push((cad_shift(tip, f.run, sign*(if outward { mark } else { 0.0 })), cad_shift(tip, f.run, sign*length)))
+    }
+    // Only a span left whole on either side of the text breaks the line.
+    if crosses && near > 0.0 && far < span && (on_line || !clips) {
+        lines.push((start, cad_shift(f.first, f.run, near)))
+        lines.push((finish, cad_shift(f.first, f.run, far)))
+    } else {
+        lines.push((start, finish))
+        if outward && !leaders.is_empty() { lines.push((start, finish)) }
+    }
+    CadStrokes { lines, leaders, outward, span: ends, saved, middle: if centered { center } else { cad_shift(center, f.above, lift) } }
+}

@@ -209,7 +209,50 @@ import { isNumber } from "./guards.ts";
 /** `$INSUNITS` codes from the DXF Reference. */
 const INSUNITS: Record<Units, number> = { in: 1, ft: 2, mm: 4, cm: 5, m: 6 };
 
-type Group = (code: number, value: string | number) => void;
+/** The binary adapter can take a complete record instead of individual groups. */
+interface Group {
+  (code: number, value: string | number): void;
+  ownedBy?(handle: string, owner: string): void;
+  block?(begin: string, end: string, name: string, owner: string, block: BlockFields): void;
+  symbolTable?(table: string, name: string, records: readonly TableRecord[]): void;
+  classRecord?(
+    dxfName: string,
+    cppName: string,
+    appName: string,
+    flags: number,
+    count: number,
+    entity: boolean,
+  ): void;
+  viewport?(
+    handle: string,
+    owner: string,
+    layer: string,
+    number: number,
+    center: Point,
+    width: number,
+    height: number,
+    display: Point,
+    viewHeight: number,
+    twist: number,
+    frozen: readonly string[],
+  ): void;
+  mtext?(value: string): void;
+  layout?(
+    handle: string,
+    dictionary: string,
+    record: string,
+    box: readonly number[],
+    tab: number,
+    sheet?: Sheet,
+    limits?: readonly number[],
+  ): void;
+  definition?(
+    dictionary: string,
+    definition: ImageDefinition | UnderlayDefinition,
+    users: readonly string[],
+  ): void;
+  reactor?(handle: string, image: string): void;
+}
 
 /** A symbol table record: its handle, and a writer for the fields after the common ones. */
 interface TableRecord {
@@ -220,6 +263,52 @@ interface TableRecord {
   /** Group 70. */
   readonly flags?: number;
   readonly fields?: (g: Group) => void;
+}
+
+/** What an entity names, found by the drawing's own rules for comparing names. */
+export interface EntityNames {
+  readonly styleOf: (name: string | undefined) => TextStyle | undefined;
+  readonly patternOf: (name: string) => HatchPattern | undefined;
+  readonly blockOf: (name: string) => Block | undefined;
+}
+
+interface Placement {
+  readonly handle: string;
+  readonly owner: string;
+  readonly paper: boolean;
+}
+
+/** The writer receives the same resolved names, pictures and owners as the reference writer. */
+export interface R2018Writer extends Group {
+  section(): void;
+  names(names: EntityNames): void;
+  /** Returns the number of counted handles, including any attached attributes. */
+  entity(
+    entity: Exclude<Entity, Dimension | Table | Image | Underlay | Leader>,
+    owner: string,
+    paper: boolean,
+    seed: number,
+  ): number;
+  image(entity: Image, place: ImagePlace): void;
+  underlay(entity: Underlay, place: UnderlayPlace): void;
+  leader(entity: Leader, style: LeaderStyle, where: LeaderPlace): void;
+  table(entity: Table, held: TableBlockHeld, place: Placement): void;
+  dimension(
+    entity: Dimension,
+    style: DimensionStyle,
+    place: Placement,
+    picture: Picture,
+    measurement: string,
+  ): void;
+  picture(picture: Picture): void;
+  finish(
+    units: number,
+    extents: readonly number[],
+    retain: boolean,
+    sheetBox: readonly number[] | undefined,
+    limits: readonly number[] | undefined,
+    handseed: string,
+  ): string;
 }
 
 /**
@@ -235,15 +324,17 @@ interface TableRecord {
  * that has an id. Every other object takes the next handle counted up from 1.
  *
  * @param handleOf - The handle an id gives. Only a test of the ends of the range passes one.
+ * @param writer - Optional batched serializer for the Blood engine.
  */
 export function toDXFR2018(
   drawing: Drawing,
   handleOf: (id: string) => string = validIdHandle,
+  writer?: R2018Writer,
 ): string {
   let seed = 1;
   const handle = () => (seed++).toString(16).toUpperCase();
   const body: string[] = [];
-  const g = groupWriter(body);
+  const g = writer ?? groupWriter(body);
 
   const rootDictionary = handle();
   const groupDictionary = handle();
@@ -308,8 +399,16 @@ export function toDXFR2018(
   const underlayUsers = new Map<string, string[]>();
   const pdfFrame = underlayFrameValue(drawing.underlayFrame);
 
-  g(0, "SECTION");
-  g(2, "CLASSES");
+  // The batched writer knows the fixed order of the five body sections.
+  const section = (name: string) => {
+    if (writer) return writer.section();
+
+    if (name !== "CLASSES") g(0, "ENDSEC");
+    g(0, "SECTION");
+    g(2, name);
+  };
+
+  section("CLASSES");
 
   // A jogged radius dimension is an entity of a class, which a drawing that has one lists.
   const jogged = [drawing.entities, ...sheets.map((sheet) => sheet.layout.entities)]
@@ -407,10 +506,7 @@ export function toDXFR2018(
     writeClass(g, "IMAGE", "AcDbRasterImage", "ISM", 2175, count(images.length, true));
   }
 
-  g(0, "ENDSEC");
-
-  g(0, "SECTION");
-  g(2, "TABLES");
+  section("TABLES");
   writeTable(g, handle, "VPORT", [
     {
       type: "VPORT",
@@ -755,9 +851,15 @@ export function toDXFR2018(
       fields: blockRecordFields,
     })),
   ]);
-  g(0, "ENDSEC");
 
   const blocksByName = blocksByKey(blocks);
+
+  writer?.names({
+    styleOf,
+    patternOf,
+    blockOf: (name) => blocksByName.get(layerKey(name)),
+  });
+
   /** The handle each table was written with. */
   const tableHandles = new Map<TableBlockHeld, string>();
 
@@ -774,6 +876,8 @@ export function toDXFR2018(
 
     if (held === undefined) return;
     tableHandles.set(held, handle);
+
+    if (writer) return writer.table(table, held, { handle, owner, paper });
     writeTableGroups(g, table, held, { handle, owner, paper }, (name) => {
       const block = blocksByName.get(layerKey(name));
 
@@ -792,19 +896,36 @@ export function toDXFR2018(
     space?: number,
   ): void => {
     entities.forEach((entity, index) => {
+      if (
+        writer &&
+        entity.kind !== "image" &&
+        entity.kind !== "underlay" &&
+        entity.kind !== "leader" &&
+        entity.kind !== "table" &&
+        !isDimension(entity)
+      ) {
+        seed += writer.entity(entity, owner, paper, seed);
+
+        return;
+      }
+
       const own = entity.id === undefined ? handle() : handleOf(entity.id);
 
       if (entity.kind === "image") {
         const definition = definitionOf.get(exactKey(imagePathKey(entity.path)))!;
         const reactor = entity.id === undefined ? handle() : imageReactorHandle(idKey(entity.id));
         reactors.push({ image: own, reactor, of: definition.handle });
-        writeImage(g, entity, {
+
+        const place = {
           handle: own,
           owner,
           paper,
           definition: definition.handle,
           reactor,
-        });
+        };
+
+        if (writer) return writer.image(entity, place);
+        writeImage(g, entity, place);
 
         return;
       }
@@ -815,7 +936,10 @@ export function toDXFR2018(
 
         if (users) users.push(own);
         else underlayUsers.set(definition.handle, [own]);
-        writeUnderlay(g, entity, { handle: own, owner, paper, definition: definition.handle });
+        const place = { handle: own, owner, paper, definition: definition.handle };
+
+        if (writer) return writer.underlay(entity, place);
+        writeUnderlay(g, entity, place);
 
         return;
       }
@@ -825,7 +949,8 @@ export function toDXFR2018(
 
         if (style === undefined) return;
         const named = entity.textStyle ?? style.textStyle;
-        writeLeader(g, entity, style, {
+
+        const place: LeaderPlace = {
           handle: own,
           owner,
           paper,
@@ -834,7 +959,10 @@ export function toDXFR2018(
           textStyleHandle:
             textStyleHandles.get(layerKey(named ?? STANDARD_TEXT_STYLE)) ?? standardStyle,
           linetype: linetypeByBlock,
-        });
+        };
+
+        if (writer) return writer.leader(entity, style, place);
+        writeLeader(g, entity, style, place);
 
         return;
       }
@@ -847,16 +975,17 @@ export function toDXFR2018(
 
       if (isDimension(entity)) {
         const picture = space === undefined ? undefined : pictures.get(`${space}/${index}`);
-        writeDimension(
-          g,
-          entity,
-          dimensionStylesByKey.get(layerKey(entity.style)),
-          own,
-          owner,
-          paper,
-          picture?.name,
-          picture?.picture,
-        );
+        const style = dimensionStylesByKey.get(layerKey(entity.style));
+
+        if (writer && picture && style)
+          return writer.dimension(
+            entity,
+            style,
+            { handle: own, owner, paper },
+            picture,
+            measurementValue(entity, style),
+          );
+        writeDimension(g, entity, style, own, owner, paper, picture?.name, picture?.picture);
 
         return;
       }
@@ -926,8 +1055,7 @@ export function toDXFR2018(
     writeEntities(sheet.layout.entities, owner, true, space);
   };
 
-  g(0, "SECTION");
-  g(2, "BLOCKS");
+  section("BLOCKS");
   writeBlock(g, handle(), handle(), "*Model_Space", modelSpace, { paper: false });
   // The counter passes the two handles of the empty paper space whether it is written or not.
   const [paperBegin, paperEnd] = [handle(), handle()];
@@ -1043,23 +1171,21 @@ export function toDXFR2018(
     });
   }
 
-  for (const picture of pictures.values()) writePicture(g, picture);
+  for (const picture of pictures.values()) {
+    if (writer) writer.picture(picture);
+    else writePicture(g, picture);
+  }
 
   for (const held of tableBlocks.values()) {
     writeTablePicture(g, held, styleOf, (name) => blocksByName.get(layerKey(name))?.name);
   }
 
-  g(0, "ENDSEC");
-
-  g(0, "SECTION");
-  g(2, "ENTITIES");
+  section("ENTITIES");
   writeEntities(drawing.entities, modelSpace, false, 0);
 
   if (sheets[0] !== undefined) writeSheet(sheets[0], 1);
-  g(0, "ENDSEC");
 
-  g(0, "SECTION");
-  g(2, "OBJECTS");
+  section("OBJECTS");
   g(0, "DICTIONARY");
   g(5, rootDictionary);
   g(330, "0");
@@ -1227,10 +1353,36 @@ export function toDXFR2018(
     });
   }
 
-  g(0, "ENDSEC");
-  g(0, "EOF");
+  if (!writer) {
+    g(0, "ENDSEC");
+    g(0, "EOF");
+  }
 
   // The header goes first in the file but is written last, once every handle is assigned.
+  // The leading CAD app numbers the objects it adds from the seed up, so it is above every handle here.
+  const named =
+    blocks.length > 0 ||
+    xrefs.length > 0 ||
+    sheets.length > 0 ||
+    dimensionStyles.length > 0 ||
+    leaderStyles.length > 0 ||
+    tableStyles.length > 0 ||
+    images.length > 0 ||
+    underlays.length > 0 ||
+    wipeoutCount(drawing) > 0 ||
+    drawing.entities.some((entity) => entity.id !== undefined);
+
+  const [first] = sheets;
+
+  if (writer)
+    return writer.finish(
+      INSUNITS[drawing.units],
+      [minX, minY, maxX, maxY],
+      layers.length > drawing.layers.length,
+      sheetBoxes[0],
+      first && sheetLimits(first.paper),
+      named ? ID_HANDLE_SEED : handle(),
+    );
   const header: string[] = [];
   const h = groupWriter(header);
   h(0, "SECTION");
@@ -1274,8 +1426,6 @@ export function toDXFR2018(
     h(70, 1);
   }
 
-  const [first] = sheets;
-
   if (first !== undefined) {
     // The leading CAD app takes the extents and the limits of the layout it opens on from the header.
     const [pMinX, pMinY, pMaxX, pMaxY] = sheetBoxes[0]!;
@@ -1297,19 +1447,6 @@ export function toDXFR2018(
 
   h(9, "$HANDSEED");
 
-  // The leading CAD app numbers the objects it adds from the seed up, so it is above every handle here.
-  const named =
-    blocks.length > 0 ||
-    xrefs.length > 0 ||
-    sheets.length > 0 ||
-    dimensionStyles.length > 0 ||
-    leaderStyles.length > 0 ||
-    tableStyles.length > 0 ||
-    images.length > 0 ||
-    underlays.length > 0 ||
-    wipeoutCount(drawing) > 0 ||
-    drawing.entities.some((entity) => entity.id !== undefined);
-
   h(5, named ? ID_HANDLE_SEED : handle());
   h(0, "ENDSEC");
 
@@ -1324,6 +1461,7 @@ function groupWriter(out: string[]): Group {
 
 /** Handle, reactor and owner fields for an object owned by a dictionary. */
 function ownedBy(g: Group, handle: string, owner: string): void {
+  if (g.ownedBy) return g.ownedBy(handle, owner);
   g(5, handle);
   g(102, "{ACAD_REACTORS");
   g(330, owner);
@@ -1348,6 +1486,8 @@ function writeTable(
   records: readonly TableRecord[],
 ): void {
   const table = handle();
+
+  if (g.symbolTable) return g.symbolTable(table, name, records);
   g(0, "TABLE");
   g(2, name);
   g(5, table);
@@ -1423,6 +1563,19 @@ function writeActiveViewport(
   g(78, 0); // snap isopair
 }
 
+interface BlockFields {
+  readonly paper: boolean;
+  readonly base?: Block["base"];
+  readonly hasAttributes?: boolean;
+  /** The path of the file an xref's block stands for. */
+  readonly xrefPath?: string;
+  /** True for an xref that is attached, and not an overlay. */
+  readonly attach?: boolean;
+  /** True for a block of no name of its own, such as a dimension's picture. */
+  readonly anonymous?: boolean;
+  readonly contents?: () => void;
+}
+
 /** Writes a block's definition: the object that opens it, what it holds, and the one that closes it. */
 function writeBlock(
   g: Group,
@@ -1430,19 +1583,9 @@ function writeBlock(
   end: string,
   name: string,
   owner: string,
-  block: {
-    readonly paper: boolean;
-    readonly base?: Block["base"];
-    readonly hasAttributes?: boolean;
-    /** The path of the file an xref's block stands for. */
-    readonly xrefPath?: string;
-    /** True for an xref that is attached, and not an overlay. */
-    readonly attach?: boolean;
-    /** True for a block of no name of its own, such as a dimension's picture. */
-    readonly anonymous?: boolean;
-    readonly contents?: () => void;
-  },
+  block: BlockFields,
 ): void {
+  if (g.block) return g.block(begin, end, name, owner, block);
   g(0, "BLOCK");
   g(5, begin);
   g(330, owner);
@@ -2495,6 +2638,7 @@ function writePicture(g: Group, { name, picture, handles, layer, textStyle, mask
  * `TEXT_CHUNK` characters, and the rest in group 1, with a tab as `^I`.
  */
 function writeMtextValue(g: Group, value: string): void {
+  if (g.mtext) return g.mtext(value);
   const text = dxfOnce(value).replaceAll("\t", "^I");
   let at = 0;
 
@@ -2685,6 +2829,21 @@ function writeSheetViewport(g: Group, sheet: Sheet, owner: string): void {
   const { width, height } = sheet.paper;
   const aspect = 1.6;
   const viewHeight = Math.max(height, width / aspect) * 1.1;
+
+  if (g.viewport)
+    return g.viewport(
+      sheet.handles.sheet,
+      owner,
+      "0",
+      1,
+      [width / 2, height / 2],
+      viewHeight * aspect,
+      viewHeight,
+      [width / 2, height / 2],
+      viewHeight,
+      0,
+      [],
+    );
   g(0, "VIEWPORT");
   g(5, sheet.handles.sheet);
   g(330, owner);
@@ -2714,6 +2873,21 @@ function writeViewport(
   frozen: readonly string[],
 ): void {
   const view = validViewportView(viewport, paper.units, units);
+
+  if (g.viewport)
+    return g.viewport(
+      handle,
+      owner,
+      viewport.layer,
+      number,
+      view.paperCenter,
+      view.width,
+      view.height,
+      view.displayCenter,
+      view.viewHeight,
+      view.twist,
+      frozen,
+    );
   g(0, "VIEWPORT");
   g(5, handle);
   g(330, owner);
@@ -2751,6 +2925,7 @@ function writeModelLayout(
   modelSpace: string,
   box: readonly [number, number, number, number],
 ): void {
+  if (g.layout) return g.layout(handle, dictionary, modelSpace, box, 0);
   g(0, "LAYOUT");
   ownedBy(g, handle, dictionary);
   g(100, "AcDbPlotSettings");
@@ -2814,6 +2989,17 @@ function writeLayout(
   box: readonly [number, number, number, number],
 ): void {
   const { layout, paper, handles } = sheet;
+
+  if (g.layout)
+    return g.layout(
+      handles.layout,
+      dictionary,
+      handles.record,
+      box,
+      tab,
+      sheet,
+      sheetLimits(paper),
+    );
   const mm = (length: number): number => paperMillimetres(length, paper.units);
   const [left, bottom, right, top] = mediumMargins(paper);
   g(0, "LAYOUT");
@@ -2880,6 +3066,8 @@ function writeClass(
   proxyFlags: number,
   of: { readonly count: number; readonly entity: boolean },
 ): void {
+  if (g.classRecord)
+    return g.classRecord(dxfName, cppName, appName, proxyFlags, of.count, of.entity);
   g(0, "CLASS");
   g(1, dxfName);
   g(2, cppName);
@@ -2891,10 +3079,7 @@ function writeClass(
 }
 
 /** Where an image's IMAGE goes, and what it points to. */
-interface ImagePlace {
-  readonly handle: string;
-  readonly owner: string;
-  readonly paper: boolean;
+interface ImagePlace extends Placement {
   readonly definition: string;
   readonly reactor: string;
 }
@@ -2997,6 +3182,11 @@ function writeImageObjects(
   }
 
   for (const definition of definitions) {
+    if (g.definition) {
+      g.definition(dictionary, definition, reactorsOf.get(definition.handle) ?? []);
+      continue;
+    }
+
     g(0, "IMAGEDEF");
     g(5, definition.handle);
     g(102, "{ACAD_REACTORS");
@@ -3019,6 +3209,11 @@ function writeImageObjects(
   }
 
   for (const { image, reactor } of reactors) {
+    if (g.reactor) {
+      g.reactor(reactor, image);
+      continue;
+    }
+
     g(0, "IMAGEDEF_REACTOR");
     g(5, reactor);
     g(330, image);
@@ -3082,10 +3277,7 @@ function writeVariables(g: Group, root: string, values: Readonly<Record<string, 
 }
 
 /** Where an underlay's PDFUNDERLAY goes, and what it points to. */
-interface UnderlayPlace {
-  readonly handle: string;
-  readonly owner: string;
-  readonly paper: boolean;
+interface UnderlayPlace extends Placement {
   readonly definition: string;
 }
 
@@ -3162,6 +3354,11 @@ function writeUnderlayObjects(
   }
 
   for (const definition of definitions) {
+    if (g.definition) {
+      g.definition(dictionary, definition, users.get(definition.handle) ?? []);
+      continue;
+    }
+
     g(0, "PDFDEFINITION");
     g(5, definition.handle);
     g(102, "{ACAD_REACTORS");
@@ -3262,29 +3459,23 @@ function writeLeaderStyle(
   g(298, 0);
 }
 
+interface LeaderPlace extends Placement {
+  /** The block of the drawing of a name, for a block in place of the note. */
+  readonly findBlock: (name: string) => Block | undefined;
+  /** The text style of its note, unless it is `Standard`, and its handle. */
+  readonly textStyle: TextStyle | undefined;
+  readonly textStyleHandle: string;
+  /** The handle of the linetype ByBlock. */
+  readonly linetype: string;
+}
+
 /**
  * A leader: a multileader whose note is a text of lines that do not wrap, with one leader root,
  * a leader line for each shaft and the numbers `leaderPicture` works out. It is held to the
  * sizes it is drawn with, at a scale of 1, and names its style and every property it sets
  * itself, in place of its style's.
  */
-function writeLeader(
-  g: Group,
-  e: Leader,
-  style: LeaderStyle,
-  where: {
-    readonly handle: string;
-    readonly owner: string;
-    readonly paper: boolean;
-    /** The block of the drawing of a name, for a block in place of the note. */
-    readonly findBlock: (name: string) => Block | undefined;
-    /** The text style of its note, unless it is `Standard`, and its handle. */
-    readonly textStyle: TextStyle | undefined;
-    readonly textStyleHandle: string;
-    /** The handle of the linetype ByBlock. */
-    readonly linetype: string;
-  },
-): void {
+function writeLeader(g: Group, e: Leader, style: LeaderStyle, where: LeaderPlace): void {
   const picture = leaderPicture(e, style, where.textStyle, where.findBlock);
   const { sizes } = picture;
   const content = picture.block;

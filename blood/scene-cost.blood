@@ -1,0 +1,129 @@
+namespace tsdraft
+
+priv const SCENE_WORK_LIMIT: u64 = 4000000
+
+// A lower bound on pass.work for an uncropped walk. An insert's transform
+// changes its box, but not which layers are walked. Frozen inserts stop
+// here. Off inserts still walk their children, with layer 0 inheriting
+// the off bit. Generated table and leader symbols can only add work.
+//
+// Only descend on a cache miss. Source 0 is the host, and block 0 in the
+// key denotes model space of a loaded drawing. Both indices fit comfortably
+// under 31 bits in the bounded input. Aliases of one xref share its slot.
+priv fn scene_walk_cost(root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+    refs: std.json.DocNode, library: [Scene], source: u64, depth: u64, off: bool,
+    mut costs: Map<u64,u64>) -> Option<u64> {
+    let at = ScenePlace { depth, layer: SceneLayer { off } }
+    let style = SceneStyle {}
+    let look = SceneLook { measure: true }
+    let list = cad_field(space,"entities")
+    let it = list.elems()
+    let count: u64 = 0
+    while it.next(list) is .Some(e) {
+        let f = scene_fields(e)
+        let insert = scene_field_str(f.kind) == "insert"
+        scene_style_layer(mut style,s,look,at,scene_field_str(f.layer)) ?? return .None
+        let layer = style.layer
+        if layer.frozen || (layer.off && !insert) { continue }
+        count += 1
+        if count > SCENE_WORK_LIMIT { return .Some(count) }
+        if !insert { continue }
+        // Leave malformed or excessively deep chains to the renderer.
+        if depth >= 64 { return .None }
+        let .Some(k) = s.plan.by_name.get_cloned(author_key(cad_str(e,"block"))) else {
+            // The insert itself was counted. A missing definition draws an
+            // empty group, and cannot exempt the rest of this walk.
+            if s.authored_svg { continue }
+            return .None
+        }
+        let b = s.plan.blocks[k]
+        let inherited = if layer.off { 1u64 } else { 0u64 }
+        if b.xref {
+            let (name,slot) = s.loaded.get_cloned(k) ?? continue
+            let key = ((slot+1) << 32) | inherited
+            if costs.get_cloned(key) is .Some(known) { count += known }
+            else {
+                let given = refs.get(name) ?? return .None
+                let child = given.get("drawing") ?? given
+                let n = scene_walk_cost(child,child,library[slot],cad_field(given,"xrefs"),
+                    library,slot+1,depth+1,layer.off,mut costs) ?? return .None
+                costs.insert(key,n)
+                count += n
+            }
+        } else {
+            let key = (source << 32) | ((k+1) << 1) | inherited
+            if costs.get_cloned(key) is .Some(known) { count += known }
+            else {
+                let cursor = b.cursor
+                let block = cursor.next(cad_field(root,"blocks")) ?? return .None
+                let n = scene_walk_cost(root,block,s,refs,library,source,depth+1,layer.off,mut costs) ?? return .None
+                costs.insert(key,n)
+                count += n
+            }
+        }
+        if count > SCENE_WORK_LIMIT { return .Some(SCENE_WORK_LIMIT+1) }
+    }
+    .Some(count)
+}
+
+// Measurement always walks the full model. Only an uncropped model
+// picture is certain to walk it again. Never predict a viewport's work
+// from its model, or charge predicted visits to the running counter.
+priv fn scene_check_cost(root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+    refs: std.json.DocNode, library: [Scene], spent: u64, twice: bool) fails { DrawingError } {
+    if s.plan.blocks.is_empty() { return }
+    let costs: Map<u64,u64> = Map.new()
+    let n = scene_walk_cost(root,space,s,refs,library,0,0,false,mut costs) ?? return
+    if spent+n+(if twice { n } else { 0 }) > SCENE_WORK_LIMIT {
+        fail drawing_error("SVG exceeds entity walk limit")
+    }
+}
+
+test "scene cost counts inherited layers and includes the last allowed visit" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018",
+         "layers":[{"name":"0","color":7},{"name":"Off","color":1,"off":true},
+                   {"name":"Skip","color":2,"plot":false}],
+         "blocks":[{"name":"B","base":[0,0],"entities":[
+             {"kind":"line","layer":"0","from":[0,0],"to":[1,0]},
+             {"kind":"line","layer":"Skip","from":[1,0],"to":[1,1]}]}],
+         "entities":[{"kind":"insert","block":"B","layer":"0","at":[0,0]},
+                     {"kind":"insert","block":"B","layer":"Off","at":[0,1]},
+                     {"kind":"insert","block":"B","layer":"Skip","at":[0,2]}]}
+        """)?
+    let root = doc.root()
+    let s = scene_prepare(root,SceneOptions {})?
+    let library: Vec<Scene> = []
+    let costs: Map<u64,u64> = Map.new()
+    assert scene_walk_cost(root,root,s,root,library,0,0,false,mut costs) == .Some(3)
+    assert costs.len() == 2
+    scene_check_cost(root,root,s,root,library,SCENE_WORK_LIMIT-3,false)?
+    scene_check_cost(root,root,s,root,library,SCENE_WORK_LIMIT-6,true)?
+    assert (try scene_check_cost(root,root,s,root,library,SCENE_WORK_LIMIT-5,true)).is_err()
+}
+
+test "scene cost bounds exponential fanout by the number of definitions" {
+    let text = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "blocks":[{"name":"B0","base":[0,0],"entities":[{"kind":"line","layer":"0","from":[0,0],"to":[1,0]}]}
+        """
+    for i in 1..25 {
+        let child = "\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B${i-1}\""
+        text.push(",{\"name\":\"B$i\",\"base\":[0,0],\"entities\":[{$child,\"at\":[0,0]},{$child,\"at\":[1,0]}]}")
+    }
+    text.push("],\"entities\":[{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B24\",\"at\":[0,0]}]}")
+    let doc = decode_model(text)?
+    let root = doc.root()
+    let s = scene_prepare(root,SceneOptions {})?
+    let library: Vec<Scene> = []
+    let costs: Map<u64,u64> = Map.new()
+    let n = scene_walk_cost(root,root,s,root,library,0,0,false,mut costs) ?? 0
+    assert n > SCENE_WORK_LIMIT
+    assert costs.len() == 25
+
+    let missing = text.replace("\"block\":\"B24\"","\"block\":\"Pending\",\"at\":[0,0]},{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B24\"")
+    let both = decode_model(missing)?
+    let view = scene_prepare(both.root(),SceneOptions {})?
+    view.authored_svg = true
+    assert (try scene_check_cost(both.root(),both.root(),view,both.root(),library,0,false)).is_err()
+}

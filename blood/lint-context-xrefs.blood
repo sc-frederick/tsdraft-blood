@@ -1,0 +1,161 @@
+namespace tsdraft
+
+// The reference walks breadth first. Keep each depth's first 64 problems
+// and count the rest. This allows a bounded walk of the JSON tape without
+// detaching subtrees, and lets the lookup cap discard all inner problems.
+priv struct LintReference {
+    outer: str
+    message: str
+    bad: bool
+}
+priv struct LintLevel {
+    items: Vec<LintReference> = []
+    bad: u64 = 0
+    skipped: u64 = 0
+}
+priv struct LintTree {
+    levels: Vec<LintLevel> = []
+    looks: u64 = 0
+}
+priv struct LintChain {
+    outer: str = ""
+    last: str = ""
+    path: str = ""
+    depth: u64 = 0
+    above: Vec<u64> = []
+}
+
+priv fn lint_xref_note(mut tree: LintTree, chain: LintChain, name: str, kind: str) {
+    let d = chain.depth
+    let bad = kind == "shape"
+    if tree.levels[d].items.len() >= 64 {
+        if bad { tree.levels[d].bad += 1 } else { tree.levels[d].skipped += 1 }
+        return
+    }
+    let last = std.json.encode(name)
+    let path = if d == 0 { last.clone() } else { "${chain.path} > $last" }
+    let why = match kind {
+        "overlay" => "$last is an overlay of the drawing given for ${chain.last}, and the leading CAD app draws no overlay of a referenced drawing, so the drawing given for it is not drawn",
+        "cycle" => "a circular reference. The drawing given for $last is drawn above it on this chain already, and the leading CAD app breaks the circle there, so it is not drawn again",
+        "deep" => "a chain of references is drawn 16 drawings down and no further, so the drawing given for $last is not drawn",
+        _ => "the value given for $last is neither a Drawing nor { drawing, xrefs }, so nothing is drawn for it",
+    }
+    let outer = if d == 0 { name.clone() } else { chain.outer.clone() }
+    tree.levels[d].items.push(LintReference { outer, bad, message: "Xref $path: $why" })
+}
+
+priv fn lint_xref_object(n: std.json.DocNode) -> bool { n.is_object() || n.is_array() }
+
+priv fn lint_xref_entry(value: std.json.DocNode, name: str, attach: bool, chain: LintChain, mut tree: LintTree, mut log: LintLog) fails { DrawingError } {
+    if chain.depth > 0 && !attach {
+        lint_xref_note(mut tree,chain,name,"overlay")
+        return
+    }
+    let nested = value.get("drawing").is_some()
+    let found = value.get("drawing") ?? value
+    let valid = found.get("layers") is .Some(l) && l.is_array() &&
+        found.get("entities") is .Some(e) && e.is_array() &&
+        found.get("units") is .Some(u) && u.as_str().is_some()
+    if nested {
+        for key in ["xrefs","images","underlays"] {
+            if value.get(key) is .Some(n) && !lint_xref_object(n) { valid = false }
+        }
+    }
+    if !valid { lint_xref_note(mut tree,chain,name,"shape"); return }
+    let above = chain.above.clone()
+    if !above.is_empty() {
+        let identity = value.get("xrefIdentity") ?? fail drawing_error("Missing xref identity")
+        let id = identity.as_u64() ?? fail drawing_error("Invalid xref identity")
+        if above.contains(id) { lint_xref_note(mut tree,chain,name,"cycle"); return }
+        above.push(id)
+    }
+    if chain.depth >= 16 { lint_xref_note(mut tree,chain,name,"deep"); return }
+    if !nested { return }
+    let inner = value.get("xrefs") ?? return
+    let last = std.json.encode(name)
+    let path = if chain.depth == 0 { last.clone() } else { "${chain.path} > $last" }
+    let outer = if chain.depth == 0 { name.clone() } else { chain.outer.clone() }
+    let child = LintChain { outer, last, path, depth: chain.depth+1, above }
+    lint_xref_walk(found,inner,child,mut tree,mut log)?
+}
+
+priv fn lint_xref_walk(drawing: std.json.DocNode, given: std.json.DocNode, chain: LintChain, mut tree: LintTree, mut log: LintLog) fails { DrawingError } {
+    if given.len() == 0 || tree.looks > 4096 { return }
+    if given.len() > 65536 { fail drawing_error("Too many xref values") }
+    let listed: std.BTreeMap<str,(str,bool)> = std.BTreeMap.new()
+    if drawing.get("xrefs") is .Some(list) {
+        let each = list.elems()
+        while each.next(list) is .Some(xref) {
+            let n = xref.get("name") ?? continue
+            let name = n.as_str() ?? continue
+            if lint_units16(name) > 255 { continue }
+            let key = rule_name(name,mut log).key
+            if !listed.contains(key) { listed.insert(move key,(move name,cad_bool(xref,"attach"))) }
+        }
+    }
+    if given.is_array() {
+        let each = given.elems()
+        let i = 0u64
+        while each.next(given) is .Some(value) {
+            tree.looks += 1
+            if tree.looks > 4096 { return }
+            let key = "$i"
+            i += 1
+            let (name,attach) = listed.get_cloned(key) ?? continue
+            lint_xref_entry(value,name,attach,chain,mut tree,mut log)?
+        }
+        return
+    }
+    // A spelling's last supplied value takes the first spelling's place.
+    let entries: std.BTreeMap<str,std.json.DocFields> = std.BTreeMap.new()
+    let order: Vec<str> = []
+    for item in model_members(given) {
+        if lint_units16(item.key) > 255 { continue }
+        let key = rule_name(item.key,mut log).key
+        if !entries.contains(key) { order.push(key.clone()) }
+        entries.insert(move key,item.cursor)
+    }
+    if chain.depth > 0 {
+        tree.looks += order.len()
+        if tree.looks > 4096 { return }
+    }
+    for key in order {
+        if chain.depth > 0 && tree.looks > 4096 { return }
+        let (name,attach) = listed.get_cloned(key) ?? continue
+        let cursor = entries.get_cloned(key) ?? fail drawing_error("Missing xref value")
+        let entry = cursor.next(given) ?? fail drawing_error("Missing xref member")
+        lint_xref_entry(entry.value,name,attach,chain,mut tree,mut log)?
+    }
+}
+
+priv fn lint_referenced(root: std.json.DocNode, given: std.json.DocNode, identities: bool, mut log: LintLog) fails { DrawingError } {
+    if !given.is_object() {
+        lint_error(mut log,LintAt {},"xref","xrefs must be an object that gives, for an xref's name, a Drawing or { drawing, xrefs }")
+        return
+    }
+    let tree = LintTree {}
+    for _ in 0..17 { tree.levels.push(LintLevel {}) }
+    let chain = LintChain {}
+    if identities { chain.above.push(0) }
+    lint_xref_walk(root,given,chain,mut tree,mut log)?
+    let bad = 0u64
+    let skipped = 0u64
+    let count = 0u64
+    for level in tree.levels {
+        for item in level.items {
+            if count < 64 {
+                let at = LintAt { field: "xref", name: item.outer.clone() }
+                lint_report(mut log,at,"xref",if item.bad { "error" } else { "warning" },item.message)
+                count += 1
+            } else if item.bad { bad += 1 } else { skipped += 1 }
+        }
+        bad += level.bad
+        skipped += level.skipped
+        if tree.looks > 4096 {
+            lint_warn(mut log,LintAt {},"xref","The drawings given in xrefs name more than 4096 xrefs inside referenced drawings, past which tsdraft draws none of them: only the drawings given for this drawing's own xrefs are drawn")
+            break
+        }
+    }
+    if bad > 0 { lint_error(mut log,LintAt {},"xref","$bad more values given in xrefs are neither a Drawing nor { drawing, xrefs }, so nothing is drawn for them") }
+    if skipped > 0 { lint_warn(mut log,LintAt {},"xref","$skipped more drawings given in xrefs are not drawn, for the reasons above") }
+}

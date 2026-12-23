@@ -1,0 +1,225 @@
+namespace tsdraft
+
+priv fn sch_decoration(value: str, at: u64) -> bool {
+    if value.byte(at) != '%' || value.byte(at+1) != '%' { return false }
+    let c = value.byte(at+2) | 32
+    c == 'u' || c == 'o' || c == 'k'
+}
+
+priv fn sch_words(value: str, replacement: str) -> str {
+    let i: u64 = 0
+    while i+3 <= value.len() && sch_decoration(value,i) { i += 3 }
+    let end = value.len()
+    while end >= i+3 && sch_decoration(value,end-3) { end -= 3 }
+    let text = value[0..i].clone()
+    text.push(replacement)
+    text.push(value[end..value.len()])
+    text
+}
+
+priv fn sch_paragraph_words(value: str, replacement: str) -> str fails { DrawingError } {
+    let braces: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '{' { braces += 1; i += 1; continue }
+        if i+1 >= value.len() || value.byte(i) != '\\' { break }
+        let c = value.byte(i+1)
+        if (c | 32) == 'l' || (c | 32) == 'o' || (c | 32) == 'k' { i += 2; continue }
+        if c != 'A' && c != 'C' && c != 'c' && c != 'f' && c != 'F' && c != 'H' &&
+            c != 'Q' && c != 'T' && c != 'W' && c != 'p' { break }
+        let j = i+2
+        while j < value.len() && value.byte(j) != ';' && value.byte(j) != '\\' &&
+            value.byte(j) != '{' && value.byte(j) != '}' { j += 1 }
+        if j == value.len() || value.byte(j) != ';' { break }
+        i = j+1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(value[0..i])
+    let pos: u64 = 0
+    while pos < replacement.len() {
+        let c = replacement.byte(pos)
+        pos += 1
+        if c == 10 { out.push_str("\\P"); continue }
+        if c == '{' || c == '}' || c == '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+        if c == '%' && pos+1 < replacement.len() && replacement.byte(pos) == '%' {
+            let code = replacement.byte(pos+1) | 32
+            if code == 'd' || code == 'p' || code == 'c' { out.push_str("\\U+0025"); pos += 1 }
+        }
+    }
+    for _ in 0..braces { out.push_byte('}') }
+    std.bytes.Bytes.into_str(move out) ?? fail sch_error("invalid paragraph replacement")
+}
+
+priv fn sch_shifted(p: GeoPoint, motion: SchMotion, shifts: [SchShift]) -> GeoPoint fails { DrawingError } {
+    let y = p.y+motion.dy
+    for id in motion.shifts {
+        let w = shifts[id].window
+        if p.x >= w.x0 && p.x <= w.x1 && p.y >= w.y0 && p.y <= w.y1 { y += shifts[id].dy }
+    }
+    if !y.is_finite() { fail sch_error("a shifted point is outside the coordinate range") }
+    GeoPoint { x:p.x,y }
+}
+
+priv fn sch_vertices(e: std.json.DocNode, handle: str, motion: SchMotion, shifts: [SchShift]) -> str fails { DrawingError } {
+    let out = DxJson {}
+    out.text("kind","vertices")
+    out.text("handle",handle)
+    let old: Vec<GeoPoint> = []
+    let changed: Vec<GeoPoint> = []
+    let points: Vec<str> = []
+    let list = cad_field(e,"points")
+    let it = list.elems()
+    while it.next(list) is .Some(pair) {
+        let p = cad_pair(pair)
+        let q = sch_shifted(p,motion,shifts)?
+        old.push(p)
+        changed.push(q)
+        points.push(dx_xy(q.x,q.y))
+    }
+    out.array("points",points)
+    if e.get("bulges") is .Some(arcs) {
+        let bulges: Vec<str> = []
+        let scan = arcs.elems()
+        while scan.next(arcs) is .Some(arc) {
+            let i = bulges.len()
+            if i >= old.len() { fail sch_error("too many bulges in $handle") }
+            let j = (i+1)%old.len()
+            let was = inspect_distance(old[i],old[j])
+            let now = inspect_distance(changed[i],changed[j])
+            let b = arc.as_f64() ?? 0.0
+            if now == 0.0 && was != 0.0 { fail sch_error("a side of $handle would come to nothing") }
+            if b == 0.0 { b = 0.0 }
+            else if was != now {
+                b = (b*was)/now
+                if !b.is_finite() || b.abs() > 1e6 { fail sch_error("a side of $handle would come to nothing") }
+            }
+            bulges.push(model_number(b))
+        }
+        out.array("bulges",bulges)
+    }
+    out.json()
+}
+
+priv fn sch_shift_line(e: std.json.DocNode, motion: SchMotion, shifts: [SchShift]) -> str fails { DrawingError } {
+    let out = DxJson {}
+    let it = e.fields()
+    while it.next(e) is .Some(f) {
+        let name = f.key_str()
+        if name == "from" || name == "to" {
+            let p = sch_shifted(cad_pair(f.value),motion,shifts)?
+            out.put(name,dx_xy(p.x,p.y))
+        } else { out.put(name,standard_raw(f.value)) }
+    }
+    out.json()
+}
+
+priv struct SchGroup {
+    dy: f64
+    window: ReadBox = ReadBox {}
+    handles: Vec<str> = []
+}
+
+priv struct SchGroups {
+    positions: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    list: Vec<SchGroup> = []
+}
+
+priv fn sch_group(mut groups: SchGroups, key: u64, dy: f64, window: ReadBox, handle: str) {
+    let n = groups.positions.get_cloned(key) ?? {
+        let id = groups.list.len()
+        groups.positions.insert(key,id)
+        groups.list.push(SchGroup { dy,window })
+        id
+    }
+    groups.list[n].handles.push(std.json.encode(handle))
+}
+
+priv fn sch_motion(kind: str, handles: Vec<str>, window: ReadBox, dy: f64) -> str fails { DrawingError } {
+    if !dy.is_finite() { fail sch_error("displacement is outside the coordinate range") }
+    let out = DxJson {}
+    out.text("kind",kind)
+    out.array("handles",handles)
+    if kind == "stretch" {
+        let w = window
+        let low = dx_xy(w.x0,w.y0)
+        let high = dx_xy(w.x1,w.y1)
+        let box: Vec<str> = [move low,move high]
+        out.array("window",box)
+        out.put("by",dx_xy(0.0,dy))
+    } else if kind == "move" {
+        let transform = DxJson {}
+        transform.put("by",dx_xy(0.0,dy))
+        out.put("transform",transform.json())
+    }
+    out.json()
+}
+
+priv fn sch_statements(g: SchGrid, list: std.json.DocNode, mut plan: SchPlan) fails { DrawingError } {
+    let erase: Vec<str> = []
+    let changes = std.mem.replace(mut plan.changes,[])
+    for change in changes {
+        let i = change.id
+        let dy = plan.motions[i].dy
+        plan.motions[i].consumed = true
+        let e = sch_entity(list,g.held[i])?
+        if change.value.is_empty() || dy != 0.0 {
+            erase.push(std.json.encode(g.held[i].handle))
+            if !change.value.is_empty() { sch_copy(mut plan,standard_raw(e),dy,.Some(change.value.clone()),0)? }
+        } else {
+            let old = cad_str(e,"value")
+            let text = if cad_str(e,"kind") == "text" { sch_words(old,change.value) }
+                else { sch_paragraph_words(old,change.value)? }
+            if lint_units16(text) > EDIT_TEXT { fail sch_error("the value is too long") }
+            let fields = DxJson {}
+            fields.text("text",text)
+            let out = DxJson {}
+            out.text("kind","change")
+            out.text("handle",g.held[i].handle)
+            out.put("changes",fields.json())
+            plan.statements.push(out.json())
+        }
+    }
+    let stretches = SchGroups {}
+    let stretched = std.mem.replace(mut plan.stretched,[])
+    for i in stretched {
+        let handle = g.held[i].handle
+        plan.motions[i].consumed = true
+        let first = plan.motions[i].shifts[0]
+        let shift = plan.shifts[first]
+        let dy = plan.motions[i].dy
+        if dy == 0.0 && plan.motions[i].shifts.len() == 1 {
+            sch_group(mut stretches,first,shift.dy,shift.window,handle)
+            continue
+        }
+        let e = sch_entity(list,g.held[i])?
+        let kind = cad_str(e,"kind")
+        if kind == "line" {
+            let same = dy == 0.0
+            let by = 0.0
+            for j in plan.motions[i].shifts {
+                by += plan.shifts[j].dy
+                if (plan.shifts[j].dy > 0.0) != (shift.dy > 0.0) { same = false }
+            }
+            if same {
+                plan.statements.push(sch_motion("stretch",[std.json.encode(handle)],shift.window,by)?)
+            } else {
+                erase.push(std.json.encode(handle))
+                let line = sch_shift_line(e,plan.motions[i],plan.shifts)?
+                sch_copy(mut plan,line,0.0,.None,0)?
+            }
+        } else if kind == "polyline" {
+            plan.statements.push(sch_vertices(e,handle,plan.motions[i],plan.shifts)?)
+        } else { fail sch_error("$handle crosses several rows and is neither a line nor a polyline") }
+    }
+    let moves = SchGroups {}
+    for i in plan.moves {
+        let dy = plan.motions[i].dy
+        if !plan.motions[i].consumed && dy != 0.0 {
+            sch_group(mut moves,dy.to_bits(),dy,ReadBox {},g.held[i].handle)
+        }
+    }
+    for group in moves.list { plan.statements.push(sch_motion("move",group.handles,group.window,group.dy)?) }
+    for group in stretches.list { plan.statements.push(sch_motion("stretch",group.handles,group.window,group.dy)?) }
+    if !erase.is_empty() { plan.statements.push(sch_motion("erase",erase,ReadBox {},0.0)?) }
+}

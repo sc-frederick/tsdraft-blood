@@ -1,0 +1,176 @@
+// Project the whole file for a live drawing builder. Unlike a rewrite,
+// the callback may still name any definition, including an unusable style.
+// Return those refusals separately so only a use of that style reports one.
+namespace tsdraft
+
+priv fn eb_file_fields(n:std.json.DocNode, strings:[str], numbers:[str], flags:[str]) fails { DrawingError } {
+    let bad=drawing_error("Unsupported file definition")
+    if !n.is_object() || n.len()>256 { fail bad }
+    for key in strings {
+        if n.get(key) is .Some(v) && !v.is_str() { fail bad }
+    }
+    for key in numbers {
+        if n.get(key) is .Some(v) && !(v.as_f64() ?? fail bad).is_finite() { fail bad }
+    }
+    for key in flags {
+        if n.get(key) is .Some(v) && v.as_bool().is_none() { fail bad }
+    }
+}
+
+priv fn eb_file_weight(mut out:DxJson,n:std.json.DocNode,key:str) {
+    let value=cad_num(n,key,-1.0)
+    if value==0.0 { eb_copy(mut out,n,key) }
+    else if value>0.0 { out.num(key,value/100.0) }
+}
+
+priv fn eb_file_layer(n:std.json.DocNode) -> str fails { DrawingError } {
+    eb_file_fields(n,["linetype"],["color","lineweight"],["xref","on","frozen","locked","plot"])?
+    if cad_bool(n,"xref") { return "" }
+    let out=DxJson {}
+    eb_copy(mut out,n,"name")
+    out.put("color",rp_raw(n,"color","7"))
+    if author_key(cad_str(n,"linetype"))!="continuous" { eb_copy(mut out,n,"linetype") }
+    eb_file_weight(mut out,n,"lineweight")
+    if !cad_bool(n,"on") { out.flag("off",true) }
+    if cad_bool(n,"frozen") { out.flag("frozen",true) }
+    if cad_bool(n,"locked") { out.flag("locked",true) }
+    if !cad_bool(n,"plot") { out.flag("plot",false) }
+    out.json()
+}
+
+priv fn eb_file_line(n:std.json.DocNode,key:str) -> str fails { DrawingError } {
+    if key=="byblock" || key=="bylayer" || key=="continuous" { return "" }
+    eb_file_fields(n,["description"],[],[])?
+    let bad=drawing_error("Invalid file linetype")
+    let pattern=n.get("pattern") ?? fail bad
+    if !pattern.is_array() || pattern.len()>200000 { fail bad }
+    let it=pattern.elems()
+    while it.next(pattern) is .Some(v) {
+        if !(v.as_f64() ?? fail bad).is_finite() { fail bad }
+    }
+    rw_dxf_definition("linetypes",n)?
+}
+
+priv fn eb_file_text(n:std.json.DocNode,key:str) -> str fails { DrawingError } {
+    eb_file_fields(n,["family","font"],["widthFactor","oblique"],["glyphFile"])?
+    if key=="standard" || cad_bool(n,"glyphFile") { return "" }
+    let out=DxJson {}
+    eb_copy(mut out,n,"name")
+    // A supplied TrueType face follows this style by source index. The
+    // nearest built-in family is still the style's public font.
+    let (font,_)=le_font(cad_str(n,"family",cad_str(n,"font","txt.shx")))?
+    out.text("font",font)
+    if cad_num(n,"widthFactor",1.0)!=1.0 { eb_copy(mut out,n,"widthFactor") }
+    if cad_num(n,"oblique")!=0.0 { out.put("obliqueAngle",rp_raw(n,"oblique")) }
+    out.json()
+}
+
+priv fn eb_file_point(p:std.json.DocNode) -> str fails { DrawingError } {
+    let bad=drawing_error("Invalid file point")
+    if !p.is_array() || p.len()!=2 { fail bad }
+    for i in 0..2 {
+        let v=p.at(i) ?? fail bad
+        if !(v.as_f64() ?? fail bad).is_finite() { fail bad }
+    }
+    standard_raw(p)
+}
+
+priv fn eb_file_block(n:std.json.DocNode,mut left:u64) -> str fails { DrawingError } {
+    eb_file_fields(n,[],[],["anonymous"])?
+    if cad_bool(n,"anonymous") { return "" }
+    let out=DxJson {}
+    eb_copy(mut out,n,"name")
+    out.put("base",eb_file_point(cad_field(n,"base"))?)
+    out.put("entities","[]")
+    let list=cad_field(n,"attributeDefinitions")
+    if !list.is_array() || list.len()>left { fail drawing_error("Invalid file attributes") }
+    left-=list.len()
+    let attrs:Vec<str> = []
+    let it=list.elems()
+    while it.next(list) is .Some(a) {
+        eb_file_fields(a,["tag","prompt","default","layer","style","align","valign"],["height","rotation"],[])?
+        for k in ["tag","layer","style","height","rotation"] {
+            if a.get(k).is_none() { fail drawing_error("Incomplete file attribute") }
+        }
+        let item=DxJson {}
+        rw_dxf_fields(mut item,a,"tag prompt")?
+        item.put("value",rp_raw(a,"default","\"\""))
+        eb_copy(mut item,a,"layer")
+        item.put("at",eb_file_point(a.get("alignAt") ?? cad_field(a,"at"))?)
+        rw_dxf_fields(mut item,a,"height rotation")?
+        if author_key(cad_str(a,"style"))!="standard" { eb_copy(mut item,a,"style") }
+        let align=cad_str(a,"align")
+        if align!="fit" && align!="aligned" { eb_copy(mut item,a,"align") }
+        item.optional("valign",cad_str(a,"valign"))
+        attrs.push(item.json())
+    }
+    out.array("attributes",attrs)
+    out.json()
+}
+
+// Allocate once per table, before inspecting whether Standard is drawable.
+// A file can already use any number of the builder's stand-in names.
+priv fn eb_file_alias(rows:std.json.DocNode) -> str fails { DrawingError } {
+    let names:std.BTreeSet<str> = std.BTreeSet.new()
+    let it=rows.elems()
+    while it.next(rows) is .Some(n) {
+        let _=names.insert(author_key(cad_str(n,"name")))
+    }
+    if !names.contains("standard") { return "" }
+    let alias=RW_DXF_STANDARD.clone()
+    let suffix=2u64
+    while names.contains(author_key(alias)) {
+        alias="$RW_DXF_STANDARD-$suffix"
+        suffix+=1
+    }
+    alias
+}
+
+priv fn eb_file_tables(r:std.json.DocNode) -> str fails { DrawingError } {
+    let source=cad_field(r,"read")
+    let out=DxJson {}
+    let aliases:Vec<str> = []
+    let undrawn:Vec<str> = []
+    let styles:Vec<str> = []
+    let left=200000u64
+    for table in RW_DXF_LISTS.split(" ") {
+        let rows=cad_field(source,table)
+        if !rows.is_array() || rows.len()>left { fail drawing_error("Invalid file table") }
+        left-=rows.len()
+        let named=table=="dimensionStyles" || table=="leaderStyles" || table=="tableStyles"
+        let alias=if named { eb_file_alias(rows)? } else { "" }
+        if !alias.is_empty() { aliases.push("[\"$table:standard\",${std.json.encode(alias)}]") }
+        let seen:std.BTreeSet<str> = std.BTreeSet.new()
+        let values:Vec<str> = []
+        let it=rows.elems()
+        for i in 0..rows.len() {
+            let n=it.next(rows) ?? fail drawing_error("Incomplete definition list")
+            let name=cad_field(n,"name").as_str() ?? fail drawing_error("Missing definition name")
+            if name.len()>8196 { fail drawing_error("Oversized definition name") }
+            let key=author_key(name)
+            if table=="leaderStyles" && !seen.insert(key.clone()) { continue }
+            let value=match table {
+                "layers"=>eb_file_layer(n)?,
+                "linetypes"=>eb_file_line(n,key)?,
+                "textStyles"=>eb_file_text(n,key)?,
+                "blocks"=>eb_file_block(n,mut left)?,
+                _=>{
+                    let (style,why)=if key=="standard" { eb_file_style(n,table,alias)? }
+                        else { eb_file_style(n,table,name)? }
+                    if !why.is_empty() {
+                        let label=std.json.encode("$table:$key")
+                        undrawn.push("[$label,${std.json.encode(why)}]")
+                    }
+                    move style
+                }
+            }
+            if value.is_empty() { continue }
+            if table=="textStyles" { styles.push("$i") }
+            values.push(move value)
+        }
+        out.array(table,values)
+    }
+    out.array("aliases",aliases)
+    out.array("undrawn",undrawn)
+    "{\"tables\":${out.json()},\"sources\":${dx_array(styles)}}"
+}

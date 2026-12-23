@@ -1,0 +1,178 @@
+// A public Drawing and a rendering scene share the same read conversion.
+// The public form keeps authored names, presentation defaults and explicit
+// provenance. The adapter attaches the non-JSON metadata to these objects.
+namespace tsdraft
+
+priv struct PicStyle {
+    name: str
+    width: f64
+    slant: f64
+    source: u64
+    supplied: bool
+}
+
+// Only the design metrics that affect horizontal placement cross the
+// boundary. Reuse the single-line reader, including its handling of CAD
+// escapes, surrogate pairs, unavailable characters and edge spaces.
+priv fn pic_faces(mut b: ReadBuild,list: std.json.DocNode) fails { DrawingError } {
+    let it = list.elems()
+    while it.next(list) is .Some(face) {
+        let slots = cad_field(face,"styles")
+        let indices = slots.elems()
+        while indices.next(slots) is .Some(id) {
+            let i = id.as_u64() ?? fail drawing_error("Invalid text style index")
+            b.supplied.insert(i,b.faces.len())
+        }
+        let rows = cad_field(face,"rows")
+        if !rows.is_array() || rows.len() != LAY_ROWS { fail drawing_error("Invalid supplied metrics") }
+        let metrics = std.bytes.Bytes.zeroed(32)
+        metrics.push_u64_le(2)
+        let scan = rows.elems()
+        while scan.next(rows) is .Some(row) {
+            for col in 0..3 { metrics.push_u64_le(cad_at(row,col).to_bits()) }
+            for _ in 0..3 { metrics.push_u64_le(0) }
+            metrics.push_u64_le(cad_at(row,3).to_u64())
+        }
+        b.faces.push(move metrics)
+    }
+}
+
+priv fn pic_justified(b: ReadBuild,p: std.json.DocNode,value: str,align: str) -> bool {
+    let style = b.lettering.get_cloned(author_key(cad_str(p,"style"))) ?? return false
+    let slot = b.supplied.get_cloned(style.source) ?? return false
+    if !style.supplied { return false }
+    let data = std.bytes.Bytes.new()
+    dwg_units(mut data,value,false)
+    let code: u8 = match align { "center" => 1, "right" => 2, "middle" => 3, _ => 0 }
+    !text_read(data,b.faces[slot],code,false).approximate
+}
+
+priv fn pic_style(mut b: ReadBuild,name: str,font: str,index: u64,width: f64,slant: f64,supplied: bool) {
+    let key = author_key(name)
+    if b.lettering.contains(key) { return }
+    b.lettering.insert(key,PicStyle { name: name.clone(),width,slant,source: index,supplied })
+    let out = "{\"name\":${std.json.encode(name)},\"font\":${std.json.encode(font)}"
+    if width != 1.0 { out.push(",\"widthFactor\":${model_number(width)}") }
+    if slant != 0.0 { out.push(",\"obliqueAngle\":${model_number(slant)}") }
+    if supplied { out.push(",\"_source\":$index") }
+    out.push("}")
+    b.text.push(move out)
+}
+
+priv fn pic_text_style(mut b: ReadBuild,p: std.json.DocNode,value: str,span: f64,mut height: f64,mut angle: f64) -> str fails { DrawingError } {
+    let name = cad_str(p,"style","Standard")
+    let key = author_key(name)
+    let base = b.lettering.get_cloned(key) ?? PicStyle { name: name.clone(),width: 1.0,slant: 0.0,source: 0,supplied: false }
+    let family = b.styles.get_cloned(key) ?? "txt.shx"
+    let width = cad_num(p,"widthFactor",1.0)
+    let slant = cad_num(p,"oblique")
+    if span > 0.0 {
+        let data = std.bytes.Bytes.new()
+        dwg_units(mut data,value,false)
+        let run = if b.supplied.get_cloned(base.source) is .Some(slot) && base.supplied {
+            text_read(data,b.faces[slot],0,false)
+        } else {
+            let face = cad_face(cad_font(family)?)
+            text_read(data,face,0,false)
+        }
+        let scale = height*width
+        let natural = (run.advances+run.tail)*scale-run.head*scale
+        if natural > 0.0 {
+            if cad_str(p,"align") == "fit" { width *= span/natural }
+            else { height *= span/natural }
+        } else if !cad_bool(p,"backward") && !cad_bool(p,"upsideDown") {
+            // A label without measurable ink keeps its file rotation.
+            angle = cad_num(p,"rotation")
+        }
+    }
+    if width == base.width && slant == base.slant { return std.json.encode(base.name) }
+    let variant = "$name\x01${model_number(width)}\x01${model_number(slant)}"
+    pic_style(mut b,variant,family,base.source,width,slant,base.supplied)
+    std.json.encode(variant)
+}
+
+priv fn pic_layer(layer: std.json.DocNode,held: std.json.DocNode,overridden: bool) -> str {
+    let color = rp_raw(held,"color",rp_raw(layer,"color","7"))
+    let out = "{\"name\":${rp_raw(layer,"name")},\"color\":$color"
+    if overridden && held.get("linetype").is_some() {
+        let parts = cad_str(held,"linetype").split("|")
+        out.push(",\"linetype\":${std.json.encode(parts[parts.len()-1])}")
+    } else { out.push(rp_fields(layer,["linetype"])) }
+    let weight = cad_num(held,"lineweight",-1.0)
+    if weight < 0.0 { weight = cad_num(layer,"lineweight",-1.0) }
+    if weight >= 0.0 { out.push(",\"lineweight\":${model_number(weight/100.0)}") }
+    if !cad_bool(held,"on") { out.push(",\"off\":true") }
+    if cad_bool(held,"frozen") { out.push(",\"frozen\":true") }
+    if !cad_bool(held,"plot") { out.push(",\"plot\":false") }
+    if overridden { out.push(",\"_held\":true") }
+    if held.get("color").is_some() || held.get("trueColor").is_some() { out.push(rp_fields(held,["trueColor"])) }
+    else { out.push(rp_fields(layer,["trueColor"])) }
+    out.push("}")
+    out
+}
+
+priv fn pic_linetypes(lines: std.json.DocNode) -> str {
+    let it = lines.elems()
+    let out: Vec<str> = []
+    while it.next(lines) is .Some(line) {
+        let description = rp_raw(line,"description","\"\"")
+        let item = "{\"name\":${rp_raw(line,"name")},\"description\":$description,\"pattern\":${rp_raw(line,"pattern")}"
+        if line.get("marks") is .Some(marks) {
+            let parts: Vec<str> = []
+            let scan = marks.elems()
+            while scan.next(marks) is .Some(m) {
+                let base = "\"after\":${rp_raw(m,"after")}${rp_fields(m,["rotation","orient","offset"])}"
+                let kind = if m.get("text").is_some() { rp_fields(m,["text","style","height"]) }
+                    else { rp_fields(m,["glyph","file","scale"]) }
+                parts.push("{$base$kind}")
+            }
+            item.push(",\"marks\":${rp_array(parts)}")
+        }
+        item.push("}")
+        out.push(move item)
+    }
+    rp_array(out)
+}
+
+// A file stores the placed MTEXT point. Measure the note using the
+// existing leader implementation, then absorb the residual along the
+// attachment axis in the gap, without moving its arrowheads.
+priv fn pic_gap(b: ReadBuild,e: std.json.DocNode,entity: str,style: str,gap: f64,vertical: bool,ahead: bool) -> f64 fails { DrawingError } {
+    let key = author_key(cad_str(e,"textStyle"))
+    let font = "{}"
+    if b.lettering.get_view(key) is .Some(t) {
+        if t.supplied { return gap }
+        let family = b.styles.get_cloned(key) ?? "txt.shx"
+        font = "{\"font\":${std.json.encode(family)},\"widthFactor\":${model_number(t.width)},\"obliqueAngle\":${model_number(t.slant)}}"
+    }
+    let request = read_json("{\"leader\":{$entity},\"style\":{$style,\"gap\":${model_number(gap)}},\"font\":$font}")?
+    let placed = read_json(la_picture(request.root())?)?
+    let delta = scene_minus(cad_point(e,"textAt"),cad_point(placed.root(),"location"))
+    let offset = if vertical { delta.y } else { delta.x }
+    if !offset.is_finite() { return gap }
+    (gap+(if ahead { offset } else { -offset })).max(0.0)
+}
+
+priv fn pic_convert(input: [u8]) -> str fails { DrawingError } {
+    let text = std.text.from_utf8_slice(input) ?? fail drawing_error("Invalid picture input")
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates: .Reject }) ?? fail drawing_error("Invalid picture JSON")
+    let packet = doc.root()
+    let read = packet.get("read") ?? fail drawing_error("Missing picture read")
+    if !rp_valid(read) { fail drawing_error("Expected a DrawingRead") }
+    let refs = packet.get("xrefs") ?? fail drawing_error("Missing reference map")
+    let sizes = packet.get("pageSizes") ?? fail drawing_error("Missing page sizes")
+    let file = cad_str(packet,"file")
+    let notes = ReadNotes { live: true,file: rp_field_file(file),layout: cad_str(packet,"layout") }
+    for c in file.chars() { if c > 127 { notes.ascii = false; break } }
+    let host: Map<str,std.json.DocElems> = Map.new()
+    let (drawing,xrefs) = rp_build(read,refs,sizes,host,packet,"",0,mut notes,packet.get("supplied"))?
+    let report = "{\"fonts\":${rp_array(notes.fonts)},\"notDrawn\":${rp_counts(notes.omitted)},\"approximate\":${rp_counts(notes.near)}}"
+    "{\"drawing\":$drawing,\"notes\":$report,\"xrefs\":$xrefs}"
+}
+
+@export("tsdraft_picture")
+pub fn picture_into(input: [u8],mut out: [u8]) -> u32 {
+    if input.len == 0 || input.len > 67108864 || out.len < 4 { return 0 }
+    let reply = pic_convert(input) ?? return 0
+    export_bytes(reply,mut out)
+}

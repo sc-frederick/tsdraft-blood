@@ -1,0 +1,91 @@
+namespace tsdraft
+
+priv fn omit_append(mut out: str, n: std.json.DocNode, details: str, position: u64, projected: bool) fails { DrawingError } {
+    if out.len()+n.raw_bytes().len()+details.len()+32 > DRAWING_JSON_LIMIT { fail drawing_error("Build diagnostics exceed 64 MiB") }
+    if out.len() > 1 { out.push(",") }
+    if projected {
+        // Live calls, attached metadata and the diagnostics themselves
+        // remain in JS. Only the stable ordering and additions cross back.
+        out.push("{\"index\":$position")
+        if !details.is_empty() { out.push(","); out.push(details) }
+        out.push("}")
+    } else if details.is_empty() {
+        out.push(standard_raw(n))
+    } else {
+        let combined = DxJson {}
+        let entity = details.starts_with("\"kind\"")
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            if f.key_eq("bounds") || (entity && (f.key_eq("kind") || f.key_eq("layer"))) { continue }
+            combined.put(f.key_str(),standard_raw(f.value))
+        }
+        combined.fields.push(",")
+        combined.fields.push(details)
+        out.push(combined.json())
+    }
+}
+
+priv fn omit_order(list: std.json.DocNode, index: OmitIndex, projected: bool) -> str fails { DrawingError } {
+    let out = "["
+    for warning in [false,true] {
+        let i = 0u64
+        let scan = list.elems()
+        while scan.next(list) is .Some(n) {
+            if (cad_str(n,"severity") == "warning") == warning {
+                let slot = if index.slots.is_empty() { 0u64 } else { index.slots[i] }
+                omit_append(mut out,n,index.details[slot],i,projected)?
+            }
+            i += 1
+        }
+    }
+    out.push("]")
+    move out
+}
+
+priv fn omit_annotated(list: std.json.DocNode, drawing: std.json.DocNode, refs: std.json.DocNode, projected: bool) -> str fails { DrawingError } {
+    if !list.is_array() || list.len() > 500000 { fail drawing_error("Expected a bounded list of diagnostics") }
+    let index = omit_locations(list,drawing,refs)?
+    omit_order(list,index,projected)?
+}
+
+/// Fallback for a failed picture and a failed recovery attempt.
+pub fn cli_errors_first(report: LintResult) -> str fails { DrawingError } {
+    if !report.complete { fail drawing_error("Incomplete lint report") }
+    let diagnostics = read_json(lint_json(report))?
+    omit_order(diagnostics.root(),OmitIndex {},false)?
+}
+
+/// Build diagnostics for the drawing shown. Native lint does not attach
+/// JS call sites. The live adapter normalizes those on their original objects.
+pub fn cli_linted(report: LintResult, doc: std.json.Doc, refs: std.json.Doc = std.json.Doc.new()) -> str fails { DrawingError } {
+    if !report.complete { fail drawing_error("Incomplete lint report") }
+    if doc.is_empty() || doc.raw().len > DRAWING_JSON_LIMIT { fail drawing_error("Expected drawing up to 64 MiB") }
+    if !refs.is_empty() && refs.raw().len > DRAWING_JSON_LIMIT { fail drawing_error("Expected xrefs up to 64 MiB") }
+    if report.diagnostics.is_empty() { return "[]" }
+    let diagnostics = read_json(lint_json(report))?
+    if !refs.is_empty() { return omit_annotated(diagnostics.root(),doc.root(),refs.root(),false)? }
+    let empty = read_json("{}")?
+    omit_annotated(diagnostics.root(),doc.root(),empty.root(),false)?
+}
+
+priv fn omit_request(input: std.json.DocNode) -> str fails { DrawingError } {
+    let drawing = input.get("drawing") ?? fail drawing_error("Missing drawing")
+    if input.get("items") is .Some(list) {
+        if !list.is_array() || list.len() > 500000 { fail drawing_error("Invalid omitted item list") }
+        let names: Vec<str> = []
+        let it = list.elems()
+        while it.next(list) is .Some(item) { names.push(item.as_str() ?? fail drawing_error("Expected an item path")) }
+        return omit_drawing(drawing,names)?
+    }
+    let found = input.get("diagnostics") ?? fail drawing_error("Missing diagnostics")
+    let refs = input.get("refs") ?? fail drawing_error("Missing xrefs")
+    omit_annotated(found,drawing,refs,true)?
+}
+
+@export("tsdraft_cli_omit")
+pub fn cli_omit_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len() > DRAWING_JSON_LIMIT || out.len() < 4 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input,std.json.ParseOptions { max_depth:128,surrogates:.Reject }) ?? return 0
+    let answer = omit_request(doc.root()) ?? return 0
+    export_bytes(answer,mut out)
+}

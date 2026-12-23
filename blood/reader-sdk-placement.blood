@@ -1,0 +1,111 @@
+namespace tsdraft
+
+// Resolve the spelling against the file, then any user-supplied additions.
+// A new explicit revision layer needs a real definition, even when the
+// only thing the user draws on it is a deferred cloud.
+priv fn sdk_mark_layer(mut e: EditBuilder) fails { DrawingError } {
+    let key = author_key(e.rev.layer)
+    let layers = cad_field(e.snapshot.root(),"layers")
+    let it = layers.elems()
+    while it.next(layers) is .Some(row) {
+        let name = cad_str(row,"name")
+        if author_key(name) == key { e.rev.layer = move name; return }
+    }
+    if e.extra.definitions.get_view("layers/$key") is .Some(held) {
+        let doc = read_json(held)?
+        e.rev.layer = cad_str(doc.root(),"name")
+    }
+}
+
+priv fn sdk_mark(mut e: EditBuilder, layout: str, entity: str) fails { DrawingError } {
+    let name = sdk_space(e,layout)?
+    let list = edit_document("[$entity]")?
+    let batch = SdkBatch {}
+    sdk_batch_space(mut batch,e.extra,name,list.root())?
+    let key = author_record_key("layers",e.rev.layer)
+    if !e.held.contains(key) {
+        let raw = e.extra.definitions.get_cloned(key) ?? {
+            let d = DrawingBuilder.new()?
+            d.layer(e.rev.layer)?
+            d.records.get_cloned(key) ?? fail drawing_error("Missing revision layer")
+        }
+        let row = read_json(raw)?
+        sdk_definition(mut batch,e.extra,"layers",row.root())?
+    }
+    let size = e.size
+    sdk_accept(mut e,batch,size)?
+}
+
+priv fn sdk_insert(mut e: EditBuilder, raw: str) fails { DrawingError } {
+    let doc = read_document(raw)?
+    let n = doc.root()
+    let options = cad_field(n,"options")
+    let insert = DxJson {}
+    insert.text("kind","insert")
+    insert.text("layer",e.rev.layer)
+    insert.text("block",cad_str(n,"block"))
+    insert.put("at",author_point(sdk_xy(cad_field(n,"point")))?)
+    let scale = cad_num(options,"scale")
+    let value = author_insert_scale(xy(scale,scale))?
+    if !value.is_empty() { insert.put("scale",value) }
+    let angle = cad_num(options,"rotation")
+    if angle != 0.0 { insert.put("rotation",author_number(angle)?) }
+    let _ = author_text(e.rev.number,false)?
+    eb_copy(mut insert,options,"attributes")
+    eb_copy(mut insert,options,"id")
+    sdk_mark(mut e,cad_str(n,"layout"),insert.json())?
+}
+
+priv fn sdk_clouds(mut e: EditBuilder, id: str, raw: str, mut drawn: Vec<str>) fails { DrawingError } {
+    let doc = read_document(raw)?
+    let list = cad_field(doc.root(),"plans")
+    let it = list.elems()
+    while it.next(list) is .Some(plan) {
+        let outline = cad_field(plan,"outline")
+        if outline.len() < 3 { fail drawing_error(cad_str(plan,"empty")) }
+        let target = cad_field(plan,"target")
+        let d = DrawingBuilder { units:"in", dxf:"R2018", scale:"1", current:e.rev.layer.clone() }
+        d.cloud(abpath_points(outline)?,cad_num(target,"arc"),PolylineOptions { id:.Some(cad_str(plan,"id")) })?
+        if plan.get("extent").is_some() { let _ = rk_outline(plan)? }
+        sdk_mark(mut e,cad_str(target,"layout"),d.model[0])?
+        let record = DxJson {}
+        record.text("id",id)
+        eb_copy(mut record,target,"layout")
+        eb_copy(mut record,plan,"outline")
+        eb_copy(mut record,plan,"scale")
+        drawn.push(record.json())
+    }
+}
+
+// Resolve all marks against the same statement-only preview. Earlier
+// additions and revision graphics cannot alter later placement decisions.
+priv fn sdk_finish(mut e: EditBuilder, prefix: str) fails { DrawingError } {
+    sdk_mark_layer(mut e)?
+    let after = ""
+    if !e.statements.is_empty() {
+        let plan = edit_document("$prefix}")?
+        let preview = read_json(edit_preview(plan,e.snapshot)?)?
+        after = rp_raw(preview.root(),"edited")
+    }
+    let drawn: Vec<str> = []
+    let count = 0u64
+    for i in 0..e.rev.asked.len() {
+        let text = e.rev.asked[i].clone()
+        let item = read_json(text)?
+        let n = item.root()
+        let cloud = n.get("ask").is_some()
+        let request = sdk_revision_request(e,if cloud { "plans" } else { "insert" })?
+        for key in ["options","id","ask","at"] { eb_copy(mut request,n,key) }
+        if !after.is_empty() { request.put("after",after) }
+        if cloud { request.array("statements",e.statements) }
+        else {
+            count += 1
+            request.put("count","$count")
+            request.array("drawn",drawn)
+        }
+        let reply = sdk_kit(e,request)?
+        let id = cad_str(n,"id")
+        if cloud { sdk_clouds(mut e,id,reply,mut drawn)? }
+        else { sdk_insert(mut e,reply)? }
+    }
+}

@@ -1,0 +1,191 @@
+// Only the supplied bytes can be edited. Publication, locks and backups
+// belong to the caller, after all four independent checks pass.
+namespace tsdraft
+
+pub struct CliWriteResult {
+    pub written: std.bytes.Bytes
+    pub sha256: str
+    pub checks: str
+    pub diagnostics: str
+    pub plan: str
+}
+
+priv fn cw_hash(file: [u8]) -> str {
+    std.enc.hex_str_in(std.crypto.sha256(file),.Lower)
+}
+
+priv fn cw_source(source: [u8], edit: std.json.Doc, dwg: bool, job: bool = false) -> str fails { DrawingError } {
+    if source.len()==0 || source.len()>DRAWING_JSON_LIMIT { fail drawing_error("Expected source bytes up to 64 MiB") }
+    if edit.is_empty() || edit.raw().len>16777216 { fail drawing_error("Expected an edit up to 16 MiB") }
+    let a = edit.root()
+    // Iterating a map and looking up a selection must agree at every depth.
+    let unique = std.bytes.Bytes.new()
+    canonical_write(mut unique,a,true)?
+    edit_validate(edit)?
+    let actual = cw_hash(source)
+    let expected = cad_str(a,"sha256")
+    if expected!=actual {
+        fail drawing_error("${cad_str(a,"file")} has the SHA-256 $actual, not the $expected the edit was planned on: it changed after the edit was planned")
+    }
+    if !job && (cad_count(a,"sheets")>0 || cad_count(a,"workbooks")>0) {
+        fail drawing_error("This edit needs external sheet or workbook checks that a standalone write cannot run.")
+    }
+    let options = DxJson {}
+    options.flag("geometry",true)
+    options.flag("fieldText",true)
+    if a.get("only") is .Some(only) { options.put("only",standard_raw(only)) }
+    let settings = read_settings(options.json())?
+    read_file_with(source,settings,dwg)?
+}
+
+priv fn cw_ready(read: std.json.Doc) fails { DrawingError } {
+    inspect_checked_read(read)?
+    let r = read.root()
+    if cad_field(r,"model").get("entities").is_none() || ea_past(r) {
+        fail drawing_error("A standalone write requires a complete geometry read")
+    }
+    // Only unselected sheets may lack geometry. The full record scans
+    // below still cover these sheets and every filtered model entity.
+    let part = rw_part(r,false)?
+    let kept: std.BTreeSet<str> = std.BTreeSet.new()
+    let layouts = cad_field(r,"layouts")
+    let scan = layouts.elems()
+    while scan.next(layouts) is .Some(page) {
+        let key = author_record_key("layouts",cad_str(page,"name"))
+        if part.active && !part.kept.contains(key) {
+            if page.get("entities").is_some() { fail drawing_error("Unexpected geometry outside the requested layouts") }
+            continue
+        }
+        if page.get("entities").is_none() { fail drawing_error("A standalone write cannot verify an omitted layout") }
+        if part.active && !kept.insert(move key) { fail drawing_error("Ambiguous selected layout") }
+    }
+    if kept.len()!=part.requested.len() { fail drawing_error("A selected layout is missing from the source read") }
+}
+
+// The reader orders area corners, deduplicates sheet names and returns
+// the file's spelling. Compare those normalized selections before lint.
+priv fn cw_scope(a: std.json.DocNode, r: std.json.DocNode) fails { DrawingError } {
+    if a.get("only").is_none() && r.get("only").is_none() { return }
+    let requested = rw_part(a,false)?
+    let actual = rw_part(r,false)?
+    let mismatch = "The source read does not match the requested edit scope"
+    if requested.active!=actual.active || requested.requested.len()!=actual.requested.len() ||
+        requested.areas.len()!=actual.areas.len() { fail drawing_error(mismatch) }
+    for name in requested.requested {
+        if !actual.kept.contains(author_record_key("layouts",name)) { fail drawing_error(mismatch) }
+    }
+    for i in 0..requested.areas.len() {
+        if requested.areas[i]!=actual.areas[i] { fail drawing_error(mismatch) }
+    }
+    // A sheet omitted on both sides has no entity list to compare. New
+    // records from the handle seed alone cannot verify an addition there.
+    let .Some(add) = a.get("additions") else { return }
+    let layouts = cad_field(add,"layouts")
+    let fields = layouts.fields()
+    while fields.next(layouts) is .Some(f) {
+        if f.value.len()>0 && !actual.kept.contains(author_record_key("layouts",f.key_str())) {
+            fail drawing_error("Cannot verify additions to a layout outside the edit's only: ${std.json.encode(f.key_str())}")
+        }
+    }
+}
+
+priv fn cw_lint(read: std.json.Doc, edit: std.json.Doc, repath: bool = false) -> str fails { DrawingError } {
+    cw_ready(read)?
+    cw_scope(edit.root(),read.root())?
+    let diagnostics = lint_edit_model(edit,read)?
+    let doc = read_document(diagnostics)?
+    let items = doc.root()
+    let it = items.elems()
+    let errors = 0u64
+    let first = ""
+    while it.next(items) is .Some(d) {
+        if cad_str(d,"severity")!="error" { continue }
+        if errors==0 { first = "${cad_str(d,"rule")}: ${cad_str(d,"message")}" }
+        errors += 1
+    }
+    if errors>0 {
+        let count = if errors==1 { "an error" } else { "$errors errors" }
+        fail drawing_error("lintEdit gives $count for the edit, the first $first")
+    }
+    if !repath && cw_repaths(edit.root()) { fail drawing_error("A standalone write cannot check a new xref path.") }
+    move diagnostics
+}
+
+priv fn cw_repaths(edit: std.json.DocNode) -> bool {
+    let list = cad_field(edit,"statements")
+    let scan = list.elems()
+    while scan.next(list) is .Some(s) { if cad_str(s,"kind")=="xref" { return true } }
+    false
+}
+
+priv fn cw_verify(source: [u8], read: std.json.Doc, edit: std.json.Doc, written: [u8], dwg: bool) -> str fails { DrawingError } {
+    if written.len()==0 || written.len()>DRAWING_JSON_LIMIT { fail drawing_error("Expected an edited copy up to 64 MiB") }
+    if !dwg { return check_edited_dxf(source,read,edit,written)? }
+    let p = le_steps(edit,read.root())?
+    let reseed = p.extra || p.prior || p.copies
+    let (old,was) = cw_dwg(source,reseed)?
+    let (copy,now) = cw_dwg(written,reseed)?
+    ea_checks(old,read,edit,copy,was,now,written,true)?
+}
+
+/// Audit caller-supplied output. Reconstruct the source read to reject
+/// snapshots with the right digest but stale data. The returned check
+/// array can include failures for the caller to show.
+pub fn cli_write_verify(source: [u8], read: std.json.Doc, edit: std.json.Doc, written: [u8], dwg: bool) -> str fails { DrawingError } {
+    cw_audit(source,read,edit,written,dwg,false)?
+}
+
+priv fn cw_audit(source: [u8], read: std.json.Doc, edit: std.json.Doc, written: [u8], dwg: bool, repath: bool) -> str fails { DrawingError } {
+    let raw = cw_source(source,edit,dwg)?
+    let actual = read_document(raw)?
+    cw_ready(read)?
+    if !std.bytes.eq(actual.raw(),read.raw()) && canonical_value(actual.root())?!=canonical_value(read.root())? {
+        fail drawing_error("The supplied read does not match the source bytes")
+    }
+    let _ = cw_lint(actual,edit,repath)?
+    cw_verify(source,actual,edit,written,dwg)?
+}
+
+priv fn cw_passed(checks: str) fails { DrawingError } {
+    let doc = read_document(checks)?
+    let list = doc.root()
+    let names = ["read-back","structure","before-after","lint"]
+    if !list.is_array() || list.len()!=names.len() { fail drawing_error("Incomplete write audit") }
+    let failures: Vec<str> = []
+    for i in 0..names.len() {
+        let check = list.at(i) ?? fail drawing_error("Missing write audit check")
+        if cad_str(check,"check")!=names[i] { fail drawing_error("Unexpected write audit check") }
+        if !cad_bool(check,"passed") { failures.push(names[i].clone()) }
+        if cad_count(check,"notCompared")>0 { fail drawing_error("The edited copy contains blocks that were not verified") }
+    }
+    if !failures.is_empty() { fail drawing_error("The written file failed the check ${std.text.join(failures,", ")}") }
+}
+
+/// Return publishable bytes only after a fresh read, lint, rewrite and
+/// read-back audit. The digest covers exactly the returned bytes.
+pub fn cli_write_edit(source: [u8], edit: std.json.Doc, dwg: bool) -> CliWriteResult fails { DrawingError } {
+    cw_write(source,edit,dwg,false)?
+}
+
+// The job holds these bytes until it has proved the sheets of every copy
+// together. Keep the full edit for validation, diagnostics and the plan hash.
+priv fn job_edit(source: [u8], edit: std.json.Doc, dwg: bool) -> CliWriteResult fails { DrawingError } {
+    cw_write(source,edit,dwg,true)?
+}
+
+priv fn cw_write(source: [u8], edit: std.json.Doc, dwg: bool, job: bool) -> CliWriteResult fails { DrawingError } {
+    let raw = cw_source(source,edit,dwg,job)?
+    cw_checked(source,read_document(raw)?,edit,dwg,false)?
+}
+
+// Only a project job may take responsibility for checking a new reference
+// from the source directory. Keep this path separate from write-edit.
+priv fn cw_checked(source: [u8], read: std.json.Doc, edit: std.json.Doc, dwg: bool, repath: bool) -> CliWriteResult fails { DrawingError } {
+    let diagnostics = cw_lint(read,edit,repath)?
+    let written = edit_checked_file(source,edit,dwg)?
+    let checks = cw_verify(source,read,edit,written,dwg)?
+    cw_passed(checks)?
+    let sha256 = cw_hash(written)
+    let plan = cw_hash(standard_canonical(edit.root(),edit.root(),false,0,true)?)
+    CliWriteResult { written,sha256,checks,diagnostics,plan }
+}

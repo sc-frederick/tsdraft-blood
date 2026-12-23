@@ -1,0 +1,288 @@
+namespace tsdraft
+
+// A new pen property follows the nearest preceding group already in the
+// subclass. Several new properties may share one insertion point.
+priv fn rw_dxf_property(r: RwDxfRecord, mut p: RwDxfPlan, code: i64, text: str, numeric: bool) fails { DrawingError } {
+    let layer = r.kind == "LAYER"
+    let marker = if layer { "AcDbLayerTableRecord" } else { "AcDbEntity" }
+    let order: Vec<i64> = if layer { [2, 70, 62, 420, 430, 440, 6, 290, 370, 390, 347, 348] } else { [8, 6, 62, 420, 430, 440, 48, 370] }
+    let anchor = RW_DXF_NONE
+    let rank: u64 = 0
+    let active = false
+    for g in r.groups {
+        if !g.own { continue }
+        if g.code == 100 {
+            if active { break }
+            active = g.text.trim() == marker
+            if active { anchor = g.end }
+            continue
+        }
+        if !active { continue }
+        if g.code == code {
+            if text.is_empty() { rw_dxf_put(mut p, g.start, g.end, "")? }
+            else if numeric { rw_dxf_set(mut p, g, dx_num(text, std.f64.NAN))? }
+            else { rw_dxf_put(mut p, g.value, g.stop, text)? }
+            return
+        }
+        for i in rank..order.len() {
+            if order[i] == code { break }
+            if order[i] == g.code { anchor = g.end; rank = i+1; break }
+        }
+    }
+    if text.is_empty() { return }
+    if anchor == RW_DXF_NONE { fail drawing_error("Missing DXF subclass $marker") }
+    let digits = if code == 62 || code == 370 { 6u64 } else { 9u64 }
+    let padded = if numeric && !text.contains(".") { rw_dxf_pad(text, digits) } else { text.clone() }
+    rw_dxf_put(mut p, anchor, anchor, rw_dxf_pair(code, padded, rw_dxf_ending(r)))?
+}
+
+priv fn rw_dxf_xref_layer(r: RwDxfRecord) -> bool {
+    let bits = std.num.parse_i64(rw_dxf_get(r, 70, "0")) ?? 0
+    rw_dxf_get(r, 2).contains("|") || (bits&16) != 0
+}
+
+priv fn rw_dxf_table(d: RwDxfDoc, table: str, name: str) -> str fails { DrawingError } {
+    let key = name.ascii_upper_str()
+    let i = d.tables.get_cloned("$table:$key") ?? fail drawing_error("Unknown DXF $table $name")
+    if table == "LAYER" && rw_dxf_xref_layer(d.records[i]) {
+        fail drawing_error("Cannot draw on an xref layer")
+    }
+    rw_dxf_get(d.records[i], 2)
+}
+
+priv fn rw_dxf_text_source(read: std.json.DocNode, r: RwDxfRecord, mut w: RwDxfWork) -> str fails { DrawingError } {
+    let attr = r.kind == "ATTRIB"
+    let owner = if attr { r.owner } else { r.handle }
+    let cursor = w.visible.get_cloned(owner) ?? fail drawing_error("Missing justified DXF text")
+    let space = if w.paper.get_cloned(owner) is .Some(layout) {
+        le_node(cad_field(read,"layouts"),layout)?
+    } else { cad_field(read,"model") }
+    let parent = le_node(cad_field(space,"entities"),cursor)?
+    w.steps += parent.raw_bytes().len
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF text placement work") }
+    let attrs = cad_field(parent,"attributes")
+    let e = parent
+    if attr {
+        let it = attrs.elems()
+        while it.next(attrs) is .Some(a) {
+            if le_handle(a) == r.handle { e = a; break }
+        }
+    }
+    if le_handle(e) != r.handle { fail drawing_error("Mismatched DXF text placement") }
+    if !w.indexed { w.styles = ch_index(read)?; w.indexed = true }
+    standard_raw(e)
+}
+
+// An unknown font leaves the existing alignment point for the CAD
+// application to lay out. A measured face also updates the stored start.
+priv fn rw_dxf_placement(read: std.json.DocNode, r: RwDxfRecord, c: std.json.DocNode,
+    height: f64, mut w: RwDxfWork) -> f64 fails { DrawingError } {
+    let raw = rw_dxf_text_source(read,r,mut w)?
+    let source = read_json(raw)?
+    let e = source.root()
+    let value = cad_str(e,"value")
+    if c.get("text") is .Some(change) {
+        let (after,why) = le_written(value,change,false)?
+        if !why.is_empty() { fail drawing_error(why) }
+        value = move after
+    }
+    let json = ch_place(read,w.styles,e,value,height)?
+    if json == "null" { return height }
+    let doc = read_json(json)?
+    let placed = doc.root()
+    let start = cad_point(placed,"stored")
+    let old = cad_point(e,"stored")
+    let width = cad_num(placed,"widthFactor",1.0)
+    let factor = width != cad_num(e,"widthFactor",1.0)
+    let point = placed.get("stored").is_some() && (old.x != start.x || old.y != start.y)
+    if (point || factor) && rw_dxf_face(r)? != 1.0 { fail drawing_error("Unsupported DXF text extrusion") }
+    if point {
+        for code in [10i64,20i64] {
+            let i = rw_dxf_find(r,code)
+            if i == RW_DXF_NONE { fail drawing_error("Missing DXF text start") }
+            let n = if code == 10 { start.x } else { start.y }
+            if rw_dxf_number(r.groups[i])? != n { rw_dxf_set(mut w.plan,r.groups[i],n)? }
+        }
+    }
+    if factor {
+        let i = rw_dxf_find(r,41)
+        if i != RW_DXF_NONE { rw_dxf_set(mut w.plan,r.groups[i],width)? }
+        else if width != 1.0 {
+            let at = rw_dxf_anchor(r,[1])?
+            rw_dxf_put(mut w.plan,at,at,rw_dxf_pair(41,rw_dxf_decimal(width)?,rw_dxf_ending(r)))?
+        }
+    }
+    cad_num(placed,"height",height)
+}
+
+priv fn rw_dxf_text_change(read: std.json.DocNode, r: RwDxfRecord, c: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let embedded = r.kind == "ATTRIB" && rw_dxf_find(r,101) != RW_DXF_NONE
+    let paragraph = r.kind == "MTEXT" || embedded
+    if !(r.kind == "TEXT" || r.kind == "ATTRIB" || paragraph) { fail drawing_error("Unsupported DXF text change") }
+    let justified = !paragraph && (rw_dxf_get(r,72,"0") != "0" || rw_dxf_get(r,if r.kind == "ATTRIB" { 74 } else { 73 },"0") != "0")
+    if c.get("height").is_some() || justified {
+        let i = rw_dxf_find(r,40)
+        if i == RW_DXF_NONE { fail drawing_error("Missing DXF text height") }
+        let before = rw_dxf_number(r.groups[i])?
+        let h = cad_num(c,"height",before)
+        if justified { h = rw_dxf_placement(read,r,c,h,mut w)? }
+        if h <= 0.0 { fail drawing_error("Invalid DXF text height") }
+        if before != h { rw_dxf_set(mut w.plan,r.groups[i],h)? }
+    }
+    if c.get("width").is_some() {
+        let i = rw_dxf_find(r, 41)
+        if !paragraph || i == RW_DXF_NONE { fail drawing_error("Invalid text width") }
+        let width = cad_num(c, "width")
+        rw_dxf_set(mut w.plan, r.groups[i], width)?
+        let marker = rw_dxf_find(r, 101)
+        if marker != RW_DXF_NONE {
+            for j in marker+1..r.groups.len() {
+                let g = r.groups[j]
+                if g.own && (g.code == 40 || g.code == 42 || g.code == 44) { rw_dxf_set(mut w.plan,g,width)? }
+            }
+        }
+    }
+    let change = c.get("text") ?? return
+    let old = ""
+    let first = RW_DXF_NONE
+    let active = false
+    for i in 0..r.groups.len() {
+        let g = r.groups[i]
+        if !g.own { continue }
+        if g.code == 101 { if !embedded { break }; active = true; continue }
+        if g.code == 100 { active = !embedded && g.text == (if paragraph { "AcDbMText" } else { "AcDbText" }) }
+        if !active || !(g.code == 1 || g.code == 3) { continue }
+        old.push(g.text)
+        if first == RW_DXF_NONE { first = i } else { rw_dxf_put(mut w.plan, g.start, g.end, "")? }
+    }
+    if first == RW_DXF_NONE { fail drawing_error("Missing DXF text value") }
+    let (value,why) = le_written(dx_text(old,!paragraph)?, change, paragraph)?
+    if !why.is_empty() { fail drawing_error(why) }
+    if cad_bad_field(value) || value.contains("%<") { fail drawing_error("Unsafe DXF text value") }
+    for byte in value.chars() {
+        if (byte < 32 && byte != 9) || byte == 127 { fail drawing_error("Invalid DXF text character") }
+    }
+    let escaped = cad_escape(value, !paragraph).replace("\t", "^I")
+    let body = ""
+    let eol = rw_dxf_ending(r)
+    if paragraph {
+        let at: u64 = 0
+        let units: u64 = 0
+        let i: u64 = 0
+        while i < escaped.len() {
+            let byte = escaped.byte(i)
+            let size = if byte >= 240 { 2u64 } else { 1u64 }
+            if units+size > 250 || (units == 249 && byte == '^') {
+                body.push(rw_dxf_pair(3, escaped[at..i], eol))
+                units = 0
+                at = i
+            }
+            units += size
+            i += if byte < 128 { 1u64 } else if byte < 224 { 2u64 } else if byte < 240 { 3u64 } else { 4u64 }
+        }
+        body.push(rw_dxf_pair(1, escaped[at..escaped.len()], eol))
+    } else { body.push(rw_dxf_pair(1, escaped, eol)) }
+    rw_dxf_put(mut w.plan, r.groups[first].start, r.groups[first].end, body)?
+}
+
+priv fn rw_dxf_change(d: RwDxfDoc, r: RwDxfRecord, c: std.json.DocNode, layer: bool, mut p: RwDxfPlan) fails { DrawingError } {
+    if c.get("move").is_some() || (r.kind != "MULTILEADER" && c.get("boxHeight").is_some()) || (c.get("attributes").is_some() && r.kind != "INSERT" && r.kind != "SEQEND") {
+        fail drawing_error("Unsupported DXF entity change")
+    }
+    if c.get("layer").is_some() {
+        let name = rw_dxf_table(d, "LAYER", cad_str(c, "layer"))?
+        rw_dxf_property(r, mut p, 8, name, false)?
+    }
+    let index = cad_num(c, "color")
+    let rgb = c.get("trueColor").is_some()
+    let color = c.get("color").is_some() || rgb
+    if rgb {
+        let x = cad_num(c, "trueColor").to_u64()
+        let (aci, _) = cad_channels([(x>>16).to_f64(), ((x>>8)&255).to_f64(), (x&255).to_f64()])?
+        index = aci.to_f64()
+    }
+    if layer {
+        if rw_dxf_xref_layer(r) { rw_dxf_override(d, r, c, mut p)? }
+        let flags = rw_dxf_find(r, 70)
+        let aci = rw_dxf_find(r, 62)
+        if flags == RW_DXF_NONE || aci == RW_DXF_NONE { fail drawing_error("Incomplete DXF layer") }
+        let bits = std.num.parse_i64(r.groups[flags].text.trim()) ?? fail drawing_error("Invalid DXF layer flags")
+        let new = bits
+        if c.get("frozen").is_some() { new = if cad_bool(c, "frozen") { new|1 } else { new & -2 } }
+        if c.get("locked").is_some() { new = if cad_bool(c, "locked") { new|4 } else { new & -5 } }
+        if new != bits { rw_dxf_set(mut p, r.groups[flags], new.to_f64())? }
+        let held = rw_dxf_number(r.groups[aci])?
+        if !color { index = held.abs() }
+        if !cad_bool(c, "on", held >= 0.0) { index = -index }
+        if held != index { rw_dxf_set(mut p, r.groups[aci], index)? }
+    } else if color {
+        rw_dxf_property(r, mut p, 62, if index == 256.0 { "" } else { model_number(index) }, true)?
+    }
+    if color {
+        rw_dxf_property(r, mut p, 420, if rgb { model_number(cad_num(c, "trueColor")) } else { "" }, true)?
+        rw_dxf_property(r, mut p, 430, "", false)?
+    }
+    if c.get("linetype").is_some() {
+        let line = cad_str(c, "linetype")
+        if layer && (line.ascii_upper_str() == "BYLAYER" || line.ascii_upper_str() == "BYBLOCK") {
+            fail drawing_error("Invalid DXF layer linetype")
+        }
+        let name = if line.ascii_upper_str() == "BYLAYER" && !layer { "" }
+            else if line.ascii_upper_str() == "BYBLOCK" && !layer { "ByBlock" }
+            else { rw_dxf_table(d, "LTYPE", line)? }
+        rw_dxf_property(r, mut p, 6, name, false)?
+    }
+    if c.get("plot").is_some() { rw_dxf_property(r, mut p, 290, if cad_bool(c, "plot") { "" } else { "0" }, true)? }
+    if c.get("lineweight").is_some() {
+        let weight = match cad_str(c, "lineweight") {
+            "ByLayer" => ""
+            "Default" => "-3"
+            "ByBlock" => "-2"
+            _ => model_number(cad_num(c, "lineweight"))
+        }
+        rw_dxf_property(r, mut p, 370, weight, true)?
+    }
+    if c.get("linetypeScale").is_some() {
+        let x = cad_num(c, "linetypeScale")
+        rw_dxf_property(r, mut p, 48, if x == 1.0 { "" } else { rw_dxf_decimal(x)? }, true)?
+    }
+}
+
+// An xref refresh discards a host layer change unless its override mask
+// names that property and the drawing retains overrides.
+priv fn rw_dxf_override(d: RwDxfDoc, r: RwDxfRecord, c: std.json.DocNode, mut p: RwDxfPlan) fails { DrawingError } {
+    let flags: i64 = 0
+    if c.get("on").is_some() { flags |= 1 }
+    if c.get("frozen").is_some() { flags |= 2 }
+    if c.get("locked").is_some() { flags |= 4 }
+    if c.get("plot").is_some() { flags |= 8 }
+    if c.get("linetype").is_some() { flags |= 32 }
+    if c.get("lineweight").is_some() { flags |= 64 }
+    if c.get("color").is_some() || c.get("trueColor").is_some() { flags |= 272 }
+    let app = "AcXRefLayerPropertyOverride"
+    for i in 0..r.groups.len() {
+        if r.groups[i].code != 1001 || r.groups[i].text.trim() != app { continue }
+        if i+1 == r.groups.len() || r.groups[i+1].code != 1071 { fail drawing_error("Invalid xref layer mask") }
+        let g = r.groups[i+1]
+        let old = std.num.parse_i64(g.text.trim()) ?? fail drawing_error("Invalid xref layer override")
+        if old != (old|flags) { rw_dxf_set(mut p, g, (old|flags).to_f64())? }
+        return
+    }
+    if !d.tables.contains("APPID:ACXREFLAYERPROPERTYOVERRIDE") { fail drawing_error("Missing xref layer override application") }
+    let end = rw_dxf_ending(r)
+    let text = rw_dxf_pair(1001, app, end)
+    text.push(rw_dxf_pair(1071, rw_dxf_pad("$flags", 9), end))
+    rw_dxf_put(mut p, r.end, r.end, text)?
+}
+
+priv fn rw_dxf_retain(header: RwDxfRecord, mut p: RwDxfPlan) -> bool fails { DrawingError } {
+    for i in 0..header.groups.len()-1 {
+        if header.groups[i].code != 9 || header.groups[i].text.trim() != "\x24VISRETAIN" { continue }
+        let g = header.groups[i+1]
+        if g.text.trim() != "1" {
+            rw_dxf_set(mut p, g, 1.0)?
+            return true
+        }
+    }
+    false
+}

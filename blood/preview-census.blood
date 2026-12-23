@@ -1,0 +1,187 @@
+namespace tsdraft
+
+// Count differences against the reader's census. A read can include
+// entities the geometry list omits, so rebuilding by enumeration loses data.
+priv struct PvCount {
+    touched:bool=false
+    kinds:std.BTreeMap<str,i64> = std.BTreeMap.new()
+    weights:std.BTreeMap<str,i64> = std.BTreeMap.new()
+    color:i64=0
+    weight:i64=0
+    linetype:i64=0
+}
+pub struct PvCensus {
+    priv names:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    priv rows:Vec<PvCount> = []
+    priv after:std.BTreeMap<str,str> = std.BTreeMap.new()
+    priv gone:std.BTreeSet<str> = std.BTreeSet.new()
+    priv texts:i64 = 0
+    priv dimensions:i64 = 0
+    priv inserts:i64 = 0
+}
+
+priv fn pv_kind(e:std.json.DocNode) -> str {
+    let k=cad_str(e,"kind")
+    match k {
+        "polyline"=>if cad_bool(e,"heavy") { "POLYLINE" } else { "LWPOLYLINE" },
+        "dimension" | "angular-dimension" | "ordinate-dimension"=>"DIMENSION",
+        "radial-dimension"=>if cad_str(e,"type")=="jogged-radius" { "LARGE_RADIAL_DIMENSION" } else { "DIMENSION" },
+        "arc-length-dimension"=>"ARC_DIMENSION",
+        "underlay"=>"PDFUNDERLAY",
+        "table"=>"ACAD_TABLE",
+        "solid"=>if cad_bool(e,"trace") { "TRACE" } else { "SOLID" },
+        "ole-frame"=>"OLE2FRAME",
+        _=>k.ascii_upper_str(),
+    }
+}
+
+priv fn pv_counts(n:std.json.DocNode) -> std.BTreeMap<str,i64> {
+    let map:std.BTreeMap<str,i64> = std.BTreeMap.new()
+    let it=n.fields()
+    while it.next(n) is .Some(f) { map.insert(f.key_str(),(f.value.as_u64() ?? 0).to_i64()) }
+    move map
+}
+priv fn pv_tally(mut m:std.BTreeMap<str,i64>,key:str,by:i64) {
+    let next=(m.get_cloned(key) ?? 0)+by
+    if next<=0 { let _=m.remove(key) } else { m.insert(key.clone(),next) }
+}
+priv fn pv_numbers(m:std.BTreeMap<str,i64>) -> str {
+    let o=DxJson {}
+    for (k,n) in m.entries_cloned() { o.num(k,n.to_f64()) }
+    o.json()
+}
+priv fn pv_count_start(c:std.json.DocNode) -> PvCensus {
+    let result=PvCensus {}
+    let layers=cad_field(c,"layers")
+    let it=layers.fields()
+    while it.next(layers) is .Some(f) {
+        let row=f.value
+        result.names.insert(f.key_str(),result.rows.len())
+        result.rows.push(PvCount { kinds:pv_counts(cad_field(row,"kinds")),weights:pv_counts(cad_field(row,"lineweights")),
+            weight:cad_num(row,"ownLineweight").to_i64(),color:cad_num(row,"ownColor").to_i64(),linetype:cad_num(row,"ownLinetype").to_i64() })
+    }
+    move result
+}
+pub fn PvCensus.count(mut c:PvCensus,e:std.json.DocNode,by:i64,unread:bool=false) {
+    if !unread {
+        let k=cad_str(e,"kind")
+        if k=="text" || k=="mtext" { c.texts+=by }
+        else if k=="insert" { c.inserts+=by }
+        else if le_dimension(k) { c.dimensions+=by }
+    }
+    let layer=cad_str(e,"layer")
+    let i=c.names.get_cloned(layer) ?? c.rows.len()
+    if i==c.rows.len() {
+        if by<0 { return }
+        c.names.insert(layer.clone(),i)
+        c.rows.push(PvCount {})
+    }
+    pv_tally(mut c.rows[i].kinds,if unread { cad_str(e,"kind") } else { pv_kind(e) },by)
+    // Erasing an unread record changes its kind count only. Keep the live
+    // lineweight dictionary unless a decoded record also touched this layer.
+    if unread { return }
+    c.rows[i].touched=true
+    if cad_num(e,"color",256.0)!=256.0 || e.get("trueColor").is_some() { c.rows[i].color+=by }
+    if cad_str(e,"linetype","ByLayer").ascii_upper_str()!="BYLAYER" { c.rows[i].linetype+=by }
+    let weight=cad_num(e,"lineweight",-1.0)
+    if weight!= -1.0 {
+        c.rows[i].weight+=by
+        pv_tally(mut c.rows[i].weights,model_number(weight),by)
+    }
+}
+
+priv fn pv_rows(c:PvCensus) -> str {
+    let o=DxJson {}
+    for (name,i) in c.names.entries_cloned() {
+        let row=c.rows[i]
+        if row.kinds.len()==0 { continue }
+        let item=DxJson {}
+        item.put("kinds",pv_numbers(row.kinds))
+        item.num("ownColor",row.color.to_f64())
+        item.num("ownLinetype",row.linetype.to_f64())
+        item.num("ownLineweight",row.weight.to_f64())
+        item.put("lineweights",pv_numbers(row.weights))
+        o.put(name,item.json())
+    }
+    o.json()
+}
+
+priv fn pv_census_item(old:std.json.DocNode,entity:str,changed:bool,scale:f64) -> str fails { DrawingError } {
+    let doc=read_json(entity)?
+    let e=doc.root()
+    let k=cad_str(e,"kind")
+    let patch=PvPatch {}
+    patch.take(e,"layer")
+    patch.take(e,"handle")
+    if cad_str(old,"style")==RW_DXF_STANDARD { patch.text("style","Standard") }
+    if k=="text" || k=="mtext" {
+        patch.take(e,"height")
+        patch.put("at",standard_raw(cad_field(e,if k=="text" { "stored" } else { "at" })))
+        if k=="mtext" && changed {
+            let heights=DxJson {}
+            dx_heights(mut heights,cad_str(e,"value"),cad_num(e,"height"))
+            let h=read_json(heights.json())?
+            patch.put("inlineHeights","")
+            patch.take(h.root(),"inlineHeights")
+        } else if old.get("inlineHeights") is .Some(list) {
+            patch.put("inlineHeights",pv_scaled(list,scale)?)
+        }
+    } else if k=="insert" {
+        for field in ["at","scale","block"] { patch.take(e,field) }
+    } else if e.get("textAt") is .Some(pt) { patch.put("at",standard_raw(pt)) }
+    patch.apply(old)
+}
+
+priv fn pv_census(before:std.json.DocNode,c:PvCensus,space:PvSpace,a:std.json.DocNode,p:LePlan) -> str fails { DrawingError } {
+    let result=DxJson {}
+    result.put("layers",pv_rows(c))
+    let totals=DxJson {}
+    let capped=cad_bool(before,"capped")
+    for field in ["texts","dimensions","inserts"] {
+        let list=cad_field(before,field)
+        let from:std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+        let out:Vec<str> = []
+        let it=list.elems()
+        loop {
+            let pos=it
+            let n=it.next(list) ?? break
+            let h=le_handle(n)
+            // The copy index uses the last listed entry for a handle.
+            if !h.is_empty() && !space.more.is_empty() {
+                from.insert(h.clone(),pos)
+            }
+            if space.reused.get_cloned(h) is .Some(i) {
+                if !space.more[i].census.is_empty() { out.push(space.more[i].census.clone()) }
+                continue
+            }
+            if c.gone.contains(h) { continue }
+            if c.after.get_cloned(h) is .Some(entity) {
+                let s=le_node(cad_field(a,"statements"),pv_cursor(p,h)?)?
+                out.push(pv_census_item(n,entity,cad_str(s,"kind")=="change",cad_num(cad_field(s,"transform"),"scale",1.0))?)
+            } else { out.push(standard_raw(n)) }
+        }
+        for more in space.more {
+            if more.reuse { continue }
+            if !more.source.is_empty() {
+                let pos=from.get_cloned(more.source) ?? continue
+                if out.len()>=200000 { capped=true; continue }
+                out.push(pv_census_item(le_node(list,pos)?,more.entity,false,more.scale)?)
+            } else if !more.census.is_empty() {
+                let doc=read_json(more.entity)?
+                let k=cad_str(doc.root(),"kind")
+                let name=if k=="insert" { "inserts" } else if le_dimension(k) { "dimensions" } else { "texts" }
+                if name==field {
+                    if out.len()>=200000 { capped=true; continue }
+                    out.push(more.census.clone())
+                }
+            }
+        }
+        if out.len()>200000 { fail drawing_error("Preview reaches the census limit") }
+        let delta=if field=="texts" { c.texts } else if field=="inserts" { c.inserts } else { c.dimensions }
+        totals.num(field,cad_num(cad_field(before,"counts"),field)+delta.to_f64())
+        result.array(field,out)
+    }
+    result.flag("capped",capped)
+    result.put("counts",totals.json())
+    result.json()
+}

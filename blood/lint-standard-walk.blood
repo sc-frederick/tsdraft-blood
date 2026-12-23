@@ -1,0 +1,124 @@
+namespace tsdraft
+
+// The standard walks model lettering even when a drawing has no layouts.
+// Count the expanded occurrences without materialising them. A block draws
+// nothing in this pass if neither it nor any child has text or attributes.
+// Only layer 0 inherits visibility, so three states suffice for every block.
+priv const FIRM_WORK: u64 = 1000000
+
+priv struct FirmWalk {
+    cost: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    active: std.BTreeSet<str> = std.BTreeSet.new()
+    names: std.BTreeSet<str> = std.BTreeSet.new()
+    work: u64 = 0
+}
+
+priv fn firm_token(name: str,mut walk: FirmWalk) -> str {
+    if walk.names.insert(name.clone()) { walk.work += 1+lint_units16(name)/32 }
+    author_key(name)
+}
+
+priv fn firm_state(layer: str,inherited: u64,f: FirmIndex) -> u64 {
+    if layer == "0" { return inherited }
+    if f.seen.contains("frozen/$layer") { return 2 }
+    if f.seen.contains("hidden/$layer") { return 1 }
+    0
+}
+
+priv fn firm_text_cost(e: std.json.DocNode,mut walk: FirmWalk) -> u64 {
+    if e.get("style").is_some() { let _ = firm_token(cad_str(e,"style"),mut walk) }
+    1+lint_units16(cad_str(e,"value"))/32
+}
+
+// Definition counts belong to the block. The length of each plotted
+// attribute belongs to this placement, which may override its default.
+priv fn firm_insert_cost(blocks: std.json.DocNode,e: std.json.DocNode,key: str,state: u64,depth: u64,
+    mut walk: FirmWalk,mut f: FirmIndex,mut log: LintLog) -> u64 {
+    let cost = firm_block_cost(blocks,key,state,depth,mut walk,mut f,mut log)
+    if cost == 0 || cost > FIRM_WORK || state == 2 { return cost }
+    let block = firm_drawn(blocks,f.drawn.get_cloned("blocks/$key")) ?? return cost
+    let list = block.get("attributes") ?? return cost
+    let defs = list.elems()
+    while defs.next(list) is .Some(d) {
+        if !firm_spend(128+e.raw_bytes().len+d.raw_bytes().len,mut f,mut log) { return 0 }
+        let layer = firm_token(cad_str(d,"layer"),mut walk)
+        if firm_state(layer,state,f) != 0 { continue }
+        if d.get("style").is_some() { let _ = firm_token(cad_str(d,"style"),mut walk) }
+        let tag = cad_str(d,"tag")
+        let value = cad_str(d,"value")
+        if e.get("attributes") is .Some(values) { value = cad_str(values,tag,value) }
+        cost += 1+(lint_units16(tag)+lint_units16(value))/32
+    }
+    cost
+}
+
+// A nonzero result includes the lookup, the retained entries of the
+// block and each placement of their children, up to the first excess.
+priv fn firm_block_cost(blocks: std.json.DocNode,key: str,state: u64,depth: u64,
+    mut walk: FirmWalk,mut f: FirmIndex,mut log: LintLog) -> u64 {
+    let id = "$state/$key"
+    if walk.cost.get_cloned(id) is .Some(count) { return count }
+    let cursor = f.drawn.get_cloned("blocks/$key")
+    let block = firm_drawn(blocks,cursor) ?? return 0
+    if depth >= 96 || !walk.active.insert(key.clone()) { log.complete = false; return 0 }
+    if !firm_spend(128+block.raw_bytes().len,mut f,mut log) { return 0 }
+    let cost = 1u64
+    let list = cad_field(block,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if !log.complete { return 0 }
+        let kind = cad_str(e,"kind")
+        if kind != "insert" && kind != "text" && kind != "paragraph" { continue }
+        let layer = firm_token(cad_str(e,"layer"),mut walk)
+        let visible = firm_state(layer,state,f)
+        if kind == "insert" {
+            let child = firm_token(cad_str(e,"block"),mut walk)
+            let next = firm_insert_cost(blocks,e,child,visible,depth+1,mut walk,mut f,mut log)
+            if next == 0 { continue }
+            cost += 1
+            if visible != 2 { cost += next }
+        } else {
+            cost += 1
+            let size = firm_text_cost(e,mut walk)
+            if visible == 0 { cost += size }
+        }
+    }
+    cost += cad_count(block,"attributes")
+    let _ = walk.active.remove(key)
+    if cost == 1 {
+        let _ = f.seen.insert("no-text/$key")
+        cost = 0
+    } else if cost > FIRM_WORK { cost = FIRM_WORK+1 }
+    walk.cost.insert(move id,cost)
+    cost
+}
+
+priv fn firm_model_walk(root: std.json.DocNode,mut f: FirmIndex,mut log: LintLog) -> bool {
+    let walk = FirmWalk {}
+    let list = cad_field(root,"entities")
+    let blocks = cad_field(root,"blocks")
+    let it = list.elems()
+    for i in 0..list.len() {
+        let e = it.next(list) ?? break
+        let kind = cad_str(e,"kind")
+        if kind == "insert" {
+            let key = firm_token(cad_str(e,"block"),mut walk)
+            let layer = firm_token(cad_str(e,"layer"),mut walk)
+            let state = firm_state(layer,0,f)
+            let cost = firm_insert_cost(blocks,e,key,state,0,mut walk,mut f,mut log)
+            if state != 2 { walk.work += cost }
+        } else if kind == "text" || kind == "paragraph" {
+            let layer = firm_token(cad_str(e,"layer"),mut walk)
+            if firm_state(layer,0,f) == 0 {
+                let cost = firm_text_cost(e,mut walk)
+                walk.work += cost
+            }
+        }
+        if !log.complete { return false }
+        if walk.work > FIRM_WORK {
+            lint_warn(mut log,LintAt {},"standard-check-capped","lint stopped its checks of the heights texts plot at and the scales dimensions are shown at their limit, at $kind #$i: the drawing draws more than they look through, so a text or a dimension past that point may break the standard with no error")
+            return false
+        }
+    }
+    true
+}

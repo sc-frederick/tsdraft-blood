@@ -1,0 +1,163 @@
+namespace tsdraft
+
+test "scene resolves a supplied reference by name and carries its visible extents" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "xrefs":[{"name":"Axes","path":"axes.dwg"}],
+         "entities":[{"kind":"insert","layer":"0","block":"Axes","at":[10,20]}]}
+        """)?
+    let refs = std.json.Doc.parse("""
+        {"AXES":{"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7},{"name":"Grid","color":1}],
+        "entities":[{"kind":"line","layer":"Grid","from":[0,0],"to":[5,4]}]}}
+        """) ?? { fail drawing_error("Invalid xref test fixture") }
+    let plain = model_svg(doc)?
+    assert plain.contains("data-xref=\"axes.dwg\"></g>")
+    let picture = model_svg_with_refs(doc,.None,refs)?
+    assert picture.contains("viewBox=\"9.9 -24.1 5.2 4.2\"")
+    assert picture.contains("x1=\"10\" y1=\"20\" x2=\"15\" y2=\"24\"")
+    assert picture.contains("data-layer=\"Axes|Grid\"")
+    let bad = std.json.Doc.parse("{\"Axes\":{}}") ?? { fail drawing_error("Invalid xref test fixture") }
+    assert (try model_svg_with_refs(doc,.None,bad)).is_err()
+}
+
+test "scene selection and plotting preserve layout order and per-sheet visibility" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"line","layer":"0","from":[1,1],"to":[3,2],"id":"line-a"}],
+         "layouts":[{"name":"A","paper":"ANSI A","entities":[],"viewports":[
+           {"layer":"0","corner":[1,1],"width":6,"height":4,"ratio":1,"center":[2,2]}]},
+           {"name":"B","paper":"ANSI A","entities":[],"viewports":[]}]}
+        """)?
+    let a = model_svg(doc,.Some("A"))?
+    let b = model_svg(doc,.Some("B"))?
+    assert a.contains("data-id=\"line-a\"")
+    assert a.contains("clip-path=\"url(#tsdraft-viewport-0)\"")
+    assert !b.contains("data-id=")
+    assert (try model_svg(doc,.Some("missing"))).is_err()
+    let refs = std.json.Doc.parse("{}") ?? { fail drawing_error("Invalid empty xref document") }
+    let together = Plotter {}
+    model_plot(doc,[],refs,mut together)?
+    let direct = Plotter {}
+    direct.sheet(a)?
+    direct.sheet(b)?
+    assert together.finish()? == direct.finish()?
+    let chosen = Plotter {}
+    model_plot(doc,["B","A"],refs,mut chosen)?
+    let reversed = Plotter {}
+    reversed.sheet(b)?
+    reversed.sheet(a)?
+    assert chosen.finish()? == reversed.finish()?
+}
+
+test "gradient definitions track visible hatches across repeated viewports" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"hatch","layer":"0","loops":[{"points":[[0,0],[4,0]],"bulges":[1,1]}],
+             "gradient":{"name":"linear","colors":[[255,0,0],[0,0,255]]}}],
+         "layouts":[{"name":"G","paper":"ANSI A","entities":[],"viewports":[
+             {"layer":"0","corner":[1,1],"width":4,"height":4,"ratio":1,"center":[2,0]},
+             {"layer":"0","corner":[5,1],"width":4,"height":4,"ratio":1,"center":[2,0]}]}]}
+        """)?
+    let model = model_svg(doc)?
+    assert model.contains("<defs><linearGradient id=\"tsdraft-gradient-0\"")
+    assert model.contains("stop-color=\"#ff0000\"")
+    assert model.contains("stop-color=\"#0000ff\"")
+    assert !model.contains("tsdraft-gradient-1")
+    let sheet = model_svg(doc,.Some("G"))?
+    assert sheet.contains("fill=\"url(#tsdraft-gradient-0)\"")
+    assert sheet.contains("fill=\"url(#tsdraft-gradient-1)\"")
+    assert !sheet.contains("tsdraft-gradient-2")
+}
+
+test "curved shaft sampling and extent-only passes agree through repeated knots" {
+    let start = GeoPoint { x: 0.0, y: 1.0 }
+    let bend = GeoPoint { x: 1.0, y: 3.0 }
+    let end = GeoPoint { x: 4.0, y: 2.0 }
+    let points = [GeoPoint { x: 0.0, y: 0.0 }, bend, bend, end]
+    let box = cad_empty()
+    cad_shaft_curve(points,start,1.0,mut box)?
+    let drawn = cad_empty()
+    let samples: Vec<GeoPoint> = []
+    cad_shaft_samples(points,start,1.0,mut drawn,mut samples,true)?
+    assert samples.len() == 65
+    assert samples[64].x == end.x && samples[64].y == end.y
+    assert box.low.x == drawn.low.x && box.low.y == drawn.low.y
+    assert box.high.x == drawn.high.x && box.high.y == drawn.high.y
+    for v in samples {
+        assert v.x >= box.low.x && v.x <= box.high.x
+        assert v.y >= box.low.y && v.y <= box.high.y
+    }
+}
+
+test "scene assets reject inconsistent image and underlay dimensions" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"image","layer":"0","path":"photo.png","at":[0,0],"pixels":[4,3],"width":4,"height":3},
+           {"kind":"underlay","layer":"0","path":"doc.pdf","at":[4,0],"pageSize":[8,10]}]}
+        """)?
+    let refs = std.json.Doc.parse("{}") ?? { fail drawing_error("Bad reference fixture") }
+    let b = stored_png(8,1,1,b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    let encoded = std.enc.base64_str(b,.Standard)
+    let images = "{\"images\":{\"photo.png\":\"$encoded\"}}"
+    let pages = "{\"underlays\":{\"doc.pdf\":{\"1\":\"$encoded\"}}}"
+    for text in [images,pages,"{\"images\":{\"photo.png\":\"!\"}}"] {
+        let files = std.json.Doc.parse(text) ?? { fail drawing_error("Bad asset fixture") }
+        assert (try model_svg_with_refs(doc,.None,refs,.Some(move files))).is_err()
+    }
+}
+
+test "a large alpha PNG stays encoded and shares its definition between transparency modes" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],
+         "entities":[{"kind":"image","layer":"0","path":"photo.png","at":[0,0],"pixels":[4096,4096],"width":4,"height":4},
+           {"kind":"image","layer":"0","path":"photo.png","at":[4,0],"pixels":[4096,4096],"width":4,"height":4,"transparent":true}]}
+        """)?
+    let refs = std.json.Doc.parse("{}") ?? { fail drawing_error("Bad reference fixture") }
+    // Only the header is read above the alpha-removal limit.
+    let b = stored_png(1,1,2,b"\xff\x00")
+    b.put_u32_be(16,4096)
+    b.put_u32_be(20,4096)
+    let encoded = std.enc.base64_str(b,.Standard)
+    let input = "{\"images\":{\"photo.png\":\"$encoded\"}}"
+    let files = std.json.Doc.parse(input) ?? { fail drawing_error("Bad asset fixture") }
+    let svg = model_svg_with_refs(doc,.None,refs,.Some(move files))?
+    assert svg.contains("data-opaque=\"\"")
+    assert svg.contains("data:image/png;base64,$encoded")
+    assert !svg.contains("tsdraft-image-1")
+}
+
+test "SVG options rebase model windows but keep sheets in paper coordinates" {
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7,"plot":false}],
+         "entities":[{"kind":"line","layer":"0","from":[40,10],"to":[41,12],"transparency":50}],
+         "layouts":[{"name":"A","paper":"ANSI A","entities":[],"viewports":[
+           {"layer":"0","corner":[1,1],"width":6,"height":4,"ratio":1,"center":[41,11]}]}]}
+        """)?
+    let refs = std.json.Doc.parse("{}") ?? fail drawing_error("Invalid xref test fixture")
+    let config = std.json.Doc.parse("""
+        {"view":[40,10,42,13],"margin":0.5,"strokeWidth":2,"ink":[18,52,86],"background":[255,255,0],
+         "drawNoPlot":true,"plotTransparency":true,"unrelated":0}
+        """) ?? fail drawing_error("Invalid options test fixture")
+    let options = scene_options(config.root())?
+    let model = model_svg_with_refs(doc,.None,refs,.None,options)?
+    assert model.contains("viewBox=\"-0.5 -3.5 3 4\"")
+    assert model.contains("fill=\"#ffff00\"")
+    assert model.contains("<g opacity=\"0.49804\"><line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"2\" stroke=\"#123456\"")
+    assert !model_svg(doc)?.contains("<line ")
+    let sheet = model_svg_with_refs(doc,.Some("A"),refs,.None,options)?
+    assert sheet.contains("viewBox=\"39.5 -13.5 3 4\"")
+    assert !sheet.contains("data-background=") && !sheet.contains("clipPath")
+    options.view = .None
+    let pdf = Plotter {}
+    model_plot(doc,[],refs,mut pdf,.None,options)?
+    let direct = Plotter {}
+    direct.sheet(model_svg_with_refs(doc,.Some("A"),refs,.None,options)?)?
+    assert pdf.finish()? == direct.finish()?
+}
+
+test "SVG options refuse malformed colors and views that collapse on writing" {
+    for raw in ["[]","{\"ink\":[0,1.5,3]}","{\"background\":[1,2]}","{\"view\":[0,1,2,1.0000001]}"] {
+        let settings = std.json.Doc.parse(raw) ?? fail drawing_error("Invalid SVG test fixture")
+        assert (try scene_options(settings.root())).is_err()
+    }
+}

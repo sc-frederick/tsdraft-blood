@@ -1,0 +1,397 @@
+namespace tsdraft
+
+priv struct RuleName {
+    priv key: str,
+    priv audit: str,
+    priv layout: str,
+    priv rejected: u64 = 0,
+    priv invalid: bool = false,
+    priv count: u64 = 0,
+}
+
+priv fn rule_hex4(table: str, start: u64) -> u64 {
+    let v: u64 = 0
+    for i in start..start + 4 {
+        let b = table.byte(i)
+        v = 16 * v + (if b <= 57 { b - 48 } else { b - 87 }).to_u64()
+    }
+    v
+}
+
+priv fn rule_offset(table: str, width: u64, c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()/width
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if rule_hex4(table,mid*width) < c.to_u64() { lo = mid+1 }
+        else { hi = mid }
+    }
+    let pos = lo*width
+    if pos >= table.len() || rule_hex4(table,pos) != c.to_u64() { return .None }
+    .Some(pos)
+}
+
+@derive(Copy)
+priv struct RuleMark {
+    priv rank: u64,
+    priv order: u64,
+    priv scalar: u32,
+}
+
+priv fn rule_flush(mut out: str, mut marks: Vec<RuleMark>) {
+    if marks.is_empty() { return }
+    marks.sort_by() { a,b =>
+        if a.rank == b.rank { std.Ord.cmp(a.order,b.order) }
+        else { std.Ord.cmp(a.rank,b.rank) }
+    }
+    for m in marks { out.push(std.text.from_scalar(m.scalar)) }
+    marks.clear()
+}
+
+// A letter's decomposition can end in marks which sort together with
+// the next letter's leading marks. Sort each run once, stably by class.
+priv fn rule_audit(mut out: str, mut marks: Vec<RuleMark>, value: str, spelled: bool) {
+    for c in value.chars() {
+        if c >= 768 && !spelled {
+            if rule_offset(RULE_COMBINING,8,c) is .Some(pos) {
+                marks.push(RuleMark { rank: rule_hex4(RULE_COMBINING,pos+4),order: marks.len(),scalar: c })
+                continue
+            }
+        }
+        rule_flush(mut out,mut marks)
+        out.push(std.text.from_scalar(c))
+    }
+}
+
+priv fn rule_append(mut out: RuleName, mut marks: Vec<RuleMark>, i: u64, value: str, spelled: bool) {
+    if i == 0 { out.key.push(value) }
+    else if i == 1 { rule_audit(mut out.audit,mut marks,value,spelled) }
+    else { out.layout.push(value) }
+}
+
+priv fn rule_jamo(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x11ff) || (c >= 0xa960 && c <= 0xa97f) || (c >= 0xd7b0 && c <= 0xd7ff)
+}
+
+// Lookup and layout names fold character by character. AUDIT also drops
+// soft hyphen runs unless followed by a mark or jamo, and retains one at end.
+priv fn rule_name(name: str, mut log: LintLog) -> RuleName {
+    let out = RuleName { key: "", audit: "", layout: "" }
+    if name.len() > 65536 { log.complete = false; return out }
+    // Printable ASCII has the same folding for layer names, audits and
+    // layouts. Keep control checks even on the short, common path.
+    if name.len() <= 255 {
+        let lower = [0u8;255]
+        let invalid = false
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if c >= 128 { break }
+            if c < 32 || c == 127 { invalid = true }
+            lower[i] = std.text.ascii_lower(c)
+        } else {
+            let folded = std.text.from_utf8_slice(lower[0..name.len()]) ?? ""
+            return RuleName { count:name.len(), invalid, key:folded.clone(), audit:folded.clone(), layout:move folded }
+        }
+    }
+    let marks: Vec<RuleMark> = []
+    let soft: u64 = 0
+    for c in name.chars() {
+        out.count += if c > 65535 { 2 } else { 1 }
+        if c < 32 || c == 127 || c > 65535 { out.invalid = true }
+        if c < 128 {
+            soft = 0
+            rule_flush(mut out.audit,mut marks)
+            let lower = std.text.from_scalar(std.text.ascii_lower(c.to_u8()).to_u32())
+            out.key.push(lower)
+            out.audit.push(lower)
+            out.layout.push(lower)
+            continue
+        }
+        let raw = std.text.from_scalar(c)
+        if c == 173 {
+            soft += 1
+            out.key.push(raw)
+            out.layout.push(raw)
+            continue
+        }
+        let offset = rule_offset(RULE_CHAR_INDEX,12,c)
+        let flags = if offset is .Some(pos) { RULE_CHAR_INDEX.byte(pos+11)-48 } else { 0 }
+        if soft > 0 && (flags & 2 != 0 || rule_jamo(c)) {
+            rule_flush(mut out.audit,mut marks)
+            for _ in 0..soft { out.audit.push("\u{ad}") }
+        }
+        soft = 0
+        let .Some(pos) = offset else {
+            rule_flush(mut out.audit,mut marks)
+            out.key.push(raw)
+            out.audit.push(raw)
+            out.layout.push(raw)
+            continue
+        }
+        if flags & 1 != 0 && out.rejected == 0 { out.rejected = c.to_u64() }
+        let start = rule_hex4(RULE_CHAR_INDEX,pos+4)
+        for i in 0..3 {
+            let end = start + (RULE_CHAR_INDEX.byte(pos+8+i)-48).to_u64()
+            if end == start { rule_append(mut out,mut marks,i,raw,false) }
+            else { rule_append(mut out,mut marks,i,RULE_CHAR_DATA[start..end],flags & 4 != 0) }
+            start = end
+        }
+    }
+    rule_flush(mut out.audit,mut marks)
+    if soft > 0 { out.audit.push("\u{ad}") }
+    out
+}
+
+priv fn rule_forbidden(name: str, chars: str) -> bool {
+    for i in 0..name.len() {
+        for j in 0..chars.len() {
+            if name.byte(i) == chars.byte(j) { return true }
+        }
+    }
+    false
+}
+
+priv fn rule_name_problem(name: str, k: RuleName, errors: [str], r12: bool) -> str {
+    if name.is_empty() { return errors[0].clone() }
+    if k.invalid || rule_forbidden(name, "<>/\\\":;?*|=\u{60}^,") { return errors[1].clone() }
+    if k.rejected > 0 { return "${errors[4]}U+${std.text.fmt_hex_u64_upper(k.rejected, 4)}" }
+    if name.starts_with(" ") || name.ends_with(" ") { return errors[2].clone() }
+    if k.count > 255 { return errors[3].clone() }
+    if r12 {
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 36 && b != 45 && b != 95 {
+                return RULE_R12CHARS
+            }
+        }
+        if name.len() > 31 { return RULE_R12LENGTH }
+    }
+    ""
+}
+
+priv fn rule_link_extent(x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    lint_written(x0)<lint_written(x1) && lint_written(y0)<lint_written(y1)
+}
+
+priv fn rule_layout_problem(name: str, k: RuleName) -> str {
+    if name.is_empty() { return RULE_LAYOUT_NAME[0] }
+    if k.layout == "model" { return RULE_LAYOUT_MODEL }
+    if rule_forbidden(name, "<>/\\\":;?*|,=\u{60}") { return RULE_LAYOUT_NAME[1] }
+    if name.starts_with(" ") || name.ends_with(" ") { return RULE_LAYOUT_NAME[2] }
+    if k.count > 255 { return RULE_LAYOUT_NAME[3] }
+    rule_text(name)
+}
+
+priv fn rule_text(value: str) -> str {
+    let astral = false
+    let private_use = false
+    for c in value.chars() {
+        if c < 32 || c == 127 { return RULE_CONTROL }
+        if c > 65535 { astral = true }
+        if c >= 0xe800 && c <= 0xe8ff { private_use = true }
+    }
+    if astral { return RULE_ASTRAL }
+    if private_use { return RULE_PRIVATE }
+    ""
+}
+
+priv fn rule_weight(v: std.json.DocNode, of: str, r12: bool) -> str {
+    let message = if of == "layer" { RULE_LAYER_WEIGHT } else if of == "entity" { RULE_ENTITY_WEIGHT } else { RULE_WEIGHT }
+    let name = v.as_str() ?? ""
+    if v.as_f64() is .Some(x) {
+        if !(for w in RULE_WEIGHTS { if w == x { break true } } else { false }) {
+            return "Received ${model_number(x)} mm. $message"
+        }
+    } else if of == "dimension" || (name != "Default" && (of != "entity" || (name != "ByLayer" && name != "ByBlock"))) {
+        return message
+    }
+    if r12 && of == "layer" && name != "Default" { return RULE_R12_LINEWEIGHTS }
+    if r12 && of == "entity" && name != "ByLayer" { return RULE_R12_ENTITY_STYLE }
+    ""
+}
+
+priv fn rule_id(id: str) -> str {
+    if id.is_empty() { return RULE_EMPTY_ID }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 46 && b != 45 && b != 95 {
+            return RULE_ID_CHARS
+        }
+    }
+    if id.len() > 64 { return RULE_ID_LENGTH }
+    ""
+}
+
+priv const BLOCK_HANDLE_PREFIXES: [str; 3] = ["block", "block-begin", "block-end"]
+priv const LAYOUT_HANDLE_PREFIXES: [str; 5] = ["layout", "layout-block", "layout-begin", "layout-end", "layout-sheet"]
+priv const DIMENSION_HANDLE_PARTS: [str; 19] = ["record", "begin", "end", "extension-1", "extension-2",
+    "dimension-line", "arrowhead-1", "arrowhead-2", "text", "dimension-line-2", "dimension-line-3", "dimension-line-4",
+    "leader-1", "leader-2", "text-below", "arc-1", "arc-2", "arc-3", "arc-4"]
+
+priv fn rule_key_handle(key: str) -> u64 { r18_folded(r18_hash(0xcbf29ce484222325, key, false)) }
+
+priv fn rule_handle_problem(h: u64, what: str, first: str) -> str {
+    let hex = std.text.fmt_hex_u64_upper(h, 14)
+    if what.starts_with("the id ") && first.starts_with("the id ") {
+        return "The ids ${first[7..first.len()]} and ${what[7..what.len()]} give the same handle, $hex. An entity's handle comes from its id, and the leading CAD app discards a drawing in which two objects have one handle. Change this id"
+    }
+    "$what and $first give the same handle, $hex. The leading CAD app discards a drawing in which two objects have one handle. Rename one of them"
+}
+
+// A handle keeps who has it as a number: a place in the list of those that ask, or an insert with
+// one of its block's tags. So the attributes of an insert take no text of their own, and their
+// number is held by the work the checks allow, as every other handle's is by the drawing's text.
+priv const LINT_TAGGED: u64 = 1u64 << 63
+priv const LINT_TAGS_END: u64 = 0xff_ffff
+
+/// A named insert that has a handle for each attribute of its block.
+priv struct LintTagged {
+    // The insert's id, quoted.
+    shown: str
+    block: u64
+}
+
+priv fn lint_claimed(index: LintIndex, holder: u64) -> str {
+    if holder & LINT_TAGGED == 0 { return index.claims[holder].clone() }
+    let insert = index.tagged[(holder ^ LINT_TAGGED) >> 24].clone()
+    let i = holder & LINT_TAGS_END
+    let part = if i == LINT_TAGS_END { "end of the attributes" } else { "attribute ${std.json.encode(index.tags[insert.block][i])}" }
+    "the $part of the insert ${insert.shown}"
+}
+
+priv fn lint_take(h: u64, holder: u64, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    if index.handles.replace(h, holder) is .Some(first) {
+        index.handles.insert(h, first)
+        lint_error(mut log, at, "id-handle", rule_handle_problem(h, lint_claimed(index, holder), lint_claimed(index, first)))
+    }
+}
+
+priv fn lint_claim(key: str, what: str, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    // One object asks for all its handles in a row.
+    if index.claims.is_empty() || index.claims[index.claims.len() - 1] != what { index.claims.push(what.clone()) }
+    lint_take(rule_key_handle(key), index.claims.len() - 1, at, mut index, mut log)
+}
+
+/// Takes the handles of the attributes of a named insert, and of their end.
+priv fn lint_claim_tags(id: str, block: u64, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    let key = std.text.ascii_lower_str(id)
+    let holder = LINT_TAGGED | (index.tagged.len() << 24)
+    index.tagged.push(LintTagged { shown: std.json.encode(id), block })
+    let start = r18_hash(0xcbf29ce484222325, "attrib:$key/", false)
+    for i in 0..index.tags[block].len() {
+        if !log.complete { return }
+        let tag = index.tags[block][i].clone()
+        let cost = (if i >= WALK_FREE { 1 } else { 0 }) + lint_units16(tag)/32
+        if cost > 0 && !lint_spend(mut index, cost, at, mut log) { break }
+        lint_take(r18_folded(r18_hash(start, tag, false)), holder | i, at, mut index, mut log)
+    }
+    lint_take(rule_key_handle("attrib-end:$key"), holder | LINT_TAGS_END, at, mut index, mut log)
+}
+
+priv fn lint_id(at: LintAt, mut index: LintIndex, mut log: LintLog) -> bool {
+    let .Some(id) = at.id else { return false }
+    let problem = rule_id(id)
+    if !problem.is_empty() { lint_error(mut log, at, "id", problem); return false }
+    let key = std.text.ascii_lower_str(id)
+    let shown = std.json.encode(id)
+    if index.names.get_view("id/$key") is .Some(first) {
+        let as_name = if first == id { "" } else { ", as ${std.json.encode(first)}" }
+        lint_error(mut log, at, "duplicate-id", "The id $shown is already used$as_name. An id names one entity, and ids are compared without regard to case")
+        return false
+    }
+    index.names.insert("id/$key", id.clone())
+    lint_claim(key, "the id $shown", at, mut index, mut log)
+    true
+}
+
+priv fn lint_layer_ref(name: str, index: LintIndex, mut log: LintLog) -> str {
+    let k = rule_name(name, mut log)
+    if index.names.contains("layer/${k.key}") { return "" }
+    let problem = "layer ${std.json.encode(name)} is not defined"
+    if index.names.get_view("audit/layer/${k.audit}") is .Some(first) {
+        if !first.is_empty() {
+            problem.push(". The leading CAD app does not take it for layer ${std.json.encode(first)}: it would add a layer, and its AUDIT would report a duplicate name")
+        }
+    }
+    problem
+}
+
+priv fn rule_builtin(key: str) -> bool {
+    key == "bylayer" || key == "byblock" || key == "continuous"
+}
+
+priv fn lint_line_ref(n: std.json.DocNode, at: LintAt, layer: bool, index: LintIndex, mut log: LintLog) {
+    if n.get("linetype").is_none() { return }
+    if log.unchecked && !lint_file_string(n,"linetype") {
+        lint_error(mut log,at,"undefined-linetype","a linetype is named by a string")
+        return
+    }
+    let name = lint_str(n, "linetype")
+    let k = rule_name(name, mut log)
+    if index.r12 {
+        if layer && k.key != "continuous" { lint_error(mut log, at, "linetype", RULE_R12_LINETYPES) }
+        if !layer && k.key != "bylayer" { lint_error(mut log, at, "linetype", RULE_R12_ENTITY_STYLE) }
+        return
+    }
+    let problem = rule_name_problem(name, k, RULE_LINE_NAME, false)
+    if !problem.is_empty() {
+        lint_error(mut log, at, "undefined-linetype", "Linetype ${std.json.encode(name)}: $problem")
+    } else if !rule_builtin(k.key) && !index.names.contains("linetype/${k.key}") {
+        lint_error(mut log, at, "undefined-linetype", "Linetype ${std.json.encode(name)} is not defined, and the leading CAD app discards a drawing that uses a linetype it does not have")
+    }
+    if layer && (k.key == "bylayer" || k.key == "byblock") { lint_error(mut log, at, "linetype", RULE_LAYER_LINETYPE) }
+}
+
+priv fn rule_linetype(n: std.json.DocNode, name: str, k: RuleName, definition: bool = false) -> str {
+    let problem = rule_name_problem(name, k, RULE_LINE_NAME, false)
+    if !problem.is_empty() { return problem }
+    if rule_builtin(k.key) { return RULE_BUILTIN }
+    if (!definition || n.get("description").is_some()) && !lint_file_string(n,"description") { return "A linetype's description must be a string" }
+    let description = lint_str(n, "description")
+    let error = rule_text(description)
+    if !error.is_empty() { return "its description: $error" }
+    if lint_units16(description) > 249 { return RULE_DESCRIPTION }
+    let wrong = "A linetype's pattern must be an array of finite numbers"
+    let pattern = n.get("pattern") ?? return wrong
+    if !pattern.is_array() { return wrong }
+    if pattern.len() == 1 || pattern.len() > 12 { return RULE_PATTERN_COUNT }
+    let lengths = pattern.elems()
+    let total = 0.0
+    while lengths.next(pattern) is .Some(v) {
+        let x = v.as_f64() ?? return wrong
+        if x != 0.0 && lint_written(x) == 0.0 { return RULE_PATTERN_ZERO }
+        if x.abs() >= 1e100 { return "its pattern: $RULE_LARGE" }
+        total += lint_written(x).abs()
+    }
+    if total >= 1e100 { return RULE_PATTERN_TOTAL }
+    ""
+}
+
+priv fn rule_text_style(n: std.json.DocNode, name: str, k: RuleName) -> str {
+    let problem = rule_name_problem(name, k, RULE_TEXT_NAME, false)
+    if !problem.is_empty() { return problem }
+    if k.key == "standard" { return RULE_STANDARD }
+    if !lint_has(RULE_FONTS, lint_str(n, "font")) { return RULE_FONT }
+    if n.get("widthFactor").is_some() && !lint_input_number(n,"widthFactor") { return "widthFactor must be a finite number" }
+    let factor = lint_written(lint_num(n, "widthFactor", 1.0))
+    if factor < 0.01 || factor > 100.0 { return RULE_FACTOR }
+    if n.get("obliqueAngle").is_some() && !lint_input_number(n,"obliqueAngle") { return "obliqueAngle must be a finite number" }
+    if lint_written(lint_num(n, "obliqueAngle", 0.0)).abs() > 85.0 { return RULE_OBLIQUE }
+    ""
+}
+
+test "short ASCII names check controls and agree with long names at the cutover" {
+    let log = LintLog { diagnostics: [] }
+    let source = "Ax-"
+    let folded = "ax-"
+    for _ in 0..252 { source.push("B"); folded.push("b") }
+    for length in [255u64,256u64] {
+        let name = rule_name(source,mut log)
+        assert name.key == folded && name.audit == folded && name.layout == folded
+        assert !name.invalid && name.count == length
+        source.push("A")
+        folded.push("a")
+    }
+    assert rule_name("A\tB",mut log).invalid
+    assert rule_name(std.text.from_scalar(127),mut log).invalid
+}

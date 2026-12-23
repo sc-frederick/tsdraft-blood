@@ -1,0 +1,226 @@
+namespace tsdraft
+
+// File lengths count UTF-16 code units, diagnostics count physical rows.
+// Work on one row at a time, even for files made entirely of empty lines.
+priv const DEF_LENGTH: u64 = 1_000_000
+priv const DEF_ASSETS: u64 = 64 * 1024 * 1024
+
+priv fn def_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+priv fn def_nonblank(value: str) -> bool {
+    for c in value.chars() { if !def_space(c) { return true } }
+    false
+}
+
+priv fn def_trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    for (i,c) in s.char_indices() {
+        if !def_space(c) {
+            if start == s.len() { start = i }
+            end = i+std.text.scalar_len(s.byte(i))
+        }
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+// Number also accepts unsigned binary, octal and hexadecimal literals.
+// Keep a guard and sticky bit and round once, including past 53 bits.
+priv fn def_radix(s: str, bits: u64) -> Option<f64> {
+    let kept: u64 = 0
+    let width: u64 = 0
+    let sticky = false
+    for i in 2..s.len() {
+        let b = s.byte(i)
+        let digit = if b >= 48 && b <= 57 { b-48 }
+            else if (b|32) >= 97 && (b|32) <= 102 { (b|32)-87 }
+            else { return .None }
+        if digit.to_u64() >= (1u64 << bits) { return .None }
+        for j in 0..bits {
+            let bit = (digit.to_u64() >> (bits-j-1)) & 1
+            if width == 0 && bit == 0 { continue }
+            width += 1
+            if width > 1024 { return .None }
+            if width <= 54 { kept = kept*2+bit }
+            else if bit != 0 { sticky = true }
+        }
+    }
+    if width <= 53 { return .Some(kept.to_f64()) }
+    let mantissa = kept >> 1
+    if kept & 1 != 0 && (sticky || mantissa & 1 != 0) { mantissa += 1 }
+    let n = std.f64.from_bits(((width+1021) << 52)+mantissa)
+    if !n.is_finite() { return .None }
+    .Some(n)
+}
+
+priv fn def_number(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    if s.len() > 2 && s.byte(0) == 48 {
+        let prefix = s.byte(1)|32
+        if prefix == 120 { return def_radix(s,4) }
+        if prefix == 111 { return def_radix(s,3) }
+        if prefix == 98 { return def_radix(s,1) }
+    }
+    let n = std.num.parse_f64(s) ?? return .None
+    if !n.is_finite() { return .None }
+    .Some(n)
+}
+
+priv fn def_push(mut out: str, value: f64) {
+    if value == 0.0 && (value.to_bits() >> 63) != 0 { out.push("-0") }
+    else { out.push_f64_shortest_compact(value) }
+}
+
+priv fn def_header(row: str, where: str, kind: str) -> (str,str) fails { DrawingError } {
+    let at = row.find(",") ?? row.len()
+    let name = def_trim(row[1..at])
+    if name.is_empty() { fail drawing_error("$where: a $kind needs a name after *") }
+    let description = if at == row.len() { "" } else { def_trim(row[at+1..row.len()]) }
+    (move name, move description)
+}
+
+priv fn def_pattern_row(row: str, where: str, mut out: str) fails { DrawingError } {
+    let start: u64 = 0
+    let n: u64 = 0
+    for end in 0..=row.len() {
+        if end < row.len() && row.byte(end) != 44 { continue }
+        let .Some(x) = def_number(def_trim(row[start..end])) else { break }
+        out.push(match n {
+            0 => "{\"angle\":",
+            1 => ",\"base\":[",
+            3 => "],\"offset\":[",
+            5 => "],\"dashes\":[",
+            _ => ",",
+        })
+        def_push(mut out,x)
+        n += 1
+        start = end+1
+    }
+    if n < 5 || start <= row.len() {
+        fail drawing_error("$where: a line is angle, x, y, dx, dy and its dashes, all numbers, not ${std.json.encode(row)}")
+    }
+    out.push("]}")
+}
+
+priv struct DefinitionReader {
+    name: str = ""
+    header: u64 = 0
+    rows: u64 = 0
+    empty: str = ""
+    out: str = "["
+    shapes: DefinitionShapes = DefinitionShapes {}
+}
+
+priv fn def_missing(r: DefinitionReader) -> DrawingError {
+    drawing_error("line ${r.header} of the linetype file: ${r.name} has no pattern")
+}
+
+priv fn def_read_row(mut r: DefinitionReader, row: str, number: u64, lines: bool) fails { DrawingError } {
+    if row.is_empty() { return }
+    let kind = if lines { "linetype" } else { "pattern" }
+    let where = "line $number of the $kind file"
+    if row.starts_with("*") {
+        if lines && r.header != 0 { fail def_missing(r) }
+        if !lines && r.header != 0 {
+            if r.rows == 0 && r.empty.is_empty() { r.empty = r.name.clone() }
+            r.out.push("]}")
+        }
+        let (name,description) = def_header(row,where,kind)?
+        if r.out.len() > 1 { r.out.push(",") }
+        r.out.push("{\"name\":${std.json.encode(name)}")
+        if lines || !description.is_empty() { r.out.push(",\"description\":${std.json.encode(description)}") }
+        r.out.push(if lines { ",\"pattern\":[" } else { ",\"lines\":[" })
+        r.name = move name
+        r.rows = 0
+        r.header = number
+        return
+    }
+    if r.header == 0 {
+        let what = if lines { "pattern" } else { "line" }
+        fail drawing_error("$where: a $what before any *NAME")
+    }
+    if lines {
+        def_linetype(row,where,mut r.shapes,mut r.out)?
+        r.header = 0
+    } else {
+        if r.rows > 0 { r.out.push(",") }
+        def_pattern_row(row,where,mut r.out)?
+        r.rows += 1
+    }
+}
+
+/// Parse a LIN (lines=true) or PAT file. The optional library is a JSON
+/// object mapping SHX names to standard base64, read on first reference.
+pub fn parse_definitions(input: [u8], files: [u8], lines: bool) -> str fails { DrawingError } {
+    def_parse(input,files,lines,false)?
+}
+
+priv fn def_parse(input: [u8], files: [u8], lines: bool, bridge: bool) -> str fails { DrawingError } {
+    let kind = if lines { "linetype" } else { "pattern" }
+    let limit = "A $kind file is at most $DEF_LENGTH characters"
+    if input.len > 3*DEF_LENGTH { fail drawing_error(limit) }
+    let text = std.text.from_utf8_slice(input) ?? fail drawing_error("Expected a UTF-8 $kind file")
+    if lint_units16(text) > DEF_LENGTH { fail drawing_error(limit) }
+    let reader = DefinitionReader {}
+    reader.shapes.bridge = bridge
+    if lines && files.len != 0 { reader.shapes = def_shapes(files,bridge)? }
+    let start: u64 = 0
+    let line: u64 = 0
+    while start < text.len() {
+        let end = start
+        let quoted = false
+        let comment = text.len()
+        while end < text.len() {
+            let b = text.byte(end)
+            if b == 10 || b == 13 { break }
+            if lines && b == 34 { quoted = !quoted }
+            if b == 59 && !quoted && comment == text.len() { comment = end }
+            end += 1
+        }
+        line += 1
+        if end > start { def_read_row(mut reader,def_trim(text[start..std.num.min(end,comment)]),line,lines)? }
+        if end+1 < text.len() && text.byte(end) == 13 && text.byte(end+1) == 10 { end += 1 }
+        start = end+1
+    }
+    if reader.header != 0 {
+        if lines { fail def_missing(reader) }
+        if reader.rows == 0 && reader.empty.is_empty() { reader.empty = move reader.name }
+        if !reader.empty.is_empty() { fail drawing_error("The pattern ${std.json.encode(reader.empty)} has no lines") }
+        reader.out.push("]}")
+    }
+    reader.out.push("]")
+    move reader.out
+}
+
+priv fn def_request(source: [u8], library: [u8], lines: bool) -> str fails { DrawingError } {
+    // Only the JS LIN bridge can refer to a previous SHX by array identity.
+    if lines { return def_parse(source,library,true,true)? }
+    parse_definitions(source,library,false)?
+}
+
+// u32 mode (LIN, PAT or read hatch), u32 source byte length, source,
+// then the optional SHX map. A four-byte reply requests one exact retry.
+@export("tsdraft_definitions")
+pub fn definitions_into(input: [u8], mut out: [u8]) -> u32 {
+    if out.len < 4 || input.len < 8 { return 0 }
+    let mode = std.bytes.load_u32_le(input,0)
+    let end = 8 + std.bytes.load_u32_le(input,4).to_u64()
+    if mode > 2 || end > input.len || end > 4194312 || input.len-end > DEF_ASSETS { return 0 }
+    if mode != 0 && end != input.len { return 0 }
+    if mode == 2 {
+        let result = def_hatch(input[8..end]) ?? return 0
+        return export_bytes(result,mut out)
+    }
+    let json = def_request(input[8..end],input[end..],mode == 0) catch {
+        DrawingError { message } => {
+            if message.is_empty() { return 0 }
+            "{\"error\":${std.json.encode(message)}}"
+        },
+    }
+    export_bytes(json,mut out)
+}

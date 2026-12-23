@@ -1,0 +1,163 @@
+// A render report counts definitions where they are placed. It never
+// follows inserts, so cyclic and unreferenced blocks cost one visit too.
+namespace tsdraft
+
+priv struct SummaryBlock {
+    priv name: str
+    priv key: str
+    priv count: u64
+    priv tags: Vec<(str,str)> = []
+    priv bytes: u64 = 0
+}
+
+priv struct SummaryIndex {
+    priv names: Map<str,u64> = Map.new()
+    priv blocks: Vec<SummaryBlock> = []
+    priv external: Set<str> = Set.new()
+    priv styles: Map<str,std.json.DocElems> = Map.new()
+    priv visible: Map<str,bool> = Map.new()
+    priv layers: DxCounts = DxCounts {}
+    priv placed: DxCounts = DxCounts {}
+    priv remaining: u64 = DRAWING_JSON_LIMIT
+}
+
+priv struct SummaryRows {
+    priv inserts: Vec<str> = []
+    priv dimensions: Vec<str> = []
+}
+
+// Charge repeated attribute defaults and style lookups by size before
+// expanding them, as well as the rows themselves.
+priv fn summary_spend(mut s: SummaryIndex, size: u64) fails { DrawingError } {
+    if size > s.remaining { fail drawing_error("Drawing summary exceeds its work limit") }
+    s.remaining -= size
+}
+
+priv fn summary_name(n: std.json.DocNode, key: str = "name") -> str fails { DrawingError } {
+    let name = cad_field(n,key).as_str() ?? fail drawing_error("Expected a drawing summary $key")
+    if name.len() > 16384 { fail drawing_error("Drawing summary name exceeds 16 KiB") }
+    name
+}
+
+priv fn summary_default(n: std.json.DocNode, key: str, fallback: str) -> str {
+    if n.get(key) is .Some(v) && !v.is_null() { return standard_raw(v) }
+    fallback.clone()
+}
+
+priv fn summary_count(list: std.json.DocNode, mut s: SummaryIndex) fails { DrawingError } {
+    let items = list.elems()
+    while items.next(list) is .Some(e) {
+        if cad_str(e,"kind") == "insert" { s.placed.add(author_key(summary_name(e,"block")?)) }
+    }
+}
+
+priv fn summary_index(root: std.json.DocNode, mut s: SummaryIndex) fails { DrawingError } {
+    let refs = cad_field(root,"xrefs")
+    let r = refs.elems()
+    while r.next(refs) is .Some(ref) { let _ = s.external.insert(author_key(summary_name(ref)?)) }
+    let styles = cad_field(root,"dimensionStyles")
+    let it = styles.elems()
+    // Preserve the first definition and refer back to the input tape.
+    loop {
+        let cursor = it
+        let .Some(style) = it.next(styles) else { break }
+        let key = author_key(summary_name(style)?)
+        if !s.styles.contains(key) { s.styles.insert(move key,cursor) }
+    }
+    let blocks = cad_field(root,"blocks")
+    let scan = blocks.elems()
+    while scan.next(blocks) is .Some(b) {
+        let name = summary_name(b)?
+        let key = author_key(name)
+        if !s.names.contains(key) { s.names.insert(key.clone(),s.blocks.len()) }
+        let list = cad_field(b,"entities")
+        if !list.is_array() { fail drawing_error("Expected block entities") }
+        let block = SummaryBlock { name,key,count:list.len() }
+        let tags: Set<str> = Set.new()
+        let attrs = cad_field(b,"attributes")
+        let fields = attrs.elems()
+        while fields.next(attrs) is .Some(a) {
+            let tag = summary_name(a,"tag")?
+            if !tags.insert(tag.clone()) { fail drawing_error("Duplicate attribute definition") }
+            let value = a.get("value") ?? fail drawing_error("Expected an attribute default")
+            let raw = standard_raw(value)
+            block.bytes += tag.len()+raw.len()+4
+            block.tags.push((move tag,move raw))
+        }
+        summary_spend(mut s,block.name.len()+block.bytes+64)?
+        s.blocks.push(move block)
+        // A forward reference is counted before its definition is known.
+        summary_count(list,mut s)?
+    }
+}
+
+priv fn summary_blocks(s: SummaryIndex) -> Vec<str> {
+    let rows: Vec<str> = []
+    for i in 0..s.blocks.len() {
+        let block = s.blocks[i]
+        let placed = if s.names.get_cloned(block.key) == .Some(i) { s.placed.by_name.get_cloned(block.key) ?? 0 } else { 0 }
+        let tags: Vec<str> = []
+        for (tag,_) in block.tags { tags.push(std.json.encode(tag)) }
+        rows.push("{\"name\":${std.json.encode(block.name)},\"entities\":${block.count},\"attributes\":${dx_array(tags)},\"inserts\":$placed}")
+    }
+    rows
+}
+
+priv fn summary_layers(root: std.json.DocNode, mut s: SummaryIndex) -> Vec<str> fails { DrawingError } {
+    let rows: Vec<str> = []
+    let layers = cad_field(root,"layers")
+    if !layers.is_array() { fail drawing_error("Expected drawing layers") }
+    let scan = layers.elems()
+    while scan.next(layers) is .Some(l) {
+        let name = summary_name(l)?
+        let color = l.get("color") ?? fail drawing_error("Expected a layer color")
+        let off = cad_bool(l,"off")
+        let frozen = cad_bool(l,"frozen")
+        let plot = cad_bool(l,"plot",true)
+        // Viewports find layers by the CAD key. Model counts use the exact
+        // spelling the entity carries, including the case of the name.
+        s.visible.insert(author_key(name),!off && !frozen && plot)
+        let count = s.layers.by_name.get_cloned(name) ?? 0
+        let row = DxJson {}
+        row.text("name",name)
+        row.put("color",standard_raw(color))
+        row.put("linetype",summary_default(l,"linetype","\"Continuous\""))
+        row.put("lineweight",summary_default(l,"lineweight","\"Default\""))
+        row.flag("off",off)
+        row.flag("frozen",frozen)
+        row.flag("plot",plot)
+        row.put("entities","$count")
+        summary_spend(mut s,row.fields.len()+3)?
+        rows.push(row.json())
+    }
+    rows
+}
+
+/// The five drawing listings in a CLI render report, without opening
+/// external files or redrawing model space for each viewport.
+pub fn cli_drawing_summaries(model: std.json.Doc) -> str fails { DrawingError } {
+    if model.is_empty() || model.raw().len > DRAWING_JSON_LIMIT { fail drawing_error("Expected a drawing up to 64 MiB") }
+    let root = model.root()
+    if cad_num(root,"format",-1.0) != 0.0 { fail drawing_error("Expected a format 0 drawing") }
+    let s = SummaryIndex {}
+    summary_index(root,mut s)?
+    let main = summary_space(root,cad_field(root,"dimensionStyles"),mut s,true)?
+    let layers = summary_layers(root,mut s)?
+    let layouts = summary_layouts(root,mut s)?
+    let out = DxJson {}
+    out.array("layers",layers)
+    out.array("blocks",summary_blocks(s))
+    out.array("inserts",main.inserts)
+    out.array("dimensions",main.dimensions)
+    out.array("layouts",layouts)
+    if out.fields.len()+2 > DRAWING_JSON_LIMIT { fail drawing_error("Drawing summary exceeds 64 MiB") }
+    out.json()
+}
+
+@export("tsdraft_cli_summaries")
+pub fn cli_summaries_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len() > DRAWING_JSON_LIMIT || out.len() < 4 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input,std.json.ParseOptions { max_depth:64,surrogates:.Reject }) ?? return 0
+    let json = cli_drawing_summaries(doc) ?? return 0
+    export_bytes(json,mut out)
+}

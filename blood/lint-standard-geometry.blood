@@ -1,0 +1,179 @@
+namespace tsdraft
+
+// The reference measures the chord error against the shorter side of the
+// actual viewport. A bounding box alone includes the empty core of an oval.
+priv fn firm_ellipse(e: std.json.DocNode,box: [GeoPoint],mut f: FirmIndex,mut log: LintLog) -> bool {
+    let span = inspect_distance(box[0],box[1]).min(inspect_distance(box[1],box[2]))
+    let center = cad_point(e,"center")
+    let axis = cad_point(e,"majorAxis")
+    let ratio = cad_num(e,"ratio")
+    let major = js_hypot(axis.x,axis.y)
+    let start = cad_num(e,"startParameter")
+    let sweep = author_turn(cad_num(e,"endParameter",360.0)-start)
+    if sweep == 0.0 { sweep = 360.0 }
+    if major <= 0.0 || ratio <= 0.0 || ratio > 1.0 || !span.is_finite() || start.abs()>10000000.0 {
+        log.complete = false
+        return false
+    }
+    let sag = span/4096.0
+    let step = if major>sag { 2.0*(1.0-sag/major).acos() } else { std.f64.PI/2.0 }
+    let n = if step>0.0 { (sweep*std.f64.PI/180.0/step).ceil().max(1.0).min(4096.0).to_u64() } else { 1u64 }
+    if !firm_spend(384*(n+1),mut f,mut log) { return false }
+    let previous = scene_ellipse_point(center,axis,ratio,start*std.f64.PI/180.0)
+    for i in 1..=n {
+        let angle = (start+sweep*i.to_f64()/n.to_f64())*std.f64.PI/180.0
+        let point = scene_ellipse_point(center,axis,ratio,angle)
+        if firm_segment(box,previous,point) { return true }
+        previous = point
+    }
+    false
+}
+
+// A crossing shows the hatch regardless of the other loops. Otherwise
+// one sample decides whether the viewport lies in filled area or an island.
+// Each curved side toggles the part between its arc and its chord.
+priv fn firm_fill(e: std.json.DocNode,box: [GeoPoint],mut f: FirmIndex,mut log: LintLog) -> bool {
+    let sample = box[0]
+    let filled = false
+    let loops = cad_field(e,"loops")
+    if !firm_spend(384*loops.len(),mut f,mut log) { return false }
+    let it = loops.elems()
+    while it.next(loops) is .Some(ring) {
+        let list = cad_field(ring,"points")
+        let bends = cad_field(ring,"bulges")
+        if list.len()<3 || (bends.is_array() && bends.len()!=list.len()) {
+            log.complete = false
+            return false
+        }
+        if !firm_spend(384*list.len(),mut f,mut log) { return false }
+        let points = q_points(list)
+        let values = bends.elems()
+        if inspect_inside(sample,points) { filled = !filled }
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i+1)%points.len()]
+            let bend = if values.next(bends) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+            if scene_bulge(a,b,bend) is .Some(arc) {
+                if inspect_arc_into(box,arc) { return true }
+                if inspect_side(a,b,sample)*bend<=0.0 && inspect_distance(sample,arc.center)<=arc.radius {
+                    filled = !filled
+                }
+            } else if firm_segment(box,a,b) { return true }
+        }
+    }
+    filled
+}
+
+// An inverted clip removes its interior, but touching its frame counts.
+// A two-point clip is rectangular in the attachment's axes, even on a turn.
+priv fn firm_attachment(e: std.json.DocNode,box: [GeoPoint],image: bool,mut f: FirmIndex,mut log: LintLog) -> bool {
+    let size = cad_point(e,if image { "pixels" } else { "pageSize" })
+    let frame = if image { dwg_image_frame(e) } else { dwg_page_frame(e) }
+    let det = inspect_cross(frame.u,frame.v)
+    if size.x<=0.0 || size.y<=0.0 || det==0.0 || !det.is_finite() || cad_num(e,"rotation").abs()>10000000.0 {
+        log.complete = false
+        return false
+    }
+    let page = [frame.at,frame.place(size.x,0.0),frame.place(size.x,size.y),frame.place(0.0,size.y)]
+    if !firm_face(box,page,0.0) { return false }
+    let .Some(clip) = e.get("clip") else { return true }
+    if clip.len()<2 || !firm_spend(384*clip.len(),mut f,mut log) { log.complete = false; return false }
+    let points = dwg_clip(e,frame,size.y,image)
+    if points.len()==2 {
+        let a = points[0]
+        let b = points[1]
+        points = [GeoPoint { x:a.x,y:b.y },b,GeoPoint { x:b.x,y:a.y },a]
+    }
+    for p in mut points { p = media_transform(frame,p,size.y,image,false) }
+    for i in 0..points.len() {
+        if firm_segment(box,points[i],points[(i+1)%points.len()]) { return true }
+    }
+    inspect_inside(box[0],points)!=cad_bool(e,"invertClip")
+}
+
+// Use the live coordinates for inspection. The DXF fitter rounds them to
+// file precision before fitting the same chord-parameterized cubic.
+priv fn firm_fitted(e: std.json.DocNode,points: std.json.DocNode,mut knots: Vec<f64>) -> Option<Vec<GeoPoint>> {
+    let extra = cad_flag(cad_bool(e,"closed"),1).to_u64()
+    let input = std.bytes.Bytes.new()
+    input.push_u64_le(7+(extra<<16))
+    for key in ["startTangent","endTangent"] {
+        let p = cad_point(e,key)
+        input.push_u64_le(p.x.to_bits())
+        input.push_u64_le(p.y.to_bits())
+    }
+    let it = points.elems()
+    while it.next(points) is .Some(item) {
+        let p = cad_pair(item)
+        input.push_u64_le(p.x.to_bits())
+        input.push_u64_le(p.y.to_bits())
+    }
+    let count = points.len()+2+extra
+    let start = (count+4)*8
+    let size = start+(count+extra)*16
+    let data = std.bytes.Bytes.zeroed(size)
+    if curve_fit(input,mut data.slice_mut(0,size)).to_u64()!=size { return .None }
+    for i in 0..count+4 { knots.push(curve_number(data,i*8)) }
+    let controls: Vec<GeoPoint> = []
+    for i in 0..count { controls.push(geo_point(data,start+i*16)) }
+    .Some(move controls)
+}
+
+priv fn firm_spline(e: std.json.DocNode,box: [GeoPoint],mut f: FirmIndex,mut log: LintLog) -> Option<bool> {
+    let fit = e.get("fitPoints").is_some()
+    let given = cad_field(e,if fit { "fitPoints" } else { "controlPoints" })
+    let degree = if fit { 3.0 } else { cad_num(e,"degree") }
+    if !lint_int(degree,1.0,11.0) || given.len()<2 || given.len()>32767 ||
+        !firm_spend(384*given.len(),mut f,mut log) { return .None }
+    let d = degree.to_u64()
+    let knots: Vec<f64> = []
+    let controls = if fit { firm_fitted(e,given,mut knots) ?? return .None } else {
+        let values = cad_field(e,"knots")
+        if values.len()!=given.len()+d+1 { return .None }
+        let it = values.elems()
+        while it.next(values) is .Some(k) {
+            let value = k.as_f64() ?? return .None
+            if !knots.is_empty() && value<knots[knots.len()-1] { return .None }
+            knots.push(value)
+        }
+        q_points(given)
+    }
+    let n = controls.len()
+    if n<=d || knots.len()!=n+d+1 || knots[d]>=knots[n] { return .None }
+    let weights = cad_field(e,"weights")
+    if weights.is_array() && weights.len()!=n { return .None }
+    let factors = weights.elems()
+    let poles: Vec<CurvePole> = []
+    let length = 0.0
+    for i in 0..n {
+        let p = controls[i]
+        if i>0 { length += inspect_distance(controls[i-1],p) }
+        let w = if factors.next(weights) is .Some(k) { k.as_f64() ?? return .None } else { 1.0 }
+        if w<=0.0 { return .None }
+        poles.push(CurvePole { x: p.x*w,y: p.y*w,w })
+    }
+    let span = inspect_distance(box[0],box[1]).min(inspect_distance(box[1],box[2]))
+    if span<=0.0 || !length.is_finite() { return .None }
+    let steps = (length/(n-d).to_f64()/(span/64.0)).ceil().max(4.0).min(256.0).to_u64()
+    if !firm_spend((384+d*d*4)*((n-d)*steps+1),mut f,mut log) { return .None }
+    let previous: Option<GeoPoint> = .None
+    for i in d..n {
+        let a = knots[i]
+        let b = knots[i+1]
+        if a>=b { continue }
+        let start = if previous.is_none() { 0u64 } else { 1u64 }
+        // At a repeated internal knot the point belongs to the next span.
+        let next = i+1
+        while next<n && knots[next+1]==b { next += 1 }
+        for j in start..=steps {
+            let u = a+(b-a)*j.to_f64()/steps.to_f64()
+            let k = if u>=b && next<n { next } else { i }
+            let pole = curve_blossom(knots,poles,d,k,u,u,0)
+            let current = GeoPoint { x: pole.x/pole.w,y: pole.y/pole.w }
+            if !current.x.is_finite() || !current.y.is_finite() { return .None }
+            if previous is .Some(p) && firm_segment(box,p,current) { return .Some(true) }
+            previous = .Some(current)
+        }
+    }
+    .Some(false)
+}

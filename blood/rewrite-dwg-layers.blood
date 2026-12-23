@@ -1,0 +1,138 @@
+// Allocate handles for all spaces' entities before any new layer. Emit
+// each layer just after the entities of the first space that uses it,
+// in the order of the edit's definitions (src/edit/additions.ts).
+namespace tsdraft
+
+priv struct RwDwgLayer {
+    name:str
+    handle:f64
+    locked:bool
+}
+
+@derive(Copy)
+priv struct RwDwgNewLayer { space:u64,i:u64 }
+
+priv fn rw_dwg_layer_uses(mut first:std.BTreeMap<str,u64>,items:std.json.DocNode,space:u64) fails { DrawingError } {
+    let it=items.elems()
+    while it.next(items) is .Some(e) {
+        let key=rw_dwg_str(e,"layer")?.ascii_upper_str()
+        if !first.contains(key) { first.insert(key,space) }
+    }
+}
+
+priv fn rw_dwg_layer_order(defs:std.json.DocNode,model:std.json.DocNode,layouts:std.json.DocNode) -> Vec<RwDwgNewLayer> fails { DrawingError } {
+    let list=defs.get("layers") ?? return []
+    if list.len()==0 { return [] }
+    let first:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    rw_dwg_layer_uses(mut first,model,0)?
+    let sheets=layouts.fields()
+    let space=0u64
+    while sheets.next(layouts) is .Some(sheet) {
+        space+=1
+        rw_dwg_layer_uses(mut first,sheet.value,space)?
+    }
+    rw_dwg_ordered_layers(list,first)?
+}
+
+priv fn rw_dwg_ordered_layers(list:std.json.DocNode,first:std.BTreeMap<str,u64>) -> Vec<RwDwgNewLayer> fails { DrawingError } {
+    let order:Vec<RwDwgNewLayer> = []
+    let it=list.elems()
+    while it.next(list) is .Some(item) {
+        let key=rw_dwg_str(item,"name")?.ascii_upper_str()
+        let use_space=first.get_cloned(key) ?? fail drawing_error("Unused DWG layer definition")
+        let i=order.len()
+        order.push(RwDwgNewLayer { space:use_space,i })
+    }
+    order.sort_by() { a,b => if a.space==b.space { std.Ord.cmp(a.i,b.i) } else { std.Ord.cmp(a.space,b.space) } }
+    order
+}
+
+priv fn rw_dwg_layers(db:DwDb,defs:std.json.DocNode,start:u64,order:Vec<RwDwgNewLayer>) -> std.BTreeMap<str,RwDwgLayer> fails { DrawingError } {
+    let layers:std.BTreeMap<str,RwDwgLayer> = std.BTreeMap.new()
+    for r in db.records {
+        if r.key!="LAYER" { continue }
+        let name=r.s("name")
+        let key=name.ascii_upper_str()
+        if layers.contains(key) { fail drawing_error("Duplicate DWG layer $name") }
+        layers.insert(key,RwDwgLayer { name,handle:r.n("handle"),locked:(r.bits("values")&8)!=0 })
+    }
+    if defs.get("layers") is .Some(list) {
+        for index in 0..order.len() {
+            let item=list.at(order[index].i) ?? fail drawing_error("Missing DWG layer definition")
+            let name=rw_dwg_str(item,"name")?
+            if name.is_empty() || name.len()>255 || name.byte(0)==' ' || name.byte(name.len()-1)==' ' { fail drawing_error("Invalid DWG layer name") }
+            for i in 0..name.len() {
+                let b=name.byte(i)
+                if !(b>='0' && b<='9') && !((b|32)>='a' && (b|32)<='z') && b!='_' && b!='.' && b!='-' && b!=' ' && b!='$' { fail drawing_error("Unsupported new DWG layer name") }
+            }
+            let key=name.ascii_upper_str()
+            if layers.contains(key) { fail drawing_error("Duplicate DWG layer $name") }
+            layers.insert(key,RwDwgLayer { name,handle:rw_dwg_key(start+index),locked:false })
+        }
+    }
+    layers
+}
+
+priv fn rw_dwg_new_layers(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,defs:std.json.DocNode,edit:str,app:u64,mut record:std.bytes.Bytes,
+    start:u64,order:Vec<RwDwgNewLayer>,space:u64,mut index:u64,styles:std.BTreeMap<str,u64>) fails { DrawingError } {
+    if index>=order.len() || order[index].space!=space { return }
+    let list=defs.get("layers") ?? fail drawing_error("Missing DWG layer definitions")
+    let control=db.variable("layerControl")
+    let slot=rw_dwg_touch(mut ed,db,c,db.lookup(control)?)?
+    while index<order.len() && order[index].space==space {
+        let item=list.at(order[index].i) ?? fail drawing_error("Missing DWG layer definition")
+        rw_dwg_keys(item,["name","color","off","frozen","locked","plot","linetype","lineweight"])?
+        let name=rw_dwg_str(item,"name")?
+        let handle=start+index
+        index+=1
+        let color=rw_dwg_num(item,"color",7.0)?
+        if color<1.0 || color>255.0 || color.to_u64().to_f64()!=color { fail drawing_error("Invalid DWG layer color") }
+        let line=if item.get("linetype").is_some() { rw_dwg_str(item,"linetype")? } else { "Continuous" }
+        if item.get("lineweight") is .Some(v) && !v.as_f64().is_some() && rw_dwg_str(item,"lineweight")? != "Default" { fail drawing_error("Invalid DWG layer lineweight") }
+        let weight=dwg_weight(item,"lineweight",31)?
+        if weight==29 || weight==30 { fail drawing_error("Invalid DWG layer lineweight") }
+        let code=line.ascii_upper_str()
+        let (style,handle_of_style)=if styles.get_cloned("LTYPE:$code") is .Some(h) {
+            (line.clone(),rw_dwg_key(h))
+        } else {
+            let existing=db.records[rw_dwg_named(db,"LTYPE",line)?]
+            (existing.s("name"),existing.n("handle"))
+        }
+        if style.contains("|") || code=="BYLAYER" || code=="BYBLOCK" { fail drawing_error("Invalid DWG layer linetype") }
+        let bits=rw_dwg_bit(item,"frozen",16|(weight.to_i64()<<5),1)?
+        bits=rw_dwg_bit(item,"off",bits,2)?
+        bits=rw_dwg_bit(item,"locked",bits,8)?
+        bits=rw_dwg_bit(item,"plot",bits,16)?
+        // A table record's hash uses read order, unlike an entity's sorted keys.
+        let plain=DxJson {}
+        plain.text("name",name)
+        plain.num("color",color)
+        plain.text("linetype",style)
+        plain.num("lineweight",dw_weight(weight.to_i64()))
+        plain.flag("on",(bits&2)==0)
+        plain.flag("frozen",(bits&1)!=0)
+        plain.flag("locked",(bits&8)!=0)
+        plain.flag("plot",(bits&16)!=0)
+        plain.flag("xref",false)
+        let id="@layers/$name"
+        let raw=rw_dwg_mark(edit,id,handle,app,plain.json())?
+        let r=DwValue {}
+        rw_dwg_set(mut r,"handle",rw_dwg_key(handle))
+        rw_dwg_set(mut r,"eed",0.0,raw.len().to_f64(),1.0)
+        rw_dwg_set(mut r,"reactorCount",0.0)
+        rw_dwg_set(mut r,"noXDictionary",1.0)
+        rw_dwg_set(mut r,"hasDataStoreData",0.0)
+        rw_dwg_set(mut r,"owner",control,4.0)
+        r.children.push(DwValue { key:"name",text:name.clone() })
+        rw_dwg_set(mut r,"xrefIndexPlus1",0.0)
+        rw_dwg_set(mut r,"values",bits.to_f64())
+        rw_dwg_set(mut r,"color",0.0,(0xc3000000|color.to_u64()).to_f64())
+        for key in ["xrefBlock","plotStyle","material","unknownHandle"] { rw_dwg_set(mut r,key,0.0,5.0) }
+        rw_dwg_set(mut r,"linetype",handle_of_style,5.0)
+        let rec=RwDwgRecord { value:r,plan:dw_schema("51")?,raw,code:51 }
+        ed.added.push(RwDwgAdded { handle,bytes:rw_dwg_encoded(rec)? })
+        rw_dwg_append(mut ed.touched[slot].value,"entries","entryCount",handle,2)?
+        rw_dwg_mark_text(mut record,1,id)?
+        rw_dwg_mark_text(mut record,2,std.text.fmt_hex_u64_upper(handle,1))?
+    }
+}

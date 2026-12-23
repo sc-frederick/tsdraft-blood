@@ -1,0 +1,105 @@
+// Authored pictures use the explicit files for each drawing. The drawing's
+// file name is a label for diagnostics, never an instruction to read a file.
+namespace tsdraft
+
+@derive(Copy)
+priv struct CliMediaPage {
+    priv missing: bool = false
+    priv measured: Option<GeoPoint> = .None
+    priv picture: NotePicture = .Missing
+}
+
+priv struct CliMediaChecks {
+    priv images: Set<str> = Set.new()
+    priv missing: Set<str> = Set.new()
+    priv pages: Map<str,CliMediaPage> = Map.new()
+    priv placed: Set<str> = Set.new()
+    priv warned: Set<str> = Set.new()
+}
+
+// A measured first page means a missing measurement for another page
+// is definitive. An empty size map records a PDF that could not be read.
+// An explicit PNG without any size map is still usable on its own.
+priv fn cli_media_page(files: std.json.DocNode, file: str, path: str, page: str,
+    mut checks: CliMediaChecks, mut log: LintLog) -> CliMediaPage fails { DrawingError } {
+    let measured: Option<GeoPoint> = .None
+    if files.get("pageSizes") is .Some(sizes) && sizes.get(path) is .Some(pages) {
+        if !pages.is_object() { fail drawing_error("Expected a map of page sizes for $path") }
+        if pages.get(page) is .Some(size) {
+            let p = cad_pair(size)
+            if size.len() != 2 || !(p.x > 0.0 && p.y > 0.0 && p.x.is_finite() && p.y.is_finite()) {
+                fail drawing_error("Expected a positive page size for page $page of $path")
+            }
+            measured = .Some(p)
+        } else if pages.get("1").is_some() {
+            read_note(mut log,"The file of the underlay ${std.json.encode(path)} has no page $page, so the pictures write that it is missing","underlay")?
+            return CliMediaPage { missing:true }
+        } else {
+            read_note(mut log,"The file of the underlay ${std.json.encode(path)} has no page $page that pdfPageSize can read, so its size is not checked","underlay")?
+        }
+    } else if files.get("underlays") is .None || cad_field(files,"underlays").get(path).is_none() {
+        if checks.missing.insert(path.clone()) {
+            let at = read_note_path(file,path)
+            read_note(mut log,"The file of the underlay ${std.json.encode(path)} is not at $at, so the pictures write that it is missing, as the leading CAD app does","underlay")?
+        }
+        return CliMediaPage { missing:true }
+    }
+    CliMediaPage { measured, picture:read_note_picture(files,path,page) }
+}
+
+priv fn cli_media_placement(e: std.json.DocNode, files: std.json.DocNode, file: str, path: str,
+    page: str, mut checks: CliMediaChecks, mut log: LintLog) fails { DrawingError } {
+    let key = scene_asset_key(path,.Some(page.clone()))
+    let found = checks.pages.get_cloned(key) ?? {
+        let info = cli_media_page(files,file,path,page,mut checks,mut log)?
+        checks.pages.insert(key.clone(),info)
+        info
+    }
+    if found.missing { return }
+    let given = cad_point(e,"pageSize")
+    let size = rp_pair(given)
+    if !checks.placed.insert("$size$key") { return }
+    if found.measured is .Some(p) && ((given.x-p.x).abs() > 1e-6*p.x.max(1.0) ||
+        (given.y-p.y).abs() > 1e-6*p.y.max(1.0)) {
+        let label = std.json.encode(path)
+        let actual = "${model_number(p.x)} by ${model_number(p.y)}"
+        read_note(mut log,"Page $page of the underlay $label is $actual inches, and the drawing gives it $size: the leading CAD app would place it at another size. Give it the page's size, which pdfPageSize reads. Until then the pictures write that the file of each underlay of the page is missing","underlay","error")?
+        return
+    }
+    // A missing or invalid PNG gives the same warning at every size.
+    if found.picture is .Pixels(_,_) || checks.warned.insert(move key) {
+        read_note_page(e,found.picture,file,path,page,mut log)?
+    }
+}
+
+priv fn cli_media_space(space: std.json.DocNode, files: std.json.DocNode, file: str, of: str,
+    images: bool, mut checks: CliMediaChecks, mut log: LintLog) fails { DrawingError } {
+    if images {
+        read_note_space(space,files,file,of,1,mut checks.images,mut log)?
+        return
+    }
+    let entities = cad_field(space,"entities")
+    let items = entities.elems()
+    while items.next(entities) is .Some(e) {
+        if cad_str(e,"kind") != "underlay" { continue }
+        let path = cad_field(e,"path").as_str() ?? continue
+        if !read_note_relative(path) { continue }
+        let page = if e.get("page") is .Some(raw) { raw.as_str() ?? continue } else { "1" }
+        cli_media_placement(e,files,file,path,page,mut checks,mut log)?
+    }
+}
+
+priv fn cli_media_drawing(root: std.json.DocNode, files: std.json.DocNode, file: str, of: str,
+    mut log: LintLog) fails { DrawingError } {
+    let checks = CliMediaChecks {}
+    for images in [true,false] {
+        cli_media_space(root,files,file,of,images,mut checks,mut log)?
+        for name in ["layouts","blocks"] {
+            let spaces = cad_field(root,name)
+            let it = spaces.elems()
+            while it.next(spaces) is .Some(space) {
+                cli_media_space(space,files,file,of,images,mut checks,mut log)?
+            }
+        }
+    }
+}

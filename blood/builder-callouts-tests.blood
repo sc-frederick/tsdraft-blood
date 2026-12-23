@@ -1,0 +1,124 @@
+namespace tsdraft
+
+priv fn annotation_background() -> Vec<u8> {
+    let data:[u8] = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nA1\n8\n0\n10\n20\n20\n20\n11\n20\n21\n21\n0\nENDSEC\n0\nEOF\n"
+    data.to_vec()
+}
+
+priv fn annotation_builder() -> DrawingBuilder fails { DrawingError } {
+    let d = DrawingBuilder.new()?
+    d.leader_style(LeaderStyle { name:"N",text_height:0.1,landing:0.1,gap:0.05,arrow_size:0.05 })?
+    d.layer("NOTES")?
+    d.use_layer("NOTES")?
+    move d
+}
+
+test "author callouts preview and draw share typed placements without changing the current layer" {
+    let read = ReadDrawing.open("base.dxf",annotation_background())?
+    let d = annotation_builder()?
+    let at = xy(0.0,0.0)
+    let c = Callout { id:"tag",style:"N",text:["EDGE"],target:.To(at) }
+    let jobs: Vec<Placeable> = [.Callout(c.clone()),.Callout(c.clone()),.Label(Label {
+        id:"label",text:["PLAN"],text_height:0.1,anchor:.Rotated(xy(8.0,2.0),30.0),within:0.0,layer:.Some("TITLE") })]
+    let options = CalloutOptions { ratio:1.0 }
+    let before = d.build()?
+    let preview = d.place_callouts(read,jobs,options)?
+    assert d.build()? == before
+    let drawn = d.draw_callouts(read,jobs,options)?
+    assert preview.json() == drawn.json()
+    let items = drawn.items()
+    assert items.len() == 3
+    let .Leader(p) = items[0].outcome else { fail drawing_error("Expected leader") }
+    assert p.path.len() >= 2 && p.leader.shafts[0][0].x == at.x && p.length_inches > 0.0
+    assert p.note.paragraph.value == "EDGE"
+    let .Unplaced(code,reason) = items[1].outcome else { fail drawing_error("Expected duplicate id") }
+    assert code is .BadInput && reason.contains("another callout")
+    let .Label(l) = items[2].outcome else { fail drawing_error("Expected label") }
+    assert l.corners.len() == 4 && l.note.paragraph.rotation == 30.0
+    assert d.current == "NOTES" && d.model.len() == 2
+    assert validate_model(read_json(d.build()?)?).is_empty()
+}
+
+test "author callouts line tips cannot merge and layer errors leave no partial note" {
+    let file = ReadDrawing.open("base.dxf",annotation_background())?
+    let d = annotation_builder()?
+    let p = xy(2.0,2.0)
+    let c = Callout { id:"a",style:"N",text:["A"],target:.To(p) }
+    let next = Callout { id:"b",style:"N",text:["B"],target:.To(p) }
+    let options = CalloutOptions { ratio:1.0,mode:.Lines(.Some("PATH")) }
+    let batch: Vec<Placeable> = [.Callout(c.clone()),.Callout(next)]
+    let result = d.draw_callouts(file,batch,options)?
+    assert d.model.len() == 2 && d.current == "NOTES"
+    let items = result.items()
+    let .Unplaced(code,reason) = items[1].outcome else { fail drawing_error("Expected a refused second tip") }
+    assert code is .NoRoom && reason.contains("join")
+    let again = d.draw_callouts(file,[.Callout(c)],options)?
+    assert again.items()[0].outcome is .Unplaced(.NoRoom,_)
+    let bad: Vec<Placeable> = [.Label(Label {
+        id:"a",text:["X"],text_height:0.1,anchor:.Near(xy(10.0,10.0)),within:0.0,layer:.Some("a/b") })]
+    let before = d.build()?
+    assert (try d.draw_callouts(file,bad,options)).is_err()
+    assert before == d.build()?
+    assert (try d.draw_callouts(file,bad,CalloutOptions { ratio:0.0 })).is_err()
+    d.begin_layout("Sheet","ANSI A")?
+    assert (try d.place_callouts(file,batch,options)).is_err()
+}
+
+test "author callouts respect a standard's declared view and style scale" {
+    let file = ReadDrawing.open("base.dxf",annotation_background())?
+    let input = read_json("""
+        {"id":"anno","version":"1","extends":"tsdraft/standard.json"}
+        """)?
+    let standard = read_json(define_standard(input,read_json("{}")?)?)?
+    let d = DrawingBuilder.from_standard(standard)?
+    let v = d.view("plan","1in-10ft")?
+    let c = Callout { id:"pipe",style:"notes",view:.Some(v.id.clone()),text:["PIPE"],target:.To(xy(105.0,95.0)) }
+    let jobs: Vec<Placeable> = [.Callout(c)]
+    let items = d.draw_callouts(file,jobs,CalloutOptions { ratio:v.ratio })?
+    let .Leader(p) = items.items()[0].outcome else { fail drawing_error(items.json()) }
+    assert p.leader.style == "NOTES-1in-10ft" && p.leader.view == .Some("plan")
+    assert d.model.len() == 1
+    assert validate_model(read_json(d.build()?)?).is_empty()
+}
+
+test "author callouts reject bad scales, units and page data and distinguish unavailable styles" {
+    let file = ReadDrawing.open("base.dxf",annotation_background())?
+    let d = annotation_builder()?
+    let options = CalloutOptions { ratio:1.0 }
+    let jobs: Vec<Placeable> = [
+        .Label(Label { id:"tag",text:["TITLE"],anchor:.Near(xy(0.0,0.0)),text_height:0.1,
+            within:0.0,text_style:.Some("missing") }),
+        .Callout(Callout { id:"note",style:"not defined",target:.To(xy(5.0,5.0)),text:["MARK"] })
+    ]
+    let before = d.build()?
+    assert (try file.place_callouts(jobs,options)).is_err()
+    let preview = file.place_callouts(jobs,options,"in")?
+    assert preview.items()[1].outcome is .Unplaced(.BadInput,_)
+    let outcome = d.draw_callouts(file,jobs,options)?
+    let .Unplaced(code,why) = outcome.items()[0].outcome else { fail drawing_error("Expected an unavailable style") }
+    assert code is .BadInput && why.contains("the drawing defines")
+    assert outcome.items()[1].outcome is .Unplaced(.BadInput,_)
+    assert before == d.build()?
+    let pages = Map.new<str,Point>()
+    pages.insert("1",xy(0.0,11.0))
+    options.page_sizes.insert("plan.pdf",move pages)
+    assert (try d.draw_callouts(file,jobs,options)).is_err()
+    assert before == d.build()?
+    let valid = Map.new<str,Point>()
+    valid.insert("1",xy(8.5,11.0))
+    options.page_sizes.insert("plan.pdf",move valid)
+    assert d.place_callouts(file,jobs,options)?.json() == outcome.json()
+    let r12 = DrawingBuilder.new(DrawingOptions { dxf:"R12" })?
+    assert (try r12.draw_callouts(file,jobs,CalloutOptions { ratio:1.0 })).is_err()
+}
+
+test "author callouts keep the file's frozen layer zero restriction over an independent drawing" {
+    let data: [u8] = b"0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n5\n10\n2\n0\n70\n1\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n"
+    let file = ReadDrawing.open("frozen.dxf",data.to_vec())?
+    let d = annotation_builder()?
+    let c = Callout { id:"tag",style:"N",text:["EDGE"],target:.To(xy(0.0,0.0)) }
+    let report = d.draw_callouts(file,[.Callout(c)],CalloutOptions { ratio:1.0 })?
+    let .Unplaced(code,why) = report.items()[0].outcome else { fail drawing_error("Expected a refused preview") }
+    assert code is .BadInput && why.contains("is frozen")
+    assert d.model.is_empty()
+}

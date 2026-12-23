@@ -1,0 +1,380 @@
+namespace tsdraft
+
+priv struct ReadMeasures {
+    priv heights: Map<str,f64> = Map.new()
+    priv styles: Map<str,f64> = Map.new()
+    priv blind: Map<str,str> = Map.new()
+    priv span: f64 = 100000000.0
+    priv outside: u64 = 0
+    priv unplaced: str = ""
+    priv model_blind: bool = false
+    priv queries: Vec<str> = []
+}
+
+priv fn inspect_read_missing(other: std.json.DocNode) -> str {
+    let it = other.fields()
+    let forms: Vec<str> = []
+    while it.next(other) is .Some(f) {
+        let key = f.key_str()
+        let k = key.ascii_lower_str()
+        let count = f.value.as_u64() ?? 0
+        if count == 0 || key.ends_with(" in 3D") { continue }
+        if k.starts_with("mline") || k.starts_with("ray") || k.starts_with("xline") ||
+            k.starts_with("insert with columns and rows") || k.starts_with("aec") || k.contains("proxy") {
+            forms.push("$count $key")
+        }
+    }
+    if forms.is_empty() { "" } else { "${std.text.join(forms,", ")}, which tsdraft reads no place for and a dimension may measure" }
+}
+
+priv fn inspect_read_blind(record: std.json.DocNode,data: ReadMeasures) -> str {
+    if record.get("other") is .Some(other) {
+        let kinds = inspect_read_missing(other)
+        if !kinds.is_empty() { return "it holds $kinds" }
+    }
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") == "insert" {
+            if data.blind.get_view(author_key(cad_str(e,"block"))) is .Some(why) { return "it places $why" }
+        }
+    }
+    ""
+}
+
+priv fn inspect_measure_tables(root: std.json.DocNode,notes: std.json.DocNode,mut data: ReadMeasures) fails { DrawingError } {
+    let omitted = cad_field(notes,"notDrawn")
+    let it = omitted.fields()
+    while it.next(omitted) is .Some(f) {
+        let k = f.key_str()
+        if k == "past the limit" { data.unplaced = "the read stopped at its limit, so what they measure may be among what it left out"; break }
+        if k.starts_with("an underlay whose page's size is not given") || k.starts_with("INSERT with more than ") {
+            data.unplaced = "the file's picture leaves out $k, which may be under any of them"
+            break
+        }
+    }
+    let styles = cad_field(root,"dimensionStyles")
+    let scan = styles.elems()
+    while scan.next(styles) is .Some(s) {
+        let scale = cad_num(s,"scale")
+        data.styles.insert(author_key(cad_str(s,"name")),cad_num(s,"textHeight")*(if scale > 0.0 { scale } else { 1.0 }))
+    }
+    let blocks = cad_field(root,"blocks")
+    let bs = blocks.elems()
+    let edges: Vec<(str,str)> = []
+    while bs.next(blocks) is .Some(b) {
+        let name = cad_str(b,"name")
+        let key = author_key(name)
+        if b.get("other") is .Some(other) {
+            let missing = inspect_read_missing(other)
+            if !missing.is_empty() { data.blind.insert(key.clone(),"the block ${std.json.encode(name)} holds $missing") }
+        }
+        let parts = cad_field(b,"entities")
+        let scan = parts.elems()
+        let height: f64 = 0.0
+        for i in 0..parts.len() {
+            let .Some(e) = scan.next(parts) else { break }
+            let kind = cad_str(e,"kind")
+            if i < 64 && height <= 0.0 && (kind == "text" || kind == "mtext") { height = cad_num(e,"height") }
+            if kind == "insert" { edges.push((author_key(cad_str(e,"block")),key.clone())) }
+        }
+        data.heights.insert(name.clone(),height)
+    }
+    if data.blind.is_empty() { return }
+    for _ in 0..64 {
+        let changed = false
+        for (child,parent) in edges {
+            if data.blind.contains(parent) { continue }
+            if data.blind.get_cloned(child) is .Some(why) { data.blind.insert(parent.clone(),why); changed = true }
+        }
+        if !changed { return }
+    }
+    fail drawing_error("Read dimension dependency chain exceeds 64 blocks")
+}
+
+priv fn inspect_not_judged(count: u64,name: str,why: str,mut log: Inspection) {
+    if count == 0 { return }
+    let o = DxJson {}
+    let subject = if count == 1 { "dimension" } else { "$count dimensions" }
+    let verb = if count == 1 { "was" } else { "were" }
+    o.text("rule","dimension-not-judged")
+    o.text("severity","warning")
+    o.text("message","The $subject of ${inspect_where(name)} $verb not judged: $why")
+    o.optional("layout",name)
+    log.warnings.push(o.json())
+}
+
+priv fn inspect_measured(e: std.json.DocNode,kind: str) -> Vec<GeoPoint> {
+    let points: Vec<GeoPoint> = []
+    if kind == "arc-length-dimension" {
+        for key in ["startAngle","endAngle"] {
+            points.push(cad_shift(cad_point(e,"center"),cad_direction(cad_num(e,key)),cad_num(e,"radius")))
+        }
+    } else {
+        for key in ["from","to","vertex","feature","center","point"] {
+            if e.get(key).is_some() { points.push(cad_point(e,key)) }
+        }
+        for key in ["first","second"] {
+            if e.get(key) is .Some(pair) {
+                let it = pair.elems()
+                while it.next(pair) is .Some(p) { points.push(cad_pair(p)) }
+            }
+        }
+    }
+    points
+}
+
+priv fn inspect_retained(points: [GeoPoint],only: std.json.DocNode,h: f64,mut log: Inspection) -> bool {
+    let areas = cad_field(only,"areas")
+    for p in points {
+        let ok = false
+        let it = areas.elems()
+        while it.next(areas) is .Some(pair) {
+            if !inspect_spend(mut log,1) { return false }
+            let a = cad_pair(pair.at(0) ?? pair)
+            let b = cad_pair(pair.at(1) ?? pair)
+            let margin = 200.0*h
+            if p.x >= a.x.min(b.x)+margin && p.x <= a.x.max(b.x)-margin &&
+                p.y >= a.y.min(b.y)+margin && p.y <= a.y.max(b.y)-margin { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn inspect_through_view(points: [GeoPoint],record: std.json.DocNode,mut log: Inspection) -> bool {
+    let views = cad_field(record,"viewports")
+    let it = views.elems()
+    while it.next(views) is .Some(view) {
+        if !inspect_spend(mut log,points.len()) { return false }
+        for p in points {
+            let d = scene_minus(p,cad_point(view,"center"))
+            if d.x.abs() <= cad_num(view,"width")/2.0 && d.y.abs() <= cad_num(view,"height")/2.0 { return true }
+        }
+    }
+    false
+}
+
+priv fn inspect_read_dimension(e: std.json.DocNode,kind: str,height: f64,ordinal: u64) -> str {
+    let made = kind.clone()
+    let extra = ""
+    if kind == "dimension" {
+        if cad_str(e,"type") == "linear" { made = "linear-dimension" }
+        else {
+            made = "aligned-dimension"
+            let p = cad_point(e,"from")
+            let dir = scene_minus(cad_point(e,"to"),p)
+            let length = inspect_length(dir)
+            if length <= 0.0 { return "" }
+            let offset = inspect_cross(dir,scene_minus(cad_point(e,"line"),p))/length
+            extra = ",\"offset\":${model_number(offset)}"
+        }
+    } else if kind == "radial-dimension" {
+        let form = cad_str(e,"type")
+        if form == "radius" || form == "diameter" { made = "$form-dimension" }
+        else if e.get("start").is_some() && e.get("jog").is_some() { made = "jogged-radius-dimension" }
+        else { return "" }
+    } else if kind == "angular-dimension" && e.get("vertex").is_none() {
+        let first = cad_field(e,"first")
+        let second = cad_field(e,"second")
+        let a = cad_pair(first.at(0) ?? first)
+        let b = cad_pair(first.at(1) ?? first)
+        let c = cad_pair(second.at(0) ?? second)
+        let d = cad_pair(second.at(1) ?? second)
+        let u = scene_minus(b,a)
+        let v = scene_minus(d,c)
+        let cross = inspect_cross(u,v)
+        if cross.abs() < 1e-12 { return "" }
+        let at = cad_shift(a,u,inspect_cross(scene_minus(c,a),v)/cross)
+        let from = if inspect_distance(a,at) >= inspect_distance(b,at) { a } else { b }
+        let to = if inspect_distance(c,at) >= inspect_distance(d,at) { c } else { d }
+        extra = ",\"from\":${rp_pair(from)},\"to\":${rp_pair(to)}"
+    }
+    if kind == "angular-dimension" && e.get("vertex").is_some() &&
+        (e.get("from").is_none() || e.get("to").is_none()) { return "" }
+    let fields = rp_fields(e,["layer","handle","from","to","line","angle","center","point","axis","feature","leaderEnd","radius","startAngle","endAngle"])
+    "{\"kind\":\"$made\",\"textHeight\":${model_number(height)},\"_ordinal\":$ordinal$fields$extra}"
+}
+
+priv fn inspect_read_space(root: std.json.DocNode,record: std.json.DocNode,drawing: std.json.DocNode,
+    model: bool,mut data: ReadMeasures,mut log: Inspection) -> str {
+    let name = if model { "" } else { cad_str(record,"name") }
+    let why = if !data.unplaced.is_empty() { data.unplaced.clone() } else { inspect_read_blind(record,data) }
+    if model { data.model_blind = !why.is_empty() }
+    let missed: u64 = 0
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    let measured: Vec<str> = []
+    let kept: Vec<str> = []
+    let entities = cad_field(drawing,"entities")
+    let scan = entities.elems()
+    let flags: Vec<bool> = []
+    let cursor = list.elems()
+    while cursor.next(list) is .Some(e) { flags.push(inspect_dimension_kind(cad_str(e,"kind"))) }
+    while scan.next(entities) is .Some(e) {
+        let index = cad_num(e,"_index").to_u64()
+        if index < flags.len() && flags[index] { continue }
+        kept.push(standard_raw(e))
+    }
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e,"kind")
+        if !inspect_dimension_kind(kind) { continue }
+        let points = inspect_measured(e,kind)
+        if log.read.selective && !log.read.handles.contains(cad_str(e,"handle")) { continue }
+        if !why.is_empty() || (data.model_blind && inspect_through_view(points,record,mut log)) { missed += 1; continue }
+        let height = data.heights.get_cloned(cad_str(e,"block")) ?? 0.0
+        if height <= 0.0 { height = data.styles.get_cloned(author_key(cad_str(e,"style"))) ?? 0.0 }
+        if height <= 0.0 || !height.is_finite() { continue }
+        let dimension = inspect_read_dimension(e,kind,height,kept.len()+measured.len())
+        if dimension.is_empty() { continue }
+        if model && root.get("only").is_some() {
+            if !inspect_retained(points,cad_field(root,"only"),height,mut log) { data.outside += 1; continue }
+        }
+        measured.push(move dimension)
+    }
+    let message = if why.is_empty() { "it measures through its viewports model space, which was not judged" } else { why }
+    inspect_not_judged(missed,name,message,mut log)
+    data.queries.push("{\"entities\":${dx_array(measured)}}")
+    inspect_with_rays(kept,record,data.span)
+}
+
+priv fn inspect_with_rays(items: Vec<str>,record: std.json.DocNode,span: f64) -> str {
+    let result = std.text.join(items,",")
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") != "ray" { continue }
+        let at = cad_point(e,"at")
+        let dir = cad_point(e,"direction")
+        let length = span+2.0*inspect_length(at)
+        let start = if cad_bool(e,"both") { cad_shift(at,dir,-length) } else { at }
+        let end = cad_shift(at,dir,length)
+        if !result.is_empty() { result.push(",") }
+        result.push("{\"kind\":\"line\",\"layer\":${rp_raw(e,"layer")},\"from\":${rp_pair(start)},\"to\":${rp_pair(end)}}")
+    }
+    "[$result]"
+}
+
+pub fn inspect_read_dimensions(doc: std.json.Doc,options: std.json.Doc) -> str fails { DrawingError } {
+    let log = Inspection {}
+    let (model,library,report) = inspect_read_input(doc,options,mut log.read,false)?
+    let picture = read_json(model)?
+    let notes = read_json(report)?
+    let converted = read_json(library)?
+    let data = ReadMeasures {}
+    let root = doc.root()
+    let block_span = inspect_ray_span(root,mut data)
+    let reference_data = inspect_reference_measures(converted.root(),cad_field(options.root(),"xrefs"),mut data,block_span,0)?
+    let refs = read_json(reference_data)?
+    inspect_measure_tables(root,notes.root(),mut data)?
+    let entities = inspect_read_space(root,cad_field(root,"model"),picture.root(),true,mut data,mut log)
+    let updated = inspect_replace(picture.root(),"entities",entities)
+    let layouts: Vec<str> = []
+    let sheets = cad_field(root,"layouts")
+    let scan = sheets.elems()
+    let made = cad_field(picture.root(),"layouts")
+    let it = made.elems()
+    while it.next(made) is .Some(layout) {
+        let .Some(source) = scan.next(sheets) else { fail drawing_error("Missing layout in read") }
+        let items = inspect_read_space(root,source,layout,false,mut data,mut log)
+        layouts.push(inspect_replace(layout,"entities",items))
+    }
+    inspect_not_judged(data.outside,"","what their points may stop short of, up to 200 text heights, is not all in the part of the file read",mut log)
+    if !data.unplaced.is_empty() || log.capped { return inspect_finish(mut log,true) }
+    let spaces = read_json(updated)?
+    let model_text = inspect_replace(spaces.root(),"layouts",dx_array(layouts))
+    let assembled = read_json(model_text)?
+    let expanded = inspect_ray_blocks(assembled.root(),root,block_span)
+    let drawing = read_json(expanded)?
+    let scenes: Vec<Scene> = []
+    let s = scene_plan(drawing.root(),refs.root(),0,mut scenes,SceneOptions { reading: true,draw_no_plot: true })?
+    inspect_read_papers(drawing.root(),mut s)
+    inspect_measurements(drawing.root(),s,refs.root(),scenes,cad_bool(options.root(),"drawNoPlot"),data.queries,mut log)?
+}
+
+// Rays are absent from the display picture. Extend them past the furthest
+// point being measured, allowing for the scales of enclosing inserts.
+priv fn inspect_ray_span(root: std.json.DocNode,mut data: ReadMeasures) -> f64 {
+    let least: f64 = 1.0
+    for key in ["model","layouts","blocks"] {
+        let group = cad_field(root,key)
+        let it = group.elems()
+        let n = if key == "model" { 1u64 } else { group.len() }
+        for _ in 0..n {
+            let space = if key == "model" { group } else { it.next(group) ?? break }
+            let list = cad_field(space,"entities")
+            let scan = list.elems()
+            while scan.next(list) is .Some(e) {
+                let kind = cad_str(e,"kind")
+                if kind == "insert" {
+                    let scale = cad_point(e,"scale",1.0)
+                    for v in [scale.x,scale.y] { if v != 0.0 { least = least.min(v.abs()) } }
+                } else if key != "blocks" && inspect_dimension_kind(kind) {
+                    let points = inspect_measured(e,kind)
+                    for p in points { data.span = data.span.max(4.0*inspect_length(p)) }
+                }
+            }
+            let views = cad_field(space,"viewports")
+            let vs = views.elems()
+            while vs.next(views) is .Some(v) {
+                let reach = inspect_length(cad_point(v,"viewCenter"))+4.0*cad_num(v,"viewHeight").abs()
+                if reach.is_finite() { data.span = data.span.max(4.0*reach) }
+            }
+        }
+    }
+    data.span*(1.0/(least*least)).min(1000000.0)
+}
+
+priv fn inspect_ray_blocks(model: std.json.DocNode,source: std.json.DocNode,span: f64) -> str {
+    let list = cad_field(model,"blocks")
+    let originals = cad_field(source,"blocks")
+    let it = list.elems()
+    let scan = originals.elems()
+    let blocks: Vec<str> = []
+    while it.next(list) is .Some(b) {
+        let .Some(raw) = scan.next(originals) else { blocks.push(standard_raw(b)); continue }
+        let extra = inspect_with_rays([],raw,span)
+        if extra == "[]" { blocks.push(standard_raw(b)); continue }
+        let all = rp_raw(b,"entities","[]")
+        let content = if all == "[]" { extra.clone() } else { "${all[0..all.len()-1]},${extra[1..extra.len()]}" }
+        blocks.push(inspect_replace(b,"entities",content))
+    }
+    inspect_replace(model,"blocks",dx_array(blocks))
+}
+
+priv fn inspect_reference_measures(converted: std.json.DocNode,provided: std.json.DocNode,
+    mut data: ReadMeasures,block_span: f64,depth: u64) -> str fails { DrawingError } {
+    if depth > 16 { fail drawing_error("Dimension inspection exceeds 16 levels of read references") }
+    let out = DxJson {}
+    let fields = converted.fields()
+    while fields.next(converted) is .Some(entry) {
+        let name = entry.key_str()
+        let .Some(given) = provided.get(name) else { fail drawing_error("Missing read for reference $name") }
+        let read = cad_field(given,"read")
+        let source = cad_field(read,"model")
+        let drawing = cad_field(entry.value,"drawing")
+        let ids: std.Set<str> = std.Set.new()
+        let list = cad_field(source,"entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if inspect_dimension_kind(cad_str(e,"kind")) && e.get("handle").is_some() { let _ = ids.insert(cad_str(e,"handle")) }
+        }
+        let kept: Vec<str> = []
+        let parts = cad_field(drawing,"entities")
+        let scan = parts.elems()
+        while scan.next(parts) is .Some(e) {
+            if !ids.contains(cad_str(e,"handle")) { kept.push(standard_raw(e)) }
+        }
+        let placed = inspect_replace(drawing,"entities",inspect_with_rays(kept,source,data.span))
+        let model = read_json(placed)?
+        let blocks = inspect_ray_blocks(model.root(),read,block_span)
+        let child = ReadMeasures { span: data.span }
+        let children = inspect_reference_measures(cad_field(entry.value,"xrefs"),cad_field(given,"xrefs"),mut child,block_span,depth+1)?
+        let empty = read_json("{}")?
+        inspect_measure_tables(read,empty.root(),mut child)?
+        let why = inspect_read_blind(source,child)
+        if !why.is_empty() { data.blind.insert(author_key(name),"the xref ${std.json.encode(name)}: $why") }
+        out.put(name,"{\"drawing\":$blocks,\"xrefs\":$children}")
+    }
+    out.json()
+}

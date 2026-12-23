@@ -1,0 +1,151 @@
+// A program is executable input. Dispatch on an explicit program suffix
+// only. The original "write model.json" and "write -" never execute code.
+namespace tsdraft
+
+priv fn write_program_name(arg: str) -> bool {
+    lint_has(["ts","mts","cts","tsx","js","mjs","cjs","jsx"],std.path.extension(arg) ?? "")
+}
+
+priv fn write_programs(args: [str]) -> bool {
+    args.len()!=2 || (args[1].starts_with("-") && args[1]!="-") || write_program_name(args[1])
+}
+
+// path is a file, or an absolute folder when widening the project scope.
+priv fn write_common(folder: str, path: str) -> str fails { DrawingError } {
+    if !jx_path(path) { fail drawing_error("Expected an absolute file path") }
+    if folder.is_empty() { return std.path.parent(path) ?? fail drawing_error("Missing input folder") }
+    let here = folder.clone()
+    while here!=path && !pm_inside(here,path) {
+        if here=="/" { break }
+        here = std.path.parent(here) ?? fail drawing_error("Missing common folder")
+    }
+    move here
+}
+
+priv fn write_options(args: [str]) -> JobRequest
+    needs { std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let held = command_options(args)?
+    let parsed = read_json(held)?
+    let p = parsed.root()
+    let v = cad_field(p,"values")
+    let r = JobRequest { cli:true,started:std.sys.Clock.now(),timeout:300000 }
+    if cad_bool(v,"help") { return move r }
+    let _ = shows_options(p,"command")?
+    r.in_place = cad_bool(v,"in-place")
+    let limits = read_json(shows_options(p,"timeout")?)?
+    if limits.root().get("timeout") is .Some(n) { r.timeout = n.as_u64() ?? fail drawing_error("Invalid timeout") }
+    let cwd = std.sys.Fs.resolve(".")?
+    let files = cad_field(p,"positionals")
+    if files.len()<2 || files.len()>257 { fail drawing_error("Expected 1 to 256 edit programs") }
+    let folder = ""
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 1..files.len() {
+        let name = (files.at(i) ?? fail drawing_error("Missing program")).as_str() ?? fail drawing_error("Expected an edit file")
+        if !write_program_name(name) { fail drawing_error("Expected a TypeScript or JavaScript edit program: $name") }
+        let path = shows_path(cwd,name)
+        if !seen.insert(path.clone()) { fail drawing_error("Duplicate edit file $path") }
+        folder = write_common(folder,path)?
+        r.inputs.push(JobInput { entry:move path })
+    }
+    if v.get("reader") is .Some(named) {
+        let inputs: Vec<str> = []
+        for input in r.inputs { inputs.push(input.entry.clone()) }
+        let reader = reader_authorize(named.as_str() ?? "",inputs)?
+        reader.until = r.started+r.timeout*1000000
+        r.reader = .Some(move reader)
+    }
+    r.fonts = folder.clone()
+    r.infer = v.get("root").is_none()
+    // The common CAD root will only be known once all edit declarations
+    // have been evaluated. Keep the program directory for font lookup.
+    r.root = if r.infer { folder.clone() } else { shows_path(cwd,cad_str(v,"root")) }
+    r.project = r.root.clone()
+    r.out = if v.get("out").is_some() { shows_path(cwd,cad_str(v,"out")) } else { std.path.join(folder,"out") }
+    r.update = try { let _ = std.sys.Fs.lstat(r.out)?; true } catch {
+        std.sys.IoError { kind:.NotFound, .. } => false
+        e => fail e
+    }
+    job_validate(r)?
+    move r
+}
+
+priv fn write_infer(mut req: JobRequest, mut job: JobBundle) fails { DrawingError } {
+    if !req.infer { return }
+    let base = ""
+    for item in job.edits { base = write_common(base,item.source)? }
+    for host in job.hosts { base = write_common(base,host.path)? }
+    if !job.current.is_empty() { base = write_common(base,job.current)? }
+    if base=="/" || base.is_empty() { fail drawing_error("Expected a common project directory for the drawings") }
+    req.project = write_common(req.project,base)?
+    if req.project=="/" { req.project = base.clone() }
+    req.root = move base
+    for item in mut job.edits { item.relative = std.path.relative(req.root,item.source) }
+}
+
+priv fn write_refused_path(req: JobRequest, source: str, mut row: DxJson) {
+    row.text("source",source)
+    if req.in_place { row.text("copy",source) }
+    else if pm_inside(req.root,source) { row.text("copy",std.path.join(req.out,std.path.relative(req.root,source))) }
+}
+
+priv fn write_refusals(req: JobRequest, job: JobBundle, why: str) -> str needs { std.sys.Clock } {
+    let rows: Vec<str> = []
+    for i in 0..req.inputs.len() {
+        let row = DxJson {}
+        row.text("edit",req.inputs[i].entry)
+        if i<job.edits.len() { write_refused_path(req,job.edits[i].source,mut row) }
+        else if i==job.edits.len() && !job.current.is_empty() { write_refused_path(req,job.current,mut row) }
+        row.flag("written",false)
+        row.put("warnings","[]")
+        if req.in_place && (job.placements.attempt ?? i)!=i {
+            row.text("reason","Another file of the job was not written")
+            row.text("refusedBy","job")
+        } else {
+            row.text("reason",why)
+            if why.contains("changed after") { row.text("refusedBy","sha256") }
+            else if why.contains("CAD program has it open") { row.text("refusedBy","lock") }
+            else if req.in_place { row.text("refusedBy","path") }
+        }
+        row.num("ms",render_elapsed(req.started).floor())
+        rows.push(row.json())
+    }
+    dx_array(rows)
+}
+
+priv fn write_command(args: [str]) -> u8
+    needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc,JobRename } fails { std.sys.IoError } {
+    let req = write_options(args) catch {
+        DrawingError { message } => {
+            std.sys.Stdio.eprintln(message)
+            if message.starts_with("--reader ") { std.sys.Stdio.eprintln("Run tsdraft-blood write --help for usage."); return 64 }
+            return 1
+        }
+        std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 }
+    }
+    if req.inputs.is_empty() { std.sys.Stdio.write_out(command_usage("write"))?; std.sys.Stdio.write_out("\n")?; return 0 }
+    let job = JobBundle {}
+    let ok = false
+    let reason = try {
+        let root = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        let result = job_render(mut req,root,mut job)?
+        ok = true
+        move result
+    } catch {
+        std.os.Errno { code } => std.sys.io_of(code,"write").kind.message()
+        DrawingError { message } => message
+        std.sys.IoError { path,kind } => "$path: ${kind.message()}"
+    }
+    let rows = if ok { move reason } else {
+        let _ = try write_infer(mut req,mut job)
+        write_refusals(req,job,reason)
+    }
+    let response = DxJson {}
+    response.text("root",req.root)
+    response.text("out",req.out)
+    if req.in_place { response.flag("inPlace",true) }
+    response.put("files",rows)
+    std.sys.Stdio.write_out(response.json())?
+    std.sys.Stdio.write_out("\n")?
+    if ok { 0u8 } else { 2u8 }
+}

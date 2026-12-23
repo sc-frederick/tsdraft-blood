@@ -1,0 +1,201 @@
+namespace tsdraft
+
+// A state records a cell, arrival direction and number of turns. The
+// queue also holds prospective landings, priced with their note and tip.
+@derive(Copy)
+priv struct CallNode {
+    priv state:u64
+    priv priority:f64
+    priv order:u64
+    priv template:u64
+}
+priv struct CallRoute {
+    priv queue:Vec<CallNode> = []
+    priv serial:u64 = 0
+    priv records:Map<u64,(f64,f64,u64)> = Map.new()
+    priv steps:Map<u64,bool> = Map.new()
+    priv origin:GeoPoint
+    priv each:f64
+    priv room:f64
+    priv most:i64
+    priv width:u64
+}
+priv const CALL_NONE:u64 = std.u64.MAX
+
+priv fn call_before(a:CallNode,b:CallNode) -> bool {
+    a.priority < b.priority || (a.priority == b.priority && a.order < b.order)
+}
+
+priv fn call_enqueue(mut q:CallRoute,state:u64,priority:f64,template:u64 = CALL_NONE) {
+    let item = CallNode { state,priority,order:q.serial,template }
+    q.serial += 1
+    let k = q.queue.len()
+    q.queue.push(item)
+    while k > 0 {
+        let up = (k-1)/2
+        if !call_before(item,q.queue[up]) { break }
+        let parent = q.queue[up]
+        q.queue[k] = parent
+        k = up
+    }
+    q.queue[k] = item
+}
+
+priv fn call_dequeue(mut q:CallRoute) -> CallNode {
+    let head = q.queue[0]
+    let last = q.queue.pop() ?? return head
+    if q.queue.is_empty() { return head }
+    let k:u64 = 0
+    while 2*k+1 < q.queue.len() {
+        let child = 2*k+1
+        if child+1 < q.queue.len() && call_before(q.queue[child+1],q.queue[child]) { child += 1 }
+        if !call_before(q.queue[child],last) { break }
+        let item = q.queue[child]
+        q.queue[k] = item
+        k = child
+    }
+    q.queue[k] = last
+    head
+}
+
+priv fn call_route_point(q:CallRoute,i:i64,j:i64) -> GeoPoint {
+    GeoPoint { x:q.origin.x+i.to_f64()*q.each,y:q.origin.y+j.to_f64()*q.each }
+}
+
+priv fn call_route_step(mut site:CallSite,space:InspectSpace,laid:[CallLaid],mut q:CallRoute,
+    i:i64,j:i64,way:u64,bends:u64,cost:f64,length:f64,parent:u64) {
+    let dx:[i64;8] = [1,1,0,-1,-1,-1,0,1]
+    let dy:[i64;8] = [0,1,1,1,0,-1,-1,-1]
+    let x = i+dx[way]
+    let y = j+dy[way]
+    let step = if way%2 == 0 { q.each } else { 2.0f64.sqrt()*q.each }
+    let key = ((i+q.most).to_u64()*q.width+(j+q.most).to_u64())*8+way
+    let clear = if q.steps.get_cloned(key) is .Some(free) { free } else {
+        let a = call_route_point(q,i,j)
+        let b = call_route_point(q,x,y)
+        let free = call_clear_leg(mut site,space,a,b,q.origin,q.origin) && call_leg_laid(mut site,a,b,q.origin,q.origin,laid).is_none()
+        q.steps.insert(key,free)
+        free
+    }
+    if !clear || length+step > q.room || x < -q.most || y < -q.most || x > q.most || y > q.most { return }
+    let state = (((x+q.most).to_u64()*q.width+(y+q.most).to_u64())*8+way)*4
+    let extra = if parent != CALL_NONE && parent/4%8 != way { site.unit/4.0 } else { 0.0 }
+    let priority = cost+step+extra
+    for b in 0..=bends {
+        if q.records.get_cloned(state+b) is .Some(entry) { if entry.0 <= priority { return } }
+    }
+    q.records.insert(state+bends,(priority,length+step,parent))
+    call_enqueue(mut q,state+bends,priority)
+}
+
+priv fn call_route_from(mut site:CallSite,space:InspectSpace,r:CallJob,laid:[CallLaid],k:u64,mut cache:CallCache) -> Option<CallLaid> {
+    let tip = r.tips[k]
+    let least = std.f64.INFINITY
+    for t in r.templates { least = least.min(t.landing) }
+    let room = r.reach-least
+    if room <= 0.0 { return .None }
+    let spots:Vec<CallChoice> = []
+    call_ring(mut site,r,k,0,true,mut spots)
+    let free = for c in spots {
+        if site.exhausted { return .None }
+        if call_free(mut site,space,r.templates[c.template],c,mut cache) { break true }
+    } else { false }
+    if !free { return .None }
+    let each = (site.unit/32.0).max(room/96.0)
+    let most = (room/each).ceil().to_i64()
+    let every = (site.unit/8.0/each).round().max(1.0).to_i64()
+    let q = CallRoute { each,room,most,width:(2*most+1).to_u64(),origin:tip.at }
+    for way in 0..8 { call_route_step(mut site,space,laid,mut q,0,0,way,0,0.0,0.0,CALL_NONE) }
+    while !q.queue.is_empty() && call_spend(mut site,1) {
+        if q.queue.len() > 500000 { site.log.capped = true; site.exhausted = true; return .None }
+        let node = call_dequeue(mut q)
+        let state = node.state
+        let .Some((cost,length,parent)) = q.records.get_cloned(state) else { continue }
+        if node.template == CALL_NONE && cost < node.priority { continue }
+        let bends = state%4
+        let way = state/4%8
+        let i = (state/32/q.width).to_i64()-most
+        let j = (state/32%q.width).to_i64()-most
+        let at = call_route_point(q,i,j)
+        if node.template != CALL_NONE {
+            let t = r.templates[node.template]
+            let c = CallChoice { at,template:node.template,tip:k,score:node.priority,length:length+t.landing }
+            if !call_free(mut site,space,t,c,mut cache) { continue }
+            let box = call_corners(t,at)
+            let end = call_sum(at,t.end)
+            if call_note_laid(mut site,box,laid).is_some() || call_leg_laid(mut site,at,end,tip.at,end,laid).is_some() { continue }
+            let reverse:Vec<GeoPoint> = []
+            let s = parent
+            let last = way
+            while s != CALL_NONE {
+                let dir = s/4%8
+                if last != dir { reverse.push(call_route_point(q,(s/32/q.width).to_i64()-most,(s/32%q.width).to_i64()-most)) }
+                last = dir
+                let .Some(entry) = q.records.get_cloned(s) else { return .None }
+                s = entry.2
+            }
+            let shaft:Vec<GeoPoint> = [tip.at]
+            let blocked = false
+            while !reverse.is_empty() {
+                let p = reverse.pop() ?? break
+                if inspect_segment_gap(box,shaft[shaft.len()-1],p) < site.gap { blocked = true; break }
+                shaft.push(p)
+            }
+            if !blocked { return .Some(call_result(r,t,c,shaft,move box,site.unit)) }
+            continue
+        }
+        if bends > 0 && i%every == 0 && j%every == 0 {
+            let dx:[i64;8] = [1,1,0,-1,-1,-1,0,1]
+            let dy:[i64;8] = [0,1,1,1,0,-1,-1,-1]
+            let from = call_route_point(q,i-dx[way],j-dy[way])
+            for m in 0..r.templates.len() {
+                let t = r.templates[m]
+                if length+t.landing <= r.reach && call_leads(from,at,t,.None) {
+                    call_enqueue(mut q,state,cost+tip.cost+t.cost+t.landing,m)
+                }
+            }
+        }
+        for next in 0..8 {
+            if next == (way+4)%8 { continue }
+            let turns = if next == way { bends } else { bends+1 }
+            if turns <= 3 { call_route_step(mut site,space,laid,mut q,i,j,next,turns,cost,length,state) }
+        }
+    }
+    .None
+}
+
+priv fn call_route(mut site:CallSite,space:InspectSpace,jobs:[CallJob],mut best:CallRound) {
+    let stopped = site.log.capped
+    call_reset(mut site)
+    let remaining:Vec<CallLaid> = []
+    for failure in mut best.failed {
+        if failure.code != "no-room" && !(failure.code == "work-limit" && failure.result.contains("its share")) { remaining.push(failure.clone()); continue }
+        let r = jobs[failure.index].clone()
+        if r.extend { call_reach(mut r,8.0,site.unit) }
+        let before = call_start(mut site,r.index)
+        let cache = CallCache {}
+        let pick = CallLaid { index:r.index,score:std.f64.INFINITY }
+        // All clear tips pay for collision checks before the router
+        // takes the first two that remain.
+        let tips:Vec<u64> = []
+        for k in 0..r.tips.len() {
+            if r.tips[k].free && call_tip_ok(mut site,r.tips[k].at,best.placed) &&
+                !call_shared(mut site,r.tips[k].at,best.placed) && tips.len() < 2 {
+                tips.push(k)
+            }
+        }
+        for k in tips {
+            if site.exhausted { break }
+            if call_route_from(mut site,space,r,best.placed,k,mut cache) is .Some(found) {
+                if found.score < pick.score { pick = move found }
+            }
+        }
+        if site.exhausted { failure = call_limit(r,site) }
+        else if pick.score.is_finite() { failure = move pick }
+        else if r.extend && !tips.is_empty() && failure.code == "no-room" { failure = call_room(r) }
+        call_stop(mut site,r.index,before)
+        if failure.code.is_empty() { best.placed.push(failure.clone()) } else { remaining.push(failure.clone()) }
+    }
+    best.failed = move remaining
+    if stopped { site.log.capped = true }
+}

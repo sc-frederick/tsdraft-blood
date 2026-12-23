@@ -1,0 +1,89 @@
+// A private dimension or table picture is removed with its parent.
+// Erasure validation still scans every surviving reference, so a shared
+// picture, an unexpected owner or an unhandled link cannot be lost.
+namespace tsdraft
+
+priv fn rw_dwg_picture_part(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,b:DwValue,h:f64,kind:str) fails { DrawingError } {
+    if h==0.0 { return }
+    let i=rw_dwg_child(db,b,h,kind)?
+    if ed.changed.contains(i) || ed.slots.contains(i) || ed.selected.contains(i) { fail drawing_error("Conflicting DWG picture edits") }
+    if kind=="INSERT" { rw_dwg_remove_insert(mut ed,db,c,db.records[i])? }
+    ed.erased.insert(dw_handle(h),true)
+    ed.changed.insert(i,[])
+}
+
+priv fn rw_dwg_retire(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,r:DwValue) fails { DrawingError } {
+    ed.retired.insert(dw_handle(r.n("handle")),true)
+    if r.key=="MULTILEADER" { return }
+    let i=db.lookup(r.n("block"))?
+    let b=db.records[i]
+    let prefix=if r.key=="ACAD_TABLE" { "*T" } else { "*D" }
+    if b.key!="BLOCK_RECORD" || !b.s("name").ascii_upper_str().starts_with(prefix) || b.n("anonymous")==0.0 ||
+        b.n("noXDictionary")!=1.0 || b.n("hasDataStoreData")!=0.0 || b.n("isXref")!=0.0 ||
+        b.n("owner")!=db.variable("blockControl") || ed.changed.contains(i) || ed.slots.contains(i) {
+        fail drawing_error("Unsupported DWG picture ownership")
+    }
+    rw_dwg_picture_part(mut ed,db,c,b,b.n("blockEntity"),"BLOCK")?
+    rw_dwg_picture_part(mut ed,db,c,b,b.n("endBlock"),"ENDBLK")?
+    for child in b.list("ownedEntities") {
+        let part=db.object(child.x)?
+        if !lint_has(["LINE","ARC","CIRCLE","SOLID","MTEXT","TEXT","INSERT","LWPOLYLINE","POINT"],part.key) {
+            fail drawing_error("Unsupported DWG picture component ${part.key}")
+        }
+        rw_dwg_picture_part(mut ed,db,c,b,child.x,part.key)?
+    }
+    ed.erased.insert(dw_handle(r.n("block")),true)
+    ed.changed.insert(i,[])
+}
+
+priv fn rw_dwg_filter_refs(mut r:DwValue,key:str,count:str,removed:std.BTreeMap<u64,bool>) fails { DrawingError } {
+    let i=r.find(key)
+    if i>=r.children.len() || !r.has(count) { fail drawing_error("Incomplete DWG $key list") }
+    let keep:Vec<DwValue> = []
+    for ref in r.list(key) {
+        if !removed.contains(dw_handle(ref.x)) { keep.push(DwValue { x:ref.x,y:ref.y }) }
+    }
+    let n=keep.len()
+    r.children[i].children=move keep
+    rw_dwg_set(mut r,count,n.to_f64())
+}
+
+// Remove old style reactors before the replacement reuses an entity
+// handle. The new drawing will supply the correct style's links.
+priv fn rw_dwg_detach(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer) fails { DrawingError } {
+    if ed.retired.is_empty() { return }
+    for i in 0..db.records.len() {
+        let r=db.records[i]
+        if !lint_has(["DIMSTYLE","MLEADERSTYLE","TABLESTYLE"],r.key) { continue }
+        for ref in r.list("reactors") {
+            if !ed.retired.contains(dw_handle(ref.x)) { continue }
+            let slot=rw_dwg_touch(mut ed,db,c,i)?
+            rw_dwg_filter_refs(mut ed.touched[slot].value,"reactors","reactorCount",ed.retired)?
+            break
+        }
+    }
+    let i=db.lookup(db.variable("blockControl"))?
+    for ref in db.records[i].list("entries") {
+        if !ed.erased.contains(dw_handle(ref.x)) { continue }
+        let slot=rw_dwg_touch(mut ed,db,c,i)?
+        rw_dwg_filter_refs(mut ed.touched[slot].value,"entries","entryCount",ed.erased)?
+        break
+    }
+}
+
+priv fn rw_dwg_same_annotation(r:DwValue,kind:str) -> bool {
+    match r.key {
+        "MULTILEADER"=>kind=="leader",
+        "ACAD_TABLE"=>kind=="table",
+        "ARC_DIMENSION"=>kind=="arc-length-dimension",
+        "LARGE_RADIAL_DIMENSION"=>kind=="jogged-radius-dimension" || kind=="radius-dimension" || kind=="diameter-dimension",
+        "DIMENSION"=>match r.z.to_u64() {
+            20=>kind=="ordinate-dimension",
+            21|22=>kind=="linear-dimension" || kind=="aligned-dimension",
+            23|24=>kind=="angular-dimension",
+            25|26=>kind=="jogged-radius-dimension" || kind=="radius-dimension" || kind=="diameter-dimension",
+            _=>false
+        },
+        _=>false
+    }
+}

@@ -21,6 +21,7 @@ import {
   type DrawingRead,
   type FontMetrics,
 } from "../src/index.ts";
+import { activeView } from "../src/write/dwg/view.ts";
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -44,6 +45,26 @@ test("toDWG writes the examples' DWGs byte for byte", () => {
     assert.deepEqual(lintDWG(drawing), [], name);
     assert.equal(sha256(toDWG(drawing)), hash, name);
   }
+});
+
+test("nested empty inserts past the walk limit leave the opening view alone", () => {
+  const d = createDrawing();
+  d.block("B0", {}, () => {});
+
+  // More than four million block visits, with only 23 definitions.
+  for (let i = 1; i <= 22; i++) {
+    d.block(`B${i}`, {}, () => {
+      d.insert(`B${i - 1}`, [1, 0]);
+      d.insert(`B${i - 1}`, [0, 1]);
+    });
+  }
+
+  d.insert("B22", [5, 5]);
+  d.line([0, 0], [3, 1]);
+  const drawing = d.build();
+  const view = activeView(drawing.entities, [], drawing.blocks);
+  assert.deepEqual(view, activeView(drawing.entities.slice(1)));
+  assert.ok(toDWG(drawing).length > 0);
 });
 
 test("a DWG toDWG writes reads back with its layers, texts and layouts", async () => {

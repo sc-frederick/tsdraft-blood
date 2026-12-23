@@ -1,0 +1,550 @@
+// Mutations validate and serialize a complete record before publishing it.
+// No caller-supplied JSON fragments. A build is a snapshot and can be repeated.
+namespace tsdraft
+
+pub struct DrawingOptions {
+    pub units: str = "in"
+    pub dxf: str = "R2018"
+    pub linetype_scale: f64 = 1.0
+    pub point_style: Option<PointStyle> = .None
+    pub linetypes: Vec<Linetype> = []
+    pub image_frame: Option<bool> = .None
+    pub wipeout_frame: Option<bool> = .None
+    pub underlay_frame: Option<UnderlayFrame> = .None
+}
+
+@derive(Copy)
+pub enum UnderlayFrame { On, Off, Screen }
+
+pub struct LayerOptions {
+    pub color: Option<u8> = .None
+    pub linetype: Option<str> = .None
+    pub lineweight: Option<Lineweight> = .None
+    pub off: Option<bool> = .None
+    pub frozen: Option<bool> = .None
+    pub locked: Option<bool> = .None
+    pub plot: Option<bool> = .None
+}
+
+priv struct AuthorSpace {
+    priv sheet: AuthorSheet = AuthorSheet {}
+    priv name: str = ""
+    priv previous: str = "0"
+    priv paper: str = ""
+    priv plot: Option<str> = .None
+    priv base: Point = Point { x: 0.0, y: 0.0 }
+    priv entities: Vec<str> = []
+    priv viewports: Vec<str> = []
+    priv links: Vec<str> = []
+    priv attributes: Vec<str> = []
+    priv tags: Map<str, bool> = Map.new()
+    priv ids: Map<str, str> = Map.new()
+    priv claimed: Vec<str> = []
+    priv handles: Vec<u64> = []
+}
+
+pub struct DrawingBuilder {
+    priv standard: Option<AuthorStandard> = .None
+    priv units: str
+    priv dxf: str
+    priv scale: str
+    priv point_style: str = ""
+    priv image_frame: str = ""
+    priv wipeout_frame: str = ""
+    priv underlay_frame: str = ""
+    priv current: str = "0"
+    priv names: Map<str, str> = Map.new()
+    priv records: Map<str, str> = Map.new()
+    priv layers: Map<str, LayerOptions> = Map.new()
+    priv ids: Set<str> = Set.new()
+    priv handles: Map<u64, str> = Map.new()
+    priv tags: Map<str, Map<str, bool>> = Map.new()
+    priv model: Vec<str> = []
+    priv space: AuthorSpace = AuthorSpace {}
+    // Room for the record being written. Its owner keeps a copy that fits.
+    priv draft: str = ""
+}
+
+pub fn xy(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn DrawingBuilder.new(options: DrawingOptions = DrawingOptions {}) -> DrawingBuilder fails { DrawingError } {
+    author_choice("units", options.units, ["in", "ft", "mm", "cm", "m"])?
+    author_choice("dxf", options.dxf, ["R2018", "R12"])?
+    let d = DrawingBuilder {
+        units: options.units.clone(), dxf: options.dxf.clone(),
+        scale: author_size(options.linetype_scale, "linetypeScale")?
+    }
+    if options.linetype_scale != 1.0 { author_modern(d, "linetypeScale")? }
+    if options.point_style is .Some(style) {
+        author_modern(d, "pointStyle")?
+        author_choice("figure", style.figure, ["dot", "none", "plus", "cross", "tick"])?
+        d.point_style = author_point_style(d, style)?
+    }
+    if options.image_frame is .Some(flag) {
+        author_modern(d, "imageFrame")?
+        d.image_frame = std.json.encode(flag)
+    }
+    if options.wipeout_frame is .Some(flag) {
+        author_modern(d, "wipeoutFrame")?
+        d.wipeout_frame = std.json.encode(flag)
+    }
+    if options.underlay_frame is .Some(frame) {
+        author_modern(d, "underlayFrame")?
+        d.underlay_frame = match frame { .On => "true", .Off => "false", .Screen => "\"screen\"" }
+    }
+    d.layer("0")?
+    for line in options.linetypes { d.linetype(line.clone())? }
+    move d
+}
+
+priv fn author_modern(d: DrawingBuilder, feature: str) fails { DrawingError } {
+    if d.dxf == "R12" { fail drawing_error("$feature requires R2018") }
+}
+
+priv fn author_outside_block(d: DrawingBuilder, feature: str) fails { DrawingError } {
+    if !d.space.name.is_empty() && d.space.paper.is_empty() {
+        fail drawing_error("Cannot draw $feature inside a block")
+    }
+}
+
+priv fn author_require_sheet(d: DrawingBuilder) fails { DrawingError } {
+    if d.space.paper.is_empty() { fail drawing_error("Open a layout first") }
+}
+
+priv fn author_fold(name: str, ranges: [(u32, u32, u32)]) -> str {
+    // Both CAD name tables have exactly the A-Z fold on ASCII input.
+    if name.is_ascii() { return std.text.ascii_lower_str(name) }
+    let out = ""
+    for c in name.chars() {
+        let folded: u32 = c
+        let lo: u64 = 0
+        let hi = ranges.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let (first, last, lower) = ranges[mid]
+            if c < first { hi = mid }
+            else if c > last { lo = mid + 1 }
+            else { folded = (lower.to_u64() + (c.to_u64() - first.to_u64())).to_u32(); break }
+        }
+        out.push(std.text.from_scalar(folded))
+    }
+    move out
+}
+
+priv fn author_key(name: str) -> str { author_fold(name, AUTHOR_LAYER_FOLDS) }
+
+priv fn author_record_key(group: str, name: str) -> str {
+    let key = if group == "layouts" { author_fold(name, AUTHOR_LAYOUT_FOLDS) } else { author_key(name) }
+    "$group/$key"
+}
+
+priv fn author_word(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95
+}
+
+// Lookup and AUDIT use different rules. A block and an xref share a
+// namespace. Hatch patterns are stored by lookup key alone, and layouts
+// and views have their own validation.
+priv fn author_audit_slot(group: str, audit: str) -> str {
+    if group == "xrefs" { return "audit/blocks/$audit" }
+    if group == "patterns" || group == "layouts" || group == "views" { return "" }
+    "audit/$group/$audit"
+}
+
+priv fn author_definition_name(group: str, name: str, r12: bool) -> RuleName fails { DrawingError } {
+    let log = LintLog { diagnostics:[] }
+    let k = rule_name(name,mut log)
+    if !log.complete { fail drawing_error("Name in $group exceeds 255 characters") }
+    let problem = match group {
+        "layers" => rule_name_problem(name,k,RULE_LAYER_NAME,r12),
+        "linetypes" => rule_name_problem(name,k,RULE_LINE_NAME,false),
+        "textStyles" => rule_name_problem(name,k,RULE_TEXT_NAME,false),
+        "leaderStyles" => rule_name_problem(name,k,RULE_LEADER_NAME,false),
+        "tableStyles" => rule_name_problem(name,k,RULE_TABLE_NAME,false),
+        "dimensionStyles" => rule_name_problem(name,k,RULE_DIM_NAME,false),
+        "patterns" => rule_name_problem(name,k,RULE_HATCH_NAME,false),
+        _ => rule_name_problem(name,k,RULE_BLOCK_NAME,false),
+    }
+    if !problem.is_empty() { fail drawing_error(problem) }
+    if (group == "blocks" || group == "xrefs") && lint_has(RULE_RESERVED,k.key) { fail drawing_error(RULE_ARROW_BLOCK) }
+    if group == "linetypes" && (rule_builtin(k.key) || rule_builtin(k.audit)) { fail drawing_error(RULE_BUILTIN) }
+    if group.ends_with("Styles") && (k.key == "standard" || group == "textStyles" && k.audit == "standard") {
+        fail drawing_error("Built-in style $name")
+    }
+    move k
+}
+
+priv fn author_definition(d: DrawingBuilder, group: str, name: str, replace: bool) -> str fails { DrawingError } {
+    let k = author_definition_name(group,name,d.dxf == "R12")?
+    let slot = author_audit_slot(group,k.audit)
+    if !slot.is_empty() {
+        if d.names.lookup(slot) is .Some(first) {
+            if !replace || author_key(first) != k.key { fail drawing_error("CAD reports $name and $first as one name in $group") }
+        }
+    }
+    if group == "blocks" || group == "xrefs" {
+        if d.names.contains("blocks/${k.key}") || d.names.contains("xrefs/${k.key}") {
+            fail drawing_error("Duplicate block or xref $name")
+        }
+        if !d.space.name.is_empty() && d.space.paper.is_empty() {
+            let open = author_definition_name("blocks",d.space.name,false)?
+            if open.key == k.key || open.audit == k.audit { fail drawing_error("Duplicate block or xref $name") }
+        }
+    }
+    if d.names.lookup("$group/${k.key}") is .Some(first) {
+        if !replace { fail drawing_error("Duplicate definition in $group for $name") }
+        return first
+    }
+    name.clone()
+}
+
+priv fn author_store_record(mut d: DrawingBuilder, group: str, name: str, move record: str) {
+    let key = author_record_key(group, name)
+    // Publish the AUDIT key only once every field and handle has passed.
+    if !d.names.contains(key) {
+        let log = LintLog { diagnostics:[] }
+        let slot = author_audit_slot(group,rule_name(name,mut log).audit)
+        if !slot.is_empty() { d.names.insert(move slot,name.clone()) }
+    }
+    d.names.insert(key.clone(), name.clone())
+    d.records.insert(move key, move record)
+}
+
+priv fn author_reference(d: DrawingBuilder, group: str, name: str) -> str fails { DrawingError } {
+    let .Some(found) = d.names.lookup(author_record_key(group, name)) else {
+        fail drawing_error("Define $name in $group first")
+    }
+    found
+}
+
+priv fn author_block_reference(d: DrawingBuilder, name: str, allow_xref: bool) -> str fails { DrawingError } {
+    if allow_xref {
+        if d.names.lookup(author_record_key("xrefs", name)) is .Some(found) { return found }
+    }
+    author_reference(d, "blocks", name)?
+}
+
+priv fn author_layer_type(d: DrawingBuilder, name: str) -> str fails { DrawingError } {
+    if author_key(name) == "continuous" { return "Continuous" }
+    author_modern(d, "Layer linetype")?
+    let key = author_key(name)
+    if d.names.lookup("linetypes/$key") is .Some(known) { return known }
+    if author_library(key) is .Some(line) { return line.name.clone() }
+    fail drawing_error("Define linetype $name first")
+}
+
+// Resolve library names without changing the drawing until all the other
+// fields of the layer or entity have passed their own checks.
+priv fn author_keep_line(mut d: DrawingBuilder, line: Option<str>) fails { DrawingError } {
+    if line is .Some(name) {
+        let key = author_key(name)
+        if !d.names.contains("linetypes/$key") {
+            if author_library(key) is .Some(item) { d.linetype(item.clone())? }
+        }
+    }
+}
+
+/// Define or update a layer, retaining any settings left unspecified.
+pub fn DrawingBuilder.layer(mut d: DrawingBuilder, name: str, options: LayerOptions = LayerOptions {}) fails { DrawingError } {
+    let first = author_definition(d, "layers", name, true)?
+    let key = author_key(first)
+    let layer = d.layers.lookup(key) ?? LayerOptions {}
+    if options.color is .Some(c) { layer.color = .Some(c) }
+    if options.off is .Some(flag) { layer.off = .Some(flag) }
+    if options.frozen is .Some(flag) { layer.frozen = .Some(flag) }
+    if options.locked is .Some(flag) { layer.locked = .Some(flag) }
+    if options.plot is .Some(flag) { layer.plot = .Some(flag) }
+    if options.linetype is .Some(line) { layer.linetype = .Some(author_layer_type(d, line)?) }
+    if options.lineweight is .Some(weight) { layer.lineweight = .Some(weight) }
+    let color = layer.color ?? 7
+    if color == 0 { fail drawing_error("Layer color must be 1 through 255") }
+    let out = "{"
+    author_field(mut out, "color", std.json.encode(color))
+    if layer.frozen ?? false {
+        if name == "0" { fail drawing_error("Layer 0 cannot be frozen") }
+        author_modern(d, "Frozen layers")?
+        author_field(mut out, "frozen", "true")
+    }
+    if layer.linetype is .Some(line) {
+        if line != "Continuous" { author_field(mut out, "linetype", std.json.encode(line)) }
+    }
+    if layer.lineweight is .Some(weight) {
+        match weight {
+            .Default => {}
+            .Mm(mm) => { author_modern(d, "Lineweight")?; author_field(mut out, "lineweight", author_weight(mm)?) }
+            _ => { fail drawing_error("Use Default or a lineweight in millimetres for a layer") }
+        }
+    }
+    if layer.locked ?? false { author_modern(d, "Locked layers")?; author_field(mut out, "locked", "true") }
+    author_field(mut out, "name", std.json.encode(first))
+    if layer.off ?? false { author_modern(d, "Off layers")?; author_field(mut out, "off", "true") }
+    if !(layer.plot ?? true) { author_modern(d, "Non-plotting layers")?; author_field(mut out, "plot", "false") }
+    out.push("}")
+    author_keep_line(mut d, options.linetype)?
+    d.layers.insert(move key, move layer)
+    author_store_record(mut d, "layers", first, move out)
+}
+
+/// Select a defined layer for subsequent entities, attributes and viewports.
+pub fn DrawingBuilder.use_layer(mut d: DrawingBuilder, name: str) fails { DrawingError } {
+    d.current = author_reference(d, "layers", name)?
+}
+
+pub fn DrawingBuilder.on_layer(mut d: DrawingBuilder, name: str, draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
+    let previous = d.current.clone()
+    d.use_layer(name)?
+    defer { d.current = move previous }
+    draw(mut d)?
+}
+
+priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, viewport: bool,
+    line: Option<str>, owner: AuthorOwner = .Entity) fails { DrawingError } {
+    let view_id = false
+    if id is .Some(name) {
+        let issue = rule_id(name)
+        if !issue.is_empty() { fail drawing_error(issue) }
+        let key = author_key(name)
+        if d.ids.contains(key) { fail drawing_error("Duplicate id $name") }
+        view_id = viewport && d.names.contains("views/$key")
+    }
+    let taken = author_entity_handles(mut d, id, owner, view_id)?
+    errdefer { author_release(mut d, taken) }
+    author_keep_line(mut d, line)?
+    author_keep(mut d,taken)
+    if id is .Some(name) {
+        let key = author_key(name)
+        let _ = d.ids.insert(key.clone())
+        if !d.space.name.is_empty() { d.space.claimed.push(key.clone()) }
+        if !viewport && !d.space.paper.is_empty() { d.space.ids.insert(move key, name.clone()) }
+    }
+    let kept = author_fitted(mut d, move record)
+    if viewport { d.space.viewports.push(move kept) }
+    else if d.space.name.is_empty() { d.model.push(move kept) }
+    else { d.space.entities.push(move kept) }
+}
+
+priv const AUTHOR_DRAFT: u64 = 4096
+
+// Records are written in one reused string. A failed one only loses the
+// room, and a long one is kept as it is.
+priv fn author_open(mut d: DrawingBuilder) -> str {
+    let out = std.mem.replace(mut d.draft, "")
+    std.text.clear(mut out)
+    out.push("{")
+    move out
+}
+
+priv fn author_fitted(mut d: DrawingBuilder, move record: str) -> str {
+    if record.len() > AUTHOR_DRAFT { return record }
+    let kept = record.clone()
+    d.draft = move record
+    move kept
+}
+
+// A failing callback discards the unfinished space and releases its ids.
+// Layer and style definitions belong to the drawing and survive the callback.
+priv fn author_discard_space(mut d: DrawingBuilder) {
+    if d.space.name.is_empty() { return }
+    for key in d.space.claimed { let _ = d.ids.remove(key) }
+    for h in d.space.handles { let _ = d.handles.remove(h) }
+    d.current = d.space.previous.clone()
+    d.space = AuthorSpace {}
+}
+
+pub fn DrawingBuilder.block(mut d: DrawingBuilder, name: str, base: Point,
+    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
+    d.begin_block(name, base)?
+    errdefer { author_discard_space(mut d) }
+    draw(mut d)?
+    d.end_block()?
+}
+
+pub fn DrawingBuilder.layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str>,
+    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
+    d.begin_layout(name, paper, plot_style)?
+    errdefer { author_discard_space(mut d) }
+    draw(mut d)?
+    d.end_layout()?
+}
+
+pub fn DrawingBuilder.begin_block(mut d: DrawingBuilder, name: str, base: Point = Point { x: 0.0, y: 0.0 }) fails { DrawingError } {
+    author_modern(d, "Blocks")?
+    if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
+    let first = author_definition(d, "blocks", name, false)?
+    let _ = author_point(base)?
+    let handles = author_space_handles(mut d, first, false)?
+    d.space = AuthorSpace { name: move first, previous: d.current.clone(), base, handles: move handles }
+    d.current = "0"
+}
+
+pub fn DrawingBuilder.end_block(mut d: DrawingBuilder) fails { DrawingError } {
+    if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("No open block") }
+    let out = "{"
+    if !d.space.attributes.is_empty() { author_items_field(mut out, "attributes", d.space.attributes) }
+    if d.space.base.x != 0.0 || d.space.base.y != 0.0 { author_point_field(mut out, "base", d.space.base)? }
+    author_items_field(mut out, "entities", d.space.entities)
+    author_field(mut out, "name", std.json.encode(d.space.name))
+    out.push("}")
+    let name = d.space.name.clone()
+    let key = author_key(name)
+    if !d.space.tags.is_empty() { d.tags.insert(move key, d.space.tags.clone()) }
+    author_store_record(mut d, "blocks", name, move out)
+    d.current = d.space.previous.clone()
+    d.space = AuthorSpace {}
+}
+
+priv fn author_check_tag(d: DrawingBuilder, tag: str, prompt: Option<str>) fails { DrawingError } {
+    if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("Attributes belong in a block") }
+    let problem = rule_attribute_tag(tag)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    if d.space.tags.contains(tag) { fail drawing_error("Duplicate attribute tag $tag") }
+    if prompt is .Some(value) {
+        let why = rule_text(value)
+        if !why.is_empty() { fail drawing_error("prompt: $why") }
+    }
+}
+
+priv fn author_check_attribute(d: DrawingBuilder, o: Attribute) fails { DrawingError } {
+    author_check_tag(d,o.tag,o.prompt)?
+    if (o.align ?? "")=="middle" && (o.valign ?? "baseline")!="baseline" {
+        fail drawing_error(RULE_MIDDLE_VERTICAL)
+    }
+}
+
+priv fn author_check_paragraph_attribute(d: DrawingBuilder, o: ParagraphAttribute) fails { DrawingError } {
+    author_check_tag(d,o.tag,o.prompt)?
+    if o.line_spacing is .Some(v) {
+        if !(v>=0.25 && v<=4.0) { fail drawing_error(RULE_SPACING) }
+    }
+    let shx = true
+    if o.style is .Some(name) {
+        let key = author_record_key("textStyles",name)
+        if d.records.get_view(key) is .Some(json) {
+            shx = cad_str(read_json(json)?.root(),"font").ends_with(".shx")
+        }
+    }
+    let _ = abtxt_value(o.value,shx)?
+}
+
+priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move record: str) fails { DrawingError } {
+    let name = d.space.name.clone()
+    author_definition_handle(mut d,name,tag)?
+    d.space.tags.insert(tag.clone(), paragraph)
+    d.space.attributes.push(move record)
+}
+
+priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, leader: bool) -> str fails { DrawingError } {
+    if !leader && values.len() == 0 { return "" }
+    let out = "{"
+    let key = author_key(block)
+    let tags: Vec<str> = []
+    for tag in values.keys_view() { tags.push(tag.clone()) }
+    tags.sort()
+    let defined = d.tags.get_view(key)
+    for tag in tags {
+        let .Some(group) = defined else { fail drawing_error("No attribute $tag in $block") }
+        let .Some(paragraph) = group.lookup(tag) else { fail drawing_error("No attribute $tag in $block") }
+        let s = values.lookup(tag) ?? ""
+        author_field(mut out, tag, author_text(s, paragraph && !leader)?)
+    }
+    out.push("}")
+    move out
+}
+
+pub fn DrawingBuilder.begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
+    author_modern(d, "Layouts")?
+    if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
+    let k = author_layout_name(name)?
+    if d.names.contains("layouts/${k.layout}") { fail drawing_error("Duplicate definition in layouts for $name") }
+    let first = name.clone()
+    let _ = author_paper(paper)?
+    if plot_style is .Some(plot) { author_plot(plot)? }
+    let handles = author_space_handles(mut d, first, true)?
+    d.space = AuthorSpace { name: move first, previous: d.current.clone(), paper: paper.clone(), plot: plot_style.clone(), handles: move handles }
+    d.current = "0"
+}
+
+pub fn DrawingBuilder.sheet_size(d: DrawingBuilder) -> Point fails { DrawingError } {
+    author_require_sheet(d)?
+    author_paper(d.space.paper)?
+}
+
+pub fn DrawingBuilder.end_layout(mut d: DrawingBuilder) fails { DrawingError } {
+    author_require_sheet(d)?
+    author_finish_sheet(mut d)?
+    let out = "{"
+    author_items_field(mut out, "entities", d.space.entities)
+    if !d.space.links.is_empty() { author_items_field(mut out, "links", d.space.links) }
+    author_field(mut out, "name", std.json.encode(d.space.name))
+    author_field(mut out, "paper", std.json.encode(d.space.paper))
+    if d.space.plot is .Some(plot) { author_field(mut out, "plotStyle", std.json.encode(plot)) }
+    author_items_field(mut out, "viewports", d.space.viewports)
+    out.push("}")
+    let name = d.space.name.clone()
+    author_store_record(mut d, "layouts", name, move out)
+    d.current = d.space.previous.clone()
+    d.space = AuthorSpace {}
+}
+
+priv fn author_prepare_viewport(d: DrawingBuilder, mut o: Viewport) fails { DrawingError } {
+    author_require_sheet(d)?
+    if o.frozen_layers is .Some(names) {
+        let seen = Set.new<str>()
+        let layers: Vec<str> = []
+        for name in names {
+            if !seen.insert(author_key(name)) { continue }
+            if (try name.find("|")) is .Ok(i) {
+                let xref = author_reference(d, "xrefs", name[0..i])?
+                let local = name[i+1..name.len()].clone()
+                layers.push("$xref|$local")
+            } else { layers.push(author_reference(d, "layers", name)?) }
+        }
+        o.frozen_layers = .Some(move layers)
+    }
+}
+
+priv fn author_table_into(mut out: str, d: DrawingBuilder, group: str) {
+    let prefix = "$group/"
+    let count: u64 = 0
+    for key in d.records.keys_view() {
+        if key.starts_with(prefix) {
+            if count == 0 { author_key_into(mut out, group); out.push("[") } else { out.push(",") }
+            count += 1
+            if d.records.get_view(key) is .Some(record) { out.push(record) }
+        }
+    }
+    if count > 0 { out.push("]") }
+    else if group == "linetypes" { author_field(mut out, group, "[]") }
+}
+
+/// Version-zero Drawing JSON, ready for decode_model or tsdraft.fromJSON.
+pub fn DrawingBuilder.build(d: DrawingBuilder) -> str fails { DrawingError } {
+    if !d.space.name.is_empty() { fail drawing_error("Close block or layout ${d.space.name} before build") }
+    // Enough for every record and its comma, and the short fields around them.
+    let room: u64 = 1024 + d.point_style.len() + d.model.len()
+    for record in d.model { room += record.len() }
+    for key in d.records.keys_view() {
+        if d.records.get_view(key) is .Some(record) { room += record.len() + 1 }
+    }
+    let out = std.text.with_capacity(room)
+    out.push("{")
+    author_table_into(mut out, d, "blocks")
+    author_table_into(mut out, d, "dimensionStyles")
+    author_field(mut out, "dxf", std.json.encode(d.dxf))
+    author_items_field(mut out, "entities", d.model)
+    author_field(mut out, "format", "0")
+    author_field(mut out, "imageFrame", d.image_frame)
+    for group in ["layers", "layouts", "leaderStyles"] { author_table_into(mut out, d, group) }
+    author_field(mut out, "linetypeScale", d.scale)
+    author_table_into(mut out, d, "linetypes")
+    author_table_into(mut out, d, "patterns")
+    author_field(mut out, "pointStyle", d.point_style)
+    author_table_into(mut out, d, "tableStyles")
+    author_table_into(mut out, d, "textStyles")
+    author_field(mut out, "underlayFrame", d.underlay_frame)
+    author_field(mut out, "units", std.json.encode(d.units))
+    author_field(mut out, "wipeoutFrame", d.wipeout_frame)
+    author_table_into(mut out, d, "xrefs")
+    out.push("}")
+    move out
+}

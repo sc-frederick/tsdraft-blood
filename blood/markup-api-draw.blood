@@ -1,0 +1,191 @@
+namespace tsdraft
+
+// No mutation crosses this boundary. Produce a complete list of layer
+// definitions and operations before the caller enters a builder callback.
+priv fn ma_error(kind:str,message:str) -> str {
+    let result=DxJson {}
+    result.text("error",kind)
+    result.text("message",message)
+    result.json()
+}
+
+// These precede style lookup and placement. Unknown JS shapes remain
+// refusals rather than acquiring a different public exception.
+priv fn ma_arguments(n:std.json.DocNode,options:std.json.DocNode,read:std.json.DocNode,drawing:std.json.DocNode) -> str fails { DrawingError } {
+    let mode=cad_str(options,"as")
+    if options.get("as").is_some() && mode!="lines" && mode!="multileader" {
+        return ma_error("TypeError","as: \"multileader\", the default, or \"lines\"")
+    }
+    if options.get("leaderLayer") is .Some(layer) {
+        if mode!="lines" || !layer.is_str() { return ma_error("TypeError","leaderLayer: a layer name, with as: \"lines\"") }
+    }
+    let edit=n.get("editRatio")
+    let ratio=options.get("ratio")
+    if ratio.is_none() && edit.is_none() {
+        return ma_error("RangeError","ratio: give the edit a ratio, or give drawCallouts one")
+    }
+    if ratio is .Some(value) {
+        let given=value.as_f64() ?? fail drawing_error("Expected a numeric ratio")
+        if edit is .Some(e) {
+            let current=e.as_f64() ?? fail drawing_error("Expected the edit ratio")
+            if given!=current {
+                return ma_error("RangeError","ratio: ${model_number(given)} is not the edit's, ${model_number(current)}")
+            }
+        }
+    }
+    let units=mod_part(drawing,"units")?
+    let code=cad_num(cad_field(read,"header"),"insunits")
+    let file=if code==1.0 { "in" } else if code==2.0 { "ft" } else if code==4.0 { "mm" }
+        else if code==5.0 { "cm" } else if code==6.0 { "m" } else { units }
+    if file!=units { return ma_error("RangeError","units: the builder draws in $units, and the file is in $file") }
+    ""
+}
+
+priv fn ma_options(n:std.json.DocNode,drawing:std.json.DocNode) -> str fails { DrawingError } {
+    let options=cad_field(n,"options")
+    if !options.is_object() || cad_str(drawing,"dxf")!="R2018" { fail drawing_error("Expected drawing options") }
+    let layers:Vec<str> = []
+    if options.get("leaderLayers") is .Some(names) {
+        if !names.is_array() { fail drawing_error("Expected leader layers") }
+        let it=names.elems()
+        while it.next(names) is .Some(v) { layers.push(v.as_str() ?? fail drawing_error("Invalid layer")) }
+    }
+    if options.get("leaderLayer").is_some() {
+        layers.push(mod_part(options,"leaderLayer")?)
+    }
+    let ratio=cad_num(options,"ratio",cad_num(n,"editRatio"))
+    let units=mod_part(drawing,"units")?
+    let config=DxJson {}
+    config.num("ratio",ratio)
+    config.text("units",units)
+    config.put("leaderLayers",std.json.encode(layers))
+    config.put("drawing",standard_raw(drawing))
+    if n.get("standard") is .Some(s) { config.put("standard",standard_raw(s)) }
+    config.fields.push(rp_fields(options,["xrefs","tryLongerReaches","drawNoPlot","pageSizes"]))
+    config.json()
+}
+
+priv fn ma_note(note:std.json.DocNode,label:bool) -> str {
+    let out=DxJson {}
+    out.put("at",rp_raw(note,"at"))
+    out.fields.push(rp_fields(note,["value","height","style"]))
+    if label {
+        out.num("rotation",cad_num(note,"rotation"))
+        out.text("align","center")
+        out.text("valign","middle")
+    } else {
+        out.num("rotation",0.0)
+        out.fields.push(rp_fields(note,["align","width"]))
+    }
+    out.json()
+}
+
+priv fn ma_plan(list:std.json.DocNode,options:std.json.DocNode,placements:std.json.DocNode,declarations:Vec<str>) -> str fails { DrawingError } {
+    if !placements.is_array() || placements.len()!=list.len() { fail drawing_error("Incomplete placements") }
+    let lines=cad_str(options,"as")=="lines"
+    let layers:Vec<str> = []
+    let seen:std.Set<str> = std.Set.new()
+    let actions:Vec<str> = []
+    let given=list.elems()
+    let results=placements.elems()
+    let ends:std.Set<str> = std.Set.new()
+    for i in 0..list.len() {
+        let input=given.next(list) ?? fail drawing_error("Missing callout")
+        let p=results.next(placements) ?? fail drawing_error("Missing placement")
+        if !cad_bool(p,"placed") { continue }
+        let label=cad_str(p,"kind")=="label"
+        let action=DxJson {}
+        action.put("index","$i")
+        action.text("kind",if label { "label" } else if lines { "lines" } else { "leader" })
+        if label || lines {
+            action.put("note",ma_note(cad_field(p,"note"),label))
+            let source=if label { input } else { options }
+            let key=if label { "layer" } else { "leaderLayer" }
+            if source.get(key).is_some() {
+                let layer=mod_part(source,key)?
+                action.text("layer",layer)
+                if seen.insert(layer.clone()) { layers.push(move layer) }
+            }
+        }
+        if lines && !label {
+            // Coincident ends join two polylines into one leader. These need
+            // the writer's additional as-lines checks before deciding places.
+            let path=cad_field(p,"path")
+            if path.len()<2 { fail drawing_error("Missing leader path") }
+            for j in [0u64,path.len()-1] {
+                let point=path.at(j) ?? fail drawing_error("Missing leader end")
+                if !ends.insert(rp_pair(cad_rounded(cad_pair(point)))) { fail drawing_error("Joined leaders") }
+            }
+        }
+        actions.push(action.json())
+    }
+    let result=DxJson {}
+    result.put("placements",standard_raw(placements))
+    result.put("layers",std.json.encode(layers))
+    result.array("actions",actions)
+    if declarations.len()>0 { result.array("declarations",declarations) }
+    result.json()
+}
+
+priv fn ma_styles(n:std.json.DocNode,table:str) -> std.Set<str> {
+    let names:std.Set<str> = std.Set.new()
+    let rows=cad_field(n,table)
+    let scan=rows.elems()
+    while scan.next(rows) is .Some(row) { let _=names.insert(author_key(cad_str(row,"name"))) }
+    names
+}
+
+priv fn ma_draw(n:std.json.DocNode) -> str fails { DrawingError } {
+    let read=read_json(rp_raw(n,"read"))?
+    let calls=read_json(rp_raw(n,"callouts"))?
+    let drawing=cad_field(n,"drawing")
+    let options=cad_field(n,"options")
+    if !options.is_object() { fail drawing_error("Expected drawing options") }
+    let problem=ma_arguments(n,options,read.root(),drawing)?
+    if !problem.is_empty() { return problem }
+    let config=read_json(ma_options(n,drawing)?)?
+    let styles=ma_styles(drawing,"leaderStyles")
+    let text=ma_styles(drawing,"textStyles")
+    // A new drawing cannot borrow styles from the file as an edit can.
+    let standard=n.get("standard")
+    let names=CallStyles { overlay:!cad_bool(n,"edit"),builder:true,file_styles:ma_styles(n,"fileStyles") }
+    let list=calls.root()
+    let each=list.elems()
+    while each.next(list) is .Some(c) {
+        if c.get("_problem").is_some() || c.get("_source").is_some() { fail drawing_error("Reserved placement fields") }
+        if standard is .Some(s) && cad_str(c,"kind")!="label" {
+            if c.get("role").is_some() || c.get("textHeight").is_some() || c.get("textStyle").is_some() ||
+                cad_field(s,"leaderStyles").get(cad_str(c,"style")).is_none() {
+                fail drawing_error("Requires a builder role or style override")
+            }
+            continue
+        }
+        if c.get("view").is_some() || c.get("role").is_some() { fail drawing_error("Requires the builder's standard") }
+        if cad_bool(n,"edit") { continue }
+        if cad_str(c,"kind")!="label" {
+            let key=author_key(cad_str(c,"style"))
+            if !styles.contains(key) { fail drawing_error("Requires local style resolution") }
+        }
+        if cad_str(c,"kind")!="label" && c.get("textStyle").is_some() {
+            let key=author_key(cad_str(c,"textStyle"))
+            if key!=author_key("Standard") && !text.contains(key) {
+                fail drawing_error("Requires local text style resolution")
+            }
+        }
+    }
+    let raw=call_plan(read,calls,config,mut names,cad_str(options,"as")=="lines") catch {
+        DrawingError { message } => {
+            // A sole, direct reference has the same explanation in both
+            // walks. Nested or multiple missing paths need the JS listing.
+            let refs=cad_field(read.root(),"xrefs")
+            if refs.len()!=1 || options.get("xrefs").is_some() { fail drawing_error(message) }
+            let name=cad_str(refs.at(0) ?? fail drawing_error("Missing reference"),"name")
+            if name.len()>255 || message!="xrefs: model space shows the xref ${std.json.encode(name)}, and no read of it was given" {
+                fail drawing_error(message)
+            }
+            return ma_error("RangeError","$message: pass xrefs: { name: read }, as inspectReadText takes them. Where its file cannot be found, give under its name the read of an empty drawing, await readDXF(toDXF(createDrawing({ units: \"in\" }).build()), { geometry: true }), and the notes are placed as if it drew nothing")
+        }
+    }
+    let found=read_json(raw)?
+    ma_plan(list,cad_field(n,"options"),found.root(),names.declarations)?
+}

@@ -1,0 +1,148 @@
+// AC1032 metadata. ODA chapters 9, 10, 18, 21, 22, 23 and 27, with the
+// same field widths and reserved values as src/write/dwg/sections.ts.
+namespace tsdraft
+
+priv fn section_wrap(mut out: [u8], sentinel: [u8], data: [u8]) {
+    let end = data.len() + 24
+    let _ = std.slice.copy_bytes(mut out[0..16], sentinel)
+    std.bytes.store_u64_le_slice(mut out, 16, data.len())
+    let _ = std.slice.copy_bytes(mut out[24..end], data)
+    let crc = object_crc(out[16..end], object_crc_table())
+    std.bytes.store_u16_le_slice(mut out, end, crc)
+    for i in 0..16 { out[end + 2 + i] = sentinel[i] ^ 255 }
+}
+
+// Sections use little-endian numbers, except the size and CRC of each
+// handle-map part. Each part resets both deltas, including the last empty one.
+priv fn section_close(mut out: [u8], table: [u16], start: u64, end: u64) -> u64 {
+    std.bytes.store_u16_be_slice(mut out, start, (end - start).to_u16())
+    let crc = object_crc(out[start..end], table)
+    std.bytes.store_u16_be_slice(mut out, end, crc)
+    end + 2
+}
+
+priv fn section_delta(mut out: [u8], mut at: u64, value: u64, signed: bool, negative: bool) {
+    let n = value
+    let last: u64 = if signed { 64 } else { 128 }
+    while n >= last {
+        out[at] = (n & 127).to_u8() | 128
+        at += 1
+        n >>= 7
+    }
+    out[at] = n.to_u8() | (if negative { 64 } else { 0 })
+    at += 1
+}
+
+priv fn section_handles(data: [u8], mut out: [u8]) -> u64 {
+    let table = object_crc_table()
+    let previous: u64 = 0
+    let address: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 2
+    for i in 0..data.len()/12 {
+        let handle = std.bytes.load_u64_le(data, i * 12)
+        let offset = std.bytes.load_u32_le(data, i * 12 + 8).to_u64()
+        if i > 0 && handle <= previous { return 0 }
+        let first = at == start + 2
+        let last = if first { 0 } else { previous }
+        let base = if first { 0 } else { address }
+        section_delta(mut out, mut at, handle - last, false, false)
+        let distance = if offset < base { base - offset } else { offset - base }
+        section_delta(mut out, mut at, distance, true, offset < base)
+        address = offset
+        previous = handle
+        if at - start >= 2032 {
+            start = section_close(mut out, table, start, at)
+            at = start + 2
+        }
+    }
+    if at > start + 2 { start = section_close(mut out, table, start, at) }
+    section_close(mut out, table, start, start + 2)
+}
+
+// An edit rebuilds only the map and the changed sections. All other
+// metadata, including the source drawing's dates, must survive verbatim.
+@export("tsdraft_handles")
+pub fn edit_handles(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() % 12 != 0 { return 0 }
+    let cap = data.len() / 12 * 19 + 4
+    if cap > out.len() || cap > 2000000000 { return 0 }
+    section_handles(data, mut out).to_u32()
+}
+
+test "edit map uses signed offsets and refuses decreasing handles" {
+    let data = [0u8; 24]
+    let out = [0u8; 42]
+    data[0] = 1
+    data[8] = 90
+    data[12] = 2
+    data[20] = 4
+    assert edit_handles(data, mut out) > 0
+    assert edit_handles(data, mut out[0..41]) == 0
+    data[12] = 1
+    assert edit_handles(data, mut out) == 0
+}
+
+// The standalone writer sets maintenance version 0, save count 1 and equal
+// creation and update dates. All unused and reserved fields are zero.
+priv fn fixed_sections(mut out: [u8], input: [u8]) {
+    for i in 0..240 { out[i] = 0 }
+    out[8] = 1 // revision history
+    out[16] = 1 // template, empty string with a terminating zero
+    out[20] = input[0]
+    let free = 22u64
+    let count = std.bytes.load_u32_le(input, 4)
+    std.bytes.store_u32_le_slice(mut out, free + 8, count)
+    let date = std.bytes.load_u64_le(input, 8)
+    std.bytes.store_u64_le_slice(mut out, free + 16, date)
+    out[free + 24] = 4
+    std.bytes.store_u32_le_slice(mut out, free + 25, 0x32)
+    std.bytes.store_u32_le_slice(mut out, free + 41, 0x64)
+    std.bytes.store_u32_le_slice(mut out, free + 57, 0x200)
+    std.bytes.store_u32_le_slice(mut out, free + 73, 0xffffffff)
+    let aux = 111u64
+    out[aux] = 0xff
+    out[aux + 1] = 0x77
+    out[aux + 2] = 1
+    for i in [3u64, 25, 31] { out[aux + i] = 33 }
+    for i in [9u64, 17, 47, 95, 109] { out[aux + i] = 1 }
+    std.bytes.store_u32_le_slice(mut out, aux + 13, 0xffffffff)
+    std.bytes.store_u64_le_slice(mut out, aux + 69, date)
+    std.bytes.store_u64_le_slice(mut out, aux + 77, date)
+    std.bytes.store_u32_le_slice(mut out, aux + 85, std.bytes.load_u32_le(input, 16))
+}
+
+// Eight u32 fields, then raw classes and header streams and the sorted
+// (u64 handle, u32 address) entries. The upper bound per entry is 10 bytes
+// for the handle, 5 for the offset and 4 to open and close a part.
+@export("tsdraft_sections")
+pub fn sections(data: [u8], mut out: [u8]) -> u32 { metadata_sections(data, mut out) }
+
+priv fn metadata_sections(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 32 || std.bytes.load_u32_le(data, 0) > 1 { return 0 }
+    let classes = std.bytes.load_u32_le(data, 20).to_u64()
+    let header = std.bytes.load_u32_le(data, 24).to_u64()
+    let count = std.bytes.load_u32_le(data, 28).to_u64()
+    if data.len() != 32 + classes + header + count * 12 { return 0 }
+    let handles = 332 + classes + header
+    let cap = handles + count * 19 + 4
+    if cap > out.len() || cap > 2000000000 { return 0 }
+    fixed_sections(mut out, data)
+    section_wrap(mut out[240..], b"\x8d\xa1\xc4\xb8\xc4\xa9\xf8\xc5\xc0\xdc\xf4\x5f\xe7\xcf\xb6\x8a", data[32..32+classes])
+    for i in 282+classes..290+classes { out[i] = 0 }
+    section_wrap(mut out[290+classes..], b"\xcf\x7b\x1f\x23\xfd\xde\x38\xa9\x5f\x7c\x68\xb8\x4e\x6d\x33\x5f", data[32+classes..32+classes+header])
+    let n = section_handles(data[32+classes+header..], mut out[handles..])
+    if n == 0 { return 0 }
+    (handles + n).to_u32()
+}
+
+test "DWG metadata rejects bad lengths and rewrites all reserved bytes" {
+    let input = [0u8; 32]
+    let out = [255u8; 336]
+    assert sections(input, mut out) == 336
+    assert out[0] == 0 && out[8] == 1 && out[20] == 0 && out[239] == 0
+    assert out[332] == 0 && out[333] == 2
+    assert sections(input, mut out[0..335]) == 0
+    input[28] = 1
+    assert sections(input, mut out) == 0
+}

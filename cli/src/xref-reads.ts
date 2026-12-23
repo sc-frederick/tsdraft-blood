@@ -3,12 +3,12 @@
 // pictures draw.
 import { extname } from "node:path";
 import type { DrawingRead, ReadOptions, ReadPart, XrefReads } from "tsdraft";
-import { isString } from "./guards.ts";
 import type { ReadLimits } from "./read.ts";
 import type { ReadCache } from "./read-cache.ts";
 import { READ_TIMEOUT } from "./read-timeout.ts";
 import type { ReaderPackage } from "./readers.ts";
 import { isFileItself, xrefFile } from "./xref-file.ts";
+import { overLimit, pastBlocks, type SheetHint } from "./xref-hint.ts";
 import { together, xrefParts, type AreaTools, type XrefPart } from "./xref-areas.ts";
 
 /** The most xrefs of a read file whose drawings a build reads. */
@@ -201,25 +201,7 @@ export interface XrefLibrary {
   readonly MOST_OWN_BLOCKS: number;
 }
 
-/** The extent to try first on the sheet reader's own bytes. Never drawing data. */
-export type SheetHint =
-  | "whole"
-  | {
-      readonly layouts: readonly string[];
-      readonly blocks: readonly string[];
-      readonly areas?: ReadPart["areas"];
-    };
-
-const overLimit = (read: DrawingRead): boolean => (read.model.other?.["past the limit"] ?? 0) > 0;
-
-export function sheetHint(read: DrawingRead, most: number): SheetHint | undefined {
-  if (read.only === undefined) return overLimit(read) ? undefined : "whole";
-  const blocks = pastBlocks(read);
-
-  if (blocks.length === 0 || blocks.length > most) return undefined;
-
-  return { layouts: read.layouts.map((layout) => layout.name), blocks };
-}
+export { sheetHint, type SheetHint } from "./xref-hint.ts";
 
 /** A sheet and its attachment can ask for the same combined read. Limit each picture to
  * its own windows, as two separate reads would. Leave the cache's answer untouched. */
@@ -341,35 +323,6 @@ export async function readShown(
   if (more.length === 0) return first;
 
   return read({ ...shown, blocks: [...blocks, ...more].slice(0, library.MOST_OWN_BLOCKS) });
-}
-
-/** The handles of the blocks the read's spaces draw that the read left past its limit. */
-function pastBlocks(read: DrawingRead): string[] {
-  const past = new Map<string, string>();
-  const byName = new Map<string, string>();
-
-  for (const b of read.blocks) {
-    if (!isString(b.handle) || (b.other["past the limit"] ?? 0) === 0) continue;
-    past.set(b.handle, b.handle);
-    byName.set(b.name, b.handle);
-  }
-
-  if (past.size === 0) return [];
-  const out = new Set<string>();
-
-  for (const list of [read.model.entities, ...read.layouts.map((l) => l.entities)])
-    for (const e of list ?? []) {
-      const h =
-        e.kind === "insert"
-          ? byName.get(e.block)
-          : "blockHandle" in e && isString(e.blockHandle)
-            ? past.get(e.blockHandle)
-            : undefined;
-
-      if (h !== undefined) out.add(h);
-    }
-
-  return [...out];
 }
 
 /** Why an xref is skipped when its reads reach the deadline they share. */

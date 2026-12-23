@@ -1,0 +1,163 @@
+// Keep object iteration order for diagnostics. Test key membership in
+// reverse order before descending, just as the reference's stack does.
+namespace tsdraft
+
+priv fn ea_string(n:std.json.DocNode,depth:u64=0) -> str fails { DrawingError } {
+    if depth>80 { fail drawing_error("Deep value in edit audit") }
+    if n.is_object() {
+        if n.get("toString").is_some() { fail drawing_error("Custom display of comparison value") }
+        return "[object Object]"
+    }
+    if n.is_array() {
+        let out:Vec<str> = []
+        let it=n.elems()
+        while it.next(n) is .Some(item) { out.push(if item.is_null() { "" } else { ea_string(item,depth+1)? }) }
+        return std.text.join(out,",")
+    }
+    if n.as_str() is .Some(v) { return v.clone() }
+    if n.as_f64() is .Some(x) { return if x==0.0 { "0" } else { model_number(x) } }
+    standard_raw(n)
+}
+
+priv fn ea_loop(path:str) -> bool {
+    let i=path.len()
+    while i>0 && std.text.is_ascii_digit(path.byte(i-1)) { i-=1 }
+    i<path.len() && i>=7 && path[0..i].ends_with(".loops.")
+}
+
+priv fn ea_same(x:f64,y:f64,path:str,near:bool) -> bool {
+    if !near { return x.to_bits()==y.to_bits() }
+    let tolerance=1e-9*1.0f64.max(x.abs()).max(y.abs())
+    if (x-y).abs()<=tolerance { return true }
+    let key=""
+    for part in path.split(".") { key=part.clone() }
+    if !lint_has(["angle","rotation","patternAngle","startAngle","endAngle","textRotation","twist"],key) { return false }
+    let d=(((x-y)%360.0)+360.0)%360.0
+    d.min(360.0-d)<=tolerance
+}
+
+priv fn ea_difference(x:std.json.DocNode,y:std.json.DocNode,path:str,near:bool,depth:u64=0) -> str fails { DrawingError } {
+    if depth>80 || path.len()>8192 { fail drawing_error("Nested audit comparison exceeds limit") }
+    if std.bytes.eq(x.raw_bytes(),y.raw_bytes()) { return "" }
+    if x.as_f64() is .Some(a) && y.as_f64() is .Some(b) && ea_same(a,b,path,near) { return "" }
+    if !x.is_object() && !x.is_array() || !y.is_object() && !y.is_array() {
+        if x.as_str() is .Some(a) && y.as_str() is .Some(b) && a==b { return "" }
+        return "$path: ${ea_string(x)?} and ${ea_string(y)?}"
+    }
+    if x.is_array()!=y.is_array() { return "$path: a list and not a list" }
+    if x.is_array() {
+        if x.len()!=y.len() { return "$path: ${x.len()} and ${y.len()} items" }
+        let xs=x.elems()
+        let ys=y.elems()
+        let i=0u64
+        while xs.next(x) is .Some(a) {
+            let b=ys.next(y) ?? fail drawing_error("Missing array element")
+            let difference=ea_difference(a,b,"$path.$i",near,depth+1)?
+            if !difference.is_empty() { return difference }
+            i+=1
+        }
+        return ""
+    }
+    if x.len()>100000 || y.len()>100000 { fail drawing_error("Too many object keys") }
+    let skip=if !near { "" } else if cad_str(x,"kind")=="mtext" { "fieldText" } else if ea_loop(path) { "edges" } else { "" }
+    let entries=model_members(x)
+    let keys:std.BTreeMap<str,std.json.DocFields> = std.BTreeMap.new()
+    for m in model_members(y) { if skip.is_empty() || m.key!=skip { keys.insert(m.key.clone(),m.cursor) } }
+    let n=entries.len()
+    if !skip.is_empty() && x.get(skip).is_some() { n-=1 }
+    if n!=keys.len() { return "$path: $n and ${keys.len()} items" }
+    let i=entries.len()
+    while i>0 {
+        i-=1
+        let key=entries[i].key
+        if !skip.is_empty() && key==skip { continue }
+        if !keys.contains(key) { return "$path.$key: held by one alone" }
+    }
+    for m in entries {
+        let b=keys.get_cloned(m.key) ?? continue
+        let a=m.cursor
+        let left=a.next(x) ?? fail drawing_error("Missing left object field")
+        let right=b.next(y) ?? fail drawing_error("Missing right object field")
+        let diff=ea_difference(left.value,right.value,"$path.${m.key}",near,depth+1)?
+        if !diff.is_empty() { return diff }
+    }
+    ""
+}
+
+priv fn ea_past(read:std.json.DocNode) -> bool {
+    if cad_num(cad_field(cad_field(read,"model"),"other"),"past the limit")>0.0 { return true }
+    for key in ["layouts","blocks"] {
+        let list=cad_field(read,key)
+        let it=list.elems()
+        while it.next(list) is .Some(s) {
+            if cad_num(cad_field(s,"other"),"past the limit")>0.0 { return true }
+        }
+    }
+    false
+}
+
+priv fn ea_without(n:std.json.DocNode,keys:[str]) -> str {
+    let o=DxJson {}
+    let it=n.fields()
+    while it.next(n) is .Some(f) {
+        if !lint_has(keys,f.key_str()) { o.put(f.key_str(),standard_raw(f.value)) }
+    }
+    o.json()
+}
+
+// Written handles and the unread object's census have their own checks.
+// Only a block counted at exactly its expected size may omit its geometry.
+priv fn ea_content(r:std.json.DocNode,back:std.json.DocNode,limit:bool,mut omitted:Vec<str>) -> str fails { DrawingError } {
+    let held:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    if limit {
+        let blocks=cad_field(back,"blocks")
+        let it=blocks.elems()
+        while it.next(blocks) is .Some(b) {
+            let past=cad_num(cad_field(b,"other"),"past the limit",-1.0)
+            if past>=0.0 && cad_count(b,"entities")==0 && b.get("handle").is_some() { held.insert(le_handle(b),past.to_u64()) }
+        }
+    }
+    let o=DxJson {}
+    let fields=r.fields()
+    let edits=false
+    while fields.next(r) is .Some(f) {
+        let k=f.key_str()
+        if lint_has(["sha256","bytes","otherFields","blocksAsked","unread"],k) { continue }
+        if k=="header" { o.put(k,ea_without(f.value,["handseed"])); continue }
+        if k=="edits" {
+            edits=true
+            let items:Vec<str> = []
+            let it=f.value.elems()
+            while it.next(f.value) is .Some(v) { items.push(ea_without(v,["handle"])) }
+            o.array(k,items)
+            continue
+        }
+        if k=="blocks" && held.len()>0 {
+            let items:Vec<str> = []
+            let it=f.value.elems()
+            while it.next(f.value) is .Some(b) {
+                let n=cad_count(b,"entities")
+                if (held.get_cloned(le_handle(b)) ?? LE_GLOBAL)!=n { items.push(standard_raw(b)); continue }
+                omitted.push("${cad_str(b,"handle")}, $n entities")
+                let other=inspect_replace(cad_field(b,"other"),"past the limit",model_number(n.to_f64()))
+                let part=inspect_replace(b,"entities","[]")
+                let doc=read_json(part)?
+                items.push(inspect_replace(doc.root(),"other",other))
+            }
+            o.array(k,items)
+            continue
+        }
+        o.put(k,standard_raw(f.value))
+    }
+    if !edits { o.put("edits","[]") }
+    let unread=cad_field(r,"unread")
+    let counts=DxJson {}
+    let it=unread.fields()
+    while it.next(unread) is .Some(f) {
+        counts.put(f.key_str(),if f.key_eq("malformed") || f.key_eq("objects") { "{}" } else { standard_raw(f.value) })
+    }
+    o.put("unread",counts.json())
+    o.json()
+}
+
+priv const EA_LIMIT:str="The file holds more than one read keeps, so the cause may be the limit and not the copy: an edit that changes what an entity costs, such as a text made shorter or longer, an erasure or an addition, changes which entities the read of the copy keeps. Read only the part the edit works on: name in the edit's only the areas of model space around what it changes, or the layouts that show it. That settles a difference in model space or a layout. Where the difference is in a block's entities, the file's blocks are past their limit, and only does not change that."

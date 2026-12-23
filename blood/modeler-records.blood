@@ -1,0 +1,243 @@
+namespace tsdraft
+
+// The two encodings share one typed stream. Keep numbers as doubles even
+// in the binary reader. Discard counted strings without interpreting any
+// delimiters or record names inside them.
+@derive(Copy, std.Eq)
+priv enum ModTag {
+    Other, Number, Pointer, Flag, Open, Close, Stop, End, Body, Transform,
+    Vertex, Point, Edge, Coedge, Loop, Straight, Ellipse, Curve, Ref, Nubs, Nurbs,
+}
+
+@derive(Copy)
+priv struct ModToken {
+    tag: ModTag = .Other
+    value: f64 = 0.0
+}
+
+priv const MOD_TOKENS: u64 = 4194304
+priv const MOD_NONE: u64 = 4294967295
+
+priv fn mod_number(word: str) -> f64 {
+    if word.is_empty() { return 0.0 }
+    if word.byte(0) >= 128 || word.byte(word.len()-1) >= 128 {
+        let trimmed = def_trim(word)
+        if trimmed.is_empty() { return 0.0 }
+        return def_number(trimmed) ?? std.f64.from_bits(JS_NAN)
+    }
+    def_number(word) ?? std.f64.from_bits(JS_NAN)
+}
+
+priv fn mod_word(word: str) -> ModToken {
+    let tag: ModTag = match word {
+        "#" => .Stop, "{" => .Open, "}" => .Close,
+        "body" => .Body, "transform" => .Transform, "vertex" => .Vertex, "point" => .Point,
+        "edge" => .Edge, "coedge" => .Coedge, "loop" => .Loop, "straight-curve" => .Straight,
+        "ellipse-curve" => .Ellipse, "intcurve-curve" => .Curve, "ref" => .Ref,
+        "nubs" => .Nubs, "nurbs" => .Nurbs, "reversed" | "shear" | "\x01" => .Flag,
+        _ => {
+            if word.starts_with("End-of-") { return ModToken { tag: .End } }
+            if word.starts_with("\x24") { return ModToken { tag: .Pointer,value: mod_number(word[1..word.len()]) } }
+            if word.ends_with("-vertex") { return ModToken { tag: .Vertex } }
+            if word.ends_with("-coedge") { return ModToken { tag: .Coedge } }
+            if word.ends_with("-edge") { return ModToken { tag: .Edge } }
+            let n = mod_number(word)
+            if n.is_finite() { return ModToken { tag: .Number,value: n } }
+            .Other
+        }
+    }
+    ModToken { tag }
+}
+
+priv fn mod_limit(n: u64) fails { DrawingError } {
+    if n > MOD_TOKENS { fail drawing_error("Modeler token limit exceeded") }
+}
+
+// Skip a field by UTF-16 units, as indexed by the original text reader.
+priv fn mod_skip(text: str,start: u64,count: u64) -> u64 {
+    let at = start
+    let left = count
+    while at < text.len() && left > 0 {
+        let c = text.byte(at)
+        // A count ending between surrogates leaves a non-ASCII token
+        // prefix. Retain the scalar so the following word stays opaque.
+        if c >= 240 && left == 1 { break }
+        at += if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        left -= if c >= 240 { 2 } else { 1 }
+    }
+    at
+}
+
+priv fn mod_sat(text: str,mut tokens: Vec<ModToken>) -> bool fails { DrawingError } {
+    let at: u64 = 0
+    for i in 0..3 {
+        let end = text.find_from("\n",at) ?? return false
+        if i == 0 {
+            let line = def_trim(text[at..end])
+            let n = line.len()
+            for (j,c) in line.char_indices() {
+                if def_space(c) { n = j; break }
+            }
+            let v = mod_number(line[0..n])
+            if !v.is_finite() || v < 20800.0 || v.floor() != v { return false }
+        }
+        at = end+1
+    }
+    while at < text.len() {
+        let c = text.byte(at)
+        if c <= 32 { at += 1; continue }
+        mod_limit(tokens.len()+1)?
+        let start = at
+        at += 1
+        if c == '@' {
+            let n: u64 = 0
+            while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+                if n <= text.len() { n = n*10+(text.byte(at)-48).to_u64() }
+                at += 1
+            }
+            at = mod_skip(text,at,n+1)
+            tokens.push(ModToken {})
+            continue
+        }
+        if c != '#' && c != '{' && c != '}' {
+            while at < text.len() {
+                let d = text.byte(at)
+                if d <= 32 || d == '#' || d == '{' || d == '}' { break }
+                at += 1
+            }
+        }
+        tokens.push(mod_word(text[start..at]))
+    }
+    true
+}
+
+priv fn mod_int(bytes: [u8],at: u64) -> f64 {
+    let raw = std.bytes.load_u32_le(bytes,at).to_u64()
+    raw.to_f64()-(if raw >= 2147483648 { 4294967296.0 } else { 0.0 })
+}
+
+priv fn mod_sab(bytes: [u8],mut tokens: Vec<ModToken>) -> bool fails { DrawingError } {
+    if bytes.len() < 31 || mod_int(bytes,15) < 20800.0 { return false }
+    let at: u64 = 31
+    let name = ""
+    let started = false
+    while at < bytes.len() {
+        let tag = bytes[at]
+        at += 1
+        match tag {
+            4 | 12 | 21 => {
+                if bytes.len()-at < 4 { return false }
+                let value = mod_int(bytes,at)
+                let kind: ModTag = if tag == 12 { .Pointer } else if tag == 4 { .Number } else { .Other }
+                tokens.push(ModToken { tag: kind,value })
+                at += 4
+            }
+            6 | 19 | 20 => {
+                let n: u64 = if tag == 6 { 1 } else { 3 }
+                if bytes.len()-at < n*8 { return false }
+                for _ in 0..n {
+                    let value = std.f64.from_bits(std.bytes.load_u64_le(bytes,at))
+                    tokens.push(ModToken { tag: .Number,value })
+                    at += 8
+                }
+            }
+            7 | 13 | 14 => {
+                if at == bytes.len() { return false }
+                let n = bytes[at].to_u64()
+                at += 1
+                if bytes.len()-at < n { return false }
+                if tag == 7 { tokens.push(ModToken {}) }
+                else {
+                    for i in at..at+n { name.push_scalar(bytes[i].to_u32()) }
+                    if tag == 14 { name.push("-") }
+                    else {
+                        if !started { tokens.clear(); started = true }
+                        tokens.push(mod_word(name))
+                        name = ""
+                    }
+                }
+                at += n
+            }
+            10 => tokens.push(ModToken { tag: .Flag }),
+            11 => tokens.push(ModToken {}),
+            15 => tokens.push(ModToken { tag: .Open }),
+            16 => tokens.push(ModToken { tag: .Close }),
+            17 => tokens.push(ModToken { tag: .Stop }),
+            _ => { return false }
+        }
+        mod_limit(tokens.len())?
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ModSpan {
+    start: u64 = 0
+    end: u64 = 0
+}
+
+@derive(Copy)
+priv struct ModRecord {
+    tag: ModTag
+    start: u64
+    end: u64
+    own: ModSpan = ModSpan {}
+}
+
+priv struct ModFile {
+    fields: Vec<ModToken> = []
+    braces: Vec<ModToken> = []
+    shared: Vec<ModSpan> = []
+    records: Vec<ModRecord> = []
+    body: u64 = MOD_NONE
+    total: u64 = 0
+    tokens: u64 = 0
+}
+
+// Record and subtype numbers follow opening order. Close braces with a
+// stack so a malformed or deeply nested subtype never consumes call depth.
+priv fn mod_records(tokens: [ModToken]) -> ModFile fails { DrawingError } {
+    let file = ModFile {}
+    let stack: Vec<u64> = []
+    let at: u64 = 0
+    while at < tokens.len() {
+        let tag = tokens[at].tag
+        if tag == .End { break }
+        if file.records.len() >= 1048576 { fail drawing_error("Modeler record limit exceeded") }
+        if tag == .Body && file.body == MOD_NONE { file.body = file.records.len() }
+        if tag == .Edge { file.total += 1 }
+        let r = ModRecord { tag,start: file.fields.len(),end: 0 }
+        let first = file.braces.len()
+        at += 1
+        while at < tokens.len() {
+            let t = tokens[at]
+            at += 1
+            if t.tag == .Stop && stack.is_empty() { break }
+            if t.tag == .Open {
+                let slot = MOD_NONE
+                if at == tokens.len() || tokens[at].tag != .Ref {
+                    slot = file.shared.len()
+                    let start = file.braces.len()+1
+                    file.shared.push(ModSpan { start,end: start })
+                }
+                stack.push(slot)
+            } else if t.tag == .Close {
+                if stack.is_empty() {
+                    if file.braces.len() > first { file.braces.push(t) }
+                    continue
+                }
+                let slot = stack.pop() ?? MOD_NONE
+                if slot != MOD_NONE { file.shared[slot].end = file.braces.len() }
+                if stack.is_empty() && r.own.start == 0 { r.own = ModSpan { start: first+1,end: file.braces.len() } }
+            } else if stack.is_empty() {
+                file.fields.push(t)
+                continue
+            }
+            file.braces.push(t)
+        }
+        r.end = file.fields.len()
+        file.records.push(r)
+    }
+    file.tokens = file.records.len()+file.fields.len()+file.braces.len()
+    file
+}

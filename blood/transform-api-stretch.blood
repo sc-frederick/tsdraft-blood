@@ -1,0 +1,202 @@
+namespace tsdraft
+
+priv fn xf_same(a:std.json.DocNode,b:std.json.DocNode) -> bool fails { DrawingError } {
+    let x = cad_field(a,"points")
+    let y = cad_field(b,"points")
+    if !x.is_array() || !y.is_array() { fail drawing_error("Expected two runs") }
+    if !cad_bool(b,"closed") || x.len() != y.len() { return false }
+    let v = cad_field(a,"bulges")
+    let w = cad_field(b,"bulges")
+    let left = x.elems()
+    let right = y.elems()
+    let va = v.elems()
+    let wb = w.elems()
+    while left.next(x) is .Some(entry) {
+        let p = xf_read(entry)?
+        let q = xf_read(right.next(y) ?? y)?
+        if p.x != q.x || p.y != q.y { return false }
+        let r = if va.next(v) is .Some(n) { n.as_f64() ?? fail drawing_error("Invalid bulge") } else { 0.0 }
+        let s = if wb.next(w) is .Some(n) { n.as_f64() ?? fail drawing_error("Invalid bulge") } else { 0.0 }
+        if r != s { return false }
+    }
+    true
+}
+
+priv fn xf_inside(points:std.json.DocNode,w:ReadBox) -> u64 fails { DrawingError } {
+    if !points.is_array() { fail drawing_error("Expected vertices") }
+    let total:u64 = 0
+    let it = points.elems()
+    while it.next(points) is .Some(p) { if le_inside(w,xf_read(p)?) { total += 1 } }
+    total
+}
+
+// The editor keeps a side's sagitta. A bulge changes in inverse
+// proportion to the chord when only one of its ends is displaced.
+priv fn xf_run(e:std.json.DocNode,w:ReadBox,by:GeoPoint,looped:bool) -> str fails { DrawingError } {
+    let points = cad_field(e,"points")
+    let before:Vec<GeoPoint> = []
+    let after:Vec<GeoPoint> = []
+    let result:Vec<str> = []
+    let it = points.elems()
+    while it.next(points) is .Some(n) {
+        let p = xf_read(n)?
+        let q = le_displace(p,w,by)
+        before.push(p)
+        after.push(q)
+        result.push(xf_pair(q)?)
+    }
+    let o = DxJson {}
+    o.put("points",dx_array(result))
+    if looped { o.put("edges","null") }
+    if e.get("bulges") is .Some(arcs) {
+        let values:Vec<str> = []
+        let each = arcs.elems()
+        let n = before.len()
+        let sides = if looped || cad_bool(e,"closed") || n == 0 { n } else { n-1 }
+        for i in 0..sides {
+            let j = (i+1)%n
+            let b = if each.next(arcs) is .Some(v) { v.as_f64() ?? fail drawing_error("Invalid bulge") } else { 0.0 }
+            let was = inspect_distance(before[i],before[j])
+            let now = inspect_distance(after[i],after[j])
+            values.push(xf_num(if b == 0.0 { 0.0 } else if was == now { b } else { b*was/now })?)
+        }
+        o.put("bulges",dx_array(values))
+    }
+    o.json()
+}
+
+priv fn xf_arc(e:std.json.DocNode,w:ReadBox,by:GeoPoint) -> str fails { DrawingError } {
+    let c = xf_at(e,"center")?
+    let r = xf_value(e,"radius")?
+    let start = xf_value(e,"start")?
+    let end = xf_value(e,"end")?
+    let span = xf_degrees(end-start)
+    if span == 0.0 { span = 360.0 }
+    let a = le_arc(c,r,start)
+    let b = le_arc(c,r,end)
+    let tol = 1.7763568394002505e-15*(c.x.abs()+c.y.abs()+r).max(1.0)
+    if le_inside(w,a,tol) && le_inside(w,b,tol) { return "\"move\"" }
+    let u = le_displace(a,w,by,tol)
+    let v = le_displace(b,w,by,tol)
+    let was = inspect_distance(a,b)
+    let now = inspect_distance(u,v)
+    let bulge = js_tan(span*std.f64.PI/180.0/4.0)
+    if was != now { bulge = bulge*was/now }
+    let off = (now/2.0)*(1.0-bulge*bulge)/(2.0*bulge)
+    let center = GeoPoint { x:(u.x+v.x)/2.0+(-(v.y-u.y)/now)*off,y:(u.y+v.y)/2.0+(v.x-u.x)/now*off }
+    let o = DxJson {}
+    o.put("center",xf_pair(center)?)
+    o.put("radius",xf_num(js_hypot(now/2.0,off))?)
+    o.put("start",xf_num(xf_degrees(js_atan2(u.y-center.y,u.x-center.x)*180.0/std.f64.PI))?)
+    o.put("end",xf_num(xf_degrees(js_atan2(v.y-center.y,v.x-center.x)*180.0/std.f64.PI))?)
+    o.json()
+}
+
+priv fn xf_vertices(e:std.json.DocNode,s:std.json.DocNode) -> str fails { DrawingError } {
+    let why = le_vertices(s,e)?
+    if !why.is_empty() { return std.json.encode(why) }
+    let o = DxJson {}
+    let points = cad_field(s,"points")
+    o.put("points",standard_raw(points))
+    let bulges = s.get("bulges") ?? cad_field(e,"bulges")
+    let keep = false
+    if s.get("bulges").is_some() || points.len() == cad_count(e,"points") {
+        let it = bulges.elems()
+        while it.next(bulges) is .Some(v) { if (v.as_f64() ?? 0.0) != 0.0 { keep = true; break } }
+    }
+    o.put("bulges",if keep { standard_raw(bulges) } else { "null" })
+    o.json()
+}
+
+// JavaScript prints both zeros as "0" in the suggested replacement
+// dimension. Leave quoted layer, style and text values untouched.
+priv fn xf_dimension_reason(reason:str) -> str {
+    let quoted = false
+    let escaped = false
+    let out = ""
+    let start:u64 = 0
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && b == 92 { escaped = true; continue }
+        if b == 34 { quoted = !quoted; continue }
+        if quoted || b != 45 || i+2 >= reason.len() || reason.byte(i+1) != 48 { continue }
+        let next = reason.byte(i+2)
+        if next == 44 || next == 93 || next == 32 {
+            out.push(reason[start..i])
+            start = i+1
+        }
+    }
+    out.push(reason[start..reason.len()])
+    out
+}
+
+// A string marks a whole move, no change, or the reason given by the
+// editor. Otherwise this is the same field patch used for moved entities.
+priv fn xf_stretch(s:std.json.DocNode,row:std.json.DocNode) -> str fails { DrawingError } {
+    let e = cad_field(row,"e")
+    if cad_str(s,"kind") == "vertices" { return xf_vertices(e,s)? }
+    let window = cad_field(s,"window")
+    if !edit_pair(window,false) { fail drawing_error("Missing window") }
+    let w = ReadBox {}
+    w.points(window)
+    let by = xf_at(s,"by")?
+    let k = cad_str(e,"kind")
+    let count = cad_count(e,"points")
+    if k == "solid" && xf_inside(cad_field(e,"points"),w)? == count {
+        return if count > 0 { "\"move\"" } else { "\"none\"" }
+    }
+    if k == "arc" && (xf_value(e,"start")?.abs() > 4e7 || xf_value(e,"end")?.abs() > 4e7) {
+        fail drawing_error("Wide angle")
+    }
+    let at = LeLocation { kind:"entity",space:cad_str(row,"space"),parent:cad_str(row,"name"),cursor:e.elems(),owner:.None }
+    let why = le_stretch(s,e,at)?
+    if why == "unchanged" { return "\"none\"" }
+    if k == "dimension" && !why.is_empty() { return std.json.encode(xf_dimension_reason(why)) }
+    if !why.is_empty() { return std.json.encode(why) }
+    if k == "arc" { return xf_arc(e,w,by)? }
+    if k == "line" {
+        let a = xf_at(e,"from")?
+        let b = xf_at(e,"to")?
+        if le_inside(w,a) && le_inside(w,b) { return "\"move\"" }
+        let o = DxJson {}
+        if by.x == 0.0 && by.y == 0.0 { o.put("from",xf_pair(a)?); o.put("to",xf_pair(b)?) }
+        else { o.put("from",xf_pair(le_displace(a,w,by))?); o.put("to",xf_pair(le_displace(b,w,by))?) }
+        return o.json()
+    }
+    if k == "polyline" || k == "solid" {
+        if xf_inside(cad_field(e,"points"),w)? == count { return "\"move\"" }
+        return xf_run(e,w,by,false)?
+    }
+    if k == "hatch" {
+        let loops = cad_field(e,"loops")
+        let it = loops.elems()
+        let all = true
+        while it.next(loops) is .Some(l) {
+            if xf_inside(cad_field(l,"points"),w)? != cad_count(l,"points") { all = false; break }
+        }
+        if all { return "\"move\"" }
+        let results:Vec<str> = []
+        let each = loops.elems()
+        while each.next(loops) is .Some(l) { results.push(xf_run(l,w,by,true)?) }
+        return "{\"loops\":${dx_array(results)}}"
+    }
+    "\"move\""
+}
+
+priv fn xf_plan(groups:std.json.DocNode) -> str fails { DrawingError } {
+    let results:Vec<str> = []
+    let it = groups.elems()
+    let size:u64 = 0
+    while it.next(groups) is .Some(s) {
+        let rows = cad_field(s,"rows")
+        let each = rows.elems()
+        while each.next(rows) is .Some(row) {
+            let value = xf_stretch(s,row)?
+            size += value.len()+1
+            if size > 67108864 { fail drawing_error("Large stretch plan") }
+            results.push(move value)
+        }
+    }
+    dx_array(results)
+}

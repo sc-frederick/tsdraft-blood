@@ -1,0 +1,157 @@
+// Text and dimension checks in the edit preview. An existing overlap
+// stays the file's even if the edit changes the block that draws it.
+namespace tsdraft
+
+priv struct EcReport {
+    priv warnings: Vec<str> = []
+    priv previous: std.Set<str> = std.Set.new()
+    priv size: u64 = 2
+}
+
+priv fn ec_project(w: std.json.DocNode, dimensions: bool) -> str {
+    let o = DxJson {}
+    for key in ["rule","severity","message","handle","otherHandle","viewport","viewportHandle","layout","layer","point","at","bounds"] {
+        if dimensions && (key == "otherHandle" || key == "viewport" || key == "viewportHandle") { continue }
+        if !dimensions && (key == "point" || key == "at") { continue }
+        if w.get(key) is .Some(v) { o.put(key,standard_raw(v)) }
+    }
+    o.json()
+}
+
+priv fn ec_warnings(raw: str, dimensions: bool, previous: bool, mut report: EcReport) fails { DrawingError } {
+    if raw == "[]" { return }
+    if raw.len() > DRAWING_JSON_LIMIT { fail drawing_error("Edit warnings exceed 64 MiB") }
+    let doc = read_json(raw)?
+    let list = doc.root()
+    let scan = list.elems()
+    while scan.next(list) is .Some(w) {
+        if !dimensions && cad_str(w,"rule") != "text-check-capped" {
+            let key = "${cad_str(w,"rule")}\n${cad_str(w,"handle")}\n${cad_str(w,"otherHandle")}\n${cad_str(w,"message")}"
+            if previous { let _ = report.previous.insert(move key); continue }
+            if report.previous.contains(key) { continue }
+        }
+        if previous { continue }
+        let warning = ec_project(w,dimensions)
+        if !report.warnings.is_empty() { report.size += 1 }
+        report.size += warning.len()
+        if report.size > DRAWING_JSON_LIMIT { fail drawing_error("Edit diagnostics exceed 64 MiB") }
+        report.warnings.push(move warning)
+    }
+}
+
+priv fn ec_inspect(read: std.json.Doc, options: std.json.Doc, dimensions: bool, live: bool,
+    previous: bool, mut report: EcReport) fails { DrawingError } {
+    if !dimensions && cad_count(options.root(),"handles") == 0 { return }
+    let raw = try {
+        if dimensions { inspect_read_dimensions(read,options)? } else { inspect_read_text(read,options)? }
+    } catch {
+        DrawingError { message } => {
+            // A live caller can delegate a declined read to its own copy.
+            if live { fail drawing_error(message) }
+            let w = DxJson {}
+            w.text("severity","warning")
+            if dimensions {
+                w.text("rule","dimension-check-capped")
+                w.text("message","inspectReadDimensions stopped with an error, so the dimensions the edit adds or moves were not judged: $message")
+            } else {
+                w.text("rule","text-check-capped")
+                w.text("message","inspectReadText stopped with an error, so the text the edit adds or moves was not judged: $message")
+            }
+            "[${w.json()}]"
+        }
+    }
+    ec_warnings(raw,dimensions,previous,mut report)?
+}
+
+priv fn ec_scene(options: std.json.DocNode, handles: str) -> DxJson {
+    let out = DxJson {}
+    out.put("handles",handles)
+    for key in ["drawNoPlot","xrefs","pageSizes"] {
+        if options.get(key) is .Some(v) { out.put(key,standard_raw(v)) }
+    }
+    move out
+}
+
+// An added leader's target is held outside the read. Recover it from
+// the authored addition via its mark, exactly as a live preview does.
+priv fn ec_targets(edit: std.json.DocNode, after: std.json.DocNode) -> str fails { DrawingError } {
+    let .Some(add) = edit.get("additions") else { return "{}" }
+    let leaders: Map<str,str> = Map.new()
+    let layouts = cad_field(add,"layouts")
+    let entries = layouts.fields()
+    for i in 0..=layouts.len() {
+        let (space,list) = if i == 0 { ("",cad_field(add,"model")) }
+            else {
+                let f = entries.next(layouts) ?? break
+                (f.key_str(),f.value)
+            }
+        if list.len()*space.len() > 8388608 { fail drawing_error("Addition layout name budget exceeded") }
+        let scan = list.elems()
+        for j in 0..list.len() {
+            let e = scan.next(list) ?? break
+            if cad_str(e,"kind") == "leader" && e.get("target") is .Some(v) { leaders.insert(rw_dxf_id(e,j,space),standard_raw(v)) }
+        }
+    }
+    if leaders.is_empty() { return "{}" }
+    let name = cad_str(edit,"name")
+    let result = DxJson {}
+    let sheets = cad_field(after,"layouts")
+    let it = sheets.elems()
+    for i in 0..=sheets.len() {
+        let space = if i == 0 { cad_field(after,"model") } else { it.next(sheets) ?? break }
+        let list = cad_field(space,"entities")
+        let scan = list.elems()
+        while scan.next(list) is .Some(e) {
+            if cad_str(e,"kind") != "multileader" { continue }
+            let mark = cad_field(e,"mark")
+            if cad_str(mark,"name") != name { continue }
+            if leaders.get_view(cad_str(mark,"id")) is .Some(target) { result.put(cad_str(e,"handle"),target) }
+            if result.fields.len() > DRAWING_JSON_LIMIT { fail drawing_error("Too many leader targets") }
+        }
+    }
+    result.json()
+}
+
+priv fn ec_checks(read: std.json.Doc, after: std.json.Doc, edit: std.json.DocNode, shown: std.json.DocNode,
+    options: std.json.DocNode, live: bool) -> str fails { DrawingError } {
+    let report = EcReport {}
+    let judged = ec_dimensions(read.root(),after.root())?
+    let dimensions = review_options(ec_scene(options,judged))?
+    ec_inspect(after,dimensions,true,live,false,mut report)?
+    let (drawn,touched) = ec_touched(read.root(),after.root(),shown)?
+    if !touched.order.is_empty() {
+        let scale = ec_scale(edit,read.root())
+        for previous in [true,false] {
+            let text = ec_scene(options,ec_strings(touched.order))
+            text.put("drawn",ec_strings(drawn.order))
+            text.flag("checkLeaderTips",true)
+            if scale != "null" { text.put("scale",scale) }
+            if edit.get("units") is .Some(units) { text.put("units",standard_raw(units)) }
+            if !previous { text.put("added",rp_raw(shown,"added")) }
+            if live {
+                let key = if previous { "beforeTargets" } else { "afterTargets" }
+                if options.get(key) is .Some(targets) { text.put("_previewTargets",standard_raw(targets)) }
+            } else if !previous { text.put("_previewTargets",ec_targets(edit,after.root())?) }
+            let settings = review_options(text)?
+            if previous { ec_inspect(read,settings,false,live,true,mut report)? }
+            else { ec_inspect(after,settings,false,live,false,mut report)? }
+        }
+    }
+    dx_array(report.warnings)
+}
+
+/// Diagnostics introduced by an applied edit, in worker order. Pass the
+/// result of edit_preview and an object with drawNoPlot, pageSizes and
+/// xrefs as needed. Stored paths are never opened by the inspector.
+pub fn cli_edit_checks(read: std.json.Doc, edit: std.json.Doc, preview: std.json.Doc,
+    options: std.json.Doc) -> str fails { DrawingError } {
+    if read.is_empty() || edit.is_empty() || preview.is_empty() || options.is_empty() ||
+        read.raw().len > DRAWING_JSON_LIMIT || edit.raw().len > DRAWING_BYTES ||
+        preview.raw().len > 268435456 || options.raw().len > DRAWING_JSON_LIMIT || !options.root().is_object() {
+        fail drawing_error("Invalid edit inspection documents")
+    }
+    let shown = preview.root()
+    let source = shown.get("edited") ?? fail drawing_error("Missing edited read")
+    let after = read_json(standard_raw(source))?
+    ec_checks(read,after,edit.root(),shown,options.root(),false)?
+}

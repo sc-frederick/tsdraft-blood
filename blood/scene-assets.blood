@@ -1,0 +1,229 @@
+namespace tsdraft
+
+// Each drawing supplies its own files. Paths are exact keys, never resolved
+// against the host filesystem. Keep encoded bytes until a visible use.
+priv fn scene_path(e: std.json.DocNode,reading: bool) -> str {
+    if reading && e.get("_path").is_some() { return cad_str(e,"_path") }
+    cad_str(e,"path")
+}
+
+priv fn scene_asset_key(path: str,page: Option<str>) -> str {
+    if page is .Some(name) { return "p${name.len()}:$name$path" }
+    "i$path"
+}
+
+// Only a live snapshot can annotate two placements with the same identity.
+// Each entry still supplies its own bytes. Validate them before looking up
+// cached definitions, even if the first use turns out to be off screen.
+priv struct SceneAlias {
+    key: str
+    encoded: str
+}
+
+priv struct SceneAliases {
+    live: bool = false
+    count: u64 = 0
+    known: Map<u64,SceneAlias> = Map.new()
+}
+
+priv fn scene_source(mut s: Scene,path: str,page: Option<str>,value: std.json.DocNode,mut aliases: SceneAliases) fails { DrawingError } {
+    let source = scene_asset_key(path,page)
+    let tagged = aliases.live && value.is_array()
+    let text = if tagged {
+        if value.len() != 2 || aliases.count >= 16384 || s.sources.contains(source) { fail drawing_error("Invalid live media entry") }
+        aliases.count += 1
+        let id = (value.at(0) ?? value).as_u64() ?? fail drawing_error("Invalid live media identity")
+        if id >= 16384 { fail drawing_error("Invalid live media identity") }
+        let encoded = (value.at(1) ?? value).as_str() ?? fail drawing_error("Expected base64 for $path")
+        // Image identity includes the exact path. Pages can share a PNG
+        // across different documents, page numbers and display settings.
+        let key = if page.is_some() { "p" } else { source.clone() }
+        if aliases.known.get_view(id) is .Some(prior) {
+            if prior.key != key || prior.encoded != encoded { fail drawing_error("Conflicting live media identity") }
+        } else { aliases.known.insert(id,SceneAlias { key:move key,encoded:encoded.clone() }) }
+        s.aliases.insert(source.clone(),id)
+        move encoded
+    } else {
+        if s.aliases.contains(source) { fail drawing_error("Duplicate live media entry") }
+        value.as_str() ?? fail drawing_error("Expected base64 for $path")
+    }
+    s.source_bytes += path.len()+text.len()+1
+    if s.source_bytes > 67108864 { fail drawing_error("Expanded SVG asset keys exceed 64 MiB") }
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    s.sources.insert(move source,move data)
+}
+
+priv fn scene_sources(mut s: Scene,root: std.json.DocNode,mut aliases: SceneAliases) fails { DrawingError } {
+    if !root.is_object() { fail drawing_error("Expected an SVG assets object") }
+    for key in ["images","underlays"] {
+        let .Some(entries) = root.get(key) else { continue }
+        if !entries.is_object() { fail drawing_error("Expected an object of $key") }
+        let it = entries.fields()
+        while it.next(entries) is .Some(f) {
+            let path = f.key_str()
+            if key == "images" { scene_source(mut s,path,.None,f.value,mut aliases)?; continue }
+            if !f.value.is_object() { fail drawing_error("Expected an object of pages for $path") }
+            let pages = f.value.fields()
+            while pages.next(f.value) is .Some(page) {
+                scene_source(mut s,path,.Some(page.key_str()),page.value,mut aliases)?
+            }
+        }
+    }
+}
+
+priv struct SceneRaster {
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv id: str = ""
+    priv marked: bool = false
+}
+
+priv struct SceneMedia {
+    priv live: bool = false
+    priv scope: str = ""
+    priv used: str = ""
+    priv given: Map<str,u64> = Map.new()
+    priv ids: Map<str,SceneRaster> = Map.new()
+    priv count: u64 = 0
+    priv clips: u64 = 0
+    priv image_frame: bool = true
+    priv underlay_frame: bool = true
+}
+
+// Frame visibility belongs to the host even for a referenced drawing.
+priv fn scene_media(root: std.json.DocNode) -> SceneMedia {
+    SceneMedia { image_frame: cad_bool(root,"imageFrame",true),
+        underlay_frame: cad_bool(root,"underlayFrame",true) && cad_str(root,"underlayFrame") != "screen" }
+}
+
+priv fn scene_adjusted(info: RasterInfo,fade: f64,contrast: f64,mono: bool) -> Option<std.bytes.Bytes> {
+    let .Some(pixels) = png_pixels(info) else { return .None }
+    let n = pixels.width*pixels.height
+    let samples = pixels.samples.view_of()
+    let channels = pixels.channels
+    let data = std.bytes.Bytes.with_capacity(n*4)
+    for i in 0..n {
+        let at = i*channels
+        let r = samples[at].to_f64()/255.0
+        let g = if channels <= 2 { r } else { samples[at+1].to_f64()/255.0 }
+        let b = if channels <= 2 { r } else { samples[at+2].to_f64()/255.0 }
+        let hi = r.max(g).max(b)
+        let lo = r.min(g).min(b)
+        let light = (hi+lo)/2.0
+        let target = if contrast == 1.0 { light } else { 0.44+(light-0.44)*contrast }
+        let p = 0.0
+        let q = 0.0
+        if !mono && hi != lo && contrast != 1.0 {
+            let sat = if light <= 0.5 { (hi-lo)/(hi+lo) } else { (hi-lo)/(2.0-hi-lo) }
+            q = if target <= 0.5 { target*(1.0+sat) } else { target+sat-target*sat }
+            p = 2.0*target-q
+        }
+        for v in [r,g,b] {
+            let c = if mono || hi == lo { target } else if contrast == 1.0 { v } else { p+(v-lo)/(hi-lo)*(q-p) }
+            data.push_byte(((c+(1.0-c)*fade)*255.0+0.5).floor().max(0.0).min(255.0).to_u8())
+        }
+        data.push_byte(if channels == 2 || channels == 4 { samples[at+channels-1] } else { 255 })
+    }
+    .Some(stored_png(info.width,info.height,4,data))
+}
+
+priv fn scene_asset_size(r: SceneRaster,size: GeoPoint,pdf: bool,path: str,live: bool = false,page: str = "1") fails { DrawingError } {
+    if r.width == 0 { return }
+    let w = r.width.to_f64()
+    let h = r.height.to_f64()
+    if pdf {
+        if size.x <= 0.0 || size.y <= 0.0 || ((w-1.0)/size.x).max((h-1.0)/size.y) > ((w+1.0)/size.x).min((h+1.0)/size.y) {
+            if live {
+                fail drawing_error("The picture of page $page of ${std.json.encode(path)} is ${r.width} by ${r.height} pixels, and the page is ${model_number(size.x)} by ${model_number(size.y)} inches: the picture must have the page's shape. Draw it from the page's crop box")
+            }
+            fail drawing_error("Underlay $path (${r.width} by ${r.height} pixels) does not fit the page")
+        }
+    } else if w != size.x || h != size.y {
+        if live {
+            fail drawing_error("The file of the image ${std.json.encode(path)} is ${r.width} by ${r.height} pixels, and the drawing gives it ${model_number(size.x)} by ${model_number(size.y)}: the leading CAD app would plot it at the wrong size. Give it the file's pixels, which rasterSize reads")
+        }
+        fail drawing_error("Image $path is ${r.width} by ${r.height} pixels, inconsistent with its drawing")
+    }
+}
+
+// Definitions are numbered in first-use order. Repeated placements share
+// one image unless they need different page colors or transparency.
+priv fn scene_asset(s: Scene,e: std.json.DocNode,pdf: bool,prefix: str,size: GeoPoint,
+    mut media: SceneMedia,mut def: str) -> SceneRaster fails { DrawingError } {
+    let ole = s.reading && e.get("_ole").is_some()
+    if (!ole && s.sources.is_empty()) || (pdf && !cad_bool(e,"on",true)) { return SceneRaster {} }
+    let path = scene_path(e,s.reading)
+    let page = if pdf { cad_str(e,"page","1") } else { "" }
+    let source = scene_asset_key(path,if pdf { .Some(page.clone()) } else { .None })
+    if ole { source = "ole${model_number(cad_num(e,"_ole"))}" }
+    let fade = cad_num(e,"fade")
+    let contrast = cad_num(e,"contrast",100.0)
+    let mono = cad_bool(e,"monochrome")
+    let opaque = !pdf && !cad_bool(e,"transparent")
+    let key = if s.aliases.get_cloned(source) is .Some(id) { "@$id" } else { "${prefix.len()}:$prefix$source" }
+    let variant = if pdf { "$fade/$contrast/$mono/$key" } else if opaque { "o$key" } else { "t$key" }
+    if media.ids.get_cloned(variant) is .Some(known) {
+        scene_asset_size(known,size,pdf,path,media.live,page)?
+        return known
+    }
+    let missing = SceneRaster {}
+    let bytes: Vec<u8> = []
+    if ole {
+        let rgb = cad_str(e,"_rgb")
+        let samples = std.enc.base64_decode_vec(rgb,.Standard) ?? fail drawing_error("Invalid OLE pixels")
+        bytes = stored_png(size.x.to_u64(),size.y.to_u64(),3,samples).into_vec()
+    } else {
+        let .Some(encoded) = s.sources.get_view(source) else { return SceneRaster {} }
+        bytes = std.enc.base64_decode_vec(encoded.view_of(),.Standard) ?? fail drawing_error("Invalid base64 for $path")
+    }
+    let .Some(info) = raster_info(bytes) else { media.ids.insert(variant,missing); return SceneRaster {} }
+    if pdf && info.jpeg { media.ids.insert(variant,missing); return SceneRaster {} }
+    let pixels = info.width*info.height
+    let large = (info.color == 4 || info.color == 6) && pixels > 4194304
+    let raster = SceneRaster { width: info.width,height: info.height,marked: large && opaque }
+    scene_asset_size(raster,size,pdf,path,media.live,page)?
+    if (pdf || info.interlaced || info.alpha) && pixels > RASTER_PIXELS {
+        media.ids.insert(variant,raster.clone())
+        return raster
+    }
+    let adjusted = pdf && (fade != 0.0 || contrast != 100.0 || mono)
+    let copy = opaque && info.alpha && !large
+    raster.id = "tsdraft-image-${media.count}"
+    if s.reading {
+        let group = if ole { source.clone() } else if pdf { "p$prefix" } else { "i$prefix" }
+        let index = media.given.get_cloned(group) ?? media.given.len()
+        media.given.insert(move group,index)
+        let what = if pdf {
+            let look = if adjusted { "${model_number(fade)},${model_number(contrast)},$mono" } else { "" }
+            "page\x00$page\x00$look\x00$path"
+        } else if copy { "opaque\x00$path" } else { "shown\x00$path" }
+        let hash = std.enc.hex_str_in(std.crypto.sha256("$index\x00$what"),.Lower)
+        raster.id = "tsdraft-image-${hash[0..16]}"
+    }
+    let mime = if info.jpeg { "jpeg" } else { "png" }
+    let image = "<image id=\"${raster.id}\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" data-pixels=\"${info.width} ${info.height}\" href=\"data:image/$mime;base64,"
+    if info.jpeg {
+        let data = raster_without_exif(bytes)
+        std.enc.push_base64(mut image,data,data.len(),.Standard)
+    } else if adjusted || copy {
+        if adjusted && pixels > 93750000 { fail drawing_error("SVG underlay exceeds output limit") }
+        let result = if adjusted { scene_adjusted(info,fade/100.0,contrast/100.0,mono) } else { opaque_png(info,bytes) }
+        let .Some(data) = result else {
+            raster.id = ""
+            media.ids.insert(variant,raster.clone())
+            return raster
+        }
+        std.enc.push_base64(mut image,data,data.len(),.Standard)
+    } else { std.enc.push_base64(mut image,bytes,bytes.len(),.Standard) }
+    image.push("\"/>")
+    def = move image
+    media.count += 1
+    if !pdf && (!info.alpha || large) {
+        let other = raster.clone()
+        other.marked = large && !opaque
+        media.ids.insert(if opaque { "t$key" } else { "o$key" },move other)
+    }
+    media.ids.insert(variant,raster.clone())
+    raster
+}

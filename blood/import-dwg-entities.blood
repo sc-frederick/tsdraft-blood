@@ -1,0 +1,429 @@
+// Entity projections for the AC1032 records emitted by src/write/dwg.
+// The same pass counts layer overrides and places census entries without
+// retaining space text or attribute values in a census-only result.
+namespace tsdraft
+
+priv fn dw_paragraph(db:DwDb,r:DwValue,mut o:DxJson,attribute:bool) fails { DrawingError } {
+    let axis = r.field("xAxis")?
+    o.put("at",r.xy("insertion"))
+    o.num("height",r.n("textHeight"))
+    o.num("attachment",r.n("attachment",1.0))
+    o.num("rotation",dw_angle(dw_degrees(js_atan2(axis.y,axis.x))))
+    o.text("style",db.name(r.n("style"))?)
+    dw_spacing(r,mut o)
+    let width = r.n("rectWidth")
+    if attribute {
+        if r.field("extrusion")?.z<0.0 { o.flag("mirrored",true) }
+    } else {
+        let flags = r.bits("backgroundFlags")
+        if (flags&1)!=0 {
+            let m = DxJson {}
+            m.num("offsetFactor",r.n("backgroundScale",1.5))
+            if (flags&2)==0 {
+                let rgb = dw_cmc(r,"backgroundColor")
+                if rgb>>24==194 { m.num("trueColor",(rgb&0xffffff).to_f64()) }
+                else { m.num("color",dw_mask(rgb)) }
+            }
+            o.put("mask",m.json())
+        }
+        let valid=r.n("columnType")==2.0 || (r.n("columnType")==1.0 && r.n("columnHeightCount")>=1.0)
+        if valid && r.n("columnWidth")>0.0 && r.n("gutter")>=0.0 {
+            let columns = DxJson {}
+            columns.num("gutter",r.n("gutter"))
+            if r.n("columnType")==1.0 || r.n("autoHeight",1.0)!=0.0 {
+                columns.num("height",r.n("rectHeight"))
+                if r.n("columnType")==1.0 { columns.num("count",r.n("columnHeightCount")) }
+            } else {
+                let heights:Vec<str> = []
+                for h in r.list("columnHeights") { if h.x<=0.0 { break }; heights.push(model_number(h.x)) }
+                columns.array("heights",heights)
+            }
+            o.put("columns",columns.json())
+            width=r.n("columnWidth")
+        }
+    }
+    o.num("width",width)
+}
+
+priv fn dw_text(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
+    let align = ["left","center","right","aligned","middle","fit"]
+    let valign = ["baseline","bottom","middle","top"]
+    let h = r.bits("horizontalAlignment")
+    let v = if h > 2 { 0i64 } else { r.bits("verticalAlignment") }
+    if h<0 || h>=6 || v<0 || v>=4 { fail drawing_error("Invalid DWG text alignment") }
+    let mirror = r.n("extrusionIsDefault",1.0)==0.0 && r.field("extrusion")?.z<0.0
+    let sign = if mirror { -1.0 } else { 1.0 }
+    let p = r.field("insertion")?
+    let stored = dx_xy(sign*p.x,p.y)
+    o.put("at",stored)
+    o.put("stored",stored)
+    o.text("startFrom","file")
+    if h!=0 || v!=0 { o.put("alignAt",dx_xy(sign*r.n("alignmentX"),r.n("alignmentY"))) }
+    if h!=0 { o.text("align",align[h.to_u64()]) }
+    if v!=0 { o.text("valign",valign[v.to_u64()]) }
+    o.num("height",r.n("height"))
+    let rot = dw_degrees(r.n("rotation"))
+    o.num("rotation",if mirror { dw_angle(-rot) } else { rot })
+    o.text("style",db.name(r.n("style"))?)
+    if r.n("widthFactor",1.0)!=1.0 { o.num("widthFactor",r.n("widthFactor")) }
+    if r.n("oblique")!=0.0 { o.num("oblique",dw_degrees(r.n("oblique"))) }
+    if ((r.bits("generation")&2)!=0)!=mirror { o.flag("backward",true) }
+    if (r.bits("generation")&4)!=0 { o.flag("upsideDown",true) }
+    if r.key != "TEXT" { o.text("tag",dw_held(r.s("tag"))) }
+    let text = dw_held(r.s("text"))
+    if r.n("attributeType")>1.0 && r.has("paragraph") {
+        let para = r.field("paragraph")?
+        let item = DxJson {}
+        dw_paragraph(db,para,mut item,true)?
+        text=dw_held(para.s("text"))
+        o.put("paragraph",item.json())
+    }
+    if r.key=="ATTRIB" && ((r.bits("flags")&1)!=0 || r.n("invisible")==1.0) { o.flag("invisible",true) }
+    if r.key == "ATTDEF" {
+        o.text("prompt",dw_held(r.s("prompt")))
+        o.text("default",text)
+        o.flag("invisible",(r.bits("flags")&1)!=0)
+        o.flag("constant",(r.bits("flags")&2)!=0)
+    } else { o.text("value",text) }
+}
+
+// Geometry and the insert census use the same projected origin and scale.
+priv fn dw_insert_face(r:DwValue) -> f64 fails { DrawingError } {
+    let normal=r.field("extrusion")?
+    if normal.x.abs()>1e-9 || normal.y.abs()>1e-9 || normal.z==0.0 { return 0.0 }
+    if normal.z<0.0 { -1.0 } else { 1.0 }
+}
+
+priv fn dw_insert_placement(r:DwValue,face:f64,mut o:DxJson) fails { DrawingError } {
+    let p=r.field("insertion")?
+    let sign=if face<0.0 { -1.0 } else { 1.0 }
+    let flags = r.bits("scaleFlags")
+    let x = if (flags&1)==0 { r.n("scaleX",1.0) } else { 1.0 }
+    let y = if (flags&2)==0 { r.n("scaleY",1.0) } else { x }
+    // A reflected insertion at the origin has x = -0 in the live read.
+    // Keep the sign through JSON for both the geometry and the census.
+    o.put("at",dx_xy(p.x*sign,p.y))
+    o.put("scale",dx_xy(x*sign,y))
+}
+
+priv fn dw_insert(mut d:DwDrawing,db:DwDb,r:DwValue,mut o:DxJson,mut space:DxSpace,paper:bool) fails { DrawingError } {
+    let face=dw_insert_face(r)?
+    let columns=r.n("columns").max(1.0)
+    let rows=r.n("rows").max(1.0)
+    if columns>1.0 || rows>1.0 {
+        let grid=DxJson {}
+        grid.num("columns",columns)
+        grid.num("rows",rows)
+        grid.num("columnSpacing",if face<0.0 { -r.n("columnSpacing") } else { r.n("columnSpacing") })
+        grid.num("rowSpacing",r.n("rowSpacing"))
+        o.put("array",grid.json())
+    }
+    o.text("kind","insert")
+    o.text("block",db.name(r.n("block"))?)
+    o.text("blockHandle",dw_hex(r.n("block")))
+    dw_insert_placement(r,face,mut o)?
+    let turn=dw_degrees(r.n("rotation"))
+    o.num("rotation",if face<0.0 { dw_angle(-turn) } else { turn })
+    let tags = DxJson {}
+    let attrs: Vec<str> = []
+    if r.list("attributes").len()>1000 { fail drawing_error("Too many DWG attributes") }
+    for child in r.list("attributes") {
+        let i = d.claim(db,child.x)?
+        if db.hidden.contains(i) { continue }
+        let a = db.object(child.x)?
+        if a.key != "ATTRIB" { fail drawing_error("Unsupported DWG attribute $i") }
+        tags.flag(dw_held(a.s("tag")),if a.has("paragraph") { !a.field("paragraph")?.s("text").is_empty() } else { !a.s("text").is_empty() })
+        if d.geometry {
+            let item = DxJson {}
+            item.text("handle",a.id())
+            item.text("layer",db.name(a.n("layer"))?)
+            let c = a.field("color")?
+            dw_pens(a,c.x.to_u64(),c.y,c.z.to_u64(),dw_linetype(db,a)?,dw_weight(a.bits("lineweight")),mut item)
+            dw_book(mut d,db,a,true,mut item)?
+            dw_text(db,a,mut item)?
+            attrs.push(item.json())
+        }
+    }
+    o.put("tags",tags.json())
+    if paper { space.paper_inserts.push(o.json()) }
+    dw_spatial(db,r,mut o)?
+    if d.geometry { o.array("attributes",attrs) }
+}
+
+priv fn dw_count(mut d:DwDrawing,mut space:DxSpace,db:DwDb,r:DwValue,layer:str,color:bool,line:bool,weight:f64) fails { DrawingError } {
+    let index = space.index.get_cloned(layer) ?? space.layers.len()
+    if index == space.layers.len() {
+        space.index.insert(layer.clone(),index)
+        space.layers.push(DxLayer { name:layer.clone() })
+    }
+    space.layers[index].kinds.add(r.key)
+    if color { space.layers[index].color += 1 }
+    if line { space.layers[index].linetype += 1 }
+    if weight != -1.0 {
+        space.layers[index].weight += 1
+        space.layers[index].weights.add(model_number(weight))
+    }
+    let item = DxJson {}
+    item.text("handle",r.id())
+    item.text("layer",layer)
+    match r.key {
+        "TEXT" | "MTEXT" => {
+            let height = if r.key == "TEXT" { r.n("height") } else { r.n("textHeight") }
+            item.text("kind",r.key)
+            item.text("style",db.name(r.n("style"))?)
+            if r.key=="TEXT" && r.n("extrusionIsDefault",1.0)==0.0 && dw_insert_face(r)?<0.0 {
+                let p=r.field("insertion")?
+                item.put("at",dx_xy(-p.x+0.0,p.y))
+            } else { item.put("at",r.xy("insertion")) }
+            item.num("height",height)
+            if r.key == "MTEXT" { dx_heights(mut item,dw_held(r.s("text")),height) }
+            d.charge(item.fields.len())?
+            space.texts.push(item.json())
+        }
+        "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
+            item.text("style",db.name(r.n("style"))?)
+            let p=r.field("textMidpoint")?
+            item.put("at",dx_xy(if dw_insert_face(r)?<0.0 { -p.x+0.0 } else { p.x },p.y))
+            let overrides = false
+            for e in r.list("eed") { if e.text=="DSTYLE" && db.name(e.x)?.ascii_upper_str()=="ACAD" { overrides = true } }
+            item.flag("overrides",overrides)
+            d.charge(item.fields.len())?
+            space.dimensions.push(item.json())
+        }
+        "INSERT" => {
+            item.text("block",db.name(r.n("block"))?)
+            dw_insert_placement(r,dw_insert_face(r)?,mut item)?
+            d.charge(item.fields.len())?
+            space.inserts.push(item.json())
+        }
+        _ => {}
+    }
+}
+
+priv fn dw_pens(r:DwValue,raw:u64,rgb:f64,alpha:u64,line:str,weight:f64,mut o:DxJson) {
+    if (raw&511)!=256 { o.num("color",(raw&511).to_f64()) }
+    if (raw&0xc000)==0x8000 { o.num("trueColor",(rgb.to_u64()&0xffffff).to_f64()) }
+    if alpha>>24==1 { o.text("alpha","ByBlock") }
+    if alpha>>24==2 { o.num("alpha",(alpha&255).to_f64()) }
+    o.optional("linetype",line)
+    if weight != -1.0 { o.num("lineweight",weight) }
+    if r.n("linetypeScale")!=1.0 { o.num("linetypeScale",r.n("linetypeScale")) }
+}
+
+priv fn dw_linetype(db:DwDb,r:DwValue) -> str fails { DrawingError } {
+    match r.bits("linetypeFlags") {
+        1 => "ByBlock", 2 => "Continuous", 3 => db.name(r.n("linetype"))?, _ => ""
+    }
+}
+
+priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool,paper:bool) fails { DrawingError } {
+    let layer = db.name(r.n("layer"))?
+    let color = r.field("color")?
+    let raw = color.x.to_u64()
+    let alpha = color.z.to_u64()
+    let line = dw_linetype(db,r)?
+    let weight = dw_weight(r.bits("lineweight"))
+    if !block {
+        dw_count(mut d,mut space,db,r,layer,(raw&511)!=256 || (raw&0x8000)!=0,!line.is_empty(),weight)?
+    }
+    if r.key=="VIEWPORT" {
+        dw_view(mut d,mut space,r,db,layer)?
+        return
+    }
+    if !block && !d.geometry && !(paper && r.key=="INSERT") { return }
+    if r.n("invisible")==1.0 && !(block && r.key=="ATTDEF") && r.key!="INSERT" { space.other.add("invisible"); return }
+    let plane=match r.key {
+        "ARC" | "CIRCLE" | "ELLIPSE" | "SOLID" | "TRACE" | "HATCH" | "MTEXT" => dw_insert_face(r)?,
+        "TEXT" | "ATTDEF" | "LWPOLYLINE" => if r.has("extrusion") { dw_insert_face(r)? } else { 1.0 },
+        _ => 1.0,
+    }
+    if plane==0.0 { space.other.add("${r.key} in 3D"); return }
+    if r.key=="MTEXT" && plane<0.0 { space.other.add("MTEXT seen from below"); return }
+    if r.key=="DIMENSION" || r.key=="LARGE_RADIAL_DIMENSION" || r.key=="ARC_DIMENSION" {
+        let face=dw_insert_face(r)?
+        if face!=1.0 {
+            let key=if r.key=="ARC_DIMENSION" { "ARC_DIMENSION" } else { "DIMENSION" }
+            space.other.add(if face==0.0 { "$key in 3D" } else { "$key seen from below" })
+            return
+        }
+        if r.z==20.0 && r.n("horizontalDirection")!=0.0 {
+            space.other.add("DIMENSION ordinate in a turned coordinate system")
+            return
+        }
+    }
+    if r.key=="PDFUNDERLAY" || r.key=="PDFREFERENCE" {
+        if dw_insert_face(r)?!=1.0 { space.other.add("PDFUNDERLAY in 3D"); return }
+    }
+    if r.key=="MULTILEADER" {
+        let c=r.field("context")?
+        if c.n("hasText")==1.0 || c.n("hasBlock")==1.0 {
+            let normal=c.field(if c.n("hasText")==1.0 { "normal" } else { "blockNormal" })?
+            if normal.x.abs()>1e-9 || normal.y.abs()>1e-9 || normal.z<=0.0 {
+                space.other.add("MULTILEADER in 3D")
+                return
+            }
+        }
+    }
+    if r.key=="IMAGE" || r.key=="WIPEOUT" {
+        for key in ["u","v"] {
+            let p=r.field(key)?
+            if p.z.abs()>1e-9*js_hypot(js_hypot(p.x,p.y),p.z) { space.other.add("${r.key} in 3D"); return }
+        }
+    }
+    if r.key=="SPLINE" {
+        let other=dw_spline_other(r)?
+        if !other.is_empty() { space.other.add(other); return }
+    }
+    let o = DxJson {}
+    o.text("handle",r.id())
+    o.text("layer",layer)
+    if r.key=="ATTDEF" {
+        if block {
+            dw_text(db,r,mut o)?
+            let json=o.json()
+            let doc=read_json(json)?
+            if d.block_room.take(read_definition_cost(doc.root()),d.own_room) {
+                d.charge(json.len())?
+                space.definitions.push(move json)
+            } else { space.other.add("past the limit") }
+        }
+        return
+    }
+    dw_pens(r,raw,color.y,alpha,line,weight,mut o)
+    dw_book(mut d,db,r,d.geometry || block,mut o)?
+    if db.edit_app!=0.0 {
+        for e in r.list("eed") { if e.x==db.edit_app { o.put("mark",dw_mark_json(e)) } }
+    }
+    match r.key {
+        "INSERT" => {
+            dw_insert(mut d,db,r,mut o,mut space,paper)?
+            if r.n("invisible")==1.0 { space.other.add("invisible"); return }
+            if dw_insert_face(r)?==0.0 { space.other.add("INSERT in 3D"); return }
+        }
+        "TEXT" => { o.text("kind","text"); dw_text(db,r,mut o)? }
+        "MTEXT" => {
+            o.text("kind","mtext")
+            o.text("value",dw_held(r.s("text")))
+            dw_paragraph(db,r,mut o,false)?
+        }
+        "LINE" => {
+            o.text("kind","line")
+            o.put("from",dx_xy(r.n("startX"),r.n("startY")))
+            o.put("to",dx_xy(r.n("endX"),r.n("endY")))
+        }
+        "ARC" | "CIRCLE" => {
+            o.text("kind",r.key.ascii_lower_str())
+            let center=r.field("center")?
+            o.put("center",dx_xy(plane*center.x+0.0,center.y))
+            o.num("radius",r.n("radius"))
+            if r.key=="ARC" {
+                let a=dw_degrees(r.n("startAngle"))
+                let b=dw_degrees(r.n("endAngle"))
+                o.num("start",if plane<0.0 { dw_angle(180.0-b) } else { a })
+                o.num("end",if plane<0.0 { dw_angle(180.0-a) } else { b })
+            }
+        }
+        "AECC_POINT" | "AECC_COGO_POINT" => { o.text("kind","point"); o.put("at",r.xy("at")) }
+        "POINT" => {
+            o.text("kind","point")
+            o.put("at",r.xy("at"))
+            let turn=dw_degrees(r.n("xAngle"))
+            let angle=dw_angle(if dw_insert_face(r)?<0.0 { turn } else { -turn })
+            if angle!=0.0 { o.num("rotation",angle) }
+        }
+        "LEADER" => {
+            let axis=r.field("extrusion")?
+            if axis.x.abs()>1e-9 || axis.y.abs()>1e-9 || axis.z==0.0 {
+                space.other.add("LEADER in 3D")
+                return
+            }
+            dw_classic_leader(db,r,mut o)?
+        }
+        "OLE2FRAME" => {
+            let corners=r.list("corners")
+            let a=corners[0]
+            let b=corners[2]
+            o.text("kind","ole-frame")
+            o.array("corners",[dx_xy(a.x,a.y),dx_xy(b.x,b.y)])
+        }
+        "3DSOLID" | "REGION" | "BODY" => { mod_dwg(mut o,db,r)? }
+        "SOLID" | "TRACE" => {
+            o.text("kind","solid")
+            let corners:Vec<str> = []
+            for key in ["corner1","corner2","corner4","corner3"] {
+                let p=r.field(key)?
+                corners.push(dx_xy(plane*p.x+0.0,p.y))
+            }
+            o.array("points",corners)
+            if r.key=="TRACE" { o.flag("trace",true) }
+        }
+        "ELLIPSE" => {
+            o.text("kind","ellipse")
+            o.put("center",r.xy("center"))
+            o.put("majorAxis",r.xy("majorAxis"))
+            o.num("ratio",r.n("ratio"))
+            if (r.n("endParameter")-r.n("startParameter")).abs()<2.0*std.f64.PI*(1.0-1e-12) {
+                let a=r.n("startParameter")
+                let b=r.n("endParameter")
+                o.num("startParameter",dw_angle(dw_degrees(if plane<0.0 { 2.0*std.f64.PI-b } else { a })))
+                o.num("endParameter",dw_angle(dw_degrees(if plane<0.0 { 2.0*std.f64.PI-a } else { b })))
+            }
+        }
+        "IMAGE" | "WIPEOUT" => { dw_image(db,r,mut o)? }
+        "POLYLINE" => {
+            if !dw_heavy(mut d,db,r,mut o)? { space.other.add("POLYLINE in 3D"); return }
+        }
+        "MLINE" => {
+            let other=dw_mline(r,mut o)?
+            if !other.is_empty() { space.other.add(other); return }
+        }
+        "PDFUNDERLAY" | "PDFREFERENCE" => { dw_pdf(db,r,mut o)? }
+        _ => { dw_geometry(db,r,mut o)? }
+    }
+    if !block && !d.geometry { d.charge(o.fields.len())?; return }
+    let json = o.json()
+    let filter=!paper && !block && d.part.active && !d.part.everything
+    // Skip a JSON round trip for common fixed-size geometry. Keep the
+    // same character charges as read_entity_cost for the pen names.
+    let cost=0u64
+    if !filter {
+        match r.key {
+            "LINE" => { cost=3 }
+            "CIRCLE" | "ARC" | "ELLIPSE" | "POINT" => { cost=2 }
+            _ => {}
+        }
+    }
+    if cost>0 { cost+=lint_units16(layer)/32+lint_units16(line)/32 }
+    else {
+        let doc=read_json(json)?
+        if filter && !d.part.keeps(d.boxes.entity(d.blocks,doc.root())?) {
+            space.other.add("outside what was read")
+            return
+        }
+        cost=read_entity_cost(doc.root())
+    }
+    let fits=if block { d.block_room.take(cost,d.own_room) } else { d.space_room.take(cost,false) }
+    if !fits { space.other.add("past the limit"); return }
+    if r.key=="OLE2FRAME" && d.geometry {
+        if db.frames.get_view(dw_handle(r.n("handle"))) is .Some(data) {
+            read_ole(mut o,data.view_of(),d.part.ole_objects,d.part.ole_pictures)
+            json=o.json()
+        }
+    }
+    if r.key=="MTEXT" && d.part.field_text {
+        if d.text_roots.get_cloned(dw_handle(r.n("handle"))) is .Some(id) {
+            let text=dx_field_text(mut d.fields,d.field_index,d.field_index.records[id],dw_held(r.s("text")))
+            o.put("fieldText",text)
+            json=o.json()
+        }
+    }
+    d.charge(json.len())?
+    space.entities.push(move json)
+}
+
+priv fn dw_angle(deg:f64) -> f64 { ((deg%360.0)+360.0)%360.0 }
+
+priv fn dw_spacing(r:DwValue,mut o:DxJson) {
+    o.num("lineSpacing",r.n("lineSpacingFactor",1.0))
+    o.text("lineSpacingStyle",if r.n("lineSpacingStyle")==2.0 { "exactly" } else { "at-least" })
+}

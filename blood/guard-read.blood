@@ -1,0 +1,238 @@
+namespace tsdraft
+
+// Generated tables contain only type data. Recursion follows the fixed schema:
+// a space can contain entities but an entity cannot in turn contain a space.
+@derive(Copy, std.Eq)
+priv enum GuardTag {
+    String, Number, Boolean, Count, Alpha, Point, Point3, Corners, Entity,
+    Record, List, Map, OneOf, Either, Literal, Nullable,
+}
+
+priv struct GuardRule {
+    priv tag: GuardTag,
+    priv first: u64 = 0,
+    priv count: u64 = 0,
+    priv child: u64 = 0,
+    priv most: u64 = 0,
+    priv text: str = "",
+}
+
+priv struct GuardField {
+    priv name: str,
+    priv rule: u64,
+    priv optional: bool,
+}
+
+priv fn guard_say(mut problems: Vec<str>, at: str, message: str) {
+    if problems.len() >= GUARD_LIMIT { return }
+    if at.is_empty() { problems.push("the read $message") }
+    else { problems.push("$at $message") }
+}
+
+// Paths use the first 80 UTF-16 units of the JSON-quoted key. A split
+// surrogate cannot be carried by a Blood str, so show the replacement glyph.
+priv fn guard_key(key: str) -> str {
+    // Even before escaping, no key needs more than 80 scalars here.
+    let short = ""
+    if key.len() > 80 {
+        let count: u64 = 0
+        for c in key.chars() {
+            short.push(std.text.from_scalar(c))
+            count += 1
+            if count == 80 { break }
+        }
+    }
+    let quoted = if key.len() > 80 { std.json.encode(short) } else { std.json.encode(key) }
+    if quoted.len() <= 80 { return quoted }
+    let out = ""
+    let units: u64 = 0
+    for c in quoted.chars() {
+        if units == 80 { break }
+        units += if c > 65535 { 2 } else { 1 }
+        if units > 80 { out.push("�"); break }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+priv fn guard_whole(n: std.json.DocNode, maximum: f64) -> bool {
+    let .Some(x) = n.as_f64() else { return false }
+    x >= 0.0 && x <= maximum && x == x.round()
+}
+
+priv fn guard_allowed(n: std.json.DocNode, rule: GuardRule) -> bool {
+    if !n.is_str() && !n.is_bool() { return false }
+    let shown = model_shown(n)
+    for i in rule.first..rule.first+rule.count {
+        if GUARD_OPTIONS[i] == shown { return true }
+    }
+    false
+}
+
+priv fn guard_check(n: std.json.DocNode, id: u64, at: str, mut problems: Vec<str>) {
+    if problems.len() >= GUARD_LIMIT { return }
+    let rule = GUARD_RULES[id]
+    match rule.tag {
+        .String => if !n.is_str() { guard_say(mut problems,at,"must be a string") },
+        .Boolean => if !n.is_bool() { guard_say(mut problems,at,"must be true or false") },
+        .Number => if n.as_f64().is_none() { guard_say(mut problems,at,"must be a finite number") },
+        .Count => if !guard_whole(n,9007199254740991.0) {
+            guard_say(mut problems,at,"must be a whole number, 0 or more")
+        },
+        .Alpha => if (n.as_str() ?? "") != "ByBlock" && !guard_whole(n,255.0) {
+            guard_say(mut problems,at,"must be a whole number from 0 to 255, or \"ByBlock\"")
+        },
+        .Point => if !model_tuple(n,2) { guard_say(mut problems,at,"must be two finite numbers") },
+        .Point3 => if !model_tuple(n,3) { guard_say(mut problems,at,"must be three finite numbers") },
+        .Corners => {
+            if !n.is_array() || n.len() != 2 { guard_say(mut problems,at,"must be two points"); return }
+            let items = n.elems()
+            for i in 0..2 {
+                let point = items.next(n) ?? break
+                if !model_tuple(point,2) { guard_say(mut problems,"$at[$i]","must be two finite numbers") }
+            }
+        },
+        .Entity => {
+            let named = n.get("kind")
+            if named is .Some(kind) {
+                if guard_kind(kind.as_str() ?? "") is .Some(record) {
+                    guard_record(n,GUARD_RULES[record],at,mut problems)
+                    return
+                }
+            }
+            let shown = if named is .Some(value) { model_shown(value) } else { "undefined" }
+            guard_say(mut problems,at,"has kind $shown, which is not an entity's kind")
+        },
+        .Literal => if (n.as_str() ?? "") != rule.text { guard_check(n,rule.child,at,mut problems) },
+        .Nullable => if !n.is_null() { guard_check(n,rule.child,at,mut problems) },
+        .OneOf => if !guard_allowed(n,rule) { guard_say(mut problems,at,"must be ${rule.text}") },
+        .List => {
+            if !n.is_array() {
+                guard_say(mut problems,at,"must be a plain list, with no field but its items")
+                return
+            }
+            if rule.most > 0 && n.len() > rule.most {
+                guard_say(mut problems,at,"must hold at most ${rule.most} items")
+                return
+            }
+            let it = n.elems()
+            for i in 0..n.len() {
+                if problems.len() >= GUARD_LIMIT { return }
+                let v = it.next(n) ?? break
+                guard_check(v,rule.child,"$at[$i]",mut problems)
+            }
+        },
+        .Map => {
+            if !n.is_object() { guard_say(mut problems,at,"must be a plain object"); return }
+            for m in model_members(n) {
+                if problems.len() >= GUARD_LIMIT { return }
+                let cursor = m.cursor
+                let field = cursor.next(n) ?? break
+                guard_check(field.value,rule.child,"$at[${guard_key(m.key)}]",mut problems)
+            }
+        },
+        .Either => {
+            // Discard a candidate's errors even when it reaches the limit.
+            for i in rule.first..rule.first+rule.count {
+                let trial: Vec<str> = []
+                guard_record(n,GUARD_RULES[GUARD_VARIANTS[i]],at,mut trial)
+                if trial.is_empty() { return }
+            }
+            guard_say(mut problems,at,"must be ${rule.text}")
+        },
+        .Record => guard_record(n,rule,at,mut problems),
+    }
+}
+
+priv fn guard_record(n: std.json.DocNode, rule: GuardRule, at: str, mut problems: Vec<str>) {
+    if !n.is_object() { guard_say(mut problems,at,"must be a plain object"); return }
+    let prefix = if at.is_empty() { "" } else { "$at." }
+    let present: u64 = 0
+    for i in rule.first..rule.first+rule.count {
+        if problems.len() >= GUARD_LIMIT { return }
+        let field = GUARD_FIELDS[i]
+        let .Some(v) = n.get(field.name) else {
+            if !field.optional { guard_say(mut problems,"$prefix${field.name}","is missing") }
+            continue
+        }
+        present += 1
+        let path = "$prefix${field.name}"
+        guard_check(v,field.rule,path,mut problems)
+        let child = GUARD_RULES[field.rule]
+        if child.tag == .List && !child.text.is_empty() && v.is_array() {
+            if n.get(child.text) is .Some(other) {
+                if other.is_array() && other.len() != v.len() {
+                    guard_say(mut problems,path,"must hold one item for each of ${child.text}")
+                }
+            }
+        }
+    }
+    // Doc.get returns the last occurrence of a key. Only extra keys (or
+    // duplicates) need Object.keys ordering and duplicate elimination.
+    if n.len() == present || problems.len() >= GUARD_LIMIT { return }
+    guard_extras(n,rule,prefix,mut problems)
+}
+
+// An arbitrary record can contain many unknown fields. Keep only enough
+// to fill the report, taking array-index keys first in ascending order,
+// then distinct string keys in insertion order, as Object.keys does.
+priv fn guard_extras(n: std.json.DocNode, rule: GuardRule, prefix: str, mut problems: Vec<str>) {
+    let room = GUARD_LIMIT - problems.len()
+    let indices: Vec<u64> = []
+    let names: Vec<str> = []
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let key = field.key_str()
+        let index = model_order(key,0)
+        if index < 4294967295 {
+            let pos: u64 = 0
+            while pos < indices.len() && indices[pos] < index { pos += 1 }
+            if pos == room || (pos < indices.len() && indices[pos] == index) { continue }
+            if indices.len() < room { indices.push(index) }
+            let i = indices.len()-1
+            while i > pos { indices[i] = indices[i-1]; i -= 1 }
+            indices[pos] = index
+        } else if indices.len()+names.len() < room {
+            let known = for i in rule.first..rule.first+rule.count {
+                if GUARD_FIELDS[i].name == key { break true }
+            } else { false }
+            if known { continue }
+            for name in names {
+                if name == key { break }
+            } else { names.push(move key) }
+        }
+    }
+    for i in indices { guard_say(mut problems,"$prefix\"$i\"","is not a field") }
+    for name in names {
+        if problems.len() >= GUARD_LIMIT { break }
+        guard_say(mut problems,"$prefix${guard_key(name)}","is not a field")
+    }
+}
+
+priv fn guard_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Check a parsed DrawingRead as plain data. Format and digest constraints
+/// run only after every structural check succeeds.
+pub fn check_drawing_read(doc: std.json.Doc) -> Vec<str> {
+    if doc.is_empty() { return ["the read must be a plain object"] }
+    let root = doc.root()
+    let problems: Vec<str> = []
+    guard_check(root,GUARD_ROOT,"",mut problems)
+    if !problems.is_empty() { return problems }
+    if root.get("format") is .Some(version) {
+        if (version.as_f64() ?? -1.0) != GUARD_FORMAT.to_f64() {
+            guard_say(mut problems,"format","is ${model_shown(version)}, and this version of tsdraft reads format $GUARD_FORMAT")
+        }
+    }
+    let digest = root.get("sha256") ?? return ["sha256 is missing"]
+    if !guard_digest(digest.as_str() ?? "") {
+        guard_say(mut problems,"sha256","must be 64 lower-case hexadecimal digits")
+    }
+    problems
+}

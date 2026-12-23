@@ -1,0 +1,177 @@
+// Scalar and map-key checks for the standard document. Use the same CAD
+// case mappings, name rules and written numbers as drawing lint.
+namespace tsdraft
+
+priv fn standard_error(path: str, detail: str) -> DrawingError {
+    drawing_error("The standard has a problem at $path: $detail")
+}
+
+priv fn standard_name(name: str) -> RuleName {
+    let log = LintLog { diagnostics: [] }
+    let result = rule_name(name, mut log)
+    // AUDIT ignores interior soft hyphens, except before a combining mark
+    // or a Hangul jamo. A run at the end contributes just one marker.
+    if name.contains("\u{ad}") && name.len() <= 4096 {
+        let pending: u64 = 0
+        let clean: str = ""
+        for c in name.chars() {
+            if c == 173 { pending += 1; continue }
+            if pending > 0 {
+                let probe = LintLog { diagnostics: [] }
+                let _ = rule_name(std.text.from_scalar(c), mut probe)
+                if !probe.complete || (c >= 0x1100 && c <= 0x11ff) ||
+                    (c >= 0xa960 && c <= 0xa97f) || (c >= 0xd7b0 && c <= 0xd7ff) {
+                    for _ in 0..pending { clean.push_scalar(173) }
+                }
+                pending = 0
+            }
+            clean.push_scalar(c)
+        }
+        if pending > 0 { clean.push_scalar(173) }
+        result.audit = rule_name(clean, mut log).audit.clone()
+    }
+    result
+}
+
+priv fn standard_key(section: str, name: str) -> str {
+    if section == "layers" || section == "linetypes" { return author_key(name) }
+    // Entries have ASCII ids. An unrestricted string reference can also
+    // contain the Kelvin sign, which JS lowercases to ASCII k.
+    std.text.ascii_lower_str(name.replace("K", "k"))
+}
+
+priv fn standard_key_problem(section: str, name: str) -> str {
+    if section == "fields" {
+        if name.is_empty() { return "An attribute tag cannot be empty" }
+        for c in name.chars() {
+            if c >= 97 && c <= 122 { return "Use uppercase letters for an attribute tag" }
+        }
+        return rule_text(name)
+    }
+    if section == "layers" || section == "linetypes" {
+        if name.len() > 4096 { return "The name is too long" }
+        let k = standard_name(name)
+        if section == "layers" {
+            if name == "0" { return "Layer 0 belongs to every drawing" }
+            return rule_name_problem(name, k, RULE_LAYER_NAME, false)
+        }
+        if rule_builtin(k.key) { return RULE_BUILTIN }
+        return rule_name_problem(name, k, RULE_LINE_NAME, false)
+    }
+    if (section == "textRoles" || section == "dimensionStyles" || section == "leaderStyles") &&
+        std.text.ascii_lower_str(name) == "standard" {
+        return "Standard is reserved by the leading CAD app"
+    }
+    rule_id(name)
+}
+
+priv fn standard_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '_' &&
+            b != '@' && b != '/' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn standard_font_file(path: str) -> bool {
+    if path.len() < 5 || path.len() > 1536 || lint_units16(path) > 512 ||
+        !std.text.ascii_lower_str(path).ends_with(".ttf") || !rule_text(path).is_empty() ||
+        rule_forbidden(path, "\\*?<>|:\"") { return false }
+    let useful = false
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' {
+            if !useful { return false }
+            start = i+1
+            useful = false
+        } else if c != '.' && c != ' ' { useful = true }
+    }
+    start < path.len()-4
+}
+
+priv fn standard_xref_escape(path: str) -> bool {
+    if path.len() < 8 { return false }
+    for i in 0..path.len()-7 {
+        if path.byte(i) != 92 || (path.byte(i+1) != 'M' && path.byte(i+1) != 'm') ||
+            path.byte(i+2) != '+' || path.byte(i+3) < '1' || path.byte(i+3) > '5' { continue }
+        let valid = true
+        for j in i+4..i+8 {
+            let c = std.text.ascii_lower(path.byte(j))
+            if !std.text.is_ascii_digit(c) && (c < 'a' || c > 'f') { valid = false }
+        }
+        if valid { return true }
+    }
+    false
+}
+
+priv fn standard_string_problem(field: str, value: str) -> str {
+    if field == "id" && !standard_id(value) { return "Use 1 to 128 letters, digits or . _ @ / -" }
+    if field == "version" || field == "label" {
+        if value.is_empty() || lint_units16(value) > 64 { return "Use 1 to 64 characters" }
+        for c in value.chars() {
+            if c < 32 || c == 127 || c > 65535 { return "Use a drawing property value" }
+        }
+    }
+    if field == "title" || field == "description" || field == "prefix" || field == "suffix" {
+        if field == "prefix" && value.contains("<>") { return "A prefix cannot contain <>" }
+        if (field == "prefix" || field == "suffix") && rule_forbidden(value, "\\{}") {
+            return "Use plain dimension text without formatting codes"
+        }
+        return rule_text(value)
+    }
+    if field == "styleName" || field == "layoutName" || field == "scaleNames" || field == "name" || field == "blockName" {
+        if value.len() > 4096 { return "The name is too long" }
+        let k = standard_name(value)
+        if field == "name" || field == "blockName" {
+            if lint_has(RULE_RESERVED, k.key) { return "This name is reserved for an arrowhead" }
+            return rule_name_problem(value, k, RULE_BLOCK_NAME, false)
+        }
+        if field != "styleName" && k.key == "standard" { return "Standard is reserved by the leading CAD app" }
+        return rule_name_problem(value, k, RULE_DIM_NAME, false)
+    }
+    if field == "path" {
+        if lint_units16(value) > 32000 || standard_xref_escape(value) { return "Invalid xref path" }
+        author_path(value, true) ?? return "Use a relative DWG file path"
+        return rule_text(value)
+    }
+    ""
+}
+
+priv fn standard_number_problem(field: str, x: f64, spec: std.json.DocNode) -> str {
+    if field == "ratio" {
+        if x <= 0.0 || x >= 1e100 { return "Give a positive scale ratio within range" }
+    } else if field == "height" || field == "minTextHeight" || field == "measurementScale" || field == "linetypeScale" {
+        return lint_size(x)
+    } else if field == "color" || field == "precision" || field == "anglePrecision" {
+        if !lint_int(x, cad_num(spec, "minimum"), cad_num(spec, "maximum")) {
+            return "Use a whole number in the allowed range"
+        }
+    } else if spec.get("minimum").is_some() {
+        let written = lint_written(x)
+        if x.abs() >= 1e100 || written < cad_num(spec, "minimum") || written > cad_num(spec, "maximum", 1e100) {
+            return "The written value is out of range"
+        }
+    }
+    ""
+}
+
+priv fn standard_record_problem(kind: str, record: std.json.DocNode) -> str {
+    if kind == "linetype" {
+        // A standard may leave out the description. A resolved drawing must supply it.
+        return rule_linetype(record, "linetype", standard_name("linetype"), true)
+    }
+    if kind == "writing" {
+        let architectural = cad_str(record, "units") == "architectural"
+        if record.get(if architectural { "suppressZeros" } else { "feetInchZeros" }).is_some() {
+            return "Use the zero suppression of the writing's units"
+        }
+        let stacked = cad_str(record, "fraction", "inline") != "inline"
+        let scaled = lint_written(cad_num(record, "fractionScale", 1.0)) != 1.0
+        if (stacked || scaled) && !architectural { return "Fractions require architectural units" }
+        if scaled && !stacked { return "An inline fraction cannot be scaled" }
+    }
+    ""
+}

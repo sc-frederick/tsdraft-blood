@@ -1,0 +1,247 @@
+namespace tsdraft
+
+priv struct InspectView {
+    priv frame: GeoBox
+    priv clip: GeoBox
+    priv paper: GeoPoint
+    priv center: GeoPoint
+    priv dir: GeoPoint
+    priv scale: f64
+    priv frozen: std.Set<str> = std.Set.new()
+}
+
+priv fn inspect_view(v: std.json.DocNode,paper: CadPaper,units: u8) -> InspectView fails { DrawingError } {
+    let corner = cad_rounded(cad_point(v,"corner"))
+    let w = cad_round(cad_num(v,"width"))
+    let h = cad_round(cad_num(v,"height"))
+    let mh = cad_model_length(h*cad_num(v,"ratio"),paper.inches,units)
+    if w <= 0.0 || h <= 0.0 || mh <= 0.0 { fail drawing_error("Invalid inspection viewport") }
+    let x = cad_round(corner.x+w/2.0)
+    let y = cad_round(corner.y+h/2.0)
+    let d = cad_vector(cad_round(cad_num(v,"twist"))*std.f64.PI/180.0)
+    let c = cad_rounded(cad_point(v,"center"))
+    let u = cad_round(c.x*d.x-c.y*d.y)
+    let t = cad_round(c.x*d.y+c.y*d.x)
+    let center = GeoPoint { x: u*d.x+t*d.y,y: t*d.x-u*d.y }
+    let frame = GeoBox { low: GeoPoint { x: x-w/2.0,y: y-h/2.0 },high: GeoPoint { x: x+w/2.0,y: y+h/2.0 } }
+    let clip = GeoBox { low: GeoPoint { x: cad_round(frame.low.x.max(0.0)),y: cad_round(frame.low.y.max(0.0)) },
+        high: GeoPoint { x: cad_round(frame.high.x.min(paper.width)),y: cad_round(frame.high.y.min(paper.height)) } }
+    let view = InspectView { frame,clip,paper: GeoPoint { x,y },center,dir: d,scale: h/mh }
+    let list = cad_field(v,"frozenLayers")
+    let it = list.elems()
+    while it.next(list) is .Some(l) { let _ = view.frozen.insert(author_key(l.as_str() ?? "")) }
+    view
+}
+
+priv fn inspect_to_model(v: InspectView,p: GeoPoint) -> GeoPoint {
+    let d = scene_minus(p,v.paper)
+    let x = d.x/v.scale
+    let y = d.y/v.scale
+    GeoPoint { x: v.center.x+x*v.dir.x+y*v.dir.y,y: v.center.y+y*v.dir.x-x*v.dir.y }
+}
+
+priv fn inspect_to_sheet(v: InspectView,p: GeoPoint) -> GeoPoint {
+    let d = scene_minus(p,v.center)
+    scene_local(v.paper,v.dir,d.x*v.scale,d.y*v.scale)
+}
+
+priv fn inspect_clip_side(frame: GeoBox,a: GeoPoint,b: GeoPoint) -> (GeoPoint,GeoPoint) {
+    let d = scene_minus(b,a)
+    let start: f64 = 0.0
+    let end: f64 = 1.0
+    for (p,step) in [(a.x-frame.low.x,d.x),(frame.high.x-a.x,-d.x),(a.y-frame.low.y,d.y),(frame.high.y-a.y,-d.y)] {
+        if step > 0.0 { start = start.max(-p/step) }
+        if step < 0.0 { end = end.min(-p/step) }
+    }
+    (cad_shift(a,d,start),cad_shift(a,d,end))
+}
+
+priv fn inspect_project_queries(v: InspectView,points: [InspectQuery],mut log: Inspection) -> Vec<InspectQuery> {
+    let projected: Vec<InspectQuery> = []
+    for q in points {
+        if !inspect_spend(mut log,128) { break }
+        if !inspect_meets(v.frame,GeoBox { low: q.at,high: q.at }) { continue }
+        let (a,b) = inspect_clip_side(v.frame,q.a,q.b)
+        let (_,c) = inspect_clip_side(v.frame,q.at,q.c)
+        projected.push(InspectQuery { index: q.index,at: inspect_to_model(v,q.at),a: inspect_to_model(v,a),
+            b: inspect_to_model(v,b),c: inspect_to_model(v,c),scale: v.scale,tolerance: q.tolerance/v.scale })
+    }
+    projected
+}
+
+priv fn inspect_clip(move points: Vec<GeoPoint>,b: GeoBox) -> Vec<GeoPoint> {
+    for edge in 0..4 {
+        if points.is_empty() { break }
+        let out: Vec<GeoPoint> = []
+        let p = points[points.len()-1]
+        let boundary = if edge < 2 { b.low } else { b.high }
+        for q in points {
+            let a = if edge%2 == 0 { p.x-boundary.x } else { p.y-boundary.y }
+            let z = if edge%2 == 0 { q.x-boundary.x } else { q.y-boundary.y }
+            if a*z < 0.0 { out.push(cad_shift(p,scene_minus(q,p),a/(a-z))) }
+            if (edge < 2 && z >= 0.0) || (edge >= 2 && z <= 0.0) { out.push(q) }
+            p = q
+        }
+        points = move out
+    }
+    if points.len() < 3 || inspect_area(points) == 0.0 { return [] }
+    points
+}
+
+priv fn inspect_enters(box: [GeoPoint],a: GeoPoint,b: GeoPoint) -> bool {
+    let start: f64 = 0.0
+    let end: f64 = 1.0
+    for i in 0..box.len() {
+        let p = box[i]
+        let q = box[(i+1)%box.len()]
+        let u = inspect_side(p,q,a)
+        let v = inspect_side(p,q,b)
+        if u <= 0.0 && v <= 0.0 { return false }
+        if u <= 0.0 { start = start.max(u/(u-v)) }
+        if v <= 0.0 { end = end.min(u/(u-v)) }
+    }
+    start < end
+}
+
+priv fn inspect_arc_into(box: [GeoPoint],r: SceneArc) -> bool {
+    for i in 0..box.len() {
+        let p = box[i]
+        let d = scene_minus(box[(i+1)%box.len()],p)
+        let f = scene_minus(p,r.center)
+        let a = d.x*d.x+d.y*d.y
+        let b = 2.0*(f.x*d.x+f.y*d.y)
+        let c = f.x*f.x+f.y*f.y-r.radius*r.radius
+        let det = b*b-4.0*a*c
+        if a <= 0.0 || det < 0.0 { continue }
+        for t in [(-b-det.sqrt())/(2.0*a),(-b+det.sqrt())/(2.0*a)] {
+            if t >= 0.0 && t <= 1.0 && scene_sweep(r,js_atan2(f.y+t*d.y,f.x+t*d.x)) <= r.sweep.abs() { return true }
+        }
+    }
+    inspect_inside(scene_arc_at(r,0.0),box)
+}
+
+priv struct InspectNote {
+    priv original: u64
+    priv corners: Vec<GeoPoint>
+    priv inner: Vec<GeoPoint>
+    priv height: f64
+    priv overlap: bool = false
+    priv by: Option<InspectPlace> = .None
+}
+
+priv struct InspectWindow {
+    priv notes: Vec<InspectNote> = []
+    priv grid: InspectGrid = inspect_grid([])
+    priv smallest: f64 = std.f64.INFINITY
+    priv frozen: std.Set<str> = std.Set.new()
+}
+
+priv fn inspect_stroke(mut window: InspectWindow,place: InspectPlace,part: InspectStroke,mut log: Inspection) {
+    let b = match part {
+        .Line(a,b,_) => inspect_box([a,b]),
+        .Arc(r) => inspect_grow(GeoBox { low: r.center,high: r.center },r.radius),
+        .Point(p) => GeoBox { low: p,high: p }
+    }
+    let near = inspect_near(mut window.grid,b,mut log)
+    for k in near {
+        if window.notes[k].inner.is_empty() || window.notes[k].by.is_some() || !inspect_spend(mut log,16) { continue }
+        let hit = match part {
+            .Line(a,b,_) => inspect_enters(window.notes[k].inner,a,b),
+            .Arc(r) => inspect_arc_into(window.notes[k].inner,r),
+            .Point(_) => false
+        }
+        if hit { window.notes[k].by = .Some(place.clone()) }
+    }
+}
+
+priv fn inspect_model_stroke(mut window: InspectWindow,place: InspectPlace,part: InspectStroke,m: CadMatrix,mut log: Inspection) {
+    match part {
+        .Point(_) => (),
+        .Line(a,b,_) => inspect_stroke(mut window,place,.Line(cad_map(m,a),cad_map(m,b),true),mut log),
+        .Arc(arc) => {
+            if inspect_arc_transform(arc,m) is .Some(r) {
+                inspect_stroke(mut window,place,.Arc(r),mut log)
+                return
+            }
+            let radius = arc.radius*js_hypot(js_hypot(m.a,m.b),js_hypot(m.c,m.d))
+            let sag = 0.025*window.smallest
+            let step = if radius > sag { 2.0*(1.0-sag/radius).acos() } else { std.f64.PI/2.0 }
+            let count = if step > 0.0 { (arc.sweep.abs()/step).ceil().min(4096.0).max(1.0).to_u64() } else { 1 }
+            if !inspect_spend(mut log,count) { return }
+            let prev = cad_map(m,scene_arc_at(arc,0.0))
+            for i in 1..=count {
+                let pt = cad_map(m,scene_arc_at(arc,i.to_f64()/count.to_f64()))
+                inspect_stroke(mut window,place,.Line(prev,pt,true),mut log)
+                prev = pt
+            }
+        }
+    }
+}
+
+priv fn inspect_view_notes(root: std.json.DocNode,s: Scene,refs: std.json.DocNode,library: [Scene],paper: InspectSpace,
+    v: InspectView,index: u64,screening: bool,mut log: Inspection) fails { DrawingError } {
+    let model = InspectSpace {}
+    let boxes: Vec<GeoBox> = []
+    let clip = v.clip
+    if clip.low.x.to_f32() >= clip.high.x.to_f32() || clip.low.y.to_f32() >= clip.high.y.to_f32() { return }
+    let where = "viewport #$index of ${inspect_where(paper.name)}"
+    log.location = where.clone()
+    if !inspect_spend(mut log,16*paper.texts.len()) { return }
+    for i in 0..paper.texts.len() {
+        let t = paper.texts[i]
+        if !t.place.selected || t.owner == 0 || t.place.insert { continue }
+        let corners = inspect_clip(t.corners.clone(),clip)
+        let inner: Vec<GeoPoint> = if !t.masked { inspect_clip(t.inner.clone(),clip) }
+            else if screening && !t.mask.is_empty() { inspect_clip(t.mask.clone(),clip) } else { [] }
+        if corners.is_empty() && inner.is_empty() { continue }
+        for p in mut corners { p = inspect_to_model(v,p) }
+        for p in mut inner { p = inspect_to_model(v,p) }
+        let b = inspect_box(corners)
+        for p in inner { cad_include(mut b,p) }
+        boxes.push(b)
+        let height = t.height/v.scale
+        model.window.smallest = model.window.smallest.min(height)
+        model.window.notes.push(InspectNote { original: i,corners,inner,height })
+    }
+    if boxes.is_empty() || !inspect_spend(mut log,cad_count(root,"entities")) { return }
+    model.window.grid = inspect_grid(move boxes)
+    model.window.frozen = v.frozen.clone()
+    inspect_collect(mut model,root,root,s,refs,library,ScenePlace {},InspectPlace {},where,mut log)?
+    for other in model.texts {
+        if log.capped { break }
+        let near = inspect_near(mut model.window.grid,other.box,mut log)
+        for k in near {
+            if model.window.notes[k].overlap || model.window.notes[k].corners.is_empty() || !inspect_spend(mut log,16) { continue }
+            let slack = 0.1*model.window.notes[k].height.min(other.height)
+            if !inspect_overlap(model.window.notes[k].corners,other.corners,slack,true) { continue }
+            model.window.notes[k].overlap = true
+            let note = paper.texts[model.window.notes[k].original]
+            if !inspect_spend(mut log,inspect_quotes(note)+inspect_quotes(other)) { return }
+            let projected: Vec<GeoPoint> = []
+            for p in other.corners { projected.push(inspect_to_sheet(v,p)) }
+            let b = note.box
+            let clipped = inspect_clip(move projected,clip)
+            for p in clipped { cad_include(mut b,p) }
+            inspect_warn(mut log,paper.name,"text-overlaps-text",note.place,
+                "${inspect_named(note)} plots over ${inspect_named(other,false)} in viewport $index. Move one of them or make it shorter",
+                b,.Some(other.place.clone()),.Some(index))
+        }
+    }
+    for placed in model.window.notes {
+        if placed.by is .Some(by) {
+            let note = paper.texts[placed.original]
+            if !inspect_spend(mut log,inspect_quotes(note)) { return }
+            if note.masked {
+                let b = note.box
+                for p in placed.inner { cad_include(mut b,inspect_to_sheet(v,p)) }
+                inspect_warn(mut log,paper.name,"text-mask-covers-linework",note.place,
+                    "The mask behind ${inspect_named(note,false)} covers linework in viewport $index. Check that the linework should be hidden",
+                    b,.Some(by.clone()),.Some(index))
+                continue
+            }
+            inspect_warn(mut log,paper.name,"text-over-linework",note.place,
+                "${inspect_named(note)} plots over linework in viewport $index. Move the note clear of the lines",
+                note.box,.Some(by.clone()),.Some(index))
+        }
+    }
+}

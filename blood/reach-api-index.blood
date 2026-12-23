@@ -1,0 +1,122 @@
+// LeIndex resolves duplicate handles and shared pictures. Locations in
+// the reply refer to the caller's spaces and entities by their positions.
+namespace tsdraft
+
+priv fn ra_row(mut list:Vec<str>,mut budget:u64,move item:str) fails { DrawingError } {
+    if item.len()+1>budget { fail drawing_error("Edit index result exceeds limit") }
+    budget-=item.len()+1
+    list.push(move item)
+}
+
+priv fn ra_ref(n:std.json.DocNode) -> u64 fails { DrawingError } {
+    cad_field(n,"ref").as_u64() ?? fail drawing_error("Missing object reference")
+}
+
+priv fn ra_index(r:std.json.DocNode) -> str fails { DrawingError } {
+    let x=le_index(r)?
+    let budget=67108864u64
+    let by:Vec<str> = []
+    let blocks:Vec<str> = []
+    let clips:Vec<str> = []
+    let pictures:Vec<str> = []
+    let inserts:Vec<str> = []
+    let nested:Vec<str> = []
+    let counted:std.BTreeSet<str> = std.BTreeSet.new()
+    let named:std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..x.order.len() {
+        let h=x.order[i]
+        let at=x.records[i]
+        let space=if at.owner is .Some(pos) {
+            le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)?
+        } else { cad_field(r,"model") }
+        let field=if at.kind=="unread" { "unread" } else if at.kind=="viewport" { "viewports" } else { "entities" }
+        let target=if at.kind=="attribute" || at.kind=="picture" { std.json.encode(at.parent) }
+            else { model_number(ra_ref(le_node(cad_field(space,field),at.cursor)?)?.to_f64()) }
+        ra_row(mut by,mut budget,"[${std.json.encode(h)},${std.json.encode(at.kind)},${ra_ref(space)?},$target]")?
+    }
+    for group in ["model","layouts","blocks"] {
+        let spaces=cad_field(r,group)
+        let each=spaces.elems()
+        loop {
+            let space=if group=="model" { spaces } else { each.next(spaces) ?? break }
+            let slot=ra_ref(space)?
+            if group=="blocks" {
+                let name=std.json.encode(cad_str(space,"name"))
+                let h=std.json.encode(le_handle(space))
+                ra_row(mut blocks,mut budget,"[$name,$h,$slot]")?
+            }
+            if group=="layouts" {
+                let vs=cad_field(space,"viewports")
+                let it=vs.elems()
+                while it.next(vs) is .Some(v) {
+                    if v.get("handle").is_some() && v.get("clipBy").is_some() {
+                        ra_row(mut clips,mut budget,ra_pair(le_handle(v,"clipBy"),le_handle(v)))?
+                    }
+                }
+            }
+            let entities=cad_field(space,"entities")
+            let it=entities.elems()
+            while it.next(entities) is .Some(e) {
+                if cad_str(e,"kind")=="insert" {
+                    let name=cad_str(e,"block")
+                    if counted.insert(name.clone()) {
+                        let count=x.counts.get_cloned("uses/$name") ?? 0
+                        ra_row(mut inserts,mut budget,"[${std.json.encode(name)},$count]")?
+                    }
+                    if group=="blocks" && named.insert(name.clone()) {
+                        ra_row(mut nested,mut budget,std.json.encode(name))?
+                    }
+                } else if e.get("blockHandle").is_some() && e.get("handle").is_some() {
+                    let h=le_handle(e,"blockHandle")
+                    let owner=x.links.get_cloned("picture/$h") ?? continue
+                    if owner.is_empty() || owner!=le_handle(e) { continue }
+                    if group!="blocks" {
+                        let i=x.handles.get_cloned(owner) ?? continue
+                        let loc=x.records[i]
+                        if loc.kind!="entity" || loc.space=="block" { continue }
+                        let place=if loc.owner is .Some(pos) { le_node(cad_field(r,"layouts"),pos)? } else { cad_field(r,"model") }
+                        if ra_ref(place)?!=slot || ra_ref(le_node(entities,loc.cursor)?)?!=ra_ref(e)? { continue }
+                    }
+                    ra_row(mut pictures,mut budget,ra_pair(h,owner))?
+                }
+            }
+            if group=="model" { break }
+        }
+    }
+    let out=DxJson {}
+    out.array("by",by)
+    out.array("blocks",blocks)
+    out.array("clips",clips)
+    out.array("pictures",pictures)
+    out.array("inserts",inserts)
+    out.array("nested",nested)
+    out.json()
+}
+
+// Duplicate xref names remain ambiguous even when just one is a direct
+// attachment. Store the folded name so the JS cache has the same lifetime
+// as its read, independently of the edit handle index.
+priv fn ra_xrefs(r:std.json.DocNode) -> str fails { DrawingError } {
+    let xs=cad_field(r,"names")
+    let it=xs.elems()
+    let counts:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let keys:Vec<str> = []
+    let size=67108864u64
+    while it.next(xs) is .Some(v) {
+        let name=v.as_str() ?? fail drawing_error("Expected an xref name")
+        let k=author_key(name)
+        let count=counts.get_cloned(k) ?? 0
+        counts.insert(k.clone(),count+1)
+        ra_row(mut keys,mut size,k.clone())?
+    }
+    let rows:Vec<str> = []
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if (counts.get_cloned(k) ?? 0)==1 { ra_row(mut rows,mut size,"[${std.json.encode(k)},$i]")? }
+    }
+    dx_array(rows)
+}
+
+priv fn ra_pair(a:str,b:str) -> str {
+    "[${std.json.encode(a)},${std.json.encode(b)}]"
+}

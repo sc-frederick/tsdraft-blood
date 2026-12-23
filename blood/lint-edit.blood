@@ -1,0 +1,225 @@
+// Semantic lint for a checked Edit and DrawingRead. Preserve pass order
+// and the severity of suppressed diagnostics. Incomplete checks fail so
+// the caller can use the reference reader without accepting a partial list.
+namespace tsdraft
+
+priv const LE_GLOBAL: u64 = 18446744073709551615
+
+priv struct LeLog {
+    options: LeOptions = LeOptions {}
+    file: LeFileCodes = LeFileCodes {}
+    items: Vec<str> = []
+    past: u64 = 0
+    anonymous: u64 = 0
+    copied: u64 = 0
+    errors: u64 = 0
+    severe: bool = false
+    left: u64 = 96000000
+    bytes: u64 = 0
+}
+
+priv fn le_spend(mut log: LeLog, cost: u64) fails { DrawingError } {
+    if cost>log.left { fail drawing_error("Edit lint work limit exceeded") }
+    log.left-=cost
+}
+
+// Preserve the insertion order of the public diagnostic objects. A
+// change problem already carries its handle when the statement is added.
+// A handle problem acquires both fields after the message.
+@derive(Copy, std.Eq)
+priv enum LeOrder { Direct, Handle, Change }
+
+priv fn le_change_report(mut log:LeLog,rule:str,message:str,i:u64,h:str="",warn:bool=false) {
+    le_report(mut log,rule,message,i,h,warn,.Change)
+}
+
+priv fn le_report(mut log: LeLog, rule: str, message: str, i: u64 = LE_GLOBAL, h: str = "", warn: bool = false,
+    order: LeOrder = .Direct) {
+    if !warn { log.errors+=1 }
+    if log.items.len().to_f64()>=log.options.most && rule!="edit-limit" {
+        log.past+=1
+        if !warn { log.severe=true }
+        return
+    }
+    let o=DxJson {}
+    o.text("rule",rule)
+    o.text("severity",if warn { "warning" } else { "error" })
+    if order!=.Direct { o.text("message",message) }
+    if order==.Change { o.optional("handle",h) }
+    if i!=LE_GLOBAL { o.num("statement",i.to_f64()) }
+    if order!=.Change { o.optional("handle",h) }
+    if order==.Direct { o.text("message",message) }
+    log.bytes+=o.fields.len()+3
+    if log.bytes<=16777216 { log.items.push(o.json()) }
+}
+
+priv fn LeLog.finish(mut log: LeLog) -> str fails { DrawingError } {
+    if log.past>0 {
+        let ending=if log.severe { "an error among them" } else { "all warnings" }
+        let message="${log.past} more diagnostics past the ${intent_number(log.options.most)} listed, $ending"
+        let warn=!log.severe
+        le_report(mut log,"edit-limit",message,LE_GLOBAL,"",warn)
+    }
+    if log.bytes>16777216 { fail drawing_error("Edit report exceeds 16 MiB") }
+    dx_array(log.items)
+}
+
+priv struct LeStep {
+    kind: str
+    cursor: std.json.DocElems
+    names: Vec<str> = []
+    given: std.BTreeSet<str> = std.BTreeSet.new()
+    repeats: Vec<str> = []
+}
+
+priv struct LePlan {
+    steps: Vec<LeStep> = []
+    first: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    conflicted: std.BTreeSet<str> = std.BTreeSet.new()
+    copies: bool = false
+    xrefs: bool = false
+    extra: bool = false
+    prior: bool = false
+}
+
+priv fn le_steps(edit: std.json.Doc, read: std.json.DocNode) -> LePlan fails { DrawingError } {
+    let p=LePlan { extra:!adds_nothing(edit) }
+    let history=cad_field(read,"edits")
+    let old=history.elems()
+    let name=cad_str(edit.root(),"name")
+    while old.next(history) is .Some(record) {
+        if cad_str(record,"name")==name && cad_count(record,"additions")>0 { p.prior=true }
+    }
+    let list=cad_field(edit.root(),"statements")
+    let it=list.elems()
+    let work=0u64
+    while true {
+        let cursor=it
+        let .Some(s)=it.next(list) else { break }
+        let kind=cad_str(s,"kind")
+        let step=LeStep { kind:kind.clone(),cursor }
+        if kind=="xref" { p.xrefs=true }
+        if kind=="copy" { p.copies=true }
+        if kind=="layer" || kind=="xref" {
+            step.names.push("$kind:${author_key(cad_str(s,"name"))}")
+        } else if s.get("handle").is_some() { step.names.push(le_handle(s)) }
+        else {
+            let names=cad_field(s,"handles")
+            let each=names.elems()
+            while each.next(names) is .Some(n) {
+                let h=dx_key(n.as_str() ?? "")
+                if step.given.insert(h.clone()) { step.names.push(move h) }
+                else if kind=="copy" { let _=p.conflicted.insert(h.clone()); step.repeats.push(move h) }
+            }
+        }
+        work+=step.names.len()+step.repeats.len()+1
+        if work>400000 { fail drawing_error("Too many edit handles") }
+        p.steps.push(move step)
+    }
+    p
+}
+
+priv fn le_reach(edit: std.json.DocNode, read: std.json.DocNode, x: LeIndex, mut p: LePlan, mut log: LeLog) fails { DrawingError } {
+    for i in 0..p.steps.len() {
+        let kind=p.steps[i].kind
+        let s=le_node(cad_field(edit,"statements"),p.steps[i].cursor)?
+        let tags: std.BTreeSet<str> = std.BTreeSet.new()
+        if kind=="change" && cad_field(s,"changes").get("attributes") is .Some(attrs) {
+            let fields=attrs.fields()
+            while fields.next(attrs) is .Some(f) { let _=tags.insert(f.key_str().ascii_upper_str()) }
+        }
+        let reached: Vec<str> = []
+        for h in p.steps[i].names {
+            reached.push(h.clone())
+            if kind=="viewport" || (kind!="change" && p.first.contains(h)) { continue }
+            let .Some(j)=x.handles.get_cloned(h) else { continue }
+            let at=x.records[j]
+            let field=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+            let space=if at.owner is .Some(pos) { le_node(cad_field(read,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(read,"model") }
+            let e=if at.kind=="attribute" || at.kind=="picture" { read } else { le_node(cad_field(space,field),at.cursor)? }
+            if at.kind=="viewport" && kind!="change" && e.get("clipBy").is_some() { reached.push(le_handle(e,"clipBy")) }
+            if at.kind!="entity" { continue }
+            let k=cad_str(e,"kind")
+            if k=="insert" {
+                let attrs=cad_field(e,"attributes")
+                le_spend(mut log,128*attrs.len())?
+                let it=attrs.elems()
+                while it.next(attrs) is .Some(a) {
+                    if kind=="change" && !tags.contains(cad_str(a,"tag").ascii_upper_str()) { continue }
+                    if a.get("handle").is_some() { reached.push(le_handle(a)) }
+                }
+            } else if kind!="change" && (kind=="erase" || k!="table") {
+                let b=le_handle(e,"blockHandle")
+                if (x.links.get_cloned("picture/$b") ?? "")!=h { continue }
+                let .Some(pos)=x.names.get_cloned("record/$b") else { continue }
+                let list=cad_field(le_node(cad_field(read,"blocks"),pos)?,"entities")
+                let it=list.elems()
+                while it.next(list) is .Some(child) {
+                    if child.get("handle").is_some() { reached.push(le_handle(child)) }
+                }
+            }
+        }
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        for h in reached {
+            if !seen.insert(h.clone()) { continue }
+            if p.first.get_cloned(h) is .Some(first) {
+                let _=p.conflicted.insert(h.clone())
+                let a=p.steps[first].kind
+                let advice=if a=="move" && kind=="change" || a=="change" && kind=="move" { ". To move and change it, erase it and draw it again" } else { "" }
+                le_report(mut log,"edit-twice","Statements $first and $i both reach $h: one statement edits an object once$advice",i,h)
+            } else { p.first.insert(h.clone(),i) }
+        }
+    }
+}
+
+// The CLI checks shape before lint. A live options request also applies
+// the caller's listing limit to the single malformed-edit diagnostic.
+priv fn le_lint_options(edit:std.json.Doc,read:std.json.Doc,move options:LeOptions) -> str fails { DrawingError } {
+    let problems=check_edit(edit)
+    if problems.is_empty() { return le_lint(edit,read,false,move options)? }
+    let log=LeLog { options:move options }
+    le_report(mut log,"edit-malformed","The edit is malformed: ${std.text.join(problems,"; ")}")
+    log.finish()?
+}
+
+pub fn lint_edit_model(edit: std.json.Doc, read: std.json.Doc) -> str fails { DrawingError } {
+    le_lint(edit,read,false)?
+}
+
+// The standalone writer needs refusals, including prior marks hidden by
+// the read. It checks additions against its actual transplant tables.
+priv fn le_lint(edit: std.json.Doc, read: std.json.Doc, writing: bool, move options: LeOptions = LeOptions {}) -> str fails { DrawingError } {
+    if edit.raw().len>16777216 || read.raw().len>67108864 { fail drawing_error("Edit or read exceeds lint limits") }
+    let a=edit.root()
+    let r=read.root()
+    let log=LeLog { options:move options }
+    let hash=cad_str(r,"sha256")
+    let expected=cad_str(a,"sha256")
+    if hash!=expected { le_report(mut log,"edit-hash","The read is of the bytes $hash, not the $expected the edit was planned on") }
+    let v=cad_str(r,"version","AC1032")
+    if v!="AC1032" { le_report(mut log,"edit-format","The file is of the format $v, and an edit writes only the 2018 format, AC1032") }
+    let plan=le_steps(edit,r)?
+    if plan.xrefs {
+        let alone="An edit that gives an xref a new path holds nothing else: put the new paths in an edit of their own, and the other changes in another"
+        for i in 0..plan.steps.len() { if plan.steps[i].kind!="xref" { le_change_report(mut log,"edit-xref",alone,i) } }
+        if plan.extra || a.get("revision").is_some() { le_report(mut log,"edit-xref",alone) }
+        else if plan.prior { le_report(mut log,"edit-xref","The file holds the additions of an earlier edit named ${std.json.encode(cad_str(a,"name"))}, which an edit of that name replaces, and an edit that gives an xref a new path holds nothing else: give it a name of its own") }
+        if cad_count(a,"sheets")>0 { le_report(mut log,"edit-xref","An edit that gives an xref a new path names no sheets: the new path is checked in the file's bytes, and tsdraft draws no picture for it. Render the written copy to look at it") }
+    }
+    if cad_field(r,"model").get("entities").is_none() {
+        le_report(mut log,"edit-missing","The read has no geometry, so it holds no entity an edit can name")
+        return log.finish()?
+    }
+    let index=le_index(r)?
+    if !log.options.ink.is_empty() {
+        let faces=read_json(log.options.ink)?
+        le_ink(mut index,faces.root())?
+        if a.get("revision").is_some() { fail drawing_error("Measured revision requires a full preview") }
+    }
+    le_reach(a,r,index,mut plan,mut log)?
+    le_statements(a,r,index,plan,mut log)?
+    if writing {
+        if log.errors==0 { rw_check_additions(a,r,index,plan,mut log)? }
+    } else { le_additions(a,r,index,plan,mut log)? }
+    log.finish()?
+}
