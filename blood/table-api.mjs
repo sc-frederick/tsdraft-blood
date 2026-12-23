@@ -134,15 +134,21 @@ export function tableAPI(call) {
       blocks,
       layers: [{ name: "0", color: 7 }],
     };
+
     let bytes = snapshot(request);
 
     // The normal snapshot refuses attached metrics. Guard the list
     // separately before copying the style fields and their measurements.
-    if (!bytes && snapshot({styles:textStyles}) && Array.isArray(textStyles) && textStyles.some(textFontOf)) {
+    if (
+      !bytes &&
+      snapshot({ styles: textStyles }) &&
+      Array.isArray(textStyles) &&
+      textStyles.some(textFontOf)
+    ) {
       const faces = liveStyleFaces(textStyles);
 
       if (!faces) return fallback();
-      bytes = snapshot({...request, textStyles: textStyles.map((s) => ({...s})), faces});
+      bytes = snapshot({ ...request, textStyles: textStyles.map((s) => ({ ...s })), faces });
     }
 
     if (!bytes || !Array.isArray(textStyles) || !Array.isArray(blocks) || !valid(table, style))
@@ -173,7 +179,7 @@ export function tableAPI(call) {
         if (textFontOf(font)) {
           // Use the paragraph ABI's cached binary face for individual
           // callbacks. The full grid transfers each face only once.
-          const layout = layoutCellText(paragraphInStyle({value,height:cap,width},font));
+          const layout = layoutCellText(paragraphInStyle({ value, height: cap, width }, font));
 
           return layout.frame[3] - layout.frame[1];
         }
@@ -312,10 +318,12 @@ export function tableAPI(call) {
     if (bytes && styles.some(textFontOf)) {
       // Preserve each callback result even when two cells ask for
       // the same name and the callback supplies different measurements.
-      const faces = styles.length <= 100000 && styles.every((s) => !textFontOf(s) || isString(s.font)) &&
-        editInk(styles.map((s,i) => withFace({name:String(i)},s)));
+      const faces =
+        styles.length <= 100000 &&
+        styles.every((s) => !textFontOf(s) || isString(s.font)) &&
+        editInk(styles.map((s, i) => withFace({ name: String(i) }, s)));
 
-      bytes = faces && snapshot({...data, faces});
+      bytes = faces && snapshot({ ...data, faces });
     }
 
     if (bytes && boxes.every(plainBox)) {
