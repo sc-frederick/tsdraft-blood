@@ -1,0 +1,133 @@
+// An existing destination can contain unrelated and hand-edited files.
+// Never replace its directory. Stage privately on that filesystem, lock
+// out concurrent updates, and make the ownership record visible last.
+namespace tsdraft
+
+priv fn ju_current(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, lock: std.sys.Stat, state: JobUpdate, sources: DevFiles)
+    needs { std.sys.Fs,std.os.Libc,std.sys.Clock } fails { std.os.Errno,DrawingError } {
+    let _ = job_timeout(req)?
+    let latest = pm_directory(root,req.out)?
+    defer std.os.DirFd.close_quiet(move latest)
+    if job_id(latest)?!=state.id || job_stat(dir,JU_LOCK)?.file_id()!=lock.file_id() {
+        fail drawing_error("The output folder or its lock changed during the update")
+    }
+    for path in state.absent {
+        if ju_lookup(root,path)?.is_some() { fail ju_changed(path) }
+    }
+    for owner in state.legacy {
+        if ju_lookup(root,owner.path)?!=.Some(owner.stat) { fail ju_changed(owner.path) }
+    }
+    if sources.mixed { fail drawing_error("An input changed during the update") }
+    for item in sources.entries {
+        if dev_version(item.path)!=item.version { fail drawing_error("Source changed while updating: ${item.path}") }
+    }
+}
+
+priv fn ju_confirm(dir: std.os.DirFd, stage: std.os.DirFd, row: JobChange)
+    needs { std.os.Libc } fails { std.os.Errno,DrawingError } {
+    let parent = pm_directory(dir,row.folder)?
+    defer std.os.DirFd.close_quiet(move parent)
+    if row.parent!=.Some(job_id(parent)?) || ju_stat(parent,row.leaf)?!=row.installed || ju_stat(stage,row.slot)?!=row.backup {
+        fail ju_changed(row.path)
+    }
+}
+
+priv fn ju_apply(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, stage: std.os.DirFd, lock: std.sys.Stat,
+    state: JobUpdate, sources: DevFiles, files: [JobArtifact], mut rows: Vec<JobChange>, mut made: Vec<JobFolder>)
+    needs { std.sys.Fs,std.sys.Clock,std.os.Libc,JobRename } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    for i in 0..rows.len() {
+        if rows[i].index is .Some(index) {
+            rows[i].staged = .Some(ju_stage(stage,rows[i].slot,files,index)?)
+        }
+    }
+    for i in 0..rows.len() {
+        let parent = ju_parent(dir,rows[i].folder,mut made)?
+        defer std.os.DirFd.close_quiet(move parent)
+        rows[i].parent = .Some(job_id(parent)?)
+        if ju_stat(parent,rows[i].leaf)?!=rows[i].prior { fail ju_changed(rows[i].path) }
+    }
+    ju_current(req,root,dir,lock,state,sources)?
+    let last = rows.len()-1
+    for i in 0..last { ju_install(dir,stage,mut rows[i])? }
+    for i in 0..last { ju_confirm(dir,stage,rows[i])? }
+    ju_current(req,root,dir,lock,state,sources)?
+    ju_install(dir,stage,mut rows[last])?
+    ju_confirm(dir,stage,rows[last])?
+}
+
+priv fn ju_reverse(dir: std.os.DirFd, stage: std.os.DirFd, row: JobChange) -> bool
+    needs { std.os.Libc,JobRename } {
+    if !row.done { return true }
+    let parent = pm_directory(dir,row.folder) ?? return false
+    defer std.os.DirFd.close_quiet(move parent)
+    if row.parent!=.Some(job_id(parent) ?? return false) { return false }
+    // A file someone else installed at our destination must survive.
+    if row.staged is .Some(fresh) {
+        let stat = job_stat(parent,row.leaf) ?? return false
+        if !ju_same(fresh,stat) { return false }
+        if row.installed is .Some(held) && stat!=held { return false }
+    }
+    if row.prior.is_some() {
+        if row.backup is .Some(held) && (job_stat(stage,row.slot) ?? return false)!=held { return false }
+        job_rename(stage,row.slot,parent,row.leaf,row.staged.is_some()) ?? return false
+    } else {
+        job_rename(parent,row.leaf,stage,row.slot,false) ?? return false
+    }
+    true
+}
+
+priv fn ju_restore(dir: std.os.DirFd, stage: std.os.DirFd, rows: [JobChange], made: [JobFolder]) -> bool
+    needs { std.os.Libc,JobRename } {
+    let ok = true
+    for n in 0..rows.len {
+        let i = rows.len-1-n
+        if !ju_reverse(dir,stage,rows[i]) { ok=false; continue }
+        if rows[i].staged is .Some(fresh) { job_remove(stage,rows[i].slot,fresh) }
+    }
+    for n in 0..made.len {
+        let item = made[made.len-1-n]
+        let leaf = std.path.file_name(item.path) ?? continue
+        let parent = pm_directory(dir,ju_folder(item.path)) ?? continue
+        defer std.os.DirFd.close_quiet(move parent)
+        job_remove(parent,leaf,item.stat)
+    }
+    ok
+}
+
+priv fn ju_publish(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, state: JobUpdate, sources: DevFiles, files: [JobArtifact], plan: CliRecordPlan)
+    needs { std.sys.Fs,std.sys.Clock,std.os.Libc,JobRename } fails { std.os.Errno,DrawingError,std.sys.IoError } {
+    if job_id(dir)?!=state.id || ju_stat(dir,RECORD_NAME)?!=state.record { fail ju_changed(req.out) }
+    let rows = ju_changes(req,state,files,plan)?
+    let journal: Vec<JobArtifact> = [ju_journal(rows)?]
+    let made: Vec<JobFolder> = []
+    let lock = job_mkdir(dir,JU_LOCK) catch {
+        e => {
+            if e.code==std.os.EEXIST { fail drawing_error("Update already in progress or awaiting recovery: ${req.out}/$JU_LOCK") }
+            fail e
+        }
+    }
+    defer job_remove(dir,JU_LOCK,lock)
+    let stage = job_open(dir,JU_LOCK,lock)?
+    defer std.os.DirFd.close_quiet(move stage)
+    let saved = ju_stage(stage,"journal.jsonl",journal,0)?
+    ju_apply(req,root,dir,stage,lock,state,sources,files,mut rows,mut made) catch {
+        e => {
+            if !ju_restore(dir,stage,rows,made) {
+                fail drawing_error("Output changed during rollback. Recover prior files with ${req.out}/$JU_LOCK/journal.jsonl")
+            }
+            job_remove(stage,"journal.jsonl",saved)
+            fail e
+        }
+    }
+    // The new record is in place. Only remove unchanged backups. Leave
+    // the journal if someone wrote via an open descriptor in the interim.
+    let clean = true
+    for row in rows {
+        if row.backup is .Some(held) {
+            let current = job_stat(stage,row.slot) ?? { clean=false; continue }
+            if current!=held { clean=false; continue }
+            job_remove(stage,row.slot,held)
+        }
+    }
+    if clean { job_remove(stage,"journal.jsonl",saved) }
+}

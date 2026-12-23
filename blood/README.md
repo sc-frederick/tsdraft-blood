@@ -166,7 +166,7 @@ trusted edit program as described below. Both forms can appear together.
   --edit plans/sheets/A101.dxf plans/host.json
 ```
 
-Use a **new output directory** under an existing folder. Plan paths resolve
+By default, use a **new output directory** under an existing folder. Plan paths resolve
 relative to the plan. For `--edit` the resolved source must also match the
 explicit source argument. Keep CAD sources and sheet references inside the
 project, without symlinks. The command never changes an original drawing.
@@ -184,6 +184,24 @@ a limit from 1 to 600000 ms. A failed check, changed input, or conflicting
 destination leaves the new set unpublished. Publication uses an exclusive
 directory rename on Linux or macOS. The limits are 256 edits, 4096 output
 files and 512 MiB of output. Use the npm writer for in-place updates.
+
+To revise **an existing output directory**, add `--update`. Keep the original
+project as input. The writer checks the record against each file it would
+replace or retire. Hand-edited copies, unrecorded files and links block
+replacement. A directory without a record can receive new files at unused
+paths. Unrelated files stay in place. A missing legacy sheet frees its plot
+names only when the writer can confirm its absence inside the project.
+Updates accept up to 32,768 previous picture entries and verify up to
+512 MiB of prior outputs.
+
+An update stages its files under `.tsdraft-update.lock`, exchanges each
+replacement with a backup and installs the record last. Other processes
+can see individual changes before the set is complete. A failed update
+rolls back the files it can still identify. If the process stops midway
+or a concurrent edit prevents rollback, keep the lock directory and its
+backups. Check `journal.jsonl` there for the path and prior SHA-256 of each
+numbered slot before recovering files. A later update refuses to start
+while the lock exists.
 
 Keep external-reference path edits in a separate job. The command checks
 the changed DWG or DXF records and does not draw sheets for a path change.

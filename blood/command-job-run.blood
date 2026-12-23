@@ -20,8 +20,13 @@ priv fn job_fonts(req: JobRequest, job: JobBundle) -> CliProjectFonts needs { st
     cli_project_fonts(req.root,settings,.None)?
 }
 
-priv fn job_run(req: JobRequest) -> str
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError } {
+priv fn job_render(req: JobRequest, root: std.os.DirFd) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError,std.os.Errno } {
+    let state = if req.update {
+        let dir = pm_directory(root,req.out)?
+        defer std.os.DirFd.close_quiet(move dir)
+        ju_start(dir)?
+    } else { JobUpdate { id:job_id(root)? } }
     let job = JobBundle {}
     for input in req.inputs { job_start(req,input,mut job)? }
     let watched = std.mem.replace(mut job.watched,DevFiles {})
@@ -29,6 +34,11 @@ priv fn job_run(req: JobRequest) -> str
     dev_files_include(mut watched,std.mem.replace(mut fonts.sources,DevFiles {}))?
     let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the installed renderer")
     let out = JobOutput { folder,fonts,remaining:job.output_left }
+    if req.update {
+        let dir = pm_directory(root,req.out)?
+        defer std.os.DirFd.close_quiet(move dir)
+        ju_reserve(req,root,dir,job,mut state,mut out.taken)?
+    }
     let left = 2*PLOT_LIMIT
     let room = job.report_left
     for i in 0..job.hosts.len() {
@@ -41,9 +51,22 @@ priv fn job_run(req: JobRequest) -> str
     for item in job.edits { results.push(job_report(req,item,job.hosts,mut limit)?) }
     let rows = dx_array(results)
     out.remaining += 2*PLOT_LIMIT-job.output_left
-    job_record(req,mut out,job.edits,move job.copies)?
+    let fresh = job_record(req,mut out,job.edits,move job.copies)?
     let _ = job_timeout(req)?
-    publish_job(req.out,out.files,watched)?
+    if req.update {
+        let dir = pm_directory(root,req.out)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let plan = ju_plan(req,dir,mut state,watched,out.files,fresh)?
+        let record = std.bytes.Bytes.new()
+        record.push_bytes(plan.text)
+        job_artifact(mut out,RECORD_NAME,move record)?
+        ju_publish(req,root,dir,state,watched,out.files,plan)?
+    } else {
+        let record = std.bytes.Bytes.new()
+        record.push_bytes(fresh)
+        job_artifact(mut out,RECORD_NAME,move record)?
+        publish_job(req.out,out.files,watched)?
+    }
     move rows
 }
 
@@ -54,10 +77,13 @@ priv fn job_command(args: [str]) -> u8
         let req = job_request(args)?
         report.text("root",req.root)
         report.text("out",req.out)
-        let results = job_run(req)?
+        let root = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        let results = job_render(req,root)?
         report.put("results",results)
         ""
     } catch {
+        std.os.Errno { code } => std.sys.io_of(code,"write-job").kind.message()
         DrawingError { message } => message
         std.sys.IoError { path,kind } => "$path: ${kind.message()}"
     }
