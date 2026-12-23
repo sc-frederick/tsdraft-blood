@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDrawing, toDXF, toSVG } from "../src/index.ts";
+import permit from "../examples/plan-set/set.ts";
 import { checkDrawingRead } from "./check-drawing-read.mjs";
 
 const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
@@ -41,6 +42,21 @@ assert.equal(run(["preview", "-"], run(["example"])), toSVG(plate.build()));
 run(["preview", "-"], run(["example"]).slice(0, -9), 1);
 
 assert.match(run(["--help"]), /R12/);
+
+assert.equal(run(["shape", "-"], JSON.stringify(permit)), "");
+
+assert.equal(run(["shape", "-"], JSON.stringify(plate.build())), "");
+
+for (const bad of [
+  "{}",
+  "{",
+  "[]",
+  Buffer.from([255]),
+  '{"format":1}',
+  '{"format":0,"entites":[]}',
+]) {
+  run(["shape", "-"], bad, 1);
+}
 
 run(["unknown"], "", 2);
 

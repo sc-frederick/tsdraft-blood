@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+node generate-model.mjs --check
 blood test
 blood test --engine native
 blood check

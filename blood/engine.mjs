@@ -11,6 +11,7 @@ import { readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { objectReader } from "./object-read.mjs";
+import { modelAPI } from "./model.mjs";
 import { geometryAPI } from "./geometry.mjs";
 import { layoutWithCodes, measured } from "../src/paragraphs.ts";
 import { paragraphAPI } from "./paragraph.mjs";
@@ -29,6 +30,7 @@ export const symbols = [
   "tsdraft_decompress_stored",
   "tsdraft_dxf_r12",
   "tsdraft_drawing_r12",
+  "tsdraft_model",
   "tsdraft_geometry",
   "tsdraft_curves",
   "tsdraft_object_read",
@@ -129,6 +131,7 @@ export function createEngine(call) {
 
   return {
     ...tsdraft,
+    ...modelAPI(call),
     ...geometryAPI(call),
     ...curvesAPI(call),
     ...measureAPI(call),

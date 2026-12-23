@@ -17,6 +17,7 @@ import { checkEditDXF } from "./check-edit-dxf.mjs";
 import { checkQuick } from "./check-quick.mjs";
 import { checkDXFRead } from "./check-dxf-read.mjs";
 import { checkSVGParser } from "./check-svg-parser.mjs";
+import { checkModel } from "./check-model.mjs";
 import { checkGeometry } from "./check-geometry.mjs";
 import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
@@ -47,6 +48,7 @@ for (const engine of engines) {
   await checkEditDXF(engine);
   await checkDXFRead(engine);
   checkSVGParser(engine);
+  checkModel(engine);
   checkGeometry(engine);
   checkMeasure(engine);
   checkDecode(engine);
