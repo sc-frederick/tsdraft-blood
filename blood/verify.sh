@@ -20,6 +20,8 @@ blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
 node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
 node check-builder-permit.mjs dist/author
+blood build tsdraft.reader.main --dev -o dist/reader
+node check-reader-sdk.mjs dist/reader
 node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
@@ -53,6 +55,7 @@ node check-preview.mjs dist/tsdraft-blood --live
 node check-callouts.mjs dist/tsdraft-blood --examples
 node check-rewrite-dxf.mjs dist/tsdraft-blood
 node check-rewrite-dwg.mjs dist/tsdraft-blood
+node check-rewrite-scope.mjs dist/tsdraft-blood
 node check-raster.mjs
 node check-compression.mjs
 node check-engine.mjs

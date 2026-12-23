@@ -187,11 +187,40 @@ try {
     { ...noop, statements: [{ kind: "change", handle: circle, changes: { layer: "MISSING" } }] },
     "absent layer",
   );
-  reject(
-    input,
-    { ...noop, statements: [{ kind: "erase", handles: [text, text] }] },
-    "repeated erasure",
+  compare("one erase with repeated handle", (q) => q.erase(text, text));
+  compare("one move with repeated aliases", (q) =>
+    q.move([circle, "0" + circle, circle.toLowerCase()], { by: [2, -3] }),
   );
+
+  for (const [label, fn] of [
+    ["repeated copy", (q) => q.copy([circle, circle], { by: [10, 0] })],
+    [
+      "overlapping change",
+      (q) => {
+        q.change(text, { text: "X" });
+        q.move([text], { by: [1, 0] });
+      },
+    ],
+    [
+      "overlapping layer",
+      (q) => {
+        q.layer("OUTLINE", { on: false });
+        q.layer("outline", { plot: false });
+      },
+    ],
+    [
+      "overlapping deletion",
+      (q) => {
+        q.erase(circle);
+        q.erase(circle);
+      },
+    ],
+  ]) {
+    const plan = edit(fn);
+    assert.throws(() => editDWG(input, plan, read));
+    reject(input, plan, label);
+  }
+
   reject(
     input,
     {
@@ -339,6 +368,12 @@ try {
     q.layout("C-101", (sheet) => sheet.layer("0", () => sheet.line([1, 2], [4, 5])));
   });
   const vp = plan.read.layouts[0].viewports[0].handle;
+  plan.compare("translate viewport", (q) => q.move([vp], { by: [1.25, -2.5] }));
+  reject(
+    toDWG(site),
+    plan.edit((q) => q.move([vp], { scale: 2, about: [1, 2] })),
+    "scale viewport",
+  );
   plan.compare("viewport changes", (q) =>
     q.viewport(vp, { center: [32, 12], twist: 15, ratio: 0.05, on: false, freeze: ["C-PROP"] }),
   );

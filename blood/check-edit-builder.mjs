@@ -46,8 +46,17 @@ function sheet() {
 
 export function checkEditBuilder(call) {
   const ops = [];
+  const revisions = [];
 
   const api = editBuilderAPI((symbol, input, capacity, optional) => {
+    if (symbol === "tsdraft_revision_kit") {
+      const bytes = call(symbol, input, capacity, optional);
+
+      if (bytes?.length > 4) revisions.push(JSON.parse(decoder.decode(input)).op);
+
+      return bytes;
+    }
+
     assert.equal(symbol, "tsdraft_edit_builder");
     const reply = call(symbol, input, capacity, optional);
 
@@ -229,6 +238,7 @@ export function checkEditBuilder(call) {
   assert.ok(rev.additions.model.length);
 
   assert.equal(rev.revision.number, "2");
+  assert.deepEqual(revisions, ["revision", "cloud", "plans"]);
 
   const { read: dwg } = readDWGBytes(
     readFileSync(new URL("../test/workshop.dwg", import.meta.url)),

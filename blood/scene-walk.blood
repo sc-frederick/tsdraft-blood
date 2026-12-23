@@ -1,0 +1,110 @@
+namespace tsdraft
+
+priv fn scene_child(e: std.json.DocNode, record: std.json.DocNode, s: Scene, l: SceneLook, at: ScenePlace,
+    layer: SceneLayer, color: str, b: CadBlock, origin: GeoPoint, scale: GeoPoint, angle: f64,
+    relative: bool) -> ScenePlace fails { DrawingError } {
+    if scale.x == 0.0 || scale.y == 0.0 { fail drawing_error("Collapsed SVG insert scale") }
+    let m = cad_matrix(origin,scale,angle,b.base)
+    let child = ScenePlace { matrix: scene_compose(at.matrix,m), depth: at.depth+1, layer: layer.clone(),
+        block: color.clone(), prefix: at.prefix.clone(), layer_prefix: at.layer_prefix.clone() }
+    if l.transparency {
+        // Generated table and leader placements draw their symbols opaque.
+        if cad_str(e,"kind") == "insert" { child.alpha = scene_alpha(e,at) }
+        child.held = !b.xref && s.plan.leader_owners.contains(b.record)
+    }
+    child.line = layer.line.clone()
+    child.weight = layer.weight
+    let biggest = scale.x.abs().max(scale.y.abs())
+    child.figures = at.figures*(if relative { biggest/scale.x.abs().min(scale.y.abs()) } else { biggest })
+    child.calls = at.calls
+    if !b.xref {
+        child.owner = b.record.clone()
+        child.cells = s.reading && cad_bool(record,"_cells")
+        child.source = at.source
+    }
+    child
+}
+
+priv fn scene_attributes(mut pass: ScenePass,e: std.json.DocNode,record: std.json.DocNode,s: Scene,l: SceneLook,
+    child: ScenePlace,base: GeoPoint,origin: GeoPoint,scale: GeoPoint,angle: f64,parent: CadMatrix,mut bounds: GeoBox) fails { DrawingError } {
+    let defs = cad_field(record, "attributes")
+    let attrs = defs.elems()
+    while attrs.next(defs) is .Some(attr) {
+        let used = scene_layer(s, cad_str(attr, "layer"), child)?
+        if used.off || used.frozen || l.frozen.contains(author_key(used.name)) { continue }
+        let tag = cad_str(attr, "tag")
+        let value = cad_str(cad_field(e, "attributes"), tag, cad_str(attr, "value"))
+        let part = "data-layer=\"${scene_xml(used.name)}\""
+        let attr_pen = scene_pen(attr, l, used, child)?
+        let t = cad_text(attr, s.plan, move value)?
+        let drawn = if cad_str(attr,"kind") == "paragraph" {
+            scene_attribute(attr,move t,s.plan,base,origin,scale,angle,parent,l,attr_pen,part,mut bounds)?
+        } else { scene_text(t,s.plan,child.matrix,l,attr_pen.color,part,mut bounds)? }
+        if !l.measure { scene_push(mut pass, "\n${l.indent}  $drawn")?; pass.count += 1 }
+    }
+}
+
+priv struct ScenePause {
+    priv before: std.json.DocElems
+    priv after: std.json.DocElems
+    priv index: u64
+    priv own: GeoBox
+}
+
+priv struct SceneEntry {
+    priv k: u64
+    priv saved: ScenePause
+    priv child: ScenePlace
+    priv through: bool
+    priv clipped: bool
+}
+
+priv fn scene_record(root: std.json.DocNode, s: Scene, k: u64) -> std.json.DocNode from { root } fails { DrawingError } {
+    let cursor = s.plan.blocks[k].cursor
+    cursor.next(root) ?? fail drawing_error("Missing block definition")
+}
+
+// Resume the parent just after an insert, retaining its local geometry
+// box. Descendants already contribute to the same world-space union.
+// Only the caller owns the outer group and any read-picture fragments.
+priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+    layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, mut box: GeoBox,
+    twice: bool = false) fails { DrawingError } {
+    let blocks = cad_field(root,"blocks")
+    let stack: Vec<SceneEntry> = []
+    let resume: Option<ScenePause> = .None
+    while true {
+        let next = if stack.is_empty() {
+            scene_chunk(mut pass,root,space,s,layer_root,layer_scene,refs,library,l,at,mut box,twice,resume,true)?
+        } else {
+            let frame = stack[stack.len()-1]
+            let record = scene_record(blocks,s,frame.k)?
+            if frame.through {
+                scene_chunk(mut pass,root,record,s,layer_root,layer_scene,refs,library,l,frame.child,mut box,false,resume,true)?
+            } else {
+                scene_chunk(mut pass,root,record,s,root,s,refs,library,l,frame.child,mut box,false,resume,false)?
+            }
+        }
+        if next is .Some(entry) {
+            if stack.len() >= s.plan.blocks.len() { fail drawing_error("Cyclic SVG block reference") }
+            stack.push(move entry)
+            resume = .None
+            continue
+        }
+        let done = stack.pop() ?? return
+        let record = scene_record(blocks,s,done.k)?
+        if cad_count(record,"attributes") > 0 {
+            let caller = if stack.is_empty() { space } else { scene_record(blocks,s,stack[stack.len()-1].k)? }
+            let matrix = if stack.is_empty() { at.matrix } else { stack[stack.len()-1].child.matrix }
+            let cursor = done.saved.before
+            let e = cursor.next(cad_field(caller,"entities")) ?? fail drawing_error("Missing insert")
+            scene_attributes(mut pass,e,record,s,l,done.child,s.plan.blocks[done.k].base,cad_point(e,"at"),
+                cad_point(e,"scale",1.0),cad_num(e,"rotation"),matrix,mut box)?
+        }
+        if done.clipped {
+            let clip = pass.read.clips.pop() ?? fail drawing_error("Missing insert clip")
+            pass.read.vertices -= clip.points.len()
+        }
+        resume = .Some(move done.saved)
+    }
+}

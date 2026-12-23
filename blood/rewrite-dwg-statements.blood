@@ -37,21 +37,48 @@ priv fn rw_dwg_named(db:DwDb,kind:str,name:str) -> u64 fails { DrawingError } {
     fail drawing_error("Missing DWG $kind $name")
 }
 
-priv fn rw_dwg_allowed(db:DwDb,ed:RwDwgEdit,i:u64) -> u64 fails { DrawingError } {
+priv fn rw_dwg_space_owner(r:DwValue) -> bool {
+    let name=r.s("name").ascii_upper_str()
+    name=="*MODEL_SPACE" || name.starts_with("*PAPER_SPACE")
+}
+
+// Changing a definition affects all of its instances. Check both the
+// block's list and the independently counted INSERTs, including nested
+// ones the public model and layouts would not show.
+priv fn rw_dwg_local(db:DwDb,ed:RwDwgEdit,parent:u64) -> bool fails { DrawingError } {
+    let block=db.records[parent]
+    let name=block.s("name")
+    if name.is_empty() || name.starts_with("*") || name.contains("|") || block.n("anonymous")!=0.0 ||
+       block.n("isXref")!=0.0 || block.n("noXDictionary")!=1.0 || !block.list("eed").is_empty() ||
+       block.list("inserts").len()!=ed.uses[parent] || ed.uses[parent]>1 { return false }
+    if ed.uses[parent]==0 { return true }
+    let i=db.lookup(block.list("inserts")[0].x)?
+    let ref=db.records[i]
+    ref.key=="INSERT" && ref.n("block")==block.n("handle") && ed.owners[i]<db.records.len() &&
+        rw_dwg_space_owner(db.records[ed.owners[i]])
+}
+
+priv fn rw_dwg_allowed(db:DwDb,ed:RwDwgEdit,i:u64,inside:bool=false) -> u64 fails { DrawingError } {
     let parent=ed.owners[i]
     if parent>=db.records.len() { fail drawing_error("DWG target is not a space entity") }
     let owner=db.records[parent]
-    let name=owner.s("name").ascii_upper_str()
-    if !(name=="*MODEL_SPACE" || name.starts_with("*PAPER_SPACE")) {
-        fail drawing_error("Unsupported edit inside DWG block $name")
-    }
     let r=db.records[i]
+    if !rw_dwg_space_owner(owner) {
+        if !inside || r.n("entityMode")!=0.0 || r.n("owner")!=owner.n("handle") || !rw_dwg_local(db,ed,parent)? {
+            fail drawing_error("Unsupported edit inside DWG block")
+        }
+        match r.key {
+            "LINE" | "LWPOLYLINE" | "CIRCLE" | "ARC" | "POINT" | "ELLIPSE" | "TEXT" | "MTEXT" => {}
+            _ => fail drawing_error("Unsupported DWG block entity")
+        }
+    }
     if r.n("invisible")!=0.0 || r.n("reactorCount")!=0.0 || r.n("noXDictionary")!=1.0 ||
        r.n("hasGraphics")!=0.0 || r.n("hasDataStoreData")!=0.0 {
         fail drawing_error("Unsupported DWG entity dependencies")
     }
     let layer=db.object(r.n("layer"))?
-    if layer.key!="LAYER" || (layer.bits("values")&8)!=0 { fail drawing_error("DWG layer missing or locked") }
+    // The reference reports a locked source as a warning and preserves its lock.
+    if layer.key!="LAYER" || layer.s("name").contains("|") { fail drawing_error("Missing or external DWG layer") }
     parent
 }
 
@@ -71,6 +98,11 @@ priv fn rw_dwg_erase(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,i:u64,parent:u64) f
     ed.changed.insert(i,[])
 }
 
+priv fn rw_dwg_select(mut ed:RwDwgEdit,i:u64) fails { DrawingError } {
+    if ed.selected.contains(i) { fail drawing_error("Overlapping DWG edits") }
+    ed.selected.insert(i,1)
+}
+
 priv fn rw_dwg_statement(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,s:std.json.DocNode) fails { DrawingError } {
     let kind=rw_dwg_str(s,"kind")?
     if kind=="layer" || kind=="change" || kind=="viewport" || kind=="xref" || kind=="vertices" {
@@ -79,13 +111,30 @@ priv fn rw_dwg_statement(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,s:std.json.DocN
     }
     let list=s.get("handles") ?? fail drawing_error("Missing edit handles")
     if !list.is_array() || list.len()==0 { fail drawing_error("Expected DWG edit targets") }
+    let seen:std.BTreeSet<u64> = std.BTreeSet.new()
     let it=list.elems()
     while it.next(list) is .Some(v) {
         let handle=v.as_str() ?? fail drawing_error("Expected DWG handle")
         let i=rw_dwg_lookup(db,handle)?
-        let parent=rw_dwg_allowed(db,ed,i)?
-        if ed.selected.contains(i) { fail drawing_error("Overlapping DWG edits") }
-        ed.selected.insert(i,1)
+        // A repeated name within a selection reaches one object. A copy
+        // must name it exactly once, as in edit/lint.ts.
+        if !seen.insert(i) {
+            if kind=="copy" { fail drawing_error("Duplicate DWG copy source") }
+            continue
+        }
+        let parent=rw_dwg_allowed(db,ed,i,kind!="copy")?
+        rw_dwg_select(mut ed,i)?
+        if db.records[i].key=="VIEWPORT" {
+            if kind!="move" { fail drawing_error("Unsupported DWG viewport operation") }
+            rw_dwg_view_target(db,ed,i)?
+            let t=rw_dwg_transform(s,kind)?
+            if t.mirror || t.turn!=0.0 || t.scale!=1.0 || db.records[i].n("clipBoundary")!=0.0 {
+                fail drawing_error("Expected translation of an unclipped DWG viewport")
+            }
+            let j=rw_dwg_touch(mut ed,db,c,i)?
+            rw_dwg_place(mut ed.touched[j].value,t,"center")?
+            continue
+        }
         if kind=="erase" { rw_dwg_erase(mut ed,db,c,i,parent)? }
         else { rw_dwg_move(mut ed,db,c,s,i,parent,kind)? }
     }

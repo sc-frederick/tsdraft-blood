@@ -58,6 +58,8 @@ import { pngInputAPI } from "./png-input.mjs";
 import { sheetPreviewAPI } from "./sheet-preview.mjs";
 import { briefAPI } from "./brief.mjs";
 import { cliPlanAPI } from "./cli-plan.mjs";
+import { revisionKitAPI } from "./revision-kit.mjs";
+import { cliFontsAPI } from "./cli-fonts.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -115,6 +117,8 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_cli_fonts",
+  "tsdraft_revision_kit",
   "tsdraft_cli_plan",
   "tsdraft_brief",
   "tsdraft_sheet_preview",
@@ -196,6 +200,7 @@ export function createEngine(call) {
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
   const author = authorAPI(call);
+  const preview = previewAPI(call, tsdraft);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
   const output = liveOutput(call, plots.deflatePDF);
@@ -240,9 +245,11 @@ export function createEngine(call) {
     ...lintAPI(call),
     ...reviewAPI(call, tsdraft),
     ...readOperations(call, tsdraft),
-    ...previewAPI(call, tsdraft),
+    ...preview,
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...cliFontsAPI(call),
+    ...revisionKitAPI(call),
     ...cliPlanAPI(call),
     ...briefAPI(call),
     ...sheetPreviewAPI(call),
@@ -252,7 +259,7 @@ export function createEngine(call) {
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...pictureAPI(call),
-    ...editBuilderAPI(call, author.DrawingBuilder),
+    ...editBuilderAPI(call, author.DrawingBuilder, preview.editedRead),
     ...additionsAPI(call),
     ...copyAPI(call),
     ...cliOptionsAPI(call),

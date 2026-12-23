@@ -52,6 +52,7 @@ priv struct ScenePlace {
     priv held: bool = false
     priv matrix: CadMatrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
     priv depth: u64 = 0
+    priv calls: u64 = 0
     priv layer: SceneLayer = SceneLayer {}
     priv block: str = ""
     // Resource keys follow the full attachment path. CAD layer names
@@ -341,21 +342,12 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
     let b = s.plan.blocks[k]
     let cursor = b.cursor
     let record = cursor.next(cad_field(root, if b.xref { "xrefs" } else { "blocks" })) ?? root
-    if at.depth >= 64 { fail drawing_error("SVG insert recursion limit at $name") }
+    // Xrefs and generated symbols invoke another renderer. Ordinary
+    // nested blocks use the heap stack in scene_entities.
+    if at.calls >= 64 { fail drawing_error("SVG insert recursion limit at $name") }
     let path = cad_str(record, "path")
-    if scale.x == 0.0 || scale.y == 0.0 { fail drawing_error("Collapsed SVG insert scale") }
-    let m = cad_matrix(origin,scale,angle,b.base)
-    let child = ScenePlace { matrix: scene_compose(at.matrix,m), depth: at.depth+1, layer: layer.clone(),
-        block: color.clone(), prefix: at.prefix.clone(), layer_prefix: at.layer_prefix.clone() }
-    if l.transparency {
-        // Generated table and leader placements draw their symbols opaque.
-        if cad_str(e,"kind") == "insert" { child.alpha = scene_alpha(e,at) }
-        child.held = !b.xref && s.plan.leader_owners.contains(b.record)
-    }
-    child.line = layer.line.clone()
-    child.weight = layer.weight
-    let biggest = scale.x.abs().max(scale.y.abs())
-    child.figures = at.figures*(if pass.relative { biggest/scale.x.abs().min(scale.y.abs()) } else { biggest })
+    let child = scene_child(e,record,s,l,at,layer,color,b,origin,scale,angle,pass.relative)?
+    child.calls += 1
     let start = pass.body.len()+1+l.indent.len()
     if top && !l.measure {
         let xref = if b.xref { " data-xref=\"${scene_xml(path)}\"" } else { "" }
@@ -389,25 +381,8 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
             }
         }
     } else {
-        child.owner = b.record.clone()
-        child.cells = s.reading && cad_bool(record,"_cells")
-        child.source = at.source
         scene_entities(mut pass,root,record,s,layer_root,layer_scene,refs,library,l,child,mut bounds)?
-        let defs = cad_field(record, "attributes")
-        let attrs = defs.elems()
-        while attrs.next(defs) is .Some(attr) {
-            let used = scene_layer(s, cad_str(attr, "layer"), child)?
-            if used.off || used.frozen || l.frozen.contains(author_key(used.name)) { continue }
-            let tag = cad_str(attr, "tag")
-            let value = cad_str(cad_field(e, "attributes"), tag, cad_str(attr, "value"))
-            let part = "data-layer=\"${scene_xml(used.name)}\""
-            let attr_pen = scene_pen(attr, l, used, child)?
-            let t = cad_text(attr, s.plan, move value)?
-            let drawn = if cad_str(attr,"kind") == "paragraph" {
-                scene_attribute(attr,move t,s.plan,b.base,origin,scale,angle,at.matrix,l,attr_pen,part,mut bounds)?
-            } else { scene_text(t,s.plan,child.matrix,l,attr_pen.color,part,mut bounds)? }
-            if !l.measure { scene_push(mut pass, "\n${l.indent}  $drawn")?; pass.count += 1 }
-        }
+        scene_attributes(mut pass,e,record,s,l,child,b.base,origin,scale,angle,at.matrix,mut bounds)?
     }
     if clipped {
         let clip = pass.read.clips.pop() ?? fail drawing_error("Missing insert clip")
@@ -419,9 +394,9 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
     }
 }
 
-priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
     layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, mut box: GeoBox,
-    twice: bool = false) fails { DrawingError } {
+    twice: bool, resume: Option<ScenePause>, through: bool) -> Option<SceneEntry> fails { DrawingError } {
     let list = cad_field(space, "entities")
     let entities = list.elems()
     let index: u64 = 0
@@ -430,6 +405,11 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
     // The reference box is the union of the block's own geometry in
     // local coordinates. Each nested insert uses its composed transform.
     let own = cad_empty()
+    if resume is .Some(saved) {
+        entities = saved.after
+        index = saved.index
+        own = saved.own
+    }
     if top && l.measure {
         pass.relative = !cad_field(cad_field(root,"pointStyle"),"size").is_number()
         pass.boxes.reserve(list.len())
@@ -450,6 +430,7 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
                 continue
             }
         }
+        let before = entities
         let .Some(e) = entities.next(list) else { break }
         let i = index
         index += 1
@@ -504,6 +485,13 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
             let origin = cad_point(e,"at")
             let scale = cad_point(e,"scale",1.0)
             let angle = cad_num(e,"rotation")
+            if !top && !track && !s.plan.blocks[k].xref {
+                let record = scene_record(cad_field(root,"blocks"),s,k)?
+                let child = scene_child(e,record,s,l,at,layer,pen.color,s.plan.blocks[k],origin,scale,angle,pass.relative)?
+                let clipped = pass.read.enabled && l.view && !l.table.is_empty() && rp_clip(mut pass.read,e,child.matrix)
+                let saved = ScenePause { before, after: entities, index, own }
+                return .Some(SceneEntry { k, saved, child: move child, clipped, through: through && layer_name == "0" })
+            }
             if !top && layer_name == "0" {
                 scene_insert(mut pass,root,e,s,layer_root,layer_scene,refs,library,l,at,layer,pen.color,mark,k,name,origin,scale,angle,mut bounds)?
             } else {
@@ -586,6 +574,7 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
         pass.read.fragments = rp_array(run.parts)
     }
     if !top { scene_corners(at.matrix,own,mut box)? }
+    .None
 }
 
 /// Render a checked format-0 drawing, optionally selecting a named paper layout.

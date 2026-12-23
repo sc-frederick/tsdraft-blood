@@ -1,0 +1,203 @@
+// Build an edit transaction from a full read. A builder has no mutable
+// access to the source. Even a failed rewrite leaves that source intact.
+namespace tsdraft
+
+pub struct EditOptions {
+    /// Override only for a source with INSUNITS zero.
+    pub units: Option<str> = .None
+    pub ratio: Option<f64> = .None
+}
+
+pub struct DrawingEdit {
+    priv plan: std.json.Doc
+}
+
+pub struct EditBuilder {
+    priv header: DxJson
+    priv units: str
+    priv held: Set<str> = Set.new()
+    priv sheets: Map<str,str> = Map.new()
+    priv statements: Vec<str> = []
+    priv additions: str = ""
+    priv handles: u64 = 0
+    priv size: u64 = 0
+}
+
+priv fn sdk_edit_source(r: ReadDrawing) fails { DrawingError } {
+    sdk_require_geometry(r)?
+    let root = r.data.root()
+    if root.get("only").is_some() { fail drawing_error("An edit needs an unfiltered read") }
+    if cad_str(root,"version") != "AC1032" { fail drawing_error("Editing requires an R2018 source (AC1032)") }
+}
+
+pub fn ReadDrawing.edit(r: ReadDrawing, name: str, options: EditOptions = EditOptions {}) -> EditBuilder fails { DrawingError } {
+    sdk_edit_source(r)?
+    if name.len() > 64 { fail drawing_error("Edit names take at most 64 letters, digits, - and _") }
+    let root = r.data.root()
+    let code = sdk_count(cad_field(root,"header"),"insunits")
+    let e = EditBuilder { header:DxJson {}, units:sdk_units(code) }
+    e.header.put("format","0")
+    e.header.text("file",r.file)
+    e.header.text("sha256",r.sha256())
+    e.header.text("name",name)
+    if options.units is .Some(unit) {
+        if code != 0 { fail drawing_error("The file already states its units") }
+        author_choice("units",unit,["in","ft","mm","cm","m"])?
+        e.units = unit.clone()
+        e.header.text("units",unit)
+    }
+    if options.ratio is .Some(ratio) { e.header.put("ratio",author_number(ratio)?) }
+    let problems: Vec<str> = []
+    let header = read_json(e.header.json())?
+    edit_header(header.root(),mut problems)
+    if !problems.is_empty() { fail drawing_error(problems[0]) }
+    // Braces and the empty statements array, including the leading comma.
+    e.size = e.header.fields.len()+18
+    for table in ["layers","linetypes","textStyles","blocks","dimensionStyles","leaderStyles","tableStyles","layouts"] {
+        let list = cad_field(root,table)
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            let actual = cad_str(row,"name")
+            let key = author_record_key(table,actual)
+            if table == "layouts" {
+                if e.sheets.contains(key) { fail drawing_error("Ambiguous layout name") }
+                e.sheets.insert(move key,move actual)
+            } else { let _ = e.held.insert(move key) }
+        }
+    }
+    move e
+}
+
+pub fn DrawingEdit.json(e: DrawingEdit) -> [u8] from { e } { e.plan.raw() }
+
+/// Consume this transaction and validate the complete, reusable edit.
+pub fn EditBuilder.build(move e: EditBuilder) -> DrawingEdit from {} fails { DrawingError } {
+    let text = "{${e.header.fields},\"statements\":${dx_array(e.statements)}"
+    if !e.additions.is_empty() { text.push(",\"additions\":"); text.push(e.additions) }
+    text.push("}")
+    if text.len() > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    let plan = std.json.Doc.new()
+    sdk_checked_plan(mut plan,text)?
+    DrawingEdit { plan:move plan }
+}
+
+priv fn sdk_checked_plan(mut plan: std.json.Doc, text: str) fails { DrawingError } {
+    plan.parse_into_with(text,std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { .. } => fail drawing_error("Invalid edit")
+    }
+    edit_validate(plan)?
+}
+
+priv fn sdk_same_source(r: ReadDrawing, e: DrawingEdit) fails { DrawingError } {
+    sdk_edit_source(r)?
+    if cad_str(e.plan.root(),"file") != r.file { fail drawing_error("The edit names a different source file") }
+    if cad_str(e.plan.root(),"sha256") != r.sha256() { fail drawing_error("The source bytes changed after this edit was planned") }
+}
+
+pub fn ReadDrawing.lint_edit(r: ReadDrawing, e: DrawingEdit) -> Vec<ReadDiagnostic> fails { DrawingError } {
+    sdk_same_source(r,e)?
+    sdk_diagnostics(lint_edit_model(e.plan,r.data)?)?
+}
+
+/// Lint against this snapshot, then let the native editor verify the
+/// original bytes again before applying any statement.
+pub fn ReadDrawing.apply(r: ReadDrawing, e: DrawingEdit) -> Vec<u8> fails { DrawingError } {
+    let issues = r.lint_edit(e)?
+    for issue in issues {
+        if issue.severity == "error" { fail drawing_error(issue.message) }
+    }
+    let written = edit_checked_file(r.source,e.plan,r.dwg)?
+    written.into_vec()
+}
+
+priv fn sdk_statement(mut e: EditBuilder, op: str, handles: [str], mut request: DxJson,
+    extra: u64 = 0) fails { DrawingError } {
+    if e.statements.len() >= 100000 { fail drawing_error("An edit takes at most 100000 statements") }
+    let total = e.handles+handles.len()+extra
+    if total > EDIT_HANDLES { fail drawing_error("Edit exceeds the handle and vertex budget") }
+    if op != "layer" && op != "xref" {
+        if handles.is_empty() { fail drawing_error("An edit needs a target handle") }
+        let list = "["
+        for h in handles {
+            if dx_handle(h).is_empty() { fail drawing_error("Expected a handle of 1 to 16 hexadecimal digits") }
+            if list.len() > 1 { list.push(",") }
+            list.push(std.json.encode(h))
+        }
+        list.push("]")
+        request.put("handles",list)
+    }
+    if request.fields.len() > 33554432 { fail drawing_error("Edit statement exceeds the input limit") }
+    let input = read_json(request.json())?
+    let result = read_json(eb_statement(input.root(),op)?)?
+    if result.root().get("problem") is .Some(why) { fail drawing_error(why.as_str() ?? "Invalid edit statement") }
+    let node = result.root().get("statement") ?? fail drawing_error("Missing edit statement")
+    let item = standard_raw(node)
+    let size = e.size+item.len()+if e.statements.is_empty() { 0 } else { 1 }
+    if size > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    e.statements.push(move item)
+    e.handles = total
+    e.size = size
+}
+
+pub struct EditTransform {
+    pub by: Option<Point> = .None
+    pub about: Option<Point> = .None
+    pub rotate: Option<f64> = .None
+    pub scale: Option<f64> = .None
+    pub mirror: Option<(Point,Point)> = .None
+}
+
+priv fn sdk_transform(mut e: EditBuilder, op: str, handles: [str], t: EditTransform) fails { DrawingError } {
+    let x = DxJson {}
+    if t.by is .Some(by) { x.put("by",author_point(by)?) }
+    if t.about is .Some(about) { x.put("about",author_point(about)?) }
+    if t.rotate is .Some(angle) { x.put("rotate",author_number(angle)?) }
+    if t.scale is .Some(s) { x.put("scale",author_number(s)?) }
+    if t.mirror is .Some(line) { x.put("mirror",sdk_pair(line.0,line.1)?) }
+    let request = DxJson {}
+    request.put("transform",x.json())
+    sdk_statement(mut e,op,handles,mut request)?
+}
+
+pub fn EditBuilder.translate(mut e: EditBuilder, handles: [str], by: Point) fails { DrawingError } {
+    e.transform(handles,EditTransform { by:.Some(by) })?
+}
+
+pub fn EditBuilder.transform(mut e: EditBuilder, handles: [str], t: EditTransform) fails { DrawingError } {
+    sdk_transform(mut e,"move",handles,t)?
+}
+
+pub fn EditBuilder.duplicate(mut e: EditBuilder, handles: [str], t: EditTransform) fails { DrawingError } {
+    sdk_transform(mut e,"copy",handles,t)?
+}
+
+pub fn EditBuilder.erase(mut e: EditBuilder, handles: [str]) fails { DrawingError } {
+    let request = DxJson {}
+    sdk_statement(mut e,"erase",handles,mut request)?
+}
+
+pub fn EditBuilder.stretch(mut e: EditBuilder, handles: [str], a: Point, b: Point, by: Point) fails { DrawingError } {
+    let s = DxJson {}
+    s.put("window",sdk_pair(a,b)?)
+    s.put("by",author_point(by)?)
+    let request = DxJson {}
+    request.put("stretch",s.json())
+    sdk_statement(mut e,"stretch",handles,mut request)?
+}
+
+pub fn EditBuilder.vertices(mut e: EditBuilder, handle: str, points: [Point],
+    bulges: Vec<f64> = []) fails { DrawingError } {
+    if points.len() > 100000 || bulges.len() > points.len() { fail drawing_error("Invalid vertex or bulge count") }
+    let path = DxJson {}
+    let list: Vec<str> = []
+    for pt in points { list.push(author_point(pt)?) }
+    path.array("points",list)
+    if !bulges.is_empty() {
+        let values: Vec<str> = []
+        for b in bulges { values.push(author_number(b)?) }
+        path.array("bulges",values)
+    }
+    let request = DxJson {}
+    request.put("vertices",path.json())
+    sdk_statement(mut e,"vertices",[handle.clone()],mut request,points.len())?
+}

@@ -1,0 +1,106 @@
+// A read has one width pair and bulge per side, an open DWG polyline
+// has an extra zero pair and bulge for its last vertex (database.ts).
+namespace tsdraft
+
+priv fn rw_dwg_sides(mut r:DwValue,node:std.json.DocNode,n:u64,closed:bool) fails { DrawingError } {
+    let sides=if closed { n } else { n-1 }
+    let flags=rw_dwg_bit(node,"linetypeGeneration",if closed { 512 } else { 0 },256)?
+    let width=rw_dwg_decimal(rw_dwg_num(node,"width")?)?
+    if width<0.0 { fail drawing_error("Invalid DWG polyline width") }
+    if width>0.0 {
+        flags|=4
+        rw_dwg_set(mut r,"constantWidth",width)
+    }
+    if node.get("bulges") is .Some(list) {
+        if !list.is_array() || list.len()!=sides { fail drawing_error("Wrong DWG bulge count") }
+        let arcs=DwValue { key:"bulges" }
+        let it=list.elems()
+        while it.next(list) is .Some(item) {
+            let b=rw_dwg_decimal(item.as_f64() ?? fail drawing_error("Invalid DWG bulge"))?
+            if b.abs()>1e6 { fail drawing_error("DWG bulge exceeds limit") }
+            if b!=0.0 { flags|=16 }
+            arcs.children.push(DwValue { x:b })
+        }
+        if flags&16!=0 {
+            if !closed { arcs.children.push(DwValue {}) }
+            rw_dwg_set(mut r,"bulgeCount",n.to_f64())
+            r.children.push(move arcs)
+        }
+    }
+    if node.get("widths") is .Some(list) {
+        if node.get("width").is_some() || !list.is_array() || list.len()!=sides { fail drawing_error("Invalid DWG side widths") }
+        let widths=DwValue { key:"widths" }
+        let it=list.elems()
+        while it.next(list) is .Some(item) {
+            let p=rw_dwg_xy(item)?
+            if p.x<0.0 || p.y<0.0 { fail drawing_error("Negative DWG side width") }
+            widths.children.push(DwValue { x:rw_dwg_decimal(p.x)?,y:rw_dwg_decimal(p.y)? })
+        }
+        if !closed { widths.children.push(DwValue {}) }
+        flags|=32
+        rw_dwg_set(mut r,"widthCount",n.to_f64())
+        r.children.push(move widths)
+    }
+    rw_dwg_set(mut r,"flag",flags.to_f64())
+}
+
+// Use the drawing writer for the paragraph's extents, direction, secondary
+// placement and text streams. Only its handles and application mark differ.
+priv fn rw_dwg_paragraph(db:DwDb,node:std.json.DocNode,key:u64,name:str,id:str,app:u64,mode:f64,owner:f64,layer:RwDwgLayer) -> Vec<u8> fails { DrawingError } {
+    rw_dwg_keys(node,["kind","id","layer","color","transparency","linetype","lineweight","linetypeScale","at","height","width","value","style",
+                      "align","valign","rotation","lineSpacing","lineSpacingStyle","mask"])?
+    let style=if node.get("style").is_some() { rw_dwg_str(node,"style")? } else { "Standard" }
+    let font=db.records[rw_dwg_named(db,"STYLE",style)?]
+    if font.n("widthFactor",1.0)!=1.0 || font.n("obliqueAngle")!=0.0 || font.n("fixedHeight")!=0.0 || font.n("vertical")!=0.0 ||
+       (font.s("fontName").ascii_upper_str()!="TXT" && font.s("fontName").ascii_upper_str()!="TXT.SHX") {
+        fail drawing_error("Unsupported DWG paragraph style metrics")
+    }
+    let family=cad_font("txt.shx")?
+    let s=DwgStyle { name:font.s("name"),handle:dw_handle(font.n("handle")),font:family,face:cad_face(family),width:1.0,oblique:0.0 }
+    if node.get("align").is_some() && !rule_choice("pAlign",rw_dwg_str(node,"align")?).is_empty() { fail drawing_error("Invalid DWG paragraph alignment") }
+    if node.get("valign").is_some() && !rule_choice("pValign",rw_dwg_str(node,"valign")?).is_empty() { fail drawing_error("Invalid DWG paragraph alignment") }
+    if !lint_option(node,"lineSpacingStyle").is_empty() { fail drawing_error("Invalid DWG paragraph spacing") }
+    if node.get("mask") is .Some(m) && !lint_mask(m).is_empty() { fail drawing_error("Invalid DWG paragraph mask") }
+    for k in ["width","height","rotation","lineSpacing"] { let _=rw_dwg_num(node,k)? }
+    let n=dwg_note(node,0)
+    let content=node.get("value") ?? fail drawing_error("Missing DWG paragraph text")
+    if !content.is_str() { fail drawing_error("Invalid DWG paragraph text") }
+    let value=rw_dwg_line_text("",content,true)?
+    if value.is_empty() || value.len()>32767 || n.rotation<0.0 || n.rotation>=360.0 || dwg_round(n.height)<=0.0 || n.width<0.0 ||
+       n.spacing<0.25 || n.spacing>4.0 { fail drawing_error("Unsupported DWG paragraph") }
+    let plain=DxJson {}
+    plain.text("kind","mtext")
+    plain.text("layer",layer.name)
+    plain.text("style",s.name)
+    plain.put("at",rw_dwg_plain_point(rw_dwg_point(node,"at")?)?)
+    plain.num("height",n.height)
+    plain.num("width",n.width)
+    plain.num("attachment",(1+n.align+3*n.valign).to_f64())
+    plain.num("rotation",n.rotation)
+    plain.num("lineSpacing",n.spacing)
+    plain.text("lineSpacingStyle",if n.exactly { "exactly" } else { "at-least" })
+    plain.text("value",value)
+    if n.mask!=0.0 {
+        let mask=DxJson {}
+        if n.mask_color!=256 { mask.num("color",n.mask_color.to_f64()) }
+        mask.num("offsetFactor",n.mask)
+        plain.put("mask",mask.json())
+    }
+    let r=DwValue {}
+    rw_dwg_added_pen(mut r,db,node,mut plain)?
+    let color=r.field("color")?
+    let look=DwgLook { layer:dw_handle(layer.handle),mode:mode.to_u64(),owner:dw_handle(owner),
+        color:color.x.to_u64(),rgb:color.y.to_u64(),faded:color.z.to_u64(),
+        weight:r.n("lineweight").to_u64(),scale:r.n("linetypeScale"),line:r.n("linetypeFlags").to_u64(),linetype:dw_handle(r.n("linetype")) }
+    let data=rw_dwg_mark_data(name,id,key,rw_dwg_plain_object(plain.json(),false)?)?
+    let bytes=dwg_bytes(content)
+    let laid=dwg_laid(dwg_lay(n,s,bytes)?)
+    let file=DwgFile { r:dwg_record(),out:std.bytes.Bytes.new(),used:0,base:0,table:object_crc_table() }
+    file.r.open(key)
+    file.r.extended(app,data)
+    file.r.entity(key,look)
+    file.r.paragraph(n,laid,s.handle,bytes)
+    let frame=file.payload(DWG_TYPE_MTEXT)
+    if frame.len()==0 || !file.problem.is_empty() { fail drawing_error("Cannot encode DWG paragraph") }
+    frame.into_vec()
+}

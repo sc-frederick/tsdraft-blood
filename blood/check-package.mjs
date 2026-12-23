@@ -181,6 +181,18 @@ export { createSession, toPNG, fromBytes, dxf };
     const taken = new Set();
     assert.equal(names.layoutFile("X", "A", taken), "X.layout-A");
     assert.equal(names.layoutFile("X", "a", taken), "X.layout-a-2");
+    const fonts = await worker("fonts");
+    const fontData = (await import("node:fs")).readFileSync(fonts.SHIPPED.file);
+    assert.equal(fonts.familyName(fontData), fonts.SHIPPED.face);
+    assert.equal(fonts.capHeight(fontData), 0.73);
+    assert.equal(fonts.shippedCap(), 0.73);
+    await checkWorker("font-choice", "systemCap", "Arial", "Liberation Sans", 0.72, false);
+    await checkWorker("font-choice", "projectFace", "Notes", "notes.ttf", 0.72, undefined);
+    const chosen = new Map([["Notes", { family: "Notes", face: "Notes", file: "a.ttf", capHeight: 0.73 }]]);
+    const label = '<text font-family="Notes">Plot</text>';
+    await checkWorker("fonts", "pictureFaces", label, chosen);
+    await checkWorker("fonts", "pngFonts", ["Notes", "Other"], label, chosen);
+    await checkWorker("fonts", "pdfFiles", chosen);
     const { pngInput } = await worker("png-input");
     const svg = [pictures[0], 128, [], 0.7];
     assert.deepEqual(pngInput(...svg), (await worker("reference-png-input")).pngInput(...svg));
@@ -248,6 +260,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "svg_parse",
     "brief",
     "cli_plan",
+    "cli_fonts",
     "png_input",
     "coverage",
     "sheet_preview",

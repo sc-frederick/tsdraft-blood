@@ -82,9 +82,11 @@ priv fn rw_dxf_anchor(r: RwDxfRecord, codes: [i64]) -> u64 fails { DrawingError 
     fail drawing_error("Missing DXF group anchor")
 }
 
-priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fails { DrawingError } {
+priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan, parent_face: f64 = 0.0) fails { DrawingError } {
     let kind = r.kind
-    let face = rw_dxf_face(r)?
+    let vertex = kind == "VERTEX"
+    let header = kind == "POLYLINE"
+    let face = if vertex { parent_face } else { rw_dxf_face(r)? }
     let t = rw_dxf_transform(s)?
     if kind == "HATCH" { rw_dxf_hatch(r, t, face, mut plan)?; return }
     let stretch = cad_str(s, "kind") == "stretch" && (kind == "LINE" || kind == "SOLID" || kind == "TRACE")
@@ -92,6 +94,9 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
     let a = cad_pair(window.at(0) ?? s)
     let b = cad_pair(window.at(1) ?? s)
     let line = kind == "LINE"
+    let leader = kind == "LEADER"
+    if leader && (t.scale != 1.0 || t.degrees != 0.0) && dx_num(rw_dxf_get(r, 73, "3")) != 3.0 &&
+        rw_dxf_find(r, 340) != RW_DXF_NONE { fail drawing_error("A leader with a note can only translate") }
     let poly = kind == "LWPOLYLINE"
     let solid = kind == "SOLID" || kind == "TRACE"
     let text = kind == "TEXT" || kind == "ATTRIB"
@@ -104,8 +109,8 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
     let pdf = kind == "PDFUNDERLAY"
     let spline = kind == "SPLINE"
     let ellipse = kind == "ELLIPSE"
-    if !(line || poly || solid || text || mtext || point || insert || circle || spline || ellipse || raster || pdf) ||
-        (t.reflected && (text || mtext || insert || raster || pdf || face < 0.0)) ||
+    if !(line || leader || poly || header || vertex || solid || text || mtext || point || insert || circle || spline || ellipse || raster || pdf) ||
+        (t.reflected && (leader || text || mtext || insert || raster || pdf || face < 0.0)) ||
         rw_dxf_find(r, 101) != RW_DXF_NONE {
         fail drawing_error("Unsupported DXF transform for $kind")
     }
@@ -147,26 +152,26 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
         let c = r.groups[i].code
         if c == 100 { subclass = r.groups[i].text.trim(); continue }
         if kind == "ATTRIB" && subclass != "AcDbText" { continue }
-        let vector = (raster && (c == 11 || c == 12)) || (c == 11 && (ellipse || mtext)) || (spline && (c == 12 || c == 13))
+        let vector = (leader && c >= 211 && c <= 213) || (raster && (c == 11 || c == 12)) || (c == 11 && (ellipse || mtext)) || (spline && (c == 12 || c == 13))
         if c == 10 || vector || (c == 11 && (text || line || spline)) || (solid && c >= 11 && c <= 13) {
             if i+1 >= r.groups.len() || r.groups[i+1].code != c+10 { fail drawing_error("Missing DXF point ordinate") }
             let x = rw_dxf_number(r.groups[i])?
             let y = rw_dxf_number(r.groups[i+1])?
-            let sign = if text || poly || solid || insert || circle { face } else { 1.0 }
+            let sign = if text || poly || vertex || solid || insert || circle { face } else { 1.0 }
             let p = GeoPoint { x: x*sign, y }
             let inside = p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
-            let q = if stretch && !inside { p } else { rw_dxf_map(t, p, vector, mtext || spline) }
+            let q = if header || (stretch && !inside) { p } else { rw_dxf_map(t, p, vector, mtext || spline || (leader && c == 211)) }
             if stretch && !solid && positions > 0 && q.x == last.x && q.y == last.y {
                 fail drawing_error("Stretch collapses a DXF edge")
             }
             last = q
-            positions += 1
+            if !leader || !vector { positions += 1 }
             if q.x*sign != x { rw_dxf_set(mut plan, r.groups[i], q.x*sign)? }
             if q.y != y { rw_dxf_set(mut plan, r.groups[i+1], q.y)? }
             if !vector && t.scale != 1.0 && i+2 < r.groups.len() && r.groups[i+2].code == c+20 {
                 rw_dxf_set(mut plan, r.groups[i+2], rw_dxf_number(r.groups[i+2])?*t.scale)?
             }
-        } else if (c == 50 && (point || text || mtext || insert || pdf || arc)) || (c == 51 && arc) {
+        } else if (c == 50 && (vertex || point || text || mtext || insert || pdf || arc)) || (c == 51 && arc) {
             if t.reflected || t.degrees != 0.0 {
                 let j = if arc && t.reflected { rw_dxf_find(r, 101-c) } else { i }
                 if j == RW_DXF_NONE { fail drawing_error("Incomplete DXF arc angles") }
@@ -174,18 +179,20 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
                 let angle = if t.reflected { t.degrees-v } else { v+face*t.degrees }
                 rw_dxf_set(mut plan, r.groups[i], angle.rem_euclid(360.0))?
             }
-        } else if c == 42 && poly && t.reflected {
+        } else if c == 42 && (poly || vertex) && t.reflected {
             let v = rw_dxf_number(r.groups[i])?
             if v != 0.0 { rw_dxf_set(mut plan, r.groups[i], -v)? }
         } else if t.scale != 1.0 && (
-            (c == 39 && !(insert || mtext || spline || ellipse || raster || pdf)) ||
+            (c == 39 && !(leader || vertex || insert || mtext || spline || ellipse || raster || pdf)) ||
+            ((leader || vertex || header) && (c == 40 || c == 41)) ||
             (c == 40 && (circle || text || poly)) || (poly && (c == 38 || c == 41 || c == 43)) ||
             (mtext && ((c >= 40 && c <= 43) || c == 46 || c == 48 || c == 49)) ||
             (insert && c >= 41 && c <= 45) || (pdf && c >= 41 && c <= 43)) {
             rw_dxf_set(mut plan, r.groups[i], rw_dxf_number(r.groups[i])?*t.scale)?
         }
     }
-    if positions == 0 || (line && positions != 2) || (solid && positions != 4) ||
+    if positions == 0 || ((vertex || header) && positions != 1) || (line && positions != 2) || (solid && positions != 4) ||
+        (leader && (positions < 2 || dx_num(rw_dxf_get(r, 76)) != positions.to_f64())) ||
         (circle && rw_dxf_find(r, 40) == RW_DXF_NONE) || (ellipse && positions != 2) || (raster && positions != 3) || (pdf && positions != 1) ||
         (arc && (rw_dxf_find(r, 50) == RW_DXF_NONE || rw_dxf_find(r, 51) == RW_DXF_NONE)) ||
         (poly && (positions < 2 || dx_num(rw_dxf_get(r, 90)) != positions.to_f64())) {

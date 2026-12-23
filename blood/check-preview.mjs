@@ -9,6 +9,7 @@ import {
   createDrawing,
   checkEdit,
   editDWG,
+  editDXF,
   editDrawing,
   editPreview,
   editedRead,
@@ -187,6 +188,27 @@ try {
     adding([{ kind: "circle", center: [0, 0], radius: 2, layer: "0", id: "wall" }]),
   );
   check("drop prior", previous);
+
+  const media = createDrawing({ units: "in" });
+  media.layout("Sheet", { paper: "ANSI A" }, () => {});
+  const external = new TextEncoder().encode(toDXF(media.build()));
+  const empty = await readDXF(external, { geometry: true });
+
+  const addMedia = (space) => (m) => {
+    m.image("plan.png", [0, 0], { pixels: [40, 30], width: 4, id: space + "map" });
+    m.underlay("ref.pdf", [4, 5], { pageSize: [12, 7], id: space + "page" });
+  };
+
+  const marked = editDrawing({ file: "media.dxf", name: "R1", sha256: empty.sha256 }, (e) => {
+    e.model(addMedia("model-"));
+    e.layout("Sheet", addMedia("sheet-"));
+  }).build(empty);
+
+  const issued = await readDXF(editDXF(external, marked, empty), { geometry: true });
+  assert.equal(issued.images[0].images, 2);
+  assert.equal(issued.underlays[0].underlays, 2);
+  check("retire marked media in model and layout", issued, [], { file: "media.dxf" });
+
   check(
     "add notes",
     r,

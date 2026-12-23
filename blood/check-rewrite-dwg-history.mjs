@@ -9,7 +9,12 @@ import { readRawObject, decodeObject } from "../src/read/dwg/objects.ts";
 import { encodeObject } from "../src/write/dwg/object-frame.ts";
 import { XRECORD_FIELDS } from "../src/write/dwg/edit-add.ts";
 import { readContainer } from "../src/read/dwg/container.ts";
-import { buildContainer, DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
+import {
+  buildContainer,
+  DEFAULT_PAGE_SIZE,
+  layoutFile,
+  storeSection,
+} from "../src/write/dwg/container.ts";
 import { copyOf } from "../src/write/dwg/edit.ts";
 import { Records } from "../src/write/dwg/edit-records.ts";
 
@@ -282,6 +287,208 @@ export async function history(binary, fixture, reject, site) {
     tagged.edit((q) => q.change(one, { attributes: { missing: "9" } })),
     "missing attribute",
   );
+
+  const internal = tagged.read.blocks.find((b) => b.name === "PLAIN").entities[0].handle;
+  const shared = tagged.read.blocks.find((b) => b.name === "TAG").entities[0].handle;
+  tagged.compare("single-use block move", (q) =>
+    q.move([internal], { by: [-1, 1], scale: 1.5, about: [0, 1] }),
+  );
+  tagged.compare("single-use block pen", (q) => q.change(internal, { color: 4 }));
+  tagged.compare("single-use block erase", (q) => q.erase(internal));
+  reject(
+    library,
+    tagged.edit((q) => q.copy([internal], { by: [1, 1] })),
+    "copy from definition",
+  );
+  reject(
+    library,
+    tagged.edit((q) => q.change(shared, { color: 2 })),
+    "shared definition",
+  );
+  const nested = createDrawing();
+  nested.block("INNER", {}, () => nested.line([0, 0], [2, 3]));
+  nested.block("OUTER", {}, () => nested.insert("INNER", [1, 1]));
+  nested.insert("OUTER", [2, 2]);
+  const nestedFile = toDWG(nested.build());
+  const nestedEdit = await fixture(nestedFile);
+  const inner = nestedEdit.read.blocks.find((b) => b.name === "INNER").entities[0].handle;
+  reject(
+    nestedFile,
+    nestedEdit.edit((q) => q.erase(inner)),
+    "nested definition",
+  );
+
+  const locked = createDrawing();
+  locked.layer("KEEP", { locked: true }, () => locked.line([1, 5], [7, 2]));
+  const lockedEdit = await fixture(toDWG(locked.build()));
+  const lock = lockedEdit.read.model.entities[0].handle;
+  lockedEdit.compare("move on locked layer", (q) => q.move([lock], { by: [4, 0] }));
+  lockedEdit.compare("change on locked layer", (q) => q.change(lock, { color: 3 }));
+
+  const dashed = createDrawing();
+  dashed.linetype({ name: "FINE", pattern: [0.125, -0.0625] });
+  dashed.line([2, 2], [3, 3], { linetype: "FINE" });
+  const lines = await fixture(toDWG(dashed.build()));
+
+  const dash = (q) =>
+    q.model((m) =>
+      m.line([0, 0], [2, 1], { linetype: "FINE", linetypeScale: 0.5, lineweight: 0.25 }),
+    );
+
+  const markedDash = await fixture(lines.compare("add using existing linetype", dash));
+  markedDash.compare("reuse existing linetype", dash);
+  lines.compare("layer using existing linetype", (q) =>
+    q.model((m) =>
+      m.layer("PIPE", { linetype: "FINE", lineweight: 0.18 }, () => m.circle([0, 1], 1)),
+    ),
+  );
+
+  const originalLayer = start.compare("add weighted layer", (q) =>
+    q.model((m) => m.layer("Survey", { color: 3, lineweight: 0.25 }, () => m.line([0, 1], [2, 2]))),
+  );
+
+  await readBack(originalLayer, "weighted layer read");
+
+  const points = [
+    [0, 0],
+    [4, 6],
+    [8, 0],
+  ];
+
+  const tapered = (q) =>
+    q.model((m) =>
+      m.polyline(points, false, {
+        id: "taper",
+        bulges: [0.5, -0.25],
+        widths: [
+          [1, 2],
+          [2, 0],
+        ],
+        linetypeGeneration: true,
+      }),
+    );
+
+  const cloud = (q) =>
+    q.model((m) => m.polyline(points, true, { id: "cloud", bulges: [0.3, 0.3, 0.3], width: 0.25 }));
+
+  const stroke = (q) =>
+    q.model((m) => {
+      m.line([1, 2], [3, 4], {
+        id: "edge",
+        linetype: "Continuous",
+        lineweight: 0.35,
+        linetypeScale: 2,
+        color: 4,
+      });
+      m.circle([3, 5], 2, { id: "hole", linetype: "ByBlock", lineweight: "ByBlock" });
+      m.arc([10, 2], 1, 25, 60, { lineweight: "Default" });
+    });
+
+  const paragraph = (q) =>
+    q.model((m) =>
+      m.paragraph("CHECK PIPE Ø", { at: [5, 2], height: 0.25, width: 2, id: "notes" }),
+    );
+
+  const placedNote = (q) =>
+    q.model((m) =>
+      m.paragraph("Pipe\\PSize", {
+        at: [3, 4],
+        height: 1.5,
+        width: 12,
+        align: "center",
+        valign: "middle",
+        rotation: 30,
+        id: "label",
+        lineSpacing: 1.5,
+        lineSpacingStyle: "exactly",
+        mask: { color: 3, offsetFactor: 1.25 },
+        color: 5,
+      }),
+    );
+
+  const unwrapped = (q) => q.model((m) => m.paragraph("Note", { at: [15, 5], height: 1 }));
+
+  const masked = (q) =>
+    q.model((m) =>
+      m.paragraph("ABC Ø", { at: [15, 5], width: 6, height: 1, mask: true, rotation: 120 }),
+    );
+
+  const straight = (q) =>
+    q.model((m) =>
+      m.polyline(points, true, {
+        bulges: [0, 0, 0],
+        widths: [
+          [0, 0],
+          [0, 0],
+          [0, 0],
+        ],
+      }),
+    );
+
+  const invalidSides = start.edit(tapered);
+  invalidSides.additions.model[0].widths.pop();
+  reject(original, invalidSides, "incomplete DWG width pairs");
+  const invalidNote = start.edit(placedNote);
+  invalidNote.additions.model[0].mask.offsetFactor = 12;
+  reject(original, invalidNote, "invalid mask");
+
+  for (const [label, draw] of Object.entries({
+    tapered,
+    cloud,
+    straight,
+    stroke,
+    paragraph,
+    placedNote,
+    unwrapped,
+    masked,
+  })) {
+    const bytes = start.compare("add " + label, draw);
+    const prior = await fixture(bytes);
+    const redo = prior.compare("replay " + label, draw);
+    await readBack(redo, "marked " + label);
+    const again = await fixture(redo);
+    again.compare("drop " + label);
+  }
+
+  const mixture = (q) => {
+    tapered(q);
+    paragraph(q);
+    cloud(q);
+  };
+
+  for (const compressed of [true, false]) {
+    const sectionsOfCopy = sections.map((s, i) =>
+      storeSection({
+        ...s,
+        compressed: s.name === "AcDb:AcDbObjects" ? compressed : i % 2 === 0,
+        pageSize: 512 * (1 + (i % 3)),
+      }),
+    );
+
+    const notes = storeSection({ ...extra, pageSize: 2048, compressed: false });
+    notes.pages.reverse();
+
+    const mixed = layoutFile([...sectionsOfCopy, notes], {
+      header: {
+        maintenanceVersion: 3,
+        byte0C: 3,
+        versionCode: 33,
+        codePage: 30,
+        buildNumbers: [7, 92, 135, 77],
+      },
+    });
+
+    const open = await fixture(mixed);
+    const edited = open.compare("mixed page sizes and modes " + compressed, mixture);
+    const retained = readContainer(edited).sections.find((s) => s.id === notes.id);
+    assert.deepEqual(retained.data, extra.data);
+    assert.deepEqual(
+      retained.pages.map((p) => p.startOffset),
+      notes.pages.map((p) => p.startOffset),
+    );
+    const reread = await fixture(edited);
+    reread.compare("reapply mixed " + compressed, mixture);
+  }
 
   return projected;
 }

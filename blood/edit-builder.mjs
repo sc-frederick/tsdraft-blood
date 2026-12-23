@@ -31,9 +31,9 @@ import {
   viewportChangesProblem,
   xrefChangesProblem,
 } from "../src/edit/change-shape.ts";
-import { editedRead } from "../src/edit/edited.ts";
+import { editedRead as referenceEditedRead } from "../src/edit/edited.ts";
 import { fileTables } from "../src/edit/file-tables.ts";
-import { revisionKit } from "../src/edit/revision.ts";
+import { revisionKitAPI } from "./revision-kit.mjs";
 import { drawCopy, rowPlan } from "../src/edit/schedule.ts";
 import { recordEditSpace } from "../src/edit/spaces.ts";
 import { isProxy, plainBytes } from "./dwg-snapshot.mjs";
@@ -279,7 +279,9 @@ function header(source, send) {
   return { format: EDIT_FORMAT, file, sha256: hash.toLowerCase(), name };
 }
 
-export function editBuilderAPI(call, Builder) {
+export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) {
+  const { revisionKit } = revisionKitAPI(call);
+
   function editDrawing(source, edit = () => {}) {
     return {
       source,
@@ -363,7 +365,34 @@ export function editBuilderAPI(call, Builder) {
           return d;
         }
 
+        function applyRow(plan, site, paint) {
+          for (const statement of plan.statements) {
+            calls.push(site);
+            statements.push(statement);
+          }
+
+          if (plan.copies.length) {
+            const d = drawing(plan.space);
+            const styles = load().textStyles;
+
+            for (const copy of plan.copies) {
+              try {
+                if (paint) paint(d, copy);
+                else drawCopy(d, copy.entity, copy.by, copy.value, styles);
+              } catch (error) {
+                fail(
+                  "row: " +
+                    (paint ? copy.handle : copy.entity.handle) +
+                    " is not copied: " +
+                    (error instanceof Error ? error.message : "refused"),
+                );
+              }
+            }
+          }
+        }
+
         const kit = revisionKit({
+          applyRow,
           read: load,
           drawing,
           fail,
@@ -468,30 +497,7 @@ export function editBuilderAPI(call, Builder) {
               fail(error instanceof Error ? "row: " + error.message : "row: refused");
             }
 
-            const site = holdCall(builder.row);
-
-            for (const statement of plan.statements) {
-              calls.push(site);
-              statements.push(statement);
-            }
-
-            if (plan.copies.length) {
-              const d = drawing(plan.space);
-              const styles = load().textStyles;
-
-              for (const copy of plan.copies) {
-                try {
-                  drawCopy(d, copy.entity, copy.by, copy.value, styles);
-                } catch (error) {
-                  fail(
-                    "row: " +
-                      copy.entity.handle +
-                      " is not copied: " +
-                      (error instanceof Error ? error.message : "refused"),
-                  );
-                }
-              }
-            }
+            applyRow(plan, holdCall(builder.row));
           },
           viewport(handle, changes) {
             issue({ op: "viewport", handles: [handle], changes });

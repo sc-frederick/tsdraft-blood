@@ -22,16 +22,56 @@ priv fn rw_dwg_page(mut out:[u8],at:u64,id:u32,offset:u64,data:[u8],magic:[u8]) 
     end
 }
 
+// Unlike a newly authored drawing, each retained section can have its
+// own page size and storage mode. Offsets belong to the original page,
+// independent of the order in which those pages appear in the file.
+@derive(Copy)
+priv struct RwDwgStored { i:u64, id:u32, size:u64, first:u64, count:u64 }
+
+priv fn rw_dwg_section_table(c:DwgContainer,mut sections:Vec<RwDwgStored>,stored:[u32],offsets:[u32]) -> Vec<u8> fails { DrawingError } {
+    let count=sections.len()
+    let map:Vec<u8> = Vec.filled(20+count*96+stored.len()*16,0)
+    container_words(mut map.view_of_mut(),0,[count.to_u32(),2,PAGE_SIZE.to_u32(),0,count.to_u32()])
+    sections.sort_by() { a,b => std.Ord.cmp(b.id.wrapping_sub(1),a.id.wrapping_sub(1)) }
+    let at=20u64
+    for entry in sections {
+        let s=c.sections[entry.i]
+        container_words(mut map.view_of_mut(),at,[entry.size.to_u32(),0,entry.count.to_u32(),s.max_page_size.to_u32(),1,s.compressed,s.id,0])
+        let p=at+32
+        for ch in s.name.chars() {
+            if p>=at+95 || ch>255 { fail drawing_error("Invalid DWG section name") }
+            map[p]=ch.to_u8()
+            p+=1
+        }
+        at+=96
+        for i in entry.first..entry.first+entry.count {
+            container_words(mut map.view_of_mut(),at,[(i+1).to_u32(),stored[i],offsets[i],0])
+            at+=16
+        }
+    }
+    map
+}
+
 priv fn rw_dwg_layout(file:[u8],c:DwgContainer,changes:std.BTreeMap<str,Vec<u8>>) -> std.bytes.Bytes fails { DrawingError } {
     let order:Vec<RwDwgOrder> = []
     let cap:u64 = file.len()+262144
+    let ids:std.BTreeSet<u64> = std.BTreeSet.new()
+    let pages=0u64
+    if c.sections.len()>CONTAINER_SECTIONS { fail drawing_error("Too many DWG sections") }
     for i in 0..c.sections.len() {
         let s = c.sections[i]
         if s.encrypted!=0 { fail drawing_error("Unsupported encrypted DWG section") }
         if s.name=="AcDb:AppInfo" || s.name=="AcDb:AppInfoHistory" { continue }
-        if s.compressed!=2 || s.max_page_size!=PAGE_SIZE || s.name.len()>63 { fail drawing_error("Unsupported DWG section layout") }
+        if (s.compressed!=1 && s.compressed!=2) || !ids.insert(s.id.to_u64()) { fail drawing_error("Unsupported DWG section layout") }
         order.push(RwDwgOrder { i,first:if s.pages.is_empty() { 0 } else { s.pages[0].number } })
-        if changes.get_view(s.name) is .Some(data) { cap+=2*(data.len()+PAGE_SIZE) }
+        if changes.get_view(s.name) is .Some(data) {
+            let size=s.max_page_size
+            if size<128 || size>1048576 || (s.compressed==2 && size>PAGE_SIZE) { fail drawing_error("Unsupported DWG rewrite page size") }
+            let n=(data.len()+size-1)/size
+            pages+=n
+            cap+=2*(data.len()+size)+n*96
+        } else { pages+=s.pages.len() }
+        if pages>262144 { fail drawing_error("Too many DWG pages") }
     }
     order.sort_by() { a,b => if a.first==b.first { std.Ord.cmp(a.i,b.i) } else { std.Ord.cmp(a.first,b.first) } }
     let result:Vec<u8> = Vec.filled(std.num.min(cap,67108864u64),0)
@@ -43,46 +83,51 @@ priv fn rw_dwg_layout(file:[u8],c:DwgContainer,changes:std.BTreeMap<str,Vec<u8>>
 }
 
 priv fn rw_dwg_pages(file:[u8],c:DwgContainer,order:Vec<RwDwgOrder>,changes:std.BTreeMap<str,Vec<u8>>,mut out:[u8]) -> u64 fails { DrawingError } {
-    let sections:Vec<ContainerSection> = []
+    let sections:Vec<RwDwgStored> = []
     let stored:Vec<u32> = []
-    let names = std.bytes.Bytes.new()
+    let offsets:Vec<u32> = []
     let at = CONTAINER_FIRST_PAGE
     let magic = container_magic()
     let padded:Vec<u8> = Vec.filled(PAGE_SIZE,0)
-    let packed:Vec<u8> = Vec.filled(PAGE_SIZE*2,0)
+    let packed:Vec<u8> = Vec.filled(PAGE_SIZE*2+64,0)
     for entry in order {
         let s = c.sections[entry.i]
-        let name = names.len()
-        names.push_bytes(s.name)
+        let page=s.max_page_size
         let first = stored.len()
         let pointer = container_pointer(s.name)
         let length = s.data.len()
         if changes.get_view(s.name) is .Some(data) { length=data.len() }
         if pointer!=0 && length>0 { std.bytes.store_u32_le_slice(mut out,pointer,(at+32).to_u32()) }
-        sections.push(ContainerSection { id:s.id,name,data:names.len(),end:names.len()+length,first_page:first })
         if changes.get_view(s.name) is .Some(data) {
+            if padded.len()<page { padded.resize_u8(page,0) }
             let offset:u64 = 0
             while offset<length {
-                let size = std.slice.copy_bytes(mut padded.view_of_mut(),data.view_of()[offset..length])
-                for i in size..PAGE_SIZE { padded[i]=0 }
-                let n = quick_impl(padded,mut packed.view_of_mut()).to_u64()
-                if n==0 { fail drawing_error("Cannot compress DWG page") }
-                at=rw_dwg_page(mut out,at,s.id,offset,packed.view_of()[0..n],magic)?
-                stored.push(n.to_u32())
-                offset+=PAGE_SIZE
+                let size = std.slice.copy_bytes(mut padded.items.slice_mut(0,page),data.view_of()[offset..length])
+                for i in size..page { padded[i]=0 }
+                offsets.push(offset.to_u32())
+                if s.compressed==2 {
+                    let n = quick_impl(padded.view_of()[0..page],mut packed.view_of_mut()).to_u64()
+                    if n==0 { fail drawing_error("Cannot compress DWG page") }
+                    at=rw_dwg_page(mut out,at,s.id,offset,packed.view_of()[0..n],magic)?
+                    stored.push(n.to_u32())
+                } else {
+                    at=rw_dwg_page(mut out,at,s.id,offset,padded.view_of()[0..page],magic)?
+                    stored.push(page.to_u32())
+                }
+                offset+=page
             }
         } else {
-            let offset:u64 = 0
             for p in s.pages {
-                if p.start_offset!=offset { fail drawing_error("Unsupported DWG page order") }
                 let body=p.address+32
-                at=rw_dwg_page(mut out,at,s.id,offset,file[body..body+p.stored_size],magic)?
+                at=rw_dwg_page(mut out,at,s.id,p.start_offset,file[body..body+p.stored_size],magic)?
                 stored.push(p.stored_size.to_u32())
-                offset+=PAGE_SIZE
+                offsets.push(p.start_offset.to_u32())
             }
         }
+        sections.push(RwDwgStored { i:entry.i,id:s.id,size:length,first,count:stored.len()-first })
     }
-    let end = container_finish(names,sections,stored,at,mut out).to_u64()
+    let map=rw_dwg_section_table(c,mut sections,stored,offsets)?
+    let end = container_finish_map(map,stored,at,mut out).to_u64()
     if end==0 { fail drawing_error("Cannot encode DWG page maps") }
     for i in [11u64,12,17,19,20] { out[i]=file[i] }
     for i in 0x34..0x44 { out[i]=file[i] }

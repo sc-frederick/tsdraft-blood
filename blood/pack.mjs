@@ -108,6 +108,9 @@ export function readDrawingFile(chunks, name, options) {
     const exports = Object.entries(methods).map(([name, params]) => {
       const args = [params];
 
+      const signature =
+        file === "fonts" ? params.replace(/\bknown$/, "known = reference.faces()") : params;
+
       if (name === "renderInput") args.push("reference.InputError");
 
       if (name === "brief") args.push("relative");
@@ -115,7 +118,7 @@ export function readDrawingFile(chunks, name, options) {
 
       if (name === "xrefParts") args.push("reference.together");
 
-      return `export const ${name} = (${params}) => engine.${name}(${args.join(", ")});`;
+      return `export const ${name} = (${signature}) => engine.${name}(${args.join(", ")});`;
     });
 
     writeFileSync(
@@ -130,6 +133,16 @@ ${exports.join("\n")}
 
   dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
   dispatch("mcp-protocol", { routeMcp: "line, host", renderInput: "options" });
+  dispatch("font-metadata", { familyName: "bytes", capHeight: "bytes" });
+  dispatch("font-choice", {
+    projectFace: "name, path, capHeight, bold",
+    systemCap: "font, face, measured, bold",
+  });
+  dispatch("fonts", {
+    pictureFaces: "svg, known",
+    pngFonts: "fonts, svg, known",
+    pdfFiles: "known",
+  });
   dispatch("brief", { brief: "state, code, cwd" });
   dispatch("brief-check", { diagnosticsOf: "output", checkOutput: "output, code, version" });
   dispatch("brief-mcp", { programResult: "done, log", renderResult: "made, code, images, read" });

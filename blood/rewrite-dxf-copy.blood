@@ -1,14 +1,16 @@
 namespace tsdraft
 
 // Copy handles for the picked entities and their attributes come first.
-// Reserve each SEQEND's position now and assign its handle after additions.
-priv struct RwDxfEnd {
+// Vertices and SEQENDs take handles after additions. Reserve their
+// positions and keep any vertex transformation until then.
+priv struct RwDxfFollower {
     priv patch: u64,
     priv index: u64,
     priv owner: str,
+    priv movement: RwDxfPlan = RwDxfPlan {},
 }
 
-priv fn rw_dxf_clone(file: [u8], r: RwDxfRecord, h: str, owner: str, mut plan: RwDxfPlan) -> str fails { DrawingError } {
+priv fn rw_dxf_clone(file: [u8], r: RwDxfRecord, h: str, owner: str, mut plan: RwDxfPlan, linked: bool = false) -> str fails { DrawingError } {
     if r.handle.is_empty() || r.owner.is_empty() { fail drawing_error("Unowned DXF copy source") }
     let mark = false
     for g in r.groups {
@@ -18,7 +20,8 @@ priv fn rw_dxf_clone(file: [u8], r: RwDxfRecord, h: str, owner: str, mut plan: R
         else if g.code == 330 && !owner.is_empty() { rw_dxf_put(mut plan, g.value, g.stop, owner)? }
         // WIPEOUT uses image pointer slots, both null for a plain polygon.
         else if r.kind == "WIPEOUT" && (g.code == 340 || g.code == 360) && g.text.trim() == "0" { continue }
-        else if g.code == 102 || (rw_dxf_ref(g.code) && g.code != 330 && g.code != 390) {
+        else if r.kind == "LEADER" && g.code == 340 && linked { continue }
+        else if (g.code == 102 && !linked) || (rw_dxf_ref(g.code) && g.code != 330 && g.code != 390) {
             fail drawing_error("Cannot copy this DXF dependency")
         }
     }
@@ -26,14 +29,26 @@ priv fn rw_dxf_clone(file: [u8], r: RwDxfRecord, h: str, owner: str, mut plan: R
     std.text.from_utf8_slice(bytes.view_of()) ?? fail drawing_error("Copy requires UTF-8 DXF records")
 }
 
-priv fn rw_dxf_copy(file: [u8], d: RwDxfDoc, i: u64, s: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+priv fn rw_dxf_copy(file: [u8], d: RwDxfDoc, i: u64, end: u64, s: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
     let r = d.records[i]
     let at = rw_dxf_space_end(d, r.owner)?
     let h = rw_dxf_take(mut w, d)?
     let plan = RwDxfPlan {}
     rw_dxf_move(r, s, mut plan)?
-    let text = rw_dxf_clone(file, r, h, "", mut plan)?
+    if (w.links.copies.get_cloned(r.handle) ?? "") != h { fail drawing_error("DXF copy numbering changed") }
+    rw_dxf_clone_links(d, r, mut w, mut plan)?
+    let text = rw_dxf_clone(file, r, h, "", mut plan, true)?
     rw_dxf_put(mut w.plan, at, at, text)?
+    if r.kind == "POLYLINE" {
+        let face = rw_dxf_face(r)?
+        for j in i+1..end+1 {
+            let movement = RwDxfPlan {}
+            if j != end { rw_dxf_move(d.records[j], s, mut movement, face)? }
+            w.pending.push(RwDxfFollower { patch: w.plan.patches.len(), index: j, owner: h.clone(), movement: move movement })
+            rw_dxf_put(mut w.plan, at, at, "")?
+        }
+        return
+    }
     if r.kind != "INSERT" { return }
     let block = rw_dxf_get(r, 2).ascii_upper_str()
     let index = d.tables.get_cloned("BLOCK_RECORD:$block") ?? fail drawing_error("Missing DXF block $block")
@@ -44,7 +59,7 @@ priv fn rw_dxf_copy(file: [u8], d: RwDxfDoc, i: u64, s: std.json.DocNode, mut w:
         let child = d.records[j]
         if child.owner != r.handle || !w.reached.insert(j) { fail drawing_error("Invalid DXF copy sequence") }
         if child.kind == "SEQEND" {
-            w.pending.push(RwDxfEnd { patch: w.plan.patches.len(), index: j, owner: h.clone() })
+            w.pending.push(RwDxfFollower { patch: w.plan.patches.len(), index: j, owner: h.clone() })
             rw_dxf_put(mut w.plan, at, at, "")?
             return
         }
@@ -60,13 +75,13 @@ priv fn rw_dxf_copy(file: [u8], d: RwDxfDoc, i: u64, s: std.json.DocNode, mut w:
 
 priv fn rw_dxf_end_copies(file: [u8], d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } {
     for i in 0..w.pending.len() {
-        let end = w.pending[i]
         let h = rw_dxf_take(mut w, d)?
-        let p = RwDxfPlan {}
-        let text = rw_dxf_clone(file, d.records[end.index], h, end.owner, mut p)?
+        let index = w.pending[i].index
+        let owner = std.mem.take(mut w.pending[i].owner)
+        let text = rw_dxf_clone(file, d.records[index], h, owner, mut w.pending[i].movement)?
         w.plan.size += text.len()
         if w.plan.size > RW_DXF_OUTPUT { fail drawing_error("DXF copies exceed output limit") }
-        w.plan.patches[end.patch].text = move text
+        w.plan.patches[w.pending[i].patch].text = move text
     }
 }
 

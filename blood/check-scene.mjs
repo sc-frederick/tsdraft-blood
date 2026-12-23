@@ -90,6 +90,25 @@ try {
     d.text([0.5, 0.5], "M-01", { height: 0.2 });
   });
   compare("nested inserts", d.build());
+
+  // Keep the definitions flat in the file. The call stack must not grow
+  // with the number of blocks encountered while following inserts.
+  const deep = createDrawing().build();
+  const place = (i) => ({ kind: "insert", block: "B" + i, at: [1, 0], layer: "0" });
+  const edge = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
+
+  const blocks = Array.from({ length: 12000 }, (_, i) => ({
+    name: "B" + i,
+    base: [0, 0],
+    entities: i === 0 ? [edge] : [place(i - 1)],
+  }));
+
+  // Resume at the right sibling and keep both sides of the parent's
+  // local bounding box while descending with a composed transform.
+  blocks[8000].entities.push({ ...edge, to: [1, 2] });
+  blocks[4000].entities.unshift({ ...edge, from: [0, -5] });
+  compare("deep insert walk", { ...deep, blocks, entities: [place(11999)] });
+
   const notes = createDrawing();
   notes.block("KEY", { base: [1, 2] }, () => {
     notes.circle([1, 2], 0.3, { color: "ByBlock" });

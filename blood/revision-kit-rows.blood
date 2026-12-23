@@ -1,0 +1,171 @@
+namespace tsdraft
+
+priv const RK_FIELDS:[str;4]=["number","date","description","by"]
+
+// Remove all digit runs, retaining the last one as the firm's row key.
+// Match whole attribute names, so e.g. PROJECT_DATE2 is left alone.
+priv fn rk_role(tag:str) -> (u64,str) {
+    let digits=rk_digits(tag)
+    if digits.is_empty() { return (4u64,"") }
+    let base=""
+    let gap=false
+    for c in tag.ascii_upper_str().chars() {
+        if c>='0' && c<='9' { continue }
+        if rk_sep(c) { gap=!base.is_empty(); continue }
+        if gap { base.push("_"); gap=false }
+        base.push_scalar(c)
+    }
+    let from=if base.starts_with("REVISION") { 8u64 } else if base.starts_with("REV") { 3u64 } else { 0u64 }
+    let start=if from<base.len() && base.byte(from)=='_' { from+1 } else { from }
+    let role=match base[start..base.len()] {
+        ""|"NO"|"NUM"|"NUMBER"|"#"=>if from==0 { 4u64 } else { 0u64 },
+        "DATE"=>1u64,
+        "DESC"|"DESCRIPTION"|"REMARK"|"REMARKS"|"COMMENT"|"COMMENTS"=>2u64,
+        "BY"|"INIT"|"INITIALS"|"APPR"|"APPD"=>3u64,
+        _=>4u64
+    }
+    (role,digits[digits.len()-1].clone())
+}
+
+priv struct RkTitle {
+    key:str
+    order:f64
+    tags:Vec<str> = ["","","",""]
+    used:bool=false
+    numbered:bool=false
+}
+
+priv fn rk_tags(insert:std.json.DocNode,w:std.json.DocNode) -> Vec<str> fails { DrawingError } {
+    let h=cad_str(insert,"handle")
+    let attrs=cad_field(insert,"attributes")
+    if w.get("tags") is .Some(tags) {
+        if !tags.is_object() { fail rk_fail("row: tags is an object, such as { number: 'REV2', date: 'DATE2' }") }
+        let known:std.Set<str> = std.Set.new()
+        let it=attrs.elems()
+        while it.next(attrs) is .Some(a) {
+            let key=cad_str(a,"tag")
+            if !std.text.is_ascii(key) { fail drawing_error("Unicode tag case") }
+            let _=known.insert(key.ascii_upper_str())
+        }
+        let fields=tags.fields()
+        while fields.next(tags) is .Some(field) {
+            let value=field.value.as_str() ?? ""
+            if !field.value.is_str() || !known.contains(value.ascii_upper_str()) {
+                fail rk_fail("row: the title block $h has no attribute ${standard_raw(field.value)}")
+            }
+        }
+        let result:Vec<str> = []
+        for role in RK_FIELDS { result.push(cad_str(tags,role)) }
+        return result
+    }
+    let rows:Vec<RkTitle> = []
+    let indices:Map<str,u64> = Map.new()
+    let each=attrs.elems()
+    while each.next(attrs) is .Some(a) {
+        let tag=cad_str(a,"tag")
+        let (i,key)=rk_role(tag)
+        if i==4 { continue }
+        let k=indices.get_cloned(key) ?? {
+            indices.insert(key.clone(),rows.len())
+            let order=std.num.parse_f64(key) ?? fail drawing_error("Unsupported row index")
+            rows.push(RkTitle { key:key.clone(),order })
+            rows.len()-1
+        }
+        let old=rows[k].tags[i]
+        if !old.is_empty() {
+            fail rk_fail("row: the title block $h has two tags for the ${RK_FIELDS[i]} of row $key, $old and $tag: give the tags")
+        }
+        rows[k].tags[i]=move tag
+        if def_nonblank(cad_str(a,"value")) {
+            rows[k].used=true
+            if i==0 { rows[k].numbered=true }
+        }
+    }
+    let order:Vec<u64> = []
+    for i in 0..rows.len() { if !rows[i].tags[0].is_empty() { order.push(i) } }
+    if order.is_empty() { fail rk_fail("row: the title block $h holds no revision attributes, such as REV1 and DATE1: give the tags") }
+    order.sort_by() { a,b=> if rows[a].order==rows[b].order { std.Ord.cmp(a,b) } else { scene_order(rows[a].order,rows[b].order) } }
+    let next=0u64
+    let names:Vec<str> = []
+    for i in 0..order.len() {
+        let row=rows[order[i]]
+        if row.numbered { next=i+1 }
+        names.push(row.tags[0].clone())
+    }
+    for i in next..order.len() {
+        let row=rows[order[i]]
+        if row.used { fail rk_fail("row: the title block $h's row ${row.key} holds text but no number, so which row is next is not clear: give the tags") }
+    }
+    if next==order.len() { fail rk_fail("row: every revision row of the title block $h is filled, ${std.text.join(names,", ")}") }
+    rows[order[next]].tags.clone()
+}
+
+priv fn rk_once(n:std.json.DocNode,key:str,what:str) fails { DrawingError } {
+    let written=cad_field(n,"written")
+    let it=written.elems()
+    while it.next(written) is .Some(v) {
+        if v.as_str() is .Some(k) && k==key {
+            let number=cad_str(cad_field(n,"current"),"number")
+            fail rk_fail("row: the edit writes revision $number's row in $what already, and a revision has one row there")
+        }
+    }
+}
+
+priv fn rk_title(n:std.json.DocNode,r:std.json.DocNode,w:std.json.DocNode,insert:std.json.DocNode) -> str fails { DrawingError } {
+    let tags=rk_tags(insert,w)?
+    let handle=cad_str(insert,"handle")
+    if handle.is_empty() { fail drawing_error("Missing title block handle") }
+    let key="insert ${dx_key(handle)}"
+    rk_once(n,key,"the title block $handle")?
+    let fields=DxJson {}
+    for i in 0..4 {
+        if !tags[i].is_empty() && r.get(RK_FIELDS[i]) is .Some(value) { fields.put(tags[i],standard_raw(value)) }
+    }
+    let out=DxJson {}
+    out.text("key",key)
+    out.text("handle",handle)
+    out.put("attributes",fields.json())
+    out.json()
+}
+
+priv fn rk_row(n:std.json.DocNode,r:std.json.DocNode,read:std.json.DocNode) -> str fails { DrawingError } {
+    let w=cad_field(n,"where")
+    let forms=0u64
+    for key in ["grid","titleBlock","layout"] { if w.get(key).is_some() { forms+=1 } }
+    if forms!=1 { fail rk_fail("row: where is one of { grid: { window, layout } }, { titleBlock: handle } and { layout }") }
+    if w.get("grid") is .Some(grid) {
+        if w.get("columns") is .Some(c) && !c.is_object() { fail rk_fail("row: columns is an object, such as { number: 0, date: 1 }") }
+        return rk_grid(n,r,read,w,grid)?
+    }
+    if w.get("titleBlock") is .Some(v) {
+        if !edit_handle(v) { fail rk_fail("row: titleBlock is the handle of the title block's insert") }
+        let ix=le_index(read)?
+        let h=le_handle(w,"titleBlock")
+        if ix.handles.get_cloned(h) is .Some(i) && ix.records[i].kind=="entity" {
+            let record=read_document(rk_entity(read,ix.records[i])?)?
+            let insert=record.root()
+            if cad_str(insert,"kind")=="insert" { return rk_title(n,r,w,insert)? }
+        }
+        fail rk_fail("row: $h is not an insert the read holds")
+    }
+    if !cad_field(w,"layout").is_str() { fail rk_fail("row: layout is the name of one of the file's layouts") }
+    let l=q_layout(cad_field(read,"layouts"),cad_str(w,"layout")) ?? fail rk_fail("row: the file has no layout ${rp_raw(w,"layout")}")
+    let entities=cad_field(l,"entities")
+    let it=entities.elems()
+    let handles:Vec<str> = []
+    let selected=it
+    loop {
+        let cursor=it
+        let e=it.next(entities) ?? break
+        if cad_str(e,"kind")!="insert" { continue }
+        let attrs=cad_field(e,"attributes")
+        let scan=attrs.elems()
+        while scan.next(attrs) is .Some(a) {
+            if rk_role(cad_str(a,"tag")).0!=4 { selected=cursor; handles.push(cad_str(e,"handle")); break }
+        }
+    }
+    let label=rp_raw(l,"name")
+    if handles.is_empty() { fail rk_fail("row: no insert on $label holds revision attributes, such as REV1: give the grid, or the title block's handle") }
+    if handles.len()>1 { fail rk_fail("row: the inserts ${std.text.join(handles,", ")} on $label each hold revision attributes: give the title block's handle") }
+    rk_title(n,r,w,le_node(entities,selected)?)?
+}

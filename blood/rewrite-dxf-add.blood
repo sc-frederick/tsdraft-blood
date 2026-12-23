@@ -44,6 +44,8 @@ priv fn rw_dxf_hash(e: std.json.DocNode) -> str fails { DrawingError } {
         "arc-length-dimension" => "center radius startAngle endAngle at placed partial textAt text textBelow style"
         "multileader" => "style shafts at direction landing shaft text textAttachment width textHeight textStyle arrowSize frame mask roots attachments left right top bottom vertical block name scale rotation attributes"
         "table" => "style at direction rows columns title header cells"
+        "image" => "path pixels at u v clip invertClip transparent hidden brightness contrast fade"
+        "underlay" => "path page at scale rotation clip invertClip hidden monochrome fade contrast"
         "solid" | "wipeout" => "points"
         "hatch" => "pattern solid style loops patternType patternAngle patternScale crossed patternLines gradient"
         "ellipse" => "center majorAxis ratio startParameter endParameter normal"
@@ -249,6 +251,7 @@ priv fn rw_dxf_reuse(d: RwDxfDoc, record: u64, name: str, read: std.json.DocNode
         fail drawing_error("DXF mark record has additional data")
     }
     let layouts = cad_field(read, "layouts")
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     let j = rw_dxf_find(r, 70)+1
     while j < r.groups.len() {
         if j+1 >= r.groups.len() || r.groups[j].code != 1 || r.groups[j+1].code != 2 {
@@ -257,7 +260,9 @@ priv fn rw_dxf_reuse(d: RwDxfDoc, record: u64, name: str, read: std.json.DocNode
         let id = r.groups[j].text.ascii_upper_str()
         let h = dx_key(r.groups[j+1].text.trim())
         j += 2
-        if id.starts_with("@") && !id.starts_with("@MODEL/") && !id.starts_with("@LAYOUT/") { continue }
+        if id.starts_with("@") && !edit_place_id(r.groups[j-2].text) { continue }
+        // A repeated handle belongs to the first id in the history.
+        if !seen.insert(h.clone()) { continue }
         let i = d.handles.get_cloned(h) ?? RW_DXF_NONE
         if i == RW_DXF_NONE {
             if additions.ids.contains(id) { fail drawing_error("Missing earlier DXF addition $h") }
@@ -265,7 +270,7 @@ priv fn rw_dxf_reuse(d: RwDxfDoc, record: u64, name: str, read: std.json.DocNode
         }
         if w.erased.contains(i) { continue }
         let held = d.records[i]
-        if !w.reached.insert(i) || (held.section != "ENTITIES" && held.section != "BLOCKS") {
+        if held.section != "ENTITIES" && held.section != "BLOCKS" {
             fail drawing_error("Conflicting DXF edit history")
         }
         let k = w.visible.get_cloned(h) ?? fail drawing_error("Unread earlier DXF addition $h")
@@ -276,29 +281,20 @@ priv fn rw_dxf_reuse(d: RwDxfDoc, record: u64, name: str, read: std.json.DocNode
         let label = if place.is_none() { "" } else { cad_str(space, "name").ascii_upper_str() }
         let old = k.next(cad_field(space, "entities")) ?? fail drawing_error("Missing earlier DXF addition")
         if dx_key(cad_str(old, "handle")) != h { fail drawing_error("Earlier DXF addition moved between spaces") }
-        let digest = rw_dxf_hash(old)?
-        let unchanged = false
-        // The reference table reader omits the entity mark. A later edit
-        // cannot prove ownership of this table from its XRECORD alone.
-        if held.kind == "ACAD_TABLE" {
-            if additions.ids.contains(id) { fail drawing_error("Unverified DXF table replacement") }
-            continue
-        }
-        for m in 0..held.groups.len() {
-            if held.groups[m].code == 102 { fail drawing_error("Earlier DXF addition owns additional records") }
-            if held.groups[m].code != 1001 { continue }
-            if held.groups[m].text != "TSDRAFT" || m+6 != held.groups.len() { fail drawing_error("Unexpected DXF extended data") }
-            for t in m+1..m+6 {
-                if held.groups[t].code != 1000 { fail drawing_error("Incomplete DXF entity mark") }
-            }
-            unchanged = held.groups[m+1].text == "1" && held.groups[m+2].text == name &&
-                held.groups[m+3].text.ascii_upper_str() == id && dx_key(held.groups[m+4].text) == h &&
-                held.groups[m+5].text == digest
-        }
+        // Import checks the mark structure, including the table data
+        // boundary. A modified addition belongs to the user now.
+        let mark = cad_field(old, "mark")
         let next = additions.ids.get_cloned(id) ?? ""
-        if !unchanged {
+        if old.get("mark").is_none() || cad_str(mark, "name") != name ||
+            cad_str(mark, "id").ascii_upper_str() != id || dx_key(cad_str(mark, "handle")) != h ||
+            cad_str(mark, "hash") != rw_dxf_hash(old)? {
             if !next.is_empty() { fail drawing_error("Earlier DXF addition $h has changed") }
             continue
+        }
+        if !w.reached.insert(i) { fail drawing_error("Conflicting DXF edit history") }
+        for g in held.groups {
+            if g.code == 102 { fail drawing_error("Earlier DXF addition owns additional records") }
+            if g.code == 1001 && g.text.ascii_upper_str() != "TSDRAFT" { fail drawing_error("Unexpected DXF extended data") }
         }
         let kind = cad_str(old, "kind")
         if next == "$kind/$label" {
@@ -390,6 +386,6 @@ priv fn rw_dxf_additions(d: RwDxfDoc, edit: std.json.DocNode, read: std.json.Doc
             rw_dxf_add_space(d, edit, read, f.value, f.key_str(), reuse, mut scenes, mut w)?
         }
     }
-    rw_dxf_finish_spaces(d, mut scenes, name, mut a, mut w)?
+    rw_dxf_finish_spaces(d, read, mut scenes, name, mut a, mut w)?
     rw_dxf_register(d, dict, record, name, a.entries, mut w)?
 }

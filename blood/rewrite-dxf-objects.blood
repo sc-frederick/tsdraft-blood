@@ -25,7 +25,11 @@ priv fn rw_dxf_object_paths(d: RwDxfDoc, mut scene: RwDxfScene, mut paths: std.B
             if g.code != 350 && g.code != 360 { continue }
             let h = dx_key(g.text.trim())
             let index = scene.source.handles.get_cloned(h) ?? continue
-            let name = dx_text(r.groups[i].text)?
+            let kind = scene.source.records[index].kind
+            if (kind == "IMAGEDEF" || kind == "PDFDEFINITION") && !scene.files.contains(h) {
+                fail drawing_error("Missing generated DXF media definition")
+            }
+            let name = scene.files.get_cloned(h) ?? dx_text(r.groups[i].text)?
             if name == RW_DXF_STANDARD { name = "Standard" }
             let path = "$prefix/${name.ascii_upper_str()}"
             if paths.contains(h) || path.len() > 4096 { fail drawing_error("Invalid generated dictionary path") }
@@ -57,11 +61,13 @@ priv fn rw_dxf_object_entries(d: RwDxfDoc, scene: RwDxfScene, mut reg: RwDxfRegi
             let child = scene.source.handles.get_cloned(k) ?? continue
             if !scene.added.contains(child) { continue }
             let handle = scene.handles.get_cloned(k) ?? fail drawing_error("Missing DXF object handle")
-            let name = dx_text(r.groups[j].text)?
+            let name = scene.files.get_cloned(k) ?? dx_text(r.groups[j].text)?
             if d.handles.get_cloned(owner) is .Some(host) {
                 rw_dxf_entry(d.records[host], name, handle, d.eol, mut w.plan, g.code)?
             } else {
                 let extra = reg.more.get_cloned(owner) ?? ""
+                w.steps += extra.len()+name.len()
+                if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF dictionary entries") }
                 extra.push(rw_dxf_pair(3, cad_escape(name), d.eol))
                 extra.push(rw_dxf_pair(g.code, handle, d.eol))
                 reg.more.insert(owner.clone(), move extra)
@@ -93,9 +99,13 @@ priv fn rw_dxf_objects(d: RwDxfDoc, mut scene: RwDxfScene, mut reg: RwDxfRegistr
         for i in queue {
             if !needed.contains(i) { continue }
             let r = scene.source.records[i]
-            let style = r.kind == "MLEADERSTYLE" || r.kind == "TABLESTYLE"
-            if style != (pass == 0) { continue }
-            if !style && r.kind != "DICTIONARY" { fail drawing_error("Unsupported added DXF object ${r.kind}") }
+            let listed = r.kind == "MLEADERSTYLE" || r.kind == "TABLESTYLE" || r.kind == "IMAGEDEF" || r.kind == "PDFDEFINITION"
+            if listed != (pass == 0) { continue }
+            if r.kind == "IMAGEDEF_REACTOR" {
+                rw_dxf_include(mut scene, i, d.objects, rw_dxf_take(mut w, d)?)?
+                continue
+            }
+            if !listed && r.kind != "DICTIONARY" { fail drawing_error("Unsupported added DXF object ${r.kind}") }
             let key = paths.get_cloned(r.handle) ?? fail drawing_error("Unnamed DXF object")
             if reg.made.get_cloned(key) is .Some(h) {
                 scene.handles.insert(r.handle.clone(), move h)
@@ -107,7 +117,7 @@ priv fn rw_dxf_objects(d: RwDxfDoc, mut scene: RwDxfScene, mut reg: RwDxfRegistr
         }
     }
     rw_dxf_object_entries(d, scene, mut reg, mut w)?
-    rw_dxf_reactors(d, scene, mut w)?
+    rw_dxf_reactors(d, scene, mut reg, mut w)?
     for i in 0..scene.source.records.len() {
         let r = scene.source.records[i]
         if r.section == "CLASSES" && r.kind == "CLASS" && reg.classes.insert(rw_dxf_get(r, 1)) {
@@ -118,12 +128,13 @@ priv fn rw_dxf_objects(d: RwDxfDoc, mut scene: RwDxfScene, mut reg: RwDxfRegistr
 
 // Reused definitions can hold reverse links to new placements. Keep the
 // file's original list and add only links to records made in this space.
-priv fn rw_dxf_reactors(d: RwDxfDoc, scene: RwDxfScene, mut w: RwDxfWork) fails { DrawingError } {
+priv fn rw_dxf_reactors(d: RwDxfDoc, scene: RwDxfScene, mut reg: RwDxfRegistry, mut w: RwDxfWork) fails { DrawingError } {
     for i in 0..scene.source.records.len() {
         let r = scene.source.records[i]
         if scene.added.contains(i) { continue }
         let h = scene.handles.get_cloned(r.handle) ?? continue
-        let target = d.handles.get_cloned(h) ?? continue
+        let target = d.handles.get_cloned(h) ?? RW_DXF_NONE
+        if target == RW_DXF_NONE && r.kind != "IMAGEDEF" && r.kind != "PDFDEFINITION" { continue }
         let open = false
         let extra = ""
         for g in r.groups {
@@ -136,7 +147,17 @@ priv fn rw_dxf_reactors(d: RwDxfDoc, scene: RwDxfScene, mut w: RwDxfWork) fails 
             extra.push(rw_dxf_pair(g.code, new, d.eol))
         }
         if extra.is_empty() { continue }
+        if target == RW_DXF_NONE {
+            let previous = reg.reactors.get_cloned(h) ?? ""
+            w.steps += previous.len()+extra.len()
+            if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF media placements") }
+            previous.push(extra)
+            reg.reactors.insert(move h, move previous)
+            continue
+        }
         let host = d.records[target]
+        w.steps += host.end-host.start
+        if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF reactor lookups") }
         let at = RW_DXF_NONE
         for g in host.groups {
             if g.code != 102 { continue }

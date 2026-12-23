@@ -1,0 +1,205 @@
+namespace tsdraft
+
+priv fn sdk_sample() -> DrawingModel fails { DrawingError } {
+    let d = DrawingBuilder.new()?
+    d.layer("Notes")?
+    d.begin_block("Station")?
+    d.circle(xy(0.0,0.0),2.0)?
+    d.end_block()?
+    d.line(xy(1.0,2.0),xy(5.0,6.0))?
+    d.insert("Station",xy(15.0,20.0))?
+    d.polyline([xy(40.0,5.0),xy(50.0,5.0),xy(55.0,7.0)])?
+    d.use_layer("Notes")?
+    d.text(xy(10.0,10.0),"East",TextOptions { height:1.0 })?
+    d.text(xy(10.0,10.0),"West",TextOptions { height:1.0 })?
+    d.begin_layout("Plan","ANSI A")?
+    d.line(xy(0.0,1.0),xy(10.0,1.0))?
+    d.viewport(Viewport { corner:xy(1.0,1.0),width:6.0,height:4.0,center:xy(1.0,1.0),ratio:0.1 })?
+    d.end_layout()?
+    d.into_model()?
+}
+
+priv fn sdk_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+test "reader SDK indexes source geometry, visible instances, text and paper" {
+    let m = sdk_sample()?
+    let r = ReadDrawing.open("plan.dxf",sdk_bytes(m.to_dxf()?))?
+    let summary = r.summary()
+    assert summary.geometry && !summary.selective && summary.model_entities == 5
+    assert summary.model_texts == 2 && summary.model_inserts == 1
+    assert summary.bytes == r.bytes().len() && summary.units_code == 1
+    assert r.layers().len() == summary.layers
+    assert r.blocks().len() == 1
+    let layout = r.layouts()
+    assert layout.len() == 1 && layout[0].viewports.len() == 1
+    let lines = r.query(EntityQuery { space:.Layout("plan"),kind:.Some("line") })?
+    assert lines.len() == 1
+    let block = r.query(EntityQuery { space:.Block("STATION") })?
+    assert block.len() == 1
+    let .Circle(center,radius) = block[0].geometry else { fail drawing_error("Missing circle") }
+    assert center.x == 0.0 && radius == 2.0
+    let hits = r.near(xy(17.0,20.0))?
+    assert !hits.capped && hits.entities.len() == 1
+    assert hits.entities[0].handle == block[0].handle && hits.entities[0].through.len() == 1
+    assert hits.entities[0].distance == .Some(0.0)
+    let shown = r.shown(ShownOptions { entities:1 })?
+    assert shown.capped && shown.entities.len() == 1 && shown.entities[0].distance.is_none()
+    assert (try r.shown(ShownOptions { work:4000001 })).is_err()
+    let notes = r.query(EntityQuery { layer:.Some("NOTES"),kind:.Some("text") })?
+    assert notes.len() == 2
+    assert r.query(EntityQuery { handle:.Some(notes[1].handle.clone()) })?.len() == 1
+    let warnings = r.inspect_text(ReadInspectionOptions { handles:.Some([notes[1].handle.clone()]) })?
+    assert !warnings.is_empty() && warnings[0].rule == "text-overlaps-text"
+    assert r.inspect_dimensions()?.is_empty()
+    assert (try r.query(EntityQuery { space:.Layout("Missing") })).is_err()
+    assert (try r.query(EntityQuery { handle:.Some("bad-hex") })).is_err()
+    assert (try r.near(xy(0.0,0.0),NearOptions { sheet:true })).is_err()
+    assert (try r.near(xy(0.0,0.0),NearOptions { within:-1.0 })).is_err()
+    assert (try r.inspect_text(ReadInspectionOptions { units:.Some("mm") })).is_err()
+}
+
+test "reader SDK owns its bytes and binds edits to their full source and label" {
+    let m = sdk_sample()?
+    let r = ReadDrawing.open("base.dwg",m.to_dwg()?)?
+    let line = r.query(EntityQuery { kind:.Some("line") })?[0].handle.clone()
+    let plan = r.edit("move")?
+    assert (try plan.transform([line.clone()],EditTransform { mirror:.Some((xy(1.0,1.0),xy(1.0,1.0))) })).is_err()
+    assert (try plan.erase(["xyz"])).is_err()
+    plan.translate([line.clone()],xy(3.0,-1.0))?
+    let edit = plan.build()?
+    assert !edit.json().is_empty()
+    let copy_plan = r.edit("copy_line")?
+    copy_plan.duplicate([line.clone()],EditTransform { by:.Some(xy(2.0,2.0)) })?
+    let copied = ReadDrawing.open("copy.dwg",r.apply(copy_plan.build()?)?)?
+    assert copied.query(EntityQuery { kind:.Some("line") })?.len() == 2
+    let written = r.apply(edit)?
+    let after = ReadDrawing.open("base.dwg",move written)?
+    let before = r.query(EntityQuery { limit:1 })?
+    let changed = after.query(EntityQuery { handle:.Some(line.clone()) })?
+    let .Line(original,_) = before[0].geometry else { fail drawing_error("Missing source line") }
+    let .Line(a,b) = changed[0].geometry else { fail drawing_error("Missing moved line") }
+    assert original.x == 1.0 && a.x == 4.0 && a.y == 1.0 && b.x == 8.0 && b.y == 5.0
+    assert after.sha256() != r.sha256() && (try after.apply(edit)).is_err()
+    let alias = ReadDrawing.open("other.dwg",r.bytes().to_vec())?
+    assert alias.sha256() == r.sha256() && (try alias.lint_edit(edit)).is_err()
+    let unknown = r.edit("missing")?
+    unknown.erase(["DEADBEEF"])?
+    let missing = unknown.build()?
+    assert !r.lint_edit(missing)?.is_empty()
+    assert (try r.apply(missing)).is_err()
+    assert (try r.edit("bad name")).is_err()
+    assert (try r.edit("units",EditOptions { units:.Some("mm") })).is_err()
+}
+
+test "reader SDK distinguishes a census and a selection from an editable file" {
+    let m = sdk_sample()?
+    let census = ReadDrawing.open("inventory",m.to_dwg()?,ReadOptions { geometry:false })?
+    assert !census.summary().geometry && census.summary().model_texts == 2
+    assert (try census.query()).is_err()
+    assert (try census.edit("move")).is_err()
+    assert (try census.to_svg()).is_err()
+    let only = ReadOptions { areas:[(xy(0.0,0.0),xy(6.0,6.0))] }
+    let limited = ReadDrawing.open("area",sdk_bytes(m.to_dxf()?),only)?
+    assert limited.summary().selective && limited.query()?.len() < 5 && limited.query(EntityQuery { kind:.Some("line") })?.len() == 1
+    assert (try limited.edit("move")).is_err()
+    assert (try ReadDrawing.open("other",m.to_dwg()?,ReadOptions { format:.Dxf })).is_err()
+    assert (try ReadDrawing.open("empty",[])).is_err()
+}
+
+test "reader SDK validates and applies entity, layer, viewport and addition changes" {
+    let m = sdk_sample()?
+    let r = ReadDrawing.open("plan.dxf",sdk_bytes(m.to_dxf()?))?
+    let plan = r.edit("details")?
+    let notes = r.query(EntityQuery { kind:.Some("text") })?
+    let path = r.query(EntityQuery { kind:.Some("polyline") })?
+    let line = r.query(EntityQuery { kind:.Some("line") })?
+    let sheets = r.layouts()
+    plan.change(notes[0].handle,EntityChange { text:.Some(.Replace("East","North")),lineweight:.Some(.Mm(0.25)) })?
+    plan.erase([notes[1].handle.clone()])?
+    plan.vertices(path[0].handle,[xy(40.0,5.0),xy(45.0,6.0),xy(55.0,7.0)])?
+    plan.stretch([line[0].handle.clone()],xy(0.0,0.0),xy(2.0,3.0),xy(-1.0,-2.0))?
+    plan.layer("Notes",LayerChange { color:.Some(.Index(4)) })?
+    plan.viewport(sheets[0].viewports[0].handle,ViewportChange { center:.Some(xy(2.0,3.0)) })?
+    let extra = plan.addition_drawing()?
+    extra.circle(xy(20.0,20.0),1.0)?
+    extra.begin_layout("Ghost","ANSI A")?
+    extra.line(xy(1.0,0.0),xy(1.0,1.0))?
+    extra.end_layout()?
+    assert (try plan.additions(extra)).is_err()
+    let valid = plan.addition_drawing()?
+    valid.circle(xy(20.0,20.0),1.0)?
+    valid.begin_layout("Plan","ANSI A")?
+    valid.circle(xy(2.0,2.0),0.25)?
+    valid.end_layout()?
+    plan.additions(valid)?
+    assert (try plan.additions(valid)).is_err()
+    let edit = plan.build()?
+    let after = ReadDrawing.open("plan.dxf",r.apply(edit)?)?
+    let revised = after.query(EntityQuery { kind:.Some("text") })?
+    assert revised.len() == 1
+    let .Text(note) = revised[0].geometry else { fail drawing_error("Missing revision") }
+    assert note.value == "North"
+    assert after.query(EntityQuery { kind:.Some("circle") })?.len() == 1
+    assert after.query(EntityQuery { space:.Layout("Plan"),kind:.Some("circle") })?.len() == 1
+    assert after.layouts()[0].viewports[0].view_center.x == 2.0
+}
+
+test "reader SDK resolves explicit xref snapshots and repaths only the host" {
+    let base = DrawingBuilder.new()?
+    base.text(xy(3.0,3.0),"See base",TextOptions { height:0.5 })?
+    let child = ReadDrawing.open("base.dwg",base.into_model()?.to_dwg()?)?
+    let d = DrawingBuilder.new()?
+    d.xref(Xref { name:"Base", path:"base.dwg" })?
+    d.insert("Base",xy(0.0,0.0))?
+    d.begin_layout("Sheet","ANSI A")?
+    d.viewport(Viewport { corner:xy(0.0,0.0),width:10.0,height:8.0,center:xy(5.0,4.0),ratio:1.0 })?
+    d.end_layout()?
+    let host = ReadDrawing.open("sheet.dxf",sdk_bytes(d.into_model()?.to_dxf()?))?
+    assert host.xrefs().len() == 1 && host.xrefs()[0].name == "Base"
+    let refs = ReadReferences.new()
+    refs.add("Base",child)?
+    assert (try refs.add("BASE",child)).is_err()
+    let windows = host.xref_areas("Base",.Sheet("Sheet"))?
+    assert windows.len() == 1 && windows[0].0.x == 0.0 && windows[0].1.y == 8.0
+    let projection = host.xref_areas("Base",.Areas([(xy(1.0,1.0),xy(4.0,4.0))]))?
+    assert projection.len() == 1 && projection[0].0.y == 1.0
+    let shown = host.shown(ShownOptions { layout:.Some("Sheet"),sheet:true },refs)?
+    assert shown.entities.len() == 1 && shown.entities[0].viewport == .Some(0)
+    let svg = host.to_svg(.Some("Sheet"),RenderOptions {},refs)?
+    assert svg.contains("See base")
+    let hits = host.near(xy(3.0,3.0),NearOptions { layout:.Some("Sheet"),sheet:true,within:1.0 },refs)?
+    assert hits.entities.len() == 1 && hits.entities[0].xrefs[0] == "Base"
+    let plot = Plotter.new()
+    plot.sheet(svg)?
+    assert host.to_pdf(PdfOptions {},refs)? == plot.finish()?
+    assert (try host.to_pdf(PdfOptions { layouts:["Missing"] },refs)).is_err()
+    let change = host.edit("repath")?
+    change.xref("Base","revised.dwg")?
+    let edited = ReadDrawing.open("sheet.dxf",host.apply(change.build()?)?)?
+    assert edited.xrefs()[0].path == "revised.dwg"
+    assert host.xrefs()[0].path == "base.dwg"
+}
+
+test "reader SDK refuses unsupported editing and ambiguous or invalid inputs" {
+    let old = DrawingBuilder.new(DrawingOptions { dxf:"R12" })?
+    old.line(xy(0.0,0.0),xy(3.0,4.0))?
+    let source = ReadDrawing.open("legacy.dxf",sdk_bytes(old.into_model()?.to_dxf()?))?
+    assert source.query()?.len() == 1 && (try source.edit("modern")).is_err()
+    let model = sdk_sample()?
+    let r = ReadDrawing.open("plan.dwg",model.to_dwg()?)?
+    assert (try ReadDrawing.open("",model.to_dwg()?)).is_err()
+    assert (try ReadDrawing.open("plan",model.to_dwg()?,ReadOptions { blocks:["G"] })).is_err()
+    assert (try ReadDrawing.open("plan",model.to_dwg()?,ReadOptions { geometry:false,layouts:["Plan"] })).is_err()
+    let builder = r.edit("checked")?
+    assert (try builder.translate([],xy(0.0,1.0))).is_err()
+    assert (try builder.vertices("A",[xy(1.0,2.0)])).is_err()
+    assert (try builder.change("A",EntityChange { attributes:[("Mark",.Value("a")),("MARK",.Value("b"))] })).is_err()
+    assert (try builder.layer("Notes",LayerChange { color:.Some(.ByLayer) })).is_err()
+    assert (try builder.viewport("A",ViewportChange { ratio:.Some(-1.0) })).is_err()
+    let other = DrawingBuilder.new(DrawingOptions { units:"ft" })?
+    assert (try builder.additions(other)).is_err()
+    assert (try r.to_svg(.None,RenderOptions {},ReadReferences.new(),"[]")).is_err()
+}

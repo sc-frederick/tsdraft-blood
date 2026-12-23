@@ -1,0 +1,153 @@
+// Schedule copies are requests to the caller's live drawing, never a
+// pre-built entity list. Pen options precede the entity-specific options.
+namespace tsdraft
+
+priv fn rk_pen(e:std.json.DocNode) -> DxJson {
+    let pen=DxJson {}
+    let color=rp_color(e)
+    if !color.is_empty() { pen.fields=color[1..color.len()].clone() }
+    if e.get("alpha") is .Some(a) {
+        if a.is_str() { pen.text("transparency","ByBlock") }
+        else { pen.num("transparency",(100.0-cad_num(e,"alpha")/2.55).round()) }
+    }
+    eb_copy(mut pen,e,"linetype")
+    let weight=cad_num(e,"lineweight",-1.0)
+    if weight== -2.0 { pen.text("lineweight","ByBlock") }
+    else if weight== -3.0 { pen.text("lineweight","Default") }
+    else if weight!= -1.0 { pen.num("lineweight",weight/100.0) }
+    eb_copy(mut pen,e,"linetypeScale")
+    pen
+}
+
+priv fn rk_at(p:GeoPoint,by:f64) -> str fails { DrawingError } {
+    if !(p.y+by).is_finite() { fail drawing_error("Row displacement overflow") }
+    dx_xy(p.x,p.y+by)
+}
+
+priv fn rk_label(e:std.json.DocNode,words:str,read:std.json.DocNode) fails { DrawingError } {
+    let align=cad_str(e,"align")
+    if align=="aligned" || align=="fit" || cad_bool(e,"backward") || cad_bool(e,"upsideDown") {
+        fail drawing_error("Uncopyable revision text")
+    }
+    let key=author_key(cad_str(e,"style"))
+    let styles=cad_field(read,"textStyles")
+    let it=styles.elems()
+    let found=false
+    let width=1.0f64
+    let slant=0.0f64
+    while it.next(styles) is .Some(style) {
+        if author_key(cad_str(style,"name"))!=key { continue }
+        found=true
+        width=cad_num(style,"widthFactor",1.0)
+        slant=cad_num(style,"oblique")
+        if align=="middle" {
+            let (name,exact)=le_font(cad_str(style,"family",cad_str(style,"font")))?
+            if !exact || le_metrics(words,name,align)?.approximate { fail drawing_error("Unknown Middle placement") }
+        }
+        break
+    }
+    if width!=cad_num(e,"widthFactor",1.0) || slant!=cad_num(e,"oblique") ||
+        (align=="middle" && (!found || e.get("alignAt").is_none())) { fail drawing_error("Unknown revision label placement") }
+}
+
+priv fn rk_command(e:std.json.DocNode,by:f64,replacement:Option<str>,read:std.json.DocNode) -> str fails { DrawingError } {
+    let kind=cad_str(e,"kind")
+    let pen=rk_pen(e)
+    let args:Vec<str> = []
+    let method=kind.clone()
+    match kind {
+        "line"=>{
+            args.push(rk_at(cad_point(e,"from"),by)?)
+            args.push(rk_at(cad_point(e,"to"),by)?)
+        },
+        "polyline"=>{
+            let list=cad_field(e,"points")
+            let it=list.elems()
+            let points:Vec<str> = []
+            while it.next(list) is .Some(p) { points.push(rk_at(cad_pair(p),by)?) }
+            args.push(rp_array(points))
+            args.push(rp_raw(e,"closed"))
+            for k in ["bulges","width","widths"] { eb_copy(mut pen,e,k) }
+            if cad_bool(e,"linetypeGeneration") { pen.flag("linetypeGeneration",true) }
+        },
+        "circle"|"arc"|"ellipse"=>{
+            args.push(rk_at(cad_point(e,"center"),by)?)
+            if kind=="ellipse" {
+                if e.get("startParameter").is_some() || e.get("endParameter").is_some() { fail drawing_error("Partial ellipse in revision row") }
+                args.push(rp_raw(e,"majorAxis"))
+                args.push(rp_raw(e,"ratio"))
+            } else {
+                args.push(rp_raw(e,"radius"))
+                if kind=="arc" { args.push(rp_raw(e,"start")); args.push(rp_raw(e,"end")) }
+            }
+        },
+        "text"=>{
+            let old=cad_str(e,"value")
+            let words=if replacement is .Some(s) { sch_words(old,s) } else { old.clone() }
+            rk_label(e,words,read)?
+            let point=if e.get("alignAt").is_some() { "alignAt" } else { "at" }
+            args.push(rk_at(cad_point(e,point),by)?)
+            args.push(std.json.encode(words))
+            eb_copy(mut pen,e,"height")
+            eb_copy(mut pen,e,"style")
+            if cad_num(e,"rotation")!=0.0 { eb_copy(mut pen,e,"rotation") }
+            let align=cad_str(e,"align")
+            if align=="center" || align=="right" || align=="middle" { pen.text("align",align) }
+            eb_copy(mut pen,e,"valign")
+        },
+        "mtext"=>{
+            method="paragraph"
+            let old=cad_str(e,"value")
+            let words=if replacement is .Some(s) { sch_paragraph_words(old,s)? } else { old.clone() }
+            args.push(std.json.encode(words))
+            pen.put("at",rk_at(cad_point(e,"at"),by)?)
+            eb_copy(mut pen,e,"height")
+            eb_copy(mut pen,e,"style")
+            if cad_num(e,"width")>0.0 { eb_copy(mut pen,e,"width") }
+            if cad_num(e,"rotation")!=0.0 { eb_copy(mut pen,e,"rotation") }
+            let k=cad_num(e,"attachment",1.0).max(1.0).min(9.0).to_u64()-1
+            pen.text("align",match k%3 { 0=>"left",1=>"center",_=>"right" })
+            pen.text("valign",match k/3 { 0=>"top",1=>"middle",_=>"bottom" })
+            if cad_num(e,"lineSpacing")!=1.0 { eb_copy(mut pen,e,"lineSpacing") }
+            eb_copy(mut pen,e,"lineSpacingStyle")
+            eb_copy(mut pen,e,"columns")
+            if e.get("mask") is .Some(m) {
+                if m.get("trueColor").is_some() { fail drawing_error("True color paragraph mask") }
+                let mask=DxJson {}
+                eb_copy(mut mask,m,"offsetFactor")
+                eb_copy(mut mask,m,"color")
+                pen.put("mask",mask.json())
+            }
+        },
+        _=>fail drawing_error("Unsupported schedule copy")
+    }
+    args.push(pen.json())
+    let out=DxJson {}
+    eb_copy(mut out,e,"layer")
+    eb_copy(mut out,e,"handle")
+    out.text("method",method)
+    out.array("args",args)
+    out.json()
+}
+
+priv fn rk_commands(plan:str,read:std.json.DocNode) -> str fails { DrawingError } {
+    let doc=read_document(plan)?
+    let p=doc.root()
+    let copies=cad_field(p,"copies")
+    let it=copies.elems()
+    let commands:Vec<str> = []
+    let left=67108864u64
+    while it.next(copies) is .Some(c) {
+        let replacement:Option<str> = if c.get("value") is .Some(v) { v.as_str() } else { .None }
+        let e=cad_field(c,"entity")
+        if cad_str(e,"kind")=="text" { q_allow(mut left,cad_count(read,"textStyles"))? }
+        let cmd=rk_command(e,cad_num(c,"by"),replacement,read)?
+        q_allow(mut left,cmd.len()+1)?
+        commands.push(move cmd)
+    }
+    let out=DxJson {}
+    eb_copy(mut out,p,"space")
+    eb_copy(mut out,p,"statements")
+    out.array("copies",commands)
+    out.json()
+}

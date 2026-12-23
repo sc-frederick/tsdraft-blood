@@ -8,6 +8,7 @@ import { createDrawing, dxfEditor, editDrawing, editDXF, toDXF } from "../src/in
 import site from "../examples/site-plan.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import { annotations } from "./check-rewrite-dxf-annotations.mjs";
+import { links, media, polylines, leaders, history } from "./check-rewrite-dxf-links.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const folder = mkdtempSync(join(tmpdir(), "tsdraft-rewrite-"));
@@ -584,6 +585,11 @@ try {
     plan(sharedRead, (e) => e.move(parts, { by: [1, 2] })),
   );
   await annotations(compare, refuse, plan);
+  await links(compare, refuse, plan);
+  await media(compare, refuse, plan);
+  await polylines(compare, refuse, plan);
+  await leaders(compare, refuse, plan);
+  await history(compare);
   console.log(checks + " direct DXF edit comparisons passed");
 } finally {
   rmSync(folder, { recursive: true, force: true });

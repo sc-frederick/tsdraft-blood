@@ -1,0 +1,242 @@
+namespace tsdraft
+
+// Model and paper boxes are keyed by handle. For a model entity seen on
+// paper preserve the order in which its viewports first showed it.
+priv struct RkBoxes {
+    boxes:Map<str,ReadBox> = Map.new()
+    order:Map<str,u64> = Map.new()
+    views:Vec<Vec<u64>> = []
+    texts:Vec<ReadBox> = []
+    extent:ReadBox=ReadBox {}
+    metric:bool=false
+}
+
+priv fn RkBoxes.add(mut s:RkBoxes,h:str,v:u64,box:ReadBox) {
+    if h.is_empty() { return }
+    let key=h.clone()
+    if v!=std.u64.MAX {
+        key="$h/$v"
+        if !s.boxes.contains(key) {
+            let i=s.order.get_cloned(h) ?? {
+                s.order.insert(h.clone(),s.views.len())
+                s.views.push([])
+                s.views.len()-1
+            }
+            s.views[i].push(v)
+        }
+    }
+    let b=le_join(s.boxes.get_cloned(key) ?? ReadBox {},box)
+    s.boxes.insert(move key,b)
+}
+
+priv fn rk_boxes(doc:std.json.Doc,index:LeIndex,name:str,mut left:u64) -> RkBoxes fails { DrawingError } {
+    let read=doc.root()
+    let result=RkBoxes {}
+    let views:Vec<RkView> = []
+    let layout:Option<str> = .None
+    if !name.is_empty() {
+        let l=q_layout(cad_field(read,"layouts"),name) ?? return result
+        result.metric=cad_num(l,"paperUnits")==1.0
+        layout=.Some(cad_str(l,"name"))
+        let list=cad_field(l,"viewports")
+        let it=list.elems()
+        while it.next(list) is .Some(v) {
+            let frame=rk_frame(v)
+            result.extent=le_join(result.extent,frame)
+            result.add(le_handle(v),std.u64.MAX,frame)
+            views.push(rk_view(v,l,mut left)?)
+        }
+    }
+    // Use the same picture walk as spaceShows and sheetShows. Its boxes
+    // already include insert transforms, frozen layers and text metrics.
+    let empty=read_json("{}")?
+    let book=q_picture(doc,empty.root(),layout)?
+    let raw=q_answer(book,read,empty.root(),false,!name.is_empty(),layout)?
+    let shown=read_document(raw)?
+    let list=cad_field(shown.root(),"entities")
+    let it=list.elems()
+    while it.next(list) is .Some(e) {
+        let b=rk_box(cad_field(e,"box"))
+        let v=cad_field(e,"viewport").as_u64() ?? std.u64.MAX
+        let through=cad_field(e,"through")
+        let top=if through.at(0) is .Some(t) { dx_key(t.as_str() ?? "") } else { "" }
+        let h=if cad_count(e,"xrefs")==0 { le_handle(e) } else { "" }
+        if v==std.u64.MAX {
+            result.extent=le_join(result.extent,b)
+        } else {
+            if v>=views.len() { continue }
+            let path=LePiece {}
+            if top.is_empty() && !h.is_empty() && index.handles.get_cloned(h) is .Some(i) && index.records[i].kind=="entity" {
+                let record=read_document(rk_entity(read,index.records[i])?)?
+                let own=record.root()
+                q_allow(mut left,cad_count(own,"points"))?
+                path=rk_path(own)?
+            }
+            b=rk_seen(views[v],path,b,mut left)?
+            if !b.known() { continue }
+        }
+        if def_nonblank(cad_str(e,"text")) { result.texts.push(b) }
+        result.add(top,v,b)
+        if h!=top { result.add(h,v,b) }
+    }
+    result
+}
+
+priv fn rk_both(statements:std.json.DocNode) -> std.Set<str> {
+    let both:std.Set<str> = std.Set.new()
+    let it=statements.elems()
+    while it.next(statements) is .Some(s) {
+        match cad_str(s,"kind") {
+            "change"|"vertices"=>{ let _=both.insert(le_handle(s)) },
+            "stretch"=>{
+                let list=cad_field(s,"handles")
+                let each=list.elems()
+                while each.next(list) is .Some(h) { let _=both.insert(dx_key(h.as_str() ?? "")) }
+            },
+            _=>{}
+        }
+    }
+    both
+}
+
+priv fn rk_flat(h:str,now:RkBoxes,old:RkBoxes,kept:LeIndex,both:std.Set<str>,changed:bool) -> ReadBox {
+    let b=now.boxes.get_cloned(h) ?? ReadBox {}
+    if !changed { return b }
+    let was=old.boxes.get_cloned(h) ?? ReadBox {}
+    if !kept.handles.contains(h) { return was }
+    if both.contains(h) { return le_join(b,was) }
+    b
+}
+
+priv struct RkGroups {
+    by_view:Map<u64,u64> = Map.new()
+    items:Vec<ReadBox> = []
+}
+
+priv fn RkGroups.enter(mut g:RkGroups,s:RkBoxes,h:str,mut left:u64) -> bool fails { DrawingError } {
+    let i=s.order.get_cloned(h) ?? return false
+    q_allow(mut left,s.views[i].len())?
+    for v in s.views[i] {
+        let b=s.boxes.get_cloned("$h/$v") ?? continue
+        if g.by_view.get_cloned(v) is .Some(j) { g.items[j]=le_join(g.items[j],b) }
+        else { g.by_view.insert(v,g.items.len()); g.items.push(b) }
+    }
+    true
+}
+
+priv fn rk_names(list:std.json.DocNode) -> Vec<str> {
+    let out:Vec<str> = []
+    let each=list.elems()
+    while each.next(list) is .Some(h) { out.push(h.as_str() ?? "") }
+    out
+}
+
+priv fn rk_merge(groups:[ReadBox],offset:f64,mut left:u64) -> Vec<ReadBox> fails { DrawingError } {
+    let merged:Vec<ReadBox> = []
+    for group in groups {
+        let b=group
+        let i=merged.len()
+        q_allow(mut left,i)?
+        while i>0 {
+            i-=1
+            if le_intersect(rk_grow(merged[i],offset),rk_grow(b,offset)).known() {
+                b=le_join(b,merged[i])
+                let _=merged.remove(i) ?? fail drawing_error("Invalid group")
+            }
+        }
+        merged.push(b)
+    }
+    merged
+}
+
+// A move only needs its destination. A reshape needs both states, and
+// an erased handle can only be measured in the original read.
+priv fn rk_plans(n:std.json.DocNode,read:std.json.DocNode,o:std.json.DocNode) -> str fails { DrawingError } {
+    let ask=cad_field(n,"ask")
+    let layout=cad_str(ask,"layout")
+    let model=cad_bool(o,"model")
+    let window=ask.get("box").is_some()
+    let changed=n.get("after").is_some()
+    let after=n.get("after") ?? read
+    let raw=standard_raw(after)
+    let doc=read_document(raw)?
+    inspect_checked_read(doc)?
+    // Cursors belong to one tape. Build the indexes on the documents
+    // that the picture walk will use, not on nodes of the request.
+    let kept=le_index(doc.root())?
+    let both=rk_both(cad_field(n,"statements"))
+    let models=rk_names(cad_field(ask,"model"))
+    let paper=rk_names(cad_field(ask,"paper"))
+    let needs=false
+    if changed {
+        for list in [models.view_of(),paper.view_of()] {
+            for h in list { if !kept.handles.contains(h) || both.contains(h) { needs=true; break } }
+        }
+    }
+    let was=if needs { standard_raw(read) } else { "{}" }
+    let old=read_document(was)?
+    let before=if needs { le_index(old.root())? } else { LeIndex {} }
+    let names:Vec<str> = []
+    let infer=!model && layout.is_empty()
+    if infer {
+        let sheets=cad_field(read,"layouts")
+        let it=sheets.elems()
+        while it.next(sheets) is .Some(l) { names.push(cad_str(l,"name")) }
+    } else { names.push(layout.clone()) }
+    if names.len()>128 || names.len()*(raw.len()+was.len())>134217728 { fail drawing_error("Revision sheet walk limit") }
+    let showing:Vec<str> = []
+    let selected=RkGroups {}
+    let page=RkBoxes {}
+    let missing=""
+    let left=16000000u64
+    for name in names {
+        let now=rk_boxes(doc,kept,name,mut left)?
+        let prior=if needs { rk_boxes(old,before,name,mut left)? } else { RkBoxes {} }
+        let groups=RkGroups {}
+        let absent=""
+        if window { groups.items.push(rk_box(cad_field(ask,"box"))) }
+        else {
+            let flat=ReadBox {}
+            let direct=if model { models.view_of() } else { paper.view_of() }
+            for h in direct {
+                let b=rk_flat(h,now,prior,kept,both,changed)
+                if !b.known() {
+                    let where=if model { "in model space" } else { "on ${std.json.encode(name)}" }
+                    fail rk_fail("cloud: $h draws nothing $where: its layer is off, frozen or does not plot")
+                }
+                flat=le_join(flat,b)
+            }
+            if flat.known() { groups.items.push(flat) }
+            if !model {
+                for h in models {
+                    let found=false
+                    if !changed || kept.handles.contains(h) { found=groups.enter(now,h,mut left)? }
+                    if needs && (!kept.handles.contains(h) || both.contains(h)) {
+                        found=groups.enter(prior,h,mut left)? || found
+                    }
+                    if !found && absent.is_empty() { absent=h.clone() }
+                }
+            }
+        }
+        if infer && groups.items.is_empty() { continue }
+        showing.push(name.clone())
+        if showing.len()==1 { missing=move absent; selected=move groups; page=move now; layout=name.clone() }
+    }
+    if showing.is_empty() { fail rk_fail("cloud: no sheet of the file shows ${std.text.join(models,", ")} as the edit leaves it: give model: true for a cloud in model space, or the layout") }
+    if showing.len()>1 { fail rk_fail("cloud: the sheets ${rk_list(showing)} each show ${std.text.join(models,", ")}: give the layout to cloud them on") }
+    if !missing.is_empty() {
+        fail rk_fail("cloud: the sheet ${std.json.encode(layout)} does not show $missing as the edit leaves it: no viewport of it shows it, or its layer is frozen there")
+    }
+    if selected.items.is_empty() { fail drawing_error("Missing cloud target") }
+    let (scale,metric)=if model { rk_scale(after,selected.items[0]) } else { (1.0f64,page.metric) }
+    let offset=cad_num(o,"offset",if metric { 3.0 } else { 0.125 })*scale
+    let arc=cad_num(o,"arc",if metric { 10.0 } else { 0.375 })*scale
+    if !(offset+arc).is_finite() { fail drawing_error("Invalid plotted size") }
+    let merged=rk_merge(selected.items,offset,mut left)?
+    let plans:Vec<str> = []
+    for b in merged {
+        q_allow(mut left,page.texts.len())?
+        plans.push(rk_plan(layout,b,arc,offset,scale,page,cad_str(n,"id"),plans.len())?)
+    }
+    "{\"plans\":${rp_array(plans)}}"
+}

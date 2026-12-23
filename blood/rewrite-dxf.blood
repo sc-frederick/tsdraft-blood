@@ -8,8 +8,14 @@ priv struct RwDxfWork {
     priv visible: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new(),
     priv reached: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv erased: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv statement: u64 = 0,
+    priv copied: std.BTreeMap<u64,u64> = std.BTreeMap.new(),
+    priv moves: std.BTreeMap<u64,u64> = std.BTreeMap.new(),
+    priv unchanged: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv partial: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv links: RwDxfLinks = RwDxfLinks {},
     priv moved: std.BTreeSet<u64> = std.BTreeSet.new(),
-    priv pending: Vec<RwDxfEnd> = [],
+    priv pending: Vec<RwDxfFollower> = [],
     priv paper: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new(),
     priv spaces: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     priv views: std.BTreeSet<str> = std.BTreeSet.new(),
@@ -29,20 +35,36 @@ priv fn rw_dxf_ref(c: i64) -> bool {
 }
 
 priv fn rw_dxf_check_refs(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } {
-    if w.erased.len() == 0 && w.moved.len() == 0 { return }
+    if w.erased.len() == 0 && w.moved.len() == 0 && w.copied.len() == 0 { return }
     for i in 0..d.records.len() {
-        if w.erased.contains(i) { continue }
-        let braces = ""
         let r = d.records[i]
+        if r.kind == "LEADER" { rw_dxf_leader_pair(d, i, w)? }
+        if w.erased.contains(i) || (w.erased.len() == 0 && w.moved.len() == 0) { continue }
+        let braces = ""
+        let boundary = false
         let data = false
         for j in 0..r.groups.len() {
             let g = r.groups[j]
             if g.code == 102 { braces = g.text.trim(); continue }
             if g.code == 1001 { data = true }
+            if g.code == 100 { boundary = r.kind == "HATCH" && g.text.trim() == "AcDbHatch" }
             if !rw_dxf_ref(g.code) { continue }
-            let target = d.handles.get_cloned(dx_key(g.text.trim())) ?? continue
+            let link = g.code == 330 && boundary && g.own
+            let found = d.handles.get_cloned(dx_key(g.text.trim()))
+            if link && w.moved.contains(i) && found.is_none() { fail drawing_error("Missing DXF hatch boundary") }
+            let target = found ?? continue
+            let back = braces == "{ACAD_REACTORS" && g.code == 330 && d.records[target].kind == "HATCH"
+            if (link || back) && !w.erased.contains(target) && (w.moved.contains(i) || w.moved.contains(target)) {
+                // An untouched island need not be selected with a partially stretched perimeter.
+                if link && !w.moved.contains(target) && w.unchanged.contains("$i/$target") { continue }
+                if back && !w.moved.contains(i) && w.unchanged.contains("$target/$i") { continue }
+                let batch = w.moves.get_cloned(i) ?? fail drawing_error("A DXF hatch moves with its boundary")
+                if (w.moves.get_cloned(target) ?? 0) != batch || w.partial.contains(i) != w.partial.contains(target) ||
+                    d.records[target].owner != r.owner { fail drawing_error("A DXF hatch moves with its boundary") }
+                continue
+            }
             if w.moved.contains(target) && (r.kind == "HATCH" || r.kind == "DIMASSOC" ||
-                r.kind == "LEADER" || r.kind == "VIEWPORT" || r.kind == "FIELD") {
+                (r.kind == "LEADER" && g.code != 340) || r.kind == "VIEWPORT" || r.kind == "FIELD") {
                 fail drawing_error("DXF movement would break an association")
             }
             if !w.erased.contains(target) { continue }
@@ -66,7 +88,7 @@ priv fn rw_dxf_check_refs(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } 
 priv fn rw_dxf_simple(r: RwDxfRecord) -> bool {
     match r.kind {
         "LINE" | "CIRCLE" | "ARC" | "POINT" | "SOLID" | "TRACE" | "LWPOLYLINE" |
-        "TEXT" | "MTEXT" | "ELLIPSE" | "SPLINE" | "INSERT" | "WIPEOUT" | "HATCH" => true
+        "TEXT" | "MTEXT" | "LEADER" | "ELLIPSE" | "SPLINE" | "INSERT" | "WIPEOUT" | "HATCH" => true
         _ => false
     }
 }
@@ -86,11 +108,12 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
         rw_dxf_view_set(r, mut w.plan, 20, rw_dxf_view_number(r, 20)?+t.by.y, true)?
         return
     }
-    let placed = kind == "move" && (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY")
+    let heavy = r.kind == "POLYLINE"
+    let placed = (kind == "move" || kind == "erase" || kind == "change") && (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY")
     let erase_note = kind == "erase" && (rw_dxf_picture(r.kind) || r.kind == "MULTILEADER")
     let inside = w.local.contains(i)
     if inside && (kind == "copy" || !rw_dxf_simple(r)) { fail drawing_error("Unsupported edit in a DXF block definition") }
-    if (!inside && !w.visible.contains(h)) || (!rw_dxf_simple(r) && !erase_note && !placed) ||
+    if (!inside && !w.visible.contains(h)) || (!rw_dxf_simple(r) && !erase_note && !placed && !heavy) ||
         (r.section != "ENTITIES" && r.section != "BLOCKS") {
         fail drawing_error("DXF handle $h is not an editable entity")
     }
@@ -101,21 +124,31 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
         fail drawing_error("Array inserts are unsupported")
     }
     if !w.reached.insert(i) { fail drawing_error("Multiple statements reach DXF handle $h") }
-    if kind == "stretch" && (r.kind == "LWPOLYLINE" || r.kind == "ARC" || r.kind == "HATCH") {
+    let end = if heavy { rw_dxf_poly_end(d, i, mut w)? } else { i }
+    if (heavy && kind == "vertices") || (kind == "stretch" && (heavy || (r.kind == "TEXT" && !inside) || r.kind == "LWPOLYLINE" || r.kind == "ARC" || r.kind == "HATCH")) {
         if inside { fail drawing_error("Curve stretch requires a model or paper space") }
         let k = w.visible.get_cloned(h) ?? fail drawing_error("Missing DXF stretch target")
         let space = if w.paper.get_cloned(h) is .Some(layout) {
-            layout.next(cad_field(read, "layouts")) ?? fail drawing_error("Missing DXF stretch layout")
+            le_node(cad_field(read, "layouts"), layout)?
         } else { cad_field(read, "model") }
-        let e = k.next(cad_field(space, "entities")) ?? fail drawing_error("Invalid DXF stretch index")
+        let e = le_node(cad_field(space, "entities"), k)?
         if dx_key(cad_str(e, "handle")) != h { fail drawing_error("Mismatched DXF stretch source") }
+        rw_dxf_moving_links(d, r, mut w)?
         w.steps += e.raw_bytes().len
         if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF stretch work") }
-        if rw_dxf_curve_stretch(r, e, s, mut w.plan)? { let _ = w.moved.insert(i) }
+        let result = rw_dxf_curve_stretch(d, i, end, read, e, s, mut w)?
+        if result is .Unchanged { return }
+        let _ = w.moved.insert(i)
+        w.moves.insert(i, w.statement)
+        if result is .Partial { let _ = w.partial.insert(i) }
         return
     }
     if kind == "stretch" && !rw_dxf_stretches(r, s)? { return }
-    if kind == "copy" { rw_dxf_copy(file, d, i, s, mut w)?; return }
+    if kind == "copy" {
+        w.copied.insert(i, w.statement)
+        rw_dxf_copy(file, d, i, end, s, mut w)?
+        return
+    }
     if kind == "erase" {
         let _ = w.erased.insert(i)
         rw_dxf_put(mut w.plan, r.start, r.end, "")?
@@ -123,14 +156,12 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
         rw_dxf_change(d, r, cad_field(s, "changes"), false, mut w.plan)?
     } else {
         let _ = w.moved.insert(i)
+        if kind == "move" { w.moves.insert(i, w.statement) }
         if kind == "vertices" { rw_dxf_vertices(r, s, mut w.plan)? }
         else { rw_dxf_move(r, s, mut w.plan)? }
     }
-    for g in r.groups {
-        if g.code == 102 && g.text.trim().starts_with("{") && kind != "erase" {
-            fail drawing_error("Unsupported DXF entity reactors or extension dictionary")
-        }
-    }
+    if kind != "erase" { rw_dxf_moving_links(d, r, mut w)? }
+    if heavy { rw_dxf_poly_followers(d, i, end, s, mut w)?; return }
     let changes = cad_field(s, "changes")
     if kind == "change" && changes.get("attributes").is_some() && rw_dxf_get(r, 66) != "1" {
         fail drawing_error("DXF insert has no attributes")
@@ -207,12 +238,10 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     let dict = rw_dxf_dictionary(d, d.root, "TSDRAFT")?
     let history = rw_dxf_dictionary(d, dict, cad_str(root, "name"))?
     let additions = root.get("additions").is_some() || history != RW_DXF_NONE
+    let json = rw_dxf_read(file,d.clean.view_of(),root)?
+    let read = read_document(json)?
+    rw_preflight(edit,read)?
     if s.len() == 0 && !additions { return rw_dxf_apply(file, 0, file.len(), mut w.plan)? }
-    if root.get("only").is_some() || root.get("revision").is_some() {
-        fail drawing_error("Partial reads or revision checks are unsupported in DXF editing")
-    }
-    let json = import_dxf_geometry(d.clean.view_of())?
-    let read = std.json.Doc.parse(json) ?? fail drawing_error("Invalid DXF read model")
     let model = cad_field(read.root(), "model")
     rw_dxf_visible(model, mut w)
     let layouts = cad_field(read.root(), "layouts")
@@ -234,6 +263,7 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     let retain = false
     let it = s.elems()
     while it.next(s) is .Some(statement) {
+        w.statement += 1
         let kind = cad_str(statement, "kind")
         if paths != (kind == "xref") { fail drawing_error("DXF repath must stand alone") }
         if paths { rw_dxf_xref(d, statement, mut w)? }
@@ -256,6 +286,7 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
             rw_dxf_reach(file, d, read.root(), mut w, statement, cad_str(statement, "handle"))?
         } else if kind == "copy" || kind == "move" || kind == "erase" || kind == "stretch" {
             let handles = cad_field(statement, "handles")
+            if kind == "copy" { rw_dxf_copy_links(d, handles, mut w)? }
             let list = handles.elems()
             let seen: std.BTreeSet<str> = std.BTreeSet.new()
             while list.next(handles) is .Some(v) {

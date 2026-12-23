@@ -1,0 +1,177 @@
+namespace tsdraft
+
+priv fn rk_bow(length:f64,arc:f64) -> f64 {
+    (length/(length/arc).round().max(1.0))*AUTHOR_CLOUD_BULGE/2.0
+}
+
+priv fn rk_bands(b:ReadBox,arc:f64) -> [ReadBox;4] {
+    let x=rk_bow(b.x1-b.x0,arc)
+    let y=rk_bow(b.y1-b.y0,arc)
+    [ReadBox { x0:b.x0-y,y0:b.y0,x1:b.x0,y1:b.y1 },
+     ReadBox { x0:b.x0,y0:b.y0-x,x1:b.x1,y1:b.y0 },
+     ReadBox { x0:b.x1,y0:b.y0,x1:b.x1+y,y1:b.y1 },
+     ReadBox { x0:b.x0,y0:b.y1,x1:b.x1,y1:b.y1+x }]
+}
+
+priv fn rk_edges(b:ReadBox) -> [f64;4] { [b.x0,b.y0,b.x1,b.y1] }
+
+priv fn rk_route(b:ReadBox,offset:f64,arc:f64,bounds:ReadBox,texts:[ReadBox]) -> ReadBox {
+    let original=rk_grow(b,offset)
+    if bounds.known() { original=le_intersect(original,bounds) }
+    if !original.known() || texts.is_empty() { return original }
+    let bands=rk_bands(original,arc)
+    let first=rk_edges(original)
+    let next=first
+    let limit=rk_edges(bounds)
+    for i in 0..4 {
+        let sign=if i<2 { -1.0 } else { 1.0 }
+        for text in texts {
+            if !le_intersect(bands[i],text).known() { continue }
+            let height=text.y1-text.y0
+            let edge=rk_edges(text)[i]+sign*offset.min(height/2.0)
+            if sign*(edge-first[i])>(2.0*height).min(arc/2.0) { return original }
+            if sign*(edge-next[i])>0.0 { next[i]=edge }
+        }
+        if bounds.known() && next[i]!=first[i] && sign*(next[i]-limit[i])>=0.0 { return original }
+    }
+    let out=ReadBox { x0:next[0],y0:next[1],x1:next[2],y1:next[3] }
+    for side in rk_bands(out,arc) {
+        for text in texts { if le_intersect(side,text).known() { return original } }
+    }
+    out
+}
+
+priv fn rk_whole(layout:str,b:ReadBox) -> str fails { DrawingError } {
+    "cloud: the cloud would go around the whole of the sheet ${std.json.encode(layout)}, ${rk_named(b)?}, which marks nothing: cloud what changed"
+}
+
+priv fn rk_plan(layout:str,b:ReadBox,arc:f64,offset:f64,scale:f64,page:RkBoxes,id:str,k:u64) -> str fails { DrawingError } {
+    let out=DxJson {}
+    let target=DxJson {}
+    let bounds=ReadBox {}
+    if !layout.is_empty() {
+        target.text("layout",layout)
+        if page.extent.known() {
+            if rk_holds(rk_grow(b,offset),page.extent) { fail rk_fail(rk_whole(layout,page.extent)?) }
+            let inner=rk_grow(page.extent,-0.3*arc)
+            if inner.x0<inner.x1 && inner.y0<inner.y1 { bounds=inner }
+            out.put("extent",rk_box_json(page.extent))
+        }
+    }
+    target.put("box",rk_box_json(b))
+    target.num("offset",offset)
+    target.num("arc",arc)
+    if bounds.known() { target.put("bounds",rk_box_json(bounds)) }
+    out.put("target",target.json())
+    out.num("scale",scale)
+    out.text("id",if k==0 { id.clone() } else { "$id-${k+1}" })
+    let route=rk_route(b,offset,arc,bounds,page.texts)
+    let points:Vec<str> = []
+    if route.known() { for p in le_corners(route) { points.push(dx_xy(p.x,p.y)) } }
+    out.array("outline",points)
+    let where=if layout.is_empty() { "undefined" } else { std.json.encode(layout) }
+    out.text("empty","cloud: the cloud around ${rk_named(b)?} has no room inside the sheet $where")
+    out.json()
+}
+
+// A user route runs once, on the host. Validate its final geometry only
+// after the drawing accepted it, in the same order as a default route.
+priv fn rk_outline(n:std.json.DocNode) -> str fails { DrawingError } {
+    let target=cad_field(n,"target")
+    let extent=rk_box(cad_field(n,"extent"))
+    let limit=if target.get("bounds") is .Some(inside) { rk_box(inside) } else { extent }
+    let cloud=LeCloud { id:"",space:"",layer:"",points:q_points(cad_field(n,"outline")) }
+    if cloud.points.len()<3 || cloud.points.len()>10000 { fail drawing_error("Unexpected cloud outline") }
+    let b=ReadBox {}
+    for p in cloud.points { b.point(p) }
+    let rectangle=for i in 0..cloud.points.len() {
+        let p=cloud.points[i]
+        let q=cloud.points[(i+1)%cloud.points.len()]
+        if !(p.x==q.x && (p.x==b.x0 || p.x==b.x1)) && !(p.y==q.y && (p.y==b.y0 || p.y==b.y1)) { break false }
+    } else { true }
+    if (if rectangle { rk_holds(b,limit) } else { le_encloses(cloud,limit) }) {
+        fail rk_fail(rk_whole(cad_str(target,"layout"),extent)?)
+    }
+    "{}"
+}
+
+priv fn rk_block_box(b:std.json.DocNode) -> ReadBox {
+    let box=ReadBox {}
+    let items=cad_field(b,"entities")
+    let it=items.elems()
+    while it.next(items) is .Some(e) {
+        match cad_str(e,"kind") {
+            "line"=>{ box.at(e,"from"); box.at(e,"to") },
+            "polyline"=>box.points(cad_field(e,"points")),
+            "circle"|"arc"=>box.at(e,"center",cad_num(e,"radius")),
+            _=>{}
+        }
+    }
+    let base=cad_point(b,"base")
+    box.x0-=base.x
+    box.x1-=base.x
+    box
+}
+
+priv fn rk_insert(n:std.json.DocNode,r:std.json.DocNode,read:std.json.DocNode,o:std.json.DocNode) -> str fails { DrawingError } {
+    let block=rk_block(read,cad_field(read,"blocks"),r)?
+    let name=cad_str(block,"name")
+    let tag=rk_tag(block,r)?
+    let a=cad_field(n,"at")
+    let after=n.get("after") ?? read
+    let layout=""
+    let p=GeoPoint { x:0.0,y:0.0 }
+    let scale=1.0
+    if a.is_array() {
+        p=cad_pair(a)
+        if !cad_bool(o,"model") && o.get("layout").is_some() {
+            layout=cad_str(o,"layout")
+            if q_layout(cad_field(read,"layouts"),layout) is .Some(l) { layout=cad_str(l,"name") }
+        } else { scale=rk_scale(after,ReadBox { x0:p.x,y0:p.y,x1:p.x,y1:p.y }).0 }
+    } else {
+        let id=rk_cloud_id(a)
+        let drawn=cad_field(n,"drawn")
+        let it=drawn.elems()
+        let first=true
+        while it.next(drawn) is .Some(cl) {
+            if rp_raw(cl,"id")!=id { continue }
+            let outline=cad_field(cl,"outline")
+            let points=outline.elems()
+            while points.next(outline) is .Some(pair) {
+                let q=cad_pair(pair)
+                if first || q.x+q.y>p.x+p.y { first=false; p=q; layout=cad_str(cl,"layout"); scale=cad_num(cl,"scale") }
+            }
+        }
+        if first { fail rk_fail("delta: the cloud $id was not drawn") }
+    }
+    let space=if layout.is_empty() { cad_field(after,"model") } else { q_layout(cad_field(after,"layouts"),layout) ?? after }
+    let items=cad_field(space,"entities")
+    let it=items.elems()
+    let key=author_key(name)
+    let counts:Map<u64,u64> = Map.new()
+    let best=0u64
+    while it.next(items) is .Some(e) {
+        if cad_str(e,"kind")!="insert" || author_key(cad_str(e,"block"))!=key { continue }
+        let s=cad_at(cad_field(e,"scale"),0).abs()
+        let count=(counts.get_cloned(s.to_bits()) ?? 0)+1
+        counts.insert(s.to_bits(),count)
+        if count>best { best=count; scale=s }
+    }
+    scale=cad_num(o,"scale",scale)
+    if !a.is_array() {
+        let b=rk_block_box(block)
+        if b.known() { p.x-=b.x0*scale; p.y-=b.y0*scale }
+    }
+    let out=DxJson {}
+    if !layout.is_empty() { out.text("layout",layout) }
+    out.text("block",name)
+    out.put("point",dx_xy(p.x,p.y))
+    let options=DxJson {}
+    options.num("scale",scale)
+    eb_copy(mut options,o,"rotation")
+    options.put("attributes","{${std.json.encode(tag)}:${rp_raw(r,"number")}}")
+    let prefix=le_cloud_prefix(cad_str(r,"number"))
+    options.text("id","${prefix[0..prefix.len()-6]}delta-${cad_num(n,"count").to_u64()}")
+    out.put("options",options.json())
+    out.json()
+}

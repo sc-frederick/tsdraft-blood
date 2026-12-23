@@ -39,6 +39,8 @@ import { checkPngInput } from "./check-png-input.mjs";
 import { checkSheetPreview } from "./check-sheet-preview.mjs";
 import { checkBrief } from "./check-brief.mjs";
 import { checkCliPlan } from "./check-cli-plan.mjs";
+import { checkRevisionKit } from "./check-revision-kit.mjs";
+import { checkCliFonts } from "./check-cli-fonts.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
@@ -93,6 +95,8 @@ async function checkedEngine(call) {
   checkOutput(call);
   checkDWG(call);
   checkStandard(call);
+  await checkCliFonts(call);
+  checkRevisionKit(call);
   checkCliPlan(call);
   checkBrief(call);
   await checkSheetPreview(call);
