@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import kitchen from "../examples/outdoor-kitchen.ts";
-import permit from "../examples/plan-set/set.ts";
+import permit, { xrefs } from "../examples/plan-set/set.ts";
+import * as shower from "../examples/shower/shower.ts";
 import site from "../examples/site-plan.ts";
 import { createDrawing } from "../src/drawing.ts";
 import { toDXF } from "../src/dxf.ts";
@@ -196,8 +197,8 @@ function sampleDrawing() {
   };
 }
 
-// The entities TypeScript keeps, each of which ends a run and may count handles.
-const kept = [
+// These used to interrupt a run and change the following counted handles.
+const advanced = [
   { kind: "insert", layer: "0", block: "NOTE", at: [1, 1] },
   { kind: "wipeout", layer: "0", points: square },
   {
@@ -233,7 +234,7 @@ const kept = [
   },
 ];
 
-/** The runs and the entities of the first run that the adapter hands to Blood. */
+/** Require one complete file and one Blood record per source entity. */
 function packed(drawing) {
   const stop = new Error("packed");
   let seen;
@@ -248,10 +249,64 @@ function packed(drawing) {
     (error) => error === stop,
   );
 
-  return {
-    runs: seen.getUint32(4, true),
-    first: seen.getUint32(17 + 8 * seen.getUint32(0, true), true),
-  };
+  const lists = [drawing, ...(drawing.blocks ?? []), ...(drawing.layouts ?? [])];
+  assert.equal(seen.getUint32(4, true), 0);
+  assert.equal(
+    seen.getUint32(8 + 8 * seen.getUint32(0, true), true),
+    lists.reduce((n, list) => n + list.entities.length, 0),
+  );
+}
+
+function annotations() {
+  const d = createDrawing();
+  d.dimensionStyle({
+    name: "S",
+    textHeight: 0.1,
+    arrowSize: 0.1,
+    extensionOffset: 0.05,
+    extensionBeyond: 0.1,
+    textGap: 0.05,
+    precision: 2,
+  });
+  const style = { style: "S" };
+  d.linearDimension([0, 0], [20, 0], [0, 5], { ...style, scale: 2, textBelow: "MIN." });
+  d.alignedDimension([0, 0], [20, 1], -5, { ...style, id: "a", text: "<> TYP" });
+  d.radiusDimension([0, 0], [3, 4], style);
+  d.diameterDimension([10, 0], [10, 2], { ...style, textFromCenter: 1 });
+  d.joggedRadiusDimension([0, 0], [30, 40], [20, 20], [24, 30], style);
+  d.angularDimension([0, 0], [2, 0], [0, 2], [3, 3], style);
+  d.arcLengthDimension([0, 0], 10, 30, 120, [0, 13], style);
+  d.ordinateDimension([3, 2], [3, 12], { ...style, axis: "x" });
+  d.leaderStyle({
+    name: "N",
+    textHeight: 0.1,
+    arrowSize: 0.12,
+    landing: 0.2,
+    gap: 0.05,
+    arrowhead: "dot",
+  });
+  d.leader("VALVE", { style: "N", at: [4, 2], to: [0, 0] });
+  d.block("MARK", {}, () => d.circle([0, 0], 1));
+  d.tableStyle({ name: "PARTS", textHeight: 0.1 });
+  d.table({
+    style: "PARTS",
+    at: [0, 0],
+    columns: [4, 4],
+    title: "Schedule",
+    header: ["No.", "Item"],
+    rotation: 30,
+    rows: [
+      [
+        { text: "A^".repeat(137), fill: 3, color: 2, align: "center", textHeight: 0.2 },
+        { block: "MARK" },
+      ],
+    ],
+  });
+  d.image("images/map.png", [0, 0], { pixels: [24, 8], width: 3, rotation: 30, transparent: true });
+  d.image("images/map.png", [0, 2], { pixels: [24, 8], width: 3, id: "map" });
+  d.underlay("map.pdf", [0, 0], { pageSize: [11, 8.5], rotation: 37, scale: 2 });
+
+  return d.build();
 }
 
 export function checkDXFR2018(engine) {
@@ -298,18 +353,17 @@ export function checkDXFR2018(engine) {
   };
 
   delete plain.blocks;
-  const { entities } = plain;
-  assert.deepEqual(packed(plain), { runs: 1, first: entities.length });
-  // The three blocks hold two runs, and model space one.
-  assert.deepEqual(packed(sample), { runs: 3, first: 2 });
+  packed(plain);
+  packed(sample);
   check(plain);
   check(sample);
   check(sample, { version: "R2018" });
 
-  // Each kind alone, then with an entity of TypeScript's on both sides.
+  // Each kind alone and interleaved with more complex entities.
   for (const entity of common) check({ ...sample, entities: [entity] });
-  check({ ...sample, entities: common.flatMap((e, i) => [e, kept[i % kept.length]]) });
-  check({ ...sample, entities: kept });
+  check({ ...sample, entities: common.flatMap((e, i) => [e, advanced[i % advanced.length]]) });
+  packed({ ...sample, entities: advanced });
+  check({ ...sample, entities: advanced });
 
   const empty = createDrawing().build();
   check(empty);
@@ -330,7 +384,7 @@ export function checkDXFR2018(engine) {
     ...sample,
     layouts: sheets.layouts.map((layout, i) => ({
       ...layout,
-      entities: [...common, ...kept].map((e) => (e.id ? { ...e, id: e.id + i } : e)),
+      entities: [...common, ...advanced].map((e) => (e.id ? { ...e, id: e.id + i } : e)),
     })),
   });
 
@@ -388,7 +442,16 @@ export function checkDXFR2018(engine) {
     if (entity.kind !== "insert") check(wideDrawing);
   }
 
-  for (const [name, drawing] of Object.entries({ site, kitchen, permit })) {
+  for (const [name, drawing] of Object.entries({
+    annotations: annotations(),
+    site,
+    kitchen,
+    permit,
+    ...xrefs,
+    pvc: shower.pvc,
+    bonded: shower.makeShower(true),
+  })) {
+    packed(drawing);
     check(drawing);
     console.log("Matched R2018 DXF for " + name);
   }
