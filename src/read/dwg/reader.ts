@@ -253,8 +253,16 @@ export function readDWGBytes(
   input: Uint8Array,
   options: ReadOptions = {},
   limits: DwgReadLimits = DWG_READ_LIMITS,
+  decodePage?: StoredPageDecoder,
+  objectReader?: ObjectReader,
 ): DocumentRead {
-  return reading(new Uint8Array(input.buffer, input.byteOffset, input.byteLength), options, limits);
+  return reading(
+    new Uint8Array(input.buffer, input.byteOffset, input.byteLength),
+    options,
+    limits,
+    decodePage,
+    objectReader,
+  );
 }
 
 /** The most bytes a read takes from a stream: 1 GB, the largest file the tsdraft command reads. */

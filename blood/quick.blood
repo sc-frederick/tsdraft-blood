@@ -1,0 +1,96 @@
+// AC1018+ page streams (ODA 4.7). The editor's quickParse in src/write/dwg/lz77.ts
+// commits to the longest encodable match among the four most recent candidates.
+namespace tsdraft
+
+priv fn quick_parse(data: [u8]) -> Vec<Step> {
+    let heads: Vec<u16> = Vec.filled(32768, 0)
+    let prev: Vec<u16> = Vec.filled(data.len(), 0)
+    let steps: Vec<Step> = []
+    let end: u64 = 0
+    let cost: u64 = 0
+
+    for i in 0..(data.len() - 2) {
+        // Insert even the positions inside a match. Zero ends a one-based chain.
+        let key = (data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()
+        let bucket = (key * 0x9e37) & 32767
+        let link = heads[bucket].to_u64()
+        prev[i] = heads[bucket]
+        heads[bucket] = (i + 1).to_u16()
+        if i < 4 || i < end || link == 0 { continue }
+
+        let best: u64 = 2
+        let distance: u64 = 0
+        for _ in 0..4 {
+            if link == 0 || i + best == data.len() { break }
+            let p = link - 1
+            link = prev[p].to_u64()
+            if data[p + best] != data[i + best] { continue }
+            let length = common_length(data, p, i)
+            if length <= best || match_cost(length, i - p) == 0 { continue }
+            best = length
+            distance = i - p
+        }
+        if distance == 0 { continue }
+
+        let literals = i - end
+        cost += header(literals) + literals + match_cost(best, distance)
+        steps.push(Step {
+            cost: cost.to_u16(), literals: literals.to_u16(),
+            length: best.to_u16(), distance: distance.to_u16()
+        })
+        end = i + best
+    }
+    let tail = data.len() - end
+    cost += header(tail) + tail
+    steps.push(Step { cost: cost.to_u16(), literals: tail.to_u16(), length: 0, distance: 0 })
+    steps
+}
+
+/// Compress an editor page into disjoint storage. Return zero without writing
+/// for an invalid page or a short buffer. The greedy parse can expand a page
+/// beyond its all-literal size, so check the cost of the actual last step.
+@export("tsdraft_quick")
+pub fn quick(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 4 || data.len() > PAGE_SIZE { return 0 }
+    let steps = quick_parse(data)
+    let size = steps[steps.len() - 1].cost.to_u64()
+    if out.len() < size + 3 { return 0 }
+
+    let pos: u64 = 0
+    let at: u64 = 0
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let literals = step.literals.to_u64()
+        if literals > 18 {
+            out[at] = 0
+            at = run_on(mut out, at + 1, literals - 18)
+        } else if literals >= 4 {
+            out[at] = (literals - 3).to_u8()
+            at += 1
+        }
+        let _ = std.slice.copy_bytes(mut out[at..at + literals], data[pos..pos + literals])
+        if step.length == 0 { break }
+        write_match(mut out, step, steps[i + 1].literals.to_u64())
+        pos += literals + step.length.to_u64()
+        at = step.cost.to_u64()
+    }
+    out[size] = 0x11
+    out[size + 1] = 0
+    out[size + 2] = 0
+    (size + 3).to_u32()
+}
+
+test "quick compression takes a three-byte match with two trailing literals" {
+    let out = [0u8; 12]
+    assert quick(b"abcdabcXY", mut out) == 12
+    assert std.bytes.eq(out, b"\x01abcd\x4e\x00XY\x11\x00\x00")
+}
+
+test "quick compression leaves short output and invalid pages untouched" {
+    let out = [42u8; 256]
+    assert quick(b"abc", mut out) == 0
+    assert quick(b"abcdabcXY", mut out[0..11]) == 0
+    let big: Vec<u8> = Vec.filled(PAGE_SIZE + 1, 0)
+    assert quick(big, mut out) == 0
+    for b in out { assert b == 42 }
+}

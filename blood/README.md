@@ -112,12 +112,19 @@ application needs a bundler that handles them. The comparison tests run in Node.
 - **DWG reads** use [page decoding](decode.blood) for standard full pages
   and [handle maps and frame indexing](object-read.blood) for supported files.
   TypeScript still parses the container, schemas and geometry and diagnoses
-  damaged or nonstandard input. Edits keep their original implementation.
+  damaged or nonstandard input.
 - **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
   for common entities, including inserts, paragraphs and hatches. TypeScript
   supplies R2018 document structure, handles, dimensions, tables, viewports
   and unsupported records. The [reader](dxf-read.blood) scans groups before
   TypeScript interprets entities.
+- **Editing** uses [quick compression](quick.blood) for DWG pages and
+  [rebuilds the handle map](sections.blood) in both `editDWG` and `dwgEditor`.
+  Unchanged sections retain their original stored pages. [DXF rewriting](edit-dxf.blood)
+  applies the record plan and updates the header seed for `editDXF` and
+  `dxfEditor`. TypeScript checks the edit, resolves targets and prepares
+  the changed fields. DXF edits needing over 256 MiB of scratch input use
+  the reference writer.
 - **Geometry and text** include [polyline bounds and bulges](geometry.blood),
   [ellipses and splines](curves.blood), [text measurements](measure.blood)
   and [MTEXT parsing and formatting](paragraph.blood). Paragraph, dimension
@@ -146,6 +153,19 @@ starts from reusable SVG pictures and still includes SVG parsing, page
 operators, deflate and file assembly. Neither measures disk I/O or process
 startup. A compression speedup alone cannot predict either time.
 
+The following run used Linux, Node 26.15.1, Blood 0.0.19 and a Ryzen AI 7 PRO 360.
+Each value is the median in milliseconds of 15 trials after three warmups.
+The engines rotated through the first position. All outputs matched the
+383,110-byte reference PDF. Load and CPU clock affect the absolute times.
+
+| Starting point                  | TypeScript | Native |  Wasm |
+| ------------------------------- | ---------: | -----: | ----: |
+| Drawing and external references |      386.3 |  338.4 | 345.2 |
+| Prepared SVG sheets             |      159.9 |  117.0 | 104.1 |
+
+Only the second row applies when the application already has up-to-date
+pictures of every sheet. For a fresh plot use the first row.
+
 ## DWG compression benchmark
 
 Run `node bench-compression.mjs` from this directory.
@@ -160,8 +180,8 @@ the chosen matches backwards. The published TypeScript API is unchanged.
 input of 4 to 29,696 bytes, 29,817 bytes of output space suffice for an
 all-literal stream. The return value is the number of bytes written, or zero
 for an invalid length or insufficient space. The compressor handles data
-pages only. The container has its own system-map compressor. Edits and custom
-match search settings use TypeScript.
+pages only. The container has its own system-map compressor. Edits use
+a separate greedy parse. Custom match search settings use TypeScript.
 
 The [synthetic checks](check-compression.mjs) compare output bytes against
 TypeScript and round-trip the streams through tsdraft's decoder. The
@@ -195,7 +215,7 @@ specific implementations above, including their different memory layouts.
 ## Remaining work
 
 The full builder, lint and standards rules, advanced entities, layouts,
-editing and inspection still depend on TypeScript. The Node CLI, preview
+edit planning and inspection still depend on TypeScript. The Node CLI, preview
 and MCP server still need a host. Keep using the reference tests and follow
 the [clean-room rules](../docs/agents/reading.md#clean-room-rules-for-dwg)
 as the DWG database, object fields and legacy readers move over.

@@ -128,8 +128,19 @@ const kept = (s: Container["sections"][number]): StoredSection => ({
   pages: s.pages.map((p) => ({ stored: p.stored, startOffset: p.startOffset })),
 });
 
+/** An editor can reuse the same page and handle codecs as a full read and write. */
+export interface EditCodec {
+  readonly read: typeof readDWGBytes;
+  readonly compress: typeof compressQuickly;
+  readonly handles: typeof encodeObjectMap;
+}
+
 /** A section of new data, stored in pages of the size the file gives it. */
-const stored = (s: Container["sections"][number], data: Uint8Array): StoredSection =>
+const stored = (
+  s: Container["sections"][number],
+  data: Uint8Array,
+  codec?: EditCodec,
+): StoredSection =>
   storeSection(
     {
       name: s.name,
@@ -138,7 +149,7 @@ const stored = (s: Container["sections"][number], data: Uint8Array): StoredSecti
       pageSize: s.maxPageSize,
       compressed: s.compressed === 2,
     },
-    (page) => compressQuickly(page),
+    codec?.compress ?? compressQuickly,
   );
 
 /** What an edit changes in the copy: the records it leaves out, and those it encodes again. */
@@ -158,7 +169,7 @@ export interface CopyChanges {
  * replaces is copied in the order of its offset, so a gap the file holds between records closes;
  * a record the edit erases is left out, and one it changes takes its place with its new bytes.
  */
-export function copyOf(doc: DwgDocument, changes: CopyChanges = {}): Uint8Array {
+export function copyOf(doc: DwgDocument, changes: CopyChanges = {}, codec?: EditCodec): Uint8Array {
   const why = refusal(doc);
 
   if (why !== undefined) throw new EditError(why);
@@ -198,19 +209,19 @@ export function copyOf(doc: DwgDocument, changes: CopyChanges = {}): Uint8Array 
   }
 
   entries.sort((a, b) => (BigInt(a.handle) < BigInt(b.handle) ? -1 : 1));
-  const map = encodeObjectMap(entries);
+  const map = (codec?.handles ?? encodeObjectMap)(entries);
 
   const sections = doc.container.sections
     .filter((s) => !LEFT_OUT.has(s.name))
     .map((s, place) => ({ s, place, first: s.pages[0]?.number ?? 0 }))
     .sort((a, b) => a.first - b.first || a.place - b.place)
     .map(({ s }) => {
-      if (s.name === "AcDb:AcDbObjects") return stored(s, objects);
+      if (s.name === "AcDb:AcDbObjects") return stored(s, objects, codec);
 
-      if (s.name === "AcDb:Handles") return stored(s, map);
+      if (s.name === "AcDb:Handles") return stored(s, map, codec);
       const again = madeAgain?.get(s.name);
 
-      if (again !== undefined) return stored(s, again);
+      if (again !== undefined) return stored(s, again, codec);
 
       if (s.name === "AcDb:ObjFreeSpace" && s.data.length >= 16) {
         // The number of objects, which a map of a handle twice states with each entry.
@@ -220,7 +231,7 @@ export function copyOf(doc: DwgDocument, changes: CopyChanges = {}): Uint8Array 
           const data = s.data.slice();
           new DataView(data.buffer).setBigUint64(8, BigInt(entries.length), true);
 
-          return stored(s, data);
+          return stored(s, data, codec);
         }
       }
 
@@ -285,10 +296,21 @@ export function asEdit<T>(make: () => T): T {
  * SHA-256 is not the edit's, for a file an edit refuses, and for a statement it cannot make.
  */
 export function editDWG(bytes: Uint8Array, edit: Edit, read: DrawingRead): Uint8Array {
+  return editWith(bytes, edit, read);
+}
+
+/** Like editDWG, with a per-engine reader and writer. */
+export function editWith(
+  bytes: Uint8Array,
+  edit: Edit,
+  read: DrawingRead,
+  codec?: EditCodec,
+): Uint8Array {
   return asEdit(() => {
     const made = checkMade(bytes, edit, read);
+    const decode = codec?.read ?? readDWGBytes;
 
-    return edited(readDWGBytes(bytes).document, made, read);
+    return edited(decode(bytes).document, made, read, codec);
   });
 }
 
@@ -324,10 +346,15 @@ function blockControlOf(records: Records): number | undefined {
  * The copy the edit makes of a document: first the refusals `lintEdit` gives, then what only the
  * records tell, then each erasure and each move made.
  */
-export function edited(doc: DwgDocument, edit: Edit, read: DrawingRead): Uint8Array {
+export function edited(
+  doc: DwgDocument,
+  edit: Edit,
+  read: DrawingRead,
+  codec?: EditCodec,
+): Uint8Array {
   const adds = writesAdditions(read, edit);
 
-  if (edit.statements.length === 0 && !adds) return copyOf(doc);
+  if (edit.statements.length === 0 && !adds) return copyOf(doc, {}, codec);
   // A later edit of the same name erases the earlier additions it replaces or drops.
   const stated = adds ? withReplacement(edit, replacement(read, edit)) : edit;
   const why = refusal(doc);
@@ -425,12 +452,16 @@ export function edited(doc: DwgDocument, edit: Edit, read: DrawingRead): Uint8Ar
   if (seed !== undefined)
     for (const [name, data] of seedSections(doc, seed, records.budget)) sections.set(name, data);
 
-  return copyOf(doc, {
-    erased: gone.erased,
-    records: bytes,
-    ...(seed !== undefined && {
-      added: [...(copied?.records ?? []), ...(added?.records ?? [])],
-      sections,
-    }),
-  });
+  return copyOf(
+    doc,
+    {
+      erased: gone.erased,
+      records: bytes,
+      ...(seed !== undefined && {
+        added: [...(copied?.records ?? []), ...(added?.records ?? [])],
+        sections,
+      }),
+    },
+    codec,
+  );
 }

@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { pack } from "./pack.mjs";
 
 const root = dirname(import.meta.dirname);
@@ -106,6 +107,19 @@ export { createSession, toPNG, fromBytes, dxf };
     const dwg = api.toDWG(sheet);
     assert.deepEqual(dwg, original.toDWG(sheet));
     assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
+    for (const extension of ["dwg", "dxf"]) {
+      const binary = extension === "dwg";
+      const bytes = binary ? dwg : new TextEncoder().encode(api.toDXF(sheet));
+      const editor = binary ? api.dwgEditor : api.dxfEditor;
+      const read = await editor.read(bytes);
+      assert.deepEqual(read, await (binary ? original.dwgEditor : original.dxfEditor).read(bytes));
+      const change = api.editDrawing({ name: "revision", file: "a." + extension, sha256: read.sha256 },
+        (edit) => edit.model((model) => model.layer("0", () => model.line([2, 3], [4, 5])))).build(read);
+      const key = binary ? "editDWG" : "editDXF";
+      const expected = original[key](bytes, change, read);
+      assert.deepEqual(editor.edit(bytes, change, read), expected);
+      assert.deepEqual(api[key](bytes, change, read), expected);
+    }
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
     assert.deepEqual(api.ellipsePoint([0, 0], [3, 0], 0.5, 0), original.ellipsePoint([0, 0], [3, 0], 0.5, 0));
     assert.deepEqual(api.parseParagraph("sample"), original.parseParagraph("sample"));
@@ -121,6 +135,9 @@ export { createSession, toPNG, fromBytes, dxf };
     "curves",
     "paragraph",
     "object_read",
+    "quick",
+    "handles",
+    "edit_dxf",
     "operators",
     "path",
     "geometry",
@@ -138,14 +155,46 @@ export { createSession, toPNG, fromBytes, dxf };
 
   write("calls", "");
 
-  const state = JSON.parse(
-    run(join(project, "node_modules/.bin/tsdraft"), "render", "plan.ts", "--dxf", "plan.dxf"),
-  );
+  // Use the same Node version for the installed binary, its worker and
+  // the test harness even if another node is first on PATH.
+  const cli = join(project, "node_modules/.bin/tsdraft");
+  const state = JSON.parse(run(process.execPath, cli, "render", "plan.ts", "--dxf", "plan.dxf"));
 
   assert.equal(state.ok, true);
   assert.match(read("plan.dxf"), /AC1009/);
   assert.match(readFileSync(state.outputs.svg, "utf8"), /^<svg /);
   checkCalls();
+
+  write("calls", "");
+  write(
+    "sheet.ts",
+    `import "./trace.mjs";
+import { createDrawing } from "tsdraft";
+const sheet = createDrawing();
+sheet.layout("A", { paper: "ANSI A" }, () => sheet.rect([1, 1], 3, 2));
+export default sheet.build();
+`,
+  );
+  // PDF workers never import the drawing. Preload the same observer in
+  // those processes too, only for this throwaway CLI invocation.
+  const trace = pathToFileURL(join(project, "trace.mjs")).href;
+
+  const plot = JSON.parse(
+    execFileSync(process.execPath, [cli, "render", "sheet.ts", "--pdf"], {
+      cwd: project,
+      encoding: "utf8",
+      env: { ...process.env, NODE_OPTIONS: "--import=" + trace },
+    }),
+  );
+
+  assert.equal(plot.ok, true);
+  assert.equal(plot.outputs.layouts.length, 1);
+  assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
+  const plotted = read("calls").split("\n");
+
+  for (const name of ["tsdraft_render", "tsdraft_svg_parse", "tsdraft_operators", "tsdraft_pdf"]) {
+    assert.ok(plotted.includes(name), "Installed CLI missed " + name);
+  }
 
   run(
     process.execPath,

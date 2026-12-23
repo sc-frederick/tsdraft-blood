@@ -4,8 +4,10 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
+import { dwgEdits } from "./edit-dwg.mjs";
 import { toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
+import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { objectReader } from "./object-read.mjs";
 import { geometryAPI } from "./geometry.mjs";
@@ -35,9 +37,12 @@ export const symbols = [
   "tsdraft_paragraph",
   "tsdraft_container",
   "tsdraft_sections",
+  "tsdraft_handles",
+  "tsdraft_quick",
   "tsdraft_objects",
   "tsdraft_svg_parse",
   "tsdraft_dxf_read",
+  "tsdraft_edit_dxf",
   "tsdraft_render",
   "tsdraft_dxf_r2018",
   "tsdraft_pdf",
@@ -84,7 +89,9 @@ export function createEngine(call) {
     return toDXFR12(drawing, call);
   }
 
+  const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
   const codes = paragraphAPI(call);
+  const reader = objectReader(call);
   const layoutParagraph = (p) => layoutWithCodes(p, codes.parseParagraph);
   const layoutDimensionText = (p) => layoutWithCodes(p, codes.parseParagraph, "dimension");
 
@@ -122,6 +129,7 @@ export function createEngine(call) {
     ...curvesAPI(call),
     ...measureAPI(call),
     ...codes,
+    ...dwgEdits(call, storedPage, reader),
     layoutParagraph,
     layoutDimensionText,
     layoutCellText: (p) => layoutWithCodes(p, codes.parseParagraph, "cell"),
@@ -133,15 +141,26 @@ export function createEngine(call) {
       return toDWG(drawing, call);
     },
     async readDWG(input, options) {
-      const { read } = await readDWGDocument(
-        input,
-        options,
-        undefined,
-        storedPage,
-        objectReader(call),
-      );
+      const { read } = await readDWGDocument(input, options, undefined, storedPage, reader);
 
       return read;
+    },
+    editDXF: editDxf,
+    dxfEditor: {
+      ...tsdraft.dxfEditor,
+      edit: editDxf,
+      read(bytes, only, blocks, fieldText) {
+        return readDXF(
+          bytes,
+          {
+            geometry: true,
+            ...(only !== undefined && { only }),
+            ...(blocks !== undefined && { blocks }),
+            ...(fieldText !== undefined && { fieldText }),
+          },
+          call,
+        );
+      },
     },
     readDXF(input, options) {
       return readDXF(input, options, call);

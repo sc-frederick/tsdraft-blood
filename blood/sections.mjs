@@ -22,13 +22,9 @@ export function metadata(db, call) {
   view.setUint32(28, db.map.length, true);
   data.set(classes, 32);
   data.set(header, 32 + classes.length);
-  let at = 32 + classes.length + header.length;
+  const at = 32 + classes.length + header.length;
 
-  for (const { handle, offset } of db.map) {
-    view.setBigUint64(at, BigInt(handle), true);
-    view.setUint32(at + 8, offset, true);
-    at += 12;
-  }
+  writeEntries(view, at, db.map);
 
   const bytes = call("tsdraft_sections", data, capacity);
   const head = 290 + classes.length;
@@ -43,4 +39,19 @@ export function metadata(db, call) {
     header: bytes.subarray(head, handles),
     handles: bytes.subarray(handles),
   };
+}
+
+function writeEntries(view, at, entries) {
+  for (const { handle, offset } of entries) {
+    view.setBigUint64(at, BigInt(handle), true);
+    view.setUint32(at + 8, offset, true);
+    at += 12;
+  }
+}
+
+export function editHandles(entries, call) {
+  const input = new Uint8Array(entries.length * 12);
+  writeEntries(new DataView(input.buffer), 0, entries);
+
+  return call("tsdraft_handles", input, 4 + entries.length * 19, true);
 }
