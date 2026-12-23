@@ -22,6 +22,7 @@ import { isObjectOrArray } from "../src/guards.ts";
 import { withFields, mtextHandles } from "../test/fields-dxf.ts";
 import { partDrawing, PART_AREA } from "../test/part-drawing.ts";
 import { frameData, frameFile } from "../test/ole-drawing.ts";
+import { withArrays } from "./check-import-dwg-fields.mjs";
 import { readObject } from "./read-objects.mjs";
 
 function identities(expected, actual, label) {
@@ -256,6 +257,17 @@ export async function checkReadObjects(call, examples = false) {
     geometry: true,
   });
   assert.equal(readObject(call, justified + end, { geometry: true }), undefined);
+  const reflected = withArrays(true, 0);
+  await compare("reflected DWG insert census", reflected, undefined, true);
+
+  for (const options of [{ geometry: true }, { geometry: true, fieldText: true }]) {
+    const { actual: mirrored } = await compare("reflected DWG inserts", reflected, options, true);
+    const first = mirrored.model.entities[0];
+    assert.ok(Object.is(first.at[0], -0));
+    assert.ok(Object.is(first.array.columnSpacing, -0));
+    assert.equal(first.at, mirrored.model.census.inserts[0].at);
+  }
+
   const workshop = readFileSync(new URL("../test/workshop.dwg", import.meta.url));
   await compare("workshop geometry", workshop, { geometry: true }, true);
   await compare(

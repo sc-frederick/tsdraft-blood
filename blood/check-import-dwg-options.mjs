@@ -37,7 +37,10 @@ function run(input, options, file = "-", serialized = JSON.stringify(options)) {
 }
 
 async function compare(label, input, options, file) {
-  const expected = JSON.parse(JSON.stringify(await readDWG(input, options)));
+  // Remove non-JSON properties and prototypes without losing the signed
+  // zero of a reflected origin or column spacing.
+  const keepSign = (_, value) => (Object.is(value, -0) ? JSON.rawJSON("-0") : value);
+  const expected = JSON.parse(JSON.stringify(await readDWG(input, options), keepSign));
   const result = run(input, options, file);
   assert.equal(result.status, 0, label + " " + (result.error?.message ?? result.stderr));
   assert.deepEqual(JSON.parse(result.stdout), expected, label);
@@ -114,6 +117,7 @@ try {
   await compare("reflected insert census", reversed, {});
   await compare("reflected insert arrays", reversed, { geometry: true });
   await compare("reflected array selection", reversed, area);
+  await compare("reflected zero column spacing", withArrays(true, 0), { geometry: true });
   const picture = withFrame(frameData());
   await compare("frame census", picture, { olePictures: true, oleObjects: true });
   await compare("frame placement", picture, { geometry: true });

@@ -193,7 +193,7 @@ export function withSort() {
 
 // Two individually valid arrays exhaust the ordinary budget in combination.
 // Keep their files small by encoding the counts in MINSERT records.
-export function withArrays(mirrored = false) {
+export function withArrays(mirrored = false, columnSpacing = 2) {
   const d = createDrawing();
   d.block("BASE", {}, () => d.line([1, 2], [2, 3]));
 
@@ -219,7 +219,7 @@ export function withArrays(mirrored = false) {
         rows: mirrored ? 2 : 500,
         extrusion: mirrored ? [0, 0, -1] : rec.extrusion,
         rotation: mirrored ? 0.75 : rec.rotation,
-        columnSpacing: 2,
+        columnSpacing,
         rowSpacing: 3,
       }),
     );
