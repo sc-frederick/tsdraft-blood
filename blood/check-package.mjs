@@ -158,7 +158,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "dxf_read",
     "sections",
     "container",
-    "decompress_stored",
+    "read_container",
     "pdf",
     "svg_parse",
   ]) {

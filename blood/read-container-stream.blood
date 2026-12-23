@@ -1,0 +1,111 @@
+// ODA 4.7. As in src/read/dwg/lz77.ts, statistics include matches and
+// literals in the padding beyond the logical end of the section.
+namespace tsdraft
+
+pub struct DwgStream {
+    pub consumed: u64 = 0
+    pub literal_bytes: u64 = 0
+    pub matches: u64 = 0
+    pub max_offset: u64 = 0
+    pub max_length: u64 = 0
+    pub overlapping: u64 = 0
+    // At most five classes, in first-occurrence order as in Lz77Stats.
+    pub classes: [u8; 5] = [0u8; 5]
+    pub counts: [u32; 5] = [0u32; 5]
+}
+
+// Keep only the requested prefix, but check the entire stream against size.
+// This also handles system pages, whose history can exceed 32 KiB.
+priv fn decode_container_stream(data: [u8], mut out: [u8], size: u64, trailer: bool) -> Option<DwgStream> {
+    let stats = DwgStream {}
+    let at: u64 = 0
+    let written: u64 = 0
+    let literals: u64 = 0
+    while at < data.len() {
+        if literals == 0 && data[at] < 0x10 {
+            let code = data[at].to_u64()
+            at += 1
+            if code == 0 {
+                literals = decode_extended_length(data, mut at, 18, size - written)
+                if literals == 0 { return .None }
+            } else {
+                literals = code + 3
+            }
+        }
+        if literals > size - written || literals >= data.len() - at { return .None }
+        if literals > 0 && written < out.len() {
+            let keep = std.num.min(literals, out.len() - written)
+            let _ = std.slice.copy_bytes(mut out[written..written + keep], data[at..at + keep])
+        }
+        written += literals
+        stats.literal_bytes += literals
+        at += literals
+        let op = data[at].to_u64()
+        at += 1
+        if op == 0x11 {
+            if written < out.len() { return .None }
+            if trailer && (data.len() - at < 2 || data[at] != 0 || data[at + 1] != 0) { return .None }
+            stats.consumed = at
+            return .Some(stats)
+        }
+        if op < 0x10 { return .None }
+        let class: u8 = 0x40
+        let length: u64 = 0
+        let distance: u64 = 0
+        if op >= 0x40 {
+            if at == data.len() { return .None }
+            length = (op >> 4) - 1
+            distance = (data[at].to_u64() << 2) + ((op >> 2) & 3) + 1
+            literals = op & 3
+            at += 1
+        } else {
+            let far = op < 0x20
+            let mask: u64 = if far { 7 } else { 31 }
+            length = (op & mask) + 2
+            if length == 2 {
+                class = if far { 0x10 } else { 0x20 }
+                length = decode_extended_length(data, mut at, mask + 2, size - written)
+                if length == 0 { return .None }
+            } else {
+                class = if far { 0x12 } else { 0x21 }
+            }
+            if data.len() - at < 2 { return .None }
+            let low = data[at].to_u64()
+            distance = (data[at + 1].to_u64() << 6) | (low >> 2)
+            distance += if !far { 1 } else if (op & 8) != 0 { 0x8000 } else { 0x4000 }
+            literals = low & 3
+            at += 2
+        }
+        if distance > written || length > size - written { return .None }
+        if written < out.len() {
+            let keep = std.num.min(length, out.len() - written)
+            // Short distances may read bytes produced by this same match.
+            for i in written..written + keep { out[i] = out[i - distance] }
+        }
+        written += length
+        stats.matches += 1
+        stats.max_offset = std.num.max(stats.max_offset, distance)
+        stats.max_length = std.num.max(stats.max_length, length)
+        if length > distance { stats.overlapping += 1 }
+        for i in 0..5 {
+            if stats.classes[i] == class || stats.classes[i] == 0 {
+                stats.classes[i] = class
+                stats.counts[i] += 1
+                break
+            }
+        }
+    }
+    .None
+}
+
+test "container checks the padding without storing it" {
+    let data = b"\x01abcd\x9e\x00XY\x11\x00\x00more"
+    let out = [0u8; 7]
+    let .Some(stats) = decode_container_stream(data, mut out, 14, true) else { assert false; return }
+    assert std.bytes.eq(out, b"abcdabc")
+    assert stats.literal_bytes == 6 && stats.consumed == 10
+    assert stats.overlapping == 1 && stats.max_length == 8
+    assert stats.max_offset == 4 && stats.counts[0] == 1
+    assert decode_container_stream(data, mut out, 13, true).is_none()
+    assert decode_container_stream(data[0..11], mut out, 14, true).is_none()
+}

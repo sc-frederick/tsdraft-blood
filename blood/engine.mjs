@@ -10,6 +10,7 @@ import { toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
+import { containerReader } from "./read-container.mjs";
 import { objectReader } from "./object-read.mjs";
 import { lintAPI } from "./lint.mjs";
 import { geometryAPI } from "./geometry.mjs";
@@ -36,6 +37,7 @@ export const symbols = [
   "tsdraft_geometry",
   "tsdraft_curves",
   "tsdraft_object_read",
+  "tsdraft_read_container",
   "tsdraft_measure",
   "tsdraft_operators",
   "tsdraft_path",
@@ -104,6 +106,7 @@ export function createEngine(call) {
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
   const reader = objectReader(call);
+  const decodeContainer = containerReader(call);
   const { within, outside, ...paragraphs } = paragraphLayoutAPI(call);
 
   // Sheet labels, dimensions and table cells repeat across viewports. Keep
@@ -142,7 +145,7 @@ export function createEngine(call) {
     ...curvesAPI(call),
     ...measureAPI(call),
     ...codes,
-    ...dwgEdits(call, storedPage, reader),
+    ...dwgEdits(call, storedPage, reader, decodeContainer),
     ...paragraphs,
     deflatePDF: plots.deflatePDF,
     layoutMtext: (...args) => within(() => tsdraft.layoutMtext(...args)),
@@ -153,7 +156,14 @@ export function createEngine(call) {
       return within(() => toDWG(drawing, call));
     },
     async readDWG(input, options) {
-      const { read } = await readDWGDocument(input, options, undefined, storedPage, reader);
+      const { read } = await readDWGDocument(
+        input,
+        options,
+        undefined,
+        storedPage,
+        reader,
+        decodeContainer,
+      );
 
       return read;
     },

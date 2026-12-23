@@ -6,7 +6,7 @@ import { compressQuickly as reference } from "../src/write/dwg/lz77.ts";
 import { encodeObjectMap } from "../src/write/dwg/sections.ts";
 import { editHandles } from "./sections.mjs";
 
-export function dwgEdits(call, decodePage, reader) {
+export function dwgEdits(call, decodePage, reader, decodeContainer) {
   function compressQuickly(page) {
     if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
       throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
@@ -19,7 +19,7 @@ export function dwgEdits(call, decodePage, reader) {
 
   const codec = {
     read(bytes, options, limits) {
-      return readDWGBytes(bytes, options, limits, decodePage, reader);
+      return readDWGBytes(bytes, options, limits, decodePage, reader, decodeContainer);
     },
     handles(entries) {
       return editHandles(entries, call) ?? encodeObjectMap(entries);

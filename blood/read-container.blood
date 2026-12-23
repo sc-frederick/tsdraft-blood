@@ -1,0 +1,356 @@
+// AC1032 sectioned files (ODA chapter 4). See src/read/dwg/container.ts.
+// Only return complete containers. A caller needing a diagnostic or a
+// partial read can retry with the reference reader. Failed checksums are
+// observations, as in the reference, and do not prevent a complete read.
+namespace tsdraft
+
+pub struct DwgHeader {
+    pub data: [u8; 108]
+    pub crc_ok: bool
+    pub root_gap: u32
+    pub left_gap: u32
+    pub right_gap: u32
+    pub last_page_id: u32
+    pub last_page_end: u64
+    pub second_header_address: u64
+    pub gap_amount: u32
+    pub page_amount: u32
+    pub page_map_id: u32
+    pub page_map_address: u64
+    pub section_map_id: u32
+    pub page_array_size: u32
+    pub gap_array_size: u32
+    pub crc: u32
+}
+
+pub struct DwgSystemPage {
+    pub kind: u32
+    pub address: u64
+    pub compressed_size: u64
+    pub compression_type: u32
+    pub checksum: u32
+    pub checksum_ok: bool
+    pub data: Vec<u8>
+    pub consumed: u64
+}
+
+@derive(Copy)
+pub struct DwgPageRef {
+    pub number: i64
+    pub size: u64
+    pub address: u64
+}
+
+pub struct DwgSectionPage {
+    pub number: u32
+    // The map and page header need not state the same size. Stored bytes
+    // occupy file[address + 32 .. address + 32 + stored_size].
+    pub data_size: u32
+    pub start_offset: u64
+    pub address: u64
+    pub page_size: u32
+    pub stored_size: u64
+    pub header_checksum: u32
+    pub data_checksum: u32
+    pub header_checksum_ok: bool
+    pub data_checksum_ok: bool
+    pub stream: DwgStream
+}
+
+pub struct DwgSection {
+    pub name: str
+    pub id: u32
+    pub max_page_size: u64
+    pub unknown: u32
+    pub compressed: u32
+    pub encrypted: u32
+    pub pages: Vec<DwgSectionPage>
+    pub data: Vec<u8>
+}
+
+pub struct DwgContainer {
+    pub plain_header: [u8; 128]
+    pub header: DwgHeader
+    pub page_map: DwgSystemPage
+    pub section_map: DwgSystemPage
+    pub pages: Vec<DwgPageRef>
+    pub sections: Vec<DwgSection>
+    pub section_map_header: [u32; 5]
+}
+
+/// Find the first section of this name without copying its decoded bytes.
+pub fn DwgContainer.section(c: DwgContainer, name: str) -> Option<view DwgSection> from { c } {
+    for i in 0..c.sections.len() {
+        if c.sections[i].name == name { return c.sections.get_view(i) }
+    }
+    .None
+}
+
+priv fn dwg_read_header(file: [u8]) -> DwgHeader {
+    let magic = container_magic()
+    let data = [0u8; 108]
+    for i in 0..104 { data[i] = file[0x80 + i] ^ magic[i] }
+    let sum = std.hash.crc32(data)
+    for i in 104..108 { data[i] = file[0x80 + i] ^ magic[i] }
+    let crc = std.bytes.load_u32_le(data, 0x68)
+    DwgHeader {
+        root_gap: std.bytes.load_u32_le(data, 0x18),
+        left_gap: std.bytes.load_u32_le(data, 0x1c),
+        right_gap: std.bytes.load_u32_le(data, 0x20),
+        last_page_id: std.bytes.load_u32_le(data, 0x28),
+        last_page_end: std.bytes.load_u64_le(data, 0x2c),
+        second_header_address: std.bytes.load_u64_le(data, 0x34),
+        gap_amount: std.bytes.load_u32_le(data, 0x3c),
+        page_amount: std.bytes.load_u32_le(data, 0x40),
+        page_map_id: std.bytes.load_u32_le(data, 0x50),
+        page_map_address: std.bytes.load_u64_le(data, 0x54),
+        section_map_id: std.bytes.load_u32_le(data, 0x5c),
+        page_array_size: std.bytes.load_u32_le(data, 0x60),
+        gap_array_size: std.bytes.load_u32_le(data, 0x64),
+        crc: crc, crc_ok: crc == sum, data: data
+    }
+}
+
+// ODA 4.2. Both maps and all sections share one decompression budget.
+priv fn dwg_system_page(file: [u8], address: u64, mut left: u64) -> Option<DwgSystemPage> {
+    if address + 20 > file.len() { return .None }
+    let head = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut head, file[address..address + 16])
+    let size = std.bytes.load_u32_le(head, 4).to_u64()
+    let count = std.bytes.load_u32_le(head, 8).to_u64()
+    let method = std.bytes.load_u32_le(head, 12)
+    let checksum = std.bytes.load_u32_le(file, address + 16)
+    if size > left || address + 20 + count > file.len() { return .None }
+    left -= size
+    let stored = file[address + 20..address + 20 + count]
+    let seed = std.compress.deflate.adler32_from(0, head)
+    let sum = std.compress.deflate.adler32_from(seed, stored)
+    let consumed = size
+    let data: Vec<u8> = []
+    if method == 2 {
+        data = Vec.filled(size, 0)
+        let .Some(stream) = decode_container_stream(stored, mut data.view_of_mut(), size, true) else { return .None }
+        consumed = stream.consumed
+    } else {
+        if count < size { return .None }
+        data = stored[0..size].to_vec()
+    }
+    .Some(DwgSystemPage {
+        kind: std.bytes.load_u32_le(head, 0), address: address,
+        compressed_size: count, compression_type: method, checksum: checksum,
+        checksum_ok: sum == checksum, data: data, consumed: consumed
+    })
+}
+
+// Keep physical order in pages and index by (number, position). Sorting the
+// index bounds lookup cost even for adversarially chosen page numbers.
+priv struct DwgDirectory {
+    priv pages: Vec<DwgPageRef>
+    priv index: Vec<u64>
+    priv named: Vec<u8>
+}
+
+priv fn dwg_directory(map: [u8], limit: u64) -> Option<DwgDirectory> {
+    let pages: Vec<DwgPageRef> = []
+    let index: Vec<u64> = []
+    let at: u64 = 0
+    let address = CONTAINER_FIRST_PAGE
+    while at + 8 <= map.len() {
+        if pages.len() >= limit { return .None }
+        let number = std.bytes.load_u32_le(map, at).to_i64()
+        let size = std.bytes.load_u32_le(map, at + 4).to_u64()
+        at += 8
+        if number >= 0x80000000 {
+            // A gap includes four more words of free-space tree links.
+            if at + 16 > map.len() { return .None }
+            number -= 0x100000000
+            at += 16
+        } else {
+            index.push((number.to_u64() << 32) | pages.len())
+        }
+        pages.push(DwgPageRef { number: number, size: size, address: address })
+        address += size
+    }
+    if at != map.len() { return .None }
+    index.sort()
+    for i in 1..index.len() {
+        if (index[i] >> 32) == (index[i - 1] >> 32) { return .None }
+    }
+    let named: Vec<u8> = Vec.filled(pages.len(), 0)
+    .Some(DwgDirectory { pages: pages, index: index, named: named })
+}
+
+priv fn dwg_take_page(mut dir: DwgDirectory, number: u32) -> Option<DwgPageRef> {
+    let lo: u64 = 0
+    let hi = dir.index.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = dir.index[mid] >> 32
+        if key == number.to_u64() {
+            let i = dir.index[mid] & 0xffffffff
+            if dir.named[i] != 0 { return .None }
+            dir.named[i] = 1
+            return .Some(dir.pages[i])
+        }
+        if key < number.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+// A page may consume only its own physical extent. Compute the
+// checksum with the unmasked header and the actual sum of the stored bytes.
+priv fn dwg_data_page(file: [u8], entry: [u8], mut dir: DwgDirectory) -> Option<DwgSectionPage> {
+    let number = std.bytes.load_u32_le(entry, 0)
+    let .Some(place) = dwg_take_page(mut dir, number) else { return .None }
+    let address = place.address
+    if address + 32 > file.len() { return .None }
+    let mask = DATA_HEADER_MASK ^ address.to_u32()
+    let header = [0u8; 32]
+    for i in 0..8 {
+        let word = std.bytes.load_u32_le(file, address + i * 4) ^ mask
+        std.bytes.store_u32_le_slice(mut header, i * 4, word)
+    }
+    if std.bytes.load_u32_le(header, 0) != DATA_PAGE_KIND { return .None }
+    let size = std.bytes.load_u32_le(header, 8).to_u64()
+    if 32 + size > place.size || address + 32 + size > file.len() { return .None }
+    let header_sum = std.bytes.load_u32_le(header, 24)
+    let data_sum = std.bytes.load_u32_le(header, 28)
+    std.bytes.store_u32_le_slice(mut header, 24, 0)
+    let sum = std.compress.deflate.adler32_from(0, file[address + 32..address + 32 + size])
+    .Some(DwgSectionPage {
+        number: number, data_size: std.bytes.load_u32_le(entry, 4),
+        start_offset: std.bytes.load_u64_le(entry, 8), address: address,
+        page_size: std.bytes.load_u32_le(header, 12), stored_size: size,
+        header_checksum: header_sum, data_checksum: data_sum,
+        header_checksum_ok: std.compress.deflate.adler32_from(sum, header) == header_sum,
+        data_checksum_ok: sum == data_sum, stream: DwgStream { consumed: size }
+    })
+}
+
+// Check all intervals before writing any section byte. Keep pages
+// in section-map order, even when their logical offsets are out of order.
+priv fn dwg_read_section(file: [u8], map: [u8], mut at: u64, mut dir: DwgDirectory, mut left: u64) -> Option<DwgSection> {
+    if at + 96 > map.len() { return .None }
+    let head = map[at..at + 96]
+    at += 96
+    let size = std.bytes.load_u64_le(head, 0)
+    let count = std.bytes.load_u32_le(head, 8).to_u64()
+    let maximum = std.bytes.load_u32_le(head, 12).to_u64()
+    let method = std.bytes.load_u32_le(head, 20)
+    let encrypted = std.bytes.load_u32_le(head, 28)
+    if count > (map.len() - at) / 16 || count > dir.pages.len() || size > left { return .None }
+    if maximum > 64 * 1024 * 1024 || (maximum == 0 && size > 0) || encrypted != 0 { return .None }
+    left -= size
+    let name = ""
+    for i in 32..96 {
+        if head[i] == 0 { break }
+        name.push_scalar(head[i].to_u32())
+    }
+    let pages: Vec<DwgSectionPage> = Vec.with_capacity(count)
+    let offsets: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(page) = dwg_data_page(file, map[at..at + 16], mut dir) else { return .None }
+        at += 16
+        if page.start_offset >= size { return .None }
+        offsets.push(page.start_offset)
+        pages.push(page)
+    }
+    offsets.sort()
+    let end: u64 = 0
+    for start in offsets {
+        if start != end { return .None }
+        end = std.num.min(size, start + maximum)
+    }
+    if end != size { return .None }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    for page in mut pages {
+        let body = page.address + 32
+        let stored = file[body..body + page.stored_size]
+        let start = page.start_offset
+        let stop = std.num.min(size, start + maximum)
+        if method == 2 {
+            let .Some(stream) = decode_container_stream(stored, mut data.items.slice_mut(start, stop), maximum, true) else { return .None }
+            page.stream = stream
+        } else {
+            if stored.len() < stop - start { return .None }
+            let _ = std.slice.copy_bytes(mut data.items.slice_mut(start, stop), stored[0..stop - start])
+        }
+    }
+    .Some(DwgSection {
+        name: name, id: std.bytes.load_u32_le(head, 24), max_page_size: maximum,
+        unknown: std.bytes.load_u32_le(head, 16), compressed: method, encrypted: encrypted,
+        pages: pages, data: data
+    })
+}
+
+priv fn dwg_read_bounded(file: [u8], bytes: u64, page_limit: u64) -> Option<DwgContainer> {
+    if file.len() < CONTAINER_FIRST_PAGE || file.len() > CONTAINER_LIMIT { return .None }
+    if !std.bytes.eq(file[0..6], b"AC1032") { return .None }
+    let header = dwg_read_header(file)
+    if header.page_map_address > file.len() - CONTAINER_FIRST_PAGE { return .None }
+    let left = std.num.min(bytes, file.len() * 64)
+    let address = header.page_map_address + CONTAINER_FIRST_PAGE
+    let .Some(pm) = dwg_system_page(file, address, mut left) else { return .None }
+    let .Some(dir) = dwg_directory(pm.data, page_limit) else { return .None }
+    let .Some(reference) = dwg_take_page(mut dir, header.section_map_id) else { return .None }
+    let .Some(sm) = dwg_system_page(file, reference.address, mut left) else { return .None }
+    if sm.data.len() < 20 { return .None }
+    let head = [0u32; 5]
+    for i in 0..5 { head[i] = std.bytes.load_u32_le(sm.data, 4 * i) }
+    let count = head[0].to_u64()
+    if count > CONTAINER_SECTIONS || count > (sm.data.len() - 20) / 96 { return .None }
+    let sections: Vec<DwgSection> = Vec.with_capacity(count)
+    let at: u64 = 20
+    for _ in 0..count {
+        let .Some(section) = dwg_read_section(file, sm.data, mut at, mut dir, mut left) else { return .None }
+        sections.push(section)
+    }
+    let plain = [0u8; 128]
+    let _ = std.slice.copy_bytes(mut plain, file)
+    .Some(DwgContainer {
+        plain_header: plain, header: header, page_map: pm, section_map: sm,
+        pages: dir.pages, sections: sections, section_map_header: head
+    })
+}
+
+/// Decode the AC1032 container under the reference reader's default limits.
+/// The caller retains the file for stored-page slices and can read decoded
+/// sections directly from the returned container.
+pub fn read_container(file: [u8]) -> Option<DwgContainer> {
+    dwg_read_bounded(file, 1536 * 1024 * 1024, 1 << 22)
+}
+
+test "read container walks both maps, keeps page order and verifies checksums" {
+    let file: Vec<u8> = Vec.filled(4096, 0)
+    let n = container(container_fixture(), mut file.view_of_mut()).to_u64()
+    let .Some(c) = read_container(file.view_of()[0..n]) else { assert false; return }
+    assert c.header.crc_ok && c.page_map.checksum_ok && c.section_map.checksum_ok
+    assert c.pages.len() == 4 && c.sections.len() == 3
+    assert c.sections[2].name == "AcDb:Preview"
+    assert std.bytes.eq(c.sections[2].data, b"abc")
+    assert c.sections[1].pages[0].header_checksum_ok
+    assert c.sections[1].pages[0].data_checksum_ok
+    let .Some(objects) = c.section("AcDb:AcDbObjects") else { assert false; return }
+    assert std.bytes.eq(objects.data, b"abcdabcd")
+    assert c.section("absent").is_none()
+}
+
+test "read container enforces byte and page limits before decoding" {
+    let file: Vec<u8> = Vec.filled(4096, 0)
+    let n = container(container_fixture(), mut file.view_of_mut()).to_u64()
+    let input = file.view_of()[0..n]
+    let .Some(c) = read_container(input) else { assert false; return }
+    let bytes = c.page_map.data.len() + c.section_map.data.len() + 11
+    assert dwg_read_bounded(input, bytes, 4).is_some()
+    assert dwg_read_bounded(input, bytes - 1, 4).is_none()
+    assert dwg_read_bounded(input, bytes, 3).is_none()
+    for nbytes in [0u64, 255, 256, c.page_map.address + 19, c.page_map.address + 20] {
+        assert read_container(input[0..nbytes]).is_none()
+    }
+}
+
+test "read container rejects incomplete gap records and duplicate numbers" {
+    assert dwg_directory(b"\xff\xff\xff\xff\x00\x00\x00\x00", 1).is_none()
+    let repeated = [0u8; 16]
+    assert dwg_directory(repeated, 2).is_none()
+}

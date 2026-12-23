@@ -230,6 +230,10 @@ function deferredCost(entity: ReadEntity): number {
   }
 }
 
+// A complete container or a decline. The built-in reader still supplies the
+// original diagnostics for damaged, oversize or unsupported files.
+type ContainerDecoder = (file: Uint8Array, limits: ContainerLimits) => Container | undefined;
+
 /** The read of a DWG and its document: every record of the file, which the read's handles name. */
 export async function readDWGDocument(
   input: Uint8Array | AsyncIterable<Uint8Array>,
@@ -237,6 +241,7 @@ export async function readDWGDocument(
   limits: DwgReadLimits = DWG_READ_LIMITS,
   decodePage?: StoredPageDecoder,
   objectReader?: ObjectReader,
+  decodeContainer?: ContainerDecoder,
 ): Promise<DocumentRead> {
   // A plain view of the bytes, so that nothing the read does can reach the caller's: the `slice` of
   // a subclass of `Uint8Array` may share its memory.
@@ -245,7 +250,7 @@ export async function readDWGDocument(
       ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
       : await whole(input);
 
-  return reading(file, options, limits, decodePage, objectReader);
+  return reading(file, options, limits, decodePage, objectReader, decodeContainer);
 }
 
 /** `readDWGDocument` of bytes held whole, read in the caller's turn. */
@@ -255,6 +260,7 @@ export function readDWGBytes(
   limits: DwgReadLimits = DWG_READ_LIMITS,
   decodePage?: StoredPageDecoder,
   objectReader?: ObjectReader,
+  decodeContainer?: ContainerDecoder,
 ): DocumentRead {
   return reading(
     new Uint8Array(input.buffer, input.byteOffset, input.byteLength),
@@ -262,6 +268,7 @@ export function readDWGBytes(
     limits,
     decodePage,
     objectReader,
+    decodeContainer,
   );
 }
 
@@ -426,6 +433,7 @@ function reading(
   limits: DwgReadLimits,
   decodePage?: StoredPageDecoder,
   objectReader?: ObjectReader,
+  decodeContainer?: ContainerDecoder,
 ): DocumentRead {
   const version = String.fromCharCode(...file.subarray(0, 6));
   const number = FORMATS[version];
@@ -463,7 +471,8 @@ function reading(
       ? readContainer2000(file)
       : number === R2007
         ? readContainer2007(file, limits.container)
-        : readContainer(file, limits.container, decodePage);
+        : (decodeContainer?.(file, limits.container) ??
+          readContainer(file, limits.container, decodePage));
 
   const budget = decodeBudgetOf(file.length, limits.decoded);
 
