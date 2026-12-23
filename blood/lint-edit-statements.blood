@@ -1,0 +1,162 @@
+namespace tsdraft
+
+priv fn le_handle_problem(r: std.json.DocNode,x: LeIndex,s: std.json.DocNode,step: LeStep,h: str,first: bool,
+    mut geo: LeGeometry,mut log: LeLog) -> (str,str) fails { DrawingError } {
+    let kind=step.kind
+    let verb=le_verb(kind)
+    let .Some(j)=x.handles.get_cloned(h) else { return ("edit-missing","The edit $verb $h, which the file does not hold${x.why}") }
+    let at=x.records[j]
+    let field=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+    let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(r,"model") }
+    let e=if at.kind=="attribute" || at.kind=="picture" { r } else { le_node(cad_field(space,field),at.cursor)? }
+    le_spend(mut log,if at.kind=="attribute" || at.kind=="picture" { 128 } else { e.raw_bytes().len()+at.parent.len()+128 })?
+    let k=cad_str(e,"kind")
+    let parent=at.parent
+    let change=kind=="change"
+    let erase=kind=="erase"
+    let copy=kind=="copy"
+    let transform=kind=="move" || copy
+    let t=cad_field(s,"transform")
+    let mirror=transform && t.get("mirror").is_some()
+    match at.kind {
+        "attribute"=>{
+            if change { return ("edit-part","$h is an attribute of the insert $parent: change it by its tag, in the insert's attributes") }
+            return ("edit-part","$h is an attribute of the insert $parent, which is erased, moved and copied with it")
+        }
+        "picture"=>{ return ("edit-part","$h is of the picture of $parent, which is erased, moved and copied with it") }
+        "unread"=>{
+            if erase && k=="OLE2FRAME" { return ("","") }
+            let suffix=if k=="OLE2FRAME" { " but an erasure" } else { "" }
+            return ("edit-unread-object","$h is an entity of the kind $k, which tsdraft does not read, so no edit $verb it$suffix")
+        }
+        "viewport"=>{
+            if mirror { return ("edit-mirror","The mirror of $h is refused: it is a viewport, whose view would have to turn over") }
+            if copy { return ("edit-copy","$h is a viewport, which this version of tsdraft does not copy: its layout's views would change") }
+            if kind=="stretch" || kind=="vertices" { return ("edit-$kind","$h is a viewport, which is only moved on its paper") }
+            if change { return ("edit-viewport","$h is a viewport, which a viewport statement changes") }
+            if erase { return ("edit-not-made","The viewport $h cannot be erased by this version of tsdraft") }
+            if cad_num(t,"scale",1.0)!=1.0 || cad_num(t,"rotate")%360.0!=0.0 {
+                return ("edit-transform","The viewport $h is only moved on its paper: a turn or a scale of it is refused")
+            }
+            return ("","")
+        }
+        _=>{}
+    }
+    if !change && !erase {
+        if !copy && x.links.get_cloned("clip/$h") is .Some(clip) {
+            if kind!="move" || !step.given.contains(clip) { return ("edit-part","$h clips the viewport $clip, whose box it holds: it moves with the viewport, in a move of both") }
+        }
+        if le_dimension(k) && e.get("blockHandle").is_some() && (x.links.get_cloned("picture/${le_handle(e,"blockHandle")}") ?? "")!=h {
+            return ("edit-part","$h is a dimension whose picture block is not its alone, so no edit $verb it: erase it and draw it again")
+        }
+    }
+    if k=="3dsolid" || k=="region" || k=="body" || k=="ray" || k=="mline" {
+        return ("edit-modeler","$h is a $k, whose modeler data no writer changes, so no edit $verb it")
+    }
+    if mirror {
+        let why=le_mirror(x,e,k)
+        if !why.is_empty() { return ("edit-mirror","The mirror of $h is refused: it is $why") }
+    }
+    let anonymous=0u64
+    let records=0u64
+    if copy {
+        let why=le_copy(x,at,e,k,h)
+        if !why.is_empty() { return ("edit-copy",move why) }
+        let (n,total,problem)=le_copy_blocks(r,x,e,h,mut log)?
+        if !problem.is_empty() { return ("edit-copy",move problem) }
+        anonymous=n
+        records=total
+    }
+    if transform {
+        let why=le_transform(e,k,t,h)
+        if !why.is_empty() { return ("edit-transform",move why) }
+    }
+    let unchanged=false
+    if !erase {
+        let repoint=kind=="stretch" || kind=="vertices"
+        if repoint && first {
+            let why=le_stretch(s,e,at)?
+            unchanged=why=="unchanged"
+            if !unchanged && !why.is_empty() { return ("edit-$kind","The edit $verb $h, but $why") }
+        }
+        if !unchanged && at.space=="model" && geo.part.active && (!repoint || first) && !le_kept(s,e,mut geo)? {
+            let what=if copy { "The copy of $h would go" } else if change { "$h would be changed" } else { "$h would move" }
+            return ("edit-only","$what out of what the edit's read keeps: name in the edit's only an area or a layout that shows where it goes")
+        }
+    }
+    if copy {
+        if log.anonymous+anonymous>10000 {
+            if cad_count(r,"edits")>0 { fail drawing_error("Anonymous cap needs the surviving copies") }
+            return ("edit-copy","$h is an insert whose copy would take the anonymous blocks this edit's copies make anew past 10,000, which no edit makes: copy it in another edit")
+        }
+        log.anonymous+=anonymous
+        log.copied+=records
+    }
+    if at.space=="block" { return le_block(r,x,kind,h,parent)? }
+    if unchanged { return ("edit-stretch-unchanged","The edit stretches $h, but leaves it as it is: no point of it is in the window") }
+    if mirror && (k=="text" || k=="insert") {
+        let message=le_mirror_text(r,x,e,s,h,mut log)?
+        if !message.is_empty() { return ("edit-mirror-text",move message) }
+    }
+    ("","")
+}
+
+priv fn le_parted(x: LeIndex,p: LePlan,e: std.json.DocNode,i: u64,h: str,kind: str,mut log: LeLog) {
+    let leader=cad_str(e,"kind")=="leader" && e.get("note").is_some()
+    let other=if leader { le_handle(e,"note") } else { x.links.get_cloned("leader/$h") ?? return }
+    if !x.handles.contains(other) { return }
+    let first=p.first.get_cloned(other) ?? LE_GLOBAL
+    if leader {
+        if (kind=="move" || kind=="copy") && first!=i {
+            le_report(mut log,"edit-leader-note","$h is an old leader whose note is $other: a $kind of it takes the note in the same statement",i,h)
+        }
+    } else {
+        if kind=="erase" {
+            if first!=LE_GLOBAL && p.steps[first].kind=="erase" { return }
+        } else if first==i { return }
+        let why=if kind=="erase" { "it is erased only with its leader" } else if kind=="copy" { "it is copied with its leader, in the same statement" } else { "it moves with its leader, in the same statement" }
+        le_report(mut log,"edit-leader-note","$h is the note of the old leader $other: $why",i,h)
+    }
+}
+
+priv fn le_statements(a: std.json.DocNode,r: std.json.DocNode,x: LeIndex,p: LePlan,mut log: LeLog) fails { DrawingError } {
+    let geo=le_geometry(r)?
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for pass in 0..2 {
+        for i in 0..p.steps.len() {
+            let step=p.steps[i]
+            let kind=step.kind
+            let late=kind=="layer" || kind=="viewport" || kind=="xref" || kind=="change"
+            if late!=(pass==1) { continue }
+            let s=le_node(cad_field(a,"statements"),step.cursor)?
+            if kind=="layer" { le_layer(r,x,s,i,mut log)?; continue }
+            if kind=="xref" { le_xref(r,x,s,i,mut log)?; continue }
+            if kind=="viewport" { le_view(r,x,s,i,step.names[0],geo,mut log)?; continue }
+            for h in step.repeats { le_report(mut log,"edit-twice","The copy names $h twice: a copy statement makes one copy of each handle it names",i,h) }
+            for h in step.names {
+                let first=if kind=="stretch" || kind=="vertices" { seen.insert(h.clone()) } else { true }
+                let prior=log.anonymous
+                let before=log.errors
+                let (rule,message)=le_handle_problem(r,x,s,step,h,first,mut geo,mut log)?
+                let error=!rule.is_empty() && rule!="edit-block-definition" && rule!="edit-stretch-unchanged" && rule!="edit-mirror-text"
+                if !rule.is_empty() { le_report(mut log,rule,message,i,h,!error) }
+                if kind=="change" && error { continue }
+                let .Some(j)=x.handles.get_cloned(h) else { continue }
+                let at=x.records[j]
+                if at.kind=="viewport" && !error { le_view(r,x,s,i,h,geo,mut log)? }
+                if at.kind!="entity" { continue }
+                let field=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+                let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(r,"model") }
+                let e=if at.kind=="attribute" || at.kind=="picture" { r } else { le_node(cad_field(space,field),at.cursor)? }
+                if kind=="change" { le_changes(r,x,e,cad_field(s,"changes"),i,h,mut log)? }
+                let layer=cad_str(e,"layer")
+                if x.flags.contains("locked/${author_key(layer)}") {
+                    le_report(mut log,"edit-locked-layer","$h is on the locked layer ${std.json.encode(layer)}: the edit ${le_verb(kind)} it, and the layer stays locked",i,h,true)
+                }
+                if kind!="change" { le_parted(x,p,e,i,h,kind,mut log) }
+                // A refused or conflicting copy consumes none of the edit's block allowance.
+                if kind=="copy" && (log.errors!=before || p.conflicted.contains(h)) { log.anonymous=prior }
+            }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+namespace tsdraft
+
+priv fn le_gray(table:str,pen:LeLayer) -> u64 fails { DrawingError } {
+    let color=pen.color
+    let screen=100u64
+    if !pen.rgb {
+        let key=table.ascii_lower_str()
+        let name=match key {
+            "acad.ctb"=>"acad.ctb","monochrome.ctb"=>"monochrome.ctb","grayscale.ctb"=>"Grayscale.ctb",
+            "dwf virtual pens.ctb"=>"DWF Virtual Pens.ctb",
+            "screening 25%.ctb" | "screening 50%.ctb" | "screening 75%.ctb"=>{
+                screen=if key=="screening 25%.ctb" { 25 } else if key=="screening 50%.ctb" { 50 } else { 75 }
+                "acad.ctb"
+            }
+            _=>return 256
+        }
+        let ink=scene_ink(SceneLook { table:move name },color)
+        color=rw_dxf_hex(ink[1..ink.len()])?
+    }
+    let gray=(299*((color>>16)&255)+587*((color>>8)&255)+114*(color&255))/1000
+    (25500-(255-gray)*screen+50)/100
+}
+
+priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+    let sheets=cad_field(r,"layouts")
+    if sheets.len()==0 { return }
+    if sheets.len()*(sheets.len()+cad_count(cad_field(r,"model"),"entities")+d.items.len())>100000 || x.order.len()>90000 {
+        fail drawing_error("Sheet screening exceeds native work budget")
+    }
+    let it=sheets.elems()
+    while it.next(sheets) is .Some(sheet) {
+        let layout=author_key(cad_str(sheet,"name"))
+        let name=std.json.encode(cad_str(sheet,"name"))
+        let path=cad_str(sheet,"plotStyleTable")
+        let table=if path.is_empty() { "acad.ctb" } else { path.clone() }
+        for part in path.replace("\\","/").split("/") { if !part.is_empty() { table=part.clone() } }
+        let quoted=std.json.encode(table)
+        // Sheet queries visit paper first, then model entities in source
+        // order through each viewport. File each handle by its first view.
+        let ordered:Vec<(u64,u64,u64)> = []
+        for i in 0..d.items.len() {
+            let item=d.items[i]
+            if !item.space.is_empty() && author_key(item.space)!=layout { continue }
+            let key=author_key(item.layer)
+            if !le_visible(d,key) { continue }
+            let doc=read_json(item.raw)?
+            let e=doc.root()
+            let layer=d.layers.get_cloned(key) ?? LeLayer {}
+            let pen=le_pen(e,layer)
+            let gray=le_gray(table,pen)?
+            if gray<=204 { continue }
+            let order=0u64
+            if item.space.is_empty() {
+                let views=cad_field(sheet,"viewports")
+                le_spend(mut log,views.raw_bytes().len()+views.len()*item.raw.len())?
+                let each=views.elems()
+                let visible=false
+                let piece=le_piece(e,"",item.layer,RwDwgTransform {},true)?
+                while each.next(views) is .Some(v) {
+                    order+=1
+                    if p.first.contains(le_handle(v)) { fail drawing_error("Screening needs updated viewport") }
+                    if !cad_bool(v,"on") || le_is_frozen(v,key) { continue }
+                    if le_on_sheet(v,piece,false)?.known() { visible=true; break }
+                }
+                if !visible { continue }
+            }
+            ordered.push((order,i,gray))
+        }
+        ordered.sort_by() { a,b=>
+            let (view,i,_)=a
+            let (other,j,_)=b
+            if view==other { std.Ord.cmp(i,j) } else { std.Ord.cmp(view,other) }
+        }
+        for (_,i,gray) in ordered {
+            if gray!=256 { continue }
+            le_report(mut log,"edit-addition-layer","Screening was not checked for every addition on layout $name. The plot style table $quoted is missing or cannot be read for that color",LE_GLOBAL,d.items[i].handle,true)
+            break
+        }
+        for (_,i,gray) in ordered {
+            if gray==256 { continue }
+            let item=d.items[i]
+            let msg="The addition ${item.id} on layer ${std.json.encode(item.layer)} plots too lightly on layout $name with $quoted. Its gray is $gray of 255, above the limit of 204"
+            le_report(mut log,"edit-addition-layer",msg,LE_GLOBAL,item.handle,true)
+        }
+    }
+}

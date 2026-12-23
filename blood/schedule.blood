@@ -1,0 +1,229 @@
+// Schedules are boxed geometry, not TABLE entities. Work only in the
+// requested space and keep the input order for handles and equal text boxes.
+namespace tsdraft
+
+priv fn sch_error(message: str) -> DrawingError { drawing_error("schedule: $message") }
+
+priv struct SchHeld {
+    cursor: std.json.DocElems
+    handle: str
+    box: ReadBox
+    edge: bool = false
+    text: bool = false
+    label: str = ""
+    y: f64 = 0.0
+    cell: u64 = std.u64.MAX
+}
+
+priv struct SchGrid {
+    window: ReadBox
+    tolerance: f64 = 0.0
+    axes: Vec<SchAxis> = [SchAxis {},SchAxis {}]
+    held: Vec<SchHeld> = []
+    cells: Vec<SchCell> = []
+}
+
+priv fn sch_window(options: std.json.DocNode) -> ReadBox fails { DrawingError } {
+    if !options.is_object() { fail sch_error("give the window that holds it") }
+    let w = cad_field(options,"window")
+    let bad = "its window is two corners, each [x, y]"
+    if !w.is_array() || w.len() != 2 { fail sch_error(bad) }
+    for i in 0..2 {
+        let p = w.at(i) ?? fail sch_error(bad)
+        if !model_tuple(p,2) { fail sch_error(bad) }
+    }
+    let a = read_corner(w,0)?
+    let b = read_corner(w,1)?
+    ReadBox { x0:a.x.min(b.x), y0:a.y.min(b.y), x1:a.x.max(b.x), y1:a.y.max(b.y) }
+}
+
+priv fn sch_request(root: std.json.DocNode, options: std.json.DocNode, rows: bool) -> str fails { DrawingError } {
+    let w = sch_window(options)?
+    let missing = "the read holds no geometry: read the file with `geometry`"
+    if options.get("layout") is .Some(value) {
+        let layout = value.as_str() ?? fail sch_error("a layout is named by a string")
+        let key = author_key(layout)
+        let layouts = cad_field(root,"layouts")
+        let it = layouts.elems()
+        while it.next(layouts) is .Some(l) {
+            if author_key(cad_str(l,"name")) == key { return sch_result(root,w,l.get("entities") ?? fail sch_error(missing),options,rows)? }
+        }
+        fail sch_error("the file has no layout ${std.json.encode(layout)}")
+    }
+    let model = cad_field(root,"model")
+    sch_result(root,w,model.get("entities") ?? fail sch_error(missing),options,rows)?
+}
+
+priv fn sch_arc(mut box: ReadBox, center: GeoPoint, r: f64, angle: f64) {
+    let d = geo_direction(angle*std.f64.PI/180.0)
+    box.point(GeoPoint { x:center.x+r*d.x,y:center.y+r*d.y })
+}
+
+// These are the points for schedule membership. In particular TEXT uses
+// its file points, and a polyline uses vertices without widths or bulges.
+priv fn sch_bounds(e: std.json.DocNode, kind: str, mut looked: u64) -> ReadBox {
+    let box = ReadBox {}
+    match kind {
+        "line" | "dimension" => {
+            box.at(e,"from"); box.at(e,"to"); looked += 2
+            if kind == "dimension" { box.at(e,"line"); box.at(e,"textAt"); looked += 2 }
+        },
+        "polyline" | "solid" | "spline" | "leader" | "wipeout" | "ole-frame" => {
+            let key = if kind == "spline" { "controlPoints" } else if kind == "ole-frame" { "corners" } else { "points" }
+            let list = cad_field(e,key)
+            looked += list.len()
+            box.points(list)
+        },
+        "hatch" => {
+            let loops = cad_field(e,"loops")
+            let it = loops.elems()
+            while it.next(loops) is .Some(l) {
+                if l.get("points") is .Some(list) { looked += list.len(); box.points(list) }
+            }
+        },
+        "circle" | "ellipse" => {
+            let c = cad_point(e,"center")
+            let rx = cad_num(e,"radius")
+            let ry = rx
+            if kind == "ellipse" {
+                let a = cad_point(e,"majorAxis")
+                let ratio = cad_num(e,"ratio")
+                rx = js_hypot(a.x,ratio*a.y)
+                ry = js_hypot(a.y,ratio*a.x)
+            }
+            box.point(GeoPoint { x:c.x-rx,y:c.y-ry })
+            box.point(GeoPoint { x:c.x+rx,y:c.y+ry })
+            looked += 2
+        },
+        "arc" => {
+            let c = cad_point(e,"center")
+            let r = cad_num(e,"radius")
+            let start = cad_num(e,"start")
+            let first = lint_angle(start)
+            let sweep = lint_angle(cad_num(e,"end")-start)
+            let last = first+(if sweep == 0.0 { 360.0 } else { sweep })
+            sch_arc(mut box,c,r,first)
+            sch_arc(mut box,c,r,last)
+            looked += 2
+            for j in 0..8 {
+                let q = j.to_f64()*90.0
+                if q > first && q < last { sch_arc(mut box,c,r,q); looked += 1 }
+            }
+        },
+        "image" => {
+            let p = cad_point(e,"at")
+            let u = cad_point(e,"u")
+            let v = cad_point(e,"v")
+            let size = cad_point(e,"pixels")
+            let a = GeoPoint { x:p.x+u.x*size.x,y:p.y+u.y*size.x }
+            box.point(p)
+            box.point(a)
+            box.point(GeoPoint { x:p.x+v.x*size.y,y:p.y+v.y*size.y })
+            box.point(GeoPoint { x:a.x+v.x*size.y,y:a.y+v.y*size.y })
+            looked += 4
+        },
+        "text" => {
+            box.at(e,"stored"); looked += 1
+            if e.get("alignAt").is_some() { box.at(e,"alignAt"); looked += 1 }
+        },
+        "mtext" | "insert" | "point" | "multileader" | "underlay" | "table" => { box.at(e,"at"); looked += 1 },
+        _ => {},
+    }
+    box
+}
+
+priv fn sch_side(mut axes: Vec<SchAxis>, a: GeoPoint, b: GeoPoint, held: u64, tol: f64) {
+    let x = (a.x-b.x).abs()
+    let y = (a.y-b.y).abs()
+    if y <= tol && x > tol {
+        axes[1].sides.push(SchSide { at:(a.y+b.y)/2.0,low:a.x.min(b.x),high:a.x.max(b.x),held })
+    } else if x <= tol && y > tol {
+        axes[0].sides.push(SchSide { at:(a.x+b.x)/2.0,low:a.y.min(b.y),high:a.y.max(b.y),held })
+    }
+}
+
+priv fn sch_sides(mut grid: SchGrid, list: std.json.DocNode) fails { DrawingError } {
+    let count: u64 = 0
+    for i in 0..grid.held.len() {
+        let cursor = grid.held[i].cursor
+        let e = cursor.next(list) ?? fail sch_error("missing entity")
+        let kind = cad_str(e,"kind")
+        count += if kind == "polyline" { cad_count(e,"points") } else { 1 }
+        if count > 200000 { fail sch_error("its lines have more than 200000 sides") }
+        if kind == "line" {
+            sch_side(mut grid.axes,cad_point(e,"from"),cad_point(e,"to"),i,grid.tolerance)
+        } else if kind == "polyline" {
+            let points = cad_field(e,"points")
+            let arcs = cad_field(e,"bulges")
+            let bulges = arcs.elems()
+            let it = points.elems()
+            let start = cad_pair(it.next(points) ?? continue)
+            let last = start
+            for _ in 0..points.len() {
+                let end = if it.next(points) is .Some(p) { cad_pair(p) } else if cad_bool(e,"closed") { start } else { break }
+                let curve = if bulges.next(arcs) is .Some(b) { b.as_f64() ?? 0.0 } else { 0.0 }
+                if curve == 0.0 { sch_side(mut grid.axes,last,end,i,grid.tolerance) }
+                last = end
+            }
+        }
+    }
+}
+
+priv fn sch_extract(root: std.json.DocNode, w: ReadBox, list: std.json.DocNode) -> SchGrid fails { DrawingError } {
+    let grid = SchGrid { window:w }
+    let it = list.elems()
+    let looked: u64 = 0
+    let least = std.f64.INFINITY
+    loop {
+        let cursor = it
+        let e = it.next(list) ?? break
+        let handle = cad_field(e,"handle").as_str() ?? continue
+        let kind = cad_str(e,"kind")
+        let box = sch_bounds(e,kind,mut looked)
+        if looked > 10000000 { fail sch_error("its space holds more than 10000000 points") }
+        if !box.known() || box.x0 < w.x0 || box.y0 < w.y0 || box.x1 > w.x1 || box.y1 > w.y1 { continue }
+        if grid.held.len() >= 20000 { fail sch_error("its window holds more than 20000 entities") }
+        let text = kind == "text" || kind == "mtext"
+        let height = cad_num(e,"height")
+        if text && height > 0.0 { least = least.min(height) }
+        grid.held.push(SchHeld { cursor,handle:dx_key(handle),box,text })
+    }
+    let scale = w.x0.abs().max(w.x1.abs()).max(w.y0.abs()).max(w.y1.abs()).max(1.0)
+    let size = if least.is_finite() { least/20.0 } else { (w.x1-w.x0+w.y1-w.y0)*1e-6 }
+    grid.tolerance = size.max(scale*1e-9)
+    sch_sides(mut grid,list)?
+    sch_reduce(mut grid.axes,grid.tolerance,mut grid.held)?
+    sch_cells(mut grid,list,sch_faces(root)?)?
+    grid
+}
+
+priv fn sch_result(root: std.json.DocNode, w: ReadBox, list: std.json.DocNode, options: std.json.DocNode, rows: bool) -> str fails { DrawingError } {
+    let grid = sch_extract(root,w,list)?
+    if rows { return sch_plan(grid,list,options)? }
+    sch_json(grid,options)?
+}
+
+/// Read the schedule of a checked DrawingRead in model or paper space.
+pub fn read_schedule(read: std.json.Doc, where: std.json.Doc) -> str fails { DrawingError } {
+    sch_request(read.root(),where.root(),false)?
+}
+
+/// Plan revisions and insertions. A null cell in JSON keeps its original.
+pub fn schedule_rows(read: std.json.Doc, request: std.json.Doc) -> str fails { DrawingError } {
+    sch_request(read.root(),request.root(),true)?
+}
+
+// Little-endian options length (top bit selects row planning), options, read.
+@export("tsdraft_schedule")
+pub fn schedule_output(input: [u8], mut out: [u8]) -> u32 {
+    if input.len < 8 || out.len < 4 { return 0 }
+    let header = std.bytes.load_u32_le(input,0)
+    let end = 4+(header & 0x7fffffff).to_u64()
+    if end >= input.len || end > 4194308 || input.len-end > 67108864 { return 0 }
+    let where = read_settings(std.text.from_utf8_slice(input[4..end]) ?? return 0) ?? return 0
+    let read = read_document(std.text.from_utf8_slice(input[end..]) ?? return 0) ?? return 0
+    if !check_drawing_read(read).is_empty() { return 0 }
+    let text = if header >= 0x80000000 { schedule_rows(read,where) ?? return 0 }
+        else { read_schedule(read,where) ?? return 0 }
+    export_bytes(text,mut out)
+}

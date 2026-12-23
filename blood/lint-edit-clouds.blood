@@ -1,0 +1,144 @@
+namespace tsdraft
+
+priv struct LeCloud {
+    id:str
+    space:str
+    layer:str
+    points:Vec<GeoPoint> = []
+    bands:Vec<ReadBox> = []
+}
+
+priv fn le_cloud_prefix(number:str) -> str {
+    let slug=""
+    for c in number.chars() {
+        if slug.len()>=40 { break }
+        if (c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='.' || c=='-' || c=='_' { slug.push_scalar(c) }
+        else {
+            slug.push("_")
+            if c>65535 && slug.len()<40 { slug.push("_") }
+        }
+    }
+    "rev-$slug-cloud-"
+}
+
+priv fn le_cloud(e:std.json.DocNode,item:LeAddition) -> Option<LeCloud> {
+    let n=cad_count(e,"points")
+    if item.kind!="polyline" || !cad_bool(e,"closed") || n<3 || cad_count(e,"bulges")<n { return .None }
+    let cloud=LeCloud { id:item.id.clone(),space:author_key(item.space),layer:author_key(item.layer) }
+    let points=cad_field(e,"points")
+    let it=points.elems()
+    let b=ReadBox {}
+    while it.next(points) is .Some(p) {
+        let q=cad_pair(p)
+        b.point(q)
+        cloud.points.push(q)
+    }
+    let bulges=cad_field(e,"bulges")
+    let sign=cad_at(bulges,0)>0.0
+    let each=bulges.elems()
+    let i=0u64
+    let rectangle=true
+    let bow_x:f64=0.0
+    let bow_y:f64=0.0
+    while each.next(bulges) is .Some(v) {
+        let bulge=v.as_f64() ?? 0.0
+        if (bulge>0.0)!=sign || bulge.abs()<0.3 || bulge.abs()>0.8 { return .None }
+        if i>=n { continue }
+        let p=cloud.points[i]
+        let q=cloud.points[(i+1)%n]
+        if !(p.x==q.x && (p.x==b.x0 || p.x==b.x1)) && !(p.y==q.y && (p.y==b.y0 || p.y==b.y1)) { rectangle=false }
+        bow_x=bow_x.max((q.x-p.x).abs()*(bulge.abs()/2.0))
+        bow_y=bow_y.max((q.y-p.y).abs()*(bulge.abs()/2.0))
+        i+=1
+    }
+    if rectangle {
+        cloud.bands=[
+            ReadBox { x0:b.x0-bow_y,y0:b.y0,x1:b.x0,y1:b.y1 },
+            ReadBox { x0:b.x0,y0:b.y0-bow_x,x1:b.x1,y1:b.y0 },
+            ReadBox { x0:b.x1,y0:b.y0,x1:b.x1+bow_y,y1:b.y1 },
+            ReadBox { x0:b.x0,y0:b.y1,x1:b.x1,y1:b.y1+bow_x }
+        ]
+    }
+    .Some(move cloud)
+}
+
+priv fn le_hand_cloud(layer:str) -> bool {
+    let name=layer.ascii_upper_str()
+    if name.starts_with("L-") || name.contains("PLANT") || name.contains("PLNT") || name.contains("TREE") ||
+        name.contains("SHRUB") || name.contains("SHRB") { return false }
+    let word=""
+    for i in 0..name.len()+1 {
+        if i<name.len() && std.text.is_ascii_alpha(name.byte(i)) { word.push(name[i..i+1]); continue }
+        match word {
+            "REV" | "REVS" | "REVISION" | "REVISIONS" | "REVCLOUD" | "REVCLOUDS" | "DELTA" | "DELTAS"=>return true
+            _=>{}
+        }
+        word=""
+    }
+    false
+}
+
+// A cloud must contain all four corners and have no vertex strictly
+// inside the box. A concave route can fail the second test alone.
+priv fn le_encloses(cloud:LeCloud,b:ReadBox) -> bool {
+    if !b.known() { return false }
+    for p in le_corners(b) {
+        let hit=false
+        let prev=cloud.points[cloud.points.len()-1]
+        for q in cloud.points {
+            if (q.y>p.y)!=(prev.y>p.y) && p.x<(prev.x-q.x)*(p.y-q.y)/(prev.y-q.y)+q.x { hit=!hit }
+            prev=q
+        }
+        if !hit { return false }
+    }
+    for q in cloud.points {
+        if q.x>b.x0 && q.x<b.x1 && q.y>b.y0 && q.y<b.y1 { return false }
+    }
+    true
+}
+
+priv fn le_covered(clouds:[LeCloud],space:str,b:ReadBox,v:std.json.DocNode,via:bool,mut log:LeLog) -> bool fails { DrawingError } {
+    for cloud in clouds {
+        le_spend(mut log,cloud.space.len()+cloud.points.len()*5+1)?
+        if cloud.space==space && (!via || !le_is_frozen(v,cloud.layer)) && le_encloses(cloud,b) { return true }
+    }
+    false
+}
+
+priv fn le_model(piece:LePiece) -> ReadBox {
+    if piece.space.is_empty() { piece.box } else { ReadBox {} }
+}
+
+priv fn le_paper(piece:LePiece,space:str) -> ReadBox {
+    if piece.space==space { piece.box } else { ReadBox {} }
+}
+
+priv fn le_missed(r:std.json.DocNode,clouds:[LeCloud],before:LePiece,after:LePiece,mut log:LeLog) -> str fails { DrawingError } {
+    let model=le_join(le_model(before),le_model(after))
+    let sheets=cad_field(r,"layouts")
+    let it=sheets.elems()
+    let shown=false
+    let missed:Vec<str> = []
+    while it.next(sheets) is .Some(layout) {
+        let name=cad_str(layout,"name")
+        let key=author_key(name)
+        let paper=le_join(le_paper(before,key),le_paper(after,key))
+        let failed=false
+        if paper.known() {
+            shown=true
+            failed=!le_covered(clouds,key,paper,r,false,mut log)?
+        }
+        let views=cad_field(layout,"viewports")
+        le_spend(mut log,128+views.raw_bytes().len()+views.len()*(before.path.len()+after.path.len()))?
+        let each=views.elems()
+        while each.next(views) is .Some(v) {
+            let b=le_join(le_on_sheet(v,before)?,le_on_sheet(v,after)?)
+            if !b.known() { continue }
+            shown=true
+            if !le_covered(clouds,key,b,r,false,mut log)? && !le_covered(clouds,"",model,v,true,mut log)? { failed=true; break }
+        }
+        if failed { missed.push(if name=="model space" { name.clone() } else { std.json.encode(name) }) }
+    }
+    if !shown && model.known() && !le_covered(clouds,"",model,r,false,mut log)? { return "model space" }
+    std.text.join(missed,", ")
+}

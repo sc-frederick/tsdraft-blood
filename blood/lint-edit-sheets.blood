@@ -1,0 +1,173 @@
+// Project a model-space path through a paper viewport before testing the
+// cloud. Clip straight sides individually so empty corners of their box
+// cannot make an off-screen entity appear on a sheet.
+namespace tsdraft
+
+priv struct LePiece {
+    layer:str=""
+    space:str=""
+    box:ReadBox=ReadBox {}
+    path:Vec<GeoPoint> = []
+    bows:Vec<f64> = []
+}
+
+priv fn le_visible(d:LeDrawing,layer:str,before:bool=false) -> bool {
+    let l=if before { d.original.get_cloned(layer) ?? LeLayer {} } else { d.layers.get_cloned(layer) ?? LeLayer {} }
+    l.on && !l.frozen && l.plot
+}
+
+priv fn le_intersect(a:ReadBox,b:ReadBox) -> ReadBox {
+    if !a.known() || !b.known() { return ReadBox {} }
+    ReadBox { x0:a.x0.max(b.x0),y0:a.y0.max(b.y0),x1:a.x1.min(b.x1),y1:a.y1.min(b.y1) }
+}
+
+priv fn le_join(a:ReadBox,b:ReadBox) -> ReadBox {
+    if !a.known() { return b }
+    if !b.known() { return a }
+    ReadBox { x0:a.x0.min(b.x0),y0:a.y0.min(b.y0),x1:a.x1.max(b.x1),y1:a.y1.max(b.y1) }
+}
+
+priv fn le_corners(b:ReadBox) -> Vec<GeoPoint> {
+    [GeoPoint { x:b.x0,y:b.y0 },GeoPoint { x:b.x1,y:b.y0 },GeoPoint { x:b.x1,y:b.y1 },GeoPoint { x:b.x0,y:b.y1 }]
+}
+
+priv fn le_segment(a:GeoPoint,b:GeoPoint,w:ReadBox) -> ReadBox {
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let lo:f64=0.0
+    let hi:f64=1.0
+    for (step,room) in [(-dx,a.x-w.x0),(dx,w.x1-a.x),(-dy,a.y-w.y0),(dy,w.y1-a.y)] {
+        if step==0.0 {
+            if room<0.0 { return ReadBox {} }
+            continue
+        }
+        let t=room/step
+        if step<0.0 { lo=lo.max(t) } else { hi=hi.min(t) }
+        if lo>hi { return ReadBox {} }
+    }
+    let out=ReadBox {}
+    for t in [lo,hi] { out.point(GeoPoint { x:a.x+t*dx,y:a.y+t*dy }) }
+    out
+}
+
+priv fn le_is_frozen(v:std.json.DocNode,key:str) -> bool {
+    let names=cad_field(v,"frozenLayers")
+    let it=names.elems()
+    while it.next(names) is .Some(n) { if author_key(n.as_str() ?? "")==key { return true } }
+    false
+}
+
+priv fn le_on_sheet(v:std.json.DocNode,piece:LePiece,clip:bool=true) -> ReadBox fails { DrawingError } {
+    if !piece.space.is_empty() || !piece.box.known() || !cad_bool(v,"on") || le_is_frozen(v,piece.layer) { return ReadBox {} }
+    if v.get("clipBy").is_some() || cad_bool(v,"turnedView") { fail drawing_error("Viewport needs its clip outline or 3D projection") }
+    let center=cad_point(v,"center")
+    let p=cad_point(v,"viewCenter")
+    let a=cad_num(v,"twist")*(std.f64.PI/180.0)
+    let ratio=cad_num(v,"ratio")
+    if ratio<=0.0 { fail drawing_error("Viewport has no usable scale") }
+    let c=js_cos(a)*ratio
+    let s=js_sin(a)*ratio
+    let m=CadMatrix { a:c,b:s,c: -s,d:c,x:center.x-c*p.x+s*p.y,y:center.y-s*p.x-c*p.y }
+    let w=cad_num(v,"width")/2.0
+    let h=cad_num(v,"height")/2.0
+    let frame=ReadBox { x0:center.x-w,y0:center.y-h,x1:center.x+w,y1:center.y+h }
+    let b=ReadBox {}
+    for q in le_corners(piece.box) { b.point(cad_map(m,q)) }
+    let shown=le_intersect(b,frame)
+    if !shown.known() { return ReadBox {} }
+    if piece.path.len()<2 || piece.path.len()>10000 || !clip { return shown }
+    let scale=js_hypot((m.a+m.x)-m.x,(m.b+m.y)-m.y)
+    let seen=ReadBox {}
+    let prev=cad_map(m,piece.path[0])
+    for i in 1..piece.path.len() {
+        let q=cad_map(m,piece.path[i])
+        let bow=if i<=piece.bows.len() { piece.bows[i-1]*scale } else { 0.0 }
+        if bow>0.0 {
+            let side=ReadBox {}
+            side.point(prev,bow)
+            side.point(q,bow)
+            seen=le_join(seen,le_intersect(side,frame))
+        } else { seen=le_join(seen,le_segment(prev,q,frame)) }
+        prev=q
+    }
+    le_intersect(seen,shown)
+}
+
+priv fn le_curve(mut item:LePiece,arc:SceneArc) fails { DrawingError } {
+    let count=((arc.sweep.abs()/(std.f64.PI/2.0))*8.0).ceil().max(1.0).to_u64()
+    if count>32 || item.path.len()>10000 { fail drawing_error("Revision curve exceeds path budget") }
+    let bow=arc.radius*(1.0-js_cos(arc.sweep/count.to_f64()/2.0))
+    let shade=SceneShade {}
+    scene_shade_point(mut shade,scene_arc_at(arc,0.0))
+    scene_shade_point(mut shade,scene_arc_at(arc,1.0))
+    scene_shade_arc(mut shade,arc)
+    item.box.point(shade.plain.low)
+    item.box.point(shade.plain.high)
+    for i in 1..count+1 {
+        item.path.push(scene_arc_at(arc,i.to_f64()/count.to_f64()))
+        item.bows.push(bow.abs())
+    }
+}
+
+priv fn le_piece(e:std.json.DocNode,space:str,layer:str,t:RwDwgTransform,added:bool=false) -> LePiece fails { DrawingError } {
+    let kind=cad_str(e,"kind")
+    let item=LePiece { layer:author_key(layer),space:author_key(space) }
+    if kind=="line" {
+        for key in ["from","to"] { item.path.push(le_project(t,cad_point(e,key))?) }
+    } else if kind=="polyline" || kind=="solid" {
+        let points=cad_field(e,"points")
+        let it=points.elems()
+        while it.next(points) is .Some(n) { item.path.push(le_project(t,cad_pair(n))?) }
+        if !item.path.is_empty() && (cad_bool(e,"closed") || kind=="solid") {
+            let first=item.path[0]
+            item.path.push(first)
+        }
+        if cad_num(e,"width")!=0.0 || cad_count(e,"widths")>0 { fail drawing_error("Revision needs polyline width bounds") }
+        if e.get("bulges").is_some() && item.path.len()>1 {
+            let old=points.elems()
+            let from=read_corner(points,0)?
+            let _=old.next(points)
+            let original=std.mem.replace(mut item.path,[])
+            item.path.push(original[0])
+            let bulges=cad_field(e,"bulges")
+            let arcs=bulges.elems()
+            for i in 1..original.len() {
+                let rise=if arcs.next(bulges) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                if t.stretch {
+                    let to=if old.next(points) is .Some(p) { cad_pair(p) } else { read_corner(points,0)? }
+                    let was=inspect_distance(from,to)
+                    let now=inspect_distance(original[i-1],original[i])
+                    if was!=now && rise!=0.0 { rise=rise*was/now }
+                    from=to
+                }
+                if t.mirror { rise= -rise }
+                if scene_bulge(original[i-1],original[i],rise) is .Some(arc) { le_curve(mut item,arc)? }
+                else { item.path.push(original[i]); item.bows.push(0.0) }
+            }
+        }
+    } else if kind=="circle" || kind=="arc" {
+        let arc=le_arc_after(e,t)?
+        item.path.push(scene_arc_at(arc,0.0))
+        le_curve(mut item,arc)?
+    } else if kind=="point" { item.box.point(le_project(t,cad_point(e,"at"))?) }
+    else if kind=="text" {
+        let value=cad_str(e,"value")
+        if value.trim().is_empty() { return item }
+        if t.scale!=1.0 || t.turn!=0.0 || t.mirror || cad_bool(e,"backward") || cad_bool(e,"upsideDown") ||
+            cad_num(e,"widthFactor",1.0)!=1.0 || cad_num(e,"oblique")!=0.0 || e.get("alignAt").is_some() ||
+            author_key(cad_str(e,"style","Standard"))!="standard" { fail drawing_error("Revision text needs a measured placement") }
+        let doc=read_json("{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[],\"entities\":[]}")?
+        let plan=cad_scene_plan(doc.root())?
+        let text=cad_text(e,plan,value.clone())?
+        let box=cad_empty()
+        text.at=le_project(t,text.at)?
+        cad_text_bounds(text,plan,CadMatrix { a:1.0,b:0.0,c:0.0,d:1.0,x:0.0,y:0.0 },mut box)
+        item.box.point(box.low)
+        item.box.point(box.high)
+    } else { fail drawing_error("Revision geometry needs the drawing's full picture") }
+    for q in item.path {
+        if added { item.box.point(GeoPoint { x:lint_written(q.x),y:lint_written(q.y) }) }
+        else { item.box.point(q) }
+    }
+    item
+}

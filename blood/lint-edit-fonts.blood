@@ -1,0 +1,99 @@
+// The read holds the original font name. Ask the same metric table as
+// paragraph layout whether the face and the glyphs can be placed exactly.
+namespace tsdraft
+
+priv fn le_font(named:str) -> (str,bool) fails { DrawingError } {
+    let data=std.bytes.Bytes.new()
+    dwg_units(mut data,named,false)
+    let (index,exact)=para_nearest(data,0,data.len()/2) ?? fail drawing_error("Cannot resolve text style")
+    if index==0 || index.to_u64()>RULE_FONTS.len() { fail drawing_error("Unknown text metric table") }
+    (RULE_FONTS[index.to_u64()-1].clone(),exact)
+}
+
+priv fn le_metrics(value:str,family:str,align:str) -> TextRun fails { DrawingError } {
+    let font=cad_font(family)?
+    let face=cad_face(font)
+    let bytes=std.bytes.Bytes.new()
+    dwg_units(mut bytes,value,false)
+    let code:u8=match align { "center"=>1,"right"=>2,"middle"=>3,_=>0 }
+    text_read(bytes,face,code,false)
+}
+
+priv fn le_loose(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,t:RwDwgTransform) -> bool fails { DrawingError } {
+    if e.get("handle").is_none() { return false }
+    let dir=geo_direction(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let v=rw_dwg_apply(t,dir.x,dir.y,true,true)?
+    let reversed=if dir.x.abs()>1e-9 { dir.x*v.x<0.0 } else { dir.y*v.y<0.0 }
+    let align=cad_str(e,"align")
+    if reversed && e.get("alignAt").is_some() && (align=="aligned" || align=="fit" || (align=="right" && e.get("valign").is_none())) { return false }
+    let key=author_key(cad_str(e,"style"))
+    let name=if x.names.get_cloned("textStyles/$key") is .Some(pos) {
+        let style=le_node(cad_field(r,"textStyles"),pos)?
+        cad_str(style,"family",cad_str(style,"font","txt.shx"))
+    } else { "txt.shx" }
+    let (family,exact)=le_font(name)?
+    !exact || (!reversed && !family.ends_with(".shx")) || le_metrics(cad_str(e,"value"),family,"left")?.approximate
+}
+
+priv fn le_mirror_text(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,s:std.json.DocNode,h:str,mut log:LeLog) -> str fails { DrawingError } {
+    let loose:Vec<str> = []
+    let t=rw_dwg_transform(s,cad_str(s,"kind"))?
+    if cad_str(e,"kind")=="text" {
+        le_spend(mut log,4096)?
+        if le_loose(r,x,e,t)? { loose.push(h.clone()) }
+    } else {
+        let attrs=cad_field(e,"attributes")
+        le_spend(mut log,attrs.len()*4096)?
+        let it=attrs.elems()
+        while it.next(attrs) is .Some(a) { if le_loose(r,x,a,t)? { loose.push(le_handle(a)) } }
+    }
+    if loose.is_empty() { return "" }
+    let who=if loose.len()==1 && loose[0]==h { "it" } else { "the text ${std.text.join(loose,", ")}" }
+    "The mirror of $h places $who by tsdraft's widths of its font, which do not give its ink exactly: it may sit off where the leading CAD app's MIRROR puts it, by a small part of its height"
+}
+
+priv fn le_stored(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,what:str,attribute:bool,value:str,height:f64) -> str fails { DrawingError } {
+    let align=cad_str(e,"align","left")
+    if align=="left" && cad_str(e,"valign","baseline")=="baseline" { return "" }
+    let before=cad_str(e,"value")
+    let resized=cad_num(e,"height")!=height
+    if before==value && !resized { return "" }
+    let name=cad_str(e,"style")
+    let named="the style ${std.json.encode(name)}"
+    let why=""
+    if cad_bool(e,"backward") || cad_bool(e,"upsideDown") {
+        let how=if cad_bool(e,"backward") { "backward" } else { "upside down" }
+        why="it is drawn $how, which places its start by a rule tsdraft does not hold"
+    } else if e.get("alignAt").is_none() { why="the read holds no alignment point for it" }
+    if x.names.get_cloned("textStyles/${author_key(name)}") is .Some(pos) {
+        let style=le_node(cad_field(r,"textStyles"),pos)?
+        let font=cad_str(style,"family",cad_str(style,"font"))
+        named="the style ${std.json.encode(cad_str(style,"name"))}, in the font ${std.json.encode(font)}"
+        if why.is_empty() {
+            let (family,exact)=le_font(font)?
+            if !exact { why="tsdraft does not measure the font ${std.json.encode(font)}" }
+            else {
+                let run=le_metrics(value,family,align)?
+                let pair=align=="aligned" || align=="fit"
+                if run.approximate {
+                    if !pair && align!="left" && (value.starts_with(" ") || value.ends_with(" ") || value.starts_with(" ") || value.ends_with(" ")) {
+                        why="its value starts or ends with a space, which tsdraft does not place a centered or right-justified text by"
+                    } else if align=="middle" { why="it is justified Middle in $family, and tsdraft does not know the ink height of this value" }
+                    else { why="its value holds \"%%\" or a character the widths of $family do not cover" }
+                } else if pair {
+                    let length=inspect_distance(cad_point(e,"alignAt"),cad_point(e,"stored"))
+                    let width=cad_num(e,"widthFactor",1.0)
+                    let size=length/((run.advances+run.tail)*(if align=="aligned" { width } else { height }))
+                    if !(size>0.0 && size.is_finite() && width>0.0 && height>0.0) { why="its two points or its value give it no size" }
+                }
+            }
+        }
+    } else if why.is_empty() { why="the file holds no such style, so tsdraft does not know its font" }
+    if why.is_empty() { return "" }
+    let whose=if align=="aligned" { "an aligned text whose height" } else if align=="fit" { "a fitted text whose width factor" } else { "a justified text whose start" }
+    let stores=if align=="aligned" { "the height" } else if align=="fit" { "the width factor" } else { "the start" }
+    let change=if before==value { "height" } else if resized { "value and height" } else { "value" }
+    let instead=if attribute { "An edit cannot change this attribute so in a DWG: it erases an attribute only with its insert" }
+        else { "To change it, erase it and add a text justified left in its place, which the app draws from the point the edit gives" }
+    "$what, in $named, is $whose tsdraft does not work out for its new $change: $why. A DWG stores $stores, which the leading CAD app draws the text by. $instead"
+}

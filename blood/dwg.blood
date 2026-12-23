@@ -2,106 +2,10 @@
 // Every record goes straight into the packed sections, without a database of objects between.
 namespace tsdraft
 
-/// Whether a number's JSON is also how JavaScript spells the double it reads as: at most 15
-/// digits, which name one double, with no exponent, trailing zero or leading zeros to spare.
-priv fn dwg_plain_number(raw: [u8]) -> bool {
-    let n = raw.len()
-    let i: u64 = if raw[0] == '-' { 1 } else { 0 }
-    if n - i > 16 { return false }
-    if raw[i] == '0' {
-        if n == i + 1 { return true }
-        // 0.0000001 is 1e-7.
-        if n > i + 7 && std.bytes.eq(raw[i..i + 8], b"0.000000") { return false }
-    }
-    let point = false
-    for k in i..n {
-        if raw[k] == '.' { point = true }
-        else if raw[k] < '0' || raw[k] > '9' { return false }
-    }
-    if point { raw[n - 1] != '0' } else { n - i <= 15 }
-}
-
-/// JSON.stringify's spelling of a string.
-priv fn dwg_quote(mut out: std.bytes.Bytes, s: [u8]) {
-    out.push_byte('"')
-    let from: u64 = 0
-    for i in 0..s.len() {
-        let b = s[i]
-        if b >= 0x20 && b != '"' && b != '\\' { continue }
-        out.push_bytes(s[from..i])
-        from = i + 1
-        out.push_byte('\\')
-        match b {
-            8 => out.push_byte('b'),
-            9 => out.push_byte('t'),
-            10 => out.push_byte('n'),
-            12 => out.push_byte('f'),
-            13 => out.push_byte('r'),
-            '"' | '\\' => out.push_byte(b),
-            _ => {
-                out.push_str("u00")
-                out.push_str(std.text.fmt_hex_u64(b.to_u64(), 2))
-            },
-        }
-    }
-    out.push_bytes(s[from..s.len()])
-    out.push_byte('"')
-}
-
-/// The order of JavaScript's sort, by UTF-16 units: a character past U+FFFF starts with a
-/// surrogate, which comes before U+E000.
-priv fn dwg_before(a: [u8], b: [u8]) -> bool {
-    let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
-        if a[i] == b[i] { continue }
-        if a[i] >= 0xee && b[i] >= 0xee && (a[i] >= 0xf0) != (b[i] >= 0xf0) { return a[i] >= 0xf0 }
-        return a[i] < b[i]
-    }
-    a.len() < b.len()
-}
-
-/// The JSON `toJSON` writes for the same drawing: keys in order, no spaces and JavaScript's numbers.
+// The DWG identifier hashes the canonical drawing. Its checked input must
+// have unique keys even though the JSON object API can take the last value.
 priv fn dwg_canonical(mut out: std.bytes.Bytes, n: std.json.DocNode) fails { DrawingError } {
-    if n.is_number() {
-        let raw = n.raw_bytes()
-        if dwg_plain_number(raw) { out.push_bytes(raw); return }
-        let x = n.as_f64() ?? { fail drawing_error("A drawing holds a number past the largest a DWG can store") }
-        if x == 0.0 { out.push_str(if x.to_bits() == 0 { "0" } else { "-0" }) } else { out.push_str(model_number(x)) }
-    } else if n.is_array() {
-        out.push_byte('[')
-        let it = n.elems()
-        let first = true
-        while it.next(n) is .Some(item) {
-            if !first { out.push_byte(',') }
-            first = false
-            dwg_canonical(mut out, item)?
-        }
-        out.push_byte(']')
-    } else if n.is_object() {
-        out.push_byte('{')
-        // Objects are small, and mostly in order.
-        let count = n.len()
-        let last: [u8] = b""
-        for i in 0..count {
-            let next: Option<std.json.DocField> = .None
-            let it = n.fields()
-            let at: u64 = 0
-            while it.next(n) is .Some(f) {
-                if (i == 0 || dwg_before(last, f.key())) {
-                    if next is .Some(best) { if dwg_before(f.key(), best.key()) { next = .Some(f) } } else { next = .Some(f) }
-                }
-                at += 1
-            }
-            let .Some(f) = next else { fail drawing_error("A drawing's object holds a key twice") }
-            if i > 0 { out.push_byte(',') }
-            dwg_quote(mut out, f.key())
-            out.push_byte(':')
-            dwg_canonical(mut out, f.value)?
-            last = f.key()
-        }
-        out.push_byte('}')
-    } else if n.as_str_bytes() is .Some(s) { dwg_quote(mut out, s) }
-    else { out.push_bytes(n.raw_bytes()) }
+    canonical_write(mut out, n, true)?
 }
 
 /// The records that only layouts, blocks and styles refer to, in the order of the file.
@@ -254,7 +158,7 @@ priv fn dwg_capacity(size: u64) -> u64 {
 /// write a DWG comes through here.
 priv fn dwg_checked(data: [u8]) -> std.json.Doc from { data } fails { DrawingError } {
     let doc = std.json.Doc.parse_bytes_with(data, std.json.ParseOptions { surrogates: .Reject }) ?? { fail drawing_error("The JSON cannot be parsed") }
-    let found = lint_model(doc, true)
+    let found = lint_dwg(doc)?
     for d in found.diagnostics {
         if d.severity == "error" || d.rule == "check-capped" { fail drawing_error(d.message) }
     }

@@ -1,0 +1,218 @@
+namespace tsdraft
+
+priv fn le_control(c:u32) -> str {
+    let name=if c==10 { ", a line feed" } else if c==12 { ", a form feed" } else if c==13 { ", a carriage return" } else { "" }
+    "U+${std.text.fmt_hex_u64_upper(c.to_u64(),4)}$name"
+}
+
+priv fn le_unheld(value:str,what:str,paragraph:bool) -> str {
+    let units=0u64
+    for c in value.chars() {
+        if (c<32 && c!=9) || c==127 {
+            let where=if paragraph { "a paragraph's value" } else { "a single-line text" }
+            let hint=if c==12 { ": a string that does not escape \\f gives one, so write \\\\f where a font code was meant" }
+                else if paragraph && (c==10 || c==13) { ": write \\P for a line's end" } else { "" }
+            return "$what holds the control character ${le_control(c)}, at $units, which $where cannot hold$hint"
+        }
+        units+=if c>65535 { 2 } else { 1 }
+    }
+    ""
+}
+
+// Return the value and its first refusal separately. A replacement is
+// unique even when the second occurrence overlaps the first.
+priv fn le_value(before:str,change:std.json.DocNode,paragraph:bool) -> (str,str) fails { DrawingError } {
+    if change.as_str() is .Some(value) {
+        let problem=le_unheld(value,"the new value",paragraph)
+        if !problem.is_empty() { return ("",move problem) }
+        if paragraph {
+            if value.contains("\\p") || value.contains("\\F") || value.contains("\\f") {
+                fail drawing_error("Whole value needs the file's paragraph or font context")
+            }
+            let log=LintLog { diagnostics:[] }
+            let (why,_)=lint_para_flags(value,mut log)
+            if !log.complete { fail drawing_error("Cannot measure paragraph") }
+            if !why.is_empty() { return ("","the new value: $why") }
+        }
+        return (move value,"")
+    }
+    let pair=cad_field(change,"replace")
+    let from=(pair.at(0) ?? fail drawing_error("Expected replacement text")).as_str() ?? ""
+    let to=(pair.at(1) ?? fail drawing_error("Expected replacement value")).as_str() ?? ""
+    if paragraph { return le_replace_paragraph(before,from,to)? }
+    let why=le_unheld(to,"the replacement",false)
+    if !why.is_empty() { return ("",move why) }
+    let start=before.find(from) ?? before.len()
+    let next=start+1
+    while next<before.len() && (before.byte(next)&192)==128 { next+=1 }
+    if start==before.len() || before[next..before.len()].contains(from) {
+        let where=edit_quoted(before,64)
+        let how=if start==before.len() { "nowhere" } else { "more than once" }
+        return ("","${edit_quoted(from,64)} is found $how in $where: a replacement is made in one place")
+    }
+    for c in from.chars() {
+        if (c<32 && c!=9) || c==127 {
+            return ("","the replaced part holds the control character ${le_control(c)}, which the text holds as itself and an edit keeps: replace the characters on each side of it")
+        }
+    }
+    ("${before[0..start]}$to${before[start+from.len()..before.len()]}","")
+}
+
+priv fn le_long(what:str,value:str) -> str {
+    if value.len()<32768 { return "" }
+    let size=dwg_stored_length(value)
+    if size>65534 { "$what: its new text takes $size characters in a DWG, which holds at most 65534" } else { "" }
+}
+
+priv fn le_note(e:std.json.DocNode) -> str {
+    if e.get("block").is_some() { return "its content is a block, whose attributes and text a note change does not reach" }
+    if cad_str(e,"text").is_empty() { return "it holds no note" }
+    let roots=cad_count(e,"roots")
+    if roots>1 { return "it has landings on both sides of its note, whose far landing tsdraft does not move with the note yet" }
+    if roots==1 && cad_point(e,"direction").y.abs()>1e-9 { return "its note is turned with its landing, which a change of it is not placed for" }
+    ""
+}
+
+priv fn le_attributes(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,h:str,dwg:bool,mut stored:Vec<str>) -> str fails { DrawingError } {
+    let kind=cad_str(e,"kind")
+    if kind!="insert" { return "attributes are changed only of an insert, and this is a $kind" }
+    let list=cad_field(e,"attributes")
+    let changes=cad_field(c,"attributes")
+    let ordered:std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let indexes:Vec<u64> = []
+    for m in edit_members(changes) {
+        let key=m.key.ascii_upper_str()
+        let tag=std.json.encode(m.key)
+        let pos=m.cursor
+        let change=(pos.next(changes) ?? fail drawing_error("Missing attribute change")).value
+        let it=list.elems()
+        let hit:Option<std.json.DocElems> = .None
+        let j=0u64
+        let at=0u64
+        loop {
+            let cursor=it
+            let a=it.next(list) ?? break
+            if cad_str(a,"tag").ascii_upper_str()==key {
+                if hit.is_some() { return "the insert holds two attributes of the tag $tag" }
+                hit=.Some(cursor)
+                at=j
+            }
+            j+=1
+        }
+        let .Some(cursor)=hit else { return "the insert holds no attribute of the tag $tag" }
+        let a=le_node(list,cursor)?
+        let before=cad_str(a,"value")
+        let para=a.get("paragraph").is_some()
+        let (after,why)=le_value(before,change,para)?
+        if !why.is_empty() { return "the attribute $tag: $why" }
+        if dwg && (para || before!=after) {
+            let what="The attribute ${std.json.encode(cad_str(a,"tag"))} of $h"
+            let message=le_long(what,after)
+            if !para {
+                let why=le_stored(r,x,a,what,true,after,cad_num(a,"height"))?
+                if !why.is_empty() {
+                    if !message.is_empty() { fail drawing_error("Multiple placement errors on an attribute") }
+                    message=move why
+                }
+            }
+            if !message.is_empty() { ordered.insert(at,message.clone()); indexes.push(at) }
+        }
+    }
+    indexes.sort_by() { a,b=>std.Ord.cmp(a,b) }
+    for j in indexes { stored.push(ordered.get_cloned(j) ?? "") }
+    ""
+}
+
+priv fn le_change_problem(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,h:str,dwg:bool,mut stored:Vec<str>) -> str fails { DrawingError } {
+    let k=cad_str(e,"kind")
+    let text=c.get("text").is_some()
+    let height=c.get("height").is_some()
+    let width=c.get("width").is_some()
+    if k=="multileader" && (text || height || width) {
+        let why=le_note(e)
+        if !why.is_empty() { return "its note is not changed: $why" }
+        if c.get("text") is .Some(t) {
+            let (after,bad)=le_value(cad_str(e,"text"),t,true)?
+            if !bad.is_empty() { return bad }
+            if after.is_empty() { return "a note is not left empty: erase the multileader instead" }
+        }
+        fail drawing_error("Multileader placement needs font measurements")
+    }
+    if text || height {
+        if k!="text" && k!="mtext" {
+            let what=if text { "a text" } else { "a height" }
+            return "$what is changed only of a text, paragraph text or a multileader's note, and this is a $k"
+        }
+        let before=cad_str(e,"value")
+        let value=before.clone()
+        if c.get("text") is .Some(t) {
+            let (after,bad)=le_value(before,t,k=="mtext")?
+            if !bad.is_empty() { return bad }
+            value=move after
+        }
+        if dwg {
+            if text && (k=="mtext" || value!=before) {
+                let problem=le_long(h,value)
+                if !problem.is_empty() { stored.push(move problem) }
+            }
+            if k=="text" {
+                let reason=le_stored(r,x,e,h,false,value,cad_num(c,"height",cad_num(e,"height")))?
+                if !reason.is_empty() { stored.push(move reason) }
+            }
+        }
+    }
+    if width && k!="mtext" { return "a width is changed only of paragraph text or a multileader's note, and this is a $k" }
+    if c.get("boxHeight").is_some() && (k!="multileader" || e.get("block").is_some() || cad_str(e,"text").is_empty()) {
+        let what=if k=="multileader" { "one with none" } else { "a $k" }
+        return "a note box is fitted only of a multileader with a note, and this is $what"
+    }
+    if c.get("attributes").is_some() { return le_attributes(r,x,e,c,h,dwg,mut stored)? }
+    ""
+}
+
+priv fn le_changes(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,i:u64,h:str,mut log:LeLog) fails { DrawingError } {
+    let start=log.errors
+    let k=cad_str(e,"kind")
+    let layer=cad_str(c,"layer")
+    let found=x.names.get_cloned("layers/${author_key(layer)}")
+    if c.get("layer").is_some() && found.is_none() { le_report(mut log,"edit-change","The file holds no layer ${std.json.encode(layer)}: an edit adds no layer yet",i,h) }
+    le_linetype(x,c,i,mut log,h)
+    if c.get("layer").is_some() && found is .Some(pos) {
+        if cad_bool(le_node(cad_field(r,"layers"),pos)?,"xref") { le_report(mut log,"edit-change","${std.json.encode(layer)} is a layer of an xref: an entity of the host goes on a layer of its own",i,h) }
+    }
+    if k=="insert" && c.get("attributes") is .Some(tags) {
+        let attrs=cad_field(e,"attributes")
+        le_spend(mut log,(attrs.raw_bytes().len()+128)*tags.len())?
+        for m in edit_members(tags) {
+            let cursor=m.cursor
+            let f=cursor.next(tags) ?? continue
+            if f.value.is_str() { continue }
+            let it=attrs.elems()
+            while it.next(attrs) is .Some(a) {
+                if cad_str(a,"tag").ascii_upper_str()==m.key.ascii_upper_str() && x.flags.contains("field/${le_handle(a)}") {
+                    le_report(mut log,"edit-change","The attribute ${std.json.encode(m.key)} of $h shows a field, which writes its own value back over a part of it: give it a whole value",i,h)
+                }
+            }
+        }
+    }
+    if c.get("text") is .Some(text) {
+        if !text.is_str() && (x.flags.contains("field/$h") || k=="mtext" && e.get("fieldText").is_some()) {
+            le_report(mut log,"edit-change","$h shows a field, which writes its own value back over a part of it: give it a whole value, which takes the field out",i,h)
+        }
+    }
+    if c.get("height").is_some() && k=="text" && cad_str(e,"align")=="aligned" { le_report(mut log,"edit-change","$h is an aligned text, whose height its two points set",i,h) }
+    let stored:Vec<str> = []
+    let why=le_change_problem(r,x,e,c,h,cad_str(r,"fileFormat")=="dwg" && log.errors==start,mut stored)?
+    let text=c.get("text").is_some() || c.get("width").is_some() || c.get("height").is_some()
+    if !why.is_empty() {
+        let rule=if k=="multileader" && text { "edit-multileader" } else { "edit-change" }
+        le_report(mut log,rule,"$h: $why",i,h)
+        return
+    }
+    if k=="mtext" && text && e.get("columns") is .Some(cols) {
+        if cad_num(cols,"count")>1.0 || cad_count(cols,"heights")>1 {
+            if c.get("width").is_some() { le_report(mut log,"edit-change","$h cannot be changed so: it is paragraph text of two or more columns, which hold their own widths, so it takes no width",i,h) }
+        } else if cols.get("count").is_none() && (cad_num(cols,"height")>0.0 || cad_count(cols,"heights")>0) { fail drawing_error("Dynamic columns require a text layout") }
+    }
+    if log.errors==start { for message in stored { le_report(mut log,"edit-change",message,i,h) } }
+}

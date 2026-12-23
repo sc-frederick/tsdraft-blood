@@ -1,0 +1,134 @@
+// Only the coordinates that contribute to the read's conservative box
+// are needed. Retain the original padding rules for pen widths and arcs.
+namespace tsdraft
+
+priv fn le_project(t:RwDwgTransform,p:GeoPoint) -> GeoPoint fails { DrawingError } {
+    let q=rw_dwg_apply(t,p.x,p.y)?
+    GeoPoint { x:q.x,y:q.y }
+}
+
+priv fn le_run_box(e:std.json.DocNode,t:RwDwgTransform,closed:bool) -> ReadBox fails { DrawingError } {
+    let pad=cad_num(e,"width")/2.0
+    let widths=cad_field(e,"widths")
+    let pairs=widths.elems()
+    while pairs.next(widths) is .Some(w) { pad=pad.max(cad_at(w,0).abs()/2.0).max(cad_at(w,1).abs()/2.0) }
+    pad*=t.scale
+    let points=cad_field(e,"points")
+    let bulges=cad_field(e,"bulges")
+    let it=points.elems()
+    let arcs=bulges.elems()
+    let b=ReadBox {}
+    let first=read_corner(points,0)?
+    let _=it.next(points)
+    let a=first
+    let u=le_project(t,a)?
+    loop {
+        b.point(u,pad)
+        let next=it.next(points)
+        if next.is_none() && !closed { break }
+        let q=if next is .Some(p) { cad_pair(p) } else { first }
+        let v=le_project(t,q)?
+        if arcs.next(bulges) is .Some(n) {
+            let rise=n.as_f64() ?? 0.0
+            if rise!=0.0 {
+                let length=js_hypot(v.x-u.x,v.y-u.y)
+                if t.stretch {
+                    let old=js_hypot(q.x-a.x,q.y-a.y)
+                    if length!=old { rise=(rise*old)/length }
+                }
+                b.point(GeoPoint { x:(u.x+v.x)/2.0,y:(u.y+v.y)/2.0 },length/2.0*(1.0+rise.abs())+pad)
+            }
+        }
+        if next.is_none() { break }
+        a=q
+        u=v
+    }
+    b
+}
+
+priv fn le_after(s:std.json.DocNode,e:std.json.DocNode,mut g:LeGeometry) -> ReadBox fails { DrawingError } {
+    let kind=cad_str(s,"kind")
+    let k=cad_str(e,"kind")
+    let b=ReadBox {}
+    if kind=="change" {
+        let c=cad_field(s,"changes")
+        if c.get("attributes").is_some() || k=="multileader" { fail drawing_error("Change needs full placement") }
+        let stored:Vec<str> = []
+        if !le_change_problem(e,LeIndex {},e,c,"",false,mut stored)?.is_empty() { return b }
+        if (k=="text" || k=="mtext") && (c.get("text").is_some() || c.get("height").is_some() || c.get("width").is_some()) {
+            if k=="text" && e.get("alignAt").is_some() { fail drawing_error("Change needs text placement") }
+            let out=DxJson {}
+            let it=e.fields()
+            while it.next(e) is .Some(f) {
+                if f.key_eq("height") || f.key_eq("width") || f.key_eq("value") { continue }
+                out.put(f.key_str(),standard_raw(f.value))
+            }
+            let value=cad_str(e,"value")
+            if c.get("text") is .Some(t) {
+                let (after,_)=le_value(value,t,k=="mtext")?
+                value=move after
+            }
+            out.text("value",value)
+            out.num("height",cad_num(c,"height",cad_num(e,"height")))
+            out.num("width",cad_num(c,"width",cad_num(e,"width")))
+            let json=out.json()
+            let doc=read_json(json)?
+            return g.boxes.entity(g.blocks,doc.root())?
+        }
+        return g.boxes.entity(g.blocks,e)?
+    }
+    if kind=="vertices" {
+        let out=DxJson {}
+        for key in ["width","widths"] { if e.get(key) is .Some(n) { out.put(key,standard_raw(n)) } }
+        out.put("points",standard_raw(cad_field(s,"points")))
+        if s.get("bulges") is .Some(item) { out.put("bulges",standard_raw(item)) }
+        else if cad_count(s,"points")==cad_count(e,"points") && e.get("bulges") is .Some(item) { out.put("bulges",standard_raw(item)) }
+        let raw=out.json()
+        let doc=read_json(raw)?
+        b.sides(doc.root(),cad_bool(e,"closed"))
+        return b
+    }
+    let t=rw_dwg_transform(s,kind)?
+    match k {
+        "line"=>{ for key in ["from","to"] { b.point(le_project(t,cad_point(e,key))?) } }
+        "point"=>{ b.point(le_project(t,cad_point(e,"at"))?) }
+        "circle" | "arc"=>{
+            let arc=le_arc_after(e,t)?
+            b.point(arc.center,arc.radius)
+        }
+        "ellipse"=>{
+            let p=cad_point(e,"majorAxis")
+            let q=rw_dwg_apply(t,p.x,p.y,true)?
+            b.point(le_project(t,cad_point(e,"center"))?,js_hypot(q.x,q.y))
+        }
+        "polyline"=>{ b=le_run_box(e,t,cad_bool(e,"closed"))? }
+        "hatch"=>{
+            let loops=cad_field(e,"loops")
+            let it=loops.elems()
+            while it.next(loops) is .Some(loop_item) { b.include(le_run_box(loop_item,t,true)?) }
+        }
+        "solid" | "wipeout" | "ole-frame" | "spline"=>{
+            for key in ["points","controlPoints","fitPoints","corners"] {
+                let list=cad_field(e,key)
+                let it=list.elems()
+                while it.next(list) is .Some(p) { b.point(le_project(t,cad_pair(p))?) }
+            }
+        }
+        _=>{
+            if t.mirror || t.turn!=0.0 || t.scale!=1.0 { fail drawing_error("Filtered entity needs full placement") }
+            b=g.boxes.entity(g.blocks,e)?
+            b.x0+=t.by.x
+            b.y0+=t.by.y
+            b.x1+=t.by.x
+            b.y1+=t.by.y
+        }
+    }
+    b
+}
+
+priv fn le_kept(s:std.json.DocNode,e:std.json.DocNode,mut geo:LeGeometry) -> bool fails { DrawingError } {
+    if geo.part.everything { return true }
+    if cad_str(e,"kind")=="mtext" && e.get("fieldText").is_some() { fail drawing_error("Field reach requires its stored template") }
+    let b=le_after(s,e,mut geo)?
+    geo.part.keeps(b)
+}

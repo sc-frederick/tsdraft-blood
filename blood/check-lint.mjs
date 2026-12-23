@@ -594,6 +594,7 @@ export function checkLint(engine) {
   for (const value of lintCases()) {
     const json = JSON.stringify(value);
     assert.deepStrictEqual(engine.lintJSON(json), lint(value));
+    assert.deepStrictEqual(engine.lint(value), lint(value));
     assert.deepStrictEqual(read(engine.fromJSON, json), read(fromJSON, json));
   }
 
@@ -614,9 +615,10 @@ export function checkLint(engine) {
   });
 
   assert.deepStrictEqual(noCall.lintJSON(proxy), lint(proxy));
-  assert.equal(noCall.fromJSON(drawing), drawing);
+  assert.equal(noCall.fromJSON(proxy), proxy);
+  assert.equal(engine.fromJSON(drawing), drawing);
   assert.deepStrictEqual(
-    noCall.lintJSON(JSON.stringify(plate), { version: "R12" }),
+    engine.lintJSON(JSON.stringify(plate), { version: "R12" }),
     lint(plate, { version: "R12" }),
   );
 }

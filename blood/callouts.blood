@@ -1,0 +1,122 @@
+namespace tsdraft
+
+// The editable drawing and the read each have their own block and style
+// namespaces. Only model space contributes obstacles. Resolve geometry
+// before the search so an unread file never looks like an empty lot.
+priv fn call_read_space(doc: std.json.Doc,options: std.json.Doc,unit: f64,
+    mut names: CallStyles,mut log: Inspection) -> InspectSpace fails { DrawingError } {
+    let (raw,refs,_) = inspect_read_input(doc,options,mut log.read,true)?
+    let model = read_json(raw)?
+    let library = read_json(refs)?
+    let root = model.root()
+    let draw = cad_bool(options.root(),"drawNoPlot")
+    let remaining:u64 = 256
+    let given = read_json(rp_raw(options.root(),"xrefs","{}"))?
+    call_references(doc.root(),given.root(),0,draw,mut remaining)?
+    let scenes: Vec<Scene> = []
+    let s = scene_plan(root,library.root(),0,mut scenes,SceneOptions { reading:true,draw_no_plot:draw })?
+    call_styles(doc.root(),s.plan,true,mut names)
+    let space = InspectSpace { gap:unit/32.0,trace:true }
+    inspect_collect(mut space,root,root,s,library.root(),scenes,ScenePlace {},InspectPlace {},"model space",mut log)?
+    if options.root().get("drawing") is .Some(d) {
+        let added = read_json(standard_raw(d))?
+        export_check(added)?
+        if cad_str(d,"units") != cad_str(root,"units") { fail drawing_error("drawing: units must match the file") }
+        let blocks: Vec<Scene> = []
+        let empty = read_json("{\"drawNoPlot\":$draw}")?
+        if cad_count(d,"xrefs") > 0 { fail drawing_error("A drawing added for callouts cannot introduce external references") }
+        let plan = inspect_scene(d,empty.root(),false,mut blocks)?
+        call_styles(d,plan.plan,false,mut names)
+        let more = InspectSpace { gap:unit/32.0,trace:true,targets:InspectTargets { enabled:true } }
+        log.read = InspectRead {}
+        inspect_collect(mut more,d,d,plan,d,blocks,ScenePlace {},InspectPlace {},"model space",mut log)?
+        let opt = InspectOptions {}
+        let folded: std.Set<str> = std.Set.new()
+        if options.root().get("leaderLayers") is .Some(layers) {
+            let it = layers.elems()
+            while it.next(layers) is .Some(layer) { let _ = folded.insert(author_key(layer.as_str() ?? "")) }
+        }
+        opt.layers = move folded
+        inspect_chains(mut more,d,plan,opt,mut log)?
+        let offset = cad_count(root,"entities")
+        for t in mut more.texts {
+            t.place.entity += offset
+            t.group += space.texts.len()
+            if t.owner > 0 { t.owner += space.leaders }
+        }
+        for t in more.texts { space.texts.push(t.clone()) }
+        for p in mut more.pieces {
+            p.owner += space.leaders
+            p.place.entity += offset
+            space.pieces.push(p.clone())
+        }
+        space.leaders += more.leaders
+        for target in mut more.ink.items { target.place.entity += offset; space.ink.items.push(target.clone()) }
+        for target in mut more.targets.items {
+            if target.place.kind.ends_with("-dimension") {
+                target.place.entity += offset
+                space.ink.items.push(target.clone())
+            }
+        }
+    }
+    inspect_join(mut space)
+    space
+}
+
+pub fn place_callouts(read: std.json.Doc,callouts: std.json.Doc,options: std.json.Doc) -> str fails { DrawingError } {
+    if read.is_empty() || read.raw().len > 67108864 || callouts.is_empty() || options.is_empty() || callouts.raw().len > 67108864 || options.raw().len > 67108864 {
+        fail drawing_error("Expected read, callouts and options up to 64 MiB each")
+    }
+    let root = read.root()
+    let list = callouts.root()
+    let config = options.root()
+    if !config.is_object() { fail drawing_error("Expected callout options") }
+    if !list.is_array() || list.len() > 1000 { fail drawing_error("callouts: a list of at most 1000") }
+    if cad_field(root,"model").get("entities").is_none() { fail drawing_error("placeCallouts needs the file read with geometry") }
+    let ratio = cad_num(config,"ratio")
+    if ratio < 0.01 || ratio > 1000000.0 { fail drawing_error("ratio: expected 0.01 to 1,000,000") }
+    let code = cad_num(cad_field(root,"header"),"insunits")
+    let units = if code == 1.0 { "in" } else if code == 2.0 { "ft" } else if code == 4.0 { "mm" }
+        else if code == 5.0 { "cm" } else if code == 6.0 { "m" } else { cad_str(config,"units") }
+    if units != "in" && units != "ft" && units != "mm" && units != "cm" && units != "m" {
+        fail drawing_error("units: the file states no units tsdraft draws in, so give the edit's units")
+    }
+    let _ = inspect_names(config,"leaderLayers")?
+    if config.get("tryLongerReaches").is_some() && !cad_field(config,"tryLongerReaches").is_bool() {
+        fail drawing_error("tryLongerReaches: true or false")
+    }
+    let unit = inspect_inches(1.0,ratio,units)
+    let standard_data = if config.get("standard") is .Some(s) {
+        let given = read_json(standard_raw(s))?
+        read_standard(given)?
+    } else { "{}" }
+    let standard = read_json(standard_data)?
+    let names = CallStyles {}
+    let log = Inspection {}
+    let space = call_read_space(read,options,unit,mut names,mut log)?
+    let jobs: Vec<CallJob> = []
+    let ids: std.Set<str> = std.Set.new()
+    // Each note can have four layouts, two sides and three landings.
+    // Bound their aggregate source before duplicating it in templates.
+    let text_bytes:u64 = 0
+    let scan = list.elems()
+    for index in 0..list.len() {
+        let .Some(n) = scan.next(list) else { fail drawing_error("Missing callout") }
+        if n.get("text") is .Some(value) {
+            text_bytes += value.raw_bytes().len()
+            if text_bytes > 1048576 { fail drawing_error("Callout text exceeds 1 MiB") }
+        }
+        let id = cad_str(n,"id")
+        let label = cad_str(n,"kind") == "label"
+        let fixed = n.get(if label { "near" } else { "to" }).is_some()
+        let extend = cad_bool(config,"tryLongerReaches") && n.get("reachInches").is_none()
+        let r = CallJob { id,index,label,fixed,extend }
+        let issue = if r.id.is_empty() { "a callout is an object with a string id" }
+            else if !ids.insert(r.id.clone()) { "its id ${std.json.encode(r.id)} is another callout's" }
+            else { call_measure(n,mut r,unit,mut names,standard.root(),units)? }
+        r.problem = issue
+        jobs.push(move r)
+    }
+    if log.capped { fail drawing_error("The text checks stopped at their limit before they read the sheet") }
+    call_search(mut jobs,mut space,unit)?
+}

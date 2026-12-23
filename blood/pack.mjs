@@ -78,10 +78,18 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   );
   writeFileSync(
     join(dir, "wasm.d.mts"),
-    `type ReadDisplay = Pick<import("../dist/index.js").ReadSvgOptions, "layout" | "file" | "background" | "ink" | "view" | "margin" | "strokeWidth" | "drawNoPlot" | "plotTransparency"> & { xrefs?: string; assets?: string };
+    `type Cells = readonly (string | null)[];
+type Insertion = { cells: Cells } & ({ before: number } | { after: number });
+type ScheduleRequest = import("../dist/index.js").ScheduleWhere & { rows: Insertion | readonly Insertion[]; revise?: readonly { row: number; cells: Cells }[] };
+type ReadDisplay = Pick<import("../dist/index.js").ReadSvgOptions, "layout" | "file" | "background" | "ink" | "view" | "margin" | "strokeWidth" | "drawNoPlot" | "plotTransparency"> & { xrefs?: string; assets?: string };
 export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
   deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
   lintJSON(json: string, options?: Parameters<typeof import("../dist/index.js").lint>[1]): ReturnType<typeof import("../dist/index.js").lint>;
+  readScheduleJSON(json: string, where: import("../dist/index.js").ScheduleWhere): import("../dist/index.js").ReadSchedule;
+  scheduleRowsJSON(json: string, request: ScheduleRequest): ReturnType<typeof import("../dist/edit/schedule.js").rowPlan>;
+  placeCalloutsJSON(read: string, callouts: string, options: string): import("../dist/index.js").CalloutPlacement<import("../dist/index.js").Placeable>[];
+  lintEditJSON(edit: string, read: string): import("../dist/index.js").EditDiagnostic[];
+  lintDWGJSON(json: string): ReturnType<typeof import("../dist/index.js").lintDWG>;
   checkIntentJSON(json: string, intent: string): ReturnType<typeof import("../dist/index.js").checkIntent>;
   inspectTextJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectText>[1]): ReturnType<typeof import("../dist/index.js").inspectText>;
   inspectDimensionsJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectDimensions>[1]): ReturnType<typeof import("../dist/index.js").inspectDimensions>;

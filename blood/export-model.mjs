@@ -108,9 +108,14 @@ export function outputBytes(call, json, refs, settings, assets, options) {
     return isString(value) ? Math.min(cap, value.length * 3) : value.length;
   }
 
-  const read = ["picture", "svg-read", "inspect-read", "inspect-read-dimensions"].includes(
-    settings.format,
-  );
+  const read = [
+    "picture",
+    "svg-read",
+    "inspect-read",
+    "inspect-read-dimensions",
+    "callouts",
+    "lint-edit",
+  ].includes(settings.format);
 
   const n = span(json, (read ? 64 : 4) * 1024 * 1024);
   const r = span(refs, 64 * 1024 * 1024);

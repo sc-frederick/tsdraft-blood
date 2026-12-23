@@ -1,0 +1,268 @@
+// The file writer stores text counts in a 16-bit field, and supplies
+// the actual start of justified text. Neither constraint applies to DXF.
+namespace tsdraft
+
+priv struct DwgChecks {
+    blocks: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    fonts: std.BTreeMap<str,str> = std.BTreeMap.new()
+    styles: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    work: u64 = 67108864
+}
+
+priv fn dwg_stored_length(value: str) -> u64 {
+    let units = lint_units16(value)
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        if bytes[i] == '\\' && dwg_multibyte(bytes,i) { units += 7 }
+    }
+    units
+}
+
+priv fn dwg_length_problem(what: str, value: str) -> str {
+    // Escaping \M+nnnnn replaces one byte in an eight-byte sequence
+    // by eight. Two units per byte is therefore a strict upper bound.
+    if value.len() < 32768 { return "" }
+    let size = dwg_stored_length(value)
+    if size <= 65534 { return "" }
+    "$what takes $size characters in a DWG, which holds at most 65534"
+}
+
+priv fn dwg_alignment_problem(checks: DwgChecks, e: std.json.DocNode, value: str) -> str fails { DrawingError } {
+    let align = cad_str(e,"align")
+    if align != "center" && align != "right" && align != "middle" { return "" }
+    let bad = value.contains("%%")
+    for c in value.chars() {
+        if !(c >= 32 && c <= 126) && !(c >= 160 && c <= 255) && c != 0x2205 { bad = true; break }
+    }
+    if bad {
+        return "a centered or right-justified text can hold only the characters U+0020 to U+007E and U+00A0 to U+00FF in a DWG, and not \"%%\". The leading CAD app draws a DWG's text from where the file says it starts, and toDWG works that out from the widths of these characters only"
+    }
+    if value.starts_with(" ") || value.ends_with(" ") || value.starts_with(" ") || value.ends_with(" ") {
+        return "a centered or right-justified text cannot start or end with a space in a DWG. The leading CAD app does not count such a space the way it counts the characters between, and toDWG has no rule for it"
+    }
+    if align == "middle" {
+        let font = checks.fonts.get_cloned(author_key(cad_str(e,"style"))) ?? "txt.shx"
+        let face = cad_face(cad_font(font)?)
+        let units = std.bytes.Bytes.with_capacity(2*value.len())
+        dwg_units(mut units,value,false)
+        if text_read(units,face,3,false).approximate {
+            return "Middle justification needs the ink height of the text in $font. Use align \"center\" and valign \"middle\" to place it by capital height."
+        }
+    }
+    ""
+}
+
+priv fn dwg_label_problems(mut checks: DwgChecks, e: std.json.DocNode, value: str, at: LintAt,
+    rule: str, mut log: LintLog) fails { DrawingError } {
+    let cost = 128 + value.len()
+    if cost > checks.work { fail drawing_error("DWG text checks exceeded the repeated work limit") }
+    checks.work -= cost
+    lint_error(mut log,at,rule,dwg_alignment_problem(checks,e,value)?)
+    lint_error(mut log,at,rule,dwg_length_problem("the text",value))
+}
+
+priv fn dwg_cell_length(cell: std.json.DocNode) -> str {
+    let text = cell.as_str() ?? cad_str(cell,"text")
+    dwg_length_problem("a cell's text",text)
+}
+
+priv fn dwg_row_length(row: std.json.DocNode) -> str {
+    let cells = row.elems()
+    while cells.next(row) is .Some(cell) {
+        let problem = dwg_cell_length(cell)
+        if !problem.is_empty() { return problem }
+    }
+    ""
+}
+
+priv fn dwg_table_length(e: std.json.DocNode) -> str {
+    if e.get("title") is .Some(title) {
+        let problem = dwg_cell_length(title)
+        if !problem.is_empty() { return problem }
+    }
+    if e.get("header") is .Some(header) {
+        let problem = dwg_row_length(header)
+        if !problem.is_empty() { return problem }
+    }
+    let rows = cad_field(e,"rows")
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let problem = dwg_row_length(row)
+        if !problem.is_empty() { return problem }
+    }
+    ""
+}
+
+priv fn dwg_dimension_problem(root: std.json.DocNode, e: std.json.DocNode, at: LintAt,
+    mut checks: DwgChecks, mut log: LintLog) fails { DrawingError } {
+    let file = cad_dim_file_text(e)
+    lint_error(mut log,at,"dimension",dwg_length_problem("its text",file))
+    let .Some(cursor) = checks.styles.get_cloned(author_key(cad_str(e,"style"))) else { return }
+    let s = cursor.next(cad_field(root,"dimensionStyles")) ?? return
+    // Only one measurement is substituted. Including its prefix, suffix,
+    // rounding marks and stacking codes, short strings cannot overflow.
+    let length = file.len()+cad_str(s,"prefix").len()+cad_str(s,"suffix").len()
+    if length < 32000 { return }
+    let cost = length+root.raw_bytes().len()
+    if cost > checks.work { fail drawing_error("DWG dimension checks exceeded the repeated work limit") }
+    checks.work -= cost
+    let w = scene_scratch()
+    w.collect = true
+    let plan = cad_plan(root,mut w)?
+    let _ = cad_write_styles(mut w,root,mut plan)?
+    let picture = cad_picture(mut w,e,s,plan,"@check")?
+    for label in picture.geometry.labels {
+        lint_error(mut log,at,"dimension",dwg_length_problem("its text as drawn",label.value))
+    }
+}
+
+priv fn dwg_check_space(root: std.json.DocNode, space: std.json.DocNode, field: str, name: str,
+    mut checks: DwgChecks, mut log: LintLog) fails { DrawingError } {
+    let where = if field.is_empty() { "" } else { " of $field ${std.json.encode(name)}" }
+    let list = cad_field(space,"entities")
+    let it = list.elems()
+    for index in 0..list.len() {
+        let .Some(e) = it.next(list) else { break }
+        if !log.complete { return }
+        let kind = cad_str(e,"kind")
+        if !kind.ends_with("-dimension") && !lint_has(["text","leader","paragraph","table","image","underlay","insert"],kind) { continue }
+        let at = LintAt { field:field.clone(), name:name.clone(), entity:.Some(index), prefix:"$kind #$index$where: " }
+        if e.get("id") is .Some(id) { at.id = id.as_str() }
+        if kind == "text" {
+            dwg_label_problems(mut checks,e,cad_str(e,"value"),at,"text",mut log)?
+        } else if kind.ends_with("-dimension") {
+            dwg_dimension_problem(root,e,at,mut checks,mut log)?
+        } else if kind == "insert" {
+            let .Some(cursor) = checks.blocks.get_cloned(author_key(cad_str(e,"block"))) else { continue }
+            let block = cursor.next(cad_field(root,"blocks")) ?? continue
+            let defs = cad_field(block,"attributes")
+            let attrs = defs.elems()
+            let values = cad_field(e,"attributes")
+            let prefix = at.prefix.clone()
+            while attrs.next(defs) is .Some(d) {
+                let tag = cad_str(d,"tag")
+                let value = if e.get("attributes").is_some() && values.get(tag).is_some() { cad_str(values,tag) } else { cad_str(d,"value") }
+                at.prefix = "${prefix}attribute ${std.json.encode(tag)}: "
+                dwg_label_problems(mut checks,d,value,at,"text",mut log)?
+            }
+        } else if kind == "leader" {
+            let lines = cad_field(e,"text")
+            let parts = lines.elems()
+            let text = ""
+            let first = true
+            while parts.next(lines) is .Some(line) {
+                if !first { text.push("\\P") }
+                text.push(line.as_str() ?? "")
+                first = false
+            }
+            lint_error(mut log,at,kind,dwg_length_problem("its note",text))
+        } else if kind == "paragraph" {
+            lint_error(mut log,at,kind,dwg_length_problem("its value",cad_str(e,"value")))
+        } else if kind == "table" {
+            lint_error(mut log,at,kind,dwg_table_length(e))
+        } else {
+            let problem = dwg_length_problem("its path",cad_str(e,"path"))
+            if kind == "underlay" && problem.is_empty() { problem = dwg_length_problem("its page",cad_str(e,"page")) }
+            lint_error(mut log,at,kind,problem)
+        }
+    }
+}
+
+priv fn dwg_refusals(root: std.json.DocNode) -> LintResult fails { DrawingError } {
+    let checks = DwgChecks {}
+    let log = LintLog { diagnostics: [] }
+    let styles = cad_field(root,"textStyles")
+    let it = styles.elems()
+    while it.next(styles) is .Some(s) {
+        checks.fonts.insert(author_key(cad_str(s,"name")),cad_str(s,"font"))
+    }
+    let blocks = cad_field(root,"blocks")
+    let cursor = blocks.elems()
+    while true {
+        let saved = cursor
+        let .Some(b) = cursor.next(blocks) else { break }
+        let name = cad_str(b,"name")
+        checks.blocks.insert(author_key(name),saved)
+        let prefix = "Block ${std.json.encode(name)}"
+        let at = LintAt { field:"block",name:name.clone(),prefix:"$prefix: " }
+        lint_error(mut log,at,"block",dwg_length_problem("its name",name))
+        let defs = cad_field(b,"attributes")
+        let attrs = defs.elems()
+        while attrs.next(defs) is .Some(d) {
+            let tag = cad_str(d,"tag")
+            at.prefix = "$prefix, attribute ${std.json.encode(tag)}: "
+            at.attribute = .Some(tag.clone())
+            dwg_label_problems(mut checks,d,cad_str(d,"value"),at,"attribute",mut log)?
+            lint_error(mut log,at,"attribute",dwg_length_problem("its tag",tag))
+            lint_error(mut log,at,"attribute",dwg_length_problem("its prompt",cad_str(d,"prompt")))
+        }
+        dwg_check_space(root,b,"block",name,mut checks,mut log)?
+    }
+    let dimensions = cad_field(root,"dimensionStyles")
+    let dim = dimensions.elems()
+    while true {
+        let saved = dim
+        let .Some(s) = dim.next(dimensions) else { break }
+        let name = cad_str(s,"name")
+        checks.styles.insert(author_key(name),saved)
+        let at = LintAt { field:"dimensionStyle",name:name.clone(),prefix:"Dimension style ${std.json.encode(name)}: " }
+        let value = "${cad_str(s,"prefix")}<>${cad_str(s,"suffix")}"
+        lint_error(mut log,at,"dimension-style",dwg_length_problem("its prefix and suffix",value))
+    }
+    let leaders = cad_field(root,"leaderStyles")
+    let leader = leaders.elems()
+    while leader.next(leaders) is .Some(s) {
+        let name = cad_str(s,"name")
+        let at = LintAt { field:"leaderStyle",name:name.clone(),prefix:"Leader style ${std.json.encode(name)}: " }
+        lint_error(mut log,at,"leader-style",dwg_length_problem("its name",name))
+    }
+    dwg_check_space(root,root,"","",mut checks,mut log)?
+    let layouts = cad_field(root,"layouts")
+    let sheets = layouts.elems()
+    while sheets.next(layouts) is .Some(sheet) {
+        dwg_check_space(root,sheet,"layout",cad_str(sheet,"name"),mut checks,mut log)?
+    }
+    LintResult { complete:log.complete, diagnostics:log.diagnostics }
+}
+
+pub fn lint_dwg(doc: std.json.Doc) -> LintResult fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 4194304 || !validate_model(doc).is_empty() {
+        return LintResult { complete:false, diagnostics:[] }
+    }
+    lint_dwg_decoded(doc)?
+}
+
+priv fn lint_dwg_decoded(doc: std.json.Doc) -> LintResult fails { DrawingError } {
+    let (result,_) = dwg_diagnostics(doc)?
+    result
+}
+
+// The first set of problems inherits call sites from the drawing. DWG-only
+// refusals are produced after that pass and have no source location.
+priv fn dwg_diagnostics(doc: std.json.Doc) -> (LintResult,bool) fails { DrawingError } {
+    let checked = lint_decoded(doc,true)
+    if !checked.complete { return (checked,true) }
+    let errors = LintResult { complete:true, diagnostics:[] }
+    for d in checked.diagnostics {
+        if d.severity == "error" || d.rule == "check-capped" { errors.diagnostics.push(d.clone()) }
+    }
+    if !errors.diagnostics.is_empty() { return (errors,true) }
+    (dwg_refusals(doc.root())?,false)
+}
+
+@export("tsdraft_lint_dwg")
+pub fn lint_dwg_bytes(input: [u8], mut out: [u8]) -> u32 {
+    if input.len > 4194304 || out.len < 4 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input,std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+    if !validate_model(doc).is_empty() { return 0 }
+    let (report,calls) = dwg_diagnostics(doc) ?? return 0
+    if !report.complete { return 0 }
+    let json = "{\"calls\":$calls,\"issues\":${lint_json(report)}}"
+    export_bytes(json,mut out)
+}
+
+test "DWG strings count Unicode and escaped multibyte prefixes" {
+    assert dwg_stored_length("a💧") == 3
+    assert dwg_stored_length("\\M+1beef") == 15
+    assert dwg_stored_length("\\m+4BEEF\\M+6ABCD") == 23
+}

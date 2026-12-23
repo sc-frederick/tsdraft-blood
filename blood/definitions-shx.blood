@@ -1,0 +1,77 @@
+namespace tsdraft
+
+// A JS caller may give the same byte array several names. Cache by the
+// first slot so that aliases share both the drawing work and glyph table.
+priv struct DefinitionShapes {
+    files: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    pending: Map<u64,str> = Map.new()
+    names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    budget: ShxBudget = ShxBudget {}
+    bridge: bool = false
+}
+
+priv fn def_shapes(files: [u8], bridge: bool) -> DefinitionShapes fails { DrawingError } {
+    if files.len > DEF_ASSETS { fail drawing_error("Shape file map too large") }
+    // Cap the tape before parsing a hostile map of tiny values. Any
+    // unescaped comma outside a string separates two files in this flat map.
+    let quoted = false
+    let escaped = false
+    let count: u64 = 0
+    for b in files {
+        if escaped { escaped = false; continue }
+        if quoted && b == 92 { escaped = true; continue }
+        if b == 34 { quoted = !quoted }
+        if !quoted && b == 44 {
+            count += 1
+            if count >= 16384 { fail drawing_error("Too many shape files") }
+        }
+    }
+    let doc = std.json.Doc.parse_bytes_with(files,std.json.ParseOptions { max_depth: 1, surrogates: .Reject }) ?? fail drawing_error("Expected a JSON object of base64 shape files")
+    let entries = doc.root()
+    if !entries.is_object() { fail drawing_error("Expected a JSON object of base64 shape files") }
+    let shapes = DefinitionShapes { bridge }
+    let slots: Vec<u64> = []
+    let it = entries.fields()
+    while it.next(entries) is .Some(f) {
+        let file = f.key_str()
+        let key = cad_shape_key(file)
+        if shapes.files.contains(key) {
+            fail drawing_error("The shape files ${std.json.encode(file)} and another are one file")
+        }
+        let slot = slots.len()
+        if f.value.as_str() is .Some(encoded) {
+            shapes.pending.insert(slot,move encoded)
+        } else if bridge {
+            let alias = f.value.as_u64() ?? fail drawing_error("Invalid shape file alias")
+            if alias >= slot { fail drawing_error("Invalid shape file alias") }
+            slot = slots[alias]
+        } else { fail drawing_error("Expected base64 shape file bytes for $file") }
+        slots.push(slot)
+        shapes.files.insert(move key,slot)
+    }
+    move shapes
+}
+
+priv fn def_shape_file(encoded: str, mut budget: ShxBudget) -> ShxFile fails { DrawingError } {
+    if encoded.len() > ((SHX_FILE_LENGTH+2)/3)*4 { fail drawing_error("A shape file has at most $SHX_FILE_LENGTH bytes") }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded),.Standard) ?? fail drawing_error("Expected base64 shape file bytes")
+    parse_shx(bytes,mut budget)?
+}
+
+priv fn def_glyph(mut shapes: DefinitionShapes, file: str, name: str, where: str) -> Option<u64> fails { DrawingError } {
+    let .Some(slot) = shapes.files.get_cloned(cad_shape_key(file)) else { return .None }
+    if shapes.pending.remove(slot) is .Some(encoded) {
+        let shx = def_shape_file(encoded,mut shapes.budget) catch {
+            DrawingError { message } => fail drawing_error("$where: the shape file $file does not read: $message"),
+        }
+        for glyph in shx.glyphs {
+            if glyph.name.is_empty() { continue }
+            let key = "$slot/${glyph.name.ascii_upper_str()}"
+            if !shapes.names.contains(key) { shapes.names.insert(move key,glyph.number) }
+        }
+    }
+    let .Some(number) = shapes.names.get_cloned("$slot/${name.ascii_upper_str()}") else {
+        fail drawing_error("$where: the shape file $file has no shape $name")
+    }
+    .Some(number)
+}

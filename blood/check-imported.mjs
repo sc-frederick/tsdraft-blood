@@ -38,11 +38,13 @@ export async function checkImported(call) {
   const preview = await readDXF(toDXF(marked.build()), { geometry: true });
   const leader = preview.model.entities.find((e) => e.kind === "multileader");
   leaderTargets.set(leader, "FEDCBA");
+
   const tips = {
     scale: { units: "in", ratio: 12 },
     checkLeaderTips: true,
     handles: new Set([leader.handle]),
   };
+
   const warnings = inspectReadText(preview, tips);
   assert.ok(
     warnings.some((w) => w.rule === "leader-tip-off-target" && w.message.includes("FEDCBA")),

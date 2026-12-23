@@ -1,0 +1,241 @@
+namespace tsdraft
+
+@derive(Copy)
+priv struct ModPoint {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv struct ModPlace {
+    a: ModPoint
+    b: ModPoint
+    c: ModPoint
+    origin: ModPoint
+    scale: f64
+}
+
+priv fn mod_field(data: [ModToken],i: u64) -> ModToken {
+    if i < data.len() { data[i] } else { ModToken {} }
+}
+
+priv fn mod_value(data: [ModToken],i: u64) -> f64 {
+    if i >= data.len() || data[i].tag != .Number { return std.f64.from_bits(JS_NAN) }
+    data[i].value
+}
+
+priv fn mod_point(data: [ModToken],i: u64) -> ModPoint {
+    ModPoint { x: mod_value(data,i),y: mod_value(data,i+1),z: mod_value(data,i+2) }
+}
+
+priv fn mod_ok(p: ModPoint) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+priv fn mod_cross(a: ModPoint,b: ModPoint) -> ModPoint {
+    ModPoint { x: a.y*b.z-a.z*b.y,y: a.z*b.x-a.x*b.z,z: a.x*b.y-a.y*b.x }
+}
+
+priv fn mod_unit(p: ModPoint) -> Option<ModPoint> {
+    let max = p.x.abs().max(p.y.abs()).max(p.z.abs())
+    if !mod_ok(p) || max == 0.0 { return .None }
+    // Scaled, compensated sum of squares, matching JS Math.hypot.
+    let sum: f64 = 0.0
+    let correction: f64 = 0.0
+    for v in [p.x,p.y,p.z] {
+        let x = v/max
+        let part = x*x-correction
+        let next = sum+part
+        correction = (next-sum)-part
+        sum = next
+    }
+    let length = sum.sqrt()*max
+    if !length.is_finite() || length <= 0.0 { return .None }
+    .Some(ModPoint { x: p.x/length,y: p.y/length,z: p.z/length })
+}
+
+priv fn mod_map(p: ModPoint,place: Option<ModPlace>,vector: bool = false) -> ModPoint {
+    let .Some(t) = place else { return p }
+    let result = ModPoint {
+        x: (p.x*t.a.x+p.y*t.b.x+p.z*t.c.x)*t.scale,
+        y: (p.x*t.a.y+p.y*t.b.y+p.z*t.c.y)*t.scale,
+        z: (p.x*t.a.z+p.y*t.b.z+p.z*t.c.z)*t.scale,
+    }
+    if !vector {
+        result.x += t.origin.x
+        result.y += t.origin.y
+        result.z += t.origin.z
+    }
+    result
+}
+
+priv fn mod_json(p: ModPoint) -> str {
+    "[${model_number(p.x+0.0)},${model_number(p.y+0.0)},${model_number(p.z+0.0)}]"
+}
+
+priv fn mod_index(n: f64) -> u64 {
+    if n >= 0.0 && n < MOD_NONE.to_f64() && n.floor() == n { n.to_u64() } else { MOD_NONE }
+}
+
+priv fn mod_ptr(data: [ModToken],index: u64) -> f64 {
+    let t = mod_field(data,index)
+    if t.tag == .Pointer { t.value } else { -1.0 }
+}
+
+priv fn mod_fields(file: ModFile,r: ModRecord) -> [ModToken] from { file } {
+    file.fields.view_of()[r.start..r.end]
+}
+
+priv fn mod_get(file: ModFile,i: u64,tag: ModTag) -> [ModToken] from { file } {
+    if i >= file.records.len() || file.records[i].tag != tag { return file.fields.view_of()[0..0] }
+    mod_fields(file,file.records[i])
+}
+
+priv fn mod_vertex(file: ModFile,index: u64) -> Option<ModPoint> {
+    let v = mod_get(file,index,.Vertex)
+    for offset in 0..std.num.min(v.len(),4u64) {
+        let ptr = mod_ptr(v,v.len()-offset-1)
+        if ptr >= 0.0 {
+            let p = mod_point(mod_get(file,mod_index(ptr),.Point),3)
+            if mod_ok(p) { return .Some(p) }
+            break
+        }
+    }
+    .None
+}
+
+priv fn mod_face(file: ModFile,coedge: [ModToken]) -> f64 {
+    mod_ptr(mod_get(file,mod_index(mod_ptr(coedge,8)),.Loop),5)
+}
+
+priv fn mod_seam(file: ModFile,edge: [ModToken]) -> bool {
+    let index = mod_index(mod_ptr(edge,7))
+    let coedge = mod_get(file,index,.Coedge)
+    let partner = mod_index(mod_ptr(coedge,5))
+    if index == partner || partner == MOD_NONE { return false }
+    let face = mod_face(file,coedge)
+    face >= 0.0 && face == mod_face(file,mod_get(file,partner,.Coedge))
+}
+
+priv fn mod_ellipse(data: [ModToken],place: Option<ModPlace>,u: f64,v: f64) -> Option<str> {
+    let center = mod_map(mod_point(data,3),place)
+    let .Some(normal) = mod_unit(mod_point(data,6)) else { return .None }
+    let axis = mod_point(data,9)
+    let ratio = mod_value(data,12)
+    if !mod_ok(center) || !mod_ok(axis) || !(ratio > 0.0 && ratio <= 1.0) { return .None }
+    let major = mod_map(axis,place,true)
+    let minor = mod_map(mod_cross(normal,axis),place,true)
+    let .Some(up) = mod_unit(mod_cross(major,minor)) else { return .None }
+    let span = v-u
+    if span <= 0.0 { return .None }
+    let out = "{\"kind\":\"ellipse\",\"center\":${mod_json(center)},\"normal\":${mod_json(up)},\"majorAxis\":${mod_json(major)},\"ratio\":${model_number(ratio)}"
+    let turn = 2.0*std.f64.PI
+    if span < turn-1e-12 {
+        let start = ((u%turn)+turn)%turn
+        out.push(",\"startParameter\":${model_number(start*180.0/std.f64.PI)},\"endParameter\":${model_number((start+span)*180.0/std.f64.PI)}")
+    }
+    out.push("}")
+    .Some(move out)
+}
+
+// None is unread, an empty result is a point or a hidden seam.
+priv fn mod_edge(file: ModFile,r: ModRecord,place: Option<ModPlace>,mut cache: ModCache) -> Option<str> fails { DrawingError } {
+    let data = mod_fields(file,r)
+    let ptr = mod_ptr(data,8)
+    if ptr < 0.0 || mod_seam(file,data) { return .Some("") }
+    let index = mod_index(ptr)
+    if index >= file.records.len() { return .None }
+    let curve = file.records[index]
+    let .Some(first) = mod_vertex(file,mod_index(mod_ptr(data,3))) else { return .None }
+    let .Some(last) = mod_vertex(file,mod_index(mod_ptr(data,5))) else { return .None }
+    let start = mod_value(data,4)
+    let end = mod_value(data,6)
+    if !start.is_finite() || !end.is_finite() { return .None }
+    let reverse = mod_field(data,9).tag == .Flag
+    let u = if reverse { -end } else { start }
+    let v = if reverse { -start } else { end }
+    if curve.tag == .Straight {
+        let a = mod_map(first,place)
+        let b = mod_map(last,place)
+        if !mod_ok(a) || !mod_ok(b) { return .None }
+        return .Some("{\"kind\":\"line\",\"from\":${mod_json(a)},\"to\":${mod_json(b)}}")
+    }
+    let fields = mod_fields(file,curve)
+    if curve.tag == .Ellipse { return mod_ellipse(fields,place,u,v) }
+    if curve.tag == .Curve {
+        let reversed = mod_field(fields,3).tag == .Flag
+        return mod_spline(file,curve.own,place,if reversed { -v } else { u },if reversed { -u } else { v },mut cache)?
+    }
+    .None
+}
+
+priv struct ModResult {
+    edges: str = "[]"
+    unread: i64 = -1
+}
+
+priv fn ModResult.json(r: ModResult) -> str {
+    "{\"edges\":${r.edges},\"unread\":${r.unread}}"
+}
+
+priv fn mod_edges(move tokens: Vec<ModToken>) -> ModResult fails { DrawingError } {
+    let file = mod_records(tokens)?
+    tokens.clear()
+    let transform = mod_ptr(mod_get(file,file.body,.Body),5)
+    let place: Option<ModPlace> = .None
+    if !(transform < 0.0) {
+        let data = mod_get(file,mod_index(transform),.Transform)
+        let t = ModPlace { a: mod_point(data,2),b: mod_point(data,5),c: mod_point(data,8),
+            origin: mod_point(data,11),scale: mod_value(data,14) }
+        if !mod_ok(t.a) || !mod_ok(t.b) || !mod_ok(t.c) || !mod_ok(t.origin) || !t.scale.is_finite() || mod_field(data,17).tag == .Flag {
+            return ModResult { unread: file.total.to_i64() }
+        }
+        place = .Some(move t)
+    }
+    let cache = ModCache { work: 1000000+16*file.tokens }
+    let out = "["
+    let unread: u64 = 0
+    let comma = false
+    for record in file.records {
+        if record.tag != .Edge { continue }
+        if cache.work == 0 { unread += 1; continue }
+        let .Some(item) = mod_edge(file,record,place,mut cache)? else { unread += 1; continue }
+        if item.is_empty() { continue }
+        if out.len()+item.len() > 134217728 { fail drawing_error("Modeler edges exceed output limit") }
+        if comma { out.push(",") }
+        out.push(item)
+        comma = true
+    }
+    out.push("]")
+    ModResult { edges: move out, unread: unread.to_i64() }
+}
+
+priv fn mod_text(text: str) -> ModResult fails { DrawingError } {
+    if text.len() > 67108864 { fail drawing_error("SAT input exceeds 64 MiB") }
+    let tokens: Vec<ModToken> = []
+    if !mod_sat(text,mut tokens)? { return ModResult {} }
+    mod_edges(move tokens)?
+}
+
+priv fn mod_binary(bytes: [u8]) -> ModResult fails { DrawingError } {
+    if bytes.len() > 67108864 { fail drawing_error("SAB input exceeds 64 MiB") }
+    let tokens: Vec<ModToken> = []
+    if !mod_sab(bytes,mut tokens)? { return ModResult {} }
+    mod_edges(move tokens)?
+}
+
+pub fn sat_edges(text: str) -> str fails { DrawingError } {
+    mod_text(text)?.json()
+}
+
+pub fn sab_edges(bytes: [u8]) -> str fails { DrawingError } {
+    mod_binary(bytes)?.json()
+}
+
+// Legacy CAD's reversible printable-character encoding. Leave line
+// endings and all non-ASCII characters unchanged.
+pub fn decipher_sat(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        out.push_scalar(if c > 32 && c < 127 { 159-c } else if c == 9 { 32 } else { c })
+    }
+    out
+}

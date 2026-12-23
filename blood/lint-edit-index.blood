@@ -1,0 +1,167 @@
+// Index immutable read and edit documents by cursors. The first occurrence
+// of a handle owns it. Picture ownership needs a pass over all references.
+namespace tsdraft
+
+priv struct LeLocation {
+    kind: str
+    space: str
+    parent: str
+    owner: Option<std.json.DocElems>
+    cursor: std.json.DocElems
+}
+
+priv struct LeIndex {
+    handles: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    bytes: u64 = 0
+    order: Vec<str> = []
+    records: Vec<LeLocation> = []
+    names: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    counts: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    flags: std.BTreeSet<str> = std.BTreeSet.new()
+    links: std.BTreeMap<str,str> = std.BTreeMap.new()
+    partial: bool = false
+    arrays: bool = false
+    capped: bool = false
+    whole: bool = true
+    why: str = ""
+}
+
+priv fn le_handle(n: std.json.DocNode, key: str = "handle") -> str { dx_key(cad_str(n,key)) }
+
+priv fn le_node(root: std.json.DocNode, pos: std.json.DocElems) -> std.json.DocNode from { root } fails { DrawingError } {
+    let cursor=pos
+    cursor.next(root) ?? fail drawing_error("Missing edit record")
+}
+
+priv fn LeIndex.count(mut x: LeIndex, key: str) {
+    let n = x.counts.get_cloned(key) ?? 0
+    x.counts.insert(key.clone(),n+1)
+}
+
+priv fn LeIndex.named(mut x: LeIndex, e: std.json.DocNode) {
+    let picture = le_handle(e,"blockHandle")
+    if cad_str(e,"kind") == "insert" {
+        let _ = x.flags.insert("inserted/${author_key(cad_str(e,"block"))}")
+    } else if !picture.is_empty() && e.get("handle").is_some() {
+        let key = "picture/$picture"
+        if x.links.contains(key) { x.links.insert(move key,"") }
+        else { x.links.insert(move key,le_handle(e)) }
+    }
+}
+
+priv fn LeIndex.locate(mut x: LeIndex, h: str, cursor: std.json.DocElems, kind: str, space: str, owner: Option<std.json.DocElems>, parent: str) -> bool fails { DrawingError } {
+    if h.is_empty() || x.handles.contains(h) { return false }
+    x.bytes+=h.len()+parent.len()
+    if x.bytes>33554432 || x.order.len() >= 400000 || parent.len()>4096 { fail drawing_error("Edit index limit exceeded") }
+    x.handles.insert(h.clone(),x.order.len())
+    x.order.push(h.clone())
+    x.records.push(LeLocation { kind:kind.clone(),space:space.clone(),parent:parent.clone(),owner,cursor })
+    true
+}
+
+priv fn LeIndex.space(mut x: LeIndex, n: std.json.DocNode, space: str, owner: Option<std.json.DocElems> = .None, picture: str = "") fails { DrawingError } {
+    let name = cad_str(n,"name")
+    if space == "block" {
+        if cad_num(cad_field(n,"other"),"past the limit")>0.0 { x.whole=false }
+    } else {
+        let other = cad_field(n,"other")
+        if cad_num(other,"outside what was read")>0.0 || cad_num(other,"past the limit")>0.0 { x.partial=true }
+        if cad_num(other,"INSERT with columns and rows")>0.0 { x.arrays=true }
+        let census = cad_field(n,"census")
+        if cad_bool(census,"capped") { x.capped=true }
+        let inserts = cad_field(census,"inserts")
+        let items = inserts.elems()
+        while items.next(inserts) is .Some(e) { x.count("all/${author_key(cad_str(e,"block"))}") }
+    }
+    for field in ["entities","unread","viewports"] {
+        if field=="unread" && space=="block" || field=="viewports" && space!="layout" { continue }
+        let list = cad_field(n,field)
+        let it = list.elems()
+        while true {
+            let cursor = it
+            let .Some(e) = it.next(list) else { break }
+            let h = le_handle(e)
+            if field=="viewports" {
+                let _ = x.locate(h,cursor,"viewport",space,owner,name)?
+                if !h.is_empty() && e.get("clipBy").is_some() { x.links.insert("clip/${le_handle(e,"clipBy")}",h.clone()) }
+                continue
+            }
+            if field=="unread" { let _ = x.locate(h,cursor,"unread",space,owner,name)?; continue }
+            if picture.is_empty() {
+                if x.locate(h,cursor,"entity",space,owner,name)? {
+                    if space!="block" { x.named(e) }
+                    if cad_str(e,"kind")=="leader" && e.get("note").is_some() { x.links.insert("leader/${le_handle(e,"note")}",h.clone()) }
+                }
+            } else { let _ = x.locate(h,cursor,"picture",space,owner,picture)? }
+            if cad_str(e,"kind")!="insert" { continue }
+            let target = cad_str(e,"block")
+            x.count("uses/$target")
+            if space=="block" {
+                let _ = x.flags.insert("nested/$target")
+                x.count("all/${author_key(target)}")
+            }
+            if !picture.is_empty() || h.is_empty() { continue }
+            let attrs = cad_field(e,"attributes")
+            let each = attrs.elems()
+            while true {
+                let pos = each
+                let .Some(a) = each.next(attrs) else { break }
+                let _ = x.locate(le_handle(a),pos,"attribute",space,owner,h)?
+            }
+        }
+    }
+}
+
+priv fn le_index(read: std.json.DocNode) -> LeIndex fails { DrawingError } {
+    let x = LeIndex { partial:read.get("only").is_some() }
+    x.space(cad_field(read,"model"),"model")?
+    let order=0u64
+    for field in ["layouts","blocks","layers","linetypes","textStyles","xrefs","fields"] {
+        let list = cad_field(read,field)
+        let it = list.elems()
+        while true {
+            let cursor = it
+            let .Some(n) = it.next(list) else { break }
+            if field=="fields" {
+                let h = le_handle(cad_field(n,"text"))
+                if !h.is_empty() { let _ = x.flags.insert("field/$h") }
+                continue
+            }
+            let name = cad_str(n,"name")
+            let key = "$field/${author_key(name)}"
+            if !x.names.contains(key) { x.names.insert(key.clone(),cursor) }
+            if field=="layers" && cad_bool(n,"locked") { let _ = x.flags.insert("locked/${author_key(name)}") }
+            if field=="layouts" { x.space(n,"layout",.Some(cursor))? }
+            if field=="xrefs" || field=="blocks" {
+                let h=le_handle(n)
+                x.count(key)
+                if !h.is_empty() { x.count("record/$h") }
+                if field=="blocks" {
+                    x.names.insert("block/$name",cursor)
+                    if !h.is_empty() { x.names.insert("record/$h",cursor); x.counts.insert("place/$h",order) }
+                    order+=1
+                    let es = cad_field(n,"entities")
+                    let each = es.elems()
+                    while each.next(es) is .Some(e) { x.named(e) }
+                }
+            }
+        }
+    }
+    let blocks = cad_field(read,"blocks")
+    let it = blocks.elems()
+    loop {
+        let cursor=it
+        let b=it.next(blocks) ?? break
+        let name = cad_str(b,"name")
+        let key = "picture/${le_handle(b)}"
+        let upper = name.ascii_upper_str()
+        if x.links.contains(key) && (x.flags.contains("inserted/${author_key(name)}") || !(upper.starts_with("*D") || upper.starts_with("*T"))) {
+            x.links.insert(key.clone(),"")
+        }
+        let picture = x.links.get_cloned(key) ?? ""
+        x.space(b,"block",.Some(cursor),picture)?
+    }
+    if x.partial { x.why=", or the read leaves it out: name the layout that shows it, or its area, in the edit's only" }
+    else if x.arrays { x.why=", or it is an insert in rows and columns, which the read counts and does not read, so no edit reaches it" }
+    x
+}

@@ -1,0 +1,163 @@
+namespace tsdraft
+
+priv struct ModSpline {
+    degree: u64
+    rational: bool
+    knots: Vec<f64> = []
+    points: Vec<[f64;4]> = []
+}
+
+priv struct ModCache {
+    work: u64
+    slots: Map<u64,u64> = Map.new()
+    splines: Vec<ModSpline> = []
+    storage: u64 = 0
+}
+
+priv fn mod_read_spline(tokens: [ModToken],start: u64) -> Option<ModSpline> {
+    let degree = mod_index(mod_value(tokens,start+1))
+    let count = mod_index(mod_value(tokens,start+3))
+    if degree < 1 || degree > 25 || count < 2 || start+4+2*count > tokens.len() { return .None }
+    let rational = tokens[start].tag == .Nurbs
+    let stride: u64 = if rational { 4 } else { 3 }
+    let from = start+4
+    let at = from+2*count
+    let size: u64 = 2
+    let previous = -std.f64.INFINITY
+    // Validate the implied control net before expanding any multiplicity.
+    for i in 0..count {
+        let k = mod_value(tokens,from+2*i)
+        let m = mod_index(mod_value(tokens,from+2*i+1))
+        if !k.is_finite() || k < previous || m < 1 || m > degree+1 { return .None }
+        previous = k
+        size += m
+    }
+    if size < 2*(degree+1) { return .None }
+    let n = size-degree-1
+    if n*stride > tokens.len()-at { return .None }
+    let s = ModSpline { degree,rational }
+    s.knots.reserve(size)
+    s.points.reserve(n)
+    s.knots.push(tokens[from].value)
+    for i in 0..count {
+        let k = tokens[from+2*i].value
+        let m = tokens[from+2*i+1].value.to_u64()
+        for _ in 0..m { s.knots.push(k) }
+    }
+    s.knots.push(previous)
+    for i in 0..n {
+        let offset = at+i*stride
+        let q = mod_point(tokens,offset)
+        let w = if rational { mod_value(tokens,offset+3) } else { 1.0 }
+        if !mod_ok(q) || !w.is_finite() || w <= 0.0 { return .None }
+        s.points.push([q.x*w,q.y*w,q.z*w,w])
+    }
+    .Some(move s)
+}
+
+// Clamp one end by knot insertion. Update the control net from right to
+// left so each blend still reads the two original homogeneous points.
+priv fn mod_clamp(mut s: ModSpline,u: f64) {
+    let p = s.degree
+    let count: u64 = 0
+    for knot in s.knots { if knot == u { count += 1 } }
+    while count < p+1 {
+        let k = p
+        while k+1 < s.points.len() && s.knots[k+1] <= u { k += 1 }
+        let n = s.points.len()
+        s.points.push([0.0f64;4])
+        for j in 0..n-(k-p) {
+            let i = n-j
+            let left = s.points[i-1]
+            if i > k { s.points[i] = left }
+            else {
+                let a = (u-s.knots[i])/(s.knots[i+p]-s.knots[i])
+                let right = s.points[i]
+                let q = [0.0f64;4]
+                for axis in 0..4 { q[axis] = (1.0-a)*left[axis]+a*right[axis] }
+                s.points[i] = q
+            }
+        }
+        let last = s.knots.len()
+        s.knots.push(0.0)
+        for j in 0..last-k-1 {
+            let i = last-j
+            s.knots[i] = s.knots[i-1]
+        }
+        s.knots[k+1] = u
+        count += 1
+    }
+}
+
+priv fn mod_cut(source: ModSpline,place: Option<ModPlace>,a: f64,b: f64) -> Option<str> {
+    let p = source.degree
+    let lo = source.knots[p].max(a.min(b))
+    let hi = source.knots[source.points.len()].min(a.max(b))
+    if hi <= lo { return .Some("") }
+    let s = source.clone()
+    mod_clamp(mut s,lo)
+    mod_clamp(mut s,hi)
+    let first: u64 = 0
+    let last = s.knots.len()-1
+    while s.knots[first] != lo { first += 1 }
+    while s.knots[last] != hi { last -= 1 }
+    if last <= first+p { return .None }
+    let out = "{\"kind\":\"spline\",\"degree\":$p,\"knots\":["
+    for i in first..=last {
+        if i > first { out.push(",") }
+        out.push(model_number(s.knots[i]+0.0))
+    }
+    out.push("],\"controlPoints\":[")
+    let weights = ""
+    for i in first..last-p {
+        let h = s.points[i]
+        if !h[3].is_finite() || h[3] == 0.0 { return .None }
+        let q = mod_map(ModPoint { x: h[0]/h[3],y: h[1]/h[3],z: h[2]/h[3] },place)
+        if !mod_ok(q) { return .None }
+        if i > first { out.push(",") }
+        out.push(mod_json(q))
+        if s.rational {
+            if i > first { weights.push(",") }
+            weights.push(model_number(h[3]+0.0))
+        }
+    }
+    if s.rational { out.push("],\"weights\":[$weights") }
+    out.push("]}")
+    .Some(move out)
+}
+
+priv fn mod_spline(file: ModFile,own: ModSpan,place: Option<ModPlace>,u: f64,v: f64,mut cache: ModCache) -> Option<str> fails { DrawingError } {
+    if own.end <= own.start { return .None }
+    let span = own
+    let depth: u64 = 0
+    while span.start < file.braces.len() && file.braces[span.start].tag == .Ref {
+        let index = mod_index(mod_value(file.braces,span.start+1))
+        if index >= file.shared.len() || depth > 8 { return .None }
+        span = file.shared[index]
+        depth += 1
+    }
+    // The defining record and references to its subtype are separate
+    // cache entries in the reference work budget. Cache failures as well.
+    let key = 2*span.start+(if depth == 0 { 0u64 } else { 1u64 })
+    let slot = MOD_NONE
+    if cache.slots.get_cloned(key) is .Some(known) { slot = known }
+    else {
+        let cost = span.end-span.start
+        cache.work -= std.num.min(cache.work,cost)
+        for i in span.start..std.num.min(span.end,span.start+5) {
+            if file.braces[i].tag != .Nubs && file.braces[i].tag != .Nurbs { continue }
+            if mod_read_spline(file.braces.view_of()[0..span.end],i) is .Some(s) {
+                cache.storage += s.knots.len()*8+s.points.len()*32
+                if cache.storage > 134217728 { fail drawing_error("Modeler control nets exceed storage limit") }
+                slot = cache.splines.len()
+                cache.splines.push(move s)
+            }
+            break
+        }
+        cache.slots.insert(key,slot)
+    }
+    if slot == MOD_NONE { return .None }
+    let cost = cache.splines[slot].knots.len()*(cache.splines[slot].degree+2)
+    cache.work -= std.num.min(cache.work,cost)
+    mod_cut(cache.splines[slot],place,u,v)
+}

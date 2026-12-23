@@ -13,6 +13,9 @@ import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { containerReader } from "./read-container.mjs";
 import { objectReader } from "./object-read.mjs";
+import { readOperations } from "./read-operations.mjs";
+import { scheduleAPI } from "./schedule.mjs";
+import { reviewAPI } from "./review.mjs";
 import { lintAPI } from "./lint.mjs";
 import { geometryAPI } from "./geometry.mjs";
 import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
@@ -24,6 +27,10 @@ import { readObject } from "./read-objects.mjs";
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { shxReader } from "./export-shx.mjs";
+import { canonicalAPI } from "./canonical.mjs";
+import { modelerAPI } from "./modeler.mjs";
+import { definitionsAPI } from "./definitions.mjs";
+import { tableAPI } from "./table-api.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -44,6 +51,7 @@ export const symbols = [
   "tsdraft_drawing_r12",
   "tsdraft_model",
   "tsdraft_lint",
+  "tsdraft_lint_dwg",
   "tsdraft_geometry",
   "tsdraft_curves",
   "tsdraft_object_read",
@@ -80,6 +88,11 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_table",
+  "tsdraft_canonical",
+  "tsdraft_modeler",
+  "tsdraft_definitions",
+  "tsdraft_schedule",
   "tsdraft_shx",
   "tsdraft_plot",
   "tsdraft_deflate",
@@ -171,7 +184,14 @@ export function createEngine(call) {
     ...tsdraft,
     ...imported,
     ...lintAPI(call),
+    ...reviewAPI(call, tsdraft),
+    ...readOperations(call, tsdraft),
+    ...scheduleAPI(call),
     ...standardAPI(call),
+    ...tableAPI(call),
+    ...canonicalAPI(call),
+    ...modelerAPI(call),
+    ...definitionsAPI(call),
     parseShx: shxReader(call),
     ...geometryAPI(call),
     ...curvesAPI(call),

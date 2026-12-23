@@ -1,0 +1,231 @@
+namespace tsdraft
+
+// Keep the points, templates and public JSON separate. Thousands of
+// candidates can refer to one template without copying its strings.
+@derive(Copy)
+priv struct CallTip {
+    priv at: GeoPoint
+    priv cost: f64 = 0.0
+    priv free: bool = true
+}
+priv struct CallTemplate {
+    priv lines: str
+    priv value: str
+    priv side: str = ""
+    priv align: str = "center"
+    priv cost: f64 = 0.0
+    priv offset: GeoPoint
+    priv corners: Vec<GeoPoint>
+    priv end: GeoPoint = GeoPoint { x: 0.0,y: 0.0 }
+    priv half: f64 = 0.0
+    priv landing: f64 = 0.0
+    priv forced: f64 = -1.0
+}
+priv struct CallJob {
+    priv id: str
+    priv index: u64
+    priv label: bool
+    priv fixed: bool
+    priv path: Vec<GeoPoint> = []
+    priv tips: Vec<CallTip> = []
+    priv height: f64 = 0.0
+    priv width: f64 = 0.0
+    priv gap: f64 = 0.0
+    priv scale: f64 = 1.0
+    priv name: str = ""
+    priv side: str = ""
+    priv rotation: f64 = 0.0
+    priv turn: str = ""
+    priv within: f64 = 0.0
+    priv own: bool = false
+    priv nearest: bool = false
+    priv reach: f64 = 0.0
+    priv inches: f64 = 3.0
+    priv extend: bool = false
+    priv step: f64 = 0.0
+    priv fields: str = ""
+    priv templates: Vec<CallTemplate> = []
+    priv fallback: Vec<CallTemplate> = []
+    priv radius: f64 = 0.0
+    priv problem: str = ""
+}
+
+priv fn call_error(id: str,code: str,why: str) -> str {
+    "{\"id\":${std.json.encode(id)},\"placed\":false,\"code\":${std.json.encode(code)},\"reason\":${std.json.encode(why)}}"
+}
+
+priv fn call_precision(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let scale: f64 = 1.0
+    while v*scale < 100000.0 && scale < 1e300 { scale *= 10.0 }
+    while v*scale >= 1000000.0 && scale > 1e-300 { scale /= 10.0 }
+    model_number((v*scale).round()/scale)
+}
+
+priv fn call_path_length(points: [GeoPoint]) -> f64 {
+    let length: f64 = 0.0
+    for i in 1..points.len() { length += inspect_distance(points[i-1],points[i]) }
+    length
+}
+
+priv fn call_validate(n: std.json.DocNode,mut r: CallJob,unit: f64,mut lines: Vec<str>) -> str {
+    let value = cad_field(n,"text")
+    let issue = "its text is a line, or a list of at most 64 lines, each a string"
+    if r.label { issue.push(", with a character to draw") }
+    if value.as_str() is .Some(text) { lines.push(text.clone()) }
+    else {
+        if !value.is_array() || value.len() > 64 { return issue }
+        let it = value.elems()
+        while it.next(value) is .Some(item) {
+            let .Some(text) = item.as_str() else { return issue }
+            lines.push(text.clone())
+        }
+    }
+    let blank = true
+    let code = false
+    let control = false
+    for line in lines {
+        if !line.trim().is_empty() { blank = false }
+        if line.contains("\\") || line.contains("{") || line.contains("}") { code = true }
+        for ch in line.chars() { if ch < 32 { control = true } }
+    }
+    r.within = cad_num(n,"within",if r.label || n.get("within").is_some() { -1.0 } else { 0.0 })
+    if r.label {
+        if blank { return issue }
+        if code || control { return "its text holds no backslash, brace or line feed, which a paragraph text reads as codes: give its lines as a list" }
+        if cad_num(n,"textHeight") <= 0.0 { return "`textHeight` is a height in drawing units, more than 0" }
+        if n.get("textStyle").is_some() && cad_field(n,"textStyle").as_str().is_none() { return "`textStyle` is a text style's name" }
+        if n.get("layer").is_some() && cad_field(n,"layer").as_str().is_none() { return "`layer` is a layer's name" }
+        if r.within < 0.0 || r.within > 2.0*unit { return "`within` is a distance in drawing units, from 0 to ${call_precision(2.0*unit)}, 2 in on paper" }
+    }
+    let key = if r.label { "near" } else { "to" }
+    if r.fixed == n.get("along").is_some() { return "it gives `$key` or `along`, one of them" }
+    let points = cad_field(n,if r.fixed { key } else { "along" })
+    let least = if r.label { 2u64 } else { 1u64 }
+    if !r.fixed && (!points.is_array() || points.len() < least || points.len() > 1000) {
+        return "`along` is a list of $least to 1000 points"
+    }
+    let it = points.elems()
+    let count = if r.fixed { 1u64 } else { points.len() }
+    let point_issue = "`$key` is a point, and `along` a list of points, each [x, y] of finite numbers"
+    for _ in 0..count {
+        let p = if r.fixed { points } else { it.next(points) ?? return point_issue }
+        if !p.is_array() || p.len() != 2 { return point_issue }
+        for i in 0..2 {
+            let v = (p.at(i) ?? p).as_f64() ?? return point_issue
+            if !v.is_finite() { return point_issue }
+            if v.abs()/(unit/64.0) >= 2147483648.0 {
+                let step = if r.label { "1/64" } else { "1/8" }
+                return "a point lies more than 2147483648 steps of $step in on paper from the origin, where the search's steps are not exact"
+            }
+        }
+        r.path.push(cad_pair(p))
+    }
+    if r.label {
+        if !r.fixed && call_path_length(r.path) == 0.0 { return "`along` has a length" }
+        if n.get("rotation").is_some() && cad_field(n,"rotation").as_f64().is_none() { return "`rotation` is in degrees" }
+        r.rotation = cad_num(n,"rotation")
+        r.turn = cad_str(n,"turn",if n.get("turn").is_some() { "" } else { "either" })
+        if r.turn != "level" && r.turn != "either" && r.turn != "along" { return "`turn` is \"level\", \"along\" or \"either\"" }
+        for name in ["nearest","onPath"] {
+            if n.get(name).is_some() && !cad_field(n,name).is_bool() { return "`$name` is true or false" }
+        }
+        if r.fixed && (n.get("turn").is_some() || n.get("nearest").is_some() || n.get("onPath").is_some()) {
+            return "`turn`, `nearest` and `onPath` are given with `along`, not `near`"
+        }
+        if !r.fixed && n.get("rotation").is_some() { return "`rotation` is given with `near`, not `along`" }
+        r.nearest = cad_bool(n,"nearest")
+        r.own = cad_bool(n,"onPath")
+    } else {
+        if !r.fixed && n.get("within").is_some() { return "`within` is given with `to`, not `along`" }
+        if r.within < 0.0 || r.within > unit { return "`within` is a distance in drawing units, from 0 to ${call_precision(unit)}, 1 in on paper" }
+        if n.get("reachInches").is_some() {
+            r.inches = cad_num(n,"reachInches")
+            if r.inches < 0.0625 || r.inches > 12.0 { return "`reachInches` is a length on paper in inches, from 0.0625 to 12" }
+        }
+    }
+    if n.get("maxLines").is_some() {
+        let most = cad_num(n,"maxLines")
+        if most < 1.0 || most > 4.0 || most.round() != most { return "`maxLines` is a whole number from 1 to 4" }
+    }
+    if r.label { return "" }
+    r.side = cad_str(n,"side")
+    if n.get("side").is_some() && r.side != "left" && r.side != "right" && r.side != "above" && r.side != "below" {
+        return "`side` is one of left, right, above, below"
+    }
+    if control { return "Text must be a single line with no control characters" }
+    if code { return "A leader's text cannot contain \\ { or }. The leading CAD app reads them as the formatting of the note" }
+    if blank { return "A leader's note needs a line that is not empty or all spaces. tsdraft draws no leader without a note" }
+    if cad_field(n,"style").as_str().is_none() { return "A leader style's name must be a string" }
+    for k in ["width","textHeight","arrowSize","landing","gap"] {
+        let .Some(v) = n.get(k) else { continue }
+        let x = v.as_f64() ?? return "$k: must be a finite number"
+        if k == "width" && x <= 0.0 { return "width: width must be greater than 0. It is the width the note wraps at; leave it out for a note that does not wrap" }
+        if k == "textHeight" && x <= 0.0 { return "textHeight: This value must be greater than 0" }
+        if x < 0.0 { return "$k: This value cannot be less than 0. A leader's arrow size, landing and gap are lengths, and 0 draws none" }
+    }
+    ""
+}
+
+priv fn call_layouts(lines: Vec<str>,most: u64) -> Vec<Vec<str>> {
+    let layouts: Vec<Vec<str>> = [lines.clone()]
+    if lines.len() != 1 || most <= 1 { return layouts }
+    let words = lines[0].split(" ")
+    for count in 2..=most {
+        let per = lint_units16(lines[0]).to_f64()/count.to_f64()
+        let rows: Vec<str> = []
+        let line = ""
+        let size: f64 = 0.0
+        for word in words {
+            if word.is_empty() { continue }
+            let length = lint_units16(word).to_f64()
+            if !line.is_empty() && size+1.0+length/2.0 > per && rows.len() < count-1 {
+                rows.push(move line)
+                line = ""
+                size = 0.0
+            }
+            if !line.is_empty() { line.push(" "); size += 1.0 }
+            line.push(word)
+            size += length
+        }
+        rows.push(move line)
+        if rows.len() == count { layouts.push(move rows) }
+    }
+    layouts
+}
+
+priv fn call_tips(mut r: CallJob,unit: f64) {
+    if r.path.len() == 1 {
+        let at = r.path[0]
+        r.tips.push(CallTip { at })
+        if r.within > 0.0 {
+            for ring in 0..2 {
+                let radius = if ring == 0 { r.within/2.0 } else { r.within }
+                for i in 0..12 {
+                    let angle = (i.to_f64()+ring.to_f64()/2.0)*2.0*std.f64.PI/12.0
+                    r.tips.push(CallTip { at: cad_shift(at,cad_vector(angle),radius),cost: 2.0*radius })
+                }
+            }
+        }
+        return
+    }
+    let total = call_path_length(r.path)
+    let count = (total/(unit/8.0)).floor().max(1.0).min(15.0).to_u64()
+    for k in 0..count {
+        let t = (k.to_f64()+0.5)/count.to_f64()
+        let left = total*t
+        for i in 1..r.path.len() {
+            let p = r.path[i-1]
+            let d = scene_minus(r.path[i],p)
+            let len = inspect_length(d)
+            if left <= len || i+1 == r.path.len() {
+                let at = cad_shift(p,d,if len > 0.0 { (left/len).min(1.0) } else { 0.0 })
+                let cost = (t-0.5).abs()*2.0*(total/8.0).min(unit/2.0)
+                r.tips.push(CallTip { at,cost })
+                break
+            }
+            left -= len
+        }
+    }
+    r.tips.sort_by() { a,b => scene_order(a.cost,b.cost) }
+}

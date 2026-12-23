@@ -1,0 +1,113 @@
+namespace tsdraft
+
+priv fn ta_layout(text: std.json.DocNode,style: std.json.DocNode,placed: bool) -> CadLayout fails { DrawingError } {
+    if !style.is_null() && !style.is_object() { fail drawing_error("Invalid table font") }
+    let face = cad_font(cad_str(style,"font","txt.shx"))?
+    let font = CadStyle { name: "", handle: "", face: 0, font: face.index,
+        width: ta_size(style,"widthFactor",1.0)?, slant: ta_size(style,"obliqueAngle",0.0)? }
+    if font.width <= 0.0 || font.width > 100.0 || font.slant.abs() > 85.0 { fail drawing_error("Unsupported table text style") }
+    let note = CadNote { height: ta_size(text,"height",0.0)?, width: ta_size(text,"width",0.0)?, flags: 2 }
+    if placed {
+        note.align = match cad_str(text,"align") { "left" => 0, "center" => 1, "right" => 2, _ => fail drawing_error("Invalid alignment") }
+        note.down = match cad_str(text,"valign") { "top" => 0, "middle" => 1, "bottom" => 2, _ => fail drawing_error("Invalid vertical alignment") }
+    }
+    cad_positive(note.height,"cell height")?
+    cad_positive(note.width,"cell width")?
+    cad_layout(font,ta_string(text,"value")?,note)?
+}
+
+priv fn ta_sum(values: std.json.DocNode) -> f64 fails { DrawingError } {
+    if !values.is_array() { fail drawing_error("Invalid table lengths") }
+    let sum = 0.0
+    let it = values.elems()
+    while it.next(values) is .Some(v) {
+        sum += v.as_f64() ?? fail drawing_error("Invalid table length")
+        if sum.abs() > 1e100 { fail drawing_error("Table too large") }
+    }
+    sum
+}
+
+priv fn ta_bounds(n: std.json.DocNode,pic: std.json.DocNode,m: CadMatrix) -> str fails { DrawingError } {
+    let bounds = cad_empty()
+    let columns = ta_field(pic,"columns")?
+    let width = ta_sum(columns)?
+    let height = ta_sum(ta_field(pic,"rows")?)?
+    if columns.len() > 0 {
+        for x in [0.0f64,width] {
+            for y in [0.0f64,-height] { cad_include(mut bounds,cad_map(m,GeoPoint { x,y })) }
+        }
+    }
+    let texts = ta_field(pic,"texts")?
+    let styles = ta_field(n,"styles")?
+    if !texts.is_array() || !styles.is_array() || texts.len() != styles.len() { fail drawing_error("Missing table styles") }
+    let it = texts.elems()
+    let fonts = styles.elems()
+    let dir = GeoPoint { x: m.a,y: m.b }
+    while it.next(texts) is .Some(item) {
+        let style = fonts.next(styles) ?? fail drawing_error("Missing cell font")
+        let layout = ta_layout(item,style,true)?
+        let at = cad_map(m,ta_pair(ta_field(item,"at")?)?)
+        cad_add_box(mut bounds,layout.ink,at,dir)
+    }
+    let blocks = ta_field(pic,"blocks")?
+    let boxes = ta_field(n,"boxes")?
+    if !blocks.is_array() || !boxes.is_array() || boxes.len() != blocks.len() { fail drawing_error("Missing table blocks") }
+    let placed = blocks.elems()
+    let drawn = boxes.elems()
+    while placed.next(blocks) is .Some(b) {
+        let raw = drawn.next(boxes) ?? fail drawing_error("Missing block extent")
+        if raw.is_null() { continue }
+        let ext = ta_box(raw)?
+        let at = ta_pair(ta_field(b,"at")?)?
+        let scale = ta_field(b,"scale")?.as_f64() ?? fail drawing_error("Invalid block scale")
+        if scale.abs() > 1e100 { fail drawing_error("Block scale too large") }
+        for x in [ext.low.x,ext.high.x] {
+            for y in [ext.low.y,ext.high.y] {
+                let p = GeoPoint { x: at.x+scale*x,y: at.y+scale*y }
+                cad_include(mut bounds,cad_map(m,p))
+            }
+        }
+    }
+    if bounds.low.x > bounds.high.x { return "null" }
+    ta_rect(bounds)
+}
+
+priv fn ta_place(n: std.json.DocNode,op: str) -> str fails { DrawingError } {
+    let table = ta_field(n,"table")?
+    let m = ta_matrix(table)?
+    if op == "matrix" {
+        let entries: Vec<str> = []
+        for x in [m.a,m.b,m.c,m.d,m.x,m.y] {
+            let value = ""
+            def_push(mut value,x)
+            entries.push(move value)
+        }
+        return rp_array(entries)
+    }
+    if op == "box" { return ta_bounds(n,ta_field(n,"picture")?,m)? }
+    let layer = std.json.encode(ta_string(table,"layer")?)
+    let rotation = model_number(cad_num(table,"rotation"))
+    if op == "paragraph" {
+        let t = ta_field(n,"text")?
+        let at = cad_map(m,ta_pair(ta_field(t,"at")?)?)
+        let value = std.json.encode(ta_string(t,"value")?)
+        let height = ta_field(t,"height")?.as_f64() ?? fail drawing_error("Invalid cell height")
+        let width = ta_field(t,"width")?.as_f64() ?? fail drawing_error("Invalid cell width")
+        let style = if t.get("textStyle").is_some() { ",\"style\":${std.json.encode(ta_string(t,"textStyle")?)}" } else { "" }
+        let align = std.json.encode(ta_string(t,"align")?)
+        let down = std.json.encode(ta_string(t,"valign")?)
+        return "{\"kind\":\"paragraph\",\"layer\":$layer,\"at\":${rp_pair(at)},\"height\":${model_number(height)},\"value\":$value,\"rotation\":$rotation,\"width\":${model_number(width)}$style,\"align\":$align,\"valign\":$down}"
+    }
+    let blocks = ta_field(ta_field(n,"picture")?,"blocks")?
+    if !blocks.is_array() || blocks.len() > 100000 || layer.len()*blocks.len() > 16777216 { fail drawing_error("Invalid table inserts") }
+    let extra = if cad_num(table,"rotation") == 0.0 { "" } else { ",\"rotation\":$rotation" }
+    let it = blocks.elems()
+    let out: Vec<str> = []
+    while it.next(blocks) is .Some(b) {
+        let at = cad_map(m,ta_pair(ta_field(b,"at")?)?)
+        let block = std.json.encode(ta_string(b,"block")?)
+        let scale = model_number(ta_field(b,"scale")?.as_f64() ?? fail drawing_error("Invalid block scale"))
+        out.push("{\"kind\":\"insert\",\"layer\":$layer,\"block\":$block,\"at\":${rp_pair(at)},\"scale\":[$scale,$scale]$extra}")
+    }
+    rp_array(out)
+}

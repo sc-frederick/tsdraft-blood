@@ -74,14 +74,19 @@ function inspectionSettings(options, source) {
   return readBytes(copy, true);
 }
 
-function readSource(value, reference) {
-  if (isProxy?.(value) || Object.getOwnPropertyDescriptor(value, "format")?.value !== READ_FORMAT)
+export function readSource(value, reference) {
+  if (
+    !value ||
+    isProxy?.(value) ||
+    Object.getOwnPropertyDescriptor(value, "format")?.value !== READ_FORMAT
+  )
     return;
-  const bytes = readBytes(value, true);
+  const stats = {};
+  const bytes = readBytes(value, true, stats);
 
   // A plain object may contain unknown own properties with undefined
   // values. Omitting them must not turn a malformed read into a valid one.
-  if (bytes && reference.checkDrawingRead(value).length === 0) return bytes;
+  if (bytes && (!stats.omitted || reference.checkDrawingRead(value).length === 0)) return bytes;
 }
 
 const display = new Set([

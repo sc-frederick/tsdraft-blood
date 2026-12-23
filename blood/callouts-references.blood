@@ -1,0 +1,69 @@
+namespace tsdraft
+
+// A referenced drawing matters only where an insert actually displays it.
+// Follow the block graph once per reference. Nested overlays are absent
+// from this host, but off layers can still show other layers of a block.
+priv fn call_references(root:std.json.DocNode,provided:std.json.DocNode,depth:u64,draw:bool,
+    mut remaining:u64) fails { DrawingError } {
+    if depth >= 16 || cad_count(root,"xrefs") == 0 { return }
+    let xrefs = cad_field(root,"xrefs")
+    let refs = xrefs.elems()
+    let names:Map<str,str> = Map.new()
+    while refs.next(xrefs) is .Some(x) {
+        if depth > 0 && cad_bool(x,"overlay") { continue }
+        let name = cad_str(x,"name")
+        names.insert(author_key(name),name.clone())
+    }
+    let layers = cad_field(root,"layers")
+    let frozen:Map<str,bool> = Map.new()
+    if depth == 0 {
+        let scan = layers.elems()
+        while scan.next(layers) is .Some(l) {
+            frozen.insert(author_key(cad_str(l,"name")),cad_bool(l,"frozen") || (!draw && !cad_bool(l,"plot",true)))
+        }
+    }
+    let available:Map<str,str> = Map.new()
+    let fields = provided.fields()
+    while fields.next(provided) is .Some(f) { available.insert(author_key(f.key_str()),f.key_str().clone()) }
+    let blocks = cad_field(root,"blocks")
+    let bs = blocks.elems()
+    let by_name:Map<str,std.json.DocElems> = Map.new()
+    loop {
+        let cursor = bs
+        let .Some(b) = bs.next(blocks) else { break }
+        let key = author_key(cad_str(b,"name"))
+        if !by_name.contains(key) { by_name.insert(key,cursor) }
+    }
+    let seen:std.Set<str> = std.Set.new()
+    let pending:Vec<str> = [""]
+    while !pending.is_empty() {
+        let current = pending.pop() ?? break
+        let space = if current.is_empty() { cad_field(root,"model") } else {
+            let cursor = by_name.get_cloned(current) ?? continue
+            cursor.next(blocks) ?? continue
+        }
+        let list = cad_field(space,"entities")
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            if cad_str(e,"kind") != "insert" { continue }
+            let layer = cad_str(e,"layer")
+            if (current.is_empty() || layer != "0") && (frozen.get_cloned(author_key(layer)) ?? false) { continue }
+            let key = author_key(cad_str(e,"block"))
+            if !seen.insert(key.clone()) { continue }
+            if names.get_view(key) is .Some(name) {
+                let .Some(actual) = available.get_view(key) else {
+                    fail drawing_error("xrefs: model space shows the xref ${std.json.encode(name)}, and no read of it was given")
+                }
+                let child = cad_field(provided,actual)
+                if remaining == 0 { fail drawing_error("Callouts exceed 256 references") }
+                remaining -= 1
+                if child.get("read").is_some() {
+                    call_references(cad_field(child,"read"),cad_field(child,"xrefs"),depth+1,draw,mut remaining)?
+                } else {
+                    let empty = read_json("{}")?
+                    call_references(child,empty.root(),depth+1,draw,mut remaining)?
+                }
+            } else if !key.is_empty() { pending.push(key) }
+        }
+    }
+}

@@ -1,0 +1,142 @@
+namespace tsdraft
+
+// Validate all brackets before looking at the alignment or lengths.
+// Delimiters are byte offsets. Quotes protect commas, brackets and ';'.
+priv fn def_items(row: str, where: str) -> Vec<u64> fails { DrawingError } {
+    let ends: Vec<u64> = []
+    let quoted = false
+    let open = false
+    for i in 0..row.len() {
+        let b = row.byte(i)
+        if b == 34 { quoted = !quoted; continue }
+        if quoted { continue }
+        if b == 91 || b == 93 {
+            if open == (b == 91) { fail drawing_error("$where: brackets that do not pair") }
+            open = !open
+        } else if !open && b == 44 { ends.push(i) }
+    }
+    if quoted || open { fail drawing_error("$where: a text or a bracket left open") }
+    ends.push(row.len())
+    move ends
+}
+
+priv fn def_item(row: str, ends: [u64], i: u64) -> str {
+    if i >= ends.len() { return "" }
+    let start = if i == 0 { 0 } else { ends[i-1]+1 }
+    def_trim(row[start..ends[i]])
+}
+
+priv fn def_angle(s: str, where: str) -> f64 fails { DrawingError } {
+    let v = def_trim(s)
+    let unit = if v.is_empty() { 0u8 } else { v.byte(v.len()-1)|32 }
+    let suffix = unit == 100 || unit == 103 || unit == 114
+    let value = if suffix { def_trim(v[0..v.len()-1]) } else { v.clone() }
+    // The reference applies Number to the prefix, even for a bare unit.
+    let n = if suffix && value.is_empty() { 0.0 } else {
+        def_number(value) ?? fail drawing_error("$where: ${std.json.encode(v)} is not an angle")
+    }
+    if unit == 114 { return n*180.0/std.f64.PI }
+    if unit == 103 { return n*0.9 }
+    n
+}
+
+priv fn def_mark(item: str, after: u64, where: str, mut shapes: DefinitionShapes, mut out: str) fails { DrawingError } {
+    if !item.ends_with("]") { fail drawing_error("$where: ${std.json.encode(item)} does not end in ]") }
+    let row = item[1..item.len()-1].clone()
+    let ends = def_items(row,where)?
+    let first = def_item(row,ends,0)
+    let second = def_item(row,ends,1)
+    let text = first.len() >= 2 && first.starts_with("\"") && first.ends_with("\"")
+    if first.is_empty() { fail drawing_error("$where: a shape needs its name, a text its quotes") }
+    let size = 1.0
+    let x = 0.0
+    let y = 0.0
+    let rotation = 0.0
+    let orient = ""
+    for i in 2..ends.len() {
+        let option = def_item(row,ends,i)
+        let at = option.find("=") ?? fail drawing_error("$where: ${std.json.encode(option)} is not KEY=value")
+        let key = std.text.upper(def_trim(option[0..at]))
+        let value = option[at+1..option.len()].clone()
+        match key {
+            "S" | "X" | "Y" => {
+                let n = def_number(def_trim(value)) ?? fail drawing_error("$where: $key= takes a number, not ${std.json.encode(value)}")
+                if key == "X" { x = n }
+                else if key == "Y" { y = n }
+                else { size = n }
+            },
+            "R" | "A" | "U" => {
+                rotation = def_angle(value,where)?
+                orient = if key == "R" { "" } else if key == "A" { "absolute" } else { "upright" }
+            },
+            _ => {
+                // Unknown keys are uppercased for the diagnostic. Leave full
+                // Unicode case expansion to the host on the JS route.
+                if shapes.bridge {
+                    for c in key.chars() { if c > 127 { fail drawing_error("") } }
+                }
+                fail drawing_error("$where: ${std.json.encode(key)} is not one of S, R, A, U, X and Y")
+            },
+        }
+    }
+    out.push("{\"after\":$after")
+    if rotation != 0.0 {
+        out.push(",\"rotation\":")
+        // A finite radian value can overflow when converted to degrees.
+        // The JS bridge lets the live API handle that non-JSON value.
+        if !rotation.is_finite() {
+            if shapes.bridge { fail drawing_error("") }
+            fail drawing_error("$where: rotation exceeds the JSON number range")
+        }
+        def_push(mut out,rotation)
+    }
+    if !orient.is_empty() { out.push(",\"orient\":\"$orient\"") }
+    if x != 0.0 || y != 0.0 {
+        out.push(",\"offset\":[")
+        def_push(mut out,x)
+        out.push(",")
+        def_push(mut out,y)
+        out.push("]")
+    }
+    if text {
+        out.push(",\"text\":${std.json.encode(first[1..first.len()-1])}")
+        if !second.is_empty() { out.push(",\"style\":${std.json.encode(second)}") }
+        out.push(",\"height\":")
+    } else {
+        if second.is_empty() { fail drawing_error("$where: a shape needs its shape file") }
+        out.push(",\"glyph\":")
+        if def_glyph(mut shapes,second,first,where)? is .Some(number) { out.push("$number") }
+        else { out.push(std.json.encode(first)) }
+        out.push(",\"file\":${std.json.encode(second)},\"scale\":")
+    }
+    def_push(mut out,size)
+    out.push("}")
+}
+
+priv fn def_linetype(row: str, where: str, mut shapes: DefinitionShapes, mut out: str) fails { DrawingError } {
+    let ends = def_items(row,where)?
+    if def_item(row,ends,0).ascii_upper_str() != "A" {
+        fail drawing_error("$where: a pattern starts with A, its alignment")
+    }
+    let marks = ""
+    let lengths: u64 = 0
+    let marked = false
+    for i in 1..ends.len() {
+        let item = def_item(row,ends,i)
+        if item.starts_with("[") {
+            if lengths == 0 { fail drawing_error("$where: a text or shape comes after the length it is drawn at") }
+            if marked { fail drawing_error("$where: one text or shape at the end of each length") }
+            if !marks.is_empty() { marks.push(",") }
+            def_mark(item,lengths-1,where,mut shapes,mut marks)?
+            marked = true
+        } else {
+            let n = def_number(item) ?? fail drawing_error("$where: ${std.json.encode(item)} is not a length")
+            if lengths > 0 { out.push(",") }
+            def_push(mut out,n)
+            lengths += 1
+            marked = false
+        }
+    }
+    if !marks.is_empty() { out.push("],\"marks\":["); out.push(marks) }
+    out.push("]}")
+}

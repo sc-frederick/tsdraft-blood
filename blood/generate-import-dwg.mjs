@@ -6,7 +6,7 @@ import { objectPlan } from "./object-read-fields.mjs";
 import { FIXED_KINDS } from "../src/read/dwg/reader.ts";
 import { HEADER_FIELDS } from "../src/read/dwg/header-schema.ts";
 import { CLASSES_HEAD_FIELDS, CLASS_FIELDS } from "../src/read/dwg/class-schema.ts";
-import { FIELDS_BY_TYPE, FIELDS_BY_CLASS } from "../src/read/dwg/schemas.ts";
+import { FIELDS_BY_TYPE, FIELDS_BY_CLASS, MODELER_START } from "../src/read/dwg/schemas.ts";
 import { R2018, f, equalTo, fixedCount } from "../src/read/dwg/schema.ts";
 
 const source = [
@@ -59,6 +59,9 @@ add("classes", "classes", [
 for (const [key, fields] of Object.entries(FIELDS_BY_TYPE)) {
   if (FIXED_KINDS[key]) add(key, FIXED_KINDS[key], fields);
 }
+
+// As in the public reader, these three records stop before the wireframe.
+for (const key of [0x25, 0x26, 0x27]) add(key, FIXED_KINDS[key], MODELER_START);
 
 for (const [key, fields] of Object.entries(FIELDS_BY_CLASS)) add(key, key, fields);
 

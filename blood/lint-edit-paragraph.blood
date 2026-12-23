@@ -1,0 +1,141 @@
+// A replacement is located in what the paragraph displays. Keep offsets
+// into the original UTF-8 as well, so intervening formatting stays intact.
+namespace tsdraft
+
+@derive(Copy)
+priv struct LeToken {
+    start:u64
+    end:u64
+    read:u64
+    last:u64
+    code:u8
+}
+
+priv fn le_end(s:str,i:u64) -> u64 {
+    let j=i+1
+    while j<s.len() && (s.byte(j)&192)==128 { j+=1 }
+    j
+}
+
+priv fn le_character(s:str,i:u64,mut seen:str) -> u64 {
+    let c=s.byte(i)
+    let j=le_end(s,i)
+    if c==9 || (c>=32 && c!=127) { seen.push(s[i..j]) }
+    j
+}
+
+priv fn le_read_code(s:str,at:u64,mut seen:str) -> (u64,u8) fails { DrawingError } {
+    let c=s.byte(at)
+    let n=s.len()
+    if c=='{' || c=='}' { return (at+1,c) }
+    if c=='%' && at+2<n && s.byte(at+1)=='%' {
+        let drawn=match s.byte(at+2) { 'c' | 'C'=>"Ø",'p' | 'P'=>"±",'d' | 'D'=>"°",_=>"" }
+        if !drawn.is_empty() { seen.push(drawn); return (at+3,0) }
+    }
+    if c==10 { seen.push("\n"); return (at+1,0) }
+    if c!='\\' || at+1==n { return (le_character(s,at,mut seen),0) }
+    let letter=s.byte(at+1)
+    let i=at+2
+    match letter {
+        'P' | 'N'=>{ seen.push("\n"); return (i,letter) }
+        '~'=>{ seen.push(" "); return (i,0) }
+        '\\' | '{' | '}'=>{ seen.push_scalar(letter.to_u32()); return (i,0) }
+        'u' | 'U'=>{
+            if i+5<=n && s.byte(i)=='+' {
+                let pos=i+1
+                let bytes:[u8]=s
+                let value=std.bytes.parse_u64(bytes[0..i+5],16,mut pos) ?? LE_GLOBAL
+                if pos==i+5 && value<=65535 {
+                    if value>=0xd800 && value<=0xdfff { fail drawing_error("Paragraph escapes split a surrogate pair") }
+                    seen.push_scalar(value.to_u32())
+                    return (pos,0)
+                }
+            }
+        }
+        'S'=>{
+            while i<n && s.byte(i)!=';' {
+                if s.byte(i)=='\\' && i+1<n { i+=1 }
+                i=le_character(s,i,mut seen)
+            }
+            return (if i<n { i+1 } else { n },0)
+        }
+        'f' | 'F' | 'H' | 'C' | 'c' | 'Q' | 'W' | 'T' | 'A' | 'p'=>{
+            while i<n && s.byte(i)!=';' { i+=1 }
+            return (if i<n { i+1 } else { n },1)
+        }
+        'L' | 'l' | 'O' | 'o' | 'K' | 'k'=>return (i,1)
+        _=>{}
+    }
+    (le_end(s,at+1),0)
+}
+
+priv fn le_paragraph(s:str,mut tokens:Vec<LeToken>,keep:bool) -> str fails { DrawingError } {
+    let i=0u64
+    let seen=""
+    while i<s.len() {
+        let read=seen.len()
+        let (end,code)=le_read_code(s,i,mut seen)?
+        if keep {
+            if tokens.len()>=250000 { fail drawing_error("Paragraph replacement exceeds token budget") }
+            tokens.push(LeToken { start:i,end,read,last:seen.len(),code })
+        }
+        i=end
+    }
+    seen
+}
+
+priv fn le_replace_paragraph(s:str,from:str,to:str) -> (str,str) fails { DrawingError } {
+    let written=to.replace("\\","\\\\").replace("{","\\{").replace("}","\\}").replace("\n","\\P")
+    let why=le_unheld(written,"the replacement as written",true)
+    if !why.is_empty() { return ("",move why) }
+    let list:Vec<LeToken> = []
+    let seen=le_paragraph(s,mut list,true)?
+    let first=seen.find(from) ?? seen.len()
+    if first==seen.len() || seen[le_end(seen,first)..seen.len()].contains(from) {
+        let how=if first==seen.len() { "nowhere" } else { "more than once" }
+        return ("","${edit_quoted(from,64)} is found $how in the paragraph as it reads: a replacement is made in one place")
+    }
+    let last=first+from.len()
+    let start=LE_GLOBAL
+    let end=LE_GLOBAL
+    for j in 0..list.len() {
+        let t=list[j]
+        if t.last<=first || t.read==t.last { continue }
+        if start==LE_GLOBAL {
+            if t.read!=first { return ("","the replacement starts inside a stacked fraction: replace the stack whole") }
+            start=j
+        }
+        if t.last>=last {
+            if t.last!=last { return ("","the replacement ends inside a stacked fraction: replace the stack whole") }
+            end=j
+            break
+        }
+    }
+    if end==LE_GLOBAL { fail drawing_error("Missing paragraph span") }
+    let depth=0u64
+    for j in start..=end {
+        let t=list[j]
+        if t.code=='N' { return ("","the replaced part holds a column break, \\N, which a replacement would remove: replace the characters on each side of it") }
+        if t.code=='{' { depth+=1 }
+        if t.code=='}' {
+            if depth==0 { return ("","the replacement takes a } that closes a group opened before it") }
+            depth-=1
+        }
+        if t.code==1 && depth==0 {
+            let code=edit_quoted(s[t.start..t.end],16)
+            return ("","the replaced part holds the code $code, which changes the characters after it")
+        }
+    }
+    while depth>0 && end+1<list.len() && list[end+1].code=='}' { depth-=1; end+=1 }
+    if depth>0 { return ("","the replacement takes a { whose group goes on after it") }
+    let a=list[start].start
+    let b=list[end].end
+    for c in s[a..b].chars() {
+        if (c<32 && c!=9) || c==127 { return ("","the replaced part holds the control character ${le_control(c)}, which the text holds as itself and an edit keeps: replace the characters on each side of it") }
+    }
+    let made="${s[0..a]}$written${s[b..s.len()]}"
+    if le_paragraph(made,mut list,false)?!="${seen[0..first]}$to${seen[last..seen.len()]}" {
+        return ("","the paragraph would not read as the replacement: it would make a %% code")
+    }
+    (move made,"")
+}

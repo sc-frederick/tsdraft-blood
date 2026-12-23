@@ -20,6 +20,7 @@ blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
 node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
 node check-standard.mjs dist/tsdraft-blood
+node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
 node check-write-dwg.mjs dist/tsdraft-blood
@@ -33,12 +34,16 @@ node check-shx.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
 node check-import-dxf-options.mjs dist/tsdraft-blood --examples
 node check-import-dwg.mjs dist/tsdraft-blood
+node check-import-modeler.mjs dist/tsdraft-blood
 node check-read-guard.mjs dist/tsdraft-blood --examples
 node check-read-picture.mjs dist/tsdraft-blood --examples
 node check-inspect-read.mjs dist/tsdraft-blood --examples
 node check-inspect.mjs dist/tsdraft-blood --examples --dense
 node check-intent.mjs dist/tsdraft-blood
 node check-edit-shape.mjs dist/tsdraft-blood
+node check-schedule-cli.mjs dist/tsdraft-blood
+node check-lint-edit.mjs dist/tsdraft-blood
+node check-callouts.mjs dist/tsdraft-blood --examples
 node check-rewrite-dxf.mjs dist/tsdraft-blood
 node check-rewrite-dwg.mjs dist/tsdraft-blood
 node check-raster.mjs

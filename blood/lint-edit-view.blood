@@ -1,0 +1,146 @@
+namespace tsdraft
+
+// The entity filter pads each view. A changed viewport, in contrast, has
+// to fit entirely within one unpadded area or untwisted, active view.
+priv struct LeGeometry {
+    part: ReadPart = ReadPart {}
+    exact: Vec<ReadBox> = []
+    boxes: ReadBoxes = ReadBoxes {}
+    blocks: Vec<str> = []
+}
+
+priv fn le_list(r: std.json.DocNode,key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list=cad_field(r,key)
+    let it=list.elems()
+    while it.next(list) is .Some(n) { out.push(standard_raw(n)) }
+    out
+}
+
+priv fn le_window(v: std.json.DocNode,c: std.json.DocNode,changed: bool) -> ReadBox {
+    let ratio=cad_num(v,"ratio")
+    let center=cad_point(v,"viewCenter")
+    let width=cad_num(v,"width")
+    let height=cad_num(v,"viewHeight")
+    let twist=cad_num(v,"twist")
+    if changed {
+        ratio=cad_num(c,"ratio",ratio)
+        if c.get("center").is_some() { center=cad_point(c,"center") }
+        width=cad_num(c,"width",width)
+        let old=cad_num(v,"height")
+        if c.get("ratio").is_some() { height=cad_num(c,"height",old)/ratio }
+        else if c.get("height").is_some() { height=height*cad_num(c,"height")/old }
+        twist=cad_num(c,"twist",twist)
+    }
+    let w=width/(if ratio>0.0 { ratio } else { 1.0 })/2.0
+    let h=height/2.0
+    let angle= -twist*std.f64.PI/180.0
+    let cos=js_cos(angle)
+    let sin=js_sin(angle)
+    let box=ReadBox {}
+    for dx in [-w,w] {
+        for dy in [-h,h] { box.point(GeoPoint { x:center.x+dx*cos-dy*sin,y:center.y+dx*sin+dy*cos }) }
+    }
+    box
+}
+
+priv fn le_geometry(r: std.json.DocNode) -> LeGeometry fails { DrawingError } {
+    let g=LeGeometry {}
+    let .Some(only)=r.get("only") else { return g }
+    let doc=read_json("{\"geometry\":true,\"only\":${standard_raw(only)}}")?
+    g.part=read_options(doc.root())?
+    let areas=cad_field(only,"areas")
+    let it=areas.elems()
+    while it.next(areas) is .Some(area) {
+        let b=ReadBox {}
+        b.points(area)
+        g.exact.push(b)
+    }
+    let layouts=cad_field(r,"layouts")
+    let each=layouts.elems()
+    while each.next(layouts) is .Some(l) {
+        if !g.part.kept.contains(author_record_key("layouts",cad_str(l,"name"))) { continue }
+        let views=cad_field(l,"viewports")
+        let walk=views.elems()
+        while walk.next(views) is .Some(v) {
+            g.part.viewport(v)?
+            if cad_bool(v,"on") && cad_num(v,"twist")%360.0==0.0 { g.exact.push(le_window(v,v,false)) }
+        }
+    }
+    g.blocks=le_list(r,"blocks")
+    g.boxes=read_boxes(le_list(r,"textStyles"),le_list(r,"dimensionStyles"),g.blocks)?
+    g
+}
+
+priv fn le_view(r: std.json.DocNode,x: LeIndex,s: std.json.DocNode,i: u64,h: str,g: LeGeometry,mut log: LeLog) fails { DrawingError } {
+    let .Some(j)=x.handles.get_cloned(h) else {
+        le_report(mut log,"edit-missing","The edit changes the viewport $h, which the file does not hold${x.why}",i,h)
+        return
+    }
+    let at=x.records[j]
+    if at.kind!="viewport" { le_report(mut log,"edit-viewport","$h is not a viewport",i,h); return }
+    let field=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+    let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(r,"model") }
+    let v=if at.kind=="attribute" || at.kind=="picture" { r } else { le_node(cad_field(space,field),at.cursor)? }
+    let before=log.errors
+    let old=cad_point(v,"center")
+    let center=old
+    let width=cad_num(v,"width")
+    let height=cad_num(v,"height")
+    if cad_str(s,"kind")=="move" {
+        let by=cad_point(cad_field(s,"transform"),"by")
+        center.x+=by.x
+        center.y+=by.y
+    } else {
+        let c=cad_field(s,"changes")
+        for key in ["freeze","thaw"] {
+            let names=cad_field(c,key)
+            let it=names.elems()
+            while it.next(names) is .Some(n) {
+                let name=n.as_str() ?? ""
+                if !x.names.contains("layers/${author_key(name)}") {
+                    le_report(mut log,"edit-viewport","The file holds no layer ${std.json.encode(name)} to freeze or thaw in $h",i,h)
+                }
+            }
+        }
+        let frame=c.get("corner").is_some() || c.get("width").is_some() || c.get("height").is_some()
+        let view=c.get("center").is_some() || c.get("ratio").is_some() || c.get("twist").is_some()
+        if frame && v.get("clipBy").is_some() {
+            le_report(mut log,"edit-viewport","$h is clipped by ${cad_str(v,"clipBy")}, whose outline would not change with the frame, so its frame is not resized or moved",i,h)
+        }
+        if frame && !(height>0.0 && cad_num(v,"ratio")>0.0) {
+            le_report(mut log,"edit-viewport","$h's frame or view has no height, so it has no scale to keep, and its frame is not resized or moved",i,h)
+        }
+        if view && cad_bool(v,"turnedView") { le_report(mut log,"edit-viewport","$h looks along another direction than straight down, so it is not re-aimed",i,h) }
+        if g.part.active && (frame || view) {
+            let box=le_window(v,c,true)
+            let shown=for b in g.exact {
+                if box.known() && box.x0>=b.x0 && box.x1<=b.x1 && box.y0>=b.y0 && box.y1<=b.y1 { break true }
+            } else { false }
+            if !shown { le_report(mut log,"edit-viewport","$h would show model space the edit's read leaves out: name the new view's area in the edit's only",i,h) }
+        }
+        if !frame || log.errors!=before { return }
+        let corner=if c.get("corner").is_some() { cad_point(c,"corner") } else { GeoPoint { x:old.x-width/2.0,y:old.y-height/2.0 } }
+        width=cad_num(c,"width",width)
+        height=cad_num(c,"height",height)
+        center=GeoPoint { x:corner.x+width/2.0,y:corner.y+height/2.0 }
+    }
+    if center.x==old.x && center.y==old.y && width==cad_num(v,"width") && height==cad_num(v,"height") { return }
+    let key="layouts/${author_key(at.parent)}"
+    let l=le_node(cad_field(r,"layouts"),x.names.get_cloned(key) ?? fail drawing_error("Missing sheet"))?
+    let (_,paper,_)=rp_paper(l)?
+    let scale=cad_num(l,"plotScale",1.0)
+    if scale<=0.0 || !(25.4/scale).is_finite() { scale=1.0 }
+    let w=paper.width/scale
+    let ht=paper.height/scale
+    if w<=0.0 || ht<=0.0 { return }
+    let tol=(if cad_num(l,"paperUnits")==1.0 { 0.001 } else { 0.001/25.4 })/scale
+    let lft=center.x-width/2.0
+    let bot=center.y-height/2.0
+    let right=center.x+width/2.0
+    let top=center.y+height/2.0
+    if lft< -tol || bot< -tol || right>w+tol || top>ht+tol {
+        let corners="${model_number(lft)}, ${model_number(bot)} to ${model_number(right)}, ${model_number(top)}"
+        le_report(mut log,"edit-viewport","$h on layout ${std.json.encode(at.parent)}: the viewport reaches from $corners, past the paper, which is ${model_number(lint_written(w))} by ${model_number(lint_written(ht))}. The leading CAD app plots a layout as far as its paper goes",i,h,true)
+    }
+}

@@ -1,0 +1,169 @@
+namespace tsdraft
+
+priv struct SchCell {
+    row: u64
+    column: u64
+    bottom: u64
+    right: u64
+    size: u64 = 0
+    items: Vec<u64> = []
+}
+
+priv fn sch_root(mut parent: Vec<u64>, index: u64) -> u64 {
+    let i = index
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+// The edge vectors both increase. Row numbers increase downward, so row
+// zero lies between the last two Y edges. Missing walls join adjacent tiles.
+priv fn sch_spans(x: SchAxis, y: SchAxis, tol: f64, mut cells: Vec<SchCell>) -> Vec<u64> fails { DrawingError } {
+    let nr = y.edges.len()-1
+    let nc = x.edges.len()-1
+    let parent: Vec<u64> = Vec.with_capacity(nr*nc)
+    for i in 0..nr*nc { parent.push(i) }
+    for r in 0..nr {
+        let j = nr-r-1
+        let mid = (y.edges[j]+y.edges[j+1])/2.0
+        for c in 0..nc {
+            let i = r*nc+c
+            if c+1 < nc && sch_at(x.walls[c+1],mid,tol).is_none() {
+                let a = sch_root(mut parent,i)
+                let b = sch_root(mut parent,i+1)
+                parent[a] = b
+            }
+            if j > 0 && sch_at(y.walls[j],(x.edges[c]+x.edges[c+1])/2.0,tol).is_none() {
+                let a = sch_root(mut parent,i)
+                let b = sch_root(mut parent,i+nc)
+                parent[a] = b
+            }
+        }
+    }
+    let indices: Vec<u64> = Vec.with_capacity(nr*nc)
+    for _ in 0..nr*nc { indices.push(std.u64.MAX) }
+    let at: Vec<u64> = Vec.with_capacity(nr*nc)
+    for i in 0..nr*nc {
+        let r = i/nc
+        let c = i%nc
+        let root = sch_root(mut parent,i)
+        if indices[root] == std.u64.MAX {
+            indices[root] = cells.len()
+            cells.push(SchCell { row:r,column:c,bottom:r,right:c })
+        }
+        let n = indices[root]
+        at.push(n)
+        cells[n].column = std.num.min(cells[n].column,c)
+        cells[n].right = std.num.max(cells[n].right,c)
+        cells[n].bottom = r
+        cells[n].size += 1
+    }
+    for cell in cells {
+        if cell.size != (cell.bottom-cell.row+1)*(cell.right-cell.column+1) {
+            fail sch_error("the cell at row ${cell.row} and column ${cell.column} is not a rectangle")
+        }
+    }
+    at
+}
+
+priv fn sch_text_order(held: [SchHeld], a: u64, b: u64) -> Ordering {
+    if held[a].text != held[b].text { return if held[a].text { .Less } else { .Greater } }
+    if held[a].text {
+        let x = held[a].box
+        let y = held[b].box
+        if x.y1 != y.y1 { return scene_order(y.y1,x.y1) }
+        if x.x0 != y.x0 { return scene_order(x.x0,y.x0) }
+    }
+    std.Ord.cmp(a,b)
+}
+
+priv fn sch_cells(mut g: SchGrid, list: std.json.DocNode, fonts: SchFaces) fails { DrawingError } {
+    let at = sch_spans(g.axes[0],g.axes[1],g.tolerance,mut g.cells)?
+    let xs = g.axes[0].edges.view_of()
+    let ys = g.axes[1].edges.view_of()
+    let nr = ys.len()-1
+    let nc = xs.len()-1
+    for i in 0..g.held.len() {
+        if g.held[i].edge { continue }
+        let cursor = g.held[i].cursor
+        let e = cursor.next(list) ?? fail sch_error("missing cell entity")
+        let kind = cad_str(e,"kind")
+        let p = sch_place(e,g.held[i].box,kind,fonts)
+        if !p.x.is_finite() || !p.y.is_finite() { continue }
+        if g.held[i].text {
+            let value = cad_str(e,"value")
+            g.held[i].label = if kind == "mtext" { sch_paragraph(value)? } else { move value }
+        }
+        if p.x < xs[0] || p.x > xs[nc] {
+            if g.held[i].text && p.y < ys[nr] && p.y > ys[0] {
+                fail sch_error("the text ${std.json.encode(g.held[i].label)} is beside its columns, in a column no line up and down closes")
+            }
+            continue
+        }
+        if p.y < ys[0] || p.y > ys[nr] { continue }
+        let x = sch_lower(xs,p.x)
+        let c = if x == nc || xs[x] > p.x { x-1 } else { x }
+        let r = std.num.min(nr-1,nr-sch_lower(ys,p.y))
+        let k = at[r*nc+c]
+        g.held[i].cell = k
+        g.held[i].y = p.y
+        g.cells[k].items.push(i)
+    }
+    let held = g.held.view_of()
+    for cell in mut g.cells {
+        cell.items.sort_by() { a,b => sch_text_order(held,a,b) }
+    }
+}
+
+priv fn sch_cell_json(cell: SchCell, held: [SchHeld], xs: [f64], ys: [f64]) -> str {
+    let out = DxJson {}
+    out.put("row","${cell.row}")
+    out.put("column","${cell.column}")
+    out.put("rows","${cell.bottom-cell.row+1}")
+    out.put("columns","${cell.right-cell.column+1}")
+    let low = dx_xy(xs[cell.column],ys[ys.len()-2-cell.bottom])
+    let high = dx_xy(xs[cell.right+1],ys[ys.len()-1-cell.row])
+    out.put("box","[$low,$high]")
+    let handles: Vec<str> = []
+    let value = ""
+    for i in cell.items {
+        if held[i].text {
+            if !handles.is_empty() { value.push("\n") }
+            value.push(held[i].label)
+        }
+        handles.push(std.json.encode(held[i].handle))
+    }
+    out.text("text",value)
+    out.array("handles",handles)
+    out.json()
+}
+
+priv fn sch_json(g: SchGrid, opts: std.json.DocNode) -> str fails { DrawingError } {
+    let out = DxJson {}
+    let w = g.window
+    out.put("window","[${dx_xy(w.x0,w.y0)},${dx_xy(w.x1,w.y1)}]")
+    if opts.get("layout").is_some() { out.text("layout",cad_str(opts,"layout")) }
+    let columns: Vec<str> = []
+    let rows: Vec<str> = []
+    let xs = g.axes[0].edges.view_of()
+    let ys = g.axes[1].edges.view_of()
+    for x in xs { columns.push(model_number(x)) }
+    for i in 0..ys.len() { rows.push(model_number(ys[ys.len()-1-i])) }
+    out.array("columns",columns)
+    out.array("rows",rows)
+    let cells = "["
+    for c in g.cells {
+        if cells.len() > 1 { cells.push(",") }
+        cells.push(sch_cell_json(c,g.held,xs,ys))
+        if cells.len() > DRAWING_JSON_LIMIT { fail sch_error("its cells exceed 64 MiB") }
+    }
+    cells.push("]")
+    out.put("cells",cells)
+    let handles: Vec<str> = []
+    for h in g.held { handles.push(std.json.encode(h.handle)) }
+    out.array("handles",handles)
+    if out.fields.len()+2 > DRAWING_JSON_LIMIT { fail sch_error("its JSON exceeds 64 MiB") }
+    out.json()
+}
