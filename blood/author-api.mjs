@@ -249,7 +249,9 @@ export function authorAPI(call) {
       }
     }
 
-    return options ? record({ op, dxf, options }) : {};
+    if (options) return record({ op, dxf, options, bind: op === "stroke" });
+
+    return op === "stroke" ? { fields: {} } : {};
   }
 
   prototypes.add(DrawingBuilder.prototype);
@@ -263,7 +265,14 @@ export function authorAPI(call) {
       return record({ op: "begin", options });
     },
     layer(dxf, layer, options, existing) {
-      return record({ op: "layer", dxf, layer, options, ...(existing && { existing }) });
+      return record({
+        op: "layer",
+        dxf,
+        layer,
+        options,
+        bind: true,
+        ...(existing && { existing }),
+      });
     },
     linetype: (definition) => record({ op: "linetype", definition }),
     textStyle: (definition) => record({ op: "textStyle", definition }),

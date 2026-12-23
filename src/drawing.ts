@@ -3780,6 +3780,14 @@ interface BuilderSettings {
   readonly linetypes?: readonly Linetype[];
 }
 
+// The engine prepares the layer or stroke without changing a live table.
+// Commit an inline definition only once, after the entire record is ready.
+interface StyledRecord<T> {
+  readonly fields: T;
+  readonly reference?: string;
+  readonly definition?: Linetype;
+}
+
 interface GeometryMaker {
   readonly settings?: (options: DrawingGiven) => BuilderSettings | undefined;
   readonly layer?: (
@@ -3787,11 +3795,14 @@ interface GeometryMaker {
     requested: string,
     options: LayerGiven,
     existing: Layer | undefined,
-  ) => Layer | undefined;
+  ) => StyledRecord<Layer> | undefined;
   readonly linetype?: (definition: LinetypeGiven) => Linetype | undefined;
   readonly textStyle?: (definition: TextStyleGiven) => TextStyle | undefined;
   readonly ink?: (dxf: DxfVersion, options: EntityGiven) => (Colored & Transparent) | undefined;
-  readonly stroke?: (dxf: DxfVersion, options: EntityGiven) => EntityStyle | undefined;
+  readonly stroke?: (
+    dxf: DxfVersion,
+    options: EntityGiven,
+  ) => StyledRecord<EntityStyle> | undefined;
   readonly make: MakeGeometry;
   readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
   readonly calls: readonly Method[];
@@ -4469,7 +4480,7 @@ export class DrawingBuilder<
       ? undefined
       : this.#geometry?.layer?.(this.dxf, requested, o, existing);
 
-    if (prepared) return this.#storeLayer(key, auditKey, prepared);
+    if (prepared) return this.#storeLayer(key, auditKey, this.#bindLine(prepared, fail));
 
     // SAFETY: `layerColorProblem` refuses a value of any type that is not a color index.
     const color = (o.color as number | undefined) ?? existing?.color ?? 7;
@@ -9379,7 +9390,7 @@ export class DrawingBuilder<
     if (!this.#file && !this.#standard) {
       const prepared = this.#geometry?.stroke?.(this.dxf, options);
 
-      if (prepared) return prepared;
+      if (prepared) return this.#bindLine(prepared, refuse);
     }
 
     const style: { -readonly [K in keyof EntityStyle]: EntityStyle[K] } = {};
@@ -9444,6 +9455,24 @@ export class DrawingBuilder<
     }
 
     return style;
+  }
+
+  #bindLine<T extends Layer | EntityStyle>(
+    { fields, reference, definition }: StyledRecord<T>,
+    fail: (rule: LintRule, problem: string) => never,
+  ): T {
+    if (definition) {
+      if (this.#standard) fail("linetype-outside-standard", DRAWN.linetypeDefined);
+      const label = `Linetype ${JSON.stringify(definition.name)}`;
+      const linetype = this.#storeLinetype(label, definition, true);
+
+      return { ...fields, linetype };
+    }
+
+    if (reference !== undefined)
+      return { ...fields, linetype: this.#linetypeName(reference, fail) };
+
+    return fields;
   }
 
   /**

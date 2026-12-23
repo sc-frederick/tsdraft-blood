@@ -114,7 +114,7 @@ export function checkAuthorSettings(call) {
     d.line([0, 0], [1, 1], { linetype: dash });
   }
 
-  assert.deepEqual(replies.splice(0), ["linetype", "textStyle", "textStyle", "linetype"]);
+  assert.deepEqual(replies.splice(0), ["linetype", "textStyle", "textStyle", "stroke"]);
   assert.deepEqual(initial[1].build(), initial[0].build());
   assert.equal(JSON.stringify(initial[1].build()), JSON.stringify(initial[0].build()));
 
@@ -125,7 +125,7 @@ export function checkAuthorSettings(call) {
     d.layer("Pipe", { linetype: "Dash", plot: false });
   }
 
-  assert.deepEqual(replies.splice(0), ["linetype"]);
+  assert.deepEqual(replies.splice(0), ["linetype", "layer"]);
   layer([a, b], "PIPE", { color: 7, locked: true });
   layer([a, b], "pipe", { linetype: "Continuous", plot: true });
 
@@ -154,7 +154,14 @@ export function checkAuthorSettings(call) {
     { color: "ByBlock", transparency: 90, lineweight: "Default", linetype: "byBLOCK" },
     ["ink", "stroke"],
   );
-  painted([a, b], { color: 10, linetype: "dash" }, ["ink"]);
+  painted([a, b], { color: 10, linetype: "dash" }, ["ink", "stroke"]);
+  painted([a, b], { linetype: "center" }, ["stroke", "linetype"]);
+  layer([a, b], "DASHED-PIPE", {
+    linetype: { name: "dAsh", description: "dash", pattern: [2, -1] },
+  });
+  layer([a, b], "DASHED-PIPE", { off: true });
+  painted([a, b], { linetype: { name: "valve", pattern: [1, 0, -0, -3] } }, ["stroke"]);
+  layer([a, b], "VALVES", { linetype: "VaLvE", locked: true });
   const channels = [-0, 255, 0];
   painted(
     [a, b],
@@ -243,7 +250,7 @@ export function checkAuthorSettings(call) {
   }
 
   // A valid inline definition can still conflict with the current table.
-  assert.deepEqual(replies.splice(0), ["linetype"]);
+  assert.deepEqual(replies.splice(0), ["stroke"]);
 
   for (const options of [
     { color: 0 },
@@ -265,6 +272,8 @@ export function checkAuthorSettings(call) {
     assert.deepEqual(b.build(), a.build());
   }
 
+  // "bad name" is syntactically valid. Only the live lookup rejects it.
+  assert.deepEqual(replies.splice(0), ["stroke"]);
   painted([a, b], { id: "reuse", color: 2 }, ["ink"]);
 
   for (const [name, options] of [
@@ -281,6 +290,24 @@ export function checkAuthorSettings(call) {
     );
     assert.deepEqual(b.build(), a.build());
   }
+
+  assert.deepEqual(replies.splice(0), ["layer"]);
+
+  // Respect the original order even on a refused command. An invalid scale
+  // stops before the inline definition, but an invalid weight follows it.
+  const next = { name: "late", pattern: [1, -1] };
+
+  for (const args of [{ linetypeScale: 0 }, { lineweight: 3 }]) {
+    const draw = (d) => d.line([2, 3], [4, 6], { linetype: next, ...args });
+    assert.deepEqual(
+      failure(() => draw(b)),
+      failure(() => draw(a)),
+    );
+    assert.deepEqual(b.build(), a.build());
+  }
+
+  assert.equal(b.build().linetypes.at(-1).name, "late");
+  assert.deepEqual(replies.splice(0), ["linetype"]);
 
   // No eager reads at the boundary. A getter sees the same call count even
   // if the record cannot go through a JSON request.
