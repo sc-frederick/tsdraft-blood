@@ -17,7 +17,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createDrawing, editDrawing, readDXF, toDXF } from "../src/index.ts";
+import { XREF_NOT_DRAWN, XREF_JOB, xrefNotFound, xrefOfItself } from "../cli/src/xref-file.ts";
+import {
+  createDrawing,
+  editDrawing,
+  readDXF,
+  toDXF,
+  dxfEditor,
+  toDWG,
+  dwgEditor,
+} from "../src/index.ts";
 import { pngPixels, rasterInfo } from "../src/raster.ts";
 import { frameData, frameFile, linkedFrame } from "../test/ole-drawing.ts";
 import { timeLimit } from "../test/time-limit.ts";
@@ -167,6 +176,59 @@ async function workbooks() {
   refuse(args, /same workbook frame/);
 }
 
+async function repaths() {
+  const d = createDrawing();
+  d.xref("Base", "old.dwg", { attach: true }).insert("Base", [0, 0]);
+  d.layout("Plan", { paper: "ANSI A" }, (s) => {
+    s.viewport([1, 1], 8, 6, { center: [4, 3], ratio: 1 });
+  });
+  const drawing = d.build();
+
+  for (const [ext, editor, data] of [
+    ["dxf", dxfEditor, Buffer.from(toDXF(drawing))],
+    ["dwg", dwgEditor, Buffer.from(toDWG(drawing))],
+  ]) {
+    const host = "links." + ext;
+    const file = "links.json";
+    put(host, data);
+    put("new.dwg", "Look up this path without reading its contents");
+    linkSync(path(host), path(ext + "-self.dwg"));
+    const before = await editor.read(data, undefined, undefined, true);
+    const args = ["--edit", host, file];
+    let n = 0;
+
+    for (const [next, expected] of [
+      ["missing.dwg", [xrefNotFound("Base", "missing.dwg")]],
+      ["D:\\Other\\new.dwg", []],
+      ["new.dwg", []],
+      [ext + "-self.dwg", [xrefOfItself("Base", ext + "-self.dwg")]],
+    ]) {
+      const plan = editDrawing(header(host, before), (e) => e.xref("base", { path: next })).build(
+        before,
+      );
+
+      put(file, JSON.stringify(plan));
+      const dir = `paths-${ext}-${n++}`;
+      const [result] = run(dir, args);
+      assert.deepEqual(result.warnings, expected);
+      assert.deepEqual(result.diagnostics.at(-1), {
+        rule: "edit-xref",
+        severity: "warning",
+        message: XREF_NOT_DRAWN,
+      });
+      assert.deepEqual(result.checks.at(-1), { check: "sheets", passed: true, problems: [] });
+      assert.deepEqual(readdirSync(path(dir)).sort(), [".tsdraft-write.json", host]);
+      assert.deepEqual(readFileSync(result.copy), Buffer.from(editor.edit(data, plan, before)));
+    }
+
+    const mixed = run("mixed", [...args, "--edit", "a.dxf", "a.json"], /new paths/);
+    assert.deepEqual(mixed, []);
+    assert.equal(existsSync(path("mixed")), false);
+    refuse(["--edit", "a.dxf", "a.json", ...args], new RegExp(XREF_JOB));
+    assert.deepEqual(readFileSync(path(host)), data);
+  }
+}
+
 async function guards() {
   const text = toDXF(createDrawing().line([2, 1], [6, 3]).build());
   const before = await read(text);
@@ -247,6 +309,7 @@ try {
   put("package.json", '{"type":"module"}');
   await guards();
   await workbooks();
+  await repaths();
   console.log(
     `write-job published ${passed} checked sets and refused ${declined} unsafe or stale requests.`,
   );

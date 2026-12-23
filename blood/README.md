@@ -183,8 +183,12 @@ The default timeout is 120 seconds for the job. Use `--timeout MS` to set
 a limit from 1 to 600000 ms. A failed check, changed input, or conflicting
 destination leaves the new set unpublished. Publication uses an exclusive
 directory rename on Linux or macOS. The limits are 256 edits, 4096 output
-files and 512 MiB of output. Use the npm writer for in-place updates or
-external-reference repaths.
+files and 512 MiB of output. Use the npm writer for in-place updates.
+
+Keep external-reference path edits in a separate job. The command checks
+the changed DWG or DXF records and does not draw sheets for a path change.
+It warns when the target is missing or the reference points back to the
+drawing itself.
 
 ### Render inputs and outputs
 
