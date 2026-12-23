@@ -117,6 +117,22 @@ export function toPDF(
   options?: Omit<PdfOptions, "layouts" | "xrefs">,
 ): Uint8Array;
 export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions = {}): Uint8Array {
+  return plotPDF(given, options);
+}
+
+/** Internal alternate file writer. Object numbers are reserved before use and
+ * may arrive out of order. Each plot owns one instance. */
+export interface PdfAssembly {
+  object(number: number, body: string, stream?: Uint8Array): void;
+  finish(catalog: number, info: number): Uint8Array;
+}
+
+/** Plot the same sheets with either the built-in or a supplied file writer. */
+export function plotPDF(
+  given: Drawing | readonly PdfSheet[],
+  options: PdfOptions,
+  assembly?: PdfAssembly,
+): Uint8Array {
   // A list is read up to its first empty slot, as every list of the library is.
   const sheets: readonly PdfSheet[] = isSheets(given)
     ? filled(given)
@@ -139,7 +155,7 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
       throw new RangeError(`Sheet ${i} to plot is not a drawing and the name of its layout`);
     }
   });
-  const pdf = new PdfWriter(options);
+  const pdf = new PdfWriter(options, assembly);
 
   for (const sheet of sheets) {
     const { drawing, layout, xrefs } = sheet;
@@ -175,8 +191,17 @@ export function svgToPDF(
   pictures: readonly string[],
   options: Omit<PdfOptions, "layouts" | "xrefs"> = {},
 ): Uint8Array {
+  return plotPictures(pictures, options);
+}
+
+/** The same file writer selection for callers that already rendered the sheets. */
+export function plotPictures(
+  pictures: readonly string[],
+  options: Omit<PdfOptions, "layouts" | "xrefs">,
+  assembly?: PdfAssembly,
+): Uint8Array {
   if (pictures.length === 0) throw new RangeError("A PDF needs at least one picture");
-  const pdf = new PdfWriter(options);
+  const pdf = new PdfWriter(options, assembly);
 
   for (const picture of pictures) pdf.page(picture);
 
@@ -1114,11 +1139,19 @@ class PdfWriter {
   /** The hash of every byte written, from which the file's id comes. */
   private readonly hash = new Sha256();
 
-  constructor({ deflate, missing, title, fonts }: Omit<PdfOptions, "layouts" | "xrefs">) {
+  private readonly assembly: PdfAssembly | undefined;
+
+  constructor(
+    { deflate, missing, title, fonts }: Omit<PdfOptions, "layouts" | "xrefs">,
+    assembly?: PdfAssembly,
+  ) {
+    this.assembly = assembly;
     this.deflate = deflate;
     this.missing = missing;
     this.files = isObjectOrArray(fonts) ? fonts : undefined;
     this.title = isString(title) ? title : undefined;
+
+    if (assembly) return;
     // A comment of bytes above 127 on the second line tells a reader the file is binary.
     this.write(ascii("%PDF-1.7\n"));
     this.write(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
@@ -1142,6 +1175,7 @@ class PdfWriter {
 
   /** Writes an object with the number reserved for it. */
   private object(number: number, body: string, stream?: Uint8Array): void {
+    if (this.assembly) return this.assembly.object(number, body, stream);
     this.offsets[number] = this.offset;
 
     if (stream === undefined) {
@@ -2620,6 +2654,8 @@ class PdfWriter {
     const info = this.reserve();
     const title = this.title === undefined ? "" : ` /Title ${textString(this.title)}`;
     this.object(info, `<< /Producer (tsdraft)${title} >>`);
+
+    if (this.assembly) return this.assembly.finish(this.catalog, info);
     // The file's id comes from what it holds, so the same pages give the same bytes.
     const id = this.hash.digest().slice(0, 32).toUpperCase();
     const start = this.offset;

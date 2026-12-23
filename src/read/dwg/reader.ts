@@ -63,6 +63,7 @@ import {
   readContainer,
   type Container,
   type ContainerLimits,
+  type StoredPageDecoder,
 } from "./container.ts";
 import { readContainer2000 } from "./container2000.ts";
 import { readContainer2007 } from "./container2007.ts";
@@ -228,6 +229,7 @@ export async function readDWGDocument(
   input: Uint8Array | AsyncIterable<Uint8Array>,
   options: ReadOptions = {},
   limits: DwgReadLimits = DWG_READ_LIMITS,
+  decodePage?: StoredPageDecoder,
 ): Promise<DocumentRead> {
   // A plain view of the bytes, so that nothing the read does can reach the caller's: the `slice` of
   // a subclass of `Uint8Array` may share its memory.
@@ -236,7 +238,7 @@ export async function readDWGDocument(
       ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
       : await whole(input);
 
-  return reading(file, options, limits);
+  return reading(file, options, limits, decodePage);
 }
 
 /** `readDWGDocument` of bytes held whole, read in the caller's turn. */
@@ -403,7 +405,12 @@ function sound(container: Container, name: string): Uint8Array {
   return s.data;
 }
 
-function reading(file: Uint8Array, options: ReadOptions, limits: DwgReadLimits): DocumentRead {
+function reading(
+  file: Uint8Array,
+  options: ReadOptions,
+  limits: DwgReadLimits,
+  decodePage?: StoredPageDecoder,
+): DocumentRead {
   const version = String.fromCharCode(...file.subarray(0, 6));
   const number = FORMATS[version];
 
@@ -440,7 +447,7 @@ function reading(file: Uint8Array, options: ReadOptions, limits: DwgReadLimits):
       ? readContainer2000(file)
       : number === R2007
         ? readContainer2007(file, limits.container)
-        : readContainer(file, limits.container);
+        : readContainer(file, limits.container, decodePage);
 
   const budget = decodeBudgetOf(file.length, limits.decoded);
 

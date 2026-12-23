@@ -1,0 +1,256 @@
+// AC1009. The adapter supplies linted fields, never DXF groups. Counts and
+// escaped text lengths are little-endian u32. Other lengths and flags are u8.
+namespace tsdraft
+
+priv const R12_LIMIT: u64 = 500000000
+
+@derive(Copy)
+priv struct R12Cursor {
+    priv read: u64
+    priv written: u64
+}
+
+@derive(Copy)
+priv struct R12Error {}
+
+priv fn R12Cursor.take(mut c: R12Cursor, data: [u8], n: u64) -> [u8] from { data } fails { R12Error } {
+    let start = c.read
+    if n > data.len() - start { fail R12Error {} }
+    c.read += n
+    data[start..c.read]
+}
+
+priv fn R12Cursor.byte(mut c: R12Cursor, data: [u8]) -> u8 fails { R12Error } {
+    if c.read == data.len() { fail R12Error {} }
+    let b = data[c.read]
+    c.read += 1
+    b
+}
+
+priv fn R12Cursor.count(mut c: R12Cursor, data: [u8]) -> u64 fails { R12Error } {
+    let bytes = c.take(data, 4)?
+    std.bytes.load_u32_le(bytes, 0).to_u64()
+}
+
+priv fn R12Cursor.layer_name(mut c: R12Cursor, data: [u8]) -> [u8] from { data } fails { R12Error } {
+    let n = c.byte(data)?.to_u64()
+    if n == 0 || n > 31 { fail R12Error {} }
+    let name = c.take(data, n)?
+    for b in name {
+        if !std.text.is_ascii_alnum(b) && b != '$' && b != '-' && b != '_' { fail R12Error {} }
+    }
+    name
+}
+
+priv fn R12Cursor.put(mut c: R12Cursor, mut out: [u8], bytes: [u8]) fails { R12Error } {
+    if bytes.len() > out.len() - c.written { fail R12Error {} }
+    let end = c.written + bytes.len()
+    c.written += std.slice.copy_bytes(mut out[c.written..end], bytes)
+}
+
+priv fn R12Cursor.group(mut c: R12Cursor, mut out: [u8], code: [u8], value: [u8]) fails { R12Error } {
+    c.put(mut out, code)?
+    c.put(mut out, b"\r\n")?
+    c.put(mut out, value)?
+    c.put(mut out, b"\r\n")?
+}
+
+// The layer count, color and closed flag fit in ten decimal digits.
+priv fn R12Cursor.integer(mut c: R12Cursor, mut out: [u8], code: [u8], value: u64) fails { R12Error } {
+    let digits = [0u8; 10]
+    let i = digits.len()
+    let n = value
+    while true {
+        i -= 1
+        digits[i] = (48 + n % 10).to_u8()
+        n /= 10
+        if n == 0 { break }
+    }
+    c.group(mut out, code, digits[i..digits.len()])?
+}
+
+// fmt emits a signed decimal, optionally followed by e+ and two digits.
+priv fn r12_numeric(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 32 { return false }
+    let i: u64 = if s[0] == '-' { 1 } else { 0 }
+    if i == s.len() || !std.text.is_ascii_digit(s[i]) { return false }
+    while i < s.len() && std.text.is_ascii_digit(s[i]) { i += 1 }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        if i == s.len() || !std.text.is_ascii_digit(s[i]) { return false }
+        while i < s.len() && std.text.is_ascii_digit(s[i]) { i += 1 }
+    }
+    i == s.len() || (i + 4 == s.len() && s[i] == 'e' && s[i + 1] == '+' &&
+        std.text.is_ascii_digit(s[i + 2]) && std.text.is_ascii_digit(s[i + 3]))
+}
+
+priv fn R12Cursor.number(mut c: R12Cursor, data: [u8], mut out: [u8], code: [u8]) fails { R12Error } {
+    let n = c.byte(data)?.to_u64()
+    let value = c.take(data, n)?
+    if !r12_numeric(value) { fail R12Error {} }
+    c.group(mut out, code, value)?
+}
+
+priv fn R12Cursor.point(mut c: R12Cursor, data: [u8], mut out: [u8]) fails { R12Error } {
+    c.number(data, mut out, b"10")?
+    c.number(data, mut out, b"20")?
+    c.group(mut out, b"30", b"0")?
+}
+
+priv fn R12Cursor.polyline(mut c: R12Cursor, data: [u8], mut out: [u8], name: [u8]) fails { R12Error } {
+    let closed = c.byte(data)?
+    let count = c.count(data)?
+    if closed > 1 || count < 2 || count > (data.len() - c.read) / 4 { fail R12Error {} }
+    c.group(mut out, b"66", b"1")?
+    c.group(mut out, b"10", b"0")?
+    c.group(mut out, b"20", b"0")?
+    c.group(mut out, b"30", b"0")?
+    c.integer(mut out, b"70", closed.to_u64())?
+    for _ in 0..count {
+        c.group(mut out, b"0", b"VERTEX")?
+        c.group(mut out, b"8", name)?
+        c.point(data, mut out)?
+    }
+    c.group(mut out, b"0", b"SEQEND")?
+    c.group(mut out, b"8", name)?
+}
+
+priv fn R12Cursor.entity(mut c: R12Cursor, data: [u8], mut out: [u8]) fails { R12Error } {
+    let kind = c.byte(data)?
+    let name = c.layer_name(data)?
+    match kind {
+        1 => c.group(mut out, b"0", b"LINE")?,
+        2 => c.group(mut out, b"0", b"POLYLINE")?,
+        3 => c.group(mut out, b"0", b"CIRCLE")?,
+        4 => c.group(mut out, b"0", b"ARC")?,
+        5 => c.group(mut out, b"0", b"TEXT")?,
+        _ => fail R12Error {},
+    }
+    c.group(mut out, b"8", name)?
+    if kind == 2 { return c.polyline(data, mut out, name)? }
+    c.point(data, mut out)?
+    if kind == 1 {
+        c.number(data, mut out, b"11")?
+        c.number(data, mut out, b"21")?
+        c.group(mut out, b"31", b"0")?
+        return
+    }
+    c.number(data, mut out, b"40")?
+    if kind == 4 {
+        c.number(data, mut out, b"50")?
+        c.number(data, mut out, b"51")?
+    } else if kind == 5 {
+        let length = c.count(data)?
+        let text = c.take(data, length)?
+        for b in text {
+            if b < 32 || b > 126 { fail R12Error {} }
+        }
+        c.group(mut out, b"1", text)?
+        let rotated = c.byte(data)?
+        if rotated > 1 { fail R12Error {} }
+        if rotated == 1 { c.number(data, mut out, b"50")? }
+    }
+}
+
+priv fn r12_write(data: [u8], mut out: [u8]) -> u32 fails { R12Error } {
+    let c = R12Cursor { read: 0, written: 0 }
+    let layers = c.count(data)?
+    let entities = c.count(data)?
+    if layers == 0 || layers > data.len() / 3 || entities > data.len() / 9 { fail R12Error {} }
+
+    c.put(mut out, b"0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n\x24ACADVER\r\n1\r\nAC1009\r\n0\r\nENDSEC\r\n")?
+    c.put(mut out, b"0\r\nSECTION\r\n2\r\nTABLES\r\n0\r\nTABLE\r\n2\r\nLTYPE\r\n70\r\n1\r\n")?
+    c.put(mut out, b"0\r\nLTYPE\r\n2\r\nCONTINUOUS\r\n70\r\n0\r\n3\r\nSolid line\r\n")?
+    c.put(mut out, b"72\r\n65\r\n73\r\n0\r\n40\r\n0.0\r\n0\r\nENDTAB\r\n")?
+    c.put(mut out, b"0\r\nTABLE\r\n2\r\nLAYER\r\n")?
+    c.integer(mut out, b"70", layers)?
+    for i in 0..layers {
+        let name = c.layer_name(data)?
+        let color = c.byte(data)?
+        if (i == 0) != std.bytes.eq(name, b"0") || color == 0 { fail R12Error {} }
+        c.group(mut out, b"0", b"LAYER")?
+        c.group(mut out, b"2", name)?
+        c.group(mut out, b"70", b"0")?
+        c.integer(mut out, b"62", color.to_u64())?
+        c.group(mut out, b"6", b"CONTINUOUS")?
+    }
+    c.put(mut out, b"0\r\nENDTAB\r\n0\r\nENDSEC\r\n0\r\nSECTION\r\n2\r\nENTITIES\r\n")?
+    for _ in 0..entities { c.entity(data, mut out)? }
+    if c.read != data.len() { fail R12Error {} }
+    c.put(mut out, b"0\r\nENDSEC\r\n0\r\nEOF\r\n")?
+    c.written.to_u32()
+}
+
+/// Write a linted R12 drawing into disjoint caller storage. On a malformed
+/// record or short buffer return zero. The caller must ignore partial output.
+@export("tsdraft_dxf_r12")
+pub fn dxf_r12(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() > R12_LIMIT { return 0 }
+    let capacity = std.num.min(out.len(), R12_LIMIT)
+    r12_write(data, mut out[0..capacity]) ?? 0
+}
+
+test "R12 empty drawing has a layer table and final CRLF" {
+    let data = b"\x01\x00\x00\x00\x00\x00\x00\x00\x010\x07"
+    let out = [0u8; 328]
+    assert dxf_r12(data, mut out) == 328
+    assert std.bytes.starts_with(out, b"0\r\nSECTION\r\n2\r\nHEADER\r\n")
+    assert std.bytes.ends_with(out, b"2\r\nENTITIES\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n")
+    assert dxf_r12(data, mut out[0..327]) == 0
+}
+
+test "R12 line writes both elevations and rejects every truncated input" {
+    let data = b"\x01\x00\x00\x00\x01\x00\x00\x00\x010\x07\x01\x010\x010\x02-2\x013\x014"
+    let out = [0u8; 512]
+    let n = dxf_r12(data, mut out).to_u64()
+    assert std.bytes.ends_with(out[0..n], b"0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n-2\r\n30\r\n0\r\n11\r\n3\r\n21\r\n4\r\n31\r\n0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n")
+    for end in 0..data.len() { assert dxf_r12(data[0..end], mut out) == 0 }
+    assert dxf_r12(data, mut out[0..0]) == 0
+}
+
+test "R12 rejects invalid counts, tags, flags, lengths and group injection" {
+    let out = [0u8; 1024]
+    let data = b"\x01\x00\x00\x00\x01\x00\x00\x00\x010\x07\x05\x010\x010\x010\x011\x01\x00\x00\x00A\x00"
+    assert dxf_r12(data, mut out) > 0
+    for i in [3u64, 7, 8, 11, 12, 14, 23, 25] {
+        let saved = data[i]
+        data[i] = 255
+        assert dxf_r12(data, mut out) == 0
+        data[i] = saved
+    }
+    for i in [9u64, 13, 15, 24] {
+        let saved = data[i]
+        data[i] = 10
+        assert dxf_r12(data, mut out) == 0
+        data[i] = saved
+    }
+    data[10] = 0
+    assert dxf_r12(data, mut out) == 0
+    data[10] = 1
+    data[4] = 0
+    assert dxf_r12(data, mut out) == 0
+}
+
+test "R12 bounds polyline point reads and repeated layers" {
+    let out = [0u8; 1024]
+    let data = b"\x01\x00\x00\x00\x01\x00\x00\x00\x010\x07\x02\x010\x01\x02\x00\x00\x00\x010\x010\x011\x011"
+    let n = dxf_r12(data, mut out).to_u64()
+    assert std.bytes.ends_with(out[0..n], b"0\r\nSEQEND\r\n8\r\n0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n")
+    assert dxf_r12(data, mut out[0..n - 1]) == 0
+    data[14] = 2
+    assert dxf_r12(data, mut out) == 0
+    data[14] = 0
+    data[18] = 255
+    assert dxf_r12(data, mut out) == 0
+}
+
+test "R12 number fields accept formatted magnitudes only" {
+    assert r12_numeric(b"-9.999999999999998e+99")
+    assert r12_numeric(b"0.000001")
+    assert !r12_numeric(b"")
+    assert !r12_numeric(b"-")
+    assert !r12_numeric(b"3.")
+    assert !r12_numeric(b"NaN")
+    assert !r12_numeric(b"1e+100")
+    assert !r12_numeric(b"3e-12")
+}
