@@ -165,20 +165,9 @@ async function exercise(format, editor, bytes) {
       stale +
       " the edit was planned on: it changed after the edit was planned",
   );
-  reject(
-    {
-      ...action,
-      only: {
-        areas: [
-          [
-            [0, 0],
-            [5, 6],
-          ],
-        ],
-      },
-    },
-    /whole drawing/,
-  );
+  reject({ ...action, only: {} }, /only must name/);
+  reject({ ...action, only: { areas: [[[1], [2, 3]]] } }, /malformed/);
+  reject({ ...action, only: { layouts: ["missing"] } }, /layout/);
   reject({ ...action, sheets: ["must-not-open.dxf"] }, /external sheet/);
   reject(
     {
@@ -196,6 +185,151 @@ async function exercise(format, editor, bytes) {
   truncated.model.other = { "past the limit": 1 };
   run(format, bytes, action, truncated, copy, /complete geometry/);
   run(format, bytes, action, read, new Uint8Array(), /edited copy/);
+}
+
+// The plan selects geometry, never the records to audit. Change a hidden
+// record without changing the filtered read to exercise that distinction.
+async function scoped(format, editor, bytes) {
+  const full = await editor.read(bytes, undefined, undefined, true);
+
+  const near = {
+    areas: [
+      [
+        [10, 10],
+        [0, 0],
+      ],
+    ],
+  };
+
+  const sheet = { layouts: ["plan", "PLAN"] };
+
+  const both = {
+    ...sheet,
+    areas: [
+      [
+        [110, 110],
+        [130, 130],
+      ],
+    ],
+  };
+
+  const [wall, far] = full.model.entities.map((e) => e.handle);
+  const [paper, hidden] = full.layouts.map((l) => l.entities[0].handle);
+  const source = { format: 0, file: "closed/part." + format, sha256: full.sha256, name: "Scoped" };
+  const read = (only) => editor.read(bytes, only, undefined, true);
+  const area = await read(near);
+  const page = await read(sheet);
+  const union = await read(both);
+  assert.deepEqual(
+    area.model.entities.map((e) => e.handle),
+    [wall],
+  );
+  assert.deepEqual(page.only.layouts, ["Plan"]);
+  assert.equal(page.layouts[1].entities, undefined);
+  assert.equal(union.model.entities.length, 2);
+
+  const action = { ...source, only: near, statements: [move(wall)] };
+  const copy = await compareWrite(format, editor, bytes, area, action);
+  await compareWrite(format, editor, bytes, page, {
+    ...source,
+    only: sheet,
+    statements: [move(wall), move(paper)],
+  });
+  await compareWrite(format, editor, bytes, union, {
+    ...source,
+    only: both,
+    statements: [erase(far), move(paper)],
+  });
+
+  const mark = editDrawing({ ...source, only: sheet }, (b) =>
+    b.layout("Plan", (d) => d.line([1, 1], [3, 1])),
+  ).build(page);
+
+  const marked = await compareWrite(format, editor, bytes, page, mark);
+  const previous = await editor.read(marked, near, undefined, true);
+  const repeat = { ...source, only: near, sha256: previous.sha256, statements: [] };
+  assert.ok(lintEdit(repeat, previous).some((d) => d.rule === "edit-only"));
+  run(format, marked, repeat, undefined, undefined, /edit-only/);
+
+  // A read without the sheet has no geometry against which to check
+  // a new paper entity. The standalone writer must refuse this case.
+  run(format, bytes, { ...mark, only: near }, undefined, undefined, /Cannot verify additions/);
+
+  const outside = editDrawing({ ...source, only: near }, (b) =>
+    b.model((d) => d.line([121, 121], [125, 122])),
+  ).build(area);
+
+  const beyond = editor.edit(bytes, outside, area);
+  const failures = await checkEditedCopy(editor, bytes, area, outside, beyond);
+  assert.ok(failures.some((c) => c.check === "before-after" && !c.passed));
+  assert.deepEqual(run(format, bytes, outside, area, beyond), failures);
+  verified++;
+  run(format, bytes, outside, undefined, undefined, /failed the check before-after/);
+
+  for (const [only, before, statement, rule] of [
+    [near, area, erase(far), "edit-missing"],
+    [sheet, page, erase(hidden), "edit-missing"],
+    [near, area, { kind: "move", handles: [wall], transform: { by: [60, 0] } }, "edit-only"],
+    [sheet, page, { kind: "copy", handles: [wall], transform: { by: [60, 0] } }, "edit-only"],
+  ]) {
+    const plan = { ...source, only, statements: [statement] };
+    assert.ok(lintEdit(plan, before).some((d) => d.severity === "error" && d.rule === rule));
+    run(format, bytes, plan, undefined, undefined, new RegExp(rule));
+  }
+
+  for (const target of [far, hidden]) {
+    const altered = editor.edit(bytes, { ...source, statements: [move(wall), move(target)] }, full);
+    const expected = await checkEditedCopy(editor, bytes, area, action, altered);
+    const report = run(format, bytes, action, area, altered);
+    assert.deepEqual(report, expected);
+    assert.ok(
+      report
+        .find((c) => c.check === "before-after")
+        .problems.some((p) => p.includes("record " + target + " changed")),
+    );
+    verified++;
+  }
+
+  const report = run(format, bytes, action, area, copy);
+  assert.deepEqual(report, await checkEditedCopy(editor, bytes, area, action, copy));
+  assert.ok(report.every((c) => c.passed));
+  verified++;
+  run(format, bytes, action, full, copy, /does not match/);
+  run(format, bytes, action, page, copy, /does not match/);
+  const incomplete = structuredClone(page);
+  delete incomplete.layouts[0].entities;
+  run(
+    format,
+    bytes,
+    { ...source, only: sheet, statements: [] },
+    incomplete,
+    bytes,
+    /omitted layout/,
+  );
+  const truncated = structuredClone(area);
+  truncated.model.other["past the limit"] = 1;
+  run(format, bytes, action, truncated, copy, /complete geometry/);
+  run(
+    format,
+    bytes,
+    { ...action, workbooks: [{ file: source.file, handle: wall, status: "unchanged" }] },
+    undefined,
+    undefined,
+    /external sheet/,
+  );
+}
+
+function withLayouts() {
+  const d = createDrawing({ units: "in" });
+  d.line([2, 3], [4, 4]);
+  d.circle([120, 120], 3);
+  d.layout("Plan", { paper: "ANSI B" }, (s) => {
+    s.viewport([1, 1], 10, 8, { center: [5, 5], ratio: 1 });
+    d.line([2, 3], [6, 3]);
+  });
+  d.layout("Other", { paper: "ANSI B" }, () => d.line([3, 4], [7, 4]));
+
+  return d.build();
 }
 
 // A single paper-space mark on a large model used to be charged once
@@ -278,6 +412,9 @@ try {
   const drawing = d.build();
   await exercise("dxf", dxfEditor, new TextEncoder().encode(toDXF(drawing)));
   await exercise("dwg", dwgEditor, toDWG(drawing));
+  const layouts = withLayouts();
+  await scoped("dxf", dxfEditor, new TextEncoder().encode(toDXF(layouts)));
+  await scoped("dwg", dwgEditor, toDWG(layouts));
   guardedDrawings();
   await screeningLimit();
   await permitSheet("dxf", dxfEditor, new TextEncoder().encode(toDXF(permit)));

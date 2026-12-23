@@ -27,29 +27,71 @@ priv fn cw_source(source: [u8], edit: std.json.Doc, dwg: bool) -> str fails { Dr
     if expected!=actual {
         fail drawing_error("${cad_str(a,"file")} has the SHA-256 $actual, not the $expected the edit was planned on: it changed after the edit was planned")
     }
-    if a.get("only").is_some() { fail drawing_error("A standalone write requires a whole drawing. Remove only and plan on a complete read.") }
     if cad_count(a,"sheets")>0 || cad_count(a,"workbooks")>0 {
         fail drawing_error("This edit needs external sheet or workbook checks that a standalone write cannot run.")
     }
-    let settings = read_settings("{\"geometry\":true,\"fieldText\":true}")?
+    let options = DxJson {}
+    options.flag("geometry",true)
+    options.flag("fieldText",true)
+    if a.get("only") is .Some(only) { options.put("only",standard_raw(only)) }
+    let settings = read_settings(options.json())?
     read_file_with(source,settings,dwg)?
 }
 
 priv fn cw_ready(read: std.json.Doc) fails { DrawingError } {
     inspect_checked_read(read)?
     let r = read.root()
-    if r.get("only").is_some() || cad_field(r,"model").get("entities").is_none() || ea_past(r) {
+    if cad_field(r,"model").get("entities").is_none() || ea_past(r) {
         fail drawing_error("A standalone write requires a complete geometry read")
     }
+    // Only unselected sheets may lack geometry. The full record scans
+    // below still cover these sheets and every filtered model entity.
+    let part = rw_part(r,false)?
+    let kept: std.BTreeSet<str> = std.BTreeSet.new()
     let layouts = cad_field(r,"layouts")
     let scan = layouts.elems()
     while scan.next(layouts) is .Some(page) {
+        let key = author_record_key("layouts",cad_str(page,"name"))
+        if part.active && !part.kept.contains(key) {
+            if page.get("entities").is_some() { fail drawing_error("Unexpected geometry outside the requested layouts") }
+            continue
+        }
         if page.get("entities").is_none() { fail drawing_error("A standalone write cannot verify an omitted layout") }
+        if part.active && !kept.insert(move key) { fail drawing_error("Ambiguous selected layout") }
+    }
+    if kept.len()!=part.requested.len() { fail drawing_error("A selected layout is missing from the source read") }
+}
+
+// The reader orders area corners, deduplicates sheet names and returns
+// the file's spelling. Compare those normalized selections before lint.
+priv fn cw_scope(a: std.json.DocNode, r: std.json.DocNode) fails { DrawingError } {
+    if a.get("only").is_none() && r.get("only").is_none() { return }
+    let requested = rw_part(a,false)?
+    let actual = rw_part(r,false)?
+    let mismatch = "The source read does not match the requested edit scope"
+    if requested.active!=actual.active || requested.requested.len()!=actual.requested.len() ||
+        requested.areas.len()!=actual.areas.len() { fail drawing_error(mismatch) }
+    for name in requested.requested {
+        if !actual.kept.contains(author_record_key("layouts",name)) { fail drawing_error(mismatch) }
+    }
+    for i in 0..requested.areas.len() {
+        if requested.areas[i]!=actual.areas[i] { fail drawing_error(mismatch) }
+    }
+    // A sheet omitted on both sides has no entity list to compare. New
+    // records from the handle seed alone cannot verify an addition there.
+    let .Some(add) = a.get("additions") else { return }
+    let layouts = cad_field(add,"layouts")
+    let fields = layouts.fields()
+    while fields.next(layouts) is .Some(f) {
+        if f.value.len()>0 && !actual.kept.contains(author_record_key("layouts",f.key_str())) {
+            fail drawing_error("Cannot verify additions to a layout outside the edit's only: ${std.json.encode(f.key_str())}")
+        }
     }
 }
 
 priv fn cw_lint(read: std.json.Doc, edit: std.json.Doc) -> str fails { DrawingError } {
     cw_ready(read)?
+    cw_scope(edit.root(),read.root())?
     let diagnostics = lint_edit_model(edit,read)?
     let doc = read_document(diagnostics)?
     let items = doc.root()

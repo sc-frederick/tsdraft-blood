@@ -151,20 +151,44 @@ async function test(ext, editor, data) {
   );
   const invalid = { ...edit, statements: [{ kind: "erase", handles: ["FFFFFF"] }] };
   assert.deepEqual(refuse(invalid, /lintEdit gives/).diagnostics, lintEdit(invalid, read));
-  refuse(
-    {
-      ...edit,
-      only: {
-        areas: [
-          [
-            [0, 0],
-            [1, 1],
-          ],
-        ],
-      },
-    },
-    /whole drawing/,
-  );
+
+  const only = {
+    areas: [
+      [
+        [9, 9],
+        [-1, -1],
+      ],
+    ],
+  };
+
+  const part = await editor.read(data, only, undefined, true);
+  assert.equal(part.model.entities.length, 1);
+  const scoped = { ...edit, only };
+  save(scoped);
+  const accepted = run(args(conflict));
+  const partialCopy = readFileSync(path(conflict));
+  assert.deepEqual(partialCopy, Buffer.from(editor.edit(data, scoped, part)));
+  assert.deepEqual(accepted.checks, await checkEditedCopy(editor, data, part, scoped, partialCopy));
+  assert.deepEqual(accepted.diagnostics, lintEdit(scoped, part));
+  assert.equal(accepted.plan, editHash(scoped));
+  assert.equal(accepted.sha256, hash(partialCopy));
+  rmSync(path(conflict));
+
+  const hidden = {
+    ...scoped,
+    statements: [{ kind: "erase", handles: [read.model.entities[1].handle] }],
+  };
+
+  assert.deepEqual(refuse(hidden, /edit-missing/).diagnostics, lintEdit(hidden, part));
+
+  const outside = {
+    ...scoped,
+    statements: [{ kind: "move", handles: [handle], transform: { by: [40, 20] } }],
+  };
+
+  assert.deepEqual(refuse(outside, /edit-only/).diagnostics, lintEdit(outside, part));
+  assert.equal(refuse({ ...scoped, sha256: "0".repeat(64) }, /changed after/).refusedBy, "sha256");
+  refuse({ ...scoped, sheets: ["not-opened.dxf"] }, /external sheet/);
   refuse({ ...edit, sheets: ["not-opened.dxf"] }, /external sheet/);
   writeFileSync(path(plan), Buffer.from([255, 254]));
   run(args(conflict), /UTF-8/);
@@ -217,7 +241,7 @@ async function test(ext, editor, data) {
 }
 
 try {
-  const drawing = createDrawing().line([0, 1], [4, 3]).build();
+  const drawing = createDrawing().line([0, 1], [4, 3]).circle([100, 100], 1).build();
   await test("dxf", dxfEditor, new TextEncoder().encode(toDXF(drawing)));
   await test("dwg", dwgEditor, toDWG(drawing));
   console.log(
