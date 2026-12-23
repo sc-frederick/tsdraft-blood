@@ -10,9 +10,11 @@ export const CRC16_SEED = 0xc0c1;
 
 /** A batch belongs to one full write. Emit each framed object in the order it was added. */
 export type ObjectFramer = (emit: (handle: number, bytes: Uint8Array) => void) => {
-  add(handle: number, type: number, streams: Streams): void;
   flush(): void;
-};
+} & (
+  | { add(handle: number, type: number, streams: Streams): void }
+  | { record(handle: number, type: number, fields: readonly Field[], rec: Rec): void }
+);
 
 /** A record's streams joined, and the bit where its handle stream starts. */
 export interface JoinedStreams {

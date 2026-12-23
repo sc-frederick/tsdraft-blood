@@ -1,0 +1,308 @@
+// AC1032 record fields, ODA chapters 2 and 20.1. fields.mjs supplies typed
+// values in logical schema order. Keep a word of pending bits for each stream,
+// high bits first, and reuse the three allocations across the entire batch.
+namespace tsdraft
+
+priv struct FieldBits {
+    bytes: std.bytes.Bytes
+    pending: u64 = 0
+    used: u64 = 0
+}
+
+// Append the low n bits (1..64), discarding high bits of signed raw values.
+priv fn FieldBits.put(mut b: FieldBits, value: u64, n: u64) {
+    let aligned = value << (64 - n)
+    b.pending |= aligned >> b.used
+    b.used += n
+    if b.used >= 64 {
+        b.bytes.push_u64_be(b.pending)
+        b.used -= 64
+        b.pending = if b.used == 0 { 0 } else { value << (64 - b.used) }
+    }
+}
+
+priv fn FieldBits.finish(mut b: FieldBits) -> u64 {
+    let length = 8 * b.bytes.len() + b.used
+    for _ in 0..(b.used + 7) / 8 {
+        b.bytes.push_byte((b.pending >> 56).to_u8())
+        b.pending <<= 8
+    }
+    b.used = 0
+    b.pending = 0
+    length
+}
+
+priv fn FieldBits.raw(mut b: FieldBits, bytes: [u8]) {
+    let i: u64 = 0
+    while bytes.len() - i >= 8 {
+        b.put(std.bytes.load_u64_be(bytes, i), 64)
+        i += 8
+    }
+    for j in i..bytes.len() { b.put(bytes[j].to_u64(), 8) }
+}
+
+// BS and BL, ODA 2.2 and 2.3. The full form has two leading zero bits.
+priv fn FieldBits.integer(mut b: FieldBits, n: u64, short: bool) {
+    if n == 0 { b.put(2, 2) }
+    else if n < 256 { b.put(256 + n, 10) }
+    else if short && n == 256 { b.put(3, 2) }
+    else if short { b.put((n & 65535).to_u16().swap_bytes().to_u64(), 18) }
+    else { b.put(n.to_u32().swap_bytes().to_u64(), 34) }
+}
+
+// BD and DD, ODA 2.5 and 2.9. Comparing the IEEE words preserves -0 and
+// the exact mantissa, including the six-byte form's unusual byte order.
+priv fn FieldBits.bd(mut b: FieldBits, bits: u64) {
+    if bits == 0 { b.put(2, 2) }
+    else if bits == 0x3ff0000000000000 { b.put(1, 2) }
+    else {
+        b.put(0, 2)
+        b.put(bits.swap_bytes(), 64)
+    }
+}
+
+priv fn FieldBits.dd(mut b: FieldBits, bits: u64, base: u64) {
+    let diff = bits ^ base
+    if diff == 0 { b.put(0, 2) }
+    else if diff >> 32 == 0 {
+        b.put((1u64 << 32) | (bits.swap_bytes() >> 32), 34)
+    } else if diff >> 48 == 0 {
+        b.put(0x20000 | ((bits.swap_bytes() >> 16) & 65535), 18)
+        b.put(bits.swap_bytes() >> 32, 32)
+    } else {
+        b.put(3, 2)
+        b.put(bits.swap_bytes(), 64)
+    }
+}
+
+@derive(Copy)
+priv struct FieldError {}
+
+@derive(Copy)
+priv struct FieldInput {
+    at: u64 = 0
+}
+
+priv fn FieldInput.take(mut c: FieldInput, data: [u8], n: u64) -> [u8] from { data } fails { FieldError } {
+    let start = c.at
+    if n > data.len() - start { fail FieldError {} }
+    c.at += n
+    data[start..c.at]
+}
+
+priv fn FieldInput.byte(mut c: FieldInput, data: [u8]) -> u64 fails { FieldError } {
+    c.take(data, 1)?[0].to_u64()
+}
+
+priv fn FieldInput.word(mut c: FieldInput, data: [u8]) -> u64 fails { FieldError } {
+    std.bytes.load_u32_le(c.take(data, 4)?, 0).to_u64()
+}
+
+priv fn FieldInput.bits(mut c: FieldInput, data: [u8]) -> u64 fails { FieldError } {
+    std.bytes.load_u64_le(c.take(data, 8)?, 0)
+}
+
+// ODA 2.13. The JS key is negative for handles at and above 2^53.
+priv fn FieldInput.handle(mut c: FieldInput, data: [u8], mut b: FieldBits) fails { FieldError } {
+    let code = c.byte(data)?
+    let key = std.f64.from_bits(c.bits(data)?)
+    if !(key >= -9007199254740992.0 && key <= 9007199254740992.0) { fail FieldError {} }
+    let value = if key < 0.0 { 9007199254740991u64 + (-key).to_u64() } else { key.to_u64() }
+    let n = 8 - value.leading_zeros() / 8
+    b.put((code << 4) | n, 8)
+    if n > 0 { b.put(value, n * 8) }
+}
+
+// A UTF-16 count in code units, even for unpaired surrogates.
+priv fn FieldInput.text(mut c: FieldInput, data: [u8], mut b: FieldBits, present: bool) fails { FieldError } {
+    let n = c.word(data)?
+    if n > 65534 { fail FieldError {} }
+    let bytes = c.take(data, n * 2)?
+    if present {
+        b.integer(n, true)
+        b.raw(bytes)
+    }
+}
+
+priv fn FieldInput.color(mut c: FieldInput, data: [u8], mut d: FieldBits) fails { FieldError } {
+    let raw = c.word(data)?
+    let rgb = c.word(data)?
+    let transparency = c.word(data)?
+    d.integer(raw, true)
+    if (raw & 0xc000) == 0x8000 { d.integer(rgb, false) }
+    if (raw & 0x2000) != 0 { d.integer(transparency, false) }
+}
+
+// The common case of ENTITY_HEAD/ENTITY_HANDLES (ODA 20.2 and 20.4).
+// The adapter checks the fixed values from database.ts entityHead before
+// using this tag. Other heads go through the individual field encodings.
+priv fn FieldInput.entity(mut c: FieldInput, data: [u8], mut d: FieldBits, mut h: FieldBits) fails { FieldError } {
+    c.handle(data, mut d)?
+    let mode = c.byte(data)?
+    let linetype = c.byte(data)?
+    d.integer(0, true) // end of extended data
+    d.put(0, 1) // no graphics
+    d.put(mode, 2)
+    d.integer(0, false) // no reactors
+    d.put(2, 2) // no extension dictionary, no data store
+    c.color(data, mut d)?
+    d.bd(1.0f64.to_bits())
+    d.put(linetype, 2)
+    d.put(0, 15) // material, plot style, shadows and visual styles
+    d.integer(0, true) // visible
+    d.put(c.byte(data)?, 8)
+    if mode == 0 { c.handle(data, mut h)? }
+    c.handle(data, mut h)?
+    if linetype == 3 { c.handle(data, mut h)? }
+}
+
+priv fn field_values(data: [u8], mut d: FieldBits, mut t: FieldBits, mut h: FieldBits) fails { FieldError } {
+    let c = FieldInput {}
+    while c.at < data.len() {
+        let tag = c.byte(data)?
+        match tag {
+            1 => d.put(c.byte(data)?, 1),
+            2 => d.put(c.byte(data)?, 2),
+            3 | 4 => d.integer(c.word(data)?, tag == 3),
+            5 => {
+                // BLL, ODA 2.4. Three bits count the low-order bytes.
+                let v = c.bits(data)?
+                let n = 8 - v.leading_zeros() / 8
+                if n > 7 { fail FieldError {} }
+                d.put(n, 3)
+                if n > 0 { d.put(v.swap_bytes() >> (64 - n * 8), n * 8) }
+            },
+            6 => d.bd(c.bits(data)?),
+            7 => d.put(c.byte(data)?, 8),
+            8 => d.raw(c.take(data, 2)?),
+            9 => d.raw(c.take(data, 4)?),
+            10 | 11 | 12 => d.raw(c.take(data, (tag - 9) * 8)?),
+            13 | 14 => {
+                for _ in 0..tag - 11 { d.bd(c.bits(data)?) }
+            },
+            15 => {
+                // BE and BT (ODA 2.8, 2.10) treat either signed zero as zero.
+                let x = c.bits(data)?
+                let y = c.bits(data)?
+                let z = c.bits(data)?
+                if (x | y) << 1 == 0 && z == 0x3ff0000000000000 { d.put(1, 1) }
+                else {
+                    d.put(0, 1)
+                    d.bd(x)
+                    d.bd(y)
+                    d.bd(z)
+                }
+            },
+            16 => {
+                let v = c.bits(data)?
+                if v << 1 == 0 { d.put(1, 1) }
+                else {
+                    d.put(0, 1)
+                    d.bd(v)
+                }
+            },
+            17 => {
+                let value = c.bits(data)?
+                d.dd(value, c.bits(data)?)
+            },
+            18 => c.text(data, mut t, true)?,
+            19 => c.handle(data, mut h)?,
+            20 => c.handle(data, mut d)?,
+            // CMC and ENC, ODA 2.11.
+            21 => {
+                d.integer(c.word(data)?, true)
+                d.integer(c.word(data)?, false)
+                let flags = c.byte(data)?
+                d.put(flags, 8)
+                c.text(data, mut t, (flags & 1) != 0)?
+                c.text(data, mut t, (flags & 2) != 0)?
+            },
+            22 => c.color(data, mut d)?,
+            23 => {
+                let count = c.word(data)?
+                if count > (data.len() - c.at) / 13 { fail FieldError {} }
+                for _ in 0..count {
+                    let n = c.word(data)?
+                    d.integer(n, true)
+                    c.handle(data, mut d)?
+                    d.raw(c.take(data, n)?)
+                }
+                d.integer(0, true)
+            },
+            24 => {
+                let code = c.word(data)?
+                if code > 65535 { fail FieldError {} }
+                let value = object_type(code)
+                d.put(value, if value < 0x200 { 10 } else { 18 })
+            },
+            25 => {
+                let n = c.word(data)?
+                d.raw(c.take(data, n)?)
+            },
+            26 => c.entity(data, mut d, mut h)?,
+            27 => {
+                // Planar LINE, ODA 20.4. Store each endpoint against its start.
+                d.put(1, 1)
+                for _ in 0..2 {
+                    let start = c.bits(data)?
+                    d.put(start.swap_bytes(), 64)
+                    d.dd(c.bits(data)?, start)
+                }
+                d.put(3, 2) // zero thickness, default extrusion
+            },
+            _ => fail FieldError {},
+        }
+    }
+}
+
+// Each input record has a u32 payload size and type followed by tagged
+// values. The result has one u32 byte length and one complete frame per record.
+@export("tsdraft_fields")
+pub fn fields(data: [u8], mut out: [u8]) -> u32 {
+    let d = FieldBits { bytes: std.bytes.Bytes.new() }
+    let t = FieldBits { bytes: std.bytes.Bytes.new() }
+    let h = FieldBits { bytes: std.bytes.Bytes.new() }
+    let table = object_crc_table()
+    let read: u64 = 0
+    let written: u64 = 0
+    while read < data.len() {
+        if data.len() - read < 8 { return 0 }
+        let size = std.bytes.load_u32_le(data, read).to_u64()
+        let code = std.bytes.load_u32_le(data, read + 4).to_u64()
+        read += 8
+        if code > 0x10001 || size > data.len() - read || size > 2_000_000_000 { return 0 }
+        field_values(data[read..read + size], mut d, mut t, mut h) catch { FieldError {} => return 0 }
+        // AcDb:Header ends with four zero bitshorts and 10101 (ODA 9,
+        // tsdraft's fixed full-write values). AcDb:Classes pads with ones.
+        if code == 0x10000 {
+            for _ in 0..4 { h.integer(0, true) }
+            h.put(0b10101, 5)
+        }
+        let plain = d.finish()
+        let text = t.finish()
+        let refs = h.finish()
+        written = frame_record(mut out, written, table, code, d.bytes, plain, t.bytes, text, h.bytes, refs)
+        if written == 0 { return 0 }
+        d.bytes.clear()
+        t.bytes.clear()
+        h.bytes.clear()
+        read += size
+    }
+    written.to_u32()
+}
+
+test "field batches reject truncated records and short output" {
+    let data = [0u8; 17]
+    data[0] = 9
+    data[8] = 6
+    let out = [0xffu8; 32]
+    let n = fields(data, mut out).to_u64()
+    assert n > 0
+    for i in 0..n { assert fields(data, mut out[0..i]) == 0 }
+    for i in 0..17 { assert fields(data[0..i], mut out) == 0 }
+    data[8] = 5
+    data[16] = 1
+    assert fields(data, mut out) == 0
+    data[8] = 255
+    assert fields(data, mut out) == 0
+}

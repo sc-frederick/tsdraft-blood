@@ -40,6 +40,7 @@ export const symbols = [
   "tsdraft_handles",
   "tsdraft_quick",
   "tsdraft_objects",
+  "tsdraft_fields",
   "tsdraft_svg_parse",
   "tsdraft_dxf_read",
   "tsdraft_edit_dxf",

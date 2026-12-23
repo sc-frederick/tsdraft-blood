@@ -1,11 +1,10 @@
 import { FIXED_DATE } from "../src/write/dwg/database.ts";
-import { classesPayload, headerPayload } from "../src/write/dwg/sections.ts";
+import { fieldPayloads } from "./fields.mjs";
 
 // One batch for all seven metadata sections. Keep the much larger object
 // section separate, as its bytes go straight into the container.
 export function metadata(db, call) {
-  const classes = classesPayload(db.classes);
-  const header = headerPayload(db.header);
+  const { classes, header } = fieldPayloads(db, call);
   const size = 32 + classes.length + header.length + db.map.length * 12;
   const capacity = 336 + classes.length + header.length + db.map.length * 19;
 

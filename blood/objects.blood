@@ -99,6 +99,55 @@ priv fn object_sizes(mut out: [u8], size: u64, handles: u64) -> u64 {
     at
 }
 
+// Both entry points join the streams here. Only full writes also supply
+// header (0x10000) and class (0x10001) payloads for the section encoder.
+priv fn frame_record(mut out: [u8], written: u64, table: [u16], code: u64,
+                     plain: [u8], fields: u64, strings: [u8], text: u64,
+                     refs: [u8], handles: u64) -> u64 {
+    // The header and class list start with their handle offset (ODA 9 and 10.2).
+    let sized = code >= 0x10000
+    let tag = if sized { 0 } else { object_type(code) }
+    let type_bits: u64 = if sized { 32 } else if tag < 0x200 { 10 } else { 18 }
+    let length_bits: u64 = if text == 0 { 0 } else if text < 0x8000 { 16 } else { 32 }
+    let handle_start = type_bits + fields + text + length_bits + 1
+    let size = (handle_start + handles + 7) / 8
+    // BitWriter uses signed 32-bit bit offsets, including padding.
+    if size >= 0x10000000 { return 0 }
+
+    let frame = written + 4
+    let capacity = out.len()
+    if frame > capacity { return 0 }
+    let head = if sized { 0 } else { object_sizes(mut out[frame..capacity], size, size * 8 - handle_start) }
+    let start = frame + head
+    let stop = start + size
+    let end = if sized { stop } else { stop + 2 }
+    if (!sized && head == 0) || end > capacity || end > 0xffffffff { return 0 }
+
+    let pos = object_bits(mut out[start..stop], 0, tag, type_bits)
+    pos = object_stream(mut out[start..stop], pos, plain, fields)
+    if text > 0 {
+        pos = object_stream(mut out[start..stop], pos, strings, text)
+        // The size is read backwards, so the high part comes first.
+        if text >= 0x8000 {
+            pos = object_short(mut out[start..stop], pos, text >> 15)
+            pos = object_short(mut out[start..stop], pos, (text & 0x7fff) | 0x8000)
+        } else {
+            pos = object_short(mut out[start..stop], pos, text)
+        }
+    }
+    pos = object_bits(mut out[start..stop], pos, if text == 0 { 0 } else { 1 }, 1)
+    pos = object_stream(mut out[start..stop], pos, refs, handles)
+    let _ = object_bits(mut out[start..stop], pos, if code == 0x10000 { 0 } else { 255 }, size * 8 - pos)
+    if sized {
+        std.bytes.store_u32_le_slice(mut out, start, handle_start.to_u32())
+    } else {
+        let crc = object_crc(out[frame..stop], table)
+        std.bytes.store_u16_le_slice(mut out, stop, crc)
+    }
+    std.bytes.store_u32_le_slice(mut out, written, (end - frame).to_u32())
+    end
+}
+
 // Input repeats four little-endian u32s (type and three bit lengths)
 // followed by the individually byte-rounded streams. Prefix each result
 // with its u32 byte length for the object map. No heap storage is needed.
@@ -119,41 +168,8 @@ pub fn objects(data: [u8], mut out: [u8]) -> u32 {
         let end = c + (handles + 7) / 8
         if code > 0xffff || end > data.len() { return 0 }
 
-        let tag = object_type(code)
-        let type_bits: u64 = if tag < 0x200 { 10 } else { 18 }
-        let length_bits: u64 = if text == 0 { 0 } else if text < 0x8000 { 16 } else { 32 }
-        let handle_start = type_bits + fields + text + length_bits + 1
-        let size = (handle_start + handles + 7) / 8
-        // BitWriter uses signed 32-bit bit offsets, including padding.
-        if size >= 0x10000000 { return 0 }
-
-        let frame = written + 4
-        let capacity = out.len()
-        if frame > capacity { return 0 }
-        let head = object_sizes(mut out[frame..capacity], size, size * 8 - handle_start)
-        let start = frame + head
-        let stop = start + size
-        if head == 0 || stop + 2 > out.len() || stop + 2 > 0xffffffff { return 0 }
-
-        let pos = object_bits(mut out[start..stop], 0, tag, type_bits)
-        pos = object_stream(mut out[start..stop], pos, data[a..b], fields)
-        if text > 0 {
-            pos = object_stream(mut out[start..stop], pos, data[b..c], text)
-            // The size is read backwards, so the high part comes first.
-            if text >= 0x8000 {
-                pos = object_short(mut out[start..stop], pos, text >> 15)
-                pos = object_short(mut out[start..stop], pos, (text & 0x7fff) | 0x8000)
-            } else {
-                pos = object_short(mut out[start..stop], pos, text)
-            }
-        }
-        pos = object_bits(mut out[start..stop], pos, if text == 0 { 0 } else { 1 }, 1)
-        pos = object_stream(mut out[start..stop], pos, data[c..end], handles)
-        let _ = object_bits(mut out[start..stop], pos, 255, size * 8 - pos)
-        let crc = object_crc(out[frame..stop], table)
-        std.bytes.store_u16_le_slice(mut out, stop, crc)
-        std.bytes.store_u32_le_slice(mut out, written, (stop + 2 - frame).to_u32())
-        written = stop + 2
+        written = frame_record(mut out, written, table, code, data[a..b], fields, data[b..c], text, data[c..end], handles)
+        if written == 0 { return 0 }
         read = end
     }
     written.to_u32()

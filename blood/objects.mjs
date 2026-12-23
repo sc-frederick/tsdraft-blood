@@ -17,19 +17,7 @@ export function objectBatch(emit, call) {
     // sizes, 7 for type, text size and flag (51 bits), and 2 for the CRC.
     const capacity = used + handles.length * (22 - header);
     const bytes = call("tsdraft_objects", input.subarray(0, used), capacity);
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-    let at = 0;
-
-    for (const handle of handles) {
-      const length = view.getUint32(at, true);
-      at += 4;
-
-      if (!length || at + length > bytes.length) throw new RangeError("Invalid DWG object length");
-      emit(handle, bytes.subarray(at, at + length));
-      at += length;
-    }
-
-    if (at !== bytes.length) throw new RangeError("Unexpected bytes after DWG objects");
+    emitObjects(bytes, handles, emit);
     handles.length = 0;
     used = 0;
   }
@@ -62,4 +50,20 @@ export function objectBatch(emit, call) {
   }
 
   return { add, flush };
+}
+
+export function emitObjects(bytes, handles, emit) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let at = 0;
+
+  for (const handle of handles) {
+    const length = view.getUint32(at, true);
+    at += 4;
+
+    if (!length || at + length > bytes.length) throw new RangeError("Invalid DWG object length");
+    emit(handle, bytes.subarray(at, at + length));
+    at += length;
+  }
+
+  if (at !== bytes.length) throw new RangeError("Unexpected bytes after DWG objects");
 }

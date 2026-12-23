@@ -1605,7 +1605,8 @@ class ObjectStream {
   }
 
   add(handle: number, type: number, fields: readonly Field[], rec: Rec): void {
-    if (this.batch) {
+    if (this.batch && "record" in this.batch) this.batch.record(handle, type, fields, rec);
+    else if (this.batch) {
       const streams = newStreams();
       encodeFields(fields, rec, streams);
       this.batch.add(handle, type, streams);

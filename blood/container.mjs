@@ -1,6 +1,6 @@
 import { metadata } from "./sections.mjs";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
-import { objectBatch } from "./objects.mjs";
+import { fieldBatch } from "./fields.mjs";
 import { writeDwg } from "../src/write/dwg/writer.ts";
 
 const limit = 2_000_000_000;
@@ -61,7 +61,7 @@ export function buildContainer(sections, call) {
 
 export function toDWG(drawing, call) {
   return writeDwg(drawing, {
-    frameObjects: (emit) => objectBatch(emit, call),
+    frameObjects: (emit) => fieldBatch(emit, call),
     metadata: (db) => metadata(db, call),
     buildContainer: (sections) => buildContainer(sections, call),
   });

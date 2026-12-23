@@ -11,6 +11,7 @@ import { checkContainer } from "./check-container.mjs";
 import { checkCurves } from "./check-curves.mjs";
 import { checkObjectRead } from "./check-object-read.mjs";
 import { checkObjects } from "./check-objects.mjs";
+import { checkFields } from "./check-fields.mjs";
 import { checkEditDWG } from "./check-edit-dwg.mjs";
 import { checkEditDXF } from "./check-edit-dxf.mjs";
 import { checkQuick } from "./check-quick.mjs";
@@ -38,6 +39,7 @@ for (const engine of engines) {
   checkRender(engine);
   checkContainer(engine);
   checkObjects(engine);
+  checkFields(engine);
   checkCurves(engine);
   await checkObjectRead(engine);
   checkQuick(engine);
