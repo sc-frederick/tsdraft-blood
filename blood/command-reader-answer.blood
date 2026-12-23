@@ -1,0 +1,89 @@
+namespace tsdraft
+
+priv fn reader_malformed(why: str) -> DrawingError {
+    drawing_error("the reader's answer is malformed: $why")
+}
+
+// Old readers used two different field names. Change only the designated
+// objects, and never accept a mix of the two formats.
+priv fn reader_rename(n: std.json.DocNode,old: str,key: str,label: str) -> str fails { DrawingError } {
+    if !n.is_object() { return standard_raw(n) }
+    if n.get(key).is_some() { fail reader_malformed("it gives read format 0 and names $label, which is read format 1's") }
+    if n.get(old).is_none() { return standard_raw(n) }
+    let item = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let field = f.key_str()
+        if field==old { item.put(key,standard_raw(f.value)) }
+        else { item.put(field,standard_raw(f.value)) }
+    }
+    item.json()
+}
+
+priv fn reader_older(n: std.json.DocNode) -> str fails { DrawingError } {
+    let out = DxJson {}
+    out.put("format","1")
+    for key in ["linetypes","textStyles"] {
+        let list = n.get(key) ?? continue
+        if !list.is_array() { out.put(key,standard_raw(list)); continue }
+        let rows: Vec<str> = []
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            if key=="textStyles" {
+                rows.push(reader_rename(row,"shapes","glyphFile","a text style's glyphFile")?)
+            } else if row.get("marks") is .Some(marks) && marks.is_array() {
+                let parts: Vec<str> = []
+                let cursor = marks.elems()
+                while cursor.next(marks) is .Some(mark) {
+                    parts.push(reader_rename(mark,"shape","glyph","a linetype mark's glyph")?)
+                }
+                rows.push(inspect_replace(row,"marks",dx_array(parts)))
+            } else { rows.push(standard_raw(row)) }
+        }
+        out.array(key,rows)
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        if key!="format" && key!="linetypes" && key!="textStyles" { out.put(key,standard_raw(f.value)) }
+    }
+    out.json()
+}
+
+// The supervisor counts and hashes the input stream independently of the
+// reader. Its first line is never taken from the reader's answer pipe.
+priv fn reader_answer(text: str) -> str fails { DrawingError } {
+    let at = text.find("\n") ?? fail drawing_error("The reader host did not answer")
+    let header = read_json(text[0..at])?
+    let facts = header.root()
+    if facts.get("skipped").is_some() { fail drawing_error(cad_str(facts,"skipped")) }
+    // Keep the native 64 MiB input bound even when an external reader
+    // could fit more in its 128 MiB answer pipe. {"read":...} adds 9 bytes.
+    if text.len()-at-1 > DRAWING_JSON_LIMIT+9 { fail drawing_error("The read exceeds 64 MiB") }
+    let reply = read_json(text[at+1..text.len()]) ?? fail reader_malformed("it is not JSON")
+    let answer = reply.root()
+    if !answer.is_object() { fail reader_malformed("it is not an object") }
+    if answer.get("error").is_some() {
+        let why = cad_str(answer,"error")
+        if cad_bool(answer,"loading") { fail drawing_error("the reader could not be loaded: $why") }
+        fail drawing_error("the reader threw: $why")
+    }
+    if answer.get("malformed").is_some() { fail reader_malformed(cad_str(answer,"malformed")) }
+    let offered = answer.get("read") ?? fail reader_malformed("the read must be a plain object")
+    let version = cad_num(offered,"format",1.0)
+    if version!=0.0 && version!=1.0 {
+        fail drawing_error("the reader gives read format ${model_number(version)}, and this tsdraft reads format 1, and format 0 from older readers")
+    }
+    let raw = if version==0.0 { reader_older(offered)? } else { standard_raw(offered) }
+    let doc = read_document(raw)?
+    let problems = check_drawing_read(doc)
+    if !problems.is_empty() {
+        problems.truncate(std.num.min(3u64,problems.len()))
+        fail reader_malformed(std.text.join(problems,"; "))
+    }
+    if !cad_bool(facts,"whole") { fail reader_malformed("it was given before the whole file was read") }
+    if cad_num(doc.root(),"bytes")!=cad_num(facts,"bytes",-1.0) || cad_str(doc.root(),"sha256")!=cad_str(facts,"sha256") {
+        fail reader_malformed("its size or SHA-256 is not the file's")
+    }
+    move raw
+}

@@ -221,7 +221,10 @@ try {
     );
   }
 
-  assert.match(run([file, "--reader", "custom"], 64).stderr, /built-in DXF and DWG/);
+  assert.match(
+    run([file, "--reader", "custom"], 64).stderr,
+    /a package name is looked up in the project/,
+  );
 
   assert.match(run(["--help"], 0).stdout, /--xref/);
   writeFileSync("broken.dwg", "invalid");

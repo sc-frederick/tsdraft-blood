@@ -129,6 +129,14 @@ alone. Attach references with `--xref NAME=FILE`. The built-in reader opens
 only the files you name. The original `shows REQUEST.json READ.json` form also
 works with a saved read.
 
+For a trusted third-party reader, run `"$cli" shows plan.dwg --reader ./my-reader`
+or name an installed package instead of a directory. The package declares
+`tsdraft.readers` in its manifest and exports `readDrawingFile` for each
+supported extension. The command starts the reader in a separate Node process
+with restricted file access and a two-minute time limit. Only select code
+you trust. DXF always uses the built-in reader. A drawing, JSON request or MCP
+client cannot select a reader.
+
 ### Preview and write a checked copy
 
 Use an edit plan from the [edit builder](reader-sdk-edit.blood) or the npm

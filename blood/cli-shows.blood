@@ -1,6 +1,6 @@
 namespace tsdraft
 
-priv const SHOWS_EXTERNAL: str = "--reader selects an external package. tsdraft-blood uses its built-in DXF and DWG readers only."
+priv const SHOWS_EXTERNAL: str = "Only the command line accepts --reader. This request uses the built-in DXF and DWG readers only."
 
 /// Answer one ShowsRequest using only its file and explicit xrefs. Returns
 /// the JSON answer and CLI status, without writing to either stream. A
@@ -9,13 +9,19 @@ pub fn cli_shows_request(request: std.json.Doc) -> (str,u8) needs { std.sys.Fs }
     if request.is_empty() || request.raw().len > 8388608 { fail drawing_error("Expected a shows request up to 8 MiB") }
     let n = request.root()
     shows_validate(n)?
+    let answer = provide { ShowsBuiltin } { shows_answer(n)? }
+    move answer
+}
+
+priv fn shows_answer(n: std.json.DocNode) -> (str,u8)
+    needs { std.sys.Fs,ShowsReader } fails { DrawingError,std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let path = shows_path(cwd,cad_str(n,"file"))
     let walk = ShowsWalk {}
     shows_given(mut walk,cwd,n)?
     let base = DxJson {}
     base.text("file",path)
-    let raw = shows_load(path) catch {
+    let (raw,by) = ShowsReader.load(path) catch {
         DrawingError { message } => {
             base.text("skipped",message)
             return (base.json(),1u8)
@@ -24,7 +30,7 @@ pub fn cli_shows_request(request: std.json.Doc) -> (str,u8) needs { std.sys.Fs }
     let read = read_document(raw)?
     walk.chain.push(move path)
     let refs = shows_refs(mut walk,read.root(),0)?
-    base.put("reader","{\"name\":\"tsdraft-blood\",\"version\":\"0.1.0\"}")
+    base.put("reader",by)
     base.text("from","file")
     let question = read_json(shows_question(n,refs,mut base))?
     let names: Vec<str> = []
@@ -47,7 +53,7 @@ priv fn shows_usage(reason: str) -> u8 needs { std.sys.Stdio } {
     64
 }
 
-pub fn cli_shows(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { DrawingError,std.sys.IoError } {
+pub fn cli_shows(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env } fails { DrawingError,std.sys.IoError } {
     let raw = shows_arguments(args) catch { DrawingError { message } => return shows_usage(message) }
     if raw.is_empty() {
         std.sys.Stdio.write_out("""
@@ -59,6 +65,7 @@ pub fn cli_shows(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { D
               --near <x,y>            Sort by distance from this point
               --within <d>            Limit the search radius around --near
               --xref <name>=<file>    Follow this external reference (repeatable)
+              --reader <package|dir>  Run a trusted reader with Node (DXF stays built in)
 
             Only explicitly supplied files are read. The built-in readers accept up to 64 MiB each.
             """)?
@@ -66,10 +73,19 @@ pub fn cli_shows(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { D
         return 0
     }
     let request = read_json(raw)?
-    if request.root().get("reader").is_some() {
-        return shows_usage(SHOWS_EXTERNAL)
-    }
-    let (json,code) = cli_shows_request(request)?
+    let n = request.root()
+    let (json,code) = if n.get("reader") is .Some(choice) {
+        shows_validate(n,true)?
+        let inputs: Vec<str> = [cad_str(n,"file")]
+        let refs = cad_field(n,"xrefs")
+        let fields = refs.fields()
+        while fields.next(refs) is .Some(item) { inputs.push(item.value.as_str() ?? "") }
+        let reader = reader_select(choice.as_str() ?? "",inputs) catch {
+            DrawingError { message } => return shows_usage(message)
+        }
+        let result = provide { ShowsExplicit(move reader) } { shows_answer(n)? }
+        move result
+    } else { cli_shows_request(request)? }
     let pretty = std.json.format_pretty(json) ?? fail drawing_error("Cannot format shows result")
     std.sys.Stdio.write_out(pretty)?
     std.sys.Stdio.write_out("\n")?

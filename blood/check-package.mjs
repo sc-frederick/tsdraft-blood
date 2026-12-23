@@ -32,6 +32,7 @@ function checkCommand(manifest) {
   assert.equal(existsSync(join(folder, "tsdraft-blood")), native);
   assert.equal(existsSync(join(folder, "resvg")), false);
   assert.equal(existsSync(join(folder, "module-host.mjs")), native);
+  assert.equal(existsSync(join(folder, "reader-host.mjs")), native);
 
   if (!native) {
     assert.equal(manifest.bin["tsdraft-blood"], undefined);
