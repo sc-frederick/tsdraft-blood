@@ -210,13 +210,54 @@ function writeCalls(model, readers, root, append, quote) {
     append("}");
   }
 
-  append("]}");
+  append("]");
+  const blocks = own(model, "blocks");
+
+  if (Array.isArray(blocks) && blocks.length) {
+    append(',"blocks":[');
+
+    for (let i = 0; i < blocks.length; i++) {
+      if (i) append(",");
+      const block = blocks[i];
+      const name = own(block, "name");
+      append('{"name":');
+      quote(isString(name) ? name : "");
+      append(',"entities":');
+      calls(own(block, "entities"));
+      append(',"attributes":[');
+      const attributes = own(block, "attributes");
+
+      if (Array.isArray(attributes)) {
+        for (let j = 0; j < attributes.length; j++) {
+          if (j) append(",");
+          const tag = own(attributes[j], "tag");
+          const at = location(attributes, j);
+
+          if (!isString(tag) || at === null) append("null");
+          else {
+            append("[");
+            quote(tag);
+            append(",");
+            quote(at);
+            append("]");
+          }
+        }
+      }
+
+      append("]}");
+    }
+
+    append("]");
+  }
+
+  append("}");
 }
 
 // Serialize only plain data. JSON.stringify on an object would call toJSON before
 // even a replacer could reject it, and would change -0, non-finite numbers and holes.
 // Bound the expanded bytes as we go, including repeated references to the same object.
-function encode(data, readers, root) {
+function encode(data, readers, root, sites) {
+  const cap = sites ? 16 * 1024 * 1024 : limit;
   const open = new Set();
   const chunks = [];
   let pending = "";
@@ -226,7 +267,7 @@ function encode(data, readers, root) {
     const chunk = Buffer.from(pending);
     size += chunk.length;
 
-    if (size > limit) throw new Error(tooLarge);
+    if (size > cap) throw new Error(tooLarge);
     chunks.push(chunk);
     pending = "";
   }
@@ -238,7 +279,7 @@ function encode(data, readers, root) {
   }
 
   function quote(text) {
-    if (text.length + size > limit) throw new Error(tooLarge);
+    if (text.length + size > cap) throw new Error(tooLarge);
 
     if (text.length <= 32768) return append(JSON.stringify(text));
 
@@ -310,27 +351,24 @@ function encode(data, readers, root) {
     if (array && count !== value.length) throw new Error(path + " must be a dense array");
 
     // Only consult the drawing after every field has passed the data checks.
-    if (value === data && readers?.size) {
-      if (data.edit) {
-        const files = new Map();
-        append(',"statementCalls":[');
+    if (value === data && readers?.size && data.edit) {
+      const files = new Map();
+      append(',"statementCalls":[');
 
-        for (let i = 0; i < data.edit.statements.length; i++) {
-          if (i) append(",");
-          write(siteOf(readers, data.edit, i, files), "statementCalls");
-        }
-
-        append("]");
-      } else if (drawing(data.drawing)) {
-        writeCalls(data.drawing, readers, root, append, quote);
+      for (let i = 0; i < data.edit.statements.length; i++) {
+        if (i) append(",");
+        write(siteOf(readers, data.edit, i, files), "statementCalls");
       }
+
+      append("]");
     }
 
     append(array ? "]" : "}");
     open.delete(value);
   }
 
-  write(data, "exports");
+  if (sites) writeCalls(sites, readers, root, append, quote);
+  else write(data, "exports");
   flush();
 
   return Buffer.concat(chunks, size);
@@ -459,7 +497,7 @@ async function load(path, mode) {
 
   if (!("default" in module)) throw new Error("The file has no default export. Export d.build()");
 
-  if (mode === "--edit") return buildEdit(module.default, entries, check);
+  if (mode === "--edit") return { body: await buildEdit(module.default, entries, check) };
   const make = module.default;
   const value = isFunction(make) ? await make() : make;
   check();
@@ -470,7 +508,7 @@ async function load(path, mode) {
 
   const { xrefs, standard, intent } = module;
   const readers = entries?.size ? await callReaders(entries) : undefined;
-  const body = encode({ drawing: value, xrefs, standard, intent }, readers, root);
+  const body = encode({ drawing: value, xrefs, standard, intent });
 
   if (!drawing(value))
     throw new Error("The default export must be a Drawing, or a function that returns one");
@@ -483,7 +521,17 @@ async function load(path, mode) {
   if (intent !== undefined && !object(intent))
     throw new Error("The export 'intent' must be an object");
 
-  return body;
+  // Call sites are optional. A long stack path or a drawing close to the
+  // byte limit must not turn a successful build into a failed one.
+  if (readers?.size) {
+    try {
+      return { body, sites: encode(undefined, readers, root, value) };
+    } catch {
+      return { body };
+    }
+  }
+
+  return { body };
 }
 
 function describe(error) {
@@ -497,7 +545,7 @@ async function run(path, mode) {
   let result;
 
   try {
-    result = { body: await load(path, mode) };
+    result = await load(path, mode);
   } catch (error) {
     result = { error: describe(error) };
   }
@@ -513,11 +561,13 @@ async function run(path, mode) {
 
 // The worker has encoded the user data without running toJSON. Join the host's
 // metadata at the last brace, checking the complete UTF-8 frame before writing.
-function reply(body, metadata, newline, flushed) {
+function reply(body, metadata, newline, flushed, sites) {
   const tail = Buffer.from("," + JSON.stringify(metadata).slice(1) + newline);
 
   if (body.length - 1 + tail.length > limit) return false;
   process.stdout.write(body.subarray(0, -1));
+
+  if (sites && body.length - 1 + tail.length + sites.length <= limit) process.stdout.write(sites);
   process.stdout.write(tail, flushed);
 
   return true;
@@ -539,7 +589,7 @@ function host(path, mode) {
   const input = child.stdio[4];
   const files = [];
   let log = "";
-  let body;
+  let body, sites;
   let error;
   let requested = false;
 
@@ -571,6 +621,7 @@ function host(path, mode) {
     if (message?.cmd === "tsdraft-result") {
       error = message.error;
       body = message.body;
+      sites = message.sites;
     }
   });
 
@@ -590,7 +641,7 @@ function host(path, mode) {
 
     const metadata = { files, log: log.toWellFormed() };
 
-    if (!error && reply(body, metadata, newline)) return;
+    if (!error && reply(body, metadata, newline, undefined, sites)) return;
     const failure = Buffer.from(JSON.stringify({ error: (error ?? tooLarge).toWellFormed() }));
 
     // Even a failure can exceed the wire budget through long, escaped realpaths.

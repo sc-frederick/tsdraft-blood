@@ -115,8 +115,58 @@ function checkModule(drawing) {
   assert.deepEqual(readFileSync(report.outputs.svg), before);
 }
 
+function checkLocations() {
+  const name = local("detail:plan #β.ts");
+  const library = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
+
+  const lines = [
+    "import { createDrawing } from " + library + ";",
+    'const d = createDrawing({ units: "in" });',
+    'd.text([1, 1], "MAIN", { height: 0.3 });',
+    'd.text([1, 1], "COPY", { height: 0.05 });',
+    'd.block("B", {}, () => d.circle([0, 0], 1));',
+    'd.insert("B", [2, 2]);',
+    'd.layout("A", {paper:"ANSI B"},sheet => {',
+    '  d.text([1,1], "L1", {height: 0.2});',
+    '  d.text([1,1], "L2", {height: 0.2});',
+    "  sheet.viewport([1,1], 8,5, {center: [0,0], ratio: 1});",
+    "});",
+    "const drawing = d.build();",
+    "export default drawing;",
+  ];
+
+  const args = [name, "--input", "module", "--out", "marked", "--drawing-json"];
+  writeFileSync(name, lines.join("\n"));
+  const report = render(args, 0, node);
+  const overlaps = report.diagnostics.filter((d) => d.rule === "text-overlaps-text");
+  assert.ok(overlaps.some((d) => d.layout === "A"));
+  assert.ok(overlaps.some((d) => d.layout === undefined));
+
+  for (const d of overlaps) {
+    assert.equal(d.call.file, name);
+    assert.equal(d.call.line, (d.layout === "A" ? 8 : 3) + d.entity);
+    assert.equal(lines[d.call.line - 1].slice(d.call.column - 1, d.call.column + 3), "text");
+  }
+
+  assert.ok(!readFileSync(report.outputs.drawingJson, "utf8").includes(name));
+  lines.splice(
+    -1,
+    1,
+    "drawing.blocks[0].entities[0].radius = -1;",
+    "drawing.layouts[0].viewports[0].ratio = -1;",
+    "export default drawing;",
+  );
+  writeFileSync(name, lines.join("\n"));
+  const invalid = render(args, 2, node);
+  const block = invalid.diagnostics.find((d) => d.block === "B" && d.entity === 0);
+  const view = invalid.diagnostics.find((d) => d.layout === "A" && d.viewport === 0);
+  assert.equal(block?.call?.line, 5, JSON.stringify(invalid.diagnostics));
+  assert.equal(view?.call?.line, 10, JSON.stringify(invalid.diagnostics));
+}
+
 try {
   const drawing = checkProgram();
+  checkLocations();
   checkModule(drawing);
   console.log(
     "Native drawing program, TypeScript module, diagnostics, timeout and input protection passed",

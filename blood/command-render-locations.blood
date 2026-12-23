@@ -1,0 +1,134 @@
+// Builder calls stay out of saved models and CAD exports. A diagnostic
+// identifies a list and an index in the original drawing, even when the
+// viewer could render only a subset. Visit each referenced list once.
+namespace tsdraft
+
+priv struct RenderSites {
+    spaces: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    targets: Map<str,u64> = Map.new()
+    slots: Vec<u64> = []
+    calls: Vec<str> = [""]
+}
+
+priv fn render_target(d: std.json.DocNode, mut sites: RenderSites) -> u64 {
+    if d.get("call").is_some() || d.get("xref").is_some() { return 0 }
+    let key = "m"
+    if d.get("block") is .Some(b) { key = "b${b.as_str() ?? return 0}" }
+    else if d.get("layout") is .Some(l) { key = "l${l.as_str() ?? return 0}" }
+    let field = ""
+    // A warning about text seen through a viewport names both indices.
+    if cad_field(d,"entity").as_u64() is .Some(i) { field = "e$i" }
+    else if cad_field(d,"viewport").as_u64() is .Some(v) { field = "v$v" }
+    else if d.get("attribute") is .Some(a) { field = "a${a.as_str() ?? return 0}" }
+    else { return 0 }
+    let space = sites.spaces.get_cloned(key) ?? {
+        let id = sites.spaces.len()+1
+        sites.spaces.insert(move key,id)
+        id
+    }
+    let target = "$space/$field"
+    if sites.targets.get_cloned(target) is .Some(i) { return i }
+    let slot = sites.calls.len()
+    sites.targets.insert(move target,slot)
+    sites.calls.push("")
+    slot
+}
+
+priv fn render_site(text: str, cwd: str) -> str {
+    // Read the two trailing components only. A path can contain a colon.
+    if text.len() > 16384 { return "" }
+    let end = text.rfind(":") ?? return ""
+    let start = text[0..end].rfind(":") ?? return ""
+    let line = std.num.parse_u64(text[start+1..end]) ?? return ""
+    let column = std.num.parse_u64(text[end+1..text.len()]) ?? return ""
+    if start==0 || line==0 || column==0 || line>9007199254740991 || column>9007199254740991 { return "" }
+    let call = DxJson {}
+    let file = text[0..start].clone()
+    call.text("file",if file.contains("://") { file } else { shows_path(cwd,file) })
+    call.put("line","$line")
+    call.put("column","$column")
+    call.json()
+}
+
+priv fn render_site_space(space: std.json.DocNode, name: str, cwd: str, mut sites: RenderSites) {
+    let id = sites.spaces.remove(name) ?? return
+    for field in ["entities","viewports","attributes"] {
+        let list = space.get(field) ?? continue
+        if !list.is_array() { continue }
+        let it = list.elems()
+        let i = 0u64
+        while it.next(list) is .Some(n) {
+            let index = i
+            i += 1
+            if n.is_null() { continue }
+            if field == "attributes" {
+                let tag = (n.at(0) ?? continue).as_str() ?? continue
+                let slot = sites.targets.remove("$id/a$tag") ?? continue
+                sites.calls[slot] = render_site((n.at(1) ?? continue).as_str() ?? continue,cwd)
+            } else {
+                let prefix = if field == "entities" { "e" } else { "v" }
+                let slot = sites.targets.remove("$id/$prefix$index") ?? continue
+                sites.calls[slot] = render_site(n.as_str() ?? continue,cwd)
+            }
+        }
+    }
+}
+
+priv fn render_site_items(items: str, raw: str, cwd: str) -> str fails { DrawingError } {
+    let doc = read_document("[$items]")?
+    let warnings = doc.root()
+    let sites = RenderSites {}
+    let it = warnings.elems()
+    while it.next(warnings) is .Some(d) {
+        let slot = render_target(d,mut sites)
+        sites.slots.push(slot)
+    }
+    if sites.targets.len()==0 { return "" }
+    let table = read_document(raw)?
+    let root = table.root()
+    render_site_space(root,"m",cwd,mut sites)
+    for field in ["blocks","layouts"] {
+        let list = root.get(field) ?? continue
+        let prefix = if field=="blocks" { "b" } else { "l" }
+        let scan = list.elems()
+        while scan.next(list) is .Some(n) {
+            if sites.spaces.len()==0 { break }
+            render_site_space(n,"$prefix${cad_str(n,"name")}",cwd,mut sites)
+        }
+    }
+    let out = ""
+    let i = 0u64
+    let scan = warnings.elems()
+    while scan.next(warnings) is .Some(d) {
+        let site = sites.calls[sites.slots[i]]
+        let row = standard_raw(d)
+        if out.len()+site.len()+row.len()+16 > DRAWING_JSON_LIMIT { return "" }
+        if i>0 { out.push(",") }
+        if !site.is_empty() && d.is_object() && d.len()>0 {
+            out.push(row[0..row.len()-1])
+            out.push(",\"call\":$site}")
+        } else { out.push(row) }
+        i += 1
+    }
+    move out
+}
+
+priv fn render_locate(mut report: RenderDiagnostics, raw: str) needs { std.sys.Fs } {
+    if raw.is_empty() || report.items.is_empty() { return }
+    let cwd = std.sys.Fs.resolve(".") ?? return
+    let result = render_site_items(report.items,raw,cwd) ?? return
+    if !result.is_empty() { report.items = move result }
+}
+
+test "diagnostic source takes the original block, viewport or text call" {
+    let raw = "{\"entities\":[null,\"file:a.ts:2:9\"],\"layouts\":[{\"name\":\"P\",\"viewports\":[\"c.ts:3:4\"],\"entities\":[\"t.ts:1:3\"]}],\"blocks\":[{\"name\":\"P\",\"entities\":[\"d.ts:5:6\"],\"attributes\":[[\"A\",\"e.ts:7:8\"]]}]}"
+    let notes = "{\"entity\":1},{\"layout\":\"P\",\"viewport\":0},{\"layout\":\"P\",\"viewport\":0,\"entity\":0},{\"block\":\"P\",\"entity\":0},{\"block\":\"P\",\"attribute\":\"A\"},{\"entity\":0}"
+    let result = render_site_items(notes,raw,"/job")?
+    assert result.contains("\"file\":\"/job/file:a.ts\",\"line\":2,\"column\":9")
+    assert result.contains("\"file\":\"/job/c.ts\"")
+    assert result.contains("\"file\":\"/job/t.ts\"")
+    assert result.contains("\"file\":\"/job/d.ts\"")
+    assert result.contains("\"file\":\"/job/e.ts\"")
+    assert result.ends_with("{\"entity\":0}")
+    assert render_site("file:x:0","/job").is_empty()
+}
