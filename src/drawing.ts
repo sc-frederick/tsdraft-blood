@@ -3764,7 +3764,29 @@ type MakeGeometry = (
   context?: GeometryContext,
 ) => Entity | undefined;
 
+interface DrawingGiven extends StandardGiven {
+  readonly units?: Units;
+  readonly dxf?: string;
+  readonly linetypes?: unknown;
+  readonly pointStyle?: unknown;
+  readonly recordCalls?: boolean;
+}
+
+interface BuilderSettings {
+  readonly units: Units;
+  readonly dxf: DxfVersion;
+  readonly linetypeScale: number;
+  readonly pointStyle?: PointStyle;
+}
+
 interface GeometryMaker {
+  readonly settings?: (options: DrawingGiven) => BuilderSettings | undefined;
+  readonly layer?: (
+    dxf: DxfVersion,
+    requested: string,
+    options: LayerGiven,
+    existing: Layer | undefined,
+  ) => Layer | undefined;
   readonly make: MakeGeometry;
   readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
   readonly calls: readonly Method[];
@@ -4026,12 +4048,28 @@ export class DrawingBuilder<
   readonly #file: FileKeys | undefined;
   #current = "0";
   readonly #geometry: MakeGeometry | undefined;
+  readonly #makeLayer: GeometryMaker["layer"];
   readonly #dimensionProblem: typeof dimensionDrawnProblem;
 
   constructor(options: DrawingOptions<V, S, Z, D> = {}) {
     const geometry = geometryMakers.get(new.target);
     this.#geometry = geometry?.make;
+    this.#makeLayer = geometry?.layer;
     this.#dimensionProblem = geometry?.dimensionDrawnProblem ?? dimensionDrawnProblem;
+    const inFile = fileDefinitionsOf.get(options);
+    const settings = inFile === undefined ? geometry?.settings?.(options) : undefined;
+
+    if (settings) {
+      this.units = settings.units;
+      // SAFETY: the engine checked the requested version V, or its default.
+      this.dxf = settings.dxf as V;
+      this.linetypeScale = settings.linetypeScale;
+      this.#pointStyle = settings.pointStyle;
+      this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
+
+      return;
+    }
+
     const units = options.units ?? "in";
 
     if (!UNITS.includes(units)) throw new Error(`Unknown units: ${JSON.stringify(units)}`);
@@ -4042,7 +4080,6 @@ export class DrawingBuilder<
     }
 
     let standard: Drawn | undefined;
-    const inFile = fileDefinitionsOf.get(options);
 
     try {
       checkOptions("createDrawing", options);
@@ -4413,6 +4450,19 @@ export class DrawingBuilder<
     const twinProblem = layerTwinProblem(requested, this.#audited.get(auditKey) ?? requested);
 
     if (twinProblem) fail("duplicate-layer", twinProblem);
+
+    // The engine prepares a replacement without touching the live layer
+    // table. An edit must also enforce the source file's own definitions.
+    const prepared = this.#file ? undefined : this.#makeLayer?.(this.dxf, requested, o, existing);
+
+    if (prepared) {
+      this.#layers.set(key, prepared);
+
+      if (!this.#audited.has(auditKey)) this.#audited.set(auditKey, prepared.name);
+
+      return prepared;
+    }
+
     // SAFETY: `layerColorProblem` refuses a value of any type that is not a color index.
     const color = (o.color as number | undefined) ?? existing?.color ?? 7;
     const colorProblem = layerColorProblem(color);

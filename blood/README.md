@@ -613,7 +613,10 @@ disk access and engine startup.
 - **Authoring and checks** include the [typed builder](builder.blood), [model
   validation](model.blood), [lint](lint.blood), [standards](standard.blood),
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
-  JS retains live call sites, object identity and callbacks.
+  The [npm builder](author-api.mjs) sends plain drawing settings, layer
+  changes and geometry to Blood as it draws. JS retains live call sites,
+  object identity and callbacks. It also resolves standards and inline
+  linetype definitions for the live builder.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test

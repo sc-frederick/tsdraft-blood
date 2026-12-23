@@ -5,7 +5,7 @@ import { DrawingBuilder as StandardBuilder, registerGeometry } from "../src/draw
 import { isNumber, isObjectOrArray, isString } from "../src/guards.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { dimensionRules } from "./dimension-api.mjs";
-import { isProxy, readBytes } from "./dwg-snapshot.mjs";
+import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 
 const prototypes = new WeakSet();
@@ -213,8 +213,31 @@ export function authorAPI(call) {
     }
   }
 
+  // Only inspect data records. Accessors and proxies must be read exactly
+  // as the public constructor or layer method would read them.
+  function record(request) {
+    if (!isProxy) return;
+    const input = plainBytes(request, 16384);
+
+    if (!input) return;
+    const reply = requestBytes(call, "tsdraft_author", input, 512, 65536);
+
+    if (reply) return JSON.parse(decoder.decode(reply));
+  }
+
   prototypes.add(DrawingBuilder.prototype);
   registerGeometry(DrawingBuilder, {
+    settings(options) {
+      if (!isProxy) return;
+
+      if (field(options, "standard") !== undefined || field(options, "linetypes") !== undefined)
+        return;
+
+      return record({ op: "begin", options });
+    },
+    layer(dxf, layer, options, existing) {
+      return record({ op: "layer", dxf, layer, options, ...(existing && { existing }) });
+    },
     make,
     ...dimensionRules(call),
     calls: [createDrawing, DrawingBuilder],

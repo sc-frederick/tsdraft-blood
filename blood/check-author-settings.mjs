@@ -1,0 +1,168 @@
+// A live drawing keeps its own names and call locations. Check each completed
+// record separately so a silent reference retry cannot make this pass.
+import assert from "node:assert/strict";
+import * as reference from "../src/index.ts";
+import { authorAPI } from "./author-api.mjs";
+
+export function checkAuthorSettings(call) {
+  const replies = [];
+
+  const api = authorAPI((...args) => {
+    const result = call(...args);
+
+    if (args[0] === "tsdraft_author" && args[1][0] === 123 && result?.length > 4) {
+      replies.push(JSON.parse(new TextDecoder().decode(args[1])).op);
+    }
+
+    return result;
+  });
+
+  function start(options) {
+    const a = reference.createDrawing(options);
+    const b = api.createDrawing(options);
+    assert.equal(replies.pop(), "begin");
+    assert.deepEqual(b.build(), a.build());
+    assert.equal(JSON.stringify(b.build()), JSON.stringify(a.build()));
+
+    return [a, b];
+  }
+
+  function layer([a, b], name, options) {
+    const before = b.build();
+    const old = JSON.stringify(before);
+    a.layer(name, options);
+    assert.equal(b.layer(name, options), b);
+    assert.equal(replies.pop(), "layer", name + JSON.stringify(options));
+    assert.deepEqual(b.build(), a.build());
+    assert.equal(JSON.stringify(b.build()), JSON.stringify(a.build()));
+    assert.equal(JSON.stringify(before), old, "earlier snapshot changed");
+  }
+
+  start();
+
+  for (const units of ["in", "ft", "mm", "cm", "m"]) {
+    for (const dxf of ["R12", "R2018"]) {
+      const pair = start({ units, dxf, recordCalls: false, linetypeScale: 1 });
+      layer(pair, "A-WALL", { color: 5 });
+      layer(pair, "a-wall", {
+        lineweight: "Default",
+        linetype: "cOnTinuous",
+        off: false,
+        plot: true,
+      });
+      layer(pair, "0", { color: 255 });
+    }
+  }
+
+  for (const size of [undefined, 0.000001, 0.01234567891234567, { percent: 7.5 }]) {
+    const pointStyle = { square: true, circle: false, figure: "cross", ...(size && { size }) };
+
+    const pair = start({
+      dxf: "R2018",
+      linetypeScale: 1.2345678912345,
+      recordCalls: true,
+      pointStyle,
+    });
+
+    pointStyle.circle = true;
+
+    if (size?.percent !== undefined) size.percent = 9;
+
+    assert.equal(pair[1].build().pointStyle.circle, false);
+    assert.deepEqual(pair[1].build(), pair[0].build());
+    layer(pair, "Fläche", {
+      color: 1,
+      off: true,
+      frozen: true,
+      locked: true,
+      plot: false,
+      lineweight: 0.25,
+    });
+    layer(pair, "FLÄCHE", { color: 2, locked: false });
+    layer(pair, "Fläche", { frozen: false, off: false, plot: true, lineweight: "Default" });
+    layer(pair, "zero", { lineweight: -0 });
+  }
+
+  const [a, b] = start({ units: "mm" });
+
+  for (const d of [a, b]) {
+    d.linetype({ name: "Dash", description: "dash", pattern: [2, -1] });
+    d.layer("Pipe", { linetype: "Dash", plot: false });
+  }
+
+  assert.deepEqual(replies, []);
+  layer([a, b], "PIPE", { color: 7, locked: true });
+  layer([a, b], "pipe", { linetype: "Continuous", plot: true });
+
+  function failure(make) {
+    try {
+      make();
+    } catch (error) {
+      return [error.name, error.message];
+    }
+
+    assert.fail("expected a refusal");
+  }
+
+  for (const options of [
+    { units: "yd" },
+    { dxf: "R14" },
+    { units: "in", bad: undefined },
+    { discipline: "A" },
+    { linetypeScale: 0 },
+    { linetypeScale: 1e100 },
+    { linetypeScale: 1e-8 },
+    { linetypeScale: 4, dxf: "R12" },
+    { pointStyle: { figure: "tick" }, dxf: "R12" },
+    { pointStyle: { figure: "dot", circle: 1 } },
+    { pointStyle: { figure: "fine" } },
+    { pointStyle: { figure: "none", size: { percent: 1, extra: undefined } } },
+  ]) {
+    assert.deepEqual(
+      failure(() => api.createDrawing(options)),
+      failure(() => reference.createDrawing(options)),
+    );
+  }
+
+  for (const [name, options] of [
+    ["0", { frozen: true }],
+    ["Pipe", { color: 0 }],
+    ["Pipe", { linetype: "Bad type" }],
+    ["Pipe", { plot: "true" }],
+    ["Pipe", { lineweight: 0.17 }],
+    ["Pipe", { color: 257 }],
+  ]) {
+    assert.deepEqual(
+      failure(() => b.layer(name, options)),
+      failure(() => a.layer(name, options)),
+    );
+    assert.deepEqual(b.build(), a.build());
+  }
+
+  // No eager reads at the boundary. A getter sees the same call count even
+  // if the record cannot go through a JSON request.
+  function observed(engine) {
+    const fields = [];
+
+    const d = engine.createDrawing({
+      get units() {
+        fields.push("units");
+
+        return "ft";
+      },
+    });
+
+    d.layer("Pipe", {
+      get color() {
+        fields.push("color");
+
+        return 5;
+      },
+    });
+
+    return [fields, d.build()];
+  }
+
+  assert.deepEqual(observed(api), observed(reference));
+  assert.deepEqual(replies, []);
+}
