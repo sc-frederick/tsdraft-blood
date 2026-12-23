@@ -177,21 +177,22 @@ pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
 priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { DrawingError } {
     let paper = plot_begin(mut p,picture,limit)?
     let raw = std.mem.replace(mut p.content_buffer,std.bytes.Bytes.new())
+    raw.clear()
     let page = p.pages.len() + 1
     let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
     let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
     // Pairing only reuses a retained buffer. Skip the trace on larger sheets.
     if capacity > PLOT_RETAIN { p.w.capture = false }
-    // Only the prefix written since resetting w.at is emitted. Bound
-    // the slice by this sheet even when the previous one was larger.
-    if raw.len() < capacity { raw.resize(capacity, 0) }
-    page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
+    // The budget includes the eight bytes ahead of the host's stream.
+    // A sheet seldom takes half the length of its SVG.
+    p.w.limit = capacity - 8
+    raw.reserve(picture.len()/2)
+    page_content(mut p.w, mut raw, picture[paper.body..picture.len()], paper.matrix) catch {
         PageError {} => { fail plot_vector_error(page,paper) }
     }
-    if p.w.at > capacity { fail drawing_error("Vector stream for sheet $page is too large") }
-    let end = p.w.at
-    plot_commit(mut p,paper,raw.view_range(8,end),b"")?
-    if raw.len() <= PLOT_RETAIN { p.content_buffer = move raw }
+    if raw.len() > p.w.limit { fail drawing_error("Vector stream for sheet $page is too large") }
+    plot_commit(mut p,paper,raw.view_of(),b"")?
+    if p.w.capture || raw.cap() <= PLOT_RETAIN { p.content_buffer = move raw }
 }
 
 priv fn plot_vector_error(page: u64, paper: PlotSheet) -> DrawingError {
@@ -209,7 +210,6 @@ priv fn plot_begin(mut p: Plotter, picture: [u8], limit: u64) -> PlotSheet fails
     let page = p.pages.len() + 1
     let paper = plot_sheet(picture) ?? { fail drawing_error("Expected a tsdraft layout SVG for sheet $page") }
     let resources = p.reserve()
-    p.w.at = 8
     p.w.pen = PagePen {}
     p.w.resources.clear()
     p.w.shadings.clear()
@@ -337,4 +337,22 @@ test "only internally drawn sheets can exceed the external SVG limit" {
         DrawingError { message } => { assert message.contains("256 MiB of generated SVG") }
     }
     assert full.failed
+}
+
+test "a sheet writes up to three times its own length" {
+    // Arcs outgrow their markup. Spaces bring the markup up to its stream.
+    let head = "<svg data-picture=\"3\" data-layout=\"A\" data-paper=\"ANSI A\" viewBox=\"0 -8 11 8\"><path stroke=\"#880000\" d=\"M 1 0"
+    for i in 0..150 { head.push(" A 1 1 0 1 1 ${i % 2} 1") }
+    head.push("\"/>")
+    let full = Plotter {}
+    full.sheet("$head${std.text.repeat(" ",40000)}</svg>")?
+    let least = (full.content_buffer.len() + 8 + 2) / 3
+    assert least > head.len() + 6 && least > 2731
+    for (length, fits) in [(least, true), (least - 1, false)] {
+        let p = Plotter {}
+        let ok = true
+        p.sheet("$head${std.text.repeat(" ",length - head.len() - 6)}</svg>") catch { DrawingError { .. } => { ok = false } }
+        assert ok == fits
+        if fits { assert std.bytes.eq(p.content_buffer.view_of(), full.content_buffer.view_of()) }
+    }
 }

@@ -42,9 +42,37 @@ priv fn PathCursor.number(mut c: PathCursor, data: [u8]) -> f64 fails { PathErro
     value
 }
 
+// One command, or a plain decimal, and the single separator after it.
+// Anything else is left to token().
+@inline
+priv fn path_letter(mut c: PathCursor, data: [u8]) -> u8 fails { PathError } {
+    let next = c.read + 1
+    if next + 1 < data.len() && data[next] == ' ' && data[next+1] > ',' && data[c.read] > ',' {
+        c.read = next + 1
+        return data[next-1]
+    }
+    let token = c.token(data)?
+    if token.len() != 1 { fail PathError {} }
+    token[0]
+}
+
+@inline
+priv fn path_plain(mut c: PathCursor, data: [u8]) -> f64 fails { PathError } {
+    let n = page_plain_number(data, c.read)
+    if n.end != 0 {
+        if n.end == data.len() { c.read = n.end; return n.value }
+        let mark = data[n.end]
+        if (mark == ' ' || mark == ',') && n.end + 1 < data.len() && data[n.end+1] > ',' {
+            c.read = n.end + 1
+            return n.value
+        }
+    }
+    c.number(data)?
+}
+
 priv fn PathCursor.point(mut c: PathCursor, data: [u8]) -> PathPoint fails { PathError } {
-    let x = c.number(data)?
-    PathPoint { x, y: c.number(data)? }
+    let x = path_plain(mut c, data)?
+    PathPoint { x, y: path_plain(mut c, data)? }
 }
 
 priv fn PathCursor.command(mut c: PathCursor, mut out: [u8], kind: u8) fails { PathError } {
@@ -146,23 +174,27 @@ priv fn PathCursor.curves(mut c: PathCursor, mut out: [u8], e: PathEllipse, from
     if radius > 1e6 { fail PathError {} }
     let error = radius * 0.000273
     let quarter = std.f64.PI / 2.0
-    let limit = quarter * std.f64.min(1.0, ((0.072 - 0.001) / error).pow(1.0 / 6.0))
+    // The root of more than one is at least one.
+    let room = (0.072 - 0.001) / error
+    let limit = if room > 1.001 { quarter } else { quarter * std.f64.min(1.0, room.pow(1.0 / 6.0)) }
     let n = (delta.abs() / (if limit > 0.0 { limit } else { quarter }) - 1e-9).ceil()
     if !n.is_finite() || n > 4096.0 { fail PathError {} }
     let count = std.f64.max(1.0, n).to_u64()
     let step = delta / count.to_f64()
     let k = (4.0 / 3.0) * js_tan(step / 4.0)
+    let sa = js_sin(from + step * 0.0)
+    let ca = js_cos(from + step * 0.0)
     for i in 0..count {
-        let a = from + step * i.to_f64()
         let b = from + step * (i + 1).to_f64()
-        let sa = js_sin(a)
-        let ca = js_cos(a)
         let sb = js_sin(b)
         let cb = js_cos(b)
         c.command(mut out, 'C')?
         c.write(mut out, e.at(ca - k * sa, sa + k * ca))?
         c.write(mut out, e.at(cb + k * sb, sb - k * cb))?
         c.write(mut out, if i + 1 == count { end ?? e.at(cb, sb) } else { e.at(cb, sb) })?
+        // One segment ends at the angle where the next begins.
+        sa = sb
+        ca = cb
     }
 }
 
@@ -174,9 +206,7 @@ priv fn PathCursor.parse(mut c: PathCursor, data: [u8], mut out: [u8], points: b
         let kind = if points {
             if c.read == 0 { 'M' } else { 'L' }
         } else {
-            let token = c.token(data)?
-            if token.len() != 1 { fail PathError {} }
-            token[0]
+            path_letter(mut c, data)?
         }
         if kind == 'M' || kind == 'L' {
             at = c.point(data)?
@@ -257,6 +287,20 @@ test "path arcs use exact endpoints and reset after close" {
     assert std.f64.from_bits(std.bytes.load_u64_le(out, 69)) == 0.0
     assert std.f64.from_bits(std.bytes.load_u64_le(out, 77)) == 1.0
     for i in 0..out.len() { assert path(data, mut out[0..i]) == 0 }
+}
+
+test "each curve of an arc starts at the angle where the last one ended" {
+    let data = b"D\x00\x00\x00\x00\x00\x00\xf0\x3fM 1 0 A 1 1 0 0 1 -1 0"
+    let out = [0u8; 256]
+    // A move, the rotation, then two curves of six numbers.
+    let end = path(data, mut out).to_u64()
+    let k = 0.5522847498307933f64
+    let expected: Vec<f64> = [1.0, k, k, 1.0, 0.0, 1.0, -k, 1.0, -1.0, k, -1.0, 0.0]
+    for i in 0..12u64 {
+        let at = end - 98 + 1 + i * 8 + (if i > 5 { 1u64 } else { 0 })
+        assert (std.f64.from_bits(std.bytes.load_u64_le(out, at)) - expected[i]).abs() < 1e-14
+    }
+    assert out[end-98] == 'C' && out[end-49] == 'C'
 }
 
 test "path points and invalid tokens" {

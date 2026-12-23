@@ -25,6 +25,69 @@ priv fn pdf_coord(mut out: [u8], start: u64, value: f64) -> u64 {
     at
 }
 
+// Two numbers below 10000, one in each half: a byte for each of their four
+// decimal digits, the thousands first in memory.
+@inline(always)
+@overflow(wrap)
+priv fn pdf_digits(x: u64) -> u64 {
+    let hundreds = ((x * 5243) >> 19) & 0x0000007f0000007f
+    let pairs = hundreds | ((x - hundreds * 100) << 16)
+    let tens = ((pairs * 103) >> 10) & 0x000f000f000f000f
+    tens | ((pairs - tens * 10) << 8)
+}
+
+// Round a scaled magnitude below 2^52 as fixed_magnitude does.
+@inline(always)
+priv fn pdf_rounded(size: f64, scale: f64) -> i64 {
+    let scaled = size * scale
+    let n = scaled.to_i64()
+    let part = scaled - n.to_f64()
+    if part == 0.5 { return fixed_magnitude(size, scale).to_i64() }
+    if part > 0.5 { n + 1 } else { n }
+}
+
+// The characters of a coordinate below 9999 points, in one word.
+@derive(Copy)
+priv struct PdfShort {
+    text: u64
+    length: u64
+    minus: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pdf_short(value: f64) -> PdfShort {
+    let n = pdf_rounded(value.abs(), 1000.0).to_u64()
+    let whole = n / 1000
+    let digits = pdf_digits(whole | ((n - whole * 1000) << 32))
+    // Keep the last digit of a zero.
+    let skip = (digits | 0x01000000).trailing_zeros() & 24
+    // The unused thousands place of the decimals holds the point. Without
+    // decimals it and their zeros count for nothing.
+    let characters = digits | 0x3030302e30303030
+    PdfShort {
+        text: ((characters & 0xffffffff) >> skip) | ((characters >> 32) << (32 - skip))
+        length: 8 - (skip >> 3) - (std.num.min(digits.leading_zeros(), 32) >> 3)
+        minus: value < 0.0 && n != 0
+    }
+}
+
+// A coordinate for a page being built. The bytes past its end are dropped.
+@inline
+priv fn pdf_push_coord(mut out: std.bytes.Bytes, value: f64) {
+    if value.abs() < 9999.0 {
+        let short = pdf_short(value)
+        if short.minus { out.push_byte('-') }
+        let end = out.len() + short.length
+        out.push_u64_le(short.text)
+        out.truncate(end)
+        return
+    }
+    let room = [0u8; 32]
+    let end = pdf_coord(mut room, 0, value)
+    out.push_bytes(room[0..end])
+}
+
 // Each record starts with a literal operator or a zero and a u32-sized
 // sequence of bytes for the other operators, already including its newline.
 @export("tsdraft_operators")
@@ -85,4 +148,27 @@ test "PDF coordinates preserve exact binary ties and interleaved lines" {
     assert std.bytes.eq(out[0..expected.len()], expected)
     assert pdf_operators(data, mut out[0..expected.len()-1]) == 0
     assert pdf_operators(data.view_of()[0..data.len()-1], mut out) == 0
+}
+
+test "a page coordinate has the characters of the full writer" {
+    // Half-thousandth ties, both ends of the quick range and each digit count.
+    let values: Vec<f64> = [0.0, 0.0004, 0.0005, 0.0015, 0.9995, 1.0, 9.9995, 99.9995, 999.9995, 9998.9995, 9998.99999,
+        9999.0, 9999.9995, 10000.0, 1234567.8915, 999999999999999.0, 1e-300]
+    for i in 0..3000u64 {
+        values.push(i.to_f64() / 2000.0)
+        values.push((i * 104729 % 9999000).to_f64() / 1000.0)
+        values.push((i * 7919 % 160000).to_f64() / 16.0)
+    }
+    let room = [0u8; 64]
+    let out = std.bytes.Bytes.new()
+    for size in values {
+        for value in [size, -size] {
+            out.clear()
+            out.push_byte(' ')
+            pdf_push_coord(mut out, value)
+            let end = pdf_coord(mut room, 1, value)
+            room[0] = ' '
+            assert std.bytes.eq(out.view_of(), room[0..end])
+        }
+    }
 }

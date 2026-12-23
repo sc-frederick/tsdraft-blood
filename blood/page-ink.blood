@@ -17,6 +17,9 @@ priv struct PageGroup {
     fill: u64 = 0
     width: f64 = 1.0
     layer: u64 = 0
+    // The matrix's pen and curve factors, negative until they are needed.
+    scale: f64 = -1.0
+    stretch: f64 = -1.0
     saved: bool = false
     opacity: u64 = 0
     start: u64 = 0
@@ -24,7 +27,11 @@ priv struct PageGroup {
 }
 
 priv struct PageWriter {
-    at: u64 = 8
+    // The most operator bytes one sheet may write.
+    limit: u64 = 268435456
+    // The last color read and its seven characters, at first no such text.
+    color: u32 = 0
+    color_text: u64 = 0x100000000
     pen: PagePen = PagePen {}
     next: u32 = 1
     faces: [u32; 6] = [0u32; 6]
@@ -61,9 +68,9 @@ priv fn page_face_number(mut w: PageWriter, index: u64) -> u32 {
     id
 }
 
-priv fn page_close(mut w: PageWriter, mut out: [u8]) {
+priv fn page_close(mut w: PageWriter, mut out: std.bytes.Bytes) {
     if w.open != 0 {
-        w.at = pdf_put(mut out, w.at, b"EMC\n")
+        out.push_bytes(b"EMC\n")
         w.open = 0
     }
 }
@@ -83,7 +90,7 @@ priv fn page_layer_number(mut w: PageWriter, name: str) -> u32 fails { PageError
     number
 }
 
-priv fn page_mark(mut w: PageWriter, mut out: [u8], data: [u8], span: u64) fails { PageError } {
+priv fn page_mark(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], span: u64) fails { PageError } {
     if span == w.open { return }
     if span != 0 && w.open != 0 && std.bytes.eq(page_bytes(data, span), page_bytes(data, w.open)) { return }
     page_close(mut w, mut out)
@@ -94,9 +101,9 @@ priv fn page_mark(mut w: PageWriter, mut out: [u8], data: [u8], span: u64) fails
     let name = page_str(raw)?
     let number = page_layer_number(mut w,name)?
     w.open = span
-    w.at = pdf_put(mut out, w.at, b"/OC /oc")
+    out.push_bytes(b"/OC /oc")
     page_reference(mut w, mut out, number)
-    w.at = pdf_put(mut out, w.at, b" BDC\n")
+    out.push_bytes(b" BDC\n")
 }
 
 priv fn page_color(data: [u8], span: u64) -> u32 fails { PageError } {
@@ -117,7 +124,23 @@ priv fn page_color(data: [u8], span: u64) -> u32 fails { PageError } {
     color
 }
 
-priv fn page_rgb(mut w: PageWriter, mut out: [u8], value: u32, stroke: bool) {
+// Most marks repeat the color before them. Its first and last four
+// characters overlap in the middle one.
+@inline
+priv fn page_ink(mut w: PageWriter, data: [u8], span: u64) -> u32 fails { PageError } {
+    if span == 0 { return PAGE_NONE }
+    let raw = page_bytes(data, span)
+    if raw.len() != 7 { return page_color(data, span)? }
+    let text = std.bytes.load_u32_le(raw, 0).to_u64() | (std.bytes.load_u32_le(raw, 3).to_u64() << 32)
+    if text == w.color_text { return w.color }
+    let color = page_color(data, span)?
+    w.color_text = text
+    w.color = color
+    color
+}
+
+@inline
+priv fn page_rgb(mut w: PageWriter, mut out: std.bytes.Bytes, value: u32, stroke: bool) {
     if value == PAGE_NONE { return }
     if stroke {
         if value == w.pen.stroke { return }
@@ -126,51 +149,94 @@ priv fn page_rgb(mut w: PageWriter, mut out: [u8], value: u32, stroke: bool) {
         if value == w.pen.fill { return }
         w.pen.fill = value
     }
+    page_rgb_operator(mut out, value, stroke)
+}
+
+priv fn page_rgb_operator(mut out: std.bytes.Bytes, value: u32, stroke: bool) {
     for shift in [16u32, 8, 0] {
         let c = (value >> shift) & 255
-        if c == 0 { w.at = pdf_put(mut out, w.at, b"0 ") }
-        else if c == 255 { w.at = pdf_put(mut out, w.at, b"1 ") }
+        if c == 0 { out.push_bytes(b"0 ") }
+        else if c == 255 { out.push_bytes(b"1 ") }
         else {
             // The nearest ten-thousandth. No half tie is possible with divisor 255.
             let n = (10000 * c + 127) / 255
-            w.at = pdf_put(mut out, w.at, b"0.")
+            out.push_bytes(b"0.")
             let place: u32 = 1000
             while n > 0 {
-                if w.at < out.len() { out[w.at] = 48 + (n / place).to_u8() }
-                w.at += 1
+                out.push_byte(48 + (n / place).to_u8())
                 n %= place
                 place /= 10
             }
-            w.at = pdf_put(mut out, w.at, b" ")
+            out.push_bytes(b" ")
         }
     }
-    w.at = pdf_put(mut out, w.at, if stroke { b"RG\n" } else { b"rg\n" })
+    out.push_bytes(if stroke { b"RG\n" } else { b"rg\n" })
 }
 
-priv fn page_width(mut w: PageWriter, mut out: [u8], v: f64) fails { PageError } {
+priv fn page_width(mut w: PageWriter, mut out: std.bytes.Bytes, v: f64) fails { PageError } {
     if !(v.abs() < 4503599627370.496) { fail PageError {} }
     let width = fixed_magnitude(v.abs(), 1000.0)
     if width == w.pen.width { return }
     w.pen.width = width
-    w.at = pdf_coord(mut out, w.at, v)
-    w.at = pdf_put(mut out, w.at, b" w\n")
+    pdf_push_coord(mut out, v)
+    out.push_bytes(b" w\n")
 }
 
-priv fn page_coordinate(mut w: PageWriter, mut out: [u8], value: f64) fails { PageError } {
+@inline
+priv fn page_coordinate(mut out: std.bytes.Bytes, value: f64) fails { PageError } {
     if !(value.abs() < 1e15) { fail PageError {} }
-    w.at = pdf_coord(mut out, w.at, value)
+    pdf_push_coord(mut out, value)
 }
 
-priv fn page_point(mut w: PageWriter, mut out: [u8], m: PageMatrix, x: f64, y: f64, op: [u8]) fails { PageError } {
+// Up to three characters to write at once, with their count on top.
+priv const PAGE_NEXT: u32 = 0x01000020
+priv const PAGE_MOVE: u32 = 0x030a6d20
+priv const PAGE_LINE: u32 = 0x030a6c20
+priv const PAGE_CURVE: u32 = 0x030a6320
+priv const PAGE_STROKE: u32 = 0x02000a53
+priv const PAGE_FILL: u32 = 0x02000a66
+priv const PAGE_FILL_EVEN: u32 = 0x030a2a66
+priv const PAGE_BOTH: u32 = 0x02000a42
+priv const PAGE_BOTH_EVEN: u32 = 0x030a2a42
+
+@inline(always)
+priv fn page_operator(mut out: std.bytes.Bytes, op: u32) {
+    let end = out.len() + (op >> 24).to_u64()
+    out.push_u32_le(op)
+    out.truncate(end)
+}
+
+@inline
+priv fn page_point(mut w: PageWriter, mut out: std.bytes.Bytes, m: PageMatrix, x: f64, y: f64, op: u32) fails { PageError } {
     let p = page_apply(m, x, y)
     if w.paint.tracing || !w.paint.boxes.is_empty() {
         let pad = w.paint.pad
         page_grow(mut w.paint,p.x,p.y,pad)
     }
-    page_coordinate(mut w, mut out, p.x)?
-    w.at = pdf_put(mut out, w.at, b" ")
-    page_coordinate(mut w, mut out, p.y)?
-    w.at = pdf_put(mut out, w.at, op)
+    if p.x.abs() < 9999.0 && p.y.abs() < 9999.0 {
+        // At most nine characters each, the space and the operator.
+        let across = pdf_short(p.x)
+        let up = pdf_short(p.y)
+        let room = [0u8; 32]
+        room[0] = '-'
+        let at: u64 = if across.minus { 1 } else { 0 }
+        std.bytes.store_u64_le_slice(mut room, at, across.text)
+        at += across.length
+        room[at] = ' '
+        room[at+1] = '-'
+        at += if up.minus { 2 } else { 1 }
+        std.bytes.store_u64_le_slice(mut room, at, up.text)
+        at += up.length
+        std.bytes.store_u32_le_slice(mut room, at, op)
+        let end = out.len() + at + (op >> 24).to_u64()
+        out.push_bytes(room)
+        out.truncate(end)
+        return
+    }
+    page_coordinate(mut out, p.x)?
+    out.push_byte(' ')
+    page_coordinate(mut out, p.y)?
+    page_operator(mut out, op)
 }
 
 priv fn page_child(parent: PageGroup, data: [u8], t: PageTag) -> PageGroup fails { PageError } {
@@ -179,11 +245,13 @@ priv fn page_child(parent: PageGroup, data: [u8], t: PageTag) -> PageGroup fails
     child.opacity = 0
     if t.transform != 0 {
         child.matrix = page_compose(parent.matrix, page_transform(page_bytes(data, t.transform))?)
+        child.scale = -1.0
+        child.stretch = -1.0
     }
     if t.stroke != 0 { child.stroke = t.stroke }
     if t.fill != 0 { child.fill = t.fill }
     if t.pen != 0 {
-        child.width = page_number(page_bytes(data, t.pen))?
+        child.width = page_field(data, t.pen)?
         if child.width < 0.0 { fail PageError {} }
     }
     if t.layer != 0 { child.layer = t.layer }
@@ -192,7 +260,7 @@ priv fn page_child(parent: PageGroup, data: [u8], t: PageTag) -> PageGroup fails
 
 test "page pens compare the written width and preserve layer order" {
     let w = PageWriter {}
-    let out = [0u8; 150]
+    let out = std.bytes.Bytes.new()
     let a = b"XXLAYERONE"
     page_mark(mut w, mut out, a, page_span(2,7))?
     page_rgb(mut w, mut out, 0x7f00ff, true)
@@ -200,6 +268,6 @@ test "page pens compare the written width and preserve layer order" {
     page_width(mut w, mut out, 0.0631)?
     page_mark(mut w, mut out, a, page_span(7,10))?
     page_close(mut w, mut out)
-    assert std.bytes.eq(out[8..w.at], b"/OC /oc1 BDC\n0.498 0 1 RG\n0.063 w\nEMC\n/OC /oc2 BDC\nEMC\n")
+    assert std.bytes.eq(out.view_of(), b"/OC /oc1 BDC\n0.498 0 1 RG\n0.063 w\nEMC\n/OC /oc2 BDC\nEMC\n")
     assert w.layers.len() == 2 && w.resources.len() == 16
 }
