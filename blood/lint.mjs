@@ -2,10 +2,10 @@ import { callOf } from "../src/callsite.ts";
 import { lintContext } from "./lint-context.mjs";
 import { drawingBytes, drawingLimit, isProxy, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
-import { isRecord, isString } from "../src/guards.ts";
+import { isObjectOrArray, isPlainRecord, isRecord, isString } from "../src/guards.ts";
 import { DrawingError, lint } from "../src/lint.ts";
 import { lintDWG } from "../src/write/dwg/to-dwg.ts";
-import { modelAPI } from "./model.mjs";
+import { fromJSON as readJSON } from "../src/json.ts";
 import { originalFaces } from "./paragraph-faces.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -20,6 +20,7 @@ export function located(drawing, diagnostics, unique = false) {
   let layouts, blocks;
   const attributes = new Map();
   const ambiguous = Symbol();
+  const capped = unique && diagnostics.some((d) => d.rule === "check-capped");
 
   // Different definitions may have the same label but different recorded
   // calls. A live reader must defer if the report cannot identify the list.
@@ -28,7 +29,11 @@ export function located(drawing, diagnostics, unique = false) {
 
     for (const [i, item] of list.entries()) {
       const name = item?.[field];
-      map.set(name, unique && map.has(name) ? ambiguous : field === "tag" ? i : item);
+
+      if (field === "tag") {
+        if (!unique || !map.has(name)) map.set(name, { first: i, duplicates: [], next: 0 });
+        else map.get(name).duplicates.push(i);
+      } else map.set(name, unique && map.has(name) ? ambiguous : item);
     }
 
     return map;
@@ -57,11 +62,21 @@ export function located(drawing, diagnostics, unique = false) {
     else if (item.viewport !== undefined) call = callOf(space.viewports, item.viewport);
     else if (item.attribute !== undefined && space.attributes) {
       if (!attributes.has(space)) attributes.set(space, indexed(space.attributes, "tag"));
-      const index = attributes.get(space).get(item.attribute);
+      const tag = attributes.get(space).get(item.attribute);
 
-      if (index === ambiguous) return;
+      if (!tag) continue;
+      let index = tag.first;
 
-      if (index !== undefined) call = callOf(space.attributes, index);
+      // A complete duplicate-tag report visits every definition after
+      // the first in order. Other rules cannot identify which one failed.
+      if (tag.duplicates.length) {
+        if (capped || item.rule !== "duplicate-attribute") return;
+        index = tag.duplicates[tag.next++];
+
+        if (index === undefined) return;
+      }
+
+      call = callOf(space.attributes, index);
     }
 
     if (call) item.call = call;
@@ -145,14 +160,88 @@ const fieldsByKind = new Map([
   ["insert", ["id", "view", "color", "transparency", "scale", "rotation", "attributes"]],
 ]);
 
-function liveBytes(drawing) {
+// Sharing a list can change the repeated work charged by lint and by
+// extents. Only expand a small drawing where every occurrence fits well
+// inside the base 500,000-unit allowance. Count occurrences, not identities.
+// There is no branching insert tree within these block definitions, and
+// no list or string long enough to trigger the large-list or text charges.
+function smallDrawing(drawing, options) {
+  if (
+    options !== undefined &&
+    (isProxy(options) || !isPlainRecord(options) || Object.keys(options).length)
+  )
+    return;
+  const input = plainBytes(drawing, 24 * 1024);
+
+  if (!input || !isRecord(drawing)) return;
+
+  let objects = 512;
+
+  function short(value, depth) {
+    if (isString(value)) return value.length <= 128;
+
+    if (!isObjectOrArray(value)) return true;
+
+    if (depth > 12 || --objects < 0) return false;
+    const keys = Object.keys(value);
+
+    return (
+      keys.length < 64 && keys.every((key) => key.length <= 128 && short(value[key], depth + 1))
+    );
+  }
+
+  if (!short(drawing, 0)) return;
+  const { entities, layouts = [], blocks = [], textStyles = [], dimensionStyles = [] } = drawing;
+
+  if (
+    !Array.isArray(entities) ||
+    !Array.isArray(layouts) ||
+    !Array.isArray(blocks) ||
+    blocks.length > 8
+  )
+    return;
+  let placed = entities.length;
+
+  for (const sheet of layouts) {
+    if (!isRecord(sheet) || !Array.isArray(sheet.entities)) return;
+    placed += sheet.entities.length;
+  }
+
+  if (placed > 64) return;
+
+  let definitions = 0;
+
+  for (const block of blocks) {
+    if (!isRecord(block) || !Array.isArray(block.entities)) return;
+    const attributes = block.attributes ?? [];
+
+    if (!Array.isArray(attributes)) return;
+    definitions += block.entities.length + attributes.length;
+
+    if (definitions > 16) return;
+    let inserts = 0;
+
+    for (const entity of block.entities) {
+      if (!isRecord(entity) || entity.kind === "table") return;
+
+      if (entity.kind === "insert" && ++inserts > 1) return;
+    }
+  }
+
+  // These two lists can carry reader-only metrics outside their JSON.
+  if (drawingBytes({ textStyles, dimensionStyles })) return input;
+}
+
+function liveBytes(drawing, options) {
   // Revisit keys only when the host can exclude proxies, and only after
   // the bounded snapshot has verified all descriptors, including omissions.
   if (!isProxy) return drawingBytes(drawing);
   const stats = {};
   const input = drawingBytes(drawing, { dictionaries: true, omitUndefined: true, stats });
 
-  if (!input || !stats.omitted) return input;
+  if (!input) return smallDrawing(drawing, options);
+
+  if (!stats.omitted) return input;
 
   if (!isRecord(drawing)) return;
   let left = stats.omitted;
@@ -188,8 +277,6 @@ function liveBytes(drawing) {
 }
 
 export function lintAPI(call) {
-  const model = modelAPI(call);
-
   function native(input, options, drawing, strict = false) {
     if (!input || !originalFaces()) return;
 
@@ -246,7 +333,7 @@ export function lintAPI(call) {
     },
 
     lint(drawing, options) {
-      const result = native(liveBytes(drawing), options, drawing);
+      const result = native(liveBytes(drawing, options), options, drawing);
 
       if (result) return located(drawing, result, true) ?? lint(drawing, options);
 
@@ -260,11 +347,13 @@ export function lintAPI(call) {
     },
 
     lintDWG(drawing) {
-      const result = dwg(drawingBytes(drawing));
+      const result = dwg(liveBytes(drawing));
 
       if (!result) return lintDWG(drawing);
 
-      return result.calls ? located(drawing, result.issues) : result.issues;
+      if (!result.calls) return result.issues;
+
+      return located(drawing, result.issues, true) ?? lintDWG(drawing);
     },
 
     fromJSON(json) {
@@ -277,7 +366,7 @@ export function lintAPI(call) {
         // The strict rules run only after structural validation. Its format
         // diagnostics have no call site, even for an object from a builder.
         // A successful shape check alone cannot stand in for lint.
-        if (!text && input && originalFaces()) {
+        if (input && originalFaces()) {
           const data = call("tsdraft_model", input, Math.max(4096, input.length), true);
 
           if (data) {
@@ -287,10 +376,26 @@ export function lintAPI(call) {
               throw new DrawingError(
                 messages.map((message) => ({ rule: "format", severity: "error", message })),
               );
+          } else if (text) {
+            // A JSON syntax error includes the host parser's own wording
+            // and position. Valid text beyond the native limits still goes
+            // through the ordinary reader, including all semantic checks.
+            try {
+              JSON.parse(json);
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              throw new DrawingError([
+                {
+                  rule: "format",
+                  severity: "error",
+                  message: "The JSON cannot be parsed: " + detail,
+                },
+              ]);
+            }
           }
         }
 
-        return model.fromJSON(json);
+        return readJSON(json);
       }
 
       const errors = diagnostics.filter((d) => d.severity === "error" || d.rule === "check-capped");
@@ -298,7 +403,7 @@ export function lintAPI(call) {
       if (errors.length) {
         const found = text ? errors : located(json, errors, true);
 
-        if (!found) return model.fromJSON(json);
+        if (!found) return readJSON(json);
         throw new DrawingError(found);
       }
 

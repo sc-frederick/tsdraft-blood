@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
-import { BUILT_IN_STANDARD, createDrawing, DrawingError, fromJSON, lint } from "../src/index.ts";
-import { lintAPI } from "./lint.mjs";
+import {
+  BUILT_IN_STANDARD,
+  createDrawing,
+  defineStandard,
+  DrawingError,
+  fromJSON,
+  lint,
+  lintDWG,
+} from "../src/index.ts";
+import { malformed } from "./check-lint-input.mjs";
+import { lintAPI, located } from "./lint.mjs";
 
 function decode(read, value) {
   try {
@@ -180,6 +189,83 @@ function checkStandards(check, drawing) {
   }
 }
 
+function checkLeaderScale(check) {
+  const standard = defineStandard({
+    id: "notes",
+    version: "1",
+    extends: BUILT_IN_STANDARD,
+    leaderStyles: { notes: { role: "note", arrowSize: 0.125, landing: 0.125, gap: 0.0625 } },
+    defaultLeaderStyle: "notes",
+  });
+
+  const d = createDrawing({ standard, units: "ft" });
+  const plan = d.view("plan", { scale: "1in-10ft" });
+  d.layer("C-ANNO-TEXT", () => d.leader("NOTE", { view: plan, at: [10, 10], to: [5, 5] }));
+  const notes = d.build();
+
+  // Only the leaders were copied. Neither their layer nor the text
+  // style of the leader style exists in this receiving drawing.
+  for (const scale of ["1in-10ft", "1in-20ft"]) {
+    const showing = createDrawing({ standard, units: "ft" });
+    const view = showing.view("plan", { scale });
+    showing.layout("A-101", (s) => s.viewport([1, 1], 10, 10, { view, center: [10, 10] }));
+
+    const drawing = {
+      ...showing.build(),
+      leaderStyles: notes.leaderStyles,
+      entities: notes.entities,
+    };
+
+    const found = check(drawing, { standard }, "tsdraft_output");
+    assert.equal(
+      found.some((d) => d.rule === "leader-off-scale"),
+      scale === "1in-20ft",
+    );
+  }
+}
+
+function checkRings(check) {
+  function attached(name) {
+    return createDrawing()
+      .xref(name, name + ".dwg", { attach: true })
+      .insert(name, [0, 0])
+      .build();
+  }
+
+  const sheet = attached("MODEL");
+  const model = { drawing: attached("BASE"), xrefs: {} };
+  model.xrefs.BASE = { drawing: attached("MODEL"), xrefs: { MODEL: model } };
+  const issues = check(sheet, { xrefs: { MODEL: model } }, "tsdraft_output");
+  assert.match(issues[0].message, /a circular reference/);
+  assert.equal(model.xrefs.BASE.xrefs.MODEL, model);
+  // The last edge is an overlay, so the circularity is never reached.
+  model.xrefs.BASE.drawing = createDrawing()
+    .xref("MODEL", "model.dwg")
+    .insert("MODEL", [0, 0])
+    .build();
+  const overlay = check(sheet, { xrefs: { MODEL: model } }, "tsdraft_output");
+  assert.match(overlay[0].message, /an overlay/);
+}
+
+function checkSharedLists(check, strict) {
+  const d = createDrawing({ units: "in" });
+  d.leaderStyle({ name: "NOTES", textHeight: 0.1, arrowSize: 0.12, landing: 0.2, gap: 0.05 });
+  d.leader("A", { style: "NOTES", at: [1, 1], to: [0, 0] });
+  const drawing = d.build();
+  const leader = drawing.entities[0];
+  const shared = { ...drawing, entities: [leader, { ...leader, at: [2, 2] }] };
+  check(shared);
+  strict(shared);
+
+  // Preserve the live work budget for a costly repeated list.
+  const points = Array.from({ length: 128 }, (_, i) => [i, 0]);
+  const poly = { kind: "polyline", layer: "0", points, closed: false };
+  const large = { ...drawing, entities: [poly, poly] };
+  const original = lintAPI(() => assert.fail("shared work must stay live"));
+  assert.deepEqual(original.lint(large), lint(large));
+  assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
+}
+
 export function checkLintLive(call) {
   const completed = [];
 
@@ -221,6 +307,37 @@ export function checkLintLive(call) {
   assert.ok(strict(invalid).diagnostics.some((d) => d.call));
   strict(withEntity({ ...line, to: "bad" }), "tsdraft_model");
   strict({ ...base, format: 42 }, "tsdraft_model");
+
+  for (const text of ["{", "[1,]", '{"invalid":}', ""]) {
+    completed.length = 0;
+    assert.deepEqual(decode(api.fromJSON, text), decode(fromJSON, text));
+    assert.deepEqual(completed, []);
+  }
+
+  function dwg(drawing) {
+    completed.length = 0;
+    const actual = api.lintDWG(drawing);
+    assert.deepEqual(actual, lintDWG(drawing));
+    assert.deepEqual(completed, ["tsdraft_lint_dwg"]);
+
+    return actual;
+  }
+
+  dwg(base);
+  assert.ok(dwg(invalid).some((d) => d.call));
+  dwg({ ...base, dxf: "R12", entities: [{ ...line, to: "bad" }] });
+
+  const long = createDrawing({ recordCalls: true })
+    .text([0, 0], "x".repeat(65535), { height: 1 })
+    .build();
+
+  const refusals = dwg(long);
+  assert.ok(refusals.length && refusals.every((d) => !d.call));
+
+  for (const value of malformed()) dwg(value);
+  checkSharedLists(check, strict);
+  checkRings(check);
+  checkLeaderScale(check);
 
   const missing = withEntity({
     kind: "image",
@@ -299,10 +416,31 @@ export function checkLintLive(call) {
   }
 
   assert.deepEqual(observe(original.lint), observe(lint));
+  assert.deepEqual(observe(original.lintDWG), observe(lintDWG));
   assert.deepEqual(
     observe((d) => decode(original.fromJSON, d)),
     observe((d) => decode(fromJSON, d)),
   );
+
+  const tags = createDrawing({ recordCalls: true });
+  tags.block("TAG", {}, () => {
+    tags.attribute("A", [0, 0]);
+    tags.attribute("B", [1, 0]);
+    tags.attribute("C", [2, 0]);
+  });
+  const duplicates = tags.build();
+  const definitions = duplicates.blocks[0].attributes;
+  definitions[1].tag = definitions[2].tag = "A";
+  const issues = check(duplicates);
+  const repeatedTags = issues.filter((d) => d.rule === "duplicate-attribute");
+  assert.equal(repeatedTags.length, 2);
+  assert.notEqual(repeatedTags[0].call.line, repeatedTags[1].call.line);
+  const withoutCalls = structuredClone(issues);
+
+  for (const item of withoutCalls) delete item.call;
+  assert.deepEqual(located(duplicates, withoutCalls, true), issues);
+  strict(duplicates);
+  dwg(duplicates);
 
   // The two lists are different, even though both diagnostics name B.
   const other = createDrawing({ recordCalls: true });

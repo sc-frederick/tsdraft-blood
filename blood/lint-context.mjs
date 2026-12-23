@@ -103,6 +103,55 @@ function withIdentities(context, files, root) {
   return plainBytes(copy, limit);
 }
 
+// A supplied { drawing, xrefs } wrapper can point back to itself through
+// another file. Preserve its drawing identity, but stop copying at that edge.
+// Blood checks overlay, shape, ancestry and depth before entering its xrefs.
+// Refuse other cycles and shared maps instead of expanding a graph of aliases.
+function finiteReferences(files) {
+  const maps = new Set();
+  const active = new Set();
+  let remaining = 4096;
+  let cycle = false;
+
+  function copy(map) {
+    if (active.size > 16 || maps.has(map) || isProxy(map) || !isPlainRecord(map)) return;
+    maps.add(map);
+    const entries = Object.entries(map);
+
+    if ((remaining -= entries.length) < 0) return;
+
+    for (const entry of entries) {
+      const value = entry[1];
+
+      if (isProxy(value) || !isPlainRecord(value)) return;
+
+      if ((remaining -= Object.keys(value).length) < 0) return;
+
+      if (!Object.hasOwn(value, "drawing") || !Object.hasOwn(value, "xrefs")) continue;
+
+      if (active.has(value)) {
+        if (isProxy(value.drawing) || !isPlainRecord(value.drawing)) return;
+        cycle = true;
+        entry[1] = { ...value, xrefs: {} };
+        continue;
+      }
+
+      active.add(value);
+      const nested = copy(value.xrefs);
+      active.delete(value);
+
+      if (!nested) return;
+      entry[1] = { ...value, xrefs: nested };
+    }
+
+    return Object.fromEntries(entries);
+  }
+
+  const result = copy(files);
+
+  if (cycle) return result;
+}
+
 export function lintContext(options, drawing) {
   if (options === undefined) return {};
 
@@ -154,10 +203,18 @@ export function lintContext(options, drawing) {
 
     let context = plainBytes(data, limit);
 
+    if (!context && isProxy && xrefs !== undefined) {
+      const files = finiteReferences(xrefs);
+
+      if (!files) return;
+      data.xrefs = files;
+      context = plainBytes(data, limit);
+    }
+
     if (!context) return;
 
-    if (repeatsAncestor(xrefs, new Set([drawing]))) {
-      context = withIdentities(context, xrefs, drawing);
+    if (repeatsAncestor(data.xrefs, new Set([drawing]))) {
+      context = withIdentities(context, data.xrefs, drawing);
 
       if (!context) return;
     }
