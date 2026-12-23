@@ -21,7 +21,9 @@ import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
 import { readAPI } from "./read-model.mjs";
+import { shxReader } from "./export-shx.mjs";
 import { standardAPI } from "./export-standard.mjs";
+import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
 import { pageSizesAPI } from "./pdf-pages.mjs";
 import { rasterAPI } from "./raster.mjs";
@@ -72,6 +74,7 @@ export const symbols = [
   "tsdraft_raster",
   "tsdraft_output",
   "tsdraft_standard",
+  "tsdraft_shx",
   "tsdraft_plot",
   "tsdraft_deflate",
   "tsdraft_vectors",
@@ -122,6 +125,7 @@ export function createEngine(call) {
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
+  const output = liveOutput(call, plots.deflatePDF);
   const reader = objectReader(call);
   const decodeContainer = containerReader(call);
   const { within, outside, ...paragraphs } = paragraphLayoutAPI(call);
@@ -159,6 +163,7 @@ export function createEngine(call) {
     ...tsdraft,
     ...lintAPI(call),
     ...standardAPI(call),
+    parseShx: shxReader(call),
     ...geometryAPI(call),
     ...curvesAPI(call),
     ...measureAPI(call),
@@ -208,16 +213,22 @@ export function createEngine(call) {
       return readDXF(input, options, call);
     },
     toSVG(drawing, options) {
-      return within(() => renderer()(drawing, options));
+      return output("svg", drawing, options) ?? within(() => renderer()(drawing, options));
     },
     toDXFR12: r12,
     toDXF(drawing, options = {}) {
+      const document = output("dxf", drawing, options);
+
+      if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
       return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
     },
     toPDF(drawing, options = {}) {
-      return within(() => plotPDF(drawing, options, assembly(), renderer()));
+      return (
+        output("pdf", drawing, options) ??
+        within(() => plotPDF(drawing, options, assembly(), renderer()))
+      );
     },
     svgToPDF(pictures, options = {}) {
       return plots.document(pictures, options) ?? plotPictures(pictures, options, assembly());

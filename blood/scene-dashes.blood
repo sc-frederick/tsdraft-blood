@@ -12,7 +12,7 @@ priv struct SceneDashes {
 
 // Merge adjacent runs of the same sign. A dash split over the period
 // boundary straddles the origin, so keep both halves for end fitting.
-priv fn scene_dashes(values: [f64], scale: f64) -> SceneDashes {
+priv fn scene_dashes(values: [f64], scale: f64, marked: bool) -> SceneDashes {
     let first: u64 = 0
     while first < values.len() && values[first] < 0.0 { first += 1 }
     let p = SceneDashes { scale, first }
@@ -24,6 +24,8 @@ priv fn scene_dashes(values: [f64], scale: f64) -> SceneDashes {
         if (v < 0.0) == (n%2 == 0) { p.runs[n-1] += v.abs() }
         else { p.runs.push(v.abs()) }
     }
+    // A marked continuous line has a zero-length gap between repeats.
+    if marked && p.runs.len() == 1 && p.runs[0] > 0.0 { p.runs.push(0.0) }
     if p.runs.len() < 2 { return p }
     if p.runs.len()%2 == 1 {
         let trail = p.runs.pop() ?? 0.0
@@ -124,7 +126,15 @@ priv fn scene_step(ends: [f64], t: f64, flat: bool) -> u64 {
     lo
 }
 
-priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDashes, values: [f64], s: Scene,
+@derive(Copy)
+priv struct SceneMark {
+    glyph: Option<(u64,u64)> = .None
+    text: bool = false
+    last: bool = false
+    spot: f64 = 0.0
+}
+
+priv fn scene_marked(mut shx: SceneShapes, mut letters: Vec<str>, root: std.json.DocNode, p: SceneDashes, values: [f64], s: Scene,
     m: CadMatrix, l: SceneLook, pen: ScenePen, pts: [GeoPoint], ends: [f64], closed: bool, pieces: [SceneSide]) fails { DrawingError } {
     let length = ends[ends.len()-1]
     if (!closed && length < p.total*(1.0-1e-9)) || length/p.total > 10000.0 { return }
@@ -139,25 +149,37 @@ priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDash
         if count <= 0.0 { return }
         let start = if closed { 0.0 } else { (length+p.lead-count*p.total)/2.0-p.lead }
         let stretch = if closed { length/(count*p.total) } else { 1.0 }
+        // Compute the marks' positions once per stretch. Missing shapes
+        // leave their gaps, so a pattern with none to draw needs no walk.
+        let offsets: Vec<f64> = [0.0]
+        let total = 0.0
+        for width in values { total += width.abs(); offsets.push(total) }
+        let shift = offsets[p.first]
+        let placed: Vec<SceneMark> = []
+        let scan = marks.elems()
+        let any = false
+        while scan.next(marks) is .Some(mark) {
+            let text = mark.get("text").is_some()
+            let glyph: Option<(u64,u64)> = if text { .None } else { scene_glyph(mut shx,mark)? }
+            if text || glyph.is_some() { any = true }
+            let after = cad_num(mark,"after")
+            if after < 0.0 || after >= values.len().to_f64() { fail drawing_error("Invalid SVG linetype mark") }
+            let end = offsets[after.to_u64()+1]
+            let last = after.to_u64() == (p.first+values.len()-1)%values.len() && end > 0.0
+            let spot = if last { p.total } else { (((end-shift)%total+total)%total)*p.scale }
+            placed.push(SceneMark { text,glyph,last,spot })
+        }
+        if !any { return }
         for repeat in 0..=count.to_u64() {
+            let cursor: u64 = 0
             let it = marks.elems()
             while it.next(marks) is .Some(mark) {
-                if mark.get("text").is_none() { continue }
-                let after = cad_num(mark,"after")
-                if after < 0.0 || after >= values.len().to_f64() { fail drawing_error("Invalid SVG linetype mark") }
-                let last = after.to_u64() == (p.first+values.len()-1)%values.len()
-                if repeat == count.to_u64() && (closed || !last) { continue }
-                if closed && last && repeat+1 == count.to_u64() { continue }
-                let shift = 0.0
-                let end = 0.0
-                let total = 0.0
-                for j in 0..values.len() {
-                    total += values[j].abs()
-                    if j < p.first { shift = total }
-                    if j == after.to_u64() { end = total }
-                }
-                let spot = if last { p.total } else { (((end-shift)%total+total)%total)*p.scale }
-                let distance = if repeat == count.to_u64() { length } else { (start+repeat.to_f64()*p.total+spot)*stretch }
+                let item = placed[cursor]
+                cursor += 1
+                if item.glyph.is_none() && !item.text { continue }
+                if repeat == count.to_u64() && (closed || !item.last) { continue }
+                if closed && item.last && repeat+1 == count.to_u64() { continue }
+                let distance = if repeat == count.to_u64() { length } else { (start+repeat.to_f64()*p.total+item.spot)*stretch }
                 let i = scene_step(ends,distance,false)
                 let a = if pieces.len() > 0 { pieces[i].a } else { pts[i] }
                 let b = if pieces.len() > 0 { pieces[i].b } else { pts[i+1] }
@@ -187,24 +209,33 @@ priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDash
                 let x = here.x+(offset.x*u-offset.y*v)*l.dash
                 let y = here.y+(offset.x*v+offset.y*u)*l.dash
                 let orient = cad_str(mark,"orient")
+                let flip = false
+                if orient == "upright" {
+                    let local = author_turn(js_atan2(dir.y,dir.x)*180.0/std.f64.PI)
+                    flip = local > 90.0+1e-9 && local < 270.0-1e-9
+                }
+                if letters.len() >= 1000000 { fail drawing_error("SVG linetype mark limit exceeded") }
+                if item.glyph is .Some((file,index)) {
+                    let path = scene_shape_path(shx.parsed[file].glyphs[index],mark,l,pen,x,y,u,v,flip)?
+                    shx.written += path.len()
+                    if shx.written > 500000000 { fail drawing_error("SVG exceeds output limit") }
+                    letters.push(move path)
+                    continue
+                }
                 let rotation = cad_num(mark,"rotation")+(if orient == "absolute" { 0.0 } else { js_atan2(v,u)*180.0/std.f64.PI })
                 let style = cad_style(s.plan,cad_str(mark,"style","Standard"))?
                 let height = cad_num(mark,"height")*l.dash
                 let text = CadText { at: GeoPoint { x,y }, value: cad_str(mark,"text"), height, angle: rotation, style,
                     width: 1.0, slant: 0.0, align: 0, vertical: 0 }
-                if orient == "upright" {
-                    let local = author_turn(js_atan2(dir.y,dir.x)*180.0/std.f64.PI)
-                    if local > 90.0+1e-9 && local < 270.0-1e-9 {
-                        let metrics = scene_text_layout(text,s.plan)?
-                        let font = scene_font(s.plan.styles[style].font)?
-                        let width = if font.ttf { text_number(metrics,24) } else { text_number(metrics,8)-text_number(metrics,0) }
-                        text.at = scene_local(text.at,cad_vector(rotation*std.f64.PI/180.0),width,height)
-                        text.angle += 180.0
-                    }
+                if flip {
+                    let metrics = scene_text_layout(text,s.plan)?
+                    let font = scene_font(s.plan.styles[style].font)?
+                    let width = if font.ttf { text_number(metrics,24) } else { text_number(metrics,8)-text_number(metrics,0) }
+                    text.at = scene_local(text.at,cad_vector(rotation*std.f64.PI/180.0),width,height)
+                    text.angle += 180.0
                 }
                 let box = cad_empty()
                 let plain = ScenePlace {}
-                if letters.len() >= 1000000 { fail drawing_error("SVG linetype mark limit exceeded") }
                 letters.push(scene_text(text,s.plan,plain.matrix,l,pen.color,"",mut box)?)
             }
         }
@@ -230,11 +261,11 @@ priv fn scene_course(mut path: str, p: SceneDashes, pts: [GeoPoint], ends: [f64]
     }
 }
 
-priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, m: CadMatrix, l: SceneLook,
+priv fn scene_dashed(mut shx: SceneShapes, root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: str, solid: str, flat: [GeoPoint]) -> str fails { DrawingError } {
     let .Some(values) = s.patterns.get_view(pen.line) else { return solid.clone() }
     let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
-    let p = scene_dashes(values.view_of(),l.dash/shrink)
+    let p = scene_dashes(values.view_of(),l.dash/shrink,s.marked.contains(pen.line))
     if p.total <= 0.0 { return solid.clone() }
     let path = ""
     let letters: Vec<str> = []
@@ -251,7 +282,7 @@ priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: 
             let zero = GeoPoint { x: 0.0,y: 0.0 }
             let side = SceneSide { a: first,b: scene_arc_at(arc,1.0),arc: .Some(arc),widths: zero,normal: zero,
                 chord: 0.0,length: span,wide: false }
-            scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[],[0.0,span],kind == "circle",[side])?
+            scene_marked(mut shx, mut letters,root,p,values.view_of(),s,m,l,pen,[],[0.0,span],kind == "circle",[side])?
         }
     } else {
         let pts: Vec<GeoPoint> = []
@@ -298,12 +329,12 @@ priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: 
                     let y = GeoPoint { x: a.x+d.x*span.y/gauge/size,y: a.y+d.y*span.y/gauge/size }
                     scene_path_line(mut path,m,l,x,y)?
                 }
-                scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[a,b],[0.0,distance],false,[])?
+                scene_marked(mut shx, mut letters,root,p,values.view_of(),s,m,l,pen,[a,b],[0.0,distance],false,[])?
             }
         }
         if ends.len() > 1 {
             scene_course(mut path,p,clean,ends,closed,flat.len() > 0,m,l)?
-            if continuous { scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,clean,ends,closed,[])? }
+            if continuous { scene_marked(mut shx, mut letters,root,p,values.view_of(),s,m,l,pen,clean,ends,closed,[])? }
         }
     }
     if path.is_empty() { return solid.clone() }

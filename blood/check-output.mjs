@@ -70,6 +70,53 @@ export function checkOutput(call) {
     "custom order and compression",
   );
 
+  // These are the ordinary public object methods. Changing a drawing
+  // after a call must change the next output, even at the same identity.
+  compare(
+    () => engine.toSVG(permit, { layout, xrefs }),
+    toSVG(permit, { layout, xrefs }),
+    "live xref layout",
+  );
+  compare(() => engine.toDXF(permit), toDXF(permit), "live permit DXF");
+  compare(
+    () => engine.toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),
+    toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),
+    "live permit PDF",
+  );
+  const mutable = createDrawing().line([0, 0], [19, 21]).build();
+  const edit = JSON.parse(JSON.stringify(mutable));
+  compare(() => engine.toSVG(edit), toSVG(edit), "initial model");
+  edit.entities[0].to[1] = 0.25;
+  compare(() => engine.toSVG(edit), toSVG(edit), "changed model");
+
+  // Extra metadata can be cyclic and accessors can have side effects.
+  const before = complete;
+  let calls = 0;
+  const circular = { ...mutable };
+  circular.extra = circular;
+  assert.equal(engine.toSVG(circular), toSVG(mutable));
+  const decorated = {
+    ...mutable,
+    toJSON() {
+      throw new Error("toJSON must not be consulted");
+    },
+  };
+  assert.equal(engine.toSVG(decorated), toSVG(mutable));
+  const settings = {
+    get margin() {
+      calls++;
+
+      return 0.1;
+    },
+  };
+  assert.equal(engine.toSVG(mutable, settings), toSVG(mutable, { margin: 0.1 }));
+  const reads = calls;
+  calls = 0;
+  toSVG(mutable, settings);
+  assert.equal(reads, calls);
+  assert.equal(complete, before);
+  assert.throws(() => engine.toDXF({ ...mutable, unknown: undefined }), DrawingError);
+
   const notes = createDrawing();
   notes.text([0, 0], "A-100", { height: 1 });
   notes.text([0.5, 0], "B-200", { height: 1 });
@@ -100,6 +147,7 @@ export function checkOutput(call) {
   const ink = [3, 99, 0];
   const background = [242, 230, 250];
   const view = [-1, -1, 8, 3];
+
   const options = {
     ink,
     background,
@@ -109,23 +157,37 @@ export function checkOutput(call) {
     drawNoPlot: true,
     plotTransparency: true,
   };
+
   const svg = toSVG(sheet, options);
   compare(() => engine.svgJSON(drawing, options), svg, "SVG colors, view and transparency");
 
   const font = readFileSync(
     new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
   );
+
   const filesJSON = JSON.stringify({ fonts: { Arial: font.toString("base64") } });
+
   const pdf = toPDF(sheet, {
     fonts: { Arial: font },
     plotTransparency: true,
     deflate: engine.deflatePDF,
   });
+
   assert.ok(Buffer.from(pdf).includes("/Subtype /Type0"));
   compare(
     () => engine.plotJSON(drawing, { assets: filesJSON, plotTransparency: true, compress: true }),
     pdf,
     "font subsets and transparency",
+  );
+  compare(
+    () =>
+      engine.toPDF(sheet, {
+        fonts: { Arial: font },
+        plotTransparency: true,
+        deflate: engine.deflatePDF,
+      }),
+    pdf,
+    "live font subsets and transparency",
   );
   assert.throws(() => engine.svgJSON(drawing, { margin: Infinity }), TypeError);
   assert.throws(() => engine.svgJSON(drawing, { view: [0, 1, 2] }), TypeError);
@@ -170,6 +232,11 @@ export function checkOutput(call) {
     () => engine.plotJSON(json, { assets, compress: true, layouts: ["Photos", "Photos"] }),
     toPDF(picture, { ...files, layouts: ["Photos", "Photos"], deflate: engine.deflatePDF }),
     "compressed and reused raster streams",
+  );
+  compare(
+    () => engine.toPDF(picture, files),
+    toPDF(picture, files),
+    "live image and underlay files",
   );
   const map = createDrawing();
   map.xref("PHOTO", "photo.dwg");

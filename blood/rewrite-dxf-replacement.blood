@@ -1,0 +1,57 @@
+namespace tsdraft
+
+priv fn rw_dxf_picture(kind: str) -> bool {
+    kind == "DIMENSION" || kind == "ARC_DIMENSION" || kind == "LARGE_RADIAL_DIMENSION" || kind == "ACAD_TABLE"
+}
+
+priv fn rw_dxf_remove(d: RwDxfDoc, i: u64, mut w: RwDxfWork) fails { DrawingError } {
+    if w.erased.contains(i) { return }
+    if !w.reached.insert(i) { fail drawing_error("Conflicting edit of a dependent DXF record") }
+    let _ = w.erased.insert(i)
+    rw_dxf_put(mut w.plan, d.records[i].start, d.records[i].end, "")?
+}
+
+// Erasing a dimension takes its private picture, never a shared one.
+// Complete this before the reference scan so no surviving record can
+// silently retain a link to an erased child or picture.
+priv fn rw_dxf_dependents(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } {
+    if w.erased.len() == 0 { return }
+    let used = DxCounts {}
+    let pictures: Vec<str> = []
+    for i in 0..d.records.len() {
+        let r = d.records[i]
+        if r.kind != "INSERT" && !rw_dxf_picture(r.kind) { continue }
+        let label = rw_dxf_get(r, 2).ascii_upper_str()
+        used.add(label)
+        if !w.erased.contains(i) { continue }
+        if r.kind == "INSERT" {
+            if rw_dxf_get(r, 66) != "1" { continue }
+            let closed = false
+            for j in i+1..d.records.len() {
+                let child = d.records[j]
+                if child.owner != r.handle || !(child.kind == "ATTRIB" || child.kind == "SEQEND") { break }
+                rw_dxf_remove(d, j, mut w)?
+                if child.kind == "SEQEND" { closed = true; break }
+            }
+            if !closed { fail drawing_error("Incomplete DXF insert replacement") }
+        } else if label.starts_with("*D") || label.starts_with("*T") { pictures.push(move label) }
+    }
+    let owners: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in pictures {
+        if (used.by_name.get_cloned(name) ?? 0) != 1 { continue }
+        let i = d.tables.get_cloned("BLOCK_RECORD:$name") ?? fail drawing_error("Missing DXF picture block $name")
+        let owner = d.records[i].handle
+        if owner.is_empty() || !d.ends.contains(owner) { fail drawing_error("Incomplete DXF picture block") }
+        let _ = owners.insert(owner.clone())
+        rw_dxf_remove(d, i, mut w)?
+    }
+    if owners.len() == 0 { return }
+    for i in 0..d.records.len() {
+        let r = d.records[i]
+        if r.section != "BLOCKS" || !owners.contains(r.owner) { continue }
+        if r.kind != "BLOCK" && r.kind != "ENDBLK" && !rw_dxf_simple(r) {
+            fail drawing_error("Unsupported DXF picture dependency")
+        }
+        rw_dxf_remove(d, i, mut w)?
+    }
+}

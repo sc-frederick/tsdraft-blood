@@ -1,0 +1,260 @@
+// Project only the definitions used by this space. A file's block is a
+// placeholder with its real base and attribute definitions. Its geometry
+// stays in the file and is never replaced with the placeholder.
+namespace tsdraft
+
+// Standard is reserved in a new drawing. The temporary style carries
+// the destination's settings until its references are mapped back.
+priv const RW_DXF_STANDARD: str = "TSDRAFT-FILE-STANDARD"
+priv const RW_DXF_LISTS: str = "layers linetypes textStyles dimensionStyles leaderStyles tableStyles blocks"
+
+priv fn rw_dxf_raw(n: std.json.DocNode) -> str fails { DrawingError } {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? fail drawing_error("Invalid DXF edit value")
+}
+
+priv fn rw_dxf_fields(mut o: DxJson, n: std.json.DocNode, keys: str) fails { DrawingError } {
+    for key in keys.split(" ") {
+        if n.get(key) is .Some(v) { o.put(key, rw_dxf_raw(v)?) }
+    }
+}
+
+priv fn rw_dxf_style(mut o: DxJson, n: std.json.DocNode, key: str) {
+    let name = cad_str(n, key)
+    if !name.is_empty() && name.ascii_upper_str() != "STANDARD" { o.text(key, name) }
+}
+
+priv fn rw_dxf_definition(field: str, n: std.json.DocNode) -> str fails { DrawingError } {
+    let o = DxJson {}
+    let name = cad_str(n, "name")
+    let alias = (field == "dimensionStyles" || field == "leaderStyles" || field == "tableStyles") && name.ascii_upper_str() == "STANDARD"
+    o.text("name", if alias { RW_DXF_STANDARD } else { name.clone() })
+    if cad_bool(n, "annotative") { fail drawing_error("Unsupported annotative style $name") }
+    match field {
+        "layers" => {
+            if cad_bool(n, "xref") || name.contains("|") { fail drawing_error("Cannot add to an xref layer") }
+            o.num("color", cad_num(n, "color", 7.0))
+            let line = cad_str(n, "linetype", "Continuous")
+            if line.ascii_upper_str() != "CONTINUOUS" { o.text("linetype", line) }
+        }
+        "linetypes" => {
+            o.text("description", cad_str(n, "description"))
+            rw_dxf_fields(mut o, n, "pattern")?
+        }
+        "textStyles" => {
+            let font = cad_str(n, "family", cad_str(n, "font", "txt.shx"))
+            if !font.contains(".") && !(try cad_font(font)).is_ok() { font.push(".shx") }
+            let _ = cad_font(font)?
+            o.text("font", font)
+            if cad_num(n, "widthFactor", 1.0) != 1.0 { o.num("widthFactor", cad_num(n, "widthFactor")) }
+            if cad_num(n, "oblique") != 0.0 { o.num("obliqueAngle", cad_num(n, "oblique")) }
+        }
+        "leaderStyles" => {
+            rw_dxf_style(mut o, n, "textStyle")
+            rw_dxf_fields(mut o, n, "textHeight arrowSize landing gap")?
+            if cad_str(n, "shaft") == "none" { fail drawing_error("Unsupported leader style $name") }
+            if n.get("arrowheadBlock").is_some() {
+                let head = match cad_str(n, "arrowheadBlock").ascii_upper_str() {
+                    "_OPEN" => "open"
+                    "_DOT" => "dot"
+                    "_NONE" => "none"
+                    _ => { fail drawing_error("Unsupported leader arrowhead") }
+                }
+                o.text("arrowhead", head)
+            }
+            if cad_num(n, "scale", 1.0) != 1.0 { o.num("scale", cad_num(n, "scale")) }
+            if cad_num(n, "direction") == 1.0 { o.text("direction", "vertical") }
+            if cad_str(n, "shaft") == "curved" { o.text("shaft", "curved") }
+            if cad_bool(n, "frame") { o.flag("frame", true) }
+            let choices = "top-of-first first-line middle last-line bottom-of-last underline-last underline-first bottom-of-first underline-all".split(" ")
+            let at = cad_num(n, "attachment", 1.0)
+            if at >= 0.0 && at < choices.len().to_f64() { o.text("attachment", choices[at.to_u64()]) }
+        }
+        "dimensionStyles" => {
+            let format = cad_num(n, "lengthUnits", 2.0)
+            if format != 2.0 && format != 4.0 {
+                fail drawing_error("Unsupported dimension style $name")
+            }
+            rw_dxf_style(mut o, n, "textStyle")
+            o.num("textHeight", cad_num(n, "textHeight", 0.18))
+            o.num("arrowSize", cad_num(n, "arrowSize", 0.18))
+            o.num("precision", cad_num(n, "precision", 4.0))
+            rw_dxf_fields(mut o, n, "extensionOffset extensionBeyond lineExtension")?
+            o.num("textGap", cad_num(n, "textGap", 0.09).abs())
+            o.text("units", if format == 4.0 { "architectural" } else { "decimal" })
+            let post = cad_str(n, "suffix")
+            let at = post.find("<>") ?? RW_DXF_NONE
+            if at != RW_DXF_NONE {
+                o.optional("prefix", post[0..at])
+                o.optional("suffix", post[at+2..post.len()])
+            } else { o.optional("suffix", post) }
+            if cad_num(n, "scale") > 0.0 { o.num("scale", cad_num(n, "scale")) }
+            if cad_num(n, "lengthFactor", 1.0) != 1.0 { o.num("measurementScale", cad_num(n, "lengthFactor")) }
+            let zero = cad_num(n, "zeros").to_i64() & 12
+            if format == 4.0 {
+                o.text("feetInchZeros", ["neither", "both", "feet", "inches"][(cad_num(n, "zeros").to_i64() & 3).to_u64()])
+                let code = cad_num(n, "fraction")
+                let form = if code == 1.0 { "diagonal" } else if code == 2.0 { "inline" } else { "stacked" }
+                o.text("fraction", form)
+                if form != "inline" { rw_dxf_fields(mut o, n, "fractionScale")? }
+            } else if zero != 0 { o.text("suppressZeros", if zero == 12 { "both" } else if zero == 4 { "leading" } else { "trailing" }) }
+            o.text("textPlacement", if cad_num(n, "textVertical") == 0.0 { "centered" } else { "above" })
+            if cad_num(n, "textLevelOutside", 1.0) == 1.0 { o.text("radialText", "horizontal") }
+            if n.get("arrowheadBlock") is .Some(b) {
+                let head = (b.as_str() ?? "").ascii_upper_str()
+                if head == "_ARCHTICK" { o.text("arrowhead", "architectural-tick") }
+                else if head == "_OBLIQUE" { o.text("arrowhead", "oblique") }
+                else { fail drawing_error("Unsupported dimension arrow") }
+            }
+            let mode = cad_num(n, "textMove")
+            let outside = cad_num(n, "textInside") == 0.0 && cad_num(n, "lineInside") == 1.0 &&
+                cad_num(n, "fitOrder", 3.0) == 3.0 && cad_num(n, "suppressOutsideLines") != 1.0 &&
+                !(mode == 1.0 && cad_num(n, "textVertical") == 0.0 && n.get("arrowheadBlock").is_none()) &&
+                lint_written(cad_num(n, "arrowSize", 0.18)) < 2.0*lint_written(cad_num(n, "textHeight", 0.18))
+            if outside { o.text("textFit", "outside") }
+            if outside || mode != 0.0 { o.text("textMove", if mode == 1.0 { "leader" } else if mode == 2.0 { "free" } else { "line" }) }
+            for key in ["dimensionLineweight", "extensionLineweight"] {
+                if cad_num(n, key, -1.0) >= 0.0 { o.num(key, cad_num(n, key)/100.0) }
+            }
+        }
+        "tableStyles" => {
+            let data = cad_field(n, "data")
+            rw_dxf_style(mut o, data, "textStyle")
+            o.num("textHeight", cad_num(data, "textHeight"))
+            rw_dxf_fields(mut o, n, "horizontalMargin verticalMargin")?
+        }
+        "blocks" => {
+            if cad_bool(n, "anonymous") { fail drawing_error("Cannot insert anonymous DXF block") }
+            rw_dxf_fields(mut o, n, "base")?
+            o.put("entities", "[]")
+            let attrs = cad_field(n, "attributeDefinitions")
+            let list: Vec<str> = []
+            let it = attrs.elems()
+            while it.next(attrs) is .Some(attr) {
+                let item = DxJson {}
+                rw_dxf_fields(mut item, attr, "tag prompt layer height rotation align valign")?
+                rw_dxf_style(mut item, attr, "style")
+                item.put("at", rw_dxf_raw(attr.get("alignAt") ?? cad_field(attr, "at"))?)
+                item.text("value", cad_str(attr, "default"))
+                list.push(item.json())
+            }
+            o.array("attributes", list)
+        }
+        _ => { fail drawing_error("Unsupported DXF definition $field") }
+    }
+    o.json()
+}
+
+priv struct RwDxfNeeds {
+    priv seen: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv queue: Vec<str> = [],
+}
+
+priv fn rw_dxf_need(mut needs: RwDxfNeeds, field: str, name: str) {
+    let key = name.ascii_upper_str()
+    if key.is_empty() || (field == "textStyles" && key == "STANDARD") ||
+        (field == "linetypes" && (key == "CONTINUOUS" || key == "BYLAYER" || key == "BYBLOCK")) { return }
+    let id = "$field:$key"
+    if needs.seen.insert(id.clone()) { needs.queue.push(move id) }
+}
+
+priv fn rw_dxf_wants(mut needs: RwDxfNeeds, list: std.json.DocNode) fails { DrawingError } {
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        rw_dxf_need(mut needs, "layers", cad_str(e, "layer"))
+        rw_dxf_need(mut needs, "linetypes", cad_str(e, "linetype"))
+        let kind = cad_str(e, "kind")
+        if cad_str(e, "style").ascii_upper_str() == RW_DXF_STANDARD { fail drawing_error("Reserved DXF style alias") }
+        if kind == "insert" { rw_dxf_need(mut needs, "blocks", cad_str(e, "block")) }
+        let field = if kind == "leader" { "leaderStyles" } else if kind == "table" { "tableStyles" }
+            else if kind.ends_with("-dimension") { "dimensionStyles" } else { "textStyles" }
+        rw_dxf_need(mut needs, field, cad_str(e, "style"))
+        rw_dxf_need(mut needs, "textStyles", cad_str(e, "textStyle"))
+    }
+}
+
+priv fn rw_dxf_definitions(mut o: DxJson, read: std.json.DocNode, defs: std.json.DocNode,
+    list: std.json.DocNode, mut w: RwDxfWork) fails { DrawingError } {
+    let needs = RwDxfNeeds {}
+    rw_dxf_need(mut needs, "layers", "0")
+    rw_dxf_wants(mut needs, list)?
+    let sources: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new()
+    let own: std.BTreeSet<str> = std.BTreeSet.new()
+    let names: Vec<str> = []
+    for field in RW_DXF_LISTS.split(" ") {
+        for source in 0..2 {
+            let space = if source == 0 { read } else { defs }
+            let items = space.get(field) ?? continue
+            let it = items.elems()
+            loop {
+                let cursor = it
+                let .Some(item) = it.next(items) else { break }
+                let name = cad_str(item, "name").ascii_upper_str()
+                let id = "$field:$name"
+                if name == RW_DXF_STANDARD && field.ends_with("Styles") { fail drawing_error("DXF style alias collision") }
+                if source == 1 {
+                    if name.is_empty() || sources.contains(id) { fail drawing_error("Duplicate or conflicting DXF definition $name") }
+                    let _ = own.insert(id.clone())
+                }
+                sources.insert(id.clone(), cursor)
+                names.push(move id)
+            }
+        }
+    }
+    let ready: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let i: u64 = 0
+    while i < needs.queue.len() {
+        let id = needs.queue[i].clone()
+        i += 1
+        let colon = id.find(":") ?? fail drawing_error("Invalid DXF definition key")
+        let field = id[0..colon]
+        let it = sources.get_cloned(id) ?? fail drawing_error("Missing DXF definition $id")
+        let items = if own.contains(id) { cad_field(defs, field) } else { cad_field(read, field) }
+        let item = it.next(items) ?? fail drawing_error("Invalid DXF definition")
+        let json = if own.contains(id) { rw_dxf_raw(item)? } else { rw_dxf_definition(field, item)? }
+        let doc = std.json.Doc.parse(json) ?? fail drawing_error("Malformed DXF definition")
+        let n = doc.root()
+        rw_dxf_need(mut needs, "textStyles", cad_str(n, "textStyle"))
+        rw_dxf_need(mut needs, "linetypes", cad_str(n, "linetype"))
+        rw_dxf_need(mut needs, "blocks", cad_str(n, "block"))
+        if field == "blocks" {
+            rw_dxf_wants(mut needs, cad_field(n, "entities"))?
+            rw_dxf_wants(mut needs, cad_field(n, "attributes"))?
+        }
+        if field == "tableStyles" {
+            for role in ["data", "header", "title"] { rw_dxf_need(mut needs, "textStyles", cad_str(cad_field(n, role), "textStyle")) }
+        }
+        ready.insert(id.clone(), move json)
+    }
+    for field in RW_DXF_LISTS.split(" ") {
+        let parts: Vec<str> = []
+        let prefix = "$field:"
+        for id in names {
+            if !id.starts_with(prefix) { continue }
+            if ready.get_cloned(id) is .Some(json) { parts.push(move json) }
+        }
+        o.array(field, parts)
+    }
+    w.steps += read.raw_bytes().len()+defs.raw_bytes().len()
+    if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too many DXF definitions across spaces") }
+}
+
+priv fn rw_dxf_entities(list: std.json.DocNode) -> str fails { DrawingError } {
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e, "kind")
+        if cad_str(e, "style").ascii_upper_str() != "STANDARD" ||
+            !(kind.ends_with("-dimension") || kind == "leader" || kind == "table") {
+            out.push(rw_dxf_raw(e)?)
+            continue
+        }
+        let o = DxJson {}
+        let fields = e.fields()
+        while fields.next(e) is .Some(f) {
+            if f.key_str() == "style" { o.text("style", RW_DXF_STANDARD) }
+            else { o.put(f.key_str(), rw_dxf_raw(f.value)?) }
+        }
+        out.push(o.json())
+    }
+    dx_array(out)
+}

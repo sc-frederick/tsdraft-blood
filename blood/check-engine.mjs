@@ -9,6 +9,7 @@ import { checkRender } from "./check-render.mjs";
 import { checkDXFR2018 } from "./check-dxf-r2018.mjs";
 import { checkContainer } from "./check-container.mjs";
 import { checkCurves } from "./check-curves.mjs";
+import { checkShxReader } from "./check-shx-api.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkOutput } from "./check-output.mjs";
 import { checkReadModel } from "./check-read-model.mjs";
@@ -48,6 +49,7 @@ async function checkedEngine(call) {
   checkReadContainer(call);
   checkOutput(call);
   checkStandard(call);
+  checkShxReader(call);
 
   return tracedEngine(call);
 }

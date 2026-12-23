@@ -116,6 +116,9 @@ export { createSession, toPNG, fromBytes, dxf };
     plan.layout("A", { paper: "ANSI A" }, () => { plan.circle([1, 1], 0.25); plan.rect([1, 1], 2, 3); });
     const sheet = plan.build();
     assert.equal(api.toDXF(sheet), original.toDXF(sheet));
+    // An accessor stays with the general writer and its binary DXF adapter.
+    const version = { get version() { return "R2018"; } };
+    assert.equal(api.toDXF(sheet,version), original.toDXF(sheet,version));
     const dwg = api.toDWG(sheet);
     assert.deepEqual(dwg, original.toDWG(sheet));
     assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
@@ -140,6 +143,7 @@ export { createSession, toPNG, fromBytes, dxf };
     // A caller who asks for missing glyphs also exercises the per-page
     // path, including the opacity group's host callbacks.
     const callbacks = { fonts:{}, missing() {} };
+    assert.deepEqual(api.svgToPDF(pictures, callbacks), original.svgToPDF(pictures, callbacks));
     assert.deepEqual(api.svgToPDF([special], callbacks), original.svgToPDF([special], callbacks));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
     assert.deepEqual(api.layoutParagraph(paragraph), original.layoutParagraph(paragraph));
@@ -154,6 +158,7 @@ export { createSession, toPNG, fromBytes, dxf };
   const reached = new Set(read("calls").trim().split("\n"));
 
   for (const name of [
+    "output",
     "measure",
     "curves",
     "paragraph",
@@ -219,7 +224,12 @@ export default sheet.build();
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
 
-  for (const name of ["tsdraft_render", "tsdraft_vectors", "tsdraft_pdf"]) {
+  assert.ok(
+    plotted.includes("tsdraft_output") || plotted.includes("tsdraft_render"),
+    "the installed CLI used a Blood renderer",
+  );
+
+  for (const name of ["tsdraft_vectors", "tsdraft_pdf"]) {
     assert.ok(plotted.includes(name), "Installed CLI missed " + name);
   }
 

@@ -50,7 +50,10 @@ priv struct ScenePlace {
     priv depth: u64 = 0
     priv layer: SceneLayer = SceneLayer {}
     priv block: str = ""
+    // Resource keys follow the full attachment path. CAD layer names
+    // refer only to the drawing declaring the layer.
     priv prefix: str = ""
+    priv layer_prefix: str = ""
     priv source: u64 = 0
     priv owner: str = "5"
     priv line: str = ""
@@ -68,6 +71,7 @@ priv struct SceneBox {
 }
 
 priv struct ScenePass {
+    priv shapes: SceneShapes = SceneShapes {}
     priv body: str = ""
     priv media: SceneMedia = SceneMedia {}
     priv defs: str = ""
@@ -133,18 +137,36 @@ priv fn scene_prepare(root: std.json.DocNode, options: SceneOptions) -> Scene fa
 // stable across all viewport and layout passes, with no JSON copies.
 priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>, options: SceneOptions,
     assets: Option<std.json.Doc> = .None) -> Scene fails { DrawingError } {
+    let looks: u64 = 0
+    let s = scene_references(root,refs,depth,mut library,options,assets,mut looks)?
+    // Once nested lookups exceed the picture budget, only direct xrefs
+    // survive. Keep their slots, but cut every link below them.
+    if looks > 4096 {
+        for i in 0..library.len() { library[i].loaded = Map.new() }
+    }
+    s
+}
+
+priv fn scene_references(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>,
+    options: SceneOptions, assets: Option<std.json.Doc>, mut looks: u64) -> Scene fails { DrawingError } {
     let s = scene_prepare(root,options)?
     if assets is .Some(files) {
         if files.is_empty() || files.raw().len > 67108864 { fail drawing_error("Expected assets up to 64 MiB") }
         scene_sources(mut s,files.root())?
     }
-    if !refs.is_object() || refs.len() == 0 || cad_count(root,"xrefs") == 0 { return s }
+    if !refs.is_object() || refs.len() == 0 || (depth > 0 && looks > 4096) { return s }
     let keys: Map<str,str> = Map.new()
     let fields = refs.fields()
     while fields.next(refs) is .Some(f) {
-        let key = author_key(f.key_str())
-        if !keys.contains(key) { keys.insert(move key, f.key_str()) }
+        let name = f.key_str()
+        if name.len() > 1020 || (name.len() > 255 && std.utf16.utf8_to_utf16(name).len() > 255) { continue }
+        keys.insert(author_key(name),move name)
     }
+    if depth > 0 {
+        looks += keys.len()
+        if looks > 4096 { return s }
+    }
+    if depth >= 16 || cad_count(root,"xrefs") == 0 { return s }
     let slots: Map<str,u64> = Map.new()
     for i in 0..s.plan.blocks.len() {
         let b = s.plan.blocks[i]
@@ -152,13 +174,14 @@ priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, m
         let cursor = b.cursor
         let record = cursor.next(cad_field(root,"xrefs")) ?? root
         if depth > 0 && !cad_bool(record,"attach") { continue }
-        let source = keys.get_cloned(author_key(b.name)) ?? cad_str(record,"path")
+        let found = keys.get_cloned(author_key(b.name))
+        if found.is_none() && options.by_name { continue }
+        let source = found ?? cad_str(record,"path")
         if slots.get_cloned(source) is .Some(slot) {
             s.loaded.insert(i,(source,slot))
             continue
         }
         let .Some(given) = refs.get(source) else { continue }
-        if depth >= 16 { fail drawing_error("SVG xref nesting exceeds 16 drawings") }
         let external = given.get("drawing") ?? given
         if !external.is_object() || !cad_field(external,"entities").is_array() || !cad_field(external,"layers").is_array() {
             fail drawing_error("Expected drawing for SVG xref ${b.name}")
@@ -166,7 +189,7 @@ priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, m
         let child = if given.get("drawing").is_some() && given.get("xrefs").is_some() {
             let nested = cad_field(given,"xrefs")
             if !nested.is_object() { fail drawing_error("Expected an object of attached SVG references") }
-            scene_plan(external,nested,depth+1,mut library,options)?
+            scene_references(external,nested,depth+1,mut library,options,.None,mut looks)?
         } else { scene_prepare(external,options)? }
         if given.get("drawing").is_some() { scene_sources(mut child,given)? }
         if child.underlays { s.underlays = true }
@@ -287,7 +310,7 @@ priv fn scene_layer(s: Scene, name: str, at: ScenePlace) -> SceneLayer fails { D
     if name == "0" && at.depth > 0 { return at.layer.clone() }
     let .Some(layer) = s.layers.get_view(author_key(name)) else { fail drawing_error("Unknown SVG layer $name") }
     let held = layer.to_owned()
-    held.name = "${at.prefix}$name"
+    held.name = "${at.layer_prefix}$name"
     held
 }
 
@@ -311,7 +334,7 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
     if scale.x == 0.0 || scale.y == 0.0 { fail drawing_error("Collapsed SVG insert scale") }
     let m = cad_matrix(origin,scale,angle,b.base)
     let child = ScenePlace { matrix: scene_compose(at.matrix,m), depth: at.depth+1, layer: layer.clone(),
-        block: color.clone(), prefix: at.prefix.clone() }
+        block: color.clone(), prefix: at.prefix.clone(), layer_prefix: at.layer_prefix.clone() }
     if l.transparency {
         // Generated table and leader placements draw their symbols opaque.
         if cad_str(e,"kind") == "insert" { child.alpha = scene_alpha(e,at) }
@@ -333,6 +356,7 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
             let external = given.get("drawing") ?? given
             child.source = slot+1
             child.prefix = "${at.prefix}${b.name}|"
+            child.layer_prefix = "${b.name}|"
             scene_entities(mut pass,external,external,library[slot],layer_root,layer_scene,cad_field(given,"xrefs"),library,l,child,mut bounds)?
         }
     } else {
@@ -426,7 +450,7 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
             let def = ""
             let drawn = if kind == "image" || kind == "underlay" {
                 scene_image(e,kind == "underlay",s,at,l,pen,mark,mut pass.media,mut def,mut local)?
-            } else { scene_figure(root,e,kind,s,layer_root,layer_scene,l,at,pen,mark,i,mut symbols,pass.gradients,mut def,mut local)? }
+            } else { scene_figure(mut pass.shapes, root,e,kind,s,layer_root,layer_scene,l,at,pen,mark,i,mut symbols,pass.gradients,mut def,mut local)? }
             if top { bounds = local }
             else {
                 scene_merge(mut own,local)
@@ -503,7 +527,7 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let library: Vec<Scene> = []
     let s = scene_plan(root,refs.root(),0,mut library,options,assets)?
-    let pass = ScenePass { media: scene_media(root) }
+    let pass = ScenePass { media: scene_media(root), shapes: scene_shapes(assets)? }
     let bounds = cad_empty()
     let look = SceneLook { measure: true, dash: cad_num(root, "linetypeScale", 1.0) }
     scene_entities(mut pass, root, root, s, root, s, refs.root(), library, look, ScenePlace {}, mut bounds)?
@@ -557,7 +581,7 @@ pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
     let library: Vec<Scene> = []
     let s = scene_plan(root,refs.root(),0,mut library,options,assets)?
     if s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
-    let pass = ScenePass { media: scene_media(root) }
+    let pass = ScenePass { media: scene_media(root), shapes: scene_shapes(assets)? }
     let bounds = cad_empty()
     scene_entities(mut pass,root,root,s,root,s,refs.root(),library,SceneLook { measure: true },ScenePlace {},mut bounds)?
     let spent = pass.work
@@ -567,6 +591,8 @@ pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
     for i in 0..n {
         let name = if layouts.len() == 0 { cad_str(it.next(list) ?? root,"name") } else { layouts[i].clone() }
         pass.body = ""
+        // Each PDF sheet is a separate picture and gets its own SHX budget.
+        if i > 0 && !pass.shapes.names.is_empty() { pass.shapes = scene_shapes(assets)? }
         pass.defs = ""
         pass.gradients = 0
         pass.media = scene_media(root)

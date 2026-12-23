@@ -34,6 +34,19 @@ function assetsOf(source) {
 
   const files = {};
 
+  if (Object.hasOwn(source, "shx")) {
+    const loaded = [];
+
+    files.shx = entries(source.shx, (item) => {
+      const bytes = Number.isInteger(item) ? loaded[item] : decode(item);
+
+      if (!bytes) throw new RangeError("Expected an earlier SHX entry index");
+      loaded.push(bytes);
+
+      return bytes;
+    });
+  }
+
   if (Object.hasOwn(source, "fonts")) files.fonts = entries(source.fonts, decode);
 
   if (Object.hasOwn(source, "images")) files.images = entries(source.images, decode);
@@ -77,6 +90,58 @@ function references(text, engine) {
   return load(JSON.parse(text), 1);
 }
 
+export function outputBytes(call, json, refs, settings, assets, options) {
+  // Independent byte lengths prevent truncated JSON from absorbing a
+  // following document. The text encoder writes straight into the request.
+  function span(value, cap) {
+    if (value === undefined) return 0;
+
+    return isString(value) ? Math.min(cap, value.length * 3) : value.length;
+  }
+
+  const n = span(json, 4 * 1024 * 1024);
+  const r = span(refs, 64 * 1024 * 1024);
+  const a = span(assets, 64 * 1024 * 1024);
+  const request = new Uint8Array(12 + n + r + a + options.length);
+  const header = new DataView(request.buffer);
+  let at = 12;
+
+  function write(text, capacity, offset) {
+    if (text === undefined) return true;
+
+    if (!isString(text)) {
+      header.setUint32(offset, text.length, true);
+      request.set(text, at);
+      at += text.length;
+
+      return true;
+    }
+
+    const { read, written } = encoder.encodeInto(text, request.subarray(at, at + capacity));
+
+    if (read !== text.length) return false;
+    header.setUint32(offset, written, true);
+    at += written;
+
+    return true;
+  }
+
+  if (!write(json, n, 0) || !write(refs, r, 4) || !write(assets, a, 8)) return;
+
+  request.set(options, at);
+  const input = request.subarray(0, at + options.length);
+
+  const factor =
+    settings.format === "svg" ? 4 : settings.format === "dxf" ? 3 : settings.compress ? 0.5 : 1.5;
+
+  const size = Math.min(
+    limit,
+    65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
+  );
+
+  return requestBytes(call, "tsdraft_output", input, size, limit);
+}
+
 export function outputAPI(call, engine) {
   function output(json, refs, settings, assets) {
     if (!isString(json) || (refs !== undefined && !isString(refs))) {
@@ -104,40 +169,7 @@ export function outputAPI(call, engine) {
 
     if (options.length > 2 * 1024 * 1024) return;
 
-    // Independent byte lengths prevent truncated JSON from absorbing a
-    // following document. The text encoder writes straight into the request.
-    const n = Math.min(4 * 1024 * 1024, json.length * 3);
-    const r = refs === undefined ? 0 : Math.min(64 * 1024 * 1024, library.length * 3);
-    const a = assets === undefined ? 0 : Math.min(64 * 1024 * 1024, files.length * 3);
-    const request = new Uint8Array(12 + n + r + a + options.length);
-    const header = new DataView(request.buffer);
-    let at = 12;
-
-    function write(text, capacity, offset) {
-      if (text === undefined) return true;
-      const { read, written } = encoder.encodeInto(text, request.subarray(at, at + capacity));
-
-      if (read !== text.length) return false;
-      header.setUint32(offset, written, true);
-      at += written;
-
-      return true;
-    }
-
-    if (!write(json, n, 0) || !write(refs, r, 4) || !write(assets, a, 8)) return;
-
-    request.set(options, at);
-    const input = request.subarray(0, at + options.length);
-
-    const factor =
-      settings.format === "svg" ? 4 : settings.format === "dxf" ? 3 : settings.compress ? 0.5 : 1.5;
-
-    const size = Math.min(
-      limit,
-      65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
-    );
-
-    return requestBytes(call, "tsdraft_output", input, size, limit);
+    return outputBytes(call, json, refs, settings, assets, options);
   }
 
   return {
@@ -199,6 +231,7 @@ export function outputAPI(call, engine) {
         (plotTransparency !== undefined && !isBoolean(plotTransparency))
       )
         throw new TypeError("Expected boolean display options");
+
       const options = {
         layout,
         background: numbers(background, 3),
@@ -209,6 +242,7 @@ export function outputAPI(call, engine) {
         drawNoPlot,
         plotTransparency,
       };
+
       const data = output(json, xrefs, { format: "svg", ...options }, assets);
 
       return data
@@ -228,6 +262,7 @@ export function outputAPI(call, engine) {
       const names = layouts === undefined ? undefined : [...layouts];
 
       if (names?.some((value) => !isString(value))) throw new TypeError("Expected layout names");
+
       const data = output(
         json,
         xrefs,

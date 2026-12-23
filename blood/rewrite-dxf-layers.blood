@@ -12,50 +12,54 @@ priv fn rw_dxf_mark(name: str, id: str, mut a: RwDxfNew, handle: str, digest: st
     text
 }
 
-// New table entries are allocated after the entity handles. They keep
-// their own marks and become file definitions on subsequent edits.
-priv fn rw_dxf_add_layers(d: RwDxfDoc, source: RwDxfDoc, read: std.json.DocNode, name: str,
-    mut a: RwDxfNew, mut w: RwDxfWork) fails { DrawingError } {
-    let table = d.tables.get_cloned("TABLE:LAYER") ?? fail drawing_error("Missing DXF layer table")
-    let styles = rw_dxf_dictionary(d, d.root, "ACAD_PLOTSTYLENAME")?
-    let normal = rw_dxf_dictionary(d, styles, "Normal")?
-    if normal == RW_DXF_NONE { fail drawing_error("Missing Normal DXF plot style") }
-    let plot = d.records[normal].handle
-    let layers = cad_field(read, "layers")
-    let items = layers.elems()
-    let count: u64 = 0
-    while items.next(layers) is .Some(layer) {
-        let label = cad_str(layer, "name")
-        let key = label.ascii_upper_str()
-        if d.tables.contains("LAYER:$key") { continue }
-        if !a.layers.contains(key) || label.len() > 240 || cad_bad_field(label) { fail drawing_error("Unexpected new DXF layer") }
-        let i = source.handles.get_cloned(dx_key(cad_str(layer, "handle"))) ?? fail drawing_error("Missing DXF layer record")
-        let h = rw_dxf_take(mut w, d)?
-        let body = ""
-        let r = source.records[i]
-        let _ = rw_dxf_table(d, "LTYPE", rw_dxf_get(r, 6))?
-        for g in r.groups {
-            if g.code == 5 { body.push(rw_dxf_pair(5, h, d.eol)) }
-            else if g.code == 330 { body.push(rw_dxf_pair(330, d.records[table].handle, d.eol)) }
-            else if g.code == 390 && !plot.is_empty() && d.handles.contains(dx_key(plot)) {
-                body.push(rw_dxf_pair(390, plot, d.eol))
-            } else if rw_dxf_ref(g.code) { fail drawing_error("Missing DXF layer dependency") }
-            else { body.push(rw_dxf_pair(g.code, g.text, d.eol)) }
+// A table mark hashes the reader's property order, unlike an entity mark
+// which sorts keys. For a named block only its name contributes.
+priv fn rw_dxf_marks(d: RwDxfDoc, mut scene: RwDxfScene, name: str, mut a: RwDxfNew) fails { DrawingError } {
+    let doc = std.json.Doc.parse(scene.geometry) ?? fail drawing_error("Invalid DXF additions geometry")
+    let root = doc.root()
+    let entities = cad_field(cad_field(root, "model"), "entities")
+    if entities.len() != scene.ids.len() { fail drawing_error("Incomplete DXF additions geometry") }
+    let it = entities.elems()
+    let index: u64 = 0
+    while it.next(entities) is .Some(e) {
+        let source = dx_key(cad_str(e, "handle"))
+        let h = scene.handles.get_cloned(source) ?? fail drawing_error("Unmapped added entity")
+        if cad_str(e, "kind") == "text" { rw_dxf_start(e, mut scene.starts)? }
+        if cad_str(e, "kind") == "insert" {
+            let attrs = cad_field(e, "attributes")
+            let children = attrs.elems()
+            while children.next(attrs) is .Some(attr) { rw_dxf_start(attr, mut scene.starts)? }
         }
-        let o = DxJson {}
-        let fields = layer.fields()
-        while fields.next(layer) is .Some(f) {
-            if f.key_str() == "handle" { continue }
-            o.put(f.key_str(), std.text.from_utf8_slice(f.value.raw_bytes()) ?? fail drawing_error("Invalid DXF layer"))
-        }
-        let digest = std.enc.hex_str_in(std.crypto.sha256(o.json()), .Lower)
-        body.push(rw_dxf_mark(name, "@layers/$label", mut a, h, digest[0..32], d.eol))
-        rw_dxf_put(mut w.plan, d.layer_end, d.layer_end, body)?
-        count += 1
+        let mark = rw_dxf_mark(name, scene.ids[index], mut a, h, rw_dxf_hash(e)?, d.eol)
+        scene.marks.insert(move source, move mark)
+        index += 1
     }
-    if count != a.layers.len() { fail drawing_error("Unused layer definitions in DXF edit") }
-    let k = rw_dxf_find(d.records[table], 70)
-    if k == RW_DXF_NONE { fail drawing_error("Missing DXF layer count") }
-    let group = d.records[table].groups[k]
-    rw_dxf_set(mut w.plan, group, rw_dxf_number(group)?+count.to_f64())?
+    for field in ["layers", "linetypes", "textStyles", "dimensionStyles", "blocks"] {
+        let list = cad_field(root, field)
+        let cursor = list.elems()
+        while cursor.next(list) is .Some(item) {
+            let source = dx_key(cad_str(item, "handle"))
+            let i = scene.source.handles.get_cloned(source) ?? continue
+            if !scene.added.contains(i) || cad_bool(item, "anonymous") { continue }
+            let h = scene.handles.get_cloned(source) ?? fail drawing_error("Unmapped added definition")
+            let label = cad_str(item, "name")
+            if label.len() > 240 || cad_bad_field(label) { fail drawing_error("Invalid DXF addition name") }
+            let o = DxJson {}
+            let fields = item.fields()
+            while fields.next(item) is .Some(f) {
+                let key = f.key_str()
+                if key == "handle" || (field == "blocks" && key != "name") { continue }
+                o.put(key, rw_dxf_raw(f.value)?)
+            }
+            let digest = std.enc.hex_str_in(std.crypto.sha256(o.json()), .Lower)
+            let mark = rw_dxf_mark(name, "@$field/$label", mut a, h, digest[0..32], d.eol)
+            scene.marks.insert(move source, move mark)
+        }
+    }
+}
+
+priv fn rw_dxf_start(n: std.json.DocNode, mut starts: std.BTreeMap<str, GeoPoint>) fails { DrawingError } {
+    if n.get("alignAt").is_none() { return }
+    if cad_str(n, "startFrom") == "alignment" { fail drawing_error("Missing widths for added justified DXF text") }
+    starts.insert(dx_key(cad_str(n, "handle")), cad_point(n, "at"))
 }

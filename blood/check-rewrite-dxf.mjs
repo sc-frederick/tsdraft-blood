@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { createDrawing, dxfEditor, editDrawing, editDXF, toDXF } from "../src/index.ts";
 import site from "../examples/site-plan.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
+import { annotations } from "./check-rewrite-dxf-annotations.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const folder = mkdtempSync(join(tmpdir(), "tsdraft-rewrite-"));
@@ -350,6 +351,18 @@ try {
     const original = await dxfEditor.read(file);
     const lines = original.model.entities.filter((e) => e.kind === "line").map((e) => e.handle);
     assert.ok(lines.length > 0);
+
+    const notation = (e) =>
+      e.model((m) => {
+        const suffix = drawing === site ? "-1in-10ft" : "";
+        m.linearDimension([0, 0], [100, 0], [0, 16], { style: "DIMS" + suffix });
+        m.leader("NEW", { style: "NOTES" + suffix, at: [60, 30], to: [25, 10] });
+
+        if (drawing === site) m.insert("TREE", [15, 20]);
+      });
+
+    const annotated = compare("reuse drawing styles", file, original, notation);
+    compare("replay drawing annotations", annotated, await dxfEditor.read(annotated), notation);
     compare("copy all lines", file, original, (e) => e.copy(lines, { by: [100, -20] }));
     compare("move all lines", file, original, (e) => e.move(lines, { by: [2, 4] }));
     compare("erase a line", file, original, (e) => e.erase(lines[0]));
@@ -370,6 +383,7 @@ try {
     );
   }
 
+  await annotations(compare, refuse, plan);
   console.log(checks + " direct DXF edit comparisons passed");
 } finally {
   rmSync(folder, { recursive: true, force: true });
