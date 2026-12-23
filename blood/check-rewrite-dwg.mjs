@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { createDrawing, editDrawing, editDWG, readDWG, toDWG } from "../src/index.ts";
 import { readContainer } from "../src/read/dwg/container.ts";
 import { buildContainer } from "../src/write/dwg/container.ts";
+import { history } from "./check-rewrite-dwg-history.mjs";
 import site from "../examples/site-plan.ts";
 import permit from "../examples/plan-set/set.ts";
 
@@ -25,9 +26,9 @@ function run(bytes, edit, file = "-") {
   });
 }
 
-async function fixture(bytes) {
+async function fixture(bytes, name = "rev-1") {
   const read = await readDWG(bytes, { geometry: true });
-  const source = { name: "rev-1", file: "source.dwg", sha256: read.sha256 };
+  const source = { name, file: "source.dwg", sha256: read.sha256 };
   const edit = (fn) => editDrawing(source, fn).build(read);
 
   const compare = (label, fn, file) => {
@@ -40,6 +41,8 @@ async function fixture(bytes) {
       label + " differs at byte " + result.stdout.findIndex((x, i) => expected[i] !== x),
     );
     count++;
+
+    return result.stdout;
   };
 
   return { read, edit, compare };
@@ -47,7 +50,8 @@ async function fixture(bytes) {
 
 function reject(bytes, plan, label) {
   const result = run(bytes, plan);
-  assert.notEqual(result.status, 0, label);
+  assert.equal(result.signal, null, label);
+  assert.ok(result.status === 1 || result.status === 2, label + " " + result.stderr);
   assert.equal(result.stdout.length, 0, label);
   assert.ok(result.stderr.length > 0, label);
   count++;
@@ -344,6 +348,8 @@ try {
     q.layout("C-101", (sheet) => sheet.layer("0", () => sheet.line([1, 2], [4, 5]))),
   );
   set.compare("xref path", (q) => q.xref(set.read.xrefs[0].name, { path: "sheets/title.dwg" }));
+  const projected = await history(binary, fixture, reject, site);
+  count += projected;
   console.log(`DWG rewrite: ${count} checks passed`);
 } finally {
   rmSync(temp, { recursive: true, force: true });

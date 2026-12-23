@@ -229,3 +229,20 @@ export function drawingBytes(drawing, options = {}) {
 export function xrefBytes(xrefs, options = {}) {
   return snapshot(xrefs, deepestXrefs, attachedXrefs, options);
 }
+
+// Like a sheet, inspection can use attached drawings with reader-only
+// metrics. The option record itself is also checked for accessors.
+export function inspectionBytes(options) {
+  return snapshot(
+    options,
+    deepestXrefs + 1,
+    (record) => record?.xrefs && attachedXrefs(record.xrefs),
+    { limit: 64 * 1024 * 1024 },
+  );
+}
+
+// A separate snapshot for non-drawing records such as resolved standards.
+// Their style sections are name dictionaries, not lists of drawing styles.
+export function plainBytes(value, limit = most) {
+  return snapshot(value, deepestXrefs, () => false, { limit });
+}

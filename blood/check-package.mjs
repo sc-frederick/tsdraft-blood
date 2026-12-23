@@ -66,6 +66,7 @@ const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => {
   const engine = await wasmEngine(bytes);
   const json = engine.toJSON(drawing);
   const dxf: string = engine.dxfJSON(json);
+  const dwg: Uint8Array = engine.dwgJSON(json);
   const standard: string = engine.standardJSON(json,{files:"{}"});
   const svg: string = engine.svgJSON(json, {view:[0,0,1,2],ink:[3,2,1],plotTransparency:true});
   const diagnostics: ReturnType<typeof api.lint> = engine.lintJSON(json);
@@ -121,6 +122,9 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.equal(api.toDXF(sheet,version), original.toDXF(sheet,version));
     const dwg = api.toDWG(sheet);
     assert.deepEqual(dwg, original.toDWG(sheet));
+    // A getter uses the adapter for writing DWG sections individually.
+    const lazy = { ...sheet, get entities(){return sheet.entities;} };
+    assert.deepEqual(api.toDWG(lazy),dwg);
     assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
     for (const extension of ["dwg", "dxf"]) {
       const binary = extension === "dwg";
@@ -159,6 +163,7 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "output",
+    "dwg",
     "measure",
     "curves",
     "paragraph",
@@ -254,6 +259,7 @@ export default sheet.build();
     const sheet = d.build();
     const json = api.toJSON(sheet);
     assert.equal(engine.dxfJSON(json), api.toDXF(sheet));
+    assert.deepEqual(engine.dwgJSON(json),api.toDWG(sheet));
     const bytes = new TextEncoder().encode(api.toDXF(sheet));
     assert.deepEqual(JSON.parse(await engine.readDXFJSON(bytes, {geometry:true})),
       JSON.parse(JSON.stringify(await api.readDXF(bytes,{geometry:true}))));

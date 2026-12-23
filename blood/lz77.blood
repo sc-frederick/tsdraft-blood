@@ -6,6 +6,12 @@ priv const PAGE_SIZE: u64 = 0x7400
 priv const UNREACHED: u64 = 65535
 priv const CHAIN_DEPTH: u64 = 64
 priv const NICE: u64 = 128
+// Limits of one match search, which change its time and never its matches: the steps along
+// other chains before it goes back to its own, the triples of a match it weighs, and the steps
+// to the first place of the triple that ends with the next byte.
+priv const DETOUR: u64 = 64
+priv const SCAN: u64 = 8
+priv const TRIES: u64 = 2
 
 // The page and even its all-literal encoding fit in 16 bits.
 @derive(Copy)
@@ -15,6 +21,11 @@ priv struct Step {
     priv length: u16
     priv distance: u16
 }
+
+// The cheapest way to a boundary, in one word that orders by cost: the cost, then where its
+// match starts and how far back that copies from, in 16 bits each. The page and even its
+// all-literal encoding cost less than UNREACHED.
+priv fn step_word(cost: u64, start: u64, distance: u64) -> u64 { (cost << 32) | (start << 16) | distance }
 
 @derive(Copy)
 priv struct Candidate {
@@ -82,13 +93,13 @@ priv fn write_match(mut out: [u8], step: Step, following: u64) {
 
 // The minimum cost at a boundary is also its output offset. Walking
 // backwards makes the following literal count available without a token list.
-priv fn encode(data: [u8], steps: [Step], mut out: [u8]) -> u32 {
+priv fn encode(data: [u8], steps: [u64], runs: [u16], mut out: [u8]) -> u32 {
     let n = data.len()
     let end: u64 = 0
     let size = n + header(n)
     for i in 1..=n {
         let run = n - i
-        let cost = steps[i].cost.to_u64() + run + header(run)
+        let cost = (steps[i] >> 32) + run + header(run)
         if cost < size {
             end = i
             size = cost
@@ -102,7 +113,8 @@ priv fn encode(data: [u8], steps: [Step], mut out: [u8]) -> u32 {
     let literals = n - end
     while true {
         let step = steps[end]
-        let at = step.cost.to_u64()
+        let cost = step >> 32
+        let at = cost
         if literals >= 4 {
             if literals <= 18 {
                 out[at] = (literals - 3).to_u8()
@@ -114,17 +126,37 @@ priv fn encode(data: [u8], steps: [Step], mut out: [u8]) -> u32 {
         }
         for k in 0..literals { out[at + k] = data[end + k] }
         if end == 0 { break }
-        write_match(mut out, step, literals)
-        literals = step.literals.to_u64()
-        end -= step.length.to_u64() + literals
+        let start = (step >> 16) & 65535
+        let length = end - start
+        write_match(mut out, Step {
+            cost: cost.to_u16(), literals: 0, length: length.to_u16(), distance: (step & 65535).to_u16()
+        }, literals)
+        literals = runs[start].to_u64()
+        end = start - literals
     }
     (size + 3).to_u32()
 }
 
 // Compare eight bytes at once, stopping before the end of the later slice.
+@overflow(wrap)
+@inline(always)
 priv fn common_length(data: [u8], p: u64, i: u64) -> u64 {
     let remaining = data.len() - i
+    if remaining >= 8 {
+        let diff = std.bytes.load_u64_le(data, p) ^ std.bytes.load_u64_le(data, i)
+        if diff != 0 { return diff.trailing_zeros() >> 3 }
+        return long_length(data, p, i)
+    }
     let length: u64 = 0
+    while length < remaining && data[p + length] == data[i + length] { length += 1 }
+    length
+}
+
+// The same past the first eight bytes.
+@overflow(wrap)
+priv fn long_length(data: [u8], p: u64, i: u64) -> u64 {
+    let remaining = data.len() - i
+    let length: u64 = 8
     while length + 8 <= remaining {
         let diff = std.bytes.load_u64_le(data, p + length) ^ std.bytes.load_u64_le(data, i + length)
         if diff != 0 { return length + (diff.trailing_zeros() >> 3) }
@@ -136,101 +168,177 @@ priv fn common_length(data: [u8], p: u64, i: u64) -> u64 {
     length
 }
 
+// `prev` links each position to the one before it in its hash bucket, one-based, with zero for
+// none. `floor` is the oldest position that CHAIN_DEPTH links reach.
+@overflow(wrap)
+priv fn page_links(data: [u8], mut prev: [u16], mut floor: [u16]) {
+    let n = data.len()
+    let heads: Vec<u16> = Vec.filled(32768, 0)
+    let next: Vec<u16> = Vec.filled(n, 0)
+    let depth: Vec<u16> = Vec.filled(n, 0)
+    for i in 0..(n - 2) {
+        let key = (data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()
+        let bucket = (key * 0x9e37) & 32767
+        let link = heads[bucket]
+        heads[bucket] = (i + 1).to_u16()
+        prev[i] = link
+        if link == 0 { floor[i] = i.to_u16(); continue }
+        let p = link.to_u64() - 1
+        next[p] = i.to_u16()
+        let rank = depth[p] + 1
+        depth[i] = rank
+        floor[i] = if rank.to_u64() > CHAIN_DEPTH { next[floor[p].to_u64()] } else { floor[p] }
+    }
+}
+
+// The matches at `i` as its hash chain gives them: nearest first, each longer than the ones
+// before. A longer match repeats every triple of the last one, so the search follows the triple
+// whose next place is the farthest instead of trying each place of the first.
+@overflow(wrap)
+priv fn page_matches(data: [u8], prev: [u16], i: u64, low: u64, mut found: [Candidate]) -> u64 {
+    let n = data.len()
+    let count: u64 = 0
+    let best: u64 = 2
+    let link = prev[i].to_u64()
+    // The place of the followed triple in the match.
+    let off: u64 = 0
+    let want: u32 = 0
+    let left = DETOUR
+    while link > low + off {
+        let p = link - 1 - off
+        if best > 2 && std.bytes.load_u32_le(data, p + best - 3) != want {
+            link = prev[link - 1].to_u64()
+            if off == 0 { continue }
+            left -= 1
+            if left > 0 { continue }
+            link = prev[i].to_u64()
+            while link > p { link = prev[link - 1].to_u64() }
+            off = 0
+            continue
+        }
+        let length = common_length(data, p, i)
+        if length <= best { link = prev[link - 1].to_u64(); continue }
+        found[count] = Candidate { length, distance: i - p }
+        count += 1
+        best = length
+        if best >= NICE || i + best == n { break }
+        want = std.bytes.load_u32_le(data, i + best - 3)
+        if left == 0 { link = prev[link - 1].to_u64(); continue }
+
+        // The triple that ends with the next byte is not at this place, so look from `i`.
+        off = best - 2
+        link = prev[i + off].to_u64()
+        let tries = TRIES
+        while link > p + off && tries > 0 {
+            link = prev[link - 1].to_u64()
+            tries -= 1
+        }
+        if link <= low + off { break }
+        let far = if link > p + off { p + 1 } else { link - off }
+        let end = std.num.min(best - 2, SCAN)
+        for k in 0..end {
+            let at = prev[p + k].to_u64()
+            if at < far + k { far = if at > k { at - k } else { 0 }; off = k; link = at }
+        }
+    }
+    count
+}
+
 /// Compress a single DWG data page into disjoint caller storage. Returns zero
 /// for a short or oversized page or insufficient space, without touching out.
 @export("tsdraft_compress_page")
 pub fn compress_page(data: [u8], mut out: [u8]) -> u32 { page_stream(data, mut out) }
 
+// Offer a step to the boundaries from `first` to `last`. Only a lower cost replaces one.
+@overflow(wrap)
+@inline(always)
+priv fn page_improve(mut steps: [u64], first: u64, last: u64, step: u64) {
+    let bar = step | 0xffffffff
+    for i in first..=last {
+        let word = steps[i]
+        steps[i] = if bar < word { step } else { word }
+    }
+}
+
+@overflow(wrap)
 priv fn page_stream(data: [u8], mut out: [u8]) -> u32 {
     let n = data.len()
     if n < 4 || n > PAGE_SIZE { return 0 }
-    let steps = Vec.filled(n + 1, Step { cost: 65535, literals: 0, length: 0, distance: 0 })
-    steps[0].cost = 0
-    // One-based links reserve zero for an empty bucket.
-    let heads: Vec<u16> = Vec.filled(32768, 0)
+    let steps = Vec.filled(n + 1, step_word(UNREACHED, 0, 0))
+    steps[0] = 0
+    // The literals before a match that starts at each position.
+    let runs: Vec<u16> = Vec.filled(n, 0)
     let prev: Vec<u16> = Vec.filled(n, 0)
-    let candidates = Vec.filled(CHAIN_DEPTH, Candidate { length: 0, distance: 0 })
-    let best_base = UNREACHED
+    let floor: Vec<u16> = Vec.filled(n, 0)
+    page_links(data, mut prev.view_of_mut(), mut floor.view_of_mut())
+    let found = [Candidate { length: 0, distance: 0 }; 64]
+    let best_base: u64 = 65535
     let best_at: u64 = 0
     let skip: u64 = 0
 
-    for i in 0..(n - 2) {
-        let key = (data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()
-        let bucket = (key * 0x9e37) & 32767
-        let link = heads[bucket].to_u64()
-        prev[i] = heads[bucket]
-        heads[bucket] = (i + 1).to_u16()
-        if i < 4 { continue }
-
+    for i in 4..(n - 2) {
         // Add n to cost[b] - b to compare long literal runs without signed arithmetic.
         let b = i - 4
-        let base = steps[b].cost.to_u64() + n - b
+        let base = (steps[b] >> 32) + n - b
         if base < best_base {
             best_base = base
             best_at = b
         }
-        if i < skip || link == 0 { continue }
+        if i < skip || prev[i] == 0 { continue }
+        let count = page_matches(data, prev, i, floor[i].to_u64(), mut found)
+        if count == 0 { continue }
 
-        let reach = steps[i].cost.to_u64()
+        let reach = steps[i] >> 32
         let literals: u64 = 0
         for k in 1..=3 {
-            let c = steps[i - k].cost.to_u64() + k
+            let c = (steps[i - k] >> 32) + k
             if c < reach {
                 reach = c
                 literals = k
             }
         }
         let run = i - best_at
-        let long_cost = steps[best_at].cost.to_u64() + run + header(run)
+        let long_cost = (steps[best_at] >> 32) + run + header(run)
         if long_cost < reach {
             reach = long_cost
             literals = run
         }
-
-        // Nearest first. Only longer matches can cover a new length.
-        let count: u64 = 0
-        let best: u64 = 2
-        let remaining = n - i
-        for _ in 0..CHAIN_DEPTH {
-            if link == 0 || best == remaining { break }
-            let p = link - 1
-            link = prev[p].to_u64()
-            if data[p + best] != data[i + best] { continue }
-            let length = common_length(data, p, i)
-            if length <= best { continue }
-            candidates[count] = Candidate { length, distance: i - p }
-            count += 1
-            best = length
-            if best >= NICE { break }
-        }
-        if count == 0 { continue }
+        runs[i] = literals.to_u16()
 
         // At 128 bytes the writer commits to the entire longest match.
         let first: u64 = 0
         let low: u64 = 3
+        let best = found[count - 1].length
         if best >= NICE {
             first = count - 1
             low = best
             skip = i + best
         }
         for k in first..count {
-            let candidate = candidates[k]
-            for length in low..=candidate.length {
-                let bytes = match_cost(length, candidate.distance)
-                if bytes == 0 { continue }
-                let cost = reach + bytes
-                let stop = i + length
-                if cost < steps[stop].cost.to_u64() {
-                    steps[stop] = Step {
-                        cost: cost.to_u16(), literals: literals.to_u16(),
-                        length: length.to_u16(), distance: candidate.distance.to_u16()
-                    }
+            let candidate = found[k]
+            // The lengths that cost the same go together.
+            while low <= candidate.length {
+                let bytes = match_cost(low, candidate.distance)
+                let last = same_cost(low, candidate)
+                if bytes != 0 {
+                    let step = step_word(reach + bytes, i, candidate.distance)
+                    page_improve(mut steps.view_of_mut(), i + low, i + last, step)
                 }
+                low = last + 1
             }
-            low = candidate.length + 1
         }
     }
-    encode(data, steps, mut out)
+    encode(data, steps, runs, mut out)
+}
+
+// The longest length of a match that costs what `length` does.
+priv fn same_cost(length: u64, m: Candidate) -> u64 {
+    let far = m.distance > 16384
+    if far && length < 4 { return std.num.min(m.length, 3) }
+    if m.distance <= 1024 && length <= 14 { return std.num.min(m.length, 14) }
+    let limit: u64 = if far { 9 } else { 33 }
+    if length <= limit { return std.num.min(m.length, limit) }
+    std.num.min(m.length, length + 254 - (length - limit - 1) % 255)
 }
 
 test "four literals and a terminator" {

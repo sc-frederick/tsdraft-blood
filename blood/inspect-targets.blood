@@ -1,0 +1,210 @@
+namespace tsdraft
+
+// Retain plotted geometry once, in drawing coordinates, for all the
+// viewport checks. Targets are indexed by their outer occurrence's id.
+priv struct InspectTarget {
+    priv place: InspectPlace
+    priv strokes: Vec<InspectStroke> = []
+    priv faces: Vec<Vec<GeoPoint>> = []
+    priv parity: bool = false
+}
+
+priv struct InspectArrow {
+    priv place: InspectPlace
+    priv tip: GeoPoint
+    priv target: str
+}
+
+priv struct InspectTargets {
+    priv enabled: bool = false
+    priv excluded: std.Set<str> = std.Set.new()
+    priv arrows: Vec<InspectArrow> = []
+    priv items: Vec<InspectTarget> = []
+}
+
+priv fn inspect_targets(root: std.json.DocNode,enabled: bool) -> InspectTargets {
+    let targets = InspectTargets { enabled }
+    if !enabled { return targets }
+    let layers = cad_field(root,"layers")
+    let it = layers.elems()
+    while it.next(layers) is .Some(layer) {
+        if !cad_bool(layer,"plot",true) { let _ = targets.excluded.insert(author_key(cad_str(layer,"name"))) }
+    }
+    targets
+}
+
+priv fn inspect_plotted(targets: InspectTargets,place: InspectPlace) -> bool {
+    if !targets.enabled || targets.excluded.contains(author_key(place.layer)) { return false }
+    for name in place.path { if targets.excluded.contains(name) { return false } }
+    true
+}
+
+priv fn inspect_target_grid(targets: InspectTargets) -> InspectGrid {
+    let boxes: Vec<GeoBox> = []
+    for t in targets.items {
+        let b = cad_empty()
+        for stroke in t.strokes {
+            match stroke {
+                .Point(p) => cad_include(mut b,p),
+                .Line(a,c,_) => { cad_include(mut b,a); cad_include(mut b,c) },
+                .Arc(r) => scene_merge(mut b,inspect_grow(GeoBox { low: r.center,high: r.center },r.radius))
+            }
+        }
+        for face in t.faces { for p in face { cad_include(mut b,p) } }
+        boxes.push(b)
+    }
+    inspect_grid(move boxes)
+}
+
+priv fn inspect_target_letters(mut space: InspectSpace,mut log: Inspection) {
+    if !space.targets.enabled { return }
+    if !inspect_spend(mut log,space.texts.len()+space.pieces.len()) { return }
+    for text in space.texts {
+        if inspect_plotted(space.targets,text.place) {
+            space.targets.items.push(InspectTarget { place: text.place.clone(),faces: [text.corners.clone()] })
+        }
+    }
+    for p in space.pieces {
+        if inspect_plotted(space.targets,p.place) {
+            space.targets.items.push(InspectTarget { place: p.place.clone(),strokes: [.Line(p.a,p.b,true)] })
+        }
+    }
+}
+
+priv fn inspect_target_arc(mut t: InspectTarget,m: CadMatrix,r: SceneArc,mut log: Inspection) {
+    if inspect_arc_transform(r,m) is .Some(arc) { t.strokes.push(.Arc(arc)); return }
+    let n = (r.sweep.abs()*512.0).ceil().max(2.0).min(4096.0).to_u64()
+    if !inspect_spend(mut log,8*n) { return }
+    let a = cad_map(m,scene_arc_at(r,0.0))
+    for i in 1..=n {
+        let b = cad_map(m,scene_arc_at(r,i.to_f64()/n.to_f64()))
+        t.strokes.push(.Line(a,b,true))
+        a = b
+    }
+}
+
+priv fn inspect_target_path(mut t: InspectTarget,e: std.json.DocNode,m: CadMatrix,filled: bool,mut log: Inspection) {
+    let list = cad_field(e,"points")
+    if list.len() < 2 || !inspect_spend(mut log,8*list.len()) { return }
+    let turns = cad_field(e,"bulges")
+    let widths = cad_field(e,"widths")
+    let width = cad_num(e,"width")
+    let bulges = turns.elems()
+    let sizes = widths.elems()
+    let pts = list.elems()
+    let first = cad_pair(pts.next(list) ?? list)
+    let a = first
+    let face: Vec<GeoPoint> = []
+    let count = if filled || cad_bool(e,"closed") { list.len() } else { list.len()-1 }
+    for _ in 0..count {
+        let b = if pts.next(list) is .Some(point) { cad_pair(point) } else { first }
+        let bulge = if bulges.next(turns) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+        let size = if sizes.next(widths) is .Some(pair) { cad_pair(pair) } else { GeoPoint { x: width,y: width } }
+        let side = scene_side(a,b,bulge,size)
+        let n: u64 = 1
+        if side.arc is .Some(r) {
+            inspect_target_arc(mut t,m,r,mut log)
+            n = (r.sweep.abs()/(std.f64.PI/36.0)).ceil().max(2.0).to_u64()
+        } else { t.strokes.push(.Line(cad_map(m,a),cad_map(m,b),true)) }
+        if filled || side.wide {
+            if !inspect_spend(mut log,8*n) { return }
+            if filled {
+                for i in 0..n { face.push(cad_map(m,scene_side_point(side,i.to_f64()/n.to_f64(),0.0))) }
+            } else {
+                let band: Vec<GeoPoint> = []
+                for i in 0..=n { band.push(cad_map(m,scene_side_point(side,i.to_f64()/n.to_f64(),1.0))) }
+                for i in 0..=n { band.push(cad_map(m,scene_side_point(side,(n-i).to_f64()/n.to_f64(),-1.0))) }
+                t.faces.push(move band)
+            }
+        }
+        a = b
+    }
+    if !face.is_empty() { t.faces.push(move face) }
+}
+
+priv fn inspect_target_image(mut t: InspectTarget,e: std.json.DocNode,m: CadMatrix,pdf: bool) {
+    let at = cad_point(e,"at")
+    let size = cad_point(e,"pageSize")
+    let scale = cad_num(e,"scale",1.0)
+    let w = if pdf { size.x*scale } else { cad_num(e,"width") }
+    let h = if pdf { size.y*scale } else { cad_num(e,"height") }
+    let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let frame = scene_rectangle(0.0,0.0,w,h,0.0)
+    for p in mut frame { p = cad_map(m,scene_local(at,dir,p.x,p.y)) }
+    if e.get("clip") is .Some(list) {
+        let it = list.elems()
+        let boundary: Vec<GeoPoint> = []
+        while it.next(list) is .Some(p) { boundary.push(cad_pair(p)) }
+        if boundary.len() == 2 {
+            let u = GeoPoint { x: -dir.y,y: dir.x }
+            boundary = scene_rectangle(cad_dot(at,boundary[0],dir),cad_dot(at,boundary[0],u),
+                cad_dot(at,boundary[1],dir),cad_dot(at,boundary[1],u),0.0)
+            for p in mut boundary { p = scene_local(at,dir,p.x,p.y) }
+        }
+        for p in mut boundary { p = cad_map(m,p) }
+        if !boundary.is_empty() { t.faces.push(move boundary) }
+        if !cad_bool(e,"invertClip") { return }
+        t.parity = true
+    }
+    t.faces.push(move frame)
+}
+
+priv fn inspect_target(mut targets: InspectTargets,place: InspectPlace,kind: str,e: std.json.DocNode,
+    m: CadMatrix,mut log: Inspection) fails { DrawingError } {
+    if !inspect_plotted(targets,place) { return }
+    let t = InspectTarget { place: place.clone() }
+    if kind == "line" {
+        t.strokes.push(.Line(cad_map(m,cad_point(e,"from")),cad_map(m,cad_point(e,"to")),true))
+    } else if kind == "point" { t.strokes.push(.Point(cad_map(m,cad_point(e,"at")))) }
+    else if kind == "circle" || kind == "arc" { inspect_target_arc(mut t,m,inspect_circle(e),mut log) }
+    else if kind == "polyline" || kind == "wipeout" { inspect_target_path(mut t,e,m,kind == "wipeout",mut log) }
+    else if kind == "hatch" {
+        let loops = cad_field(e,"loops")
+        let it = loops.elems()
+        t.parity = true
+        while it.next(loops) is .Some(ring) {
+            if log.capped { return }
+            inspect_target_path(mut t,ring,m,true,mut log)
+        }
+    } else if kind == "ellipse" {
+        let center = cad_point(e,"center")
+        let axis = cad_point(e,"majorAxis")
+        let ratio = cad_num(e,"ratio")
+        let start = cad_num(e,"startParameter")
+        let angle = author_turn(cad_num(e,"endParameter")-start)
+        let sweep = if angle == 0.0 { 360.0 } else { angle }
+        let n = (sweep*8.0).ceil().max(4.0).to_u64()
+        if !inspect_spend(mut log,8*n) { return }
+        let a = cad_map(m,scene_ellipse_point(center,axis,ratio,start*std.f64.PI/180.0))
+        for i in 1..=n {
+            let at = start+sweep*i.to_f64()/n.to_f64()
+            let b = cad_map(m,scene_ellipse_point(center,axis,ratio,at*std.f64.PI/180.0))
+            t.strokes.push(.Line(a,b,true))
+            a = b
+        }
+    } else if kind == "spline" {
+        let pts = inspect_spline(e,m)?
+        if !inspect_spend(mut log,8*pts.len()) { return }
+        for i in 1..pts.len() { t.strokes.push(.Line(pts[i-1],pts[i],true)) }
+    } else if kind == "image" || kind == "underlay" { inspect_target_image(mut t,e,m,kind == "underlay") }
+    if !t.strokes.is_empty() || !t.faces.is_empty() { targets.items.push(move t) }
+}
+
+priv fn inspect_target_dim(mut targets: InspectTargets,place: InspectPlace,d: CadDimGeometry,m: CadMatrix,mut log: Inspection) {
+    if !inspect_plotted(targets,place) { return }
+    let t = InspectTarget { place: place.clone() }
+    for (a,b) in d.lines { t.strokes.push(.Line(cad_map(m,a),cad_map(m,b),true)) }
+    for (a,b) in d.extensions { t.strokes.push(.Line(cad_map(m,a),cad_map(m,b),true)) }
+    for (a,b) in d.leaders { t.strokes.push(.Line(cad_map(m,a),cad_map(m,b),true)) }
+    for (c,r,start,end) in d.arcs {
+        let delta = author_turn(end-start)
+        let sweep = if delta == 0.0 { 360.0 } else { delta }
+        inspect_target_arc(mut t,m,SceneArc { center: c,radius: r,start: start*std.f64.PI/180.0,sweep: sweep*std.f64.PI/180.0 },mut log)
+    }
+    for arrow in d.arrows {
+        let face: Vec<GeoPoint> = []
+        for p in arrow { face.push(cad_map(m,p)) }
+        if !face.is_empty() { t.faces.push(move face) }
+    }
+    if !t.strokes.is_empty() || !t.faces.is_empty() { targets.items.push(move t) }
+}

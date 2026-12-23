@@ -11,6 +11,7 @@ import { checkContainer } from "./check-container.mjs";
 import { checkCurves } from "./check-curves.mjs";
 import { checkShxReader } from "./check-shx-api.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
+import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
 import { checkReadModel } from "./check-read-model.mjs";
 import { checkReadContainer } from "./check-read-container.mjs";
@@ -48,6 +49,7 @@ async function checkedEngine(call) {
   await checkRewrite(call);
   checkReadContainer(call);
   checkOutput(call);
+  checkDWG(call);
   checkStandard(call);
   checkShxReader(call);
 

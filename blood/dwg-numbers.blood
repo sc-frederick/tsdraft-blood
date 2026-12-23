@@ -1,0 +1,195 @@
+// Numbers as the leading CAD app holds them once it reads tsdraft's DXF. The rules and the reasons
+// are at the top of src/write/dwg/numbers.ts, which is the reference.
+namespace tsdraft
+
+priv const DWG_LARGEST: f64 = 9.999999999999998e99
+priv const DWG_DEGREES: f64 = 57.29577951308232
+
+/// The digits of a decimal without its point: where the point is and how many there are.
+@derive(Copy)
+pub struct DwgDecimal {
+    digits: u64
+    count: i64
+    // How many digits stand before the point, which may be less than none.
+    whole: i64
+}
+
+/// A power of ten taken one bit at a time, lowest first, as the reader does.
+priv fn dwg_power(value: f64, power: i64) -> f64 {
+    let v = value
+    let step = 10.0
+    let bits = (if power < 0 { -power } else { power }).to_u64()
+    while bits > 0 {
+        if (bits & 1) == 1 { v = if power < 0 { v / step } else { v * step } }
+        step *= step
+        bits >>= 1
+    }
+    v
+}
+
+/// What the reader makes of a number JavaScript prints with these digits.
+priv fn dwg_printed(d: DwgDecimal) -> f64 {
+    // The digits build up a double, exact while there are at most 17 of them under 2^53.
+    let v: f64 = 0.0
+    let left = d.count
+    let unit: u64 = 1
+    for _ in 1..d.count { unit *= 10 }
+    while left > 0 {
+        let digit = d.digits / unit % 10
+        v = v * 10.0 + digit.to_f64()
+        unit /= 10
+        left -= 1
+    }
+    if d.whole > 21 {
+        // One digit, a point, the rest and an exponent, of which two digits are read.
+        let power = d.whole - 1
+        while power > 99 { power /= 10 }
+        return dwg_power(v, power - (d.count - 1))
+    }
+    if d.count <= d.whole {
+        for _ in d.count..d.whole { v = v * 10.0 }
+        return v
+    }
+    dwg_power(v, d.whole - d.count)
+}
+
+/// The digits of a finite magnitude over 0 that Blood prints as `1234.5`, `1e30` or `1.5e-7`.
+priv fn dwg_decimal(text: str) -> DwgDecimal {
+    let digits: u64 = 0
+    let count: i64 = 0
+    let whole: i64 = 0
+    let point = false
+    let exponent: i64 = 0
+    let negative = false
+    let scaled = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' { point = true }
+        else if b == 'e' { scaled = true }
+        else if b == '-' { negative = true }
+        else if b >= '0' && b <= '9' {
+            let digit = (b - 48).to_u64()
+            if scaled { exponent = exponent * 10 + digit.to_i64() }
+            else {
+                if count > 0 || digit > 0 {
+                    digits = digits * 10 + digit
+                    count += 1
+                    if !point { whole += 1 }
+                } else if point { whole -= 1 }
+            }
+        }
+    }
+    while count > 1 && digits % 10 == 0 {
+        digits /= 10
+        count -= 1
+    }
+    DwgDecimal { digits, count, whole: if negative { whole - exponent } else { whole + exponent } }
+}
+
+/// `dxfDouble` of a magnitude too large to be a whole number of millionths in a double.
+@cold
+priv fn dwg_large(x: f64) -> f64 {
+    let kept = x
+    if x < 1e21 {
+        let fixed: str = ""
+        fixed.push_f64(x, 6)
+        kept = std.num.parse_f64(fixed) catch { std.Malformed { .. } => x }
+    }
+    let text: str = ""
+    text.push_f64_shortest_compact(kept)
+    dwg_printed(dwg_decimal(text))
+}
+
+/// `dxfDouble`: written with 6 decimals and read back.
+priv fn dwg_double(value: f64) -> f64 {
+    let x = value.abs()
+    let read = 0.0
+    if x < 4503599627.0 {
+        let n = fixed_magnitude(x, 1000000.0)
+        if n == 0 { return 0.0 }
+        if n % 1000000 == 0 { read = (n / 1000000).to_f64() }
+        else if n % 1000 == 0 {
+            let k = n / 1000
+            if k % 100 == 0 { read = (k / 100).to_f64() / 10.0 }
+            else if k % 10 == 0 { read = (k / 10).to_f64() / 100.0 }
+            else { read = k.to_f64() / 10.0 / 100.0 }
+        }
+        else if n % 100 == 0 { read = (n / 100).to_f64() / 10000.0 }
+        else if n % 10 == 0 { read = (n / 10).to_f64() / 10.0 / 10000.0 }
+        else { read = n.to_f64() / 100.0 / 10000.0 }
+    } else { read = dwg_large(x) }
+    if value < 0.0 { -read } else { read }
+}
+
+/// `round6`: the nearest double to a number with 6 decimals, and 0 for -0.
+priv fn dwg_round(value: f64) -> f64 {
+    let x = value.abs()
+    let n = 0.0
+    if x < 4503599627.0 { n = fixed_magnitude(x, 1000000.0).to_f64() / 1000000.0 }
+    else if x >= 1e21 { n = x }
+    else {
+        let fixed: str = ""
+        fixed.push_f64(x, 6)
+        n = std.num.parse_f64(fixed) catch { std.Malformed { .. } => x }
+    }
+    if value < 0.0 && n != 0.0 { -n } else { n }
+}
+
+priv fn dwg_capped(value: f64) -> f64 {
+    if value > DWG_LARGEST { DWG_LARGEST } else if value < -DWG_LARGEST { -DWG_LARGEST } else { value }
+}
+
+priv fn dwg_radians(degrees: f64) -> f64 { dwg_double(degrees) / DWG_DEGREES }
+
+priv fn dwg_arc_radians(degrees: f64) -> f64 {
+    let rounded = dwg_round(degrees)
+    dwg_radians(if rounded >= 360.0 { rounded - 360.0 } else { rounded })
+}
+
+/// `toPrecision` with this many digits of a magnitude over 0, less the zeros at its end.
+priv fn dwg_significant(x: f64, count: u64) -> DwgDecimal {
+    let text: str = ""
+    text.push_f64_sci(x, (count - 1).to_u8())
+    dwg_decimal(text)
+}
+
+/// A magnitude under a millionth as `toFixed(20)` and as the reader takes its 20 decimals.
+priv fn dwg_twenty(x: f64) -> u64 {
+    let bits = x.to_bits()
+    let raw = bits >> 52
+    let mantissa = (bits & 0xf_ffff_ffff_ffff) | (if raw == 0 { 0 } else { 1u64 << 52 })
+    // Times 10^20, which is 5^20 and 20 more in the exponent.
+    let shift = 1075 - (if raw == 0 { 1 } else { raw }) - 20
+    let product = mantissa.mul_wide(95367431640625)
+    if shift >= 128 { return 0 }
+    let half = shift - 1
+    if shift > 64 {
+        let up = (product.hi >> (half - 64)) & 1
+        return (if shift == 128 { 0 } else { product.hi >> (shift - 64) }) + up
+    }
+    let up = (product.lo >> half) & 1
+    if shift == 64 { return product.hi + up }
+    ((product.hi << (64 - shift)) | (product.lo >> shift)) + up
+}
+
+/// The nearest double to a number's 15 significant digits.
+priv fn dwg_kept(value: f64, count: u64 = 15) -> f64 {
+    let x = value.abs()
+    if x == 0.0 { return 0.0 }
+    let text: str = ""
+    text.push_f64_sci(x, (count - 1).to_u8())
+    let kept = std.num.parse_f64(text) catch { std.Malformed { .. } => x }
+    if value < 0.0 { -kept } else { kept }
+}
+
+/// `readFifteenDigits`: a number written with 15 digits, or 20 decimals where it is under a
+/// millionth, and read back.
+priv fn dwg_fifteen(value: f64) -> f64 {
+    let x = value.abs()
+    if x == 0.0 { return 0.0 }
+    let read = 0.0
+    let kept = dwg_kept(x)
+    if kept < 1e-6 { read = dwg_power(dwg_twenty(kept).to_f64(), -20) }
+    else { read = dwg_printed(dwg_significant(x, 15)) }
+    if value < 0.0 { -read } else { read }
+}

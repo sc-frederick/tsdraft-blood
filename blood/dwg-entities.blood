@@ -1,0 +1,313 @@
+// The entities of model space, layouts and blocks as DWG records.
+namespace tsdraft
+
+// Object types, ODA 20.3.
+priv const DWG_TYPE_TEXT: u64 = 1
+priv const DWG_TYPE_ATTRIB: u64 = 2
+priv const DWG_TYPE_ATTDEF: u64 = 3
+priv const DWG_TYPE_SEQEND: u64 = 6
+priv const DWG_TYPE_INSERT: u64 = 7
+priv const DWG_TYPE_ARC: u64 = 17
+priv const DWG_TYPE_CIRCLE: u64 = 18
+priv const DWG_TYPE_LINE: u64 = 19
+priv const DWG_TYPE_POINT: u64 = 27
+priv const DWG_TYPE_MTEXT: u64 = 44
+priv const DWG_TYPE_POLYLINE: u64 = 77
+
+priv const DWG_WEIGHTS: [f64; 24] = [0.0, 0.05, 0.09, 0.13, 0.15, 0.18, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.53, 0.6, 0.7,
+    0.8, 0.9, 1.0, 1.06, 1.2, 1.4, 1.58, 2.0, 2.11]
+priv const DWG_BY_LAYER: u64 = 29
+priv const DWG_BY_BLOCK: u64 = 30
+
+/// What holds an entity: a block's record, the open layout (1) or model space (2).
+@derive(Copy)
+pub struct DwgOwner {
+    mode: u64
+    record: u64 = 0
+    led: bool = false
+}
+
+priv fn dwg_weight(n: std.json.DocNode, key: str, fallback: u64) -> u64 fails { DrawingError } {
+    let .Some(v) = n.get(key) else { return fallback }
+    if v.as_f64() is .Some(x) {
+        for i in 0..DWG_WEIGHTS.len() { if DWG_WEIGHTS[i] == x { return i } }
+        fail drawing_error("The leading CAD app has no lineweight of $x")
+    }
+    match v.as_str() ?? "" { "ByBlock" => DWG_BY_BLOCK, "Default" => 31, _ => DWG_BY_LAYER }
+}
+
+/// An entity's layer, color and transparency, and its owner.
+pub fn DwgPlan.look(p: DwgPlan, e: std.json.DocNode, owner: DwgOwner) -> DwgLook fails { DrawingError } {
+    let look = DwgLook { layer: p.layer(dwg_bytes(cad_field(e, "layer")))?, mode: owner.mode, owner: owner.record }
+    if e.get("color") is .Some(c) {
+        if c.is_array() {
+            let (index, rgb) = cad_rgb(c)?
+            look.color = 0x8000 | index.to_u64()
+            look.rgb = 0xc2000000 | rgb
+        } else if c.as_f64() is .Some(index) { look.color = index.to_u64() }
+        else if std.bytes.eq(c.as_str_bytes() ?? b"", "ByBlock") { look.color = 0 }
+    }
+    if owner.led { look.faded = 0x1000000; return look }
+    if e.get("transparency") is .Some(t) {
+        if t.as_f64() is .Some(percent) { look.faded = 0x2000000 | (255.0 * (100.0 - percent) / 100.0).floor().to_u64() }
+        else if std.bytes.eq(t.as_str_bytes() ?? b"", "ByBlock") { look.faded = 0x1000000 }
+    }
+    look
+}
+
+/// The look of an entity with a linetype and lineweight of its own.
+pub fn DwgPlan.look_drawn(p: DwgPlan, e: std.json.DocNode, owner: DwgOwner) -> DwgLook fails { DrawingError } {
+    let look = p.look(e, owner)?
+    if e.get("linetype") is .Some(v) {
+        let name = v.as_str_bytes() ?? b""
+        let handle = dwg_find(p.linetype_names, name) ?? { fail drawing_error("Unknown linetype ${dwg_shown(name)}") }
+        if handle == p.by_block { look.line = 1 }
+        else if handle == p.by_block + 2 { look.line = 2 }
+        else if handle != p.by_block + 1 { look.line = 3; look.linetype = handle }
+    }
+    look.weight = dwg_weight(e, "lineweight", DWG_BY_LAYER)?
+    look.scale = cad_num(e, "linetypeScale", 1.0)
+    look
+}
+
+/// LINE after its head.
+pub fn DwgRecord.segment(mut r: DwgRecord, from: GeoPoint, to: GeoPoint) {
+    r.bit(true)
+    r.rd(from.x)
+    r.dd(to.x, from.x)
+    r.rd(from.y)
+    r.dd(to.y, from.y)
+    r.level()
+}
+
+/// CIRCLE after its head, and the start of ARC.
+pub fn DwgRecord.circle(mut r: DwgRecord, center: GeoPoint, radius: f64) {
+    r.flat(center)
+    r.bd(radius)
+    r.level()
+}
+
+pub fn DwgRecord.polyline(mut r: DwgRecord, e: std.json.DocNode) {
+    let points = cad_field(e, "points")
+    let bulges = cad_field(e, "bulges")
+    let curved = false
+    let it = bulges.elems()
+    let at = points.elems()
+    while at.next(points).is_some() {
+        if it.next(bulges) is .Some(b) { if dwg_round(b.as_f64() ?? 0.0) != 0.0 { curved = true } }
+    }
+    let widths = cad_field(e, "widths")
+    let varied = e.get("widths").is_some()
+    let constant = dwg_double(cad_num(e, "width"))
+    r.bs((if cad_bool(e, "closed") { 512 } else { 0 }) | (if cad_bool(e, "linetypeGeneration") { 256 } else { 0 }) |
+        (if constant != 0.0 { 4 } else { 0 }) | (if curved { 16 } else { 0 }) | (if varied { 32 } else { 0 }))
+    if constant != 0.0 { r.bd(constant) }
+    r.bl(points.len())
+    if curved { r.bl(points.len()) }
+    if varied { r.bl(points.len()) }
+    let last = GeoPoint { x: 0.0, y: 0.0 }
+    let first = true
+    at = points.elems()
+    while at.next(points) is .Some(point) {
+        let next = dwg_point(cad_pair(point))
+        if first { r.xy(next) } else {
+            r.dd(next.x, last.x)
+            r.dd(next.y, last.y)
+        }
+        first = false
+        last = next
+    }
+    if curved {
+        it = bulges.elems()
+        for _ in 0..points.len() { r.bd(dwg_double(if it.next(bulges) is .Some(b) { b.as_f64() ?? 0.0 } else { 0.0 })) }
+    }
+    if varied {
+        it = widths.elems()
+        for _ in 0..points.len() {
+            let w = if it.next(widths) is .Some(w) { dwg_point(cad_pair(w)) } else { GeoPoint { x: 0.0, y: 0.0 } }
+            r.bd(w.x)
+            r.bd(w.y)
+        }
+    }
+}
+
+/// The start of INSERT, up to whether it has attributes.
+pub fn DwgRecord.insert(mut r: DwgRecord, at: GeoPoint, scale: GeoPoint, z: f64, rotation: f64) {
+    r.flat(at)
+    let kind: u64 = if scale.x == 1.0 { if scale.y == 1.0 { 3 } else { 1 } } else { 0 }
+    r.bits(kind, 2)
+    if kind == 0 { r.rd(scale.x) }
+    if kind != 3 {
+        r.dd(scale.y, scale.x)
+        r.dd(z, scale.x)
+    }
+    r.bd(rotation)
+    r.xyz(0.0, 0.0, 1.0)
+}
+
+/// An insert, its attributes and the end of their sequence.
+pub fn DwgFile.insert(mut f: DwgFile, p: DwgPlan, e: std.json.DocNode, slot: DwgSlot, owner: DwgOwner) fails { DrawingError } {
+    let look = p.look(e, owner)?
+    let b = p.blocks[slot.link]
+    let count = b.definitions.len()
+    let id = dwg_bytes(cad_field(e, "id"))
+    let end = if id.len() == 0 { slot.handle + count + 1 } else { dwg_key(b"attrib-end:", id) }
+    let own: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { own.push(if id.len() == 0 { slot.handle + 1 + i } else { dwg_tag_key(b"attrib:", id, b.definitions[i].tag) }) }
+    f.r.open(slot.handle)
+    f.r.entity(slot.handle, look)
+    f.r.insert(dwg_point(cad_point(e, "at")), dwg_point(cad_point(e, "scale", 1.0)), 1.0, dwg_radians(cad_num(e, "rotation")))
+    f.r.bit(count > 0)
+    if count > 0 { f.r.bl(count) }
+    f.r.hard(b.record)
+    for handle in own { f.r.hard_owner(handle) }
+    if count > 0 { f.r.hard_owner(end) }
+    f.add(slot.handle, DWG_TYPE_INSERT)
+    if count == 0 { return }
+    for i in 0..count {
+        let d = b.definitions[i]
+        let s = p.styles[d.text.style]
+        let value = d.set_by(e)
+        let placed = d.place(s, e, b.base)
+        let facing = if placed.mirrored { DWG_MIRRORED } else { DWG_DEFAULT }
+        f.r.open(own[i])
+        f.r.entity(own[i], DwgLook { layer: d.layer, owner: slot.handle })
+        if d.paragraph {
+            let _ = d.text.start(s, value, 1.0, 1.0)?
+            f.r.line(placed.text, s, b"", if placed.uneven { placed.width } else { 1.0 }, if placed.uneven { placed.oblique } else { 0.0 }, facing, .Some(dwg_attribute_start(placed.text, s)))?
+            let note = placed.note(d)
+            let drawn = placed.value(d, value)
+            let laid = dwg_laid(dwg_lay(note, s, drawn)?)
+            f.r.attribute(2, s.handle)
+            f.r.embedded(d.layer, note, laid, s.handle, drawn, placed.mirrored)
+        } else {
+            f.r.line(placed.text, s, value, placed.width, placed.oblique, facing, .None)?
+            f.r.attribute(1, s.handle)
+        }
+        f.r.tagged(d.tag)
+        f.add(own[i], DWG_TYPE_ATTRIB)
+    }
+    f.r.open(end)
+    f.r.entity(end, DwgLook { layer: look.layer, owner: slot.handle })
+    f.add(end, DWG_TYPE_SEQEND)
+}
+
+/// The definitions of a block's attributes.
+pub fn DwgFile.definitions(mut f: DwgFile, p: DwgPlan, b: DwgBlock) fails { DrawingError } {
+    for d in b.definitions {
+        let handle = dwg_tag_key(b"attdef:", b.name, d.tag)
+        let s = p.styles[d.text.style]
+        f.r.open(handle)
+        f.r.entity(handle, DwgLook { layer: d.layer, owner: b.record, faded: if b.led { 0x1000000 } else { 0 } })
+        if d.paragraph {
+            let _ = d.text.start(s, d.value, 1.0, 1.0)?
+            f.r.line(d.text, s, b"", 1.0, 0.0, DWG_DEFAULT, .Some(dwg_attribute_start(d.text, s)))?
+            let laid = dwg_laid(dwg_lay(d.note, s, d.value)?)
+            f.r.attribute(4, s.handle)
+            f.r.embedded(d.layer, d.note, laid, s.handle, d.value, false)
+        } else {
+            f.r.line(d.text, s, d.value, s.width, s.oblique, DWG_DEFAULT, .None)?
+            f.r.attribute(1, s.handle)
+        }
+        f.r.tagged(d.tag)
+        f.r.rc(0)
+        f.r.text(d.prompt, true)
+        f.add(handle, DWG_TYPE_ATTDEF)
+    }
+}
+
+/// Writes the entities of a block, a layout or model space.
+pub fn DwgFile.entities(mut f: DwgFile, p: DwgPlan, scene: DwgScene, root: std.json.DocNode, n: std.json.DocNode, slots: [DwgSlot], owner: DwgOwner) fails { DrawingError } {
+    let list = cad_field(n, "entities")
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(e) {
+        let slot = slots[i]
+        i += 1
+        if slot.kind == DWG_INSERT { f.insert(p, e, slot, owner)?; continue }
+        if slot.kind == DWG_LEADER || slot.kind == DWG_TABLE || dwg_dimension(slot.kind) {
+            f.r.open(slot.handle)
+            let code = if slot.kind == DWG_LEADER {
+                f.r.entity(slot.handle, p.look(e, owner)?)
+                f.leader(p, scene.leaders[slot.link], root, e)?
+                501
+            } else if slot.kind == DWG_TABLE {
+                // A table takes the color of its layer.
+                f.r.entity(slot.handle, DwgLook { layer: p.layer(dwg_bytes(cad_field(e, "layer")))?, mode: owner.mode, owner: owner.record })
+                f.grid(p, scene.grids[slot.link], e)?
+                p.class_table + 1
+            } else { f.dimension(p, scene, root, e, slot, p.look(e, owner)?)? }
+            f.add(slot.handle, code)
+            continue
+        }
+        let look = p.look_drawn(e, owner)?
+        if slot.kind == DWG_IMAGE || slot.kind == DWG_WIPEOUT || slot.kind == DWG_UNDERLAY {
+            look.scale = 1.0
+            if slot.kind == DWG_UNDERLAY { look = DwgLook { layer: look.layer, line: look.line, linetype: look.linetype, weight: look.weight, mode: look.mode, owner: look.owner } }
+        }
+        f.r.open(slot.handle)
+        f.r.entity(slot.handle, look)
+        if slot.kind == DWG_IMAGE { f.image(p, e, slot); continue }
+        let code = match slot.kind {
+            0 => {
+                f.r.segment(dwg_point(cad_point(e, "from")), dwg_point(cad_point(e, "to")))
+                DWG_TYPE_LINE
+            },
+            1 => {
+                f.r.polyline(e)
+                DWG_TYPE_POLYLINE
+            },
+            2 => {
+                let t = dwg_place(e, p.style(e)?)
+                let s = p.styles[t.style]
+                f.r.line(t, s, dwg_bytes(cad_field(e, "value")), s.width, s.oblique, DWG_FACING, .None)?
+                f.r.hard(s.handle)
+                DWG_TYPE_TEXT
+            },
+            4 => {
+                f.r.circle(dwg_point(cad_point(e, "center")), dwg_double(cad_num(e, "radius")))
+                f.r.bd(dwg_arc_radians(cad_num(e, "startAngle")))
+                f.r.bd(dwg_arc_radians(cad_num(e, "endAngle")))
+                DWG_TYPE_ARC
+            },
+            5 => {
+                f.r.circle(dwg_point(cad_point(e, "center")), dwg_double(cad_num(e, "radius")))
+                DWG_TYPE_CIRCLE
+            },
+            9 => {
+                let note = dwg_note(e, p.style(e)?)
+                f.r.paragraph(note, p.laid[slot.link], p.styles[note.style].handle, dwg_bytes(cad_field(e, "value")))
+                DWG_TYPE_MTEXT
+            },
+            10 => {
+                f.r.hatch(p, root, e)?
+                DWG_TYPE_HATCH
+            },
+            12 => {
+                f.r.spline(e)?
+                DWG_TYPE_SPLINE
+            },
+            13 => {
+                f.r.ellipse(e)
+                DWG_TYPE_ELLIPSE
+            },
+            15 => {
+                f.r.wipeout(e)
+                p.class_wipeout
+            },
+            16 => {
+                f.r.underlay(e, p.pdfs[slot.link].handle)
+                p.class_pdf + 1
+            },
+            11 => {
+                let turned = dwg_round(cad_num(e, "rotation")) % 360.0
+                f.r.flat(dwg_point(cad_point(e, "at")))
+                f.r.level()
+                f.r.bd(if turned == 0.0 { 0.0 } else { dwg_double(360.0 - turned) * std.f64.PI / 180.0 })
+                DWG_TYPE_POINT
+            },
+            _ => { fail drawing_error("Native DWG does not yet write a ${DWG_KINDS[slot.kind]}") },
+        }
+        f.add(slot.handle, code)
+    }
+}

@@ -1,0 +1,452 @@
+// Text, paragraphs and attributes as DWG records, and where each reaches. The leading CAD app
+// draws a DWG's text from where the file says it starts, so justified text is placed here.
+namespace tsdraft
+
+/// `Number(fifteenDigits(x))`.
+priv fn dwg_readable(value: f64) -> f64 {
+    let kept = dwg_kept(value)
+    if kept.abs() >= 1e-6 || kept == 0.0 { return kept }
+    let x = dwg_twenty(kept.abs()).to_f64() / 1e20
+    if kept < 0.0 { -x } else { x }
+}
+
+/// The unit direction of a paragraph's lines, with 15 digits.
+priv fn dwg_direction(rotation: f64) -> GeoPoint {
+    let degrees = dwg_round((rotation % 360.0 + 360.0) % 360.0)
+    if degrees == 0.0 || degrees == 360.0 { return GeoPoint { x: 1.0, y: 0.0 } }
+    let turn = degrees * std.f64.PI / 180.0
+    GeoPoint { x: dwg_readable(js_cos(turn)), y: dwg_readable(js_sin(turn)) }
+}
+
+priv fn dwg_axis(direction: GeoPoint) -> GeoPoint {
+    if direction.x == 1.0 && direction.y == 0.0 { return direction }
+    let x = dwg_fifteen(direction.x)
+    let y = dwg_fifteen(direction.y)
+    let inverse = 1.0 / (x * x + y * y).sqrt()
+    GeoPoint { x: x * inverse, y: y * inverse }
+}
+
+priv fn dwg_point(p: GeoPoint) -> GeoPoint { GeoPoint { x: dwg_double(p.x), y: dwg_double(p.y) } }
+
+pub fn GeoPoint.placed(at: GeoPoint, direction: GeoPoint, along: f64, up: f64) -> GeoPoint {
+    GeoPoint { x: at.x + along * direction.x - up * direction.y, y: at.y + along * direction.y + up * direction.x }
+}
+
+/// The corners of a box in the order of tsdraft's measures.
+pub fn GeoPoint.corners(at: GeoPoint, direction: GeoPoint, box: GeoBox) -> [GeoPoint; 4] {
+    [at.placed(direction, box.low.x, box.low.y), at.placed(direction, box.high.x, box.low.y),
+        at.placed(direction, box.high.x, box.high.y), at.placed(direction, box.low.x, box.high.y)]
+}
+
+// Paragraphs.
+
+pub struct DwgColumns {
+    count: u64 = 0
+    // Given as a number, not as many as the text needs.
+    fixed: bool = false
+    // One height for every column.
+    even: bool = false
+    gutter: f64 = 0.0
+    heights: Vec<f64> = []
+}
+
+/// What a paragraph's layout and record read, as the drawing gives it.
+pub struct DwgNote {
+    at: GeoPoint
+    rotation: f64
+    // The direction itself, where a label holds it.
+    direction: GeoPoint = GeoPoint { x: 0.0, y: 0.0 }
+    height: f64
+    width: f64 = 0.0
+    spacing: f64 = 1.0
+    // Left, center or right.
+    align: u64 = 0
+    // Top, middle or bottom.
+    valign: u64 = 0
+    exactly: bool = false
+    // The rules of a dimension's text (1) or a table's (2).
+    rules: u64 = 0
+    style: u64 = 0
+    // The height of its mask over its text's, or 0 for none.
+    mask: f64 = 0.0
+    mask_color: u64 = 256
+    columns: DwgColumns = DwgColumns {}
+}
+
+@derive(Copy)
+pub struct DwgLaid {
+    frame: GeoBox
+    ink: GeoBox
+    inked: bool
+    widest: f64 = 0.0
+    columns: u64 = 0
+    tallest: f64 = 0.0
+}
+
+priv fn dwg_note(e: std.json.DocNode, style: u64) -> DwgNote {
+    let note = DwgNote { at: cad_point(e, "at"), rotation: cad_num(e, "rotation"), height: cad_num(e, "height"),
+        width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0), style,
+        align: match cad_str(e, "align") { "center" => 1, "right" => 2, _ => 0 },
+        valign: match cad_str(e, "valign") { "middle" => 1, "bottom" => 2, _ => 0 },
+        exactly: std.bytes.eq(dwg_bytes(cad_field(e, "lineSpacingStyle")), "exactly") }
+    if e.get("mask") is .Some(mask) {
+        if mask.is_object() {
+            note.mask = dwg_round(cad_num(mask, "offsetFactor", 1.5))
+            note.mask_color = cad_num(mask, "color", 256.0).to_u64()
+        } else if mask.as_bool() ?? false { note.mask = 1.5 }
+    }
+    if e.get("columns") is .Some(c) {
+        let columns = DwgColumns { gutter: std.f64.max(dwg_round(cad_num(c, "gutter", 5.0 * std.f64.max(dwg_round(note.height), 0.0))), 0.0) }
+        if c.get("heights") is .Some(list) {
+            columns.count = 1000
+            let it = list.elems()
+            while it.next(list) is .Some(h) {
+                if columns.heights.len() < 1000 { columns.heights.push(std.f64.max(dwg_round(h.as_f64() ?? 0.0), 0.0)) }
+            }
+        } else {
+            columns.even = true
+            columns.fixed = c.get("count").is_some()
+            columns.count = std.f64.min(std.f64.max(cad_num(c, "count", 1000.0).floor(), 1.0), 1000.0).to_u64()
+            columns.heights.push(std.f64.max(dwg_round(cad_num(c, "height")), 0.0))
+        }
+        note.columns = move columns
+    }
+    note
+}
+
+/// The angles the `\Q` codes of a text may set and their tangents, as paragraph-layout.mjs gives them.
+priv fn dwg_angles(mut data: std.bytes.Bytes, value: [u8]) -> u64 fails { DrawingError } {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 3 < value.len() {
+        i += 1
+        if value[i - 1] != '\\' || value[i] != 'Q' { continue }
+        let end = i + 1
+        if value[end] == '-' { end += 1 }
+        while end < value.len() && (std.text.is_ascii_digit(value[end]) || value[end] == '.') { end += 1 }
+        if end == value.len() || value[end] != ';' { continue }
+        let angle = std.num.parse_f64(dwg_shown(value[i + 1..end])) ?? continue
+        let lean = js_tan(angle * std.f64.PI / 180.0)
+        data.push_u64_le(angle.to_bits())
+        data.push_u64_le((if lean.is_finite() { lean } else { 0.0 }).to_bits())
+        count += 1
+        if count > 64 { fail drawing_error("A paragraph sets more angles than native layout takes") }
+    }
+    count
+}
+
+/// The numbers and lines `lay_run` gives a paragraph.
+priv fn dwg_lay(n: DwgNote, s: DwgStyle, value: [u8]) -> std.bytes.Bytes fails { DrawingError } {
+    let units = std.bytes.Bytes.with_capacity(2 * value.len())
+    dwg_units(mut units, value, false)
+    let angles = std.bytes.Bytes.new()
+    let turned = dwg_angles(mut angles, value)?
+    let lean = js_tan(dwg_round(s.oblique) * std.f64.PI / 180.0)
+    let spacing = dwg_round(n.spacing)
+    let c = n.columns
+    let flags = n.rules | (if n.exactly { 4 } else { 0 }) | (if c.fixed { 32 } else { 0 }) | (if c.even { 64 } else { 0 })
+    let data = std.bytes.Bytes.with_capacity(168 + 8 * c.heights.len() + angles.len() + units.len())
+    for v in [0.0f64, flags.to_f64(), s.font.index.to_f64(), n.align.to_f64(), n.valign.to_f64(),
+        std.f64.max(dwg_round(n.height), 0.0), dwg_round(s.width), dwg_round(s.oblique),
+        if lean.is_finite() { lean } else { 0.0 }, std.f64.max(dwg_round(n.width), 0.0),
+        if spacing >= 0.25 && spacing <= 4.0 { spacing } else { 1.0 }, c.count.to_f64(), c.gutter,
+        c.heights.len().to_f64(), turned.to_f64(), 22.0, 0.0, 0.0, 0.0, 0.0, (units.len() / 2).to_f64()] {
+        if v.abs() > 1e15 { fail drawing_error("A paragraph is larger than native layout takes") }
+        data.push_u64_le(v.to_bits())
+    }
+    for h in c.heights { data.push_u64_le(h.to_bits()) }
+    data.push_bytes(angles)
+    data.push_bytes(units)
+    let room: u64 = 8192 + 8 * units.len()
+    loop {
+        let out = std.bytes.Bytes.zeroed(room)
+        let size = lay_run(data, mut out.slice_mut(0, room)) ?? 0
+        if size == 8 && lay_number(out, 0) <= 1073741823.0 && lay_number(out, 0) > room.to_f64() {
+            room = lay_number(out, 0).to_u64()
+            continue
+        }
+        if size < 144 { fail drawing_error("Native layout does not take a paragraph") }
+        out.truncate(size)
+        return out
+    }
+}
+
+priv fn dwg_laid(out: [u8]) -> DwgLaid {
+    let laid = DwgLaid { frame: GeoBox { low: geo_point(out, 72), high: geo_point(out, 88) }, columns: lay_whole(out, 7),
+        inked: lay_number(out, 13) != 0.0, ink: GeoBox { low: geo_point(out, 112), high: geo_point(out, 128) } }
+    let at: u64 = 18
+    for _ in 0..laid.columns {
+        laid.tallest = std.f64.max(laid.tallest, lay_number(out, at + 3) - lay_number(out, at + 1))
+        at += 4
+    }
+    for _ in 0..lay_whole(out, 5) {
+        laid.widest = std.f64.max(laid.widest, lay_number(out, at + 4) - lay_number(out, at + 3))
+        at += 8 + 12 * lay_whole(out, at + 7)
+    }
+    laid
+}
+
+pub fn DwgRecord.mask(mut r: DwgRecord, factor: f64, color: u64) {
+    if factor == 0.0 { r.bl(0); return }
+    r.bl(if color == 256 { 3 } else { 1 })
+    r.bd(dwg_double(factor))
+    r.color(if color == 256 { 0xc0000000 } else { 0xc3000000 | color })
+    r.bl(0)
+}
+
+/// MTEXT after its head. The leading CAD app reads a mirrored one, of an attribute, from behind.
+pub fn DwgRecord.paragraph(mut r: DwgRecord, n: DwgNote, l: DwgLaid, style: u64, value: [u8], mirrored: bool = false) {
+    let at = dwg_point(n.at)
+    let axis = dwg_axis(if n.direction.x == 0.0 && n.direction.y == 0.0 { dwg_direction(n.rotation) } else { n.direction })
+    if mirrored {
+        at.x = -at.x
+        axis.x = -axis.x
+    }
+    let c = n.columns
+    let width = dwg_double(n.width)
+    let tall = 0.0
+    let reach = GeoPoint { x: dwg_capped(l.widest), y: dwg_capped(l.frame.high.y - l.frame.low.y) }
+    let count = if c.fixed { c.count } else { std.num.max(1u64, l.columns) }
+    if c.count > 0 {
+        let total = dwg_round(count.to_f64() * std.f64.max(dwg_round(n.width), 0.0) + (count - 1).to_f64() * c.gutter)
+        width = dwg_double(total)
+        tall = dwg_double(c.heights.get_cloned(0) ?? 0.0)
+        reach.y = dwg_capped(l.tallest)
+        if count > 1 { reach.x = dwg_capped(total) }
+    }
+    let held = 1 + n.align + 3 * n.valign
+    r.flat(at)
+    r.xyz(0.0, 0.0, if mirrored { -1.0 } else { 1.0 })
+    r.flat(axis)
+    r.bd(width)
+    r.bd(tall)
+    r.bd(dwg_double(n.height))
+    r.bs(held)
+    r.bs(1)
+    r.bd(reach.y)
+    r.bd(reach.x)
+    r.text(value, true)
+    r.hard(style)
+    r.bs(if n.exactly { 2 } else { 1 })
+    r.bd(dwg_double(n.spacing))
+    r.bit(false)
+    r.mask(n.mask, n.mask_color)
+    r.bit(true)
+    r.bs(4)
+    r.bit(true)
+    r.hard(0)
+    r.bl(held)
+    r.flat(axis)
+    r.flat(at)
+    r.bd(width)
+    r.bd(tall)
+    r.bd(reach.x)
+    r.bd(reach.y)
+    if c.count == 0 { r.bs(0); return }
+    r.bs(if c.fixed { 1 } else { 2 })
+    r.bl(count)
+    r.bd(dwg_double(std.f64.max(dwg_round(n.width), 0.0)))
+    r.bd(dwg_double(c.gutter))
+    r.bit(c.even && !c.fixed)
+    r.bit(false)
+    if !c.even && !c.fixed { for k in 0..count { r.bd(dwg_double(c.heights.get_cloned(k) ?? 0.0)) } }
+}
+
+// Text.
+
+pub fn DwgText.justified(t: DwgText) -> bool { t.align != 0 || t.valign != 0 }
+
+/// Refuses text whose start the leading CAD app counts in a way this can't work out.
+pub fn DwgText.check(t: DwgText, value: [u8]) fails { DrawingError } {
+    if t.align == 0 || value.is_empty() { return }
+    let n = value.len()
+    let spaced = value[0] == ' ' || value[n - 1] == ' ' || n > 1 && (value[0] == 0xc2 && value[1] == 0xa0 || value[n - 2] == 0xc2 && value[n - 1] == 0xa0)
+    for i in 1..n { if value[i] == '%' && value[i - 1] == '%' { spaced = true } }
+    if spaced { fail drawing_error("A DWG cannot place justified text with %% or a space at either end: ${dwg_shown(value)}") }
+}
+
+/// How far a justified text starts from its point, along its line and up.
+pub fn DwgText.start(t: DwgText, s: DwgStyle, value: [u8], height: f64, width: f64) -> GeoPoint fails { DrawingError } {
+    t.check(value)?
+    let along = 0.0
+    let up = match t.valign { 1 => text_number(s.face, 0) * height, 2 => -height / 2.0, 3 => -height, _ => 0.0 }
+    if t.align != 0 {
+        let units = std.bytes.Bytes.with_capacity(2 * value.len())
+        dwg_units(mut units, value, false)
+        let run = text_read(units, s.face, if t.align == 4 { 3 } else { t.align.to_u8() }, false)
+        if run.approximate { fail drawing_error("A DWG cannot place the justified text ${dwg_shown(value)}") }
+        let end = run.advances + run.tail
+        along = -(if t.align == 2 { end } else { (run.head + end) / 2.0 }) * height * width
+        if t.align == 4 { up = 0.0 - run.middle * height }
+    }
+    GeoPoint { x: along, y: up }
+}
+
+/// How a text faces: TEXT gives its extrusion, and an attribute leaves out the default.
+priv const DWG_FACING: u64 = 0
+priv const DWG_DEFAULT: u64 = 1
+priv const DWG_MIRRORED: u64 = 2
+
+/// TEXT_DATA. `start` is where the leading CAD app starts it, of a paragraph's attribute.
+pub fn DwgRecord.line(mut r: DwgRecord, t: DwgText, s: DwgStyle, value: [u8], factor: f64, slant: f64, facing: u64, start: Option<GeoPoint>) fails { DrawingError } {
+    let rotation = dwg_radians(t.rotation)
+    let width = dwg_double(factor)
+    let oblique = dwg_radians(slant)
+    let height = dwg_double(t.height)
+    let at = dwg_point(t.at)
+    let from = at
+    if start is .Some(p) { from = p }
+    else if t.justified() {
+        let offset = t.start(s, value, height, width)?
+        let cos = js_cos(rotation)
+        let sin = js_sin(rotation)
+        from = GeoPoint { x: at.x + offset.x * cos - offset.y * sin, y: at.y + offset.x * sin + offset.y * cos }
+    }
+    r.rc(0x21 | (if t.justified() { 0 } else { 2 }) | (if oblique == 0.0 { 4 } else { 0 }) | (if rotation == 0.0 { 8 } else { 0 }) |
+        (if width == 1.0 { 16 } else { 0 }) | (if t.align == 0 { 64 } else { 0 }) | (if t.valign == 0 { 128 } else { 0 }))
+    r.xy(from)
+    if t.justified() {
+        r.dd(at.x, from.x)
+        r.dd(at.y, from.y)
+    }
+    r.bit(facing == DWG_DEFAULT)
+    if facing != DWG_DEFAULT { r.xyz(0.0, 0.0, if facing == DWG_MIRRORED { -1.0 } else { 1.0 }) }
+    r.bit(true)
+    if oblique != 0.0 { r.rd(oblique) }
+    if rotation != 0.0 { r.rd(rotation) }
+    r.rd(height)
+    if width != 1.0 { r.rd(width) }
+    r.text(value, true)
+    if t.align != 0 { r.bs(t.align) }
+    if t.valign != 0 { r.bs(t.valign) }
+}
+
+/// The corners of a text's box and the two below it by its descent.
+pub fn DwgText.box(t: DwgText, s: DwgStyle, value: [u8]) -> [GeoPoint; 6] {
+    let units = std.bytes.Bytes.with_capacity(2 * value.len())
+    dwg_units(mut units, value, false)
+    let turn = (if t.rotation.round() == t.rotation { t.rotation } else { dwg_round(t.rotation) }) * std.f64.PI / 180.0
+    let direction = GeoPoint { x: js_cos(turn), y: js_sin(turn) }
+    let record = std.bytes.Bytes.zeroed(TEXT_HEADER)
+    record.set(8, if t.align == 4 { 3 } else { t.align.to_u8() })
+    record.set(9, if t.valign == 0 { 0 } else { 4 - t.valign.to_u8() })
+    let numbers = [t.height, s.width, js_tan(s.oblique * std.f64.PI / 180.0), t.at.x, t.at.y, direction.x, direction.y]
+    for i in 0..numbers.len() { record.put_u64_le(16 + 8 * i, numbers[i].to_bits()) }
+    record.push_bytes(units)
+    let out = [0u8; 144]
+    text_layout(record, s.face, mut out)
+    let c = [geo_point(out, 72), geo_point(out, 88), geo_point(out, 104), geo_point(out, 120)]
+    let below = text_number(out, 48) / t.height
+    if below.is_nan() { below = 0.0 }
+    [c[0], c[1], c[2], c[3],
+        GeoPoint { x: c[0].x - (c[3].x - c[0].x) * below, y: c[0].y - (c[3].y - c[0].y) * below },
+        GeoPoint { x: c[1].x - (c[2].x - c[1].x) * below, y: c[1].y - (c[2].y - c[1].y) * below }]
+}
+
+// Attributes.
+
+/// An attribute definition where an insert puts it.
+pub struct DwgPlaced {
+    text: DwgText
+    width: f64
+    oblique: f64
+    mirrored: bool
+    // The scale of its height, and whether the insert's scale differs along the two axes.
+    rise: f64
+    uneven: bool
+}
+
+/// `x.toFixed(4)`.
+priv fn dwg_four(x: f64) -> str {
+    let out: str = ""
+    // A tie goes up, where Blood's goes to the even digit. It has an odd number of 32nds.
+    let parts = x.abs() * 32.0
+    let tie = parts < 9007199254740992.0 && parts.floor() == parts && parts % 2.0 == 1.0
+    out.push_f64(if tie { x + (if x < 0.0 { -0.00001 } else { 0.00001 }) } else { x }, 4)
+    out
+}
+
+pub fn DwgDefinition.place(d: DwgDefinition, s: DwgStyle, e: std.json.DocNode, base: GeoPoint) -> DwgPlaced {
+    let scale = cad_point(e, "scale", 1.0)
+    let at = cad_point(e, "at")
+    let sx = dwg_round(scale.x)
+    let sy = dwg_round(scale.y)
+    let m = cad_matrix(GeoPoint { x: dwg_round(at.x), y: dwg_round(at.y) }, GeoPoint { x: sx, y: sy },
+        dwg_round(cad_num(e, "rotation")), GeoPoint { x: dwg_round(base.x), y: dwg_round(base.y) })
+    let mirrored = m.a * m.d - m.b * m.c < 0.0
+    if mirrored {
+        m.a = -m.a
+        m.c = -m.c
+        m.x = -m.x
+    }
+    let own = GeoPoint { x: dwg_round(d.text.at.x), y: dwg_round(d.text.at.y) }
+    let factor = if d.paragraph { 1.0 } else { dwg_round(s.width) }
+    let slant = js_tan((if d.paragraph { 0.0 } else { dwg_round(s.oblique) }) * std.f64.PI / 180.0)
+    let turn = dwg_round(d.text.rotation) * std.f64.PI / 180.0
+    let cos = js_cos(turn)
+    let sin = js_sin(turn)
+    let along = GeoPoint { x: m.a * cos + m.c * sin, y: m.b * cos + m.d * sin }
+    let up = GeoPoint { x: m.a * (slant * cos - sin) + m.c * (slant * sin + cos), y: m.b * (slant * cos - sin) + m.d * (slant * sin + cos) }
+    let length = js_hypot(along.x, along.y)
+    let rise = (along.x * up.y - along.y * up.x) / length
+    let run = (along.x * up.x + along.y * up.y) / length
+    let text = d.text
+    text.at = cad_map(m, own)
+    text.height = dwg_round(d.text.height) * rise
+    text.rotation = js_atan2(along.y, along.x) * 180.0 / std.f64.PI
+    DwgPlaced { text, width: factor * length / rise, oblique: js_atan2(run, rise) * 180.0 / std.f64.PI, mirrored, rise, uneven: sx.abs() != sy.abs() }
+}
+
+/// The paragraph of a placed attribute.
+pub fn DwgPlaced.note(p: DwgPlaced, d: DwgDefinition) -> DwgNote {
+    let n = d.note
+    DwgNote { at: p.text.at, rotation: p.text.rotation, height: p.text.height, width: if n.width == 0.0 { 0.0 } else { dwg_round(n.width) * p.rise },
+        spacing: n.spacing, align: n.align, valign: n.valign, exactly: n.exactly, style: n.style }
+}
+
+/// A paragraph that an insert stretches starts with its width factor.
+pub fn DwgPlaced.value(p: DwgPlaced, d: DwgDefinition, value: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16)
+    if d.paragraph && p.uneven {
+        out.push_str("\\W")
+        out.push_str(dwg_four(p.width))
+        out.push_str(";")
+    }
+    out.push_bytes(value)
+    out
+}
+
+/// Where the line of a paragraph's attribute starts.
+priv fn dwg_attribute_start(t: DwgText, s: DwgStyle) -> GeoPoint {
+    let height = dwg_round(t.height)
+    let turn = dwg_round(t.rotation) / DWG_DEGREES
+    let up = match t.valign { 1 => text_number(s.face, 0) * height, 2 => -height / 2.0, _ => -height }
+    let x = dwg_round(t.at.x) - up * js_sin(turn)
+    let y = dwg_round(t.at.y) + up * js_cos(turn)
+    let most = 9.99999999999999e99
+    GeoPoint { x: dwg_fifteen(dwg_readable(std.f64.max(-most, std.f64.min(most, x)))),
+        y: dwg_fifteen(dwg_readable(std.f64.max(-most, std.f64.min(most, y)))) }
+}
+
+/// ATTRIB or ATTDEF after the text's own fields: its kind, style, paragraph and tag.
+pub fn DwgRecord.attribute(mut r: DwgRecord, kind: u64, style: u64) {
+    r.rc(0)
+    r.rc(kind)
+    r.hard(style)
+}
+
+/// The paragraph an attribute embeds after its start.
+pub fn DwgRecord.embedded(mut r: DwgRecord, layer: u64, n: DwgNote, l: DwgLaid, style: u64, value: [u8], mirrored: bool) {
+    r.look(DwgLook { layer })
+    r.soft(0)
+    r.hard(layer)
+    r.paragraph(n, l, style, value, mirrored)
+    r.bs(0)
+}
+
+pub fn DwgRecord.tagged(mut r: DwgRecord, tag: [u8]) {
+    r.text(tag, true)
+    r.bs(0)
+    r.rc(0)
+    r.bit(true)
+}

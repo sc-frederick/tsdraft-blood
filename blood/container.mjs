@@ -2,6 +2,9 @@ import { metadata } from "./sections.mjs";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { fieldBatch } from "./fields.mjs";
 import { writeDwg } from "../src/write/dwg/writer.ts";
+import { isString } from "../src/guards.ts";
+import { fromJSON } from "../src/json.ts";
+import { drawingBytes } from "./dwg-snapshot.mjs";
 
 const limit = 2_000_000_000;
 
@@ -59,10 +62,40 @@ export function buildContainer(sections, call) {
   return call("tsdraft_container", input, Math.min(limit, capacity));
 }
 
-export function toDWG(drawing, call) {
+// The whole file from a drawing's JSON, or nothing where Blood leaves the drawing to the
+// standard writer: one that fails a check, or that it cannot check or write.
+function nativeDWG(json, call) {
+  const capacity = Math.min(limit, 4 * json.length + 1_048_576);
+  const file = call("tsdraft_dwg", json, capacity, true);
+
+  if (file?.length !== 8) return file;
+
+  // Eight bytes are the size it needs.
+  const size = new DataView(file.buffer, file.byteOffset, 8).getUint32(0, true);
+  const larger = size > capacity && size <= limit && call("tsdraft_dwg", json, size, true);
+
+  return larger && larger.length !== 8 ? larger : undefined;
+}
+
+function standardDWG(drawing, call) {
   return writeDwg(drawing, {
     frameObjects: (emit) => fieldBatch(emit, call),
     metadata: (db) => metadata(db, call),
     buildContainer: (sections) => buildContainer(sections, call),
   });
+}
+
+export function toDWG(drawing, call) {
+  const json = drawingBytes(drawing);
+
+  return (json && nativeDWG(json, call)) ?? standardDWG(drawing, call);
+}
+
+/** The DWG of a drawing's JSON text, with the errors of `fromJSON` and `toDWG`. */
+export function dwgJSON(json, call) {
+  if (!isString(json)) throw new TypeError("Expected a drawing as a JSON string");
+  const text =
+    json.length <= 4_194_304 && json.isWellFormed() ? new TextEncoder().encode(json) : undefined;
+
+  return (text && nativeDWG(text, call)) ?? standardDWG(fromJSON(json), call);
 }

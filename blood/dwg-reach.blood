@@ -1,0 +1,376 @@
+// How far a drawing reaches: the extents its header and layouts hold, from the numbers as
+// written, and the view model space opens at, from the drawing's own numbers with the ink of its
+// text. A block keeps its points once, and each insert maps them.
+namespace tsdraft
+
+@derive(Copy)
+pub struct DwgChild {
+    block: u64
+    matrix: CadMatrix
+    // Its attributes' text in its block's coordinates, of an insert in a block.
+    ink: GeoBox
+    // How many of the holder's points, and of its attributes' corners, come before it.
+    points: u64
+    corners: u64
+}
+
+pub struct DwgReach {
+    // The extents, where the first of equal numbers stays.
+    box: GeoBox = DWG_NOWHERE
+    view: GeoBox = DWG_NOWHERE
+    // A block's entities, whose points wait for its inserts.
+    inside: bool = false
+    // Not a layout, which needs no view.
+    viewed: bool = true
+    points: Vec<GeoPoint> = []
+    children: Vec<DwgChild> = []
+    // The paragraphs among its children's attributes, placed by each child.
+    corners: Vec<GeoPoint> = []
+    // What an insert of it draws, and the inserts under one.
+    draws: u64 = 0
+    enters: u64 = 0
+}
+
+priv const DWG_NOWHERE: GeoBox = GeoBox { low: GeoPoint { x: std.f64.INFINITY, y: std.f64.INFINITY },
+    high: GeoPoint { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY } }
+
+/// Math.min and Math.max, for which -0 is under 0.
+pub fn GeoBox.widen(mut b: GeoBox, p: GeoPoint) {
+    b.low.x = std.f64.minimum(b.low.x, p.x)
+    b.low.y = std.f64.minimum(b.low.y, p.y)
+    b.high.x = std.f64.maximum(b.high.x, p.x)
+    b.high.y = std.f64.maximum(b.high.y, p.y)
+}
+
+pub fn GeoBox.widen_box(mut b: GeoBox, inner: GeoBox, m: CadMatrix) {
+    if inner.low.x == std.f64.INFINITY { return }
+    for x in [inner.low.x, inner.high.x] {
+        for y in [inner.low.y, inner.high.y] { b.widen(cad_map(m, GeoPoint { x, y })) }
+    }
+}
+
+pub fn DwgReach.add(mut r: DwgReach, p: GeoPoint) {
+    if r.inside { r.points.push(p) } else { r.box.include(p) }
+}
+
+/// A point of the drawing for both boxes.
+pub fn DwgReach.mark(mut r: DwgReach, p: GeoPoint) {
+    r.view.widen(p)
+    r.add(if r.inside { p } else { dwg_point(p) })
+}
+
+/// A box measured the same way for the extents of a space, its view and a block.
+pub fn DwgReach.mark_box(mut r: DwgReach, b: GeoBox) {
+    r.view.widen(b.low)
+    r.view.widen(b.high)
+    r.add(b.low)
+    if r.inside {
+        r.add(GeoPoint { x: b.high.x, y: b.low.y })
+        r.add(b.high)
+        r.add(GeoPoint { x: b.low.x, y: b.high.y })
+    } else { r.add(b.high) }
+}
+
+priv fn dwg_any(n: std.json.DocNode, key: str) -> bool {
+    let .Some(list) = n.get(key) else { return false }
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        if v.is_array() { if dwg_round(cad_at(v, 0)) != 0.0 || dwg_round(cad_at(v, 1)) != 0.0 { return true } }
+        else if dwg_round(v.as_f64() ?? 0.0) != 0.0 { return true }
+    }
+    false
+}
+
+/// The box of a polyline with bulges or widths.
+priv fn dwg_curved_box(e: std.json.DocNode, closed: bool) -> GeoBox fails { DrawingError } {
+    let points = cad_field(e, "points")
+    let bulges = cad_field(e, "bulges")
+    let widths = cad_field(e, "widths")
+    let width = dwg_round(cad_num(e, "width"))
+    let data = std.bytes.Bytes.with_capacity(8 + GEO_VERTEX * points.len())
+    data.push_u64_le(if closed { 1 } else { 0 })
+    let it = points.elems()
+    let bulge_at = bulges.elems()
+    let width_at = widths.elems()
+    while it.next(points) is .Some(point) {
+        let p = cad_pair(point)
+        let bulge = if bulge_at.next(bulges) is .Some(b) { dwg_round(b.as_f64() ?? 0.0) } else { 0.0 }
+        let ends = GeoPoint { x: width, y: width }
+        if e.get("widths").is_some() {
+            ends = if width_at.next(widths) is .Some(w) { cad_pair(w) } else { GeoPoint { x: 0.0, y: 0.0 } }
+        }
+        for v in [p.x, p.y, dwg_round(p.x), dwg_round(p.y), bulge, dwg_round(ends.x), dwg_round(ends.y)] { data.push_u64_le(v.to_bits()) }
+    }
+    let out = [0u8; 32]
+    if geometry_impl(data, mut out) == 0 { fail drawing_error("Native DWG cannot bound a polyline") }
+    GeoBox { low: geo_point(out, 0), high: geo_point(out, 16) }
+}
+
+pub fn DwgReach.arc(mut r: DwgReach, e: std.json.DocNode, whole: bool) {
+    let center = cad_point(e, "center")
+    let radius = cad_num(e, "radius")
+    let around = GeoBox { low: GeoPoint { x: center.x - radius, y: center.y - radius }, high: GeoPoint { x: center.x + radius, y: center.y + radius } }
+    if r.inside { r.mark_box(around); return }
+    r.view.widen(around.low)
+    r.view.widen(around.high)
+    let c = dwg_point(center)
+    let s = dwg_double(radius)
+    if whole {
+        r.add(GeoPoint { x: c.x - s, y: c.y - s })
+        r.add(GeoPoint { x: c.x + s, y: c.y + s })
+        return
+    }
+    let start = dwg_arc_radians(cad_num(e, "startAngle"))
+    let end = dwg_arc_radians(cad_num(e, "endAngle"))
+    let turn = 2.0 * std.f64.PI
+    let sweep = if end - start < 0.0 { end - start + turn } else { end - start }
+    let first = GeoPoint { x: c.x + s * js_cos(start), y: c.y + s * js_sin(start) }
+    r.add(first)
+    if sweep == 0.0 { return }
+    let last = if end < start { end + turn } else { end }
+    r.add(GeoPoint { x: c.x + s * js_cos(last), y: c.y + s * js_sin(last) })
+    let axes: [f64; 5] = [1.0, 0.0, -1.0, 0.0, 1.0]
+    for q in 0..4 {
+        let from = ((q.to_f64() * std.f64.PI / 2.0 - start) % turn + turn) % turn
+        if from > 0.0 && from < sweep { r.add(GeoPoint { x: c.x + s * axes[q], y: c.y + s * axes[(q + 3) % 4] }) }
+    }
+}
+
+/// A set attribute's own text, or its definition's.
+pub fn DwgDefinition.set_by(d: DwgDefinition, e: std.json.DocNode) -> str {
+    let .Some(set) = e.get("attributes") else { return d.value.clone() }
+    let .Some(v) = set.get(d.tag) else { return d.value.clone() }
+    v.as_str() ?? d.value.clone()
+}
+
+/// The ink of an attribute's text where its block has it.
+pub fn DwgPlan.definition_ink(p: DwgPlan, d: DwgDefinition, value: [u8], m: CadMatrix, mut box: GeoBox) fails { DrawingError } {
+    let style = p.styles[d.text.style]
+    if d.paragraph {
+        let laid = dwg_laid(dwg_lay(d.note, style, value)?)
+        if !laid.inked { return }
+        for c in d.note.at.corners(dwg_direction(d.note.rotation), laid.ink) { box.widen(cad_map(m, c)) }
+        return
+    }
+    for c in d.text.box(style, value) { box.widen(cad_map(m, c)) }
+}
+
+priv const DWG_IDENTITY: CadMatrix = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
+
+/// An insert in a block or a space, whose attributes' paragraphs its own scale turns.
+pub fn DwgPlan.child(p: DwgPlan, mut r: DwgReach, e: std.json.DocNode, block: u64) fails { DrawingError } {
+    if p.blocks[block].xref { return }
+    let b = p.blocks[block]
+    let child = DwgChild { block, matrix: cad_matrix(cad_point(e, "at"), cad_point(e, "scale", 1.0), cad_num(e, "rotation"), b.base),
+        ink: DWG_NOWHERE, points: r.points.len(), corners: r.corners.len() }
+    for d in b.definitions {
+        let value = d.set_by(e)
+        if r.inside { p.definition_ink(d, value, DWG_IDENTITY, mut child.ink)? }
+        else if r.viewed { p.definition_ink(d, value, child.matrix, mut r.view)? }
+        if !d.paragraph { continue }
+        let placed = d.place(p.styles[d.text.style], e, b.base)
+        let note = placed.note(d)
+        let laid = dwg_laid(dwg_lay(note, p.styles[note.style], placed.value(d, value))?)
+        for c in note.at.corners(dwg_direction(note.rotation), laid.ink) {
+            let nan = std.f64.NAN
+            r.corners.push(if laid.inked { GeoPoint { x: if placed.mirrored { -c.x } else { c.x }, y: c.y } } else { GeoPoint { x: nan, y: nan } })
+        }
+    }
+    r.children.push(child)
+}
+
+@derive(Copy)
+pub struct DwgStep {
+    block: u64
+    matrix: CadMatrix
+    // The matrix outside it, and where its own attributes' corners start in its holder.
+    outer: CadMatrix
+    holder: u64
+    corners: u64
+    child: u64 = 0
+}
+
+/// Adds what an insert draws to the extents, each point in the order of the drawing.
+pub fn DwgPlan.insert_box(p: DwgPlan, mut box: GeoBox, child: DwgChild, corners: [GeoPoint]) {
+    let stack: Vec<DwgStep> = [DwgStep { block: child.block, matrix: child.matrix, outer: DWG_IDENTITY, holder: p.blocks.len(), corners: child.corners }]
+    while !stack.is_empty() {
+        let step = stack.pop() ?? break
+        let b = p.blocks[step.block]
+        let from = if step.child == 0 { 0 } else { b.reach.children[step.child - 1].points }
+        if step.child < b.reach.children.len() {
+            let next = b.reach.children[step.child]
+            for i in from..next.points { box.include(cad_map(step.matrix, b.reach.points[i])) }
+            step.child += 1
+            stack.push(step)
+            stack.push(DwgStep { block: next.block, matrix: cad_compose(step.matrix, next.matrix), outer: step.matrix, holder: step.block, corners: next.corners })
+            continue
+        }
+        for i in from..b.reach.points.len() { box.include(cad_map(step.matrix, b.reach.points[i])) }
+        let at = step.corners
+        for d in b.definitions {
+            if !d.paragraph { box.include(cad_map(step.matrix, d.text.at)); continue }
+            for _ in 0..4 {
+                let c = if step.holder == p.blocks.len() { corners[at] } else { p.blocks[step.holder].reach.corners[at] }
+                box.include(cad_map(step.outer, c))
+                at += 1
+            }
+        }
+    }
+}
+
+/// Adds what an insert draws to the view, block by block.
+pub fn DwgPlan.insert_view(p: DwgPlan, mut view: GeoBox, child: DwgChild) {
+    let stack: Vec<DwgChild> = [child]
+    while !stack.is_empty() {
+        let at = stack.pop() ?? break
+        let r = p.blocks[at.block].reach
+        view.widen_box(r.view, at.matrix)
+        for next in r.children {
+            let m = cad_compose(at.matrix, next.matrix)
+            view.widen_box(next.ink, m)
+            stack.push(DwgChild { block: next.block, matrix: m, ink: next.ink, points: 0, corners: 0 })
+        }
+    }
+}
+
+/// Where the entities of a block or a space reach, and the layouts and pictures its records take.
+pub fn DwgPlan.measure(mut p: DwgPlan, scene: DwgScene, n: std.json.DocNode, mut slots: Vec<DwgSlot>, inside: bool, viewed: bool) -> DwgReach fails { DrawingError } {
+    let r = DwgReach { inside, viewed }
+    let list = cad_field(n, "entities")
+    let it = list.elems()
+    let i: u64 = 0
+    while it.next(list) is .Some(e) {
+        let slot = slots[i]
+        match slot.kind {
+            0 => {
+                r.mark(cad_point(e, "from"))
+                r.mark(cad_point(e, "to"))
+            },
+            1 => {
+                if dwg_any(e, "bulges") || dwg_any(e, "widths") || dwg_round(cad_num(e, "width")) != 0.0 {
+                    r.mark_box(dwg_curved_box(e, cad_bool(e, "closed"))?)
+                } else {
+                    let points = cad_field(e, "points")
+                    let at = points.elems()
+                    while at.next(points) is .Some(point) { r.mark(cad_pair(point)) }
+                }
+            },
+            2 => {
+                let t = dwg_place(e, p.style(e)?)
+                r.add(if inside { t.at } else { dwg_point(t.at) })
+                if viewed { for c in t.box(p.styles[t.style], dwg_bytes(cad_field(e, "value"))) { r.view.widen(c) } }
+            },
+            3 => p.child(mut r, e, slot.link)?,
+            4 => r.arc(e, false),
+            5 => r.arc(e, true),
+            9 => {
+                let note = dwg_note(e, p.style(e)?)
+                let laid = dwg_laid(dwg_lay(note, p.styles[note.style], dwg_bytes(cad_field(e, "value")))?)
+                slots[i].link = p.laid.len()
+                p.laid.push(laid)
+                if laid.inked {
+                    for c in note.at.corners(dwg_direction(note.rotation), laid.ink) {
+                        r.view.widen(c)
+                        r.add(c)
+                    }
+                }
+            },
+            6 | 7 | 8 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => {
+                if inside { fail drawing_error("Native DWG does not write a ${DWG_KINDS[slot.kind]} in a block") }
+                let (box, view) = if slot.kind == DWG_LEADER { scene.leader_boxes[slot.link] }
+                    else if slot.kind == DWG_TABLE {
+                        let box = dwg_grid_box(scene.grids[slot.link])
+                        (box, box)
+                    } else { dwg_picture_box(scene.pictures[slot.link].geometry) }
+                r.view.join_box(view)
+                r.box.include(box.low)
+                r.box.include(box.high)
+            },
+            11 => r.mark(cad_point(e, "at")),
+            10 => {
+                let loops = cad_field(e, "loops")
+                let loop_at = loops.elems()
+                while loop_at.next(loops) is .Some(l) {
+                    if dwg_any(l, "bulges") { r.mark_box(dwg_curved_box(l, true)?); continue }
+                    let points = cad_field(l, "points")
+                    let at = points.elems()
+                    while at.next(points) is .Some(point) { r.mark(cad_pair(point)) }
+                }
+            },
+            12 | 13 => {
+                let drawn = dwg_curve_box(e, slot.kind == 13, false)?
+                if inside { r.mark_box(drawn) } else {
+                    let written = dwg_curve_box(e, slot.kind == 13, true)?
+                    r.view.widen(drawn.low)
+                    r.view.widen(drawn.high)
+                    r.add(written.low)
+                    r.add(written.high)
+                }
+            },
+            14 => r.picture(e, true),
+            16 => r.picture(e, false),
+            15 => {
+                let points = cad_field(e, "points")
+                let at = points.elems()
+                while at.next(points) is .Some(point) { r.mark(cad_pair(point)) }
+            },
+            _ => { fail drawing_error("Native DWG does not yet write a ${DWG_KINDS[slot.kind]}") },
+        }
+        i += 1
+    }
+    if inside { return r }
+    let budget: u64 = 1000000
+    let walks: u64 = 0
+    for child in r.children {
+        let b = p.blocks[child.block].reach
+        if b.draws > budget || b.enters > 64 && walks + b.enters - 64 > 4000000 { fail drawing_error("Native DWG does not walk so many inserted entities") }
+        budget -= b.draws
+        if b.enters > 64 { walks += b.enters - 64 }
+        p.insert_box(mut r.box, child, r.corners)
+        if r.viewed { p.insert_view(mut r.view, child) }
+    }
+    r
+}
+
+/// How much an insert of each block draws. A block inside itself has no end.
+pub fn DwgPlan.count_draws(mut p: DwgPlan) fails { DrawingError } {
+    let seen: Vec<u64> = Vec.filled(p.blocks.len(), 0)
+    for i in 0..p.blocks.len() {
+        let stack: Vec<u64> = [i]
+        while !stack.is_empty() {
+            let at = stack.pop() ?? break
+            if seen[at] == 2 { continue }
+            let draws = p.blocks[at].definitions.len() + p.blocks[at].slots.len()
+            let enters: u64 = 1
+            if seen[at] == 0 {
+                seen[at] = 1
+                stack.push(at)
+                for child in p.blocks[at].reach.children {
+                    if seen[child.block] == 1 { fail drawing_error("Block ${p.blocks[child.block].name} holds itself") }
+                    if seen[child.block] == 0 { stack.push(child.block) }
+                }
+                continue
+            }
+            for child in p.blocks[at].reach.children {
+                draws += p.blocks[child.block].reach.draws
+                enters += p.blocks[child.block].reach.enters
+            }
+            // Past every budget, more makes no difference.
+            p.blocks[at].reach.draws = std.num.min(draws, 1u64 << 40)
+            p.blocks[at].reach.enters = std.num.min(enters, 1u64 << 40)
+            seen[at] = 2
+        }
+    }
+}
+
+pub fn DwgPlan.measure_blocks(mut p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    let blocks = cad_field(root, "blocks")
+    for i in 0..cad_count(root, "blocks") {
+        let at = p.blocks[i].cursor
+        let slots = std.mem.replace(mut p.blocks[i].slots, [])
+        let reach = p.measure(DwgScene {}, at.next(blocks) ?? root, mut slots, true, true)?
+        p.blocks[i].slots = move slots
+        p.blocks[i].reach = move reach
+    }
+    p.count_draws()?
+}

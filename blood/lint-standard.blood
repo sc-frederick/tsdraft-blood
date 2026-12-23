@@ -1,0 +1,178 @@
+namespace tsdraft
+
+// A standard has already gone through definition, resolution and hash
+// verification at the caller. Index the original immutable JSON by cursor.
+// Bound repeated scans independently of both input sizes and output size.
+priv struct FirmStyle {
+    priv name: str
+    priv ratio: f64
+    priv label: str
+    priv off_style: bool = false
+    priv off_height: bool = false
+}
+
+priv struct FirmIndex {
+    priv entries: std.BTreeMap<str, (str, std.json.DocFields)> = std.BTreeMap.new()
+    priv drawn: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new()
+    priv seen: std.BTreeSet<str> = std.BTreeSet.new()
+    priv styles: std.BTreeMap<str, FirmStyle> = std.BTreeMap.new()
+    priv renamed: std.BTreeMap<str, (str,str)> = std.BTreeMap.new()
+    priv scales: std.BTreeMap<str,str> = std.BTreeMap.new()
+    priv parts: std.BTreeMap<str,str> = std.BTreeMap.new()
+    priv skipped: Vec<str> = []
+    priv pens: str = ""
+    priv discipline: str = ""
+    priv title: str
+    priv paper: str
+    priv one: bool
+    priv left: u64 = 96000000
+}
+
+priv fn firm_spend(cost: u64, mut f: FirmIndex, mut log: LintLog) -> bool {
+    if !log.complete || cost > f.left { log.complete = false; return false }
+    f.left -= cost
+    true
+}
+
+priv fn firm_list(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(if i+1 == items.len() { " and " } else { ", " }) }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn firm_entry(s: std.json.DocNode, record: Option<(str,std.json.DocFields)>) -> Option<std.json.DocNode> from { s } {
+    let .Some((_,cursor)) = record else { return .None }
+    let .Some(field) = cursor.next(s) else { return .None }
+    .Some(field.value)
+}
+
+priv fn firm_drawn(root: std.json.DocNode, record: Option<std.json.DocElems>) -> Option<std.json.DocNode> from { root } {
+    let .Some(cursor) = record else { return .None }
+    cursor.next(root)
+}
+
+priv fn firm_skip(n: std.json.DocNode, what: str, mut f: FirmIndex) -> bool {
+    if !f.discipline.is_empty() || n.get("byDiscipline").is_none() { return false }
+    if f.seen.insert("skip/$what") { f.skipped.push(what.clone()) }
+    true
+}
+
+priv fn firm_override(n: std.json.DocNode, groups: std.json.DocNode, discipline: str) -> std.json.DocNode from { n, groups } {
+    if n.get("byDiscipline").is_some() { return groups.get(discipline) ?? n }
+    n
+}
+
+priv fn firm_init(root: std.json.DocNode, s: std.json.DocNode, discipline: Option<str>, mut f: FirmIndex, mut log: LintLog) {
+    let pens: Vec<str> = []
+    for group in ["disciplines","pens","layers","linetypes","textRoles","scales","dimensionStyles","leaderStyles","titleBlocks","sheetFormats"] {
+        let .Some(entries) = s.get(group) else { log.complete = false; return }
+        if !entries.is_object() { log.complete = false; return }
+        for m in model_members(entries) {
+            if m.key.len() > 1024 || !firm_spend(128,mut f,mut log) { log.complete = false; return }
+            let key = author_key(m.key)
+            f.entries.insert("$group/$key",(m.key.clone(),m.cursor))
+            let cursor = m.cursor
+            let .Some(field) = cursor.next(entries) else { log.complete = false; return }
+            let n = field.value
+            if !n.is_object() { log.complete = false; return }
+            if group == "pens" {
+                let w = cad_num(n,"lineweight")
+                pens.push("${m.key} ${model_number(w)}")
+                let _ = f.seen.insert("pen/${model_number(lint_written(w))}")
+            } else if group == "scales" {
+                f.scales.insert(model_number(lint_written(cad_num(n,"ratio"))),cad_str(n,"label"))
+            } else if group == "dimensionStyles" {
+                if n.get("layoutName").is_some() {
+                    f.renamed.insert(author_key(cad_str(n,"layoutName")),(key.clone(),""))
+                    let _ = f.seen.insert("rename/$key/")
+                }
+                if n.get("scaleNames") is .Some(names) {
+                    let it = names.fields()
+                    while it.next(names) is .Some(pair) {
+                        let scale = author_key(pair.key_str())
+                        f.renamed.insert(author_key(pair.value.as_str() ?? ""),(key.clone(),scale.clone()))
+                        let _ = f.seen.insert("rename/$key/$scale")
+                    }
+                }
+            }
+        }
+    }
+    f.pens = firm_list(pens)
+    let at = LintAt {}
+    if cad_str(root,"dxf") == "R12" {
+        lint_error(mut log,at,"standard","Under a standard a drawing is R2018: a standard gives its layers linetypes and pens, which R12 cannot hold")
+    }
+    if discipline is .Some(d) {
+        if f.one {
+            lint_error(mut log,at,"standard","Under sheetFiles \"one-drawing\" a drawing names no discipline: the model and every sheet are one drawing, where a layer has one set of properties")
+        } else if f.entries.get_cloned("disciplines/${std.text.ascii_lower_str(d)}") is .Some((id,_)) {
+            f.discipline = move id
+        } else {
+            let q = std.json.encode(d)
+            lint_error(mut log,at,"standard","Discipline $q is not a discipline of ${f.title}. Add it to the standard, as disciplines: { $q: { title: $q } } in defineStandard, or use one of its disciplines")
+        }
+    }
+    for group in ["blocks","xrefs","textStyles","linetypes","dimensionStyles","leaderStyles","layers"] {
+        let list = cad_field(root,group)
+        let it = list.elems()
+        loop {
+            let cursor = it
+            let n = it.next(list) ?? break
+            let key = author_key(cad_str(n,"name"))
+            let id = "$group/$key"
+            if !f.drawn.contains(id) { f.drawn.insert(move id,cursor) }
+            if group == "layers" {
+                if cad_bool(n,"off") || cad_bool(n,"frozen") || !cad_bool(n,"plot",true) { let _ = f.seen.insert("hidden/$key") }
+                if cad_bool(n,"frozen") { let _ = f.seen.insert("frozen/$key") }
+            }
+        }
+    }
+}
+
+/// Apply a resolved, validated Standard after the ordinary drawing rules.
+/// Unsupported measurements or exhausted budgets invalidate the whole report.
+pub fn lint_standard(doc: std.json.Doc, standard: std.json.Doc, discipline: Option<str> = .None) -> LintResult {
+    let report = lint_model(doc)
+    if !report.complete || standard.is_empty() || standard.raw().len > 4194304 {
+        return LintResult { complete: false, diagnostics: [] }
+    }
+    let root = doc.root()
+    let s = standard.root()
+    let title = "the standard ${std.json.encode(cad_str(s,"id"))} version ${cad_str(s,"version")}"
+    let paper = cad_str(s,"paperUnits")
+    let files = cad_str(s,"sheetFiles")
+    if !lint_has(["in","mm"],paper) || !lint_has(["one-drawing","sheet-per-file"],files) ||
+        title.len() > 1024 || cad_str(s,"hash").len() != 64 || cad_num(s,"minTextHeight") <= 0.0 {
+        return LintResult { complete: false, diagnostics: [] }
+    }
+    let log = LintLog { diagnostics: report.diagnostics }
+    let f = FirmIndex { title, paper, one: files == "one-drawing" }
+    firm_init(root,s,discipline,mut f,mut log)
+    // Invalid viewport dimensions have a diagnostic in the base lint.
+    // A sheet's area still applies, but it has no model projection to check.
+    for item in log.diagnostics {
+        if item.rule == "viewport" && item.severity == "error" {
+            if item.item is .Some(path) { let _ = f.seen.insert("invalid/$path") }
+        }
+    }
+    let titles = LintLog { diagnostics: [] }
+    if log.complete { firm_titles(root,s,mut f,mut titles) }
+    if !titles.complete { log.complete = false }
+    if log.complete { firm_tables(root,s,mut f,mut log) }
+    if log.complete {
+        for item in titles.diagnostics { log.diagnostics.push(item.clone()) }
+    }
+    if log.complete { firm_entities(root,mut f,mut log) }
+    if log.complete && cad_count(root,"layouts") > 0 {
+        firm_views(root,s,mut f,mut log) catch { DrawingError { .. } => { log.complete = false } }
+    }
+    if log.complete && !f.skipped.is_empty() {
+        let verb = if f.skipped.len() == 1 { "has" } else { "have" }
+        lint_warn(mut log,LintAt {},"discipline-unknown","lint does not know the drawing's discipline, so it checked none of the forms of ${firm_list(f.skipped)}, which $verb fields by discipline. Give lint the drawing's discipline, as lint(drawing, { standard, discipline })")
+    }
+    if !log.complete { return LintResult { complete: false, diagnostics: [] } }
+    LintResult { complete: true, diagnostics: log.diagnostics }
+}

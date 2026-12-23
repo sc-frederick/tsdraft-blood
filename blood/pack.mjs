@@ -81,8 +81,9 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
     `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
   deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
   lintJSON(json: string, options?: Parameters<typeof import("../dist/index.js").lint>[1]): ReturnType<typeof import("../dist/index.js").lint>;
-  inspectTextJSON(json: string): ReturnType<typeof import("../dist/index.js").inspectText>;
-  inspectDimensionsJSON(json: string): ReturnType<typeof import("../dist/index.js").inspectDimensions>;
+  checkIntentJSON(json: string, intent: string): ReturnType<typeof import("../dist/index.js").checkIntent>;
+  inspectTextJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectText>[1]): ReturnType<typeof import("../dist/index.js").inspectText>;
+  inspectDimensionsJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectDimensions>[1]): ReturnType<typeof import("../dist/index.js").inspectDimensions>;
   checkEditJSON(json: string): string[];
   editDXFJSON(input: Uint8Array, edit: string): Promise<Uint8Array>;
   editDWGJSON(input: Uint8Array, edit: string): Promise<Uint8Array>;
@@ -90,6 +91,7 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   readDWGJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   standardJSON(json: string, options?: { files?: string }): string;
   dxfJSON(json: string): string;
+  dwgJSON(json: string): Uint8Array;
   svgJSON(json: string, options?: Pick<import("../dist/index.js").SvgOptions, "layout" | "background" | "ink" | "view" | "margin" | "strokeWidth" | "drawNoPlot" | "plotTransparency"> & { xrefs?: string; assets?: string }): string;
   plotJSON(json: string, options?: {
     layouts?: readonly string[];

@@ -1,5 +1,6 @@
-// The edit's drawing allocates handles for model entities, then their
-// definitions. Entities can refer forward to layers in the same edit.
+// Allocate handles for all spaces' entities before any new layer. Emit
+// each layer just after the entities of the first space that uses it,
+// in the order of the edit's definitions (src/edit/additions.ts).
 namespace tsdraft
 
 priv struct RwDwgLayer {
@@ -8,7 +9,41 @@ priv struct RwDwgLayer {
     locked:bool
 }
 
-priv fn rw_dwg_layers(db:DwDb,defs:std.json.DocNode,start:u64) -> std.BTreeMap<str,RwDwgLayer> fails { DrawingError } {
+@derive(Copy)
+priv struct RwDwgNewLayer { space:u64,i:u64 }
+
+priv fn rw_dwg_layer_uses(mut first:std.BTreeMap<str,u64>,items:std.json.DocNode,space:u64) fails { DrawingError } {
+    let it=items.elems()
+    while it.next(items) is .Some(e) {
+        let key=rw_dwg_str(e,"layer")?.ascii_upper_str()
+        if !first.contains(key) { first.insert(key,space) }
+    }
+}
+
+priv fn rw_dwg_layer_order(defs:std.json.DocNode,model:std.json.DocNode,layouts:std.json.DocNode) -> Vec<RwDwgNewLayer> fails { DrawingError } {
+    let list=defs.get("layers") ?? return []
+    if list.len()==0 { return [] }
+    let first:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    rw_dwg_layer_uses(mut first,model,0)?
+    let sheets=layouts.fields()
+    let space=0u64
+    while sheets.next(layouts) is .Some(sheet) {
+        space+=1
+        rw_dwg_layer_uses(mut first,sheet.value,space)?
+    }
+    let order:Vec<RwDwgNewLayer> = []
+    let it=list.elems()
+    while it.next(list) is .Some(item) {
+        let key=rw_dwg_str(item,"name")?.ascii_upper_str()
+        let use_space=first.get_cloned(key) ?? fail drawing_error("Unused DWG layer definition")
+        let i=order.len()
+        order.push(RwDwgNewLayer { space:use_space,i })
+    }
+    order.sort_by() { a,b => if a.space==b.space { std.Ord.cmp(a.i,b.i) } else { std.Ord.cmp(a.space,b.space) } }
+    order
+}
+
+priv fn rw_dwg_layers(db:DwDb,defs:std.json.DocNode,start:u64,order:Vec<RwDwgNewLayer>) -> std.BTreeMap<str,RwDwgLayer> fails { DrawingError } {
     let layers:std.BTreeMap<str,RwDwgLayer> = std.BTreeMap.new()
     for r in db.records {
         if r.key!="LAYER" { continue }
@@ -18,9 +53,8 @@ priv fn rw_dwg_layers(db:DwDb,defs:std.json.DocNode,start:u64) -> std.BTreeMap<s
         layers.insert(key,RwDwgLayer { name,handle:r.n("handle"),locked:(r.bits("values")&8)!=0 })
     }
     if defs.get("layers") is .Some(list) {
-        let it=list.elems()
-        let index=0u64
-        while it.next(list) is .Some(item) {
+        for index in 0..order.len() {
+            let item=list.at(order[index].i) ?? fail drawing_error("Missing DWG layer definition")
             let name=rw_dwg_str(item,"name")?
             if name.is_empty() || name.len()>255 || name.byte(0)==' ' || name.byte(name.len()-1)==' ' { fail drawing_error("Invalid DWG layer name") }
             for i in 0..name.len() {
@@ -30,22 +64,23 @@ priv fn rw_dwg_layers(db:DwDb,defs:std.json.DocNode,start:u64) -> std.BTreeMap<s
             let key=name.ascii_upper_str()
             if layers.contains(key) { fail drawing_error("Duplicate DWG layer $name") }
             layers.insert(key,RwDwgLayer { name,handle:rw_dwg_key(start+index),locked:false })
-            index+=1
         }
     }
     layers
 }
 
-priv fn rw_dwg_new_layers(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,list:std.json.DocNode,edit:str,app:u64,mut record:std.bytes.Bytes) fails { DrawingError } {
-    if list.len()==0 { return }
+priv fn rw_dwg_new_layers(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,defs:std.json.DocNode,edit:str,app:u64,mut record:std.bytes.Bytes,
+    start:u64,order:Vec<RwDwgNewLayer>,space:u64,mut index:u64) fails { DrawingError } {
+    if index>=order.len() || order[index].space!=space { return }
+    let list=defs.get("layers") ?? fail drawing_error("Missing DWG layer definitions")
     let control=db.variable("layerControl")
     let slot=rw_dwg_touch(mut ed,db,c,db.lookup(control)?)?
-    let it=list.elems()
-    while it.next(list) is .Some(item) {
+    while index<order.len() && order[index].space==space {
+        let item=list.at(order[index].i) ?? fail drawing_error("Missing DWG layer definition")
         rw_dwg_keys(item,["name","color","off","frozen","locked","plot","linetype"])?
         let name=rw_dwg_str(item,"name")?
-        let handle=ed.seed
-        ed.seed+=1
+        let handle=start+index
+        index+=1
         let color=rw_dwg_num(item,"color",7.0)?
         if color<1.0 || color>255.0 || color.to_u64().to_f64()!=color { fail drawing_error("Invalid DWG layer color") }
         let line=if item.get("linetype").is_some() { rw_dwg_str(item,"linetype")? } else { "Continuous" }

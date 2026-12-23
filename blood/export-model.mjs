@@ -1,5 +1,6 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
+import { inspectionBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";
@@ -172,18 +173,42 @@ export function outputAPI(call, engine) {
     return outputBytes(call, json, refs, settings, assets, options);
   }
 
-  return {
-    inspectTextJSON(json) {
-      const data = output(json, undefined, { format: "inspect" });
+  function inspect(format, json, options, reference) {
+    if (!isString(json)) throw new TypeError("Expected drawing JSON");
+    let data;
 
-      return data ? JSON.parse(decoder.decode(data)) : engine.inspectText(engine.fromJSON(json));
+    if (options === undefined) data = output(json, undefined, { format });
+    else if (json.length <= 4 * 1024 * 1024 && json.isWellFormed()) {
+      const fields = inspectionBytes(options);
+
+      if (fields)
+        data = outputBytes(
+          call,
+          json,
+          undefined,
+          { format },
+          fields,
+          encoder.encode(JSON.stringify({ format })),
+        );
+    }
+
+    return data ? JSON.parse(decoder.decode(data)) : reference(engine.fromJSON(json), options);
+  }
+
+  return {
+    inspectTextJSON(json, options) {
+      return inspect("inspect", json, options, engine.inspectText);
     },
-    inspectDimensionsJSON(json) {
-      const data = output(json, undefined, { format: "inspect-dimensions" });
+    inspectDimensionsJSON(json, options) {
+      return inspect("inspect-dimensions", json, options, engine.inspectDimensions);
+    },
+    checkIntentJSON(json, intent) {
+      if (!isString(intent)) throw new TypeError("Expected intent JSON");
+      const data = output(json, undefined, { format: "intent" }, intent);
 
       return data
         ? JSON.parse(decoder.decode(data))
-        : engine.inspectDimensions(engine.fromJSON(json));
+        : engine.checkIntent(engine.fromJSON(json), JSON.parse(intent));
     },
     dxfJSON(json) {
       const data = output(json, undefined, { format: "dxf" });

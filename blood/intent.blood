@@ -1,0 +1,221 @@
+// Setback checks on authored drawings. The intent itself can be arbitrary
+// parsed data. A bad rule or a work limit gives an explicit unchecked warning.
+namespace tsdraft
+
+priv fn intent_warn(mut work: IntentWork, rule: str, message: str, item: str, about: InspectPlace,
+    details: str = "") {
+    if work.warnings.len() >= 200 { work.stopped = true; return }
+    let w = DxJson {}
+    w.text("rule",rule)
+    w.text("severity","warning")
+    w.text("message",message)
+    w.optional("item",item)
+    if !about.id.is_empty() {
+        inspect_occurrence(mut w,about)
+        w.text("layer",about.layer)
+    }
+    if !details.is_empty() { w.fields.push(","); w.fields.push(details) }
+    work.warnings.push(w.json())
+}
+
+priv fn intent_unchecked(mut work: IntentWork,message: str,item: str = "",about: InspectPlace = InspectPlace {}) {
+    intent_warn(mut work,"intent-unchecked",message,item,about)
+}
+
+priv fn intent_find(mut data: IntentData,entities: std.json.DocNode,id: str,property: bool,at: str,item: str,
+    mut work: IntentWork,mut ignored: IntentSkipped) -> u64 {
+    let key = std.text.ascii_lower_str(id.replace("K","k"))
+    let what = if property { "property line" } else { "footprint" }
+    let label = "$what ${std.json.encode(id)}"
+    let .Some(i) = data.ids.get_cloned(key) else {
+        intent_unchecked(mut work,"$at names $label, and no entity of model space has that id",item)
+        return INTENT_MISSING
+    }
+    let job = "the outline of $label"
+    if !data.outlines[i].read { intent_read(mut data.outlines[i],entities,job,mut work) }
+    let o = data.outlines[i]
+    if o.short { intent_skip(mut ignored,job,o.alone,i); return INTENT_MISSING }
+    if !o.why.is_empty() {
+        intent_unchecked(mut work,"$at names $label${o.why}",item,o.place)
+        return INTENT_MISSING
+    }
+    i
+}
+
+priv fn intent_number(n: f64) -> str { if n == 0.0 { "0" } else { model_number(n) } }
+
+priv fn intent_point(p: GeoPoint) -> str {
+    "[${intent_number(cad_round(p.x))}, ${intent_number(cad_round(p.y))}]"
+}
+
+priv fn intent_pair(lot: IntentOutline,building: IntentOutline,index: u64,distances: [f64],item: str,
+    mut work: IntentWork,mut ignored: IntentSkipped) {
+    let house = std.json.encode(building.place.id)
+    let property = std.json.encode(lot.place.id)
+    let job = "footprint $house held against property line $property"
+    let cost = 9*lot.points.len()*building.points.len()
+    if !intent_pay(mut work,job,cost) { intent_skip(mut ignored,job,cost > INTENT_LIMIT,index); return }
+    let tol = (5.684341886080802e-14*lot.largest.max(building.largest)).min(5e-7)
+    let origin = lot.points[0]
+    let footprint: Vec<GeoPoint> = []
+    for p in building.points { footprint.push(scene_minus(p,origin)) }
+    let log = Inspection { left: work.left }
+    let inside = intent_contained(footprint,lot.local,tol,mut log)
+    let extra = work.left-log.left
+    let _ = intent_pay(mut work,job,extra)
+    if log.capped { intent_skip(mut ignored,job,false,index); return }
+    let other = DxJson {}
+    inspect_occurrence(mut other,lot.place)
+    if !inside {
+        let fields = DxJson {}
+        fields.put("bounds",inspect_bounds(inspect_box(building.points)))
+        fields.put("other",other.json())
+        intent_warn(mut work,"footprint-off-property",
+            "Footprint $house is not wholly inside property line $property. Move it inside, or name the property line it is on",
+            item,building.place,fields.fields)
+        return
+    }
+    for i in 0..lot.points.len() {
+        if work.stopped { break }
+        let required = distances[if distances.len() == 1 { 0 } else { i }]
+        if required <= tol { continue }
+        let j = (i+1)%lot.points.len()
+        let near = intent_nearest(lot.local[i],lot.local[j],footprint)
+        if near.distance >= required-tol { continue }
+        let rounded = cad_round(near.distance)
+        let shown = intent_number(if rounded < required { rounded } else { near.distance })
+        let how = if near.distance <= tol { "touches" } else { "is $shown from" }
+        let start = intent_point(lot.points[i])
+        let end = intent_point(lot.points[j])
+        let fields = DxJson {}
+        fields.put("side","$i")
+        fields.num("required",required)
+        fields.num("provided",near.distance)
+        let box = inspect_box([cad_shift(origin,near.side,1.0),cad_shift(origin,near.outline,1.0)])
+        fields.put("bounds",inspect_bounds(inspect_grow(box,required)))
+        fields.put("other",other.json())
+        intent_warn(mut work,"footprint-in-setback",
+            "Footprint $house $how side $i of property line $property, from $start to $end, whose setback is ${intent_number(required)}. Move the footprint back from that side or make it smaller",
+            item,building.place,fields.fields)
+    }
+}
+
+priv fn intent_measure(n: std.json.DocNode,at: str,item: str,mut data: IntentData,entities: std.json.DocNode,
+    mut work: IntentWork,mut ignored: IntentSkipped) {
+    let lot = INTENT_MISSING
+    if cad_field(n,"property").as_str() is .Some(id) {
+        lot = intent_find(mut data,entities,id,true,at,item,mut work,mut ignored)
+    } else { intent_unchecked(mut work,"$at's property must be the id of a closed polyline",item) }
+    let distances: Vec<f64> = []
+    let d = cad_field(n,"distance")
+    let invalid = false
+    if d.is_array() {
+        if !intent_pay(mut work,"the distances of $at",d.len()) {
+            intent_skip(mut ignored,"its list of distances",d.len() > INTENT_LIMIT)
+        } else {
+            let it = d.elems()
+            while it.next(d) is .Some(v) {
+                let value = v.as_f64() ?? -1.0
+                if value < 0.0 { invalid = true; break }
+                distances.push(value)
+            }
+            if !invalid && lot != INTENT_MISSING && d.len() != data.outlines[lot].points.len() {
+                let o = data.outlines[lot]
+                intent_unchecked(mut work,"$at gives ${d.len()} distances for property line ${std.json.encode(o.place.id)}, which has ${o.points.len()} sides. Give one distance, or one for each side in the order of its points",item,o.place)
+                distances.clear()
+            }
+        }
+    } else {
+        let value = d.as_f64() ?? -1.0
+        if value < 0.0 { invalid = true } else { distances.push(value) }
+    }
+    if invalid {
+        intent_unchecked(mut work,"$at's distance must be a number of 0 or more, in drawing units, or an array of one for each side of the property line",item)
+    }
+    let list = cad_field(n,"footprints")
+    let listed = "$at's footprints must be an array of one or more ids of closed polylines"
+    if !list.is_array() || list.len() == 0 { intent_unchecked(mut work,listed,item); return }
+    if !intent_pay(mut work,"the footprints of $at",list.len()) {
+        intent_skip(mut ignored,"its list of footprints",list.len() > INTENT_LIMIT)
+        return
+    }
+    let check = list.elems()
+    while check.next(list) is .Some(v) { if !v.is_str() { intent_unchecked(mut work,listed,item); return } }
+    let named: std.BTreeSet<str> = std.BTreeSet.new()
+    let found: Vec<u64> = []
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        if work.stopped { return }
+        let id = v.as_str() ?? ""
+        if !named.insert(std.text.ascii_lower_str(id.replace("K","k"))) { continue }
+        let index = intent_find(mut data,entities,id,false,at,item,mut work,mut ignored)
+        if index != INTENT_MISSING { found.push(index) }
+    }
+    if lot == INTENT_MISSING || invalid || distances.is_empty() { return }
+    for i in found {
+        if work.stopped { return }
+        intent_pair(data.outlines[lot],data.outlines[i],i,distances,item,mut work,mut ignored)
+    }
+}
+
+priv fn intent_check(n: std.json.DocNode,i: u64,mut data: IntentData,entities: std.json.DocNode,mut work: IntentWork) {
+    let item = "setbacks[$i]"
+    let at = "Setback $i"
+    if !n.is_object() { intent_unchecked(mut work,"$at must be an object with property, footprints and distance",item); return }
+    for entry in edit_members(n) {
+        if work.stopped { return }
+        let k = entry.key
+        if k != "property" && k != "footprints" && k != "distance" {
+            intent_unchecked(mut work,"$at has no field ${std.json.encode(k)}. Its fields are property, footprints and distance",item)
+        }
+    }
+    let skipped = IntentSkipped {}
+    intent_measure(n,at,item,mut data,entities,mut work,mut skipped)
+    if skipped.count == 0 { return }
+    let what = if skipped.count == 1 { "${skipped.first} was" } else { "${skipped.first} and ${skipped.count-1} more were" }
+    let why = if skipped.alone { "By itself it is more than the 4,000,000 steps of work checkIntent does in one call" }
+        else {
+            let job = work.jobs[work.heaviest]
+            let percent = (job.spent+20000)/40000
+            "checkIntent does 4,000,000 steps of work in one call, and ${job.name} took $percent% of them"
+        }
+    let place = if skipped.index == INTENT_MISSING { InspectPlace {} } else { data.outlines[skipped.index].place.clone() }
+    intent_unchecked(mut work,"$at: $what not checked. $why",item,place)
+}
+
+/// Check setbacks in model space by id, independent of layer visibility.
+pub fn check_intent(doc: std.json.Doc,intent: std.json.Doc) -> str fails { DrawingError } {
+    if intent.is_empty() || intent.raw().len > 67108864 { fail drawing_error("Expected an intent up to 64 MiB") }
+    let n = intent.root()
+    let work = IntentWork {}
+    if !n.is_object() { intent_unchecked(mut work,"The intent must be an object, such as { setbacks: [...] }") }
+    else {
+        for entry in edit_members(n) {
+            if work.stopped { break }
+            if entry.key != "setbacks" {
+                intent_unchecked(mut work,"The intent has no field ${std.json.encode(entry.key)}. Its one field is setbacks")
+            }
+        }
+        if n.get("setbacks") is .Some(list) {
+            if !list.is_array() { intent_unchecked(mut work,"The intent's setbacks must be an array","setbacks") }
+            else if !work.stopped && list.len() > 0 {
+                let entities = cad_field(doc.root(),"entities")
+                let data = intent_index(entities)
+                let it = list.elems()
+                for i in 0..list.len() {
+                    if work.stopped { break }
+                    let .Some(v) = it.next(list) else { break }
+                    intent_check(v,i,mut data,entities,mut work)
+                }
+            }
+        }
+    }
+    if work.stopped {
+        let last = DxJson {}
+        last.text("rule","intent-unchecked")
+        last.text("severity","warning")
+        last.text("message","checkIntent stopped after 200 warnings, so the rest of the intent was not checked. Act on these and check again")
+        work.warnings.push(last.json())
+    }
+    dx_array(work.warnings)
+}

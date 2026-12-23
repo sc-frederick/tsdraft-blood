@@ -19,7 +19,9 @@ blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
 node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
 node check-standard.mjs dist/tsdraft-blood
+node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
+node check-write-dwg.mjs dist/tsdraft-blood
 node check-plot.mjs
 node check-embed.mjs dist/tsdraft-blood
 dist/author > dist/plate.json
@@ -30,6 +32,7 @@ node check-shx.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
 node check-import-dwg.mjs dist/tsdraft-blood
 node check-inspect.mjs dist/tsdraft-blood --examples --dense
+node check-intent.mjs dist/tsdraft-blood
 node check-edit-shape.mjs dist/tsdraft-blood
 node check-rewrite-dxf.mjs dist/tsdraft-blood
 node check-rewrite-dwg.mjs dist/tsdraft-blood

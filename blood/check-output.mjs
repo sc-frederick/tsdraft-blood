@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   createDrawing,
+  checkIntent,
+  BUILT_IN_STANDARD,
+  lint,
   DrawingError,
   inspectText,
   inspectDimensions,
@@ -13,6 +16,7 @@ import {
   toPDF,
   toJSON,
 } from "../src/index.ts";
+import site, { intent } from "../examples/site-plan.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { outputAPI } from "./export-model.mjs";
 import { rasterSamples } from "./check-raster-samples.mjs";
@@ -95,13 +99,16 @@ export function checkOutput(call) {
   const circular = { ...mutable };
   circular.extra = circular;
   assert.equal(engine.toSVG(circular), toSVG(mutable));
+
   const decorated = {
     ...mutable,
     toJSON() {
       throw new Error("toJSON must not be consulted");
     },
   };
+
   assert.equal(engine.toSVG(decorated), toSVG(mutable));
+
   const settings = {
     get margin() {
       calls++;
@@ -109,6 +116,7 @@ export function checkOutput(call) {
       return 0.1;
     },
   };
+
   assert.equal(engine.toSVG(mutable, settings), toSVG(mutable, { margin: 0.1 }));
   const reads = calls;
   calls = 0;
@@ -194,6 +202,44 @@ export function checkOutput(call) {
   assert.throws(() => engine.svgJSON(drawing, { ink: [0, NaN, 2] }), TypeError);
   assert.throws(() => engine.svgJSON(drawing, { drawNoPlot: 1 }), TypeError);
   assert.throws(() => engine.plotJSON(drawing, { plotTransparency: 1 }), TypeError);
+
+  const siteJSON = JSON.stringify(site);
+  const approved = fromJSON(siteJSON);
+
+  function report(actual, expected, label) {
+    const before = complete;
+    const found = actual();
+    assert.equal(complete, before + 1, label + " in Blood");
+    assert.deepEqual(found, JSON.parse(JSON.stringify(expected)), label);
+  }
+
+  const review = {
+    checkTextSize: true,
+    checkLeaderTips: true,
+    drawNoPlot: true,
+    scale: { units: approved.units, ratio: 96 },
+  };
+  report(
+    () => engine.inspectTextJSON(siteJSON, review),
+    inspectText(approved, review),
+    "inspection with scale",
+  );
+  report(
+    () => engine.inspectDimensionsJSON(siteJSON, review),
+    inspectDimensions(approved, review),
+    "dimension settings",
+  );
+  report(
+    () => engine.checkIntentJSON(siteJSON, JSON.stringify(intent)),
+    checkIntent(approved, intent),
+    "site setbacks",
+  );
+  const rules = { standard: JSON.parse(JSON.stringify(BUILT_IN_STANDARD)), discipline: "site" };
+  report(() => engine.lintJSON(siteJSON, rules), lint(approved, rules), "standard and discipline");
+  const altered = { standard: { ...rules.standard, minTextHeight: 0.333 } };
+  assert.deepEqual(engine.lintJSON(siteJSON, altered), lint(approved, altered));
+  assert.throws(() => engine.checkIntentJSON(siteJSON, {}), TypeError);
+  assert.throws(() => engine.checkIntentJSON(siteJSON, "{"), SyntaxError);
 
   const photo = createDrawing();
   const key = "現場/site.png";

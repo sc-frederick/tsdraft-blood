@@ -7,7 +7,7 @@ import { toSVG } from "./render.mjs";
 import { modelViews } from "./views.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
-import { toDWG } from "./container.mjs";
+import { dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
@@ -73,6 +73,7 @@ export const symbols = [
   "tsdraft_pdf_pages",
   "tsdraft_raster",
   "tsdraft_output",
+  "tsdraft_dwg",
   "tsdraft_standard",
   "tsdraft_shx",
   "tsdraft_plot",
@@ -177,6 +178,9 @@ export function createEngine(call) {
     measureMtext: (...args) => within(() => tsdraft.measureMtext(...args)),
     compressPage,
     decompressPage,
+    dwgJSON(json) {
+      return within(() => dwgJSON(json, call));
+    },
     toDWG(drawing) {
       return within(() => toDWG(drawing, call));
     },

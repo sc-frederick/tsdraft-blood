@@ -1,4 +1,6 @@
-import { isString } from "../src/guards.ts";
+import { plainBytes, isProxy } from "./dwg-snapshot.mjs";
+import { outputBytes } from "./export-model.mjs";
+import { isString, isPlainRecord } from "../src/guards.ts";
 import { DrawingError, lint } from "../src/lint.ts";
 import { modelAPI } from "./model.mjs";
 
@@ -6,8 +8,8 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const limit = 4 * 1024 * 1024;
 
-// Only accept original JSON text. In particular, never enumerate an arbitrary
-// drawing (or its options), invoke toJSON, or cache a result by object identity.
+// The input drawing is original JSON text. Where a resolved standard is
+// supplied as plain data, Blood validates its content hash before use.
 export function lintAPI(call) {
   const model = modelAPI(call);
 
@@ -27,17 +29,44 @@ export function lintAPI(call) {
     if (output) return JSON.parse(decoder.decode(output));
   }
 
+  function standard(json, options) {
+    if (
+      json.length > limit ||
+      !json.isWellFormed() ||
+      isProxy?.(options) ||
+      !isPlainRecord(options)
+    )
+      return;
+
+    if (
+      Object.keys(options).some((key) => key !== "standard" && key !== "discipline") ||
+      !Object.hasOwn(options, "standard")
+    )
+      return;
+    const { discipline } = options;
+
+    if (
+      discipline !== undefined &&
+      (!isString(discipline) || discipline.length > 65536 || !discipline.isWellFormed())
+    )
+      return;
+    const fields = plainBytes(options.standard);
+
+    if (!fields) return;
+    const settings = { format: "lint-standard", discipline };
+    const flags = encoder.encode(JSON.stringify(settings));
+    const data = outputBytes(call, json, undefined, settings, fields, flags);
+
+    if (data) return JSON.parse(decoder.decode(data));
+  }
+
   return {
     lintJSON(json, options) {
       if (!isString(json)) return lint(json, options);
 
-      if (options === undefined) {
-        const diagnostics = native(json);
+      const diagnostics = options === undefined ? native(json) : standard(json, options);
 
-        if (diagnostics) return diagnostics;
-      }
-
-      return lint(JSON.parse(json), options);
+      return diagnostics ?? lint(JSON.parse(json), options);
     },
 
     fromJSON(json) {

@@ -12,24 +12,34 @@ const temp = mkdtempSync(join(tmpdir(), "tsdraft-inspect-"));
 const checked = new Set();
 let count = 0;
 
-function compare(name, drawing) {
+function compare(name, drawing, options) {
   const input = JSON.stringify(drawing);
   const model = fromJSON(input);
   const path = join(temp, "drawing.json");
   writeFileSync(path, input);
+  const config = join(temp, "options.json");
+
+  if (options) writeFileSync(config, JSON.stringify(options));
 
   for (const [command, inspect] of [
     ["inspect", inspectText],
     ["inspect-dimensions", inspectDimensions],
   ]) {
     const file = count++ % 4 < 2;
-    const expected = JSON.parse(JSON.stringify(inspect(model)));
 
-    const { stdout, stderr, status } = spawnSync(binary, [command, file ? path : "-"], {
-      input: file ? undefined : input,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    const expected = JSON.parse(
+      JSON.stringify(inspect(model, options ? JSON.parse(JSON.stringify(options)) : undefined)),
+    );
+
+    const { stdout, stderr, status } = spawnSync(
+      binary,
+      [command, ...(options ? ["--options", config] : []), file ? path : "-"],
+      {
+        input: file ? undefined : input,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
 
     if (status !== 0) throw Error(name + " " + command + " (" + status + ") " + stderr);
     const found = JSON.parse(stdout);
@@ -153,6 +163,30 @@ try {
   notes.leader("Curved", { style: "L", at: [4, 2], to: [0, 1], shaft: "curved" });
   compare("notes and crossing shafts", notes.build());
 
+  compare("scaled leaders", notes.build(), { scale: { units: notes.build().units, ratio: 2 } });
+  const chains = createDrawing({ units: "in" });
+  chains.layer("ARROW", { color: 2 }, () => {
+    chains.line([0, 0], [5, 0]);
+    chains.line([10, 0], [5, 0]);
+    chains.line([3, -4], [3, 5]);
+    chains.polyline(
+      [
+        [6, 5],
+        [6, -2],
+        [7, -2],
+      ],
+      false,
+    );
+    chains.line([1, 0], [2.5, 0]);
+  });
+  chains.text([4, -0.1], "CROSSED", { height: 0.2 });
+  chains.text([7, 0.015], "NEAR", { height: 0.1 });
+  chains.text([10, 0], "NOTE", { height: 0.1 });
+  compare("leader chains", chains.build(), { leaderLayers: ["arrow"] });
+  compare("leader clearances", chains.build(), {
+    leaderLayers: ["ARROW"],
+    scale: { units: "in", ratio: 1 },
+  });
   const sheetNotes = createDrawing();
   sheetNotes.leaderStyle(leader);
   sheetNotes.layer("FROZEN", { color: 2 });
@@ -166,6 +200,7 @@ try {
   });
   compare("viewport crossings and frozen layers", sheetNotes.build());
 
+  compare("screened viewport", sheetNotes.build(), { warnOnScreening: true });
   const turned = createDrawing({ units: "ft" });
   turned.leaderStyle({ ...leader, textHeight: 0.15, landing: 0.15, gap: 0.06 });
   turned.layer("FRAME", { plot: false });
@@ -268,14 +303,175 @@ try {
   external.linearDimension([0, 0], [12, 0], [0, -1], { style: "D" });
   compare("unavailable xref", external.build());
 
+  const ref = createDrawing();
+  ref.line([-12, -3], [0, -3]);
+  ref.text([-1, 0], "EXTERNAL", { height: 0.05 });
+  external.text([11, 3], "HOST", { height: 0.1 });
+  compare("referenced geometry and text", external.build(), { xrefs: { base: ref.build() } });
+  compare("referenced text at plot scale", external.build(), {
+    xrefs: { BASE: { drawing: ref.build() } },
+    checkTextSize: true,
+    scale: { units: external.build().units, ratio: 2 },
+  });
+  compare("nested heights", turned.build(), { checkTextSize: true });
+  compare("non plotting geometry", d.build(), {
+    drawNoPlot: true,
+    checkTextSize: true,
+    scale: { units: d.build().units, ratio: 10 },
+  });
+  const small = createDrawing({ units: "mm" });
+  small.layer("NP", { plot: false });
+  small.dimensionStyle(dim);
+  small.layer("NP", () => small.linearDimension([0, 10], [10, 10], [0, 15], { style: "D" }));
+  small.text([1, 0], "MINOR", { height: 2 });
+  small.text([1, 2.25], "MAJOR", { height: 3 });
+  small.layout("A", { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([1, 1], 8, 6, { center: [4, 4], ratio: 10 });
+    small.text([2, 1], "DIM", { height: 0.03 });
+  });
+  compare("model and paper scales", small.build(), {
+    drawNoPlot: true,
+    checkTextSize: true,
+    scale: { units: "mm", ratio: 1 },
+  });
+  compare("only viewports", small.build(), { checkTextSize: true });
+  const tips = { checkLeaderTips: true, scale: { units: "in", ratio: 12 } };
+  const arrows = createDrawing({ units: "in" });
+  arrows.leaderStyle(leader);
+  arrows.circle([0, 0], 4);
+  arrows.line([10, 0], [20, 10]);
+  arrows.layer("GUIDE", { plot: false }, () => arrows.line([7, 10], [14, 10]));
+  arrows.leader("FEATURES", {
+    style: "L",
+    at: [24, 32],
+    to: [
+      [0, 0],
+      [4, 0],
+      [10, 10],
+      [15, 5],
+      [0, 4.6],
+      [0, 4.61],
+    ],
+  });
+  compare("tip at stroke, center, span and tolerance", arrows.build(), {
+    ...tips,
+    drawNoPlot: true,
+  });
+  compare("zero tolerance", arrows.build(), { ...tips, leaderTipTolerance: 0 });
+  const target = createDrawing({ units: "in" });
+  target.leaderStyle(leader);
+  target.hatch(
+    [
+      {
+        points: [
+          [0, 0],
+          [-2, 2],
+          [-4, 0],
+          [-2, -2],
+        ],
+        bulges: Array(4).fill(Math.tan(Math.PI / 8)),
+      },
+    ],
+    { id: "disconnect" },
+  );
+  target.rect([1, -3], 6, 6, { id: "Switch" });
+  target.leader("SWITCH", { style: "L", at: [-12, 10], to: [0, 0], target: "SWITCH" });
+  target.leader("DISCONNECT", { style: "L", at: [-12, -10], to: [-2, 0], target: "disconnect" });
+  target.block("CIRCLE", {}, () => target.circle([0, 0], 4));
+  target.insert("CIRCLE", [20, 10], { scale: [2, 1] });
+  target.leader("RIM", {
+    style: "L",
+    at: [32, 36],
+    to: [
+      [20, 10],
+      [28, 10],
+      [20, 14],
+    ],
+  });
+  compare("tips on named ids, hatch faces and elliptical rims", target.build(), tips);
+
+  for (const x of [24.1, 23.9]) {
+    const edge = createDrawing({ units: "in" });
+    edge.leaderStyle(leader);
+    edge.line([x, -13], [x, -11]);
+    edge.circle([x + 1, 12], 1);
+    edge.layout("EDGE", { paper: "ARCH D" }, (sheet) => {
+      sheet.viewport([1, 1], 4, 4, { center: [0, 0], ratio: 12 });
+      edge.leader("EQUIPMENT", {
+        style: "L",
+        at: [8, 7],
+        to: [
+          [4.99, 2],
+          [4.99, 4],
+        ],
+      });
+    });
+    compare("tips clipped at viewport edge " + x, edge.build(), { checkLeaderTips: true });
+  }
+
+  const valve = createDrawing({ units: "in" });
+  valve.leaderStyle(leader);
+  valve.layer("V");
+  valve.block("INNER", {}, () => valve.layer("V", () => valve.line([0, -3], [0, 3])));
+  valve.block("GROUP", {}, () => valve.insert("INNER", [6, 0]));
+  valve.insert("GROUP", [0, 0], { id: "valve", scale: [2, 1] });
+  valve.leader("MODEL", { style: "L", at: [9, 3], to: [1, 1] });
+
+  for (const frozenLayers of [[], ["V"]]) {
+    valve.layout("VIEW" + frozenLayers.length, { paper: "ARCH D" }, (sheet) => {
+      sheet.viewport([1, 1], 4, 4, { center: [0, 0], ratio: 12, twist: 90, frozenLayers });
+      valve.leader("VALVE", { style: "L", at: [8, 7], to: [3, 4], target: "valve" });
+    });
+  }
+
+  compare("model and paper arrows through twisted viewports", valve.build(), {
+    checkLeaderTips: true,
+  });
   const table = createDrawing();
   table.tableStyle({ name: "Schedule", textHeight: 0.2 });
   table.table({ style: "Schedule", at: [1, 2], columns: [1, 2], rows: [["A", "REVISION"]] });
   table.text([1, 1.8], "ABC", { height: 0.2 });
   compare("table cells", table.build());
 
+  table.leaderStyle(leader);
+  table.leader("GRID", {
+    style: "L",
+    at: [6, 5],
+    to: [
+      [1, 2],
+      [5, 1],
+    ],
+  });
+  compare("table border and blank space", table.build(), {
+    checkLeaderTips: true,
+    scale: { ratio: 1, units: table.build().units },
+  });
+
+  for (const options of [
+    { scale: { ratio: 0, units: "in" } },
+    { scale: { ratio: 1, units: "m" } },
+    { checkLeaderTips: true, leaderTipTolerance: -1 },
+    { over: { read: {} } },
+  ]) {
+    const config = join(temp, "invalid.json");
+    writeFileSync(config, JSON.stringify(options));
+
+    const result = spawnSync(binary, ["inspect", "--options", config, "-"], {
+      input: JSON.stringify(arrows.build()),
+      encoding: "utf8",
+    });
+
+    ok(
+      result.status > 0 && result.stderr.length > 0 && !result.stdout.trim(),
+      "Expected an explicit inspection failure for " + JSON.stringify(options),
+    );
+  }
+
   for (const rule of [
     "text-over-linework",
+    "text-too-small",
+    "leader-tip-off-target",
+    "text-mask-covers-linework",
     "text-overlaps-text",
     "text-leaves-boundary",
     "text-off-paper",
@@ -298,6 +494,12 @@ try {
       for (const name of ["outdoor-kitchen", "shower/shower", "site-plan", "plan-set/set"]) {
         const example = await import("../examples/" + name + ".ts");
         compare(name, example.default);
+        compare(name + " scaled", example.default, {
+          scale: { units: example.default.units, ratio: 12 },
+          checkTextSize: true,
+          warnOnScreening: true,
+          checkLeaderTips: true,
+        });
       }
     } else compare(path, fromJSON(readFileSync(path, "utf8")));
   }

@@ -1,0 +1,672 @@
+// Hatches, curves, images, PDF underlays and wipeouts as DWG records, with the definitions
+// that pictures share.
+namespace tsdraft
+
+priv const DWG_TYPE_ELLIPSE: u64 = 35
+priv const DWG_TYPE_SPLINE: u64 = 36
+priv const DWG_TYPE_HATCH: u64 = 78
+
+/// A file that images show, or a page of a PDF.
+pub struct DwgPicture {
+    name: str
+    path: str
+    page: str
+    handle: u64
+    pixels: GeoPoint
+    // The reactors of its images, or its underlays.
+    users: Vec<u64> = []
+}
+
+/// A key's handle with its letter case kept.
+priv fn dwg_exact_key(prefix: [u8], name: [u8]) -> u64 {
+    r18_folded(r18_hash(r18_hash(0xcbf29ce484222325, prefix, false), name, false))
+}
+
+priv fn dwg_picture_key(e: std.json.DocNode, pdf: bool) -> str {
+    let path = cad_str(e, "path").replace("\\", "/")
+    if pdf { "$path|${cad_str(e, "page", "1")}" } else { path }
+}
+
+/// The files and pages of every image and underlay, and which entities show them.
+pub fn DwgPlan.take_pictures(mut p: DwgPlan, root: std.json.DocNode) fails { DrawingError } {
+    for pdf in [false, true] {
+        let kind = if pdf { DWG_UNDERLAY } else { DWG_IMAGE }
+        if p.count_all(kind) == 0 { continue }
+        p.named = true
+        let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(), collect: true,
+            claimed: std.BTreeSet.new(), seed: 9 }
+        let found = cad_images(root, mut w, pdf)?
+        let keys: std.Map<str, u64> = std.Map.new()
+        let list: Vec<DwgPicture> = []
+        for d in found.definitions {
+            let key = if pdf { "${d.path}|${d.page}" } else { d.path.clone() }
+            let handle = if pdf { dwg_exact_key(b"underlay-definition:", key) } else { dwg_exact_key(b"image-definition:", key) }
+            keys.insert(move key, list.len())
+            list.push(DwgPicture { name: d.name.clone(), path: d.path.replace("/", "\\"), page: d.page.clone(), handle, pixels: d.pixels })
+        }
+        // Later layouts, blocks, model space and then the first layout.
+        let layouts = cad_field(root, "layouts")
+        let blocks = cad_field(root, "blocks")
+        let extra = if p.sheets.is_empty() { 0 } else { p.sheets.len() - 1 }
+        let held = cad_count(root, "blocks")
+        for i in 0..extra + held + 1 + (if p.sheets.is_empty() { 0 } else { 1 }) {
+            let (n, slots) = if i < extra || i > extra + held {
+                let k = if i < extra { i + 1 } else { 0 }
+                let at = p.sheets[k].cursor
+                (at.next(layouts) ?? root, std.mem.replace(mut p.sheets[k].slots, []))
+            } else if i < extra + held {
+                let at = p.blocks[i - extra].cursor
+                (at.next(blocks) ?? root, std.mem.replace(mut p.blocks[i - extra].slots, []))
+            } else { (root, std.mem.replace(mut p.slots, [])) }
+            let entities = cad_field(n, "entities")
+            let it = entities.elems()
+            for j in 0..slots.len() {
+                let e = it.next(entities) ?? root
+                if slots[j].kind != kind { continue }
+                let link = keys.get_cloned(dwg_picture_key(e, pdf)) ?? { fail drawing_error("Unknown picture") }
+                slots[j].link = link
+                list[link].users.push(if pdf { slots[j].handle } else { dwg_reactor(e, slots[j].handle) })
+            }
+            if i < extra || i > extra + held { p.sheets[if i < extra { i + 1 } else { 0 }].slots = move slots }
+            else if i < extra + held { p.blocks[i - extra].slots = move slots }
+            else { p.slots = move slots }
+        }
+        if pdf { p.pdfs = move list } else { p.images = move list }
+    }
+    p.wipeouts = p.count_all(DWG_WIPEOUT)
+    if p.wipeouts > 0 { p.named = true }
+    if !p.pdfs.is_empty() {
+        if cad_str(root, "underlayFrame") == "screen" { p.pdf_frame = 2 }
+        else if !cad_bool(root, "underlayFrame", true) { p.pdf_frame = 0 }
+    }
+}
+
+priv fn dwg_reactor(e: std.json.DocNode, handle: u64) -> u64 {
+    if e.get("id") is .Some(id) { dwg_key(b"image-reactor:", dwg_bytes(id)) } else { handle + 1 }
+}
+
+/// How many entities of a kind the drawing and its blocks hold.
+pub fn DwgPlan.count_all(p: DwgPlan, kind: u64) -> u64 {
+    let n = p.count_kind(kind)
+    for b in p.blocks { for slot in b.slots { if slot.kind == kind { n += 1 } } }
+    n
+}
+
+/// The start of an object that a dictionary holds, with the dictionary among its reactors.
+pub fn DwgRecord.member(mut r: DwgRecord, handle: u64, dictionary: u64, users: [u64]) {
+    r.open(handle)
+    r.object(1 + users.len())
+    r.owned(handle, dictionary)
+    r.soft(dictionary)
+    for h in users { r.soft(h) }
+}
+
+pub fn DwgFile.picture_names(mut f: DwgFile, p: DwgPlan, handle: u64, list: [DwgPicture]) {
+    let names: Vec<DwgNamed> = []
+    let keys: Vec<(str, u64)> = []
+    for i in 0..list.len() { keys.push((author_key(list[i].name), i)) }
+    keys.sort_by() { a, b => if dwg_before(a.0, b.0) { .Less } else if dwg_before(b.0, a.0) { .Greater } else { .Equal } }
+    for (_, i) in keys { names.push(DwgNamed { name: list[i].name.clone(), handle: list[i].handle }) }
+    f.dictionary(handle, p.root, names)
+}
+
+/// The objects that images, underlays and wipeouts share.
+pub fn DwgFile.picture_objects(mut f: DwgFile, p: DwgPlan, root: std.json.DocNode) {
+    if !p.images.is_empty() {
+        let dictionary = dwg_key(b"dictionary:", "acad_image_dict")
+        f.picture_names(p, dictionary, p.images)
+        for d in p.images {
+            let size = dwg_fifteen(1.0 / d.pixels.x)
+            f.r.member(d.handle, dictionary, d.users)
+            f.r.bl(0)
+            f.r.xy(d.pixels)
+            f.r.text(d.path, true)
+            f.r.bit(true)
+            f.r.rc(0)
+            f.r.xy(GeoPoint { x: size, y: size })
+            f.add(d.handle, p.class_image)
+        }
+        let variables = dwg_key(b"raster-variables:", "")
+        f.r.open(variables)
+        f.r.object(1)
+        f.r.soft(p.root)
+        f.r.soft(p.root)
+        f.r.bl(0)
+        f.r.bs(if cad_bool(root, "imageFrame", true) { 1 } else { 0 })
+        f.r.bs(1)
+        f.r.bs(match p.units { 1 => 5, 2 => 6, 4 => 1, 5 => 2, _ => 3 })
+        f.add(variables, p.class_image + 1)
+    }
+    let frame: u64 = if cad_bool(root, "wipeoutFrame", true) { 1 } else { 0 }
+    if p.wipeouts > 0 {
+        let variables = dwg_key(b"wipeout-variables:", "")
+        f.r.open(variables)
+        f.r.object(1)
+        f.r.soft(p.root)
+        f.r.soft(p.root)
+        f.r.bs(frame)
+        f.add(variables, p.class_wipeout + 1)
+    }
+    if !p.pdfs.is_empty() {
+        let dictionary = dwg_key(b"dictionary:", "acad_pdfdefinitions")
+        f.picture_names(p, dictionary, p.pdfs)
+        for d in p.pdfs {
+            f.r.member(d.handle, dictionary, d.users)
+            f.r.text(d.path, true)
+            f.r.text(d.page, true)
+            f.add(d.handle, p.class_pdf)
+        }
+    }
+    if p.wipeouts == 0 && p.pdf_frame == 1 { return }
+    let dictionary = dwg_key(b"dictionary:", "acdbvariabledictionary")
+    let names: Vec<DwgNamed> = []
+    if p.pdf_frame != 1 { names.push(DwgNamed { name: "PDFFRAME", handle: dwg_key(b"dictionary-variable:", "pdfframe") }) }
+    if p.wipeouts > 0 { names.push(DwgNamed { name: "WIPEOUTFRAME", handle: dwg_key(b"dictionary-variable:", "wipeoutframe") }) }
+    f.dictionary(dictionary, p.root, names)
+    for v in names {
+        f.r.member(v.handle, dictionary, [])
+        f.r.rc(0)
+        let value = if v.name.len() == 8 { p.pdf_frame } else { frame }
+        f.r.text("$value")
+        f.add(v.handle, if p.wipeouts > 0 { p.class_wipeout + 2 } else { p.class_pdf + 2 })
+    }
+}
+
+/// Where a picture lies: its corner, and what a unit across and up it takes.
+@derive(Copy)
+pub struct DwgFrame {
+    at: GeoPoint
+    u: GeoPoint
+    v: GeoPoint
+}
+
+priv fn dwg_image_frame(e: std.json.DocNode) -> DwgFrame {
+    let pixels = cad_point(e, "pixels")
+    let d = cad_direction(cad_num(e, "rotation"))
+    let across = cad_num(e, "width") / pixels.x
+    let up = cad_num(e, "height") / pixels.y
+    let at = cad_point(e, "at")
+    DwgFrame { at: GeoPoint { x: dwg_round(at.x), y: dwg_round(at.y) }, u: GeoPoint { x: across * d.x + 0.0, y: across * d.y + 0.0 },
+        v: GeoPoint { x: -up * d.y + 0.0, y: up * d.x + 0.0 } }
+}
+
+priv fn dwg_page_frame(e: std.json.DocNode) -> DwgFrame {
+    let d = cad_direction(cad_num(e, "rotation"))
+    let s = dwg_round(cad_num(e, "scale", 1.0))
+    let at = cad_point(e, "at")
+    DwgFrame { at: GeoPoint { x: dwg_round(at.x), y: dwg_round(at.y) }, u: GeoPoint { x: s * d.x + 0.0, y: s * d.y + 0.0 },
+        v: GeoPoint { x: -s * d.y + 0.0, y: s * d.x + 0.0 } }
+}
+
+pub fn DwgFrame.place(f: DwgFrame, x: f64, y: f64) -> GeoPoint {
+    GeoPoint { x: f.at.x + x * f.u.x + y * f.v.x, y: f.at.y + x * f.u.y + y * f.v.y }
+}
+
+/// The corners of a picture's clip in its own units: pixels from the middle of the top left one, or
+/// a page's units from its bottom left. Two corners give a rectangle.
+priv fn dwg_clip(e: std.json.DocNode, f: DwgFrame, tall: f64, image: bool) -> Vec<GeoPoint> {
+    let list = cad_field(e, "clip")
+    let out: Vec<GeoPoint> = []
+    let det = f.u.x * f.v.y - f.u.y * f.v.x
+    let it = list.elems()
+    while it.next(list) is .Some(pt) {
+        let p = cad_pair(pt)
+        let dx = dwg_round(p.x) - f.at.x
+        let dy = dwg_round(p.y) - f.at.y
+        let s = (dx * f.v.y - dy * f.v.x) / det
+        let t = (f.u.x * dy - f.u.y * dx) / det
+        out.push(if image { GeoPoint { x: s - 0.5, y: tall - t - 0.5 } } else { GeoPoint { x: s, y: t } })
+    }
+    if out.len() == 2 {
+        let a = out[0]
+        let b = out[1]
+        let low = GeoPoint { x: std.f64.minimum(a.x, b.x), y: std.f64.minimum(a.y, b.y) }
+        let high = GeoPoint { x: std.f64.maximum(a.x, b.x), y: std.f64.maximum(a.y, b.y) }
+        // A page's rectangle runs from its top left corner.
+        return if image { [low, high] } else { [GeoPoint { x: low.x, y: high.y }, GeoPoint { x: high.x, y: low.y }] }
+    }
+    out
+}
+
+/// What an image or an underlay covers.
+pub fn DwgReach.picture(mut r: DwgReach, e: std.json.DocNode, image: bool) {
+    let f = if image { dwg_image_frame(e) } else { dwg_page_frame(e) }
+    let size = cad_point(e, if image { "pixels" } else { "pageSize" })
+    if image {
+        let along = GeoPoint { x: f.u.x * size.x, y: f.u.y * size.x }
+        let up = GeoPoint { x: f.v.x * size.y, y: f.v.y * size.y }
+        r.both(f.at)
+        r.both(GeoPoint { x: f.at.x + along.x, y: f.at.y + along.y })
+        r.both(GeoPoint { x: f.at.x + along.x + up.x, y: f.at.y + along.y + up.y })
+        r.both(GeoPoint { x: f.at.x + up.x, y: f.at.y + up.y })
+    } else {
+        r.both(f.at)
+        for (x, y) in [(size.x, 0.0f64), (size.x, size.y), (0.0, size.y)] { r.both(f.place(x, y)) }
+    }
+    if e.get("clip").is_none() { return }
+    let clip = dwg_clip(e, f, size.y, image)
+    if clip.len() == 2 {
+        let a = clip[0]
+        let b = clip[1]
+        for (x, y) in [(a.x, b.y), (b.x, b.y), (b.x, a.y), (a.x, a.y)] {
+            r.both(if image { f.place(x + 0.5, size.y - y - 0.5) } else { f.place(x, y) })
+        }
+        return
+    }
+    for c in clip { r.view.widen(if image { f.place(c.x + 0.5, size.y - c.y - 0.5) } else { f.place(c.x, c.y) }) }
+    let list = cad_field(e, "clip")
+    let it = list.elems()
+    while it.next(list) is .Some(pt) { r.add(dwg_point(cad_pair(pt))) }
+}
+
+pub fn DwgReach.both(mut r: DwgReach, p: GeoPoint) {
+    r.view.widen(p)
+    r.add(p)
+}
+
+/// IMAGE and WIPEOUT up to their clip.
+pub fn DwgRecord.raster(mut r: DwgRecord, at: GeoPoint, u: GeoPoint, v: GeoPoint, pixels: GeoPoint, display: u64, clipped: bool, inverted: bool) {
+    r.bl(0)
+    r.flat(at)
+    r.flat(u)
+    r.flat(v)
+    r.xy(pixels)
+    r.bs(display)
+    r.bit(clipped)
+    for level in [50u64, 50, 0] { r.rc(level) }
+    r.bit(inverted)
+}
+
+priv fn dwg_read(p: GeoPoint) -> GeoPoint { GeoPoint { x: dwg_fifteen(p.x), y: dwg_fifteen(p.y) } }
+
+pub fn DwgFile.image(mut f: DwgFile, p: DwgPlan, e: std.json.DocNode, slot: DwgSlot) {
+    let frame = dwg_image_frame(e)
+    let pixels = cad_point(e, "pixels")
+    let clipped = e.get("clip").is_some()
+    let reactor = dwg_reactor(e, slot.handle)
+    f.r.raster(dwg_point(cad_point(e, "at")), dwg_read(frame.u), dwg_read(frame.v), pixels,
+        if cad_bool(e, "transparent") { 15 } else { 7 }, clipped, cad_bool(e, "invertClip"))
+    let clip: Vec<GeoPoint> = if clipped { dwg_clip(e, frame, pixels.y, true) }
+        else { [GeoPoint { x: -0.5, y: -0.5 }, GeoPoint { x: pixels.x - 0.5, y: pixels.y - 0.5 }] }
+    if clip.len() == 2 { f.r.bs(1) } else {
+        let n = clip.len()
+        if clip[0].x == clip[n - 1].x && clip[0].y == clip[n - 1].y { let _ = clip.pop() ?? clip[0] }
+        f.r.bs(2)
+        f.r.bl(clip.len())
+    }
+    for c in clip { f.r.xy(dwg_read(c)) }
+    f.r.hard(p.images[slot.link].handle)
+    f.r.hard_owner(reactor)
+    f.add(slot.handle, p.class_image + 3)
+    f.r.open(reactor)
+    f.r.object(0)
+    f.r.owned(reactor, slot.handle)
+    f.r.bl(2)
+    f.add(reactor, p.class_image + 2)
+}
+
+pub fn DwgRecord.wipeout(mut r: DwgRecord, e: std.json.DocNode) {
+    let points = cad_field(e, "points")
+    let box = DWG_NOWHERE
+    let it = points.elems()
+    while it.next(points) is .Some(pt) {
+        let p = cad_pair(pt)
+        box.widen(GeoPoint { x: dwg_round(p.x), y: dwg_round(p.y) })
+    }
+    let side = std.f64.maximum(box.high.x - box.low.x, box.high.y - box.low.y)
+    let size = dwg_double(side)
+    r.raster(dwg_point(box.low), GeoPoint { x: size, y: 0.0 }, GeoPoint { x: 0.0, y: size }, GeoPoint { x: 1.0, y: 1.0 }, 7, true, false)
+    r.bs(2)
+    r.bl(points.len())
+    it = points.elems()
+    while it.next(points) is .Some(pt) {
+        let p = cad_pair(pt)
+        r.xy(dwg_read(GeoPoint { x: (dwg_round(p.x) - box.low.x) / side - 0.5, y: 0.5 - (dwg_round(p.y) - box.low.y) / side }))
+    }
+    r.hard(0)
+    r.hard_owner(0)
+}
+
+pub fn DwgRecord.underlay(mut r: DwgRecord, e: std.json.DocNode, definition: u64) {
+    let clipped = e.get("clip").is_some()
+    let scale = dwg_double(cad_num(e, "scale", 1.0))
+    let turn = dwg_double(cad_num(e, "rotation")) % 360.0
+    r.xyz(0.0, 0.0, 1.0)
+    r.flat(dwg_point(cad_point(e, "at")))
+    r.bd(dwg_radians(if turn < 0.0 { turn + 360.0 } else { turn }))
+    r.bd(scale)
+    r.bd(scale)
+    r.bd(1.0)
+    r.rc((if clipped { 1 } else { 0 }) | (if cad_bool(e, "on", true) { 2 } else { 0 }) | (if cad_bool(e, "monochrome") { 4 } else { 0 }) |
+        (if clipped && cad_bool(e, "invertClip") { 16 } else { 0 }))
+    r.rc(cad_num(e, "contrast", 100.0).to_u64())
+    r.rc(cad_num(e, "fade").to_u64())
+    let clip: Vec<GeoPoint> = if clipped { dwg_clip(e, dwg_page_frame(e), 0.0, false) } else { [] }
+    r.bl(clip.len())
+    for c in clip { r.xy(dwg_read(c)) }
+    r.hard(definition)
+}
+
+/// A color of a gradient, which can't be black.
+priv fn dwg_shade(c: [f64; 3]) -> u64 {
+    let rgb = (c[0].to_u64() << 16) | (c[1].to_u64() << 8) | c[2].to_u64()
+    0xc2000000 | (if rgb == 0 { 1 } else { rgb })
+}
+
+pub fn DwgRecord.gradient(mut r: DwgRecord, g: std.json.DocNode) fails { DrawingError } {
+    let name = match cad_str(g, "name") {
+        "linear" => "LINEAR", "cylinder" => "CYLINDER", "inverted-cylinder" => "INVCYLINDER",
+        "spherical" => "SPHERICAL", "inverted-spherical" => "INVSPHERICAL",
+        "hemispherical" => "HEMISPHERICAL", "inverted-hemispherical" => "INVHEMISPHERICAL",
+        "curved" => "CURVED", "inverted-curved" => "INVCURVED",
+        _ => { fail drawing_error("Unknown hatch gradient") }
+    }
+    let single = g.get("colors").is_none()
+    let tint = if single { dwg_round(cad_num(g, "tint")) } else { 1.0 }
+    let pair = cad_field(g, "colors")
+    let first = if single { cad_field(g, "color") } else { pair.at(0) ?? g }
+    let a = [cad_at(first, 0), cad_at(first, 1), cad_at(first, 2)]
+    let b = if single { cad_tint(a, tint) } else {
+        let second = pair.at(1) ?? g
+        [cad_at(second, 0), cad_at(second, 1), cad_at(second, 2)]
+    }
+    r.bl(1)
+    r.bl(0)
+    r.bd(dwg_fifteen(dwg_round(cad_num(g, "angle")) * std.f64.PI / 180.0))
+    r.bd(if cad_bool(g, "centered", true) { 0.0 } else { 1.0 })
+    r.bl(if single { 1 } else { 0 })
+    r.bd(dwg_double(tint).to_f32().to_f64())
+    r.bl(2)
+    r.bd(0.0)
+    r.color(dwg_shade(a))
+    r.bd(1.0)
+    r.color(dwg_shade(b))
+    r.text(name)
+}
+
+pub fn DwgRecord.hatch(mut r: DwgRecord, p: DwgPlan, root: std.json.DocNode, e: std.json.DocNode) fails { DrawingError } {
+    let pattern = cad_field(e, "pattern")
+    let patterned = e.get("pattern").is_some()
+    let user = patterned && pattern.get("spacing").is_some()
+    if e.get("gradient") is .Some(g) { r.gradient(g)? } else {
+        r.bl(0)
+        r.bl(0)
+        r.bd(0.0)
+        r.bd(0.0)
+        r.bl(0)
+        r.bd(0.0)
+        r.bl(0)
+        r.text(b"")
+    }
+    let definition = root
+    if patterned && !user {
+        let name = dwg_bytes(cad_field(pattern, "name"))
+        let i = dwg_find(p.pattern_names, name) ?? { fail drawing_error("Unknown hatch pattern ${dwg_shown(name)}") }
+        definition = cad_field(root, "patterns").at(i) ?? root
+    }
+    r.bd(0.0)
+    r.xyz(0.0, 0.0, 1.0)
+    if user { r.text(b"_U") } else if patterned { r.text(dwg_bytes(cad_field(definition, "name"))) } else { r.text(b"SOLID") }
+    r.bit(!patterned)
+    r.bit(false)
+    let loops = cad_field(e, "loops")
+    r.bl(loops.len())
+    let it = loops.elems()
+    while it.next(loops) is .Some(l) {
+        let bulged = dwg_any(l, "bulges")
+        let points = cad_field(l, "points")
+        let bulges = cad_field(l, "bulges")
+        r.bl(2)
+        r.bit(bulged)
+        r.bit(true)
+        r.bl(points.len())
+        let at = points.elems()
+        let bulge = bulges.elems()
+        while at.next(points) is .Some(pt) {
+            r.xy(dwg_point(cad_pair(pt)))
+            if bulged { r.bd(dwg_double(if bulge.next(bulges) is .Some(b) { b.as_f64() ?? 0.0 } else { 0.0 })) }
+        }
+        r.bl(0)
+    }
+    r.bs(0)
+    r.bs(if user { 0 } else if patterned { 2 } else { 1 })
+    if patterned {
+        let angle = dwg_round(cad_num(pattern, "angle"))
+        let scale = dwg_round(cad_num(pattern, if user { "spacing" } else { "scale" }, 1.0))
+        let crossed = user && cad_bool(pattern, "crossed")
+        let lines = cad_field(definition, "lines")
+        let count = if user { if crossed { 2 } else { 1 } } else { cad_count(definition, "lines") }
+        let from = cad_point(pattern, "origin")
+        let origin = GeoPoint { x: dwg_round(from.x), y: dwg_round(from.y) }
+        r.bd(dwg_radians(angle))
+        r.bd(dwg_double(scale))
+        r.bit(crossed)
+        r.bs(count)
+        let line_at = lines.elems()
+        for i in 0..count {
+            let line = line_at.next(lines) ?? root
+            let turn = if user { if i == 0 { angle } else { angle + 90.0 } } else { cad_num(line, "angle") + angle }
+            let base = origin
+            if !user {
+                let shift = cad_rotate(cad_point(line, "base"), scale, angle)
+                base = GeoPoint { x: origin.x + shift.x, y: origin.y + shift.y }
+            }
+            let offset = cad_rotate(if user { GeoPoint { x: 0.0, y: 1.0 } } else { cad_point(line, "offset") }, scale, turn)
+            r.bd(dwg_fifteen(turn) / DWG_DEGREES)
+            for v in [base.x, base.y, offset.x, offset.y] { r.bd(dwg_fifteen(v)) }
+            let dashes = cad_field(line, "dashes")
+            r.bs(if user { 0 } else { cad_count(line, "dashes") })
+            if user { continue }
+            let dash = dashes.elems()
+            while dash.next(dashes) is .Some(d) { r.bd(dwg_fifteen((d.as_f64() ?? 0.0) * scale)) }
+        }
+    }
+    r.bl(1)
+    r.xy(GeoPoint { x: 0.0, y: 0.0 })
+}
+
+/// Whether an ellipse has both ends of an arc.
+priv fn dwg_open(e: std.json.DocNode) -> bool { e.get("startParameter").is_some() && e.get("endParameter").is_some() }
+
+pub fn DwgRecord.ellipse(mut r: DwgRecord, e: std.json.DocNode) {
+    let m = dwg_point(cad_point(e, "majorAxis"))
+    let length = (m.x * m.x + m.y * m.y).sqrt()
+    let k = 1.0 / length
+    let u = GeoPoint { x: m.x * k, y: m.y * k }
+    let tau = 2.0 * std.f64.PI
+    let start = 0.0
+    let end = tau
+    if dwg_open(e) {
+        start = dwg_double(cad_num(e, "startParameter")) * std.f64.PI / 180.0
+        end = dwg_double(cad_num(e, "endParameter")) * std.f64.PI / 180.0
+        end = dwg_kept(if end <= start { end + tau } else { end })
+        start = dwg_kept(start)
+    }
+    r.flat(dwg_point(cad_point(e, "center")))
+    r.flat(GeoPoint { x: u.x * length, y: u.y * length })
+    r.xyz(0.0, 0.0, u.x * u.x + u.y * u.y)
+    r.bd(dwg_double(cad_num(e, "ratio")) * length / length)
+    r.bd(start)
+    r.bd(end)
+}
+
+/// A fit spline's knots and poles, and where it is closed the direction it joins in.
+priv fn dwg_fit(e: std.json.DocNode) -> (Vec<f64>, Vec<GeoPoint>, GeoPoint) fails { DrawingError } {
+    let points = cad_field(e, "fitPoints")
+    let closed = cad_bool(e, "closed")
+    let extra: u64 = if closed { 1 } else { 0 }
+    let count = points.len() + 2 + extra
+    let size = 8 * (count + 4) + 16 * (count + extra)
+    let input = std.bytes.Bytes.with_capacity(40 + 16 * points.len())
+    input.push_u64_le(7 + (extra << 16))
+    for key in ["startTangent", "endTangent"] {
+        let v = if closed { GeoPoint { x: 0.0, y: 0.0 } } else { cad_point(e, key) }
+        input.push_u64_le(v.x.to_bits())
+        input.push_u64_le(v.y.to_bits())
+    }
+    let it = points.elems()
+    while it.next(points) is .Some(pt) {
+        let v = dwg_point(cad_pair(pt))
+        input.push_u64_le(v.x.to_bits())
+        input.push_u64_le(v.y.to_bits())
+    }
+    let out = std.bytes.Bytes.zeroed(size)
+    if points.len() < 2 || curve_fit(input, mut out.slice_mut(0, size)).to_u64() != size { fail drawing_error("Native DWG cannot fit a spline") }
+    let knots: Vec<f64> = Vec.with_capacity(count + 4)
+    for i in 0..count + 4 { knots.push(curve_number(out, 8 * i)) }
+    let poles: Vec<GeoPoint> = Vec.with_capacity(count)
+    for i in 0..count { poles.push(geo_point(out, 8 * (count + 4) + 16 * i)) }
+    (knots, poles, if closed { geo_point(out, size - 16) } else { GeoPoint { x: 0.0, y: 0.0 } })
+}
+
+/// The bytes the curve routines read: a mode, the degree, a number, the knots and the poles.
+priv fn dwg_curve(mode: u64, degree: u64, knots: [f64], poles: [GeoPoint], weights: [f64], number: f64) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(16 + 8 * knots.len() + 24 * poles.len())
+    data.push_u64_le(mode + (degree << 8))
+    data.push_u64_le(number.to_bits())
+    for k in knots { data.push_u64_le(k.to_bits()) }
+    for i in 0..poles.len() {
+        data.push_u64_le(poles[i].x.to_bits())
+        data.push_u64_le(poles[i].y.to_bits())
+        data.push_u64_le((if weights.is_empty() { 1.0 } else { weights[i] }).to_bits())
+    }
+    data
+}
+
+priv fn dwg_values(e: std.json.DocNode, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(list) = e.get(key) else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(v) { out.push(v.as_f64() ?? 0.0) }
+    out
+}
+
+/// What an ellipse or a spline covers, from its numbers as written or as drawn.
+priv fn dwg_curve_box(e: std.json.DocNode, ellipse: bool, written: bool) -> GeoBox fails { DrawingError } {
+    let out = [0u8; 32]
+    if ellipse {
+        let open = dwg_open(e)
+        let c = cad_point(e, "center")
+        let m = cad_point(e, "majorAxis")
+        let ratio = cad_num(e, "ratio")
+        if written {
+            c = dwg_point(c)
+            m = dwg_point(m)
+            ratio = dwg_double(ratio)
+        }
+        let data = std.bytes.Bytes.with_capacity(64)
+        data.push_u64_le(if open { 3 } else { 2 })
+        for v in [c.x, c.y, m.x, m.y, ratio, cad_num(e, "startParameter") * std.f64.PI / 180.0, cad_num(e, "endParameter") * std.f64.PI / 180.0] {
+            data.push_u64_le(v.to_bits())
+        }
+        if curve_ellipse(data, mut out) != 32 { fail drawing_error("Native DWG cannot bound an ellipse") }
+        return GeoBox { low: geo_point(out, 0), high: geo_point(out, 16) }
+    }
+    let fit = e.get("fitPoints").is_some()
+    let degree: u64 = 3
+    let knots: Vec<f64> = []
+    let poles: Vec<GeoPoint> = []
+    let weights: Vec<f64> = []
+    let reach = 0.0
+    if fit {
+        let (k, held, _) = dwg_fit(e)?
+        knots = move k
+        poles = move held
+        for v in poles { reach = std.f64.max(reach, std.f64.max(v.x.abs(), v.y.abs())) }
+    } else {
+        degree = cad_num(e, "degree").to_u64()
+        knots = dwg_values(e, "knots")
+        weights = dwg_values(e, "weights")
+        let points = cad_field(e, "controlPoints")
+        let it = points.elems()
+        while it.next(points) is .Some(pt) {
+            let v = cad_pair(pt)
+            reach = std.f64.max(reach, std.f64.max(v.x.abs(), v.y.abs()))
+            poles.push(if written { dwg_point(v) } else { v })
+        }
+    }
+    let data = dwg_curve(5, degree, knots, poles, weights, 1e-7 + reach * (2.0 / 35184372088832.0))
+    if curve_spline(data, mut out) != 32 { fail drawing_error("Native DWG cannot bound a spline") }
+    GeoBox { low: geo_point(out, 0), high: geo_point(out, 16) }
+}
+
+/// A direction one long, to 15 digits.
+pub fn DwgRecord.tangent(mut r: DwgRecord, v: GeoPoint) {
+    let length = cad_length(v.x, v.y)
+    if length == 0.0 { r.flat(v) } else { r.flat(GeoPoint { x: dwg_kept(v.x / length), y: dwg_kept(v.y / length) }) }
+}
+
+/// A knot as 16 digits of it read back.
+priv fn dwg_knot(value: f64) -> f64 {
+    let kept = dwg_kept(value, 16)
+    if kept.abs() >= 1e-6 || kept == 0.0 { return kept }
+    // Both the 20 decimals and 10^20 are exact doubles.
+    let read = dwg_twenty(kept.abs()).to_f64() / 1e20
+    if kept < 0.0 { -read } else { read }
+}
+
+pub fn DwgRecord.spline(mut r: DwgRecord, e: std.json.DocNode) fails { DrawingError } {
+    let closed = cad_bool(e, "closed")
+    r.bl(1)
+    if e.get("fitPoints").is_some() {
+        let points = cad_field(e, "fitPoints")
+        for v in [9u64, 0, 3] { r.bl(v) }
+        r.bd(1e-10)
+        if closed {
+            let (_, _, join) = dwg_fit(e)?
+            r.tangent(join)
+            r.tangent(join)
+        } else {
+            r.tangent(cad_point(e, "startTangent"))
+            r.tangent(cad_point(e, "endTangent"))
+        }
+        r.bl(points.len() + (if closed { 1 } else { 0 }))
+        let it = points.elems()
+        while it.next(points) is .Some(pt) { r.flat(dwg_point(cad_pair(pt))) }
+        if closed { r.flat(dwg_point(cad_pair(points.at(0) ?? e))) }
+        return
+    }
+    let degree = cad_num(e, "degree").to_u64()
+    let knots = dwg_values(e, "knots")
+    for x in mut knots { x = dwg_knot(x) }
+    let weights = dwg_values(e, "weights")
+    for x in mut weights { x = dwg_double(x) }
+    let rational = !weights.is_empty()
+    let points = cad_field(e, "controlPoints")
+    let poles: Vec<GeoPoint> = Vec.with_capacity(points.len())
+    let it = points.elems()
+    while it.next(points) is .Some(pt) { poles.push(dwg_point(cad_pair(pt))) }
+    let n = knots.len()
+    let loose = false
+    for i in 0..degree { if knots[i] != knots[degree] || knots[n - 1 - i] != knots[n - 1 - degree] { loose = true } }
+    if loose {
+        let data = dwg_curve(6, degree, knots, poles, weights, 0.0)
+        let size = 8 * n + 24 * poles.len() + 64 * (degree + 1)
+        let out = std.bytes.Bytes.zeroed(size)
+        let used = curve_spline(data, mut out.slice_mut(0, size)).to_u64()
+        if used < (degree + 1) * 8 { fail drawing_error("Native DWG cannot clamp a spline") }
+        let count = (used - (degree + 1) * 8) / 32
+        n = count + degree + 1
+        knots.clear()
+        poles.clear()
+        for i in 0..n { knots.push(curve_number(out, 8 * i)) }
+        for i in 0..count {
+            poles.push(geo_point(out, 8 * n + 24 * i))
+            if rational { if i < weights.len() { weights[i] = curve_number(out, 8 * n + 24 * i + 16) } else { weights.push(curve_number(out, 8 * n + 24 * i + 16)) } }
+        }
+    }
+    for v in [0u64, 15, degree] { r.bl(v) }
+    r.bit(rational)
+    r.bit(closed)
+    r.bit(false)
+    r.bd(1e-9)
+    r.bd(1e-10)
+    r.bl(n)
+    r.bl(poles.len())
+    r.bit(rational)
+    for k in knots { r.bd(k) }
+    for i in 0..poles.len() {
+        r.flat(poles[i])
+        if rational { r.bd(weights[i]) }
+    }
+}

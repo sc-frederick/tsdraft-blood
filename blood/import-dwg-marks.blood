@@ -1,0 +1,150 @@
+// The named object dictionary's TSDRAFT subdictionary indexes one
+// XRECORD per edit. These are the format-1 groups in src/read/mark.ts.
+namespace tsdraft
+
+priv fn dw_record_plan(key:str) -> DwPlan fails { DrawingError } {
+    if key!="79" { return dw_schema(key)? }
+    // XRECORD_FIELDS (src/write/dwg/edit-add.ts) shares the object
+    // header through the BL count with DICTIONARY. Its final fields
+    // are size bytes (RC, countOf("size")) and cloning (BS).
+    let dict=dw_schema("42")?
+    let at=0u64
+    for _ in 0..9 { at+=std.bytes.load_u16_le(dict.code,at+16).to_u64() }
+    let code=std.bytes.Bytes.new()
+    code.push_bytes(dict.code.view_of()[0..at])
+    code.push_bytes(b"\x07\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x00\x00\x00\x00\x1c\x00\x01\x09\x08\x00\x00\x00\x00\x00\x01\x00")
+    code.push_bytes(b"\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x01\x0a")
+    dw_plan("XRECORD",code,"handle eed reactorCount noXDictionary hasDataStoreData owner reactors xDictionary size editData cloning")
+}
+
+priv fn dw_mark_key(text:str) -> u64 fails { DrawingError } {
+    if text.is_empty() || text.len()>16 { fail drawing_error("Invalid DWG edit handle") }
+    let key=0u64
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if !std.text.is_ascii_hexdigit(b) || key>=1u64<<50 { fail drawing_error("Invalid DWG edit handle") }
+        let digit=if b<58 { b-48 } else { (b|32)-87 }
+        key=16*key+digit.to_u64()
+    }
+    if key==0 { fail drawing_error("Invalid zero DWG edit handle") }
+    key
+}
+
+priv fn dw_edit_data(data:[u8],mut field:DwValue) fails { DrawingError } {
+    if data.len()<4 || std.bytes.load_u32_le(data,0)!=0x10046 { fail drawing_error("Unsupported DWG XRECORD") }
+    let cursor=DwValues { own:0,at:4 }
+    let ids:std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let handles:std.BTreeMap<u64,bool> = std.BTreeMap.new()
+    while cursor.at<data.len() {
+        if field.children.len()>=100000 { fail drawing_error("Too many DWG edit groups") }
+        let id=dw_mark_string(mut cursor,data,1)?
+        let key=dw_mark_key(dw_mark_string(mut cursor,data,2)?)?
+        let folded=id.ascii_upper_str()
+        if ids.contains(folded) || handles.contains(key) { fail drawing_error("Duplicate DWG edit group") }
+        ids.insert(folded,true)
+        handles.insert(key,true)
+        let x=if key<1u64<<53 { key.to_f64() } else { -(key-(1u64<<53)+1).to_f64() }
+        field.children.push(DwValue { text:id,x })
+    }
+}
+
+priv fn dw_mark_strings(data:[u8]) -> Vec<DwValue> fails { DrawingError } {
+    let v=DwValues { own:0,at:0 }
+    if dw_mark_string(mut v,data,0)?!="1" { fail drawing_error("Unsupported DWG mark version") }
+    let items:Vec<DwValue> = []
+    for k in ["name","id","handle","hash"] {
+        let text=dw_mark_string(mut v,data,0)?
+        items.push(DwValue { key:k.clone(),text })
+    }
+    if v.at!=data.len() { fail drawing_error("Extra DWG mark data") }
+    let _=dw_mark_key(items[2].text)?
+    items
+}
+
+priv fn dw_edit_link(db:DwDb,dict:f64,name:str) -> f64 fails { DrawingError } {
+    if dict==0.0 { return 0.0 }
+    let r=db.object(dict)?
+    if r.key!="DICTIONARY" { fail drawing_error("Invalid DWG edit dictionary") }
+    let names=r.list("names")
+    let refs=r.list("entries")
+    let found:f64=0.0
+    for i in 0..names.len() {
+        if names[i].text==name {
+            if found!=0.0 || refs[i].x==0.0 { fail drawing_error("Invalid DWG edit dictionary entry") }
+            found=refs[i].x
+        }
+    }
+    found
+}
+
+priv fn dw_check_edits(db:DwDb) fails { DrawingError } {
+    let registered:std.BTreeMap<u64,bool> = std.BTreeMap.new()
+    if db.edit_app!=0.0 {
+        let control=db.object(db.variable("appidControl"))?
+        let linked=for ref in control.list("entries") { if ref.x==db.edit_app { break true } } else { false }
+        if !linked { fail drawing_error("Unregistered DWG mark application") }
+    }
+    if db.edit_dict!=0.0 {
+        let dict=db.object(db.edit_dict)?
+        if db.edit_app==0.0 || dict.key!="DICTIONARY" || dict.n("owner")!=db.variable("namedObjectsDictionary") {
+            fail drawing_error("Missing DWG mark registration")
+        }
+        let names:std.BTreeMap<str,bool> = std.BTreeMap.new()
+        let keys=dict.list("names")
+        let refs=dict.list("entries")
+        for i in 0..refs.len() {
+            let entry=db.object(refs[i].x)?
+            let h=dw_handle(refs[i].x)
+            if entry.key!="XRECORD" || entry.n("owner")!=db.edit_dict || registered.contains(h) ||
+               keys[i].text.is_empty() || names.contains(keys[i].text) {
+                fail drawing_error("Invalid DWG edit record")
+            }
+            names.insert(keys[i].text.clone(),true)
+            registered.insert(h,true)
+        }
+    }
+    for r in db.records {
+        if r.key=="XRECORD" && !registered.contains(dw_handle(r.n("handle"))) { fail drawing_error("Unrecognized DWG XRECORD") }
+        if db.edit_app==0.0 { continue }
+        let found=false
+        for e in r.list("eed") {
+            if e.x!=db.edit_app { continue }
+            if found || e.text!="1" || e.children.len()!=4 { fail drawing_error("Invalid or duplicate DWG entity mark") }
+            found=true
+        }
+    }
+}
+
+priv fn dw_edits(db:DwDb) -> str fails { DrawingError } {
+    if db.edit_dict==0.0 { return "[]" }
+    let dict=db.object(db.edit_dict)?
+    let names=dict.list("names")
+    let entries=dict.list("entries")
+    let edits:Vec<str> = []
+    let bytes=0u64
+    for i in 0..entries.len() {
+        let x=db.object(entries[i].x)?
+        let record=DxJson {}
+        record.text("name",names[i].text)
+        record.text("handle",x.id())
+        let additions:Vec<str> = []
+        for a in x.list("editData") {
+            let item=DxJson {}
+            item.text("id",a.text)
+            item.text("handle",dw_hex(a.x))
+            bytes+=item.fields.len()+3
+            if bytes>16777216 { fail drawing_error("DWG edit history exceeds limit") }
+            additions.push(item.json())
+        }
+        record.array("additions",additions)
+        edits.push(record.json())
+    }
+    dx_array(edits)
+}
+
+priv fn dw_mark_json(e:DwValue) -> str {
+    let mark=DxJson {}
+    mark.text("format","1")
+    for item in e.children { mark.text(item.key,item.text) }
+    mark.json()
+}

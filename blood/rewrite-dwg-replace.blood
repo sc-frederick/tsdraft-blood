@@ -1,0 +1,122 @@
+// An addition belongs to an earlier edit only while its mark, its own
+// handle and the digest of the current read all agree (edit/replaced.ts).
+namespace tsdraft
+
+priv struct RwDwgWanted { kind:str, space:str }
+
+priv fn rw_dwg_id(node:std.json.DocNode,layout:str,index:u64) -> str fails { DrawingError } {
+    if node.get("id").is_some() { return rw_dwg_str(node,"id")? }
+    if layout.is_empty() { "@model/$index" } else { "@layout/$layout/$index" }
+}
+
+priv fn rw_dwg_wanted(mut wanted:std.BTreeMap<str,RwDwgWanted>,items:std.json.DocNode,layout:str) fails { DrawingError } {
+    let it=items.elems()
+    let index=0u64
+    while it.next(items) is .Some(node) {
+        let id=rw_dwg_id(node,layout,index)?.ascii_upper_str()
+        if wanted.len()>=4096 { fail drawing_error("Too many DWG additions") }
+        if wanted.contains(id) { fail drawing_error("Duplicate DWG addition id") }
+        wanted.insert(id,RwDwgWanted { kind:rw_dwg_str(node,"kind")?,space:layout.ascii_upper_str() })
+        index+=1
+    }
+}
+
+priv fn rw_dwg_plain(n:std.json.DocNode) -> str fails { DrawingError } {
+    if n.as_f64() is .Some(number) { return coordinate(number)? }
+    if n.as_str() is .Some(value) { return std.json.encode(value) }
+    if n.as_bool() is .Some(flag) { return if flag { "true" } else { "false" } }
+    if !n.is_array() { fail drawing_error("Unsupported DWG mark value") }
+    let parts:Vec<str> = []
+    let it=n.elems()
+    while it.next(n) is .Some(v) { parts.push(rw_dwg_plain(v)?) }
+    dx_array(parts)
+}
+
+priv fn rw_dwg_unchanged(db:DwDb,r:DwValue,name:str,id:str) -> bool fails { DrawingError } {
+    let digest=""
+    for e in r.list("eed") {
+        if e.x!=db.edit_app { continue }
+        if e.s("name")!=name || e.s("id").ascii_upper_str()!=id || dw_mark_key(e.s("handle"))?!=dw_handle(r.n("handle")) { return false }
+        digest=e.s("hash")
+    }
+    if digest.is_empty() || r.n("invisible")!=0.0 { return false }
+    match r.key {
+        "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "POINT" | "TEXT" | "LWPOLYLINE" => {}
+        "INSERT" => { if r.n("hasAttributes")!=0.0 || !r.list("attributes").is_empty() { fail drawing_error("Unsupported marked DWG attributes") } }
+        _ => fail drawing_error("Unsupported DWG marked entity ${r.key}")
+    }
+    // Project the very same geometry used by read-dwg. Only the format-1
+    // fields participate, in sorted key order, with printed coordinates.
+    let d=DwDrawing { geometry:true,claimed:[] }
+    let space=DxSpace {}
+    dw_entity(mut d,db,r,mut space,true,false)?
+    if space.entities.len()!=1 { fail drawing_error("Cannot inspect marked DWG entity") }
+    let plain=rw_dwg_plain_object(space.entities[0],r.key=="TEXT")?
+    let hash=std.enc.hex_str_in(std.crypto.sha256(plain),.Lower)
+    digest==hash[0..32]
+}
+
+priv fn rw_dwg_plain_object(json:str,read_text:bool) -> str fails { DrawingError } {
+    let doc=std.json.Doc.parse_with(json,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Cannot parse marked DWG entity")
+    let node=doc.root()
+    let obj=DxJson {}
+    for key in ["align","alpha","at","attributes","backward","block","bulges","center","closed","color","colorBook","end","endParameter","from","heavy",
+                "height","kind","layer","linetype","linetypeGeneration","linetypeScale","lineweight","majorAxis","normal","oblique","point",
+                "points","radius","ratio","rotation","scale","start","startParameter","style","to","trueColor","upsideDown","valign","value","width","widthFactor","widths"] {
+        if key=="at" && read_text { continue }
+        let field=if key=="point" && read_text { if node.get("alignAt").is_some() { "alignAt" } else { "at" } } else { key.clone() }
+        if node.get(field) is .Some(value) { obj.put(key,rw_dwg_plain(value)?) }
+    }
+    obj.json()
+}
+
+priv fn rw_dwg_replacement(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode) -> bool fails { DrawingError } {
+    let name=rw_dwg_str(root,"name")?
+    let link=dw_edit_link(db,db.edit_dict,name)?
+    if link==0.0 { return false }
+    let existing=db.object(link)?
+    if existing.list("editData").is_empty() { return false }
+    let wanted:std.BTreeMap<str,RwDwgWanted> = std.BTreeMap.new()
+    if root.get("additions") is .Some(add) {
+        let model=add.get("model") ?? fail drawing_error("Missing DWG model additions")
+        let layouts=add.get("layouts") ?? fail drawing_error("Missing DWG layout additions")
+        rw_dwg_wanted(mut wanted,model,"")?
+        let it=layouts.fields()
+        while it.next(layouts) is .Some(f) { rw_dwg_wanted(mut wanted,f.value,f.key_str())? }
+    }
+    for addition in existing.list("editData") {
+        let id=addition.text.ascii_upper_str()
+        // Table definitions have become the file's. Only entity ids and
+        // model/layout place ids participate in replacement.
+        if id.starts_with("@") && !id.starts_with("@MODEL/") && !id.starts_with("@LAYOUT/") { continue }
+        let handle=dw_handle(addition.x)
+        if ed.erased.contains(handle) { continue }
+        let .Some(i)=db.index.get_cloned(handle) else {
+            if wanted.contains(id) { fail drawing_error("DWG addition $id was erased") }
+            continue
+        }
+        let r=db.records[i]
+        if !rw_dwg_unchanged(db,r,name,id)? {
+            if wanted.contains(id) { fail drawing_error("DWG addition $id was changed or has an invalid mark") }
+            continue
+        }
+        if r.list("eed").len()!=1 { fail drawing_error("Cannot replace DWG entity with unrelated extended data") }
+        if ed.selected.contains(i) || ed.slots.contains(i) { fail drawing_error("Statement conflicts with DWG replacement $id") }
+        let parent=rw_dwg_allowed(db,ed,i)?
+        if wanted.get_view(id) is .Some(next) {
+            let owner=db.records[parent]
+            let layout=if owner.s("name").ascii_upper_str()=="*MODEL_SPACE" { "" } else { db.object(owner.n("layout"))?.s("name").ascii_upper_str() }
+            let kind=if r.key=="LWPOLYLINE" { "polyline" } else { r.key.ascii_lower_str() }
+            if kind==next.kind && layout==next.space {
+                // Keep the link in the owner's draw order. The replacement
+                // frame itself follows the retained frames in the file.
+                if r.key=="INSERT" { rw_dwg_instance(mut ed,db,c,r,0)? }
+                ed.reuse.insert(id,handle)
+                ed.changed.insert(i,[])
+                continue
+            }
+        }
+        rw_dwg_erase(mut ed,db,c,i,parent)?
+    }
+    true
+}
