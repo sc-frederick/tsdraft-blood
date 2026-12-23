@@ -5,8 +5,15 @@ namespace tsdraft
 priv struct RenderDefaults {
     log: str = ""
     calls: str = ""
+    edit: str = ""
+    statements: Vec<str> = []
+    source: str = ""
     standard: str = ""
     intent: str = ""
+}
+
+priv fn render_origin(req: RenderRequest, defaults: RenderDefaults) -> str {
+    if defaults.source.is_empty() { req.file.clone() } else { defaults.source.clone() }
 }
 
 priv fn program_output(mut child: std.sys.IoChild) -> std.bytes.Bytes
@@ -19,7 +26,7 @@ priv fn program_output(mut child: std.sys.IoChild) -> std.bytes.Bytes
     move out
 }
 
-priv fn program_run(path: str, module: bool, calls: bool, timeout: u64) -> std.bytes.Bytes
+priv fn program_start(path: str, module: bool, flag: str, timeout: u64) -> std.sys.IoChild
     needs { std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
     if !std.path.is_abs_in(std.path.host_flavor(),path) || std.sys.Fs.stat(path)?.kind != .File {
         fail drawing_error("Expected a local drawing program")
@@ -28,12 +35,17 @@ priv fn program_run(path: str, module: bool, calls: bool, timeout: u64) -> std.b
     if module {
         let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the module host")
         cmd.args = ["--max-old-space-size=512",std.path.join(folder,"module-host.mjs"),path.clone()]
-        if calls { cmd.args.push("--calls") }
+        if !flag.is_empty() { cmd.args.push(flag.clone()) }
     }
     cmd.timeout_ns = timeout
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Inherit
-    let child = std.sys.spawn_io(cmd,options)?
+    std.sys.spawn_io(cmd,options)?
+}
+
+priv fn program_run(path: str, module: bool, calls: bool, timeout: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    let child = program_start(path,module,if calls { "--calls" } else { "" },timeout)?
     let bytes = program_output(mut child) catch {
         std.sys.IoError { kind,path } => { child.abort(); fail std.sys.IoError { kind,path } }
         DrawingError { message } => { child.abort(); fail drawing_error(message) }
@@ -69,13 +81,23 @@ priv fn program_files(mut sources: DevFiles, root: std.json.DocNode)
     }
 }
 
-priv fn program_load(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let module = req.program == "module"
+priv fn program_timeout(start: u64, req: RenderRequest) -> u64 needs { std.sys.Clock } fails { DrawingError } {
     let allowed = if req.timeout_ms > 0.0 { req.timeout_ms } else { 120000.0 }
     let remaining = allowed-render_elapsed(start)
     if remaining <= 0.0 { fail drawing_error("Drawing program timed out") }
-    let raw = program_run(path,module,files.memory,(remaining*1000000.0).to_u64()+1) catch {
+    (remaining*1000000.0).to_u64()+1
+}
+
+priv fn program_load(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    if req.program == "edit-module" {
+        let result = edit_module(start,path,req,mut files)?
+        let model = read_document(result.read)?
+        return render_referenced(start,path,req,model,result.refs,mut files)?
+    }
+    let module = req.program == "module"
+    let budget = program_timeout(start,req)?
+    let raw = program_run(path,module,files.memory,budget) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .TimedOut { fail drawing_error("Drawing program timed out") }
             let runner = if module { "Node module host" } else { "drawing executable" }

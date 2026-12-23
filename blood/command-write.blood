@@ -104,7 +104,7 @@ priv fn write_lint_errors(input: [u8], edit: std.json.Doc, dwg: bool) -> str fai
     dx_array(errors)
 }
 
-priv fn write_copy(source: str, plan: str, path: str, mut report: DxJson)
+priv fn write_copy(source: str, plan: str, path: str, mut report: DxJson, built: str = "")
     needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
     let copy = write_paths(source,plan,path) catch {
         DrawingError { message } => {
@@ -115,8 +115,10 @@ priv fn write_copy(source: str, plan: str, path: str, mut report: DxJson)
     }
     let id = write_identity(source)?
     let input = std.sys.Fs.read_regular_bounded_nofollow(source,DRAWING_JSON_LIMIT)?
-    let json = std.sys.Fs.read_regular_bounded_nofollow(plan,16777216)?
-    let text = std.text.from_utf8_slice(json) ?? fail drawing_error("Expected UTF-8 edit JSON")
+    let text = if built.is_empty() {
+        let json = std.sys.Fs.read_regular_bounded_nofollow(plan,16777216)?
+        std.text.from_utf8_slice(json) ?? fail drawing_error("Expected UTF-8 edit JSON")
+    } else { built.clone() }
     let edit = edit_document(text)?
     let dwg = source.ascii_lower_str().ends_with(".dwg")
     let checked = cli_write_edit(input,edit,dwg) catch {
@@ -141,24 +143,58 @@ priv fn write_copy(source: str, plan: str, path: str, mut report: DxJson)
     report.text("sha256",checked.sha256)
 }
 
-pub fn cli_write_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { DrawingError, std.sys.IoError } {
-    if args.len()!=5 || args[0]!="write-edit" || args[3]!="--out" {
-        fail drawing_error("Usage: write-edit source.dxf|.dwg plan.json --out destination.dxf|.dwg")
+// Reject unknown flags before running any program. Only a trusted entry
+// named on the command line can request the additional module protocol.
+priv fn write_module_request(args: [str]) -> RenderRequest needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let flags: Vec<str> = ["render","--input","edit-module",args[2].clone()]
+    let i = 5u64
+    while i < args.len() {
+        let flag = args[i]
+        flags.push(flag.clone())
+        i += 1
+        if flag == "--project-xrefs" { continue }
+        if !lint_has(["--xref","--xrefs","--timeout","--project-dir"],flag) {
+            fail drawing_error("Unknown write-edit module option $flag")
+        }
+        if i == args.len() || args[i] == "-" { fail drawing_error("Expected a value for $flag") }
+        flags.push(args[i].clone())
+        i += 1
     }
+    render_request(flags)?
+}
+
+pub fn cli_write_command(args: [str]) -> u8
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    if args.len()<5 || args[0]!="write-edit" || args[3]!="--out" || (args.len()!=5 && args[1]!="--module") {
+        fail drawing_error("Usage: write-edit source.dxf|.dwg plan.json --out destination.dxf|.dwg or write-edit --module plan.ts --out destination.dxf|.dwg")
+    }
+    let module = args[1]=="--module"
     for i in [1u64,2u64,4u64] {
+        if module && i==1 { continue }
         if args[i].is_empty() || args[i].starts_with("-") { fail drawing_error("Expected a file path for write-edit") }
     }
     let cwd = std.sys.Fs.resolve(".")?
-    let source = std.path.join(cwd,args[1])
+    let source = if module { "" } else { std.path.join(cwd,args[1]) }
     let plan = std.path.join(cwd,args[2])
     let copy = std.path.join(cwd,args[4])
     let report = DxJson {}
     report.text("edit",plan)
-    report.text("source",source)
     report.text("copy",std.path.normalize(copy))
-    report.array("warnings",write_locks(source))
+    let files = RenderQueue {}
     let reason = try {
-        write_copy(source,plan,copy,mut report)?
+        if module {
+            let req = write_module_request(args)?
+            write_free(copy)?
+            let _ = edit_module(std.sys.Clock.now(),std.sys.Fs.resolve(plan)?,req,mut files)?
+            source = files.defaults.source.clone()
+            for input in files.sources.entries {
+                if dev_version(input.path) != input.version { fail drawing_error("Edit inputs changed during the build") }
+            }
+            if files.sources.mixed { fail drawing_error("Edit inputs changed during the build") }
+        }
+        report.text("source",source)
+        report.array("warnings",write_locks(source))
+        write_copy(source,plan,copy,mut report,files.defaults.edit)?
         ""
     } catch {
         DrawingError { message } => message
@@ -167,6 +203,7 @@ pub fn cli_write_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             "$path: ${kind.message()}"
         }
     }
+    if module { report.text("log",files.defaults.log) }
     report.flag("written",reason.is_empty())
     if !reason.is_empty() {
         report.text("reason",reason)

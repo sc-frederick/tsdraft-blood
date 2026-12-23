@@ -148,8 +148,11 @@ reference repaths have no change picture.
 `write-edit` requires the original DXF or DWG and a new path with the same
 extension. It checks the source again and verifies the result before linking
 the new file into place. The destination directory must exist and support
-hard links. Existing destinations, partial reads and unsupported operations
-are refused. It never follows an edit's own file path.
+hard links. A plan can limit its read to areas or layouts with `only`.
+The writer checks the retained geometry and audits the file structure and
+untouched records. It refuses additions on omitted layouts, existing
+destinations, and edits that require external sheet or workbook checks.
+For a saved JSON plan, only the command line selects the source file.
 
 ### Render inputs and outputs
 
@@ -169,8 +172,9 @@ POSIX filesystem. Keep the drawing inside this directory. For example,
 ```
 
 Images, PDF page sizes, prerendered `file.pdf.page1.png` pages and SHX shapes
-are resolved relative to each drawing. CAD references still require explicit
-input. Paths in a drawing cannot select files outside the project. An explicit
+are resolved relative to each drawing. Add `--project-xrefs` to discover
+DXF and DWG attachments under that directory. Paths in a drawing cannot
+select files outside the project. An explicit
 `--assets` entry wins for its image or PDF page. A supplied SHX map replaces
 the whole discovered map so its alias indices stay valid.
 
@@ -186,9 +190,16 @@ With a DXF, DWG or saved geometry read, supply individual files with
 The loader matches declared references by name, including nested attachments.
 It reads up to 32 files over 16 levels. The report identifies omitted branches.
 
+For automatic discovery use `--project-dir DIR --project-xrefs` with the
+original DXF or DWG, or with an edit module. The first matching file for
+each reference name wins, starting with direct attachments. Windows path
+separators work on POSIX. An absolute CAD path can supply a basename beside
+its parent drawing. Discovery skips symlinks, cycles and nested overlays.
+Choose one source for CAD references per command.
+
 ### Run a trusted drawing program
 
-Both commands below **execute code with your account’s permissions**. Only use
+These commands **execute code with your account’s permissions**. Only use
 them for programs you trust. Saved JSON and CAD inputs never select a program.
 The standalone MCP server accepts data files only.
 
@@ -209,13 +220,31 @@ can export a drawing or a zero-argument function returning one, including an
 async function. Named exports `xrefs`, `intent` and `standard` supply the same
 inputs as the program form. Export plain data. Explicit maps and checks on
 the command line take precedence. Preview tracks local module imports,
-including missing files. Use the npm CLI for TypeScript edit programs and
-compiler checks.
+including missing files. For drawings built with `tsdraft` it also serves
+source locations for entities, layouts and viewports at `/calls.json`. The
+locations and the pictures always refer to the same displayed build. Use
+the npm CLI for TypeScript compiler checks.
 
-The program has 120 seconds for `render` or 10 seconds for `dev` by default.
+For a trusted TypeScript file exporting `editDrawing(...)`, use the same
+Node setup. The source path is relative to the module. Blood reads that
+DXF or DWG and passes its geometry to the edit callback, runs the checks
+and produces the previews or verified copy. The module runs once per build.
+
+```sh
+"$cli" render --input edit-module job/revise.ts --changes --out preview
+"$cli" dev --input edit-module job/revise.ts --project-dir job --project-xrefs
+"$cli" write-edit --module job/revise.ts --out job/revised.dwg
+```
+
+For a callback that uses its third argument, the same `--xref`, `--xrefs`
+and `--project-dir DIR --project-xrefs` options also work on `write-edit
+--module`. Its output must have a new name. A stale source hash prevents
+publication. The standalone MCP server never runs modules.
+
+The program has 120 seconds for `render` and `write-edit` or 10 seconds for `dev` by default.
 Set `--timeout MS` from 1 to 600000 to change the budget. A timed-out program
 is terminated with its process group. Blood rejects output over 64 MiB,
-including the drawing, which must fit in 16 MiB.
+including the drawing or edit plan, which must fit in 16 MiB.
 
 ### Optional PNGs
 

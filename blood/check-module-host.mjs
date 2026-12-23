@@ -1,6 +1,7 @@
 // Black-box protocol checks. Run with node check-module-host.mjs.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -56,6 +57,146 @@ function reject(code, reason) {
   assert.match(reply.error, reason);
 
   return reply;
+}
+
+// Wait for the host to request a read before sending anything. For a bad
+// import, leave stdin open through exit to catch a host waiting on a read.
+async function exchange(entry, input) {
+  const child = spawn(process.execPath, ["--max-old-space-size=512", host, entry, "--edit"], {
+    cwd: root,
+    timeout: 15000,
+  });
+
+  const closed = once(child, "close");
+  let errors = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    errors += chunk;
+  });
+  const replies = [];
+  let pending = "";
+
+  for await (const chunk of child.stdout.setEncoding("utf8")) {
+    pending += chunk;
+    const lines = pending.split("\n");
+    pending = lines.pop();
+
+    for (const line of lines) {
+      const message = JSON.parse(line);
+      assert.equal(message.files[0][0], entry);
+      replies.push(message);
+
+      if (replies.length === 1 && input !== undefined && !message.error) {
+        child.stdin.end(input);
+      }
+    }
+  }
+
+  assert.deepEqual(await closed, [0, null], errors);
+  assert.equal(pending, "");
+  assert.equal(replies.length, input === undefined ? 1 : 2);
+
+  return replies;
+}
+
+async function checkEdit() {
+  const entry = new URL("../src/index.ts", import.meta.url).href;
+
+  const source = {
+    file: "not opened.dxf",
+    sha256: "A".repeat(64),
+    name: "rev-1",
+    ratio: 12,
+    sheets: ["sheet.dwg"],
+  };
+
+  const read = { sha256: source.sha256.toLowerCase(), model: { entities: [{ handle: "1A" }] } };
+  const xrefs = { BASE: { read: { model: { entities: [{ handle: "2B" }] } } } };
+  const input = JSON.stringify({ read, xrefs });
+  const during = file("during.cjs", 'module.exports = "2B";');
+
+  const plan = file(
+    "change #1.edit.ts",
+    [
+      "import { editDrawing } from " + JSON.stringify(entry) + ";",
+      'import { createRequire } from "node:module";',
+      'import { writeSync } from "node:fs";',
+      "const require = createRequire(import.meta.url);",
+      'console.log("once");',
+      "setInterval(() => {}, 1000);",
+      "export default editDrawing(" + JSON.stringify(source) + ", (e, read, xrefs) => {",
+      '  writeSync(1, "building\\n");',
+      '  if (require("./during.cjs") !== xrefs.BASE.read.model.entities[0].handle) throw Error("wrong xref");',
+      "  e.erase(read.model.entities[0].handle);",
+      '  console.error("done");',
+      "});",
+    ].join("\n"),
+  );
+
+  const [header, result] = await exchange(plan, input);
+  assert.deepEqual(Object.keys(header).sort(), ["files", "source", "takesXrefs"]);
+  assert.deepEqual(header.source, source);
+  assert.equal(header.takesXrefs, true);
+  assert.ok(!header.files.some(([path]) => path === during));
+  assert.deepEqual(result.files, [...header.files, stamp(during)]);
+  assert.equal(result.log.split("once").length, 2);
+  assert.match(result.log, /building/);
+  assert.match(result.log, /done/);
+  assert.deepEqual(result.edit, {
+    ...source,
+    format: 0,
+    sha256: read.sha256,
+    statements: [{ kind: "erase", handles: ["1A"] }],
+  });
+  assert.deepEqual(result.statementCalls, [{ file: plan, line: 10, column: 5 }]);
+
+  const custom = (build) =>
+    file("custom.mjs", "export default { source:" + JSON.stringify(source) + ", " + build + " };");
+
+  const simple = custom(
+    'build(read, refs) { if (Object.keys(refs).length) throw Error("unexpected xrefs"); return { ...this.source, format:0,sha256:read().sha256,statements:[] }; }',
+  );
+
+  const [request, done] = await exchange(simple, input);
+  assert.equal(request.takesXrefs, false);
+  assert.equal(done.edit.sha256, read.sha256);
+  assert.deepEqual(done.edit.statements, []);
+
+  for (const data of [
+    "",
+    "{",
+    "null",
+    '{"read":[]}',
+    '{"read":{},"xrefs":42}',
+    Buffer.from([0xff]),
+  ]) {
+    const [, invalid] = await exchange(simple, data);
+    assert.match(invalid.error, /edit input/);
+  }
+
+  for (const [code, reason] of [
+    ['console.error("load"); throw Error("missing input")', /missing input/],
+    [
+      "process.exitCode=9; export default { source:" + JSON.stringify(source) + ", build() {} }",
+      /code 9/,
+    ],
+    ["export default () => process.exit(29)", /editDrawing/],
+    ["export default { get source() { process.exit(30); }, build() {} }", /editDrawing/],
+    ['export default { source:{file:"x"}, build() {} }', /sha256/],
+    ["export default { source:{toJSON(){process.exit(31)}}, build() {} }", /toJSON/],
+  ]) {
+    const [failure] = await exchange(file("invalid.edit.ts", code));
+    assert.match(failure.error, reason);
+    assert.deepEqual(Object.keys(failure).sort(), ["error", "files", "log"]);
+  }
+
+  for (const [build, reason] of [
+    ['build() { throw Error("callback failed"); }', /callback failed/],
+    ["build() { return {}; }", /statements/],
+    ["build() { return { statements:[], value:NaN }; }", /NaN/],
+  ]) {
+    const [, failure] = await exchange(custom(build), input);
+    assert.match(failure.error, reason);
+  }
 }
 
 function checkCalls() {
@@ -285,8 +426,9 @@ try {
 
   assert.ok(long.files.length < 1200);
   checkCalls();
+  await checkEdit();
   console.log(
-    "Drawing module exports, call sites, dependency versions, log capture, failures and limits passed.",
+    "Drawing and edit module exports, call sites, dependency versions, log capture, failures and limits passed.",
   );
 } finally {
   rmSync(root, { recursive: true, force: true });

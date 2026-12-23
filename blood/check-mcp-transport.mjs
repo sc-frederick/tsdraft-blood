@@ -182,7 +182,7 @@ async function session() {
     mode: 0o755,
   });
 
-  for (const kind of ["program", "module", "json"]) {
+  for (const kind of ["program", "module", "edit-module", "json"]) {
     const id = count + 1;
     await write(
       request(id, "tools/call", { name: "render", arguments: { file: "inert.json", kind } }) + "\n",

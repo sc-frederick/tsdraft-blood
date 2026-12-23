@@ -3,6 +3,7 @@
 import { fork } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { Socket } from "node:net";
 import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
@@ -103,13 +104,13 @@ function trackImports(entries) {
 
 // The builder keeps records in a WeakMap keyed by the original arrays. Use
 // only the library instances already in this drawing's module graph.
-async function callReaders(entries) {
+async function callReaders(entries, key = "callOf") {
   const readers = new Set();
 
   for (const url of entries) {
     try {
       const library = await import(url);
-      const read = Object.getOwnPropertyDescriptor(library, "callOf")?.value;
+      const read = own(library, key);
 
       if (isFunction(read)) readers.add(read);
     } catch {
@@ -120,47 +121,57 @@ async function callReaders(entries) {
   return readers;
 }
 
-// Stream the table into the same bounded encoder as the drawing. Each list
-// keeps its original indices. A missing stack or unreadable frame leaves null.
+function own(value, key) {
+  if (!isObject(value) || types.isProxy(value)) return undefined;
+
+  return Object.getOwnPropertyDescriptor(value, key)?.value;
+}
+
+// Each copy of tsdraft knows only the objects its builder made. Leave an
+// unreadable stack empty without shifting the remaining statement or entity indices.
+function siteOf(readers, subject, index, files, root) {
+  for (const read of readers) {
+    try {
+      const call = read(subject, index);
+
+      if (call === undefined) continue;
+      const file = own(call, "file");
+      const line = own(call, "line");
+      const column = own(call, "column");
+
+      if (!isString(file) || !Number.isSafeInteger(line) || !Number.isSafeInteger(column)) continue;
+      let name = files.get(file);
+
+      if (name === undefined) {
+        name = file.startsWith("file://") ? fileURLToPath(file) : file;
+
+        if (root !== undefined) {
+          const from = relative(root, name);
+
+          if (from !== ".." && !from.startsWith(".." + sep) && !isAbsolute(from)) name = from;
+        }
+
+        files.set(file, name);
+      }
+
+      return { file: name, line, column };
+    } catch {
+      // A stack formatter may throw. Try the next copy of the library.
+    }
+  }
+
+  return null;
+}
+
+// Stream the table into the same bounded encoder as the drawing.
 function writeCalls(model, readers, root, append, quote) {
   const files = new Map();
 
-  function own(value, key) {
-    if (!isObject(value) || types.isProxy(value)) return undefined;
-
-    return Object.getOwnPropertyDescriptor(value, key)?.value;
-  }
-
   function location(list, index) {
     if (!isObject(list[index])) return null;
+    const site = siteOf(readers, list, index, files, root);
 
-    for (const read of readers) {
-      try {
-        const call = read(list, index);
-
-        if (call === undefined) continue;
-        const file = own(call, "file");
-        const line = own(call, "line");
-        const column = own(call, "column");
-
-        if (!isString(file) || !Number.isSafeInteger(line) || !Number.isSafeInteger(column))
-          continue;
-        let name = files.get(file);
-
-        if (name === undefined) {
-          const path = file.startsWith("file://") ? fileURLToPath(file) : file;
-          const from = relative(root, path);
-          name = from === ".." || from.startsWith(".." + sep) || isAbsolute(from) ? path : from;
-          files.set(file, name);
-        }
-
-        return name + ":" + line + ":" + column;
-      } catch {
-        // A stack formatter may throw. Try the next copy of the library.
-      }
-    }
-
-    return null;
+    return site ? site.file + ":" + site.line + ":" + site.column : null;
   }
 
   function calls(list) {
@@ -299,8 +310,20 @@ function encode(data, readers, root) {
     if (array && count !== value.length) throw new Error(path + " must be a dense array");
 
     // Only consult the drawing after every field has passed the data checks.
-    if (value === data && readers?.size && drawing(data.drawing)) {
-      writeCalls(data.drawing, readers, root, append, quote);
+    if (value === data && readers?.size) {
+      if (data.edit) {
+        const files = new Map();
+        append(',"statementCalls":[');
+
+        for (let i = 0; i < data.edit.statements.length; i++) {
+          if (i) append(",");
+          write(siteOf(readers, data.edit, i, files), "statementCalls");
+        }
+
+        append("]");
+      } else if (drawing(data.drawing)) {
+        writeCalls(data.drawing, readers, root, append, quote);
+      }
     }
 
     append(array ? "]" : "}");
@@ -353,8 +376,81 @@ function builder(value) {
   return false;
 }
 
-async function load(path, calls) {
-  const entries = calls ? new Set() : undefined;
+// The child has a separate data pipe. Neither the module's console output
+// nor its stdin can be mistaken for the read supplied by Blood.
+async function editInput() {
+  const input = new Socket({ fd: 4, readable: true, writable: false });
+  const chunks = [];
+  let bytes = 0;
+
+  for await (const chunk of input) {
+    bytes += chunk.length;
+
+    if (bytes > 128 * 1024 * 1024) throw new Error("Edit input exceeds 128 MiB");
+    chunks.push(chunk);
+  }
+
+  let data;
+
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes));
+    data = JSON.parse(text);
+  } catch {
+    throw new Error("Expected edit input as UTF-8 JSON");
+  }
+
+  if (!object(data) || !object(data.read) || (data.xrefs !== undefined && !object(data.xrefs))) {
+    throw new Error("Expected edit input with a read object and optional xrefs object");
+  }
+
+  return data;
+}
+
+async function buildEdit(file, entries, check) {
+  const build = own(file, "build");
+  const source = own(file, "source");
+
+  if (!isFunction(build) || !object(source)) {
+    throw new Error("The default export must be an edit file made by editDrawing");
+  }
+
+  const flag = Object.getOwnPropertyDescriptor(file, "takesXrefs");
+
+  if (flag && (!("value" in flag) || ![true, false, undefined].includes(flag.value))) {
+    throw new Error("Expected a boolean takesXrefs on the edit file");
+  }
+
+  const takesXrefs = flag?.value === true;
+  const header = encode({ source, takesXrefs });
+
+  if (
+    !isString(own(source, "file")) ||
+    !isString(own(source, "sha256")) ||
+    !isString(own(source, "name"))
+  ) {
+    throw new Error("Expected file, sha256 and name strings in the edit source");
+  }
+
+  check();
+
+  if (process.exitCode) throw new Error("The edit module exited with code " + process.exitCode);
+  process.send({ cmd: "tsdraft-source", header });
+  const { read, xrefs = {} } = await editInput();
+  const edit = build.call(file, () => read, takesXrefs ? xrefs : {});
+  check();
+
+  if (!object(edit) || !Array.isArray(own(edit, "statements"))) {
+    throw new Error("Expected the edit builder to return an Edit with statements");
+  }
+
+  const readers = await callReaders(entries, "statementCall");
+
+  return encode({ edit }, readers);
+}
+
+async function load(path, mode) {
+  const calls = mode === "--calls";
+  const entries = calls || mode === "--edit" ? new Set() : undefined;
   const root = calls ? process.cwd() : undefined;
 
   if (calls) globalThis.TSDRAFT_RECORD_CALLS = true;
@@ -362,6 +458,8 @@ async function load(path, calls) {
   const module = await import(pathToFileURL(path).href);
 
   if (!("default" in module)) throw new Error("The file has no default export. Export d.build()");
+
+  if (mode === "--edit") return buildEdit(module.default, entries, check);
   const make = module.default;
   const value = isFunction(make) ? await make() : make;
   check();
@@ -395,11 +493,11 @@ function describe(error) {
   );
 }
 
-async function run(path, calls) {
+async function run(path, mode) {
   let result;
 
   try {
-    result = { body: await load(path, calls) };
+    result = { body: await load(path, mode) };
   } catch (error) {
     result = { error: describe(error) };
   }
@@ -413,22 +511,37 @@ async function run(path, calls) {
   process.send({ cmd: "tsdraft-result", ...result }, () => process.exit(process.exitCode ?? 0));
 }
 
-function host(path, calls) {
+// The worker has encoded the user data without running toJSON. Join the host's
+// metadata at the last brace, checking the complete UTF-8 frame before writing.
+function reply(body, metadata, newline, flushed) {
+  const tail = Buffer.from("," + JSON.stringify(metadata).slice(1) + newline);
+
+  if (body.length - 1 + tail.length > limit) return false;
+  process.stdout.write(body.subarray(0, -1));
+  process.stdout.write(tail, flushed);
+
+  return true;
+}
+
+function host(path, mode) {
   // Worker threads share descriptors, so writes via fs or native code could
   // land in the JSON. Only this process has the real stdout.
   const args = [path, "--worker"];
+  const editing = mode === "--edit";
+  const newline = editing ? "\n" : "";
+  const stdio = ["ignore", "pipe", "pipe", "ipc"];
 
-  if (calls) args.push("--calls");
+  if (editing) stdio.push("pipe");
 
-  const child = fork(import.meta.filename, args, {
-    serialization: "advanced",
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
+  if (editing || mode === "--calls") args.push(mode);
 
+  const child = fork(import.meta.filename, args, { serialization: "advanced", stdio });
+  const input = child.stdio[4];
   const files = [];
   let log = "";
   let body;
   let error;
+  let requested = false;
 
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding("utf8").on("data", (chunk) => {
@@ -436,8 +549,24 @@ function host(path, calls) {
     });
   }
 
+  // A rejected or oversized read may close the pipe before the last write.
+  input?.on("error", () => input.destroy());
+
   child.on("message", (message) => {
     if (message?.cmd === "tsdraft-file") files.push(message.file);
+
+    if (message?.cmd === "tsdraft-source" && editing && !requested) {
+      requested = true;
+
+      const sent = reply(message.header, { files }, newline, () => {
+        if (!input.destroyed) process.stdin.pipe(input);
+      });
+
+      if (!sent) {
+        error = tooLarge;
+        child.kill("SIGKILL");
+      }
+    }
 
     if (message?.cmd === "tsdraft-result") {
       error = message.error;
@@ -450,31 +579,28 @@ function host(path, calls) {
   });
 
   child.on("close", (code, signal) => {
-    const tail = Buffer.from("," + JSON.stringify({ files, log: log.toWellFormed() }).slice(1));
-
-    if (signal) error = "Drawing process stopped by " + signal;
-    else if (code !== 0) error = "Drawing process exited with code " + code;
-    else if (!body && !error) error = "Drawing process exited without returning a drawing";
-    else if (body && body.length - 1 + tail.length > limit) error = tooLarge;
-
-    const head = error
-      ? Buffer.from(JSON.stringify({ error: error.toWellFormed() }).slice(0, -1))
-      : body.subarray(0, -1);
-
-    // Even a failure can exceed the wire budget through long, escaped realpaths.
-    if (head.length + tail.length > limit) {
-      process.stdout.write(
-        JSON.stringify({ error: tooLarge, files: files.slice(0, 1), log: log.toWellFormed() }),
-      );
-
-      return;
+    if (requested) {
+      process.stdin.unpipe(input);
+      process.stdin.pause();
     }
 
-    process.stdout.write(head);
-    process.stdout.write(tail);
+    if (signal) error ??= "Drawing process stopped by " + signal;
+    else if (code !== 0) error = "Drawing process exited with code " + code;
+    else if (!body && !error) error = "Drawing process exited without returning a drawing";
+
+    const metadata = { files, log: log.toWellFormed() };
+
+    if (!error && reply(body, metadata, newline)) return;
+    const failure = Buffer.from(JSON.stringify({ error: (error ?? tooLarge).toWellFormed() }));
+
+    // Even a failure can exceed the wire budget through long, escaped realpaths.
+    if (!reply(failure, metadata, newline)) {
+      process.stdout.write(
+        JSON.stringify({ error: tooLarge, files: files.slice(0, 1), log: metadata.log }) + newline,
+      );
+    }
   });
 }
 
-if (process.argv[3] === "--worker" && process.send)
-  await run(process.argv[2], process.argv[4] === "--calls");
-else host(process.argv[2], process.argv[3] === "--calls");
+if (process.argv[3] === "--worker" && process.send) await run(process.argv[2], process.argv[4]);
+else host(process.argv[2], process.argv[3]);

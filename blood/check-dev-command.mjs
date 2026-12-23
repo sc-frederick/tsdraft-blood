@@ -243,6 +243,65 @@ async function imported() {
   });
 }
 
+async function edits() {
+  const d = createDrawing({ units: "in" });
+  d.line([1, 1], [2, 5]);
+  d.xref("Frame", "frame.dwg", { attach: true });
+  d.insert("Frame", [8, 9]);
+  const bytes = toDXF(d.build());
+  const read = await readDXF(bytes, { geometry: true, olePictures: true });
+  const header = { file: "original.dxf", sha256: read.sha256, name: "R" };
+  const library = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
+  save(
+    "revision.ts",
+    [
+      "import {editDrawing} from " + library + ";",
+      "export default editDrawing(" + JSON.stringify(header) + ", (e, r, refs) => {",
+      '  console.log("frames", Object.keys(refs).length);',
+      "  e.move([r.model.entities[0].handle], {by:[0,1]});",
+      "});",
+    ].join("\n"),
+  );
+
+  const args = [
+    "revision.ts",
+    "--input",
+    "edit-module",
+    "--project-dir",
+    ".",
+    "--project-xrefs",
+    "--timeout",
+    String(Math.min(600000, timeLimit(12000))),
+  ];
+
+  await serve(
+    args,
+    async (base) => {
+      const missing = await state(base);
+      assert.equal(missing.ok, false);
+      assert.match(missing.error.message, /original\.dxf/);
+      save("original.dxf", bytes);
+      const first = await state(base, missing.build);
+      assert.ok(first.ok, JSON.stringify(first.error));
+      assert.equal(first.edit.statements[0].call.file, local("revision.ts"));
+      assert.match(first.log, /frames 0/);
+      assert.ok(first.outputs.changes.svg);
+      const svg = await (await get(first.outputs.svg)).text();
+      save("frame.dwg", toDWG(drawing(4)));
+      const attached = await state(base, first.build);
+      assert.ok(attached.ok, JSON.stringify(attached.error));
+      assert.match(attached.log, /frames 1/);
+      assert.notEqual(await (await get(attached.outputs.svg)).text(), svg);
+      save("original.dxf", toDXF(drawing(6)));
+      const stale = await state(base, attached.build);
+      assert.equal(stale.edit.applied, false);
+      assert.ok(stale.diagnostics.some((d) => d.rule === "edit-hash"));
+    },
+    binary,
+    { PATH: dirname(process.execPath) },
+  );
+}
+
 async function unavailable() {
   const bare = local("no-tools");
   copyFileSync(binary, bare);
@@ -442,6 +501,7 @@ try {
   await modules();
   await unavailable();
   await imported();
+  await edits();
   await projectInputs();
 
   for (const option of [
