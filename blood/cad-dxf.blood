@@ -1,0 +1,251 @@
+// Native producer for R18Cursor.file. A record can refer to a name before
+// its bytes have an address. Resolve the index and prepend the header last.
+namespace tsdraft
+
+priv fn cad_field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } {
+    // For optional lists, elems() on the containing object is an empty cursor.
+    n.get(key) ?? n
+}
+
+priv fn cad_count(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) { return v.len() }
+    0
+}
+
+priv fn cad_str(n: std.json.DocNode, key: str, fallback: str = "") -> str {
+    if n.get(key) is .Some(v) { return v.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+
+priv fn cad_num(n: std.json.DocNode, key: str, fallback: f64 = 0.0) -> f64 {
+    if n.get(key) is .Some(v) { return v.as_f64() ?? fallback }
+    fallback
+}
+
+priv fn cad_bool(n: std.json.DocNode, key: str, fallback: bool = false) -> bool {
+    if n.get(key) is .Some(v) { return v.as_bool() ?? fallback }
+    fallback
+}
+
+priv fn cad_at(n: std.json.DocNode, i: u64) -> f64 {
+    if n.at(i) is .Some(v) { return v.as_f64() ?? 0.0 }
+    0.0
+}
+
+priv fn cad_pair(n: std.json.DocNode) -> GeoPoint {
+    GeoPoint { x: cad_at(n, 0), y: cad_at(n, 1) }
+}
+
+priv fn cad_point(n: std.json.DocNode, key: str, fallback: f64 = 0.0) -> GeoPoint {
+    if n.get(key) is .Some(v) { return cad_pair(v) }
+    GeoPoint { x: fallback, y: fallback }
+}
+
+priv fn cad_round(x: f64) -> f64 {
+    if x.abs() >= 8589934592.0 { return x }
+    svg_written(x) ?? x
+}
+
+priv fn cad_positive(x: f64, field: str) fails { DrawingError } {
+    if !(cad_round(x) > 0.0 && x < 1e100) { fail drawing_error("Invalid R2018 $field") }
+}
+
+priv fn cad_flag(on: bool, bit: u8) -> u8 { if on { bit } else { 0 } }
+
+priv fn cad_hex(value: u64) -> str { std.text.fmt_hex_u64_upper(value, 1) }
+
+priv fn cad_hash(prefix: str, name: str) -> str { cad_hex(r18_folded(r18_key(prefix, name))) }
+
+priv fn cad_attribute_handle(prefix: str, name: str, tag: str) -> str {
+    cad_hex(r18_folded(r18_hash(r18_key(prefix, name), "/$tag", false)))
+}
+
+priv fn cad_escape(value: str, twice: bool = false) -> str {
+    let s = ""
+    let at: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '^' || (b == '\\' && r18_escape(value, i)) {
+            s.push(value[at..i])
+            if b == '^' { s.push("^ ") }
+            else if twice { s.push("\\U+005CU+005C") }
+            else { s.push("\\U+005C") }
+            at = i + 1
+        }
+    }
+    s.push(value[at..value.len()])
+    s
+}
+
+// Counters 1..6 belong to the root, groups, plot style dictionary, Normal,
+// model and paper space. Layout drawings also reserve 7 and 8.
+priv struct CadFile {
+    priv data: std.bytes.Bytes,
+    priv names: Vec<str>,
+    priv indexes: std.BTreeMap<str, u64>,
+    priv claimed: std.BTreeSet<str>,
+    priv seed: u64,
+    priv count: u64 = 0,
+    priv capacity: u64 = 4096,
+    priv named: bool = false,
+    priv invalid: bool = false,
+}
+
+priv fn cad_write_check(w: CadFile) fails { DrawingError } {
+    if w.invalid { fail drawing_error("Invalid R2018 field or duplicate handle") }
+    if w.capacity + w.data.len() > 250000000 { fail drawing_error("R2018 record or output limit exceeded") }
+}
+
+priv fn cad_write_claim(mut w: CadFile, handle: str) {
+    if !w.claimed.insert(handle.clone()) { w.invalid = true }
+    w.named = true
+}
+
+priv fn cad_write_take(mut w: CadFile) -> str {
+    let h = cad_hex(w.seed)
+    w.seed += 1
+    h
+}
+
+priv fn cad_write_byte(mut w: CadFile, b: u8) { w.data.push_byte(b) }
+priv fn cad_write_word(mut w: CadFile, value: u64) { w.data.push_u32_le(value.to_u32()) }
+
+priv fn cad_write_name(mut w: CadFile, s: str) {
+    w.capacity += s.len()
+    if w.indexes.get_cloned(s) is .Some(i) { cad_write_word(mut w, i); return }
+    let i = w.names.len()
+    w.indexes.insert(s.clone(), i)
+    w.names.push(s.clone())
+    cad_write_word(mut w, i)
+}
+
+priv fn cad_write_string(mut w: CadFile, s: str) {
+    cad_write_word(mut w, s.len())
+    w.data.push_str(s)
+    w.capacity += 3 * s.len()
+}
+
+priv fn cad_write_literal(mut w: CadFile, s: str) {
+    cad_write_byte(mut w, s.len().to_u8())
+    w.data.push_str(s)
+    w.capacity += s.len() + 8
+}
+
+priv fn cad_write_number(mut w: CadFile, x: f64) {
+    if !(x.abs() < 1e100) { w.invalid = true; return }
+    w.data.push_u64_le(x.to_bits())
+    if x.abs() >= R18_FIXED { cad_write_literal(mut w, coordinate(x) ?? "") }
+    w.capacity += 32
+}
+
+priv fn cad_write_point(mut w: CadFile, p: GeoPoint) {
+    cad_write_number(mut w, p.x)
+    cad_write_number(mut w, p.y)
+}
+
+priv fn cad_write_group(mut w: CadFile, code: u64, value: str) {
+    cad_write_byte(mut w, 144 | (code >> 8).to_u8())
+    cad_write_byte(mut w, (code & 255).to_u8())
+    cad_write_string(mut w, value)
+    w.capacity += 8
+}
+
+priv fn cad_write_field(mut w: CadFile, code: u64, x: f64) {
+    cad_write_byte(mut w, 136 | (code >> 8).to_u8())
+    cad_write_byte(mut w, (code & 255).to_u8())
+    cad_write_number(mut w, x)
+}
+
+priv fn cad_write_finish(mut w: CadFile, body: [u8], split: u64, header: u64) -> str fails { DrawingError } {
+    cad_write_check(w)?
+    let start = 12 + 8 * w.names.len() + body.len() + w.data.len()
+    let input = std.bytes.Bytes.with_capacity(start)
+    input.push_u32_le(w.names.len().to_u32())
+    input.push_u32_le(0)
+    let pos = start
+    for name in w.names {
+        input.push_u32_le(pos.to_u32())
+        input.push_u32_le(name.len().to_u32())
+        pos += name.len()
+    }
+    input.push_u32_le(w.count.to_u32())
+    let tail = w.data.view_of()
+    input.push_bytes(tail[header..tail.len()])
+    input.push_bytes(body[0..split])
+    input.push_bytes(tail[0..header])
+    input.push_bytes(body[split..body.len()])
+    for name in w.names { input.push_str(name) }
+    let out: Vec<u8> = Vec.filled(w.capacity, 0)
+    let n = (r18_write(input, mut out.items.slice_mut(0, w.capacity)) ?? 0).to_u64()
+    if n == 0 { fail drawing_error("R2018 writer refused the prepared records") }
+    out.truncate(n)
+    std.text.from_utf8(out) catch { std.Malformed { .. } => { fail drawing_error("Invalid DXF text") } }
+}
+
+priv fn cad_units(root: std.json.DocNode) -> u8 fails { DrawingError } {
+    match cad_str(root, "units") {
+        "in" => 1, "ft" => 2, "mm" => 4, "cm" => 5, "m" => 6,
+        _ => { fail drawing_error("Unknown drawing units") }
+    }
+}
+
+priv fn cad_write_header(mut w: CadFile, root: std.json.DocNode, plan: CadPlan, boxes: [GeoBox]) fails { DrawingError } {
+    let scale = cad_num(root, "linetypeScale", 1.0)
+    cad_positive(scale, "linetype scale")?
+    cad_write_byte(mut w, plan.units)
+    cad_write_byte(mut w, cad_flag(scale != 1.0, 1) | cad_flag(root.get("pointStyle").is_some(), 2) |
+        cad_flag(plan.retain, 4) | cad_flag(!plan.sheets.is_empty(), 8))
+    cad_write_point(mut w, boxes[0].low)
+    cad_write_point(mut w, boxes[0].high)
+    if scale != 1.0 { cad_write_number(mut w, scale) }
+    if root.get("pointStyle") is .Some(style) {
+        let figure: u64 = match cad_str(style, "figure") {
+            "dot" => 0, "none" => 1, "plus" => 2, "cross" => 3, "tick" => 4,
+            _ => { fail drawing_error("Invalid point style figure") }
+        }
+        if cad_bool(style, "circle") { figure += 32 }
+        if cad_bool(style, "square") { figure += 64 }
+        cad_write_word(mut w, figure)
+        let size = 0.0
+        if style.get("size") is .Some(v) {
+            size = v.as_f64() ?? -cad_num(v, "percent")
+            cad_positive(size.abs(), "point size")?
+        }
+        cad_write_number(mut w, size)
+    }
+    if !plan.sheets.is_empty() {
+        cad_write_point(mut w, boxes[1].low)
+        cad_write_point(mut w, boxes[1].high)
+        cad_write_limits(mut w, plan.sheets[0].paper)
+    }
+    cad_write_name(mut w, if w.named { "20000000000000" } else { cad_hex(w.seed) })
+}
+
+/// Serialize a decoded and semantically checked R2018 model. The CLI runs
+/// lint first. Unsupported records must fail even if their shape is valid.
+pub fn model_dxf(doc: std.json.Doc) -> str fails { DrawingError } {
+    if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
+    let root = doc.root()
+    if cad_str(root, "dxf", "R2018") != "R2018" { fail drawing_error("Expected an R2018 drawing") }
+    for field in ["tableStyles"] {
+        if cad_count(root, field) > 0 { fail drawing_error("Native R2018 does not yet support $field") }
+    }
+    let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(),
+        claimed: std.BTreeSet.new(), seed: if cad_count(root, "layouts") > 0 { 9 } else { 7 } }
+    let plan = cad_plan(root, mut w)?
+    cad_write_byte(mut w, 46)
+    cad_classes(mut w, root, plan)
+    cad_write_byte(mut w, 46)
+    let split = w.data.len()
+    // Reserve the VPORT table and record. Its zoom depends on all the bounds.
+    let active = cad_write_take(mut w)
+    let table = cad_write_take(mut w)
+    cad_write_tables(mut w, root, mut plan)?
+    let boxes = cad_write_spaces(mut w, root, plan)?
+    cad_write_objects(mut w, root, plan, boxes)?
+    let body = std.mem.replace(mut w.data, std.bytes.Bytes.new())
+    cad_write_active(mut w, active, table, boxes[0])
+    let header = w.data.len()
+    cad_write_header(mut w, root, plan, boxes)?
+    cad_write_finish(mut w, body, split, header)?
+}

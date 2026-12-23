@@ -1,0 +1,233 @@
+namespace tsdraft
+
+priv fn lint_point(n: std.json.DocNode, field: str) -> LintPoint {
+    let .Some(p) = n.get(field) else { return LintPoint { x: 0.0, y: 0.0 } }
+    LintPoint { x: lint_xy(p, 0), y: lint_xy(p, 1) }
+}
+
+priv fn lint_far(v: std.json.DocNode) -> bool {
+    if v.is_array() { return lint_xy(v, 0).abs() >= 1e100 || lint_xy(v, 1).abs() >= 1e100 }
+    (v.as_f64() ?? 0.0).abs() >= 1e100
+}
+
+priv fn lint_limit(n: std.json.DocNode, fields: [str], label: str, at: LintAt, mut log: LintLog) {
+    for field in fields {
+        if n.get(field) is .Some(v) {
+            if lint_far(v) { lint_error(mut log, at, "geometry", "$label: $RULE_LARGE"); return }
+        }
+    }
+}
+
+priv fn lint_extent(mut index: LintIndex, p: LintPoint) {
+    if index.bounds is .Some(box) {
+        let next = box
+        next.low.x = std.num.min(next.low.x, p.x)
+        next.low.y = std.num.min(next.low.y, p.y)
+        next.high.x = std.num.max(next.high.x, p.x)
+        next.high.y = std.num.max(next.high.y, p.y)
+        index.bounds = .Some(next)
+    } else { index.bounds = .Some(LintBox { low: p, high: p }) }
+}
+
+// For mixed spaces a subset of the box can prove overlap, never emptiness.
+priv fn lint_bounds(n: std.json.DocNode, kind: str, mut index: LintIndex) {
+    match kind {
+        "line" => {
+            lint_extent(mut index, lint_point(n, "from"))
+            lint_extent(mut index, lint_point(n, "to"))
+        },
+        "point" => lint_extent(mut index, lint_point(n, "at")),
+        "circle" | "arc" => {
+            let c = lint_point(n, "center")
+            let r = lint_num(n, "radius", 0.0)
+            lint_extent(mut index, LintPoint { x: c.x - r, y: c.y - r })
+            lint_extent(mut index, LintPoint { x: c.x + r, y: c.y + r })
+        },
+        "hatch" => {
+            if n.get("loops") is .Some(loops) {
+                let it = loops.elems()
+                while it.next(loops) is .Some(boundary) { lint_bounds(boundary, "polyline", mut index) }
+            }
+        },
+        "wipeout" | "polyline" => {
+            if n.get("bulges").is_some() || n.get("width").is_some() || n.get("widths").is_some() { index.uncertain = true }
+            if n.get("points") is .Some(points) {
+                let it = points.elems()
+                while it.next(points) is .Some(p) {
+                    lint_extent(mut index, LintPoint { x: lint_xy(p, 0), y: lint_xy(p, 1) })
+                }
+            }
+        },
+        _ => { index.uncertain = true },
+    }
+}
+
+priv fn lint_width(x: f64) -> str {
+    if lint_written(x) < 0.0 { return RULE_WIDTH }
+    if x >= 1e100 { return RULE_LARGE }
+    ""
+}
+
+priv fn lint_sides(n: std.json.DocNode, sides: u64, at: LintAt, mut log: LintLog) {
+    for field in ["bulges", "widths"] {
+        if field == "widths" && n.get("width").is_some() {
+            if n.get("widths").is_some() { lint_error(mut log, at, "geometry", "it has a width and widths for each side: give one or the other") }
+            let problem = lint_width(lint_num(n, "width", 0.0))
+            if !problem.is_empty() { lint_error(mut log, at, "geometry", "its width: $problem") }
+        }
+        let .Some(list) = n.get(field) else { continue }
+        if list.len() != sides {
+            lint_error(mut log, at, "geometry", "its $field must have one for each side, $sides, and it has ${list.len()}. A closed polyline has a side for each point, and an open one a side fewer")
+            continue
+        }
+        let it = list.elems()
+        let i: u64 = 0
+        while it.next(list) is .Some(v) {
+            if field == "bulges" {
+                if lint_far(v) { lint_error(mut log, at, "geometry", "its bulge $i: $RULE_LARGE"); break }
+            } else {
+                let issue = lint_width(lint_xy(v, 0))
+                if issue.is_empty() { issue = lint_width(lint_xy(v, 1)) }
+                if !issue.is_empty() { lint_error(mut log, at, "geometry", "its widths $i: $issue"); break }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn lint_same_written(a: LintPoint, b: LintPoint) -> bool {
+    lint_written(a.x) == lint_written(b.x) && lint_written(a.y) == lint_written(b.y)
+}
+
+priv fn lint_same_angle(a: f64, b: f64) -> bool {
+    let x = lint_written(a)
+    let y = lint_written(b)
+    x == y || (x - y).abs() == 360.0
+}
+
+priv fn lint_geometry(n: std.json.DocNode, kind: str, at: LintAt, mut log: LintLog) -> str {
+    let rounded = "once it is rounded to the 6 decimals tsdraft writes"
+    match kind {
+        "line" => {
+            lint_limit(n, ["from", "to"], "its points", at, mut log)
+            let a = lint_point(n, "from")
+            let b = lint_point(n, "to")
+            if a.x == b.x && a.y == b.y { return "the line has no length" }
+            if lint_same_written(a, b) { return "the line has no length $rounded" }
+        },
+        "polyline" => {
+            let .Some(points) = n.get("points") else { log.complete = false; return "" }
+            if points.len() < 2 { lint_error(mut log, at, "geometry", "a polyline needs at least 2 points") }
+            let it = points.elems()
+            let first = LintPoint { x: 0.0, y: 0.0 }
+            let start = true
+            let same = true
+            let collapsed = true
+            while it.next(points) is .Some(v) {
+                if lint_far(v) { lint_error(mut log, at, "geometry", "its points: $RULE_LARGE"); break }
+                let p = LintPoint { x: lint_xy(v, 0), y: lint_xy(v, 1) }
+                if start { first = p; start = false }
+                if p.x != first.x || p.y != first.y { same = false }
+                if collapsed && !lint_same_written(first, p) { collapsed = false }
+            }
+            if points.len() >= 2 {
+                let sides = if lint_bool(n, "closed", false) { points.len() } else { points.len() - 1 }
+                lint_sides(n, sides, at, mut log)
+            }
+            if same { return "the polyline has no length" }
+            if collapsed { return "the polyline has no length $rounded" }
+        },
+        "point" => {
+            lint_limit(n, ["at"], "its point", at, mut log)
+            let rotation = lint_num(n, "rotation", 0.0)
+            if rotation < 0.0 || rotation >= 360.0 { lint_error(mut log, at, "geometry", "its rotation must be from 0 up to 360") }
+        },
+        "circle" | "arc" => {
+            lint_limit(n, ["center"], "its center", at, mut log)
+            let problem = lint_size(lint_num(n, "radius", 0.0))
+            if !problem.is_empty() { lint_error(mut log, at, "geometry", "radius: $problem") }
+            if kind == "arc" {
+                let a = lint_num(n, "startAngle", 0.0)
+                let b = lint_num(n, "endAngle", 0.0)
+                if a < 0.0 || b < 0.0 || a >= 360.0 || b >= 360.0 { lint_error(mut log, at, "geometry", "its angles must be from 0 up to 360") }
+                else if a == b { lint_error(mut log, at, "geometry", "its start and end angles must differ") }
+                else if lint_same_angle(a, b) {
+                    let delta = b - a + 360.0
+                    if delta <= 180.0 || (delta >= 360.0 && delta <= 540.0) || delta == 720.0 { return "the arc has no length $rounded" }
+                    lint_error(mut log, at, "geometry", RULE_ARC_LOST)
+                }
+            }
+        },
+        "ellipse" => {
+            let before = log.diagnostics.len()
+            lint_limit(n, ["center", "majorAxis"], "its center and major axis", at, mut log)
+            if log.diagnostics.len() != before { return "" }
+            let ratio = lint_written(lint_num(n, "ratio", 0.0))
+            if ratio <= 0.0 || ratio > 1.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_RATIO) }
+            let p = lint_point(n, "majorAxis")
+            if lint_written(p.x) == 0.0 && lint_written(p.y) == 0.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_AXIS) }
+            if n.get("startParameter").is_some() != n.get("endParameter").is_some() { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_PAIR) }
+            else if n.get("startParameter").is_some() {
+                let a = lint_num(n, "startParameter", 0.0)
+                let b = lint_num(n, "endParameter", 0.0)
+                if a < 0.0 || b < 0.0 || a >= 360.0 || b >= 360.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_RANGE) }
+                else if lint_same_angle(a, b) { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_SAME) }
+            }
+        },
+        "text" | "paragraph" | "image" | "insert" | "underlay" => {
+            lint_limit(n, ["at", "rotation"], "its position and rotation", at, mut log)
+            if kind == "insert" {
+                if n.get("scale") is .Some(p) {
+                    for i in 0..2 {
+                        let x = lint_xy(p, i)
+                        if lint_written(x) == 0.0 { lint_error(mut log, at, "geometry", "its scale: $RULE_SCALE_ZERO"); break }
+                        if x.abs() >= 1e100 { lint_error(mut log, at, "geometry", "its scale: $RULE_LARGE"); break }
+                    }
+                }
+            } else if kind != "underlay" {
+                for j in 0..2 {
+                    let f = if (j == 0) == (kind == "image") { "width" } else { "height" }
+                    if f == "width" && (kind == "text" || n.get(f).is_none()) { continue }
+                    let problem = lint_size(lint_num(n, f, 0.0))
+                    if !problem.is_empty() { lint_error(mut log, at, "geometry", "$f: $problem") }
+                }
+            }
+        },
+        "linear-dimension" => lint_limit(n, ["from", "to", "line", "angle"], "its points and its angle", at, mut log),
+        "aligned-dimension" => lint_limit(n, ["from", "to", "offset"], "its points and its offset", at, mut log),
+        "radius-dimension" | "diameter-dimension" => lint_limit(n, ["center", "point", "textFromCenter"], "its points and its text's distance", at, mut log),
+        "jogged-radius-dimension" | "angular-dimension" | "ordinate-dimension" => lint_limit(n, ["center", "point", "start", "jog", "vertex", "from", "to", "at", "origin", "feature", "leaderEnd"], "its points", at, mut log),
+        "arc-length-dimension" => lint_limit(n, ["center", "radius", "startAngle", "endAngle", "at"], "its points, radius and angles", at, mut log),
+        "leader" => lint_limit(n, ["at"], "its point", at, mut log),
+        "spline" => {
+            if n.get("fitPoints") is .Some(points) { lint_fit(n, points, at, mut log) }
+            else { lint_control(n, at, mut log) }
+        },
+        "hatch" => lint_hatch(n, at, mut log),
+        "wipeout" => lint_wipeout(n, at, false, mut log),
+        "table" => {},
+        _ => { log.complete = false },
+    }
+    if kind.ends_with("-dimension") { lint_limit(n, ["textAt"], "its text position", at, mut log) }
+    ""
+}
+
+@derive(Copy)
+priv struct LintPoint {
+    priv x: f64,
+    priv y: f64,
+}
+
+@derive(Copy)
+priv struct LintBox {
+    priv low: LintPoint,
+    priv high: LintPoint,
+}
+
+priv fn lint_hypot(p: LintPoint) -> f64 {
+    let scale = std.num.max(p.x.abs(), p.y.abs())
+    if scale == 0.0 { return 0.0 }
+    let x = p.x / scale
+    let y = p.y / scale
+    (x * x + y * y).sqrt() * scale
+}

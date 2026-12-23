@@ -1,0 +1,205 @@
+namespace tsdraft
+
+priv struct CadFont {
+    priv index: u64,
+    priv file: str,
+    priv pitch: f64,
+    priv data: str,
+}
+
+priv struct CadStyle {
+    priv font: u64,
+    priv handle: str,
+    priv name: str,
+    priv face: u64,
+    priv width: f64,
+    priv slant: f64,
+}
+
+priv fn cad_metric(data: str, i: u64) -> f64 {
+    let n: u64 = 0
+    for j in 4*i..4*i+4 {
+        let c = data.byte(j)
+        n = n * 16 + (if c <= 57 { c - 48 } else { c - 87 }).to_u64()
+    }
+    CAD_METRICS[n]
+}
+
+// Inflate each distinct face once, in text_layout's packed representation.
+priv fn cad_face(font: CadFont) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(TEXT_FACE)
+    for i in 0..4 { b.push_u64_le(cad_metric(font.data, i).to_bits()) }
+    b.push_u64_le(if font.file.ends_with(".shx") { 1 } else { 0 })
+    for i in 0..192 {
+        let at = 4 + i * 7
+        for j in 0..6 { b.push_u64_le(cad_metric(font.data, at + j).to_bits()) }
+        b.push_u64_le(1 + 256 * cad_metric(font.data, at + 6).to_u64())
+    }
+    b
+}
+
+priv fn cad_write_styles(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) -> str fails { DrawingError } {
+    let first = if p.first_style == 0 { w.seed } else { p.first_style }
+    let count = 1 + cad_count(root, "textStyles")
+    if p.first_style == 0 { w.seed += count }
+    let table = cad_write_take(mut w)
+    cad_write_table(mut w, "STYLE", table, count+p.shapes.len())
+    let list = cad_field(root, "textStyles")
+    let it = list.elems()
+    let faces: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..count {
+        let item = if i == 0 { root } else { it.next(list) ?? root }
+        let name = cad_str(item, "name", "Standard")
+        let family = cad_str(item, "font", "txt.shx")
+        let font = cad_font(family)?
+        let width = cad_num(item, "widthFactor", 1.0)
+        cad_positive(width, "text style width")?
+        let slant = cad_num(item, "obliqueAngle")
+        let key = author_key(name)
+        if p.style_index.contains(key) { fail drawing_error("Duplicate text style $name") }
+        let face = faces.get_cloned(family) ?? p.faces.len()
+        if face == p.faces.len() {
+            faces.insert(family.clone(), face)
+            p.faces.push(cad_face(font))
+        }
+        p.style_index.insert(move key, i)
+        p.styles.push(CadStyle { font: font.index, handle: cad_hex(first+i), name: name.clone(), face, width, slant })
+        cad_write_record(mut w, "STYLE", cad_hex(first+i), table, "TextStyle", name)
+        cad_write_field(mut w, 40, 0.0)
+        cad_write_field(mut w, 41, width)
+        cad_write_field(mut w, 50, slant)
+        cad_write_field(mut w, 71, 0.0)
+        cad_write_field(mut w, 42, 0.2)
+        cad_write_group(mut w, 3, if i == 0 { "txt" } else { font.file.clone() })
+        cad_write_group(mut w, 4, "")
+        if font.pitch > 0.0 {
+            cad_write_group(mut w, 1001, "ACAD")
+            cad_write_group(mut w, 1000, family)
+            cad_write_field(mut w, 1071, font.pitch)
+        }
+    }
+    for i in 0..p.shapes.len() {
+        cad_write_record(mut w, "STYLE", cad_hex(first+count+i), table, "TextStyle", "", 1)
+        cad_write_field(mut w, 40, 0.0)
+        cad_write_field(mut w, 41, 1.0)
+        cad_write_field(mut w, 50, 0.0)
+        cad_write_field(mut w, 71, 0.0)
+        cad_write_field(mut w, 42, 0.2)
+        cad_write_group(mut w, 3, cad_escape(p.shapes[i]))
+        cad_write_group(mut w, 4, "")
+    }
+    cad_write_byte(mut w, 36)
+    cad_hex(first)
+}
+
+priv struct CadText {
+    priv at: GeoPoint,
+    priv value: str,
+    priv height: f64,
+    priv angle: f64,
+    priv width: f64,
+    priv slant: f64,
+    priv align: u8,
+    priv vertical: u8,
+    priv style: u64,
+    priv mirror: bool = false,
+}
+
+priv fn cad_text(e: std.json.DocNode, p: CadPlan, move value: str) -> CadText fails { DrawingError } {
+    let name = cad_str(e, "style", "Standard")
+    let .Some(i) = p.style_index.get_cloned(author_key(name)) else { fail drawing_error("Unknown text style $name") }
+    let align: u8 = match cad_str(e, "align", "left") {
+        "left" => 0, "center" => 1, "right" => 2, "middle" => 4,
+        _ => { fail drawing_error("Invalid text alignment") }
+    }
+    let vertical: u8 = match cad_str(e, "valign", "baseline") {
+        "baseline" => 0, "bottom" => 1, "middle" => 2, "top" => 3,
+        _ => { fail drawing_error("Invalid text vertical alignment") }
+    }
+    let height = cad_num(e, "height")
+    cad_positive(height, "text height")?
+    let _ = author_text(value, false)?
+    CadText { at: cad_point(e, "at"), value: move value, height, angle: cad_num(e, "rotation"),
+        width: p.styles[i].width, slant: p.styles[i].slant, align, vertical, style: i }
+}
+
+priv fn cad_text_bounds(t: CadText, p: CadPlan, m: CadMatrix, mut box: GeoBox) {
+    let rec = std.bytes.Bytes.new()
+    rec.push_u64_le(0)
+    rec.push_byte(if t.align == 4 { 3 } else { t.align })
+    rec.push_byte(if t.vertical == 0 { 0 } else { 4 - t.vertical })
+    for _ in 0..6 { rec.push_byte(0) }
+    let dir = geo_direction(cad_round(t.angle) * std.f64.PI / 180.0)
+    for x in [t.height, t.width, (t.slant * std.f64.PI / 180.0).tan(), t.at.x, t.at.y, dir.x, dir.y] {
+        rec.push_u64_le(x.to_bits())
+    }
+    for c in t.value.chars() { rec.push_u16_le(c.to_u16()) }
+    let result = [0u8; 144]
+    text_layout(rec, p.faces[p.styles[t.style].face], mut result)
+    let below = text_number(result, 48) / t.height
+    for i in 0..4 {
+        let a = geo_point(result, 72 + 16*i)
+        cad_include(mut box, cad_map(m, a))
+        if i < 2 {
+            let b = geo_point(result, 120 - 16*i)
+            cad_include(mut box, cad_map(m, GeoPoint { x: a.x-(b.x-a.x)*below, y: a.y-(b.y-a.y)*below }))
+        }
+    }
+}
+
+priv fn cad_write_text_fields(mut w: CadFile, t: CadText, p: CadPlan) {
+    cad_write_byte(mut w, cad_flag(t.angle != 0.0, 1) | cad_flag(t.width != 1.0, 2) | cad_flag(t.slant != 0.0, 4) |
+        cad_flag(t.mirror, 8) | (t.align << 4))
+    cad_write_byte(mut w, t.vertical)
+    cad_write_point(mut w, t.at)
+    cad_write_number(mut w, t.height)
+    cad_write_string(mut w, t.value)
+    if t.angle != 0.0 { cad_write_number(mut w, t.angle) }
+    if t.width != 1.0 { cad_write_number(mut w, t.width) }
+    if t.slant != 0.0 { cad_write_number(mut w, t.slant) }
+    cad_write_name(mut w, p.styles[t.style].name)
+    w.capacity += 128
+}
+
+priv fn cad_write_definitions(mut w: CadFile, n: std.json.DocNode, b: CadBlock, p: CadPlan) fails { DrawingError } {
+    let defs = cad_field(n, "attributes")
+    let it = defs.elems()
+    while it.next(defs) is .Some(d) {
+        if cad_str(d, "kind") == "paragraph" { fail drawing_error("Native R2018 does not yet support paragraph attributes") }
+        let tag = cad_str(d, "tag")
+        let layer = cad_str(d, "layer")
+        if !p.layers.contains(author_key(layer)) { fail drawing_error("Unknown attribute layer $layer") }
+        let handle = cad_attribute_handle("attdef:", b.name, tag)
+        cad_write_claim(mut w, handle)
+        let t = cad_text(d, p, cad_str(d, "value"))?
+        cad_write_group(mut w, 0, "ATTDEF")
+        cad_write_group(mut w, 5, handle)
+        cad_write_group(mut w, 330, b.record)
+        cad_write_group(mut w, 100, "AcDbEntity")
+        cad_write_group(mut w, 8, layer)
+        cad_write_group(mut w, 100, "AcDbText")
+        cad_write_field(mut w, 10, t.at.x)
+        cad_write_field(mut w, 20, t.at.y)
+        cad_write_field(mut w, 30, 0.0)
+        cad_write_field(mut w, 40, t.height)
+        cad_write_group(mut w, 1, cad_escape(t.value, true))
+        if t.angle != 0.0 { cad_write_field(mut w, 50, t.angle) }
+        if t.width != 1.0 { cad_write_field(mut w, 41, t.width) }
+        if t.slant != 0.0 { cad_write_field(mut w, 51, t.slant) }
+        cad_write_group(mut w, 7, p.styles[t.style].name)
+        if t.align > 0 { cad_write_field(mut w, 72, t.align.to_f64()) }
+        if t.align > 0 || t.vertical > 0 {
+            cad_write_field(mut w, 11, t.at.x)
+            cad_write_field(mut w, 21, t.at.y)
+            cad_write_field(mut w, 31, 0.0)
+        }
+        cad_write_group(mut w, 100, "AcDbAttributeDefinition")
+        cad_write_field(mut w, 280, 0.0)
+        cad_write_group(mut w, 3, cad_escape(cad_str(d, "prompt", tag), true))
+        cad_write_group(mut w, 2, cad_escape(tag, true))
+        cad_write_field(mut w, 70, 0.0)
+        if t.vertical > 0 { cad_write_field(mut w, 74, t.vertical.to_f64()) }
+        cad_write_field(mut w, 280, 1.0)
+        cad_write_check(w)?
+    }
+}

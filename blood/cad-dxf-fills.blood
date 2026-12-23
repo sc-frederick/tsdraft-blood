@@ -1,0 +1,115 @@
+namespace tsdraft
+
+priv fn cad_tint(rgb: [f64; 3], tint: f64) -> [f64; 3] {
+    let r = rgb[0]
+    let g = rgb[1]
+    let b = rgb[2]
+    let top = std.f64.max(r, std.f64.max(g, b))
+    let low = std.f64.min(r, std.f64.min(g, b))
+    let hue: f64 = 0.0
+    let sat: f64 = 0.0
+    if top != low {
+        let d = top-low
+        let range = if top+low <= 255.0 { top+low } else { 510.0-top-low }
+        sat = (d/range*100.0+0.5).floor()/100.0
+        hue = if top == r { (g-b)/d } else if top == g { 2.0+(b-r)/d } else { 4.0+(r-g)/d }
+        hue = author_turn((hue*60.0+0.5).floor())
+    }
+    let hi = if tint <= 0.5 { tint*(1.0+sat) } else { tint+sat-tint*sat }
+    let lo = 2.0*tint-hi
+    let out = [0.0f64; 3]
+    for i in 0..3 {
+        let angle = author_turn(hue+120.0-i.to_f64()*120.0)
+        let v = if angle < 60.0 { lo+(hi-lo)*angle/60.0 } else if angle < 180.0 { hi }
+            else if angle < 240.0 { lo+(hi-lo)*(240.0-angle)/60.0 } else { lo }
+        out[i] = (v*255.0+0.5).floor()
+    }
+    out
+}
+
+priv fn cad_gradient(mut w: CadFile, g: std.json.DocNode) fails { DrawingError } {
+    let name = match cad_str(g, "name") {
+        "linear" => "LINEAR", "cylinder" => "CYLINDER", "inverted-cylinder" => "INVCYLINDER",
+        "spherical" => "SPHERICAL", "inverted-spherical" => "INVSPHERICAL",
+        "hemispherical" => "HEMISPHERICAL", "inverted-hemispherical" => "INVHEMISPHERICAL",
+        "curved" => "CURVED", "inverted-curved" => "INVCURVED",
+        _ => { fail drawing_error("Unknown hatch gradient") }
+    }
+    let single = g.get("colors").is_none()
+    let tint = if single { cad_round(cad_num(g, "tint", -1.0)) } else { 1.0 }
+    if tint < 0.0 || tint > 1.0 || (!single && (cad_count(g, "colors") != 2 || g.get("color").is_some())) {
+        fail drawing_error("Invalid hatch gradient")
+    }
+    cad_write_literal(mut w, cad_digits(cad_round(cad_num(g, "angle"))*std.f64.PI/180.0))
+    cad_write_byte(mut w, cad_flag(!cad_bool(g, "centered", true), 1))
+    cad_write_byte(mut w, cad_flag(single, 1))
+    cad_write_number(mut w, tint)
+    for i in 0..2 {
+        let c = if single { cad_field(g, "color") } else { cad_field(g, "colors").at(i) ?? g }
+        if !c.is_array() || c.len() != 3 { fail drawing_error("Invalid gradient color") }
+        let channels = [cad_at(c, 0), cad_at(c, 1), cad_at(c, 2)]
+        if single && i == 1 { channels = cad_tint(channels, tint) }
+        if channels[0] == 0.0 && channels[1] == 0.0 && channels[2] == 0.0 { channels[2] = 1.0 }
+        let (index, rgb) = cad_channels(channels)?
+        cad_write_byte(mut w, index)
+        cad_write_word(mut w, rgb)
+    }
+    cad_write_name(mut w, name)
+    w.capacity += 192
+}
+
+priv fn cad_rotate(pt: GeoPoint, scale: f64, angle: f64) -> GeoPoint {
+    let dir = cad_direction(angle)
+    let x = pt.x*scale
+    let y = pt.y*scale
+    GeoPoint { x: x*dir.x-y*dir.y, y: x*dir.y+y*dir.x }
+}
+
+priv fn cad_hatch(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.json.DocNode, mut box: GeoBox) fails { DrawingError } {
+    let pattern = cad_field(e, "pattern")
+    let patterned = e.get("pattern").is_some()
+    let gradient = e.get("gradient").is_some()
+    let user = patterned && pattern.get("spacing").is_some()
+    if patterned && gradient { fail drawing_error("A hatch cannot combine pattern and gradient") }
+    let loops = cad_field(e, "loops")
+    if loops.len() == 0 { fail drawing_error("Empty hatch") }
+    cad_write_byte(mut w, if patterned { 1 } else if gradient { 2 } else { 0 })
+    let definition = if patterned && !user {
+        let name = cad_str(pattern, "name")
+        let .Some(cursor) = p.patterns.get_cloned(author_key(name)) else { fail drawing_error("Unknown hatch pattern $name") }
+        cursor.next(cad_field(root, "patterns")) ?? root
+    } else { root }
+    if patterned { cad_write_name(mut w, if user { "_U" } else { cad_str(definition, "name") }) }
+    cad_write_word(mut w, loops.len())
+    let it = loops.elems()
+    while it.next(loops) is .Some(item) { cad_polyline(mut w, item, true, mut box)? }
+    cad_write_byte(mut w, if user { 0 } else if patterned { 2 } else { 1 })
+    if gradient { cad_gradient(mut w, cad_field(e, "gradient"))? }
+    if !patterned { return }
+    let angle = cad_round(cad_num(pattern, "angle"))
+    let scale = cad_round(cad_num(pattern, if user { "spacing" } else { "scale" }, 1.0))
+    cad_positive(scale, "hatch scale")?
+    let origin = cad_rounded(cad_point(pattern, "origin"))
+    let crossed = cad_bool(pattern, "crossed")
+    let count: u64 = if user { if crossed { 2 } else { 1 } } else { cad_count(definition, "lines") }
+    if count == 0 || count > 32767 { fail drawing_error("Invalid pattern line count") }
+    cad_write_number(mut w, angle)
+    cad_write_number(mut w, scale)
+    cad_write_byte(mut w, cad_flag(crossed, 1))
+    cad_write_word(mut w, count)
+    let lines = cad_field(definition, "lines")
+    let it_lines = lines.elems()
+    for i in 0..count {
+        let line = it_lines.next(lines) ?? root
+        let turn = angle+(if user { i.to_f64()*90.0 } else { cad_num(line, "angle") })
+        let base = cad_rotate(cad_point(line, "base"), scale, angle)
+        let offset = cad_rotate(if user { GeoPoint { x: 0.0, y: 1.0 } } else { cad_point(line, "offset") }, scale, turn)
+        for v in [turn, origin.x+base.x, origin.y+base.y, offset.x, offset.y] { cad_write_literal(mut w, cad_digits(v)) }
+        cad_write_word(mut w, cad_count(line, "dashes"))
+        w.capacity += 32
+        let dashes = cad_field(line, "dashes")
+        let dash = dashes.elems()
+        while dash.next(dashes) is .Some(d) { cad_write_literal(mut w, cad_digits((d.as_f64() ?? 0.0)*scale)) }
+        cad_write_check(w)?
+    }
+}

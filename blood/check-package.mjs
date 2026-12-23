@@ -140,6 +140,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "curves",
     "paragraph",
     "paragraph_layout",
+    "lint",
     "vectors",
     "fields",
     "object_read",

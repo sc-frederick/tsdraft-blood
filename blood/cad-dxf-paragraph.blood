@@ -1,0 +1,197 @@
+namespace tsdraft
+
+priv struct CadNote {
+    priv height: f64,
+    priv width: f64 = 0.0,
+    priv spacing: f64 = 1.0,
+    priv align: u8 = 0,
+    priv down: u8 = 0,
+    priv flags: u8 = 0,
+    priv columns: u64 = 0,
+    priv gutter: f64 = 0.0,
+    priv heights: Vec<f64> = [],
+}
+
+priv struct CadLayout {
+    priv ink: GeoBox,
+    priv frame: GeoBox,
+    priv mask: GeoBox,
+    priv widest: f64,
+    priv baseline: f64,
+    priv count: u64,
+    priv tallest: f64,
+}
+
+priv fn cad_style(p: CadPlan, name: str) -> u64 fails { DrawingError } {
+    let .Some(i) = p.style_index.get_cloned(author_key(name)) else { fail drawing_error("Unknown text style $name") }
+    i
+}
+
+priv fn cad_layout(s: CadStyle, value: str, note: CadNote) -> CadLayout fails { DrawingError } {
+    if value.len() > 1000000 || note.width > 1e15 || note.height > 1e15 { fail drawing_error("Paragraph exceeds native layout limits") }
+    let text = std.bytes.Bytes.new()
+    for c in value.chars() {
+        if c > 65535 || (c < 32 && c != '\t') { fail drawing_error("Invalid paragraph character") }
+        text.push_u16_le(c.to_u16())
+    }
+    let angles: Vec<f64> = []
+    let pos: u64 = 0
+    loop {
+        let i = value.find_from("\\Q", pos) ?? break
+        pos = i + 2
+        let stop = pos
+        while stop < value.len() && stop < pos + 32 {
+            let b = value.byte(stop)
+            if b == ';' {
+                let a = std.num.parse_f64(value[pos..stop]) ?? 0.0
+                if a.abs() <= 85.0 && !angles.contains(a) { angles.push(a) }
+                break
+            }
+            if !std.text.is_ascii_digit(b) && b != '.' && b != '-' { break }
+            stop += 1
+        }
+        if angles.len() > 64 { fail drawing_error("Too many paragraph angles") }
+    }
+    let data = std.bytes.Bytes.new()
+    let slant = cad_round(s.slant)
+    for v in [0.0f64, note.flags.to_f64(), s.font.to_f64(), note.align.to_f64(), note.down.to_f64(),
+        cad_round(note.height), cad_round(s.width), slant, (slant * std.f64.PI / 180.0).tan(), cad_round(note.width),
+        cad_round(note.spacing), note.columns.to_f64(), note.gutter, note.heights.len().to_f64(), angles.len().to_f64(),
+        22.0, 0.0, 0.0, 1.0, 0.0, (text.len()/2).to_f64()] { data.push_u64_le(v.to_bits()) }
+    for h in note.heights { data.push_u64_le(h.to_bits()) }
+    for a in angles {
+        data.push_u64_le(a.to_bits())
+        data.push_u64_le((a * std.f64.PI / 180.0).tan().to_bits())
+    }
+    data.push_bytes(text)
+    let capacity: u64 = 8192 + 16 * value.len()
+    let out = std.bytes.Bytes.zeroed(capacity)
+    let size = lay_run(data, mut out.slice_mut(0, capacity)) ?? 0
+    if size == 8 {
+        capacity = lay_number(out, 0).to_u64()
+        if capacity > 64000000 || capacity < 8 { fail drawing_error("Paragraph layout limit exceeded") }
+        out = std.bytes.Bytes.zeroed(capacity)
+        size = lay_run(data, mut out.slice_mut(0, capacity)) ?? 0
+    }
+    if size < 144 || lay_number(out, 0) != 0.0 { fail drawing_error("Invalid or unsupported R2018 paragraph") }
+    let frame = GeoBox { low: geo_point(out, 72), high: geo_point(out, 88) }
+    let ink = if lay_number(out, 13) == 0.0 { cad_empty() } else { GeoBox { low: geo_point(out, 112), high: geo_point(out, 128) } }
+    let mask = frame
+    let count = lay_whole(out, 7)
+    let tallest = 0.0
+    let at: u64 = 18
+    for _ in 0..count {
+        tallest = std.f64.max(tallest, lay_number(out, at+3) - lay_number(out, at+1))
+        at += 4
+    }
+    let widest = 0.0
+    let baseline = -note.height
+    for _ in 0..lay_whole(out, 5) {
+        baseline = lay_number(out, at+2)
+        widest = std.f64.max(widest, lay_number(out, at+4) - lay_number(out, at+3))
+        let runs = lay_whole(out, at+7)
+        if runs > 0 {
+            mask.low.x = std.f64.min(mask.low.x, lay_number(out, at+10))
+            mask.high.x = std.f64.max(mask.high.x, lay_number(out, at+4))
+        }
+        at += 8 + 12*runs
+    }
+    CadLayout { ink, frame, mask, widest, baseline, count, tallest }
+}
+
+priv fn cad_turn(angle: f64) -> GeoPoint {
+    let degrees = cad_round(author_turn(angle))
+    if degrees == 0.0 || degrees == 360.0 { return GeoPoint { x: 1.0, y: 0.0 } }
+    let d = geo_direction(degrees * std.f64.PI / 180.0)
+    GeoPoint { x: std.num.parse_f64(cad_digits(d.x)) ?? d.x, y: std.num.parse_f64(cad_digits(d.y)) ?? d.y }
+}
+
+priv fn cad_add_box(mut box: GeoBox, local: GeoBox, at: GeoPoint, dir: GeoPoint, grow: f64 = 0.0) {
+    if local.low.x > local.high.x { return }
+    for x in [local.low.x-grow, local.high.x+grow] {
+        for y in [local.low.y-grow, local.high.y+grow] {
+            cad_include(mut box, GeoPoint { x: at.x + x*dir.x - y*dir.y, y: at.y + x*dir.y + y*dir.x })
+        }
+    }
+}
+
+priv fn cad_mask(e: std.json.DocNode) -> (u8, f64) fails { DrawingError } {
+    let .Some(mask) = e.get("mask") else { return (0, 0.0) }
+    if mask.is_bool() { return (0, if mask.as_bool() ?? false { 1.5 } else { 0.0 }) }
+    if !mask.is_object() { fail drawing_error("Invalid text mask") }
+    let offset = cad_round(cad_num(mask, "offsetFactor", 1.5))
+    let color = cad_num(mask, "color")
+    if offset < 1.0 || offset > 5.0 || color < 0.0 || color > 255.0 || color.round() != color {
+        fail drawing_error("Invalid text mask factor or color")
+    }
+    (color.to_u8(), offset)
+}
+
+priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: GeoBox) fails { DrawingError } {
+    let i = cad_style(p, cad_str(e, "style", "Standard"))?
+    let at = cad_point(e, "at")
+    let dir = cad_turn(cad_num(e, "rotation"))
+    let turned = dir.x != 1.0 || dir.y != 0.0
+    let value = cad_str(e, "value")
+    let (color, offset) = cad_mask(e)?
+    let exactly = cad_str(e, "lineSpacingStyle") == "exactly"
+    let note = CadNote { height: cad_num(e, "height"), width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0),
+        flags: cad_flag(exactly, 4), align: match cad_str(e, "align", "left") {
+            "left" => 0, "center" => 1, "right" => 2, _ => { fail drawing_error("Invalid paragraph alignment") }
+        }, down: match cad_str(e, "valign", "top") {
+            "top" => 0, "middle" => 1, "bottom" => 2, _ => { fail drawing_error("Invalid paragraph vertical alignment") }
+        } }
+    cad_positive(note.height, "paragraph height")?
+    if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
+    if e.get("columns") is .Some(c) {
+        let count = cad_num(c, "count", 1000.0)
+        if count < 1.0 || count > 1000.0 || count.round() != count || cad_count(c, "heights") > 1000 || note.width <= 0.0 {
+            fail drawing_error("Invalid paragraph columns")
+        }
+        note.columns = count.to_u64()
+        note.gutter = cad_round(cad_num(c, "gutter", 5.0*cad_round(note.height)))
+        if c.get("heights") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(h) { note.heights.push(cad_round(h.as_f64() ?? 0.0)) }
+        } else {
+            note.flags |= 64 | cad_flag(c.get("count").is_some(), 32)
+            note.heights.push(cad_round(cad_num(c, "height")))
+        }
+        if note.heights.is_empty() || note.gutter < 0.0 || note.gutter > 1e15 { fail drawing_error("Invalid paragraph column dimensions") }
+        for h in note.heights { if h < 0.0 || h > 1e15 { fail drawing_error("Invalid column height") } }
+    }
+    let l = cad_layout(p.styles[i], value, note)?
+    cad_add_box(mut box, l.ink, at, dir)
+    if offset > 0.0 { cad_add_box(mut box, l.mask, at, dir, (offset-1.0)*note.height) }
+    let columns = note.columns > 0
+    let fixed = note.flags & 32 != 0
+    let count = if fixed { note.columns } else { std.num.max(1u64, l.count) }
+    cad_write_byte(mut w, cad_flag(turned, 1) | cad_flag(offset > 0.0, 2) | cad_flag(color != 0, 4) | cad_flag(exactly, 8) | cad_flag(columns, 16))
+    cad_write_byte(mut w, 1 + note.align + 3*note.down)
+    cad_write_point(mut w, at)
+    cad_write_number(mut w, note.height)
+    if columns {
+        cad_write_number(mut w, cad_round(count.to_f64()*cad_round(note.width) + (count-1).to_f64()*note.gutter))
+        cad_write_number(mut w, note.heights[0])
+    } else { cad_write_number(mut w, note.width) }
+    cad_write_string(mut w, value)
+    cad_write_name(mut w, p.styles[i].name)
+    if turned { cad_write_literal(mut w, cad_digits(dir.x)); cad_write_literal(mut w, cad_digits(dir.y)) }
+    cad_write_number(mut w, note.spacing)
+    if color != 0 { cad_write_byte(mut w, color) }
+    if offset > 0.0 { cad_write_number(mut w, offset) }
+    if columns {
+        w.capacity += 512
+        cad_write_number(mut w, cad_readable(l.tallest))
+        cad_write_byte(mut w, if fixed { 1 } else { 2 })
+        cad_write_word(mut w, count)
+        cad_write_number(mut w, cad_round(note.width))
+        cad_write_number(mut w, note.gutter)
+        let repeat = note.flags & 64 != 0
+        cad_write_byte(mut w, cad_flag(repeat && !fixed, 1))
+        cad_write_word(mut w, if repeat { 0 } else { count })
+        if !repeat {
+            for k in 0..count { cad_write_number(mut w, note.heights.get_cloned(k) ?? 0.0) }
+        }
+    }
+}

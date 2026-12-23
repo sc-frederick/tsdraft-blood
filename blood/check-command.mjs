@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDrawing, toDXF, toSVG } from "../src/index.ts";
+import { createDrawing, lint, toDXF, toSVG } from "../src/index.ts";
 import permit from "../examples/plan-set/set.ts";
 import { checkDrawingRead } from "./check-drawing-read.mjs";
 
@@ -26,6 +26,21 @@ function run(args, input = "", expected = 0) {
 
   return stdout;
 }
+
+const modern = createDrawing().line([0, 1], [4, 3], { id: "base" }).build();
+const json = JSON.stringify(modern);
+assert.equal(run(["check", "-"], json), "");
+assert.deepEqual(JSON.parse(run(["lint", "-"], json)), lint(modern));
+assert.equal(run(["write", "-"], json), toDXF(modern));
+const broken = { ...modern, entities: [{ ...modern.entities[0], layer: "ABSENT" }] };
+const badModel = JSON.stringify(broken);
+assert.equal(run(["shape", "-"], badModel), "");
+run(["check", "-"], badModel, 1);
+run(["write", "-"], badModel, 1);
+const diagnosed = spawnSync(binary, ["lint", "-"], { input: badModel, encoding: "utf8" });
+assert.equal(diagnosed.status, 1);
+assert.equal(diagnosed.stderr, "");
+assert.deepEqual(JSON.parse(diagnosed.stdout), lint(broken));
 
 const plate = createDrawing({ dxf: "R12" });
 
@@ -145,7 +160,7 @@ for (const invalid of [
   input.replace('"format":0', '"format":1,"format":0'),
   input.replace('"color":255', '"color":256'),
   input.replace('"layer":"G-1"', '"layer":"missing"'),
-  input.replace('"dxf":"R12"', '"dxf":"R2018"'),
+  input.replace('"dxf":"R12"', '"dxf":"R2013"'),
   input.replace('"kind":"arc"', '"kind":"ellipse"'),
   input.replace('"radius":2.54', '"radius":0'),
   input.replace('"closed":true', '"closed":true,"width":1'),

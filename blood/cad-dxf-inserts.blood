@@ -1,0 +1,95 @@
+namespace tsdraft
+
+priv fn cad_rounded(p: GeoPoint) -> GeoPoint {
+    GeoPoint { x: cad_round(p.x), y: cad_round(p.y) }
+}
+
+// ATTDEF is in block coordinates. ATTRIB is already transformed, using
+// the rounded insert and definition as CAD will read them.
+priv fn cad_place(mut t: CadText, matrix: CadMatrix) fails { DrawingError } {
+    let m = matrix
+    if m.a*m.d - m.b*m.c < 0.0 {
+        t.mirror = true
+        m.a = -m.a
+        m.c = -m.c
+        m.x = -m.x
+    }
+    t.at = cad_map(m, cad_rounded(t.at))
+    let dir = geo_direction(cad_round(t.angle) * std.f64.PI / 180.0)
+    let slant = (cad_round(t.slant) * std.f64.PI / 180.0).tan()
+    let x = m.a * dir.x + m.c * dir.y
+    let y = m.b * dir.x + m.d * dir.y
+    let u = slant * dir.x - dir.y
+    let v = slant * dir.y + dir.x
+    let dx = m.a*u + m.c*v
+    let dy = m.b*u + m.d*v
+    let scale = std.f64.max(x.abs(), y.abs())
+    if scale == 0.0 { fail drawing_error("Collapsed attribute baseline") }
+    let length = ((x/scale)*(x/scale) + (y/scale)*(y/scale)).sqrt() * scale
+    let rise = (x*dy - y*dx) / length
+    let run = (x*dx + y*dy) / length
+    t.height = cad_round(t.height) * rise
+    t.angle = geo_angle(y, x) * 180.0 / std.f64.PI
+    t.width = cad_round(t.width) * length / rise
+    t.slant = geo_angle(run, rise) * 180.0 / std.f64.PI
+    cad_positive(t.height, "attribute height")?
+    cad_positive(t.width, "attribute width factor")?
+}
+
+priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.json.DocNode,
+    id: str, mut space: CadSpace) fails { DrawingError } {
+    let name = cad_str(e, "block")
+    let .Some(i) = p.by_name.get_cloned(author_key(name)) else { fail drawing_error("Unknown block $name") }
+    let b = p.blocks[i]
+    let cursor = b.cursor
+    let list = cad_field(root, if b.xref { "xrefs" } else { "blocks" })
+    let .Some(block) = cursor.next(list) else { fail drawing_error("Missing block $name") }
+    let at = cad_point(e, "at")
+    let scale = cad_point(e, "scale", 1.0)
+    let angle = cad_num(e, "rotation")
+    cad_positive(scale.x.abs(), "insert X scale")?
+    cad_positive(scale.y.abs(), "insert Y scale")?
+    let count = cad_count(block, "attributes")
+    cad_write_byte(mut w, cad_flag(scale.x != 1.0, 1) | cad_flag(scale.y != 1.0, 2) | cad_flag(angle != 0.0, 4))
+    cad_write_word(mut w, count)
+    cad_write_name(mut w, name)
+    cad_write_point(mut w, at)
+    if scale.x != 1.0 { cad_write_number(mut w, scale.x) }
+    if scale.y != 1.0 { cad_write_number(mut w, scale.y) }
+    if angle != 0.0 { cad_write_number(mut w, angle) }
+    let values: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if e.get("attributes") is .Some(set) {
+        let fields = set.fields()
+        while fields.next(set) is .Some(f) {
+            values.insert(f.key_str(), f.value.as_str() ?? "")
+        }
+    }
+    let matrix = cad_matrix(at, scale, angle, b.base)
+    let placed = cad_matrix(cad_rounded(at), cad_rounded(scale), cad_round(angle), cad_rounded(b.base))
+    let attrs = cad_empty()
+    let defs = cad_field(block, "attributes")
+    let it = defs.elems()
+    let used: u64 = 0
+    while it.next(defs) is .Some(d) {
+        if cad_str(d, "kind", "text") != "text" { fail drawing_error("Native R2018 does not yet support paragraph attributes") }
+        let tag = cad_str(d, "tag")
+        let value = if values.get_cloned(tag) is .Some(v) { used += 1; v } else { cad_str(d, "value") }
+        let t = cad_text(d, p, move value)?
+        if space.nested {
+            cad_text_bounds(t, p, CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }, mut attrs)
+        } else { cad_text_bounds(t, p, matrix, mut space.box) }
+        cad_place(mut t, placed)?
+        cad_write_name(mut w, cad_str(d, "layer"))
+        cad_write_string(mut w, tag)
+        cad_write_text_fields(mut w, t, p)
+        if !id.is_empty() { cad_write_claim(mut w, cad_attribute_handle("attrib:", id, tag)) }
+        w.capacity += 384
+        cad_write_check(w)?
+    }
+    if used != values.len() { fail drawing_error("Unknown attribute of block $name") }
+    if count > 0 {
+        if id.is_empty() { w.seed += count + 1 }
+        else { cad_write_claim(mut w, cad_hash("attrib-end:", id)) }
+    }
+    space.children.push(CadInsert { index: i, matrix, attrs })
+}

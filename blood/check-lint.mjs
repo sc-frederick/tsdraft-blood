@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { DrawingError, fromJSON, lint } from "../src/index.ts";
+import { lintAPI } from "./lint.mjs";
+
+const zero = { name: "0", color: 7 };
+const point = [0, 0];
+const drawing = { format: 0, units: "in", dxf: "R2018", layers: [zero], entities: [] };
+const line = { kind: "line", layer: "0", from: point, to: [4, 3] };
+const circle = { kind: "circle", layer: "0", center: point, radius: 1 };
+const insert = { kind: "insert", layer: "0", block: "BORE", at: point };
+const style = {
+  name: "SHOP",
+  textHeight: 0.125,
+  arrowSize: 0.1,
+  extensionOffset: 0.04,
+  extensionBeyond: 0.08,
+  textGap: 0.04,
+  precision: 3,
+};
+const dimension = {
+  kind: "linear-dimension",
+  style: "SHOP",
+  layer: "NOTES",
+  from: [0, 0.25],
+  to: [8, 0.25],
+  line: [0, -0.5],
+};
+const leader = {
+  kind: "leader",
+  style: "NOTE",
+  layer: "NOTES",
+  at: [1.5, 4.5],
+  text: ["4X DIA 0.250 THRU"],
+  shafts: [[[0.575, 3.6]]],
+};
+const view = {
+  id: "front",
+  layer: "WINDOW",
+  corner: [0.5, 1.25],
+  width: 10,
+  height: 6.75,
+  center: [4, 2],
+  ratio: 1,
+};
+const sheet = {
+  name: "M-01",
+  paper: "ANSI A",
+  plotStyle: "monochrome.ctb",
+  viewports: [view],
+  entities: [
+    {
+      kind: "text",
+      layer: "0",
+      height: 0.2,
+      at: [0.5, 0.53],
+      rotation: 0,
+      value: "MOUNTING PLATE",
+    },
+  ],
+};
+const plate = {
+  ...drawing,
+  layers: [
+    zero,
+    { name: "STEEL", color: 3, lineweight: 0.35 },
+    { name: "NOTES", color: 2 },
+    { name: "WINDOW", color: 7, plot: false },
+  ],
+  dimensionStyles: [style],
+  leaderStyles: [{ name: "NOTE", textHeight: 0.125, arrowSize: 0.1, landing: 0.25, gap: 0.05 }],
+  blocks: [{ name: "BORE", entities: [{ ...circle, radius: 0.125 }] }],
+  entities: [
+    {
+      kind: "polyline",
+      layer: "STEEL",
+      closed: true,
+      points: [point, [8, 0], [8, 4], [0, 4]],
+      bulges: [0.1, 0, 0, 0],
+    },
+    ...[
+      [0.5, 0.5],
+      [0.5, 3.5],
+      [7.5, 0.5],
+      [7.5, 3.5],
+    ].map((at) => ({ ...insert, layer: "STEEL", at })),
+    dimension,
+    leader,
+  ],
+  layouts: [sheet],
+};
+
+export function* lintCases() {
+  yield drawing;
+  yield plate;
+  yield { ...plate, dxf: "R12" };
+  yield {
+    ...drawing,
+    units: "bad",
+    layers: [],
+    pointStyle: { figure: "bad", size: -1 },
+    underlayFrame: 1,
+  };
+  yield {
+    ...drawing,
+    layers: [
+      { ...zero, frozen: true },
+      { name: "Straße", color: 7 },
+      { name: "STRASSE", color: 0 },
+      { name: "strasse", color: 4 },
+    ],
+    entities: [
+      { ...line, layer: "unknown", id: "Run" },
+      { ...circle, id: "RUN", radius: -1 },
+    ],
+  };
+  yield {
+    ...drawing,
+    blocks: [
+      { name: "BORE", entities: [{ ...insert, block: "B" }] },
+      { name: "B", entities: [insert] },
+    ],
+    xrefs: [{ name: "site", path: "survey.dxf" }],
+  };
+  yield {
+    ...drawing,
+    blocks: [
+      {
+        name: "A",
+        entities: [line],
+        attributes: [{ tag: "NUM", layer: "0", value: "42", at: point, rotation: 0, height: 1 }],
+      },
+    ],
+    entities: [
+      { ...insert, block: "a", id: "part", attributes: { NUM: "1", UNUSED: "%%" } },
+      insert,
+    ],
+  };
+  yield {
+    ...drawing,
+    linetypes: [{ name: "Dash", description: "", pattern: [0.5, -0.25] }],
+    textStyles: [{ name: "Note", font: "Arial" }],
+    entities: [
+      {
+        ...sheet.entities[0],
+        style: "note",
+        value: "%% \\P",
+        align: "middle",
+        valign: "top",
+        linetype: "dash",
+      },
+    ],
+  };
+  for (const dxf of ["R2018", "R12"]) {
+    yield {
+      ...drawing,
+      dxf,
+      linetypeScale: 0,
+      layers: [{ ...zero, locked: true, lineweight: 0.32, linetype: "ByLayer" }],
+      entities: [
+        {
+          ...line,
+          from: [4, 3],
+          id: "bad id",
+          lineweight: "Default",
+          color: [255, 255, 256],
+          transparency: 91,
+        },
+        { ...line, to: [1e-9, 0], linetype: "bad", linetypeScale: 0 },
+        { kind: "arc", layer: "0", center: point, radius: 1, startAngle: 1e-8, endAngle: 0 },
+        { kind: "ellipse", layer: "0", center: point, majorAxis: point, ratio: 0 },
+        {
+          kind: "polyline",
+          layer: "0",
+          points: [point, point],
+          closed: false,
+          width: -1,
+          bulges: [],
+          widths: [[0, -1]],
+        },
+      ],
+    };
+  }
+  yield {
+    ...drawing,
+    layouts: [
+      { ...sheet, viewports: [view, { ...view, ratio: 0 }] },
+      { ...sheet, name: "m-01" },
+    ],
+  };
+  yield { ...drawing, entities: [dimension, leader] };
+  yield {
+    ...plate,
+    entities: [
+      { ...dimension, to: dimension.from },
+      { ...dimension, to: [0.01, 0] },
+      { ...leader, shafts: [] },
+    ],
+    layouts: [],
+  };
+  yield {
+    ...drawing,
+    dimensionStyles: [
+      { ...style, textStyle: "absent", prefix: "%%" },
+      { ...style, precision: -1 },
+    ],
+  };
+  const image = {
+    kind: "image",
+    path: "ref/a.png",
+    pixels: [64, 32],
+    at: point,
+    width: 2,
+    height: 1,
+    layer: "0",
+  };
+  const paragraph = {
+    kind: "paragraph",
+    at: point,
+    height: 0.1,
+    width: 3,
+    rotation: 0,
+    layer: "0",
+    value: "A\\PB\\N",
+  };
+  const tri = [point, [1, 0], [0, 1]];
+  const spline = { kind: "spline", layer: "0" };
+  yield {
+    ...drawing,
+    entities: [
+      { kind: "hatch", layer: "0", loops: [{ points: tri }, { points: [point, point] }] },
+      { kind: "wipeout", layer: "0", points: [point, [1, 1], [1, 0], [0, 1]] },
+      { ...spline, fitPoints: tri, closed: true },
+      { ...spline, fitPoints: [point, point], startTangent: point },
+      { ...spline, controlPoints: tri, degree: 2, knots: [0, 0, 0, 1, 1, 1], closed: true },
+      { ...spline, controlPoints: tri, degree: 2, knots: [0, 0, 1, 0, 0, 0], weights: [0, 1, 2] },
+      image,
+      { ...image, path: "ref\\a.png", pixels: [32, 32], invertClip: true },
+      {
+        kind: "underlay",
+        path: "../doc.pdf",
+        page: "0",
+        pageSize: [8.5, 11],
+        at: point,
+        layer: "0",
+        fade: 81,
+      },
+      paragraph,
+      { ...paragraph, value: "a\nb", mask: true, columns: { height: 1, count: 2 } },
+    ],
+  };
+  const note = { layer: "0", style: "SHOP" };
+  yield {
+    ...drawing,
+    dimensionStyles: [style],
+    entities: [
+      { ...note, kind: "radius-dimension", center: point, point },
+      { ...note, kind: "diameter-dimension", center: point, point: [2, 1] },
+      {
+        ...note,
+        kind: "ordinate-dimension",
+        axis: "x",
+        origin: point,
+        feature: point,
+        leaderEnd: [2, 1],
+      },
+      { ...dimension, angle: 30, layer: "0", textBelow: "SLOT" },
+    ],
+  };
+  yield {
+    ...drawing,
+    xrefs: [{ name: "Map", path: "map.dwg" }],
+    entities: [line, { ...insert, block: "map" }],
+    layouts: [
+      {
+        ...sheet,
+        viewports: [{ ...view, layer: "0", twist: 12, frozenLayers: ["map|Roads"] }],
+        links: [
+          { at: "lost", layout: "X" },
+          { at: [0, 0, 2, 1], layout: "M-01", view: [3, 0, 1, 0] },
+        ],
+      },
+    ],
+  };
+  yield { ...drawing, blocks: [{ name: "BORE", entities: [insert] }], entities: [insert] };
+}
+
+function read(readJSON, json) {
+  try {
+    return readJSON(json);
+  } catch (error) {
+    assert.ok(error instanceof DrawingError);
+    return error.diagnostics;
+  }
+}
+
+export function checkLint(engine) {
+  for (const value of lintCases()) {
+    const json = JSON.stringify(value);
+    assert.deepStrictEqual(engine.lintJSON(json), lint(value));
+    assert.deepStrictEqual(read(engine.fromJSON, json), read(fromJSON, json));
+  }
+  const fallback = lintAPI(() => undefined);
+  const json = JSON.stringify(plate);
+  assert.deepStrictEqual(fallback.fromJSON(json), plate);
+  assert.deepStrictEqual(fallback.lintJSON(json), lint(plate));
+  const unsupported = { ...drawing, entities: [{ kind: "unknown" }] };
+  assert.deepStrictEqual(engine.lintJSON(JSON.stringify(unsupported)), lint(unsupported));
+  const noCall = lintAPI(() => assert.fail("object passed through the byte adapter"));
+  const proxy = new Proxy(drawing, {
+    get(target, key) {
+      assert.notEqual(key, "toJSON");
+      return Reflect.get(target, key);
+    },
+  });
+  assert.deepStrictEqual(noCall.lintJSON(proxy), lint(proxy));
+  assert.equal(noCall.fromJSON(drawing), drawing);
+  assert.deepStrictEqual(
+    noCall.lintJSON(JSON.stringify(plate), { version: "R12" }),
+    lint(plate, { version: "R12" }),
+  );
+}

@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 node generate-model.mjs --check
 node generate-builder.mjs --check
 node generate-page.mjs --check
+node generate-rules.mjs --check
 blood test
 blood test --engine native
 blood check
@@ -12,5 +13,7 @@ blood lint
 blood build tsdraft.author.main --dev -o dist/author
 node check-builder.mjs
 node check-command.mjs
+dist/author > dist/plate.json
+node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json
 node check-compression.mjs
 node check-engine.mjs

@@ -1,0 +1,232 @@
+namespace tsdraft
+
+priv struct RuleName {
+    priv key: str,
+    priv audit: str,
+    priv layout: str,
+    priv rejected: u64 = 0,
+    priv invalid: bool = false,
+    priv count: u64 = 0,
+}
+
+priv fn rule_hex4(start: u64) -> u64 {
+    let v: u64 = 0
+    for i in start..start + 4 {
+        let b = RULE_CHAR_INDEX.byte(i)
+        v = 16 * v + (if b <= 57 { b - 48 } else { b - 87 }).to_u64()
+    }
+    v
+}
+
+// CAD lookup, AUDIT and layout names have three distinct case mappings.
+// The sparse index points to UTF-8 substrings, not language case conversions.
+priv fn rule_name(name: str, mut log: LintLog) -> RuleName {
+    let out = RuleName { key: "", audit: "", layout: "" }
+    if name.len() > 4096 { log.complete = false; return out }
+    for c in name.chars() {
+        out.count += 1
+        if c < 32 || c == 127 || c > 65535 { out.invalid = true }
+        if c < 128 {
+            let lower = std.text.from_scalar(std.text.ascii_lower(c.to_u8()).to_u32())
+            out.key.push(lower)
+            out.audit.push(lower)
+            out.layout.push(lower)
+            continue
+        }
+        let raw = std.text.from_scalar(c)
+        let lo: u64 = 0
+        let hi = RULE_CHAR_INDEX.len() / 12
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rule_hex4(mid * 12) < c.to_u64() { lo = mid + 1 }
+            else { hi = mid }
+        }
+        let pos = lo * 12
+        if pos >= RULE_CHAR_INDEX.len() || rule_hex4(pos) != c.to_u64() {
+            out.key.push(raw)
+            out.audit.push(raw)
+            out.layout.push(raw)
+            continue
+        }
+        let flags = RULE_CHAR_INDEX.byte(pos + 11) - 48
+        if flags >= 2 { log.complete = false }
+        if flags % 2 == 1 && out.rejected == 0 { out.rejected = c.to_u64() }
+        let start = rule_hex4(pos + 4)
+        for i in 0..3 {
+            let end = start + (RULE_CHAR_INDEX.byte(pos + 8 + i) - 48).to_u64()
+            let value = if end == start { raw[0..raw.len()] } else { RULE_CHAR_DATA[start..end] }
+            if i == 0 { out.key.push(value) }
+            else if i == 1 { out.audit.push(value) }
+            else { out.layout.push(value) }
+            start = end
+        }
+    }
+    out
+}
+
+priv fn rule_forbidden(name: str, chars: str) -> bool {
+    for i in 0..name.len() {
+        for j in 0..chars.len() {
+            if name.byte(i) == chars.byte(j) { return true }
+        }
+    }
+    false
+}
+
+priv fn rule_name_problem(name: str, k: RuleName, errors: [str], r12: bool) -> str {
+    if name.is_empty() { return errors[0].clone() }
+    if k.invalid || rule_forbidden(name, "<>/\\\":;?*|=\u{60}^,") { return errors[1].clone() }
+    if k.rejected > 0 { return "${errors[4]}U+${std.text.fmt_hex_u64_upper(k.rejected, 4)}" }
+    if name.starts_with(" ") || name.ends_with(" ") { return errors[2].clone() }
+    if k.count > 255 { return errors[3].clone() }
+    if r12 {
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 36 && b != 45 && b != 95 {
+                return RULE_R12CHARS
+            }
+        }
+        if name.len() > 31 { return RULE_R12LENGTH }
+    }
+    ""
+}
+
+priv fn rule_text(value: str) -> str {
+    let astral = false
+    let private_use = false
+    for c in value.chars() {
+        if c < 32 || c == 127 { return RULE_CONTROL }
+        if c > 65535 { astral = true }
+        if c >= 0xe800 && c <= 0xe8ff { private_use = true }
+    }
+    if astral { return RULE_ASTRAL }
+    if private_use { return RULE_PRIVATE }
+    ""
+}
+
+priv fn rule_weight(v: std.json.DocNode, of: str, r12: bool) -> str {
+    let message = if of == "layer" { RULE_LAYER_WEIGHT } else if of == "entity" { RULE_ENTITY_WEIGHT } else { RULE_WEIGHT }
+    let name = v.as_str() ?? ""
+    if v.as_f64() is .Some(x) {
+        if !(for w in RULE_WEIGHTS { if w == x { break true } } else { false }) {
+            return "Received ${model_number(x)} mm. $message"
+        }
+    } else if of == "dimension" || (name != "Default" && (of != "entity" || (name != "ByLayer" && name != "ByBlock"))) {
+        return message
+    }
+    if r12 && of == "layer" && name != "Default" { return RULE_R12_LINEWEIGHTS }
+    if r12 && of == "entity" && name != "ByLayer" { return RULE_R12_ENTITY_STYLE }
+    ""
+}
+
+priv fn rule_id(id: str) -> str {
+    if id.is_empty() { return RULE_EMPTY_ID }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 46 && b != 45 && b != 95 {
+            return RULE_ID_CHARS
+        }
+    }
+    if id.len() > 64 { return RULE_ID_LENGTH }
+    ""
+}
+
+priv fn lint_claim(key: str, what: str, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    let h = r18_folded(r18_hash(0xcbf29ce484222325, key, false))
+    if index.handles.get_view(h) is .Some(first) {
+        let hex = std.text.fmt_hex_u64_upper(h, 14)
+        if what.starts_with("the id ") && first.starts_with("the id ") {
+            lint_error(mut log, at, "id-handle", "The ids ${first[7..first.len()]} and ${what[7..what.len()]} give the same handle, $hex. An entity's handle comes from its id, and the leading CAD app discards a drawing in which two objects have one handle. Change this id")
+        } else {
+            lint_error(mut log, at, "id-handle", "$what and $first give the same handle, $hex. The leading CAD app discards a drawing in which two objects have one handle. Rename one of them")
+        }
+    } else {
+        if index.handles.len() >= 100000 { log.complete = false; return }
+        index.handles.insert(h, what.clone())
+    }
+}
+
+priv fn lint_id(at: LintAt, mut index: LintIndex, mut log: LintLog) -> bool {
+    let .Some(id) = at.id else { return false }
+    let problem = rule_id(id)
+    if !problem.is_empty() { lint_error(mut log, at, "id", problem); return false }
+    let key = std.text.ascii_lower_str(id)
+    let shown = std.json.encode(id)
+    if index.names.get_view("id/$key") is .Some(first) {
+        let as_name = if first == id { "" } else { ", as ${std.json.encode(first)}" }
+        lint_error(mut log, at, "duplicate-id", "The id $shown is already used$as_name. An id names one entity, and ids are compared without regard to case")
+        return false
+    }
+    index.names.insert("id/$key", id.clone())
+    lint_claim(key, "the id $shown", at, mut index, mut log)
+    true
+}
+
+priv fn lint_layer_ref(name: str, index: LintIndex, mut log: LintLog) -> str {
+    let k = rule_name(name, mut log)
+    if index.names.contains("layer/${k.key}") { return "" }
+    let problem = "layer ${std.json.encode(name)} is not defined"
+    if index.names.get_view("audit/layer/${k.audit}") is .Some(first) {
+        if !first.is_empty() {
+            problem.push(". The leading CAD app does not take it for layer ${std.json.encode(first)}: it would add a layer, and its AUDIT would report a duplicate name")
+        }
+    }
+    problem
+}
+
+priv fn rule_builtin(key: str) -> bool {
+    key == "bylayer" || key == "byblock" || key == "continuous"
+}
+
+priv fn lint_line_ref(n: std.json.DocNode, at: LintAt, layer: bool, index: LintIndex, mut log: LintLog) {
+    if n.get("linetype").is_none() { return }
+    let name = lint_str(n, "linetype")
+    let k = rule_name(name, mut log)
+    if index.r12 {
+        if layer && k.key != "continuous" { lint_error(mut log, at, "linetype", RULE_R12_LINETYPES) }
+        if !layer && k.key != "bylayer" { lint_error(mut log, at, "linetype", RULE_R12_ENTITY_STYLE) }
+        return
+    }
+    let problem = rule_name_problem(name, k, RULE_LINE_NAME, false)
+    if !problem.is_empty() {
+        lint_error(mut log, at, "undefined-linetype", "Linetype ${std.json.encode(name)}: $problem")
+    } else if !rule_builtin(k.key) && !index.names.contains("linetype/${k.key}") {
+        lint_error(mut log, at, "undefined-linetype", "Linetype ${std.json.encode(name)} is not defined, and the leading CAD app discards a drawing that uses a linetype it does not have")
+    }
+    if layer && (k.key == "bylayer" || k.key == "byblock") { lint_error(mut log, at, "linetype", RULE_LAYER_LINETYPE) }
+}
+
+priv fn rule_linetype(n: std.json.DocNode, name: str, k: RuleName) -> str {
+    let problem = rule_name_problem(name, k, RULE_LINE_NAME, false)
+    if !problem.is_empty() { return problem }
+    if rule_builtin(k.key) { return RULE_BUILTIN }
+    let description = lint_str(n, "description")
+    let error = rule_text(description)
+    if !error.is_empty() { return "its description: $error" }
+    let count: u64 = 0
+    for _ in description.chars() { count += 1 }
+    if count > 249 { return RULE_DESCRIPTION }
+    let .Some(pattern) = n.get("pattern") else { return RULE_PATTERN_COUNT }
+    if pattern.len() == 1 || pattern.len() > 12 { return RULE_PATTERN_COUNT }
+    let lengths = pattern.elems()
+    let total = 0.0
+    while lengths.next(pattern) is .Some(v) {
+        let x = v.as_f64() ?? 0.0
+        if x != 0.0 && lint_written(x) == 0.0 { return RULE_PATTERN_ZERO }
+        if x.abs() >= 1e100 { return "its pattern: $RULE_LARGE" }
+        total += lint_written(x).abs()
+    }
+    if total >= 1e100 { return RULE_PATTERN_TOTAL }
+    ""
+}
+
+priv fn rule_text_style(n: std.json.DocNode, name: str, k: RuleName) -> str {
+    let problem = rule_name_problem(name, k, RULE_TEXT_NAME, false)
+    if !problem.is_empty() { return problem }
+    if k.key == "standard" { return RULE_STANDARD }
+    if !lint_has(RULE_FONTS, lint_str(n, "font")) { return RULE_FONT }
+    let factor = lint_written(lint_num(n, "widthFactor", 1.0))
+    if factor < 0.01 || factor > 100.0 { return RULE_FACTOR }
+    if lint_written(lint_num(n, "obliqueAngle", 0.0)).abs() > 85.0 { return RULE_OBLIQUE }
+    ""
+}

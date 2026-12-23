@@ -1,0 +1,329 @@
+namespace tsdraft
+
+priv struct CadPlan {
+    priv units: u8,
+    priv leaders: std.BTreeMap<str, std.json.DocElems>,
+    priv dims: std.BTreeMap<str, std.json.DocElems>,
+    priv patterns: std.BTreeMap<str, std.json.DocElems>,
+    priv ticks: Vec<str> = [],
+    priv picture_index: std.BTreeMap<str, u64>,
+    priv pictures: Vec<CadPicture> = [],
+    priv picture_data: std.bytes.Bytes,
+    priv first_style: u64 = 0,
+    priv shapes: Vec<str> = [],
+    priv shape_index: std.BTreeMap<str, u64>,
+    priv by_block: str = "",
+    priv sheets: Vec<CadSheet>,
+    priv blocks: Vec<CadBlock>,
+    priv by_name: std.BTreeMap<str, u64>,
+    priv styles: Vec<CadStyle>,
+    priv faces: Vec<std.bytes.Bytes>,
+    priv style_index: std.BTreeMap<str, u64>,
+    priv layers: std.BTreeMap<str, str>,
+    priv lines: std.BTreeSet<str>,
+    priv retain: bool = false,
+}
+
+priv struct CadBlock {
+    priv name: str,
+    priv record: str,
+    priv begin: str,
+    priv end: str,
+    priv base: GeoPoint,
+    priv cursor: std.json.DocElems,
+    priv xref: bool,
+}
+
+priv fn cad_plan(root: std.json.DocNode, mut w: CadFile) -> CadPlan fails { DrawingError } {
+    let p = CadPlan { patterns: cad_index(root, "patterns")?, shape_index: std.BTreeMap.new(), dims: cad_index(root, "dimensionStyles")?, picture_index: std.BTreeMap.new(), picture_data: std.bytes.Bytes.new(), leaders: cad_index(root, "leaderStyles")?, units: cad_units(root)?, sheets: [], blocks: [], by_name: std.BTreeMap.new(),
+        styles: [], faces: [], style_index: std.BTreeMap.new(), layers: std.BTreeMap.new(), lines: std.BTreeSet.new() }
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    while sheets.next(layouts) is .Some(s) {
+        let name = cad_str(s, "name")
+        if !seen.insert(author_record_key("layouts", name)) { fail drawing_error("Duplicate layout $name") }
+        p.sheets.push(cad_sheet(s, p.sheets.len(), mut w)?)
+    }
+    for key in ["blocks", "xrefs"] {
+        let blocks = cad_field(root, key)
+        let it = blocks.elems()
+        loop {
+            let cursor = it
+            let .Some(b) = it.next(blocks) else { break }
+            let name = cad_str(b, "name")
+            let k = author_key(name)
+            if name.is_empty() || p.by_name.contains(k) { fail drawing_error("Missing or duplicate block name $name") }
+            p.by_name.insert(move k, p.blocks.len())
+            let block = CadBlock { name: name.clone(), record: cad_hash("block:", name), begin: cad_hash("block-begin:", name),
+                end: cad_hash("block-end:", name), base: cad_point(b, "base"), cursor, xref: key == "xrefs" }
+            cad_write_claim(mut w, block.record)
+            cad_write_claim(mut w, block.begin)
+            cad_write_claim(mut w, block.end)
+            p.blocks.push(move block)
+        }
+    }
+    p
+}
+
+priv fn cad_write_table(mut w: CadFile, kind: str, handle: str, count: u64) {
+    cad_write_byte(mut w, 34)
+    cad_write_name(mut w, kind)
+    cad_write_name(mut w, handle)
+    cad_write_word(mut w, count)
+    cad_write_byte(mut w, cad_flag(kind == "DIMSTYLE", 1))
+    w.capacity += 128
+}
+
+priv fn cad_write_record(mut w: CadFile, kind: str, handle: str, owner: str, class_name: str, name: str, flags: u64 = 0) {
+    cad_write_byte(mut w, 35)
+    cad_write_name(mut w, kind)
+    cad_write_byte(mut w, cad_flag(kind == "DIMSTYLE", 1))
+    cad_write_name(mut w, handle)
+    cad_write_name(mut w, owner)
+    cad_write_name(mut w, "AcDb${class_name}TableRecord")
+    cad_write_name(mut w, name)
+    cad_write_word(mut w, flags)
+    w.capacity += 192
+}
+
+priv fn cad_write_active(mut w: CadFile, active: str, table: str, box: GeoBox) {
+    let height = std.f64.max(1.0, std.f64.max(box.high.y - box.low.y, (box.high.x - box.low.x) / 1.6)) * 1.1
+    cad_write_table(mut w, "VPORT", table, 1)
+    cad_write_record(mut w, "VPORT", active, table, "Viewport", "*Active")
+    for code in [10u64, 20] { cad_write_field(mut w, code, 0.0) }
+    for code in [11u64, 21] { cad_write_field(mut w, code, 1.0) }
+    cad_write_field(mut w, 12, (box.low.x + box.high.x) / 2.0)
+    cad_write_field(mut w, 22, (box.low.y + box.high.y) / 2.0)
+    for code in [13u64, 23] { cad_write_field(mut w, code, 0.0) }
+    for code in [14u64, 24, 15, 25] { cad_write_field(mut w, code, 0.5) }
+    cad_write_field(mut w, 16, 0.0)
+    cad_write_field(mut w, 26, 0.0)
+    cad_write_field(mut w, 36, 1.0)
+    for code in [17u64, 27, 37] { cad_write_field(mut w, code, 0.0) }
+    cad_write_field(mut w, 40, cad_readable(height))
+    cad_write_field(mut w, 41, 1.6)
+    cad_write_field(mut w, 42, 50.0)
+    for code in [43u64, 44, 50, 51, 71] { cad_write_field(mut w, code, 0.0) }
+    cad_write_field(mut w, 72, 1000.0)
+    cad_write_field(mut w, 73, 1.0)
+    cad_write_field(mut w, 74, 3.0)
+    for code in 75..79 { cad_write_field(mut w, code, 0.0) }
+    cad_write_byte(mut w, 36)
+}
+
+priv fn cad_weight(n: std.json.DocNode) -> f64 fails { DrawingError } {
+    let .Some(v) = n.get("lineweight") else { return -3.0 }
+    if v.as_f64() is .Some(x) {
+        if x < 0.0 || x > 2.11 { fail drawing_error("Invalid lineweight") }
+        return (x * 100.0).round()
+    }
+    match v.as_str() ?? "" {
+        "ByLayer" => -1.0, "ByBlock" => -2.0, "Default" => -3.0,
+        _ => { fail drawing_error("Invalid lineweight") }
+    }
+}
+
+priv fn cad_write_linetypes(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) fails { DrawingError } {
+    let count = 3 + cad_count(root, "linetypes")
+    p.by_block = cad_hex(w.seed)
+    let first = w.seed
+    w.seed += count
+    let types = cad_field(root, "linetypes")
+    let scan = types.elems()
+    while scan.next(types) is .Some(t) {
+        if cad_count(t, "marks") == 0 { continue }
+        p.first_style = w.seed
+        let marks = cad_field(t, "marks")
+        let each = marks.elems()
+        while each.next(marks) is .Some(m) {
+            if m.get("glyph").is_none() { continue }
+            let file = cad_str(m, "file")
+            let key = cad_shape_key(file)
+            if !p.shape_index.contains(key) {
+                p.shape_index.insert(move key, p.shapes.len())
+                p.shapes.push(move file)
+            }
+        }
+    }
+    let styles: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    if p.first_style > 0 {
+        styles.insert(author_key("Standard"), 0)
+        let text = cad_field(root, "textStyles")
+        let cursor = text.elems()
+        while cursor.next(text) is .Some(style) { styles.insert(author_key(cad_str(style, "name")), styles.len()) }
+        w.seed += styles.len() + p.shapes.len()
+    }
+    let table = cad_write_take(mut w)
+    cad_write_table(mut w, "LTYPE", table, count)
+    let list = cad_field(root, "linetypes")
+    let it = list.elems()
+    for i in 0..count {
+        let item = if i < 3 { root } else { it.next(list) ?? root }
+        let name = match i {
+            0 => "ByBlock", 1 => "ByLayer", 2 => "Continuous", _ => cad_str(item, "name")
+        }
+        if !p.lines.insert(author_key(name)) { fail drawing_error("Duplicate linetype $name") }
+
+        cad_write_record(mut w, "LTYPE", cad_hex(first + i), table, "Linetype", name)
+        cad_write_group(mut w, 3, if i == 2 { "Solid line" } else { cad_escape(cad_str(item, "description")) })
+        let pattern = cad_field(item, "pattern")
+        let dashes = pattern.elems()
+        let length = 0.0
+        while dashes.next(pattern) is .Some(d) { length += cad_round(d.as_f64() ?? 0.0).abs() }
+        cad_write_field(mut w, 72, 65.0)
+        cad_write_field(mut w, 73, cad_count(item, "pattern").to_f64())
+        cad_write_field(mut w, 40, length)
+        let parts = pattern.elems()
+        let marks = cad_field(item, "marks")
+        let by_dash: std.BTreeMap<u64, std.json.DocElems> = std.BTreeMap.new()
+        let scan_marks = marks.elems()
+        loop {
+            let cursor = scan_marks
+            let m = scan_marks.next(marks) ?? break
+            let pos = cad_num(m, "after", -1.0)
+            if pos < 0.0 || pos >= pattern.len().to_f64() || pos.round() != pos || by_dash.contains(pos.to_u64()) {
+                fail drawing_error("Invalid or duplicate linetype mark")
+            }
+            by_dash.insert(pos.to_u64(), cursor)
+        }
+        let after: u64 = 0
+        while parts.next(pattern) is .Some(d) {
+            cad_write_field(mut w, 49, d.as_f64() ?? 0.0)
+            let mark = by_dash.get_cloned(after)
+            after += 1
+            let .Some(cursor) = mark else { cad_write_field(mut w, 74, 0.0); continue }
+            let m = cursor.next(marks) ?? item
+            let text = m.get("text").is_some()
+            let orient = cad_str(m, "orient")
+            let flag: f64 = if text { 2.0 } else { 4.0 }
+            let index = if text {
+                styles.get_cloned(author_key(cad_str(m, "style", "Standard"))) ?? fail drawing_error("Unknown linetype text style")
+            } else {
+                let shape = p.shape_index.get_cloned(cad_shape_key(cad_str(m, "file"))) ?? fail drawing_error("Unknown linetype shape")
+                styles.len()+shape
+            }
+            let offset = cad_point(m, "offset")
+            cad_write_field(mut w, 74, flag + (if orient == "absolute" { 1.0 } else if orient == "upright" { 8.0 } else { 0.0 }))
+            cad_write_field(mut w, 75, cad_num(m, "glyph"))
+            cad_write_group(mut w, 340, cad_hex(p.first_style+index))
+            cad_write_field(mut w, 46, cad_num(m, if text { "height" } else { "scale" }))
+            cad_write_field(mut w, 50, cad_num(m, "rotation"))
+            cad_write_field(mut w, 44, offset.x)
+            cad_write_field(mut w, 45, offset.y)
+            if text { cad_write_group(mut w, 9, cad_escape(cad_str(m, "text"))) }
+        }
+    }
+    cad_write_byte(mut w, 36)
+}
+
+priv fn cad_dependent(root: std.json.DocNode, p: CadPlan) -> Vec<str> fails { DrawingError } {
+    let names: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let layouts = cad_field(root, "layouts")
+    let sheets = layouts.elems()
+    while sheets.next(layouts) is .Some(layout) {
+        let list = cad_field(layout, "viewports")
+        let views = list.elems()
+        while views.next(list) is .Some(v) {
+            let frozen = cad_field(v, "frozenLayers")
+            let layers = frozen.elems()
+            while layers.next(frozen) is .Some(layer) {
+                let name = layer.as_str() ?? ""
+                let pos = name.find("|") ?? continue
+                if !seen.insert(author_key(name)) { continue }
+                let .Some(i) = p.by_name.get_cloned(author_key(name[0..pos])) else { fail drawing_error("Unknown xref in $name") }
+                if !p.blocks[i].xref || pos + 1 == name.len() { fail drawing_error("Invalid xref layer $name") }
+                names.push("${p.blocks[i].name}${name[pos..name.len()]}")
+            }
+        }
+    }
+    names
+}
+
+priv fn cad_write_layers(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) fails { DrawingError } {
+    let extra = cad_dependent(root, p)?
+    p.retain = !extra.is_empty()
+    let first = w.seed
+    let count = cad_count(root, "layers") + extra.len()
+    w.seed += count
+    let table = cad_write_take(mut w)
+    cad_write_table(mut w, "LAYER", table, count)
+    let list = cad_field(root, "layers")
+    let i = first
+    for pass in 0..2 {
+        let it = list.elems()
+        while it.next(list) is .Some(layer) {
+            let name = cad_str(layer, "name")
+            if (name == "0") != (pass == 0) { continue }
+            let handle = cad_hex(i)
+            i += 1
+            let key = author_key(name)
+            if p.layers.contains(key) || name.is_empty() { fail drawing_error("Invalid or duplicate layer $name") }
+            p.layers.insert(move key, handle.clone())
+            let flags = cad_flag(cad_bool(layer, "frozen"), 1) | cad_flag(cad_bool(layer, "locked"), 4)
+            cad_write_record(mut w, "LAYER", handle, table, "Layer", name, flags.to_u64())
+            let color = cad_num(layer, "color")
+            if color < 1.0 || color > 255.0 || color.round() != color { fail drawing_error("Invalid layer color") }
+            cad_write_field(mut w, 62, if cad_bool(layer, "off") { -color } else { color })
+            let lt = cad_str(layer, "linetype", "Continuous")
+            if !p.lines.contains(author_key(lt)) { fail drawing_error("Unknown linetype $lt") }
+            cad_write_group(mut w, 6, lt)
+            if !cad_bool(layer, "plot", true) { cad_write_field(mut w, 290, 0.0) }
+            cad_write_field(mut w, 370, cad_weight(layer)?)
+            cad_write_group(mut w, 390, "4")
+        }
+    }
+    if !p.layers.contains("0") { fail drawing_error("Missing layer 0") }
+    for name in extra {
+        let handle = cad_hex(i)
+        i += 1
+        p.layers.insert(author_key(name), handle.clone())
+        cad_write_record(mut w, "LAYER", handle, table, "Layer", name, 48)
+        cad_write_field(mut w, 62, 7.0)
+        cad_write_group(mut w, 6, "Continuous")
+        cad_write_field(mut w, 370, -3.0)
+        cad_write_group(mut w, 390, "4")
+    }
+    cad_write_byte(mut w, 36)
+}
+
+priv fn cad_write_block_row(mut w: CadFile, table: str, name: str, record: str, layout: str, units: u8 = 0) {
+    cad_write_record(mut w, "BLOCK_RECORD", record, table, "Block", name, units.to_u64())
+    if !layout.is_empty() { cad_write_group(mut w, 340, layout) }
+    cad_write_field(mut w, 280, 1.0)
+    cad_write_field(mut w, 281, 0.0)
+}
+
+priv fn cad_write_tables(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan) fails { DrawingError } {
+    cad_write_linetypes(mut w, root, mut p)?
+    cad_write_layers(mut w, root, mut p)?
+    let standard = cad_write_styles(mut w, root, mut p)?
+    for kind in ["VIEW", "UCS"] {
+        let h = cad_write_take(mut w)
+        cad_write_table(mut w, kind, h, 0)
+        cad_write_byte(mut w, 36)
+    }
+    let app = cad_write_take(mut w)
+    let apps = cad_write_take(mut w)
+    cad_write_table(mut w, "APPID", apps, 1)
+    cad_write_record(mut w, "APPID", app, apps, "RegApp", "ACAD")
+    cad_write_byte(mut w, 36)
+    cad_dim_styles(mut w, root, mut p, standard)?
+    cad_pictures(mut w, root, mut p)?
+    let blocks = cad_write_take(mut w)
+    cad_write_table(mut w, "BLOCK_RECORD", blocks, 1 + std.num.max(1u64, p.sheets.len()) + p.blocks.len() + p.ticks.len() + p.pictures.len())
+    cad_write_block_row(mut w, blocks, "*Model_Space", "5", if p.sheets.is_empty() { "" } else { "8" })
+    if p.sheets.is_empty() { cad_write_block_row(mut w, blocks, "*Paper_Space", "6", "") }
+    for s in p.sheets { cad_write_block_row(mut w, blocks, s.block, s.record, s.layout) }
+    for b in p.blocks { cad_write_block_row(mut w, blocks, b.name, b.record, "", if b.xref { 0 } else { p.units }) }
+    for tick in p.ticks { cad_write_block_row(mut w, blocks, tick, cad_hash("block:", tick), "") }
+    for picture in p.pictures { cad_write_block_row(mut w, blocks, picture.name, picture.record, "") }
+    cad_write_byte(mut w, 36)
+    cad_write_check(w)?
+}
+
+priv fn cad_shape_key(file: str) -> str {
+    let key = std.text.ascii_lower_str(file)
+    key.strip_suffix(".shx") ?? key.clone()
+}
