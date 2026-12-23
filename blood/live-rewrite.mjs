@@ -1,11 +1,15 @@
 // The file editors read asynchronously but write synchronously. Only send
 // the standalone rewriter work it can reconstruct from the file and plan.
 // In particular, a matching digest alone says nothing about a caller's read.
+import { fileOutsideText } from "../src/dimensions.ts";
 import { editableDXF } from "../src/edit/dxf.ts";
 import { checkEdit } from "../src/edit/model.ts";
 import { additionIds } from "../src/edit/replaced.ts";
-import { isPlainRecord } from "../src/guards.ts";
+import { isPlainRecord, isString } from "../src/guards.ts";
+import { layerKey } from "../src/layers.ts";
+import { textFontOf } from "../src/text-font.ts";
 import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
+import { originalFaces } from "./paragraph-faces.mjs";
 import { rewriteBytes, rewriteFallback } from "./rewrite.mjs";
 
 const mb = 1024 * 1024;
@@ -81,17 +85,34 @@ function simpleBlock(blocks, name) {
 }
 
 function targetAllowed(s, e, blocks, dwg) {
-  if (s.kind === "viewport") return !e.kind && !e.turnedView && !e.clipBy;
+  if (e.mark) return false;
 
-  if (e.mark || !e.kind) return false;
+  if (!e.kind) {
+    if (e.turnedView || e.clipBy) return false;
+
+    return (
+      s.kind === "viewport" ||
+      (s.kind === "move" && Array.isArray(s.transform?.by) && Object.keys(s.transform).length === 1)
+    );
+  }
+
+  if (s.kind === "viewport") return false;
 
   if (s.kind === "vertices") return e.kind === "polyline";
 
   if (s.kind === "stretch") return e.kind === "line" || e.kind === "polyline";
 
-  if (s.transform?.mirror) return primitives.has(e.kind) && (dwg || e.kind !== "ellipse");
-
   if (s.kind === "change" && (s.changes?.move || s.changes?.boxHeight !== undefined)) return false;
+
+  if (s.transform?.mirror) {
+    if (primitives.has(e.kind)) return dwg || e.kind !== "ellipse";
+
+    if (dwg && (e.kind !== "insert" || e.attributes?.length)) return false;
+  } else {
+    if (e.kind === "hatch") return !e.associative;
+
+    if (e.kind === "spline") return !e.periodic && !e.weights;
+  }
 
   if (e.kind === "text") return e.startFrom === "file" && !e.align && !e.valign;
 
@@ -151,6 +172,8 @@ function statementsSupported(statements, read, blocks, dwg, remaining) {
     }
 
     if (!single.has(s?.kind) && !grouped.has(s?.kind)) return false;
+
+    if (s.transform?.mirror && !originalFaces()) return false;
     const handles = single.has(s.kind) ? [s.handle] : s.handles;
 
     if (!Array.isArray(handles) || !handles.length || handles.length > remaining) return false;
@@ -208,6 +231,77 @@ function sameAdditions(edit, read, count) {
   );
 }
 
+// A path-only edit with no change returns the host's slice of the source.
+// In particular a DXF Buffer still aliases the caller's file in that case.
+function changedPaths(statements, read) {
+  const paths = new Map();
+
+  for (const x of read.xrefs) {
+    const key = layerKey(x.name);
+    paths.set(key, paths.has(key) ? undefined : x);
+  }
+
+  let changed = false;
+
+  for (const s of statements) {
+    if (s?.kind !== "xref" || !isString(s.name) || !isString(s.changes?.path)) return false;
+    const key = layerKey(s.name);
+    const x = paths.get(key);
+
+    if (!x?.handle || !x.path || x.paths > 1 || x.name.includes("|")) return false;
+    paths.delete(key);
+
+    if (x.path !== s.changes.path) changed = true;
+  }
+
+  return changed;
+}
+
+const styleLists = new Set(["textStyles", "dimensionStyles", "leaderStyles", "tableStyles"]);
+const dxfOnly = new Set(["hatch", "spline", "image", "underlay"]);
+
+// New definitions are local to one fresh set of additions. Keep nested
+// inserts, replacements and references to dynamic states on the host.
+function definitionsSupported(definitions, blocks, fresh) {
+  let remaining = maxTargets;
+
+  for (const [field, list] of Object.entries(definitions)) {
+    if (!Array.isArray(list) || list.length > remaining) return false;
+    remaining -= list.length;
+
+    if (field === "layers") continue;
+
+    if (!fresh) return false;
+
+    // Style measurements attached by identity disappear from the plan's JSON.
+    if (field === "textStyles" && list.some(textFontOf)) return false;
+
+    if (field === "dimensionStyles" && list.some((s) => fileOutsideText.has(s))) return false;
+
+    if (styleLists.has(field)) continue;
+
+    if (field !== "blocks") return false;
+
+    for (const block of list) {
+      if (!isString(block?.name) || blocks.has(block.name) || !Array.isArray(block.entities))
+        return false;
+      const attributes = block.attributes === undefined ? [] : block.attributes;
+
+      if (!Array.isArray(attributes)) return false;
+      remaining -= block.entities.length + attributes.length;
+
+      if (
+        remaining < 0 ||
+        !block.entities.every((e) => primitives.has(e?.kind) || e?.kind === "text")
+      )
+        return false;
+      blocks.set(block.name, { attributeDefinitions: attributes });
+    }
+  }
+
+  return true;
+}
+
 function supported(edit, read, dwg) {
   if (
     !edit ||
@@ -223,20 +317,28 @@ function supported(edit, read, dwg) {
   )
     return false;
 
+  const a = edit.additions;
+
+  if (edit.statements[0]?.kind === "xref")
+    return !read.edits?.length && a === undefined && changedPaths(edit.statements, read);
+
   const blocks = new Map();
 
   for (const block of read.blocks) {
     blocks.set(block.name, blocks.has(block.name) ? undefined : block);
   }
 
-  const a = edit.additions;
   let count = 0;
 
   if (a !== undefined) {
+    const fresh = !read.edits?.length && !edit.statements.length;
+    let attributes = maxTargets;
+
     if (
       !isPlainRecord(a?.layouts) ||
       !isPlainRecord(a.definitions) ||
-      Object.keys(a.definitions).some((k) => k !== "layers")
+      !originalFaces() ||
+      !definitionsSupported(a.definitions, blocks, fresh)
     )
       return false;
 
@@ -257,11 +359,29 @@ function supported(edit, read, dwg) {
       for (const e of list) {
         if (primitives.has(e?.kind) || e?.kind === "text") continue;
 
+        if (fresh) {
+          if (!dwg && dxfOnly.has(e?.kind)) continue;
+
+          if (e?.kind === "paragraph" && !e.columns && (!e.style || e.style === "Standard"))
+            continue;
+
+          if (e?.kind === "linear-dimension" || e?.kind === "leader" || e?.kind === "table")
+            continue;
+        }
+
+        if (e?.kind !== "insert" || !simpleBlock(blocks, e.block)) return false;
+        const defs = blocks.get(e.block).attributeDefinitions;
+
+        if (!defs.length && e.attributes === undefined) continue;
+
+        if (!fresh || (e.attributes !== undefined && !isPlainRecord(e.attributes))) return false;
+        attributes -= defs.length;
+
         if (
-          e?.kind !== "insert" ||
-          e.attributes ||
-          !simpleBlock(blocks, e.block) ||
-          blocks.get(e.block).attributeDefinitions?.length !== 0
+          attributes < 0 ||
+          defs.some(
+            (d) => !d || d.kind === "paragraph" || d.paragraph || d.align || d.valign || d.constant,
+          )
         )
           return false;
       }

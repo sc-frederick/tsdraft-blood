@@ -61,6 +61,115 @@ function mixedDrawing() {
   return s.build();
 }
 
+const annotations = {
+  paragraph: (m) =>
+    m.paragraph("CHECK PIPE Ø", { at: [5, 2], height: 0.25, width: 2, id: "notes" }),
+  existingBlock: (m) => m.insert("Tag", [1, 2], { attributes: { NO: "7" } }),
+  defaults: (m) => m.insert("Tag", [1, 2]),
+  block: (m) => {
+    m.block("LABEL", {}, () => m.attribute("ID", [0, 0], { value: "A", height: 0.25 }));
+    m.insert("LABEL", [7, 5], { attributes: { ID: "7" } });
+  },
+  style: (m) => {
+    m.textStyle({ name: "SANS", font: "Arial" });
+    m.text([0, 0], "Example", { style: "SANS", height: 1 });
+  },
+  dimension: (m) => {
+    m.dimensionStyle({
+      name: "DIMS",
+      textHeight: 0.1,
+      arrowSize: 0.1,
+      extensionOffset: 0.1,
+      extensionBeyond: 0.1,
+      textGap: 0.05,
+      precision: 2,
+    });
+    m.linearDimension([0, 0], [10, 0], [0, 3], { style: "DIMS" });
+  },
+  table: (m) => {
+    m.tableStyle({ name: "SCHED", textHeight: 0.1 });
+    m.table({ style: "SCHED", at: [40, 40], columns: [2], rows: [["A"]] });
+  },
+  leader: (m) => {
+    m.leaderStyle({ name: "NOTES", textHeight: 0.1, arrowSize: 0.1, landing: 0.2, gap: 0.05 });
+    m.leader("M", { style: "NOTES", at: [10, 10], to: [5, 5] });
+  },
+};
+
+async function referencesAndCurves({ live, file, make, compare, dwg, transform }) {
+  const d = reference.createDrawing({ units: "in" });
+
+  const outline = [
+    [2, 1],
+    [11, 1],
+    [11, 9],
+    [2, 9],
+  ];
+
+  const points = [
+    [0, 0],
+    [2, 4],
+    [4, 3],
+    [5, 6],
+  ];
+
+  d.hatch(outline);
+  d.spline(points);
+  d.xref("BASE", "base.dwg", { attach: true });
+  d.xref("SURVEY", "survey.dwg");
+  d.insert("BASE", [1, 2]);
+  d.insert("SURVEY", [4, 7]);
+
+  const bytes = file(d.build());
+  const read = await live.read(bytes);
+  const [fill, spline] = read.model.entities.map((e) => e.handle);
+
+  const check = (label, fn, direct = true) =>
+    compare(live.edit, bytes, make(fn, read), read, direct, label);
+
+  for (const target of [fill, spline]) {
+    check("move " + target, (q) => q.move([target], transform));
+    check("copy " + target, (q) => q.copy([target], transform));
+    check("erase " + target, (q) => q.erase(target));
+    check("pen " + target, (q) => q.change(target, { color: 3 }));
+  }
+
+  check("new hatch", (q) => q.model((m) => m.hatch(outline)), !dwg);
+  check("new spline", (q) => q.model((m) => m.spline(points)), !dwg);
+  check(
+    "media",
+    (q) =>
+      q.model((m) => {
+        m.image("maps/aerial.png", [0, 0], { pixels: [40, 30], width: 4, id: "aerial" });
+        m.underlay("details.pdf", [4, 5], { pageSize: [12, 7], id: "detail" });
+      }),
+    !dwg,
+  );
+
+  check("repath", (q) => q.xref("base", { path: "../café/測量.dwg" }));
+  check("two paths", (q) => {
+    q.xref("BASE", { path: "base.dwg" });
+    q.xref("SURVEY", { path: "new/survey.dwg" });
+  });
+  const same = check("same path", (q) => q.xref("BASE", { path: "base.dwg" }), false);
+
+  if (!dwg) assert.equal(same.buffer, bytes.buffer);
+  check("missing xref", (q) => q.xref("NONE", { path: "new.dwg" }), false);
+  check("wrong extension", (q) => q.xref("BASE", { path: "new.dxf" }), false);
+  check(
+    "mixed plan",
+    (q) => {
+      q.xref("BASE", { path: "new.dwg" });
+      q.erase(fill);
+    },
+    false,
+  );
+  const path = read.xrefs[0].path;
+  read.xrefs[0].path = "tampered.dwg";
+  check("changed read", (q) => q.xref("BASE", { path: "new.dwg" }), false);
+  read.xrefs[0].path = path;
+}
+
 export async function checkLiveRewrite(call) {
   const small = reference.createDrawing().line([1, 2], [4, 5]).build();
 
@@ -299,6 +408,11 @@ export async function checkLiveRewrite(call) {
       q.layout("S", (m) => m.circle([2, 3], 2, { id: "c" }));
     };
 
+    const axis = [
+      [1, 2],
+      [7, 8],
+    ];
+
     const cases = {
       transform: (q) => q.move(handles, transform),
       fraction: (q) => q.move(handles, { rotate: -361.5, about: [0, 0], by: [0.1, -0.45] }),
@@ -318,14 +432,8 @@ export async function checkLiveRewrite(call) {
       },
       erase: (q) => q.erase(...handles),
       defaultPen: (q) => q.change(label, { lineweight: "Default", linetype: "ByBlock", color: 0 }),
-      mirror: (q) =>
-        q.mirror(
-          [edge, circle, arc, poly, point, ...(dwg ? [ellipse] : [])],
-          [
-            [1, 2],
-            [7, 8],
-          ],
-        ),
+      mirror: (q) => q.mirror([edge, circle, arc, poly, point, ...(dwg ? [ellipse] : [])], axis),
+      mirroredCopies: (q) => q.copy(dwg ? [pin] : [label, note, pin, tag], { mirror: axis }),
       vertices: (q) =>
         q.vertices(poly, {
           points: [
@@ -374,6 +482,7 @@ export async function checkLiveRewrite(call) {
           on: false,
           freeze: ["Notes"],
         }),
+      translateView: (q) => q.move([view], { by: [1.25, -2] }),
       thaw: (q) => q.viewport(view, { thaw: ["Notes"] }),
       frame: (q) => q.viewport(view, { corner: [2, 2], height: 5, width: 8 }),
       paper: (q) => {
@@ -392,6 +501,8 @@ export async function checkLiveRewrite(call) {
       },
     };
 
+    for (const [name, draw] of Object.entries(annotations)) cases[name] = (q) => q.model(draw);
+
     for (const [name, fn] of Object.entries(cases)) {
       const plan = make(fn);
       const snapshot = structuredClone(plan);
@@ -399,6 +510,29 @@ export async function checkLiveRewrite(call) {
       assert.deepEqual(plan, snapshot);
     }
 
+    for (const h of [pin, label, note, tag])
+      compare(
+        live.edit,
+        mixed,
+        make((q) => q.mirror([h], axis)),
+        whole,
+        !dwg || h === pin,
+        "mirror " + h,
+      );
+
+    compare(
+      write,
+      mixed,
+      make((q) =>
+        q.layout("S", (m) => {
+          annotations.block(m);
+          annotations.paragraph(m);
+        }),
+      ),
+      whole,
+    );
+
+    await referencesAndCurves({ live, file, make, compare, dwg, transform });
     compare(write, mixed, make(cases.combination), whole);
     const filtered = await live.read(mixed, { layouts: ["S"] });
     compare(live.edit, mixed, make(cases.paper), filtered, false);
@@ -441,20 +575,21 @@ export async function checkLiveRewrite(call) {
       (q) => q.move([whole.blocks[0].entities[0].handle], transform),
       (q) => q.move([attribute], transform),
       (q) => q.layer("0", { frozen: true }),
-      (q) =>
-        q.mirror(
-          [label],
-          [
-            [1, 2],
-            [7, 8],
-          ],
-        ),
+      (q) => q.move([view], transform),
       (q) => {
         q.move([edge], transform);
         q.change(edge, { color: 3 });
       },
       (q) => q.change(label, { text: { replace: ["absent", "new"] } }),
-      (q) => q.model((m) => m.paragraph("A note", { at: [1, 2], height: 1, width: 4 })),
+      (q) =>
+        q.model((m) =>
+          m.paragraph("A note", {
+            at: [1, 2],
+            height: 1,
+            width: 4,
+            columns: { count: 2, height: 2, gutter: 1 },
+          }),
+        ),
     ])
       compare(live.edit, mixed, make(fn), whole, false);
 
@@ -477,6 +612,29 @@ export async function checkLiveRewrite(call) {
     const start = attempts;
     assert.deepEqual(live.edit(bytes, getter, read), expected);
     assert.equal(observed, seen);
+    assert.equal(attempts, start);
+
+    // Even a descriptor lookup can be observable inside an attributed insert.
+    const tagged = make(cases.existingBlock);
+    const insert = tagged.additions.model[0];
+    const traps = [];
+    insert.attributes = new Proxy(insert.attributes, {
+      getOwnPropertyDescriptor(target, key) {
+        traps.push(key);
+
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      get(target, key) {
+        traps.push(key);
+
+        return target[key];
+      },
+    });
+    const taggedBytes = editor.edit(mixed, tagged, whole);
+    const recorded = traps.splice(0);
+    assert.ok(recorded.length);
+    assert.deepEqual(live.edit(mixed, tagged, whole), taggedBytes);
+    assert.deepEqual(traps, recorded);
     assert.equal(attempts, start);
 
     const alias = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
