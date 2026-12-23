@@ -61,6 +61,8 @@ pub struct DrawingBuilder {
     priv tags: Map<str, Map<str, bool>> = Map.new()
     priv model: Vec<str> = []
     priv space: AuthorSpace = AuthorSpace {}
+    // Room for the record being written. Its owner keeps a copy that fits.
+    priv draft: str = ""
 }
 
 pub fn xy(x: f64, y: f64) -> Point { Point { x, y } }
@@ -280,9 +282,28 @@ priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, v
         if !d.space.name.is_empty() { d.space.claimed.push(key.clone()) }
         if !viewport && !d.space.paper.is_empty() { d.space.ids.insert(move key, name.clone()) }
     }
-    if viewport { d.space.viewports.push(move record) }
-    else if d.space.name.is_empty() { d.model.push(move record) }
-    else { d.space.entities.push(move record) }
+    let kept = author_fitted(mut d, move record)
+    if viewport { d.space.viewports.push(move kept) }
+    else if d.space.name.is_empty() { d.model.push(move kept) }
+    else { d.space.entities.push(move kept) }
+}
+
+priv const AUTHOR_DRAFT: u64 = 4096
+
+// Records are written in one reused string. A failed one only loses the
+// room, and a long one is kept as it is.
+priv fn author_open(mut d: DrawingBuilder) -> str {
+    let out = std.mem.replace(mut d.draft, "")
+    std.text.clear(mut out)
+    out.push("{")
+    move out
+}
+
+priv fn author_fitted(mut d: DrawingBuilder, move record: str) -> str {
+    if record.len() > AUTHOR_DRAFT { return record }
+    let kept = record.clone()
+    d.draft = move record
+    move kept
 }
 
 // A failing callback discards the unfinished space and releases its ids.
@@ -324,9 +345,9 @@ pub fn DrawingBuilder.begin_block(mut d: DrawingBuilder, name: str, base: Point 
 pub fn DrawingBuilder.end_block(mut d: DrawingBuilder) fails { DrawingError } {
     if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("No open block") }
     let out = "{"
-    if !d.space.attributes.is_empty() { author_field(mut out, "attributes", author_array(d.space.attributes)) }
-    if d.space.base.x != 0.0 || d.space.base.y != 0.0 { author_field(mut out, "base", author_point(d.space.base)?) }
-    author_field(mut out, "entities", author_array(d.space.entities))
+    if !d.space.attributes.is_empty() { author_items_field(mut out, "attributes", d.space.attributes) }
+    if d.space.base.x != 0.0 || d.space.base.y != 0.0 { author_point_field(mut out, "base", d.space.base)? }
+    author_items_field(mut out, "entities", d.space.entities)
     author_field(mut out, "name", std.json.encode(d.space.name))
     out.push("}")
     let name = d.space.name.clone()
@@ -390,12 +411,12 @@ pub fn DrawingBuilder.end_layout(mut d: DrawingBuilder) fails { DrawingError } {
     author_require_sheet(d)?
     author_finish_sheet(mut d)?
     let out = "{"
-    author_field(mut out, "entities", author_array(d.space.entities))
-    if !d.space.links.is_empty() { author_field(mut out, "links", author_array(d.space.links)) }
+    author_items_field(mut out, "entities", d.space.entities)
+    if !d.space.links.is_empty() { author_items_field(mut out, "links", d.space.links) }
     author_field(mut out, "name", std.json.encode(d.space.name))
     author_field(mut out, "paper", std.json.encode(d.space.paper))
     if d.space.plot is .Some(plot) { author_field(mut out, "plotStyle", std.json.encode(plot)) }
-    author_field(mut out, "viewports", author_array(d.space.viewports))
+    author_items_field(mut out, "viewports", d.space.viewports)
     out.push("}")
     let name = d.space.name.clone()
     author_store_record(mut d, "layouts", name, move out)
@@ -420,41 +441,48 @@ priv fn author_prepare_viewport(d: DrawingBuilder, mut o: Viewport) fails { Draw
     }
 }
 
-priv fn author_table_json(d: DrawingBuilder, group: str) -> str {
-    let out = "["
+priv fn author_table_into(mut out: str, d: DrawingBuilder, group: str) {
     let prefix = "$group/"
+    let count: u64 = 0
     for key in d.records.keys_view() {
         if key.starts_with(prefix) {
-            if out.len() > 1 { out.push(",") }
+            if count == 0 { author_key_into(mut out, group); out.push("[") } else { out.push(",") }
+            count += 1
             if d.records.get_view(key) is .Some(record) { out.push(record) }
         }
     }
-    if out.len() == 1 && group != "linetypes" { return "" }
-    out.push("]")
-    move out
+    if count > 0 { out.push("]") }
+    else if group == "linetypes" { author_field(mut out, group, "[]") }
 }
 
 /// Version-zero Drawing JSON, ready for decode_model or tsdraft.fromJSON.
 pub fn DrawingBuilder.build(d: DrawingBuilder) -> str fails { DrawingError } {
     if !d.space.name.is_empty() { fail drawing_error("Close block or layout ${d.space.name} before build") }
-    let out = "{"
-    author_field(mut out, "blocks", author_table_json(d, "blocks"))
-    author_field(mut out, "dimensionStyles", author_table_json(d, "dimensionStyles"))
+    // Enough for every record and its comma, and the short fields around them.
+    let room: u64 = 1024 + d.point_style.len() + d.model.len()
+    for record in d.model { room += record.len() }
+    for key in d.records.keys_view() {
+        if d.records.get_view(key) is .Some(record) { room += record.len() + 1 }
+    }
+    let out = std.text.with_capacity(room)
+    out.push("{")
+    author_table_into(mut out, d, "blocks")
+    author_table_into(mut out, d, "dimensionStyles")
     author_field(mut out, "dxf", std.json.encode(d.dxf))
-    author_field(mut out, "entities", author_array(d.model))
+    author_items_field(mut out, "entities", d.model)
     author_field(mut out, "format", "0")
     author_field(mut out, "imageFrame", d.image_frame)
-    for group in ["layers", "layouts", "leaderStyles"] { author_field(mut out, group, author_table_json(d, group)) }
+    for group in ["layers", "layouts", "leaderStyles"] { author_table_into(mut out, d, group) }
     author_field(mut out, "linetypeScale", d.scale)
-    author_field(mut out, "linetypes", author_table_json(d, "linetypes"))
-    author_field(mut out, "patterns", author_table_json(d, "patterns"))
+    author_table_into(mut out, d, "linetypes")
+    author_table_into(mut out, d, "patterns")
     author_field(mut out, "pointStyle", d.point_style)
-    author_field(mut out, "tableStyles", author_table_json(d, "tableStyles"))
-    author_field(mut out, "textStyles", author_table_json(d, "textStyles"))
+    author_table_into(mut out, d, "tableStyles")
+    author_table_into(mut out, d, "textStyles")
     author_field(mut out, "underlayFrame", d.underlay_frame)
     author_field(mut out, "units", std.json.encode(d.units))
     author_field(mut out, "wipeoutFrame", d.wipeout_frame)
-    author_field(mut out, "xrefs", author_table_json(d, "xrefs"))
+    author_table_into(mut out, d, "xrefs")
     out.push("}")
     move out
 }

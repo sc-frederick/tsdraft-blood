@@ -77,7 +77,7 @@ priv fn canonical_sorted(n: std.json.DocNode) -> bool {
     true
 }
 
-priv fn canonical_object(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: bool) fails { DrawingError } {
+priv fn canonical_object(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: bool, mut work: CanonicalWork) fails { DrawingError } {
     let it = n.fields()
     if canonical_sorted(n) {
         let first = true
@@ -86,7 +86,7 @@ priv fn canonical_object(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: 
             first = false
             canonical_quote(mut out, f.key())
             out.push_byte(':')
-            canonical_write(mut out, f.value, unique)?
+            canonical_part(mut out, f.value, unique, mut work)?
         }
         return
     }
@@ -123,11 +123,258 @@ priv fn canonical_object(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: 
         first = false
         canonical_quote(mut out, f.key())
         out.push_byte(':')
-        canonical_write(mut out, f.value, unique)?
+        canonical_part(mut out, f.value, unique, mut work)?
     }
 }
 
+// A longer object out of order is sorted before it is written, so no more than this is moved.
+priv const CANONICAL_MOVED: u64 = 65536
+// Under this, reading each value costs no more than another way.
+priv const CANONICAL_SHORT: u64 = 48
+
+/// A member of an open object: its key in the text, and where it is in the output.
+@derive(Copy)
+priv struct CanonicalMember {
+    priv from: u32
+    priv to: u32
+    priv at: u64
+    priv end: u64 = 0
+}
+
+@derive(Copy)
+priv struct CanonicalOpen {
+    priv object: bool
+    priv first: u64
+    priv loose: bool = false
+}
+
+/// Room for canonical_text, and how much more text it may give up on.
+priv struct CanonicalWork {
+    priv spare: u64
+    priv open: Vec<CanonicalOpen> = []
+    priv members: Vec<CanonicalMember> = []
+    priv order: Vec<CanonicalMember> = []
+    priv moved: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The end of a number, and whether its spelling is one canonical_plain_number takes.
+@overflow(wrap)
+@inline(always)
+priv fn canonical_number_end(raw: [u8], start: u64) -> (u64,bool) {
+    let i = if raw[start] == '-' { start + 1 } else { start }
+    let first = i
+    let point = false
+    let plain = true
+    while i < raw.len {
+        let c = raw[i]
+        if c - '0' > 9 {
+            if c == '.' { point = true }
+            else if c == 'e' || c == 'E' || c == '+' || c == '-' { plain = false }
+            else { break }
+        }
+        i += 1
+    }
+    let size = i - first
+    if !plain || size > 16 { return (i,false) }
+    if raw[first] == '0' {
+        if size == 1 { return (i,true) }
+        // 0.0000001 is 1e-7.
+        if size > 7 && std.bytes.eq(raw[first..first + 8],b"0.000000") { return (i,false) }
+    }
+    (i,if point { raw[i - 1] != '0' } else { size <= 15 })
+}
+
+/// The end of a string past its quote, or 0 for one that holds an escape JSON.stringify may
+/// spell another way. A key takes none, since its spelling is not what it sorts by.
+@overflow(wrap)
+@inline(always)
+priv fn canonical_string_end(raw: [u8], start: u64, key: bool) -> u64 {
+    let i = start + 1
+    loop {
+        while i + 8 <= raw.len {
+            let word = std.bytes.load_u64_le(raw,i)
+            let quote = word ^ 0x2222222222222222
+            let slash = word ^ 0x5c5c5c5c5c5c5c5c
+            let hit = (((quote - 0x0101010101010101) & ~quote) | ((slash - 0x0101010101010101) & ~slash)) & 0x8080808080808080
+            if hit != 0 { i += hit.trailing_zeros() >> 3; break }
+            i += 8
+        }
+        while raw[i] != '"' && raw[i] != '\\' { i += 1 }
+        if raw[i] == '"' { return i + 1 }
+        let c = raw[i + 1]
+        if key || (c != '"' && c != '\\' && c != 'n' && c != 't' && c != 'r' && c != 'b' && c != 'f') { return 0 }
+        i += 2
+    }
+}
+
+@inline(always)
+priv fn canonical_after(last: [u8], next: [u8]) -> bool {
+    if last.len > 0 && next.len > 0 && last[0] < next[0] && next[0] < 0xee { return true }
+    dwg_before(last,next)
+}
+
+/// Puts the members of the object that just ended in order. False where a key is there twice, or
+/// there is more to move than a second look costs.
+priv fn canonical_arrange(mut out: std.bytes.Bytes, raw: [u8], first: u64, mut work: CanonicalWork) -> bool {
+    let start = work.members[first].at
+    let end = out.len()
+    if end - start > CANONICAL_MOVED { return false }
+    work.order.clear()
+    for i in first..work.members.len() {
+        let m = work.members[i]
+        // A comma parts two members.
+        m.end = if i + 1 < work.members.len() { work.members[i + 1].at - 1 } else { end }
+        work.order.push(m)
+    }
+    work.order.sort_by() { a,b =>
+        let x = raw[a.from.to_u64()..a.to.to_u64()]
+        let y = raw[b.from.to_u64()..b.to.to_u64()]
+        if canonical_after(x,y) { .Less } else if std.bytes.eq(x,y) { .Equal } else { .Greater }
+    }
+    work.moved.clear()
+    for i in 0..work.order.len() {
+        let m = work.order[i]
+        if i > 0 {
+            let before = work.order[i - 1]
+            if std.bytes.eq(raw[before.from.to_u64()..before.to.to_u64()],raw[m.from.to_u64()..m.to.to_u64()]) { return false }
+            work.moved.push_byte(',')
+        }
+        work.moved.push_bytes(out.view_range(m.at,m.end))
+    }
+    out.truncate(start)
+    out.push_bytes(work.moved.view_of())
+    true
+}
+
+/// Writes a container by its own text, less the spaces between its values. It spells again only
+/// the numbers that JavaScript would not write so, and puts the members of short objects in
+/// order. Gives raw.len where that is all of it. Any other place is where it stops, at an escape
+/// or an object that takes the longer way, with a part of the text behind. The document has
+/// checked the syntax.
+@overflow(wrap)
+priv fn canonical_text(mut out: std.bytes.Bytes, raw: [u8], mut work: CanonicalWork) -> u64 {
+    work.open.clear()
+    work.members.clear()
+    let kept: u64 = 0
+    let i: u64 = 0
+    let key = false
+    // The open objects with keys out of order, and where the outermost starts.
+    let loose: u64 = 0
+    let from: u64 = 0
+    loop {
+        if raw[i] <= 32 { out.push_bytes(raw[kept..i]); i = canonical_gap(raw,i); kept = i }
+        if key {
+            let end = canonical_string_end(raw,i,true)
+            if end == 0 { return i }
+            let at = out.len() + (i - kept)
+            let top = work.open.len() - 1
+            let own = work.open[top]
+            if work.members.len() > own.first && !own.loose {
+                let last = work.members[work.members.len() - 1]
+                if !canonical_after(raw[last.from.to_u64()..last.to.to_u64()],raw[i + 1..end - 1]) {
+                    work.open[top].loose = true
+                    let start = work.members[own.first].at
+                    if loose == 0 || start < from { from = start }
+                    loose += 1
+                }
+            }
+            work.members.push(CanonicalMember { from: (i + 1).to_u32(),to: (end - 1).to_u32(),at })
+            i = end
+            if raw[i] <= 32 { out.push_bytes(raw[kept..i]); i = canonical_gap(raw,i); kept = i }
+            i += 1
+            if raw[i] <= 32 { out.push_bytes(raw[kept..i]); i = canonical_gap(raw,i); kept = i }
+            key = false
+        }
+        let c = raw[i]
+        if c == '"' {
+            let end = canonical_string_end(raw,i,false)
+            if end == 0 { return i }
+            i = end
+        } else if c == '-' || c - '0' <= 9 {
+            let (end,plain) = canonical_number_end(raw,i)
+            if !plain {
+                let text = std.text.from_utf8_slice(raw[i..end]) ?? return i
+                let x = std.num.parse_f64(text) ?? return i
+                if !x.is_finite() { return i }
+                let spelled = if x == 0.0 { if c == '-' { "-0" } else { "0" } } else { model_number(x) }
+                if spelled != text {
+                    out.push_bytes(raw[kept..i])
+                    out.push_str(spelled)
+                    kept = end
+                }
+            }
+            i = end
+        } else if c == '{' || c == '[' {
+            i += 1
+            if raw[i] <= 32 { out.push_bytes(raw[kept..i]); i = canonical_gap(raw,i); kept = i }
+            if raw[i] != c + 2 {
+                key = c == '{'
+                work.open.push(CanonicalOpen { object: key,first: work.members.len() })
+                continue
+            }
+            i += 1
+        } else if c == 't' || c == 'n' { i += 4 }
+        else { i += 5 }
+        let more = false
+        while work.open.len() > 0 {
+            if raw[i] <= 32 { out.push_bytes(raw[kept..i]); i = canonical_gap(raw,i); kept = i }
+            let top = work.open[work.open.len() - 1]
+            if raw[i] == ',' {
+                if loose > 0 && out.len() + (i - kept) - from > CANONICAL_MOVED { return i }
+                key = top.object
+                more = true
+                i += 1
+                break
+            }
+            if top.loose {
+                out.push_bytes(raw[kept..i])
+                kept = i
+                if !canonical_arrange(mut out,raw,top.first,mut work) { return i }
+                loose -= 1
+            }
+            work.members.truncate(top.first)
+            work.open.truncate(work.open.len() - 1)
+            i += 1
+        }
+        if !more { break }
+    }
+    out.push_bytes(raw[kept..i])
+    i
+}
+
+/// The end of the spaces at a place.
+@overflow(wrap)
+priv fn canonical_gap(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while raw[i] <= 32 {
+        i += 1
+        while i + 8 <= raw.len && std.bytes.load_u64_le(raw,i) == 0x2020202020202020 { i += 8 }
+    }
+    i
+}
+
 priv fn canonical_write(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: bool) fails { DrawingError } {
+    let work = CanonicalWork { spare: n.raw_bytes().len }
+    canonical_part(mut out,n,unique,mut work)?
+}
+
+/// Writes a value by its text where it can. What it gives up on is written value by value, each
+/// container by its text again until twice the text has been read.
+priv fn canonical_part(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: bool, mut work: CanonicalWork) fails { DrawingError } {
+    if work.spare > 0 && (n.is_object() || n.is_array()) {
+        let raw = n.raw_bytes()
+        if raw.len > CANONICAL_SHORT && raw.len < 0xffffffff {
+            let before = out.len()
+            let end = canonical_text(mut out,raw,mut work)
+            if end == raw.len { return }
+            work.spare -= std.num.min(work.spare,end + CANONICAL_SHORT)
+            out.truncate(before)
+        }
+    }
+    canonical_node(mut out,n,unique,mut work)?
+}
+
+priv fn canonical_node(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: bool, mut work: CanonicalWork) fails { DrawingError } {
     if n.is_number() {
         let raw = n.raw_bytes()
         if canonical_plain_number(raw) { out.push_bytes(raw); return }
@@ -144,12 +391,12 @@ priv fn canonical_write(mut out: std.bytes.Bytes, n: std.json.DocNode, unique: b
         while it.next(n) is .Some(item) {
             if !first { out.push_byte(',') }
             first = false
-            canonical_write(mut out, item, unique)?
+            canonical_part(mut out, item, unique, mut work)?
         }
         out.push_byte(']')
     } else if n.is_object() {
         out.push_byte('{')
-        canonical_object(mut out, n, unique)?
+        canonical_object(mut out, n, unique, mut work)?
         out.push_byte('}')
     } else if n.as_str_bytes() is .Some(s) { canonical_quote(mut out, s) }
     else { out.push_bytes(n.raw_bytes()) }
