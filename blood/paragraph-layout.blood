@@ -1,0 +1,1884 @@
+// Paragraph layout. The rules are at the top of src/paragraphs.ts, which is the reference, and
+// paragraph-layout.mjs packs the input and reads the output. Each sum keeps the reference's
+// order, so that both give the same bits.
+namespace tsdraft
+
+priv const LAY_NONE: u64 = 0xffffffff
+
+// The input's first numbers, then the column heights, the tangents, a supplied face and the text.
+priv const LAY_OP: u64 = 0
+priv const LAY_FLAGS: u64 = 1
+priv const LAY_OWN: u64 = 2
+priv const LAY_ALIGN: u64 = 3
+priv const LAY_VALIGN: u64 = 4
+priv const LAY_HEIGHT: u64 = 5
+priv const LAY_FACTOR: u64 = 6
+priv const LAY_ANGLE: u64 = 7
+priv const LAY_LEAN: u64 = 8
+priv const LAY_WIDTH: u64 = 9
+priv const LAY_SPACING: u64 = 10
+priv const LAY_COUNT: u64 = 11
+priv const LAY_GUTTER: u64 = 12
+priv const LAY_HEIGHTS: u64 = 13
+priv const LAY_TANGENTS: u64 = 14
+priv const LAY_FAMILY: u64 = 15
+priv const LAY_X: u64 = 16
+priv const LAY_Y: u64 = 17
+priv const LAY_COS: u64 = 18
+priv const LAY_SIN: u64 = 19
+priv const LAY_UNITS: u64 = 20
+priv const LAY_INPUT: u64 = 21
+
+priv const LAY_DIMENSION: u32 = 1
+priv const LAY_CELL: u32 = 2
+priv const LAY_EXACTLY: u32 = 4
+priv const LAY_UNKNOWN_FONT: u32 = 8
+priv const LAY_SUPPLIED: u32 = 16
+priv const LAY_FIXED: u32 = 32
+priv const LAY_REPEAT: u32 = 64
+
+// The output's first numbers.
+priv const LAY_LAYOUT: u64 = 18
+priv const LAY_MEASURE: u64 = 24
+
+// The columns of a face's numbers.
+priv const LAY_ADVANCE: u64 = 0
+priv const LAY_LEFT: u64 = 1
+priv const LAY_RIGHT: u64 = 2
+priv const LAY_TOP: u64 = 3
+priv const LAY_BOTTOM: u64 = 4
+priv const LAY_STACK_TOP: u64 = 5
+priv const LAY_HEAD: u64 = 6
+priv const LAY_TAIL: u64 = 7
+
+// A supplied face: how far it reaches below, the room after a stack and its unit, a row of each
+// character and whether the face has it.
+priv const LAY_FACE: u64 = 33
+priv const LAY_ROWS: u64 = 192
+priv const LAY_FACE_NUMBERS: u64 = 3 + LAY_ROWS * 8
+priv const LAY_FACE_SIZE: u64 = 8 * LAY_FACE_NUMBERS + LAY_ROWS
+
+// The regular faces come first, the SHX fonts first among them, and then the bold faces.
+priv const LAY_SHX: u64 = 11
+priv const LAY_REGULAR: u64 = 22
+priv const LAY_SIMPLEX: u64 = 2
+priv const LAY_ARIAL: u64 = 11
+priv const LAY_UNKNOWN: u32 = 31
+
+// A character: its unit, its row above it, and whether it is one of a pair of surrogates.
+priv const LAY_PAIRED: u32 = 0x1000000
+priv const LAY_SURROGATE: u32 = 0x2000000
+
+priv const LAY_SLACK: f64 = 1e-9
+priv const LAY_MOST: f64 = 1e15
+priv const LAY_THIRD: f64 = 1.0 / 3.0
+priv const LAY_PITCH: f64 = 5.0 / 3.0
+priv const LAY_GAP: f64 = 1.0 / 6.0
+priv const LAY_OVERLINE: f64 = 1.2
+
+// The cosine and the sine of 55 degrees as JavaScript works them out, a slash's half length.
+priv const LAY_SLASH_COS: f64 = 0.573576436351046
+priv const LAY_SLASH_SIN: f64 = 0.8191520442889918
+
+// The least height that is not 0 with 6 decimals.
+priv const LAY_LEAST: f64 = 5.000000000000001e-7
+
+priv fn lay_f64(data: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(data, at)) }
+
+priv fn lay_number(data: [u8], slot: u64) -> f64 { lay_f64(data, 8 * slot) }
+
+priv fn lay_whole(data: [u8], slot: u64) -> u64 { lay_number(data, slot).to_u64() }
+
+priv fn lay_put(mut out: [u8], mut slot: u64, value: f64) {
+    std.bytes.store_u64_le_slice(mut out, 8 * slot, value.to_bits())
+    slot += 1
+}
+
+priv fn lay_puts(mut out: [u8], mut slot: u64, values: [f64]) {
+    for i in 0..values.len() { lay_put(mut out, mut slot, values[i]) }
+}
+
+/// How a run draws, from the record paragraph.blood gives it.
+@derive(Copy)
+priv struct LayFormat {
+    flags: u32
+    color: f64
+    size: f64
+    height: f64
+    width: f64
+    oblique: f64
+    face: u64
+    // The font's place in FONTS, and what a supplied face's family is there.
+    name: u64
+    // The height it draws at, what scales it along the line, its angle and that angle's tangent.
+    tall: f64
+    held: bool
+    factor: f64
+    along: f64
+    angle: f64
+    lean: f64
+}
+
+/// True where a run goes on from one format to the other.
+priv fn LayFormat.alike(a: LayFormat, b: LayFormat) -> bool {
+    let mask = PARA_UNDERLINE | PARA_OVERLINE | PARA_STRIKE | PARA_HEIGHT | PARA_WIDTH | PARA_OBLIQUE |
+        PARA_COLOR | PARA_ALIGN
+    (a.flags & mask) == (b.flags & mask) && a.name == b.name && a.bold() == b.bold() && a.color == b.color &&
+        a.size == b.size && a.height == b.height && a.width == b.width && a.oblique == b.oblique
+}
+
+priv fn LayFormat.bold(f: LayFormat) -> bool { f.face >= LAY_REGULAR && f.face != LAY_FACE }
+
+/// What the `\p` codes set of one paragraph. `tabs` are places in the layout's stops.
+@derive(Copy)
+priv struct LayProperties {
+    indent: f64 = 0.0
+    left: f64 = 0.0
+    right: f64 = 0.0
+    tabs: u64 = 0
+    stops: u64 = 0
+    // The letter of its justification or its spacing, or 0.
+    justification: u32 = 0
+    before: f64 = 0.0
+    after: f64 = 0.0
+    spacing: u32 = 0
+    space: f64 = 0.0
+}
+
+/// Characters of one format, or a stack.
+@derive(Copy)
+priv struct LayPart {
+    from: u64
+    to: u64
+    format: u64
+    stack: u64 = LAY_NONE
+    // True where it starts a piece of the value.
+    fresh: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum LayKind { Run, Stack, Tab }
+
+/// What a line holds: a run, a stack, or a tab from `x` to `advance`.
+@derive(Copy)
+priv struct LayItem {
+    kind: LayKind
+    from: u64
+    to: u64
+    // Where the last piece of the value it holds starts.
+    tail: u64
+    format: u64
+    face: u64
+    stack: u64 = LAY_NONE
+    x: f64
+    advance: f64 = 0.0
+    last: f64 = 0.0
+    last_row: u64 = 0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    rise: f64 = 0.0
+    // Its advances at height 1. A run that holds a surrogate is read again when drawn.
+    sum: f64 = 0.0
+    odd: bool = false
+}
+
+@derive(Copy)
+priv struct LayLine {
+    items: u64
+    end: u64 = 0
+    spaced: bool = false
+    paragraph: u64
+    first: bool
+    column: bool
+    origin: f64
+    // Where its first point stands from the left of the box, once a character is placed.
+    placed: bool = false
+    at: f64 = 0.0
+    // Its measure.
+    top: f64 = 0.0
+    below: f64 = 0.0
+    down: f64 = 0.0
+    start: f64 = 0.0
+    stop: f64 = 0.0
+    shift: f64 = 0.0
+    leaned_start: f64 = 0.0
+    leaned_end: f64 = 0.0
+    empty: bool = false
+    baseline: f64 = 0.0
+    // Where its slot starts, and where its box ends.
+    slot: f64 = 0.0
+    bottom: f64 = 0.0
+    in_column: u64 = 0
+}
+
+/// Where the next character of a line goes, and what it continues.
+@derive(Copy)
+priv struct LayPen {
+    x: f64 = 0.0
+    // The format of the run it continues, or none.
+    format: u64 = LAY_NONE
+    ink: f64 = 0.0
+    leaned: f64 = 0.0
+    // A tab that goes to its stop once the next character is known.
+    tab: bool = false
+    tab_from: f64 = 0.0
+    tab_started: bool = false
+    tab_format: u64 = 0
+    tab_cell: u64 = 0
+    gap: f64 = 0.0
+    started: bool = false
+    tabbed: bool = false
+}
+
+/// What placing a word keeps from part to part.
+@derive(Copy)
+priv struct LayCursor {
+    placed: bool
+    at: f64
+    reach: f64
+    inked: bool = false
+    left: f64 = 0.0
+}
+
+/// A line's state before a word, to go back to when the word leaves the line.
+@derive(Copy)
+priv struct LaySaved {
+    pen: LayPen
+    line: LayLine
+    items: u64
+    last: LayItem
+}
+
+/// A stack's part at height 1, and where it stands from the stack's start.
+@derive(Copy)
+priv struct LayStacked {
+    from: u64
+    to: u64
+    ink: f64 = 0.0
+    left: f64 = 0.0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    odd: bool = false
+    x: f64 = 0.0
+    up: f64 = 0.0
+}
+
+priv fn LayStacked.blank(p: LayStacked) -> bool { p.to > p.from && p.top == 0.0 && p.bottom == 0.0 }
+
+@derive(Copy)
+priv struct LayStack {
+    over: LayStacked
+    under: LayStacked
+    stroked: bool = false
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    ink: f64 = 0.0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    advance: f64 = 0.0
+    size: f64
+}
+
+@derive(Copy)
+priv struct LayStroke {
+    kind: f64
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// A run as it is drawn.
+@derive(Copy)
+priv struct LayRun {
+    from: u64
+    to: u64
+    x: f64
+    base: f64
+    size: f64
+    face: u64
+    top: f64
+    factor: f64
+    lean: f64
+    angle: f64
+    color: f64
+    advance: f64 = 0.0
+    start: f64 = 0.0
+    end: f64 = 0.0
+    blank: bool = false
+}
+
+priv struct Lay {
+    measure: bool
+    flags: u32
+    own: u64
+    family: u64
+    // Where a supplied face's numbers are in the input.
+    supplied: u64
+    tangents: u64
+    tangent_count: u64
+    heights: u64
+    height_count: u64
+    column_count: u64
+    gutter: f64
+    align: u64
+    valign: u64
+    height: f64
+    factor: f64
+    angle: f64
+    lean: f64
+    width: f64
+    spacing: f64
+    approximate: bool
+    shx: bool = false
+    cells: Vec<u32>
+    formats: Vec<LayFormat>
+    stacks: Vec<LayStack>
+    properties: Vec<LayProperties>
+    stops: Vec<f64>
+    items: Vec<LayItem>
+    lines: Vec<LayLine>
+    word: Vec<LayPart>
+    spaces: Vec<LayPart>
+    line: LayLine
+    pen: LayPen = LayPen {}
+    limit: f64
+    paragraph: u64 = 0
+    next_column: bool = false
+    words: u64 = 0
+    // The piece being read: its format, where it starts and where its last word does.
+    piece: u64 = 0
+    piece_format: u64 = 0
+    from: u64 = 0
+    // The line being drawn.
+    baseline: f64 = 0.0
+    gaps: Vec<f64>
+    gap: u64 = 0
+    stretch: f64 = 0.0
+    grown: f64 = 0.0
+    strokes: Vec<LayStroke>
+    runs: Vec<LayRun>
+    ink: ModelBounds = ModelBounds {}
+}
+
+/// Where a unit's numbers are in the tables, or LAY_ROWS for one they do not hold.
+priv fn lay_row(c: u32) -> u32 {
+    if c >= 32 && c <= 126 { return c - 32 }
+    if c >= 160 && c <= 255 { return c - 65 }
+    if c == 0x2205 { 191 } else { 192 }
+}
+
+priv fn lay_high(c: u32) -> bool { c >= 0xd800 && c <= 0xdbff }
+
+@inline
+priv fn Lay.glyph(l: Lay, data: [u8], face: u64, row: u64, column: u64) -> f64 {
+    if face == LAY_FACE { return lay_number(data, l.supplied + 3 + row * 8 + column) }
+    let held = LAY_COLUMN[face * 8 + column].to_u64()
+    LAY_VALUE[LAY_FIRST[held].to_u64() + LAY_PLACE[held * LAY_ROWS + row].to_u64()]
+}
+
+priv fn Lay.reach_below(l: Lay, data: [u8], face: u64) -> f64 {
+    if face == LAY_FACE { lay_number(data, l.supplied) } else { LAY_BELOW[face] }
+}
+
+/// False for a character the supplied face lacks.
+priv fn Lay.available(l: Lay, data: [u8], face: u64, row: u64) -> bool {
+    face != LAY_FACE || data[8 * (l.supplied + LAY_FACE_NUMBERS) + row] != 0
+}
+
+priv fn Lay.of(l: Lay, paragraph: u64) -> LayProperties {
+    if paragraph < l.properties.len() { l.properties[paragraph] } else { LayProperties {} }
+}
+
+/// The tangent of an angle a `\Q` code sets, which JavaScript works out.
+priv fn Lay.tangent(l: Lay, data: [u8], angle: f64) -> f64 fails { ParaRefused } {
+    for i in 0..l.tangent_count {
+        let at = l.tangents + 2 * i
+        if std.bytes.load_u64_le(data, 8 * at) == angle.to_bits() { return lay_number(data, at + 1) }
+    }
+    fail ParaRefused {}
+}
+
+priv fn Lay.format(mut l: Lay, data: [u8], flags: u32, color: u32, size: f64, height: f64, width: f64, oblique: f64) fails { ParaRefused } {
+    let font = ((flags & PARA_FONT) >> 16).to_u64()
+    let stands = (flags & PARA_STAND_IN) != 0
+    let supplied = (l.flags & LAY_SUPPLIED) != 0
+    let face = LAY_FACE
+    let name = l.family
+    if !supplied || font != 0 || stands {
+        name = l.own
+        if stands && (supplied || l.own >= LAY_SHX) { name = LAY_SIMPLEX }
+        if font != 0 { name = font - 1 }
+        face = name
+        if (flags & PARA_BOLD) != 0 && LAY_BOLD[name] != 0 { face = LAY_BOLD[name].to_u64() }
+    }
+    let tall = if (flags & PARA_HEIGHT) != 0 { height } else { l.height * size }
+    let held = !(tall > 0.0 && tall < LAY_MOST)
+    // Kept to the most and least a height may be, which a chain of factors can pass.
+    if held { tall = if tall >= LAY_MOST { LAY_MOST } else { std.f64.from_bits(1) } }
+    let factor = if (flags & PARA_WIDTH) != 0 { width } else { l.factor }
+    let slanted = (flags & PARA_OBLIQUE) != 0
+    l.formats.push(LayFormat {
+        flags, size, height, width, oblique, face, name, tall, held, factor,
+        color: if (flags & PARA_COLOR) != 0 { color.to_f64() } else { -1.0 },
+        along: tall * factor,
+        angle: if slanted { oblique } else { l.angle },
+        lean: if slanted { l.tangent(data, oblique)? } else { l.lean },
+    })
+}
+
+/// The face of a piece drawn in a format, for what it makes of the layout.
+priv fn Lay.use_face(mut l: Lay, f: LayFormat) {
+    if f.face == LAY_FACE && (f.flags & PARA_BOLD) != 0 { l.approximate = true }
+    if f.face < LAY_SHX { l.shx = true }
+}
+
+priv fn lay_held(value: f64) -> f64 { value.max(-LAY_MOST).min(LAY_MOST) }
+
+priv fn lay_most(value: f64, unit: f64) -> bool { (value * unit).abs() >= LAY_MOST }
+
+/// Reads a `\p` record at `at`, its options in order, onto what the paragraph has.
+priv fn Lay.sets(mut l: Lay, records: [u8], start: u64, stop: u64, mut p: LayProperties, mut heights: bool) {
+    let at = start
+    if at < stop && std.bytes.load_u32_le(records, at) == 'x' {
+        heights = true
+        at += 4
+    }
+    let unit = if heights { l.height } else { 1.0 }
+    let justified = false
+    let spaced = false
+    let odd = false
+    let from = LAY_NONE
+    let count: u64 = 0
+    // The last of each option stands, and only that one is judged.
+    let given = [std.f64.NAN; 5]
+    let style: u32 = 0
+    let space = 0.0
+    while at < stop {
+        let word = std.bytes.load_u32_le(records, at)
+        let letter = word & 0xff
+        let extra = word >> 8
+        at += 4
+        if letter == 'q' {
+            if extra == '*' { justified = true } else { p.justification = extra }
+        } else if letter == 's' && extra == '*' {
+            spaced = true
+        } else if letter == 't' {
+            from = at
+            count = extra.to_u64()
+            at += 8 * count
+        } else {
+            let value = lay_f64(records, at)
+            at += 8
+            if letter == 's' {
+                style = extra
+                space = value
+            } else {
+                let k: u64 = if letter == 'i' { 0 } else if letter == 'l' { 1 } else if letter == 'r' { 2 } else if letter == 'b' { 3 } else { 4 }
+                given[k] = value
+            }
+        }
+    }
+    // A star restores the default wherever it stands in the code.
+    if justified { p.justification = 0 }
+    for k in 0..5 {
+        let value = given[k]
+        if value.is_nan() { continue }
+        if lay_most(value, unit) || (k > 0 && value < 0.0) { odd = true }
+        let size = lay_held(value * unit)
+        if k == 0 { p.indent = size }
+        if k == 1 { p.left = size }
+        if k == 2 { p.right = size }
+        if k == 3 { p.before = size }
+        if k == 4 { p.after = size }
+    }
+    if style != 0 {
+        let fits = if style == 'e' { space > 0.0 && !lay_most(space, unit) } else { space >= 0.25 && space <= 4.0 }
+        if !fits { odd = true }
+        p.spacing = style
+        p.space = lay_held(if style == 'e' { space * unit } else { space })
+    }
+    if spaced { p.spacing = 0 }
+    if from != LAY_NONE {
+        let stops: Vec<f64> = Vec.with_capacity(count)
+        let last = std.f64.NEG_INFINITY
+        let ordered = true
+        for i in 0..count {
+            let tab = lay_f64(records, from + 8 * i)
+            if lay_most(tab, unit) || tab < last { odd = true }
+            last = tab
+            let stop_at = lay_held(tab * unit)
+            if i > 0 && stop_at < stops[i - 1] { ordered = false }
+            stops.push(stop_at)
+        }
+        if !ordered {
+            stops.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        }
+        p.tabs = l.stops.len()
+        for i in 0..count {
+            if i == 0 || stops[i] != stops[i - 1] { l.stops.push(stops[i]) }
+        }
+        p.stops = l.stops.len() - p.tabs
+    }
+    if odd { l.approximate = true }
+}
+
+/// What each paragraph sets, before its lines are broken: a code counts for the whole of its own.
+priv fn Lay.resolve(mut l: Lay, records: [u8], size: u64) {
+    let any = false
+    let p = LayProperties {}
+    let heights = false
+    let at = PARA_HEADER
+    while at < size {
+        let word = std.bytes.load_u32_le(records, at)
+        let tag = word & 15
+        if tag == 3 { l.properties.push(p) }
+        if tag == 5 {
+            any = true
+            let stop = at + 8 + 4 * std.bytes.load_u32_le(records, at + 4).to_u64()
+            l.sets(records, at + 8, stop, mut p, mut heights)
+        }
+        at = lay_next(records, at)
+    }
+    if any { l.properties.push(p) } else { l.properties.clear() }
+}
+
+/// Where the record after the one at `at` starts.
+priv fn lay_next(records: [u8], at: u64) -> u64 {
+    let tag = std.bytes.load_u32_le(records, at) & 15
+    if tag == 1 { return at + 40 }
+    if tag == 2 { return at + 12 + 4 * std.bytes.load_u32_le(records, at + 8).to_u64() }
+    if tag == 3 { return at + 4 }
+    if tag == 4 {
+        return at + 16 + 4 * (std.bytes.load_u32_le(records, at + 8) + std.bytes.load_u32_le(records, at + 12)).to_u64()
+    }
+    at + 8 + 4 * std.bytes.load_u32_le(records, at + 4).to_u64()
+}
+
+/// Where a line of a paragraph starts from the left of the box: none without a width.
+priv fn Lay.new_line(mut l: Lay, first: bool) {
+    let p = l.of(l.paragraph)
+    let origin = 0.0
+    if l.width > 0.0 { origin = (p.left + (if first { p.indent } else { 0.0 })).max(0.0) }
+    l.line = LayLine { items: l.items.len(), paragraph: l.paragraph, first, column: l.next_column, origin }
+    l.next_column = false
+    l.pen = LayPen {}
+}
+
+priv fn Lay.reaches(l: Lay) -> f64 {
+    if l.width > 0.0 { l.width - l.of(l.paragraph).right } else { std.f64.INFINITY }
+}
+
+priv fn Lay.close(mut l: Lay) {
+    l.line.end = l.items.len()
+    l.lines.push(l.line)
+}
+
+/// The stop a tab takes the pen to from `from`, for a next character whose ink starts `lefts` on.
+priv fn Lay.stop_after(l: Lay, from: f64, started: bool, lefts: f64) -> f64 {
+    let p = l.of(l.line.paragraph)
+    let after = from + LAY_SLACK * l.height
+    let step = 4.0 * l.height
+    let stop = 0.0
+    let found = false
+    if p.left > after + lefts {
+        stop = p.left
+        found = true
+    } else if l.width > 0.0 {
+        let low: u64 = 0
+        let high = p.stops
+        while low < high {
+            let middle = (low + high) / 2
+            if l.stops[p.tabs + middle] > after + lefts { high = middle } else { low = middle + 1 }
+        }
+        if low < p.stops {
+            stop = l.stops[p.tabs + low]
+            found = true
+        }
+    } else if !started { return from }
+    if !found { stop = ((after / step).floor() + 1.0) * step }
+    // A stop the line cannot reach takes the pen nowhere.
+    if stop < l.limit { stop } else { from }
+}
+
+/// Takes the pending tab to its stop, for a next character whose ink starts `lefts` on.
+priv fn Lay.to_stop(mut l: Lay, mut pen: LayPen, c: LayCursor, lefts: f64, into: bool) {
+    let stop = l.stop_after(pen.tab_from, pen.tab_started, lefts)
+    if into {
+        l.place_line(c.at)
+        let format = pen.tab_format
+        l.items.push(LayItem {
+            kind: .Tab, from: pen.tab_cell, to: pen.tab_cell + 1, tail: pen.tab_cell, format,
+            face: l.formats[format].face, x: pen.tab_from - c.at, advance: stop - c.at,
+        })
+    }
+    pen.x = stop - c.at - lefts
+    // The words after it are measured as a line that starts on the stop.
+    pen.gap = c.at + lefts - l.line.origin
+    pen.ink = pen.x
+    pen.leaned = 0.0
+    pen.tab = false
+    pen.tabbed = true
+}
+
+priv fn Lay.place_line(mut l: Lay, at: f64) {
+    if l.line.placed { return }
+    l.line.placed = true
+    l.line.at = at
+}
+
+/// Places a part from where `pen` is and moves it on past, adding it to the line with `into`.
+priv fn Lay.place_part(mut l: Lay, data: [u8], part: LayPart, mut pen: LayPen, mut c: LayCursor, into: bool) {
+    if part.stack != LAY_NONE {
+        if !c.placed { c.at = l.line.origin }
+        c.placed = true
+        if pen.tab { l.to_stop(mut pen, c, 0.0, into) }
+        let s = l.stacks[part.stack]
+        if into {
+            l.place_line(c.at)
+            l.items.push(LayItem {
+                kind: .Stack, from: part.from, to: part.to, tail: part.from, format: part.format,
+                face: l.formats[part.format].face, stack: part.stack, x: pen.x,
+            })
+        }
+        c.reach = pen.x + s.ink + pen.gap
+        c.inked = false
+        pen.ink = pen.x + s.ink
+        pen.leaned = 0.0
+        pen.started = true
+        pen.x += s.advance
+        pen.format = LAY_NONE
+        return
+    }
+    let f = l.formats[part.format]
+    if f.held { l.approximate = true }
+    let on = pen.format != LAY_NONE && (pen.format == part.format || l.formats[pen.format].alike(f))
+    let running = into && on
+    let run = LayItem { kind: .Run, from: 0, to: 0, tail: 0, format: part.format, face: f.face, x: 0.0 }
+    if running {
+        run = l.items[l.items.len() - 1]
+        if part.fresh { run.tail = part.from }
+    }
+    let k = part.from
+    while k < part.to {
+        let cell = l.cells[k]
+        let code = cell & 0xffff
+        if code == '\t' {
+            // The pen goes to a stop once the next character is known.
+            if !c.placed { c.at = l.line.origin }
+            c.placed = true
+            if pen.tab { l.to_stop(mut pen, c, 0.0, into) }
+            pen.tab = true
+            pen.tab_from = c.at + pen.x
+            pen.tab_started = pen.started
+            pen.tab_format = part.format
+            pen.tab_cell = k
+            pen.format = LAY_NONE
+            c.inked = false
+            // A tab starts a word, so the part holds no character before it.
+            on = false
+            running = false
+            k += 1
+            continue
+        }
+        let row = ((cell >> 16) & 0xff).to_u64()
+        let space = code == ' '
+        let lefts = if space { 0.0 } else { l.glyph(data, f.face, row, LAY_LEFT) * f.along }
+        let top = l.glyph(data, f.face, row, LAY_TOP)
+        let bottom = l.glyph(data, f.face, row, LAY_BOTTOM)
+        if !c.placed {
+            // Leaned right, its ink starts at its foot; leaned left, at its top, and never right of
+            // its first point.
+            let ahead: f64 = 0.0
+            if !space {
+                ahead = if f.lean < 0.0 { (lefts + f.lean * top * f.tall).max(0.0) } else { lefts + f.lean * bottom * f.tall }
+            }
+            c.at = l.line.origin - ahead
+            c.placed = true
+        }
+        if pen.tab { l.to_stop(mut pen, c, lefts, into) }
+        pen.started = true
+        if !on {
+            // A new run starts where the last one's advances end, or its ink where that is
+            // further, and further by how far the last one's lean took its last character.
+            if pen.format != LAY_NONE { pen.x = pen.x.max(pen.ink) + pen.leaned }
+            pen.format = part.format
+            on = true
+            if into {
+                l.place_line(c.at)
+                run = LayItem { kind: .Run, from: k, to: k, tail: k, format: part.format, face: f.face, x: pen.x }
+                l.items.push(run)
+                running = true
+            }
+        }
+        pen.ink = pen.x + l.glyph(data, f.face, row, LAY_RIGHT) * f.along
+        if !space {
+            if !c.inked { c.left = lefts }
+            c.inked = true
+            c.reach = pen.ink - c.left + pen.gap
+        }
+        pen.leaned = if f.lean == 0.0 { 0.0 } else { (f.lean * top).max(f.lean * bottom).max(0.0) * f.tall }
+        let advance = l.glyph(data, f.face, row, LAY_ADVANCE)
+        if running {
+            run.last = pen.x
+            run.last_row = row
+            if top > run.top { run.top = top }
+            if bottom < run.bottom { run.bottom = bottom }
+            run.sum += advance
+            if (cell & LAY_SURROGATE) != 0 { run.odd = true }
+        }
+        pen.x += advance * f.along
+        k += if (cell & LAY_PAIRED) != 0 { 2 } else { 1 }
+    }
+    if running {
+        run.to = k
+        run.advance = pen.x - run.x
+        let last = l.items.len() - 1
+        l.items[last] = run
+    }
+}
+
+/// Places the word, or the spaces before it. Gives how far the last of them reach, from the left
+/// of the box, for the break.
+priv fn Lay.place(mut l: Lay, data: [u8], word: bool, mut pen: LayPen, into: bool) -> f64 {
+    let c = LayCursor { placed: l.line.placed, at: l.line.at, reach: pen.x }
+    let count = if word { l.word.len() } else { l.spaces.len() }
+    for i in 0..count {
+        let part = if word { l.word[i] } else { l.spaces[i] }
+        l.place_part(data, part, mut pen, mut c, into)
+    }
+    c.reach + l.line.origin
+}
+
+/// Places the word or the spaces on the line.
+priv fn Lay.put(mut l: Lay, data: [u8], word: bool) -> f64 {
+    let pen = l.pen
+    let reach = l.place(data, word, mut pen, true)
+    l.pen = pen
+    reach
+}
+
+/// Drops the spaces a line ends with.
+priv fn Lay.end_line(mut l: Lay) {
+    if l.spaces.len() > 0 && l.items.len() > l.line.items {
+        let last = l.items[l.items.len() - 1]
+        if last.kind == LayKind.Stack { l.line.spaced = true }
+        if last.kind == LayKind.Run && !l.formats[last.format].alike(l.formats[l.spaces[0].format]) { l.line.spaced = true }
+    }
+    l.spaces.clear()
+}
+
+priv fn Lay.wrap(mut l: Lay) {
+    l.end_line()
+    l.close()
+    l.new_line(false)
+}
+
+/// True when a word reaching `reach` leaves the line: past the width by more than the tables'
+/// rounding, or on a line that starts at an indent or holds a tab, at the width itself. A leaned
+/// word reaches past its ink by twice its last character's lean.
+priv fn Lay.overflows(l: Lay, reach: f64, pen: LayPen) -> bool {
+    let slack = if l.line.origin > 0.0 || pen.tabbed { -LAY_SLACK } else { LAY_SLACK }
+    reach + 2.0 * pen.leaned > l.limit + slack * l.height
+}
+
+priv fn Lay.save(l: Lay) -> LaySaved {
+    let items = l.items.len()
+    let last = LayItem { kind: .Tab, from: 0, to: 0, tail: 0, format: 0, face: 0, x: 0.0 }
+    if items > l.line.items { last = l.items[items - 1] }
+    LaySaved { pen: l.pen, line: l.line, items, last }
+}
+
+priv fn Lay.restore(mut l: Lay, saved: LaySaved) {
+    l.pen = saved.pen
+    l.line = saved.line
+    l.items.truncate(saved.items)
+    if saved.items > saved.line.items { l.items[saved.items - 1] = saved.last }
+}
+
+/// Places a character of a word wider than a cell, on a line of its own where its ink would end
+/// past the width.
+priv fn Lay.fit(mut l: Lay, data: [u8], part: LayPart, held: bool) {
+    if held && l.line.placed {
+        let trial = l.pen
+        let c = LayCursor { placed: true, at: l.line.at, reach: trial.x }
+        l.place_part(data, part, mut trial, mut c, false)
+        if l.line.at + trial.ink > l.limit + LAY_SLACK * l.height { l.wrap() }
+    }
+    let pen = l.pen
+    let c = LayCursor { placed: l.line.placed, at: l.line.at, reach: pen.x }
+    l.place_part(data, part, mut pen, mut c, true)
+    l.pen = pen
+}
+
+priv fn Lay.break_word(mut l: Lay, data: [u8]) {
+    let held = false
+    for i in 0..l.word.len() {
+        let part = l.word[i]
+        let k = part.from
+        while k < part.to {
+            let next = part.to
+            if part.stack == LAY_NONE { next = k + (if (l.cells[k] & LAY_PAIRED) != 0 { 2 } else { 1 }) }
+            l.fit(data, LayPart { from: k, to: next, fresh: part.fresh && k == part.from, ..part }, held)
+            held = true
+            k = next
+        }
+    }
+}
+
+priv fn Lay.end_word(mut l: Lay, data: [u8]) {
+    if l.word.len() == 0 { return }
+    if l.words == 0 {
+        let _ = l.put(data, false)
+    } else if l.line.placed {
+        // The trial and the placing add the same numbers, so place it and go back if it leaves.
+        let saved = l.save()
+        let _ = l.put(data, false)
+        let reach = l.put(data, true)
+        if !l.overflows(reach, l.pen) {
+            l.words += 1
+            l.word.clear()
+            l.spaces.clear()
+            return
+        }
+        l.restore(saved)
+        l.wrap()
+    } else {
+        // Before the line's first character the spaces and the word each start it in the trial.
+        let trial = l.pen
+        let _ = l.place(data, false, mut trial, false)
+        let reach = l.place(data, true, mut trial, false)
+        if l.overflows(reach, trial) { l.wrap() } else { let _ = l.put(data, false) }
+    }
+    let saved = l.save()
+    let reach = l.put(data, true)
+    if (l.flags & LAY_CELL) != 0 && l.limit < std.f64.INFINITY && l.overflows(reach, l.pen) {
+        l.restore(saved)
+        l.break_word(data)
+    }
+    l.words += 1
+    l.word.clear()
+    l.spaces.clear()
+}
+
+priv fn Lay.add_word(mut l: Lay, to: u64) {
+    if to == l.from { return }
+    l.word.push(LayPart { from: l.from, to, format: l.piece_format, fresh: l.from == l.piece })
+}
+
+/// Reads a unit of a run. A space that does not break the line is drawn as a space.
+priv fn Lay.unit(mut l: Lay, data: [u8], c: u32) {
+    let k = l.cells.len()
+    if c == ' ' {
+        l.cells.push(c)
+        l.add_word(k)
+        l.end_word(data)
+        let last = l.spaces.len()
+        if last > 0 && l.spaces[last - 1].to == k && k != l.piece {
+            l.spaces[last - 1].to = k + 1
+        } else {
+            l.spaces.push(LayPart { from: k, to: k + 1, format: l.piece_format, fresh: k == l.piece })
+        }
+        l.from = k + 1
+        return
+    }
+    if c == '\t' {
+        // A tab starts a word, which takes it along where the line wraps.
+        l.cells.push(c)
+        l.add_word(k)
+        l.end_word(data)
+        l.from = k
+        return
+    }
+    let row = lay_row(c)
+    if c == 0xa0 { row = 0 }
+    let cell = (if c == 0xa0 { ' ' } else { c }) | (row << 16)
+    if row == 192 {
+        l.approximate = true
+        cell = c | (LAY_UNKNOWN << 16)
+        if c >= 0xd800 && c <= 0xdfff { cell = cell | LAY_SURROGATE }
+        if c >= 0xdc00 && k > l.piece && lay_high(l.cells[k - 1] & 0xffff) {
+            l.cells[k - 1] = l.cells[k - 1] | LAY_PAIRED
+        }
+    } else if (l.flags & LAY_SUPPLIED) != 0 && !l.available(data, l.formats[l.piece_format].face, row.to_u64()) {
+        l.approximate = true
+    }
+    l.cells.push(cell)
+}
+
+priv fn Lay.start_piece(mut l: Lay, format: u64) {
+    l.piece = l.cells.len()
+    l.from = l.piece
+    l.piece_format = format
+    l.use_face(l.formats[format])
+}
+
+/// A stack's part from the words of its record, at height 1.
+priv fn Lay.stacked(mut l: Lay, data: [u8], text: [u8], records: [u8], at: u64, words: u64, face: u64) -> LayStacked {
+    let from = l.cells.len()
+    let i = at
+    while i < at + 4 * words {
+        let word = std.bytes.load_u32_le(records, i)
+        i += 4
+        if word >= PARA_LITERAL {
+            let c = word - PARA_LITERAL
+            l.cells.push(c | (lay_row(c) << 16))
+        } else {
+            let to = std.bytes.load_u32_le(records, i)
+            i += 4
+            for k in word..to {
+                let c = para_unit(text, k.to_u64())
+                let row = lay_row(c)
+                l.cells.push(c | ((if row == 192 { LAY_UNKNOWN } else { row }) << 16) | (if row == 192 { LAY_SURROGATE } else { 0 }))
+            }
+        }
+    }
+    let p = LayStacked { from, to: l.cells.len() }
+    let regular = face < LAY_REGULAR || face == LAY_FACE
+    let advance = 0.0
+    let first = true
+    let k = from
+    while k < p.to {
+        let cell = l.cells[k]
+        let row = ((cell >> 16) & 0xff).to_u64()
+        // The mark of a unit the tables do not hold, a surrogate or not.
+        if (cell & LAY_SURROGATE) != 0 || !l.available(data, face, row) {
+            row = LAY_UNKNOWN.to_u64()
+            p.odd = true
+        }
+        if first { p.left = l.glyph(data, face, row, LAY_LEFT) }
+        first = false
+        p.ink = advance + l.glyph(data, face, row, LAY_RIGHT)
+        if (cell & 0xffff) != ' ' {
+            let below = l.glyph(data, face, row, LAY_BOTTOM)
+            let top = if regular { l.glyph(data, face, row, LAY_STACK_TOP) + below } else { l.glyph(data, face, row, LAY_TOP) }
+            p.top = p.top.max(top)
+            p.bottom = p.bottom.min(below)
+        }
+        advance += l.glyph(data, face, row, LAY_ADVANCE)
+        k = l.after(k, p.to)
+    }
+    p.ink = p.ink - p.left
+    p
+}
+
+/// The character after the one at `k`, where a pair of surrogates is one character.
+priv fn Lay.after(l: Lay, k: u64, to: u64) -> u64 {
+    if !lay_high(l.cells[k] & 0xffff) || k + 1 >= to { return k + 1 }
+    let next = l.cells[k + 1] & 0xffff
+    if next >= 0xdc00 && next <= 0xdfff { k + 2 } else { k + 1 }
+}
+
+/// A stack about its start on the baseline, from its record at `at`.
+priv fn Lay.add_stack(mut l: Lay, data: [u8], text: [u8], records: [u8], at: u64) {
+    let separator = (std.bytes.load_u32_le(records, at) >> 8) & 0xff
+    let slot = std.bytes.load_u32_le(records, at + 4).to_u64()
+    let f = l.formats[slot]
+    l.use_face(f)
+    if f.held { l.approximate = true }
+    let over = std.bytes.load_u32_le(records, at + 8).to_u64()
+    let under = std.bytes.load_u32_le(records, at + 12).to_u64()
+    let from = l.cells.len()
+    let top = l.stacked(data, text, records, at + 16, over, f.face)
+    l.cells.push(separator)
+    let bottom = l.stacked(data, text, records, at + 16 + 4 * over, under, f.face)
+    if top.odd || bottom.odd || (f.face >= LAY_SHX && f.name != LAY_ARIAL) || f.face == LAY_FACE { l.approximate = true }
+    // How wide a part of spaces stands is measured only where the other part is wider.
+    if (top.blank() && top.ink > bottom.ink) || (bottom.blank() && bottom.ink > top.ink) { l.approximate = true }
+    // A stack under a width factor or a lean of its own is laid out in them, unmeasured.
+    if (f.flags & (PARA_WIDTH | PARA_OBLIQUE)) != 0 { l.approximate = true }
+    let size = f.tall
+    let across = size * f.factor
+    let s = LayStack { over: top, under: bottom, size }
+    if separator == '#' {
+        // The top part's baseline at a digit's top, and the slash's middle at the bottom part's
+        // ink top, or a digit's where it has none.
+        let digit = l.glyph(data, f.face, lay_row('0').to_u64(), LAY_TOP)
+        let up = (if bottom.top > bottom.bottom { bottom.top - bottom.bottom } else { digit }) * size
+        // The gap after the top part is not widened or narrowed with the letters.
+        let after = top.ink * across + LAY_THIRD * size
+        s.over.x = -top.left * across
+        s.over.up = up
+        s.under.x = after - bottom.left * across
+        let x = top.ink * across + LAY_THIRD / 2.0 * size
+        let y = (if bottom.top > 0.0 { bottom.top } else { digit }) * size
+        s.stroked = true
+        s.x0 = x - LAY_SLASH_COS * across
+        s.y0 = y - LAY_SLASH_SIN * size
+        s.x1 = x + LAY_SLASH_COS * across
+        s.y1 = y + LAY_SLASH_SIN * size
+        s.ink = after + bottom.ink * across
+        s.top = up + (top.top - top.bottom) * size
+    } else {
+        let wide = top.ink.max(bottom.ink)
+        let bar = (bottom.top - bottom.bottom + LAY_GAP) * size
+        let up = bar + LAY_GAP * size
+        let centered = separator == '/'
+        s.over.x = (if centered { (wide - top.ink) / 2.0 * across } else { 0.0 }) - top.left * across
+        s.over.up = up
+        s.under.x = (if centered { (wide - bottom.ink) / 2.0 * across } else { 0.0 }) - bottom.left * across
+        s.stroked = centered
+        s.y0 = bar
+        s.x1 = wide * across
+        s.y1 = bar
+        s.ink = wide * across
+        s.top = up + (top.top - top.bottom) * size
+    }
+    s.bottom = bottom.bottom * size
+    let room = if f.face == LAY_FACE { lay_number(data, l.supplied + 1) } else { LAY_AFTER_STACK[f.face] }
+    s.advance = s.ink + room * across
+    // A centered stack's bar, or the middle of its slash, is half a height above the line.
+    let align = (f.flags & PARA_ALIGN) >> 13
+    if align == 1 && s.stroked {
+        let by = ((s.y0 + s.y1) / 2.0 - l.height / 2.0).max(0.0)
+        s.over.up -= by
+        s.under.up -= by
+        s.y0 -= by
+        s.y1 -= by
+        s.top -= by
+        s.bottom -= by
+    } else if align != 0 { l.approximate = true }
+    l.word.push(LayPart { from, to: l.cells.len(), format: slot, stack: l.stacks.len() })
+    l.stacks.push(s)
+}
+
+/// Breaks the value into lines, from the records of its codes.
+priv fn Lay.build(mut l: Lay, data: [u8], text: [u8], records: [u8], size: u64) fails { ParaRefused } {
+    let at = PARA_HEADER
+    while at < size {
+        let word = std.bytes.load_u32_le(records, at)
+        let tag = word & 15
+        if tag == 1 {
+            l.format(
+                data, word & 0xfffffff0, std.bytes.load_u32_le(records, at + 4), lay_f64(records, at + 8),
+                lay_f64(records, at + 16), lay_f64(records, at + 24), lay_f64(records, at + 32)
+            )?
+        } else if tag == 2 {
+            l.run_piece(data, text, records, at)
+        } else if tag == 3 {
+            l.end_word(data)
+            l.end_line()
+            l.close()
+            if (word & 16) != 0 { l.next_column = true }
+            l.paragraph += 1
+            l.limit = l.reaches()
+            l.new_line(true)
+            l.words = 0
+        } else if tag == 4 {
+            l.add_stack(data, text, records, at)
+        }
+        at = lay_next(records, at)
+    }
+}
+
+priv fn Lay.run_piece(mut l: Lay, data: [u8], text: [u8], records: [u8], at: u64) {
+    let slot = std.bytes.load_u32_le(records, at + 4).to_u64()
+    l.start_piece(slot)
+    let f = l.formats[slot]
+    // A `%%c` in an SHX font, or one leaned by a `\Q` code, is not measured.
+    if f.face < LAY_SHX && ((std.bytes.load_u32_le(records, at) & 16) != 0 || ((f.flags & PARA_OBLIQUE) != 0 && f.oblique != 0.0)) {
+        l.approximate = true
+    }
+    let i = at + 12
+    let stop = lay_next(records, at)
+    while i < stop {
+        let word = std.bytes.load_u32_le(records, i)
+        i += 4
+        if word >= PARA_LITERAL {
+            l.unit(data, word - PARA_LITERAL)
+        } else {
+            for k in word..std.bytes.load_u32_le(records, i) { l.unit(data, para_unit(text, k.to_u64())) }
+            i += 4
+        }
+    }
+    l.add_word(l.cells.len())
+}
+
+/// True for a line that holds spaces, or a tab, in a format of their own.
+priv fn Lay.lone_space(l: Lay, line: LayLine) -> bool {
+    for i in line.items..line.end {
+        let item = l.items[i]
+        if item.kind == LayKind.Stack { continue }
+        let f = l.formats[item.format]
+        let apart = false
+        if i > line.items && l.items[i - 1].kind == LayKind.Run { apart = !l.formats[l.items[i - 1].format].alike(f) }
+        if item.kind == LayKind.Tab {
+            if apart { return true }
+            continue
+        }
+        if i + 1 < line.end && l.items[i + 1].kind == LayKind.Run && !l.formats[l.items[i + 1].format].alike(f) { apart = true }
+        if !apart { continue }
+        let blank = true
+        for k in item.from..item.to {
+            let c = l.cells[k] & 0xffff
+            // Any white space is blank before the last piece of the value it holds.
+            if c != ' ' && !(k < item.tail && para_space(c)) { blank = false }
+        }
+        if blank { return true }
+    }
+    false
+}
+
+/// A line's ink along it, upright and leaned, and how far it reaches up and down.
+priv fn Lay.measure_line(mut l: Lay, data: [u8], index: u64) {
+    let line = l.lines[index]
+    let dimension = (l.flags & LAY_DIMENSION) != 0
+    let up: f64 = 0.0
+    let stack_up: f64 = 0.0
+    let down: f64 = 0.0
+    let started = false
+    let start = 0.0
+    let start_lean = 0.0
+    let end = 0.0
+    let drawn = false
+    let run_down: f64 = 0.0
+    let drop: f64 = 0.0
+    let tallest: f64 = 0.0
+    let last_lean = l.lean
+    for i in line.items..line.end {
+        if l.items[i].kind == LayKind.Run { tallest = tallest.max(l.formats[l.items[i].format].tall) }
+    }
+    for i in line.items..line.end {
+        let item = l.items[i]
+        if item.kind == LayKind.Tab {
+            started = true
+            continue
+        }
+        drawn = true
+        if item.kind == LayKind.Stack {
+            let s = l.stacks[item.stack]
+            stack_up = stack_up.max(s.top)
+            down = down.min(s.bottom)
+            drop = drop.max(-s.over.up).max(-s.under.up)
+            if !started { start = item.x }
+            started = true
+            end = item.x + s.ink
+            continue
+        }
+        let f = l.formats[item.format]
+        let align = (f.flags & PARA_ALIGN) >> 13
+        let room = tallest - f.tall
+        let rise = if align == 1 { room / 2.0 } else if align == 2 { room } else { 0.0 }
+        l.items[i].rise = rise
+        let top = if (f.flags & PARA_OVERLINE) != 0 { item.top.max(LAY_OVERLINE) } else { item.top }
+        up = up.max(top * f.tall + rise)
+        down = down.min(item.bottom * f.tall + rise)
+        if dimension {
+            let low: f64 = 0.0
+            if item.face >= LAY_SHX {
+                for k in item.from..item.to {
+                    if (l.cells[k] & 0xffff) == ' ' {
+                        low = -(if item.face == LAY_FACE { lay_number(data, l.supplied + 2) } else { LAY_UNIT[item.face] }) * f.tall
+                        break
+                    }
+                }
+            }
+            run_down = run_down.min(item.bottom * f.tall).min(low)
+        }
+        if !started {
+            let row = ((l.cells[item.from] >> 16) & 0xff).to_u64()
+            start = item.x + l.glyph(data, item.face, row, LAY_LEFT) * f.along
+            start_lean = f.lean * l.glyph(data, item.face, row, if f.lean < 0.0 { LAY_TOP } else { LAY_BOTTOM }) * f.tall
+            started = true
+        }
+        end = item.last + l.glyph(data, item.face, item.last_row, LAY_RIGHT) * f.along
+        last_lean = f.lean
+    }
+    let shift = 0.0
+    if line.end > line.items && l.items[line.items].kind == LayKind.Run && (line.spaced || l.lone_space(line)) {
+        shift = start - l.items[line.items].x
+    }
+    line.empty = !drawn
+    line.top = if drawn { up.max(stack_up) } else { l.height }
+    line.below = if stack_up > up { 0.0 } else { LAY_THIRD * tallest.max(l.height * (if drawn { 0.0 } else { 1.0 })) }
+    line.down = if dimension { run_down - (if stack_up > up { drop } else { 0.0 }) } else { down }
+    line.start = start
+    line.stop = end
+    line.shift = shift
+    line.leaned_start = start + start_lean - shift
+    line.leaned_end = if drawn { end + last_lean * line.top - shift } else { 0.0 }
+    l.lines[index] = line
+}
+
+/// Sets each line's baseline from the top of the box. Gives the box's height.
+priv fn Lay.descend(mut l: Lay) -> f64 {
+    let top = 0.0
+    let bottom = 0.0
+    for k in 0..l.lines.len() {
+        let line = l.lines[k]
+        let p = l.of(line.paragraph)
+        line.slot = top
+        if line.first {
+            let before = if k > 0 { l.of(line.paragraph - 1).after } else { 0.0 }
+            // A column's first line leaves out the room the paragraph before it leaves after it.
+            line.slot = top - before
+            top -= (if p.before > 0.0 { p.before.max(0.25 * l.height) } else { p.before }) + before
+        }
+        let slot = 0.0
+        if p.spacing == 'e' {
+            line.baseline = top - p.space
+            slot = LAY_PITCH * p.space
+            // The box ends two thirds of the spacing below the last baseline, less four thirds of
+            // what the spacing passes the height by.
+            let past = (p.space - l.height).max(0.0)
+            bottom = line.baseline - (2.0 * p.space - 4.0 * past) / 3.0
+        } else if p.spacing != 0 {
+            let natural = line.top + line.below
+            line.baseline = top - line.top
+            slot = p.space * 1.25 * natural
+            bottom = top - slot.min(natural)
+        } else if (l.flags & LAY_EXACTLY) != 0 {
+            line.baseline = top - l.height
+            slot = LAY_PITCH * l.spacing * l.height
+            bottom = line.baseline - LAY_THIRD * l.height
+        } else {
+            line.baseline = top - line.top
+            slot = l.spacing * (line.top + line.below + LAY_THIRD * l.height)
+            bottom = line.baseline + line.down
+        }
+        line.bottom = bottom
+        top -= slot
+        l.lines[k] = line
+    }
+    -bottom
+}
+
+/// How high the column at `k` is, or infinitely where it takes the rest.
+priv fn Lay.column_height(l: Lay, data: [u8], k: u64) -> f64 {
+    let at = if (l.flags & LAY_REPEAT) != 0 { std.num.min(k, l.height_count - 1) } else { k }
+    if at >= l.height_count { return std.f64.INFINITY }
+    let tall = lay_number(data, l.heights + at)
+    if tall <= 0.0 { std.f64.INFINITY } else { tall }
+}
+
+/// Moves the lines across the columns. Gives the height each column takes.
+priv fn Lay.flow(mut l: Lay, data: [u8]) -> Vec<f64> {
+    let heights: Vec<f64> = []
+    let column: u64 = 0
+    let shift = 0.0
+    let first: u64 = 0
+    for k in 0..l.lines.len() {
+        let line = l.lines[k]
+        // The last static column and the one past the heights given take the rest.
+        let tall = l.column_height(data, column)
+        let more = column + 1 < l.column_count && tall.is_finite()
+        let below = -(line.bottom + shift) > tall + LAY_SLACK * l.height
+        if k > first && more && (line.column || below) {
+            column += 1
+            first = k
+            shift = -line.slot
+        }
+        line.baseline += shift
+        line.in_column = column
+        l.lines[k] = line
+        let height = -(line.bottom + shift)
+        if column < heights.len() { heights[column] = height } else { heights.push(height) }
+    }
+    heights
+}
+
+priv fn Lay.top_of(l: Lay, tall: f64) -> f64 {
+    if l.valign == 1 { tall / 2.0 } else if l.valign == 2 { tall } else { 0.0 }
+}
+
+/// The reference's comparisons, which keep the first of two zeros.
+priv fn Lay.include(mut l: Lay, x: f64, y: f64) {
+    if x < l.ink.left { l.ink.left = x }
+    if y < l.ink.bottom { l.ink.bottom = y }
+    if x > l.ink.right { l.ink.right = x }
+    if y > l.ink.top { l.ink.top = y }
+}
+
+priv fn Lay.stroke(mut l: Lay, kind: f64, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if !l.measure { l.strokes.push(LayStroke { kind, x0, y0, x1, y1 }) }
+    l.include(x0, y0)
+    l.include(x1, y1)
+}
+
+/// The underline, overline and strike-through of a format from `x0` to `x1` on the line, of
+/// characters `size` high on a baseline `rise` above the line's.
+priv fn Lay.lined(mut l: Lay, data: [u8], f: LayFormat, face: u64, x0: f64, x1: f64, size: f64, rise: f64) {
+    if (f.flags & (PARA_UNDERLINE | PARA_OVERLINE | PARA_STRIKE)) == 0 { return }
+    let base = l.baseline + rise
+    if (f.flags & PARA_UNDERLINE) != 0 {
+        let up = base - (if face < LAY_SHX { 0.2 } else { l.reach_below(data, face) }) * size
+        l.stroke(0.0, x0, up, x1, up)
+    }
+    if (f.flags & PARA_OVERLINE) != 0 {
+        let up = base + LAY_OVERLINE * size
+        l.stroke(1.0, x0, up, x1, up)
+    }
+    if (f.flags & PARA_STRIKE) != 0 {
+        let up = base + 0.5 * size
+        l.stroke(2.0, x0, up, x1, up)
+    }
+}
+
+/// How far the gaps before a place of the line have grown it.
+priv fn Lay.grow(mut l: Lay, x: f64) -> f64 {
+    while l.gap < l.gaps.len() && l.gaps[l.gap] <= x {
+        l.grown += l.stretch
+        l.gap += 1
+    }
+    l.grown
+}
+
+/// Draws a run whose advances at height 1 are `sum`, from the character at `first` to `last`.
+priv fn Lay.draw(mut l: Lay, data: [u8], mut out: [u8], mut at: u64, given: LayRun, sum: f64, first: u64, last: u64) -> LayRun {
+    let run = given
+    // A run too small for the writers' decimals draws nothing in the preview.
+    if !(run.size >= LAY_LEAST) { l.approximate = true }
+    let scale = run.size * run.factor
+    let head = 0.0
+    let tail = 0.0
+    if run.face < LAY_REGULAR || run.face == LAY_FACE {
+        head = l.glyph(data, run.face, first, LAY_HEAD)
+        tail = l.glyph(data, run.face, last, LAY_TAIL)
+    }
+    run.advance = sum * scale
+    run.start = run.x + head * scale
+    run.end = run.x + (sum + tail) * scale
+    if l.measure {
+        run.blank = true
+        for k in run.from..run.to {
+            if !para_space(l.cells[k] & 0xffff) {
+                run.blank = false
+                break
+            }
+        }
+        l.runs.push(run)
+    } else {
+        let values = [
+            run.from.to_f64(), run.to.to_f64(), run.x, run.base, run.size, run.face.to_f64(), run.advance,
+            run.start, run.end, run.factor, run.angle, run.color,
+        ]
+        lay_puts(mut out, mut at, values)
+    }
+    let below = l.reach_below(data, run.face) * run.size
+    let reach = run.top.max(1.0) * run.size
+    let from = run.start.min(run.x)
+    let to = run.end.max(run.x + run.advance)
+    l.include(from - run.lean * below, run.base - below)
+    l.include(to + run.lean * reach, run.base + reach)
+    l.include(from + run.lean * reach, run.base + reach)
+    l.include(to - run.lean * below, run.base - below)
+    run
+}
+
+/// Draws a run by its characters.
+priv fn Lay.draw_text(mut l: Lay, data: [u8], mut out: [u8], mut at: u64, run: LayRun) -> LayRun {
+    let sum = 0.0
+    let first = LAY_NONE
+    let last: u64 = 0
+    let k = run.from
+    while k < run.to {
+        last = ((l.cells[k] >> 16) & 0xff).to_u64()
+        if first == LAY_NONE { first = last }
+        sum += l.glyph(data, run.face, last, LAY_ADVANCE)
+        k = l.after(k, run.to)
+    }
+    l.draw(data, mut out, mut at, run, sum, first, last)
+}
+
+/// The places along a line past which a stretched line grows by a share of what it lacks: after
+/// each space that follows a character since its last tab, or, distributed, before each character
+/// and stack since it but the first.
+priv fn Lay.find_gaps(mut l: Lay, data: [u8], from: u64, to: u64, distributed: bool) {
+    let seen = false
+    for i in from..to {
+        let item = l.items[i]
+        if item.kind == LayKind.Stack {
+            if distributed && seen { l.gaps.push(item.x) }
+            seen = true
+            continue
+        }
+        let along = l.formats[item.format].along
+        let x = item.x
+        let k = item.from
+        while k < item.to {
+            let cell = l.cells[k]
+            let advance = l.glyph(data, item.face, ((cell >> 16) & 0xff).to_u64(), LAY_ADVANCE) * along
+            let space = (cell & 0xffff) == ' '
+            if distributed {
+                if seen { l.gaps.push(x) }
+                seen = true
+            } else if space {
+                if seen { l.gaps.push(x + advance) }
+            } else { seen = true }
+            x += advance
+            k = l.after(k, item.to)
+        }
+    }
+}
+
+/// Draws a run of a stretched line: each word and each space, or each character, on its own.
+priv fn Lay.draw_apart(mut l: Lay, data: [u8], mut out: [u8], mut at: u64, item: LayItem, given: LayRun, offset: f64, distributed: bool) {
+    let f = l.formats[item.format]
+    let x = item.x
+    let start = item.from
+    let piece = x
+    let after_space = false
+    let k = item.from
+    while k <= item.to {
+        let done = k == item.to
+        let cell = if done { 0u32 } else { l.cells[k] }
+        let space = (cell & 0xffff) == ' '
+        if (done || distributed || space || after_space) && k > start {
+            let stand = piece + offset + l.grow(piece)
+            let run = l.draw_text(data, mut out, mut at, LayRun { from: start, to: k, x: stand, ..given })
+            l.lined(data, f, item.face, run.x, run.x + run.advance, f.tall, item.rise)
+            start = k
+            piece = x
+        }
+        if done { break }
+        after_space = space
+        x += l.glyph(data, item.face, ((cell >> 16) & 0xff).to_u64(), LAY_ADVANCE) * f.along
+        k = l.after(k, item.to)
+    }
+}
+
+/// Where a line's box reaches along it on its baseline and at its top, so that it holds each run
+/// leaned by its own angle up to its own top: low left, low right, high right and high left.
+priv fn Lay.sides(l: Lay, line: LayLine, start: f64, end: f64) -> [f64; 4] {
+    let count = l.runs.len()
+    let tallest: f64 = 0.0
+    let first = count
+    let last: u64 = 0
+    for i in 0..count {
+        let run = l.runs[i]
+        tallest = tallest.max(run.base - line.baseline + run.size)
+        if !run.blank {
+            if first == count { first = i }
+            last = i
+        }
+    }
+    if !(line.top > 0.0) || !(tallest > 0.0) || first == count { return [start, end, end, start] }
+    let top = line.top
+    let lean = l.runs[last].lean
+    let left = std.f64.INFINITY
+    let upright = end
+    let leaning = end
+    for i in first..=last {
+        let run = l.runs[i]
+        if run.blank { continue }
+        let foot = run.base - line.baseline
+        let head = foot.max((foot + run.size) * top / tallest).min(top)
+        if head <= 0.0 { continue }
+        let from = if i == first { start } else { start.max(run.start) }
+        let to = if i == last { end } else { end.min(run.end) }
+        for y in [foot.max(0.0), head] {
+            let x = to + run.lean * (y - foot)
+            upright = upright.max(x)
+            leaning = leaning.max(x - lean * y)
+            if y > 0.0 { left = left.min((from + run.lean * (y - foot) - start) / y) }
+        }
+    }
+    let high = start + (if left.is_finite() { left } else { 0.0 }) * top
+    // Halfway up, the upright side stands at `upright` and the leaning one at leaning + lean * top / 2.
+    if upright <= leaning + lean * top / 2.0 { return [start, upright, upright, high] }
+    [start, leaning, leaning + lean * top, high]
+}
+
+/// Writes a point of the layout where it is in the drawing.
+priv fn lay_point(data: [u8], mut out: [u8], mut at: u64, along: f64, up: f64) {
+    let cos = lay_number(data, LAY_COS)
+    let sin = lay_number(data, LAY_SIN)
+    let point = [
+        lay_number(data, LAY_X) + along * cos - up * sin, lay_number(data, LAY_Y) + along * sin + up * cos,
+    ]
+    lay_puts(mut out, mut at, point)
+}
+
+priv fn lay_corners(data: [u8], mut out: [u8], mut at: u64, b: [f64; 4]) {
+    lay_point(data, mut out, mut at, b[0], b[1])
+    lay_point(data, mut out, mut at, b[2], b[1])
+    lay_point(data, mut out, mut at, b[2], b[3])
+    lay_point(data, mut out, mut at, b[0], b[3])
+}
+
+priv fn lay_flag(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// The most bytes the output can take.
+priv fn Lay.room(l: Lay, columns: u64) -> u64 {
+    let runs = l.items.len() + 2 * l.stacks.len()
+    // A stretched line draws each character on its own.
+    for i in 0..l.properties.len() {
+        if l.properties[i].justification == 'j' || l.properties[i].justification == 'd' {
+            runs += l.cells.len()
+            break
+        }
+    }
+    let size = LAY_MEASURE + 4 * columns + 11 * l.lines.len() + l.cells.len() / 4 + 1
+    if !l.measure { size += 12 * runs + 15 * (runs + l.items.len()) }
+    8 * size
+}
+
+/// Places every line across the box and writes the layout, or its measure. Gives its size.
+priv fn Lay.finish(mut l: Lay, data: [u8], mut out: [u8], same: bool, problem: [f64; 4]) -> u64 {
+    for k in 0..l.lines.len() { l.measure_line(data, k) }
+    let height = l.descend()
+    let columns: Vec<f64> = []
+    let count: u64 = 1
+    let given = l.width
+    let flows = l.column_count > 0
+    if flows {
+        columns = l.flow(data)
+        height = std.f64.NEG_INFINITY
+        for i in 0..columns.len() { height = height.max(columns[i]) }
+        // Static columns stand as wide as all of them, filled or not.
+        count = if (l.flags & LAY_FIXED) != 0 { l.column_count } else { columns.len() }
+    }
+    let room = l.room(count)
+    if room > out.len() {
+        std.bytes.store_u64_le_slice(mut out, 0, room.to_f64().to_bits())
+        return 8
+    }
+    let top = l.top_of(height)
+    // The width of the box: of all its columns and the gutters between them.
+    let wide = given + (if flows { (count - 1).to_f64() * (given + l.gutter) } else { 0.0 })
+    let left = 0.0
+    if given > 0.0 {
+        if l.align == 1 { left = -wide / 2.0 }
+        if l.align == 2 { left = -wide }
+    }
+    let at = if l.measure { LAY_MEASURE } else { LAY_LAYOUT + 4 * count }
+    let widest: f64 = 0.0
+    let drawn: u64 = 0
+    for k in 0..l.lines.len() {
+        let line = l.lines[k]
+        line.baseline = (if flows { l.top_of(columns[line.in_column]) } else { top }) + line.baseline
+        l.baseline = line.baseline
+        let offset = l.across(data, line, k, left)
+        if flows { offset += line.in_column.to_f64() * (given + l.gutter) }
+        let head = at
+        if l.measure { l.runs.clear() } else { at += 8 }
+        let runs = l.draw_line(data, mut out, mut at, line, offset)
+        widest = widest.max(line.stop - line.start)
+        let start = if line.empty { 0.0 } else { line.start + offset }
+        let end = if line.empty { 0.0 } else { line.stop + offset + l.grown }
+        // The cells of a line follow one another, but for what it drops at its end.
+        let from: u64 = 0
+        let to: u64 = 0
+        if line.end > line.items {
+            from = l.items[line.items].from
+            to = l.items[line.end - 1].to
+        }
+        if l.measure && runs == 0 { continue }
+        drawn += 1
+        let cells = [from.to_f64(), to.to_f64()]
+        lay_puts(mut out, mut head, cells)
+        if l.measure {
+            lay_put(mut out, mut head, line.in_column.to_f64())
+            let side = l.sides(line, start, end)
+            lay_point(data, mut out, mut head, side[0], line.baseline)
+            lay_point(data, mut out, mut head, side[1], line.baseline)
+            lay_point(data, mut out, mut head, side[2], line.baseline + line.top)
+            lay_point(data, mut out, mut head, side[3], line.baseline + line.top)
+            at = head
+        } else {
+            let values = [line.baseline, start, end, line.top, line.in_column.to_f64(), runs.to_f64()]
+            lay_puts(mut out, mut head, values)
+        }
+    }
+    let frame_width = if given > 0.0 { wide } else { widest }
+    let frame_left = if l.align == 1 { -frame_width / 2.0 } else if l.align == 2 { -frame_width } else { 0.0 }
+    let frame = [frame_left, top - height, frame_left + frame_width, top]
+    let ink = [l.ink.left, l.ink.bottom, l.ink.right, l.ink.top]
+    let inked = ink[0] != std.f64.INFINITY
+    let units: f64 = if same { -1.0 } else { l.cells.len().to_f64() }
+    let next: u64 = 0
+    if l.measure {
+        let head = [lay_flag(l.approximate), drawn.to_f64(), units, lay_flag(inked)]
+        lay_puts(mut out, mut next, head)
+        lay_corners(data, mut out, mut next, frame)
+        if inked {
+            lay_corners(data, mut out, mut next, ink)
+            lay_bounds(mut out, next - 8)
+        }
+    } else {
+        let head = [lay_flag(l.approximate), drawn.to_f64(), l.strokes.len().to_f64(), count.to_f64(), units]
+        lay_puts(mut out, mut next, problem)
+        lay_puts(mut out, mut next, head)
+        lay_puts(mut out, mut next, frame)
+        lay_put(mut out, mut next, lay_flag(inked))
+        lay_puts(mut out, mut next, ink)
+        for i in 0..count {
+            let tall = if !flows { height } else if i < columns.len() { columns[i] } else { 0.0 }
+            let x = frame_left + i.to_f64() * (given + l.gutter)
+            let high = l.top_of(tall)
+            let values = [
+                if flows { x } else { frame[0] }, high - tall, if flows { x + given } else { frame[2] }, high,
+            ]
+            lay_puts(mut out, mut next, values)
+        }
+        for i in 0..l.strokes.len() {
+            let s = l.strokes[i]
+            let values = [s.kind, s.x0, s.y0, s.x1, s.y1]
+            lay_puts(mut out, mut at, values)
+        }
+    }
+    let size = 8 * at
+    if !same {
+        for i in 0..l.cells.len() { std.bytes.store_u16_le_slice(mut out, size + 2 * i, (l.cells[i] & 0xffff).to_u16()) }
+        size += 2 * l.cells.len()
+    }
+    size
+}
+
+/// The box around the four corners at `at`, written after them.
+priv fn lay_bounds(mut out: [u8], at: u64) {
+    let b = ModelBounds {}
+    for i in 0..4 {
+        let x = lay_number(out, at + 2 * i)
+        let y = lay_number(out, at + 2 * i + 1)
+        if x < b.left { b.left = x }
+        if x > b.right { b.right = x }
+        if y < b.bottom { b.bottom = y }
+        if y > b.top { b.top = y }
+    }
+    let next = at + 8
+    let values = [b.left, b.bottom, b.right, b.top]
+    lay_puts(mut out, mut next, values)
+}
+
+/// Where a line's first point stands from the paragraph's point, and how its gaps grow.
+priv fn Lay.across(mut l: Lay, data: [u8], line: LayLine, k: u64, box_left: f64) -> f64 {
+    let given = l.width
+    let p = l.of(line.paragraph)
+    let last = k + 1 >= l.lines.len() || l.lines[k + 1].paragraph != line.paragraph
+    let own = p.justification
+    if own == 'j' && last { own = 0 }
+    let style: u32 = own
+    if own == 0 { style = if l.align == 1 { 'c' } else if l.align == 2 { 'r' } else { 'l' } }
+    // The line is laid out from the left of the box, then moved across to its place: its ink from
+    // `origin` to the right indent, or about the point without a width.
+    let at = (if line.placed { line.at } else { line.origin }) + line.shift
+    let from = if given > 0.0 { line.origin } else { 0.0 }
+    let to = if given > 0.0 { line.origin.max(given - p.right) } else { 0.0 }
+    let ink_from = at + line.leaned_start
+    let ink_to = at + line.leaned_end
+    l.gaps.clear()
+    l.gap = 0
+    l.grown = 0.0
+    l.stretch = 0.0
+    let distributed = style == 'd'
+    // A line wider than its room is not squeezed: it stands as one with no gaps would.
+    if !line.empty && given > 0.0 && (style == 'j' || distributed) && !(to < ink_to) {
+        l.find_gaps(data, l.after_tab(line), line.end, distributed)
+        if l.gaps.len() > 0 {
+            l.stretch = (to - ink_to) / l.gaps.len().to_f64()
+            // Where each word of a stretched line in an SHX font stands is not measured.
+            for i in line.items..line.end {
+                if l.items[i].kind != LayKind.Tab && l.items[i].face < LAY_SHX { l.approximate = true }
+            }
+        }
+    }
+    let across = 0.0
+    if style == 'c' || (distributed && l.gaps.len() == 0) {
+        across = (from + to) / 2.0 - (ink_from + ink_to) / 2.0
+    } else if style == 'r' { across = to - ink_to }
+    box_left + at + across
+}
+
+/// The item after a line's last tab.
+priv fn Lay.after_tab(l: Lay, line: LayLine) -> u64 {
+    let i = line.end
+    while i > line.items && l.items[i - 1].kind != LayKind.Tab { i -= 1 }
+    i
+}
+
+/// Draws what a line holds. Gives how many runs it draws.
+priv fn Lay.draw_line(mut l: Lay, data: [u8], mut out: [u8], mut at: u64, line: LayLine, offset: f64) -> u64 {
+    let before = at
+    let stretched = l.gaps.len() > 0
+    let after = if stretched { l.after_tab(line) } else { line.end }
+    let distributed = l.of(line.paragraph).justification == 'd'
+    for i in line.items..line.end {
+        let item = l.items[i]
+        let f = l.formats[item.format]
+        if item.kind == LayKind.Tab {
+            l.lined(data, f, item.face, offset + item.x, offset + item.advance, l.height, 0.0)
+            continue
+        }
+        let run = LayRun {
+            from: item.from, to: item.to, x: item.x + offset, base: l.baseline + item.rise, size: f.tall,
+            face: item.face, top: item.top, factor: f.factor, lean: f.lean, angle: f.angle, color: f.color,
+        }
+        if item.kind == LayKind.Stack {
+            let s = l.stacks[item.stack]
+            let x = item.x + offset + (if i >= after { l.grow(item.x) } else { 0.0 })
+            for part in [s.over, s.under] {
+                if part.to == part.from { continue }
+                let _ = l.draw_text(data, mut out, mut at, LayRun { from: part.from, to: part.to, x: x + part.x, base: l.baseline + part.up, size: s.size, top: part.top, ..run })
+            }
+            if s.stroked { l.stroke(3.0, x + s.x0, l.baseline + s.y0, x + s.x1, l.baseline + s.y1) }
+        } else if i >= after {
+            l.draw_apart(data, mut out, mut at, item, run, offset, distributed)
+        } else {
+            if item.odd {
+                let _ = l.draw_text(data, mut out, mut at, run)
+            } else {
+                let _ = l.draw(data, mut out, mut at, run, item.sum, ((l.cells[item.from] >> 16) & 0xff).to_u64(), item.last_row)
+            }
+            l.lined(data, f, item.face, run.x, run.x + item.advance, f.tall, item.rise)
+        }
+    }
+    if l.measure { l.runs.len() } else { (at - before) / 12 }
+}
+
+/// Whether the value holds no code and no character that needs one, so that it is one run.
+priv fn lay_plain(text: [u8]) -> bool {
+    for i in 0..para_len(text) {
+        let c = std.bytes.load_u16_le(text, 2 * i)
+        if c >= 0xd800 && (c <= 0xdfff || (c >= 0xe800 && c <= 0xe8ff)) { return false }
+        if c >= 0x7f && c != 0x7f { continue }
+        if (c < 32 && c != '\t') || c == '\\' || c == '{' || c == '}' || c == 0x7f { return false }
+        if c == '%' && i > 0 && std.bytes.load_u16_le(text, 2 * i - 2) == '%' { return false }
+    }
+    true
+}
+
+priv fn lay_run(data: [u8], mut out: [u8]) -> u64 fails { ParaRefused } {
+    let units = lay_whole(data, LAY_UNITS)
+    let flags = lay_whole(data, LAY_FLAGS).to_u32()
+    let heights = LAY_INPUT
+    let height_count = lay_whole(data, LAY_HEIGHTS)
+    let tangents = heights + height_count
+    let tangent_count = lay_whole(data, LAY_TANGENTS)
+    let supplied = tangents + 2 * tangent_count
+    let from = 8 * supplied + (if (flags & LAY_SUPPLIED) != 0 { LAY_FACE_SIZE } else { 0 })
+    let own = lay_whole(data, LAY_OWN)
+    if from + 2 * units != data.len() || own >= LAY_REGULAR { fail ParaRefused {} }
+    if (flags & LAY_REPEAT) != 0 && height_count == 0 { fail ParaRefused {} }
+    let text = data[from..data.len()]
+    let plain = lay_plain(text)
+    let l = Lay {
+        measure: lay_whole(data, LAY_OP) == 1, flags, own, family: lay_whole(data, LAY_FAMILY), supplied, tangents,
+        tangent_count, heights, height_count, column_count: lay_whole(data, LAY_COUNT),
+        gutter: lay_number(data, LAY_GUTTER), align: lay_whole(data, LAY_ALIGN), valign: lay_whole(data, LAY_VALIGN),
+        height: lay_number(data, LAY_HEIGHT), factor: lay_number(data, LAY_FACTOR), angle: lay_number(data, LAY_ANGLE),
+        lean: lay_number(data, LAY_LEAN), width: lay_number(data, LAY_WIDTH), spacing: lay_number(data, LAY_SPACING),
+        approximate: (flags & LAY_UNKNOWN_FONT) != 0,
+        cells: Vec.with_capacity(units), formats: [], stacks: [], properties: [], stops: [], items: [], lines: [],
+        word: [], spaces: [], line: LayLine { items: 0, paragraph: 0, first: true, column: false, origin: 0.0 },
+        limit: std.f64.INFINITY, gaps: [], strokes: [], runs: [],
+    }
+    let problem = [0.0f64; 4]
+    let same = plain
+    if plain {
+        l.new_line(true)
+        l.limit = l.reaches()
+        if units > 0 {
+            l.format(data, 0, 0, 1.0, 0.0, 0.0, 0.0)?
+            l.start_piece(0)
+            for i in 0..units {
+                let c = para_unit(text, i)
+                if c == 0xa0 { same = false }
+                l.unit(data, c)
+            }
+            l.add_word(l.cells.len())
+        }
+    } else {
+        let records = std.bytes.Bytes.zeroed(64 + 20 * units)
+        let size = para_parse(text, mut records.slice_mut(0, records.len()))?
+        for i in 0..4 { problem[i] = std.bytes.load_u32_le(records, 4 * i).to_f64() }
+        problem[0] = (std.bytes.load_u32_le(records, 0) & 0xff).to_f64()
+        if problem[0] != 0.0 { l.approximate = true }
+        same = false
+        l.resolve(records, size)
+        l.new_line(true)
+        l.limit = l.reaches()
+        l.build(data, text, records, size)?
+    }
+    l.end_word(data)
+    l.end_line()
+    l.close()
+    if l.lean != 0.0 && l.shx { l.approximate = true }
+    l.finish(data, mut out, same, problem)
+}
+
+/// Lays a paragraph out, or measures it. The input is numbers, which paragraph-layout.mjs names,
+/// and then UTF-16 units. The output is numbers and then the characters it draws, or eight bytes
+/// that say how many it needs. Discard the output on zero and call the reference.
+@export("tsdraft_paragraph_layout")
+pub fn paragraph_layout(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 8 * LAY_INPUT || data.len() > 0x3fffffff || out.len() < 8 { return 0 }
+    let size = lay_run(data, mut out) catch { ParaRefused { .. } => 0 }
+    if size > 0xffffffff { return 0 }
+    size.to_u32()
+}
+
+/// A paragraph 1 high in Arial, as wide as `width`, with one column or two 1 high and 1 apart.
+priv fn lay_input(value: str, width: f64, columns: bool) -> std.bytes.Bytes {
+    let numbers = [0.0f64; 22]
+    numbers[LAY_OWN] = 11.0
+    numbers[LAY_HEIGHT] = 1.0
+    numbers[LAY_FACTOR] = 1.0
+    numbers[LAY_WIDTH] = width
+    numbers[LAY_SPACING] = 1.0
+    numbers[LAY_FAMILY] = 22.0
+    numbers[LAY_COS] = 1.0
+    numbers[LAY_UNITS] = value.len().to_f64()
+    if columns {
+        numbers[LAY_FLAGS] = (LAY_FIXED | LAY_REPEAT).to_f64()
+        numbers[LAY_COUNT] = 2.0
+        numbers[LAY_GUTTER] = 1.0
+        numbers[LAY_HEIGHTS] = 1.0
+        numbers[LAY_INPUT] = 1.0
+    }
+    let data = std.bytes.Bytes.new()
+    for i in 0..(if columns { LAY_INPUT + 1 } else { LAY_INPUT }) { data.push_u64_le(numbers[i].to_bits()) }
+    for i in 0..value.len() { data.push_u16_le(value.byte(i).to_u16()) }
+    data
+}
+
+test "a paragraph's frame, ink and run" {
+    let out = [0u8; 1024]
+    // One column, one line and one run, whose text is the value's own.
+    assert paragraph_layout(lay_input("A", 0.0, false), mut out) == 8 * (18 + 4 + 8 + 12)
+    let head: [f64; 14] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 0.93383356071, 0.0, 1.0]
+    for i in 0..head.len() { assert lay_number(out, i) == head[i] }
+    let line: [f64; 15] = [0.0, 1.0, -1.0, 0.0, 0.93383356071, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 1.0, 11.0, 0.93178717599]
+    for i in 0..line.len() { assert lay_number(out, 22 + i) == line[i] }
+}
+
+test "a paragraph wraps at its width and flows through its columns" {
+    let out = [0u8; 2048]
+    assert paragraph_layout(lay_input("A A", 1.5, false), mut out) == 8 * (18 + 4 + 2 * (8 + 12))
+    // The second line holds the third character, and the box is as wide as given.
+    assert lay_number(out, 5) == 2.0 && lay_number(out, 11) == 1.5
+    assert lay_number(out, 42) == 2.0 && lay_number(out, 43) == 3.0
+    // The value's `\P` leaves the text drawn, which follows the numbers.
+    let size = paragraph_layout(lay_input("A\\PA", 1.0, true), mut out).to_u64()
+    assert size == 8 * (18 + 2 * 4 + 2 * (8 + 12)) + 2 * 2
+    assert lay_number(out, 7) == 2.0 && lay_number(out, 8) == 2.0 && lay_number(out, 11) == 3.0
+    assert lay_number(out, 26 + 6) == 0.0 && lay_number(out, 46 + 6) == 1.0
+    assert lay_number(out, 46 + 2) == -1.0 && lay_number(out, 46 + 3) == 2.0
+    assert std.bytes.load_u16_le(out, size - 4) == 'A' && std.bytes.load_u16_le(out, size - 2) == 'A'
+}
+
+test "the bar and the parts of a paragraph's stack" {
+    let out = [0u8; 2048]
+    assert paragraph_layout(lay_input("A\\S1/2;", 0.0, false), mut out) == 8 * (18 + 4 + 8 + 3 * 12 + 5) + 2 * 4
+    assert lay_number(out, 6) == 1.0
+    assert lay_number(out, 22 + 7) == 3.0
+    let bar: [f64; 5] = [3.0, 0.93178717599, -1.1707594361066667, 1.5941336971300002, -1.1707594361066667]
+    for i in 0..bar.len() { assert lay_number(out, 66 + i) == bar[i] }
+}
+
+test "paragraphs left to the reference, and room for the answer" {
+    let out = [0u8; 2048]
+    let data = lay_input("A A", 1.5, false)
+    for n in 0..data.len() { assert paragraph_layout(data.view_of()[0..n], mut out) == 0 }
+    for n in 0..8 { assert paragraph_layout(data, mut out[0..n]) == 0 }
+    // Eight bytes that say how many it needs, with which it answers.
+    assert paragraph_layout(data, mut out[0..8]) == 8
+    let room = lay_number(out, 0).to_u64()
+    assert room >= 8 * (18 + 4 + 2 * (8 + 12)) && room < out.len()
+    assert paragraph_layout(data, mut out[0..room - 1]) == 8
+    assert paragraph_layout(data, mut out[0..room]) > 8
+    // An angle whose tangent JavaScript did not give.
+    assert paragraph_layout(lay_input("\\Q15;A", 0.0, false), mut out) == 0
+}

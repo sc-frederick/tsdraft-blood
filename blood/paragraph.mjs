@@ -9,7 +9,7 @@ const literal = 0x80000000;
 const most = 0x400000;
 
 // By the numbers paragraph.blood gives. Each takes the code's letter and what it quotes.
-const problems = [
+export const problems = [
   undefined,
   () => reference.PARAGRAPH_CONTROL,
   () => reference.PARAGRAPH_ASTRAL,

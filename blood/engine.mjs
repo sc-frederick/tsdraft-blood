@@ -13,7 +13,7 @@ import { curvesAPI } from "./curves.mjs";
 import { objectReader } from "./object-read.mjs";
 import { modelAPI } from "./model.mjs";
 import { geometryAPI } from "./geometry.mjs";
-import { layoutWithCodes, measured } from "../src/paragraphs.ts";
+import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
 import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
@@ -38,6 +38,7 @@ export const symbols = [
   "tsdraft_operators",
   "tsdraft_path",
   "tsdraft_paragraph",
+  "tsdraft_paragraph_layout",
   "tsdraft_container",
   "tsdraft_sections",
   "tsdraft_handles",
@@ -97,8 +98,7 @@ export function createEngine(call) {
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
   const codes = paragraphAPI(call);
   const reader = objectReader(call);
-  const layoutParagraph = (p) => layoutWithCodes(p, codes.parseParagraph);
-  const layoutDimensionText = (p) => layoutWithCodes(p, codes.parseParagraph, "dimension");
+  const { within, outside, ...paragraphs } = paragraphLayoutAPI(call);
 
   // Sheet labels, dimensions and table cells repeat across viewports. Keep
   // parsed codes private to one plot. Layout still uses each instance's style.
@@ -137,15 +137,11 @@ export function createEngine(call) {
     ...measureAPI(call),
     ...codes,
     ...dwgEdits(call, storedPage, reader),
-    layoutParagraph,
-    layoutDimensionText,
-    layoutCellText: (p) => layoutWithCodes(p, codes.parseParagraph, "cell"),
-    measureParagraph: (p) => measured(p, layoutParagraph(p)),
-    measureDimensionText: (p) => measured(p, layoutDimensionText(p)),
+    ...paragraphs,
     compressPage,
     decompressPage,
     toDWG(drawing) {
-      return toDWG(drawing, call);
+      return within(() => toDWG(drawing, call));
     },
     async readDWG(input, options) {
       const { read } = await readDWGDocument(input, options, undefined, storedPage, reader);
@@ -173,16 +169,22 @@ export function createEngine(call) {
       return readDXF(input, options, call);
     },
     toSVG(drawing, options) {
-      return renderer()(drawing, options);
+      return within(() => renderer()(drawing, options));
     },
     toDXFR12: r12,
     toDXF(drawing, options = {}) {
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : toDXFR2018(drawing, options, call);
+      return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
     },
     toPDF(drawing, options = {}) {
-      return plotPDF(drawing, options, assembly(), renderer());
+      const own = {
+        ...options,
+        ...(options.deflate && { deflate: outside(options.deflate) }),
+        ...(options.missing && { missing: outside(options.missing) }),
+      };
+
+      return within(() => plotPDF(drawing, own, assembly(), renderer()));
     },
     svgToPDF(pictures, options = {}) {
       return plotPictures(pictures, options, assembly());

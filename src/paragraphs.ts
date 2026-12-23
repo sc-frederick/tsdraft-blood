@@ -854,12 +854,38 @@ function resolve(pieces: readonly ParagraphPiece[], height: number): Resolved[] 
   return out;
 }
 
+/** Lays paragraphs out in place of this module for the length of one synchronous call. */
+export interface LayoutBackend {
+  /**
+   * The layout as `layoutWithCodes` gives it, or undefined for a paragraph this module must lay
+   * out. The caller must not change it, since it may be shared.
+   */
+  layout(paragraph: ParagraphToMeasure, kind?: "dimension" | "cell"): ParagraphLayout | undefined;
+}
+
+let backend: LayoutBackend | undefined;
+
+/** Runs `run` with `next` laying out its paragraphs, or this module for undefined. */
+export function withLayoutBackend<T>(next: LayoutBackend | undefined, run: () => T): T {
+  const before = backend;
+  backend = next;
+
+  try {
+    return run();
+  } finally {
+    backend = before;
+  }
+}
+
 /** Internal entry used when a renderer supplies its own MTEXT parser. */
 export function layoutWithCodes(
   paragraph: ParagraphToMeasure,
   parse: typeof parseParagraph,
   kind?: "dimension" | "cell",
 ): ParagraphLayout {
+  const held = backend?.layout(paragraph, kind);
+
+  if (held) return held;
   const settings = settingsOf(paragraph);
 
   return layOut(kind ? { ...settings, [kind]: true } : settings, parse(paragraph.value));
@@ -898,7 +924,7 @@ export function measureDimensionText(paragraph: ParagraphToMeasure): ParagraphMe
 }
 
 /** What a paragraph's layout reads of it apart from its value, with each number as written. */
-interface Settings {
+export interface Settings {
   readonly height: number;
   readonly widthFactor: number;
   readonly obliqueAngle: number;
@@ -1003,7 +1029,7 @@ function columnsOf(
 }
 
 /** A paragraph's settings, from its numbers as the writers write them, as a file holds them. */
-function settingsOf(
+export function settingsOf(
   paragraph: ParagraphToMeasure,
   read?: (given: readonly unknown[]) => readonly number[],
 ): Settings {
@@ -2624,14 +2650,18 @@ export function paragraphMeasurer(parse = parseParagraph): ParagraphMeasurer {
 
   const layout = (paragraph: ParagraphToMeasure): ParagraphLayout => {
     const value = paragraph.value;
-    const settings = settingsIn(paragraph);
 
-    if (!long(value)) return layOut(settings, parse(value));
+    if (!long(value)) {
+      return backend?.layout(paragraph) ?? layOut(settingsIn(paragraph), parse(value));
+    }
+
+    const settings = settingsIn(paragraph);
     const key = keyOf(settings);
     const found = entry(value);
 
     if (found.last?.key !== key) {
-      found.last = { key, layout: layOut(settings, parse(value)) };
+      const laid = backend?.layout(paragraph) ?? layOut(settings, parse(value));
+      found.last = { key, layout: laid };
     }
 
     return found.last.layout;
@@ -2640,16 +2670,19 @@ export function paragraphMeasurer(parse = parseParagraph): ParagraphMeasurer {
   const box = (paragraph: ParagraphToMeasure): ParagraphMeasure["corners"] => {
     const value = paragraph.value;
     let ink: Ink;
-    const settings = settingsIn(paragraph);
 
-    if (!long(value)) ink = layOut(settings, parse(value)).ink;
+    if (!long(value)) ink = layout(paragraph).ink;
     else {
+      const settings = settingsIn(paragraph);
       const key = keyOf(settings);
       const found = entry(value);
       found.boxes ??= new Map();
 
       if (found.boxes.has(key)) ink = found.boxes.get(key);
-      else found.boxes.set(key, (ink = layOut(settings, parse(value)).ink));
+      else {
+        ink = (backend?.layout(paragraph) ?? layOut(settings, parse(value))).ink;
+        found.boxes.set(key, ink);
+      }
     }
 
     return ink && corners(placer(paragraph), ink);

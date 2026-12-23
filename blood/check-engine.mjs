@@ -22,6 +22,7 @@ import { checkGeometry } from "./check-geometry.mjs";
 import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
+import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
 import { checkPDF } from "./check-pdf.mjs";
@@ -54,6 +55,7 @@ for (const engine of engines) {
   checkDecode(engine);
   checkDXFR12(engine);
   checkParagraph(engine);
+  checkParagraphLayout(engine);
 
   for (const value of [
     "",
