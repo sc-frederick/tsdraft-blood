@@ -1,0 +1,83 @@
+// The same entity of a block can be drawn thousands of times. The block's
+// own box, points and cumulative distances do not depend on placement. Keep
+// them for this picture only. The key includes the xref's library slot.
+namespace tsdraft
+
+priv struct SceneFlat {
+    points: Vec<GeoPoint> = []
+    lengths: Vec<f64> = []
+}
+
+priv struct SceneCurves {
+    boxes: Map<str,GeoBox> = Map.new()
+    flats: Map<str,SceneFlat> = Map.new()
+    samples: u64 = 0
+}
+
+priv fn scene_sample_spline(e: std.json.DocNode, m: CadMatrix, l: SceneLook) -> SceneFlat fails { DrawingError } {
+    let samples: Vec<GeoPoint> = []
+    let _ = scene_spline_path(e,m,l,true,mut samples,true)?
+    let flat = SceneFlat {}
+    flat.points.reserve(samples.len())
+    flat.lengths.reserve(samples.len())
+    let length = 0.0
+    for pt in samples {
+        if !flat.points.is_empty() {
+            let delta = scene_minus(pt,flat.points[flat.points.len()-1])
+            let distance = js_hypot(delta.x,delta.y)
+            if distance == 0.0 { continue }
+            length += distance
+        }
+        flat.points.push(pt)
+        flat.lengths.push(length)
+    }
+    flat
+}
+
+priv fn scene_cached_dashes(mut cache: SceneCurves, key: str, e: std.json.DocNode, s: Scene,
+    m: CadMatrix, l: SceneLook, pen: ScenePen, mark: str, factor: f64) -> Option<str> fails { DrawingError } {
+    if s.marked.contains(pen.line) { return .None }
+    let .Some(pattern) = s.patterns.get_view(pen.line) else { return .None }
+    let grow = (m.a*m.d-m.b*m.c).abs().sqrt()
+    // Rotation, uniform scaling and reflection preserve the block-space
+    // arc lengths. Skew and anisotropic scaling require a fresh measure.
+    let eps = 1e-12*grow
+    if !(((m.a-m.d).abs() <= eps && (m.b+m.c).abs() <= eps) ||
+         ((m.a+m.d).abs() <= eps && (m.b-m.c).abs() <= eps)) { return .None }
+    let dash = scene_dashes(pattern.view_of(),l.dash*factor/grow,false)
+    if dash.total <= 0.0 { return .None }
+    if !cache.flats.contains(key) {
+        // Limit retained samples to about 48 MiB. A miss still takes the
+        // normal drawing path when a picture has many unrelated curves.
+        if cache.samples >= 2097152 { return .None }
+        let flat = scene_sample_spline(e,m,l)?
+        if cache.samples + flat.points.len() > 2097152 { return .None }
+        cache.samples += flat.points.len()
+        cache.flats.insert(key.clone(),move flat)
+    }
+    let .Some(flat) = cache.flats.get_view(key) else { return .None }
+    if flat.points.len() < 2 { return .None }
+    let path = ""
+    scene_course(mut path,dash,flat.points.view_of(),flat.lengths.view_of(),cad_bool(e,"closed"),true,m,l)?
+    if path.is_empty() { return .None }
+    let cap = if dash.dot { " stroke-linecap=\"round\"" } else { "" }
+    .Some("<path d=\"$path\"$cap stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} $mark/>")
+}
+
+priv fn scene_placed_spline(mut cache: SceneCurves, e: std.json.DocNode, index: u64, s: Scene,
+    inherited: Scene, at: ScenePlace, l: SceneLook, pen: ScenePen, mark: str,
+    mut box: GeoBox) -> Option<str> fails { DrawingError } {
+    let key = "${at.source}:${at.owner}:$index"
+    if cache.boxes.get_cloned(key) is .Some(b) { scene_merge(mut box,b) }
+    else {
+        if !l.measure && !pen.inherited && !s.patterns.contains(pen.line) { return .None }
+        let scratch = scene_scratch()
+        cad_spline(mut scratch,e,mut box)?
+        cache.boxes.insert(key.clone(),box)
+    }
+    if l.measure { return .Some("") }
+    let scale = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
+    let factor = if scale > 0.0 { scale } else { 1.0 }
+    if pen.inherited { return scene_cached_dashes(mut cache,key,e,inherited,at.matrix,l,pen,mark,factor)? }
+    scene_cached_dashes(mut cache,key,e,s,at.matrix,l,pen,mark,factor)?
+}

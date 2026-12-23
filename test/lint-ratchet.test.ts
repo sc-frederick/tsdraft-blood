@@ -26,7 +26,8 @@ const PINNED = new Map([
     "no-unknown-parameters",
     new Map([
       ["cli/src/feedback.ts", 2],
-      ["cli/src/mcp.ts", 7],
+      ["cli/src/mcp.ts", 5],
+      ["cli/src/mcp-protocol.ts", 1],
       ["cli/src/program.ts", 12],
       ["cli/src/worker/exports.ts", 6],
       ["src/colors.ts", 1],

@@ -1,0 +1,145 @@
+namespace tsdraft
+
+priv fn ap_standard(name:str) -> str {
+    let key = author_key(name)
+    if key == "tsdraft-file-standard" { return "Standard" }
+    let prefix = "tsdraft-file-standard-"
+    if !key.starts_with(prefix) || key.len() <= prefix.len() { return name.clone() }
+    let s = key[prefix.len()..key.len()].clone()
+    if s.byte(0) == '0' || s == "1" { return name.clone() }
+    for c in s.chars() { if c < '0' || c > '9' { return name.clone() } }
+    "Standard"
+}
+
+priv struct ApDraw {
+    section:str = ""
+    kind:str = ""
+    groups:Vec<str> = []
+    handle:str = ""
+    has_handle:bool = false
+    owner:str = ""
+    name:str = ""
+    list:str = ""
+    entry:str = ""
+    data:bool = false
+    refs:Vec<str> = []
+    lists:Vec<str> = []
+    entries:Vec<str> = []
+    content:Vec<str> = []
+}
+
+priv fn ap_group(mut r:ApDraw,code:i64,value:str,details:bool,mut left:u64) fails { DrawingError } {
+    let pair = "[$code,${std.json.encode(value)}]"
+    r.groups.push(pair.clone())
+    if !r.has_handle && code == (if r.kind == "DIMSTYLE" { 105 } else { 5 }) {
+        r.handle = ap_ascii(value,true)?
+        r.has_handle = true
+    }
+    if !details { return }
+    if code == 1001 { r.data = true }
+    if code == 102 {
+        let key = def_trim(value)
+        r.list = if key.starts_with("{") { key } else { "" }
+    }
+    if !r.data && r.list.is_empty() {
+        if code == 330 && r.owner.is_empty() { r.owner = def_trim(value).ascii_upper_str() }
+        if r.name.is_empty() && code == (if r.kind == "CLASS" { 1 } else { 2 }) { r.name = def_trim(value) }
+    }
+    if rw_dxf_ref(code) {
+        let h = def_trim(value).ascii_upper_str()
+        r.refs.push(std.json.encode(h))
+        if !r.list.is_empty() {
+            if r.list.len() > left { fail drawing_error("Too many repeated list names") }
+            left -= r.list.len()
+            r.lists.push("[${std.json.encode(r.list)},$code,${std.json.encode(h)}]")
+        }
+        if (code == 350 || code == 360) && !r.entry.is_empty() {
+            r.entries.push("[${std.json.encode(r.entry)},$code,${std.json.encode(h)}]")
+        }
+    } else if r.section == "OBJECTS" && code != 5 && code != 105 {
+        r.content.push(move pair)
+    }
+    r.entry = if code == 3 { value.clone() } else { "" }
+}
+
+// Record indexes in the plan refer back to these exact JS record objects.
+// The parallel metadata contains just what survives the file callbacks.
+priv fn ap_close(r:ApDraw,mut rows:Vec<str>,mut meta:Vec<str>,details:bool,mut left:u64) fails { DrawingError } {
+    if r.groups.is_empty() { return }
+    if rows.len() >= 200000 { fail drawing_error("Too many drawn records") }
+    let record = DxJson {}
+    record.text("kind",r.kind)
+    record.text("section",r.section)
+    if r.has_handle { record.text("handle",r.handle) }
+    record.array("groups",r.groups)
+    if record.fields.len()+2 > left { fail drawing_error("Drawn records exceed the limit") }
+    left -= record.fields.len()+2
+    rows.push(record.json())
+    if !details { return }
+    let m = DxJson {}
+    m.text("kind",r.kind)
+    m.text("section",r.section)
+    m.optional("h",r.handle)
+    m.optional("owner",r.owner)
+    m.optional("name",r.name)
+    if !r.refs.is_empty() { m.array("refs",r.refs) }
+    if !r.entries.is_empty() { m.array("entries",r.entries) }
+    if !r.lists.is_empty() { m.array("lists",r.lists) }
+    if !r.content.is_empty() { m.text("content",dx_array(r.content)) }
+    if r.section == "TABLES" && r.has_handle {
+        if r.kind == "TABLE" { m.put("query",ap_pair(r.name,"")) }
+        for table in RW_DXF_TABLES.split(" ") {
+            if r.kind != table { continue }
+            let key = if table == "BLOCK_RECORD" { author_key(r.name) } else { author_key(ap_standard(r.name)) }
+            m.text("key",key)
+            if table == "BLOCK_RECORD" {
+                if key == "*model_space" { m.put("model","true"); break }
+                if key.starts_with("*paper_space") { m.put("paper","true"); break }
+                let alias = rw_dxf_anon(key)
+                if !alias.is_empty() { m.text("letter",alias[1..2].clone().ascii_upper_str()); break }
+            }
+            m.put("query",ap_pair(table,key))
+        }
+    }
+    if m.fields.len()+2 > left { fail drawing_error("Record metadata exceeds the limit") }
+    left -= m.fields.len()+2
+    meta.push(m.json())
+}
+
+priv fn ap_line(text:str,mut pos:u64) -> str {
+    let start = pos
+    let end = text.find_from("\n",start) ?? text.len()
+    pos = end+1
+    if end < text.len() && end > start && text.byte(end-1) == 13 { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn ap_drawn(text:str,details:bool) -> str fails { DrawingError } {
+    let pos:u64 = 0
+    let r = ApDraw {}
+    let rows:Vec<str> = []
+    let meta:Vec<str> = []
+    let left = DRAWING_JSON_LIMIT
+    while pos < text.len() {
+        let key = def_trim(ap_line(text,mut pos))
+        if pos > text.len() { break }
+        let value = ap_line(text,mut pos)
+        let code:i64 = 0
+        if !key.is_empty() { code = std.num.parse_i64(key) ?? fail drawing_error("Unsupported drawn code") }
+        if code == 0 {
+            ap_close(r,mut rows,mut meta,details,mut left)?
+            let kind = def_trim(value)
+            if r.section.len() > 65536 { fail drawing_error("Oversized section name") }
+            let section = if kind == "EOF" || kind == "ENDSEC" { "" } else { r.section.clone() }
+            r = ApDraw { section,kind:kind.clone() }
+            if kind != "SECTION" && kind != "ENDSEC" && kind != "EOF" { ap_group(mut r,0,kind,details,mut left)? }
+        } else if r.groups.is_empty() {
+            if code == 2 && r.section.is_empty() { r.section = def_trim(value) }
+        } else {
+            if r.groups.len() >= 500000 || r.list.len() > 4096 { fail drawing_error("Oversized drawn group") }
+            ap_group(mut r,code,value,details,mut left)?
+        }
+    }
+    ap_close(r,mut rows,mut meta,details,mut left)?
+    "{\"records\":${dx_array(rows)},\"meta\":${dx_array(meta)}}"
+}

@@ -30,6 +30,8 @@ dist/author > dist/plate.json
 node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-scene.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-scene-options.mjs dist/tsdraft-blood
+node --experimental-ffi check-spline-inserts.mjs --stress
+node --experimental-ffi check-scene-cost.mjs
 node check-shx.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
 node check-import-dxf-options.mjs dist/tsdraft-blood --examples

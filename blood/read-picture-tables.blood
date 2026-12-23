@@ -37,7 +37,7 @@ priv fn rp_refs(root: std.json.DocNode, given: std.json.DocNode, depth: u64, mut
         let read = cad_field(f.value,"read")
         if !rp_valid(read) { rp_count(mut notes.omitted,"an xref whose read is not a DrawingRead"); continue }
         let children = if f.value.get("read").is_some() { f.value.get("xrefs") ?? empty.root() } else { empty.root() }
-        let (drawing,refs) = rp_build(read,children,f.value.get("pageSizes") ?? empty.root(),host,layers,"$name|",depth+1,mut notes)?
+        let (drawing,refs) = rp_build(read,children,f.value.get("pageSizes") ?? empty.root(),host,layers,"$name|",depth+1,mut notes,f.value.get("supplied"))?
         let maps = if f.value.get("read").is_some() { rp_fields(f.value,["images","underlays"]) } else { "" }
         files.push("${std.json.encode(name)}:{\"drawing\":$drawing,\"xrefs\":$refs$maps}")
     }
@@ -53,9 +53,13 @@ priv fn rp_layers(mut b: ReadBuild, root: std.json.DocNode, host: Map<str,std.js
     while it.next(layers) is .Some(layer) {
         let name = cad_str(layer,"name")
         let key = author_key(name)
-        if b.colors.contains(key) { continue }
-        b.colors.insert(key,rp_color(layer))
+        if !b.colors.contains(key) { b.colors.insert(key,rp_color(layer)) }
+        else if !b.live { continue }
         let held = if host.get_cloned(author_key("$prefix$name")) is .Some(cursor) { cursor.next(parent) ?? layer } else { layer }
+        if b.live {
+            out.push(pic_layer(layer,held,host.contains(author_key("$prefix$name"))))
+            continue
+        }
         let line = cad_str(held,"linetype",cad_str(layer,"linetype"))
         if line.contains("|") {
             let parts = line.split("|")
@@ -75,7 +79,9 @@ priv fn rp_layers(mut b: ReadBuild, root: std.json.DocNode, host: Map<str,std.js
 priv fn rp_styles(mut b: ReadBuild, mut notes: ReadNotes, root: std.json.DocNode) fails { DrawingError } {
     let styles = cad_field(root,"textStyles")
     let it = styles.elems()
+    let index: u64 = 0
     while it.next(styles) is .Some(s) {
+        index += 1
         let name = cad_str(s,"name")
         let key = author_key(name)
         if b.styles.contains(key) { continue }
@@ -89,13 +95,18 @@ priv fn rp_styles(mut b: ReadBuild, mut notes: ReadNotes, root: std.json.DocNode
         let (i,exact) = if font.is_empty() { (1u32,true) } else { para_nearest(data,0,data.len()/2) ?? fail drawing_error("Unsupported font name") }
         let family = RULE_FONTS[i.to_u64()-1]
         b.styles.insert(key.clone(),family.clone())
-        // Retain width and slant on styles for MTEXT and leader layouts.
-        // TEXT stores its own values on the individual label.
-        let style = rp_style(b,key)
-        let width = rp_raw(s,"widthFactor","1")
-        let slant = rp_raw(s,"oblique","0")
-        b.text.push("{\"name\":$style,\"font\":\"$family\",\"widthFactor\":$width,\"obliqueAngle\":$slant}")
-        if !exact && notes.seen.insert("$name\x00$font") {
+        let supplied = b.live && b.supplied.contains(index-1)
+        if b.live {
+            pic_style(mut b,name,family,index-1,cad_num(s,"widthFactor",1.0),cad_num(s,"oblique"),supplied)
+        } else {
+            // Retain width and slant on styles for MTEXT and leader layouts.
+            // TEXT stores its own values on the individual label.
+            let style = rp_style(b,key)
+            let width = rp_raw(s,"widthFactor","1")
+            let slant = rp_raw(s,"oblique","0")
+            b.text.push("{\"name\":$style,\"font\":\"$family\",\"widthFactor\":$width,\"obliqueAngle\":$slant}")
+        }
+        if !exact && !supplied && notes.seen.insert("$name\x00$font") {
             notes.fonts.push("{\"style\":${std.json.encode(name)},\"font\":${std.json.encode(font)},\"drawnIn\":\"$family\"}")
         }
     }
@@ -108,12 +119,13 @@ priv fn rp_styles(mut b: ReadBuild, mut notes: ReadNotes, root: std.json.DocNode
 }
 
 priv fn rp_style(b: ReadBuild,name: str) -> str {
+    if b.live { return std.json.encode(name) }
     let key = author_key(name)
     if !b.styles.contains(key) { return "\"Standard\"" }
     std.json.encode(if key == author_key("Standard") { "\x01$key" } else { key.clone() })
 }
 
-priv fn rp_header(header: std.json.DocNode) -> str {
+priv fn rp_header(header: std.json.DocNode,live: bool = false) -> str {
     let mode = cad_num(header,"pdmode")
     let n = if mode >= 0.0 && mode <= 100.0 && mode.floor() == mode { mode.to_u64() } else { 0 }
     if n & 31 > 4 { n = 0 }
@@ -122,8 +134,17 @@ priv fn rp_header(header: std.json.DocNode) -> str {
     let size = cad_num(header,"pdsize")
     let radius = if size > 0.0 { model_number(size) } else { "{\"percent\":${model_number(if size == 0.0 { 5.0 } else { -size })}}" }
     let out = ",\"pointStyle\":{\"figure\":\"$shape\",\"circle\":${n & 32 != 0},\"square\":${n & 64 != 0},\"size\":$radius}"
+    if live {
+        out = ",\"dxf\":\"R2018\""
+        if header.get("pdmode").is_some() || header.get("pdsize").is_some() {
+            out.push(",\"pointStyle\":{\"figure\":\"$shape\",\"size\":$radius")
+            if n & 32 != 0 { out.push(",\"circle\":true") }
+            if n & 64 != 0 { out.push(",\"square\":true") }
+            out.push("}")
+        }
+    }
     let scale = cad_num(header,"ltscale",1.0)
-    if scale > 0.0 { out.push(",\"linetypeScale\":${model_number(scale)}") }
+    if (live && header.get("ltscale").is_some()) || (!live && scale > 0.0) { out.push(",\"linetypeScale\":${model_number(scale)}") }
     if cad_num(header,"psltscale",1.0) == 0.0 { out.push(",\"_modelDashes\":true") }
     if header.get("wipeoutFrame").is_some() { out.push(",\"wipeoutFrame\":${cad_num(header,"wipeoutFrame") != 0.0}") }
     out
@@ -150,6 +171,7 @@ priv fn rp_paper(sheet: std.json.DocNode) -> (str,CadPaper,bool) fails { Drawing
 
 priv fn rp_layout(sheet: std.json.DocNode, units: u8, items: str, mut notes: ReadNotes) -> str fails { DrawingError } {
     let (paper,info,custom) = rp_paper(sheet)?
+    if notes.live && custom { paper = info.media.clone() }
     let size = if custom {
         ",\"_media\":${std.json.encode(info.media)},\"_w\":${model_number(info.width)},\"_h\":${model_number(info.height)},\"_in\":${info.inches},\"_turn\":${info.rotated}"
     } else { "" }
@@ -183,5 +205,5 @@ priv fn rp_layout(sheet: std.json.DocNode, units: u8, items: str, mut notes: Rea
         let corner = rp_pair(GeoPoint { x: at.x-w/2.0, y: at.y-h/2.0 })
         views.push("{\"corner\":$corner,\"center\":${rp_raw(v,"viewCenter")},\"ratio\":${model_number(h/ratio/one)},\"twist\":${model_number(turn)}$id${rp_fields(v,["layer","width","height","frozenLayers"])} }")
     }
-    "{\"name\":${rp_raw(sheet,"name")},\"paper\":\"$paper\",\"plotStyle\":\"$plot\",\"viewports\":${rp_array(views)},\"entities\":[$items]$size}"
+    "{\"name\":${rp_raw(sheet,"name")},\"paper\":${std.json.encode(paper)},\"plotStyle\":\"$plot\",\"viewports\":${rp_array(views)},\"entities\":[$items]$size}"
 }

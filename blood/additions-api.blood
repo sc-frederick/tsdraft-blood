@@ -1,0 +1,132 @@
+namespace tsdraft
+
+// Keep seeds as hexadecimal digits. The last available 64-bit handle can
+// itself be allocated, at which point the next seed has a seventeenth digit.
+priv fn ap_take(mut seed: str) -> str fails { DrawingError } {
+    if seed.is_empty() || seed.len() > 1024 { fail drawing_error("Invalid addition seed") }
+    let old = seed.clone()
+    let at = seed.len()
+    while at > 0 && seed.byte(at-1) == 'F' { at -= 1 }
+    let next = "1"
+    if at > 0 {
+        let c = seed.byte(at-1)
+        let digit = if c >= '0' && c <= '9' { c-'0' } else if c >= 'A' && c < 'F' { c-'A'+10 }
+            else { fail drawing_error("Invalid addition seed digit") }
+        next = seed[0..at-1].clone()
+        next.push(cad_hex(digit.to_u64()+1))
+    }
+    for _ in at..seed.len() { next.push("0") }
+    seed = move next
+    old
+}
+
+priv fn ap_record(n: std.json.DocNode) -> str fails { DrawingError } {
+    let seed = cad_str(n,"seed")
+    let out = DxJson {}
+    for key in ["appid","dictionary","xrecord"] {
+        let existing = n.get(key)
+        if existing is .Some(v) {
+            out.text(key,v.as_str() ?? fail drawing_error("Invalid record handle"))
+            out.put("${key}New","false")
+        } else {
+            out.text(key,ap_take(mut seed)?)
+            out.put("${key}New","true")
+        }
+    }
+    out.text("handseed",seed)
+    out.json()
+}
+
+priv fn ap_ascii(s: str, raw:bool = false) -> str fails { DrawingError } {
+    for c in s.chars() {
+        if c > 127 || (!raw && (c == 10 || c == 13)) { fail drawing_error("Unsupported handle") }
+    }
+    s.ascii_upper_str()
+}
+
+priv fn ap_blocks(n: std.json.DocNode) -> str fails { DrawingError } {
+    let had:std.BTreeSet<str> = std.BTreeSet.new()
+    let out:Vec<str> = []
+    for key in ["before","after"] {
+        let list = cad_field(n,key)
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            let raw = item.as_str() ?? continue
+            let h = dx_key(ap_ascii(raw)?)
+            if key == "before" { let _ = had.insert(move h) }
+            else if !had.contains(h) {
+                out.push(std.json.encode(h))
+                if out.len() == 6000 { break }
+            }
+        }
+    }
+    dx_array(out)
+}
+
+priv fn ap_pair(a:str,b:str) -> str { "[${std.json.encode(a)},${std.json.encode(b)}]" }
+
+priv fn ap_file(n: std.json.DocNode) -> str {
+    let h = cad_str(n,"seed")
+    let seed = rw_dxf_hex(h) ?? 0
+    if seed == 0 { return "{\"missing\":true}" }
+    let list = cad_field(n,"handles")
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let x = v.as_str() ?? continue
+        let number = rw_dxf_hex(x) ?? continue
+        if number >= seed { return "{\"taken\":\"${cad_hex(number)}\"}" }
+    }
+    let records:Vec<str> = []
+    for key in ["layers","linetypes","textStyles","dimensionStyles","blocks","xrefs"] {
+        let table = match key {
+            "layers"=>"LAYER","linetypes"=>"LTYPE","textStyles"=>"STYLE",
+            "dimensionStyles"=>"DIMSTYLE",_=>"BLOCK_RECORD"
+        }
+        if table == "LTYPE" {
+            for name in ["bylayer","byblock","continuous"] { records.push(ap_pair("LTYPE:$name","?")) }
+        }
+        if table == "STYLE" || (table == "DIMSTYLE" && !cad_bool(n,"dwg")) {
+            records.push(ap_pair("${table}:standard","?"))
+        }
+        let rows = cad_field(n,key)
+        let each = rows.elems()
+        while each.next(rows) is .Some(row) {
+            if key == "blocks" && cad_bool(row,"anonymous") { continue }
+            let name = author_key(cad_str(row,"name"))
+            records.push(ap_pair("${table}:$name",cad_str(row,"handle","?")))
+        }
+    }
+    records.push(ap_pair("APPID:acad","?"))
+    records.push(ap_pair("VPORT:*active","?"))
+    for t in RW_DXF_TABLES.split(" ") { records.push(ap_pair("${t}:","?")) }
+    "{\"seed\":\"${cad_hex(seed)}\",\"records\":${dx_array(records)}}"
+}
+
+priv fn ap_request(n:std.json.DocNode) -> str fails { DrawingError } {
+    match cad_str(n,"op") {
+        "refersBy" => {
+            let x = cad_num(n,"code")
+            let yes = (x >= 320.0 && x <= 369.0) || (x >= 390.0 && x <= 399.0) ||
+                x == 480.0 || x == 481.0 || x == 1005.0
+            if yes { "true" } else { "false" }
+        }
+        "addedBlocks" => ap_blocks(n)?,
+        "planRecord" => ap_record(n)?,
+        "readAdditionsFile" => ap_file(n),
+        "drawnRecords" => ap_drawn(cad_str(n,"text"),cad_bool(n,"details"))?,
+        "planAdditions" => ap_plan(n)?,
+        "marks" => ap_marks(n)?,
+        "addedOf" => ap_added(n)?,
+        "fileNames" => ap_files(n)?,
+        _ => fail drawing_error("Unknown additions request")
+    }
+}
+
+@export("tsdraft_additions")
+pub fn additions_output(input:[u8],mut out:[u8]) -> u32 {
+    if input.len > DRAWING_JSON_LIMIT || out.len < 4 { return 0 }
+    let doc = read_document(std.text.from_utf8_slice(input) ?? return 0) ?? return 0
+    let value = ap_request(doc.root()) ?? return 0
+    if value.len()+10 > DRAWING_JSON_LIMIT { return 0 }
+    export_bytes("{\"value\":$value}",mut out)
+}

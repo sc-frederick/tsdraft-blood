@@ -1,0 +1,191 @@
+// Stateless JSON-RPC routing. A request can ask once for server-owned
+// metadata. The transport, cancellation and program processes live in Node.
+namespace tsdraft
+
+priv fn mcp_id(n: std.json.DocNode) -> bool { n.is_str() || n.is_number() }
+
+priv fn mcp_value(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { return standard_raw(v) }
+    "null"
+}
+
+priv fn mcp_need(field: str, uri: str = "null") -> str {
+    "{\"kind\":\"need\",\"field\":\"$field\",\"uri\":$uri}"
+}
+
+// If supplied, shown is a JSON value the host prints as JSON.stringify
+// (notably JS orders integer object keys before the other keys).
+priv fn mcp_error(id: str, code: i32, message: str, shown: str = "", data: str = "") -> str {
+    let err = DxJson {}
+    err.put("code", "$code")
+    err.text("message", message)
+    if !data.is_empty() { err.put("data", data) }
+    let answer = DxJson {}
+    answer.text("kind", "send")
+    answer.put("reply", "{\"id\":$id,\"error\":${err.json()}}")
+    if !shown.is_empty() { answer.put("shown", shown) }
+    answer.json()
+}
+
+priv fn mcp_meta(mut result: DxJson, server: str, complete: bool) {
+    if !server.is_empty() || complete {
+        result.text("resultType", "complete")
+        result.put("ttlMs", "0")
+        result.text("cacheScope", "private")
+    }
+    if !server.is_empty() {
+        result.put("_meta", "{\"io.modelcontextprotocol/serverInfo\":$server}")
+    }
+}
+
+priv fn mcp_reply(id: str, result: DxJson) -> str {
+    "{\"kind\":\"send\",\"reply\":{\"id\":$id,\"result\":${result.json()}}}"
+}
+
+priv fn mcp_call(id: str, params: std.json.DocNode, host: std.json.DocNode, server: str) -> str {
+    let name = cad_str(params, "name")
+    if name != "render" && name != "execute" && !(name == "feedback" && cad_bool(host, "feedback")) {
+        return mcp_error(id, -32602, "Unknown tool: ", mcp_value(params, "name"))
+    }
+    let args = params.get("arguments") ?? cad_field(host, "empty")
+    let fields = if args.is_object() { args } else { cad_field(host, "empty") }
+    let tool = mcp_job(name, fields) catch {
+        DrawingError { message } => {
+            let result = DxJson {}
+            result.put("content", "[{\"type\":\"text\",\"text\":${std.json.encode(message)}}]")
+            result.flag("isError", true)
+            mcp_meta(mut result, server, false)
+            return mcp_reply(id, result)
+        }
+    }
+    let extra = DxJson {}
+    mcp_meta(mut extra, server, false)
+    "{\"kind\":\"call\",\"id\":$id,\"tool\":$tool,\"extra\":${extra.json()}}"
+}
+
+priv fn mcp_resources(files: std.json.DocNode) -> str {
+    let resources: Vec<str> = []
+    let entries = files.elems()
+    while entries.next(files) is .Some(f) {
+        let uri = cad_str(f, "uri")
+        let item = DxJson {}
+        item.text("uri", uri)
+        item.text("name", uri.strip_prefix("skill://") ?? "")
+        item.text("mimeType", "text/markdown")
+        item.put("size", mcp_value(f, "size"))
+        resources.push(item.json())
+    }
+    dx_array(resources)
+}
+
+priv fn mcp_method(id: str, method: str, params: std.json.DocNode, host: std.json.DocNode) -> str {
+    let info = mcp_value(host, "serverInfo")
+    let server: str = ""
+    if method == "server/discover" { server = info.clone() }
+    if params.get("_meta") is .Some(meta) {
+        if meta.get("io.modelcontextprotocol/protocolVersion") is .Some(ver) {
+            if (ver.as_str() ?? "") != "2026-07-28" {
+                let requested = if ver.is_str() { standard_raw(ver) } else { "null" }
+                let data = "{\"supported\":[\"2026-07-28\"],\"requested\":$requested}"
+                return mcp_error(id, -32022, "Unsupported protocol version: ", standard_raw(ver), data)
+            }
+            server = info.clone()
+        }
+    }
+    if host.get("failure") is .Some(reason) { return mcp_error(id, -32603, reason.as_str() ?? "") }
+    let result = DxJson {}
+    match method {
+        "tools/call" => return mcp_call(id, params, host, server),
+        "initialize" | "server/discover" => {
+            if !host.get("instructions").is_some() { return mcp_need("instructions") }
+            if method == "initialize" {
+                let ask = cad_str(params, "protocolVersion")
+                let chosen = if ask == "2024-11-05" || ask == "2025-06-18" { ask.clone() } else { "2025-11-25" }
+                result.text("protocolVersion", chosen)
+            } else { result.put("supportedVersions", "[\"2026-07-28\"]") }
+            result.put("capabilities", "{\"tools\":{},\"resources\":{},\"extensions\":{\"io.modelcontextprotocol/skills\":{}}}")
+            if method == "initialize" { result.put("serverInfo", info) }
+            result.put("instructions", mcp_value(host, "instructions"))
+        },
+        "ping" => {},
+        "tools/list" => {
+            let tools = host.get("tools") ?? return mcp_need("tools")
+            result.put("tools", standard_raw(tools))
+        },
+        "resources/list" => {
+            let files = host.get("files") ?? return mcp_need("files")
+            result.put("resources", mcp_resources(files))
+        },
+        "resources/templates/list" => result.put("resourceTemplates", "[]"),
+        "resources/read" => {
+            let uri = mcp_value(params, "uri")
+            let file = host.get("resource") ?? return mcp_need("resource", uri)
+            if !file.is_object() { return mcp_error(id, -32602, "Unknown resource: ", uri) }
+            let content = DxJson {}
+            content.put("uri", uri)
+            content.text("mimeType", "text/markdown")
+            content.put("text", mcp_value(file, "text"))
+            result.put("contents", "[${content.json()}]")
+        },
+        "skills/list" => {
+            let skills = host.get("skills") ?? return mcp_need("skills")
+            result.put("skills", standard_raw(skills))
+        },
+        "skills/get" => {
+            let uri = mcp_value(params, "uri")
+            let skill = host.get("skill") ?? return mcp_need("skill", uri)
+            if !skill.is_object() { return mcp_error(id, -32602, "Unknown skill: ", uri) }
+            result.put("skill", standard_raw(skill))
+        },
+        _ => return mcp_error(id, -32601, "Method not found: $method")
+    }
+    mcp_meta(mut result, server, method == "skills/list" || method == "skills/get")
+    mcp_reply(id, result)
+}
+
+priv fn mcp_route(line: str, host: std.json.DocNode) -> str {
+    let ignore = "{\"kind\":\"ignore\"}"
+    if !def_nonblank(line) { return ignore }
+    let doc = read_document(line) ?? return mcp_error("null", -32700, "Parse error")
+    let n = doc.root()
+    if cad_bool(host, "renderOnly") {
+        let job = mcp_render_input(n) catch {
+            DrawingError { message } => return "{\"error\":${std.json.encode(message)}}"
+        }
+        return "{\"input\":$job}"
+    }
+    if !n.get("method").is_some() && (n.get("result").is_some() || n.get("error").is_some()) { return ignore }
+    let id: str = ""
+    let valid = true
+    if n.get("id") is .Some(given) {
+        if mcp_id(given) { id = standard_raw(given) } else { valid = false }
+    }
+    let params = n.get("params") ?? cad_field(host, "empty")
+    if !valid || cad_str(n, "jsonrpc") != "2.0" || !cad_field(n, "method").is_str() || !params.is_object() {
+        return mcp_error(if id.is_empty() { "null" } else { id.clone() }, -32600, "Invalid Request")
+    }
+    let method = cad_str(n, "method")
+    if method == "notifications/cancelled" {
+        let key = params.get("requestId") ?? return ignore
+        if !mcp_id(key) { return ignore }
+        return "{\"kind\":\"cancel\",\"id\":${standard_raw(key)}}"
+    }
+    if id.is_empty() { return ignore }
+    mcp_method(id, method, params, host)
+}
+
+// LE line byte count, UTF-8 request, UTF-8 server context. Malformed input
+// cannot become part of the context (and guest input is never evaluated).
+@export("tsdraft_protocol")
+pub fn protocol_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len < 6 || input.len > DRAWING_JSON_LIMIT || out.len < 4 { return 0 }
+    let stop = 4 + std.bytes.load_u32_le(input, 0).to_u64()
+    if stop >= input.len { return 0 }
+    let line = std.text.from_utf8_slice(input[4..stop]) ?? return 0
+    let meta = std.text.from_utf8_slice(input[stop..input.len]) ?? return 0
+    let host = read_document(meta) ?? return 0
+    let empty = host.root().get("empty") ?? return 0
+    if !empty.is_object() || empty.len() != 0 { return 0 }
+    let answer = mcp_route(line, host.root())
+    export_bytes(answer, mut out)
+}

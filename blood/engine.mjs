@@ -42,6 +42,15 @@ import { partAPI } from "./part-api.mjs";
 import { fontAPI } from "./font-api.mjs";
 import { transformAPI } from "./transform-api.mjs";
 import { changesAPI } from "./changes-api.mjs";
+import { protocolAPI } from "./mcp-protocol.mjs";
+import { cliOptionsAPI } from "./cli-options.mjs";
+import { scalarAPI } from "./scalar-api.mjs";
+import { copyAPI } from "./copy-api.mjs";
+import { additionsAPI } from "./additions-api.mjs";
+import { editBuilderAPI } from "./edit-builder.mjs";
+import { pictureAPI } from "./picture-api.mjs";
+import { auxiliaryAPI } from "./auxiliary-api.mjs";
+import { markupAPI } from "./markup-api.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -99,6 +108,15 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_markup",
+  "tsdraft_auxiliary",
+  "tsdraft_picture",
+  "tsdraft_edit_builder",
+  "tsdraft_additions",
+  "tsdraft_copy",
+  "tsdraft_scalar",
+  "tsdraft_cli_options",
+  "tsdraft_protocol",
   "tsdraft_changes",
   "tsdraft_transform",
   "tsdraft_font",
@@ -210,6 +228,15 @@ export function createEngine(call) {
     ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...markupAPI(call),
+    ...auxiliaryAPI(call),
+    ...pictureAPI(call),
+    ...editBuilderAPI(call),
+    ...additionsAPI(call),
+    ...copyAPI(call),
+    ...scalarAPI(call),
+    ...cliOptionsAPI(call),
+    ...protocolAPI(call),
     ...changesAPI(call),
     ...transformAPI(call),
     ...fontAPI(call),

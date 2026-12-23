@@ -3,14 +3,13 @@
 // `dev` serves a live preview that rebuilds on every save.
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { parseCli, cliOptions, type CliStage } from "./cli-options.ts";
 import { brief } from "./brief.ts";
 import { endBuildsWithCommand } from "./build.ts";
 import { endChecks } from "./check.ts";
-import { readerGone, TIMER_MAX } from "./guards.ts";
+import { readerGone } from "./guards.ts";
 import { commandRender } from "./command-render.ts";
 import { dxfPathProblem } from "./render.ts";
-import type { TextCheck } from "./worker/protocol.ts";
 import type { WriteOptions } from "./write.ts";
 
 // A drawing file is TypeScript, which Node runs by stripping its types: from 22.18, or 23.6.
@@ -153,32 +152,8 @@ interface Printed {
   readonly keep: (error: Error) => void;
 }
 
-/** The flags of render, dev and shows that write takes none of. */
-const WRITE_NOT = [
-  "width",
-  "port",
-  "draw-no-plot",
-  "pdf",
-  "view",
-  "layout",
-  "sheet",
-  "near",
-  "within",
-  "xref",
-] as const;
-
-/** The flags of render, dev and write that shows takes none of. */
-const SHOWS_NOT = ["out", "width", "port", "timeout", "draw-no-plot", "pdf", "view"] as const;
-
 /** The exit code for a command used wrongly, as in sysexits.h. */
 const USAGE = 64;
-
-/** The highest port a TCP server listens on. */
-const PORT_MOST = 65_535;
-
-/** The plot ratios the library takes, as `PLOT_RATIOS` gives them. */
-const PLOT_RATIO_LEAST = 0.01;
-const PLOT_RATIO_MOST = 1_000_000;
 
 /** A command used wrongly: it ends with the problem and a help hint on stderr, and exit code 64. */
 class Misuse extends Error {}
@@ -187,61 +162,13 @@ function usage(problem: string): never {
   throw new Misuse(problem);
 }
 
-// A rectangle or a point often starts with a negative number, which parseArgs takes for an option
-// unless it is written --view=-1,...: join --view or --near and a value that starts with a number
-// into one argument.
-const JOINED = new Set(["--view", "--near"]);
-
-const args = process.argv
-  .slice(2)
-  .flatMap((arg, i, all) =>
-    JOINED.has(arg) && /^-?[\d.]/.test(all[i + 1] ?? "")
-      ? []
-      : JOINED.has(all[i - 1] ?? "") && /^-?[\d.]/.test(arg)
-        ? [`${all[i - 1]}=${arg}`]
-        : [arg],
-  );
+const args = process.argv.slice(2);
 
 async function main(): Promise<number | undefined> {
-  let parsed;
+  let parsed: ReturnType<typeof parseCli>;
 
   try {
-    parsed = parseArgs({
-      args,
-      allowPositionals: true,
-      options: {
-        out: { type: "string" },
-        width: { type: "string" },
-        port: { type: "string" },
-        timeout: { type: "string" },
-        "draw-no-plot": { type: "boolean" },
-        pdf: { type: "boolean" },
-        "drawing-json": { type: "boolean" },
-        dxf: { type: "string" },
-        ratio: { type: "string" },
-        over: { type: "string" },
-        "over-skip": { type: "string" },
-        "leader-layers": { type: "string" },
-        brief: { type: "boolean" },
-        check: { type: "boolean" },
-        view: { type: "string" },
-        layout: { type: "string" },
-        sheet: { type: "string" },
-        near: { type: "string" },
-        within: { type: "string" },
-        xref: { type: "string", multiple: true },
-        root: { type: "string" },
-        "in-place": { type: "boolean" },
-        reader: { type: "string" },
-        kind: { type: "string" },
-        subject: { type: "string" },
-        expected: { type: "string" },
-        actual: { type: "string" },
-        workaround: { type: "string" },
-        json: { type: "boolean" },
-        help: { type: "boolean", short: "h" },
-      },
-    });
+    parsed = parseCli(args);
   } catch (error) {
     // SAFETY: parseArgs refuses an argument with a TypeError that says why.
     usage((error as Error).message);
@@ -267,12 +194,17 @@ async function main(): Promise<number | undefined> {
     return 0;
   }
 
+  const optionsAt = (stage: CliStage) => {
+    const options = cliOptions(stage, parsed);
+
+    if (options.problem !== undefined) usage(options.problem);
+
+    return options;
+  };
+
+  optionsAt("command");
+
   if (command === "docs") {
-    const sizes = target?.toLowerCase() === "text-sizes";
-
-    if (positionals.length > (sizes ? 3 : 2) || Object.keys(values).length)
-      usage("Give one topic to tsdraft docs, or leave it out to list the topics.");
-
     const { docs, sizesFromReport } = await import("./docs.ts");
     const file = positionals[2];
     const answer = file === undefined ? docs(target) : sizesFromReport(file);
@@ -289,24 +221,8 @@ async function main(): Promise<number | undefined> {
     return 0;
   }
 
-  const FEEDBACK_FLAGS = ["kind", "subject", "expected", "actual", "workaround", "json"] as const;
-
   if (command === "feedback") {
-    const other = Object.keys(values).find((flag) => !FEEDBACK_FLAGS.some((f) => f === flag));
-
-    if (other !== undefined) usage(`--${other} does not go with feedback.`);
-
     const [action, value, ...more] = positionals.slice(1);
-
-    const reportFlag = ["kind", "subject", "expected", "actual", "workaround"].find((flag) =>
-      Object.hasOwn(values, flag),
-    );
-
-    if (action !== undefined && reportFlag !== undefined) {
-      usage(`--${reportFlag} goes with a report: tsdraft feedback --kind … --subject ….`);
-    }
-
-    if (values.json !== undefined && action !== "list") usage("--json goes with list.");
 
     // The mode alone is read here: with feedback off, nothing more of it is loaded.
     const { configFile, feedbackMode, MODES, OFF_MESSAGE, setFeedbackMode } =
@@ -368,32 +284,7 @@ async function main(): Promise<number | undefined> {
     return code;
   }
 
-  for (const flag of FEEDBACK_FLAGS) {
-    if (values[flag] !== undefined) usage(`--${flag} goes with feedback.`);
-  }
-
-  if (values["drawing-json"] && command !== "render") usage("--drawing-json goes with render.");
-
-  if (values.dxf !== undefined && command !== "render") usage("--dxf goes with render.");
-
-  if (values.brief && command !== "render") usage("--brief goes with render.");
-
-  if (values.check && command !== "render") usage("--check goes with render.");
-
-  for (const flag of ["ratio", "over", "over-skip", "leader-layers"] as const) {
-    if (values[flag] !== undefined && command !== "render") usage(`--${flag} goes with render.`);
-  }
-
-  if (values["over-skip"] !== undefined && values.over === undefined) {
-    usage("--over-skip goes with --over.");
-  }
-
-  if (values.over !== undefined && !/\.dxf$/i.test(values.over)) {
-    usage(`--over takes a DXF, not ${JSON.stringify(values.over)}.`);
-  }
-
   if (command === "mcp") {
-    if (positionals.length > 1 || Object.keys(values).length > 0) usage("mcp takes nothing more.");
     const { serve } = await import("./mcp.ts");
     await serve();
 
@@ -402,12 +293,6 @@ async function main(): Promise<number | undefined> {
 
   if (command === "write") {
     const edits = positionals.slice(1);
-
-    if (edits.length === 0) usage("Give an edit file.");
-
-    for (const flag of WRITE_NOT) {
-      if (values[flag] !== undefined) usage(`--${flag} does not go with write.`);
-    }
 
     const { findReaders, ReaderRefusal } = await import("./readers.ts");
     const { writeEdits } = await import("./write.ts");
@@ -420,7 +305,7 @@ async function main(): Promise<number | undefined> {
       usage(error.message);
     }
 
-    const timeout = milliseconds(values.timeout);
+    const timeout = optionsAt("timeout").timeout;
 
     const options: WriteOptions = {
       readers,
@@ -443,37 +328,17 @@ async function main(): Promise<number | undefined> {
     return job.files.every((f) => f.written) ? 0 : 2;
   }
 
-  if (values.root !== undefined) usage("--root goes with write.");
-
-  if (values["in-place"]) usage("--in-place goes with write.");
-
   if (!target) usage("Give a drawing file.");
 
   if (command === "shows") {
-    if (positionals.length > 2) {
-      usage(`shows takes one drawing file, not ${positionals.slice(1).join(", ")}.`);
-    }
-
-    for (const flag of SHOWS_NOT) {
-      if (values[flag] !== undefined) usage(`--${flag} does not go with shows.`);
-    }
-
-    if (values.sheet !== undefined && values.layout !== undefined) {
-      usage("--sheet asks about a whole sheet, and --layout about its paper alone: give one.");
-    }
-
-    if (values.within !== undefined && values.near === undefined)
-      usage("--within goes with --near.");
     const xrefs: Record<string, string> = {};
 
-    for (const given of values.xref ?? []) {
-      const at = given.indexOf("=");
-
-      if (at <= 0 || at === given.length - 1) usage(`--xref ${given}: give <name>=<file>.`);
-      xrefs[given.slice(0, at)] = resolve(given.slice(at + 1));
+    for (const entry of optionsAt("xrefs").xrefs ?? []) {
+      if ("problem" in entry) usage(entry.problem);
+      xrefs[entry.name] = resolve(entry.file);
     }
 
-    const near = values.near === undefined ? undefined : point(values.near);
+    const near = optionsAt("near").near;
     const { shows } = await import("./shows.ts");
     const { ReaderRefusal } = await import("./readers.ts");
 
@@ -483,7 +348,7 @@ async function main(): Promise<number | undefined> {
       ...(values.sheet !== undefined && { sheet: values.sheet }),
       ...(values.layout !== undefined && { layout: values.layout }),
       ...(near !== undefined && { near }),
-      ...(values.within !== undefined && { within: distance(values.within) }),
+      ...(values.within !== undefined && { within: optionsAt("within").within! }),
       ...(values.reader !== undefined && { reader: values.reader }),
     }).catch((cause: unknown) => {
       if (cause instanceof ReaderRefusal) usage(cause.message);
@@ -493,10 +358,6 @@ async function main(): Promise<number | undefined> {
     process.stdout.write(`${JSON.stringify(answered.json, null, 2)}\n`);
 
     return answered.code;
-  }
-
-  for (const flag of ["sheet", "near", "within", "xref"] as const) {
-    if (values[flag] !== undefined) usage(`--${flag} goes with shows.`);
   }
 
   // Node reports real paths in stacks and to the import hooks, so the build works with the real
@@ -509,40 +370,12 @@ async function main(): Promise<number | undefined> {
     if (problem !== undefined) usage(`${problem}.`);
   }
 
-  const timeout = milliseconds(values.timeout) ?? 10_000;
+  const timeout = optionsAt("timeout").timeout ?? 10_000;
 
-  if (positionals.length > 2) {
-    usage(`${command} takes one drawing file, not ${positionals.slice(1).join(", ")}.`);
-  }
-
-  if (values.port !== undefined && command !== "dev") usage("--port goes with dev.");
-
-  for (const flag of ["out", "width"] as const) {
-    if (values[flag] !== undefined && command === "dev") usage(`--${flag} does not go with dev.`);
-  }
-
-  if (values.view !== undefined && command !== "render") usage("--view goes with render.");
-
-  if (values.layout !== undefined && values.view === undefined) usage("--layout goes with --view.");
-
-  if (values.pdf && command !== "render") usage("--pdf goes with render.");
-
-  if (values.pdf && values.view !== undefined)
-    usage("--pdf plots whole sheets, and --view draws one rectangle.");
-
-  if (values.pdf && values["draw-no-plot"]) {
-    usage(
-      "--pdf plots the sheets as they plot, and --draw-no-plot draws layers a plot leaves out.",
-    );
-  }
+  const drawing = optionsAt("drawing");
 
   if (command === "dev") {
-    const port = number(values.port, "--port");
-
-    if (port !== undefined && port > PORT_MOST) {
-      usage(`--port must be at most ${PORT_MOST}, not ${JSON.stringify(values.port)}`);
-    }
-
+    const { port } = drawing;
     const { dev } = await import("./dev.ts");
 
     // `dev` serves until it is stopped and never ends through `exit`, so from here a failed write
@@ -555,10 +388,12 @@ async function main(): Promise<number | undefined> {
       ...(values.reader !== undefined && { reader: values.reader }),
     });
   } else {
-    const width = number(values.width, "--width") ?? 1600;
-    const view = values.view === undefined ? undefined : rectangle(values.view);
+    const { width = 1600, view } = drawing;
 
-    const textCheck = textCheckOf(values);
+    const textCheck =
+      drawing.textCheck?.over === undefined
+        ? drawing.textCheck
+        : { ...drawing.textCheck, over: resolve(drawing.textCheck.over) };
 
     // A signal ends the command without its exit handler, so the compiler, in a process group
     // of its own, is ended first, and the signal then ends the command as it would have.
@@ -655,92 +490,4 @@ function realpath(path: string): string {
     // Missing: the build reports it.
     return path;
   }
-}
-
-/** The rectangle `--view` names: four numbers with commas between, the second corner above the first. */
-function rectangle(value: string): [number, number, number, number] {
-  const parts = value.split(",").map((part) => (part.trim() === "" ? NaN : Number(part)));
-  const [x0 = NaN, y0 = NaN, x1 = NaN, y1 = NaN] = parts;
-
-  if (parts.length !== 4 || !parts.every(Number.isFinite) || !(x1 > x0 && y1 > y0)) {
-    usage(
-      `--view must be x0,y0,x1,y1, the lower-left and the upper-right corner of a rectangle, not ${JSON.stringify(value)}`,
-    );
-  }
-
-  return [x0, y0, x1, y1];
-}
-
-/** The point `--near` names: two numbers with a comma between. */
-function point(value: string): [number, number] {
-  const parts = value.split(",").map((part) => (part.trim() === "" ? NaN : Number(part)));
-
-  if (parts.length !== 2 || !parts.every(Number.isFinite)) {
-    usage(`--near must be x,y, not ${JSON.stringify(value)}`);
-  }
-
-  return [parts[0]!, parts[1]!];
-}
-
-/** What `--ratio`, `--over`, `--over-skip` and `--leader-layers` give the text warnings. */
-function textCheckOf(values: {
-  readonly ratio?: string | undefined;
-  readonly over?: string | undefined;
-  readonly "over-skip"?: string | undefined;
-  readonly "leader-layers"?: string | undefined;
-}): TextCheck | undefined {
-  const ratio = values.ratio === undefined ? undefined : Number(values.ratio);
-
-  if (ratio !== undefined && !(ratio >= PLOT_RATIO_LEAST && ratio <= PLOT_RATIO_MOST)) {
-    usage(
-      `--ratio must be a number from ${PLOT_RATIO_LEAST} to ${PLOT_RATIO_MOST}, not ${JSON.stringify(values.ratio)}`,
-    );
-  }
-
-  const layers = (value: string | undefined) =>
-    value
-      ?.split(",")
-      .map((name) => name.trim())
-      .filter((name) => name !== "");
-
-  const overSkip = layers(values["over-skip"]);
-  const leaderLayers = layers(values["leader-layers"]);
-
-  const check: TextCheck = {
-    ...(ratio !== undefined && { ratio }),
-    ...(values.over !== undefined && { over: resolve(values.over) }),
-    ...(overSkip !== undefined && { overSkip }),
-    ...(leaderLayers !== undefined && { leaderLayers }),
-  };
-
-  return Object.keys(check).length === 0 ? undefined : check;
-}
-
-function distance(value: string): number {
-  const n = Number(value);
-
-  if (!Number.isFinite(n) || n < 0)
-    usage(`--within must be a distance of 0 or more, not ${JSON.stringify(value)}`);
-
-  return n;
-}
-
-function number(value: string | undefined, flag: string): number | undefined {
-  if (value === undefined) return undefined;
-  const n = Number(value);
-
-  if (!Number.isInteger(n) || n <= 0) {
-    usage(`${flag} must be a positive whole number, not ${JSON.stringify(value)}`);
-  }
-
-  return n;
-}
-
-function milliseconds(value: string | undefined): number | undefined {
-  const n = number(value, "--timeout");
-
-  if (n !== undefined && n > TIMER_MAX)
-    usage(`--timeout must be at most ${TIMER_MAX}, not ${JSON.stringify(value)}`);
-
-  return n;
 }

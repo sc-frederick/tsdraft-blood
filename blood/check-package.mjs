@@ -216,6 +216,51 @@ export default sheet.build();
   // those processes too, only for this throwaway CLI invocation.
   const trace = pathToFileURL(join(project, "trace.mjs")).href;
 
+  // Use the installed entry and real stdio. Every request here completes
+  // synchronously so closing stdin cannot cancel a pending worker operation.
+  const requests = [
+    "{",
+    { id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+    { method: "notifications/initialized" },
+    { id: "tools", method: "tools/list" },
+    { id: 2, method: "server/discover" },
+    {
+      id: 3,
+      method: "tools/call",
+      params: { name: "render", arguments: { file: "x", view: [0, 0, 1, 1], pdf: true } },
+    },
+    { id: "skills", method: "skills/list" },
+    { id: 4, method: "tools/call", params: { name: "execute", arguments: { code: " " } } },
+  ];
+
+  const answers = execFileSync(process.execPath, [cli, "mcp"], {
+    cwd: project,
+    encoding: "utf8",
+    env: { ...process.env, NODE_OPTIONS: "--import=" + trace },
+    input:
+      requests
+        .map((entry) => (entry === "{" ? entry : JSON.stringify({ jsonrpc: "2.0", ...entry })))
+        .join("\n") + "\n",
+  })
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+
+  assert.deepEqual(
+    answers.map(({ id }) => id),
+    [null, 1, "tools", 2, 3, "skills", 4],
+  );
+  assert.equal(answers[0].error.code, -32700);
+  assert.equal(answers[1].result.protocolVersion, "2024-11-05");
+  assert.ok(answers[2].result.tools.some((tool) => tool.name === "render"));
+  assert.equal(answers[3].result._meta["io.modelcontextprotocol/serverInfo"].name, "tsdraft");
+  assert.match(answers[4].result.content[0].text, /pdf plots whole sheets/);
+  assert.ok(answers[5].result.skills.length > 0);
+  assert.equal(answers[6].result.isError, true);
+  assert.ok(read("calls").split("\n").includes("tsdraft_protocol"), "MCP routed in Wasm");
+  assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Wasm");
+  write("calls", "");
+
   const plot = JSON.parse(
     execFileSync(process.execPath, [cli, "render", "sheet.ts", "--pdf"], {
       cwd: project,

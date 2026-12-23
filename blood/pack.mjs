@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -69,12 +70,42 @@ async function addEngine(stage) {
   const engine = await wasmEngine(readFileSync(binary));
   const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
   writeFileSync(
-    join(dir, "index.js"),
+    join(dir, "node.js"),
     `import { readFileSync } from "node:fs";
 import { wasmEngine } from "./wasm.mjs";
+export const engine = await wasmEngine(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
+`,
+  );
+  writeFileSync(
+    join(dir, "index.js"),
+    `import { engine } from "./node.js";
 export * from "../dist/index.js";
-const bytes = readFileSync(new URL("./tsdraft.wasm", import.meta.url));
-export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
+export const { ${overrides.join(", ")} } = engine;
+`,
+  );
+
+  // The CLI and the library share one Wasm instance. Protocol methods are
+  // private to the packaged CLI. Keep its original parser for inputs the
+  // UTF-8 transport cannot express, such as unpaired UTF-16 surrogates.
+  const cli = join(stage, "cli/dist");
+  renameSync(join(cli, "cli-options.js"), join(cli, "reference-cli-options.js"));
+  writeFileSync(
+    join(cli, "cli-options.js"),
+    `import { engine } from "../../blood/node.js";
+import * as reference from "./reference-cli-options.js";
+export * from "./reference-cli-options.js";
+export const parseCli = args => engine.parseCli(args, reference.parseCli);
+export const cliOptions = (stage, parsed) => engine.cliOptions(stage, parsed, reference.cliOptions);
+`,
+  );
+  renameSync(join(cli, "mcp-protocol.js"), join(cli, "reference-mcp-protocol.js"));
+  writeFileSync(
+    join(cli, "mcp-protocol.js"),
+    `import { engine } from "../../blood/node.js";
+import * as reference from "./reference-mcp-protocol.js";
+export * from "./reference-mcp-protocol.js";
+export const routeMcp = (line, host) => engine.routeMcp(line, host, reference.routeMcp);
+export const renderInput = options => engine.renderInput(options, reference.InputError, reference.renderInput);
 `,
   );
   writeFileSync(
