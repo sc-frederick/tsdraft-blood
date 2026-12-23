@@ -8,7 +8,15 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { BRIEF_DIAGNOSTICS, brief, type Brief } from "./brief.ts";
+import { BRIEF_DIAGNOSTICS, brief } from "./brief.ts";
+import {
+  LOG_LIMIT,
+  type Content,
+  type Done,
+  type ToolResult,
+  programResult,
+  renderResult,
+} from "./brief-mcp.ts";
 import { Builder } from "./build.ts";
 import { openSession } from "./session.ts";
 import { buildOptions, commandRender, type Rendered } from "./command-render.ts";
@@ -54,19 +62,10 @@ import {
   type Route,
 } from "./mcp-protocol.ts";
 
-/** The end of what a program printed that its answer keeps. */
-const LOG_LIMIT = 4_000;
-
 // Beside this file: TypeScript in a checkout, JavaScript in the published package.
 const here = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
 const programPath = new URL(`./program${here}`, import.meta.url);
 const guidePath = fileURLToPath(new URL("../../docs/guide.md", import.meta.url));
-
-type Content =
-  | { readonly type: "text"; readonly text: string }
-  | { readonly type: "image"; readonly data: string; readonly mimeType: string };
-
-type ToolResult = { readonly content: readonly Content[]; readonly isError?: boolean };
 
 export async function serve(): Promise<void> {
   const cwd = process.cwd();
@@ -276,25 +275,8 @@ async function renderTool(
   // are read before the next build can write over them.
   return builds.render(file, { ...input, pngs: images }, token, ({ state, code }) => {
     const made = brief(state, code, cwd);
-    const attached: Content[] = [];
 
-    const pictures = made.pictures.map((picture) => {
-      if (attached.length >= images || picture.png === null) return picture;
-      const png = readPng(resolve(cwd, picture.png));
-
-      if (png === null) return picture;
-      attached.push(png);
-
-      return { ...picture, attached: true };
-    });
-
-    const answer: Brief = { ...made, pictures };
-
-    // A build that failed is the tool's failure, as the command's exit code 1 is.
-    return {
-      content: [{ type: "text", text: JSON.stringify(answer) }, ...attached],
-      ...(code === 1 && { isError: true }),
-    };
+    return renderResult(made, code, images, (path) => readPng(resolve(cwd, path)));
   });
 }
 
@@ -443,26 +425,8 @@ class Programs {
 
       // What the program printed last may still be in its pipes.
       await settled(child);
-      const logs = log.length > LOG_LIMIT ? `…${log.slice(-LOG_LIMIT)}` : log;
 
-      const images: Content[] = done.images.map((data) => ({
-        type: "image",
-        data,
-        mimeType: "image/png",
-      }));
-
-      // The value is already JSON, and goes in as it is rather than parsed and written again.
-      const head =
-        done.json === undefined
-          ? `"ok":false,"error":${JSON.stringify(done.error)}`
-          : `"ok":true,"value":${done.json}`;
-
-      const text = `{${head}${logs === "" ? "" : `,"logs":${JSON.stringify(logs)}`}}`;
-
-      return {
-        content: [{ type: "text", text }, ...images],
-        ...(done.json === undefined && { isError: true }),
-      };
+      return programResult(done, log);
     } finally {
       // Whatever the program left waiting, such as a render queued, is not started, and a render
       // it left running is stopped.
@@ -518,13 +482,6 @@ class Programs {
 
     for (const child of this.#children) child.kill("SIGKILL");
   }
-}
-
-/** How a program ended: its value as JSON, or its error, and the PNGs it showed. */
-interface Done {
-  readonly json?: string;
-  readonly error?: ProgramError;
-  readonly images: readonly string[];
 }
 
 /**

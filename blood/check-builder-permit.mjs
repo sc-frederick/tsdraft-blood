@@ -38,11 +38,17 @@ const sheets = permit.layouts.map(({ name }) => toSVG(permit, { layout: name, xr
 
 assert.equal(sheets.length, 15);
 
-compare("PDF", run("permit-pdf"), svgToPDF(sheets));
+const plain = svgToPDF(sheets);
+
+compare("PDF", run("permit-pdf"), plain);
+
+compare("Checked PDF", run("permit-checked"), plain);
 
 // Check each inflated payload, then use the exact compressed bytes to
 // verify the rest of the file, including cross-references and offsets.
 const compressed = run("permit-pdf", "--compress");
+
+compare("Checked compressed PDF", run("permit-checked", "--compress"), compressed);
 
 const streams = [
   ...compressed

@@ -9,7 +9,8 @@ import site from "../examples/site-plan.ts";
 import { fileOutsideText } from "../src/dimensions.ts";
 import { dwgJSON, toDWG } from "./container.mjs";
 import { drawingBytes, xrefBytes, isProxy } from "./dwg-snapshot.mjs";
-import { dwgCases, standardCases } from "./dwg-cases.mjs";
+import { dwgCases } from "./dwg-cases.mjs";
+import { declinedCases } from "./dwg-limit-cases.mjs";
 
 const line = { kind: "line", layer: "0", from: [0, 0], to: [4, 3] };
 
@@ -87,7 +88,7 @@ export function checkDWG(call) {
     if (name !== "permit") assert.deepEqual(toDWG(drawing, parts), reference(drawing), name);
   }
 
-  for (const [name, drawing] of Object.entries(standardCases())) same(name, drawing, false);
+  for (const [name, drawing] of Object.entries(declinedCases())) same(name, drawing, false);
 
   // An answer of the size it needs, and then the file.
   const small = (symbol, input, capacity, optional) =>

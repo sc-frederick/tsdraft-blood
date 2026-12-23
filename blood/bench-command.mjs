@@ -61,14 +61,11 @@ try {
     [binary, ["write", model], Buffer.from(toDXF(permit))],
     [binary, ["plot", ...sheets], plain],
     [binary, ["plot", "--compress", ...sheets], compressed],
-    [
-      author,
-      ["permit-bench"],
-      Buffer.from(`${size}
-`),
-    ],
+    [author, ["permit-bench"], Buffer.from(`${size}\n`)],
     [author, ["permit-pdf"], plain],
     [author, ["permit-pdf", "--compress"], compressed],
+    [author, ["permit-checked"], plain],
+    [author, ["permit-checked", "--compress"], compressed],
   ];
 
   const rounds = process.argv.includes("--quick") ? 3 : 15;

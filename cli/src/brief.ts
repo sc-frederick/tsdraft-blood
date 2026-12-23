@@ -3,7 +3,7 @@
 // with it, and a program `execute` runs can make one from any state.
 import { relative } from "node:path";
 import { isString } from "./guards.ts";
-import { PNG_SKIPPED } from "./render.ts";
+import { PNG_SKIPPED } from "./brief-constants.ts";
 import type {
   BuildDiagnostic,
   BuildState,

@@ -1,0 +1,217 @@
+namespace tsdraft
+
+priv const BRIEF_MOST: u64 = 12
+priv const BRIEF_SKIPPED: str = "Not drawn: the render asked for fewer PNGs"
+
+// The host supplies the original and the platform's relative spelling.
+// Keep paths outside the working directory and the directory itself.
+priv fn brief_path(path: std.json.DocNode) -> str {
+    let original = path.at(0) ?? return ""
+    let relative = path.at(1) ?? return ""
+    let from_here = relative.as_str() ?? ""
+    if from_here.is_empty() || from_here.starts_with("..") { original.as_str() ?? "" }
+    else { from_here }
+}
+
+// Positions use JS string conversion. A negative zero still matters in
+// numeric bounds, but its label and a call site's coordinates say "0".
+priv fn brief_label(d: std.json.DocNode, key: str) -> str {
+    let .Some(value) = d.get(key) else { return "undefined" }
+    if value.as_str() is .Some(label) { return label.clone() }
+    let text = standard_raw(value)
+    if text == "-0" { "0" } else { text }
+}
+
+priv fn brief_at(d: std.json.DocNode) -> str {
+    let file = brief_path(cad_field(d,"file"))
+    let line = brief_label(d,"line")
+    let column = brief_label(d,"column")
+    "$file:$line:$column"
+}
+
+priv fn brief_diagnostic(d: std.json.DocNode, compiler: bool) -> str fails { DrawingError } {
+    let out = DxJson {}
+    out.text("severity",cad_str(d,"severity"))
+    if compiler { out.text("code",cad_str(d,"code")) }
+    else { out.text("rule",cad_str(d,"rule")) }
+    out.text("message",cad_str(d,"message"))
+    if compiler {
+        if d.get("file").is_some() { out.text("at",brief_at(d)) }
+        return out.json()
+    }
+    if d.get("call") is .Some(site) && site.is_object() { out.text("at",brief_at(site)) }
+    if d.get("caller") is .Some(site) && site.is_object() { out.text("caller",brief_at(site)) }
+    let labels: Vec<str> = []
+    for key in ["xref","layout","viewport","block","entity","id","layer","item"] {
+        if d.get(key).is_none() { continue }
+        let shown = brief_label(d,key)
+        if key == "entity" && d.get("kind").is_some() {
+            labels.push("entity $shown (${cad_str(d,"kind")})")
+        } else { labels.push("$key $shown") }
+    }
+    if !labels.is_empty() { out.text("where",std.text.join(labels,", ")) }
+    if d.get("bounds") is .Some(bounds) && bounds.is_object() {
+        let numbers: Vec<str> = []
+        for side in ["min","max"] {
+            let point = cad_field(bounds,side)
+            for i in 0..2 {
+                let value = cad_at(point,i)*1000.0
+                if !value.is_finite() { fail drawing_error("Bound exceeds numeric range") }
+                let rounded = if side == "min" { value.floor() } else { value.ceil() }
+                numbers.push(model_number(rounded/1000.0))
+            }
+        }
+        out.array("bounds",numbers)
+    }
+    out.json()
+}
+
+// Two stable passes select the first diagnostics without sorting or
+// allocating a second copy of a project's entire report.
+priv fn brief_first(mut out: DxJson, list: std.json.DocNode, compiler: bool) fails { DrawingError } {
+    let first: Vec<str> = []
+    for priority in [true,false] {
+        let it = list.elems()
+        while first.len() < BRIEF_MOST && it.next(list) is .Some(d) {
+            let severity = cad_str(d,"severity")
+            let important = if compiler { severity == "error" } else { severity != "warning" }
+            if important == priority { first.push(brief_diagnostic(d,compiler)?) }
+        }
+    }
+    out.array("diagnostics",first)
+    out.num("more",(list.len()-first.len()).to_f64())
+}
+
+priv fn brief_xrefs(list: std.json.DocNode, prefix: str, mut names: Vec<str>,
+    depth: u64, mut left: u64) fails { DrawingError } {
+    if depth > 32 { fail drawing_error("Too many xref levels") }
+    let it = list.elems()
+    while it.next(list) is .Some(x) {
+        let name = "$prefix${cad_str(x,"name")}"
+        if name.len()+16 > left { fail drawing_error("Xref names exceed report limit") }
+        left -= name.len()+16
+        names.push(if cad_bool(x,"shown") { name.clone() } else { "$name (not shown)" })
+        if cad_count(x,"xrefs") > 0 {
+            brief_xrefs(cad_field(x,"xrefs"),"$name > ",mut names,depth+1,mut left)?
+        }
+    }
+}
+
+priv fn brief_drawing(mut out: DxJson, d: std.json.DocNode) fails { DrawingError } {
+    for key in ["units","extents","counts","omitted"] {
+        if d.get(key) is .Some(v) && !v.is_null() { out.put(key,standard_raw(v)) }
+    }
+    if cad_count(d,"xrefs") > 0 {
+        let names: Vec<str> = []
+        let left: u64 = 67108864
+        brief_xrefs(cad_field(d,"xrefs"),"",mut names,0,mut left)?
+        out.put("xrefs",std.json.encode(names))
+    }
+    let layouts = cad_field(d,"layouts")
+    let it = layouts.elems()
+    let sheets: Vec<str> = []
+    while it.next(layouts) is .Some(l) {
+        let count = cad_num(l,"viewports").to_u64()
+        let suffix = if count == 1 { "" } else { "s" }
+        sheets.push("${cad_str(l,"name")}: ${cad_str(l,"paper")}, $count viewport$suffix")
+    }
+    if !sheets.is_empty() { out.put("layouts",std.json.encode(sheets)) }
+}
+
+priv struct BriefPictures {
+    priv list: Vec<str> = []
+    priv failed: bool = false
+}
+
+priv fn BriefPictures.add(mut pictures: BriefPictures, shows: str, made: std.json.DocNode) {
+    let .Some(svg) = made.get("svg") else { return }
+    if svg.is_null() { return }
+    let o = DxJson {}
+    o.text("shows",shows)
+    if cad_bool(made,"blank") { o.flag("blank",true) }
+    o.text("svg",brief_path(svg))
+    if made.get("png") is .Some(png) && !png.is_null() { o.text("png",brief_path(png)) }
+    else { o.put("png","null") }
+    if made.get("pngSize") is .Some(size) {
+        let fields = size.fields()
+        while fields.next(size) is .Some(field) { o.put(field.key_str(),standard_raw(field.value)) }
+    }
+    if made.get("pngError") is .Some(problem) && problem.as_str() is .Some(message) && message != BRIEF_SKIPPED {
+        o.text("pngError",message)
+        if !message.is_empty() { pictures.failed = true }
+    }
+    pictures.list.push(o.json())
+}
+
+priv fn brief_pictures(outputs: std.json.DocNode) -> BriefPictures {
+    let pictures = BriefPictures {}
+    if outputs.get("view") is .Some(view) { pictures.add("view",view) }
+    if outputs.get("changes") is .Some(changes) && changes.is_object() {
+        pictures.add("changes",changes)
+        let sheets = cad_field(changes,"layouts")
+        let it = sheets.elems()
+        while it.next(sheets) is .Some(sheet) { pictures.add("changes ${cad_str(sheet,"name")}",sheet) }
+    }
+    let layouts = cad_field(outputs,"layouts")
+    for blank in [false,true] {
+        if blank { pictures.add("model",outputs) }
+        let it = layouts.elems()
+        while it.next(layouts) is .Some(sheet) {
+            if cad_bool(sheet,"blank") == blank { pictures.add("layout ${cad_str(sheet,"name")}",sheet) }
+        }
+    }
+    move pictures
+}
+
+priv fn brief_build(n: std.json.DocNode) -> str fails { DrawingError } {
+    let out = DxJson {}
+    let outputs = cad_field(n,"outputs")
+    let pictures = brief_pictures(outputs)
+    let code = cad_num(n,"code")
+    let ok = cad_bool(n,"ok")
+    let success = ok && code == 0.0 && !pictures.failed
+    for key in ["pdfError","dxfError","drawingJsonError"] {
+        if !cad_str(outputs,key).is_empty() { success = false }
+    }
+    let typescript = ""
+    if n.get("typescript") is .Some(check) && check.is_object() {
+        if !cad_bool(check,"ok") { success = false }
+        if check.get("error").is_some() { typescript = standard_raw(check) }
+        else {
+            let ts = DxJson {}
+            ts.flag("ok",cad_bool(check,"ok"))
+            brief_first(mut ts,cad_field(check,"diagnostics"),true)?
+            typescript = ts.json()
+        }
+    }
+    out.flag("ok",ok)
+    out.flag("success",success)
+    out.num("code",code)
+    out.text("file",brief_path(cad_field(n,"file")))
+    out.put("ms",rp_raw(n,"ms"))
+    if n.get("error") is .Some(e) && e.is_object() {
+        let error = DxJson {}
+        error.text("name",cad_str(e,"name"))
+        error.text("message",cad_str(e,"message"))
+        if cad_field(e,"file").is_null() { error.put("at","null") }
+        else { error.text("at",brief_at(e)) }
+        out.put("error",error.json())
+    }
+    if n.get("drawing") is .Some(d) && d.is_object() { brief_drawing(mut out,d)? }
+    let list = cad_field(n,"diagnostics")
+    let it = list.elems()
+    let rules = DxCounts {}
+    while it.next(list) is .Some(d) { rules.add(cad_str(d,"rule")) }
+    out.put("rules",rules.json())
+    brief_first(mut out,list,false)?
+    out.array("pictures",pictures.list)
+    for key in ["pdf","drawingJson","dxf"] {
+        if outputs.get(key) is .Some(path) && path.is_array() { out.text(key,brief_path(path)) }
+        let problem = "${key}Error"
+        if outputs.get(problem) is .Some(message) && message.is_str() { out.put(problem,standard_raw(message)) }
+    }
+    if !typescript.is_empty() { out.put("typescript",typescript) }
+    let log = def_trim(cad_str(n,"log"))
+    if !log.is_empty() { out.put("log",brief_tail(log,1500,"…")) }
+    out.json()
+}

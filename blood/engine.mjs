@@ -54,6 +54,10 @@ import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
 import { authorAPI } from "./author-api.mjs";
 import { dimensionAPI } from "./dimension-api.mjs";
+import { pngInputAPI } from "./png-input.mjs";
+import { sheetPreviewAPI } from "./sheet-preview.mjs";
+import { briefAPI } from "./brief.mjs";
+import { cliPlanAPI } from "./cli-plan.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -111,6 +115,11 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_cli_plan",
+  "tsdraft_brief",
+  "tsdraft_sheet_preview",
+  "tsdraft_png_input",
+  "tsdraft_coverage",
   "tsdraft_dimension",
   "tsdraft_author",
   "tsdraft_markup",
@@ -234,6 +243,10 @@ export function createEngine(call) {
     ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...cliPlanAPI(call),
+    ...briefAPI(call),
+    ...sheetPreviewAPI(call),
+    ...pngInputAPI(call),
     ...dimensionAPI(call),
     ...author,
     ...markupAPI(call),

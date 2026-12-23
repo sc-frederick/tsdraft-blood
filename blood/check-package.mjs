@@ -161,6 +161,42 @@ export { createSession, toPNG, fromBytes, dxf };
     }
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
     const pictures = [api.toSVG(sheet, { layout: "A" })];
+    // These workers prepare the image before the optional rasterizer and
+    // summarize its pixels afterwards. Exercise both without native addons.
+    const worker = (name) => import("./node_modules/tsdraft/cli/dist/" + name + ".js");
+    const summary = {
+      ok: true, file: "/tmp/test/plan.ts", ms: 0.125, log: "", diagnostics: [], error: null, drawing: null,
+      outputs: { svg:null, png:null, pngError:null, pdf:null, pdfError:null, layouts:[], view:null, changes:null, pngFonts:[] },
+    };
+    const checkWorker = async (source, method, ...args) => {
+      const before = await worker("reference-" + source);
+      const after = await worker(source);
+      assert.deepEqual(after[method](...args), before[method](...args));
+    };
+    await checkWorker("brief", "brief", summary, 0, "/tmp");
+    await checkWorker("brief-check", "checkOutput", "site.ts(4,7): error TS1002: Unterminated string literal.", 1, "7.0");
+    await checkWorker("brief-mcp", "programResult", { json: '{"sheets":4}', images:[] }, "ok");
+    await checkWorker("xref-areas", "together", null, [[[1,1], [2,2]]], 2);
+    const names = await worker("sheet-names");
+    const taken = new Set();
+    assert.equal(names.layoutFile("X", "A", taken), "X.layout-A");
+    assert.equal(names.layoutFile("X", "a", taken), "X.layout-a-2");
+    const { pngInput } = await worker("png-input");
+    const svg = [pictures[0], 128, [], 0.7];
+    assert.deepEqual(pngInput(...svg), (await worker("reference-png-input")).pngInput(...svg));
+    const { sheetCoverage } = await worker("sheet-coverage");
+    const pixels = new Uint8Array(48 * 32 * 4).fill(255);
+    pixels.fill(0, 0, 3);
+    const image = [pixels, 48, 32, 9, 6];
+    assert.deepEqual(sheetCoverage(...image), (await worker("reference-sheet-coverage")).sheetCoverage(...image));
+    const read = await api.readDXF(dxf, { geometry: true });
+    const { fieldsMove, SPENT_FIELD } = await worker("fields-preview");
+    const before = { notes: { approximate: {} } };
+    assert.equal(fieldsMove(before, read, { ...read }), false);
+    before.notes.approximate[SPENT_FIELD] = true;
+    assert.equal(fieldsMove(before, read, read), true);
+    const { sheetPreview } = await worker("sheet-preview");
+    assert.equal(sheetPreview(api, read, {}, []), undefined);
     assert.deepEqual(api.svgToPDF(pictures), original.svgToPDF(pictures));
     const special = api.toSVG(sheet, {layout:"A"}).replace(/<circle [^>]*\\/>/, '<g opacity="0.25"><path d="M 0 0 L 1 1" stroke="#000000"/></g>');
     assert.deepEqual(api.svgToPDF([special], {fonts:{}}), original.svgToPDF([special], {fonts:{}}));
@@ -210,6 +246,11 @@ export { createSession, toPNG, fromBytes, dxf };
     "read_container",
     "pdf",
     "svg_parse",
+    "brief",
+    "cli_plan",
+    "png_input",
+    "coverage",
+    "sheet_preview",
   ]) {
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
@@ -219,7 +260,20 @@ export { createSession, toPNG, fromBytes, dxf };
   // Use the same Node version for the installed binary, its worker and
   // the test harness even if another node is first on PATH.
   const cli = join(project, "node_modules/.bin/tsdraft");
-  const state = JSON.parse(run(process.execPath, cli, "render", "plan.ts", "--dxf", "plan.dxf"));
+  // The CLI can import the engine before it loads the drawing, and PDF
+  // workers never load the drawing. Observe every process from startup.
+  const trace = pathToFileURL(join(project, "trace.mjs")).href;
+
+  const traced = {
+    cwd: project,
+    encoding: "utf8",
+    env: { ...process.env, NODE_OPTIONS: "--import=" + trace },
+  };
+
+  const render = (...args) =>
+    JSON.parse(execFileSync(process.execPath, [cli, "render", ...args], traced));
+
+  const state = render("plan.ts", "--dxf", "plan.dxf");
 
   assert.equal(state.ok, true);
   assert.match(read("plan.dxf"), /AC1009/);
@@ -229,16 +283,12 @@ export { createSession, toPNG, fromBytes, dxf };
   write("calls", "");
   write(
     "sheet.ts",
-    `import "./trace.mjs";
-import { createDrawing } from "tsdraft";
+    `import { createDrawing } from "tsdraft";
 const sheet = createDrawing();
 sheet.layout("A", { paper: "ANSI A" }, () => sheet.rect([1, 1], 3, 2));
 export default sheet.build();
 `,
   );
-  // PDF workers never import the drawing. Preload the same observer in
-  // those processes too, only for this throwaway CLI invocation.
-  const trace = pathToFileURL(join(project, "trace.mjs")).href;
 
   // Exercise the packaged worker's stdin and its dedicated answer channel.
   for (const type of ["dxf", "dwg"]) {
@@ -288,9 +338,7 @@ export default sheet.build();
   ];
 
   const answers = execFileSync(process.execPath, [cli, "mcp"], {
-    cwd: project,
-    encoding: "utf8",
-    env: { ...process.env, NODE_OPTIONS: "--import=" + trace },
+    ...traced,
     input:
       requests
         .map((entry) => (entry === "{" ? entry : JSON.stringify({ jsonrpc: "2.0", ...entry })))
@@ -315,13 +363,7 @@ export default sheet.build();
   assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Wasm");
   write("calls", "");
 
-  const plot = JSON.parse(
-    execFileSync(process.execPath, [cli, "render", "sheet.ts", "--pdf"], {
-      cwd: project,
-      encoding: "utf8",
-      env: { ...process.env, NODE_OPTIONS: "--import=" + trace },
-    }),
-  );
+  const plot = render("sheet.ts", "--pdf");
 
   assert.equal(plot.ok, true);
   assert.equal(plot.outputs.layouts.length, 1);

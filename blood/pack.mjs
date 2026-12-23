@@ -98,26 +98,52 @@ export function readDrawingFile(chunks, name, options) {
 }
 `,
   );
-  renameSync(join(cli, "cli-options.js"), join(cli, "reference-cli-options.js"));
-  writeFileSync(
-    join(cli, "cli-options.js"),
-    `import { engine } from "../../blood/node.js";
-import * as reference from "./reference-cli-options.js";
-export * from "./reference-cli-options.js";
-export const parseCli = args => engine.parseCli(args, reference.parseCli);
-export const cliOptions = (stage, parsed) => engine.cliOptions(stage, parsed, reference.cliOptions);
+
+  // Keep constants and the original host functions available to each
+  // wrapper. Positional parameters include optional arguments left out by
+  // a caller, so the last argument always names the reference function.
+  function dispatch(file, methods) {
+    renameSync(join(cli, file + ".js"), join(cli, "reference-" + file + ".js"));
+
+    const exports = Object.entries(methods).map(([name, params]) => {
+      const args = [params];
+
+      if (name === "renderInput") args.push("reference.InputError");
+
+      if (name === "brief") args.push("relative");
+      args.push("reference." + name);
+
+      if (name === "xrefParts") args.push("reference.together");
+
+      return `export const ${name} = (${params}) => engine.${name}(${args.join(", ")});`;
+    });
+
+    writeFileSync(
+      join(cli, file + ".js"),
+      `import { engine } from "../../blood/node.js";
+${file === "brief" ? 'import { relative } from "node:path";\n' : ""}import * as reference from "./reference-${file}.js";
+export * from "./reference-${file}.js";
+${exports.join("\n")}
 `,
-  );
-  renameSync(join(cli, "mcp-protocol.js"), join(cli, "reference-mcp-protocol.js"));
-  writeFileSync(
-    join(cli, "mcp-protocol.js"),
-    `import { engine } from "../../blood/node.js";
-import * as reference from "./reference-mcp-protocol.js";
-export * from "./reference-mcp-protocol.js";
-export const routeMcp = (line, host) => engine.routeMcp(line, host, reference.routeMcp);
-export const renderInput = options => engine.renderInput(options, reference.InputError, reference.renderInput);
-`,
-  );
+    );
+  }
+
+  dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
+  dispatch("mcp-protocol", { routeMcp: "line, host", renderInput: "options" });
+  dispatch("brief", { brief: "state, code, cwd" });
+  dispatch("brief-check", { diagnosticsOf: "output", checkOutput: "output, code, version" });
+  dispatch("brief-mcp", { programResult: "done, log", renderResult: "made, code, images, read" });
+  dispatch("xref-areas", { together: "a, b, limit", xrefParts: "library, read, incoming" });
+  dispatch("xref-hint", { pastBlocks: "read", sheetHint: "read, most" });
+  dispatch("sheet-names", {
+    sheetStem: "folder, name, layout, taken",
+    layoutFile: "name, layout, taken",
+    pictureTwin: "own, stem, others",
+  });
+  dispatch("sheet-preview", { sheetPreview: "library, read, options, names" });
+  dispatch("fields-preview", { fieldsMove: "before, read, after" });
+  dispatch("png-input", { pngInput: "svg, width, faces, capHeight" });
+  dispatch("sheet-coverage", { sheetCoverage: "pixels, width, height, across, down" });
   writeFileSync(
     join(dir, "wasm.d.mts"),
     `type Cells = readonly (string | null)[];

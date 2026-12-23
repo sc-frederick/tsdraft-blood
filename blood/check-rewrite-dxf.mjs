@@ -383,6 +383,206 @@ try {
     );
   }
 
+  const areas = createDrawing({ units: "in" });
+
+  const outline = [
+    [2, 1],
+    [11, 1],
+    [11, 9],
+    [2, 9],
+  ];
+
+  const fills = (m) => {
+    m.hatch(outline);
+    m.hatch(outline, { pattern: { spacing: 0.75, angle: 30, crossed: true, origin: [3, -4] } });
+    m.hatch(outline, {
+      gradient: {
+        name: "spherical",
+        angle: 30,
+        centered: false,
+        colors: [
+          [200, 40, 30],
+          [20, 90, 180],
+        ],
+      },
+    });
+  };
+
+  fills(areas);
+  areas.wipeout(outline);
+  areas.spline([
+    [0, 0],
+    [2, 4],
+    [4, 3],
+    [5, 6],
+  ]);
+  areas.hatch([{ points: outline, bulges: [0.25, 0, -0.125, 0] }]);
+  areas.polyline(outline, true, { bulges: [0.5, 0, 0.2, 0] });
+  areas.arc([0, 0], 5, 0, 90);
+  const areaFile = Buffer.from(toDXF(areas.build()));
+  const areaRead = await dxfEditor.read(areaFile);
+  const picked = areaRead.model.entities.map((e) => e.handle);
+  const transform = { scale: 1.75, rotate: -55, about: [3, 1], by: [-4, 3] };
+  compare("rotate scale and move fills", areaFile, areaRead, (e) =>
+    e.move(picked.slice(0, 3), transform),
+  );
+  compare("copy fills", areaFile, areaRead, (e) => e.copy(picked.slice(0, 3), transform));
+  compare("change fill", areaFile, areaRead, (e) => e.change(picked[1], { color: 4 }));
+  compare("erase fills", areaFile, areaRead, (e) => e.erase(...picked.slice(0, 3)));
+  compare("scale spline", areaFile, areaRead, (e) => e.move([picked[4]], transform));
+  compare("transform wipeout", areaFile, areaRead, (e) => e.move([picked[3]], transform));
+  compare("copy wipeout", areaFile, areaRead, (e) => e.copy([picked[3]], transform));
+  const filled = compare("add fills", areaFile, areaRead, (e) => e.model(fills));
+  compare("replace filled areas", filled, await dxfEditor.read(filled), (e) => e.model(fills));
+  compare("add wipeout", areaFile, areaRead, (e) => e.model((m) => m.wipeout(outline)));
+
+  const right = {
+    window: [
+      [10, 0],
+      [13, 10],
+    ],
+    by: [4, 2],
+  };
+
+  compare("stretch patterned and bulged hatch", areaFile, areaRead, (e) =>
+    e.stretch([picked[1], picked[5]], right),
+  );
+  compare("stretch whole hatch", areaFile, areaRead, (e) =>
+    e.stretch([picked[1]], {
+      window: [
+        [0, 0],
+        [16, 16],
+      ],
+      by: [1, 2],
+    }),
+  );
+  compare("stretch curved polyline", areaFile, areaRead, (e) => e.stretch([picked[6]], right));
+  compare("stretch arc endpoint", areaFile, areaRead, (e) =>
+    e.stretch([picked[7]], {
+      window: [
+        [4, -1],
+        [6, 1],
+      ],
+      by: [1, 0],
+    }),
+  );
+  refuse(
+    areaFile,
+    areaRead,
+    plan(areaRead, (e) =>
+      e.stretch([picked[7]], {
+        window: [
+          [3, 3],
+          [4, 4],
+        ],
+        by: [1, 0],
+      }),
+    ),
+  );
+  refuse(
+    areaFile,
+    areaRead,
+    plan(areaRead, (e) =>
+      e.mirror(
+        [picked[0]],
+        [
+          [1, 2],
+          [1, 3],
+        ],
+      ),
+    ),
+  );
+  compare("copy and add wipeout", areaFile, areaRead, (e) => {
+    e.copy([picked[3]], transform);
+    e.model((m) => m.wipeout(outline));
+  });
+
+  const mixed = compare("named insert with model and paper hatches", hostFile, sheet, (e) => {
+    e.copy([tag], { by: [2, 1] });
+    e.model(fills);
+    e.layout("S2", (m) => m.hatch(outline, { id: "area" }));
+  });
+
+  const mixedRead = await dxfEditor.read(mixed);
+  compare("replace paper mark and drop model hatches", mixed, mixedRead, (e) =>
+    e.layout("S2", (m) => m.hatch(outline, { id: "area", color: 2 })),
+  );
+
+  const changedFill = compare(
+    "modify marked hatch",
+    mixed,
+    mixedRead,
+    (e) => e.change(mixedRead.model.entities.find((v) => v.kind === "hatch").handle, { color: 5 }),
+    "other",
+  );
+
+  const changedRead = await dxfEditor.read(changedFill);
+  refuse(
+    changedFill,
+    changedRead,
+    plan(changedRead, (e) => e.model(fills)),
+  );
+  const more = createDrawing({ units: "in" });
+  more.image("aerial.png", [2, 3], { pixels: [400, 300], width: 6 });
+  more.underlay("topo.pdf", [9, 2], { pageSize: [8, 6] });
+  more.ellipse([3, 4], [2, 1], 0.5, { startParameter: 30, endParameter: 250 });
+  more.ellipse([8, 4], [2, 1], 0.5);
+  const extraFile = Buffer.from(toDXF(more.build()));
+  const extraRead = await dxfEditor.read(extraFile);
+  const [image, pdf, partial, whole] = extraRead.model.entities.map((e) => e.handle);
+  compare("transform placed image", extraFile, extraRead, (e) => e.move([image], transform));
+  compare("transform PDF underlay", extraFile, extraRead, (e) => e.move([pdf], transform));
+  compare("reflect partial and whole ellipses", extraFile, extraRead, (e) =>
+    e.mirror(
+      [partial, whole],
+      [
+        [1, 0],
+        [1, 4],
+      ],
+    ),
+  );
+  refuse(
+    extraFile,
+    extraRead,
+    plan(extraRead, (e) => e.copy([image], { by: [5, 1] })),
+  );
+  const detailBlock = createDrawing({ units: "in" });
+  detailBlock.block("Detail", {}, () => {
+    detailBlock.line([1, 1], [4, 4]);
+    detailBlock.circle([2, 3], 1);
+  });
+  detailBlock.insert("Detail", [10, 10]);
+  const blockFile = Buffer.from(toDXF(detailBlock.build()));
+  const blockRead = await dxfEditor.read(blockFile);
+  const parts = blockRead.blocks.find((b) => b.name === "Detail").entities.map((e) => e.handle);
+  compare("move in one-use block", blockFile, blockRead, (e) => e.move(parts, transform));
+  compare("change in one-use block", blockFile, blockRead, (e) => e.change(parts[0], { color: 3 }));
+  compare("erase in one-use block", blockFile, blockRead, (e) => e.erase(parts[1]));
+  refuse(
+    blockFile,
+    blockRead,
+    plan(blockRead, (e) => e.copy(parts, { by: [1, 0] })),
+  );
+  const nestedBlock = createDrawing({ units: "in" });
+  nestedBlock.block("Inside", {}, () => nestedBlock.circle([2, 3], 1));
+  nestedBlock.block("Outside", {}, () => nestedBlock.insert("Inside", [1, 1]));
+  nestedBlock.insert("Outside", [4, 3]);
+  const nestedFile = Buffer.from(toDXF(nestedBlock.build()));
+  const nestedRead = await dxfEditor.read(nestedFile);
+  const nestedHandle = nestedRead.blocks.find((b) => b.name === "Inside").entities[0].handle;
+  refuse(
+    nestedFile,
+    nestedRead,
+    plan(nestedRead, (e) => e.erase(nestedHandle)),
+  );
+  detailBlock.insert("Detail", [50, 10]);
+  const shared = Buffer.from(toDXF(detailBlock.build()));
+  const sharedRead = await dxfEditor.read(shared);
+  refuse(
+    shared,
+    sharedRead,
+    plan(sharedRead, (e) => e.move(parts, { by: [1, 2] })),
+  );
   await annotations(compare, refuse, plan);
   console.log(checks + " direct DXF edit comparisons passed");
 } finally {

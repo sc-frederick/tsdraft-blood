@@ -86,7 +86,8 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
     let kind = r.kind
     let face = rw_dxf_face(r)?
     let t = rw_dxf_transform(s)?
-    let stretch = cad_str(s, "kind") == "stretch" && (kind == "LINE" || kind == "LWPOLYLINE" || kind == "SOLID" || kind == "TRACE")
+    if kind == "HATCH" { rw_dxf_hatch(r, t, face, mut plan)?; return }
+    let stretch = cad_str(s, "kind") == "stretch" && (kind == "LINE" || kind == "SOLID" || kind == "TRACE")
     let window = cad_field(s, "window")
     let a = cad_pair(window.at(0) ?? s)
     let b = cad_pair(window.at(1) ?? s)
@@ -99,12 +100,36 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
     let point = kind == "POINT"
     let arc = kind == "ARC"
     let circle = kind == "CIRCLE" || arc
+    let raster = kind == "WIPEOUT" || kind == "IMAGE"
+    let pdf = kind == "PDFUNDERLAY"
     let spline = kind == "SPLINE"
     let ellipse = kind == "ELLIPSE"
-    if !(line || poly || solid || text || mtext || point || insert || circle || spline || ellipse) ||
-        (t.reflected && (text || mtext || insert || ellipse || face < 0.0)) ||
-        (spline && t.scale != 1.0) || rw_dxf_find(r, 101) != RW_DXF_NONE {
+    if !(line || poly || solid || text || mtext || point || insert || circle || spline || ellipse || raster || pdf) ||
+        (t.reflected && (text || mtext || insert || raster || pdf || face < 0.0)) ||
+        rw_dxf_find(r, 101) != RW_DXF_NONE {
         fail drawing_error("Unsupported DXF transform for $kind")
+    }
+    if ellipse && t.reflected {
+        let a = rw_dxf_find(r, 41)
+        let b = rw_dxf_find(r, 42)
+        if a == RW_DXF_NONE || b == RW_DXF_NONE { fail drawing_error("Missing DXF ellipse parameters") }
+        let start = rw_dxf_number(r.groups[a])?
+        let finish = rw_dxf_number(r.groups[b])?
+        let turn = 2.0*std.f64.PI
+        if finish-start < turn-1e-12 {
+            rw_dxf_set(mut plan, r.groups[a], (-finish).rem_euclid(turn))?
+            rw_dxf_set(mut plan, r.groups[b], (-start).rem_euclid(turn))?
+        }
+    }
+    // Only fit splines with a distance parameter change their knots.
+    if spline && t.scale != 1.0 && rw_dxf_find(r, 11) != RW_DXF_NONE {
+        let flags = std.num.parse_i64(rw_dxf_get(r, 70, "0")) ?? fail drawing_error("Invalid DXF spline flags")
+        let by = if (flags&64) != 0 { t.scale.sqrt() } else if (flags&128) == 0 && (flags&32) != 0 { t.scale } else { 1.0 }
+        if by != 1.0 {
+            for g in r.groups {
+                if g.own && g.code == 40 { rw_dxf_set(mut plan, g, rw_dxf_number(g)?*by)? }
+            }
+        }
     }
     if mtext && t.scale != 1.0 {
         for g in r.groups {
@@ -115,15 +140,14 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
     }
     let eol = rw_dxf_ending(r)
     let positions: u64 = 0
-    let first = GeoPoint { x: 0.0, y: 0.0 }
-    let last = first
+    let last = GeoPoint { x: 0.0, y: 0.0 }
     let subclass = ""
     for i in 0..r.groups.len() {
         if !r.groups[i].own { continue }
         let c = r.groups[i].code
         if c == 100 { subclass = r.groups[i].text.trim(); continue }
         if kind == "ATTRIB" && subclass != "AcDbText" { continue }
-        let vector = (c == 11 && (ellipse || mtext)) || (spline && (c == 12 || c == 13))
+        let vector = (raster && (c == 11 || c == 12)) || (c == 11 && (ellipse || mtext)) || (spline && (c == 12 || c == 13))
         if c == 10 || vector || (c == 11 && (text || line || spline)) || (solid && c >= 11 && c <= 13) {
             if i+1 >= r.groups.len() || r.groups[i+1].code != c+10 { fail drawing_error("Missing DXF point ordinate") }
             let x = rw_dxf_number(r.groups[i])?
@@ -132,7 +156,6 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
             let p = GeoPoint { x: x*sign, y }
             let inside = p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
             let q = if stretch && !inside { p } else { rw_dxf_map(t, p, vector, mtext || spline) }
-            if positions == 0 { first = q }
             if stretch && !solid && positions > 0 && q.x == last.x && q.y == last.y {
                 fail drawing_error("Stretch collapses a DXF edge")
             }
@@ -143,7 +166,7 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
             if !vector && t.scale != 1.0 && i+2 < r.groups.len() && r.groups[i+2].code == c+20 {
                 rw_dxf_set(mut plan, r.groups[i+2], rw_dxf_number(r.groups[i+2])?*t.scale)?
             }
-        } else if (c == 50 && (point || text || mtext || insert || arc)) || (c == 51 && arc) {
+        } else if (c == 50 && (point || text || mtext || insert || pdf || arc)) || (c == 51 && arc) {
             if t.reflected || t.degrees != 0.0 {
                 let j = if arc && t.reflected { rw_dxf_find(r, 101-c) } else { i }
                 if j == RW_DXF_NONE { fail drawing_error("Incomplete DXF arc angles") }
@@ -151,28 +174,24 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
                 let angle = if t.reflected { t.degrees-v } else { v+face*t.degrees }
                 rw_dxf_set(mut plan, r.groups[i], angle.rem_euclid(360.0))?
             }
-        } else if c == 42 && poly && (t.reflected || stretch) {
+        } else if c == 42 && poly && t.reflected {
             let v = rw_dxf_number(r.groups[i])?
-            if stretch && v != 0.0 { fail drawing_error("Cannot stretch a bulged polyline") }
             if v != 0.0 { rw_dxf_set(mut plan, r.groups[i], -v)? }
         } else if t.scale != 1.0 && (
-            (c == 39 && !(insert || mtext || spline || ellipse)) ||
+            (c == 39 && !(insert || mtext || spline || ellipse || raster || pdf)) ||
             (c == 40 && (circle || text || poly)) || (poly && (c == 38 || c == 41 || c == 43)) ||
             (mtext && ((c >= 40 && c <= 43) || c == 46 || c == 48 || c == 49)) ||
-            (insert && c >= 41 && c <= 45)) {
+            (insert && c >= 41 && c <= 45) || (pdf && c >= 41 && c <= 43)) {
             rw_dxf_set(mut plan, r.groups[i], rw_dxf_number(r.groups[i])?*t.scale)?
         }
     }
     if positions == 0 || (line && positions != 2) || (solid && positions != 4) ||
-        (circle && rw_dxf_find(r, 40) == RW_DXF_NONE) || (ellipse && positions != 2) ||
+        (circle && rw_dxf_find(r, 40) == RW_DXF_NONE) || (ellipse && positions != 2) || (raster && positions != 3) || (pdf && positions != 1) ||
         (arc && (rw_dxf_find(r, 50) == RW_DXF_NONE || rw_dxf_find(r, 51) == RW_DXF_NONE)) ||
         (poly && (positions < 2 || dx_num(rw_dxf_get(r, 90)) != positions.to_f64())) {
         fail drawing_error("Incomplete DXF geometry")
     }
-    if stretch && poly && rw_dxf_get(r, 70) == "1" && first.x == last.x && first.y == last.y {
-        fail drawing_error("Stretch collapses the closing edge")
-    }
-    if insert && t.scale != 1.0 {
+    if (insert || pdf) && t.scale != 1.0 {
         for code in 41..44 {
             let c = code.to_i64()
             if rw_dxf_find(r, c) != RW_DXF_NONE { continue }
@@ -180,13 +199,18 @@ priv fn rw_dxf_move(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fa
             rw_dxf_put(mut plan, at, at, rw_dxf_pair(c, rw_dxf_decimal(t.scale)?, eol))?
         }
     }
-    if (point || text || mtext || insert) && t.degrees != 0.0 && rw_dxf_find(r, 50) == RW_DXF_NONE {
+    if (point || text || mtext || insert || pdf) && t.degrees != 0.0 && rw_dxf_find(r, 50) == RW_DXF_NONE {
         let at = if text { rw_dxf_anchor(r, [1, 40])? }
             else if mtext { rw_dxf_anchor(r, [43, 42, 31, 21, 7])? }
-            else if insert { rw_dxf_anchor(r, [43, 42, 41, 30, 20])? }
+            else if insert || pdf { rw_dxf_anchor(r, [43, 42, 41, 30, 20])? }
             else { rw_dxf_anchor(r, [230, 30, 20, 39])? }
         rw_dxf_put(mut plan, at, at, rw_dxf_pair(50, rw_dxf_decimal((face*t.degrees).rem_euclid(360.0))?, eol))?
     }
+}
+
+priv fn rw_dxf_bulge(mut arcs: std.json.DocElems, list: std.json.DocNode) -> f64 fails { DrawingError } {
+    let n = arcs.next(list) ?? fail drawing_error("Missing DXF bulge")
+    n.as_f64() ?? fail drawing_error("Invalid DXF bulge")
 }
 
 priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan) fails { DrawingError } {
@@ -205,6 +229,9 @@ priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan
     let end: u64 = 0
     let old: u64 = 0
     let previous: Vec<f64> = []
+    let vertices = points.elems()
+    let arcs = bulges.elems()
+    let kept = rw_dxf_number(r.groups[count])?
     let detailed = false
     for i in 0..r.groups.len() {
         let c = r.groups[i].code
@@ -223,11 +250,11 @@ priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan
         }
         end = r.groups[j-1].end
         previous.push(if bulge == RW_DXF_NONE { 0.0 } else { rw_dxf_number(r.groups[bulge])? })
-        if rw_dxf_number(r.groups[count])? == n.to_f64() {
-            let p = cad_pair(points.at(old) ?? fail drawing_error("Too few vertices"))
+        if kept == n.to_f64() {
+            let p = cad_pair(vertices.next(points) ?? fail drawing_error("Too few vertices"))
             if p.x*face != rw_dxf_number(r.groups[i])? { rw_dxf_set(mut plan, r.groups[i], p.x*face)? }
             if p.y != rw_dxf_number(r.groups[i+1])? { rw_dxf_set(mut plan, r.groups[i+1], p.y)? }
-            let value = if old >= sides { 0.0 } else if given { cad_at(bulges, old)*face } else { previous[old] }
+            let value = if old >= sides { 0.0 } else if given { rw_dxf_bulge(mut arcs, bulges)?*face } else { previous[old] }
             if value != previous[old] {
                 if bulge != RW_DXF_NONE { rw_dxf_set(mut plan, r.groups[bulge], value)? }
                 else { rw_dxf_put(mut plan, end, end, rw_dxf_pair(42, rw_dxf_decimal(value)?, rw_dxf_ending(r)))? }
@@ -235,7 +262,7 @@ priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan
         }
         old += 1
     }
-    if old < 2 || rw_dxf_number(r.groups[count])? != old.to_f64() { fail drawing_error("Malformed polyline vertex list") }
+    if old < 2 || kept != old.to_f64() { fail drawing_error("Malformed polyline vertex list") }
     if flags&1 != 0 {
         let a = cad_pair(points.at(0) ?? fail drawing_error("Missing first vertex"))
         let b = cad_pair(points.at(n-1) ?? fail drawing_error("Missing last vertex"))
@@ -259,10 +286,10 @@ priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan
     let eol = rw_dxf_ending(r)
     let body = ""
     for i in 0..n {
-        let p = cad_pair(points.at(i) ?? fail drawing_error("Missing vertex"))
+        let p = cad_pair(vertices.next(points) ?? fail drawing_error("Missing vertex"))
         body.push(rw_dxf_pair(10, rw_dxf_decimal(p.x*face)?, eol))
         body.push(rw_dxf_pair(20, rw_dxf_decimal(p.y)?, eol))
-        let v = if given && i < sides { cad_at(bulges, i)*face } else { 0.0 }
+        let v = if given && i < sides { rw_dxf_bulge(mut arcs, bulges)?*face } else { 0.0 }
         if i < sides && v != 0.0 { body.push(rw_dxf_pair(42, rw_dxf_decimal(v)?, eol)) }
     }
     rw_dxf_set(mut plan, r.groups[count], n.to_f64())?
@@ -273,7 +300,7 @@ priv fn rw_dxf_vertices(r: RwDxfRecord, s: std.json.DocNode, mut plan: RwDxfPlan
 // moves as a whole when the crossing window holds its insertion point.
 priv fn rw_dxf_stretches(r: RwDxfRecord, s: std.json.DocNode) -> bool fails { DrawingError } {
     let kind = r.kind
-    if kind == "LINE" || kind == "LWPOLYLINE" || kind == "SOLID" || kind == "TRACE" { return true }
+    if kind == "LINE" || kind == "SOLID" || kind == "TRACE" { return true }
     if !(kind == "TEXT" || kind == "MTEXT" || kind == "INSERT" || kind == "CIRCLE" || kind == "POINT") ||
         (kind == "TEXT" && (rw_dxf_get(r, 72, "0") != "0" || rw_dxf_get(r, 73, "0") != "0")) {
         fail drawing_error("Unsupported DXF stretch target")

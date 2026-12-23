@@ -4,12 +4,13 @@ namespace tsdraft
 
 priv struct RwDxfWork {
     priv plan: RwDxfPlan = RwDxfPlan {},
-    priv visible: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv local: std.BTreeSet<u64> = std.BTreeSet.new(),
+    priv visible: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new(),
     priv reached: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv erased: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv moved: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv pending: Vec<RwDxfEnd> = [],
-    priv paper: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv paper: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new(),
     priv spaces: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     priv views: std.BTreeSet<str> = std.BTreeSet.new(),
     priv next: u64,
@@ -65,12 +66,12 @@ priv fn rw_dxf_check_refs(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } 
 priv fn rw_dxf_simple(r: RwDxfRecord) -> bool {
     match r.kind {
         "LINE" | "CIRCLE" | "ARC" | "POINT" | "SOLID" | "TRACE" | "LWPOLYLINE" |
-        "TEXT" | "MTEXT" | "ELLIPSE" | "SPLINE" | "INSERT" => true
+        "TEXT" | "MTEXT" | "ELLIPSE" | "SPLINE" | "INSERT" | "WIPEOUT" | "HATCH" => true
         _ => false
     }
 }
 
-priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, mut w: RwDxfWork, s: std.json.DocNode, handle: str) fails { DrawingError } {
+priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwDxfWork, s: std.json.DocNode, handle: str) fails { DrawingError } {
     let h = dx_key(handle)
     let i = d.handles.get_cloned(h) ?? fail drawing_error("Missing DXF handle $h")
     let r = d.records[i]
@@ -85,18 +86,34 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, mut w: RwDxfWork, s: std.json.DocN
         rw_dxf_view_set(r, mut w.plan, 20, rw_dxf_view_number(r, 20)?+t.by.y, true)?
         return
     }
+    let placed = kind == "move" && (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY")
     let erase_note = kind == "erase" && (rw_dxf_picture(r.kind) || r.kind == "MULTILEADER")
-    if !w.visible.contains(h) || (!rw_dxf_simple(r) && !erase_note) ||
+    let inside = w.local.contains(i)
+    if inside && (kind == "copy" || !rw_dxf_simple(r)) { fail drawing_error("Unsupported edit in a DXF block definition") }
+    if (!inside && !w.visible.contains(h)) || (!rw_dxf_simple(r) && !erase_note && !placed) ||
         (r.section != "ENTITIES" && r.section != "BLOCKS") {
         fail drawing_error("DXF handle $h is not an editable entity")
     }
     w.steps += r.end-r.start
     if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF edit work") }
-    let _ = rw_dxf_space_end(d, r.owner)?
+    if !inside { let _ = rw_dxf_space_end(d, r.owner)? }
     if r.kind == "INSERT" && (rw_dxf_get(r, 70, "1") != "1" || rw_dxf_get(r, 71, "1") != "1") {
         fail drawing_error("Array inserts are unsupported")
     }
     if !w.reached.insert(i) { fail drawing_error("Multiple statements reach DXF handle $h") }
+    if kind == "stretch" && (r.kind == "LWPOLYLINE" || r.kind == "ARC" || r.kind == "HATCH") {
+        if inside { fail drawing_error("Curve stretch requires a model or paper space") }
+        let k = w.visible.get_cloned(h) ?? fail drawing_error("Missing DXF stretch target")
+        let space = if w.paper.get_cloned(h) is .Some(layout) {
+            layout.next(cad_field(read, "layouts")) ?? fail drawing_error("Missing DXF stretch layout")
+        } else { cad_field(read, "model") }
+        let e = k.next(cad_field(space, "entities")) ?? fail drawing_error("Invalid DXF stretch index")
+        if dx_key(cad_str(e, "handle")) != h { fail drawing_error("Mismatched DXF stretch source") }
+        w.steps += e.raw_bytes().len
+        if w.steps > RW_DXF_OUTPUT { fail drawing_error("Too much DXF stretch work") }
+        if rw_dxf_curve_stretch(r, e, s, mut w.plan)? { let _ = w.moved.insert(i) }
+        return
+    }
     if kind == "stretch" && !rw_dxf_stretches(r, s)? { return }
     if kind == "copy" { rw_dxf_copy(file, d, i, s, mut w)?; return }
     if kind == "erase" {
@@ -167,17 +184,17 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, mut w: RwDxfWork, s: std.json.DocN
     }
 }
 
-priv fn rw_dxf_visible(space: std.json.DocNode, mut w: RwDxfWork, layout: u64 = RW_DXF_NONE) {
+priv fn rw_dxf_visible(space: std.json.DocNode, mut w: RwDxfWork, layout: Option<std.json.DocElems> = .None) {
     let entities = cad_field(space, "entities")
     let it = entities.elems()
-    let i: u64 = 0
-    while it.next(entities) is .Some(e) {
+    loop {
+        let cursor = it
+        let .Some(e) = it.next(entities) else { break }
         let h = dx_key(cad_str(e, "handle"))
         if !h.is_empty() {
-            w.visible.insert(h.clone(), i)
-            if layout != RW_DXF_NONE { w.paper.insert(h.clone(), layout) }
+            w.visible.insert(h.clone(), cursor)
+            if layout is .Some(pos) { w.paper.insert(move h, pos) }
         }
-        i += 1
     }
 }
 
@@ -201,14 +218,17 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     let layouts = cad_field(read.root(), "layouts")
     let papers = layouts.elems()
     let index: u64 = 0
-    while papers.next(layouts) is .Some(layout) {
-        rw_dxf_visible(layout, mut w, index)
+    loop {
+        let cursor = papers
+        let .Some(layout) = papers.next(layouts) else { break }
+        rw_dxf_visible(layout, mut w, .Some(cursor))
         w.spaces.insert(cad_str(layout, "name").ascii_upper_str(), index)
         index += 1
         let views = cad_field(layout, "viewports")
         let vi = views.elems()
         while vi.next(views) is .Some(view) { let _ = w.views.insert(dx_key(cad_str(view, "handle"))) }
     }
+    if s.len() != 0 { rw_dxf_local_blocks(d, read.root(), mut w)? }
     let paths = cad_str(s.at(0) ?? root, "kind") == "xref"
     if paths && (additions || cad_count(root, "sheets") > 0) { fail drawing_error("DXF repath must stand alone") }
     let retain = false
@@ -233,7 +253,7 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
             if !w.reached.insert(i) { fail drawing_error("Multiple layer changes") }
             rw_dxf_change(d, d.records[i], cad_field(statement, "changes"), true, mut w.plan)?
         } else if kind == "change" || kind == "vertices" {
-            rw_dxf_reach(file, d, mut w, statement, cad_str(statement, "handle"))?
+            rw_dxf_reach(file, d, read.root(), mut w, statement, cad_str(statement, "handle"))?
         } else if kind == "copy" || kind == "move" || kind == "erase" || kind == "stretch" {
             let handles = cad_field(statement, "handles")
             let list = handles.elems()
@@ -244,7 +264,7 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
                     if kind == "copy" { fail drawing_error("Duplicate DXF copy source") }
                     continue
                 }
-                rw_dxf_reach(file, d, mut w, statement, handle)?
+                rw_dxf_reach(file, d, read.root(), mut w, statement, handle)?
             }
         } else { fail drawing_error("Unsupported DXF edit statement $kind") }
     }

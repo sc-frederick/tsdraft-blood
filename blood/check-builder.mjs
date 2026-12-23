@@ -4,7 +4,18 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { sitePlan, standard } from "../examples/site-plan.ts";
 import { bulgeThrough } from "../src/polylines.ts";
-import { createDrawing, fromJSON, toJSON } from "../src/index.ts";
+import {
+  createDrawing,
+  fromJSON,
+  inspectText,
+  inspectDimensions,
+  lint,
+  toDXF,
+  toDWG,
+  toJSON,
+  toPDF,
+  toSVG,
+} from "../src/index.ts";
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/author"));
 
@@ -53,6 +64,27 @@ function plate() {
     );
   });
   compare(d);
+
+  const model = d.build();
+  const output = (kind) => execFileSync(binary, ["plate", kind]);
+
+  for (const [kind, expected] of [
+    ["json", toJSON(model)],
+    ["dxf", toDXF(model)],
+    ["dwg", toDWG(model)],
+    ["svg", toSVG(model, { layout: "M-01" })],
+    ["pdf", toPDF(model)],
+  ]) {
+    assert.ok(output(kind).equals(Buffer.from(expected)), kind);
+  }
+
+  for (const [kind, report] of [
+    ["lint", lint],
+    ["inspect", inspectText],
+    ["inspect-dimensions", inspectDimensions],
+  ]) {
+    assert.deepEqual(JSON.parse(output(kind)), JSON.parse(JSON.stringify(report(model))), kind);
+  }
 }
 
 function legacy() {

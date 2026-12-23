@@ -233,6 +233,73 @@ pub fn DwgPlan.insert_view(p: DwgPlan, mut view: GeoBox, child: DwgChild) {
     }
 }
 
+/// All a block draws as one box, for an insert past those walked one by one.
+@derive(Copy)
+pub struct DwgWhole {
+    box: GeoBox = DWG_NOWHERE
+    // For the view, with the largest size a number reached on the way and how deep the inserts went.
+    view: GeoBox = DWG_NOWHERE
+    size: f64 = 0.0
+    depth: u64 = 0
+}
+
+priv fn dwg_size(b: GeoBox) -> f64 {
+    if b.low.x == std.f64.INFINITY { return 0.0 }
+    std.f64.maximum(std.f64.maximum(b.low.x.abs(), b.low.y.abs()), std.f64.maximum(b.high.x.abs(), b.high.y.abs()))
+}
+
+/// The most a number of this size can be where a matrix puts it.
+priv fn dwg_grown(m: CadMatrix, size: f64) -> f64 {
+    std.f64.maximum(m.a.abs() + m.c.abs(), m.b.abs() + m.d.abs()) * size + std.f64.maximum(m.x.abs(), m.y.abs())
+}
+
+pub fn DwgWhole.hold(mut w: DwgWhole, inner: GeoBox, m: CadMatrix, size: f64, depth: u64) {
+    if inner.low.x == std.f64.INFINITY { return }
+    w.view.widen_box(inner, m)
+    w.size = std.f64.maximum(w.size, dwg_grown(m, size))
+    w.depth = std.num.max(w.depth, depth)
+}
+
+/// Boxes every block, an insert in one by the corners of its own block's box.
+pub fn DwgPlan.box_blocks(mut p: DwgPlan) {
+    if !p.wholes.is_empty() { return }
+    let wholes: Vec<DwgWhole> = Vec.filled(p.blocks.len(), DwgWhole {})
+    for i in p.order {
+        let b = p.blocks[i]
+        let all = DwgWhole { view: b.reach.view, size: dwg_size(b.reach.view) }
+        for point in b.reach.points { all.box.widen(cad_map(DWG_IDENTITY, point)) }
+        for d in b.definitions { all.box.widen(d.text.at) }
+        for child in b.reach.children {
+            let inner = wholes[child.block]
+            all.box.widen_box(inner.box, child.matrix)
+            all.hold(child.ink, child.matrix, dwg_size(child.ink), 1)
+            all.hold(inner.view, child.matrix, inner.size, inner.depth + 1)
+        }
+        wholes[i] = all
+    }
+    p.wholes = move wholes
+}
+
+/// Adds the corners of a block's whole box to the extents.
+pub fn DwgPlan.whole_box(p: DwgPlan, mut box: GeoBox, child: DwgChild) {
+    let b = p.wholes[child.block].box
+    if b.low.x == std.f64.INFINITY { return }
+    for c in [b.low, GeoPoint { x: b.high.x, y: b.low.y }, b.high, GeoPoint { x: b.low.x, y: b.high.y }] {
+        box.include(cad_map(child.matrix, c))
+    }
+}
+
+/// Adds a block's whole box to the view, widened by what rounding can move a number on a walk.
+pub fn DwgPlan.whole_view(p: DwgPlan, mut view: GeoBox, child: DwgChild) fails { DrawingError } {
+    let all = p.wholes[child.block]
+    if all.view.low.x == std.f64.INFINITY { fail drawing_error("Native DWG does not place so many inserts of nothing") }
+    let b = DWG_NOWHERE
+    b.widen_box(all.view, child.matrix)
+    let slack = if all.depth == 0 { 0.0 } else { std.f64.EPSILON * (6 * all.depth + 9).to_f64() * dwg_grown(child.matrix, all.size) }
+    view.widen(GeoPoint { x: b.low.x - slack, y: b.low.y - slack })
+    view.widen(GeoPoint { x: b.high.x + slack, y: b.high.y + slack })
+}
+
 /// Where the entities of a block or a space reach, and the layouts and pictures its records take.
 pub fn DwgPlan.measure(mut p: DwgPlan, scene: DwgScene, n: std.json.DocNode, mut slots: Vec<DwgSlot>, inside: bool, viewed: bool) -> DwgReach fails { DrawingError } {
     let r = DwgReach { inside, viewed }
@@ -319,15 +386,28 @@ pub fn DwgPlan.measure(mut p: DwgPlan, scene: DwgScene, n: std.json.DocNode, mut
         i += 1
     }
     if inside { return r }
+    // What the inserts draw is placed one by one up to a number of entities, and
+    // for the view of blocks past the first of each. The rest counts as whole blocks.
     let budget: u64 = 1000000
     let walks: u64 = 0
     for child in r.children {
-        let b = p.blocks[child.block].reach
-        if b.draws > budget || b.enters > 64 && walks + b.enters - 64 > 4000000 { fail drawing_error("Native DWG does not walk so many inserted entities") }
-        budget -= b.draws
-        if b.enters > 64 { walks += b.enters - 64 }
-        p.insert_box(mut r.box, child, r.corners)
-        if r.viewed { p.insert_view(mut r.view, child) }
+        let draws = p.blocks[child.block].reach.draws
+        let past = std.num.max(p.blocks[child.block].reach.enters, 64) - 64
+        if draws <= budget {
+            budget -= draws
+            p.insert_box(mut r.box, child, r.corners)
+        } else {
+            p.box_blocks()
+            p.whole_box(mut r.box, child)
+        }
+        if !r.viewed { continue }
+        if past == 0 || walks + past <= 4000000 {
+            walks += past
+            p.insert_view(mut r.view, child)
+        } else {
+            p.box_blocks()
+            p.whole_view(mut r.view, child)?
+        }
     }
     r
 }
@@ -359,6 +439,7 @@ pub fn DwgPlan.count_draws(mut p: DwgPlan) fails { DrawingError } {
             p.blocks[at].reach.draws = std.num.min(draws, 1u64 << 40)
             p.blocks[at].reach.enters = std.num.min(enters, 1u64 << 40)
             seen[at] = 2
+            p.order.push(at)
         }
     }
 }

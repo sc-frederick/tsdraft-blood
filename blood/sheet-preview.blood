@@ -1,0 +1,183 @@
+// Sheet decisions only need field identities, insert positions and runs of
+// handles. The host retains the reads, SVG, files and renderer callbacks.
+namespace tsdraft
+
+@derive(std.Json)
+priv struct SheetItem {
+    priv index: u64
+    priv handle: str
+    priv block: Option<str>
+    priv key: Option<str>
+    priv array: bool
+}
+
+@derive(std.Json)
+priv struct SheetSpace {
+    priv items: Vec<SheetItem>
+    priv clips: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SheetRun {
+    priv space: str
+    priv viewport: Option<u64>
+    priv handle: str
+    priv xref: str
+    priv fragments: Vec<str>
+}
+
+@derive(std.Json)
+priv enum SheetRequest {
+    Fields { spent: bool, same: bool, before: Vec<u64>, after: Vec<u64> },
+    Plan { count: u64, given: bool, name: str, key: str, direct: Vec<str>, nested: Vec<str>, spaces: Vec<SheetSpace> },
+    Start { change: bool, spent: bool, moved: u64, erased: u64, added: u64, drawn: u64 },
+    Compare { name: str, moved: Vec<str>, erased: Vec<str>, before: Vec<SheetRun>, after: Vec<SheetRun> },
+}
+
+// Removing or moving a field consumes no new work. Copying it can exhaust
+// the evaluation budget even when every copy shares the same field object.
+priv fn sheet_fields(spent: bool, same: bool, before: Vec<u64>, after: Vec<u64>) -> bool {
+    if spent { return true }
+    if same { return false }
+    let held: Map<u64,u64> = Map.new()
+    for id in before {
+        let count = held.get_cloned(id) ?? 0
+        held.insert(id,count+1)
+    }
+    for id in after {
+        let count = held.get_cloned(id) ?? 0
+        if count == 0 { return true }
+        held.insert(id,count-1)
+    }
+    false
+}
+
+priv fn sheet_plan(count: u64, given: bool, name: str, key: str, direct: Vec<str>,
+    nested: Vec<str>, spaces: Vec<SheetSpace>) -> str {
+    if count != 1 || !given || !direct.contains(key) || nested.contains(key) { return "\"whole\"" }
+    let keep: Vec<Vec<u64>> = []
+    let placed = false
+    for space in spaces {
+        let clips: std.Set<str> = std.Set.new()
+        for h in space.clips { if !h.is_empty() { let _ = clips.insert(h.clone()) } }
+        let selected: Vec<u64> = []
+        for item in space.items {
+            if item.key is .Some(k) && k == key {
+                // Matching by layer key is sufficient to find the insert.
+                // Its run, however, is keyed by the exact spelling.
+                let .Some(block) = item.block else { return "\"whole\"" }
+                if item.array || item.handle.is_empty() || block != name {
+                    return "\"whole\""
+                }
+                placed = true
+                selected.push(item.index)
+            } else if clips.contains(item.handle) { selected.push(item.index) }
+        }
+        keep.push(move selected)
+    }
+    if !placed { return "\"whole\"" }
+    "{\"keep\":${std.json.encode(keep)}}"
+}
+
+// A viewport and a paper-space insert with the same handle have different
+// runs. As in a picture's placement map, the last run at a key wins.
+priv fn sheet_slots(runs: Vec<SheetRun>, name: str) -> Map<str,u64> {
+    let slots: Map<str,u64> = Map.new()
+    for i in 0..runs.len() {
+        let run = runs[i]
+        if run.xref != name { continue }
+        let vp = if run.viewport is .Some(v) { "$v" } else { "" }
+        slots.insert("${run.space}/$vp/${run.handle}",i)
+    }
+    move slots
+}
+
+priv fn sheet_set(handles: Vec<str>) -> std.Set<str> {
+    let result: std.Set<str> = std.Set.new()
+    for h in handles { let _ = result.insert(h.clone()) }
+    move result
+}
+
+priv fn sheet_compare(name: str, moved: Vec<str>, erased: Vec<str>,
+    before: Vec<SheetRun>, after: Vec<SheetRun>) -> bool {
+    let original = sheet_slots(before,name)
+    let again = sheet_slots(after,name)
+    let changed = sheet_set(moved)
+    let removed = sheet_set(erased)
+    for key in again.keys_view() {
+        // A new placement, or a moved entity entering this placement,
+        // has no reliable position in the old draw order.
+        let .Some(index) = original.get_cloned(key) else { return false }
+        if moved.is_empty() { continue }
+        let handles = sheet_set(before[index].fragments)
+        let .Some(next) = again.get_cloned(key) else { return false }
+        for h in after[next].fragments {
+            if !h.is_empty() && changed.contains(h) && !handles.contains(h) { return false }
+        }
+    }
+    for key in original.keys_view() {
+        if again.get_cloned(key) is .Some(next) && !after[next].fragments.is_empty() { continue }
+        let .Some(index) = original.get_cloned(key) else { return false }
+        let held = before[index].fragments
+        if held.is_empty() { continue }
+        // Removing a last visible entity can also remove the viewport
+        // clip and insert wrappers; do not keep them empty.
+        let survives = for h in held {
+            if h.is_empty() || (!removed.contains(h) && !changed.contains(h)) { break true }
+        } else { false }
+        if !survives { return false }
+    }
+    true
+}
+
+priv fn sheet_answer(request: SheetRequest) -> str {
+    match request {
+        .Fields { spent, same, before, after } => {
+            if sheet_fields(spent,same,before,after) { "\"whole\"" } else { "\"keep\"" }
+        },
+        .Plan { count, given, name, key, direct, nested, spaces } =>
+            sheet_plan(count,given,name,key,direct,nested,spaces),
+        .Start { change, spent, moved, erased, added, drawn } => {
+            if !change { "\"original\"" }
+            else if spent { "\"whole\"" }
+            else if moved == 0 && erased == 0 && added == 0 { "\"original\"" }
+            else if drawn > 0 { "\"render\"" }
+            else { "\"compare\"" }
+        },
+        .Compare { name, moved, erased, before, after } => {
+            if sheet_compare(name,moved,erased,before,after) { "\"edit\"" } else { "\"whole\"" }
+        },
+    }
+}
+
+@export("tsdraft_sheet_preview")
+pub fn sheet_preview_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len() > 67108864 || out.len() < 4 { return 0 }
+    let request = std.json.decode_bytes<SheetRequest>(input) ?? return 0
+    export_bytes(sheet_answer(request),mut out)
+}
+
+test "sheet preview counts field occurrences across spaces" {
+    assert !sheet_fields(false,false,[3,1,1],[1,3])
+    assert sheet_fields(false,false,[1,3],[1,3,1])
+    assert sheet_fields(true,true,[],[])
+}
+
+test "sheet preview selects clip outlines in their own space" {
+    let plan = std.json.decode<SheetRequest>("""
+        {"Plan":{"count":1,"given":true,"name":"A","key":"a","direct":["a"],"nested":[],
+        "spaces":[{"clips":[],"items":[{"index":4,"handle":"P","block":"A","key":"a","array":false}]},
+        {"clips":["Q"],"items":[{"index":8,"handle":"Q","block":null,"key":null,"array":false}]}]}}
+        """)?
+    assert sheet_answer(plan) == "{\"keep\":[[4],[8]]}"
+}
+
+test "sheet preview refuses an empty wrapper and a move into a new run" {
+    let old = SheetRun { space: "model", viewport: .Some(1), handle: "P", xref: "A", fragments: ["a"] }
+    let fresh = SheetRun { space: "model", viewport: .Some(1), handle: "P", xref: "A", fragments: ["b"] }
+    let before: Vec<SheetRun> = [move old]
+    let after: Vec<SheetRun> = [move fresh]
+    assert !sheet_compare("A",[],["a"],before,[])
+    assert !sheet_compare("A",["b"],[],before,after)
+    assert sheet_compare("A",[],["a"],before,after)
+}

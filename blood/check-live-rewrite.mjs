@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import * as reference from "../src/index.ts";
 import site from "../examples/site-plan.ts";
+import { readOperations } from "./read-operations.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 
@@ -28,6 +29,36 @@ function addition(read, format, draw) {
 
 function line(m) {
   m.line([3.25, -0], [9, 7], { id: "line.1" });
+}
+
+function mixedDrawing() {
+  const s = reference.createDrawing();
+  s.layer("Notes", { color: 3 });
+  s.line([1, 2], [5, 9]);
+  s.circle([5, 6], 3);
+  s.arc([14, 4], 3, 15, 60);
+  s.polyline([
+    [0, 1],
+    [2, 3],
+    [4, 1],
+  ]);
+  s.point([2, 3], { rotation: 34 });
+  s.ellipse([5, 2], [5, 4], 0.8);
+  s.text([2, 4], "RM 20", { height: 0.25 });
+  s.paragraph("Room 40", { at: [2, 1], height: 1, width: 14 });
+  s.block("Tag", {}, () => {
+    s.circle([0, 0], 2);
+    s.attribute("NO", [0, 0], { value: "A", height: 0.5 });
+  });
+  s.block("Pin", {}, () => s.line([0, 0], [3, 4]));
+  s.insert("Tag", [5, 6], { attributes: { NO: "A1" } });
+  s.insert("Pin", [2, 3]);
+  s.layout("S", { paper: "ARCH B" }, (sheet) => {
+    s.line([5, 6], [7, 8]);
+    sheet.viewport([1, 1], 7, 10, { center: [5, 2.5], ratio: 12 });
+  });
+
+  return s.build();
 }
 
 export async function checkLiveRewrite(call) {
@@ -61,6 +92,7 @@ export async function checkLiveRewrite(call) {
 
     const original = {
       ...reference,
+      lintEdit: readOperations(call, reference).lintEdit,
       [key]: {
         ...editor,
         read(...args) {
@@ -92,17 +124,27 @@ export async function checkLiveRewrite(call) {
       return padded.subarray(7, 7 + data.length);
     }
 
-    function compare(method, bytes, plan, read, fast = true) {
+    function compare(method, bytes, plan, read, fast = true, label = plan?.name) {
       const before = Buffer.from(bytes);
       const expected = outcome(() => editor.edit(bytes, plan, read));
-      const counts = [attempts, completed, reads];
+      const counts = [attempts, completed, reads, fallback];
       const written = outcome(() => method(bytes, plan, read));
-      assert.deepEqual(written, expected);
+      const context = format + " " + label;
+
+      if (fast) {
+        assert.ok(expected instanceof Uint8Array, context + " reference: " + expected.message);
+        assert.ok(
+          written instanceof Uint8Array && Buffer.from(written).equals(expected),
+          context + " output",
+        );
+        assert.equal(Object.getPrototypeOf(written), Object.getPrototypeOf(expected));
+      } else assert.deepEqual(written, expected);
       assert.deepEqual(Buffer.from(bytes), before);
       assert.equal(reads, counts[2], "edit must not call the reader");
-      assert.equal(completed, counts[1] + Number(fast), format + " completed rewrites");
+      assert.equal(completed, counts[1] + Number(fast), context + " completed rewrites");
 
-      if (!fast) assert.equal(attempts, counts[0], "ineligible requests should not reach Blood");
+      if (fast) assert.equal(fallback, counts[3], context + " host calls");
+      else assert.equal(attempts, counts[0], "ineligible requests should not reach Blood");
 
       return written;
     }
@@ -123,7 +165,7 @@ export async function checkLiveRewrite(call) {
     const after = await live.read(out);
     assert.equal(after.model.entities.length, full.model.entities.length + 1);
     assert.equal(after.edits[0].name, plan.name);
-    compare(live.edit, out, addition(after, format, line), after, false);
+    compare(live.edit, out, addition(after, format, line), after);
     compare(
       live.edit,
       out,
@@ -221,7 +263,185 @@ export async function checkLiveRewrite(call) {
     compare(live.edit, bytes, normal, await live.read(bytes, undefined, []), false);
     compare(write, bytes, normal, await engine["read" + api](bytes), false);
     const text = addition(read, format, (m) => m.text([1, 1], "Live"));
-    compare(live.edit, bytes, text, read, false);
+    compare(live.edit, bytes, text, read);
+
+    const mixed = file(mixedDrawing());
+    const whole = await live.read(mixed, undefined, undefined, true);
+    const handles = whole.model.entities.map((e) => e.handle);
+    const [edge, circle, arc, poly, point, ellipse, label, note, tag, pin] = handles;
+    const attribute = whole.model.entities.find((e) => e.handle === tag).attributes[0].handle;
+    const paper = whole.layouts[0].entities[0].handle;
+    const view = whole.layouts[0].viewports[0].handle;
+    const transform = { rotate: 37, scale: 1.5, about: [2, 1], by: [4, 1] };
+    const make = (fn, doc = whole) => reference.editDrawing(source(doc, format), fn).build(doc);
+
+    const addAcrossSpaces = (q) => {
+      q.model((m) => {
+        m.insert("Pin", [2, 1], { id: "dot", scale: [2, 3], rotation: 25 });
+        m.text([3, 4], "NOTE Ø", { height: 1, rotation: 30, id: "n" });
+        m.line([1, 0], [1, 7], { id: "a" });
+      });
+      q.layout("S", (m) => m.circle([2, 3], 2, { id: "c" }));
+    };
+
+    const cases = {
+      transform: (q) => q.move(handles, transform),
+      fraction: (q) => q.move(handles, { rotate: -361.5, about: [0, 0], by: [0.1, -0.45] }),
+      rotate: (q) => q.move(handles, { rotate: -90, about: [1, 2] }),
+      scale: (q) => q.move(handles, { scale: 1.3, about: [0.15, 1.4] }),
+      move: (q) => q.move(handles, { by: [1.11, 1.333] }),
+      separate: (q) => {
+        q.move([edge, circle], transform);
+        q.move([arc, poly], { by: [2, 3] });
+        q.change(label, { text: "X", height: 3 });
+        q.layer("Notes", { color: 4, on: false });
+      },
+      copy: (q) => q.copy(handles, transform),
+      copies: (q) => {
+        q.copy([arc, tag], transform);
+        q.copy([pin, edge], { by: [2, 4] });
+      },
+      erase: (q) => q.erase(...handles),
+      defaultPen: (q) => q.change(label, { lineweight: "Default", linetype: "ByBlock", color: 0 }),
+      mirror: (q) =>
+        q.mirror(
+          [edge, circle, arc, poly, point, ...(dwg ? [ellipse] : [])],
+          [
+            [1, 2],
+            [7, 8],
+          ],
+        ),
+      vertices: (q) =>
+        q.vertices(poly, {
+          points: [
+            [1, 1],
+            [2, 2],
+            [5, 4],
+          ],
+          bulges: [0, 0.25],
+        }),
+      stretch: (q) =>
+        q.stretch([edge, poly], {
+          window: [
+            [0, 0],
+            [2, 3],
+          ],
+          by: [2, 4],
+        }),
+      pens: (q) => {
+        q.change(edge, {
+          layer: "Notes",
+          color: 3,
+          lineweight: 35,
+          linetype: "Continuous",
+          linetypeScale: 2,
+        });
+        q.change(circle, { trueColor: 0xabcdef });
+        q.layer("Notes", { on: false, plot: false, trueColor: 0x0099bc });
+      },
+      flags: (q) =>
+        q.layer("Notes", { frozen: true, locked: true, color: 5, lineweight: 25, plot: false }),
+      layers: (q) => {
+        q.layer("0", { color: 1 });
+        q.layer("Notes", { lineweight: 25, linetype: "Continuous" });
+      },
+      text: (q) => {
+        q.change(label, { text: { replace: ["RM", "OFFICE Ø"] }, height: 1 });
+        q.change(note, { text: "Room 20", height: 1.5, width: 6 });
+        q.change(tag, { attributes: { NO: "Q1" }, color: 4 });
+      },
+      tag: (q) => q.change(tag, { attributes: { NO: { replace: ["A", "B"] } } }),
+      viewport: (q) =>
+        q.viewport(view, {
+          center: [32, 12],
+          twist: 15,
+          ratio: 0.05,
+          on: false,
+          freeze: ["Notes"],
+        }),
+      thaw: (q) => q.viewport(view, { thaw: ["Notes"] }),
+      frame: (q) => q.viewport(view, { corner: [2, 2], height: 5, width: 8 }),
+      paper: (q) => {
+        q.move([paper], transform);
+        q.copy([edge], transform);
+        q.layout("S", (m) => m.text([4, 8], "Note 1", { height: 0.3 }));
+      },
+      layoutCopy: (q) => q.copy([paper], transform),
+      layoutErase: (q) => q.erase(paper),
+      combination: (q) => {
+        q.move([edge], transform);
+        q.copy([circle], { by: [6, 5] });
+        q.change(label, { text: "abc Ω" });
+        q.erase(arc);
+        addAcrossSpaces(q);
+      },
+    };
+
+    for (const [name, fn] of Object.entries(cases)) {
+      const plan = make(fn);
+      const snapshot = structuredClone(plan);
+      compare(live.edit, mixed, plan, whole, true, name);
+      assert.deepEqual(plan, snapshot);
+    }
+
+    compare(write, mixed, make(cases.combination), whole);
+    const filtered = await live.read(mixed, { layouts: ["S"] });
+    compare(live.edit, mixed, make(cases.paper), filtered, false);
+
+    const first = compare(live.edit, mixed, make(addAcrossSpaces), whole);
+    const previous = await live.read(first);
+    const again = make(addAcrossSpaces, previous);
+    const repeated = compare(live.edit, first, again, previous);
+    const redraw = structuredClone(again);
+    redraw.additions.model[2].to = [10, 15];
+    const revised = await live.read(compare(live.edit, first, redraw, previous));
+    assert.deepEqual(revised.edits, previous.edits);
+    assert.deepEqual(revised.model.entities.at(-1).to, [10, 15]);
+    assert.deepEqual((await live.read(repeated)).edits, previous.edits);
+    compare(
+      live.edit,
+      first,
+      make((q) => q.model(line), previous),
+      previous,
+      false,
+    );
+    compare(live.edit, first, { ...again, name: "different" }, previous, false);
+
+    // A manually moved addition still has its old mark. Replaying the
+    // same id must report the conflict, even though the handle exists.
+    const changedByHand = editor.edit(
+      first,
+      {
+        ...make((q) => q.move([previous.edits[0].additions[2].handle], { by: [4, 5] }), previous),
+        name: "manual",
+      },
+      previous,
+    );
+
+    const stale = await live.read(changedByHand);
+    const conflict = compare(live.edit, changedByHand, make(addAcrossSpaces, stale), stale, false);
+    assert.match(conflict.message, /changed/i);
+
+    for (const fn of [
+      (q) => q.move([whole.blocks[0].entities[0].handle], transform),
+      (q) => q.move([attribute], transform),
+      (q) => q.layer("0", { frozen: true }),
+      (q) =>
+        q.mirror(
+          [label],
+          [
+            [1, 2],
+            [7, 8],
+          ],
+        ),
+      (q) => {
+        q.move([edge], transform);
+        q.change(edge, { color: 3 });
+      },
+      (q) => q.change(label, { text: { replace: ["absent", "new"] } }),
+      (q) => q.model((m) => m.paragraph("A note", { at: [1, 2], height: 1, width: 4 })),
+    ])
+      compare(live.edit, mixed, make(fn), whole, false);
 
     // Check getter observations independently. The snapshot may not
     // evaluate these before the fallback runs.

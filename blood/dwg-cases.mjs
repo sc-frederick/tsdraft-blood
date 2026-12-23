@@ -1,6 +1,7 @@
 // Small drawings that between them hold each kind of entity, style and object of a DWG.
 import { createDrawing } from "../src/index.ts";
 import { dimensionCases } from "./dimension-cases.mjs";
+import { limitCases } from "./dwg-limit-cases.mjs";
 
 const layers = [
   { name: "0", color: 7 },
@@ -418,13 +419,6 @@ function tables() {
   return d.build();
 }
 
-/** Drawings that Blood doesn't write, so their files still come from TypeScript. */
-export function standardCases() {
-  const note = on({ kind: "paragraph", at: [0, 0], height: 1, value: "A" });
-
-  return { "a paragraph past what Blood lays out": base({ entities: [{ ...note, width: 1e16 }] }) };
-}
-
 export function dwgCases() {
   return {
     empty: base({}),
@@ -446,5 +440,6 @@ export function dwgCases() {
     leaders: leaders(),
     tables: tables(),
     ...dimensionCases(),
+    ...limitCases(),
   };
 }
