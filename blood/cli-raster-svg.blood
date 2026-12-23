@@ -1,0 +1,83 @@
+// resvg can resolve image paths on disk. Restrict the private renderer to
+// the elements our writer emits and check the actual attributes, ignoring
+// strings in text and metadata. No DTDs, stylesheets or alternate namespaces.
+namespace tsdraft
+
+priv fn cr_href(kind: PageElement, value: str) -> bool {
+    if kind == .Use { return value.starts_with("#") && value.len() > 1 }
+    if kind != .Image { return false }
+    let png = "data:image/png;base64,"
+    let jpeg = "data:image/jpeg;base64,"
+    let start = if value.starts_with(png) { png.len() }
+        else if value.starts_with(jpeg) { jpeg.len() } else { return false }
+    let file = std.enc.base64_decode_vec(value[start..value.len()],.Standard) ?? return false
+    let info = raster_info(file,false) ?? return false
+    info.jpeg == (start == jpeg.len()) && info.width*info.height <= RASTER_PIXELS
+}
+
+priv fn cr_attribute(kind: PageElement, name: str, value: str) fails { PageError } {
+    if name.starts_with("data-") && !name.contains(":") { return }
+    match name {
+        "href" => { if !cr_href(kind,value) { fail PageError {} } }
+        "fill" | "stroke" | "stop-color" | "clip-path" => {
+            if value != "none" && value != "currentColor" && !value.starts_with("#") &&
+                !(value.starts_with("url(#") && value.ends_with(")")) { fail PageError {} }
+        }
+        "x" | "y" | "x1" | "y1" | "x2" | "y2" | "cx" | "cy" | "rx" | "ry" | "r" |
+        "width" | "height" | "points" | "d" | "transform" | "id" | "preserveAspectRatio" |
+        "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "vector-effect" |
+        "clip-rule" | "fill-rule" | "visibility" | "opacity" | "font-size" | "font-family" |
+        "font-weight" | "textLength" | "lengthAdjust" | "xml:space" | "gradientUnits" |
+        "gradientTransform" | "spreadMethod" | "offset" => {}
+        _ => { fail PageError {} }
+    }
+}
+
+priv fn cr_picture(svg: str) fails { PageError } {
+    let data: [u8] = svg
+    let s = PageScan {}
+    let root = page_tag(mut s,data)?
+    if root.kind != .Root || root.closing || root.single || s.box == 0 { fail PageError {} }
+    // Width fitting and resvg must refer to the same viewBox.
+    let key = "viewBox=\""
+    if (svg.find(key) ?? fail PageError {}) + key.len() != (s.box >> 32) { fail PageError {} }
+    while s.at < data.len() {
+        s.at = std.bytes.find_byte(data,s.at,data.len(),'<')
+        if s.at == data.len() { break }
+        s.at += 1
+        let closing = s.at < data.len() && data[s.at] == '/'
+        if closing { s.at += 1 }
+        let first = s.at
+        while s.at < data.len() && svg_name(data[s.at]) { s.at += 1 }
+        let kind = page_name(data[first..s.at])?
+        if kind == .Root && !closing { fail PageError {} }
+        loop {
+            let prev = s.at
+            page_spaces(mut s,data)
+            if s.at == data.len() { fail PageError {} }
+            if data[s.at] == '>' { s.at += 1; break }
+            if svg.matches_at(s.at,"/>") { s.at += 2; break }
+            if prev == s.at || closing { fail PageError {} }
+            let key = s.at
+            while s.at < data.len() && svg_name(data[s.at]) { s.at += 1 }
+            if s.at == key || !svg.matches_at(s.at,"=\"") { fail PageError {} }
+            let name = svg[key..s.at]
+            s.at += 2
+            let start = s.at
+            s.at = std.bytes.find_byte2(data,start,data.len(),'"','<')
+            if s.at == data.len() || data[s.at] != '"' { fail PageError {} }
+            let value = svg[start..s.at]
+            cr_attribute(kind,name,value)?
+            s.at += 1
+        }
+    }
+}
+
+test "standalone raster restricts references to self-contained image data and local IDs" {
+    let head = "<svg viewBox=\"0 0 10 5\">"
+    cr_picture("$head<g vector-effect=\"non-scaling-stroke\"><text>href=\"file.png\"</text><use href=\"#pic\"/></g></svg>")?
+    for body in ["<image href=\"file.png\"/>","<use href=\"other.svg#p\"/>","<image xlink:href=\"img.png\"/>",
+        "<g style=\"fill:url(file)\"/>","<path filter=\"url(other.svg#p)\"/>","<style/>","<!DOCTYPE svg>"] {
+        assert (try cr_picture("$head$body</svg>")).is_err()
+    }
+}

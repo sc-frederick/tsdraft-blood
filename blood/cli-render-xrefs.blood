@@ -1,0 +1,164 @@
+namespace tsdraft
+
+/// Split at just the first equals sign. The renderer reserves stdin for
+/// the host and JSON inputs. A reference is always a caller-supplied path.
+pub fn cli_render_xref(value: str) -> (str,str) fails { DrawingError } {
+    let at = value.find("=") ?? 0
+    if at == 0 || at+1 == value.len() { fail drawing_error("--xref $value: give <name>=<file>.") }
+    let path = value[at+1..value.len()].clone()
+    if path == "-" { fail drawing_error("--xref requires a file, not stdin") }
+    (value[0..at].clone(),move path)
+}
+
+// Keep one read per file and the references each parent actually declares.
+// The first entry is the host. A zero target is a known unavailable xref.
+priv struct RenderXrefFile {
+    id: Option<std.sys.FileId> = .None
+    read: str = ""
+    dwg: bool = false
+    names: Vec<str> = []
+    children: Vec<(str,u64)> = []
+}
+
+priv struct RenderXrefGraph {
+    files: Vec<RenderXrefFile> = []
+    chosen: Map<str,u64> = Map.new()
+    reads: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn render_xref_names(read: std.json.Doc, nested: bool) -> Vec<str> {
+    let refs = cad_field(read.root(),"xrefs")
+    let it = refs.elems()
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while it.next(refs) is .Some(x) {
+        if nested && cad_bool(x,"overlay") { continue }
+        let name = cad_str(x,"name")
+        if seen.insert(author_key(name)) { names.push(move name) }
+    }
+    move names
+}
+
+priv fn render_xref_files(given: [(str,str)]) -> Map<str,str> fails { DrawingError } {
+    if given.len > 100000 { fail drawing_error("Too many xref arguments") }
+    let args = DxJson {}
+    for (name,file) in given {
+        if name.is_empty() || file.is_empty() || file == "-" { fail drawing_error("Expected --xref <name>=<file>") }
+        if name != "__proto__" { args.text(name,file) }
+        if args.fields.len() > 8388608 { fail drawing_error("Xref arguments exceed 8 MiB") }
+    }
+    // Like shows, assign exact names first, then compare CAD layer names.
+    // Replacing the value of a key preserves its first insertion position.
+    let doc = read_json(args.json())?
+    let paths: Map<str,str> = Map.new()
+    for m in model_members(doc.root()) {
+        let cursor = m.cursor
+        let field = cursor.next(doc.root()) ?? fail drawing_error("Missing xref path")
+        paths.insert(author_key(m.key),field.value.as_str() ?? fail drawing_error("Expected an xref path"))
+    }
+    move paths
+}
+
+priv fn render_xref_read(path: str, dwg: bool, id: std.sys.FileId) -> RenderXrefFile needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path,DRAWING_JSON_LIMIT)?
+    let settings = read_settings("{\"geometry\":true,\"olePictures\":true}")?
+    let raw = read_file_with(bytes,settings,dwg)?
+    let read = read_document(raw)?
+    inspect_checked_read(read)?
+    let names = render_xref_names(read,true)
+    RenderXrefFile { id:.Some(id), dwg, read:move raw, names:move names }
+}
+
+priv fn render_xref_add(mut graph: RenderXrefGraph, path: str) -> u64 needs { std.sys.Fs } fails { DrawingError } {
+    if graph.reads >= 32 { return 0 }
+    let ext = (std.path.extension(path) ?? "").ascii_lower_str()
+    if ext != "dwg" && ext != "dxf" { return 0 }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return 0
+    if st.kind != .File { return 0 }
+    let id = st.file_id() ?? return 0
+    // Exclude the host even through a different name, link or hard link.
+    if graph.files[0].id == .Some(id) { return 0 }
+    let dwg = ext == "dwg"
+    graph.reads += 1
+    for i in 1..graph.files.len() {
+        if graph.files[i].id == .Some(id) && graph.files[i].dwg == dwg { return i }
+    }
+    // A missing or refused file is left out. The existing picture pass
+    // reports these omissions together, as it does for a supplied JSON map.
+    let entry = render_xref_read(path,dwg,id) ?? return 0
+    if entry.read.len() > DRAWING_JSON_LIMIT-graph.bytes { fail drawing_error("The combined xref request exceeds 64 MiB") }
+    graph.bytes += entry.read.len()
+    let slot = graph.files.len()
+    graph.files.push(move entry)
+    slot
+}
+
+// Expand the worker's shared map into the finite nested map a saved read
+// uses. Cut only this path's ancestors. Siblings can share any attachment.
+priv fn render_xref_map(graph: RenderXrefGraph, parent: u64, depth: u64, mut chain: Vec<u64>,
+    mut budget: ShowsWalk, mut out: str) fails { DrawingError } {
+    shows_charge(mut budget,2)?
+    out.push("{")
+    let first = true
+    if depth < 16 {
+        for (name,slot) in graph.files[parent].children {
+            if chain.contains(slot) { continue }
+            if budget.nodes >= 256 { break }
+            budget.nodes += 1
+            let label = std.json.encode(name)
+            let raw = graph.files[slot].read
+            shows_charge(mut budget,label.len()+raw.len()+20)?
+            if !first { out.push(",") }
+            first = false
+            out.push(label)
+            out.push(":{\"read\":")
+            out.push(raw)
+            out.push(",\"xrefs\":")
+            chain.push(slot)
+            render_xref_map(graph,slot,depth+1,mut chain,mut budget,mut out)?
+            chain.truncate(depth)
+            out.push("}")
+        }
+    }
+    out.push("}")
+}
+
+/// Build a picture attachment map from explicit command-line assignments.
+/// A drawing can select an assigned name, never a file or directory.
+pub fn cli_render_xrefs(host: std.json.Doc, file: str, given: [(str,str)]) -> str
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    inspect_checked_read(host)?
+    let paths = render_xref_files(given)?
+    let graph = RenderXrefGraph {}
+    let id: Option<std.sys.FileId> = .None
+    if file != "-" && !file.is_empty() {
+        id = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))?.file_id()
+    }
+    graph.files.push(RenderXrefFile { id, names:render_xref_names(host,false) })
+    // Breadth first: a deep branch never displaces a direct assignment.
+    let start = 0u64
+    for _ in 0..16 {
+        let end = graph.files.len()
+        if start == end { break }
+        for i in start..end {
+            let names = std.mem.replace(mut graph.files[i].names,[])
+            for name in names {
+                let key = author_key(name)
+                let slot = graph.chosen.get_cloned(key) ?? {
+                    let path = paths.get_cloned(key) ?? continue
+                    let found = render_xref_add(mut graph,path)?
+                    graph.chosen.insert(move key,found)
+                    found
+                }
+                if slot != 0 { graph.files[i].children.push((name.clone(),slot)) }
+            }
+        }
+        start = end
+    }
+    let chain: Vec<u64> = []
+    let budget = ShowsWalk {}
+    let out = ""
+    render_xref_map(graph,0,0,mut chain,mut budget,mut out)?
+    move out
+}

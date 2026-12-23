@@ -14,9 +14,10 @@ priv const MCP_NATIVE_TOOLS: str = """
             "input":{"enum":["json","read","dxf","dwg"]},
             "edit":{"type":"string","description":"Edit plan JSON for a preview"},
             "changes":{"type":"boolean"},
-            "xrefs":{"type":"string","description":"Explicit reference map JSON"},
+            "xrefs":{"oneOf":[{"type":"string"},{"type":"object","additionalProperties":{"type":"string"}}],"description":"A JSON map file or an object of xref names and local CAD paths"},
             "assets":{"type":"string","description":"Explicit media and font map JSON"},
             "width":{"type":"integer","minimum":1},
+            "images":{"type":"integer","minimum":0,"maximum":8,"description":"Draw and attach up to this many PNGs with the optional renderer. Defaults to 2 when installed."},
             "drawNoPlot":{"type":"boolean"},
             "pdf":{"type":"boolean"},
             "compress":{"type":"boolean"},
@@ -86,8 +87,8 @@ priv fn mcp_shows(cwd: str, n: std.json.DocNode) -> (str,u8) needs { std.sys.Fs 
     cli_shows_request(data)?
 }
 
-priv fn mcp_render(cwd: str, tool: std.json.DocNode) -> (str,u8)
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+priv fn mcp_render(cwd: str, tool: std.json.DocNode, folder: str) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process } fails { DrawingError,std.sys.IoError } {
     let start = std.sys.Clock.now()
     let file = mcp_project_path(cwd,cad_str(tool,"file"))?
     let ext = (std.path.extension(file) ?? "").ascii_lower_str()
@@ -109,7 +110,18 @@ priv fn mcp_render(cwd: str, tool: std.json.DocNode) -> (str,u8)
     if cad_bool(tool,"compress") { args.push("--compress") }
     if cad_bool(tool,"changes") { args.push("--changes") }
     for key in ["assets","xrefs","edit"] {
-        if tool.get(key).is_none() { continue }
+        let .Some(option) = tool.get(key) else { continue }
+        if key == "xrefs" && option.is_object() {
+            let fields = option.fields()
+            while fields.next(option) is .Some(f) {
+                let name = f.key_str()
+                if name.is_empty() || name.contains("=") { fail drawing_error("Expected an xref name without '='") }
+                let path = mcp_cad_file(cwd,f.value.as_str() ?? "")?
+                args.push("--xref")
+                args.push("$name=$path")
+            }
+            continue
+        }
         let path = mcp_project_path(cwd,cad_str(tool,key))?
         if !path.ascii_lower_str().ends_with(".json") { fail drawing_error("Expected a JSON file for $key") }
         args.push("--$key")
@@ -141,15 +153,23 @@ priv fn mcp_render(cwd: str, tool: std.json.DocNode) -> (str,u8)
     req.new_cad = true
     req.width = cad_num(input,"width",1600.0)
     req.timeout_ms = cad_num(input,"timeout",10000.0)
-    render_run(start,req)?
+    let images = cad_num(tool,"images",2.0).to_u64()
+    if images > 0 && (try std.sys.Fs.stat(std.path.join(folder,"resvg"))) is .Ok(info) && info.kind == .File {
+        req.pngs = .Some(images)
+    }
+    let files = RenderQueue {}
+    let (text,code) = render_run(start,req,mut files)?
+    let answer = mcp_picture_reply(text,code,files,cwd,images)?
+    render_queue_commit(files,req)?
+    move answer
 }
 
 priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process } fails { DrawingError,std.sys.IoError } {
     let cwd = cad_str(host,"cwd")
     let (text,code) = try {
         match cad_str(tool,"name") {
-            "render" => mcp_render(cwd,tool)?,
+            "render" => { return mcp_render(cwd,tool,cad_str(host,"folder"))? },
             "shows" => mcp_shows(cwd,cad_field(tool,"request"))?,
             _ => fail drawing_error("Unknown native tool")
         }

@@ -38,6 +38,12 @@ node check-command.mjs
 node check-mcp-transport.mjs dist/tsdraft-blood
 node check-mcp-skills.mjs dist/tsdraft-blood
 node check-mcp-native.mjs dist/tsdraft-blood
+if [ -x dist/resvg ]; then
+    blood build tsdraft.raster_check.main --dev -o dist/raster-check
+    node check-cli-raster.mjs
+    node check-render-png.mjs dist/tsdraft-blood
+fi
+node check-cli-render-xrefs.mjs dist/tsdraft-blood
 node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
 node check-cli-given.mjs dist/tsdraft-blood

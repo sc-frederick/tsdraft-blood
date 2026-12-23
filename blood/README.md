@@ -117,7 +117,7 @@ report with diagnostics, extents, layer and sheet summaries and absolute output
 paths. `--brief` returns a shorter report. The normal output is a model SVG
 and an SVG per layout. `--pdf` adds one PDF per layout and the combined set.
 For the combined PDF alone, use [plot](#draw-and-plot-r2018-models-without-node).
-A crop such as `--view 0,0,8,10 --layout A1` writes only a view SVG.
+A crop such as `--view 0,0,8,10 --layout A1` draws just the requested rectangle.
 `--drawing-json` adds a copy of the source model. CAD and model exports need an
 authored drawing. Use `--input dxf`, `--input dwg` or `--input read` with `-`
 to pipe in a CAD file or a geometry read. `--help` lists the other commands,
@@ -159,7 +159,29 @@ wrap the model in `drawing` and supply its own nested `xrefs` and media.
 The renderer checks supplied media before drawing and reports substitutions
 without changing the authored model or CAD exports. It never
 executes drawing code or loads a path from inside a drawing. Use the npm CLI
-for TypeScript programs, live preview, automatic project assets and PNGs.
+for TypeScript programs, live preview and automatic project assets.
+
+With a DXF, DWG or saved geometry read, supply individual files with
+`--xref Border=border.dwg --xref Plan=plan.dxf` in place of `--xrefs FILE`.
+The loader matches declared references by name, including nested attachments.
+It reads up to 32 files over 16 levels. The report identifies omitted branches.
+
+### Optional PNGs
+
+Run `blood/install-resvg.sh` to download the pinned resvg 0.51.0 executable
+and verify its SHA-256 digest. Keep `resvg` and `fonts/` beside `tsdraft-blood`.
+Run `blood/verify.sh` after installation to include the raster comparisons.
+
+```sh
+"$cli" render shop.dwg --pngs 2 --width 1200 --brief
+```
+
+By default the command writes no PNGs. `--pngs N` requests up to N. Nonempty
+layouts come first, followed by the model, then blank layouts. A cropped render
+has one candidate. Width defaults to 1600 pixels and can shrink to fit the image
+limits. The full report includes dimensions and sheet coverage. A failed raster
+step leaves its SVG available and records the cause.
+
 The command checks all requested files and keeps up to 512 MiB of generated
 content before writing. Each destination is replaced atomically. A filesystem
 failure during the final writes can leave a partially updated directory.
@@ -186,7 +208,10 @@ skill and its reference documents. The following are example arguments to the
 export. A saved geometry read needs `"input": "read"`. For an edit preview,
 give `"edit": "revision.json"` with the original drawing. `shows` accepts the
 same filters as the standalone query command. Its `xrefs` is a map from
-reference names to CAD paths.
+reference names to CAD paths. `render` accepts the same map for CAD input,
+or a JSON filename. With resvg installed, `render` attaches up to two PNGs by
+default. Set `images` from 0 to 8 to change the limit. The server caps the
+combined image data at 16 MiB before base64 encoding.
 
 Choose a trusted project directory. Paths are resolved within it, including
 reference maps, edits and export destinations. The server processes tool calls
@@ -493,7 +518,7 @@ The native SDK and standalone commands can run without a JavaScript runtime.
 The npm package remains a hybrid. It keeps the TypeScript reference for
 unsupported drawing and edit cases and for operations involving live JS
 objects that cannot be represented faithfully by the byte interface.
-The development server, project loader, permissions, optional rasterizer,
+The npm development server, project loader, permissions, rasterizer,
 program execution and the npm MCP transport still use Node. A successful public API
 test alone does not establish complete native coverage. Use the direct
 comparisons above when extending the port.

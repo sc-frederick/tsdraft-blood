@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-mkdir -p dist/skills/draw
+mkdir -p dist/skills/draw dist/fonts
+cp ../cli/assets/fonts/JetBrainsMono-Regular.ttf ../cli/assets/fonts/OFL.txt dist/fonts/
 cp ../cli/assets/skills/draw/SKILL.md ../docs/*.md dist/skills/draw/
 cp THIRD-PARTY-NOTICES.txt ../docs/guide.md ../docs/command.md dist/
 if [ -f ../dist/builder.md ]; then

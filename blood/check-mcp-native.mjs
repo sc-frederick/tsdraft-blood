@@ -74,6 +74,10 @@ try {
   writeFileSync(join(cwd, file), source);
   writeFileSync(join(cwd, "items.dxf"), toDXF(model));
   writeFileSync(join(cwd, "items.dwg"), toDWG(model));
+  const host = createDrawing({ units: "in" });
+  host.xref("Items", "elsewhere.dwg", { attach: true });
+  host.insert("Items", [4, 8]);
+  writeFileSync(join(cwd, "host.dxf"), toDXF(host.build()));
   writeFileSync(join(cwd, "unsafe.ts"), "throw Error('should not run')");
   writeFileSync(join(root, "outside.json"), source);
   symlinkSync(root, join(cwd, "outside"));
@@ -87,10 +91,11 @@ try {
   const expectedPDF = readFileSync(join(cwd, expected.pdf));
   rmSync(join(cwd, "out"), { recursive: true });
   const list = rpc("tools/list", {});
-  const saved = call("render", { file, pdf: true, compress: true, drawingJson: true });
-  const published = call("render", { file, dxf: "made.dxf", dwg: "made.dwg" });
-  const view = call("render", { file, view: [0, 0, 6, 8], layout: "Plan A" });
-  const fromCAD = call("render", { file: "items.dxf", width: 1000 });
+  const saved = call("render", { file, images: 0, pdf: true, compress: true, drawingJson: true });
+  const published = call("render", { file, images: 0, dxf: "made.dxf", dwg: "made.dwg" });
+  const view = call("render", { file, images: 0, view: [0, 0, 6, 8], layout: "Plan A" });
+  const fromCAD = call("render", { file: "items.dxf", images: 0, width: 1000 });
+  const attached = call("render", { file: "host.dxf", images: 0, xrefs: { Items: "items.dwg" } });
   const shown = call("shows", { file: "items.dwg", near: [2, 3], within: 1 });
   const sheet = call("shows", { file: "items.dxf", sheet: "Plan A" });
 
@@ -106,6 +111,10 @@ try {
       { file, input: "dwg" },
       { file, check: true },
       { file, reader: "external" },
+      { file, xrefs: { Items: "items.dwg" } },
+      { file: "host.dxf", xrefs: { Items: "../outside.dwg" } },
+      { file: "host.dxf", xrefs: { Items: "unsafe.ts" } },
+      { file: "host.dxf", xrefs: { "Bad=key": "items.dwg" } },
       { file, compress: true },
       { file, view: [4, 0, 2, 0] },
       { file, dxf: "../spill.dxf" },
@@ -123,7 +132,7 @@ try {
 
   const execute = call("execute", { code: "throw Error()" });
   const ping = rpc("ping", {});
-  const again = call("render", { file, pdf: true, compress: true, drawingJson: true });
+  const again = call("render", { file, images: 0, pdf: true, compress: true, drawingJson: true });
 
   const lines = run(["mcp"], requests.map((j) => JSON.stringify(j) + "\n").join(""))
     .split("\n")
@@ -175,6 +184,10 @@ try {
   matches(
     response[shown].result,
     JSON.parse(run(["shows", "items.dwg", "--near", "2,3", "--within", "1"])),
+  );
+  matches(
+    response[attached].result,
+    JSON.parse(run(["render", "--brief", "host.dxf", "--xref", "Items=items.dwg"])),
   );
   matches(response[sheet].result, JSON.parse(run(["shows", "items.dxf", "--sheet", "Plan A"])));
   console.log(

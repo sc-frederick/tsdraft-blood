@@ -1,0 +1,91 @@
+// Optional standalone PNGs. The caller supplies the executable's directory,
+// never a path from the drawing. Only the generated picture travels on stdin.
+namespace tsdraft
+
+priv struct CliRaster {
+    png: std.bytes.Bytes
+    width: f64
+    coverage: Option<str> = .None
+}
+
+priv fn cr_exchange(mut child: std.sys.IoChild, source: str) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { std.sys.IoError, DrawingError } {
+    child.write_all(source)?
+    child.close_stdin()
+    let png = std.bytes.Bytes.new()
+    while child.read_stdout_some(mut png)? > 0 {
+        if png.len() > 67108864 { fail drawing_error("resvg output exceeds 64 MiB") }
+    }
+    move png
+}
+
+priv fn cr_draw(folder: str, font: str, source: str, width: u64, timeout: u64) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    let command = std.sys.Command {
+        program: std.path.join(folder,"resvg"),
+        args: ["--quiet","--skip-system-fonts","--use-font-file",font.clone(),
+            "--font-family","JetBrains Mono","--monospace-family","JetBrains Mono",
+            "--sans-serif-family","JetBrains Mono","--serif-family","JetBrains Mono",
+            "--background","#0b0b0c","--width","$width","-","-c"],
+        cwd: folder.clone(),env: .Some([]),stdout: .Capture,stderr: .Null,timeout_ns: timeout
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command,options)?
+    let png = cr_exchange(mut child,source) catch {
+        std.sys.IoError { kind,path } => { child.abort(); fail std.sys.IoError { kind,path } }
+        DrawingError { message } => { child.abort(); fail drawing_error(message) }
+    }
+    let exit = child.wait()?
+    if !(exit is std.sys.Exit.Code { code: 0 }) { fail drawing_error("resvg failed ($exit)") }
+    move png
+}
+
+priv fn cr_render(folder: str, svg: str, width: f64, measure: bool, timeout: u64) -> CliRaster
+    needs { std.sys.Process, std.sys.Fs } fails { DrawingError } {
+    if !std.path.is_abs_in(std.path.host_flavor(),folder) { fail drawing_error("Expected the absolute renderer directory") }
+    if svg.len() > 16777216 { fail drawing_error("The SVG exceeds 16 MiB") }
+    if !width.is_finite() || width < 1.0 || width != width.floor() { fail drawing_error("Expected a positive integer width") }
+    cr_picture(svg) ?? fail drawing_error("Expected a self-contained tsdraft SVG")
+    let fit = cli_fitted(svg,width)?
+    if !fit.width.is_finite() || fit.width > 16000000.0 || fit.across <= 0.0 || fit.down <= 0.0 ||
+        fit.width*fit.width*(fit.down/fit.across) > 16000000.0 ||
+        (measure && (fit.across < 1e-200 || fit.down < 1e-200 || fit.across > 4e9 || fit.down > 4e9)) {
+        fail drawing_error("The picture cannot be drawn within 16000000 pixels")
+    }
+    let font = std.path.join(folder,"fonts/JetBrainsMono-Regular.ttf")
+    let bytes = std.sys.Fs.read_regular_bounded(font,1048576) ?? fail drawing_error("Cannot read JetBrainsMono-Regular.ttf")
+    let cap = cf_cap(bytes) ?? fail drawing_error("Invalid JetBrainsMono-Regular.ttf")
+    let size = fit.width.to_u64()
+    let settings = read_json("{\"width\":$size,\"capHeight\":${png_spelling(cap)?},\"faces\":[]}")?
+    let (w,h,source) = png_prepare(svg,settings.root())?
+    let png = cr_draw(folder,font,source,size,timeout) catch {
+        std.sys.IoError { kind,.. } => {
+            if kind == .TimedOut { fail drawing_error("resvg timed out") }
+            if kind == .NotFound { fail drawing_error("The optional resvg executable is missing") }
+            fail drawing_error("Cannot run resvg")
+        }
+        _ => ?
+    }
+    let info = raster_info(png,measure) ?? fail drawing_error("Invalid resvg output")
+    if info.jpeg || info.width != size || info.width*info.height > 16000000 ||
+        info.color != 6 || info.depth != 8 ||
+        !std.bytes.ends_with(png.view_of(),b"\x00\x00\x00\x00IEND\xae\x42\x60\x82") {
+        fail drawing_error("Unexpected resvg image format or dimensions")
+    }
+    let coverage: Option<str> = .None
+    if measure {
+        let pixels = png_pixels(info) ?? fail drawing_error("Invalid resvg pixels")
+        coverage = .Some(png_coverage(pixels.samples,pixels.width,pixels.height,w,h))
+    }
+    CliRaster { png:move png,width:fit.width,coverage:move coverage }
+}
+
+priv fn cli_raster(folder: str, svg: str, width: f64, measure: bool, timeout: u64 = 120000000000) -> CliRaster
+    needs { std.sys.Process, std.sys.Fs } fails { DrawingError } {
+    cr_render(folder,svg,width,measure,timeout) catch {
+        DrawingError { message } => {
+            fail drawing_error("No PNG: $message")
+        }
+    }
+}
