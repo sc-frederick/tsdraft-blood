@@ -120,6 +120,33 @@ export function checkChangesAPI(call) {
     compare("changedParagraph", "a old a", change);
   }
 
+  const stored = "\\pxi-3,l3,tr3;- FIRST\\P- SECOND";
+
+  for (const value of [
+    "\\pxi-3,l3,tr3;- ONE\\P- TWO",
+    "- ONE\\P\\pxi-3,l3,tr3;- TWO",
+    "\\pxi-3,l4,tr3;- ONE",
+    "\\pqc;ONE\\P\\pqr;\\pqj;\\pqd;\\pql;TWO",
+  ])
+    compare("changedParagraph", stored, value);
+  compare("changedParagraph", "PLAIN", "\\ptr3;X");
+
+  for (const length of [256, 257]) {
+    const property = "\\px" + ",".repeat(length - 4) + "tr3;";
+    compare("changedParagraph", property + "A", property + "B");
+  }
+
+  for (const edit of [
+    { replace: ["\ud83d", "X"] },
+    { replace: ["\ude00B", "X"] },
+    { replace: ["B", "\ud83d\n\ude00"] },
+    { replace: ["B", "😀{a}\n\udc00"] },
+    { replace: ["B", "\f\udc00"] },
+    "\udc00",
+    "😀\ud800",
+  ])
+    compare("changedParagraph", "A😀B", edit);
+
   const line = {
     kind: "line",
     layer: "Test",
@@ -343,6 +370,26 @@ export function checkChangesAPI(call) {
   assert.equal(reads, 1);
   assert.equal(fallback.storedLength("\ud800"), 1);
   assert.throws(() => fallback.changedParagraph("test", undefined), TypeError);
+
+  const live = {
+    get replace() {
+      reads++;
+
+      return ["B", "\ud800"];
+    },
+  };
+
+  const bad = { replace: ["B", "\ud800"] };
+  assert.deepEqual(fallback.changedParagraph("AB", live), reference.changedParagraph("AB", bad));
+  assert.equal(reads, 2);
+
+  // The quoted needle itself cannot be encoded as a Blood string.
+  const broken = { replace: ["\ud83d", "X"] };
+
+  for (const text of ["A😀B😀", "plain", "\\S1/2;😀"]) {
+    assert.deepEqual(api.changedParagraph(text, broken), reference.changedParagraph(text, broken));
+  }
+
   assert.throws(() => fallback.layerNamed(null, "main"), TypeError);
   assert.deepEqual(
     fallback.changedViewport(viewport, { height: NaN }, read),

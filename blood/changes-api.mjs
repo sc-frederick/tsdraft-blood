@@ -348,6 +348,42 @@ function viewport(v, changes, read) {
   return r;
 }
 
+// JSON strings cannot carry an isolated UTF-16 surrogate into a Blood
+// str. Send short ill-formed edits as code units for the split-pair and
+// invalid-character diagnostics. Ordinary text stays on the fast path.
+function paragraphRequest(op, value, c) {
+  requireData(isString(value) && value.length <= limit);
+
+  function units(text) {
+    requireData(text.length <= 4096);
+    const out = [];
+
+    for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+
+    return out;
+  }
+
+  if (isString(c)) {
+    requireData(c.length <= limit);
+
+    if (!c.isWellFormed()) return { op, value, wholeUnits: units(c) };
+  } else {
+    if (!isProxy) return { op, value, c };
+    record(c);
+    const pair = array(field(c, "replace"));
+    requireData(pair.length === 2 && Reflect.ownKeys(pair).length === 3);
+    const from = field(pair, 0);
+    const to = field(pair, 1);
+    requireData(isString(from) && isString(to) && from.length + to.length <= limit);
+
+    if (!to.isWellFormed()) return { op, value, replacementUnits: units(to) };
+
+    if (!from.isWellFormed()) return { op, value, searchUnits: units(from), to };
+  }
+
+  return { op, value, c };
+}
+
 function request(op, [a, b, c, d, f]) {
   switch (op) {
     case "layerNamed":
@@ -370,9 +406,7 @@ function request(op, [a, b, c, d, f]) {
 
       return { op, value: a };
     case "changedParagraph":
-      requireData(isString(a));
-
-      return { op, value: a, c: b };
+      return paragraphRequest(op, a, b);
     case "changedViewport":
       return viewport(a, b, c);
     case "changedEntity":

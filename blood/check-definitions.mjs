@@ -188,6 +188,16 @@ export function checkDefinitions(call) {
     hatch({ ...named, ...bad });
   hatch({});
 
+  for (const invalid of [NaN, Infinity, -Infinity]) {
+    assert.equal(hatch({ ...named, patternScale: invalid }), undefined);
+    assert.equal(hatch({ ...named, patternAngle: invalid }), undefined);
+
+    for (const fields of [{ angle: invalid }, { base: [invalid, 0] }, { base: [0, invalid] }]) {
+      const patternLines = [{ ...own.patternLines[0], ...fields }];
+      assert.equal(hatch({ ...own, patternLines }), undefined);
+    }
+  }
+
   // Live values outside the wire contract retain their exact JS behavior.
   const fallback = definitionsAPI(() => undefined);
 
@@ -213,7 +223,28 @@ export function checkDefinitions(call) {
 
   assert.deepEqual(api.parseLinetypes(gas, options), parseLinetypes(gas, { shx: { fence: file } }));
   assert.equal(reads, 1);
-  assert.equal(api.hatchPatternOf({ ...named, patternScale: NaN }), undefined);
+
+  const base = Object.assign([NaN, 0], {
+    every() {
+      reads++;
+
+      return false;
+    },
+  });
+
+  assert.equal(api.hatchPatternOf({ ...own, patternLines: [{ angle: 30, base }] }), undefined);
+  assert.equal(reads, 2);
+
+  const line = {
+    get angle() {
+      reads++;
+
+      return NaN;
+    },
+  };
+
+  assert.equal(api.hatchPatternOf({ ...own, patternLines: [line] }), undefined);
+  assert.equal(reads, 3);
 
   const traps = new Proxy(
     {},

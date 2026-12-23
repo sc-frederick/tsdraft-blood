@@ -12,9 +12,80 @@ priv fn ch_escapes(value:str) fails { DrawingError } {
     }
 }
 
+// Only the live adapter sends isolated UTF-16 code units. Never make
+// a Blood string out of a partial pair.
+priv fn ch_units(list:std.json.DocNode) -> Vec<u16> fails { DrawingError } {
+    if !list.is_array() || list.len()==0 || list.len()>4096 { fail drawing_error("Invalid edit units") }
+    let units:Vec<u16> = []
+    let it=list.elems()
+    while it.next(list) is .Some(n) {
+        let code=n.as_u64() ?? fail drawing_error("Invalid UTF-16 code unit")
+        if code>65535 { fail drawing_error("Invalid UTF-16 code unit") }
+        units.push(code.to_u16())
+    }
+    units
+}
+
+priv fn ch_written(value:str) -> str {
+    value.replace("\\","\\\\").replace("{","\\{").replace("}","\\}").replace("\n","\\P")
+}
+
+priv fn ch_unpaired(list:std.json.DocNode,whole:bool) -> str fails { DrawingError } {
+    let units=ch_units(list)?
+    let i=0u64
+    while i<units.len() {
+        let c=units[i]
+        if c>=0xd800 && c<=0xdfff {
+            if c<0xdc00 && i+1<units.len() && units[i+1]>=0xdc00 && units[i+1]<=0xdfff { i+=2; continue }
+            let before=std.utf16.utf16_to_utf8_strict(units[0..i]) ?? fail drawing_error("Invalid prefix")
+            let what=if whole { "the new value" } else { "the replacement as written" }
+            let prefix=if whole { before } else { ch_written(before) }
+            let issue=le_unheld(prefix,what,true)
+            if !issue.is_empty() { return ch_problem(issue) }
+            return ch_problem("$what holds half of a pair of surrogates, ${le_control(c.to_u32())}, at ${lint_units16(prefix)}, which a paragraph's value cannot hold")
+        }
+        i+=1
+    }
+    fail drawing_error("Expected an isolated surrogate")
+}
+
+// An ill-formed needle that occurs once in plain well-formed text must
+// start or end inside a surrogate pair. Formatted text needs the original
+// token offsets, and ambiguous searches need a JS string in the message.
+priv fn ch_split(value:str,list:std.json.DocNode,to:str) -> str fails { DrawingError } {
+    let issue=le_unheld(ch_written(to),"the replacement as written",true)
+    if !issue.is_empty() { return ch_problem(issue) }
+    let needle=ch_units(list)?
+    if (try std.utf16.utf16_to_utf8_strict(needle)) is .Ok(_) { fail drawing_error("Expected a split pair") }
+    if value.len()*needle.len()>1000000 || value.contains("\\") || value.contains("%%") ||
+        value.contains("{") || value.contains("}") || !le_unheld(value,"",true).is_empty() { fail drawing_error("Expected plain text and a split pair") }
+    let units=std.utf16.utf8_to_utf16(value)
+    let found=false
+    if units.len()>=needle.len() {
+        for i in 0..=units.len()-needle.len() {
+            let j=0u64
+            while j<needle.len() && units[i+j]==needle[j] { j+=1 }
+            if j!=needle.len() { continue }
+            if found { fail drawing_error("Ambiguous split pair") }
+            found=true
+        }
+    }
+    if !found { fail drawing_error("No split pair") }
+    ch_problem("the replacement would split a pair of surrogates")
+}
+
 priv fn ch_value(before:str,change:std.json.DocNode,paragraph:bool,standalone:bool=false) -> (str,str) fails { DrawingError } {
     if change.as_str() is .Some(value) {
         if paragraph && (value.contains("\\f") || value.contains("\\F") || value.contains("\\p")) {
+            // Standalone changes may retain paragraph properties in
+            // their original paragraph, but have no file font registry.
+            if standalone && value.contains("\\p") && !value.contains("\\f") && !value.contains("\\F") {
+                let empty=read_json("{}")?
+                let file=LeFileCodes {}
+                let kept=LeKept {}
+                let why=le_context_value(empty.root(),before,value,mut file,mut kept)?
+                return (move value,move why)
+            }
             let reason=le_unheld(value,"the new value",true)
             if !reason.is_empty() { return ("",move reason) }
             if value.contains("\\p") && before.contains("\\p") { fail drawing_error("Retained paragraph properties") }

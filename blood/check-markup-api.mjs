@@ -315,6 +315,16 @@ function failures(call, api, read) {
   const drawn = { pieces: [{ ...run, fragments: [fragment, fragment] }], defs: {} };
   assert.equal(api.editedPicture({ pieces: [run], defs: {} }, { drawn }), "same|same");
 
+  // Builder-only annotations in the wire format cannot be set by a
+  // caller to supply a refusal or replace the resolved leader style.
+  for (const fields of [{ _problem: "unrelated" }, { _source: { style: "wrong" } }]) {
+    const input = [{ ...leader, ...fields }];
+    assert.deepEqual(
+      draw(api.drawCallouts, read, input, options),
+      draw(ts.drawCallouts, read, input, options),
+    );
+  }
+
   const standard = ts.createDrawing({ units: "in", standard: ts.BUILT_IN_STANDARD });
   const view = standard.view("plan", { scale: "1in-10ft" });
 
@@ -340,12 +350,27 @@ function failures(call, api, read) {
 
 // File text metrics belong to the read. A new drawing keeps its own
 // Standard, and an edit's standard may resolve an id to a file style.
-async function liveStyles(api, read) {
+async function liveStyles(api, read, planned) {
   const narrow = { ...read, textStyles: read.textStyles.map((s) => ({ ...s, widthFactor: 0.3 })) };
   assert.deepEqual(
     draw(api.drawCallouts, narrow, [label], { ratio: 1 }),
     draw(ts.drawCallouts, narrow, [label], { ratio: 1 }),
   );
+
+  const local = builder();
+  local.textStyle({ name: "LOCAL", font: "Arial", widthFactor: 2 });
+  const background = ts.createDrawing({ units: "in" });
+  background.textStyle({ name: "LOCAL", font: "Arial", widthFactor: 0.3 });
+  background.line([0, 30], [20, 30]);
+  const shared = await ts.readDXF(ts.toDXF(background.build()), { geometry: true });
+  const own = { ...label, textStyle: "LOCAL" };
+  const [placed] = planned.drawCallouts(local, shared, [own], { ratio: 1 });
+  assert.equal(placed.captured, true);
+  delete placed.captured;
+  const other = builder();
+  other.textStyle({ name: "LOCAL", font: "Arial", widthFactor: 2 });
+  assert.deepEqual([placed], ts.drawCallouts(other, shared, [own], { ratio: 1 }));
+  assert.deepEqual(local.build(), other.build());
 
   const file = builder();
   file.line([50, 50], [51, 50]);
@@ -383,7 +408,7 @@ async function liveStyles(api, read) {
   assert.deepEqual(place(api.drawCallouts), expected);
 }
 
-function liveTips(api, read) {
+function liveTips(planned, read) {
   const options = { as: "lines", leaderLayer: "LEAD", ratio: 1 };
 
   function place(fn, bend, within) {
@@ -417,7 +442,10 @@ function liveTips(api, read) {
         assert.match(expected.second.reason, /another leader drawn as lines ends/);
       }
 
-      assert.deepEqual(place(api.drawCallouts, bend, within), expected);
+      const actual = place(planned.drawCallouts, bend, within);
+      assert.equal(actual.second.captured, true);
+      delete actual.second.captured;
+      assert.deepEqual(actual, expected);
     }
   }
 }
@@ -488,6 +516,30 @@ export async function checkMarkupAPI(call) {
   assert.equal(reply?.op, "draw");
   assert.deepEqual(reply.value.placements, expected.placements);
 
+  const host = ts.createDrawing({ units: "in" });
+  host.xref("ARCH", "base.dwg");
+  host.insert("ARCH", [2, 2]);
+  const missing = await ts.readDXF(ts.toDXF(host.build()), { geometry: true });
+
+  for (const [file, config] of [
+    [read, {}],
+    [read, { as: "text", leaderLayer: "BAD" }],
+    [read, { ratio: 1, leaderLayer: "BAD" }],
+    [missing, { ratio: 1 }],
+  ]) {
+    reply = undefined;
+    assert.throws(
+      () => draw(ts.drawCallouts, file, [leader], config),
+      (error) => {
+        const expected = { name: error.name, message: error.message };
+        assert.throws(() => draw(api.drawCallouts, file, [leader], config), expected);
+        assert.deepEqual(reply?.value, { error: error.name, message: error.message });
+
+        return true;
+      },
+    );
+  }
+
   // Prove the plan is executed by the adapter itself. Keep a full Blood
   // reply but attach a marker that no reference fallback could produce.
   const planned = markupAPI((...args) => {
@@ -524,7 +576,7 @@ export async function checkMarkupAPI(call) {
   });
 
   assert.equal(fresh.captured, true);
-  liveTips(api, read);
-  await liveStyles(api, read);
+  liveTips(planned, read);
+  await liveStyles(api, read, planned);
   failures(call, api, read);
 }

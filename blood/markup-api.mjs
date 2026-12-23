@@ -6,7 +6,6 @@ import { editSpaceOf } from "../src/edit/spaces.ts";
 import { changedLayer } from "../src/edit/changed.ts";
 import { READ_FORMAT } from "../src/read/model.ts";
 import { layerKey } from "../src/layers.ts";
-import { STANDARD_FONT, STANDARD_TEXT_STYLE } from "../src/fonts.ts";
 import { written } from "../src/format.ts";
 import { isString } from "../src/guards.ts";
 import { authoredPrototype } from "./author-api.mjs";
@@ -156,40 +155,13 @@ function requestFor(d, read, callouts, options) {
 // Only inspect these fields after the complete request passed readBytes.
 // A builder can resolve a standard's id to a different file style and
 // define it on first use. Its private registry is absent from d.build().
-function checkStyles({ edit, drawing, read, callouts }) {
-  if (!Array.isArray(callouts) || !callouts.length) return;
+function checkStyles({ edit, drawing, callouts }) {
+  if (!edit || !Array.isArray(callouts) || !callouts.length) return;
 
-  if (edit) {
-    const known = new Set((drawing.leaderStyles ?? []).map((s) => layerKey(s.name)));
+  const known = new Set((drawing.leaderStyles ?? []).map((s) => layerKey(s.name)));
 
-    for (const c of callouts) {
-      if (c?.kind !== "label" && (!isString(c?.style) || !known.has(layerKey(c.style))))
-        throw decline;
-    }
-
-    return;
-  }
-
-  // Unlike an edit, a new drawing keeps its own text metrics. The
-  // placement engine otherwise uses the file's face for a shared name.
-  const own = new Set((drawing.textStyles ?? []).map((s) => layerKey(s.name)));
-  const standard = layerKey(STANDARD_TEXT_STYLE);
-
-  for (const s of read.textStyles) {
-    const key = layerKey(s.name);
-
-    if (own.has(key)) throw decline;
-
-    if (
-      key === standard &&
-      ((s.widthFactor ?? 1) !== 1 ||
-        s.oblique ||
-        s.height ||
-        s.bigFont ||
-        s.family ||
-        s.glyphFile ||
-        (s.font && !["txt", STANDARD_FONT].includes(s.font.toLowerCase())))
-    )
+  for (const c of callouts) {
+    if (c?.kind !== "label" && (!isString(c?.style) || !known.has(layerKey(c.style))))
       throw decline;
   }
 }
@@ -430,11 +402,22 @@ export function markupAPI(call) {
 
       try {
         const request = requestFor(d, read, callouts, options);
-        plan = checked(run(request), callouts, options);
-        checkTips(request, plan.placements);
+        plan = run(request);
+
+        if (plan?.error !== undefined) {
+          if (!isString(plan.message) || !["RangeError", "TypeError"].includes(plan.error))
+            throw decline;
+        } else {
+          checked(plan, callouts, options);
+          checkTips(request, plan.placements);
+        }
       } catch {
         return drawCallouts(d, read, callouts, options);
       }
+
+      if (plan.error === "TypeError") throw new TypeError(plan.message);
+
+      if (plan.error === "RangeError") throw new RangeError(plan.message);
 
       // A callback may have already drawn a note, or thrown after changing
       // a layer. Its exception must propagate without retrying the drawing.

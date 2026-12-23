@@ -1,4 +1,4 @@
-import { isPlainRecord, isString } from "../src/guards.ts";
+import { isNumber, isPlainRecord, isString } from "../src/guards.ts";
 import { LINETYPE_FILE_LENGTH, parseLinetypes } from "../src/linetypes.ts";
 import { hatchPatternOf, parsePatterns } from "../src/patterns.ts";
 import { base64, base64Length } from "../src/raster.ts";
@@ -72,6 +72,59 @@ function sourceBytes(text) {
     return encoder.encode(text);
 }
 
+// Only scale, turn and a user pattern's first base pair are tested for
+// finiteness before the placement arithmetic. Null carries the same failed
+// number check across JSON. Leave every other nonfinite input to JS.
+function hatchBytes(hatch) {
+  const options = { omitUndefined: true };
+  const data = drawingBytes(hatch, options);
+
+  if (data || !isProxy || isProxy(hatch) || !isPlainRecord(hatch)) return data;
+
+  function nonfinite(value) {
+    return isNumber(value) && !Number.isFinite(value);
+  }
+
+  function element(list, index) {
+    if (isProxy(list) || !Array.isArray(list) || Object.getPrototypeOf(list) !== Array.prototype)
+      return;
+
+    return Object.getOwnPropertyDescriptor(list, index)?.value;
+  }
+
+  if (Object.hasOwn(hatch, "patternScale") && nonfinite(hatch.patternScale))
+    return drawingBytes({ ...hatch, patternScale: null }, options);
+
+  if (!Object.hasOwn(hatch, "patternType") || hatch.patternType !== 0) {
+    if (Object.hasOwn(hatch, "patternAngle") && nonfinite(hatch.patternAngle))
+      return drawingBytes({ ...hatch, patternAngle: null }, options);
+
+    return;
+  }
+
+  // An own pattern reads only its first line. Never call a custom
+  // iterator or override of Array.every to find a bad coordinate.
+  if (!Object.hasOwn(hatch, "patternLines")) return;
+  const first = element(hatch.patternLines, 0);
+
+  if (isProxy(first) || !isPlainRecord(first)) return;
+  const line = { ...first };
+
+  if (Object.hasOwn(first, "angle") && nonfinite(first.angle)) line.angle = null;
+  else {
+    if (!Object.hasOwn(first, "base")) return;
+    const x = element(first.base, 0);
+    const y = element(first.base, 1);
+
+    if (!isNumber(x) || !isNumber(y) || (!nonfinite(x) && !nonfinite(y))) return;
+
+    if (first.base.length !== 2 || Reflect.ownKeys(first.base).length !== 3) return;
+    line.base = [nonfinite(x) ? null : x, nonfinite(y) ? null : y];
+  }
+
+  return drawingBytes({ ...hatch, patternLines: [line] }, options);
+}
+
 export function definitionsAPI(call) {
   function read(mode, source, library = empty) {
     if (!source || source.length > 4 * 1024 * 1024 || library.length > limit) return;
@@ -113,7 +166,7 @@ export function definitionsAPI(call) {
       return read(1, sourceBytes(text)) ?? parsePatterns(text);
     },
     hatchPatternOf(hatch) {
-      const data = drawingBytes(hatch, { omitUndefined: true });
+      const data = hatchBytes(hatch);
       const result = read(2, data);
 
       if (!result) return hatchPatternOf(hatch);
