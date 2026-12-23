@@ -1,0 +1,145 @@
+namespace tsdraft
+
+priv fn fta_cap(name: str,bold: bool) -> f64 {
+    if name.len() > 127 { return 0.0 }
+    let font = cad_font(name) ?? return 0.0
+    let i = if bold && LAY_BOLD[font.index] != 0 { LAY_BOLD[font.index].to_u64() } else { font.index }
+    let face = scene_font(i) ?? return 0.0
+    if face.ttf { face.cap } else { 0.0 }
+}
+
+priv fn fta_pdf(name: str,data: [u8],bold: bool) -> str {
+    // pdfFace only asks whether PDF can embed this file. It does not
+    // require the additional A and descent used to measure a paragraph.
+    if data.len > 0 && lint_units16(name) <= 127 {
+        let built_in = try cad_font(name)
+        let shx = if built_in is .Ok(info) { info.file.ends_with(".shx") } else { false }
+        if !shx {
+            if (try truetype_read(data)) is .Ok(face) {
+                if built_in is .Ok(_) { return face.name.clone() }
+                if face.regular && face.family is .Some(family) && family == name { return face.name.clone() }
+            }
+        }
+    }
+    let stand = ["Helvetica","Times-Roman","Courier","Helvetica-Bold","Times-Bold","Courier-Bold"]
+    stand[page_face(name,bold)].clone()
+}
+
+priv fn fta_file(name: str) -> bool {
+    if name.len() <= 4 || lint_units16(name) > 255 || !name.ascii_lower_str().ends_with(".ttf") { return false }
+    for c in name.chars() {
+        if c < 32 || c == '/' || c == '\\' || c == ':' { return false }
+    }
+    true
+}
+
+// Metric rows follow lay_row. Keep the file's design units until the
+// final division so the same values can feed both TEXT and MTEXT.
+priv fn fta_metrics(font: TrueType,height: f64,descent: f64,mut out: [u8]) {
+    fta_put(mut out,0,height/font.units_per_em)
+    fta_put(mut out,1,1.0/height)
+    fta_put(mut out,2,descent/height)
+    let replacement = font.glyph(63)
+    for row in 0..LAY_ROWS {
+        let c = if row < 95 { row+32 } else if row < 191 { row+65 } else { 0x2205u64 }
+        let own = font.glyph(c)
+        let g = if own == 0 { replacement } else { own }
+        let advance = font.advance(g)
+        let ink = font.ink(g)
+        let bounds = ink ?? [0.0,-1.0,0.0,0.0]
+        let left = bounds[0]
+        let bottom = bounds[1]
+        let right = bounds[2]
+        let top = bounds[3]
+        let space = c == 32 || c == 160
+        let available = own != 0 && (space || ink is .Some(_)) && left <= right && bottom <= top && advance > 0.0
+        let high = (top-std.num.max(0.0,bottom))/height
+        let i = 4+row*10
+        fta_put(mut out,i,advance/height)
+        fta_put(mut out,i+1,std.num.min(0.0,left)/height)
+        fta_put(mut out,i+2,std.num.max(0.0,right-advance)/height)
+        fta_put(mut out,i+3,if space { -1.0/height } else { bottom/height })
+        fta_put(mut out,i+4,high)
+        fta_put(mut out,i+5,if space { 0.0 } else { std.num.max(0.0,left)/height })
+        fta_put(mut out,i+6,if space { advance/height } else { right/height })
+        fta_put(mut out,i+7,std.num.max(1.0,high))
+        fta_put(mut out,i+8,if space { 0.0 } else { std.num.min(0.0,bottom)/height })
+        fta_put(mut out,i+9,if space { 0.0 } else { (std.num.max(0.0,top)-bottom)/height })
+        out[32+80*LAY_ROWS+row] = if available { 1 } else { 0 }
+        if c == 48 { fta_put(mut out,3,(advance-right)/height) }
+    }
+}
+
+// A failure is a message (2) or a family awaiting the host's Unicode
+// category check (3-5). A success (1) carries that family and the table.
+priv fn fta_read(file: str,data: [u8],bytes: bool,mut out: [u8]) -> u32 {
+    if !fta_file(file) { return fta_string(mut out,"Give the TrueType file name alone, including .ttf",2) }
+    if !bytes { return fta_string(mut out,"Cannot measure $file because it is not the bytes of a file",2) }
+    let font = truetype_read(data) catch {
+        DrawingError { message } => { return fta_string(mut out,"Cannot measure $file because $message",2) },
+    }
+    let family = font.family ?? ""
+    if family.is_empty() || lint_units16(family) > 127 { return fta_byte(mut out,3) }
+    if !font.regular { return fta_string(mut out,family,4) }
+    let bounds = font.ink(font.glyph(65)) ?? return fta_string(mut out,family,5)
+    let descent = font.win_descent ?? return fta_string(mut out,family,5)
+    if bounds[3] < 1.0 { return fta_string(mut out,family,5) }
+    let start = 5+family.len()
+    let end = start+32+81*LAY_ROWS
+    if out.len < end { return 0 }
+    out[0] = 1
+    std.bytes.store_u32_le_slice(mut out,1,family.len().to_u32())
+    let _ = std.slice.copy_bytes(mut out[5..start],family)
+    fta_metrics(font,bounds[3],descent,mut out[start..end])
+    end.to_u32()
+}
+
+// Case folding belongs to the host, so international family names use the
+// host's Unicode version. The selected indexes refer to its original faces.
+priv fn fta_match(data: [u8],mut out: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+    let fonts = cad_field(doc.root(),"fonts")
+    let styles = cad_field(doc.root(),"styles")
+    if !fonts.is_array() || !styles.is_array() || styles.len()*4+1 > out.len { return 0 }
+    let families: Map<str,u32> = Map.new()
+    let files: Map<str,u32> = Map.new()
+    let names: Vec<str> = [""]
+    let given = fonts.elems()
+    while given.next(fonts) is .Some(f) {
+        let family = cad_str(f,"family")
+        let file = cad_str(f,"file")
+        let id = names.len().to_u32()
+        names.push(file.clone())
+        if families.contains(family) { continue }
+        families.insert(move family,id)
+        if !files.contains(file) { files.insert(move file,id) }
+    }
+    let units = std.bytes.Bytes.new()
+    let it = styles.elems()
+    let at: u64 = 1
+    out[0] = 1
+    while it.next(styles) is .Some(s) {
+        let selected: u32 = 0
+        if s.is_object() {
+            let family = cad_str(s,"family")
+            let file = cad_str(s,"file")
+            if file.is_empty() || file.ends_with(".ttf") {
+                if family.is_empty() { dwg_units(mut units,file,false) } else { dwg_units(mut units,family,false) }
+                let (_,exact) = para_nearest(units,0,units.len()/2) ?? return 0
+                if !exact {
+                    let start: u64 = 0
+                    for i in 0..file.len() {
+                        if file.byte(i) == '/' || file.byte(i) == '\\' { start = i+1 }
+                    }
+                    let leaf = file[start..file.len()]
+                    selected = if family.is_empty() { files.get(leaf) ?? 0 } else { families.get(family) ?? 0 }
+                    if !leaf.is_empty() && names[selected.to_u64()] != leaf { selected = 0 }
+                }
+            }
+        }
+        std.bytes.store_u32_le_slice(mut out,at,selected)
+        at += 4
+    }
+    at.to_u32()
+}

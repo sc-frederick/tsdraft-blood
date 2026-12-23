@@ -29,7 +29,8 @@ function copyAdapters(stage) {
     const folder = posix.dirname(file);
 
     const compiled = source.replace(
-      /(\b(?:from|import)\s*["'])([^"']+)(["'])/g,
+      // Only top-level declarations. A "from" drawing field is not a module.
+      /^((?:import|export)\s+(?:[\w$*,{}\s]+\bfrom\s+)?["'])([^"'\r\n]+)(["'])/gm,
       (match, start, specifier, end) => {
         const target = posix.join(folder, specifier);
 

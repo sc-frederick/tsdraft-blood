@@ -37,6 +37,11 @@ import { layoutAPI } from "./layout-api.mjs";
 import { leaderAPI } from "./leader-api.mjs";
 import { questionsAPI } from "./questions.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
+import { reachAPI } from "./reach-api.mjs";
+import { partAPI } from "./part-api.mjs";
+import { fontAPI } from "./font-api.mjs";
+import { transformAPI } from "./transform-api.mjs";
+import { changesAPI } from "./changes-api.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -94,6 +99,11 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_changes",
+  "tsdraft_transform",
+  "tsdraft_font",
+  "tsdraft_part",
+  "tsdraft_reach",
   "tsdraft_edit_audit",
   "tsdraft_questions",
   "tsdraft_leader",
@@ -200,6 +210,11 @@ export function createEngine(call) {
     ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...changesAPI(call),
+    ...transformAPI(call),
+    ...fontAPI(call),
+    ...partAPI(call),
+    ...reachAPI(call),
     ...editAuditAPI(call),
     ...questionsAPI(call),
     ...leaderAPI(call),

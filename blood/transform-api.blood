@@ -1,0 +1,290 @@
+// A request carries just the coordinates and attributes read by this edit.
+// A zero-length answer asks the adapter to preserve host-only behavior.
+namespace tsdraft
+
+priv fn xf_num(x:f64) -> str fails { DrawingError } {
+    if !x.is_finite() { fail drawing_error("Nonfinite transform") }
+    let s = ""
+    def_push(mut s,x)
+    s
+}
+
+priv fn xf_pair(p:GeoPoint) -> str fails { DrawingError } {
+    "[${xf_num(p.x)?},${xf_num(p.y)?}]"
+}
+
+priv fn xf_value(n:std.json.DocNode,key:str) -> f64 fails { DrawingError } {
+    let v = n.get(key) ?? fail drawing_error("Expected $key")
+    v.as_f64() ?? fail drawing_error("Expected number")
+}
+
+priv fn xf_read(n:std.json.DocNode) -> GeoPoint fails { DrawingError } {
+    if !model_tuple(n,2) { fail drawing_error("Expected a point") }
+    cad_pair(n)
+}
+
+priv fn xf_at(n:std.json.DocNode,key:str) -> GeoPoint fails { DrawingError } {
+    xf_read(n.get(key) ?? fail drawing_error("Expected $key"))?
+}
+
+priv fn xf_degrees(x:f64) -> f64 {
+    if x >= 0.0 && x < 360.0 { return x }
+    let r = x%360.0
+    if r < 0.0 { r+360.0 } else if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn xf_turn(angle:f64) -> GeoPoint fails { DrawingError } {
+    let q = angle/90.0
+    if q.trunc() == q {
+        let v = ((q%4.0)+4.0)%4.0
+        if v == 0.0 { return GeoPoint { x:1.0,y:0.0 } }
+        if v == 1.0 { return GeoPoint { x:0.0,y:1.0 } }
+        if v == 2.0 { return GeoPoint { x:-1.0,y:0.0 } }
+        return GeoPoint { x:0.0,y:-1.0 }
+    }
+    let a = angle*std.f64.PI/180.0
+    if a.abs() > JS_MOST_ANGLE { fail drawing_error("Wide angle") }
+    geo_direction(a)
+}
+
+priv struct Xf {
+    about: GeoPoint
+    by: GeoPoint
+    rotate: f64
+    scale: f64
+    axis: GeoPoint
+    mirror: bool
+    moves: bool
+    window: Option<ReadBox> = .None
+}
+
+priv fn xf_ready(n:std.json.DocNode) -> Xf fails { DrawingError } {
+    let t = Xf { about:xf_at(n,"about")?, by:xf_at(n,"by")?, rotate:xf_value(n,"rotate")?,
+        scale:xf_value(n,"scale")?, axis:GeoPoint { x:xf_value(n,"cos")?,y:xf_value(n,"sin")? },
+        mirror:cad_bool(n,"mirror"), moves:cad_bool(n,"moves") }
+    if n.get("window") is .Some(w) {
+        if !edit_pair(w,false) { fail drawing_error("Invalid stretch") }
+        let box = ReadBox {}
+        box.points(w)
+        t.window = .Some(box)
+    }
+    t
+}
+
+priv fn xf_prepare(n:std.json.DocNode,op:u8) -> str fails { DrawingError } {
+    let kind = cad_str(n,"kind")
+    if op == 4 && kind != "move" && kind != "copy" && kind != "stretch" { return "null" }
+    let by = cad_point(n,"by")
+    let about = cad_point(n,"about")
+    let angle = cad_num(n,"rotate")%360.0
+    let factor = cad_num(n,"scale",1.0)
+    let reflected = n.get("mirror").is_some()
+    let o = DxJson {}
+    if op == 2 { by.x = -by.x; about.x = -about.x; angle = -angle }
+    let axis = xf_turn(angle)?
+    if n.get("mirror") is .Some(line) {
+        if !edit_pair(line,false) { fail drawing_error("Expected a line") }
+        about = cad_pair(line.at(0) ?? n)
+        let b = cad_pair(line.at(1) ?? n)
+        if op == 2 { about.x = -about.x; b.x = -b.x }
+        let d = scene_minus(b,about)
+        let most = d.x.abs().max(d.y.abs())
+        if most == 0.0 || !most.is_finite() { fail drawing_error("Invalid axis") }
+        let x = d.x/most
+        let y = d.y/most
+        let m = x*x+y*y
+        axis.x = if x == 0.0 { -1.0 } else if y == 0.0 { 1.0 } else { (x*x-y*y)/m }
+        axis.y = if x == 0.0 || y == 0.0 { 0.0 } else { 2.0*x*y/m }
+        angle = if axis.y == 0.0 { if axis.x > 0.0 { 0.0 } else { 180.0 } }
+            else if axis.x == 0.0 { if axis.y > 0.0 { 90.0 } else { 270.0 } }
+            else { xf_degrees(js_atan2(axis.y,axis.x)*180.0/std.f64.PI) }
+        factor = 1.0
+        o.put("line","[${xf_pair(about)?},${xf_pair(b)?}]")
+    }
+    let only = !reflected && factor == 1.0 && angle == 0.0
+    let moves = by.x != 0.0 || by.y != 0.0
+    o.flag("identity",op != 3 && only && !moves)
+    o.flag("moveOnly",only)
+    o.flag("moves",moves)
+    o.put("scale",xf_num(factor)?)
+    o.put("rotate",xf_num(angle)?)
+    o.put("cos",xf_num(axis.x)?)
+    o.put("sin",xf_num(axis.y)?)
+    o.put("about",xf_pair(about)?)
+    o.put("by",xf_pair(by)?)
+    o.json()
+}
+
+// Keep each addition and subtraction in the order of the public methods,
+// including the absence of a translation when both offsets are zero.
+priv fn xf_direction(t:Xf,p:GeoPoint) -> GeoPoint {
+    let c = t.axis.x
+    let s = t.axis.y
+    if t.mirror { return GeoPoint { x:p.x*c+p.y*s,y:p.x*s-p.y*c } }
+    if t.rotate == 0.0 { return p }
+    GeoPoint { x:p.x*c-p.y*s,y:p.x*s+p.y*c }
+}
+
+priv fn xf_vector(t:Xf,p:GeoPoint) -> GeoPoint {
+    let d = xf_direction(t,p)
+    GeoPoint { x:d.x*t.scale,y:d.y*t.scale }
+}
+
+priv fn xf_point(t:Xf,p:GeoPoint) -> GeoPoint {
+    if t.window is .Some(w) && !le_inside(w,p) { return p }
+    let r = p
+    if t.scale != 1.0 { r = cad_shift(t.about,scene_minus(p,t.about),t.scale) }
+    if t.mirror || t.rotate != 0.0 { r = cad_shift(t.about,xf_direction(t,scene_minus(r,t.about)),1.0) }
+    if t.moves { r = cad_shift(r,t.by,1.0) }
+    r
+}
+
+priv fn xf_angle(t:Xf,input:f64,radians:bool = false) -> f64 {
+    let a = if radians { t.rotate*std.f64.PI/180.0 } else { t.rotate }
+    if t.mirror { a-input } else if t.rotate == 0.0 { input } else { input+a }
+}
+
+priv fn xf_method(n:std.json.DocNode,t:Xf) -> str fails { DrawingError } {
+    match cad_str(n,"method") {
+        "point" => xf_pair(xf_point(t,xf_at(n,"v")?))?,
+        "direction" => xf_pair(xf_direction(t,xf_at(n,"v")?))?,
+        "vector" => xf_pair(xf_vector(t,xf_at(n,"v")?))?,
+        "size" => xf_num(t.scale*xf_value(n,"v")?)?,
+        "degrees" => xf_num(xf_angle(t,xf_value(n,"v")?))?,
+        "radians" => xf_num(xf_angle(t,xf_value(n,"v")?,true))?,
+        _ => fail drawing_error("Unknown method")
+    }
+}
+
+priv fn xf_reverse(angle:f64,t:Xf) -> bool fails { DrawingError } {
+    let p = xf_turn(angle)?
+    let q = xf_direction(t,p)
+    if p.x.abs() > 1e-9 { p.x*q.x < 0.0 } else { p.y*q.y < 0.0 }
+}
+
+priv fn xf_attachment(a:f64,reverse:bool) -> f64 {
+    if a < 1.0 || a > 9.0 { return a }
+    let row = ((a-1.0)/3.0).floor()
+    let col = (a-1.0)%3.0
+    if reverse { row*3.0+(2.0-col)+1.0 } else { (2.0-row)*3.0+col+1.0 }
+}
+
+priv fn xf_text(p:std.json.DocNode,t:Xf,entity:bool) -> str fails { DrawingError } {
+    let ink = p.get("ink") ?? return "null"
+    let start = if entity { xf_at(ink,"start")? } else { xf_at(p,"start")? }
+    let angle = xf_value(p,"rotation")?
+    let reverse = xf_reverse(angle,t)?
+    let rotation = xf_degrees(t.rotate-angle+(if reverse { 180.0 } else { 0.0 }))
+    let u = xf_turn(angle)?
+    let v = xf_turn(rotation)?
+    let rel = GeoPoint { x:0.0,y:0.0 }
+    let swapped = false
+    if p.get("alignAt") is .Some(a) {
+        let d = scene_minus(xf_read(a)?,start)
+        rel = GeoPoint { x:d.x*u.x+d.y*u.y,y:-d.x*u.y+d.y*u.x }
+        if entity {
+            let align = cad_str(p,"align")
+            swapped = align == "aligned" || align == "fit" || (align == "right" && p.get("valign").is_none())
+        } else {
+            let align = cad_num(p,"align")
+            swapped = align == 3.0 || align == 5.0 || (align == 2.0 && cad_num(p,"valign") == 0.0)
+        }
+    }
+    let m = xf_point(t,start)
+    let s = if reverse {
+        let extent = xf_at(ink,"along")?
+        let along = if swapped { rel.x } else if cad_bool(p,"backward") { -(extent.x+extent.y) } else { extent.x+extent.y }
+        GeoPoint { x:m.x-along*v.x,y:m.y-along*v.y }
+    } else {
+        let extent = xf_at(ink,"up")?
+        let up = if cad_bool(p,"upsideDown") { -(extent.x+extent.y) } else { extent.x+extent.y }
+        GeoPoint { x:m.x+up*v.y,y:m.y-up*v.x }
+    }
+    let o = DxJson {}
+    o.put(if entity { "at" } else { "start" },xf_pair(s)?)
+    if entity { o.text("startFrom","file") }
+    if p.get("alignAt").is_some() {
+        o.put("alignAt",xf_pair(GeoPoint { x:s.x+rel.x*v.x-rel.y*v.y,y:s.y+rel.x*v.y+rel.y*v.x })?)
+    }
+    o.put("rotation",xf_num(rotation)?)
+    o.json()
+}
+
+// The host resolves handles, visibility and font-dependent paragraph
+// frames. Pass only visible model notes in sheet order, indexed by slot.
+priv fn xf_upright(n:std.json.DocNode,check:bool) -> str fails { DrawingError } {
+    if n.get("map").is_none() { return "[]" }
+    let map = cad_field(n,"map")
+    let a = cad_at(map,0)
+    let b = cad_at(map,1)
+    let px = cad_at(map,4)
+    let py = cad_at(map,5)
+    let det = a*a+b*b
+    if check {
+        if !det.is_finite() || det == 0.0 || !(1.0/det).is_finite() ||
+            !((a*px+b*py)/det).is_finite() || !((a*py-b*px)/det).is_finite() { return "false" }
+        for key in ["center","viewCenter"] {
+            let p = xf_at(n,key)?
+            if p.x.abs() >= 1e100 || p.y.abs() >= 1e100 { return "false" }
+        }
+        return "true"
+    }
+    let twist = xf_value(n,"twist")?
+    let notes = cad_field(n,"notes")
+    let it = notes.elems()
+    let index:u64 = 0
+    let turns:Vec<str> = []
+    while it.next(notes) is .Some(e) {
+        let slot = index
+        index += 1
+        let r = xf_value(e,"rotation")?
+        let turn = (r+twist)%360.0
+        let angle = if turn < 0.0 { turn+360.0 } else { turn }
+        if !(angle > 90.0+1e-9 && angle < 270.0+1e-9) { continue }
+        let p = if e.get("frame") is .Some(f) {
+            let at = xf_at(e,"at")?
+            let width = cad_num(e,"width")
+            let x = cad_at(f,0)+(if width == 0.0 { cad_at(f,2)-cad_at(f,0) } else { width })/2.0
+            let y = (cad_at(f,1)+cad_at(f,3))/2.0
+            scene_local(at,cad_turn(r),x,y)
+        } else {
+            if cad_bool(e,"backward") || cad_bool(e,"upsideDown") { continue }
+            let box = cad_field(e,"box")
+            let x = (cad_at(box,0)+cad_at(box,2))/2.0-px
+            let y = (cad_at(box,1)+cad_at(box,3))/2.0-py
+            GeoPoint { x:(a*x+b*y)/det,y:(a*y-b*x)/det }
+        }
+        turns.push("[$slot,{\"about\":${xf_pair(p)?},\"rotate\":180}]")
+    }
+    dx_array(turns)
+}
+
+priv fn xf_operation(op:u8,n:std.json.DocNode) -> str fails { DrawingError } {
+    match op {
+        1 | 2 | 3 | 4 => xf_prepare(n,op)?,
+        5 => xf_method(n,xf_ready(cad_field(n,"t"))?)?,
+        6 => xf_num(xf_attachment(xf_value(n,"attachment")?,cad_bool(n,"reverse")))?,
+        7 => if xf_reverse(xf_value(n,"angle")?,xf_ready(cad_field(n,"t"))?)? { "true" } else { "false" },
+        8 => xf_text(cad_field(n,"p"),xf_ready(cad_field(n,"t"))?,false)?,
+        9 => std.json.encode(edit_transform_problem(n)),
+        10 => {
+            if cad_bool(n,"identity") { return "null" }
+            let e = cad_field(n,"e")
+            xf_move(e,cad_str(e,"kind"),xf_ready(cad_field(n,"t"))?)?
+        },
+        11 => if xf_same(cad_field(n,"loop"),cad_field(n,"boundary"))? { "true" } else { "false" },
+        12 => xf_stretch(n,n)?,
+        13 => xf_plan(n)?,
+        14 | 15 => xf_upright(n,op == 14)?,
+        _ => fail drawing_error("Unknown transform")
+    }
+}
+
+@export("tsdraft_transform")
+pub fn transform_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len < 2 || input.len > 33554433 || out.len < 4 { return 0 }
+    let text = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates:.Reject }) ?? return 0
+    let result = xf_operation(input[0],doc.root()) catch { DrawingError { .. } => return 0 }
+    export_bytes("{\"value\":$result}",mut out)
+}

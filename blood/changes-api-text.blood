@@ -1,0 +1,136 @@
+namespace tsdraft
+
+priv fn ch_problem(message:str) -> str { "{\"problem\":${std.json.encode(message)}}" }
+
+// An unknown escape consumes just one UTF-16 code unit in the host.
+// Consuming half a surrogate pair can't be represented by a Blood str.
+priv fn ch_escapes(value:str) fails { DrawingError } {
+    let i=0u64
+    while i+1<value.len() {
+        if value.byte(i)=='\\' && value.byte(i+1)>=240 { fail drawing_error("Split surrogate in paragraph") }
+        i+=1
+    }
+}
+
+priv fn ch_value(before:str,change:std.json.DocNode,paragraph:bool,standalone:bool=false) -> (str,str) fails { DrawingError } {
+    if change.as_str() is .Some(value) {
+        if paragraph && (value.contains("\\f") || value.contains("\\F") || value.contains("\\p")) {
+            let reason=le_unheld(value,"the new value",true)
+            if !reason.is_empty() { return ("",move reason) }
+            if value.contains("\\p") && before.contains("\\p") { fail drawing_error("Retained paragraph properties") }
+            let log=LintLog { diagnostics:[] }
+            let (why,_)=lint_para_flags(value,mut log)
+            if !log.complete || (!why.is_empty() && (!standalone || value.contains("\\p"))) {
+                fail drawing_error("Needs file font codes")
+            }
+            if !why.is_empty() { return ("","the new value: $why") }
+            return (move value,"")
+        }
+    } else {
+        if paragraph { ch_escapes(before)? }
+        let pair=change.get("replace") ?? fail drawing_error("Expected a replacement")
+        if !pair.is_array() || pair.len()!=2 { fail drawing_error("Expected two strings") }
+        let from=(pair.at(0) ?? fail drawing_error("Missing text")).as_str() ?? fail drawing_error("Expected text")
+        if from.is_empty() || !(pair.at(1) ?? fail drawing_error("Missing replacement")).is_str() { fail drawing_error("Invalid replacement") }
+    }
+    le_value(before,change,paragraph)?
+}
+
+// Only a newly calculated start travels back as coordinates. A fitted
+// text or a text on the left of its baseline keeps the original pair.
+priv fn ch_place(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,value:str,h:f64) -> str fails { DrawingError } {
+    let align=cad_str(e,"align","left")
+    let valign=cad_str(e,"valign","baseline")
+    let width=cad_num(e,"widthFactor",1.0)
+    let height=h
+    let placed=DxJson {}
+    if align!="left" || valign!="baseline" {
+        if cad_bool(e,"backward") || cad_bool(e,"upsideDown") || e.get("alignAt").is_none() { return "null" }
+        let key=author_key(cad_str(e,"style"))
+        let pos=x.names.get_cloned("textStyles/$key") ?? return "null"
+        let style=le_node(cad_field(r,"textStyles"),pos)?
+        let (family,exact)=le_font(cad_str(style,"family",cad_str(style,"font")))?
+        if !exact { return "null" }
+        let anchor=cad_point(e,"alignAt")
+        if align=="aligned" || align=="fit" {
+            let unit=le_metrics(value,family,"left")?
+            if unit.approximate { return "null" }
+            let advance=unit.advances+unit.tail
+            let length=inspect_distance(anchor,cad_point(e,"stored"))
+            if align=="aligned" { height=length/(advance*width) }
+            else { width=length/(advance*height) }
+            if !(height>0.0 && width>0.0 && height.is_finite() && width.is_finite()) { return "null" }
+        } else {
+            let data=std.bytes.Bytes.new()
+            data.push_u64_le(0)
+            data.push_byte(match align { "center"=>1,"right"=>2,"middle"=>3,_=>0 })
+            data.push_byte(match valign { "top"=>1,"middle"=>2,"bottom"=>3,_=>0 })
+            for _ in 0..6 { data.push_byte(0) }
+            data.push_u64_le(height.to_bits())
+            data.push_u64_le(width.to_bits())
+            for _ in 0..5 { data.push_u64_le(0) }
+            let units=std.bytes.Bytes.new()
+            dwg_units(mut units,value,false)
+            data.push_bytes(units)
+            let result=[0u8;144]
+            text_layout(data,cad_face(cad_font(family)?),mut result)
+            if text_number(result,56)!=0.0 { return "null" }
+            let along=text_number(result,136)
+            let up=text_number(result,32)
+            let angle=cad_num(e,"rotation")*std.f64.PI/180.0
+            if angle.abs()>=800000.0 { fail drawing_error("Unknown rotation") }
+            let dir=cad_vector(angle)
+            let point=GeoPoint { x:anchor.x+along*dir.x-up*dir.y,y:anchor.y+along*dir.y+up*dir.x }
+            if !point.x.is_finite() || !point.y.is_finite() { return "null" }
+            placed.put("stored",ch_pair(point)?)
+        }
+    }
+    placed.put("height",ch_num(height)?)
+    placed.put("widthFactor",ch_num(width)?)
+    placed.json()
+}
+
+priv fn ch_line(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,value:str,height:f64) -> str fails { DrawingError } {
+    let out=DxJson {}
+    out.text("value",value)
+    out.put("height",ch_num(height)?)
+    out.put("placed",ch_place(r,x,e,value,height)?)
+    out.json()
+}
+
+priv fn ch_attributes(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,mut fonts:bool) -> (str,str) fails { DrawingError } {
+    if c.len()>EDIT_KEYS { fail drawing_error("Attribute change count") }
+    let list=cad_field(e,"attributes")
+    let tags:std.BTreeMap<str,(u64,std.json.DocElems)> = std.BTreeMap.new()
+    let it=list.elems()
+    for i in 0..list.len() {
+        let pos=it
+        let a=it.next(list) ?? break
+        let name=cad_str(a,"tag")
+        if !std.text.is_ascii(name) { fail drawing_error("Unicode tag folding") }
+        let key=name.ascii_upper_str()
+        let number=if tags.contains(key) { LE_GLOBAL } else { i }
+        tags.insert(move key,(number,pos))
+    }
+    let patches:Vec<str> = []
+    let left=8388608u64
+    for m in edit_members(c) {
+        if !std.text.is_ascii(m.key) { fail drawing_error("Unicode tag folding") }
+        let tag=std.json.encode(m.key)
+        let (i,pos)=tags.get_cloned(m.key.ascii_upper_str()) ?? return ("","the insert holds no attribute of the tag $tag")
+        if i==LE_GLOBAL { return ("","the insert holds two attributes of the tag $tag") }
+        let a=le_node(list,pos)?
+        let cost=a.raw_bytes().len+4096
+        if cost>left { fail drawing_error("Attribute work limit") }
+        left-=cost
+        let cursor=m.cursor
+        let change=(cursor.next(c) ?? fail drawing_error("Missing change")).value
+        fonts=true
+        let paragraph=a.get("paragraph").is_some()
+        let (value,why)=ch_value(cad_str(a,"value"),change,paragraph)?
+        if !why.is_empty() { return ("","the attribute ${tag}: $why") }
+        let patch=if paragraph { "{\"value\":${std.json.encode(value)}}" } else { ch_line(r,x,a,value,cad_num(a,"height"))? }
+        patches.push("[$i,$patch]")
+    }
+    (dx_array(patches),"")
+}

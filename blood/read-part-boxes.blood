@@ -94,6 +94,9 @@ pub struct ReadBoxes {
     styles: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
     dimensions: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
     widest: ReadStyle = ReadStyle {}
+    // A public filter sees finished positions and decoded edges. Import passes
+    // may still lack these, and defer anonymous dimension/table pictures.
+    finished: bool = false
     late_leader_blocks: bool = false
     fields: std.BTreeMap<str,u64> = std.BTreeMap.new()
     names: std.BTreeMap<str,u64> = std.BTreeMap.new()
@@ -102,8 +105,13 @@ pub struct ReadBoxes {
     keys: Vec<str> = []
 }
 
-priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str]) -> ReadBoxes fails { DrawingError } {
-    let index = ReadBoxes {}
+priv fn read_box_key(handle: str, finished: bool) -> str {
+    if finished && dx_handle(handle).is_empty() { return "" }
+    dx_key(handle)
+}
+
+priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str], finished: bool = false) -> ReadBoxes fails { DrawingError } {
+    let index = ReadBoxes { finished }
     for raw in styles {
         let doc = read_json(raw)?
         let t = doc.root()
@@ -133,10 +141,10 @@ priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str]) -> ReadBoxes
         let n = doc.root()
         let key = author_key(cad_str(n,"name"))
         index.keys.push(key.clone())
-        if dx_picture(key.ascii_upper_str()) { continue }
+        if !finished && dx_picture(key.ascii_upper_str()) { continue }
         let id = if index.names.contains(key) { blocks.len() } else { i }
         index.names.insert(move key,id)
-        let handle = dx_key(cad_str(n,"handle"))
+        let handle = read_box_key(cad_str(n,"handle"),finished)
         if !handle.is_empty() && !index.handles.contains(handle) { index.handles.insert(move handle,i) }
     }
     index
@@ -192,7 +200,7 @@ priv fn read_columns(e: std.json.DocNode, length: f64) -> f64 {
 
 pub fn ReadBoxes.block(mut index: ReadBoxes, blocks: [str], name: str, handle: str, depth: u64) -> ReadBlockBox fails { DrawingError } {
     let key = author_key(name)
-    let i = index.handles.get_cloned(dx_key(handle)) ?? blocks.len()
+    let i = index.handles.get_cloned(read_box_key(handle,index.finished)) ?? blocks.len()
     if i == blocks.len() || (!name.is_empty() && index.keys[i] != key) {
         i = index.names.get_cloned(key) ?? blocks.len()
     }
@@ -282,6 +290,33 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
         }
         "solid" | "wipeout" => { b.points(cad_field(e,"points")) }
         "ole-frame" => { b.points(cad_field(e,"corners")) }
+        "3dsolid" | "region" | "body" => {
+            if !index.finished { return ReadBox { unknown:true } }
+            let list = cad_field(e,"edges")
+            let it = list.elems()
+            while it.next(list) is .Some(edge) {
+                match cad_str(edge,"kind") {
+                    "line" => { b.at(edge,"from"); b.at(edge,"to") }
+                    "ellipse" => {
+                        let axis = cad_field(edge,"majorAxis")
+                        let x = cad_at(axis,0).abs()
+                        let y = cad_at(axis,1).abs()
+                        let z = cad_at(axis,2).abs()
+                        let m = x.max(y).max(z)
+                        let radius = 0.0
+                        if m > 0.0 {
+                            let a = x/m
+                            let c = y/m
+                            let d = z/m
+                            let sum = a*a+c*c
+                            radius = (sum+(d*d-((sum-a*a)-c*c))).sqrt()*m
+                        }
+                        b.at(edge,"center",radius)
+                    }
+                    _ => { b.points(cad_field(edge,"controlPoints")) }
+                }
+            }
+        }
         "hatch" => {
             let loops = cad_field(e,"loops")
             let it = loops.elems()
@@ -313,7 +348,7 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
             // computes justified starts from font widths. At that point
             // the text still starts at its alignment point. Block bounds
             // use the finished first pass and include the computed start.
-            if depth != 0 || kind != "text" || cad_str(e,"startFrom") != "widths" { b.at(e,"at",pad) }
+            if index.finished || depth != 0 || kind != "text" || cad_str(e,"startFrom") != "widths" { b.at(e,"at",pad) }
         }
         "insert" => {
             let block = index.block(blocks,cad_str(e,"block"),cad_str(e,"blockHandle"),depth)?
@@ -322,7 +357,7 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
             let it = attrs.elems()
             while it.next(attrs) is .Some(a) {
                 let radius = index.reach(a,lint_units16(cad_str(a,"value")).to_f64())
-                if depth != 0 || cad_str(a,"startFrom") != "widths" { b.at(a,"at",radius) }
+                if index.finished || depth != 0 || cad_str(a,"startFrom") != "widths" { b.at(a,"at",radius) }
                 b.at(a,"stored",radius)
             }
         }

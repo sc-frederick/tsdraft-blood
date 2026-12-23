@@ -1,0 +1,124 @@
+namespace tsdraft
+
+priv struct ChSize {
+    wide:f64=0.0
+    bottom:f64=0.0
+    above:f64=0.0
+    problem:str=""
+}
+
+priv struct ChShift {
+    x:f64=0.0
+    y:f64=0.0
+    base_x:f64=0.0
+    base_y:f64=0.0
+    problem:str=""
+}
+
+priv fn ch_size(r:std.json.DocNode,x:LeIndex,name:str,value:str,h:f64,width:f64,attachment:f64) -> ChSize fails { DrawingError } {
+    let pos=x.names.get_cloned("textStyles/${author_key(name)}") ?? return ChSize { problem:"its note's font, ${std.json.encode(name)}, is not one tsdraft measures" }
+    let style=le_node(cad_field(r,"textStyles"),pos)?
+    let named=cad_str(style,"family",cad_str(style,"font"))
+    let (family,exact)=le_font(named)?
+    if !exact { return ChSize { problem:"its note's font, ${std.json.encode(named)}, is not one tsdraft measures" } }
+    let s=CadStyle { name:name.clone(),handle:"",face:0,font:cad_font(family)?.index,
+        width:cad_num(style,"widthFactor",1.0),slant:cad_num(style,"oblique") }
+    if h<1e-6 || h>1e15 || s.width<=0.0 || s.width>1e6 || s.slant.abs()>85.0 { fail drawing_error("Unmeasurable note") }
+    // The DXF layout rounds its inputs as the writer does. Only reuse it
+    // when that preserves the exact dimensions of this live read.
+    if cad_round(h)!=h || cad_round(s.width)!=s.width || cad_round(s.slant)!=s.slant || cad_round(width)!=width {
+        fail drawing_error("Note dimensions require full precision")
+    }
+    let layout=cad_layout(s,value,CadNote { height:h,width:width.max(0.0) })?
+    if lay_number(layout.bytes,4)!=0.0 { return ChSize { problem:"its note holds a code or a character whose size tsdraft estimates" } }
+    let bottom=layout.frame.low.y
+    let line=h+(layout.baseline-bottom).max(0.0)
+    let above=if attachment==1.0 { line/2.0 } else if attachment==2.0 { -bottom/2.0 }
+        else if attachment==3.0 { -bottom-line/2.0 } else if attachment==4.0 { -bottom }
+        else if attachment==5.0 { -layout.baseline+0.2*h } else if attachment==6.0 || attachment==8.0 { 1.2*h }
+        else if attachment==7.0 { line } else { 0.0 }
+    ChSize { wide:layout.widest,bottom,above }
+}
+
+priv fn ch_attachment(e:std.json.DocNode) -> f64 {
+    let right=!cad_bool(e,"vertical") && cad_point(e,"direction").x>=0.0
+    cad_num(cad_field(e,"attachments"),if right { "left" } else { "right" },-1.0)
+}
+
+// A change preserves the landing and moves the note by the difference
+// between the two layouts. A left landing moves the content base too.
+priv fn ch_shift(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,value:str,h:f64,width:f64,style:str) -> ChShift fails { DrawingError } {
+    let old=cad_str(e,"text")
+    let height=cad_num(e,"textHeight")
+    let span=cad_num(e,"width")
+    if (old==value && h==height && span==width) || cad_count(e,"roots")==0 { return ChShift {} }
+    let east=cad_point(e,"direction").x>=0.0
+    let vertical=cad_bool(e,"vertical")
+    let point=cad_num(e,"textAttachment")
+    if vertical && point!=1.0 && point!=2.0 {
+        let side=if east { "above" } else { "below" }
+        return ChShift { problem:"its note $side its landing is held by its attachment point ${model_number(point)}, by which tsdraft does not place one yet" }
+    }
+    if !vertical && point!=(if east { 1.0 } else { 3.0 }) {
+        let side=if east { "right" } else { "left" }
+        return ChShift { problem:"its note on the $side is held by its attachment point ${model_number(point)}, by which tsdraft does not place one yet" }
+    }
+    let a=ch_attachment(e)
+    if !vertical && !lint_int(a,0.0,8.0) { return ChShift { problem:"its landing meets its note at ${model_number(a)}, which tsdraft does not place a note by" } }
+    let was=ch_size(r,x,cad_str(e,"textStyle"),old,height,span,a)?
+    if !was.problem.is_empty() { return ChShift { problem:was.problem } }
+    let now=ch_size(r,x,style,value,h,width,a)?
+    if !now.problem.is_empty() { return ChShift { problem:now.problem } }
+    let wider=now.wide-was.wide
+    let lower=now.bottom-was.bottom
+    if vertical {
+        return ChShift { x:if point==1.0 { -wider/2.0 } else { 0.0 },y:if east { -lower } else { 0.0 },base_y:if east { 0.0 } else { lower } }
+    }
+    ChShift { y:now.above-was.above,base_x:if east { 0.0 } else { -wider } }
+}
+
+priv fn ch_placement(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode) -> str fails { DrawingError } {
+    let p=ch_shift(r,x,e,cad_str(c,"text"),cad_num(c,"textHeight"),cad_num(c,"width"),cad_str(c,"textStyle"))?
+    if !p.problem.is_empty() { return std.json.encode(p.problem) }
+    let shift=ch_pair(GeoPoint { x:p.x,y:p.y })?
+    let base=ch_pair(GeoPoint { x:p.base_x,y:p.base_y })?
+    "{\"shift\":$shift,\"baseShift\":$base}"
+}
+
+priv fn ch_note(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,mut fonts:bool) -> (str,str) fails { DrawingError } {
+    let issue=le_note(e)
+    if !issue.is_empty() { return ("","its note is not changed: $issue") }
+    let text=cad_str(e,"text")
+    if c.get("text") is .Some(t) {
+        fonts=true
+        let (made,why)=ch_value(text,t,true)?
+        if !why.is_empty() { return ("",move why) }
+        text=if t.is_str() && ch_attachment(e)==8.0 && !made.starts_with("\\L") { "\\L$made" } else { move made }
+    }
+    if text.is_empty() { return ("","a note is not left empty: erase the multileader instead") }
+    let count=lint_units16(text)
+    if count>65534 { return ("","its note would hold $count characters, past the most, 65534") }
+    let tokens:Vec<LeToken> = []
+    ch_escapes(text)?
+    let reads=le_paragraph(text,mut tokens,false)?
+    let longest=0u64
+    let line=0u64
+    for ch in reads.chars() {
+        if ch==10 { line=0; continue }
+        line+=if ch>65535 { 2 } else { 1 }
+        if line>longest { longest=line }
+    }
+    if longest>5000 { return ("","a line of its note would hold $longest characters, past the most, 5000: break it with \\P") }
+    let h=cad_num(c,"height",cad_num(e,"textHeight"))
+    let width=cad_num(c,"width",cad_num(e,"width"))
+    let p=ch_shift(r,x,e,text,h,width,cad_str(e,"textStyle"))?
+    let out=DxJson {}
+    out.text("text",text)
+    out.put("textHeight",ch_num(h)?)
+    out.put("width",ch_num(width)?)
+    if p.problem.is_empty() {
+        let at=cad_point(e,"textAt")
+        out.put("textAt",ch_pair(GeoPoint { x:at.x+p.x,y:at.y+p.y })?)
+    }
+    (out.json(),"")
+}

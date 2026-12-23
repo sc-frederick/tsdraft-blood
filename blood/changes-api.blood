@@ -1,0 +1,170 @@
+// Only the fields a particular operation reads cross the ABI. For a live
+// entity, return just the changes, keeping untouched objects in the host.
+namespace tsdraft
+
+priv fn ch_num(n:f64) -> str fails { DrawingError } {
+    if !n.is_finite() { fail drawing_error("Nonfinite change") }
+    let out=""
+    def_push(mut out,n)
+    out
+}
+
+priv fn ch_pair(p:GeoPoint) -> str fails { DrawingError } {
+    "[${ch_num(p.x)?},${ch_num(p.y)?}]"
+}
+
+priv fn ch_index(r:std.json.DocNode) -> LeIndex fails { DrawingError } {
+    let x=LeIndex {}
+    for table in ["layers","linetypes","textStyles"] {
+        let list=r.get(table) ?? continue
+        if !list.is_array() || list.len()>100000 { fail drawing_error("Invalid name table") }
+        let it=list.elems()
+        for i in 0..list.len() {
+            let pos=it
+            let row=it.next(list) ?? break
+            let key="$table/${author_key(cad_str(row,"name"))}"
+            if x.names.contains(key) { continue }
+            x.counts.insert(key.clone(),i)
+            x.names.insert(move key,pos)
+        }
+    }
+    move x
+}
+
+priv fn ch_copy(mut o:DxJson,n:std.json.DocNode,key:str) {
+    if n.get(key) is .Some(v) { o.put(key,standard_raw(v)) }
+}
+
+priv fn ch_pen(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,layer:bool) -> str fails { DrawingError } {
+    let out=DxJson {}
+    if layer {
+        for key in ["on","frozen","locked","plot"] { ch_copy(mut out,c,key) }
+    } else if c.get("layer").is_some() { out.text("layer",pv_named(r,x,"layers",cad_str(c,"layer"))?) }
+    if c.get("trueColor").is_some() {
+        let rgb=cad_num(c,"trueColor")
+        if !lint_int(rgb,0.0,16777215.0) { fail drawing_error("Invalid true color") }
+        out.num("color",dw_nearest(rgb.to_u64()))
+        ch_copy(mut out,c,"trueColor")
+    } else if c.get("color").is_some() {
+        if layer || cad_num(c,"color")!=256.0 { ch_copy(mut out,c,"color") }
+    } else {
+        if !layer { ch_copy(mut out,e,"color") }
+        ch_copy(mut out,e,"trueColor")
+        if !layer { ch_copy(mut out,e,"colorBook") }
+    }
+    if c.get("linetype").is_some() {
+        let name=pv_named(r,x,"linetypes",cad_str(c,"linetype"))?
+        if layer || name!="ByLayer" { out.text("linetype",name) }
+    } else if !layer && cad_str(e,"linetype")!="ByLayer" { ch_copy(mut out,e,"linetype") }
+    if c.get("lineweight") is .Some(w) {
+        let choice=w.as_str() ?? ""
+        if choice=="Default" { out.put("lineweight","-3") }
+        else if !layer && choice=="ByBlock" { out.put("lineweight","-2") }
+        else if layer || choice!="ByLayer" { out.put("lineweight",standard_raw(w)) }
+    } else if !layer && cad_str(e,"lineweight")!="ByLayer" { ch_copy(mut out,e,"lineweight") }
+    if !layer {
+        let from=if c.get("linetypeScale").is_some() { c } else { e }
+        if cad_num(from,"linetypeScale",1.0)!=1.0 { ch_copy(mut out,from,"linetypeScale") }
+    }
+    out.json()
+}
+
+priv fn ch_entity(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,mut fonts:bool) -> str fails { DrawingError } {
+    let out=DxJson {}
+    out.put("pen",ch_pen(r,x,e,c,false)?)
+    let kind=cad_str(e,"kind")
+    let text=c.get("text").is_some()
+    let height=c.get("height").is_some()
+    let width=c.get("width").is_some()
+    if kind=="multileader" && (text || height || width) {
+        let (patch,why)=ch_note(r,x,e,c,mut fonts)?
+        if !why.is_empty() { return ch_problem(why) }
+        out.put("note",patch)
+    } else if text || height {
+        if kind!="text" && kind!="mtext" {
+            let field=if text { "a text" } else { "a height" }
+            return ch_problem("$field is changed only of a text, paragraph text or a multileader's note, and this is a $kind")
+        }
+        let value=cad_str(e,"value")
+        if c.get("text") is .Some(t) {
+            fonts=kind=="mtext"
+            let (made,why)=ch_value(value,t,kind=="mtext")?
+            if !why.is_empty() { return ch_problem(why) }
+            value=move made
+        }
+        let h=cad_num(c,"height",cad_num(e,"height"))
+        if kind=="text" { out.put("line",ch_line(r,x,e,value,h)?) }
+        else {
+            if text { out.text("value",value) }
+            out.put("height",ch_num(h)?)
+        }
+    }
+    if width && kind!="multileader" {
+        if kind!="mtext" { return ch_problem("a width is changed only of paragraph text or a multileader's note, and this is a $kind") }
+        ch_copy(mut out,c,"width")
+    }
+    if c.get("boxHeight").is_some() {
+        if kind!="multileader" || e.get("block").is_some() || cad_str(e,"text").is_empty() {
+            let what=if kind=="multileader" { "one with none" } else { "a $kind" }
+            return ch_problem("a note box is fitted only of a multileader with a note, and this is $what")
+        }
+        out.flag("clearBox",true)
+    }
+    if c.get("attributes") is .Some(changes) {
+        if kind!="insert" { return ch_problem("attributes are changed only of an insert, and this is a $kind") }
+        let (updates,why)=ch_attributes(r,x,e,changes,mut fonts)?
+        if !why.is_empty() { return ch_problem(why) }
+        out.put("updates",updates)
+    }
+    out.json()
+}
+
+priv fn ch_answer(r:std.json.DocNode,mut fonts:bool) -> str fails { DrawingError } {
+    let op=cad_str(r,"op")
+    let e=cad_field(r,"e")
+    let c=cad_field(r,"c")
+    let x=ch_index(r)?
+    match op {
+        "layerNamed" | "linetypeNamed" => {
+            let key=author_key(cad_str(r,"name"))
+            let table=if op=="layerNamed" { "layers" } else { "linetypes" }
+            if table=="linetypes" && (key=="bylayer" || key=="byblock") {
+                return std.json.encode(pv_named(r,x,table,cad_str(r,"name"))?)
+            }
+            let i=x.counts.get_cloned("$table/$key") ?? return "null"
+            "$i"
+        }
+        "attributeNamed" => std.json.encode("The attribute ${std.json.encode(cad_str(r,"tag"))} of ${cad_str(r,"handle")}"),
+        "storedLength" => "${dwg_stored_length(cad_str(r,"value"))}",
+        "paragraphReads" => {
+            let value=cad_str(r,"value")
+            ch_escapes(value)?
+            let tokens:Vec<LeToken> = []
+            std.json.encode(le_paragraph(value,mut tokens,false)?)
+        }
+        "changedParagraph" => {
+            let (value,why)=ch_value(cad_str(r,"value"),c,true,true)?
+            if why.is_empty() { std.json.encode(value) } else { ch_problem(why) }
+        }
+        "placedText" => ch_place(r,x,e,cad_str(r,"value"),cad_num(r,"height"))?,
+        "storedStartProblem" => {
+            let why=le_stored(r,x,e,cad_str(r,"what"),cad_bool(r,"attribute"),cad_str(c,"value"),cad_num(c,"height"))?
+            if why.is_empty() { "null" } else { std.json.encode(why) }
+        }
+        "changedViewport" => pv_view(e,c,r,x)?,
+        "changedLayer" => ch_pen(r,x,e,c,true)?,
+        "changedEntity" => ch_entity(r,x,e,c,mut fonts)?,
+        "notePlacement" => ch_placement(r,x,e,c)?,
+        _ => fail drawing_error("Unknown edit operation")
+    }
+}
+
+@export("tsdraft_changes")
+pub fn changes_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len>8388608 || out.len<4 { return 0 }
+    let doc=std.json.Doc.parse_bytes_with(input,std.json.ParseOptions { max_depth:16,surrogates:.Reject }) ?? return 0
+    let fonts=false
+    let result=ch_answer(doc.root(),mut fonts) ?? return 0
+    let cache=if fonts { ",\"fileFonts\":true" } else { "" }
+    export_bytes("{\"value\":$result$cache}",mut out)
+}

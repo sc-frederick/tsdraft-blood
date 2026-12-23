@@ -1,0 +1,184 @@
+namespace tsdraft
+
+priv struct RaAddition {
+    id:str
+    kind:str
+    space:str
+    slot:u64
+}
+
+// Assign ids before case folding. Repeated exact ids keep the position
+// of the first occurrence, and the object supplied by the last.
+priv fn ra_ids(n:std.json.DocNode) -> Vec<RaAddition> fails { DrawingError } {
+    let out:Vec<RaAddition> = []
+    let slots:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let groups=cad_field(n,"groups")
+    let it=groups.elems()
+    let budget=33554432u64
+    while it.next(groups) is .Some(group) {
+        let space=cad_str(group,"space")
+        let list=cad_field(group,"items")
+        let each=list.elems()
+        let i=0u64
+        while each.next(list) is .Some(item) {
+            let id=rw_dxf_id(item,i,space)
+            let cost=id.len()+space.len()+32
+            if cost>budget { fail drawing_error("Too many addition ids") }
+            budget-=cost
+            let kind=match cad_str(item,"kind") {
+                "paragraph"=>"mtext","leader"=>"multileader","linear-dimension" | "aligned-dimension"=>"dimension",
+                "radius-dimension" | "diameter-dimension" | "jogged-radius-dimension"=>"radial-dimension",
+                _=>cad_str(item,"kind")
+            }
+            let slot=slots.get_cloned(id) ?? out.len()
+            let a=RaAddition { id:id.clone(),slot:ra_ref(item)?,kind,space:space.clone() }
+            if slot==out.len() { slots.insert(id.clone(),slot); out.push(move a) }
+            else { out[slot]=move a }
+            i+=1
+        }
+    }
+    move out
+}
+
+priv fn ra_issue(rule:str,record:std.json.DocNode,name:str) -> str {
+    let id=cad_str(record,"id")
+    let h=le_handle(record)
+    let message=match rule {
+        "edit-only"=>"The addition $id of the edit $name, $h, is not in what the edit's read keeps: read the part of the file that holds it",
+        "edit-mark-erased"=>"The addition $id of the edit $name was $h, which a person erased. Give the addition another id",
+        _=>"The addition $id of the edit $name is $h, which a person changed. Erase $h in this edit, or give the addition another id"
+    }
+    let o=DxJson {}
+    o.text("rule",rule)
+    o.text("id",id)
+    o.text("handle",h)
+    o.text("message",message)
+    o.json()
+}
+
+@derive(Copy)
+priv struct RaPlace {
+    space:std.json.DocElems
+    entity:std.json.DocElems
+    index:u64
+}
+
+priv fn ra_replace(n:std.json.DocNode) -> str fails { DrawingError } {
+    let name=cad_str(n,"name")
+    let spaces=cad_field(n,"spaces")
+    let each=spaces.elems()
+    let locations:std.BTreeMap<str,RaPlace> = std.BTreeMap.new()
+    loop {
+        let space=each
+        let s=each.next(spaces) ?? break
+        let list=cad_field(s,"items")
+        let it=list.elems()
+        let index=0u64
+        loop {
+            let entity=it
+            let e=it.next(list) ?? break
+            if e.get("handle").is_some() { locations.insert(le_handle(e),RaPlace { space,entity,index }) }
+            index+=1
+        }
+    }
+    let ids=ra_ids(n)?
+    let folded:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for i in 0..ids.len() { folded.insert(ra_ascii(ids[i].id)?.ascii_lower_str(),i) }
+    let skip:std.BTreeSet<str> = std.BTreeSet.new()
+    let erased=cad_field(n,"erased")
+    let drops=erased.elems()
+    while drops.next(erased) is .Some(h) { let _=skip.insert(dx_key(h.as_str() ?? "")) }
+    let reuse:Vec<str> = []
+    let erase:Vec<str> = []
+    let places:Vec<str> = []
+    let problems:Vec<str> = []
+    let changed:Vec<str> = []
+    let budget=67108864u64
+    let records=cad_field(n,"previous")
+    let old=records.elems()
+    while old.next(records) is .Some(record) {
+        let id=cad_str(record,"id")
+        if id.starts_with("@") && !edit_place_id(id) { continue }
+        let h=le_handle(record)
+        if !skip.insert(h.clone()) { continue }
+        let key=ra_ascii(id)?.ascii_lower_str()
+        let next=folded.get_cloned(key)
+        let .Some(at)=locations.get_cloned(h) else {
+            if cad_bool(n,"only") { ra_row(mut problems,mut budget,ra_issue("edit-only",record,name))? }
+            else if next.is_some() { ra_row(mut problems,mut budget,ra_issue("edit-mark-erased",record,name))? }
+            continue
+        }
+        let s=le_node(spaces,at.space)?
+        let e=le_node(cad_field(s,"items"),at.entity)?
+        let mark=cad_field(e,"mark")
+        if e.get("mark").is_none() || cad_str(mark,"name")!=name || ra_ascii(cad_str(mark,"id"))?.ascii_lower_str()!=key || !ra_unchanged(e)? {
+            if next.is_some() { ra_row(mut problems,mut budget,ra_issue("edit-mark-changed",record,name))? }
+            continue
+        }
+        let space=cad_str(s,"space")
+        if next is .Some(i) {
+            if ids[i].kind==cad_str(e,"kind") && author_key(ids[i].space)==author_key(space) {
+                ra_row(mut reuse,mut budget,ra_pair(key,h))?
+                let place=DxJson {}
+                place.text("space",space)
+                place.num("index",at.index.to_f64())
+                ra_row(mut places,mut budget,"[${std.json.encode(h)},${place.json()}]")?
+                continue
+            }
+            ra_row(mut changed,mut budget,std.json.encode(id))?
+        }
+        ra_row(mut erase,mut budget,std.json.encode(h))?
+    }
+    let o=DxJson {}
+    o.array("reuse",reuse)
+    o.array("erase",erase)
+    o.array("places",places)
+    o.array("problems",problems)
+    o.array("kindChanged",changed)
+    o.json()
+}
+
+priv fn ra_additions(n:std.json.DocNode,op:str) -> str fails { DrawingError } {
+    if op=="place" {
+        let i=model_number(cad_num(n,"index"))
+        if n.get("layout").is_none() { return std.json.encode("@model/$i") }
+        return std.json.encode("@layout/${cad_str(n,"layout")}/$i")
+    }
+    if op=="replace" { return ra_replace(n)? }
+    if op=="ids" {
+        let rows:Vec<str> = []
+        let budget=67108864u64
+        for a in ra_ids(n)? { ra_row(mut rows,mut budget,"[${std.json.encode(a.id)},${a.slot}]")? }
+        return dx_array(rows)
+    }
+    if op=="with" {
+        let handles:Vec<str> = []
+        for key in ["erase","reuse"] {
+            let list=cad_field(n,key)
+            let it=list.elems()
+            while it.next(list) is .Some(h) { handles.push(h.as_str() ?? fail drawing_error("Expected handle")) }
+        }
+        if handles.is_empty() { return "null" }
+        return "{\"kind\":\"erase\",\"handles\":${std.json.encode(handles)}}"
+    }
+    // Only list lengths are needed to test whether anything is written.
+    let lengths=cad_field(n,"lengths")
+    let it=lengths.elems()
+    while it.next(lengths) is .Some(count) {
+        if (count.as_u64() ?? 0)>0 { return std.json.encode(op=="writes") }
+    }
+    if op=="nothing" { return "true" }
+    let history=cad_field(n,"history")
+    let edits=history.elems()
+    let name=cad_str(n,"name")
+    let i=0u64
+    while edits.next(history) is .Some(r) {
+        if cad_str(r,"name")==name {
+            let added=cad_num(r,"size")>0.0
+            if op=="prior" { return if added { "$i" } else { "null" } }
+            if added { return "true" }
+        }
+        i+=1
+    }
+    if op=="prior" { "null" } else { "false" }
+}
