@@ -60,7 +60,6 @@ priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex
         index.edges.push([])
         index.extent_cost.push(1 + n.raw_bytes().len / 16)
         index.bases.push(lint_point(n, "base"))
-        index.translations.push(!index.names.contains("unsafe/${k.key}"))
         let cost: u64 = 0
         let definitions: Vec<LintAttribute> = []
         let tags: Vec<str> = []
@@ -168,13 +167,11 @@ priv fn lint_insert(n: std.json.DocNode, at: LintAt, parent: Option<u64>, named:
     let placed = index.ids.get_cloned("block/${k.key}")
     if placed is .Some(id) {
         let scale = lint_insert_scale(n)
-        let translation = sound && scale.x == 1.0 && scale.y == 1.0 && lint_num(n,"rotation",0.0) == 0.0
         if parent is .Some(from) {
             index.edges[from].push(id)
-            if !translation { index.translations[from] = false }
         } else {
-            index.placed.push(id)
-            if !translation { index.translations[id] = false }
+            let matrix = lint_walk_matrix(n,index.bases[id])
+            index.placed.push(LintPlacement { id, matrix, sheet: index.sheet, entity: at.entity ?? 0 })
         }
         if at.field.is_empty() && id < index.boxes.len() {
             lint_insert_bounds(n, id, mut index)
@@ -245,11 +242,10 @@ priv fn lint_insert(n: std.json.DocNode, at: LintAt, parent: Option<u64>, named:
 // Finish a depth-first walk using explicit frames, then visit the transpose
 // in reverse finish order. Only vertices in the same component can occur
 // on a path back to the root. Long acyclic chains stay linear.
-priv fn lint_components(index: LintIndex, mut flat: Vec<bool>) -> Vec<u64> {
+priv fn lint_components(index: LintIndex, mut order: Vec<u64>) -> Vec<u64> {
     let count = index.blocks.len()
     let seen: Vec<bool> = Vec.filled(count,false)
     let reverse: Vec<Vec<u64>> = []
-    let order: Vec<u64> = []
     for _ in index.blocks { reverse.push([]) }
     let stack: Vec<(u64,u64)> = []
     for start in 0..count {
@@ -281,24 +277,13 @@ priv fn lint_components(index: LintIndex, mut flat: Vec<bool>) -> Vec<u64> {
             }
         }
     }
-    // The reference boxer caches the box of each acyclic block. Pure
-    // translations of finite drawing coordinates cannot lose precision in a
-    // scale product, even if the graph describes exponentially many inserts.
-    for v in order {
-        if !index.translations[v] { continue }
-        flat[v] = for child in index.edges[v] {
-            if groups[v] == groups[child] || !flat[child] { break false }
-        } else { true }
-    }
     groups
 }
 
 // A breadth-first search gives the reference's shortest path, including
 // tie-breaking by insert order. Charge every edge before following it.
 // A generation number avoids clearing a block-sized array at every root.
-priv fn lint_cycles(index: LintIndex, mut log: LintLog) {
-    let flat: Vec<bool> = Vec.filled(index.blocks.len(),false)
-    let groups = lint_components(index,mut flat)
+priv fn lint_cycles(index: LintIndex, groups: [u64], counts: [u64], mut log: LintLog) {
     let seen: Vec<u64> = []
     let parent: Vec<u64> = []
     for _ in index.blocks { seen.push(0); parent.push(0) }
@@ -340,10 +325,10 @@ priv fn lint_cycles(index: LintIndex, mut log: LintLog) {
             i += 1
         }
     }
-    // Charge expanded walks only where a cached flat box is not proven
-    // safe. Skip an edge back to a currently open ancestor.
+    // Counts of zero mark placements through cycles. Keep the explicit
+    // guard on those walks, skipping edges back to open ancestors.
     let stack: Vec<u64> = []
-    for v in index.placed { if !flat[v] { stack.push(v) } }
+    for p in index.placed { if counts[p.id] == 0 { stack.push(p.id) } }
     let count = index.blocks.len()
     let open: Vec<bool> = Vec.filled(count, false)
     loop {
@@ -385,14 +370,21 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
     lint_entities(root, "", "", .None, mut index, mut log)
     if !log.complete { return }
     if root.get("layouts") is .Some(list) { lint_layouts(root, list, mut index, mut log) }
+    if !log.complete { return }
+    let order: Vec<u64> = []
+    let groups = lint_components(index,mut order)
+    let counts = lint_walk_counts(index,order,groups)
+    index.stopped = lint_walk_limit(root,index,order,counts) catch {
+        DrawingError { .. } => { log.complete = false; return }
+    }
+    if !index.stopped.is_empty() { return }
     for name in index.xrefs {
         let key = rule_name(name, mut log).key
         if !index.names.contains("placed/$key") {
             lint_warn(mut log, LintAt { field: "xref", name: name.clone(), prefix: "Xref ${std.json.encode(name)}: " }, "xref", RULE_XREF_UNPLACED)
         }
     }
-    if log.complete { lint_cycles(index, mut log) }
-    if log.complete { lint_shape_warnings(index, mut log) }
+    if log.complete { lint_cycles(index, groups, counts, mut log) }
 }
 
 priv struct LintAttribute {

@@ -1,0 +1,144 @@
+// Read the actual written file with the same scope as the edit. Check
+// semantics, structure, unchanged spans, and lint independently.
+namespace tsdraft
+
+priv fn ea_fields(space:std.json.DocNode) -> bool {
+    let list=cad_field(space,"entities")
+    let it=list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind")=="mtext" && e.get("fieldText").is_some() { return true }
+    }
+    false
+}
+
+priv fn ea_options(r:std.json.DocNode,a:std.json.DocNode,edited:std.json.DocNode) -> str {
+    let o=DxJson {}
+    o.flag("geometry",true)
+    if a.get("only") is .Some(only) { o.put("only",standard_raw(only)) }
+    let fields=ea_fields(cad_field(r,"model"))
+    let held:std.BTreeSet<str> = std.BTreeSet.new()
+    for key in ["layouts","blocks"] {
+        let spaces=cad_field(r,key)
+        let it=spaces.elems()
+        while it.next(spaces) is .Some(s) {
+            if !fields && ea_fields(s) { fields=true }
+            if key=="blocks" && s.get("handle").is_some() { let _=held.insert(le_handle(s)) }
+        }
+    }
+    o.flag("fieldText",fields)
+    let apart:Vec<str> = []
+    let blocks=cad_field(edited,"blocks")
+    let it=blocks.elems()
+    while it.next(blocks) is .Some(b) {
+        if apart.len()>=6000 { break }
+        if b.get("handle").is_some() && !held.contains(le_handle(b)) { apart.push(le_handle(b)) }
+    }
+    if !apart.is_empty() { o.put("blocks",std.json.encode(apart)) }
+    o.json()
+}
+
+priv fn ea_check(name:str,problems:Vec<str>,own:u64=LE_GLOBAL,omitted:Vec<str> = []) -> str {
+    let o=DxJson {}
+    o.text("check",name)
+    o.flag("passed",problems.is_empty())
+    let first:Vec<str> = []
+    for i in 0..problems.len() { if i==50 { break }; first.push(problems[i].clone()) }
+    o.put("problems",std.json.encode(first))
+    if own!=LE_GLOBAL { o.num("own",own.to_f64()) }
+    if !omitted.is_empty() { o.put("notCompared",std.json.encode(omitted)) }
+    o.json()
+}
+
+priv fn ea_structure(before:EaDefects,after:EaDefects) -> str fails { DrawingError } {
+    let problems:Vec<str> = []
+    for raw in after.items {
+        let doc=read_json(raw)?
+        let rule=cad_str(doc.root(),"rule")
+        let detail=cad_str(doc.root(),"detail")
+        if !before.seen.contains("$rule\n$detail") { problems.push("$rule: $detail") }
+        if problems.len()==50 { break }
+    }
+    if after.count>before.count && problems.is_empty() { problems.push("${after.count-before.count} defects more than the source's") }
+    ea_check("structure",problems,before.count)
+}
+
+priv fn ea_more(what:str,before:std.json.DocNode,after:std.json.DocNode,extra:std.BTreeMap<str,u64>,mut problems:Vec<str>) {
+    let counts:std.BTreeMap<str,f64> = std.BTreeMap.new()
+    let it=before.fields()
+    while it.next(before) is .Some(f) { counts.insert(f.key_str().clone(),f.value.as_f64() ?? 0.0) }
+    for m in model_members(after) {
+        if problems.len()>=50 { break }
+        let c=m.cursor
+        let f=c.next(after) ?? continue
+        let n=f.value.as_f64() ?? 0.0
+        let old=(counts.get_cloned(m.key) ?? 0.0)+(extra.get_cloned(m.key) ?? 0).to_f64()
+        if n>old { problems.push("$what ${m.key}: ${model_number(old)} → ${model_number(n)}") }
+    }
+}
+
+priv fn ea_lint(edit:std.json.Doc,read:std.json.Doc) -> str fails { DrawingError } {
+    let raw=lint_edit_model(edit,read)?
+    let doc=read_document(raw)?
+    let list=doc.root()
+    let it=list.elems()
+    let problems:Vec<str> = []
+    while it.next(list) is .Some(item) {
+        if cad_str(item,"severity")=="error" { problems.push(cad_str(item,"message")) }
+        if problems.len()==50 { break }
+    }
+    ea_check("lint",problems)
+}
+
+priv fn ea_checks(source:[u8],read:std.json.Doc,edit:std.json.Doc,written:[u8],was:EaFile,now:EaFile,file:[u8],dwg:bool) -> str fails { DrawingError } {
+    let r=read.root()
+    let preview=edit_preview(edit,read)?
+    let pv=read_document(preview)?
+    let edited=cad_field(pv.root(),"edited")
+    let settings=ea_options(r,edit.root(),edited)
+    let options=read_settings(settings)?
+    let raw=read_file_with(file,options,dwg)?
+    let doc=read_document(raw)?
+    let back=doc.root()
+    let before=cad_field(r,"unread")
+    let after=cad_field(back,"unread")
+    let checks:Vec<str> = []
+    let malformed:Vec<str> = []
+    let empty:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    ea_more("malformed",cad_field(before,"malformed"),cad_field(after,"malformed"),empty,mut malformed)
+    checks.push(ea_check("read-back",malformed))
+    checks.push(ea_structure(was.report,now.report)?)
+    let may=ea_allowed(read,edit,was)?
+    if dwg && may.xref { fail drawing_error("An xref path needs the DWG editor's record encoder") }
+    let problems:Vec<str> = []
+    ea_compare(source,written,was,now,may,edit,mut problems)?
+    let omitted:Vec<str> = []
+    let left=ea_content(edited,back,true,mut omitted)?
+    let right=ea_content(back,back,false,mut omitted)?
+    let x=read_document(left)?
+    let y=read_document(right)?
+    let difference=ea_difference(x.root(),y.root(),"read",true)?
+    if !difference.is_empty() {
+        let ending=if ea_past(r) || ea_past(back) { ". $EA_LIMIT" } else { "" }
+        problems.push("the written file reads otherwise than the edit says: $difference$ending")
+    }
+    let extra:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for row in now.records {
+        if !was.index.contains(row.key) && ea_new(may,row.key) && !row.kind.is_empty() {
+            let total=extra.get_cloned(row.kind) ?? 0
+            extra.insert(row.kind.clone(),total+1)
+        }
+    }
+    ea_more("unread object",cad_field(before,"objects"),cad_field(after,"objects"),extra,mut problems)
+    ea_more("field",cad_field(r,"otherFields"),cad_field(back,"otherFields"),empty,mut problems)
+    checks.push(ea_check("before-after",problems,LE_GLOBAL,omitted))
+    checks.push(ea_lint(edit,read)?)
+    dx_array(checks)
+}
+
+pub fn check_edited_dxf(source:[u8],read:std.json.Doc,edit:std.json.Doc,written:[u8]) -> str fails { DrawingError } {
+    let was=EaFile {}
+    let now=EaFile {}
+    ea_scan(source,mut was,true)?
+    ea_scan(written,mut now,true)?
+    ea_checks(source,read,edit,written,was,now,written,false)?
+}

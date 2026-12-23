@@ -1,0 +1,164 @@
+namespace tsdraft
+
+// JS written() canonicalizes a value rounded to zero, including -0.
+priv fn la_zero(x:f64) -> f64 { if x == 0.0 { 0.0 } else { x } }
+
+priv fn la_written(p:GeoPoint) -> GeoPoint {
+    let q = cad_rounded(p)
+    GeoPoint { x:la_zero(q.x),y:la_zero(q.y) }
+}
+
+// Fixed-size requests avoid creating JSON documents for scalar helpers.
+// None of the fixed replies is four bytes (the size retry sentinel).
+priv fn la_scalar(input: [u8],mut out: [u8]) -> u32 {
+    match input[0] {
+        1 => {
+            if input.len != 41 || out.len < 32 { return 0 }
+            let scale = cad_round(geo_read(input,1))
+            for i in 0..4 {
+                let size = cad_round(cad_round(geo_read(input,9+i*8))*scale)
+                if !size.is_finite() { return 0 }
+                geo_write(mut out,i*8,la_zero(size))
+            }
+            32
+        },
+        2 => {
+            if input.len != 14 || out.len < 8 { return 0 }
+            let bits = [1u64,32,128,512,2048,33558528,65536,131072,805306368]
+            let flags:u64 = if input[10] == 1 { (1 << 10) | (1 << 19) | (1 << 21) | (1 << 22) } else { 279552 }
+            for i in 0..bits.len() { if input[i+1] == 1 { flags |= bits[i] } }
+            let vertical = input[11] == 2
+            let style = input[12] == 1
+            if input[11] != 0 && vertical != style { flags |= 134217728 }
+            if input[13] == 0 && (vertical || (input[11] == 0 && style)) { flags |= 67108864 }
+            geo_write(mut out,0,flags.to_f64())
+            8
+        },
+        3 => {
+            if input.len != 18 { return 0 }
+            let forward = cad_round(geo_read(input,2)) >= cad_round(geo_read(input,10))
+            out[0] = if input[1] == 1 { if forward { 2 } else { 3 } } else if forward { 0 } else { 1 }
+            1
+        },
+        4 => {
+            let name = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+            out[0] = cad_attachment(name) ?? 1
+            1
+        },
+        5 => {
+            if input.len != 2 { return 0 }
+            out[0] = match input[1] { 0 => 1, 1 => 3, 2 => 8, 3 => 2, 4 => 9, _ => 10 }
+            1
+        },
+        6 => {
+            if input.len != 3 { return 0 }
+            out[0] = if input[1] != 0 { 0 } else if input[2] != 0 { 1 } else { 2 }
+            1
+        },
+        7 => {
+            let name = std.text.from_utf8_slice(input[1..input.len]) ?? return 0
+            export_bytes(cad_hash("leader-style:",name),mut out)
+        },
+        8 => export_bytes(cad_hash("dictionary:","acad_mleaderstyle"),mut out),
+        _ => 0
+    }
+}
+
+priv fn la_handles(n:std.json.DocNode) -> str fails { DrawingError } {
+    let block = cad_arrow(n)?
+    if block.is_empty() { return "null" }
+    let count:u64 = match block { "_Dot" => 2, "_Open" => 3, _ => 0 }
+    let strokes:Vec<str> = []
+    for i in 0..count {
+        strokes.push(std.json.encode(cad_hash("arrowhead:",if i == 0 { block } else { "$block/$i" })))
+    }
+    let o = DxJson {}
+    o.text("record",cad_hash("block:",block))
+    o.text("begin",cad_hash("block-begin:",block))
+    o.text("end",cad_hash("block-end:",block))
+    o.array("strokes",strokes)
+    o.json()
+}
+
+priv fn la_name(n:std.json.DocNode,key:str) -> str fails { DrawingError } {
+    let v = cad_field(n,key).as_str() ?? fail drawing_error("Missing name")
+    if v.len() > 4096 { fail drawing_error("Leader name too long") }
+    author_key(v)
+}
+
+// Retain the first style per CAD key. Return indices to let the adapter
+// return the caller's own objects. A block query captures a set at creation.
+priv fn la_walk(n:std.json.DocNode,op:str) -> str fails { DrawingError } {
+    let d = cad_field(n,"drawing")
+    if !d.is_object() { fail drawing_error("Invalid leader drawing") }
+    let wanted = if op == "find" { la_name(n,"name")? } else { "" }
+    let styles:Map<str,str> = Map.new()
+    if op != "count" && d.get("leaderStyles").is_some() {
+        let list = cad_field(d,"leaderStyles")
+        if !list.is_array() { fail drawing_error("Invalid styles") }
+        let scan = list.elems()
+        for i in 0..list.len() {
+            let item = scan.next(list) ?? fail drawing_error("Missing style")
+            let key = la_name(item,"name")?
+            if op == "find" {
+                if key == wanted { return "$i" }
+            } else if lint_units16(key) <= 255 && !styles.contains(key) {
+                let name = cad_str(item,"block")
+                if item.get("block").is_some() && name.is_empty() { fail drawing_error("Invalid block name") }
+                styles.insert(move key,if lint_units16(name) <= 255 { name } else { "" })
+            }
+        }
+    }
+    if op == "find" { return "-1" }
+    let names:std.Set<str> = std.Set.new()
+    let blocks:Vec<str> = []
+    let count:u64 = 0
+    let layouts = cad_field(d,"layouts")
+    if d.get("layouts").is_some() && !layouts.is_array() { fail drawing_error("Invalid layouts") }
+    let it = layouts.elems()
+    for j in 0..=cad_count(d,"layouts") {
+        let space = if j == 0 { d } else { it.next(layouts) ?? d }
+        let entities = cad_field(space,"entities")
+        if !entities.is_array() { fail drawing_error("Invalid space") }
+        let scan = entities.elems()
+        while scan.next(entities) is .Some(e) {
+            if !e.is_object() { fail drawing_error("Expected entity") }
+            if cad_str(e,"kind") != "leader" { continue }
+            count += 1
+            if op == "count" { continue }
+            let name = if e.get("block").is_some() {
+                let explicit = cad_str(e,"block")
+                if explicit.is_empty() { fail drawing_error("Invalid block name") }
+                explicit
+            }
+                else if e.get("text").is_none() { styles.get_cloned(la_name(e,"style")?) ?? "" }
+                else { "" }
+            if name.is_empty() || lint_units16(name) > 255 { continue }
+            let key = author_key(name)
+            if names.insert(key.clone()) { blocks.push(std.json.encode(key)) }
+        }
+    }
+    if op == "count" { return "$count" }
+    dx_array(blocks)
+}
+
+priv fn la_command(n:std.json.DocNode) -> str fails { DrawingError } {
+    let op = cad_str(n,"op")
+    match op {
+        "arrow" => la_handles(n)?,
+        "count" | "find" | "blocks" => la_walk(n,op)?,
+        "outline" => la_outline(cad_field(n,"block"))?,
+        "picture" => la_picture(n)?,
+        _ => fail drawing_error("Unknown leader operation")
+    }
+}
+
+@export("tsdraft_leader")
+pub fn leader_into(input:[u8],mut out:[u8]) -> u32 {
+    if input.len == 0 || input.len > 16777216 || out.len < 4 { return 0 }
+    if input[0] != '{' { return la_scalar(input,mut out) }
+    let text = std.text.from_utf8_slice(input) ?? return 0
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates:.Reject }) ?? return 0
+    let value = la_command(doc.root()) ?? return 0
+    export_bytes("{\"value\":$value}",mut out)
+}

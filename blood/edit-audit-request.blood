@@ -1,0 +1,110 @@
+// A little-endian opcode followed by length-prefixed byte slices. DXF
+// records are spans of the input. DWG adapters supply decompressed spans
+// alongside their editor's names, links, header and structure diagnostics.
+namespace tsdraft
+
+@derive(Copy)
+priv struct EaInput { at:u64=4 }
+
+priv fn EaInput.take(mut c:EaInput,data:[u8]) -> [u8] from { data } fails { DrawingError } {
+    if data.len()-c.at<4 { fail drawing_error("Short audit request") }
+    let size=std.bytes.load_u32_le(data,c.at).to_u64()
+    c.at+=4
+    if size>67108864 || size>data.len()-c.at { fail drawing_error("Bad audit input length") }
+    let start=c.at
+    c.at+=size
+    data[start..c.at]
+}
+
+priv fn EaInput.text(mut c:EaInput,data:[u8]) -> str fails { DrawingError } {
+    let bytes=c.take(data)?
+    std.text.from_utf8_slice(bytes) ?? fail drawing_error("Invalid audit JSON encoding")
+}
+
+priv fn ea_dwg_file(text:str,bytes:[u8]) -> EaFile fails { DrawingError } {
+    let doc=read_document(text)?
+    let root=doc.root()
+    let f=EaFile { header:cad_str(root,"header"),retained:cad_str(root,"retained") }
+    let report=cad_field(root,"report")
+    let list=cad_field(report,"defects")
+    if !list.is_array() || list.len()>10000 { fail drawing_error("Invalid DWG defect list") }
+    let defs=list.elems()
+    while defs.next(list) is .Some(d) { ea_defect(mut f.report,cad_str(d,"rule"),cad_str(d,"detail")) }
+    let count=cad_num(report,"count",-1.0)
+    if count<f.report.count.to_f64() || count>4294967295.0 { fail drawing_error("Invalid defect count") }
+    f.report.count=count.to_u64()
+    let rows=cad_field(root,"rows")
+    let it=rows.elems()
+    let pos=0u64
+    while it.next(rows) is .Some(row) {
+        let key=cad_str(row,"key")
+        let size=cad_num(row,"size",-1.0)
+        if f.records.len()>=200000 || key.is_empty() || key.len()>256 || f.index.contains(key) || size<0.0 || size>(bytes.len()-pos).to_f64() {
+            fail drawing_error("Invalid audit record")
+        }
+        let rec=EaRecord { key:key.clone(),kind:cad_str(row,"kind"),owner:cad_str(row,"owner"),field:cad_str(row,"field"),start:pos,end:pos+size.to_u64() }
+        if rec.kind.len()>4096 || rec.owner.len()>16 || rec.field.len()>16 { fail drawing_error("Invalid audit record metadata") }
+        let refs=cad_field(row,"references")
+        let each=refs.elems()
+        while each.next(refs) is .Some(item) {
+            let h=item.as_str() ?? fail drawing_error("Invalid record link")
+            if h.len()>16 { fail drawing_error("Invalid record handle") }
+            rec.refs.push(h.clone())
+        }
+        pos=rec.end
+        f.index.insert(key.clone(),f.records.len())
+        f.records.push(move rec)
+    }
+    if pos!=bytes.len() || f.records.is_empty() { fail drawing_error("Missing audit records") }
+    move f
+}
+
+priv fn ea_request(data:[u8]) -> str fails { DrawingError } {
+    if data.len()<8 || data.len()>268435456 { fail drawing_error("Bad audit input size") }
+    let op=std.bytes.load_u32_le(data,0)
+    let c=EaInput {}
+    if op==0 {
+        let source=c.take(data)?
+        if c.at!=data.len() { fail drawing_error("Trailing DXF audit input") }
+        return dxf_structure(source)?
+    }
+    if op!=1 && op!=2 { fail drawing_error("Unsupported audit operation") }
+    let rt=c.text(data)?
+    let et=c.text(data)?
+    let read=read_document(rt)?
+    let edit=edit_document(et)?
+    let file=c.take(data)?
+    if op==1 {
+        let source=c.take(data)?
+        if c.at!=data.len() { fail drawing_error("Trailing edit audit input") }
+        return check_edited_dxf(source,read,edit,file)?
+    }
+    let left=c.text(data)?
+    let source=c.take(data)?
+    let right=c.text(data)?
+    let written=c.take(data)?
+    if c.at!=data.len() { fail drawing_error("Trailing DWG audit input") }
+    let was=ea_dwg_file(left,source)?
+    let now=ea_dwg_file(right,written)?
+    ea_checks(source,read,edit,written,was,now,file,true)?
+}
+
+priv fn ea_export(data:[u8],mut out:[u8]) -> u32 {
+    if out.len()<4 { return 0 }
+    let result=ea_request(data) ?? return 0
+    export_bytes(result,mut out)
+}
+
+@export("tsdraft_edit_audit")
+pub fn edit_audit(data:[u8],mut out:[u8]) -> u32 { ea_export(data,mut out) }
+
+test "edit audit bounds each segment and reports the complete reply size" {
+    let input=b"\x00\x00\x00\x00\x06\x00\x00\x00\x30\nEOF\n"
+    let out=[0u8;256]
+    assert ea_export(input,mut out[0..4])==4
+    let size=std.bytes.load_u32_le(out,0)
+    assert size>4 && size<=256
+    assert ea_export(input,mut out)==size
+    assert ea_export(input[0..13],mut out)==0
+    assert ea_export(b"\x00\x00\x00\x00\xff\xff\xff\xff",mut out)==0
+}

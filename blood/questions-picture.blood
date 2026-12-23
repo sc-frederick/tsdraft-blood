@@ -1,0 +1,175 @@
+namespace tsdraft
+
+// The model grid and the visibility walk share one measurement per picture
+// entity. A slot identifies a block within its own drawing, even when handle
+// values coincide across two attachments.
+priv struct QLayer {
+    name: str = "0"
+    key: str = "0"
+    frozen: bool = false
+    hidden: bool = false
+    color: str = "7"
+}
+
+priv struct QPiece {
+    kind: str
+    handle: str
+    layer: QLayer
+    inherit: bool
+    color: str
+    fields: str = ""
+    target: u64 = std.u64.MAX
+    xref: str = ""
+    matrix: CadMatrix = q_identity()
+    box: GeoBox = cad_empty()
+    points: Vec<GeoPoint> = []
+    closed: bool = false
+    inverted: bool = false
+}
+
+priv struct QSpace {
+    pieces: Vec<QPiece> = []
+    own: GeoBox = cad_empty()
+    inserts: Vec<u64> = []
+}
+
+priv struct QBook {
+    spaces: Vec<QSpace> = []
+    paper: QSpace = QSpace {}
+    shapes: SceneShapes = SceneShapes {}
+    media: SceneMedia = SceneMedia {}
+    left: u64 = 500000
+}
+
+priv fn q_layer(name: str,prefix: str,host: Scene,s: Scene) -> QLayer {
+    let shown = "$prefix$name"
+    let key = author_key(shown)
+    let layer = host.layers.get_cloned(key) ?? s.layers.get_cloned(author_key(name)) ?? SceneLayer {}
+    let color = "${layer.color}"
+    if !layer.rgb.is_empty() {
+        let rgb: u64 = 0
+        for c in layer.rgb[1..layer.rgb.len()].chars() {
+            rgb = 16*rgb+(if c <= 57 { c-48 } else if c <= 70 { c-55 } else { c-87 }).to_u64()
+        }
+        color = rp_rgb(rgb)
+    }
+    QLayer { name:shown,key,frozen:layer.frozen,hidden:layer.off || layer.frozen,color }
+}
+
+priv fn q_straight(e: std.json.DocNode) -> bool {
+    if cad_num(e,"width") != 0.0 { return false }
+    let bulges = cad_field(e,"bulges")
+    let it = bulges.elems()
+    while it.next(bulges) is .Some(b) { if (b.as_f64() ?? 0.0) != 0.0 { return false } }
+    let widths = cad_field(e,"widths")
+    let scan = widths.elems()
+    while scan.next(widths) is .Some(w) { if cad_at(w,0) != 0.0 || cad_at(w,1) != 0.0 { return false } }
+    true
+}
+
+priv fn q_measure(e: std.json.DocNode,root: std.json.DocNode,s: Scene,mut piece: QPiece,mut book: QBook) fails { DrawingError } {
+    let kind = piece.kind
+    if kind == "line" { piece.points = [cad_point(e,"from"),cad_point(e,"to")] }
+    if kind == "polyline" && q_straight(e) {
+        piece.points = q_points(cad_field(e,"points"))
+        piece.closed = cad_bool(e,"closed")
+    }
+    if !piece.points.is_empty() { piece.box = inspect_box(piece.points); return }
+    let l = SceneLook { measure:true }
+    let place = ScenePlace {}
+    let pen = scene_pen(e,l,SceneLayer {},place)?
+    let def = ""
+    if kind == "image" || kind == "underlay" {
+        let _ = scene_image(e,kind == "underlay",s,place,l,pen,"",mut book.media,mut def,mut piece.box)?
+    } else {
+        let symbols: Vec<SceneSymbol> = []
+        let _ = scene_figure(mut book.shapes,root,e,kind,s,root,s,l,place,pen,"",0,mut symbols,0,"",mut def,mut piece.box)?
+        // A leader already includes the outline of its content block.
+    }
+}
+
+priv fn q_space(record: std.json.DocNode,root: std.json.DocNode,s: Scene,host: Scene,prefix: str,
+    slots: [u64],mut book: QBook) -> QSpace fails { DrawingError } {
+    let list = cad_field(record,"entities")
+    let it = list.elems()
+    let result = QSpace {}
+    while it.next(list) is .Some(e) {
+        if book.left == 0 { fail drawing_error("Question exceeds 500000 picture entities") }
+        book.left -= 1
+        let layer = cad_str(e,"layer","0")
+        let kind = cad_str(e,"kind")
+        let piece = QPiece { kind:kind.clone(),handle:cad_str(e,"handle"),layer:q_layer(layer,prefix,host,s),
+            inherit:layer == "0",color:rp_raw(e,"color","") }
+        if kind == "insert" {
+            if s.plan.by_name.get_cloned(author_key(cad_str(e,"block"))) is .Some(k) {
+                piece.target = slots[k]
+                let b = s.plan.blocks[k]
+                if b.xref { piece.xref = b.name.clone() }
+                piece.matrix = cad_matrix(cad_point(e,"at"),cad_point(e,"scale",1.0),cad_num(e,"rotation"),b.base)
+            }
+            if e.get("_clip") is .Some(clip) {
+                piece.points = q_points(cad_field(clip,"outline"))
+                piece.inverted = cad_bool(clip,"inverted")
+            }
+            result.inserts.push(result.pieces.len())
+        } else {
+            piece.fields = rp_fields(e,["object"])
+            if kind == "text" || kind == "paragraph" { piece.fields.push(",\"text\":${rp_raw(e,"value")}") }
+            q_measure(e,root,s,mut piece,mut book)?
+            scene_merge(mut result.own,piece.box)
+        }
+        result.pieces.push(move piece)
+    }
+    result
+}
+
+priv fn q_file(root: std.json.DocNode,refs: std.json.DocNode,s: Scene,host: Scene,library: [Scene],
+    prefix: str,layout: Option<str>,mut book: QBook) -> u64 fails { DrawingError } {
+    let start = book.spaces.len()
+    book.spaces.push(QSpace {})
+    let slots: Vec<u64> = []
+    for i in 0..s.plan.blocks.len() {
+        let b = s.plan.blocks[i]
+        if !b.xref {
+            slots.push(book.spaces.len())
+            book.spaces.push(QSpace {})
+        } else if s.loaded.get_cloned(i) is .Some((name,slot)) {
+            let given = refs.get(name) ?? fail drawing_error("Missing question xref")
+            slots.push(q_file(cad_field(given,"drawing"),cad_field(given,"xrefs"),library[slot],host,library,"${b.name}|",.None,mut book)?)
+        } else { slots.push(std.u64.MAX) }
+    }
+    let blocks = cad_field(root,"blocks")
+    for i in 0..s.plan.blocks.len() {
+        let b = s.plan.blocks[i]
+        if b.xref { continue }
+        let cursor = b.cursor
+        let block = cursor.next(blocks) ?? fail drawing_error("Missing question block")
+        let space = q_space(block,root,s,host,prefix,slots,mut book)?
+        book.spaces[slots[i]] = move space
+    }
+    let model = q_space(root,root,s,host,prefix,slots,mut book)?
+    book.spaces[start] = move model
+    if layout is .Some(name) {
+        let sheet = q_layout(cad_field(root,"layouts"),name) ?? fail drawing_error("Missing question layout")
+        let paper = q_space(sheet,root,s,host,prefix,slots,mut book)?
+        book.paper = move paper
+    }
+    start
+}
+
+priv fn q_picture(read: std.json.Doc,options: std.json.DocNode,layout: Option<str>) -> QBook fails { DrawingError } {
+    let refs = read_json(rp_raw(options,"xrefs","{}"))?
+    let remaining: u64 = 256
+    inspect_read_refs(refs.root(),0,mut remaining)?
+    let notes = ReadNotes { questions:true }
+    let layers: Map<str,std.json.DocElems> = Map.new()
+    let empty = read_json("{}")?
+    let (model,external) = rp_build(read.root(),refs.root(),empty.root(),layers,empty.root(),"",0,mut notes)?
+    let drawing = read_json(model)?
+    let files = read_json(external)?
+    let library: Vec<Scene> = []
+    let host = scene_plan(drawing.root(),files.root(),0,mut library,SceneOptions { reading:true,by_name:true })?
+    let book = QBook {}
+    let _ = q_file(drawing.root(),files.root(),host,host,library,"",layout,mut book)?
+    book
+}

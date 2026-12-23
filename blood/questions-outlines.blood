@@ -1,0 +1,180 @@
+namespace tsdraft
+
+priv fn q_inverse(m: CadMatrix) -> Option<CadMatrix> {
+    let det = m.a*m.d-m.b*m.c
+    if det == 0.0 || !det.is_finite() { return .None }
+    .Some(CadMatrix { a:m.d/det,b:-m.b/det,c:-m.c/det,d:m.a/det,
+        x:(m.c*m.y-m.d*m.x)/det,y:(m.b*m.x-m.a*m.y)/det })
+}
+
+priv fn q_corners(b: GeoBox) -> Vec<GeoPoint> {
+    [b.low,GeoPoint { x:b.high.x,y:b.low.y },b.high,GeoPoint { x:b.low.x,y:b.high.y }]
+}
+
+priv fn q_points(list: std.json.DocNode) -> Vec<GeoPoint> {
+    let it = list.elems()
+    let points: Vec<GeoPoint> = []
+    while it.next(list) is .Some(p) { points.push(cad_pair(p)) }
+    points
+}
+
+priv fn q_map(m: CadMatrix,points: [GeoPoint]) -> Vec<GeoPoint> fails { DrawingError } {
+    let out: Vec<GeoPoint> = []
+    for point in points {
+        let p = cad_map(m,point)
+        if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("Nonfinite question placement") }
+        out.push(p)
+    }
+    out
+}
+
+// Use the half-open ray test for corners, then count contact with an
+// edge explicitly. A box touching an inverted clip is still visible.
+priv fn q_inside(p: GeoPoint,polygon: [GeoPoint]) -> bool {
+    let odd = false
+    for i in 0..polygon.len() {
+        let a = polygon[i]
+        let b = polygon[if i == 0 { polygon.len()-1 } else { i-1 }]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x { odd = !odd }
+    }
+    odd
+}
+
+priv fn q_on(a: GeoPoint,b: GeoPoint,p: GeoPoint) -> bool {
+    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+priv fn q_sign(a: GeoPoint,b: GeoPoint,p: GeoPoint) -> i64 {
+    let v = inspect_side(a,b,p)
+    if v < 0.0 { -1 } else if v > 0.0 { 1 } else { 0 }
+}
+
+priv fn q_cross(a: GeoPoint,b: GeoPoint,p: GeoPoint,r: GeoPoint) -> bool {
+    let u = q_sign(a,b,p)
+    let v = q_sign(a,b,r)
+    let w = q_sign(p,r,a)
+    let z = q_sign(p,r,b)
+    (u != v && w != z) || (u == 0 && q_on(a,b,p)) || (v == 0 && q_on(a,b,r)) ||
+        (w == 0 && q_on(p,r,a)) || (z == 0 && q_on(p,r,b))
+}
+
+priv fn q_visible(poly: [GeoPoint],box: GeoBox,path: [GeoPoint],closed: bool,inverted: bool) -> bool {
+    if poly.len() < 3 || !inspect_meets(inspect_box(poly),box) { return inverted }
+    let corners = q_corners(box)
+    let stroke = !path.is_empty() && !inverted
+    let points = if stroke { path } else { corners.view_of() }
+    if inverted {
+        for p in points { if !q_inside(p,poly) { return true } }
+    } else {
+        for p in points { if q_inside(p,poly) { return true } }
+        if !stroke { for p in poly { if q_on(box.low,box.high,p) { return true } } }
+    }
+    let sides = if stroke && !closed { points.len()-1 } else { points.len() }
+    for k in 0..sides {
+        for i in 0..poly.len() {
+            if q_cross(poly[i],poly[(i+1)%poly.len()],points[k],points[(k+1)%points.len()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn q_allow(mut left: u64,n: u64) fails { DrawingError } {
+    if n > left { fail drawing_error("Question exceeds its outline limit") }
+    left -= n
+}
+
+priv fn q_outline(e: std.json.DocNode,mut left: u64) -> Vec<GeoPoint> fails { DrawingError } {
+    let kind = cad_str(e,"kind")
+    let out: Vec<GeoPoint> = []
+    if kind == "circle" && cad_num(e,"radius") > 0.0 {
+        q_allow(mut left,32)?
+        let center = cad_point(e,"center")
+        for i in 0..32 {
+            out.push(cad_shift(center,cad_vector(2.0*std.f64.PI*i.to_f64()/32.0),cad_num(e,"radius")))
+        }
+        return out
+    }
+    if kind != "polyline" || !cad_bool(e,"closed") || cad_count(e,"points") < 2 { return out }
+    q_allow(mut left,cad_count(e,"points"))?
+    let points = q_points(cad_field(e,"points"))
+    let values = cad_field(e,"bulges")
+    let it = values.elems()
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i+1)%points.len()]
+        out.push(a)
+        let value = it.next(values) ?? continue
+        let bulge = value.as_f64() ?? 0.0
+        let chord = inspect_distance(a,b)
+        if bulge == 0.0 || chord == 0.0 { continue }
+        let turn = 4.0*js_atan(bulge)
+        let sides = (turn.abs()/(std.f64.PI/2.0)*8.0).ceil().to_u64()
+        if sides < 2 { continue }
+        q_allow(mut left,sides-1)?
+        let radius = chord/(2.0*js_sin(turn/2.0))
+        let height = radius*js_cos(turn/2.0)
+        let center = GeoPoint { x:(a.x+b.x)/2.0-(b.y-a.y)/chord*height,y:(a.y+b.y)/2.0+(b.x-a.x)/chord*height }
+        let start = js_atan2(a.y-center.y,a.x-center.x)
+        for k in 1..sides {
+            out.push(cad_shift(center,cad_vector(start+turn*k.to_f64()/sides.to_f64()),radius.abs()))
+        }
+    }
+    out
+}
+
+priv struct QView {
+    index: u64 = std.u64.MAX
+    paper: CadMatrix = q_identity()
+    outline: Vec<GeoPoint> = []
+    box: GeoBox = cad_empty()
+    frozen: std.Set<str> = std.Set.new()
+}
+
+priv fn q_views(sheet: std.json.DocNode,off: bool) -> Vec<QView> fails { DrawingError } {
+    let index: Map<str,std.json.DocElems> = Map.new()
+    let entities = cad_field(sheet,"entities")
+    let scan = entities.elems()
+    loop {
+        let cursor = scan
+        let item = scan.next(entities) ?? break
+        let key = dx_key(cad_str(item,"handle"))
+        if !key.is_empty() && !index.contains(key) { index.insert(key,cursor) }
+    }
+    let views: Vec<QView> = []
+    let vs = cad_field(sheet,"viewports")
+    let it = vs.elems()
+    let left: u64 = 4000000
+    let i: u64 = 0
+    while it.next(vs) is .Some(v) {
+        i += 1
+        let ratio = cad_num(v,"ratio")
+        if (!off && !cad_bool(v,"on")) || cad_bool(v,"turnedView") || ratio <= 0.0 { continue }
+        let twist = cad_num(v,"twist")
+        let dir = cad_vector(twist*(std.f64.PI/180.0))
+        let p = cad_point(v,"center")
+        let c = cad_point(v,"viewCenter")
+        let a = dir.x*ratio
+        let b = dir.y*ratio
+        let paper = CadMatrix { a,b,c:-b,d:a,x:p.x-a*c.x+b*c.y,y:p.y-b*c.x-a*c.y }
+        let back = q_inverse(paper) ?? continue
+        let view = QView { index:i-1,paper }
+        if index.get_cloned(dx_key(cad_str(v,"clipBy"))) is .Some(cursor) {
+            let outline = q_outline(cursor.next(entities) ?? v,mut left)?
+            if outline.len() >= 3 { view.outline = q_map(back,outline)? }
+        }
+        if view.outline.is_empty() {
+            q_allow(mut left,4)?
+            let half = GeoPoint { x:cad_num(v,"width")/ratio/2.0,y:cad_num(v,"viewHeight")/2.0 }
+            let d = cad_vector(twist*std.f64.PI/180.0)
+            for pt in q_corners(GeoBox { low:GeoPoint { x:-half.x,y:-half.y },high:half }) {
+                view.outline.push(GeoPoint { x:c.x+pt.x*d.x+pt.y*d.y,y:c.y-pt.x*d.y+pt.y*d.x })
+            }
+        }
+        view.box = inspect_box(view.outline)
+        let layers = cad_field(v,"frozenLayers")
+        let names = layers.elems()
+        while names.next(layers) is .Some(name) { let _ = view.frozen.insert(author_key(name.as_str() ?? "")) }
+        views.push(move view)
+    }
+    views
+}

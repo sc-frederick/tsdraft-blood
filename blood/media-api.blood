@@ -1,0 +1,93 @@
+// The first byte selects an operation. Points and colors use unrounded
+// little-endian doubles, names use UTF-8, and records use lossless JSON.
+namespace tsdraft
+
+priv fn media_value(x: f64) -> str fails { DrawingError } {
+    if !x.is_finite() { fail drawing_error("Nonfinite media value") }
+    let s = ""
+    def_push(mut s,x)
+    s
+}
+
+priv fn media_pair(p: GeoPoint) -> str fails { DrawingError } {
+    "[${media_value(p.x)?},${media_value(p.y)?}]"
+}
+
+priv fn media_number(n: std.json.DocNode) -> f64 fails { DrawingError } {
+    let x = n.as_f64() ?? fail drawing_error("Expected a number")
+    if !(x.abs() <= 1e90) { fail drawing_error("Media value too large") }
+    x
+}
+
+priv fn media_point(n: std.json.DocNode) -> GeoPoint fails { DrawingError } {
+    if !n.is_array() || n.len() != 2 { fail drawing_error("Expected a point") }
+    GeoPoint { x: media_number(n.at(0) ?? n)?, y: media_number(n.at(1) ?? n)? }
+}
+
+priv fn media_string(n: std.json.DocNode) -> str fails { DrawingError } {
+    n.as_str() ?? fail drawing_error("Expected a media name")
+}
+
+priv fn media_name(name: str) -> str fails { DrawingError } {
+    // File keys encode each UTF-16 unit separately outside the BMP.
+    for c in name.chars() {
+        if c > 65535 { fail drawing_error("Non-BMP definition name") }
+    }
+    name.clone()
+}
+
+priv fn media_text(op: u8, s: str) -> str fails { DrawingError } {
+    match op {
+        8 => cad_hash("dictionary:", "acad_image_dict"),
+        9 => cad_hash("raster-variables:", ""),
+        10 => cad_hash("dictionary:", "acad_pdfdefinitions"),
+        11 => cad_hash("dictionary-variable:", "pdfframe"),
+        12 => cad_hash("wipeout-variables:", ""),
+        13 => cad_hash("dictionary:", "acdbvariabledictionary"),
+        14 => cad_hash("dictionary-variable:", "wipeoutframe"),
+        15 => s.replace("/", "\\"),
+        16 | 17 => s.replace("\\", "/"),
+        18 => cad_hex(dwg_exact_key(b"image-definition:",media_name(s)?.replace("\\","/"))),
+        19 => cad_hex(dwg_exact_key(b"image-reactor:",media_name(s)?)),
+        20 => author_key(s),
+        _ => fail drawing_error("Unknown media name"),
+    }
+}
+
+priv fn media_record(op: u8,n: std.json.DocNode) -> str fails { DrawingError } {
+    match op {
+        21 => {
+            if !n.is_array() || n.len() != 2 { fail drawing_error("Underlay path and page required") }
+            let path = media_string(n.at(0) ?? n)?.replace("\\","/")
+            let page = media_string(n.at(1) ?? n)?
+            std.json.encode(cad_hex(dwg_exact_key(b"underlay-definition:",media_name("$path|$page")?)))
+        }
+        22 | 23 => media_definitions(n,op == 23)?,
+        24 | 25 | 26 => media_matches(n,op)?,
+        x if x >= 27 && x <= 34 => media_frame(n,op)?,
+        35 => media_whole(n)?,
+        36 | 37 | 38 | 39 => media_pdf(n,op)?,
+        40 | 41 => media_wipeout(n,op == 41)?,
+        42 | 43 => media_mask(n,op == 43)?,
+        44 | 45 => media_gradient(n,op == 45)?,
+        46 => media_bulged(n)?,
+        47 => media_patterns(n)?,
+        48 => media_hatch(n)?,
+        _ => fail drawing_error("Unknown media request"),
+    }
+}
+
+@export("tsdraft_media")
+pub fn media_into(input: [u8], mut out: [u8]) -> u32 {
+    if input.len < 1 || input.len > 33554433 || out.len < 4 { return 0 }
+    let op = input[0]
+    let data = input[1..input.len]
+    if op <= 7 { return media_numeric(op,data,mut out) }
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let value = if op <= 20 { std.json.encode(media_text(op,text) ?? return 0) } else {
+        let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+        media_record(op,doc.root()) ?? return 0
+    }
+    // Keep four-byte results distinct from the size retry.
+    export_bytes("{\"v\":$value}",mut out)
+}

@@ -1,0 +1,179 @@
+namespace tsdraft
+
+// Extract the first run origin (or the empty line start) and baseline
+// from the same packed paragraph layout used for the note extents.
+priv fn la_lines(l:CadLayout,value:str,origin:GeoPoint,h:f64) -> str fails { DrawingError } {
+    let data = l.bytes.view_of()
+    let text = std.bytes.Bytes.new()
+    if lay_number(data,8) < 0.0 {
+        for c in value.chars() { text.push_u16_le(c.to_u16()) }
+    } else { text.push_bytes(data[data.len()-2*lay_whole(data,8)..data.len()]) }
+    let out:Vec<str> = []
+    let i = 18+4*l.count
+    if lay_whole(data,5) > 50000 { fail drawing_error("Large leader note") }
+    for _ in 0..lay_whole(data,5) {
+        let count = lay_whole(data,i+7)
+        let x = lay_number(data,i+(if count > 0 { 10 } else { 3 }))
+        let at = GeoPoint { x:origin.x+x,y:origin.y+lay_number(data,i+2) }
+        let row = DxJson {}
+        row.text("value",inspect_slice(text,data,i))
+        row.put("at",rp_pair(at))
+        row.text("align","left")
+        row.num("height",h)
+        out.push(row.json())
+        i += 8+12*count
+    }
+    dx_array(out)
+}
+
+priv fn la_layout(style:std.json.DocNode,value:str,h:f64,width:f64,align:u8) -> CadLayout fails { DrawingError } {
+    let font = cad_font(cad_str(style,"font","txt.shx"))?
+    let face = CadStyle { name:"",handle:"",face:0,font:font.index,
+        width:cad_num(style,"widthFactor",1.0),slant:cad_num(style,"obliqueAngle") }
+    if face.width <= 0.0 || face.width > 100.0 || face.slant.abs() > 85.0 || h <= 0.0 || width < 0.0 {
+        fail drawing_error("Unsupported leader measurements")
+    }
+    cad_layout(face,value,CadNote { height:h,width,align })?
+}
+
+priv fn la_picture(n:std.json.DocNode) -> str fails { DrawingError } {
+    let e = cad_field(n,"leader")
+    let s = cad_field(n,"style")
+    let layer = cad_field(e,"layer").as_str() ?? fail drawing_error("Missing leader layer")
+    let at = la_written(la_pair(cad_field(e,"at"))?)
+    let side = la_side(e,s,at)?
+    let vertical = side == "above" || side == "below"
+    let dir:f64 = if side == "right" || side == "above" { 1.0 } else { -1.0 }
+    let attachment = cad_str(e,"attachment",cad_str(s,"attachment","first-line"))
+    let attach = cad_attachment(attachment)?
+    let vattach = cad_str(e,"verticalAttachment",cad_str(s,"verticalAttachment","center"))
+    let framed = cad_bool(e,"frame",cad_bool(s,"frame"))
+    let curved = cad_str(e,"shaft",cad_str(s,"shaft")) == "curved"
+    let far = cad_count(e,"farShafts") > 0
+    let wraps = e.get("width").is_some()
+    let align:u8 = if vertical { if wraps { 0 } else { 1 } } else if dir > 0.0 { 0 } else { 2 }
+    let h = la_zero(cad_leader_scaled(e,s,"textHeight",0.0))
+    let size = la_zero(cad_leader_scaled(e,s,"arrowSize",0.0))
+    let landing = la_zero(cad_leader_scaled(e,s,"landing",0.0))
+    let gap = la_zero(cad_leader_scaled(e,s,"gap",0.0))
+    let width = if wraps { cad_round(cad_round(cad_num(e,"width"))*cad_round(cad_num(s,"scale",1.0))) } else { 0.0 }
+    let sizes = DxJson {}
+    sizes.num("textHeight",h)
+    sizes.num("arrowSize",size)
+    sizes.num("landing",landing)
+    sizes.num("gap",gap)
+    let lines = cad_field(e,"text")
+    let it = lines.elems()
+    let raw:Vec<str> = []
+    while it.next(lines) is .Some(v) { raw.push(v.as_str() ?? fail drawing_error("Invalid note line")) }
+    let value = std.text.join(raw,"\\P")
+    if !vertical && attach == 8 { value = "\\L$value" }
+    let layout = la_layout(cad_field(n,"font"),value,h,width,align)?
+    let wide = layout.widest
+    let bottom = layout.frame.low.y
+    let line = h+(layout.baseline-bottom).max(0.0)
+    let above = [0.0f64,line/2.0,-bottom/2.0,-bottom-line/2.0,-bottom,-layout.baseline+0.2*h,1.2*h,line,1.2*h]
+    let origin = at
+    let base = at
+    let under:Vec<str> = []
+    let held = n.get("held").is_some()
+    let block = ""
+    let box = cad_empty()
+    if n.get("held") is .Some(b) {
+        let placed = la_held(b,s,layer,side,at,dir,landing)
+        origin = placed.at
+        base.x = placed.start
+        box = placed.box
+        block = placed.insert
+    } else if vertical {
+        if wraps { origin.x -= wide/2.0 }
+        if dir > 0.0 { origin.y = at.y+gap-bottom }
+        else { origin.y = at.y-gap; base.y = origin.y+bottom-gap }
+        if vattach == "line" {
+            under.push(la_points([la_end(at,-1.0,wide/2.0),la_end(at,1.0,wide/2.0)]))
+        }
+    } else {
+        origin.x += dir*(landing+gap)
+        origin.y += above[attach.to_u64()]
+        let from = la_end(at,dir,landing)
+        base.x = if dir > 0.0 { from.x } else { origin.x-wide-gap }
+        if !framed && attachment.starts_with("underline") {
+            let edge = origin.x+dir*wide
+            if far { edge += dir*(gap+landing) }
+            under.push(la_points([from,GeoPoint {x:edge,y:at.y}]))
+        }
+    }
+    origin = la_written(origin)
+    base = la_written(base)
+    if !held {
+        let left = if align == 0 { 0.0 } else if align == 1 { -wide/2.0 } else { -wide }
+        box = GeoBox {low:GeoPoint {x:origin.x+left,y:origin.y+bottom},
+            high:GeoPoint {x:origin.x+left+wide,y:origin.y+layout.frame.high.y}}
+    }
+    let other = at
+    if far {
+        if vertical { other.y = if dir > 0.0 { origin.y+layout.frame.high.y+gap } else { origin.y+bottom-gap } }
+        else {
+            let edge = if dir > 0.0 { box.high.x } else { box.low.x }
+            other.x = edge+dir*(if held { landing } else { gap+landing })
+        }
+        other = la_written(other)
+    }
+    let ends = LaRoots { size,curved,arrow:cad_str(s,"arrowhead","closed-filled") }
+    let reach = if curved && !vertical { landing } else { 0.0 }
+    la_root(mut ends,cad_field(e,"shafts"),la_end(at,dir,reach),dir)?
+    let split = ends.shafts.len()
+    if far { la_root(mut ends,cad_field(e,"farShafts"),la_end(other,-dir,reach),-dir)? }
+    let picture = DxJson {}
+    picture.put("sizes",sizes.json())
+    picture.text("side",side)
+    picture.text("attachment",attachment)
+    picture.text("verticalAttachment",vattach)
+    picture.flag("vertical",vertical)
+    picture.put("connection",rp_pair(at))
+    picture.num("direction",dir)
+    picture.array("shafts",ends.shafts)
+    picture.array("arrowheads",ends.arrows)
+    let land = !vertical && !curved && landing > 0.0
+    if land && (far || cad_count(e,"shafts") > 0) {
+        picture.put("landing",la_points([at,la_end(at,dir,landing)]))
+    }
+    if far {
+        picture.put("farConnection",rp_pair(other))
+        picture.num("farDirection",-dir)
+        if land { picture.put("farLanding",la_points([other,la_end(other,-dir,landing)])) }
+    }
+    picture.flag("curved",curved)
+    let note = DxJson {}
+    note.text("kind","paragraph")
+    note.text("layer",layer)
+    note.text("value",if held { "" } else { value.clone() })
+    note.num("height",h)
+    note.num("rotation",0.0)
+    if wraps { note.num("width",width) }
+    if e.get("textStyle").is_some() || s.get("textStyle").is_some() {
+        note.text("style",cad_str(e,"textStyle",cad_str(s,"textStyle")))
+    }
+    note.put("at",rp_pair(origin))
+    note.text("align",if align == 0 { "left" } else if align == 1 { "center" } else { "right" })
+    picture.put("note",note.json())
+    picture.num("noteAttachment",align.to_f64()+1.0)
+    picture.put("location",rp_pair(origin))
+    picture.put("contentBase",rp_pair(base))
+    picture.put("box",la_box(box))
+    picture.array("underlines",under)
+    if framed && !held { picture.put("frame",la_points(scene_rectangle(box.low.x,box.low.y,box.high.x,box.high.y,gap))) }
+    let (color,factor) = cad_mask(e)?
+    if factor > 0.0 {
+        let mask = DxJson {}
+        mask.put("corners",la_points(scene_rectangle(box.low.x,box.low.y,box.high.x,box.high.y,(factor-1.0)*h)))
+        if color > 0 { mask.num("color",color.to_f64()) }
+        mask.num("factor",factor)
+        picture.put("mask",mask.json())
+    }
+    if held { picture.put("block",block) }
+    picture.put("lines",if held { "[]" } else { la_lines(layout,value,origin,h)? })
+    picture.put("_split","$split")
+    picture.array("_links",ends.links)
+    picture.json()
+}

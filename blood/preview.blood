@@ -1,0 +1,214 @@
+namespace tsdraft
+
+// A patch overwrites or removes fields, leaving the rest (including reader
+// extensions) as their original JSON. An empty string means remove the key.
+pub struct PvPatch {
+    priv values: std.BTreeMap<str,str> = std.BTreeMap.new()
+}
+
+pub fn PvPatch.put(mut p:PvPatch,k:str,v:str) { p.values.insert(k.clone(),v.clone()) }
+pub fn PvPatch.text(mut p:PvPatch,k:str,s:str) { p.put(k,std.json.encode(s)) }
+priv fn pv_number(v:f64) -> str fails { DrawingError } {
+    if !v.is_finite() { fail drawing_error("Nonfinite edit result") }
+    if v==0.0 { "0" } else { model_number(v) }
+}
+pub fn PvPatch.num(mut p:PvPatch,k:str,v:f64) fails { DrawingError } {
+    p.put(k,pv_number(v)?)
+}
+pub fn PvPatch.take(mut p:PvPatch,n:std.json.DocNode,k:str) {
+    if n.get(k) is .Some(v) { p.put(k,standard_raw(v)) }
+}
+pub fn PvPatch.apply(p:PvPatch,n:std.json.DocNode) -> str {
+    let o=DxJson {}
+    let it=n.fields()
+    while it.next(n) is .Some(f) {
+        let k=f.key_str()
+        if !p.values.contains(k) { o.put(k,standard_raw(f.value)) }
+    }
+    for (k,v) in p.values.entries_cloned() { if !v.is_empty() { o.put(k,v) } }
+    o.json()
+}
+
+pub struct PvSet {
+    priv seen:std.BTreeSet<str> = std.BTreeSet.new()
+    priv list:Vec<str> = []
+}
+pub fn PvSet.add(mut s:PvSet,key:str) {
+    if s.seen.insert(key.clone()) { s.list.push(std.json.encode(key)) }
+}
+
+priv struct PvMore {
+    entity:str
+    source:str=""
+    census:str=""
+    scale:f64=1.0
+    reuse:bool=false
+}
+priv struct PvSpace {
+    erased:Vec<str> = []
+    more:Vec<PvMore> = []
+    reused:std.BTreeMap<str,u64> = std.BTreeMap.new()
+}
+pub struct PvPlan {
+    priv erased:PvSet = PvSet {}
+    priv moved:PvSet = PvSet {}
+    priv added:PvSet = PvSet {}
+    priv blocks:PvSet = PvSet {}
+    priv redrawn:PvSet = PvSet {}
+    priv whole:bool=false
+    priv active:bool=false
+    // Optional correspondence for restoring JS identities and dictionaries.
+    priv live:bool=false
+    priv origins:DxJson = DxJson {}
+    priv rows:DxJson = DxJson {}
+    priv reached:std.BTreeSet<str> = std.BTreeSet.new()
+    priv going:std.BTreeSet<str> = std.BTreeSet.new()
+    priv unread:std.BTreeMap<str,i64> = std.BTreeMap.new()
+    priv omit:std.BTreeSet<str> = std.BTreeSet.new()
+    priv high:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    priv made:Vec<str> = []
+    priv pictures:std.BTreeSet<str> = std.BTreeSet.new()
+    priv removed:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    priv spaces:Vec<PvSpace> = []
+    priv names:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    priv seed:u64=0
+    priv record:Vec<str> = []
+    priv definitions:std.BTreeMap<str,Vec<str>> = std.BTreeMap.new()
+    priv budget:u64=96000000
+}
+
+pub fn PvPlan.charge(mut v:PvPlan,n:u64) fails { DrawingError } {
+    if n>v.budget { fail drawing_error("Edit preview exceeds its work limit") }
+    v.budget-=n
+}
+pub fn PvPlan.space(mut v:PvPlan,name:str) -> u64 {
+    let k=author_key(name)
+    if v.names.get_cloned(k) is .Some(i) { return i }
+    let i=v.spaces.len()
+    v.spaces.push(PvSpace {})
+    v.names.insert(move k,i)
+    i
+}
+
+priv fn pv_cursor(p:LePlan,h:str) -> std.json.DocElems fails { DrawingError } {
+    let i=p.first.get_cloned(h) ?? fail drawing_error("Missing edit statement")
+    p.steps[i].cursor
+}
+
+priv fn pv_source(r:std.json.DocNode,at:LeLocation) -> str fails { DrawingError } {
+    let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? }
+        else { cad_field(r,"model") }
+    let list=if at.kind=="viewport" { "viewports" } else if at.kind=="unread" { "unread" } else { "entities" }
+    standard_raw(le_node(cad_field(space,list),at.cursor)?)
+}
+
+// Preview order is per space for erasures and per kind of reach for views.
+// A dimension's own picture is removed, never left as an orphaned block.
+priv fn pv_prepare(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) fails { DrawingError } {
+    if p.copies || p.extra || p.prior {
+        let (seed,why)=le_seed(r,x)
+        if !why.is_empty() { fail drawing_error(why) }
+        v.seed=seed
+    }
+    if p.copies {
+        let blocks=cad_field(r,"blocks")
+        let it=blocks.elems()
+        while it.next(blocks) is .Some(b) {
+            let name=cad_str(b,"name")
+            if name.len()>11 { continue }
+            let prefix=rw_dxf_anon(name).ascii_upper_str()
+            if prefix.is_empty() { continue }
+            let high=std.num.parse_u64(name[2..name.len()]) ?? 0
+            if high>(v.high.get_cloned(prefix) ?? 0) { v.high.insert(move prefix,high) }
+        }
+    }
+    for pass in 0..3 {
+        for step in p.steps {
+            let k=step.kind
+            let group=if k=="erase" { 0 } else if k=="move" || k=="vertices" || k=="stretch" { 1 } else { 2 }
+            if pass!=group { continue }
+            if k=="layer" || k=="xref" { v.whole=true; v.active=true; continue }
+            for h in step.names {
+                let j=x.handles.get_cloned(h) ?? fail drawing_error("Unknown handle $h")
+                let at=x.records[j]
+                if k=="copy" {
+                    let s=le_node(cad_field(a,"statements"),step.cursor)?
+                    pv_copy(r,x,at,h,s,mut v)?
+                    v.active=true
+                    continue
+                }
+                if at.kind=="viewport" { v.redrawn.add(at.parent) }
+                if at.space=="block" { v.whole=true }
+                if k=="stretch" {
+                    let text=pv_source(r,at)?
+                    let entity=read_json(text)?
+                    if le_stretch(le_node(cad_field(a,"statements"),step.cursor)?,entity.root(),at)?=="unchanged" {
+                        let _=v.omit.insert(h.clone())
+                        continue
+                    }
+                }
+                v.active=true
+                if k!="erase" || at.kind!="entity" { continue }
+                let text=pv_source(r,at)?
+                let doc=read_json(text)?
+                let e=doc.root()
+                if at.space!="block" {
+                    let i=v.space(at.parent)
+                    v.spaces[i].erased.push(std.json.encode(cad_str(e,"handle")))
+                }
+                let b=le_handle(e,"blockHandle")
+                if !b.is_empty() && (x.links.get_cloned("picture/$b") ?? "")==h { let _=v.pictures.insert(b) }
+                let kind=cad_str(e,"kind")
+                if kind=="image" || kind=="underlay" {
+                    let key="${kind}s/${le_handle(e,"definition")}"
+                    let n=v.removed.get_cloned(key) ?? 0
+                    v.removed.insert(move key,n+1)
+                }
+            }
+        }
+    }
+    if p.extra || p.prior { pv_additions(a,r,x,p,mut v)?; v.active=true }
+}
+
+priv fn pv_result(edited:str,drawn:str,v:PvPlan) -> str fails { DrawingError } {
+    if edited.len()+drawn.len()>134217728 { fail drawing_error("Preview exceeds output limit") }
+    let o=DxJson {}
+    o.put("edited",edited)
+    o.array("erased",v.erased.list)
+    o.array("moved",v.moved.list)
+    o.array("added",v.added.list)
+    o.put("drawn",drawn)
+    o.array("blocks",v.blocks.list)
+    o.array("redrawn",v.redrawn.list)
+    o.flag("whole",v.whole)
+    if v.live {
+        o.put("origins",v.origins.json())
+        o.put("rows",v.rows.json())
+    }
+    o.json()
+}
+
+/// Both full and drawn reads use the original reader's fields. Sets become
+/// arrays in insertion order. Refuse an unverified plan before publishing it.
+pub fn edit_preview(edit:std.json.Doc,read:std.json.Doc,live:bool=false) -> str fails { DrawingError } {
+    if edit.raw().len>16777216 || read.raw().len>67108864 { fail drawing_error("Edit preview input limit exceeded") }
+    if !check_drawing_read(read).is_empty() || !check_edit(edit).is_empty() { fail drawing_error("Invalid edit or read") }
+    let a=edit.root()
+    let r=read.root()
+    let p=le_steps(edit,r)?
+    if (p.extra || p.prior || p.copies) && cad_field(r,"model").get("entities").is_none() {
+        fail drawing_error("Additions need a geometry read")
+    }
+    let x=le_index(r)?
+    let log=LeLog {}
+    le_reach(a,r,x,mut p,mut log)?
+    if log.errors==0 && !p.steps.is_empty() { le_statements(a,r,x,p,mut log)? }
+    if log.errors>0 { fail drawing_error("Unresolved edit statement") }
+    let v=PvPlan { live }
+    pv_prepare(a,r,x,p,mut v)?
+    if !v.active {
+        let raw=standard_raw(r)
+        return pv_result(raw,raw,PvPlan {})?
+    }
+    pv_reads(a,r,x,p,mut v)?
+}

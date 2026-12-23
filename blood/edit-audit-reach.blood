@@ -1,0 +1,134 @@
+// Derive the allowed record changes from the original read. Ownership
+// chains can be cyclic. Each descendant enters the work list only once.
+namespace tsdraft
+
+priv struct EaAllowed {
+    gone:std.BTreeSet<str> = std.BTreeSet.new()
+    changed:std.BTreeSet<str> = std.BTreeSet.new()
+    moved:std.BTreeSet<str> = std.BTreeSet.new()
+    pictures:std.BTreeSet<str> = std.BTreeSet.new()
+    rewritten:std.BTreeSet<str> = std.BTreeSet.new()
+    visretain:bool=false
+    xref:bool=false
+    adds:bool=false
+    seed:str=""
+}
+
+priv fn ea_drop(mut allowed:EaAllowed,mut queue:Vec<str>,key:str) {
+    if allowed.gone.insert(key.clone()) { queue.push(key.clone()) }
+}
+
+priv fn ea_replaced(r:std.json.DocNode,a:std.json.DocNode,x:LeIndex,p:LePlan,mut may:EaAllowed,mut queue:Vec<str>) fails { DrawingError } {
+    let log=LeLog {}
+    let d=LeDrawing {}
+    if a.get("additions") is .Some(add) {
+        le_collect(cad_field(add,"model"),"",mut d)?
+        let layouts=cad_field(add,"layouts")
+        for m in edit_members(layouts) {
+            let cursor=m.cursor
+            let f=cursor.next(layouts) ?? continue
+            le_collect(f.value,m.key,mut d)?
+        }
+    }
+    le_prior(a,r,x,p,mut d,mut log)?
+    if log.errors>0 { fail drawing_error("Ambiguous earlier edit in audit") }
+    for item in d.items {
+        if !item.handle.is_empty() { let _=may.rewritten.insert(item.handle.clone()) }
+    }
+    for h in x.order { if d.going.contains(h) { ea_drop(mut may,mut queue,h) } }
+}
+
+priv fn ea_allowed(read:std.json.Doc,edit:std.json.Doc,was:EaFile) -> EaAllowed fails { DrawingError } {
+    let r=read.root()
+    let a=edit.root()
+    let p=le_steps(edit,r)?
+    let x=le_index(r)?
+    let log=LeLog {}
+    le_reach(a,r,x,mut p,mut log)?
+    if log.errors>0 { fail drawing_error("Conflicting edit reach in audit") }
+    let may=EaAllowed { xref:p.xrefs,adds:!p.xrefs && (p.extra || p.prior || p.copies),seed:le_handle(cad_field(r,"header"),"handseed") }
+    let whole:std.BTreeSet<str> = std.BTreeSet.new()
+    let queue:Vec<str> = []
+    if !may.xref && (p.extra || p.prior) {
+        let history=cad_field(r,"edits")
+        let it=history.elems()
+        while it.next(history) is .Some(record) {
+            if cad_str(record,"name")!=cad_str(a,"name") { continue }
+            if record.get("handle").is_some() { let _=may.rewritten.insert(le_handle(record)) }
+            break
+        }
+        if p.prior { ea_replaced(r,a,x,p,mut may,mut queue)? }
+    }
+    for (h,i) in p.first.entries_cloned() {
+        let k=p.steps[i].kind
+        if k=="copy" || k=="xref" { continue }
+        if k=="erase" { ea_drop(mut may,mut queue,h) }
+        else if k=="move" || k=="stretch" || k=="vertices" { let _=may.moved.insert(h.clone()) }
+        else if k!="layer" { let _=may.changed.insert(h.clone()) }
+        let j=x.handles.get_cloned(h) ?? continue
+        let at=x.records[j]
+        if at.kind!="entity" { continue }
+        let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(r,"model") }
+        let entity=le_node(cad_field(space,"entities"),at.cursor)?
+        let block=le_handle(entity,"blockHandle")
+        if block.is_empty() || cad_str(entity,"kind")=="insert" { continue }
+        if may.moved.contains(h) { let _=may.pictures.insert(block.clone()) }
+        if k=="erase" && (x.links.get_cloned("picture/$block") ?? "")==h { ea_drop(mut may,mut queue,block) }
+    }
+    for step in p.steps {
+        if step.kind!="change" && step.kind!="layer" { continue }
+        let s=le_node(cad_field(a,"statements"),step.cursor)?
+        if step.kind=="layer" {
+            let pos=x.names.get_cloned("layers/${author_key(cad_str(s,"name"))}") ?? continue
+            let layer=le_node(cad_field(r,"layers"),pos)?
+            if layer.get("handle").is_some() { let _=may.changed.insert(le_handle(layer)) }
+            if cad_bool(layer,"xref") { may.visretain=true }
+            continue
+        }
+        let changes=cad_field(s,"changes")
+        let h=le_handle(s)
+        if changes.get("text") is .Some(text) && text.is_str() { let _=whole.insert(h.clone()) }
+        let attrs=changes.get("attributes") ?? continue
+        let tags:std.BTreeSet<str> = std.BTreeSet.new()
+        let it=attrs.fields()
+        while it.next(attrs) is .Some(f) {
+            if f.value.is_str() { let _=tags.insert(f.key_str().ascii_upper_str()) }
+        }
+        let j=x.handles.get_cloned(h) ?? continue
+        let at=x.records[j]
+        if at.kind!="entity" { continue }
+        let space=if at.owner is .Some(pos) { le_node(cad_field(r,if at.space=="block" { "blocks" } else { "layouts" }),pos)? } else { cad_field(r,"model") }
+        let entity=le_node(cad_field(space,"entities"),at.cursor)?
+        let list=cad_field(entity,"attributes")
+        let each=list.elems()
+        while each.next(list) is .Some(attr) {
+            if tags.contains(cad_str(attr,"tag").ascii_upper_str()) && attr.get("handle").is_some() { let _=whole.insert(le_handle(attr)) }
+        }
+    }
+    let children=EaOrder {}
+    for row in was.records {
+        if row.owner.is_empty() { continue }
+        let owner=dx_key(row.owner)
+        ea_append(mut children,owner,row.key)
+        if !row.field.is_empty() && whole.contains(owner) { ea_drop(mut may,mut queue,dx_key(row.field)) }
+    }
+    loop {
+        let parent=queue.pop() ?? break
+        let i=children.ids.get_cloned(parent) ?? continue
+        for child in children.values[i] { ea_drop(mut may,mut queue,child) }
+    }
+    may
+}
+
+priv fn ea_new(may:EaAllowed,key:str) -> bool {
+    if !may.adds || may.seed.is_empty() || dx_handle(key).is_empty() { return false }
+    let h=dx_key(key)
+    h.len()>may.seed.len() || h.len()==may.seed.len() && h>=may.seed
+}
+
+priv fn ea_moves(may:EaAllowed,row:EaRecord) -> bool {
+    if may.moved.contains(row.key) || may.changed.contains(row.key) { return true }
+    if row.owner.is_empty() { return false }
+    let owner=dx_key(row.owner)
+    may.moved.contains(owner) || may.changed.contains(owner) || may.pictures.contains(owner)
+}

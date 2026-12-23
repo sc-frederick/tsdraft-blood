@@ -1,7 +1,8 @@
 import { callOf } from "../src/callsite.ts";
-import { drawingBytes, plainBytes, isProxy } from "./dwg-snapshot.mjs";
+import { lintContext } from "./lint-context.mjs";
+import { drawingBytes, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
-import { isString, isPlainRecord } from "../src/guards.ts";
+import { isString } from "../src/guards.ts";
 import { DrawingError, lint } from "../src/lint.ts";
 import { lintDWG } from "../src/write/dwg/to-dwg.ts";
 import { modelAPI } from "./model.mjs";
@@ -60,31 +61,22 @@ function source(json) {
 export function lintAPI(call) {
   const model = modelAPI(call);
 
-  function native(input, options) {
+  function native(input, options, drawing) {
     if (!input || !originalFaces()) return;
 
     if (options !== undefined) {
-      if (isProxy?.(options) || !isPlainRecord(options) || !plainBytes(options)) return;
-      const { discipline, version, standard } = options;
+      const matched = lintContext(options, drawing);
 
-      if (Object.keys(options).some((key) => !["standard", "discipline", "version"].includes(key)))
-        return;
+      if (!matched) return;
+      const { discipline, version, standard, context } = matched;
 
-      if (version !== undefined && version !== "R12" && version !== "R2018") return;
-
-      if (
-        discipline !== undefined &&
-        (!isString(discipline) || discipline.length > 65536 || standard === undefined)
-      )
-        return;
-
-      if (standard !== undefined || version !== undefined) {
+      if (standard !== undefined || version !== undefined || context) {
         const fields = standard === undefined ? undefined : plainBytes(standard);
 
         if (standard !== undefined && !fields) return;
         const settings = { format: fields ? "lint-standard" : "lint-version", discipline, version };
         const flags = encoder.encode(JSON.stringify(settings));
-        const data = outputBytes(call, input, undefined, settings, fields, flags);
+        const data = outputBytes(call, input, context, settings, fields, flags);
 
         if (data) return JSON.parse(decoder.decode(data));
 
@@ -124,7 +116,7 @@ export function lintAPI(call) {
     },
 
     lint(drawing, options) {
-      const result = native(drawingBytes(drawing), options);
+      const result = native(drawingBytes(drawing), options, drawing);
 
       return result ? located(drawing, result) : lint(drawing, options);
     },

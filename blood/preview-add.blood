@@ -1,0 +1,225 @@
+namespace tsdraft
+
+pub fn PvPlan.next(mut v:PvPlan) -> str fails { DrawingError } {
+    if v.seed==0 || v.seed==LE_GLOBAL { fail drawing_error("Exhausted preview handle range") }
+    let handle=cad_hex(v.seed)
+    v.seed+=1
+    handle
+}
+
+priv fn pv_copy(r:std.json.DocNode,x:LeIndex,at:LeLocation,h:str,s:std.json.DocNode,mut v:PvPlan) fails { DrawingError } {
+    if at.kind!="entity" || at.space=="block" { fail drawing_error("Unsupported copy source") }
+    let text=pv_source(r,at)?
+    let source=read_json(text)?
+    let e=source.root()
+    let k=cad_str(e,"kind")
+    if e.get("note").is_some() || cad_bool(e,"associative") || (k=="insert" && cad_str(e,"block").starts_with("*")) {
+        fail drawing_error("Copy requires dependent records")
+    }
+    v.charge(e.raw_bytes().len()+128)?
+    let t=rw_dxf_transform(s)?
+    let raw=pv_move(e,k,t)?
+    let moved=read_json(raw)?
+    let patch=PvPatch {}
+    patch.put("mark","")
+    let made=v.next()?
+    if v.live { v.origins.text(made,cad_str(e,"handle")) }
+    patch.text("handle",made)
+    if k=="insert" && moved.root().get("attributes") is .Some(list) {
+        let attrs:Vec<str> = []
+        let each=list.elems()
+        while each.next(list) is .Some(attr) {
+            let item=PvPatch {}
+            if attr.get("handle").is_some() {
+                let copied=v.next()?
+                if v.live { v.origins.text(copied,cad_str(attr,"handle")) }
+                item.text("handle",copied)
+            }
+            attrs.push(item.apply(attr))
+        }
+        patch.put("attributes",dx_array(attrs))
+    }
+    if k!="insert" && e.get("blockHandle").is_some() {
+        let b=le_handle(e,"blockHandle")
+        if (x.links.get_cloned("picture/$b") ?? "")==h {
+            let pos=x.names.get_cloned("record/$b") ?? fail drawing_error("Unknown dimension picture")
+            pv_picture(le_node(cad_field(r,"blocks"),pos)?,t,mut patch,mut v)?
+        }
+    }
+    let idx=v.space(at.parent)
+    v.spaces[idx].more.push(PvMore { source:h.clone(),entity:patch.apply(moved.root()),scale:t.scale })
+}
+
+priv struct PvLibrary {
+    name:str
+    wanted:std.BTreeSet<str> = std.BTreeSet.new()
+    seen:std.BTreeSet<str> = std.BTreeSet.new()
+    entries:Vec<(str,str)> = []
+    // Handles are assigned by table, while the edit lists marks per space.
+    order:Vec<(str,str)> = []
+    offset:u64=0
+    work:RwDxfWork=RwDxfWork { next:0 }
+}
+
+priv fn pv_record(id:str,handle:str) -> str {
+    let out=DxJson {}
+    out.text("id",id)
+    out.text("handle",handle)
+    out.json()
+}
+
+priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std.json.DocNode,units:str,d:LeDrawing,mut lib:PvLibrary,mut v:PvPlan) fails { DrawingError } {
+    if list.len()==0 { return }
+    v.charge(r.raw_bytes().len()+defs.raw_bytes().len()+list.raw_bytes().len())?
+    let file=rw_dxf_draw(r,defs,units,list,mut lib.work)?
+    v.charge(file.len())?
+    let json=import_dxf_geometry(file)?
+    let read=read_json(json)?
+    let root=read.root()
+    let model=cad_field(root,"model")
+    let entities=cad_field(model,"entities")
+    if list.len()!=entities.len() { fail drawing_error("Incomplete addition geometry") }
+    let census=cad_field(model,"census")
+    let items:std.BTreeMap<str,str> = std.BTreeMap.new()
+    for field in ["texts","inserts","dimensions"] {
+        let records=cad_field(census,field)
+        let cursor=records.elems()
+        while cursor.next(records) is .Some(item) { items.insert(le_handle(item),standard_raw(item)) }
+    }
+    let it=entities.elems()
+    while it.next(entities) is .Some(e) {
+        if lib.offset>=d.items.len() { fail drawing_error("Missing addition id") }
+        let item=d.items[lib.offset]
+        v.charge(lib.name.len()+e.raw_bytes().len()+128)?
+        lib.offset+=1
+        let reuse=!item.handle.is_empty()
+        let h=if reuse { item.handle.clone() } else { v.next()? }
+        let patch=PvPatch {}
+        patch.text("handle",h)
+        if cad_str(e,"startFrom")=="widths" {
+            patch.text("startFrom","file")
+            patch.put("stored",standard_raw(cad_field(e,"at")))
+        }
+        if item.kind=="insert" {
+            let name=author_key(cad_str(e,"block"))
+            let pos=x.names.get_cloned("blocks/$name") ?? fail drawing_error("Missing insertion block")
+            let existing=le_node(cad_field(r,"blocks"),pos)?
+            if cad_str(existing,"name").starts_with("*") || existing.get("handle").is_none() {
+                fail drawing_error("Unsupported insertion block")
+            }
+            if e.get("blockHandle").is_some() { patch.text("blockHandle",cad_str(existing,"handle")) }
+            if e.get("attributes") is .Some(attrs) {
+                let attrsOut:Vec<str> = []
+                let each=attrs.elems()
+                while each.next(attrs) is .Some(attr) {
+                    let updated=PvPatch {}
+                    if attr.get("handle").is_none() { fail drawing_error("Unnumbered attribute") }
+                    updated.text("handle",v.next()?)
+                    if cad_str(attr,"startFrom")=="widths" {
+                        updated.text("startFrom","file")
+                        updated.put("stored",standard_raw(cad_field(attr,"at")))
+                    }
+                    attrsOut.push(updated.apply(attr))
+                }
+                if !attrsOut.is_empty() { let _=v.next()? }
+                patch.put("attributes",dx_array(attrsOut))
+            }
+        }
+        let mark=DxJson {}
+        mark.text("format","1")
+        mark.text("name",lib.name)
+        mark.text("id",item.id)
+        mark.text("handle",h)
+        mark.text("hash",rw_dxf_hash(e)?)
+        patch.put("mark",mark.json())
+        let text=patch.apply(e)
+        let row=if items.get_cloned(le_handle(e)) is .Some(raw) {
+            let entry=read_json(raw)?
+            pv_census_item(entry.root(),text,false,1.0)?
+        } else { "" }
+        let i=v.space(item.space)
+        if reuse { v.spaces[i].reused.insert(h.clone(),v.spaces[i].more.len()) }
+        lib.order.push((item.id.clone(),h.clone()))
+        v.spaces[i].more.push(PvMore { entity:move text,census:move row,reuse })
+    }
+    for field in ["layers","linetypes","textStyles"] {
+        let records=cad_field(root,field)
+        let cursor=records.elems()
+        while cursor.next(records) is .Some(record) {
+            let key="$field/${author_key(cad_str(record,"name"))}"
+            if !lib.wanted.contains(key) || !lib.seen.insert(key.clone()) { continue }
+            lib.entries.push((field.clone(),standard_raw(record)))
+            lib.order.push(("@$field/${cad_str(record,"name")}",""))
+        }
+    }
+}
+
+priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) fails { DrawingError } {
+    let d=LeDrawing {}
+    let log=LeLog {}
+    let add=cad_field(a,"additions")
+    let defs=cad_field(add,"definitions")
+    let model=cad_field(add,"model")
+    let layouts=cad_field(add,"layouts")
+    let members=edit_members(layouts)
+    le_collect(model,"",mut d)?
+    for m in members {
+        let cursor=m.cursor
+        let field=cursor.next(layouts) ?? fail drawing_error("Missing paper additions")
+        le_collect(field.value,m.key,mut d)?
+    }
+    if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
+    if log.errors!=0 { fail drawing_error("Unresolved previous edit marks") }
+    if !p.extra { v.going=move d.going; return }
+    let why=le_plan_add(a,r,x,d)?
+    if !why.is_empty() { fail drawing_error(why) }
+    let lib=PvLibrary { name:cad_str(a,"name") }
+    // Keep the original handle only for an in-place replacement. Extra
+    // records such as owned blocks need a separate numbering pass.
+    for item in d.items {
+        if !lint_has(["line","arc","circle","polyline","text","mtext","point","solid","ellipse","spline","insert"],item.kind) {
+            fail drawing_error("Unsupported addition kind")
+        }
+    }
+    for field in ["layers","linetypes","textStyles"] {
+        let list=cad_field(defs,field)
+        let it=list.elems()
+        while it.next(list) is .Some(item) {
+            let key="$field/${author_key(cad_str(item,"name"))}"
+            if !x.names.contains(key) { let _=lib.wanted.insert(move key) }
+        }
+    }
+    let units=match cad_num(cad_field(r,"header"),"insunits").to_u64() {
+        1=>"in",2=>"ft",4=>"mm",5=>"cm",6=>"m",_=>cad_str(a,"units","in")
+    }
+    pv_add_space(r,x,defs,model,units,d,mut lib,mut v)?
+    for m in members {
+        let cursor=m.cursor
+        let field=cursor.next(layouts) ?? fail drawing_error("Missing layout additions")
+        if field.value.len()==0 { continue }
+        let pos=x.names.get_cloned("layouts/${author_key(m.key)}") ?? fail drawing_error("Unknown addition layout")
+        let layout=le_node(cad_field(r,"layouts"),pos)?
+        let paper=if cad_num(layout,"paperUnits")==1.0 { "mm" } else { "in" }
+        pv_add_space(r,x,defs,field.value,paper,d,mut lib,mut v)?
+    }
+    v.going=move d.going
+    if lib.offset!=d.items.len() || lib.seen.len()!=lib.wanted.len() { fail drawing_error("Incomplete definition transfer") }
+    let handles:std.BTreeMap<str,str> = std.BTreeMap.new()
+    for key in ["layers","linetypes","textStyles"] {
+        let list:Vec<str> = []
+        for (field,raw) in lib.entries {
+            if field!=key { continue }
+            let doc=read_json(raw)?
+            let h=v.next()?
+            let patch=PvPatch {}
+            patch.text("handle",h)
+            list.push(patch.apply(doc.root()))
+            handles.insert("@$field/${cad_str(doc.root(),"name")}",move h)
+        }
+        v.definitions.insert(key.clone(),move list)
+    }
+    for (id,h) in lib.order {
+        let handle=if h.is_empty() { handles.get_cloned(id) ?? fail drawing_error("Unallocated definition") } else { h.clone() }
+        v.record.push(pv_record(id,handle))
+    }
+}

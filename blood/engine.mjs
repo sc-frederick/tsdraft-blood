@@ -13,6 +13,7 @@ import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { containerReader } from "./read-container.mjs";
 import { objectReader } from "./object-read.mjs";
+import { previewAPI } from "./preview.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
 import { reviewAPI } from "./review.mjs";
@@ -31,6 +32,11 @@ import { canonicalAPI } from "./canonical.mjs";
 import { modelerAPI } from "./modeler.mjs";
 import { definitionsAPI } from "./definitions.mjs";
 import { tableAPI } from "./table-api.mjs";
+import { mediaAPI } from "./media-api.mjs";
+import { layoutAPI } from "./layout-api.mjs";
+import { leaderAPI } from "./leader-api.mjs";
+import { questionsAPI } from "./questions.mjs";
+import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -88,6 +94,11 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_edit_audit",
+  "tsdraft_questions",
+  "tsdraft_leader",
+  "tsdraft_layout",
+  "tsdraft_media",
   "tsdraft_table",
   "tsdraft_canonical",
   "tsdraft_modeler",
@@ -186,8 +197,14 @@ export function createEngine(call) {
     ...lintAPI(call),
     ...reviewAPI(call, tsdraft),
     ...readOperations(call, tsdraft),
+    ...previewAPI(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...editAuditAPI(call),
+    ...questionsAPI(call),
+    ...leaderAPI(call),
+    ...layoutAPI(call),
+    ...mediaAPI(call),
     ...tableAPI(call),
     ...canonicalAPI(call),
     ...modelerAPI(call),
@@ -275,12 +292,11 @@ export function createEngine(call) {
     },
   };
 
-  return Object.assign(
-    engine,
-    outputAPI(call, engine),
-    readAPI(call, engine),
-    rewriteAPI(call, engine),
-  );
+  Object.assign(engine, outputAPI(call, engine), readAPI(call, engine), rewriteAPI(call, engine));
+  engine.dxfEditor.structure = engine.dxfStructure;
+  registerAuditEditors(engine.dxfEditor, engine.dwgEditor);
+
+  return engine;
 }
 
 export function result(symbol, output, written, optional) {

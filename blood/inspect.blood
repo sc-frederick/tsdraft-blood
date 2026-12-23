@@ -54,19 +54,33 @@ priv fn inspect_outline(mut space: InspectSpace,place: InspectPlace,e: std.json.
 
 priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: std.json.DocNode,s: Scene,
     refs: std.json.DocNode,library: [Scene],at: ScenePlace,source: InspectPlace,where: str,mut log: Inspection) fails { DrawingError } {
+    inspect_walk(mut space,root,record,s,refs,library,at,source,where,[],0,0,mut log)?
+}
+
+priv fn inspect_walk(mut space: InspectSpace,root: std.json.DocNode,record: std.json.DocNode,s: Scene,
+    refs: std.json.DocNode,library: [Scene],at: ScenePlace,source: InspectPlace,where: str,
+    cuts: [InspectBlocks],scene: u64,group: u64,mut log: Inspection) fails { DrawingError } {
     let list = cad_field(record,"entities")
     let it = list.elems()
+    let reduced = !cuts.is_empty() && at.depth > 0
+    let count = if reduced { cuts[scene].blocks[group].members.len() } else { list.len() }
     let place = source.clone()
     let attr_index: u64 = 0
-    for i in 0..list.len() {
+    for j in 0..count {
         if log.capped { break }
+        let i = j
+        if reduced {
+            let member = cuts[scene].blocks[group].members[j]
+            i = member.index
+            it = member.cursor
+        }
         let .Some(e) = it.next(list) else { break }
         if at.depth == 0 {
             place = inspect_source(e,i)
             if log.read.enabled { inspect_read_place(mut place,e,log.read,mut attr_index) }
             log.location = inspect_location(where,place)
         }
-        if (at.depth > 0 || !space.window.notes.is_empty()) && !inspect_spend(mut log,16+e.raw_bytes().len()/16+place.id.len()+place.layer.len()) { break }
+        if !reduced && (at.depth > 0 || !space.window.notes.is_empty()) && !inspect_spend(mut log,16+e.raw_bytes().len()/16+place.id.len()+place.layer.len()) { break }
         let kind = cad_str(e,"kind")
         let layer = scene_layer(s,cad_str(e,"layer"),at)?
         if log.read.over && log.read.skip.contains(author_key(layer.name)) { continue }
@@ -104,6 +118,11 @@ priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: s
             if at.depth >= 64 { fail drawing_error("Inspection exceeds 64 levels of nested blocks") }
             let name = cad_str(e,"block")
             let .Some(k) = s.plan.by_name.get_cloned(author_key(name)) else { fail drawing_error("Unknown block $name") }
+            if !cuts.is_empty() {
+                let cut = cuts[scene].blocks[k]
+                if !cut.draws { continue }
+                if at.depth == 0 && !inspect_steps(mut log,cut.steps) { break }
+            }
             let b = s.plan.blocks[k]
             let origin = cad_point(e,"at")
             let scale = cad_point(e,"scale",1.0)
@@ -117,13 +136,13 @@ priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: s
                 let external = given.get("drawing") ?? given
                 child.layer_prefix = "${b.name}|"
                 child.prefix.push("${b.name}|")
-                inspect_collect(mut space,external,external,library[slot],cad_field(given,"xrefs"),library,child,place,where,mut log)?
+                inspect_walk(mut space,external,external,library[slot],cad_field(given,"xrefs"),library,child,place,where,cuts,slot,library[slot].plan.blocks.len(),mut log)?
                 continue
             }
             let cursor = b.cursor
             let block = cursor.next(cad_field(root,"blocks")) ?? root
             child.owner = b.record.clone()
-            inspect_collect(mut space,root,block,s,refs,library,child,place,where,mut log)?
+            inspect_walk(mut space,root,block,s,refs,library,child,place,where,cuts,scene,k,mut log)?
             let attrs = cad_field(block,"attributes")
             let definitions = attrs.elems()
             while definitions.next(attrs) is .Some(attr) {
@@ -132,7 +151,7 @@ priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: s
                 if used.off || used.frozen || space.window.frozen.contains(author_key(used.name)) { continue }
                 let tag = cad_str(attr,"tag")
                 let value = cad_str(cad_field(e,"attributes"),tag,cad_str(attr,"value"))
-                if value.trim().is_empty() { continue }
+                if !inspect_nonblank(value) { continue }
                 let by = place.clone()
                 if space.keep_path { by.path.push(author_key(used.name)) }
                 by.attribute = tag
@@ -143,7 +162,7 @@ priv fn inspect_collect(mut space: InspectSpace,root: std.json.DocNode,record: s
             }
         } else if kind == "text" || kind == "paragraph" {
             let value = cad_str(e,"value")
-            if value.trim().is_empty() { continue }
+            if !inspect_nonblank(value) { continue }
             if kind == "text" {
                 let t = cad_text(e,s.plan,move value)?
                 if s.reading {
@@ -359,7 +378,11 @@ priv fn inspect_run(root: std.json.DocNode,options: std.json.DocNode,refs: std.j
     model.ink_gap = opt.gap
     model.trace = log.read.selective && opt.gap > 0.0
     if options.get("over") is .Some(over) { inspect_background(root,options,over,mut model,mut log)? }
-    inspect_collect(mut model,root,root,s,refs,library,ScenePlace {},InspectPlace {},"model space",mut log)?
+    let cuts: Vec<InspectBlocks> = []
+    if !opt.tips && !log.read.selective && !s.plan.blocks.is_empty() {
+        cuts = inspect_cuts(root,refs,s,library,mut log)
+    }
+    inspect_walk(mut model,root,root,s,refs,library,ScenePlace {},InspectPlace {},"model space",cuts,library.len(),0,mut log)?
     inspect_target_letters(mut model,mut log)
     inspect_chains(mut model,root,s,opt,mut log)?
     let unjoined = InspectSpace {}
@@ -385,7 +408,7 @@ priv fn inspect_run(root: std.json.DocNode,options: std.json.DocNode,refs: std.j
         let paper_units = if sheet.paper.inches { "in" } else { "mm" }
         space.trace = log.read.enabled && log.read.selective
         space.ink_gap = inspect_inches(1.0/32.0,1.0,paper_units)/plot
-        inspect_collect(mut space,root,record,s,refs,library,ScenePlace { owner: sheet.record.clone() },InspectPlace {},where,mut log)?
+        inspect_walk(mut space,root,record,s,refs,library,ScenePlace { owner: sheet.record.clone() },InspectPlace {},where,cuts,library.len(),0,mut log)?
         inspect_target_letters(mut space,mut log)
         inspect_chains(mut space,record,s,opt,mut log)?
         if !log.capped { inspect_read_sizes(space,paper_units,mut log); inspect_judge(space,mut log) }

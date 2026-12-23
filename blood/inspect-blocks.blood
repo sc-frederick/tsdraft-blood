@@ -1,0 +1,151 @@
+// Compute what each block can contribute before spending the walk budget.
+// A tree of line-only inserts, blank text or unloaded references can be
+// exponentially larger than the file. Keep source indices for dimensions.
+namespace tsdraft
+
+priv struct InspectMember {
+    index: u64
+    cursor: std.json.DocElems
+    child: Option<u64> = .None
+    characters: u64 = 0
+}
+
+priv struct InspectBlock {
+    members: Vec<InspectMember> = []
+    draws: bool = false
+    // Expanded work up to one more than the maximum possible allowance.
+    steps: u64 = 0
+}
+
+priv struct InspectBlocks {
+    blocks: Vec<InspectBlock> = []
+    pool: u64 = 0
+}
+
+priv fn inspect_nonblank(value: str) -> bool {
+    for c in value.chars() { if !def_space(c) { return true } }
+    false
+}
+
+priv fn inspect_member(e: std.json.DocNode,s: Scene,i: u64,cursor: std.json.DocElems) -> Option<InspectMember> {
+    let kind = cad_str(e,"kind")
+    let name = cad_str(e,"layer")
+    // Layer zero inherits the actual insert's layer at the point of use.
+    if name != "0" && s.layers.get_view(author_key(name)) is .Some(layer) {
+        if layer.frozen || (layer.off && kind != "insert") { return .None }
+    }
+    let item = InspectMember { index: i,cursor }
+    if kind == "insert" {
+        item.child = s.plan.by_name.get_cloned(author_key(cad_str(e,"block")))
+        if item.child.is_none() { return .None }
+    } else if kind == "text" || kind == "paragraph" {
+        let v = cad_str(e,"value")
+        if !inspect_nonblank(v) { return .None }
+        item.characters = lint_units16(v)/32
+    } else if kind == "polyline" {
+        if !cad_bool(e,"closed") || cad_count(e,"points") < 3 { return .None }
+    } else if kind != "leader" && kind != "table" && !kind.ends_with("-dimension") { return .None }
+    .Some(move item)
+}
+
+// Include one synthetic block for a referenced model. A loaded attachment
+// may itself contribute text, so settle each referenced scene first.
+priv fn inspect_select(root: std.json.DocNode,refs: std.json.DocNode,s: Scene,library: [Scene],
+    mut all: Vec<InspectBlocks>,slot: u64) {
+    if !all[slot].blocks.is_empty() { return }
+    let n = s.plan.blocks.len()
+    let refs_of: Vec<Vec<u64>> = []
+    let pending: Vec<u64> = []
+    let todo: Vec<u64> = []
+    let cut = InspectBlocks {}
+    let count = if slot == library.len() { n } else { n+1 }
+    for i in 0..count { refs_of.push([]); pending.push(0) }
+    let blocks = cad_field(root,"blocks")
+    for i in 0..count {
+        let group = InspectBlock {}
+        if i < n && s.plan.blocks[i].xref {
+            if s.loaded.get_cloned(i) is .Some((key,child)) && refs.get(key) is .Some(given) {
+                let external = given.get("drawing") ?? given
+                inspect_select(external,cad_field(given,"xrefs"),library[child],library,mut all,child)
+                let loaded = all[child].blocks[library[child].plan.blocks.len()]
+                group.draws = loaded.draws
+                group.steps = loaded.steps
+            }
+        } else {
+            let record = root
+            if i < n {
+                let cursor = s.plan.blocks[i].cursor
+                record = cursor.next(blocks) ?? root
+            }
+            let attributes = if i == n { 0 } else { cad_count(record,"attributes") }
+            group.draws = attributes > 0
+            group.steps = 1+attributes
+            let list = cad_field(record,"entities")
+            let it = list.elems()
+            for j in 0..list.len() {
+                let cursor = it
+                let .Some(e) = it.next(list) else { break }
+                let .Some(item) = inspect_member(e,s,j,cursor) else { continue }
+                if item.child is .Some(k) {
+                    refs_of[k].push(i)
+                    pending[i] += 1
+                } else {
+                    group.draws = true
+                    group.steps += 1+item.characters
+                }
+                group.members.push(move item)
+            }
+        }
+        if pending[i] == 0 { todo.push(i) }
+        cut.blocks.push(move group)
+    }
+    // Charge each occurrence of a child. No recursion through user blocks.
+    let next: u64 = 0
+    while next < todo.len() {
+        let k = todo[next]
+        next += 1
+        let draws = cut.blocks[k].draws
+        let work = cut.blocks[k].steps
+        for parent in refs_of[k] {
+            if draws {
+                cut.blocks[parent].draws = true
+                let cost = cut.blocks[parent].steps+1+work
+                cut.blocks[parent].steps = if cost > 1000000000 { 1000000000 } else { cost }
+            }
+            pending[parent] -= 1
+            if pending[parent] == 0 { todo.push(parent) }
+        }
+    }
+    // Keep unresolved cycles for the ordinary guarded walk to diagnose.
+    for i in 0..count { if pending[i] > 0 { cut.blocks[i].draws = true; cut.blocks[i].steps = 0 } }
+    for i in 0..count {
+        if !cut.blocks[i].draws || (i < n && s.plan.blocks[i].xref) { continue }
+        let kept: Vec<InspectMember> = []
+        cut.pool += 1
+        for item in cut.blocks[i].members {
+            if item.child is .Some(child) && !cut.blocks[child].draws { continue }
+            kept.push(item.clone())
+            cut.pool += 1+item.characters
+        }
+        cut.blocks[i].members = move kept
+    }
+    all[slot] = move cut
+}
+
+priv fn inspect_cuts(root: std.json.DocNode,refs: std.json.DocNode,s: Scene,library: [Scene],mut log: Inspection) -> Vec<InspectBlocks> {
+    let all: Vec<InspectBlocks> = []
+    for _ in 0..(library.len()+1) { all.push(InspectBlocks {}) }
+    inspect_select(root,refs,s,library,mut all,library.len())
+    for cut in all { log.pool += cut.pool }
+    move all
+}
+
+// An insert has 64 free steps. The drawing also receives one shared pass
+// over the retained definitions. A walk that cannot possibly fit stops at
+// this occurrence without materializing millions of transformed copies.
+priv fn inspect_steps(mut log: Inspection,steps: u64) -> bool {
+    if steps <= 64 { return true }
+    let pooled = if log.pool < steps-64 { log.pool } else { steps-64 }
+    log.pool -= pooled
+    inspect_spend(mut log,(steps-64-pooled)*16)
+}

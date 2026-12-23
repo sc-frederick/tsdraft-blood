@@ -1,0 +1,252 @@
+namespace tsdraft
+
+priv fn pv_degrees(a:f64) -> f64 {
+    if a>=0.0 && a<360.0 { return a }
+    let n=a%360.0
+    if n<0.0 { n+360.0 } else if n==0.0 { 0.0 } else { n }
+}
+
+priv fn pv_identity(t:RwDxfTransform) -> bool {
+    !t.reflected && t.scale==1.0 && t.degrees==0.0 && t.by.x==0.0 && t.by.y==0.0
+}
+
+priv fn pv_pair(p:GeoPoint) -> str fails { DrawingError } {
+    let x=pv_number(p.x)?
+    let y=pv_number(p.y)?
+    "[$x,$y]"
+}
+
+priv fn pv_map(p:GeoPoint,t:RwDxfTransform,mode:str="") -> str fails { DrawingError } {
+    pv_pair(rw_dxf_map(t,p,!mode.is_empty(),mode=="direction"))?
+}
+
+priv fn pv_points(list:std.json.DocNode,t:RwDxfTransform) -> str fails { DrawingError } {
+    let out:Vec<str> = []
+    let it=list.elems()
+    while it.next(list) is .Some(point) { out.push(pv_map(cad_pair(point),t)?) }
+    dx_array(out)
+}
+
+priv fn pv_scaled(list:std.json.DocNode,scale:f64) -> str fails { DrawingError } {
+    let out:Vec<str> = []
+    let it=list.elems()
+    while it.next(list) is .Some(n) {
+        let v=(n.as_f64() ?? fail drawing_error("Expected a list of numbers"))*scale
+        out.push(pv_number(v)?)
+    }
+    dx_array(out)
+}
+
+priv fn pv_move(e:std.json.DocNode,k:str,t:RwDxfTransform,depth:u64=0) -> str fails { DrawingError } {
+    if depth>3 { fail drawing_error("Unsupported nested movement") }
+    if pv_identity(t) { return standard_raw(e) }
+    let p=PvPatch {}
+    if t.reflected && !lint_has(["line","polyline","circle","arc","ellipse","spline","point","solid","insert","mtext"],k) {
+        fail drawing_error("Mirror requires additional text or object placement")
+    }
+    let fields=match k {
+        "line"=>"from to",
+        "circle" | "arc" | "ellipse"=>"center",
+        "point" | "mtext" | "insert" | "underlay" | "table" | "image" | "paragraph" | "root" | "symbol" | "field"=>"at",
+        "text" | "attribute"=>"at stored alignAt",
+        "dimension"=>"from to line textAt",
+        "radial-dimension"=>"center point start jog textAt",
+        "angular-dimension"=>"vertex from to at textAt",
+        "arc-length-dimension"=>"center at textAt",
+        "ordinate-dimension"=>"origin feature leaderEnd textAt",
+        "multileader"=>"at textAt",
+        "family"=>"base",
+        "viewport"=>"center",
+        "polyline" | "solid" | "wipeout" | "hatch" | "loop" | "gradient" | "spline" | "leader" | "ole-frame" | "columns"=>"",
+        _=>fail drawing_error("Cannot move $k in a preview"),
+    }
+    for field in fields.split(" ") {
+        if !field.is_empty() && e.get(field).is_some() { p.put(field,pv_map(cad_point(e,field),t)?) }
+    }
+    for field in ["majorAxis","u","v","offset","direction","horizontal","startTangent","endTangent","textDirection"] {
+        let n=e.get(field) ?? continue
+        if field=="offset" && k!="family" { continue }
+        if !n.is_array() { continue }
+        if field=="direction" && k=="multileader" && cad_count(e,"roots")==0 { continue }
+        if field=="textDirection" && (e.get("block").is_some() || cad_str(e,"text")=="" && cad_at(n,0)==1.0 && cad_at(n,1)==0.0) { continue }
+        let mode=if field=="majorAxis" || field=="u" || field=="v" || field=="offset" { "vector" } else { "direction" }
+        p.put(field,pv_map(cad_pair(n),t,mode)?)
+    }
+    for field in ["points","controlPoints","fitPoints","corners","first","second","clip"] {
+        if field=="clip" && k!="image" && k!="underlay" { continue }
+        if e.get(field) is .Some(n) && n.is_array() { p.put(field,pv_points(n,t)?) }
+    }
+    let sizes=match k {
+        "circle" | "arc"=>"radius",
+        "polyline"=>"width",
+        "text" | "attribute"=>"height",
+        "mtext" | "paragraph" | "field"=>"height width",
+        "columns"=>"height gutter",
+        "multileader"=>"landing width boxHeight landingGap textHeight arrowSize",
+        "root"=>"landing",
+        "hatch"=>"patternScale",
+        "symbol"=>"scale",
+        _=>"",
+    }
+    for field in sizes.split(" ") {
+        if !field.is_empty() && e.get(field).is_some() { p.num(field,cad_num(e,field)*t.scale)? }
+    }
+    if k=="point" {
+        let angle=cad_num(e,"rotation")
+        let r=pv_degrees((if t.reflected { -angle } else { angle })-t.degrees)
+        if r==0.0 { p.put("rotation","") } else { p.num("rotation",r)? }
+    } else if k=="arc" {
+        let a=cad_num(e,"start")
+        let b=cad_num(e,"end")
+        p.num("start",pv_degrees(t.degrees+(if t.reflected { -b } else { a })))?
+        p.num("end",pv_degrees(t.degrees+(if t.reflected { -a } else { b })))?
+    } else if k=="ellipse" && t.reflected && e.get("startParameter").is_some() && e.get("endParameter").is_some() {
+        p.num("startParameter",pv_degrees(-cad_num(e,"endParameter")))?
+        p.num("endParameter",pv_degrees(-cad_num(e,"startParameter")))?
+    } else if k=="dimension" && cad_str(e,"type")=="linear" {
+        let angle=pv_degrees(cad_num(e,"angle")+t.degrees)
+        if angle==0.0 { p.put("angle","") } else { p.num("angle",angle)? }
+    } else if k=="family" || k=="gradient" { p.num("angle",pv_degrees(cad_num(e,"angle")+t.degrees))? }
+    else if k=="hatch" && e.get("patternAngle").is_some() { p.num("patternAngle",pv_degrees(cad_num(e,"patternAngle")+t.degrees))? }
+    else if k=="mtext" && t.reflected {
+        let angle=cad_num(e,"rotation")
+        if angle.abs()>36000000.0 { fail drawing_error("Unsupported paragraph rotation") }
+        let dir=geo_direction(angle*std.f64.PI/180.0)
+        let after=rw_dxf_map(t,dir,true,true)
+        let reversed=if dir.x.abs()>1e-9 { dir.x*after.x<0.0 } else { dir.y*after.y<0.0 }
+        p.num("rotation",pv_degrees(t.degrees-angle+(if reversed { 180.0 } else { 0.0 })))?
+        let attach=cad_num(e,"attachment").to_u64()
+        if attach>=1 && attach<=9 {
+            let row=(attach-1)/3
+            let col=(attach-1)%3
+            let index=if reversed { row*3+(2-col) } else { (2-row)*3+col }
+            p.num("attachment",(index+1).to_f64())?
+        }
+    } else if lint_has(["text","attribute","mtext","insert","paragraph","underlay","symbol"],k) {
+        let r=cad_num(e,"rotation")
+        p.num("rotation",pv_degrees(if t.reflected { t.degrees-r+180.0 } else { r+t.degrees }))?
+    }
+    if k=="insert" || k=="underlay" {
+        let scale=cad_point(e,"scale")
+        p.put("scale",pv_pair(GeoPoint { x:scale.x*(if t.reflected { -1.0 } else { t.scale }),y:scale.y*t.scale })?)
+    }
+    if k=="loop" { p.put("edges","") }
+    if k=="polyline" && t.reflected && e.get("bulges").is_some() { p.put("bulges",pv_scaled(cad_field(e,"bulges"),-1.0)?) }
+    if k=="spline" && e.get("fitPoints").is_some() && t.scale!=1.0 {
+        let factor=match cad_str(e,"knotSpacing") { "chord"=>t.scale,"square-root"=>t.scale.sqrt(),_=>1.0 }
+        p.put("knots",pv_scaled(cad_field(e,"knots"),factor)?)
+    }
+    for key in ["heights","dashes"] {
+        if e.get(key) is .Some(list) { p.put(key,pv_scaled(list,t.scale)?) }
+    }
+    for key in ["columns","paragraph","gradient","block"] {
+        if key=="block" && k!="multileader" { continue }
+        let n=e.get(key) ?? continue
+        if n.is_object() { p.put(key,pv_move(n,if key=="block" { "symbol" } else { key.clone() },t,depth+1)?) }
+    }
+    for key in ["widths","attributes","loops","patternLines","shafts","roots"] {
+        let list=e.get(key) ?? continue
+        if !list.is_array() { continue }
+        let items:Vec<str> = []
+        let it=list.elems()
+        while it.next(list) is .Some(n) {
+            if key=="widths" { items.push(pv_scaled(n,t.scale)?) }
+            else if key=="shafts" { items.push(pv_points(n,t)?) }
+            else {
+                let child=match key { "attributes"=>"attribute","loops"=>"loop","patternLines"=>"family",_=>"root" }
+                items.push(pv_move(n,child,t,depth+1)?)
+            }
+        }
+        p.put(key,dx_array(items))
+    }
+    p.apply(e)
+}
+
+// Preserve the arc's sagitta when just one end is pulled. le_stretch
+// already rejects a middle-only crossing and a collapsed side.
+priv fn pv_stretch_arc(e:std.json.DocNode,w:ReadBox,t:RwDxfTransform) -> str fails { DrawingError } {
+    let at=cad_point(e,"center")
+    let r=cad_num(e,"radius")
+    let start=cad_num(e,"start")
+    let end=cad_num(e,"end")
+    let span=pv_degrees(end-start)
+    if span==0.0 { span=360.0 }
+    let a=le_arc(at,r,start)
+    let b=le_arc(at,r,end)
+    let tol=1.7763568394002505e-15*(at.x.abs()+at.y.abs()+r).max(1.0)
+    if le_inside(w,a,tol) && le_inside(w,b,tol) { return pv_move(e,"arc",t)? }
+    let u=le_displace(a,w,t.by,tol)
+    let v=le_displace(b,w,t.by,tol)
+    let was=inspect_distance(a,b)
+    let chord=inspect_distance(u,v)
+    let bulge=js_tan(span*std.f64.PI/180.0/4.0)
+    if chord<=0.0 || was<=0.0 { fail drawing_error("Degenerate stretched arc") }
+    if chord!=was { bulge=bulge*was/chord }
+    let off=(chord/2.0)*(1.0-bulge*bulge)/(2.0*bulge)
+    let center=GeoPoint { x:(u.x+v.x)/2.0-(v.y-u.y)/chord*off,y:(u.y+v.y)/2.0+(v.x-u.x)/chord*off }
+    let p=PvPatch {}
+    p.put("center",pv_pair(center)?)
+    p.num("radius",js_hypot(chord/2.0,off))?
+    p.num("start",pv_degrees(js_atan2(u.y-center.y,u.x-center.x)*180.0/std.f64.PI))?
+    p.num("end",pv_degrees(js_atan2(v.y-center.y,v.x-center.x)*180.0/std.f64.PI))?
+    p.apply(e)
+}
+
+priv fn pv_stretch(e:std.json.DocNode,s:std.json.DocNode) -> str fails { DrawingError } {
+    let p=PvPatch {}
+    if cad_str(s,"kind")=="vertices" {
+        p.take(s,"points")
+        let n=s.get("bulges") ?? cad_field(e,"bulges")
+        let it=n.elems()
+        let any=false
+        while it.next(n) is .Some(b) { if (b.as_f64() ?? 0.0)!=0.0 { any=true; break } }
+        p.put("bulges",if any { standard_raw(n) } else { "" })
+        return p.apply(e)
+    }
+    let w=ReadBox {}
+    w.points(cad_field(s,"window"))
+    let by=cad_point(s,"by")
+    let k=cad_str(e,"kind")
+    let t=RwDxfTransform { about:GeoPoint { x:0.0,y:0.0 }, by,scale:1.0,degrees:0.0 }
+    if k=="arc" { return pv_stretch_arc(e,w,t)? }
+    if k=="dimension" {
+        for key in ["from","to","line","textAt"] {
+            if !le_inside(w,cad_point(e,key)) { fail drawing_error("Partial dimension stretch needs a new picture") }
+        }
+        return pv_move(e,k,t)?
+    }
+    if k=="line" {
+        for key in ["from","to"] { p.put(key,pv_pair(le_displace(cad_point(e,key),w,by))?) }
+    } else if k=="polyline" || k=="solid" {
+        let list=cad_field(e,"points")
+        let it=list.elems()
+        let before:Vec<GeoPoint> = []
+        let after:Vec<GeoPoint> = []
+        let points:Vec<str> = []
+        while it.next(list) is .Some(n) {
+            let q=cad_pair(n)
+            before.push(q)
+            let out=le_displace(q,w,by)
+            after.push(out)
+            points.push(pv_pair(out)?)
+        }
+        p.put("points",dx_array(points))
+        if e.get("bulges") is .Some(bulges) {
+            let items:Vec<str> = []
+            let each=bulges.elems()
+            while each.next(bulges) is .Some(v) {
+                let i=items.len()
+                if i>=before.len() { fail drawing_error("Invalid bulge count") }
+                let j=(i+1)%before.len()
+                let was=inspect_distance(before[i],before[j])
+                let now=inspect_distance(after[i],after[j])
+                let b=v.as_f64() ?? 0.0
+                items.push(pv_number(if was==now || b==0.0 { b } else { b*was/now })?)
+            }
+            p.put("bulges",dx_array(items))
+        }
+    } else if lint_has(["point","circle","text","mtext","insert"],k) {
+        return pv_move(e,k,t)?
+    } else { fail drawing_error("Unsupported stretch of $k") }
+    p.apply(e)
+}

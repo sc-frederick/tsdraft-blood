@@ -38,11 +38,15 @@ node check-import-modeler.mjs dist/tsdraft-blood
 node check-read-guard.mjs dist/tsdraft-blood --examples
 node check-read-picture.mjs dist/tsdraft-blood --examples
 node check-inspect-read.mjs dist/tsdraft-blood --examples
+node check-lint-context-cli.mjs dist/tsdraft-blood
+node check-edit-audit-cli.mjs dist/tsdraft-blood
+node check-questions-cli.mjs dist/tsdraft-blood
 node check-inspect.mjs dist/tsdraft-blood --examples --dense
 node check-intent.mjs dist/tsdraft-blood
 node check-edit-shape.mjs dist/tsdraft-blood
 node check-schedule-cli.mjs dist/tsdraft-blood
 node check-lint-edit.mjs dist/tsdraft-blood
+node check-preview.mjs dist/tsdraft-blood --live
 node check-callouts.mjs dist/tsdraft-blood --examples
 node check-rewrite-dxf.mjs dist/tsdraft-blood
 node check-rewrite-dwg.mjs dist/tsdraft-blood

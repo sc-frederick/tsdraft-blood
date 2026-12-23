@@ -115,6 +115,7 @@ export function outputBytes(call, json, refs, settings, assets, options) {
     "inspect-read-dimensions",
     "callouts",
     "lint-edit",
+    "edit-preview",
   ].includes(settings.format);
 
   const n = span(json, (read ? 64 : 4) * 1024 * 1024);

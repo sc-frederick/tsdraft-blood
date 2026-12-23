@@ -88,6 +88,7 @@ export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typ
   readScheduleJSON(json: string, where: import("../dist/index.js").ScheduleWhere): import("../dist/index.js").ReadSchedule;
   scheduleRowsJSON(json: string, request: ScheduleRequest): ReturnType<typeof import("../dist/edit/schedule.js").rowPlan>;
   placeCalloutsJSON(read: string, callouts: string, options: string): import("../dist/index.js").CalloutPlacement<import("../dist/index.js").Placeable>[];
+  editPreviewJSON(read: string, edit: string): import("../dist/index.js").EditPreview;
   lintEditJSON(edit: string, read: string): import("../dist/index.js").EditDiagnostic[];
   lintDWGJSON(json: string): ReturnType<typeof import("../dist/index.js").lintDWG>;
   checkIntentJSON(json: string, intent: string): ReturnType<typeof import("../dist/index.js").checkIntent>;

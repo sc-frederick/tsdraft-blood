@@ -12,7 +12,7 @@ const temp = mkdtempSync(join(tmpdir(), "tsdraft-inspect-"));
 const checked = new Set();
 let count = 0;
 
-function compare(name, drawing, options) {
+function compare(name, drawing, options, textOnly = false) {
   const input = JSON.stringify(drawing);
   const model = fromJSON(input);
   const path = join(temp, "drawing.json");
@@ -25,6 +25,7 @@ function compare(name, drawing, options) {
     ["inspect", inspectText],
     ["inspect-dimensions", inspectDimensions],
   ]) {
+    if (textOnly && inspect !== inspectText) continue;
     const file = count++ % 4 < 2;
 
     const expected = JSON.parse(
@@ -72,6 +73,48 @@ const leader = { name: "L", textHeight: 0.2, arrowSize: 0.12, landing: 0.2, gap:
 
 try {
   compare("empty", createDrawing().build());
+
+  // A tree of inserts can have millions of leaves yet contribute nothing
+  // to a text search. A nonblank leaf still has to spend the walk budget.
+  function tree(draw) {
+    const model = createDrawing({ units: "in" });
+    model.xref("ATTACHED", "detail.dwg", { attach: true });
+    model.block("B0", {}, () => draw(model));
+
+    for (let i = 1; i <= 11; i++) {
+      model.block("B" + i, {}, () => {
+        for (let j = 0; j < 4; j++) model.insert("B" + (i - 1), [j, 0]);
+      });
+    }
+
+    model.insert("B11", [0, 0]);
+    model.text([2, 3], "HERE", { height: 1 }).text([2, 3], "ALSO", { height: 1 });
+
+    return model.build();
+  }
+
+  compare(
+    "non-annotation blocks",
+    tree((d) => d.line([0, 0], [1, 1])),
+    undefined,
+    true,
+  );
+  compare(
+    "blank text blocks",
+    tree((d) => d.text([0, 0], " ".repeat(2048), { height: 1 })),
+    undefined,
+    true,
+  );
+  compare(
+    "nonblank text blocks",
+    tree((d) => d.text([0, 0], "LABEL", { height: 1 })),
+    undefined,
+    true,
+  );
+  const attachment = tree((d) => d.insert("ATTACHED", [0, 0]));
+  const host = createDrawing({ units: "in" }).xref("MODEL", "site.dwg").insert("MODEL", [0, 0]);
+  compare("unloaded attachment", host.build(), { xrefs: { MODEL: attachment } }, true);
+
   const old = createDrawing({ dxf: "R12", units: "ft" });
   old.text([1, 1], "LEGACY", { height: 1 });
   old.text([1.5, 1], "TEXT", { height: 0.75 });

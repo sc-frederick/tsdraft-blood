@@ -1,0 +1,181 @@
+namespace tsdraft
+
+priv fn pv_named(r:std.json.DocNode,x:LeIndex,list:str,name:str) -> str fails { DrawingError } {
+    let key=author_key(name)
+    if list=="linetypes" {
+        if key=="bylayer" { return "ByLayer" }
+        if key=="byblock" { return "ByBlock" }
+    }
+    let pos=x.names.get_cloned("$list/$key") ?? return name.clone()
+    cad_str(le_node(cad_field(r,list),pos)?,"name")
+}
+
+priv fn pv_view(e:std.json.DocNode,c:std.json.DocNode,r:std.json.DocNode,x:LeIndex) -> str fails { DrawingError } {
+    let p=PvPatch {}
+    if c.get("center") is .Some(at) { p.put("viewCenter",standard_raw(at)) }
+    for key in ["width","height","ratio","twist","on"] { p.take(c,key) }
+    let height=cad_num(c,"height",cad_num(e,"height"))
+    let width=cad_num(c,"width",cad_num(e,"width"))
+    if c.get("corner").is_some() || c.get("height").is_some() || c.get("width").is_some() {
+        let center=cad_point(e,"center")
+        let corner=if c.get("corner").is_some() { cad_point(c,"corner") }
+            else { GeoPoint { x:center.x-cad_num(e,"width")/2.0,y:center.y-cad_num(e,"height")/2.0 } }
+        p.put("center",pv_pair(GeoPoint { x:corner.x+width/2.0,y:corner.y+height/2.0 })?)
+    }
+    if c.get("ratio").is_some() { p.num("viewHeight",height/cad_num(c,"ratio"))? }
+    else if c.get("height").is_some() { p.num("viewHeight",cad_num(e,"viewHeight")*height/cad_num(e,"height"))? }
+    if c.get("thaw").is_some() || c.get("freeze").is_some() {
+        let thaw:std.BTreeSet<str> = std.BTreeSet.new()
+        let kept:std.BTreeSet<str> = std.BTreeSet.new()
+        let names:Vec<str> = []
+        for key in ["thaw","frozenLayers","freeze"] {
+            let list=cad_field(if key=="frozenLayers" { e } else { c },key)
+            let it=list.elems()
+            while it.next(list) is .Some(n) {
+                let name=n.as_str() ?? ""
+                let k=author_key(name)
+                if key=="thaw" { let _=thaw.insert(k); continue }
+                if key=="frozenLayers" && thaw.contains(k) { continue }
+                if !kept.insert(k) && key=="freeze" { continue }
+                names.push(std.json.encode(if key=="freeze" { pv_named(r,x,"layers",name)? } else { name.clone() }))
+            }
+        }
+        p.put("frozenLayers",dx_array(names))
+    }
+    p.apply(e)
+}
+
+priv fn pv_text(mut p:PvPatch,e:std.json.DocNode,r:std.json.DocNode,x:LeIndex,value:str,height:f64) fails { DrawingError } {
+    p.text("value",value)
+    p.num("height",height)?
+    let align=cad_str(e,"align","left")
+    let valign=cad_str(e,"valign","baseline")
+    let width=cad_num(e,"widthFactor",1.0)
+    if align=="left" && valign=="baseline" {
+        p.put("at",standard_raw(cad_field(e,"stored")))
+        p.text("startFrom","file")
+        if width==1.0 && cad_str(e,"kind")=="text" { p.put("widthFactor","") }
+        return
+    }
+    if e.get("alignAt").is_none() || cad_bool(e,"backward") || cad_bool(e,"upsideDown") { fail drawing_error("Unmeasured justified text") }
+    let pos=x.names.get_cloned("textStyles/${author_key(cad_str(e,"style"))}") ?? fail drawing_error("Missing text style")
+    let style=le_node(cad_field(r,"textStyles"),pos)?
+    let (family,exact)=le_font(cad_str(style,"family",cad_str(style,"font")))?
+    if !exact {
+        if cad_str(e,"startFrom")!="file" { p.put("at",standard_raw(cad_field(e,"alignAt"))); p.text("startFrom","alignment") }
+        return
+    }
+    let anchor=cad_point(e,"alignAt")
+    if align=="fit" || align=="aligned" {
+        let unit=le_metrics(value,family,"left")?
+        if unit.approximate { fail drawing_error("Unsupported glyph width") }
+        let length=inspect_distance(cad_point(e,"stored"),anchor)
+        let advance=unit.advances+unit.tail
+        if align=="fit" { p.num("widthFactor",length/(advance*height))? }
+        else { p.num("height",length/(advance*width))? }
+        p.put("at",standard_raw(cad_field(e,"stored")))
+    } else {
+        let data=std.bytes.Bytes.new()
+        data.push_u64_le(0)
+        data.push_byte(match align { "center"=>1,"right"=>2,"middle"=>3,_=>0 })
+        data.push_byte(match valign { "top"=>1,"middle"=>2,"bottom"=>3,_=>0 })
+        for _ in 0..6 { data.push_byte(0) }
+        data.push_u64_le(height.to_bits())
+        data.push_u64_le(width.to_bits())
+        for _ in 0..5 { data.push_u64_le(0) }
+        let units=std.bytes.Bytes.new()
+        dwg_units(mut units,value,false)
+        data.push_bytes(units)
+        let result=[0u8;144]
+        text_layout(data,cad_face(cad_font(family)?),mut result)
+        if text_number(result,56)!=0.0 { fail drawing_error("Unsupported glyph placement") }
+        let along=text_number(result,136)
+        let up=text_number(result,32)
+        let angle=cad_num(e,"rotation")*std.f64.PI/180.0
+        if angle.abs()>800000.0 { fail drawing_error("Unsupported text rotation") }
+        let v=geo_direction(angle)
+        let at=pv_pair(GeoPoint { x:anchor.x+along*v.x-up*v.y,y:anchor.y+along*v.y+up*v.x })?
+        p.put("at",at)
+        p.put("stored",at)
+    }
+    p.text("startFrom","file")
+}
+
+priv fn pv_attrs(mut p:PvPatch,e:std.json.DocNode,c:std.json.DocNode,r:std.json.DocNode,x:LeIndex) fails { DrawingError } {
+    let changes:std.BTreeMap<str,std.json.DocFields> = std.BTreeMap.new()
+    let it=c.fields()
+    loop {
+        let pos=it
+        let f=it.next(c) ?? break
+        changes.insert(f.key_str().ascii_upper_str(),pos)
+    }
+    let list=cad_field(e,"attributes")
+    let items:Vec<str> = []
+    let tags=PvPatch {}
+    let each=list.elems()
+    while each.next(list) is .Some(a) {
+        let name=cad_str(a,"tag")
+        let before=cad_str(a,"value")
+        let patch=PvPatch {}
+        let set=!before.is_empty()
+        if changes.get_cloned(name.ascii_upper_str()) is .Some(pos) {
+            let cursor=pos
+            let f=cursor.next(c) ?? fail drawing_error("Missing attribute change")
+            let paragraph=a.get("paragraph").is_some()
+            let (value,why)=le_value(before,f.value,paragraph)?
+            if !why.is_empty() { fail drawing_error(why) }
+            if paragraph { patch.text("value",value) }
+            else { pv_text(mut patch,a,r,x,value,cad_num(a,"height"))? }
+            set=!value.is_empty()
+        }
+        items.push(patch.apply(a))
+        tags.put(name,if set { "true" } else { "false" })
+    }
+    p.put("attributes",dx_array(items))
+    p.put("tags",tags.apply(cad_field(e,"tags")))
+}
+
+priv fn pv_change(e:std.json.DocNode,c:std.json.DocNode,r:std.json.DocNode,x:LeIndex,layer:bool=false) -> str fails { DrawingError } {
+    let p=PvPatch {}
+    if layer { for key in ["on","locked","plot","frozen"] { p.take(c,key) } }
+    if c.get("layer").is_some() { p.text("layer",pv_named(r,x,"layers",cad_str(c,"layer"))?) }
+    if c.get("linetype").is_some() {
+        let name=pv_named(r,x,"linetypes",cad_str(c,"linetype"))?
+        if !layer && name=="ByLayer" { p.put("linetype","") } else { p.text("linetype",name) }
+    }
+    if c.get("trueColor").is_some() || c.get("color").is_some() {
+        p.put("trueColor","")
+        if !layer { p.put("colorBook","") }
+        if c.get("trueColor").is_some() {
+            p.take(c,"trueColor")
+            p.num("color",dw_nearest(cad_num(c,"trueColor").to_u64()))?
+        } else if !layer && cad_num(c,"color")==256.0 { p.put("color","") }
+        else { p.take(c,"color") }
+    }
+    if c.get("lineweight") is .Some(weight) {
+        let value=match weight.as_str() ?? "" { "ByLayer"=>"","ByBlock"=>"-2","Default"=>"-3",_=>standard_raw(weight) }
+        p.put("lineweight",value)
+    }
+    if !layer && cad_num(c,"linetypeScale",cad_num(e,"linetypeScale"))==1.0 { p.put("linetypeScale","") }
+    else { p.take(c,"linetypeScale") }
+    let kind=cad_str(e,"kind")
+    if kind=="multileader" && (c.get("text").is_some() || c.get("height").is_some() || c.get("width").is_some()) {
+        fail drawing_error("Note change needs a new leader placement")
+    }
+    if c.get("boxHeight").is_some() { p.put("boxHeight","") }
+    if c.get("text").is_some() || c.get("height").is_some() {
+        let value=cad_str(e,"value")
+        if c.get("text") is .Some(change) {
+            let (after,why)=le_value(value,change,kind=="mtext")?
+            if !why.is_empty() { fail drawing_error(why) }
+            value=move after
+            p.put("fieldText","")
+        }
+        let height=cad_num(c,"height",cad_num(e,"height"))
+        if kind=="text" { pv_text(mut p,e,r,x,value,height)? }
+        else { p.text("value",value); p.num("height",height)? }
+    }
+    p.take(c,"width")
+    if c.get("attributes") is .Some(attrs) { pv_attrs(mut p,e,attrs,r,x)? }
+    p.apply(e)
+}

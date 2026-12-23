@@ -1,0 +1,123 @@
+namespace tsdraft
+
+priv fn q_identity() -> CadMatrix { ScenePlace {}.matrix }
+
+priv fn q_finite(b: GeoBox) -> bool {
+    b.low.x.is_finite() && b.low.y.is_finite() && b.high.x.is_finite() && b.high.y.is_finite()
+}
+
+/// Answer a space, sheet, near or areas question about a checked DrawingRead.
+pub fn read_question(read: std.json.Doc,request: std.json.Doc) -> str fails { DrawingError } {
+    if request.is_empty() || !request.root().is_object() || request.raw().len > DRAWING_JSON_LIMIT {
+        fail drawing_error("Expected a question up to 64 MiB")
+    }
+    let options = request.root()
+    let kind = cad_str(options,"kind")
+    if kind == "areas" { return q_areas(read.root(),options)? }
+    if kind != "sheet" && kind != "space" && kind != "near" { fail drawing_error("Expected space, sheet, near or areas") }
+    let sheet = kind == "sheet" || (kind == "near" && options.get("sheet").is_some())
+    let layout: Option<str> = .None
+    if options.get(if kind == "near" && sheet { "sheet" } else { "layout" }) is .Some(v) {
+        let name = v.as_str() ?? fail drawing_error("Expected a layout name")
+        if q_layout(cad_field(read.root(),"layouts"),name).is_none() { return "null\n" }
+        layout = .Some(name.clone())
+    } else if sheet { fail drawing_error("Expected a layout name") }
+    if kind == "near" {
+        if !model_tuple(cad_field(options,"at"),2) { fail drawing_error("Expected a point [x,y]") }
+        if options.get("within") is .Some(value) && value.as_f64().is_none() { fail drawing_error("Expected numeric within") }
+    }
+    let book = q_picture(read,options,layout)?
+    q_answer(book,read.root(),options,kind == "near",sheet,layout)?
+}
+
+// A little-endian request length followed by the request and read.
+@export("tsdraft_questions")
+pub fn questions_output(input: [u8],mut out: [u8]) -> u32 {
+    if input.len < 8 || out.len < 4 { return 0 }
+    let end = 4+std.bytes.load_u32_le(input,0).to_u64()
+    if end >= input.len || end > 67108868 || input.len-end > 67108864 { return 0 }
+    let request = read_document(std.text.from_utf8_slice(input[4..end]) ?? return 0) ?? return 0
+    let read = read_document(std.text.from_utf8_slice(input[end..]) ?? return 0) ?? return 0
+    inspect_checked_read(read) ?? return 0
+    export_bytes(read_question(read,request) ?? return 0,mut out)
+}
+
+@derive(Copy)
+priv struct QHit {
+    i: u64
+    distance: f64
+    area: f64
+    order: u64
+}
+
+priv fn q_order(a: QHit,b: QHit) -> Ordering {
+    if a.distance != b.distance { return scene_order(a.distance,b.distance) }
+    if a.area != b.area { return scene_order(a.area,b.area) }
+    std.Ord.cmp(a.order,b.order)
+}
+
+priv fn q_limit(options: std.json.DocNode,key: str,default_value: u64) -> u64 fails { DrawingError } {
+    let value = options.get(key) ?? return default_value
+    let n = value.as_f64() ?? fail drawing_error("Expected numeric $key")
+    if !n.is_finite() { fail drawing_error("Expected finite $key") }
+    if key != "most" && (n < 0.0 || n > default_value.to_f64() || n != n.trunc()) {
+        fail drawing_error("Expected $key from 0 to $default_value")
+    }
+    n.max(0.0).min(default_value.to_f64()).to_u64()
+}
+
+priv fn q_near(mut result: QAnswer,options: std.json.DocNode) -> Vec<str> fails { DrawingError } {
+    let p = cad_point(options,"at")
+    let within = cad_num(options,"within").max(0.0)
+    let most = if options.get("most").is_none() { 100u64 } else { q_limit(options,"most",1000000)? }
+    let boxes = std.mem.take(mut result.boxes)
+    let grid = inspect_grid(move boxes)
+    let log = Inspection { left:std.u64.MAX }
+    let found = inspect_near(mut grid,inspect_grow(GeoBox { low:p,high:p },within),mut log)
+    let hits: Vec<QHit> = []
+    for i in found {
+        let b = grid.boxes[i]
+        let dx = (b.low.x-p.x).max(0.0).max(p.x-b.high.x)
+        let dy = (b.low.y-p.y).max(0.0).max(p.y-b.high.y)
+        let distance = js_hypot(dx,dy)
+        if distance <= within {
+            let size = scene_minus(b.high,b.low)
+            hits.push(QHit { i,distance,area:size.x*size.y,order:hits.len() })
+        }
+    }
+    hits.sort_by() { a,b => q_order(a,b) }
+    let values: Vec<str> = []
+    for hit in hits {
+        if values.len() >= most { break }
+        values.push("{${result.fields[hit.i]},\"distance\":${model_number(hit.distance)}}")
+    }
+    values
+}
+
+priv fn q_answer(book: QBook,root: std.json.DocNode,options: std.json.DocNode,near: bool,sheet: bool,
+    layout: Option<str>) -> str fails { DrawingError } {
+    let result = QAnswer {}
+    result.log.left = 4000000
+    if options.get("limits") is .Some(limits) {
+        if !limits.is_object() { fail drawing_error("Expected question limits") }
+        result.log.left = q_limit(limits,"work",4000000)?
+        result.most = q_limit(limits,"entities",100000)?
+    }
+    let source = if layout.is_some() { std.u64.MAX } else { 0u64 }
+    let count = if layout.is_some() { book.paper.pieces.len() } else { book.spaces[0].pieces.len() }
+    let plain = QView {}
+    for i in 0..count {
+        q_walk(book,source,i,plain,q_identity(),QLayer {},"7",mut result)?
+        if result.log.capped { break }
+    }
+    if sheet && !result.log.capped && layout is .Some(name) {
+        let page = q_layout(cad_field(root,"layouts"),name) ?? return "null\n"
+        q_sheet(book,page,mut result)?
+    }
+    let values: Vec<str> = []
+    if near { values = q_near(mut result,options)? }
+    else { for fields in result.fields { values.push("{$fields}") } }
+    let answer = "{\"entities\":${rp_array(values)},\"capped\":${result.log.capped}}"
+    if answer.len() > DRAWING_JSON_LIMIT { fail drawing_error("Question response exceeds 64 MiB") }
+    answer
+}

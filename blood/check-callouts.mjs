@@ -61,6 +61,8 @@ function compare(name, read, list, options = { ratio: 1 }) {
       deepStrictEqual(values[i], expected[i]);
       placements++;
     }
+
+    return values;
   } catch (e) {
     console.error(name, e.message.slice(0, 950));
     misses.push(name);
@@ -297,14 +299,33 @@ try {
     foot.line([-100, -100], [-99, -100]);
     const simple = await load(foot);
 
-    const cluster = Array.from({ length: 16 }, (_, k) => ({
-      id: "v" + k,
-      text: "GV " + (k + 1),
-      to: [Math.floor(k / 4) * 4 + ((k % 2) * 4) / 3, (k % 4) * 4],
-      style: "FIRM",
-    }));
+    // Every second row is offset by a third of the spacing. Keep the
+    // full comparison above, including path, order and refusal reason.
+    for (const [n, spacing, floor] of [
+      [4, 4, 16],
+      [5, 5, 25],
+      [6, 8, 36],
+      [10, 8, 90],
+      [8, 3, 36],
+    ]) {
+      const name = "cluster " + n + "x" + n + " at " + spacing + "ft";
 
-    compare("cluster", simple, cluster, { ratio: 240 });
+      const cluster = Array.from({ length: n * n }, (_, k) => ({
+        id: "v" + k,
+        text: "GV " + (k + 1),
+        to: [Math.floor(k / n) * spacing + ((k % n) % 2) * (spacing / 3), (k % n) * spacing],
+        style: "FIRM",
+      }));
+
+      const actual = compare(name, simple, cluster, { ratio: 240 });
+      ok(actual?.filter((p) => p.placed).length >= floor, name);
+      deepStrictEqual(
+        actual.some((p) => p.code === "work-limit"),
+        floor < n * n,
+        name,
+      );
+    }
+
     const existing = createDrawing({ units: "ft" });
     existing.leaderStyle({ ...firm, name: "NOTE", arrowSize: 2.5 });
     existing.paragraph("FIRST NOTE HERE", { at: [2.5, 8.4], height: 1.875, align: "right" });

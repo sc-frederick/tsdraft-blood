@@ -1,0 +1,176 @@
+namespace tsdraft
+
+priv struct QChain {
+    source: u64
+    index: u64
+    slot: u64
+    matrix: CadMatrix
+    xref: str
+    handle: str
+    inverted: bool
+    outline: Vec<GeoPoint> = []
+}
+
+priv struct QAnswer {
+    log: Inspection = Inspection {}
+    most: u64 = 100000
+    bytes: u64 = 0
+    fields: Vec<str> = []
+    boxes: Vec<GeoBox> = []
+    chain: Vec<QChain> = []
+    generation: u64 = 0
+    ready: bool = false
+    clips: u64 = 0
+}
+
+priv fn q_pieces(book: QBook,source: u64) -> [QPiece] from { book } {
+    if source == std.u64.MAX { return book.paper.pieces.view_of() }
+    book.spaces[source].pieces.view_of()
+}
+
+priv fn q_color(piece: QPiece,layer: QLayer,parent: str) -> str {
+    if piece.color.is_empty() { return layer.color.clone() }
+    if piece.color == "\"ByBlock\"" { return parent.clone() }
+    piece.color.clone()
+}
+
+priv fn q_box(b: GeoBox) -> str {
+    "[${model_number(b.low.x)},${model_number(b.low.y)},${model_number(b.high.x)},${model_number(b.high.y)}]"
+}
+
+priv fn q_show(book: QBook,mut result: QAnswer,piece: QPiece,layer: QLayer,color: str,view: QView,
+    matrix: CadMatrix) fails { DrawingError } {
+    if layer.hidden || view.frozen.contains(layer.key) || !inspect_spend(mut result.log,1) { return }
+    if piece.box.low.x > piece.box.high.x { return }
+    let box = piece.box
+    if !result.chain.is_empty() {
+        box = cad_empty()
+        scene_corners(matrix,piece.box,mut box)?
+    }
+    if piece.kind == "polyline" && !inspect_spend(mut result.log,piece.points.len()) { return }
+    let path = q_map(matrix,piece.points)?
+    let weight = std.num.max(path.len(),1u64)
+    if view.index != std.u64.MAX {
+        if !inspect_spend(mut result.log,weight*view.outline.len()) || !q_visible(view.outline,box,path,piece.closed,false) { return }
+    }
+    // A chain is paid for on the first hit after entering or leaving
+    // an insert. No point can be drawn with a partially evaluated clip.
+    if !result.ready {
+        if !inspect_spend(mut result.log,result.clips) { return }
+        for step in mut result.chain {
+            step.outline = q_map(step.matrix,q_pieces(book,step.source)[step.index].points)?
+        }
+        result.ready = true
+    }
+    for step in result.chain {
+        if step.outline.is_empty() { continue }
+        if !inspect_spend(mut result.log,weight*step.outline.len()) ||
+            !q_visible(step.outline,box,path,piece.closed,step.inverted) { return }
+    }
+    if result.fields.len() >= result.most { result.log.capped = true; return }
+    let through: Vec<str> = []
+    let xrefs: Vec<str> = []
+    for step in result.chain {
+        if !step.handle.is_empty() { through.push(std.json.encode(step.handle)) }
+        if !step.xref.is_empty() { xrefs.push(std.json.encode(step.xref)) }
+    }
+    let out = DxJson {}
+    if !piece.handle.is_empty() { out.text("handle",piece.handle) }
+    out.array("through",through)
+    out.array("xrefs",xrefs)
+    out.text("kind",piece.kind)
+    out.text("layer",layer.name)
+    out.put("color",color)
+    if view.index != std.u64.MAX {
+        out.put("viewport","${view.index}")
+        if !path.is_empty() { box = inspect_box(q_map(view.paper,path)?) }
+        else {
+            let paper = cad_empty()
+            scene_corners(view.paper,box,mut paper)?
+            box = paper
+        }
+    }
+    if !q_finite(box) { fail drawing_error("Question box exceeds finite coordinates") }
+    out.put("box",q_box(box))
+    out.fields.push(piece.fields)
+    result.bytes += out.fields.len()+3
+    if result.bytes > DRAWING_JSON_LIMIT { fail drawing_error("Question exceeds 64 MiB") }
+    result.fields.push(move out.fields)
+    result.boxes.push(box)
+}
+
+priv fn q_walk(book: QBook,source: u64,index: u64,view: QView,outer: CadMatrix,
+    inherited: QLayer,parent: str,mut result: QAnswer) fails { DrawingError } {
+    let piece = q_pieces(book,source)[index]
+    let inside = !result.chain.is_empty()
+    let layer = if inside && piece.inherit { inherited } else { piece.layer }
+    let color = q_color(piece,layer,parent)
+    if piece.kind != "insert" {
+        result.generation += 1
+        q_show(book,mut result,piece,layer,color,view,outer)?
+        return
+    }
+    if piece.target == std.u64.MAX || layer.frozen || view.frozen.contains(layer.key) { return }
+    for step in result.chain { if step.slot == piece.target { return } }
+    if !inspect_spend(mut result.log,1) { return }
+    if result.chain.len() >= 64 { fail drawing_error("Question insert depth exceeds 64") }
+    let matrix = if inside { cad_compose(outer,piece.matrix) } else { piece.matrix }
+    let n = piece.points.len()
+    result.clips += n
+    result.chain.push(QChain { source,index,slot:piece.target,matrix,handle:piece.handle.clone(),xref:piece.xref.clone(),
+        inverted:piece.inverted })
+    let generation = result.generation
+    let previous = result.ready
+    result.ready = false
+    for child in 0..book.spaces[piece.target].pieces.len() {
+        if !inspect_spend(mut result.log,1) { break }
+        q_walk(book,piece.target,child,view,matrix,layer,color,mut result)?
+        if result.log.capped { break }
+    }
+    let _ = result.chain.pop() ?? fail drawing_error("Empty question chain")
+    result.clips -= n
+    result.ready = previous && generation == result.generation
+}
+
+// Compose first, then enclose the local box. Progressively rotating a
+// parent's enclosing rectangle would admit spurious hits on a sheet.
+priv fn q_model_box(book: QBook,item: QPiece,outer: CadMatrix,mut open: Vec<u64>,
+    mut left: u64,mut box: GeoBox) fails { DrawingError } {
+    if item.kind != "insert" { scene_merge(mut box,item.box); return }
+    if item.target == std.u64.MAX || left == 0 { return }
+    left -= 1
+    for slot in open { if slot == item.target { return } }
+    if open.len() >= 64 { fail drawing_error("Question insert depth exceeds 64") }
+    let matrix = if open.is_empty() { item.matrix } else { cad_compose(outer,item.matrix) }
+    scene_corners(matrix,book.spaces[item.target].own,mut box)?
+    open.push(item.target)
+    for i in book.spaces[item.target].inserts {
+        if left == 0 { break }
+        q_model_box(book,book.spaces[item.target].pieces[i],matrix,mut open,mut left,mut box)?
+    }
+    let _ = open.pop() ?? fail drawing_error("Empty model chain")
+}
+
+priv fn q_sheet(book: QBook,sheet: std.json.DocNode,mut result: QAnswer) fails { DrawingError } {
+    let model = q_pieces(book,0)
+    let boxes: Vec<GeoBox> = []
+    let indices: Vec<u64> = []
+    let open: Vec<u64> = []
+    let left: u64 = 4000000
+    for i in 0..model.len() {
+        let box = cad_empty()
+        q_model_box(book,model[i],q_identity(),mut open,mut left,mut box)?
+        if left == 0 { result.log.capped = true; return }
+        if box.low.x <= box.high.x { boxes.push(box); indices.push(i) }
+    }
+    let grid = inspect_grid(move boxes)
+    for view in q_views(sheet,false)? {
+        let found = inspect_near(mut grid,view.box,mut result.log)
+        if result.log.capped { return }
+        found.sort()
+        for index in found {
+            q_walk(book,0,indices[index],view,q_identity(),QLayer {},"7",mut result)?
+            if result.log.capped { return }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+namespace tsdraft
+
+// One slot per distinct byte array. Aliases use an earlier entry's slot,
+// so the shared SHX expansion budget is spent in order of first reference.
+priv struct LintShapes {
+    files: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    pending: Map<u64,str> = Map.new()
+    glyphs: Set<u64> = Set.new()
+    unread: Set<u64> = Set.new()
+    budget: ShxBudget = ShxBudget {}
+}
+
+priv fn lint_shape_files(context: Option<std.json.DocNode>, mut log: LintLog) -> LintShapes {
+    let files = LintShapes {}
+    let options = context ?? return move files
+    let list = options.get("shx") ?? return move files
+    if !list.is_object() || list.len() > 16384 { log.complete = false; return move files }
+    let slots: Vec<u64> = []
+    for member in model_members(list) {
+        let name = member.key
+        let key = cad_shape_key(name)
+        if files.files.contains(key) {
+            lint_warn(mut log,LintAt {},"linetype-shape","The shape files ${std.json.encode(name)} and another are one file")
+            return LintShapes {}
+        }
+        let cursor = member.cursor
+        let entry = cursor.next(list) ?? { log.complete = false; return move files }
+        let slot = slots.len()
+        if entry.value.as_str() is .Some(encoded) {
+            if encoded.len() > ((SHX_FILE_LENGTH+2)/3)*4 { let _ = files.unread.insert(slot) }
+            else { files.pending.insert(slot,move encoded) }
+        } else if entry.value.as_u64() is .Some(alias) && alias < slots.len() {
+            slot = slots[alias]
+        } else { log.complete = false; return move files }
+        files.files.insert(move key,slot)
+        slots.push(slot)
+    }
+    move files
+}
+
+priv fn lint_glyph(mut files: LintShapes, file: str, number: u64) -> str {
+    let slot = files.files.get_cloned(cad_shape_key(file)) ?? return "its file is not given"
+    if files.pending.remove(slot) is .Some(encoded) {
+        let parsed = def_shape_file(encoded,mut files.budget) ?? {
+            let _ = files.unread.insert(slot)
+            return "its file does not read"
+        }
+        for glyph in parsed.glyphs { let _ = files.glyphs.insert(slot*65536+glyph.number) }
+    }
+    if files.unread.contains(slot) { return "its file does not read" }
+    if files.glyphs.contains(slot*65536+number) { return "" }
+    "its file has no such shape"
+}
+
+priv fn lint_shape_warnings(index: LintIndex, context: Option<std.json.DocNode>, mut log: LintLog) {
+    let files = lint_shape_files(context,mut log)
+    for mark in index.marks {
+        if !log.complete { return }
+        if mark.glyphs.is_empty() { continue }
+        let key = rule_name(mark.line,mut log).key
+        if !index.names.contains("used-line/$key") { continue }
+        for (file,number) in mark.glyphs {
+            let gap = lint_glyph(mut files,file,number)
+            if gap.is_empty() { continue }
+            let message = "Linetype ${std.json.encode(mark.line)} draws shape $number of ${std.json.encode(file)}, where tsdraft's plot leaves a gap because $gap: CAD programs draw it only where they find the file"
+            lint_warn(mut log,LintAt { field: "linetype", name: mark.line.clone() },"linetype-shape",message)
+            break
+        }
+    }
+}

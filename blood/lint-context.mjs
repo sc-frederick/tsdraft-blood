@@ -1,0 +1,157 @@
+import { isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
+import { base64, base64Length } from "../src/raster.ts";
+import { isProxy, plainBytes } from "./dwg-snapshot.mjs";
+
+const limit = 64 * 1024 * 1024;
+const supported = new Set(["standard", "discipline", "version", "sheets", "shx", "xrefs"]);
+
+// Aliases of one byte array share a parse and expansion budget. Two
+// buffers of equal contents are still separate files for that purpose.
+function library(files) {
+  if (isProxy?.(files) || !isPlainRecord(files)) return;
+  const keys = Object.keys(files);
+
+  if (keys.length > 16384) return;
+  const slots = new Map();
+  const pairs = [];
+  let left = limit;
+
+  for (const [index, name] of keys.entries()) {
+    const bytes = files[name];
+
+    if ((left -= name.length + 4) < 0 || !name.isWellFormed()) return;
+
+    if (slots.has(bytes)) {
+      pairs.push([name, slots.get(bytes)]);
+      continue;
+    }
+
+    if (isProxy?.(bytes) || !ArrayBuffer.isView(bytes)) return;
+    const proto = Object.getPrototypeOf(bytes);
+
+    if (proto !== Uint8Array.prototype && proto !== globalThis.Buffer?.prototype) return;
+
+    if (!(bytes instanceof Uint8Array)) return;
+
+    if (
+      ["buffer", "byteLength", "byteOffset", "length", "subarray"].some((key) =>
+        Object.hasOwn(bytes, key),
+      )
+    )
+      return;
+
+    if ((left -= base64Length(bytes.byteLength)) < 0) return;
+    slots.set(bytes, index);
+    pairs.push([name, base64(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))]);
+  }
+
+  return Object.fromEntries(pairs);
+}
+
+// Check only after plainBytes has verified every descriptor and bounded the
+// expanded tree. Referencing a drawing already on this path is observable
+// by identity and cannot be preserved by ordinary JSON.
+function repeatsAncestor(files, path) {
+  if (!isObjectOrArray(files)) return false;
+
+  for (const value of Object.values(files)) {
+    if (!isObjectOrArray(value)) continue;
+    const wrapped = Object.hasOwn(value, "drawing");
+    const drawing = wrapped ? value.drawing : value;
+
+    if (!isObjectOrArray(drawing)) continue;
+
+    if (path.has(drawing)) return true;
+
+    if (!wrapped || !Object.hasOwn(value, "xrefs")) continue;
+    path.add(drawing);
+
+    if (repeatsAncestor(value.xrefs, path)) return true;
+    path.delete(drawing);
+  }
+
+  return false;
+}
+
+// In live calls two otherwise identical drawings may be different objects.
+// Annotate a private snapshot only where JSON would erase that distinction.
+// The root has identity zero. Blood decides which paths actually reach it.
+function withIdentities(context, files, root) {
+  const copy = JSON.parse(new TextDecoder().decode(context));
+  const ids = new Map([[root, 0]]);
+
+  function label(given, target) {
+    if (!isObjectOrArray(given)) return;
+
+    for (const [key, value] of Object.entries(given)) {
+      if (!isObjectOrArray(value) || Array.isArray(value)) continue;
+      const wrapped = Object.hasOwn(value, "drawing");
+      const drawing = wrapped ? value.drawing : value;
+
+      if (!isObjectOrArray(drawing)) continue;
+
+      if (!ids.has(drawing)) ids.set(drawing, ids.size);
+      target[key].xrefIdentity = ids.get(drawing);
+
+      if (wrapped && Object.hasOwn(value, "xrefs")) label(value.xrefs, target[key].xrefs);
+    }
+  }
+
+  label(files, copy.xrefs);
+  copy.identities = true;
+
+  return plainBytes(copy, limit);
+}
+
+export function lintContext(options, drawing) {
+  if (options === undefined) return {};
+
+  try {
+    if (isProxy?.(options) || !isPlainRecord(options)) return;
+
+    if (Object.keys(options).some((key) => !supported.has(key))) return;
+
+    for (const key of supported) if (key in options && !Object.hasOwn(options, key)) return;
+    const { standard, discipline, version, xrefs, shx, sheets } = options;
+
+    if (version !== undefined && version !== "R12" && version !== "R2018") return;
+
+    if (
+      discipline !== undefined &&
+      (!isString(discipline) ||
+        !discipline.isWellFormed() ||
+        discipline.length > 65536 ||
+        standard === undefined)
+    )
+      return;
+    const settings = { standard, discipline, version };
+
+    if (xrefs === undefined && shx === undefined && sheets === undefined) return settings;
+    const data = {};
+
+    if (sheets !== undefined) data.sheets = sheets;
+
+    if (xrefs !== undefined) data.xrefs = xrefs;
+
+    if (shx !== undefined) {
+      const records = library(shx);
+
+      if (!records) return;
+      data.shx = records;
+    }
+
+    let context = plainBytes(data, limit);
+
+    if (!context) return;
+
+    if (repeatsAncestor(xrefs, new Set([drawing]))) {
+      context = withIdentities(context, xrefs, drawing);
+
+      if (!context) return;
+    }
+
+    return { ...settings, context };
+  } catch {
+    // A detached buffer or an exotic option stays on the original path.
+  }
+}

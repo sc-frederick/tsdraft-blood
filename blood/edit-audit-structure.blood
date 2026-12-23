@@ -1,0 +1,231 @@
+// A DXF structure report is ordered by discovery, then by the first use of
+// a handle or block name. The search indexes never determine output order.
+namespace tsdraft
+
+priv struct EaDefects {
+    seen:std.BTreeSet<str> = std.BTreeSet.new()
+    items:Vec<str> = []
+    count:u64=0
+}
+
+priv fn ea_defect(mut d:EaDefects,rule:str,detail:str) {
+    let key="$rule\n$detail"
+    if d.seen.contains(key) { return }
+    d.count+=1
+    // Only listed defects are remembered, even after reaching the cap.
+    if d.items.len()<10000 {
+        let _=d.seen.insert(move key)
+        d.items.push("{\"rule\":${std.json.encode(rule)},\"detail\":${std.json.encode(detail)}}")
+    }
+}
+
+priv fn ea_report(d:EaDefects) -> str {
+    "{\"defects\":${dx_array(d.items)},\"count\":${d.count}}"
+}
+
+priv fn ea_quote(name:str) -> str fails { DrawingError } {
+    if name.len()<=200 { return name.clone() }
+    let length=lint_units16(name)
+    if length<=200 { return name.clone() }
+    let text=""
+    let n=0u64
+    for c in name.chars() {
+        if n==200 { break }
+        n+=if c>65535 { 2 } else { 1 }
+        if n>200 { fail drawing_error("Diagnostic splits a UTF-16 pair") }
+        text.push_scalar(c)
+    }
+    "$text… ($length characters)"
+}
+
+priv struct EaHeld {
+    kind:str=""
+    section:str=""
+    handle:str=""
+    name:Option<str> = .None
+    layer:Option<str> = .None
+    line:Option<str> = .None
+    style:Option<str> = .None
+    dimension:Option<str> = .None
+    group:str=""
+    plot:bool=false
+    embedded:bool=false
+    xdata:bool=false
+}
+
+priv struct EaOrder {
+    ids:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    keys:Vec<str> = []
+    values:Vec<Vec<str>> = []
+}
+
+priv fn ea_append(mut order:EaOrder,key:str,value:str) {
+    let j=order.ids.get_cloned(key) ?? order.keys.len()
+    if j==order.keys.len() {
+        order.ids.insert(key.clone(),j)
+        order.keys.push(key.clone())
+        order.values.push([])
+    }
+    order.values[j].push(value.clone())
+}
+
+priv struct EaStructure {
+    report:EaDefects=EaDefects {}
+    held:EaHeld=EaHeld {}
+    section:str=""
+    section_next:bool=false
+    table:str=""
+    header:str=""
+    seed:str=""
+    kinds:std.BTreeMap<str,str> = std.BTreeMap.new()
+    keys:Vec<str> = []
+    twice:Vec<str> = []
+    repeated:std.BTreeSet<str> = std.BTreeSet.new()
+    names:std.BTreeSet<str> = std.BTreeSet.new()
+    pending:Vec<(str,i64,str)> = []
+    blocks:std.BTreeMap<str,str> = std.BTreeMap.new()
+    inserts:EaOrder=EaOrder {}
+    refs:EaOrder=EaOrder {}
+    pairs:std.BTreeSet<str> = std.BTreeSet.new()
+    budget:u64=67108864
+}
+
+pub fn EaStructure.close(mut a:EaStructure) fails { DrawingError } {
+    let r=std.mem.replace(mut a.held,EaHeld {})
+    let h=r.handle
+    let label=if h.is_empty() { "?" } else { h.clone() }
+    if !h.is_empty() {
+        if a.kinds.contains(h) {
+            if a.repeated.insert(h.clone()) { a.twice.push(h.clone()) }
+        } else {
+            a.keys.push(h.clone())
+            a.kinds.insert(h.clone(),r.kind.clone())
+        }
+    }
+    if r.name is .Some(name) {
+        if name.len()>16383 { fail drawing_error("Long table key needs the sampled name index") }
+        if r.section=="TABLES" && r.kind==a.table && lint_has(["LAYER","LTYPE","STYLE","DIMSTYLE"],a.table) {
+            let _=a.names.insert("${a.table}/${author_key(name)}")
+        }
+        if !h.is_empty() {
+            if r.kind=="BLOCK_RECORD" { a.blocks.insert(author_key(name),h.clone()) }
+            if r.kind=="INSERT" { ea_append(mut a.inserts,author_key(name),h) }
+        }
+    }
+    if r.kind=="LAYER" && r.section=="TABLES" && !r.plot {
+        ea_defect(mut a.report,"layer-plot-style","the layer ${ea_quote(r.name ?? "?")?} ($label) names no plot style")
+    }
+    if r.section!="ENTITIES" && r.section!="BLOCKS" { return }
+    let at="the ${ea_quote(r.kind)?} $label"
+    if r.layer is .Some(name) && !a.names.contains("LAYER/${author_key(name)}") {
+        ea_defect(mut a.report,"entity-layer","$at is on the layer ${ea_quote(name)?}, which the file lacks")
+    }
+    if r.line is .Some(name) && !lint_has(["BYLAYER","BYBLOCK"],name.ascii_upper_str()) && !a.names.contains("LTYPE/${author_key(name)}") {
+        ea_defect(mut a.report,"entity-linetype","$at names the linetype ${ea_quote(name)?}, which the file lacks")
+    }
+    if r.style is .Some(name) && lint_has(["TEXT","MTEXT","ATTRIB","ATTDEF"],r.kind) && !a.names.contains("STYLE/${author_key(name)}") {
+        ea_defect(mut a.report,"entity-style","$at names the text style ${ea_quote(name)?}, which the file lacks")
+    }
+    if r.dimension is .Some(name) && r.kind=="DIMENSION" && !a.names.contains("DIMSTYLE/${author_key(name)}") {
+        ea_defect(mut a.report,"entity-style","$at names the dimension style ${ea_quote(name)?}, which the file lacks")
+    }
+}
+
+priv fn ea_pointer(code:i64) -> bool {
+    code>=330 && code<=369 || code>=390 && code<=399 || code==480 || code==481
+}
+
+priv fn ea_group(mut a:EaStructure,code:i64,value:str) fails { DrawingError } {
+    let v=value.trim()
+    if code==0 {
+        a.close()?
+        a.held.kind=v.clone()
+        a.held.section=a.section.clone()
+        if v=="SECTION" { a.section_next=true }
+        else if v=="ENDSEC" { a.section="" }
+        else if v=="ENDTAB" { a.table="" }
+        return
+    }
+    if a.section_next && code==2 {
+        a.section_next=false
+        a.section=if v.len()>32 { "?" } else { v.ascii_upper_str() }
+        return
+    }
+    if a.section=="HEADER" {
+        if code==9 { a.header=ea_quote(v)? }
+        else if a.header=="\x24HANDSEED" && code==5 && !dx_handle(v).is_empty() { a.seed=dx_key(v) }
+        else if ea_pointer(code) && !dx_handle(v).is_empty() {
+            let to=dx_key(v)
+            if to!="0" { a.defer_link("the header's ${a.header}",code,to)? }
+        }
+        return
+    }
+    if a.held.kind=="TABLE" && code==2 { a.table=v.ascii_upper_str(); return }
+    if code==102 { a.held.group=if v.starts_with("{") { v.ascii_upper_str() } else { "" }; return }
+    if code==101 { a.held.embedded=true }
+    if code==1001 { a.held.xdata=true }
+    if a.held.xdata { return }
+    if code==(if a.held.kind=="DIMSTYLE" { 105 } else { 5 }) && a.held.handle.is_empty() {
+        if !dx_handle(v).is_empty() { a.held.handle=dx_key(v) }
+        return
+    }
+    if a.held.embedded { return }
+    if ea_pointer(code) && !dx_handle(v).is_empty() {
+        let to=dx_key(v)
+        if to=="0" { return }
+        if code==390 && a.held.kind=="LAYER" { a.held.plot=true }
+        if code==331 && a.held.group=="{BLKREFS" && a.held.kind=="BLOCK_RECORD" {
+            if a.pairs.insert("${a.held.handle}/$to") { ea_append(mut a.refs,a.held.handle,to) }
+        }
+        if code==340 && a.held.kind=="TABLE" && a.table=="DIMSTYLE" { return }
+        let h=if a.held.handle.is_empty() { "?" } else { a.held.handle.clone() }
+        let from="the ${ea_quote(a.held.kind)?} $h"
+        a.defer_link(from,code,to)?
+        return
+    }
+    if !a.held.group.is_empty() { return }
+    if code==2 && a.held.name.is_none() { a.held.name=.Some(value.clone()) }
+    if code==3 && a.held.dimension.is_none() { a.held.dimension=.Some(value.clone()) }
+    if code==6 && a.held.line.is_none() { a.held.line=.Some(value.clone()) }
+    if code==7 && a.held.style.is_none() { a.held.style=.Some(value.clone()) }
+    if code==8 && a.held.layer.is_none() { a.held.layer=.Some(value.clone()) }
+}
+
+pub fn EaStructure.defer_link(mut a:EaStructure,from:str,code:i64,to:str) fails { DrawingError } {
+    if from.len()+96>a.budget { fail drawing_error("Too many references in DXF audit") }
+    a.budget-=from.len()+96
+    a.pending.push((from.clone(),code,to.clone()))
+}
+
+priv fn ea_finish(mut a:EaStructure) fails { DrawingError } {
+    a.close()?
+    for h in a.twice { ea_defect(mut a.report,"handle-twice","the handle $h is held twice") }
+    let seed=a.seed
+    if seed.is_empty() { ea_defect(mut a.report,"handle-seed","the header has no \x24HANDSEED") }
+    else {
+        for h in a.keys {
+            if h.len()>seed.len() || h.len()==seed.len() && h>=seed {
+                ea_defect(mut a.report,"handle-past-seed","the handle $h is not below \x24HANDSEED $seed")
+            }
+        }
+    }
+    for (from,code,to) in a.pending {
+        if !a.kinds.contains(to) { ea_defect(mut a.report,"reference","${from}'s group $code names $to, which no record holds") }
+    }
+    for i in 0..a.inserts.keys.len() {
+        let record=a.blocks.get_cloned(a.inserts.keys[i]) ?? continue
+        if !a.refs.ids.contains(record) { continue }
+        for h in a.inserts.values[i] {
+            if !a.pairs.contains("$record/$h") { ea_defect(mut a.report,"insert-list","the block ${record}'s list of its inserts leaves out $h") }
+        }
+    }
+    for i in 0..a.refs.keys.len() {
+        let record=a.refs.keys[i]
+        for h in a.refs.values[i] {
+            let kind=a.kinds.get_cloned(h) ?? continue
+            if kind!="INSERT" && kind!="ACAD_TABLE" {
+                ea_defect(mut a.report,"insert-list","the block ${record}'s list of its inserts names the ${ea_quote(kind)?} $h")
+            }
+        }
+    }
+}

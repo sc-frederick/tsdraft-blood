@@ -14,6 +14,7 @@ priv struct FirmWindow {
 
 priv fn firm_annotations(root: std.json.DocNode,s: std.json.DocNode,p: CadPlan,mut f: FirmIndex,
     mut log: LintLog) fails { DrawingError } {
+    if !firm_model_walk(root,mut f,mut log) { return }
     let layouts = cad_field(root,"layouts")
     let it = layouts.elems()
     for sheet_index in 0..layouts.len() {
@@ -174,8 +175,15 @@ priv fn firm_text(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode
         firm_measure(s,e,p,m,at,view,title,what,cad_str(e,"value"),mut w,mut f,mut log)?
         return
     }
-    if depth >= 16 { log.complete = false; return }
     let key = author_key(cad_str(e,"block"))
+    if f.seen.contains("no-text/$key") { return }
+    if depth == 0 && w.view.is_none() && !f.seen.contains("lettered/$key") {
+        let walk = FirmWalk {}
+        let cost = firm_block_cost(cad_field(root,"blocks"),key,firm_state(layer,0,f),0,mut walk,mut f,mut log)
+        if cost == 0 { return }
+        let _ = f.seen.insert("lettered/$key")
+    }
+    if depth >= 96 { log.complete = false; return }
     let blocks_table = cad_field(root,"blocks")
     let blocks_cursor = f.drawn.get_cloned("blocks/${key}")
     let .Some(b) = firm_drawn(blocks_table,blocks_cursor) else { return }
@@ -265,23 +273,81 @@ priv fn firm_geometry(e: std.json.DocNode,w: FirmWindow,mut log: LintLog) -> boo
         let first = it.next(points) ?? return false
         let a = cad_pair(first)
         let start = a
-        let i: u64 = 0
+        let closed = cad_bool(e,"closed")
+        let count = if closed { points.len() } else { points.len()-1 }
         let bulges = cad_field(e,"bulges")
         let next = bulges.elems()
-        loop {
-            let b = if it.next(points) is .Some(pt) { cad_pair(pt) } else if cad_bool(e,"closed") { start } else { break }
-            let bulge = if next.next(bulges) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+        let widths = cad_field(e,"widths")
+        let pairs = widths.elems()
+        let width = cad_num(e,"width")
+        let wide = width > 0.0 || widths.is_array()
+        let sides: Vec<SceneSide> = []
+        let bends: Vec<f64> = []
+        for _ in 0..count {
+            let b = if it.next(points) is .Some(pt) { cad_pair(pt) } else { start }
+            let bulge = if bulges.len() == count && next.next(bulges) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
             if scene_bulge(a,b,bulge) is .Some(arc) {
                 if inspect_arc_into(corners,arc) { return true }
             } else if firm_segment(corners,a,b) { return true }
-            i += 1
-            if i >= points.len() { break }
+            if wide {
+                let pair = if widths.len() == count && pairs.next(widths) is .Some(n) { cad_pair(n) } else { GeoPoint { x: width,y: width } }
+                sides.push(scene_side(a,b,bulge,pair))
+                bends.push(bulge)
+            }
             a = b
         }
-        return false
+        return firm_bands(corners,sides,bends,closed)
     }
     if kind != "underlay" || cad_bool(e,"on",true) { log.complete = false }
     false
+}
+
+// A thick polyline can reach the window where its centreline does not.
+// Use the plotter's joins and five-degree chords for tapered arcs. The two
+// edges of a constant-width arc are circular, including a donut's inner rim.
+priv fn firm_bands(box: [GeoPoint],sides: [SceneSide],bends: [f64],closed: bool) -> bool {
+    let n = sides.len()
+    for i in 0..n {
+        let s = sides[i]
+        if !s.wide || s.chord == 0.0 { continue }
+        if s.arc is .Some(arc) && s.widths.x != s.widths.y {
+            let count = (arc.sweep.abs()/(std.f64.PI/36.0)).ceil().max(2.0).to_u64()
+            let face: Vec<GeoPoint> = []
+            for j in 0..=count { face.push(scene_side_point(s,j.to_f64()/count.to_f64(),1.0)) }
+            for j in 0..=count { face.push(scene_side_point(s,(count-j).to_f64()/count.to_f64(),-1.0)) }
+            if firm_face(box,face,0.0) { return true }
+            continue
+        }
+        let a = scene_side_point(s,0.0,1.0)
+        let b = scene_side_point(s,1.0,1.0)
+        let c = scene_side_point(s,1.0,-1.0)
+        let d = scene_side_point(s,0.0,-1.0)
+        if s.arc.is_none() && n > 1 {
+            if i > 0 || closed {
+                if scene_join(sides[(i+n-1)%n],s) is .Some((left,right)) { a = left; d = right }
+            }
+            if i+1 < n || closed {
+                if scene_join(s,sides[(i+1)%n]) is .Some((left,right)) { b = left; c = right }
+            }
+        }
+        if firm_face(box,[a,b,c,d],bends[i]) { return true }
+    }
+    false
+}
+
+priv fn firm_face(box: [GeoPoint],points: [GeoPoint],bend: f64) -> bool {
+    let p = box[0]
+    let held = inspect_inside(p,points)
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i+1)%points.len()]
+        let bulge = if i == 0 { bend } else if i == 2 { -bend } else { 0.0 }
+        if scene_bulge(a,b,bulge) is .Some(arc) {
+            if inspect_arc_into(box,arc) { return true }
+            if inspect_side(a,b,p)*bulge <= 0.0 && inspect_distance(p,arc.center) <= arc.radius { held = !held }
+        } else if firm_segment(box,a,b) { return true }
+    }
+    held
 }
 
 priv fn firm_segment(box: [GeoPoint],a: GeoPoint,b: GeoPoint) -> bool {

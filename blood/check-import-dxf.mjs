@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createDrawing, fromJSON, readDXF, toDXF } from "../src/index.ts";
+import { createDrawing, dxfEditor, editDrawing, fromJSON, readDXF, toDXF } from "../src/index.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
@@ -69,6 +69,30 @@ try {
   await compare("block attributes from file", dxf, file);
 } finally {
   rmSync(dir, { recursive: true, force: true });
+}
+
+// Read a writer-created edit twice. A second edit with the same name
+// must still see the original mark and reuse its handle.
+{
+  let bytes = Buffer.from(toDXF(createDrawing().circle([1, 2], 3).build()));
+  let handle;
+
+  for (const x of [4, 8]) {
+    const read = await dxfEditor.read(bytes);
+
+    const edit = editDrawing({ file: "history.dxf", name: "Revision", sha256: read.sha256 }, (e) =>
+      e.model((m) => m.layer("0", () => m.line([1, 1], [x, 2]))),
+    ).build(read);
+
+    bytes = dxfEditor.edit(bytes, edit, read);
+    await compare("DXF edit history " + x, bytes);
+    const back = await dxfEditor.read(bytes);
+    const addition = back.edits[0].additions[0];
+    assert.equal(back.model.entities.find((e) => e.mark)?.mark.handle, addition.handle);
+
+    if (handle !== undefined) assert.equal(addition.handle, handle);
+    handle = addition.handle;
+  }
 }
 
 const notes = createDrawing();
