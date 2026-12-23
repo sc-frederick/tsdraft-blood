@@ -81,10 +81,31 @@ priv fn scene_page_point(at: GeoPoint, u: GeoPoint, v: GeoPoint, x: f64, y: f64)
     GeoPoint { x: at.x+x*u.x+y*v.x, y: at.y+x*u.y+y*v.y }
 }
 
-// No raster bytes are implied by the path in drawing JSON. As in toSVG,
-// show the missing reference and its frame without reading host files.
-priv fn scene_image(root: std.json.DocNode, e: std.json.DocNode, pdf: bool, p: CadPlan, m: CadMatrix,
-    l: SceneLook, pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+priv fn scene_image_xy(pt: GeoPoint,l: SceneLook) -> str {
+    let x = scene_precise(pt.x)
+    let y = scene_precise(pt.y)
+    if l.view {
+        x = scene_precise((std.num.parse_f64(x) ?? pt.x)-l.origin.x)
+        y = scene_precise((std.num.parse_f64(y) ?? pt.y)-l.origin.y)
+    }
+    "$x $y"
+}
+
+priv fn scene_ring(corners: [GeoPoint],m: CadMatrix,l: SceneLook) -> str {
+    let ring = ""
+    for i in 0..=corners.len() {
+        let pt = cad_map(m,corners[i%corners.len()])
+        let op = if i == 0 { "M" } else { " L" }
+        ring.push("$op ${scene_image_xy(pt,l)}")
+    }
+    ring
+}
+
+// Map a top-down raster onto the unclipped corners. The frame and clip
+// use the same drawing-space outline and viewport origin.
+priv fn scene_image(e: std.json.DocNode, pdf: bool,s: Scene,place: ScenePlace,
+    l: SceneLook,pen: ScenePen,mark: str,mut media: SceneMedia,mut def: str,mut box: GeoBox) -> str fails { DrawingError } {
+    let m = place.matrix
     let angle = cad_num(e,"rotation")
     let d = cad_direction(angle)
     let at = cad_rounded(cad_point(e,"at"))
@@ -95,6 +116,7 @@ priv fn scene_image(root: std.json.DocNode, e: std.json.DocNode, pdf: bool, p: C
     let u = GeoPoint { x: du*d.x, y: du*d.y }
     let v = GeoPoint { x: -dv*d.y, y: dv*d.x }
     let corners: Vec<GeoPoint> = [at,scene_page_point(at,u,v,size.x,0.0),scene_page_point(at,u,v,size.x,size.y),scene_page_point(at,u,v,0.0,size.y)]
+    let full = [corners[0],corners[1],corners[2],corners[3]]
     for a in corners { cad_include(mut box,a) }
     let middle = GeoPoint { x: (at.x+corners[2].x)/2.0, y: (at.y+corners[2].y)/2.0 }
     if e.get("clip") is .Some(clip) {
@@ -127,39 +149,47 @@ priv fn scene_image(root: std.json.DocNode, e: std.json.DocNode, pdf: bool, p: C
     let path = cad_str(e,"path").replace("/","\\")
     let out = "<g $mark data-image=\"\">"
     let ignored = cad_empty()
-    if pdf && cad_bool(e,"on",true) {
+    if !pdf && place.depth > 0 && l.view {
+        let bounds = cad_empty()
+        scene_corners(m,box,mut bounds)?
+        if !scene_reaches(bounds,l,0.0,1.0) { return "" }
+    }
+    let raster = scene_asset(s,e,pdf,place.prefix,size,mut media,mut def)?
+    let ring = scene_ring(corners,m,l)
+    if !raster.id.is_empty() {
+        let a = cad_map(m,full[0])
+        let b = cad_map(m,full[1])
+        let d = cad_map(m,full[3])
+        let matrix = "${scene_precise(b.x-a.x)} ${scene_precise(b.y-a.y)} ${scene_precise(a.x-d.x)} ${scene_precise(a.y-d.y)} ${scene_image_xy(d,l)}"
+        let flag = if raster.marked { " data-opaque=\"\"" } else { "" }
+        let use = "<use href=\"#${raster.id}\" transform=\"matrix($matrix)\"$flag/>"
+        if e.get("clip").is_some() {
+            let id = "tsdraft-image-clip-${media.clips}"
+            media.clips += 1
+            let invert = cad_bool(e,"invertClip")
+            let outer = if invert { "${scene_ring(full,m,l)} " } else { "" }
+            let rule = if invert { " clip-rule=\"evenodd\"" } else { "" }
+            out.push("<clipPath id=\"$id\"><path d=\"$outer$ring\"$rule/></clipPath><g clip-path=\"url(#$id)\">$use</g>")
+        } else { out.push(use) }
+    } else if pdf && cad_bool(e,"on",true) {
         let page = cad_str(e,"page","1")
         let lines = ["Missing or invalid reference","File: $path","Sheet: $page"]
         for i in 0..3 {
             let origin = scene_page_point(at,u,v,0.0,(2-i).to_f64()/3.0)
             let t = CadText { at: origin, value: lines[i].clone(), height: 0.2*js_hypot(u.x,u.y), angle,
                 width: 1.0, slant: 0.0, align: 0, vertical: 0, style: 0 }
-            out.push(scene_text(t,p,m,l,pen.color,"",mut ignored)?)
+            out.push(scene_text(t,s.plan,m,l,pen.color,"",mut ignored)?)
         }
-    } else {
-        if !pdf {
-            let count: u64 = 0
-            for c in path.chars() { count += if c > 65535 { 2 } else { 1 } }
-            let t = CadText { at: middle,value: path,height: cad_num(e,"width")/count.to_f64().max(1.0),angle,
-                width: 1.0,slant: 0.0,align: 1,vertical: 2,style: 0 }
-            out.push(scene_text(t,p,m,l,pen.color,"",mut ignored)?)
-        }
-        if (pdf && cad_bool(root,"underlayFrame",true) && cad_str(root,"underlayFrame") != "screen") || (!pdf && cad_bool(root,"imageFrame",true)) {
-            let ring = ""
-            for i in 0..=corners.len() {
-                let pt = cad_map(m,corners[i%corners.len()])
-                let x = scene_precise(pt.x)
-                let y = scene_precise(pt.y)
-                if l.view {
-                    x = scene_precise((std.num.parse_f64(x) ?? pt.x)-l.origin.x)
-                    y = scene_precise((std.num.parse_f64(y) ?? pt.y)-l.origin.y)
-                }
-                let op = if i == 0 { "M" } else { " L" }
-                ring.push("$op $x $y")
-            }
-            out.push("<path d=\"$ring\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?}/>")
-        }
+    } else if !pdf {
+        let count: u64 = 0
+        for c in path.chars() { count += if c > 65535 { 2 } else { 1 } }
+        let t = CadText { at: middle,value: path,height: cad_num(e,"width")/count.to_f64().max(1.0),angle,
+            width: 1.0,slant: 0.0,align: 1,vertical: 2,style: 0 }
+        out.push(scene_text(t,s.plan,m,l,pen.color,"",mut ignored)?)
     }
+    let frame = if pdf { media.underlay_frame && (!raster.id.is_empty() || !cad_bool(e,"on",true)) }
+        else { media.image_frame }
+    if frame { out.push("<path d=\"$ring\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?}/>") }
     out.push("</g>")
     out
 }

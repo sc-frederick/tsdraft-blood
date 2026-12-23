@@ -1,0 +1,169 @@
+namespace tsdraft
+
+priv fn inspect_circle(e: std.json.DocNode) -> SceneArc {
+    let start = cad_num(e,"startAngle")
+    let angle = author_turn(cad_num(e,"endAngle")-start)
+    SceneArc { center: cad_point(e,"center"),radius: cad_num(e,"radius"),start: start*std.f64.PI/180.0,
+        sweep: if angle == 0.0 { 2.0*std.f64.PI } else { angle*(std.f64.PI/180.0) } }
+}
+
+priv fn inspect_arc_transform(arc: SceneArc,m: CadMatrix) -> Option<SceneArc> {
+    let det = m.a*m.d-m.b*m.c
+    let size = det.abs().sqrt()
+    let slack = 1e-9*size
+    if !(((m.a-m.d).abs() <= slack && (m.b+m.c).abs() <= slack) ||
+         ((m.a+m.d).abs() <= slack && (m.b-m.c).abs() <= slack)) { return .None }
+    let center = cad_map(m,arc.center)
+    let d = scene_minus(cad_map(m,scene_arc_at(arc,0.0)),center)
+    .Some(SceneArc { center,radius: arc.radius*size,start: js_atan2(d.y,d.x),sweep: if det < 0.0 { -arc.sweep } else { arc.sweep } })
+}
+
+priv fn inspect_curve(points: [InspectQuery],mut gaps: Vec<InspectGap>,mut s: InspectSearch,mut log: Inspection,
+    center: GeoPoint,axis: GeoPoint,ratio: f64,start: f64,sweep: f64,m: CadMatrix,in_block: bool) {
+    let scale = if in_block { js_hypot(js_hypot(m.a,m.b),js_hypot(m.c,m.d)) } else { 1.0 }
+    let radius = inspect_length(axis)*scale
+    if !(radius > 0.0) { return }
+    let step = 2.0*(1.0-s.fine/2.0/radius).max(-1.0).acos()
+    let n = (sweep.abs()/(if step == 0.0 { std.f64.PI } else { step })).ceil().max(4.0).min(4096.0).to_u64()
+    if !inspect_spend(mut log,n) { return }
+    let first = cad_map(m,scene_ellipse_point(center,axis,ratio,start))
+    let prev = first
+    for i in 1..=n {
+        let p = cad_map(m,scene_ellipse_point(center,axis,ratio,start+sweep*i.to_f64()/n.to_f64()))
+        inspect_touch(points,mut gaps,mut s,mut log,.Line(prev,p,false))
+        prev = p
+    }
+    if sweep.abs() >= 2.0*std.f64.PI { inspect_touch(points,mut gaps,mut s,mut log,.Line(prev,first,false)) }
+    else {
+        inspect_touch(points,mut gaps,mut s,mut log,.Point(first))
+        inspect_touch(points,mut gaps,mut s,mut log,.Point(prev))
+    }
+}
+
+priv fn inspect_round(points: [InspectQuery],mut gaps: Vec<InspectGap>,mut s: InspectSearch,mut log: Inspection,
+    arc: SceneArc,m: CadMatrix,in_block: bool) {
+    inspect_touch(points,mut gaps,mut s,mut log,.Point(cad_map(m,arc.center)))
+    if arc.sweep.abs() < std.f64.PI-1e-9 {
+        let mid = arc.start+arc.sweep/2.0
+        let sharp = cad_shift(arc.center,cad_vector(mid),arc.radius/cad_vector(arc.sweep/2.0).x)
+        inspect_touch(points,mut gaps,mut s,mut log,.Point(cad_map(m,sharp)))
+    }
+    if !in_block { inspect_touch(points,mut gaps,mut s,mut log,.Arc(arc)) }
+    else if inspect_arc_transform(arc,m) is .Some(placed) { inspect_touch(points,mut gaps,mut s,mut log,.Arc(placed)) }
+    else {
+        inspect_curve(points,mut gaps,mut s,mut log,arc.center,GeoPoint { x: arc.radius,y: 0.0 },1.0,arc.start,arc.sweep,m,true)
+    }
+}
+
+priv fn inspect_path(e: std.json.DocNode,closed: bool,mut log: Inspection) -> Vec<InspectStroke> {
+    let list = cad_field(e,"points")
+    let out: Vec<InspectStroke> = []
+    if list.len() < 2 || !inspect_spend(mut log,list.len()) { return out }
+    let bulges = cad_field(e,"bulges")
+    let turns = bulges.elems()
+    let it = list.elems()
+    let first = cad_pair(it.next(list) ?? list)
+    let a = first
+    let n = if closed && list.len() > 2 { list.len() } else { list.len()-1 }
+    for _ in 0..n {
+        let b = if it.next(list) is .Some(p) { cad_pair(p) } else { first }
+        let by = if turns.next(bulges) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+        if scene_bulge(a,b,by) is .Some(arc) { out.push(.Arc(arc)) }
+        else { out.push(.Line(a,b,true)) }
+        a = b
+    }
+    out
+}
+
+priv fn inspect_image(points: [InspectQuery],mut gaps: Vec<InspectGap>,mut s: InspectSearch,mut log: Inspection,
+    e: std.json.DocNode,pdf: bool,m: CadMatrix) {
+    let at = cad_point(e,"at")
+    let size = cad_point(e,"pageSize")
+    let scale = cad_num(e,"scale",1.0)
+    let width = if pdf { size.x*scale } else { cad_num(e,"width") }
+    let height = if pdf { size.y*scale } else { cad_num(e,"height") }
+    let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let frame = scene_rectangle(0.0,0.0,width,height,0.0)
+    for p in mut frame { p = cad_map(m,scene_local(at,dir,p.x,p.y)) }
+    for i in 0..4 { inspect_touch(points,mut gaps,mut s,mut log,.Line(frame[i],frame[(i+1)%4],false)) }
+    if pdf && !cad_bool(e,"on",true) { return }
+    let clip: Vec<GeoPoint> = []
+    if e.get("clip") is .Some(list) {
+        if !inspect_spend(mut log,list.len()) { return }
+        let it = list.elems()
+        while it.next(list) is .Some(p) { clip.push(cad_pair(p)) }
+        if clip.len() == 2 {
+            let u = GeoPoint { x: -dir.y,y: dir.x }
+            clip = scene_rectangle(cad_dot(at,clip[0],dir),cad_dot(at,clip[0],u),cad_dot(at,clip[1],dir),cad_dot(at,clip[1],u),0.0)
+            for p in mut clip { p = scene_local(at,dir,p.x,p.y) }
+        }
+        for p in mut clip { p = cad_map(m,p) }
+    }
+    let invert = cad_bool(e,"invertClip")
+    let bounds = if clip.is_empty() || invert { inspect_box(frame) } else { inspect_box(clip) }
+    let near = inspect_near(mut s.grid,bounds,mut log)
+    for i in near {
+        let q = points[i]
+        if gaps[q.index].gap == 0.0 || !inspect_spend(mut log,4+clip.len()) { continue }
+        if (clip.is_empty() || inspect_inside(q.at,clip) != invert) && ((!invert && !clip.is_empty()) || inspect_inside(q.at,frame)) {
+            gaps[q.index].gap = 0.0
+            s.open -= 1
+        }
+    }
+}
+
+priv fn inspect_spline(e: std.json.DocNode,m: CadMatrix) -> Vec<GeoPoint> fails { DrawingError } {
+    let box = cad_empty()
+    let flat: Vec<GeoPoint> = []
+    let scratch = scene_scratch()
+    cad_spline(mut scratch,e,mut box)?
+    let knots: Vec<f64> = []
+    let poles: Vec<CurvePole> = []
+    let d: u64 = 3
+    if e.get("fitPoints") is .Some(points) {
+        let extra = cad_flag(cad_bool(e,"closed"),1).to_u64()
+        let count = points.len()+2+extra
+        let offset = (count+4)*8
+        let size = offset+16*(count+extra)
+        let data = std.bytes.Bytes.zeroed(size)
+        cad_fit(e,points,extra,mut data,size)?
+        for i in 0..count+4 { knots.push(curve_number(data,i*8)) }
+        for i in 0..count {
+            let pt = geo_point(data,offset+i*16)
+            poles.push(CurvePole { x: pt.x,y: pt.y,w: 1.0 })
+        }
+    } else {
+        d = cad_num(e,"degree").to_u64()
+        let list = cad_field(e,"knots")
+        let it = list.elems()
+        while it.next(list) is .Some(v) { knots.push(v.as_f64() ?? 0.0) }
+        let controls = cad_field(e,"controlPoints")
+        let weights = cad_field(e,"weights")
+        let pts = controls.elems()
+        let factors = weights.elems()
+        while pts.next(controls) is .Some(v) {
+            let pt = cad_pair(v)
+            let w = if factors.next(weights) is .Some(factor) { factor.as_f64() ?? 1.0 } else { 1.0 }
+            poles.push(CurvePole { x: pt.x*w,y: pt.y*w,w })
+        }
+    }
+    for i in d..poles.len() {
+        let a = knots[i]
+        let b = knots[i+1]
+        if a >= b { continue }
+        let start: u64 = if flat.is_empty() { 0 } else { 1 }
+        for j in start..=8 {
+            let u = a+(b-a)*j.to_f64()/8.0
+            let span = i
+            if u >= b {
+                let next = i+1
+                while next < poles.len() && knots[next+1] <= u { next += 1 }
+                if next < poles.len() { span = next }
+            }
+            let pole = curve_blossom(knots,poles,d,span,u,u,0)
+            let pt = GeoPoint { x: pole.x/pole.w,y: pole.y/pole.w }
+            flat.push(cad_map(m,pt))
+        }
+    }
+    flat
+}

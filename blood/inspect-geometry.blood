@@ -1,0 +1,136 @@
+namespace tsdraft
+
+priv fn inspect_cross(a: GeoPoint, b: GeoPoint) -> f64 { a.x*b.y-a.y*b.x }
+priv fn inspect_side(a: GeoPoint,b: GeoPoint,p: GeoPoint) -> f64 { inspect_cross(scene_minus(b,a),scene_minus(p,a)) }
+priv fn inspect_length(a: GeoPoint) -> f64 { js_hypot(a.x,a.y) }
+priv fn inspect_distance(a: GeoPoint,b: GeoPoint) -> f64 { inspect_length(scene_minus(a,b)) }
+
+priv fn inspect_area(points: [GeoPoint]) -> f64 {
+    let sum = 0.0
+    for i in 0..points.len() { sum += inspect_cross(points[i],points[(i+1)%points.len()]) }
+    sum.abs()
+}
+
+priv fn inspect_inside(p: GeoPoint, polygon: [GeoPoint]) -> bool {
+    let odd = false
+    for i in 0..polygon.len() {
+        let a = polygon[i]
+        let b = polygon[(i+1)%polygon.len()]
+        if a.x.min(b.x) <= p.x && a.x.max(b.x) >= p.x && a.y.min(b.y) <= p.y && a.y.max(b.y) >= p.y {
+            let reach = inspect_distance(a,b)
+            if inspect_side(a,b,p).abs() <= 1e-9*reach*reach.max(1.0) { return true }
+        }
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y) { odd = !odd }
+    }
+    odd
+}
+
+priv fn inspect_within(points: [GeoPoint], polygon: [GeoPoint]) -> bool {
+    for p in points { if !inspect_inside(p,polygon) { return false } }
+    for i in 0..polygon.len() {
+        let a = polygon[i]
+        let b = polygon[(i+1)%polygon.len()]
+        for j in 0..points.len() {
+            let c = points[j]
+            let d = points[(j+1)%points.len()]
+            if inspect_side(a,b,c)*inspect_side(a,b,d) < 0.0 && inspect_side(c,d,a)*inspect_side(c,d,b) < 0.0 { return false }
+        }
+    }
+    true
+}
+
+priv fn inspect_projection(points: [GeoPoint], direction: GeoPoint, size: f64) -> (f64,f64) {
+    let lo = std.f64.INFINITY
+    let hi = -lo
+    for p in points {
+        let n = inspect_cross(p,direction)/size
+        lo = lo.min(n)
+        hi = hi.max(n)
+    }
+    (lo,hi)
+}
+
+priv fn inspect_axes(a: [GeoPoint],b: [GeoPoint], slack: f64, clipped: bool) -> bool {
+    let count: u64 = if clipped { a.len() } else { 2 }
+    for i in 0..count {
+        let d = scene_minus(a[(i+1)%a.len()],a[i])
+        let length = inspect_length(d)
+        if length == 0.0 { return false }
+        let (x,y) = inspect_projection(a,d,length)
+        let (u,v) = inspect_projection(b,d,length)
+        if !(y.min(v)-x.max(u) > slack) { return false }
+    }
+    true
+}
+
+priv fn inspect_overlap(a: [GeoPoint],b: [GeoPoint], slack: f64, clipped: bool = false) -> bool {
+    inspect_axes(a,b,slack,clipped) && inspect_axes(b,a,slack,clipped)
+}
+
+priv fn inspect_frame(box: [GeoPoint], point: GeoPoint) -> Option<GeoPoint> {
+    let u = scene_minus(box[1],box[0])
+    let v = scene_minus(box[3],box[0])
+    let d = inspect_cross(u,v)
+    if d == 0.0 || !d.is_finite() { return .None }
+    let p = scene_minus(point,box[0])
+    .Some(GeoPoint { x: inspect_cross(p,v)/d, y: inspect_cross(u,p)/d })
+}
+
+priv fn inspect_holds(box: [GeoPoint], point: GeoPoint) -> bool {
+    let .Some(p) = inspect_frame(box,point) else { return false }
+    p.x >= -1e-9 && p.x <= 1.0+1e-9 && p.y >= -1e-9 && p.y <= 1.0+1e-9
+}
+
+priv fn inspect_reaches(box: [GeoPoint],a: GeoPoint,b: GeoPoint) -> bool {
+    let .Some(p) = inspect_frame(box,a) else { return false }
+    let .Some(q) = inspect_frame(box,b) else { return false }
+    let enters: f64 = 0.0
+    let leaves: f64 = 1.0
+    for (start,step) in [(p.x,q.x-p.x),(p.y,q.y-p.y)] {
+        if step == 0.0 {
+            if start <= 0.0 || start >= 1.0 { return false }
+        } else {
+            let t = -start/step
+            let u = (1.0-start)/step
+            enters = enters.max(t.min(u))
+            leaves = leaves.min(t.max(u))
+        }
+    }
+    enters < leaves
+}
+
+priv fn inspect_meeting(a: GeoPoint,b: GeoPoint,c: GeoPoint,d: GeoPoint) -> Option<GeoPoint> {
+    let r = scene_minus(b,a)
+    let s = scene_minus(d,c)
+    let across = inspect_cross(r,s)
+    if across == 0.0 || !across.is_finite() { return .None }
+    let q = scene_minus(c,a)
+    let t = inspect_cross(q,s)/across
+    let u = inspect_cross(q,r)/across
+    if t < 0.0 || t > 1.0 || u < 0.0 || u > 1.0 { return .None }
+    .Some(cad_shift(a,r,t))
+}
+
+// Shrink perpendicular to the baseline so a slanted face keeps its lean.
+priv fn inspect_inset(box: [GeoPoint], height: f64, grow: bool) -> Vec<GeoPoint> {
+    let along = scene_minus(box[1],box[0])
+    let up = scene_minus(box[3],box[0])
+    let length = inspect_length(along)
+    if length == 0.0 {
+        let a = cad_shift(box[0],up,0.1)
+        let b = cad_shift(box[3],up,-0.1)
+        return [a,a,b,b]
+    }
+    let ex = along.x/length
+    let ey = along.y/length
+    let square = cad_shift(up,GeoPoint { x: ex, y: ey },-(ex*up.x+ey*up.y))
+    let reach = height*0.1
+    let a = if grow { -reach/length } else { reach.min(length/2.0)/length }
+    let b = if grow { -reach/inspect_length(square) } else { reach/height }
+    let corners: Vec<GeoPoint> = []
+    for i in 0..4 {
+        let p = cad_shift(box[i],along,if i == 0 || i == 3 { a } else { -a })
+        corners.push(cad_shift(p,square,if i < 2 { b } else { -b }))
+    }
+    corners
+}

@@ -1,0 +1,186 @@
+namespace tsdraft
+
+priv struct PngPixels {
+    priv width: u64
+    priv height: u64
+    priv channels: u64
+    priv samples: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv struct RasterPass {
+    priv x: u64
+    priv y: u64
+    priv dx: u64
+    priv dy: u64
+    priv w: u64
+    priv h: u64
+    priv stride: u64
+}
+
+priv fn raster_distance(a: u64,b: u64) -> u64 {
+    if a > b { a-b } else { b-a }
+}
+
+// Undo a row's filter in place. The row above it belongs to the same
+// Adam7 pass, so the first row always has an all-zero predecessor.
+priv fn raster_filter(mut raw: [u8],at: u64,stride: u64,bpp: u64,first: bool) -> bool {
+    let filter = raw[at-1]
+    if filter == 0 { return true }
+    if filter > 4 { return false }
+    for i in 0..stride {
+        let j = i+at
+        let a: u64 = if i < bpp { 0 } else { raw[j-bpp].to_u64() }
+        let b: u64 = if first { 0 } else { raw[j-stride-1].to_u64() }
+        let predict = match filter {
+            1 => a,
+            2 => b,
+            3 => (a+b)/2,
+            _ => {
+                let c: u64 = if first || i < bpp { 0 } else { raw[j-stride-1-bpp].to_u64() }
+                let pa = raster_distance(b,c)
+                let pb = raster_distance(a,c)
+                let pc = raster_distance(a+b,2*c)
+                if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+            },
+        }
+        raw[j] = ((raw[j].to_u64()+predict)&255).to_u8()
+    }
+    true
+}
+
+priv fn raster_unpack(info: RasterInfo, row: [u8], pass: RasterPass, y: u64, channels: u64, mut out: [u8]) -> bool {
+    let start = ((pass.y+y*pass.dy)*info.width+pass.x)*channels
+    if info.depth == 8 && info.color != 3 && channels == info.components && pass.dx == 1 {
+        let _ = std.slice.copy_bytes(mut out[start..start+row.len()],row)
+        return true
+    }
+    let depth = info.depth
+    let colors: u64 = if channels <= 2 { 1 } else { 3 }
+    let trns = info.transparency.view_of()
+    let palette = info.palette.view_of()
+    for x in 0..pass.w {
+        let to = start+x*pass.dx*channels
+        let keyed = trns.len() >= 2*colors
+        for k in 0..info.components {
+            let index = x*info.components+k
+            let held = if depth == 16 { std.bytes.load_u16_be(row,index*2).to_u64() }
+                else if depth == 8 { row[index].to_u64() }
+                else {
+                    let bit = index*depth
+                    (row[bit/8].to_u64() >> (8-depth-bit%8)) & ((1u64 << depth)-1)
+                }
+            if info.color == 3 {
+                let i = 3*held
+                if i+2 >= palette.len() { return false }
+                out[to] = palette[i]
+                out[to+1] = palette[i+1]
+                out[to+2] = palette[i+2]
+                if channels == 4 { out[to+3] = if held < trns.len() { trns[held] } else { 255 } }
+            } else {
+                // Compare the original sample to tRNS before reducing it to 8 bits.
+                if keyed && k < colors && held != std.bytes.load_u16_be(trns,2*k).to_u64() { keyed = false }
+                out[to+k] = if depth == 16 { (held >> 8).to_u8() } else if depth == 8 { held.to_u8() }
+                    else { (held*255/((1u64 << depth)-1)).to_u8() }
+            }
+        }
+        if info.color != 3 && channels != info.components { out[to+colors] = if keyed { 0 } else { 255 } }
+    }
+    true
+}
+
+priv fn png_pixels(info: RasterInfo) -> Option<PngPixels> {
+    let width = info.width
+    let height = info.height
+    if info.jpeg || width*height > RASTER_PIXELS { return .None }
+    let bits = info.depth*info.components
+    let bpp = std.num.max(1u64,bits/8)
+    let passes: Vec<RasterPass> = []
+    let total: u64 = 0
+    let adam: [(u64,u64,u64,u64); 8] = [(0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),
+        (0,2,2,4),(1,0,2,2),(0,1,1,2),(0,0,1,1)]
+    for i in 0..8 {
+        if info.interlaced == (i == 7) { continue }
+        let (x,y,dx,dy) = adam[i]
+        if x >= width || y >= height { continue }
+        let w = (width-x+dx-1)/dx
+        let h = (height-y+dy-1)/dy
+        let stride = (w*bits+7)/8
+        total += h*(stride+1)
+        passes.push(RasterPass { x,y,dx,dy,w,h,stride })
+    }
+    let raw: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: total }
+    if (try std.compress.deflate.inflate_zlib_consumed_into(info.data,options,mut raw)).is_err() || raw.len() != total { return .None }
+    let channels: u64 = (if info.color == 0 || info.color == 4 { 1u64 } else { 3u64 })+(if info.alpha { 1u64 } else { 0u64 })
+    let size = width*height*channels
+    let samples = std.bytes.Bytes.zeroed(size)
+    let at: u64 = 1
+    for pass in passes {
+        for y in 0..pass.h {
+            if !raster_filter(mut raw.items.slice_mut(0,total),at,pass.stride,bpp,y == 0) { return .None }
+            if !raster_unpack(info,raw[at..at+pass.stride],pass,y,channels,mut samples.slice_mut(0,size)) { return .None }
+            at += pass.stride+1
+        }
+    }
+    .Some(PngPixels { width,height,channels,samples: move samples })
+}
+
+priv fn raster_chunk(mut png: std.bytes.Bytes,kind: [u8],body: [u8]) {
+    png.push_u32_be(body.len().to_u32())
+    let start = png.len()
+    png.push_bytes(kind)
+    png.push_bytes(body)
+    let crc = std.hash.crc32(png.view_range(start,png.len()))
+    png.push_u32_be(crc)
+}
+
+priv fn stored_png(width: u64,height: u64,channels: u64,samples: [u8]) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_byte(8)
+    header.push_byte([0u8,4,2,6][channels-1])
+    header.push_bytes(b"\0\0\0")
+    let stride = width*channels
+    let raw = std.bytes.Bytes.with_capacity((stride+1)*height)
+    for y in 0..height {
+        raw.push_byte(0)
+        raw.push_bytes(samples[y*stride..(y+1)*stride])
+    }
+    let data = std.compress.deflate.deflate_zlib_level(raw,0)
+    let png = std.bytes.Bytes.with_capacity(57+data.len())
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    raster_chunk(mut png,b"IHDR",header)
+    raster_chunk(mut png,b"IDAT",data)
+    raster_chunk(mut png,b"IEND",b"")
+    png
+}
+
+priv fn opaque_png(info: RasterInfo, bytes: [u8]) -> Option<std.bytes.Bytes> {
+    if info.jpeg || bytes.len() < 8 { return .None }
+    if info.color != 4 && info.color != 6 {
+        let png = std.bytes.Bytes.new()
+        if !info.alpha { png.push_bytes(bytes); return .Some(move png) }
+        png.push_bytes(bytes[0..8])
+        let at: u64 = 8
+        while at+8 <= bytes.len() {
+            let n = std.bytes.load_u32_be(bytes,at).to_u64()
+            let kind = std.bytes.load_u32_be(bytes,at+4)
+            let end = at+12+n
+            if end > bytes.len() { return .None }
+            if kind != 0x74524e53 { png.push_bytes(bytes[at..end]) }
+            if kind == 0x49454e44 { break }
+            at = end
+        }
+        return .Some(move png)
+    }
+    let .Some(pixels) = png_pixels(info) else { return .None }
+    let colors = pixels.channels-1
+    let retained = std.bytes.Bytes.with_capacity(pixels.width*pixels.height*colors)
+    for i in 0..pixels.width*pixels.height {
+        let start = i*pixels.channels
+        retained.push_bytes(pixels.samples.view_range(start,start+colors))
+    }
+    .Some(stored_png(info.width,info.height,colors,retained))
+}

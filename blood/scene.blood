@@ -3,6 +3,8 @@
 namespace tsdraft
 
 priv struct Scene {
+    priv source_bytes: u64 = 0
+    priv sources: Map<str,std.bytes.Bytes> = Map.new()
     priv plan: CadPlan
     priv spaces: Vec<CadSpace> = []
     priv layers: Map<str, SceneLayer>
@@ -59,6 +61,7 @@ priv struct SceneBox {
 
 priv struct ScenePass {
     priv body: str = ""
+    priv media: SceneMedia = SceneMedia {}
     priv defs: str = ""
     priv gradients: u64 = 0
     priv work: u64 = 0
@@ -104,8 +107,13 @@ priv fn scene_prepare(root: std.json.DocNode) -> Scene fails { DrawingError } {
 
 // Plan each loaded drawing once. Indices into a flat array keep plans
 // stable across all viewport and layout passes, with no JSON copies.
-priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>) -> Scene fails { DrawingError } {
+priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>,
+    assets: Option<std.json.Doc> = .None) -> Scene fails { DrawingError } {
     let s = scene_prepare(root)?
+    if assets is .Some(files) {
+        if files.is_empty() || files.raw().len > 67108864 { fail drawing_error("Expected assets up to 64 MiB") }
+        scene_sources(mut s,files.root())?
+    }
     if !refs.is_object() || refs.len() == 0 || cad_count(root,"xrefs") == 0 { return s }
     let keys: Map<str,str> = Map.new()
     let fields = refs.fields()
@@ -136,6 +144,7 @@ priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, m
             if !nested.is_object() { fail drawing_error("Expected an object of attached SVG references") }
             scene_plan(external,nested,depth+1,mut library)?
         } else { scene_prepare(external)? }
+        if given.get("drawing").is_some() { scene_sources(mut child,given)? }
         slots.insert(source.clone(),library.len())
         s.loaded.insert(i,(source,library.len()))
         library.push(move child)
@@ -362,7 +371,9 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
         } else {
             let local = cad_empty()
             let def = ""
-            let drawn = scene_figure(root, e, kind, s, l, at, pen, mark, i, mut symbols, pass.gradients, mut def, mut local)?
+            let drawn = if kind == "image" || kind == "underlay" {
+                scene_image(e,kind == "underlay",s,at,l,pen,mark,mut pass.media,mut def,mut local)?
+            } else { scene_figure(root,e,kind,s,l,at,pen,mark,i,mut symbols,pass.gradients,mut def,mut local)? }
             if top { bounds = local }
             else {
                 scene_merge(mut own,local)
@@ -371,7 +382,7 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
             if visible && !l.measure && (top || !l.view || kind == "leader" || kind == "underlay" || kind == "table" || kind.ends_with("-dimension") || scene_reaches(bounds,l,scene_slack(bounds,kind),1.0)) {
                 if !def.is_empty() {
                     pass.defs.push(def)
-                    pass.gradients += 1
+                    if kind == "hatch" { pass.gradients += 1 }
                 }
                 let extra = if top { "" } else { "  " }
                 scene_push(mut pass, "\n${l.indent}$extra")?
@@ -428,13 +439,16 @@ pub fn model_svg(doc: std.json.Doc, layout: Option<str> = .None) -> str fails { 
 }
 
 /// Xrefs are decoded drawings keyed by reference name, or by source path.
-pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc) -> str fails { DrawingError } {
+/// Assets supply base64 files at images[path] and page PNGs at underlays[path][page].
+/// Each xref wrapper may carry the same two maps alongside its drawing.
+pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc,
+    assets: Option<std.json.Doc> = .None) -> str fails { DrawingError } {
     if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
     let root = doc.root()
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let library: Vec<Scene> = []
-    let s = scene_plan(root,refs.root(),0,mut library)?
-    let pass = ScenePass {}
+    let s = scene_plan(root,refs.root(),0,mut library,assets)?
+    let pass = ScenePass { media: scene_media(root) }
     let bounds = cad_empty()
     let look = SceneLook { measure: true, dash: cad_num(root, "linetypeScale", 1.0) }
     scene_entities(mut pass, root, root, s, refs.root(), library, look, ScenePlace {}, mut bounds)?
@@ -457,14 +471,15 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
 
 /// Reuse block, style and dimension indices and the model boxes for a whole
 /// set. Each sheet has its own clip ids, link targets and output budget.
-pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter) fails { DrawingError } {
+pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
+    assets: Option<std.json.Doc> = .None) fails { DrawingError } {
     if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let root = doc.root()
     let library: Vec<Scene> = []
-    let s = scene_plan(root,refs.root(),0,mut library)?
+    let s = scene_plan(root,refs.root(),0,mut library,assets)?
     if s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
-    let pass = ScenePass {}
+    let pass = ScenePass { media: scene_media(root) }
     let bounds = cad_empty()
     scene_entities(mut pass,root,root,s,refs.root(),library,SceneLook { measure: true },ScenePlace {},mut bounds)?
     let spent = pass.work
@@ -476,6 +491,7 @@ pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
         pass.body = ""
         pass.defs = ""
         pass.gradients = 0
+        pass.media = scene_media(root)
         pass.ids.clear()
         pass.count = 0
         pass.work = spent

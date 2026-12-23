@@ -4,25 +4,39 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDrawing, fromJSON, toSVG } from "../src/index.ts";
+import { storedPng } from "../src/raster.ts";
+import { rasterSamples } from "./check-raster-samples.mjs";
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-scene-"));
 let count = 0;
 
-function compare(name, drawing, xrefs) {
+function fileJSON(data) {
+  return JSON.stringify(data, (_, value) =>
+    value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value,
+  );
+}
+
+function compare(name, drawing, xrefs, assets) {
   const input = JSON.stringify(drawing);
   const model = fromJSON(input);
   const refs = [];
 
   if (xrefs) {
     const path = join(temp, "references.json");
-    writeFileSync(path, JSON.stringify(xrefs));
+    writeFileSync(path, fileJSON(xrefs));
     refs.push("--xrefs", path);
+  }
+
+  if (assets) {
+    const path = join(temp, "assets.json");
+    writeFileSync(path, fileJSON(assets));
+    refs.push("--assets", path);
   }
 
   for (const layout of [undefined, ...(model.layouts ?? []).map((l) => l.name)]) {
     const options = layout === undefined ? [] : ["--layout", layout];
-    const expected = toSVG(model, { layout, xrefs });
+    const expected = toSVG(model, { layout, xrefs, ...assets });
 
     const { stdout, stderr, status } = spawnSync(binary, ["svg", ...options, ...refs, "-"], {
       input,
@@ -446,6 +460,88 @@ try {
   files.underlay("plans/main.pdf", [2, 6], { page: "3", pageSize: [11, 8.5], scale: 0.4 });
   files.underlay("plans/base.pdf", [4, 2], { pageSize: [11, 8.5], rotation: 20, on: false });
   compare("missing files", files.build());
+  const pixels = Uint8Array.from({ length: 48 }, (_, i) => i * 31);
+  const png = storedPng(4, 3, 4, pixels);
+
+  const jpeg = Uint8Array.from([
+    255, 216, 255, 225, 0, 8, 69, 120, 105, 102, 0, 0, 255, 194, 0, 8, 8, 0, 3, 0, 4, 3, 255, 217,
+  ]);
+
+  const assets = {
+    images: { "A/site.png": png, "B/site.jpg": jpeg, "broken.png": new Uint8Array([1, 2, 3]) },
+    underlays: { "A/main.pdf": { 1: png, 3: storedPng(4, 3, 2, pixels.subarray(0, 24)) } },
+  };
+
+  const raster = createDrawing();
+  raster.image("A/site.png", [0, 0], {
+    pixels: [4, 3],
+    width: 4,
+    transparent: true,
+    rotation: 15,
+    clip: [
+      [0.5, 1],
+      [2, 2],
+    ],
+    invertClip: true,
+  });
+  raster.image("A/site.png", [5, 0], { pixels: [4, 3], width: 2 });
+  raster.image("A/site.png", [5, 2], { pixels: [4, 3], width: 2 });
+  raster.image("B/site.jpg", [3, 2], { pixels: [4, 3], width: 1 });
+  raster.image("broken.png", [6, 4], { pixels: [4, 3], width: 1 });
+  raster.underlay("A/main.pdf", [0, 3], {
+    pageSize: [4, 3],
+    rotation: -10,
+    clip: [
+      [1, 3],
+      [2, 3],
+      [2, 4],
+    ],
+    invertClip: true,
+  });
+  raster.underlay("A/main.pdf", [3, 3], { pageSize: [4, 3], contrast: 75, fade: 20, scale: 0.4 });
+  raster.underlay("A/main.pdf", [3, 5], {
+    page: "3",
+    pageSize: [4, 3],
+    monochrome: true,
+    fade: 10,
+    scale: 0.4,
+  });
+  raster.line([0, 0], [7, 2]);
+  raster.layout("Photos", { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([0.5, 0.5], 5, 6, { center: [2, 3], ratio: 1, twist: 7 });
+    sheet.viewport([6, 0.5], 4, 6, { center: [6, 3], ratio: 1 });
+  });
+  compare("supplied files", raster.build(), undefined, assets);
+  const map = createDrawing();
+  map.xref("PHOTO", "photo.dwg");
+  map.insert("PHOTO", [10, 2], { rotation: 18, scale: [-1, 1.5] });
+  compare(
+    "xref files",
+    { ...map.build(), imageFrame: false, underlayFrame: "screen" },
+    { PHOTO: { drawing: raster.build(), ...assets } },
+  );
+  const swatches = createDrawing();
+  const images = {};
+  const pages = {};
+
+  for (const [index, file] of rasterSamples().entries()) {
+    const sheet = String(index + 1);
+    const path = sheet + ".png";
+    images[path] = file;
+    pages[sheet] = file;
+    swatches.image(path, [index * 20, 0], { pixels: [17, 11], width: 17 });
+    swatches.underlay("samples.pdf", [index * 20, 20], {
+      page: sheet,
+      pageSize: [17, 11],
+      contrast: 68,
+      fade: 7,
+    });
+  }
+
+  compare("filtered and interlaced PNGs", swatches.build(), undefined, {
+    images,
+    underlays: { "samples.pdf": pages },
+  });
   const host = createDrawing();
   host.xref("BASE", "base.dwg");
   host.insert("BASE", [12, 3]);

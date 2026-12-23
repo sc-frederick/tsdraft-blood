@@ -159,6 +159,15 @@ try {
   writeFileSync(path, input);
   assert.equal(run(["write", path]), expected);
   run(["write", join(folder, "absent.json")], "", 2);
+  const model = JSON.stringify(permit);
+  const drawing = join(folder, "permit.json");
+  writeFileSync(drawing, model);
+  run(["svg", "--assets", "-", "-"], model, 1);
+  run(["plot", "--xrefs", "-", "--assets", "-", drawing], "{}", 1);
+  run(["svg", "--assets", "-", "--assets", "-", drawing], "{}", 1);
+
+  for (const invalid of ["", "[]", "{", '{"images":1}', '{"underlays":{"bad":1}}'])
+    run(["svg", "--assets", "-", drawing], invalid, 1);
 } finally {
   rmSync(folder, { recursive: true, force: true });
 }

@@ -1,0 +1,134 @@
+namespace tsdraft
+
+priv fn inspect_to_side(p: GeoPoint,a: GeoPoint,b: GeoPoint) -> f64 {
+    let d = scene_minus(b,a)
+    let len = d.x*d.x+d.y*d.y
+    if len <= 0.0 { return inspect_distance(p,a) }
+    let t = (cad_dot(a,p,d)/len).max(0.0).min(1.0)
+    inspect_distance(p,cad_shift(a,d,t))
+}
+
+priv fn inspect_side_gap(a: GeoPoint,b: GeoPoint,c: GeoPoint,d: GeoPoint) -> f64 {
+    if inspect_side(a,b,c)*inspect_side(a,b,d) < 0.0 && inspect_side(c,d,a)*inspect_side(c,d,b) < 0.0 { return 0.0 }
+    inspect_to_side(a,c,d).min(inspect_to_side(b,c,d)).min(inspect_to_side(c,a,b)).min(inspect_to_side(d,a,b))
+}
+
+priv fn inspect_point_gap(q: InspectQuery,p: GeoPoint) -> f64 {
+    if inspect_to_side(p,q.a,q.b) <= q.tolerance { inspect_distance(p,q.at) } else { std.f64.INFINITY }
+}
+
+// A line may continue the extension, stop at the middle of an opening,
+// or cross it at a real endpoint. Tessellation vertices are not endpoints.
+priv fn inspect_line_gap(q: InspectQuery,a: GeoPoint,b: GeoPoint,own: bool,mut g: InspectGap) -> f64 {
+    if inspect_to_side(q.at,a,b) <= q.tolerance { return 0.0 }
+    let gap = std.f64.INFINITY
+    if own {
+        let mid = GeoPoint { x: (a.x+b.x)/2.0,y: (a.y+b.y)/2.0 }
+        gap = inspect_point_gap(q,a).min(inspect_point_gap(q,b)).min(inspect_point_gap(q,mid))
+    }
+    let e = scene_minus(q.b,q.a)
+    let len = inspect_length(e)
+    let axis = if len > 0.0 { e } else { scene_minus(q.c,q.at) }
+    let v = scene_minus(b,a)
+    let lengths = inspect_length(axis)*inspect_length(v)
+    if lengths > 0.0 && inspect_cross(axis,v).abs() <= 0.17364817766693033*lengths {
+        if len > 0.0 && inspect_side_gap(q.a,q.b,a,b) <= q.tolerance {
+            let x = cad_dot(q.at,a,e)/len
+            let y = cad_dot(q.at,b,e)/len
+            gap = gap.min(if x.min(y) <= 0.0 && x.max(y) >= 0.0 { 0.0 } else { x.abs().min(y.abs()) })
+        }
+        if own && inspect_side_gap(q.at,q.c,a,b) <= q.tolerance {
+            gap = gap.min(inspect_distance(a,q.at)).min(inspect_distance(b,q.at))
+        }
+    }
+    if own && len > 0.0 {
+        let d = GeoPoint { x: e.x/len,y: e.y/len }
+        if cad_dot(q.at,a,d).abs() <= q.tolerance && cad_dot(q.at,b,d).abs() <= q.tolerance {
+            let u = GeoPoint { x: -d.y,y: d.x }
+            let x = cad_dot(q.at,a,u)
+            let y = cad_dot(q.at,b,u)
+            if x.min(y) > 0.0 { g.after = g.after.min(x.min(y)*q.scale) }
+            if x.max(y) < 0.0 { g.before = g.before.min(-x.max(y)*q.scale) }
+        }
+    }
+    gap
+}
+
+priv fn inspect_to_arc(p: GeoPoint,arc: SceneArc,whole: bool) -> f64 {
+    let d = scene_minus(p,arc.center)
+    if whole || scene_sweep(arc,js_atan2(d.y,d.x)) <= arc.sweep.abs() { return (inspect_length(d)-arc.radius).abs() }
+    inspect_distance(p,scene_arc_at(arc,0.0)).min(inspect_distance(p,scene_arc_at(arc,1.0)))
+}
+
+priv fn inspect_arc_gap(q: InspectQuery,arc: SceneArc) -> f64 {
+    let whole = arc.sweep.abs() >= 2.0*std.f64.PI-1e-12
+    if inspect_to_arc(q.at,arc,whole) <= q.tolerance { return 0.0 }
+    let gap = std.f64.INFINITY
+    if !whole { gap = inspect_point_gap(q,scene_arc_at(arc,0.0)).min(inspect_point_gap(q,scene_arc_at(arc,1.0))) }
+    let d = scene_minus(q.b,q.a)
+    let length = d.x*d.x+d.y*d.y
+    if length > 0.0 {
+        let t = cad_dot(q.a,arc.center,d)/length
+        let foot = cad_shift(q.a,d,t)
+        if t >= 0.0 && t <= 1.0 && inspect_to_arc(foot,arc,whole) <= q.tolerance {
+            gap = gap.min(inspect_distance(foot,q.at))
+        }
+    }
+    gap
+}
+
+priv struct InspectSearch {
+    priv grid: InspectGrid
+    priv fine: f64
+    priv open: u64
+    priv blind: str = ""
+    priv frozen: std.Set<str> = std.Set.new()
+}
+
+priv fn inspect_search(points: [InspectQuery],gaps: [InspectGap]) -> InspectSearch {
+    let boxes: Vec<GeoBox> = []
+    let fine = std.f64.INFINITY
+    let open: u64 = 0
+    for q in points {
+        let d = scene_minus(q.b,q.a)
+        let len = inspect_length(d)
+        let half = if len > 0.0 { 12.0*q.tolerance/len } else { 0.0 }
+        let normal = GeoPoint { x: -d.y,y: d.x }
+        let box = inspect_box([q.a,q.b,q.c,cad_shift(q.at,normal,half),cad_shift(q.at,normal,-half)])
+        boxes.push(inspect_grow(box,q.tolerance))
+        fine = fine.min(q.tolerance)
+        if gaps[q.index].gap > 0.0 { open += 1 }
+    }
+    InspectSearch { grid: inspect_grid(move boxes),fine,open }
+}
+
+@derive(Copy)
+priv enum InspectStroke {
+    Point(GeoPoint),
+    Line(GeoPoint,GeoPoint,bool),
+    Arc(SceneArc),
+}
+
+priv fn inspect_touch(points: [InspectQuery],mut gaps: Vec<InspectGap>,mut s: InspectSearch,mut log: Inspection,stroke: InspectStroke) {
+    if !inspect_spend(mut log,1) { return }
+    let box = match stroke {
+        .Point(p) => GeoBox { low: p,high: p },
+        .Line(a,b,_) => inspect_box([a,b]),
+        .Arc(r) => inspect_grow(GeoBox { low: r.center,high: r.center },r.radius)
+    }
+    let near = inspect_near(mut s.grid,box,mut log)
+    for i in near {
+        let q = points[i]
+        if gaps[q.index].gap == 0.0 { continue }
+        let distance = match stroke {
+            .Point(p) => inspect_point_gap(q,p),
+            .Line(a,b,own) => inspect_line_gap(q,a,b,own,mut gaps[q.index]),
+            .Arc(r) => inspect_arc_gap(q,r)
+        }
+        let gap = distance*q.scale
+        if gap < gaps[q.index].gap {
+            gaps[q.index].gap = gap
+            if gap == 0.0 { s.open -= 1 }
+        }
+    }
+}

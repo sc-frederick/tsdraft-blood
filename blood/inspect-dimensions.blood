@@ -1,0 +1,272 @@
+namespace tsdraft
+
+// One measured point owns its closest approach in paper (or model)
+// units. Each viewport contributes a clipped query to the same point.
+@derive(Copy)
+priv struct InspectGap {
+    priv gap: f64 = std.f64.INFINITY
+    priv before: f64 = std.f64.INFINITY
+    priv after: f64 = std.f64.INFINITY
+}
+
+priv struct InspectQuery {
+    priv at: GeoPoint
+    priv a: GeoPoint
+    priv b: GeoPoint
+    priv c: GeoPoint
+    priv tolerance: f64
+    priv scale: f64 = 1.0
+    priv index: u64
+}
+
+priv struct InspectMeasure {
+    priv place: InspectPlace
+    priv kind: str
+    priv fields: Vec<str>
+    priv first: u64
+    priv height: f64
+    priv bounds: GeoBox
+}
+
+priv struct InspectQueries {
+    priv points: Vec<InspectQuery> = []
+    priv measures: Vec<InspectMeasure> = []
+    priv gaps: Vec<InspectGap> = []
+}
+
+priv fn inspect_ray(e: std.json.DocNode,style: std.json.DocNode,kind: str,at: GeoPoint,height: f64,index: u64) -> InspectQuery {
+    let q = InspectQuery { at,a: at,b: at,c: at,tolerance: height*0.5,index }
+    let v = GeoPoint { x: 0.0,y: 1.0 }
+    let side: f64 = 0.0
+    if kind == "linear-dimension" {
+        let d = cad_vector(cad_num(e,"angle")*std.f64.PI/180.0)
+        v = GeoPoint { x: -d.y,y: d.x }
+        side = cad_dot(at,cad_point(e,"line"),v)
+    } else if kind == "aligned-dimension" {
+        let d = scene_minus(cad_point(e,"to"),cad_point(e,"from"))
+        let length = inspect_length(d)
+        if length == 0.0 { return q }
+        v = GeoPoint { x: -d.y/length,y: d.x/length }
+        side = cad_num(e,"offset")
+    } else if kind == "ordinate-dimension" {
+        if cad_str(e,"axis") != "x" { v = GeoPoint { x: 1.0,y: 0.0 } }
+        let free = cad_str(e,"textMove",cad_str(style,"textMove")) == "free"
+        side = cad_dot(at,cad_point(e,if !free && e.get("textAt").is_some() { "textAt" } else { "leaderEnd" }),v)
+    } else { return q }
+    let reach = if side > 0.0 { -200.0*height } else { 200.0*height }
+    q.b = cad_shift(at,v,reach)
+    if side.abs() <= q.tolerance { q.a = cad_shift(at,v,-reach) }
+    else { q.c = cad_shift(at,v,side) }
+    q
+}
+
+priv fn inspect_queries(root: std.json.DocNode,record: std.json.DocNode,s: Scene,hidden: std.Set<str>,mut log: Inspection) -> InspectQueries fails { DrawingError } {
+    let set = InspectQueries {}
+    let list = cad_field(record,"entities")
+    if !inspect_spend(mut log,2*list.len()) { return set }
+    let it = list.elems()
+    for i in 0..list.len() {
+        let .Some(e) = it.next(list) else { break }
+        let kind = cad_str(e,"kind")
+        if !kind.ends_with("-dimension") { continue }
+        let place = inspect_source(e,i)
+        let layer = scene_layer(s,place.layer,ScenePlace {})?
+        if layer.off || layer.frozen || hidden.contains(author_key(place.layer)) { continue }
+        let .Some(cursor) = s.plan.dims.get_cloned(author_key(cad_str(e,"style"))) else { fail drawing_error("Missing dimension style") }
+        let style = cursor.next(cad_field(root,"dimensionStyles")) ?? root
+        let height = cad_round(cad_num(style,"textHeight"))*cad_round(cad_num(e,"scale",cad_num(style,"scale",1.0)))
+        if height <= 0.0 { fail drawing_error("Invalid dimension text height") }
+        if !inspect_spend(mut log,128) { break }
+        let fields: Vec<str> = match kind {
+            "linear-dimension" | "aligned-dimension" | "angular-dimension" => ["from","to"],
+            "jogged-radius-dimension" => ["point"],
+            "diameter-dimension" | "radius-dimension" => ["center","point"],
+            "ordinate-dimension" => ["feature"],
+            "arc-length-dimension" => ["startAngle","endAngle"],
+            _ => { fail drawing_error("Unknown dimension kind $kind") }
+        }
+        let first = set.points.len()
+        let b = cad_empty()
+        for key in fields {
+            let at = if kind == "arc-length-dimension" {
+                cad_rounded(cad_shift(cad_rounded(cad_point(e,"center")),cad_direction(cad_round(cad_num(e,key))),cad_round(cad_num(e,"radius"))))
+            } else { cad_point(e,key) }
+            cad_include(mut b,at)
+            let q = inspect_ray(e,style,kind,at,height,set.points.len())
+            set.points.push(q)
+            set.gaps.push(InspectGap {})
+        }
+        let cut = kind.find("-") ?? kind.len()
+        let label = "${kind[0..cut]} ${kind[cut+1..kind.len()]}"
+        set.measures.push(InspectMeasure { place,kind: label,fields,first,height,bounds: inspect_grow(b,4.0*height) })
+    }
+    set
+}
+
+priv fn inspect_dimension_warnings(set: InspectQueries,name: str,blind: str,mut log: Inspection) {
+    if !blind.is_empty() && !set.measures.is_empty() {
+        let warning = DxJson {}
+        warning.text("rule","dimension-not-judged")
+        warning.text("severity","warning")
+        warning.optional("layout",name)
+        warning.text("message","The dimensions of ${inspect_where(name)} were not judged: it shows the xref ${std.json.encode(blind)}, which no drawing is given for, so what they measure cannot be seen. Give its drawing in the xrefs option to judge them")
+        log.warnings.push(warning.json())
+    }
+    let where = if name.is_empty() { "" } else { " on layout ${std.json.encode(name)}" }
+    for measure in set.measures {
+        let gaps: Vec<f64> = []
+        for i in 0..measure.fields.len() {
+            let p = set.gaps[measure.first+i]
+            let opening = (p.before-p.after).abs() <= 0.5*measure.height && p.before+p.after <= 12.0*measure.height
+            gaps.push(if opening { 0.0 } else { p.gap })
+        }
+        for i in 0..gaps.len() {
+            let other = if gaps.len() == 1 { 0.0 } else { gaps[1-i] }
+            let allowed = (other/measure.height+2.0).max(2.0).min(200.0)*measure.height
+            if gaps[i] <= allowed { continue }
+            let p = set.points[measure.first+i]
+            let field = measure.fields[i]
+            let x = model_number(cad_round(p.at.x))
+            let y = model_number(cad_round(p.at.y))
+            let tolerance = model_number(cad_round(p.tolerance))
+            let message = "The ${measure.kind} #${measure.place.entity}$where measures blank paper: its $field point ($x, $y) lands on nothing drawn within $tolerance of it, nor stops short of anything along its extension line. Put it on what it measures, from the numbers that drew that"
+            if !inspect_spend(mut log,message.len()) { return }
+            let warning = DxJson {}
+            warning.text("rule","dimension-off-geometry")
+            warning.text("severity","warning")
+            warning.text("message",message)
+            warning.optional("layout",name)
+            inspect_occurrence(mut warning,measure.place)
+            warning.text("layer",measure.place.layer)
+            warning.text("point",field)
+            warning.put("at",inspect_xy(p.at))
+            warning.put("bounds",inspect_bounds(measure.bounds))
+            log.warnings.push(warning.json())
+        }
+    }
+}
+
+priv fn inspect_sides(e: std.json.DocNode,closed: bool,at: ScenePlace,points: [InspectQuery],mut gaps: Vec<InspectGap>,
+    mut search: InspectSearch,mut log: Inspection) {
+    let sides = inspect_path(e,closed,mut log)
+    for part in sides {
+        if log.capped || search.open == 0 { break }
+        match part {
+            .Arc(r) => inspect_round(points,mut gaps,mut search,mut log,r,at.matrix,at.depth > 0),
+            .Line(a,b,_) => inspect_touch(points,mut gaps,mut search,mut log,.Line(cad_map(at.matrix,a),cad_map(at.matrix,b),true)),
+            .Point(_) => ()
+        }
+    }
+}
+
+priv fn inspect_settle(root: std.json.DocNode,record: std.json.DocNode,s: Scene,at: ScenePlace,
+    points: [InspectQuery],mut gaps: Vec<InspectGap>,mut search: InspectSearch,mut log: Inspection) fails { DrawingError } {
+    if points.is_empty() || log.capped || !search.blind.is_empty() { return }
+    let list = cad_field(record,"entities")
+    if !inspect_spend(mut log,list.len()) { return }
+    let it = list.elems()
+    let m = at.matrix
+    while it.next(list) is .Some(e) {
+        if log.capped || !search.blind.is_empty() || (at.depth == 0 && search.open == 0) { break }
+        if at.depth > 0 && !inspect_spend(mut log,2+e.raw_bytes().len()/32) { break }
+        let layer = scene_layer(s,cad_str(e,"layer"),at)?
+        let kind = cad_str(e,"kind")
+        if layer.frozen || (layer.off && kind != "insert") { continue }
+        if search.frozen.contains(author_key(layer.name)) { continue }
+        if kind == "insert" {
+            if at.depth >= 64 { fail drawing_error("Dimension inspection exceeds 64 levels of nested blocks") }
+            let name = cad_str(e,"block")
+            let .Some(k) = s.plan.by_name.get_cloned(author_key(name)) else { fail drawing_error("Unknown block $name") }
+            let b = s.plan.blocks[k]
+            if b.xref {
+                search.blind = name
+                for q in points { gaps[q.index].gap = 0.0 }
+                return
+            }
+            let origin = cad_point(e,"at")
+            if at.depth == 0 { inspect_touch(points,mut gaps,mut search,mut log,.Point(origin)) }
+            let matrix = cad_compose(m,cad_matrix(origin,cad_point(e,"scale",1.0),cad_num(e,"rotation"),b.base))
+            let child = ScenePlace { matrix,depth: at.depth+1,layer }
+            let cursor = b.cursor
+            let block = cursor.next(cad_field(root,"blocks")) ?? root
+            inspect_settle(root,block,s,child,points,mut gaps,mut search,mut log)?
+        } else if kind == "line" {
+            inspect_touch(points,mut gaps,mut search,mut log,.Line(cad_map(m,cad_point(e,"from")),cad_map(m,cad_point(e,"to")),true))
+        } else if kind == "point" {
+            inspect_touch(points,mut gaps,mut search,mut log,.Point(cad_map(m,cad_point(e,"at"))))
+        } else if kind == "arc" || kind == "circle" {
+            inspect_round(points,mut gaps,mut search,mut log,inspect_circle(e),m,at.depth > 0)
+        } else if kind == "polyline" || kind == "wipeout" {
+            inspect_sides(e,kind == "wipeout" || cad_bool(e,"closed"),at,points,mut gaps,mut search,mut log)
+        } else if kind == "hatch" {
+            let loops = cad_field(e,"loops")
+            if !inspect_spend(mut log,2*loops.len()) { break }
+            let rings = loops.elems()
+            while rings.next(loops) is .Some(ring) {
+                if log.capped { break }
+                inspect_sides(ring,true,at,points,mut gaps,mut search,mut log)
+            }
+        } else if kind == "ellipse" {
+            let center = cad_point(e,"center")
+            inspect_touch(points,mut gaps,mut search,mut log,.Point(cad_map(m,center)))
+            let start = cad_num(e,"startParameter")
+            let angle = author_turn(cad_num(e,"endParameter")-start)
+            let sweep = if angle == 0.0 { 2.0*std.f64.PI } else { angle*std.f64.PI/180.0 }
+            inspect_curve(points,mut gaps,mut search,mut log,center,cad_point(e,"majorAxis"),cad_num(e,"ratio"),
+                start*std.f64.PI/180.0,sweep,m,at.depth > 0)
+        } else if kind == "spline" {
+            if !inspect_spend(mut log,8*(cad_count(e,"fitPoints")+cad_count(e,"controlPoints"))) { break }
+            let flat = inspect_spline(e,m)?
+            if !inspect_spend(mut log,flat.len()) { break }
+            for i in 1..flat.len() { inspect_touch(points,mut gaps,mut search,mut log,.Line(flat[i-1],flat[i],false)) }
+            if !flat.is_empty() {
+                inspect_touch(points,mut gaps,mut search,mut log,.Point(flat[0]))
+                inspect_touch(points,mut gaps,mut search,mut log,.Point(flat[flat.len()-1]))
+            }
+        } else if kind == "image" || kind == "underlay" { inspect_image(points,mut gaps,mut search,mut log,e,kind == "underlay",m) }
+    }
+}
+
+// Dimensions can land on construction geometry that does not plot.
+// A viewport contributes only what its clipped extension lines can reach.
+pub fn inspect_dimensions_model(doc: std.json.Doc) -> str fails { DrawingError } {
+    let root = doc.root()
+    let s = inspect_scene(root,true)?
+    let hidden: std.Set<str> = std.Set.new()
+    let layers = cad_field(root,"layers")
+    let it_layer = layers.elems()
+    while it_layer.next(layers) is .Some(layer) {
+        if !cad_bool(layer,"plot",true) { let _ = hidden.insert(author_key(cad_str(layer,"name"))) }
+    }
+    let log = Inspection {}
+    let layouts = cad_field(root,"layouts")
+    let it = layouts.elems()
+    for i in 0..s.plan.sheets.len()+1 {
+        if log.capped { break }
+        let record = if i == 0 { root } else { it.next(layouts) ?? break }
+        let name = if i == 0 { "" } else { cad_str(record,"name") }
+        log.location = inspect_where(name)
+        let set = inspect_queries(root,record,s,hidden,mut log)?
+        if log.capped || set.points.is_empty() { continue }
+        let blind = ""
+        if i > 0 {
+            let views = cad_field(record,"viewports")
+            let list = views.elems()
+            while list.next(views) is .Some(v) {
+                if !inspect_spend(mut log,2+cad_count(v,"frozenLayers")) { break }
+                let view = inspect_view(v,s.plan.sheets[i-1].paper,s.plan.units)?
+                let projected = inspect_project_queries(view,set.points,mut log)
+                if projected.is_empty() { continue }
+                let search = inspect_search(projected,set.gaps)
+                search.frozen = view.frozen
+                inspect_settle(root,root,s,ScenePlace {},projected,mut set.gaps,mut search,mut log)?
+                if !search.blind.is_empty() { blind = search.blind }
+            }
+        }
+        let search = inspect_search(set.points,set.gaps)
+        inspect_settle(root,record,s,ScenePlace {},set.points,mut set.gaps,mut search,mut log)?
+        if !search.blind.is_empty() { blind = search.blind }
+        if !log.capped { inspect_dimension_warnings(set,name,blind,mut log) }
+    }
+    inspect_finish(mut log,true)
+}

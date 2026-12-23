@@ -21,6 +21,8 @@ import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
 import { readAPI } from "./read-model.mjs";
 import { outputAPI } from "./export-model.mjs";
+import { pageSizesAPI } from "./pdf-pages.mjs";
+import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
 import { pdfAssembly } from "./pdf.mjs";
 import { plotPDF, plotPictures } from "../src/pdf.ts";
@@ -61,6 +63,8 @@ export const symbols = [
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
+  "tsdraft_pdf_pages",
+  "tsdraft_raster",
   "tsdraft_output",
   "tsdraft_plot",
   "tsdraft_deflate",
@@ -151,6 +155,8 @@ export function createEngine(call) {
     ...geometryAPI(call),
     ...curvesAPI(call),
     ...measureAPI(call),
+    ...pageSizesAPI(call),
+    ...rasterAPI(call),
     ...codes,
     ...dwgEdits(call, storedPage, reader, decodeContainer),
     ...paragraphs,

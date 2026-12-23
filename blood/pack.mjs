@@ -84,10 +84,11 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   readDXFJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   readDWGJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   dxfJSON(json: string): string;
-  svgJSON(json: string, options?: { layout?: string; xrefs?: string }): string;
+  svgJSON(json: string, options?: { layout?: string; xrefs?: string; assets?: string }): string;
   plotJSON(json: string, options?: {
     layouts?: readonly string[];
     xrefs?: string;
+    assets?: string;
     title?: string;
     compress?: boolean;
   }): Uint8Array;

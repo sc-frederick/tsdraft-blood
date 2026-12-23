@@ -38,19 +38,23 @@ priv fn sheet_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     let plot = Plotter {}
     let names: Vec<str> = []
     let path: Option<str> = .None
+    let files: Option<str> = .None
     let at: u64 = 1
     while at < args.len() {
         let arg = args[at]
         if arg == "--" { at += 1; break }
         if pdf && arg == "--compress" {
             plot.compress = true
-        } else if arg == "--layout" || arg == "--xrefs" || (pdf && arg == "--title") {
+        } else if arg == "--layout" || arg == "--xrefs" || arg == "--assets" || (pdf && arg == "--title") {
             at += 1
             if at >= args.len() { fail drawing_error("Missing $arg value") }
             if arg == "--layout" {
                 if !pdf && !names.is_empty() { fail drawing_error("svg takes a single layout") }
                 if names.len() >= 4096 { fail drawing_error("Too many layouts") }
                 names.push(args[at].clone())
+            } else if arg == "--assets" {
+                if files is .Some(_) { fail drawing_error("Specify --assets only once") }
+                files = .Some(args[at].clone())
             } else if arg == "--xrefs" {
                 if path is .Some(_) { fail drawing_error("Specify --xrefs only once") }
                 path = .Some(args[at].clone())
@@ -61,7 +65,13 @@ priv fn sheet_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         at += 1
     }
     if at + 1 != args.len() { fail drawing_error("Expected one input drawing after the options") }
-    if path is .Some(file) && file == "-" && args[at] == "-" { fail drawing_error("Use stdin only once") }
+    let stdin = args[at] == "-"
+    for item in [path.clone(),files.clone()] {
+        if item is .Some(file) && file == "-" {
+            if stdin { fail drawing_error("Use stdin only once") }
+            stdin = true
+        }
+    }
     let input = command_input(args[at])?
     let text = std.text.from_utf8_slice(input) ?? { fail drawing_error("The drawing needs UTF-8 JSON") }
     let doc = decode_model(text) catch {
@@ -71,7 +81,7 @@ priv fn sheet_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         }
     }
     if cad_str(doc.root(), "dxf", "R2018") == "R12" {
-        if pdf || !names.is_empty() || path is .Some(_) { fail drawing_error("Layouts and xrefs require R2018") }
+        if pdf || !names.is_empty() || path is .Some(_) || files is .Some(_) { fail drawing_error("Layouts and xrefs require R2018") }
         let drawing = Drawing.from_json(input)?
         std.sys.Stdio.write_out(drawing.to_svg()?)?
         return 0
@@ -83,20 +93,25 @@ priv fn sheet_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     let json = std.text.from_utf8_slice(source) ?? { fail drawing_error("Expected UTF-8 xrefs") }
     let refs = std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject }) ?? { fail drawing_error("Invalid xref JSON") }
     export_refs(refs.root(), 1)?
+    let data = std.bytes.Bytes.new()
+    let assets: Option<std.json.Doc> = .None
+    if files is .Some(file) { data = command_input(file)? }
+    let raw = std.text.from_utf8_slice(data) ?? { fail drawing_error("Expected UTF-8 assets") }
+    if files is .Some(_) { assets = .Some(export_assets(raw)?) }
     if pdf {
-        model_plot(doc, names, refs, mut plot)?
+        model_plot(doc, names, refs, mut plot, assets)?
         let bytes = plot.finish()?
         std.sys.Stdio.write_out(bytes)?
     } else {
         let layout: Option<str> = if names.is_empty() { .None } else { .Some(names[0].clone()) }
-        let picture = if refs.root().len() == 0 { model_svg(doc, layout)? } else { model_svg_with_refs(doc, layout, refs)? }
+        let picture = if refs.root().len() == 0 && files.is_none() { model_svg(doc, layout)? } else { model_svg_with_refs(doc, layout, refs, assets)? }
         std.sys.Stdio.write_out(picture)?
     }
     0
 }
 
 priv fn drawing_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { DrawingError, std.sys.IoError } {
-    let help = "Usage: tsdraft-blood write <drawing.json|-> > drawing.dxf\n       tsdraft-blood read-dwg [--geometry] <drawing.dwg|-> > read.json\n       tsdraft-blood read-dxf [--geometry] <drawing.dxf|-> > read.json\n       tsdraft-blood shape <drawing.json|->\n       tsdraft-blood check <drawing.json|->\n       tsdraft-blood lint <drawing.json|->\n       tsdraft-blood svg [--layout NAME] [--xrefs FILE] <drawing.json|-> > drawing.svg\n       tsdraft-blood plot [--layout NAME]... [--xrefs FILE] [--compress] [--title NAME] <drawing.json|-> > sheets.pdf\n       tsdraft-blood preview <drawing.dxf|-> > drawing.svg\n       tsdraft-blood pdf [--compress] [--title NAME] <sheet.svg|->... > sheets.pdf\n       tsdraft-blood example > example.dxf\nshape checks JSON fields and types for format 0 R12 and R2018. It skips drawing rules.\ncheck and write take R12 or R2018 drawing JSON. lint prints rule diagnostics as JSON.\nsvg draws model space by default. plot prints all R2018 layouts by default.\n--xrefs accepts a JSON object of drawings by name or path. No files are resolved automatically.\npreview takes tsdraft R12 DXF. Use - for stdin.\n"
+    let help = "Usage: tsdraft-blood write <drawing.json|-> > drawing.dxf\n       tsdraft-blood read-dwg [--geometry] <drawing.dwg|-> > read.json\n       tsdraft-blood read-dxf [--geometry] <drawing.dxf|-> > read.json\n       tsdraft-blood shape <drawing.json|->\n       tsdraft-blood check <drawing.json|->\n       tsdraft-blood inspect <drawing.json|->\n       tsdraft-blood inspect-dimensions <drawing.json|->\n       tsdraft-blood lint <drawing.json|->\n       tsdraft-blood svg [--layout NAME] [--xrefs FILE] [--assets FILE] <drawing.json|-> > drawing.svg\n       tsdraft-blood plot [--layout NAME]... [--xrefs FILE] [--assets FILE] [--compress] [--title NAME] <drawing.json|-> > sheets.pdf\n       tsdraft-blood preview <drawing.dxf|-> > drawing.svg\n       tsdraft-blood pdf [--compress] [--title NAME] <sheet.svg|->... > sheets.pdf\n       tsdraft-blood example > example.dxf\nshape checks JSON fields and types for format 0 R12 and R2018. It skips drawing rules.\ncheck and write take R12 or R2018 drawing JSON. lint prints rule diagnostics as JSON.\nsvg draws model space by default. plot prints all R2018 layouts by default.\n--xrefs accepts a JSON object of drawings by name or path. No files are resolved automatically.\n--assets accepts a JSON object of base64 images and underlays.\npreview takes tsdraft R12 DXF. Use - for stdin.\n"
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         std.sys.Stdio.write_out(help)?
         return 0
@@ -126,7 +141,7 @@ priv fn drawing_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
         std.sys.Stdio.write_out(d.to_dxf_r12()?)?
         return 0
     }
-    if args.len() != 2 || (args[0] != "preview" && args[0] != "write" && args[0] != "check" && args[0] != "shape" && args[0] != "lint") {
+    if args.len() != 2 || (args[0] != "preview" && args[0] != "write" && args[0] != "check" && args[0] != "shape" && args[0] != "inspect" && args[0] != "inspect-dimensions" && args[0] != "lint") {
         std.sys.Stdio.eprintln(help)
         return 2
     }
@@ -146,6 +161,13 @@ priv fn drawing_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
         }
     }
     if args[0] == "shape" { return 0 }
+    if args[0] == "inspect" || args[0] == "inspect-dimensions" {
+        export_check(doc)?
+        let report = if args[0] == "inspect" { inspect_model(doc)? } else { inspect_dimensions_model(doc)? }
+        std.sys.Stdio.write_out(report)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
     let version = cad_str(doc.root(), "dxf", "R2018")
     if args[0] == "lint" || version != "R12" {
         let report = lint_decoded(doc)

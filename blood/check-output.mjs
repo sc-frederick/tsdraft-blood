@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { createDrawing, DrawingError, toDXF, toSVG, toPDF, toJSON } from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
+import { outputAPI } from "./export-model.mjs";
+import { rasterSamples } from "./check-raster-samples.mjs";
 import { createEngine } from "./engine.mjs";
 
 export function checkOutput(call) {
@@ -55,6 +57,53 @@ export function checkOutput(call) {
     () => engine.plotJSON(model, { xrefs: refs, title, layouts, compress: true }),
     toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),
     "custom order and compression",
+  );
+
+  const photo = createDrawing();
+  const key = "現場/site.png";
+  const png = rasterSamples().at(-1);
+  const b64 = Buffer.from(png).toString("base64");
+  photo.image(key, [0, 0], { pixels: [17, 11], width: 3, transparent: true });
+  photo.underlay("site.pdf", [4, 0], { pageSize: [17, 11], scale: 0.2, page: "3" });
+  photo.line([0, 0], [6, 2]);
+  photo.layout("Photos", { paper: "ANSI A" }, (sheet) =>
+    sheet.viewport([0.5, 0.5], 8, 6, { center: [3, 1], ratio: 1 }),
+  );
+  const picture = photo.build();
+  const json = JSON.stringify(picture);
+  const sources = (value) => ({
+    images: { [key]: value },
+    underlays: { "site.pdf": { 3: value } },
+  });
+  const files = sources(png);
+  const assets = JSON.stringify(sources(b64));
+  const expected = toSVG(picture, files);
+  assert.ok(expected.includes("base64,"));
+  compare(() => engine.svgJSON(json, { assets }), expected, "base64 assets");
+  compare(
+    () => engine.svgJSON(json, { layout: "Photos", assets }),
+    toSVG(picture, { layout: "Photos", ...files }),
+    "assets on paper",
+  );
+  const map = createDrawing();
+  map.xref("PHOTO", "photo.dwg");
+  map.insert("PHOTO", [10, 2], { rotation: 18, scale: [-1, 1.5] });
+  const host = map.build();
+  const xref = (value) => ({ PHOTO: { drawing: picture, ...sources(value) } });
+  const linked = JSON.stringify(xref(b64));
+  const linkedSVG = toSVG(host, { xrefs: xref(png) });
+  compare(() => engine.svgJSON(JSON.stringify(host), { xrefs: linked }), linkedSVG, "xref assets");
+  const fallback = outputAPI(() => undefined, engine);
+  assert.equal(fallback.svgJSON(json, { assets }), expected);
+  assert.equal(fallback.svgJSON(JSON.stringify(host), { xrefs: linked }), linkedSVG);
+  assert.deepEqual(fallback.plotJSON(json, { assets }), toPDF(picture, files));
+  assert.throws(() => engine.svgJSON(json, { assets: {} }), TypeError);
+  assert.throws(() => engine.svgJSON(json, { assets: "" }), SyntaxError);
+  assert.throws(() => engine.svgJSON(json, { assets: "[]" }), RangeError);
+  assert.throws(() => engine.plotJSON(json, { assets: '{"underlays":{"bad":null}}' }), RangeError);
+  assert.throws(
+    () => engine.svgJSON(json, { assets: JSON.stringify(sources("not valid")) }),
+    RangeError,
   );
 
   assert.throws(() => engine.dxfJSON({}), TypeError);

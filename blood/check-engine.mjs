@@ -30,6 +30,7 @@ import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
 import { checkPage, tracedEngine } from "./check-page.mjs";
+import { checkPDFPages } from "./check-pdf-pages.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -94,6 +95,7 @@ for (const engine of engines) {
 
   checkPath(engine);
   checkPDF(engine);
+  checkPDFPages(engine);
 }
 
 async function* chunks(bytes) {

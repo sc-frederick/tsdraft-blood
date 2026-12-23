@@ -1,10 +1,52 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
+import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const limit = 256 * 1024 * 1024;
+
+// Decode only when the host renderer is needed. The native path gets each
+// source as supplied, without a JS base64 decode and a second encode.
+function assetsOf(source) {
+  if (source === undefined) return {};
+
+  if (!isRecord(source)) throw new RangeError("Expected an object of images or underlays");
+
+  function entries(map, convert) {
+    if (!isRecord(map)) throw new RangeError("Expected an object of supplied files or pages");
+    const result = Object.create(null);
+
+    for (const [key, value] of Object.entries(map)) result[key] = convert(value);
+
+    return result;
+  }
+
+  function decode(value) {
+    const bytes = isString(value) && fromBase64(value);
+
+    if (!bytes) throw new RangeError("Expected base64 asset bytes");
+
+    return bytes;
+  }
+
+  const files = {};
+
+  if (Object.hasOwn(source, "images")) files.images = entries(source.images, decode);
+
+  if (Object.hasOwn(source, "underlays"))
+    files.underlays = entries(source.underlays, (pages) => entries(pages, decode));
+
+  return files;
+}
+
+function documents(xrefs, assets, engine) {
+  return {
+    xrefs: references(xrefs, engine),
+    ...assetsOf(assets === undefined ? undefined : JSON.parse(assets)),
+  };
+}
 
 function references(text, engine) {
   if (text === undefined) return;
@@ -18,7 +60,7 @@ function references(text, engine) {
 
     for (const [name, value] of Object.entries(map)) {
       if (value && Object.hasOwn(value, "drawing")) {
-        drawings[name] = { drawing: engine.fromJSON(value.drawing) };
+        drawings[name] = { drawing: engine.fromJSON(value.drawing), ...assetsOf(value) };
 
         if (Object.hasOwn(value, "xrefs")) drawings[name].xrefs = load(value.xrefs, depth + 1);
       } else {
@@ -33,19 +75,25 @@ function references(text, engine) {
 }
 
 export function outputAPI(call, engine) {
-  function output(json, refs, settings) {
+  function output(json, refs, settings, assets) {
     if (!isString(json) || (refs !== undefined && !isString(refs))) {
       throw new TypeError("Expected drawing and external references as JSON strings");
     }
 
+    if (assets !== undefined && !isString(assets))
+      throw new TypeError("Expected assets as a JSON string");
     const library = refs ?? "{}";
+    const files = assets ?? "{}";
 
     if (
       json.length > 4 * 1024 * 1024 ||
       library.length > 64 * 1024 * 1024 ||
       !json.isWellFormed() ||
       !library.isWellFormed() ||
-      !library.length
+      !library.length ||
+      files.length > 64 * 1024 * 1024 ||
+      !files.length ||
+      !files.isWellFormed()
     )
       return;
 
@@ -53,24 +101,27 @@ export function outputAPI(call, engine) {
 
     if (options.length > 2 * 1024 * 1024) return;
 
-    // Encode directly into one request. The two lengths are in UTF-8 bytes.
+    // Independent byte lengths prevent truncated JSON from absorbing a
+    // following document. The text encoder writes straight into the request.
     const n = Math.min(4 * 1024 * 1024, json.length * 3);
     const r = refs === undefined ? 0 : Math.min(64 * 1024 * 1024, library.length * 3);
-    const request = new Uint8Array(8 + n + r + options.length);
+    const a = assets === undefined ? 0 : Math.min(64 * 1024 * 1024, files.length * 3);
+    const request = new Uint8Array(12 + n + r + a + options.length);
     const header = new DataView(request.buffer);
-    const model = encoder.encodeInto(json, request.subarray(8, 8 + n));
+    let at = 12;
 
-    if (model.read !== json.length) return;
-    header.setUint32(0, model.written, true);
-    let at = 8 + model.written;
+    function write(text, capacity, offset) {
+      if (text === undefined) return true;
+      const { read, written } = encoder.encodeInto(text, request.subarray(at, at + capacity));
 
-    if (refs !== undefined) {
-      const map = encoder.encodeInto(refs, request.subarray(at, at + r));
+      if (read !== text.length) return false;
+      header.setUint32(offset, written, true);
+      at += written;
 
-      if (map.read !== refs.length) return;
-      header.setUint32(4, map.written, true);
-      at += map.written;
+      return true;
     }
+
+    if (!write(json, n, 0) || !write(refs, r, 4) || !write(assets, a, 8)) return;
 
     request.set(options, at);
     const input = request.subarray(0, at + options.length);
@@ -78,7 +129,10 @@ export function outputAPI(call, engine) {
     const factor =
       settings.format === "svg" ? 4 : settings.format === "dxf" ? 3 : settings.compress ? 0.5 : 1.5;
 
-    const size = Math.min(limit, 65536 + Math.ceil(factor * model.written));
+    const size = Math.min(
+      limit,
+      65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
+    );
     let bytes = call("tsdraft_output", input, size, true);
 
     if (bytes?.length === 4) {
@@ -99,15 +153,15 @@ export function outputAPI(call, engine) {
 
       return data ? decoder.decode(data) : engine.toDXF(engine.fromJSON(json));
     },
-    svgJSON(json, { layout, xrefs } = {}) {
+    svgJSON(json, { layout, xrefs, assets } = {}) {
       if (layout !== undefined && !isString(layout)) throw new TypeError("Expected a layout name");
-      const data = output(json, xrefs, { format: "svg", layout });
+      const data = output(json, xrefs, { format: "svg", layout }, assets);
 
       return data
         ? decoder.decode(data)
-        : engine.toSVG(engine.fromJSON(json), { layout, xrefs: references(xrefs, engine) });
+        : engine.toSVG(engine.fromJSON(json), { layout, ...documents(xrefs, assets, engine) });
     },
-    plotJSON(json, { layouts, xrefs, title, compress = false } = {}) {
+    plotJSON(json, { layouts, xrefs, assets, title, compress = false } = {}) {
       if (title !== undefined && !isString(title)) throw new TypeError("Expected a PDF title");
 
       if (!isBoolean(compress)) throw new TypeError("Expected a boolean for compress");
@@ -117,14 +171,14 @@ export function outputAPI(call, engine) {
       const names = layouts === undefined ? undefined : [...layouts];
 
       if (names?.some((value) => !isString(value))) throw new TypeError("Expected layout names");
-      const data = output(json, xrefs, { format: "pdf", layouts: names, title, compress });
+      const data = output(json, xrefs, { format: "pdf", layouts: names, title, compress }, assets);
 
       return (
         data ??
         engine.toPDF(engine.fromJSON(json), {
           layouts: names,
           title,
-          xrefs: references(xrefs, engine),
+          ...documents(xrefs, assets, engine),
           deflate: compress ? engine.deflatePDF : undefined,
         })
       );
