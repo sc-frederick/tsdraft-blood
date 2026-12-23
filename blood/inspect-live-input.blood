@@ -36,60 +36,163 @@ priv fn inspect_live_range(root: std.json.DocNode,n: std.json.DocNode) -> str fa
     ""
 }
 
-// The preview skips a non-string label, ignores a nonnumeric paragraph
-// attribute width and draws no table without a style. Repair only those
-// fields and check the entire result again. Keeping the original slots is
-// important for warning indices, saved call sites and leader targets.
-priv fn inspect_live_member(n: std.json.DocNode,attribute: bool) -> str {
-    let kind = cad_str(n,"kind")
-    if attribute {
-        if kind == "paragraph" && n.get("width") is .Some(w) && w.as_f64().is_none() {
-            let out = DxJson {}
-            let it = n.fields()
-            while it.next(n) is .Some(f) {
-                if f.key_str() != "width" { out.put(f.key_str(),standard_raw(f.value)) }
-            }
-            return out.json()
-        }
-    } else if kind == "text" || kind == "paragraph" {
-        if !cad_field(n,"value").is_str() { return inspect_replace(n,"value","\"\"") }
-    } else if kind == "table" && !cad_field(n,"style").is_str() {
-        return inspect_replace(n,"style","\"\"")
-    }
-    standard_raw(n)
+// Only the live entry point may make this projection. Every field kept
+// for measurement passes the normal model decoder and inspection checks.
+@derive(Copy)
+priv struct InspectProjection {
+    priv dimensions: bool
+    priv simple: bool
+    priv no_blocks: bool
+    priv no_dims: bool
+    priv no_styles: bool
+    priv shown: bool = false
+    priv omitted: bool = false
+    priv left: u64 = 65536
 }
 
-priv fn inspect_live_space(n: std.json.DocNode,space: str) -> str fails { DrawingError } {
+// Missing geometry still owns its position in a warning. Only omit a
+// top-level empty figure in the default text walk, where neither a tip
+// nor a screening query can ask about its strokes.
+priv fn inspect_live_empty(e: std.json.DocNode,p: InspectProjection) -> bool {
+    if !p.simple { return false }
+    let kind = cad_str(e,"kind")
+    if kind == "insert" { return p.no_blocks && lint_file_string(e,"block") }
+    if p.no_dims && lint_file_string(e,"style") {
+        match kind {
+            "linear-dimension" | "aligned-dimension" | "radius-dimension" | "diameter-dimension" |
+            "jogged-radius-dimension" | "angular-dimension" | "arc-length-dimension" | "ordinate-dimension" => { return true },
+            _ => {}
+        }
+    }
+    if kind == "hatch" {
+        let loops = e.get("loops") ?? return false
+        if !loops.is_array() { return false }
+        if loops.len() == 0 { return true }
+        if loops.len() != 1 { return false }
+        let points = cad_field(loops.at(0) ?? e,"points")
+        return points.is_array() && points.len() == 0
+    }
+    let points = cad_field(e,"points")
+    (kind == "polyline" || kind == "wipeout") && points.is_array() && points.len() == 0
+}
+
+// A file's generated leader style and content block use private names.
+// Re-key only these identifiers, checking for competing ordinary names.
+// Labels, handles and all other strings keep their original spelling.
+priv fn inspect_live_symbol(name: str) -> str fails { DrawingError } {
+    let key = author_key(name)
+    if key.starts_with("_multileader ") || key.ends_with("_content") {
+        fail drawing_error("Ambiguous imported inspection name")
+    }
+    if name.starts_with("\x01multileader ") || name.ends_with("\x01content") {
+        return name.replace("\x01","_")
+    }
+    name.clone()
+}
+
+priv fn inspect_live_member(n: std.json.DocNode,group: str,p: InspectProjection) -> str fails { DrawingError } {
+    let kind = cad_str(n,"kind")
+    let attribute = group == "attributes"
+    if !p.dimensions && group == "entities" && kind == "table" && !cad_field(n,"style").is_str() {
+        return inspect_replace(n,"style","\"\"")
+    }
+    let text = kind == "text" || kind == "paragraph"
+    let out = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        if !p.dimensions && attribute && kind == "paragraph" && key == "width" && f.value.as_f64().is_none() { continue }
+        if !attribute && text && key == "value" && (!p.dimensions || f.value.is_str()) {
+            let value = f.value.as_str() ?? ""
+            if kind == "paragraph" && cad_plain_file_breaks(value) {
+                out.text(key,value.replace("\r","").replace("\n","\\P"))
+            } else { out.text(key,value) }
+        } else if p.no_styles && ((key == "style" && (text || attribute)) || key == "textStyle") && f.value.is_str() {
+            out.text(key,"Standard")
+        } else if (key == "style" && kind == "leader") || key == "block" || (key == "name" && group == "leaderStyles") {
+            let value = f.value.as_str() ?? fail drawing_error("Expected an inspection name")
+            out.text(key,inspect_live_symbol(value)?)
+        } else { out.put(key,standard_raw(f.value)) }
+    }
+    if !p.dimensions && group == "entities" && text && n.get("value").is_none() { out.text("value","") }
+    out.json()
+}
+
+priv fn inspect_live_space(n: std.json.DocNode,space: str,mut p: InspectProjection) -> str fails { DrawingError } {
     if !n.is_object() { fail drawing_error("Expected an inspection space") }
     let out = DxJson {}
     let fields = n.fields()
+    let root = space.is_empty()
     while fields.next(n) is .Some(f) {
         let key = f.key_str()
         let list = f.value
         let attrs = space == "blocks" && key == "attributes"
-        if list.is_array() && (attrs || key == "entities") {
+        if space == "blocks" && key == "name" && list.is_str() {
+            out.text(key,inspect_live_symbol(cad_str(n,key))?)
+        } else if root && list.is_array() && (key == "linetypes" || key == "textStyles") {
+            // File defaults may shadow the implicit styles. An unnamed
+            // record is not a file default and must not disappear here.
+            if key == "linetypes" {
+                let it = list.elems()
+                while it.next(list) is .Some(line) {
+                    if !lint_file_string(line,"name") { fail drawing_error("Expected a linetype name") }
+                }
+            }
+            let entries = live_defaults(key,list,mut p.left)?
+            out.array(key,entries)
+        } else if list.is_array() && (attrs || key == "entities" || (root && (key == "leaderStyles" || key == "dimensionStyles"))) {
             let items: Vec<str> = []
             let it = list.elems()
             while it.next(list) is .Some(e) {
+                if p.left == 0 { fail drawing_error("Too many live inspection records") }
+                p.left -= 1
+                if p.simple && attrs && !e.is_array() && !e.is_object() { continue }
                 if !e.is_object() { fail drawing_error("Expected an entity or attribute") }
-                items.push(inspect_live_member(e,attrs))
+                if key == "entities" && space != "blocks" && inspect_live_empty(e,p) {
+                    p.omitted = true
+                    if p.shown { items.push(OMIT_EMPTY.clone()) }
+                    continue
+                }
+                items.push(inspect_live_member(e,key,p)?)
             }
             out.array(key,items)
-        } else if space.is_empty() && list.is_array() && (key == "blocks" || key == "layouts") {
+        } else if root && list.is_array() && (key == "blocks" || key == "layouts") {
             let spaces: Vec<str> = []
             let it = list.elems()
-            while it.next(list) is .Some(item) { spaces.push(inspect_live_space(item,key)?) }
+            while it.next(list) is .Some(item) { spaces.push(inspect_live_space(item,key,mut p)?) }
             out.array(key,spaces)
         } else { out.put(key,standard_raw(list)) }
     }
     out.json()
 }
 
-priv fn inspect_live_input(text: str,fields: [u8]) -> str fails { DrawingError } {
+priv fn inspect_live_checked(doc: std.json.Doc,fields: [u8],dimensions: bool) -> str fails { DrawingError } {
+    if dimensions { return inspect_document(doc,"inspect-dimensions",fields)? }
+    inspect_live_text(doc,fields,true)?
+}
+
+priv fn inspect_live_input(text: str,fields: [u8],dimensions: bool) -> str fails { DrawingError } {
     let doc = model_document(text,false) ?? fail drawing_error("Invalid drawing JSON")
-    if validate_model(doc).is_empty() { return inspect_live_text(doc,fields,true)? }
+    if validate_model(doc).is_empty() {
+        if (try inspect_live_checked(doc,fields,dimensions)) is .Ok(answer) { return answer }
+    }
     if text.len() > 4194304 { fail drawing_error("Unvalidated inspection input exceeds 4 MiB") }
-    let raw = inspect_live_space(doc.root(),"")?
+    let root = doc.root()
+    let p = InspectProjection { dimensions, simple: !dimensions && fields.len == 0,
+        no_blocks: cad_count(root,"blocks") == 0 && cad_count(root,"xrefs") == 0,
+        no_dims: cad_count(root,"dimensionStyles") == 0, no_styles: !dimensions && cad_count(root,"textStyles") == 0 }
+    let raw = inspect_live_space(root,"",mut p)?
+    if raw == text { fail drawing_error("Unsupported live inspection drawing") }
     let repaired = decode_model(raw) ?? fail drawing_error("Invalid inspection drawing")
-    inspect_live_text(repaired,fields,true)?
+    if !p.omitted { return inspect_live_checked(repaired,fields,dimensions)? }
+    // Validate the complete remaining drawing before restoring the empty
+    // slots. The internal omission marker cannot be supplied by the caller.
+    export_check(repaired)?
+    p.shown = true
+    p.left = 65536
+    let shown = inspect_live_space(root,"",mut p)?
+    let kept = read_json(shown)?
+    let options = read_json("{}")?
+    let log = Inspection { recovered:true }
+    inspect_run(kept.root(),options.root(),options.root(),mut log)?
 }

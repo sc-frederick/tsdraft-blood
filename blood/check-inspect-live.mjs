@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as ts from "../src/index.ts";
+import { pictureDrawing } from "../src/read/picture.ts";
+import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
 import { attachTextFont, registerTextFont } from "../src/text-font.ts";
 import { outputBytes } from "./export-model.mjs";
 import { readOperations } from "./read-operations.mjs";
@@ -45,6 +47,15 @@ function liveDrawingChecks(call, inspectText, drawing) {
     assert.equal(found[0].entity, 2);
     assert.equal(found[0].other.entity, 0);
     assert.equal(strict(model), undefined);
+  }
+
+  for (const malformed of [
+    { ...valid, layers: [] },
+    { ...valid, patterns: [{ name: "EMPTY", lines: [] }] },
+    { ...valid, linetypes: [], layers: [{ ...valid.layers[0], linetype: "MISSING" }] },
+  ]) {
+    assert.deepEqual(inspectText(malformed), ts.inspectText(malformed));
+    assert.equal(strict(malformed), undefined);
   }
 
   const blocks = [
@@ -93,6 +104,9 @@ function liveOptionChecks(inspectText, drawing, read) {
     invalid,
     tolerance,
     { ...tolerance, leaderTipTolerance: "1" },
+    { ...tolerance, leaderTipTolerance: Infinity },
+    { ...tolerance, leaderTipTolerance: NaN },
+    { ...invalid, ...tolerance, leaderTipTolerance: -Infinity, over },
     { scale: { units: "ft", ratio: 1 } },
     { scale: { units: "in", ratio: -0 } },
     { scale: { units: "in", ratio: 1e22 } },
@@ -113,6 +127,86 @@ function liveOptionChecks(inspectText, drawing, read) {
         return true;
       },
     );
+  }
+}
+
+async function livePictureChecks(inspectText, inspectDimensions) {
+  const d = ts.createDrawing({ units: "in" });
+  d.textStyle({ name: "NOTES", font: "Arial" });
+  d.layout("A", { paper: "ARCH D" }, () => {
+    d.paragraph("Alpha\nBeta\nGamma", { at: [1, 20], height: 0.1, width: 3, style: "NOTES" });
+    d.text([1, 19.56], "Delta", { height: 0.1, style: "NOTES" });
+    d.text([32, 23.99], "Off sheet", { height: 0.25 });
+  });
+  const raw = ts.toDXF(d.build()).replace("Alpha\\PBeta\\PGamma", "Alpha^JBeta^M^JGamma");
+  const read = await ts.readDXF(raw, { geometry: true });
+  const { drawing } = pictureDrawing(read);
+  const sheet = drawing.layouts[0];
+  assert.equal(sheet.entities[0].value, "Alpha\nBeta\r\nGamma");
+
+  for (const layout of [
+    sheet,
+    { ...sheet, paper: "Plotter", [READ_PAPER]: { ...sheet[READ_PAPER], media: "Plotter" } },
+  ]) {
+    const source = { ...drawing, layouts: [layout] };
+    const diagnostics = inspectText(source);
+    assert.deepEqual(diagnostics, ts.inspectText(source));
+    assert.deepEqual(
+      diagnostics.map((d) => d.rule),
+      ["text-overlaps-text", "text-off-paper"],
+    );
+    assert.deepEqual(inspectDimensions(source), ts.inspectDimensions(source));
+  }
+
+  const leader = ts.createDrawing({ units: "in" });
+  leader.leaderStyle({ name: "L", textHeight: 1, arrowSize: 0.25, landing: 1, gap: 0.1 });
+  leader.block("TAG", {}, () => leader.circle([0, 0], 3));
+  leader.text([6, 10], "WIDE LABEL", { height: 1 });
+  leader.leader(
+    { block: "TAG" },
+    { style: "L", at: [0, 0], to: [-5, -5], toFarSide: [8, 20], side: "right" },
+  );
+  const tag = await ts.readDXF(ts.toDXF(leader.build()), { geometry: true });
+  const picture = pictureDrawing(tag).drawing;
+  assert.equal(picture.blocks[0].entities, picture.blocks[1].entities);
+  const crossing = inspectText(picture);
+  assert.deepEqual(crossing, ts.inspectText(picture));
+  assert.equal(crossing[0].rule, "text-crossed-by-leader");
+
+  return drawing;
+}
+
+function liveListChecks(inspectText, drawing) {
+  const text = drawing.entities[0];
+  const more = { ...text, value: "Overlapping" };
+
+  for (const holes of [new Array(1), new Array(2 ** 32 - 1)]) {
+    const blank = { ...drawing, entities: holes };
+    assert.deepEqual(inspectText(blank), ts.inspectText(blank));
+
+    for (const lists of [
+      { layers: holes },
+      { textStyles: holes },
+      { patterns: [{ name: "HOLE", lines: holes }] },
+    ]) {
+      const model = { ...drawing, entities: [text, more], ...lists };
+      const found = inspectText(model);
+      assert.deepEqual(found, ts.inspectText(model));
+      assert.equal(found[0].rule, "text-overlaps-text");
+    }
+
+    for (const blankFigure of [
+      { kind: "polyline", points: holes, closed: true },
+      { kind: "wipeout", points: holes },
+      { kind: "hatch", loops: holes },
+      { kind: "hatch", loops: [{ points: holes }] },
+    ]) {
+      const model = { ...drawing, entities: [text, { ...blankFigure, layer: "0" }, more] };
+      const found = inspectText(model);
+      assert.deepEqual(found, ts.inspectText(model));
+      assert.equal(found[0].entity, 2);
+      assert.equal(found[0].other.entity, 0);
+    }
   }
 }
 
@@ -137,6 +231,8 @@ export async function checkInspectLive(call) {
   file.text([1, 1], "EXISTING", { height: 0.25 });
   const read = await over(file);
   liveDrawingChecks(call, inspectText, drawing);
+  liveListChecks(inspectText, drawing);
+  const imported = await livePictureChecks(inspectText, inspectDimensions);
   liveOptionChecks(inspectText, drawing, read);
   const options = { over: { read }, scale: { units: "in", ratio: 1 } };
   const warning = inspectText(drawing, options);
@@ -198,6 +294,13 @@ export async function checkInspectLive(call) {
   const gaps = inspectDimensions(chained);
   assert.deepEqual(gaps, ts.inspectDimensions(chained));
   assert.equal(gaps.length, 1);
+
+  const optional = {
+    ...chained,
+    entities: chained.entities.map((e) => ({ ...e, color: undefined })),
+  };
+
+  assert.deepEqual(inspectDimensions(optional), ts.inspectDimensions(optional));
   const twice = { ...chained, dimensionStyles: [{ ...style, textHeight: 0.01 }, style] };
   assert.deepEqual(inspectText(twice), ts.inspectText(twice));
 
@@ -244,7 +347,70 @@ export async function checkInspectLive(call) {
   assert.equal(review.inspectText(drawing, { over: getter }), marker);
   assert.equal(review.inspectText(drawing, { leaderTipTolerance: Infinity }), marker);
   assert.equal(review.inspectText({ ...drawing, tableStyles: [getter] }), marker);
-  assert.equal(review.inspectText({ ...drawing, entities: new Array(1) }), marker);
+
+  // A failed probe can catch a throwing getter. Count reads independently
+  // to ensure a refusal leaves all observable work to the JS caller.
+  let reads = 0;
+
+  const observed = () => {
+    reads++;
+
+    return unexpected();
+  };
+
+  const customSlice = Object.defineProperty(new Array(1), "slice", { get: observed });
+  const accessor = Object.defineProperty(new Array(2), "1", { get: observed });
+
+  const inherited = Object.setPrototypeOf(
+    new Array(1),
+    Object.create(Array.prototype, {
+      0: { get: observed },
+    }),
+  );
+
+  class OtherList extends Array {}
+
+  for (const entities of [
+    customSlice,
+    Object.defineProperty(new Array(1), "slice", { value: observed }),
+    Object.defineProperty(new Array(1), "constructor", {
+      value: {
+        get [Symbol.species]() {
+          return observed();
+        },
+      },
+    }),
+    Object.defineProperty(new Array(1), "0", { get: observed }),
+    accessor,
+    inherited,
+    new OtherList(1),
+    new Proxy(new Array(1), {
+      get: observed,
+      getPrototypeOf: observed,
+      ownKeys: observed,
+      getOwnPropertyDescriptor: observed,
+    }),
+  ]) {
+    assert.equal(review.inspectText({ ...drawing, entities }), marker);
+  }
+
+  const decorated = Object.assign(new Array(1), { note: "unexpected" });
+  assert.equal(review.inspectText({ ...drawing, entities: decorated }), marker);
+  assert.equal(
+    review.inspectText({ ...drawing, entities: new Array(1) }, { checkLeaderTips: true }),
+    marker,
+  );
+
+  const sparse = { ...drawing, entities: new Array(2 ** 32 - 1) };
+  const charged = reviewAPI(unexpected, ts).inspectDimensions(sparse);
+  assert.deepEqual(charged, ts.inspectDimensions(sparse));
+  assert.equal(charged[0].rule, "dimension-check-capped");
+  const scaled = { ...imported.layouts[0], [READ_PLOT_SCALE]: 2 };
+  assert.equal(review.inspectText({ ...imported, layouts: [scaled] }), marker);
+  const hidden = { ...imported.layouts[0] };
+  Object.defineProperty(hidden, READ_PAPER, { get: observed });
+  assert.equal(review.inspectText({ ...imported, layouts: [hidden] }), marker);
+  assert.equal(reads, 0);
   assert.equal(
     operations.placeCallouts(
       read,

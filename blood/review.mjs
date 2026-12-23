@@ -5,13 +5,14 @@ import { isString } from "../src/guards.ts";
 import { drawingBytes, inspectionBytes, readBytes, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { readSource } from "./imported.mjs";
+import { inspectionDrawing, toleranceOptions } from "./inspect-live.mjs";
 import { located } from "./lint.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
 const inspection = encoder.encode('{"format":"inspect","live":true}');
-const dimensions = encoder.encode('{"format":"inspect-dimensions"}');
+const dimensions = encoder.encode('{"format":"inspect-dimensions","live":true}');
 const intent = encoder.encode('{"format":"intent"}');
 
 export function reviewAPI(call, reference) {
@@ -32,7 +33,8 @@ export function reviewAPI(call, reference) {
     // A read can include null-prototype count maps and optional handles.
     // Walk the whole record before reading any properties. Then check
     // hidden style metrics on both the background and attached drawings.
-    const bytes = readBytes(settings, true);
+    const checked = toleranceOptions(settings) ?? settings;
+    const bytes = readBytes(checked, true);
 
     if (!bytes) return;
 
@@ -44,9 +46,12 @@ export function reviewAPI(call, reference) {
   }
 
   function inspect(drawing, settings, format, options) {
-    // The live text walk treats optional undefined fields as absent. Keep
-    // the stricter snapshots for checks that report unknown fields.
-    const input = drawingBytes(drawing, { omitUndefined: format === "inspect" });
+    // Dimension checks charge the declared length of lists before
+    // looking for holes. Only a default text walk can shorten them.
+    const input =
+      format === "intent"
+        ? drawingBytes(drawing)
+        : inspectionDrawing(drawing, format === "inspect" && settings === undefined);
 
     if (!input) return;
     const fields = settings === undefined ? undefined : fieldsFor(settings, format);
