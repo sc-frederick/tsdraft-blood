@@ -1,0 +1,95 @@
+namespace tsdraft
+
+// Live callers expect a RangeError for a bad plot scale, leader tolerance
+// or background unit. Preserve their order even if several are wrong.
+// A declined request is still distinct from these public errors.
+priv fn inspect_live_range(root: std.json.DocNode,n: std.json.DocNode) -> str fails { DrawingError } {
+    let units = cad_str(root,"units")
+    if n.get("over") is .Some(over) {
+        let read = over.get("read") ?? fail drawing_error("Expected an inspection background")
+        let header = read.get("header") ?? fail drawing_error("Expected a read header")
+        let code = cad_num(header,"insunits")
+        if code >= 1.0 && code <= 6.0 && code.floor() == code {
+            let file = sdk_units(code.to_u64())
+            if !file.is_empty() && file != units {
+                return "over: the file is drawn in ${std.json.encode(file)}, and the drawing in ${std.json.encode(units)}"
+            }
+        }
+    }
+    if n.get("scale") is .Some(scale) {
+        if !scale.is_object() { fail drawing_error("Expected an inspection scale") }
+        let ratio = cad_field(scale,"ratio").as_f64() ?? return "scale.ratio: it is not a number"
+        if ratio < 0.01 || ratio > 1000000.0 {
+            let shown = if ratio == 0.0 { "0" } else { model_number(ratio) }
+            return "scale.ratio: $shown is not a plot ratio from 0.01 to 1000000, such as 240 for 1\" = 20'"
+        }
+        let given = scale.get("units") ?? return "scale.units: undefined is not the drawing's units, ${std.json.encode(units)}"
+        if given.is_str() && cad_str(scale,"units") != units {
+            return "scale.units: ${standard_raw(given)} is not the drawing's units, ${std.json.encode(units)}"
+        }
+    }
+    if cad_bool(n,"checkLeaderTips") && n.get("leaderTipTolerance") is .Some(tolerance) && !tolerance.is_null() {
+        if (tolerance.as_f64() ?? -1.0) < 0.0 {
+            return "leaderTipTolerance must be a finite, non-negative length in inches"
+        }
+    }
+    ""
+}
+
+// The preview skips a non-string label, ignores a nonnumeric paragraph
+// attribute width and draws no table without a style. Repair only those
+// fields and check the entire result again. Keeping the original slots is
+// important for warning indices, saved call sites and leader targets.
+priv fn inspect_live_member(n: std.json.DocNode,attribute: bool) -> str {
+    let kind = cad_str(n,"kind")
+    if attribute {
+        if kind == "paragraph" && n.get("width") is .Some(w) && w.as_f64().is_none() {
+            let out = DxJson {}
+            let it = n.fields()
+            while it.next(n) is .Some(f) {
+                if f.key_str() != "width" { out.put(f.key_str(),standard_raw(f.value)) }
+            }
+            return out.json()
+        }
+    } else if kind == "text" || kind == "paragraph" {
+        if !cad_field(n,"value").is_str() { return inspect_replace(n,"value","\"\"") }
+    } else if kind == "table" && !cad_field(n,"style").is_str() {
+        return inspect_replace(n,"style","\"\"")
+    }
+    standard_raw(n)
+}
+
+priv fn inspect_live_space(n: std.json.DocNode,space: str) -> str fails { DrawingError } {
+    if !n.is_object() { fail drawing_error("Expected an inspection space") }
+    let out = DxJson {}
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        let key = f.key_str()
+        let list = f.value
+        let attrs = space == "blocks" && key == "attributes"
+        if list.is_array() && (attrs || key == "entities") {
+            let items: Vec<str> = []
+            let it = list.elems()
+            while it.next(list) is .Some(e) {
+                if !e.is_object() { fail drawing_error("Expected an entity or attribute") }
+                items.push(inspect_live_member(e,attrs))
+            }
+            out.array(key,items)
+        } else if space.is_empty() && list.is_array() && (key == "blocks" || key == "layouts") {
+            let spaces: Vec<str> = []
+            let it = list.elems()
+            while it.next(list) is .Some(item) { spaces.push(inspect_live_space(item,key)?) }
+            out.array(key,spaces)
+        } else { out.put(key,standard_raw(list)) }
+    }
+    out.json()
+}
+
+priv fn inspect_live_input(text: str,fields: [u8]) -> str fails { DrawingError } {
+    let doc = model_document(text,false) ?? fail drawing_error("Invalid drawing JSON")
+    if validate_model(doc).is_empty() { return inspect_live_text(doc,fields,true)? }
+    if text.len() > 4194304 { fail drawing_error("Unvalidated inspection input exceeds 4 MiB") }
+    let raw = inspect_live_space(doc.root(),"")?
+    let repaired = decode_model(raw) ?? fail drawing_error("Invalid inspection drawing")
+    inspect_live_text(repaired,fields,true)?
+}

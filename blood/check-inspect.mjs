@@ -74,6 +74,20 @@ const leader = { name: "L", textHeight: 0.2, arrowSize: 0.12, landing: 0.2, gap:
 try {
   compare("empty", createDrawing().build());
 
+  // Live-only display recovery must never make the checked CLI accept a
+  // missing table style or a non-string text value.
+  for (const entity of [
+    { kind: "table", layer: "0", at: [0, 0], columns: [1], rows: [["A"]] },
+    { kind: "text", layer: "0", at: [0, 0], height: 1, rotation: 0, value: null },
+  ]) {
+    const result = spawnSync(binary, ["inspect", "-"], {
+      input: JSON.stringify({ ...createDrawing().build(), entities: [entity] }),
+      encoding: "utf8",
+    });
+
+    ok(result.status > 0 && result.stderr.length > 0 && !result.stdout.trim(), entity.kind);
+  }
+
   // A tree of inserts can have millions of leaves yet contribute nothing
   // to a text search. A nonblank leaf still has to spend the walk budget.
   function tree(draw) {

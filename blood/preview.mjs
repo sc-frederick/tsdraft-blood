@@ -5,7 +5,7 @@ import { canonicalHandle } from "../src/read/model.ts";
 import { additionIds } from "../src/edit/replaced.ts";
 import { leaderTargets } from "../src/picture-marks.ts";
 import { isString, isObjectOrArray } from "../src/guards.ts";
-import { plainBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, isProxy, plainBytes } from "./dwg-snapshot.mjs";
 import { readSource } from "./imported.mjs";
 import { outputBytes } from "./export-model.mjs";
 
@@ -26,7 +26,7 @@ function byHandle(records) {
 
 // Values are data snapshots here. Do not read a missing dictionary key
 // from Object.prototype. A positional match is insufficient after erases.
-function reconcile(before, after, links) {
+function reconcile(before, after, links, field) {
   if (!isObjectOrArray(after) || !isObjectOrArray(before)) return after;
   let changed = false;
 
@@ -43,7 +43,7 @@ function reconcile(before, after, links) {
         prior = indexed.get(links.origins.get(next.handle) ?? next.handle);
       }
 
-      after[i] = reconcile(prior, next, links);
+      after[i] = reconcile(prior, next, links, field);
 
       if (!Object.is(after[i], before[i])) changed = true;
     }
@@ -57,13 +57,16 @@ function reconcile(before, after, links) {
   // and the recounted definition are distinct records even if equal.
   if (isString(after.handle) && links.fresh.has(after.handle)) return after;
 
+  // A same-value pen change still produces a new entity in the drawn set.
+  if (field === "entities" && links.moved.has(after.handle)) changed = true;
+
   for (const key of Object.keys(after)) {
     if (!Object.hasOwn(before, key)) {
       changed = true;
       continue;
     }
 
-    const value = reconcile(before[key], after[key], links);
+    const value = reconcile(before[key], after[key], links, key);
     after[key] = value;
 
     if (!Object.is(value, before[key])) changed = true;
@@ -172,6 +175,7 @@ function resultOf(data, read, edit) {
 
   const links = {
     attributes,
+    moved: preview.moved,
     fresh: new Set(fresh),
     origins: new Map(Object.entries(origins ?? {})),
   };
@@ -211,10 +215,57 @@ function resultOf(data, read, edit) {
   return preview;
 }
 
+// A caller can leave optional fields explicitly undefined. Account for every
+// omission so unknown keys and incomplete additions still reach the fallback.
+const optional = ["units", "sheets", "only", "ratio", "additions", "revision", "workbooks"];
+
+function editBytes(edit, reference) {
+  if (!isProxy) return plainBytes(edit, max / 4);
+  const stats = {};
+
+  const bytes = drawingBytes(edit, {
+    limit: max / 4,
+    dictionaries: true,
+    omitUndefined: true,
+    stats,
+  });
+
+  if (!bytes || !stats.omitted) return bytes;
+
+  let absent = 0;
+
+  for (const key of optional) {
+    if (Object.hasOwn(edit, key) && edit[key] === undefined) absent++;
+  }
+
+  if (absent === stats.omitted) return bytes;
+
+  // The shape check rejects unknown transform and change keys even if
+  // undefined. Only their own optional fields may be absent from the JSON.
+  if (reference.checkEdit?.(edit).length !== 0) return;
+
+  for (const step of edit.statements) {
+    const values =
+      step.kind === "change"
+        ? step.changes
+        : step.kind === "move" || step.kind === "copy"
+          ? step.transform
+          : undefined;
+
+    if (!values) continue;
+
+    for (const key of Object.keys(values)) {
+      if (values[key] === undefined) absent++;
+    }
+  }
+
+  if (absent === stats.omitted) return bytes;
+}
+
 export function previewAPI(call, reference) {
   function preview(read, edit) {
     const source = readSource(read, reference);
-    const request = source && plainBytes(edit, max / 4);
+    const request = source && editBytes(edit, reference);
 
     if (request) {
       const data = outputBytes(call, source, undefined, { format: "edit-preview" }, request, flags);

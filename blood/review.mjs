@@ -1,6 +1,7 @@
 // Checks of live objects use the same native validators and inspectors as
 // the standalone commands. Preserve the host's treatment of accessors,
 // custom fonts, shared source locations and inputs outside the byte limits.
+import { isString } from "../src/guards.ts";
 import { drawingBytes, inspectionBytes, readBytes, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { readSource } from "./imported.mjs";
@@ -31,10 +32,9 @@ export function reviewAPI(call, reference) {
     // A read can include null-prototype count maps and optional handles.
     // Walk the whole record before reading any properties. Then check
     // hidden style metrics on both the background and attached drawings.
-    const stats = {};
-    const bytes = readBytes(settings, true, stats);
+    const bytes = readBytes(settings, true);
 
-    if (!bytes || (stats.omitted && !settings?.over)) return;
+    if (!bytes) return;
 
     if (settings?.over !== undefined && !readSource(settings.over?.read, reference)) return;
 
@@ -44,7 +44,9 @@ export function reviewAPI(call, reference) {
   }
 
   function inspect(drawing, settings, format, options) {
-    const input = drawingBytes(drawing);
+    // The live text walk treats optional undefined fields as absent. Keep
+    // the stricter snapshots for checks that report unknown fields.
+    const input = drawingBytes(drawing, { omitUndefined: format === "inspect" });
 
     if (!input) return;
     const fields = settings === undefined ? undefined : fieldsFor(settings, format);
@@ -52,7 +54,13 @@ export function reviewAPI(call, reference) {
     if ((settings !== undefined && !fields) || (format === "intent" && !fields)) return;
     const result = outputBytes(call, input, undefined, { format }, fields, options);
 
-    if (result) return located(drawing, JSON.parse(decoder.decode(result)));
+    if (!result) return;
+    const report = JSON.parse(decoder.decode(result));
+
+    if (format === "inspect" && isString(report.rangeError))
+      throw new RangeError(report.rangeError);
+
+    return located(drawing, report);
   }
 
   return {

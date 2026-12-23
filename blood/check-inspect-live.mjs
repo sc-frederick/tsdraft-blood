@@ -4,8 +4,117 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as ts from "../src/index.ts";
 import { attachTextFont, registerTextFont } from "../src/text-font.ts";
+import { outputBytes } from "./export-model.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { reviewAPI } from "./review.mjs";
+
+function liveDrawingChecks(call, inspectText, drawing) {
+  const encoder = new TextEncoder();
+
+  const strict = (model) =>
+    outputBytes(
+      call,
+      JSON.stringify(model),
+      undefined,
+      { format: "inspect" },
+      undefined,
+      encoder.encode('{"format":"inspect"}'),
+    );
+
+  const text = drawing.entities[0];
+  const table = { kind: "table", layer: "0", at: [0, 0], columns: [4], rows: [["CELL"]] };
+  const valid = { ...drawing, entities: [text, { ...text, value: "SECOND" }] };
+  const clean = ts.inspectText(valid);
+  assert.equal(clean[0].rule, "text-overlaps-text");
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(strict(valid))), clean);
+  assert.deepEqual(inspectText(valid, { scale: undefined, checkTextSize: undefined }), clean);
+
+  for (const ignored of [
+    { ...text, value: 3 },
+    { ...text, value: undefined },
+    { ...text, value: null },
+    { ...text, value: ["A"] },
+    { ...text, kind: "paragraph", value: false },
+    table,
+    { ...table, style: "missing" },
+    { ...table, style: null },
+  ]) {
+    const model = { ...drawing, entities: [text, ignored, { ...text, value: "SECOND" }] };
+    const found = inspectText(model);
+    assert.deepEqual(found, ts.inspectText(model));
+    assert.equal(found[0].entity, 2);
+    assert.equal(found[0].other.entity, 0);
+    assert.equal(strict(model), undefined);
+  }
+
+  const blocks = [
+    {
+      name: "B",
+      entities: [{ ...text, value: 2 }],
+      attributes: [{ ...text, kind: "paragraph", tag: "A", width: "12" }],
+    },
+  ];
+
+  const insert = { kind: "insert", layer: "0", block: "B", at: [0, 0] };
+  const placed = { ...drawing, blocks, entities: [insert, { ...text, style: undefined }] };
+  assert.deepEqual(inspectText(placed), ts.inspectText(placed));
+  assert.equal(strict(placed), undefined);
+
+  const sheet = ts.createDrawing({ units: "in", recordCalls: true });
+  sheet.layout("A", { paper: "ARCH D" }, () => {
+    sheet.text([10, 10], "A", { height: 1 });
+    sheet.text([10, 10], "B", { height: 1 });
+    sheet.text([10, 10], "C", { height: 1 });
+  });
+  const model = sheet.build();
+  model.layouts[0].entities[0] = { ...text, value: null };
+  const report = inspectText(model);
+  assert.deepEqual(report, ts.inspectText(model));
+  assert.ok(report[0].call);
+
+  const grid = ts.createDrawing({ units: "in" });
+  grid.tableStyle({ name: "S", textHeight: 1 });
+  grid.table({ style: "S", at: [0, 0], columns: [10], rows: [["CELL"]] });
+  grid.text([0, -1.2], "OVERLAPPING TEXT", { height: 1 });
+  const built = grid.build();
+  const mixed = { ...built, entities: [table, ...built.entities] };
+  const overlaps = inspectText(mixed);
+  assert.deepEqual(overlaps, ts.inspectText(mixed));
+  assert.equal(overlaps[0].other.entity, 1);
+}
+
+function liveOptionChecks(inspectText, drawing, read) {
+  const invalid = { scale: { units: "ft", ratio: 0.0001 } };
+  const tolerance = { checkLeaderTips: true, leaderTipTolerance: -1 };
+  const units = { ...read, header: { ...read.header, insunits: 6 } };
+  const over = { read: units };
+
+  for (const options of [
+    invalid,
+    tolerance,
+    { ...tolerance, leaderTipTolerance: "1" },
+    { scale: { units: "ft", ratio: 1 } },
+    { scale: { units: "in", ratio: -0 } },
+    { scale: { units: "in", ratio: 1e22 } },
+    { scale: { units: "in", ratio: "1" } },
+    { scale: { ratio: 1 } },
+    { ...invalid, ...tolerance },
+    { ...invalid, ...tolerance, over },
+  ]) {
+    assert.throws(
+      () => ts.inspectText(drawing, options),
+      (expected) => {
+        assert.ok(expected instanceof RangeError);
+        assert.throws(() => inspectText(drawing, options), {
+          name: "RangeError",
+          message: expected.message,
+        });
+
+        return true;
+      },
+    );
+  }
+}
 
 export async function checkInspectLive(call) {
   const unexpected = () => assert.fail("Unexpected fallback to the host");
@@ -27,6 +136,8 @@ export async function checkInspectLive(call) {
   file.leaderStyle({ name: "N", textHeight: 0.1, arrowSize: 0.05, landing: 0.1, gap: 0.05 });
   file.text([1, 1], "EXISTING", { height: 0.25 });
   const read = await over(file);
+  liveDrawingChecks(call, inspectText, drawing);
+  liveOptionChecks(inspectText, drawing, read);
   const options = { over: { read }, scale: { units: "in", ratio: 1 } };
   const warning = inspectText(drawing, options);
   const expected = ts.inspectText(drawing, options);
@@ -131,6 +242,9 @@ export async function checkInspectLive(call) {
   };
 
   assert.equal(review.inspectText(drawing, { over: getter }), marker);
+  assert.equal(review.inspectText(drawing, { leaderTipTolerance: Infinity }), marker);
+  assert.equal(review.inspectText({ ...drawing, tableStyles: [getter] }), marker);
+  assert.equal(review.inspectText({ ...drawing, entities: new Array(1) }), marker);
   assert.equal(
     operations.placeCallouts(
       read,
@@ -158,6 +272,8 @@ export async function checkInspectLive(call) {
 
   const guarded = reviewAPI(call, fallback);
   assert.equal(guarded.inspectText(crossed, { drawNoPlot: "true" }), marker);
+  const bad = { ...drawing.entities[0], value: null, height: -1 };
+  assert.equal(guarded.inspectText({ ...drawing, entities: [bad] }), marker);
   assert.equal(
     guarded.inspectText({ ...crossed, entities: [{ ...crossed.entities[0], shafts: [] }] }),
     marker,

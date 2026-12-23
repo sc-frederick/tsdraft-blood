@@ -84,6 +84,7 @@ function check(label, input, statements = [], extra = {}) {
   assert.deepEqual(JSON.parse(actual.stdout), expected, label);
 
   if (live) {
+    const before = hits.preview;
     const original = editPreview(input, edit);
     const preview = live.editPreview(input, edit);
     assert.deepEqual(preview, original, label + " live");
@@ -93,6 +94,8 @@ function check(label, input, statements = [], extra = {}) {
       editPreview(read, edit),
       label + " saved",
     );
+
+    assert.equal(hits.preview, before + 3, label + " native previews");
 
     if (original.edited === input) assert.equal(preview.edited, input, label + " unchanged");
 
@@ -243,7 +246,12 @@ try {
   );
 
   const handles = callouts.model.entities.map((e) => e.handle);
-  const beforeNotes = hits.preview;
+  const left = callouts.model.entities.find((e) => e.direction?.[0] === -1);
+  assert.ok(left);
+  check("quarter turn of a leftward leader", callouts, [
+    move([left.handle], { rotate: 90, about: [3.25, -7.5], scale: 2.5, by: [1, 2] }),
+  ]);
+
   check(
     "move multileader notes",
     callouts,
@@ -260,7 +268,25 @@ try {
     change(handles[6], { text: { replace: ["SECOND", "LAST"] } }),
   ]);
 
-  if (live) assert.equal(hits.preview, beforeNotes + 9);
+  // An unread frame contributes a kind but no pen to the layer census.
+  const frame = createDrawing({ units: "ft" });
+  frame.line([0, 0], [10, 0]);
+
+  const unread = await readDXF(
+    toDXF(frame.build()).replace("ENTITIES", "ENTITIES\r\n0\r\nOLE2FRAME\r\n5\r\nFFFE\r\n8\r\n0"),
+    { geometry: true },
+  );
+
+  assert.equal(unread.model.unread[0].handle, "FFFE");
+  check("erase unread frame", unread, [erase("FFFE")]);
+
+  if (compareLive) {
+    const result = compareLive(unread, [erase("FFFE")]);
+    assert.equal(
+      result.edited.model.census.layers["0"].lineweights,
+      unread.model.census.layers["0"].lineweights,
+    );
+  }
 
   const media = createDrawing({ units: "in" });
   media.layout("Sheet", { paper: "ANSI A" }, () => {});
