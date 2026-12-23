@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-mkdir -p dist
+mkdir -p dist/skills/draw
+cp ../cli/assets/skills/draw/SKILL.md ../docs/*.md dist/skills/draw/
 cp THIRD-PARTY-NOTICES.txt ../docs/guide.md ../docs/command.md dist/
 if [ -f ../dist/builder.md ]; then
     cp ../dist/builder.md dist/

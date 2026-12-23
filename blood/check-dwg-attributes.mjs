@@ -60,12 +60,65 @@ const insert = (block, n) => ({
   ...pick([{}, { attributes: Object.fromEntries(some(n, () => [`T${random(n)}`, text()])) }]),
 });
 
+function compare(drawing, label) {
+  const model = JSON.parse(JSON.stringify(drawing));
+  const errors = lintDWG(model).filter(({ severity }) => severity === "error");
+
+  const run = spawnSync(command, ["write-dwg", "-"], {
+    input: JSON.stringify(model),
+    maxBuffer: 2 ** 26,
+  });
+
+  assert.equal(
+    run.status,
+    errors.length === 0 ? 0 : 1,
+    `drawing ${label}: ${run.stderr} ${errors[0]?.message}`,
+  );
+
+  if (errors.length > 0) return false;
+  assert.ok(run.stdout.equals(Buffer.from(toDWG(model))), `drawing ${label}`);
+
+  return true;
+}
+
+// Mix ordinary paragraphs with both kinds of attribute in blocks inserted zero,
+// one and several times. Even an unused block's paragraphs must be checked.
+const line = { kind: "line", layer: "0", from: [0, 0], to: [3, 1] };
+const basic = { tag: "A", layer: "0", at: [0, 0], height: 1, rotation: 0, prompt: "", value: "" };
+
+const mixed = {
+  format: 0,
+  dxf: "R2018",
+  units: "ft",
+  layers: [{ name: "0", color: 7 }],
+  blocks: ["UNUSED", "ONCE", "REPEATED"].map((name, i) => ({
+    name,
+    entities: [line],
+    attributes: [
+      basic,
+      { ...basic, tag: "B", kind: "paragraph", at: [1, 2], width: i + 2, value: name + "\\Ptwo" },
+      { ...basic, tag: "C", value: name, rotation: 45 },
+    ],
+  })),
+  entities: [
+    { kind: "paragraph", at: [0, 8], layer: "0", height: 1, rotation: 0, value: "Ordinary" },
+    { kind: "insert", block: "ONCE", at: [1, 0], layer: "0", attributes: { C: "override" } },
+    { kind: "insert", block: "REPEATED", at: [2, 0], layer: "0" },
+    { kind: "insert", block: "REPEATED", at: [3, 0], layer: "0", attributes: { B: "" } },
+  ],
+};
+
+assert.ok(compare(mixed, "mixed uses"));
+
+mixed.blocks[0].attributes[1].value = "{unclosed";
+
+assert.ok(!compare(mixed, "invalid paragraph in unused block"));
+
 let written = 0;
 
 for (let i = 0; i < count; i++) {
   const attributes = some(12, definition);
   const place = (n) => some(n, () => insert("P", attributes.length));
-  const line = { kind: "line", layer: "0", from: [0, 0], to: [3, 1] };
 
   const drawing = {
     format: 0,
@@ -84,23 +137,7 @@ for (let i = 0; i < count; i++) {
     layouts: [{ name: "One", paper: "ANSI B", entities: place(2), viewports: [] }],
   };
 
-  const model = JSON.parse(JSON.stringify(drawing));
-  const errors = lintDWG(model).filter(({ severity }) => severity === "error");
-
-  const run = spawnSync(command, ["write-dwg", "-"], {
-    input: JSON.stringify(model),
-    maxBuffer: 2 ** 26,
-  });
-
-  assert.equal(
-    run.status === 0,
-    errors.length === 0,
-    `drawing ${i}: ${run.stderr} ${errors[0]?.message}`,
-  );
-
-  if (errors.length > 0) continue;
-  assert.ok(run.stdout.equals(Buffer.from(toDWG(model))), `drawing ${i}`);
-  written++;
+  if (compare(drawing, i)) written++;
 }
 
 assert.ok(written > count / 2, `only ${written} drawings passed the checks`);

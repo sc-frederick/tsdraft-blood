@@ -146,30 +146,40 @@ priv fn dwg_set(set: std.json.DocNode, given: bool, tag: str) -> Option<std.json
 
 /// The ink of an attribute's text where its block has it.
 pub fn DwgPlan.definition_ink(p: DwgPlan, d: DwgDefinition, set: Option<std.json.DocNode>, m: CadMatrix, mut box: GeoBox) fails { DrawingError } {
-    if d.paragraph {
-        let laid = if set is .Some(v) { dwg_laid(dwg_lay(d.note, p.styles[d.text.style], dwg_bytes(v))?) } else { d.laid }
+    if d.ink is .Paragraph(i) {
+        let note = p.attribute_notes[i].note
+        let laid = if set is .Some(v) { dwg_laid(dwg_lay(note, p.styles[d.text.style], dwg_bytes(v))?) } else { p.attribute_notes[i].laid }
         if !laid.inked { return }
-        for c in d.note.at.corners(dwg_direction(d.note.rotation), laid.ink) { box.widen(cad_map(m, c)) }
+        for c in note.at.corners(dwg_direction(note.rotation), laid.ink) { box.widen(cad_map(m, c)) }
         return
     }
-    let corners = if set is .Some(v) { d.text.box(p.styles[d.text.style], dwg_bytes(v)) } else { d.ink }
+    let corners = if set is .Some(v) { d.text.box(p.styles[d.text.style], dwg_bytes(v)) }
+        else if d.ink is .Cached(i) { p.attribute_corners[i] }
+        else { d.text.box(p.styles[d.text.style], d.value) }
     for c in corners { box.widen(cad_map(m, c)) }
 }
 
-/// The ink of each definition's own value.
+/// Lay out the paragraphs once, including those in unused blocks, so the same errors
+/// surface before measuring entities. Only repeated inserts reuse a line's corners.
 pub fn DwgPlan.settle(mut p: DwgPlan) fails { DrawingError } {
     for i in 0..p.blocks.len() {
-        for k in 0..p.blocks[i].definitions.len() {
+        let count = p.blocks[i].definitions.len()
+        if count == 0 { continue }
+        let uses = p.blocks[i].inserts.len()
+        let bases: Vec<DwgBasis> = Vec.with_capacity(if uses > 0 { count } else { 0 })
+        for k in 0..count {
             let d = p.blocks[i].definitions[k]
-            let s = p.styles[d.text.style]
-            if d.paragraph {
-                let laid = dwg_laid(dwg_lay(d.note, s, d.value)?)
-                p.blocks[i].definitions[k].laid = laid
-            } else {
-                let ink = d.text.box(s, d.value)
-                p.blocks[i].definitions[k].ink = ink
+            if uses > 0 { bases.push(d.basis(p.styles[d.text.style])) }
+            if d.ink is .Paragraph(j) {
+                let laid = dwg_laid(dwg_lay(p.attribute_notes[j].note, p.styles[d.text.style], d.value)?)
+                p.attribute_notes[j].laid = laid
+            } else if uses > 1 {
+                let corners = d.text.box(p.styles[d.text.style], d.value)
+                p.blocks[i].definitions[k].ink = .Cached(p.attribute_corners.len())
+                p.attribute_corners.push(corners)
             }
         }
+        p.blocks[i].bases = move bases
     }
 }
 
@@ -183,16 +193,18 @@ pub fn DwgPlan.child(p: DwgPlan, mut r: DwgReach, e: std.json.DocNode, block: u6
         ink: DWG_NOWHERE, points: r.points.len(), corners: r.corners.len() }
     let set = cad_field(e, "attributes")
     let given = e.get("attributes").is_some()
-    for d in b.definitions {
+    for i in 0..b.definitions.len() {
+        let d = b.definitions[i]
         let own = dwg_set(set, given, d.tag)
         if r.inside { p.definition_ink(d, own, DWG_IDENTITY, mut child.ink)? }
         else if r.viewed { p.definition_ink(d, own, child.matrix, mut r.view)? }
-        if !d.paragraph { continue }
+        let .Paragraph(j) = d.ink else { continue }
         let turn = dwg_turn(e, b.base)
-        let placed = d.place(turn, turn.shape(d.lean))
-        let note = placed.note(d)
+        let basis = b.bases[i]
+        let placed = basis.place(d.text, turn, turn.shape(basis.lean))
+        let note = placed.note(p.attribute_notes[j].note)
         let value: [u8] = if own is .Some(v) { dwg_bytes(v) } else { d.value }
-        let laid = dwg_laid(dwg_lay(note, p.styles[note.style], placed.value(d, value))?)
+        let laid = dwg_laid(dwg_lay(note, p.styles[note.style], placed.value(value))?)
         for c in note.at.corners(dwg_direction(note.rotation), laid.ink) {
             let nan = std.f64.NAN
             r.corners.push(if laid.inked { GeoPoint { x: if placed.mirrored { -c.x } else { c.x }, y: c.y } } else { GeoPoint { x: nan, y: nan } })
@@ -230,7 +242,7 @@ pub fn DwgPlan.insert_box(p: DwgPlan, mut box: GeoBox, child: DwgChild, corners:
         for i in from..b.reach.points.len() { box.include(cad_map(step.matrix, b.reach.points[i])) }
         let at = step.corners
         for d in b.definitions {
-            if !d.paragraph { box.include(cad_map(step.matrix, d.text.at)); continue }
+            let .Paragraph(_) = d.ink else { box.include(cad_map(step.matrix, d.text.at)); continue }
             for _ in 0..4 {
                 let c = if step.holder == p.blocks.len() { corners[at] } else { p.blocks[step.holder].reach.corners[at] }
                 box.include(cad_map(step.outer, c))

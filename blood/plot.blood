@@ -4,6 +4,7 @@ namespace tsdraft
 
 priv const PLOT_LIMIT: u64 = 268435456
 priv const PLOT_INPUT: u64 = 67108864
+priv const PLOT_RETAIN: u64 = 4194304
 
 priv struct PlotPage {
     title: str
@@ -174,6 +175,30 @@ pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
 // Its SVG is already bounded by the renderer. Keep the smaller public
 // input budget for callers supplying their own SVG.
 priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { DrawingError } {
+    let paper = plot_begin(mut p,picture,limit)?
+    let raw = std.mem.replace(mut p.content_buffer,std.bytes.Bytes.new())
+    let page = p.pages.len() + 1
+    let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
+    let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
+    // Pairing only reuses a retained buffer. Skip the trace on larger sheets.
+    if capacity > PLOT_RETAIN { p.w.capture = false }
+    // Only the prefix written since resetting w.at is emitted. Bound
+    // the slice by this sheet even when the previous one was larger.
+    if raw.len() < capacity { raw.resize(capacity, 0) }
+    page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
+        PageError {} => { fail plot_vector_error(page,paper) }
+    }
+    if p.w.at > capacity { fail drawing_error("Vector stream for sheet $page is too large") }
+    let end = p.w.at
+    plot_commit(mut p,paper,raw.view_range(8,end),b"")?
+    if raw.len() <= PLOT_RETAIN { p.content_buffer = move raw }
+}
+
+priv fn plot_vector_error(page: u64, paper: PlotSheet) -> DrawingError {
+    drawing_error("Unsupported or malformed vector content on sheet $page (${paper.layout})")
+}
+
+priv fn plot_begin(mut p: Plotter, picture: [u8], limit: u64) -> PlotSheet fails { DrawingError } {
     if p.failed { fail drawing_error("A previous sheet failed") }
     p.failed = true
     if p.pages.len() >= 4096 || p.size > limit || picture.len() > limit - p.size {
@@ -184,7 +209,6 @@ priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { Dra
     let page = p.pages.len() + 1
     let paper = plot_sheet(picture) ?? { fail drawing_error("Expected a tsdraft layout SVG for sheet $page") }
     let resources = p.reserve()
-    let first = p.w.next
     p.w.at = 8
     p.w.pen = PagePen {}
     p.w.resources.clear()
@@ -194,22 +218,17 @@ priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { Dra
     p.w.used = Set.new()
     p.w.absent = Set.new()
     p.w.missing = ""
-    let raw = std.mem.replace(mut p.content_buffer,std.bytes.Bytes.new())
-    let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
-    let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
-    // Only the prefix written since resetting w.at is emitted. Bound
-    // the slice by this sheet even when the previous one was larger.
-    if raw.len() < capacity { raw.resize(capacity, 0) }
-    page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
-        PageError {} => { fail drawing_error("Unsupported or malformed vector content on sheet $page (${paper.layout})") }
-    }
-    if p.w.at > capacity { fail drawing_error("Vector stream for sheet $page is too large") }
+    paper
+}
+
+priv fn plot_commit(mut p: Plotter, paper: PlotSheet, raw: [u8], encoded: [u8]) fails { DrawingError } {
+    let resources = p.w.paint.resources
     p.flush()?
     let content = p.reserve()
     let obj = p.reserve()
-    p.stream(content, raw.view_range(8, p.w.at))?
-    if raw.len() <= 4194304 { p.content_buffer = move raw }
-    let dictionary = p.resources(first)?
+    if encoded.is_empty() { p.stream(content, raw)? }
+    else { p.record(content, "<< /Length ${encoded.len()} /Filter /FlateDecode >>", encoded)? }
+    let dictionary = p.resources(resources+1)?
     p.object(resources, dictionary)?
     let annots = page_target(mut p,paper,obj)
     let rotation = if paper.upright { " /Rotate 270" } else { "" }

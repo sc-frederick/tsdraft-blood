@@ -1,0 +1,182 @@
+// The standalone service accepts saved models and explicit CAD inputs. The
+// only request-controlled paths go through the same local project check.
+namespace tsdraft
+
+priv const MCP_NATIVE_TOOLS: str = """
+    [
+      {
+        "name":"render",
+        "description":"Draw saved drawing JSON, DXF, DWG or a geometry read in this project. Writes SVGs beside the input in out/ and returns a JSON brief. Use pdf for sheet plots. Only explicitly supplied maps are opened.",
+        "inputSchema":{
+          "type":"object","required":["file"],"additionalProperties":false,
+          "properties":{
+            "file":{"type":"string","minLength":1},
+            "input":{"enum":["json","read","dxf","dwg"]},
+            "edit":{"type":"string","description":"Edit plan JSON for a preview"},
+            "changes":{"type":"boolean"},
+            "xrefs":{"type":"string","description":"Explicit reference map JSON"},
+            "assets":{"type":"string","description":"Explicit media and font map JSON"},
+            "width":{"type":"integer","minimum":1},
+            "drawNoPlot":{"type":"boolean"},
+            "pdf":{"type":"boolean"},
+            "compress":{"type":"boolean"},
+            "drawingJson":{"type":"boolean"},
+            "dxf":{"type":"string","description":"New DXF output path"},
+            "dwg":{"type":"string","description":"New DWG output path"},
+            "view":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
+            "layout":{"type":"string"},
+            "timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Maximum milliseconds before writing begins"}
+          }
+        }
+      },
+      {
+        "name":"shows",
+        "description":"List visible entities in a DXF or DWG. Use sheet for a whole sheet, layout for paper space or near for a nearest-first search.",
+        "inputSchema":{
+          "type":"object","required":["file"],"additionalProperties":false,
+          "properties":{
+            "file":{"type":"string","minLength":1},
+            "sheet":{"type":"string"},
+            "layout":{"type":"string"},
+            "near":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+            "within":{"type":"number","minimum":0},
+            "xrefs":{"type":"object","additionalProperties":{"type":"string"}}
+          }
+        }
+      }
+    ]
+    """
+
+priv fn mcp_project_path(cwd: str, path: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    if path == "-" || path.is_empty() || path.len() > 16384 { fail drawing_error("Expected a project file path") }
+    for c in path.chars() { if c < 32 { fail drawing_error("Invalid file path") } }
+    let absolute = std.sys.Fs.resolve(path)?
+    let local = std.path.relative(cwd,absolute)
+    if local.is_empty() || local == "." || local == ".." || local.starts_with("../") || local.starts_with("..\\") ||
+        std.path.is_abs_in(std.path.host_flavor(),local) {
+        fail drawing_error("Choose a file inside the server's working directory")
+    }
+    move absolute
+}
+
+priv fn mcp_cad_file(cwd: str, name: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    let file = mcp_project_path(cwd,name)?
+    let ext = (std.path.extension(file) ?? "").ascii_lower_str()
+    if ext != "dxf" && ext != "dwg" { fail drawing_error("Expected a DXF or DWG input") }
+    move file
+}
+
+priv fn mcp_shows(cwd: str, n: std.json.DocNode) -> (str,u8) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    shows_validate(n)?
+    let request = DxJson {}
+    request.text("file",mcp_cad_file(cwd,cad_str(n,"file"))?)
+    for key in ["sheet","layout","near","within"] {
+        if n.get(key) is .Some(option) { request.put(key,standard_raw(option)) }
+    }
+    if n.get("xrefs") is .Some(refs) {
+        if !refs.is_object() { fail drawing_error("Expected xref names and file paths") }
+        let supplied = DxJson {}
+        let fields = refs.fields()
+        while fields.next(refs) is .Some(f) {
+            supplied.text(f.key_str(),mcp_cad_file(cwd,f.value.as_str() ?? "")?)
+        }
+        request.put("xrefs",supplied.json())
+    }
+    let data = read_document(request.json())?
+    cli_shows_request(data)?
+}
+
+priv fn mcp_render(cwd: str, tool: std.json.DocNode) -> (str,u8)
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let file = mcp_project_path(cwd,cad_str(tool,"file"))?
+    let ext = (std.path.extension(file) ?? "").ascii_lower_str()
+    if !lint_has(["dxf","dwg","json"],ext) { fail drawing_error("Render a saved JSON model, DXF or DWG file") }
+    let input = cad_field(tool,"input")
+    if input.get("reader").is_some() || cad_bool(input,"check") {
+        fail drawing_error("External readers and TypeScript checks require the npm host")
+    }
+    let args: Vec<str> = ["render","--brief"]
+    if tool.get("kind").is_some() {
+        let kind = cad_str(tool,"kind")
+        if kind != ext && !(kind == "read" && ext == "json") { fail drawing_error("Input format must match the drawing file") }
+        args.push("--input")
+        args.push(kind)
+    }
+    if cad_bool(input,"pdf") { args.push("--pdf") }
+    if cad_bool(input,"drawingJson") { args.push("--drawing-json") }
+    if cad_bool(input,"drawNoPlot") { args.push("--draw-no-plot") }
+    if cad_bool(tool,"compress") { args.push("--compress") }
+    if cad_bool(tool,"changes") { args.push("--changes") }
+    for key in ["assets","xrefs","edit"] {
+        if tool.get(key).is_none() { continue }
+        let path = mcp_project_path(cwd,cad_str(tool,key))?
+        if !path.ascii_lower_str().ends_with(".json") { fail drawing_error("Expected a JSON file for $key") }
+        args.push("--$key")
+        args.push(move path)
+    }
+    for key in ["dxf","dwg"] {
+        let option = if key == "dxf" { input.get(key) } else { tool.get(key) }
+        if option is .Some(value) {
+            let name = value.as_str() ?? ""
+            let path = mcp_project_path(cwd,name)?
+            write_free(name)?
+            if !path.ascii_lower_str().ends_with(".$key") { fail drawing_error("Expected a .$key output file") }
+            args.push("--$key")
+            args.push(move path)
+        }
+    }
+    if input.get("view") is .Some(view) {
+        args.push("--view")
+        args.push(standard_raw(view))
+        if input.get("layout") is .Some(tab) {
+            args.push("--layout")
+            args.push((tab.as_str() ?? "").clone())
+        }
+    }
+    args.push("--")
+    args.push(move file)
+    let req = render_request(args)?
+    req.dir = mcp_project_path(cwd,req.dir)?
+    req.new_cad = true
+    req.width = cad_num(input,"width",1600.0)
+    req.timeout_ms = cad_num(input,"timeout",10000.0)
+    render_run(start,req)?
+}
+
+priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let cwd = cad_str(host,"cwd")
+    let (text,code) = try {
+        match cad_str(tool,"name") {
+            "render" => mcp_render(cwd,tool)?,
+            "shows" => mcp_shows(cwd,cad_field(tool,"request"))?,
+            _ => fail drawing_error("Unknown native tool")
+        }
+    } catch {
+        DrawingError { message } => (message,1u8)
+        std.sys.IoError { kind,path } => ("$path: ${kind.message()}",1u8)
+    }
+    let result = DxJson {}
+    if code == 1 { result.flag("isError",true) }
+    result.put("content","[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")
+    result.json()
+}
+
+priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock }
+    fails { DrawingError,std.sys.IoError } {
+    if args.len() != 1 { fail drawing_error("Expected mcp without arguments") }
+    let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot locate the installed docs")
+    let config = DxJson {}
+    config.put("empty","{}")
+    config.put("serverInfo","{\"name\":\"tsdraft-blood\",\"version\":\"0.1.0\"}")
+    config.text("cwd",std.sys.Fs.resolve(".")?)
+    config.text("folder",folder)
+    config.put("library",cli_mcp_skills(folder) ?? "null")
+    config.flag("nativeOnly",true)
+    config.flag("feedback",false)
+    config.put("tools",MCP_NATIVE_TOOLS)
+    config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. Use the npm host for TypeScript programs.")
+    let host = read_document(config.json())?
+    cli_mcp_serve(host)?
+}

@@ -35,6 +35,9 @@ node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
+node check-mcp-transport.mjs dist/tsdraft-blood
+node check-mcp-skills.mjs dist/tsdraft-blood
+node check-mcp-native.mjs dist/tsdraft-blood
 node check-render-read.mjs dist/tsdraft-blood
 node check-render-command.mjs dist/tsdraft-blood
 node check-cli-given.mjs dist/tsdraft-blood
@@ -54,6 +57,8 @@ node check-empty-inserts.mjs dist/tsdraft-blood
 node check-many-attributes.mjs dist/tsdraft-blood
 node check-dwg-attributes.mjs dist/tsdraft-blood 120
 node check-plot.mjs
+blood build tsdraft.plot_pair_check.main --dev -o dist/plot-pair-check
+node check-plot-pair.mjs
 node check-embed.mjs dist/tsdraft-blood
 dist/author > dist/plate.json
 node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json --examples
