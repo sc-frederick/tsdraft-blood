@@ -217,12 +217,12 @@ export function authorAPI(call) {
 
   // Only inspect data records. Accessors and proxies must be read exactly
   // as the public constructor or layer method would read them.
-  function record(request) {
+  function record(request, limit = 16384) {
     if (!isProxy) return;
-    const input = plainBytes(request, 16384);
+    const input = plainBytes(request, limit);
 
     if (!input) return;
-    const reply = requestBytes(call, "tsdraft_author", input, 512, 65536);
+    const reply = requestBytes(call, "tsdraft_author", input, 512, limit * 4);
 
     if (reply) return JSON.parse(decoder.decode(reply));
   }
@@ -274,6 +274,7 @@ export function authorAPI(call) {
         ...(existing && { existing }),
       });
     },
+    patterns: (file) => record({ op: "patterns", file }, 16 << 20),
     linetype: (definition) => record({ op: "linetype", definition }),
     textStyle: (definition) => record({ op: "textStyle", definition }),
     ink: (dxf, options) => style(dxf, options, "ink", inks),

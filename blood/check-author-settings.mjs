@@ -309,6 +309,60 @@ export function checkAuthorSettings(call) {
   assert.equal(b.build().linetypes.at(-1).name, "late");
   assert.deepEqual(replies.splice(0), ["linetype"]);
 
+  const [base, draft] = start({ units: "in" });
+  const stripe = { offset: [0.5, 1], base: [-0, 0.5], dashes: [-0, 1, -1], angle: 45 };
+  const pattern = { lines: [stripe], description: "Brick", name: "BRICK" };
+  const tile = { lines: [{ angle: 30, offset: [2, 1], base: [0, 0] }], name: "Tile" };
+
+  for (const list of [
+    [],
+    "*Brick, Paving\n45, 0, 1, 0, 1\n*BRICK\n0, 0, 0, 1, 5\n",
+    [pattern, tile, { ...tile, name: "brick" }],
+    Array.from({ length: 50 }, (_, i) => ({ ...tile, name: "Test" + i })),
+  ]) {
+    const earlier = draft.build();
+    const saved = JSON.stringify(earlier);
+    base.patterns(list);
+    assert.equal(draft.patterns(list), draft);
+    assert.deepEqual(replies.splice(0), ["patterns"]);
+    assert.deepEqual(draft.build(), base.build());
+    assert.equal(JSON.stringify(draft.build()), JSON.stringify(base.build()));
+    assert.equal(JSON.stringify(earlier), saved);
+  }
+
+  stripe.base[0] = 6;
+  stripe.dashes[0] = 7;
+  pattern.name = "Changed";
+  const registered = draft.build().patterns[0];
+  assert.equal(registered.name, "Brick");
+  assert.deepEqual(registered.lines[0].base, [-0, 0.5]);
+  assert.deepEqual(registered.lines[0].dashes, [-0, 1, -1]);
+
+  const invalid = { ...tile, lines: [{ ...stripe, offset: [1, 0] }] };
+
+  for (const rejected of [[{ ...tile, name: "Absent" }, tile, invalid], "*Empty\n", [null]]) {
+    const before = draft.build();
+    assert.deepEqual(
+      failure(() => draft.patterns(rejected)),
+      failure(() => base.patterns(rejected)),
+    );
+    assert.deepEqual(draft.build(), before);
+    assert.deepEqual(replies.splice(0), []);
+  }
+
+  for (const builder of [base, draft])
+    builder.hatch(
+      [
+        [0, 0],
+        [3, 0],
+        [3, 4],
+        [0, 4],
+      ],
+      { pattern: { name: "bRick", scale: 0.25 } },
+    );
+  assert.deepEqual(draft.build(), base.build());
+  assert.deepEqual(replies.splice(0), ["hatch"]);
+
   // No eager reads at the boundary. A getter sees the same call count even
   // if the record cannot go through a JSON request.
   function observed(engine) {

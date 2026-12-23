@@ -3796,6 +3796,9 @@ interface GeometryMaker {
     options: LayerGiven,
     existing: Layer | undefined,
   ) => StyledRecord<Layer> | undefined;
+  readonly patterns?: (
+    file: string | readonly HatchPattern[],
+  ) => readonly (readonly [HatchPattern, PatternSizes])[] | undefined;
   readonly linetype?: (definition: LinetypeGiven) => Linetype | undefined;
   readonly textStyle?: (definition: TextStyleGiven) => TextStyle | undefined;
   readonly ink?: (dxf: DxfVersion, options: EntityGiven) => (Colored & Transparent) | undefined;
@@ -4309,6 +4312,18 @@ export class DrawingBuilder<
   patterns(file: string | readonly HatchPattern[]): this {
     try {
       if (this.dxf === "R12") refuse("hatch-pattern", R12_ONLY.hatches);
+      const prepared = this.#geometry?.patterns?.(file);
+
+      if (prepared) {
+        for (const [pattern, sizes] of prepared) {
+          const key = layerKey(pattern.name);
+          const name = this.#patterns.get(key)?.[0].name ?? pattern.name;
+          this.#patterns.set(key, [{ ...pattern, name }, sizes]);
+        }
+
+        return this;
+      }
+
       let given: unknown = file;
 
       if (isString(file)) {
