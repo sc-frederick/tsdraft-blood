@@ -67,17 +67,21 @@ export function checkSplineInserts(native, wasm, stress = false) {
   function execute(label) {
     return (call) => {
       let calls = 0;
+      let retries = 0;
 
       const engine = createEngine((symbol, ...args) => {
         const data = call(symbol, ...args);
 
         if (symbol === "tsdraft_output" && data?.length > 4) calls++;
 
+        if (symbol === "tsdraft_output" && data?.length === 4) retries++;
+
         return data;
       });
 
       for (const { name, drawing, options, expected, ms } of tests) {
         const before = calls;
+        const resized = retries;
         const [result, used] = measured(() => engine.toSVG(drawing, options));
         assert.equal(calls, before + 1, label + " " + name + " requires a Blood render");
 
@@ -92,6 +96,7 @@ export function checkSplineInserts(native, wasm, stress = false) {
         }
 
         if (stress && name === "many") {
+          assert.equal(retries, resized, label + " should draw the repeated block only once");
           console.log(
             label,
             used.toFixed(2),

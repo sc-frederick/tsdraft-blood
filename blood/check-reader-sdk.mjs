@@ -23,6 +23,8 @@ import {
   toDWG,
 } from "../src/index.ts";
 
+import { checkGeometry } from "./check-reader-sdk-geometry.mjs";
+
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/reader"));
 let checks = 0;
 
@@ -536,5 +538,7 @@ compare(
 run(Buffer.alloc(0), ["json"], true);
 
 run(Buffer.from("AC1032"), ["json"], true);
+
+await checkGeometry(run);
 
 console.log(checks + " public reader SDK checks passed");

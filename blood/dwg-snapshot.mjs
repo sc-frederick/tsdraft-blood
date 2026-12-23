@@ -103,6 +103,7 @@ function written(
     stats,
     initial = 65536,
     checkSharedSplines = false,
+    picture,
   },
 ) {
   let omitted = 0;
@@ -238,6 +239,8 @@ function written(
 
       if (!isString(key)) throw declined;
       const item = held(value, key);
+
+      if (picture && key === "kind" && item === "insert") picture.inserts++;
 
       if (item === undefined && omitUndefined) {
         // They add no text, so they count on their own towards the bound of the walk.

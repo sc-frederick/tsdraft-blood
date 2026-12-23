@@ -1,0 +1,111 @@
+namespace tsdraft
+
+priv fn author_note_points(list: std.json.DocNode) -> Vec<Point> {
+    let points: Vec<Point> = []
+    let it = list.elems()
+    while it.next(list) is .Some(p) { points.push(sdk_xy(p)) }
+    move points
+}
+
+priv fn author_placed_note(n: std.json.DocNode) -> PlacedNote {
+    let b = cad_field(n,"box")
+    let paragraph = Paragraph {
+        at:sdk_xy(cad_field(n,"at")),value:cad_str(n,"value"),height:cad_num(n,"height"),
+        align:author_style_string(n,"align"),valign:author_style_string(n,"valign"),
+        width:author_style_number(n,"width"),rotation:cad_num(n,"rotation"),style:author_style_string(n,"style")
+    }
+    PlacedNote { paragraph:move paragraph,low:sdk_xy(b),high:xy(cad_at(b,2),cad_at(b,3)) }
+}
+
+priv fn author_placement(d: DrawingBuilder, request: Placeable, input: std.json.DocNode, n: std.json.DocNode) -> PlacementOutcome fails { DrawingError } {
+    if !cad_bool(n,"placed") {
+        let code: UnplacedCode = match cad_str(n,"code") {
+            "bad-input" => .BadInput, "tip-on-text" => .TipOnText, "no-room" => .NoRoom,
+            "work-limit" => .WorkLimit, "warned" => .Warned,
+            _ => fail drawing_error("Unknown placement refusal")
+        }
+        return .Unplaced(code,cad_str(n,"reason"))
+    }
+    let note = author_placed_note(cad_field(n,"note"))
+    let lines = cad_field(n,"text")
+    let text: Vec<str> = []
+    let values = lines.elems()
+    while values.next(lines) is .Some(row) { text.push(row.as_str() ?? fail drawing_error("Invalid placed line")) }
+    if cad_str(n,"kind") == "label" {
+        return .Label(PlacedLabel { text:move text,note:move note,corners:author_note_points(cad_field(n,"corners")) })
+    }
+    let .Callout(c) = request else { fail drawing_error("Expected a leader request") }
+    let a = cad_field(n,"leader")
+    let to = cad_field(a,"to")
+    let first = to.at(0) ?? fail drawing_error("Expected a placed tip")
+    let shaft: Vec<Point> = if first.is_array() { author_note_points(first) } else { [sdk_xy(to)] }
+    let view: Option<str> = .None
+    if c.view is .Some(id) { view = .Some(author_declared_view(d,id)?.id) }
+    let leader = Leader {
+        style:cad_str(input,"style"),view,at:sdk_xy(cad_field(a,"at")),shafts:[move shaft],
+        side:author_style_string(a,"side"),text:.Some(move text),text_style:author_style_string(input,"textStyle"),
+        text_height:author_style_number(input,"textHeight"),width:author_style_number(a,"width"),
+        gap:author_style_number(a,"gap"),arrow_size:author_style_number(a,"arrowSize"),landing:author_style_number(a,"landing")
+    }
+    .Leader(PlacedCallout { leader:move leader,note:move note,path:author_note_points(cad_field(n,"path")),
+        length_inches:cad_num(n,"lengthInches"),reach_inches:author_style_number(n,"reachInches") })
+}
+
+priv fn author_placements(d: DrawingBuilder, list: std.json.DocNode, input: std.json.DocNode, requests: [Placeable]) -> Vec<CalloutPlacement> fails { DrawingError } {
+    if !list.is_array() || list.len() != requests.len() { fail drawing_error("Incomplete placements") }
+    let items: Vec<CalloutPlacement> = []
+    let scan = list.elems()
+    let given = input.elems()
+    while scan.next(list) is .Some(n) {
+        let row = given.next(input) ?? fail drawing_error("Missing callout request")
+        let outcome = author_placement(d,requests[items.len()],row,n)?
+        items.push(CalloutPlacement { id:cad_str(n,"id"),outcome:move outcome })
+    }
+    move items
+}
+
+// A measured note keeps its explicit alignment and style, including left
+// and Standard. An ordinary paragraph omits both defaults.
+priv fn author_draw_note(mut d: DrawingBuilder, p: Paragraph) fails { DrawingError } {
+    let row = DxJson {}
+    row.text("kind","paragraph")
+    row.text("layer",d.current)
+    row.text("align",p.align ?? "left")
+    row.put("at",author_point(p.at)?)
+    row.put("height",author_size(p.height,"height")?)
+    row.put("rotation",author_number(p.rotation)?)
+    row.put("value",author_text(p.value,true)?)
+    if p.style is .Some(style) { row.put("style",author_style(d,style,true)?) }
+    if p.width is .Some(width) { row.put("width",author_size(width,"width")?) }
+    if p.valign is .Some(align) { row.text("valign",align) }
+    author_place(mut d,.None,row.json(),false,.None)?
+}
+
+priv fn author_annotation_layer(mut d: DrawingBuilder, name: str) fails { DrawingError } {
+    if d.standard.is_some() { d.standard_layer(name)? }
+    else { d.layer(name)?; d.use_layer(name)? }
+}
+
+priv fn author_apply_callouts(mut d: DrawingBuilder, requests: [Placeable], items: [CalloutPlacement],
+    mode: CalloutMode) fails { DrawingError } {
+    let current = d.current.clone()
+    for i in 0..items.len() {
+        match items[i].outcome {
+            .Unplaced(_,_) => continue,
+            .Label(p) => {
+                let .Label(l) = requests[i] else { fail drawing_error("Expected a label request") }
+                if l.layer is .Some(name) { author_annotation_layer(mut d,name)? }
+                author_draw_note(mut d,p.note.paragraph)?
+            },
+            .Leader(p) => match mode {
+                .Multileader => d.leader(p.leader.clone())?,
+                .Lines(layer) => {
+                    author_draw_note(mut d,p.note.paragraph)?
+                    if layer is .Some(name) { author_annotation_layer(mut d,name)? }
+                    d.polyline(p.path)?
+                }
+            }
+        }
+        d.current = current.clone()
+    }
+}

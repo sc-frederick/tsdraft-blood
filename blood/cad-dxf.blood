@@ -79,6 +79,11 @@ priv fn cad_escape(value: str, twice: bool = false) -> str {
     s
 }
 
+// The most bytes of a DXF, and of the records it is encoded from. Attributes repeat a block's
+// text for each insert, so both can be far more than the drawing's JSON.
+priv const CAD_TEXT: u64 = 250_000_000
+priv const CAD_RECORDS: u64 = 125_000_000
+
 // Counters 1..6 belong to the root, groups, plot style dictionary, Normal,
 // model and paper space. Layout drawings also reserve 7 and 8.
 priv struct CadFile {
@@ -96,14 +101,17 @@ priv struct CadFile {
     priv reactors: Vec<(str, str)> = [],
     priv seed: u64,
     priv count: u64 = 0,
+    // At least the bytes the text of the records takes, and those a scene keeps of its layouts.
     priv capacity: u64 = 4096,
+    // The bytes of the records and their names, with those set aside for a later place.
+    priv records: u64 = 0,
     priv named: bool = false,
     priv invalid: bool = false,
 }
 
 priv fn cad_write_check(w: CadFile) fails { DrawingError } {
     if w.invalid { fail drawing_error("Invalid R2018 field or duplicate handle") }
-    if w.capacity + w.data.len() > 250000000 { fail drawing_error("R2018 record or output limit exceeded") }
+    if w.records > CAD_RECORDS || (w.collect && w.capacity + w.data.len() > CAD_TEXT) { fail drawing_error("R2018 record or output limit exceeded") }
 }
 
 priv fn cad_write_claim(mut w: CadFile, handle: str) {
@@ -117,8 +125,8 @@ priv fn cad_write_take(mut w: CadFile) -> str {
     h
 }
 
-priv fn cad_write_byte(mut w: CadFile, b: u8) { w.data.push_byte(b) }
-priv fn cad_write_word(mut w: CadFile, value: u64) { w.data.push_u32_le(value.to_u32()) }
+priv fn cad_write_byte(mut w: CadFile, b: u8) { w.data.push_byte(b); w.records += 1 }
+priv fn cad_write_word(mut w: CadFile, value: u64) { w.data.push_u32_le(value.to_u32()); w.records += 4 }
 
 // No user field may start another code/value pair, even when the
 // producer is called outside the CLI's lint gate.
@@ -137,6 +145,7 @@ priv fn cad_write_name(mut w: CadFile, s: str) {
     let i = w.names.len()
     w.indexes.insert(s.clone(), i)
     w.names.push(s.clone())
+    w.records += 8 + s.len()
     cad_write_word(mut w, i)
 }
 
@@ -144,6 +153,7 @@ priv fn cad_write_string(mut w: CadFile, s: str) {
     if cad_bad_field(s) { w.invalid = true; return }
     cad_write_word(mut w, s.len())
     w.data.push_str(s)
+    w.records += s.len()
     w.capacity += 3 * s.len()
 }
 
@@ -151,12 +161,14 @@ priv fn cad_write_literal(mut w: CadFile, s: str) {
     if s.is_empty() || s.len() > 255 || cad_bad_field(s) { w.invalid = true; return }
     cad_write_byte(mut w, s.len().to_u8())
     w.data.push_str(s)
+    w.records += s.len()
     w.capacity += s.len() + 8
 }
 
 priv fn cad_write_number(mut w: CadFile, x: f64) {
     if !(x.abs() < 1e100) { w.invalid = true; return }
     w.data.push_u64_le(x.to_bits())
+    w.records += 8
     if x.abs() >= R18_FIXED { cad_write_literal(mut w, coordinate(x) ?? "") }
     w.capacity += 32
 }
@@ -179,7 +191,8 @@ priv fn cad_write_field(mut w: CadFile, code: u64, x: f64) {
     cad_write_number(mut w, x)
 }
 
-priv fn cad_write_finish(mut w: CadFile, body: [u8], split: u64, header: u64) -> str fails { DrawingError } {
+// The names and the header go in front of the body, and the active viewport within it.
+priv fn cad_write_input(w: CadFile, body: [u8], split: u64, header: u64) -> std.bytes.Bytes fails { DrawingError } {
     cad_write_check(w)?
     let start = 12 + 8 * w.names.len() + body.len() + w.data.len()
     let input = std.bytes.Bytes.with_capacity(start)
@@ -198,9 +211,18 @@ priv fn cad_write_finish(mut w: CadFile, body: [u8], split: u64, header: u64) ->
     input.push_bytes(tail[0..header])
     input.push_bytes(body[split..body.len()])
     for name in w.names { input.push_str(name) }
-    let out: Vec<u8> = Vec.filled(w.capacity, 0)
-    let n = (r18_write(input, mut out.items.slice_mut(0, w.capacity)) ?? 0).to_u64()
-    if n == 0 { fail drawing_error("R2018 writer refused the prepared records") }
+    input
+}
+
+/// The text of prepared records. `most` is an upper bound of its size, and past the limit it is
+/// the text itself that has to fit.
+priv fn cad_write_text(input: [u8], most: u64) -> str fails { DrawingError } {
+    let room = std.num.min(most, CAD_TEXT)
+    let out: Vec<u8> = Vec.filled(room, 0)
+    let n = (r18_write(input, mut out.items.slice_mut(0, room)) ?? 0).to_u64()
+    if n == 0 {
+        fail drawing_error(if most > CAD_TEXT { "R2018 record or output limit exceeded" } else { "R2018 writer refused the prepared records" })
+    }
     out.truncate(n)
     std.text.from_utf8(out) catch { std.Malformed { .. } => { fail drawing_error("Invalid DXF text") } }
 }
@@ -253,6 +275,7 @@ pub fn model_dxf(doc: std.json.Doc) -> str fails { DrawingError } {
     let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(),
         claimed: std.BTreeSet.new(), seed: if cad_count(root, "layouts") > 0 { 9 } else { 7 } }
     let plan = cad_plan(root, mut w)?
+    cad_check_attributes(root)?
     cad_write_byte(mut w, 46)
     cad_classes(mut w, root, plan)
     cad_write_byte(mut w, 46)
@@ -267,5 +290,10 @@ pub fn model_dxf(doc: std.json.Doc) -> str fails { DrawingError } {
     cad_write_active(mut w, active, table, boxes[0])
     let header = w.data.len()
     cad_write_header(mut w, root, plan, boxes)?
-    cad_write_finish(mut w, body, split, header)?
+    let input = cad_write_input(w, body, split, header)?
+    // The records are twice in memory, and the text can be larger than both.
+    body = std.bytes.Bytes.new()
+    let most = w.capacity
+    w = scene_scratch()
+    cad_write_text(input, most)?
 }

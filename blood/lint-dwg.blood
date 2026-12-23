@@ -3,11 +3,39 @@
 namespace tsdraft
 
 priv struct DwgChecks {
-    blocks: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    blocks: Vec<DwgLabels> = []
     fonts: std.BTreeMap<str,str> = std.BTreeMap.new()
+    faces: std.BTreeMap<str,std.bytes.Bytes> = std.BTreeMap.new()
     styles: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    // What the texts are read for once costs none of it. The problems of an
+    // insert do, since it repeats those of its block.
     work: u64 = 67108864
 }
+
+/// The attribute definitions of a block, as its inserts read them.
+priv struct DwgLabels {
+    places: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    labels: Vec<DwgLabel> = []
+    // Those whose own value has a problem.
+    faulty: Vec<u64> = []
+}
+
+priv struct DwgLabel {
+    tag: str
+    align: str
+    style: str
+    own: DwgProblem
+}
+
+/// What a DWG cannot hold of a text: its place, and its length.
+priv struct DwgProblem {
+    place: str
+    length: str
+    size: u64
+}
+
+priv fn DwgProblem.none(p: DwgProblem) -> bool { p.place.is_empty() && p.length.is_empty() }
 
 priv fn dwg_stored_length(value: str) -> u64 {
     let units = lint_units16(value)
@@ -27,8 +55,7 @@ priv fn dwg_length_problem(what: str, value: str) -> str {
     "$what takes $size characters in a DWG, which holds at most 65534"
 }
 
-priv fn dwg_alignment_problem(checks: DwgChecks, e: std.json.DocNode, value: str) -> str fails { DrawingError } {
-    let align = cad_str(e,"align")
+priv fn dwg_alignment_problem(mut checks: DwgChecks, align: str, style: str, value: str) -> str fails { DrawingError } {
     if align != "center" && align != "right" && align != "middle" { return "" }
     let bad = value.contains("%%")
     for c in value.chars() {
@@ -41,24 +68,76 @@ priv fn dwg_alignment_problem(checks: DwgChecks, e: std.json.DocNode, value: str
         return "a centered or right-justified text cannot start or end with a space in a DWG. The leading CAD app does not count such a space the way it counts the characters between, and toDWG has no rule for it"
     }
     if align == "middle" {
-        let font = checks.fonts.get_cloned(author_key(cad_str(e,"style"))) ?? "txt.shx"
-        let face = cad_face(cad_font(font)?)
+        let font = checks.fonts.get_cloned(author_key(style)) ?? "txt.shx"
+        if !checks.faces.contains(font) { checks.faces.insert(font.clone(),cad_face(cad_font(font)?)) }
         let units = std.bytes.Bytes.with_capacity(2*value.len())
         dwg_units(mut units,value,false)
-        if text_read(units,face,3,false).approximate {
+        let rough = if checks.faces.get_view(font) is .Some(face) { text_read(units,face.view_of(),3,false).approximate } else { false }
+        if rough {
             return "Middle justification needs the ink height of the text in $font. Use align \"center\" and valign \"middle\" to place it by capital height."
         }
     }
     ""
 }
 
-priv fn dwg_label_problems(mut checks: DwgChecks, e: std.json.DocNode, value: str, at: LintAt,
-    rule: str, mut log: LintLog) fails { DrawingError } {
-    let cost = 128 + value.len()
+priv fn dwg_label_problem(mut checks: DwgChecks, align: str, style: str, value: str) -> DwgProblem fails { DrawingError } {
+    DwgProblem { place: dwg_alignment_problem(mut checks,align,style,value)?, length: dwg_length_problem("the text",value), size: value.len() }
+}
+
+priv fn dwg_label_report(mut checks: DwgChecks, found: DwgProblem, at: LintAt, rule: str, mut log: LintLog) fails { DrawingError } {
+    if found.none() { return }
+    let cost = 128 + found.size
     if cost > checks.work { fail drawing_error("DWG text checks exceeded the repeated work limit") }
     checks.work -= cost
-    lint_error(mut log,at,rule,dwg_alignment_problem(checks,e,value)?)
-    lint_error(mut log,at,rule,dwg_length_problem("the text",value))
+    lint_error(mut log,at,rule,found.place)
+    lint_error(mut log,at,rule,found.length)
+}
+
+priv fn dwg_block_labels(mut checks: DwgChecks, block: std.json.DocNode) -> DwgLabels fails { DrawingError } {
+    let made = DwgLabels {}
+    let defs = cad_field(block,"attributes")
+    let it = defs.elems()
+    while it.next(defs) is .Some(d) {
+        let align = cad_str(d,"align")
+        let style = cad_str(d,"style")
+        let own = dwg_label_problem(mut checks,align,style,cad_str(d,"value"))?
+        let tag = cad_str(d,"tag")
+        if !own.none() { made.faulty.push(made.labels.len()) }
+        made.places.insert(tag.clone(),made.labels.len())
+        made.labels.push(DwgLabel { tag: move tag, align: move align, style: move style, own: move own })
+    }
+    made
+}
+
+/// The problems of the attributes an insert draws, in the order of its block. The values it gives
+/// are read here, and the rest were read with the block, however many inserts there are.
+priv fn dwg_insert_problems(mut checks: DwgChecks, e: std.json.DocNode, block: u64, at: LintAt, mut log: LintLog) fails { DrawingError } {
+    let found: std.BTreeMap<u64,DwgProblem> = std.BTreeMap.new()
+    let given: std.BTreeSet<u64> = std.BTreeSet.new()
+    let plain = checks.blocks[block].faulty.is_empty()
+    if e.get("attributes") is .Some(values) {
+        let fields = values.fields()
+        while fields.next(values) is .Some(f) {
+            let place = checks.blocks[block].places.get_cloned(f.key_str()) ?? continue
+            let align = checks.blocks[block].labels[place].align.clone()
+            let style = checks.blocks[block].labels[place].style.clone()
+            let problem = dwg_label_problem(mut checks,align,style,f.value.as_str() ?? "")?
+            if !plain { let _ = given.insert(place) }
+            // The last of two values for a tag is the one that is drawn.
+            if problem.none() { let _ = found.remove(place) } else { found.insert(place,move problem) }
+        }
+    }
+    if plain && found.is_empty() { return }
+    for i in 0..checks.blocks[block].faulty.len() {
+        let place = checks.blocks[block].faulty[i]
+        if !given.contains(place) { found.insert(place,checks.blocks[block].labels[place].own.clone()) }
+    }
+    while found.pop_first() is .Some(next) {
+        let (place,problem) = next
+        let label = at.clone()
+        label.prefix = "${at.prefix}attribute ${std.json.encode(checks.blocks[block].labels[place].tag)}: "
+        dwg_label_report(mut checks,problem,label,"text",mut log)?
+    }
 }
 
 priv fn dwg_cell_length(cell: std.json.DocNode) -> str {
@@ -129,22 +208,13 @@ priv fn dwg_check_space(root: std.json.DocNode, space: std.json.DocNode, field: 
         let at = LintAt { field:field.clone(), name:name.clone(), entity:.Some(index), prefix:"$kind #$index$where: " }
         if e.get("id") is .Some(id) { at.id = id.as_str() }
         if kind == "text" {
-            dwg_label_problems(mut checks,e,cad_str(e,"value"),at,"text",mut log)?
+            let problem = dwg_label_problem(mut checks,cad_str(e,"align"),cad_str(e,"style"),cad_str(e,"value"))?
+            dwg_label_report(mut checks,problem,at,"text",mut log)?
         } else if kind.ends_with("-dimension") {
             dwg_dimension_problem(root,e,at,mut checks,mut log)?
         } else if kind == "insert" {
-            let .Some(cursor) = checks.blocks.get_cloned(author_key(cad_str(e,"block"))) else { continue }
-            let block = cursor.next(cad_field(root,"blocks")) ?? continue
-            let defs = cad_field(block,"attributes")
-            let attrs = defs.elems()
-            let values = cad_field(e,"attributes")
-            let prefix = at.prefix.clone()
-            while attrs.next(defs) is .Some(d) {
-                let tag = cad_str(d,"tag")
-                let value = if e.get("attributes").is_some() && values.get(tag).is_some() { cad_str(values,tag) } else { cad_str(d,"value") }
-                at.prefix = "${prefix}attribute ${std.json.encode(tag)}: "
-                dwg_label_problems(mut checks,d,value,at,"text",mut log)?
-            }
+            let block = checks.names.get_cloned(author_key(cad_str(e,"block"))) ?? continue
+            dwg_insert_problems(mut checks,e,block,at,mut log)?
         } else if kind == "leader" {
             let lines = cad_field(e,"text")
             let parts = lines.elems()
@@ -178,25 +248,34 @@ priv fn dwg_refusals(root: std.json.DocNode) -> LintResult fails { DrawingError 
     }
     let blocks = cad_field(root,"blocks")
     let cursor = blocks.elems()
-    while true {
-        let saved = cursor
-        let .Some(b) = cursor.next(blocks) else { break }
+    // An insert may be of a block that comes after the one it is in.
+    while cursor.next(blocks) is .Some(b) {
+        let labels = dwg_block_labels(mut checks,b)?
+        checks.names.insert(author_key(cad_str(b,"name")),checks.blocks.len())
+        checks.blocks.push(move labels)
+    }
+    cursor = blocks.elems()
+    let block: u64 = 0
+    while cursor.next(blocks) is .Some(b) {
         let name = cad_str(b,"name")
-        checks.blocks.insert(author_key(name),saved)
         let prefix = "Block ${std.json.encode(name)}"
         let at = LintAt { field:"block",name:name.clone(),prefix:"$prefix: " }
         lint_error(mut log,at,"block",dwg_length_problem("its name",name))
         let defs = cad_field(b,"attributes")
         let attrs = defs.elems()
+        let label: u64 = 0
         while attrs.next(defs) is .Some(d) {
             let tag = cad_str(d,"tag")
             at.prefix = "$prefix, attribute ${std.json.encode(tag)}: "
             at.attribute = .Some(tag.clone())
-            dwg_label_problems(mut checks,d,cad_str(d,"value"),at,"attribute",mut log)?
+            let own = checks.blocks[block].labels[label].own.clone()
+            label += 1
+            dwg_label_report(mut checks,own,at,"attribute",mut log)?
             lint_error(mut log,at,"attribute",dwg_length_problem("its tag",tag))
             lint_error(mut log,at,"attribute",dwg_length_problem("its prompt",cad_str(d,"prompt")))
         }
         dwg_check_space(root,b,"block",name,mut checks,mut log)?
+        block += 1
     }
     let dimensions = cad_field(root,"dimensionStyles")
     let dim = dimensions.elems()

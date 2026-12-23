@@ -13,36 +13,10 @@ pub struct EntityQuery {
     pub limit: u64 = 100000
 }
 
-pub struct ReadTag {
-    pub handle: str
-    pub tag: str
-    pub value: str
-    pub invisible: bool
-}
-
-pub struct ReadPath {
-    pub points: Vec<Point>
-    pub bulges: Vec<f64>
-    pub closed: bool
-}
-
-pub struct ReadPlacement {
-    pub block: str
-    pub at: Point
-    pub scale: Point
-    pub rotation: f64
-    pub attributes: Vec<ReadTag>
-}
-
-pub struct ReadLabel {
-    pub value: str
-    pub at: Point
-    pub height: f64
-    pub rotation: f64
-    pub style: str
-}
-
-/// Other carries the complete source record for kinds without a typed projection.
+/// XLINE is a Ray with both=true. Modeler kinds share 3D edge types.
+/// Text includes both one-line and paragraph labels. Use view() on the
+/// Multileader payload to borrow the record without copying its shafts.
+/// Other preserves the complete source record for unrecognized kinds.
 pub enum ReadGeometry {
     Line(Point,Point),
     Circle(Point,f64),
@@ -50,44 +24,65 @@ pub enum ReadGeometry {
     Polyline(ReadPath),
     Text(ReadLabel),
     Insert(ReadPlacement),
+    Point(ReadPoint),
+    Ray(ReadRay),
+    Mline(ReadMline),
+    Solid(ReadSolid),
+    Ellipse(ReadEllipse),
+    Spline(ReadSpline),
+    Wipeout(Vec<Point>),
+    Hatch(ReadHatch),
+    Image(ReadImage),
+    Underlay(ReadUnderlay),
+    OleFrame(ReadOleFrame),
+    Modeler(ReadModeler),
+    Table(ReadTable),
+    Dimension(ReadDimension),
+    Leader(ReadLeader),
+    // Keep the largest record off the inline storage of every line.
+    Multileader(std.Box<ReadMultileader>),
     Other(str)
 }
 
+/// One retained record. An empty handle means the source has no handle.
+/// The kind distinguishes records sharing geometry, such as text and mtext.
 pub struct ReadEntity {
     pub handle: str
     pub kind: str
     pub layer: str
     pub geometry: ReadGeometry
+    pub pen: ReadPen = ReadPen {}
+    pub mark: Option<std.Box<ReadMark>> = .None
 }
 
 priv fn sdk_shape(e: std.json.DocNode, kind: str) -> ReadGeometry {
     match kind {
-        "line" => .Line(sdk_xy(cad_field(e,"from")),sdk_xy(cad_field(e,"to"))),
-        "circle" => .Circle(sdk_xy(cad_field(e,"center")),cad_num(e,"radius")),
-        "arc" => .Arc(sdk_xy(cad_field(e,"center")),cad_num(e,"radius"),cad_num(e,"start"),cad_num(e,"end")),
-        "polyline" => {
-            let path = ReadPath { points:[], bulges:[], closed:cad_bool(e,"closed") }
-            let list = cad_field(e,"points")
-            let it = list.elems()
-            while it.next(list) is .Some(pair) { path.points.push(sdk_xy(pair)) }
-            let bulges = cad_field(e,"bulges")
-            let bs = bulges.elems()
-            while bs.next(bulges) is .Some(value) { path.bulges.push(value.as_f64() ?? 0.0) }
-            .Polyline(move path)
-        }
-        "text" | "mtext" => .Text(ReadLabel { value:cad_str(e,"value"), at:sdk_xy(cad_field(e,"at")),
-            height:cad_num(e,"height"), rotation:cad_num(e,"rotation"), style:cad_str(e,"style") }),
-        "insert" => {
-            let tags: Vec<ReadTag> = []
-            let attrs = cad_field(e,"attributes")
-            let scan = attrs.elems()
-            while scan.next(attrs) is .Some(a) {
-                tags.push(ReadTag { handle:cad_str(a,"handle"), tag:cad_str(a,"tag"),
-                    value:cad_str(a,"value"), invisible:cad_bool(a,"invisible") })
-            }
-            .Insert(ReadPlacement { block:cad_str(e,"block"), at:sdk_xy(cad_field(e,"at")),
-                scale:sdk_xy(cad_field(e,"scale")), rotation:cad_num(e,"rotation"), attributes:move tags })
-        }
+        "line" => .Line(sdk_point(e,"from"),sdk_point(e,"to")),
+        "circle" => .Circle(sdk_point(e,"center"),cad_num(e,"radius")),
+        "arc" => .Arc(sdk_point(e,"center"),cad_num(e,"radius"),cad_num(e,"start"),cad_num(e,"end")),
+        "polyline" => .Polyline(sdk_path(e)),
+        "text" | "mtext" => .Text(sdk_label(e,kind)),
+        "insert" => .Insert(sdk_insert_geometry(e)),
+        "point" => .Point(ReadPoint { at:sdk_point(e,"at"), rotation:sdk_number(e,"rotation") }),
+        "ray" => .Ray(ReadRay { at:sdk_point(e,"at"), direction:sdk_point(e,"direction"), both:cad_bool(e,"both") }),
+        "mline" => .Mline(ReadMline { elements:sdk_paths(e,"elements"), closed:cad_bool(e,"closed") }),
+        "solid" => .Solid(ReadSolid { points:sdk_points(e,"points"), trace:cad_bool(e,"trace") }),
+        "ellipse" => .Ellipse(sdk_ellipse(e)),
+        "spline" => .Spline(sdk_spline(e)),
+        "wipeout" => .Wipeout(sdk_points(e,"points")),
+        "hatch" => .Hatch(sdk_hatch(e)),
+        "image" => .Image(sdk_image(e)),
+        "underlay" => .Underlay(sdk_underlay(e)),
+        "ole-frame" => .OleFrame(sdk_ole(e)),
+        "3dsolid" | "region" | "body" => .Modeler(ReadModeler {
+            edges:sdk_analytic_edges(e), edges_unread:sdk_count(e,"edgesUnread"),
+            data_unread:cad_bool(e,"dataUnread")
+        }),
+        "table" => .Table(sdk_table(e)),
+        "dimension" | "radial-dimension" | "angular-dimension" | "ordinate-dimension" | "arc-length-dimension" =>
+            .Dimension(sdk_dimension(e,kind)),
+        "leader" => .Leader(sdk_leader(e)),
+        "multileader" => .Multileader(std.Box.new(sdk_multileader(e))),
         _ => .Other(standard_raw(e))
     }
 }
@@ -108,6 +103,8 @@ priv fn sdk_named(list: std.json.DocNode, table: str, name: str) -> std.json.Doc
     result
 }
 
+/// Return retained entities in source order. Missing geometry (for example,
+/// a census) raises DrawingError. An empty space returns an empty vector.
 pub fn ReadDrawing.query(r: ReadDrawing, options: EntityQuery = EntityQuery {}) -> Vec<ReadEntity> fails { DrawingError } {
     sdk_query(r.data.root(),options)?
 }
@@ -137,7 +134,8 @@ priv fn sdk_query(root: std.json.DocNode, options: EntityQuery) -> Vec<ReadEntit
         let actual = cad_str(e,"layer")
         if options.layer.is_some() && author_key(actual) != layer { continue }
         let geometry = sdk_shape(e,kind)
-        result.push(ReadEntity { handle:cad_str(e,"handle"), kind:move kind, layer:move actual, geometry:move geometry })
+        result.push(ReadEntity { handle:cad_str(e,"handle"), kind:move kind, layer:move actual,
+            geometry:move geometry, pen:sdk_entity_pen(e), mark:sdk_entity_mark(e) })
     }
     move result
 }

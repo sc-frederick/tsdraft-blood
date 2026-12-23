@@ -1,0 +1,108 @@
+namespace tsdraft
+
+priv fn sdk_geometry_sample() -> DrawingModel fails { DrawingError } {
+    let d = DrawingBuilder.new()?
+    d.point(xy(1.0,-4.0),PointEntityOptions { rotation:.Some(60.0), color:.Some(.ByBlock),
+        lineweight:.Some(.ByBlock), transparency:.Some(.ByBlock) })?
+    d.ellipse(xy(1.0,2.0),xy(0.0,3.0),0.5)?
+    d.spline([xy(0.0,2.0),xy(1.0,3.0),xy(2.0,0.0),xy(3.0,1.0)])?
+    d.hatch([HatchLoop { points:[xy(0.0,0.0),xy(3.0,0.0),xy(2.0,1.0)] }])?
+    d.table_style(TableStyle { name:"GRID",text_height:0.1 })?
+    d.table(Table { style:"GRID",at:xy(2.0,1.0),columns:[2.0,3.0],
+        title:.Some(.Text("Schedule")),rows:[[.Text("Unit"),.Text("3")]] })?
+    d.into_model()?
+}
+
+test "reader SDK keeps inherited pens, analytic curves, fills and merged cells in DXF and DWG" {
+    let m = sdk_geometry_sample()?
+    for dwg in [false,true] {
+        let bytes = if dwg { m.to_dwg()? } else { sdk_bytes(m.to_dxf()?) }
+        let r = ReadDrawing.open("source",move bytes)?
+        let ents = r.query()?
+        assert ents.len() == 5
+        let .Point(p) = ents[0].geometry else { fail drawing_error("Missing point") }
+        assert p.at.y == -4.0 && p.rotation.is_some()
+        assert ents[0].pen.color.index == .Some(0) && ents[0].pen.lineweight == .Some(-2.0)
+        assert ents[0].pen.alpha is .Some(.ByBlock)
+        let .Ellipse(e) = ents[1].geometry else { fail drawing_error("Missing ellipse") }
+        assert e.center.y == 2.0 && e.major_axis.y == 3.0 && e.ratio == 0.5
+        assert e.start_parameter.is_none() && e.end_parameter.is_none()
+        assert ents[1].pen.color.index.is_none() && ents[1].pen.alpha.is_none()
+        let .Spline(s) = ents[2].geometry else { fail drawing_error("Missing fit spline") }
+        assert s.fit_points.len() == 4 && s.fit_points[1].y == 3.0
+        let .Hatch(h) = ents[3].geometry else { fail drawing_error("Missing hatch") }
+        assert h.solid && h.loops.len() == 1 && h.loops[0].points.len() == 3
+        let .Table(t) = ents[4].geometry else { fail drawing_error("Missing table") }
+        assert t.style == .Some("GRID") && t.columns[1] == 3.0 && t.cells.len() == 3
+        assert t.cells[0].column_span == 2 && t.cells[0].text == .Some("Schedule")
+        assert t.cells[2].column == 1 && t.cells[2].row == 1 && t.cells[2].text == .Some("3")
+        assert r.query(EntityQuery { limit:0 })?.is_empty()
+        assert (try r.query(EntityQuery { limit:100001 })).is_err()
+        let census = ReadDrawing.open("source",r.bytes().to_vec(),ReadOptions { geometry:false })?
+        assert !census.summary().geometry && (try census.query()).is_err()
+        let styles = census.styles()
+        assert !styles.text.is_empty() && !styles.tables.is_empty()
+        let seen = false
+        for style in styles.tables {
+            if style.name == "GRID" { seen = true; assert style.data.text_height == 0.1 }
+        }
+        assert seen
+    }
+}
+
+test "reader SDK retains zero overrides, missing shaft colors, mark data and unsupported geometry" {
+    let doc = read_json("""
+        {"model":{"entities":[
+            {"kind":"dimension","type":"aligned","layer":"D","from":[1,2],"to":[3,4],"line":[1,8],"textAt":[2,8],
+             "style":"D","colorBook":{"book":"Paint","name":"Tan"},"alpha":0,"measurement":0,
+             "overrides":{"precision":0,"extensionLineweight":-3,"suffix":"mm"},
+             "mark":{"format":"f","name":"M","handle":"A","id":"Run","hash":"abc"}},
+            {"kind":"multileader","layer":"Notes","roots":[{"shaftColors":[null,{},{"trueColor":0}]}],
+             "stated":{"dogleg":false,"shaftLineweight":-2},"block":{"attributes":{"ID":"value"}}},
+            {"kind":"future","layer":"Notes","extra":[2,3]}
+        ]}}
+        """)?
+    let items = sdk_query(doc.root(),EntityQuery {})?
+    assert items.len() == 3 && items[0].pen.alpha is .Some(.Opacity(0))
+    let .Some(book) = items[0].pen.color_book else { fail drawing_error("Missing book") }
+    assert book.name == "Tan" && book.book == "Paint"
+    let .Some(mark) = items[0].mark else { fail drawing_error("Missing edit mark") }
+    assert mark.view().id == "Run" && mark.view().hash == "abc"
+    let .Dimension(d) = items[0].geometry else { fail drawing_error("Missing dimension") }
+    assert d.measurement == .Some(0.0) && d.text.is_none()
+    let .Some(overrides) = d.overrides else { fail drawing_error("Missing overrides") }
+    assert overrides.view().precision == .Some(0.0) && overrides.view().text_height.is_none()
+    assert overrides.view().extension_lineweight == .Some(-3.0) && overrides.view().suffix == .Some("mm")
+    let .Multileader(m) = items[1].geometry else { fail drawing_error("Missing multileader") }
+    let colors = m.view().roots[0].shaft_colors
+    assert colors.len() == 3 && colors[0].is_none()
+    let .Some(inherited) = colors[1] else { fail drawing_error("Missing ByLayer") }
+    let .Some(black) = colors[2] else { fail drawing_error("Missing color") }
+    assert inherited.true_color.is_none() && black.true_color == .Some(0)
+    let .Some(stated) = m.view().stated else { fail drawing_error("Missing stated settings") }
+    assert stated.dogleg == .Some(false) && stated.shaft_lineweight == .Some(-2.0)
+    let .Some(block) = m.view().block else { fail drawing_error("Missing block content") }
+    assert block.attributes[0] == ("ID","value")
+    let .Other(raw) = items[2].geometry else { fail drawing_error("Unknown shape was reinterpreted") }
+    assert raw == "{\"kind\":\"future\",\"layer\":\"Notes\",\"extra\":[2,3]}"
+}
+
+test "reader SDK keeps paragraph metadata and distinguishes unavailable fields" {
+    let doc = read_json("""
+        {"model":{"entities":[
+            {"kind":"mtext","layer":"Notes","value":"B","fieldText":"not kept"},
+            {"kind":"mtext","layer":"Notes","value":"A","columns":{"heights":[4,3],"gutter":0},
+             "fieldText":{"template":"T","parts":[{"code":"C","value":"A","evaluation":8}]}}
+        ]}}
+        """)?
+    let items = sdk_query(doc.root(),EntityQuery {})?
+    let .Text(first) = items[0].geometry else { fail drawing_error("Missing text") }
+    let .Some(left) = first.paragraph else { fail drawing_error("Missing layout") }
+    assert left.view().field_text is .Some(.NotKept)
+    let .Text(second) = items[1].geometry else { fail drawing_error("Missing paragraph") }
+    let .Some(right) = second.paragraph else { fail drawing_error("Missing layout") }
+    let .Some(columns) = right.view().columns else { fail drawing_error("Missing columns") }
+    assert columns.heights[1] == 3.0 && columns.gutter == .Some(0.0)
+    let .Some(.Retained { template, parts }) = right.view().field_text else { fail drawing_error("Missing field") }
+    assert template == "T" && parts.len() == 1 && parts[0].evaluation == 8.0 && parts[0].value == "A"
+}

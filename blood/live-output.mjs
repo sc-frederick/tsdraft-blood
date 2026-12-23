@@ -204,7 +204,8 @@ function prepare(drawing, options, format, compress) {
   const checkSharedSplines =
     format === "svg" && xrefs === undefined && options.layout === undefined;
 
-  const source = drawingBytes(drawing, { omitUndefined, checkSharedSplines });
+  const picture = format === "svg" ? { inserts: 0 } : undefined;
+  const source = drawingBytes(drawing, { omitUndefined, checkSharedSplines, picture });
 
   if (!source) return;
 
@@ -227,7 +228,11 @@ function prepare(drawing, options, format, compress) {
       ? undefined
       : fileMap({ images, underlays, fonts, shx }, budget);
 
-  return [source, refs, settings, assets, flags];
+  // A small block definition can become thousands of paths. Reserve up
+  // to 4 MiB for placements so the first call needn't render twice.
+  const expanded = picture ? Math.min(4 * 1024 * 1024, picture.inserts * 4096) : 0;
+
+  return [source, refs, settings, assets, flags, expanded];
 }
 
 export function liveOutput(call, compress) {

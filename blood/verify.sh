@@ -26,11 +26,15 @@ blood build tsdraft.reader.main --dev -o dist/reader
 node check-reader-sdk.mjs dist/reader
 blood build tsdraft.review.main --dev -o dist/model-review
 node check-model-review.mjs dist/model-review
+blood build tsdraft.annotate.main --dev -o dist/annotate
+node check-builder-callouts.mjs dist/annotate
 node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
 node check-command.mjs
 node check-write-dwg.mjs dist/tsdraft-blood
+node check-empty-inserts.mjs dist/tsdraft-blood
+node check-many-attributes.mjs dist/tsdraft-blood
 node check-plot.mjs
 node check-embed.mjs dist/tsdraft-blood
 dist/author > dist/plate.json

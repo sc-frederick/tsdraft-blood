@@ -97,7 +97,7 @@ function references(text, engine, imported) {
   return load(JSON.parse(text), 1);
 }
 
-export function outputBytes(call, json, refs, settings, assets, options) {
+export function outputBytes(call, json, refs, settings, assets, options, expanded = 0) {
   if (!originalFaces()) return;
 
   // Independent byte lengths prevent truncated JSON from absorbing a
@@ -163,7 +163,9 @@ export function outputBytes(call, json, refs, settings, assets, options) {
 
   const size = Math.min(
     limit,
-    65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
+    65536 +
+      Math.max(expanded, Math.ceil(factor * header.getUint32(0, true))) +
+      header.getUint32(8, true),
   );
 
   return requestBytes(call, "tsdraft_output", input, size, limit);

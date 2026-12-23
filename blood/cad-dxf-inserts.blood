@@ -57,6 +57,73 @@ priv fn cad_tag_box(p: CadPlan, block: std.json.DocNode) -> GeoBox fails { Drawi
     box
 }
 
+// The least text an attribute takes in a DXF past its value: one that an insert draws, which is a
+// record of its own, and one that a leader holds.
+priv const CAD_INSERT_TAG: u64 = 128
+priv const CAD_LEADER_TAG: u64 = 30
+
+/// The attributes of a block, and the bytes of their values, which each place that gives none repeats.
+priv struct CadRepeated {
+    count: u64
+    text: u64
+    own: std.BTreeMap<str, u64>
+}
+
+/// Refuses a drawing whose attributes alone are past the limit of a DXF, before any is written.
+/// A short drawing can ask for millions of them, or for a long value as often. A DWG takes no
+/// more, though it holds each in less.
+priv fn cad_check_attributes(root: std.json.DocNode) fails { DrawingError } {
+    let list = cad_field(root, "blocks")
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let blocks: Vec<CadRepeated> = []
+    let at = list.elems()
+    while at.next(list) is .Some(b) {
+        let defs = cad_field(b, "attributes")
+        let held = CadRepeated { count: defs.len(), text: 0, own: std.BTreeMap.new() }
+        if b.get("attributes").is_none() || held.count == 0 { continue }
+        let it = defs.elems()
+        while it.next(defs) is .Some(d) {
+            let size = cad_str(d, "value").len()
+            if size == 0 { continue }
+            held.text += size
+            held.own.insert(cad_str(d, "tag"), size)
+        }
+        names.insert(author_key(cad_str(b, "name")), blocks.len())
+        blocks.push(move held)
+    }
+    if blocks.is_empty() { return }
+    let total = cad_repeats(root, names, blocks)
+    for table in ["blocks", "layouts"] {
+        let spaces = cad_field(root, table)
+        let it = spaces.elems()
+        while it.next(spaces) is .Some(space) {
+            total += cad_repeats(space, names, blocks)
+            if total > CAD_TEXT { break }
+        }
+    }
+    if total > CAD_TEXT { fail drawing_error("R2018 record or output limit exceeded") }
+}
+
+/// The least text the attributes of a space's inserts and leaders take, past the values given there.
+priv fn cad_repeats(space: std.json.DocNode, names: std.BTreeMap<str, u64>, blocks: [CadRepeated]) -> u64 {
+    let total: u64 = 0
+    let list = cad_field(space, "entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e, "kind")
+        if kind != "insert" && kind != "leader" { continue }
+        let i = names.get_cloned(author_key(cad_str(e, "block"))) ?? continue
+        let text = blocks[i].text
+        if e.get("attributes") is .Some(set) {
+            let fields = set.fields()
+            while fields.next(set) is .Some(f) { text -= std.num.min(text, blocks[i].own.get_cloned(f.key_str()) ?? 0) }
+        }
+        total += text + blocks[i].count * (if kind == "insert" { CAD_INSERT_TAG } else { CAD_LEADER_TAG })
+        if total > CAD_TEXT { break }
+    }
+    total
+}
+
 priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.json.DocNode,
     id: str, mut space: CadSpace) fails { DrawingError } {
     let name = cad_str(e, "block")

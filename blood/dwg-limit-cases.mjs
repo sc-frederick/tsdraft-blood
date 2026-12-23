@@ -110,9 +110,5 @@ export function declinedCases() {
     "a paragraph of many angles": base({
       entities: [{ kind: "paragraph", layer: "0", at: [0, 0], rotation: 0, height: 1, value }],
     }),
-    "inserts past the walks that draw nothing": base({
-      blocks: doubled(24, { name: "B0", entities: [] }),
-      entities: [insert("B23", [0, 0])],
-    }),
   };
 }
