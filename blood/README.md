@@ -643,8 +643,9 @@ disk access and engine startup.
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
   The [npm builder](author-api.mjs) sends plain drawing settings, layer
   changes, geometry, colors, transparency and strokes to Blood as it draws.
-  JS retains live call sites, object identity and callbacks. It also resolves
-  standards and inline linetype definitions for the live builder.
+  Blood also validates and copies linetype and text style definitions,
+  including marks in constructor tables and inline patterns. JS retains
+  live registries, standard resolution, call sites, identity and callbacks.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test

@@ -257,7 +257,7 @@ export function authorAPI(call) {
     settings(options) {
       if (!isProxy) return;
 
-      if (field(options, "standard") !== undefined || field(options, "linetypes") !== undefined)
+      if (field(options, "standard") !== undefined || field(options, "linetypes") === unavailable)
         return;
 
       return record({ op: "begin", options });
@@ -265,6 +265,8 @@ export function authorAPI(call) {
     layer(dxf, layer, options, existing) {
       return record({ op: "layer", dxf, layer, options, ...(existing && { existing }) });
     },
+    linetype: (definition) => record({ op: "linetype", definition }),
+    textStyle: (definition) => record({ op: "textStyle", definition }),
     ink: (dxf, options) => style(dxf, options, "ink", inks),
     stroke: (dxf, options) => style(dxf, options, "stroke", strokes),
     make,

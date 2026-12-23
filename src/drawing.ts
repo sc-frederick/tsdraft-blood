@@ -3777,6 +3777,7 @@ interface BuilderSettings {
   readonly dxf: DxfVersion;
   readonly linetypeScale: number;
   readonly pointStyle?: PointStyle;
+  readonly linetypes?: readonly Linetype[];
 }
 
 interface GeometryMaker {
@@ -3787,6 +3788,8 @@ interface GeometryMaker {
     options: LayerGiven,
     existing: Layer | undefined,
   ) => Layer | undefined;
+  readonly linetype?: (definition: LinetypeGiven) => Linetype | undefined;
+  readonly textStyle?: (definition: TextStyleGiven) => TextStyle | undefined;
   readonly ink?: (dxf: DxfVersion, options: EntityGiven) => (Colored & Transparent) | undefined;
   readonly stroke?: (dxf: DxfVersion, options: EntityGiven) => EntityStyle | undefined;
   readonly make: MakeGeometry;
@@ -4065,6 +4068,8 @@ export class DrawingBuilder<
       this.#pointStyle = settings.pointStyle;
       this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
 
+      if (settings.linetypes) this.#initialLines(options, settings.linetypes);
+
       return;
     }
 
@@ -4133,27 +4138,36 @@ export class DrawingBuilder<
     this.#calls = (options.recordCalls ?? recordsCalls()) ? [] : undefined;
     this.#file = inFile === undefined ? undefined : this.#seed(inFile.file);
 
-    if (options.linetypes !== undefined) {
-      const list: unknown = options.linetypes;
+    if (options.linetypes !== undefined) this.#initialLines(options);
+  }
 
-      try {
-        if (dxf === "R12") refuse("linetype", R12_ONLY.linetypes);
+  #initialLines(options: DrawingGiven, prepared?: readonly Linetype[]): void {
+    const list: unknown = prepared ?? options.linetypes;
 
-        if (standard) refuse("linetype-outside-standard", DRAWN.linetypeDefined);
+    try {
+      if (prepared) {
+        for (const line of prepared)
+          this.#storeLinetype(`Linetype ${JSON.stringify(line.name)}`, line, false);
 
-        if (!Array.isArray(list)) refuse("linetype", "linetypes must be an array of definitions");
-
-        for (const item of list) {
-          if (!isObjectOrArray(item) || Array.isArray(item))
-            refuse("linetype", "Each linetype is a definition with a name and a pattern");
-          checkOptions("linetype", item);
-          this.#define(item);
-        }
-      } catch (thrown) {
-        // SAFETY: the stack locates a constructor by its function, like any method.
-        const constructed = DrawingBuilder.prototype.constructor as Method;
-        throw located(thrown, geometry?.calls ?? [createDrawing, constructed], {});
+        return;
       }
+
+      if (this.dxf === "R12") refuse("linetype", R12_ONLY.linetypes);
+
+      if (this.#standard) refuse("linetype-outside-standard", DRAWN.linetypeDefined);
+
+      if (!Array.isArray(list)) refuse("linetype", "linetypes must be an array of definitions");
+
+      for (const item of list) {
+        if (!isObjectOrArray(item) || Array.isArray(item))
+          refuse("linetype", "Each linetype is a definition with a name and a pattern");
+        checkOptions("linetype", item);
+        this.#define(item);
+      }
+    } catch (thrown) {
+      // SAFETY: the stack locates a constructor by its function, like any method.
+      const constructed = DrawingBuilder.prototype.constructor as Method;
+      throw located(thrown, this.#geometry?.calls ?? [createDrawing, constructed], {});
     }
   }
 
@@ -9488,6 +9502,10 @@ export class DrawingBuilder<
       isString(definition.name) ? definition.name : undefined,
     );
 
+    const prepared = this.#geometry?.linetype?.(definition);
+
+    if (prepared) return this.#storeLinetype(label, prepared, inline);
+
     // SAFETY: `marksProblem` checks marks of any shape, as from plain JavaScript, once
     // `linetypeProblem` has found the pattern to be numbers.
     const problem =
@@ -9514,6 +9532,11 @@ export class DrawingBuilder<
       definition.pattern as readonly number[],
     ];
 
+    return this.#storeLinetype(label, { name, description, pattern: lengths, marks }, inline);
+  }
+
+  #storeLinetype(label: string, line: Linetype, inline: boolean): string {
+    const { name, description, pattern: lengths, marks = [] } = line;
     const key = layerKey(name);
     const auditKey = layerAuditKey(name);
     const twin = layerTwinProblem(name, this.#linetypesAudited.get(auditKey) ?? name, "linetype");
@@ -9603,6 +9626,10 @@ export class DrawingBuilder<
       isString(definition.name) ? definition.name : undefined,
     );
 
+    const prepared = this.#geometry?.textStyle?.(definition);
+
+    if (prepared) return this.#storeTextStyle(label, prepared, inline);
+
     const problem = textStyleProblem(
       definition.name,
       definition.font,
@@ -9621,6 +9648,11 @@ export class DrawingBuilder<
       (definition.obliqueAngle ?? 0) as number,
     ];
 
+    return this.#storeTextStyle(label, { name, font, widthFactor, obliqueAngle }, inline);
+  }
+
+  #storeTextStyle(label: string, definition: TextStyle, inline: boolean): string {
+    const { name, font, widthFactor = 1, obliqueAngle = 0 } = definition;
     const key = layerKey(name);
     const auditKey = layerAuditKey(name);
     const first = this.#textStylesAudited.get(auditKey) ?? name;

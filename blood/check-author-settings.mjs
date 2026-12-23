@@ -88,6 +88,36 @@ export function checkAuthorSettings(call) {
     layer(pair, "zero", { lineweight: -0 });
   }
 
+  const offset = [1, -0];
+  const letters = { after: 0, text: "GAS", height: 1.5, offset, rotation: -0, orient: "upright" };
+  const symbol = { after: 1, glyph: 8, file: "valve.shx", scale: 0.5 };
+  const dash = { name: "Buried", pattern: [2, -1], marks: [letters, symbol] };
+
+  const initial = start({
+    linetypes: [
+      dash,
+      { name: "Fine", pattern: [], marks: [] },
+      { name: "FINE", pattern: [-0, -1] },
+    ],
+  });
+
+  offset[0] = 77;
+  dash.pattern[0] = 90;
+  assert.deepEqual(initial[1].build(), initial[0].build());
+  assert.equal(initial[1].build().linetypes[0].marks[0].offset[0], 1);
+  assert.equal(initial[1].build().linetypes[0].pattern[0], 2);
+
+  for (const d of initial) {
+    d.linetype(dash);
+    d.textStyle({ name: "Notes", font: "Arial", widthFactor: 1, obliqueAngle: -0 });
+    d.textStyle({ name: "NOTES", font: "txt.shx", widthFactor: 1.3, obliqueAngle: 85.0000001 });
+    d.line([0, 0], [1, 1], { linetype: dash });
+  }
+
+  assert.deepEqual(replies.splice(0), ["linetype", "textStyle", "textStyle", "linetype"]);
+  assert.deepEqual(initial[1].build(), initial[0].build());
+  assert.equal(JSON.stringify(initial[1].build()), JSON.stringify(initial[0].build()));
+
   const [a, b] = start({ units: "mm" });
 
   for (const d of [a, b]) {
@@ -95,7 +125,7 @@ export function checkAuthorSettings(call) {
     d.layer("Pipe", { linetype: "Dash", plot: false });
   }
 
-  assert.deepEqual(replies, []);
+  assert.deepEqual(replies.splice(0), ["linetype"]);
   layer([a, b], "PIPE", { color: 7, locked: true });
   layer([a, b], "pipe", { linetype: "Continuous", plot: true });
 
@@ -171,6 +201,10 @@ export function checkAuthorSettings(call) {
 
   for (const options of [
     { units: "yd" },
+    { linetypes: [{ name: "Only", pattern: [1] }] },
+    { linetypes: [{ name: "ByLayer", pattern: [] }] },
+    { linetypes: [{ name: "Bad", pattern: [1, -1], marks: [{ after: 1, text: "A", height: 0 }] }] },
+    { linetypes: [], dxf: "R12" },
     { dxf: "R14" },
     { units: "in", bad: undefined },
     { discipline: "A" },
@@ -188,6 +222,28 @@ export function checkAuthorSettings(call) {
       failure(() => reference.createDrawing(options)),
     );
   }
+
+  for (const make of [
+    (d) => d.textStyle({ name: "Standard", font: "Arial" }),
+    (d) => d.textStyle({ name: "Notes", font: "Arial", obliqueAngle: 85.000001 }),
+    (d) => d.textStyle({ name: "Notes", font: "Arial", widthFactor: 0.009 }),
+    (d) =>
+      d.linetype({
+        name: "Bad",
+        pattern: [3, -1],
+        marks: [{ after: 1, glyph: 0, file: "valve.shx", scale: 1 }],
+      }),
+    (d) => d.line([0, 0], [1, 1], { linetype: { name: "Dash", pattern: [4, -1] } }),
+  ]) {
+    assert.deepEqual(
+      failure(() => make(b)),
+      failure(() => make(a)),
+    );
+    assert.deepEqual(b.build(), a.build());
+  }
+
+  // A valid inline definition can still conflict with the current table.
+  assert.deepEqual(replies.splice(0), ["linetype"]);
 
   for (const options of [
     { color: 0 },
