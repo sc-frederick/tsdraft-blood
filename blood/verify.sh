@@ -14,6 +14,8 @@ blood check
 blood lint
 ./build.sh
 blood build tsdraft.author.main --dev -o dist/author
+blood build tsdraft.truetype_check.main --dev -o dist/ttf-check
+node check-truetype.mjs dist/ttf-check
 node check-builder.mjs
 node check-command.mjs
 node check-plot.mjs

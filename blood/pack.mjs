@@ -81,6 +81,8 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
     `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
   deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
   lintJSON(json: string, options?: Parameters<typeof import("../dist/index.js").lint>[1]): ReturnType<typeof import("../dist/index.js").lint>;
+  inspectTextJSON(json: string): ReturnType<typeof import("../dist/index.js").inspectText>;
+  inspectDimensionsJSON(json: string): ReturnType<typeof import("../dist/index.js").inspectDimensions>;
   readDXFJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   readDWGJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   dxfJSON(json: string): string;

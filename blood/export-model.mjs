@@ -133,6 +133,7 @@ export function outputAPI(call, engine) {
       limit,
       65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
     );
+
     let bytes = call("tsdraft_output", input, size, true);
 
     if (bytes?.length === 4) {
@@ -148,6 +149,18 @@ export function outputAPI(call, engine) {
   }
 
   return {
+    inspectTextJSON(json) {
+      const data = output(json, undefined, { format: "inspect" });
+
+      return data ? JSON.parse(decoder.decode(data)) : engine.inspectText(engine.fromJSON(json));
+    },
+    inspectDimensionsJSON(json) {
+      const data = output(json, undefined, { format: "inspect-dimensions" });
+
+      return data
+        ? JSON.parse(decoder.decode(data))
+        : engine.inspectDimensions(engine.fromJSON(json));
+    },
     dxfJSON(json) {
       const data = output(json, undefined, { format: "dxf" });
 

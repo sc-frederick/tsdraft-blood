@@ -68,6 +68,8 @@ const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => {
   const dxf: string = engine.dxfJSON(json);
   const svg: string = engine.svgJSON(json);
   const diagnostics: ReturnType<typeof api.lint> = engine.lintJSON(json);
+  const labels: ReturnType<typeof api.inspectText> = engine.inspectTextJSON(json);
+  const dimensions: ReturnType<typeof api.inspectDimensions> = engine.inspectDimensionsJSON(json);
   const pdf: Uint8Array = engine.plotJSON(json, {title: "A", layouts: ["A"], compress:true});
   return engine;
 };
@@ -244,6 +246,8 @@ export default sheet.build();
     assert.deepEqual(JSON.parse(await engine.readDWGJSON(dwg, {geometry:true})),
       JSON.parse(JSON.stringify(await api.readDWG(dwg,{geometry:true}))));
     assert.equal(engine.svgJSON(json, {layout:"A"}), api.toSVG(sheet, {layout:"A"}));
+    assert.deepEqual(engine.inspectTextJSON(json), api.inspectText(sheet));
+    assert.deepEqual(engine.inspectDimensionsJSON(json), api.inspectDimensions(sheet));
     assert.deepEqual(engine.plotJSON(json), api.toPDF(sheet));
     assert.deepEqual(engine.plotJSON(json, {compress:true}), api.toPDF(sheet, {deflate:engine.deflatePDF}));
   `,

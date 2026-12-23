@@ -1,7 +1,17 @@
 // Exercise whole-drawing exports, counting successes independently of JS
 // fallback. An installed wrapper must not hide an unimplemented operation.
 import assert from "node:assert/strict";
-import { createDrawing, DrawingError, toDXF, toSVG, toPDF, toJSON } from "../src/index.ts";
+import {
+  createDrawing,
+  DrawingError,
+  inspectText,
+  inspectDimensions,
+  fromJSON,
+  toDXF,
+  toSVG,
+  toPDF,
+  toJSON,
+} from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { outputAPI } from "./export-model.mjs";
 import { rasterSamples } from "./check-raster-samples.mjs";
@@ -59,6 +69,24 @@ export function checkOutput(call) {
     "custom order and compression",
   );
 
+  const notes = createDrawing();
+  notes.text([0, 0], "A-100", { height: 1 });
+  notes.text([0.5, 0], "B-200", { height: 1 });
+
+  for (const drawing of [plate, notes.build(), permit]) {
+    const text = JSON.stringify(drawing);
+
+    for (const [inspect, reference] of [
+      [engine.inspectTextJSON, inspectText],
+      [engine.inspectDimensionsJSON, inspectDimensions],
+    ]) {
+      const before = complete;
+      const messages = inspect(text);
+      assert.equal(complete, before + 1, "native inspection required");
+      assert.deepEqual(messages, JSON.parse(JSON.stringify(reference(fromJSON(text)))));
+    }
+  }
+
   const photo = createDrawing();
   const key = "現場/site.png";
   const png = rasterSamples().at(-1);
@@ -71,10 +99,12 @@ export function checkOutput(call) {
   );
   const picture = photo.build();
   const json = JSON.stringify(picture);
+
   const sources = (value) => ({
     images: { [key]: value },
     underlays: { "site.pdf": { 3: value } },
   });
+
   const files = sources(png);
   const assets = JSON.stringify(sources(b64));
   const expected = toSVG(picture, files);
@@ -84,6 +114,16 @@ export function checkOutput(call) {
     () => engine.svgJSON(json, { layout: "Photos", assets }),
     toSVG(picture, { layout: "Photos", ...files }),
     "assets on paper",
+  );
+  compare(
+    () => engine.plotJSON(json, { assets }),
+    toPDF(picture, files),
+    "raster resource streams",
+  );
+  compare(
+    () => engine.plotJSON(json, { assets, compress: true, layouts: ["Photos", "Photos"] }),
+    toPDF(picture, { ...files, layouts: ["Photos", "Photos"], deflate: engine.deflatePDF }),
+    "compressed and reused raster streams",
   );
   const map = createDrawing();
   map.xref("PHOTO", "photo.dwg");

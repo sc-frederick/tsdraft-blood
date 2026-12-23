@@ -1,0 +1,150 @@
+// The first use of an SVG raster reserves an image object. Identical files
+// on later sheets reuse it, including the soft mask if it has one.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageImage {
+    number: u64 = 0
+    object: u32 = 0
+}
+
+priv struct PageRaster {
+    bytes: std.bytes.Bytes
+    normal: Option<PageImage> = .None
+    opaque: Option<PageImage> = .None
+}
+
+// Resource order differs from object number order. In particular an
+// image's soft mask is written before the image that refers to it.
+priv struct PageRecord {
+    object: u32
+    body: str
+    stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode: bool = false
+}
+
+priv fn page_image_def(data: [u8], t: PageTag, mut defs: PageDefinitions) fails { PageError } {
+    if t.id == 0 || t.href == 0 || !t.single || !t.unit || defs.rasters.len() >= 65536 ||
+        !std.bytes.eq(page_bytes(data,t.w),b"1") || !std.bytes.eq(page_bytes(data,t.h),b"1") { fail PageError {} }
+    let id = page_str(page_bytes(data,t.id))?
+    let href = page_bytes(data,t.href)
+    let header: u64 = 0
+    for head in ["data:image/png;base64,", "data:image/jpeg;base64,"] {
+        if href.len() >= head.len() && std.bytes.eq(href[0..head.len()],head) { header = head.len() }
+    }
+    if header == 0 || id.is_empty() || defs.raster_ids.contains(id) { fail PageError {} }
+    let bytes = std.enc.base64_decode_vec(href[header..],.Standard) ?? { fail PageError {} }
+    defs.raster_ids.insert(id,defs.rasters.len())
+    defs.rasters.push(PageRaster { bytes: std.bytes.Bytes.from_vec(move bytes) })
+}
+
+priv fn page_png_samples(mut w: PageWriter, pixels: PngPixels, size: str, opaque: bool) -> u32 {
+    let channels = pixels.channels
+    let colors: u64 = if channels >= 3 { 3 } else { 1 }
+    let count = pixels.width * pixels.height
+    let alpha = channels != colors && !opaque
+    let samples = pixels.samples.view_of()
+    let color = std.bytes.Bytes.with_capacity(count*colors)
+    let mask = std.bytes.Bytes.new()
+    if channels == colors {
+        color.push_bytes(samples)
+    } else {
+        if alpha { mask.reserve(count) }
+        for i in 0..count {
+            let first = i*channels
+            color.push_byte(samples[first])
+            if colors == 3 {
+                color.push_byte(samples[first+1])
+                color.push_byte(samples[first+2])
+            }
+            if alpha { mask.push_byte(samples[first+colors]) }
+        }
+    }
+    let number = w.next
+    w.next += 1
+    let soft = ""
+    if alpha {
+        let body = " $size /ColorSpace /DeviceGray /BitsPerComponent 8"
+        w.records.push(PageRecord { object: w.next,body,stream: move mask,encode: true })
+        soft = " /SMask ${w.next} 0 R"
+        w.next += 1
+    }
+    let space = if colors == 3 { "/DeviceRGB" } else { "/DeviceGray" }
+    let body = " $size /ColorSpace $space /BitsPerComponent 8$soft"
+    w.records.push(PageRecord { object: number,body,stream: move color,encode: true })
+    number
+}
+
+priv fn page_image_file(mut w: PageWriter, bytes: [u8], opaque: bool) -> u32 fails { PageError } {
+    let .Some(info) = raster_info(bytes) else { return 0 }
+    let size = "/Type /XObject /Subtype /Image /Width ${info.width} /Height ${info.height}"
+    let number = w.next
+    if info.jpeg {
+        let space = if info.components == 4 { "/DeviceCMYK" } else if info.components == 3 { "/DeviceRGB" } else { "/DeviceGray" }
+        let decode = if info.components == 4 && info.inverted { " /Decode [1 0 1 0 1 0 1 0]" } else { "" }
+        let body = "<< $size /ColorSpace $space /BitsPerComponent 8$decode /Filter /DCTDecode /Length ${bytes.len()} >>"
+        let stream = std.bytes.Bytes.with_capacity(bytes.len())
+        stream.push_bytes(bytes)
+        w.records.push(PageRecord { object: number,body,stream: move stream })
+        w.next += 1
+        return number
+    }
+    let own = !info.interlaced && !info.alpha
+    let stored = info.data.len() > 2 && (info.data.view_of()[2] & 6) == 0
+    if !own || stored {
+        // Charge a failed decode too. Repeated placements share the result.
+        let channels = (if info.color == 0 || info.color == 4 { 1u64 } else { 3u64 }) + (if info.alpha { 1u64 } else { 0u64 })
+        let cost = info.width*info.height*channels
+        if cost > 268435456 - w.image_bytes { fail PageError {} }
+        w.image_bytes += cost
+        if png_pixels(info) is .Some(pixels) { return page_png_samples(mut w,pixels,size,opaque) }
+        if !own { return 0 }
+    }
+    let colors = if info.color == 2 { 3u64 } else { 1u64 }
+    let space = if colors == 3 { "/DeviceRGB" } else { "/DeviceGray" }
+    if info.palette.len() != 0 {
+        let hex = std.enc.hex_str_in(info.palette.view_of(),.Lower)
+        space = "[/Indexed /DeviceRGB ${info.palette.len()/3-1} <$hex>]"
+    }
+    let body = "<< $size /ColorSpace $space /BitsPerComponent ${info.depth} /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors $colors /BitsPerComponent ${info.depth} /Columns ${info.width} >> /Length ${info.data.len()} >>"
+    w.records.push(PageRecord { object: number,body,stream: move info.data })
+    w.next += 1
+    number
+}
+
+priv fn page_image(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, group: PageGroup,
+        mut defs: PageDefinitions) fails { PageError } {
+    let href = page_bytes(data,t.href)
+    if !w.document || href.len() <= 1 || href[0] != '#' { fail PageError {} }
+    let id = page_str(href[1..])?
+    let index = defs.raster_ids.get(id) ?? { fail PageError {} }
+    let used = if t.opaque { defs.rasters[index].opaque } else { defs.rasters[index].normal }
+    let resource = PageImage {}
+    if used is .Some(hit) {
+        resource = hit
+    } else {
+        let bytes = defs.rasters[index].bytes.view_of()
+        let key = std.enc.hex_str_in(std.crypto.sha256(bytes),.Lower)
+        if t.opaque { key.push("/opaque") }
+        if w.image_cache.get_cloned(key) is .Some(known) {
+            resource = known
+        } else {
+            let object = page_image_file(mut w,bytes,t.opaque)?
+            resource = PageImage { object,number: w.image_count }
+            if object != 0 { w.image_count += 1 }
+            w.image_cache.insert(key,resource)
+        }
+        if t.opaque { defs.rasters[index].opaque = .Some(resource) }
+        else { defs.rasters[index].normal = .Some(resource) }
+    }
+    if resource.object == 0 { return }
+    page_mark(mut w,mut out,data,group.layer)?
+    if w.used.insert(resource.object) { w.images.push(resource) }
+    let m = page_compose(group.matrix,PageMatrix { d: -1.0,y: 1.0 })
+    w.at = pdf_put(mut out,w.at,b"q\n")
+    for value in [m.a,m.b,m.c,m.d,m.x,m.y] {
+        page_coordinate(mut w,mut out,value)?
+        w.at = pdf_put(mut out,w.at,b" ")
+    }
+    w.at = pdf_put(mut out,w.at,"cm\n/Im${resource.number} Do\nQ\n")
+}

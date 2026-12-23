@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
+import { rasterSamples } from "./check-raster-samples.mjs";
+import { storedPng } from "../src/raster.ts";
 import { PAPERS } from "../src/papers.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 
@@ -57,10 +59,10 @@ function check(sheets, title) {
   const streams = [
     ...compressed
       .toString("latin1")
-      .matchAll(/<< \/Length (\d+) \/Filter \/FlateDecode >>\nstream\n/g),
+      .matchAll(/<< \/Length (\d+) \/Filter \/FlateDecode[^\r\n]* >>\nstream\n/g),
   ];
 
-  assert.equal(streams.length, sheets.length);
+  assert.ok(streams.length >= sheets.length);
   let index = 0;
   same(
     compressed,
@@ -76,7 +78,7 @@ function check(sheets, title) {
       },
     }),
   );
-  assert.equal(index, sheets.length);
+  assert.equal(index, streams.length);
   run([files[0], "-"], sheets[0].replace("</svg>", "<unknown/></svg>"), false);
 
   return compressed;
@@ -133,6 +135,7 @@ try {
   check(pages);
 
   const shades = createDrawing();
+
   const profiles = [
     "linear",
     "cylinder",
@@ -183,6 +186,7 @@ try {
   // Choose the same gradient twice. One shading dictionary serves both paths.
   const shading =
     '<linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1" y2="0" spreadMethod="pad" gradientTransform="matrix(2 0 0 3 0 0)"><stop offset="0" stop-color="#bbaacc"/><stop offset="1" stop-color="#0102ff"/></linearGradient>';
+
   const mark = '<path d="M 0 0 L 2 0 L 1 2 Z" fill="url(#shade)" stroke="none"/>';
   const reuse = pages[0].replace("</svg>", "<defs>" + shading + "</defs>" + mark + mark + "</svg>");
   check([reuse, reuse]);
@@ -196,6 +200,101 @@ try {
   ]) {
     run(["-"], invalid, false);
   }
+
+  // Each page paints the same photograph twice and two differently
+  // clipped views of a PDF. Check the image cache across page boundaries.
+  const pixels = Uint8Array.from({ length: 48 }, (_, i) => i * 31);
+  const photo = storedPng(4, 3, 4, pixels);
+  const site = createDrawing();
+  site.image("site.png", [0, 2], {
+    pixels: [4, 3],
+    width: 4,
+    rotation: 17,
+    transparent: true,
+    clip: [
+      [0, 2],
+      [1, 3],
+      [2, 3],
+    ],
+    invertClip: true,
+  });
+  site.image("site.png", [2, 2], { pixels: [4, 3], width: 2, transparent: true });
+  site.underlay("view.pdf", [0, 0], {
+    page: "3",
+    pageSize: [4, 3],
+    scale: 0.6,
+    clip: [
+      [0, 0],
+      [2, 1],
+    ],
+  });
+  site.underlay("view.pdf", [2, 0], {
+    page: "3",
+    pageSize: [4, 3],
+    scale: 0.6,
+    fade: 25,
+    contrast: 50,
+    monochrome: true,
+  });
+  site.line([0, 0], [6, 2]);
+  site.layout("Photos", { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([0.5, 0.5], 8, 6, { center: [3, 2], ratio: 1, twist: 13 });
+  });
+  const files = (png) => ({ images: { "site.png": png }, underlays: { "view.pdf": { 3: png } } });
+  const photos = site.build();
+  const picture = toSVG(photos, { ...files(photo), layout: "Photos" });
+  const assets = join(directory, "image files.json");
+  writeFileSync(assets, JSON.stringify(files(Buffer.from(photo).toString("base64"))));
+  assert.ok(picture.includes("<use "));
+  const repeated = check([picture, picture]);
+  same(
+    plot(
+      ["--assets", assets, "--layout", "Photos", "--layout", "Photos", "--compress", "-"],
+      JSON.stringify(photos),
+    ),
+    repeated,
+  );
+
+  // PNG color models, row filters, interlacing, alpha, opaque uses,
+  // pass-through JPEG, and a shading written between two images.
+  const samples = rasterSamples();
+  const defs = [];
+  const uses = [];
+
+  for (const components of [1, 3, 4])
+    samples.push(Uint8Array.from([255, 216, 255, 194, 0, 8, 8, 0, 3, 0, 4, components, 255, 217]));
+
+  for (const [i, file] of samples.entries()) {
+    const data = Buffer.from(file).toString("base64");
+    const mime = file[0] === 255 ? "jpeg" : "png";
+    defs.push(
+      '<image id="r' +
+        i +
+        '" width="1" height="1" preserveAspectRatio="none" href="data:image/' +
+        mime +
+        ";base64," +
+        data +
+        '"/>',
+    );
+    uses.push('<use href="#r' + i + '" transform="translate(' + i + ' 1)" data-layer="Color"/>');
+
+    if (i === 1) uses.push(mark);
+
+    if (i % 3 === 0) uses.push('<use href="#r' + i + '" data-opaque="1"/>');
+  }
+
+  const all = pages[0].replace(
+    "</svg>",
+    "<defs>" + shading + defs.join("") + "</defs>" + uses.join("") + "</svg>",
+  );
+  check([all, all]);
+
+  for (const invalid of [
+    all.replace('href="#r0"', 'href="#missing"'),
+    all.replace('preserveAspectRatio="none"', 'preserveAspectRatio="xMaxYMax"'),
+    all.replace("data:image/png;base64,", "data:image/png;base64,?"),
+  ])
+    run(["-"], invalid, false);
 
   const groups = ["Z", "𝄞", "Ä", "Ｗ", "A&amp;B", "𝄞A"].map(
     (layer) => `<line x1="1" y1="3" x2="1" y2="2" stroke="#123456" data-layer="${layer}"/>`,

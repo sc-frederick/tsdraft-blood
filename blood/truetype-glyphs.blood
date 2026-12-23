@@ -1,0 +1,117 @@
+namespace tsdraft
+
+priv fn tt_short(g: u64) -> DrawingError {
+    drawing_error("its glyph $g is shorter than what it holds")
+}
+
+// Check the flag stream and the space for its X and Y delta arrays
+// without expanding a run of repeated flags into individual points.
+priv fn tt_simple(b: [u8], g: u64, contours: u64) fails { DrawingError } {
+    let p: u64 = 10
+    if p+2*contours+2 > b.len() { fail tt_short(g) }
+    let points: u64 = 0
+    for _ in 0..contours {
+        let last = tt_u16(b,p)
+        if last < points { fail drawing_error("its glyph $g has contours that end out of order") }
+        points = last+1
+        p += 2
+    }
+    p += 2+tt_u16(b,p)
+    let coordinates: u64 = 0
+    while points > 0 {
+        if p >= b.len() { fail tt_short(g) }
+        let flag = b[p]
+        p += 1
+        let n: u64 = 1
+        if flag&8 != 0 {
+            if p >= b.len() { fail tt_short(g) }
+            n = std.num.min(points,b[p].to_u64()+1)
+            p += 1
+        }
+        points -= n
+        let x: u64 = if flag&2 != 0 { 1 } else if flag&16 != 0 { 0 } else { 2 }
+        let y: u64 = if flag&4 != 0 { 1 } else if flag&32 != 0 { 0 } else { 2 }
+        coordinates += n*(x+y)
+    }
+    if p+coordinates > b.len() { fail tt_short(g) }
+}
+
+priv fn tt_composite(b: [u8], g: u64, count: u64, start: u64, mut components: Vec<u64>) fails { DrawingError } {
+    let p: u64 = 10
+    let instructions = false
+    loop {
+        if p+4 > b.len() { fail tt_short(g) }
+        let flags = tt_u16(b,p)
+        if tt_u16(b,p+2) >= count { fail drawing_error("its glyph $g is built of a glyph it does not have") }
+        components.push(start+p+2)
+        p += if flags&1 == 0 { 6 } else { 8 }
+        if flags&8 != 0 { p += 2 }
+        else if flags&64 != 0 { p += 4 }
+        else if flags&128 != 0 { p += 8 }
+        if p > b.len() { fail tt_short(g) }
+        if flags&256 != 0 { instructions = true }
+        if flags&32 == 0 { break }
+    }
+    if instructions && (p+2 > b.len() || p+2+tt_u16(b,p) > b.len()) { fail tt_short(g) }
+}
+
+priv fn tt_positions(b: [u8], loca: u64, form: u64, glyf: TtTable, count: u64,
+    mut components: Vec<u64>) -> Vec<TtGlyph> fails { DrawingError } {
+    let positions: Vec<TtGlyph> = Vec.with_capacity(count+1)
+    let start = if form == 0 { 2*tt_u16(b,loca) } else { tt_u32(b,loca) }
+    for g in 0..count {
+        let end = if form == 0 { 2*tt_u16(b,loca+2*(g+1)) } else { tt_u32(b,loca+4*(g+1)) }
+        if end < start || end > glyf.length { fail drawing_error("its glyph $g lies outside its table glyf") }
+        let at = glyf.at+start
+        positions.push(TtGlyph { start: at, first: components.len() })
+        if end == start { continue }
+        if end-start < 10 { fail tt_short(g) }
+        let data = b[at..glyf.at+end]
+        let contours = tt_u16(data,0)
+        if contours < 0x8000 { tt_simple(data,g,contours)? }
+        else { tt_composite(data,g,count,at,mut components)? }
+        start = end
+    }
+    positions.push(TtGlyph { start: glyf.at+start, first: components.len() })
+    positions
+}
+
+@derive(Copy)
+priv struct TtVisit {
+    priv g: u64
+    priv next: u64
+    priv deepest: u8 = 0
+}
+
+// Postorder traversal with an explicit stack. A depth of 255 denotes
+// a glyph on this path. Completed nodes retain their depth for all roots.
+priv fn tt_depth(b: [u8], positions: [TtGlyph], parts: [u64]) fails { DrawingError } {
+    if parts.is_empty() { return }
+    let count = positions.len()-1
+    let depths = Vec.filled(count,0u8)
+    let stack: Vec<TtVisit> = []
+    for root in 0..count {
+        if depths[root] != 0 || positions[root].first == positions[root+1].first { continue }
+        depths[root] = 255
+        stack.push(TtVisit { g: root, next: positions[root].first })
+        while !stack.is_empty() {
+            let i = stack.len()-1
+            let top = stack[i]
+            if top.next == positions[top.g+1].first {
+                if top.deepest >= 16 { fail drawing_error("its glyph ${top.g} nests other glyphs deeper than 16") }
+                depths[top.g] = top.deepest+1
+                let _ = stack.pop() ?? break
+                continue
+            }
+            let child = tt_u16(b,parts[top.next])
+            if depths[child] == 255 { fail drawing_error("its glyph $child is built of itself") }
+            if depths[child] == 0 && positions[child].first != positions[child+1].first {
+                depths[child] = 255
+                stack.push(TtVisit { g: child,next: positions[child].first })
+                continue
+            }
+            stack[i].deepest = std.num.max(top.deepest,depths[child])
+            stack[i].next += 1
+        }
+    }
+}

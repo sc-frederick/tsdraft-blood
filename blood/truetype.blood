@@ -1,0 +1,152 @@
+namespace tsdraft
+
+@derive(Copy)
+priv struct TtTable {
+    priv at: u64 = 0
+    priv length: u64 = 0
+    priv present: bool = false
+}
+
+// The offset and component ranges of glyph g end at the next entry.
+// Components are offsets of the two-byte glyph numbers in the source file.
+@derive(Copy)
+priv struct TtGlyph {
+    priv start: u64
+    priv first: u64
+}
+
+/// A validated, embeddable TrueType face. Advances and boxes are in font
+/// units. Cap height, if stated, is a fraction of the em.
+pub struct TrueType {
+    pub name: str
+    pub family: Option<str>
+    pub units_per_em: f64
+    pub box: [f64; 4]
+    pub ascent: f64
+    pub descent: f64
+    pub win_descent: Option<f64>
+    pub regular: bool
+    pub italic_angle: f64
+    pub cap_height: Option<f64>
+    pub glyphs: u64
+    priv data: std.bytes.Bytes
+    priv head: u64
+    priv hhea: u64
+    priv hmtx: u64
+    priv metrics: u64
+    priv maxp: TtTable
+    priv hints: [TtTable; 3]
+    priv cmap: TtCmap
+    priv positions: Vec<TtGlyph>
+    priv components: Vec<u64>
+}
+
+priv fn tt_u16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_be(b,at).to_u64() }
+priv fn tt_u32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_be(b,at).to_u64() }
+priv fn tt_signed(b: [u8], at: u64) -> f64 { std.bytes.load_i16_be(b,at).to_f64() }
+
+priv fn tt_box(b: [u8], at: u64) -> [f64; 4] {
+    [tt_signed(b,at),tt_signed(b,at+2),tt_signed(b,at+4),tt_signed(b,at+6)]
+}
+
+priv fn tt_tag(tag: str) -> u32 {
+    (tag.byte(0).to_u32()<<24) | (tag.byte(1).to_u32()<<16) | (tag.byte(2).to_u32()<<8) | tag.byte(3).to_u32()
+}
+
+priv fn tt_directory(b: [u8]) -> Map<u32,TtTable> fails { DrawingError } {
+    if b.len() < 12 { fail drawing_error("it is too short to be a font") }
+    match tt_u32(b,0) {
+        0x4f54544f => { fail drawing_error("its outlines are PostScript, not TrueType") },
+        0x74746366 => { fail drawing_error("it is a collection of fonts") },
+        0x00010000 | 0x74727565 => {},
+        _ => { fail drawing_error("it is not a TrueType font") },
+    }
+    let count = tt_u16(b,4)
+    if 12+16*count > b.len() { fail drawing_error("its list of tables runs past the end of the file") }
+    let tables: Map<u32,TtTable> = Map.new()
+    for i in 0..count {
+        let p = 12+16*i
+        let tag = std.bytes.load_u32_be(b,p)
+        if !tables.contains(tag) {
+            tables.insert(tag,TtTable { at: tt_u32(b,p+8), length: tt_u32(b,p+12), present: true })
+        }
+    }
+    tables
+}
+
+// Validate only the tables being consumed. An invalid unused entry or a
+// duplicate after the first occurrence has no bearing on the font program.
+priv fn tt_table(tables: Map<u32,TtTable>, size: u64, tag: str, least: u64 = 0,
+    optional: bool = false) -> TtTable fails { DrawingError } {
+    let .Some(t) = tables.get_cloned(tt_tag(tag)) else {
+        if optional { return TtTable {} }
+        fail drawing_error("it has no table $tag")
+    }
+    if t.at+t.length > size { fail drawing_error("its table $tag runs past the end of the file") }
+    if t.length < least { fail drawing_error("its table $tag is too short") }
+    t
+}
+
+priv fn tt_embedding(bits: u64) fails { DrawingError } {
+    if bits&2 != 0 && bits&12 == 0 { fail drawing_error("its licence restricts it from being embedded") }
+    if bits&512 != 0 { fail drawing_error("its licence lets it be embedded as bitmaps alone") }
+    if bits&256 != 0 { fail drawing_error("its licence forbids a subset of it") }
+}
+
+/// Read from memory. The returned face owns a copy so the caller may
+/// release or reuse the input immediately after validation.
+pub fn truetype_read(input: [u8]) -> TrueType fails { DrawingError } {
+    let size = input.len()
+    let tables = tt_directory(input)?
+    let head = tt_table(tables,size,"head",54)?.at
+    let em = tt_u16(input,head+18)
+    if em < 16 || em > 16384 { fail drawing_error("its em of $em units is not one TrueType allows") }
+    let form = tt_u16(input,head+50)
+    if form > 1 { fail drawing_error("its table head names no known form of glyph offsets") }
+    let hhea = tt_table(tables,size,"hhea",36)?.at
+    let maxp = tt_table(tables,size,"maxp",6)?
+    let glyphs = tt_u16(input,maxp.at+4)
+    if glyphs == 0 { fail drawing_error("it has no glyph") }
+    let metrics = tt_u16(input,hhea+34)
+    if metrics == 0 || metrics > glyphs {
+        fail drawing_error("its table hhea counts more metrics than it has glyphs, or none")
+    }
+    let hmtx = tt_table(tables,size,"hmtx",2*(metrics+glyphs))?.at
+    let loca = tt_table(tables,size,"loca",(glyphs+1)*(2+2*form))?.at
+    let glyf = tt_table(tables,size,"glyf")?
+    let hints = [tt_table(tables,size,"cvt ",0,true)?,tt_table(tables,size,"fpgm",0,true)?,tt_table(tables,size,"prep",0,true)?]
+    let components: Vec<u64> = []
+    let positions = tt_positions(input,loca,form,glyf,glyphs,mut components)?
+    tt_depth(input,positions,components)?
+
+    let os = tt_table(tables,size,"OS/2",0,true)?
+    if os.length >= 10 { tt_embedding(tt_u16(input,os.at+8))? }
+    let post = tt_table(tables,size,"post",0,true)?
+    let italic_angle = if post.length >= 8 { std.bytes.load_i32_be(input,post.at+4).to_f64()/65536.0 } else { 0.0 }
+    let cmap = tt_map(input,tt_table(tables,size,"cmap",4)?)?
+    let (family,name) = tt_names(input,tt_table(tables,size,"name",0,true)?)
+    let regular = os.length >= 64 && tt_u16(input,os.at+62)&0x61 == 0x40 &&
+        tt_u16(input,head+44)&3 == 0 && italic_angle == 0.0 && !tables.contains(tt_tag("fvar"))
+    let stated = if os.length >= 90 && tt_u16(input,os.at) >= 2 { tt_signed(input,os.at+88) } else { 0.0 }
+    let data = std.bytes.Bytes.with_capacity(size)
+    data.push_bytes(input)
+    TrueType { name: move name, family: move family, units_per_em: em.to_f64(), box: tt_box(input,head+36),
+        ascent: tt_signed(input,hhea+4), descent: tt_signed(input,hhea+6), italic_angle, regular,
+        win_descent: if os.length >= 78 { .Some(tt_u16(input,os.at+76).to_f64()) } else { .None },
+        cap_height: if stated > 0.0 { .Some(stated/em.to_f64()) } else { .None },
+        data: move data, head,hhea,hmtx,maxp,metrics,glyphs,hints,cmap,positions: move positions,components: move components }
+}
+
+priv fn tt_metric(font: TrueType, g: u64) -> u64 {
+    font.hmtx+4*std.num.min(g,font.metrics-1)
+}
+
+pub fn TrueType.advance(font: TrueType, g: u64) -> f64 {
+    if g >= font.glyphs { return 0.0 }
+    tt_u16(font.data,tt_metric(font,g)).to_f64()
+}
+
+pub fn TrueType.ink(font: TrueType, g: u64) -> Option<[f64; 4]> {
+    if g == 0 || g >= font.glyphs || font.positions[g].start == font.positions[g+1].start { return .None }
+    .Some(tt_box(font.data,font.positions[g].start+2))
+}

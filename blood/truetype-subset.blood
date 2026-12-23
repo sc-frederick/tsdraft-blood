@@ -1,0 +1,146 @@
+namespace tsdraft
+
+// Each checksummed table has already received its zero padding. The
+// TrueType checksum is a sum modulo 2^32 of unsigned big-endian words.
+@overflow(wrap)
+priv fn tt_sum(bytes: [u8]) -> u32 {
+    let sum: u32 = 0
+    for i in 0..bytes.len()/4 { sum += std.bytes.load_u32_be(bytes,4*i) }
+    sum
+}
+
+@overflow(wrap)
+priv fn tt_adjustment(sum: u32) -> u32 { 0xb1b0afba-sum }
+
+priv fn tt_align(n: u64) -> u64 { (n+3)/4*4 }
+
+priv struct TtProgram {
+    priv bytes: std.bytes.Bytes
+    priv entry: u64 = 12
+}
+
+priv fn TtProgram.close(mut file: TtProgram, tag: str, start: u64) {
+    let end = file.bytes.len()
+    let limit = tt_align(end)
+    file.bytes.resize(limit,0)
+    let sum = tt_sum(file.bytes.view_range(start,limit))
+    file.bytes.put_u32_be(file.entry,tt_tag(tag))
+    file.bytes.put_u32_be(file.entry+4,sum)
+    file.bytes.put_u32_be(file.entry+8,start.to_u32())
+    file.bytes.put_u32_be(file.entry+12,(end-start).to_u32())
+    file.entry += 16
+}
+
+priv fn TtProgram.hint(mut file: TtProgram, tag: str, source: [u8], table: TtTable) {
+    if !table.present { return }
+    let start = file.bytes.len()
+    file.bytes.push_bytes(source[table.at..table.at+table.length])
+    file.close(tag,start)
+}
+
+priv fn tt_program(font: TrueType, order: [u64], offsets: [u64]) -> TtProgram fails { DrawingError } {
+    let count: u64 = 6
+    let payload = offsets[order.len()]+56+36+4*order.len()+4*offsets.len()+tt_align(font.maxp.length)
+    for table in font.hints {
+        if table.present { count += 1; payload += tt_align(table.length) }
+    }
+    let start = 12+16*count
+    if start+payload > 0xffffffff { fail drawing_error("TrueType subset exceeds 32-bit table offsets") }
+    let buf = std.bytes.Bytes.with_capacity(start+payload)
+    buf.resize(start,0)
+    buf.put_u32_be(0,0x00010000)
+    buf.put_u16_be(4,count.to_u16())
+    // Six mandatory tables and up to three optional hint tables.
+    let power: u64 = if count < 8 { 4 } else { 8 }
+    buf.put_u16_be(6,(power*16).to_u16())
+    buf.put_u16_be(8,if power == 4 { 2 } else { 3 })
+    buf.put_u16_be(10,((count-power)*16).to_u16())
+    TtProgram { bytes: move buf }
+}
+
+priv fn tt_copy_glyphs(mut out: std.bytes.Bytes, font: TrueType, order: [u64], index: [u64]) {
+    for g in order {
+        let start = out.len()
+        let cur = font.positions[g]
+        let next = font.positions[g+1]
+        out.push_bytes(font.data.view_range(cur.start,next.start))
+        for j in cur.first..next.first {
+            let p = font.components[j]
+            let child = tt_u16(font.data,p)
+            out.put_u16_be(start+p-cur.start,index[child].to_u16())
+        }
+        out.resize(tt_align(out.len()),0)
+    }
+}
+
+// Directory order is lexicographic. Checksums are computed before the
+// adjustment in head, which balances the final sum of the whole file.
+priv fn tt_write(font: TrueType, order: [u64], index: [u64], offsets: [u64]) -> std.bytes.Bytes fails { DrawingError } {
+    let file = tt_program(font,order,offsets)?
+    let src = font.data.view_of()
+    file.hint("cvt ",src,font.hints[0])
+    file.hint("fpgm",src,font.hints[1])
+    let glyf = file.bytes.len()
+    tt_copy_glyphs(mut file.bytes,font,order,index)
+    file.close("glyf",glyf)
+    let head = file.bytes.len()
+    file.bytes.push_bytes(src[font.head..font.head+54])
+    file.bytes.put_u32_be(head+8,0)
+    file.bytes.put_u16_be(head+50,1)
+    file.close("head",head)
+    let hhea = file.bytes.len()
+    file.bytes.push_bytes(src[font.hhea..font.hhea+36])
+    file.bytes.put_u16_be(hhea+34,order.len().to_u16())
+    file.close("hhea",hhea)
+    let hmtx = file.bytes.len()
+    for g in order {
+        let advance = tt_metric(font,g)
+        let bearing = if g < font.metrics { advance+2 } else { font.hmtx+2*(font.metrics+g) }
+        file.bytes.push_u16_be(std.bytes.load_u16_be(src,advance))
+        file.bytes.push_u16_be(std.bytes.load_u16_be(src,bearing))
+    }
+    file.close("hmtx",hmtx)
+    let loca = file.bytes.len()
+    for pos in offsets { file.bytes.push_u32_be(pos.to_u32()) }
+    file.close("loca",loca)
+    let maxp = file.bytes.len()
+    file.bytes.push_bytes(src[font.maxp.at..font.maxp.at+font.maxp.length])
+    file.bytes.put_u16_be(maxp+4,order.len().to_u16())
+    file.close("maxp",maxp)
+    file.hint("prep",src,font.hints[2])
+    let adjustment = tt_adjustment(tt_sum(file.bytes))
+    file.bytes.put_u32_be(head+8,adjustment)
+    move file.bytes
+}
+
+/// Make a PDF font program. Requested glyphs retain their order starting
+/// with glyph zero. Append missing composite components in discovery order.
+pub fn TrueType.subset(font: TrueType, wanted: [u64]) -> std.bytes.Bytes fails { DrawingError } {
+    if wanted.is_empty() || wanted[0] != 0 { fail drawing_error("A subset starts with glyph 0") }
+    let index = Vec.filled(font.glyphs,font.glyphs)
+    let order: Vec<u64> = Vec.with_capacity(std.num.min(font.glyphs,wanted.len()))
+    for g in wanted {
+        if g >= font.glyphs || index[g] != font.glyphs {
+            fail drawing_error("A subset cannot hold glyph $g of a font of ${font.glyphs} glyphs")
+        }
+        index[g] = order.len()
+        order.push(g)
+    }
+    let offsets: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < order.len() {
+        let g = order[i]
+        let cur = font.positions[g]
+        let next = font.positions[g+1]
+        let end = offsets[i]+tt_align(next.start-cur.start)
+        offsets.push(end)
+        for j in cur.first..next.first {
+            let part = tt_u16(font.data,font.components[j])
+            if index[part] != font.glyphs { continue }
+            index[part] = order.len()
+            order.push(part)
+        }
+        i += 1
+    }
+    tt_write(font,order,index,offsets)?
+}
