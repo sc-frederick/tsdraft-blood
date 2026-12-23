@@ -398,6 +398,39 @@ async function modules() {
       assert.ok(latest.ok, JSON.stringify(latest.error));
       assert.match(latest.log, /radius 4/);
       assert.notEqual(await (await get(latest.outputs.svg)).text(), svg);
+      const library = new URL("../src/index.ts", import.meta.url).href;
+      save(
+        "geometry.ts",
+        [
+          "import {createDrawing} from " + JSON.stringify(library) + ";",
+          'const d = createDrawing({ units: "in" });',
+          "d.line([0,0], [2,3]);",
+          'd.layout("A-01", {paper: "ANSI B"}, sheet => {',
+          "  d.circle([3,3], 1);",
+          "  sheet.viewport([1,1], 8,5, {center: [0,0], ratio: 1});",
+          "});",
+          "export default d.build();",
+        ].join("\n"),
+      );
+      const located = await state(base, latest.build);
+      assert.ok(located.ok, JSON.stringify(located.error));
+
+      const calls = {
+        session: located.session,
+        build: located.build,
+        entities: ["geometry.ts:3:3"],
+        layouts: [{ name: "A-01", entities: ["geometry.ts:5:5"], viewports: ["geometry.ts:6:9"] }],
+        sheets: [{ name: "A-01", layout: 0 }],
+      };
+
+      const query = base + "/calls.json?build=" + located.build;
+      assert.deepEqual(await (await get(query)).json(), calls);
+      save("geometry.ts", 'throw new Error("lost edit");export default {};');
+      const problem = await state(base, located.build);
+      assert.equal(problem.ok, false);
+      assert.equal(problem.shownBuild, located.build);
+      assert.deepEqual(await (await get(query)).json(), calls);
+      await get(base + "/calls.json?build=" + problem.build, 409);
     },
     binary,
     { PATH: dirname(process.execPath) },

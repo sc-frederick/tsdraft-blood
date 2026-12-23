@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -31,9 +32,9 @@ function stamp(path) {
   return [path, `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}:${realpathSync.native(path)}`];
 }
 
-function run(entry) {
-  const result = spawnSync(process.execPath, ["--max-old-space-size=512", host, entry], {
-    cwd: root,
+function run(entry, args = [], cwd = root) {
+  const result = spawnSync(process.execPath, ["--max-old-space-size=512", host, entry, ...args], {
+    cwd,
     encoding: "utf8",
     timeout: 15000,
     maxBuffer: 64 * 1024 * 1024,
@@ -55,6 +56,94 @@ function reject(code, reason) {
   assert.match(reply.error, reason);
 
   return reply;
+}
+
+function checkCalls() {
+  // Never seek a package on the project's behalf, even if import.meta.resolve
+  // named it. Nor should another module's callOf serve as the library's.
+  const folder = join(root, "node_modules/tsdraft");
+  mkdirSync(folder);
+  file("node_modules/tsdraft/package.json", '{"type":"module","exports":"./index.js"}');
+  file("node_modules/tsdraft/index.js", "process.exit(17)");
+
+  const plain = file(
+    "plain.mjs",
+    [
+      'import.meta.resolve("tsdraft");',
+      "export function callOf() { process.exit(18); }",
+      "export default " + source + ";",
+    ].join("\n"),
+  );
+
+  assert.equal(run(plain, ["--calls"]).calls, undefined);
+  rmSync(folder, { recursive: true });
+
+  const library = new URL("../src/index.ts", import.meta.url).href;
+
+  const author = (name) =>
+    file(
+      "drawing #β.ts",
+      [
+        "import {createDrawing} from " + JSON.stringify(name) + ";",
+        'const d = createDrawing({ units: "in" });',
+        "d.line([0,0], [2,3]);",
+        'd.layout("A-01", {paper: "ANSI B"}, sheet => {',
+        "  d.circle([3,3], 1);",
+        "  sheet.viewport([1,1], 8,5, {center: [0,0], ratio: 1});",
+        "});",
+        "export default () => d.build();",
+      ].join("\n"),
+    );
+
+  const expected = (path) => ({
+    entities: [path + ":3:3"],
+    layouts: [{ name: "A-01", entities: [path + ":5:5"], viewports: [path + ":6:9"] }],
+  });
+
+  const entry = author(library);
+  const regular = run(entry);
+  const dev = run(entry, ["--calls"]);
+  assert.ok(!regular.error, regular.error);
+  assert.ok(!dev.error, dev.error);
+  assert.equal(regular.calls, undefined);
+  assert.deepEqual(dev.calls, expected("drawing #β.ts"));
+  assert.deepEqual(dev.drawing, regular.drawing);
+  assert.deepEqual(dev.files, regular.files);
+
+  if (existsSync(new URL("../dist/index.js", import.meta.url))) {
+    symlinkSync(join(import.meta.dirname, ".."), folder, "junction");
+    const outside = join(root, "project");
+    mkdirSync(outside);
+    const built = run(author("tsdraft"), ["--calls"], outside);
+    assert.ok(!built.error, built.error);
+    assert.deepEqual(built.calls, expected(entry));
+  }
+
+  const imported = "import " + JSON.stringify(library) + ";\n";
+
+  const malformed = file(
+    "shape.ts",
+    imported +
+      'Object.defineProperty(Number.prototype,"entities",{get(){process.exit(20)}});\n' +
+      "export default { ..." +
+      source +
+      ", entities:[null,42,{}], layouts:[4,{name:8,entities:3,viewports:[{}]}] };",
+  );
+
+  assert.deepEqual(run(malformed, ["--calls"]).calls, {
+    entities: [null, null, null],
+    layouts: [
+      { name: "", entities: [], viewports: [] },
+      { name: "", entities: [], viewports: [null] },
+    ],
+  });
+
+  const accessor = file(
+    "getter.ts",
+    imported + "export default { ..." + source + ", layouts:[{get name(){process.exit(19)}}] };",
+  );
+
+  assert.match(run(accessor, ["--calls"]).error, /data fields/);
 }
 
 try {
@@ -195,8 +284,9 @@ try {
   );
 
   assert.ok(long.files.length < 1200);
+  checkCalls();
   console.log(
-    "Drawing module exports, dependency versions, log capture, failures and limits passed.",
+    "Drawing module exports, call sites, dependency versions, log capture, failures and limits passed.",
   );
 } finally {
   rmSync(root, { recursive: true, force: true });

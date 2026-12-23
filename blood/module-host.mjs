@@ -3,7 +3,7 @@
 import { fork } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import { isFunction, isNumber, isObject, isString } from "../cli/src/guards.ts";
@@ -23,7 +23,9 @@ function version(path) {
 
 // Observe both the spelling followed by resolve (even if missing) and the file
 // read by load. A second version in the same build tells dev to rebuild again.
-function trackImports() {
+function trackImports(entries) {
+  const named = entries && new Set();
+  const indexes = entries && new Set();
   const seen = new Map();
   let count = 0;
   let bytes = 0;
@@ -49,14 +51,45 @@ function trackImports() {
 
   registerHooks({
     resolve(specifier, context, next) {
+      // Reuse the exact loaded URL, even if the path or a symlink changed since.
+      if (entries?.has(specifier) && context.parentURL === import.meta.url) {
+        return { url: specifier, shortCircuit: true };
+      }
+
       if (/^(\.{0,2}\/|file:)/.test(specifier) && context.parentURL?.startsWith("file:")) {
         track(fileURLToPath(new URL(specifier, context.parentURL)));
       }
 
-      return next(specifier, context);
+      const result = next(specifier, context);
+
+      if (entries) {
+        if (specifier === "tsdraft") named.add(result.url);
+
+        // A source checkout or an aliased package also exposes callOf from
+        // the sibling callsite module. Don't probe every imported index file.
+        if (indexes.has(context.parentURL) && /^\.\/callsite\.[jt]s$/.test(specifier)) {
+          entries.add(context.parentURL);
+        }
+      }
+
+      return result;
     },
     load(url, context, next) {
-      if (url.startsWith("file:")) track(fileURLToPath(url));
+      if (url.startsWith("file:")) {
+        const path = fileURLToPath(url);
+        track(path);
+
+        if (entries) {
+          if (named.has(url)) entries.add(url);
+
+          if (
+            path.endsWith(sep + "src" + sep + "index.ts") ||
+            path.endsWith(sep + "dist" + sep + "index.js")
+          ) {
+            indexes.add(url);
+          }
+        }
+      }
 
       return next(url, context);
     },
@@ -68,10 +101,111 @@ function trackImports() {
   };
 }
 
+// The builder keeps records in a WeakMap keyed by the original arrays. Use
+// only the library instances already in this drawing's module graph.
+async function callReaders(entries) {
+  const readers = new Set();
+
+  for (const url of entries) {
+    try {
+      const library = await import(url);
+      const read = Object.getOwnPropertyDescriptor(library, "callOf")?.value;
+
+      if (isFunction(read)) readers.add(read);
+    } catch {
+      // An optional library that failed to load cannot provide calls.
+    }
+  }
+
+  return readers;
+}
+
+// Stream the table into the same bounded encoder as the drawing. Each list
+// keeps its original indices. A missing stack or unreadable frame leaves null.
+function writeCalls(model, readers, root, append, quote) {
+  const files = new Map();
+
+  function own(value, key) {
+    if (!isObject(value) || types.isProxy(value)) return undefined;
+
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
+  }
+
+  function location(list, index) {
+    if (!isObject(list[index])) return null;
+
+    for (const read of readers) {
+      try {
+        const call = read(list, index);
+
+        if (call === undefined) continue;
+        const file = own(call, "file");
+        const line = own(call, "line");
+        const column = own(call, "column");
+
+        if (!isString(file) || !Number.isSafeInteger(line) || !Number.isSafeInteger(column))
+          continue;
+        let name = files.get(file);
+
+        if (name === undefined) {
+          const path = file.startsWith("file://") ? fileURLToPath(file) : file;
+          const from = relative(root, path);
+          name = from === ".." || from.startsWith(".." + sep) || isAbsolute(from) ? path : from;
+          files.set(file, name);
+        }
+
+        return name + ":" + line + ":" + column;
+      } catch {
+        // A stack formatter may throw. Try the next copy of the library.
+      }
+    }
+
+    return null;
+  }
+
+  function calls(list) {
+    append("[");
+
+    if (Array.isArray(list)) {
+      for (let i = 0; i < list.length; i++) {
+        if (i) append(",");
+        const at = location(list, i);
+
+        if (at === null) append("null");
+        else quote(at);
+      }
+    }
+
+    append("]");
+  }
+
+  append(',"calls":{"entities":');
+  calls(own(model, "entities"));
+  append(',"layouts":[');
+  const listed = own(model, "layouts");
+  const layouts = Array.isArray(listed) ? listed : [];
+
+  for (let i = 0; i < layouts.length; i++) {
+    if (i) append(",");
+    const layout = layouts[i];
+    const name = own(layout, "name");
+
+    append('{"name":');
+    quote(isString(name) ? name : "");
+    append(',"entities":');
+    calls(own(layout, "entities"));
+    append(',"viewports":');
+    calls(own(layout, "viewports"));
+    append("}");
+  }
+
+  append("]}");
+}
+
 // Serialize only plain data. JSON.stringify on an object would call toJSON before
 // even a replacer could reject it, and would change -0, non-finite numbers and holes.
 // Bound the expanded bytes as we go, including repeated references to the same object.
-function encode(data) {
+function encode(data, readers, root) {
   const open = new Set();
   const chunks = [];
   let pending = "";
@@ -163,6 +297,12 @@ function encode(data) {
     }
 
     if (array && count !== value.length) throw new Error(path + " must be a dense array");
+
+    // Only consult the drawing after every field has passed the data checks.
+    if (value === data && readers?.size && drawing(data.drawing)) {
+      writeCalls(data.drawing, readers, root, append, quote);
+    }
+
     append(array ? "]" : "}");
     open.delete(value);
   }
@@ -213,8 +353,12 @@ function builder(value) {
   return false;
 }
 
-async function load(path) {
-  const check = trackImports();
+async function load(path, calls) {
+  const entries = calls ? new Set() : undefined;
+  const root = calls ? process.cwd() : undefined;
+
+  if (calls) globalThis.TSDRAFT_RECORD_CALLS = true;
+  const check = trackImports(entries);
   const module = await import(pathToFileURL(path).href);
 
   if (!("default" in module)) throw new Error("The file has no default export. Export d.build()");
@@ -227,7 +371,8 @@ async function load(path) {
   }
 
   const { xrefs, standard, intent } = module;
-  const body = encode({ drawing: value, xrefs, standard, intent });
+  const readers = entries?.size ? await callReaders(entries) : undefined;
+  const body = encode({ drawing: value, xrefs, standard, intent }, readers, root);
 
   if (!drawing(value))
     throw new Error("The default export must be a Drawing, or a function that returns one");
@@ -250,11 +395,11 @@ function describe(error) {
   );
 }
 
-async function run(path) {
+async function run(path, calls) {
   let result;
 
   try {
-    result = { body: await load(path) };
+    result = { body: await load(path, calls) };
   } catch (error) {
     result = { error: describe(error) };
   }
@@ -268,10 +413,14 @@ async function run(path) {
   process.send({ cmd: "tsdraft-result", ...result }, () => process.exit(process.exitCode ?? 0));
 }
 
-function host(path) {
+function host(path, calls) {
   // Worker threads share descriptors, so writes via fs or native code could
   // land in the JSON. Only this process has the real stdout.
-  const child = fork(import.meta.filename, [path, "--worker"], {
+  const args = [path, "--worker"];
+
+  if (calls) args.push("--calls");
+
+  const child = fork(import.meta.filename, args, {
     serialization: "advanced",
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
@@ -326,5 +475,6 @@ function host(path) {
   });
 }
 
-if (process.argv[3] === "--worker" && process.send) await run(process.argv[2]);
-else host(process.argv[2]);
+if (process.argv[3] === "--worker" && process.send)
+  await run(process.argv[2], process.argv[4] === "--calls");
+else host(process.argv[2], process.argv[3] === "--calls");
