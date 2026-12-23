@@ -8,17 +8,23 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  addedBlocks,
   checkEditedCopy,
   createDrawing,
   dxfEditor,
   dwgEditor,
   editDrawing,
+  editedRead,
+  readDXF,
+  readDWG,
   lintEdit,
   toDXF,
   toDWG,
 } from "../src/index.ts";
 import { isString } from "../src/guards.ts";
 import permit from "../examples/plan-set/set.ts";
+import { frameFile, linkedFrame, frameData } from "../test/ole-drawing.ts";
+import { withArrays, withFrame } from "./check-import-dwg-fields.mjs";
 import { editHash } from "../cli/src/edit-hash.ts";
 
 const driver = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/write-check"));
@@ -319,6 +325,102 @@ async function scoped(format, editor, bytes) {
   );
 }
 
+// A job keeps all four byte checks. Only the responsibility for the
+// external sheets and workbooks moves to the caller.
+async function job(format, editor, bytes) {
+  const only = { layouts: ["Plan"] };
+  const read = await editor.read(bytes, only, undefined, true);
+  const line = read.model.entities[0].handle;
+  const file = "closed/source." + format;
+  const source = { file, name: "Detail", sha256: read.sha256, only, sheets: ["closed/host.dxf"] };
+  const frame = { file: "closed/book.dwg", handle: "00A", status: "stale", note: "Refresh totals" };
+  const action = { ...source, format: 0, statements: [move(line)], workbooks: [frame] };
+  const edited = await compareWrite("job-" + format, editor, bytes, read, action);
+  const before = await sheetRead(format, bytes, {});
+  const after = await sheetRead(format, edited, action);
+  assert.equal(after.only, undefined);
+  assert.equal(after.layouts.length, 2);
+  assert.ok(after.layouts.every((l) => l.entities.length > 0));
+  assert.deepEqual(after.layouts[1], before.layouts[1]);
+  assert.notDeepEqual(after.model.entities[0], before.model.entities[0]);
+  assert.equal(after.sha256, digest(edited));
+  run(format, bytes, action, undefined, undefined, /external sheet/);
+
+  function reject(plan, why) {
+    run("job-" + format, bytes, plan, undefined, undefined, why);
+  }
+
+  reject({ ...action, sha256: "0".repeat(64) }, /changed after/);
+  reject({ ...action, workbooks: [frame, { ...frame, handle: "a" }] }, /same workbook frame/);
+  reject({ ...action, workbooks: [{ ...frame, note: "  " }] }, /stale workbook/);
+  reject({ ...action, sheets: [false] }, /sheet is not a path/);
+  reject({ ...action, statements: [erase(before.layouts[1].entities[0].handle)] }, /edit-missing/);
+  reject({ ...action, only: { layouts: ["Unknown"] } }, /layout/);
+  reject(JSON.stringify(action).replace('"sheets":', '"sheets":[],"sheets":'), /key twice/);
+
+  const added = editDrawing(source, (e) =>
+    e.model((m) => {
+      m.block("DetailMark", {}, () => m.line([0, 0], [1, 0]));
+      m.insert("DetailMark", [3, 3]);
+    }),
+  ).build(read);
+
+  const blocks = addedBlocks(read, editedRead(read, added));
+  assert.equal(blocks.length, 1);
+
+  // The native DWG writer cannot create block definitions yet. A proof
+  // can still read the exact copy produced by the reference editor.
+  if (format === "dwg") reject(added, /Unsupported DWG edit field blocks/);
+
+  const marked =
+    format === "dwg"
+      ? editor.edit(bytes, added, read)
+      : await compareWrite("job-" + format, editor, bytes, read, added);
+
+  await sheetRead(format, marked, added, blocks);
+}
+
+async function sheetRead(format, bytes, edit, blocks) {
+  const reader = format === "dxf" ? readDXF : readDWG;
+
+  const expected = await reader(bytes, {
+    geometry: true,
+    oleObjects: true,
+    olePictures: true,
+    blocks,
+  });
+
+  const actual = run("sheet-" + format, bytes, edit);
+  assert.deepEqual(actual, JSON.parse(JSON.stringify(expected)));
+  verified++;
+
+  return actual;
+}
+
+async function proofReads() {
+  for (const data of [frameData(), linkedFrame("C:/Reports/Loads.xlsx", true)]) {
+    await sheetRead("dxf", new TextEncoder().encode(frameFile(data)), {});
+    await sheetRead("dwg", withFrame(data), {});
+  }
+
+  // A block can overflow the shared geometry budget yet fit in the
+  // independent block budget. A missing model entity cannot be recovered.
+  const array = "0\nINSERT\n2\nDETAIL\n70\n1000\n71\n350\n44\n1\n45\n1\n";
+
+  const blocks = ["A", "B"]
+    .map((h) => "0\nBLOCK\n330\n" + h + "\n2\nPART" + h + "\n" + array + "0\nENDBLK\n")
+    .join("");
+
+  const file =
+    "0\nSECTION\n2\nBLOCKS\n" +
+    blocks +
+    "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nPARTB\n0\nENDSEC\n0\nEOF\n";
+
+  await sheetRead("dxf", new TextEncoder().encode(file), {}, ["B"]);
+  run("sheet-dwg", withArrays(), {}, undefined, undefined, /complete geometry/);
+  run("sheet-dxf", file, [], undefined, undefined, /Expected an edit/);
+}
+
 function withLayouts() {
   const d = createDrawing({ units: "in" });
   d.line([2, 3], [4, 4]);
@@ -382,14 +484,15 @@ function guardedDrawings() {
     ["dxf", new TextEncoder().encode(toDXF(withRef))],
     ["dwg", toDWG(withRef)],
   ]) {
-    run(
-      fmt,
-      file,
-      { format: 0, file: "xref." + fmt, name: "R1", sha256: digest(file), statements: [repath] },
-      undefined,
-      undefined,
-      /cannot check a new xref path/,
-    );
+    for (const mode of [fmt, "job-" + fmt])
+      run(
+        mode,
+        file,
+        { format: 0, file: "xref." + fmt, name: "R1", sha256: digest(file), statements: [repath] },
+        undefined,
+        undefined,
+        /cannot check a new xref path/,
+      );
   }
 
   const old = createDrawing({ dxf: "R12" }).line([0, 0], [1, 2]).build();
@@ -415,6 +518,9 @@ try {
   const layouts = withLayouts();
   await scoped("dxf", dxfEditor, new TextEncoder().encode(toDXF(layouts)));
   await scoped("dwg", dwgEditor, toDWG(layouts));
+  await job("dxf", dxfEditor, new TextEncoder().encode(toDXF(layouts)));
+  await job("dwg", dwgEditor, toDWG(layouts));
+  await proofReads();
   guardedDrawings();
   await screeningLimit();
   await permitSheet("dxf", dxfEditor, new TextEncoder().encode(toDXF(permit)));
