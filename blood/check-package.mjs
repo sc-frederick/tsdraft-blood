@@ -34,6 +34,7 @@ try {
     "--omit=optional",
     tarball,
   );
+  assert.match(read("node_modules/tsdraft/blood/THIRD-PARTY-NOTICES.txt"), /Sun Microsystems/);
   const manifest = JSON.parse(read("node_modules/tsdraft/package.json"));
   const original = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   assert.equal(manifest.private, true);

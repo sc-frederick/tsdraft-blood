@@ -59,6 +59,7 @@ async function addEngine(stage) {
   const dir = join(stage, "blood");
   const binary = join(dir, "tsdraft.wasm");
   copyFileSync(join(output, "tsdraft.wasm"), binary);
+  copyFileSync(join(blood, "THIRD-PARTY-NOTICES.txt"), join(dir, "THIRD-PARTY-NOTICES.txt"));
 
   // Validate the staged imports and Wasm symbols before packing. Discover the
   // overrides by identity so adding an adapter needs no second export list.

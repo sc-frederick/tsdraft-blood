@@ -46,6 +46,7 @@ export function checkPage(engine) {
     '<g transform="matrix(2 0 1 2 .5 .25)"><ellipse cx=".5" cy=".5" rx="8" ry="2" stroke="#ff0000"/></g>',
     '<g data-layer="B" fill="#789abc" stroke="#000000"><path fill-rule="evenodd" d="M 1 1 C 0 2 -1 1 0 3 L 4 2 Z"/></g>',
     '<g data-leader="1&quot; DIA&#10;TYP">' + line + "</g>",
+    '<path d="M .934828 -.234729 A .419207 .458426 222.8054 1 0 -.491715 .888062" stroke="#123456"/>',
     '<circle cx="1" cy="3" r=".5" stroke="currentColor" data-thinnest=""/>',
     '<g data-layer="B">' + line + text("Arial", "?✔") + "</g>",
   ].map(picture);
