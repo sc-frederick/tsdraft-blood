@@ -1,7 +1,14 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
-import { writeDwg } from "../src/write/dwg/writer.ts";
+import { toDXFR2018 } from "./dxf-r2018.mjs";
+import { toSVG } from "./render.mjs";
+import { toDWG } from "./container.mjs";
+import { readDXF } from "./dxf-read.mjs";
+import { curvesAPI } from "./curves.mjs";
+import { objectReader } from "./object-read.mjs";
+import { geometryAPI } from "./geometry.mjs";
+import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
 import { pdfAssembly } from "./pdf.mjs";
@@ -15,6 +22,18 @@ export const symbols = [
   "tsdraft_decompress_page",
   "tsdraft_decompress_stored",
   "tsdraft_dxf_r12",
+  "tsdraft_drawing_r12",
+  "tsdraft_geometry",
+  "tsdraft_curves",
+  "tsdraft_object_read",
+  "tsdraft_measure",
+  "tsdraft_container",
+  "tsdraft_sections",
+  "tsdraft_objects",
+  "tsdraft_svg_parse",
+  "tsdraft_dxf_read",
+  "tsdraft_render",
+  "tsdraft_dxf_r2018",
   "tsdraft_pdf",
 ];
 
@@ -56,33 +75,50 @@ export function createEngine(call) {
   }
 
   function r12(drawing) {
-    return toDXFR12(drawing, (input, size) => call("tsdraft_dxf_r12", input, size));
+    return toDXFR12(drawing, call);
+  }
+
+  function render(drawing, options) {
+    return toSVG(drawing, options, call);
   }
 
   function assembly() {
-    return pdfAssembly((input, size) => call("tsdraft_pdf", input, size));
+    return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call);
   }
 
   return {
     ...tsdraft,
+    ...geometryAPI(call),
+    ...curvesAPI(call),
+    ...measureAPI(call),
     compressPage,
     decompressPage,
     toDWG(drawing) {
-      return writeDwg(drawing, { compressPage });
+      return toDWG(drawing, call);
     },
     async readDWG(input, options) {
-      const { read } = await readDWGDocument(input, options, undefined, storedPage);
+      const { read } = await readDWGDocument(
+        input,
+        options,
+        undefined,
+        storedPage,
+        objectReader(call),
+      );
 
       return read;
     },
+    readDXF(input, options) {
+      return readDXF(input, options, call);
+    },
+    toSVG: render,
     toDXFR12: r12,
     toDXF(drawing, options = {}) {
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : tsdraft.toDXF(drawing, options);
+      return version === "R12" ? r12(drawing) : toDXFR2018(drawing, options, call);
     },
     toPDF(drawing, options = {}) {
-      return plotPDF(drawing, options, assembly());
+      return plotPDF(drawing, options, assembly(), render);
     },
     svgToPDF(pictures, options = {}) {
       return plotPictures(pictures, options, assembly());

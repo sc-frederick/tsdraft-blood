@@ -1,0 +1,319 @@
+// The polyline box includes both the original points and the shape drawn at
+// the written coordinates. Keep only adjacent bands and the first for closure.
+// Each join reads the square corners, including on a very short middle side.
+namespace tsdraft
+
+@derive(Copy)
+priv struct GeoPoint {
+    priv x: f64
+    priv y: f64
+}
+
+@derive(Copy)
+priv struct GeoBox {
+    priv low: GeoPoint
+    priv high: GeoPoint
+}
+
+priv fn GeoBox.include(mut box: GeoBox, p: GeoPoint) {
+    if p.x < box.low.x { box.low.x = p.x }
+    if p.y < box.low.y { box.low.y = p.y }
+    if p.x > box.high.x { box.high.x = p.x }
+    if p.y > box.high.y { box.high.y = p.y }
+}
+
+priv fn GeoPoint.minus(a: GeoPoint, b: GeoPoint) -> GeoPoint {
+    GeoPoint { x: a.x - b.x, y: a.y - b.y }
+}
+
+priv fn GeoPoint.offset(p: GeoPoint, d: GeoPoint, distance: f64) -> GeoPoint {
+    GeoPoint { x: p.x + d.x * distance, y: p.y + d.y * distance }
+}
+
+priv fn GeoPoint.cross(a: GeoPoint, b: GeoPoint) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn GeoPoint.dot(a: GeoPoint, b: GeoPoint) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+priv fn GeoPoint.length(p: GeoPoint) -> f64 {
+    // Scale both components before squaring, as in JS Math.hypot(x, y).
+    let scale = if p.x.abs() > p.y.abs() { p.x.abs() } else { p.y.abs() }
+    if scale == 0.0 { return 0.0 }
+    let x = p.x / scale
+    let y = p.y / scale
+    (x * x + y * y).sqrt() * scale
+}
+
+priv fn GeoPoint.normal(d: GeoPoint, turn: f64) -> GeoPoint {
+    GeoPoint { x: -d.y * turn, y: d.x * turn }
+}
+
+// On the negative X side, retain the low part of pi in the subtraction.
+// A last-bit error in this angle is magnified by a shallow arc's radius.
+priv fn geo_angle(y: f64, x: f64) -> f64 {
+    if x >= 0.0 { return std.f64.atan2(y, x) }
+    let angle = (y / x).abs().atan()
+    std.f64.copysign(std.f64.PI - (angle - 1.2246467991473532e-16), y)
+}
+
+priv fn geo_direction(angle: f64) -> GeoPoint {
+    let (s, c) = angle.sin_cos()
+    GeoPoint { x: c, y: s }
+}
+
+priv struct GeoBand {
+    priv left_start: GeoPoint
+    priv right_start: GeoPoint
+    priv left_end: GeoPoint
+    priv right_end: GeoPoint
+    priv heading_start: GeoPoint
+    priv heading_end: GeoPoint
+    priv center: Option<GeoPoint>
+}
+
+// Bound the ends and each axis direction inside the sweep. For wide arcs
+// also bound both radii at the greater half width, even if one is negative.
+priv fn GeoBox.radial(mut box: GeoBox, center: GeoPoint, d: GeoPoint, radius: f64, most: f64) {
+    box.include(center.offset(d, radius))
+    if most > 0.0 {
+        box.include(center.offset(d, radius + most))
+        box.include(center.offset(d, radius - most))
+    }
+}
+
+priv fn GeoBox.side(mut box: GeoBox, a: GeoPoint, b: GeoPoint, bulge: f64, h0: f64, h1: f64) -> Option<GeoBand> {
+    let delta = b.minus(a)
+    let chord = delta.length()
+    if chord == 0.0 { return .None }
+    let most = if h0 > h1 { h0 } else { h1 }
+    if bulge == 0.0 {
+        if most == 0.0 { return .None }
+        let heading = GeoPoint { x: delta.x / chord, y: delta.y / chord }
+        let normal = heading.normal(1.0)
+        return .Some(GeoBand {
+            left_start: a.offset(normal, h0), right_start: a.offset(normal, -h0),
+            left_end: b.offset(normal, h1), right_end: b.offset(normal, -h1),
+            heading_start: heading, heading_end: heading, center: .None
+        })
+    }
+
+    let off = (1.0 / bulge - bulge) / 4.0
+    let center = GeoPoint {
+        x: (a.x + b.x) / 2.0 - delta.y * off,
+        y: (a.y + b.y) / 2.0 + delta.x * off
+    }
+    let size = bulge.abs()
+    let radius = (chord / 4.0) * (size + 1.0 / size)
+    let start = geo_angle(a.y - center.y, a.x - center.x)
+    let sweep = 4.0 * bulge.atan()
+    let end = start + sweep
+    let first = geo_direction(start)
+    let last = geo_direction(end)
+    box.radial(center, first, radius, most)
+    box.radial(center, last, radius, most)
+    let low = if sweep > 0.0 { start } else { end }
+    let high = if sweep > 0.0 { end } else { start }
+    let quarter = std.f64.PI / 2.0
+    let k = (low / quarter).ceil()
+    while k * quarter < high {
+        box.radial(center, geo_direction(k * quarter), radius, most)
+        k += 1.0
+    }
+    if most == 0.0 { return .None }
+    let turn = if sweep > 0.0 { 1.0 } else { -1.0 }
+    .Some(GeoBand {
+        left_start: center.offset(first, radius - turn * h0),
+        right_start: center.offset(first, radius + turn * h0),
+        left_end: center.offset(last, radius - turn * h1),
+        right_end: center.offset(last, radius + turn * h1),
+        heading_start: first.normal(turn), heading_end: last.normal(turn),
+        center: .Some(center)
+    })
+}
+
+priv fn geo_meet(a: GeoPoint, b: GeoPoint, c: GeoPoint, d: GeoPoint) -> Option<GeoPoint> {
+    let u = b.minus(a)
+    let v = d.minus(c)
+    let cross = u.cross(v)
+    if !(cross.abs() > u.length() * v.length() * 1e-9) { return .None }
+    .Some(a.offset(u, c.minus(a).cross(v) / cross))
+}
+
+priv fn GeoBox.join(mut box: GeoBox, before: Option<GeoBand>, after: Option<GeoBand>, at: GeoPoint) {
+    let .Some(a) = before else { return }
+    let .Some(b) = after else { return }
+    if a.center.is_some() && b.center.is_some() { return }
+    let cos = a.heading_end.dot(b.heading_start)
+    // The miter or the run along the line to an arc's radial edge must
+    // reach no farther than four half widths. Both corners must exist.
+    if a.center.is_none() && b.center.is_none() {
+        if (1.0 + cos) / 2.0 < 1.0 / 16.0 { return }
+        let .Some(left) = geo_meet(a.left_start, a.left_end, b.left_start, b.left_end) else { return }
+        let .Some(right) = geo_meet(a.right_start, a.right_end, b.right_start, b.right_end) else { return }
+        box.include(left)
+        box.include(right)
+        return
+    }
+    let sin = a.heading_end.cross(b.heading_start)
+    if sin.abs() > 4.0 * cos.abs() { return }
+    let line = if a.center.is_some() { b } else { a }
+    let .Some(center) = (if a.center.is_some() { a.center } else { b.center }) else { return }
+    let .Some(left) = geo_meet(line.left_start, line.left_end, center, at) else { return }
+    let .Some(right) = geo_meet(line.right_start, line.right_end, center, at) else { return }
+    box.include(left)
+    box.include(right)
+}
+
+priv fn geo_read(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn geo_point(data: [u8], at: u64) -> GeoPoint {
+    GeoPoint { x: geo_read(data, at), y: geo_read(data, at + 8) }
+}
+
+priv fn geo_write(mut out: [u8], at: u64, x: f64) {
+    std.bytes.store_u64_le_slice(mut out, at, x.to_bits())
+}
+
+priv fn geo_through(data: [u8], mut out: [u8]) -> u32 {
+    let a = geo_point(data, 0)
+    let p = geo_point(data, 16)
+    let b = geo_point(data, 32)
+    let u = a.minus(p)
+    let v = b.minus(p)
+    if (u.x == 0.0 && u.y == 0.0) || (v.x == 0.0 && v.y == 0.0) || (a.x == b.x && a.y == b.y) {
+        out[0] = 1
+        return 1
+    }
+    let cross = u.cross(v)
+    let dot = u.dot(v)
+    if cross == 0.0 {
+        if dot < 0.0 {
+            geo_write(mut out, 0, 0.0)
+            return 8
+        }
+        out[0] = 2
+        return 1
+    }
+    let angle = geo_angle(cross, dot)
+    let size = ((std.f64.PI - angle.abs()) / 2.0).tan()
+    geo_write(mut out, 0, if angle < 0.0 { size } else { -size })
+    8
+}
+
+priv const GEO_VERTEX: u64 = 56
+
+/// LE u64 mode, followed by LE doubles. Mode 2 takes three points and
+/// returns a bulge or one diagnostic byte (1 coincident, 2 collinear).
+/// Modes 0/1 (open/closed) take original XY, written XY, bulge, start
+/// and end widths per vertex and return min XY, max XY. Zero on refusal.
+@export("tsdraft_geometry")
+pub fn geometry(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 8 || data.len() % 8 != 0 { return 0 }
+    let mode = std.bytes.load_u64_le(data, 0)
+    let points = data[8..data.len()]
+    if mode == 2 {
+        if points.len() != 48 || out.len() < 8 { return 0 }
+    } else if mode > 1 || points.len() == 0 || points.len() % GEO_VERTEX != 0 || out.len() < 32 {
+        return 0
+    }
+    // DXF coordinates and widths are smaller than 1e100. Check before
+    // computing differences, products or angles on caller-supplied bytes.
+    for i in 0..(points.len() / 8) {
+        if !(geo_read(points, i * 8).abs() < 1e100) { return 0 }
+    }
+    if mode == 2 { return geo_through(points, mut out) }
+    let count = points.len() / GEO_VERTEX
+    let origin = geo_point(points, 0)
+    let bounds = GeoBox { low: origin, high: origin }
+    for i in 1..count { bounds.include(geo_point(points, i * GEO_VERTEX)) }
+    let sides = if mode == 1 { count } else { count - 1 }
+    let first: Option<GeoBand> = .None
+    let previous: Option<GeoBand> = .None
+    for i in 0..sides {
+        let at = i * GEO_VERTEX
+        let a = geo_point(points, at + 16)
+        let b = geo_point(points, ((i + 1) % count) * GEO_VERTEX + 16)
+        let bulge = geo_read(points, at + 32)
+        if bulge != 0.0 && bulge.abs() < 1e-6 { return 0 }
+        let start = geo_read(points, at + 40)
+        let end = geo_read(points, at + 48)
+        let h0 = if start > 0.0 { start / 2.0 } else { 0.0 }
+        let h1 = if end > 0.0 { end / 2.0 } else { 0.0 }
+        let current = bounds.side(a, b, bulge, h0, h1)
+        if current is .Some(band) {
+            // A dash can end square even when a solid side would be joined.
+            bounds.include(band.left_start)
+            bounds.include(band.right_start)
+            bounds.include(band.left_end)
+            bounds.include(band.right_end)
+        }
+        if i == 0 {
+            first = move current
+            continue
+        }
+        if i == 1 { bounds.join(first, current, a) } else { bounds.join(previous, current, a) }
+        previous = move current
+    }
+    if mode == 1 && sides > 1 { bounds.join(previous, first, geo_point(points, 16)) }
+    geo_write(mut out, 0, bounds.low.x)
+    geo_write(mut out, 8, bounds.low.y)
+    geo_write(mut out, 16, bounds.high.x)
+    geo_write(mut out, 24, bounds.high.y)
+    32
+}
+
+test "polyline geometry bounds a semicircle and refuses a short record" {
+    let data = [0u8; 120]
+    geo_write(mut data, 40, 1.0)
+    geo_write(mut data, 64, 2.0)
+    geo_write(mut data, 80, 2.0)
+    let out = [0u8; 32]
+    assert geometry(data, mut out) == 32
+    assert geo_read(out, 8) == -1.0
+    assert geometry(data[0..112], mut out) == 0
+    assert geometry(data, mut out[0..31]) == 0
+}
+
+test "a closed polyline includes the miter at the first point" {
+    // (0, 0) -> (5, 0) -> (2, 2), width two throughout.
+    let data = [0u8; 176]
+    data[0] = 1
+    for i in 0..3 {
+        let at = 8 + i * GEO_VERTEX
+        geo_write(mut data, at + 40, 2.0)
+        geo_write(mut data, at + 48, 2.0)
+    }
+    for at in [64u64, 80u64] { geo_write(mut data, at, 5.0) }
+    for at in [120u64, 128u64, 136u64, 144u64] { geo_write(mut data, at, 2.0) }
+    let out = [0u8; 32]
+    assert geometry(data, mut out) == 32
+    assert (geo_read(out, 0) + 2.414213562373095).abs() < 1e-12
+    assert (geo_read(out, 16) - 8.302775637731996).abs() < 1e-12
+    data[0] = 0
+    assert geometry(data, mut out) == 32
+    assert geo_read(out, 0) == 0.0
+}
+
+test "bulge through three points distinguishes both invalid cases" {
+    let data = [0u8; 56]
+    let out = [0u8; 8]
+    data[0] = 2
+    geo_write(mut data, 40, 2.0)
+    assert geometry(data, mut out) == 1 && out[0] == 1
+    geo_write(mut data, 24, 3.0)
+    assert geometry(data, mut out) == 1 && out[0] == 2
+    geo_write(mut data, 24, 1.0)
+    geo_write(mut data, 32, -1.0)
+    assert geometry(data, mut out) == 8
+    assert (geo_read(out, 0) - 1.0).abs() < 1e-14
+    assert geometry(data, mut out[0..7]) == 0
+    geo_write(mut data, 40, std.f64.NAN)
+    assert geometry(data, mut out) == 0
+    data[0] = 3
+    assert geometry(data, mut out) == 0
+}

@@ -115,7 +115,13 @@ import {
   type Reading,
 } from "./entities.ts";
 import { handleOf, keyOf, LIMIT, shifted } from "./handles.ts";
-import { decodeObject, leftOver, readRawObject, type DecodedObject } from "./objects.ts";
+import {
+  decodeObject,
+  leftOver,
+  readRawObject,
+  type DecodedObject,
+  type ObjectReader,
+} from "./objects.ts";
 import { add, map } from "../records.ts";
 import { attributeCost, costOf, MAX_TAGS, nameCost } from "../entities.ts";
 import { FIELD_CHARS, FIELD_PARTS, FIELD_STRING, placedParts } from "../fields.ts";
@@ -230,6 +236,7 @@ export async function readDWGDocument(
   options: ReadOptions = {},
   limits: DwgReadLimits = DWG_READ_LIMITS,
   decodePage?: StoredPageDecoder,
+  objectReader?: ObjectReader,
 ): Promise<DocumentRead> {
   // A plain view of the bytes, so that nothing the read does can reach the caller's: the `slice` of
   // a subclass of `Uint8Array` may share its memory.
@@ -238,7 +245,7 @@ export async function readDWGDocument(
       ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
       : await whole(input);
 
-  return reading(file, options, limits, decodePage);
+  return reading(file, options, limits, decodePage, objectReader);
 }
 
 /** `readDWGDocument` of bytes held whole, read in the caller's turn. */
@@ -410,6 +417,7 @@ function reading(
   options: ReadOptions,
   limits: DwgReadLimits,
   decodePage?: StoredPageDecoder,
+  objectReader?: ObjectReader,
 ): DocumentRead {
   const version = String.fromCharCode(...file.subarray(0, 6));
   const number = FORMATS[version];
@@ -542,6 +550,7 @@ function reading(
       limits.references,
       format,
       budget,
+      objectReader,
     );
   } catch (e) {
     if (!(e instanceof Malformed)) throw e;

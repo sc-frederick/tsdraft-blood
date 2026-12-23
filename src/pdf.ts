@@ -123,6 +123,8 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
 /** Internal alternate file writer. Object numbers are reserved before use and
  * may arrive out of order. Each plot owns one instance. */
 export interface PdfAssembly {
+  /** Scan once per sheet, or decline the whole sheet for the built-in diagnostics. */
+  parseSVG?(svg: string): PictureMarkup | undefined;
   object(number: number, body: string, stream?: Uint8Array): void;
   finish(catalog: number, info: number): Uint8Array;
 }
@@ -132,6 +134,7 @@ export function plotPDF(
   given: Drawing | readonly PdfSheet[],
   options: PdfOptions,
   assembly?: PdfAssembly,
+  render: (drawing: Drawing, options: SvgOptions) => string = toSVG,
 ): Uint8Array {
   // A list is read up to its first empty slot, as every list of the library is.
   const sheets: readonly PdfSheet[] = isSheets(given)
@@ -173,7 +176,7 @@ export function plotPDF(
     if (options.plotTransparency === true) asked.plotTransparency = true;
 
     if (ownPages) asked.underlays = ownPages;
-    pdf.page(toSVG(drawing, asked));
+    pdf.page(render(drawing, asked));
   }
 
   return pdf.finish();
@@ -317,6 +320,56 @@ function refuse(what: string, where: string): RangeError {
   return new RangeError(
     `svgToPDF draws only what toSVG draws of a layout, and not ${what}, in ${where}`,
   );
+}
+
+/** Raw spans in source order. A tag's attributes are read only after checking its placement. */
+interface PictureMarkup {
+  next():
+    | {
+        closing: string;
+        tag: string | undefined;
+        hasAttributes: boolean;
+        selfClosing: boolean;
+        between: string | undefined;
+      }
+    | undefined;
+  attributes(visit: (name: string, value: string) => void): void;
+}
+
+function pictureMarkup(svg: string, page: number): PictureMarkup {
+  // Sticky, so each match starts where the last ended: what it cannot read is refused, never
+  // skipped, and no match is looked for further on.
+  const tags = /<(\/?)([a-zA-Z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/y;
+  let attributes = "";
+
+  return {
+    next() {
+      const from = tags.lastIndex;
+      const match = tags.exec(svg);
+
+      if (!match) {
+        if (from < svg.length)
+          throw refuse(`what it reads at character ${from}`, `picture ${page}`);
+
+        return undefined;
+      }
+
+      const [, closing, tag, attributeText, selfClosing, between] = match;
+      attributes = attributeText ?? "";
+
+      return {
+        closing: closing ?? "",
+        tag,
+        hasAttributes: attributes !== "",
+        selfClosing: selfClosing === "/",
+        between,
+      };
+    },
+    attributes(visit) {
+      for (const [, name, value] of attributes.matchAll(/([\w:-]+)="([^"]*)"/g))
+        visit(name!, value!);
+    },
+  };
 }
 
 /** The elements `toSVG` writes in a picture of a layout. */
@@ -1595,22 +1648,14 @@ class PdfWriter {
       );
     };
 
-    // Sticky, so each match starts where the last ended: what it cannot read is refused, never
-    // skipped, and no match is looked for further on.
-    const tags = /<(\/?)([a-zA-Z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/y;
+    const markup = this.assembly?.parseSVG?.(svg) ?? pictureMarkup(svg, page);
     let text: { element: Record<string, string>; inherited: Inherited; value: string } | undefined;
 
     for (;;) {
-      const from = tags.lastIndex;
-      const match = tags.exec(svg);
+      const match = markup.next();
 
-      if (!match) {
-        if (from < svg.length)
-          throw refuse(`what it reads at character ${from}`, `picture ${page}`);
-        break;
-      }
-
-      const [, closing, tag, attributeText, selfClosing, between] = match;
+      if (!match) break;
+      const { closing, tag, hasAttributes, selfClosing, between } = match;
 
       if (tag === undefined) {
         if (text) text.value += unescape(between ?? "", `picture ${page}`);
@@ -1636,11 +1681,7 @@ class PdfWriter {
       // What the picture holds in its definitions is kept there, and drawn where a use names it.
       const inDefs = names.includes("defs");
 
-      if (
-        ended ||
-        (closing && (!ends || attributeText!.trim() !== "")) ||
-        (!closing && text !== undefined)
-      ) {
+      if (ended || (closing && (!ends || hasAttributes)) || (!closing && text !== undefined)) {
         throw refuse(`<${closing}${tag}> where it is`, `picture ${page}`);
       }
 
@@ -1778,13 +1819,13 @@ class PdfWriter {
 
       const element: Record<string, string> = {};
 
-      for (const [, name, value] of attributeText!.matchAll(/([\w:-]+)="([^"]*)"/g)) {
-        if (!ATTRIBUTES.has(name!) && !name!.startsWith("data-")) {
+      markup.attributes((name, value) => {
+        if (!ATTRIBUTES.has(name) && !name.startsWith("data-")) {
           throw refuse(`the attribute ${name}`, where(tag));
         }
 
-        element[name!] = unescape(value!, where(tag));
-      }
+        element[name] = unescape(value, where(tag));
+      });
 
       // Only a group is drawn at an opacity: `toSVG` puts a faded entity in one.
       if (element.opacity !== undefined && tag !== "g") {

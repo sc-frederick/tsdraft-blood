@@ -32,7 +32,15 @@ import {
   type Later,
   type PendingStart,
 } from "./entities.ts";
-import { GroupReader, ReadError, textOnce, textTwice, unescaped } from "./groups.ts";
+import {
+  type GroupKind,
+  type GroupScanner,
+  GroupReader,
+  ReadError,
+  textOnce,
+  textTwice,
+  unescaped,
+} from "./groups.ts";
 import { FIELD_CHARS, FIELD_PARTS, FIELD_STRING, placedParts } from "./fields.ts";
 import { MARK_APP, recordAdditions } from "./mark.ts";
 import { TableGroups, tableStyleOf, type TableStyleHeld } from "./table.ts";
@@ -127,7 +135,7 @@ export function readDXF(
 
 /** The read of a DXF held whole, in the caller's turn: what an edit reads of its additions. */
 export function readDXFNow(input: string | Uint8Array, options: ReadOptions = {}): DrawingRead {
-  return once(input, options, READ_LIMITS, undefined).read;
+  return once(input, options, { limits: READ_LIMITS }, undefined).read;
 }
 
 /** The most a read keeps of each list, which `readDXFWithin` takes so a test can reach each. */
@@ -138,6 +146,11 @@ export interface ReadLimits {
   readonly blockItems: number;
   /** The most items what the spaces draw keeps in all. */
   readonly geometryItems: number;
+}
+
+interface ReadSettings {
+  readonly limits: ReadLimits;
+  readonly scan?: GroupScanner;
 }
 
 export const READ_LIMITS: ReadLimits = {
@@ -154,8 +167,9 @@ export async function readDXFWithin(
   input: string | AsyncIterable<Uint8Array> | Uint8Array,
   options: ReadOptions,
   limits: ReadLimits,
+  scan?: GroupScanner,
 ): Promise<DrawingRead> {
-  return (await reading(input, options, limits, undefined)).read;
+  return (await reading(input, options, { limits, ...(scan && { scan }) }, undefined)).read;
 }
 
 /**
@@ -167,7 +181,7 @@ export async function readDXFDocument(
   options: ReadOptions = {},
 ): Promise<{ readonly read: DrawingRead; readonly document: DxfDocument }> {
   const document = new DxfDocumentReader();
-  const { read } = await reading(input, options, READ_LIMITS, document);
+  const { read } = await reading(input, options, { limits: READ_LIMITS }, document);
 
   return { read, document: document.end() };
 }
@@ -175,7 +189,7 @@ export async function readDXFDocument(
 async function reading(
   input: string | AsyncIterable<Uint8Array> | Uint8Array,
   options: ReadOptions,
-  limits: ReadLimits,
+  settings: ReadSettings,
   document: DxfDocumentReader | undefined,
 ): Promise<{ read: DrawingRead }> {
   const part = options.geometry === true && options.only !== undefined;
@@ -184,8 +198,8 @@ async function reading(
   if (isString(input) || input instanceof Uint8Array)
     return {
       read: part
-        ? byPart(input, options, limits, document)
-        : once(input, options, limits, document).read,
+        ? byPart(input, options, settings, document)
+        : once(input, options, settings, document).read,
     };
 
   if (input == null || !isFunction(input[Symbol.asyncIterator]))
@@ -194,7 +208,7 @@ async function reading(
     );
 
   if (!part) {
-    const fed = feeder(options, limits, document);
+    const fed = feeder(options, settings, document);
 
     for await (const chunk of input) fed.push(byteChunk(chunk));
 
@@ -203,7 +217,7 @@ async function reading(
 
   // The first pass reads the stream as it arrives, and a copy of each piece is held for the
   // second, since a stream may hand the same buffer over again.
-  const fed = feeder(firstPass(options), limits, undefined);
+  const fed = feeder(firstPass(options), settings, undefined);
   const chunks: Uint8Array[] = [];
 
   for await (const chunk of input) {
@@ -214,7 +228,7 @@ async function reading(
     chunks.push(copy);
   }
 
-  return { read: second(fed.end(), chunks, options, limits, document) };
+  return { read: second(fed.end(), chunks, options, settings, document) };
 }
 
 function byteChunk(chunk: Uint8Array): Uint8Array {
@@ -233,14 +247,14 @@ function byteChunk(chunk: Uint8Array): Uint8Array {
 function byPart(
   input: string | Uint8Array,
   options: ReadOptions,
-  limits: ReadLimits,
+  settings: ReadSettings,
   document: DxfDocumentReader | undefined,
 ): DrawingRead {
   return second(
-    once(input, firstPass(options), limits, undefined),
+    once(input, firstPass(options), settings, undefined),
     input,
     options,
-    limits,
+    settings,
     document,
   );
 }
@@ -256,7 +270,7 @@ function second(
   first: Reading,
   input: string | Uint8Array | readonly Uint8Array[],
   options: ReadOptions,
-  limits: ReadLimits,
+  settings: ReadSettings,
   document: DxfDocumentReader | undefined,
 ): DrawingRead {
   // The leading CAD app's DXF numbers a layout's own view of its paper 1 only on the layout it
@@ -283,18 +297,18 @@ function second(
   for (const [name, space] of first.reader.layoutSpaces)
     if (filter.keepsLayout(name)) papers.add(space);
 
-  return once(input, options, limits, document, { filter, papers }).read;
+  return once(input, options, settings, document, { filter, papers }).read;
 }
 
 /** One reading of a file held whole, from start to end. */
 function once(
   input: string | Uint8Array | readonly Uint8Array[],
   options: ReadOptions,
-  limits: ReadLimits,
+  settings: ReadSettings,
   document: DxfDocumentReader | undefined,
   part?: PartKept,
 ): Reading {
-  const fed = feeder(options, limits, document, part, isString(input));
+  const fed = feeder(options, settings, document, part, isString(input));
 
   if (isString(input)) {
     // A string is text already: its UTF-8 bytes are read, whatever its header says.
@@ -330,13 +344,18 @@ interface Feeder {
 /** A reader fed the bytes of a file a piece at a time, and the read once they end. */
 function feeder(
   options: ReadOptions,
-  limits: ReadLimits,
+  settings: ReadSettings,
   document: DxfDocumentReader | undefined,
   part?: PartKept,
   text = false,
 ): Feeder {
-  const reader = new DxfReader(options, limits, part);
-  const groups = new GroupReader((code, value) => reader.group(code, value), text);
+  const reader = new DxfReader(options, settings.limits, part);
+
+  const groups = new GroupReader(
+    (code, value, kind) => reader.group(code, value, kind),
+    text,
+    settings.scan,
+  );
 
   return {
     push(chunk) {
@@ -351,14 +370,20 @@ function feeder(
   };
 }
 
-/** Groups no reading needs and that can be long: binary data. */
-const DROPPED = new Set([310, 311]);
+/** The record boundaries and binary payloads a batch scanner can identify as it reads. */
+function groupKind(code: number, value: string): GroupKind {
+  if (code === 0) {
+    if (value === "SECTION") return "section";
 
-/**
- * An xdata group of binary data, which a record keeps with its value emptied, so that the pairs
- * of an application's list keep their places.
- */
-const XDATA_BINARY = 1004;
+    if (value === "ENDSEC" || value === "EOF") return "end";
+
+    return value === "MLEADER" ? "mleader" : "record";
+  }
+
+  if (code === 310 || code === 311) return "binary";
+
+  return code === 1004 ? "xdata" : "value";
+}
 
 /**
  * For a group 310 of an OLE frame's data, which the record counts the digits of, as `oleDataOf`
@@ -1131,18 +1156,17 @@ class DxfReader {
     this.#ownBlocks = ownBlocks(options.blocks);
   }
 
-  group(code: number, value: string): void {
+  group(code: number, value: string, kind = groupKind(code, value)): void {
     if (code === 0) {
       this.#end();
       this.#table = undefined;
       this.#inTable = false;
 
-      if (value === "SECTION") this.#section = "?";
-      else if (value === "ENDSEC") this.#section = "";
-      else if (value === "EOF") this.#section = "";
+      if (kind === "section") this.#section = "?";
+      else if (kind === "end") this.#section = "";
       else {
         // Some writers name a multileader `MLEADER`.
-        const type = value === "MLEADER" ? "MULTILEADER" : value;
+        const type = kind === "mleader" ? "MULTILEADER" : value;
         this.#rec = { type, codes: [], values: [] };
         this.#keep = this.#keepFor(type);
       }
@@ -1195,7 +1219,7 @@ class DxfReader {
 
     if (
       ole === undefined &&
-      (keep === NOTHING || DROPPED.has(code) || (keep !== ALL && !keep.has(code)))
+      (keep === NOTHING || kind === "binary" || (keep !== ALL && !keep.has(code)))
     )
       return;
 
@@ -1212,7 +1236,8 @@ class DxfReader {
     }
 
     r.codes.push(code);
-    r.values.push(code === XDATA_BINARY ? "" : value);
+    // Keep the place of binary xdata in its application's list.
+    r.values.push(kind === "xdata" ? "" : value);
   }
 
   /** The groups of a record of this kind that a reading needs, here. */

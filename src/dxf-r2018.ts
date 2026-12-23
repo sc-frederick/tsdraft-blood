@@ -222,6 +222,35 @@ interface TableRecord {
   readonly fields?: (g: Group) => void;
 }
 
+/** What an entity names, found by the drawing's own rules for comparing names. */
+export interface EntityNames {
+  readonly styleOf: (name: string | undefined) => TextStyle | undefined;
+  readonly patternOf: (name: string) => HatchPattern | undefined;
+  readonly blockOf: (name: string) => Block | undefined;
+}
+
+/**
+ * Writes entities in place of this module, such as the engine in `blood/`. A run is a list of
+ * entities that follow each other in the file, all in one space, with nothing between them.
+ */
+export interface EntityRuns {
+  /**
+   * Takes one entity. Returns how many handles it counted up from `seed`, or undefined to leave
+   * the entity to this module, in which case it keeps nothing of it.
+   *
+   * @param follows - True when the entity is in the run of the last one taken.
+   */
+  take(
+    entity: Entity,
+    owner: string,
+    paper: boolean,
+    seed: number,
+    follows: boolean,
+  ): number | undefined;
+  /** The groups of each run in the order they were taken, with no line end after the last. */
+  finish(): readonly string[];
+}
+
 /**
  * Writes an ASCII DXF in the R2018 format (AC1032), the newest DXF version
  * published. The 2027 release of the leading CAD app still reads and writes AC1032.
@@ -235,10 +264,13 @@ interface TableRecord {
  * that has an id. Every other object takes the next handle counted up from 1.
  *
  * @param handleOf - The handle an id gives. Only a test of the ends of the range passes one.
+ * @param runsOf - Makes the writer of the entities it takes, which must give each id the handle
+ *   `validIdHandle` does. Without one, this module writes them all.
  */
 export function toDXFR2018(
   drawing: Drawing,
   handleOf: (id: string) => string = validIdHandle,
+  runsOf?: (names: EntityNames) => EntityRuns,
 ): string {
   let seed = 1;
   const handle = () => (seed++).toString(16).toUpperCase();
@@ -758,6 +790,32 @@ export function toDXFR2018(
   g(0, "ENDSEC");
 
   const blocksByName = blocksByKey(blocks);
+
+  const runs = runsOf?.({
+    styleOf,
+    patternOf,
+    blockOf: (name) => blocksByName.get(layerKey(name)),
+  });
+
+  /** Where in `body` each run's groups go, once they are written. */
+  const runPlaces: number[] = [];
+
+  /** Offers an entity to `runs`, and keeps the place of its run in `body` when it is taken. */
+  const taken = (entity: Entity, owner: string, paper: boolean): boolean => {
+    const follows = runPlaces.length > 0 && runPlaces[runPlaces.length - 1] === body.length - 1;
+    const counted = runs?.take(entity, owner, paper, seed, follows);
+
+    if (counted === undefined) return false;
+    seed += counted;
+
+    if (!follows) {
+      runPlaces.push(body.length);
+      body.push("");
+    }
+
+    return true;
+  };
+
   /** The handle each table was written with. */
   const tableHandles = new Map<TableBlockHeld, string>();
 
@@ -792,6 +850,7 @@ export function toDXFR2018(
     space?: number,
   ): void => {
     entities.forEach((entity, index) => {
+      if (taken(entity, owner, paper)) return;
       const own = entity.id === undefined ? handle() : handleOf(entity.id);
 
       if (entity.kind === "image") {
@@ -1312,6 +1371,12 @@ export function toDXFR2018(
 
   h(5, named ? ID_HANDLE_SEED : handle());
   h(0, "ENDSEC");
+
+  if (runPlaces.length > 0) {
+    runs?.finish().forEach((groups, i) => {
+      body[runPlaces[i]!] = groups;
+    });
+  }
 
   return [...header, ...body].join("\r\n") + "\r\n";
 }

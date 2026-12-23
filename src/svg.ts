@@ -888,13 +888,33 @@ export function toSVG(
   drawing: Drawing | DrawingRead,
   options: SvgOptions | ReadSvgOptions = {},
 ): string {
+  return renderSvg(drawing, options);
+}
+
+type Solid = Extract<Figure, { kind: "line" | "polyline" | "circle" | "arc" }>;
+
+interface Primitive {
+  readonly entity: Solid;
+  readonly matrix: Placing | undefined;
+  readonly axes: Rounded | undefined;
+}
+
+/** One SVG opening tag through its geometry attributes per solid, in drawing order. */
+type GeometryRenderer = (items: readonly Primitive[]) => readonly string[] | undefined;
+
+/** Supply a geometry renderer for one picture. Reads keep their fragment-aware walk. */
+export function renderSvg(
+  drawing: Drawing | DrawingRead,
+  options: SvgOptions | ReadSvgOptions = {},
+  render?: GeometryRenderer,
+): string {
   if (isDrawingRead(drawing)) {
     // SAFETY: the overloads give a read the options of a read, and a drawing a drawing's.
     return readPicture(drawing, options as ReadSvgOptions).svg;
   }
 
   // SAFETY: as above: what is not a read is a drawing, given a drawing's options.
-  return svgWithin(drawing, options as SvgOptions, MAX_WALKED);
+  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render);
 }
 
 /** A picture of a drawing `toSVG` draws in full, with its pieces kept in `parts`. */
@@ -922,6 +942,7 @@ export function svgWithin(
   options: SvgOptions,
   most: number,
   collected?: PictureParts,
+  render?: GeometryRenderer,
 ): string {
   const xrefs = referencedByKey(drawing, options.xrefs);
 
@@ -2101,10 +2122,79 @@ export function svgWithin(
     /** The run of the xref the last insert drawn places, for a read's picture. */
     let nested: PictureRun | undefined;
 
-    if (run === undefined) return shown.map(draw);
-    // The elements made from one entity of the read are one fragment, its ids its own.
     const out: string[] = [];
+    const pending: (Primitive & { finish(geometry: string | undefined): void })[] = [];
+    let vertices = 0;
 
+    function flush(): void {
+      if (!pending.length) return;
+      const tags = render?.(pending);
+
+      pending.forEach((item, i) => item.finish(tags?.[i]));
+      pending.length = vertices = 0;
+    }
+
+    // Keep the same walk, pens and character accounting for either renderer. Only plain
+    // solids can wait for their neighbours. Bound both the batch and the work ahead of write().
+    function paint(
+      e: Drawn,
+      mark: string,
+      own: Pen,
+      alpha: number,
+      emit: (element: string) => void,
+      from?: Referenced,
+      placed?: Matrix,
+    ): void {
+      if (
+        render &&
+        !run &&
+        !own.dashes &&
+        mark.length <= 1024 &&
+        (e.kind === "line" ||
+          e.kind === "circle" ||
+          e.kind === "arc" ||
+          (e.kind === "polyline" &&
+            !mayCurve(e) &&
+            Array.isArray(e.points) &&
+            e.points.length <= 4096))
+      ) {
+        const matrix = fromOrigin(look.origin, placed);
+
+        const axes =
+          e.kind === "circle" || e.kind === "arc" ? rounded(e.radius, matrix) : undefined;
+
+        pending.push({
+          entity: e,
+          matrix,
+          axes,
+          finish(geometry) {
+            const element =
+              geometry === undefined
+                ? drawn(e, mark, own, look, from, placed)
+                : `${geometry} ${strokeAttributes(own, look, mark)}/>`;
+
+            emit(faded(element, alpha));
+          },
+        });
+        vertices += e.kind === "polyline" ? e.points.length : 2;
+
+        if (pending.length >= 256 || vertices >= 4096) flush();
+
+        return;
+      }
+
+      flush();
+      emit(faded(drawn(e, mark, own, look, from, placed), alpha));
+    }
+
+    if (run === undefined) {
+      for (const item of shown) draw(item);
+      flush();
+
+      return out;
+    }
+
+    // The elements made from one entity of the read are one fragment, its ids its own.
     let open:
       | {
           source: ReadSource;
@@ -2141,8 +2231,8 @@ export function svgWithin(
         [gradients, clips, using] = [0, 0, open.uses];
       }
 
-      const element = draw(item);
-      open!.parts.push(element);
+      draw(item);
+      open!.parts.push(out.at(-1)!);
 
       if (nested !== undefined) {
         for (const fragment of nested.fragments) {
@@ -2151,8 +2241,6 @@ export function svgWithin(
 
         [open!.nested, nested] = [nested, undefined];
       }
-
-      out.push(element);
     }
 
     close();
@@ -2160,25 +2248,29 @@ export function svgWithin(
 
     return out;
 
-    function draw([i, e]: readonly [number, Entity]): string {
+    function draw([i, e]: readonly [number, Entity]): void {
       const where = () => entityAt(i, e, space);
       drawingAt = where;
 
       if (e.kind !== "insert") {
         // A dimension's texts are joined before it is drawn, so their length is paid for first.
         if (isDimension(e)) {
+          flush();
+
           if (!write((e.text?.length ?? 0) + (e.textBelow?.length ?? 0))) refuse(where());
         }
 
         const alpha = alphaFor(e.transparency, undefined, e.kind);
         const own = fadedPen(e, pen(look, styled(e), { name: e.layer }, where), alpha);
-        const element = faded(drawn(e, marks(e, i), own, look), groupAlpha(e, alpha));
+        paint(e, marks(e, i), own, groupAlpha(e, alpha), (element) => {
+          if (!write(element.length + line)) refuse(where());
+          out.push(element);
+        });
 
-        if (!write(element.length + line)) refuse(where());
-
-        return element;
+        return;
       }
 
+      flush();
       // A walk that would spend more than is left is refused before it is taken.
       const boxes = boxesOf();
 
@@ -2367,19 +2459,24 @@ export function svgWithin(
             }
           }
 
-          const part = faded(
-            drawn(held, mark, fadedPen(held, heldPen, alpha), look, at.from, at.matrix),
+          paint(
+            held,
+            mark,
+            fadedPen(held, heldPen, alpha),
             groupAlpha(held, alpha),
+            (part) => {
+              if (!write(part.length + line + 2)) return;
+              parts.push(part);
+
+              if (top !== undefined) subs.at(-1)?.parts.push(part);
+              else if (parts.length === JOINED) {
+                joined.push(parts.join(between));
+                parts = [];
+              }
+            },
+            at.from,
+            at.matrix,
           );
-
-          if (!write(part.length + line + 2)) return;
-          parts.push(part);
-
-          if (top !== undefined) subs.at(-1)?.parts.push(part);
-          else if (parts.length === JOINED) {
-            joined.push(parts.join(between));
-            parts = [];
-          }
 
           // What is drawn counts against the characters, so it gives back its step of the walk.
           work--;
@@ -2418,6 +2515,8 @@ export function svgWithin(
         culling,
         cull === undefined ? undefined : insertClip,
       );
+
+      flush();
 
       if (top !== undefined) ({ scope, using, gradients, clips } = outer);
 
@@ -2459,7 +2558,7 @@ export function svgWithin(
         };
       }
 
-      return `${open}${inside}</g>`;
+      out.push(`${open}${inside}</g>`);
     }
   };
 
@@ -4218,6 +4317,10 @@ function preciseValue(value: number): number {
   return Number(value.toPrecision(12));
 }
 
+function strokeAttributes(pen: Pen, look: Look, mark: string): string {
+  return `stroke="${pen.color}"${look.stroke(pen.lineweight)} ${mark}`;
+}
+
 /**
  * @param mark - The data attributes of the element.
  * @param matrix - Where an insert puts the entity, for one that a block holds.
@@ -4235,7 +4338,7 @@ function entityToSvg(
   sides: Known = knowing(),
 ): string {
   // A lineweight of 0 draws as the thinnest line, as in the leading CAD app.
-  const s = `stroke="${pen.color}"${look.stroke(pen.lineweight)} ${mark}`;
+  const s = strokeAttributes(pen, look, mark);
   const at = (p: Point): Point => placePoint(matrix, p);
 
   if (e.kind === "point") return pointToSvg(e, mark, pen, look, matrix);

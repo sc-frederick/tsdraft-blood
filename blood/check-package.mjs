@@ -1,0 +1,171 @@
+// Pack, install and exercise the local variant outside the checkout. No
+// registry, source imports, native library or optional PNG renderer needed.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pack } from "./pack.mjs";
+
+const root = dirname(import.meta.dirname);
+const tarball = await pack();
+const project = mkdtempSync(join(tmpdir(), "tsdraft-blood-consumer-"));
+const installed = join(project, "node_modules/tsdraft");
+const write = (file, text) => writeFileSync(join(project, file), text);
+const read = (file) => readFileSync(join(project, file), "utf8");
+const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: project, encoding: "utf8" });
+
+function checkCalls() {
+  const calls = read("calls").split("\n");
+  assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
+  assert.ok(calls.includes("tsdraft_render"), "Blood rendered SVG");
+}
+
+try {
+  write("package.json", JSON.stringify({ private: true, type: "module" }));
+  run(
+    "npm",
+    "install",
+    "--offline",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--omit=optional",
+    tarball,
+  );
+  const manifest = JSON.parse(read("node_modules/tsdraft/package.json"));
+  const original = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.equal(manifest.private, true);
+  assert.equal(manifest.exports["."].types, original.exports["."].types);
+  assert.equal(manifest.exports["."].default, original.exports["."].default);
+
+  for (const [name, entry] of Object.entries(original.exports)) {
+    if (name !== ".") assert.deepEqual(manifest.exports[name], entry);
+  }
+
+  copyFileSync(new URL("./package-trace.mjs", import.meta.url), join(project, "trace.mjs"));
+  write(
+    "plan.ts",
+    `import "./trace.mjs";
+import { createDrawing, type Drawing } from "tsdraft";
+const drawing: Drawing = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]).build();
+export default drawing;
+`,
+  );
+  write(
+    "consumer.ts",
+    `import drawing from "./plan.ts";
+import * as api from "tsdraft";
+import { wasmEngine } from "tsdraft/wasm";
+import { createSession } from "tsdraft/node";
+import { toPNG } from "tsdraft/png";
+const dxf: string = api.toDXF(drawing);
+const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => wasmEngine(bytes);
+// @ts-expect-error R12 layer names cannot contain spaces.
+const bad = () => api.createDrawing({ dxf: "R12" }).layer("A WALL");
+export { createSession, toPNG, fromBytes, dxf };
+`,
+  );
+
+  for (const module of ["nodenext", "preserve"]) {
+    write(
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          module,
+          types: [],
+          strict: true,
+          noEmit: true,
+          allowImportingTsExtensions: true,
+        },
+        files: ["consumer.ts"],
+      }),
+    );
+    run(process.execPath, join(root, "node_modules/typescript/bin/tsc"), "-p", "tsconfig.json");
+  }
+
+  run(
+    process.execPath,
+    "--input-type=module",
+    "-e",
+    `
+    import assert from "node:assert/strict";
+    import { dxf } from "./consumer.ts";
+    import drawing from "./plan.ts";
+    import * as api from "tsdraft";
+    import * as original from "./node_modules/tsdraft/dist/index.js";
+    assert.deepEqual(Object.keys(api), Object.keys(original));
+    assert.equal(dxf, original.toDXF(drawing));
+    assert.equal(api.toSVG(drawing), original.toSVG(drawing));
+    assert.deepEqual(await api.readDXF(dxf), await original.readDXF(dxf));
+    const plan = api.createDrawing();
+    plan.line([0, 0], [4, 5]);
+    plan.layout("A", { paper: "ANSI A" }, () => plan.circle([1, 1], 0.25));
+    const sheet = plan.build();
+    assert.equal(api.toDXF(sheet), original.toDXF(sheet));
+    const dwg = api.toDWG(sheet);
+    assert.deepEqual(dwg, original.toDWG(sheet));
+    assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
+    assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
+    assert.equal(api.lineSpacing(2), original.lineSpacing(2));
+    assert.equal(api.bulgeThrough([0, 0], [1, 1], [2, 0]), original.bulgeThrough([0, 0], [1, 1], [2, 0]));
+  `,
+  );
+  checkCalls();
+  const reached = new Set(read("calls").trim().split("\n"));
+
+  for (const name of [
+    "measure",
+    "geometry",
+    "dxf_r2018",
+    "dxf_read",
+    "objects",
+    "sections",
+    "container",
+    "decompress_stored",
+    "pdf",
+    "svg_parse",
+  ]) {
+    assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
+  }
+
+  write("calls", "");
+
+  const state = JSON.parse(
+    run(join(project, "node_modules/.bin/tsdraft"), "render", "plan.ts", "--dxf", "plan.dxf"),
+  );
+
+  assert.equal(state.ok, true);
+  assert.match(read("plan.dxf"), /AC1009/);
+  assert.match(readFileSync(state.outputs.svg, "utf8"), /^<svg /);
+  checkCalls();
+
+  run(
+    process.execPath,
+    "--conditions=browser",
+    "--input-type=module",
+    "-e",
+    `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    import * as api from "tsdraft";
+    import * as original from "./node_modules/tsdraft/dist/index.js";
+    import { wasmEngine } from "tsdraft/wasm";
+    assert.equal(api, original);
+    const engine = await wasmEngine(readFileSync(new URL(import.meta.resolve("tsdraft/tsdraft.wasm"))));
+    const drawing = api.createDrawing({ dxf: "R12" }).build();
+    assert.equal(engine.toDXF(drawing), api.toDXF(drawing));
+  `,
+  );
+  run(
+    process.execPath,
+    "--experimental-vm-modules",
+    "--disable-warning=ExperimentalWarning",
+    "--disallow-code-generation-from-strings",
+    join(root, "scripts/library-alone.ts"),
+    join(installed, "dist"),
+  );
+  console.log("Passed installed API, CLI, Wasm call tracing, types and browser checks:", tarball);
+} finally {
+  rmSync(project, { recursive: true, force: true });
+}

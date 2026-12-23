@@ -1,0 +1,244 @@
+// Single-line text. See src/measure.ts for the reference and measure.mjs for
+// the packed font tables. No allocation, including for long labels.
+namespace tsdraft
+
+priv const TEXT_GLYPH: u64 = 56
+priv const TEXT_FACE: u64 = 40 + 192 * TEXT_GLYPH
+priv const TEXT_HEADER: u64 = 72
+priv const TEXT_RESULT: u64 = 144
+
+priv fn text_number(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn text_put(mut out: [u8], at: u64, number: f64) {
+    std.bytes.store_u64_le_slice(mut out, at, number.to_bits())
+}
+
+// Rows follow FONT_METRICS_RANGES. Unsupported characters take the '?' row.
+priv fn text_row(code: u16, mut approximate: bool) -> u64 {
+    if code >= 32 && code <= 126 { return code.to_u64() - 32 }
+    if code >= 160 && code <= 255 { return code.to_u64() - 160 + 95 }
+    if code == 0x2205 { return 191 }
+    approximate = true
+    31
+}
+
+@derive(Copy)
+priv struct TextRun {
+    head: f64
+    advances: f64
+    tail: f64
+    middle: f64
+    approximate: bool
+}
+
+priv fn text_read(value: [u8], face: [u8], align: u8, unknown: bool) -> TextRun {
+    let supplied = face[32] == 2
+    let shx = face[32] == 1
+    let centered = align == 1 || align == 3
+    let approximate = unknown
+    let head = 0.0
+    let advances = 0.0
+    let tail = 0.0
+    // A supplied face includes the baseline in the ink, even for an
+    // underscore or accent. A built-in face counts only the actual marks.
+    let low = if supplied { 0.0 } else { std.f64.INFINITY }
+    let high = if supplied { 0.0 } else { std.f64.NEG_INFINITY }
+    let pos: u64 = 0
+    while pos < value.len() {
+        let first = pos == 0
+        let code = std.bytes.load_u16_le(value, pos)
+        pos += 2
+        if code == 37 && pos + 2 <= value.len() && std.bytes.load_u16_le(value, pos) == 37 {
+            approximate = true
+            if pos + 4 <= value.len() {
+                let letter = std.bytes.load_u16_le(value, pos + 2)
+                if letter == 68 || letter == 100 { code = 176 }
+                if letter == 80 || letter == 112 { code = 177 }
+                if letter == 67 || letter == 99 { code = 216 }
+                if code != 37 { pos += 4 }
+            }
+        } else if code >= 0xd800 && code <= 0xdbff && pos + 2 <= value.len() {
+            // Count a surrogate pair once and each lone surrogate once.
+            let next = std.bytes.load_u16_le(value, pos)
+            if next >= 0xdc00 && next <= 0xdfff { pos += 2 }
+        }
+        let row = 40 + TEXT_GLYPH * text_row(code, mut approximate)
+        if first {
+            head = text_number(face, row)
+            if centered && supplied && head < 0.0 && code > 127 { approximate = true }
+        }
+        advances += text_number(face, row + 8)
+        tail = text_number(face, row + 16)
+        let last = pos == value.len()
+        let space = code == 32 || code == 160
+        if space && align != 0 && (first || last) { approximate = true }
+        if face[row + 48] == 0 { approximate = true }
+        if align != 3 { continue }
+
+        let bottom = text_number(face, row + 24)
+        let top = text_number(face, row + 32)
+        if supplied {
+            if face[row + 49] != 0 { approximate = true }
+        } else if space {
+            if shx { continue }
+            bottom = -text_number(face, 8)
+            top = 0.0
+        } else {
+            if (!shx && code == 0x2205) || (!last && face[row + 49] != 0) {
+                approximate = true
+            }
+            if code == 126 {
+                bottom = text_number(face, 16)
+                top = text_number(face, 24)
+            } else {
+                top += bottom
+                if !shx { top = top.min(text_number(face, row + 40)) }
+            }
+        }
+        low = low.min(bottom)
+        high = high.max(top)
+    }
+    let middle = 0.5
+    if align == 3 {
+        if supplied || (!approximate && low <= high) {
+            middle = (low + high) / 2.0
+        } else {
+            approximate = true
+        }
+    }
+    TextRun { head, advances, tail, middle, approximate }
+}
+
+// The basis is computed with the renderer's Math.sin/cos after DXF rounding.
+priv fn text_corner(record: [u8], mut out: [u8], at: u64, along: f64, up: f64) {
+    let x = text_number(record, 40)
+    let y = text_number(record, 48)
+    let cos = text_number(record, 56)
+    let sin = text_number(record, 64)
+    text_put(mut out, at, x + along * cos - up * sin)
+    text_put(mut out, at + 8, y + along * sin + up * cos)
+}
+
+priv fn text_layout(record: [u8], face: [u8], mut out: [u8]) {
+    let align = record[8]
+    let run = text_read(record[TEXT_HEADER..record.len()], face, align, record[10] != 0)
+    let height = text_number(record, 16)
+    let along = height * text_number(record, 24)
+    let from = run.head * along
+    let advance = (run.advances + run.tail) * along
+    let first = 0.0
+    if align == 1 || align == 3 { first = -(from + advance) / 2.0 }
+    if align == 2 { first = -advance }
+    let start = first + from
+    let end = first + advance
+    let descent = text_number(face, 0) * height
+    let baseline = 0.0
+    if align == 3 {
+        baseline = -run.middle * height
+    } else if record[9] == 1 {
+        baseline = -height
+    } else if record[9] == 2 {
+        baseline = -height / 2.0
+    } else if record[9] == 3 {
+        baseline = descent
+    }
+    // Slant after widening. Width factor never alters the lean.
+    let lean = text_number(record, 32) * height
+    if !lean.is_finite() { lean = 0.0 }
+    text_put(mut out, 0, start)
+    text_put(mut out, 8, end)
+    text_put(mut out, 16, advance)
+    text_put(mut out, 24, run.advances * along)
+    text_put(mut out, 32, baseline)
+    text_put(mut out, 40, lean)
+    text_put(mut out, 48, descent)
+    text_put(mut out, 56, if run.approximate { 1.0 } else { 0.0 })
+    text_put(mut out, 64, end - start)
+    let top = baseline + height
+    text_corner(record, mut out, 72, start, baseline)
+    text_corner(record, mut out, 88, end, baseline)
+    text_corner(record, mut out, 104, end + lean, top)
+    text_corner(record, mut out, 120, start + lean, top)
+    text_put(mut out, 136, end - advance)
+}
+
+/// Little-endian u32 text and font counts, fixed font tables, then each
+/// header followed by its UTF-16 units. Two zero counts and one f64 height
+/// request line spacing. Use disjoint slices and discard output on failure.
+@export("tsdraft_measure")
+pub fn measure(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() < 8 { return 0 }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    let fonts = std.bytes.load_u32_le(data, 4).to_u64()
+    if count == 0 {
+        if fonts != 0 || data.len() != 16 || out.len() < 8 { return 0 }
+        text_put(mut out, 0, text_number(data, 8) * 5.0 / 3.0)
+        return 8
+    }
+    let size = count * TEXT_RESULT
+    if size > out.len() || size > 0xffffffff || fonts == 0 || fonts > count { return 0 }
+    let pos = 8 + fonts * TEXT_FACE
+    if pos + count * TEXT_HEADER > data.len() { return 0 }
+    for i in 0..count {
+        if pos + TEXT_HEADER > data.len() { return 0 }
+        let units = std.bytes.load_u32_le(data, pos).to_u64()
+        let font = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let end = pos + TEXT_HEADER + units * 2
+        if font >= fonts || end > data.len() { return 0 }
+        let face = 8 + font * TEXT_FACE
+        if data[face + 32] > 2 || data[pos + 8] > 3 || data[pos + 9] > 3 { return 0 }
+        let at = i * TEXT_RESULT
+        text_layout(data[pos..end], data[face..face + TEXT_FACE], mut out[at..at + TEXT_RESULT])
+        pos = end
+    }
+    if pos != data.len() { return 0 }
+    size.to_u32()
+}
+
+test "text line spacing and short buffers" {
+    let data = [0u8; 16]
+    text_put(mut data, 8, 0.09375)
+    let out = [0u8; 8]
+    assert measure(data, mut out) == 8
+    assert text_number(out, 0) == 0.15625
+    assert measure(data, mut out[0..7]) == 0
+    for n in 0..16 { assert measure(data[0..n], mut out) == 0 }
+}
+
+test "text bearings, widening, lean and a quarter turn" {
+    let data = [0u8; 10874]
+    data[0] = 1
+    data[4] = 1
+    text_put(mut data, 8, 0.25)
+    let row = 8 + 40 + 33 * TEXT_GLYPH
+    text_put(mut data, row, -0.25)
+    text_put(mut data, row + 8, 1.0)
+    text_put(mut data, row + 16, 0.25)
+    data[row + 48] = 1
+    let pos = 8 + TEXT_FACE
+    data[pos] = 1
+    data[pos + 8] = 1
+    data[pos + 9] = 3
+    text_put(mut data, pos + 16, 2.0)
+    text_put(mut data, pos + 24, 2.0)
+    text_put(mut data, pos + 32, 0.5)
+    text_put(mut data, pos + 64, 1.0)
+    data[pos + TEXT_HEADER] = 65
+    let out = [0u8; 144]
+    assert measure(data, mut out) == 144
+    assert text_number(out, 56) == 0.0
+    assert text_number(out, 64) == 6.0
+    assert text_number(out, 72) == -0.5
+    assert text_number(out, 80) == -3.0
+    assert text_number(out, 104) == -2.5
+    assert text_number(out, 112) == 4.0
+    assert measure(data, mut out[0..143]) == 0
+    assert measure(data[0..data.len() - 1], mut out) == 0
+    data[pos + 4] = 1
+    assert measure(data, mut out) == 0
+    data[pos + 4] = 0
+    data[pos] = 0
+    assert measure(data, mut out) == 0
+}

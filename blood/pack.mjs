@@ -1,0 +1,133 @@
+// Run after pnpm build and blood/build.sh. Only the temporary package gets
+// the Node entry. Its browser default and all existing types stay as built.
+import { execFileSync } from "node:child_process";
+import {
+  copyFileSync,
+  cpSync,
+  globSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, posix } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const blood = import.meta.dirname;
+const root = dirname(blood);
+const output = join(blood, "dist");
+
+// Follow only the browser adapter's static imports and re-exports. Resolve
+// source imports to the same compiled modules as the public API.
+function copyAdapters(stage) {
+  const files = new Set(["blood/wasm.mjs"]);
+
+  for (const file of files) {
+    const source = readFileSync(join(root, file), "utf8");
+    const folder = posix.dirname(file);
+
+    const compiled = source.replace(
+      /(\b(?:from|import)\s*["'])([^"']+)(["'])/g,
+      (match, start, specifier, end) => {
+        const target = posix.join(folder, specifier);
+
+        if (target.startsWith("src/") && target.endsWith(".ts")) {
+          const js = "dist/" + target.slice(4, -3) + ".js";
+
+          return start + posix.relative(folder, js) + end;
+        }
+
+        if (specifier.startsWith(".") && target.startsWith("blood/") && target.endsWith(".mjs")) {
+          files.add(target);
+
+          return match;
+        }
+
+        throw new Error(`Unexpected dependency in ${file}: ${specifier}`);
+      },
+    );
+
+    mkdirSync(join(stage, folder), { recursive: true });
+    writeFileSync(join(stage, file), compiled);
+  }
+}
+
+async function addEngine(stage) {
+  copyAdapters(stage);
+  const dir = join(stage, "blood");
+  const binary = join(dir, "tsdraft.wasm");
+  copyFileSync(join(output, "tsdraft.wasm"), binary);
+
+  // Validate the staged imports and Wasm symbols before packing. Discover the
+  // overrides by identity so adding an adapter needs no second export list.
+  const api = await import(pathToFileURL(join(stage, "dist/index.js")));
+  const { wasmEngine } = await import(pathToFileURL(join(dir, "wasm.mjs")));
+  const engine = await wasmEngine(readFileSync(binary));
+  const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
+  writeFileSync(
+    join(dir, "index.js"),
+    `import { readFileSync } from "node:fs";
+import { wasmEngine } from "./wasm.mjs";
+export * from "../dist/index.js";
+const bytes = readFileSync(new URL("./tsdraft.wasm", import.meta.url));
+export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
+`,
+  );
+  writeFileSync(
+    join(dir, "wasm.d.mts"),
+    `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js")>;
+`,
+  );
+}
+
+export async function pack() {
+  const stage = mkdtempSync(join(tmpdir(), "tsdraft-blood-pack-"));
+
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+
+    // Copy literal paths directly so a missing build fails before npm pack.
+    const files = manifest.files.flatMap((file) =>
+      file.includes("*") ? globSync(file, { cwd: root }) : [file],
+    );
+
+    for (const file of [...files, "README.md", "LICENSE"]) {
+      cpSync(join(root, file), join(stage, file), { recursive: true });
+    }
+
+    manifest.private = true;
+    manifest.version += "-blood";
+    delete manifest.scripts;
+    delete manifest.devDependencies;
+    delete manifest.packageManager;
+    manifest.files.push("blood");
+    const entry = manifest.exports["."];
+    manifest.exports["."] = {
+      types: entry.types,
+      browser: entry.default,
+      node: "./blood/index.js",
+      default: entry.default,
+    };
+    manifest.exports["./wasm"] = { types: "./blood/wasm.d.mts", default: "./blood/wasm.mjs" };
+    manifest.exports["./tsdraft.wasm"] = "./blood/tsdraft.wasm";
+    writeFileSync(join(stage, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+    await addEngine(stage);
+
+    const filename = execFileSync(
+      "npm",
+      ["pack", "--ignore-scripts", "--silent", "--pack-destination", output],
+      {
+        cwd: stage,
+        encoding: "utf8",
+      },
+    ).trim();
+
+    return join(output, filename);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) console.log(await pack());

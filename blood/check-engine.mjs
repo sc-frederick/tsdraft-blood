@@ -4,6 +4,16 @@ import { readDWG, toDWG } from "../src/index.ts";
 import { readContainer } from "../src/read/dwg/container.ts";
 import site from "../examples/site-plan.ts";
 import permit from "../examples/plan-set/set.ts";
+import { checkRender } from "./check-render.mjs";
+import { checkDXFR2018 } from "./check-dxf-r2018.mjs";
+import { checkContainer } from "./check-container.mjs";
+import { checkCurves } from "./check-curves.mjs";
+import { checkObjectRead } from "./check-object-read.mjs";
+import { checkObjects } from "./check-objects.mjs";
+import { checkDXFRead } from "./check-dxf-read.mjs";
+import { checkSVGParser } from "./check-svg-parser.mjs";
+import { checkGeometry } from "./check-geometry.mjs";
+import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkPDF } from "./check-pdf.mjs";
@@ -17,6 +27,16 @@ assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 const engines = [nativeEngine(), await wasmEngine(wasm)];
 
 for (const engine of engines) {
+  checkDXFR2018(engine);
+  checkRender(engine);
+  checkContainer(engine);
+  checkObjects(engine);
+  checkCurves(engine);
+  await checkObjectRead(engine);
+  await checkDXFRead(engine);
+  checkSVGParser(engine);
+  checkGeometry(engine);
+  checkMeasure(engine);
   checkDecode(engine);
   checkDXFR12(engine);
   checkPDF(engine);
@@ -52,4 +72,4 @@ for (const [name, drawing] of [
   console.log("Matched DWG write, read and diagnostics for " + name);
 }
 
-console.log("Native and Wasm passed DWG, R12 DXF and PDF checks");
+console.log("Native and Wasm passed DWG, DXF, SVG, PDF, text and geometry checks");

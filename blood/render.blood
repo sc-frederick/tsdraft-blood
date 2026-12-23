@@ -1,0 +1,169 @@
+// SVG geometry for a run of solid entities. The host supplies the visible
+// entities and the same axes and trig values its other paths use. Paint,
+// opacity and escaped data attributes are attached after rendering.
+namespace tsdraft
+
+priv fn svg_number(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+priv fn svg_point(data: [u8], at: u64) -> Point {
+    Point { x: svg_number(data, at), y: svg_number(data, at + 8) }
+}
+
+// Match written(): round in drawing coordinates before removing the
+// viewport origin. Resolve apparent half ties from the exact binary64.
+priv fn svg_written(x: f64) -> f64 fails { DrawingError } {
+    if x.abs() < 4503599627.370496 {
+        let scaled = x * 1000000.0
+        let whole = scaled.round()
+        if (scaled - whole).abs() != 0.5 { return whole / 1000000.0 }
+    }
+    let decimal = coordinate(x)?
+    std.num.parse_f64(decimal) catch {
+        std.Malformed { .. } => { fail drawing_error("invalid SVG coordinate") }
+    }
+}
+
+priv struct SvgPoint {
+    priv x: str
+    priv y: str
+}
+
+priv fn svg_place(m: [u8], p: Point) -> SvgPoint fails { DrawingError } {
+    let x = p.x
+    let y = p.y
+    if m.len() != 0 {
+        x = svg_number(m, 0) * p.x + svg_number(m, 16) * p.y + svg_number(m, 32)
+        y = svg_number(m, 8) * p.x + svg_number(m, 24) * p.y + svg_number(m, 40)
+        if m.len() == 64 {
+            x = svg_written(x)? - svg_number(m, 48)
+            y = svg_written(y)? - svg_number(m, 56)
+        }
+    }
+    SvgPoint { x: coordinate(x)?, y: coordinate(y)? }
+}
+
+priv fn svg_endpoint(m: [u8], center: Point, radius: f64, direction: Point) -> SvgPoint fails { DrawingError } {
+    svg_place(m, Point {
+        x: center.x + radius * direction.x,
+        y: center.y + radius * direction.y
+    })?
+}
+
+priv fn svg_round(m: [u8], body: [u8], sweep: u8, large: u8) -> str fails { DrawingError } {
+    let center = svg_point(body, 0)
+    let rx = coordinate(svg_number(body, 16))?
+    let ry = coordinate(svg_number(body, 24))?
+    let rotation = svg_number(body, 32)
+    let turn = coordinate(rotation)?
+    if body.len() == 80 {
+        let radius = svg_number(body, 40)
+        let a = svg_endpoint(m, center, radius, svg_point(body, 48))?
+        let b = svg_endpoint(m, center, radius, svg_point(body, 64))?
+        // An almost complete turn whose ends round together is a full
+        // circle or ellipse. A path with those ends draws nothing.
+        if large == 0 || a.x != b.x || a.y != b.y {
+            return "<path d=\"M ${a.x} ${a.y} A $rx $ry $turn $large $sweep ${b.x} ${b.y}\""
+        }
+    }
+    let c = svg_place(m, center)?
+    if rx == ry { return "<circle cx=\"${c.x}\" cy=\"${c.y}\" r=\"$rx\"" }
+    let tag = "<ellipse cx=\"${c.x}\" cy=\"${c.y}\" rx=\"$rx\" ry=\"$ry\""
+    if rotation != 0.0 { tag.push(" transform=\"rotate($turn ${c.x} ${c.y})\"") }
+    tag
+}
+
+priv fn svg_tag(kind: u8, m: [u8], body: [u8], sweep: u8, large: u8) -> str fails { DrawingError } {
+    if kind == 1 {
+        let a = svg_place(m, svg_point(body, 0))?
+        let b = svg_place(m, svg_point(body, 16))?
+        return "<line x1=\"${a.x}\" y1=\"${a.y}\" x2=\"${b.x}\" y2=\"${b.y}\""
+    }
+    if kind == 2 || kind == 3 {
+        let tag = if kind == 2 { "<polyline points=\"" } else { "<polygon points=\"" }
+        for i in 0..(body.len() / 16) {
+            let p = svg_place(m, svg_point(body, i * 16))?
+            if i != 0 { tag.push(" ") }
+            tag.push(p.x)
+            tag.push(",")
+            tag.push(p.y)
+        }
+        tag.push("\"")
+        return tag
+    }
+    svg_round(m, body, sweep, large)?
+}
+
+/// Records are kind, matrix size in doubles (0, 6 or 8), sweep, large,
+/// LE u32 point count, matrix and XY pairs. A round has rx, ry, turn.
+/// An arc adds radius and two direction pairs. Return newline-separated
+/// opening tags through the geometry attributes, or zero on refusal.
+@export("tsdraft_render")
+pub fn render(data: [u8], mut out: [u8]) -> u32 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 8 { return 0 }
+        let kind = data[at]
+        let matrix = data[at + 1].to_u64() * 8
+        let sweep = data[at + 2]
+        let large = data[at + 3]
+        let n = std.bytes.load_u32_le(data, at + 4).to_u64()
+        if matrix != 0 && matrix != 48 && matrix != 64 { return 0 }
+        if kind < 1 || kind > 5 || sweep > 1 || large > 1 || n > 4096 { return 0 }
+        if (kind == 1 && n != 2) || (kind >= 4 && n != 1) { return 0 }
+        let extra: u64 = if kind == 4 { 24 } else if kind == 5 { 64 } else { 0 }
+        let size = matrix + n * 16 + extra
+        at += 8
+        if size > data.len() - at { return 0 }
+        let m = data[at..at + matrix]
+        let body = data[at + matrix..at + size]
+        let tag = svg_tag(kind, m, body, sweep, large) ?? { return 0 }
+        if used > 0 {
+            if used >= out.len() { return 0 }
+            out[used] = '\n'
+            used += 1
+        }
+        if tag.len() > out.len() - used || used + tag.len() > 0xffffffff { return 0 }
+        for i in 0..tag.len() { out[used + i] = tag.byte(i) }
+        used += tag.len()
+        at += size
+    }
+    used.to_u32()
+}
+
+test "SVG geometry rejects truncation, bad counts and short output" {
+    let data = [0u8; 40]
+    data[0] = 1
+    data[4] = 2
+    std.bytes.store_u64_le_slice(mut data, 8, 0.0078125f64.to_bits())
+    let out = [0u8; 128]
+    let n = render(data, mut out).to_u64()
+    assert (std.text.from_utf8_slice(out[0..n]) ?? "") == "<line x1=\"0.007813\" y1=\"0\" x2=\"0\" y2=\"0\""
+    assert render(data, mut out[0..n-1]) == 0
+    for i in 0..data.len() { assert render(data[0..i], mut out) == 0 }
+    data[4] = 1
+    assert render(data, mut out) == 0
+    data[0] = 4
+    assert render(data, mut out) == 0
+}
+
+test "SVG rounded endpoints distinguish long and short arcs" {
+    let data = [0u8; 88]
+    data[0] = 5
+    data[2] = 1
+    data[4] = 1
+    for offset in [24u64, 32, 48, 56, 72] {
+        std.bytes.store_u64_le_slice(mut data, offset, 1.0f64.to_bits())
+    }
+    std.bytes.store_u64_le_slice(mut data, 80, (-0.0000004f64).to_bits())
+    let out = [0u8; 128]
+    let n = render(data, mut out).to_u64()
+    assert (std.text.from_utf8_slice(out[0..n]) ?? "") == "<path d=\"M 1 0 A 1 1 0 0 1 1 0\""
+    data[3] = 1
+    n = render(data, mut out).to_u64()
+    assert (std.text.from_utf8_slice(out[0..n]) ?? "") == "<circle cx=\"0\" cy=\"0\" r=\"1\""
+    std.bytes.store_u64_le_slice(mut data, 8, std.f64.NAN.to_bits())
+    assert render(data, mut out) == 0
+}

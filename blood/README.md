@@ -1,9 +1,10 @@
 # tsdraft in Blood
 
-This is an opt-in engine for the fork. It exposes tsdraft’s existing JavaScript
-API and routes the operations below through one native library or one WebAssembly
-module. Other calls run their TypeScript implementations. The npm package and
-CLI still use TypeScript by default.
+The fork has a standalone Blood command and a hybrid engine for applications
+that use tsdraft's JavaScript API. The command works without Node. The engine
+uses Blood through Wasm or a native library, with TypeScript handling the
+features that have yet to move. The ordinary repository build still runs the
+reference implementation. Nothing in the following steps publishes a package.
 
 ## Build and verify
 
@@ -14,18 +15,64 @@ the repository root.
 
 ```sh
 pnpm install --frozen-lockfile
-cd blood
-./verify.sh
-cd ..
+blood/verify.sh
 pnpm verify
+pnpm build
+node blood/check-package.mjs
 ```
 
 [verify.sh](verify.sh) runs the Blood tests on the VM and native engine, checks
-and lints the package, builds both libraries and runs the comparison tests.
+and lints the package, builds both libraries and the command and runs the comparison tests.
 Use [build.sh](build.sh) alone to rebuild. All generated files go in `blood/dist/`.
 The build names `tsdraft.compress_page` as its entry point. Blood includes all
 exports listed in the manifest. The header in `dist/tsdraft.h` describes the
 native ABI.
+
+To run the upstream library tests with the public imports redirected to
+Wasm, use the following command. Prefix it with `TSDRAFT_BACKEND=native`
+for native. Direct internal imports keep using the reference implementation.
+
+```sh
+node --import ./blood/reference-tests.mjs --test --test-reporter=./scripts/test-reporter.ts test/*.test.ts
+```
+
+## Standalone command
+
+From the repository root, try a plate with four holes or supply an R12
+drawing in the same JSON format that `createDrawing({ dxf: "R12" }).build()`
+produces.
+
+```sh
+cli=./blood/dist/tsdraft-blood
+"$cli" example > plate.dxf
+cat > line.json <<'JSON'
+{"format":0,"units":"in","dxf":"R12","layers":[{"name":"0","color":7}],
+ "entities":[{"kind":"line","layer":"0","from":[0,0],"to":[8,4]}]}
+JSON
+"$cli" check line.json
+"$cli" write line.json > line.dxf
+"$cli" svg - < line.json > line.svg
+```
+
+The [drawing model](drawing.blood) supports layers with indexed colors,
+lines, plain polylines, circles, arcs and single-line text. The command
+checks this subset, including layer references and numeric limits. It rejects
+unsupported fields. Input is limited to 64 MiB and one million entities.
+The [model-space SVG](drawing-svg.blood) uses the default view and txt.shx.
+Regenerate the palette and text tables with `node blood/generate-tables.mjs`
+after changing the TypeScript metrics or colors.
+
+## Install a local npm build
+
+[check-package.mjs](check-package.mjs) packs a private prerelease into
+`blood/dist/`, installs it offline in a temporary directory and checks its
+API, CLI, declarations and Wasm calls. Run `node blood/pack.mjs` after
+both builds to just create the archive. Install that archive in a consumer
+with `npm install /path/to/tsdraft-0.9.1-blood.tgz`. The package name stays
+`tsdraft`. Node imports and the original Node CLI load Wasm automatically.
+Browser imports keep the regular library by default. Applications can load
+the exported `tsdraft/tsdraft.wasm` asset and pass its bytes to `wasmEngine`
+from `tsdraft/wasm`. The native shared library is separate.
 
 ## Try the engine
 
@@ -53,21 +100,26 @@ application needs a bundler that handles them. The comparison tests run in Node.
 
 ## What runs in Blood
 
-- **DWG** — [compress](lz77.blood) and [decode](decode.blood) default AC1018+
-  data pages. The reader uses Blood for streams expanding to 29,696 bytes with
-  the exact terminator and two zero bytes. Short streams, other page sizes,
-  nonstandard padding and failed decodes go to the normal reader, which keeps
-  its diagnostics. Container bounds, checksums, maps and CAD objects stay in
-  TypeScript. `compressPage` and `decompressPage` also work on individual pages.
-- **DXF** — [write R12](dxf-r12.blood) sections, tables and entity groups.
-  Use `toDXF(drawing, { version: "R12" })` or a drawing created for R12.
-  [The adapter](dxf-r12.mjs) lints, formats numbers and escapes text. It limits
-  each buffer to 500 million bytes. R2018 still uses the TypeScript writer.
-- **PDF** — [assemble](pdf.blood) the objects, binary streams, cross-reference
-  table, file ID and trailer for both `toPDF` and `svgToPDF`. TypeScript still
-  draws sheets, translates SVG to page operators, prepares fonts and images,
-  and calls the supplied deflater. [The adapter](pdf.mjs) packs one document
-  per call. Large plots need memory for the packed records and the PDF at once.
+- **DWG writes** use [object framing](objects.blood), [metadata sections](sections.blood),
+  [page compression](lz77.blood) and [container assembly](container.blood)
+  for standard AC1032 output. TypeScript builds the database and field streams.
+- **DWG reads** use [page decoding](decode.blood) for standard full pages
+  and [handle maps and frame indexing](object-read.blood) for supported files.
+  TypeScript still parses the container, schemas and geometry and diagnoses
+  damaged or nonstandard input. Edits keep their original implementation.
+- **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
+  for common entities, including inserts, paragraphs and hatches. TypeScript
+  supplies R2018 document structure, handles, dimensions, tables, viewports
+  and unsupported records. The [reader](dxf-read.blood) scans groups before
+  TypeScript interprets entities.
+- **Geometry and text** include [polyline bounds and bulges](geometry.blood),
+  [ellipses and splines](curves.blood) and [text measurements](measure.blood).
+  Overrides apply to calls on the engine. Internal TypeScript calls can still
+  use the original functions. Trigonometric results can differ by a few ulps.
+- **SVG and PDF** batch [solid geometry](render.blood), [scan SVG markup](svg-parser.blood)
+  and [assemble PDF objects, streams and cross-references](pdf.blood).
+  TypeScript still controls sheet layout, clipping, styles, text, images
+  and page painting. The caller supplies the optional deflater.
 
 The byte functions accept disjoint input and output buffers. A zero return
 means failure and the caller must discard the output. The JavaScript adapters
@@ -98,8 +150,8 @@ the chosen matches backwards. The published TypeScript API is unchanged.
 input of 4 to 29,696 bytes, 29,817 bytes of output space suffice for an
 all-literal stream. The return value is the number of bytes written, or zero
 for an invalid length or insufficient space. The compressor handles data
-pages only. The two system maps, the quick compressor used for edits and
-custom match search settings stay in TypeScript.
+pages only. The container has its own system-map compressor. Edits and custom
+match search settings use TypeScript.
 
 The [synthetic checks](check-compression.mjs) compare output bytes against
 TypeScript and round-trip the streams through tsdraft's decoder. The
@@ -130,20 +182,14 @@ as fast, reducing full export time by 32%. Wasm compressed them 2.51 times
 as fast and reduced full export time by 27%. These measurements compare the
 specific implementations above, including their different memory layouts.
 
-## Next steps for the port
+## Remaining work
 
-1. Profile the full permit plot. Measure viewport transforms, clipping, text
-   measurement and SVG parsing separately. Port the largest measured cost first.
-   Keep one set of visibility and layout rules for previews and plots.
-2. Move geometry and styling into shared Blood data structures. Start with the
-   primitives R12 already handles, then add blocks, xrefs, fonts and layouts.
-   Pass batches of entities across the boundary and preserve drawing order.
-3. Share those records with the R2018 DXF and DWG object writers and readers.
-   Compare handles, ownership, diagnostics, edit round trips and resource limits
-   with the reference tests. Follow the [DWG clean-room rules](../docs/agents/reading.md#clean-room-rules-for-dwg).
-4. Wire the verified engine into the CLI, MCP and preview. Keep TypeScript
-   authoring on npm. Test the installed tarball with Wasm and with each
-   supported native build before changing any default.
+The full builder, lint and standards rules, advanced entities, layouts,
+editing and inspection still depend on TypeScript. The Node CLI, preview
+and MCP server still need a host. Keep using the reference tests and follow
+the [clean-room rules](../docs/agents/reading.md#clean-room-rules-for-dwg)
+as the DWG database, object fields and legacy readers move over.
+Measure complete plots as each additional stage moves into Blood.
 
 ## Updating Blood
 

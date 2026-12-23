@@ -19,4 +19,5 @@ Use it for reference only. Keep local changes and imports out of that tree.
 
 Run Blood commands from `blood/`. Iterate with `blood test`, then run
 `blood check`, `blood lint` and the [build checks](blood/README.md).
-Run `pnpm verify` at the repository root for tsdraft.
+From the repository root, run `blood/verify.sh` and `pnpm verify`. For changes
+to the shipped adapters, also run `pnpm build && node blood/check-package.mjs`.

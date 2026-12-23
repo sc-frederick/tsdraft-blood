@@ -7,7 +7,7 @@ import { BitReader, Malformed } from "./bits.ts";
 import { GROWTH_WORDS, RECORD_WORDS, type DecodeBudget } from "./decode.ts";
 import type { Container } from "./container.ts";
 import { handleOf, keyOf, LIMIT, shifted } from "./handles.ts";
-import { decodeObject, readObjectMap, readRawObject } from "./objects.ts";
+import { decodeObject, readObjectMap, readRawObject, type ObjectReader } from "./objects.ts";
 import { SECTIONS_2018, type SectionFormat } from "./sections.ts";
 
 /** What the document knows of a record, as bits of `flags`. */
@@ -630,8 +630,9 @@ export function buildDocument(
   mostReferences = MOST_REFERENCES,
   format: SectionFormat = SECTIONS_2018,
   budget?: DecodeBudget,
+  reader?: ObjectReader,
 ): DwgDocument {
-  const { entries: listed, sections: mapParts } = readObjectMap(map, mostObjects);
+  const { entries: listed, sections: mapParts } = readObjectMap(map, mostObjects, reader);
   // The last entry of a handle takes its place (spec 20.2).
   const last = new Map<number, number>();
   listed.forEach((e, i) => last.set(e.handle, i));
@@ -643,6 +644,7 @@ export function buildDocument(
     .map((_, i) => i)
     .sort((a, b) => listed[a]!.offset - listed[b]!.offset || replaced(a) - replaced(b) || a - b);
 
+  const frame = reader?.frames(objects, listed, order, format);
   const count = order.length;
   const handles = new Float64Array(count);
   const offsets = new Float64Array(count);
@@ -676,12 +678,15 @@ export function buildDocument(
       continue;
     }
 
-    let raw: ReturnType<typeof readRawObject>;
+    let raw: ReturnType<typeof readRawObject> | undefined;
 
     try {
-      raw = readRawObject(objects, entry, format);
+      raw = frame ? frame(i) : readRawObject(objects, entry, format);
     } catch (e) {
       if (!(e instanceof Malformed)) throw e;
+    }
+
+    if (!raw) {
       flags[i]! |= RECORD.broken;
       continue;
     }

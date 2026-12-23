@@ -1,0 +1,853 @@
+// AC1032 entities. The adapter supplies linted fields in the order their groups
+// are written, never DXF text. src/dxf-r2018.ts writes the rest of the file and
+// says where each run of entities goes. See dxf-r2018.mjs for the records.
+namespace tsdraft
+
+priv const R18_LIMIT: u64 = 500_000_000
+
+// Below 2^52 millionths a number is formatted here. A larger one has its text
+// after it, since it needs the shortest digits that read back as the double.
+priv const R18_FIXED: f64 = 4503599627370496.0 / 1000000.0
+
+// A turn in millionths of a degree.
+priv const R18_TURN: u64 = 360_000_000
+
+// The most UTF-16 units of an MTEXT's value in one group.
+priv const R18_CHUNK: u64 = 250
+
+@derive(Copy)
+priv struct R18Error {}
+
+@derive(Copy)
+priv struct R18Cursor {
+    priv read: u64
+    priv written: u64
+    priv names: u64
+    // The run's owner by its name, its space, and the next handle it counts.
+    priv owner: u64
+    priv paper: bool
+    priv next: u64
+}
+
+priv fn R18Cursor.take(mut c: R18Cursor, data: [u8], n: u64) -> [u8] from { data } fails { R18Error } {
+    let start = c.read
+    if n > data.len() - start { fail R18Error {} }
+    c.read += n
+    data[start..c.read]
+}
+
+priv fn R18Cursor.byte(mut c: R18Cursor, data: [u8]) -> u8 fails { R18Error } {
+    if c.read == data.len() { fail R18Error {} }
+    let b = data[c.read]
+    c.read += 1
+    b
+}
+
+priv fn R18Cursor.flag(mut c: R18Cursor, data: [u8]) -> bool fails { R18Error } {
+    let b = c.byte(data)?
+    if b > 1 { fail R18Error {} }
+    b == 1
+}
+
+priv fn R18Cursor.word(mut c: R18Cursor, data: [u8]) -> u64 fails { R18Error } {
+    let bytes = c.take(data, 4)?
+    std.bytes.load_u32_le(bytes, 0).to_u64()
+}
+
+// A count of items that each take at least `size` bytes of input.
+priv fn R18Cursor.count(mut c: R18Cursor, data: [u8], size: u64) -> u64 fails { R18Error } {
+    let n = c.word(data)?
+    if n > (data.len() - c.read) / size { fail R18Error {} }
+    n
+}
+
+priv fn R18Cursor.string(mut c: R18Cursor, data: [u8]) -> [u8] from { data } fails { R18Error } {
+    let n = c.word(data)?
+    c.take(data, n)?
+}
+
+priv fn R18Cursor.double(mut c: R18Cursor, data: [u8]) -> u64 fails { R18Error } {
+    let bytes = c.take(data, 8)?
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+// The index of names follows the two counts. r18_write has checked its ranges.
+priv fn R18Cursor.name(mut c: R18Cursor, data: [u8]) -> [u8] from { data } fails { R18Error } {
+    let index = c.word(data)?
+    if index >= c.names { fail R18Error {} }
+    r18_name(data, index)
+}
+
+priv fn r18_name(data: [u8], index: u64) -> [u8] from { data } {
+    let start = std.bytes.load_u32_le(data, 8 + 8 * index).to_u64()
+    let size = std.bytes.load_u32_le(data, 12 + 8 * index).to_u64()
+    data[start..start + size]
+}
+
+priv fn R18Cursor.put(mut c: R18Cursor, mut out: [u8], bytes: [u8]) fails { R18Error } {
+    if bytes.len() > out.len() - c.written { fail R18Error {} }
+    let end = c.written + bytes.len()
+    c.written += std.slice.copy_bytes(mut out[c.written..end], bytes)
+}
+
+priv fn R18Cursor.line(mut c: R18Cursor, mut out: [u8], bytes: [u8]) fails { R18Error } {
+    c.put(mut out, bytes)?
+    c.put(mut out, b"\r\n")?
+}
+
+priv fn R18Cursor.push(mut c: R18Cursor, mut out: [u8], b: u8) fails { R18Error } {
+    if c.written == out.len() { fail R18Error {} }
+    out[c.written] = b
+    c.written += 1
+}
+
+// The digits of a whole number, and the line end when `end` is set.
+priv fn R18Cursor.digits(mut c: R18Cursor, mut out: [u8], value: u64) fails { R18Error } {
+    let size: u64 = 1
+    let rest = value / 10
+    while rest != 0 {
+        size += 1
+        rest /= 10
+    }
+    if size > out.len() - c.written { fail R18Error {} }
+    let n = value
+    let i = c.written + size
+    while i > c.written {
+        i -= 1
+        out[i] = (48 + n % 10).to_u8()
+        n /= 10
+    }
+    c.written += size
+}
+
+priv fn R18Cursor.integer(mut c: R18Cursor, mut out: [u8], value: u64) fails { R18Error } {
+    c.digits(mut out, value)?
+    c.put(mut out, b"\r\n")?
+}
+
+// The whole number of millionths nearest to a magnitude below R18_FIXED, and
+// the larger of two as near, as toFixed(6) rounds the exact double.
+priv fn r18_millionths(x: f64) -> u64 {
+    let scaled = x * 1000000.0
+    let n = scaled.to_u64()
+    let part = scaled - n.to_f64()
+    if part != 0.5 { return if part > 0.5 { n + 1 } else { n } }
+    // The product may have been rounded to the half. A million has 14 bits, so
+    // it multiplies each half of the 53 exactly.
+    let high = std.f64.from_bits(x.to_bits() & 0xffff_ffff_f800_0000)
+    let lost = (high * 1000000.0 - scaled) + (x - high) * 1000000.0
+    if lost < 0.0 { n } else { n + 1 }
+}
+
+// A number of millionths with no zeros at its end and no negative zero.
+priv fn R18Cursor.fixed(mut c: R18Cursor, mut out: [u8], negative: bool, n: u64) fails { R18Error } {
+    if negative && n != 0 { c.push(mut out, '-')? }
+    c.digits(mut out, n / 1_000_000)?
+    let part = n % 1_000_000
+    if part != 0 {
+        let size: u64 = 6
+        while part % 10 == 0 {
+            part /= 10
+            size -= 1
+        }
+        if size + 1 > out.len() - c.written { fail R18Error {} }
+        out[c.written] = '.'
+        let i = size
+        while i > 0 {
+            out[c.written + i] = (48 + part % 10).to_u8()
+            part /= 10
+            i -= 1
+        }
+        c.written += size + 1
+    }
+    c.put(mut out, b"\r\n")?
+}
+
+priv fn R18Cursor.number(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    let bits = c.double(data)?
+    let x = std.f64.from_bits(bits & 0x7fff_ffff_ffff_ffff)
+    if x < R18_FIXED { return c.fixed(mut out, bits >> 63 == 1, r18_millionths(x))? }
+    c.literal(data, mut out)?
+}
+
+// The text of a number the adapter worked out, such as a 15-digit direction.
+priv fn R18Cursor.literal(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    let n = c.byte(data)?.to_u64()
+    let text = c.take(data, n)?
+    if !r18_numeric(text) { fail R18Error {} }
+    c.line(mut out, text)?
+}
+
+// A signed decimal, optionally followed by e+ and two digits.
+priv fn r18_numeric(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 32 { return false }
+    let i: u64 = if s[0] == '-' { 1 } else { 0 }
+    if i == s.len() || !std.text.is_ascii_digit(s[i]) { return false }
+    while i < s.len() && std.text.is_ascii_digit(s[i]) { i += 1 }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        if i == s.len() || !std.text.is_ascii_digit(s[i]) { return false }
+        while i < s.len() && std.text.is_ascii_digit(s[i]) { i += 1 }
+    }
+    i == s.len() || (i + 4 == s.len() && s[i] == 'e' && s[i + 1] == '+' &&
+        std.text.is_ascii_digit(s[i + 2]) && std.text.is_ascii_digit(s[i + 3]))
+}
+
+priv fn R18Cursor.group(mut c: R18Cursor, data: [u8], mut out: [u8], code: [u8]) fails { R18Error } {
+    c.put(mut out, code)?
+    c.number(data, mut out)?
+}
+
+priv fn R18Cursor.point(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    c.group(data, mut out, b"10\r\n")?
+    c.group(data, mut out, b"20\r\n")?
+    c.put(mut out, b"30\r\n0\r\n")?
+}
+
+priv fn R18Cursor.second_point(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    c.group(data, mut out, b"11\r\n")?
+    c.group(data, mut out, b"21\r\n")?
+    c.put(mut out, b"31\r\n0\r\n")?
+}
+
+// An arc's angle, with a turn taken off one that rounds up to it.
+priv fn R18Cursor.angle(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    let bits = c.double(data)?
+    let x = std.f64.from_bits(bits & 0x7fff_ffff_ffff_ffff)
+    if !(x < R18_FIXED) { fail R18Error {} }
+    let negative = bits >> 63 == 1
+    let n = r18_millionths(x)
+    c.fixed(mut out, negative, if !negative && n >= R18_TURN { n - R18_TURN } else { n })?
+}
+
+priv fn R18Cursor.handle(mut c: R18Cursor, mut out: [u8], value: u64) fails { R18Error } {
+    let size: u64 = 1
+    let rest = value >> 4
+    while rest != 0 {
+        size += 1
+        rest >>= 4
+    }
+    if size > out.len() - c.written { fail R18Error {} }
+    let n = value
+    let i = c.written + size
+    while i > c.written {
+        i -= 1
+        let digit = (n & 15).to_u8()
+        out[i] = if digit < 10 { '0' + digit } else { 'A' + (digit - 10) }
+        n >>= 4
+    }
+    c.written += size
+    c.put(mut out, b"\r\n")?
+}
+
+priv fn R18Cursor.counted(mut c: R18Cursor) -> u64 {
+    let own = c.next
+    c.next += 1
+    own
+}
+
+// The hash of keyHandle in src/handles.ts, a part of the key at a time.
+@overflow(wrap)
+priv fn r18_hash(start: u64, part: [u8], lower: bool) -> u64 {
+    let h = start
+    for b in part {
+        let key = if lower && b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        h = (h ^ key.to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn r18_key(prefix: [u8], id: [u8]) -> u64 {
+    r18_hash(r18_hash(0xcbf29ce484222325, prefix, false), id, true)
+}
+
+// Names take the handles from 2^52 up to 2^53.
+priv fn r18_folded(h: u64) -> u64 {
+    0x10_0000_0000_0000 | ((h & 0xf_ffff_ffff_ffff) ^ (h >> 52))
+}
+
+priv fn r18_hex(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// True where a backslash starts \U+XXXX or \M+NXXXX, in either letter case.
+priv fn r18_escape(s: [u8], at: u64) -> bool {
+    if s.len() - at < 7 || s[at + 2] != '+' { return false }
+    let kind = s[at + 1]
+    let i = at + 3
+    if kind == 'M' || kind == 'm' {
+        if s.len() - at < 8 || s[i] < '1' || s[i] > '5' { return false }
+        i += 1
+    } else if kind != 'U' && kind != 'u' {
+        return false
+    }
+    r18_hex(s[i]) && r18_hex(s[i + 1]) && r18_hex(s[i + 2]) && r18_hex(s[i + 3])
+}
+
+// A string that CAD decodes twice, as dxfText in src/format.ts escapes it.
+priv fn R18Cursor.text(mut c: R18Cursor, mut out: [u8], s: [u8]) fails { R18Error } {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b < 32 { fail R18Error {} }
+        if b == '^' {
+            c.put(mut out, s[start..i])?
+            c.put(mut out, b"^ ")?
+            start = i + 1
+        } else if b == '\\' && r18_escape(s, i) {
+            c.put(mut out, s[start..i])?
+            c.put(mut out, b"\\U+005CU+005C")?
+            start = i + 1
+        }
+    }
+    c.line(mut out, s[start..s.len()])?
+}
+
+// How many UTF-16 units an MTEXT's value takes once escaped.
+priv fn r18_units(s: [u8]) -> u64 fails { R18Error } {
+    let units: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        // A pair of units could be cut by a chunk. TypeScript writes those.
+        if (b < 32 && b != '\t') || b >= 0xf0 { fail R18Error {} }
+        if b == '^' || b == '\t' {
+            units += 2
+        } else if b == '\\' && r18_escape(s, i) {
+            units += 7
+        } else if b < 0x80 || b >= 0xc0 {
+            units += 1
+        }
+    }
+    units
+}
+
+@derive(Copy)
+priv struct R18Chunk {
+    priv rest: u64
+    priv used: u64
+}
+
+priv fn R18Cursor.chunk_code(mut c: R18Cursor, mut out: [u8], chunk: R18Chunk) fails { R18Error } {
+    c.put(mut out, if chunk.rest > R18_CHUNK { b"3\r\n" } else { b"1\r\n" })?
+}
+
+priv fn R18Cursor.chunk_push(mut c: R18Cursor, mut out: [u8], mut chunk: R18Chunk, b: u8) fails { R18Error } {
+    if b < 0x80 || b >= 0xc0 {
+        // A caret and what it escapes stay in one group.
+        let full = chunk.used == R18_CHUNK || (b == '^' && chunk.used == R18_CHUNK - 1)
+        if full && chunk.rest > R18_CHUNK {
+            c.put(mut out, b"\r\n")?
+            chunk.rest -= chunk.used
+            chunk.used = 0
+            c.chunk_code(mut out, chunk)?
+        }
+        chunk.used += 1
+    }
+    c.push(mut out, b)?
+}
+
+// The value of an MTEXT, which CAD decodes once: groups 3, then the rest in 1.
+priv fn R18Cursor.paragraph(mut c: R18Cursor, mut out: [u8], s: [u8]) fails { R18Error } {
+    let chunk = R18Chunk { rest: r18_units(s)?, used: 0 }
+    c.chunk_code(mut out, chunk)?
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '\t' {
+            c.chunk_push(mut out, mut chunk, '^')?
+            c.chunk_push(mut out, mut chunk, 'I')?
+            continue
+        }
+        if b == '\\' && r18_escape(s, i) {
+            for e in b"\\U+005C" { c.chunk_push(mut out, mut chunk, e)? }
+            continue
+        }
+        c.chunk_push(mut out, mut chunk, b)?
+        if b == '^' { c.chunk_push(mut out, mut chunk, ' ')? }
+    }
+    c.put(mut out, b"\r\n")?
+}
+
+// Handle, owner, space and layer, which every object of an entity starts with.
+priv fn R18Cursor.placed(mut c: R18Cursor, data: [u8], mut out: [u8], own: u64, owner: u64, layer: [u8]) fails { R18Error } {
+    c.put(mut out, b"5\r\n")?
+    c.handle(mut out, own)?
+    c.put(mut out, b"330\r\n")?
+    if owner == 0 {
+        c.line(mut out, r18_name(data, c.owner))?
+    } else {
+        c.handle(mut out, owner)?
+    }
+    c.put(mut out, b"100\r\nAcDbEntity\r\n")?
+    if c.paper { c.put(mut out, b"67\r\n1\r\n")? }
+    c.put(mut out, b"8\r\n")?
+    c.line(mut out, layer)?
+}
+
+@derive(Copy)
+priv struct R18Entity {
+    priv kind: u8
+    priv own: u64
+    priv id: u64
+    priv id_size: u64
+    priv layer: u64
+}
+
+// The fields before an entity's subclass. Flags say which optional ones follow.
+priv fn R18Cursor.begin(mut c: R18Cursor, data: [u8], mut out: [u8]) -> R18Entity fails { R18Error } {
+    let kind = c.byte(data)?
+    let flags = c.byte(data)?
+    let e = R18Entity { kind: kind, own: 0, id: 0, id_size: 0, layer: c.word(data)? }
+    if e.layer >= c.names || flags > 127 { fail R18Error {} }
+    if flags & 1 != 0 {
+        e.id_size = c.byte(data)?.to_u64()
+        e.id = c.read
+        let id = c.take(data, e.id_size)?
+        if id.len() == 0 { fail R18Error {} }
+        e.own = r18_folded(r18_key(b"", id))
+    } else {
+        e.own = c.counted()
+    }
+    match kind {
+        1 => c.put(mut out, b"0\r\nLINE\r\n")?,
+        2 => c.put(mut out, b"0\r\nLWPOLYLINE\r\n")?,
+        3 => c.put(mut out, b"0\r\nCIRCLE\r\n")?,
+        4 => c.put(mut out, b"0\r\nARC\r\n")?,
+        5 => c.put(mut out, b"0\r\nPOINT\r\n")?,
+        6 => c.put(mut out, b"0\r\nTEXT\r\n")?,
+        7 => c.put(mut out, b"0\r\nINSERT\r\n")?,
+        8 => c.put(mut out, b"0\r\nELLIPSE\r\n")?,
+        9 => c.put(mut out, b"0\r\nMTEXT\r\n")?,
+        10 => c.put(mut out, b"0\r\nHATCH\r\n")?,
+        _ => fail R18Error {},
+    }
+    c.placed(data, mut out, e.own, 0, r18_name(data, e.layer))?
+    if flags & 2 != 0 {
+        c.put(mut out, b"6\r\n")?
+        let linetype = c.name(data)?
+        c.line(mut out, linetype)?
+    }
+    if flags & 4 != 0 {
+        c.put(mut out, b"62\r\n")?
+        let color = c.byte(data)?.to_u64()
+        c.integer(mut out, color)?
+    }
+    if flags & 8 != 0 {
+        c.put(mut out, b"420\r\n")?
+        let rgb = c.word(data)?
+        c.integer(mut out, rgb)?
+    }
+    if flags & 16 != 0 {
+        c.put(mut out, b"440\r\n")?
+        let transparency = c.word(data)?
+        c.integer(mut out, transparency)?
+    }
+    if flags & 32 != 0 {
+        // Hundredths of a millimetre, or a negative code, biased to stay above 0.
+        let weight = c.word(data)?
+        c.put(mut out, b"370\r\n")?
+        if weight < 3 { c.push(mut out, '-')? }
+        c.integer(mut out, if weight < 3 { 3 - weight } else { weight - 3 })?
+    }
+    if flags & 64 != 0 { c.group(data, mut out, b"48\r\n")? }
+    e
+}
+
+priv fn R18Cursor.polyline(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    // 1 closed, 2 linetype generation, 4 widths at each point, 8 bulges.
+    let flags = c.byte(data)?.to_u64()
+    let widths = flags & 4 != 0
+    let bulges = flags & 8 != 0
+    if flags > 15 { fail R18Error {} }
+    let count = c.count(data, 16)?
+    c.put(mut out, b"100\r\nAcDbPolyline\r\n90\r\n")?
+    c.integer(mut out, count)?
+    c.put(mut out, b"70\r\n")?
+    c.integer(mut out, (flags & 1) + (if flags & 2 != 0 { 128 } else { 0 }))?
+    if !widths { c.group(data, mut out, b"43\r\n")? }
+    for _ in 0..count {
+        c.group(data, mut out, b"10\r\n")?
+        c.group(data, mut out, b"20\r\n")?
+        if widths {
+            c.group(data, mut out, b"40\r\n")?
+            c.group(data, mut out, b"41\r\n")?
+        }
+        if bulges {
+            let at = c.read
+            let x = std.f64.from_bits(c.double(data)? & 0x7fff_ffff_ffff_ffff)
+            // A straight side has no bulge, as written.
+            if x < R18_FIXED && r18_millionths(x) == 0 { continue }
+            c.read = at
+            c.group(data, mut out, b"42\r\n")?
+        }
+    }
+}
+
+// A text's fields up to the justification across the line. Returns the one
+// down it, which each kind of text writes in a place of its own.
+priv fn R18Cursor.text_fields(mut c: R18Cursor, data: [u8], mut out: [u8]) -> u64 fails { R18Error } {
+    // 1 rotation, 2 width factor, 4 oblique angle, 8 mirrored, then the two
+    // justifications in four bits each.
+    let flags = std.bytes.load_u16_le(c.take(data, 2)?, 0).to_u64()
+    let align = (flags >> 4) & 15
+    let valign = flags >> 8
+    if align > 4 || valign > 3 { fail R18Error {} }
+    c.put(mut out, b"100\r\nAcDbText\r\n")?
+    let at = c.read
+    c.point(data, mut out)?
+    c.group(data, mut out, b"40\r\n")?
+    let value = c.string(data)?
+    c.put(mut out, b"1\r\n")?
+    c.text(mut out, value)?
+    if flags & 1 != 0 { c.group(data, mut out, b"50\r\n")? }
+    if flags & 2 != 0 { c.group(data, mut out, b"41\r\n")? }
+    if flags & 4 != 0 { c.group(data, mut out, b"51\r\n")? }
+    let style = c.name(data)?
+    c.put(mut out, b"7\r\n")?
+    c.line(mut out, style)?
+    if align > 0 {
+        c.put(mut out, b"72\r\n")?
+        c.integer(mut out, align)?
+    }
+    if align > 0 || valign > 0 {
+        // A justified text is placed by its alignment point, the same point.
+        let after = c.read
+        c.read = at
+        c.second_point(data, mut out)?
+        c.read = after
+    }
+    if flags & 8 != 0 { c.put(mut out, b"210\r\n0\r\n220\r\n0\r\n230\r\n-1\r\n")? }
+    valign
+}
+
+priv fn R18Cursor.insert(mut c: R18Cursor, data: [u8], mut out: [u8], e: R18Entity) fails { R18Error } {
+    // 1 and 2 the scales that are not 1, 4 rotation.
+    let flags = c.byte(data)?
+    if flags > 7 { fail R18Error {} }
+    let attributes = c.count(data, 8)?
+    c.put(mut out, b"100\r\nAcDbBlockReference\r\n")?
+    if attributes > 0 { c.put(mut out, b"66\r\n1\r\n")? }
+    let block = c.name(data)?
+    c.put(mut out, b"2\r\n")?
+    c.line(mut out, block)?
+    c.point(data, mut out)?
+    if flags & 1 != 0 { c.group(data, mut out, b"41\r\n")? }
+    if flags & 2 != 0 { c.group(data, mut out, b"42\r\n")? }
+    if flags & 4 != 0 { c.group(data, mut out, b"50\r\n")? }
+    if attributes == 0 { return }
+
+    let id = data[e.id..e.id + e.id_size]
+    for _ in 0..attributes {
+        let layer = c.name(data)?
+        let tag = c.string(data)?
+        let own = if id.len() == 0 { c.counted() } else {
+            r18_folded(r18_hash(r18_hash(r18_key(b"attrib:", id), b"/", false), tag, false))
+        }
+        c.put(mut out, b"0\r\nATTRIB\r\n")?
+        c.placed(data, mut out, own, e.own, layer)?
+        let valign = c.text_fields(data, mut out)?
+        c.put(mut out, b"100\r\nAcDbAttribute\r\n280\r\n0\r\n2\r\n")?
+        c.text(mut out, tag)?
+        c.put(mut out, b"70\r\n0\r\n")?
+        if valign > 0 {
+            c.put(mut out, b"74\r\n")?
+            c.integer(mut out, valign)?
+        }
+        c.put(mut out, b"280\r\n1\r\n")?
+    }
+    let end = if id.len() == 0 { c.counted() } else { r18_folded(r18_key(b"attrib-end:", id)) }
+    c.put(mut out, b"0\r\nSEQEND\r\n")?
+    c.placed(data, mut out, end, e.own, r18_name(data, e.layer))?
+}
+
+priv fn R18Cursor.mtext(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    // 1 turned, 2 masked, 4 a mask with a color of its own, 8 exact spacing.
+    let flags = c.byte(data)?
+    let attachment = c.byte(data)?
+    if flags > 15 || attachment == 0 || attachment > 9 { fail R18Error {} }
+    c.put(mut out, b"100\r\nAcDbMText\r\n")?
+    c.point(data, mut out)?
+    c.group(data, mut out, b"40\r\n")?
+    c.group(data, mut out, b"41\r\n")?
+    c.put(mut out, b"46\r\n0\r\n71\r\n")?
+    c.integer(mut out, attachment.to_u64())?
+    c.put(mut out, b"72\r\n1\r\n")?
+    let value = c.string(data)?
+    c.paragraph(mut out, value)?
+    let style = c.name(data)?
+    c.put(mut out, b"7\r\n")?
+    c.line(mut out, style)?
+    if flags & 1 != 0 {
+        c.put(mut out, b"11\r\n")?
+        c.literal(data, mut out)?
+        c.put(mut out, b"21\r\n")?
+        c.literal(data, mut out)?
+        c.put(mut out, b"31\r\n0\r\n")?
+    }
+    c.put(mut out, if flags & 8 != 0 { b"73\r\n2\r\n" } else { b"73\r\n1\r\n" })?
+    c.group(data, mut out, b"44\r\n")?
+    if flags & 2 == 0 { return }
+    if flags & 4 != 0 {
+        let color = c.byte(data)?.to_u64()
+        c.put(mut out, b"90\r\n1\r\n63\r\n")?
+        c.integer(mut out, color)?
+    } else {
+        c.put(mut out, b"90\r\n3\r\n63\r\n256\r\n")?
+    }
+    c.group(data, mut out, b"45\r\n")?
+    c.put(mut out, b"441\r\n0\r\n")?
+}
+
+priv fn R18Cursor.hatch(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    let lined = c.flag(data)?
+    c.put(mut out, b"100\r\nAcDbHatch\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n210\r\n0\r\n220\r\n0\r\n230\r\n1\r\n2\r\n")?
+    if lined {
+        let name = c.name(data)?
+        c.line(mut out, name)?
+        c.put(mut out, b"70\r\n0\r\n")?
+    } else {
+        c.put(mut out, b"SOLID\r\n70\r\n1\r\n")?
+    }
+    let loops = c.count(data, 5)?
+    c.put(mut out, b"71\r\n0\r\n91\r\n")?
+    c.integer(mut out, loops)?
+    for _ in 0..loops {
+        let bulged = c.flag(data)?
+        let points = c.count(data, 16)?
+        c.put(mut out, if bulged { b"92\r\n2\r\n72\r\n1\r\n73\r\n1\r\n93\r\n" } else { b"92\r\n2\r\n72\r\n0\r\n73\r\n1\r\n93\r\n" })?
+        c.integer(mut out, points)?
+        for _ in 0..points {
+            c.group(data, mut out, b"10\r\n")?
+            c.group(data, mut out, b"20\r\n")?
+            if bulged { c.group(data, mut out, b"42\r\n")? }
+        }
+        c.put(mut out, b"97\r\n0\r\n")?
+    }
+    c.put(mut out, b"75\r\n0\r\n76\r\n")?
+    let kind = c.byte(data)?.to_u64()
+    c.integer(mut out, kind)?
+    if lined {
+        c.group(data, mut out, b"52\r\n")?
+        c.group(data, mut out, b"41\r\n")?
+        let crossed = c.flag(data)?
+        c.put(mut out, if crossed { b"77\r\n1\r\n78\r\n" } else { b"77\r\n0\r\n78\r\n" })?
+        let lines = c.count(data, 14)?
+        c.integer(mut out, lines)?
+        for _ in 0..lines {
+            for code in [53u64, 43, 44, 45, 46] {
+                c.integer(mut out, code)?
+                c.literal(data, mut out)?
+            }
+            let dashes = c.count(data, 2)?
+            c.put(mut out, b"79\r\n")?
+            c.integer(mut out, dashes)?
+            for _ in 0..dashes {
+                c.put(mut out, b"49\r\n")?
+                c.literal(data, mut out)?
+            }
+        }
+    }
+    c.put(mut out, b"98\r\n1\r\n10\r\n0\r\n20\r\n0\r\n")?
+}
+
+priv fn R18Cursor.entity(mut c: R18Cursor, data: [u8], mut out: [u8]) fails { R18Error } {
+    let e = c.begin(data, mut out)?
+    match e.kind {
+        1 => {
+            c.put(mut out, b"100\r\nAcDbLine\r\n")?
+            c.point(data, mut out)?
+            c.second_point(data, mut out)?
+        }
+        2 => c.polyline(data, mut out)?,
+        3 | 4 => {
+            c.put(mut out, b"100\r\nAcDbCircle\r\n")?
+            c.point(data, mut out)?
+            c.group(data, mut out, b"40\r\n")?
+            if e.kind == 4 {
+                c.put(mut out, b"100\r\nAcDbArc\r\n50\r\n")?
+                c.angle(data, mut out)?
+                c.put(mut out, b"51\r\n")?
+                c.angle(data, mut out)?
+            }
+        }
+        5 => {
+            c.put(mut out, b"100\r\nAcDbPoint\r\n")?
+            c.point(data, mut out)?
+            // The file holds the angle the figure is turned clockwise by.
+            let bits = c.double(data)?
+            let x = std.f64.from_bits(bits & 0x7fff_ffff_ffff_ffff)
+            if !(x < R18_FIXED) { fail R18Error {} }
+            let turned = r18_millionths(x) % R18_TURN
+            if turned != 0 {
+                c.put(mut out, b"50\r\n")?
+                c.fixed(mut out, false, if bits >> 63 == 1 { R18_TURN + turned } else { R18_TURN - turned })?
+            }
+        }
+        6 => {
+            let valign = c.text_fields(data, mut out)?
+            // TEXT repeats its subclass before the vertical justification.
+            c.put(mut out, b"100\r\nAcDbText\r\n")?
+            if valign > 0 {
+                c.put(mut out, b"73\r\n")?
+                c.integer(mut out, valign)?
+            }
+        }
+        7 => c.insert(data, mut out, e)?,
+        8 => {
+            c.put(mut out, b"100\r\nAcDbEllipse\r\n")?
+            c.point(data, mut out)?
+            c.second_point(data, mut out)?
+            c.put(mut out, b"210\r\n0\r\n220\r\n0\r\n230\r\n1\r\n")?
+            c.group(data, mut out, b"40\r\n")?
+            c.put(mut out, b"41\r\n")?
+            c.literal(data, mut out)?
+            c.put(mut out, b"42\r\n")?
+            c.literal(data, mut out)?
+        }
+        9 => c.mtext(data, mut out)?,
+        10 => c.hatch(data, mut out)?,
+        _ => fail R18Error {},
+    }
+}
+
+priv fn r18_write(data: [u8], mut out: [u8]) -> u32 fails { R18Error } {
+    let c = R18Cursor { read: 0, written: 0, names: 0, owner: 0, paper: false, next: 0 }
+    let names = c.word(data)?
+    let runs = c.word(data)?
+    if names > (data.len() - 8) / 8 || runs == 0 || runs > (data.len() - 8) / 13 { fail R18Error {} }
+    c.names = names
+
+    // Names go into the file as they are, so none may hold a line end.
+    for _ in 0..names {
+        let start = c.word(data)?
+        let size = c.word(data)?
+        if start > data.len() || size > data.len() - start { fail R18Error {} }
+        for b in data[start..start + size] {
+            if b < 32 { fail R18Error {} }
+        }
+    }
+
+    let table = 4 * runs
+    if table > out.len() { fail R18Error {} }
+    c.written = table
+    for run in 0..runs {
+        c.owner = c.word(data)?
+        c.paper = c.flag(data)?
+        c.next = c.word(data)?
+        if c.owner >= names { fail R18Error {} }
+        let entities = c.count(data, 6)?
+        if entities == 0 { fail R18Error {} }
+        let start = c.written
+        for _ in 0..entities { c.entity(data, mut out)? }
+        let size = c.written - start
+        for i in 0..4 { out[4 * run + i] = ((size >> (8 * i)) & 255).to_u8() }
+    }
+    // The bytes of the names follow the runs, in the order of their index.
+    for i in 0..names {
+        let start = std.bytes.load_u32_le(data, 8 + 8 * i).to_u64()
+        if start != c.read { fail R18Error {} }
+        c.read += std.bytes.load_u32_le(data, 12 + 8 * i).to_u64()
+    }
+    if c.read != data.len() { fail R18Error {} }
+    c.written.to_u32()
+}
+
+/// Write runs of linted R2018 entities into disjoint caller storage: the size
+/// of each run's text as a little-endian u32, then the texts. On a malformed
+/// record or short buffer return zero. The caller must ignore partial output.
+@export("tsdraft_dxf_r2018")
+pub fn dxf_r2018(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() > R18_LIMIT { return 0 }
+    let capacity = std.num.min(out.len(), R18_LIMIT)
+    r18_write(data, mut out[0..capacity]) ?? 0
+}
+
+priv fn r18_fixture(record: [u8]) -> Vec<u8> {
+    // Names: owner 5, layer 0. One run of one entity in model space.
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2)
+    b.push_u32_le(1)
+    let end = 37 + record.len()
+    b.push_u32_le(end.to_u32())
+    b.push_u32_le(1)
+    b.push_u32_le((end + 1).to_u32())
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    b.push_byte(0)
+    b.push_u32_le(0xab)
+    b.push_u32_le(1)
+    b.push_bytes(record)
+    b.push_bytes(b"50")
+    b.into_vec()
+}
+
+priv fn r18_line_record() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_u32_le(1)
+    let numbers: [f64; 4] = [-0.0000004, 0.3, 1234.5, 2.0]
+    for x in numbers { b.push_u64_le(x.to_bits()) }
+    b
+}
+
+test "R2018 line has its handle, owner and trimmed numbers" {
+    let data = r18_fixture(r18_line_record())
+    let out = [0u8; 256]
+    let n = dxf_r2018(data, mut out).to_u64()
+    let want = b"0\r\nLINE\r\n5\r\nAB\r\n330\r\n5\r\n100\r\nAcDbEntity\r\n8\r\n0\r\n100\r\nAcDbLine\r\n10\r\n0\r\n20\r\n0.3\r\n30\r\n0\r\n11\r\n1234.5\r\n21\r\n2\r\n31\r\n0\r\n"
+    assert std.bytes.eq(out[4..n], want)
+    assert std.bytes.load_u32_le(out, 0).to_u64() == want.len()
+    for size in 0..n { assert dxf_r2018(data, mut out[0..size]) == 0 }
+}
+
+test "R2018 refuses every truncated input and every broken header" {
+    let data = r18_fixture(r18_line_record())
+    let out = [0u8; 256]
+    for end in 0..data.len() { assert dxf_r2018(data[0..end], mut out) == 0 }
+    // Counts, name ranges, the run, the tag, the flags and the layer.
+    for i in [0u64, 3, 4, 7, 8, 11, 12, 15, 16, 20, 24, 28, 33, 37, 38, 39, 42] {
+        let saved = data[i]
+        data[i] = 255
+        assert dxf_r2018(data, mut out) == 0
+        data[i] = saved
+    }
+    // A line end in a name would start a group.
+    data[data.len() - 1] = 10
+    assert dxf_r2018(data, mut out) == 0
+}
+
+test "R2018 numbers round the exact double as toFixed does" {
+    assert r18_millionths(0.0000005) == 0
+    assert r18_millionths(1.0000005) == 1_000_001
+    assert r18_millionths(1.0000015) == 1_000_001
+    assert r18_millionths(0.5) == 500_000
+    assert r18_millionths(0.0078125) == 7813
+    assert r18_millionths(4503599627.0) == 4_503_599_627_000_000
+}
+
+test "R2018 ids hash to the handles of handles.ts" {
+    assert r18_folded(r18_key(b"", b"Door-1")) == r18_folded(r18_key(b"", b"door-1"))
+    // The FNV-1a hash of "a" is af63dc4c8601ec8c.
+    assert r18_folded(r18_key(b"", b"a")) == 0x13dc4c8601e67a
+}
+
+test "R2018 number text cannot hold a group" {
+    assert r18_numeric(b"-9.99999999999999e+99")
+    assert r18_numeric(b"0.00000012345678901235")
+    assert !r18_numeric(b"")
+    assert !r18_numeric(b"1\r\n0")
+    assert !r18_numeric(b"NaN")
+    assert !r18_numeric(b"1e+100")
+    assert !r18_numeric(b"3.")
+}
+
+test "R2018 escapes and chunks count UTF-16 units" {
+    assert r18_escape(b"\\U+00e9", 0)
+    assert r18_escape(b"\\m+51234", 0)
+    assert !r18_escape(b"\\m+61234", 0)
+    assert !r18_escape(b"\\U+00g9", 0)
+    assert !r18_escape(b"\\U+00e", 0)
+    assert (r18_units(b"a^\t\\U+00e9\xc3\xa9") ?? 0) == 19
+    assert (r18_units(b"\xf0\x9f\x98\x80") ?? 99) == 99
+    assert (r18_units(b"a\n") ?? 99) == 99
+}

@@ -1,0 +1,201 @@
+// Full-write AC1032 object records (ODA 20.1). The schema writer supplies
+// the three field streams without a type or any framing.
+namespace tsdraft
+
+// ODA 2.14.1, reflected CRC-16. Generate the table once per batch.
+priv fn object_crc_table() -> [u16; 256] {
+    let table = [0u16; 256]
+    for i in 0..256 {
+        let c = i.to_u16()
+        for _ in 0..8 {
+            c = if (c & 1) == 0 { c >> 1 } else { (c >> 1) ^ 0xa001 }
+        }
+        table[i] = c
+    }
+    table
+}
+
+priv fn object_crc(bytes: [u8], table: [u16]) -> u16 {
+    let crc: u16 = 0xc0c1
+    for byte in bytes {
+        crc = (crc >> 8) ^ table[((crc ^ byte.to_u16()) & 255).to_u64()]
+    }
+    crc
+}
+
+// Start each new byte by assignment, including in reused scratch space.
+// Within each byte the high bits come first (ODA chapter 2).
+priv fn object_bits(mut out: [u8], start: u64, value: u64, count: u64) -> u64 {
+    let at = start
+    let left = count
+    while left > 0 {
+        let free = 8 - at % 8
+        let take = std.num.min(left, free)
+        left -= take
+        let mask = (1u64 << take) - 1
+        let bits = (((value >> left) & mask) << (free - take)).to_u8()
+        let i = at / 8
+        out[i] = if free == 8 { bits } else { out[i] | bits }
+        at += take
+    }
+    at
+}
+
+priv fn object_short(mut out: [u8], start: u64, value: u64) -> u64 {
+    let at = object_bits(mut out, start, value, 8)
+    object_bits(mut out, at, value >> 8, 8)
+}
+
+priv fn object_stream(mut out: [u8], start: u64, bytes: [u8], count: u64) -> u64 {
+    let whole = count / 8
+    let shift = start % 8
+    let at = start / 8
+    if shift == 0 {
+        let _ = std.slice.copy_bytes(mut out[at..at + whole], bytes[0..whole])
+    } else {
+        for i in 0..whole {
+            let b = bytes[i].to_u64()
+            out[at + i] = out[at + i] | (b >> shift).to_u8()
+            out[at + i + 1] = ((b << (8 - shift)) & 255).to_u8()
+        }
+    }
+    let rest = count % 8
+    if rest == 0 { return start + count }
+    object_bits(mut out, start + whole * 8, bytes[whole].to_u64() >> (8 - rest), rest)
+}
+
+// ODA 2.12. The two short forms hold a built-in code or an offset into
+// the class range. The long form carries a little-endian raw short.
+priv fn object_type(code: u64) -> u64 {
+    if code < 256 { return code }
+    if code >= 0x1f0 && code <= 0x2ef { return 0x100 + code - 0x1f0 }
+    0x20000 | code.to_u16().swap_bytes().to_u64()
+}
+
+// ODA 2.7 and 2.6. The object size counts bytes. The handle size counts
+// bits including the ones that fill the last byte.
+priv fn object_sizes(mut out: [u8], size: u64, handles: u64) -> u64 {
+    let at: u64 = 0
+    let n = size
+    while true {
+        let word = n & 0x7fff
+        n >>= 15
+        if n > 0 { word += 0x8000 }
+        if out.len() < at + 2 { return 0 }
+        std.bytes.store_u16_le_slice(mut out, at, word.to_u16())
+        at += 2
+        if n == 0 { break }
+    }
+    n = handles
+    while true {
+        let byte = n & 127
+        n >>= 7
+        if n > 0 { byte += 128 }
+        if out.len() <= at { return 0 }
+        out[at] = byte.to_u8()
+        at += 1
+        if n == 0 { break }
+    }
+    at
+}
+
+// Input repeats four little-endian u32s (type and three bit lengths)
+// followed by the individually byte-rounded streams. Prefix each result
+// with its u32 byte length for the object map. No heap storage is needed.
+@export("tsdraft_objects")
+pub fn objects(data: [u8], mut out: [u8]) -> u32 {
+    let table = object_crc_table()
+    let read: u64 = 0
+    let written: u64 = 0
+    while read < data.len() {
+        if data.len() - read < 16 { return 0 }
+        let code = std.bytes.load_u32_le(data, read).to_u64()
+        let fields = std.bytes.load_u32_le(data, read + 4).to_u64()
+        let text = std.bytes.load_u32_le(data, read + 8).to_u64()
+        let handles = std.bytes.load_u32_le(data, read + 12).to_u64()
+        let a = read + 16
+        let b = a + (fields + 7) / 8
+        let c = b + (text + 7) / 8
+        let end = c + (handles + 7) / 8
+        if code > 0xffff || end > data.len() { return 0 }
+
+        let tag = object_type(code)
+        let type_bits: u64 = if tag < 0x200 { 10 } else { 18 }
+        let length_bits: u64 = if text == 0 { 0 } else if text < 0x8000 { 16 } else { 32 }
+        let handle_start = type_bits + fields + text + length_bits + 1
+        let size = (handle_start + handles + 7) / 8
+        // BitWriter uses signed 32-bit bit offsets, including padding.
+        if size >= 0x10000000 { return 0 }
+
+        let frame = written + 4
+        let capacity = out.len()
+        if frame > capacity { return 0 }
+        let head = object_sizes(mut out[frame..capacity], size, size * 8 - handle_start)
+        let start = frame + head
+        let stop = start + size
+        if head == 0 || stop + 2 > out.len() || stop + 2 > 0xffffffff { return 0 }
+
+        let pos = object_bits(mut out[start..stop], 0, tag, type_bits)
+        pos = object_stream(mut out[start..stop], pos, data[a..b], fields)
+        if text > 0 {
+            pos = object_stream(mut out[start..stop], pos, data[b..c], text)
+            // The size is read backwards, so the high part comes first.
+            if text >= 0x8000 {
+                pos = object_short(mut out[start..stop], pos, text >> 15)
+                pos = object_short(mut out[start..stop], pos, (text & 0x7fff) | 0x8000)
+            } else {
+                pos = object_short(mut out[start..stop], pos, text)
+            }
+        }
+        pos = object_bits(mut out[start..stop], pos, if text == 0 { 0 } else { 1 }, 1)
+        pos = object_stream(mut out[start..stop], pos, data[c..end], handles)
+        let _ = object_bits(mut out[start..stop], pos, 255, size * 8 - pos)
+        let crc = object_crc(out[frame..stop], table)
+        std.bytes.store_u16_le_slice(mut out, stop, crc)
+        std.bytes.store_u32_le_slice(mut out, written, (stop + 2 - frame).to_u32())
+        written = stop + 2
+        read = end
+    }
+    written.to_u32()
+}
+
+test "object framing rejects short slices and ignores unused source bits" {
+    let data = [0u8; 19]
+    data[4] = 3
+    data[8] = 5
+    data[12] = 7
+    let out = [0xffu8; 32]
+    let size = objects(data, mut out).to_u64()
+    assert size > 0
+    assert out[size] == 0xff
+    for n in 0..size { assert objects(data, mut out[0..n]) == 0 }
+    for n in 0..19 { assert objects(data[0..n], mut out) == 0 }
+    data[16] = 31
+    data[17] = 7
+    data[18] = 1
+    let other = [0u8; 32]
+    assert objects(data, mut other[0..size]).to_u64() == size
+    assert std.bytes.eq(other[0..size], out[0..size])
+    data[2] = 1
+    assert objects(data, mut out) == 0
+    data[2] = 0
+    data[11] = 255
+    assert objects(data, mut out) == 0
+}
+
+// Empty field lists encoded by tsdraft's encodeObject. Exercise all three
+// type forms and the per-object reset of the CRC within a batch.
+test "object framing preserves type codes and restarts the checksum" {
+    let data = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut data, 0, 255)
+    std.bytes.store_u32_le_slice(mut data, 16, 0x1f0)
+    std.bytes.store_u32_le_slice(mut data, 32, 0x2f0)
+    let out = [0xffu8; 34]
+    assert objects(data, mut out) == 34
+    assert std.bytes.load_u32_le(out, 0) == 7
+    assert std.bytes.eq(out[4..11], b"\x02\x00\x05\x3f\xdf\x38\x78")
+    assert std.bytes.load_u32_le(out, 11) == 7
+    assert std.bytes.eq(out[15..22], b"\x02\x00\x05\x40\x1f\x18\x18")
+    assert std.bytes.load_u32_le(out, 22) == 8
+    assert std.bytes.eq(out[26..34], b"\x03\x00\x05\xbc\x00\x9f\x91\xb3")
+}

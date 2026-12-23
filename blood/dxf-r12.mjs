@@ -1,116 +1,84 @@
-import { dxfText, fmt, writtenAngle } from "../src/format.ts";
-import { layerZeroFirst } from "../src/layers.ts";
+import { toDXFR12 as reference } from "../src/dxf-r12.ts";
 import { DrawingError, lint } from "../src/lint.ts";
 
-// Keep the input and ASCII result below the string limit on Node.
-const limit = 500_000_000;
+const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const limit = 64 * 1024 * 1024;
 
-// The two counts precede the layer records (name, color), then the entity
-// records (tag, original layer spelling, fields). Only escaped text needs
-// more than a byte for its length. All multi-byte integers are little-endian.
-export function toDXFR12(drawing, encode) {
+// Only serialize the fields R12 can carry. Extra drawing metadata can include
+// cycles, custom toJSON methods and R2018 options with their default values.
+function point(p) {
+  return [p[0], p[1]];
+}
+
+function entity(e) {
+  const { kind, layer } = e;
+
+  switch (kind) {
+    case "line":
+      return { kind, layer, from: point(e.from), to: point(e.to) };
+    case "polyline":
+      return { kind, layer, points: Array.from(e.points, point), closed: e.closed };
+    case "circle":
+      return { kind, layer, center: point(e.center), radius: e.radius };
+    case "arc":
+      return {
+        kind,
+        layer,
+        center: point(e.center),
+        radius: e.radius,
+        startAngle: e.startAngle,
+        endAngle: e.endAngle,
+      };
+    case "text":
+      return {
+        kind,
+        layer,
+        at: point(e.at),
+        value: e.value,
+        height: e.height,
+        rotation: e.rotation,
+      };
+    default:
+      throw new RangeError("Unsupported R12 entity");
+  }
+}
+
+export function toDXFR12(drawing, call) {
   const errors = lint(drawing, { version: "R12" }).filter(
     (d) => d.severity === "error" || d.rule === "check-capped",
   );
 
   if (errors.length > 0) throw new DrawingError(errors);
 
-  let input = new Uint8Array(1024);
-  let at = 0;
-
-  function reserve(n) {
-    if (at + n <= input.length) return;
-
-    if (at + n > limit) throw new RangeError("R12 drawing exceeds the byte limit");
-    const next = new Uint8Array(Math.min(limit, Math.max(input.length * 2, at + n)));
-    next.set(input);
-    input = next;
-  }
-
-  function byte(value) {
-    reserve(1);
-    input[at++] = value;
-  }
-
-  function word(value) {
-    reserve(4);
-    input[at++] = value;
-    input[at++] = value >>> 8;
-    input[at++] = value >>> 16;
-    input[at++] = value >>> 24;
-  }
-
-  function field(value, long = false) {
-    if (long) word(value.length);
-    else byte(value.length);
-    reserve(value.length);
-
-    for (let i = 0; i < value.length; i++) input[at++] = value.charCodeAt(i);
-  }
-
-  function point([x, y]) {
-    field(fmt(x));
-    field(fmt(y));
-  }
-
-  word(drawing.layers.length);
-  word(drawing.entities.length);
-
-  for (const layer of layerZeroFirst(drawing.layers)) {
-    field(layer.name);
-    byte(layer.color);
-  }
-
-  // Bound extra DXF bytes for sections and tables, group codes, and the
-  // second copy of a polyline's layer in SEQEND. Vertices repeat it too.
-  let extra = 320 + 48 * drawing.layers.length + 96 * drawing.entities.length;
+  // Bound the space for repeated layer names, decimal coordinates and escaped
+  // Unicode before allocating a contiguous copy for Blood.
+  let size = 512 + 96 * drawing.layers.length + 320 * drawing.entities.length;
+  let estimated = 128 + 64 * drawing.layers.length + 220 * drawing.entities.length;
 
   for (const e of drawing.entities) {
-    switch (e.kind) {
-      case "line":
-        byte(1);
-        field(e.layer);
-        point(e.from);
-        point(e.to);
-        break;
-      case "polyline":
-        byte(2);
-        field(e.layer);
-        byte(e.closed ? 1 : 0);
-        word(e.points.length);
-        extra += (40 + e.layer.length) * e.points.length;
-
-        for (const p of e.points) point(p);
-        break;
-      case "circle":
-      case "arc":
-        byte(e.kind === "circle" ? 3 : 4);
-        field(e.layer);
-        point(e.center);
-        field(fmt(e.radius));
-
-        if (e.kind === "arc") {
-          field(fmt(writtenAngle(e.startAngle)));
-          field(fmt(writtenAngle(e.endAngle)));
-        }
-
-        break;
-      case "text":
-        byte(5);
-        field(e.layer);
-        point(e.at);
-        field(fmt(e.height));
-        field(dxfText(e.value, true), true);
-        // A nonzero rotation that prints as zero still gets group 50.
-        byte(e.rotation === 0 ? 0 : 1);
-
-        if (e.rotation !== 0) field(fmt(e.rotation));
-        break;
-      default:
-        throw new RangeError("Unsupported R12 entity");
+    if (e.kind === "polyline") {
+      size += 128 * e.points.length;
+      estimated += 55 * e.points.length;
+    } else if (e.kind === "text") {
+      size += 13 * e.value.length;
+      estimated += 6 * e.value.length;
     }
   }
 
-  return decoder.decode(encode(input.subarray(0, at), Math.min(limit, at + extra)));
+  if (estimated > limit) return reference(drawing);
+
+  const json = JSON.stringify({
+    format: 0,
+    dxf: "R12",
+    units: drawing.units,
+    layers: Array.from(drawing.layers, ({ name, color }) => ({ name, color })),
+    entities: Array.from(drawing.entities, entity),
+  });
+
+  const input = encoder.encode(json);
+  const output = call("tsdraft_drawing_r12", input, size, true);
+
+  // A valid TS drawing can exceed the standalone reader's record limits.
+  return output ? decoder.decode(output) : reference(drawing);
 }

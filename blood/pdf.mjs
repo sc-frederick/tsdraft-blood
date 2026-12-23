@@ -1,10 +1,15 @@
+import { parseSVG } from "./svg-parser.mjs";
+
 // One call per document. Object numbers can arrive out of order and a zero-byte
 // stream is distinct from an object without a stream.
-export function pdfAssembly(encode) {
+export function pdfAssembly(encode, call) {
   const records = [];
   let size = 12;
 
   return {
+    parseSVG(svg) {
+      return parseSVG(svg, call);
+    },
     object(number, body, stream) {
       size += 12 + body.length + (stream?.length ?? 0);
 
