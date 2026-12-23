@@ -152,6 +152,30 @@ function finiteReferences(files) {
   if (cycle) return result;
 }
 
+// The snapshot writes a shared list again each time a reference holds it, while
+// the host reads it once. Leave a map that mostly repeats long lists to the host.
+function repeatsLists(files) {
+  if (!isProxy || isProxy(files) || !isPlainRecord(files)) return false;
+  const seen = new Set();
+  let repeated = 0;
+
+  for (const given of Object.values(files)) {
+    if (isProxy(given) || !isPlainRecord(given)) continue;
+    const drawing = Object.hasOwn(given, "drawing") ? given.drawing : given;
+
+    if (isProxy(drawing) || !isPlainRecord(drawing)) continue;
+
+    for (const list of Object.values(drawing)) {
+      if (isProxy(list) || !Array.isArray(list) || list.length < 64) continue;
+
+      if (!seen.has(list)) seen.add(list);
+      else if ((repeated += list.length) > 262144) return true;
+    }
+  }
+
+  return false;
+}
+
 export function lintContext(options, drawing) {
   if (options === undefined) return {};
 
@@ -180,6 +204,8 @@ export function lintContext(options, drawing) {
     if (sheets !== undefined) data.sheets = sheets;
 
     if (xrefs !== undefined) {
+      if (repeatsLists(xrefs)) return;
+
       // The loader builds dictionaries without a prototype. Copy only the
       // outer map, after verifying every property is a plain data property.
       // Keep the actual drawings for the ancestry comparison below.
