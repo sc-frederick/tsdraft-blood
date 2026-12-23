@@ -1,0 +1,234 @@
+// A job only publishes to a new directory. Reserve a private sibling,
+// build its "job" subtree and commit that subtree with one exclusive
+// rename. No child path from the plan goes to a multi-component syscall.
+namespace tsdraft
+
+priv struct JobArtifact {
+    path: str
+    data: std.bytes.Bytes
+}
+
+priv struct JobNode {
+    name: str
+    artifact: Option<u64> = .None
+    children: Vec<u64> = []
+}
+
+priv fn job_parts(path: str) -> Vec<str> fails { DrawingError } {
+    if path.is_empty() || path.len() > 4095 || path.starts_with("/") || path.ends_with("/") ||
+        path.contains("//") || path.contains("\\") || path.contains(":") {
+        fail drawing_error("Expected a safe relative job path")
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { fail drawing_error("Control character in job path") }
+    }
+    let parts = path.split("/")
+    if parts.len() > 128 { fail drawing_error("Job path too deep") }
+    for part in parts {
+        if part == "." || part == ".." || part.is_empty() || part.len() > 255 {
+            fail drawing_error("Invalid component in job path: $path")
+        }
+    }
+    move parts
+}
+
+// Index edges by parent and component, keeping the memory cost linear
+// even for a deep common prefix. Reject conflicts before touching disk.
+priv fn job_plan(dir: str, files: [JobArtifact]) -> Vec<JobNode> fails { DrawingError } {
+    if files.len == 0 || files.len > 4096 { fail drawing_error("Expected 1 to 4096 job artifacts") }
+    let nodes: Vec<JobNode> = [JobNode { name:"job" }]
+    let edges: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let remaining = 536870912u64
+    let paths = 4194304u64
+    for i in 0..files.len {
+        let path = files[i].path
+        if path.len() > paths || dir.len()+1+path.len() > 4095 || files[i].data.len() > remaining {
+            fail drawing_error("Job exceeds its path or byte limit")
+        }
+        remaining -= files[i].data.len()
+        paths -= path.len()
+        let parent = 0u64
+        let parts = job_parts(path)?
+        for j in 0..parts.len() {
+            let part = parts[j]
+            let key = "$parent/$part"
+            let leaf = j+1 == parts.len()
+            if edges.get_cloned(key) is .Some(index) {
+                if leaf || nodes[index].artifact.is_some() { fail drawing_error("Conflicting job paths: $path") }
+                parent = index
+            } else {
+                let index = nodes.len()
+                if index >= 16384 { fail drawing_error("Too many job directories") }
+                nodes[parent].children.push(index)
+                edges.insert(move key,index)
+                nodes.push(JobNode { name:part.clone(),artifact:if leaf { .Some(i) } else { .None } })
+                parent = index
+            }
+        }
+    }
+    move nodes
+}
+
+priv fn job_stat(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+priv fn job_id(dir: std.os.DirFd) -> std.sys.FileId needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.borrow().fstat()?).file_id() ?? fail std.os.Errno { code:std.os.EINVAL }
+}
+
+priv fn job_mkdir(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
+    dir.mkdir_at_bytes(name,448u32)?
+    let stat = job_stat(dir,name)?
+    if stat.kind != .Dir || stat.file_id().is_none() || (stat.mode & 63u16) != 0 {
+        fail std.os.Errno { code:std.os.EINVAL }
+    }
+    stat
+}
+
+priv fn job_open(dir: std.os.DirFd, name: str, stat: std.sys.Stat) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let child = dir.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move child)
+    if stat.file_id() != .Some(job_id(child)?) { fail std.os.Errno { code:std.os.EINVAL } }
+    move child
+}
+
+// Remove only entries we created and can still identify, never a
+// competing name. If a parent is swapped, don't descend into it.
+priv fn job_remove(dir: std.os.DirFd, name: str, stat: std.sys.Stat) needs { std.os.Libc } {
+    let current = job_stat(dir,name) ?? return
+    if current.file_id().is_none() || current.file_id() != stat.file_id() { return }
+    let _ = try dir.unlink_at(name,if stat.kind == .Dir { std.os.AT_REMOVEDIR } else { 0 })
+}
+
+priv fn job_cleanup(dir: std.os.DirFd, nodes: [JobNode], saved: [Option<std.sys.Stat>], i: u64) needs { std.os.Libc } {
+    let stat = saved[i] ?? return
+    let name = nodes[i].name
+    if stat.kind == .Dir {
+        let child = job_open(dir,name,stat) ?? { job_remove(dir,name,stat); return }
+        defer std.os.DirFd.close_quiet(move child)
+        for j in nodes[i].children { job_cleanup(child,nodes,saved,j) }
+    }
+    job_remove(dir,name,stat)
+}
+
+priv fn job_stage(dir: std.os.DirFd, nodes: [JobNode], files: [JobArtifact], mut saved: [Option<std.sys.Stat>], i: u64)
+    needs { std.sys.Fs,std.os.Libc } fails { std.os.Errno,std.sys.IoError } {
+    let name = nodes[i].name
+    if nodes[i].artifact is .Some(index) {
+        let fd = dir.open_at_bytes(name,std.sys.open_flags(.CreateNew) | std.os.o_nofollow(),384u32)?
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            saved[i] = .Some(std.sys.Fs.stat_fd(fd)?)
+            std.sys.Fs.write_all(fd,files[index].data.view_of())?
+            std.sys.Fs.sync(fd,.Ordered)?
+            saved[i] = .Some(std.sys.Fs.stat_fd(fd)?)
+        }
+        std.sys.Fs.close(move fd)?
+    } else {
+        let stat = job_mkdir(dir,name)?
+        saved[i] = .Some(stat)
+        let child = job_open(dir,name,stat)?
+        defer std.os.DirFd.close_quiet(move child)
+        for j in nodes[i].children { job_stage(child,nodes,files,mut saved,j)? }
+        saved[i] = .Some(std.sys.stat_meta(child.borrow().fstat()?))
+    }
+}
+
+// Reopen after all writes, reject unexpected children, and compare in
+// bounded chunks so the largest drawing never needs a second full copy.
+priv fn job_verify(dir: std.os.DirFd, nodes: [JobNode], files: [JobArtifact], saved: [Option<std.sys.Stat>], i: u64, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.os.Errno,std.sys.IoError } {
+    let stat = saved[i] ?? fail drawing_error("Missing staged job entry")
+    let name = nodes[i].name
+    if job_stat(dir,name)? != stat || stat.file_id().is_none() { fail drawing_error("Staged entry changed: $name") }
+    if nodes[i].artifact is .Some(index) {
+        let expected = files[index].data.view_of()
+        if stat.kind != .File || stat.len != expected.len { fail drawing_error("Wrong staged file size: $name") }
+        let fd = dir.open_at_bytes(name,std.sys.open_flags(.ReadNonBlockNoFollow),0u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != stat { fail drawing_error("Staged file changed: $name") }
+        let at = 0u64
+        while at < stat.len {
+            buf.clear()
+            let got = std.sys.Fs.read_at(fd,at,std.num.min(stat.len-at,65536u64),mut buf)?
+            if got == 0 || !std.bytes.eq(buf.view_of(),expected[at..at+got]) {
+                fail drawing_error("Staged bytes differ from checked bytes: $name")
+            }
+            at += got
+        }
+        if std.sys.Fs.stat_fd(fd)? != stat { fail drawing_error("Staged file changed: $name") }
+    } else {
+        let child = job_open(dir,name,stat)?
+        defer std.os.DirFd.close_quiet(move child)
+        let cursor = std.os.DirCursor.new()
+        let count = 0u64
+        buf.clear()
+        while cursor.next(child,mut buf,32768)? is .Some(_) {
+            count += 1
+            if count > nodes[i].children.len() { fail drawing_error("Extra entry in staged job: $name") }
+        }
+        if count != nodes[i].children.len() { fail drawing_error("Missing entry in staged job: $name") }
+        for j in nodes[i].children { job_verify(child,nodes,files,saved,j,mut buf)? }
+    }
+    if job_stat(dir,name)? != stat { fail drawing_error("Staged entry changed: $name") }
+}
+
+priv fn job_publish_to(parent: std.os.DirFd, root: std.os.DirFd, folder: str, leaf: str, nodes: [JobNode], files: [JobArtifact], sources: DevFiles)
+    needs { std.sys.Fs,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError,std.os.Errno } {
+    // Avoid staging a large job when the name is already taken. This
+    // probe is only an optimization. job_commit enforces exclusivity.
+    let occupied = try { let _ = job_stat(parent,leaf)?; true } catch {
+        e => { if e.code != std.os.ENOENT { fail e }; false }
+    }
+    if occupied { fail std.os.Errno { code:std.os.EEXIST } }
+    let (pid,seed) = std.sys.Fs.temp_seed(leaf)
+    let temp = ".tsdraft-stage-$pid-$seed"
+    if temp == leaf.ascii_lower_str() { fail drawing_error("Job staging name collision") }
+    let guard = job_mkdir(parent,temp)?
+    defer job_remove(parent,temp,guard)
+    let stage = job_open(parent,temp,guard)?
+    defer std.os.DirFd.close_quiet(move stage)
+    let saved: Vec<Option<std.sys.Stat>> = []
+    for _ in 0..nodes.len { saved.push(.None) }
+    errdefer job_cleanup(stage,nodes,saved,0)
+    job_stage(stage,nodes,files,mut saved,0)?
+    let buf = std.bytes.Bytes.new()
+    job_verify(stage,nodes,files,saved,0,mut buf)?
+    for item in sources.entries {
+        if dev_version(item.path) != item.version { fail drawing_error("Source changed while writing: ${item.path}") }
+    }
+    let current = pm_directory(root,folder)?
+    defer std.os.DirFd.close_quiet(move current)
+    if job_id(current)? != job_id(parent)? || job_stat(parent,temp)?.file_id() != guard.file_id() ||
+        Option.Some(job_stat(stage,"job")?) != saved[0] {
+        fail drawing_error("Job parent or staging directory changed")
+    }
+    // Never report failure after a successful rename. Cleanup of the
+    // now-empty private sibling is best effort and never touches leaf.
+    job_commit(stage,parent,leaf)?
+}
+
+priv fn publish_job(dir: str, artifacts: [JobArtifact], sources: DevFiles)
+    needs { std.sys.Fs,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError } {
+    if sources.mixed { fail drawing_error("Sources changed while preparing the job") }
+    if !dir.starts_with("/") || dir.len() > 4095 { fail drawing_error("Expected an absolute new job directory") }
+    let parts = job_parts(dir[1..dir.len()].clone())?
+    let leaf = parts[parts.len()-1]
+    let folder = std.path.parent(dir) ?? fail drawing_error("Missing job parent directory")
+    let nodes = job_plan(dir,artifacts)?
+    try {
+        let root = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        let parent = pm_directory(root,folder)?
+        defer std.os.DirFd.close_quiet(move parent)
+        job_publish_to(parent,root,folder,leaf,nodes,artifacts,sources)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { fail drawing_error("Job directory already exists: $dir") }
+            fail std.sys.io_of(code,dir)
+        }
+        e => fail e
+    }
+}
