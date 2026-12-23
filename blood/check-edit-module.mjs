@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -124,10 +125,53 @@ async function check(ext, editor, data) {
   assert.match(invoke(write, 1).reason, /already exists/);
   assert.equal(readFileSync(path("runs-" + ext), "utf8"), "11");
 
+  const flag = "--" + ext;
+  const target = "export " + ext + "/client." + ext;
+  const take = [...args, flag, target];
+
+  if (existsSync(join(dirname(binary), "resvg"))) {
+    const beforeCalls = readFileSync(path("runs-" + ext), "utf8");
+    const renderedCopy = invoke(take);
+    assert.equal(readFileSync(path("runs-" + ext), "utf8"), beforeCalls + "1");
+    assert.equal(renderedCopy.outputs[ext], path(target));
+    assert.equal(renderedCopy.outputs[ext + "Error"], null);
+    assert.deepEqual(readFileSync(path(target)), readFileSync(path(copy)));
+    assert.deepEqual(renderedCopy.edit, rendered.edit);
+    assert.deepEqual(readdirSync(path("export " + ext)), ["client." + ext]);
+    put(target, "another writer");
+    const occupied = invoke(take, 1);
+    assert.equal(occupied.outputs[ext], null);
+    assert.match(occupied.outputs[ext + "Error"], /already exists/);
+    assert.equal(readFileSync(path(target), "utf8"), "another writer");
+    assert.ok(existsSync(occupied.outputs.svg));
+
+    // The geometry edit succeeds, but an unrelated sheet cannot prove it.
+    const unattached = "job/sheet." + ext;
+    writeFileSync(path(unattached), data);
+    const listed = { ...header, sheets: ["../sheet." + ext] };
+    put(entry, body.replace(JSON.stringify(header), JSON.stringify(listed)));
+    const failedProof = invoke([...args, flag, "proof." + ext], 1);
+    assert.equal(failedProof.edit.applied, true);
+    assert.match(failedProof.outputs[ext + "Error"], /attaches no xref/);
+    assert.equal(existsSync(path("proof." + ext)), false);
+    assert.ok(existsSync(failedProof.outputs.svg));
+    put(entry, body);
+  }
+
+  const wrong = ext === "dxf" ? "dwg" : "dxf";
+  const rejected = invoke([...args, "--" + wrong, "wrong." + wrong], 1);
+  assert.equal(rejected.outputs[wrong], null);
+  assert.match(rejected.outputs[wrong + "Error"], /keeps the source format/);
+  assert.equal(existsSync(path("wrong." + wrong)), false);
+  assert.match(invoke([...args, flag, source], 1).outputs[ext + "Error"], /distinct/);
+
   const other = "other." + ext;
   write[4] = other;
   put(entry, body.replace("r.model.entities[0].handle", '"FFFF"'));
-  const invalid = invoke(args, 2);
+  const invalid = invoke([...args, flag, other], 2);
+  assert.equal(invalid.outputs[ext], null);
+  assert.match(invalid.outputs[ext + "Error"], /reported errors/);
+  assert.equal(existsSync(path(other)), false);
   assert.equal(invalid.edit.statements[0].call.file, path(entry));
   const diagnostic = invalid.diagnostics.find((d) => d.statement === 0);
   assert.deepEqual(diagnostic.call, invalid.edit.statements[0].call);
@@ -210,6 +254,8 @@ try {
   invoke(["write-edit", "job/Client floor.dxf", entry, "--out", "copy.dxf"], 1);
   invoke([...write, "--unexpected"], 1);
   invoke([...render, "--edit", "plan.json"], 1);
+  invoke([...render, "--dxf", "copy.dxf", "--dwg", "copy.dwg"], 1);
+  invoke([...render, "--drawing-json", "--dxf", "copy.dxf"], 1);
   assert.equal(existsSync(path("ran")), false);
   assert.equal(existsSync(path("copy.dxf")), false);
   console.log(

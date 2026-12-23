@@ -323,9 +323,17 @@ and produces the previews or verified copy. The module runs once per build.
 
 ```sh
 "$cli" render --input edit-module job/revise.ts --changes --out preview
+"$cli" render --input edit-module job/revise.ts --changes --dwg job/checked.dwg
 "$cli" dev --input edit-module job/revise.ts --project-dir job --project-xrefs
 "$cli" write-edit --module job/revise.ts --out job/revised.dwg
 ```
+
+Use `--dxf NEW.dxf` or `--dwg NEW.dwg` with `render --input edit-module` to
+save a copy in the source format. Blood uses the exact plan it previewed.
+It runs the five write checks, including proof of the affected sheets, before
+publishing the copy. Install resvg for those checks. A refused copy leaves
+the previews available. An existing destination is never replaced.
+Use `write` to keep the proof sheets and their record.
 
 For a callback that uses its third argument, the same `--xref`, `--xrefs`
 and `--project-dir DIR --project-xrefs` options also work on `write-edit
