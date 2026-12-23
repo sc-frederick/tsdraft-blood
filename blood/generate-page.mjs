@@ -16,6 +16,26 @@ const result = [
     "]",
   "priv const PAGE_CAP: [f64; 6] = [" + faces.map((f) => f.capHeight).join(", ") + "]",
   "priv const PAGE_OTHER_CAP: [f64; 6] = [" + faces.map((f) => f.ownCapHeight).join(", ") + "]",
+  "priv const PAGE_FONT_PREFIX: [str; 6] = [",
+  ...faces.map(
+    (face) =>
+      "    " +
+      JSON.stringify(
+        `<< /Type /Font /Subtype /Type1 /BaseFont /${face.name} /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [${face.widths.join(" ")}] /FontDescriptor `,
+      ) +
+      ",",
+  ),
+  "]",
+  "priv const PAGE_DESCRIPTOR: [str; 6] = [",
+  ...faces.map(
+    (face) =>
+      "    " +
+      JSON.stringify(
+        `<< /Type /FontDescriptor /FontName /${face.name} /Flags ${face.flags} /FontBBox [${face.box}] /ItalicAngle 0 /Ascent ${face.ascent} /Descent ${face.descent} /CapHeight ${Math.round(face.capHeight * 1000)} /StemV ${face.stem} >>`,
+      ) +
+      ",",
+  ),
+  "]",
   "priv const PAGE_WIDTHS: [[f64; 224]; 6] = [",
 ];
 

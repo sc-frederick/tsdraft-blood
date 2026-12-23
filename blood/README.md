@@ -50,15 +50,22 @@ cd blood
 blood build tsdraft.author.main --dev -o dist/author
 dist/author > dist/plate.json
 dist/tsdraft-blood shape dist/plate.json
+dist/tsdraft-blood check dist/plate.json
+dist/tsdraft-blood lint dist/plate.json
+dist/tsdraft-blood write dist/plate.json > dist/plate.dxf
 dist/author catalog | dist/tsdraft-blood shape -
 ```
 
 `shape` checks the fields and types of R12 and R2018 drawing JSON. It skips
 drawing rules such as whether a layer exists or a dimension fits. The builder
-takes resolved styles and view references. Use the npm API for standards and
-semantic lint. After a change to the reference drawing types or field checks,
-regenerate the tables with `node generate-builder.mjs` and
-`node generate-model.mjs` from `blood/`.
+takes resolved styles and view references. `check` applies the drawing rules.
+`lint` prints the diagnostics as JSON and exits with status 1 for an error.
+The [standalone R2018 writer](cad-dxf.blood) checks the same rules before
+emitting DXF. Unsupported rules and entities stop the command before output.
+Full semantic checks currently accept up to 4 MiB of drawing JSON. After a
+change to drawing types or validation, refresh the corresponding tables with
+`node generate-builder.mjs`, `node generate-model.mjs` and
+`node generate-rules.mjs` from `blood/`.
 
 ## Standalone command
 
@@ -84,13 +91,33 @@ with LF or CRLF line endings. It retains coordinates at DXF precision. The
 format omits units and IDs, so the reader uses inches and leaves IDs absent.
 Use the JavaScript reader for other DXF variants.
 
-The [drawing model](drawing.blood) supports layers with indexed colors,
+The [R12 drawing model](drawing.blood) supports layers with indexed colors,
 lines, plain polylines, circles, arcs and single-line text. The command
 checks this subset, including layer references and numeric limits. It rejects
 unsupported fields. Input is limited to 64 MiB and one million entities.
 The [model-space SVG](drawing-svg.blood) uses the default view and txt.shx.
 Regenerate the palette and text tables with `node blood/generate-tables.mjs`
 after changing the TypeScript metrics or colors.
+
+## Plot SVG sheets without Node
+
+Use the layout SVGs produced by tsdraft, in page order. A model-space
+picture has no paper setup. The [plotter](plot.blood) uses the layout
+name, paper size and orientation recorded in each SVG. It builds the
+page tree, bookmarks, layer groups and standard font dictionaries in Blood.
+
+```sh
+blood/dist/tsdraft-blood pdf first.svg second.svg > set.pdf
+blood/dist/tsdraft-blood pdf --compress --title "Permit set" first.svg second.svg > small.pdf
+```
+
+For a single picture on stdin use `pdf -`. The command accepts up to 4,096
+sheets, 64 MiB of input in total and 256 MiB of PDF output. It rejects
+unsupported SVG features, including raster images, transparency groups,
+links and gradients. The npm plotter handles these and user-supplied font
+files. The [comparison](check-plot.mjs) verifies all 15 permit sheets, every
+paper size, mixed Unicode labels and layers, and the contents of compressed
+streams. Compression uses Blood's zlib encoder and may differ from Node's.
 
 ## Install a local npm build
 
@@ -102,7 +129,9 @@ with `npm install /path/to/tsdraft-0.9.1-blood.tgz`. The package name stays
 `tsdraft`. Node imports and the original Node CLI load Wasm automatically.
 Browser imports keep the regular library by default. Applications can load
 the exported `tsdraft/tsdraft.wasm` asset and pass its bytes to `wasmEngine`
-from `tsdraft/wasm`. The native shared library is separate.
+from `tsdraft/wasm`. The native shared library is separate. Keep the
+[third-party notice](THIRD-PARTY-NOTICES.txt) with redistributions of the
+compiled code. Both builds include it.
 
 ## Try the engine
 

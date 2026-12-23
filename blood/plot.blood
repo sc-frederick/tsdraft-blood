@@ -1,0 +1,223 @@
+// A PDF from complete sheet pictures. The page writer owns a single
+// graphics state. Font and layer reservations last for the document.
+namespace tsdraft
+
+priv const PLOT_LIMIT: u64 = 268435456
+priv const PLOT_INPUT: u64 = 67108864
+
+priv struct PlotPage {
+    title: str
+    object: u32
+}
+
+pub struct Plotter {
+    priv w: PageWriter = PageWriter { next: 3 }
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv offsets: Vec<u32> = [0]
+    priv pages: Vec<PlotPage> = []
+    priv face_order: Vec<u64> = []
+    // Hex of UTF-16BE sorts in the same order as the source JS strings.
+    priv groups: Map<str, u32> = Map.new()
+    priv size: u64 = 0
+    priv failed: bool = false
+    pub compress: bool = false
+    pub title: Option<str> = .None
+}
+
+priv fn plot_hex(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.reserve(text.len()*2)
+    for unit in std.utf16.utf8_to_utf16(text) { b.push_u16_be(unit) }
+    std.enc.hex_str_in(b.view_of(), .Upper)
+}
+
+priv fn Plotter.reserve(mut p: Plotter) -> u32 {
+    let number = p.w.next
+    p.w.next += 1
+    number
+}
+
+priv fn Plotter.object(mut p: Plotter, number: u32, body: str) fails { DrawingError } {
+    p.record(number, body, b"")?
+}
+
+priv fn Plotter.record(mut p: Plotter, number: u32, body: str, stream: [u8]) fails { DrawingError } {
+    if p.bytes.len() == 0 { p.bytes.push_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n") }
+    if number < 1 || number >= p.w.next || p.bytes.len() + body.len() + stream.len() + 64 > PLOT_LIMIT {
+        fail drawing_error("The PDF exceeds its object or byte limit")
+    }
+    while p.offsets.len() <= number.to_u64() { p.offsets.push(0) }
+    if p.offsets[number.to_u64()] != 0 { fail drawing_error("Duplicate PDF object") }
+    p.offsets[number.to_u64()] = p.bytes.len().to_u32()
+    p.bytes.push_str("$number 0 obj\n")
+    p.bytes.push_str(body)
+    if !stream.is_empty() {
+        p.bytes.push_bytes(b"\nstream\n")
+        p.bytes.push_bytes(stream)
+        p.bytes.push_bytes(b"\nendstream")
+    }
+    p.bytes.push_bytes(b"\nendobj\n")
+}
+
+// Build dictionaries in order of first use on *this* page. A single
+// ordered reservation list also handles the first layer appearing in text.
+priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingError } {
+    let fonts = ""
+    let layers = ""
+    let data = p.w.resources.view_of()
+    let at: u64 = 0
+    while at < data.len() {
+        let tag = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if tag < 6 {
+            let n = p.w.faces[tag]
+            if n >= first { p.face_order.push(tag) }
+            if fonts.is_empty() { fonts.push("/Font <<") }
+            fonts.push(" /F$n $n 0 R")
+        } else {
+            let end = at + tag - 6
+            let name = std.text.from_utf8_slice(data[at..end]) ?? { fail drawing_error("Invalid layer name in PDF") }
+            at = end
+            let n = p.w.layers.get(name) ?? { fail drawing_error("Missing layer number in PDF") }
+            if n >= first { p.groups.insert(plot_hex(name), n) }
+            if layers.is_empty() { layers.push("/Properties <<") }
+            layers.push(" /oc$n $n 0 R")
+        }
+    }
+    if !fonts.is_empty() { fonts.push(" >>") }
+    if !layers.is_empty() {
+        if !fonts.is_empty() { fonts.push(" ") }
+        fonts.push(layers)
+        fonts.push(" >>")
+    }
+    "<< $fonts >>"
+}
+
+priv fn Plotter.stream(mut p: Plotter, number: u32, raw: [u8]) fails { DrawingError } {
+    if p.compress {
+        let bytes = std.compress.deflate.deflate_zlib_level(raw, 6)
+        p.record(number, "<< /Length ${bytes.len()} /Filter /FlateDecode >>", bytes)?
+    } else {
+        p.record(number, "<< /Length ${raw.len()} >>", raw)?
+    }
+}
+
+/// Add one sheet in the SVG format written by tsdraft. A refusal invalidates
+/// the document. This prevents an accidentally incomplete plot after a failure.
+pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
+    if p.failed { fail drawing_error("A previous sheet failed") }
+    p.failed = true
+    if p.pages.len() >= 4096 || picture.len() > PLOT_INPUT - p.size {
+        fail drawing_error("A plot accepts up to 4096 sheets and 64 MiB of SVG")
+    }
+    p.size += picture.len()
+    let page = p.pages.len() + 1
+    let paper = plot_sheet(picture) ?? { fail drawing_error("Expected a tsdraft layout SVG for sheet $page") }
+    let resources = p.reserve()
+    let first = p.w.next
+    p.w.at = 8
+    p.w.pen = PagePen {}
+    p.w.resources.clear()
+    p.w.used = Set.new()
+    p.w.absent = Set.new()
+    p.w.missing = ""
+    let raw = std.bytes.Bytes.new()
+    let capacity = std.num.max(8192u64, picture.len()*3)
+    raw.resize(capacity, 0)
+    page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
+        PageError {} => { fail drawing_error("Unsupported or malformed vector content on sheet $page (${paper.layout})") }
+    }
+    if p.w.at > capacity { fail drawing_error("Vector stream for sheet $page is too large") }
+    let content = p.reserve()
+    let obj = p.reserve()
+    p.stream(content, raw.view_range(8, p.w.at))?
+    let dictionary = p.resources(first)?
+    p.object(resources, dictionary)?
+    let rotation = if paper.upright { " /Rotate 270" } else { "" }
+    p.object(obj, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${paper.width} ${paper.height}]$rotation /Resources $resources 0 R /Contents $content 0 R >>")?
+    p.pages.push(PlotPage { title:plot_hex(paper.layout), object:obj })
+    p.failed = false
+}
+
+priv fn Plotter.fonts(mut p: Plotter) fails { DrawingError } {
+    for i in 0..p.face_order.len() {
+        let face = p.face_order[i]
+        let id = p.w.faces[face]
+        let descriptor = p.reserve()
+        p.object(id, "${PAGE_FONT_PREFIX[face]}$descriptor 0 R >>")?
+        p.object(descriptor, PAGE_DESCRIPTOR[face])?
+    }
+}
+
+priv fn Plotter.layers(mut p: Plotter) -> str fails { DrawingError } {
+    if p.groups.len() == 0 { return "" }
+    let ordered: Vec<str> = []
+    for key in p.groups.keys_view() { ordered.push(key.clone()) }
+    ordered.sort()
+    let groups = ""
+    for key in ordered {
+        let n = p.groups.get(key) ?? { fail drawing_error("Missing PDF layer") }
+        p.object(n, "<< /Type /OCG /Name <FEFF$key> >>")?
+        if !groups.is_empty() { groups.push(" ") }
+        groups.push("$n 0 R")
+    }
+    " /OCProperties << /OCGs [$groups] /D << /Order [$groups] /OFF [] >> >>"
+}
+
+priv fn Plotter.outlines(mut p: Plotter, groups: str) fails { DrawingError } {
+    let count = p.pages.len()
+    let outlines = p.reserve()
+    let first = p.w.next
+    p.w.next += count.to_u32()
+    let last = p.w.next - 1
+    let kids = ""
+    let labels = ""
+    for i in 0..count {
+        let id = first + i.to_u32()
+        let prev = if id == first { "" } else { "/Prev ${id - 1} 0 R" }
+        let next = if id == last { "" } else { "/Next ${id + 1} 0 R" }
+        let name = "<FEFF${p.pages[i].title}>"
+        let n = p.pages[i].object
+        if i > 0 { labels.push(" "); kids.push(" ") }
+        labels.push("$i << /P $name >>")
+        kids.push("$n 0 R")
+        p.object(id, "<< /Title $name /Parent $outlines 0 R $prev $next /Dest [$n 0 R /Fit] >>")?
+    }
+    p.object(outlines, "<< /Type /Outlines /First $first 0 R /Last $last 0 R /Count $count >>")?
+    p.object(2, "<< /Type /Pages /Kids [$kids] /Count $count >>")?
+    p.object(1, "<< /Type /Catalog /Pages 2 0 R /Outlines $outlines 0 R /PageLabels << /Nums [$labels] >>$groups >>")?
+}
+
+/// Finish once. Nothing has been written to a file or stdout on error.
+pub fn Plotter.finish(mut p: Plotter) -> Vec<u8> fails { DrawingError } {
+    if p.failed || p.pages.len() == 0 { fail drawing_error("A PDF needs at least one complete picture") }
+    p.failed = true
+    p.fonts()?
+    let groups = p.layers()?
+    p.outlines(groups)?
+    let info = p.reserve()
+    let title = ""
+    if p.title is .Some(value) {
+        if value.len() > 1048576 { fail drawing_error("The PDF title is too long") }
+        title = " /Title <FEFF${plot_hex(value)}>"
+    }
+    p.object(info, "<< /Producer (tsdraft)$title >>")?
+    let start = p.bytes.len()
+    let capacity = start + p.offsets.len()*20 + 512
+    if capacity > PLOT_LIMIT { fail drawing_error("The PDF exceeds 256 MiB") }
+    p.bytes.resize(capacity, 0)
+    let end = pdf_finish(mut p.bytes.slice_mut(0, capacity), start, p.offsets, 1, info.to_u64())
+    if end == 0 { fail drawing_error("Cannot write the PDF trailer") }
+    p.bytes.resize(end.to_u64(), 0)
+    let bytes = std.mem.replace(mut p.bytes, std.bytes.Bytes.new())
+    bytes.into_vec()
+}
+
+test "native plotter refuses to finish a partial file after an invalid page" {
+    let p = Plotter {}
+    p.sheet(b"<svg data-picture=\"3\" data-layout=\"A\" data-paper=\"ANSI A\" viewBox=\"0 -8 11 8\"></svg>")?
+    let failed = false
+    p.sheet(b"<svg/>") catch { DrawingError { .. } => { failed = true } }
+    assert failed
+    assert (p.finish() ?? []).len() == 0
+}

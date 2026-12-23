@@ -13,6 +13,7 @@ blood lint
 blood build tsdraft.author.main --dev -o dist/author
 node check-builder.mjs
 node check-command.mjs
+node check-plot.mjs
 dist/author > dist/plate.json
 node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json
 node check-compression.mjs
