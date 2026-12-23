@@ -10,6 +10,8 @@ import { requestBytes } from "./response.mjs";
 
 const prototypes = new WeakSet();
 const unavailable = Symbol("unavailable");
+const inks = ["color", "transparency"];
+const strokes = ["linetypeScale", "linetype", "lineweight", "pen"];
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export function authoredPrototype(prototype) {
@@ -225,6 +227,31 @@ export function authorAPI(call) {
     if (reply) return JSON.parse(decoder.decode(reply));
   }
 
+  // Each stage reads only its own data fields. A coordinate getter may
+  // change the next stage's inputs. Plain unstyled entities need no call.
+  function style(dxf, o, op, keys) {
+    if (!isProxy || !isObjectOrArray(o) || isProxy(o)) return;
+    const prototype = Object.getPrototypeOf(o);
+
+    if (prototype !== Object.prototype && prototype !== null) return;
+    let options;
+
+    for (const key of keys) {
+      if (!(key in o)) continue;
+      const value = field(o, key);
+
+      if (value === unavailable) return;
+
+      if (value !== undefined) {
+        if (key === "pen") return;
+        options ??= {};
+        options[key] = value;
+      }
+    }
+
+    return options ? record({ op, dxf, options }) : {};
+  }
+
   prototypes.add(DrawingBuilder.prototype);
   registerGeometry(DrawingBuilder, {
     settings(options) {
@@ -238,6 +265,8 @@ export function authorAPI(call) {
     layer(dxf, layer, options, existing) {
       return record({ op: "layer", dxf, layer, options, ...(existing && { existing }) });
     },
+    ink: (dxf, options) => style(dxf, options, "ink", inks),
+    stroke: (dxf, options) => style(dxf, options, "stroke", strokes),
     make,
     ...dimensionRules(call),
     calls: [createDrawing, DrawingBuilder],

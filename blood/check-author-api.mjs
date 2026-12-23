@@ -232,7 +232,11 @@ export function checkAuthorAPI(call) {
   const api = authorAPI((...args) => {
     const bytes = call(...args);
 
-    if (args[0] === "tsdraft_author" && bytes?.length > 4) completed++;
+    if (args[0] === "tsdraft_author" && bytes?.length > 4) {
+      const op = args[1][0] === 123 && JSON.parse(new TextDecoder().decode(args[1])).op;
+
+      if (op !== "ink" && op !== "stroke") completed++;
+    }
 
     if (args[0] === "tsdraft_dimension" && bytes?.length > 4) checked++;
 

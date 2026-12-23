@@ -287,7 +287,8 @@ Choose one source for CAD references per command.
 
 These commands **execute code with your account’s permissions**. Only use
 them for programs you trust. Saved JSON and CAD inputs never select a program.
-The standalone MCP server accepts data files only.
+The standalone MCP server accepts data files by default. An operator can
+[register trusted modules](#register-a-trusted-module-with-mcp) at startup.
 
 ```sh
 "$cli" render --input program ./blood/dist/author --out figures --pdf
@@ -641,9 +642,9 @@ disk access and engine startup.
   validation](model.blood), [lint](lint.blood), [standards](standard.blood),
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
   The [npm builder](author-api.mjs) sends plain drawing settings, layer
-  changes and geometry to Blood as it draws. JS retains live call sites,
-  object identity and callbacks. It also resolves standards and inline
-  linetype definitions for the live builder.
+  changes, geometry, colors, transparency and strokes to Blood as it draws.
+  JS retains live call sites, object identity and callbacks. It also resolves
+  standards and inline linetype definitions for the live builder.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test

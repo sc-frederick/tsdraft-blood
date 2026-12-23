@@ -3787,6 +3787,8 @@ interface GeometryMaker {
     options: LayerGiven,
     existing: Layer | undefined,
   ) => Layer | undefined;
+  readonly ink?: (dxf: DxfVersion, options: EntityGiven) => (Colored & Transparent) | undefined;
+  readonly stroke?: (dxf: DxfVersion, options: EntityGiven) => EntityStyle | undefined;
   readonly make: MakeGeometry;
   readonly dimensionDrawnProblem: typeof dimensionDrawnProblem;
   readonly calls: readonly Method[];
@@ -4047,15 +4049,11 @@ export class DrawingBuilder<
   /** What the file an edit adds to holds, by table and `layerKey`: each is the file's as it is. */
   readonly #file: FileKeys | undefined;
   #current = "0";
-  readonly #geometry: MakeGeometry | undefined;
-  readonly #makeLayer: GeometryMaker["layer"];
-  readonly #dimensionProblem: typeof dimensionDrawnProblem;
+  readonly #geometry: GeometryMaker | undefined;
 
   constructor(options: DrawingOptions<V, S, Z, D> = {}) {
     const geometry = geometryMakers.get(new.target);
-    this.#geometry = geometry?.make;
-    this.#makeLayer = geometry?.layer;
-    this.#dimensionProblem = geometry?.dimensionDrawnProblem ?? dimensionDrawnProblem;
+    this.#geometry = geometry;
     const inFile = fileDefinitionsOf.get(options);
     const settings = inFile === undefined ? geometry?.settings?.(options) : undefined;
 
@@ -4453,15 +4451,11 @@ export class DrawingBuilder<
 
     // The engine prepares a replacement without touching the live layer
     // table. An edit must also enforce the source file's own definitions.
-    const prepared = this.#file ? undefined : this.#makeLayer?.(this.dxf, requested, o, existing);
+    const prepared = this.#file
+      ? undefined
+      : this.#geometry?.layer?.(this.dxf, requested, o, existing);
 
-    if (prepared) {
-      this.#layers.set(key, prepared);
-
-      if (!this.#audited.has(auditKey)) this.#audited.set(auditKey, prepared.name);
-
-      return prepared;
-    }
+    if (prepared) return this.#storeLayer(key, auditKey, prepared);
 
     // SAFETY: `layerColorProblem` refuses a value of any type that is not a color index.
     const color = (o.color as number | undefined) ?? existing?.color ?? 7;
@@ -4531,6 +4525,11 @@ export class DrawingBuilder<
     const stateProblem = layerStateProblem(layer.name, layer.frozen);
 
     if (stateProblem) fail("layer-state", stateProblem);
+
+    return this.#storeLayer(key, auditKey, layer);
+  }
+
+  #storeLayer(key: string, auditKey: string, layer: Layer): Layer {
     this.#layers.set(key, layer);
 
     if (!this.#audited.has(auditKey)) this.#audited.set(auditKey, layer.name);
@@ -6180,7 +6179,7 @@ export class DrawingBuilder<
   /** The block's placement, before resolving its attributes and their handles. */
   #positioned(name: string, placed: Block | undefined, at: Point, options: InsertGiven): Insert {
     if (this.#geometry && !this.#standard) {
-      const result = this.#geometry("insert", this.dxf, this.#current, [name, at], options);
+      const result = this.#geometry.make("insert", this.dxf, this.#current, [name, at], options);
 
       if (result?.kind === "insert") return result;
     }
@@ -7054,7 +7053,9 @@ export class DrawingBuilder<
 
     const prepared =
       this.#geometry && args
-        ? this.#geometry(method, this.dxf, this.#current, args, options, { dimensionStyle: style! })
+        ? this.#geometry.make(method, this.dxf, this.#current, args, options, {
+            dimensionStyle: style!,
+          })
         : undefined;
 
     const made =
@@ -7069,7 +7070,8 @@ export class DrawingBuilder<
     const textStyle =
       style!.textStyle === undefined ? undefined : this.#textStyles.get(layerKey(style!.textStyle));
 
-    const problem = this.#dimensionProblem(made, style!, textStyle);
+    const fit = this.#geometry?.dimensionDrawnProblem ?? dimensionDrawnProblem;
+    const problem = fit(made, style!, textStyle);
 
     if (problem) refuse("dimension", problem);
     // The block of the dimension's picture takes handles from its id, or else from its place.
@@ -7534,7 +7536,7 @@ export class DrawingBuilder<
     }
 
     if (this.#geometry && style) {
-      const table = this.#geometry("table", this.dxf, this.#current, [], given, {
+      const table = this.#geometry.make("table", this.dxf, this.#current, [], given, {
         tableStyle: style,
         blocks: Array.from(this.#blocks.values(), (block) => block.name),
         textStyles: [...this.#textStyles.values()],
@@ -9197,12 +9199,13 @@ export class DrawingBuilder<
       if (key !== undefined && isString(id)) this.#freeIdHandle(id);
       const named = isString(id) ? { id } : {};
       // Before `make`, which takes a dimension's handles.
-      const color = this.#color(o);
-      const transparency = this.#transparency(o);
+      const ink = this.#file ? undefined : this.#geometry?.ink?.(this.dxf, o);
+      const color = ink ?? this.#color(o);
+      const transparency = ink ? undefined : this.#transparency(o);
 
       const prepared =
         this.#geometry && args && isString(call)
-          ? this.#geometry(
+          ? this.#geometry.make(
               call,
               this.dxf,
               this.#current,
@@ -9359,6 +9362,12 @@ export class DrawingBuilder<
 
   /** The linetype, lineweight and linetype scale an entity is stored with. */
   #style(options: EntityGiven): EntityStyle {
+    if (!this.#file && !this.#standard) {
+      const prepared = this.#geometry?.stroke?.(this.dxf, options);
+
+      if (prepared) return prepared;
+    }
+
     const style: { -readonly [K in keyof EntityStyle]: EntityStyle[K] } = {};
     const scale: unknown = options.linetypeScale;
 

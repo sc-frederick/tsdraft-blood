@@ -10,7 +10,12 @@ export function checkAuthorSettings(call) {
   const api = authorAPI((...args) => {
     const result = call(...args);
 
-    if (args[0] === "tsdraft_author" && args[1][0] === 123 && result?.length > 4) {
+    if (
+      args[0] === "tsdraft_author" &&
+      args[1][0] === 123 &&
+      result?.length &&
+      result.length !== 4
+    ) {
       replies.push(JSON.parse(new TextDecoder().decode(args[1])).op);
     }
 
@@ -94,6 +99,66 @@ export function checkAuthorSettings(call) {
   layer([a, b], "PIPE", { color: 7, locked: true });
   layer([a, b], "pipe", { linetype: "Continuous", plot: true });
 
+  function painted([plain, accelerated], options, expected) {
+    plain.line([0, 0], [10, 0], options);
+    accelerated.line([0, 0], [10, 0], options);
+    assert.deepEqual(replies.splice(0), expected, JSON.stringify(options));
+    assert.deepEqual(accelerated.build(), plain.build());
+    assert.equal(JSON.stringify(accelerated.build()), JSON.stringify(plain.build()));
+  }
+
+  const defaults = {
+    color: "ByLayer",
+    transparency: "ByLayer",
+    linetype: "byLAYER",
+    lineweight: "ByLayer",
+    linetypeScale: 1,
+  };
+
+  painted(start({ dxf: "R12" }), defaults, ["ink", "stroke"]);
+  painted([a, b], {}, []);
+  painted([a, b], { color: 255, transparency: "ByBlock" }, ["ink"]);
+  painted([a, b], { lineweight: "ByBlock", linetype: "CONTINUOUS" }, ["stroke"]);
+  painted(
+    [a, b],
+    { color: "ByBlock", transparency: 90, lineweight: "Default", linetype: "byBLOCK" },
+    ["ink", "stroke"],
+  );
+  painted([a, b], { color: 10, linetype: "dash" }, ["ink"]);
+  const channels = [-0, 255, 0];
+  painted(
+    [a, b],
+    {
+      color: channels,
+      transparency: -0,
+      lineweight: -0,
+      linetype: "Continuous",
+      linetypeScale: 0.000001,
+    },
+    ["ink", "stroke"],
+  );
+  channels[1] = 127;
+  assert.equal(b.build().entities.at(-1).color[1], 255);
+
+  function changing(engine) {
+    const d = engine.createDrawing();
+    const options = { color: [10, 20, 30], lineweight: 0.3 };
+    const point = [0, 0];
+    Object.defineProperty(point, "0", {
+      get() {
+        options.color[0] = 80;
+        options.lineweight = 0.5;
+
+        return 1;
+      },
+    });
+
+    return d.line(point, [3, 4], options).build();
+  }
+
+  assert.deepEqual(changing(api), changing(reference));
+  assert.deepEqual(replies.splice(0), ["begin", "ink", "stroke"]);
+
   function failure(make) {
     try {
       make();
@@ -123,6 +188,28 @@ export function checkAuthorSettings(call) {
       failure(() => reference.createDrawing(options)),
     );
   }
+
+  for (const options of [
+    { color: 0 },
+    { color: [1, 2, 256] },
+    { color: Object.assign(Array(3), { 0: 1, 2: 3 }) },
+    { transparency: 91 },
+    { transparency: null },
+    { linetypeScale: 0.0000001 },
+    { linetype: "bad name" },
+    { lineweight: 0.17 },
+    { pen: "thin" },
+    { lineweight: "BYBLOCK" },
+  ]) {
+    const draw = (d) => d.line([0, 0], [4, 5], { id: "reuse", ...options });
+    assert.deepEqual(
+      failure(() => draw(b)),
+      failure(() => draw(a)),
+    );
+    assert.deepEqual(b.build(), a.build());
+  }
+
+  painted([a, b], { id: "reuse", color: 2 }, ["ink"]);
 
   for (const [name, options] of [
     ["0", { frozen: true }],
