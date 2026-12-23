@@ -8,22 +8,15 @@ priv struct ModuleRead {
     refs: str
 }
 
-priv fn module_header(mut child: std.sys.IoChild) -> std.bytes.Bytes
-    needs { std.sys.Process } fails { DrawingError,std.sys.IoError } {
-    let bytes = std.bytes.Bytes.new()
-    while child.read_stdout_some(mut bytes)? > 0 {
-        if bytes.len() > DRAWING_JSON_LIMIT+1 { fail drawing_error("Edit module header exceeds 64 MiB") }
-        if bytes.view_of()[bytes.len()-1] == 10 { break }
-    }
-    move bytes
-}
-
 priv fn module_metadata(root: std.json.DocNode, mut files: RenderQueue)
     needs { std.sys.Fs } fails { DrawingError } {
     program_files(mut files.sources,root)?
     if root.get("log").is_some() { files.defaults.log = cad_str(root,"log") }
     if root.get("error") is .Some(problem) {
-        fail drawing_error(problem.as_str() ?? "Edit module failed")
+        if root.get("exception") is .Some(facts) && facts.is_object() && facts.raw_bytes().len<=1048576 {
+            files.defaults.exception = standard_raw(facts)
+        }
+        fail drawing_error(problem.as_str() ?? "Module loading failed")
     }
 }
 
@@ -42,8 +35,8 @@ priv fn module_source(path: str, declaration: std.json.DocNode) -> str fails { D
 
 priv fn module_exchange(mut child: std.sys.IoChild, path: str, req: RenderRequest, mut files: RenderQueue) -> ModuleRead
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let bytes = module_header(mut child)?
-    let head = std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit source from the module")
+    let (bytes,offset) = program_output(mut child,mut files,true)?
+    let head = std.json.Doc.parse_bytes_with(bytes.view_of()[offset..],std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit source from the module")
     let root = head.root()
     module_metadata(root,mut files)?
     let spec = root.get("source") ?? fail drawing_error("Missing edit source")
@@ -81,8 +74,8 @@ priv fn module_exchange(mut child: std.sys.IoChild, path: str, req: RenderReques
         child.write_all(refs)?
     }
     child.write_all("}")?
-    let answer = program_output(mut child)?
-    let reply = std.json.Doc.parse_bytes_with(answer,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit plan from the module")
+    let (answer,body) = program_output(mut child,mut files)?
+    let reply = std.json.Doc.parse_bytes_with(answer.view_of()[body..],std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected an edit plan from the module")
     module_metadata(reply.root(),mut files)?
     dev_files_record(mut files.sources,source,dev_version(source))?
     let plan = reply.root().get("edit") ?? fail drawing_error("Missing edit plan")
@@ -111,10 +104,11 @@ priv fn module_exchange(mut child: std.sys.IoChild, path: str, req: RenderReques
     ModuleRead { read:move read, refs:move refs }
 }
 
-priv fn edit_module(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> ModuleRead
+priv fn edit_module(start: u64, entry: str, req: RenderRequest, mut files: RenderQueue,report: bool = false) -> ModuleRead
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let child = program_start(path,true,"--edit",program_timeout(start,req)?)?
-    let result = module_exchange(mut child,path,req,mut files) catch {
+    let mode = if !report { "" } else if files.memory { "--watch" } else { "--report" }
+    let child = program_start(entry,true,"--edit",program_timeout(start,req)?,mode)?
+    let result = module_exchange(mut child,entry,req,mut files) catch {
         std.sys.IoError { kind,path } => {
             child.abort()
             if kind == .TimedOut { fail drawing_error("Edit module timed out") }

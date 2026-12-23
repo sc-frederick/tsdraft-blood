@@ -18,7 +18,7 @@ export function representable(drawing, left) {
   if (!isRecord(drawing) || !Array.isArray(drawing.entities)) return false;
 
   function count(value, depth, clip = false) {
-    if (isNumber(value) && !Number.isFinite(value)) left--;
+    numeric(value);
 
     if (!depth || !Array.isArray(value)) return;
 
@@ -30,6 +30,10 @@ export function representable(drawing, left) {
     }
   }
 
+  function numeric(value) {
+    if (isNumber(value) && !Number.isFinite(value)) left--;
+  }
+
   function space(owner) {
     if (!isRecord(owner) || !Array.isArray(owner.entities)) return;
 
@@ -37,6 +41,30 @@ export function representable(drawing, left) {
       if (!left) return;
 
       if (!isRecord(entity)) continue;
+
+      if (entity.kind === "polyline" && Array.isArray(entity.points)) {
+        for (const pair of entity.points) {
+          if (Array.isArray(pair)) {
+            numeric(pair[0]);
+            numeric(pair[1]);
+          }
+        }
+      }
+
+      if (entity.kind === "hatch") {
+        if (isRecord(entity.gradient)) numeric(entity.gradient.angle);
+
+        if (isRecord(entity.pattern)) {
+          numeric(entity.pattern.angle);
+          const origin = entity.pattern.origin;
+
+          if (Array.isArray(origin)) {
+            numeric(origin[0]);
+            numeric(origin[1]);
+          }
+        }
+      }
+
       const keys = fields.get(entity.kind);
 
       if (!keys) continue;
@@ -56,6 +84,14 @@ export function representable(drawing, left) {
   }
 
   if (left) for (const sheet of layouts) space(sheet);
+
+  if (left && Array.isArray(drawing.patterns)) {
+    for (const pattern of drawing.patterns) {
+      if (!isRecord(pattern) || !Array.isArray(pattern.lines)) continue;
+
+      for (const line of pattern.lines) if (isRecord(line)) numeric(line.angle);
+    }
+  }
 
   return left === 0;
 }

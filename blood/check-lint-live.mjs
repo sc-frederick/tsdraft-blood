@@ -255,6 +255,7 @@ function checkSharedLists(check, strict) {
   const leader = drawing.entities[0];
   const shared = { ...drawing, entities: [leader, { ...leader, at: [2, 2] }] };
   check(shared);
+  check(shared, { version: "R2018" }, "tsdraft_output");
   strict(shared);
 
   // Preserve the live work budget for a costly repeated list.
@@ -264,6 +265,100 @@ function checkSharedLists(check, strict) {
   const original = lintAPI(() => assert.fail("shared work must stay live"));
   assert.deepEqual(original.lint(large), lint(large));
   assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
+}
+
+function checkLiveArrays(check) {
+  const d = createDrawing({ recordCalls: true });
+  d.line([0, 0], [1, 1]);
+  const base = d.build();
+
+  function sparse(...prefix) {
+    const hole = prefix.length;
+    prefix.length = 0xffffffff;
+    Object.defineProperty(prefix, hole + 1, {
+      get() {
+        return assert.fail("lint read past a missing slot");
+      },
+    });
+
+    return prefix;
+  }
+
+  const styles = sparse({ name: "Notes", textHeight: 1 });
+  const found = check({ ...base, tableStyles: styles });
+  assert.equal(found[0].item, "tableStyles");
+  assert.equal(styles.length, 0xffffffff);
+  const bad = { ...base, entities: sparse(), layers: sparse() };
+  check(bad);
+  check(bad, { standard: BUILT_IN_STANDARD });
+  const sheet = createDrawing({ units: "in" });
+  sheet.layout("A-1", { paper: "ANSI B" }, (s) =>
+    s.viewport([1, 1], 4, 2, { center: [0, 0], ratio: 1 }),
+  );
+  check({ ...sheet.build(), entities: sparse() });
+  check({ ...base, blocks: [{ name: "B", entities: sparse(), attributes: sparse() }] });
+
+  check({
+    ...base,
+    layouts: [{ name: "S", paper: "ANSI B", entities: sparse(), viewports: sparse() }],
+  });
+
+  const image = {
+    kind: "image",
+    layer: "0",
+    at: [0, 0],
+    height: 1,
+    width: 1,
+    pixels: [4, 4],
+    path: "a.png",
+  };
+
+  for (const change of [
+    { clip: new Array(2) },
+    {
+      clip: Object.assign(
+        [
+          [1, 1],
+          [2, 2],
+        ],
+        { map: null },
+      ),
+    },
+    { pixels: Object.assign([4, 4], { [Symbol.iterator]: null }) },
+  ]) {
+    check({ ...base, entities: [{ ...image, ...change }] });
+  }
+
+  const points = [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+  ];
+
+  const hatch = { kind: "hatch", layer: "0", loops: [{ points }] };
+
+  for (const entity of [
+    { ...hatch, loops: sparse() },
+    { ...hatch, loops: [{ points: sparse() }] },
+    { kind: "polyline", layer: "0", points: sparse([0, 0]), closed: false },
+    { kind: "wipeout", layer: "0", points: sparse() },
+    { ...hatch, gradient: { name: "linear", angle: NaN, color: [1, 2, 3], tint: 0 } },
+    { ...hatch, pattern: { spacing: 1, origin: [0, Infinity] } },
+    {
+      kind: "polyline",
+      layer: "0",
+      points: [
+        [1e100, 0],
+        [0, NaN],
+      ],
+      closed: false,
+    },
+  ]) {
+    check({ ...base, entities: [entity] });
+  }
+
+  const line = { angle: Infinity, base: [0, 0], offset: [0, 1] };
+  check({ ...base, patterns: [{ name: "dots", lines: [line] }] });
 }
 
 function checkExceptional(check) {
@@ -390,6 +485,33 @@ export function checkLintLive(call) {
   const base = { ...d.build(), linetypes: undefined };
   const line = base.entities[0];
   const withEntity = (entity) => ({ ...base, entities: [entity] });
+
+  const optional = {
+    ...base,
+    layers: base.layers.map((layer) => ({ ...layer, frozen: undefined })),
+    textStyles: [{ name: "BODY", font: "Arial", obliqueAngle: undefined }],
+    blocks: [{ name: "A", entities: [], attributes: undefined }],
+    entities: [
+      {
+        kind: "hatch",
+        layer: "0",
+        loops: [
+          {
+            points: [
+              [0, 0],
+              [2, 0],
+              [0, 2],
+            ],
+          },
+        ],
+        pattern: undefined,
+      },
+    ],
+  };
+
+  check(optional);
+  assert.equal(strict(optional), optional);
+  assert.ok(Object.hasOwn(optional.entities[0], "pattern"));
   check(base, { discipline: "civil" });
   assert.equal(strict(base), base);
   const invalid = { ...base, layers: [] };
@@ -426,6 +548,7 @@ export function checkLintLive(call) {
 
   for (const value of malformed()) dwg(value);
   checkExceptional(check);
+  checkLiveArrays(check);
   checkSharedLists(check, strict);
   checkRings(check);
   checkLeaderScale(check);
@@ -451,6 +574,8 @@ export function checkLintLive(call) {
   // Omitting unknown keys, dictionary entries or bad coordinates could
   // turn an invalid drawing into a valid one. Leave the live value intact.
   const original = lintAPI(() => assert.fail("not representable"));
+  const sparse = { ...base, entities: new Array(1) };
+  assert.deepEqual(decode(original.fromJSON, sparse), decode(fromJSON, sparse));
 
   for (const drawing of [
     withEntity({ ...line, width: undefined }),
@@ -464,7 +589,6 @@ export function checkLintLive(call) {
       at: [0, 0],
       attributes: { A: undefined },
     }),
-    { ...base, entities: new Array(1) },
     { ...base, layersExtra: undefined },
   ]) {
     assert.deepEqual(original.lint(drawing), lint(drawing));

@@ -8,8 +8,16 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const limit = 64 * 1024 * 1024;
 
+// A small compressed DWG can expand to four times its size in geometry
+// JSON. Leave larger allocations and the exact-size retry unchanged.
+function initialSize(symbol, length, factor, geometry) {
+  const smallDWG = geometry && symbol === "tsdraft_import_dwg" && length <= 256 * 1024;
+
+  return Math.min(limit, 8192 + length * (smallDWG ? 4 : factor));
+}
+
 export function readSnapshot(call, symbol, input, geometry) {
-  const capacity = Math.min(limit, 8192 + input.byteLength * (geometry ? 3 : 2));
+  const capacity = initialSize(symbol, input.byteLength, geometry ? 3 : 2, geometry);
   const bytes = requestBytes(call, symbol + (geometry ? "_geometry" : ""), input, capacity, limit);
 
   if (bytes) return decoder.decode(bytes);
@@ -28,7 +36,13 @@ export function readOptionsSnapshot(call, symbol, input, options, decoded = fals
   new DataView(data.buffer).setUint32(0, settings.length + flag, true);
   data.set(settings, 4);
   data.set(input, 4 + settings.length);
-  const capacity = Math.min(limit, 8192 + input.byteLength * 3);
+
+  const geometry =
+    symbol === "tsdraft_import_dwg" &&
+    options != null &&
+    Object.getOwnPropertyDescriptor(options, "geometry")?.value === true;
+
+  const capacity = initialSize(symbol, input.byteLength, 3, geometry);
   const bytes = requestBytes(call, symbol + "_with", data, capacity, limit);
 
   if (bytes) return decoder.decode(bytes);

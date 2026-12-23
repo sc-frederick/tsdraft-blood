@@ -63,7 +63,10 @@ export function checkPreviewLive(call, read, previous, plan) {
 
   const host = {
     ...read,
-    xrefs: [{ overlay: false, name: "BASE", path: "before.dwg", handle: "AB11" }],
+    xrefs: [
+      { overlay: false, name: "BASE", path: "before.dwg", handle: "AB11" },
+      { overlay: false, name: "GRID", path: "grid.dwg", handle: "AB12" },
+    ],
   };
 
   compare(read, [move], {
@@ -98,6 +101,33 @@ export function checkPreviewLive(call, read, previous, plan) {
 
   compare(host, [badPath]);
   compare(host, [badPath, move]);
+
+  // A lone surrogate rejects its statement only. A literal escape or
+  // replacement character stays in the applied path exactly as supplied,
+  // including when another statement in the same edit needs a live tag.
+  const literal = { ...badPath, name: "GRID", changes: { path: "grid\ufffd\\ud800.dwg" } };
+
+  for (const path of [
+    "site\ud800.dwg",
+    "site\udc00.dwg",
+    "site\ufffd.dwg",
+    "site\\ud800.dwg",
+    "site😊.dwg",
+  ]) {
+    const step = { ...badPath, changes: { path } };
+
+    for (const statements of [[step], [step, literal, move]]) {
+      const edit = { format: 0, file: plan.file, name: plan.name, sha256: host.sha256, statements };
+      const before = hits;
+      const result = api.editedRead(host, edit);
+      const expected = editedRead(host, edit);
+      assert.deepEqual(result, expected);
+      assert.equal(result === host, expected === host);
+      assert.deepEqual(api.editPreview(host, edit), editPreview(host, edit));
+      assert.equal(hits, before + 2);
+    }
+  }
+
   compare(read, [missing, frozen]);
   compare(read, [move, conflict]);
   const mixed = compare(read, [move, missing]);
@@ -135,7 +165,10 @@ export function checkPreviewLive(call, read, previous, plan) {
     statements: new Proxy([], { ownKeys: () => assert.fail("preview observed the proxy") }),
   };
   assert.equal(guarded.editedRead(host, unsafe), host);
-  unsafe = { ...plan, statements: [{ ...badPath, changes: { path: "site\ud800.dwg" } }] };
+  unsafe = {
+    ...plan,
+    statements: [{ ...badPath, name: "BA\udc00SE", changes: { path: "site\ud800.dwg" } }],
+  };
   assert.equal(guarded.editedRead(host, unsafe), host);
   Object.defineProperty(unsafe, "statements", {
     get: () => assert.fail("preview observed the edit accessor"),

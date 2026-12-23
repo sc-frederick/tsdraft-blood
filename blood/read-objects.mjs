@@ -1,6 +1,8 @@
 // The snapshot is the file reader. Restore only the parts of a live
 // DrawingRead which cannot survive serialization (notably shared points).
 import { isBoolean, isPlainRecord, isString } from "../src/guards.ts";
+import { readDWGBytes } from "../src/read/dwg/reader.ts";
+import { ReadError } from "../src/read/groups.ts";
 import { canonicalHandle } from "../src/read/model.ts";
 import { isProxy } from "./dwg-snapshot.mjs";
 import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
@@ -229,6 +231,52 @@ function restore(read, dwg) {
   if (fields(read, dwg)) return read;
 }
 
+// A geometry read can later be used as the basis of an edit. Keep Blood's
+// immutable text privately by identity until the editor takes it. Rebuild
+// the original aliases and undefined handles only if an edit needs them.
+const dxfSources = new WeakMap();
+const parse = JSON.parse;
+
+function identify(read, stream) {
+  read.sha256 = stream.sha256;
+  read.bytes = stream.bytes;
+  read.encoding = stream.encoding;
+
+  for (const key of ["version", "codepage"]) {
+    if (Object.hasOwn(stream, key)) read[key] = stream[key];
+    else delete read[key];
+  }
+}
+
+export function finishDXF(read, stream) {
+  identify(read, stream);
+  const source = dxfSources.get(read);
+
+  // Retain only the stream's primitive fields, never the stream or a
+  // reference to the public read. Its bytes can differ from decoded text.
+  if (source) {
+    source.stream = Object.create(null);
+    identify(source.stream, stream);
+  }
+
+  return read;
+}
+
+export function takeDXFSource(read) {
+  const source = dxfSources.get(read);
+
+  if (!source) return;
+  dxfSources.delete(read);
+
+  return () => {
+    const original = restore(parse(source.json), false);
+
+    if (original && source.stream) identify(original, source.stream);
+
+    return original;
+  };
+}
+
 // Return undefined before touching a stream, accessor, or unsupported input.
 // The host reader is responsible for the public diagnostics on a refusal.
 export function readObject(call, input, options, dwg = false) {
@@ -254,5 +302,51 @@ export function readObject(call, input, options, dwg = false) {
 
   if (!json) return;
 
-  return restore(JSON.parse(json), dwg);
+  const read = restore(parse(json), dwg);
+
+  if (!dwg && read && Object.hasOwn(read.model, "entities") && !Object.hasOwn(read, "blocksAsked"))
+    dxfSources.set(read, { json, stream: undefined });
+
+  return read;
+}
+
+// The DWG document reader holds views until the stream ends. In particular,
+// a producer can rewrite an earlier view before it yields the last one.
+// Keep its length checks, iterator cleanup and final set() coercions here.
+async function whole(chunks) {
+  const parts = [];
+  let length = 0;
+
+  for await (const chunk of chunks) {
+    length += chunk.length;
+
+    if (length > 2 ** 30) throw new ReadError("the file is larger than 1 GB, which no read takes");
+    parts.push(chunk);
+  }
+
+  const file = new Uint8Array(length);
+  let at = 0;
+
+  for (const part of parts) {
+    file.set(part, at);
+    at += part.length;
+  }
+
+  return file;
+}
+
+// Keep the same two awaits as readDWGWithin and readDWGDocument. Observe
+// options only after the final copy. A declined read uses those same bytes
+// synchronously, without reopening the stream or observing options later.
+export async function readDWGInput(call, input, options, decodePage, reader, decodeContainer) {
+  const supplied = input instanceof Uint8Array;
+  const file = supplied ? input : await whole(input);
+
+  if (!supplied) {
+    const read = readObject(call, file, options, true);
+
+    if (read) return read;
+  }
+
+  return readDWGBytes(file, options, undefined, decodePage, reader, decodeContainer).read;
 }

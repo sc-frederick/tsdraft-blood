@@ -1,4 +1,6 @@
 import { callOf } from "../src/callsite.ts";
+import { compactSource } from "./lint-copies.mjs";
+import { arrayInput } from "./lint-arrays.mjs";
 import { representable } from "./lint-live.mjs";
 import { lintContext } from "./lint-context.mjs";
 import { drawingBytes, drawingLimit, isProxy, plainBytes } from "./dwg-snapshot.mjs";
@@ -28,7 +30,8 @@ export function located(drawing, diagnostics, unique = false) {
   function indexed(list, field) {
     const map = new Map();
 
-    for (const [i, item] of list.entries()) {
+    for (let i = 0; i < list.length && i in list; i++) {
+      const item = list[i];
       const name = item?.[field];
 
       if (field === "tag") {
@@ -93,6 +96,17 @@ function source(json) {
   if (bytes.length <= drawingLimit) return bytes;
 }
 
+function parseSource(json) {
+  try {
+    return JSON.parse(json);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new DrawingError([
+      { rule: "format", severity: "error", message: "The JSON cannot be parsed: " + detail },
+    ]);
+  }
+}
+
 // Only named fields which both shape readers and rules treat as missing
 // when undefined are safe to omit. A misspelling (even one used on a
 // different kind of entity), a dictionary entry and an array slot are not.
@@ -116,8 +130,59 @@ const drawingFields = new Set([
 const shared = ["id", "view", "color", "transparency", "linetype", "lineweight", "linetypeScale"];
 const textFields = [...shared, "style", "align", "valign"];
 
+const optionalFields = [
+  ["layers", ["linetype", "lineweight", "off", "frozen", "locked", "plot"]],
+  ["textStyles", ["widthFactor", "obliqueAngle"]],
+  ["layouts", ["plotStyle", "links"]],
+  ["blocks", ["base", "attributes"]],
+  ["patterns", ["description"]],
+  ["xrefs", ["attach"]],
+];
+
 const fieldsByKind = new Map([
   ["line", shared],
+  ["hatch", [...shared, "pattern", "gradient"]],
+  ["wipeout", shared],
+  [
+    "table",
+    [
+      "id",
+      "color",
+      "transparency",
+      "rotation",
+      "title",
+      "titleHeight",
+      "header",
+      "headerHeight",
+      "rowHeights",
+    ],
+  ],
+  [
+    "leader",
+    [
+      "target",
+      "id",
+      "color",
+      "transparency",
+      "view",
+      "text",
+      "block",
+      "attributes",
+      "side",
+      "attachment",
+      "verticalAttachment",
+      "width",
+      "frame",
+      "mask",
+      "shaft",
+      "farShafts",
+      "textStyle",
+      "textHeight",
+      "arrowSize",
+      "landing",
+      "gap",
+    ],
+  ],
   ["circle", shared],
   ["arc", shared],
   ["point", [...shared, "rotation"]],
@@ -169,7 +234,9 @@ const fieldsByKind = new Map([
 function smallDrawing(drawing, options) {
   if (
     options !== undefined &&
-    (isProxy(options) || !isPlainRecord(options) || Object.keys(options).length)
+    (isProxy(options) ||
+      !isPlainRecord(options) ||
+      Object.keys(options).some((key) => key !== "version" && key !== "discipline"))
   )
     return;
   const input = plainBytes(drawing, 24 * 1024);
@@ -249,8 +316,24 @@ function liveBytes(drawing, options, liveLint = false) {
   if (!isRecord(drawing)) return;
   let left = stats.omitted;
 
-  for (const key of drawingFields) {
-    if (Object.hasOwn(drawing, key) && drawing[key] === undefined) left--;
+  function fields(item, keys) {
+    for (const key of keys) {
+      if (Object.hasOwn(item, key) && item[key] === undefined) left--;
+    }
+  }
+
+  fields(drawing, drawingFields);
+
+  for (const [name, keys] of optionalFields) {
+    const items = drawing[name];
+
+    if (!left || !Array.isArray(items)) continue;
+
+    for (const item of items) {
+      if (!left) break;
+
+      if (isRecord(item)) fields(item, keys);
+    }
   }
 
   function count(space) {
@@ -260,13 +343,9 @@ function liveBytes(drawing, options, liveLint = false) {
       if (!left) return;
 
       if (!isRecord(entity)) continue;
-      const fields = fieldsByKind.get(entity.kind);
+      const keys = fieldsByKind.get(entity.kind);
 
-      if (!fields) continue;
-
-      for (const field of fields) {
-        if (Object.hasOwn(entity, field) && entity[field] === undefined) left--;
-      }
+      if (keys) fields(entity, keys);
     }
   }
 
@@ -336,7 +415,11 @@ export function lintAPI(call) {
     },
 
     lint(drawing, options) {
-      const result = native(liveBytes(drawing, options, options === undefined), options, drawing);
+      const input = liveBytes(drawing, options, options === undefined);
+
+      const result = input
+        ? native(input, options, drawing)
+        : native(arrayInput(drawing, options, liveBytes));
 
       if (result) return located(drawing, result, true) ?? lint(drawing, options);
 
@@ -362,15 +445,27 @@ export function lintAPI(call) {
     fromJSON(json) {
       const text = isString(json);
 
-      const input = text ? source(json) : liveBytes(json);
+      let input = text ? source(json) : liveBytes(json);
+      let model = input;
+      let parsed;
+
+      // The source can exceed the wire limit in either UTF-8 or UTF-16.
+      // Parse it once, and only compact a bounded amount of original text.
+      if (text && !input && json.length > drawingLimit / 3 && json.length <= 4 * drawingLimit) {
+        parsed = parseSource(json);
+        const compact = compactSource(parsed);
+
+        if (compact) ({ input, model } = compact);
+      }
+
       const diagnostics = native(input, undefined, undefined, true);
 
       if (!diagnostics) {
         // The strict rules run only after structural validation. Its format
         // diagnostics have no call site, even for an object from a builder.
         // A successful shape check alone cannot stand in for lint.
-        if (input && originalFaces()) {
-          const data = call("tsdraft_model", input, Math.max(4096, input.length), true);
+        if (model && originalFaces()) {
+          const data = call("tsdraft_model", model, Math.max(4096, model.length), true);
 
           if (data) {
             const messages = JSON.parse(decoder.decode(data));
@@ -379,26 +474,14 @@ export function lintAPI(call) {
               throw new DrawingError(
                 messages.map((message) => ({ rule: "format", severity: "error", message })),
               );
-          } else if (text) {
-            // A JSON syntax error includes the host parser's own wording
-            // and position. Valid text beyond the native limits still goes
-            // through the ordinary reader, including all semantic checks.
-            try {
-              JSON.parse(json);
-            } catch (error) {
-              const detail = error instanceof Error ? error.message : String(error);
-              throw new DrawingError([
-                {
-                  rule: "format",
-                  severity: "error",
-                  message: "The JSON cannot be parsed: " + detail,
-                },
-              ]);
-            }
           }
         }
 
-        return readJSON(json);
+        // Preserve host syntax errors. A parsed JSON string itself must
+        // still be judged as a value, never parsed as a second document.
+        if (text && parsed === undefined && input) parsed = parseSource(json);
+
+        return readJSON(parsed === undefined || isString(parsed) ? json : parsed);
       }
 
       const errors = diagnostics.filter((d) => d.severity === "error" || d.rule === "check-capped");
@@ -410,7 +493,7 @@ export function lintAPI(call) {
         throw new DrawingError(found);
       }
 
-      return text ? JSON.parse(json) : json;
+      return text ? (parsed ?? JSON.parse(json)) : json;
     },
   };
 }

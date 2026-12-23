@@ -92,6 +92,67 @@ function liveDrawingChecks(call, inspectText, drawing) {
   const overlaps = inspectText(mixed);
   assert.deepEqual(overlaps, ts.inspectText(mixed));
   assert.equal(overlaps[0].other.entity, 1);
+  liveTableChecks(inspectText, built);
+}
+
+function liveTableChecks(inspectText, drawing) {
+  const refused = reviewAPI(() => undefined, ts);
+  const problem = new Error("unreadable cell style");
+
+  function observe(inspect, throwing) {
+    const reads = [];
+
+    function watch(label, value) {
+      return new Proxy(value, {
+        ownKeys(target) {
+          reads.push("keys");
+
+          return Reflect.ownKeys(target);
+        },
+        get(target, key) {
+          reads.push(label + "." + String(key));
+
+          if (throwing && key === "data") throw problem;
+
+          return target[key];
+        },
+      });
+    }
+
+    const title = watch("title", { textHeight: 1 });
+    const first = watch("S", { name: "S", textHeight: 1, title });
+    const second = watch("T", { name: "T", textHeight: 2, title });
+    const warnings = inspect({ ...drawing, tableStyles: [first, second, first] });
+
+    return { reads, warnings };
+  }
+
+  for (const throwing of [false, true]) {
+    const expected = observe(ts.inspectText, throwing);
+    assert.equal(expected.reads.includes("keys"), false);
+    assert.equal(expected.reads.filter((k) => k === "title.textHeight").length, 1);
+    assert.equal(expected.warnings.length > 0, !throwing);
+    assert.deepEqual(observe(inspectText, throwing), expected);
+    assert.deepEqual(observe(refused.inspectText, throwing), expected);
+  }
+
+  // A slot getter is outside the style copy. Let the original walk
+  // read it once, propagating the thrown value without interception.
+  let count = 0;
+
+  const tableStyles = Object.defineProperty([], 0, {
+    get() {
+      count++;
+      throw problem;
+    },
+  });
+
+  const guarded = reviewAPI(() => assert.fail("Unexpected native call"), ts);
+  assert.throws(
+    () => guarded.inspectText({ ...drawing, tableStyles }),
+    (e) => e === problem,
+  );
+  assert.equal(count, 1);
 }
 
 function liveOptionChecks(inspectText, drawing, read) {
@@ -316,6 +377,22 @@ export async function checkInspectLive(call) {
   assert.equal(result[1].path[0], result[1].leader.to);
   assert.equal(result[1].path[1], result[1].leader.at);
 
+  const sparseLines = [];
+  sparseLines[1] = "NOTE";
+
+  const malformed = [
+    note,
+    null,
+    { ...note, id: "lines", text: sparseLines },
+    { ...note, id: "landing", landing: Number.NaN },
+    { ...note, id: "range", within: Infinity },
+  ];
+
+  assert.deepEqual(
+    placeCallouts(read, malformed, config),
+    ts.placeCallouts(read, malformed, config),
+  );
+
   const standard = ts.BUILT_IN_STANDARD;
   const view = ts.createDrawing({ standard, units: "ft" }).view("plan", { scale: "1in-10ft" });
   const plan = await over(ts.createDrawing({ units: "ft" }));
@@ -331,6 +408,17 @@ export async function checkInspectLive(call) {
   const host = await over(attached);
   const withRefs = { ratio: 1, drawing: file.build(), xrefs: { SURVEY: { read } } };
   assert.deepEqual(placeCallouts(host, [note], withRefs), ts.placeCallouts(host, [note], withRefs));
+
+  const back = ts.createDrawing({ units: "in" });
+  back.xref("BASE", "base.dwg", { attach: true });
+  back.insert("BASE", [0, 0]);
+  back.line([5, 5], [5, 8]);
+  const xrefs = {};
+  xrefs.SURVEY = { read: await over(back), xrefs };
+  xrefs.BASE = { read: host, xrefs };
+  const cycle = { ...withRefs, xrefs };
+  assert.deepEqual(placeCallouts(host, [note], cycle), ts.placeCallouts(host, [note], cycle));
+  assert.equal(xrefs.BASE.read.xrefs[0].overlay, false);
 
   // The fallback alone can observe a getter or consume attached metrics.
   const marker = {};

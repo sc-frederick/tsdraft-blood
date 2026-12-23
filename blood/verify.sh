@@ -1,5 +1,8 @@
 #!/bin/sh
 set -eu
+# The feedback test supplies its own temporary settings and loopback receiver.
+# All other MCP checks expect the built-in default, independent of this home.
+export TSDRAFT_FEEDBACK=off
 cd "$(dirname "$0")"
 node check-snapshot.mjs
 node generate-model.mjs --check
@@ -40,6 +43,8 @@ node check-mcp-skills.mjs dist/tsdraft-blood
 node check-mcp-native.mjs dist/tsdraft-blood
 node check-mcp-modules.mjs dist/tsdraft-blood
 node check-mcp-reader.mjs dist/tsdraft-blood
+node check-mcp-execute.mjs dist/tsdraft-blood
+node check-command-feedback.mjs dist/tsdraft-blood
 if [ -x dist/resvg ]; then
     blood build tsdraft.raster_check.main --dev -o dist/raster-check
     node check-cli-raster.mjs

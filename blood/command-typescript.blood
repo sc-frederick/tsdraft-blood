@@ -26,7 +26,7 @@ priv fn tsc_root(path: str) -> str needs { std.sys.Fs } fails { DrawingError } {
 
 // Resolve the nearest installed package, including hoisted and linked
 // node_modules directories. Never search PATH for a global tsc.
-priv fn tsc_program(root: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+priv fn tsc_package(root: str) -> (str,str) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
     let folder = root.clone()
     loop {
         let path = std.path.join(folder,"node_modules/typescript/package.json")
@@ -42,19 +42,19 @@ priv fn tsc_program(root: str) -> str needs { std.sys.Fs } fails { DrawingError,
             if !cad_field(pkg,"version").is_str() || name.is_empty() || name.contains("\x00") {
                 fail drawing_error("The TypeScript at $dir names no tsc")
             }
-            return shows_path(dir,name)
+            return (shows_path(dir,name),cad_str(pkg,"version"))
         }
         folder = std.path.parent(folder) ?? break
     }
     fail drawing_error("check runs the project's own TypeScript, and none is installed from $root: install typescript and @types/node, as the guide's \"Setup\" says")
 }
 
-priv fn tsc_run(root: str, compiler: str) -> (str,u8)
-    needs { std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+priv fn tsc_run(root: str, compiler: str,mut input: MctInput,limit: u64 = TSC_NS) -> (str,u8)
+    needs { std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     let cmd = std.sys.command("node")
     cmd.cwd = root.clone()
     cmd.args = [compiler.clone(),"--noEmit","--pretty","false","--project",root.clone()]
-    cmd.timeout_ns = TSC_NS
+    cmd.timeout_ns = limit
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .MergeStdout
     let started = std.sys.Clock.now()
@@ -63,7 +63,8 @@ priv fn tsc_run(root: str, compiler: str) -> (str,u8)
     child.close_stdin()
     let bytes = std.bytes.Bytes.new()
     loop {
-        if std.sys.Clock.now()-started >= TSC_NS { fail drawing_error(TSC_TIMEOUT) }
+        mct_poll(mut input)?
+        if std.sys.Clock.now()-started >= limit { fail drawing_error(TSC_TIMEOUT) }
         // A killed launcher can leave its worker holding the pipe open.
         // Check the leader between bounded reads and end its group on exit.
         if child.try_wait()? is .Some(exit) && !(exit is .Code { .. }) { fail drawing_error(TSC_SIGNAL) }
@@ -74,7 +75,7 @@ priv fn tsc_run(root: str, compiler: str) -> (str,u8)
         if count==0 { break }
         if bytes.len()>DRAWING_JSON_LIMIT { fail drawing_error("tsc printed more than 67108864 characters") }
     }
-    let exit = child.wait_within(TSC_NS)? ?? fail drawing_error(TSC_TIMEOUT)
+    let exit = child.wait_within(limit)? ?? fail drawing_error(TSC_TIMEOUT)
     let .Code { code } = exit else { fail drawing_error(TSC_SIGNAL) }
     (std.text.from_utf8_lossy(bytes),code)
 }
@@ -107,22 +108,23 @@ priv fn tsc_result(root: str, output: str, code: u8) -> str fails { DrawingError
     result.json()
 }
 
-priv fn render_typescript(path: str) -> str
-    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+priv fn render_typescript(path: str,mut input: MctInput,limit: u64 = TSC_NS) -> str
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if !std.path.is_abs(path) || !lint_has(["ts","mts","cts","tsx","js","mjs","cjs","jsx"],std.path.extension(path) ?? "") ||
         std.sys.Fs.resolve(path)?!=path || std.sys.Fs.stat(path)?.kind!=.File {
         fail drawing_error("--check requires a trusted TypeScript or JavaScript module")
     }
     let why = try {
         let root = tsc_root(path)?
-        let compiler = tsc_program(root)?
-        let (output,code) = tsc_run(root,compiler)?
+        let (compiler,_) = tsc_package(root)?
+        let (output,code) = tsc_run(root,compiler,mut input,limit)?
         return tsc_result(root,output,code)?
     } catch {
         DrawingError { message } => message
         std.sys.IoError { kind:.TimedOut, .. } => TSC_TIMEOUT
         std.sys.IoError { kind, .. } => "tsc did not run: ${kind.message()}"
     }
+    mct_poll(mut input)?
     let result = DxJson {}
     result.flag("ok",false)
     result.text("error",why)

@@ -50,6 +50,10 @@ priv fn live_svg_flags(e: std.json.DocNode,pdf: bool,svg: bool,checking: bool = 
             out.text(key,"./$escaped")
         } else if project && key == "pageSize" && pdf {
             let size = cad_point(e,key)
+            let scale = cad_num(e,"scale",1.0).abs()
+            if size.x.max(size.y)*scale >= 1e100 && size.x.max(size.y)*scale < 1e250 {
+                size = GeoPoint { x: 1.0, y: 1.0 }
+            }
             out.put(key,"[${model_number(size.x.max(0.000001))},${model_number(size.y.max(0.000001))}]")
         } else if project && key == "clip" {
             // The file clip needs distinct written corners and at most
@@ -60,7 +64,13 @@ priv fn live_svg_flags(e: std.json.DocNode,pdf: bool,svg: bool,checking: bool = 
                 if lint_far(point) { fail drawing_error("Live clip coordinate exceeds limit") }
             }
         } else if project && key == "invertClip" { continue }
-        else if magnitude && (key == "width" || key == "height") { out.num(key,cad_num(e,key).abs()) }
+        // SVG positions the original raster with doubles even beyond the
+        // two exponent digits the CAD writer accepts.
+        else if project && key == "rotation" && cad_num(e,key).abs() >= 1e100 { out.num(key,0.0) }
+        else if magnitude && (key == "width" || key == "height") {
+            let size = cad_num(e,key).abs()
+            out.num(key,if project && size >= 1e100 && size < 1e250 { 1.0 } else { size })
+        }
         else if key == "transparent" && !pdf { out.flag(key,v.as_bool() ?? false) }
         else if pdf && key == "monochrome" { out.flag(key,v.as_bool() ?? false) }
         else if pdf && key == "on" { out.flag(key,v.as_bool() ?? true) }
@@ -131,7 +141,7 @@ priv fn live_breaks(e: std.json.DocNode,value: str) -> (str,str) fails { Drawing
 // Keep a second copy with empty slots so data-entity indices, including
 // those shown by a viewport, still name the caller's original entities.
 // Only this walk can create a slot. Caller-supplied nulls fail validation.
-priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -> (str,str) fails { DrawingError } {
+priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool,display: bool,styles: std.Set<str>) -> (str,str) fails { DrawingError } {
     if !n.is_object() || left == 0 { fail drawing_error("Expected a bounded SVG space") }
     left -= 1
     let blocks = root && (cad_count(n,"blocks") > 0 || cad_count(n,"xrefs") > 0)
@@ -141,8 +151,33 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -
     while fields.next(n) is .Some(f) {
         let key = f.key_str()
         let list = f.value
+        if display && root && key == "blocks" && list.is_array() {
+            let entries: Vec<str> = []
+            let scan = list.elems()
+            while scan.next(list) is .Some(block) {
+                if left == 0 { fail drawing_error("Too many live blocks") }
+                left -= 1
+                entries.push(live_svg_block(block,mut left)?)
+            }
+            checked.array(key,entries)
+            shown.array(key,entries)
+            continue
+        }
+        if display && !root && key == "viewports" && list.is_array() {
+            checked.array(key,live_svg_views(list,mut left)?)
+            shown.put(key,standard_raw(list))
+            continue
+        }
+        if display && root && list.is_array() && (key == "leaderStyles" || key == "layers") {
+            checked.array(key,live_svg_names(n,key,list,mut left)?)
+            shown.put(key,standard_raw(list))
+            continue
+        }
         if root && list.is_array() && (key == "linetypes" || key == "textStyles") {
             let entries = live_defaults(key,list,mut left)?
+            if display && key == "textStyles" && list.len() == 0 {
+                live_standard_text(n,mut entries,mut left)?
+            }
             checked.array(key,entries)
             shown.array(key,entries)
             continue
@@ -158,7 +193,7 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -
         let it = list.elems()
         while it.next(list) is .Some(e) {
             if key != "entities" {
-                let (a,b) = live_svg_space(e,false,mut left,svg)?
+                let (a,b) = live_svg_space(e,false,mut left,svg,display,styles)?
                 kept.push(move a)
                 placed.push(move b)
                 continue
@@ -175,9 +210,20 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -
                     continue
                 }
             }
+            // Check the rest of a degenerate figure with ordinary geometry,
+            // then let the live scene place its actual points and attributes.
+            if display {
+                let shape = live_svg_shape(e,kind)
+                if shape is .Some(replacement) {
+                    kept.push(move replacement)
+                    placed.push(standard_raw(e))
+                    continue
+                }
+            }
             let pdf = kind == "underlay"
             let media = pdf || kind == "image"
-            if media && !live_svg_drawable(e,pdf) {
+            let empty = display && live_empty_figure(e,kind,styles)
+            if empty || (media && !live_svg_drawable(e,pdf)) {
                 // Even a malformed underlay in model space can turn
                 // off viewport culling of nested inserts.
                 if pdf && blocks { fail drawing_error("Ambiguous underlay visibility in blocks") }
@@ -192,6 +238,13 @@ priv fn live_svg_space(n: std.json.DocNode,root: bool,mut left: u64,svg: bool) -
                         fail drawing_error("Invalid image transparency")
                     }
                     slot.put("transparency",standard_raw(alpha))
+                }
+                if empty {
+                    slot.flag("_liveGroup",true)
+                    if e.get("id") is .Some(id) {
+                        if !id.is_str() { fail drawing_error("Expected an entity id") }
+                        slot.put("id",standard_raw(id))
+                    }
                 }
                 placed.push(slot.json())
                 continue
@@ -223,7 +276,7 @@ priv fn live_svg_picture(doc: std.json.Doc,refs: [u8],files: [u8],node: std.json
     let layout: Option<str> = .None
     if node.get("layout") is .Some(name) { layout = .Some(name.as_str() ?? fail drawing_error("Invalid layout")) }
     let options = scene_options(node)?
-    model_svg_with_refs(doc,layout,library,assets,options,true)?
+    scene_svg(doc,layout,library,assets,options,true,node.get("liveFaces"))?
 }
 
 priv fn live_svg_model(text: str,refs: [u8],files: [u8],node: std.json.DocNode) -> str fails { DrawingError } {
@@ -243,7 +296,8 @@ priv fn live_media_slots(doc: std.json.Doc,svg: bool = false) -> str fails { Dra
     // Blocks retain their original media paths. Only project file keys
     // when every image in the document participates in the same check.
     let flat = svg && cad_count(doc.root(),"blocks") == 0
-    let (filtered,slots) = live_svg_space(doc.root(),true,mut left,flat)?
+    let styles = if svg { ma_styles(doc.root(),"dimensionStyles") } else { std.Set.new() }
+    let (filtered,slots) = live_svg_space(doc.root(),true,mut left,flat,svg,styles)?
     let checked = decode_model(filtered) ?? fail drawing_error("Invalid live SVG model")
     export_check(checked,true)?
     slots

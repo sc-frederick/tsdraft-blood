@@ -117,12 +117,25 @@ function check(read) {
   }
 }
 
+// The checked snapshot has ruled out proxies and accessors. Keep an
+// invalid read present under its own name so Blood can decide whether
+// the host actually needs it and report it separately from a missing one.
 function checkRefs(refs) {
+  let changed = false;
+
   for (const entry of Object.values(refs)) {
-    if (checkDrawingRead(entry.read).length) throw decline;
+    if (checkDrawingRead(entry.read).length) {
+      entry.read = null;
+      changed = true;
+      continue;
+    }
+
     check(entry.read);
-    checkRefs(entry.xrefs);
+
+    if (checkRefs(entry.xrefs)) changed = true;
   }
+
+  return changed;
 }
 
 function paper(layout, sheet) {
@@ -525,14 +538,17 @@ export function pictureAPI(call) {
       throw decline;
     const refs = references(xrefs, new Set());
 
-    const data = readBytes(
-      { read, layout, file, pageSizes, xrefs: refs, supplied: supplied(read) },
-      true,
-    );
+    const input = { read, layout, file, pageSizes, xrefs: refs, supplied: supplied(read) };
+    let data = readBytes(input, true);
 
     if (!data) throw decline;
     check(read);
-    checkRefs(refs);
+
+    if (checkRefs(refs)) {
+      data = readBytes(input, true);
+
+      if (!data) throw decline;
+    }
 
     const result = requestBytes(
       call,

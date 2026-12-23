@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as reference from "../src/index.ts";
 import site from "../examples/site-plan.ts";
 import { readOperations } from "./read-operations.mjs";
-import { checkLiveDXF } from "./check-live-rewrite-dxf.mjs";
+import { checkImportedEdits, checkLiveDXF } from "./check-live-rewrite-dxf.mjs";
 import { checkRewritePolicy } from "./check-live-rewrite-policy.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
@@ -191,6 +191,8 @@ async function referencesAndCurves({ live, file, make, compare, dwg, transform }
 
 export async function checkLiveRewrite(call) {
   const small = reference.createDrawing().line([1, 2], [4, 5]).build();
+
+  await checkImportedEdits(call, small, outcome);
 
   for (const format of ["dxf", "dwg"]) {
     const dwg = format === "dwg";

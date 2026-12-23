@@ -1,9 +1,7 @@
 // Only the packaged CLI's built-in reader calls this, on its binary stdin.
-// Public DXF streams keep their incremental reader, including for producers
-// that reuse a buffer. A third-party reader receives stdin itself.
+// The incremental DXF reader handles its own bounded import and fallback.
+// Only DWG needs a random-access buffer. A third-party reader gets stdin itself.
 import { isBoolean, isFunction, isPlainRecord } from "../src/guards.ts";
-import { GroupReader } from "../src/read/groups.ts";
-import { CENSUS_LIMIT } from "../src/read/model.ts";
 import { isProxy } from "./dwg-snapshot.mjs";
 
 // Match readObject's byte ceilings. Bound the number of views as well,
@@ -35,32 +33,6 @@ function plainBytes(chunk) {
   );
 }
 
-// A DXF may fail while the pipe is still open. Run the reader's lexical
-// checks at the same time it would, without constructing a second drawing.
-// The other early failures are census limits on lists of records. Switch
-// back well before any such list could fill, even one record per entry.
-function dxfGuard() {
-  let records = 0;
-
-  const groups = new GroupReader((code) => {
-    if (code === 0 && ++records >= CENSUS_LIMIT / 2) throw new RangeError();
-  });
-
-  return (chunk) => {
-    try {
-      // Header detection runs at chunk boundaries. Preserve those and
-      // leave unusually large pieces to the reader's batched scanner.
-      if (chunk.length > 256 * 1024) return false;
-      groups.push(chunk);
-
-      return true;
-    } catch {
-      // Give the real reader the offending piece before asking for more.
-      return false;
-    }
-  };
-}
-
 // Hand over the one open iterator, including its cleanup. A generator
 // yielding the prefix first would miss return() if that prefix is rejected.
 function resume(parts, iterator, next) {
@@ -87,8 +59,10 @@ function resume(parts, iterator, next) {
 }
 
 export async function streamRead(read, input, options, dwg = false) {
-  // Partial reads validate block selections before pulling the first
-  // DXF chunk, and keep their own first pass. Leave their ordering intact.
+  // Never pre-scan a DXF stream. A later pull can overwrite the bytes
+  // of any previous chunk, including one used to discover the encoding.
+  if (!dwg) return read(input, options);
+
   if (!simple(options) || isProxy?.(input) || input instanceof Uint8Array || input?.isTTY === true)
     return read(input, options);
 
@@ -98,8 +72,7 @@ export async function streamRead(read, input, options, dwg = false) {
 
   const iterator = open.call(input);
   const next = iterator.next;
-  const limit = (dwg ? 64 : 16) * mb;
-  const check = dwg ? undefined : dxfGuard();
+  const limit = 64 * mb;
   const parts = [];
   let size = 0;
   let retained = 0;
@@ -116,8 +89,7 @@ export async function streamRead(read, input, options, dwg = false) {
       !plainBytes(chunk) ||
       // Even a short subarray can keep its whole allocation alive.
       chunk.length > limit - size ||
-      chunk.buffer.byteLength > limit - retained ||
-      (check && !check(chunk))
+      chunk.buffer.byteLength > limit - retained
     )
       return read(resume(parts, iterator, next), options);
 

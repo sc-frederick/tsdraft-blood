@@ -1,7 +1,12 @@
 import { editedPicture } from "../src/read/kept.ts";
 import { changesPicture } from "../src/edit/changes.ts";
 import { drawCallouts } from "../src/place-callouts.ts";
-import { DrawingBuilder, drawNoteAsParagraph } from "../src/drawing.ts";
+import {
+  DrawingBuilder,
+  calloutContext,
+  drawNoteAsParagraph,
+  leaderAsDrawn,
+} from "../src/drawing.ts";
 import { editSpaceOf } from "../src/edit/spaces.ts";
 import { changedLayer } from "../src/edit/changed.ts";
 import { READ_FORMAT } from "../src/read/model.ts";
@@ -10,6 +15,7 @@ import { written } from "../src/format.ts";
 import { isString } from "../src/guards.ts";
 import { authoredPrototype } from "./author-api.mjs";
 import { drawingBytes, isProxy, readBytes } from "./dwg-snapshot.mjs";
+import { calloutList } from "./read-operations.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decline = Symbol("unsupported markup input");
@@ -100,8 +106,6 @@ function inputFor(op, kept, change) {
 function stated(read, space) {
   if (!space?.layers.size) return read;
 
-  if (!readBytes(read, true)) throw decline;
-
   return {
     ...read,
     layers: read.layers.map((layer) => {
@@ -139,10 +143,30 @@ function requestFor(d, read, callouts, options) {
   if (space?.layout !== undefined) throw decline;
   const drawing = build.call(d);
 
-  if (!drawingBytes(drawing, { omitUndefined: true })) throw decline;
+  if (!drawingBytes(drawing, { omitUndefined: true }) || !readBytes(read, true)) throw decline;
+
+  const context = calloutContext(d);
+  const { standard } = context;
+  let fileStyles;
+
+  if (standard) {
+    if (context.discipline !== undefined || !readBytes({ standard }, true)) throw decline;
+    callouts = calloutList(callouts, context);
+
+    if (!callouts) throw decline;
+    // A standard can bind a style id directly to a file name, without
+    // requiring a view. Only the builder knows which bindings are live.
+    fileStyles = [];
+
+    for (const { styleName } of Object.values(standard.leaderStyles)) {
+      if (isString(styleName) && context.fileStyle(styleName)) fileStyles.push({ name: styleName });
+    }
+  }
 
   return {
     op: "draw",
+    standard,
+    fileStyles,
     drawing,
     read: stated(read, space),
     callouts,
@@ -155,10 +179,17 @@ function requestFor(d, read, callouts, options) {
 // Only inspect these fields after the complete request passed readBytes.
 // A builder can resolve a standard's id to a different file style and
 // define it on first use. Its private registry is absent from d.build().
-function checkStyles({ edit, drawing, callouts }) {
-  if (!edit || !Array.isArray(callouts) || !callouts.length) return;
+function checkStyles({ edit, drawing, callouts, standard, read }) {
+  if (standard || !edit || !Array.isArray(callouts) || !callouts.length) return;
 
   const known = new Set((drawing.leaderStyles ?? []).map((s) => layerKey(s.name)));
+
+  // Undrawable file rows are absent from build(), and a file's Standard
+  // is installed under an alias. The read still supplies their diagnostics.
+  for (const row of read.leaderStyles ?? []) {
+    if (row.shaft === "none" || (row.shaft === "curved" && layerKey(row.name) === "standard"))
+      known.add(layerKey(row.name));
+  }
 
   for (const c of callouts) {
     if (c?.kind !== "label" && (!isString(c?.style) || !known.has(layerKey(c.style))))
@@ -213,8 +244,8 @@ function checkTips({ drawing, options }, placements) {
 // Validate the whole reply before predeclaring even the first layer.
 // The note, path and leader objects supplied to the builder retain the
 // references the caller receives in the placement list.
-function checked(plan, requests, options) {
-  const { placements, layers, actions } = plan;
+function checked(plan, requests, options, standard) {
+  const { placements, layers, actions, declarations = [] } = plan;
 
   if (
     !Array.isArray(placements) ||
@@ -224,6 +255,25 @@ function checked(plan, requests, options) {
     !layers.every(isString)
   )
     throw decline;
+
+  if (!Array.isArray(declarations) || declarations.length > placements.length) throw decline;
+  const defined = new Set();
+  let previous = -1;
+
+  for (const { index, at, to } of declarations) {
+    if (
+      !standard ||
+      !Number.isInteger(index) ||
+      index <= previous ||
+      !requests[index] ||
+      requests[index].kind === "label" ||
+      ![at, to].every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))
+    )
+      throw decline;
+    defined.add(index);
+    previous = index;
+  }
+
   let at = 0;
   const names = new Set();
 
@@ -268,6 +318,7 @@ function checked(plan, requests, options) {
         throw decline;
 
       if (
+        (standard && !defined.has(index)) ||
         p.kind !== undefined ||
         a.kind !== (options.as === "lines" ? "lines" : "leader") ||
         a.layer !== options.leaderLayer
@@ -275,6 +326,16 @@ function checked(plan, requests, options) {
         throw decline;
       // A path shares its connection and tip with the returned leader.
       const { leader, path } = p;
+
+      if (standard && requests[index].view !== undefined && !leader.view) throw decline;
+
+      if (leader.view !== undefined) {
+        const view = requests[index].view;
+
+        if (!view || view.id !== leader.view.id || view.scale !== leader.view.scale) throw decline;
+        leader.view = view;
+      }
+
       const shaft = Array.isArray(leader.to[0]) ? leader.to[0] : [leader.to];
 
       for (const [i, point] of [...shaft, leader.at].entries()) {
@@ -299,7 +360,15 @@ function checked(plan, requests, options) {
   return plan;
 }
 
-function applyPlan(d, { layers, actions, placements }) {
+function applyPlan(d, { layers, actions, placements, declarations = [] }, requests) {
+  // Style lookup can define a role and a scaled leader even in lines
+  // mode, or when no position was free. Commit in input order, before
+  // any layer callback, only once the full plan has passed validation.
+  for (const { index, at, to } of declarations) {
+    const { text, style, view } = requests[index];
+    leaderAsDrawn(d, isString(text) ? [text] : text, { style, view, at, to });
+  }
+
   for (const name of layers) d.layer(name);
 
   for (const { kind, index, note, layer } of actions) {
@@ -408,7 +477,7 @@ export function markupAPI(call) {
           if (!isString(plan.message) || !["RangeError", "TypeError"].includes(plan.error))
             throw decline;
         } else {
-          checked(plan, callouts, options);
+          checked(plan, callouts, options, request.standard);
           checkTips(request, plan.placements);
         }
       } catch {
@@ -421,7 +490,7 @@ export function markupAPI(call) {
 
       // A callback may have already drawn a note, or thrown after changing
       // a layer. Its exception must propagate without retrying the drawing.
-      return applyPlan(d, plan);
+      return applyPlan(d, plan, callouts);
     },
   };
 }

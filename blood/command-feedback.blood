@@ -1,0 +1,131 @@
+namespace tsdraft
+
+priv fn fb_date() -> str needs { std.sys.Clock } {
+    let time = std.sys.Clock.wall()
+    let date = std.time.format_datetime_utc(std.time.utc(time))
+    let ms = 1000+(time.ns/1000000)%1000
+    let padded = "$ms"
+    "${date[0..19]}.${padded[1..4]}Z"
+}
+
+priv fn fb_file(report: FeedbackReport,via: str,mut filed: u64) -> str
+    needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Net,std.sys.Poll }
+    fails { DrawingError,std.sys.IoError } {
+    if filed>=3 {
+        let scope = if via=="mcp" { "session" } else { "run" }
+        fail drawing_error("This $scope already filed 3 reports. Nothing was saved or sent.")
+    }
+    filed+=1
+    fb_take_hour()?
+    let uuid = std.Uuid.v4() ?? fail drawing_error("Cannot create a feedback id")
+    let id = uuid.text()
+    let date = fb_date()
+    let file = std.path.join(fb_folder()?,"$id.json")
+    let payload = fb_payload(id,report,fb_installed())?
+    let before = fb_copy(id,date,report,via,"not sent",.Some("the send had not ended"))
+    fb_write(file,fb_pretty(before)?)?
+    let (status,why) = fb_send(payload)
+    let reason: Option<str> = if why.is_empty() { .None } else { .Some(why.clone()) }
+    fb_write(file,fb_pretty(fb_copy(id,date,report,via,status,reason))?)?
+    let receipt = DxJson {}
+    receipt.text("id",id)
+    receipt.text("status",status)
+    receipt.flag("sent",status=="sent")
+    receipt.optional("reason",why)
+    receipt.text("saved",file)
+    receipt.put("payload",payload)
+    receipt.text("note","Only the id, kind, subject and tsdraft version leave this machine, in one try. The texts stay in the copy named by saved.")
+    receipt.json()
+}
+
+priv fn fb_usage(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$problem\nRun tsdraft feedback --help for usage.")
+    64
+}
+
+priv fn fb_mode_command(args: std.json.DocNode) -> u8
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Env } fails { DrawingError,std.sys.IoError } {
+    if args.len()>3 { return fb_usage("Give one mode: on or off.") }
+    let file = fb_config()
+    if file.is_empty() { fail drawing_error("Cannot locate the feedback configuration directory") }
+    let requested = ""
+    if args.at(2) is .Some(value) {
+        requested = value.as_str() ?? ""
+        if requested!="on" && requested!="off" { return fb_usage("A mode is on or off, not ${std.json.encode(requested)}.") }
+        fb_write(file,"{\n  \"mode\": \"${requested}\"\n}\n")?
+    }
+    let setting = fb_setting()
+    let out = DxJson {}
+    out.text("mode",setting.mode)
+    out.text("from",setting.source)
+    out.optional("problem",setting.problem)
+    out.text("file",file)
+    if !requested.is_empty() && requested!=setting.mode {
+        out.text("note","TSDRAFT_FEEDBACK is set, and it wins: the mode in effect is ${setting.mode}.")
+    }
+    std.sys.Stdio.write_out(fb_pretty(out.json())?)?
+    0
+}
+
+priv fn fb_command(args: [str]) -> u8
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Net,std.sys.Poll }
+    fails { DrawingError,std.sys.IoError } {
+    let parsed = read_json(command_options(args) catch {
+        DrawingError { message } => return fb_usage(message)
+    })?
+    let p = parsed.root()
+    let v = cad_field(p,"values")
+    if cad_bool(v,"help") {
+        std.sys.Stdio.write_out("""
+        Usage: tsdraft-blood feedback --kind <kind> --subject <subject> [options]
+               tsdraft-blood feedback mode [on|off]
+               tsdraft-blood feedback list [--json]
+
+        Sharing is off by default. When enabled, only the report ID, kind, subject
+        and tsdraft version are sent. Free text stays local.
+        Example: tsdraft-blood feedback --kind bug --subject render
+
+          --kind <kind>        bug, confusing, missing_capability, wrong_docs or other
+          --subject <subject>  A command, tool, library feature or general
+          --expected <text>    What you expected (up to 300 characters)
+          --actual <text>      What happened (up to 300 characters)
+          --workaround <text>  How you worked around it (up to 300 characters)
+        """)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let _ = shows_options(p,"command") catch {
+        DrawingError { message } => return fb_usage(message)
+    }
+    let pos = cad_field(p,"positionals")
+    if pos.at(1) is .Some(action) {
+        let name = action.as_str() ?? ""
+        if name=="mode" { return fb_mode_command(pos)? }
+        if name!="list" { return fb_usage("feedback has no ${std.json.encode(name)}: give a report, mode or list.") }
+        if pos.len()>2 { return fb_usage("list takes nothing more.") }
+        fb_list(cad_bool(v,"json"))?
+        return 0
+    }
+    let setting = fb_setting()
+    if setting.mode!="on" {
+        std.sys.Stdio.eprintln(if setting.problem.is_empty() { FB_OFF } else { setting.problem.clone() })
+        return 1
+    }
+    let report = fb_decode(v) catch { DrawingError { message } => return fb_usage(message) }
+    let filed = 0u64
+    let receipt = fb_file(report,"cli",mut filed) catch {
+        DrawingError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        e => fail e
+    }
+    std.sys.Stdio.write_out(fb_pretty(receipt)?)?
+    0
+}
+
+priv fn feedback_command(args: [str]) -> u8
+    needs { std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Net,std.sys.Poll }
+    fails { DrawingError } {
+    fb_command(args) catch {
+        std.sys.IoError { kind,path } => fail drawing_error("feedback: $path: ${kind.message()}")
+        e => fail e
+    }
+}

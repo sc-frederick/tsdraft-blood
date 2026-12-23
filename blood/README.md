@@ -481,7 +481,45 @@ the exact registration. Other names or spellings fail. Clients cannot
 register a package. DWG edits also need a trusted edit module, a paired
 editor and a new output path.
 
-Use the npm server for `execute` and feedback.
+### Run trusted client programs with MCP
+
+**Only start `tsdraft-blood mcp --execute` for fully trusted clients.**
+This flag lets any connected client run arbitrary JavaScript with your OS
+permissions, including access to files outside the project, the network and
+environment variables. The project path checks on the drawing helpers cannot
+restrict what a program itself does. Leave the flag off for data files or
+when you only want to permit specific registered modules.
+
+Each `execute` call runs an async function body in a fresh Node process. The
+native npm archive includes the runtime. From a checkout, build the package
+and the standalone command first. For example, in a project with `plan.dxf`,
+send the tool these arguments.
+
+```json
+{ "code": "const r = await shows('plan.dxf'); return r.entities.length" }
+```
+
+The server handles one call at a time. The time limit defaults to 120 seconds.
+Set `timeout` in milliseconds up to 600000. A program can call the drawing
+helpers up to 256 times. `render` can run a drawing or edit module registered
+at startup. Add `--check` to enable the project's TypeScript `check()` helper.
+Return a JSON value of up to 40,000 characters and use `show` for up to eight
+PNGs. The combined messages must fit the 64 MiB transport limit.
+
+### Manage feedback
+
+Feedback is off by default. Run `tsdraft-blood feedback mode` to check
+the setting shared with the npm command. You can use `feedback mode on`
+or `feedback mode off` to change it and `feedback list --json` to see
+reports saved locally. `TSDRAFT_FEEDBACK=on` or `off` overrides the
+configuration. MCP registers the feedback tool only when enabled at startup.
+
+Report text stays on the machine. There is no built-in endpoint. To send
+only the report kind, subject, id and version to a local collector, set
+`TSDRAFT_FEEDBACK_URL` to an HTTP URL on `127.0.0.1` or `[::1]`.
+The native command accepts only these literal loopback addresses and never
+follows redirects. `DO_NOT_TRACK`, `TSDRAFT_TELEMETRY=0` and CI settings
+suppress sending even when feedback is enabled.
 
 ### A small R12 example
 
@@ -684,7 +722,9 @@ disk access and engine startup.
   scales block insertions by view and checks every attribute after the
   writer applies the block's base, rotation, scale and reflection. A viewport
   checks its paper and model dimensions, then looks up just the layers it
-  freezes, including layers in external references. JS retains live
+  freezes, including layers in external references. Blood handles block,
+  xref and layout names and their stable handles. It validates attribute
+  definitions, paper sizes, plot styles and links between sheets. JS retains live
   registries, adopts standards from other library copies and
   tracks view identity, call sites and callbacks.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object

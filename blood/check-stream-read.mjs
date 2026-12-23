@@ -67,7 +67,7 @@ async function handoff(dwg) {
   }
 
   async function consume(input, flags) {
-    assert.equal(pulled, 2);
+    assert.equal(pulled, dwg ? 2 : 0);
     assert.equal(flags, options);
     const received = [];
 
@@ -131,7 +131,7 @@ export async function checkStreamRead(call) {
   const engine = createEngine((name, ...args) => {
     const result = call(name, ...args);
 
-    if (result?.length > 4) calls.push(name);
+    if (result?.length > 4 && (name !== "tsdraft_dxf_read" || args[0][0] === 0)) calls.push(name);
 
     return result;
   });
@@ -158,6 +158,24 @@ export async function checkStreamRead(call) {
   }
 
   const read = engine.readDXF;
+
+  // The digest sees the yielded bytes immediately, while header discovery
+  // may still retain the first view for decoding. The producer overwrites
+  // the same storage after decoding the header and again after EOF.
+  async function* reused() {
+    const start = chunk("0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n1\n20\n2\n11\n3\n21\n4\n");
+    const view = Buffer.alloc(start.length, 32);
+    yield view;
+    view.set(start);
+    yield chunk("0\nENDSEC\n");
+    view.fill(0);
+    yield chunk("0\nEOF\n");
+    yield Buffer.from([0xff, 0xfe, 0, 13, 10]);
+  }
+
+  calls.length = 0;
+  assert.deepEqual(await streamRead(read, reused(), options), await readDXF(reused(), options));
+  assert.deepEqual(calls, ["tsdraft_import_dxf_with"]);
   await openPipe(read);
   await earlyFailure(read, [chunk("AutoCAD Bin"), chunk("ary DXF\r\n")], /binary DXF/);
   await earlyFailure(read, [chunk("0\nENDSEC\n"), chunk("bad\nx\n")], /Line 3 should hold/);

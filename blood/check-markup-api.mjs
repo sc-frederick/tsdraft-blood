@@ -405,7 +405,72 @@ async function liveStyles(api, read, planned) {
 
   const expected = place(ts.drawCallouts);
   assert.equal(expected.placements[0].placed, true);
-  assert.deepEqual(place(api.drawCallouts), expected);
+  const actual = place(planned.drawCallouts);
+  assert.equal(actual.placements[0].captured, true);
+  delete actual.placements[0].captured;
+  assert.deepEqual(actual, expected);
+
+  for (const [name, shaft] of [
+    ["N", "none"],
+    ["Standard", "curved"],
+  ]) {
+    const held = {
+      ...source,
+      leaderStyles: source.leaderStyles.map((row) =>
+        row.name.toLowerCase() === name.toLowerCase() ? { ...row, shaft } : row,
+      ),
+    };
+
+    const refused = (fn) => {
+      let answer;
+      ts.editDrawing({ file: "site.dxf", sha256: held.sha256, name: "Site", ratio: 1 }, (e) =>
+        e.model((d) => {
+          [answer] = fn(d, held, [{ ...leader, style: name }]);
+        }),
+      ).build(held);
+
+      return answer;
+    };
+
+    const result = refused(planned.drawCallouts);
+    assert.equal(result.captured, true);
+    delete result.captured;
+    assert.equal(result.code, "bad-input");
+    assert.deepEqual(result, refused(ts.drawCallouts));
+  }
+}
+
+// Drawing a standard's first note also defines its styles when drawing as
+// lines. A different builder's otherwise identical view does neither.
+function standardPlans(planned, read) {
+  const create = () => ts.createDrawing({ standard: ts.BUILT_IN_STANDARD, units: "in" });
+
+  function place(fn, as, foreign) {
+    const d = create();
+    const own = d.view("plan", { scale: "1in-10ft" });
+    const view = foreign ? create().view("plan", { scale: "1in-10ft" }) : own;
+    let placement;
+    d.layer("C-ANNO-TEXT", () => {
+      [placement] = fn(d, read, [{ ...leader, style: "notes", view }], { ratio: 120, as });
+    });
+
+    if (foreign) assert.equal(placement.code, "bad-input");
+    else {
+      assert.equal(placement.leader.view, view);
+      delete placement.leader.view;
+    }
+
+    return { placement, drawing: d.build() };
+  }
+
+  for (const as of ["lines", "multileader"]) {
+    for (const foreign of [false, true]) {
+      const actual = place(planned.drawCallouts, as, foreign);
+      assert.equal(actual.placement.captured, true);
+      delete actual.placement.captured;
+      assert.deepEqual(actual, place(ts.drawCallouts, as, foreign));
+    }
+  }
 }
 
 function liveTips(planned, read) {
@@ -578,5 +643,6 @@ export async function checkMarkupAPI(call) {
   assert.equal(fresh.captured, true);
   liveTips(planned, read);
   await liveStyles(api, read, planned);
+  standardPlans(planned, read);
   failures(call, api, read);
 }

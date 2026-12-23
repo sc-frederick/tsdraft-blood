@@ -142,27 +142,56 @@ priv fn author_word(c: u32) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95
 }
 
-priv fn author_definition(d: DrawingBuilder, group: str, name: str, replace: bool) -> str fails { DrawingError } {
-    if name.is_empty() || name.starts_with(" ") || name.ends_with(" ") { fail drawing_error("Invalid name in $group") }
-    let n: u64 = 0
-    for c in name.chars() {
-        n += 1
-        if c < 32 || c == 127 || c > 65535 || (group != "layouts" && c == 94) || "<>/\\\":;?*|=,`".contains(std.text.from_scalar(c)) {
-            fail drawing_error("Invalid character in $group name $name")
-        }
-        if d.dxf == "R12" && (!author_word(c) && c != 36 || n > 31) { fail drawing_error("Invalid R12 layer $name") }
+// Lookup and AUDIT use different rules. A block and an xref share a
+// namespace. Hatch patterns are stored by lookup key alone, and layouts
+// and views have their own validation.
+priv fn author_audit_slot(group: str, audit: str) -> str {
+    if group == "xrefs" { return "audit/blocks/$audit" }
+    if group == "patterns" || group == "layouts" || group == "views" { return "" }
+    "audit/$group/$audit"
+}
+
+priv fn author_definition_name(group: str, name: str, r12: bool) -> RuleName fails { DrawingError } {
+    let log = LintLog { diagnostics:[] }
+    let k = rule_name(name,mut log)
+    if !log.complete { fail drawing_error("Name in $group exceeds 255 characters") }
+    let problem = match group {
+        "layers" => rule_name_problem(name,k,RULE_LAYER_NAME,r12),
+        "linetypes" => rule_name_problem(name,k,RULE_LINE_NAME,false),
+        "textStyles" => rule_name_problem(name,k,RULE_TEXT_NAME,false),
+        "leaderStyles" => rule_name_problem(name,k,RULE_LEADER_NAME,false),
+        "tableStyles" => rule_name_problem(name,k,RULE_TABLE_NAME,false),
+        "dimensionStyles" => rule_name_problem(name,k,RULE_DIM_NAME,false),
+        "patterns" => rule_name_problem(name,k,RULE_HATCH_NAME,false),
+        _ => rule_name_problem(name,k,RULE_BLOCK_NAME,false),
     }
-    if n > 255 { fail drawing_error("Name in $group exceeds 255 characters") }
-    let key = author_key(name)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    if (group == "blocks" || group == "xrefs") && lint_has(RULE_RESERVED,k.key) { fail drawing_error(RULE_ARROW_BLOCK) }
+    if group == "linetypes" && (rule_builtin(k.key) || rule_builtin(k.audit)) { fail drawing_error(RULE_BUILTIN) }
+    if group.ends_with("Styles") && (k.key == "standard" || group == "textStyles" && k.audit == "standard") {
+        fail drawing_error("Built-in style $name")
+    }
+    move k
+}
+
+priv fn author_definition(d: DrawingBuilder, group: str, name: str, replace: bool) -> str fails { DrawingError } {
+    let k = author_definition_name(group,name,d.dxf == "R12")?
+    let slot = author_audit_slot(group,k.audit)
+    if !slot.is_empty() {
+        if d.names.lookup(slot) is .Some(first) {
+            if !replace || author_key(first) != k.key { fail drawing_error("CAD reports $name and $first as one name in $group") }
+        }
+    }
     if group == "blocks" || group == "xrefs" {
-        if d.names.contains("blocks/$key") || d.names.contains("xrefs/$key") || author_key(d.space.name) == key && d.space.paper.is_empty() {
+        if d.names.contains("blocks/${k.key}") || d.names.contains("xrefs/${k.key}") {
             fail drawing_error("Duplicate block or xref $name")
         }
+        if !d.space.name.is_empty() && d.space.paper.is_empty() {
+            let open = author_definition_name("blocks",d.space.name,false)?
+            if open.key == k.key || open.audit == k.audit { fail drawing_error("Duplicate block or xref $name") }
+        }
     }
-    if group == "layouts" && key == "model" { fail drawing_error("Model is reserved for model space") }
-    if group == "linetypes" && (key == "bylayer" || key == "byblock" || key == "continuous") { fail drawing_error("Built-in linetype $name") }
-    if group.ends_with("Styles") && key == "standard" { fail drawing_error("Built-in style $name") }
-    if d.names.lookup(author_record_key(group, name)) is .Some(first) {
+    if d.names.lookup("$group/${k.key}") is .Some(first) {
         if !replace { fail drawing_error("Duplicate definition in $group for $name") }
         return first
     }
@@ -171,6 +200,12 @@ priv fn author_definition(d: DrawingBuilder, group: str, name: str, replace: boo
 
 priv fn author_store_record(mut d: DrawingBuilder, group: str, name: str, move record: str) {
     let key = author_record_key(group, name)
+    // Publish the AUDIT key only once every field and handle has passed.
+    if !d.names.contains(key) {
+        let log = LintLog { diagnostics:[] }
+        let slot = author_audit_slot(group,rule_name(name,mut log).audit)
+        if !slot.is_empty() { d.names.insert(move slot,name.clone()) }
+    }
     d.names.insert(key.clone(), name.clone())
     d.records.insert(move key, move record)
 }
@@ -358,12 +393,37 @@ pub fn DrawingBuilder.end_block(mut d: DrawingBuilder) fails { DrawingError } {
     d.space = AuthorSpace {}
 }
 
-priv fn author_check_tag(d: DrawingBuilder, tag: str) fails { DrawingError } {
+priv fn author_check_tag(d: DrawingBuilder, tag: str, prompt: Option<str>) fails { DrawingError } {
     if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("Attributes belong in a block") }
-    if tag.is_empty() || d.space.tags.contains(tag) { fail drawing_error("Empty or duplicate attribute tag $tag") }
-    for c in tag.chars() {
-        if c >= 97 && c <= 122 || c < 32 { fail drawing_error("Use uppercase attribute tags") }
+    let problem = rule_attribute_tag(tag)
+    if !problem.is_empty() { fail drawing_error(problem) }
+    if d.space.tags.contains(tag) { fail drawing_error("Duplicate attribute tag $tag") }
+    if prompt is .Some(value) {
+        let why = rule_text(value)
+        if !why.is_empty() { fail drawing_error("prompt: $why") }
     }
+}
+
+priv fn author_check_attribute(d: DrawingBuilder, o: Attribute) fails { DrawingError } {
+    author_check_tag(d,o.tag,o.prompt)?
+    if (o.align ?? "")=="middle" && (o.valign ?? "baseline")!="baseline" {
+        fail drawing_error(RULE_MIDDLE_VERTICAL)
+    }
+}
+
+priv fn author_check_paragraph_attribute(d: DrawingBuilder, o: ParagraphAttribute) fails { DrawingError } {
+    author_check_tag(d,o.tag,o.prompt)?
+    if o.line_spacing is .Some(v) {
+        if !(v>=0.25 && v<=4.0) { fail drawing_error(RULE_SPACING) }
+    }
+    let shx = true
+    if o.style is .Some(name) {
+        let key = author_record_key("textStyles",name)
+        if d.records.get_view(key) is .Some(json) {
+            shx = cad_str(read_json(json)?.root(),"font").ends_with(".shx")
+        }
+    }
+    let _ = abtxt_value(o.value,shx)?
 }
 
 priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move record: str) fails { DrawingError } {
@@ -394,7 +454,9 @@ priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, 
 pub fn DrawingBuilder.begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
     author_modern(d, "Layouts")?
     if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
-    let first = author_definition(d, "layouts", name, false)?
+    let k = author_layout_name(name)?
+    if d.names.contains("layouts/${k.layout}") { fail drawing_error("Duplicate definition in layouts for $name") }
+    let first = name.clone()
     let _ = author_paper(paper)?
     if plot_style is .Some(plot) { author_plot(plot)? }
     let handles = author_space_handles(mut d, first, true)?

@@ -81,6 +81,8 @@ export function checkPartAPI(call) {
     ["1", "E", "x", "000ff", "01"],
     ["1", "E", "x", "000ff", "01", "extra"],
     ["1", "", "a", "12", "hash"],
+    [1, undefined, {}, 255, null],
+    ["1", "e", "id", undefined, "hash"],
     ["1", "e", "id", 2, "hash"],
     ["1", "e", "a", "00G", "hash"],
   ])
@@ -355,7 +357,34 @@ export function checkPartAPI(call) {
   const deferred = partAPI(() => assert.fail("unsupported data reached Blood"));
   assert.equal(deferred.gradientDegrees(Infinity), Infinity);
   assert.throws(() => deferred.markOf(null), TypeError);
-  assert.equal(deferred.markOf([1, undefined, {}, 255, null]), undefined);
+  const marked = ["1", "e", "id", "12", "hash"];
+  let markReads = 0;
+
+  const observed = Object.defineProperty(marked.slice(), 0, {
+    get() {
+      markReads++;
+
+      return "1";
+    },
+  });
+
+  assert.deepEqual(deferred.markOf(observed), reference.markOf(marked));
+  assert.equal(markReads, 2);
+  const thrown = {};
+  assert.throws(
+    () =>
+      deferred.markOf(
+        Object.assign(marked.slice(), {
+          every() {
+            throw thrown;
+          },
+        }),
+      ),
+    (err) => err === thrown,
+  );
+  const sparse = marked.slice();
+  delete sparse[2];
+  assert.deepEqual(deferred.markOf(sparse), reference.markOf(sparse));
   assert.equal(api.canonicalHandle("00ß"), reference.canonicalHandle("00ß"));
   assert.equal(partAPI(() => undefined).storedTransparency(undefined), undefined);
   let reads = 0;

@@ -67,7 +67,46 @@ assert.equal(run(["preview", "-"], run(["example"])), toSVG(plate.build()));
 
 run(["preview", "-"], run(["example"]).slice(0, -9), 1);
 
-assert.match(run(["--help"]), /R12/);
+const overview = run(["--help"]);
+
+assert.match(overview, /R12/);
+
+assert.equal(run([]), overview);
+
+assert.equal(run(["-h"]), overview);
+
+for (const [command, option] of [
+  ["render", "--reader"],
+  ["dev", "--port"],
+  ["write", "--in-place"],
+  ["shows", "--near"],
+  ["docs", "text-sizes"],
+  ["mcp", "--execute"],
+  ["feedback", "--subject"],
+  ["write-job", "--update"],
+  ["write-edit", "--out"],
+  ["plot", "--layout"],
+  ["inspect-read-dimensions", "--options"],
+]) {
+  const help = run([command, "--help"]);
+  assert.ok(help.startsWith("Usage: tsdraft-blood " + command + " "), command);
+  assert.ok(help.includes(option), command);
+  assert.equal(run(["-h", command]), help);
+  assert.equal(run([command, "-h"]), help);
+}
+
+// Help cannot load programs, check the project, start servers or read a
+// drawing. A literal filename after the end of options is still a filename.
+assert.equal(
+  run(["render", "--input", "module", "missing.ts", "--check", "--help"]),
+  run(["render", "-h"]),
+);
+
+assert.equal(run(["mcp", "--module", "missing.ts", "-h"]), run(["mcp", "-h"]));
+
+run(["render", "--", "--help"], "", 2);
+
+run(["missing-command", "--help"], "", 2);
 
 for (const topic of [undefined, "guide", "command", "setup", "d.line", "text-sizes"]) {
   assert.equal(run(topic ? ["docs", topic] : ["docs"]), docs(topic));

@@ -503,9 +503,12 @@ for (const name of [...nested, ...Object.keys(tables), ...special, ...entities])
   if (name.endsWith("Dimension") || name === "Leader" || name === "Table")
     put('    author_outside_block(d, "' + method(name) + '")?');
 
-  if (name.endsWith("AttributeDefinition")) put("    author_check_tag(d, o.tag)?");
+  if (name.endsWith("AttributeDefinition")) put("    author_check_" + method(name) + "(d, o)?");
 
-  if (name === "SheetLink") put("    author_require_sheet(d)?");
+  if (name === "SheetLink") {
+    put("    author_require_sheet(d)?");
+    put("    let _ = author_layout_name(o.layout)?");
+  }
 
   if (group)
     put(
@@ -562,7 +565,13 @@ for (const name of [...nested, ...Object.keys(tables), ...special, ...entities])
 
   put('    out.push("}")');
 
-  if (["HatchPattern", "LeaderStyle", "Leader", "TableStyle", "Table"].includes(name))
+  if (name === "Linetype" || name === "TextStyle")
+    put("    author_validate_definition(out, " + (name === "TextStyle") + ")?");
+
+  if (name === "LeaderStyle" || name === "DimensionStyle")
+    put("    author_validate_note_style(d, out, " + (name === "LeaderStyle") + ")?");
+
+  if (["HatchPattern", "Leader", "TableStyle", "Table"].includes(name))
     put("    author_validate_" + snake(name) + "(d, out)?");
 
   if (name.endsWith("Dimension")) put("    author_validate_dimension(d, out)?");

@@ -24,6 +24,7 @@ import { partDrawing, PART_AREA } from "../test/part-drawing.ts";
 import { frameData, frameFile } from "../test/ole-drawing.ts";
 import { withArrays } from "./check-import-dwg-fields.mjs";
 import { readObject } from "./read-objects.mjs";
+import { checkIterableReads } from "./check-iterable-reads.mjs";
 
 function identities(expected, actual, label) {
   const original = new WeakMap(),
@@ -176,6 +177,8 @@ async function marks(compare, call) {
 }
 
 export async function checkReadObjects(call, examples = false) {
+  await checkIterableReads(call, identities);
+
   async function compare(label, input, options, dwg = false) {
     const expected = await (dwg ? readDWG : readDXF)(input, options);
     const actual = readObject(call, input, options, dwg);

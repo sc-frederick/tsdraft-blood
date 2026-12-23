@@ -4,11 +4,12 @@
 import { fileOutsideText } from "../src/dimensions.ts";
 import { editableDXF } from "../src/edit/dxf.ts";
 import { checkEdit } from "../src/edit/model.ts";
-import { isPlainRecord } from "../src/guards.ts";
+import { isFunction, isPlainRecord } from "../src/guards.ts";
 import { checkDrawingRead } from "../src/read/check.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { isProxy, plainBytes, readBytes, readGuardBytes } from "./dwg-snapshot.mjs";
 import { editInk } from "./edit-ink.mjs";
+import { takeDXFSource } from "./read-objects.mjs";
 import { requestBytes } from "./response.mjs";
 import { originalFaces } from "./paragraph-faces.mjs";
 import { rewriteBytes, rewriteFallback } from "./rewrite.mjs";
@@ -148,11 +149,33 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
   const originals = new WeakMap();
   const exposed = new WeakSet();
 
+  function snapshot(read) {
+    const stats = {};
+    const bytes = readBytes(read, true, stats, 4096);
+
+    if (bytes) return { bytes, omitted: stats.omitted };
+  }
+
+  function originalFor(read) {
+    const held = originals.get(read);
+
+    if (!isFunction(held)) return held;
+    // Never form a new baseline from caller data, even after a failed
+    // first edit. Only the immutable import can supply these bytes.
+    originals.set(read, undefined);
+    const original = held();
+    const result = original && snapshot(original);
+    originals.set(read, result);
+
+    return result;
+  }
+
   function remember(read) {
     // DWG's document cache can hand out the same read again. Never bless
     // a mutation as a fresh snapshot on the second call.
     if (originals.has(read)) return read;
     originals.set(read, undefined);
+    const source = dwg ? undefined : takeDXFSource(read);
 
     if (
       read.fileFormat !== (dwg ? "dwg" : "dxf") ||
@@ -169,10 +192,7 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
     )
       return read;
 
-    const stats = {};
-    const bytes = readBytes(read, true, stats, 4096);
-
-    if (bytes) originals.set(read, { bytes, omitted: stats.omitted });
+    originals.set(read, source ?? snapshot(read));
 
     return read;
   }
@@ -181,7 +201,7 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
   // returned identity when its plain data still matches our own snapshot.
   function attached(before, after) {
     if (before === after || !isProxy || originals.has(after)) return;
-    const source = originals.get(before);
+    const source = originalFor(before);
 
     if (!source || !unchanged(before, source)) return;
     const bytes = readGuardBytes(after);
@@ -199,15 +219,13 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
   }
 
   function direct(file, edit, read) {
-    const original = originals.get(read);
-
     if (rewriteFallback(file) || !ordinaryFile(file, dwg)) return;
 
     // A no-op needs only the read's digest and edit history. Buffer.slice()
     // aliases its input, so only independent Uint8Array copies qualify.
     const copy = !dwg && Object.getPrototypeOf(file) === Uint8Array.prototype;
 
-    if (!original && !copy) return;
+    if (!copy && !originals.get(read)) return;
 
     const plan = plainBytes(edit, 16 * mb);
 
@@ -243,12 +261,19 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
       return;
     }
 
-    if (
-      !original ||
-      !unchanged(read, original) ||
-      file.length !== read.bytes ||
-      !supported(call, plan, original, dwg, edit, read, lintEdit)
-    )
+    const original = originalFor(read);
+
+    if (!original) return;
+
+    if (!unchanged(read, original)) {
+      // The host indexes handles by read identity. A fallback on a modified
+      // read can populate that index even if the caller restores it later.
+      if (!dwg) originals.set(read, undefined);
+
+      return;
+    }
+
+    if (file.length !== read.bytes || !supported(call, plan, original, dwg, edit, read, lintEdit))
       return;
 
     if (!dwg && edit.additions && !metadataDelimiter(file)) return;

@@ -5,7 +5,9 @@ import { readFileSync } from "node:fs";
 import {
   checkDrawingRead,
   createDrawing,
+  EditError,
   editDrawing,
+  editDXF,
   lintEdit,
   readDXF,
   readTextFont,
@@ -15,6 +17,8 @@ import {
 import { fileOutsideText } from "../src/dimensions.ts";
 import { adler32 } from "../src/raster.ts";
 import { screened, packedTable } from "../test/plot-table.ts";
+import { drawingBytes, editPathBytes, plainBytes } from "./dwg-snapshot.mjs";
+import { editDXF as writeDXF } from "./edit-dxf.mjs";
 import { readOperations } from "./read-operations.mjs";
 
 export async function checkLintEditOptions(call) {
@@ -64,6 +68,56 @@ export async function checkLintEditOptions(call) {
   assert.deepEqual(check(change, { format: "dxf" }), []);
   assert.ok(check(change, { format: "dwg" })[0].call);
   assert.deepEqual(check(change, { format: "dxf" }, { ...read, fileFormat: "dwg" }), []);
+
+  const base = createDrawing({ units: "in" });
+  base.xref("BASE", "before.dwg");
+  base.insert("BASE", [1, 1]);
+  const xrefFile = new TextEncoder().encode(toDXF(base.build()));
+  const host = await readDXF(xrefFile, { geometry: true });
+
+  for (const path of [
+    "real.dwg",
+    "site\ufffd.dwg",
+    "site\\ud800.dwg",
+    "site\\udc00.dwg",
+    "site😊.dwg",
+    "site\ud800.dwg",
+    "site\udc00.dwg",
+    "site\ud800.dxf",
+    "site*\udc00.dwg",
+    "site\u0001\ud800.dwg",
+    "site\udc00\\M+10041.dwg",
+  ]) {
+    const step = { kind: "xref", name: "BASE", changes: { path } };
+    const edit = { ...change, sha256: host.sha256, statements: [step] };
+    const reports = check(edit, undefined, host);
+    check(edit, { most: 0 }, host);
+    const ordinary = plainBytes(edit);
+    assert.deepEqual(drawingBytes(edit), ordinary);
+
+    if (reports.some((r) => r.severity === "error")) {
+      assert.throws(() => writeDXF(xrefFile, edit, host, call), EditError);
+    } else {
+      const copy = writeDXF(xrefFile, edit, host, call);
+      assert.deepEqual(copy, editDXF(xrefFile, edit, host));
+      assert.equal((await readDXF(copy)).xrefs[0].path, path);
+    }
+
+    if (path.isWellFormed()) {
+      assert.equal(editPathBytes(edit), undefined);
+      assert.equal(new TextDecoder().decode(ordinary), JSON.stringify(edit));
+    } else {
+      assert.equal(ordinary, undefined);
+      const tagged = editPathBytes(edit);
+      assert.equal(tagged[0], 0);
+      assert.equal(new TextDecoder().decode(tagged.subarray(1)), JSON.stringify(edit));
+      assert.equal(editPathBytes({ ...edit, path }), undefined);
+      assert.equal(
+        editPathBytes({ ...edit, statements: [{ ...step, kind: "change" }] }),
+        undefined,
+      );
+    }
+  }
 
   const conflict = plan((e) => {
     e.erase(handle);

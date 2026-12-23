@@ -1,8 +1,12 @@
 import { isPlainRecord, isString } from "../src/guards.ts";
 import { isFinitePair, tableProblem, tableStyleProblem, textStyleProblem } from "../src/rules.ts";
 import * as reference from "../src/tables.ts";
-import { textFontOf } from "../src/text-font.ts";
+import { paragraphInStyle } from "../src/paragraphs.ts";
+import { textFontOf, withFace } from "../src/text-font.ts";
 import { isProxy, readBytes } from "./dwg-snapshot.mjs";
+import { editInk } from "./edit-ink.mjs";
+import { liveStyleFaces } from "./live-svg.mjs";
+import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -57,10 +61,10 @@ function boxAtCall(box) {
 }
 
 function styleAtCall(style) {
-  if (isProxy?.(style) || !isPlainRecord(style) || textFontOf(style)) return style;
+  if (isProxy?.(style) || !isPlainRecord(style)) return style;
   const { font, widthFactor, obliqueAngle } = style;
 
-  return { font, widthFactor, obliqueAngle };
+  return withFace({ font, widthFactor, obliqueAngle }, style);
 }
 
 function snapshot(args) {
@@ -85,6 +89,7 @@ export function tableAPI(call) {
   }
 
   const ask = (args) => invoke(snapshot(args));
+  const { layoutCellText } = paragraphLayoutAPI(call);
 
   function tableRows(table) {
     const rows = ask({ op: "rows", table });
@@ -120,7 +125,7 @@ export function tableAPI(call) {
   function measureTable(table, style, textStyles = [], blocks = []) {
     const fallback = () => reference.measureTable(table, style, textStyles, blocks);
 
-    const bytes = snapshot({
+    const request = {
       op: "measure",
       units: "in",
       entities: [table],
@@ -128,7 +133,17 @@ export function tableAPI(call) {
       textStyles,
       blocks,
       layers: [{ name: "0", color: 7 }],
-    });
+    };
+    let bytes = snapshot(request);
+
+    // The normal snapshot refuses attached metrics. Guard the list
+    // separately before copying the style fields and their measurements.
+    if (!bytes && snapshot({styles:textStyles}) && Array.isArray(textStyles) && textStyles.some(textFontOf)) {
+      const faces = liveStyleFaces(textStyles);
+
+      if (!faces) return fallback();
+      bytes = snapshot({...request, textStyles: textStyles.map((s) => ({...s})), faces});
+    }
 
     if (!bytes || !Array.isArray(textStyles) || !Array.isArray(blocks) || !valid(table, style))
       return fallback();
@@ -155,9 +170,15 @@ export function tableAPI(call) {
         const fields = { value, height: cap, width, textStyle };
         const font = styleOf(textStyle);
 
-        const height = textFontOf(font)
-          ? undefined
-          : ask({ op: "height", text: fields, font: font ?? null });
+        if (textFontOf(font)) {
+          // Use the paragraph ABI's cached binary face for individual
+          // callbacks. The full grid transfers each face only once.
+          const layout = layoutCellText(paragraphInStyle({value,height:cap,width},font));
+
+          return layout.frame[3] - layout.frame[1];
+        }
+
+        const height = ask({ op: "height", text: fields, font: font ?? null });
 
         return height ?? reference.tableMeasures(() => font, blockBox).textHeight(fields);
       },
@@ -286,9 +307,18 @@ export function tableAPI(call) {
       boxes: boxes.map((b) => b ?? null),
     };
 
-    const bytes = snapshot(data);
+    let bytes = snapshot(data);
 
-    if (bytes && !styles.some(textFontOf) && boxes.every(plainBox)) {
+    if (bytes && styles.some(textFontOf)) {
+      // Preserve each callback result even when two cells ask for
+      // the same name and the callback supplies different measurements.
+      const faces = styles.length <= 100000 && styles.every((s) => !textFontOf(s) || isString(s.font)) &&
+        editInk(styles.map((s,i) => withFace({name:String(i)},s)));
+
+      bytes = faces && snapshot({...data, faces});
+    }
+
+    if (bytes && boxes.every(plainBox)) {
       const box = invoke(bytes);
 
       if (box !== undefined) return box ?? undefined;

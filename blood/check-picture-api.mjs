@@ -309,6 +309,14 @@ export async function checkPictureAPI(call) {
     layers: [...read.layers, { name: "BASE|TRACE", color: 2, on: true, plot: true, frozen: true }],
   };
 
+  const invalid = { ...read, unread: undefined };
+  const omitted = check("invalid read", host, { xrefs: { base: invalid } });
+  assert.equal(omitted.notes.notDrawn["an xref whose read is not a DrawingRead"], 1);
+  check("invalid unlisted read", host, { xrefs: { OTHER: invalid } });
+  check("malformed nested read", host, {
+    xrefs: { base: { read: host, xrefs: { BASE: { ...read, layers: 1 } } } },
+  });
+
   const refs = { base: { read, images } };
   const linked = check("host layer override and xref assets", host, { xrefs: refs });
   assert.equal(linked.xrefs.base.images, images);

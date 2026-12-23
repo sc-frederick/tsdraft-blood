@@ -3,7 +3,7 @@
 // getter or toJSON of the drawing runs, and the text that is checked is the text that is
 // written. The caller hands every other drawing to the standard function unchanged.
 import { fileOutsideText } from "../src/dimensions.ts";
-import { isBoolean, isNumber, isObjectOrArray, isString } from "../src/guards.ts";
+import { isBoolean, isNumber, isObjectOrArray, isRecord, isString } from "../src/guards.ts";
 import { lintWithin } from "../src/lint.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { isReadHandleList } from "./read-guard-lists.mjs";
@@ -111,6 +111,7 @@ function written(
 ) {
   let omitted = 0;
   let exceptional = 0;
+  let broken = 0;
   let seen;
   let sharedSpline = false;
   // A top-level list spends one level on the root record and one on
@@ -163,8 +164,14 @@ function written(
     at = cursor;
   }
 
-  function string(value) {
-    if (value.length > limit || !value.isWellFormed()) throw declined;
+  function string(value, key) {
+    if (value.length > limit) throw declined;
+
+    if (!value.isWellFormed()) {
+      if (mode !== "editPaths" || key !== "path") throw declined;
+      broken++;
+    }
+
     reserve(value.length + 2);
     let cursor = at;
 
@@ -300,7 +307,7 @@ function written(
       }
 
       plain(value === 0 && 1 / value < 0 ? "-0" : String(value));
-    } else if (isString(value)) string(value);
+    } else if (isString(value)) string(value, key);
     else if (isBoolean(value)) plain(String(value));
     // In the read guard a present undefined record fails the same
     // rule as null. Only live lint can accept other undefined slots.
@@ -326,6 +333,8 @@ function written(
     if (stats) stats.omitted = omitted;
 
     if (liveLint) stats.exceptional = exceptional;
+
+    if (mode === "editPaths") stats.broken = broken;
 
     return out === reuse ? out.slice(0, at) : out.subarray(0, at);
   } finally {
@@ -397,6 +406,35 @@ export function inspectionBytes(options) {
 // Their style sections are name dictionaries, not lists of drawing styles.
 export function plainBytes(value, limit = 4 * 1024 * 1024) {
   return snapshot(value, deepestXrefs, () => false, { limit });
+}
+
+// An isolated surrogate can be inspected in a live xref path, never
+// written to a file. JSON.stringify on the string itself escapes the
+// exact code unit. Tag this input outside the JSON only after accounting
+// for every such string, so no other field can pass the relaxed parser.
+export function editPathBytes(edit) {
+  if (!isProxy) return;
+  const stats = {};
+  const options = { limit: drawingLimit - 1, stats };
+  const bytes = snapshot(edit, deepestXrefs, () => false, options, "editPaths");
+
+  if (!bytes || !stats.broken || !isRecord(edit) || !Array.isArray(edit.statements)) return;
+  let broken = 0;
+
+  for (let i = 0; i < edit.statements.length; i++) {
+    const step = edit.statements[i];
+
+    if (!isRecord(step) || step.kind !== "xref" || !isRecord(step.changes)) continue;
+    const path = step.changes.path;
+
+    if (isString(path) && !path.isWellFormed()) broken++;
+  }
+
+  if (broken !== stats.broken) return;
+  const tagged = new Uint8Array(1 + bytes.length);
+  tagged.set(bytes, 1);
+
+  return tagged;
 }
 
 // Readers return null-prototype count maps. Unlike authored diagrams, these

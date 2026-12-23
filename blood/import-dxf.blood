@@ -58,6 +58,11 @@ priv fn dx_double(c: i64) -> bool {
     (c >= 10 && c <= 59) || (c >= 110 && c <= 149) || (c >= 210 && c <= 239) || (c >= 460 && c <= 469)
 }
 
+priv fn dx_integer(c: i64) -> bool {
+    (c >= 60 && c <= 99) || (c >= 160 && c <= 179) || (c >= 270 && c <= 299) ||
+        (c >= 370 && c <= 389) || (c >= 420 && c <= 429) || (c >= 440 && c <= 449)
+}
+
 // Invalid entity numbers belong in the census but cannot yield geometry.
 // Keep metadata and the separate rewrite scan strict.
 priv fn dx_recoverable(r: DxRecord) -> bool {
@@ -68,7 +73,7 @@ priv fn dx_broken(r: DxRecord) -> bool {
     for p in r.groups {
         let c = p.code
         if dx_double(c) || (r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97))) {
-            if !p.value.trim().is_empty() && dx_optional_number(p.value).is_none() { return true }
+            if !p.value.trim_view().is_empty() && dx_optional_number(p.value).is_none() { return true }
         }
     }
     false
@@ -101,6 +106,10 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
     }
     if r.kind == "ATTDEF" {
         if block {
+            if !s.checked_numbers && dx_broken(r) {
+                s.malformed.add("ATTDEF with a number that is not finite")
+                return 0
+            }
             o.optional("handle",r.handle())
             o.text("layer",layer)
             let _ = dx_attribute(mut o,r,s,sign)?
@@ -118,7 +127,7 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
         }
         return o.fields.len()
     }
-    if dx_recoverable(r) && r.kind != "POLYLINE" && dx_broken(r) {
+    if !s.checked_numbers && dx_recoverable(r) && r.kind != "POLYLINE" && dx_broken(r) {
         s.malformed.add("${r.kind} with a number that is not finite")
         return 0
     }
@@ -148,11 +157,14 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
             }
         }
         if (r.bits() & 80) != 0 || (low <= high && high-low > 1e-9) { space.other.add("POLYLINE in 3D"); return 0 }
-        let broken = dx_broken(r)
-        for child in children { if dx_broken(child) { broken = true; break } }
-        if broken { s.malformed.add("POLYLINE with a number that is not finite"); return 0 }
+        if !s.checked_numbers {
+            let broken = dx_broken(r)
+            for child in children { if dx_broken(child) { broken = true; break } }
+            if broken { s.malformed.add("POLYLINE with a number that is not finite"); return 0 }
+        }
     }
     if r.kind == "MTEXT" && r.n(230,1.0) < 0.0 { space.other.add("MTEXT seen from below"); return 0 }
+    o.fields.reserve(128)
     dx_pen(mut o,r,layer,geometry || block)?
     if r.kind == "INSERT" {
         let attrs = dx_insert(mut o,r,children,mut s,sign,geometry)?
@@ -211,10 +223,11 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
     } else if r.kind == "MULTILEADER" {
         if !dx_multileader(mut o,r,s)? { space.other.add("MULTILEADER in 3D"); return 0 }
     } else if r.kind == "SPLINE" {
-        for p in r.groups {
+        let spline = dx_subclass(r,"AcDbSpline")
+        for p in spline.groups {
             if (p.code == 30 || p.code == 31) && dx_num(p.value).abs() > 1e-9 { space.other.add("SPLINE in 3D"); return 0 }
         }
-        if !dx_spline(mut o,r) {
+        if !dx_spline(mut o,spline) {
             s.malformed.add("SPLINE whose counts disagree with its groups or its degree")
             return 0
         }
@@ -307,8 +320,11 @@ priv fn dx_legacy(input: [u8]) -> bool fails { DrawingError } {
 }
 
 priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page: u64 = 0) fails { DrawingError } {
-    let scan = DxScan { legacy:s.legacy }
+    let scan = DxScan { legacy:s.legacy, indexing:reading }
     let header = false
+    // When every drawing number was finite in the index, the geometry
+    // pass need not parse them all again to classify malformed entities.
+    let checked = reading
     while !scan.eof {
         let r = dx_scan_record(mut scan,input,reading,page)?
         if r.kind == "SECTION" && scan.section != "HEADER" && scan.section != "CLASSES" && scan.section != "TABLES" &&
@@ -322,8 +338,14 @@ priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page
             if header || scan.sections != 1 { fail drawing_error("Expected one initial DXF HEADER") }
             header = true
             s.variables(r)?
-        } else if scan.section == "TABLES" || scan.section == "OBJECTS" || (scan.section == "BLOCKS" && r.kind == "ATTDEF") { s.record(r)? }
-        else if r.kind == "IMAGE" || r.kind == "PDFUNDERLAY" { s.uses.add(dx_key(r.handle(340))) }
+        } else if scan.section == "TABLES" {
+            if r.kind == "STYLE" || r.kind == "LTYPE" || r.kind == "BLOCK_RECORD" || r.kind == "LAYER" { s.record(r)? }
+        } else if scan.section == "OBJECTS" || (scan.section == "BLOCKS" && r.kind == "ATTDEF") {
+            s.record(r)?
+        } else if (scan.section == "BLOCKS" || scan.section == "ENTITIES") &&
+            (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY") {
+            s.uses.add(dx_key(r.handle(340)))
+        }
         let drawing = reading && (scan.section == "BLOCKS" || scan.section == "ENTITIES")
         // A finite angle may exceed the range of doubles in degrees.
         // Only its measurement is omitted. Keep the edit scan strict.
@@ -341,28 +363,27 @@ priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page
             if reading && r.kind == "FIELD" && c == 91 { continue }
             if drawing && r.kind == "MULTILEADER" && c >= 90 && c <= 93 { continue }
             if drawing && r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97)) &&
-                dx_optional_number(p.value).is_none() { continue }
-            if ((c >= 60 && c <= 99) || (c >= 160 && c <= 179) || (c >= 270 && c <= 299) ||
-                (c >= 370 && c <= 389) || (c >= 420 && c <= 429) || (c >= 440 && c <= 449)) &&
-                !p.value.is_empty() {
-                let _ = std.num.parse_i64(p.value.trim()) ?? fail drawing_error("Invalid DXF integer in group $c")
+                dx_optional_number(p.value).is_none() { checked = false; continue }
+            if dx_integer(c) && !p.value.is_empty() {
+                let _ = std.num.parse_i64(p.value.trim_view()) ?? fail drawing_error("Invalid DXF integer in group $c")
             }
             if dx_double(c) {
                 if p.value.len() > 128 { fail drawing_error("DXF numeric field too long") }
                 let .Some(n) = dx_optional_number(p.value) else {
-                    if drawing && (dx_recoverable(r) || r.kind == "VERTEX") { continue }
+                    if drawing && (dx_recoverable(r) || r.kind == "VERTEX") { checked = false; continue }
                     fail drawing_error("Invalid DXF number in group $c")
                 }
                 if (drawing && r.kind == "MTEXT" && c == 50) || (angular && c == 42) { continue }
                 // The underlay decoder checks each scaled clip point before emitting it.
                 if drawing && r.kind == "PDFUNDERLAY" && (c == 41 || c == 42) { continue }
                 if n.abs() >= 1e100 || ((c == 50 || c == 51) && n.abs() > 1e6) {
-                    if drawing && dx_past_doubles(r) { break }
+                    if drawing && dx_past_doubles(r) { checked = false; break }
                     fail drawing_error("DXF number outside supported range")
                 }
             }
         }
     }
+    s.checked_numbers = checked
 }
 
 priv fn dx_picture(name: str) -> bool {
@@ -400,7 +421,7 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols, reading: bo
         if r.kind == "ENDSEC" && in_table { fail drawing_error("DXF TABLE is missing ENDTAB") }
         if r.kind == "ENDSEC" && in_block { fail drawing_error("DXF BLOCK is missing ENDBLK") }
         if r.kind == "SECTION" || r.kind == "ENDSEC" || r.kind == "EOF" { continue }
-        if scan.section.is_empty() { s.malformed.add(r.kind); continue }
+        if scan.section.is_empty() || scan.section == "HEADER" { s.malformed.add(r.kind); continue }
         if scan.section == "TABLES" || scan.section == "OBJECTS" {
             dx_metadata(mut d,r,mut s,scan.section == "TABLES")?
             if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF metadata exceeds output limit") }
@@ -501,7 +522,8 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols, reading: bo
             // Defer the shared geometry budget until the selected windows are known.
             if !d.spaces[target].entities.is_empty() {
                 let value = d.spaces[target].entities.pop() ?? fail drawing_error("Missing DXF entity")
-                d.order.push(DxQueued { target, value:move value })
+                let cost = if d.part.active { 0u8 } else { dx_fixed_cost(r) }
+                d.order.push(DxQueued { target, value:move value, cost })
             } else if !d.spaces[target].unread.is_empty() {
                 let value = d.spaces[target].unread.pop() ?? fail drawing_error("Missing unread DXF entity")
                 d.order.push(DxQueued { target, value:move value, unread:true })

@@ -234,8 +234,39 @@ try {
   const entry = "problem.ts";
   const render = ["render", entry, "--input", "edit-module"];
   const write = ["write-edit", "--module", entry, "--out", "copy.dxf"];
+  const helper = "job/scripts/refuse.ts";
+  put(helper, 'export function refuse() {\n  throw new RangeError("cannot revise");\n}');
+  put(
+    entry,
+    load +
+      'import {refuse} from "./job/scripts/refuse.ts";\nexport default editDrawing(' +
+      JSON.stringify(frameHeader) +
+      ", () => refuse());",
+  );
+
+  const ref = spawnSync(
+    process.execPath,
+    [resolve(import.meta.dirname, "../cli/src/cli.ts"), "render", entry],
+    {
+      cwd,
+      encoding: "utf8",
+      timeout,
+      env: { PATH: dirname(process.execPath), HOME: cwd, TSDRAFT_FEEDBACK: "off" },
+    },
+  );
+
+  assert.ifError(ref.error);
+  assert.equal(ref.status, 1, ref.stderr);
+  const expected = JSON.parse(ref.stdout);
+  const actual = invoke(render, 1);
+  assert.equal(actual.error.file, path(helper));
+  assert.equal(actual.error.line, 2);
+  assert.deepEqual({ ...actual.error, stack: expected.error.stack }, expected.error);
+  assert.match(actual.error.stack, /refuse\.ts:2:/u);
+  assert.deepEqual(actual.diagnostics, expected.diagnostics);
+  assert.deepEqual(actual.outputs, expected.outputs);
   put(entry, 'throw new Error("broken dependency");');
-  assert.match(invoke(render, 2).error.message, /broken dependency/);
+  assert.match(invoke(render, 1).error.message, /broken dependency/);
   assert.match(invoke(write, 1).reason, /broken dependency/);
   put(entry, load + 'export default editDrawing({file:"source.txt", sha256:"", name:"A"});');
   assert.match(invoke(write, 1).reason, /DXF or a DWG/);

@@ -15,6 +15,7 @@ const prototypes = new WeakSet();
 const unavailable = Symbol("unavailable");
 const inks = ["color", "transparency"];
 const strokes = ["linetypeScale", "linetype", "lineweight", "pen"];
+const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export function authoredPrototype(prototype) {
@@ -57,6 +58,17 @@ function resolvedOptions(options, resolved) {
   }
 
   return Object.assign(result, resolved);
+}
+
+function textChoice(options, resolve) {
+  const name = field(options, "style");
+
+  if (name === undefined) return;
+
+  if (!isString(name)) return unavailable;
+  const style = resolve(name);
+
+  return style && textFontOf(style) ? unavailable : style;
 }
 
 function point(view, offset, p) {
@@ -197,16 +209,11 @@ export function authorAPI(call) {
         req.registeredPattern = pattern;
       }
     } else if (context?.textStyle) {
-      const name = field(options, "style");
+      const style = textChoice(options, context.textStyle);
 
-      if (name !== undefined) {
-        if (!isString(name)) return;
-        const style = context.textStyle(name);
+      if (style === unavailable) return;
 
-        if (style && textFontOf(style)) return;
-
-        if (style) req.textStyle = style;
-      }
+      if (style) req.textStyle = style;
     } else if (context?.dimensionStyle) {
       req.options = options ?? {};
       req.dimensionStyle = context.dimensionStyle;
@@ -304,6 +311,90 @@ export function authorAPI(call) {
   prototypes.add(DrawingBuilder.prototype);
   registerGeometry(DrawingBuilder, {
     fromPaper: layoutAPI(call).fromPaper,
+    identity(id) {
+      if (!isString(id) || id.length > 4096) return;
+      const input = encoder.encode("\0" + id);
+      input[0] = 128;
+      const reply = call("tsdraft_author", input, 128, true);
+
+      if (!reply?.length || reply.length === 4) return;
+      const value = decoder.decode(reply);
+
+      if (value[0] === "!") return value.slice(1);
+
+      return { handle: value.slice(0, 14), key: value.slice(14) };
+    },
+    textRole(id, role, discipline) {
+      return record({ op: "textRole", id, role, ...(discipline !== undefined && { discipline }) });
+    },
+    attribute(block, tag, layer, at, options, resolve) {
+      if (!isString(tag) || !isProxy || !isObjectOrArray(options) || isProxy(options)) return;
+      const request = { op: "attribute", block, tag, layer, at, options };
+      const style = textChoice(options, resolve);
+
+      if (style === unavailable) return;
+
+      if (style) request.textStyle = style;
+
+      return record(request, 2 << 20);
+    },
+    block(name, options) {
+      if (!isString(name) || !isProxy) return;
+      const base = options == null ? undefined : field(options, "base");
+
+      if (base === unavailable) return;
+
+      return record({ op: "block", name, ...(base !== undefined && { base }) });
+    },
+    xref(name, path, attach) {
+      if (!isString(name) || !isString(path)) return;
+
+      return record(
+        { op: "xref", name, path, ...(attach !== undefined && { attach }) },
+        256 * 1024,
+      );
+    },
+    zone(request) {
+      const zone = record({ op: "zone", ...request }, 1024 * 1024);
+
+      if (zone) return Object.freeze(zone);
+    },
+    fillScale(tags, scaleTags, attributes, labels) {
+      return record({ op: "fillScale", tags, scaleTags, attributes, labels }, 4 * 1024 * 1024);
+    },
+    titleBlocks({ blockName: name, block: { blocks = [], textStyles = [] } }) {
+      const plan = record(
+        { op: "titleBlocks", name, drawing: { blocks, textStyles } },
+        16 * 1024 * 1024,
+      );
+
+      if (!plan) return;
+      const definitions = new Map(blocks.map((b) => [b.name, b]));
+      const styles = new Map(textStyles.map((style) => [style.name, style]));
+
+      return {
+        blocks: plan.blocks.map(({ name, ...item }) => ({ ...item, block: definitions.get(name) })),
+        styles: plan.styles.map(({ name, ...item }) => ({ ...item, style: styles.get(name) })),
+      };
+    },
+    title(name, single, fields, defaults, values = {}) {
+      if (!isProxy || !isObjectOrArray(values) || isProxy(values) || Array.isArray(values)) return;
+
+      return record({ op: "title", name, single, fields, defaults, values }, 4 * 1024 * 1024);
+    },
+    layout(name) {
+      if (isString(name)) return record({ op: "layout", name });
+    },
+    paper(paper, plotStyle) {
+      if (!isString(paper) || (plotStyle !== undefined && !isString(plotStyle))) return;
+
+      return record({ op: "paper", paper, ...(plotStyle !== undefined && { plotStyle }) });
+    },
+    link(at, options) {
+      if (!isProxy || !isObjectOrArray(options) || isProxy(options)) return;
+
+      return record({ op: "link", at, options }, 2 << 20);
+    },
     viewport(given, paper, units, layers, xrefs, audited) {
       const limit = 4 * 1024 * 1024;
       const plan = record({ op: "viewport", paper, units, ...given }, limit);

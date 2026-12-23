@@ -2,6 +2,7 @@
 // supply a matching diagnostic when the native decoder declined the input.
 import assert from "node:assert/strict";
 import { fromJSON, lint } from "../src/index.ts";
+import { compactSource } from "./lint-copies.mjs";
 import { lintAPI } from "./lint.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -208,7 +209,87 @@ function read(fn, input) {
   }
 }
 
+function checkCopies(call) {
+  const decoder = new TextDecoder();
+
+  const label = (value, x) => ({
+    kind: "text",
+    layer: "0",
+    at: [x, 0],
+    height: 1,
+    rotation: 0,
+    value,
+  });
+
+  const text = "q".repeat(20000);
+  const odd = text + "%%\\P\n";
+  const collision = text.slice(0, 10000) + "x" + text.slice(10001);
+  const values = [text, odd, collision, text, odd];
+
+  // The sampled prefix and suffix alone cannot identify a duplicate.
+  const drawing = { ...base, entities: values.map(label) };
+  const { input, model } = compactSource(drawing);
+  assert.deepEqual(
+    JSON.parse(decoder.decode(model)).entities.map((e) => e.value),
+    [text, odd, collision, "", ""],
+  );
+  const bytes = requestBytes(call, "tsdraft_lint", input, 4, 32 * 1024 * 1024);
+  assert.ok(bytes);
+  assert.deepEqual(JSON.parse(decoder.decode(bytes)), lint(drawing));
+  assert.deepEqual(
+    drawing.entities.map((e) => e.value),
+    values,
+  );
+  // The pointer cannot refer to another copy, a later entity or a non-text.
+  const refs = new DataView(input.buffer);
+  refs.setUint32(5 + 4 * 4, 4, true);
+  assert.equal(call("tsdraft_lint", input, 4096, true), undefined);
+  refs.setUint32(5, 2, true);
+  assert.equal(call("tsdraft_lint", input, 4096, true), undefined);
+
+  // Exercise a 30 MB logical drawing without materializing a 30 MB
+  // document. The reference must stop before the bad final layer.
+  const long = "x".repeat(300000);
+  const entities = Array.from({ length: 100 }, (_, i) => label(long, i));
+  entities.push({ ...label("last", 100), layer: "missing" });
+  const repeated = { ...base, entities };
+  const expected = lint(repeated);
+  assert.equal(expected.at(-1).rule, "check-capped");
+  const request = compactSource(repeated).input;
+  assert.ok(request.length < 320000);
+  const resultBytes = requestBytes(call, "tsdraft_lint", request, 4096);
+  assert.ok(resultBytes);
+  assert.deepEqual(JSON.parse(decoder.decode(resultBytes)), expected);
+
+  // Cross the transport limit with a fraction of that many characters.
+  // The host still returns the original parsed model, including -0.
+  const unit = "\\u0061".repeat(60000);
+  const row = JSON.stringify(label("", 0)).replace('"value":""', '"value":"' + unit + '"');
+
+  const source = JSON.stringify(base)
+    .replace('"entities":[]', '"entities":[' + Array(47).fill(row).join(",") + "]")
+    .replace("[0,0]", "[-0,0]");
+
+  const calls = [];
+
+  const api = lintAPI((name, data, ...args) => {
+    const report = call(name, data, ...args);
+
+    if (report && report.length !== 4) calls.push([name, data.length]);
+
+    return report;
+  });
+
+  const result = api.fromJSON(source);
+  assert.deepEqual(result, fromJSON(source));
+  assert.ok(Object.is(result.entities[0].at[0], -0));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "tsdraft_lint");
+  assert.ok(calls[0][1] < 100000);
+}
+
 export function checkLintInput(call) {
+  checkCopies(call);
   const api = lintAPI(call);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();

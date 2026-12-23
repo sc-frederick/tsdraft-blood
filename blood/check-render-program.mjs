@@ -21,7 +21,7 @@ const cwd = realpathSync(mkdtempSync(join(tmpdir(), "drawing program ")));
 const local = (name) => join(cwd, name);
 const timeout = timeLimit(20000);
 const env = { PATH: "" };
-const node = { PATH: dirname(process.execPath) };
+const node = { PATH: dirname(process.execPath), HOME: cwd, TSDRAFT_FEEDBACK: "off" };
 
 const script = (body) =>
   writeFileSync(local("compiler"), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
@@ -67,7 +67,10 @@ function checkProgram() {
   script("exit 13");
   assert.match(render(args, 2).error.message, /failed/);
   script("exec /bin/sleep 8");
-  assert.match(render([...args, "--timeout", "40"], 2).error.message, /time/i);
+  const late = render([...args, "--timeout", "40"], 1);
+  assert.equal(late.error.name, "Timeout");
+  assert.match(late.error.message, /longer than 40 ms/u);
+  assert.equal(late.outputs.svg, null);
   assert.equal(existsSync(local("unused")), false);
   script("echo unexpected > ran");
 
@@ -77,6 +80,9 @@ function checkProgram() {
     ["-", "--input", "program"],
     [...args, "--timeout", "0"],
     [...args, "--timeout", "600001"],
+    ["compiler", "--input=program", "--timeout=0"],
+    ["compiler", "--input=program", "--brief=false"],
+    ["compiler", "--", "--input=program"],
   ]) {
     const bad = spawnSync(cli, ["render", ...params], { cwd, env, timeout, encoding: "utf8" });
     assert.ifError(bad.error);
@@ -85,7 +91,18 @@ function checkProgram() {
     assert.equal(existsSync(local("ran")), false);
   }
 
-  return JSON.parse(text);
+  // A non-program render also observes its deadline. A late queued SVG
+  // must never replace the already-published one.
+  const model = JSON.parse(text);
+  const many = { ...model, entities: Array.from({ length: 1500 }, () => model.entities[0]) };
+  writeFileSync(local(name + ".json"), JSON.stringify(many));
+  const prior = readFileSync(saved.outputs.svg);
+  const expired = render([name + ".json", "--out=saved", "--timeout=1"], 1);
+  assert.equal(expired.error.name, "Timeout");
+  assert.equal(expired.outputs.svg, null);
+  assert.deepEqual(readFileSync(saved.outputs.svg), prior);
+
+  return model;
 }
 
 function checkModule(drawing) {
@@ -106,13 +123,110 @@ function checkModule(drawing) {
   assert.match(render([...args, "--dxf", "plate.ts"], 2, node).error.message, /conflict|input/);
   assert.match(readFileSync(local("plate.ts"), "utf8"), /^export const/);
   writeFileSync(file, 'console.log("working");throw new Error("load failed");');
-  const error = render(args, 2, node);
+  const error = render(args, 1, node);
   assert.equal(error.ok, false);
   assert.match(error.log, /working/);
   assert.match(error.error.message, /load failed/);
   writeFileSync(file, "await new Promise(() => setInterval(() => {}, 100));");
-  assert.match(render([...args, "--timeout", "250"], 2, node).error.message, /timed out/);
+
+  // The native command needs an explicit opt-in. Everything else in a
+  // timeout, including brief locations, follows the npm command.
+  for (const brief of [false, true]) {
+    const options = [file, "--timeout=250", "--out=expired", ...(brief ? ["--brief"] : [])];
+
+    const reference = spawnSync(
+      process.execPath,
+      [resolve(import.meta.dirname, "../cli/src/cli.ts"), "render", ...options],
+      {
+        cwd,
+        env: node,
+        encoding: "utf8",
+        timeout,
+      },
+    );
+
+    assert.ifError(reference.error);
+    assert.equal(reference.status, 1, reference.stderr);
+    const expected = JSON.parse(reference.stdout);
+    assert.equal(expected.error.name, "Timeout");
+    const actual = render([...options, "--input=module"], 1, node);
+
+    for (const key of ["session", "finishedAt", "ms", "timings"]) {
+      delete expected[key];
+      delete actual[key];
+    }
+
+    assert.deepEqual(actual, { ...expected, code: 1 });
+    assert.equal(existsSync(local("expired")), false);
+  }
+
   assert.deepEqual(readFileSync(report.outputs.svg), before);
+}
+
+function checkThrows() {
+  const entry = local("failure.ts");
+  const helper = local("lot + β.ts");
+  const library = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
+  const importer = 'import { draw } from "./lot + β.ts";\nexport default draw();\n';
+
+  function compare(source, brief = false) {
+    writeFileSync(entry, source);
+    const args = [entry, "--out=failed", ...(brief ? ["--brief"] : [])];
+
+    const reference = spawnSync(
+      process.execPath,
+      [resolve(import.meta.dirname, "../cli/src/cli.ts"), "render", ...args],
+      { cwd, env: node, encoding: "utf8", timeout },
+    );
+
+    assert.ifError(reference.error);
+    assert.equal(reference.status, 1, reference.stderr);
+    const expected = JSON.parse(reference.stdout);
+    const actual = render([...args, "--input=module"], 1, node);
+    assert.equal(existsSync(local("failed")), false);
+
+    if (brief) assert.deepEqual({ ...actual, ms: expected.ms }, expected);
+    else {
+      const { stack, ...where } = expected.error;
+      assert.deepEqual({ ...actual.error, stack: undefined }, { ...where, stack: undefined });
+      assert.deepEqual(actual.diagnostics, expected.diagnostics);
+      assert.deepEqual(actual.outputs, expected.outputs);
+      assert.equal(actual.log, expected.log);
+      assert.equal(actual.ok, expected.ok);
+
+      // The two module loaders add different internal frames.
+      const userFrames = (s) =>
+        s.split("\n").filter((line) => /(?:failure|lot%20).*\.ts:\d+/u.test(line));
+
+      assert.deepEqual(userFrames(actual.error.stack), userFrames(stack));
+    }
+
+    return actual;
+  }
+
+  writeFileSync(
+    helper,
+    'export function draw() {\n  throw Object.assign(new TypeError("bad radius"), {code:"E_RADIUS"});\n}',
+  );
+  const first = compare(importer);
+  assert.equal(first.error.file, helper);
+  assert.equal(first.error.line, 2);
+  assert.equal(first.error.code, "E_RADIUS");
+  compare(importer, true);
+  compare("const a = 1;\nconst b = (;\nexport default a;");
+  compare('console.log("before throw"); throw "missing lot";');
+  compare("throw new Error();");
+  compare('import "./absent.ts";');
+  writeFileSync(
+    helper,
+    "import {createDrawing} from " +
+      library +
+      ";\nexport function draw() {\n  return createDrawing().circle([0,0],-1).build();\n}",
+  );
+  const builder = compare(importer);
+  assert.equal(builder.diagnostics[0].call.file, helper);
+  assert.equal(builder.diagnostics[0].caller.file, entry);
+  compare(importer, true);
 }
 
 function checkLocations() {
@@ -178,6 +292,7 @@ try {
   const drawing = checkProgram();
   checkLocations();
   checkModule(drawing);
+  checkThrows();
   console.log(
     "Native drawing program, TypeScript module, diagnostics, timeout and input protection passed",
   );

@@ -52,6 +52,24 @@ function items(value, limit = 1000000) {
   return value;
 }
 
+// markOf tests each slot for string type before decoding the five fields.
+// A present non-string can travel as null. A hole is different: every()
+// skips it, and an overridden method can observe the original array.
+function markValues(values) {
+  const list = items(values, 64);
+
+  if (Object.hasOwn(list, "every")) throw refused;
+  const out = [];
+
+  for (let i = 0; i < list.length; i++) {
+    if (!Object.hasOwn(list, i)) throw refused;
+    const value = prop(list, i);
+    out.push(isString(value) ? value : null);
+  }
+
+  return out;
+}
+
 function project(record, keys) {
   const result = {};
 
@@ -369,7 +387,7 @@ export function partAPI(call) {
     markOf: (values) =>
       attempt(
         // Let Blood reject extra fields too, while bounding malformed lists.
-        () => ask("markOf", items(values, 64)),
+        () => ask("markOf", markValues(values)),
         () => markOf(values),
       ),
     readAlpha: (value) => scalar("readAlpha", value, readAlpha),

@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { checkDrawingRead, createDrawing, readPicture, toDXF, toPDF, toSVG } from "../src/index.ts";
+import { readFileSync } from "node:fs";
+import {
+  checkDrawingRead,
+  createDrawing,
+  readPicture,
+  readTextFont,
+  toDXF,
+  toPDF,
+  toSVG,
+  withTextFonts,
+} from "../src/index.ts";
 import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
 import { readDXFNow } from "../src/read/dxf.ts";
 import { pictureDrawing } from "../src/read/picture.ts";
@@ -55,6 +65,123 @@ export function checkLiveRender(call) {
   });
   const drawing = page.build();
 
+  for (const ratio of [0, -1]) {
+    const layout = drawing.layouts[0];
+    const viewports = [{ ...layout.viewports[0], ratio }];
+    const invalid = { ...drawing, layouts: [{ ...layout, viewports }] };
+    const border = compare(invalid, { layout: "S" });
+    assert.match(border, /data-viewport-border="0"/);
+    assert.doesNotMatch(border, /clipPath/);
+    assert.equal(strict(invalid), undefined);
+    assert.equal(render("dxf", invalid), undefined);
+    assert.equal(render("pdf", invalid), undefined);
+  }
+
+  const lost = {
+    kind: "linear-dimension",
+    layer: "0",
+    style: "MISSING",
+    id: "width",
+    from: [0, 0],
+    to: [10, 0],
+    line: [0, 2],
+  };
+
+  const line = drawing.entities[0];
+  const incomplete = { ...drawing, entities: [lost, line] };
+  assert.match(compare(incomplete), /<g data-layer="0" data-entity="0" data-id="width"\/>/);
+  compare(incomplete, { layout: "S" });
+  assert.equal(strict(incomplete), undefined);
+  assert.equal(render("dxf", incomplete), undefined);
+  assert.equal(render("pdf", incomplete), undefined);
+
+  const malformedPoint = (at) => ({ kind: "point", layer: "0", at });
+  const emptyList = () => Array(2 ** 32 - 1);
+
+  for (const entity of [
+    malformedPoint(null),
+    malformedPoint([0n, 0]),
+    malformedPoint([{}, 0]),
+    { kind: "table", layer: "0", at: [0, 0], columns: [1], rows: [["A"]] },
+    { kind: "wipeout", layer: "0", points: emptyList() },
+    { kind: "polyline", layer: "0", points: emptyList(), closed: true },
+    { kind: "polyline", layer: "0", points: [], closed: false },
+    { kind: "hatch", layer: "0", loops: emptyList() },
+    { kind: "hatch", layer: "0", loops: [{ points: emptyList() }] },
+  ]) {
+    const broken = { ...drawing, entities: [entity, line] };
+    compare(broken);
+    compare(broken, { layout: "S" });
+  }
+
+  const symbol = createDrawing({ units: "in" });
+  symbol.block("A", {}, () => symbol.attribute("TAG", [0, 0], { kind: "paragraph", width: 1 }));
+  symbol.insert("A", [0, 0], { scale: [2, 1] });
+  const instance = symbol.build();
+  const block = instance.blocks[0];
+  const insert = instance.entities[0];
+  const attr = block.attributes[0];
+  const broken = (changes) => ({ ...instance, blocks: [{ ...block, ...changes }] });
+  compare(broken({ attributes: [{ ...attr, width: "12" }] }));
+  compare(broken({ entities: [null, { ...insert, block: null }] }));
+  compare(broken({ attributes: [null, 1, "A"] }));
+  compare(broken({ attributes: [], entities: [insert] }));
+  const attrs = [undefined, undefined, attr];
+  delete attrs[1];
+  compare(broken({ attributes: attrs }));
+
+  const collapsed = { ...instance, entities: [{ ...insert, scale: [0, 2] }] };
+  assert.match(compare(collapsed), /data-block="A"><\/g>/);
+  assert.equal(
+    render("svg", { ...collapsed, blocks: [{ ...block, entities: [line] }] }),
+    undefined,
+  );
+  const arc = { kind: "arc", layer: "0", center: [5, 5], radius: 0, startAngle: 0, endAngle: 90 };
+  const dash = { name: "DASH", description: "", pattern: [1, -1] };
+
+  const degenerate = {
+    ...drawing,
+    linetypes: [dash],
+    entities: [{ ...arc, linetype: dash.name }, arc],
+  };
+
+  assert.match(compare(degenerate), /M 5 5 L 5 5/);
+  compare(degenerate, { view: [1, 1, 8, 8] });
+  compare(degenerate, { layout: "S" });
+
+  for (const invalid of [
+    collapsed,
+    degenerate,
+    { ...drawing, entities: [{ kind: "polyline", layer: "0", points: [], closed: true }] },
+  ]) {
+    assert.equal(strict(invalid), undefined);
+    assert.equal(render("dxf", invalid), undefined);
+    assert.equal(render("pdf", invalid), undefined);
+  }
+
+  const label = {
+    kind: "text",
+    layer: "0",
+    style: "Lost",
+    at: [1, 1],
+    value: "ABC",
+    height: 1,
+    rotation: 0,
+  };
+
+  const missingStyles = {
+    ...drawing,
+    entities: [label, line],
+    layers: [{ name: "0", color: 7, linetype: dash.name }],
+    textStyles: emptyList(),
+    linetypes: emptyList(),
+  };
+
+  compare(missingStyles);
+  compare(missingStyles, { layout: "S" });
+  compare({ ...missingStyles, linetypes: [{ ...dash, pattern: emptyList() }] });
+  assert.equal(strict({ ...missingStyles, textStyles: [], linetypes: [] }), undefined);
+
   const image = {
     kind: "image",
     layer: "0",
@@ -82,6 +209,19 @@ export function checkLiveRender(call) {
     underlays: { "main.pdf": { 2: pixels } },
   };
 
+  for (const change of [
+    { rotation: 1e100 },
+    { rotation: -1e100 },
+    { width: 1e100 },
+    { height: 1e100 },
+  ]) {
+    const page = { ...drawing.layouts[0], entities: [{ ...image, ...change }] };
+    const large = { ...drawing, layouts: [page] };
+    compare(large, { ...files, layout: "S" });
+    assert.equal(strict(large), undefined);
+  }
+
+  compare({ ...drawing, entities: [{ ...plan, pageSize: [1e99, 1e99], scale: 1e99 }] }, files);
   const photo = { ...drawing, entities: [image, { ...image, transparent: true }, plan] };
   compare(photo, files);
   compare(photo, { images: 7, underlays: { "main.pdf": 7 } });
@@ -368,6 +508,36 @@ export function checkLiveRender(call) {
   assert.equal(wire([0, b64], [0, b64], false), undefined);
   assert.ok(wire(b64, b64, false));
   const unavailable = liveOutput(() => assert.fail("unexpected dispatch"));
+
+  const columns = (heights) => ({
+    ...drawing,
+    entities: [
+      {
+        kind: "paragraph",
+        layer: "0",
+        at: [0, 0],
+        height: 0.1,
+        rotation: 0,
+        value: "A\\NB",
+        width: 2,
+        columns: { heights },
+      },
+    ],
+  });
+
+  compare(columns(Object.assign([1, 2], { [Symbol.iterator]: 0, slice: 0, map: 0 })));
+  const indexTrap = () => assert.fail("an indexed getter ran during projection");
+  const heights = Object.defineProperty([1, 2], 1, { get: indexTrap });
+  assert.equal(unavailable("svg", columns(heights)), undefined);
+  const coordinate = Object.defineProperty([0n, 0], 1, { get: indexTrap });
+  assert.equal(
+    unavailable("svg", { ...drawing, entities: [malformedPoint(coordinate)] }),
+    undefined,
+  );
+  const afterHole = Object.defineProperty([undefined, undefined, attr], 2, { get: indexTrap });
+  delete afterHole[1];
+  compare(broken({ attributes: afterHole }));
+
   assert.equal(unavailable("svg", double, siblings(tagged([0, b64]).images, pixels)), undefined);
 
   let reads = 0;
@@ -446,6 +616,47 @@ export function checkLiveRender(call) {
   assert.equal(unavailable("svg", { ...drawing, entities: custom }), undefined);
 
   // Exercise real reader marks, including the catalog paper identity.
+  const file = "JetBrainsMono-Regular.ttf";
+
+  const font = readTextFont(
+    file,
+    readFileSync(new URL(`../cli/assets/fonts/${file}`, import.meta.url)),
+  );
+
+  const lettering = createDrawing({ units: "in" });
+  lettering.textStyle({ name: "LABEL", font: "Arial" });
+  lettering.text([8, 5], "Dog", { height: 1, style: "LABEL" });
+  lettering.paragraph("Dog II", { at: [0, 1], height: 730, width: 3000, style: "LABEL" });
+  lettering.leaderStyle({
+    name: "TAG",
+    textStyle: "LABEL",
+    textHeight: 0.73,
+    arrowSize: 0.1,
+    gap: 0.2,
+    landing: 0.4,
+  });
+  lettering.leader("IIII", { style: "TAG", at: [5, 5], to: [0, 0], side: "above", width: 5 });
+
+  const fontSource = toDXF(lettering.build())
+    .replace("arial.ttf", file)
+    .replace("Arial", font.family);
+
+  const measured = pictureDrawing(
+    withTextFonts(readDXFNow(fontSource, { geometry: true }), [font]),
+  ).drawing;
+
+  const ink = compare(measured);
+  assert.equal(ink.match(/data-font="JetBrains Mono"/g)?.length, 4);
+  assert.match(ink, /textLength="2.4"[^>]*>IIII</);
+  assert.match(ink, /textLength="1800"[^>]*>Dog</);
+  const plain = { ...measured, textStyles: measured.textStyles.map((style) => ({ ...style })) };
+  assert.doesNotMatch(compare(plain), /JetBrains Mono/);
+  assert.equal(compare(measured), ink);
+  assert.equal(unavailable("svg", measured, { liveFaces: [] }), undefined);
+  assert.equal(unavailable("svg", measured, { layout: measured.layouts[0].name }), undefined);
+  assert.equal(unavailable("pdf", measured), undefined);
+  assert.equal(unavailable("dxf", measured), undefined);
+
   const notes = createDrawing({ units: "in" });
   notes.textStyle({ name: "NOTES", font: "Arial" });
   notes.layout("Page", { paper: "ARCH D" }, () => {

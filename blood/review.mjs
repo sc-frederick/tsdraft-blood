@@ -11,8 +11,9 @@ import {
 } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { readSource } from "./imported.mjs";
-import { inspectionDrawing, toleranceOptions } from "./inspect-live.mjs";
+import { inspectionDrawing, inspectionTables, toleranceOptions } from "./inspect-live.mjs";
 import { located } from "./lint.mjs";
+import { liveEditCheck, liveIntentCheck } from "./review-input.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -38,6 +39,8 @@ export function reviewAPI(call, reference) {
   }
 
   function fieldsFor(settings, format) {
+    if (format === "intent") return inspectionBytes(settings) ?? liveIntentCheck(settings);
+
     if (format !== "inspect") return inspectionBytes(settings);
 
     // A read can include null-prototype count maps and optional handles.
@@ -55,14 +58,7 @@ export function reviewAPI(call, reference) {
     return bytes;
   }
 
-  function inspect(drawing, settings, format, options) {
-    // Dimension checks charge the declared length of lists before
-    // looking for holes. Only a default text walk can shorten them.
-    const input =
-      format === "intent"
-        ? drawingBytes(drawing)
-        : inspectionDrawing(drawing, format === "inspect" && settings === undefined);
-
+  function inspect(drawing, settings, format, options, input) {
     if (!input) return;
     const fields = settings === undefined ? undefined : fieldsFor(settings, format);
 
@@ -80,25 +76,49 @@ export function reviewAPI(call, reference) {
 
   return {
     inspectText(drawing, options) {
+      let input = inspectionDrawing(drawing, options === undefined);
+
+      if (!input && options === undefined) {
+        const copy = inspectionTables(drawing);
+
+        if (copy) {
+          // Once the table fields have been read, both routes must use
+          // the snapshot, including a refusal or a missing native engine.
+          drawing = copy;
+          input = drawingBytes(copy, { omitUndefined: true });
+        }
+      }
+
       return (
-        inspect(drawing, options, "inspect", inspection) ?? reference.inspectText(drawing, options)
+        inspect(drawing, options, "inspect", inspection, input) ??
+        reference.inspectText(drawing, options)
       );
     },
     inspectDimensions(drawing, options) {
+      // Dimension checks charge the declared length before looking for holes.
       return (
-        inspect(drawing, options, "inspect-dimensions", dimensions) ??
-        reference.inspectDimensions(drawing, options)
+        inspect(
+          drawing,
+          options,
+          "inspect-dimensions",
+          dimensions,
+          inspectionDrawing(drawing, false),
+        ) ?? reference.inspectDimensions(drawing, options)
       );
     },
     checkIntent(drawing, options) {
-      return inspect(drawing, options, "intent", intent) ?? reference.checkIntent(drawing, options);
+      return (
+        inspect(drawing, options, "intent", intent, drawingBytes(drawing)) ??
+        reference.checkIntent(drawing, options)
+      );
     },
     checkDrawingRead(read) {
       return check("tsdraft_check_read", readGuardBytes(read)) ?? reference.checkDrawingRead(read);
     },
     checkEdit(edit) {
       return (
-        check("tsdraft_check_edit", plainBytes(edit, 16 * 1024 * 1024)) ?? reference.checkEdit(edit)
+        check("tsdraft_check_edit", plainBytes(edit, 16 * 1024 * 1024) ?? liveEditCheck(edit)) ??
+        reference.checkEdit(edit)
       );
     },
   };

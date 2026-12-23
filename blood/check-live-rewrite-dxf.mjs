@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import * as ref from "../src/index.ts";
 import { READ_LIMITS, readDXFWithin } from "../src/read/dxf.ts";
 import { attachTextFont } from "../src/text-font.ts";
+import { createEngine } from "./engine.mjs";
 
 const bytes = (s) => new TextEncoder().encode(s);
 
@@ -247,4 +248,109 @@ export async function checkLiveDXF(engine, live, compare) {
   await lineEndings(live, compare);
   await supplied(engine, live, compare);
   await budget(live, compare);
+}
+
+// The host-only editor checks above cannot exercise the immutable Blood
+// import. Observe both the policy and writer for the actual engine here.
+export async function checkImportedEdits(call, drawing, outcome) {
+  let imports = 0;
+  let policies = 0;
+  let rewrites = 0;
+
+  const engine = createEngine((name, ...args) => {
+    const result = call(name, ...args);
+
+    if (name.startsWith("tsdraft_import_dxf") && result?.length > 4) imports++;
+
+    if (name === "tsdraft_rewrite_supported") policies++;
+
+    if (name === "tsdraft_rewrite_dxf" && result?.length > 4) rewrites++;
+
+    return result;
+  });
+
+  const file = bytes(ref.toDXF(drawing));
+  const changed = await engine.readDXF(file, { geometry: true });
+  const twin = await ref.dxfEditor.read(file);
+  const handle = changed.model.entities[0].handle;
+  const edit = plan(changed, (q) => q.model((m) => m.line([2, 3], [4, 8])));
+  const seen = [];
+
+  function compare(doc, fast, reference = doc, input = file, change = edit) {
+    const before = [policies, rewrites];
+    const expected = outcome(() => ref.editDXF(input, change, reference));
+    const events = seen.splice(0);
+
+    assert.deepEqual(
+      outcome(() => engine.editDXF(input, change, doc)),
+      expected,
+    );
+    assert.deepEqual(seen.splice(0), events);
+    assert.deepEqual(
+      [policies, rewrites],
+      before.map((n) => n + Number(fast)),
+    );
+  }
+
+  // The first edit cannot establish a baseline from the changed read.
+  changed.model.entities[0].handle = twin.model.entities[0].handle = "BEEF";
+  compare(changed, false, twin);
+  changed.model.entities[0].handle = twin.model.entities[0].handle = handle;
+  // The host still has the original BEEF index for this identity.
+  compare(changed, false, twin);
+
+  const read = await engine.readDXF(file, { geometry: true });
+  compare(read, true);
+  compare(read, true);
+  compare({ ...read }, false);
+
+  const guarded = await engine.readDXF(file, { geometry: true });
+  const baseline = await ref.dxfEditor.read(file);
+
+  const traps = {
+    getOwnPropertyDescriptor(target, key) {
+      seen.push(["descriptor", key]);
+
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    get(target, key) {
+      seen.push(["get", key]);
+
+      return target[key];
+    },
+  };
+
+  for (const doc of [guarded, baseline])
+    doc.model.entities[0] = new Proxy(doc.model.entities[0], traps);
+  compare(guarded, false, baseline);
+
+  const late = await engine.dxfEditor.read(file);
+  const expected = await ref.dxfEditor.read(file);
+
+  const accessor = {
+    get() {
+      seen.push("handle");
+
+      return handle;
+    },
+  };
+
+  Object.defineProperty(late.model.entities[0], "handle", accessor);
+  Object.defineProperty(expected.model.entities[0], "handle", accessor);
+  compare(late, false, expected);
+
+  // Bytes arriving after EOF still count in the SHA and file length.
+  const suffix = bytes("\r\n");
+  const joined = new Uint8Array([...file, ...suffix]);
+
+  async function* parts() {
+    yield file;
+    yield suffix;
+  }
+
+  const stream = await engine.readDXF(parts(), { geometry: true });
+  assert.equal(stream.bytes, joined.length);
+  assert.notEqual(stream.sha256, read.sha256);
+  compare(stream, true, stream, joined, { ...edit, sha256: stream.sha256 });
+  assert.equal(imports, 5);
 }

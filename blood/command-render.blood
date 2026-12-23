@@ -36,7 +36,7 @@ priv fn render_exports(mut outputs: DxJson, req: RenderRequest, doc: std.json.Do
 }
 
 priv fn render_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let req = render_request(args,true)?
+    let req = render_request(render_cli_args(args)?,true)?
     if !req.reader_name.is_empty() {
         let reader = reader_authorize(req.reader_name,[req.file.clone()]) catch {
             DrawingError { message } => {
@@ -59,7 +59,7 @@ priv fn render_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
 // using up the drawing's budget or preventing a preview.
 priv fn render_checked(req: RenderRequest, mut files: RenderQueue) -> (str,u8)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    if req.ts_check { files.defaults.typescript = render_typescript(std.sys.Fs.resolve(req.file)?)? }
+    if req.ts_check { files.defaults.typescript = render_typescript(std.sys.Fs.resolve(req.file)?,mut files.mcp)? }
     render_selected(std.sys.Clock.now(),req,mut files)?
 }
 
@@ -73,6 +73,34 @@ priv fn render_run(start: u64, req: RenderRequest, mut files: RenderQueue) -> (s
         files.folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the installed renderer")
     }
     let path = if req.file == "-" { "-" } else { std.sys.Fs.resolve(req.file)? }
+    // A program can return a failed report after its child times out. A
+    // synchronous render can also finish late, including during output
+    // preparation. Decide once, before any caller publishes the queue.
+    let limit = if req.timeout_ms>0.0 { req.timeout_ms } else if !req.program.is_empty() { 120000.0 } else { 0.0 }
+    let budget = (limit*1000000.0).to_u64()
+    files.deadline = start+budget
+    let answer = render_build(start,path,req,mut files) catch {
+        e => {
+            if budget==0 || std.sys.Clock.now()-start<budget { fail e }
+            return render_timeout(start,path,req,mut files,limit)?
+        }
+    }
+    if budget>0 && std.sys.Clock.now()-start>=budget { return render_timeout(start,path,req,mut files,limit)? }
+    move answer
+}
+
+priv fn render_timeout(start: u64,path: str,req: RenderRequest,mut files: RenderQueue,limit: f64) -> (str,u8)
+    needs { std.sys.Fs,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    // Leave dependency observations intact for dev's stale-build and retry checks.
+    files.items = []
+    files.copy = .None
+    let message = "The drawing file took longer than ${model_number(limit)} ms to build. Look for a loop that never ends"
+    let json = render_report(start,path,"null",DxJson {},DxJson {},RenderDiagnostics {},req.brief,1,message,"",files.defaults,false,true)?
+    (move json,1u8)
+}
+
+priv fn render_build(start: u64,path: str,req: RenderRequest,mut files: RenderQueue) -> (str,u8)
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if !req.program.is_empty() { return render_program(start,path,req,mut files)? }
     let input = command_input(req.file)?
     let from_file = req.kind == "dxf" || req.kind == "dwg"

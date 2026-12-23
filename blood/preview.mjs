@@ -5,7 +5,7 @@ import { canonicalHandle } from "../src/read/model.ts";
 import { additionIds } from "../src/edit/replaced.ts";
 import { leaderTargets } from "../src/picture-marks.ts";
 import { isString, isObjectOrArray } from "../src/guards.ts";
-import { drawingBytes, isProxy, plainBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, editPathBytes, isProxy, plainBytes } from "./dwg-snapshot.mjs";
 import { readSource } from "./imported.mjs";
 import { outputBytes } from "./export-model.mjs";
 
@@ -265,7 +265,7 @@ function editBytes(edit, reference) {
 export function previewAPI(call, reference) {
   function preview(read, edit) {
     const source = readSource(read, reference);
-    const request = source && editBytes(edit, reference);
+    const request = source && (editBytes(edit, reference) ?? editPathBytes(edit));
 
     if (request) {
       const data = outputBytes(call, source, undefined, { format: "edit-preview" }, request, flags);

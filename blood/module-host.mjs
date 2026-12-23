@@ -256,8 +256,7 @@ function writeCalls(model, readers, root, append, quote) {
 // Serialize only plain data. JSON.stringify on an object would call toJSON before
 // even a replacer could reject it, and would change -0, non-finite numbers and holes.
 // Bound the expanded bytes as we go, including repeated references to the same object.
-function encode(data, readers, root, sites) {
-  const cap = sites ? 16 * 1024 * 1024 : limit;
+function encode(data, readers, root, sites, cap = sites ? 16 * 1024 * 1024 : limit) {
   const open = new Set();
   const chunks = [];
   let pending = "";
@@ -535,10 +534,54 @@ async function load(path, mode) {
 }
 
 function describe(error) {
-  return (
-    (error instanceof Error ? error.message : String(error)).slice(0, 8000) ||
-    "Cannot load drawing module"
-  );
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+
+    if (isString(message) && message) return message.slice(0, 8000).toWellFormed();
+  } catch {
+    // A value thrown by a module may not convert to a string.
+  }
+
+  return "Cannot load drawing module";
+}
+
+// Only the VM can observe a thrown value or materialize its lazy stack.
+// Blood selects the project frame, remaps locations and builds the report.
+function exceptionOf(cause) {
+  if (cause instanceof Error) {
+    const info = {
+      name: isString(cause.name) ? cause.name.slice(0, 256).toWellFormed() : "Error",
+      emptyMessage: cause.message === "",
+      code: isString(cause.code) ? cause.code.slice(0, 1024).toWellFormed() : null,
+      stack: "",
+    };
+
+    try {
+      const stack = cause.stack;
+
+      if (isString(stack)) info.stack = stack.slice(0, 65536).toWellFormed();
+      const diagnostics = own(cause, "diagnostics");
+
+      if (Array.isArray(diagnostics))
+        info.diagnostics = JSON.parse(encode(diagnostics, undefined, undefined, undefined, 524288));
+    } catch {
+      // A custom stack formatter or non-data diagnostics are optional.
+    }
+
+    return info;
+  }
+
+  let thrown;
+
+  try {
+    thrown = isString(cause)
+      ? cause.slice(0, 8000).toWellFormed()
+      : encode(cause, undefined, undefined, undefined, 8000).toString();
+  } catch {
+    thrown = "an unprintable value";
+  }
+
+  return { name: "Error", thrown, stack: "" };
 }
 
 async function run(path, mode) {
@@ -548,6 +591,8 @@ async function run(path, mode) {
     result = await load(path, mode);
   } catch (error) {
     result = { error: describe(error) };
+
+    if (process.argv[5] === "--report") result.exception = exceptionOf(error);
   }
 
   // Drain queued output, then exit even when the drawing has active timers.
@@ -585,11 +630,18 @@ function host(path, mode) {
 
   if (editing || mode === "--calls") args.push(mode);
 
+  const watch = process.argv[4] === "--watch";
+  const report = watch || process.argv[4] === "--report";
+
+  if (report) args.push("--report");
+
   const child = fork(import.meta.filename, args, { serialization: "advanced", stdio });
   const input = child.stdio[4];
   const files = [];
   let log = "";
-  let body, sites;
+  let body, sites, exception;
+  let observations = 0;
+  let observedBytes = 0;
   let error;
   let requested = false;
 
@@ -603,7 +655,39 @@ function host(path, mode) {
   input?.on("error", () => input.destroy());
 
   child.on("message", (message) => {
-    if (message?.cmd === "tsdraft-file") files.push(message.file);
+    if (message?.cmd === "tsdraft-file") {
+      const pair = message.file;
+
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        !isString(pair[0]) ||
+        !(pair[1] === null || isString(pair[1])) ||
+        pair[0].length > 16384 ||
+        pair[1]?.length > 32768 ||
+        ++observations > 4096
+      ) {
+        error = "Invalid module dependency";
+        child.kill("SIGKILL");
+
+        return;
+      }
+
+      // Send each observation before the import can stall. A record
+      // separator cannot be the first byte of a JSON result or header.
+      const line = "\x1e" + JSON.stringify({ files: [pair] }) + "\n";
+      observedBytes += Buffer.byteLength(line);
+
+      if (observedBytes > limit) {
+        error = tooLarge;
+        child.kill("SIGKILL");
+
+        return;
+      }
+
+      if (watch) process.stdout.write(line);
+      else files.push(pair);
+    }
 
     if (message?.cmd === "tsdraft-source" && editing && !requested) {
       requested = true;
@@ -620,6 +704,8 @@ function host(path, mode) {
 
     if (message?.cmd === "tsdraft-result") {
       error = message.error;
+
+      if (report) exception = message.exception;
       body = message.body;
       sites = message.sites;
     }
@@ -642,7 +728,10 @@ function host(path, mode) {
     const metadata = { files, log: log.toWellFormed() };
 
     if (!error && reply(body, metadata, newline, undefined, sites)) return;
-    const failure = Buffer.from(JSON.stringify({ error: (error ?? tooLarge).toWellFormed() }));
+
+    const failure = Buffer.from(
+      JSON.stringify({ error: (error ?? tooLarge).toWellFormed(), exception }),
+    );
 
     // Even a failure can exceed the wire budget through long, escaped realpaths.
     if (!reply(failure, metadata, newline)) {

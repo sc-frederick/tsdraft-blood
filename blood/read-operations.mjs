@@ -1,8 +1,17 @@
 import { base64, base64Length } from "../src/raster.ts";
 import { fileOutsideText } from "../src/dimensions.ts";
 import { statementCall } from "../src/edit/model.ts";
-import { isFunction, isPlainRecord, isString } from "../src/guards.ts";
-import { drawingBytes, isProxy, plainBytes, readBytes, readGuardBytes } from "./dwg-snapshot.mjs";
+import { layerKey } from "../src/layers.ts";
+import { XREF_DEPTH } from "../src/rules.ts";
+import { isFunction, isNumber, isPlainRecord, isString } from "../src/guards.ts";
+import {
+  drawingBytes,
+  editPathBytes,
+  isProxy,
+  plainBytes,
+  readBytes,
+  readGuardBytes,
+} from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { editInk } from "./edit-ink.mjs";
 import { readSource } from "./imported.mjs";
@@ -13,6 +22,7 @@ const max = 64 * 1024 * 1024;
 const plans = 16 * 1024 * 1024;
 const notes = encoder.encode('{"format":"callouts"}');
 const rules = encoder.encode('{"format":"lint-edit"}');
+const liveRules = encoder.encode('{"format":"lint-edit","live":true}');
 
 function text(value, limit = max) {
   if (!isString(value)) throw new TypeError("Expected JSON text");
@@ -25,7 +35,7 @@ function text(value, limit = max) {
 function calloutRefs(xrefs, reference, budget = { left: 256 }, depth = 0) {
   if (xrefs === undefined) return true;
 
-  if (depth >= 16 || !isPlainRecord(xrefs)) return false;
+  if (depth >= XREF_DEPTH || !isPlainRecord(xrefs)) return false;
 
   for (const entry of Object.values(xrefs)) {
     if (--budget.left < 0 || !entry || !readSource(entry.read ?? entry, reference)) return false;
@@ -36,13 +46,88 @@ function calloutRefs(xrefs, reference, budget = { left: 256 }, depth = 0) {
   return true;
 }
 
+// A command can give every attachment the very same dictionary. Unroll
+// only listed references. A back edge is present (so it isn't missing)
+// but draws nothing inside an attachment, exactly like a nested overlay.
+function calloutTree(host, options, reference) {
+  if (!isProxy || isProxy(options) || !isPlainRecord(options) || !Object.hasOwn(options, "xrefs"))
+    return;
+  const library = options.xrefs;
+
+  if (isProxy(library) || !isPlainRecord(library) || !plainBytes({ ...options, xrefs: {} }, max))
+    return;
+  const entries = Object.entries(library);
+
+  if (!entries.length || entries.length > 256) return;
+  const given = new Map();
+  let left = max;
+  let remaining = 256;
+
+  for (const [name, item] of entries) {
+    if (
+      name.length > 2049 ||
+      isProxy(item) ||
+      !isPlainRecord(item) ||
+      !Object.hasOwn(item, "xrefs") ||
+      item.xrefs !== library ||
+      Object.keys(item).length !== 2 ||
+      !Object.hasOwn(item, "read")
+    )
+      return;
+    const bytes = readSource(item.read, reference);
+    const key = layerKey(name);
+
+    if (!bytes || given.has(key) || (left -= bytes.length) < 0) return;
+    given.set(key, { name, item, size: bytes.length });
+  }
+
+  const open = new Set();
+  let budget = max;
+
+  function visit(read, depth) {
+    if (!Array.isArray(read.xrefs) || read.xrefs.length > 256) return;
+    const xrefs = Object.create(null);
+    const rows = [];
+
+    for (const row of read.xrefs) {
+      if (!isString(row?.name) || row.name.length > 2049) return;
+      const match = given.get(layerKey(row.name));
+
+      if (!match || (depth && row.overlay)) {
+        rows.push(row);
+        continue;
+      }
+
+      const { name, item, size } = match;
+
+      if (open.has(item)) {
+        rows.push({ ...row, overlay: true });
+        continue;
+      }
+
+      if (depth >= XREF_DEPTH || --remaining < 0 || (budget -= size) < 0) return;
+      open.add(item);
+      const child = visit(item.read, depth + 1);
+      open.delete(item);
+
+      if (!child) return;
+      xrefs[name] = child;
+      rows.push(row);
+    }
+
+    return { read: { ...read, xrefs: rows }, ...(Object.keys(xrefs).length && { xrefs }) };
+  }
+
+  const tree = visit(host, 0);
+
+  if (tree) return { ...options, xrefs: tree.xrefs };
+}
+
 // Builder views have a paper() method. The search redeclares the view
 // by id and scale and returns the original one on a placed leader.
 // A hole, like null, has no id and gets its own bad-input result.
-function calloutBytes(list) {
-  const direct = plainBytes(list, max);
-
-  if (direct || !isProxy || isProxy(list) || !Array.isArray(list)) return direct;
+export function calloutList(list, context) {
+  if (!isProxy || isProxy(list) || !Array.isArray(list)) return;
 
   if (Object.getPrototypeOf(list) !== Array.prototype || list.length > 1000) return;
   const scales = new Map();
@@ -62,6 +147,11 @@ function calloutBytes(list) {
     slots++;
     const note = field.value;
 
+    if (note === null) {
+      copy.push(null);
+      continue;
+    }
+
     if (isProxy(note) || !isPlainRecord(note)) return;
     const view = Object.getOwnPropertyDescriptor(note, "view")?.value;
 
@@ -77,15 +167,48 @@ function calloutBytes(list) {
       if (!isString(id) || !isString(scale)) return;
 
       // The builder reuses its first declaration for a given id.
-      if (scales.has(id) && scales.get(id) !== scale) return;
+      if (!context && scales.has(id) && scales.get(id) !== scale) return;
       scales.set(id, scale);
-      copy.push({ ...note, view: { id, scale } });
+      // A caller's builder checks the identity even when the id matches.
+      copy.push({ ...note, view: context && !context.declared(view) ? { id } : { id, scale } });
     }
   }
 
   if (Reflect.ownKeys(list).length !== slots + 1) return;
 
-  return plainBytes(copy, max);
+  return copy;
+}
+
+function calloutBytes(list) {
+  const direct = plainBytes(list, max);
+
+  if (direct) return direct;
+  const copy = calloutList(list);
+
+  if (!copy) return;
+  const stats = {};
+  const bytes = drawingBytes(copy, { limit: max, liveLint: true, stats });
+
+  if (!bytes || !stats.exceptional) return bytes;
+  // Only the fields that reject a non-finite number, and missing lines
+  // which fail the string check, admit the live validator's encoding.
+  let count = 0;
+
+  for (const note of copy) {
+    if (!note) continue;
+
+    for (const key of ["width", "textHeight", "arrowSize", "landing", "gap", "within"]) {
+      if (isNumber(note[key]) && !Number.isFinite(note[key])) count++;
+    }
+
+    if (Array.isArray(note.text) && note.text.length <= 64) {
+      for (let i = 0; i < note.text.length; i++) {
+        if (note.text[i] === undefined) count++;
+      }
+    }
+  }
+
+  if (count === stats.exceptional) return bytes;
 }
 
 function linkPlacements(placements, list) {
@@ -208,7 +331,7 @@ export function readOperations(call, reference) {
       options,
       { format },
       request,
-      format === "callouts" ? notes : rules,
+      format === "callouts" ? notes : request[0] === 0 ? liveRules : rules,
     );
 
     if (data) return JSON.parse(decoder.decode(data));
@@ -223,20 +346,23 @@ export function readOperations(call, reference) {
     },
     placeCallouts(read, callouts, options) {
       const stats = {};
-      const config = readBytes(options, true, stats);
+      const source = readSource(read, reference);
+      let settings = options;
+      let config = readBytes(settings, true, stats);
+
+      if (source && !config) {
+        settings = calloutTree(read, options, reference);
+
+        if (settings) config = readBytes(settings, true, stats);
+      }
 
       if (
         config &&
-        (!stats.omitted || (options?.xrefs && plainBytes({ ...options, xrefs: {} }, max))) &&
+        (!stats.omitted || (settings?.xrefs && plainBytes({ ...settings, xrefs: {} }, max))) &&
         (!options?.drawing || drawingBytes(options.drawing)) &&
-        calloutRefs(options?.xrefs, reference)
+        calloutRefs(settings?.xrefs, reference)
       ) {
-        const result = action(
-          "callouts",
-          readSource(read, reference),
-          calloutBytes(callouts),
-          config,
-        );
+        const result = action("callouts", source, calloutBytes(callouts), config);
 
         if (result) return linkPlacements(result, callouts);
       }
@@ -254,7 +380,8 @@ export function readOperations(call, reference) {
       const config = lintOptions(options, ink);
 
       if (config) {
-        const result = action("lint-edit", data, plainBytes(edit, plans), config);
+        const request = plainBytes(edit, plans) ?? editPathBytes(edit);
+        const result = action("lint-edit", data, request, config);
 
         if (result) {
           for (const item of result) {

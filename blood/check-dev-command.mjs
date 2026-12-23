@@ -87,7 +87,12 @@ async function state(base, after = 0) {
 }
 
 async function serve(args, visit, program = binary, environment = env) {
-  const child = spawn(program, ["dev", "--port", "0", ...args], {
+  const command =
+    program === process.execPath
+      ? [resolve(import.meta.dirname, "../cli/src/cli.ts"), "dev", ...args]
+      : ["dev", "--port=0", ...args];
+
+  const child = spawn(program, command, {
     cwd,
     env: environment,
     timeout,
@@ -441,6 +446,9 @@ async function modules() {
       const broken = await state(base, first.build);
       assert.equal(broken.ok, false);
       assert.match(broken.error.message, /broken dependency/);
+      assert.equal(broken.error.name, "Error");
+      assert.equal(broken.error.file, local("geometry.ts"));
+      assert.equal(broken.error.line, 1);
       assert.equal(broken.shownBuild, first.build);
       assert.equal(await (await get(broken.outputs.svg)).text(), svg);
 
@@ -496,9 +504,74 @@ async function modules() {
   );
 }
 
+// A timed-out rebuild must keep the existing download and must not drop
+// the watch on an import that the killed child never got to report again.
+async function timeoutRecovery(native) {
+  const entry = "live.ts";
+  const part = "part.ts";
+  const limit = Math.min(6000, timeLimit(3000));
+  const flags = [entry, "--timeout=" + limit, ...(native ? ["--input=module"] : [])];
+  save(entry, 'export {default} from "./part.ts";');
+  save(part, "export default " + toJSON(drawing(1)) + ";");
+  let error;
+  await serve(
+    flags,
+    async (base) => {
+      const first = await state(base);
+      assert.ok(first.ok, JSON.stringify(first.error));
+      const original = await (await get(first.outputs.svg)).text();
+      save(part, "await new Promise(() => setInterval(() => {},100));export default {};");
+      const failed = await state(base, first.build);
+      assert.equal(failed.ok, false);
+      assert.equal(failed.error.name, "Timeout");
+      assert.equal(failed.shownBuild, first.build);
+      assert.equal(failed.outputs.svg, first.outputs.svg);
+      assert.equal(await (await get(failed.outputs.svg)).text(), original);
+      error = failed.error;
+      save(part, "export default " + toJSON(drawing(7)) + ";");
+      const repaired = await state(base, failed.build);
+      assert.ok(repaired.ok, JSON.stringify(repaired.error));
+      assert.equal(repaired.shownBuild, repaired.build);
+      assert.notEqual(await (await get(repaired.outputs.svg)).text(), original);
+
+      // Fix the watched dependency during a stalled import. A killed loader
+      // cannot return its observations, but the previous watch still knows
+      // this file. No second save should be necessary to see the correction.
+      save(
+        part,
+        'import {writeFileSync} from "node:fs";' +
+          'writeFileSync(new URL("./part.ts",import.meta.url),' +
+          JSON.stringify('console.log("corrected");export default ' + toJSON(drawing(3)) + ";") +
+          ");await new Promise(() => setInterval(() => {},100));export default {};",
+      );
+      const current = await state(base, repaired.build);
+      assert.ok(current.ok, JSON.stringify(current.error));
+      assert.match(current.log, /corrected/u);
+
+      // This import is new on the build which hangs. Its final response
+      // never arrives, so only observations made during load can rearm it.
+      save("fresh.ts", "await new Promise(() => setInterval(() => {},100));export default {};");
+      save(entry, 'export {default} from "./fresh.ts";');
+      const stalled = await state(base, current.build);
+      assert.equal(stalled.error.name, "Timeout");
+      assert.equal(stalled.shownBuild, current.build);
+      save("fresh.ts", "export default " + toJSON(drawing(5)) + ";");
+      const fixed = await state(base, stalled.build);
+      assert.ok(fixed.ok, JSON.stringify(fixed.error));
+      assert.equal(fixed.shownBuild, fixed.build);
+    },
+    native ? binary : process.execPath,
+    { PATH: dirname(process.execPath), HOME: cwd, TSDRAFT_FEEDBACK: "off" },
+  );
+
+  return error;
+}
+
 try {
   await authored();
   await modules();
+  const reference = await timeoutRecovery(false);
+  assert.deepEqual(await timeoutRecovery(true), reference);
   await unavailable();
   await imported();
   await edits();
@@ -511,6 +584,9 @@ try {
     [source, "--port", "1"],
     [source, "--pdf"],
     [source, "--timeout", "0"],
+    [source, "--timeout=0"],
+    [source, "--out=invalid"],
+    [source, "--input", "--timeout=40", "module"],
   ]) {
     const r = spawnSync(binary, ["dev", ...option], { cwd, env, timeout: timeLimit(5000) });
     assert.equal(r.status, 1, JSON.stringify(option));

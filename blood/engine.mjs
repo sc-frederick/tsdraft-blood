@@ -9,7 +9,7 @@ import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
-import { readDXF } from "./dxf-read.mjs";
+import { deferredDXF, readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { containerReader } from "./read-container.mjs";
@@ -23,9 +23,8 @@ import { geometryAPI } from "./geometry.mjs";
 import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
 import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
-import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
-import { readObject } from "./read-objects.mjs";
+import { readDWGInput, readObject } from "./read-objects.mjs";
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { shxReader } from "./export-shx.mjs";
@@ -342,16 +341,7 @@ export function createEngine(call) {
 
       if (whole) return whole;
 
-      const { read } = await readDWGDocument(
-        input,
-        options,
-        undefined,
-        storedPage,
-        reader,
-        decodeContainer,
-      );
-
-      return read;
+      return await readDWGInput(call, input, options, storedPage, reader, decodeContainer);
     },
     editDXF: editDxf,
     dxfEditor: {
@@ -369,7 +359,12 @@ export function createEngine(call) {
       },
     },
     async readDXF(input, options) {
-      return readObject(call, input, options) ?? readDXF(input, options, call);
+      const whole = readObject(call, input, options);
+
+      if (whole) return whole;
+      const stream = deferredDXF(call, input, options);
+
+      return stream ? stream.finish(await stream.pending) : readDXF(input, options, call);
     },
     drawingPictures(drawing, options) {
       return output("pictures", drawing, options);

@@ -250,7 +250,7 @@ function prepare(drawing, options, format, compress) {
     }
   }
 
-  const flags = drawingBytes(settings, { omitUndefined: true, limit: settingsLimit });
+  let flags = drawingBytes(settings, { omitUndefined: true, limit: settingsLimit });
 
   if (!flags) return;
 
@@ -273,9 +273,15 @@ function prepare(drawing, options, format, compress) {
   let source = drawingBytes(drawing, capture);
 
   if (!source && live) {
-    const copy = mediaSnapshot(drawing);
+    const copy = mediaSnapshot(drawing, format === "svg", settings);
 
     if (!copy) return;
+
+    if (settings.liveFaces) {
+      flags = drawingBytes(settings, { omitUndefined: true, limit: settingsLimit });
+
+      if (!flags) return;
+    }
 
     if (picture) picture.inserts = 0;
     source = drawingBytes(copy, capture);

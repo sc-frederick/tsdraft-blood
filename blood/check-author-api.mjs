@@ -11,6 +11,10 @@ import { checkAuthorLeader } from "./check-author-leader.mjs";
 import { checkAuthorMedia } from "./check-author-media.mjs";
 import { checkAuthorPath } from "./check-author-path.mjs";
 import { checkAuthorSettings } from "./check-author-settings.mjs";
+import { checkAuthorAttribute } from "./check-author-attribute.mjs";
+import { checkAuthorBlock } from "./check-author-block.mjs";
+import { checkAuthorTitle } from "./check-author-title.mjs";
+import { checkAuthorLayout } from "./check-author-layout.mjs";
 import { checkAuthorViewport } from "./check-author-viewport.mjs";
 import { checkAuthorSpline } from "./check-author-spline.mjs";
 import { checkAuthorTable } from "./check-author-table.mjs";
@@ -182,6 +186,52 @@ function primitiveChecks(api) {
   }
 }
 
+function checkIdentity(call) {
+  const results = [];
+  const decoder = new TextDecoder();
+
+  const api = authorAPI((symbol, input, ...rest) => {
+    const reply = call(symbol, input, ...rest);
+
+    if (symbol === "tsdraft_author" && input[0] === 128 && reply?.length > 4) {
+      results.push(decoder.decode(reply));
+    }
+
+    return reply;
+  });
+
+  for (const id of ["A", "0", "Mixed-Id_29.4", "A".repeat(64), "wall-18709862", "Wall-121406389"]) {
+    const args = [[0, 1], [1, 2], { id }];
+    assert.deepEqual(command(api, "line", args), command(ts, "line", args));
+    assert.deepEqual(results.splice(0), [ts.idHandle(id) + id.toLowerCase()]);
+  }
+
+  for (const id of ["", "a".repeat(65), "space here", "a/b", "a\0", "é", "\ud800"]) {
+    const args = [[0, 1], [1, 2], { id }];
+    const expected = command(ts, "line", args);
+    assert.deepEqual(command(api, "line", args), expected);
+    assert.equal(results.length, 1);
+    assert.equal(results.pop(), "!" + expected[1]);
+  }
+
+  const drawn = api.createDrawing({ standard: ts.BUILT_IN_STANDARD });
+  const shown = drawn.view("Plan", { scale: "1in-10ft" });
+  assert.deepEqual(results.splice(0), [ts.idHandle("Plan") + "plan"]);
+  assert.throws(() => drawn.point([0, 1], { id: "plan" }), ts.DrawingError);
+  assert.throws(() => drawn.view("retake", { scale: "bad" }), ts.DrawingError);
+  drawn.point([1, 2], { id: "RETAKE" });
+  assert.equal(shown.id, "Plan");
+
+  const d = api.createDrawing().line([0, 0], [1, 0], { id: "wall-18709862" });
+  const before = d.build();
+  assert.throws(
+    () => d.line([0, 1], [1, 1], { id: "Wall-121406389" }),
+    (error) =>
+      error.diagnostics[0].rule === "id-handle" && error.message.includes("1152F0C91847EA"),
+  );
+  assert.deepEqual(d.build(), before);
+}
+
 function live(api) {
   const d = api.createDrawing();
   let read = 0;
@@ -220,10 +270,15 @@ function live(api) {
 }
 
 export function checkAuthorAPI(call) {
+  checkIdentity(call);
   checkAuthorDimension(call);
   checkAuthorSettings(call);
   checkAuthorInsert(call);
   checkAuthorViewport(call);
+  checkAuthorBlock(call);
+  checkAuthorLayout(call);
+  checkAuthorTitle(call);
+  checkAuthorAttribute(call);
   checkAuthorAnnotation(call);
   checkAuthorPath(call);
   checkAuthorSpline(call);
@@ -241,7 +296,7 @@ export function checkAuthorAPI(call) {
     if (args[0] === "tsdraft_author" && bytes?.length > 4) {
       const op = args[1][0] === 123 && JSON.parse(new TextDecoder().decode(args[1])).op;
 
-      if (op !== "ink" && op !== "stroke") completed++;
+      if (args[1][0] !== 128 && op !== "ink" && op !== "stroke") completed++;
     }
 
     if (args[0] === "tsdraft_dimension" && bytes?.length > 4) checked++;

@@ -126,6 +126,113 @@ for (const [name, source] of [
   assert.equal(call("tsdraft_import_dwg_with", packet, 4, true), undefined);
 }
 
+// A group code is trimmed as decoded text. Numeric values have their
+// own whitespace rules. Both passes must agree on the record boundary.
+await compare(
+  "padded codes, escaped layer names and numeric boundaries",
+  drawing(
+    groups(
+      " -000000",
+      "LINE",
+      "\v10\t",
+      "-0.125",
+      "\u300020\u00a0",
+      " 1e-6 ",
+      "000011",
+      1e16,
+      "21",
+      0.0001,
+      8,
+      'Café "雪"',
+      999,
+      "comment",
+      311,
+      "ff",
+    ),
+    groups(0, "LINE", 10, "NaN", 20, 2, 11, 4, 21, 1),
+    line("C"),
+  ),
+);
+
+await compare(
+  "a second name on a repeated block handle",
+  section(
+    "TABLES",
+    groups(0, "BLOCK_RECORD", 5, "a", 2, "First", 0, "BLOCK_RECORD", 5, "00A", 2, "Next"),
+  ) + drawing(groups(0, "INSERT", 2, "Next"), groups(0, "INSERT", 2, "First")),
+);
+
+await compare(
+  "attribute with a damaged number",
+  section(
+    "BLOCKS",
+    groups(0, "BLOCK", 2, "Labels", 0, "ATTDEF", 2, "NAME", 40, "bad", 0, "ENDBLK"),
+  ) + drawing(line("A")),
+);
+
+await compare(
+  "records outside their sections",
+  section("HEADER", groups(0, "VERTEX")) +
+    section("CLASSES", groups(0, "IMAGE", 340, "1")) +
+    section("TABLES", groups(0, "FIELD", 5, "2")) +
+    section(
+      "OBJECTS",
+      groups(0, "IMAGEDEF", 5, "1", 100, "AcDbRasterImageDef", 1, "path"),
+      groups(0, "PDFDEFINITION", 5, "3", 100, "Other", 1, "wrong", 2, "wrong"),
+    ) +
+    groups(0, "EOF"),
+);
+
+await compare(
+  "spline counts restricted to the spline subclass",
+  drawing(groups(0, "SPLINE", 100, "Other", 74, 2, 11, 1, 21, 2, 11, 3, 21, 4)),
+);
+
+await compare(
+  "a table dictionary entry with no style object",
+  section(
+    "ENTITIES",
+    groups(0, "ACAD_TABLE", 100, "AcDbTable", 342, "A", 91, 1, 92, 1, 141, 1, 142, 1, 171, 1),
+  ) +
+    section(
+      "OBJECTS",
+      groups(0, "DICTIONARY", 5, "1", 3, "ACAD_TABLESTYLE", 350, "2"),
+      groups(0, "DICTIONARY", 5, "2", 3, "Missing", 350, "A"),
+    ) +
+    groups(0, "EOF"),
+);
+
+await compare(
+  "a definition that resumes after a different subclass",
+  section(
+    "OBJECTS",
+    groups(0, "PDFDEFINITION", 5, "1", 100, "AcDbUnderlayDefinition", 1, "plan.pdf") +
+      groups(100, "Other", 2, "wrong", 100, "AcDbUnderlayDefinition", 2, "2"),
+  ) + groups(0, "EOF"),
+);
+
+// Serialized reference comparisons normalize signed zero. Check its
+// exact sign on a live geometry coordinate separately.
+const signed = Buffer.from(drawing(groups(0, "LINE", 10, "-0", 20, 1, 11, 2, 21, 3)));
+const signedRead = readObject(call, signed, { geometry: true });
+
+assert.deepEqual(signedRead, await readDXF(signed, { geometry: true }));
+
+assert.ok(Object.is(signedRead.model.entities[0].from[0], -0));
+
+for (const record of [
+  groups(0, "LINE", 70, "9223372036854775808"),
+  groups(0, "LINE", 10, 1e100),
+  groups(0, "CIRCLE", 50, 1000001),
+  groups(0, "POLYLINE", 0, "VERTEX", 70, "bad", 0, "SEQEND"),
+  groups(0, "LINE") + groups(8, "layer").repeat(200001),
+]) {
+  const input = Buffer.from(drawing(record));
+
+  for (const geometry of [false, true])
+    assert.equal(readSnapshot(call, symbol, input, geometry), undefined);
+}
+
 const mlineVertex = (x, start) =>
   groups(11, x, 21, 2, 12, 1, 22, 0, 13, 0, 23, 1) +
   groups(74, 2, 41, -3, 41, start, 75, 1, 42, 5, 74, 1, 41, 6, 75, 0);

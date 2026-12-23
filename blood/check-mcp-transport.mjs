@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { routeMcp } from "../cli/src/mcp-protocol.ts";
 import { timeLimit } from "../test/time-limit.ts";
 
@@ -212,9 +213,177 @@ async function session() {
   assert.deepEqual(await closed, [0, null], log);
 }
 
+// A marker from inside the child proves the request is active before we
+// send anything else. Keep stdin open across requests, as a real client does.
+async function live(native) {
+  const project = join(cwd, native ? "native" : "npm");
+  const save = (file, text) => writeFileSync(join(project, file), text);
+  const blocked = "await new Promise(() => setInterval(() => {}, 500));";
+  const started = '(await import("node:fs")).writeFileSync("started","yes");';
+  mkdirSync(project);
+  save("package.json", '{"type":"module"}');
+  save("stall.ts", started + blocked + "export default {};");
+
+  const args = native
+    ? ["mcp", "--execute", "--module", "stall.ts", "--check"]
+    : [resolve(import.meta.dirname, "../cli/src/cli.ts"), "mcp"];
+
+  const child = spawn(native ? binary : process.execPath, args, {
+    cwd: project,
+    env: { PATH: dirname(process.execPath), HOME: project, TSDRAFT_FEEDBACK: "off" },
+    timeout: timeLimit(90000),
+  });
+
+  const finished = once(child, "close");
+  const rows = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (s) => {
+    stderr += s;
+  });
+  const execute = (code) => ({ name: "execute", arguments: { code, timeout: 30000 } });
+  const cancel = (requestId) => request(undefined, "notifications/cancelled", { requestId });
+
+  const render = {
+    name: "render",
+    arguments: {
+      file: "stall.ts",
+      images: 0,
+      timeout: 30000,
+    },
+  };
+
+  if (native) render.arguments.input = "module";
+
+  const next = async (id) => {
+    const row = await rows.next();
+    assert.ok(!row.done, stderr);
+    const reply = JSON.parse(row.value);
+    assert.equal(reply.id, id, row.value.slice(0, 500));
+    assert.ok(reply.result && !reply.result.isError, row.value.slice(0, 500));
+
+    return reply.result;
+  };
+
+  async function begin(server, id, job) {
+    const marker = join(project, "started");
+    rmSync(marker, { force: true });
+    server.stdin.write(request(id, "tools/call", job) + "\n");
+    const end = Date.now() + timeLimit(12000);
+
+    while (!existsSync(marker) && server.exitCode === null && Date.now() < end) await delay(15);
+    assert.ok(existsSync(marker), project + " did not start " + id + " " + stderr.slice(-500));
+  }
+
+  const answers = [];
+
+  try {
+    const cases = [
+      execute(started + blocked),
+      render,
+      execute('return await render("stall.ts",{timeout:30000})'),
+    ];
+
+    if (native) {
+      mkdirSync(join(project, "node_modules/typescript"), { recursive: true });
+      save("tsconfig.json", "{}");
+      save(
+        "node_modules/typescript/package.json",
+        '{"name":"typescript","version":"1.0.0","bin":{"tsc":"tsc.cjs"}}',
+      );
+      save(
+        "node_modules/typescript/tsc.cjs",
+        'require("node:fs").writeFileSync("started","yes");setInterval(()=>{},500);',
+      );
+      cases.push(execute("return await check()"));
+      cases.push({ name: "render", arguments: { ...render.arguments, check: true } });
+    }
+
+    for (const [i, job] of cases.entries()) {
+      await begin(child, i, job);
+      const active = Date.now();
+      // A ping must work before the cancellation. Numeric and string IDs
+      // stay distinct. Another job arriving during this wait stays queued.
+      const ping = request("ping", "ping");
+
+      if (native) {
+        const queued = execute(started.replace("started", "queued-ran"));
+        child.stdin.write(request("queued", "tools/call", queued) + "\n");
+      }
+
+      child.stdin.write(cancel(String(i)) + "\n" + ping + "\n");
+      await next("ping");
+
+      if (native) child.stdin.write(cancel("queued") + "\n");
+
+      const after = Buffer.from(
+        cancel(i) + "\n" + request("next β", "tools/call", execute("return 42")) + "\n",
+      );
+
+      // Split a UTF-8 sequence across reads while the active call unwinds.
+      const cut = after.indexOf("β") + 1;
+      child.stdin.write(after.subarray(0, cut));
+      await delay(20);
+      child.stdin.write(after.subarray(cut));
+      const response = await next("next β");
+      const answer = JSON.parse(response.content[0].text);
+      assert.equal(answer.value, 42);
+      assert.ok(Date.now() - active < timeLimit(10000), "A cancellation waited for the timeout");
+      assert.equal(existsSync(join(project, "queued-ran")), false);
+
+      if (i < 3) answers.push(answer);
+      assert.equal(existsSync(join(project, "out", "stall.svg")), false);
+    }
+
+    if (native) {
+      // EOF still delivers the unterminated cancellation and drains the
+      // queued job once, even though stdin has already closed.
+      await begin(child, 20, execute(started + blocked));
+      child.stdin.end(request(21, "tools/call", execute("return true")) + "\n" + cancel(20));
+      await next(21);
+    } else child.stdin.end();
+    assert.equal((await rows.next()).done, true);
+    assert.deepEqual(await finished, [0, null], stderr);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await finished;
+  }
+
+  if (native) {
+    // With both pipes closed there is no client to receive an answer. Do
+    // not wait for the tool deadline or leave its process running.
+    const gone = spawn(binary, args, {
+      cwd: project,
+      env: { PATH: dirname(process.execPath), HOME: project, TSDRAFT_FEEDBACK: "off" },
+      timeout: timeLimit(45000),
+    });
+
+    const closed = once(gone, "close");
+
+    try {
+      await begin(gone, 30, execute(started + blocked));
+      const when = Date.now();
+      gone.stdout.destroy();
+      gone.stdin.end();
+      assert.deepEqual(await closed, [0, null]);
+      assert.ok(Date.now() - when < timeLimit(6000), "MCP waited for a disconnected client");
+    } finally {
+      if (gone.exitCode === null && gone.signalCode === null) gone.kill();
+      await closed;
+    }
+  }
+
+  return answers;
+}
+
 try {
   await session();
-  console.log("Standalone MCP completed " + count + " JSON-RPC replies");
+  const reference = await live(false);
+  assert.deepEqual(await live(true), reference);
+  console.log(
+    "Standalone MCP completed " +
+      count +
+      " JSON-RPC replies plus active cancellation and shutdown checks",
+  );
 } finally {
   if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
   await closed;

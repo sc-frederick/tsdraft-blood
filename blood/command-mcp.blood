@@ -2,7 +2,9 @@
 // module must be named both at startup and with its kind in a render call.
 namespace tsdraft
 
-priv fn mcp_native_tools(kinds: Vec<str>, check: bool, registered: bool) -> str {
+priv fn mcp_native_tools(kinds: Vec<str>, check: bool, registered: bool, execute: bool, feedback: bool) -> str {
+    let feedback_tool = if feedback { fb_schema() } else { "" }
+    let program = if execute { mxe_schema() } else { "" }
     let selector = if registered { "\"reader\":{\"type\":\"string\",\"description\":\"Optional exact startup --reader argument. The registered reader is used for DWG files by default.\"}," } else { "" }
     let compiler = if check { "\"check\":{\"type\":\"boolean\",\"description\":\"Run the project TypeScript compiler for a registered module\"}," } else { "" }
     let trusted = if kinds.len() > 4 { " For a trusted module registered at startup, pass its exact input kind and path to run it." } else { "" }
@@ -52,6 +54,8 @@ priv fn mcp_native_tools(kinds: Vec<str>, check: bool, registered: bool) -> str 
           }
         }
       }
+      $program
+      $feedback_tool
     ]
     """
 }
@@ -75,7 +79,7 @@ priv fn mcp_cad_file(cwd: str, name: str) -> str needs { std.sys.Fs } fails { Dr
     move file
 }
 
-priv fn mcp_shows(cwd: str, n: std.json.DocNode, registration: McpReader) -> (str,u8)
+priv fn mcp_shows(cwd: str, n: std.json.DocNode, registration: McpRegistration,until: u64 = 0) -> (str,u8)
     needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     mcp_reader_check(registration,n)?
     shows_validate(n,registration.reader.is_some())?
@@ -94,13 +98,12 @@ priv fn mcp_shows(cwd: str, n: std.json.DocNode, registration: McpReader) -> (st
         request.put("xrefs",supplied.json())
     }
     let data = read_document(request.json())?
-    mcp_reader_shows(data,registration)?
+    mcp_reader_shows(data,registration,until)?
 }
 
-priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode, registration: McpReader) -> str
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
+priv fn mcp_render_request(tool: std.json.DocNode, host: std.json.DocNode, registration: McpRegistration) -> RenderRequest
+    needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
     let cwd = cad_str(host,"cwd")
-    let folder = cad_str(host,"folder")
     let input = cad_field(tool,"input")
     mcp_reader_check(registration,input)?
     let file = mcp_project_path(cwd,cad_str(tool,"file"))?
@@ -178,23 +181,50 @@ priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode, registration:
     req.new_cad = true
     req.width = cad_num(input,"width",1600.0)
     req.timeout_ms = cad_num(input,"timeout",10000.0)
+    move req
+}
+
+// Reply composition and processing new messages can consume the last
+// of a build or program timeout. Recheck before the first output write.
+priv fn mcp_publish(mut files: RenderQueue,req: RenderRequest,until: u64 = 0)
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    mct_poll(mut files.mcp)?
+    if until>0 { let _ = mxe_left(until)? }
+    if !files.items.is_empty() && files.deadline>0 && std.sys.Clock.now()>=files.deadline {
+        fail drawing_error("Render timed out before writing output")
+    }
+    render_queue_commit(files,req)?
+}
+
+priv fn mcp_render(tool: std.json.DocNode, host: std.json.DocNode, registration: McpRegistration,mut input: MctInput) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let req = mcp_render_request(tool,host,registration)?
+    let cwd = cad_str(host,"cwd")
+    let folder = cad_str(host,"folder")
     let images = cad_num(tool,"images",2.0).to_u64()
     if images > 0 && (try std.sys.Fs.stat(std.path.join(folder,"resvg"))) is .Ok(info) && info.kind == .File {
         req.pngs = .Some(images)
     }
     let files = RenderQueue {}
+    std.mem.swap(mut files.mcp,mut input)
+    defer std.mem.swap(mut files.mcp,mut input)
     let (text,code) = render_checked(req,mut files)?
     let answer = mcp_picture_reply(text,code,files,cwd,images)?
-    render_queue_commit(files,req)?
+    mcp_publish(mut files,req)?
     move answer
 }
 
-priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode, registration: McpReader) -> str
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
+priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode, registration: McpRegistration,mut filed: u64,mut input: MctInput) -> str
+    needs { McpFeedback,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.sys.Process, std.os.Libc } {
     let cwd = cad_str(host,"cwd")
     let (text,code) = try {
         match cad_str(tool,"name") {
-            "render" => { return mcp_render(tool,host,registration)? },
+            "feedback" => (McpFeedback.file(cad_field(tool,"args"),mut filed)?,0u8),
+            "execute" => {
+                if !registration.execute { fail drawing_error("Execute is disabled") }
+                return mxe_execute(tool,host,registration,mut input)
+            },
+            "render" => { return mcp_render(tool,host,registration,mut input)? },
             "shows" => mcp_shows(cwd,cad_field(tool,"request"),registration)?,
             _ => fail drawing_error("Unknown native tool")
         }
@@ -208,13 +238,13 @@ priv fn cli_mcp_call(tool: std.json.DocNode, host: std.json.DocNode, registratio
     result.json()
 }
 
-priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.os.Libc }
+priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Clock, std.os.Libc }
     fails { DrawingError,std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
     let kinds: Vec<str> = ["json","read","dxf","dwg"]
     let modules = DxJson {}
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    let registration = McpReader {}
+    let registration = McpRegistration {}
     let check = false
     let i = 1u64
     while i < args.len() {
@@ -232,9 +262,10 @@ priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.Process,s
             registration.choice = move choice
             continue
         }
+        if flag == "--execute" && !registration.execute { registration.execute = true; continue }
         if flag == "--check" && !check { check = true; continue }
         if (flag != "--module" && flag != "--edit-module") || i >= args.len() {
-            fail drawing_error("Expected mcp [--module FILE | --edit-module FILE]... [--check] [--reader PACKAGE|DIR]")
+            fail drawing_error("Expected mcp [--module FILE | --edit-module FILE]... [--check] [--reader PACKAGE|DIR] [--execute]")
         }
         let kind = flag[2..flag.len()]
         let path = mcp_project_path(cwd,args[i])?
@@ -247,7 +278,7 @@ priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.Process,s
         if !lint_has(kinds,kind) { kinds.push(kind.clone()) }
         modules.text(path,kind)
     }
-    if check && kinds.len() == 4 { fail drawing_error("mcp --check needs a trusted module") }
+    if check && kinds.len() == 4 && !registration.execute { fail drawing_error("mcp --check needs a trusted module") }
     let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot locate the installed docs")
     let config = DxJson {}
     config.put("empty","{}")
@@ -258,11 +289,16 @@ priv fn cli_mcp_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.Process,s
     config.text("folder",folder)
     config.put("library",cli_mcp_skills(folder) ?? "null")
     config.flag("nativeOnly",true)
-    config.flag("feedback",false)
-    config.put("tools",mcp_native_tools(kinds,check,registration.reader.is_some()))
+    let registered_feedback = fb_setting().mode=="on"
+    config.flag("feedback",registered_feedback)
+    config.put("tools",mcp_native_tools(kinds,check,registration.reader.is_some(),registration.execute,registered_feedback))
     let help = if kinds.len() > 4 { "For trusted modules, set input to the module or edit-module kind registered at server startup." }
         else { "Use the npm host for TypeScript programs." }
-    config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. $help")
+    let feedback = if registered_feedback { "\n$FB_INSTRUCTIONS" } else { "" }
+    config.text("instructions","Use render for saved drawing JSON, DXF or DWG in the working directory. Use shows for CAD entity queries. The draw skill documents the drawing model. $help$feedback")
     let host = read_document(config.json())?
-    mct_serve(host,registration)?
+    if registered_feedback {
+        return provide { SessionFeedback } { mct_serve(host,registration,true)? }
+    }
+    provide { NoFeedback } { mct_serve(host,registration,true)? }
 }

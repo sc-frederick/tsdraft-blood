@@ -175,7 +175,14 @@ export function checkAuthorSettings(call) {
       },
     },
     textRoles: {
-      note: { font: "Arial", height: 0.1, byDiscipline: { C: { font: "romans.shx" } } },
+      note: {
+        font: "Arial",
+        height: 0.1,
+        styleName: "Firm note",
+        byDiscipline: {
+          C: { font: "romans.shx", height: 0.125, widthFactor: 0.8, obliqueAngle: -5 },
+        },
+      },
     },
   });
 
@@ -208,6 +215,9 @@ export function checkAuthorSettings(call) {
   const native = replies.splice(0);
 
   for (const [op, count] of Object.entries({
+    // Model, layout and block uses share the five effective text roles.
+    textRole: 5,
+    textStyle: 0,
     dimensionRole: 2,
     leaderRole: 2,
     text: 4,
@@ -221,6 +231,16 @@ export function checkAuthorSettings(call) {
 
   const paper = annotations[1].build();
   assert.deepEqual(paper, annotations[0].build());
+  assert.deepEqual(
+    paper.textStyles.find((style) => style.name === "Firm note"),
+    {
+      name: "Firm note",
+      font: "romans.shx",
+      widthFactor: 0.8,
+      obliqueAngle: -5,
+    },
+  );
+  assert.equal(paper.entities[0].height, 1.25);
   assert.equal(JSON.stringify(paper), JSON.stringify(annotations[0].build()));
   assert.deepEqual(
     paper.dimensionStyles.map((s) => [s.name, s.arrowSize, s.suffix]),
@@ -229,6 +249,24 @@ export function checkAuthorSettings(call) {
       ["Paper dimensions", 0.25, '"'],
     ],
   );
+
+  const missing = start({ standard: plans });
+
+  const messages = missing.map((d) => {
+    try {
+      d.text([0, 0], "x", { role: "NOTE" });
+    } catch (error) {
+      assert(error instanceof reference.DrawingError);
+
+      return error.message;
+    }
+
+    assert.fail("A role with discipline overrides needs a discipline");
+  });
+
+  assert.match(messages[1], /in the discipline C of the standard/);
+  assert.equal(messages[1], messages[0]);
+  assert.deepEqual(replies.splice(0), ["textRole"]);
 
   // A lookalike view must fail the builder's identity check before a style
   // or entity reaches the engine. Getters must run only in the host.

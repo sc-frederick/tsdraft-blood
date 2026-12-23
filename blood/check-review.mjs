@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as ts from "../src/index.ts";
+import { reviewAPI } from "./review.mjs";
 import { createEngine } from "./engine.mjs";
 import { dwgCases } from "./dwg-cases.mjs";
 import site, { intent } from "../examples/site-plan.ts";
@@ -67,6 +68,52 @@ export async function checkReview(call) {
     .build(read);
 
   check("live edit guard", "check_edit", () => engine.checkEdit(edit), []);
+  const decline = () => assert.fail("a supported live check fell back to the host");
+  const live = reviewAPI(call, { checkEdit: decline, checkIntent: decline });
+  const circular = {};
+  circular.self = circular;
+  const sheets = Object.defineProperty(["a"], "every", { get: decline });
+  const workbooks = Object.defineProperty(new Array(1001), 0, { get: decline });
+
+  for (const extra of [
+    { ratio: 1n },
+    { ratio: circular },
+    { sheets },
+    { workbooks },
+    ...[NaN, Infinity, -Infinity].map((n) => ({
+      statements: [
+        {
+          kind: "move",
+          handles: ["1"],
+          transform: {
+            mirror: [
+              [0, 1],
+              [n, 2],
+            ],
+          },
+        },
+      ],
+    })),
+  ]) {
+    const input = { ...edit, ...extra };
+    assert.deepEqual(live.checkEdit(input), ts.checkEdit(input));
+  }
+
+  const distance = [15, 15, 15, 15];
+  delete distance[1];
+  const sparse = { setbacks: [{ ...intent.setbacks[0], distance }] };
+  assert.deepEqual(live.checkIntent(site, sparse), ts.checkIntent(site, sparse));
+  const unsafe = new Proxy([], { ownKeys: decline, get: decline });
+
+  const guarded = reviewAPI(decline, {
+    checkIntent: (_, settings) => settings,
+    checkEdit: (e) => e,
+  });
+
+  const trapped = { setbacks: [{ ...intent.setbacks[0], distance: unsafe }] };
+  assert.equal(guarded.checkIntent(site, trapped), trapped);
+  const indexed = { ...edit, sheets: Object.defineProperty(["a"], 0, { get: decline }) };
+  assert.equal(guarded.checkEdit(indexed), indexed);
   check("lint edit", "output", () => engine.lintEdit(edit, read), ts.lintEdit(edit, read));
   const missing = { ...edit, statements: [{ kind: "erase", handles: ["FFFF"] }] };
   check(

@@ -2,6 +2,7 @@
 // Keep named style objects and source arrays intact for font and call
 // site lookup. The normal serializer checks the resulting graph again.
 import { isNumber, isPlainRecord, isString } from "../src/guards.ts";
+import { tableStylesByName } from "../src/tables.ts";
 import { PAPERS } from "../src/papers.ts";
 import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
 import { drawingBytes, isProxy } from "./dwg-snapshot.mjs";
@@ -241,6 +242,55 @@ function inspectionCopy(drawing, allowHoles) {
   });
 
   if (changed) return out;
+}
+
+// Visibility reads the style tables lazily. A table at the start of
+// model space reaches them unconditionally on a default text walk. Make
+// the very same one-read copies there, never as a speculative probe.
+// In particular a cell style can be shared by thousands of table styles,
+// and a proxy's keys must never be enumerated to find its known fields.
+export function inspectionTables(drawing) {
+  if (
+    !isProxy ||
+    isProxy(drawing) ||
+    !isPlainRecord(drawing) ||
+    !Object.hasOwn(drawing, "tableStyles")
+  )
+    return;
+  const { tableStyles, ...copy } = drawing;
+
+  if (
+    isProxy(tableStyles) ||
+    !Array.isArray(tableStyles) ||
+    Object.getPrototypeOf(tableStyles) !== Array.prototype ||
+    !tableStyles.length ||
+    tableStyles.length > 65536 ||
+    Reflect.ownKeys(tableStyles).length !== tableStyles.length + 1 ||
+    !drawingBytes(copy, { omitUndefined: true }) ||
+    !Array.isArray(copy.entities) ||
+    !copy.entities.length ||
+    copy.entities[0]?.kind !== "table"
+  )
+    return;
+
+  for (let i = 0; i < tableStyles.length; i++) {
+    const slot = Object.getOwnPropertyDescriptor(tableStyles, i);
+
+    if (!slot?.enumerable || !("value" in slot)) return;
+  }
+
+  const styles = tableStylesByName(tableStyles, new WeakMap());
+
+  // The drawing serializer guards shared table titles (content). These
+  // are already captured cell styles with a fixed number of known fields.
+  const rows = [];
+
+  for (const style of styles.values()) {
+    if (isPlainRecord(style.title)) style.title = { ...style.title };
+    rows.push(style);
+  }
+
+  return { ...copy, tableStyles: rows };
 }
 
 export function inspectionDrawing(drawing, allowHoles) {
