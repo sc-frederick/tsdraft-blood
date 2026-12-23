@@ -1,0 +1,109 @@
+// Orthographic projection of the reader's modeler edges into model space.
+namespace tsdraft
+
+priv fn rp_same(a: GeoPoint,b: GeoPoint) -> bool {
+    cad_round(a.x) == cad_round(b.x) && cad_round(a.y) == cad_round(b.y)
+}
+
+priv fn rp_edge_line(a: GeoPoint,b: GeoPoint) -> str {
+    if rp_same(a,b) { return "" }
+    "\"kind\":\"line\",\"from\":${rp_pair(a)},\"to\":${rp_pair(b)}"
+}
+
+priv fn rp_degrees(angle: f64) -> str {
+    model_number(author_turn(angle*180.0/std.f64.PI))
+}
+
+priv fn rp_ellipse_edge(edge: std.json.DocNode) -> str {
+    let center = cad_point(edge,"center")
+    let n = cad_field(edge,"normal")
+    let axis = cad_field(edge,"majorAxis")
+    let ratio = cad_num(edge,"ratio")
+    let a = cad_pair(axis)
+    let z = cad_at(axis,2)
+    let b = GeoPoint { x: ratio*(cad_at(n,1)*z-cad_at(n,2)*a.y),y: ratio*(cad_at(n,2)*a.x-cad_at(n,0)*z) }
+    let begin = cad_num(edge,"startParameter")
+    let end = cad_num(edge,"endParameter")
+    let whole = edge.get("startParameter").is_none() || edge.get("endParameter").is_none() || end-begin >= 360.0
+    // Rotate the conjugate axes until they are perpendicular. Keep the
+    // phase shift when exchanging axes or reversing a clockwise sweep.
+    let phase = 0.5*js_atan2(2.0*(a.x*b.x+a.y*b.y),a.x*a.x+a.y*a.y-b.x*b.x-b.y*b.y)
+    let d = cad_vector(phase)
+    let u = GeoPoint { x: a.x*d.x+b.x*d.y,y: a.y*d.x+b.y*d.y }
+    let v = GeoPoint { x: -a.x*d.y+b.x*d.x,y: -a.y*d.y+b.y*d.x }
+    if js_hypot(v.x,v.y) > js_hypot(u.x,u.y) {
+        let old = u
+        u = v
+        v = GeoPoint { x: -old.x,y: -old.y }
+        phase += std.f64.PI/2.0
+    }
+    let major = js_hypot(u.x,u.y)
+    let minor = js_hypot(v.x,v.y)
+    if major <= 0.0 { return "" }
+    let turn = 2.0*std.f64.PI
+    let lo = (if whole { 0.0 } else { begin*std.f64.PI/180.0 })-phase
+    let hi = (if whole { turn } else { end*std.f64.PI/180.0 })-phase
+    if u.x*v.y-u.y*v.x < 0.0 {
+        v = GeoPoint { x: -v.x,y: -v.y }
+        let old = lo
+        lo = -hi
+        hi = -old
+    }
+    let k = minor/major
+    let p = cad_vector(lo)
+    let q = cad_vector(hi)
+    let start = cad_shift(cad_shift(center,u,p.x),v,p.y)
+    let last = cad_shift(cad_shift(center,u,q.x),v,q.y)
+    if k < 1e-9 || cad_round(k) == 0.0 {
+        let left = if whole || ((hi-std.f64.PI)/turn).floor() >= ((lo-std.f64.PI)/turn).ceil() { -1.0 } else { p.x.min(q.x) }
+        let right = if whole || (hi/turn).floor() >= (lo/turn).ceil() { 1.0 } else { p.x.max(q.x) }
+        let line = rp_edge_line(cad_shift(center,u,left),cad_shift(center,u,right))
+        return if line.is_empty() { rp_edge_line(start,last) } else { line }
+    }
+    let at = rp_pair(center)
+    if 1.0-k < 1e-9 {
+        let circle = "\"center\":$at,\"radius\":${model_number((major+minor)/2.0)}"
+        if whole { return "\"kind\":\"circle\",$circle" }
+        if hi-lo < 1.0 && rp_same(start,last) { return "" }
+        let angle = js_atan2(u.y,u.x)
+        return "\"kind\":\"arc\",$circle,\"startAngle\":${rp_degrees(angle+lo)},\"endAngle\":${rp_degrees(angle+hi)}"
+    }
+    let out = "\"kind\":\"ellipse\",\"center\":$at,\"majorAxis\":${rp_pair(u)},\"ratio\":${model_number(k)}"
+    if !whole { out.push(",\"startParameter\":${rp_degrees(lo)},\"endParameter\":${rp_degrees(hi)}") }
+    out
+}
+
+priv fn rp_edges(e: std.json.DocNode, kind: str, pen: str, mut notes: ReadNotes) -> Vec<str> fails { DrawingError } {
+    if cad_bool(e,"dataUnread") { rp_count(mut notes.omitted,"a $kind whose data is not read") }
+    else if cad_num(e,"edgesUnread") > 0.0 { rp_count(mut notes.near,"the edges of a $kind not read",cad_num(e,"edgesUnread").to_u64()) }
+    let list = cad_field(e,"edges")
+    let it = list.elems()
+    let out: Vec<str> = []
+    let size: u64 = 0
+    while it.next(list) is .Some(edge) {
+        let curve = cad_str(edge,"kind")
+        let item = ""
+        if curve == "line" { item = rp_edge_line(cad_point(edge,"from"),cad_point(edge,"to")) }
+        else if curve == "ellipse" { item = rp_ellipse_edge(edge) }
+        else if curve == "spline" {
+            if cad_num(edge,"degree") > 11.0 { rp_count(mut notes.omitted,"a spline edge of a degree over 11"); continue }
+            let pts = cad_field(edge,"controlPoints")
+            let first = cad_pair(pts.at(0) ?? edge)
+            let scan = pts.elems()
+            let shaped = false
+            let points: Vec<str> = []
+            while scan.next(pts) is .Some(node) {
+                let p = cad_pair(node)
+                if !rp_same(first,p) { shaped = true }
+                points.push(rp_pair(p))
+            }
+            if !shaped { continue }
+            item = "\"kind\":\"spline\",\"controlPoints\":${rp_array(points)}${rp_fields(edge,["degree","knots","weights"])}"
+        } else { fail drawing_error("Unsupported modeler edge $curve") }
+        if item.is_empty() { continue }
+        size += item.len()+pen.len()
+        if size > 67108864 { fail drawing_error("Read modeler edges exceed conversion limit") }
+        out.push("$item$pen")
+    }
+    out
+}

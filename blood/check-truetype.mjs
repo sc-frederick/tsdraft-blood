@@ -70,6 +70,7 @@ function compare(label, file, order, points = codes) {
   }
 
   const args = [...points, "--", ...wanted].map(String);
+
   const result = spawnSync(driver, args, {
     input: file,
     maxBuffer: 16 * 1024 * 1024,

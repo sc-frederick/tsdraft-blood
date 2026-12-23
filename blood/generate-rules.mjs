@@ -372,10 +372,18 @@ for (const [field, [values, problem]] of Object.entries(choices)) {
 
 lines.push('        _ => "",', "    }", "}");
 
-// Scalar mappings suffice unless combining marks need reordering or a soft
-// hyphen has context. Store only differences, indexed by a sorted BMP code.
-// Each entry holds four hex digits each for the code and UTF-8 byte offset,
-// then three single-digit lengths and flags (rejected, contextual).
+// Derive canonical combining order from the same Unicode version as the
+// reference. Only the order and equality of classes matter. A starter never
+// moves past the lowest (overlay) or highest (iota subscript) class.
+function order(a, b) {
+  if ((a + b).normalize("NFD") !== a + b) return 1;
+
+  if ((b + a).normalize("NFD") !== b + a) return -1;
+
+  return 0;
+}
+
+const marks = [];
 const entries = [];
 let text = "";
 const hex = (n) => n.toString(16).padStart(4, "0");
@@ -384,7 +392,15 @@ for (let i = 128; i < 65536; i++) {
   if (i >= 0xd800 && i < 0xe000) continue;
   const c = String.fromCharCode(i);
   const keys = [layerKey(c), layerAuditKey(c), layoutNameKey(c)].map((k) => (k === c ? "" : k));
-  const flags = (rejectedNameCharacter(c) ? 1 : 0) + (/\p{M}/u.test(c) || i === 173 ? 2 : 0);
+  const mark = /\p{M}/u.test(c);
+  const plain = c.normalize("NFD") === c;
+
+  if (plain && mark && (order(c, "\u0334") || order(c, "\u0345"))) marks.push(c);
+
+  // AUDIT spells out some digraphs *after* decomposition. A caron
+  // introduced there cannot reorder with marks from the source.
+  const spelled = plain && /\p{M}$/u.test(keys[1]);
+  const flags = (rejectedNameCharacter(c) ? 1 : 0) + (mark ? 2 : 0) + (spelled ? 4 : 0);
 
   if (!flags && keys.every((k) => !k)) continue;
   const lengths = keys.map((k) => Buffer.byteLength(k));
@@ -394,6 +410,20 @@ for (let i = 128; i < 65536; i++) {
   entries.push(hex(i) + hex(Buffer.byteLength(text)) + lengths.join("") + flags);
   text += keys.join("");
 }
+
+marks.sort(order);
+
+const classes = new Map();
+let rank = 0;
+
+for (const [i, mark] of marks.entries()) {
+  if (!i || order(marks[i - 1], mark)) rank++;
+  classes.set(mark.charCodeAt(0), rank);
+}
+
+const byCode = [...classes.entries()].sort(([a], [b]) => a - b);
+
+message("combining", byCode.map(([code, n]) => hex(code) + hex(n)).join(""));
 
 message("charIndex", entries.join(""));
 

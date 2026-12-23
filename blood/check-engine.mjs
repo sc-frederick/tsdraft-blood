@@ -13,6 +13,8 @@ import { checkShxReader } from "./check-shx-api.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
+import { checkReadObjects } from "./check-read-objects.mjs";
+import { checkImported } from "./check-imported.mjs";
 import { checkReadModel } from "./check-read-model.mjs";
 import { checkReadContainer } from "./check-read-container.mjs";
 import { checkObjectRead } from "./check-object-read.mjs";
@@ -46,6 +48,8 @@ assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 
 async function checkedEngine(call) {
   await checkReadModel(call);
+  await checkReadObjects(call);
+  await checkImported(call);
   await checkRewrite(call);
   checkReadContainer(call);
   checkOutput(call);

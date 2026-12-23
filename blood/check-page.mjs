@@ -89,9 +89,11 @@ export function checkPage(engine) {
   assert.deepEqual(compressed, expected);
 
   if (trace) assert.equal(trace.documents - before, 2, "both complete documents written by Blood");
+
   const file = readFileSync(
     new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
   );
+
   const embedded = [picture(text("Arial", "ø Ø ∅ ± ∆")), picture(text("JetBrains Mono", "Båse"))];
   const fonts = { Arial: file, "JetBrains Mono": file, "unused∑": new Uint8Array(0) };
 
@@ -107,6 +109,7 @@ export function checkPage(engine) {
 
   // A map can load a file lazily. Probing the fast path must not read it.
   let loaded = 0;
+
   const lazy = {
     get Arial() {
       loaded++;
@@ -114,6 +117,7 @@ export function checkPage(engine) {
       return file;
     },
   };
+
   const previous = trace?.documents;
   assert.deepEqual(
     engine.svgToPDF([embedded[0]], { fonts: lazy }),

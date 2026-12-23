@@ -1,0 +1,155 @@
+namespace tsdraft
+
+priv fn rp_hatch(mut b: ReadBuild,mut notes: ReadNotes,e: std.json.DocNode,pen: str) -> str fails { DrawingError } {
+    if cad_count(e,"loops") > 100000 { fail drawing_error("Read hatch loop count exceeds limit") }
+    let out = "\"kind\":\"hatch\"$pen,\"loops\":"
+    if cad_str(e,"kind") == "solid" {
+        let pts = cad_field(e,"points")
+        let iter = pts.elems()
+        let previous = GeoPoint { x: 0.0,y: 0.0 }
+        let points: Vec<str> = []
+        while iter.next(pts) is .Some(node) {
+            let p = cad_pair(node)
+            if points.is_empty() || previous.x != p.x || previous.y != p.y { points.push(standard_raw(node)) }
+            previous = p
+        }
+        return "$out[{\"points\":${rp_array(points)}}]"
+    }
+    let style = cad_str(e,"style")
+    let loops = cad_field(e,"loops")
+    let scan = loops.elems()
+    let chosen: Vec<str> = []
+    while scan.next(loops) is .Some(item) {
+        let flags = cad_num(item,"flags").to_u64()
+        if style == "normal" || flags & 1 != 0 || (style == "outer" && flags & 16 != 0) { chosen.push(standard_raw(item)) }
+    }
+    out.push(if chosen.is_empty() { standard_raw(loops) } else { rp_array(chosen) })
+    if e.get("gradient") is .Some(g) {
+        let name = cad_str(g,"name").ascii_lower_str()
+        let inverted = name.starts_with("inv")
+        if inverted { name = name[3..name.len()].clone() }
+        if !lint_has(["linear","cylinder","spherical","hemispherical","curved"],name) {
+            rp_count(mut notes.near,"a gradient of a name tsdraft does not know")
+            name = "linear"
+        }
+        if inverted && name != "linear" { name = "inverted-$name" }
+        let colors = cad_field(g,"colors")
+        let a = if colors.len() > 0 { rp_rgb(cad_at(colors,0).to_u64()) } else { "[0,0,255]" }
+        let c = if colors.len() > 1 { rp_rgb(cad_at(colors,1).to_u64()) } else { "[255,255,255]" }
+        let extra = if colors.len() < 2 && g.get("tint").is_some() { "\"color\":$a${rp_fields(g,["tint"])}" } else { "\"colors\":[$a,$c]" }
+        out.push(",\"gradient\":{\"name\":\"$name\",$extra${rp_fields(g,["angle","centered"])} }")
+    } else if !cad_bool(e,"solid") && e.get("patternLines") is .Some(lines) {
+        let parts: Vec<str> = []
+        let cursor = lines.elems()
+        while cursor.next(lines) is .Some(line) {
+            let d = cad_vector(-cad_num(line,"angle")*std.f64.PI/180.0)
+            let o = cad_point(line,"offset")
+            let offset = GeoPoint { x: o.x*d.x-o.y*d.y, y: o.x*d.y+o.y*d.x }
+            parts.push("{\"offset\":${rp_pair(offset)}${rp_fields(line,["angle","base","dashes"])} }")
+        }
+        let name = std.json.encode("\x01pattern ${b.patterns.len()}")
+        b.patterns.push("{\"name\":$name,\"lines\":${rp_array(parts)}}")
+        out.push(",\"pattern\":{\"name\":$name}")
+    }
+    out
+}
+
+priv fn rp_ole(mut notes: ReadNotes,e: std.json.DocNode,pen: str) -> str {
+    let corners = cad_field(e,"corners")
+    let a = cad_pair(corners.at(0) ?? e)
+    let z = cad_pair(corners.at(1) ?? e)
+    let base = GeoPoint { x: a.x,y: z.y }
+    let top = GeoPoint { x: z.x,y: a.y }
+    if e.get("bitmap") is .Some(bitmap) && z.x > a.x && a.y > z.y {
+        let w = cad_num(bitmap,"width")
+        let h = cad_num(bitmap,"height")
+        let data = cad_str(bitmap,"rgb")
+        if w > 0.0 && h > 0.0 && w.floor() == w && h.floor() == h && w*h <= notes.ole_left.to_f64() && data.len().to_f64() == 4.0*w*h {
+            notes.ole_left -= (w*h).to_u64()
+            let valid = for c in data.chars() {
+                if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '+' || c == '/') { break false }
+            } else { true }
+            if valid {
+                let size = rp_pair(GeoPoint { x: w,y: h })
+                let out = "\"kind\":\"image\"$pen,\"path\":\"ole-${notes.ole_left}.png\",\"_path\":\"/tsdraft/ole.png\",\"pixels\":$size,\"at\":${rp_pair(base)}"
+                return "$out,\"width\":${model_number(z.x-a.x)},\"height\":${model_number(a.y-z.y)},\"_ole\":${notes.ole_left},\"_rgb\":\"$data\""
+            }
+        }
+    }
+    rp_count(mut notes.near,"an OLE frame, drawn as its outline")
+    "\"kind\":\"polyline\"$pen,\"points\":[${rp_pair(a)},${rp_pair(top)},${rp_pair(z)},${rp_pair(base)}],\"closed\":true"
+}
+
+priv fn rp_image(mut b: ReadBuild,mut notes: ReadNotes,e: std.json.DocNode,pages: std.json.DocNode,id: str) -> Vec<str> fails { DrawingError } {
+    let path = cad_str(e,"path")
+    let origin = cad_point(e,"at")
+    // On a read, a path is an opaque resource key. The scene planner
+    // expects a relative authored path, even for files never opened.
+    let file = if (try author_path(path,false)).is_err() {
+        ",\"path\":\"media-${notes.work}\",\"_path\":${std.json.encode(path)}"
+    } else { rp_fields(e,["path"]) }
+    let image = cad_str(e,"kind") == "image"
+    let angle = cad_num(e,"rotation")
+    let scale = cad_point(e,"scale")
+    let stretch = if scale.x != 0.0 { scale.y/scale.x } else { 1.0 }
+    let data = ""
+    if image {
+        let u = cad_point(e,"u")
+        let v = cad_point(e,"v")
+        let across = js_hypot(u.x,u.y)
+        let up = js_hypot(v.x,v.y)
+        if across <= 0.0 || up <= 0.0 { rp_count(mut notes.omitted,"an image of no size"); return [] }
+        let cross = (u.x*v.y-u.y*v.x)/(across*up)
+        stretch = if cross < 0.0 { -1.0 } else { 1.0 }
+        if (cross.abs()-1.0).abs() > 1e-9 { rp_count(mut notes.near,"an image slanted") }
+        if cad_num(e,"brightness",50.0) != 50.0 || cad_num(e,"contrast",50.0) != 50.0 { rp_count(mut notes.near,"an image's brightness or contrast") }
+        angle = js_atan2(u.y,u.x)*180.0/std.f64.PI
+        let pixels = cad_point(e,"pixels")
+        data = "\"kind\":\"image\",\"width\":${model_number(across*pixels.x)},\"height\":${model_number(up*pixels.y)}$file${rp_fields(e,["pixels","transparent","fade"])}"
+        if cad_bool(e,"hidden") || b.unloaded.contains(dx_key(dx_handle(cad_str(e,"definition")))) {
+            data.push(",\"_frame\":true")
+        }
+    } else {
+        let page = cad_str(e,"page")
+        if pages.get(path) is .Some(sizes) && sizes.get(page) is .Some(size) {
+            data = "\"kind\":\"underlay\",\"pageSize\":${standard_raw(size)},\"scale\":${model_number(scale.x)},\"on\":${!cad_bool(e,"hidden")}$file${rp_fields(e,["page","fade","contrast","monochrome"])}"
+        } else if cad_bool(e,"hidden") { return [] }
+    }
+    if !stretch.is_finite() || stretch == 0.0 { fail drawing_error("Invalid read image transform") }
+    let placed = stretch != 1.0
+    let dir = cad_vector(angle*std.f64.PI/180.0)
+    let at = if placed { GeoPoint { x: 0.0,y: 0.0 } } else { origin }
+    let rotation = if placed { 0.0 } else { angle }
+    let pen = rp_pen(e,if placed { "" } else { id.clone() })
+    let out: Vec<str> = []
+    if data.is_empty() {
+        let page = cad_str(e,"page")
+        let lines = ["Missing or invalid reference","File: $path","Sheet: $page"]
+        let d = cad_vector(rotation*std.f64.PI/180.0)
+        for i in 0..3 {
+            let p = scene_local(at,d,0.0,(2-i).to_f64()/3.0*scale.x)
+            out.push("\"kind\":\"text\"$pen,\"at\":${rp_pair(p)},\"height\":${model_number(scale.x.abs()*0.2)},\"value\":${std.json.encode(lines[i])},\"rotation\":${model_number(rotation)}")
+        }
+    } else {
+        if !cad_bool(e,"unclipped") && e.get("clip") is .Some(clip) {
+            if placed {
+                let points: Vec<str> = []
+                let scan = clip.elems()
+                while scan.next(clip) is .Some(vertex) {
+                    let v = scene_minus(cad_pair(vertex),origin)
+                    points.push(rp_pair(GeoPoint { x: v.x*dir.x+v.y*dir.y,y: (-v.x*dir.y+v.y*dir.x)/stretch }))
+                }
+                data.push(",\"clip\":${rp_array(points)}")
+            } else { data.push(rp_fields(e,["clip"])) }
+            data.push(rp_fields(e,["invertClip"]))
+        }
+        out.push("$data$pen,\"at\":${rp_pair(at)},\"rotation\":${model_number(rotation)}")
+    }
+    if !placed { return out }
+    let kind = if image { "mirrored" } else { "stretched" }
+    let name = std.json.encode("\x01$kind ${b.extras.len()}")
+    let entities: Vec<str> = []
+    for part in out { entities.push("{$part}") }
+    b.extras.push("{\"name\":$name,\"entities\":${rp_array(entities)}}")
+    ["\"kind\":\"insert\"${rp_pen(e,id,true)},\"block\":$name,\"at\":${rp_pair(origin)},\"scale\":[1,${model_number(stretch)}],\"rotation\":${model_number(angle)}"]
+}

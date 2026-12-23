@@ -78,13 +78,18 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   );
   writeFileSync(
     join(dir, "wasm.d.mts"),
-    `export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
+    `type ReadDisplay = Pick<import("../dist/index.js").ReadSvgOptions, "layout" | "file" | "background" | "ink" | "view" | "margin" | "strokeWidth" | "drawNoPlot" | "plotTransparency"> & { xrefs?: string; assets?: string };
+export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typeof import("../dist/index.js") & {
   deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
   lintJSON(json: string, options?: Parameters<typeof import("../dist/index.js").lint>[1]): ReturnType<typeof import("../dist/index.js").lint>;
   checkIntentJSON(json: string, intent: string): ReturnType<typeof import("../dist/index.js").checkIntent>;
   inspectTextJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectText>[1]): ReturnType<typeof import("../dist/index.js").inspectText>;
   inspectDimensionsJSON(json: string, options?: Parameters<typeof import("../dist/index.js").inspectDimensions>[1]): ReturnType<typeof import("../dist/index.js").inspectDimensions>;
   checkDrawingReadJSON(json: string): string[];
+  svgReadJSON(json: string, options?: ReadDisplay): string;
+  readPictureJSON(json: string, options?: ReadDisplay): import("../dist/index.js").ReadPicture;
+  inspectReadTextJSON(json: string, options?: import("../dist/index.js").ReadTextOptions): import("../dist/index.js").ReadTextWarning[];
+  inspectReadDimensionsJSON(json: string, options?: import("../dist/index.js").ReadDimensionsOptions): import("../dist/index.js").ReadDimensionWarning[];
   checkEditJSON(json: string): string[];
   editDXFJSON(input: Uint8Array, edit: string): Promise<Uint8Array>;
   editDWGJSON(input: Uint8Array, edit: string): Promise<Uint8Array>;

@@ -70,10 +70,13 @@ priv fn inspect_queries(root: std.json.DocNode,record: std.json.DocNode,s: Scene
         let kind = cad_str(e,"kind")
         if !kind.ends_with("-dimension") { continue }
         let place = inspect_source(e,i)
+        if s.reading { place.handle = cad_str(e,"handle"); place.entity = cad_num(e,"_ordinal").to_u64() }
         let layer = scene_layer(s,place.layer,ScenePlace {})?
         if layer.off || layer.frozen || hidden.contains(author_key(place.layer)) { continue }
-        let .Some(cursor) = s.plan.dims.get_cloned(author_key(cad_str(e,"style"))) else { fail drawing_error("Missing dimension style") }
-        let style = cursor.next(cad_field(root,"dimensionStyles")) ?? root
+        let style = if s.reading { e } else {
+            let .Some(cursor) = s.plan.dims.get_cloned(author_key(cad_str(e,"style"))) else { fail drawing_error("Missing dimension style") }
+            cursor.next(cad_field(root,"dimensionStyles")) ?? root
+        }
         let height = cad_round(cad_num(style,"textHeight"))*cad_round(cad_num(e,"scale",cad_num(style,"scale",1.0)))
         if height <= 0.0 { fail drawing_error("Invalid dimension text height") }
         if !inspect_spend(mut log,128) { break }
@@ -129,14 +132,16 @@ priv fn inspect_dimension_warnings(set: InspectQueries,name: str,blind: str,mut 
             let x = model_number(cad_round(p.at.x))
             let y = model_number(cad_round(p.at.y))
             let tolerance = model_number(cad_round(p.tolerance))
-            let message = "The ${measure.kind} #${measure.place.entity}$where measures blank paper: its $field point ($x, $y) lands on nothing drawn within $tolerance of it, nor stops short of anything along its extension line. Put it on what it measures, from the numbers that drew that"
+            let who = if measure.place.handle.is_empty() { "#${measure.place.entity}" } else { "with handle ${measure.place.handle}" }
+            let message = "The ${measure.kind} $who$where measures blank paper: its $field point ($x, $y) lands on nothing drawn within $tolerance of it, nor stops short of anything along its extension line. Put it on what it measures, from the numbers that drew that"
             if !inspect_spend(mut log,message.len()) { return }
             let warning = DxJson {}
             warning.text("rule","dimension-off-geometry")
             warning.text("severity","warning")
             warning.text("message",message)
             warning.optional("layout",name)
-            inspect_occurrence(mut warning,measure.place)
+            if measure.place.handle.is_empty() { inspect_occurrence(mut warning,measure.place) }
+            else { warning.text("handle",measure.place.handle) }
             warning.text("layer",measure.place.layer)
             warning.text("point",field)
             warning.put("at",inspect_xy(p.at))
@@ -188,9 +193,11 @@ priv fn inspect_settle(root: std.json.DocNode,record: std.json.DocNode,s: Scene,
             if at.depth == 0 { inspect_touch(points,mut gaps,mut search,mut log,.Point(origin)) }
             let matrix = cad_compose(m,cad_matrix(origin,cad_point(e,"scale",1.0),cad_num(e,"rotation"),b.base))
             let child = ScenePlace { matrix,depth: at.depth+1,layer,prefix: at.prefix.clone() }
+            child.layer_prefix = at.layer_prefix.clone()
             if s.loaded.get_cloned(k) is .Some((key,slot)) {
                 let .Some(given) = refs.get(key) else { fail drawing_error("Missing xref drawing $name") }
                 let external = given.get("drawing") ?? given
+                child.layer_prefix = "${b.name}|"
                 child.prefix.push("${b.name}|")
                 inspect_settle(external,external,library[slot],cad_field(given,"xrefs"),library,child,points,mut gaps,mut search,mut log)?
                 continue
@@ -249,13 +256,18 @@ pub fn inspect_dimensions_model_with(doc: std.json.Doc,options: std.json.Doc) ->
     let refs = cad_field(options.root(),"xrefs")
     let library: Vec<Scene> = []
     let s = inspect_scene(root,options.root(),true,mut library)?
+    let log = Inspection {}
+    inspect_measurements(root,s,refs,library,draw,[],mut log)?
+}
+
+priv fn inspect_measurements(root: std.json.DocNode,s: Scene,refs: std.json.DocNode,library: [Scene],draw: bool,
+    queries: [str],mut log: Inspection) -> str fails { DrawingError } {
     let hidden: std.Set<str> = std.Set.new()
     let layers = cad_field(root,"layers")
     let it_layer = layers.elems()
     while it_layer.next(layers) is .Some(layer) {
         if !draw && !cad_bool(layer,"plot",true) { let _ = hidden.insert(author_key(cad_str(layer,"name"))) }
     }
-    let log = Inspection {}
     let layouts = cad_field(root,"layouts")
     let it = layouts.elems()
     for i in 0..s.plan.sheets.len()+1 {
@@ -263,7 +275,11 @@ pub fn inspect_dimensions_model_with(doc: std.json.Doc,options: std.json.Doc) ->
         let record = if i == 0 { root } else { it.next(layouts) ?? break }
         let name = if i == 0 { "" } else { cad_str(record,"name") }
         log.location = inspect_where(name)
-        let set = inspect_queries(root,record,s,hidden,mut log)?
+        let set = if s.reading {
+            if i >= queries.len() { fail drawing_error("Read layout count differs from converted picture") }
+            let data = read_json(queries[i])?
+            inspect_queries(root,data.root(),s,hidden,mut log)?
+        } else { inspect_queries(root,record,s,hidden,mut log)? }
         if log.capped || set.points.is_empty() { continue }
         let blind = ""
         if i > 0 {

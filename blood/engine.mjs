@@ -20,6 +20,8 @@ import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
+import { readObject } from "./read-objects.mjs";
+import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { shxReader } from "./export-shx.mjs";
 import { standardAPI } from "./export-standard.mjs";
@@ -163,8 +165,11 @@ export function createEngine(call) {
     return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call, outside);
   }
 
+  const { importedSVG, ...imported } = importedAPI(call, tsdraft);
+
   const engine = {
     ...tsdraft,
+    ...imported,
     ...lintAPI(call),
     ...standardAPI(call),
     parseShx: shxReader(call),
@@ -188,6 +193,10 @@ export function createEngine(call) {
       return within(() => toDWG(drawing, call));
     },
     async readDWG(input, options) {
+      const whole = readObject(call, input, options, true);
+
+      if (whole) return whole;
+
       const { read } = await readDWGDocument(
         input,
         options,
@@ -216,11 +225,15 @@ export function createEngine(call) {
         );
       },
     },
-    readDXF(input, options) {
-      return readDXF(input, options, call);
+    async readDXF(input, options) {
+      return readObject(call, input, options) ?? readDXF(input, options, call);
     },
     toSVG(drawing, options) {
-      return output("svg", drawing, options) ?? within(() => renderer()(drawing, options));
+      return (
+        output("svg", drawing, options) ??
+        importedSVG(drawing, options) ??
+        within(() => renderer()(drawing, options))
+      );
     },
     toDXFR12: r12,
     toDXF(drawing, options = {}) {

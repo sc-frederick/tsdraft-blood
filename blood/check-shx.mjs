@@ -307,6 +307,7 @@ try {
     assetsPath,
     JSON.stringify({ shx: { A: big.toString("base64"), B: big.toString("base64") } }),
   );
+
   const plotted = spawnSync(binary, ["plot", "--assets", assetsPath, "-"], {
     input: JSON.stringify(sheets),
   });

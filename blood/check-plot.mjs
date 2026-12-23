@@ -301,17 +301,21 @@ try {
   // outer pen and use a single opacity at overlapping strokes.
   const fadedMark =
     '<path stroke="#cc1199" stroke-width="0.1" d="M 3 1 C 2 0 4 0 3 2" data-layer="Details"/>';
+
   const fade =
     '<g opacity="0.33333">' +
     fadedMark +
     '<g opacity=".5" transform="rotate(12)">' +
     fadedMark +
     "</g></g>";
+
   const clipped = '<clipPath id="inner"><rect x="0" y="0" width="8" height="2"/></clipPath>';
+
   const blend = pages[0].replace(
     "</svg>",
     clipped + '<g clip-path="url(#inner)">' + fade + fade + '</g><g opacity="0"></g></svg>',
   );
+
   const more = picture.replace(/(<use [^>]*\/>)/g, '<g opacity="0.6">$1</g>');
   const labels = pages[0].replace(/(<text [^>]*>[^<]*<\/text>)/g, '<g opacity="0.33333">$1</g>');
   const hatch = reuse.replace(mark, '<g opacity=".25">' + mark + "</g>");

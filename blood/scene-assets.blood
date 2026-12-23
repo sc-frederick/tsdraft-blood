@@ -2,6 +2,11 @@ namespace tsdraft
 
 // Each drawing supplies its own files. Paths are exact keys, never resolved
 // against the host filesystem. Keep encoded bytes until a visible use.
+priv fn scene_path(e: std.json.DocNode,reading: bool) -> str {
+    if reading && e.get("_path").is_some() { return cad_str(e,"_path") }
+    cad_str(e,"path")
+}
+
 priv fn scene_asset_key(path: str,page: Option<str>) -> str {
     if page is .Some(name) { return "p${name.len()}:$name$path" }
     "i$path"
@@ -42,6 +47,9 @@ priv struct SceneRaster {
 }
 
 priv struct SceneMedia {
+    priv scope: str = ""
+    priv used: str = ""
+    priv given: Map<str,u64> = Map.new()
     priv ids: Map<str,SceneRaster> = Map.new()
     priv count: u64 = 0
     priv clips: u64 = 0
@@ -103,10 +111,11 @@ priv fn scene_asset_size(r: SceneRaster,size: GeoPoint,pdf: bool,path: str) fail
 // one image unless they need different page colors or transparency.
 priv fn scene_asset(s: Scene,e: std.json.DocNode,pdf: bool,prefix: str,size: GeoPoint,
     mut media: SceneMedia,mut def: str) -> SceneRaster fails { DrawingError } {
-    if s.sources.is_empty() || (pdf && !cad_bool(e,"on",true)) { return SceneRaster {} }
-    let path = cad_str(e,"path")
+    let ole = s.reading && e.get("_ole").is_some()
+    if (!ole && s.sources.is_empty()) || (pdf && !cad_bool(e,"on",true)) { return SceneRaster {} }
+    let path = scene_path(e,s.reading)
     let source = scene_asset_key(path,if pdf { .Some(cad_str(e,"page","1")) } else { .None })
-    let .Some(encoded) = s.sources.get_view(source) else { return SceneRaster {} }
+    if ole { source = "ole${model_number(cad_num(e,"_ole"))}" }
     let fade = cad_num(e,"fade")
     let contrast = cad_num(e,"contrast",100.0)
     let mono = cad_bool(e,"monochrome")
@@ -118,7 +127,15 @@ priv fn scene_asset(s: Scene,e: std.json.DocNode,pdf: bool,prefix: str,size: Geo
         return known
     }
     let missing = SceneRaster {}
-    let bytes = std.enc.base64_decode_vec(encoded.view_of(),.Standard) ?? { fail drawing_error("Invalid base64 for $path") }
+    let bytes: Vec<u8> = []
+    if ole {
+        let rgb = cad_str(e,"_rgb")
+        let samples = std.enc.base64_decode_vec(rgb,.Standard) ?? fail drawing_error("Invalid OLE pixels")
+        bytes = stored_png(size.x.to_u64(),size.y.to_u64(),3,samples).into_vec()
+    } else {
+        let .Some(encoded) = s.sources.get_view(source) else { return SceneRaster {} }
+        bytes = std.enc.base64_decode_vec(encoded.view_of(),.Standard) ?? fail drawing_error("Invalid base64 for $path")
+    }
     let .Some(info) = raster_info(bytes) else { media.ids.insert(variant,missing); return SceneRaster {} }
     if pdf && info.jpeg { media.ids.insert(variant,missing); return SceneRaster {} }
     let pixels = info.width*info.height
@@ -132,6 +149,18 @@ priv fn scene_asset(s: Scene,e: std.json.DocNode,pdf: bool,prefix: str,size: Geo
     let adjusted = pdf && (fade != 0.0 || contrast != 100.0 || mono)
     let copy = opaque && info.alpha && !large
     raster.id = "tsdraft-image-${media.count}"
+    if s.reading {
+        let group = if ole { source.clone() } else if pdf { "p$prefix" } else { "i$prefix" }
+        let index = media.given.get_cloned(group) ?? media.given.len()
+        media.given.insert(move group,index)
+        let what = if pdf {
+            let page = cad_str(e,"page","1")
+            let look = if adjusted { "${model_number(fade)},${model_number(contrast)},$mono" } else { "" }
+            "page\x00$page\x00$look\x00$path"
+        } else if copy { "opaque\x00$path" } else { "shown\x00$path" }
+        let hash = std.enc.hex_str_in(std.crypto.sha256("$index\x00$what"),.Lower)
+        raster.id = "tsdraft-image-${hash[0..16]}"
+    }
     let mime = if info.jpeg { "jpeg" } else { "png" }
     let image = "<image id=\"${raster.id}\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" data-pixels=\"${info.width} ${info.height}\" href=\"data:image/$mime;base64,"
     if info.jpeg {

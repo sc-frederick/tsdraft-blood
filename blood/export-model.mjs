@@ -12,7 +12,7 @@ const limit = 256 * 1024 * 1024;
 
 // Decode only when the host renderer is needed. The native path gets each
 // source as supplied, without a JS base64 decode and a second encode.
-function assetsOf(source) {
+function assetsOf(source, imported = false) {
   if (source === undefined) return {};
 
   if (!isRecord(source)) throw new RangeError("Expected an object of images or underlays");
@@ -35,6 +35,8 @@ function assetsOf(source) {
   }
 
   const files = {};
+
+  if (imported && Object.hasOwn(source, "pageSizes")) files.pageSizes = source.pageSizes;
 
   if (Object.hasOwn(source, "shx")) {
     const loaded = [];
@@ -59,15 +61,18 @@ function assetsOf(source) {
   return files;
 }
 
-function documents(xrefs, assets, engine) {
+export function documents(xrefs, assets, engine, imported = false) {
   return {
-    xrefs: references(xrefs, engine),
-    ...assetsOf(assets === undefined ? undefined : JSON.parse(assets)),
+    xrefs: references(xrefs, engine, imported),
+    ...assetsOf(assets === undefined ? undefined : JSON.parse(assets), imported),
   };
 }
 
-function references(text, engine) {
+function references(text, engine, imported) {
   if (text === undefined) return;
+
+  const key = imported ? "read" : "drawing";
+  const parse = imported ? (read) => read : engine.fromJSON;
 
   function load(map, depth) {
     if (depth > 32 || !isRecord(map)) {
@@ -77,12 +82,12 @@ function references(text, engine) {
     const drawings = Object.create(null);
 
     for (const [name, value] of Object.entries(map)) {
-      if (value && Object.hasOwn(value, "drawing")) {
-        drawings[name] = { drawing: engine.fromJSON(value.drawing), ...assetsOf(value) };
+      if (value && Object.hasOwn(value, key)) {
+        drawings[name] = { [key]: parse(value[key]), ...assetsOf(value, imported) };
 
         if (Object.hasOwn(value, "xrefs")) drawings[name].xrefs = load(value.xrefs, depth + 1);
       } else {
-        drawings[name] = engine.fromJSON(value);
+        drawings[name] = parse(value);
       }
     }
 
@@ -103,7 +108,11 @@ export function outputBytes(call, json, refs, settings, assets, options) {
     return isString(value) ? Math.min(cap, value.length * 3) : value.length;
   }
 
-  const n = span(json, 4 * 1024 * 1024);
+  const read = ["picture", "svg-read", "inspect-read", "inspect-read-dimensions"].includes(
+    settings.format,
+  );
+
+  const n = span(json, (read ? 64 : 4) * 1024 * 1024);
   const r = span(refs, 64 * 1024 * 1024);
   const a = span(assets, 64 * 1024 * 1024);
   const request = new Uint8Array(12 + n + r + a + options.length);
@@ -136,7 +145,15 @@ export function outputBytes(call, json, refs, settings, assets, options) {
   const input = request.subarray(0, at + options.length);
 
   const factor =
-    settings.format === "svg" ? 4 : settings.format === "dxf" ? 3 : settings.compress ? 0.5 : 1.5;
+    settings.format === "picture"
+      ? 5
+      : settings.format === "svg" || settings.format === "svg-read"
+        ? 4
+        : settings.format === "dxf"
+          ? 3
+          : settings.compress
+            ? 0.5
+            : 1.5;
 
   const size = Math.min(
     limit,

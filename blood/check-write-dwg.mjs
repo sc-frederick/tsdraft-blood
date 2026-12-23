@@ -23,6 +23,7 @@ try {
     const pipe = count % 2 === 0;
 
     if (!pipe) writeFileSync(path, json);
+
     const out = spawnSync(cli, ["write-dwg", pipe ? "-" : path], {
       input: pipe ? json : undefined,
       maxBuffer: 64 * 1024 * 1024,

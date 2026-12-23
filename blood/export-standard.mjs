@@ -26,6 +26,7 @@ export function standardAPI(call) {
     new DataView(input.buffer).setUint32(4, source.length, true);
     input.set(source, 8);
     input.set(library, 8 + source.length);
+
     const data = requestBytes(
       call,
       "tsdraft_standard",

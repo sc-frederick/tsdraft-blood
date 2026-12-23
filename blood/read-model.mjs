@@ -63,6 +63,7 @@ export function readAPI(call, engine) {
 
       if (text.length <= limit && text.isWellFormed()) {
         const data = encoder.encode(text);
+
         const result =
           data.length <= limit && requestBytes(call, "tsdraft_check_read", data, 8192, limit);
 

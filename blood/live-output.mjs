@@ -37,7 +37,7 @@ const pdfFields = new Set([
   "shx",
 ]);
 
-function fileMap({ images, underlays, fonts, shx }) {
+export function fileMap({ images, underlays, fonts, shx }) {
   let left = libraryLimit;
   let count = 0;
   const unread = Symbol();

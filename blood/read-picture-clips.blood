@@ -1,0 +1,79 @@
+namespace tsdraft
+
+// The reader's insert clip is a conservative viewport cull. Geometry
+// crossing its edge remains whole. Stack only the active, mapped polygons.
+priv struct ReadClip {
+    points: Vec<GeoPoint> = []
+    box: GeoBox = cad_empty()
+    inverted: bool = false
+}
+
+priv fn rp_clip(mut read: ReadFragments,e: std.json.DocNode,m: CadMatrix) -> bool {
+    let .Some(clip) = e.get("_clip") else { return false }
+    let outline = cad_field(clip,"outline")
+    if outline.len() < 3 || outline.len()+read.vertices > 100000 { return false }
+    let polygon = ReadClip { inverted: cad_bool(clip,"inverted") }
+    let scan = outline.elems()
+    while scan.next(outline) is .Some(p) {
+        let a = cad_map(m,cad_pair(p))
+        cad_include(mut polygon.box,a)
+        polygon.points.push(a)
+    }
+    if polygon.points.len() < 3 { return false }
+    read.vertices += polygon.points.len()
+    read.clips.push(move polygon)
+    true
+}
+
+priv fn rp_overlap(a: GeoBox,b: GeoBox) -> bool {
+    a.low.x <= b.high.x && b.low.x <= a.high.x && a.low.y <= b.high.y && b.low.y <= a.high.y
+}
+
+// A polygon touching the rectangle boundary cannot exclude the entity in
+// either clip mode. A segment meets the rectangle when its parameter
+// intervals on both axes intersect.
+priv fn rp_touches(a: GeoPoint,b: GeoPoint,box: GeoBox) -> bool {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for (start,end,low,high) in [(a.x,b.x,box.low.x,box.high.x),(a.y,b.y,box.low.y,box.high.y)] {
+        if start == end {
+            if start < low || start > high { return false }
+            continue
+        }
+        let p = (low-start)/(end-start)
+        let q = (high-start)/(end-start)
+        lo = lo.max(p.min(q))
+        hi = hi.min(p.max(q))
+        if hi < lo { return false }
+    }
+    true
+}
+
+priv fn rp_visible(mut read: ReadFragments,bounds: GeoBox,l: SceneLook,kind: str,pen: ScenePen) -> bool fails { DrawingError } {
+    if kind == "leader" || kind == "table" || kind == "underlay" || kind.ends_with("-dimension") { return true }
+    let weight = if l.table == "DWF Virtual Pens.ctb" { 25.4 } else { pen.weight.max(5.0) }
+    let point = if kind == "point" { l.points.reach } else { 0.0 }
+    let slack = weight*l.unit/l.scale+point+scene_slack(bounds,kind)
+    let box = GeoBox { low: GeoPoint { x: bounds.low.x-slack,y: bounds.low.y-slack },
+        high: GeoPoint { x: bounds.high.x+slack,y: bounds.high.y+slack } }
+    let p = box.low
+    for clip in read.clips {
+        if !clip.inverted && !rp_overlap(clip.box,l.window) { return false }
+        if !rp_overlap(clip.box,box) {
+            if clip.inverted { continue }
+            return false
+        }
+        read.checks += clip.points.len()
+        if read.checks > 50000000 { fail drawing_error("Read insert clip work exceeds limit") }
+        let inside = false
+        let touch = false
+        let a: GeoPoint = clip.points[clip.points.len()-1]
+        for b in clip.points {
+            if rp_touches(a,b,box) { touch = true; break }
+            if (a.y > p.y) != (b.y > p.y) && p.x < (a.x-b.x)*(p.y-b.y)/(a.y-b.y)+b.x { inside = !inside }
+            a = b
+        }
+        if !touch && inside == clip.inverted { return false }
+    }
+    true
+}

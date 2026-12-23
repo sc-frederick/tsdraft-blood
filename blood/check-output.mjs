@@ -219,6 +219,7 @@ export function checkOutput(call) {
     drawNoPlot: true,
     scale: { units: approved.units, ratio: 96 },
   };
+
   report(
     () => engine.inspectTextJSON(siteJSON, review),
     inspectText(approved, review),

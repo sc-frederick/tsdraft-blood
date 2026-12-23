@@ -9,24 +9,83 @@ priv struct RuleName {
     priv count: u64 = 0,
 }
 
-priv fn rule_hex4(start: u64) -> u64 {
+priv fn rule_hex4(table: str, start: u64) -> u64 {
     let v: u64 = 0
     for i in start..start + 4 {
-        let b = RULE_CHAR_INDEX.byte(i)
+        let b = table.byte(i)
         v = 16 * v + (if b <= 57 { b - 48 } else { b - 87 }).to_u64()
     }
     v
 }
 
-// CAD lookup, AUDIT and layout names have three distinct case mappings.
-// The sparse index points to UTF-8 substrings, not language case conversions.
+priv fn rule_offset(table: str, width: u64, c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()/width
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if rule_hex4(table,mid*width) < c.to_u64() { lo = mid+1 }
+        else { hi = mid }
+    }
+    let pos = lo*width
+    if pos >= table.len() || rule_hex4(table,pos) != c.to_u64() { return .None }
+    .Some(pos)
+}
+
+@derive(Copy)
+priv struct RuleMark {
+    priv rank: u64,
+    priv order: u64,
+    priv scalar: u32,
+}
+
+priv fn rule_flush(mut out: str, mut marks: Vec<RuleMark>) {
+    if marks.is_empty() { return }
+    marks.sort_by() { a,b =>
+        if a.rank == b.rank { std.Ord.cmp(a.order,b.order) }
+        else { std.Ord.cmp(a.rank,b.rank) }
+    }
+    for m in marks { out.push(std.text.from_scalar(m.scalar)) }
+    marks.clear()
+}
+
+// A letter's decomposition can end in marks which sort together with
+// the next letter's leading marks. Sort each run once, stably by class.
+priv fn rule_audit(mut out: str, mut marks: Vec<RuleMark>, value: str, spelled: bool) {
+    for c in value.chars() {
+        if c >= 768 && !spelled {
+            if rule_offset(RULE_COMBINING,8,c) is .Some(pos) {
+                marks.push(RuleMark { rank: rule_hex4(RULE_COMBINING,pos+4),order: marks.len(),scalar: c })
+                continue
+            }
+        }
+        rule_flush(mut out,mut marks)
+        out.push(std.text.from_scalar(c))
+    }
+}
+
+priv fn rule_append(mut out: RuleName, mut marks: Vec<RuleMark>, i: u64, value: str, spelled: bool) {
+    if i == 0 { out.key.push(value) }
+    else if i == 1 { rule_audit(mut out.audit,mut marks,value,spelled) }
+    else { out.layout.push(value) }
+}
+
+priv fn rule_jamo(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x11ff) || (c >= 0xa960 && c <= 0xa97f) || (c >= 0xd7b0 && c <= 0xd7ff)
+}
+
+// Lookup and layout names fold character by character. AUDIT also drops
+// soft hyphen runs unless followed by a mark or jamo, and retains one at end.
 priv fn rule_name(name: str, mut log: LintLog) -> RuleName {
     let out = RuleName { key: "", audit: "", layout: "" }
-    if name.len() > 4096 { log.complete = false; return out }
+    if name.len() > 65536 { log.complete = false; return out }
+    let marks: Vec<RuleMark> = []
+    let soft: u64 = 0
     for c in name.chars() {
-        out.count += 1
+        out.count += if c > 65535 { 2 } else { 1 }
         if c < 32 || c == 127 || c > 65535 { out.invalid = true }
         if c < 128 {
+            soft = 0
+            rule_flush(mut out.audit,mut marks)
             let lower = std.text.from_scalar(std.text.ascii_lower(c.to_u8()).to_u32())
             out.key.push(lower)
             out.audit.push(lower)
@@ -34,33 +93,37 @@ priv fn rule_name(name: str, mut log: LintLog) -> RuleName {
             continue
         }
         let raw = std.text.from_scalar(c)
-        let lo: u64 = 0
-        let hi = RULE_CHAR_INDEX.len() / 12
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if rule_hex4(mid * 12) < c.to_u64() { lo = mid + 1 }
-            else { hi = mid }
+        if c == 173 {
+            soft += 1
+            out.key.push(raw)
+            out.layout.push(raw)
+            continue
         }
-        let pos = lo * 12
-        if pos >= RULE_CHAR_INDEX.len() || rule_hex4(pos) != c.to_u64() {
+        let offset = rule_offset(RULE_CHAR_INDEX,12,c)
+        let flags = if offset is .Some(pos) { RULE_CHAR_INDEX.byte(pos+11)-48 } else { 0 }
+        if soft > 0 && (flags & 2 != 0 || rule_jamo(c)) {
+            rule_flush(mut out.audit,mut marks)
+            for _ in 0..soft { out.audit.push("\u{ad}") }
+        }
+        soft = 0
+        let .Some(pos) = offset else {
+            rule_flush(mut out.audit,mut marks)
             out.key.push(raw)
             out.audit.push(raw)
             out.layout.push(raw)
             continue
         }
-        let flags = RULE_CHAR_INDEX.byte(pos + 11) - 48
-        if flags >= 2 { log.complete = false }
-        if flags % 2 == 1 && out.rejected == 0 { out.rejected = c.to_u64() }
-        let start = rule_hex4(pos + 4)
+        if flags & 1 != 0 && out.rejected == 0 { out.rejected = c.to_u64() }
+        let start = rule_hex4(RULE_CHAR_INDEX,pos+4)
         for i in 0..3 {
-            let end = start + (RULE_CHAR_INDEX.byte(pos + 8 + i) - 48).to_u64()
-            let value = if end == start { raw[0..raw.len()] } else { RULE_CHAR_DATA[start..end] }
-            if i == 0 { out.key.push(value) }
-            else if i == 1 { out.audit.push(value) }
-            else { out.layout.push(value) }
+            let end = start + (RULE_CHAR_INDEX.byte(pos+8+i)-48).to_u64()
+            if end == start { rule_append(mut out,mut marks,i,raw,false) }
+            else { rule_append(mut out,mut marks,i,RULE_CHAR_DATA[start..end],flags & 4 != 0) }
             start = end
         }
     }
+    rule_flush(mut out.audit,mut marks)
+    if soft > 0 { out.audit.push("\u{ad}") }
     out
 }
 

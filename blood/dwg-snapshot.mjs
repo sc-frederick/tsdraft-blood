@@ -54,7 +54,7 @@ function held(value, key) {
 
 // Writes plain data as the bytes of its JSON. Every other kind of value throws `declined`. A
 // string built in pieces this small would keep each one alive to the end.
-function written(source, depth, { omitUndefined = false, limit = most }) {
+function written(source, depth, { omitUndefined = false, dictionaries = false, limit = most }) {
   const names = new Map();
   let omitted = 0;
   let out = new Uint8Array(Math.min(limit, 65536));
@@ -140,7 +140,9 @@ function written(source, depth, { omitUndefined = false, limit = most }) {
   }
 
   function record(value, depth) {
-    if (getPrototypeOf(value) !== objects) throw declined;
+    const proto = getPrototypeOf(value);
+
+    if (proto !== objects && !(dictionaries && proto === null)) throw declined;
     byte(0x7b);
     let more = false;
 
@@ -245,4 +247,14 @@ export function inspectionBytes(options) {
 // Their style sections are name dictionaries, not lists of drawing styles.
 export function plainBytes(value, limit = most) {
   return snapshot(value, deepestXrefs, () => false, { limit });
+}
+
+// Readers return null-prototype count maps. Unlike authored diagrams, these
+// carry optional handles as own undefined properties as well as omitted ones.
+export function readBytes(read, omitUndefined = false) {
+  return snapshot(read, deepestXrefs, attached, {
+    limit: 64 * 1024 * 1024,
+    dictionaries: true,
+    omitUndefined,
+  });
 }

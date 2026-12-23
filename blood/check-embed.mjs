@@ -224,16 +224,19 @@ try {
   const unstated = Buffer.from(file);
   unstated.writeUInt16BE(0, unstated.readUInt32BE(table(unstated, "OS/2") + 8) + 88);
   const families = ["Times New Roman", "Courier New", "Verdana"];
+
   const substitutions = Object.fromEntries(
     families.flatMap((name) => [
       [name, unstated],
       [name + " Bold", unstated],
     ]),
   );
+
   const styled = families.flatMap((name) => [
     runText(name, "Italic?"),
     runText(name, "Bold", true),
   ]);
+
   check("CAD capitals", [sheet("Faces", ...styled)], substitutions, 6);
 
   check(
