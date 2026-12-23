@@ -6,6 +6,7 @@ import { authorAPI } from "./author-api.mjs";
 import { checkAuthorAnnotation } from "./check-author-annotation.mjs";
 import { checkAuthorDimension } from "./check-author-dimension.mjs";
 import { checkAuthorHatch } from "./check-author-hatch.mjs";
+import { checkAuthorInsert } from "./check-author-insert.mjs";
 import { checkAuthorLeader } from "./check-author-leader.mjs";
 import { checkAuthorMedia } from "./check-author-media.mjs";
 import { checkAuthorPath } from "./check-author-path.mjs";
@@ -220,6 +221,7 @@ function live(api) {
 export function checkAuthorAPI(call) {
   checkAuthorDimension(call);
   checkAuthorSettings(call);
+  checkAuthorInsert(call);
   checkAuthorAnnotation(call);
   checkAuthorPath(call);
   checkAuthorSpline(call);

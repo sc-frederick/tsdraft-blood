@@ -7,6 +7,7 @@ import { idKey } from "../src/rules.ts";
 import { MADE } from "../src/standard/made.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { dimensionRules } from "./dimension-api.mjs";
+import { layoutAPI } from "./layout-api.mjs";
 import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -177,14 +178,13 @@ export function authorAPI(call) {
   function make(op, dxf, layer, args, options, context) {
     const code = compact[op];
 
-    if (code) return primitive(call, code, dxf, layer, args, options);
-
     if (context?.resolved) {
       options = resolvedOptions(options, context.resolved);
 
       if (!options) return;
     }
 
+    if (code) return primitive(call, code, dxf, layer, args, options);
     const req = { op, dxf, layer, args, options };
 
     if (context?.pattern) {
@@ -303,6 +303,21 @@ export function authorAPI(call) {
 
   prototypes.add(DrawingBuilder.prototype);
   registerGeometry(DrawingBuilder, {
+    fromPaper: layoutAPI(call).fromPaper,
+    insertValues(insert, base, defs, values, resolve) {
+      if (!isProxy || (values !== undefined && isProxy(values))) return;
+
+      const definitions = defs.map((definition) => {
+        const textStyle = definition.style === undefined ? undefined : resolve(definition.style);
+
+        return textStyle ? { definition, textStyle } : { definition };
+      });
+
+      return record(
+        { op: "insertValues", insert, ...(base && { base }), definitions, values: values ?? {} },
+        4 * 1024 * 1024,
+      );
+    },
     settings(options) {
       if (!isProxy) return;
 

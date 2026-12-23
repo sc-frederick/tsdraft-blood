@@ -3744,12 +3744,14 @@ interface InsertGiven extends EntityGiven {
 }
 
 interface GeometryContext {
-  readonly resolved?: {
-    readonly style: string;
-    readonly height?: number;
-    readonly textStyle?: string;
-    readonly textHeight?: number;
-  };
+  readonly resolved?:
+    | { readonly scale: unknown }
+    | {
+        readonly style: string;
+        readonly height?: number;
+        readonly textStyle?: string;
+        readonly textHeight?: number;
+      };
   readonly pattern?: (name: string) => HatchPattern | undefined;
   readonly textStyle?: (name: string) => TextStyle | undefined;
   readonly tableStyle?: TableStyle;
@@ -3824,6 +3826,14 @@ interface StandardAnnotation {
 type AnnotationStyle = DimensionStyle | LeaderStyle | TableStyle;
 
 interface GeometryMaker {
+  readonly fromPaper?: typeof fromPaper;
+  readonly insertValues?: (
+    insert: Insert,
+    base: Point | undefined,
+    definitions: readonly AttributeDefinition[],
+    values: unknown,
+    resolve: (name: string) => TextStyle | undefined,
+  ) => Pick<Insert, "attributes"> | undefined;
   readonly annotation?: <T extends AnnotationStyle>(
     op: AnnotationMethod,
     definition: T | StandardAnnotation,
@@ -4703,11 +4713,12 @@ export class DrawingBuilder<
       const [scaleId, { label, ratio }] = found;
       const { units } = this;
       const { paperUnits } = drawn.standard;
+      const convert = this.#geometry?.fromPaper ?? fromPaper;
 
       const paper = <L extends number>(length: PaperLength<L>): number => {
         try {
           try {
-            return fromPaper(length, paperUnits, { ratio, units });
+            return convert(length, paperUnits, { ratio, units });
           } catch (thrown) {
             return refuse("geometry", thrown instanceof Error ? thrown.message : String(thrown));
           }
@@ -6305,6 +6316,21 @@ export class DrawingBuilder<
       refuse("role", roleBlockWithoutView(placed.name));
     }
 
+    if (this.#geometry && this.#standard) {
+      const made = this.#geometry.make(
+        "insert",
+        this.dxf,
+        this.#current,
+        [name, insert.at],
+        options,
+        {
+          resolved: { scale },
+        },
+      );
+
+      if (made?.kind === "insert") return made;
+    }
+
     if (scale !== undefined) {
       const pair: unknown = isNumber(scale) ? [scale, scale] : scale;
 
@@ -6370,44 +6396,55 @@ export class DrawingBuilder<
 
     const definitions = placed.attributes ?? [];
 
-    if (set !== undefined) {
-      const values: Record<string, string> = {};
-
-      const entries: readonly (readonly [string, unknown])[] = Object.entries(set);
-
-      for (const [tag, value] of entries) {
-        const definition = definitions.find((d) => d.tag === tag);
-
-        if (!definition) refuse("undefined-attribute", undefinedAttributeProblem(tag, placed.name));
-
-        if (definition!.kind === "paragraph") {
-          const about = `attribute ${JSON.stringify(tag)}: `;
-          values[tag] = this.#paragraphValue(value, definition!.style, "paragraph", about);
-          continue;
-        }
-
-        const problem = isString(value) ? textProblem(value) : "must be a string";
-
-        if (problem || !isString(value))
-          refuse("text", `attribute ${JSON.stringify(tag)}: ${problem}`);
-        values[tag] = value;
-      }
-
-      if (Object.keys(values).length > 0) insert = { ...insert, attributes: values };
-    }
-
-    for (const definition of definitions) {
-      const style =
-        definition.style === undefined
-          ? undefined
-          : this.#textStyles.get(layerKey(definition.style));
-
-      const problem = placedAttributeProblem(
-        definition.tag,
-        placeAttribute(definition, style, insert, placed.base),
+    const checked =
+      definitions.length &&
+      this.#geometry?.insertValues?.(insert, placed.base, definitions, set, (style) =>
+        this.#textStyles.get(layerKey(style)),
       );
 
-      if (problem) refuse("geometry", problem);
+    if (checked) {
+      insert = { ...insert, ...checked };
+    } else {
+      if (set !== undefined) {
+        const values: Record<string, string> = {};
+
+        const entries: readonly (readonly [string, unknown])[] = Object.entries(set);
+
+        for (const [tag, value] of entries) {
+          const definition = definitions.find((d) => d.tag === tag);
+
+          if (!definition)
+            refuse("undefined-attribute", undefinedAttributeProblem(tag, placed.name));
+
+          if (definition!.kind === "paragraph") {
+            const about = `attribute ${JSON.stringify(tag)}: `;
+            values[tag] = this.#paragraphValue(value, definition!.style, "paragraph", about);
+            continue;
+          }
+
+          const problem = isString(value) ? textProblem(value) : "must be a string";
+
+          if (problem || !isString(value))
+            refuse("text", `attribute ${JSON.stringify(tag)}: ${problem}`);
+          values[tag] = value;
+        }
+
+        if (Object.keys(values).length > 0) insert = { ...insert, attributes: values };
+      }
+
+      for (const definition of definitions) {
+        const style =
+          definition.style === undefined
+            ? undefined
+            : this.#textStyles.get(layerKey(definition.style));
+
+        const problem = placedAttributeProblem(
+          definition.tag,
+          placeAttribute(definition, style, insert, placed.base),
+        );
+
+        if (problem) refuse("geometry", problem);
+      }
     }
 
     const id: unknown = options.id;
