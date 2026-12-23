@@ -134,16 +134,33 @@ async function referencesAndCurves({ live, file, make, compare, dwg, transform }
     check("pen " + target, (q) => q.change(target, { color: 3 }));
   }
 
-  check("new hatch", (q) => q.model((m) => m.hatch(outline)), !dwg);
-  check("new spline", (q) => q.model((m) => m.spline(points)), !dwg);
-  check(
-    "media",
-    (q) =>
-      q.model((m) => {
-        m.image("maps/aerial.png", [0, 0], { pixels: [40, 30], width: 4, id: "aerial" });
-        m.underlay("details.pdf", [4, 5], { pageSize: [12, 7], id: "detail" });
+  check("new hatch", (q) => q.model((m) => m.hatch(outline)));
+  check("new spline", (q) => q.model((m) => m.spline(points)));
+  check("media", (q) =>
+    q.model((m) => {
+      m.image("maps/aerial.png", [0, 0], { pixels: [40, 30], width: 4, id: "aerial" });
+      m.underlay("details.pdf", [4, 5], { pageSize: [12, 7], id: "detail" });
+    }),
+  );
+
+  check("signed zero and coordinates near the rounding boundary", (q) =>
+    q.model((m) => m.line([-0, -0.00000049], [4, -0.00000051])),
+  );
+  // Converting the first clip point to pixels and back leaves tiny
+  // negative coordinates. The saved mark must hash them as JSON zeros.
+  check("rotated image clip at the origin", (q) =>
+    q.model((m) =>
+      m.image("maps/plan.png", [3, 1], {
+        pixels: [90, 60],
+        width: 2,
+        rotation: 21,
+        clip: [
+          [-0, 0],
+          [10, 25],
+          [30, 5],
+        ],
       }),
-    !dwg,
+    ),
   );
 
   check("repath", (q) => q.xref("base", { path: "../café/測量.dwg" }));
@@ -433,7 +450,7 @@ export async function checkLiveRewrite(call) {
       erase: (q) => q.erase(...handles),
       defaultPen: (q) => q.change(label, { lineweight: "Default", linetype: "ByBlock", color: 0 }),
       mirror: (q) => q.mirror([edge, circle, arc, poly, point, ...(dwg ? [ellipse] : [])], axis),
-      mirroredCopies: (q) => q.copy(dwg ? [pin] : [label, note, pin, tag], { mirror: axis }),
+      mirroredCopies: (q) => q.copy([label, note, pin, tag], { mirror: axis }),
       vertices: (q) =>
         q.vertices(poly, {
           points: [
@@ -516,7 +533,7 @@ export async function checkLiveRewrite(call) {
         mixed,
         make((q) => q.mirror([h], axis)),
         whole,
-        !dwg || h === pin,
+        true,
         "mirror " + h,
       );
 
@@ -533,6 +550,52 @@ export async function checkLiveRewrite(call) {
     );
 
     await referencesAndCurves({ live, file, make, compare, dwg, transform });
+
+    if (dwg) {
+      const d = reference.createDrawing();
+      d.textStyle({ name: "Title", font: "Arial" });
+      d.text([2, 3], "Room 102", { align: "center", valign: "middle", height: 1, style: "Title" });
+      d.block("Door", {}, () =>
+        d.attribute("ID", [1, 2], { value: "D4", height: 0.5, align: "right" }),
+      );
+      d.insert("Door", [10, 1], { scale: [-1, 1], rotation: 30 });
+      d.paragraph("A\\NB", {
+        at: [1, 7],
+        height: 1,
+        width: 4,
+        columns: { count: 2, height: 2, gutter: 1 },
+      });
+      const input = file(d.build());
+      const doc = await live.read(input);
+      const [centered, door, columns] = doc.model.entities.map((e) => e.handle);
+      compare(
+        live.edit,
+        input,
+        make(
+          (q) =>
+            q.copy([centered, door], {
+              mirror: [
+                [-2, 2],
+                [5, 10],
+              ],
+              by: [-1, 2],
+            }),
+          doc,
+        ),
+        doc,
+      );
+
+      const refused = compare(
+        live.edit,
+        input,
+        make((q) => q.mirror([columns], axis), doc),
+        doc,
+        false,
+      );
+
+      assert.match(refused.message, /columns/);
+    }
+
     compare(write, mixed, make(cases.combination), whole);
     const filtered = await live.read(mixed, { layouts: ["S"] });
     compare(live.edit, mixed, make(cases.paper), filtered, false);

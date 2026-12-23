@@ -19,6 +19,7 @@ import { copyOf } from "../src/write/dwg/edit.ts";
 import { Records } from "../src/write/dwg/edit-records.ts";
 import { blocks } from "./check-rewrite-dwg-blocks.mjs";
 import { pictures } from "./check-rewrite-dwg-pictures.mjs";
+import { placement } from "./check-rewrite-dwg-placement.mjs";
 
 function alteredMark(bytes, handle) {
   const { document } = readDWGBytes(bytes);
@@ -68,6 +69,7 @@ export async function history(binary, fixture, reject, site) {
 
   await blocks(fixture, reject, readBack);
   await pictures(fixture, readBack);
+  await placement(fixture, reject, readBack);
 
   const sections = readContainer(toDWG(createDrawing().build())).sections.map((s) => ({
     name: s.name,

@@ -106,24 +106,24 @@ function targetAllowed(s, e, blocks, dwg) {
 
   if (s.transform?.mirror) {
     if (primitives.has(e.kind)) return dwg || e.kind !== "ellipse";
-
-    if (dwg && (e.kind !== "insert" || e.attributes?.length)) return false;
   } else {
     if (e.kind === "hatch") return !e.associative;
 
     if (e.kind === "spline") return !e.periodic && !e.weights;
   }
 
-  if (e.kind === "text") return e.startFrom === "file" && !e.align && !e.valign;
+  const mirrorText = dwg && Array.isArray(s.transform?.mirror);
 
-  if (e.kind === "mtext") return !e.fieldText;
+  if (e.kind === "text") return e.startFrom === "file" && (mirrorText || (!e.align && !e.valign));
+
+  if (e.kind === "mtext") return !e.fieldText && !(s.transform?.mirror && e.columns);
 
   if (e.kind === "insert")
     return (
       simpleBlock(blocks, e.block) &&
       !e.array &&
       !e.clip &&
-      !e.attributes?.some((a) => a.paragraph || a.align || a.valign)
+      !e.attributes?.some((a) => a.paragraph || (!mirrorText && (a.align || a.valign)))
     );
 
   return primitives.has(e.kind);
@@ -258,7 +258,16 @@ function changedPaths(statements, read) {
 }
 
 const styleLists = new Set(["textStyles", "dimensionStyles", "leaderStyles", "tableStyles"]);
-const dxfOnly = new Set(["hatch", "spline", "image", "underlay"]);
+
+const composite = new Set([
+  "image",
+  "underlay",
+  "hatch",
+  "spline",
+  "linear-dimension",
+  "leader",
+  "table",
+]);
 
 // New definitions are local to one fresh set of additions. Keep nested
 // inserts, replacements and references to dynamic states on the host.
@@ -360,12 +369,9 @@ function supported(edit, read, dwg) {
         if (primitives.has(e?.kind) || e?.kind === "text") continue;
 
         if (fresh) {
-          if (!dwg && dxfOnly.has(e?.kind)) continue;
+          if (composite.has(e?.kind)) continue;
 
           if (e?.kind === "paragraph" && !e.columns && (!e.style || e.style === "Standard"))
-            continue;
-
-          if (e?.kind === "linear-dimension" || e?.kind === "leader" || e?.kind === "table")
             continue;
         }
 
