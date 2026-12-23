@@ -5,8 +5,8 @@ priv fn scene_rectangle(x0: f64, y0: f64, x1: f64, y1: f64, by: f64) -> Vec<GeoP
         GeoPoint { x: x1+by, y: y1+by }, GeoPoint { x: x0-by, y: y1+by }]
 }
 
-priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix,
-    l: SceneLook, pen: ScenePen, mark: str, mut symbols: Vec<SceneSymbol>, mut box: GeoBox) -> str fails { DrawingError } {
+priv fn scene_leader(mut out: std.bytes.Bytes, mut kept: SceneLayouts, index: Option<u64>, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix,
+    l: SceneLook, pen: ScenePen, mark: SceneTag, mut symbols: Vec<SceneSymbol>, mut box: GeoBox) fails { DrawingError } {
     let name = cad_str(e,"style")
     let .Some(cursor) = p.leaders.get_cloned(author_key(name)) else { fail drawing_error("Unknown leader style $name") }
     let s = cursor.next(cad_field(root,"leaderStyles")) ?? root
@@ -39,7 +39,9 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
     while it.next(list) is .Some(line) { lines.push(line.as_str() ?? "") }
     let value = std.text.join(lines,"\\P")
     if !block && !vertical && attach == 8 { value = "\\L$value" }
-    let layout = cad_layout_file(p.styles[font],value,CadNote { height: h, width, align },false,p.faces[p.styles[font].face])?
+    let layout = scene_take_layout(mut kept,index) ?? {
+        cad_layout_file(p.styles[font],value,CadNote { height: h, width, align },false,p.faces[p.styles[font].face])?
+    }
     let wide = layout.widest
     let bottom = layout.frame.low.y
     let line = h+(layout.baseline-bottom).max(0.0)
@@ -83,15 +85,24 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
         symbols.push(SceneSymbol { id, origin: location, scale, angle: 0.0 })
     }
     let (c,factor) = cad_mask(e)?
-    let parts: Vec<str> = []
-    let landings: Vec<str> = []
-    let arrows: Vec<str> = []
     let stroke = scene_stroke(l,pen.weight)?
+    let group = SceneGroup { alpha: pen.alpha }
+    // Landings and arrowheads follow every shaft.
+    let landings = std.bytes.Bytes.new()
+    let arrows = std.bytes.Bytes.new()
+    let after = SceneGroup { any: true }
+    if !l.measure {
+        out.push_bytes(b"<g ")
+        scene_put_tag(mut out,mark)
+        out.push_bytes(b" data-leader=\"")
+        out.push_str(scene_xml(std.text.join(lines,"\n")).replace("\n","&#10;"))
+        out.push_byte('"')
+    }
     cad_add_box(mut box,layout.ink,location,GeoPoint { x: 1.0, y: 0.0 })
     if factor > 0.0 {
         let corners = scene_rectangle(left,low,left+wide,high,(factor-1.0)*h)
         for pt in corners { cad_include(mut box,pt) }
-        if !l.measure { parts.push(scene_mask(corners,c.to_u64(),m,l,pen)?) }
+        if !l.measure { scene_next(mut group,mut out,l); scene_mask(mut out,corners,c.to_u64(),m,l,pen)? }
     }
     for k in 0..2 {
         if k == 1 && !far { break }
@@ -126,9 +137,11 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
                     cad_include(mut box,GeoPoint { x: tip.x+size/2.0, y: tip.y+size/2.0 })
                     if !l.measure {
                         let start = GeoPoint { x: tip.x-a*size/2.0, y: tip.y-b*size/2.0 }
-                        arrows.push(scene_line(m,l,start,base,pen.color,pen.weight,"arrowhead")?)
-                        let tag = scene_arc(m,l,tip,size/2.0,0.0,0.0,true)?
-                        arrows.push("$tag fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>")
+                        scene_next(mut after,mut arrows,l)
+                        scene_line(mut arrows,m,l,start,base,pen.color,pen.weight,"arrowhead")?
+                        scene_next(mut after,mut arrows,l)
+                        scene_arc(mut arrows,m,l,tip,size/2.0,0.0,0.0,true)?
+                        arrows.push_str(" fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>")
                     }
                 } else {
                     cad_include(mut box,u)
@@ -136,11 +149,14 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
                     if !l.measure {
                         if arrow == "open" {
                             for (start,stop) in [(u,tip),(v,tip),(tip,base)] {
-                                arrows.push(scene_line(m,l,start,stop,pen.color,pen.weight,"arrowhead")?)
+                                scene_next(mut after,mut arrows,l)
+                                scene_line(mut arrows,m,l,start,stop,pen.color,pen.weight,"arrowhead")?
                             }
                         } else {
-                            let shape = scene_points(m,l,[tip,u,v])?
-                            arrows.push("<polygon points=\"$shape\" fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>")
+                            scene_next(mut after,mut arrows,l)
+                            arrows.push_bytes(b"<polygon points=\"")
+                            scene_put_points(mut arrows,m,l,[tip,u,v])?
+                            arrows.push_str("\" fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>")
                         }
                     }
                 }
@@ -152,35 +168,45 @@ priv fn scene_leader(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m:
                 points = move samples
             } else { for pt in points { cad_include(mut box,pt) } }
             if !l.measure {
-                parts.push("<polyline points=\"${scene_points(m,l,points)?}\" stroke=\"${pen.color}\"$stroke data-part=\"shaft\"/>")
+                scene_next(mut group,mut out,l)
+                out.push_bytes(b"<polyline points=\"")
+                scene_put_points(mut out,m,l,points)?
+                out.push_str("\" stroke=\"${pen.color}\"$stroke data-part=\"shaft\"/>")
             }
         }
         cad_include(mut box,end)
         if !none && !curved && !vertical && landing > 0.0 {
             let last = GeoPoint { x: end.x+(if k == 0 { dir } else { -dir })*landing, y: end.y }
             cad_include(mut box,last)
-            if !l.measure { landings.push(scene_line(m,l,end,last,pen.color,pen.weight,"landing")?) }
+            if !l.measure { scene_next(mut after,mut landings,l); scene_line(mut landings,m,l,end,last,pen.color,pen.weight,"landing")? }
         }
     }
-    for part in landings { parts.push(part.clone()) }
-    let solid: Vec<str> = []
-    if pen.alpha < 255 && (arrow == "open" || arrow == "dot") { solid = move arrows }
-    else { for part in arrows { parts.push(part.clone()) } }
+    let apart = pen.alpha < 255 && (arrow == "open" || arrow == "dot")
+    scene_put_after(mut out,mut group,landings,l)
+    if !apart { scene_put_after(mut out,mut group,arrows,l) }
     if (vertical && cad_str(e,"verticalAttachment",cad_str(s,"verticalAttachment")) == "line") ||
         (!block && !vertical && !frame && (attach == 5 || attach == 6 || attach == 8)) {
         let a = GeoPoint { x: if vertical { at.x-wide/2.0 } else { at.x+dir*landing }, y: at.y }
         let b = GeoPoint { x: if vertical { at.x+wide/2.0 } else { x+dir*wide+(if far { dir*(gap+landing) } else { 0.0 }) }, y: at.y }
         cad_include(mut box,a)
         cad_include(mut box,b)
-        if !l.measure { parts.push(scene_line(m,l,a,b,pen.color,pen.weight,"underline")?) }
+        if !l.measure { scene_next(mut group,mut out,l); scene_line(mut out,m,l,a,b,pen.color,pen.weight,"underline")? }
     }
     if frame {
         let corners = scene_rectangle(left,low,left+wide,high,gap)
         for pt in corners { cad_include(mut box,pt) }
-        if !l.measure { parts.push("<polygon points=\"${scene_points(m,l,corners)?}\" stroke=\"${pen.color}\"$stroke data-part=\"frame\"/>") }
+        if !l.measure {
+            scene_next(mut group,mut out,l)
+            out.push_bytes(b"<polygon points=\"")
+            scene_put_points(mut out,m,l,corners)?
+            out.push_str("\" stroke=\"${pen.color}\"$stroke data-part=\"frame\"/>")
+        }
     }
-    if l.measure { return "" }
-    parts.push(scene_para(layout,value,location,0.0,h,(0,0.0),m,l,pen,"data-part=\"text\"",p.styles[font].measured)?)
-    let label = scene_xml(std.text.join(lines,"\n")).replace("\n","&#10;")
-    scene_parts("$mark data-leader=\"$label\"",parts,l,pen.alpha,solid)
+    if l.measure { scene_keep_layout(mut kept,index,move layout); return }
+    scene_next(mut group,mut out,l)
+    scene_para(mut out,layout,value,location,0.0,h,(0,0.0),m,l,pen,scene_tag(b"data-part=\"text\""),p.styles[font].measured)?
+    scene_unveil(mut group,mut out)
+    if apart { out.push_bytes(arrows) }
+    scene_finish(mut group,mut out,l)
+    scene_keep_layout(mut kept,index,move layout)
 }

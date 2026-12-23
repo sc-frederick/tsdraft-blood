@@ -1,0 +1,210 @@
+// Pictures are written straight into their sheet's buffer. These are the
+// pieces that most entities share.
+namespace tsdraft
+
+// The attributes naming the entity a picture belongs to: a text for its
+// layer or part, then the index and written id of a top-level entity.
+@derive(Copy)
+priv struct SceneTag {
+    priv text: [u8]
+    priv index: Option<u64> = .None
+    priv id: [u8]
+}
+
+priv fn scene_tag(text: [u8]) -> SceneTag from { text } { SceneTag { text, id: b"" } }
+
+priv fn scene_put_tag(mut out: std.bytes.Bytes, tag: SceneTag) {
+    out.push_bytes(tag.text)
+    let .Some(i) = tag.index else { return }
+    out.push_bytes(b" data-entity=\"")
+    out.push_u64(i)
+    out.push_byte('"')
+    out.push_bytes(tag.id)
+}
+
+// Everything written here is UTF-8, from whole strings and ASCII.
+priv fn scene_str(move out: std.bytes.Bytes) -> str { out.into_str() ?? "" }
+
+priv fn scene_slice(out: std.bytes.Bytes, from: u64, to: u64) -> str {
+    std.text.from_utf8_slice(out.view_range(from,to)) ?? ""
+}
+
+priv fn scene_tag_str(tag: SceneTag) -> str {
+    let out = std.bytes.Bytes.new()
+    scene_put_tag(mut out,tag)
+    scene_str(move out)
+}
+
+// The spelling of coordinate, digit by digit. Bytes past the end of a
+// number are dropped again.
+@overflow(wrap)
+priv fn scene_coordinate(mut out: std.bytes.Bytes, x: f64) fails { DrawingError } {
+    let size = x.abs()
+    if !(size < 4294967296.0) { out.push_str(coordinate(x)?); return }
+    let n = pdf_rounded(size,1000000.0).to_u64()
+    if x < 0.0 && n != 0 { out.push_byte('-') }
+    let whole = n/1000000
+    let part = n-whole*1000000
+    if whole < 10000 {
+        let digits = pdf_digits(whole)
+        // Keep the last digit of a zero.
+        let skip = (digits | 0x01000000).trailing_zeros() & 24
+        let end = out.len()+4-(skip >> 3)
+        out.push_u64_le((digits | 0x30303030) >> skip)
+        out.truncate(end)
+    } else { out.push_u64(whole) }
+    if part == 0 { return }
+    out.push_byte('.')
+    let high = part/100
+    let digits = pdf_digits(high | (((part-high*100)*100) << 32))
+    let end = out.len()+8-(digits.leading_zeros() >> 3)
+    out.push_u64_le(digits | 0x3030303030303030)
+    out.truncate(end)
+}
+
+// Whether two numbers have the same spelling.
+priv fn scene_same(a: f64, b: f64) -> bool fails { DrawingError } {
+    if a.abs() < 4294967296.0 && b.abs() < 4294967296.0 {
+        let n = pdf_rounded(a.abs(),1000000.0)
+        return n == pdf_rounded(b.abs(),1000000.0) && (n == 0 || (a < 0.0) == (b < 0.0))
+    }
+    coordinate(a)? == coordinate(b)?
+}
+
+priv fn scene_append_pair(mut out: std.bytes.Bytes, p: GeoPoint, separator: [u8]) fails { DrawingError } {
+    scene_coordinate(mut out,p.x)?
+    out.push_bytes(separator)
+    scene_coordinate(mut out,p.y)?
+}
+
+// XML text, with the characters XML cannot hold replaced. An attribute that
+// keeps its tabs has to spell them.
+priv fn scene_put_xml(mut out: std.bytes.Bytes, s: [u8], tabs: bool = false) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b > 62 && b != 0xef { continue }
+        if b == '&' || b == '<' || b == '>' || b == '"' || (b < 32 && b != 10 && b != 13 && (b != 9 || tabs)) {
+            out.push_bytes(s[start..i])
+            out.push_str(match b { 38 => "&amp;", 60 => "&lt;", 62 => "&gt;", 34 => "&quot;", 9 => "&#9;", _ => "�" })
+            start = i+1
+        } else if b == 0xef && i+2 < s.len() && s[i+1] == 0xbf && s[i+2] >= 0xbe {
+            out.push_bytes(s[start..i])
+            out.push_str("�")
+            start = i+3
+        }
+    }
+    out.push_bytes(s[start..s.len()])
+}
+
+priv fn scene_xml(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    scene_put_xml(mut out,s)
+    scene_str(move out)
+}
+
+priv fn scene_put_stroke(mut out: std.bytes.Bytes, l: SceneLook, w: f64) fails { DrawingError } {
+    if l.table.is_empty() {
+        if w != 25.0 {
+            out.push_bytes(b" stroke-width=\"")
+            scene_coordinate(mut out,l.stroke*w.max(5.0)/25.0)?
+            out.push_byte('"')
+        }
+        out.push_bytes(b" vector-effect=\"non-scaling-stroke\"")
+        return
+    }
+    if l.table == "DWF Virtual Pens.ctb" || w == 25.0 { return }
+    out.push_bytes(b" stroke-width=\"")
+    out.push_str(scene_precise(w.max(5.0)*l.unit/l.scale))
+    out.push_byte('"')
+    if w == 0.0 { out.push_bytes(b" data-thinnest=\"\"") }
+}
+
+priv fn scene_stroke(l: SceneLook, w: f64) -> str fails { DrawingError } {
+    let out = std.bytes.Bytes.new()
+    scene_put_stroke(mut out,l,w)?
+    scene_str(move out)
+}
+
+// The stroke of an entity's own weight, ready made for a plotted sheet.
+priv fn scene_put_pen(mut out: std.bytes.Bytes, l: SceneLook, pen: ScenePen) fails { DrawingError } {
+    out.push_bytes(b" stroke=\"")
+    out.push_str(pen.color)
+    out.push_byte('"')
+    if pen.stroke is .Some(stroke) { out.push_str(stroke) } else { scene_put_stroke(mut out,l,pen.weight)? }
+}
+
+// A group with a part on each line. Its tag closes with the first part, and
+// a translucent group fades all but the parts put after its veil.
+priv struct SceneGroup {
+    priv alpha: u64 = 255
+    priv any: bool = false
+}
+
+priv fn scene_next(mut g: SceneGroup, mut out: std.bytes.Bytes, l: SceneLook) {
+    if !g.any { out.push_byte('>') }
+    out.push_byte('\n')
+    out.push_str(l.indent)
+    out.push_bytes(b"  ")
+    if !g.any && g.alpha < 255 { out.push_str(scene_fade(g.alpha)) }
+    g.any = true
+}
+
+// Parts written aside, each after its own line break.
+priv fn scene_put_after(mut out: std.bytes.Bytes, mut g: SceneGroup, parts: std.bytes.Bytes, l: SceneLook) {
+    let skip = l.indent.len()+3
+    if parts.is_empty() { return }
+    scene_next(mut g,mut out,l)
+    out.push_bytes(parts.view_range(skip,parts.len()))
+}
+
+priv fn scene_unveil(mut g: SceneGroup, mut out: std.bytes.Bytes) {
+    if g.any && g.alpha < 255 { out.push_bytes(b"</g>") }
+    g.alpha = 255
+}
+
+priv fn scene_finish(mut g: SceneGroup, mut out: std.bytes.Bytes, l: SceneLook) {
+    if !g.any { out.push_bytes(b"/>"); return }
+    scene_unveil(mut g,mut out)
+    out.push_byte('\n')
+    out.push_str(l.indent)
+    out.push_bytes(b"</g>")
+}
+
+test "scene coordinates are spelled like the public ones" {
+    let out = std.bytes.Bytes.new()
+    let wanted = ""
+    let check = [0.0f64,-0.0,0.00000049,0.0000005,0.00000051,0.000001,0.0000015,0.03125,0.1234565,-0.5,1.0,9.999999,9.9999995,
+        10.0,100.25,999.0,1000.000001,9999.9999994,9999.9999995,10000.0,12345.678901,4294967295.9999995,4294967296.0,8589934591.5,1e16,1e21]
+    for v in check {
+        scene_append_pair(mut out,GeoPoint { x:v,y:-v },b",")?
+        wanted.push("${coordinate(v)?},${coordinate(-v)?}")
+        assert std.bytes.eq(out.view_of(),wanted)
+    }
+    // Every length of whole part and decimals, close to and on half ties.
+    let state = 7u64
+    for i in 0..20000 {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let most: u64 = 1
+        for _ in 0..state%16 { most *= 10 }
+        let base = (state >> 12)%most
+        let v = (base.to_f64()+(if i%3 == 0 { 0.5 } else { 0.0 }))/1000000.0
+        if i%2 == 0 { v = -v }
+        out.clear()
+        scene_coordinate(mut out,v)?
+        assert std.bytes.eq(out.view_of(),coordinate(v)?)
+    }
+    for v in check { for w in check { assert scene_same(v,w)? == (coordinate(v)? == coordinate(w)?) } }
+    let invalid = std.f64.from_bits(0x7ff0000000000000u64)
+    out.clear()
+    assert (try scene_coordinate(mut out,invalid)).is_err()
+    assert out.is_empty()
+    assert (try scene_same(invalid,1.0)).is_err()
+}
+
+test "scene XML escapes markup and characters outside XML" {
+    assert scene_xml("") == ""
+    assert scene_xml("PLAIN 5'-0\" é�") == "PLAIN 5'-0&quot; é�"
+    assert scene_xml("<a & b>\t\n\r\u{1}") == "&lt;a &amp; b&gt;\t\n\r�"
+    assert scene_xml("\u{fffe}x\u{ffff}\u{fffd}\u{ff21}") == "�x��\u{ff21}"
+}
