@@ -1,6 +1,14 @@
 import { FONT_METRICS } from "../src/font-metrics.ts";
 import { FONTS } from "../src/fonts.ts";
 
+// Whole-document writers embed the built-in metrics. A missing or
+// replaced face needs the host's own positioning and diagnostics.
+const builtIn = Object.keys(FONTS).map((name) => [name, FONT_METRICS[name]]);
+
+export function originalFaces() {
+  return builtIn.every(([name, face]) => face !== undefined && FONT_METRICS[name] === face);
+}
+
 // The columns of a character's row, in the order LAY_ADVANCE and those after it name.
 export const COLUMNS = [
   "advances",

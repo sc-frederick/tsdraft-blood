@@ -1,7 +1,7 @@
 // Whole DWG files that Blood writes from a drawing's JSON, byte for byte against TypeScript, and
 // the drawings it must leave alone.
 import assert from "node:assert/strict";
-import { createDrawing, toDWG as reference, toJSON } from "../src/index.ts";
+import { FONT_METRICS, createDrawing, toDWG as reference, toJSON } from "../src/index.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import permit from "../examples/plan-set/set.ts";
 import shower from "../examples/shower/shower.ts";
@@ -56,6 +56,24 @@ export function checkDWG(call) {
       `${name} from ${native ? "Blood" : "TypeScript"}`,
     );
   }
+
+  const label = createDrawing()
+    .textStyle({ name: "Notes", font: "Verdana" })
+    .text([0, 0], "SHOP", { style: "Notes", align: "center", valign: "baseline" })
+    .build();
+
+  const labelJSON = toJSON(label);
+  const saved = FONT_METRICS.Verdana;
+
+  try {
+    delete FONT_METRICS.Verdana;
+    same("missing font metrics", label, false);
+    assert.throws(() => dwgJSON(labelJSON, counted), { name: "DrawingError" });
+  } finally {
+    FONT_METRICS.Verdana = saved;
+  }
+
+  same("restored font metrics", label);
 
   const drawings = { ...dwgCases(), site, kitchen, shower, permit };
 

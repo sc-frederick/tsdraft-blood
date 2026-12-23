@@ -1,3 +1,4 @@
+import { originalFaces } from "./paragraph-faces.mjs";
 import { metadata } from "./sections.mjs";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { fieldBatch } from "./fields.mjs";
@@ -65,6 +66,7 @@ export function buildContainer(sections, call) {
 // The whole file from a drawing's JSON, or nothing where Blood leaves the drawing to the
 // standard writer: one that fails a check, or that it cannot check or write.
 function nativeDWG(json, call) {
+  if (!originalFaces()) return;
   const capacity = Math.min(limit, 4 * json.length + 1_048_576);
   const file = call("tsdraft_dwg", json, capacity, true);
 
@@ -94,6 +96,7 @@ export function toDWG(drawing, call) {
 /** The DWG of a drawing's JSON text, with the errors of `fromJSON` and `toDWG`. */
 export function dwgJSON(json, call) {
   if (!isString(json)) throw new TypeError("Expected a drawing as a JSON string");
+
   const text =
     json.length <= 4_194_304 && json.isWellFormed() ? new TextEncoder().encode(json) : undefined;
 

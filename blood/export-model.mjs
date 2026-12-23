@@ -1,5 +1,6 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
+import { originalFaces } from "./paragraph-faces.mjs";
 import { inspectionBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
@@ -92,6 +93,8 @@ function references(text, engine) {
 }
 
 export function outputBytes(call, json, refs, settings, assets, options) {
+  if (!originalFaces()) return;
+
   // Independent byte lengths prevent truncated JSON from absorbing a
   // following document. The text encoder writes straight into the request.
   function span(value, cap) {
