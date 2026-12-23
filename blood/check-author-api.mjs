@@ -11,6 +11,7 @@ import { checkAuthorLeader } from "./check-author-leader.mjs";
 import { checkAuthorMedia } from "./check-author-media.mjs";
 import { checkAuthorPath } from "./check-author-path.mjs";
 import { checkAuthorSettings } from "./check-author-settings.mjs";
+import { checkAuthorViewport } from "./check-author-viewport.mjs";
 import { checkAuthorSpline } from "./check-author-spline.mjs";
 import { checkAuthorTable } from "./check-author-table.mjs";
 import { checkAuthorText } from "./check-author-text.mjs";
@@ -222,6 +223,7 @@ export function checkAuthorAPI(call) {
   checkAuthorDimension(call);
   checkAuthorSettings(call);
   checkAuthorInsert(call);
+  checkAuthorViewport(call);
   checkAuthorAnnotation(call);
   checkAuthorPath(call);
   checkAuthorSpline(call);

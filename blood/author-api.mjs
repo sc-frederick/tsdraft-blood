@@ -304,6 +304,30 @@ export function authorAPI(call) {
   prototypes.add(DrawingBuilder.prototype);
   registerGeometry(DrawingBuilder, {
     fromPaper: layoutAPI(call).fromPaper,
+    viewport(given, paper, units, layers, xrefs, audited) {
+      const limit = 4 * 1024 * 1024;
+      const plan = record({ op: "viewport", paper, units, ...given }, limit);
+
+      if (!plan?.lookup) return plan;
+
+      // The engine supplies folded keys. Read only the corresponding names
+      // from the live tables, never a copy of the entire drawing or xref.
+      for (const row of plan.lookup) {
+        const layer = layers.get(row.key);
+
+        if (layer) row.layer = field(layer, "name");
+        else if (Object.hasOwn(row, "xref")) {
+          const source = xrefs.get(row.xref);
+
+          if (source) row.source = field(source, "name");
+        }
+
+        if (Object.hasOwn(row, "audit") && audited.has(row.audit))
+          row.first = audited.get(row.audit);
+      }
+
+      return record({ op: "frozenLayers", layers: plan.lookup }, limit);
+    },
     insertValues(insert, base, defs, values, resolve) {
       if (!isProxy || (values !== undefined && isProxy(values))) return;
 

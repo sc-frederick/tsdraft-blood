@@ -682,8 +682,10 @@ disk access and engine startup.
   title fields and pen assignments. Blood selects the dimension writing for
   model or paper units and builds styled dimensions, leaders and text. It
   scales block insertions by view and checks every attribute after the
-  writer applies the block's base, rotation, scale and reflection. JS
-  retains live registries, adopts standards from other library copies and
+  writer applies the block's base, rotation, scale and reflection. A viewport
+  checks its paper and model dimensions, then looks up just the layers it
+  freezes, including layers in external references. JS retains live
+  registries, adopts standards from other library copies and
   tracks view identity, call sites and callbacks.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,

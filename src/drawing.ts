@@ -3825,8 +3825,21 @@ interface StandardAnnotation {
 
 type AnnotationStyle = DimensionStyle | LeaderStyle | TableStyle;
 
+interface ViewportLayers {
+  readonly frozenLayers: readonly string[];
+  readonly dependent: Iterable<readonly [string, string]>;
+}
+
 interface GeometryMaker {
   readonly fromPaper?: typeof fromPaper;
+  readonly viewport?: (
+    given: ViewportGiven,
+    paper: PaperUnit,
+    units: Units,
+    layers: ReadonlyMap<string, Layer>,
+    xrefs: ReadonlyMap<string, Xref>,
+    audited: ReadonlyMap<string, string>,
+  ) => ViewportLayers | { readonly problem: string; readonly rule?: LintRule } | undefined;
   readonly insertValues?: (
     insert: Insert,
     base: Point | undefined,
@@ -8922,6 +8935,58 @@ export class DrawingBuilder<
     }
   }
 
+  // Check the whole viewport before updating the shared set of xref layer
+  // names. A sheet callback may catch a refusal and try a different view.
+  #prepareViewport(made: ViewportGiven, paper: PaperUnit): ViewportLayers {
+    const planned = this.#geometry?.viewport?.(
+      made,
+      paper,
+      this.units,
+      this.#layers,
+      this.#xrefs,
+      this.#audited,
+    );
+
+    if (planned) {
+      if ("problem" in planned) return refuse(planned.rule ?? "viewport", planned.problem);
+
+      return planned;
+    }
+
+    const problem = viewportProblem(made, paper, this.units);
+
+    if (problem) refuse("viewport", problem);
+    // Each frozen layer by the drawing's own spelling of its name, once.
+    const frozenLayers = new Map<string, string>();
+    const dependent = new Map<string, string>();
+
+    // SAFETY: `viewportProblem` has found it to be a viewport.
+    const viewport = made as Viewport;
+
+    for (const name of viewport.frozenLayers ?? []) {
+      const key = layerKey(name);
+
+      if (frozenLayers.has(key)) continue;
+      const layer = this.#layers.get(key) ?? frozenXrefLayer(name, this.#xrefs);
+
+      if (!layer) refuse("undefined-layer", frozenLayerAbsent(name));
+
+      if (name.includes("|")) {
+        const audit = layerAuditKey(name);
+        const first = dependent.get(audit) ?? this.#audited.get(audit);
+        const twin = first && layerTwinProblem(name, first);
+
+        if (twin) refuse("duplicate-layer", twin);
+
+        if (!first) dependent.set(audit, layer!.name);
+      }
+
+      frozenLayers.set(key, layer!.name);
+    }
+
+    return { frozenLayers: [...frozenLayers.values()], dependent };
+  }
+
   /** Checks a viewport and adds it to the layout being drawn. `method` is the sheet's own. */
   #viewport(
     method: Method,
@@ -8992,41 +9057,14 @@ export class DrawingBuilder<
 
       if (view?.twist !== undefined) made = { ...made, twist: view.twist };
 
-      const problem = viewportProblem(made, open.info.units, this.units);
+      const { frozenLayers, dependent } = this.#prepareViewport(made, open.info.units);
 
-      if (problem) refuse("viewport", problem);
-      // Each frozen layer by the drawing's own spelling of its name, once.
-      const frozenLayers = new Map<string, string>();
-      const dependent = new Map<string, string>();
-
-      // SAFETY: `viewportProblem` has found it to be a viewport.
+      // SAFETY: the checks above have validated the viewport and resolved its layers.
       const viewport = made as Viewport;
-
-      for (const name of viewport.frozenLayers ?? []) {
-        const key = layerKey(name);
-
-        if (frozenLayers.has(key)) continue;
-        const layer = this.#layers.get(key) ?? frozenXrefLayer(name, this.#xrefs);
-
-        if (!layer) refuse("undefined-layer", frozenLayerAbsent(name));
-
-        if (name.includes("|")) {
-          const audit = layerAuditKey(name);
-          const first = dependent.get(audit) ?? this.#audited.get(audit);
-          const twin = first && layerTwinProblem(name, first);
-
-          if (twin) refuse("duplicate-layer", twin);
-
-          if (!first) dependent.set(audit, layer!.name);
-        }
-
-        frozenLayers.set(key, layer!.name);
-      }
-
       let pushed: Viewport = { ...viewport, corner: pt(corner), center: pt(viewport.center) };
 
       if (viewport.frozenLayers !== undefined) {
-        pushed = { ...pushed, frozenLayers: [...frozenLayers.values()] };
+        pushed = { ...pushed, frozenLayers };
       }
 
       open.viewports.push(pushed);
