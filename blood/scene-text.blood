@@ -1,0 +1,188 @@
+namespace tsdraft
+
+priv struct SceneFont {
+    priv name: str
+    priv family: str
+    priv cap: f64
+    priv ttf: bool
+    priv bold: bool
+}
+
+priv fn scene_xy(m: CadMatrix, l: SceneLook, p: GeoPoint) -> GeoPoint {
+    let q = cad_map(m, p)
+    if l.view { return scene_minus(cad_rounded(q),l.origin) }
+    q
+}
+
+priv fn scene_pair(m: CadMatrix, l: SceneLook, p: GeoPoint, separator: str = " ") -> str fails { DrawingError } {
+    let a = scene_xy(m, l, p)
+    "${coordinate(a.x)?}$separator${coordinate(a.y)?}"
+}
+
+priv fn scene_points(m: CadMatrix, l: SceneLook, points: [GeoPoint]) -> str fails { DrawingError } {
+    let out = ""
+    for p in points {
+        if !out.is_empty() { out.push(" ") }
+        out.push(scene_pair(m, l, p, ",")?)
+    }
+    out
+}
+
+priv fn scene_label(m: CadMatrix, l: SceneLook, color: str, mark: str, f: SceneFont, at: GeoPoint, angle: f64,
+    value: str, height: f64, width: f64, slant: f64, start: f64, end: f64, base: f64) -> str fails { DrawingError } {
+    let xy = scene_pair(m, l, at)?
+    let t = if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 { "translate($xy)" }
+        else { "matrix(${scene_precise(m.a)} ${scene_precise(m.b)} ${scene_precise(m.c)} ${scene_precise(m.d)} $xy)" }
+    t.push(" scale(1 -1)")
+    if angle != 0.0 { t.push(" rotate(${coordinate(-angle)?})") }
+    if cad_round(start) != 0.0 || cad_round(base) != 0.0 { t.push(" translate(${coordinate(start)?} ${coordinate(-base)?})") }
+    if slant != 0.0 { t.push(" skewX(${coordinate(-slant)?})") }
+    if width != 1.0 { t.push(" scale(${coordinate(width)?} 1)") }
+    let length = cad_round((end-start)/width)
+    let held = if length > 0.0 { " textLength=\"${model_number(length)}\" lengthAdjust=\"spacingAndGlyphs\"" } else { "" }
+    let bold = if f.bold { " font-weight=\"bold\"" } else { "" }
+    let family = scene_xml(f.family)
+    let size = coordinate(height/f.cap)?
+    "<text transform=\"$t\"$bold font-size=\"$size\" font-family=\"$family\" data-height=\"${coordinate(height)?}\"$held xml:space=\"preserve\" fill=\"$color\" stroke=\"none\" data-font=\"${f.name}\" $mark>${scene_xml(value)}</text>"
+}
+
+priv fn scene_text(t: CadText, p: CadPlan, m: CadMatrix, l: SceneLook, color: str, mark: str, mut box: GeoBox, placed: bool = true) -> str fails { DrawingError } {
+    let style = p.styles[t.style]
+    let rec = std.bytes.Bytes.new()
+    rec.push_u64_le(0)
+    rec.push_byte(if t.align == 4 { 3 } else { t.align })
+    rec.push_byte(if t.vertical == 0 { 0 } else { 4 - t.vertical })
+    for _ in 0..6 { rec.push_byte(0) }
+    let dir = cad_vector(t.angle * (std.f64.PI/180.0))
+    for v in [t.height, t.width, js_tan(t.slant * std.f64.PI/180.0), t.at.x, t.at.y, dir.x, dir.y] {
+        rec.push_u64_le(v.to_bits())
+    }
+    for c in t.value.chars() {
+        if c > 65535 { fail drawing_error("Unsupported SVG text character") }
+        rec.push_u16_le(c.to_u16())
+    }
+    let result = [0u8; 144]
+    text_layout(rec, p.faces[style.face], mut result)
+    let bounds = if placed { m } else { ScenePlace {}.matrix }
+    let below = text_number(result, 48)/t.height
+    for i in 0..4 {
+        let a = geo_point(result, 72+16*i)
+        cad_include(mut box, cad_map(bounds, a))
+        if i < 2 {
+            let b = geo_point(result, 120-16*i)
+            cad_include(mut box, cad_map(bounds, cad_shift(a,scene_minus(b,a), -below)))
+        }
+    }
+    if l.measure { return "" }
+    let f = scene_font(style.font)?
+    let left = if f.ttf { text_number(result, 136) } else { text_number(result, 0) }
+    let right = if f.ttf { left+text_number(result, 24) } else { text_number(result, 8) }
+    scene_label(m, l, color, mark, f, t.at, t.angle, model_code(t.value), t.height, t.width, t.slant, left, right, text_number(result, 32))?
+}
+
+priv fn scene_local(at: GeoPoint, d: GeoPoint, x: f64, y: f64) -> GeoPoint {
+    GeoPoint { x: at.x+x*d.x-y*d.y, y: at.y+x*d.y+y*d.x }
+}
+
+priv fn scene_mask(corners: [GeoPoint], color: u64, m: CadMatrix, l: SceneLook, pen: ScenePen) -> str fails { DrawingError } {
+    let fill = if color == 0 { "#ffffff" } else if color == 256 { pen.layer.clone() } else { scene_ink(l, color) }
+    let bg = if color == 0 { " data-mask=\"background\"" } else { "" }
+    "<polygon points=\"${scene_points(m, l, corners)?}\" fill=\"$fill\" stroke=\"none\"$bg data-part=\"mask\"/>"
+}
+
+priv fn scene_para(layout: CadLayout, value: str, at: GeoPoint, angle: f64, height: f64,
+    mask: (u8, f64), m: CadMatrix, l: SceneLook, pen: ScenePen, mark: str) -> str fails { DrawingError } {
+    let dir = cad_turn(angle)
+    let turn = cad_round(author_turn(angle))
+    if turn == 360.0 { turn = 0.0 }
+    let (color, offset) = mask
+    let parts: Vec<str> = []
+    if offset > 0.0 {
+        let extra = (offset-1.0)*height
+        let a = layout.mask.low
+        let b = layout.mask.high
+        let corners = scene_rectangle(a.x,a.y,b.x,b.y,extra)
+        for p in mut corners { p = scene_local(at,dir,p.x,p.y) }
+        parts.push(scene_mask(corners,color.to_u64(),m,l,pen)?)
+    }
+    let data = layout.bytes.view_of()
+    let text = std.bytes.Bytes.new()
+    if lay_number(data, 8) < 0.0 {
+        for c in value.chars() { text.push_u16_le(c.to_u16()) }
+    } else { text.push_bytes(data[data.len()-2*lay_whole(data, 8)..data.len()]) }
+    let pos = 18 + 4*layout.count
+    for _ in 0..lay_whole(data, 5) {
+        let runs = lay_whole(data, pos+7)
+        pos += 8
+        for _ in 0..runs {
+            let i = pos
+            pos += 12
+            let h = lay_number(data, i+4)
+            if cad_round(h) <= 0.0 { continue }
+            let x = lay_number(data, i+2)
+            let origin = scene_local(at, dir, x, lay_number(data, i+3))
+            let f = scene_font(lay_whole(data, i+5))?
+            let start = if f.ttf { 0.0 } else { lay_number(data, i+7)-x }
+            let end = if f.ttf { lay_number(data, i+6) } else { lay_number(data, i+8)-x }
+            let rgb = lay_number(data, i+11)
+            let ink = pen.color.clone()
+            if rgb >= 16777216.0 { ink = "#${std.text.fmt_hex_u64(rgb.to_u64()-16777216, 6)}" }
+            else if rgb == 0.0 { ink = pen.block.clone() }
+            else if rgb == 256.0 { ink = pen.layer.clone() }
+            else if rgb >= 1.0 && rgb <= 255.0 { ink = scene_ink(l, rgb.to_u64()) }
+            let run = ""
+            for j in lay_whole(data, i)..lay_whole(data, i+1) {
+                run.push(std.text.from_scalar(std.bytes.load_u16_le(text, 2*j).to_u32()))
+            }
+            parts.push(scene_label(m, l, ink, "data-part=\"text\"", f, origin, turn, run, h,
+                lay_number(data, i+9), lay_number(data, i+10), start, end, 0.0)?)
+        }
+    }
+    for _ in 0..lay_whole(data, 6) {
+        let kind = ["underline", "overline", "strike-through", "bar"][lay_whole(data, pos)]
+        let a = scene_local(at, dir, lay_number(data, pos+1), lay_number(data, pos+2))
+        let b = scene_local(at, dir, lay_number(data, pos+3), lay_number(data, pos+4))
+        parts.push(scene_line(m, l, a, b, pen.color, pen.weight, kind)?)
+        pos += 5
+    }
+    let xml = scene_xml(value).replace("\t", "&#9;")
+    scene_group("$mark data-paragraph=\"$xml\"", parts, l)
+}
+
+priv fn scene_paragraph(e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook, pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let style = cad_style(p, cad_str(e, "style", "Standard"))?
+    let at = cad_point(e, "at")
+    let angle = cad_num(e, "rotation")
+    let value = cad_str(e, "value")
+    let mask = cad_mask(e)?
+    let (_, factor) = mask
+    let note = CadNote { height: cad_num(e, "height"), width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0),
+        flags: cad_flag(cad_str(e, "lineSpacingStyle") == "exactly", 4),
+        align: match cad_str(e, "align") { "center" => 1, "right" => 2, _ => 0 },
+        down: match cad_str(e, "valign") { "middle" => 1, "bottom" => 2, _ => 0 } }
+    cad_positive(note.height, "paragraph height")?
+    if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
+    if e.get("columns") is .Some(c) {
+        let count = cad_num(c, "count", 1000.0)
+        if count < 1.0 || count > 1000.0 || count.round() != count || cad_count(c, "heights") > 1000 || note.width <= 0.0 {
+            fail drawing_error("Invalid paragraph columns")
+        }
+        note.columns = count.to_u64()
+        note.gutter = cad_round(cad_num(c, "gutter", 5.0*cad_round(note.height)))
+        if c.get("heights") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(h) { note.heights.push(cad_round(h.as_f64() ?? 0.0)) }
+        } else {
+            note.flags |= 64 | cad_flag(c.get("count").is_some(), 32)
+            note.heights.push(cad_round(cad_num(c, "height")))
+        }
+        if note.heights.is_empty() || note.gutter < 0.0 || note.gutter > 1e15 { fail drawing_error("Invalid paragraph column dimensions") }
+        for h in note.heights { if h < 0.0 || h > 1e15 { fail drawing_error("Invalid column height") } }
+    }
+    let layout = cad_layout(p.styles[style], value, note)?
+    let dir = cad_turn(angle)
+    cad_add_box(mut box, layout.ink, at, dir)
+    if factor > 0.0 { cad_add_box(mut box, layout.mask, at, dir, (factor-1.0)*note.height) }
+    if l.measure { return "" }
+    scene_para(layout, value, at, angle, note.height, mask, m, l, pen, mark)?
+}

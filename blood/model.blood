@@ -32,6 +32,11 @@ priv const MODEL_STOP: str = "Drawing validation stopped because the format diag
 /// stop here, before we try to apply the current version's field tables.
 /// Keep at most 4 MiB of messages plus one explicit refusal if more follow.
 pub fn validate_model(doc: std.json.Doc) -> Vec<str> {
+    // A clean drawing needs no diagnostic strings. Retry in reporting mode
+    // on any error or ambiguous member list to preserve JSON.parse ordering.
+    let checked = ModelProblems { messages: [], remaining: 0, probing: true }
+    model_validate(doc, mut checked)
+    if !checked.overflow { return [] }
     let problems = ModelProblems { messages: [], remaining: MODEL_LIMIT }
     model_validate(doc, mut problems)
     if problems.overflow { problems.messages.push(MODEL_STOP.clone()) }
@@ -44,10 +49,11 @@ priv struct ModelProblems {
     priv messages: Vec<str>,
     priv remaining: u64,
     priv overflow: bool = false,
+    priv probing: bool = false,
 }
 
 priv fn ModelProblems.push(mut problems: ModelProblems, move message: str) {
-    if problems.overflow || message.len() > problems.remaining {
+    if problems.probing || problems.overflow || message.len() > problems.remaining {
         problems.overflow = true
         return
     }
@@ -127,7 +133,8 @@ priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64,
         let i: u64 = 0
         while items.next(n) is .Some(item) {
             if problems.overflow { return }
-            model_check(item, "$at[$i]", check, lists - 1, mut problems)
+            if problems.probing { model_check(item, "", check, lists - 1, mut problems) }
+            else { model_check(item, "$at[$i]", check, lists - 1, mut problems) }
             i += 1
         }
         return
@@ -191,6 +198,13 @@ priv fn model_object(n: std.json.DocNode, at: str, check: ModelCheck, mut proble
             return
         } else { kind = .LinetypeText }
     }
+    if kind == .StringMap && problems.probing {
+        let entries = n.fields()
+        while entries.next(n) is .Some(f) {
+            if !f.value.is_str() { problems.overflow = true; return }
+        }
+        return
+    }
     if kind == .StringMap {
         for member in model_members(n) {
             if problems.overflow { return }
@@ -251,6 +265,30 @@ priv fn model_members(n: std.json.DocNode) -> Vec<ModelMember> {
     result
 }
 
+// Match each field once. The generated table puts its required keys first.
+// On duplicate keys the diagnostic pass resolves the last value just as JS
+// does. Only the reporting pass allocates paths for successful fields.
+priv fn model_probe(n: std.json.DocNode, fields: [ModelField], required: u64, mut problems: ModelProblems) {
+    if n.len() < required || n.len() > fields.len || fields.len > 64 { problems.overflow = true; return }
+    let seen: u64 = 0
+    let needed = required
+    let cursor = n.fields()
+    while cursor.next(n) is .Some(f) {
+        for i in 0..fields.len {
+            if f.key_eq(fields[i].name) {
+                let bit = 1u64 << i
+                if seen & bit != 0 { problems.overflow = true; return }
+                seen |= bit
+                if i < required { needed -= 1 }
+                model_check(f.value, "", fields[i].check, fields[i].lists, mut problems)
+                if problems.overflow { return }
+                break
+            }
+        } else { problems.overflow = true; return }
+    }
+    if needed != 0 { problems.overflow = true }
+}
+
 priv fn model_simple(n: std.json.DocNode, fields: [ModelField]) -> bool {
     if n.len() > fields.len || fields.len > 64 { return false }
     let seen = [false; 64]
@@ -268,6 +306,10 @@ priv fn model_simple(n: std.json.DocNode, fields: [ModelField]) -> bool {
 }
 
 priv fn model_fields(n: std.json.DocNode, at: str, fields: [ModelField], required: u64, xref: bool, mut problems: ModelProblems) {
+    if problems.probing {
+        model_probe(n, fields, required, mut problems)
+        return
+    }
     let label = if at.is_empty() { "The drawing" } else { at.clone() }
     if xref {
         for i in 0..MODEL_REFUSED.len() {

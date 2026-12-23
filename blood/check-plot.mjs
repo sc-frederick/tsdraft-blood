@@ -15,8 +15,8 @@ import permit, { xrefs } from "../examples/plan-set/set.ts";
 const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
 const directory = mkdtempSync(join(tmpdir(), "blood-plot-"));
 
-function run(args, input = "", ok = true) {
-  const { status, stdout, stderr } = spawnSync(binary, ["pdf", ...args], {
+function run(args, input = "", ok = true, command = "pdf") {
+  const { status, stdout, stderr } = spawnSync(binary, [command, ...args], {
     input,
     maxBuffer: 32 * 1024 * 1024,
   });
@@ -78,11 +78,46 @@ function check(sheets, title) {
   );
   assert.equal(index, sheets.length);
   run([files[0], "-"], sheets[0].replace("</svg>", "<unknown/></svg>"), false);
+
+  return compressed;
 }
 
 try {
   const sheets = permit.layouts.map(({ name }) => toSVG(permit, { layout: name, xrefs }));
-  check(sheets, "Building 3 • Plan set 🏗");
+  const title = "Building 3 • Plan set 🏗";
+  const compressed = check(sheets, title);
+  const json = JSON.stringify(permit);
+  const modelPath = join(directory, "plan set.json");
+  const refsPath = join(directory, "xref drawings.json");
+  writeFileSync(modelPath, json);
+  writeFileSync(refsPath, JSON.stringify(xrefs));
+  const plot = (args, input = json, ok = true) => run(args, input, ok, "plot");
+  const refs = ["--xrefs", refsPath];
+  same(plot(["--title", title, ...refs, "-"]), svgToPDF(sheets, { title }));
+  same(plot(["--compress", ...refs, "--title", title, modelPath], ""), compressed);
+
+  // Nonsequential requests preserve their order, including repeats. Verify
+  // the second stdin route with the drawing on disk and references piped in.
+  const selected = [sheets.length - 1, 0, 0];
+  const layouts = selected.flatMap((i) => ["--layout", permit.layouts[i].name]);
+  same(
+    plot([...layouts, "--xrefs", "-", modelPath], JSON.stringify(xrefs)),
+    svgToPDF(selected.map((i) => sheets[i])),
+  );
+  plot(["--layout", permit.layouts[0].name, "--layout", "nonexistent", ...refs, "-"], json, false);
+  plot(["--xrefs", "-", "-"], "", false);
+  plot(["--xrefs", "-", modelPath], "[]", false);
+  plot(["--xrefs", "-", modelPath], '{"broken":{"drawing":{}}}', false);
+  plot(
+    ["--xrefs", "-", modelPath],
+    JSON.stringify({ a: { drawing: Object.values(xrefs)[0], xrefs: { bad: null } } }),
+    false,
+  );
+  plot(["--layout"], "", false);
+  plot(["--title"], "", false);
+  plot(["-"], JSON.stringify(createDrawing().build()), false);
+  plot(["-"], JSON.stringify(createDrawing({ dxf: "R12" }).build()), false);
+  run([...layouts, "-"], json, false, "svg");
   same(run(["-"], sheets[0]), svgToPDF([sheets[0]]));
   const d = createDrawing({ units: "mm" });
 

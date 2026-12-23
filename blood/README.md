@@ -53,6 +53,8 @@ dist/tsdraft-blood shape dist/plate.json
 dist/tsdraft-blood check dist/plate.json
 dist/tsdraft-blood lint dist/plate.json
 dist/tsdraft-blood write dist/plate.json > dist/plate.dxf
+dist/tsdraft-blood svg dist/plate.json > dist/plate.svg
+dist/tsdraft-blood plot --compress dist/plate.json > dist/plate.pdf
 dist/author catalog | dist/tsdraft-blood shape -
 ```
 
@@ -98,6 +100,36 @@ unsupported fields. Input is limited to 64 MiB and one million entities.
 The [model-space SVG](drawing-svg.blood) uses the default view and txt.shx.
 Regenerate the palette and text tables with `node blood/generate-tables.mjs`
 after changing the TypeScript metrics or colors.
+
+## Draw and plot R2018 models without Node
+
+The [scene renderer](scene.blood) draws model space by default. Use
+`--layout` to render one paper sheet. The [plot command](command.blood)
+plots all layouts in drawing order or the named layouts in argument order.
+It shares a drawing plan, external references and viewport bounds, passing each
+sheet directly to a single PDF writer. It checks the drawing before rendering
+and writes nothing to stdout if even the last page fails.
+
+```sh
+cli=blood/dist/tsdraft-blood
+"$cli" svg --layout A1 --xrefs refs.json drawing.json > first.svg
+"$cli" plot --xrefs refs.json --title "Permit set" --compress drawing.json > set.pdf
+"$cli" plot --layout A2 --layout A1 drawing.json > selected.pdf
+```
+
+An xref file is a JSON object keyed by reference name or source path.
+Each value is a drawing, or an object with `drawing` and its own `xrefs`.
+The command never opens paths supplied inside the drawing. Use `-` for the
+drawing or for the xref file when piping in data. Missing references show
+as unloaded. The supported subset includes blocks, clipped viewports, text,
+dimensions, tables and hatches. It omits some custom leader configurations,
+dimension text placements, complex linetypes and external image data. Check
+the [scene comparisons](check-scene.mjs) for tested examples. Run
+`node blood/generate-scene.mjs` to refresh scene tables.
+
+Run `node blood/bench-command.mjs` after a release build to time each command
+from a new process, including file reads, validation and output. It verifies
+the DXF and both the compressed and uncompressed permit PDFs.
 
 ## Plot SVG sheets without Node
 
@@ -176,9 +208,9 @@ use the general page writer.
   [Schema decoding](object-read-fields.blood) reads registered field layouts.
   TypeScript still parses the container and geometry and diagnoses damaged or nonstandard input.
 - **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
-  for common entities, including inserts, paragraphs and hatches. TypeScript
-  supplies R2018 document structure, handles, dimensions, tables, viewports
-  and unsupported records. The [reader](dxf-read.blood) scans groups before
+  for common entities, including inserts, paragraphs and hatches. The npm object adapter uses TypeScript for R2018 document structure and some records.
+  The [native JSON writer](cad-dxf.blood) also builds the document structure,
+  handles, dimensions, tables, viewports, block leaders and annotations. The [reader](dxf-read.blood) scans groups before
   TypeScript interprets entities.
 - **Editing** uses [quick compression](quick.blood) for DWG pages and
   [rebuilds the handle map](sections.blood) in both `editDWG` and `dwgEditor`.
@@ -202,7 +234,8 @@ use the general page writer.
   images, links, gradients and other unsupported sheets use the TypeScript
   page writer with Blood [markup scanning](svg-parser.blood), [paths](path.blood)
   and [operators](operators.blood). Blood [assembles PDF objects](pdf.blood).
-  TypeScript controls scene layout, paper and the document's dictionaries.
+  The object-based npm renderer still uses TypeScript to traverse the scene.
+  The standalone command handles drawing JSON, scene layout and output in Blood.
   The caller supplies the optional deflater. Run `node generate-page.mjs` from
   this directory to refresh the standard PDF font widths and encodings.
 

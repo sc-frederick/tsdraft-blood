@@ -1,0 +1,165 @@
+namespace tsdraft
+
+priv fn scene_point(root: std.json.DocNode, e: std.json.DocNode, m: CadMatrix, l: SceneLook, pen: ScenePen,
+    mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let at = cad_point(e,"at")
+    cad_include(mut box,at)
+    if l.measure { return "" }
+    let style = cad_field(root,"pointStyle")
+    let kind = cad_str(style,"figure","dot")
+    let circle = cad_bool(style,"circle")
+    let square = cad_bool(style,"square")
+    let r = scene_point_reach(root,l.height)
+    if !cad_field(style,"size").is_number() {
+        let det = (m.a*m.d-m.b*m.c).abs()
+        if det <= 0.0 { fail drawing_error("Collapsed point transform") }
+        r *= js_hypot(m.d*l.up.x-m.c*l.up.y,m.a*l.up.y-m.b*l.up.x)/det
+    }
+    let h = r/2.0
+    let d = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+    let width = if !circle && !square && kind == "dot" && l.view {
+        " stroke-width=\"${scene_precise(l.unit*(2540.0/600.0)/l.scale)}\""
+    } else { scene_stroke(l,0.0)? }
+    let ink = "stroke=\"${pen.color}\"$width data-part=\"figure\""
+    let parts: Vec<str> = []
+    if circle {
+        let (rx,ry,angle) = scene_round(m,h)?
+        let flag = cad_flag(m.a*m.d >= m.b*m.c,1)
+        let arc = "A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(angle)?} 0 $flag"
+        let a = scene_pair(m,l,scene_local(at,d,h,0.0))?
+        let b = scene_pair(m,l,scene_local(at,d,-h,0.0))?
+        parts.push("<path d=\"M $a $arc $b $arc $a\" $ink/>")
+    }
+    if square {
+        let path = ""
+        for (x,y) in [(-h,-h),(-h,h),(h,h),(h,-h),(-h,-h)] {
+            let op = if path.is_empty() { "M " } else { " L " }
+            path.push(op)
+            path.push(scene_pair(m,l,scene_local(at,d,x,y))?)
+        }
+        parts.push("<path d=\"$path\" $ink/>")
+    }
+    if kind == "dot" {
+        let pos = scene_pair(m,l,at)?
+        parts.push("<path d=\"M $pos L $pos\" stroke-linecap=\"round\" $ink/>")
+    } else if kind == "tick" {
+        parts.push("<path d=\"M ${scene_pair(m,l,at)?} L ${scene_pair(m,l,scene_local(at,d,0.0,h))?}\" $ink/>")
+    } else if kind != "none" {
+        let a = r/2.0f64.sqrt()
+        let arms: [(f64,f64); 2] = if kind == "cross" { [(a,a),(a,-a)] } else { [(r,0.0),(0.0,r)] }
+        for (x,y) in arms {
+            let from = scene_pair(m,l,scene_local(at,d,-x,-y))?
+            let to = scene_pair(m,l,scene_local(at,d,x,y))?
+            parts.push("<path d=\"M $from L $to\" $ink/>")
+        }
+    }
+    if parts.is_empty() { return "<g $mark/>" }
+    scene_group("$mark data-point=\"\"",parts,l)
+}
+
+priv fn scene_wipeout(root: std.json.DocNode, e: std.json.DocNode, m: CadMatrix, l: SceneLook, pen: ScenePen,
+    mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let corners: Vec<GeoPoint> = []
+    let list = cad_field(e,"points")
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let pt = cad_pair(v)
+        cad_include(mut box,pt)
+        corners.push(pt)
+    }
+    if l.measure { return "" }
+    let mask = scene_mask(corners,0,m,l,pen)?
+    let out = "<g $mark data-wipeout=\"\">$mask"
+    if cad_bool(root,"wipeoutFrame",true) {
+        out.push("<polygon points=\"${scene_points(m,l,corners)?}\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} data-part=\"frame\"/>")
+    }
+    out.push("</g>")
+    out
+}
+
+priv fn scene_page_point(at: GeoPoint, u: GeoPoint, v: GeoPoint, x: f64, y: f64) -> GeoPoint {
+    GeoPoint { x: at.x+x*u.x+y*v.x, y: at.y+x*u.y+y*v.y }
+}
+
+// No raster bytes are implied by the path in drawing JSON. As in toSVG,
+// show the missing reference and its frame without reading host files.
+priv fn scene_image(root: std.json.DocNode, e: std.json.DocNode, pdf: bool, p: CadPlan, m: CadMatrix,
+    l: SceneLook, pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let angle = cad_num(e,"rotation")
+    let d = cad_direction(angle)
+    let at = cad_rounded(cad_point(e,"at"))
+    let size = cad_point(e,if pdf { "pageSize" } else { "pixels" })
+    let scale = cad_round(cad_num(e,"scale",1.0))
+    let du = if pdf { scale } else { cad_num(e,"width")/size.x }
+    let dv = if pdf { scale } else { cad_num(e,"height")/size.y }
+    let u = GeoPoint { x: du*d.x, y: du*d.y }
+    let v = GeoPoint { x: -dv*d.y, y: dv*d.x }
+    let corners: Vec<GeoPoint> = [at,scene_page_point(at,u,v,size.x,0.0),scene_page_point(at,u,v,size.x,size.y),scene_page_point(at,u,v,0.0,size.y)]
+    for a in corners { cad_include(mut box,a) }
+    let middle = GeoPoint { x: (at.x+corners[2].x)/2.0, y: (at.y+corners[2].y)/2.0 }
+    if e.get("clip") is .Some(clip) {
+        let det = u.x*v.y-u.y*v.x
+        let local: Vec<GeoPoint> = []
+        let it = clip.elems()
+        while it.next(clip) is .Some(a) {
+            let raw = cad_pair(a)
+            let diff = scene_minus(cad_rounded(raw),at)
+            let x = (diff.x*v.y-diff.y*v.x)/det
+            let y = (u.x*diff.y-u.y*diff.x)/det
+            local.push(if pdf { GeoPoint { x,y } } else { GeoPoint { x: x-0.5,y: size.y-y-0.5 } })
+            if clip.len() > 2 { cad_include(mut box,raw) }
+        }
+        if local.len() < 2 { fail drawing_error("Invalid image clip") }
+        if local.len() == 2 {
+            let a = local[0]
+            let b = local[1]
+            local = scene_rectangle(a.x.min(b.x),if pdf { a.y.min(b.y) } else { a.y.max(b.y) },
+                a.x.max(b.x),if pdf { a.y.max(b.y) } else { a.y.min(b.y) },0.0)
+        }
+        corners.clear()
+        for pt in local {
+            let q = if pdf { scene_page_point(at,u,v,pt.x,pt.y) } else { scene_page_point(at,u,v,pt.x+0.5,size.y-pt.y-0.5) }
+            if clip.len() == 2 { cad_include(mut box,q) }
+            corners.push(q)
+        }
+    }
+    if l.measure { return "" }
+    let path = cad_str(e,"path").replace("/","\\")
+    let out = "<g $mark data-image=\"\">"
+    let ignored = cad_empty()
+    if pdf && cad_bool(e,"on",true) {
+        let page = cad_str(e,"page","1")
+        let lines = ["Missing or invalid reference","File: $path","Sheet: $page"]
+        for i in 0..3 {
+            let origin = scene_page_point(at,u,v,0.0,(2-i).to_f64()/3.0)
+            let t = CadText { at: origin, value: lines[i].clone(), height: 0.2*js_hypot(u.x,u.y), angle,
+                width: 1.0, slant: 0.0, align: 0, vertical: 0, style: 0 }
+            out.push(scene_text(t,p,m,l,pen.color,"",mut ignored)?)
+        }
+    } else {
+        if !pdf {
+            let count: u64 = 0
+            for c in path.chars() { count += if c > 65535 { 2 } else { 1 } }
+            let t = CadText { at: middle,value: path,height: cad_num(e,"width")/count.to_f64().max(1.0),angle,
+                width: 1.0,slant: 0.0,align: 1,vertical: 2,style: 0 }
+            out.push(scene_text(t,p,m,l,pen.color,"",mut ignored)?)
+        }
+        if (pdf && cad_bool(root,"underlayFrame",true) && cad_str(root,"underlayFrame") != "screen") || (!pdf && cad_bool(root,"imageFrame",true)) {
+            let ring = ""
+            for i in 0..=corners.len() {
+                let pt = cad_map(m,corners[i%corners.len()])
+                let x = scene_precise(pt.x)
+                let y = scene_precise(pt.y)
+                if l.view {
+                    x = scene_precise((std.num.parse_f64(x) ?? pt.x)-l.origin.x)
+                    y = scene_precise((std.num.parse_f64(y) ?? pt.y)-l.origin.y)
+                }
+                let op = if i == 0 { "M" } else { " L" }
+                ring.push("$op $x $y")
+            }
+            out.push("<path d=\"$ring\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?}/>")
+        }
+    }
+    out.push("</g>")
+    out
+}

@@ -1,0 +1,87 @@
+namespace tsdraft
+
+// Compare adjacent cell owners across each grid boundary. A run ends
+// where a merge hides its edge or a new row gives it a different pen.
+priv fn scene_borders(g: CadGridShape, m: CadMatrix, l: SceneLook, pen: ScenePen, mut parts: Vec<str>) fails { DrawingError } {
+    let nr = g.rows.len()
+    let nc = g.cols.len()
+    for vertical in [false,true] {
+        let across = if vertical { nc } else { nr }
+        let down = if vertical { nr } else { nc }
+        let stride: u64 = if vertical { 1 } else { nc }
+        for i in 0..=across {
+            let start: u64 = 0
+            let active = false
+            let weight: f64 = 0.0
+            for j in 0..=down {
+                let row = if vertical { j } else { i }
+                let offset = row*nc+(if vertical { i } else { j })
+                let next = g.weights[std.num.min(row,nr-1)]
+                let edge = j < down && (i == 0 || i == across || g.owner[offset] != g.owner[offset-stride])
+                if active && (!edge || next != weight) {
+                    let a = if vertical { GeoPoint { x: g.left[i], y: g.top[start] } } else { GeoPoint { x: g.left[start], y: g.top[i] } }
+                    let b = GeoPoint { x: g.left[if vertical { i } else { j }], y: g.top[row] }
+                    parts.push(scene_line(m,l,a,b,pen.color,if weight < 0.0 { pen.weight } else { weight },"line")?)
+                    active = false
+                }
+                if edge && !active { active = true; start = j; weight = next }
+            }
+        }
+    }
+}
+
+priv fn scene_table(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
+    pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let name = cad_str(e,"style")
+    let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else { fail drawing_error("Unknown SVG table style $name") }
+    let style = cursor.next(cad_field(root,"tableStyles")) ?? root
+    for key in ["title","header","rows"] {
+        let group = cad_field(e,key)
+        if group.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+        let it = group.elems()
+        while it.next(group) is .Some(row) {
+            if row.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+            let cells = row.elems()
+            while cells.next(row) is .Some(cell) {
+                if cell.get("block").is_some() { fail drawing_error("SVG does not support table block cells") }
+            }
+        }
+    }
+    let symbols: std.BTreeMap<u64,GeoBox> = std.BTreeMap.new()
+    let budget: u64 = 2000000
+    let g = cad_grid_shape(e,style,p,"","",[],mut symbols,mut budget,!l.measure)?
+    let own = CadMatrix { a: g.dir.x, b: g.dir.y, c: -g.dir.y, d: g.dir.x, x: g.at.x, y: g.at.y }
+    let placed = scene_compose(m,own)
+    let rect = GeoBox { low: GeoPoint { x: 0.0, y: g.top[g.rows.len()] }, high: GeoPoint { x: g.left[g.cols.len()], y: 0.0 } }
+    scene_corners(own,rect,mut box)?
+    let parts: Vec<str> = []
+    if !l.measure {
+        for cell in g.cells {
+            if cell.fill < 0.0 { continue }
+            let left = g.left[cell.col]
+            let top = g.top[cell.row]
+            let corners = scene_rectangle(left,g.top[cell.row+cell.rows],left+cell.width,top,0.0)
+            let fill = scene_ink(l,cell.fill.to_u64())
+            parts.push("<polygon points=\"${scene_points(placed,l,corners)?}\" fill=\"$fill\" stroke=\"none\" data-part=\"fill\"/>")
+        }
+        scene_borders(g,placed,l,pen,mut parts)?
+    }
+    for cell in g.cells {
+        if cell.value.is_empty() { continue }
+        let left = g.left[cell.col]
+        let right = left+cell.width
+        let top = g.top[cell.row]
+        let bottom = g.top[cell.row+cell.rows]
+        let x = match cell.note.align { 0 => left+g.hm, 2 => right-g.hm, _ => (left+right)/2.0 }
+        let y = match cell.note.down { 0 => top-g.vm, 2 => bottom+g.vm, _ => (top+bottom)/2.0 }
+        let at = cad_map(own,GeoPoint { x,y })
+        cad_add_box(mut box,cell.ink,at,g.dir)
+        if l.measure { continue }
+        let ink = pen.clone()
+        if cell.color > 0.0 { ink.color = scene_ink(l,cell.color.to_u64()) }
+        let .Some(layout) = cell.layout else { fail drawing_error("Table cell lost its text layout") }
+        parts.push(scene_para(layout,cell.value,at,g.angle,cell.note.height,(0,0.0),m,l,ink,"data-part=\"text\"")?)
+    }
+    if l.measure { return "" }
+    scene_group("$mark data-table=\"\"",parts,l)
+}

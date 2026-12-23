@@ -1,0 +1,211 @@
+namespace tsdraft
+
+priv fn scene_group(mark: str, parts: [str], l: SceneLook) -> str {
+    if parts.len() == 0 { return "<g $mark/>" }
+    let out = "<g $mark>"
+    for part in parts { out.push("\n${l.indent}  "); out.push(part) }
+    out.push("\n${l.indent}</g>")
+    out
+}
+
+priv fn scene_line(m: CadMatrix, l: SceneLook, from: GeoPoint, to: GeoPoint, ink: str, weight: f64, part: str) -> str fails { DrawingError } {
+    let a = scene_xy(m, l, from)
+    let b = scene_xy(m, l, to)
+    "<line x1=\"${coordinate(a.x)?}\" y1=\"${coordinate(a.y)?}\" x2=\"${coordinate(b.x)?}\" y2=\"${coordinate(b.y)?}\" stroke=\"$ink\"${scene_stroke(l, weight)?} data-part=\"$part\"/>"
+}
+
+priv fn scene_round(m: CadMatrix, r: f64) -> (f64, f64, f64) fails { DrawingError } {
+    let e = (m.a+m.d)/2.0
+    let f = (m.a-m.d)/2.0
+    let g = (m.b+m.c)/2.0
+    let h = (m.b-m.c)/2.0
+    let q = js_hypot(e, h)
+    let v = js_hypot(f, g)
+    let rx = r*(q+v)
+    let ry = r*(q-v).abs()
+    let turn = if coordinate(rx)? == coordinate(ry)? { 0.0 } else { (js_atan2(g, f)+js_atan2(h, e))*90.0/std.f64.PI }
+    (rx, ry, turn)
+}
+
+priv fn scene_arc(m: CadMatrix, l: SceneLook, center: GeoPoint, r: f64, start: f64, end: f64, circle: bool) -> str fails { DrawingError } {
+    let (rx, ry, turn) = scene_round(m, r)?
+    let matrix = std.bytes.Bytes.new()
+    for x in [m.a,m.b,m.c,m.d,m.x,m.y] { matrix.push_u64_le(x.to_bits()) }
+    if l.view { matrix.push_u64_le(l.origin.x.to_bits()); matrix.push_u64_le(l.origin.y.to_bits()) }
+    let body = std.bytes.Bytes.new()
+    for x in [center.x, center.y, rx, ry, turn] { body.push_u64_le(x.to_bits()) }
+    if !circle {
+        body.push_u64_le(r.to_bits())
+        for angle in [start, end] {
+            let v = cad_vector(angle*std.f64.PI/180.0)
+            body.push_u64_le(v.x.to_bits())
+            body.push_u64_le(v.y.to_bits())
+        }
+    }
+    svg_round(matrix, body, cad_flag(m.a*m.d >= m.b*m.c, 1), cad_flag(author_turn(end-start) > 180.0, 1))?
+}
+
+priv fn scene_poly(e: std.json.DocNode, m: CadMatrix, l: SceneLook, mut box: GeoBox) -> str fails { DrawingError } {
+    let closed = cad_bool(e, "closed")
+    if cad_num(e, "width") != 0.0 || e.get("widths").is_some() { fail drawing_error("SVG does not support wide polylines") }
+    let pts: Vec<GeoPoint> = []
+    let list = cad_field(e, "points")
+    let it = list.elems()
+    while it.next(list) is .Some(p) {
+        let v = cad_pair(p)
+        cad_include(mut box, v)
+        pts.push(v)
+    }
+    if pts.len() < 2 { fail drawing_error("Invalid polyline") }
+    let bulges = cad_field(e, "bulges")
+    let reader = bulges.elems()
+    let arcs: Vec<f64> = []
+    let curved = false
+    while reader.next(bulges) is .Some(b) {
+        let x = cad_round(b.as_f64() ?? 0.0)
+        if x != 0.0 { curved = true }
+        arcs.push(x)
+    }
+    if !curved {
+        if l.measure { return "" }
+        let tag = if closed { "polygon" } else { "polyline" }
+        return "<$tag points=\"${scene_points(m,l,pts)?}\""
+    }
+    let path = ""
+    let scratch = scene_scratch()
+    cad_polyline(mut scratch,e,false,mut box)?
+    let count = if closed { pts.len() } else { pts.len()-1 }
+    for i in 0..count {
+        let a = cad_rounded(pts[i])
+        let b = cad_rounded(pts[(i+1)%pts.len()])
+        let bulge = arcs.get_cloned(i) ?? 0.0
+        cad_include(mut box, a)
+        cad_include(mut box, b)
+        if l.measure || (a.x == b.x && a.y == b.y) { continue }
+        if path.is_empty() { path.push("M ${scene_pair(m, l, a)?}") }
+        if bulge == 0.0 { path.push(" L ${scene_pair(m, l, b)?}"); continue }
+        let delta = scene_minus(b,a)
+        let radius = js_hypot(delta.x,delta.y)/4.0*(bulge.abs()+1.0/bulge.abs())
+        let (rx, ry, turn) = scene_round(m, radius)?
+        let flag = cad_flag((bulge > 0.0) == (m.a*m.d >= m.b*m.c), 1)
+        let arc = " A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(turn)?} 0 $flag "
+        if bulge.abs() > 1.0 {
+            let mid = GeoPoint { x: (a.x+b.x+delta.y*bulge)/2.0, y: (a.y+b.y-delta.x*bulge)/2.0 }
+            path.push("$arc${scene_pair(m,l,mid)?}")
+        }
+        path.push("$arc${scene_pair(m,l,b)?}")
+    }
+    "<path d=\"$path\""
+}
+
+priv fn scene_dimension(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, at: ScenePlace, index: u64, l: SceneLook,
+    pen: ScenePen, mark: str, mut box: GeoBox) -> str fails { DrawingError } {
+    let .Some(i) = p.picture_index.get_cloned("${at.owner}/$index") else { fail drawing_error("Missing dimension geometry") }
+    let pic = p.pictures[i]
+    box = pic.bounds
+    if l.measure { return "" }
+    let .Some(cursor) = p.dims.get_cloned(author_key(pic.style)) else { fail drawing_error("Missing dimension style") }
+    let s = cursor.next(cad_field(root, "dimensionStyles")) ?? root
+    let ext = cad_dim_weight(s, "extensionLineweight")
+    let dim = cad_dim_weight(s, "dimensionLineweight")
+    if ext < 0.0 { ext = pen.weight }
+    if dim < 0.0 { dim = pen.weight }
+    let m = at.matrix
+    let parts: Vec<str> = []
+    for (a,b) in pic.geometry.extensions { parts.push(scene_line(m,l,a,b,pen.color,ext,"extension-line")?) }
+    for (a,b) in pic.geometry.lines { parts.push(scene_line(m,l,a,b,pen.color,dim,"dimension-line")?) }
+    for (center,r,start,end) in pic.geometry.arcs {
+        let tag = scene_arc(m,l,center,r,start,end,false)?
+        parts.push("$tag stroke=\"${pen.color}\"${scene_stroke(l,dim)?} data-part=\"dimension-line\"/>")
+    }
+    for (a,b) in pic.geometry.leaders { parts.push(scene_line(m,l,a,b,pen.color,dim,"leader")?) }
+    let thin = cad_str(s, "arrowhead") == "oblique"
+    // The DXF block points along the radius. The first outside tick
+    // faces back toward the center when traced as a polygon.
+    let radial = cad_str(e,"kind")
+    let reverse = radial == "radius-dimension" || radial == "diameter-dimension"
+    if reverse && e.get("textFromCenter").is_some() {
+        let diff = scene_minus(cad_rounded(cad_point(e,"point")),cad_rounded(cad_point(e,"center")))
+        reverse = cad_round(cad_num(e,"textFromCenter")) >= js_hypot(diff.x,diff.y)
+    }
+    for original in pic.geometry.arrows {
+        let corners: Vec<GeoPoint> = if reverse && original.len() == 4 { [original[2],original[3],original[0],original[1]] } else { original.clone() }
+        reverse = false
+        if thin { parts.push(scene_line(m,l,corners[0],corners[1],pen.color,dim,"arrowhead")?) }
+        else { parts.push("<polygon points=\"${scene_points(m,l,corners)?}\" fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>") }
+    }
+    let (masked, color) = cad_dim_mask(s)?
+    let caption = ""
+    for t in pic.geometry.labels {
+        if caption.is_empty() { caption = if t.value.starts_with("\\A1;") { t.value[4..t.value.len()].clone() } else { t.value.clone() } }
+        parts.push(scene_para(t.layout,t.value,t.middle,t.rotation,t.height,(color,if masked { 1.25 } else { 0.0 }),m,l,pen,"data-part=\"text\"")?)
+    }
+    scene_group("$mark data-dimension=\"${scene_xml(caption)}\"", parts,l)
+}
+
+priv fn scene_figure(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, l: SceneLook,
+    at: ScenePlace, pen: ScenePen, mark: str, index: u64, mut box: GeoBox) -> str fails { DrawingError } {
+    let m = at.matrix
+    if kind == "text" {
+        let t = cad_text(e, s.plan, cad_str(e,"value"))?
+        return scene_text(t,s.plan,m,l,pen.color,mark,mut box,false)?
+    }
+    if kind == "point" { return scene_point(root,e,m,l,pen,mark,mut box)? }
+    if kind == "wipeout" { return scene_wipeout(root,e,m,l,pen,mark,mut box)? }
+    if kind == "image" || kind == "underlay" { return scene_image(root,e,kind == "underlay",s.plan,m,l,pen,mark,mut box)? }
+    if kind == "table" { return scene_table(root,e,s.plan,m,l,pen,mark,mut box)? }
+    if kind == "hatch" { return scene_hatch(root,e,s.plan,m,l,pen,mark,mut box)? }
+    if kind == "leader" { return scene_leader(root,e,s.plan,m,l,pen,mark,mut box)? }
+    if kind == "paragraph" { return scene_paragraph(e,s.plan,m,l,pen,mark,mut box)? }
+    if kind.ends_with("-dimension") { return scene_dimension(root,e,s.plan,at,index,l,pen,mark,mut box)? }
+    let flat: Vec<GeoPoint> = []
+    let tag = ""
+    if kind == "spline" { tag = scene_spline(e,m,l,s.patterns.contains(pen.line),mut flat,mut box)? }
+    else if kind == "ellipse" { tag = scene_ellipse(e,m,l,s.patterns.contains(pen.line),mut flat,mut box)? }
+    else if kind == "line" {
+        let a = cad_point(e, "from")
+        let b = cad_point(e, "to")
+        cad_include(mut box, a)
+        cad_include(mut box, b)
+        if l.measure { return "" }
+        let from = scene_xy(m,l,a)
+        let to = scene_xy(m,l,b)
+        tag = "<line x1=\"${coordinate(from.x)?}\" y1=\"${coordinate(from.y)?}\" x2=\"${coordinate(to.x)?}\" y2=\"${coordinate(to.y)?}\""
+    } else if kind == "polyline" {
+        tag = scene_poly(e,m,l,mut box)?
+    } else if kind == "arc" || kind == "circle" {
+        let center = cad_point(e, "center")
+        let r = cad_num(e,"radius")
+        cad_include(mut box, GeoPoint { x: center.x-r, y: center.y-r })
+        cad_include(mut box, GeoPoint { x: center.x+r, y: center.y+r })
+        if l.measure { return "" }
+        tag = scene_arc(m,l,center,r,cad_num(e,"startAngle"),cad_num(e,"endAngle"),kind == "circle")?
+    } else { fail drawing_error("Unsupported SVG entity $kind") }
+    if l.measure { return "" }
+    let solid = "$tag stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} $mark/>"
+    if s.patterns.contains(pen.line) { return scene_dashed(root,e,kind,s,m,l,pen,mark,solid,flat)? }
+    solid
+}
+
+priv fn scene_scratch() -> CadFile {
+    CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(), claimed: std.BTreeSet.new(), seed: 7 }
+}
+
+priv fn scene_minus(a: GeoPoint, b: GeoPoint) -> GeoPoint { GeoPoint { x: a.x-b.x, y: a.y-b.y } }
+
+priv fn scene_compose(m: CadMatrix, n: CadMatrix) -> CadMatrix {
+    let origin = cad_map(m, GeoPoint { x: n.x, y: n.y })
+    CadMatrix { a: m.a*n.a + m.c*n.b, b: m.b*n.a + m.d*n.b, c: m.a*n.c + m.c*n.d, d: m.b*n.c + m.d*n.d,
+        x: origin.x, y: origin.y }
+}
+
+priv fn scene_corners(m: CadMatrix, box: GeoBox, mut into: GeoBox) fails { DrawingError } {
+    if box.low.x > box.high.x { return }
+    for x in [box.low.x, box.high.x] {
+        for y in [box.low.y, box.high.y] {
+            let p = cad_map(m, GeoPoint { x, y })
+            if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("SVG insert transform overflow") }
+            cad_include(mut into,p)
+        }
+    }
+}

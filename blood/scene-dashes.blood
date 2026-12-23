@@ -1,0 +1,273 @@
+namespace tsdraft
+
+priv struct SceneDashes {
+    priv runs: Vec<f64> = []
+    priv lead: f64 = 0.0
+    priv trail: f64 = 0.0
+    priv total: f64 = 0.0
+    priv dot: bool = false
+    priv scale: f64
+    priv first: u64
+}
+
+// Merge adjacent runs of the same sign. A dash split over the period
+// boundary straddles the origin, so keep both halves for end fitting.
+priv fn scene_dashes(values: [f64], scale: f64) -> SceneDashes {
+    let first: u64 = 0
+    while first < values.len() && values[first] < 0.0 { first += 1 }
+    let p = SceneDashes { scale, first }
+    if first == values.len() || !scale.is_finite() || scale <= 0.0 { return p }
+    p.lead = values[first]*scale
+    for i in 0..values.len() {
+        let v = values[(first+i)%values.len()]
+        let n = p.runs.len()
+        if (v < 0.0) == (n%2 == 0) { p.runs[n-1] += v.abs() }
+        else { p.runs.push(v.abs()) }
+    }
+    if p.runs.len() < 2 { return p }
+    if p.runs.len()%2 == 1 {
+        let trail = p.runs.pop() ?? 0.0
+        p.trail = trail*scale
+        p.runs[0] += trail
+    }
+    for i in 0..p.runs.len() {
+        p.runs[i] *= scale
+        if i%2 == 0 && p.runs[i] == 0.0 { p.dot = true }
+        p.total += p.runs[i]
+    }
+    p
+}
+
+priv fn scene_cut(p: SceneDashes, length: f64, closed: bool) -> Vec<GeoPoint> fails { DrawingError } {
+    let spans: Vec<GeoPoint> = []
+    if length/p.total > 10000.0 || length <= 0.0 { return spans }
+    if length < p.total*(1.0-1e-9) && !closed { return [GeoPoint { x: 0.0, y: length }] }
+    let count = (length/p.total).round()
+    if closed && count == 0.0 { return spans }
+    let stretch = if closed { length/(count*p.total) } else { 1.0 }
+    let first = p.runs[0]*stretch
+    let after = first-p.trail*stretch-p.lead*stretch
+    let pos = -p.trail*stretch
+    let last = length
+    let i: u64 = 0
+    if !closed {
+        let end = (length+p.lead-(length/p.total+1e-9).floor()*p.total)/2.0
+        spans.push(GeoPoint { x: 0.0, y: if first == 0.0 { 0.0 } else { end+after } })
+        pos = end+after
+        last = length-end
+        i = 1
+    }
+    let stop = last-p.total*stretch*1e-9
+    let work: u64 = 0
+    while pos < stop {
+        let end = pos+p.runs[i]*stretch
+        if i%2 == 0 { spans.push(GeoPoint { x: pos.max(0.0), y: end.min(last) }) }
+        pos = end
+        i = (i+1)%p.runs.len()
+        work += 1
+        if work > 1000000 { fail drawing_error("SVG linetype exceeds dash limit") }
+    }
+    if !closed { spans.push(GeoPoint { x: if first == 0.0 { length } else { last }, y: length }) }
+    spans
+}
+
+priv fn scene_gauge(m: CadMatrix, d: GeoPoint, length: f64) -> f64 {
+    let g = js_hypot(m.a*d.x+m.c*d.y,m.b*d.x+m.d*d.y)/(length*(m.a*m.d-m.b*m.c).abs().sqrt())
+    if g.is_finite() && g > 0.0 && (g-1.0).abs() > 1e-9 { g } else { 1.0 }
+}
+
+priv fn scene_dash_round(mut path: str, p: SceneDashes, m: CadMatrix, l: SceneLook, center: GeoPoint, radius: f64,
+    start: f64, sweep: f64, closed: bool) fails { DrawingError } {
+    let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
+    let chord = (if l.unit == 0.01 { 25.4 } else { 1.0 })/1200.0/l.scale/shrink
+    let most = if chord > 0.0 && chord < radius { 2.0*(1.0-chord/radius).acos() } else { std.f64.PI }
+    let step = most.min(2.0*std.f64.PI/32.0)
+    let count = (sweep.abs()/step-1e-9).ceil().min(10000.0).max(1.0)
+    let length = 2.0*radius*count*js_sin(sweep.abs()/(2.0*count))
+    if length <= 0.0 || (closed && length < p.total) { return }
+    let k = radius*sweep.abs()/length
+    let (rx,ry,angle) = scene_round(m,radius)?
+    let flag = cad_flag((sweep > 0.0) == (m.a*m.d >= m.b*m.c),1)
+    let arc = "A ${coordinate(rx)?} ${coordinate(ry)?} ${coordinate(angle)?}"
+    let way: f64 = if sweep < 0.0 { -1.0 } else { 1.0 }
+    for span in scene_cut(p,length,closed)? {
+        let from = span.x*k
+        let to = span.y*k
+        let a = scene_pair(m,l,cad_shift(center,cad_vector(start+way*from/radius),radius))?
+        let b = scene_pair(m,l,cad_shift(center,cad_vector(start+way*to/radius),radius))?
+        if !path.is_empty() { path.push(" ") }
+        let large = cad_flag((to-from)/radius > std.f64.PI,1)
+        if from == to { path.push("M $a L $b") }
+        else if large == 1 && a == b {
+            let mid = scene_pair(m,l,cad_shift(center,cad_vector(start+way*(from+to)/2.0/radius),radius))?
+            path.push("M $a $arc 0 $flag $mid $arc 0 $flag $b")
+        } else { path.push("M $a $arc $large $flag $b") }
+    }
+}
+
+priv fn scene_step(ends: [f64], t: f64, flat: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = ends.len()-2
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if ends[mid+1] < t || (flat && ends[mid+1] == t) { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn scene_marked(mut letters: Vec<str>, root: std.json.DocNode, p: SceneDashes, values: [f64], s: Scene,
+    m: CadMatrix, l: SceneLook, pen: ScenePen, pts: [GeoPoint], ends: [f64], closed: bool) fails { DrawingError } {
+    let length = ends[ends.len()-1]
+    if length < p.total*(1.0-1e-9) || length/p.total > 10000.0 { return }
+    let types = cad_field(root,"linetypes")
+    let names = types.elems()
+    while names.next(types) is .Some(line) {
+        if author_key(cad_str(line,"name")) != pen.line { continue }
+        let marks = cad_field(line,"marks")
+        if !marks.is_array() { return }
+        let count = if closed { (length/p.total).round() } else { (length/p.total+1e-9).floor() }
+        if count <= 0.0 { return }
+        let start = if closed { 0.0 } else { (length+p.lead-count*p.total)/2.0-p.lead }
+        let stretch = if closed { length/(count*p.total) } else { 1.0 }
+        for repeat in 0..=count.to_u64() {
+            let it = marks.elems()
+            while it.next(marks) is .Some(mark) {
+                if mark.get("text").is_none() { continue }
+                let after = cad_num(mark,"after")
+                if after < 0.0 || after >= values.len().to_f64() { fail drawing_error("Invalid SVG linetype mark") }
+                let last = after.to_u64() == (p.first+values.len()-1)%values.len()
+                if repeat == count.to_u64() && (closed || !last) { continue }
+                if closed && last && repeat+1 == count.to_u64() { continue }
+                let shift = 0.0
+                let end = 0.0
+                let total = 0.0
+                for j in 0..values.len() {
+                    total += values[j].abs()
+                    if j < p.first { shift = total }
+                    if j == after.to_u64() { end = total }
+                }
+                let spot = if last { p.total } else { (((end-shift)%total+total)%total)*p.scale }
+                let distance = if repeat == count.to_u64() { length } else { (start+repeat.to_f64()*p.total+spot)*stretch }
+                let i = scene_step(ends,distance,false)
+                let a = pts[i]
+                let delta = scene_minus(pts[i+1],a)
+                let size = js_hypot(delta.x,delta.y)
+                let dir = GeoPoint { x: delta.x/size, y: delta.y/size }
+                let here = cad_map(m,cad_shift(a,dir,(distance-ends[i])/scene_gauge(m,delta,size)))
+                let dx = m.a*dir.x+m.c*dir.y
+                let dy = m.b*dir.x+m.d*dir.y
+                let mag = js_hypot(dx,dy)
+                if mag == 0.0 { continue }
+                let u = dx/mag
+                let v = dy/mag
+                let offset = cad_point(mark,"offset")
+                let x = here.x+(offset.x*u-offset.y*v)*l.dash
+                let y = here.y+(offset.x*v+offset.y*u)*l.dash
+                let orient = cad_str(mark,"orient")
+                let rotation = cad_num(mark,"rotation")+(if orient == "absolute" { 0.0 } else { js_atan2(v,u)*180.0/std.f64.PI })
+                let style = cad_style(s.plan,cad_str(mark,"style","Standard"))?
+                let height = cad_num(mark,"height")*l.dash
+                let text = CadText { at: GeoPoint { x,y }, value: cad_str(mark,"text"), height, angle: rotation, style,
+                    width: 1.0, slant: 0.0, align: 0, vertical: 0 }
+                let box = cad_empty()
+                let plain = ScenePlace {}
+                letters.push(scene_text(text,s.plan,plain.matrix,l,pen.color,"",mut box)?)
+            }
+        }
+        return
+    }
+}
+
+priv fn scene_course(mut path: str, p: SceneDashes, pts: [GeoPoint], ends: [f64], closed: bool, flat: bool,
+    m: CadMatrix, l: SceneLook) fails { DrawingError } {
+    let length = ends[ends.len()-1]
+    if closed && flat && length < p.total { return }
+    for span in scene_cut(p,length,closed)? {
+        let i = scene_step(ends,span.x,flat)
+        let j = scene_step(ends,span.y,flat)
+        let first = pts[i]
+        let a = cad_shift(first,scene_minus(pts[i+1],first),(span.x-ends[i])/(ends[i+1]-ends[i]))
+        let last = pts[j]
+        let b = cad_shift(last,scene_minus(pts[j+1],last),(span.y-ends[j])/(ends[j+1]-ends[j]))
+        if !path.is_empty() { path.push(" ") }
+        path.push("M ${scene_pair(m,l,a)?}")
+        for k in i..j { path.push(" L ${scene_pair(m,l,pts[k+1])?}") }
+        path.push(" L ${scene_pair(m,l,b)?}")
+    }
+}
+
+priv fn scene_dashed(root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, m: CadMatrix, l: SceneLook,
+    pen: ScenePen, mark: str, solid: str, flat: [GeoPoint]) -> str fails { DrawingError } {
+    let .Some(values) = s.patterns.get_view(pen.line) else { return solid.clone() }
+    let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
+    let p = scene_dashes(values.view_of(),l.dash/shrink)
+    if p.total <= 0.0 { return solid.clone() }
+    let path = ""
+    let letters: Vec<str> = []
+    if kind == "arc" || kind == "circle" {
+        let start = cad_num(e,"startAngle")
+        let sweep = if kind == "circle" { 360.0 } else { author_turn(cad_num(e,"endAngle")-start) }
+        scene_dash_round(mut path,p,m,l,cad_point(e,"center"),cad_num(e,"radius"),start*std.f64.PI/180.0,
+            sweep*std.f64.PI/180.0,kind == "circle")?
+    } else {
+        let pts: Vec<GeoPoint> = []
+        let closed = cad_bool(e,"closed") || (kind == "ellipse" && e.get("startParameter").is_none())
+        let continuous = cad_bool(e,"linetypeGeneration")
+        if flat.len() > 0 { for pt in flat { pts.push(pt) } }
+        else if kind == "line" { pts.push(cad_point(e,"from")); pts.push(cad_point(e,"to")) }
+        else {
+            if e.get("bulges").is_some() { fail drawing_error("SVG does not support dashed bulged sides") }
+            let list = cad_field(e,"points")
+            let it = list.elems()
+            while it.next(list) is .Some(v) { pts.push(cad_pair(v)) }
+            if closed && pts.len() > 0 {
+                let first = pts[0]
+                if continuous && pts.len() > 1 {
+                    let second = pts[1]
+                    for i in 1..pts.len() { let next = pts[i]; pts[i-1] = next }
+                    let last = pts.len()-1
+                    pts[last] = first
+                    pts.push(second)
+                } else { pts.push(first) }
+            }
+        }
+        let ends: Vec<f64> = [0.0]
+        let clean: Vec<GeoPoint> = []
+        if pts.len() < 2 { return solid.clone() }
+        clean.push(pts[0])
+        let length = 0.0
+        for j in 1..pts.len() {
+            let a = pts[j-1]
+            let b = pts[j]
+            let d = scene_minus(b,a)
+            let size = js_hypot(d.x,d.y)
+            if size == 0.0 { continue }
+            let gauge = scene_gauge(m,d,size)
+            let distance = size*gauge
+            if continuous || flat.len() > 0 {
+                length += distance
+                ends.push(length)
+                clean.push(b)
+            } else {
+                if size/p.total > 10000.0 { return solid.clone() }
+                for span in scene_cut(p,distance,false)? {
+                    let x = GeoPoint { x: a.x+d.x*span.x/gauge/size,y: a.y+d.y*span.x/gauge/size }
+                    let y = GeoPoint { x: a.x+d.x*span.y/gauge/size,y: a.y+d.y*span.y/gauge/size }
+                    scene_path_line(mut path,m,l,x,y)?
+                }
+                scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,[a,b],[0.0,distance],false)?
+            }
+        }
+        if ends.len() > 1 {
+            scene_course(mut path,p,clean,ends,closed,flat.len() > 0,m,l)?
+            if continuous { scene_marked(mut letters,root,p,values.view_of(),s,m,l,pen,clean,ends,closed)? }
+        }
+    }
+    if path.is_empty() { return solid.clone() }
+    let cap = if p.dot { " stroke-linecap=\"round\"" } else { "" }
+    let tag = "<path d=\"$path\"$cap stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?}"
+    if letters.is_empty() { return "$tag $mark/>" }
+    let parts: Vec<str> = ["$tag/>"]
+    for letter in letters { parts.push(letter.clone()) }
+    scene_group(mark,parts,l)
+}
