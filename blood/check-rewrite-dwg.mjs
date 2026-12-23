@@ -63,6 +63,12 @@ try {
   const { read, edit, compare } = await fixture(input);
   const [poly, circle, text] = read.model.entities.map((e) => e.handle);
   compare("workshop unchanged", undefined, path);
+  compare("workshop block with arc", (q) =>
+    q.model((m) => {
+      m.block("Marker", {}, () => m.arc([0, 0], 3, 15, 78));
+      m.insert("Marker", [4, 5]);
+    }),
+  );
   compare("erase", (q) => q.erase(circle));
   compare("move", (q) => q.move([circle, text, poly], { by: [12, -7] }));
   compare("rotate and scale", (q) =>

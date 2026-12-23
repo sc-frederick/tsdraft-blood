@@ -368,14 +368,7 @@ async function job(format, editor, bytes) {
   const blocks = addedBlocks(read, editedRead(read, added));
   assert.equal(blocks.length, 1);
 
-  // The native DWG writer cannot create block definitions yet. A proof
-  // can still read the exact copy produced by the reference editor.
-  if (format === "dwg") reject(added, /Unsupported DWG edit field blocks/);
-
-  const marked =
-    format === "dwg"
-      ? editor.edit(bytes, added, read)
-      : await compareWrite("job-" + format, editor, bytes, read, added);
+  const marked = await compareWrite("job-" + format, editor, bytes, read, added);
 
   await sheetRead(format, marked, added, blocks);
 }

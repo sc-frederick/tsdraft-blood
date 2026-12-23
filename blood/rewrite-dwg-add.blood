@@ -11,8 +11,9 @@ priv fn rw_dwg_mark_text(mut b:std.bytes.Bytes,code:u8,text:str) fails { Drawing
     for u in units { b.push_u16_le(u) }
 }
 
-priv fn rw_dwg_mark_data(name:str,id:str,key:u64,plain:str) -> std.bytes.Bytes fails { DrawingError } {
-    let hash=std.enc.hex_str_in(std.crypto.sha256(plain),.Lower)
+priv fn rw_dwg_mark_data(name:str,id:str,key:u64,plain:str,digest:bool=false) -> std.bytes.Bytes fails { DrawingError } {
+    let hash=if digest { plain.clone() } else { std.enc.hex_str_in(std.crypto.sha256(plain),.Lower) }
+    if hash.len()<32 { fail drawing_error("Incomplete DWG mark digest") }
     let mark=std.bytes.Bytes.new()
     for text in ["1",name.clone(),id.clone(),std.text.fmt_hex_u64_upper(key,1),hash[0..32].clone()] {
         rw_dwg_mark_text(mut mark,0,text)?
@@ -20,8 +21,8 @@ priv fn rw_dwg_mark_data(name:str,id:str,key:u64,plain:str) -> std.bytes.Bytes f
     mark
 }
 
-priv fn rw_dwg_mark(name:str,id:str,key:u64,app:u64,plain:str) -> Vec<u8> fails { DrawingError } {
-    let mark=rw_dwg_mark_data(name,id,key,plain)?
+priv fn rw_dwg_mark(name:str,id:str,key:u64,app:u64,plain:str,digest:bool=false) -> Vec<u8> fails { DrawingError } {
+    let mark=rw_dwg_mark_data(name,id,key,plain,digest)?
     let out=std.bytes.Bytes.new()
     out.push_u32_le(mark.len().to_u32())
     rw_dwg_ref(mut out,5,rw_dwg_key(app))
@@ -251,62 +252,64 @@ priv fn rw_dwg_new_entity(mut ed:RwDwgEdit,c:DwgContainer,db:DwDb,node:std.json.
     rw_dwg_encoded(rec)?
 }
 
+priv fn rw_dwg_unique_id(node:std.json.DocNode,layout:str,index:u64,mut ids:std.BTreeMap<str,bool>) -> str fails { DrawingError } {
+    let id=rw_dwg_id(node,layout,index)?
+    if node.get("id").is_some() {
+        if id.len()>64 { fail drawing_error("DWG addition id exceeds 64 characters") }
+        for i in 0..id.len() {
+            let b=id.byte(i)
+            if !(b>='0' && b<='9') && !((b|32)>='a' && (b|32)<='z') && b!='_' && b!='.' && b!='-' { fail drawing_error("Invalid DWG addition id") }
+        }
+    }
+    if id.is_empty() || ids.contains(id.ascii_upper_str()) { fail drawing_error("Invalid or duplicate DWG addition id") }
+    ids.insert(id.ascii_upper_str(),true)
+    id
+}
+
 priv fn rw_dwg_space(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,items:std.json.DocNode,name:str,layout:str,app:u64,layers:std.BTreeMap<str,RwDwgLayer>,
     mut record:std.bytes.Bytes,mut ids:std.BTreeMap<str,bool>) fails { DrawingError } {
     if items.len()==0 { return }
-    let model=layout.is_empty()
-    let space=if model { rw_dwg_named(db,"BLOCK_RECORD","*Model_Space")? } else {
-        let sheet=db.records[rw_dwg_named(db,"LAYOUT",layout)?]
-        db.lookup(sheet.n("blockRecord"))?
-    }
+    let (space,mode)=rw_dwg_target(db,layout)?
     let owner=db.records[space].n("handle")
-    if !model && !db.records[space].s("name").ascii_upper_str().starts_with("*PAPER_SPACE") { fail drawing_error("Invalid paper-space block") }
-    let mode=if model { 2.0 } else if owner==db.variable("paperSpaceBlock") { 1.0 } else { 0.0 }
     let parent=rw_dwg_touch(mut ed,db,c,space)?
     let it=items.elems()
     let index=0u64
     while it.next(items) is .Some(node) {
-        let id=rw_dwg_id(node,layout,index)?
-        if node.get("id").is_some() {
-            if id.len()>64 { fail drawing_error("DWG addition id exceeds 64 characters") }
-            for i in 0..id.len() {
-                let b=id.byte(i)
-                if !(b>='0' && b<='9') && !((b|32)>='a' && (b|32)<='z') && b!='_' && b!='.' && b!='-' { fail drawing_error("Invalid DWG addition id") }
-            }
-        }
-        if id.is_empty() || ids.contains(id.ascii_upper_str()) { fail drawing_error("Invalid or duplicate DWG addition id") }
-        ids.insert(id.ascii_upper_str(),true)
+        let id=rw_dwg_unique_id(node,layout,index,mut ids)?
         let reused=ed.reuse.get_cloned(id.ascii_upper_str())
         let handle=reused ?? ed.seed
         if !reused.is_some() { ed.seed+=1 }
         let bytes=rw_dwg_new_entity(mut ed,c,db,node,handle,name,id,app,mode,owner,layers)?
         ed.added.push(RwDwgAdded { handle,bytes })
         if !reused.is_some() { rw_dwg_append(mut ed.touched[parent].value,"ownedEntities","ownedCount",handle,3)? }
-        rw_dwg_mark_text(mut record,1,id)?
-        rw_dwg_mark_text(mut record,2,std.text.fmt_hex_u64_upper(handle,1))?
+        rw_dwg_listing(mut record,id,handle)?
         index+=1
     }
 }
 
-priv fn rw_dwg_add(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode,add:std.json.DocNode,replace:bool) fails { DrawingError } {
+priv fn rw_dwg_add(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode,add:std.json.DocNode,replace:bool,source:str) fails { DrawingError } {
     let model=add.get("model") ?? fail drawing_error("Missing DWG addition list")
     let layouts=add.get("layouts") ?? fail drawing_error("Missing layout additions")
     let defs=add.get("definitions") ?? fail drawing_error("Missing DWG definitions")
-    rw_dwg_keys(defs,["layers"])?
+    rw_dwg_keys(defs,["layers","blocks"])?
     let layer_count=if defs.get("layers") is .Some(list) { list.len() } else { 0u64 }
     if layer_count>256 { fail drawing_error("Too many DWG addition layers") }
     let count=model.len()
     let sheets=layouts.fields()
     while sheets.next(layouts) is .Some(sheet) { count+=sheet.value.len() }
-    if count==0 && layer_count==0 {
+    if count==0 && layer_count==0 && source.is_empty() {
         if replace { rw_dwg_clear(mut ed,db,c,root)? }
         return
     }
     if count>4096 { fail drawing_error("Too many DWG additions") }
     let name=rw_dwg_str(root,"name")?
     if ed.reuse.len()>count { fail drawing_error("Invalid DWG reuse count") }
-    let layer_start=ed.seed+count-ed.reuse.len()
-    let order=rw_dwg_layer_order(defs,model,layouts)?
+    let lib=RwDwgLibrary { work:RwDxfWork { next:0 } }
+    let order=if source.is_empty() { rw_dwg_layer_order(defs,model,layouts)? } else {
+        let read=read_document(source)?
+        rw_dwg_library(mut ed,db,root,read.root(),defs,model,layouts,mut lib)?
+    }
+    let layer_start=if source.is_empty() { ed.seed+count-ed.reuse.len() } else { ed.seed }
     let layers=rw_dwg_layers(db,defs,layer_start,order)?
     let after=layer_start+layer_count
     let old=dw_edit_link(db,db.edit_dict,name)?
@@ -320,20 +323,24 @@ priv fn rw_dwg_add(mut ed:RwDwgEdit,db:DwDb,c:DwgContainer,root:std.json.DocNode
     if next>=1u64<<54 { fail drawing_error("DWG handles exhausted") }
     let record=std.bytes.Bytes.new()
     record.push_bytes(b"\x46\x00\x01\x00")
-    let ids:std.BTreeMap<str,bool> = std.BTreeMap.new()
-    rw_dwg_space(mut ed,db,c,model,name,"",app,layers,mut record,mut ids)?
-    let index=0u64
-    let space=0u64
-    rw_dwg_new_layers(mut ed,db,c,defs,name,app,mut record,layer_start,order,space,mut index)?
-    let it=layouts.fields()
-    while it.next(layouts) is .Some(sheet) {
-        let layout=sheet.key_str()
-        if layout.is_empty() { fail drawing_error("Missing addition layout") }
-        rw_dwg_space(mut ed,db,c,sheet.value,name,layout,app,layers,mut record,mut ids)?
-        space+=1
+    if source.is_empty() {
+        let ids:std.BTreeMap<str,bool> = std.BTreeMap.new()
+        rw_dwg_space(mut ed,db,c,model,name,"",app,layers,mut record,mut ids)?
+        let index=0u64
+        let space=0u64
         rw_dwg_new_layers(mut ed,db,c,defs,name,app,mut record,layer_start,order,space,mut index)?
+        let it=layouts.fields()
+        while it.next(layouts) is .Some(sheet) {
+            let layout=sheet.key_str()
+            if layout.is_empty() { fail drawing_error("Missing addition layout") }
+            rw_dwg_space(mut ed,db,c,sheet.value,name,layout,app,layers,mut record,mut ids)?
+            space+=1
+            rw_dwg_new_layers(mut ed,db,c,defs,name,app,mut record,layer_start,order,space,mut index)?
+        }
+        if ed.seed!=layer_start || index!=layer_count { fail drawing_error("Inconsistent DWG additions") }
+    } else {
+        rw_dwg_blocks(mut ed,db,c,mut lib,layers,defs,name,app,mut record,order)?
     }
-    if ed.seed!=layer_start || index!=layer_count { fail drawing_error("Inconsistent DWG additions") }
     if db.edit_app==0.0 { rw_dwg_register(mut ed,db,c,app)? }
     if db.edit_dict==0.0 { rw_dwg_dictionary(mut ed,db,c,name,dict,xrec)? }
     else if old==0.0 {
