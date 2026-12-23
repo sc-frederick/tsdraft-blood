@@ -47,8 +47,10 @@ if [ -x dist/resvg ]; then
     node check-write-job.mjs dist/tsdraft-blood
     node check-write-job-parity.mjs dist/tsdraft-blood
     node check-write-update.mjs dist/tsdraft-blood
+    node check-write-cli.mjs dist/tsdraft-blood
 fi
 node check-write-races.mjs dist/tsdraft-blood
+node check-write-place.mjs dist/tsdraft-blood
 node check-cli-render-xrefs.mjs dist/tsdraft-blood
 blood build tsdraft.project_media_check.main --dev -o dist/project-media-check
 node check-cli-project-media.mjs dist/project-media-check

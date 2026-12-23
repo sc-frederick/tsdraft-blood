@@ -154,6 +154,38 @@ untouched records. It refuses additions on omitted layouts, existing
 destinations, and edits that require external sheet or workbook checks.
 For a saved JSON plan, only the command line selects the source file.
 
+### Run a project’s edit programs
+
+Run `write` with one or more trusted TypeScript or JavaScript edit programs.
+The command uses the same module host as `render --input edit-module`. Install
+Node and keep the renderer beside the command. Only run programs you trust.
+For a JSON drawing, `write drawing.json` still writes DXF to stdout.
+
+```sh
+"$cli" write job/revise.ts job/host.ts --root plans --out revisions/r2
+"$cli" write job/revise.ts --in-place --out revisions/proofs
+```
+
+The first form writes checked copies, rendered sheets and a record for
+subsequent writes. The default root is the deepest folder containing all
+sources and named sheets. Output defaults to `out` under the common folder
+of the edit programs. Use `--timeout MS` to change the five-minute job limit.
+The JSON result gives the resolved `root`, `out` and a `files` entry for each
+program. A refusal exits with status 2. Blood checks the whole job before
+publishing any copy. The npm command can still publish independent copies
+when a different edit fails. Use npm for custom `--reader` packages.
+
+**With `--in-place` the command replaces the original drawings.** For each
+file it moves the previous version to a sibling `.bak` with the same stem,
+replacing an older backup. The edited drawing keeps the source permissions.
+The output folder holds the proofs and their record. A CAD lock, read-only
+file, link, stale edit or shared backup name blocks replacement. If a later
+check fails, the writer tries to put every source and older backup back.
+If another process changed a file during rollback, keep the private
+`.tsdraft-place-*.lock` folders and use the reported recovery journal.
+The journal identifies the source, backup, staging slot and prior hashes.
+Each rename is atomic. A multi-file write can be interrupted between renames.
+
 ### Write a project and check its changed sheets
 
 Use `write-job` for edits that share drawings, sheets, or workbook reviews.
@@ -183,7 +215,7 @@ The default timeout is 120 seconds for the job. Use `--timeout MS` to set
 a limit from 1 to 600000 ms. A failed check, changed input, or conflicting
 destination leaves the new set unpublished. Publication uses an exclusive
 directory rename on Linux or macOS. The limits are 256 edits, 4096 output
-files and 512 MiB of output. Use the npm writer for in-place updates.
+files and 512 MiB of output. Only `write` accepts `--in-place`.
 
 To revise **an existing output directory**, add `--update`. Keep the original
 project as input. The writer checks the record against each file it would

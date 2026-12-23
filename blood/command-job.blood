@@ -37,6 +37,8 @@ priv struct JobBundle {
     output_left: u64 = 536870912
     report_left: u64 = DRAWING_JSON_LIMIT
     work: u64 = 100000
+    current: str = ""
+    placements: JobPlacements = JobPlacements {}
     repaths: bool = false
 }
 
@@ -90,10 +92,16 @@ priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
     let log = ""
     let text = if source.is_empty() {
         let run = RenderRequest { file:path.clone(), program:"edit-module",kind:"read",job:true,
-            project:req.root.clone(),project_xrefs:true,timeout_ms:req.timeout.to_f64() }
+            project:req.project.clone(),job_auto:req.infer,project_xrefs:true,timeout_ms:req.timeout.to_f64() }
         let files = RenderQueue {}
         dev_files_record(mut files.sources,path,dev_version(path))?
-        let _ = edit_module(req.started,path,run,mut files)?
+        let _ = edit_module(req.started,path,run,mut files) catch {
+            DrawingError { message } => {
+                job.current = move files.defaults.source
+                fail drawing_error(message)
+            }
+            std.sys.IoError { kind,path } => fail std.sys.IoError { kind,path }
+        }
         dev_files_include(mut job.watched,move files.sources)?
         source = move files.defaults.source
         log = move files.defaults.log
@@ -103,7 +111,9 @@ priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
         std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected a UTF-8 edit plan: $path")
     }
     let edit = edit_document(text)?
-    job_cad(req.root,source)?
+    job.current = source.clone()
+    let bound = if req.infer { "/" } else { req.root.clone() }
+    job_cad(bound,source)?
     if module_source(path,edit.root())? != source { fail drawing_error("The edit names a different source than $source") }
     if job.changed.contains(source) { fail drawing_error("Two edits name the same source: $source") }
     let original = job_load(source,DRAWING_JSON_LIMIT,mut job.watched)?
@@ -115,7 +125,7 @@ priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
         fail drawing_error("A job that gives an xref a new path holds only edits that give new paths: put the new paths in a job of their own, and the other edits in another")
     }
     job.repaths = repath
-    let warnings = write_locks(source)
+    let warnings = if req.in_place { [] } else { write_locks(source) }
     let result = if repath {
         job_repath(req,source,original,edit,dwg,mut warnings,mut job.watched)?
     } else { job_edit(original,edit,dwg)? }
@@ -129,13 +139,14 @@ priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
     let item = JobEdit { entry:path.clone(),source:source.clone(),relative,text:text.clone(),answers,
         diagnostics:move result.diagnostics,checks:move result.checks,sha256:move result.sha256,
         plan:move result.plan,warnings,log }
-    if !repath { job_sheets(mut job,mut item,edit.root(),parent,req.root)? }
+    if !repath { job_sheets(mut job,mut item,edit.root(),parent,bound)? }
     job.changed.insert(source.clone(),job.edits.len())
     job.edits.push(move item)
     job.copies.push(JobCopy { source,data:move result.written })
+    job.current = ""
 }
 
-priv fn job_report(req: JobRequest, item: JobEdit, hosts: [JobHost], mut left: u64) -> str fails { DrawingError } {
+priv fn job_report(req: JobRequest, item: JobEdit, hosts: [JobHost], mut left: u64) -> str needs { std.sys.Clock } fails { DrawingError } {
     let reports: Vec<str> = []
     let frames: Vec<str> = []
     let warnings: Vec<str> = []
@@ -162,11 +173,18 @@ priv fn job_report(req: JobRequest, item: JobEdit, hosts: [JobHost], mut left: u
     let row = DxJson {}
     row.text("edit",item.entry)
     row.text("source",item.source)
-    row.text("copy",std.path.join(req.out,item.relative))
-    row.text("sha256",item.sha256)
-    row.text("plan",item.plan)
+    if req.in_place {
+        row.text("copy",item.source)
+        row.text("backup",ji_backup(item.source))
+    } else { row.text("copy",std.path.join(req.out,item.relative)) }
     row.flag("written",true)
-    row.optional("log",item.log)
+    if req.cli {
+        row.num("ms",render_elapsed(req.started).floor())
+    } else {
+        row.text("sha256",item.sha256)
+        row.text("plan",item.plan)
+        row.optional("log",item.log)
+    }
     row.array("warnings",warnings)
     if item.diagnostics != "[]" { row.put("diagnostics",item.diagnostics) }
     if cad_count(result.root(),"workbooks")>0 { row.put("workbooks",rp_raw(result.root(),"workbooks")) }

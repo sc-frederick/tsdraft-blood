@@ -33,7 +33,7 @@ priv fn ju_confirm(dir: std.os.DirFd, stage: std.os.DirFd, row: JobChange)
 }
 
 priv fn ju_apply(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, stage: std.os.DirFd, lock: std.sys.Stat,
-    state: JobUpdate, sources: DevFiles, files: [JobArtifact], mut rows: Vec<JobChange>, mut made: Vec<JobFolder>)
+    state: JobUpdate, mut sources: DevFiles, files: [JobArtifact], mut rows: Vec<JobChange>, mut made: Vec<JobFolder>, mut places: JobPlacements)
     needs { std.sys.Fs,std.sys.Clock,std.os.Libc,JobRename } fails { std.os.Errno,DrawingError,std.sys.IoError } {
     for i in 0..rows.len() {
         if rows[i].index is .Some(index) {
@@ -46,11 +46,30 @@ priv fn ju_apply(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, stage: 
         rows[i].parent = .Some(job_id(parent)?)
         if ju_stat(parent,rows[i].leaf)?!=rows[i].prior { fail ju_changed(rows[i].path) }
     }
+    for i in 0..places.rows.len() {
+        places.attempt = .Some(i)
+        ji_stage(root,mut places.rows[i],places.files)?
+    }
+    places.attempt = .None
     ju_current(req,root,dir,lock,state,sources)?
     let last = rows.len()-1
     for i in 0..last { ju_install(dir,stage,mut rows[i])? }
     for i in 0..last { ju_confirm(dir,stage,rows[i])? }
     ju_current(req,root,dir,lock,state,sources)?
+    if !places.rows.is_empty() {
+        for i in 0..places.rows.len() {
+            let _ = job_timeout(req)?
+            places.attempt = .Some(i)
+            ji_install(root,mut places.rows[i])?
+        }
+        for i in 0..places.rows.len() {
+            places.attempt = .Some(i)
+            ji_check(root,places.rows[i],mut sources)?
+        }
+        places.attempt = .None
+        for i in 0..last { ju_confirm(dir,stage,rows[i])? }
+        ju_current(req,root,dir,lock,state,sources)?
+    }
     ju_install(dir,stage,mut rows[last])?
     ju_confirm(dir,stage,rows[last])?
 }
@@ -94,11 +113,11 @@ priv fn ju_restore(dir: std.os.DirFd, stage: std.os.DirFd, rows: [JobChange], ma
     ok
 }
 
-priv fn ju_publish(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, state: JobUpdate, sources: DevFiles, files: [JobArtifact], plan: CliRecordPlan)
+priv fn ju_publish(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, state: JobUpdate, mut sources: DevFiles, files: [JobArtifact], plan: CliRecordPlan, mut places: JobPlacements)
     needs { std.sys.Fs,std.sys.Clock,std.os.Libc,JobRename } fails { std.os.Errno,DrawingError,std.sys.IoError } {
     if job_id(dir)?!=state.id || ju_stat(dir,RECORD_NAME)?!=state.record { fail ju_changed(req.out) }
     let rows = ju_changes(req,state,files,plan)?
-    let journal: Vec<JobArtifact> = [ju_journal(rows)?]
+    let journal: Vec<JobArtifact> = [ju_journal(rows,places)?]
     let made: Vec<JobFolder> = []
     let lock = job_mkdir(dir,JU_LOCK) catch {
         e => {
@@ -110,10 +129,11 @@ priv fn ju_publish(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, state
     let stage = job_open(dir,JU_LOCK,lock)?
     defer std.os.DirFd.close_quiet(move stage)
     let saved = ju_stage(stage,"journal.jsonl",journal,0)?
-    ju_apply(req,root,dir,stage,lock,state,sources,files,mut rows,mut made) catch {
+    ju_apply(req,root,dir,stage,lock,state,mut sources,files,mut rows,mut made,mut places) catch {
         e => {
-            if !ju_restore(dir,stage,rows,made) {
-                fail drawing_error("Output changed during rollback. Recover prior files with ${req.out}/$JU_LOCK/journal.jsonl")
+            let failed = ji_undo(root,mut places)
+            if !ju_restore(dir,stage,rows,made) || !failed.is_empty() {
+                fail drawing_error("Files changed during rollback.$failed Recover prior files with ${req.out}/$JU_LOCK/journal.jsonl")
             }
             job_remove(stage,"journal.jsonl",saved)
             fail e
@@ -122,6 +142,7 @@ priv fn ju_publish(req: JobRequest, root: std.os.DirFd, dir: std.os.DirFd, state
     // The new record is in place. Only remove unchanged backups. Leave
     // the journal if someone wrote via an open descriptor in the interim.
     let clean = true
+    for item in places.rows { if !ji_done(root,item) { clean=false } }
     for row in rows {
         if row.backup is .Some(held) {
             let current = job_stat(stage,row.slot) ?? { clean=false; continue }

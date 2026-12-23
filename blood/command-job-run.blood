@@ -17,27 +17,32 @@ priv fn job_fonts(req: JobRequest, job: JobBundle) -> CliProjectFonts needs { st
         }
     }
     let settings = read_json("{\"standard\":{\"fontFiles\":${dx_array(names)}}}")?
-    cli_project_fonts(req.root,settings,.None)?
+    cli_project_fonts(req.fonts,settings,.None)?
 }
 
-priv fn job_render(req: JobRequest, root: std.os.DirFd) -> str
+priv fn job_render(mut req: JobRequest, root: std.os.DirFd, mut job: JobBundle) -> str
     needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError,std.os.Errno } {
     let state = if req.update {
         let dir = pm_directory(root,req.out)?
         defer std.os.DirFd.close_quiet(move dir)
         ju_start(dir)?
     } else { JobUpdate { id:job_id(root)? } }
-    let job = JobBundle {}
-    for input in req.inputs { job_start(req,input,mut job)? }
+    for input in req.inputs {
+        job.placements.attempt = .Some(job.edits.len())
+        job_start(req,input,mut job)?
+    }
+    job.placements.attempt = .None
+    write_infer(mut req,mut job)?
     let watched = std.mem.replace(mut job.watched,DevFiles {})
     let fonts = if job.repaths { CliProjectFonts {} } else { job_fonts(req,job)? }
     dev_files_include(mut watched,std.mem.replace(mut fonts.sources,DevFiles {}))?
     let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the installed renderer")
     let out = JobOutput { folder,fonts,remaining:job.output_left }
+    if req.update || req.in_place { ju_sheets(job,mut state) }
     if req.update {
         let dir = pm_directory(root,req.out)?
         defer std.os.DirFd.close_quiet(move dir)
-        ju_reserve(req,root,dir,job,mut state,mut out.taken)?
+        ju_reserve(req,root,dir,mut state,mut out.taken)?
     }
     let left = 2*PLOT_LIMIT
     let room = job.report_left
@@ -51,16 +56,34 @@ priv fn job_render(req: JobRequest, root: std.os.DirFd) -> str
     for item in job.edits { results.push(job_report(req,item,job.hosts,mut limit)?) }
     let rows = dx_array(results)
     out.remaining += 2*PLOT_LIMIT-job.output_left
-    let fresh = job_record(req,mut out,job.edits,move job.copies)?
+    let copies = std.mem.replace(mut job.copies,[])
+    if req.in_place {
+        ji_plan(root,job.edits,watched,std.mem.replace(mut copies,[]),mut job.placements)?
+    }
+    let fresh = job_record(req,mut out,job.edits,move copies)?
     let _ = job_timeout(req)?
-    if req.update {
-        let dir = pm_directory(root,req.out)?
+    let made: Vec<JobFolder> = []
+    errdefer { let _ = ju_restore(root,root,[],made) }
+    if req.cli && !req.update {
+        let folder = ju_parent(root,ju_folder(req.out),mut made)?
+        std.os.DirFd.close_quiet(move folder)
+    }
+    if req.update || req.in_place {
+        let parent = pm_directory(root,ju_folder(req.out))?
+        defer std.os.DirFd.close_quiet(move parent)
+        let leaf = ju_leaf(req.out)?
+        let created: Option<std.sys.Stat> = if req.update { .None } else { .Some(job_mkdir(parent,leaf)?) }
+        errdefer { if created is .Some(held) { job_remove(parent,leaf,held) } }
+        let dir = if created is .Some(held) {
+            state.id = held.file_id() ?? fail ju_changed(req.out)
+            job_open(parent,leaf,held)?
+        } else { parent.open_dir_at_nofollow(leaf)? }
         defer std.os.DirFd.close_quiet(move dir)
         let plan = ju_plan(req,dir,mut state,watched,out.files,fresh)?
         let record = std.bytes.Bytes.new()
         record.push_bytes(plan.text)
         job_artifact(mut out,RECORD_NAME,move record)?
-        ju_publish(req,root,dir,state,watched,out.files,plan)?
+        ju_publish(req,root,dir,state,mut watched,out.files,plan,mut job.placements)?
     } else {
         let record = std.bytes.Bytes.new()
         record.push_bytes(fresh)
@@ -79,7 +102,8 @@ priv fn job_command(args: [str]) -> u8
         report.text("out",req.out)
         let root = std.os.DirFd.open_dir_nofollow("/")?
         defer std.os.DirFd.close_quiet(move root)
-        let results = job_render(req,root)?
+        let job = JobBundle {}
+        let results = job_render(mut req,root,mut job)?
         report.put("results",results)
         ""
     } catch {
