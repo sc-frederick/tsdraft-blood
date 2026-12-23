@@ -2,9 +2,11 @@
 // inspect the read, change an input or start another build between calls.
 // Never replay the callback, even if one argument needs host semantics.
 import { holdCall } from "../src/callsite.ts";
+import { fileOutsideText } from "../src/dimensions.ts";
 import { createDrawingInFile } from "../src/drawing.ts";
 import { isFunction, isNumber, isPlainRecord, isString } from "../src/guards.ts";
 import { layerKey } from "../src/layers.ts";
+import { withFace } from "../src/text-font.ts";
 import { plotRatioProblem } from "../src/paper.ts";
 import {
   additionsOf,
@@ -153,7 +155,8 @@ function invoke(call, request, fail) {
 
   if (request.op === "row")
     input = rowInput(request.read, request.where, request.rows, request.options);
-  else if (request.op === "additions") input = readBytes(request, true);
+  else if (request.op === "additions" || request.op === "fileTables")
+    input = readBytes(request, true);
   else input = plainBytes(request, limit);
 
   if (!input || input.length > limit) return;
@@ -172,6 +175,58 @@ function invoke(call, request, fail) {
   if (reply.problem !== undefined) fail(reply.problem);
 
   return reply;
+}
+
+// A file block contributes its insertion base and attribute definitions,
+// never its geometry. Leave custom array methods and accessors to fileTables
+// so the callback observes exactly the same reads, in the same order.
+export function editFileTables(call, read) {
+  if (!isProxy || isProxy(read) || !isPlainRecord(read)) return;
+
+  // Read only own fields until readBytes verifies Object.prototype.
+  const own = (record, key) => (Object.hasOwn(record, key) ? record[key] : undefined);
+  const list = own(read, "blocks");
+
+  const blocks = mapped(list, 200000, (block) => {
+    if (!isPlainRecord(block)) return;
+
+    return {
+      name: own(block, "name"),
+      anonymous: own(block, "anonymous"),
+      base: own(block, "base"),
+      attributeDefinitions: own(block, "attributeDefinitions"),
+    };
+  });
+
+  if (!blocks || Reflect.ownKeys(list).length !== blocks.length + 1) return;
+  const textStyles = own(read, "textStyles");
+
+  const reply = invoke(call, {
+    op: "fileTables",
+    read: {
+      layers: own(read, "layers"),
+      linetypes: own(read, "linetypes"),
+      textStyles,
+      dimensionStyles: own(read, "dimensionStyles"),
+      leaderStyles: own(read, "leaderStyles") ?? [],
+      tableStyles: own(read, "tableStyles"),
+      blocks,
+    },
+  });
+
+  if (!reply) return;
+  const { tables: file, sources } = reply;
+  file.aliases = new Map(file.aliases);
+  file.undrawn = new Map(file.undrawn);
+
+  // The new records get the same hidden associations as the live builder.
+  // An index preserves the face even for distinct styles of the same name.
+  for (const [i, style] of file.textStyles.entries()) withFace(style, textStyles[sources[i]]);
+
+  for (const style of file.dimensionStyles)
+    if (style.textFit === "outside") fileOutsideText.add(style);
+
+  return file;
 }
 
 // The exceptional path for an accessor, proxy, non-finite value, explicit
@@ -435,7 +490,7 @@ export function editBuilderAPI(call, Builder, editedRead = referenceEditedRead) 
             }
           }
 
-          file ??= fileTables(r);
+          file ??= editFileTables(call, r) ?? fileTables(r);
           const d = createDrawingInFile({ units, standard: source.standard }, file, Builder);
           Object.defineProperty(d, "layout", {
             value: () => fail("layout: an edit adds no layout. " + advice),

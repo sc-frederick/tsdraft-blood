@@ -5,6 +5,7 @@ import { readDXFNow } from "../src/read/dxf.ts";
 import { readDWGBytes } from "../src/read/dwg/reader.ts";
 import { editSpaceOf } from "../src/edit/spaces.ts";
 import { editBuilderAPI } from "./edit-builder.mjs";
+import { checkEditFileTables } from "./check-edit-file-tables.mjs";
 
 const decoder = new TextDecoder();
 
@@ -169,6 +170,7 @@ export function checkEditBuilder(call) {
   assert.equal(runs, 2);
   assert.equal(loads, 2);
 
+  assert.ok(!ops.includes("fileTables"));
   const before = ops.length;
 
   const statements = compare((b, r) => {
@@ -257,7 +259,34 @@ export function checkEditBuilder(call) {
 
   assert.equal(drawing.additions.layouts["A-01"].length, 2);
   assert.equal(drawing.additions.definitions.layers.length, 1);
-  assert.deepEqual(ops.slice(-4), ["model", "layout", "additions", "finish"]);
+  assert.deepEqual(ops.slice(-5), ["model", "fileTables", "layout", "additions", "finish"]);
+
+  // The first drawing request loads the file and shares its tables
+  // for all spaces of this build. A second build must load them again.
+  let loaded = 0;
+  const priorTables = ops.filter((op) => op === "fileTables").length;
+
+  const delayed = api.editDrawing(source, (b) => {
+    const before = loaded;
+    b.erase("A");
+    assert.equal(loaded, before);
+    let model;
+    b.model((d) => {
+      model = d;
+    });
+    b.model((d) => assert.equal(d, model));
+    b.layout("A-01", (d) => d.line([0, 0], [2, 3]));
+    assert.equal(loaded, before + 1);
+  });
+
+  for (let i = 0; i < 2; i++)
+    delayed.build(() => {
+      loaded++;
+
+      return read;
+    });
+  assert.equal(loaded, 2);
+  assert.equal(ops.filter((op) => op === "fileTables").length, priorTables + 2);
 
   const row = compare((b) =>
     b.row(
@@ -272,7 +301,7 @@ export function checkEditBuilder(call) {
   );
 
   assert.ok(row.statements.length);
-  assert.deepEqual(ops.slice(-4), ["row", "model", "additions", "finish"]);
+  assert.deepEqual(ops.slice(-5), ["row", "model", "fileTables", "additions", "finish"]);
 
   for (const i of row.statements.keys())
     assert.deepEqual(api.statementCall(row, i), api.statementCall(row, 0));
@@ -424,7 +453,7 @@ export function checkEditBuilder(call) {
   );
 
   assert.ok(layout.additions.layouts["A-É"]);
-  assert.deepEqual(ops.slice(-3), ["layout", "additions", "finish"]);
+  assert.deepEqual(ops.slice(-4), ["layout", "fileTables", "additions", "finish"]);
 
   let lookups = 0;
   compare((b) => b.layout("A-01", (d) => d.line([0, 0], [2, 1])), {
@@ -436,6 +465,30 @@ export function checkEditBuilder(call) {
     },
   });
   assert.equal(lookups, 4);
+
+  // Probing the native path must never invoke the actual getter. Its
+  // first access belongs to the reference builder, after the model opens.
+  const seen = [];
+
+  const dynamic = {
+    ...read,
+    get layers() {
+      seen.push("layers");
+
+      return read.layers;
+    },
+  };
+
+  const previous = ops.length;
+  compare((b) => {
+    seen.push("before");
+    b.model((d) => {
+      seen.push("model");
+      d.line([3, 0], [4, 0]);
+    });
+  }, dynamic);
+  assert.deepEqual(seen, ["before", "layers", "model", "before", "layers", "model"]);
+  assert.ok(!ops.slice(previous).includes("fileTables"));
 
   const rev = compare((b, r) => {
     const revision = b.revision({
@@ -459,6 +512,8 @@ export function checkEditBuilder(call) {
     readFileSync(new URL("../test/workshop.dwg", import.meta.url)),
     { geometry: true },
   );
+
+  checkEditFileTables(call, dwg);
 
   const work = compare(
     (b, r) => {
