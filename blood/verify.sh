@@ -71,6 +71,8 @@ node check-edit-module.mjs dist/tsdraft-blood
 node check-project-xrefs.mjs dist/tsdraft-blood
 blood build tsdraft.write_check.main --dev -o dist/write-check
 node check-cli-write.mjs dist/write-check
+blood build tsdraft.proof_check.main --dev -o dist/proof-check
+node check-cli-proof.mjs dist/proof-check
 blood build tsdraft.edit_pictures_check.main --dev -o dist/edit-pictures-check
 node check-cli-edit-pictures.mjs dist/edit-pictures-check
 blood build tsdraft.edit_plan_check.main --dev -o dist/edit-plan-check
