@@ -9,6 +9,7 @@ priv struct Scene {
     priv underlays: bool = false
     priv source_bytes: u64 = 0
     priv sources: Map<str,std.bytes.Bytes> = Map.new()
+    priv aliases: Map<str,u64> = Map.new()
     priv plan: CadPlan
     priv spaces: Vec<CadSpace> = []
     priv layers: Map<str, SceneLayer>
@@ -149,9 +150,10 @@ priv fn scene_prepare(root: std.json.DocNode, options: SceneOptions) -> Scene fa
 // Plan each loaded drawing once. Indices into a flat array keep plans
 // stable across all viewport and layout passes, with no JSON copies.
 priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>, options: SceneOptions,
-    assets: Option<std.json.Doc> = .None) -> Scene fails { DrawingError } {
+    assets: Option<std.json.Doc> = .None, live: bool = false) -> Scene fails { DrawingError } {
+    let aliases = SceneAliases { live }
     let looks: u64 = 0
-    let s = scene_references(root,refs,depth,mut library,options,assets,mut looks)?
+    let s = scene_references(root,refs,depth,mut library,options,assets,mut looks,mut aliases)?
     // Once nested lookups exceed the picture budget, only direct xrefs
     // survive. Keep their slots, but cut every link below them.
     if looks > 4096 {
@@ -161,11 +163,11 @@ priv fn scene_plan(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, m
 }
 
 priv fn scene_references(root: std.json.DocNode, refs: std.json.DocNode, depth: u64, mut library: Vec<Scene>,
-    options: SceneOptions, assets: Option<std.json.Doc>, mut looks: u64) -> Scene fails { DrawingError } {
+    options: SceneOptions, assets: Option<std.json.Doc>, mut looks: u64, mut aliases: SceneAliases) -> Scene fails { DrawingError } {
     let s = scene_prepare(root,options)?
     if assets is .Some(files) {
         if files.is_empty() || files.raw().len > 67108864 { fail drawing_error("Expected assets up to 64 MiB") }
-        scene_sources(mut s,files.root())?
+        scene_sources(mut s,files.root(),mut aliases)?
     }
     if !refs.is_object() || refs.len() == 0 || (depth > 0 && looks > 4096) { return s }
     let keys: Map<str,str> = Map.new()
@@ -202,9 +204,9 @@ priv fn scene_references(root: std.json.DocNode, refs: std.json.DocNode, depth: 
         let child = if given.get("drawing").is_some() && given.get("xrefs").is_some() {
             let nested = cad_field(given,"xrefs")
             if !nested.is_object() { fail drawing_error("Expected an object of attached SVG references") }
-            scene_references(external,nested,depth+1,mut library,options,.None,mut looks)?
+            scene_references(external,nested,depth+1,mut library,options,.None,mut looks,mut aliases)?
         } else { scene_prepare(external,options)? }
-        if given.get("drawing").is_some() { scene_sources(mut child,given)? }
+        if given.get("drawing").is_some() { scene_sources(mut child,given,mut aliases)? }
         if child.underlays { s.underlays = true }
         slots.insert(source.clone(),library.len())
         s.loaded.insert(i,(source,library.len()))
@@ -624,7 +626,7 @@ pub fn model_svg_with_refs(doc: std.json.Doc, layout: Option<str>, refs: std.jso
     let root = doc.root()
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let library: Vec<Scene> = []
-    let s = scene_plan(root,refs.root(),0,mut library,options,assets)?
+    let s = scene_plan(root,refs.root(),0,mut library,options,assets,live)?
     s.authored_svg = !options.reading
     let pass = ScenePass { read: ReadFragments { enabled: options.reading, collect: !options.notes.is_empty() },
         media: scene_media(root), shapes: scene_shapes(assets)? }
@@ -697,12 +699,12 @@ pub fn model_plot(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
 // The PDF path consumes sheets immediately. A drawing preview needs the model
 // and the individual SVGs, with the same indexes and bounds as the PDF path.
 priv fn scene_set(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf: Plotter,
-    assets: Option<std.json.Doc>, options: SceneOptions, retain: bool) -> DrawingPictures fails { DrawingError } {
+    assets: Option<std.json.Doc>, options: SceneOptions, retain: bool, live: bool = false) -> DrawingPictures fails { DrawingError } {
     if doc.is_empty() || doc.raw().len > 67108864 { fail drawing_error("Expected a drawing up to 64 MiB") }
     if refs.is_empty() || !refs.root().is_object() || refs.raw().len > 67108864 { fail drawing_error("Expected an xref object up to 64 MiB") }
     let root = doc.root()
     let library: Vec<Scene> = []
-    let s = scene_plan(root,refs.root(),0,mut library,options,assets)?
+    let s = scene_plan(root,refs.root(),0,mut library,options,assets,live)?
     s.authored_svg = !options.reading
     if !retain && s.plan.sheets.is_empty() { fail drawing_error("No layouts to plot") }
     let pictures = DrawingPictures {}
@@ -738,6 +740,7 @@ priv fn scene_set(doc: std.json.Doc, layouts: [str], refs: std.json.Doc, mut pdf
         if (retain || i > 0) && !pass.shapes.names.is_empty() { pass.shapes = scene_shapes(assets)? }
         pass.gradients = 0
         pass.media = scene_media(root)
+        pass.media.live = live
         pass.ids.clear()
         pass.count = 0
         pass.work = spent

@@ -29,7 +29,7 @@ export function checkOutput(call) {
   let complete = 0;
   let short = 0;
 
-  const engine = createEngine((name, ...args) => {
+  function tracked(name, ...args) {
     const bytes = call(name, ...args);
 
     if (name === "tsdraft_output" && bytes) {
@@ -38,7 +38,10 @@ export function checkOutput(call) {
     }
 
     return bytes;
-  });
+  }
+
+  const engine = createEngine(tracked);
+  const direct = liveOutput(tracked);
 
   function compare(actual, expected, what) {
     const before = complete;
@@ -335,12 +338,9 @@ export function checkOutput(call) {
   // definition. Serializing those objects by value would draw two.
   for (const shared of [{ images: loaded.PHOTO.images }, { underlays: files.underlays }]) {
     const opts = { ...linkedFiles, ...shared };
-    // Image maps may be probed for a visible pixel mismatch. The
-    // value-only SVG from that probe must never escape as a document.
-    assert.equal(liveOutput(call)("svg", withFiles, opts), undefined);
-    const previous = complete;
-    assert.equal(engine.toSVG(withFiles, opts), toSVG(withFiles, opts));
-    assert.equal(complete, previous + (shared.images ? 1 : 0));
+    const expected = toSVG(withFiles, opts);
+    compare(() => direct("svg", withFiles, opts), expected, "shared native asset map");
+    compare(() => engine.toSVG(withFiles, opts), expected, "shared engine asset map");
   }
 
   const protectedMap = Object.defineProperty({}, key, {

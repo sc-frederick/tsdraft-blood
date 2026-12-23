@@ -201,7 +201,7 @@ export function checkLiveRender(call) {
   });
 
   failure(host.build(), sharedMap(wrong));
-  assert.equal(render("svg", host.build(), sharedMap(photo)), undefined);
+  compare(host.build(), sharedMap(photo));
   failure(wrong, files);
   assert.equal(strict(wrong, files), undefined);
   assert.ok(strict(photo, files));
@@ -226,11 +226,132 @@ export function checkLiveRender(call) {
   assert.equal(small("svg", photo, files), toSVG(photo, files));
   assert.throws(() => small("svg", drawing, { layout: "Étage" }), RangeError);
 
-  // JSON cannot encode identity-based page reuse or safely sample getters.
-  const unavailable = liveOutput(() => assert.fail("unexpected dispatch"));
+  // Image definitions use the map and the exact path. Reusing the bytes
+  // alone is insufficient. Page definitions use the byte object and look.
   const shared = { "main.pdf": { 1: pixels, 2: pixels } };
-  assert.equal(unavailable("svg", photo, { underlays: shared }), undefined);
+  const duo = createDrawing({ units: "in" });
+  duo.xref("Left", "left.dwg", { attach: true }).insert("Left", [0, 0]);
+  duo.xref("Right", "right.dwg", { attach: true }).insert("Right", [1, 0]);
+  duo.layout("Both", { paper: "ANSI B" }, (sheet) => {
+    sheet.viewport([1, 1], 8, 6, { center: [3, 2], ratio: 1 });
+  });
+  const double = duo.build();
+
+  const otherPhoto = {
+    ...drawing,
+    layers: [...drawing.layers, { name: "Detail", color: 3 }],
+    entities: [image, { ...image, layer: "Detail" }, { ...plan, path: "other.pdf", page: "1" }],
+  };
+
+  const siblings = (images, bytes, right = otherPhoto) => ({
+    xrefs: {
+      Left: { drawing: photo, ...files },
+      Right: { drawing: right, images, underlays: { "other.pdf": { 1: bytes } } },
+    },
+  });
+
+  const both = siblings(files.images, pixels);
+  const definitions = (svg) => svg.match(/<image id=/g)?.length;
+  assert.equal(definitions(compare(double, both)), 3);
+  assert.equal(definitions(compare(double, siblings({ ...files.images }, pixels))), 4);
+  assert.equal(definitions(compare(double, siblings(files.images, pixels.subarray()))), 4);
+  assert.equal(definitions(compare(double, siblings({ ...files.images }, pixels.slice()))), 5);
+  compare(double, { layout: "Both", ...both });
+  const placed = { ...double, entities: [...double.entities, image, plan, image] };
+  const placedFiles = { ...both, ...files };
+  assert.equal(definitions(compare(placed, placedFiles)), 3);
+  assert.deepEqual(render("pdf", placed, placedFiles), toPDF(placed, placedFiles));
+  const twice = { ...placedFiles, layouts: ["Both", "Both"] };
+  assert.deepEqual(render("pdf", placed, twice), toPDF(placed, twice));
+
+  const outer = createDrawing({ units: "in" });
+  outer.xref("Pair", "pair.dwg").insert("Pair", [0, 0]);
+  const nested = outer.build();
+  const nestedFiles = { ...files, xrefs: { Pair: { drawing: double, ...both } } };
+  const model = { ...nested, entities: [image, plan, ...nested.entities] };
+  assert.equal(definitions(compare(model, nestedFiles)), 3);
+
+  const variants = {
+    ...drawing,
+    entities: [
+      plan,
+      { ...plan, page: "1" },
+      { ...plan, fade: 20 },
+      { ...plan, fade: 20, page: "1" },
+    ],
+  };
+
+  assert.equal(definitions(compare(variants, { underlays: shared })), 2);
+  const paths = { ...drawing, entities: [image, { ...image, path: "other.png" }] };
+  const sameBytes = { images: { "a.png": pixels, "other.png": pixels } };
+  assert.equal(definitions(compare(paths, sameBytes)), 2);
+
+  // Reuse never suppresses the size check for the second placement.
+  failure(double, siblings(files.images, pixels, wrong));
+
+  const badPage = {
+    ...drawing,
+    entities: [{ ...plan, path: "other.pdf", page: "1", pageSize: [1, 9] }],
+  };
+
+  const invalidPage = siblings(files.images, pixels, badPage);
+  failure(double, invalidPage);
+  failure(double, invalidPage, "pdf");
+  failure(double, { ...invalidPage, layouts: ["Both", "Both"] }, "pdf");
+
+  // A live tag never supplies missing data or redirects one source to
+  // another. The ordinary JSON writer accepts only untagged base64.
+  const b64 = Buffer.from(pixels).toString("base64");
+  const tagged = (value) => ({ images: { "a.png": value } });
+
+  function wire(first, second, live = true) {
+    const settings = { format: "svg", live };
+
+    const refs = {
+      Left: { drawing: photo, ...tagged(first) },
+      Right: { drawing: photo, ...tagged(second) },
+    };
+
+    return outputBytes(
+      call,
+      JSON.stringify(double),
+      JSON.stringify(refs),
+      settings,
+      undefined,
+      new TextEncoder().encode(JSON.stringify(settings)),
+    );
+  }
+
+  assert.equal(wire([0, b64], [0, "AQ=="]), undefined);
+  assert.equal(wire([0, b64], [0]), undefined);
+  assert.equal(wire([0, b64], [16384, b64]), undefined);
+  assert.equal(wire([0, b64], [0, b64], false), undefined);
+  assert.ok(wire(b64, b64, false));
+  const unavailable = liveOutput(() => assert.fail("unexpected dispatch"));
+  assert.equal(unavailable("svg", double, siblings(tagged([0, b64]).images, pixels)), undefined);
+
   let reads = 0;
+
+  function trap() {
+    reads++;
+    throw new Error("unexpected media read");
+  }
+
+  const traps = new Proxy({}, { getPrototypeOf: trap, ownKeys: trap, get: trap });
+
+  assert.equal(unavailable("svg", double, siblings(traps, pixels)), undefined);
+  assert.equal(unavailable("svg", double, siblings(files.images, traps)), undefined);
+  assert.equal(unavailable("svg", double, { xrefs: traps }), undefined);
+
+  const getter = {
+    get "a.png"() {
+      return trap();
+    },
+  };
+
+  assert.equal(unavailable("svg", double, siblings(getter, pixels)), undefined);
+  assert.equal(unavailable("svg", double, { ...both, images: getter }), undefined);
+  assert.equal(reads, 0);
 
   const accessor = {
     get width() {
@@ -372,7 +493,10 @@ export function checkLiveRender(call) {
 
   const callback = () => assert.fail("unexpected callback");
   assert.equal(unavailable("pdf", set, { deflate: callback }), undefined);
-  assert.equal(unavailable("pdf", photo, { underlays: shared }), undefined);
+  assert.deepEqual(
+    render("pdf", photo, { underlays: shared }),
+    toPDF(photo, { underlays: shared }),
+  );
   assert.equal(unavailable("pdf", photo, { images: 1 }), undefined);
   assert.equal(unavailable("pdf", drawing, { missing: callback }), undefined);
   assert.equal(unavailable("pdf", [{ drawing, layout: "S", images: accessor }]), undefined);

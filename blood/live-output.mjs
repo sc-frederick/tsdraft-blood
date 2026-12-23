@@ -43,26 +43,29 @@ const unread = Symbol();
 const xrefFields = new Set(["drawing", "xrefs", "images", "underlays"]);
 
 function fileRecords({ images, underlays, fonts, shx }, budget = { left: libraryLimit, count: 0 }) {
-  // SVG reuses image definitions by the identity of the image map, and
-  // underlay definitions by page bytes. A JSON copy would separate them.
-  if (images !== undefined && budget.imageMaps) {
-    if (budget.imageMaps.has(images)) {
-      if (!budget.probe) throw unread;
-      budget.sharedImages = true;
+  // Change only our private copies, and only when an identity repeats.
+  // Keep the bytes in both slots so no tag can redirect a file lookup.
+  function remember(known, key, files, name) {
+    const first = known.get(key);
+
+    if (!first) {
+      known.set(key, { files, name });
+
+      return;
     }
 
-    budget.imageMaps.add(images);
-  }
+    if (!budget.live) throw unread;
 
-  function page(file) {
-    if (budget.pageBytes?.has(file)) throw unread;
-    budget.pageBytes?.add(file);
+    if (first.id === undefined) {
+      first.id = budget.next++;
+      first.files[first.name] = [first.id, first.files[first.name]];
+    }
 
-    return encode(file);
+    files[name] = [first.id, files[name]];
   }
 
   function copy(map, convert, media = false) {
-    if (map === undefined || (media && budget.live && !isObjectOrArray(map))) return;
+    if (map === undefined || (media && budget.allowMissingMap && !isObjectOrArray(map))) return;
 
     if (isProxy?.(map) || !isPlainRecord(map)) throw unread;
     const result = [];
@@ -73,7 +76,7 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
 
       // Raster lookups use an own Uint8Array value. A primitive
       // placeholder in a live file map is exactly a missing entry.
-      if (media && budget.placeholders && !isObjectOrArray(file) && !isFunction(file)) continue;
+      if (media && budget.live && !isObjectOrArray(file) && !isFunction(file)) continue;
       result.push([name, convert(file)]);
     }
 
@@ -88,7 +91,7 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
 
     if (proto !== Uint8Array.prototype && proto !== globalThis.Buffer?.prototype) throw unread;
 
-    for (const key of ["buffer", "byteOffset", "byteLength"]) {
+    for (const key of ["buffer", "byteOffset", "byteLength", "length"]) {
       if (Object.hasOwn(file, key)) throw unread;
     }
 
@@ -109,10 +112,30 @@ function fileRecords({ images, underlays, fonts, shx }, budget = { left: library
     return encode(file);
   }
 
+  function pages(map) {
+    const files = copy(map, encode, true);
+
+    if (files && budget.pageBytes) {
+      for (const name of Object.keys(files)) remember(budget.pageBytes, map[name], files, name);
+    }
+
+    return files;
+  }
+
+  const pictures = copy(images, encode, true);
+
+  if (pictures && budget.imageMaps) {
+    let paths = budget.imageMaps.get(images);
+
+    if (!paths) budget.imageMaps.set(images, (paths = new Map()));
+
+    for (const path of Object.keys(pictures)) remember(paths, path, pictures, path);
+  }
+
   return {
-    images: copy(images, encode, true),
+    images: pictures,
     fonts: copy(fonts, encode),
-    underlays: copy(underlays, (pages) => copy(pages, page, true), true),
+    underlays: copy(underlays, pages, true),
     shx: copy(shx, glyphs),
   };
 }
@@ -261,30 +284,32 @@ function prepare(drawing, options, format, compress) {
   if (!source) return;
 
   const snapshot = { omitUndefined, limit: libraryLimit };
-  let refs = xrefs === undefined ? undefined : xrefBytes(xrefs, snapshot);
+  let refs;
   let budget;
+  let library;
 
-  if (!refs && (live || svg) && xrefs !== undefined) {
-    budget = {
-      left: libraryLimit,
-      count: 0,
-      imageMaps: new Set(),
-      pageBytes: new Set(),
-      probe: format === "svg",
-      placeholders: live,
-    };
-    const library = referencedFiles(drawing, xrefs, budget);
+  if (xrefs !== undefined) {
+    // Never let user-supplied arrays or strings in an xref masquerade
+    // as the adapter's own tagged files, even when they are valid JSON.
+    if (!live) refs = xrefBytes(xrefs, snapshot);
 
-    if (!budget.imageMaps.size && !budget.pageBytes.size) return;
-    refs = xrefBytes(library, snapshot);
+    if (!refs && (live || svg)) {
+      budget = {
+        left: libraryLimit,
+        count: 0,
+        imageMaps: new Map(),
+        pageBytes: new Map(),
+        next: 0,
+        live,
+      };
+      library = referencedFiles(drawing, xrefs, budget);
+    }
   }
 
-  if (xrefs !== undefined && !refs) return;
-
   if (live && (images !== undefined || underlays !== undefined)) {
-    budget ??= { left: libraryLimit, count: 0, pageBytes: new Set() };
-    budget.live = format === "svg";
-    budget.placeholders = true;
+    budget ??= { left: libraryLimit, count: 0, pageBytes: new Map(), next: 0 };
+    budget.allowMissingMap = format === "svg";
+    budget.live = true;
   }
 
   const assets =
@@ -292,14 +317,15 @@ function prepare(drawing, options, format, compress) {
       ? undefined
       : fileMap({ images, underlays, fonts, shx }, budget);
 
+  // The host can share an identity first seen in a sibling or nested
+  // reference. Serialize the library after recording those last uses.
+  if (library) refs = xrefBytes(library, snapshot);
+
+  if (xrefs !== undefined && !refs) return;
+
   // A small block definition can become thousands of paths. Reserve up
   // to 4 MiB for placements so the first call needn't render twice.
   const expanded = picture ? Math.min(4 * 1024 * 1024, picture.inserts * 4096) : 0;
-
-  // A shared map may change SVG definition reuse, but a file's pixel
-  // mismatch still applies independently to every visible placement.
-  // Keep this local to the adapter, after the settings have been encoded.
-  if (budget?.sharedImages) settings.diagnosticOnly = true;
 
   return [source, refs, settings, assets, flags, expanded];
 }
@@ -356,8 +382,6 @@ export function liveOutput(call, compress) {
     if (!bytes) return;
 
     if (format === "pictures") return pictures(bytes);
-
-    if (args[2].diagnosticOnly && bytes[0] !== 0x7b) return;
 
     if (format === "pdf" && bytes[0] !== 0x7b) return bytes;
     const result = decoder.decode(bytes);
