@@ -8,8 +8,9 @@ reference implementation. Nothing in the following steps publishes a package.
 
 ## Build and verify
 
-Install [Blood](../.repos/blood/README.md#get-started), Clang 16 or later and
-LLD (`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.19. The native
+Install [Blood](../.repos/blood/README.md#get-started), Clang and LLD
+(`wasm-ld`). We verified Clang and LLD 20 and 23. Clang 18 rejects the
+`getelementptr nuw` instructions Blood writes for Wasm. The [manifest](package.blood) pins Blood 0.0.19. The native
 adapter uses experimental `node:ffi` on 64-bit Linux with Node 26. Run from
 the repository root.
 
@@ -35,6 +36,29 @@ for native. Direct internal imports keep using the reference implementation.
 ```sh
 node --import ./blood/reference-tests.mjs --test --test-reporter=./scripts/test-reporter.ts test/*.test.ts
 ```
+
+## Author a drawing in Blood
+
+The [builder](builder.blood) writes the same format-0 JSON that `fromJSON`
+reads. Its [typed records](builder-records.blood) cover R2018 entities, layers,
+blocks, layouts, viewports and styles. The [mounting plate](examples/author/main.blood)
+shows how to create a block, place it four times and add a dimension, leader
+and sheet. Use `catalog` for more [entity examples](examples/author/catalog.blood).
+
+```sh
+cd blood
+blood build tsdraft.author.main --dev -o dist/author
+dist/author > dist/plate.json
+dist/tsdraft-blood shape dist/plate.json
+dist/author catalog | dist/tsdraft-blood shape -
+```
+
+`shape` checks the fields and types of R12 and R2018 drawing JSON. It skips
+drawing rules such as whether a layer exists or a dimension fits. The builder
+takes resolved styles and view references. Use the npm API for standards and
+semantic lint. After a change to the reference drawing types or field checks,
+regenerate the tables with `node generate-builder.mjs` and
+`node generate-model.mjs` from `blood/`.
 
 ## Standalone command
 

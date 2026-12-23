@@ -1,0 +1,389 @@
+namespace tsdraft
+
+priv fn prepare_arc(mut o: Arc) fails { DrawingError } {
+    o.start_angle = author_turn(o.start_angle)
+    o.end_angle = author_turn(o.end_angle)
+    if svg_written(o.start_angle)? % 360.0 == svg_written(o.end_angle)? % 360.0 {
+        fail drawing_error("Arc angles must differ at six decimals")
+    }
+}
+
+priv fn prepare_ellipse(mut o: Ellipse) fails { DrawingError } {
+    if svg_written(o.ratio)? > 1.0 || author_same(o.major_axis, xy(0.0, 0.0))? {
+        fail drawing_error("An ellipse needs a major axis and a ratio no greater than one")
+    }
+    if o.start_parameter.is_some() != o.end_parameter.is_some() { fail drawing_error("Give both ellipse parameters") }
+    if o.start_parameter is .Some(a) {
+        let start = author_turn(a)
+        let end = author_turn(o.end_parameter ?? 0.0)
+        if svg_written(start)? % 360.0 == svg_written(end)? % 360.0 { fail drawing_error("Ellipse parameters must differ") }
+        o.start_parameter = .Some(start)
+        o.end_parameter = .Some(end)
+    }
+}
+
+priv fn author_same(a: Point, b: Point) -> bool fails { DrawingError } {
+    svg_written(a.x)? == svg_written(b.x)? && svg_written(a.y)? == svg_written(b.y)?
+}
+
+priv fn check_fit_spline(o: FitSpline) fails { DrawingError } {
+    let n = o.fit_points.len()
+    let closed = o.closed ?? false
+    if n + (if closed { 7 } else { 6 }) > 32767 { fail drawing_error("Too many fit points") }
+    if n < 2 || closed && n < 3 { fail drawing_error("Too few spline fit points") }
+    if closed && (o.start_tangent.is_some() || o.end_tangent.is_some()) {
+        fail drawing_error("Only open fit splines take tangents")
+    }
+    let start: u64 = if closed { 0 } else { 1 }
+    for i in start..n {
+        if author_same(o.fit_points[(i+n-1)%n], o.fit_points[i])? { fail drawing_error("Duplicate spline fit point") }
+    }
+}
+
+// With no explicit knots the closed form wraps the first degree points and
+// weights and uses uniform knots. Open splines clamp both ends.
+priv fn prepare_control_spline(mut o: ControlSpline) fails { DrawingError } {
+    let n = o.control_points.len()
+    if !(o.degree >= 1.0 && o.degree <= 11.0 && o.degree.floor() == o.degree && o.degree < n.to_f64()) {
+        fail drawing_error("Spline degree must be 1 through 11 and less than the number of control points")
+    }
+    let degree = o.degree.to_u64()
+    let wrap = (o.closed ?? false) && o.knots.is_none()
+    if o.weights is .Some(given_weights) {
+        let weights = given_weights.clone()
+        if weights.len() != n { fail drawing_error("Give one weight per control point") }
+        for w in weights { if w <= 0.0 { fail drawing_error("Spline weights must be positive") } }
+        if wrap {
+            for i in 0..degree { let w = weights[i]; weights.push(w) }
+            o.weights = .Some(move weights)
+        }
+    }
+    if wrap {
+        for i in 0..degree { let p = o.control_points[i]; o.control_points.push(p) }
+    }
+    let count = o.control_points.len() + degree + 1
+    if count > 32767 { fail drawing_error("A spline holds at most 32767 knots") }
+    if o.knots is .Some(given) {
+        if given.len() != count { fail drawing_error("Expected $count knots") }
+        for i in 1..count { if given[i] < given[i-1] { fail drawing_error("Spline knots must be nondecreasing") } }
+    } else {
+        let knots: Vec<f64> = []
+        for i in 0..count {
+            let k = if wrap { i } else if i <= degree { 0 } else { std.num.min(i, n) - degree }
+            knots.push(k.to_f64())
+        }
+        o.knots = .Some(move knots)
+    }
+}
+
+priv fn author_check_text(d: DrawingBuilder, o: Text) fails { DrawingError } {
+    let align = o.align ?? "left"
+    let valign = o.valign ?? "baseline"
+    if align != "left" || valign != "baseline" { author_modern(d, "Text alignment")? }
+    if align == "middle" && valign != "baseline" { fail drawing_error("Middle alignment sets both axes") }
+}
+
+priv fn check_paragraph(o: Paragraph) fails { DrawingError } {
+    if o.columns.is_some() {
+        if o.width.is_none() { fail drawing_error("Give a width for paragraph columns") }
+        if o.mask is .Some(mask) { if !(mask is .Off) { fail drawing_error("A paragraph with columns cannot use a mask") } }
+    }
+    if o.line_spacing is .Some(n) {
+        if n < 0.25 || n > 4.0 { fail drawing_error("Line spacing must be between 0.25 and 4") }
+    }
+}
+
+priv fn check_leader(o: Leader) fails { DrawingError } {
+    if o.text.is_some() == o.block.is_some() { fail drawing_error("Give a leader text or a block") }
+    if o.shafts.is_empty() { fail drawing_error("Give a leader at least one shaft") }
+    for shaft in o.shafts { if shaft.is_empty() { fail drawing_error("A shaft needs a target") } }
+}
+
+priv fn check_table(o: Table) fails { DrawingError } {
+    if o.color is .Some(color) { if !(color is .ByLayer) { fail drawing_error("Set table colors on cells") } }
+    if o.transparency is .Some(t) { if !(t is .ByLayer) { fail drawing_error("Tables inherit transparency") } }
+    let count = o.columns.len()
+    if count == 0 || o.rows.is_empty() { fail drawing_error("A table needs columns and rows") }
+    for w in o.columns { let _ = author_size(w, "column width")? }
+    for row in o.rows { if row.len() != count { fail drawing_error("Give a cell per column") } }
+    if o.header is .Some(row) { if row.len() != count { fail drawing_error("Give a header cell per column") } }
+    if o.row_heights is .Some(heights) { if heights.len() != o.rows.len() { fail drawing_error("Give a height or null per row") } }
+}
+
+priv fn prepare_image(mut o: Image) fails { DrawingError } {
+    author_path(o.path, false)?
+    if o.clip.is_none() && (o.invert_clip ?? false) { fail drawing_error("Check image path and clipping boundary") }
+    let w = o.pixels.x
+    let h = o.pixels.y
+    if !(w >= 1.0 && h >= 1.0 && w <= 2147483647.0 && h <= 2147483647.0 && w == w.floor() && h == h.floor()) { fail drawing_error("Give positive whole pixel dimensions") }
+    if o.height.is_none() { o.height = .Some(o.width * (h / w)) }
+}
+
+priv fn check_underlay(o: Underlay) fails { DrawingError } {
+    author_path(o.path, false)?
+    if o.clip.is_none() && (o.invert_clip ?? false) { fail drawing_error("Check underlay path and clipping boundary") }
+    if o.page is .Some(page) {
+        let n = std.num.parse_u64(page) ?? 0
+        if n == 0 || n > 2147483647 || page != "$n" { fail drawing_error("Use a positive page number") }
+    }
+    let fade = o.fade ?? 0.0
+    let contrast = o.contrast ?? 100.0
+    if fade < 0.0 || fade > 80.0 || fade != fade.floor() { fail drawing_error("Fade must be an integer from 0 to 80") }
+    if contrast < 20.0 || contrast > 100.0 || contrast != contrast.floor() { fail drawing_error("Contrast must be an integer from 20 to 100") }
+    let _ = author_size(o.page_size.x, "page width")?
+    let _ = author_size(o.page_size.y, "page height")?
+}
+
+priv fn check_hatch(o: Hatch) fails { DrawingError } {
+    if o.pattern.is_some() && o.gradient.is_some() { fail drawing_error("Choose a pattern or a gradient") }
+    if o.loops.is_empty() { fail drawing_error("Give a hatch at least one loop") }
+    for boundary in o.loops {
+        let n = boundary.points.len()
+        let curved = false
+        if boundary.bulges is .Some(values) {
+            if values.len() != n { fail drawing_error("Give a bulge per hatch side") }
+            for b in values { if svg_written(b)? != 0.0 { curved = true } }
+        }
+        if n < 2 || n == 2 && !curved { fail drawing_error("Too few hatch vertices") }
+    }
+}
+
+priv fn author_prepare_polyline(d: DrawingBuilder, mut o: Polyline) fails { DrawingError } {
+    if o.points.len() < 2 { fail drawing_error("A polyline needs at least two vertices") }
+    if o.bulges.is_some() || o.widths.is_some() || o.width.is_some() || o.radius.is_some() || o.linetype_generation.is_some() {
+        author_modern(d, "Polyline options")?
+    }
+    if o.radius is .Some(r) {
+        if o.bulges.is_some() || o.widths.is_some() { fail drawing_error("Rounded corners replace bulges and per-side widths") }
+        let _ = author_size(r, "radius")?
+        author_round(mut o, r)?
+    }
+    let sides = if o.closed { o.points.len() } else { o.points.len() - 1 }
+    if o.bulges is .Some(values) {
+        if values.len() != sides { fail drawing_error("Give one bulge per side") }
+    }
+    if o.widths is .Some(values) {
+        if values.len() != sides || o.width.is_some() { fail drawing_error("Give one width or a pair per side") }
+        for pair in values { if pair.x < 0.0 || pair.y < 0.0 { fail drawing_error("Negative width") } }
+    }
+    if (o.width ?? 0.0) < 0.0 { fail drawing_error("Negative width") }
+}
+
+pub fn DrawingBuilder.rect(mut d: DrawingBuilder, corner: Point, width: f64, height: f64, options: PolylineOptions = PolylineOptions {}) fails { DrawingError } {
+    let _ = author_size(width, "width")?
+    let _ = author_size(height, "height")?
+    let x = corner.x + width
+    let y = corner.y + height
+    if svg_written(x)? == svg_written(corner.x)? || svg_written(y)? == svg_written(corner.y)? {
+        fail drawing_error("Rectangle sides coincide at six decimals")
+    }
+    let style = options.clone()
+    style.closed = true
+    if d.dxf != "R12" && (style.radius ?? 0.0) == 0.0 { style.radius = .None }
+    d.polyline([corner, xy(x, corner.y), xy(x, y), xy(corner.x, y)], style)?
+}
+
+pub fn DrawingBuilder.donut(mut d: DrawingBuilder, center: Point, outside: f64, inside: f64 = 0.0, options: PolylineOptions = PolylineOptions {}) fails { DrawingError } {
+    if !(inside >= 0.0 && outside > inside) { fail drawing_error("A donut needs a smaller nonnegative hole") }
+    let middle = (outside + inside) / 4.0
+    let width = (outside - inside) / 2.0
+    let a = xy(center.x - middle, center.y)
+    let b = xy(center.x + middle, center.y)
+    let chord = svg_written(b.x)? - svg_written(a.x)?
+    if (chord - 2.0 * middle).abs() > 0.02 * middle || (svg_written(width)? - width).abs() > 0.01 * width {
+        fail drawing_error("Donut too small at six decimals")
+    }
+    let style = options.clone()
+    style.closed = true
+    style.bulges = .Some([1.0, 1.0])
+    style.width = .Some(width)
+    d.polyline([a, b], style)?
+}
+
+priv fn author_delta(a: Point, b: Point) -> AuthorDelta { AuthorDelta { x: a.x - b.x, y: a.y - b.y } }
+
+pub fn DrawingBuilder.cloud(mut d: DrawingBuilder, outline: Vec<Point>, arc: f64, options: PolylineOptions = PolylineOptions {}) fails { DrawingError } {
+    author_modern(d, "Clouds")?
+    let _ = author_size(arc, "arc")?
+    if outline.len() < 3 { fail drawing_error("A cloud needs at least three points") }
+    let origin = outline[0]
+    let points: Vec<Point> = []
+    let area = 0.0
+    let walls: Vec<AuthorWall> = []
+    let owners: Vec<u64> = []
+    for i in 0..outline.len() {
+        let a = author_delta(outline[i], origin)
+        let b = author_delta(outline[(i+1)%outline.len()], origin)
+        area += a.cross(b)
+        let delta = b.minus(a)
+        let length = delta.length()
+        if svg_written(length)? == 0.0 { continue }
+        let count = std.num.max(1.0, (length / arc).round())
+        if !(count <= 10000.0 - points.len().to_f64()) { fail drawing_error("A cloud can have at most 10000 arcs") }
+        let owner = walls.len()
+        walls.push(AuthorWall {
+            start: author_local(outline[i], origin)?,
+            end: author_local(outline[(i+1)%outline.len()], origin)?
+        })
+        for k in 0..count.to_u64() {
+            owners.push(owner)
+            points.push(xy((a.x + delta.x * k.to_f64() / count) + origin.x, (a.y + delta.y * k.to_f64() / count) + origin.y))
+        }
+    }
+    if area == 0.0 { fail drawing_error("A cloud must enclose an area") }
+    let bulges: Vec<f64> = []
+    let bulge = if area > 0.0 { AUTHOR_CLOUD_BULGE } else { -AUTHOR_CLOUD_BULGE }
+    author_check_cloud(points, walls, owners, origin, svg_written(bulge)?)?
+    for _ in 0..points.len() { bulges.push(bulge) }
+    let style = options.clone()
+    style.closed = true
+    style.bulges = .Some(move bulges)
+    d.polyline(points, style)?
+}
+
+@derive(Copy)
+priv struct AuthorCorner {
+    priv start: Point
+    priv end: Point
+    priv bulge: f64
+}
+
+priv fn author_vertex(mut vertices: Vec<Point>, mut bulges: Vec<f64>, p: Point, b: f64) fails { DrawingError } {
+    let n = vertices.len()
+    if n > 0 && author_same(vertices[n-1], p)? { bulges[n-1] = b; return }
+    vertices.push(p)
+    bulges.push(b)
+}
+
+priv fn author_round(mut o: Polyline, radius: f64) fails { DrawingError } {
+    let corners: Vec<AuthorCorner> = []
+    let n = o.points.len()
+    for i in 0..n {
+        let p = o.points[i]
+        let corner = AuthorCorner { start: p, end: p, bulge: 0.0 }
+        if o.closed || i > 0 && i+1 < n {
+            let u = author_delta(p, o.points[(i+n-1)%n])
+            let v = author_delta(o.points[(i+1)%n], p)
+            let lu = u.length()
+            let lv = v.length()
+            if lu == 0.0 || lv == 0.0 { fail drawing_error("A rounded corner needs nonzero sides") }
+            let turn = std.f64.atan2(u.cross(v), u.dot(v))
+            let reach = radius * (turn.abs() / 2.0).tan()
+            let cut = xy(p.x - u.x / lu * reach, p.y - u.y / lu * reach)
+            if !author_same(cut, p)? {
+                if turn.abs() > std.f64.PI * (1.0 - 1e-9) { fail drawing_error("Cannot round a reversal") }
+                let end = xy(p.x + v.x / lv * reach, p.y + v.y / lv * reach)
+                corner = AuthorCorner { start: cut, end, bulge: (turn / 4.0).tan() }
+            }
+        }
+        corners.push(corner)
+    }
+    let sides = if o.closed { n } else { n-1 }
+    for i in 0..sides {
+        let j = (i+1)%n
+        let a = corners[i].end
+        let b = corners[j].start
+        let overlap = AuthorDelta { x: svg_written(b.x)? - svg_written(a.x)?, y: svg_written(b.y)? - svg_written(a.y)? }
+        if overlap.dot(author_delta(o.points[j], o.points[i])) < 0.0 {
+            if overlap.x.abs() > 2.5e-6 || overlap.y.abs() > 2.5e-6 { fail drawing_error("Radius too large for side $i") }
+            if corners[j].bulge != 0.0 { corners[j].start = a } else { corners[i].end = b }
+        }
+    }
+    let points: Vec<Point> = []
+    let bulges: Vec<f64> = []
+    for corner in corners {
+        author_vertex(mut points, mut bulges, corner.start, corner.bulge)?
+        if corner.bulge != 0.0 { author_vertex(mut points, mut bulges, corner.end, 0.0)? }
+    }
+    if o.closed && points.len() > 1 && author_same(points[0], points[points.len()-1])? {
+        let _ = points.pop() ?? xy(0.0, 0.0)
+        let _ = bulges.pop() ?? 0.0
+    }
+    if points.len() < 2 { fail drawing_error("Rounded polyline collapsed") }
+    if !o.closed { let _ = bulges.pop() ?? 0.0 }
+    o.points = move points
+    let curved = for b in bulges { if b != 0.0 { break true } } else { false }
+    if curved { o.bulges = .Some(move bulges) }
+}
+
+@derive(Copy)
+priv struct AuthorDelta { priv x: f64, priv y: f64 }
+
+priv fn AuthorDelta.minus(a: AuthorDelta, b: AuthorDelta) -> AuthorDelta {
+    AuthorDelta { x: a.x - b.x, y: a.y - b.y }
+}
+
+priv fn AuthorDelta.length(a: AuthorDelta) -> f64 {
+    let scale = std.num.max(a.x.abs(), a.y.abs())
+    if scale == 0.0 { return 0.0 }
+    let x = a.x / scale
+    let y = a.y / scale
+    (x * x + y * y).sqrt() * scale
+}
+
+priv fn AuthorDelta.dot(a: AuthorDelta, b: AuthorDelta) -> f64 { a.x * b.x + a.y * b.y }
+priv fn AuthorDelta.cross(a: AuthorDelta, b: AuthorDelta) -> f64 { a.x * b.y - a.y * b.x }
+
+/// Bulge at the start of a polyline side that passes through a third point.
+pub fn bulge_through(from: Point, through: Point, to: Point) -> f64 fails { DrawingError } {
+    let a = author_delta(from, through)
+    let b = author_delta(to, through)
+    let cross = a.cross(b)
+    let dot = a.dot(b)
+    if cross == 0.0 {
+        if dot < 0.0 { return 0.0 }
+        fail drawing_error("Give three different points in order along the arc")
+    }
+    let angle = std.f64.atan2(cross, dot)
+    let bulge = ((std.f64.PI - angle.abs()) / 2.0).tan()
+    if angle < 0.0 { bulge } else { -bulge }
+}
+
+@derive(Copy)
+priv struct AuthorWall {
+    priv start: Point
+    priv end: Point
+}
+
+priv fn author_local(p: Point, origin: Point) -> Point fails { DrawingError } {
+    xy(svg_written(p.x)? - origin.x, svg_written(p.y)? - origin.y)
+}
+
+// Resolve each cloud arc against the other sides at DXF precision. A cloud
+// arc is shorter than a semicircle, so the chord separates it from the rest
+// of the circle. Endpoint contacts merely join the next side.
+priv fn author_check_cloud(points: Vec<Point>, walls: Vec<AuthorWall>, owners: Vec<u64>,
+    origin: Point, bulge: f64) fails { DrawingError } {
+    let off = (1.0 / bulge - bulge) / 4.0
+    for k in 0..points.len() {
+        let a = author_local(points[k], origin)?
+        let b = author_local(points[(k+1)%points.len()], origin)?
+        let chord = author_delta(b, a)
+        let radius = chord.length() * (bulge.abs() + 1.0 / bulge.abs()) / 4.0
+        if radius == 0.0 { continue }
+        let center = xy((a.x+b.x)/2.0 - chord.y*off, (a.y+b.y)/2.0 + chord.x*off)
+        for i in 0..walls.len() {
+            if owners[k] == i { continue }
+            let wall = walls[i]
+            if std.num.max(wall.start.x, wall.end.x) < center.x - radius || std.num.min(wall.start.x, wall.end.x) > center.x + radius { continue }
+            if std.num.max(wall.start.y, wall.end.y) < center.y - radius || std.num.min(wall.start.y, wall.end.y) > center.y + radius { continue }
+            let delta = author_delta(wall.end, wall.start)
+            let f = author_delta(wall.start, center)
+            let qa = delta.dot(delta)
+            if qa == 0.0 { continue }
+            let qb = 2.0 * f.dot(delta)
+            let qc = f.dot(f) - radius * radius
+            let root = qb*qb - 4.0*qa*qc
+            if root < 0.0 { continue }
+            let near = 1e-9 * (radius + qa.sqrt())
+            for sign in [-1.0f64, 1.0] {
+                let t = (-qb + sign * root.sqrt()) / (2.0 * qa)
+                if t < 0.0 || t > 1.0 { continue }
+                let p = xy(wall.start.x + delta.x*t, wall.start.y + delta.y*t)
+                let ap = author_delta(p, a)
+                if ap.length() <= near || author_delta(p, b).length() <= near { continue }
+                if chord.cross(ap) * bulge < 0.0 { fail drawing_error("Cloud arc crosses the outline. Use a shorter arc") }
+            }
+        }
+    }
+}
