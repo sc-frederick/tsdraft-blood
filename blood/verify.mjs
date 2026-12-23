@@ -3,6 +3,7 @@
 //   node blood/verify.mjs                     everything, in order
 //   node blood/verify.mjs unit                generated files, tests and lint
 //   node blood/verify.mjs build               release libraries and command
+//   node blood/verify.mjs build --only wasm   one of native, wasm and command
 //   node blood/verify.mjs checks --shard 1/4  a quarter of the comparisons
 //
 // Checks in one process run one at a time, since several measure time or
@@ -156,7 +157,11 @@ const checks = [
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { shard: { type: "string", default: "1/1" }, list: { type: "boolean" } },
+  options: {
+    shard: { type: "string", default: "1/1" },
+    only: { type: "string", default: "all" },
+    list: { type: "boolean" },
+  },
 });
 
 const stages = positionals.length > 0 ? positionals : ["unit", "build", "checks"];
@@ -191,7 +196,9 @@ function build() {
   // installed command. Its TypeScript implementation imports tsdraft by name.
   run("node", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json"], join(here, ".."));
   run("node", ["scripts/builder-docs.ts"], join(here, ".."));
-  run("./build.sh", []);
+  run("./build.sh", [values.only]);
+
+  if (!["all", "command"].includes(values.only)) return;
   run("blood", ["build", "tsdraft.author.main", "--release", "--opt", "3", "-o", "dist/author"]);
   writeFileSync(join(here, "dist/plate.json"), execFileSync("dist/author", [], { cwd: here }));
 }
