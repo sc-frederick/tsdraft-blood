@@ -89,15 +89,8 @@ async function exercise(format, editor, source) {
     const actual = run(mode, [source, edit]);
     const copy = Buffer.from(actual.written, "base64");
 
-    // DWG can repack unchanged pages. Compare the ordered object and
-    // section bytes even when the edit gives the existing path again.
-    if (format === "dwg" && digest(expected) === digest(source)) {
-      const got = editor.records(copy);
-      const held = editor.records(expected);
-      assert.deepEqual([...got.keys()], [...held.keys()]);
-
-      for (const [key, bytes] of held) assert.equal(Buffer.compare(got.get(key), bytes), 0, key);
-    } else assert.equal(digest(copy), digest(expected));
+    // A path already in place must preserve the entire source container.
+    assert.equal(digest(copy), digest(expected));
     assert.equal(actual.sha256, digest(copy));
     assert.equal(actual.plan, editHash(edit));
     assert.deepEqual(actual.diagnostics, lintEdit(edit, read));
@@ -146,7 +139,7 @@ async function exercise(format, editor, source) {
     // An incomplete legacy escape is a legal folder name. The audit
     // compares the exact reference encoding, even for a supplied copy.
     const literal = plan(xref("BASE", "sub\\U+0041\\M+base.dwg"));
-    await audit(literal, editor.edit(source, literal, read), true);
+    await audit(literal, await write(literal), true);
     await audit(edit, editor.edit(source, literal, read));
     const { document } = readDWGBytes(copy);
     const name = "AcDb:AuxHeader";

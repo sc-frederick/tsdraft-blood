@@ -15,6 +15,10 @@ priv struct RwDwgTake {
 priv struct RwDwgScene {
     drawing:str
     source:RwDxfDoc
+    geometry:str
+    dimensions:bool
+    boundary:u64=0
+    listed:Vec<u64> = []
     space:u64
     mode:f64
     handles:std.BTreeMap<u64,u64> = std.BTreeMap.new()
@@ -23,6 +27,7 @@ priv struct RwDwgScene {
 
 priv struct RwDwgBlock {
     name:str
+    anonymous:bool=false
     handle:u64
     scene:u64
     end:u64=0
@@ -37,6 +42,8 @@ priv struct RwDwgLibrary {
     made:std.BTreeMap<str,u64> = std.BTreeMap.new()
     existing:std.BTreeMap<str,u64> = std.BTreeMap.new()
     layers:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    high:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    styles:std.BTreeMap<str,u64> = std.BTreeMap.new()
     records:u64=0
 }
 
@@ -55,7 +62,9 @@ priv fn rw_dwg_target(db:DwDb,layout:str) -> (u64,f64) fails { DrawingError } {
 // Simple, un-attributed INSERTs can use the direct record writer. A block
 // with defaults needs the drawing writer even if no overrides were given.
 priv fn rw_dwg_composite(add:std.json.DocNode,db:DwDb) -> bool {
-    if cad_count(cad_field(add,"definitions"),"blocks")>0 { return true }
+    for key in ["blocks","textStyles","linetypes","dimensionStyles","leaderStyles","tableStyles"] {
+        if cad_count(cad_field(add,"definitions"),key)>0 { return true }
+    }
     let targets:std.BTreeSet<str> = std.BTreeSet.new()
     if rw_dwg_followers(cad_field(add,"model"),mut targets) { return true }
     let layouts=cad_field(add,"layouts")
@@ -71,7 +80,9 @@ priv fn rw_dwg_composite(add:std.json.DocNode,db:DwDb) -> bool {
 priv fn rw_dwg_followers(list:std.json.DocNode,mut targets:std.BTreeSet<str>) -> bool {
     let it=list.elems()
     while it.next(list) is .Some(n) {
-        if cad_str(n,"kind")!="insert" { continue }
+        let kind=cad_str(n,"kind")
+        if kind.ends_with("-dimension") || kind=="leader" || kind=="table" { return true }
+        if kind!="insert" { continue }
         if n.get("attributes").is_some() { return true }
         let _=targets.insert(cad_str(n,"block").ascii_upper_str())
     }
@@ -91,16 +102,27 @@ priv fn rw_dwg_scene(mut ed:RwDwgEdit,db:DwDb,read:std.json.DocNode,defs:std.jso
     o.num("linetypeScale",1.0)
     let drawing=o.json()
     let doc=dwg_checked(drawing)?
+    let dimensions=cad_count(doc.root(),"dimensionStyles")!=0
     let text=model_dxf(doc)?
+    // A mixed file-style fit uses a temporary DIMSTYLE for the drawing
+    // writer. Both placements belong to the same style in the file.
     let source=rw_dxf_scan(text)?
-    let raw=import_dxf_geometry(text)?
+    let raw=if lib.work.fits.aliases.is_empty() { import_dxf_geometry(text)? }
+        else { import_dxf_geometry(rw_dxf_restore_fits(text,lib.work.fits)?)? }
     lib.work.steps+=drawing.len()+text.len()+raw.len()
     lib.records+=source.records.len()
     if lib.records>100000 || lib.work.steps>RW_DXF_OUTPUT { fail drawing_error("DWG block additions exceed work limit") }
     let geometry=read_json(raw)?
     let entities=cad_field(cad_field(geometry.root(),"model"),"entities")
     if entities.len()!=list.len() { fail drawing_error("Incomplete DWG addition geometry") }
-    let scene=RwDwgScene { drawing:move drawing,source:move source,space,mode }
+    let scene=RwDwgScene { dimensions,geometry:raw.clone(),drawing:move drawing,source:move source,space,mode }
+    for (alias,original) in lib.work.fits.originals.entries_cloned() {
+        let i=scene.source.tables.get_cloned("DIMSTYLE:$alias") ?? fail drawing_error("Missing temporary dimension style")
+        let label=if original==RW_DXF_STANDARD { "STANDARD" } else { original.ascii_upper_str() }
+        let target=lib.existing.get_cloned("DIMSTYLE:$label") ?? fail drawing_error("Missing original dimension style")
+        if target==0 { fail drawing_error("Ambiguous dimension style") }
+        scene.handles.insert(dw_mark_key(scene.source.records[i].handle)?,target)
+    }
     let inputs=list.elems()
     let drawn=entities.elems()
     let index=0u64
@@ -133,10 +155,11 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
         for j in 0..lib.scenes[s].source.records.len() {
             let r=lib.scenes[s].source.records[j]
             if r.section=="TABLES" {
-                if r.kind=="TABLE" && rw_dxf_get(r,2)=="BLOCK_RECORD" {
-                    lib.scenes[s].handles.insert(dw_mark_key(r.handle)?,dw_handle(db.variable("blockControl")))
+                if r.kind=="TABLE" {
+                    let control=rw_dwg_control(rw_dxf_get(r,2))
+                    if !control.is_empty() { lib.scenes[s].handles.insert(dw_mark_key(r.handle)?,dw_handle(db.variable(control))) }
                 }
-                if !lint_has(["BLOCK_RECORD","LAYER","STYLE","LTYPE"],r.kind) { continue }
+                if !lint_has(["BLOCK_RECORD","LAYER","STYLE","LTYPE","DIMSTYLE","APPID"],r.kind) { continue }
                 let name=rw_dxf_get(r,2).ascii_upper_str()
                 if r.kind=="LAYER" {
                     if !lib.layers.contains(name) { lib.layers.insert(name,s) }
@@ -149,7 +172,7 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
                     }
                     continue
                 }
-                let key=if name==RW_DXF_STANDARD { "STANDARD" } else { name.clone() }
+                let key=if r.kind=="DIMSTYLE" && name==RW_DXF_STANDARD { "STANDARD" } else { name.clone() }
                 if lib.existing.get_cloned("${r.kind}:$key") is .Some(h) {
                     if h==0 { fail drawing_error("Ambiguous DWG definition $name") }
                     lib.scenes[s].handles.insert(dw_mark_key(r.handle)?,h)
@@ -162,7 +185,14 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
                 let name=rw_dxf_get(r,2)
                 let key=name.ascii_upper_str()
                 if key.starts_with("*MODEL_SPACE") || key.starts_with("*PAPER_SPACE") { continue }
-                if key.starts_with("*") { fail drawing_error("Unsupported anonymous DWG addition") }
+                let prefix=rw_dxf_anon(key)
+                let anonymous=!prefix.is_empty()
+                if anonymous {
+                    let n=(lib.high.get_cloned(prefix) ?? 0)+1
+                    if n>=9007199254740991 { fail drawing_error("DWG picture names exhausted") }
+                    lib.high.insert(prefix.clone(),n)
+                    name="$prefix$n"
+                } else if key.starts_with("*") { fail drawing_error("Unsupported anonymous DWG addition") }
                 let row=lib.scenes[s].source.tables.get_cloned("BLOCK_RECORD:$key") ?? fail drawing_error("Missing generated DWG block")
                 let src=dw_mark_key(lib.scenes[s].source.records[row].handle)?
                 if lib.scenes[s].handles.contains(src) { continue }
@@ -171,8 +201,8 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
                     continue
                 }
                 active=lib.blocks.len()
-                lib.made.insert(key,active)
-                lib.blocks.push(RwDwgBlock { name,handle:ed.seed,scene:s })
+                if !anonymous { lib.made.insert(key,active) }
+                lib.blocks.push(RwDwgBlock { name,anonymous,handle:ed.seed,scene:s })
                 lib.scenes[s].handles.insert(src,ed.seed)
                 lib.scenes[s].take.push(RwDwgTake { index:row,handle:ed.seed,block:active })
                 ed.seed+=1
@@ -186,6 +216,7 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
             ed.seed+=1
         }
         if active!=RW_DXF_NONE { fail drawing_error("Missing generated DWG ENDBLK") }
+        lib.scenes[s].boundary=lib.scenes[s].take.len()
     }
     // The generating drawing already lists its own inserts. Other spaces
     // contribute theirs in transplant order, main entities before blocks.
@@ -203,8 +234,17 @@ priv fn rw_dwg_definitions(mut ed:RwDwgEdit,db:DwDb,mut lib:RwDwgLibrary) fails 
 priv fn rw_dwg_library(mut ed:RwDwgEdit,db:DwDb,root:std.json.DocNode,read:std.json.DocNode,defs:std.json.DocNode,
     model:std.json.DocNode,layouts:std.json.DocNode,mut lib:RwDwgLibrary) -> Vec<RwDwgNewLayer> fails { DrawingError } {
     if cad_count(defs,"blocks")>4096 { fail drawing_error("Too many DWG block definitions") }
+    let blocks=cad_field(read,"blocks")
+    let cursor=blocks.elems()
+    while cursor.next(blocks) is .Some(b) {
+        let name=cad_str(b,"name").ascii_upper_str()
+        let prefix=rw_dxf_anon(name)
+        if prefix.is_empty() || name.len()>11 { continue }
+        let n=std.num.parse_u64(name[2..name.len()]) ?? fail drawing_error("Bad DWG picture name")
+        if n>(lib.high.get_cloned(prefix) ?? 0) { lib.high.insert(prefix,n) }
+    }
     for r in db.records {
-        if !lint_has(["BLOCK_RECORD","STYLE","LTYPE"],r.key) { continue }
+        if !lint_has(["BLOCK_RECORD","STYLE","LTYPE","DIMSTYLE","APPID"],r.key) { continue }
         let key="${r.key}:${r.s("name").ascii_upper_str()}"
         let h=if lib.existing.contains(key) { 0u64 } else { dw_handle(r.n("handle")) }
         lib.existing.insert(key,h)
@@ -230,6 +270,10 @@ priv fn rw_dwg_library(mut ed:RwDwgEdit,db:DwDb,root:std.json.DocNode,read:std.j
         rw_dwg_scene(mut ed,db,read,defs,sheet.value,label,paper,mut lib)?
     }
     rw_dwg_definitions(mut ed,db,mut lib)?
-    if lib.blocks.len()!=cad_count(defs,"blocks") { fail drawing_error("Unused or conflicting DWG block definitions") }
+    let declared=cad_field(defs,"blocks")
+    let named=declared.elems()
+    while named.next(declared) is .Some(b) {
+        if !lib.made.contains(cad_str(b,"name").ascii_upper_str()) { fail drawing_error("Unused or conflicting DWG block definitions") }
+    }
     rw_dwg_ordered_layers(cad_field(defs,"layers"),lib.layers)?
 }

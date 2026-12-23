@@ -389,6 +389,31 @@ try {
     q.layout("C-101", (sheet) => sheet.layer("0", () => sheet.line([1, 2], [4, 5]))),
   );
   set.compare("xref path", (q) => q.xref(set.read.xrefs[0].name, { path: "sheets/title.dwg" }));
+  const host = createDrawing({ units: "ft" });
+  host.xref("BASE", "base.dwg", { attach: true });
+  host.xref("SURVEY", "survey.dwg");
+  host.insert("BASE", [0, 0]);
+  host.insert("SURVEY", [1, 1]);
+  const original = toDWG(host.build());
+  const links = await fixture(original, "repath");
+
+  const same = links.compare("same xref path preserves the source bytes", (q) =>
+    q.xref("BASE", { path: "base.dwg" }),
+  );
+
+  assert.ok(same.equals(original));
+  links.compare("literal xref paths with incomplete multibyte escapes", (q) =>
+    q.xref("BASE", { path: "sub\\U+0041\\M+base.dwg" }),
+  );
+  reject(
+    original,
+    links.edit((q) => q.xref("BASE", { path: "sub\\M+10041base.dwg" })),
+    "complete multibyte escape in xref path",
+  );
+  links.compare("same and changed xref paths", (q) => {
+    q.xref("BASE", { path: "base.dwg" });
+    q.xref("SURVEY", { path: "model/survey.dwg" });
+  });
   const projected = await history(binary, fixture, reject, site);
   count += projected;
   console.log(`DWG rewrite: ${count} checks passed`);
