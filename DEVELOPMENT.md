@@ -1,7 +1,6 @@
 # Development
 
-This page covers the tests and compilers behind `pnpm verify`, and how to
-release. The [README](README.md#development) has the setup.
+This page covers the tests and compilers behind `pnpm verify`, and CI. The [README](README.md#development) has the setup.
 
 `src/` is the library and `cli/` is the `tsdraft` command. The library must run
 in a browser, so nothing in `src/` imports a Node module, a package or a file
@@ -26,26 +25,23 @@ as `pnpm check:tsrs` and as an informational CI step. It tracks TypeScript 7.1
 beta, so it does not gate releases yet. Its WebAssembly build is the planned
 route for type-checking drawings in a browser playground.
 
-## Releasing
+## CI
 
-Bump `version` in `package.json`, run `pnpm standard:files` and add a CHANGELOG entry.
+[CI](.github/workflows/ci.yml) runs on every pull request and on pushes to `blood`. It runs:
+
+- the format, lint and type checks, and the TypeScript tests on Node 22 and 24
+- the Blood unit tests on the VM and the native engine, `blood check` and `blood lint`
+- release builds of the native library, the Wasm module and the standalone command
+- the comparisons with TypeScript in `blood/verify.mjs`, split into six shards
+- the library's tests with its public functions replaced by the native and Wasm engines
+- an install of the packed npm package with each engine
+
+Every action a workflow uses is pinned to a full commit SHA, with its version in a comment.
+[install-toolchain.sh](blood/install-toolchain.sh) pins the Blood release and its checksum. Update
+it with `blood/package.blood`.
+
+## Version
+
+To change the version, edit `version` in `package.json` and run `pnpm standard:files`.
 The command updates `src/version.ts`, the `$id` of `standard.schema.json` and the versions
-in both plugin manifests, the server command and the skill. Test the
-[plugin installs](README.md#claude-code-and-codex) with a packed copy in a fresh
-project before release. Repeat with the registry package after publication.
-
-To check a release candidate, run [macOS plugin install](.github/workflows/macos-install.yml)
-manually from Actions on the commit to test. It packs the checkout, installs both
-clients in fresh profiles, checks the lot drawing and requests previews of the
-sample DWG over the shared MCP command. The five minutes start with plugin
-installation, after the build and client setup. No account or model is needed.
-
-After the export pull request merges, publish a GitHub release tagged
-`v<version>` on the commit it made. The Release workflow checks that the tag
-matches the version, runs `pnpm verify` and packs the package in one job, then
-publishes that tarball to npm through
-[trusted publishing](https://docs.npmjs.com/trusted-publishers) in another, so no
-npm token is stored anywhere. Only the second job may ask for the OIDC token, and
-it installs nothing and runs no package script. npm adds a provenance attestation
-that links each version to the commit it was built from. Every action a workflow
-uses is pinned to a full commit SHA, with its version in a comment.
+in both plugin manifests, the server command and the skill.

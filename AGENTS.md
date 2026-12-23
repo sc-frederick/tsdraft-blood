@@ -1,6 +1,6 @@
 # tsdraft-blood
 
-Work on the port in `blood/`. Use the existing TypeScript library and tests as
+Work on the port in `blood/`, from the `blood` branch. `main` mirrors upstream. Use the existing TypeScript library and tests as
 the reference for tsdraft behavior. Read [the tsdraft rules](docs/agents/README.md)
 before changing the TypeScript implementation.
 
@@ -21,3 +21,7 @@ Run Blood commands from `blood/`. Iterate with `blood test`, then run
 `blood check`, `blood lint` and the [build checks](blood/README.md).
 From the repository root, run `blood/verify.sh` and `pnpm verify`. For changes
 to the shipped adapters, also run `pnpm build && node blood/check-package.mjs`.
+
+Keep the TypeScript in `src/` and `cli/src/`. The Blood adapters import all of `src/`
+for the cases Blood declines, the npm package runs `cli/`, and the checks compare against both.
+Remove a TypeScript function only when no adapter, package or check uses it.

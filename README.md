@@ -1,4 +1,14 @@
-> **tsdraft-blood** is an experimental fork. See the [Blood setup](blood/README.md) and [agent guide](AGENTS.md). The TypeScript library below remains the reference implementation.
+> **tsdraft-blood** is a port of [tsdraft](https://github.com/Surfside-Software/tsdraft) to
+> [Blood](https://github.com/anomalyco/blood). The engine reads, writes, edits, checks and plots
+> drawings as a native library, a WebAssembly module or a command that needs no Node.
+> Start with [the port's README](blood/README.md).
+>
+> Blood is early pre-alpha and its ownership checker still accepts some unsafe programs, so
+> don't rely on this fork in production or feed it files you don't trust. It isn't published to npm.
+> The TypeScript library described below is still here. The port falls back to it for cases Blood
+> declines, and CI compares the two.
+>
+> [![CI](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/ci.yml/badge.svg?branch=blood)](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/ci.yml)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Surfside-Software/tsdraft/main/docs/assets/tsdraft-logo-dark.svg">
@@ -26,7 +36,6 @@ Using Claude Code or Codex? [Install the local plugin](#claude-code-and-codex).
 For other agents, connect `npx tsdraft mcp` and read [the guide for agents](docs/guide.md).
 
 [![npm](https://img.shields.io/npm/v/tsdraft?color=1aafc8)](https://www.npmjs.com/package/tsdraft)
-[![CI](https://img.shields.io/github/actions/workflow/status/Surfside-Software/tsdraft/ci.yml?branch=main&label=CI)](https://github.com/Surfside-Software/tsdraft/actions/workflows/ci.yml)
 [![License](https://img.shields.io/npm/l/tsdraft?color=1aafc8)](LICENSE)
 
 <a href="https://github.com/Surfside-Software/tsdraft/tree/main/examples">
@@ -620,14 +629,15 @@ pnpm readme:drawing  # redraws the pictures in docs/assets/ from the examples
 pnpm bench           # times the command from a save to the redrawn picture
 ```
 
+These commands cover the TypeScript library. [The port's README](blood/README.md#build-and-verify)
+covers the Blood build and its comparisons with TypeScript.
 [DEVELOPMENT.md](DEVELOPMENT.md) covers the package smoke test, the
-TypeScript compilers and releasing.
+TypeScript compilers and CI.
 
 ## Contributing
 
-tsdraft is developed in a private repository and published here through pull
-requests from the `export` branch. Issues are welcome.
-[`CONTRIBUTING.md`](CONTRIBUTING.md) says how changes arrive.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) says which branch to use and how to bring in
+upstream changes.
 
 ## License
 

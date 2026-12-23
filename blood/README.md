@@ -7,7 +7,10 @@ The [local npm builds](#install-a-local-npm-build) keep the `tsdraft` import
 and the CLI for existing TypeScript projects. They run supported operations in
 Blood and keep the TypeScript implementations available for other inputs.
 
-This fork is experimental. An ordinary `pnpm build` builds the reference
+Blood is early pre-alpha. Its ownership checker has [known
+gaps](../.repos/blood/.github/SECURITY.md#what-blood-does-and-doesnt-protect), so
+a memory error in the native library or command is possible. Don't use this fork in
+production or on files you don't trust. An ordinary `pnpm build` builds the reference
 implementation. The commands below do not publish a package.
 
 ## Build and verify
@@ -29,6 +32,16 @@ node blood/check-package.mjs
 
 [verify.sh](verify.sh) runs the Blood tests on the VM and native engine, checks
 and lints the package, builds both libraries and the command and runs the comparison tests.
+[verify.mjs](verify.mjs) can run one stage, or a share of the comparisons on each of several
+machines, as CI does. On Ubuntu, [install-toolchain.sh](install-toolchain.sh) installs the
+same Blood and LLVM as CI.
+
+```sh
+node blood/verify.mjs unit
+node blood/verify.mjs build --only wasm
+node blood/verify.mjs checks --shard 1/6
+```
+
 Use [build.sh](build.sh) alone to rebuild. All generated files go in `blood/dist/`.
 The build names `tsdraft.compress_page` as its entry point. Blood includes all
 exports listed in the manifest. The header in `dist/tsdraft.h` describes the

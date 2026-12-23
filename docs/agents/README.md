@@ -102,6 +102,5 @@ own, and each is as binding as these: before you change a part, read its page. A
   runs its tests too.
 - The one dependency is `@resvg/resvg-js`, the command's PNG renderer, and it is optional. The
   command must keep working without it. Add no other dependency.
-- Changes reach this repo only through export pull requests, as
-  `CONTRIBUTING.md` says, and [DEVELOPMENT.md](../../DEVELOPMENT.md) says how to
-  release. Never publish from a laptop with a token.
+- `blood` is the branch to work from and `main` mirrors upstream, as
+  `CONTRIBUTING.md` says. This fork publishes nothing to npm.
