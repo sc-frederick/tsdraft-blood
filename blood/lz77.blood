@@ -1,0 +1,264 @@
+// AC1018+ data pages (ODA 4.7). Match the default parser in src/write/dwg/lz77.ts,
+// including the first candidate chosen when two paths have the same cost.
+namespace tsdraft
+
+priv const PAGE_SIZE: u64 = 0x7400
+priv const UNREACHED: u64 = 65535
+priv const CHAIN_DEPTH: u64 = 64
+priv const NICE: u64 = 128
+
+// The page and even its all-literal encoding fit in 16 bits.
+@derive(Copy)
+priv struct Step {
+    priv cost: u16
+    priv literals: u16
+    priv length: u16
+    priv distance: u16
+}
+
+@derive(Copy)
+priv struct Candidate {
+    priv length: u64
+    priv distance: u64
+}
+
+priv fn extra(n: u64) -> u64 {
+    (n + 254) / 255
+}
+
+priv fn header(n: u64) -> u64 {
+    if n <= 3 { return 0 }
+    if n <= 18 { return 1 }
+    1 + extra(n - 18)
+}
+
+priv fn match_cost(length: u64, distance: u64) -> u64 {
+    if distance <= 1024 && length <= 14 { return 2 }
+    if distance > 16384 && length < 4 { return 0 }
+    let limit: u64 = if distance <= 16384 { 33 } else { 9 }
+    if length <= limit { return 3 }
+    3 + extra(length - limit)
+}
+
+// A run-on length ends in 1..255. Each preceding zero adds 255.
+priv fn run_on(mut out: [u8], start: u64, n: u64) -> u64 {
+    let at = start
+    let left = n
+    while left > 255 {
+        out[at] = 0
+        at += 1
+        left -= 255
+    }
+    out[at] = left.to_u8()
+    at + 1
+}
+
+priv fn write_match(mut out: [u8], step: Step, following: u64) {
+    let length = step.length.to_u64()
+    let distance = step.distance.to_u64()
+    let at = step.cost.to_u64() - match_cost(length, distance)
+    let tail: u64 = if following <= 3 { following } else { 0 }
+    let d = distance - 1
+    if distance <= 1024 && length <= 14 {
+        out[at] = (((length + 1) << 4) | ((d & 3) << 2) | tail).to_u8()
+        out[at + 1] = (d >> 2).to_u8()
+        return
+    }
+
+    let far = distance > 16384
+    let offset = if far { distance - 16384 } else { d }
+    let limit: u64 = if far { 9 } else { 33 }
+    let opcode: u64 = if far { 0x10 } else { 0x20 }
+    if length <= limit {
+        out[at] = (opcode + length - 2).to_u8()
+        at += 1
+    } else {
+        out[at] = opcode.to_u8()
+        at = run_on(mut out, at + 1, length - limit)
+    }
+    out[at] = (((offset & 63) << 2) | tail).to_u8()
+    out[at + 1] = (offset >> 6).to_u8()
+}
+
+// The minimum cost at a boundary is also its output offset. Walking
+// backwards makes the following literal count available without a token list.
+priv fn encode(data: [u8], steps: [Step], mut out: [u8]) -> u32 {
+    let n = data.len()
+    let end: u64 = 0
+    let size = n + header(n)
+    for i in 1..=n {
+        let run = n - i
+        let cost = steps[i].cost.to_u64() + run + header(run)
+        if cost < size {
+            end = i
+            size = cost
+        }
+    }
+    if out.len() < size + 3 { return 0 }
+    out[size] = 0x11
+    out[size + 1] = 0
+    out[size + 2] = 0
+
+    let literals = n - end
+    while true {
+        let step = steps[end]
+        let at = step.cost.to_u64()
+        if literals >= 4 {
+            if literals <= 18 {
+                out[at] = (literals - 3).to_u8()
+                at += 1
+            } else {
+                out[at] = 0
+                at = run_on(mut out, at + 1, literals - 18)
+            }
+        }
+        for k in 0..literals { out[at + k] = data[end + k] }
+        if end == 0 { break }
+        write_match(mut out, step, literals)
+        literals = step.literals.to_u64()
+        end -= step.length.to_u64() + literals
+    }
+    (size + 3).to_u32()
+}
+
+// Compare eight bytes at once, stopping before the end of the later slice.
+priv fn common_length(data: [u8], p: u64, i: u64) -> u64 {
+    let remaining = data.len() - i
+    let length: u64 = 0
+    while length + 8 <= remaining {
+        let diff = std.bytes.load_u64_le(data, p + length) ^ std.bytes.load_u64_le(data, i + length)
+        if diff != 0 { return length + (diff.trailing_zeros() >> 3) }
+        length += 8
+    }
+    while length < remaining && data[p + length] == data[i + length] {
+        length += 1
+    }
+    length
+}
+
+/// Compress a single DWG data page into disjoint caller storage. Returns zero
+/// for a short or oversized page or insufficient space, without touching out.
+@export("tsdraft_compress_page")
+pub fn compress_page(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len()
+    if n < 4 || n > PAGE_SIZE { return 0 }
+    let steps = Vec.filled(n + 1, Step { cost: 65535, literals: 0, length: 0, distance: 0 })
+    steps[0].cost = 0
+    // One-based links reserve zero for an empty bucket.
+    let heads: Vec<u16> = Vec.filled(32768, 0)
+    let prev: Vec<u16> = Vec.filled(n, 0)
+    let candidates = Vec.filled(CHAIN_DEPTH, Candidate { length: 0, distance: 0 })
+    let best_base = UNREACHED
+    let best_at: u64 = 0
+    let skip: u64 = 0
+
+    for i in 0..(n - 2) {
+        let key = (data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()
+        let bucket = (key * 0x9e37) & 32767
+        let link = heads[bucket].to_u64()
+        prev[i] = heads[bucket]
+        heads[bucket] = (i + 1).to_u16()
+        if i < 4 { continue }
+
+        // Add n to cost[b] - b to compare long literal runs without signed arithmetic.
+        let b = i - 4
+        let base = steps[b].cost.to_u64() + n - b
+        if base < best_base {
+            best_base = base
+            best_at = b
+        }
+        if i < skip || link == 0 { continue }
+
+        let reach = steps[i].cost.to_u64()
+        let literals: u64 = 0
+        for k in 1..=3 {
+            let c = steps[i - k].cost.to_u64() + k
+            if c < reach {
+                reach = c
+                literals = k
+            }
+        }
+        let run = i - best_at
+        let long_cost = steps[best_at].cost.to_u64() + run + header(run)
+        if long_cost < reach {
+            reach = long_cost
+            literals = run
+        }
+
+        // Nearest first. Only longer matches can cover a new length.
+        let count: u64 = 0
+        let best: u64 = 2
+        let remaining = n - i
+        for _ in 0..CHAIN_DEPTH {
+            if link == 0 || best == remaining { break }
+            let p = link - 1
+            link = prev[p].to_u64()
+            if data[p + best] != data[i + best] { continue }
+            let length = common_length(data, p, i)
+            if length <= best { continue }
+            candidates[count] = Candidate { length, distance: i - p }
+            count += 1
+            best = length
+            if best >= NICE { break }
+        }
+        if count == 0 { continue }
+
+        // At 128 bytes the writer commits to the entire longest match.
+        let first: u64 = 0
+        let low: u64 = 3
+        if best >= NICE {
+            first = count - 1
+            low = best
+            skip = i + best
+        }
+        for k in first..count {
+            let candidate = candidates[k]
+            for length in low..=candidate.length {
+                let bytes = match_cost(length, candidate.distance)
+                if bytes == 0 { continue }
+                let cost = reach + bytes
+                let stop = i + length
+                if cost < steps[stop].cost.to_u64() {
+                    steps[stop] = Step {
+                        cost: cost.to_u16(), literals: literals.to_u16(),
+                        length: length.to_u16(), distance: candidate.distance.to_u16()
+                    }
+                }
+            }
+            low = candidate.length + 1
+        }
+    }
+    encode(data, steps, mut out)
+}
+
+test "four literals and a terminator" {
+    let out: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert compress_page(b"abcd", mut out) == 8
+    assert std.bytes.eq(out, b"\x01abcd\x11\x00\x00")
+}
+
+test "overlapping match with two trailing literals" {
+    let out = [0u8; 12]
+    assert compress_page(b"abcdabcdabcdXY", mut out) == 12
+    assert std.bytes.eq(out, b"\x01abcd\x9e\x00XY\x11\x00\x00")
+}
+
+test "reject invalid page lengths and short output without writing" {
+    let out = [42u8; 7]
+    assert compress_page(b"abc", mut out) == 0
+    assert compress_page(b"abcd", mut out) == 0
+    let big: Vec<u8> = Vec.filled(PAGE_SIZE + 1, 0)
+    let room: Vec<u8> = Vec.filled(PAGE_SIZE + 256, 42)
+    assert compress_page(big, mut room.items.slice_mut(0, PAGE_SIZE + 256)) == 0
+    assert room[0] == 42
+    for b in out { assert b == 42 }
+}
+
+test "far matches need four bytes and run-on lengths change cost after 255" {
+    assert match_cost(3, 16385) == 0
+    assert match_cost(4, 16385) == 3
+    assert match_cost(264, 16385) == 4
+    assert match_cost(265, 16385) == 5
+    assert match_cost(288, 16384) == 4
+    assert match_cost(289, 16384) == 5
+}
