@@ -74,6 +74,7 @@ node check-cli-shows.mjs dist/tsdraft-blood
 node check-render-edit.mjs dist/tsdraft-blood
 node check-command-write.mjs dist/tsdraft-blood
 node check-edit-module.mjs dist/tsdraft-blood
+node check-render-typescript.mjs dist/tsdraft-blood
 node check-project-xrefs.mjs dist/tsdraft-blood
 blood build tsdraft.write_check.main --dev -o dist/write-check
 node check-cli-write.mjs dist/write-check

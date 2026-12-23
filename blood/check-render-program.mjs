@@ -148,6 +148,16 @@ function checkLocations() {
     assert.equal(lines[d.call.line - 1].slice(d.call.column - 1, d.call.column + 3), "text");
   }
 
+  const brief = render([...args, "--brief"], 0, node);
+
+  for (const { call } of overlaps) {
+    const at = `detail:plan #β.ts:${call.line}:${call.column}`;
+    assert.ok(
+      brief.diagnostics.some((d) => d.at === at),
+      at,
+    );
+  }
+
   assert.ok(!readFileSync(report.outputs.drawingJson, "utf8").includes(name));
   lines.splice(
     -1,

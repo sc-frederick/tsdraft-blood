@@ -1,0 +1,130 @@
+// Only a trusted render module selects a project. Neither the compiler nor
+// the configuration is taken from drawing data or a linked CAD file.
+namespace tsdraft
+
+priv const TSC_NS: u64 = 60000000000
+priv const TSC_TIMEOUT: str = "tsc ran for longer than 60000 ms and was ended"
+priv const TSC_SIGNAL: str = "tsc was ended by a signal"
+
+priv fn tsc_root(path: str) -> str needs { std.sys.Fs } fails { DrawingError } {
+    let start = std.path.parent(path) ?? fail drawing_error("Missing module folder")
+    let project = start.clone()
+    while !(std.sys.Fs.exists(std.path.join(project,"package.json")) ?? false) {
+        // Without a package, the drawing's own directory is the project.
+        project = std.path.parent(project) ?? {
+            project = start.clone()
+            break
+        }
+    }
+    let root = start.clone()
+    while !(std.sys.Fs.exists(std.path.join(root,"tsconfig.json")) ?? false) {
+        if root==project { fail drawing_error("No tsconfig.json from $start up to $project, so tsc has nothing to check") }
+        root = std.path.parent(root) ?? fail drawing_error("Missing project folder")
+    }
+    move root
+}
+
+// Resolve the nearest installed package, including hoisted and linked
+// node_modules directories. Never search PATH for a global tsc.
+priv fn tsc_program(root: str) -> str needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    let folder = root.clone()
+    loop {
+        let path = std.path.join(folder,"node_modules/typescript/package.json")
+        if (std.path.file_name(folder) ?? "")!="node_modules" && (std.sys.Fs.exists(path) ?? false) {
+            let manifest = std.sys.Fs.resolve(path)?
+            let dir = std.path.parent(manifest) ?? fail drawing_error("Missing TypeScript package folder")
+            let bytes = std.sys.Fs.read_regular_bounded(manifest,1048576)?
+            let text = bytes.to_str() ?? fail drawing_error("Invalid TypeScript package: $manifest")
+            let doc = std.json.Doc.parse(text) ?? fail drawing_error("Invalid TypeScript package: $manifest")
+            let pkg = doc.root()
+            let bin = pkg.get("bin") ?? fail drawing_error("The TypeScript at $dir names no tsc")
+            let name = cad_str(bin,"tsc")
+            if !cad_field(pkg,"version").is_str() || name.is_empty() || name.contains("\x00") {
+                fail drawing_error("The TypeScript at $dir names no tsc")
+            }
+            return shows_path(dir,name)
+        }
+        folder = std.path.parent(folder) ?? break
+    }
+    fail drawing_error("check runs the project's own TypeScript, and none is installed from $root: install typescript and @types/node, as the guide's \"Setup\" says")
+}
+
+priv fn tsc_run(root: str, compiler: str) -> (str,u8)
+    needs { std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    cmd.cwd = root.clone()
+    cmd.args = [compiler.clone(),"--noEmit","--pretty","false","--project",root.clone()]
+    cmd.timeout_ns = TSC_NS
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .MergeStdout
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd,opts)?
+    defer child.abort()
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now()-started >= TSC_NS { fail drawing_error(TSC_TIMEOUT) }
+        // A killed launcher can leave its worker holding the pipe open.
+        // Check the leader between bounded reads and end its group on exit.
+        if child.try_wait()? is .Some(exit) && !(exit is .Code { .. }) { fail drawing_error(TSC_SIGNAL) }
+        let count = child.read_stdout_within(mut bytes,50000000) catch {
+            std.sys.IoError { kind:.TimedOut, .. } => continue
+            e => fail e
+        }
+        if count==0 { break }
+        if bytes.len()>DRAWING_JSON_LIMIT { fail drawing_error("tsc printed more than 67108864 characters") }
+    }
+    let exit = child.wait_within(TSC_NS)? ?? fail drawing_error(TSC_TIMEOUT)
+    let .Code { code } = exit else { fail drawing_error(TSC_SIGNAL) }
+    (std.text.from_utf8_lossy(bytes),code)
+}
+
+priv fn tsc_result(root: str, output: str, code: u8) -> str fails { DrawingError } {
+    // Keep exactly the same diagnostics and continuation lines as check().
+    // Render omits the version and makes each file absolute at the config.
+    let args = DxJson {}
+    args.text("output",output)
+    args.put("code","$code")
+    let raw = brief_check(read_json(args.json())?.root(),false)?
+    let report = read_json(raw)?
+    if cad_str(report.root(),"kind")!="ok" { fail drawing_error(cad_str(report.root(),"message")) }
+    let check = cad_field(report.root(),"check")
+    let list = cad_field(check,"diagnostics")
+    let items: Vec<str> = []
+    let left = DRAWING_JSON_LIMIT-128
+    let it = list.elems()
+    while it.next(list) is .Some(d) {
+        let row = if d.get("file") is .Some(file) {
+            inspect_replace(d,"file",std.json.encode(shows_path(root,file.as_str() ?? "")))
+        } else { standard_raw(d) }
+        if row.len()+1>left { fail drawing_error("Too many compiler diagnostics") }
+        left -= row.len()+1
+        items.push(move row)
+    }
+    let result = DxJson {}
+    result.flag("ok",cad_bool(check,"ok"))
+    result.array("diagnostics",items)
+    result.json()
+}
+
+priv fn render_typescript(path: str) -> str
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    if !std.path.is_abs(path) || !lint_has(["ts","mts","cts","tsx","js","mjs","cjs","jsx"],std.path.extension(path) ?? "") ||
+        std.sys.Fs.resolve(path)?!=path || std.sys.Fs.stat(path)?.kind!=.File {
+        fail drawing_error("--check requires a trusted TypeScript or JavaScript module")
+    }
+    let why = try {
+        let root = tsc_root(path)?
+        let compiler = tsc_program(root)?
+        let (output,code) = tsc_run(root,compiler)?
+        return tsc_result(root,output,code)?
+    } catch {
+        DrawingError { message } => message
+        std.sys.IoError { kind:.TimedOut, .. } => TSC_TIMEOUT
+        std.sys.IoError { kind, .. } => "tsc did not run: ${kind.message()}"
+    }
+    let result = DxJson {}
+    result.flag("ok",false)
+    result.text("error",why)
+    result.json()
+}

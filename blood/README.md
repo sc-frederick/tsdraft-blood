@@ -308,8 +308,13 @@ inputs as the program form. Export plain data. Explicit maps and checks on
 the command line take precedence. Preview tracks local module imports,
 including missing files. For drawings built with `tsdraft` it also serves
 source locations for entities, layouts and viewports at `/calls.json`. The
-locations and the pictures always refer to the same displayed build. Use
-the npm CLI for TypeScript compiler checks.
+locations and the pictures always refer to the same displayed build.
+
+For trusted modules, `render --check` runs the project's TypeScript compiler
+with `--noEmit`. The report includes `typescript.ok` and either diagnostics
+or a setup error. The compiler has its own 60 second limit. A type error
+doesn't prevent a preview. Only use this option with a project you trust,
+including its installed dependencies.
 
 For a trusted TypeScript file exporting `editDrawing(...)`, use the same
 Node setup. The source path is relative to the module. Blood reads that
