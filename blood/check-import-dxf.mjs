@@ -164,6 +164,7 @@ for (const input of [
   start + "0\nLINE\n10\n",
   start + "0\nINSERT\n66\n1\n" + end,
   start + "0\nPOLYLINE\n" + end,
+  start + "0\nMLINE\n73\n1\n11\n1\n" + end,
   start + "0\nVERTEX\n" + end,
   start + "0\nTEXT\n1\n" + "x".repeat(1048577) + "\n" + end,
 ]) {

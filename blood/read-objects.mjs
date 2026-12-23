@@ -236,33 +236,23 @@ export function readObject(call, input, options, dwg = false) {
 
   if (!file) return;
   const symbol = dwg ? "tsdraft_import_dwg" : "tsdraft_import_dxf";
+  const decoded = isString(input);
   let json;
 
-  if (options === undefined) json = readSnapshot(call, symbol, file, false);
-  else {
-    if (isProxy?.(options) || !isPlainRecord(options)) return;
+  if (options !== undefined && (isProxy?.(options) || !isPlainRecord(options))) return;
 
-    if (Object.keys(options).some((key) => key !== "geometry")) {
-      // readOptionsSnapshot uses plainBytes to decline nested accessors
-      // and proxies, and serializes the options exactly once.
-      json = readOptionsSnapshot(call, symbol, file, options);
-    } else {
-      const geometry = Object.hasOwn(options, "geometry") ? options.geometry : false;
+  if (decoded || (options && Object.keys(options).some((key) => key !== "geometry"))) {
+    // A string is already decoded. Pass that fact even for a census with
+    // no options so the reader can ignore a legacy code page header.
+    json = readOptionsSnapshot(call, symbol, file, options ?? {}, decoded);
+  } else {
+    const geometry = options && Object.hasOwn(options, "geometry") ? options.geometry : false;
 
-      if (!isBoolean(geometry)) return;
-      json = readSnapshot(call, symbol, file, geometry);
-    }
+    if (!isBoolean(geometry)) return;
+    json = readSnapshot(call, symbol, file, geometry);
   }
 
   if (!json) return;
-  const read = JSON.parse(json);
 
-  // A string is already decoded. The byte reader honors a legacy header.
-  // Its values can only be reused for ASCII in that case.
-  if (isString(input) && read.encoding !== "utf-8") {
-    if (file.length !== input.length) return;
-    read.encoding = "utf-8";
-  }
-
-  return restore(read, dwg);
+  return restore(JSON.parse(json), dwg);
 }

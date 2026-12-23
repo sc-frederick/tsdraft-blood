@@ -1,11 +1,13 @@
-// Direct comparisons against the byte reader. Neither path can use the
-// JavaScript fallback in readAPI when the native reader declines an input.
+// Compare the CLI and Wasm directly with the reference reader. Only
+// fallback tests call the public engine, so a native refusal stays visible.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { readDXF } from "../src/index.ts";
+import { createDrawing, readDXF, toDWG } from "../src/index.ts";
+import { createEngine } from "./engine.mjs";
 import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
+import { readObject } from "./read-objects.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
@@ -13,6 +15,7 @@ const wasm = process.argv[3] ?? join(import.meta.dirname, "dist/tsdraft.wasm");
 const call = await wasmEngine(readFileSync(wasm), (raw) => raw);
 const symbol = "tsdraft_import_dxf";
 let count = 0;
+let objectCount = 0;
 
 async function compare(name, source) {
   const bytes = Buffer.from(source);
@@ -42,6 +45,175 @@ const section = (kind, ...records) =>
 const drawing = (...records) => section("ENTITIES", ...records) + groups(0, "EOF");
 const text = (value) => groups(0, "TEXT", 10, 0, 20, 0, 40, 1, 1, value);
 const line = (id) => groups(0, "LINE", 5, id, 330, "A", 10, 0, 20, 1, 11, 2, 21, 3);
+
+// Only a string can override the declared encoding. Its bytes and digest
+// still refer to the original UTF-8 input even across a surrogate pair.
+const legacy = section(
+  "HEADER",
+  groups(9, "$ACADVER", 1, "AC1015", 9, "$DWGCODEPAGE", 3, "ANSI_1252"),
+);
+
+const namedLayer =
+  legacy +
+  section("TABLES", groups(0, "TABLE", 2, "LAYER", 0, "LAYER", 2, "Café", 70, 0, 0, "ENDTAB")) +
+  groups(0, "EOF");
+
+for (const [name, source] of [
+  ["ASCII", legacy + drawing(text("Cafe"))],
+  ["non-ASCII", legacy + drawing(text("Café"))],
+  ["layer", namedLayer],
+  ["split pair", "999\r\n" + "x".repeat((1 << 20) - 6) + "😀\r\n" + namedLayer],
+]) {
+  const bytes = Buffer.from(source);
+
+  for (const settings of [undefined, { geometry: true }, { geometry: true, fieldText: false }]) {
+    const fromString = readObject(call, source, settings);
+    const fromBytes = readObject(call, bytes, settings);
+    assert.ok(fromString && fromBytes, name + " refused");
+    assert.deepEqual(fromString, await readDXF(source, settings), name + " string");
+    assert.deepEqual(fromBytes, await readDXF(bytes, settings), name + " bytes");
+    assert.equal(fromString.encoding, "utf-8");
+    assert.equal(fromBytes.encoding, "windows-1252");
+    assert.equal(fromString.sha256, fromBytes.sha256);
+    assert.equal(fromString.bytes, bytes.length);
+
+    if (source.endsWith(namedLayer)) {
+      assert.equal(fromString.layers[0].name, "Café");
+      assert.equal(fromBytes.layers[0].name, "CafÃ©");
+    }
+
+    objectCount += 2;
+  }
+}
+
+// An older binary refuses the flagged length. The host must still read
+// the original string, without retrying it as encoded file bytes.
+{
+  let packet;
+
+  const old = createEngine((key, data, ...args) => {
+    if (key === "tsdraft_dxf_read") return call(key, data, ...args);
+    assert.equal(key, symbol + "_with");
+    assert.equal(packet, undefined);
+    packet = data;
+
+    return undefined;
+  });
+
+  assert.deepEqual(await old.readDXF(namedLayer), await readDXF(namedLayer));
+  assert.deepEqual(
+    Buffer.from(packet),
+    Buffer.concat([Buffer.from([2, 0, 0, 128]), Buffer.from("{}" + namedLayer)]),
+  );
+  const short = call(symbol + "_with", packet, 4, true);
+  const required = new DataView(short.buffer, short.byteOffset, 4).getUint32(0, true);
+  assert.ok(required > 4);
+  assert.equal(call(symbol + "_with", packet, required).length, required);
+
+  const damaged = packet.slice();
+  damaged[damaged.indexOf(0xc3)] = 0xff;
+  assert.equal(call(symbol + "_with", damaged, required, true), undefined);
+  damaged[3] = 0;
+  assert.ok(call(symbol + "_with", damaged, required, true));
+}
+
+// The same flag must be rejected even on an otherwise valid DWG request.
+{
+  const file = toDWG(createDrawing().line([0, 0], [1, 2]).build());
+  const packet = Buffer.concat([Buffer.from([2, 0, 0, 0]), Buffer.from("{}"), file]);
+  assert.ok(call("tsdraft_import_dwg_with", packet, 4, true));
+  packet[3] = 128;
+  assert.equal(call("tsdraft_import_dwg_with", packet, 4, true), undefined);
+}
+
+const mlineVertex = (x, start) =>
+  groups(11, x, 21, 2, 12, 1, 22, 0, 13, 0, 23, 1) +
+  groups(74, 2, 41, -3, 41, start, 75, 1, 42, 5, 74, 1, 41, 6, 75, 0);
+
+const multiline = groups(0, "MLINE", 100, "AcDbMline", 71, 3, 72, 2, 73, 2);
+
+await compare(
+  "multiline offsets, changes of start and breaks",
+  drawing(
+    multiline + mlineVertex(2, 3) + mlineVertex(9, 0),
+    multiline + mlineVertex(3, 0) + mlineVertex(9, 2),
+    multiline + groups(11, 2, 21, 7, 74, 3, 41, 1, 41, 0, 41, 2),
+    multiline + groups(210, 1),
+    multiline + groups(230, -1) + mlineVertex(2, 3) + mlineVertex(9, 0),
+    multiline + groups(11, 2, 21, 7, 74, 2, 41, 1),
+    multiline + mlineVertex(3, 0).replace("41\n-3", "75\n0\n41\n-3") + mlineVertex(4, 0),
+    groups(0, "MLINE", 73, 9000000, 11, 2, 21, 7, 74, 0),
+    line("B"),
+  ),
+);
+
+await compare(
+  "degenerate curves, construction geometry and angular measurements",
+  drawing(
+    groups(0, "ELLIPSE", 100, "AcDbEllipse", 11, 1, 40, 1.5),
+    groups(0, "ELLIPSE", 100, "AcDbEllipse", 11, 0, 21, 0, 40, 1),
+    groups(0, "ELLIPSE", 100, "AcDbEllipse", 31, 1, 40, 0.5),
+    groups(0, "RAY", 11, 0, 21, 0),
+    groups(0, "RAY", 11, 3, 21, 4, 210, 1),
+    groups(0, "XLINE", 11, 2, 31, 1),
+    groups(0, "POINT", 10, 8, 20, 4, 50, 90, 210, 1, 230, -1),
+    groups(0, "DIMENSION", 70, 5, 42, 1e308),
+    groups(0, "DIMENSION", 70, 2, 42, -1e308),
+    groups(0, "DIMENSION", 70, 2, 42, -1),
+    groups(0, "DIMENSION", 70, 5, 42, 1e306),
+    line("C"),
+  ),
+);
+
+const pattern = (n, dashes, ...values) =>
+  groups(0, "HATCH", 100, "AcDbHatch", 70, 0, 91, 0, 75, 0, 76, 1, 78, n) +
+  groups(53, 45, 43, 0, 44, 0, 45, 0, 46, 1, 79, dashes) +
+  values.map((v) => groups(49, v)).join("");
+
+await compare(
+  "hatch pattern and dash counts in both directions",
+  drawing(
+    pattern(0, 0),
+    pattern(2, 0),
+    pattern(1, 1),
+    pattern(1, 0, 2),
+    pattern(1, 2, 3, -1),
+    pattern(1, 1) + groups(98, 0, 49, 1),
+    pattern(1, 0) + groups(98, 0, 53, 30),
+    line("D"),
+  ),
+);
+
+await compare(
+  "tilted raster graphics and overflowing PDF clip",
+  drawing(
+    groups(0, "WIPEOUT", 100, "AcDbWipeout", 31, 1),
+    groups(0, "IMAGE", 100, "AcDbRasterImage", 30, -1),
+    groups(0, "PDFUNDERLAY", 100, "AcDbUnderlayReference", 230, -1),
+    groups(0, "IMAGE", 30, 2, 100, "AcDbRasterImage", 30, 0, 210, 1),
+    groups(0, "WIPEOUT", 31, 0, 100, "AcDbWipeout", 31, 1),
+    groups(0, "PDFUNDERLAY", 230, -1, 100, "AcDbUnderlayReference", 11, 1, 11, 2, 21, 2),
+    groups(
+      0,
+      "PDFUNDERLAY",
+      100,
+      "AcDbUnderlayReference",
+      41,
+      1e308,
+      42,
+      1e308,
+      11,
+      1,
+      21,
+      1,
+      11,
+      5,
+      21,
+      5,
+    ),
+    line("E"),
+  ),
+);
 
 const table = section(
   "TABLES",
@@ -246,10 +418,21 @@ for (const [page, bytes] of pages) {
   );
 }
 
+const engine = createEngine(call);
+
 for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n"]) {
   const bytes = Buffer.from(source);
-  await assert.rejects(readDXF(bytes, { geometry: true }));
-  assert.equal(readSnapshot(call, symbol, bytes, true), undefined);
+
+  for (const input of [source, bytes]) {
+    const options = { geometry: true };
+    assert.equal(readObject(call, input, options), undefined);
+    const expected = await readDXF(input, options).catch((error) => error);
+    assert.equal(expected.name, "ReadError");
+    await assert.rejects(engine.readDXF(input, options), {
+      name: expected.name,
+      message: expected.message,
+    });
+  }
 
   const result = spawnSync(binary, ["read-dxf", "--geometry", "-"], {
     input: bytes,
@@ -261,3 +444,5 @@ for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLIN
 }
 
 console.log(count + " DXF reads matched the CLI and both direct Wasm entry points.");
+
+console.log(objectCount + " string and byte reads matched the direct object adapter.");

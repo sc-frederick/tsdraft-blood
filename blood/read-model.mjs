@@ -15,13 +15,17 @@ export function readSnapshot(call, symbol, input, geometry) {
   if (bytes) return decoder.decode(bytes);
 }
 
-export function readOptionsSnapshot(call, symbol, input, options) {
+export function readOptionsSnapshot(call, symbol, input, options, decoded = false) {
   if (input.byteLength > (symbol === "tsdraft_import_dwg" ? limit : 16 * 1024 * 1024)) return;
   const settings = plainBytes(options);
 
   if (!settings) return;
   const data = new Uint8Array(4 + settings.length + input.byteLength);
-  new DataView(data.buffer).setUint32(0, settings.length, true);
+  // DXF bit 31 marks a string already encoded as UTF-8. The same bytes
+  // supplied as a file use the header code page. Earlier readers reject
+  // this as an oversized options packet, leaving the host to read it.
+  const flag = decoded && symbol === "tsdraft_import_dxf" ? 0x80000000 : 0;
+  new DataView(data.buffer).setUint32(0, settings.length + flag, true);
   data.set(settings, 4);
   data.set(input, 4 + settings.length);
   const capacity = Math.min(limit, 8192 + input.byteLength * 3);
