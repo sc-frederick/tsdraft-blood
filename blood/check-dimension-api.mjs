@@ -404,6 +404,34 @@ export function checkDimensionAPI(call, { count = 480, seed = 1 } = {}) {
     axis: "x",
   };
 
+  // The long axis of an ordinate leader is independent of the value
+  // it measures. Check both axes, each shared bend and the last line.
+  const large = {
+    ...style,
+    textHeight: 1,
+    arrowSize: 1,
+    extensionOffset: 0.5,
+    extensionBeyond: 1,
+    textGap: 0.5,
+  };
+
+  for (const axis of ["x", "y"]) {
+    const at = (side, along) => (axis === "x" ? [side, along] : [along, side]);
+
+    for (const [distance, end, look] of [
+      [1e12, at(3.0001, 1e12 + 0.0001), large],
+      [1e12, at(4, 1e12 + 0.0007), { ...large, arrowSize: 0.00014, extensionOffset: 0 }],
+      [1e16, at(3, 1), { ...large, textPlacement: "centered" }],
+      [1e16, at(3, 1), large],
+      [1e16, at(4, 1), large],
+      [-1e24, at(4, 1), large],
+    ]) {
+      const dim = { ...across, axis, feature: at(3, distance), leaderEnd: end };
+      const result = check("dimensionPicture", dim, look);
+      assert.deepEqual(shared(result), shared(reference.dimensionPicture(dim, look)));
+    }
+  }
+
   for (const [dimension, look, count] of [
     [linear, style, 1],
     [{ ...linear, to: [0.5, 0] }, style, 1],
@@ -441,6 +469,8 @@ export function checkDimensionAPI(call, { count = 480, seed = 1 } = {}) {
   guarded("dimensionTexts", {}, Infinity, { precision: 1 });
   guarded("dimensionPicture", { ...linear, to: linear.from }, style);
   guarded("dimensionPicture", { ...linear, from: [0, NaN] }, style);
+  guarded("dimensionPicture", { ...across, leaderEnd: [4, 1e100] }, style);
+  guarded("dimensionPicture", { ...across, leaderEnd: [1e16, 1] }, style);
   guarded("dimensionPicture", linear, { ...style, precision: 9 });
   guarded("findDimensionStyle", {}, "PLAN");
   guarded("dimensionMeasure", { ...linear, to: linear.from });

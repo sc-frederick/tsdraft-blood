@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import * as reference from "../src/index.ts";
 import { changesAPI } from "./changes-api.mjs";
 
@@ -287,6 +288,29 @@ export function checkChangesAPI(call) {
     compare("notePlacement", n, { ...n, text: "New\\Pnote", textHeight: 3 }, read);
     compare("changedEntity", n, { text: "New\\Pnote", height: 3 }, read);
   }
+
+  const file = "JetBrainsMono-Regular.ttf";
+
+  const face = reference.readTextFont(
+    file,
+    readFileSync(new URL("../cli/assets/fonts/" + file, import.meta.url)),
+  );
+
+  const attached = reference.withTextFonts(
+    {
+      ...read,
+      textStyles: ["Body", "Other"].map((name) => ({ name, font: file, family: face.family })),
+    },
+    [face],
+  );
+
+  const above = { ...note, text: "II", textHeight: 0.73, width: 5, vertical: true };
+  const longer = { ...above, text: "IIII" };
+  const placed = compare("notePlacement", above, longer, attached);
+  assert.notDeepEqual(placed, reference.notePlacement(above, longer, read));
+  compare("notePlacement", above, { ...longer, textStyle: "Other" }, attached);
+  compare("notePlacement", above, { ...longer, text: "IIII\\PIIII" }, attached);
+  compare("notePlacement", above, { ...longer, text: "中" }, attached);
 
   const precise = {
     ...read,

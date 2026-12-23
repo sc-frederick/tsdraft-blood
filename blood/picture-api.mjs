@@ -308,6 +308,15 @@ function restoreEntity(e, source, lookup, cells) {
     }
   }
 
+  // A block leader without a root becomes an insert. Both forms retain
+  // the same attribute dictionary, including the reader's null prototype.
+  if (source?.kind === "multileader" && source.block) {
+    if (e.kind === "insert") e.at = source.block.at;
+
+    if ((e.kind === "insert" || e.kind === "leader") && source.block.attributes !== undefined)
+      e.attributes = source.block.attributes;
+  }
+
   if (source?.kind === "mtext" && e.kind === "paragraph") {
     e.at = source.at;
 

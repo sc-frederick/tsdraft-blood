@@ -368,7 +368,8 @@ export function partAPI(call) {
     readColor: (bits) => scalar("readColor", bits, readColor),
     markOf: (values) =>
       attempt(
-        () => ask("markOf", items(values, 5)),
+        // Let Blood reject extra fields too, while bounding malformed lists.
+        () => ask("markOf", items(values, 64)),
         () => markOf(values),
       ),
     readAlpha: (value) => scalar("readAlpha", value, readAlpha),

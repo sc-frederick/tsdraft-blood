@@ -59,6 +59,8 @@ export function checkDefinitions(call) {
   ].join("\r\n");
 
   lin(gas);
+  lin(gas, null);
+  lin(gas, false);
   lin('\ufeff*WATER, main\rA,1,["H[2]O",,A=100g],-.2,["",,U=30d],-.125');
   lin("*ROAD\na,+1.,-.125e+2,0,.0,-0,0b11,0O13,0x10,0x20000000000003");
   lin("*shape\nA,1,[AA,f,R=0d,Y=-0,X=.5,U=2r,A=2,R=0],2,[BB,f,Y=-1]");

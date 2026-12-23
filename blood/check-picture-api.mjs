@@ -120,6 +120,16 @@ export async function checkPictureAPI(call) {
   check("leader target", read);
   const from = (...entities) => ({ ...read, model: { ...read.model, entities, drawOrder: [] } });
   const label = read.model.entities.find((e) => e.kind === "text");
+  const attributes = Object.assign(Object.create(null), { N: "42" });
+  const content = { name: "LABEL", at: [3, 2], scale: 1, rotation: 0, attributes };
+
+  for (const roots of [leader.roots, []]) {
+    const mark = { ...leader, block: content, roots, text: "" };
+    const [entity] = check("block leader attributes", from(mark)).drawing.entities;
+    assert.equal(entity.attributes, attributes);
+
+    if (!roots.length) assert.equal(entity.at, content.at);
+  }
 
   const note = {
     kind: "mtext",

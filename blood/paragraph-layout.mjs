@@ -39,7 +39,7 @@ const suppliedTables = new WeakMap();
 const rows = FONT_METRICS_RANGES.reduce((n, [first, last]) => n + last - first + 1, 0);
 
 /** A supplied face's numbers as Blood reads them, and a byte for each character it has. */
-function suppliedTable(ink) {
+export function suppliedTable(ink) {
   let table = suppliedTables.get(ink);
 
   if (table) return table;
@@ -335,7 +335,10 @@ export function paragraphLayoutAPI(call) {
     if (
       !angles ||
       height > largest ||
-      width > largest ||
+      // A plain left-aligned paragraph only compares against its width.
+      // Columns, alignment and placed frames can multiply it or add offsets.
+      (width > largest &&
+        (operation !== 0 || kind || columns || settings.align || value.includes("\\"))) ||
       Math.abs(widthFactor) > largest ||
       columns?.gutter > largest ||
       heights.some((tall) => tall > largest)

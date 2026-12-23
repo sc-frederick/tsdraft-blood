@@ -18,6 +18,7 @@ import { fileFonts } from "../src/edit/file-fonts.ts";
 import { textFontOf } from "../src/text-font.ts";
 import { isBoolean, isObjectOrArray, isString, isPlainRecord } from "../src/guards.ts";
 import { isProxy, plainBytes } from "./dwg-snapshot.mjs";
+import { editInk } from "./edit-ink.mjs";
 import { originalFaces } from "./paragraph-faces.mjs";
 import { requestBytes } from "./response.mjs";
 
@@ -125,12 +126,19 @@ function names(read, key) {
   });
 }
 
-function styles(rows) {
+function styles(rows, request) {
   requireData(originalFaces());
 
-  return project(rows, (s) => {
+  let attached = false;
+
+  const data = project(rows, (s) => {
     const style = pick(s, "name family font widthFactor oblique");
-    requireData(isString(style.name) && !textFontOf(s));
+    requireData(isString(style.name));
+
+    if (textFontOf(s)) {
+      requireData(request);
+      attached = true;
+    }
 
     for (const key of ["family", "font"])
       requireData(style[key] === undefined || isString(style[key]));
@@ -140,6 +148,14 @@ function styles(rows) {
 
     return style;
   });
+
+  // Keep style identity for supplied metrics, after checking every row.
+  if (attached) {
+    request.faces = editInk(rows);
+    requireData(request.faces);
+  }
+
+  return data;
 }
 
 function justified(text) {
@@ -442,8 +458,13 @@ function request(op, [a, b, c, d, f]) {
       return { op, what: a, attribute: b, e, c: next, textStyles: justified(e) ? styles(f) : [] };
     }
 
-    case "notePlacement":
-      return { op, e: beforeNote(a), c: note(b), textStyles: styles(field(c, "textStyles")) };
+    case "notePlacement": {
+      const data = { op, e: beforeNote(a), c: note(b) };
+      data.textStyles = styles(field(c, "textStyles"), data);
+
+      return data;
+    }
+
     default:
       throw decline;
   }

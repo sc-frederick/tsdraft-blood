@@ -13,10 +13,22 @@ priv fn le_font(named:str) -> (str,bool) fails { DrawingError } {
 priv fn le_metrics(value:str,family:str,align:str) -> TextRun fails { DrawingError } {
     let font=cad_font(family)?
     let face=cad_face(font)
+    le_text_run(value,align,face)
+}
+
+priv fn le_text_run(value:str,align:str,face:[u8]) -> TextRun {
     let bytes=std.bytes.Bytes.new()
     dwg_units(mut bytes,value,false)
     let code:u8=match align { "center"=>1,"right"=>2,"middle"=>3,_=>0 }
     text_read(bytes,face,code,false)
+}
+
+priv fn le_approximate(value:str,family:str,align:str) -> str {
+    if align!="aligned" && align!="fit" && align!="left" && (value.starts_with(" ") || value.ends_with(" ") || value.starts_with(" ") || value.ends_with(" ")) {
+        return "its value starts or ends with a space, which tsdraft does not place a centered or right-justified text by"
+    }
+    if align=="middle" { return "it is justified Middle in $family, and tsdraft does not know the ink height of this value" }
+    "its value holds \"%%\" or a character the widths of $family do not cover"
 }
 
 priv fn le_loose(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,t:RwDwgTransform) -> bool fails { DrawingError } {
@@ -27,6 +39,7 @@ priv fn le_loose(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,t:RwDwgTransfor
     let align=cad_str(e,"align")
     if reversed && e.get("alignAt").is_some() && (align=="aligned" || align=="fit" || (align=="right" && e.get("valign").is_none())) { return false }
     let key=author_key(cad_str(e,"style"))
+    if x.ink.contains(key) { fail drawing_error("Mirror needs file font placement") }
     let name=if x.names.get_cloned("textStyles/$key") is .Some(pos) {
         let style=le_node(cad_field(r,"textStyles"),pos)?
         cad_str(style,"family",cad_str(style,"font","txt.shx"))
@@ -71,15 +84,16 @@ priv fn le_stored(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,what:str,attri
         named="the style ${std.json.encode(cad_str(style,"name"))}, in the font ${std.json.encode(font)}"
         if why.is_empty() {
             let (family,exact)=le_font(font)?
-            if !exact { why="tsdraft does not measure the font ${std.json.encode(font)}" }
+            let key=author_key(name)
+            if !exact && !x.ink.contains(key) { why="tsdraft does not measure the font ${std.json.encode(font)}" }
             else {
-                let run=le_metrics(value,family,align)?
+                let run=if x.ink.get_cloned(key) is .Some(slot) {
+                    family=x.families[slot].clone()
+                    le_text_run(value,align,le_face_metrics(x,key))
+                } else { le_metrics(value,family,align)? }
                 let pair=align=="aligned" || align=="fit"
                 if run.approximate {
-                    if !pair && align!="left" && (value.starts_with(" ") || value.ends_with(" ") || value.starts_with(" ") || value.ends_with(" ")) {
-                        why="its value starts or ends with a space, which tsdraft does not place a centered or right-justified text by"
-                    } else if align=="middle" { why="it is justified Middle in $family, and tsdraft does not know the ink height of this value" }
-                    else { why="its value holds \"%%\" or a character the widths of $family do not cover" }
+                    why=le_approximate(value,family,align)
                 } else if pair {
                     let length=inspect_distance(cad_point(e,"alignAt"),cad_point(e,"stored"))
                     let width=cad_num(e,"widthFactor",1.0)
@@ -138,7 +152,20 @@ priv fn LeFaces.placement(f:LeFaces,e:std.json.DocNode) -> str fails { DrawingEr
     ""
 }
 
-priv fn le_missing_placements(r:std.json.DocNode,defs:std.json.DocNode,v:PvPlan,mut log:LeLog) -> std.BTreeMap<str,str> fails { DrawingError } {
+// A file face can place the note even when the built-in stand-in could
+// not. Preserve the refusal for an unavailable character or format.
+priv fn le_note_exact(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,name:str) -> bool fails { DrawingError } {
+    if cad_str(e,"kind")=="multileader" {
+        let note=ch_size(r,x,name,cad_str(e,"text"),cad_num(e,"textHeight"),cad_num(e,"width"),ch_attachment(e))?
+        return note.problem.is_empty()
+    }
+    let cols=cad_field(e,"columns")
+    let tall=cad_num(cols,"height",cad_at(cad_field(cols,"heights"),0))
+    let layout=le_column_layout(r,x,e,cad_str(e,"value"),cad_num(e,"height"),cad_num(e,"width"),tall,true)?
+    lay_number(layout.bytes,4)==0.0
+}
+
+priv fn le_missing_placements(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,v:PvPlan,mut log:LeLog) -> std.BTreeMap<str,str> fails { DrawingError } {
     let f=LeFaces {}
     let styles=cad_field(r,"textStyles")
     let it=styles.elems()
@@ -183,18 +210,26 @@ priv fn le_missing_placements(r:std.json.DocNode,defs:std.json.DocNode,v:PvPlan,
             le_report(mut log,"edit-addition","The block $name the edit adds holds $what laid out by tsdraft in the file's text style $style, whose font tsdraft does not measure it in: only a text justified left and a paragraph of one column may be drawn in it",LE_GLOBAL,le_handle(e))
         }
     }
+    let measured=false
     let placements:std.BTreeMap<str,str> = std.BTreeMap.new()
     for space in v.spaces {
         for item in space.more {
             if !item.source.is_empty() { continue }
             let doc=read_json(item.entity)?
-            let style=f.placement(doc.root())?
+            let e=doc.root()
+            let style=f.placement(e)?
             if !style.is_empty() {
                 le_spend(mut log,style.len()+256)?
+                let kind=cad_str(e,"kind")
+                if (kind=="mtext" || kind=="multileader") && x.ink.contains(author_key(style)) {
+                    le_spend(mut log,TEXT_FACE+LAY_FACE_SIZE+e.raw_bytes().len())?
+                    measured=true
+                    if le_note_exact(r,x,e,style)? { continue }
+                }
                 placements.insert(le_handle(doc.root()),move style)
             }
         }
     }
-    if before==log.errors && placements.len()==0 { fail drawing_error("Unresolved addition font check") }
+    if !measured && before==log.errors && placements.len()==0 { fail drawing_error("Unresolved addition font check") }
     move placements
 }

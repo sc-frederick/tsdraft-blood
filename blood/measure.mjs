@@ -12,7 +12,7 @@ const headerSize = 72;
 const resultSize = 144;
 const packed = new WeakMap();
 
-function faceTable(metrics, font, supplied) {
+export function faceTable(metrics, font, supplied) {
   const found = packed.get(metrics);
 
   if (found) return found;

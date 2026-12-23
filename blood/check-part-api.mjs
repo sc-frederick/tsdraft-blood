@@ -79,6 +79,7 @@ export function checkPartAPI(call) {
   for (const values of [
     [],
     ["1", "E", "x", "000ff", "01"],
+    ["1", "E", "x", "000ff", "01", "extra"],
     ["1", "", "a", "12", "hash"],
     ["1", "e", "id", 2, "hash"],
     ["1", "e", "a", "00G", "hash"],
@@ -354,6 +355,7 @@ export function checkPartAPI(call) {
   const deferred = partAPI(() => assert.fail("unsupported data reached Blood"));
   assert.equal(deferred.gradientDegrees(Infinity), Infinity);
   assert.throws(() => deferred.markOf(null), TypeError);
+  assert.equal(deferred.markOf([1, undefined, {}, 255, null]), undefined);
   assert.equal(api.canonicalHandle("00ß"), reference.canonicalHandle("00ß"));
   assert.equal(partAPI(() => undefined).storedTransparency(undefined), undefined);
   let reads = 0;

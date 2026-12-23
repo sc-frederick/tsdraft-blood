@@ -1,4 +1,4 @@
-import { isNumber, isPlainRecord, isString } from "../src/guards.ts";
+import { isNumber, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
 import { LINETYPE_FILE_LENGTH, parseLinetypes } from "../src/linetypes.ts";
 import { hatchPatternOf, parsePatterns } from "../src/patterns.ts";
 import { base64, base64Length } from "../src/raster.ts";
@@ -13,7 +13,7 @@ const limit = 64 * 1024 * 1024;
 // Encode only data properties of a caller's file map. A second key for
 // the same array spends no more SHX work. Separate copies spend separately.
 function shxLibrary(options) {
-  if (options === undefined) return empty;
+  if (!isObjectOrArray(options)) return empty;
 
   try {
     if (isProxy?.(options) || !isPlainRecord(options)) return;

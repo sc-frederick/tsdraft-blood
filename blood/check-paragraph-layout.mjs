@@ -400,6 +400,7 @@ export function checkParagraphLayout(engine, { cases = 5000, seed = 20261224 } =
   }
 
   assert.throws(() => engine.layoutParagraph(undefined), TypeError);
+  same("layoutParagraph", { value: "A BC ".repeat(200), height: 1, width: 1e300 });
   const next = random(seed);
 
   for (let i = 0; i < cases; i++) check(drawnParagraph(next));

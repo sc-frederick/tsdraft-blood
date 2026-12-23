@@ -175,6 +175,21 @@ export async function checkLiveRewrite(call) {
     );
 
     if (!dwg) {
+      const input = new Uint8Array(drawing);
+      const digest = { sha256: full.sha256 };
+      const empty = reference.editDrawing(source(full, format)).build(full);
+      const copy = compare(write, input, empty, digest);
+      assert.notEqual(copy.buffer, input.buffer);
+      compare(
+        write,
+        input,
+        { ...empty, workbooks: [{ file: "site.dxf", handle: "1", status: "unchanged" }] },
+        full,
+      );
+      compare(write, input, empty, { sha256: "0".repeat(64) }, false);
+      const alias = compare(write, drawing, empty, full, false);
+      assert.equal(alias.buffer, drawing.buffer);
+
       const lf = reference.toDXF(small).replaceAll("\r\n", "\n");
 
       for (const text of [lf, lf.replace("0\nSECTION", "0\r\nSECTION")]) {

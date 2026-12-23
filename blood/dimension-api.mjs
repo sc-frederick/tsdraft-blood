@@ -125,6 +125,29 @@ const measured = (dimension) =>
   Object.hasOwn(kinds, dimension.kind) &&
   fits(dimension, kinds[dimension.kind]);
 
+// Only the perpendicular coordinate of an ordinate leader may exceed
+// the measurement limit. Its endpoints still need to fit the CAD writer.
+function drawable(dimension, op) {
+  if (op !== "picture" || dimension?.kind !== "ordinate-dimension") return measured(dimension);
+  const { axis, origin, feature, leaderEnd } = dimension;
+  const across = axis === "x" ? 0 : 1;
+
+  const end = (p) =>
+    Array.isArray(p) &&
+    p.length === 2 &&
+    near(p[across]) &&
+    Number.isFinite(p[1 - across]) &&
+    Math.abs(p[1 - across]) < 1e100;
+
+  return (
+    isRecord(dimension) &&
+    (axis === "x" || axis === "y") &&
+    point(origin) &&
+    end(feature) &&
+    end(leaderEnd)
+  );
+}
+
 // Whether reading a field of its own runs none of the caller's code.
 function ordinary(value) {
   if (!isObjectOrArray(value) || isProxy?.(value)) return false;
@@ -172,7 +195,10 @@ function askDrawn(ask, op, dimension, style, font) {
   return ask(
     { op, dimension, style, font: font ?? {} },
     () =>
-      measured(dimension) && fits(dimension, drawn) && fits(style, look) && fits(font ?? {}, face),
+      drawable(dimension, op) &&
+      fits(dimension, drawn) &&
+      fits(style, look) &&
+      fits(font ?? {}, face),
   );
 }
 

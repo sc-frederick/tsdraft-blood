@@ -1,14 +1,18 @@
 // Exercise the actual live adapter. A successful JS fallback would mask a
 // missing native implementation and must fail these comparisons.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   checkDrawingRead,
   createDrawing,
   editDrawing,
   lintEdit,
   readDXF,
+  readTextFont,
   toDXF,
+  withTextFonts,
 } from "../src/index.ts";
+import { fileOutsideText } from "../src/dimensions.ts";
 import { adler32 } from "../src/raster.ts";
 import { screened, packedTable } from "../test/plot-table.ts";
 import { readOperations } from "./read-operations.mjs";
@@ -190,6 +194,102 @@ export async function checkLintEditOptions(call) {
     },
   );
 
+  // Supplied metrics belong to the original read, including when both
+  // reads have identical JSON. Require an actual reply for each one.
+  const file = "JetBrainsMono-Regular.ttf";
+
+  const face = readTextFont(
+    file,
+    readFileSync(new URL(`../cli/assets/fonts/${file}`, import.meta.url)),
+  );
+
+  const drawing = createDrawing({ units: "in" });
+  drawing.textStyle({ name: "CAPTION", font: "Arial" });
+  drawing.layer("NOTES", { color: 7 }, () => drawing.line([0, 0], [20, 0]));
+
+  const leader = {
+    textStyle: "CAPTION",
+    textHeight: 0.73,
+    arrowSize: 0.1,
+    gap: 0.2,
+    landing: 0.4,
+  };
+
+  drawing.leaderStyle({ name: "EXISTING", ...leader });
+  drawing.leader("II", { style: "EXISTING", at: [5, 5], to: [0, 0], side: "above", width: 5 });
+
+  const plain = await readDXF(
+    toDXF(drawing.build()).replace("arial.ttf", file).replace("Arial", face.family),
+    { geometry: true },
+  );
+
+  const measured = withTextFonts(plain, [face]);
+  const note = plain.model.entities.find((e) => e.kind === "multileader");
+
+  const projectEdit = (draw) =>
+    editDrawing({ file: "firm.dxf", name: "rev", sha256: plain.sha256 }, draw).build(measured);
+
+  for (const value of ["IIII", "Ж", "🙂"]) {
+    const revision = projectEdit((e) => e.change(note.handle, { text: value }));
+    check(revision, undefined, measured);
+    check(revision, undefined, plain);
+  }
+
+  for (const value of ["Dog", "Ж"]) {
+    const labels = projectEdit((e) =>
+      e.model((m) => {
+        m.leaderStyle({ name: "TAG", ...leader });
+        m.layer("NOTES", () => {
+          m.text([10, 5], value, { height: 1, align: "center", style: "CAPTION", id: "label" });
+          m.leader(value, {
+            style: "TAG",
+            at: [6, 4],
+            to: [1, 0],
+            side: "above",
+            width: 5,
+            id: "arrow",
+          });
+          m.paragraph(value + "\\NII", {
+            at: [10, 0],
+            height: 0.73,
+            width: 5,
+            style: "CAPTION",
+            columns: { count: 2, height: 2 },
+            id: "columns",
+          });
+        });
+      }),
+    );
+
+    assert.equal(check(labels, undefined, measured).length, value === "Dog" ? 0 : 3);
+    assert.equal(check(labels, undefined, plain).length, 3);
+  }
+
+  // A file-only dimension rule must still decline the whole request.
+  // Do not let a supplied face bypass descriptor or Unicode guards.
+  const hiddenRule = { name: "FILE" };
+  fileOutsideText.add(hiddenRule);
+
+  const unsupported = readOperations(() => assert.fail("unsafe lint input"), {
+    checkDrawingRead,
+    lintEdit: (edit, source) => [edit, source],
+  });
+
+  const measuredEdit = projectEdit((e) => e.change(note.handle, { text: "AB" }));
+  const lazy = { ...measured };
+  Object.defineProperty(lazy, "layers", { get: () => assert.fail("read accessor") });
+
+  for (const [edit, input] of [
+    [measuredEdit, lazy],
+    [measuredEdit, { ...measured, dimensionStyles: [hiddenRule] }],
+    [measuredEdit, { ...measured, unknown: undefined }],
+    [{ ...measuredEdit, name: "\ud800" }, measured],
+  ]) {
+    const [plan, original] = unsupported.lintEdit(edit, input);
+    assert.equal(plan, edit);
+    assert.equal(original, input);
+  }
+
   let unsafe;
 
   const guarded = readOperations(() => assert.fail("unsafe native options"), {
@@ -226,6 +326,7 @@ export async function checkLintEditOptions(call) {
     { most: Infinity },
     { format: "pdf" },
     { extra: 1 },
+    { textInk: [] },
   ])
     assert.deepEqual(guarded.lintEdit(change, read, unsafe), []);
   console.log(`Checked ${count} native lint options reports.`);

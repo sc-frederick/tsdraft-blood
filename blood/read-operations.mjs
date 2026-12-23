@@ -1,8 +1,10 @@
 import { base64, base64Length } from "../src/raster.ts";
+import { fileOutsideText } from "../src/dimensions.ts";
 import { statementCall } from "../src/edit/model.ts";
 import { isFunction, isPlainRecord, isString } from "../src/guards.ts";
-import { drawingBytes, isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, isProxy, plainBytes, readBytes, readGuardBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
+import { editInk } from "./edit-ink.mjs";
 import { readSource } from "./imported.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -136,8 +138,34 @@ function lintTables(files) {
   return result;
 }
 
-function lintOptions(options) {
-  if (options === undefined) return new Uint8Array();
+// Carry the original styles' hidden measurements alongside this read.
+// The read guard checks every key and descriptor without losing a
+// dimension rule or treating an unknown undefined field as absent.
+function lintSource(read, reference) {
+  const data = readSource(read, reference);
+
+  if (data) return { data };
+
+  const guarded = isProxy && read && readGuardBytes(read);
+
+  if (
+    !guarded ||
+    !Array.isArray(read.dimensionStyles) ||
+    read.dimensionStyles.some((s) => fileOutsideText.has(s))
+  )
+    return {};
+
+  const ink = editInk(read.textStyles);
+
+  if (!ink?.length || reference.checkDrawingRead(read).length) return {};
+
+  return { data: guarded, ink };
+}
+
+function lintOptions(options, ink) {
+  if (options === undefined && !ink) return new Uint8Array();
+
+  if (options === undefined) options = {};
 
   if (isProxy?.(options) || !isPlainRecord(options)) return;
   const out = {};
@@ -164,6 +192,8 @@ function lintOptions(options) {
       out[key] = value;
     } else return;
   }
+
+  if (ink) out.textInk = ink;
 
   return drawingBytes(out, { limit: 32 * 1024 * 1024, dictionaries: true });
 }
@@ -220,15 +250,11 @@ export function readOperations(call, reference) {
       );
     },
     lintEdit(edit, read, options) {
-      const config = lintOptions(options);
+      const { data, ink } = lintSource(read, reference);
+      const config = lintOptions(options, ink);
 
       if (config) {
-        const result = action(
-          "lint-edit",
-          readSource(read, reference),
-          plainBytes(edit, plans),
-          config,
-        );
+        const result = action("lint-edit", data, plainBytes(edit, plans), config);
 
         if (result) {
           for (const item of result) {

@@ -1,6 +1,8 @@
 // The file editors read asynchronously but write synchronously. Only send
 // the standalone rewriter work it can reconstruct from the file and plan.
 // In particular, a matching digest alone says nothing about a caller's read.
+import { editableDXF } from "../src/edit/dxf.ts";
+import { checkEdit } from "../src/edit/model.ts";
 import { additionIds } from "../src/edit/replaced.ts";
 import { isPlainRecord } from "../src/guards.ts";
 import { isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
@@ -311,12 +313,47 @@ function liveFormat(call, readFile, editFile, editor, dwg, lintEdit) {
   function direct(file, edit, read) {
     const original = originals.get(read);
 
-    if (!original || rewriteFallback(file) || !ordinaryFile(file, dwg)) return;
+    if (rewriteFallback(file) || !ordinaryFile(file, dwg)) return;
+
+    // A no-op needs only the read's digest and edit history. Buffer.slice()
+    // aliases its input, so only independent Uint8Array copies qualify.
+    const copy = !dwg && Object.getPrototypeOf(file) === Uint8Array.prototype;
+
+    if (!original && !copy) return;
 
     const plan = plainBytes(edit, 16 * mb);
 
+    if (!plan) return;
+
     if (
-      !plan ||
+      copy &&
+      Array.isArray(edit?.statements) &&
+      !edit.statements.length &&
+      edit.additions === undefined &&
+      edit.revision === undefined &&
+      read &&
+      readBytes(read, true) &&
+      read.sha256 === edit.sha256 &&
+      (read.edits === undefined || (Array.isArray(read.edits) && !read.edits.length)) &&
+      !checkEdit(edit).length
+    ) {
+      // The host editor has its own record cap and header rules. The
+      // standalone reader may also see history absent from a partial read.
+      try {
+        editableDXF(file);
+      } catch {
+        return;
+      }
+
+      const result = rewriteBytes(call, file, plan, false);
+
+      if (result?.length === file.length && result.every((b, i) => b === file[i])) return result;
+
+      return;
+    }
+
+    if (
+      !original ||
       !unchanged(read, original) ||
       file.length !== read.bytes ||
       !supported(edit, read, dwg)
