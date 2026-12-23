@@ -1,3 +1,4 @@
+import { base64, base64Length } from "../src/raster.ts";
 import { statementCall } from "../src/edit/model.ts";
 import { isFunction, isPlainRecord, isString } from "../src/guards.ts";
 import { drawingBytes, isProxy, plainBytes, readBytes } from "./dwg-snapshot.mjs";
@@ -101,6 +102,72 @@ function linkPlacements(placements, list) {
   return placements;
 }
 
+// Copy just the bytes of each supplied view. A shadowed method or range
+// can run caller code, so leave it to the reference function untouched.
+function lintTables(files) {
+  if (!isProxy || isProxy(files) || !isPlainRecord(files)) return;
+  const names = Object.keys(files);
+
+  if (names.length > 16384) return;
+  const result = Object.create(null);
+  let left = 32 * 1024 * 1024;
+
+  for (const name of names) {
+    const file = files[name];
+
+    if (!ArrayBuffer.isView(file)) return;
+    const proto = Object.getPrototypeOf(file);
+
+    if (proto !== Uint8Array.prototype && proto !== globalThis.Buffer?.prototype) return;
+
+    for (const key of ["length", "buffer", "byteOffset", "byteLength", "subarray", "constructor"]) {
+      if (Object.hasOwn(file, key)) return;
+    }
+
+    if (!(file.buffer instanceof ArrayBuffer)) return;
+    // An oversized file is present but unreadable, like an empty override.
+    const size = file.byteLength > 1048576 ? 0 : file.byteLength;
+    left -= name.length + 6 + base64Length(size);
+
+    if (left < 0) return;
+    result[name] = base64(new Uint8Array(file.buffer, file.byteOffset, size));
+  }
+
+  return result;
+}
+
+function lintOptions(options) {
+  if (options === undefined) return new Uint8Array();
+
+  if (isProxy?.(options) || !isPlainRecord(options)) return;
+  const out = {};
+
+  for (const key of Object.keys(options)) {
+    const value = options[key];
+
+    if (value === undefined) continue;
+
+    if (key === "plotStyleTables") {
+      try {
+        const tables = lintTables(value);
+
+        if (!tables) return;
+        out.plotStyleTables = tables;
+      } catch {
+        // A view can already be detached.
+        return;
+      }
+    } else if (key === "format") {
+      if (value !== "dxf" && value !== "dwg") return;
+      out.format = value;
+    } else if ((key === "most" || key === "maxPlotGray") && Number.isFinite(value)) {
+      out[key] = value;
+    } else return;
+  }
+
+  return drawingBytes(out, { limit: 32 * 1024 * 1024, dictionaries: true });
+}
+
 export function readOperations(call, reference) {
   function action(format, read, request, options) {
     if (!read || !request || (format === "callouts" && !options)) return;
@@ -153,11 +220,15 @@ export function readOperations(call, reference) {
       );
     },
     lintEdit(edit, read, options) {
-      if (
-        options === undefined ||
-        (plainBytes(options) && options && Object.keys(options).length === 0)
-      ) {
-        const result = action("lint-edit", readSource(read, reference), plainBytes(edit, plans));
+      const config = lintOptions(options);
+
+      if (config) {
+        const result = action(
+          "lint-edit",
+          readSource(read, reference),
+          plainBytes(edit, plans),
+          config,
+        );
 
         if (result) {
           for (const item of result) {

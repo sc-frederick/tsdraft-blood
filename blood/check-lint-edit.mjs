@@ -27,9 +27,8 @@ const editFile = resolve(temp, "edit.json");
 const readFile = resolve(temp, "read.json");
 const rules = new Set();
 let count = 0;
-let refused = 0;
 
-function check(label, r, statements = [], extra = {}, fallback = false) {
+function check(label, r, statements = [], extra = {}) {
   const read = JSON.parse(JSON.stringify(r));
 
   const edit = JSON.parse(
@@ -54,16 +53,8 @@ function check(label, r, statements = [], extra = {}, fallback = false) {
     maxBuffer: 16 * 1024 * 1024,
   });
 
-  if (fallback) {
-    assert.ok(actual.status === 1 || actual.status === 2, label + " should decline");
-    assert.equal(actual.stdout, "", label);
-    refused++;
-
-    return;
-  }
-
   assert.equal(actual.status, 0, label + " " + (actual.error?.message ?? actual.stderr));
-  assert.deepEqual(JSON.parse(actual.stdout), expected, label);
+  assert.equal(actual.stdout, JSON.stringify(expected) + "\n", label);
   count++;
 
   for (const d of expected) rules.add(d.rule);
@@ -980,7 +971,7 @@ try {
     }
 
     check(
-      format + " refused revision fallback",
+      format + " revision with refused stretch",
       read,
       [
         stretch(
@@ -992,7 +983,6 @@ try {
         ),
       ],
       { revision },
-      true,
     );
     check(
       format + " arc and curve stretch",
@@ -1248,15 +1238,13 @@ try {
     adding([{ ...line, id: "first", layer: "A" }], { S: [{ ...line, id: "last", layer: "A" }] }),
   );
   assert.ok(rules.size >= 30, "coverage of distinct edit rules");
-  console.log(
-    "Checked " +
-      count +
-      " edit reports across " +
-      rules.size +
-      " rules and " +
-      refused +
-      " native fallbacks.",
-  );
+  console.log(`Checked ${count} edit reports across ${rules.size} rules.`);
+
+  if (process.argv.includes("--live")) {
+    const { nativeEngine } = await import("./native.mjs");
+    const { checkLintEditOptions } = await import("./check-lint-edit-options.mjs");
+    await checkLintEditOptions(nativeEngine((call) => call));
+  }
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

@@ -103,7 +103,7 @@ node check-inspect.mjs dist/tsdraft-blood --examples --dense
 node check-intent.mjs dist/tsdraft-blood
 node check-edit-shape.mjs dist/tsdraft-blood
 node check-schedule-cli.mjs dist/tsdraft-blood
-node check-lint-edit.mjs dist/tsdraft-blood
+node --experimental-ffi check-lint-edit.mjs dist/tsdraft-blood --live
 node check-preview.mjs dist/tsdraft-blood --live
 if [ "${TSDRAFT_MODEL_SWEEP:-}" = all ]; then
     node --experimental-ffi check-preview-corpus.mjs --capture --backend both

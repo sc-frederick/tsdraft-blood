@@ -1,10 +1,11 @@
 namespace tsdraft
 
-priv fn le_gray(table:str,pen:LeLayer) -> u64 fails { DrawingError } {
+priv fn le_gray(table:str,pen:LeLayer,mut o:LeOptions) -> u64 fails { DrawingError } {
     let color=pen.color
     let screen=100u64
     if !pen.rgb {
-        let key=table.ascii_lower_str()
+        let key=table.lower()
+        if o.supplied.contains(key) { return le_project_gray(mut o,key,color)? }
         let name=match key {
             "acad.ctb"=>"acad.ctb","monochrome.ctb"=>"monochrome.ctb","grayscale.ctb"=>"Grayscale.ctb",
             "dwf virtual pens.ctb"=>"DWF Virtual Pens.ctb",
@@ -17,13 +18,34 @@ priv fn le_gray(table:str,pen:LeLayer) -> u64 fails { DrawingError } {
         let ink=scene_ink(SceneLook { table:move name },color)
         color=rw_dxf_hex(ink[1..ink.len()])?
     }
-    let gray=(299*((color>>16)&255)+587*((color>>8)&255)+114*(color&255))/1000
-    (25500-(255-gray)*screen+50)/100
+    le_shade(color,screen)
 }
 
-priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+priv fn le_table_name(path:str) -> str {
+    if path.is_empty() { return "acad.ctb" }
+    let last=""
+    for part in path.replace("\\","/").split("/") { last=part.clone() }
+    if last.is_empty() { path.clone() } else { move last }
+}
+
+priv fn le_unknown(name:str,quoted:str,h:str,mut log:LeLog) {
+    le_report(mut log,"edit-addition-layer","Screening was not checked for every addition on layout $name. The plot style table $quoted is missing or cannot be read for that color",LE_GLOBAL,h,true,.Handle)
+}
+
+priv fn le_pale(name:str,quoted:str,item:LeAddition,layer:str,gray:u64,mut log:LeLog) {
+    let limit=intent_number(log.options.maximum)
+    let msg="The addition ${item.id} on layer ${std.json.encode(layer)} plots too lightly on layout $name with $quoted. Its gray is $gray of 255, above the limit of $limit"
+    le_report(mut log,"edit-addition-layer",msg,LE_GLOBAL,item.handle,true,.Handle)
+}
+
+priv fn le_plot(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut preview:PvPlan,mut rendered:str,mut log:LeLog) fails { DrawingError } {
     let sheets=cad_field(r,"layouts")
     if sheets.len()==0 { return }
+    let maximum=log.options.maximum
+    if maximum<0.0 || maximum>255.0 {
+        le_report(mut log,"edit-addition-layer","Screening was not checked. Give maxPlotGray from 0 (black) to 255 (white)",LE_GLOBAL,"",true)
+        return
+    }
     // Index visible additions once. Unchanged model entities never enter
     // the screening loop. Paper additions belong only to their own sheet.
     // Keep the existing sheet and handle ceilings, and charge the actual
@@ -31,6 +53,19 @@ priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog)
     let left=100000u64
     if sheets.len()>316 || x.order.len()>90000 || d.items.len()>left {
         fail drawing_error("Sheet screening exceeds native work budget")
+    }
+    // A project table can supply different pens for different members
+    // of the same insert. Ask the actual edited sheet for its visible ink.
+    let exact=!log.options.supplied.is_empty() || maximum!=204.0
+    for step in p.steps { if step.kind=="viewport" { exact=true; break } }
+    for item in d.items { if item.kind=="insert" { exact=true; break } }
+    if exact && log.errors==0 {
+        if !preview.active { pv_prepare(a,r,x,p,mut preview)? }
+        rendered=pv_reads(a,r,x,p,mut preview)?
+        let result=read_document(rendered)?
+        let read=read_document(le_screen_read(cad_field(result.root(),"edited"),preview))?
+        le_sheet_ink(read,d,mut log)?
+        return
     }
     let slots:Map<str,u64> = Map.new()
     let groups:Vec<Vec<(u64,LeLayer)>> = [[]]
@@ -64,8 +99,7 @@ priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog)
         left-=model+paper
         let name=std.json.encode(cad_str(sheet,"name"))
         let path=cad_str(sheet,"plotStyleTable")
-        let table=if path.is_empty() { "acad.ctb" } else { path.clone() }
-        for part in path.replace("\\","/").split("/") { if !part.is_empty() { table=part.clone() } }
+        let table=le_table_name(path)
         let quoted=std.json.encode(table)
         // Sheet queries visit paper first, then model entities in source
         // order through each viewport. File each handle by its first view.
@@ -73,8 +107,8 @@ priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog)
         le_spend(mut log,(model+paper)*(name.len()+quoted.len()))?
         for pos in 0..model+paper {
             let (i,pen)=if pos<model { groups[0][pos] } else { groups[slot][pos-model] }
-            let gray=le_gray(table,pen)?
-            if gray<=204 { continue }
+            let gray=le_gray(table,pen,mut log.options)?
+            if gray.to_f64()<=maximum { continue }
             let order=0u64
             if pos<model {
                 let item=d.items[i]
@@ -103,14 +137,13 @@ priv fn le_plot(r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog)
         }
         for (_,i,gray) in ordered {
             if gray!=256 { continue }
-            le_report(mut log,"edit-addition-layer","Screening was not checked for every addition on layout $name. The plot style table $quoted is missing or cannot be read for that color",LE_GLOBAL,d.items[i].handle,true)
+            le_unknown(name,quoted,d.items[i].handle,mut log)
             break
         }
         for (_,i,gray) in ordered {
             if gray==256 { continue }
             let item=d.items[i]
-            let msg="The addition ${item.id} on layer ${std.json.encode(item.layer)} plots too lightly on layout $name with $quoted. Its gray is $gray of 255, above the limit of 204"
-            le_report(mut log,"edit-addition-layer",msg,LE_GLOBAL,item.handle,true)
+            le_pale(name,quoted,item,item.layer,gray,mut log)
         }
     }
 }

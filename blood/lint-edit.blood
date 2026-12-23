@@ -6,6 +6,7 @@ namespace tsdraft
 priv const LE_GLOBAL: u64 = 18446744073709551615
 
 priv struct LeLog {
+    options: LeOptions = LeOptions {}
     file: LeFileCodes = LeFileCodes {}
     items: Vec<str> = []
     past: u64 = 0
@@ -22,9 +23,20 @@ priv fn le_spend(mut log: LeLog, cost: u64) fails { DrawingError } {
     log.left-=cost
 }
 
-priv fn le_report(mut log: LeLog, rule: str, message: str, i: u64 = LE_GLOBAL, h: str = "", warn: bool = false) {
+// Preserve the insertion order of the public diagnostic objects. A
+// change problem already carries its handle when the statement is added.
+// A handle problem acquires both fields after the message.
+@derive(Copy, std.Eq)
+priv enum LeOrder { Direct, Handle, Change }
+
+priv fn le_change_report(mut log:LeLog,rule:str,message:str,i:u64,h:str="",warn:bool=false) {
+    le_report(mut log,rule,message,i,h,warn,.Change)
+}
+
+priv fn le_report(mut log: LeLog, rule: str, message: str, i: u64 = LE_GLOBAL, h: str = "", warn: bool = false,
+    order: LeOrder = .Direct) {
     if !warn { log.errors+=1 }
-    if log.items.len()>=1000 && rule!="edit-limit" {
+    if log.items.len().to_f64()>=log.options.most && rule!="edit-limit" {
         log.past+=1
         if !warn { log.severe=true }
         return
@@ -32,9 +44,11 @@ priv fn le_report(mut log: LeLog, rule: str, message: str, i: u64 = LE_GLOBAL, h
     let o=DxJson {}
     o.text("rule",rule)
     o.text("severity",if warn { "warning" } else { "error" })
-    o.text("message",message)
+    if order!=.Direct { o.text("message",message) }
+    if order==.Change { o.optional("handle",h) }
     if i!=LE_GLOBAL { o.num("statement",i.to_f64()) }
-    o.optional("handle",h)
+    if order!=.Change { o.optional("handle",h) }
+    if order==.Direct { o.text("message",message) }
     log.bytes+=o.fields.len()+3
     if log.bytes<=16777216 { log.items.push(o.json()) }
 }
@@ -42,7 +56,7 @@ priv fn le_report(mut log: LeLog, rule: str, message: str, i: u64 = LE_GLOBAL, h
 priv fn LeLog.finish(mut log: LeLog) -> str fails { DrawingError } {
     if log.past>0 {
         let ending=if log.severe { "an error among them" } else { "all warnings" }
-        let message="${log.past} more diagnostics past the 1000 listed, $ending"
+        let message="${log.past} more diagnostics past the ${intent_number(log.options.most)} listed, $ending"
         let warn=!log.severe
         le_report(mut log,"edit-limit",message,LE_GLOBAL,"",warn)
     }
@@ -158,17 +172,27 @@ priv fn le_reach(edit: std.json.DocNode, read: std.json.DocNode, x: LeIndex, mut
     }
 }
 
+// The CLI checks shape before lint. A live options request also applies
+// the caller's listing limit to the single malformed-edit diagnostic.
+priv fn le_lint_options(edit:std.json.Doc,read:std.json.Doc,move options:LeOptions) -> str fails { DrawingError } {
+    let problems=check_edit(edit)
+    if problems.is_empty() { return le_lint(edit,read,false,move options)? }
+    let log=LeLog { options:move options }
+    le_report(mut log,"edit-malformed","The edit is malformed: ${std.text.join(problems,"; ")}")
+    log.finish()?
+}
+
 pub fn lint_edit_model(edit: std.json.Doc, read: std.json.Doc) -> str fails { DrawingError } {
     le_lint(edit,read,false)?
 }
 
 // The standalone writer needs refusals, including prior marks hidden by
 // the read. It checks additions against its actual transplant tables.
-priv fn le_lint(edit: std.json.Doc, read: std.json.Doc, writing: bool) -> str fails { DrawingError } {
+priv fn le_lint(edit: std.json.Doc, read: std.json.Doc, writing: bool, move options: LeOptions = LeOptions {}) -> str fails { DrawingError } {
     if edit.raw().len>16777216 || read.raw().len>67108864 { fail drawing_error("Edit or read exceeds lint limits") }
     let a=edit.root()
     let r=read.root()
-    let log=LeLog {}
+    let log=LeLog { options:move options }
     let hash=cad_str(r,"sha256")
     let expected=cad_str(a,"sha256")
     if hash!=expected { le_report(mut log,"edit-hash","The read is of the bytes $hash, not the $expected the edit was planned on") }
@@ -177,7 +201,7 @@ priv fn le_lint(edit: std.json.Doc, read: std.json.Doc, writing: bool) -> str fa
     let plan=le_steps(edit,r)?
     if plan.xrefs {
         let alone="An edit that gives an xref a new path holds nothing else: put the new paths in an edit of their own, and the other changes in another"
-        for i in 0..plan.steps.len() { if plan.steps[i].kind!="xref" { le_report(mut log,"edit-xref",alone,i) } }
+        for i in 0..plan.steps.len() { if plan.steps[i].kind!="xref" { le_change_report(mut log,"edit-xref",alone,i) } }
         if plan.extra || a.get("revision").is_some() { le_report(mut log,"edit-xref",alone) }
         else if plan.prior { le_report(mut log,"edit-xref","The file holds the additions of an earlier edit named ${std.json.encode(cad_str(a,"name"))}, which an edit of that name replaces, and an edit that gives an xref a new path holds nothing else: give it a name of its own") }
         if cad_count(a,"sheets")>0 { le_report(mut log,"edit-xref","An edit that gives an xref a new path names no sheets: the new path is checked in the file's bytes, and tsdraft draws no picture for it. Render the written copy to look at it") }
