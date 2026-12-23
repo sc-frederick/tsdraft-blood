@@ -1,0 +1,181 @@
+// PDF graphics state and the ordered resource reservations of one sheet.
+namespace tsdraft
+
+priv const PAGE_NONE: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct PagePen {
+    stroke: u32 = PAGE_NONE
+    fill: u32 = PAGE_NONE
+    width: u64 = 0xffffffffffffffff
+}
+
+@derive(Copy)
+priv struct PageGroup {
+    matrix: PageMatrix
+    stroke: u64 = 0
+    fill: u64 = 0
+    width: f64 = 1.0
+    layer: u64 = 0
+    saved: bool = false
+    pen: PagePen = PagePen {}
+}
+
+priv struct PageWriter {
+    at: u64 = 8
+    pen: PagePen = PagePen {}
+    next: u32 = 1
+    faces: [u32; 6] = [0u32; 6]
+    layers: Map<str, u32> = Map.new()
+    used: Set<u32> = Set.new()
+    resources: std.bytes.Bytes = std.bytes.Bytes.new()
+    missing: str = ""
+    absent: Set<u32> = Set.new()
+    open: u64 = 0
+}
+
+// Reserve on first use in the document, list on first use on this page.
+// Resource codes 0..5 denote a standard face, 6+n denotes an n-byte name.
+priv fn page_face_number(mut w: PageWriter, index: u64) -> u32 {
+    let id = w.faces[index]
+    if id == 0 {
+        id = w.next
+        w.next += 1
+        w.faces[index] = id
+    }
+    if w.used.insert(id) { w.resources.push_u32_le(index.to_u32()) }
+    id
+}
+
+priv fn page_close(mut w: PageWriter, mut out: [u8]) {
+    if w.open != 0 {
+        w.at = pdf_put(mut out, w.at, b"EMC\n")
+        w.open = 0
+    }
+}
+
+priv fn page_mark(mut w: PageWriter, mut out: [u8], data: [u8], span: u64) fails { PageError } {
+    if span == w.open { return }
+    if span != 0 && w.open != 0 && std.bytes.eq(page_bytes(data, span), page_bytes(data, w.open)) { return }
+    page_close(mut w, mut out)
+    if span == 0 { return }
+    let raw = page_bytes(data, span)
+    // Avoid work proportional to a long inherited layer name per mark.
+    if raw.len() > 4096 { fail PageError {} }
+    let name = page_str(raw)?
+    let number = w.layers.get(name) ?? 0
+    if number == 0 {
+        if w.layers.len() >= 16384 { fail PageError {} }
+        number = w.next
+        w.next += 1
+        w.layers.insert(name.clone(), number)
+    }
+    if w.used.insert(number) {
+        w.resources.push_u32_le(6 + name.len().to_u32())
+        w.resources.push_str(name)
+    }
+    w.open = span
+    w.at = pdf_put(mut out, w.at, b"/OC /oc")
+    w.at = std.text.write_decimal(mut out, w.at, number.to_u64())
+    w.at = pdf_put(mut out, w.at, b" BDC\n")
+}
+
+priv fn page_color(data: [u8], span: u64) -> u32 fails { PageError } {
+    if span == 0 { return PAGE_NONE }
+    let raw = page_bytes(data, span)
+    if std.bytes.eq(raw, b"none") { return PAGE_NONE }
+    if std.bytes.eq(raw, b"currentColor") { return 0 }
+    if raw.len() != 7 || raw[0] != '#' { fail PageError {} }
+    let color: u32 = 0
+    for i in 1..7 {
+        let c = raw[i]
+        let n = if page_digit(c) { c - 48 }
+            else if c >= 'a' && c <= 'f' { c - 87 }
+            else if c >= 'A' && c <= 'F' { c - 55 }
+            else { fail PageError {} }
+        color = color * 16 + n.to_u32()
+    }
+    color
+}
+
+priv fn page_rgb(mut w: PageWriter, mut out: [u8], value: u32, stroke: bool) {
+    if value == PAGE_NONE { return }
+    if stroke {
+        if value == w.pen.stroke { return }
+        w.pen.stroke = value
+    } else {
+        if value == w.pen.fill { return }
+        w.pen.fill = value
+    }
+    for shift in [16u32, 8, 0] {
+        let c = (value >> shift) & 255
+        if c == 0 { w.at = pdf_put(mut out, w.at, b"0 ") }
+        else if c == 255 { w.at = pdf_put(mut out, w.at, b"1 ") }
+        else {
+            // The nearest ten-thousandth. No half tie is possible with divisor 255.
+            let n = (10000 * c + 127) / 255
+            w.at = pdf_put(mut out, w.at, b"0.")
+            let place: u32 = 1000
+            while n > 0 {
+                if w.at < out.len() { out[w.at] = 48 + (n / place).to_u8() }
+                w.at += 1
+                n %= place
+                place /= 10
+            }
+            w.at = pdf_put(mut out, w.at, b" ")
+        }
+    }
+    w.at = pdf_put(mut out, w.at, if stroke { b"RG\n" } else { b"rg\n" })
+}
+
+priv fn page_width(mut w: PageWriter, mut out: [u8], v: f64) fails { PageError } {
+    if !(v.abs() < 4503599627370.496) { fail PageError {} }
+    let width = fixed_magnitude(v.abs(), 1000.0)
+    if width == w.pen.width { return }
+    w.pen.width = width
+    w.at = pdf_coord(mut out, w.at, v)
+    w.at = pdf_put(mut out, w.at, b" w\n")
+}
+
+priv fn page_coordinate(mut w: PageWriter, mut out: [u8], value: f64) fails { PageError } {
+    if !(value.abs() < 1e15) { fail PageError {} }
+    w.at = pdf_coord(mut out, w.at, value)
+}
+
+priv fn page_point(mut w: PageWriter, mut out: [u8], m: PageMatrix, x: f64, y: f64, op: [u8]) fails { PageError } {
+    let p = page_apply(m, x, y)
+    page_coordinate(mut w, mut out, p.x)?
+    w.at = pdf_put(mut out, w.at, b" ")
+    page_coordinate(mut w, mut out, p.y)?
+    w.at = pdf_put(mut out, w.at, op)
+}
+
+priv fn page_child(parent: PageGroup, data: [u8], t: PageTag) -> PageGroup fails { PageError } {
+    let child = parent
+    child.saved = false
+    if t.transform != 0 {
+        child.matrix = page_compose(parent.matrix, page_transform(page_bytes(data, t.transform))?)
+    }
+    if t.stroke != 0 { child.stroke = t.stroke }
+    if t.fill != 0 { child.fill = t.fill }
+    if t.pen != 0 {
+        child.width = page_number(page_bytes(data, t.pen))?
+        if child.width < 0.0 { fail PageError {} }
+    }
+    if t.layer != 0 { child.layer = t.layer }
+    child
+}
+
+test "page pens compare the written width and preserve layer order" {
+    let w = PageWriter {}
+    let out = [0u8; 150]
+    let a = b"XXLAYERONE"
+    page_mark(mut w, mut out, a, page_span(2,7))?
+    page_rgb(mut w, mut out, 0x7f00ff, true)
+    page_width(mut w, mut out, 0.0625)?
+    page_width(mut w, mut out, 0.0631)?
+    page_mark(mut w, mut out, a, page_span(7,10))?
+    page_close(mut w, mut out)
+    assert std.bytes.eq(out[8..w.at], b"/OC /oc1 BDC\n0.498 0 1 RG\n0.063 w\nEMC\n/OC /oc2 BDC\nEMC\n")
+    assert w.layers.len() == 2 && w.resources.len() == 16
+}

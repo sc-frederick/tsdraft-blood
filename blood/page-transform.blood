@@ -1,0 +1,136 @@
+// Sheet coordinates stay in double precision until an operator is written.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageMatrix {
+    a: f64 = 1.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 1.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn page_compose(m: PageMatrix, inner: PageMatrix) -> PageMatrix {
+    PageMatrix {
+        a: m.a * inner.a + m.c * inner.b,
+        b: m.b * inner.a + m.d * inner.b,
+        c: m.a * inner.c + m.c * inner.d,
+        d: m.b * inner.c + m.d * inner.d,
+        x: m.a * inner.x + m.c * inner.y + m.x,
+        y: m.b * inner.x + m.d * inner.y + m.y
+    }
+}
+
+priv fn page_apply(m: PageMatrix, x: f64, y: f64) -> PathPoint {
+    PathPoint { x: m.a * x + m.c * y + m.x, y: m.b * x + m.d * y + m.y }
+}
+
+priv fn page_pen(m: PageMatrix) -> f64 {
+    (m.a * m.d - m.b * m.c).abs().sqrt()
+}
+
+priv fn page_stretch(m: PageMatrix) -> f64 {
+    let aa = m.a * m.a
+    let bb = m.b * m.b
+    let cc = m.c * m.c
+    let dd = m.d * m.d
+    let half = (aa + bb + cc + dd) / 2.0
+    let u = (aa + bb - cc - dd) / 2.0
+    let v = m.a * m.c + m.b * m.d
+    let scale = u.abs().max(v.abs())
+    if scale == 0.0 { return half.sqrt() }
+    let a = u / scale
+    let b = v / scale
+    (half + (a * a + b * b).sqrt() * scale).sqrt()
+}
+
+priv fn page_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// Accept just the numeral grammar of svgToPDF. A lower-case exponent is
+// allowed on transforms and pen widths. No prefix parsing or leading plus.
+priv fn page_number(raw: [u8]) -> f64 fails { PageError } {
+    let at: u64 = if raw.len() != 0 && raw[0] == '-' { 1 } else { 0 }
+    let start = at
+    while at < raw.len() && page_digit(raw[at]) { at += 1 }
+    if at < raw.len() && raw[at] == '.' {
+        at += 1
+        let fraction = at
+        while at < raw.len() && page_digit(raw[at]) { at += 1 }
+        if at == fraction && fraction == start + 1 { fail PageError {} }
+    } else if at == start { fail PageError {} }
+    if at < raw.len() && raw[at] == 'e' {
+        at += 1
+        if at < raw.len() && (raw[at] == '+' || raw[at] == '-') { at += 1 }
+        let first = at
+        while at < raw.len() && page_digit(raw[at]) { at += 1 }
+        if at == first { fail PageError {} }
+    }
+    if at != raw.len() { fail PageError {} }
+    let value = std.num.parse_f64_bytes(raw) ?? { fail PageError {} }
+    if !value.is_finite() { fail PageError {} }
+    value
+}
+
+priv fn page_transform(data: [u8]) -> PageMatrix fails { PageError } {
+    let cursor = PageScan {}
+    let current = PageMatrix {}
+    while cursor.at < data.len() {
+        page_spaces(mut cursor, data)
+        let start = cursor.at
+        while cursor.at < data.len() && std.text.is_ascii_alpha(data[cursor.at]) { cursor.at += 1 }
+        let name = data[start..cursor.at]
+        if cursor.at >= data.len() || data[cursor.at] != '(' { fail PageError {} }
+        cursor.at += 1
+        page_spaces(mut cursor, data)
+        let values = [0.0f64; 6]
+        let n: u64 = 0
+        loop {
+            let from = cursor.at
+            while cursor.at < data.len() && data[cursor.at] != ')' && data[cursor.at] != ',' && !std.bytes.is_space(data[cursor.at]) {
+                cursor.at += 1
+            }
+            if from == cursor.at || n == 6 { fail PageError {} }
+            values[n] = page_number(data[from..cursor.at])?
+            n += 1
+            page_spaces(mut cursor, data)
+            if cursor.at == data.len() { fail PageError {} }
+            if data[cursor.at] == ')' { cursor.at += 1; break }
+            if data[cursor.at] == ',' { cursor.at += 1; page_spaces(mut cursor, data) }
+        }
+        page_spaces(mut cursor, data)
+        let a = values[0]
+        let b = values[1]
+        let c = values[2]
+        let step = if std.bytes.eq(name, b"translate") && n <= 2 {
+            PageMatrix { x: a, y: b }
+        } else if std.bytes.eq(name, b"scale") && n <= 2 {
+            PageMatrix { a, d: if n == 2 { b } else { a } }
+        } else if std.bytes.eq(name, b"matrix") && n == 6 {
+            PageMatrix { a, b, c, d: values[3], x: values[4], y: values[5] }
+        } else if std.bytes.eq(name, b"rotate") && (n == 1 || n == 3) {
+            if a.abs() > 360000.0 { fail PageError {} }
+            let (sin, cos) = (a * std.f64.PI / 180.0).sin_cos()
+            let turn = PageMatrix { a: cos, b: sin, c: -sin, d: cos }
+            let pivot = PageMatrix { x: b, y: c }
+            page_compose(pivot, page_compose(turn, PageMatrix { x: -b, y: -c }))
+        } else if std.bytes.eq(name, b"skewX") && n == 1 {
+            if a.abs() > 85.0 { fail PageError {} }
+            PageMatrix { c: (a * std.f64.PI / 180.0).tan() }
+        } else { fail PageError {} }
+        current = page_compose(current, step)
+    }
+    current
+}
+
+test "sheet transforms apply inner maps first and rotate about a pivot" {
+    let m = page_transform(b"translate(4,3) scale(2) rotate(90 2 3)")?
+    let p = page_apply(m, 3.0, 3.0)
+    assert (p.x - 8.0).abs() < 1e-12 && (p.y - 11.0).abs() < 1e-12
+    assert page_pen(m) == 2.0 && page_stretch(m) == 2.0
+    assert page_stretch(page_transform(b" matrix(1, 0 0 -2 0 5) ")?) == 2.0
+    for bad in ["rotate(4,5)", "scale(  )", "translate(,3)", "rotate(1.2E3)", "matrix(1 2 3 4 5 6 7)", "scale(4) text"] {
+        let _ = page_transform(bad) catch { PageError {} => { continue } }
+        assert false
+    }
+}

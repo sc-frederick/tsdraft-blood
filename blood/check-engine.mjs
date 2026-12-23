@@ -25,6 +25,7 @@ import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
+import { checkPage, tracedEngine } from "./check-page.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -34,7 +35,7 @@ const wasm = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
 
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 
-const engines = [nativeEngine(), await wasmEngine(wasm)];
+const engines = [nativeEngine(tracedEngine), await wasmEngine(wasm, tracedEngine)];
 
 for (const engine of engines) {
   checkDXFR2018(engine);
@@ -48,6 +49,7 @@ for (const engine of engines) {
   await checkEditDWG(engine);
   await checkEditDXF(engine);
   await checkDXFRead(engine);
+  checkPage(engine);
   checkSVGParser(engine);
   checkModel(engine);
   checkGeometry(engine);

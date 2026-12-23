@@ -130,13 +130,14 @@ application needs a bundler that handles them. The comparison tests run in Node.
 
 ## What runs in Blood
 
-- **DWG writes** use [object framing](objects.blood), [metadata sections](sections.blood),
+- **DWG writes** use [field encoding](fields.blood), [object framing](objects.blood),
+  [metadata sections](sections.blood),
   [page compression](lz77.blood) and [container assembly](container.blood)
-  for standard AC1032 output. TypeScript builds the database and field streams.
+  for standard AC1032 output. TypeScript builds the database and supplies field values.
 - **DWG reads** use [page decoding](decode.blood) for standard full pages
   and [handle maps and frame indexing](object-read.blood) for supported files.
-  TypeScript still parses the container, schemas and geometry and diagnoses
-  damaged or nonstandard input.
+  [Schema decoding](object-read-fields.blood) reads registered field layouts.
+  TypeScript still parses the container and geometry and diagnoses damaged or nonstandard input.
 - **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
   for common entities, including inserts, paragraphs and hatches. TypeScript
   supplies R2018 document structure, handles, dimensions, tables, viewports
@@ -151,16 +152,22 @@ application needs a bundler that handles them. The comparison tests run in Node.
   the reference writer.
 - **Geometry and text** include [polyline bounds and bulges](geometry.blood),
   [ellipses and splines](curves.blood), [text measurements](measure.blood)
-  and [MTEXT parsing and formatting](paragraph.blood). Paragraph, dimension
-  and cell layout use the Blood parser, including in SVG and PDF rendering.
-  Line breaking, glyph placement and wrapping remain in TypeScript.
+  and [MTEXT parsing and formatting](paragraph.blood). [Paragraph layout](paragraph-layout.blood)
+  includes line breaks, glyph placement, wrapping and measurement for paragraphs,
+  dimensions and table cells. A synchronous drawing call shares repeated layouts.
+  Oversize or unsupported input uses the original text implementation.
   Overrides apply to calls on the engine. Internal TypeScript calls can still
   use the original functions. Trigonometric results can differ by a few ulps.
-- **SVG and PDF** batch [solid geometry](render.blood), [scan SVG markup](svg-parser.blood)
-  and [read paths and points](path.blood). Blood writes [page path operators](operators.blood)
-  and [assembles PDF objects, streams and cross-references](pdf.blood).
-  TypeScript still controls sheet layout, clipping, styles, text, images
-  and paint order. The caller supplies the optional deflater.
+- **SVG and PDF** use [viewport selection](views.blood) and [solid geometry](render.blood).
+  Blood plots a [complete vector page](page.blood) from the sheet SVG,
+  including transforms, clips, stroke and fill, layer order and standard fonts.
+  Only a completed page reserves resources. Embedded fonts, transparency,
+  images, links, gradients and other unsupported sheets use the TypeScript
+  page writer with Blood [markup scanning](svg-parser.blood), [paths](path.blood)
+  and [operators](operators.blood). Blood [assembles PDF objects](pdf.blood).
+  TypeScript controls scene layout, paper and the document's dictionaries.
+  The caller supplies the optional deflater. Run `node generate-page.mjs` from
+  this directory to refresh the standard PDF font widths and encodings.
 
 The byte functions accept disjoint input and output buffers. A zero return
 means failure and the caller must discard the output. The JavaScript adapters
@@ -177,15 +184,17 @@ starts from reusable SVG pictures and still includes SVG parsing, page
 operators, deflate and file assembly. Neither measures disk I/O or process
 startup. A compression speedup alone cannot predict either time.
 
-The following run used Linux, Node 26.15.1, Blood 0.0.19 and a Ryzen AI 7 PRO 360.
+The following run used Linux, Node 26.15.1 and Blood 0.0.19 on a default
+Boat VM with an AMD EPYC 9355P. [Page checks](check-svg-parser.mjs) also
+assert all 15 vector pages completed in Blood on each backend.
 Each value is the median in milliseconds of 15 trials after three warmups.
 The engines rotated through the first position. All outputs matched the
 383,110-byte reference PDF. Load and CPU clock affect the absolute times.
 
 | Starting point                  | TypeScript | Native |  Wasm |
 | ------------------------------- | ---------: | -----: | ----: |
-| Drawing and external references |      386.3 |  338.4 | 345.2 |
-| Prepared SVG sheets             |      159.9 |  117.0 | 104.1 |
+| Drawing and external references |      402.6 |  116.5 | 119.1 |
+| Prepared SVG sheets             |      182.8 |   46.6 |  48.5 |
 
 Only the second row applies when the application already has up-to-date
 pictures of every sheet. For a fresh plot use the first row.

@@ -51,6 +51,7 @@ export const symbols = [
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
+  "tsdraft_vectors",
   "tsdraft_pdf",
 ];
 

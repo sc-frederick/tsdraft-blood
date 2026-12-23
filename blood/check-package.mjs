@@ -121,6 +121,11 @@ export { createSession, toPNG, fromBytes, dxf };
       assert.deepEqual(api[key](bytes, change, read), expected);
     }
     assert.deepEqual(api.toPDF(sheet), original.toPDF(sheet));
+    const special = api.toSVG(sheet, {layout:"A"}).replace(/<circle [^>]*\\/>/, '<g opacity="0.25"><path d="M 0 0 L 1 1" stroke="#000000"/></g>');
+    assert.deepEqual(api.svgToPDF([special], {fonts:{}}), original.svgToPDF([special], {fonts:{}}));
+    const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
+    assert.deepEqual(api.layoutParagraph(paragraph), original.layoutParagraph(paragraph));
+    assert.deepEqual(api.fromJSON(JSON.stringify(sheet)), sheet);
     assert.deepEqual(api.ellipsePoint([0, 0], [3, 0], 0.5, 0), original.ellipsePoint([0, 0], [3, 0], 0.5, 0));
     assert.deepEqual(api.parseParagraph("sample"), original.parseParagraph("sample"));
     assert.equal(api.lineSpacing(2), original.lineSpacing(2));
@@ -134,6 +139,9 @@ export { createSession, toPNG, fromBytes, dxf };
     "measure",
     "curves",
     "paragraph",
+    "paragraph_layout",
+    "vectors",
+    "fields",
     "object_read",
     "quick",
     "handles",
@@ -143,7 +151,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "geometry",
     "dxf_r2018",
     "dxf_read",
-    "objects",
     "sections",
     "container",
     "decompress_stored",
@@ -192,7 +199,7 @@ export default sheet.build();
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
 
-  for (const name of ["tsdraft_render", "tsdraft_svg_parse", "tsdraft_operators", "tsdraft_pdf"]) {
+  for (const name of ["tsdraft_render", "tsdraft_vectors", "tsdraft_pdf"]) {
     assert.ok(plotted.includes(name), "Installed CLI missed " + name);
   }
 

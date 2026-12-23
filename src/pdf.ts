@@ -123,6 +123,14 @@ export function toPDF(given: Drawing | readonly PdfSheet[], options: PdfOptions 
 /** Internal alternate file writer. Object numbers are reserved before use and
  * may arrive out of order. Each plot owns one instance. */
 export interface PdfAssembly {
+  /** A complete vector sheet. No resource is reserved until the whole sheet succeeds. */
+  vectors?(
+    body: string,
+    root: Matrix,
+    next: number,
+    faces: readonly number[],
+    layers: ReadonlyMap<string, number>,
+  ): { bytes: Uint8Array; resources: readonly (number | string)[]; missing: string } | undefined;
   /** An optional batch writer for the operators of a page or transparency group. */
   content?(limit: number): PageContent;
   /** Scan once per sheet, or decline the whole sheet for the built-in diagnostics. */
@@ -328,6 +336,7 @@ function refuse(what: string, where: string): RangeError {
 
 /** Raw spans in source order. A tag's attributes are read only after checking its placement. */
 interface PictureMarkup {
+  readonly offset?: number;
   next():
     | {
         closing: string;
@@ -347,6 +356,9 @@ function pictureMarkup(svg: string, page: number): PictureMarkup {
   let attributes = "";
 
   return {
+    get offset() {
+      return tags.lastIndex;
+    },
     next() {
       const from = tags.lastIndex;
       const match = tags.exec(svg);
@@ -754,6 +766,18 @@ function faceWidths(face: Face): number[] {
   }
 
   return widths;
+}
+
+const standardFaces = Object.values(FACES);
+
+/** The standard metrics and encodings used to generate the standalone plotter's tables. */
+export function pdfFontData() {
+  return {
+    faces: standardFaces.map((face) => ({ ...face, widths: faceWidths(face) })),
+    fonts: [...FACE_OF_FONT].map(([name, face]) => [name, face.name]),
+    high: [...WIN_ANSI_HIGH],
+    substitutes: [...PLOTTED_AS],
+  };
 }
 
 /** A string as a PDF holds a text string: UTF-16 with its byte order mark, in hex. */
@@ -1668,7 +1692,11 @@ class PdfWriter {
     const readPath = (d: string, scale: number): Piece[] =>
       this.assembly?.parsePath?.(d, scale) ?? pathPieces(d, where("path"), scale);
 
-    const markup = this.assembly?.parseSVG?.(svg) ?? pictureMarkup(svg, page);
+    // Read the root in the host for the paper, orientation and page limits.
+    // A declined sheet continues at the same cursor for exact diagnostics.
+    const vectors = this.files && svg.includes("<text") ? undefined : this.assembly?.vectors;
+    let markup = (!vectors && this.assembly?.parseSVG?.(svg)) || pictureMarkup(svg, page);
+    let vectorBytes: Uint8Array | undefined;
     let text: { element: Record<string, string>; inherited: Inherited; value: string } | undefined;
 
     for (;;) {
@@ -1924,6 +1952,35 @@ class PdfWriter {
           rotate: upright,
           toPage: compose(root, [1, 0, 0, -1, 0, 0]),
         };
+
+        if (vectors && !selfClosing && markup.offset !== undefined) {
+          const result = vectors(
+            svg.slice(markup.offset),
+            root,
+            this.next,
+            standardFaces.map((face) => this.faces.get(face) ?? 0),
+            this.layers,
+          );
+
+          if (result) {
+            for (const resource of result.resources) {
+              if (isString(resource)) marks.set(resource, `oc${this.layerObject(resource)}`);
+              else {
+                const face = standardFaces[resource]!;
+                fonts.set(face, `F${this.faceObject(face)}`);
+              }
+            }
+
+            for (const character of result.missing) missing.add(character);
+            vectorBytes = result.bytes;
+            break;
+          }
+
+          // Scan the remaining markup. The original cursor
+          // supplies location-aware diagnostics if scanning also declines.
+          markup = this.assembly?.parseSVG?.(svg.slice(markup.offset)) ?? markup;
+        }
+
         stack.push({
           matrix: root,
           stroke: undefined,
@@ -2393,7 +2450,7 @@ class PdfWriter {
 
     const contentObject = this.reserve();
     const pageObject = this.reserve();
-    const raw = content.bytes();
+    const raw = vectorBytes ?? content.bytes();
     const stream = this.deflate ? this.deflate(raw) : raw;
     this.object(
       contentObject,

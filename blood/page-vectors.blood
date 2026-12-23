@@ -1,0 +1,125 @@
+// Vector outlines are transformed point by point. Clips preserve the
+// caller's pen, as q and Q do in the PDF graphics state.
+namespace tsdraft
+
+@derive(Copy)
+priv struct PageRectangle {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv fn page_rectangle(data: [u8], tag: PageTag) -> PageRectangle fails { PageError } {
+    PageRectangle {
+        x: page_number(page_bytes(data, tag.x))?,
+        y: page_number(page_bytes(data, tag.y))?,
+        w: page_number(page_bytes(data, tag.w))?,
+        h: page_number(page_bytes(data, tag.h))?
+    }
+}
+
+priv fn page_box(mut w: PageWriter, mut out: [u8], m: PageMatrix, r: PageRectangle, clip: bool) fails { PageError } {
+    page_point(mut w, mut out, m, r.x, r.y, b" m\n")?
+    page_point(mut w, mut out, m, r.x + r.w, r.y, b" l\n")?
+    page_point(mut w, mut out, m, r.x + r.w, r.y + r.h, b" l\n")?
+    page_point(mut w, mut out, m, r.x, r.y + r.h, b" l\n")?
+    w.at = pdf_put(mut out, w.at, if clip { "h W n\n" } else { "h\n" })
+}
+
+priv fn page_clip(mut w: PageWriter, mut out: [u8], data: [u8], clips: Map<str, PageRectangle>,
+        mut group: PageGroup, span: u64) fails { PageError } {
+    let spec = page_bytes(data, span)
+    if spec.len() < 7 || !std.bytes.eq(spec[0..5], b"url(#") || spec[spec.len()-1] != ')' { fail PageError {} }
+    let id = page_str(spec[5..spec.len()-1])?
+    if id.contains(")") { fail PageError {} }
+    let rect = clips.get(id) ?? { fail PageError {} }
+    page_close(mut w, mut out)
+    group.saved = true
+    group.pen = w.pen
+    w.at = pdf_put(mut out, w.at, b"q\n")
+    page_box(mut w, mut out, group.matrix, rect, true)?
+}
+
+// The command stream comes from the checked parser in path.blood. R
+// requests a host trigonometry check for a rotated endpoint-form ellipse.
+priv fn page_outline(mut w: PageWriter, mut out: [u8], m: PageMatrix, pieces: [u8]) fails { PageError } {
+    let i: u64 = 0
+    while i < pieces.len() {
+        let op = pieces[i]
+        i += 1
+        if op == 'Z' { w.at = pdf_put(mut out, w.at, b"h\n"); continue }
+        if op == 'R' { fail PageError {} }
+        if op == 'C' {
+            for _ in 0..2 {
+                page_point(mut w, mut out, m, svg_number(pieces, i), svg_number(pieces, i+8), b" ")?
+                i += 16
+            }
+        }
+        let end = if op == 'C' { b" c\n" } else if op == 'L' { b" l\n" } else { b" m\n" }
+        page_point(mut w, mut out, m, svg_number(pieces, i), svg_number(pieces, i+8), end)?
+        i += 16
+    }
+}
+
+priv fn page_figure(mut w: PageWriter, mut out: [u8], data: [u8], tag: PageTag, group: PageGroup,
+        mut scratch: std.bytes.Bytes) fails { PageError } {
+    if tag.hidden { return }
+    let m = group.matrix
+    let stroke = page_color(data, group.stroke)?
+    let fill = page_color(data, group.fill)?
+    page_mark(mut w, mut out, data, group.layer)?
+    if stroke != PAGE_NONE || fill != PAGE_NONE {
+        page_rgb(mut w, mut out, stroke, true)
+        page_rgb(mut w, mut out, fill, false)
+        if stroke != PAGE_NONE {
+            page_width(mut w, mut out, if tag.thinnest { 0.0 } else { group.width * page_pen(m) })?
+        }
+    }
+    let draw = stroke != PAGE_NONE || fill != PAGE_NONE
+    let kind = tag.kind
+    if kind == .Line || kind == .Rect {
+        let r = page_rectangle(data, tag)?
+        if !draw { return }
+        if kind == .Rect {
+            page_box(mut w, mut out, m, r, false)?
+        } else {
+            page_point(mut w, mut out, m, r.x, r.y, b" m\n")?
+            page_point(mut w, mut out, m, r.w, r.h, b" l\n")?
+        }
+    } else {
+        let scale = page_stretch(m)
+        if !scale.is_finite() { fail PageError {} }
+        let raw = page_bytes(data, tag.path)
+        if raw.len() > 2097152 { fail PageError {} }
+        let want = std.num.max(4096u64, raw.len() * (if kind == .Path { 14 } else { 5 }) + 16)
+        if scratch.len() < want { scratch.resize(want, 0) }
+        let n = if kind == .Circle || kind == .Ellipse {
+            let r = page_rectangle(data, tag)?
+            page_circle(r.x, r.y, r.w, r.h, scale, mut scratch.slice_mut(0, want)) ?? { fail PageError {} }
+        } else if kind == .Path || kind == .Polyline || kind == .Polygon {
+            if raw.len() == 0 { fail PageError {} }
+            page_pieces(raw, kind != .Path, scale, mut scratch.slice_mut(0, want)) ?? { fail PageError {} }
+        } else { fail PageError {} }
+        if !draw || n == 0 { return }
+        page_outline(mut w, mut out, m, scratch.view_range(0, n))?
+        if kind == .Polygon { w.at = pdf_put(mut out, w.at, b"h\n") }
+    }
+    let operator = if fill == PAGE_NONE { "S\n" }
+        else if stroke == PAGE_NONE { if tag.even { "f*\n" } else { "f\n" } }
+        else if tag.even { "B*\n" } else { "B\n" }
+    w.at = pdf_put(mut out, w.at, operator)
+}
+
+test "a vector path uses the current matrix and closes a polygon" {
+    let data = "<polygon points=\"2,0 3,0 3,2\" fill=\"#00ff00\" stroke=\"#000000\"/>"
+    let scan = PageScan {}
+    let tag = page_tag(mut scan, data)?
+    let matrix = PageMatrix { x: 1.0 }
+    let group = page_child(PageGroup { matrix }, data, tag)?
+    let out = [0u8; 200]
+    let w = PageWriter {}
+    let scratch = std.bytes.Bytes.new()
+    page_figure(mut w, mut out, data, tag, group, mut scratch)?
+    assert std.bytes.eq(out[8..w.at], b"0 0 0 RG\n0 1 0 rg\n1 w\n3 0 m\n4 0 l\n4 2 l\nh\nB\n")
+}

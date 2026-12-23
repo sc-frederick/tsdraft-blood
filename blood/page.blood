@@ -1,0 +1,138 @@
+// A vector page is one transaction. Its graphics operators, font and layer
+// reservations and missing characters are published together, in source order.
+// If we cannot write the whole page, the caller still has its original cursor.
+namespace tsdraft
+
+priv fn page_content(mut w: PageWriter, mut out: [u8], data: [u8], root: PageMatrix) fails { PageError } {
+    let scan = PageScan {}
+    let current = PageGroup { matrix: root }
+    let stack: Vec<PageGroup> = []
+    let clips: Map<str, PageRectangle> = Map.new()
+    let scratch = std.bytes.Bytes.new()
+    w.at = pdf_put(mut out, w.at, b"1 J\n1 j\n")
+    loop {
+        if w.at > out.len() { fail PageError {} }
+        let t = page_tag(mut scan, data)?
+        if t.closing {
+            if t.kind == .Root && stack.len() == 0 {
+                page_spaces(mut scan, data)
+                if scan.at != data.len() { fail PageError {} }
+                page_close(mut w, mut out)
+                break
+            }
+            if t.kind != .Group { fail PageError {} }
+            if current.saved {
+                page_close(mut w, mut out)
+                w.at = pdf_put(mut out, w.at, b"Q\n")
+                w.pen = current.pen
+            }
+            current = stack.pop() ?? { fail PageError {} }
+            continue
+        }
+        if t.kind == .Root { fail PageError {} }
+        if t.kind == .Clip {
+            if t.id == 0 || t.fields != 1 || clips.len() >= 4096 { fail PageError {} }
+            if t.single { continue }
+            let id = page_str(page_bytes(data, t.id))?
+            let rect = page_tag(mut scan, data)?
+            if rect.kind != .Rect || !rect.single || rect.fields != 4 { fail PageError {} }
+            clips.insert(id, page_rectangle(data, rect)?)
+            let close = page_tag(mut scan, data)?
+            if close.kind != .Clip || !close.closing { fail PageError {} }
+            continue
+        }
+        let child = page_child(current, data, t)?
+        if t.kind == .Group {
+            if t.single { continue }
+            if stack.len() >= 512 { fail PageError {} }
+            if t.clip != 0 { page_clip(mut w, mut out, data, clips, mut child, t.clip)? }
+            stack.push(current)
+            current = child
+            continue
+        }
+        if t.kind == .Text {
+            if t.single { continue }
+            let start = scan.at
+            while scan.at < data.len() && data[scan.at] != '<' { scan.at += 1 }
+            let raw = data[start..scan.at]
+            let close = page_tag(mut scan, data)?
+            if close.kind != .Text || !close.closing { fail PageError {} }
+            page_text(mut w, mut out, data, t, child, raw)?
+            continue
+        }
+        if !t.single { fail PageError {} }
+        page_figure(mut w, mut out, data, t, child, mut scratch)?
+    }
+}
+
+/// Input: root matrix, next object, layer count, six known face objects,
+/// pairs (layer object, UTF-8 length, name), SVG following the opening tag.
+/// Output: content and resource byte counts, content, resources, missing text.
+priv fn page_write(input: [u8], mut out: [u8]) -> u32 fails { PageError } {
+    if input.len() < 80 || input.len() > 16777216 || out.len() < 16 { fail PageError {} }
+    let root = PageMatrix {
+        a: svg_number(input, 0), b: svg_number(input, 8),
+        c: svg_number(input, 16), d: svg_number(input, 24),
+        x: svg_number(input, 32), y: svg_number(input, 40)
+    }
+    for v in [root.a,root.b,root.c,root.d,root.x,root.y] {
+        if !v.is_finite() { fail PageError {} }
+    }
+    let w = PageWriter { next: std.bytes.load_u32_le(input, 48) }
+    let count = std.bytes.load_u32_le(input, 52).to_u64()
+    if count > 16384 || w.next > 0x7fffffff || w.next < 1 { fail PageError {} }
+    for i in 0..6 {
+        w.faces[i] = std.bytes.load_u32_le(input, 56 + 4*i)
+        if w.faces[i] >= w.next { fail PageError {} }
+    }
+    let at: u64 = 80
+    for _ in 0..count {
+        if at + 8 > input.len() { fail PageError {} }
+        let id = std.bytes.load_u32_le(input, at)
+        let n = std.bytes.load_u32_le(input, at+4).to_u64()
+        at += 8
+        if id == 0 || id >= w.next || n > 4096 || at+n > input.len() { fail PageError {} }
+        let name = std.text.from_utf8_slice(input[at..at+n]) ?? { fail PageError {} }
+        w.layers.insert(name, id)
+        at += n
+    }
+    page_content(mut w, mut out, input[at..input.len()], root)?
+    let length = w.at - 8
+    w.at = pdf_put(mut out, w.at, w.resources.view_of())
+    w.at = pdf_put(mut out, w.at, w.missing)
+    if w.at > out.len() || w.at > 0x7fffffff { fail PageError {} }
+    std.bytes.store_u32_le_slice(mut out, 0, length.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, w.resources.len().to_u32())
+    w.at.to_u32()
+}
+
+@export("tsdraft_vectors")
+pub fn vectors(input: [u8], mut out: [u8]) -> u32 {
+    page_write(input, mut out) ?? 0
+}
+
+test "a complete page brackets the clip and restores the pen and layer" {
+    let data = "<clipPath id=\"c\"><rect x=\"1\" y=\"2\" width=\"2\" height=\"4\"/></clipPath><g clip-path=\"url(#c)\" stroke=\"#ffffff\"><line data-layer=\"A\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"/></g></svg>"
+    let w = PageWriter {}
+    let out = [0u8; 300]
+    page_content(mut w, mut out, data, PageMatrix {})?
+    assert std.bytes.eq(out[8..w.at], b"1 J\n1 j\nq\n1 2 m\n3 2 l\n3 6 l\n1 6 l\nh W n\n/OC /oc1 BDC\n1 1 1 RG\n1 w\n0 0 m\n1 1 l\nS\nEMC\nQ\n")
+    assert w.pen.stroke == PAGE_NONE && w.open == 0
+}
+
+test "a refused page publishes no resources or partial stream" {
+    let data = [0u8; 256]
+    let out = [0u8; 32]
+    std.bytes.store_u32_le_slice(mut data, 48, 3)
+    for raw in ["", "</svg></svg>", "<g></svg>", "<g opacity=\"0.5\"></g></svg>", "</g></svg>",
+        "<text>abc</g></svg>", "<clipPath id=\"a\"><rect/></clipPath></svg>",
+        "<path stroke=\"#880000\" d=\"M 20 20 L 2 0\"/></svg>"] {
+        let n = pdf_put(mut data, 80, raw)
+        assert vectors(data[0..n], mut out) == 0
+    }
+    let end = pdf_put(mut data, 80, b"</svg>")
+    assert vectors(data[0..end], mut out) == 16
+    assert vectors(data[0..end], mut out[0..15]) == 0
+    std.bytes.store_u32_le_slice(mut data, 52, 0xffffffff)
+    assert vectors(data[0..end], mut out) == 0
+}

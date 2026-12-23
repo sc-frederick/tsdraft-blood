@@ -1,3 +1,4 @@
+import { pageVectors } from "./page.mjs";
 import { pageContent } from "./operators.mjs";
 import { parsePath } from "./path.mjs";
 import { parseSVG } from "./svg-parser.mjs";
@@ -9,6 +10,9 @@ export function pdfAssembly(encode, call) {
   let size = 12;
 
   return {
+    vectors(body, root, next, faces, layers) {
+      return pageVectors(call, body, root, next, faces, layers);
+    },
     content(limit) {
       return pageContent(call, limit);
     },
