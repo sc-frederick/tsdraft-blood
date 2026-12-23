@@ -20,8 +20,25 @@ import {
 } from "../src/index.ts";
 import permit from "../examples/plan-set/set.ts";
 
+import { checkPreviewAdditions } from "./check-preview-add.mjs";
+import { createEngine } from "./engine.mjs";
+
+const hits = { preview: 0, audit: 0 };
+
 const live = process.argv.includes("--live")
-  ? (await import("./native.mjs")).nativeEngine()
+  ? (await import("./native.mjs")).nativeEngine((call) =>
+      createEngine((name, ...args) => {
+        const result = call(name, ...args);
+
+        if (result?.length && result.length !== 4) {
+          if (name === "tsdraft_output") hits.preview++;
+
+          if (name === "tsdraft_edit_audit") hits.audit++;
+        }
+
+        return result;
+      }),
+    )
   : undefined;
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
@@ -189,6 +206,54 @@ try {
   );
   check("drop prior", previous);
 
+  const annotations = createDrawing({ units: "in" });
+  annotations.textStyle({ name: "BODY", font: "Arial" });
+  annotations.leaderStyle({
+    name: "NOTES",
+    textStyle: "BODY",
+    textHeight: 0.18,
+    arrowSize: 0.18,
+    landing: 0.36,
+    gap: 0.09,
+  });
+
+  for (const [i, side] of ["left", "right", "above", "below"].entries()) {
+    annotations.leader("NEW", { style: "NOTES", at: [2, 2 + i], to: [0, i], side });
+  }
+
+  annotations.paragraph("STORED", { at: [0, 10], height: 1 });
+  annotations.paragraph("PLAIN", { at: [0, 20], height: 1 });
+  annotations.paragraph("FIRST\\NSECOND", {
+    at: [0, 30],
+    height: 1,
+    width: 10,
+    columns: { height: 3 },
+  });
+  const tabs = "\\pxi-3,l3,tr3;";
+  const font = "\\fFirm Serif|b0;";
+
+  const callouts = await readDXF(
+    toDXF(annotations.build()).replace("STORED", tabs + "{" + font + "A}"),
+    { geometry: true },
+  );
+
+  const handles = callouts.model.entities.map((e) => e.handle);
+  const beforeNotes = hits.preview;
+  check(
+    "move multileader notes",
+    callouts,
+    handles
+      .slice(0, 4)
+      .map((h) => change(h, { text: "NEW\\PSECOND LINE", width: 2, height: 0.24, color: 4 })),
+  );
+  check("keep file codes and dynamic columns", callouts, [
+    change(handles[4], { text: tabs + "NOTE" }),
+    change(handles[5], { text: font + "TITLE" }),
+    change(handles[6], { text: { replace: ["SECOND", "LAST"] } }),
+  ]);
+
+  if (live) assert.equal(hits.preview, beforeNotes + 6);
+
   const media = createDrawing({ units: "in" });
   media.layout("Sheet", { paper: "ANSI A" }, () => {});
   const external = new TextEncoder().encode(toDXF(media.build()));
@@ -208,6 +273,7 @@ try {
   assert.equal(issued.images[0].images, 2);
   assert.equal(issued.underlays[0].underlays, 2);
   check("retire marked media in model and layout", issued, [], { file: "media.dxf" });
+  await checkPreviewAdditions(check, live, hits, media.build());
 
   check(
     "add notes",

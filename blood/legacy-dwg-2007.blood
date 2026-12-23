@@ -1,0 +1,147 @@
+// AC1021 uses interleaved header and system blocks, and either plain or
+// interleaved section pages (ODA chapter 5, src/read/dwg/container2007.ts).
+namespace tsdraft
+
+priv fn dw07_word(data:[u8],at:u64) -> u64 fails { DrawingError } {
+    let n=std.bytes.load_u64_le(data,at)
+    if n>=1u64<<53 { fail drawing_error("Oversized DWG 2007 field") }
+    n
+}
+
+priv fn dw07_blocks(file:[u8],at:u64,room:u64,blocks:u64,width:u64,size:u64) -> Vec<u8> fails { DrawingError } {
+    if at>file.len() || blocks>std.num.min(room,file.len()-at)/255 || size>blocks*width {
+        fail drawing_error("DWG 2007 blocks exceed page")
+    }
+    let data:Vec<u8> = Vec.filled(size,0)
+    for i in 0..size { data[i]=file[at+(i%width)*blocks+i/width] }
+    data
+}
+
+priv fn dw07_system(file:[u8],at:u64,room:u64,stored:u64,size:u64,factor:u64,mut left:u64) -> DwgSystemPage fails { DrawingError } {
+    if stored==0 || stored>file.len() || factor==0 || factor>file.len() || size>left {
+        fail drawing_error("Invalid DWG 2007 system page")
+    }
+    left-=size
+    let blocks=(((stored+7)/8)*8*factor+238)/239
+    let raw=dw07_blocks(file,at,room,blocks,239,stored)?
+    let data:Vec<u8> = Vec.filled(size,0)
+    dw07_expand(raw,mut data.view_of_mut())?
+    DwgSystemPage { kind:0,address:at,compressed_size:stored,compression_type:if stored<size { 2u32 } else { 1u32 },
+        checksum:0,checksum_ok:true,data,consumed:stored }
+}
+
+priv fn dw07_directory(map:[u8],length:u64) -> DwgDirectory fails { DrawingError } {
+    let n=map.len()/16
+    if n>262144 { fail drawing_error("Too many DWG 2007 pages") }
+    let pages:Vec<DwgPageRef> = Vec.with_capacity(n)
+    let index:Vec<u64> = []
+    let address=0x480u64
+    for i in 0..n {
+        let size=dw07_word(map,i*16)?
+        if size>length-address { fail drawing_error("DWG 2007 page exceeds file") }
+        let number=std.bytes.load_u64_le(map,i*16+8)
+        let gap=number>=1u64<<63
+        if gap { number=0xffffffffffffffffu64-number+1 }
+        if number>0xffffffff { fail drawing_error("DWG 2007 page number exceeds range") }
+        if !gap { index.push((number<<32)|i) }
+        pages.push(DwgPageRef { number:number.to_i64(),size,address })
+        address+=size
+    }
+    index.sort()
+    for i in 1..index.len() {
+        if (index[i]>>32)==(index[i-1]>>32) { fail drawing_error("Duplicate DWG 2007 page number") }
+    }
+    DwgDirectory { pages,index,named:Vec.filled(n,0) }
+}
+
+priv fn dw07_page(mut dir:DwgDirectory,n:u64) -> DwgPageRef fails { DrawingError } {
+    if n>0xffffffff { fail drawing_error("Invalid DWG 2007 page number") }
+    dwg_take_page(mut dir,n.to_u32()) ?? fail drawing_error("Missing or repeated DWG 2007 page")
+}
+
+priv fn dw07_sections(file:[u8],map:[u8],mut dir:DwgDirectory,mut left:u64) -> Vec<DwgSection> fails { DrawingError } {
+    let sections:Vec<DwgSection> = []
+    let at=0u64
+    while at+64<=map.len() {
+        if sections.len()>=CONTAINER_SECTIONS { fail drawing_error("Too many DWG 2007 sections") }
+        let size=dw07_word(map,at)?
+        let max_page_size=dw07_word(map,at+8)?
+        let encrypted=dw07_word(map,at+16)?
+        let bytes=dw07_word(map,at+32)?
+        let encoding=dw07_word(map,at+48)?
+        let count=dw07_word(map,at+56)?
+        at+=64
+        if bytes>512 || bytes>map.len()-at || bytes%2!=0 { fail drawing_error("Invalid DWG 2007 section name") }
+        let end=at
+        while end<at+bytes && std.bytes.load_u16_le(map,end)!=0 { end+=2 }
+        let name=dw_utf16_name(map,at,end)?
+        at+=bytes
+        if count>(map.len()-at)/56 || count>dir.pages.len() { fail drawing_error("Truncated DWG 2007 section map") }
+        if name.is_empty() && size==0 { at+=count*56; continue }
+        if size>left || max_page_size>67108864 || (max_page_size==0 && size>0) || encrypted!=0 || (encoding!=1 && encoding!=4) {
+            fail drawing_error("Unsupported DWG 2007 section $name")
+        }
+        left-=size
+        let pages:Vec<DwgSectionPage> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let offset=dw07_word(map,at)?
+            let number=dw07_word(map,at+16)?
+            let n=dw07_word(map,at+24)?
+            let stored=dw07_word(map,at+32)?
+            at+=56
+            let page=dw07_page(mut dir,number)?
+            if n>67108864 || offset>=size || stored==0 || stored>page.size { fail drawing_error("Invalid DWG 2007 page extent") }
+            if n>size-offset {
+                let padding=n-(size-offset)
+                if padding>left { fail drawing_error("Oversized DWG 2007 page padding") }
+                left-=padding
+            }
+            pages.push(legacy_page(number.to_u32(),page.address,page.size,offset,n,stored))
+        }
+        pages.sort_by() { a,b => std.Ord.cmp(a.start_offset,b.start_offset) }
+        let data:Vec<u8> = Vec.filled(size,0)
+        let previous=0u64
+        for p in pages {
+            let offset=p.start_offset
+            let n=p.data_size.to_u64()
+            if offset!=previous { fail drawing_error("Overlapping or missing DWG 2007 pages") }
+            previous=offset+n
+            let stored=p.stored_size
+            let raw:Vec<u8> = []
+            if encoding==4 {
+                let blocks=(((stored+7)/8)*8+250)/251
+                raw=dw07_blocks(file,p.address,p.page_size.to_u64(),blocks,251,stored)?
+            }
+            let src=if encoding==4 { raw.view_of() } else { file[p.address..p.address+stored] }
+            if n<=size-offset {
+                dw07_expand(src,mut data.items.slice_mut(offset,offset+n))?
+            } else {
+                let part:Vec<u8> = Vec.filled(n,0)
+                dw07_expand(src,mut part.view_of_mut())?
+                let _=std.slice.copy_bytes(mut data.items.slice_mut(offset,size),part)
+            }
+        }
+        if previous<size { fail drawing_error("Incomplete DWG 2007 section") }
+        let id=sections.len().to_u32()
+        sections.push(DwgSection { name,id,max_page_size,unknown:encoding.to_u32(),compressed:0,encrypted:0,pages,data })
+    }
+    sections
+}
+
+priv fn legacy_2007(file:[u8]) -> DwgContainer fails { DrawingError } {
+    if file.len()<0x480 { fail drawing_error("Short DWG 2007 header") }
+    let left=std.num.min(134217728u64,file.len()*64)
+    let coded=dw07_blocks(file,128,765,3,239,717)?
+    let stated=std.bytes.load_u32_le(coded,24).to_u64()
+    let length=if stated>=0x80000000 { 0x100000000u64-stated } else { stated }
+    if length>685 || (stated>=0x80000000 && length<272) { fail drawing_error("Invalid DWG 2007 header size") }
+    let head=[0u8;272]
+    dw07_expand(coded.view_of()[32..32+length],mut head)?
+    for i in [0u64,8,40,48,64,72,96,104,160] { let _=dw07_word(head,i)? }
+    let pm=dw07_system(file,0x480+dw07_word(head,56)?,file.len(),dw07_word(head,80)?,dw07_word(head,88)?,dw07_word(head,24)?,mut left)?
+    let dir=dw07_directory(pm.data,file.len())?
+    let page=dw07_page(mut dir,dw07_word(head,192)?)?
+    let sm=dw07_system(file,page.address,page.size,dw07_word(head,176)?,dw07_word(head,200)?,dw07_word(head,216)?,mut left)?
+    let sections=dw07_sections(file,sm.data,mut dir,mut left)?
+    legacy_container(file,move pm,move sm,move dir.pages,move sections)
+}

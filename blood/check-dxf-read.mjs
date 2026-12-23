@@ -64,6 +64,12 @@ export async function checkDXFRead(engine) {
     await compare(new Uint8Array([...head, ...bytes, ...encoder.encode(end)]), {}, 1);
   }
 
+  // The Latin-1 header pass skips this padded code. Once decoded as
+  // UTF-8 the code is valid, but it cannot retroactively change the page.
+  const padded = header.replace("\n9\n", "\n\u30009\u00a0\n") + "ANSI_1252" + layer + "é 雪" + end;
+  await compare(encoder.encode(padded));
+  await compare(encoder.encode(padded), {}, 1);
+
   // Strings are already UTF-8, even with a legacy header. Split the BOM,
   // CRLF, whitespace around a signed code, and a four-byte scalar.
   await compare(header + "DOS850" + layer + "é 雪🧭" + end);
@@ -76,6 +82,24 @@ export async function checkDXFRead(engine) {
   await compare(unicode.replace("雪🧭", "\ufeffa long name 雪🧭"));
   await compare("0\nSECTION\n2\nENTITIES\n0\nMLEADER\n310\nff\n1004\naa" + end, { geometry: true });
   await compare("0\nENDSEC\n-0\n \tEOF \r\nbad\nx\n" + "x".repeat(1 << 20));
+  // Zero is signed and padded like any other code. Preserve the literal
+  // record name even when its trimmed spelling stops the byte stream.
+
+  for (const text of [
+    "0\nENDSEC\n-0\n \tEOF \r\nbad\nx",
+    "\u3000-000000\u00a0\nEOF\r\nbad\nx",
+    "0\nSECTION\n2\n\u00a0ENTITIES\ufeff\n0\nPOINT\n10\n1\n20\n2" + end,
+    "0\nENDSEC\n\u3000-000000\u00a0\r\n\ufeffEOF\u2029\nbad\nx",
+    "0\nENDSEC\n" + " ".repeat(80) + "-000000\t\nEOF\r\nbad\nx",
+    "0\nENDSEC\n-0\n ENDSEC \n-0\n SECTION \n0\nEOF\n",
+    "0\nSECTION\n2\nENTITIES\n-0\n LINE \n5\n10\n-0\n MLEADER \n5\n11" + end,
+    "0\nSECTION\n2\nENTITIES\n-0\n EOF \r\nbad\nx",
+  ]) {
+    await compare(text);
+    await compare(encoder.encode(text), { geometry: true });
+    await compare(encoder.encode(text), { geometry: true }, 1);
+  }
+
   await compare("999\n" + "x".repeat(1 << 20) + "\n0\nEOF\n");
   await compare("999\na\n".repeat(14000) + "0\nEOF\n");
 
@@ -84,6 +108,10 @@ export async function checkDXFRead(engine) {
     "0\nSECTION\n+2\nHEADER\n",
     "1234567\nx\n",
     "0x0\nEOF\n",
+    "0\nENDSEC\n\u0085-0\nEOF\n",
+    "0\nENDSEC\n-0000000\n EOF \n",
+    "0\nENDSEC\n- 0\nEOF\n",
+    "0\nENDSEC\n-0\n\u0085EOF\nbad\nx",
     "1e1\nx\n",
     "0\nENDSEC\n\n\n",
     "0\nENDSEC\n  9\r\n",
@@ -93,6 +121,8 @@ export async function checkDXFRead(engine) {
     await reject(bad, 3);
   }
 
+  // The carriage return counts toward the line limit before it is stripped.
+  await reject("0\nENDSEC\n999\n" + "x".repeat(1 << 20) + "\r\n0\nEOF\n");
   await reject("0\nENDSEC\n999\n" + "x".repeat((1 << 20) + 1) + "\n", 16384);
   await reject("0\nENDSEC\n" + "x".repeat((1 << 20) + 1) + "\ny\n");
 

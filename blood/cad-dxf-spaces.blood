@@ -30,21 +30,12 @@ priv fn cad_compose(m: CadMatrix, n: CadMatrix) -> CadMatrix {
         x: m.a*n.x + m.c*n.y + m.x, y: m.b*n.x + m.d*n.y + m.y }
 }
 
-priv fn CadMatrix.corners(m: CadMatrix, box: GeoBox, mut into: GeoBox) fails { DrawingError } {
-    if box.low.x > box.high.x { return }
-    for x in [box.low.x, box.high.x] {
-        for y in [box.low.y, box.high.y] {
-            let pt = cad_map(m, GeoPoint { x, y })
-            if !pt.x.is_finite() || !pt.y.is_finite() { fail drawing_error("Block transformation overflow") }
-            cad_include(mut into, pt)
-        }
-    }
-}
-
 priv struct CadInsert {
     priv index: u64,
     priv matrix: CadMatrix,
     priv attrs: GeoBox,
+    // What its attributes of paragraph text draw, in the block that holds the insert.
+    priv notes: GeoBox = cad_empty(),
 }
 
 priv struct CadSpace {
@@ -53,6 +44,8 @@ priv struct CadSpace {
     priv views: GeoBox,
     priv empty: bool,
     priv nested: bool,
+    // An external reference, which draws nothing here and enters no block.
+    priv outside: bool = false,
     priv deferred: Vec<u64> = [],
     // What a block's attributes draw at an insert at the origin, for the
     // cells of tables that hold the block.
@@ -61,22 +54,10 @@ priv struct CadSpace {
 
 // Compose placements before mapping each block's own bounds. No recursion
 // through input references, and no repeated scan of a block's vertices.
-priv fn CadSpace.bounds(s: CadSpace, blocks: [CadSpace], sheet: bool, mut budget: u64) -> GeoBox fails { DrawingError } {
+priv fn CadSpace.bounds(s: CadSpace, blocks: [CadSpace], sheet: bool, mut walks: BlockWalks) -> GeoBox fails { DrawingError } {
     let box = s.box
     for child in s.children {
-        let stack: Vec<CadInsert> = [CadInsert { index: child.index, matrix: child.matrix, attrs: child.attrs }]
-        loop {
-            let item = stack.pop() ?? break
-            if budget == 0 { fail drawing_error("R2018 block walk limit exceeded") }
-            budget -= 1
-            let b = blocks[item.index]
-            item.matrix.corners(b.box, mut box)?
-            item.matrix.corners(item.attrs, mut box)?
-            if b.children.len() + stack.len() > budget { fail drawing_error("R2018 block walk limit exceeded") }
-            for inner in b.children {
-                stack.push(CadInsert { index: inner.index, matrix: cad_compose(item.matrix, inner.matrix), attrs: inner.attrs })
-            }
-        }
+        if !walk_place(mut walks, blocks, child, mut box)? { fail drawing_error("R2018 block walk limit exceeded") }
     }
     if box.low.x > box.high.x && (!sheet || !s.empty) {
         box = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
@@ -109,7 +90,8 @@ priv fn cad_write_close_block(mut w: CadFile, end: str, owner: str, paper: bool)
 
 priv fn cad_write_space(mut w: CadFile, root: std.json.DocNode, p: CadPlan, n: std.json.DocNode,
     owner: str, paper: bool, views: GeoBox) -> CadSpace fails { DrawingError } {
-    let space = CadSpace { box: cad_empty(), children: [], views, nested: !paper && owner != "5", empty: cad_count(n, "entities") == 0 }
+    let space = CadSpace { box: cad_empty(), children: [], views, nested: !paper && owner != "5", empty: cad_count(n, "entities") == 0,
+        outside: n.get("entities").is_none() }
     if space.nested && p.table_styles.len() > 0 && cad_count(n, "attributes") > 0 { space.tagged = .Some(cad_tag_box(p, n)?) }
     let list = cad_field(n, "entities")
     let it = list.elems()
@@ -187,11 +169,11 @@ priv fn cad_write_spaces(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan)
     w.data.push_bytes(p.picture_data)
     cad_write_byte(mut w, 46)
     let model = cad_write_space(mut w, root, p, root, "5", false, cad_empty())?
-    let budget: u64 = 500000 + 16 * w.count
-    let boxes: Vec<GeoBox> = [model.bounds(blocks, false, mut budget)?]
+    let walks = BlockWalks { left: walk_limit(root), cells: walk_cells(root, p, blocks)? }
+    let boxes: Vec<GeoBox> = [model.bounds(blocks, false, mut walks)?]
     if layouts.at(0) is .Some(first) {
         let space = cad_write_paper_space(mut w, root, p, first, 0)?
-        boxes.push(space.bounds(blocks, true, mut budget)?)
+        boxes.push(space.bounds(blocks, true, mut walks)?)
     }
     for i in 0..later.len() {
         for k in 0..later[i].deferred.len() {
@@ -199,7 +181,7 @@ priv fn cad_write_spaces(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan)
             cad_include(mut later[i].box, p.grids[j].bounds.low)
             cad_include(mut later[i].box, p.grids[j].bounds.high)
         }
-        boxes.push(later[i].bounds(blocks, true, mut budget)?)
+        boxes.push(later[i].bounds(blocks, true, mut walks)?)
     }
     boxes
 }
@@ -233,12 +215,15 @@ priv fn cad_check_graph(blocks: [CadSpace]) fails { DrawingError } {
 
 
 // A cell contains an insert at the origin, so measure from the block's
-// base and compose nested transforms before taking the enclosing box.
+// base and compose nested transforms before taking the enclosing box. Each
+// call reads the nested blocks again, so it takes only so many of them.
 priv fn cad_symbol_box(b: CadBlock, index: u64, blocks: [CadSpace], mut budget: u64) -> GeoBox fails { DrawingError } {
     let zero = GeoPoint { x: 0.0, y: 0.0 }
     let matrix = cad_matrix(zero, GeoPoint { x: 1.0, y: 1.0 }, 0.0, b.base)
     let placed = CadInsert { index, matrix, attrs: cad_empty() }
     let symbol = CadSpace { box: blocks[index].tagged ?? cad_empty(), children: [placed], views: cad_empty(), nested: false, empty: true }
-    let box = symbol.bounds(blocks, true, mut budget)?
+    let walks = BlockWalks { left: budget, most: 256 }
+    let box = symbol.bounds(blocks, true, mut walks)?
+    budget = walks.left
     if box.low.x > box.high.x { GeoBox { low: zero, high: zero } } else { box }
 }

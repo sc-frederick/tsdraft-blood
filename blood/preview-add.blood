@@ -58,6 +58,8 @@ priv struct PvLibrary {
     // Handles are assigned by table, while the edit lists marks per space.
     order:Vec<(str,str)> = []
     offset:u64=0
+    pictures:Vec<(u64,u64,str)> = []
+    media:PvMedia = PvMedia {}
     work:RwDxfWork=RwDxfWork { next:0 }
 }
 
@@ -79,6 +81,7 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
     let model=cad_field(root,"model")
     let entities=cad_field(model,"entities")
     if list.len()!=entities.len() { fail drawing_error("Incomplete addition geometry") }
+    pv_media_space(r,x,root,mut lib)?
     let census=cad_field(model,"census")
     let items:std.BTreeMap<str,str> = std.BTreeMap.new()
     for field in ["texts","inserts","dimensions"] {
@@ -86,6 +89,7 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
         let cursor=records.elems()
         while cursor.next(records) is .Some(item) { items.insert(le_handle(item),standard_raw(item)) }
     }
+    let pictures:std.BTreeMap<str,(u64,u64)> = std.BTreeMap.new()
     let it=entities.elems()
     while it.next(entities) is .Some(e) {
         if lib.offset>=d.items.len() { fail drawing_error("Missing addition id") }
@@ -96,6 +100,23 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
         let h=if reuse { item.handle.clone() } else { v.next()? }
         let patch=PvPatch {}
         patch.text("handle",h)
+        if cad_str(e,"style")==RW_DXF_STANDARD { patch.text("style","Standard") }
+        if item.kind=="multileader" && e.get("blockHandle").is_some() {
+            fail drawing_error("Unmapped block handle in added leader")
+        }
+        if item.kind=="multileader" && e.get("block") is .Some(b) {
+            let key="blocks/${author_key(cad_str(b,"name"))}"
+            if !lib.wanted.contains(key) { fail drawing_error("Leader needs the original block geometry") }
+            if b.get("attributes").is_some() { fail drawing_error("Unmapped leader block attributes") }
+        }
+        if item.kind=="multileader" || item.kind=="table" {
+            let field=if item.kind=="multileader" { "leaderStyles" } else { "tableStyles" }
+            let key="$field/${author_key(cad_str(e,"style"))}"
+            if lib.media.styles.contains(key) {
+                let n=lib.media.pending.len()
+                lib.media.pending[n-1].placements.push((LE_GLOBAL,0,move key))
+            }
+        }
         if cad_str(e,"startFrom")=="widths" {
             patch.text("startFrom","file")
             patch.put("stored",standard_raw(cad_field(e,"at")))
@@ -138,20 +159,65 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
             pv_census_item(entry.root(),text,false,1.0)?
         } else { "" }
         let i=v.space(item.space)
+        if le_dimension(item.kind) || item.kind=="table" {
+            let block=le_handle(e,"blockHandle")
+            if block.is_empty() || pictures.contains(block) { fail drawing_error("Ambiguous addition picture") }
+            pictures.insert(move block,(i,v.spaces[i].more.len()))
+        }
+        if item.kind=="image" || item.kind=="underlay" {
+            let n=lib.media.pending.len()
+            if n==0 || cad_count(root,"${item.kind}s")==0 { fail drawing_error("Missing media definitions") }
+            lib.media.pending[n-1].placements.push((i,v.spaces[i].more.len(),le_handle(e,"definition")))
+        }
         if reuse { v.spaces[i].reused.insert(h.clone(),v.spaces[i].more.len()) }
         lib.order.push((item.id.clone(),h.clone()))
         v.spaces[i].more.push(PvMore { entity:move text,census:move row,reuse })
     }
-    for field in ["layers","linetypes","textStyles"] {
+    let blocks=cad_field(root,"blocks")
+    let each=blocks.elems()
+    let named:Vec<str> = []
+    while each.next(blocks) is .Some(b) {
+        let name=cad_str(b,"name")
+        if !cad_bool(b,"anonymous") {
+            let key="blocks/${author_key(name)}"
+            if x.names.contains(key) {
+                if lib.wanted.contains(key) { fail drawing_error("Conflicting block definition") }
+                continue
+            }
+            if !lib.wanted.contains(key) && !lint_has(["_Open","_Dot","_None","_ArchTick"],name) {
+                fail drawing_error("Unknown dependent block")
+            }
+            let _=lib.wanted.insert(key.clone())
+            if !lib.seen.insert(move key) { continue }
+            if cad_count(b,"other")>0 || cad_count(b,"attributeDefinitions")>0 || b.get("drawOrder").is_some() {
+                fail drawing_error("Incomplete dependent block")
+            }
+            named.push("@blocks/$name")
+            lib.pictures.push((LE_GLOBAL,0,standard_raw(b)))
+            continue
+        }
+        let (space,slot)=pictures.remove(le_handle(b)) ?? fail drawing_error("Unsupported new block")
+        if !(name.starts_with("*D") || name.starts_with("*T")) || cad_count(b,"other")>0 || cad_count(b,"attributeDefinitions")>0 {
+            fail drawing_error("Incomplete addition picture")
+        }
+        lib.pictures.push((space,slot,standard_raw(b)))
+    }
+    if pictures.len()>0 { fail drawing_error("Missing addition picture") }
+    for field in ["layers","linetypes","textStyles","dimensionStyles"] {
         let records=cad_field(root,field)
         let cursor=records.elems()
         while cursor.next(records) is .Some(record) {
             let key="$field/${author_key(cad_str(record,"name"))}"
+            if field=="dimensionStyles" && key=="dimensionStyles/standard" && !x.names.contains(key) &&
+                cad_count(root,field)>1 {
+                let _=lib.wanted.insert(key.clone())
+            }
             if !lib.wanted.contains(key) || !lib.seen.insert(key.clone()) { continue }
             lib.entries.push((field.clone(),standard_raw(record)))
             lib.order.push(("@$field/${cad_str(record,"name")}",""))
         }
     }
+    for id in named { lib.order.push((id.clone(),"")) }
 }
 
 priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) fails { DrawingError } {
@@ -171,22 +237,30 @@ priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
     if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
     if log.errors!=0 { fail drawing_error("Unresolved previous edit marks") }
     if !p.extra { v.going=move d.going; return }
-    let why=le_plan_add(a,r,x,d)?
+    // Composite definitions use the same per-space model and semantic
+    // checks as the writer, including the file's placement styles.
+    let composite=cad_count(defs,"dimensionStyles")+cad_count(defs,"leaderStyles")+
+        cad_count(defs,"tableStyles")+cad_count(defs,"blocks")>0
+    if !d.invalid.is_empty() { fail drawing_error(d.invalid) }
+    let why=if composite { le_add_shape(d,defs)? } else { le_plan_add(a,r,x,d)? }
     if !why.is_empty() { fail drawing_error(why) }
+    if composite { rw_check_fonts(r,defs,d)? }
     let lib=PvLibrary { name:cad_str(a,"name") }
     // Keep the original handle only for an in-place replacement. Extra
     // records such as owned blocks need a separate numbering pass.
     for item in d.items {
-        if !lint_has(["line","arc","circle","polyline","text","mtext","point","solid","ellipse","spline","insert"],item.kind) {
+        if !le_dimension(item.kind) && !lint_has(["line","arc","circle","polyline","text","mtext","point","solid","ellipse","spline","insert","image","underlay","hatch","wipeout","multileader","table"],item.kind) {
             fail drawing_error("Unsupported addition kind")
         }
     }
-    for field in ["layers","linetypes","textStyles"] {
+    for field in ["layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","blocks"] {
         let list=cad_field(defs,field)
         let it=list.elems()
         while it.next(list) is .Some(item) {
             let key="$field/${author_key(cad_str(item,"name"))}"
-            if !x.names.contains(key) { let _=lib.wanted.insert(move key) }
+            if x.names.contains(key) {
+                if composite { fail drawing_error("Conflicting addition definition") }
+            } else if !lib.wanted.insert(move key) { fail drawing_error("Duplicate addition definition") }
         }
     }
     let units=match cad_num(cad_field(r,"header"),"insunits").to_u64() {
@@ -204,8 +278,25 @@ priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
     }
     v.going=move d.going
     if lib.offset!=d.items.len() || lib.seen.len()!=lib.wanted.len() { fail drawing_error("Incomplete definition transfer") }
+    // The record order is all main entities, then their anonymous
+    // pictures across the spaces, then tables and dictionary objects.
+    let zero=GeoPoint { x:0.0,y:0.0 }
+    let identity=RwDxfTransform { about:zero,by:zero,scale:1.0,degrees:0.0 }
     let handles:std.BTreeMap<str,str> = std.BTreeMap.new()
-    for key in ["layers","linetypes","textStyles"] {
+    for (space,slot,raw) in lib.pictures {
+        let doc=read_json(raw)?
+        let patch=PvPatch {}
+        if space==LE_GLOBAL {
+            handles.insert("@blocks/${cad_str(doc.root(),"name")}",cad_hex(v.seed))
+            pv_picture(doc.root(),identity,mut patch,mut v,true,true)?
+            continue
+        }
+        pv_picture(doc.root(),identity,mut patch,mut v,true)?
+        let entity=read_json(v.spaces[space].more[slot].entity)?
+        let placed=patch.apply(entity.root())
+        v.spaces[space].more[slot].entity=move placed
+    }
+    for key in ["layers","linetypes","textStyles","dimensionStyles"] {
         let list:Vec<str> = []
         for (field,raw) in lib.entries {
             if field!=key { continue }
@@ -218,6 +309,7 @@ priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
         }
         v.definitions.insert(key.clone(),move list)
     }
+    pv_media_finish(mut lib.media,mut v)?
     for (id,h) in lib.order {
         let handle=if h.is_empty() { handles.get_cloned(id) ?? fail drawing_error("Unallocated definition") } else { h.clone() }
         v.record.push(pv_record(id,handle))

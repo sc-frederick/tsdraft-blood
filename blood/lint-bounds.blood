@@ -35,15 +35,22 @@ priv fn lint_plain_space(n: std.json.DocNode, own: Option<LintBox>, index: LintI
             let .Some(id) = index.ids.get_cloned("block/$key") else { continue }
             if !index.tags[id].is_empty() { return .None }
             let base = index.bases[id]
-            let angle = cad_num(e,"rotation")
-            if angle.abs() > 1e6 { log.complete = false; return .None }
-            let matrix = cad_matrix(cad_point(e,"at"),cad_point(e,"scale",1.0),angle,GeoPoint { x: base.x, y: base.y })
+            let .Some(matrix) = lint_walk_matrix(e,base) else { log.complete = false; return .None }
             children.push(CadInsert { index: id, matrix, attrs: cad_empty() })
         } else if kind == "polyline" {
             if e.get("bulges").is_some() || e.get("width").is_some() || e.get("widths").is_some() { return .None }
-        } else if !lint_has(["point","line","arc","circle","wipeout"],kind) { return .None }
+        } else if !lint_has(["point","line","arc","circle","wipeout"],kind) && !lint_unstyled(e,kind,index,mut log) { return .None }
     }
     .Some(CadSpace { box, children: move children, views: cad_empty(), nested: false, empty: entities.len() == 0 })
+}
+
+// A leader, a dimension or a table draws nothing in a style that is not there or has an error.
+priv fn lint_unstyled(n: std.json.DocNode, kind: str, index: LintIndex, mut log: LintLog) -> bool {
+    if kind != "leader" && kind != "table" && !kind.ends_with("-dimension") { return false }
+    let key = rule_name(lint_str(n,"style"),mut log).key
+    if kind == "leader" { return !index.leader_scales.contains(key) }
+    if kind == "table" { return !index.table_styles.contains(key) }
+    !index.dims.contains(key)
 }
 
 priv fn lint_model_bounds(root: std.json.DocNode, index: LintIndex, mut log: LintLog) -> LintBox fails { DrawingError } {
@@ -56,7 +63,7 @@ priv fn lint_model_bounds(root: std.json.DocNode, index: LintIndex, mut log: Lin
                 let .Some(space) = lint_plain_space(b,index.boxes[blocks.len()],index,mut log) else { break }
                 blocks.push(move space)
             }
-            if blocks.len() == index.boxes.len() { return lint_walk_bounds(model,blocks)? }
+            if blocks.len() == index.boxes.len() { return lint_walk_bounds(root,model,blocks,0)? }
         }
     }
     lint_cad_bounds(root)?
@@ -68,7 +75,17 @@ priv fn lint_model_bounds(root: std.json.DocNode, index: LintIndex, mut log: Lin
 // would add empty corners when two rotations cancel.
 priv fn lint_cad_bounds(root: std.json.DocNode) -> LintBox fails { DrawingError } {
     let w = scene_scratch()
-    let p = cad_plan(root, mut w)?
+    // A bad paper definition must not hide a viewport warning. Measuring
+    // model-space ink doesn't need any sheet records.
+    let p = cad_plan(root, mut w, false)?
+    let blocks = lint_cad_spaces(root, mut w, mut p)?
+    cad_grids(mut w, root, mut p, [], true)?
+    if !p.grids.is_empty() { cad_grids(mut w, root, mut p, blocks, false)? }
+    let model = cad_write_space(mut w, root, p, root, "5", false, cad_empty())?
+    lint_walk_bounds(root,model,blocks,walk_cells(root,p,blocks)?)?
+}
+
+priv fn lint_cad_spaces(root: std.json.DocNode, mut w: CadFile, mut p: CadPlan) -> Vec<CadSpace> fails { DrawingError } {
     // The paper entities have not been validated yet and are never part
     // of model extents. Limit the annotation passes to model space.
     p.sheets = []
@@ -83,42 +100,24 @@ priv fn lint_cad_bounds(root: std.json.DocNode) -> LintBox fails { DrawingError 
         let record = cursor.next(list) ?? fail drawing_error("Missing block")
         blocks.push(cad_write_space(mut w, root, p, record, b.record, false, cad_empty())?)
     }
-    cad_grids(mut w, root, mut p, [], true)?
-    if !p.grids.is_empty() { cad_grids(mut w, root, mut p, blocks, false)? }
-    let model = cad_write_space(mut w, root, p, root, "5", false, cad_empty())?
-    lint_walk_bounds(model,blocks)?
+    blocks
 }
 
-priv fn lint_walk_bounds(model: CadSpace, blocks: [CadSpace]) -> LintBox fails { DrawingError } {
-    // Validation also measures cyclic drawings. Ignore only the edge back
-    // to an open block, keeping sibling placements of the same symbol.
+// Validation also measures cyclic drawings. The walks ignore only the edge
+// back to an open block, keeping sibling placements of the same symbol.
+priv fn lint_walk_bounds(root: std.json.DocNode, model: CadSpace, blocks: [CadSpace], cells: u64) -> LintBox fails { DrawingError } {
     let box = model.box
-    let open: Vec<bool> = Vec.filled(blocks.len(), false)
-    let budget: u64 = 100000
-    let stack: Vec<(u64, CadMatrix, u64)> = []
+    let walks = BlockWalks { left: walk_limit(root), spare: walk_limit(root), cells }
     for placed in model.children {
-        stack.push((placed.index, placed.matrix, 0))
-        loop {
-            let (i, m, next) = stack.pop() ?? break
-            if budget == 0 { fail drawing_error("Viewport block walk limit exceeded") }
-            budget -= 1
-            if next == 0 {
-                open[i] = true
-                scene_corners(m, blocks[i].box, mut box)?
-            }
-            if next == blocks[i].children.len() { open[i] = false; continue }
-            stack.push((i, m, next + 1))
-            let child = blocks[i].children[next]
-            if open[child.index] { continue }
-            let matrix = cad_compose(m, child.matrix)
-            scene_corners(matrix, child.attrs, mut box)?
-            stack.push((child.index, matrix, 0))
-        }
+        if !walk_place(mut walks, blocks,placed,mut box)? { fail drawing_error("Viewport block walk limit exceeded") }
     }
     // A non-empty model containing only unloaded references or empty
     // blocks uses the unit box. An empty model never asks for this pass.
-    if box.low.x > box.high.x {
+    if walk_empty(box) {
         box = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
+    }
+    for n in [box.low.x, box.low.y, box.high.x, box.high.y] {
+        if !n.is_finite() { fail drawing_error("Viewport extent overflow") }
     }
     LintBox { low: LintPoint { x: box.low.x, y: box.low.y }, high: LintPoint { x: box.high.x, y: box.high.y } }
 }

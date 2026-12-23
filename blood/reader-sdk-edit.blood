@@ -18,7 +18,12 @@ pub struct EditBuilder {
     priv held: Set<str> = Set.new()
     priv sheets: Map<str,str> = Map.new()
     priv statements: Vec<str> = []
-    priv additions: str = ""
+    // The owned snapshot lets callers return a builder independently of the read.
+    priv snapshot: std.json.Doc
+    priv extra: SdkSpaces = SdkSpaces {}
+    priv rev: SdkRevision = SdkRevision {}
+    priv answers: Vec<str> = []
+    priv answered: Set<str> = Set.new()
     priv handles: u64 = 0
     priv size: u64 = 0
 }
@@ -35,7 +40,11 @@ pub fn ReadDrawing.edit(r: ReadDrawing, name: str, options: EditOptions = EditOp
     if name.len() > 64 { fail drawing_error("Edit names take at most 64 letters, digits, - and _") }
     let root = r.data.root()
     let code = sdk_count(cad_field(root,"header"),"insunits")
-    let e = EditBuilder { header:DxJson {}, units:sdk_units(code) }
+    let snapshot = std.json.Doc.new()
+    snapshot.parse_into_with(standard_raw(root),std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { .. } => fail drawing_error("Invalid edit source")
+    }
+    let e = EditBuilder { header:DxJson {}, units:sdk_units(code), snapshot:move snapshot }
     e.header.put("format","0")
     e.header.text("file",r.file)
     e.header.text("sha256",r.sha256())
@@ -73,7 +82,10 @@ pub fn DrawingEdit.json(e: DrawingEdit) -> [u8] from { e } { e.plan.raw() }
 /// Consume this transaction and validate the complete, reusable edit.
 pub fn EditBuilder.build(move e: EditBuilder) -> DrawingEdit from {} fails { DrawingError } {
     let text = "{${e.header.fields},\"statements\":${dx_array(e.statements)}"
-    if !e.additions.is_empty() { text.push(",\"additions\":"); text.push(e.additions) }
+    if !e.rev.asked.is_empty() { sdk_finish(mut e,text)? }
+    if e.extra.active { text.push(",\"additions\":"); text.push(sdk_additions_json(e.extra)) }
+    if !e.rev.current.is_empty() { text.push(",\"revision\":"); text.push(sdk_record(e.rev)) }
+    if !e.answers.is_empty() { text.push(",\"workbooks\":"); text.push(dx_array(e.answers)) }
     text.push("}")
     if text.len() > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
     let plan = std.json.Doc.new()
@@ -200,4 +212,41 @@ pub fn EditBuilder.vertices(mut e: EditBuilder, handle: str, points: [Point],
     let request = DxJson {}
     request.put("vertices",path.json())
     sdk_statement(mut e,"vertices",[handle.clone()],mut request,points.len())?
+}
+
+pub fn EditBuilder.mirror(mut e: EditBuilder, handles: [str], line: (Point,Point)) fails { DrawingError } {
+    sdk_transform(mut e,"mirror",handles,EditTransform { mirror:.Some(line) })?
+}
+
+pub struct WorkbookFrame {
+    pub file: str
+    pub handle: str
+}
+
+priv fn sdk_answer(mut e: EditBuilder, frame: WorkbookFrame, note: Option<str>) fails { DrawingError } {
+    if frame.file.len() > 16384 || frame.handle.len() > 16 { fail drawing_error("Invalid workbook frame") }
+    if note is .Some(text) && text.len() > 16384 { fail drawing_error("Workbook note is too long") }
+    let entry = DxJson {}
+    entry.text("file",frame.file)
+    entry.text("handle",frame.handle)
+    entry.text("status",if note.is_some() { "stale" } else { "unchanged" })
+    if note is .Some(value) { entry.text("note",value) }
+    let request = read_json("{\"op\":\"workbook\",\"count\":${e.answers.len()},\"answers\":[${entry.json()}]}")?
+    let result = read_json(eb_answer(request.root())?)?
+    if result.root().get("problem") is .Some(why) { fail drawing_error(why.as_str() ?? "Invalid workbook answer") }
+    let answer = result.root().get("answer") ?? fail drawing_error("Missing workbook answer")
+    let key = "${frame.file}\x00${cad_str(answer,"handle")}"
+    let size = e.size+answer.raw_bytes().len()+if e.answers.is_empty() { 15 } else { 1 }
+    if size > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    if !e.answered.insert(move key) { fail drawing_error("an edit answers the same workbook frame twice") }
+    e.answers.push(standard_raw(answer))
+    e.size = size
+}
+
+pub fn EditBuilder.stale(mut e: EditBuilder, frame: WorkbookFrame, note: str) fails { DrawingError } {
+    sdk_answer(mut e,frame,.Some(note.clone()))?
+}
+
+pub fn EditBuilder.unchanged(mut e: EditBuilder, frame: WorkbookFrame) fails { DrawingError } {
+    sdk_answer(mut e,frame,.None)?
 }

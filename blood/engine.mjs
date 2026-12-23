@@ -60,6 +60,7 @@ import { briefAPI } from "./brief.mjs";
 import { cliPlanAPI } from "./cli-plan.mjs";
 import { revisionKitAPI } from "./revision-kit.mjs";
 import { cliFontsAPI } from "./cli-fonts.mjs";
+import { cliWorkbookAPI } from "./cli-workbook.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -80,6 +81,7 @@ export const symbols = [
   "tsdraft_drawing_r12",
   "tsdraft_model",
   "tsdraft_lint",
+  "tsdraft_lint_input",
   "tsdraft_lint_dwg",
   "tsdraft_geometry",
   "tsdraft_curves",
@@ -117,6 +119,7 @@ export const symbols = [
   "tsdraft_output",
   "tsdraft_dwg",
   "tsdraft_standard",
+  "tsdraft_cli_workbook",
   "tsdraft_cli_fonts",
   "tsdraft_revision_kit",
   "tsdraft_cli_plan",
@@ -194,8 +197,10 @@ export function createEngine(call) {
     return call("tsdraft_decompress_stored", encoded, size, true);
   }
 
+  const validation = lintAPI(call);
+
   function r12(drawing) {
-    return toDXFR12(drawing, call);
+    return toDXFR12(drawing, call, validation.lint);
   }
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
@@ -242,12 +247,13 @@ export function createEngine(call) {
   const engine = {
     ...tsdraft,
     ...imported,
-    ...lintAPI(call),
+    ...validation,
     ...reviewAPI(call, tsdraft),
     ...readOperations(call, tsdraft),
     ...preview,
     ...scheduleAPI(call),
     ...standardAPI(call),
+    ...cliWorkbookAPI(call),
     ...cliFontsAPI(call),
     ...revisionKitAPI(call),
     ...cliPlanAPI(call),

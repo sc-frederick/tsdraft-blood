@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+node check-snapshot.mjs
 node generate-model.mjs --check
 node generate-builder.mjs --check
 node generate-page.mjs --check
@@ -9,6 +10,7 @@ node generate-cad-dxf.mjs --check
 node generate-scene.mjs --check
 node generate-standard.mjs --check
 node generate-import-dwg.mjs --check
+node legacy-dwg-plans.mjs --check
 node generate-read-guard.mjs --check
 blood test
 blood test --engine native
@@ -38,7 +40,10 @@ node --experimental-ffi check-scene-cost.mjs
 node check-shx.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
 node check-import-dxf-options.mjs dist/tsdraft-blood --examples
+node check-import-dxf-codepages.mjs
+node check-import-dxf-parity.mjs dist/tsdraft-blood dist/tsdraft.wasm
 node check-import-dwg.mjs dist/tsdraft-blood
+node check-import-dwg-legacy.mjs dist/tsdraft-blood
 node check-import-modeler.mjs dist/tsdraft-blood
 node check-read-guard.mjs dist/tsdraft-blood --examples
 node check-read-picture.mjs dist/tsdraft-blood --examples

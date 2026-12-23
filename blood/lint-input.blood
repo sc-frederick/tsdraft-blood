@@ -1,0 +1,171 @@
+namespace tsdraft
+
+// fromJSON insists on a complete model before it runs a rule. lint accepts
+// arbitrary JSON. A field can be structurally necessary to read an entity,
+// left to one of its semantic checks, or ignored by both (the kind tag).
+// Keep the common, valid case on the same allocation-free schema probe.
+@derive(Copy, std.Eq)
+priv enum ModelMode { Full, Walk, Typed }
+
+priv fn model_lint_reads(field: ModelField, mode: ModelMode) -> bool {
+    field.check != .Left && (!field.ruled || mode == .Typed)
+}
+
+// A bad value left to a rule needs a rule that can distinguish it from a
+// missing field. Decline the entire report if that rule still assumes types.
+priv fn model_lint_ruled(scope: ModelCheck, kind: str, key: str) -> bool {
+    if scope == .Viewport || scope == .Layout || scope == .SheetLink { return true }
+    if scope == .Layer || scope == .TextStyle || scope == .Xref { return true }
+    if scope == .Linetype { return true }
+    if scope == .Block { return key == "name" }
+    if scope == .DimensionStyle || scope == .LeaderStyle || scope == .TableStyle { return true }
+    if scope == .AttributeForm || kind == "paragraph" || kind == "text" {
+        if key == "style" || key == "align" || key == "valign" || key == "lineSpacingStyle" { return true }
+        if scope == .AttributeForm { return key == "value" || key == "tag" || key == "kind" }
+    }
+    if scope != .Entity { return false }
+    if key == "linetype" || key == "linetypeScale" { return true }
+    if kind == "leader" { return true }
+    if kind == "table" && key == "style" { return true }
+    if kind == "insert" && (key == "block" || key == "attributes" || key == "scale") { return true }
+    if kind.ends_with("-dimension") && lint_has(["style","text","textBelow","textMove","textPlacement","axis"],key) { return true }
+    if key == "id" || key == "color" || key == "transparency" || key == "lineweight" { return true }
+    if kind != "image" && kind != "underlay" { return false }
+    if key == "path" || key == "clip" || key == "invertClip" { return true }
+    if kind == "image" { return key == "pixels" || key == "transparent" }
+    key == "scale" || key == "fade" || key == "contrast" || key == "page" || key == "pageSize" ||
+        key == "monochrome" || key == "on"
+}
+
+priv fn model_lint_fields(n: std.json.DocNode, at: str, fields: [ModelField], required: u64, mut problems: ModelProblems) {
+    let label = if at.is_empty() { "The drawing" } else { at.clone() }
+    for member in model_members(n) {
+        if problems.overflow { return }
+        let key = member.key
+        if problems.scope == .Xref {
+            if lint_has(MODEL_REFUSED,key) { continue }
+            if problems.mode == .Walk && (key == "name" || key == "path") { continue }
+        }
+        for field in fields {
+            if key != field.name { continue }
+            if !model_lint_reads(field,problems.mode) { break }
+            let cursor = member.cursor
+            let .Some(f) = cursor.next(n) else { break }
+            let path = if at.is_empty() { key.clone() } else { "$at.$key" }
+            let before = problems.messages.len()
+            if field.table {
+                if !f.value.is_array() { model_problem(mut problems,"$path must be an array") }
+            } else { model_check(f.value,path,field.check,field.lists,mut problems) }
+            if field.ruled && problems.messages.len() > before && !model_lint_ruled(problems.scope,lint_str(n,"kind"),key) {
+                problems.unsupported = true
+            }
+            break
+        } else {
+            if problems.mode == .Typed { continue }
+            let message = "$label: unknown field ${std.json.encode(key)}${model_hint(key,fields)}"
+            if message.len() > problems.remaining { problems.overflow = true; return }
+            problems.remaining -= message.len()
+            problems.extra.push(move message)
+        }
+    }
+    // Unlike the strict decoder, the live checker visits present keys first.
+    for i in 0..required {
+        let field = fields[i]
+        if problems.scope == .Xref && problems.mode == .Walk { continue }
+        if model_lint_reads(field,problems.mode) && n.get(field.name).is_none() {
+            model_problem(mut problems,"$label: the field \"${field.name}\" is missing")
+            if field.ruled && !model_lint_ruled(problems.scope,lint_str(n,"kind"),field.name) { problems.unsupported = true }
+        }
+    }
+}
+
+priv struct LintInput {
+    priv skip: bool = false
+    priv item: Option<str> = .None
+}
+
+priv fn lint_input_entity(n: std.json.DocNode, at: LintAt, parent: Option<u64>, i: u64,
+    mut index: LintIndex, mut log: LintLog) -> LintInput {
+    let fast = ModelProblems { messages: [], remaining: 0, probing: true }
+    model_check(n,"",.Entity,0,mut fast)
+    if !fast.overflow { return LintInput {} }
+    let source = if parent is .Some(id) { index.ids.get_cloned("original/$id") ?? id } else { 0u64 }
+    let path = if at.field == "layout" { "layouts[${index.sheet-1}].entities[$i]" }
+        else if parent.is_some() { "blocks[$source].entities[$i]" }
+        else { "entities[$i]" }
+    let about = LintAt { field: at.field.clone(), name: at.name.clone(), entity: at.entity }
+    let checked = lint_input_record(n,.Entity,path,"format",about,mut index,mut log)
+    if checked.skip && lint_str(n,"kind") == "insert" {
+        // Even an unreadable insert counts as a use of its xref.
+        if n.get("block") is .Some(b) {
+            if b.as_str() is .Some(name) {
+                let k = rule_name(name,mut log)
+                if index.ids.get_cloned("block/${k.key}").is_none() && index.names.contains("xref/${k.key}") {
+                    index.names.insert("placed/${k.key}","")
+                }
+            }
+        }
+    }
+    checked
+}
+
+priv fn lint_input_record(n: std.json.DocNode, check: ModelCheck, path: str, rule: str, about: LintAt,
+    mut index: LintIndex, mut log: LintLog) -> LintInput {
+    let walked = ModelProblems { mode: .Walk, scope: check, messages: [], remaining: MODEL_LIMIT }
+    model_check(n,path,check,0,mut walked)
+    if walked.overflow { log.complete = false; return LintInput { skip: true } }
+    let unreadable = !walked.messages.is_empty()
+    let bad = unreadable
+    if !bad && check != .Drawing {
+        let typed = ModelProblems { mode: .Typed, scope: check, messages: [], remaining: MODEL_LIMIT }
+        model_check(n,path,check,0,mut typed)
+        if typed.unsupported || typed.overflow { log.complete = false; return LintInput { skip: true } }
+        bad = !typed.messages.is_empty()
+    }
+    let cost: u64 = 0
+    for message in walked.messages { cost += lint_units16(message) }
+    for message in walked.extra { cost += lint_units16(message) }
+    if cost / 32 > index.budget { log.complete = false; return LintInput { skip: true } }
+    index.budget -= cost / 32
+    let item: Option<str> = if bad && !path.is_empty() { .Some(path.clone()) } else { .None }
+    let location = about.clone()
+    location.item = item.clone()
+    for message in walked.extra { lint_error(mut log,location,rule,message) }
+    for message in walked.messages { lint_error(mut log,location,rule,message) }
+    LintInput { skip: unreadable, item: move item }
+}
+
+// The reporter adds item to errors only, after all of an entity's checks.
+priv fn lint_input_mark(mut log: LintLog, start: u64, path: str) {
+    let charge = std.json.encode(path).len()
+    for i in start..log.diagnostics.len() {
+        if log.diagnostics[i].severity != "error" || log.diagnostics[i].item.is_some() { continue }
+        if charge > log.left { log.complete = false; return }
+        log.left -= charge
+        log.diagnostics[i].item = .Some(path.clone())
+    }
+}
+
+/// Diagnose a parsed JSON value even when it has no valid Drawing shape.
+/// Incomplete means no verdict. Do not trust or write its data.
+pub fn lint_input(doc: std.json.Doc) -> LintResult {
+    if doc.raw().len > DRAWING_BYTES { return LintResult { complete: false, diagnostics: [] } }
+    let fast = ModelProblems { messages: [], remaining: 0, probing: true }
+    model_validate(doc,mut fast)
+    if doc.is_empty() || !doc.root().is_object() {
+        let log = LintLog { diagnostics: [] }
+        lint_error(mut log,LintAt {},"format","The drawing $MODEL_PLAIN")
+        return LintResult { complete: true, diagnostics: log.diagnostics }
+    }
+    lint_decoded(doc,false,.None,fast.overflow)
+}
+
+@export("tsdraft_lint_input")
+pub fn tsdraft_lint_input(data: [u8], mut out: [u8]) -> u32 {
+    if data.len > DRAWING_BYTES { return 0 }
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+    let result = lint_input(doc)
+    if !result.complete { return 0 }
+    export_bytes(lint_json(result),mut out)
+}

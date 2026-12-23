@@ -181,6 +181,16 @@ export { createSession, toPNG, fromBytes, dxf };
     const taken = new Set();
     assert.equal(names.layoutFile("X", "A", taken), "X.layout-A");
     assert.equal(names.layoutFile("X", "a", taken), "X.layout-a-2");
+    const workbook = { file: "plan.ts", handle: "00ad" };
+    const frame = { kind: "ole-frame", object: { kind: "workbook", linked: false } };
+    await checkWorker("workbook-key", "workbookKey", workbook);
+    await checkWorker("workbooks", "hasWorkbook", { model: { entities: [frame] }, layouts: [], blocks: [] });
+    await checkWorker("workbooks", "workbookViews", "plan.ts", new Map(), { entities: [], capped: false });
+    const { WorkbookReviews } = await worker("workbooks");
+    const review = new WorkbookReviews();
+    review.add("change", ["A-1"], [{ ...workbook, status: "stale" }]);
+    assert.equal(review.needsCrop("A-1", { ...workbook, handle: "AD" }), true);
+    assert.equal(review.needsCrop("A-1", { ...workbook, handle: "BE" }), false);
     const fonts = await worker("fonts");
     const fontData = (await import("node:fs")).readFileSync(fonts.SHIPPED.file);
     assert.equal(fonts.familyName(fontData), fonts.SHIPPED.face);
@@ -261,6 +271,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "brief",
     "cli_plan",
     "cli_fonts",
+    "cli_workbook",
     "png_input",
     "coverage",
     "sheet_preview",

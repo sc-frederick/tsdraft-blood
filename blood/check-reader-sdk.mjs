@@ -7,6 +7,8 @@ import { resolve } from "node:path";
 import {
   createDrawing,
   editDrawing,
+  editPreview,
+  readSchedule,
   editDXF,
   editDWG,
   inspectReadDimensions,
@@ -139,6 +141,17 @@ for (const [format, encode, decode, rewrite] of [
   const viewport = read.layouts[0].viewports[0].handle;
 
   const edits = [
+    [
+      ["mirror", line, "0", "0", "0", "20"],
+      (e) =>
+        e.mirror(
+          [line],
+          [
+            [0, 0],
+            [0, 20],
+          ],
+        ),
+    ],
     [["copy", line, "2", "3"], (e) => e.copy([line], { by: [2, 3] })],
     [
       ["stretch", line, "4", "6", "7", "9", "1", "3"],
@@ -182,6 +195,30 @@ for (const [format, encode, decode, rewrite] of [
       const plan = JSON.parse(run(input, ["plan", ...args.slice(1)]));
       assert.equal(plan.sha256, read.sha256);
       assert.deepEqual(plan.statements, json(edit.statements));
+      const preview = editPreview(read, edit);
+
+      const expected = JSON.parse(
+        JSON.stringify(preview, (_, v) => (v instanceof Set || v instanceof Map ? [...v] : v)),
+      );
+
+      assert.deepEqual(json(JSON.parse(run(input, ["preview-json", ...args.slice(1)]))), expected);
+
+      for (const layout of [undefined, "A-101"]) {
+        const svg = readPicture(preview.edited, { file: "-", layout }).svg;
+        compare(
+          run(input, ["preview", ...args.slice(1), ...(layout ? [layout] : [])]),
+          svg,
+          format + " preview",
+        );
+      }
+    }
+
+    if (args[0] === "erase") {
+      compare(
+        run(input, ["preview-erase", circle]),
+        rows(editPreview(read, edit).edited.model.entities),
+        format + " erased preview",
+      );
     }
 
     const bytes = run(input, args);
@@ -191,12 +228,173 @@ for (const [format, encode, decode, rewrite] of [
     compare(run(bytes, ["list"]), rows(revised.model.entities), format + " reread");
   }
 
+  for (const note of [undefined, "Recalculate row 5"]) {
+    const frame = { file: "Plans/Études.dwg", handle: "00af" };
+
+    const edit = editDrawing({ file: "-", name: "revision", sha256: read.sha256 }, (e) =>
+      note ? e.stale(frame, note) : e.unchanged(frame),
+    ).build(read);
+
+    const args = ["workbook", frame.file, frame.handle, ...(note ? [note] : [])];
+    assert.deepEqual(JSON.parse(run(input, args)), json(edit));
+  }
+
   for (const args of [
+    ["workbook", "a.dwg", "0F", "  "],
+    ["workbook", "a.dwg", "wrong"],
+    ["preview", "DEADBEEF", "1", "2"],
+    ["mirror", line, "0", "0", "0", "0"],
     ["move", "bad-handle", "1", "1"],
     ["erase", "DEADBEEF"],
     ["text", line, "oops"],
     ["near", "0", "0", "-1"],
     ["svg", "missing"],
+  ])
+    run(input, args, true);
+}
+
+function revisionSheet(blank) {
+  const d = createDrawing({ units: "in" });
+  d.layer("G-ANNO-REVS", { color: 3 });
+  d.textStyle({ name: "Tags", font: "romans.shx" });
+  d.block("REVDELTA", {}, () => {
+    d.polyline(
+      [
+        [-0.15, -0.1],
+        [0.15, -0.1],
+        [0, 0.16],
+      ],
+      true,
+    );
+    d.attribute("REV_NO", [0, -0.05], { value: "", height: 0.1, align: "center" });
+  });
+  d.block("Title", {}, () => {
+    for (const n of [1, 10, 2]) {
+      d.attribute("REV" + n, [30, n], { value: "", height: 0.08 });
+      d.attribute("REV-DATE" + n, [31, n], { value: "", height: 0.08 });
+      d.attribute("DESC" + n, [32, n], { value: "", height: 0.08 });
+    }
+  });
+  d.circle([1, 1], 0.5);
+  d.text([1, 2], "NOTE", { height: 0.2 });
+  d.layout("PLAN", { paper: "ARCH D" }, (s) => {
+    s.viewport([2, 2], 9, 12, { center: [0, 0], ratio: 2 });
+    s.viewport([12, 3], 9, 12, { center: [0, 0], ratio: 2, twist: 30 });
+    d.insert("Title", [0, 0], { attributes: { REV1: "1" } });
+    const x = [23, 24, 27, 30, 32];
+    const y = blank ? [4, 3, 2, 1] : [4, 3, 2];
+
+    for (const v of y) d.line([x[0], v], [x.at(-1), v]);
+
+    for (const u of x) d.line([u, y[0]], [u, y.at(-1)]);
+    [
+      ["NO.", "DATE", "DESCRIPTION", "BY"],
+      ["1", "10/01/26", "PERMIT", "SF"],
+    ].forEach((values, j) => {
+      values.forEach((value, i) => {
+        const at = [x[i] + 0.1, y[j + 1] + 0.3];
+
+        if (j === 1 && i === 2) d.paragraph(value, { at, height: 0.15, width: 2 });
+        else if (i === 3) d.text(at, value, { height: 0.1, style: "Tags", color: 2 });
+        else d.text(at, value, { height: 0.1 });
+      });
+    });
+  });
+
+  return d.build();
+}
+
+for (const [blank, encode, decode] of [
+  [true, toDXF, readDXF],
+  [false, toDXF, readDXF],
+  [true, toDWG, readDWG],
+]) {
+  const input = Buffer.from(encode(revisionSheet(blank)));
+  const read = await decode(input, { geometry: true });
+  const source = { file: "-", name: "revision", sha256: read.sha256 };
+  const circle = read.model.entities[0].handle;
+  const title = read.layouts[0].entities.find((e) => e.kind === "insert").handle;
+  const revision = { number: "2", date: "12/01/26", description: "MEP", by: "AB" };
+  const command = ["revision", revision.number, revision.date, revision.description, revision.by];
+
+  const grid = {
+    window: [
+      [22.9, 0.9],
+      [32.1, 4.1],
+    ],
+    layout: "PLAN",
+  };
+
+  const where = [grid.layout, ...grid.window.flat().map(String)];
+  const table = readSchedule(read, grid);
+
+  const lines = [
+    [table.columns, table.rows],
+    ...table.cells.map((c) => [c.row, c.column, c.rows, c.columns, c.text, c.handles]),
+  ];
+
+  const view = run(input, ["schedule", ...where])
+    .toString()
+    .trimEnd()
+    .split("\n")
+    .map((line) => line.split("\t").map((cell) => JSON.parse(cell)));
+
+  assert.deepEqual(view, lines);
+
+  const same = (args, draw) => {
+    const expected = editDrawing(source, draw).build(read);
+    assert.deepEqual(json(JSON.parse(run(input, args))), json(expected), args.join(" "));
+  };
+
+  const mark = (args, draw) => same([...command, ...args], (e) => draw(e.revision(revision), e));
+
+  for (const layer of ["G-ANNO-NEW", "g-anno-revs"]) {
+    same([...command, "layer", layer, "cloud", "-", circle], (e) => {
+      e.revision({ ...revision, layer });
+      e.cloud([circle], { model: true });
+    });
+  }
+
+  mark(["layout", "plan"], (r) => r.row({ layout: "plan" }));
+  mark(["title", title], (r) => r.row({ titleBlock: title }));
+  mark(["grid", ...where], (r) => r.row({ grid }));
+  mark(["window", "-", "6", "6", "9", "8", "delta", "-", "2", "5"], (r) => {
+    r.cloud(
+      {
+        window: [
+          [6, 6],
+          [9, 8],
+        ],
+      },
+      { model: true },
+    );
+    r.delta([2, 5], { model: true });
+  });
+
+  for (const space of ["PLAN", "-"]) {
+    mark(["mark", space, circle, "move", circle, "0.5", "0"], (r, e) => {
+      const cloud = r.cloud([circle], space === "-" ? { model: true } : { layout: space });
+      r.delta({ cloud });
+      e.move([circle], { by: [0.5, 0] });
+    });
+  }
+
+  const cells = Object.values(revision);
+
+  for (const edge of ["before", "after"]) {
+    same(["row", ...where, edge, "1", ...cells], (e) => e.row(grid, { [edge]: 1, cells }));
+  }
+
+  same(["row", ...where, "revise", "1", "-", "-", "TEXT", "-"], (e) =>
+    e.row(grid, [], { revise: [{ row: 1, cells: [undefined, undefined, "TEXT", undefined] }] }),
+  );
+
+  for (const args of [
+    [...command, "title", title, "layout", "PLAN"],
+    [...command, "window", "-", "0", "0", "0", "1"],
+    [...command, "grid", ...where, "grid", ...where],
+    ["row", ...where, "after", "1", "too few"],
+    ["schedule", "Missing", ...where.slice(1)],
   ])
     run(input, args, true);
 }

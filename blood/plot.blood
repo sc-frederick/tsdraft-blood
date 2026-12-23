@@ -24,6 +24,7 @@ pub struct Plotter {
     priv failed: bool = false
     priv scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
     priv encoded: Vec<u8> = []
+    priv content_buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     pub compress: bool = false
     pub level: u8 = 5
     pub title: Option<str> = .None
@@ -166,9 +167,17 @@ pub fn Plotter.font_files(mut p: Plotter, files: std.json.DocNode) fails { Drawi
 /// Add one sheet in the SVG format written by tsdraft. A refusal invalidates
 /// the document. This prevents an accidentally incomplete plot after a failure.
 pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
+    plot_append_sheet(mut p,picture,PLOT_INPUT)?
+}
+
+// A generated sheet can repeat the same geometry through many viewports.
+// Its SVG is already bounded by the renderer. Keep the smaller public
+// input budget for callers supplying their own SVG.
+priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { DrawingError } {
     if p.failed { fail drawing_error("A previous sheet failed") }
     p.failed = true
-    if p.pages.len() >= 4096 || picture.len() > PLOT_INPUT - p.size {
+    if p.pages.len() >= 4096 || p.size > limit || picture.len() > limit - p.size {
+        if limit == PLOT_LIMIT { fail drawing_error("A plot accepts up to 4096 sheets and 256 MiB of generated SVG") }
         fail drawing_error("A plot accepts up to 4096 sheets and 64 MiB of SVG")
     }
     p.size += picture.len()
@@ -185,10 +194,12 @@ pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
     p.w.used = Set.new()
     p.w.absent = Set.new()
     p.w.missing = ""
-    let raw = std.bytes.Bytes.new()
+    let raw = std.mem.replace(mut p.content_buffer,std.bytes.Bytes.new())
     let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
     let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
-    raw.resize(capacity, 0)
+    // Only the prefix written since resetting w.at is emitted. Bound
+    // the slice by this sheet even when the previous one was larger.
+    if raw.len() < capacity { raw.resize(capacity, 0) }
     page_content(mut p.w, mut raw.slice_mut(0, capacity), picture[paper.body..picture.len()], paper.matrix) catch {
         PageError {} => { fail drawing_error("Unsupported or malformed vector content on sheet $page (${paper.layout})") }
     }
@@ -197,6 +208,7 @@ pub fn Plotter.sheet(mut p: Plotter, picture: [u8]) fails { DrawingError } {
     let content = p.reserve()
     let obj = p.reserve()
     p.stream(content, raw.view_range(8, p.w.at))?
+    if raw.len() <= 4194304 { p.content_buffer = move raw }
     let dictionary = p.resources(first)?
     p.object(resources, dictionary)?
     let annots = page_target(mut p,paper,obj)
@@ -291,4 +303,19 @@ test "native plotter refuses to finish a partial file after an invalid page" {
     p.sheet(b"<svg/>") catch { DrawingError { .. } => { failed = true } }
     assert failed
     assert (p.finish() ?? []).len() == 0
+}
+
+test "only internally drawn sheets can exceed the external SVG limit" {
+    let svg = b"<svg data-picture=\"3\" data-layout=\"A\" data-paper=\"ANSI A\" viewBox=\"0 -8 11 8\"></svg>"
+    let allowed = Plotter { size: PLOT_INPUT }
+    plot_append_sheet(mut allowed,svg,PLOT_LIMIT)?
+    assert allowed.size == PLOT_INPUT + svg.len()
+    allowed.sheet(svg) catch { DrawingError { message } => { assert message.contains("64 MiB of SVG") } }
+    assert allowed.failed
+    let full = Plotter { size: PLOT_LIMIT-svg.len() }
+    plot_append_sheet(mut full,svg,PLOT_LIMIT)?
+    plot_append_sheet(mut full,svg,PLOT_LIMIT) catch {
+        DrawingError { message } => { assert message.contains("256 MiB of generated SVG") }
+    }
+    assert full.failed
 }

@@ -1,5 +1,6 @@
 // Run node blood/generate-model.mjs [--check] with the repo's pinned TypeScript.
-// Read formChecks(true) as data. Only the combinators below are understood.
+// Read formChecks as data, retaining the fields left to lint and the lists
+// whose items it checks separately. Only the combinators below are understood.
 // A new one must fail generation until its semantics have been ported.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -101,7 +102,14 @@ function rule(e, depth = 0) {
           fields.add(name.toLowerCase());
           const [kind, lists] = rule(check);
 
-          return `    ModelField { name: "${name}", check: .${kind}, lists: ${lists} },`;
+          const ruled = check.expression?.text === "ruled";
+          const inner = ruled ? check.arguments[0] : check;
+
+          const flags =
+            (ruled ? ", ruled: true" : "") +
+            (inner.expression?.text === "table" ? ", table: true" : "");
+
+          return `    ModelField { name: "${name}", check: .${kind}, lists: ${lists}${flags} },`;
         });
 
         records.set(type, { entries, required: required.length });

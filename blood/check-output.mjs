@@ -52,6 +52,9 @@ export function checkOutput(call) {
   const plate = createDrawing({ dxf: "R12" }).line([0, 0], [1, 2]).build();
   compare(() => engine.dxfJSON(toJSON(plate)), toDXF(plate), "R12 DXF");
   compare(() => engine.svgJSON(toJSON(plate)), toSVG(plate), "R12 SVG");
+  const simple = createDrawing().line([0, 0], [1, 2]).build();
+  const boundary = toJSON(simple).padEnd(16 * 1024 * 1024);
+  compare(() => engine.dxfJSON(boundary), toDXF(simple), "16 MiB drawing");
   const model = JSON.stringify(permit);
   const refs = JSON.stringify(xrefs);
   const layout = permit.layouts[0].name;

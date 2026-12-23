@@ -49,7 +49,7 @@ export async function checkReview(call) {
     () => engine.checkIntent(site, intent),
     ts.checkIntent(site, intent),
   );
-  check("live lint", "lint", () => engine.lint(drawing), ts.lint(drawing));
+  check("live lint", "lint_input", () => engine.lint(drawing), ts.lint(drawing));
   check(
     "R12",
     "output",
@@ -151,7 +151,7 @@ export async function checkReview(call) {
   const changed = ts.createDrawing({ units: "in", recordCalls: true }).line([0, 0], [1, 1]).build();
   changed.entities[0].layer = "missing";
   assert.ok(ts.lint(changed)[0].call);
-  check("lint source locations", "lint", () => engine.lint(changed), ts.lint(changed));
+  check("lint source locations", "lint_input", () => engine.lint(changed), ts.lint(changed));
   check("DWG source locations", "lint_dwg", () => engine.lintDWG(changed), ts.lintDWG(changed));
   assert.throws(() => engine.lintDWGJSON(3), TypeError);
   assert.throws(() => engine.lintDWGJSON("{"), SyntaxError);

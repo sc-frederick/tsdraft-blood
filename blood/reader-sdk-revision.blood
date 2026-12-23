@@ -1,0 +1,227 @@
+namespace tsdraft
+
+pub struct RevisionRecord {
+    pub number: str
+    pub date: Option<str> = .None
+    pub description: Option<str> = .None
+    pub by: Option<str> = .None
+    pub layer: Option<str> = .None
+    pub delta_block: Option<str> = .None
+    pub delta_tag: Option<str> = .None
+}
+
+pub enum CloudAround { Handles(Vec<str>), Window(Point,Point) }
+pub enum RevisionSpace { Auto, Model, Layout(str) }
+pub struct CloudPlacement {
+    pub space: RevisionSpace = .Auto
+    pub arc: Option<f64> = .None
+    pub offset: Option<f64> = .None
+}
+pub struct RevisionCloud { pub id: str }
+pub enum DeltaAt { At(Point), Cloud(RevisionCloud) }
+pub struct DeltaPlacement {
+    pub space: RevisionSpace = .Auto
+    pub scale: Option<f64> = .None
+    pub rotation: Option<f64> = .None
+}
+
+@derive(Copy)
+pub enum RevisionField { Number, Date, Description, By }
+pub enum RevisionRow {
+    Grid(ScheduleWhere,Vec<(RevisionField,u64)>),
+    TitleBlock(str,Vec<(RevisionField,str)>),
+    Layout(str,Vec<(RevisionField,str)>)
+}
+
+priv struct SdkRevision {
+    current: str = ""
+    number: str = ""
+    layer: str = ""
+    ids: Vec<str> = []
+    asked: Vec<str> = []
+    written: Vec<str> = []
+    indices: Vec<str> = []
+    places: Vec<str> = []
+    size: u64 = 0
+}
+
+priv fn sdk_record(r: SdkRevision) -> str {
+    let record = DxJson {}
+    record.text("number",r.number)
+    if !r.indices.is_empty() { record.array("statements",r.indices) }
+    if !r.places.is_empty() { record.array("rowAdditions",r.places) }
+    record.json()
+}
+
+priv fn sdk_revision_request(e: EditBuilder, op: str) -> DxJson fails { DrawingError } {
+    let request = DxJson {}
+    if e.rev.current.is_empty() {
+        if op != "revision" { fail drawing_error("$op: declare the revision first") }
+    } else { request.put("current",e.rev.current) }
+    request.optional("layer",e.rev.layer)
+    request.text("op",op)
+    request
+}
+
+// The SDK has its own source document. Keep it on its original JSON tape,
+// avoiding a copy of the whole read for every synchronous instruction.
+priv fn sdk_kit(e: EditBuilder, request: DxJson) -> str from {} fails { DrawingError } {
+    let doc = read_document(request.json())?
+    let n = doc.root()
+    let read = e.snapshot.root()
+    let r = cad_field(n,"current")
+    let o = cad_field(n,"options")
+    match cad_str(n,"op") {
+        "cloud" => rk_cloud(n,r,read,o)?,
+        "delta" => rk_delta(n,r,read,o)?,
+        "row" => rk_row(n,r,read)?,
+        "plans" => rk_plans(n,read,o)?,
+        "insert" => rk_insert(n,r,read,o)?,
+        _ => rk_revision(n)?
+    }
+}
+
+pub fn EditBuilder.revision(mut e: EditBuilder, value: RevisionRecord) fails { DrawingError } {
+    let record = DxJson {}
+    record.text("number",value.number)
+    if value.date is .Some(v) { record.text("date",v) }
+    if value.description is .Some(v) { record.text("description",v) }
+    if value.by is .Some(v) { record.text("by",v) }
+    if value.layer is .Some(v) { record.text("layer",v) }
+    let delta = DxJson {}
+    if value.delta_block is .Some(v) { delta.text("block",v) }
+    if value.delta_tag is .Some(v) { delta.text("tag",v) }
+    if !delta.fields.is_empty() { record.put("delta",delta.json()) }
+    let request = sdk_revision_request(e,"revision")?
+    request.put("value",record.json())
+    let _ = sdk_kit(e,request)?
+    e.rev.current = record.json()
+    e.rev.number = value.number.clone()
+}
+
+priv fn sdk_placement(space: RevisionSpace) -> DxJson {
+    let o = DxJson {}
+    match space {
+        .Model => o.flag("model",true),
+        .Layout(name) => o.text("layout",name),
+        .Auto => {}
+    }
+    o
+}
+
+priv fn sdk_defer(mut rev: SdkRevision, item: DxJson, layer: str) fails { DrawingError } {
+    let bytes = rev.size+item.fields.len()+2
+    if rev.asked.len() >= EDIT_ADDITIONS || bytes > 16777216 { fail drawing_error("Revision placement limit") }
+    rev.size = bytes
+    rev.layer = layer.clone()
+    rev.asked.push(item.json())
+}
+
+/// Validate targets now. Placement uses the read after all statements,
+/// including the ones made after this call.
+pub fn EditBuilder.cloud(mut e: EditBuilder, around: CloudAround,
+    placement: CloudPlacement = CloudPlacement {}) -> RevisionCloud fails { DrawingError } {
+    let request = sdk_revision_request(e,"cloud")?
+    let o = sdk_placement(placement.space)
+    if placement.arc is .Some(v) { o.put("arc",author_number(v)?) }
+    if placement.offset is .Some(v) { o.put("offset",author_number(v)?) }
+    match around {
+        .Handles(list) => request.put("around",sdk_strings(list,100000,16)?),
+        .Window(a,b) => request.put("around","{\"window\":${sdk_pair(a,b)?}}")
+    }
+    request.put("options",o.json())
+    request.put("count","${e.rev.ids.len()}")
+    let reply = read_json(sdk_kit(e,request)?)?
+    let item = DxJson {}
+    let n = reply.root()
+    let id = cad_str(n,"id")
+    item.text("id",id)
+    item.put("ask",rp_raw(n,"ask"))
+    item.put("options",o.json())
+    sdk_defer(mut e.rev,item,cad_str(n,"layer"))?
+    e.rev.ids.push(std.json.encode(id))
+    RevisionCloud { id:move id }
+}
+
+pub fn EditBuilder.delta(mut e: EditBuilder, at: DeltaAt,
+    placement: DeltaPlacement = DeltaPlacement {}) fails { DrawingError } {
+    let request = sdk_revision_request(e,"delta")?
+    let o = sdk_placement(placement.space)
+    if placement.rotation is .Some(v) { o.put("rotation",author_number(v)?) }
+    if placement.scale is .Some(v) { o.put("scale",author_number(v)?) }
+    let point = match at {
+        .At(p) => author_point(p)?,
+        .Cloud(c) => "{\"cloud\":${std.json.encode(c.id)}}"
+    }
+    request.put("at",point)
+    request.array("ids",e.rev.ids)
+    request.put("options",o.json())
+    let reply = read_json(sdk_kit(e,request)?)?
+    let item = DxJson {}
+    item.put("at",point)
+    item.put("options",o.json())
+    sdk_defer(mut e.rev,item,cad_str(reply.root(),"layer"))?
+}
+
+priv fn sdk_role(role: RevisionField) -> str {
+    match role { .Number => "number", .Date => "date", .Description => "description", .By => "by" }
+}
+
+priv fn sdk_title(mut where: DxJson, key: str, target: str, tags: [(RevisionField,str)]) fails { DrawingError } {
+    where.text(key,target)
+    if tags.is_empty() { return }
+    let names = DxJson {}
+    let seen: Set<str> = Set.new()
+    for (field,tag) in tags {
+        let name = sdk_role(field)
+        if !seen.insert(name.clone()) { fail drawing_error("Duplicate revision field $name") }
+        names.text(name,tag)
+    }
+    where.put("tags",names.json())
+}
+
+/// Supply an empty mapping for automatic column or tag selection.
+pub fn EditBuilder.revision_row(mut e: EditBuilder, target: RevisionRow) fails { DrawingError } {
+    let request = sdk_revision_request(e,"row")?
+    let where = DxJson {}
+    match target {
+        .Grid(grid,columns) => {
+            where.put("grid",sdk_window(grid)?.json())
+            let fields = DxJson {}
+            let seen: Set<str> = Set.new()
+            for (field,index) in columns {
+                let name = sdk_role(field)
+                if !seen.insert(name.clone()) { fail drawing_error("Duplicate revision field $name") }
+                fields.put(name,"$index")
+            }
+            if !columns.is_empty() { where.put("columns",fields.json()) }
+        }
+        .TitleBlock(handle,tags) => sdk_title(mut where,"titleBlock",handle,tags)?,
+        .Layout(name,tags) => sdk_title(mut where,"layout",name,tags)?
+    }
+    request.put("where",where.json())
+    request.array("written",e.rev.written)
+    request.flag("nativeRow",true)
+    let reply = sdk_kit(e,request)?
+    sdk_revision_commit(mut e,reply)?
+}
+
+priv fn sdk_revision_commit(mut e: EditBuilder, raw: str) fails { DrawingError } {
+    let reply = read_document(raw)?
+    let n = reply.root()
+    if n.get("refusal") is .Some(v) { fail drawing_error(v.as_str() ?? "Revision row refused") }
+    if n.get("handle").is_some() {
+        let changes = EntityChange {}
+        let attrs = cad_field(n,"attributes")
+        let it = attrs.fields()
+        while it.next(attrs) is .Some(f) {
+            changes.attributes.push((f.key_str(),.Value(f.value.as_str() ?? "")))
+        }
+        let index = e.statements.len()
+        e.change(cad_str(n,"handle"),changes)?
+        e.rev.indices.push("$index")
+    } else if n.get("plan") is .Some(plan) { sdk_row_plan(mut e,standard_raw(plan),true)? }
+    else if n.get("copies").is_some() { sdk_row_plan(mut e,raw,true)? }
+    else { fail drawing_error("Cannot open the revision grid row using the schedule planner") }
+    e.rev.written.push(rp_raw(n,"key"))
+}

@@ -6,6 +6,10 @@
 // dist/reader sheet plan.dwg A-101 BASE base.dwg
 // dist/reader stretch plan.dwg 1AB 0 0 4 5 2 0 > longer.dwg
 // dist/reader vertices plan.dxf A3 0 0 3 2 5 0 > adjusted.dxf
+// dist/reader preview plan.dwg 1AB 12 -6 A-101 > preview.svg
+// dist/reader schedule plan.dwg A-101 22 0 33 5
+// dist/reader row plan.dwg A-101 22 0 33 5 after 1 2 12/01/26 MEP AB > row.json
+// dist/reader revision plan.dwg 2 12/01/26 MEP AB mark A-101 1AB layout A-101 > rev.json
 namespace tsdraft.reader
 
 priv fn coordinate(raw: str) -> f64 fails { tsdraft.DrawingError } {
@@ -30,7 +34,33 @@ priv fn report(r: tsdraft.ReadDrawing) needs { std.sys.Stdio } fails { std.sys.I
 priv fn amend(r: tsdraft.ReadDrawing, args: [str]) -> Vec<u8> fails { tsdraft.DrawingError } {
     let plan = r.edit("revision")?
     let op = args[0].clone()
-    if (op == "move" || op == "copy" || op == "plan") && args.len() == 5 {
+    if op == "mirror" && args.len() == 7 {
+        plan.mirror([args[2].clone()],corners(args,3)?)?
+    } else if op == "workbook" && (args.len() == 4 || args.len() == 5) {
+        let frame = tsdraft.WorkbookFrame { file:args[2].clone(), handle:args[3].clone() }
+        if args.len() == 4 { plan.unchanged(frame)? } else { plan.stale(frame,args[4])? }
+    } else if op == "revision" { mark(mut plan,args)? }
+    else if op == "row" && args.len() >= 10 {
+        let where = schedule_at(args,2)?
+        let i = std.num.parse_u64(args[8]) ?? fail tsdraft.drawing_error("Expected a row number")
+        let row: tsdraft.ScheduleRow = match args[7] {
+            "after" => .After(i), "before" => .Before(i), "revise" => .Revise(i),
+            _ => fail tsdraft.drawing_error("Expected before, after or revise")
+        }
+        let cells: Vec<Option<str>> = []
+        for j in 9..args.len() {
+            if args[j] == "-" { cells.push(.None) } else { cells.push(.Some(args[j].clone())) }
+        }
+        plan.row(where,[tsdraft.ScheduleChange { row,cells:move cells }])?
+    } else if (op == "preview" || op == "preview-json") && (args.len() == 5 || args.len() == 6) {
+        plan.translate([args[2].clone()],tsdraft.xy(coordinate(args[3])?,coordinate(args[4])?))?
+        let preview = r.preview(plan.build()?)?
+        if op == "preview-json" { return preview.json().to_vec() }
+        let layout: Option<str> = if args.len() == 6 { .Some(args[5].clone()) } else { .None }
+        let svg = preview.to_svg(layout)?
+        let bytes: [u8] = svg
+        return bytes.to_vec()
+    } else if (op == "move" || op == "copy" || op == "plan") && args.len() == 5 {
         let by = tsdraft.xy(coordinate(args[3])?,coordinate(args[4])?)
         if op == "copy" { plan.duplicate([args[2].clone()],tsdraft.EditTransform { by:.Some(by) })? }
         else { plan.translate([args[2].clone()],by)? }
@@ -67,7 +97,7 @@ priv fn amend(r: tsdraft.ReadDrawing, args: [str]) -> Vec<u8> fails { tsdraft.Dr
         fail tsdraft.drawing_error("Unknown command or argument count. Run reader without arguments for usage.")
     }
     let edit = plan.build()?
-    if op == "plan" { return edit.json().to_vec() }
+    if op == "plan" || op == "revision" || op == "row" || op == "workbook" { return edit.json().to_vec() }
     r.apply(edit)?
 }
 
@@ -97,7 +127,18 @@ priv fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { tsdraft.D
             summary | json | list [LAYER] | inspect | near X Y DISTANCE
             sheet LAYOUT [XREF FILE] | svg [LAYOUT] | pdf
             plan HANDLE DX DY prints a move plan as JSON.
+            preview HANDLE DX DY [LAYOUT] renders the move. preview-json returns the preview.
+            preview-erase HANDLE lists the model after an erase, without rewriting it.
+            schedule SPACE X1 Y1 X2 Y2 lists the cells. SPACE is a layout or - for model.
+            These commands print an edit plan:
+            workbook DRAWING HANDLE [STALE_NOTE]
+            row SPACE X1 Y1 X2 Y2 after|before|revise INDEX VALUE... (- keeps the cell)
+            revision NUMBER DATE DESCRIPTION BY [layer NAME] [ACTION...]
+              title HANDLE | layout NAME | grid SPACE X1 Y1 X2 Y2
+              cloud|mark SPACE HANDLE (mark adds a delta) | window SPACE X1 Y1 X2 Y2
+              delta SPACE X Y | move HANDLE DX DY
             These commands write the revised drawing to stdout:
+            mirror HANDLE X1 Y1 X2 Y2
             move|copy HANDLE DX DY | view HANDLE X Y | stretch HANDLE X1 Y1 X2 Y2 DX DY
             vertices HANDLE X Y X Y ... | text HANDLE VALUE | note X Y VALUE
             erase HANDLE | hide LAYER | xref NAME PATH
@@ -108,7 +149,20 @@ priv fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { tsdraft.D
         else { std.sys.Fs.read_regular_bounded(path,67108864)? }
     let r = tsdraft.ReadDrawing.open(path,input.into_vec())?
     let op = args[0].clone()
-    if op == "summary" && args.len() == 2 { report(r)? }
+    if op == "preview-erase" && args.len() == 3 {
+        let plan = r.edit("revision")?
+        plan.erase([args[2].clone()])?
+        let preview = r.preview(plan.build()?)?
+        for item in preview.query()? {
+            std.sys.Stdio.write_out("${item.handle}\t${item.kind}\t${item.layer}\n")?
+        }
+    } else if op == "schedule" && args.len() == 7 {
+        let table = r.schedule(schedule_at(args,2)?)?
+        std.sys.Stdio.write_out("${std.json.encode(table.columns)}\t${std.json.encode(table.rows)}\n")?
+        for c in table.cells {
+            std.sys.Stdio.write_out("${c.row}\t${c.column}\t${c.rows}\t${c.columns}\t${std.json.encode(c.text)}\t${std.json.encode(c.handles)}\n")?
+        }
+    } else if op == "summary" && args.len() == 2 { report(r)? }
     else if op == "json" && args.len() == 2 { std.sys.Stdio.write_out(r.json())? }
     else if op == "list" && args.len() <= 3 {
         let query = tsdraft.EntityQuery {}

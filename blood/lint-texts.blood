@@ -1,0 +1,301 @@
+// What reading a long text again costs. The reference reads, quotes and lays out such a text for
+// each place that holds it, and counts each time after the first against the limit of the checks.
+namespace tsdraft
+
+// The fewest characters of a text that is counted, and the most of one kept whole.
+priv const LINT_LONG: u64 = 256
+priv const LINT_KEYED: u64 = 16383
+
+/// A long text as the reference keeps it: whole, or past LINT_KEYED by its length and 80 of its
+/// characters. The halves of a pair are apart there, so each is kept as a character of its own.
+priv fn lint_text_key(text: str, length: u64) -> str {
+    if length <= LINT_KEYED { return text.clone() }
+    let key = "$length:"
+    let middle = length / 2
+    let i: u64 = 0
+    for c in text.chars() {
+        let pair = c > 65535
+        let halves: u64 = if pair { 2 } else { 1 }
+        for half in 0..halves {
+            if i < 24 || (i >= middle - 16 && i < middle + 16) || i >= length - 24 {
+                key.push(std.text.from_scalar(if !pair { c } else if half == 0 { 0x100000 + ((c - 0x10000) >> 10) } else { 0x100800 + (c & 1023) }))
+            }
+            i += 1
+        }
+    }
+    key
+}
+
+/// One for each 32 characters of a long text the checks have read before.
+priv fn lint_repeat(text: str, mut index: LintIndex) -> u64 {
+    if text.len() < LINT_LONG { return 0 }
+    let length = lint_units16(text)
+    if length < LINT_LONG || index.texts.insert(lint_text_key(text, length)) { return 0 }
+    length / 32
+}
+
+/// What the long texts among these fields cost. Past the limit any of them is too much.
+priv fn lint_repeats(n: std.json.DocNode, fields: [str], mut index: LintIndex) -> u64 {
+    let cost: u64 = 0
+    for field in fields {
+        let .Some(value) = n.get(field) else { continue }
+        // Each character takes a byte or more, and so do the quotes.
+        if value.raw_bytes().len < LINT_LONG + 2 { continue }
+        let text = value.as_str() ?? continue
+        if index.stopped.is_empty() { cost += lint_repeat(text, mut index) }
+        else if lint_units16(text) >= LINT_LONG { cost += 1 }
+    }
+    cost
+}
+
+priv fn lint_entity_repeats(n: std.json.DocNode, kind: str, mut index: LintIndex) -> u64 {
+    if n.raw_bytes().len < LINT_LONG + 2 { return 0 }
+    let cost = lint_repeats(n, ["id", "layer", "linetype", "lineweight"], mut index)
+    match kind {
+        "text" => { cost += lint_repeats(n, ["value", "style", "align", "valign"], mut index) },
+        "paragraph" => { cost += lint_repeats(n, ["value", "style", "align", "valign", "lineSpacingStyle"], mut index) },
+        "insert" => { cost += lint_repeats(n, ["block"], mut index) },
+        "leader" => { cost += lint_repeats(n, ["style", "textStyle"], mut index) },
+        "image" | "underlay" => { cost += lint_repeats(n, ["path"], mut index) },
+        "hatch" => { cost += lint_repeats(cad_field(n, "pattern"), ["name"], mut index) },
+        _ => { if kind.ends_with("-dimension") { cost += lint_repeats(n, ["style", "text", "textBelow"], mut index) } },
+    }
+    cost
+}
+
+/// What the tags and the values an insert gives cost.
+priv fn lint_value_repeats(n: std.json.DocNode, mut index: LintIndex) -> u64 {
+    if n.raw_bytes().len < LINT_LONG + 2 { return 0 }
+    let .Some(values) = n.get("attributes") else { return 0 }
+    if !values.is_object() { return 0 }
+    let cost: u64 = 0
+    let it = values.fields()
+    while it.next(values) is .Some(f) {
+        if f.value.raw_bytes().len < LINT_LONG + 2 && f.key_str().len() < LINT_LONG { continue }
+        cost += lint_repeat(f.key_str(), mut index) + lint_repeat(f.value.as_str() ?? "", mut index)
+    }
+    cost
+}
+
+// How a long text counts where the boxes lay it out. The first layout of a value is free, and each
+// in other settings costs its length. `Made` is for a value the drawing does not hold, with the
+// code of an uneven scale in front, which costs its length the first time too. `Masked` is one with
+// a mask, of which the last layout alone is kept, and `Veiled` one of those in a block, whose order
+// among others is not followed here. `Rough` is one
+// whose settings are not worked out here, `Read` a line of text, which has none, and `Joined` the
+// lines of a leader, whose note no other here is compared with.
+@derive(Copy, std.Eq)
+priv enum LintLaying { Even, Made, Masked, Veiled, Rough, Read, Joined }
+
+@derive(Copy)
+priv struct LintLaid {
+    note: u64
+    length: u64
+    settings: u64
+    laying: LintLaying
+}
+
+/// An attribute definition of paragraph text, or of a line too long to be kept by its text. Its
+/// own value is repeated by each insert that gives none.
+priv struct LintNote {
+    tag: str
+    paragraph: bool
+    // Its value, where that can be a long one.
+    text: str
+    length: u64
+    // Its number among the notes, where it is long before a code is put in front.
+    note: u64
+    height: f64
+    wrap: f64
+    near: bool
+    sin: f64
+    cos: f64
+    // The rest of its settings.
+    style: str
+}
+
+// The most characters a drawing's uneven inserts may add to its notes before it is left to the
+// reference, and the most of the code each puts in front.
+priv const LINT_MADE: u64 = 16777216
+priv const LINT_CODE: u64 = 40
+priv const LINT_SETTLED: u64 = 0xffff_ffff_ffff_ffff
+// The place of txt.shx, the font of no style, in RULE_FONTS.
+priv const LINT_STANDARD_FONT: u64 = 0
+
+/// The number of a long text among those the drawing holds. Two that the reference keeps in one
+/// place are each read again after the other.
+priv fn lint_note(text: str, length: u64, mut index: LintIndex) -> u64 {
+    let next = index.notes.len() + index.clashes
+    let key = lint_text_key(text, length)
+    let known = index.notes.get_cloned(key) ?? {
+        if length > LINT_KEYED { index.long_notes.insert(key.clone(), text.clone()) }
+        index.notes.insert(move key, next)
+        return next
+    }
+    if length <= LINT_KEYED { return known }
+    if index.long_notes.get_view(key) is .Some(kept) { if kept == text { return known } }
+    index.clashes += 1
+    next
+}
+
+/// The settings a paragraph is laid out in, past its height and its width.
+priv fn lint_note_form(n: std.json.DocNode, key: str, index: LintIndex) -> str {
+    let factors = index.style_factors.get_cloned(key) ?? LintPoint { x: 1.0, y: 0.0 }
+    // A style the drawing does not hold is the standard one, and a font not known here is none.
+    let font = index.ids.get_cloned("font/$key") ?? (if index.style_factors.contains(key) { LINT_SETTLED } else { LINT_STANDARD_FONT })
+    let spacing = lint_written(lint_num(n, "lineSpacing", 1.0))
+    if !(spacing >= 0.25 && spacing <= 4.0) { spacing = 1.0 }
+    let exactly = lint_str(n, "lineSpacingStyle") == "exactly"
+    let align = lint_str(n, "align")
+    let along: u64 = if align == "center" { 1 } else if align == "right" { 2 } else { 0 }
+    let valign = lint_str(n, "valign")
+    let down: u64 = if valign == "middle" { 1 } else if valign == "bottom" { 2 } else { 0 }
+    "$font,${factors.x.to_bits()},${factors.y.to_bits()},${spacing.to_bits()},$exactly,$along,$down"
+}
+
+priv fn lint_setting(height: f64, wrap: f64, style: str, mut index: LintIndex) -> u64 {
+    let h = std.f64.max(lint_written(height), 0.0) + 0.0
+    let w = std.f64.max(lint_written(wrap), 0.0) + 0.0
+    let next = index.settings.len()
+    let key = "${h.to_bits()},${w.to_bits()},$style"
+    index.settings.get_cloned(key) ?? { index.settings.insert(move key, next); next }
+}
+
+/// What laying out a long text costs, in the order the reference comes to them.
+priv fn lint_laid(at: LintLaid, mut index: LintIndex) -> u64 {
+    if at.laying == .Read {
+        if index.clashes > 0 { index.loose += at.length/32 }
+        return 0
+    }
+    if at.laying == .Joined {
+        // Another note in its words is laid out again.
+        index.loose += 2*at.length
+        return 0
+    }
+    if index.clashes > 0 && at.length > LINT_KEYED { index.loose += at.length }
+    let known = !index.laid.insert((at.note, LINT_SETTLED))
+    if at.laying == .Masked || at.laying == .Veiled {
+        let last = index.masked.get_cloned(at.note)
+        index.masked.insert(at.note, if at.laying == .Masked { at.settings } else { LINT_SETTLED })
+        if !known { return 0 }
+        if at.laying == .Masked && last != .Some(LINT_SETTLED) { return if last == .Some(at.settings) { 0 } else { at.length } }
+    }
+    if at.laying == .Rough || at.laying == .Masked || at.laying == .Veiled {
+        if known { index.loose += at.length }
+        return 0
+    }
+    if !index.laid.insert((at.note, at.settings)) { return 0 }
+    if known || at.laying == .Made { at.length } else { 0 }
+}
+
+/// The long texts among the attributes an insert draws.
+priv fn lint_insert_notes(n: std.json.DocNode, id: u64, mut index: LintIndex, mut out: Vec<LintLaid>) {
+    let given = n.raw_bytes().len >= LINT_LONG - LINT_CODE
+    if !given && !index.tolls[id].long { return }
+    let values = n.get("attributes")
+    let scale = lint_insert_scale(n)
+    let turn = lint_num(n, "rotation", 0.0)
+    let zero = LintPoint { x: 0.0, y: 0.0 }
+    let place = LintPlacing { uneven: lint_written(scale.x).abs() != lint_written(scale.y).abs(), near: turn.abs() <= 4e7,
+        matrix: lint_attribute_matrix(zero, scale, if turn.abs() <= 4e7 { turn } else { 0.0 }, zero) }
+    // The notes of a block are set aside while the index counts them.
+    let notes = std.mem.replace(mut index.tolls[id].notes, [])
+    if index.tolls[id].long {
+        for own in notes {
+            if own.text.is_empty() { continue }
+            if values is .Some(v) { if v.is_object() && v.get(own.tag).is_some() { continue } }
+            lint_placed_note(own, own.text, own.length, own.note, place, mut index, mut out)
+        }
+    }
+    if given && values is .Some(v) {
+        let it = v.fields()
+        while it.next(v) is .Some(f) {
+            // The quotes are two of its bytes, and a code in front makes a shorter one long.
+            if f.value.raw_bytes().len < LINT_LONG + 2 - LINT_CODE { continue }
+            let text = f.value.as_str() ?? continue
+            let length = lint_units16(text)
+            let note = if length >= LINT_LONG { lint_note(text, length, mut index) } else { LINT_SETTLED }
+            let known = false
+            for own in notes {
+                if own.tag != f.key_str() { continue }
+                known = true
+                lint_placed_note(own, text, length, note, place, mut index, mut out)
+            }
+            if !known && length > LINT_KEYED { out.push(LintLaid { note, length, settings: 0, laying: .Read }) }
+        }
+    }
+    index.tolls[id].notes = move notes
+}
+
+@derive(Copy)
+priv struct LintPlacing {
+    uneven: bool
+    // Whether its angle is one that js_turn can turn.
+    near: bool
+    matrix: CadMatrix
+}
+
+/// How an insert lays out a value, as its scale and its turn make the text.
+priv fn lint_placed_note(own: LintNote, text: str, units: u64, note: u64, place: LintPlacing, mut index: LintIndex, mut out: Vec<LintLaid>) {
+    if !own.paragraph {
+        if units > LINT_KEYED { out.push(LintLaid { note, length: units, settings: 0, laying: .Read }) }
+        return
+    }
+    if units < LINT_LONG && !place.uneven { return }
+    let m = place.matrix
+    let along = LintPoint { x: m.a*own.cos+m.c*own.sin, y: m.b*own.cos+m.d*own.sin }
+    let up = LintPoint { x: m.c*own.cos-m.a*own.sin, y: m.d*own.cos-m.b*own.sin }
+    let length = lint_hypot(along)
+    let rise = (along.x*up.y-along.y*up.x)/length
+    let settings = lint_setting(own.height*rise, own.wrap*rise, own.style, mut index)
+    let exact = place.near && own.near && rise.is_finite()
+    if !place.uneven {
+        out.push(LintLaid { note, length: units, settings, laying: if exact { .Even } else { .Rough } })
+        return
+    }
+    // The width of its letters goes in front, so each width makes a value of its own.
+    let code = "\\W${std.text.fmt_f64_fixed(length/rise, 4)};"
+    let total = units + code.len()
+    if total < LINT_LONG { return }
+    let made = if note == LINT_SETTLED { LINT_SETTLED } else { index.made.get_cloned("$note$code") ?? LINT_SETTLED }
+    if made == LINT_SETTLED {
+        index.composed += total
+        if index.composed > LINT_MADE { index.loose += total; return }
+        let next = index.notes.len() + index.clashes
+        made = lint_note("$code$text", total, mut index)
+        if made == next { index.ahead += total }
+        if note != LINT_SETTLED { index.made.insert("$note$code", made) }
+    }
+    out.push(LintLaid { note: made, length: total, settings, laying: if exact { .Made } else { .Rough } })
+}
+
+/// The long texts of an entity that is no insert.
+priv fn lint_entity_notes(n: std.json.DocNode, kind: str, mut index: LintIndex, mut log: LintLog, mut out: Vec<LintLaid>) {
+    if n.raw_bytes().len < LINT_LONG + 2 { return }
+    if kind == "text" {
+        let text = lint_str(n, "value")
+        let length = lint_units16(text)
+        if length > LINT_KEYED { out.push(LintLaid { note: lint_note(text, length, mut index), length, settings: 0, laying: .Read }) }
+        return
+    }
+    if kind == "leader" {
+        // Its lines are joined in one note, with a code between them and one in front.
+        let lines = cad_field(n, "text")
+        let it = lines.elems()
+        let length = LINT_CODE
+        while it.next(lines) is .Some(line) { length += lint_units16(line.as_str() ?? "") + 2 }
+        if length >= LINT_LONG { out.push(LintLaid { note: LINT_SETTLED, length, settings: 0, laying: .Joined }) }
+        return
+    }
+    if kind != "paragraph" { return }
+    let text = lint_str(n, "value")
+    let length = lint_units16(text)
+    if length < LINT_LONG { return }
+    let note = lint_note(text, length, mut index)
+    let style = lint_note_form(n, rule_name(lint_str(n, "style"), mut log).key, index)
+    let settings = lint_setting(lint_num(n, "height", 0.0), lint_num(n, "width", 0.0), style, mut index)
+    // One with columns has more settings.
+    let columns = n.get("columns").is_some()
+    let masked = if n.get("mask") is .Some(mask) { mask.is_object() || (mask.as_bool() ?? false) } else { false }
+    out.push(LintLaid { note, length, settings, laying: if masked { if columns { .Veiled } else { .Masked } } else if columns { .Rough } else { .Even } })
+}

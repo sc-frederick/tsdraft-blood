@@ -1,7 +1,7 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
-import { inspectionBytes } from "./dwg-snapshot.mjs";
+import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";
@@ -118,7 +118,7 @@ export function outputBytes(call, json, refs, settings, assets, options) {
     "edit-preview",
   ].includes(settings.format);
 
-  const n = span(json, (read ? 64 : 4) * 1024 * 1024);
+  const n = span(json, read ? 64 * 1024 * 1024 : drawingLimit);
   const r = span(refs, 64 * 1024 * 1024);
   const a = span(assets, 64 * 1024 * 1024);
   const request = new Uint8Array(12 + n + r + a + options.length);
@@ -181,7 +181,7 @@ export function outputAPI(call, engine) {
     const files = assets ?? "{}";
 
     if (
-      json.length > 4 * 1024 * 1024 ||
+      json.length > drawingLimit ||
       library.length > 64 * 1024 * 1024 ||
       !json.isWellFormed() ||
       !library.isWellFormed() ||
@@ -204,7 +204,7 @@ export function outputAPI(call, engine) {
     let data;
 
     if (options === undefined) data = output(json, undefined, { format });
-    else if (json.length <= 4 * 1024 * 1024 && json.isWellFormed()) {
+    else if (json.length <= drawingLimit && json.isWellFormed()) {
       const fields = inspectionBytes(options);
 
       if (fields)

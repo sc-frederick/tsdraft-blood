@@ -303,6 +303,147 @@ async function verify(format, editor, bytes) {
   });
 
   if (format === "dxf") {
+    const notes = createDrawing({ units: "in" });
+    notes.paragraph("STORED", { at: [0, 0], height: 1, width: 20 });
+    notes.paragraph("PLAIN", { at: [0, 5], height: 1, width: 20 });
+    notes.paragraph("FIRST\\NSECOND", {
+      at: [0, 10],
+      height: 1,
+      width: 10,
+      columns: { height: 3 },
+    });
+    notes.paragraph("ONE\\PTWO\\NMARK", {
+      at: [0, 15],
+      height: 1,
+      width: 10,
+      columns: { height: 3 },
+    });
+    notes.textStyle({ name: "BODY", font: "Arial" });
+    notes.leaderStyle({
+      name: "ANNOTATION",
+      textStyle: "BODY",
+      textHeight: 0.18,
+      arrowSize: 0.18,
+      landing: 0.36,
+      gap: 0.09,
+    });
+
+    for (const [i, side] of ["left", "right", "above", "below"].entries()) {
+      notes.leader("NOTE", { style: "ANNOTATION", at: [2, 20 + i], to: [0, 18 + i], side });
+    }
+
+    const tabs = "\\pxi-3,l3,tr3;";
+    const font = "\\fFirm Serif|b0;";
+
+    const input = Buffer.from(
+      toDXF(notes.build()).replace("STORED", tabs + "OLD {" + font + "FACE}"),
+    );
+
+    const sheetRead = await open(input);
+
+    const [formatted, plain, columns, marked, ...leaders] = sheetRead.model.entities.map(
+      (e) => e.handle,
+    );
+
+    const replaceText = (handle, text) => plan(sheetRead, (e) => e.change(handle, { text }));
+    compare("kept tab stops", input, sheetRead, replaceText(formatted, tabs + "NEW"));
+    compare(
+      "file font in another paragraph",
+      input,
+      sheetRead,
+      replaceText(plain, "{" + font + "NEW}"),
+    );
+    compare(
+      "replace within a column",
+      input,
+      sheetRead,
+      replaceText(columns, { replace: ["SECOND", "LAST"] }),
+    );
+    compare(
+      "resize and place notes",
+      input,
+      sheetRead,
+      plan(sheetRead, (e) => {
+        for (const h of leaders) e.change(h, { text: "NEW\\PNOTE", width: 2, height: 0.24 });
+      }),
+    );
+    deny(
+      "unheld font options",
+      input,
+      sheetRead,
+      replaceText(plain, "\\fFirm Serif|b1;NEW"),
+      "edit-change",
+    );
+    deny("unheld tab stops", input, sheetRead, replaceText(plain, tabs + "NEW"), "edit-change");
+    deny(
+      "property on the wrong line",
+      input,
+      sheetRead,
+      replaceText(formatted, "FIRST\\P" + tabs + "SECOND"),
+      "edit-change",
+    );
+    deny(
+      "whole value with column break",
+      input,
+      sheetRead,
+      replaceText(columns, "A\\NB"),
+      "edit-change",
+    );
+    deny(
+      "extra column",
+      input,
+      sheetRead,
+      replaceText(marked, { replace: ["ONE", "ONE\nMORE"] }),
+      "edit-change",
+    );
+    deny("empty note", input, sheetRead, replaceText(leaders[0], ""), "edit-multileader");
+
+    const kept = await open(input, {
+      areas: [
+        [
+          [-4, -8],
+          [32, 32],
+        ],
+      ],
+    });
+
+    compare(
+      "scoped code and note placement",
+      input,
+      kept,
+      plan(kept, (e) => {
+        e.change(plain, { text: font + "HEAD" });
+        e.change(leaders[0], { text: "DUCT\\PDETAIL" });
+      }),
+    );
+
+    const lettering = createDrawing({ units: "in" });
+    lettering.textStyle({ name: "TITLE", font: "Arial" });
+    lettering.textStyle({ name: "CAPS", font: "romans.shx" });
+    lettering.layer("A-NOTE", { color: 2 }, () => lettering.line([0, 0], [10, 0]));
+
+    const custom = Buffer.from(
+      toDXF(lettering.build())
+        .replace("arial.ttf", "FIRMSERIF.TTF")
+        .replace("Arial", "Firm Serif")
+        .replace("romans.shx", "ROMANS.SHX"),
+    );
+
+    const customRead = await open(custom);
+    assert.equal(customRead.textStyles.find((s) => s.name === "TITLE").family, "Firm Serif");
+    compare(
+      "preserve unknown paragraph style alongside measured capitals",
+      custom,
+      customRead,
+      plan(customRead, (e) =>
+        e.model((m) =>
+          m.layer("A-NOTE", () => {
+            m.paragraph("{\\LHEAD}", { at: [0, 10], height: 2, style: "TITLE" });
+            m.text([0, 20], "CAPS", { height: 2, style: "CAPS", align: "center" });
+          }),
+        ),
+      ),
+    );
     const firm = createDrawing({ units: "in" });
     firm.textStyle({ name: "CAPS", font: "romans.shx" });
     firm.line([1, 0], [2, 3]);

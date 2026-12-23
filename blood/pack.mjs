@@ -102,7 +102,7 @@ export function readDrawingFile(chunks, name, options) {
   // Keep constants and the original host functions available to each
   // wrapper. Positional parameters include optional arguments left out by
   // a caller, so the last argument always names the reference function.
-  function dispatch(file, methods) {
+  function dispatch(file, methods, dependency = "") {
     renameSync(join(cli, file + ".js"), join(cli, "reference-" + file + ".js"));
 
     const exports = Object.entries(methods).map(([name, params]) => {
@@ -114,6 +114,8 @@ export function readDrawingFile(chunks, name, options) {
       if (name === "renderInput") args.push("reference.InputError");
 
       if (name === "brief") args.push("relative");
+
+      if (name === "workbookKey") args.push("realPath");
       args.push("reference." + name);
 
       if (name === "xrefParts") args.push("reference.together");
@@ -124,7 +126,7 @@ export function readDrawingFile(chunks, name, options) {
     writeFileSync(
       join(cli, file + ".js"),
       `import { engine } from "../../blood/node.js";
-${file === "brief" ? 'import { relative } from "node:path";\n' : ""}import * as reference from "./reference-${file}.js";
+${dependency}import * as reference from "./reference-${file}.js";
 export * from "./reference-${file}.js";
 ${exports.join("\n")}
 `,
@@ -143,7 +145,7 @@ ${exports.join("\n")}
     pngFonts: "fonts, svg, known",
     pdfFiles: "known",
   });
-  dispatch("brief", { brief: "state, code, cwd" });
+  dispatch("brief", { brief: "state, code, cwd" }, 'import { relative } from "node:path";\n');
   dispatch("brief-check", { diagnosticsOf: "output", checkOutput: "output, code, version" });
   dispatch("brief-mcp", { programResult: "done, log", renderResult: "made, code, images, read" });
   dispatch("xref-areas", { together: "a, b, limit", xrefParts: "library, read, incoming" });
@@ -155,6 +157,16 @@ ${exports.join("\n")}
   });
   dispatch("sheet-preview", { sheetPreview: "library, read, options, names" });
   dispatch("fields-preview", { fieldsMove: "before, read, after" });
+  dispatch(
+    "workbook-key",
+    { workbookKey: "frame" },
+    'import { realPath } from "./xref-file.js";\n',
+  );
+  dispatch("workbooks", {
+    hasWorkbook: "read",
+    workbookViews: "file, found, shown",
+    workbookCrop: "svg, frame",
+  });
   dispatch("png-input", { pngInput: "svg, width, faces, capHeight" });
   dispatch("sheet-coverage", { sheetCoverage: "pixels, width, height, across, down" });
   writeFileSync(

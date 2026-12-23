@@ -98,31 +98,45 @@ priv fn page_name(name: [u8]) -> PageElement fails { PageError } {
     fail PageError {}
 }
 
-priv fn page_str(raw: [u8]) -> str fails { PageError } {
-    let start: u64 = 0
-    let i: u64 = 0
+// The accepted entities are all ASCII. Validating them on metadata does
+// not require constructing the decoded string (it may never be used).
+priv fn page_escape(name: [u8]) -> u8 fails { PageError } {
+    if std.bytes.eq(name, b"amp") { return '&' }
+    if std.bytes.eq(name, b"lt") { return '<' }
+    if std.bytes.eq(name, b"gt") { return '>' }
+    if std.bytes.eq(name, b"quot") { return '"' }
+    if std.bytes.eq(name, b"#10") { return 10 }
+    if std.bytes.eq(name, b"#9") { return 9 }
+    fail PageError {}
+}
+
+priv fn page_entities(raw: [u8], first: u64, copy: bool) -> str fails { PageError } {
     let decoded = std.bytes.Bytes.new()
+    let start = 0u64
+    let i = first
     while i < raw.len() {
-        if raw[i] != '&' { i += 1; continue }
-        decoded.push_bytes(raw[start..i])
-        let from = i + 1
-        i = from
-        while i < raw.len() && raw[i] != ';' { i += 1 }
-        if i == raw.len() { fail PageError {} }
-        let name = raw[from..i]
-        if std.bytes.eq(name, b"amp") { decoded.push_byte('&') }
-        else if std.bytes.eq(name, b"lt") { decoded.push_byte('<') }
-        else if std.bytes.eq(name, b"gt") { decoded.push_byte('>') }
-        else if std.bytes.eq(name, b"quot") { decoded.push_byte('"') }
-        else if std.bytes.eq(name, b"#10") { decoded.push_byte(10) }
-        else if std.bytes.eq(name, b"#9") { decoded.push_byte(9) }
-        else { fail PageError {} }
-        i += 1
-        start = i
+        let end = std.bytes.find_byte(raw, i + 1, raw.len(), ';')
+        if end == raw.len() { fail PageError {} }
+        let code = page_escape(raw[i+1..end])?
+        if copy {
+            decoded.push_bytes(raw[start..i])
+            decoded.push_byte(code)
+        }
+        start = end + 1
+        i = std.bytes.find_byte(raw, start, raw.len(), '&')
     }
-    if start == 0 { return std.text.from_utf8_slice(raw) ?? { fail PageError {} } }
+    if !copy {
+        if !std.bytes.is_valid_utf8(raw) { fail PageError {} }
+        return ""
+    }
     decoded.push_bytes(raw[start..raw.len()])
-    std.text.from_utf8_slice(decoded.view_of()) ?? { fail PageError {} }
+    decoded.into_str() ?? { fail PageError {} }
+}
+
+priv fn page_str(raw: [u8]) -> str fails { PageError } {
+    let first = std.bytes.find_byte(raw, 0, raw.len(), '&')
+    if first == raw.len() { return std.text.from_utf8_slice(raw) ?? { fail PageError {} } }
+    page_entities(raw, first, true)?
 }
 
 priv fn PageTag.field(mut t: PageTag, data: [u8], name: [u8], span: u64) fails { PageError } {
@@ -184,6 +198,48 @@ priv fn page_spaces(mut s: PageScan, data: [u8]) {
     while s.at < data.len() && std.bytes.is_space(data[s.at]) { s.at += 1 }
 }
 
+// Consume one exact renderer spelling, including its leading separator.
+// Any other spelling or escape leaves the cursor at the previous quote.
+// The ordinary field loop can then read the rest, including overrides.
+@inline(always)
+priv fn page_take(mut s: PageScan, data: [u8], key: [u8], mut t: PageTag) -> u64 {
+    let from = s.at + key.len()
+    if from >= data.len() || !std.bytes.eq(data[s.at..from], key) { return 0 }
+    let end = std.bytes.find_byte2(data, from, data.len(), '"', '&')
+    if end == data.len() || data[end] != '"' { return 0 }
+    t.fields += 1
+    s.at = end + 1
+    page_span(from, end)
+}
+
+priv fn page_common(mut s: PageScan, data: [u8], mut t: PageTag) {
+    if t.kind == .Line {
+        t.x = page_take(mut s, data, b" x1=\"", mut t)
+        t.y = page_take(mut s, data, b" y1=\"", mut t)
+        t.w = page_take(mut s, data, b" x2=\"", mut t)
+        t.h = page_take(mut s, data, b" y2=\"", mut t)
+    } else if t.kind == .Text {
+        t.transform = page_take(mut s, data, b" transform=\"", mut t)
+        let _ = page_take(mut s, data, b" font-size=\"", mut t)
+        let _ = page_take(mut s, data, b" font-family=\"", mut t)
+        t.height = page_take(mut s, data, b" data-height=\"", mut t)
+        t.length = page_take(mut s, data, b" textLength=\"", mut t)
+        let _ = page_take(mut s, data, b" lengthAdjust=\"", mut t)
+        let _ = page_take(mut s, data, b" xml:space=\"", mut t)
+    } else if t.kind == .Path {
+        t.path = page_take(mut s, data, b" d=\"", mut t)
+    } else if t.kind == .Polygon || t.kind == .Polyline {
+        t.path = page_take(mut s, data, b" points=\"", mut t)
+    } else { return }
+    t.fill = page_take(mut s, data, b" fill=\"", mut t)
+    t.stroke = page_take(mut s, data, b" stroke=\"", mut t)
+    if t.kind == .Text { t.font = page_take(mut s, data, b" data-font=\"", mut t) }
+    else { t.pen = page_take(mut s, data, b" stroke-width=\"", mut t) }
+    t.layer = page_take(mut s, data, b" data-layer=\"", mut t)
+    let _ = page_take(mut s, data, b" data-entity=\"", mut t)
+    let _ = page_take(mut s, data, b" data-part=\"", mut t)
+}
+
 priv fn page_tag(mut s: PageScan, data: [u8]) -> PageTag fails { PageError } {
     page_spaces(mut s, data)
     if s.at == data.len() || data[s.at] != '<' { fail PageError {} }
@@ -193,6 +249,7 @@ priv fn page_tag(mut s: PageScan, data: [u8]) -> PageTag fails { PageError } {
     let start = s.at
     while s.at < data.len() && svg_name(data[s.at]) { s.at += 1 }
     let tag = PageTag { kind: page_name(data[start..s.at])?, closing }
+    if !closing { page_common(mut s, data, mut tag) }
     loop {
         let before = s.at
         page_spaces(mut s, data)
@@ -216,9 +273,10 @@ priv fn page_tag(mut s: PageScan, data: [u8]) -> PageTag fails { PageError } {
         s.at = std.bytes.find_byte2(data,from,data.len(),'"','&')
         if s.at == data.len() { fail PageError {} }
         if data[s.at] == '&' {
+            let first = s.at - from
             s.at = std.bytes.find_byte(data,s.at+1,data.len(),'"')
             if s.at == data.len() { fail PageError {} }
-            let _ = page_str(data[from..s.at])?
+            let _ = page_entities(data[from..s.at], first, false)?
             // Numeric and style fields with escapes are left to the general parser.
             let metadata = name.len() >= 5 && std.bytes.eq(name[0..5], b"data-")
             if !metadata && !std.bytes.eq(name, b"font-family") { fail PageError {} }
@@ -247,4 +305,48 @@ test "page markup captures the last repeated field and checks all entity escapes
         let _ = page_tag(mut s, bad) catch { PageError {} => { continue } }
         assert false
     }
+}
+
+test "page markup reads generated prefixes and lets later fields override them" {
+    let line = b"<line x1=\"1\" y1=\"2\" x2=\"3\" y2=\"4\" stroke=\"none\" stroke-width=\"1\" data-layer=\"A\" data-entity=\"0\" stroke=\"#112233\" x2=\"5\"/>"
+    let s = PageScan {}
+    let t = page_tag(mut s, line)?
+    assert s.at == line.len() && t.kind == .Line && t.single && t.fields == 10
+    assert std.bytes.eq(page_bytes(line, t.w), b"5")
+    assert std.bytes.eq(page_bytes(line, t.stroke), b"#112233")
+    assert std.bytes.eq(page_bytes(line, t.layer), b"A")
+    let path = b"<path d=\"M 0 1\"  stroke=\"none\"\n d=\"M 3 4 L 5 6\" data-layer=\"A&amp;B\"/>"
+    s = PageScan {}
+    let p = page_tag(mut s, path)?
+    assert s.at == path.len() && p.fields == 4
+    assert std.bytes.eq(page_bytes(path, p.path), b"M 3 4 L 5 6")
+    assert (page_str(page_bytes(path, p.layer)) ?? "") == "A&B"
+}
+
+test "page markup checks escaping, separators and closing tags before any override" {
+    for bad in [
+        "<line x1=\"0\"y1=\"1\"/>", "<line x1=\"1\" y1=\"2", "</line x1=\"1\">",
+        "<line x1=\"&amp;\" x1=\"1\"/>", "<path d=\"M 1 2&amp;\" d=\"M 3 4\"/>",
+        "<polygon points=\"0,1\" stroke=\"&lt;\"/>", "<text transform=\"\" font-size=\"&gt;\">",
+        "<text data-height=\"&amp;\">", "<text data-font=\"&amp;\">",
+        "<text font-family=\"A&amp;&bad;\">", "<line data-layer=\"A&amp;B&\">"
+    ] {
+        let s = PageScan {}
+        let _ = page_tag(mut s, bad) catch { PageError {} => { continue } }
+        assert false
+    }
+    let scan = PageScan {}
+    let _ = page_tag(mut scan, b"<g data-note=\"&amp;\xff\">") catch { PageError {} => { return } }
+    assert false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn page_metadata_only(data: [u8]) -> bool {
+    let s = PageScan {}
+    let t = page_tag(mut s, data) ?? return false
+    t.fields == 2 && s.at == data.len()
+}
+
+test "page markup validates escaped metadata without allocating a decoded copy" {
+    assert page_metadata_only("<text font-family=\"A&amp;B\" data-note=\"A long label with a 12&quot; &amp; a 6&quot; pipe\"/>")
 }

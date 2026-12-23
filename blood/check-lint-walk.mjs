@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { lint } from "../src/index.ts";
+import { lintLimitCases } from "./lint-limit-cases.mjs";
 
 const line = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
 const at = (block, x = 0) => ({ kind: "insert", block, layer: "0", at: [x, 0] });
@@ -77,4 +78,6 @@ export function checkLintWalk(call) {
       extra < 9,
     );
   }
+
+  for (const [name, [d, stopped]] of Object.entries(lintLimitCases())) compare(name, d, stopped);
 }

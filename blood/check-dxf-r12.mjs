@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { toDXFR12 } from "./dxf-r12.mjs";
 import { createDrawing } from "../src/drawing.ts";
 import { toDXF } from "../src/dxf.ts";
 import { DrawingError } from "../src/lint.ts";
 import { toSVG } from "../src/svg.ts";
 import { toPDF } from "../src/pdf.ts";
 
-export function checkDXFR12(engine) {
+export function checkDXFR12(engine, call) {
   function check(drawing) {
     assert.equal(engine.toDXFR12(drawing), toDXF(drawing, { version: "R12" }));
   }
@@ -34,6 +35,18 @@ export function checkDXFR12(engine) {
 
   const empty = createDrawing().build();
   check(empty);
+  const used = [];
+
+  const written = toDXFR12(empty, (symbol, ...args) => {
+    const result = call(symbol, ...args);
+
+    if (result && result.length !== 4) used.push(symbol);
+
+    return result;
+  });
+
+  assert.equal(written, toDXF(empty, { version: "R12" }));
+  assert.deepEqual(used, ["tsdraft_output", "tsdraft_drawing_r12"]);
   const sample = createDrawing({ units: "ft", dxf: "R12" });
   sample.layer("A-$_1", { color: 255 }, () => {
     sample.line([-0, -0.0000004], [0.1 + 0.2, -1.2345675]);

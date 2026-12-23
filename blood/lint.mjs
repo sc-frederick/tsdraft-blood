@@ -1,6 +1,6 @@
 import { callOf } from "../src/callsite.ts";
 import { lintContext } from "./lint-context.mjs";
-import { drawingBytes, plainBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, drawingLimit, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
 import { isString } from "../src/guards.ts";
 import { DrawingError, lint } from "../src/lint.ts";
@@ -24,10 +24,10 @@ export function located(drawing, diagnostics) {
     let space = drawing;
 
     if (item.block !== undefined) {
-      blocks ??= new Map((drawing.blocks ?? []).map((b) => [b.name, b]));
+      blocks ??= new Map((drawing.blocks ?? []).map((b) => [b?.name, b]));
       space = blocks.get(item.block);
     } else if (item.layout !== undefined) {
-      layouts ??= new Map((drawing.layouts ?? []).map((s) => [s.name, s]));
+      layouts ??= new Map((drawing.layouts ?? []).map((s) => [s?.name, s]));
       space = layouts.get(item.layout);
     }
 
@@ -39,7 +39,7 @@ export function located(drawing, diagnostics) {
     else if (item.viewport !== undefined) call = callOf(space.viewports, item.viewport);
     else if (item.attribute !== undefined && space.attributes) {
       if (!attributes.has(space))
-        attributes.set(space, new Map(space.attributes.map((a, i) => [a.tag, i])));
+        attributes.set(space, new Map(space.attributes.map((a, i) => [a?.tag, i])));
       const index = attributes.get(space).get(item.attribute);
 
       if (index !== undefined) call = callOf(space.attributes, index);
@@ -52,16 +52,16 @@ export function located(drawing, diagnostics) {
 }
 
 function source(json) {
-  if (!isString(json) || json.length > limit || !json.isWellFormed()) return;
+  if (!isString(json) || json.length > drawingLimit || !json.isWellFormed()) return;
   const bytes = encoder.encode(json);
 
-  if (bytes.length <= limit) return bytes;
+  if (bytes.length <= drawingLimit) return bytes;
 }
 
 export function lintAPI(call) {
   const model = modelAPI(call);
 
-  function native(input, options, drawing) {
+  function native(input, options, drawing, strict = false) {
     if (!input || !originalFaces()) return;
 
     if (options !== undefined) {
@@ -84,11 +84,12 @@ export function lintAPI(call) {
       }
     }
 
-    const output = call(
-      "tsdraft_lint",
+    const output = requestBytes(
+      call,
+      strict ? "tsdraft_lint" : "tsdraft_lint_input",
       input,
       Math.min(limit, Math.max(4096, input.length * 2)),
-      true,
+      32 * 1024 * 1024,
     );
 
     if (output) return JSON.parse(decoder.decode(output));
@@ -137,7 +138,13 @@ export function lintAPI(call) {
 
     fromJSON(json) {
       const text = isString(json);
-      const diagnostics = native(text ? source(json) : drawingBytes(json));
+
+      const diagnostics = native(
+        text ? source(json) : drawingBytes(json),
+        undefined,
+        undefined,
+        true,
+      );
 
       if (!diagnostics) return model.fromJSON(json);
       const errors = diagnostics.filter((d) => d.severity === "error" || d.rule === "check-capped");

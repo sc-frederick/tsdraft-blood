@@ -713,13 +713,7 @@ try {
       [change(label, { text: "NEW" }), copy([shx], flip)],
     );
     sample("change paragraph", change(note, { text: "NEW", width: 6 }));
-    check(
-      format + " paragraph font fallback",
-      read,
-      [change(note, { text: "{\\fArial;A}" })],
-      {},
-      true,
-    );
+    check(format + " paragraph font", read, [change(note, { text: "{\\fArial;A}" })]);
   }
 
   const leaders = await readDWG(withLeaders(), { geometry: true });
@@ -1046,6 +1040,93 @@ try {
       { ...rich, model: { ...rich.model, entities: [{ ...old, value }] } },
       [change(old.handle, { text: { replace: [from, to] } })],
     );
+
+  const paragraphRead = (value, fields = {}) => ({
+    ...rich,
+    model: { ...rich.model, entities: [{ ...old, value, ...fields }] },
+  });
+
+  const firm = "\\fFirm Serif|b0;";
+  const tabs = "\\pxi-3,l3,tr3;";
+
+  const paragraphCode = (value, text) =>
+    check("whole paragraph " + text, paragraphRead(value), [change(old.handle, { text })]);
+
+  paragraphCode(firm + "A", firm + "B");
+  paragraphCode(firm + "A", "\\fFirm Serif|b1;B");
+  paragraphCode(firm + "A", "\\FFirm Serif|b0;B");
+  paragraphCode(firm + "A", "\\fUnknown;B");
+  paragraphCode("\\" + firm + "A", firm + "B");
+  paragraphCode("\\S" + firm + "A;", firm + "B");
+  paragraphCode("\\FFirm;A", "\\FFirm;B");
+  paragraphCode(tabs + "A", tabs + "B");
+  paragraphCode(tabs + "A", "B\\P" + tabs + "C");
+  paragraphCode(tabs + "A", "\\pxi-2,l3,tr3;B");
+  paragraphCode(firm + tabs + "A", tabs + firm + "B" + firm + "C");
+  paragraphCode("A", "\\pqc;A\\P\\pqr;B");
+  paragraphCode("A", "{\\fArial|i1;A}");
+
+  const columns = { gutter: 5, height: 3 };
+  const replace = { replace: ["ONE", "ONE\nMORE"] };
+
+  for (const [value, changes, col = columns] of [
+    ["FIRST\\NSECOND", { text: { replace: ["SECOND", "LAST"] } }],
+    ["ONE\\PTWO\\NMARK", { text: replace }],
+    ["ONE\\NTWO", { text: replace }, { gutter: 5, heights: [3] }],
+    ["ONE\\NTWO", { text: replace, width: 7 }],
+    ["ONE\\NTWO", { height: 0.5 }],
+    ["ONE\\NTWO", { text: "A\\NB" }],
+    ["ONE", { text: "A\\PB\\PC" }],
+    ["ONE", { width: 4 }],
+    ["ONE", { width: 2 }, { ...columns, count: 2 }],
+    [Array(1000).fill("X").join("\\N") + "ONE", { text: replace }],
+  ])
+    check(
+      "paragraph columns " + JSON.stringify(changes),
+      paragraphRead(value, { width: 10, columns: col }),
+      [change(old.handle, changes)],
+    );
+
+  const leadersDrawing = createDrawing();
+  leadersDrawing.textStyle({ name: "BODY", font: "Arial" });
+  leadersDrawing.leaderStyle({
+    name: "NOTE",
+    textStyle: "BODY",
+    textHeight: 0.18,
+    arrowSize: 0.18,
+    landing: 0.36,
+    gap: 0.09,
+  });
+  leadersDrawing.leader("PIPE NOTE", { style: "NOTE", at: [2, 2], to: [0, 0] });
+  const callouts = await readDXF(toDXF(leadersDrawing.build()), { geometry: true });
+  const [callout] = callouts.model.entities;
+
+  for (const changes of [
+    { text: "NEW\\PLINE", width: 2 },
+    { text: "" },
+    { height: 1, boxHeight: 0 },
+    { text: "A".repeat(5001) },
+    { text: "A".repeat(65535) },
+    { text: "NEW", attributes: { A: "B" } },
+    { text: { replace: ["PIPE", "DUCT"] } },
+  ])
+    check("multileader change", callouts, [change(callout.handle, changes)]);
+  check(
+    "multileader unmeasured font",
+    {
+      ...callouts,
+      textStyles: callouts.textStyles.map((s) => ({ ...s, family: undefined, font: "firm.shx" })),
+    },
+    [change(callout.handle, { width: 2 })],
+  );
+  check(
+    "multileader attachment",
+    {
+      ...callouts,
+      model: { ...callouts.model, entities: [{ ...callout, textAttachment: 2 }] },
+    },
+    [change(callout.handle, { text: "NEW" })],
+  );
 
   const styled = await readDWG(toDWG(blocks.build()), { geometry: true });
 

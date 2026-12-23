@@ -234,14 +234,53 @@ priv fn rule_handle_problem(h: u64, what: str, first: str) -> str {
     "$what and $first give the same handle, $hex. The leading CAD app discards a drawing in which two objects have one handle. Rename one of them"
 }
 
+// A handle keeps who has it as a number: a place in the list of those that ask, or an insert with
+// one of its block's tags. So the attributes of an insert take no text of their own, and their
+// number is held by the work the checks allow, as every other handle's is by the drawing's text.
+priv const LINT_TAGGED: u64 = 1u64 << 63
+priv const LINT_TAGS_END: u64 = 0xff_ffff
+
+/// A named insert that has a handle for each attribute of its block.
+priv struct LintTagged {
+    // The insert's id, quoted.
+    shown: str
+    block: u64
+}
+
+priv fn lint_claimed(index: LintIndex, holder: u64) -> str {
+    if holder & LINT_TAGGED == 0 { return index.claims[holder].clone() }
+    let insert = index.tagged[(holder ^ LINT_TAGGED) >> 24].clone()
+    let i = holder & LINT_TAGS_END
+    let part = if i == LINT_TAGS_END { "end of the attributes" } else { "attribute ${std.json.encode(index.tags[insert.block][i])}" }
+    "the $part of the insert ${insert.shown}"
+}
+
+priv fn lint_take(h: u64, holder: u64, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    if index.handles.get_cloned(h) is .Some(first) {
+        lint_error(mut log, at, "id-handle", rule_handle_problem(h, lint_claimed(index, holder), lint_claimed(index, first)))
+    } else { index.handles.insert(h, holder) }
+}
+
 priv fn lint_claim(key: str, what: str, at: LintAt, mut index: LintIndex, mut log: LintLog) {
-    let h = rule_key_handle(key)
-    if index.handles.get_view(h) is .Some(first) {
-        lint_error(mut log, at, "id-handle", rule_handle_problem(h, what, first))
-    } else {
-        if index.handles.len() >= 100000 { log.complete = false; return }
-        index.handles.insert(h, what.clone())
+    // One object asks for all its handles in a row.
+    if index.claims.is_empty() || index.claims[index.claims.len() - 1] != what { index.claims.push(what.clone()) }
+    lint_take(rule_key_handle(key), index.claims.len() - 1, at, mut index, mut log)
+}
+
+/// Takes the handles of the attributes of a named insert, and of their end.
+priv fn lint_claim_tags(id: str, block: u64, at: LintAt, mut index: LintIndex, mut log: LintLog) {
+    let key = std.text.ascii_lower_str(id)
+    let holder = LINT_TAGGED | (index.tagged.len() << 24)
+    index.tagged.push(LintTagged { shown: std.json.encode(id), block })
+    let start = r18_hash(0xcbf29ce484222325, "attrib:$key/", false)
+    for i in 0..index.tags[block].len() {
+        if !log.complete { return }
+        let tag = index.tags[block][i].clone()
+        let cost = (if i >= WALK_FREE { 1 } else { 0 }) + lint_units16(tag)/32
+        if cost > 0 && !lint_spend(mut index, cost, at, mut log) { break }
+        lint_take(r18_folded(r18_hash(start, tag, false)), holder | i, at, mut index, mut log)
     }
+    lint_take(rule_key_handle("attrib-end:$key"), holder | LINT_TAGS_END, at, mut index, mut log)
 }
 
 priv fn lint_id(at: LintAt, mut index: LintIndex, mut log: LintLog) -> bool {
@@ -278,6 +317,10 @@ priv fn rule_builtin(key: str) -> bool {
 
 priv fn lint_line_ref(n: std.json.DocNode, at: LintAt, layer: bool, index: LintIndex, mut log: LintLog) {
     if n.get("linetype").is_none() { return }
+    if log.unchecked && !lint_file_string(n,"linetype") {
+        lint_error(mut log,at,"undefined-linetype","a linetype is named by a string")
+        return
+    }
     let name = lint_str(n, "linetype")
     let k = rule_name(name, mut log)
     if index.r12 {
@@ -294,22 +337,23 @@ priv fn lint_line_ref(n: std.json.DocNode, at: LintAt, layer: bool, index: LintI
     if layer && (k.key == "bylayer" || k.key == "byblock") { lint_error(mut log, at, "linetype", RULE_LAYER_LINETYPE) }
 }
 
-priv fn rule_linetype(n: std.json.DocNode, name: str, k: RuleName) -> str {
+priv fn rule_linetype(n: std.json.DocNode, name: str, k: RuleName, definition: bool = false) -> str {
     let problem = rule_name_problem(name, k, RULE_LINE_NAME, false)
     if !problem.is_empty() { return problem }
     if rule_builtin(k.key) { return RULE_BUILTIN }
+    if (!definition || n.get("description").is_some()) && !lint_file_string(n,"description") { return "A linetype's description must be a string" }
     let description = lint_str(n, "description")
     let error = rule_text(description)
     if !error.is_empty() { return "its description: $error" }
-    let count: u64 = 0
-    for _ in description.chars() { count += 1 }
-    if count > 249 { return RULE_DESCRIPTION }
-    let .Some(pattern) = n.get("pattern") else { return RULE_PATTERN_COUNT }
+    if lint_units16(description) > 249 { return RULE_DESCRIPTION }
+    let wrong = "A linetype's pattern must be an array of finite numbers"
+    let pattern = n.get("pattern") ?? return wrong
+    if !pattern.is_array() { return wrong }
     if pattern.len() == 1 || pattern.len() > 12 { return RULE_PATTERN_COUNT }
     let lengths = pattern.elems()
     let total = 0.0
     while lengths.next(pattern) is .Some(v) {
-        let x = v.as_f64() ?? 0.0
+        let x = v.as_f64() ?? return wrong
         if x != 0.0 && lint_written(x) == 0.0 { return RULE_PATTERN_ZERO }
         if x.abs() >= 1e100 { return "its pattern: $RULE_LARGE" }
         total += lint_written(x).abs()
@@ -323,8 +367,10 @@ priv fn rule_text_style(n: std.json.DocNode, name: str, k: RuleName) -> str {
     if !problem.is_empty() { return problem }
     if k.key == "standard" { return RULE_STANDARD }
     if !lint_has(RULE_FONTS, lint_str(n, "font")) { return RULE_FONT }
+    if n.get("widthFactor").is_some() && !lint_input_number(n,"widthFactor") { return "widthFactor must be a finite number" }
     let factor = lint_written(lint_num(n, "widthFactor", 1.0))
     if factor < 0.01 || factor > 100.0 { return RULE_FACTOR }
+    if n.get("obliqueAngle").is_some() && !lint_input_number(n,"obliqueAngle") { return "obliqueAngle must be a finite number" }
     if lint_written(lint_num(n, "obliqueAngle", 0.0)).abs() > 85.0 { return RULE_OBLIQUE }
     ""
 }

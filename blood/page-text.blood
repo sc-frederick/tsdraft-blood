@@ -18,8 +18,19 @@ priv const PAGE_INK: [[f64;4];6] = [
     [-0.170,-0.228,1.003,0.962], [-0.168,-0.218,1.0,0.935], [-0.113,-0.250,0.749,0.801]
 ]
 
+// Printable ASCII is already encoded for every standard face. Keep it
+// borrowed through the width pass and PDF output. Other runs must decode
+// XML and UTF-8, map missing glyphs or use an embedded font's encoding.
+priv fn page_plain(raw: [u8]) -> bool {
+    for c in raw {
+        if c < 32 || c > 126 || c == '&' { return false }
+    }
+    true
+}
+
 priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, group: PageGroup, raw: [u8]) fails { PageError } {
-    let value = page_str(raw)?
+    let plain = w.embeds.files.is_empty() && page_plain(raw)
+    let value = if plain { "" } else { page_str(raw)? }
     let fill = page_color(data, group.fill)?
     if fill == PAGE_NONE { return }
     let height = page_number(page_bytes(data, t.height))?
@@ -28,7 +39,7 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
     if bold && !std.bytes.eq(page_bytes(data, t.weight), b"bold") { fail PageError {} }
     let font = page_bytes(data, t.font)
     let embedded = page_embedded(mut w,font,bold)?
-    if value.is_empty() { return }
+    if raw.is_empty() { return }
     let size = 0.0f64
     let natural = 0.0f64
     let ink = [0.0f64;4]
@@ -51,12 +62,16 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
         let same = std.bytes.eq(font, PAGE_FONTS[face])
         size = height / (if same { PAGE_CAP[face] } else { PAGE_OTHER_CAP[face] })
         let advance = 0.0f64
-        codes.reserve(value.len())
-        for c: u32 in value.chars() {
-            let code = if (c >= 32 && c < 127) || (c >= 160 && c <= 255) { c.to_u8() } else { page_special(c) }
-            if code == 63 && c != 63 && w.absent.insert(c) { w.missing.push_scalar(c) }
-            codes.push_byte(code)
-            advance += PAGE_WIDTHS[face][code.to_u64() - 32]
+        if plain {
+            for code in raw { advance += PAGE_WIDTHS[face][code.to_u64() - 32] }
+        } else {
+            codes.reserve(value.len())
+            for c: u32 in value.chars() {
+                let code = if (c >= 32 && c < 127) || (c >= 160 && c <= 255) { c.to_u8() } else { page_special(c) }
+                if code == 63 && c != 63 && w.absent.insert(c) { w.missing.push_scalar(c) }
+                codes.push_byte(code)
+                advance += PAGE_WIDTHS[face][code.to_u64() - 32]
+            }
         }
         natural = advance * (size / 1000.0)
         ink = PAGE_INK[face]
@@ -91,7 +106,7 @@ priv fn page_text(mut w: PageWriter, mut out: [u8], data: [u8], t: PageTag, grou
     // Long strings are split, keeping the text position across operators.
     let hex = b"0123456789ABCDEF"
     let start: u64 = 0
-    let bytes = codes.view_of()
+    let bytes = if plain { raw } else { codes.view_of() }
     while start < bytes.len() {
         let end = std.num.min(start + piece, bytes.len())
         if w.at + 2 * (end - start) + 6 > out.len() { fail PageError {} }
@@ -120,4 +135,21 @@ test "page text encodes Windows-1252, reports missing characters once and reserv
     assert w.missing == "∑" && w.faces[0] == 4 && w.next == 6
     let result = std.text.from_utf8_slice(out[8..w.at]) ?? ""
     assert result == "/OC /oc5 BDC\n0 0 0 rg\nBT\n/F4 1 Tf\n1 0 0 1 0 0 Tm\n100 Tz\n<3C41D8803F3F3F> Tj\nET\n"
+}
+
+test "page text borrows only printable ASCII without XML entities" {
+    assert page_plain(b"SHEET 001 / HVAC - SECTION A")
+    assert !page_plain(b"A&amp;B") && !page_plain(b"X\x7f")
+    assert !page_plain("10°") && !page_plain(b"\t")
+    let data = b"<text data-font=\"Arial\" data-height=\"1\" fill=\"#000000\">"
+    let scan = PageScan {}
+    let tag = page_tag(mut scan, data)?
+    let group = page_child(PageGroup { matrix: PageMatrix {} }, data, tag)?
+    let a = PageWriter {}
+    let b = PageWriter {}
+    let x = [0u8; 256]
+    let y = [0u8; 256]
+    page_text(mut a, mut x, data, tag, group, b"MECHANICAL > ELECTRICAL")?
+    page_text(mut b, mut y, data, tag, group, b"MECHANICAL &gt; ELECTRICAL")?
+    assert a.at > 8 && a.at == b.at && std.bytes.eq(x[8..a.at], y[8..b.at])
 }

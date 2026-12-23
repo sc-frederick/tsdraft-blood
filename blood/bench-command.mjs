@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
-import { toDXF, toJSON, toPDF } from "../src/index.ts";
+import { toDWG, toDXF, toJSON, toPDF } from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { wasmEngine } from "./wasm.mjs";
 
@@ -19,7 +19,10 @@ const dir = mkdtempSync(join(tmpdir(), "tsdraft-command-"));
 try {
   const model = join(dir, "permit.json");
   const references = join(dir, "xrefs.json");
-  writeFileSync(model, JSON.stringify(permit));
+  // Persist the same drawing the typed example builds. JSON.stringify
+  // turns -0 into 0, changing the binary doubles in its DWG.
+  const drawing = toJSON(permit);
+  writeFileSync(model, drawing);
   writeFileSync(references, JSON.stringify(xrefs));
   const sheets = ["--xrefs", references, model];
 
@@ -36,8 +39,6 @@ try {
       },
     }),
   );
-
-  const drawing = toJSON(permit);
 
   const border = `{${Object.entries(xrefs)
     .map(([key, ref]) => JSON.stringify(key) + ":" + toJSON(ref))
@@ -56,9 +57,13 @@ try {
   assert.ok(run(author, ["permit-xrefs"]).equals(Buffer.from(border)), "authored title block");
   const size = Buffer.byteLength(drawing) + Buffer.byteLength(border);
 
+  const dwg = Buffer.from(toDWG(permit));
+
   const jobs = [
     [binary, ["check", model], Buffer.alloc(0)],
     [binary, ["write", model], Buffer.from(toDXF(permit))],
+    [binary, ["write-dwg", model], dwg],
+    [author, ["permit-dwg"], dwg],
     [binary, ["plot", ...sheets], plain],
     [binary, ["plot", "--compress", ...sheets], compressed],
     [author, ["permit-bench"], Buffer.from(`${size}\n`)],

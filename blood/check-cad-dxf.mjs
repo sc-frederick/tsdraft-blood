@@ -8,6 +8,7 @@ import { createDrawing, fromJSON, toDXF } from "../src/index.ts";
 import { PAPERS } from "../src/papers.ts";
 import { FONTS } from "../src/fonts.ts";
 import { dimensionCases } from "./dimension-cases.mjs";
+import { limitCases } from "./dwg-limit-cases.mjs";
 
 // Some builders continue after an intermediate check. Snapshot each model
 // at that point so the standalone reader and writer test the same files.
@@ -572,6 +573,10 @@ fixture("user pattern and gradients", fills.build());
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   for (const [name, input] of cadFixtures) compare(name, input);
+
+  // The DWG check's drawings past the walks of the inserts, which cadFixtures leaves out.
+  for (const [name, drawing] of Object.entries(limitCases()))
+    compare(name, JSON.stringify(drawing));
 
   for (const path of process.argv.slice(3)) {
     if (path === "--examples") {

@@ -1,19 +1,27 @@
 namespace tsdraft
 
 priv fn lint_justify(n: std.json.DocNode, at: LintAt, paragraph: bool, index: LintIndex, mut log: LintLog) {
-    if n.get("style").is_some() {
-        let name = lint_str(n, "style")
-        let key = rule_name(name, mut log)
-        let problem = rule_name_problem(name, key, RULE_TEXT_NAME, false)
-        if !problem.is_empty() { lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)}: $problem") }
-        else if key.key != "standard" {
-            if index.r12 { lint_error(mut log, at, "text-style", RULE_R12_TEXT) }
-            else if !index.names.contains("textStyle/${key.key}") {
-                lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)} is not defined. The leading CAD app puts a text that names a style it does not have in Standard, and reports nothing")
-            }
-        }
+    if n.get("style") is .Some(style) {
+        if !style.is_str() { lint_error(mut log,at,"undefined-text-style","a text style is named by a string") }
+        else { lint_text_style(lint_str(n,"style"),at,index,mut log) }
     }
     if paragraph { return }
+    lint_alignment(n,at,index,mut log)
+}
+
+priv fn lint_text_style(name: str, at: LintAt, index: LintIndex, mut log: LintLog) {
+    let key = rule_name(name, mut log)
+    let problem = rule_name_problem(name, key, RULE_TEXT_NAME, false)
+    if !problem.is_empty() { lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)}: $problem") }
+    else if key.key != "standard" {
+        if index.r12 { lint_error(mut log, at, "text-style", RULE_R12_TEXT) }
+        else if !index.names.contains("textStyle/${key.key}") {
+            lint_error(mut log, at, "undefined-text-style", "Text style ${std.json.encode(name)} is not defined. The leading CAD app puts a text that names a style it does not have in Standard, and reports nothing")
+        }
+    }
+}
+
+priv fn lint_alignment(n: std.json.DocNode, at: LintAt, index: LintIndex, mut log: LintLog) {
     for field in ["align", "valign"] {
         if n.get(field).is_none() { continue }
         let value = lint_str(n, field)
@@ -106,11 +114,13 @@ priv fn lint_color(v: std.json.DocNode, transparency: bool) -> bool {
     if name == "ByLayer" || name == "ByBlock" { return true }
     if transparency { return lint_int(v.as_f64() ?? -1.0, 0.0, 90.0) }
     if !v.is_array() { return lint_int(v.as_f64() ?? 0.0, 1.0, 255.0) }
+    if !model_tuple(v,3) { return false }
     for i in 0..3 { if !lint_int(lint_xy(v, i), 0.0, 255.0) { return false } }
     true
 }
 
 priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u64>, mut index: LintIndex, mut log: LintLog) {
+    if log.unchecked && at.id.is_none() && n.get("id").is_some() { lint_error(mut log,at,"id","An id must be a string") }
     let named = lint_id(at, mut index, mut log)
     let layer = lint_layer_ref(lint_str(n, "layer"), index, mut log)
     lint_error(mut log, at, "undefined-layer", layer)
@@ -144,7 +154,7 @@ priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u
     if kind == "hatch" || kind == "wipeout" {
         if r12 { lint_error(mut log, at, kind, RULE_R12_HATCHES); return }
         if n.get("pattern") is .Some(choice) {
-            let problem = lint_pattern_use(n,choice,sound,mut index,mut log)
+            let problem = lint_pattern_use(n,choice,sound,mut index,mut log,at)
             lint_error(mut log,at,"hatch-pattern",problem)
         }
         if n.get("gradient") is .Some(g) {
@@ -153,11 +163,7 @@ priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u
         if sound && kind == "wipeout" {
             let count = cad_count(n, "points")
             let pairs = count * count / 2
-            if pairs > 4096 {
-                let cost = pairs / 64
-                if cost > index.budget { log.complete = false; return }
-                index.budget -= cost
-            }
+            if pairs > 4096 && !lint_spend(mut index, pairs / 64, at, mut log) { return }
             if count > 3 { lint_wipeout(n, at, true, mut log) }
         }
     }
@@ -166,7 +172,7 @@ priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u
             lint_error(mut log, at, kind, if kind == "image" { RULE_R12_IMAGES } else if kind == "table" { RULE_R12_TABLES } else { RULE_R12_UNDERLAYS })
             return
         }
-        if kind == "table" { lint_grid(n, at, index, mut log); return }
+        if kind == "table" { lint_grid(n, at, mut index, mut log); return }
         if kind == "image" { lint_image(n, at, named, sound, mut index, mut log) }
         else { lint_underlay(n, at, sound, mut index, mut log) }
     }
@@ -175,7 +181,7 @@ priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u
     lint_used_line(n, at, false, mut index, mut log)
     if n.get("linetypeScale") is .Some(v) {
         let scale = v.as_f64() ?? 0.0
-        let problem = lint_size(scale)
+        let problem = if v.is_number() { lint_size(scale) } else { "An entity's linetypeScale is a finite number" }
         if !problem.is_empty() { lint_error(mut log, at, "linetype", "linetypeScale: $problem") }
         else if r12 && scale != 1.0 { lint_error(mut log, at, "linetype", "linetypeScale: $RULE_R12_ENTITY_STYLE") }
     }
@@ -185,19 +191,28 @@ priv fn lint_entity(n: std.json.DocNode, at: LintAt, kind: str, parent: Option<u
 }
 
 priv fn lint_entities(space: std.json.DocNode, field: str, name: str, parent: Option<u64>, mut index: LintIndex, mut log: LintLog) {
-    let .Some(list) = space.get("entities") else { log.complete = false; return }
+    let .Some(list) = space.get("entities") else { if !log.unchecked { log.complete = false }; return }
+    if !list.is_array() { return }
     let linked = if space.get("links") is .Some(links) { links.len() > 0 } else { false }
     let suffix = if field.is_empty() { "" } else { " of $field ${std.json.encode(name)}" }
     let it = list.elems()
     let i: u64 = 0
     while it.next(list) is .Some(n) {
-        if !log.complete { return }
+        if !log.complete || !index.stopped.is_empty() { return }
         let kind = lint_str(n, "kind")
         let id: Option<str> = if n.get("id") is .Some(v) { v.as_str() } else { .None }
         let at = LintAt { field: field.clone(), name: name.clone(), prefix: "$kind #$i$suffix: ", id: move id, entity: .Some(i) }
-        lint_entity(n, at, kind, parent, mut index, mut log)
+        let again = lint_entity_repeats(n, kind, mut index)
+        if again > 0 && !lint_spend(mut index, again, at, mut log) { return }
+        if log.unchecked {
+            let input = lint_input_entity(n,at,parent,i,mut index,mut log)
+            if input.skip { i += 1; continue }
+            let start = log.diagnostics.len()
+            lint_entity(n, at, kind, parent, mut index, mut log)
+            if input.item is .Some(path) { lint_input_mark(mut log,start,path) }
+        } else { lint_entity(n, at, kind, parent, mut index, mut log) }
         if field != "layout" { lint_bounds(n, kind, mut index) }
-        if linked && n.get("id").is_some() {
+        if linked && at.id.is_some() {
             let value = lint_str(n, "id")
             if value.len() <= 64 { index.names.insert("sheet/${index.sheet}/${std.text.ascii_lower_str(value)}", "") }
         }

@@ -5,7 +5,7 @@ import { fieldBatch } from "./fields.mjs";
 import { writeDwg } from "../src/write/dwg/writer.ts";
 import { isString } from "../src/guards.ts";
 import { fromJSON } from "../src/json.ts";
-import { drawingBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, drawingLimit } from "./dwg-snapshot.mjs";
 
 const limit = 2_000_000_000;
 
@@ -65,8 +65,8 @@ export function buildContainer(sections, call) {
 
 // The whole file from a drawing's JSON, or nothing where Blood leaves the drawing to the
 // standard writer: one that fails a check, or that it cannot check or write.
-function nativeDWG(json, call) {
-  if (!originalFaces()) return;
+export function nativeDWG(json, call) {
+  if (json.length > drawingLimit || !originalFaces()) return;
   const capacity = Math.min(limit, 4 * json.length + 1_048_576);
   const file = call("tsdraft_dwg", json, capacity, true);
 
@@ -88,7 +88,7 @@ function standardDWG(drawing, call) {
 }
 
 export function toDWG(drawing, call) {
-  const json = drawingBytes(drawing);
+  const json = drawingBytes(drawing, { checkSharedSplines: true });
 
   return (json && nativeDWG(json, call)) ?? standardDWG(drawing, call);
 }
@@ -98,7 +98,7 @@ export function dwgJSON(json, call) {
   if (!isString(json)) throw new TypeError("Expected a drawing as a JSON string");
 
   const text =
-    json.length <= 4_194_304 && json.isWellFormed() ? new TextEncoder().encode(json) : undefined;
+    json.length <= drawingLimit && json.isWellFormed() ? new TextEncoder().encode(json) : undefined;
 
   return (text && nativeDWG(text, call)) ?? standardDWG(fromJSON(json), call);
 }

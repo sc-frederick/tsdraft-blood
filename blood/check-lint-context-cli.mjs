@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { lint } from "../src/index.ts";
+import { malformed } from "./check-lint-input.mjs";
 import { lintContextCases } from "./check-lint-context.mjs";
 import { lintContext } from "./lint-context.mjs";
 
@@ -45,6 +46,31 @@ try {
     count++;
   });
   console.log("Contextual lint agrees on " + count + " cases");
+
+  let malformedCount = 0;
+
+  for (const sample of malformed()) {
+    const input = JSON.stringify(sample);
+    const run = spawnSync(binary, ["lint", "-"], { input, encoding: "utf8" });
+    assert.equal(run.status, 1, input);
+    assert.equal(run.stderr, "", input);
+    assert.deepEqual(JSON.parse(run.stdout), lint(JSON.parse(input)), input);
+    malformedCount++;
+  }
+
+  for (const [command, input] of [
+    ["lint", "([{"],
+    ["check", "null"],
+    ["shape", "{}"],
+    ["write", "{}"],
+  ]) {
+    const run = spawnSync(binary, [command, "-"], { input, encoding: "utf8" });
+    assert.equal(run.status, 1, command);
+    assert.equal(run.stdout, "", command);
+    assert.match(run.stderr, /^tsdraft-blood:/);
+  }
+
+  console.log("Standalone lint diagnosed " + malformedCount + " malformed drawings.");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

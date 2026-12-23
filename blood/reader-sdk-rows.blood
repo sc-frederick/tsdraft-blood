@@ -1,0 +1,115 @@
+// Execute the same copy commands as the live revision kit, but construct
+// detached format-0 entities. No mutation until every copy has succeeded.
+namespace tsdraft
+
+priv fn sdk_copy_shape(command: std.json.DocNode, read: std.json.DocNode) -> str fails { DrawingError } {
+    if command.get("problem") is .Some(p) { fail drawing_error(p.as_str() ?? "Invalid row") }
+    let method = cad_str(command,"method")
+    let layer = cad_str(command,"layer")
+    let args = cad_field(command,"args")
+    if args.len() < 2 { fail drawing_error("Missing schedule arguments") }
+    let options = args.at(args.len()-1) ?? fail drawing_error("Missing copy options")
+    let first = args.at(0) ?? fail drawing_error("Missing copy origin")
+    let raw = ""
+    if method == "text" || method == "paragraph" || method == "polyline" {
+        let request = DxJson {}
+        request.text("op",method)
+        request.text("layer",layer)
+        request.text("dxf","R2018")
+        let values: Vec<str> = []
+        for i in 0..args.len()-1 { values.push(standard_raw(args.at(i) ?? args)) }
+        request.array("args",values)
+        request.put("options",standard_raw(options))
+        let style = cad_str(options,"style")
+        if !style.is_empty() && author_key(style) != "standard" {
+            let source = sdk_named(cad_field(read,"textStyles"),"textStyles",style)?
+            let named = DxJson {}
+            named.text("name",cad_str(source,"name"))
+            named.text("font",cad_str(source,"font"))
+            eb_copy(mut named,source,"widthFactor")
+            if source.get("oblique").is_some() { named.num("obliqueAngle",cad_num(source,"oblique")) }
+            request.put("textStyle",named.json())
+        }
+        let doc = read_json(request.json())?
+        raw = if method == "polyline" { ab_path(doc.root())? } else { ab_text(doc.root())? }
+    } else {
+        let d = DrawingBuilder { units:"in", dxf:"R2018", scale:"1", current:layer }
+        let origin = sdk_xy(first)
+        match method {
+            "line" => d.line(origin,sdk_xy(args.at(1) ?? args))?,
+            "circle" => d.circle(origin,cad_at(args,1))?,
+            "arc" => d.arc(origin,cad_at(args,1),cad_at(args,2),cad_at(args,3))?,
+            "ellipse" => d.ellipse(origin,sdk_xy(args.at(1) ?? args),cad_at(args,2))?,
+            _ => fail drawing_error("Unsupported schedule copy $method")
+        }
+        raw = d.model[0].clone()
+    }
+    let pen = DxJson {}
+    for field in ["color","transparency","linetype","lineweight","linetypeScale"] {
+        eb_copy(mut pen,options,field)
+    }
+    if pen.fields.is_empty() { return raw }
+    "${raw[0..raw.len()-1]},${pen.fields}}"
+}
+
+priv fn sdk_space(e: EditBuilder, layout: str) -> str fails { DrawingError } {
+    if layout.is_empty() {
+        if e.units.is_empty() { fail drawing_error("Specify supported model units before adding entities") }
+        return ""
+    }
+    e.sheets.get_cloned(author_record_key("layouts",layout)) ?? fail drawing_error("No matching layout for additions")
+}
+
+priv fn sdk_row_plan(mut e: EditBuilder, raw: str, revision: bool) fails { DrawingError } {
+    let doc = read_document(raw)?
+    let plan = doc.root()
+    let items = cad_field(plan,"statements")
+    let copies = cad_field(plan,"copies")
+    if e.statements.len()+items.len() > 100000 || e.extra.items+copies.len() > EDIT_ADDITIONS {
+        fail drawing_error("Too many schedule statements or additions")
+    }
+    let handles = e.handles
+    let size = e.size
+    let statements: Vec<str> = []
+    let problems: Vec<str> = []
+    let it = items.elems()
+    while it.next(items) is .Some(s) {
+        edit_statement(s,e.statements.len()+statements.len(),mut handles,mut problems)
+        if !problems.is_empty() { fail drawing_error(problems[0]) }
+        size += s.raw_bytes().len()+1
+        statements.push(standard_raw(s))
+    }
+    let additions: Vec<str> = []
+    let scan = copies.elems()
+    while scan.next(copies) is .Some(c) {
+        let entity = sdk_copy_shape(c,e.snapshot.root())?
+        size += entity.len()+1
+        if size > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+        additions.push(move entity)
+    }
+    if !additions.is_empty() || revision {
+        let layout = sdk_space(e,cad_str(plan,"space",cad_str(plan,"layout")))?
+        let list = edit_document(dx_array(additions))?
+        let first = sdk_space_count(e.extra,layout)
+        let places: Vec<str> = []
+        if revision {
+            let prefix = if layout.is_empty() { "@model/" } else { "@layout/$layout/" }
+            for i in 0..additions.len() {
+                let place = std.json.encode("$prefix${first+i}")
+                size += place.len()+1
+                places.push(move place)
+            }
+        }
+        if size > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+        sdk_append(mut e.extra,layout,list.root())
+        e.extra.active = true
+        e.extra.items += additions.len()
+        for place in places { e.rev.places.push(place.clone()) }
+    } else if size > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
+    for s in statements {
+        if revision { e.rev.indices.push("${e.statements.len()}") }
+        e.statements.push(s.clone())
+    }
+    e.handles = handles
+    e.size = size
+}

@@ -8,7 +8,9 @@ import type {
   WorkbookAnswer,
   WorkbookFrame,
 } from "tsdraft";
-import { realPath } from "./xref-file.ts";
+import { workbookKey } from "./workbook-key.ts";
+
+export { workbookKey };
 
 /** One appearance of a workbook. Its drawing may be attached several times. */
 export interface WorkbookView extends WorkbookFrame {
@@ -74,10 +76,6 @@ export type WorkbookReview = WorkbookView & {
     | { readonly status: "unanswered" | "unchanged" }
     | { readonly status: "stale"; readonly note: string; readonly png: string }
   );
-
-export function workbookKey(frame: WorkbookFrame): string {
-  return realPath(frame.file) + "\0" + frame.handle.toUpperCase().replace(/^0+(?=.)/, "");
-}
 
 /** The frame as shown on one of the job's sheets, including any crop the job asked for. */
 export interface WorkbookPicture extends WorkbookView {

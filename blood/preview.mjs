@@ -53,6 +53,10 @@ function reconcile(before, after, links) {
 
   if (Array.isArray(before)) return after;
 
+  // An in-place replacement keeps its handle, but both the new entity
+  // and the recounted definition are distinct records even if equal.
+  if (isString(after.handle) && links.fresh.has(after.handle)) return after;
+
   for (const key of Object.keys(after)) {
     if (!Object.hasOwn(before, key)) {
       changed = true;
@@ -137,7 +141,7 @@ function partial(full, drawn, additions, name) {
 }
 
 function resultOf(data, read, edit) {
-  const { origins, rows, ...preview } = JSON.parse(decoder.decode(data));
+  const { origins, rows, fresh, ...preview } = JSON.parse(decoder.decode(data));
 
   for (const key of sets) preview[key] = new Set(preview[key]);
   const attributes = new Map();
@@ -147,7 +151,12 @@ function resultOf(data, read, edit) {
       attributes.set(canonicalHandle(step.handle), undefined);
   }
 
-  const links = { attributes, origins: new Map(Object.entries(origins ?? {})) };
+  const links = {
+    attributes,
+    fresh: new Set(fresh),
+    origins: new Map(Object.entries(origins ?? {})),
+  };
+
   let edited = reconcile(read, preview.edited, links);
   preview.edited = edited;
 

@@ -155,7 +155,6 @@ await compare(
 for (const input of [
   "",
   "AutoCAD Binary DXF\r\n",
-  "0\nEOF\n",
   "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n" + end,
   "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n" + end,
   "0\nSECTION\n2\nOBJECTS\n0\nFIELD\n" + end,
@@ -163,7 +162,6 @@ for (const input of [
   start + "0\nHATCH\n91\n1000000000\n" + end,
   start + "0\nACAD_TABLE\n100\nAcDbTable\n91\n1000000000\n92\n1000000000\n" + end,
   start + "0\nLINE\n10\n",
-  start + "0\nLINE\n10\nNaN\n" + end,
   start + "0\nINSERT\n66\n1\n" + end,
   start + "0\nPOLYLINE\n" + end,
   start + "0\nVERTEX\n" + end,

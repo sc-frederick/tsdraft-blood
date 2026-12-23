@@ -1,4 +1,4 @@
-// Whole-buffer AC1032 import for canonical tsdraft files. Resolve references
+// Whole-buffer DWG import, AC1015 through AC1032. Resolve references
 // after decoding every record, then follow the block table's ownership lists.
 // Share the JSON, space and layer builders with the standalone DXF reader.
 namespace tsdraft
@@ -138,6 +138,7 @@ priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
     for child in r.list("ownedEntities") {
         let before=space.entities.len()
         let i = d.claim(db,child.x)?
+        if db.hidden.contains(i) { continue }
         dw_entity(mut d,db,db.records[i],mut space,block,paper)?
         if ordered && space.entities.len()>before { retained.push(dw_handle(child.x)) }
     }
@@ -164,8 +165,13 @@ priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
 
 priv fn dw_read_part(input:[u8],move part:ReadPart) -> str fails { DrawingError } {
     if input.len() > 67108864 { fail drawing_error("DWG exceeds 64 MiB input limit") }
-    let .Some(c) = dwg_read_bounded(input,134217728,262144) else { fail drawing_error("Expected a complete AC1032 DWG container") }
-    let db = dw_database(c,input.len(),true,part.geometry && (part.ole_objects || part.ole_pictures))?
+    let version=legacy_version(input)?
+    let c=match version {
+        15 => legacy_2000(input)?,
+        21 => legacy_2007(input)?,
+        _ => dwg_read_bounded(input,134217728,262144,true) ?? fail drawing_error("Expected a complete DWG container"),
+    }
+    let db = dw_database(c,input.len(),true,part.geometry && (part.ole_objects || part.ole_pictures),version)?
     dw_read_database(input,db,move part)?
 }
 
@@ -177,8 +183,11 @@ priv fn dw_read_database(input:[u8],db:DwDb,move part:ReadPart) -> str fails { D
     o.num("format",1.0)
     o.text("sha256",std.enc.hex_str_in(std.crypto.sha256(input),.Lower))
     o.num("bytes",input.len().to_f64())
-    o.text("version","AC1032")
-    o.text("encoding","utf-16le")
+    o.text("version","AC10${db.version}")
+    if db.version<21 {
+        if db.ansi { o.text("codepage","ANSI_1252") }
+        o.text("encoding","windows-1252")
+    } else { o.text("encoding","utf-16le") }
     o.text("fileFormat","dwg")
     o.put("header",dw_header(db)?)
     let kinds = ["LAYER","LTYPE","STYLE","DIMSTYLE","MLEADERSTYLE","TABLESTYLE","IMAGEDEF","PDFDEFINITION"]
@@ -258,7 +267,14 @@ priv fn dw_read_database(input:[u8],db:DwDb,move part:ReadPart) -> str fails { D
     if !d.active.is_empty() { o.put("opensAt",d.active) }
     o.put("edits",dw_edits(db)?)
     dx_finish_fields(mut o,mut d.fields,d.field_index)
-    o.put("unread","{\"entities\":{},\"objects\":{},\"malformed\":{}}")
+    let warnings=db.page_warnings+db.record_warnings
+    if d.part.active { warnings+=db.record_warnings }
+    let malformed=DxJson {}
+    if warnings>0 {
+        let page=std.bytes.load_u16_le(input,19)
+        malformed.num("text in code page $page, read as ANSI_1252",warnings.to_f64())
+    }
+    o.put("unread","{\"entities\":{},\"objects\":${dw_unread_objects(d,db)},\"malformed\":${malformed.json()}}")
     if o.fields.len()+2 > 67108864 { fail drawing_error("DWG read exceeds 64 MiB output limit") }
     o.json()
 }
@@ -299,10 +315,18 @@ test "DWG import rejects missing drawing sections and leaves output intact" {
 }
 
 test "DWG dimension overrides reject truncated pairs and preserve typed values" {
-    let data = [2u8,0,70,23,1,70,2,0,2,1]
+    let data = b"\x00\x06\x1e\x00DSTYLE\x02\x00\x46\x17\x01\x46\x02\x00\x02\x01"
     let e = DwValue {}
-    for i in 0..data.len() { assert (try dw_overrides(data[0..i],mut e)).is_err() }
-    dw_overrides(data,mut e)?
+    let unknown=0u64
+    for i in 0..data.len() {
+        // Complete prefixes are valid. A lone code has no override value.
+        if i==0 || i==10 || i==12 || i==15 || i==18 { continue }
+        assert (try dw_overrides(data[0..i],18,true,mut e,mut unknown)).is_err()
+    }
+    dw_overrides(data[0..15],18,true,mut e,mut unknown)?
+    assert e.children.is_empty()
+    dw_overrides(data,18,true,mut e,mut unknown)?
+    assert unknown==0
     assert e.n("textMove")==2.0
     assert e.children.len()==1
 }

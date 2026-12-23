@@ -38,17 +38,28 @@ priv struct LintAt {
     priv item: Option<str> = .None,
 }
 
+// The most bytes of report. A drawing names a layer or a tag once and can
+// draw a finding from each use, so the report outgrows the drawing.
+priv const LINT_REPORT: u64 = 33554432
+
 priv struct LintLog {
     priv complete: bool = true,
+    // Whether the drawing comes with no check of its shape before this one.
+    priv unchecked: bool = false,
     priv diagnostics: Vec<LintDiagnostic>,
-    priv left: u64 = 4194304,
+    // The bytes of report it may still hold.
+    priv left: u64 = LINT_REPORT,
+}
+
+priv fn lint_encoded(text: Option<str>) -> u64 {
+    if text is .Some(s) { std.json.encode(s).len() } else { 0 }
 }
 
 priv fn lint_report(mut log: LintLog, at: LintAt, rule: str, severity: str, problem: str) {
     if problem.is_empty() || !log.complete { return }
     let message = "${at.prefix}$problem"
-    let id_len = if at.id is .Some(id) { id.len() } else { 0 }
-    let cost = 256 + message.len() * 3 + 6 * id_len
+    let cost = 256 + std.json.encode(message).len() + std.json.encode(at.name).len() +
+        lint_encoded(at.id) + lint_encoded(at.item) + lint_encoded(at.attribute)
     if cost > log.left {
         log.complete = false
         return
@@ -115,7 +126,9 @@ priv struct LintIndex {
     priv units: str,
     priv sheet: u64 = 0,
     priv names: std.BTreeMap<str, str>,
-    priv handles: std.BTreeMap<u64, str>,
+    priv handles: std.BTreeMap<u64, u64>,
+    priv claims: Vec<str> = [],
+    priv tagged: Vec<LintTagged> = [],
     priv blocks: Vec<str>,
     priv bases: Vec<LintPoint>,
     priv boxes: Vec<Option<LintBox>>,
@@ -126,9 +139,13 @@ priv struct LintIndex {
     priv ids: std.BTreeMap<str, u64>,
     priv bounds: Option<LintBox> = .None,
     priv uncertain: bool = false,
+    // What the boxes of the entities each block holds cost.
     priv extent_cost: Vec<u64>,
-    priv attribute_cost: Vec<u64> = [],
+    priv tolls: Vec<LintToll> = [],
+    // How many blocks a walk of each block enters, or 0 through a cycle.
+    priv counts: Vec<u64> = [],
     priv placed: Vec<LintPlacement>,
+    // Where the checks stopped, in the words of the warning.
     priv stopped: str = "",
     priv edges: Vec<Vec<u64>>,
     priv xrefs: Vec<str>,
@@ -140,7 +157,55 @@ priv struct LintIndex {
     priv leader_blocks: Vec<LintLeaderBlock>,
     priv leader_scales: std.BTreeMap<str, f64>,
     priv dims: std.BTreeMap<str, LintDimStyle>,
+    priv fittings: Vec<LintFitting> = [],
+    // The work left, of `most` for a whole drawing.
     priv budget: u64 = 100000,
+    priv most: u64 = 0,
+    // Work of the reference that is only bounded here, not taken off the budget.
+    priv loose: u64 = 0,
+    // The long texts the checks have read, and the notes the boxes have laid out.
+    priv texts: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv notes: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv long_notes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv made: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv settings: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv laid: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
+    // The last settings each note with a mask was laid out in.
+    priv masked: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+    // How many long texts took the place of another.
+    priv clashes: u64 = 0,
+    // The characters of the notes put together, and of those that are sure to be paid for.
+    priv composed: u64 = 0,
+    priv ahead: u64 = 0,
+    // What the entities of each block lay out.
+    priv block_notes: Vec<Vec<LintLaid>> = [],
+    // The tables of no problem, and the boxes of the blocks in their cells: those that fit them
+    // to a cell here, and those the boxes of the drawing make. A table in a block is refused, so
+    // its blocks are only bounded.
+    priv sound_tables: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
+    priv fitted: LintSymbols = LintSymbols {},
+    priv celled: LintSymbols = LintSymbols {},
+    priv symbol_spaces: Vec<CadSpace> = [],
+    priv unsound: bool = false,
+    // Whether a block in a cell nests past the walks, or holds itself.
+    priv deep_symbol: bool = false,
+    // Whether an insert of some block can cost the boxes anything.
+    priv costly: bool = false,
+    priv boxed: bool = false,
+    // The budget the boxes began with.
+    priv spare: u64 = 0,
+}
+
+/// Takes the cost of a step off the budget, and says whether there was room for it. The first
+/// step without room ends the checks of the drawing's entities, as it ends the reference's.
+priv fn lint_spend(mut index: LintIndex, cost: u64, at: LintAt, mut log: LintLog) -> bool {
+    if !index.stopped.is_empty() { return false }
+    if cost <= index.budget { index.budget -= cost; return true }
+    // One record checked by itself has no drawing to warn of.
+    if index.most == 0 { log.complete = false; return false }
+    index.stopped = at.prefix[0..at.prefix.len() - 2].clone()
+    if at.field.is_empty() { index.stopped.push(" of model space") }
+    false
 }
 
 priv fn lint_str(n: std.json.DocNode, field: str) -> str {
@@ -188,7 +253,7 @@ priv fn lint_int(x: f64, low: f64, high: f64) -> bool {
 /// supported, or walks whose repeated work might exhaust the reference cap.
 /// `r2018` checks an R12 drawing for a DWG, which has every kind of entity.
 pub fn lint_model(doc: std.json.Doc, r2018: bool = false) -> LintResult {
-    if doc.is_empty() || doc.raw().len > 4194304 || !validate_model(doc).is_empty() {
+    if doc.is_empty() || doc.raw().len > DRAWING_BYTES || !validate_model(doc).is_empty() {
         return LintResult { complete: false, diagnostics: [] }
     }
     lint_decoded(doc, r2018)
@@ -196,15 +261,17 @@ pub fn lint_model(doc: std.json.Doc, r2018: bool = false) -> LintResult {
 
 // Private to the engine. decode_model already checked every field and list
 // in this exact immutable document, so the CLI can start with drawing rules.
-priv fn lint_decoded(doc: std.json.Doc, r2018: bool = false, context: Option<std.json.DocNode> = .None) -> LintResult {
-    if doc.raw().len > 4194304 { return LintResult { complete: false, diagnostics: [] } }
+priv fn lint_decoded(doc: std.json.Doc, r2018: bool = false, context: Option<std.json.DocNode> = .None, unchecked: bool = false) -> LintResult {
+    if doc.raw().len > DRAWING_BYTES { return LintResult { complete: false, diagnostics: [] } }
     let root = doc.root()
-    let log = LintLog { diagnostics: [] }
-    let index = LintIndex { r12: !r2018 && lint_str(root, "dxf") == "R12", units: lint_str(root, "units"),
+    let log = LintLog { unchecked, diagnostics: [] }
+    let most = walk_limit(root)
+    let index = LintIndex { most, budget: most, r12: !r2018 && lint_str(root, "dxf") == "R12", units: lint_str(root, "units"),
         names: std.BTreeMap.new(), handles: std.BTreeMap.new(), blocks: [], bases: [], boxes: [], fit_bounds: [], definitions: [], style_factors: std.BTreeMap.new(), tags: [], ids: std.BTreeMap.new(), extent_cost: [], placed: [], edges: [], xrefs: [], patterns: std.BTreeMap.new(), table_styles: std.BTreeMap.new(), marks: [], leader_blocks: [], leader_scales: std.BTreeMap.new(), dims: std.BTreeMap.new() }
     if context is .Some(options) { lint_other_sheets(options, mut index, mut log) }
     lint_tables(root, mut index, mut log)
     if log.complete { lint_spaces(root, mut index, mut log) }
+    if log.complete { lint_settled(root, index, mut log) }
     if log.complete { lint_shape_warnings(index, context, mut log) }
     if log.complete && !index.stopped.is_empty() {
         lint_warn(mut log,LintAt {},"check-capped","lint stopped repeating its checks of each insert, each dimension, each block of a cycle and each list that many places share at ${index.stopped}; a problem past there may be unreported, so toDXF refuses the drawing")
@@ -214,12 +281,11 @@ priv fn lint_decoded(doc: std.json.Doc, r2018: bool = false, context: Option<std
 
 @export("tsdraft_lint")
 pub fn tsdraft_lint(data: [u8], mut out: [u8]) -> u32 {
-    if data.len > 4194304 { return 0 }
+    if data.len > DRAWING_BYTES { return 0 }
     let text = std.text.from_utf8_slice(data) ?? return 0
     let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) ?? return 0
     let result = lint_model(doc)
     if !result.complete { return 0 }
     let json = lint_json(result)
-    if json.len() > out.len { return 0 }
-    std.slice.copy_bytes(mut out, json).to_u32()
+    export_bytes(json, mut out)
 }

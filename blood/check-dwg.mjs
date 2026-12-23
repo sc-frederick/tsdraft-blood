@@ -314,7 +314,8 @@ function checkOptions() {
   assert.equal(drawingBytes(plain(), { limit: exact }).length, exact);
   assert.equal(drawingBytes(plain(), { limit: exact - 1 }), undefined);
   const long = plain({ xrefs: [{ name: "a", path: "x".repeat(5 * 1024 * 1024) }] });
-  assert.equal(drawingBytes(long), undefined);
+  assert.equal(drawingBytes(long, { limit: 4 * 1024 * 1024 }), undefined);
+  assert.equal(text(drawingBytes(long)), JSON.stringify(long));
   assert.equal(text(drawingBytes(long, { limit: 8 * 1024 * 1024 })), JSON.stringify(long));
 
   const nested = {

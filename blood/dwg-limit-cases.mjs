@@ -89,9 +89,15 @@ function paragraphs() {
 }
 
 export function limitCases() {
+  const tagged = { name: "B0", entities: outline, attributes: [tag()] };
+
   return {
     "inserts past the walks": walked(),
     "inserts past the extents alone": drawn(),
+    "attributes past the walks of the checks": base({
+      blocks: doubled(27, tagged),
+      entities: [insert("B26", [0, 0])],
+    }),
     "paragraphs of great size": paragraphs(),
   };
 }
@@ -100,13 +106,7 @@ export function limitCases() {
 export function declinedCases() {
   const value = Array.from({ length: 65 }, (_, i) => `\\Q${i};A`).join("");
 
-  const tagged = { name: "B0", entities: outline, attributes: [tag()] };
-
   return {
-    "attributes past the walks of the checks": base({
-      blocks: doubled(27, tagged),
-      entities: [insert("B26", [0, 0])],
-    }),
     "a paragraph of many angles": base({
       entities: [{ kind: "paragraph", layer: "0", at: [0, 0], rotation: 0, height: 1, value }],
     }),

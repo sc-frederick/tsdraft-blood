@@ -41,6 +41,7 @@ import { checkBrief } from "./check-brief.mjs";
 import { checkCliPlan } from "./check-cli-plan.mjs";
 import { checkRevisionKit } from "./check-revision-kit.mjs";
 import { checkCliFonts } from "./check-cli-fonts.mjs";
+import { checkCliWorkbook } from "./check-cli-workbook.mjs";
 import { checkStandard } from "./check-standard-api.mjs";
 import { checkDWG } from "./check-dwg.mjs";
 import { checkOutput } from "./check-output.mjs";
@@ -61,6 +62,8 @@ import { checkEditDXF } from "./check-edit-dxf.mjs";
 import { checkQuick } from "./check-quick.mjs";
 import { checkDXFRead } from "./check-dxf-read.mjs";
 import { checkSVGParser } from "./check-svg-parser.mjs";
+import { checkLintFields } from "./check-lint-fields.mjs";
+import { checkLintInput } from "./check-lint-input.mjs";
 import { checkLintContext } from "./check-lint-context.mjs";
 import { checkLint } from "./check-lint.mjs";
 import { checkModel } from "./check-model.mjs";
@@ -95,6 +98,7 @@ async function checkedEngine(call) {
   checkOutput(call);
   checkDWG(call);
   checkStandard(call);
+  checkCliWorkbook(call);
   await checkCliFonts(call);
   checkRevisionKit(call);
   checkCliPlan(call);
@@ -117,6 +121,8 @@ async function checkedEngine(call) {
   checkFontAPI(call);
   checkPartAPI(call);
   await checkReachAPI(call);
+  checkLintInput(call);
+  checkLintFields(call);
   checkLintContext(call);
   await checkEditAudit(call);
   await checkQuestions(call);
@@ -161,6 +167,8 @@ async function checkedEngine(call) {
   assert.deepEqual(built, [129], "edits must use the registered builder");
   assert.deepEqual(edit, reference.editDrawing(header, revise).build(read));
 
+  checkDXFR12(engine, call);
+
   return engine;
 }
 
@@ -185,7 +193,6 @@ for (const engine of engines) {
   checkGeometry(engine);
   checkMeasure(engine);
   checkDecode(engine);
-  checkDXFR12(engine);
   checkParagraph(engine);
   checkParagraphLayout(engine);
 

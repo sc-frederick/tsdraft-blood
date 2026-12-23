@@ -11,20 +11,32 @@ priv struct ModelField {
     priv name: str,
     priv check: ModelCheck,
     priv lists: u64,
+    priv ruled: bool = false,
+    priv table: bool = false,
 }
 
 /// Parse UTF-8 JSON and check its complete format-0 shape. The document borrows text.
 pub fn decode_model(text: str) -> std.json.Doc from { text } fails { ModelError } {
+    model_document(text,true)?
+}
+
+// The lint command alone can use the parsed document before checking its shape.
+priv fn model_document(text: str, strict: bool) -> std.json.Doc from { text } fails { ModelError } {
     let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) catch {
         std.json.Bad { at, expected, .. } => {
             fail ModelError { syntax: true, problems: ["The JSON cannot be parsed: expected $expected at byte $at"] }
         }
     }
-    let problems = validate_model(doc)
-    if !problems.is_empty() { fail ModelError { problems: move problems } }
+    if strict {
+        let problems = validate_model(doc)
+        if !problems.is_empty() { fail ModelError { problems: move problems } }
+    }
     doc
 }
 
+// Bound the source independently from the diagnostic text it can produce.
+// Keep DRAWING_BYTES in sync with drawingLimit in dwg-snapshot.mjs.
+priv const DRAWING_BYTES: u64 = 16 * 1024 * 1024
 priv const MODEL_LIMIT: u64 = 4194304
 priv const MODEL_STOP: str = "Drawing validation stopped because the format diagnostics exceed 4 MiB. Fix the reported problems and try again"
 
@@ -50,9 +62,13 @@ priv struct ModelProblems {
     priv remaining: u64,
     priv overflow: bool = false,
     priv probing: bool = false,
+    priv mode: ModelMode = .Full,
+    priv unsupported: bool = false,
+    priv scope: ModelCheck = .Drawing,
+    priv extra: Vec<str> = [],
 }
 
-priv fn ModelProblems.push(mut problems: ModelProblems, move message: str) {
+priv fn model_problem(mut problems: ModelProblems, move message: str) {
     if problems.probing || problems.overflow || message.len() > problems.remaining {
         problems.overflow = true
         return
@@ -63,19 +79,24 @@ priv fn ModelProblems.push(mut problems: ModelProblems, move message: str) {
 
 priv fn model_validate(doc: std.json.Doc, mut problems: ModelProblems) {
     if doc.is_empty() || !doc.root().is_object() {
-        problems.push("The drawing $MODEL_PLAIN")
+        model_problem(mut problems,"The drawing $MODEL_PLAIN")
         return
     }
     let root = doc.root()
+    model_format(root,mut problems)
+    if problems.overflow || !problems.messages.is_empty() { return }
+    model_record(root, "", .Drawing, mut problems)
+}
+
+priv fn model_format(root: std.json.DocNode, mut problems: ModelProblems) {
     let .Some(version) = root.get("format") else {
-        problems.push("The drawing has no format version. A Drawing has format: 0")
+        model_problem(mut problems,"The drawing has no format version. A Drawing has format: 0")
         return
     }
     if (version.as_f64() ?? 1.0).to_bits() != 0 {
-        problems.push("Unknown Drawing format ${model_shown(version)}. This version of tsdraft reads format 0")
+        model_problem(mut problems,"Unknown Drawing format ${model_shown(version)}. This version of tsdraft reads format 0")
         return
     }
-    model_record(root, "", .Drawing, mut problems)
 }
 
 // Keep JS's spelling of numbers in unknown-kind and unknown-format messages.
@@ -126,7 +147,7 @@ priv fn model_tuple(n: std.json.DocNode, size: u64) -> bool {
 priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64, mut problems: ModelProblems) {
     if lists > 0 {
         if !n.is_array() {
-            problems.push("$at must be an array")
+            model_problem(mut problems,"$at must be an array")
             return
         }
         let items = n.elems()
@@ -141,31 +162,31 @@ priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64,
     }
     match check {
         .Left => {},
-        .String => if !n.is_str() { problems.push("$at must be a string") },
+        .String => if !n.is_str() { model_problem(mut problems,"$at must be a string") },
         .Number | .NumberOrName => {
             if !(check == .NumberOrName && n.is_str()) && n.as_f64().is_none() {
-                problems.push("$at must be a number")
+                model_problem(mut problems,"$at must be a number")
             }
         },
-        .Boolean => if !n.is_bool() { problems.push("$at must be true or false") },
-        .Point => if !model_tuple(n, 2) { problems.push("$at must be a point, [x, y]") },
-        .Scale => if !model_tuple(n, 2) { problems.push("$at must be a scale along each axis, [x, y]") },
+        .Boolean => if !n.is_bool() { model_problem(mut problems,"$at must be true or false") },
+        .Point => if !model_tuple(n, 2) { model_problem(mut problems,"$at must be a point, [x, y]") },
+        .Scale => if !model_tuple(n, 2) { model_problem(mut problems,"$at must be a scale along each axis, [x, y]") },
         .SideWidths => if !model_tuple(n, 2) {
-            problems.push("$at must be the widths at a side's start and end, [start, end]")
+            model_problem(mut problems,"$at must be the widths at a side's start and end, [start, end]")
         },
         .Rect | .RectOrName => {
             if !(check == .RectOrName && n.is_str()) && !model_tuple(n, 4) {
-                problems.push("$at must be a rectangle, [x0, y0, x1, y1]")
+                model_problem(mut problems,"$at must be a rectangle, [x0, y0, x1, y1]")
             }
         },
         .EntityColor => {
             if n.is_number() || n.is_str() { return }
             if n.is_array() && n.len() == 3 { model_check(n, at, .Number, 1, mut problems) }
-            else { problems.push("$at must be a number, a string or a list of three numbers") }
+            else { model_problem(mut problems,"$at must be a number, a string or a list of three numbers") }
         },
         .Dxf => {
             let s = n.as_str() ?? ""
-            if s != "R12" && s != "R2018" { problems.push("$at must be \"R12\" or \"R2018\"") }
+            if s != "R12" && s != "R2018" { model_problem(mut problems,"$at must be \"R12\" or \"R2018\"") }
         },
         _ => model_object(n, at, check, mut problems),
     }
@@ -173,7 +194,7 @@ priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64,
 
 priv fn model_object(n: std.json.DocNode, at: str, check: ModelCheck, mut problems: ModelProblems) {
     if !n.is_object() {
-        problems.push("$at $MODEL_PLAIN")
+        model_problem(mut problems,"$at $MODEL_PLAIN")
         return
     }
     let kind = check
@@ -184,7 +205,7 @@ priv fn model_object(n: std.json.DocNode, at: str, check: ModelCheck, mut proble
         }
         if kind == .Entity {
             let value = if named is .Some(v) { model_shown(v) } else { "undefined" }
-            problems.push("$at: unknown entity kind $value. An entity's kind is $MODEL_KINDS")
+            model_problem(mut problems,"$at: unknown entity kind $value. An entity's kind is $MODEL_KINDS")
             return
         }
     }
@@ -194,7 +215,7 @@ priv fn model_object(n: std.json.DocNode, at: str, check: ModelCheck, mut proble
     if kind == .Mark {
         if n.get("glyph").is_some() { kind = .LinetypeGlyph }
         else if n.get("shape").is_some() && n.get("text").is_none() {
-            problems.push("$at: \"shape\" is now \"glyph\"")
+            model_problem(mut problems,"$at: \"shape\" is now \"glyph\"")
             return
         } else { kind = .LinetypeText }
     }
@@ -306,6 +327,10 @@ priv fn model_simple(n: std.json.DocNode, fields: [ModelField]) -> bool {
 }
 
 priv fn model_fields(n: std.json.DocNode, at: str, fields: [ModelField], required: u64, xref: bool, mut problems: ModelProblems) {
+    if problems.mode == .Walk || problems.mode == .Typed {
+        model_lint_fields(n,at,fields,required,mut problems)
+        return
+    }
     if problems.probing {
         model_probe(n, fields, required, mut problems)
         return
@@ -313,12 +338,12 @@ priv fn model_fields(n: std.json.DocNode, at: str, fields: [ModelField], require
     let label = if at.is_empty() { "The drawing" } else { at.clone() }
     if xref {
         for i in 0..MODEL_REFUSED.len() {
-            if n.get(MODEL_REFUSED[i]).is_some() { problems.push("$at: ${MODEL_REFUSALS[i]}") }
+            if n.get(MODEL_REFUSED[i]).is_some() { model_problem(mut problems,"$at: ${MODEL_REFUSALS[i]}") }
         }
     }
     for i in 0..required {
         if n.get(fields[i].name).is_none() {
-            problems.push("$label: the field \"${fields[i].name}\" is missing")
+            model_problem(mut problems,"$label: the field \"${fields[i].name}\" is missing")
         }
     }
     // Usual case: each key is a known field used once. Walk directly, with
@@ -351,7 +376,7 @@ priv fn model_fields(n: std.json.DocNode, at: str, fields: [ModelField], require
             }
         } else {
             let hint = model_hint(key, fields)
-            problems.push("$label: unknown field ${std.json.encode(key)}$hint")
+            model_problem(mut problems,"$label: unknown field ${std.json.encode(key)}$hint")
         }
     }
 }

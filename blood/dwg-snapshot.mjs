@@ -4,6 +4,7 @@
 // written. The caller hands every other drawing to the standard function unchanged.
 import { fileOutsideText } from "../src/dimensions.ts";
 import { isBoolean, isNumber, isObjectOrArray, isString } from "../src/guards.ts";
+import { lintWithin } from "../src/lint.ts";
 import { textFontOf } from "../src/text-font.ts";
 
 const { getOwnPropertyDescriptor, getPrototypeOf, ownKeys } = Reflect;
@@ -12,14 +13,15 @@ const { getOwnPropertyDescriptor, getPrototypeOf, ownKeys } = Reflect;
 // identify one, leave its reads to the original consumer. There is no
 // standard browser equivalent, so the adapter has no required import.
 export const isProxy = globalThis.process?.getBuiltinModule?.("util")?.types?.isProxy;
+const { getOwnPropertyNames, getOwnPropertySymbols } = Object;
 const { stringify } = JSON;
 const encoder = new TextEncoder();
 const { isArray } = Array;
 const objects = Object.prototype;
 const arrays = Array.prototype;
 
-// The native checks take no longer JSON.
-const most = 4 * 1024 * 1024;
+// Match DRAWING_BYTES in model.blood. Plain option records retain their own bound.
+export const drawingLimit = 16 * 1024 * 1024;
 const deepest = 32;
 
 // Each level of xrefs is a map and a record above its drawing.
@@ -41,6 +43,39 @@ const standard = new Set([
   "valueOf",
 ]);
 
+// lintWithin and the extents walk charge repeated reads by object
+// identity. JSON would give each use its own list and erase that work.
+const shaft = Symbol("shaft");
+
+const chargeAt = new Map([
+  // FREE in lint and SHARED in extents.
+  ["points", 64],
+  ["bulges", 64],
+  ["widths", 64],
+  ["clip", 64],
+  ["heights", 64],
+  ["loops", 64],
+  ["lines", 64],
+  ["dashes", 64],
+  // Even short lists can change the work budget.
+  ["entities", 1],
+  ["attributes", 1],
+  ["links", 1],
+  ["frozenLayers", 1],
+  ["fitPoints", 1],
+  ["controlPoints", 1],
+  ["knots", 1],
+  ["weights", 1],
+  // Sharing even an empty part can charge the entire table or leader.
+  ["shafts", 0],
+  ["farShafts", 0],
+  [shaft, 0],
+  ["text", 0],
+  ["rows", 0],
+  ["header", 0],
+]);
+
+const splineLists = new Set(["fitPoints", "controlPoints", "knots", "weights"]);
 const declined = Symbol("declined");
 
 // Most requests are small, and clearing a buffer this large takes longer than writing one.
@@ -60,9 +95,25 @@ function held(value, key) {
 function written(
   source,
   depth,
-  { omitUndefined = false, dictionaries = false, limit = most, stats, initial = 65536 },
+  authored,
+  {
+    omitUndefined = false,
+    dictionaries = false,
+    limit = drawingLimit,
+    stats,
+    initial = 65536,
+    checkSharedSplines = false,
+  },
 ) {
   let omitted = 0;
+  let seen;
+  let sharedSpline = false;
+
+  function remember(value) {
+    if (seen.has(value)) throw declined;
+    seen.add(value);
+  }
+
   // A nested call, from a proxy that this host can't tell, finds no spare one.
   const reuse = initial <= 65536 ? spare : undefined;
 
@@ -97,29 +148,34 @@ function written(
   function plain(value) {
     reserve(value.length);
 
-    for (let i = 0; i < value.length; i++) out[at++] = value.charCodeAt(i);
+    let cursor = at;
+
+    for (let i = 0; i < value.length; i++) out[cursor++] = value.charCodeAt(i);
+
+    at = cursor;
   }
 
   function string(value) {
     if (value.length > limit || !value.isWellFormed()) throw declined;
     reserve(value.length + 2);
-    const start = at;
-    out[at++] = 0x22;
+    let cursor = at;
+
+    out[cursor++] = 0x22;
 
     for (let i = 0; i < value.length; i++) {
       const code = value.charCodeAt(i);
 
       if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
-        at = start;
         bytes(encoder.encode(stringify(value)));
 
         return;
       }
 
-      out[at++] = code;
+      out[cursor++] = code;
     }
 
-    out[at++] = 0x22;
+    out[cursor++] = 0x22;
+    at = cursor;
   }
 
   function name(key) {
@@ -127,9 +183,25 @@ function written(
     byte(0x3a);
   }
 
-  function list(value, depth) {
+  function list(value, depth, key) {
     if (getPrototypeOf(value) !== arrays) throw declined;
     const { length } = value;
+
+    let member;
+
+    if (seen && key !== undefined && length >= (chargeAt.get(key) ?? Infinity)) {
+      // Short spline lists count in the extents walk even though the
+      // entity checks and the SVG planner only charge lists of 64 or more.
+      if (checkSharedSplines && isProxy && length < 64 && splineLists.has(key) && seen.has(value)) {
+        sharedSpline = true;
+      } else remember(value);
+
+      // Rows share the header's shape. The cells and individual shafts
+      // can also be shared without their containing list being shared.
+      if (key === "rows") member = "header";
+      else if (key === "header") member = "title";
+      else if (key === "shafts" || key === "farShafts") member = shaft;
+    }
 
     // No holes, and no properties besides the items and the length.
     if (length > limit || ownKeys(value).length !== length + 1) throw declined;
@@ -137,20 +209,33 @@ function written(
 
     for (let i = 0; i < length; i++) {
       if (i > 0) byte(0x2c);
-      write(held(value, i), depth);
+      write(held(value, i), depth, member);
     }
 
     byte(0x5d);
   }
 
-  function record(value, depth) {
+  function record(value, depth, field) {
     const proto = getPrototypeOf(value);
 
     if (proto !== objects && !(dictionaries && proto === null)) throw declined;
     byte(0x7b);
     let more = false;
 
-    for (const key of ownKeys(value)) {
+    // With proxy detection we know that this is an ordinary record. Its
+    // string names (including hidden ones) can use the VM's cached key
+    // list. Still reject every own symbol. Without proxy detection, keep
+    // one ownKeys trap and the original order of descriptor reads.
+    if (isProxy && getOwnPropertySymbols(value).length) throw declined;
+    const keys = isProxy ? getOwnPropertyNames(value) : ownKeys(value);
+
+    if (authored && value === source && keys.includes("entities")) seen = new WeakSet();
+
+    if (seen && (field === "title" || field === "attributes")) remember(value);
+
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+
       if (!isString(key)) throw declined;
       const item = held(value, key);
 
@@ -163,13 +248,13 @@ function written(
       if (more) byte(0x2c);
       more = true;
       name(key);
-      write(item, depth);
+      write(item, depth, key);
     }
 
     byte(0x7d);
   }
 
-  function write(value, depth) {
+  function write(value, depth, key) {
     if (isNumber(value)) {
       // JSON has no NaN or Infinity, and String(-0) has no sign.
       if (!Number.isFinite(value)) throw declined;
@@ -178,12 +263,19 @@ function written(
     else if (isBoolean(value)) plain(String(value));
     else if (value === null) plain("null");
     else if (!isObjectOrArray(value) || depth === 0 || isProxy?.(value)) throw declined;
-    else if (isArray(value)) list(value, depth - 1);
-    else record(value, depth - 1);
+    else if (isArray(value)) list(value, depth - 1, key);
+    else record(value, depth - 1, key);
   }
 
   try {
     write(source, depth);
+
+    // Only model SVG and DWG request this preflight. On the rare shared
+    // path, check the live lists before dropping their identity. The base
+    // lint allowance is at most the writer's or the picture's walk limit.
+    if (sharedSpline && lintWithin(source, {}, 500_000).some((d) => d.rule === "check-capped")) {
+      throw declined;
+    }
 
     if (stats) stats.omitted = omitted;
 
@@ -209,10 +301,10 @@ function attachedXrefs(xrefs) {
   );
 }
 
-function snapshot(source, depth, hidden, options) {
+function snapshot(source, depth, hidden, options, authored = false) {
   try {
     if (!ownKeys(objects).every((key) => standard.has(key))) return undefined;
-    const json = written(source, depth, options);
+    const json = written(source, depth, authored, options);
 
     return hidden(source) ? undefined : json;
   } catch {
@@ -230,7 +322,7 @@ function snapshot(source, depth, hidden, options) {
  * `limit` is the most bytes of JSON.
  */
 export function drawingBytes(drawing, options = {}) {
-  return snapshot(drawing, deepest, attached, options);
+  return snapshot(drawing, deepest, attached, options, true);
 }
 
 /**
@@ -255,7 +347,7 @@ export function inspectionBytes(options) {
 
 // A separate snapshot for non-drawing records such as resolved standards.
 // Their style sections are name dictionaries, not lists of drawing styles.
-export function plainBytes(value, limit = most) {
+export function plainBytes(value, limit = 4 * 1024 * 1024) {
   return snapshot(value, deepestXrefs, () => false, { limit });
 }
 

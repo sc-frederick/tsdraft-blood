@@ -1,0 +1,263 @@
+// Direct comparisons against the byte reader. Neither path can use the
+// JavaScript fallback in readAPI when the native reader declines an input.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { readDXF } from "../src/index.ts";
+import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
+import { wasmEngine } from "./wasm.mjs";
+
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const wasm = process.argv[3] ?? join(import.meta.dirname, "dist/tsdraft.wasm");
+const call = await wasmEngine(readFileSync(wasm), (raw) => raw);
+const symbol = "tsdraft_import_dxf";
+let count = 0;
+
+async function compare(name, source) {
+  const bytes = Buffer.from(source);
+
+  for (const geometry of [false, true]) {
+    const label = name + (geometry ? " geometry" : " census");
+    const expected = JSON.parse(JSON.stringify(await readDXF(bytes, { geometry })));
+    const args = ["read-dxf", ...(geometry ? ["--geometry"] : []), "-"];
+    const cli = spawnSync(binary, args, { input: bytes, encoding: "utf8" });
+    assert.equal(cli.status, 0, label + " " + (cli.error?.message ?? cli.stderr));
+    assert.deepEqual(JSON.parse(cli.stdout), expected, label + " CLI");
+    const snapshot = readSnapshot(call, symbol, bytes, geometry);
+    assert.ok(snapshot, label + " refused by Wasm");
+    assert.deepEqual(JSON.parse(snapshot), expected, label + " Wasm");
+    const options = readOptionsSnapshot(call, symbol, bytes, { geometry });
+    assert.ok(options, label + " options refused by Wasm");
+    assert.deepEqual(JSON.parse(options), expected, label + " Wasm options");
+    count++;
+  }
+}
+
+const groups = (...pairs) => pairs.join("\n") + "\n";
+
+const section = (kind, ...records) =>
+  groups(0, "SECTION", 2, kind) + records.join("") + groups(0, "ENDSEC");
+
+const drawing = (...records) => section("ENTITIES", ...records) + groups(0, "EOF");
+const text = (value) => groups(0, "TEXT", 10, 0, 20, 0, 40, 1, 1, value);
+const line = (id) => groups(0, "LINE", 5, id, 330, "A", 10, 0, 20, 1, 11, 2, 21, 3);
+
+const table = section(
+  "TABLES",
+  groups(0, "TABLE", 2, "BLOCK_RECORD", 0, "BLOCK_RECORD", 5, "0a", 2, "*Model_Space", 0, "ENDTAB"),
+);
+
+const insert =
+  groups(0, "INSERT", 5, "10", 102, "{ACAD_XDICTIONARY", 360, "0D1", 102, "}") +
+  groups(2, "B", 10, 1, 20, 3);
+
+const links =
+  groups(0, "DICTIONARY", 5, "d1", 3, "ACAD_FILTER", 360, "d2") +
+  groups(0, "DICTIONARY", 5, "0d2", 3, "SPATIAL", 350, "d3");
+
+const filter =
+  groups(0, "SPATIAL_FILTER", 5, "0D3", 100, "AcDbSpatialFilter") +
+  groups(70, 2, 10, 1, 20, 2, 10, 4, 20, 8);
+
+const transform =
+  groups(11, 4, 21, 5, 72, 1, 40, 9) +
+  [0, -1, 0, 3, 1, 0, 0, 7, 0, 0, 1, 0].map((x) => groups(40, x)).join("");
+
+const sort =
+  groups(0, "SORTENTSTABLE", 5, "C1", 330, "FF", 100, "AcDbSortentsTable", 330, "A") +
+  groups(331, "10", 5, "F0", 331, "010", 5, "1", 331, "11", 5, "0F0");
+
+const objects = section("OBJECTS", sort) + groups(0, "EOF");
+
+await compare(
+  "block draw order without model geometry",
+  table.replace("*Model_Space", "B") +
+    section(
+      "BLOCKS",
+      groups(0, "BLOCK", 330, "0A", 2, "B"),
+      line("10"),
+      line("12"),
+      groups(0, "ENDBLK"),
+    ) +
+    objects,
+);
+
+await compare(
+  "layout draw order",
+  table.replace("*Model_Space", "*Paper_Space") +
+    section("ENTITIES", line("12"), line("10"), line("11")) +
+    section(
+      "OBJECTS",
+      groups(0, "LAYOUT", 5, "C2", 100, "AcDbLayout", 1, "Page", 71, 1, 330, "A"),
+      sort,
+    ) +
+    groups(0, "EOF"),
+);
+
+await compare("sort table with an unknown owner", section("ENTITIES", line("12")) + objects);
+
+for (const [name, clip] of [
+  ["transformed", filter + transform],
+  ["disabled", filter + groups(71, 0)],
+  ["tilted", filter + groups(210, 0.5)],
+  ["duplicate", filter + filter],
+  ["polygon", filter.replace("70\n2\n", "70\n3\n") + groups(10, 4, 20, 0)],
+]) {
+  await compare(
+    name + " clip and stable sort",
+    table +
+      section("ENTITIES", insert, line("011"), line("12")) +
+      section("OBJECTS", links, clip, sort) +
+      groups(0, "EOF"),
+  );
+}
+
+const vertex = (x, z, flags = 0) =>
+  groups(0, "VERTEX", 70, flags, 10, x, 20, 2, 30, z, 42, x, 40, 3);
+
+const polyline = (flags, z) =>
+  groups(0, "POLYLINE", 70, flags, 230, -1, 41, 4) +
+  vertex(1, 5) +
+  vertex(0, 8, 16) +
+  vertex(3, z) +
+  groups(0, "SEQEND");
+
+await compare(
+  "heavy polylines",
+  drawing(polyline(129, 5), polyline(8, 5 + 1e-10), polyline(8, 6), polyline(64, 0)),
+);
+
+const hatch = (...edges) =>
+  groups(0, "HATCH", 100, "AcDbHatch", 30, 7, 230, -1, 70, 1, 91, 1, 92, 1, 93, edges.length) +
+  edges.join("") +
+  groups(97, 0, 75, 0);
+
+await compare(
+  "edge loops",
+  drawing(
+    hatch(
+      groups(72, 1, 10, 1, 20, 2, 11, 3, 21, 4),
+      groups(72, 2, 10, 4, 20, 5, 40, 2, 50, 30, 51, 120, 73, 0),
+    ),
+    hatch(groups(72, 3, 10, 10, 20, 10, 11, 2, 21, 0, 40, 0.5, 50, 0, 51, 360, 73, 1)),
+    hatch(
+      groups(72, 4, 94, 2, 73, 1, 74, 0, 95, 6, 96, 3) +
+        groups(40, 0, 40, 0, 40, 0, 40, 1, 40, 1, 40, 1) +
+        groups(10, 1, 20, 2, 42, 1, 10, 3, 20, 4, 42, 2, 10, 5, 20, 6, 42, 1, 97, 0),
+    ),
+  ),
+);
+
+await compare(
+  "malformed numbers and counts",
+  drawing(
+    groups(0, "LINE", 10, "NaN"),
+    groups(0, "SPLINE", 71, 15),
+    groups(0, "HATCH", 100, "AcDbHatch", 70, 1, 91, 1, 92, "x"),
+    groups(0, "VIEWPORT", 67, 1, 41, 1e300, 45, 1e-300),
+    line("3"),
+  ),
+);
+
+await compare(
+  "overflow in drawing coordinates",
+  drawing(
+    groups(0, "WIPEOUT", 100, "AcDbWipeout", 11, 1e308, 22, 1e308, 71, 2, 14, 2, 24, 0),
+    groups(0, "DIMENSION", 70, 3, 10, 1e308, 15, 1e308),
+    hatch(groups(72, 2, 10, 1e308, 20, 0, 40, 1e308, 50, 0, 51, 90, 73, 1)),
+    groups(0, "MULTILEADER", 300, "CONTEXT_DATA{", 290, 0, 296, 1, 46, 1e308, 301, "}"),
+    groups(0, "IMAGE", 100, "AcDbRasterImage", 11, 2, 22, 2, 13, 10, 23, 10, 71, 2, 91, 3) +
+      groups(14, 6, 24, 1e308, 14, 8, 24, -1e308, 14, 7, 24, 5, 280, 1),
+    line("3"),
+  ),
+);
+
+await compare(
+  "damaged vertex and final frame point",
+  drawing(
+    groups(0, "POLYLINE", 70, 0) + vertex(1, "NaN") + vertex(2, 0) + groups(0, "SEQEND"),
+    groups(0, "POLYLINE", 70, 0, 0, "VERTEX", 10, 0, 20, 0) +
+      vertex(3, 0) +
+      vertex(5, 9, 16) +
+      groups(0, "SEQEND"),
+  ),
+);
+
+await compare(
+  "code page fixed by first header",
+  Buffer.from(
+    section("HEADER", groups(9, "$ACADVER", 1, "AC1015")) +
+      section("HEADER", groups(9, "$DWGCODEPAGE", 3, "ANSI_1251")) +
+      drawing(text("À")),
+    "latin1",
+  ),
+);
+
+const half = "a".repeat(1 << 19);
+
+await compare(
+  "paragraph past the character limit",
+  drawing(groups(0, "MTEXT", 3, half, 3, half, 1, "x")),
+);
+
+await compare(
+  "multibyte line under the character limit",
+  section("HEADER", groups(9, "$ACADVER", 1, "AC1032", 9, "$PROJECTNAME", 1, "中".repeat(400000))) +
+    drawing(line("A")),
+);
+
+await compare("trailing bytes", groups(0, "EOF") + "padding".repeat(128));
+
+await compare(
+  "escaped text",
+  drawing(text("\\M+18140 \\M+28140 \\M+3B0A1 \\M+4005C \\M+4A140 \\M+58140 \\M+1ABCD")),
+);
+
+const upper = Array.from({ length: 128 }, (_, i) => 128 + i);
+
+const pages = [
+  "DOS437",
+  "DOS850",
+  "ANSI_874",
+  "ISO8859_1",
+  "ISO8859_2",
+  "ISO8859_5",
+  "ISO8859_7",
+  "ISO8859_9",
+  "ANSI_1259",
+  "unknown",
+  ...Array.from({ length: 9 }, (_, i) => "ANSI_" + (1250 + i)),
+].map((page) => [page, upper]);
+
+pages.push(
+  ["ANSI_932", [0x83, 0x65, 0x83, 0x58, 0x81, 0x40, 0xa1, 0x81]],
+  ["ANSI_950", [0xa4, 0xa4, 0x81, 0x40, 0x81, 0x20]],
+  ["ANSI_949", [0xb0, 0xa1, 0xc7, 0xd1, 0x81, 0x41]],
+  ["ANSI_936", [0xd6, 0xd0, 0x81, 0x30, 0x81, 0x30, 0x90, 0x30, 0x81, 0x30]],
+  ["UTF8", [0xe2, 0x82, 0xac, 0xfd]],
+);
+
+for (const [page, bytes] of pages) {
+  const header = section("HEADER", groups(9, "$ACADVER", 1, "AC1015", 9, "$DWGCODEPAGE", 3, page));
+  await compare(
+    page,
+    Buffer.from(header + drawing(text("a" + String.fromCharCode(...bytes) + "z")), "latin1"),
+  );
+}
+
+for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n"]) {
+  const bytes = Buffer.from(source);
+  await assert.rejects(readDXF(bytes, { geometry: true }));
+  assert.equal(readSnapshot(call, symbol, bytes, true), undefined);
+
+  const result = spawnSync(binary, ["read-dxf", "--geometry", "-"], {
+    input: bytes,
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+}
+
+console.log(count + " DXF reads matched the CLI and both direct Wasm entry points.");

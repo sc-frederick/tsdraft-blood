@@ -93,7 +93,12 @@ try {
 
   // Keep the definitions flat in the file. The call stack must not grow
   // with the number of blocks encountered while following inserts.
-  const deep = createDrawing().build();
+  const viewport = createDrawing();
+  viewport.layout("Chain", { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([1, 1], 4, 6, { center: [12000, 0], ratio: 1, twist: 12 });
+    sheet.viewport([6, 1], 4, 6, { center: [8000, -1], ratio: 1 });
+  });
+  const deep = viewport.build();
   const place = (i) => ({ kind: "insert", block: "B" + i, at: [1, 0], layer: "0" });
   const edge = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
 
@@ -108,6 +113,13 @@ try {
   blocks[8000].entities.push({ ...edge, to: [1, 2] });
   blocks[4000].entities.unshift({ ...edge, from: [0, -5] });
   compare("deep insert walk", { ...deep, blocks, entities: [place(11999)] });
+
+  // A different scale and two rotations make the local subtree box
+  // different from the union of its corners in world coordinates.
+  blocks[11990].entities[0].rotation = 30;
+  blocks[11989].entities[0].rotation = -30;
+  blocks[8001].entities[0].scale = [1, -2];
+  compare("transformed viewport chain", { ...deep, blocks, entities: [place(11999)] });
 
   const notes = createDrawing();
   notes.block("KEY", { base: [1, 2] }, () => {

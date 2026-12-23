@@ -4,11 +4,17 @@ namespace tsdraft
 
 priv struct RwDxfWork {
     priv plan: RwDxfPlan = RwDxfPlan {},
+    priv styles: LeIndex = LeIndex {},
+    priv indexed: bool = false,
     priv local: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv visible: std.BTreeMap<str, std.json.DocElems> = std.BTreeMap.new(),
     priv reached: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv erased: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv statement: u64 = 0,
+    priv copy_registry: RwDxfRegistry = RwDxfRegistry {},
+    priv copy_count: u64 = 0,
+    priv sort_tables: u64 = 0,
+    priv sort_entries: u64 = 0,
     priv copied: std.BTreeMap<u64,u64> = std.BTreeMap.new(),
     priv moves: std.BTreeMap<u64,u64> = std.BTreeMap.new(),
     priv unchanged: std.BTreeSet<str> = std.BTreeSet.new(),
@@ -88,7 +94,7 @@ priv fn rw_dxf_check_refs(d: RwDxfDoc, mut w: RwDxfWork) fails { DrawingError } 
 priv fn rw_dxf_simple(r: RwDxfRecord) -> bool {
     match r.kind {
         "LINE" | "CIRCLE" | "ARC" | "POINT" | "SOLID" | "TRACE" | "LWPOLYLINE" |
-        "TEXT" | "MTEXT" | "LEADER" | "ELLIPSE" | "SPLINE" | "INSERT" | "WIPEOUT" | "HATCH" => true
+        "TEXT" | "MTEXT" | "OLE2FRAME" | "LEADER" | "ELLIPSE" | "SPLINE" | "INSERT" | "WIPEOUT" | "HATCH" => true
         _ => false
     }
 }
@@ -110,10 +116,11 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
     }
     let heavy = r.kind == "POLYLINE"
     let placed = (kind == "move" || kind == "erase" || kind == "change") && (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY")
-    let erase_note = kind == "erase" && (rw_dxf_picture(r.kind) || r.kind == "MULTILEADER")
+    let annotation = ((kind == "erase" || kind == "move" || (kind == "copy" && r.kind != "ACAD_TABLE")) && rw_dxf_picture(r.kind)) ||
+        ((kind == "erase" || kind == "move" || kind == "copy" || kind == "change") && r.kind == "MULTILEADER")
     let inside = w.local.contains(i)
     if inside && (kind == "copy" || !rw_dxf_simple(r)) { fail drawing_error("Unsupported edit in a DXF block definition") }
-    if (!inside && !w.visible.contains(h)) || (!rw_dxf_simple(r) && !erase_note && !placed && !heavy) ||
+    if (!inside && !w.visible.contains(h)) || (!rw_dxf_simple(r) && !annotation && !placed && !heavy) ||
         (r.section != "ENTITIES" && r.section != "BLOCKS") {
         fail drawing_error("DXF handle $h is not an editable entity")
     }
@@ -146,19 +153,24 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
     if kind == "stretch" && !rw_dxf_stretches(r, s)? { return }
     if kind == "copy" {
         w.copied.insert(i, w.statement)
-        rw_dxf_copy(file, d, i, end, s, mut w)?
+        rw_dxf_copy(file, d, i, end, read, s, mut w)?
         return
     }
     if kind == "erase" {
         let _ = w.erased.insert(i)
         rw_dxf_put(mut w.plan, r.start, r.end, "")?
     } else if kind == "change" {
-        rw_dxf_change(d, r, cad_field(s, "changes"), false, mut w.plan)?
+        let changes = cad_field(s,"changes")
+        let note = changes.get("text").is_some() || changes.get("height").is_some() || changes.get("width").is_some()
+        if r.kind == "MULTILEADER" && (note || changes.get("boxHeight").is_some()) {
+            rw_dxf_note_change(read,r,changes,note,mut w)?
+        } else if note { rw_dxf_text_change(read,r,changes,mut w)? }
+        rw_dxf_change(d, r, changes, false, mut w.plan)?
     } else {
         let _ = w.moved.insert(i)
         if kind == "move" { w.moves.insert(i, w.statement) }
         if kind == "vertices" { rw_dxf_vertices(r, s, mut w.plan)? }
-        else { rw_dxf_move(r, s, mut w.plan)? }
+        else { rw_dxf_move_visible(read,r,s,mut w)? }
     }
     if kind != "erase" { rw_dxf_moving_links(d, r, mut w)? }
     if heavy { rw_dxf_poly_followers(d, i, end, s, mut w)?; return }
@@ -181,7 +193,7 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
                     if g.code == 102 { fail drawing_error("Unsupported DXF attribute dependency") }
                 }
                 let _ = w.moved.insert(j)
-                rw_dxf_move(child, s, mut w.plan)?
+                rw_dxf_move_visible(read,child,s,mut w)?
             }
             if kind == "change" {
                 if child.kind == "ATTRIB" {
@@ -203,7 +215,7 @@ priv fn rw_dxf_reach(file: [u8], d: RwDxfDoc, read: std.json.DocNode, mut w: RwD
                             o.put("text", std.text.from_utf8_slice(f.value.raw_bytes()) ?? fail drawing_error("Invalid DXF attribute"))
                             let json = o.json()
                             let change = std.json.Doc.parse(json) ?? fail drawing_error("Invalid DXF attribute")
-                            rw_dxf_text_change(attribute, change.root(), mut w.plan)?
+                            rw_dxf_text_change(read,attribute,change.root(),mut w)?
                         }
                     }
                 }
@@ -301,8 +313,9 @@ pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     }
     if additions { rw_dxf_additions(d, root, read.root(), dict, history, mut w)? }
     rw_dxf_end_copies(file, d, mut w)?
-    rw_dxf_dependents(d, mut w)?
+    rw_dxf_dependents(d, s, mut w)?
     rw_dxf_check_refs(d, mut w)?
+    if w.sort_tables > 0 { rw_dxf_sort_budget(d,w)? }
     let changed_header = retain && rw_dxf_retain(d.records[d.header], mut w.plan)?
     if w.next != d.seed {
         if d.header == RW_DXF_NONE { fail drawing_error("Missing DXF header") }

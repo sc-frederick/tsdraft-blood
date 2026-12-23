@@ -54,6 +54,26 @@ priv fn dx_known(kind: str) -> bool {
     }
 }
 
+priv fn dx_double(c: i64) -> bool {
+    (c >= 10 && c <= 59) || (c >= 110 && c <= 149) || (c >= 210 && c <= 239) || (c >= 460 && c <= 469)
+}
+
+// Invalid entity numbers belong in the census but cannot yield geometry.
+// Keep metadata and the separate rewrite scan strict.
+priv fn dx_recoverable(r: DxRecord) -> bool {
+    dx_known(r.kind) && r.kind != "OLE2FRAME" && r.kind != "VIEWPORT" && r.kind != "VERTEX" && r.kind != "ATTRIB"
+}
+
+priv fn dx_broken(r: DxRecord) -> bool {
+    for p in r.groups {
+        let c = p.code
+        if dx_double(c) || (r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97))) {
+            if !p.value.trim().is_empty() && dx_optional_number(p.value).is_none() { return true }
+        }
+    }
+    false
+}
+
 priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: DxSymbols,
     geometry: bool, block: bool, paper: bool, field_text: str, ole: [u8], part: ReadPart) -> u64 fails { DrawingError } {
     let layer = r.name(8,"0")?
@@ -61,7 +81,10 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
     if !block { dx_count(mut space,r,layer,sign)? }
     if r.kind == "VIEWPORT" {
         if block { space.other.add("VIEWPORT") }
-        else { dx_viewport(mut space,r,layer,s)? }
+        else if dx_past_doubles(r) {
+            s.malformed.add("VIEWPORT with a number past the doubles")
+            return 0
+        } else { dx_viewport(mut space,r,layer,s)? }
         if !block && r.n(69) != 1.0 && !space.viewports.is_empty() { return space.viewports[space.viewports.len()-1].len() }
         return 0
     }
@@ -72,6 +95,10 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
         if !paper || r.kind != "INSERT" { return 0 }
     }
     let o = DxJson {}
+    if (r.kind == "MTEXT" || r.kind == "ATTDEF") && dx_long_paragraph(r) {
+        s.malformed.add("${r.kind} of more than 1048576 characters")
+        return 0
+    }
     if r.kind == "ATTDEF" {
         if block {
             o.optional("handle",r.handle())
@@ -91,7 +118,17 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
         }
         return o.fields.len()
     }
-    if r.kind != "LINE" && (r.n(210).abs() > 1e-9 || r.n(220).abs() > 1e-9 || r.n(230,1.0) == 0.0) {
+    if dx_recoverable(r) && r.kind != "POLYLINE" && dx_broken(r) {
+        s.malformed.add("${r.kind} with a number that is not finite")
+        return 0
+    }
+    if dx_past_doubles(r) {
+        if r.kind == "IMAGE" { s.malformed.add("IMAGE whose clip is past the doubles") }
+        else { s.malformed.add("${r.kind} with a number past the doubles") }
+        return 0
+    }
+    let three = r.kind == "POLYLINE" && (r.bits() & 8) != 0
+    if !three && r.kind != "LINE" && (r.n(210).abs() > 1e-9 || r.n(220).abs() > 1e-9 || r.n(230,1.0) == 0.0) {
         space.other.add("${r.kind} in 3D")
         return 0
     }
@@ -103,14 +140,31 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
         space.other.add("${r.kind} seen from below")
         return 0
     }
-    if r.kind == "POLYLINE" && (r.bits() & 88) != 0 { fail drawing_error("Unsupported 3D DXF POLYLINE") }
+    if r.kind == "POLYLINE" {
+        let low: f64 = 1e100
+        let high: f64 = -1e100
+        if three {
+            for child in children {
+                if (child.bits() & 16) != 0 { continue }
+                let z = child.n(30)
+                low = low.min(z)
+                high = high.max(z)
+            }
+        }
+        if (r.bits() & 80) != 0 || (low <= high && high-low > 1e-9) { space.other.add("POLYLINE in 3D"); return 0 }
+        let broken = dx_broken(r)
+        for child in children { if dx_broken(child) { broken = true; break } }
+        if broken { s.malformed.add("POLYLINE with a number that is not finite"); return 0 }
+    }
     if r.kind == "MTEXT" && r.n(230,1.0) < 0.0 { space.other.add("MTEXT seen from below"); return 0 }
     dx_pen(mut o,r,layer,geometry || block)?
     if r.kind == "INSERT" {
-        let attrs = dx_insert(mut o,r,children,s,sign,geometry)?
+        let attrs = dx_insert(mut o,r,children,mut s,sign,geometry)?
         if paper { space.paper_inserts.push(o.json()) }
         if hidden || (!geometry && !block) { return o.fields.len() }
         if geometry { o.array("attributes",attrs) }
+        let clip = dx_clip(r,s)
+        if !clip.is_empty() { o.put("clip",clip) }
     } else if r.kind == "OLE2FRAME" {
         o.text("kind","ole-frame")
         o.array("corners",[dx_ole_point(ole,2),dx_ole_point(ole,50)])
@@ -118,6 +172,19 @@ priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: 
     } else if mod_kind(r.kind) {
         if !mod_dxf(mut o,r)? {
             s.malformed.add("${r.kind} of more than 1048576 characters of modeler text")
+            return 0
+        }
+    } else if r.kind == "DIMENSION" && (r.bits() & 15) == 6 && r.n(51) != 0.0 {
+        space.other.add("DIMENSION ordinate in a turned coordinate system")
+        return 0
+    } else if r.kind == "MULTILEADER" {
+        if !dx_multileader(mut o,r,s)? { space.other.add("MULTILEADER in 3D"); return 0 }
+    } else if r.kind == "SPLINE" {
+        for p in r.groups {
+            if (p.code == 30 || p.code == 31) && dx_num(p.value).abs() > 1e-9 { space.other.add("SPLINE in 3D"); return 0 }
+        }
+        if !dx_spline(mut o,r) {
+            s.malformed.add("SPLINE whose counts disagree with its groups or its degree")
             return 0
         }
     } else if !dx_geometry(mut o,r,children,s,sign)? {
@@ -133,7 +200,7 @@ priv fn dx_save(mut list: Vec<str>, mut size: u64, move value: str) {
     list.push(move value)
 }
 
-priv fn dx_metadata(mut d: DxImport, r: DxRecord, s: DxSymbols, table: bool) fails { DrawingError } {
+priv fn dx_metadata(mut d: DxImport, r: DxRecord, mut s: DxSymbols, table: bool) fails { DrawingError } {
     if table {
         match r.kind {
             "LAYER" => { dx_save(mut d.layers,mut d.size,dx_table(r,s)?) }
@@ -155,8 +222,19 @@ priv fn dx_metadata(mut d: DxImport, r: DxRecord, s: DxSymbols, table: bool) fai
     }
     match r.kind {
         "FIELD" => {}
-        "DICTIONARY" | "XRECORD" => { ea_history(mut d.history,r)? }
-        "SPATIAL_FILTER" | "SORTENTSTABLE" => { fail drawing_error("Unsupported DXF object ${r.kind}") }
+        "DICTIONARY" => {
+            if !d.history.dictionaries.contains(dx_key(r.handle())) { ea_history(mut d.history,r)? }
+        }
+        "XRECORD" => {
+            if dx_key(dx_handle(r.owner())) == d.history.dictionary && d.history.records.contains(dx_key(r.handle())) {
+                s.malformed.add("XRECORD of a handle another has")
+            } else { ea_history(mut d.history,r)? }
+        }
+        "SPATIAL_FILTER" => {}
+        "SORTENTSTABLE" => {
+            let h = dx_sort_owner(r)
+            if !s.names.contains("ORDER:$h") { d.objects.add(r.kind) }
+        }
         "LAYOUT" => {
             if d.layouts.len() >= 4096 { fail drawing_error("Too many DXF layouts") }
             d.layouts.push(dx_layout(r,s)?)
@@ -182,46 +260,70 @@ priv fn dx_metadata(mut d: DxImport, r: DxRecord, s: DxSymbols, table: bool) fai
     }
 }
 
+// Keep the edit scanner strict even when snapshots support a broader
+// set of encodings and can skip unrecognised codes during discovery.
 priv fn dx_legacy(input: [u8]) -> bool fails { DrawingError } {
     let probe = DxScan { legacy:true }
     let first = probe.next(input)?
     if probe.section != "HEADER" { return false }
     let s = DxSymbols {}
     s.variables(first)?
-    if s.version.is_empty() || s.version.ascii_upper_str() >= "AC1021" { return false }
-    let page = s.codepage.ascii_upper_str()
-    if page == "UTF8" { return false }
-    if !page.is_empty() && page != "ANSI_1252" { fail drawing_error("Unsupported DXF code page") }
-    true
+    let page = dx_page(s.version,s.codepage)
+    if page != 0 && !s.codepage.is_empty() && s.codepage.ascii_upper_str() != "ANSI_1252" {
+        fail drawing_error("Unsupported DXF edit code page")
+    }
+    page == 1252
 }
 
-priv fn dx_index_file(input: [u8], mut s: DxSymbols) fails { DrawingError } {
+priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page: u64 = 0) fails { DrawingError } {
     let scan = DxScan { legacy:s.legacy }
     let header = false
     while !scan.eof {
-        let r = scan.next(input)?
+        let r = dx_scan_record(mut scan,input,reading,page)?
         if r.kind == "SECTION" && scan.section != "HEADER" && scan.section != "CLASSES" && scan.section != "TABLES" &&
             scan.section != "BLOCKS" && scan.section != "ENTITIES" && scan.section != "OBJECTS" &&
             scan.section != "THUMBNAILIMAGE" && scan.section != "ACDSDATA" {
             fail drawing_error("Unsupported DXF section ${scan.section}")
         }
         if r.kind == "SECTION" && scan.section == "HEADER" {
+            // Only the first header sets the decoding of the byte stream.
+            if header && reading { continue }
             if header || scan.sections != 1 { fail drawing_error("Expected one initial DXF HEADER") }
             header = true
             s.variables(r)?
         } else if scan.section == "TABLES" || scan.section == "OBJECTS" || (scan.section == "BLOCKS" && r.kind == "ATTDEF") { s.record(r)? }
         else if r.kind == "IMAGE" || r.kind == "PDFUNDERLAY" { s.uses.add(dx_key(r.handle(340))) }
+        let drawing = reading && (scan.section == "BLOCKS" || scan.section == "ENTITIES")
+        let frame = false
         for p in r.groups {
             let c = p.code
+            // The OLE header owns the corners. The optional display
+            // coordinates can be stale or NaN, even on a valid frame.
+            if r.kind == "OLE2FRAME" {
+                if c == 100 { frame = p.value == "AcDbOle2Frame" }
+                if c == 1001 { frame = false }
+                if frame && (c == 10 || c == 20 || c == 30 || c == 11 || c == 21 || c == 31) { continue }
+            }
+            if reading && r.kind == "FIELD" && c == 91 { continue }
+            if drawing && r.kind == "MULTILEADER" && c >= 90 && c <= 93 { continue }
+            if drawing && r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97)) &&
+                dx_optional_number(p.value).is_none() { continue }
             if ((c >= 60 && c <= 99) || (c >= 160 && c <= 179) || (c >= 270 && c <= 299) ||
                 (c >= 370 && c <= 389) || (c >= 420 && c <= 429) || (c >= 440 && c <= 449)) &&
                 !p.value.is_empty() {
                 let _ = std.num.parse_i64(p.value.trim()) ?? fail drawing_error("Invalid DXF integer in group $c")
             }
-            if (c >= 10 && c <= 59) || (c >= 110 && c <= 149) || (c >= 210 && c <= 239) || (c >= 460 && c <= 469) {
+            if dx_double(c) {
                 if p.value.len() > 128 { fail drawing_error("DXF numeric field too long") }
-                let .Some(n) = dx_optional_number(p.value) else { fail drawing_error("Invalid DXF number in group $c") }
-                if n.abs() >= 1e100 || ((c == 50 || c == 51) && n.abs() > 1e6) { fail drawing_error("DXF number outside supported range") }
+                let .Some(n) = dx_optional_number(p.value) else {
+                    if drawing && (dx_recoverable(r) || r.kind == "VERTEX") { continue }
+                    fail drawing_error("Invalid DXF number in group $c")
+                }
+                if drawing && r.kind == "MTEXT" && c == 50 { continue }
+                if n.abs() >= 1e100 || ((c == 50 || c == 51) && n.abs() > 1e6) {
+                    if drawing && dx_past_doubles(r) { break }
+                    fail drawing_error("DXF number outside supported range")
+                }
             }
         }
     }
@@ -235,7 +337,7 @@ priv fn dx_picture(name: str) -> bool {
     true
 }
 
-priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { DrawingError } {
+priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols, reading: bool = false, page: u64 = 0) fails { DrawingError } {
     let scan = DxScan { legacy:s.legacy }
     d.fields.chars = s.fields.chars
     let block_name = ""
@@ -249,7 +351,7 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
     let info = DxJson {}
     let block = DxSpace {}
     while !scan.eof {
-        let r = scan.next(input)?
+        let r = dx_scan_record(mut scan,input,reading,page)?
         if scan.section == "TABLES" {
             if r.kind == "TABLE" {
                 if in_table { fail drawing_error("Nested DXF TABLE") }
@@ -262,8 +364,9 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
         if r.kind == "ENDSEC" && in_table { fail drawing_error("DXF TABLE is missing ENDTAB") }
         if r.kind == "ENDSEC" && in_block { fail drawing_error("DXF BLOCK is missing ENDBLK") }
         if r.kind == "SECTION" || r.kind == "ENDSEC" || r.kind == "EOF" { continue }
+        if scan.section.is_empty() { s.malformed.add(r.kind); continue }
         if scan.section == "TABLES" || scan.section == "OBJECTS" {
-            dx_metadata(mut d,r,s,scan.section == "TABLES")?
+            dx_metadata(mut d,r,mut s,scan.section == "TABLES")?
             if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF metadata exceeds output limit") }
             continue
         }
@@ -304,6 +407,7 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
         if r.kind == "ENDBLK" {
             if !in_block { fail drawing_error("Unexpected DXF ENDBLK") }
             if !skip && target == 4096 {
+                dx_draw_order(mut info,s,block_name,block.entities)?
                 info.array("entities",block.entities)
                 info.array("attributeDefinitions",block.definitions)
                 info.put("other",block.other.json())
@@ -329,7 +433,7 @@ priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols) fails { Dra
         if r.kind == "POLYLINE" || (r.kind == "INSERT" && r.n(66) == 1.0) {
             let poly = r.kind == "POLYLINE"
             while true {
-                let child = scan.next(input)?
+                let child = dx_scan_record(mut scan,input,reading,page)?
                 if child.kind == "SEQEND" { break }
                 if child.kind != (if poly { "VERTEX" } else { "ATTRIB" }) { fail drawing_error("Missing DXF SEQEND after ${r.kind}") }
                 if children.len() >= (if poly { 100000 } else { 1000 }) { fail drawing_error("Too many DXF sequence children") }
@@ -378,7 +482,7 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     o.num("bytes",input.len().to_f64())
     o.optional("version",s.version)
     o.optional("codepage",s.codepage)
-    o.text("encoding",if s.legacy { "windows-1252" } else { "utf-8" })
+    o.text("encoding",dx_encoding(dx_page(s.version,s.codepage)))
     o.text("fileFormat","dxf")
     let frame = s.lookup("VAR",s.handles.get_cloned("DICT:WIPEOUTFRAME") ?? "")
     if dx_optional_number(frame) is .Some(n) {
@@ -419,6 +523,7 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
     d.part.describe(mut o)
     let model = DxJson {}
     dx_space_json(mut model,d.spaces[0],d.geometry,false)
+    if d.geometry { dx_draw_order(mut model,s,"*MODEL_SPACE",d.spaces[0].entities)? }
     o.put("model",model.json())
     let layouts: Vec<str> = []
     for layout in mut d.layouts {
@@ -435,6 +540,10 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
             dx_space_json(mut layout.info,DxSpace {},drawn,true)
         } else {
             dx_space_json(mut layout.info,d.spaces[id],drawn,true)
+            if drawn {
+                let space = layout.space.clone()
+                dx_draw_order(mut layout.info,s,space,d.spaces[id].entities)?
+            }
             if s.paper && layout.space == "*PAPER_SPACE" && !d.spaces[id].sheet.fields.is_empty() {
                 d.spaces[id].sheet.text("layout",layout.name)
                 d.active = d.spaces[id].sheet.json()
@@ -456,10 +565,14 @@ priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols) -> str fails {
 
 priv fn dx_import_part(input: [u8], move part: ReadPart) -> str fails { DrawingError } {
     if input.is_empty() || input.len() > DX_INPUT_LIMIT { fail drawing_error("Expected DXF input of 1 to 16777216 bytes") }
-    let s = DxSymbols { legacy:dx_legacy(input)? }
-    dx_index_file(input,mut s)?
+    let (version,codepage) = dx_header_encoding(input)?
+    let page = dx_page(version,codepage)
+    let s = DxSymbols { legacy:page == 1252 || page == 1 }
+    dx_index_file(input,mut s,true,page)?
+    s.version = move version
+    s.codepage = move codepage
     let d = DxImport { geometry:part.geometry, part:move part }
-    dx_read_file(input,mut d,mut s)?
+    dx_read_file(input,mut d,mut s,true,page)?
     dx_finish(input,mut d,mut s)?
 }
 
@@ -507,4 +620,19 @@ test "DXF import distinguishes census, geometry and malformed input" {
     assert std.bytes.eq(out[0..full.len()],full)
     assert import_dxf_into(b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n",mut out) == 0
     assert import_dxf_into(b"0\nSECTION\n2\nENTITIES\n0\nPOLYLINE\n0\nENDSEC\n0\nEOF\n",mut out) == 0
+}
+
+test "DXF import recovery does not relax the edit scanner" {
+    let broken = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\nNaN\n0\nENDSEC\n0\nEOF\n"
+    let read = import_dxf_geometry(broken) ?? ""
+    assert read.contains("\"LINE with a number that is not finite\":1")
+    let s = DxSymbols {}
+    let refused = false
+    dx_index_file(broken,mut s) catch { DrawingError { .. } => { refused = true } }
+    assert refused
+    let legacy = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\nANSI_932\n0\nENDSEC\n0\nEOF\n"
+    let snapshot = import_dxf(legacy) ?? ""
+    assert snapshot.contains("\"encoding\":\"shift_jis\"")
+    let error = try { let _ = dx_legacy(legacy)?; false } catch { DrawingError { .. } => true }
+    assert error
 }

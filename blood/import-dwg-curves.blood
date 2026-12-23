@@ -14,15 +14,15 @@ priv fn dw_points(list:[DwValue]) -> Vec<str> {
 
 priv fn dw_polyline(r:DwValue,mut o:DxJson) fails { DrawingError } {
     let closed = (r.bits("flag")&512)!=0
+    let face=if (r.bits("flag")&1)!=0 { dw_insert_face(r)? } else { 1.0 }
     let points: Vec<str> = []
     for p in r.list("points") {
-        points.push(if points.is_empty() { dx_xy(p.n("x"),p.n("y")) } else { dx_xy(p.n("dx"),p.n("dy")) })
+        points.push(if points.is_empty() { dx_xy(face*p.n("x")+0.0,p.n("y")) } else { dx_xy(face*p.n("dx")+0.0,p.n("dy")) })
     }
-    if points.is_empty() { fail drawing_error("Empty DWG polyline") }
     o.text("kind","polyline")
     o.array("points",points)
     o.flag("closed",closed)
-    let sides = if closed { points.len() } else { points.len()-1 }
+    let sides = if closed || points.is_empty() { points.len() } else { points.len()-1 }
     let bends = r.list("bulges")
     let widths = r.list("widths")
     let bent = false
@@ -33,7 +33,7 @@ priv fn dw_polyline(r:DwValue,mut o:DxJson) fails { DrawingError } {
         for i in 0..sides {
             let b = if i<bends.len() { bends[i].x } else { 0.0 }
             if b!=0.0 { bent=true }
-            bs.push(model_number(b))
+            bs.push(model_number(face*b+0.0))
             if i<widths.len() {
                 let w = widths[i]
                 if w.x!=0.0 || w.y!=0.0 { wide=true }
@@ -63,7 +63,17 @@ priv fn dw_spline(r:DwValue,mut o:DxJson) fails { DrawingError } {
         o.array("controlPoints",controls)
         if r.n("weighted")==1.0 { o.array("weights",weights) }
         o.flag("closed",r.n("closed")==1.0)
-        if r.n("periodic")==1.0 { o.flag("periodic",true) }
+        let knots=r.list("knots")
+        let degree=r.n("degree").to_u64()
+        if degree<1 || degree>knots.len() || knots.len()!=controls.len()+degree+1 { fail drawing_error("Invalid DWG spline knots") }
+        if r.n("periodic")==1.0 {
+            let clamped=true
+            let last=knots.len()-1
+            for k in 1..degree+1 {
+                if knots[k].x!=knots[0].x || knots[last-k].x!=knots[last].x { clamped=false; break }
+            }
+            if r.has("splineFlags") || !clamped { o.flag("periodic",true) }
+        }
         return
     }
     let fit = r.list("fitPoints")
@@ -115,23 +125,15 @@ priv fn dw_hatch(r:DwValue,mut o:DxJson) fails { DrawingError } {
     o.text("style",match r.bits("style") { 1 => "outer", 2 => "ignore", _ => "normal" })
     if r.n("associative")==1.0 { o.flag("associative",true) }
     let loops: Vec<str> = []
+    let face=dw_insert_face(r)?
+    let room=262144u64
     for path in r.list("paths") {
-        if (path.bits("flags")&2)==0 { fail drawing_error("Unsupported edge-based DWG hatch") }
-        let item = DxJson {}
-        let points: Vec<str> = []
-        let bends: Vec<str> = []
-        let bent = false
-        for p in path.list("points") {
-            points.push(p.xy("point"))
-            bends.push(model_number(p.n("bulge")))
-            if p.n("bulge")!=0.0 { bent = true }
-        }
-        item.array("points",points)
-        if bent { item.array("bulges",bends) }
+        let item=DxJson {}
+        dw_hatch_loop(path,face,face*r.n("elevation")+0.0,mut room,mut item)?
         item.num("flags",path.n("flags"))
         let boundaries: Vec<str> = []
         for h in path.list("boundaries") { boundaries.push(std.json.encode(dw_hex(h.x))) }
-        if !boundaries.is_empty() { item.array("boundaries",boundaries) }
+        if r.n("associative")==1.0 && !boundaries.is_empty() { item.array("boundaries",boundaries) }
         loops.push(item.json())
     }
     o.array("loops",loops)
@@ -143,9 +145,12 @@ priv fn dw_hatch(r:DwValue,mut o:DxJson) fails { DrawingError } {
         let lines: Vec<str> = []
         for line in r.list("patternLines") {
             let item = DxJson {}
-            item.num("angle",dw_degrees(line.n("angle")))
-            item.put("base",line.xy("through"))
-            item.put("offset",line.xy("offset"))
+            let angle=dw_degrees(line.n("angle"))
+            item.num("angle",if face<0.0 { 180.0-angle } else { angle })
+            let base=line.field("through")?
+            let offset=line.field("offset")?
+            item.put("base",dx_xy(face*base.x+0.0,base.y))
+            item.put("offset",dx_xy(face*offset.x+0.0,offset.y))
             let dashes = dw_numbers(line.list("dashes"))
             if !dashes.is_empty() { item.array("dashes",dashes) }
             lines.push(item.json())
@@ -155,7 +160,8 @@ priv fn dw_hatch(r:DwValue,mut o:DxJson) fails { DrawingError } {
     if r.n("gradient")!=0.0 {
         let g = DxJson {}
         g.text("name",r.s("gradientName"))
-        g.num("angle",std.num.parse_f64(std.text.fmt_f64_sci(r.n("gradientAngle")*(180.0/std.f64.PI),11)) ?? 0.0)
+        let angle=std.num.parse_f64(std.text.fmt_f64_sci(r.n("gradientAngle")*(180.0/std.f64.PI),11)) ?? 0.0
+        g.num("angle",if face<0.0 { 180.0-angle } else { angle })
         g.flag("centered",r.n("gradientShift")==0.0)
         let colors:Vec<str> = []
         for entry in r.list("gradientColors") {
@@ -181,4 +187,16 @@ priv fn dw_geometry(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
         "ACAD_TABLE" => { dw_table(db,r,mut o)? }
         _ => fail drawing_error("Unsupported DWG geometry ${r.key}")
     }
+}
+
+priv fn dw_spline_other(r:DwValue) -> str fails { DrawingError } {
+    for p in r.list("fitPoints") { if p.z.abs()>1e-9 { return "SPLINE in 3D" } }
+    for c in r.list("controls") { if c.field("point")?.z.abs()>1e-9 { return "SPLINE in 3D" } }
+    if r.has("fitPoints") {
+        let mode=r.bits("knotParameter")
+        if mode<0 || mode>2 { return "SPLINE of knot parameter $mode" }
+        let degree=r.bits("degree")
+        if degree!=3 { return "SPLINE by fit points of degree $degree" }
+    }
+    ""
 }

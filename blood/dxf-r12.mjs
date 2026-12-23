@@ -1,5 +1,6 @@
 import { toDXFR12 as reference } from "../src/dxf-r12.ts";
-import { DrawingError, lint } from "../src/lint.ts";
+import { lintAPI } from "./lint.mjs";
+import { DrawingError } from "../src/lint.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -44,7 +45,7 @@ function entity(e) {
   }
 }
 
-export function toDXFR12(drawing, call) {
+export function toDXFR12(drawing, call, lint = lintAPI(call).lint) {
   const errors = lint(drawing, { version: "R12" }).filter(
     (d) => d.severity === "error" || d.rule === "check-capped",
   );

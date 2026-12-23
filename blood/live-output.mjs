@@ -139,7 +139,11 @@ function prepare(drawing, options, format, compress) {
 
   if (!flags) return;
   const omitUndefined = format !== "dxf";
-  const source = drawingBytes(drawing, { omitUndefined });
+
+  const checkSharedSplines =
+    format === "svg" && xrefs === undefined && options.layout === undefined;
+
+  const source = drawingBytes(drawing, { omitUndefined, checkSharedSplines });
 
   if (!source) return;
 

@@ -2,6 +2,112 @@ import assert from "node:assert/strict";
 import { createDrawing, dxfEditor, toDXF } from "../src/index.ts";
 
 export async function annotations(compare, refuse, plan) {
+  const notes = createDrawing({ units: "in" });
+  notes.paragraph("A {\\H1.5x;BOLD} label", { at: [3, 4], width: 20, height: 1 });
+  notes.paragraph("{\\H2;Fixed}", { at: [7, 4], width: 20, height: 1 });
+  notes.paragraph("COLUMN ONE\\NCOLUMN TWO", {
+    at: [1, 7],
+    width: 10,
+    height: 1,
+    columns: { count: 2, height: 2, gutter: 1 },
+  });
+  const paragraphs = Buffer.from(toDXF(notes.build()));
+  const para = await dxfEditor.read(paragraphs);
+  const [relative, fixed, columns] = para.model.entities.map((v) => v.handle);
+  compare("replace inline run", paragraphs, para, (e) =>
+    e.change(relative, { text: { replace: ["BOLD", "wide"] } }),
+  );
+
+  const rewritten = compare("retain replacement paragraph codes", paragraphs, para, (e) =>
+    e.change(relative, { text: "New {\\H1.25x;\\Lheight\\l}\\Pbelow" }),
+  );
+
+  assert.ok(rewritten.includes("{\\H1.25x;\\Lheight\\l}\\Pbelow"));
+  compare("scale relative heights", paragraphs, para, (e) =>
+    e.move([relative], { about: [1, 1], scale: 2 }),
+  );
+  refuse(
+    paragraphs,
+    para,
+    plan(para, (e) => e.move([relative, fixed], { about: [1, 1], scale: 2 })),
+  );
+
+  compare("scale and rotate column data", paragraphs, para, (e) =>
+    e.move([columns], { scale: 2, rotate: 30, about: [2, 1] }),
+  );
+  compare("reflect paragraph attachments", paragraphs, para, (e) =>
+    e.mirror(
+      [relative],
+      [
+        [7, 0],
+        [7, 10],
+      ],
+    ),
+  );
+  await foreignRecords(compare, refuse, plan);
+  await copies(compare);
+
+  const styles = createDrawing({ units: "in" });
+  styles.textStyle({ name: "TITLE", font: "Arial" });
+  styles.textStyle({ name: "CAPS", font: "romans.shx" });
+  styles.line([0, 0], [20, 0]);
+  styles.block("SIGN", {}, () =>
+    styles.attribute("TAG", [0, 1], { value: "C5", height: 1, style: "CAPS" }),
+  );
+  styles.insert("SIGN", [10, 4], { scale: [-1, 1] });
+  styles.text([3, 4], "By", { height: 1, style: "CAPS" });
+  styles.text([5, 6], "Agate", { height: 1, style: "TITLE" });
+  const signs = Buffer.from(toDXF(styles.build()));
+  const placed = await dxfEditor.read(signs);
+  const labelsToMirror = placed.model.entities.slice(1).map((v) => v.handle);
+  compare("reflect TrueType ink and reversed attribute plane", signs, placed, (e) =>
+    e.mirror(labelsToMirror, [
+      [8, 0],
+      [8, 2],
+    ]),
+  );
+  compare("reflect SHX ascenders and descenders", signs, placed, (e) =>
+    e.mirror(labelsToMirror.slice(0, 2), [
+      [0, 8],
+      [2, 8],
+    ]),
+  );
+
+  compare("copy mirrored text and attributed insert", signs, placed, (e) =>
+    e.copy(labelsToMirror, {
+      mirror: [
+        [8, 0],
+        [8, 2],
+      ],
+      by: [1, 2],
+    }),
+  );
+
+  const external = Buffer.from(
+    toDXF(styles.build())
+      .replace("arial.ttf", "FIRMSERIF.TTF")
+      .replace("Arial", "Firm Serif")
+      .replace("romans.shx", "ROMANS.SHX"),
+  );
+
+  const original = await dxfEditor.read(external);
+
+  const changed = compare("retain unmeasured host style", external, original, (e) =>
+    e.model((m) => {
+      m.paragraph("{\\LNOTE:}", { at: [0, 10], height: 2, style: "TITLE" });
+      m.text([0, 20], "MEASURED", { height: 2, style: "CAPS", align: "center" });
+    }),
+  );
+
+  assert.ok(changed.includes("Firm Serif"));
+  refuse(
+    external,
+    original,
+    plan(original, (e) =>
+      e.model((m) => m.text([0, 10], "LABEL", { height: 2, style: "TITLE", align: "center" })),
+    ),
+  );
+
   const firm = createDrawing({ units: "in" });
   firm.textStyle({ name: "ROMANS", font: "romans.shx" });
   firm.layer("A-NOTE", { color: 2 }, () => firm.line([0, 0], [100, 0]));
@@ -11,6 +117,15 @@ export async function annotations(compare, refuse, plan) {
   firm.layout("Sheet2", { paper: "ANSI B" }, () => {});
   const file = Buffer.from(toDXF(firm.build()));
   const read = await dxfEditor.read(file);
+  compare("reflect named insert", file, read, (e) =>
+    e.mirror(
+      [read.model.entities.at(-1).handle],
+      [
+        [0, 0],
+        [1, 1],
+      ],
+    ),
+  );
   const style = { name: "NOTES", textHeight: 0.1, arrowSize: 0.1, landing: 0.2, gap: 0.05 };
 
   const dims = {
@@ -49,11 +164,61 @@ export async function annotations(compare, refuse, plan) {
     }),
   );
 
+  const dimRead = await dxfEditor.read(dimension);
+  const picture = dimRead.blocks.find((b) => b.name.startsWith("*D"));
+  const orderedPicture = withSortTable(dimension.toString(), dimRead, picture);
+  const sortedDim = await dxfEditor.read(orderedPicture);
+  compare(
+    "erase a dimension and its private sort table",
+    orderedPicture,
+    sortedDim,
+    (e) => e.erase(sortedDim.model.entities.at(-1).handle),
+    "remove",
+  );
+
   const note = compare("new leader", file, read, (e) =>
     e.model((m) => {
       m.leaderStyle(style);
       leader(m);
     }),
+  );
+
+  const noteRead = await dxfEditor.read(note);
+  compare(
+    "fit multileader box",
+    note,
+    noteRead,
+    (e) => e.change(noteRead.model.entities.at(-1).handle, { boxHeight: 0 }),
+    "fit",
+  );
+
+  for (const changes of [{ text: "FEED\\PTHRU" }, { height: 0.5 }, { text: "PUMP", width: 2 }]) {
+    compare(
+      "change multileader note and landing",
+      note,
+      noteRead,
+      (e) => e.change(noteRead.model.entities.at(-1).handle, changes),
+      "note",
+    );
+  }
+
+  compare(
+    "copy multileader",
+    note,
+    noteRead,
+    (e) => e.copy([noteRead.model.entities.at(-1).handle], { by: [8, 1] }),
+    "duplicates",
+  );
+  const dimensionRead = await dxfEditor.read(dimension);
+  compare(
+    "copy dimension then add a dimension",
+    dimension,
+    dimensionRead,
+    (e) => {
+      e.copy([dimensionRead.model.entities.at(-1).handle], { by: [0, 20] });
+      e.model(linear);
+    },
+    "duplicates",
   );
 
   const grid = compare("new table", file, read, (e) =>
@@ -133,6 +298,28 @@ export async function annotations(compare, refuse, plan) {
   );
 
   const mixedRead = await dxfEditor.read(mixed);
+
+  for (const [label, bytes, transform] of [
+    ["dimension picture", dimension, { by: [2, 3] }],
+    ["table in block coordinates", grid, { rotate: 90, about: [10, 2] }],
+    ["multileader context", note, { rotate: -30, scale: 2, about: [0, 0], by: [1, 2] }],
+  ]) {
+    const source = await dxfEditor.read(bytes);
+    const handle = source.model.entities.at(-1).handle;
+    compare("move " + label, bytes, source, (e) => e.move([handle], transform), "relocate");
+  }
+
+  compare(
+    "translate dimension families",
+    mixed,
+    mixedRead,
+    (e) =>
+      e.move(
+        mixedRead.model.entities.slice(2).map((v) => v.handle),
+        { by: [1, 3] },
+      ),
+    "relocate",
+  );
   compare("drop dimension families", mixed, mixedRead);
   compare("new picture after existing", mixed, mixedRead, (e) => e.model(linear), "more");
   compare("new table cell style", file, read, (e) =>
@@ -185,6 +372,47 @@ export async function annotations(compare, refuse, plan) {
       m.text([3, 4], "CENTER", { height: 1, align: "center" });
       m.text([1, 2], "NORTH", { height: 1, align: "right", style: "ROMANS", rotation: 30 });
     }),
+  );
+
+  const labels = await dxfEditor.read(justified);
+  compare(
+    "reposition justified notes",
+    justified,
+    labels,
+    (e) => {
+      e.change(labels.model.entities.at(-2).handle, { height: 2, text: "A LONGER LINE" });
+      e.change(labels.model.entities.at(-1).handle, { text: "EAST" });
+    },
+    "labels",
+  );
+  compare(
+    "reflect justified notes",
+    justified,
+    labels,
+    (e) =>
+      e.mirror(
+        labels.model.entities.slice(-2).map((v) => v.handle),
+        [
+          [5, 0],
+          [5, 3],
+        ],
+      ),
+    "labels",
+  );
+  const tags = await dxfEditor.read(tagged);
+  compare(
+    "reflect insert and attribute",
+    tagged,
+    tags,
+    (e) =>
+      e.mirror(
+        [tags.model.entities.at(-1).handle],
+        [
+          [2, 0],
+          [2, 5],
+        ],
+      ),
+    "labels",
   );
 
   compare("drop justified notes", justified, await dxfEditor.read(justified));
@@ -323,4 +551,217 @@ export async function annotations(compare, refuse, plan) {
 
   invalid.additions.model[0].columns = [-1];
   refuse(file, read, invalid);
+}
+
+// Keep the writer's sections and ownership, substituting one foreign
+// entity with a mixture of preview data and record-specific groups.
+async function foreignRecords(compare, refuse, plan) {
+  const d = createDrawing({ units: "in" });
+  d.line([1, 2], [3, 4]);
+  const lines = toDXF(d.build()).split(/\r?\n/);
+  const first = lines.indexOf("ENTITIES") + 1;
+  assert.equal(lines[first + 1], "LINE");
+  const subclass = lines.indexOf("AcDbLine", first);
+  let end = subclass + 1;
+
+  while (end < lines.length && lines[end].trim() !== "0") end += 2;
+
+  function record(kind, ...groups) {
+    const copy = lines.slice();
+    copy[first + 1] = kind;
+    copy.splice(subclass - 1, end - subclass + 1, ...groups);
+
+    return Buffer.from(copy.join("\n"));
+  }
+
+  const data = Buffer.alloc(102);
+  data.writeUInt16LE(0x5580);
+  [10, 30, 1, 40, 30, 1, 40, 10, 1, 10, 10, 1].forEach((n, i) => data.writeDoubleLE(n, 2 + 8 * i));
+  data.writeUInt32LE(0xefbeadde, 98);
+
+  for (const hex of [data.toString("hex"), data.toString("hex").toUpperCase()]) {
+    const frame = record(
+      "OLE2FRAME",
+      92,
+      2,
+      310,
+      "babe",
+      100,
+      "AcDbOle2Frame",
+      70,
+      2,
+      10,
+      "NaN",
+      20,
+      0,
+      30,
+      0,
+      11,
+      0,
+      21,
+      0,
+      31,
+      0,
+      71,
+      2,
+      72,
+      0,
+      90,
+      data.length,
+      310,
+      hex.slice(0, 101),
+      310,
+      "",
+      310,
+      hex.slice(101),
+      1,
+      "OLE",
+    );
+
+    const source = await dxfEditor.read(frame);
+    const entity = source.model.entities[0];
+    assert.equal(entity.kind, "ole-frame");
+    const transform = { by: [6, -4], about: [25, 20], scale: 1.5 };
+    compare("move OLE frame", frame, source, (e) => e.move([entity.handle], transform));
+    compare("copy OLE frame", frame, source, (e) => e.copy([entity.handle], transform));
+    refuse(
+      frame,
+      source,
+      plan(source, (e) => e.move([entity.handle], { rotate: 45, about: [0, 0] })),
+    );
+  }
+
+  for (const edge of [
+    [72, 2, 10, 4, 20, 5, 40, 2, 50, 0, 51, 360, 73, 0],
+    [72, 3, 10, 4, 20, 5, 11, 2, 21, 0, 40, 0.5, 50, 0, 51, 360, 73, 1],
+  ]) {
+    const area = record(
+      "HATCH",
+      100,
+      "AcDbHatch",
+      10,
+      0,
+      20,
+      0,
+      30,
+      7,
+      210,
+      0,
+      220,
+      0,
+      230,
+      -1,
+      2,
+      "SOLID",
+      70,
+      1,
+      71,
+      0,
+      91,
+      1,
+      92,
+      1,
+      93,
+      1,
+      ...edge,
+      97,
+      0,
+      75,
+      0,
+      76,
+      1,
+      98,
+      0,
+    );
+
+    const source = await dxfEditor.read(area);
+    const entity = source.model.entities[0];
+    assert.equal(entity.kind, "hatch");
+    compare("hatch curved edge", area, source, (e) =>
+      e.move([entity.handle], { scale: 2, rotate: 30, about: [1, 3], by: [2, 4] }),
+    );
+  }
+}
+
+async function copies(compare) {
+  const d = createDrawing({ units: "in" });
+  d.block("BRANCH", {}, () => {
+    d.circle([0, 0], 1);
+    d.circle([0, 0], 3);
+  });
+  d.block("NEST", {}, () => {
+    d.insert("BRANCH", [4, 0]);
+    d.attribute("NO", [0, 0], { value: "1", height: 0.25 });
+  });
+  d.insert("BRANCH", [3, 4]);
+  d.insert("NEST", [10, 10], { attributes: { NO: "A" } });
+  d.insert("NEST", [5, 0], { attributes: { NO: "B" } });
+  const text = toDXF(d.build()).replaceAll("BRANCH", "*U7").replaceAll("NEST", "*U9");
+  const bytes = Buffer.from(text);
+  const read = await dxfEditor.read(bytes);
+  const handles = read.model.entities.map((v) => v.handle);
+  compare("independent nested definitions", bytes, read, (e) =>
+    e.copy(handles.slice(1), { by: [5, 5] }),
+  );
+
+  // Attach a private sort table that reverses the two circles. Its
+  // copied keys must reflect the new handles and the old draw order.
+  const block = read.blocks.find((b) => b.name === "*U7");
+  const sorted = withSortTable(text, read, block);
+  const ordered = await dxfEditor.read(sorted);
+  compare("copy private draw order", sorted, ordered, (e) => e.copy([handles[0]], { by: [8, 9] }));
+}
+
+function withSortTable(text, read, block) {
+  const [a, b] = block.entities.map((v) => v.handle);
+  const seed = BigInt("0x" + read.header.handseed);
+  const plus = (n) => (seed + BigInt(n)).toString(16).toUpperCase();
+  const groups = (...pairs) => pairs.join("\r\n") + "\r\n";
+  const mark = new RegExp("\r\n *5\r\n" + block.handle + "\r\n");
+
+  const obj = groups(
+    0,
+    "DICTIONARY",
+    5,
+    plus(0),
+    330,
+    block.handle,
+    100,
+    "AcDbDictionary",
+    280,
+    1,
+    281,
+    1,
+    3,
+    "ACAD_SORTENTS",
+    360,
+    plus(1),
+    0,
+    "SORTENTSTABLE",
+    5,
+    plus(1),
+    330,
+    plus(0),
+    100,
+    "AcDbSortentsTable",
+    330,
+    block.handle,
+    331,
+    a,
+    5,
+    b,
+    331,
+    b,
+    5,
+    a,
+  );
+
+  const table = text
+    .replace(/(\$HANDSEED\r\n *5\r\n)[0-9A-F]+/, (_, prefix) => prefix + plus(2))
+    .replace(mark, (handle) => handle + groups(102, "{ACAD_XDICTIONARY", 360, plus(0), 102, "}"));
+
+  const at = table.lastIndexOf("0\r\nENDSEC");
+  assert.ok(at > 0 && table.includes("{ACAD_XDICTIONARY"));
+
+  return Buffer.from(table.slice(0, at) + obj + table.slice(at));
 }

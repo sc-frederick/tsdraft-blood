@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { inflateSync } from "node:zlib";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
-import { svgToPDF, toJSON, toSVG } from "../src/index.ts";
+import { svgToPDF, toDWG, toJSON, toSVG } from "../src/index.ts";
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/author"));
 const run = (...args) => execFileSync(binary, args, { maxBuffer: 32 * 1024 * 1024 });
@@ -27,6 +27,8 @@ const model = run("permit");
 const refs = run("permit-xrefs");
 
 compare("Drawing", model, toJSON(permit));
+
+compare("DWG", run("permit-dwg"), toDWG(permit));
 
 assert.deepEqual(Object.keys(xrefs), ["TB-ARCHD"]);
 

@@ -166,12 +166,12 @@ async function marks(compare, call) {
   await compare("unrelated dictionary", history.replace("3\nTSDRAFT", "3\nOTHER"));
   await compare("interrupted entry", history.replace("350\n00b", "999\ncomment\n350\n00b"));
 
-  for (const ambiguous of [
-    root + entries + record + record + end,
-    root + entries + entries + record + end,
-    root + "3\nACAD_TABLESTYLE\n350\nB\n" + entries + record + end,
-  ])
-    assert.equal(readObject(call, ambiguous, { geometry: true }), undefined);
+  await compare("repeated edit record", root + entries + record + record + end, { geometry: true });
+  await compare("repeated edit dictionary", root + entries + entries + record + end, {
+    geometry: true,
+  });
+  const shared = root + "3\nACAD_TABLESTYLE\n350\nB\n" + entries + record + end;
+  assert.equal(readObject(call, shared, { geometry: true }), undefined);
 }
 
 export async function checkReadObjects(call, examples = false) {

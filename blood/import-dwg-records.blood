@@ -1,8 +1,13 @@
-// Sections 9 and 10 and the object map in ODA chapter 20. Accept the
-// AC1032 framing used by the tsdraft writer, including the wide size word.
+// Sections 9 and 10 and the object map in ODA chapter 20. The size word,
+// bit streams and framing depend on the file and maintenance versions.
 namespace tsdraft
 
 pub struct DwDb {
+    version:u8=32
+    ansi:bool=true
+    page_warnings:u64=0
+    record_warnings:u64=0
+    has_measurement:bool=true
     header: DwValue
     measurement: u16
     has_fields:bool=false
@@ -10,6 +15,7 @@ pub struct DwDb {
     frames:std.BTreeMap<u64,Vec<u8>> = std.BTreeMap.new()
     edit_app:f64=0.0
     edit_dict:f64=0.0
+    hidden:std.BTreeMap<u64,bool> = std.BTreeMap.new()
     records: Vec<DwValue> = []
     index: std.BTreeMap<u64,u64> = std.BTreeMap.new()
     labels: std.BTreeMap<u64,str> = std.BTreeMap.new()
@@ -40,31 +46,61 @@ priv fn dw_section(c: DwgContainer,name: str) -> [u8] from { c } fails { Drawing
     section.data.view_of()
 }
 
-priv fn dw_fixed(data: [u8],name: str,crc: [u16],mut left: u64,mut scratch: Vec<u8>) -> DwValue fails { DrawingError } {
-    if data.len() < 46 { fail drawing_error("Short DWG $name") }
+priv fn dw_fixed(data: [u8],name: str,crc: [u16],table:[u8],version:u8,maintenance:u8,ansi:bool,mut left: u64,mut scratch: Vec<u8>) -> DwValue fails { DrawingError } {
+    if data.len() < 42 { fail drawing_error("Short DWG $name") }
     let sentinel = if name=="header" {
         [0xcfu8,0x7b,0x1f,0x23,0xfd,0xde,0x38,0xa9,0x5f,0x7c,0x68,0xb8,0x4e,0x6d,0x33,0x5f]
     } else {
         [0x8du8,0xa1,0xc4,0xb8,0xc4,0xa9,0xf8,0xc5,0xc0,0xdc,0xf4,0x5f,0xe7,0xcf,0xb6,0x8a]
     }
-    let size = std.bytes.load_u64_le(data,16)
-    if size < 5 || size > data.len()-42 { fail drawing_error("Invalid DWG $name size") }
+    let high=version>=32 || (version>=24 && maintenance>3)
+    let start=if high { 24u64 } else { 20u64 }
+    let size=if high { std.bytes.load_u64_le(data,16) } else { std.bytes.load_u32_le(data,16).to_u64() }
+    if size>data.len()-start-18 { fail drawing_error("Invalid DWG $name size") }
+    let end=start+size
     for i in 0..16 {
-        if data[i]!=sentinel[i] || data[26+size+i]!=(sentinel[i]^255) { fail drawing_error("Invalid DWG $name sentinel") }
+        if data[i]!=sentinel[i] || data[end+2+i]!=(sentinel[i]^255) { fail drawing_error("Invalid DWG $name sentinel") }
     }
-    if object_crc(data[16..24+size],crc) != std.bytes.load_u16_le(data,24+size) { fail drawing_error("Bad DWG $name CRC") }
-    let bits = std.bytes.load_u32_le(data,24).to_u64()
-    if bits <= 32 || bits > size*8 { fail drawing_error("Invalid DWG $name streams") }
-    let plan = dw_schema(name)?
-    if name == "classes" {
-        let head = [0u8; 64]
-        let _ = read_object_fields(data[24..24+size],plan.code.view_of()[0..80],32,false,32,size*8-bits,64,mut head) ?? fail drawing_error("Missing DWG class count")
-        let last = std.f64.from_bits(std.bytes.load_u64_le(head,33)).to_i64()
-        if last < 499 || last > 754 { fail drawing_error("Unsupported DWG class count") }
+    if object_crc(data[16..end],crc) != std.bytes.load_u16_le(data,end) { fail drawing_error("Bad DWG $name CRC") }
+    let payload=data[start..end]
+    if version==15 && name=="classes" {
+        let plan=legacy_plan(table,"class")?
+        let list=DwValue { key:"classes" }
+        let at=0u64
+        while at+8<=size*8 {
+            if list.children.len()>=4096 { fail drawing_error("Too many DWG classes") }
+            let rec=dw_decode(plan,payload,at,0,0,mut left,mut scratch,version,ansi)?
+            let next=std.bytes.load_u32_le(scratch,8).to_u64()
+            if next<=at { fail drawing_error("Incomplete DWG class") }
+            at=next
+            list.y+=rec.y
+            list.children.push(move rec)
+        }
+        let result=DwValue { key:"classes" }
+        result.y=list.y
+        result.children.push(move list)
+        return result
+    }
+    let begin=0u64
+    let handles=0u64
+    if version>=21 {
+        if size<5 { fail drawing_error("Short DWG $name stream") }
+        let bits=std.bytes.load_u32_le(payload,0).to_u64()
+        if bits<=32 || bits>size*8 { fail drawing_error("Invalid DWG $name streams") }
+        begin=32
+        handles=size*8-bits
+    }
+    let plan=legacy_plan(table,name)?
+    if name=="classes" {
+        let head=[0u8;64]
+        let _=read_object_fields(payload,plan.code.view_of()[0..80],version,version<21,begin,handles,64,mut head) ?? fail drawing_error("Missing DWG class count")
+        let last=std.f64.from_bits(std.bytes.load_u64_le(head,33)).to_i64()
+        if last<499 || last>4595 || (version==32 && last>754) { fail drawing_error("Unsupported DWG class count") }
         // The fifth instruction repeats CLASS_FIELDS, one per class from 500.
-        plan.code[4*20+7] = (last-499).to_u8()
+        plan.code[4*20+7]=((last-499)&255).to_u8()
+        plan.code[4*20+8]=((last-499)>>8).to_u8()
     }
-    dw_decode(plan,data[24..24+size],32,size*8-bits,0,mut left,mut scratch)?
+    dw_decode(plan,payload,begin,handles,0,mut left,mut scratch,version,ansi)?
 }
 
 @derive(Copy)
@@ -97,7 +133,7 @@ priv fn dw_directory(data: [u8]) -> Vec<DwEntry> fails { DrawingError } {
     fail drawing_error("Incomplete DWG object map")
 }
 
-priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frames:bool=false) -> DwDb fails { DrawingError } {
+priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frames:bool=false,version:u8=32) -> DwDb fails { DrawingError } {
     if !c.header.crc_ok || !c.page_map.checksum_ok || !c.section_map.checksum_ok { fail drawing_error("Bad DWG header or map checksum") }
     let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
     for s in c.sections {
@@ -110,41 +146,97 @@ priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frame
     let crc = object_crc_table()
     let left = std.num.min(length*48,6000000u64)
     let scratch: Vec<u8> = []
-    let h = dw_fixed(dw_section(c,"AcDb:Header")?,"header",crc,mut left,mut scratch)?
-    let classes = dw_fixed(dw_section(c,"AcDb:Classes")?,"classes",crc,mut left,mut scratch)?
-    let template = dw_section(c,"AcDb:Template")?
-    if template.len() < 4 { fail drawing_error("Short DWG template") }
-    let pos = 2 + 2*std.bytes.load_u16_le(template,0).to_u64()
-    if pos+2 > template.len() { fail drawing_error("Truncated DWG template") }
-    let db = DwDb { header:h,measurement:std.bytes.load_u16_le(template,pos) }
-    let objects = dw_section(c,"AcDb:AcDbObjects")?
-    if objects.len() < 4 || objects[0] != 0xca || objects[1] != 13 { fail drawing_error("Bad DWG object section") }
+    let table:Vec<u8> = if version==32 { [] } else { legacy_table(version)? }
+    let ansi=version>=21 || std.bytes.load_u16_le(c.plain_header,19)==30
+    let h=dw_fixed(dw_section(c,"AcDb:Header")?,"header",crc,table,version,c.plain_header[11],ansi,mut left,mut scratch)?
+    let classes=dw_fixed(dw_section(c,"AcDb:Classes")?,"classes",crc,table,version,c.plain_header[11],ansi,mut left,mut scratch)?
+    let by_code:std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let class_names:std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for cls in classes.list("classes") {
+        let code=cls.n("classNumber").to_u64()
+        let name=cls.s("dxfName")
+        if version<32 && (code<500 || by_code.contains(code) || name.is_empty() || name.len()>256 ||
+            class_names.contains(name) || std.text.is_ascii_digit(name.byte(0))) {
+            fail drawing_error("Invalid or ambiguous DWG class")
+        }
+        if version<32 { class_names.insert(name.clone(),true) }
+        by_code.insert(code,move name)
+    }
+    let warnings=h.y.to_u64()+classes.y.to_u64()
+    let db=DwDb { page_warnings:warnings,header:h,version,ansi,has_measurement:false,measurement:0 }
+    if c.section("AcDb:Template") is .Some(section) {
+        let template=section.data.view_of()
+        if template.len()<4 { fail drawing_error("Short DWG template") }
+        let pos=2+2*std.bytes.load_u16_le(template,0).to_u64()
+        if pos+2>template.len() { fail drawing_error("Truncated DWG template") }
+        db.measurement=std.bytes.load_u16_le(template,pos)
+        db.has_measurement=true
+    } else if !extended { fail drawing_error("Missing DWG template") }
+    let objects=dw_section(c,"AcDb:AcDbObjects")?
+    if version>=18 && (objects.len()<4 || objects[0]!=0xca || objects[1]!=13) { fail drawing_error("Bad DWG object section") }
     let entries = dw_directory(dw_section(c,"AcDb:Handles")?)?
     let plans: std.BTreeMap<u64,DwPlan> = std.BTreeMap.new()
     let frame = [0u8; 16]
+    let extensions:std.BTreeMap<u64,Vec<u8>> = std.BTreeMap.new()
+    let bit_record=if version==15 { legacy_plan(table,"79-bit")? } else { DwPlan { kind:"",code:[],fields:[] } }
     let previous: u64 = 4
     for e in entries {
         if e.offset < previous || e.offset >= objects.len() || db.index.contains(e.handle) { fail drawing_error("Overlapping or duplicate DWG record") }
         let part = objects[e.offset..objects.len()]
-        let size = read_frame(part,part.len(),true,crc,mut frame)
+        let size = read_frame(part,part.len(),version>=24,crc,mut frame)
         if size == 0 || frame[15] >= 128 { fail drawing_error("Invalid DWG record or CRC") }
         previous = e.offset+size
         let code = std.bytes.load_u16_le(frame,12).to_u64()
         if !plans.contains(code) {
-            let name = "$code"
-            if code >= 500 {
-                name = ""
-                for cls in classes.list("classes") {
-                    if cls.n("classNumber") == code.to_f64() { name = cls.s("dxfName") }
-                }
-                if name.is_empty() { fail drawing_error("Unknown DWG class $code") }
+            let name=if code<500 { "$code" } else { by_code.get_cloned(code) ?? fail drawing_error("Unknown DWG class $code") }
+            // SEQEND is exactly the common entity prefix, and the
+            // placeholder is the corresponding object prefix.
+            let layout=if extended && name=="XRECORD" {
+                legacy_plan(table,"79")?
+            } else if extended && (name=="AECC_POINT" || name=="AECC_COGO_POINT") {
+                let prefix=legacy_plan(table,"6")?
+                prefix.kind=name.clone()
+                move prefix
+            } else if extended && dw_ignored_record(name,version) {
+                let prefix=legacy_plan(table,"80")?
+                prefix.kind="HOUSEKEEPING"
+                move prefix
+            } else { legacy_plan(table,name)? }
+            if (code==79 || name=="XRECORD") && extended && version==32 {
+                layout.kind="ROUNDTRIP"
+                for f in mut layout.fields { if f.key=="editData" { f.key="groups" } }
             }
-            plans.insert(code,dw_record_plan(name)?)
+            plans.insert(code,move layout)
         }
         let .Some(plan) = plans.get_view(code) else { fail drawing_error("Missing DWG plan") }
         let data = part[frame[14].to_u64()..size-2]
-        let r = dw_decode(plan,data,frame[15].to_u64(),std.bytes.load_u64_le(frame,4),e.handle,mut left,mut scratch)?
+        let begin=frame[15].to_u64()
+        let handles=std.bytes.load_u64_le(frame,4)
+        let r=if version==15 && plan.kind=="ROUNDTRIP" {
+            let room=left
+            let item=dw_decode(bit_record,data,begin,handles,e.handle,mut room,mut scratch,version,ansi) ?? {
+                room=left
+                let plain=dw_decode(plan,data,begin,handles,e.handle,mut room,mut scratch,version,ansi)?
+                plain.key="XRECORD_UNCLAIMED"
+                move plain
+            }
+            left=room
+            move item
+        } else { dw_decode(plan,data,begin,handles,e.handle,mut left,mut scratch,version,ansi)? }
         r.z = code.to_f64()
+        if extended && r.key=="ACDBDICTIONARYWDFLT" { r.key="DICTIONARY" }
+        // The reference reads MTEXT twice to identify its column copies.
+        if !ansi { db.record_warnings+=r.y.to_u64()*(if r.key=="MTEXT" { 2u64 } else { 1u64 }) }
+        if r.key=="ROUNDTRIP" {
+            let data=r.field("groups")?
+            let at=data.x.to_u64()
+            // Unused XRECORDs are housekeeping. Decode only data the
+            // reference follows from a named dictionary or an entity.
+            let n=data.y.to_u64()
+            if n>left*8 { fail drawing_error("DWG extension exceeds budget") }
+            left-=(n+7)/8
+            extensions.insert(e.handle,scratch.view_of()[at..at+n].to_vec())
+        }
         // These records need projections beyond the canonical writer. Do
         // not return a successful read that silently drops their data.
         match r.key {
@@ -169,7 +261,7 @@ priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frame
             "VERTEX" | "POLYLINE" | "MLINE" | "GROUP" |
             "SPATIAL_FILTER" | "DBCOLOR" |
             "PDFREFERENCE" | "ACDBDICTIONARYWDFLT" | "ACDBPLACEHOLDER" => {
-                fail drawing_error("Unsupported DWG record ${r.key}")
+                if !extended { fail drawing_error("Unsupported DWG edit dependency") }
             }
             _ => {}
         }
@@ -192,7 +284,7 @@ priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frame
         if r.key=="IMAGEDEF" || r.key=="PDFDEFINITION" {
             if r.s("path").len()>4096 || r.s("page").len()>2049 { fail drawing_error("DWG reference path exceeds limit") }
         }
-        if r.key == "IMAGE" || r.key == "PDFUNDERLAY" {
+        if r.key == "IMAGE" || r.key == "PDFUNDERLAY" || r.key == "PDFREFERENCE" {
             let def = dw_handle(r.n("definition"))
             let count = db.uses.get_cloned(def) ?? 0
             db.uses.insert(def,count+1)
@@ -204,8 +296,24 @@ priv fn dw_database(c: DwgContainer,length: u64,extended:bool=false,retain_frame
         db.index.insert(e.handle,db.records.len())
         db.records.push(r)
     }
+    if version==15 { legacy_links(mut db)? }
+    if version<32 { legacy_restore(mut db,mut extensions,mut left)? }
     let dict=dw_edit_link(db,db.variable("namedObjectsDictionary"),"TSDRAFT")?
     db.edit_dict=dict
+    if !extended && dict!=0.0 && db.edit_app==0.0 { fail drawing_error("Missing DWG edit registration") }
+    if extended && dict!=0.0 { dw_load_edits(mut db,mut extensions,mut left)? }
     dw_check_edits(db)?
     db
+}
+
+// Kinds the reference sweeps without decoding their type-specific tail.
+// Never admit unknown classes or skip an entity through this list.
+priv fn dw_ignored_record(name:str,version:u8) -> bool {
+    match name {
+        "61" | "63" | "70" | "71" | "73" | "ACDBDETAILVIEWSTYLE" | "ACDBSECTIONVIEWSTYLE" |
+        "CELLSTYLEMAP" | "MATERIAL" | "MLINESTYLE" | "PLOTSETTINGS" | "SCALE" |
+        "SUN" | "VISUALSTYLE" | "RASTERVARIABLES" | "IMAGEDEF_REACTOR" | "WIPEOUTVARIABLES" => true,
+        "DATATABLE" => version<24,
+        _ => false,
+    }
 }

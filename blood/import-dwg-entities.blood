@@ -26,10 +26,11 @@ priv fn dw_paragraph(db:DwDb,r:DwValue,mut o:DxJson,attribute:bool) fails { Draw
             }
             o.put("mask",m.json())
         }
-        if r.n("columnType")!=0.0 && r.n("columnWidth")>0.0 {
+        let valid=r.n("columnType")==2.0 || (r.n("columnType")==1.0 && r.n("columnHeightCount")>=1.0)
+        if valid && r.n("columnWidth")>0.0 && r.n("gutter")>=0.0 {
             let columns = DxJson {}
             columns.num("gutter",r.n("gutter"))
-            if r.n("columnType")==1.0 || r.n("autoHeight")==1.0 {
+            if r.n("columnType")==1.0 || r.n("autoHeight",1.0)!=0.0 {
                 columns.num("height",r.n("rectHeight"))
                 if r.n("columnType")==1.0 { columns.num("count",r.n("columnHeightCount")) }
             } else {
@@ -68,18 +69,18 @@ priv fn dw_text(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
     if r.n("oblique")!=0.0 { o.num("oblique",dw_degrees(r.n("oblique"))) }
     if ((r.bits("generation")&2)!=0)!=mirror { o.flag("backward",true) }
     if (r.bits("generation")&4)!=0 { o.flag("upsideDown",true) }
-    if r.key != "TEXT" { o.text("tag",r.s("tag")) }
-    let text = r.s("text")
+    if r.key != "TEXT" { o.text("tag",dw_held(r.s("tag"))) }
+    let text = dw_held(r.s("text"))
     if r.n("attributeType")>1.0 && r.has("paragraph") {
         let para = r.field("paragraph")?
         let item = DxJson {}
         dw_paragraph(db,para,mut item,true)?
-        text=para.s("text")
+        text=dw_held(para.s("text"))
         o.put("paragraph",item.json())
     }
     if r.key=="ATTRIB" && ((r.bits("flags")&1)!=0 || r.n("invisible")==1.0) { o.flag("invisible",true) }
     if r.key == "ATTDEF" {
-        o.text("prompt",r.s("prompt"))
+        o.text("prompt",dw_held(r.s("prompt")))
         o.text("default",text)
         o.flag("invisible",(r.bits("flags")&1)!=0)
         o.flag("constant",(r.bits("flags")&2)!=0)
@@ -126,21 +127,24 @@ priv fn dw_insert(mut d:DwDrawing,db:DwDb,r:DwValue,mut o:DxJson,mut space:DxSpa
     if r.list("attributes").len()>1000 { fail drawing_error("Too many DWG attributes") }
     for child in r.list("attributes") {
         let i = d.claim(db,child.x)?
+        if db.hidden.contains(i) { continue }
         let a = db.object(child.x)?
         if a.key != "ATTRIB" { fail drawing_error("Unsupported DWG attribute $i") }
-        tags.flag(a.s("tag"),if a.has("paragraph") { !a.field("paragraph")?.s("text").is_empty() } else { !a.s("text").is_empty() })
+        tags.flag(dw_held(a.s("tag")),if a.has("paragraph") { !a.field("paragraph")?.s("text").is_empty() } else { !a.s("text").is_empty() })
         if d.geometry {
             let item = DxJson {}
             item.text("handle",a.id())
             item.text("layer",db.name(a.n("layer"))?)
             let c = a.field("color")?
             dw_pens(a,c.x.to_u64(),c.y,c.z.to_u64(),dw_linetype(db,a)?,dw_weight(a.bits("lineweight")),mut item)
+            dw_book(mut d,db,a,true,mut item)?
             dw_text(db,a,mut item)?
             attrs.push(item.json())
         }
     }
     o.put("tags",tags.json())
     if paper { space.paper_inserts.push(o.json()) }
+    dw_spatial(db,r,mut o)?
     if d.geometry { o.array("attributes",attrs) }
 }
 
@@ -165,17 +169,21 @@ priv fn dw_count(mut d:DwDrawing,mut space:DxSpace,db:DwDb,r:DwValue,layer:str,c
             let height = if r.key == "TEXT" { r.n("height") } else { r.n("textHeight") }
             item.text("kind",r.key)
             item.text("style",db.name(r.n("style"))?)
-            item.put("at",r.xy("insertion"))
+            if r.key=="TEXT" && r.n("extrusionIsDefault",1.0)==0.0 && dw_insert_face(r)?<0.0 {
+                let p=r.field("insertion")?
+                item.put("at",dx_xy(-p.x+0.0,p.y))
+            } else { item.put("at",r.xy("insertion")) }
             item.num("height",height)
-            if r.key == "MTEXT" { dx_heights(mut item,r.s("text"),height) }
+            if r.key == "MTEXT" { dx_heights(mut item,dw_held(r.s("text")),height) }
             d.charge(item.fields.len())?
             space.texts.push(item.json())
         }
         "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
             item.text("style",db.name(r.n("style"))?)
-            item.put("at",r.xy("textMidpoint"))
+            let p=r.field("textMidpoint")?
+            item.put("at",dx_xy(if dw_insert_face(r)?<0.0 { -p.x+0.0 } else { p.x },p.y))
             let overrides = false
-            for e in r.list("eed") { if e.text=="DSTYLE" && db.name(e.x)?=="ACAD" { overrides = true } }
+            for e in r.list("eed") { if e.text=="DSTYLE" && db.name(e.x)?.ascii_upper_str()=="ACAD" { overrides = true } }
             item.flag("overrides",overrides)
             d.charge(item.fields.len())?
             space.dimensions.push(item.json())
@@ -192,7 +200,7 @@ priv fn dw_count(mut d:DwDrawing,mut space:DxSpace,db:DwDb,r:DwValue,layer:str,c
 
 priv fn dw_pens(r:DwValue,raw:u64,rgb:f64,alpha:u64,line:str,weight:f64,mut o:DxJson) {
     if (raw&511)!=256 { o.num("color",(raw&511).to_f64()) }
-    if (raw&0x8000)!=0 { o.num("trueColor",(rgb.to_u64()&0xffffff).to_f64()) }
+    if (raw&0xc000)==0x8000 { o.num("trueColor",(rgb.to_u64()&0xffffff).to_f64()) }
     if alpha>>24==1 { o.text("alpha","ByBlock") }
     if alpha>>24==2 { o.num("alpha",(alpha&255).to_f64()) }
     o.optional("linetype",line)
@@ -222,6 +230,48 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
     }
     if !block && !d.geometry && !(paper && r.key=="INSERT") { return }
     if r.n("invisible")==1.0 && !(block && r.key=="ATTDEF") && r.key!="INSERT" { space.other.add("invisible"); return }
+    let plane=match r.key {
+        "ARC" | "CIRCLE" | "ELLIPSE" | "SOLID" | "TRACE" | "HATCH" | "MTEXT" => dw_insert_face(r)?,
+        "TEXT" | "ATTDEF" | "LWPOLYLINE" => if r.has("extrusion") { dw_insert_face(r)? } else { 1.0 },
+        _ => 1.0,
+    }
+    if plane==0.0 { space.other.add("${r.key} in 3D"); return }
+    if r.key=="MTEXT" && plane<0.0 { space.other.add("MTEXT seen from below"); return }
+    if r.key=="DIMENSION" || r.key=="LARGE_RADIAL_DIMENSION" || r.key=="ARC_DIMENSION" {
+        let face=dw_insert_face(r)?
+        if face!=1.0 {
+            let key=if r.key=="ARC_DIMENSION" { "ARC_DIMENSION" } else { "DIMENSION" }
+            space.other.add(if face==0.0 { "$key in 3D" } else { "$key seen from below" })
+            return
+        }
+        if r.z==20.0 && r.n("horizontalDirection")!=0.0 {
+            space.other.add("DIMENSION ordinate in a turned coordinate system")
+            return
+        }
+    }
+    if r.key=="PDFUNDERLAY" || r.key=="PDFREFERENCE" {
+        if dw_insert_face(r)?!=1.0 { space.other.add("PDFUNDERLAY in 3D"); return }
+    }
+    if r.key=="MULTILEADER" {
+        let c=r.field("context")?
+        if c.n("hasText")==1.0 || c.n("hasBlock")==1.0 {
+            let normal=c.field(if c.n("hasText")==1.0 { "normal" } else { "blockNormal" })?
+            if normal.x.abs()>1e-9 || normal.y.abs()>1e-9 || normal.z<=0.0 {
+                space.other.add("MULTILEADER in 3D")
+                return
+            }
+        }
+    }
+    if r.key=="IMAGE" || r.key=="WIPEOUT" {
+        for key in ["u","v"] {
+            let p=r.field(key)?
+            if p.z.abs()>1e-9*js_hypot(js_hypot(p.x,p.y),p.z) { space.other.add("${r.key} in 3D"); return }
+        }
+    }
+    if r.key=="SPLINE" {
+        let other=dw_spline_other(r)?
+        if !other.is_empty() { space.other.add(other); return }
+    }
     let o = DxJson {}
     o.text("handle",r.id())
     o.text("layer",layer)
@@ -238,6 +288,7 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         return
     }
     dw_pens(r,raw,color.y,alpha,line,weight,mut o)
+    dw_book(mut d,db,r,d.geometry || block,mut o)?
     if db.edit_app!=0.0 {
         for e in r.list("eed") { if e.x==db.edit_app { o.put("mark",dw_mark_json(e)) } }
     }
@@ -250,7 +301,7 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         "TEXT" => { o.text("kind","text"); dw_text(db,r,mut o)? }
         "MTEXT" => {
             o.text("kind","mtext")
-            o.text("value",r.s("text"))
+            o.text("value",dw_held(r.s("text")))
             dw_paragraph(db,r,mut o,false)?
         }
         "LINE" => {
@@ -260,17 +311,22 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         }
         "ARC" | "CIRCLE" => {
             o.text("kind",r.key.ascii_lower_str())
-            o.put("center",r.xy("center"))
+            let center=r.field("center")?
+            o.put("center",dx_xy(plane*center.x+0.0,center.y))
             o.num("radius",r.n("radius"))
             if r.key=="ARC" {
-                o.num("start",dw_degrees(r.n("startAngle")))
-                o.num("end",dw_degrees(r.n("endAngle")))
+                let a=dw_degrees(r.n("startAngle"))
+                let b=dw_degrees(r.n("endAngle"))
+                o.num("start",if plane<0.0 { dw_angle(180.0-b) } else { a })
+                o.num("end",if plane<0.0 { dw_angle(180.0-a) } else { b })
             }
         }
+        "AECC_POINT" | "AECC_COGO_POINT" => { o.text("kind","point"); o.put("at",r.xy("at")) }
         "POINT" => {
             o.text("kind","point")
             o.put("at",r.xy("at"))
-            let angle = dw_angle(-dw_degrees(r.n("xAngle")))
+            let turn=dw_degrees(r.n("xAngle"))
+            let angle=dw_angle(if dw_insert_face(r)?<0.0 { turn } else { -turn })
             if angle!=0.0 { o.num("rotation",angle) }
         }
         "LEADER" => {
@@ -292,7 +348,10 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
         "SOLID" | "TRACE" => {
             o.text("kind","solid")
             let corners:Vec<str> = []
-            for key in ["corner1","corner2","corner4","corner3"] { corners.push(r.xy(key)) }
+            for key in ["corner1","corner2","corner4","corner3"] {
+                let p=r.field(key)?
+                corners.push(dx_xy(plane*p.x+0.0,p.y))
+            }
             o.array("points",corners)
             if r.key=="TRACE" { o.flag("trace",true) }
         }
@@ -302,11 +361,21 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
             o.put("majorAxis",r.xy("majorAxis"))
             o.num("ratio",r.n("ratio"))
             if (r.n("endParameter")-r.n("startParameter")).abs()<2.0*std.f64.PI*(1.0-1e-12) {
-                for key in ["startParameter","endParameter"] { o.num(key,dw_angle(dw_degrees(r.n(key)))) }
+                let a=r.n("startParameter")
+                let b=r.n("endParameter")
+                o.num("startParameter",dw_angle(dw_degrees(if plane<0.0 { 2.0*std.f64.PI-b } else { a })))
+                o.num("endParameter",dw_angle(dw_degrees(if plane<0.0 { 2.0*std.f64.PI-a } else { b })))
             }
         }
         "IMAGE" | "WIPEOUT" => { dw_image(db,r,mut o)? }
-        "PDFUNDERLAY" => { dw_pdf(db,r,mut o)? }
+        "POLYLINE" => {
+            if !dw_heavy(mut d,db,r,mut o)? { space.other.add("POLYLINE in 3D"); return }
+        }
+        "MLINE" => {
+            let other=dw_mline(r,mut o)?
+            if !other.is_empty() { space.other.add(other); return }
+        }
+        "PDFUNDERLAY" | "PDFREFERENCE" => { dw_pdf(db,r,mut o)? }
         _ => { dw_geometry(db,r,mut o)? }
     }
     if !block && !d.geometry { d.charge(o.fields.len())?; return }
@@ -341,7 +410,7 @@ priv fn dw_entity(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace,block:bool
     }
     if r.key=="MTEXT" && d.part.field_text {
         if d.text_roots.get_cloned(dw_handle(r.n("handle"))) is .Some(id) {
-            let text=dx_field_text(mut d.fields,d.field_index,d.field_index.records[id],r.s("text"))
+            let text=dx_field_text(mut d.fields,d.field_index,d.field_index.records[id],dw_held(r.s("text")))
             o.put("fieldText",text)
             json=o.json()
         }
