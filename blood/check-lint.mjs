@@ -99,6 +99,89 @@ export function* lintCases() {
   yield drawing;
   yield plate;
   yield { ...plate, dxf: "R12" };
+
+  const views = [
+    { ...view, id: "far", layer: "0", center: [500, 300], twist: 37 },
+    { ...view, id: "near", layer: "0", center: [26, 4], twist: 15 },
+  ];
+
+  const details = [{ ...sheet, viewports: views }];
+
+  const nested = {
+    ...drawing,
+    blocks: [
+      { name: "Assembly", base: [4, 3], entities: [{ ...insert, at: [4, 3], rotation: -45 }] },
+      { name: "BORE", entities: [line, circle] },
+    ],
+    entities: [{ ...insert, block: "Assembly", rotation: 45, at: [25, 4] }],
+    layouts: details,
+  };
+
+  yield nested;
+  yield { ...nested, blocks: [{ name: "Assembly", entities: [] }] };
+  yield { ...nested, entities: [{ ...insert, block: "MISSING" }] };
+  yield {
+    ...drawing,
+    layouts: details,
+    xrefs: [{ name: "BORE", path: "part.dwg" }],
+    entities: [{ ...insert, at: [500, 300] }],
+  };
+  yield { ...plate, layouts: details };
+  yield { ...drawing, entities: sheet.entities, layouts: details };
+
+  const glyph = { glyph: 25, file: "fence.shx", after: 0, scale: -1 };
+  const fence = { name: "Fence", description: "", pattern: [1, -1], marks: [glyph] };
+
+  for (const mark of [glyph, { ...glyph, glyph: "GAP" }, { ...glyph, file: " " }]) {
+    yield {
+      ...drawing,
+      linetypes: [{ ...fence, marks: [mark] }],
+      entities: [{ ...line, linetype: "FENCE" }],
+    };
+  }
+
+  const mask = Array.from({ length: 128 }, (_, i) => [
+    Math.cos((i * Math.PI) / 64),
+    Math.sin((i * Math.PI) / 64),
+  ]);
+
+  const crossed = [...mask];
+  [crossed[7], crossed[8]] = [mask[8], mask[7]];
+  yield {
+    ...drawing,
+    entities: [mask, crossed].map((points) => ({ kind: "wipeout", layer: "0", points })),
+  };
+
+  const jog = {
+    kind: "jogged-radius-dimension",
+    layer: "0",
+    style: "SHOP",
+    center: point,
+    point: [10, 0],
+    jog: [1, 1],
+    start: [0, 2],
+  };
+
+  const placed = { ...dimension, layer: "0", textAt: [4, 1] };
+
+  for (const settings of [
+    { radialText: "horizontal", jogAngle: 30 },
+    { textFit: "outside", textMove: "free" },
+    { units: "architectural", fraction: "stacked", fractionScale: 0.75 },
+  ]) {
+    yield {
+      ...drawing,
+      dimensionStyles: [{ ...style, ...settings }],
+      entities: [
+        jog,
+        { ...jog, jog: [9.9, 0] },
+        placed,
+        { ...placed, textBelow: "SIDE" },
+        { ...dimension, layer: "0", to: [0.125, 0.25], textBelow: "BASE" },
+      ],
+    };
+  }
+
   yield {
     ...drawing,
     units: "bad",
@@ -280,6 +363,20 @@ export function* lintCases() {
     value: "A\\PB\\N",
   };
 
+  yield {
+    ...drawing,
+    entities: [
+      ...["C:\\Plans", "..\\Parts", "\\S1/2;", "{\\Kpart}", "A\\\\P"].map((value) => ({
+        ...sheet.entities[0],
+        value,
+      })),
+      ...["\\T1;", "\\H0;", "\\Z", "\\FNoSuchFont;", "\\fArial|i1;", "\\pxqZ;"].map((value) => ({
+        ...paragraph,
+        value,
+      })),
+    ],
+  };
+
   const tri = [point, [1, 0], [0, 1]];
   const spline = { kind: "spline", layer: "0" };
   yield {
@@ -419,6 +516,15 @@ export function* lintCases() {
     entities: [
       { ...insert, scale: [-2, 3], rotation: 30, attributes: { NOTE: "GROUND\\PLEVEL" } },
       { ...insert, attributes: { NOTE: "FLOOR\\N" } },
+    ],
+  };
+  yield {
+    ...drawing,
+    textStyles: [{ name: "Label", font: "Arial" }],
+    tableStyles: [{ name: "Schedule", textHeight: 0.125, header: { textStyle: "Label" } }],
+    entities: [
+      { ...schedule, header: ["%%c", "%%d"], rows: [[{ text: "%%c" }, "%%d"]] },
+      { ...schedule, columns: [0.01, 1], title: "%%c" },
     ],
   };
   yield {

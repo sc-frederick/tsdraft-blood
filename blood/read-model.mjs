@@ -1,6 +1,7 @@
 // A standalone read returns a serializable snapshot. It deliberately has
 // a separate contract from readDXF(), which also preserves undefined handles,
 // dictionary prototypes, stream errors, filters and partial reads.
+import { requestBytes } from "./response.mjs";
 import { isBoolean } from "../src/guards.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -8,16 +9,7 @@ const limit = 64 * 1024 * 1024;
 
 export function readSnapshot(call, symbol, input, geometry) {
   const capacity = Math.min(limit, 8192 + input.byteLength * (geometry ? 3 : 2));
-  let bytes = call(symbol + (geometry ? "_geometry" : ""), input, capacity, true);
-
-  if (bytes?.length === 4) {
-    const required = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-
-    if (required <= capacity || required > limit) return;
-    bytes = call(symbol + (geometry ? "_geometry" : ""), input, required, true);
-
-    if (bytes?.length !== required) return;
-  }
+  const bytes = requestBytes(call, symbol + (geometry ? "_geometry" : ""), input, capacity, limit);
 
   if (bytes) return decoder.decode(bytes);
 }

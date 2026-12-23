@@ -22,8 +22,8 @@ priv fn lint_columns(n: std.json.DocNode, columns: std.json.DocNode) -> str {
 
 // Parse the exact UTF-16 code units used for paragraph layout. We need
 // only its diagnostic and flags, so bound the record space independently.
-priv fn lint_para_flags(value: str, mut log: LintLog) -> (u64, u32) {
-    if value.len() > 262144 { log.complete = false; return (0,0) }
+priv fn lint_para_flags(value: str, mut log: LintLog) -> (str, u32) {
+    if value.len() > 262144 { log.complete = false; return ("",0) }
     let input = std.bytes.Bytes.new()
     for c in value.chars() {
         if c <= 65535 { input.push_u16_le(c.to_u16()) }
@@ -34,17 +34,18 @@ priv fn lint_para_flags(value: str, mut log: LintLog) -> (u64, u32) {
         }
     }
     let output: Vec<u8> = Vec.filled(std.num.min(1048576, 256 + 16*value.len()), 0)
-    let _ = para_parse(input, mut output) ?? { log.complete = false; return (0,0) }
+    let _ = para_parse(input, mut output) ?? { log.complete = false; return ("",0) }
     let head = std.bytes.load_u32_le(output, 0)
     let code = (head & 255).to_u64()
-    if code >= RULE_PARAGRAPH.len() || (code > 0 && RULE_PARAGRAPH[code].is_empty()) { log.complete = false; return (0,0) }
-    (code,head)
+    if code >= RULE_PARAGRAPH.len() { log.complete = false; return ("",0) }
+    if code == 0 || !RULE_PARAGRAPH[code].is_empty() { return (RULE_PARAGRAPH[code].clone(),head) }
+    (lint_para_issue(code,input,output,mut log),head)
 }
 
 priv fn lint_paragraph(n: std.json.DocNode, value: str, at: LintAt, index: LintIndex, mut log: LintLog) {
-    let (code,head) = lint_para_flags(value,mut log)
-    if code > 0 {
-        lint_error(mut log, at, "paragraph", RULE_PARAGRAPH[code])
+    let (issue,head) = lint_para_flags(value,mut log)
+    if !issue.is_empty() {
+        lint_error(mut log, at, "paragraph", issue)
     } else if head & 256 != 0 {
         let style = rule_name(lint_str(n, "style"), mut log)
         if n.get("style").is_none() || style.key == "standard" || index.names.contains("shx/${style.key}") {
@@ -56,8 +57,59 @@ priv fn lint_paragraph(n: std.json.DocNode, value: str, at: LintAt, index: LintI
 }
 
 priv fn lint_attribute_paragraph(value: str, label: str, shx: bool, at: LintAt, mut log: LintLog) {
-    let (code,head) = lint_para_flags(value,mut log)
-    if code > 0 { lint_error(mut log,at,"paragraph","$label: ${RULE_PARAGRAPH[code]}") }
+    let (issue,head) = lint_para_flags(value,mut log)
+    if !issue.is_empty() { lint_error(mut log,at,"paragraph","$label: $issue") }
     else if shx && head & 256 != 0 { lint_error(mut log,at,"paragraph","$label: ${RULE_PARAGRAPH[21]}") }
     else if head & 512 != 0 { lint_warn(mut log,at,"paragraph","$label: $RULE_PARAGRAPH_COLUMN_BREAK") }
+}
+
+// The parser's quoted range is in UTF-16 units and can name an argument,
+// a font, a property or the unknown code itself. Quote at most 64 units.
+priv fn lint_para_issue(code: u64, input: [u8], record: [u8], mut log: LintLog) -> str {
+    let letter = std.text.from_scalar(std.bytes.load_u32_le(record,4))
+    let start = std.bytes.load_u32_le(record,8).to_u64()
+    let end = std.bytes.load_u32_le(record,12).to_u64()
+    if end < start || end > input.len/2 { log.complete = false; return "" }
+    let arg = ""
+    for i in start..std.num.min(end,start+64) {
+        let c = para_unit(input,i)
+        if c >= 0xd800 && c <= 0xdfff { log.complete = false; return "" }
+        arg.push(std.text.from_scalar(c))
+    }
+    if end-start > 64 { arg.push("...") }
+    let label = "The paragraph code \\$letter"
+    match code {
+        8 => {
+            let purpose = match letter {
+                "T" => "sets the spacing of the characters after it",
+                "X" => "starts the part of a dimension's text below its line",
+                "M" | "m" => "holds a character of a code page",
+                "O" => "draws a line over the characters after it",
+                _ => { log.complete = false; return "" },
+            }
+            "$label, which $purpose, is not laid out yet, so tsdraft refuses it"
+        },
+        9 => "$label has no ; to end it",
+        10 => "The paragraph code \\$arg is not one tsdraft knows. Write \\\\ for a backslash",
+        11 => {
+            let required = match letter {
+                "H" => "a height above 0, in drawing units, or with an x after it a factor of the height before it",
+                "W" => "a width factor above 0",
+                "Q" => "an oblique angle in degrees, from -85 to 85",
+                "A" => "0, 1 or 2: on the baseline, centered or at the top",
+                "C" => "a color number from 0 to 257",
+                "c" => "a true color, a whole number from 0 to 16777215 with its blue first",
+                _ => { log.complete = false; return "" },
+            }
+            "$label takes $required, and a ; after it"
+        },
+        12 => "$label names the font \"$arg\", which is not one of FONTS",
+        13 => "$label sets bold in \"$arg\", an SHX font, which has no bold",
+        14 => "$label sets bold in \"$arg\", which has no bold face, and tsdraft has no widths for the bold the leading CAD app makes of it",
+        15 => "$label sets italic, and tsdraft has no widths for italic letters",
+        16 => "$label has the option \"$arg\", which tsdraft does not know: a font takes b0 or b1 for bold, i0, and c and p with a number",
+        17 => "$label gives its option $arg twice. Give each of b, i, c and p once",
+        22 => "The paragraph code \\p has the option \"$arg\", which tsdraft does not know: it takes i, l, r, b and a with a number, t with numbers or z, q with l, c, r, j or d, and s with m or e and a number",
+        _ => { log.complete = false; "" },
+    }
 }

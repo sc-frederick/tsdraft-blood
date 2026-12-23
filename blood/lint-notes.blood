@@ -12,6 +12,12 @@ priv struct LintDimStyle {
     priv suffix: str,
     priv zeros: str,
     priv simple: bool,
+    priv outside: bool,
+    priv leader: bool,
+    priv jog: f64,
+    priv extension: f64,
+    priv fraction: str,
+    priv fraction_scale: f64,
     priv horizontal: bool,
     priv factors: LintPoint,
     priv font: u64,
@@ -227,13 +233,17 @@ priv fn lint_note_style(n: std.json.DocNode, leader: bool, mut index: LintIndex,
     let factors = index.style_factors.get_cloned(t.key) ?? LintPoint { x: 1.0, y: 0.0 }
     let architectural = lint_str(n, "units") == "architectural"
     let font = index.ids.get_cloned("font/${t.key}") ?? 0
-    let simple = (!architectural || lint_has(["", "inline"],lint_str(n,"fraction"))) &&
-        factors.x >= 0.01 && factors.x <= 100.0 && factors.y.abs() <= 85.0 && lint_has(["", "inside"], lint_str(n, "textFit"))
+    let simple = factors.x >= 0.01 && factors.x <= 100.0 && factors.y.abs() <= 85.0
+    let outside = !lint_has(["", "inside"], lint_str(n, "textFit"))
+    let lead = if n.get("textMove").is_some() { lint_str(n, "textMove") == "leader" } else { lint_str(n, "textFit") == "leader" }
     index.dims.insert(k.key.clone(), LintDimStyle {
         height: lint_written(lint_num(n, "textHeight", 0.0)), arrow: lint_written(lint_num(n, "arrowSize", 0.0)),
         gap: lint_written(lint_num(n, "textGap", 0.0)), scale: lint_written(lint_num(n, "scale", 1.0)),
         measurement: lint_written(lint_num(n, "measurementScale", 1.0)), precision: lint_num(n, "precision", 0.0).to_u64(),
         closed: arrow == "" || arrow == "closed-filled", prefix: lint_str(n, "prefix"), suffix: lint_str(n, "suffix"),
+        outside, leader: lead, jog: lint_written(lint_num(n,"jogAngle",45.0)),
+        extension: lint_written(lint_num(n,"lineExtension",lint_num(n,"arrowSize",0.0))),
+        fraction: cad_str(n,"fraction","inline"), fraction_scale: lint_written(lint_num(n,"fractionScale",1.0)),
         factors, horizontal: lint_str(n, "radialText") == "horizontal", centered: lint_str(n, "textPlacement") == "centered",
         font, architectural, free: lint_str(n,"textMove") == "free", arc_symbol: lint_str(n, "arcSymbol") != "none", zeros: lint_str(n, if architectural { "feetInchZeros" } else { "suppressZeros" }), simple })
 }
@@ -337,33 +347,58 @@ priv fn lint_measure(n: std.json.DocNode, aligned: bool, s: LintDimStyle, at: Li
     let problem = lint_digit_problem(value, s)
     if !problem.is_empty() { lint_error(mut log, at, "dimension", problem); return }
     if !s.simple || value >= 1e8 || scale <= 0.0 || scale > 1e15 || s.scale > 1e15 ||
-        n.get("textAt").is_some() ||
+        lint_hypot(lint_point(n, "textAt")) > 1e30 ||
         lint_hypot(a) > 1e30 || lint_hypot(b) > 1e30 || lint_hypot(lint_point(n, "line")) > 1e30 || lint_num(n, "offset", 0.0).abs() > 1e30 {
         log.complete = false
         return
     }
     let centered = if n.get("textPlacement").is_some() { lint_str(n,"textPlacement") == "centered" } else { s.centered }
-    let arrows = s.closed && s.arrow > 0.0
-    if !centered && !arrows { return }
-    let (text, below) = lint_dim_texts(n, s, value)
-    let laid = 0.0
-    if centered {
-        laid = lint_dimension_width(text,s,scale,mut log)
-        if !below.is_empty() { laid = std.num.max(laid,lint_dimension_width(below,s,scale,mut log)) }
-        if !log.complete { return }
-    }
-    if !arrows {
-        if centered && laid + 2.0 * (s.gap*scale) > length { lint_error(mut log,at,"dimension",RULE_DIMENSION_CENTERED_WIDE) }
+    if n.get("textAt").is_some() {
+        if n.get("textBelow").is_some() {
+            lint_error(mut log, at, "dimension", "where textBelow goes with a placed measurement is not laid out yet, so tsdraft refuses it. Leave textBelow or textAt out")
+        }
         return
     }
-    let room = lint_arrow_room(text, s, scale, centered)
-    if !below.is_empty() {
-        let needs = lint_arrow_room(below, s, scale, centered)
-        if needs > room { room = needs; text = move below }
+    let leader = if n.get("textMove").is_some() { lint_str(n,"textMove") == "leader" } else { s.leader }
+    let arrows = s.closed && s.arrow > 0.0 && (!s.outside || leader)
+    if !centered && !arrows && !s.outside { return }
+    let (text, below) = lint_dim_texts(n, s, value)
+    let laid = lint_dimension_width(text,s,scale,mut log)
+    if !below.is_empty() { laid = std.num.max(laid,lint_dimension_width(below,s,scale,mut log)) }
+    if !log.complete { return }
+    let ends = 2.0 * (s.arrow*scale)
+    let gaps = 2.0 * (s.gap*scale)
+    let room = 0.0
+    let use_lower = false
+    if arrows {
+        let (top, lower) = lint_dim_texts(n,s,value,"width")
+        room = lint_arrow_room(top, s, scale, centered)
+        if !lower.is_empty() {
+            let needs = lint_arrow_room(lower, s, scale, centered)
+            if needs > room { room = needs; use_lower = true }
+        }
+        if length > room { room = (if centered { laid+ends } else { std.num.max(laid,ends) }) + gaps }
     }
-    if centered && length > room { room = laid + 2.0 * (s.arrow*scale) + 2.0 * (s.gap*scale) }
-    if length <= room {
+    if arrows && length <= room {
+        let (upper, lower) = lint_dim_texts(n,s,value,"inline")
+        let text = if use_lower { lower.clone() } else { upper.clone() }
         lint_error(mut log, at, "dimension", "its text may not fit between its extension lines: it measures ${model_number(lint_written(length))}, and its text, ${std.json.encode(text)}, and its arrowheads may need ${model_number(lint_written(room))}. The leading CAD app then turns closed filled arrowheads outward, by the width of the text in its font, which tsdraft does not hold. Give it more room, a smaller text or arrow size, or the arrowhead \"architectural-tick\", which is drawn the same either way")
+        return
+    }
+    if !s.outside {
+        if centered && laid + gaps > length { lint_error(mut log,at,"dimension",RULE_DIMENSION_CENTERED_WIDE) }
+        return
+    }
+    let out = laid + gaps > length || (s.closed && !leader && ends > 0.0 && centered &&
+        length > ends + gaps && length < ends + laid + 2.0*gaps && ends > laid)
+    // An elbow exactly on the clearance boundary requires the two
+    // projected extension feet and the text's orientation.
+    if out && leader && gaps == 0.0 { log.complete = false; return }
+    if leader && centered && s.closed { lint_error(mut log, at, "dimension", RULE_DIM_CENTERED) }
+    else if out && n.get("textBelow").is_some() {
+        lint_error(mut log, at, "dimension", "its text moves outside the extension lines. Where textBelow goes then is not laid out yet, so tsdraft refuses it. Give it more room, or leave textBelow out")
+    } else if s.arrow*scale >= 2.0*(s.height*scale) {
+        lint_error(mut log, at, "dimension", "its style lets text move outside and its arrowheads are at least twice the text height. How the leading CAD app fits them together is not laid out yet, so tsdraft refuses it. Use a smaller arrow size")
     }
 }
 
@@ -404,7 +439,7 @@ priv fn lint_dim_body(n: std.json.DocNode, kind: str, at: LintAt, sound: bool, m
         if reads > index.budget { log.complete = false; return }
         index.budget -= reads
         if kind == "linear-dimension" || kind == "aligned-dimension" { lint_measure(n, kind == "aligned-dimension", s, at, mut log) }
-        else if kind == "radius-dimension" || kind == "diameter-dimension" || kind == "ordinate-dimension" {
+        else if kind == "radius-dimension" || kind == "jogged-radius-dimension" || kind == "diameter-dimension" || kind == "ordinate-dimension" {
             lint_other_measure(n, kind, s, at, mut log)
         } else if kind == "angular-dimension" || kind == "arc-length-dimension" {
             let problem = lint_arc_dimension(n, kind == "angular-dimension", s, mut log)
@@ -482,8 +517,8 @@ priv fn lint_other_measure(n: std.json.DocNode, kind: str, s: LintDimStyle, at: 
         if kind == "diameter-dimension" { length *= 2.0 }
         if lint_written(length) == 0.0 { lint_error(mut log, at, "dimension", RULE_RADIAL_NO_RADIUS); return }
         if !s.prefix.is_empty() { lint_error(mut log, at, "dimension", RULE_RADIAL_PREFIX); return }
-        if n.get("textFromCenter").is_some() {
-            if s.horizontal { lint_error(mut log, at, "dimension", RULE_RADIAL_PLACED_LEVEL); return }
+        if n.get("textFromCenter").is_some() || kind == "jogged-radius-dimension" {
+            if s.horizontal && kind != "jogged-radius-dimension" { lint_error(mut log, at, "dimension", RULE_RADIAL_PLACED_LEVEL); return }
             let centered = if n.get("textPlacement").is_some() { lint_str(n, "textPlacement") == "centered" } else { s.centered }
             if centered { lint_error(mut log, at, "dimension", RULE_RADIAL_CENTERED); return }
         }
@@ -492,7 +527,10 @@ priv fn lint_other_measure(n: std.json.DocNode, kind: str, s: LintDimStyle, at: 
     let value = length * s.measurement
     let problem = lint_digit_problem(value, s)
     if !problem.is_empty() { lint_error(mut log, at, "dimension", problem); return }
-    if !s.simple || value >= 1e8 { log.complete = false }
+    if value >= 1e8 { log.complete = false; return }
+    if kind == "jogged-radius-dimension" && !lint_jog_fits(n, s, scale, length, value, mut log) {
+        lint_error(mut log, at, "dimension", "its jog leaves the stretch from the jog to the arc shorter than its text and a gap each side, and where the leading CAD app then puts the text is not laid out yet, so tsdraft refuses it. Move the jog toward the center")
+    }
 }
 
 priv fn lint_arrow_room(text: str, s: LintDimStyle, scale: f64, centered: bool) -> f64 {

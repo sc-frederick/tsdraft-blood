@@ -59,7 +59,7 @@ function check(sheets, title) {
   const streams = [
     ...compressed
       .toString("latin1")
-      .matchAll(/<< \/Length (\d+) \/Filter \/FlateDecode[^\r\n]* >>\nstream\n/g),
+      .matchAll(/\/Length (\d+) \/Filter \/FlateDecode[^\r\n]* >>\nstream\n/g),
   ];
 
   assert.ok(streams.length >= sheets.length);
@@ -287,6 +287,7 @@ try {
     "</svg>",
     "<defs>" + shading + defs.join("") + "</defs>" + uses.join("") + "</svg>",
   );
+
   check([all, all]);
 
   for (const invalid of [
@@ -295,6 +296,51 @@ try {
     all.replace("data:image/png;base64,", "data:image/png;base64,?"),
   ])
     run(["-"], invalid, false);
+
+  // OCG transitions, nested transparent forms and clips must preserve the
+  // outer pen and use a single opacity at overlapping strokes.
+  const fadedMark =
+    '<path stroke="#cc1199" stroke-width="0.1" d="M 3 1 C 2 0 4 0 3 2" data-layer="Details"/>';
+  const fade =
+    '<g opacity="0.33333">' +
+    fadedMark +
+    '<g opacity=".5" transform="rotate(12)">' +
+    fadedMark +
+    "</g></g>";
+  const clipped = '<clipPath id="inner"><rect x="0" y="0" width="8" height="2"/></clipPath>';
+  const blend = pages[0].replace(
+    "</svg>",
+    clipped + '<g clip-path="url(#inner)">' + fade + fade + '</g><g opacity="0"></g></svg>',
+  );
+  const more = picture.replace(/(<use [^>]*\/>)/g, '<g opacity="0.6">$1</g>');
+  const labels = pages[0].replace(/(<text [^>]*>[^<]*<\/text>)/g, '<g opacity="0.33333">$1</g>');
+  const hatch = reuse.replace(mark, '<g opacity=".25">' + mark + "</g>");
+  check([blend, more, labels, hatch, blend]);
+
+  for (const value of ["-1", "1.0", "0.", "0.333333", "1.1", "2", "1E0"])
+    run(["-"], blend.replace('opacity="0.33333"', 'opacity="' + value + '"'), false);
+  run(["-"], blend.replace("clip-path=", 'opacity="0.5" clip-path='), false);
+
+  const links = createDrawing({ units: "ft" });
+  links.layout("G-001", { paper: "ARCH D" }, (sheet) => {
+    links.text([1, 20], "1 / S-6", { height: 0.25, id: "ref-1" });
+    sheet.link("ref-1", { layout: "S-6", view: [2, 2, 12, 10], title: "Connection A & B • 🌎" });
+    sheet.link([1, 1, 3, 2], { layout: "s-6" });
+  });
+  links.layout("S-6", { paper: "ARCH E" }, (sheet) => {
+    sheet.link([30, 1, 35, 2], { layout: "G-001", title: "Index" });
+    sheet.link([40, 30, 47, 35], { layout: "S-6", view: [2, 2, 12, 10] });
+  });
+  const set = links.build();
+  const index = toSVG(set, { layout: "G-001" });
+  const detail = toSVG(set, { layout: "S-6" });
+  const pair = check([index, detail]);
+  assert.match(pair.toString("latin1"), /\/Subtype \/Link/);
+  same(plot(["--compress", "-"], JSON.stringify(set)), pair);
+  check([index]); // Missing targets leave an empty annotation list.
+  check([detail, index, detail]);
+  run(["-"], index.replace(/data-link-view="[^"]+"/, 'data-link-view="1 2 1 2"'), false);
+  run(["-"], index.replace('visibility="hidden" data-link=', "data-link="), false);
 
   const groups = ["Z", "𝄞", "Ä", "Ｗ", "A&amp;B", "𝄞A"].map(
     (layer) => `<line x1="1" y1="3" x2="1" y2="2" stroke="#123456" data-layer="${layer}"/>`,

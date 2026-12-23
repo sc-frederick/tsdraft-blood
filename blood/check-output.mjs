@@ -1,6 +1,7 @@
 // Exercise whole-drawing exports, counting successes independently of JS
 // fallback. An installed wrapper must not hide an unimplemented operation.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   createDrawing,
   DrawingError,
@@ -87,6 +88,51 @@ export function checkOutput(call) {
     }
   }
 
+  const label = createDrawing();
+  label.textStyle({ name: "NOTE", font: "Arial" });
+  label.line([0, 2], [7, 1], { transparency: 50 });
+  label.layout("Notes", { paper: "ANSI A" }, () => {
+    label.text([1, 2], "A ± ∅ ÉΔ", { style: "NOTE", height: 0.25 });
+    label.line([2, 1], [5, 3], { transparency: 70 });
+  });
+  const sheet = label.build();
+  const drawing = JSON.stringify(sheet);
+  const ink = [3, 99, 0];
+  const background = [242, 230, 250];
+  const view = [-1, -1, 8, 3];
+  const options = {
+    ink,
+    background,
+    view,
+    margin: 2,
+    strokeWidth: 0.125,
+    drawNoPlot: true,
+    plotTransparency: true,
+  };
+  const svg = toSVG(sheet, options);
+  compare(() => engine.svgJSON(drawing, options), svg, "SVG colors, view and transparency");
+
+  const font = readFileSync(
+    new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
+  );
+  const filesJSON = JSON.stringify({ fonts: { Arial: font.toString("base64") } });
+  const pdf = toPDF(sheet, {
+    fonts: { Arial: font },
+    plotTransparency: true,
+    deflate: engine.deflatePDF,
+  });
+  assert.ok(Buffer.from(pdf).includes("/Subtype /Type0"));
+  compare(
+    () => engine.plotJSON(drawing, { assets: filesJSON, plotTransparency: true, compress: true }),
+    pdf,
+    "font subsets and transparency",
+  );
+  assert.throws(() => engine.svgJSON(drawing, { margin: Infinity }), TypeError);
+  assert.throws(() => engine.svgJSON(drawing, { view: [0, 1, 2] }), TypeError);
+  assert.throws(() => engine.svgJSON(drawing, { ink: [0, NaN, 2] }), TypeError);
+  assert.throws(() => engine.svgJSON(drawing, { drawNoPlot: 1 }), TypeError);
+  assert.throws(() => engine.plotJSON(drawing, { plotTransparency: 1 }), TypeError);
+
   const photo = createDrawing();
   const key = "現場/site.png";
   const png = rasterSamples().at(-1);
@@ -134,6 +180,11 @@ export function checkOutput(call) {
   const linkedSVG = toSVG(host, { xrefs: xref(png) });
   compare(() => engine.svgJSON(JSON.stringify(host), { xrefs: linked }), linkedSVG, "xref assets");
   const fallback = outputAPI(() => undefined, engine);
+  assert.equal(fallback.svgJSON(drawing, options), svg);
+  assert.deepEqual(
+    fallback.plotJSON(drawing, { assets: filesJSON, plotTransparency: true, compress: true }),
+    pdf,
+  );
   assert.equal(fallback.svgJSON(json, { assets }), expected);
   assert.equal(fallback.svgJSON(JSON.stringify(host), { xrefs: linked }), linkedSVG);
   assert.deepEqual(fallback.plotJSON(json, { assets }), toPDF(picture, files));

@@ -1,4 +1,5 @@
-import { isString } from "../src/guards.ts";
+import { requestBytes } from "./response.mjs";
+import { isPlainRecord, isString } from "../src/guards.ts";
 
 const encode = new TextEncoder();
 const limit = 64 * 1024 * 1024;
@@ -41,7 +42,33 @@ export function plotAPI(call) {
 
     const { deflate, title, fonts, missing } = options;
 
-    if (fonts || missing || (deflate && deflate !== deflatePDF)) return;
+    if (missing || (deflate && deflate !== deflatePDF)) return;
+
+    const files = [];
+    let total = 0;
+
+    if (fonts !== undefined) {
+      if (!isPlainRecord(fonts)) return;
+      total = 4;
+
+      for (const [key, file] of Object.entries(fonts)) {
+        if (
+          files.length >= 4096 ||
+          !key.isWellFormed() ||
+          key.length > 4096 ||
+          !(file instanceof Uint8Array)
+        )
+          return;
+        const name = encode.encode(key);
+
+        total += 8 + name.length + file.length;
+
+        if (total > limit) return;
+        files.push([name, file]);
+      }
+
+      if (!files.length) total = 0;
+    }
 
     if (
       title !== undefined &&
@@ -66,16 +93,29 @@ export function plotAPI(call) {
 
     if (name && name.length > titleLimit) return;
     const n = name?.length ?? 0;
-    const header = 12 + n + 4 * pages.length;
+    const header = 12 + n + 4 * pages.length + total;
     const memory = new Uint8Array(header + Math.min(limit, characters * 3));
     const view = new DataView(memory.buffer);
-    view.setUint32(0, deflate ? level : 0, true);
+    view.setUint32(0, (deflate ? level : 0) | (total ? 256 : 0), true);
     view.setUint32(4, pages.length, true);
     view.setUint32(8, name === undefined ? 0xffffffff : n, true);
 
     if (name) memory.set(name, 12);
 
     let at = 12 + n;
+
+    if (total) {
+      view.setUint32(at, files.length, true);
+      at += 4;
+
+      for (const [key, file] of files) {
+        view.setUint32(at, key.length, true);
+        view.setUint32(at + 4, file.length, true);
+        memory.set(key, at + 8);
+        memory.set(file, at + 8 + key.length);
+        at += 8 + key.length + file.length;
+      }
+    }
 
     for (const page of pages) {
       if (at + 4 > memory.length) return;
@@ -88,7 +128,7 @@ export function plotAPI(call) {
 
     const capacity = Math.min(256 * 1024 * 1024, 32768 + at * 2 + n * 2 + pages.length * 1024);
 
-    return call("tsdraft_plot", memory.subarray(0, at), capacity, true);
+    return requestBytes(call, "tsdraft_plot", memory.subarray(0, at), capacity);
   }
 
   return { deflatePDF, document };

@@ -1,5 +1,6 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
+import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";
 
@@ -34,6 +35,7 @@ function assetsOf(source) {
   const files = {};
 
   if (Object.hasOwn(source, "fonts")) files.fonts = entries(source.fonts, decode);
+
   if (Object.hasOwn(source, "images")) files.images = entries(source.images, decode);
 
   if (Object.hasOwn(source, "underlays"))
@@ -135,18 +137,7 @@ export function outputAPI(call, engine) {
       65536 + Math.ceil(factor * header.getUint32(0, true) + header.getUint32(8, true)),
     );
 
-    let bytes = call("tsdraft_output", input, size, true);
-
-    if (bytes?.length === 4) {
-      const required = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-
-      if (required <= size || required > limit) return;
-      bytes = call("tsdraft_output", input, required, true);
-
-      if (bytes?.length !== required) return;
-    }
-
-    return bytes;
+    return requestBytes(call, "tsdraft_output", input, size, limit);
   }
 
   return {
@@ -167,15 +158,67 @@ export function outputAPI(call, engine) {
 
       return data ? decoder.decode(data) : engine.toDXF(engine.fromJSON(json));
     },
-    svgJSON(json, { layout, xrefs, assets } = {}) {
+    svgJSON(
+      json,
+      {
+        layout,
+        xrefs,
+        assets,
+        background,
+        ink,
+        view,
+        margin,
+        strokeWidth,
+        drawNoPlot,
+        plotTransparency,
+      } = {},
+    ) {
       if (layout !== undefined && !isString(layout)) throw new TypeError("Expected a layout name");
-      const data = output(json, xrefs, { format: "svg", layout }, assets);
+
+      function numbers(value, length) {
+        if (value === undefined) return;
+
+        if (!Array.isArray(value) || value.length !== length)
+          throw new TypeError("Expected an array of " + length + " numbers");
+        const items = [...value];
+
+        if (items.length !== length || !items.every(Number.isFinite))
+          throw new TypeError("Expected finite numbers");
+
+        return items;
+      }
+
+      if (
+        (margin !== undefined && !Number.isFinite(margin)) ||
+        (strokeWidth !== undefined && !Number.isFinite(strokeWidth))
+      )
+        throw new TypeError("Expected a finite margin and stroke width");
+
+      if (
+        (drawNoPlot !== undefined && !isBoolean(drawNoPlot)) ||
+        (plotTransparency !== undefined && !isBoolean(plotTransparency))
+      )
+        throw new TypeError("Expected boolean display options");
+      const options = {
+        layout,
+        background: numbers(background, 3),
+        ink: numbers(ink, 3),
+        view: numbers(view, 4),
+        margin,
+        strokeWidth,
+        drawNoPlot,
+        plotTransparency,
+      };
+      const data = output(json, xrefs, { format: "svg", ...options }, assets);
 
       return data
         ? decoder.decode(data)
-        : engine.toSVG(engine.fromJSON(json), { layout, ...documents(xrefs, assets, engine) });
+        : engine.toSVG(engine.fromJSON(json), { ...options, ...documents(xrefs, assets, engine) });
     },
-    plotJSON(json, { layouts, xrefs, assets, title, compress = false } = {}) {
+    plotJSON(json, { layouts, xrefs, assets, title, compress = false, plotTransparency } = {}) {
+      if (plotTransparency !== undefined && !isBoolean(plotTransparency))
+        throw new TypeError("Expected a boolean for plotTransparency");
+
       if (title !== undefined && !isString(title)) throw new TypeError("Expected a PDF title");
 
       if (!isBoolean(compress)) throw new TypeError("Expected a boolean for compress");
@@ -185,13 +228,19 @@ export function outputAPI(call, engine) {
       const names = layouts === undefined ? undefined : [...layouts];
 
       if (names?.some((value) => !isString(value))) throw new TypeError("Expected layout names");
-      const data = output(json, xrefs, { format: "pdf", layouts: names, title, compress }, assets);
+      const data = output(
+        json,
+        xrefs,
+        { format: "pdf", layouts: names, title, compress, plotTransparency },
+        assets,
+      );
 
       return (
         data ??
         engine.toPDF(engine.fromJSON(json), {
           layouts: names,
           title,
+          plotTransparency,
           ...documents(xrefs, assets, engine),
           deflate: compress ? engine.deflatePDF : undefined,
         })

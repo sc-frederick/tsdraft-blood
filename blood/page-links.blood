@@ -1,0 +1,115 @@
+// Link annotations are resolved at document end. A sheet can refer to a
+// later one, a sheet omitted from a partial set, or itself.
+namespace tsdraft
+
+priv struct PageLink {
+    layout: str
+    rect: str
+    title: str
+    view: Option<[f64;4]> = .None
+}
+
+priv struct PageLinks {
+    object: u32
+    links: Vec<PageLink>
+}
+
+priv struct PageTarget {
+    object: u32
+    to_page: PageMatrix
+    width: f64
+    height: f64
+}
+
+priv fn page_layout_key(name: str) -> str {
+    if name.len() > 1020 || std.utf16.utf8_to_utf16(name).len() > 255 { return "" }
+    author_record_key("layouts",name)
+}
+
+// Clip in points, then reject rectangles that collapse after PDF rounding.
+priv fn page_link_box(m: PageMatrix, rect: [f64;4], width: f64, height: f64) -> Option<str> {
+    let b = PageBounds {}
+    for x in [rect[0],rect[2]] {
+        for y in [rect[1],rect[3]] {
+            let p = page_apply(m,x,y)
+            if p.x != p.x || p.y != p.y { return .None }
+            b.x0 = b.x0.min(p.x)
+            b.x1 = b.x1.max(p.x)
+            b.y0 = b.y0.min(p.y)
+            b.y1 = b.y1.max(p.y)
+        }
+    }
+    b.x0 = b.x0.max(0.0)
+    b.y0 = b.y0.max(0.0)
+    b.x1 = b.x1.min(width)
+    b.y1 = b.y1.min(height)
+    if !(b.x0 < b.x1 && b.y0 < b.y1) { return .None }
+    if fixed_magnitude(b.x0,1000.0) >= fixed_magnitude(b.x1,1000.0) ||
+       fixed_magnitude(b.y0,1000.0) >= fixed_magnitude(b.y1,1000.0) { return .None }
+    .Some(page_bounds_str(b))
+}
+
+priv fn page_link(mut w: PageWriter, data: [u8], tag: PageTag, m: PageMatrix) fails { PageError } {
+    if !w.document || tag.kind != .Rect || !tag.hidden || !tag.single || w.links.len() >= 100000 { fail PageError {} }
+    let r = page_rectangle(data,tag)?
+    if r.w <= 0.0 || r.h <= 0.0 { fail PageError {} }
+    let view: Option<[f64;4]> = .None
+    if tag.view != 0 {
+        let v = plot_view_box(page_bytes(data,tag.view))?
+        if !(v[0] < v[2] && v[1] < v[3]) { fail PageError {} }
+        view = .Some(v)
+    }
+    let .Some(rect) = page_link_box(m,[r.x,r.y,r.x+r.w,r.y+r.h],w.paint.width,w.paint.height) else { return }
+    let layout = page_layout_key(page_str(page_bytes(data,tag.link))?)
+    let title = ""
+    if tag.tooltip != 0 {
+        let text = page_str(page_bytes(data,tag.tooltip))?
+        title = " /Contents <FEFF${plot_hex(text)}>"
+    }
+    w.links.push(PageLink { layout,rect,title,view })
+}
+
+// Only the first occurrence of a layout is a link target.
+priv fn page_target(mut p: Plotter, paper: PlotSheet, page: u32) -> str {
+    let key = page_layout_key(paper.layout)
+    if !key.is_empty() && !p.targets.contains(key) {
+        let to_page = page_compose(paper.matrix,PageMatrix { d: -1.0 })
+        p.targets.insert(key,PageTarget { object: page,to_page,width: paper.point_width,height: paper.point_height })
+    }
+    if p.w.links.is_empty() { return "" }
+    let object = p.w.next
+    p.w.next += 1
+    let links = std.mem.replace(mut p.w.links,[])
+    p.annotations.push(PageLinks { object,links: move links })
+    " /Annots $object 0 R"
+}
+
+priv fn page_link_records(mut p: Plotter) {
+    let jobs = std.mem.replace(mut p.annotations,[])
+    for page in jobs {
+        let array = "["
+        for link in page.links {
+            let .Some(target) = p.targets.get_view(link.layout) else { continue }
+            let place = "/Fit"
+            if link.view is .Some(v) && page_link_box(target.to_page,v,target.width,target.height) is .Some(view) {
+                place = "/FitR $view"
+            }
+            let dest = "[${target.object} 0 R $place]"
+            let body = "<< /Type /Annot /Subtype /Link /Rect [${link.rect}] /Border [0 0 0] /Dest $dest${link.title} >>"
+            if array.len() > 1 { array.push(" ") }
+            array.push("${p.w.next} 0 R")
+            p.w.records.push(PageRecord { object: p.w.next,body: move body })
+            p.w.next += 1
+        }
+        array.push("]")
+        p.w.records.push(PageRecord { object: page.object,body: move array })
+    }
+}
+
+test "link boxes use all four corners, page limits and the printed precision" {
+    let m = PageMatrix { a: 0.0,b: -1.0,c: 1.0,d: 0.0,y: 30.0 }
+    assert (page_link_box(m,[1.0,2.0,5.0,9.0],6.0,40.0) ?? "") == "2 25 6 29"
+    assert page_link_box(m,[0.0,0.0,2.0,0.0004],6.0,40.0).is_none()
+    assert page_link_box(m,[0.0,7.0,2.0,12.0],6.0,40.0).is_none()
+    assert page_layout_key("Ä-01") == page_layout_key("ä-01")
+}

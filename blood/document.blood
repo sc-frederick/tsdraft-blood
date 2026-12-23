@@ -1,11 +1,37 @@
 // A self-contained plot from SVG pages. Little endian header: compression
-// level (zero for plain streams), sheet count, title length (0xffffffff for
-// absent), title bytes, and a u32 length and UTF-8 picture for each sheet.
+// level (zero for plain streams, bit 8 for font files), sheet count, title length (0xffffffff for
+// absent), title bytes, optional fonts and a length-prefixed SVG per sheet.
+// A binary font table avoids inflating the caller's memory with base64 data.
 namespace tsdraft
 
+priv fn document_fonts(data: [u8], start: u64, mut w: PageWriter) -> u64 fails { DrawingError } {
+    if start + 4 > data.len() { fail drawing_error("Missing PDF font count") }
+    let count = std.bytes.load_u32_le(data,start).to_u64()
+    if count > 4096 { fail drawing_error("Too many PDF fonts") }
+    let at = start+4
+    for _ in 0..count {
+        if at+8 > data.len() { fail drawing_error("Missing PDF font header") }
+        let n = std.bytes.load_u32_le(data,at).to_u64()
+        let size = std.bytes.load_u32_le(data,at+4).to_u64()
+        at += 8
+        if at+n+size > data.len() || at+n+size-start > PLOT_INPUT { fail drawing_error("Invalid font file size") }
+        let name = std.text.from_utf8_slice(data[at..at+n]) ?? { fail drawing_error("Invalid font name") }
+        if w.embeds.files.contains(name) { fail drawing_error("Duplicate PDF font name") }
+        at += n
+        let copy = std.bytes.Bytes.with_capacity(size)
+        copy.push_bytes(data[at..at+size])
+        w.embeds.files.insert(name,w.embeds.sources.len())
+        w.embeds.sources.push(PageFontFile { data:move copy })
+        at += size
+    }
+    at
+}
+
 priv fn document_plot(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
-    if data.len() < 12 || data.len() > PLOT_INPUT + 2097152 || out.len() < 32 { return 0 }
-    let level = std.bytes.load_u32_le(data, 0)
+    if data.len() < 12 || data.len() > 2*PLOT_INPUT + 2097152 || out.len() < 4 { return 0 }
+    let flags = std.bytes.load_u32_le(data,0)
+    let level = flags & 255
+    if flags > 511 { return 0 }
     let sheets = std.bytes.load_u32_le(data, 4).to_u64()
     let title = std.bytes.load_u32_le(data, 8).to_u64()
     if level > 9 || sheets == 0 || sheets > 4096 { return 0 }
@@ -17,6 +43,7 @@ priv fn document_plot(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
         p.title = .Some(move value)
         at += title
     }
+    if (flags & 256) != 0 { at = document_fonts(data,at,mut p.w)? }
     for _ in 0..sheets {
         if at + 4 > data.len() { return 0 }
         let length = std.bytes.load_u32_le(data, at).to_u64()
@@ -27,8 +54,7 @@ priv fn document_plot(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
     }
     if at != data.len() { return 0 }
     let bytes = p.finish()?
-    if bytes.len() > out.len() { return 0 }
-    std.slice.copy_bytes(mut out, bytes).to_u32()
+    export_bytes(bytes,mut out)
 }
 
 @export("tsdraft_plot")
@@ -58,9 +84,30 @@ test "complete document ABI rejects invalid lengths and leaves extra capacity al
     let n = plot(data, mut out).to_u64()
     assert n > 200 && n < out.len() && out[n] == 0x99
     assert std.bytes.eq(out[0..8], b"%PDF-1.7")
-    assert plot(data, mut out[0..n - 1]) == 0
+    assert plot(data, mut out[0..n - 1]) == 4
+    assert std.bytes.load_u32_le(out,0).to_u64() == n
+    assert plot(data, mut out[0..3]) == 0
     let raw = data.view_of()
     for i in 0..raw.len() { assert plot(raw[0..i], mut out) == 0 }
     assert deflate_pdf(b"\x0a", mut out) == 0
     assert deflate_pdf(b"\x01", mut out) == 8
+}
+
+test "short, duplicate and oversized font table fields refuse the whole document" {
+    let w = PageWriter {}
+    let table = std.bytes.Bytes.new()
+    table.push_u32_le(2)
+    let bad = [0xffu8; 4]
+    for _ in 0..2 {
+        table.push_u32_le(4)
+        table.push_u32_le(4)
+        table.push_bytes(b"Face")
+        table.push_bytes(b"font")
+    }
+    assert (document_fonts(bad,0,mut w) ?? 0) == 0
+    let raw = table.view_of()
+    for i in 0..raw.len()+1 {
+        let writer = PageWriter {}
+        assert (document_fonts(raw[0..i],0,mut writer) ?? 0) == 0
+    }
 }

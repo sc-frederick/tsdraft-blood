@@ -23,6 +23,7 @@ node check-embed.mjs dist/tsdraft-blood
 dist/author > dist/plate.json
 node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-scene.mjs dist/tsdraft-blood dist/plate.json --examples
+node check-scene-options.mjs dist/tsdraft-blood
 node check-import-dxf.mjs dist/tsdraft-blood --examples
 node check-import-dwg.mjs dist/tsdraft-blood
 node check-inspect.mjs dist/tsdraft-blood --examples --dense

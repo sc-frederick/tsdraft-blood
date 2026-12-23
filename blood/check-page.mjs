@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
 import { createEngine } from "./engine.mjs";
@@ -15,7 +16,7 @@ export function tracedEngine(call) {
 
     if (name === "tsdraft_vectors" && result) trace.pages++;
 
-    if (name === "tsdraft_plot" && result) trace.documents++;
+    if (name === "tsdraft_plot" && result?.length > 4) trace.documents++;
 
     return result;
   });
@@ -88,6 +89,39 @@ export function checkPage(engine) {
   assert.deepEqual(compressed, expected);
 
   if (trace) assert.equal(trace.documents - before, 2, "both complete documents written by Blood");
+  const file = readFileSync(
+    new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
+  );
+  const embedded = [picture(text("Arial", "ø Ø ∅ ± ∆")), picture(text("JetBrains Mono", "Båse"))];
+  const fonts = { Arial: file, "JetBrains Mono": file, "unused∑": new Uint8Array(0) };
+
+  for (const deflate of [undefined, engine.deflatePDF]) {
+    const options = { fonts, title, deflate };
+    const reference = svgToPDF(embedded, options);
+    assert.ok(Buffer.from(reference).includes("/Subtype /Type0"));
+    const previous = trace?.documents;
+    assert.deepEqual(engine.svgToPDF(embedded, options), reference);
+
+    if (trace) assert.equal(trace.documents, previous + 1, "font table written by Blood");
+  }
+
+  // A map can load a file lazily. Probing the fast path must not read it.
+  let loaded = 0;
+  const lazy = {
+    get Arial() {
+      loaded++;
+
+      return file;
+    },
+  };
+  const previous = trace?.documents;
+  assert.deepEqual(
+    engine.svgToPDF([embedded[0]], { fonts: lazy }),
+    svgToPDF([embedded[0]], { fonts }),
+  );
+  assert.equal(loaded, 1);
+
+  if (trace) assert.equal(trace.documents, previous);
   const bytes = new Uint8Array(131071);
   let seed = 1842;
 

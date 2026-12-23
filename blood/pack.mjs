@@ -89,13 +89,14 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   readDXFJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   readDWGJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   dxfJSON(json: string): string;
-  svgJSON(json: string, options?: { layout?: string; xrefs?: string; assets?: string }): string;
+  svgJSON(json: string, options?: Pick<import("../dist/index.js").SvgOptions, "layout" | "background" | "ink" | "view" | "margin" | "strokeWidth" | "drawNoPlot" | "plotTransparency"> & { xrefs?: string; assets?: string }): string;
   plotJSON(json: string, options?: {
     layouts?: readonly string[];
     xrefs?: string;
     assets?: string;
     title?: string;
     compress?: boolean;
+    plotTransparency?: boolean;
   }): Uint8Array;
 }>;
 `,
