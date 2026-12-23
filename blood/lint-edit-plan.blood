@@ -87,10 +87,14 @@ priv fn le_add_font(r:std.json.DocNode,x:LeIndex,item:LeAddition,mut log:LeLog) 
     }
 }
 
-priv fn le_add_warnings(r:std.json.DocNode,x:LeIndex,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+priv fn le_add_warnings(r:std.json.DocNode,x:LeIndex,d:LeDrawing,defs:std.json.DocNode,v:PvPlan,mut log:LeLog) fails { DrawingError } {
     le_fit_warnings(r,d,mut log)?
+    let missing=if v.font_error { le_missing_placements(r,defs,v,mut log)? } else { std.BTreeMap.new() }
     for item in d.items {
         if item.kind=="text" { le_add_font(r,x,item,mut log)? }
+        if missing.get_cloned(item.handle) is .Some(style) {
+            le_report(mut log,"edit-addition","The addition ${item.id} is laid out by tsdraft in the file's text style $style, whose font tsdraft does not hold: only a text justified left and a paragraph of one column may be drawn in it",LE_GLOBAL,item.handle)
+        }
         let key=author_key(item.layer)
         let layer=d.layers.get_cloned(key) ?? LeLayer {}
         let why=if key=="0" { "the layer 0, which takes the layer of what inserts it" }
@@ -104,23 +108,31 @@ priv fn le_add_warnings(r:std.json.DocNode,x:LeIndex,d:LeDrawing,mut log:LeLog) 
     }
 }
 
-priv fn le_number(seed:u64,copied:u64,mut d:LeDrawing,check_fonts:bool=false) fails { DrawingError } {
+// Simple additions allocate one handle each. The preview plan numbers
+// compound additions, including every attached attribute and terminator.
+priv fn le_number(seed:u64,copied:u64,mut d:LeDrawing) fails { DrawingError } {
     if copied>96000000 || d.items.len()>1000000 || seed>LE_GLOBAL-copied-d.items.len() { fail drawing_error("Addition handle overflow") }
     let next=seed+copied
-    for i in 0..d.items.len() {
-        if d.items[i].handle.is_empty() { d.items[i].handle=cad_hex(next); next+=1 }
-        let kind=d.items[i].kind
-        if kind=="text" || kind=="mtext" {
-            let doc=read_json(d.items[i].raw)?
-            let e=doc.root()
-            if !check_fonts && kind=="text" && (cad_str(e,"align","left")!="left" || cad_str(e,"valign","baseline")!="baseline") ||
-                e.get("columns").is_some() { fail drawing_error("Addition requires font placement") }
-        } else if !le_fit_kind(kind) && kind!="line" && kind!="circle" && kind!="arc" && kind!="point" && kind!="polyline" &&
-            kind!="solid" && kind!="ellipse" && kind!="spline" && kind!="wipeout" && kind!="hatch" &&
-            kind!="image" && kind!="underlay" {
+    for item in mut d.items {
+        if !le_dimension(item.kind) && !lint_has(["text","mtext","line","circle","arc","point","polyline","solid","ellipse","spline","wipeout","hatch","image","underlay"],item.kind) {
             fail drawing_error("Addition requires further layout checks")
         }
+        if item.handle.is_empty() { item.handle=cad_hex(next); next+=1 }
     }
+}
+
+priv fn le_composite(defs:std.json.DocNode,d:LeDrawing) -> bool fails { DrawingError } {
+    for key in ["leaderStyles","tableStyles","blocks","dimensionStyles"] {
+        if cad_count(defs,key)>0 { return true }
+    }
+    for item in d.items {
+        if item.kind=="insert" || item.kind=="multileader" || item.kind=="table" { return true }
+        if item.kind=="mtext" {
+            let doc=read_json(item.raw)?
+            if doc.root().get("columns").is_some() { return true }
+        }
+    }
+    false
 }
 
 priv fn le_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut log:LeLog) fails { DrawingError } {
@@ -132,6 +144,8 @@ priv fn le_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
     if p.copies && !why.is_empty() { le_report(mut log,"edit-copy",why) }
     if !extra && !revision { return }
     let d=LeDrawing {}
+    let preview=PvPlan {}
+    let defs=cad_field(cad_field(a,"additions"),"definitions")
     if extra {
         if cad_field(r,"header").get("handseed").is_none() {
             le_report(mut log,"edit-addition",why)
@@ -156,11 +170,34 @@ priv fn le_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
         }
         if !d.items.is_empty() {
             if p.copies && before>0 { fail drawing_error("Unresolved copy allocation") }
-            le_number(seed,log.copied,mut d,true)?
+            // Inserts may allocate attributes and a sequence terminator.
+            // Use the actual transplant plan for those handles, and require
+            // the same style and layout checks as the geometry preview.
+            let composite=le_composite(defs,d)?
+            if composite || (for item in d.items { if le_dimension(item.kind) { break true } } else { false }) {
+                preview.font_error=!(le_can_layout(r,defs,d) ?? false)
+            }
+            if composite || revision || preview.font_error {
+                pv_prepare(a,r,x,p,mut preview)?
+                for raw in preview.record {
+                    let rec=read_json(raw)?
+                    let id=cad_str(rec.root(),"id")
+                    let n=d.ids.get_cloned(id.ascii_lower_str()) ?? continue
+                    d.items[n].handle=cad_str(rec.root(),"handle")
+                }
+                for item in d.items {
+                    if item.handle.is_empty() { fail drawing_error("Unallocated addition handle") }
+                }
+            } else { le_number(seed,log.copied,mut d)? }
         }
     }
     le_layers(a,r,p,mut d)?
-    le_add_warnings(r,x,d,mut log)?
+    let earlier=log.errors
+    le_add_warnings(r,x,d,defs,preview,mut log)?
+    if preview.font_error && earlier==log.errors { fail drawing_error("Missing addition error") }
     if !d.items.is_empty() { le_plot(r,x,p,d,mut log)? }
-    if revision { le_revision(a,r,x,p,d,mut log)? }
+    if revision {
+        if !preview.active { pv_prepare(a,r,x,p,mut preview)? }
+        le_revision(a,r,x,p,d,mut preview,mut log)?
+    }
 }

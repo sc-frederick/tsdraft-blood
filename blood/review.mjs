@@ -3,12 +3,13 @@
 // custom fonts, shared source locations and inputs outside the byte limits.
 import { drawingBytes, inspectionBytes, readBytes, plainBytes } from "./dwg-snapshot.mjs";
 import { outputBytes } from "./export-model.mjs";
+import { readSource } from "./imported.mjs";
 import { located } from "./lint.mjs";
 import { requestBytes } from "./response.mjs";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
-const inspection = encoder.encode('{"format":"inspect"}');
+const inspection = encoder.encode('{"format":"inspect","live":true}');
 const dimensions = encoder.encode('{"format":"inspect-dimensions"}');
 const intent = encoder.encode('{"format":"intent"}');
 
@@ -24,11 +25,29 @@ export function reviewAPI(call, reference) {
     if (!reports.some((p) => p.includes("\ufffd"))) return reports;
   }
 
+  function fieldsFor(settings, format) {
+    if (format !== "inspect") return inspectionBytes(settings);
+
+    // A read can include null-prototype count maps and optional handles.
+    // Walk the whole record before reading any properties. Then check
+    // hidden style metrics on both the background and attached drawings.
+    const stats = {};
+    const bytes = readBytes(settings, true, stats);
+
+    if (!bytes || (stats.omitted && !settings?.over)) return;
+
+    if (settings?.over !== undefined && !readSource(settings.over?.read, reference)) return;
+
+    if (settings?.xrefs !== undefined && !inspectionBytes({ xrefs: settings.xrefs })) return;
+
+    return bytes;
+  }
+
   function inspect(drawing, settings, format, options) {
     const input = drawingBytes(drawing);
 
     if (!input) return;
-    const fields = settings === undefined ? undefined : inspectionBytes(settings);
+    const fields = settings === undefined ? undefined : fieldsFor(settings, format);
 
     if ((settings !== undefined && !fields) || (format === "intent" && !fields)) return;
     const result = outputBytes(call, input, undefined, { format }, fields, options);

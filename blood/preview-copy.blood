@@ -2,7 +2,7 @@ namespace tsdraft
 
 // A dimension's picture owns a block record. Allocate the record first,
 // then each child in file order, retaining the source sort order separately.
-priv fn pv_picture(b:std.json.DocNode,t:RwDxfTransform,mut patch:PvPatch,mut v:PvPlan,addition:bool=false,named:bool=false) fails { DrawingError } {
+priv fn pv_picture(r:std.json.DocNode,x:LeIndex,b:std.json.DocNode,t:RwDxfTransform,mut patch:PvPatch,mut v:PvPlan,addition:bool=false,named:bool=false) fails { DrawingError } {
     v.charge(b.raw_bytes().len()+128)?
     let name=cad_str(b,"name")
     if !named {
@@ -40,8 +40,14 @@ priv fn pv_picture(b:std.json.DocNode,t:RwDxfTransform,mut patch:PvPatch,mut v:P
                 fail drawing_error("Dependent record in copied picture")
             }
             part.put("mark","")
-            if addition && (e.get("blockHandle").is_some() || e.get("definition").is_some()) {
-                fail drawing_error("Dependent record in added picture")
+            if addition && e.get("definition").is_some() { fail drawing_error("Dependent object in added picture") }
+            if addition && e.get("blockHandle").is_some() {
+                if k!="insert" { fail drawing_error("Nested picture in added block") }
+                let key=author_key(cad_str(e,"block"))
+                let pos=x.names.get_cloned("blocks/$key") ?? fail drawing_error("Missing named block in picture")
+                let source=le_node(cad_field(r,"blocks"),pos)?
+                if cad_bool(source,"anonymous") || source.get("handle").is_none() { fail drawing_error("Invalid picture dependency") }
+                part.text("blockHandle",cad_str(source,"handle"))
             }
             let text=if named { standard_raw(e) } else { pv_move(e,k,t)? }
             let child=read_json(text)?
@@ -60,4 +66,125 @@ priv fn pv_picture(b:std.json.DocNode,t:RwDxfTransform,mut patch:PvPatch,mut v:P
     }
     if addition { let _=v.next()? }
     v.made.push(block.apply(b))
+}
+
+// An insert owns one private copy of each reachable anonymous definition.
+// Reserve the records in file order before remapping forward references.
+priv struct PvAnonymous {
+    handles:std.BTreeMap<str,str> = std.BTreeMap.new()
+    names:std.BTreeMap<str,str> = std.BTreeMap.new()
+}
+
+priv fn PvAnonymous.reserve(mut a:PvAnonymous,n:std.json.DocNode,mut v:PvPlan) fails { DrawingError } {
+    let old=le_handle(n)
+    if old.is_empty() { return }
+    if a.handles.contains(old) { fail drawing_error("Ambiguous anonymous block record") }
+    let new=v.next()?
+    if v.live { v.origins.text(new,cad_str(n,"handle")) }
+    a.handles.insert(move old,move new)
+}
+
+priv fn PvAnonymous.rename(a:PvAnonymous,r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,mut patch:PvPatch) fails { DrawingError } {
+    let pos=le_block_pos(x,e) ?? return
+    let b=le_node(cad_field(r,"blocks"),pos)?
+    let h=le_handle(b)
+    let name=a.names.get_cloned(h) ?? return
+    patch.text("block",name)
+    if e.get("blockHandle").is_some() { patch.text("blockHandle",a.handles.get_cloned(h) ?? fail drawing_error("Unmapped anonymous block")) }
+}
+
+priv fn PvAnonymous.number(a:PvAnonymous,n:std.json.DocNode,mut patch:PvPatch) fails { DrawingError } {
+    if n.get("handle").is_some() { patch.text("handle",a.handles.get_cloned(le_handle(n)) ?? fail drawing_error("Unmapped block record")) }
+}
+
+priv fn pv_anonymous(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,mut patch:PvPatch,mut v:PvPlan) fails { DrawingError } {
+    let root=le_block_pos(x,e) ?? return
+    let list=cad_field(r,"blocks")
+    let stack:Vec<std.json.DocElems> = [root]
+    let sources:std.BTreeMap<u64,std.json.DocElems> = std.BTreeMap.new()
+    let a=PvAnonymous {}
+    loop {
+        let pos=stack.pop() ?? break
+        let b=le_node(list,pos)?
+        let name=cad_str(b,"name")
+        v.charge(name.len()+128)?
+        if rw_dxf_anon(name).ascii_upper_str()!="*U" || b.get("handle").is_none() { continue }
+        let rank=x.counts.get_cloned("place/${le_handle(b)}") ?? fail drawing_error("Missing anonymous record order")
+        if sources.contains(rank) { continue }
+        if sources.len()>=1000 || b.get("stateOf").is_some() { fail drawing_error("Unsupported anonymous copy") }
+        sources.insert(rank,pos)
+        v.charge(b.raw_bytes().len())?
+        let children=cad_field(b,"entities")
+        let it=children.elems()
+        while it.next(children) is .Some(child) {
+            if cad_str(child,"kind")=="insert" && le_block_pos(x,child) is .Some(inner) {
+                if stack.len()>=100000 { fail drawing_error("Anonymous copy graph exceeds work limit") }
+                stack.push(inner)
+            }
+        }
+    }
+    if sources.len()==0 { return }
+    let order=sources.entries_cloned()
+    for (_,pos) in order {
+        let b=le_node(list,pos)?
+        let next=(v.high.get_cloned("*U") ?? 0)+1
+        v.high.insert("*U",next)
+        a.names.insert(le_handle(b),"*U$next")
+        a.reserve(b,mut v)?
+        for field in ["entities","attributeDefinitions"] {
+            let records=cad_field(b,field)
+            let it=records.elems()
+            while it.next(records) is .Some(child) {
+                a.reserve(child,mut v)?
+                if cad_str(child,"kind")!="insert" { continue }
+                let tags=cad_field(child,"attributes")
+                let attrs=tags.elems()
+                while attrs.next(tags) is .Some(attr) { a.reserve(attr,mut v)? }
+            }
+        }
+    }
+    a.rename(r,x,e,mut patch)?
+    for (_,pos) in order {
+        let b=le_node(list,pos)?
+        let block=PvPatch {}
+        a.number(b,mut block)?
+        block.text("name",a.names.get_cloned(le_handle(b)) ?? fail drawing_error("Unmapped block name"))
+        for field in ["entities","attributeDefinitions"] {
+            let records=cad_field(b,field)
+            let it=records.elems()
+            let out:Vec<str> = []
+            while it.next(records) is .Some(child) {
+                let part=PvPatch {}
+                a.number(child,mut part)?
+                if field=="entities" { part.put("mark","") }
+                if cad_str(child,"kind")=="insert" {
+                    a.rename(r,x,child,mut part)?
+                    if child.get("attributes") is .Some(tags) {
+                        let attrs=tags.elems()
+                        let made:Vec<str> = []
+                        while attrs.next(tags) is .Some(attr) {
+                            let tag=PvPatch {}
+                            a.number(attr,mut tag)?
+                            made.push(tag.apply(attr))
+                        }
+                        part.put("attributes",dx_array(made))
+                    }
+                } else if child.get("note").is_some() || cad_bool(child,"associative") {
+                    fail drawing_error("Anonymous copy refers to dependent records")
+                }
+                out.push(part.apply(child))
+            }
+            block.put(field,dx_array(out))
+        }
+        if b.get("drawOrder") is .Some(items) {
+            let sorted:Vec<str> = []
+            let it=items.elems()
+            while it.next(items) is .Some(item) {
+                let h=item.as_str() ?? fail drawing_error("Invalid block draw order")
+                sorted.push(std.json.encode(a.handles.get_cloned(dx_key(h)) ?? h.clone()))
+            }
+            block.put("drawOrder",dx_array(sorted))
+        }
+        v.made.push(block.apply(b))
+    }
 }

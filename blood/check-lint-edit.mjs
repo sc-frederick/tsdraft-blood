@@ -151,6 +151,10 @@ try {
     " base.dwg",
     "base.",
     "dir/ok.dwg",
+    "sub\tbase.dwg",
+    "sub\0base.dwg",
+    "sub😀base.dwg",
+    "sub\tbase.dxf",
   ])
     check("xref path " + path, { ...r, xrefs: [xr] }, [xref("BASE", path)]);
 
@@ -360,7 +364,8 @@ try {
   const upright = { ...span, to: [0, 4], line: [6, 0], angle: 90, id: "upright" };
   const level = await fitRead(fitSource.replace("\r\n74\r\n0\r\n", "\r\n"));
   check("DIMTOH 1 upright", level, [], adding([upright]));
-  check("mixed DIMTOH 1 placement", level, [], adding([span, upright]), true);
+  check("mixed DIMTOH 1 placement", level, [], adding([span, upright]));
+  check("mixed DIMTOH 1 reversed", level, [], adding([upright, span]));
 
   for (const [label, before, after] of [
     ["unknown DIMTMOVE", "279\r\n1", "279\r\n3"],
@@ -452,6 +457,72 @@ try {
     const rev = (label, st, part = {}) =>
       check(format + " revision " + label, read, st, { revision, ...part });
 
+    const attributeNote = (m) => {
+      m.block("TAG", {}, () =>
+        m.circle([0, 0], 2).attribute("NUM", [0, 0], { height: 1, value: "A" }),
+      );
+      m.leaderStyle({
+        name: "NOTE",
+        textHeight: 0.15,
+        arrowSize: 0.1,
+        landing: 0.3,
+        gap: 0.06,
+        block: "TAG",
+      });
+      m.leader(
+        { block: "TAG", attributes: { NUM: "8" } },
+        { style: "NOTE", at: [6, 6], to: [0, 1] },
+      );
+    };
+
+    check(
+      format + " attributed leader preflight",
+      read,
+      [],
+      project(read, (q) => {
+        q.model(attributeNote);
+        q.layout("S", attributeNote);
+      }),
+    );
+    check(
+      format + " new annotation styles",
+      read,
+      [],
+      project(read, (q) =>
+        q.model((m) => {
+          m.dimensionStyle({
+            name: "NEW",
+            textHeight: 0.1,
+            arrowSize: 0.1,
+            extensionOffset: 0,
+            extensionBeyond: 0,
+            textGap: 0,
+            precision: 0,
+          });
+          m.linearDimension([0, 0], [8, 0], [0, 3], { style: "NEW" });
+          m.radiusDimension([0, 0], [3, 4], { style: "NEW" });
+          m.diameterDimension([10, 0], [10, 2], { style: "NEW" });
+          m.ordinateDimension([5, 2], [5, 12], { style: "NEW", axis: "x" });
+          m.tableStyle({ name: "LIST", textHeight: 0.2 });
+          m.table({ style: "LIST", at: [15, 6], columns: [2], rows: [["B"]] });
+        }),
+      ),
+    );
+    check(
+      format + " column addition",
+      read,
+      [],
+      project(read, (q) =>
+        q.model((m) => {
+          m.paragraph("FIRST\\NSECOND", {
+            at: [0, 30],
+            height: 1,
+            width: 10,
+            columns: { height: 3 },
+          });
+        }),
+      ),
+    );
     rev("erase", [erase(wall, remote, round)]);
     rev("move", [move([wall, remote])]);
     rev("change", [change(wall, { color: 1 })]);
@@ -1078,6 +1149,7 @@ try {
     ["ONE\\NTWO", { text: "A\\NB" }],
     ["ONE", { text: "A\\PB\\PC" }],
     ["ONE", { width: 4 }],
+    ["ONE", { width: 7 / 3, height: 1 / 7 }, { gutter: 2 / 3, height: 8 / 7 }],
     ["ONE", { width: 2 }, { ...columns, count: 2 }],
     [Array(1000).fill("X").join("\\N") + "ONE", { text: replace }],
   ])

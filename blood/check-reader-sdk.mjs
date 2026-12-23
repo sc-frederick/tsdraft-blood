@@ -253,6 +253,69 @@ for (const [format, encode, decode, rewrite] of [
     run(input, args, true);
 }
 
+// Visit paper first, then model, then a second layout, and come back
+// to both earlier spaces. The plan's definitions follow first space use,
+// but writers allocate model entities before the paper entities.
+async function checkBatches(format, encode, decode, rewrite) {
+  const source = createDrawing({ units: "ft" });
+  source.line([0, 0], [10, 0]);
+  source.layout("Cover", { paper: "ANSI A" }, () => source.line([0, 0], [8, 0]));
+  source.layout("Plan", { paper: "A3" }, () => source.line([0, 0], [200, 0]));
+  const input = Buffer.from(encode(source.build()));
+  const read = await decode(input, { geometry: true });
+  const handle = read.model.entities[0].handle;
+  const args = [handle, "plan", "cover"];
+
+  const edit = editDrawing({ file: "-", name: "revision", sha256: read.sha256 }, (e) => {
+    e.layout("plan", (d) =>
+      d.layer("Review", { color: 3 }, () => d.line([1, 1], [2, 1], { id: "sheet-line" })),
+    );
+    e.model((d) => d.layer("Review", { color: 3 }, () => d.circle([6, 9], 0.5, { id: "ring" })));
+    e.move([handle], { by: [1, 2] });
+    e.layout("cover", (d) => d.layer("Detail", { color: 5 }, () => d.circle([3, 4], 0.5)));
+    e.model((d) => d.layer("review", () => d.line([5, 9], [7, 9])));
+    e.layout("PLAN", (d) =>
+      d.layer("Notes", { color: 2 }, () => d.text([1, 1.5], "Checked", { height: 0.125 })),
+    );
+    e.model((d) => d.line([2, 3], [4, 5]));
+  }).build(read);
+
+  const plan = JSON.parse(run(input, ["batch-plan", ...args]));
+  assert.deepEqual(plan, json(edit), format + " multi-batch plan");
+  assert.deepEqual(Object.keys(plan.additions.layouts), ["Plan", "Cover"]);
+  assert.deepEqual(
+    plan.additions.definitions.layers.map((l) => l.name),
+    ["Review", "Notes", "Detail"],
+  );
+  const expected = editPreview(read, edit);
+
+  const preview = JSON.parse(
+    JSON.stringify(expected, (_, v) => (v instanceof Set || v instanceof Map ? [...v] : v)),
+  );
+
+  assert.deepEqual(
+    JSON.parse(run(input, ["batch-preview", ...args])),
+    preview,
+    format + " multi-batch preview",
+  );
+  const output = run(input, ["batches", ...args]);
+  compare(output, rewrite(input, edit, read), format + " multi-batch bytes");
+  const after = await decode(output, { geometry: true });
+  assert.deepEqual(
+    after.model.entities.map((e) => e.kind),
+    ["line", "circle", "line", "line"],
+  );
+  assert.deepEqual(
+    after.layouts.find((l) => l.name === "Plan").entities.map((e) => e.kind),
+    ["line", "line", "text"],
+  );
+  run(input, ["batches", handle, "Plan", "Missing"], true);
+}
+
+await checkBatches("dxf", toDXF, readDXF, editDXF);
+
+await checkBatches("dwg", toDWG, readDWG, editDWG);
+
 function revisionSheet(blank) {
   const d = createDrawing({ units: "in" });
   d.layer("G-ANNO-REVS", { color: 3 });
@@ -358,6 +421,37 @@ for (const [blank, encode, decode] of [
   mark(["layout", "plan"], (r) => r.row({ layout: "plan" }));
   mark(["title", title], (r) => r.row({ titleBlock: title }));
   mark(["grid", ...where], (r) => r.row({ grid }));
+  mark(
+    [
+      "circle",
+      "plan",
+      "6",
+      "6",
+      "1",
+      "grid",
+      ...where,
+      "cloud",
+      "-",
+      circle,
+      "circle",
+      "PLAN",
+      "9",
+      "6",
+      "1",
+      "circle",
+      "-",
+      "4",
+      "4",
+      "1",
+    ],
+    (r, e) => {
+      e.layout("plan", (d) => d.circle([6, 6], 1));
+      r.row({ grid });
+      r.cloud([circle], { model: true });
+      e.layout("PLAN", (d) => d.circle([9, 6], 1));
+      e.model((d) => d.circle([4, 4], 1));
+    },
+  );
   mark(["window", "-", "6", "6", "9", "8", "delta", "-", "2", "5"], (r) => {
     r.cloud(
       {

@@ -313,6 +313,47 @@ export function checkOutput(call) {
   const linked = JSON.stringify(xref(b64));
   const linkedSVG = toSVG(host, { xrefs: xref(png) });
   compare(() => engine.svgJSON(JSON.stringify(host), { xrefs: linked }), linkedSVG, "xref assets");
+  compare(() => engine.toSVG(host, { xrefs: xref(png) }), linkedSVG, "live xref assets");
+
+  // A path is relative to its drawing. The attachment's image and page
+  // must remain distinct from the same path in the host's own maps.
+  const modelRef = createDrawing().xref("PHOTO", "photo.dwg", { attach: true });
+  modelRef.insert("PHOTO", [5, 2]);
+  const nested = createDrawing().xref("MODEL", "model.dwg").insert("MODEL", [1, 0]);
+  nested.image(key, [0, 0], { pixels: [17, 11], width: 3, transparent: true });
+  nested.underlay("site.pdf", [4, 0], { pageSize: [17, 11], scale: 0.2, page: "3" });
+  const withFiles = nested.build();
+  const loaded = xref(png);
+  const libraries = { MODEL: { drawing: modelRef.build(), xrefs: loaded } };
+  const own = sources(new Uint8Array(png));
+  const linkedFiles = { xrefs: libraries, ...own };
+  const displayed = toSVG(withFiles, linkedFiles);
+  compare(() => engine.toSVG(withFiles, linkedFiles), displayed, "nested live xref assets");
+
+  // Sharing the host's actual map or the same page bytes reuses a
+  // definition. Serializing those objects by value would draw two.
+  for (const shared of [{ images: loaded.PHOTO.images }, { underlays: files.underlays }]) {
+    const opts = { ...linkedFiles, ...shared };
+    const previous = complete;
+    assert.equal(engine.toSVG(withFiles, opts), toSVG(withFiles, opts));
+    assert.equal(complete, previous);
+  }
+
+  const protectedMap = Object.defineProperty({}, key, {
+    enumerable: true,
+    get: () => assert.fail("an xref image getter must not be invoked"),
+  });
+
+  const guarded = { xrefs: { PHOTO: { drawing: picture, images: protectedMap } } };
+  const prior = complete;
+  assert.equal(engine.toSVG(host, guarded), toSVG(host, guarded));
+  assert.equal(complete, prior);
+
+  loaded.PHOTO.images[key] = new Uint8Array(0);
+  const changed = toSVG(withFiles, linkedFiles);
+  assert.notEqual(changed, displayed);
+  compare(() => engine.toSVG(withFiles, linkedFiles), changed, "changed live xref image");
+
   const fallback = outputAPI(() => undefined, engine);
   assert.equal(fallback.svgJSON(drawing, options), svg);
   assert.deepEqual(

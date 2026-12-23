@@ -1,0 +1,131 @@
+// A review never changes the stored model or its export version.
+namespace tsdraft
+
+/// A standard resolved with explicit inputs only. No file system lookup.
+pub struct ModelStandard {
+    priv doc: std.json.Doc
+}
+
+priv fn review_standard(mut doc: std.json.Doc, text: str) fails { DrawingError } {
+    doc.parse_into_with(text,std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { .. } => { fail drawing_error("Invalid resolved standard") }
+    }
+}
+
+pub fn ModelStandard.named(name: str) -> ModelStandard from {} fails { DrawingError } {
+    if name != "tsdraft" && name != STANDARD_SPECIFIER { fail drawing_error("Unknown built-in standard") }
+    let doc = std.json.Doc.new()
+    review_standard(mut doc,resolve_document(STANDARD_DOCUMENT,b"",false)?)?
+    ModelStandard { doc:move doc }
+}
+
+/// Resolve a standard document, optionally with its parent and title blocks by name.
+pub fn ModelStandard.define(document: str, files: str = "") -> ModelStandard from {} fails { DrawingError } {
+    let text = resolve_document(document,files,false)?
+    let doc = std.json.Doc.new()
+    review_standard(mut doc,text)?
+    ModelStandard { doc:move doc }
+}
+
+/// Recheck a previously resolved standard, including its hash.
+pub fn ModelStandard.from_json(resolved: str) -> ModelStandard from {} fails { DrawingError } {
+    let text = resolve_document(resolved,b"",true)?
+    let doc = std.json.Doc.new()
+    review_standard(mut doc,text)?
+    ModelStandard { doc:move doc }
+}
+
+pub fn ModelStandard.json(s: ModelStandard) -> [u8] from { s } { s.doc.raw() }
+
+pub fn ModelStandard.builder(s: ModelStandard, options: DrawingOptions = DrawingOptions {},
+    discipline: str = "", fields: Map<str,str> = Map.new()) -> DrawingBuilder fails { DrawingError } {
+    DrawingBuilder.from_standard(s.doc,options,discipline,fields)?
+}
+
+/// Authored xrefs, keyed by the name in their parent drawing. Each add takes
+/// a snapshot, so later changes to the nested collection cannot form cycles.
+pub struct ModelReferences {
+    priv entries: DxJson = DxJson {}
+    priv names: Set<str> = Set.new()
+    priv count: u64 = 0
+    priv depth: u64 = 0
+}
+
+pub fn ModelReferences.new() -> ModelReferences { ModelReferences {} }
+
+pub fn ModelReferences.add(mut refs: ModelReferences, name: str, drawing: DrawingModel,
+    nested: ModelReferences = ModelReferences.new()) fails { DrawingError } {
+    if name.is_empty() || name.len() > 16384 || name.contains("\x00") { fail drawing_error("Expected an xref name") }
+    let key = author_key(name)
+    if refs.names.contains(key) { fail drawing_error("Duplicate xref name") }
+    if refs.count+nested.count >= 256 || nested.depth >= 16 { fail drawing_error("Too many references or nesting levels") }
+    let bound = refs.entries.fields.len()+std.json.encode(name).len()+drawing.json().len()+nested.entries.fields.len()+32
+    if bound > DRAWING_JSON_LIMIT { fail drawing_error("Model references exceed 64 MiB") }
+    let raw = standard_raw(drawing.doc.root())
+    if nested.count == 0 { refs.entries.put(name,raw) }
+    else { refs.entries.put(name,"{\"drawing\":$raw,\"xrefs\":${nested.entries.json()}}") }
+    let _ = refs.names.insert(move key)
+    refs.count += nested.count+1
+    refs.depth = std.num.max(refs.depth,nested.depth+1)
+}
+
+@derive(Copy)
+pub enum ModelVersion { Original, R12, R2018 }
+
+pub struct ModelLintOptions {
+    pub version: ModelVersion = .Original
+    pub sheets: Vec<str> = []
+    pub xrefs: ModelReferences = ModelReferences.new()
+    pub shx: ModelShapeFiles = ModelShapeFiles.new()
+}
+
+pub struct ModelShapeFiles {
+    priv entries: DxJson = DxJson {}
+    priv names: Set<str> = Set.new()
+}
+
+pub fn ModelShapeFiles.new() -> ModelShapeFiles { ModelShapeFiles {} }
+
+/// Supply SHX bytes without opening the paths in a drawing.
+pub fn ModelShapeFiles.add(mut files: ModelShapeFiles, name: str, bytes: [u8]) fails { DrawingError } {
+    if name.is_empty() || name.len() > 16384 || files.names.len() >= 16384 { fail drawing_error("Invalid shape file name or count") }
+    // Preserve distinct spellings for the linter's duplicate-file warning.
+    if files.names.contains(name) { fail drawing_error("Duplicate shape file name") }
+    if bytes.len > DRAWING_JSON_LIMIT || files.entries.fields.len()+std.json.encode(name).len()+((bytes.len+2)/3)*4+8 > DRAWING_JSON_LIMIT {
+        fail drawing_error("Shape files exceed 64 MiB")
+    }
+    files.entries.text(name,std.enc.base64_str(bytes,.Standard))
+    let _ = files.names.insert(name.clone())
+}
+
+priv fn review_version(o: ModelLintOptions) -> str {
+    match o.version { .Original => "", .R12 => "R12", .R2018 => "R2018" }
+}
+
+priv fn review_context(o: ModelLintOptions) -> str fails { DrawingError } {
+    let settings = DxJson {}
+    if !o.sheets.is_empty() { settings.put("sheets",sdk_strings(o.sheets,100000,16384)?) }
+    if settings.fields.len()+o.shx.entries.fields.len()+o.xrefs.entries.fields.len() > DRAWING_JSON_LIMIT {
+        fail drawing_error("Lint context is too large")
+    }
+    if !o.shx.entries.fields.is_empty() { settings.put("shx",o.shx.entries.json()) }
+    if o.xrefs.count > 0 { settings.put("xrefs",o.xrefs.entries.json()) }
+    if settings.fields.is_empty() { "" } else { settings.json() }
+}
+
+pub fn DrawingModel.lint_with(d: DrawingModel, options: ModelLintOptions) -> LintResult fails { DrawingError } {
+    configured_lint(d.doc,b"",.None,review_version(options),review_context(options)?)?
+}
+
+pub fn DrawingModel.lint_standard(d: DrawingModel, standard: ModelStandard, discipline: Option<str> = .None,
+    options: ModelLintOptions = ModelLintOptions {}) -> LintResult fails { DrawingError } {
+    if discipline is .Some(name) && name.len() > 65536 { fail drawing_error("Discipline name too long") }
+    let version = review_version(options)
+    let context = review_context(options)?
+    if context.is_empty() && (version.is_empty() || version == cad_str(d.doc.root(),"dxf")) {
+        // Both documents have already been validated and remain immutable.
+        return lint_standard_rules(d.doc,standard.doc,discipline,lint_decoded(d.doc))
+    }
+    // The CLI handles alternate versions and orders xref results after standard rules.
+    configured_lint(d.doc,standard.json(),discipline,version,context)?
+}

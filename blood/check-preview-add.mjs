@@ -186,6 +186,28 @@ export async function checkPreviewAdditions(check, live, hits, host) {
         },
       ],
       [
+        "attributed block callout",
+        (m) => {
+          m.block("TAG", {}, () =>
+            m.circle([0, 0], 2).attribute("NUM", [0, 0], { height: 1, value: "A" }),
+          );
+          m.leaderStyle({ ...callout, block: "TAG" });
+          m.leader(
+            { block: "TAG", attributes: { NUM: "8" } },
+            { style: "NOTE", at: [6, 6], to: [0, 1] },
+          );
+        },
+      ],
+      [
+        "new attributed block insert",
+        (m) => {
+          m.block("TAG", {}, () =>
+            m.circle([0, 0], 2).attribute("NUM", [0, 0], { height: 1, value: "A" }),
+          );
+          m.insert("TAG", [6, 6], { attributes: { NUM: "8" } });
+        },
+      ],
+      [
         "mixed annotation objects",
         (m) =>
           m.layer("NOTES", { color: 3 }, () => {

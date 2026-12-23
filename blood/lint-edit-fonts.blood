@@ -97,3 +97,104 @@ priv fn le_stored(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,what:str,attri
         else { "To change it, erase it and add a text justified left in its place, which the app draws from the point the edit gives" }
     "$what, in $named, is $whose tsdraft does not work out for its new $change: $why. A DWG stores $stores, which the leading CAD app draws the text by. $instead"
 }
+
+// Only diagnostics may use the temporary geometry of an addition whose
+// font the file cannot supply. Refuse if that geometry cannot account for
+// the failed check. The writer and preview retain their normal checks.
+priv fn le_can_layout(r:std.json.DocNode,defs:std.json.DocNode,d:LeDrawing) -> bool fails { DrawingError } {
+    rw_check_fonts(r,defs,d)?
+    true
+}
+
+priv struct LeFaces {
+    missing:std.BTreeMap<str,str> = std.BTreeMap.new()
+    dimensions:std.BTreeMap<str,str> = std.BTreeMap.new()
+}
+
+priv fn LeFaces.name(f:LeFaces,style:str) -> str {
+    let key=author_key(style)
+    if key=="standard" { return "" }
+    f.missing.get_cloned(key) ?? ""
+}
+
+priv fn LeFaces.placement(f:LeFaces,e:std.json.DocNode) -> str fails { DrawingError } {
+    let kind=cad_str(e,"kind")
+    if le_dimension(kind) {
+        let key=author_key(cad_str(e,"style"))
+        return f.dimensions.get_cloned(key) ?? ""
+    }
+    if kind=="insert" {
+        let list=cad_field(e,"attributes")
+        let it=list.elems()
+        while it.next(list) is .Some(a) {
+            if a.get("alignAt").is_none() || a.get("paragraph").is_some() { continue }
+            let name=f.name(cad_str(a,"style"))
+            if !name.is_empty() { return name }
+        }
+    }
+    if kind=="mtext" && e.get("columns").is_some() { return f.name(cad_str(e,"style")) }
+    if kind=="multileader" { return f.name(cad_str(e,"textStyle")) }
+    if kind=="table" { fail drawing_error("Unmeasured table needs a cell style check") }
+    ""
+}
+
+priv fn le_missing_placements(r:std.json.DocNode,defs:std.json.DocNode,v:PvPlan,mut log:LeLog) -> std.BTreeMap<str,str> fails { DrawingError } {
+    let f=LeFaces {}
+    let styles=cad_field(r,"textStyles")
+    let it=styles.elems()
+    while it.next(styles) is .Some(s) {
+        let name=cad_str(s,"name")
+        let key=author_key(name)
+        let font=cad_str(s,"font").ascii_lower_str()
+        let missing=key=="standard" && font!="txt" && font!="txt.shx"
+        if key!="standard" {
+            let (_,exact)=le_font(cad_str(s,"family",cad_str(s,"font","txt.shx")))?
+            missing=!exact
+        }
+        if missing { f.missing.insert(move key,move name) }
+    }
+    for source in [r,defs] {
+        let dims=cad_field(source,"dimensionStyles")
+        let each=dims.elems()
+        while each.next(dims) is .Some(s) {
+            let name=f.name(cad_str(s,"textStyle"))
+            if !name.is_empty() { f.dimensions.insert(author_key(cad_str(s,"name")),move name) }
+        }
+    }
+    let before=log.errors
+    for raw in v.made {
+        let doc=read_json(raw)?
+        let b=doc.root()
+        if cad_bool(b,"anonymous") { continue }
+        let list=cad_field(b,"entities")
+        let entities=list.elems()
+        while entities.next(list) is .Some(e) {
+            let kind=cad_str(e,"kind")
+            let style=if kind=="text" && e.get("alignAt").is_some() {
+                f.missing.get_cloned(author_key(cad_str(e,"style"))) ?? ""
+            } else { f.placement(e)? }
+            if style.is_empty() { continue }
+            let what=match kind {
+                "text"=>"a justified text","insert"=>"an insert with a justified attribute",
+                "mtext"=>"a paragraph in columns","multileader"=>"a multileader",_=>"a dimension"
+            }
+            let name=cad_str(b,"name")
+            le_spend(mut log,name.len()+style.len()+256)?
+            le_report(mut log,"edit-addition","The block $name the edit adds holds $what laid out by tsdraft in the file's text style $style, whose font tsdraft does not measure it in: only a text justified left and a paragraph of one column may be drawn in it",LE_GLOBAL,le_handle(e))
+        }
+    }
+    let placements:std.BTreeMap<str,str> = std.BTreeMap.new()
+    for space in v.spaces {
+        for item in space.more {
+            if !item.source.is_empty() { continue }
+            let doc=read_json(item.entity)?
+            let style=f.placement(doc.root())?
+            if !style.is_empty() {
+                le_spend(mut log,style.len()+256)?
+                placements.insert(le_handle(doc.root()),move style)
+            }
+        }
+    }
+    if before==log.errors && placements.len()==0 { fail drawing_error("Unresolved addition font check") }
+    move placements
+}

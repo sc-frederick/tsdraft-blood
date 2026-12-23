@@ -37,23 +37,37 @@ const pdfFields = new Set([
   "shx",
 ]);
 
-export function fileMap({ images, underlays, fonts, shx }) {
-  let left = libraryLimit;
-  let count = 0;
-  const unread = Symbol();
+const unread = Symbol();
+const xrefFields = new Set(["drawing", "xrefs", "images", "underlays"]);
+
+function fileRecords({ images, underlays, fonts, shx }, budget = { left: libraryLimit, count: 0 }) {
+  // SVG reuses image definitions by the identity of the image map, and
+  // underlay definitions by page bytes. A JSON copy would separate them.
+  if (images !== undefined && budget.imageMaps) {
+    if (budget.imageMaps.has(images)) throw unread;
+    budget.imageMaps.add(images);
+  }
+
+  function page(file) {
+    if (budget.pageBytes?.has(file)) throw unread;
+    budget.pageBytes?.add(file);
+
+    return encode(file);
+  }
 
   function copy(map, convert) {
     if (map === undefined) return;
 
     if (isProxy?.(map) || !isPlainRecord(map)) throw unread;
-    const result = Object.create(null);
+    const result = [];
 
     for (const [name, file] of Object.entries(map)) {
-      if (++count > 16384 || !name.isWellFormed() || (left -= name.length + 3) < 0) throw unread;
-      result[name] = convert(file);
+      if (++budget.count > 16384 || !name.isWellFormed() || (budget.left -= name.length + 3) < 0)
+        throw unread;
+      result.push([name, convert(file)]);
     }
 
-    return result;
+    return Object.fromEntries(result);
   }
 
   function encode(file) {
@@ -68,7 +82,7 @@ export function fileMap({ images, underlays, fonts, shx }) {
       if (Object.hasOwn(file, key)) throw unread;
     }
 
-    if ((left -= base64Length(file.byteLength)) < 0) throw unread;
+    if ((budget.left -= base64Length(file.byteLength)) < 0) throw unread;
 
     return base64(new Uint8Array(file.buffer, file.byteOffset, file.byteLength));
   }
@@ -85,18 +99,65 @@ export function fileMap({ images, underlays, fonts, shx }) {
     return encode(file);
   }
 
-  const data = {
+  return {
     images: copy(images, encode),
     fonts: copy(fonts, encode),
-    underlays: copy(underlays, (pages) => copy(pages, encode)),
+    underlays: copy(underlays, (pages) => copy(pages, page)),
     shx: copy(shx, glyphs),
   };
+}
 
-  const raw = JSON.stringify(data);
+export function fileMap(files, budget) {
+  const raw = JSON.stringify(fileRecords(files, budget));
 
   if (raw.length > libraryLimit) throw unread;
 
   return raw;
+}
+
+// A live xref may carry raster bytes next to its drawing. Encode only
+// those maps and leave the drawing itself for xrefBytes, including its
+// checks for hidden font metrics and accessors. Keep a single budget even
+// when the same nested library occurs under many names.
+function referencedFiles(host, xrefs, budget) {
+  const ancestors = new Set([host]);
+
+  function visit(map, depth) {
+    if (depth > 32 || isProxy?.(map) || !isPlainRecord(map)) throw unread;
+    const pairs = [];
+
+    for (const name of Object.keys(map)) {
+      if (++budget.count > 16384 || (budget.left -= name.length + 3) < 0) throw unread;
+      const entry = map[name];
+
+      if (isProxy?.(entry) || !isPlainRecord(entry)) throw unread;
+      const wrapped = Object.hasOwn(entry, "drawing");
+      const drawing = wrapped ? entry.drawing : entry;
+
+      // JSON cannot retain the object identity used to break cycles.
+      if (ancestors.has(drawing)) throw unread;
+
+      if (!wrapped) {
+        pairs.push([name, drawing]);
+        continue;
+      }
+
+      if (Object.keys(entry).some((key) => !xrefFields.has(key))) throw unread;
+      const child = { drawing, ...fileRecords(entry, budget) };
+
+      if (entry.xrefs !== undefined) {
+        ancestors.add(drawing);
+        child.xrefs = visit(entry.xrefs, depth + 1);
+        ancestors.delete(drawing);
+      }
+
+      pairs.push([name, child]);
+    }
+
+    return Object.fromEntries(pairs);
+  }
+
+  return visit(xrefs, 1);
 }
 
 function prepare(drawing, options, format, compress) {
@@ -147,15 +208,24 @@ function prepare(drawing, options, format, compress) {
 
   if (!source) return;
 
-  const refs =
-    xrefs === undefined ? undefined : xrefBytes(xrefs, { omitUndefined, limit: libraryLimit });
+  const snapshot = { omitUndefined, limit: libraryLimit };
+  let refs = xrefs === undefined ? undefined : xrefBytes(xrefs, snapshot);
+  let budget;
+
+  if (!refs && format === "svg" && xrefs !== undefined) {
+    budget = { left: libraryLimit, count: 0, imageMaps: new Set(), pageBytes: new Set() };
+    const library = referencedFiles(drawing, xrefs, budget);
+
+    if (!budget.imageMaps.size && !budget.pageBytes.size) return;
+    refs = xrefBytes(library, snapshot);
+  }
 
   if (xrefs !== undefined && !refs) return;
 
   const assets =
     images === undefined && underlays === undefined && fonts === undefined && shx === undefined
       ? undefined
-      : fileMap({ images, underlays, fonts, shx });
+      : fileMap({ images, underlays, fonts, shx }, budget);
 
   return [source, refs, settings, assets, flags];
 }

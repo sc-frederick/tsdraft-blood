@@ -24,6 +24,8 @@ node check-builder.mjs
 node check-builder-permit.mjs dist/author
 blood build tsdraft.reader.main --dev -o dist/reader
 node check-reader-sdk.mjs dist/reader
+blood build tsdraft.review.main --dev -o dist/model-review
+node check-model-review.mjs dist/model-review
 node check-standard.mjs dist/tsdraft-blood
 node check-data.mjs dist/tsdraft-blood
 node check-lint-standard.mjs dist/tsdraft-blood --examples
@@ -57,6 +59,10 @@ node check-edit-shape.mjs dist/tsdraft-blood
 node check-schedule-cli.mjs dist/tsdraft-blood
 node check-lint-edit.mjs dist/tsdraft-blood
 node check-preview.mjs dist/tsdraft-blood --live
+if [ "${TSDRAFT_MODEL_SWEEP:-}" = all ]; then
+    node --experimental-ffi check-preview-corpus.mjs --capture --backend both
+    node --experimental-ffi check-preview-corpus.mjs --invalid --backend both
+fi
 node check-callouts.mjs dist/tsdraft-blood --examples
 node check-rewrite-dxf.mjs dist/tsdraft-blood
 node check-rewrite-dwg.mjs dist/tsdraft-blood

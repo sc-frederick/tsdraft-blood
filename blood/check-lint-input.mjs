@@ -45,6 +45,54 @@ export function* malformed() {
       },
     ],
   };
+  const family = { angle: 45, base: [0, 0], offset: [0, 1] };
+
+  yield {
+    ...base,
+    patterns: [
+      null,
+      { name: false, lines: {} },
+      { name: "FENCE", description: [], lines: [null] },
+      { name: "fence", lines: [{ ...family, offset: [3, "1"], dash: [] }] },
+      { name: "STONE", line: [], lines: [family, { ...family, dashes: [0, false] }] },
+      { name: "TILES", lines: [{ ...family, offset: [1, 0], dashes: false }] },
+    ],
+  };
+  yield { ...base, dxf: "R12", patterns: [null, { name: "bad", lines: {} }] };
+  yield { ...base, blocks: [{ name: "ROOM", base: 1e103, entities: [line] }] };
+
+  const view = { layer: "0", center: [0, 0], corner: [0, 0], width: 3, height: 3, ratio: 2 };
+  const sheet = { name: "S", paper: "ANSI A", entities: [], viewports: [view] };
+
+  yield {
+    ...base,
+    layouts: [sheet],
+    entities: [
+      { kind: "arc", id: 2, center: [15, 10], radius: 3, startAngle: 0, endAngle: 90, layer: "0" },
+      {
+        kind: "polyline",
+        points: [
+          [10, 10],
+          [14, 10],
+        ],
+        closed: false,
+        width: 1,
+        layer: "0",
+      },
+    ],
+  };
+  yield {
+    ...base,
+    layouts: [sheet],
+    entities: [{ kind: "text", layer: "0", at: [0, 0], value: "ROOM", height: 1, view: [] }],
+  };
+
+  const paragraph = { kind: "paragraph", layer: "0", at: [0, 0], value: "A", height: 1, width: 8 };
+
+  for (const columns of [false, { count: "2", gutter: null }, { heights: {}, extra: [] }]) {
+    yield { ...base, entities: [{ ...paragraph, columns }] };
+  }
+
   yield { ...base, xrefs: [false, { name: "SKETCH", path: 5, units: "mm" }] };
   yield {
     ...base,

@@ -13,12 +13,12 @@ priv fn pv_copy(r:std.json.DocNode,x:LeIndex,at:LeLocation,h:str,s:std.json.DocN
     let source=read_json(text)?
     let e=source.root()
     let k=cad_str(e,"kind")
-    if e.get("note").is_some() || cad_bool(e,"associative") || (k=="insert" && cad_str(e,"block").starts_with("*")) {
+    if e.get("note").is_some() || cad_bool(e,"associative") {
         fail drawing_error("Copy requires dependent records")
     }
     v.charge(e.raw_bytes().len()+128)?
     let t=rw_dxf_transform(s)?
-    let raw=pv_move(e,k,t)?
+    let raw=pv_transform(r,x,e,s,t)?
     let moved=read_json(raw)?
     let patch=PvPatch {}
     patch.put("mark","")
@@ -39,11 +39,12 @@ priv fn pv_copy(r:std.json.DocNode,x:LeIndex,at:LeLocation,h:str,s:std.json.DocN
         }
         patch.put("attributes",dx_array(attrs))
     }
+    if k=="insert" { pv_anonymous(r,x,e,mut patch,mut v)? }
     if k!="insert" && e.get("blockHandle").is_some() {
         let b=le_handle(e,"blockHandle")
         if (x.links.get_cloned("picture/$b") ?? "")==h {
             let pos=x.names.get_cloned("record/$b") ?? fail drawing_error("Unknown dimension picture")
-            pv_picture(le_node(cad_field(r,"blocks"),pos)?,t,mut patch,mut v)?
+            pv_picture(r,x,le_node(cad_field(r,"blocks"),pos)?,t,mut patch,mut v)?
         }
     }
     let idx=v.space(at.parent)
@@ -57,6 +58,7 @@ priv struct PvLibrary {
     entries:Vec<(str,str)> = []
     // Handles are assigned by table, while the edit lists marks per space.
     order:Vec<(str,str)> = []
+    inserts:Vec<(u64,u64,str)> = []
     offset:u64=0
     pictures:Vec<(u64,u64,str)> = []
     media:PvMedia = PvMedia {}
@@ -107,7 +109,6 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
         if item.kind=="multileader" && e.get("block") is .Some(b) {
             let key="blocks/${author_key(cad_str(b,"name"))}"
             if !lib.wanted.contains(key) { fail drawing_error("Leader needs the original block geometry") }
-            if b.get("attributes").is_some() { fail drawing_error("Unmapped leader block attributes") }
         }
         if item.kind=="multileader" || item.kind=="table" {
             let field=if item.kind=="multileader" { "leaderStyles" } else { "tableStyles" }
@@ -123,12 +124,17 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
         }
         if item.kind=="insert" {
             let name=author_key(cad_str(e,"block"))
-            let pos=x.names.get_cloned("blocks/$name") ?? fail drawing_error("Missing insertion block")
-            let existing=le_node(cad_field(r,"blocks"),pos)?
-            if cad_str(existing,"name").starts_with("*") || existing.get("handle").is_none() {
-                fail drawing_error("Unsupported insertion block")
+            if x.names.get_cloned("blocks/$name") is .Some(pos) {
+                let existing=le_node(cad_field(r,"blocks"),pos)?
+                if cad_str(existing,"name").starts_with("*") || existing.get("handle").is_none() {
+                    fail drawing_error("Unsupported insertion block")
+                }
+                if e.get("blockHandle").is_some() { patch.text("blockHandle",cad_str(existing,"handle")) }
+            } else {
+                if !lib.wanted.contains("blocks/$name") { fail drawing_error("Missing insertion block") }
+                let space=v.space(item.space)
+                lib.inserts.push((space,v.spaces[space].more.len(),"@blocks/${cad_str(e,"block")}"))
             }
-            if e.get("blockHandle").is_some() { patch.text("blockHandle",cad_str(existing,"handle")) }
             if e.get("attributes") is .Some(attrs) {
                 let attrsOut:Vec<str> = []
                 let each=attrs.elems()
@@ -189,7 +195,7 @@ priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std
             }
             let _=lib.wanted.insert(key.clone())
             if !lib.seen.insert(move key) { continue }
-            if cad_count(b,"other")>0 || cad_count(b,"attributeDefinitions")>0 || b.get("drawOrder").is_some() {
+            if cad_count(b,"other")>0 || b.get("drawOrder").is_some() {
                 fail drawing_error("Incomplete dependent block")
             }
             named.push("@blocks/$name")
@@ -244,7 +250,7 @@ priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
     if !d.invalid.is_empty() { fail drawing_error(d.invalid) }
     let why=if composite { le_add_shape(d,defs)? } else { le_plan_add(a,r,x,d)? }
     if !why.is_empty() { fail drawing_error(why) }
-    if composite { rw_check_fonts(r,defs,d)? }
+    if composite && !v.font_error { rw_check_fonts(r,defs,d)? }
     let lib=PvLibrary { name:cad_str(a,"name") }
     // Keep the original handle only for an in-place replacement. Extra
     // records such as owned blocks need a separate numbering pass.
@@ -288,11 +294,20 @@ priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mu
         let patch=PvPatch {}
         if space==LE_GLOBAL {
             handles.insert("@blocks/${cad_str(doc.root(),"name")}",cad_hex(v.seed))
-            pv_picture(doc.root(),identity,mut patch,mut v,true,true)?
+            pv_picture(r,x,doc.root(),identity,mut patch,mut v,true,true)?
             continue
         }
-        pv_picture(doc.root(),identity,mut patch,mut v,true)?
+        pv_picture(r,x,doc.root(),identity,mut patch,mut v,true)?
         let entity=read_json(v.spaces[space].more[slot].entity)?
+        let placed=patch.apply(entity.root())
+        v.spaces[space].more[slot].entity=move placed
+    }
+    // New block records are numbered after the additions that use them.
+    for (space,slot,key) in lib.inserts {
+        let h=handles.get_cloned(key) ?? fail drawing_error("Unallocated insertion block")
+        let entity=read_json(v.spaces[space].more[slot].entity)?
+        let patch=PvPatch {}
+        patch.text("blockHandle",h)
         let placed=patch.apply(entity.root())
         v.spaces[space].more[slot].entity=move placed
     }

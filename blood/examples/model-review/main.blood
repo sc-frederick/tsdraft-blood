@@ -1,0 +1,141 @@
+// From blood/: blood build tsdraft.review.main --dev -o dist/model-review
+// dist/model-review standard C < plan.json
+// dist/model-review text < notes.json
+// dist/model-review setback Lot Shop 5 < site.json
+namespace tsdraft.review
+
+priv struct Fields { pairs: Vec<str> = [] }
+priv fn Fields.put(mut o: Fields,key: str,value: str) { o.pairs.push("${std.json.encode(key)}:$value") }
+priv fn Fields.text(mut o: Fields,key: str,value: str) { o.put(key,std.json.encode(value)) }
+priv fn Fields.num(mut o: Fields,key: str,value: f64) { o.put(key,std.json.encode(value)) }
+priv fn Fields.json(o: Fields) -> str { "{${std.text.join(o.pairs,",")}}" }
+
+priv fn occurrence(mut out: Fields, place: tsdraft.ModelOccurrence) {
+    out.put("entity","${place.entity}")
+    if place.id is .Some(id) { out.text("id",id) }
+    if place.attribute is .Some(tag) { out.text("attribute",tag) }
+}
+
+priv fn point(p: tsdraft.Point) -> str { "[${std.json.encode(p.x)},${std.json.encode(p.y)}]" }
+
+// Serialize from the public typed fields, including presence and exact
+// locations, so the differential test exercises the caller's actual view.
+priv fn report(warnings: [tsdraft.ModelWarning]) -> str {
+    let out = "["
+    for w in warnings {
+        let o = Fields {}
+        o.text("rule",w.rule)
+        o.text("severity",w.severity)
+        o.text("message",w.message)
+        if w.layer is .Some(layer) { o.text("layer",layer) }
+        if w.layout is .Some(layout) { o.text("layout",layout) }
+        if w.viewport is .Some(i) { o.put("viewport","$i") }
+        if w.item is .Some(item) { o.text("item",item) }
+        if w.occurrence is .Some(main) { occurrence(mut o,main) }
+        if w.other is .Some(by) {
+            let other = Fields {}
+            occurrence(mut other,by)
+            o.put("other",other.json())
+        }
+        if w.over_handle is .Some(h) { o.text("overHandle",h) }
+        if w.at is .Some(p) { o.put("at",point(p)) }
+        if w.point is .Some(field) { o.text("point",field) }
+        if w.side is .Some(side) { o.put("side","$side") }
+        if w.required is .Some(minimum) { o.num("required",minimum) }
+        if w.provided is .Some(actual) { o.num("provided",actual) }
+        if w.bounds is .Some(box) {
+            let (lo,hi) = box
+            o.put("bounds","{\"min\":${point(lo)},\"max\":${point(hi)}}")
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push(o.json())
+    }
+    out.push("]")
+    move out
+}
+
+priv fn lint(reporting: tsdraft.LintResult) -> str fails { tsdraft.DrawingError } {
+    if !reporting.complete { fail tsdraft.drawing_error("Incomplete drawing review") }
+    tsdraft.lint_json(reporting)
+}
+
+priv fn distance(raw: str) -> f64 fails { tsdraft.DrawingError } {
+    std.num.parse_f64(raw) ?? fail tsdraft.drawing_error("Expected a setback distance")
+}
+
+priv fn review(d: tsdraft.DrawingModel, args: [str]) -> str needs { std.sys.Fs } fails { tsdraft.DrawingError, std.sys.IoError } {
+    let op = args[0].clone()
+    if op == "standard" || op == "r12-standard" {
+        let s = tsdraft.ModelStandard.named("tsdraft")?
+        let o = tsdraft.ModelLintOptions {}
+        if op == "r12-standard" { o.version = .R12 }
+        let discipline: Option<str> = .None
+        if args.len() > 1 { discipline = .Some(args[1].clone()) }
+        return lint(d.lint_standard(s,discipline,o)?)?
+    }
+    if op == "resolved" && (args.len() == 2 || args.len() == 3) {
+        let s = tsdraft.ModelStandard.from_json(args[1])?
+        if args.len() == 3 { return lint(d.lint_standard(s,.Some(args[2].clone()))?)? }
+        return lint(d.lint_standard(s)?)?
+    }
+    if op == "context" && args.len() == 3 {
+        let o = tsdraft.ModelLintOptions { sheets:[args[1].clone()] }
+        let bytes = std.sys.Fs.read_regular_bounded(args[2],1048576)?
+        o.shx.add("PIPE.shx",bytes.view_of())?
+        return lint(d.lint_with(o)?)?
+    }
+    if op == "r2018" { return lint(d.lint_with(tsdraft.ModelLintOptions { version:.R2018 })?)? }
+    if op == "setback" && args.len() >= 4 {
+        let values: Vec<f64> = []
+        for i in 3..args.len() { values.push(distance(args[i])?) }
+        let required: tsdraft.SetbackDistance = if values.len() == 1 { .Uniform(values[0]) } else { .PerSide(move values) }
+        let rule = tsdraft.Setback { property:args[1].clone(), footprints:[args[2].clone()], distance:move required }
+        return report(d.check_intent(tsdraft.Intent { setbacks:[move rule] })?)
+    }
+    let options = tsdraft.ModelInspectionOptions { ratio:.Some(1.0),check_text_size:true,check_leader_tips:true,leader_layers:["LEADS"] }
+    if op == "over" && args.len() == 2 {
+        let bytes = std.sys.Fs.read_regular_bounded(args[1],67108864)?
+        let background = tsdraft.ReadDrawing.open(args[1],bytes.into_vec())?
+        return report(d.inspect_over(background,options,["SKIP"])?)
+    }
+    if (op == "text" || op == "dimensions" || op == "references") && args.len() > 1 {
+        let base = tsdraft.DrawingModel.from_json(args[1].clone())?
+        let nested = tsdraft.ModelReferences.new()
+        if args.len() == 3 {
+            let inner = tsdraft.DrawingModel.from_json(args[2].clone())?
+            nested.add("Inner",inner)?
+        }
+        options.xrefs.add("BASE",base,nested)?
+    }
+    if op == "references" { return lint(d.lint_with(tsdraft.ModelLintOptions { xrefs:options.xrefs })?)? }
+    if op == "text" { return report(d.inspect_text(options)?) }
+    if op == "dimensions" { return report(d.inspect_measurements(false,options.xrefs)?) }
+    fail tsdraft.drawing_error("Expected a review operation and its arguments")
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { tsdraft.DrawingError, std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() { fail tsdraft.drawing_error("Expected a review operation") }
+    let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail tsdraft.drawing_error("Expected UTF-8")
+    if args[0] == "author" {
+        let s = tsdraft.ModelStandard.define(text)?
+        let b = s.builder()?
+        b.line(tsdraft.xy(0.0,0.0),tsdraft.xy(4.0,3.0))?
+        let plan = b.into_model()?
+        std.sys.Stdio.write_out(lint(plan.lint_standard(s)?)?)?
+        return
+    }
+    let drawing = tsdraft.DrawingModel.from_json(text.clone())?
+    std.sys.Stdio.write_out(review(drawing,args)?)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch {
+            tsdraft.DrawingError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read or write review data"); return 2 }
+        }
+        0
+    }
+}

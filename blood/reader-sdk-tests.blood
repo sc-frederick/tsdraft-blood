@@ -135,15 +135,15 @@ test "reader SDK validates and applies entity, layer, viewport and addition chan
     valid.circle(xy(2.0,2.0),0.25)?
     valid.end_layout()?
     plan.additions(valid)?
-    assert (try plan.additions(valid)).is_err()
+    plan.additions(valid)?
     let edit = plan.build()?
     let after = ReadDrawing.open("plan.dxf",r.apply(edit)?)?
     let revised = after.query(EntityQuery { kind:.Some("text") })?
     assert revised.len() == 1
     let .Text(note) = revised[0].geometry else { fail drawing_error("Missing revision") }
     assert note.value == "North"
-    assert after.query(EntityQuery { kind:.Some("circle") })?.len() == 1
-    assert after.query(EntityQuery { space:.Layout("Plan"),kind:.Some("circle") })?.len() == 1
+    assert after.query(EntityQuery { kind:.Some("circle") })?.len() == 2
+    assert after.query(EntityQuery { space:.Layout("Plan"),kind:.Some("circle") })?.len() == 2
     assert after.layouts()[0].viewports[0].view_center.x == 2.0
 }
 
@@ -278,4 +278,123 @@ test "reader SDK schedule changes share the original row numbering" {
     let r2 = ReadDrawing.open("table.dxf",r.apply(edit)?)?
     let updated = r2.schedule(ScheduleWhere { window:(xy(-1.0,-3.0),xy(11.0,5.0)) })?
     assert updated.cells.len() == 6 && updated.cells[3].text == "Revised" && updated.cells[5].text == "Issued"
+}
+
+test "reader SDK merges batches transactionally and reuses source definitions" {
+    let r = ReadDrawing.open("file.dxf",sdk_bytes(sdk_sample()?.to_dxf()?))?
+    let e = r.edit("batches")?
+    let a = e.addition_drawing()?
+    a.layer("Notes",LayerOptions { color:.Some(1) })?
+    a.layer("New",LayerOptions { color:.Some(4) })?
+    a.use_layer("New")?
+    a.line(xy(1.0,2.0),xy(3.0,4.0),LineOptions { id:.Some("one") })?
+    e.additions(a)?
+    let before = sdk_additions_json(e.extra)
+    let size = e.size
+    let bad = e.addition_drawing()?
+    bad.layer("Uncommitted")?
+    bad.layer("NEW",LayerOptions { color:.Some(5) })?
+    bad.line(xy(0.0,0.0),xy(1.0,0.0),LineOptions { id:.Some("two") })?
+    assert (try e.additions(bad)).is_err()
+    let collision = e.layout("plan")?
+    collision.drawing.circle(xy(2.0,2.0),0.25,CircleOptions { id:.Some("ONE") })?
+    assert (try e.append(collision)).is_err()
+    let failed = e.model()?
+    failed.drawing.begin_block("Uncommitted")?
+    assert (try e.append(failed)).is_err()
+    let nested = e.layout("Plan")?
+    nested.drawing.begin_layout("Plan","ANSI A")?
+    nested.drawing.end_layout()?
+    assert (try e.append(nested)).is_err()
+    assert sdk_additions_json(e.extra)==before && e.size==size && e.extra.items==2
+    let later = e.model()?
+    later.drawing.use_layer("new")?
+    later.drawing.circle(xy(4.0,5.0),1.0,CircleOptions { id:.Some("two") })?
+    later.drawing.use_layer("NOTES")?
+    later.drawing.insert("station",xy(3.0,5.0))?
+    e.append(later)?
+    let paper = e.layout("plan")?
+    paper.drawing.layer("New",LayerOptions { color:.Some(4) })?
+    paper.drawing.use_layer("New")?
+    paper.drawing.circle(xy(1.0,1.0),0.25)?
+    e.append(paper)?
+    let bytes = e.size
+    let edit = e.build()?
+    assert edit.json().len()==bytes
+    let added = cad_field(edit.plan.root(),"additions")
+    let layers = cad_field(cad_field(added,"definitions"),"layers")
+    assert layers.len()==1 && cad_str(layers.at(0) ?? added,"name")=="New"
+    let model = cad_field(added,"model")
+    assert model.len()==3 && cad_str(model.at(2) ?? added,"layer")=="Notes"
+    assert cad_str(model.at(2) ?? added,"block")=="Station"
+    assert cad_count(cad_field(added,"layouts"),"Plan")==1
+}
+
+test "reader SDK paper batches bind to an existing sheet and its units" {
+    let d = DrawingBuilder.new(DrawingOptions { units:"ft" })?
+    d.line(xy(0.0,0.0),xy(2.0,1.0))?
+    for name in ["Letter","10","2"] {
+        d.begin_layout(name,if name=="Letter" { "ANSI A" } else { "A3" })?
+        d.line(xy(1.0,2.0),xy(2.0,2.0))?
+        d.end_layout()?
+    }
+    let r = ReadDrawing.open("plan",sdk_bytes(d.into_model()?.to_dxf()?))?
+    let edit = r.edit("paper")?
+    assert edit.model()?.drawing_units()=="ft" && edit.model()?.layout_name().is_none()
+    let letter = edit.layout("LETTER")?
+    assert letter.drawing_units()=="in" && letter.layout_name()==.Some("Letter")
+    assert edit.layout("2")?.drawing_units()=="mm"
+    assert (try edit.layout("")).is_err() && (try edit.layout("Absent")).is_err()
+    let other = ReadDrawing.open("other",sdk_sample()?.to_dwg()?)?
+    assert (try edit.append(other.edit("other")?.model()?)).is_err()
+    let wrong = edit.layout("Letter")?
+    wrong.drawing = edit.addition_drawing()?
+    assert (try edit.append(wrong)).is_err()
+    for name in ["Letter","10","2","letter"] {
+        let page = edit.layout(name)?
+        page.drawing.line(xy(3.0,4.0),xy(4.0,5.0))?
+        edit.append(page)?
+    }
+    let plan = edit.build()?
+    let sheets = cad_field(cad_field(plan.plan.root(),"additions"),"layouts")
+    assert sheets.len()==3 && cad_count(sheets,"Letter")==2
+    let it = sheets.fields()
+    for name in ["2","10","Letter"] {
+        let row = it.next(sheets) ?? fail drawing_error("Missing batch")
+        assert row.key_str()==name
+    }
+}
+
+test "reader SDK definitions are shared once per table and conflicting batches roll back" {
+    let r = ReadDrawing.open("plan.dxf",sdk_bytes(sdk_sample()?.to_dxf()?))?
+    let e = r.edit("tables")?
+    for radius in [1.0f64,2.0,1.0] {
+        let d = e.addition_drawing()?
+        d.layer("Symbol",LayerOptions { color:.Some(2) })?
+        d.text_style(TextStyle { name:"Symbol",font:"romans.shx" })?
+        d.linetype(Linetype { name:"Symbol",pattern:[0.5,-0.125] })?
+        d.begin_block("Symbol")?
+        d.circle(xy(0.0,0.0),radius)?
+        d.end_block()?
+        d.insert("Symbol",xy(3.0,2.0))?
+        if radius==2.0 {
+            let unchanged = e.size
+            assert (try e.additions(d)).is_err()
+            assert e.size==unchanged && e.extra.items==5
+        } else { e.additions(d)? }
+    }
+    let later = e.model()?
+    later.drawing.use_layer("symbol")?
+    later.drawing.insert("symbol",xy(5.0,5.0))?
+    later.drawing.text(xy(3.0,2.0),"OK",TextOptions { style:.Some("symbol") })?
+    e.append(later)?
+    let size = e.size
+    let edit = e.build()?
+    assert edit.json().len()==size
+    let added = cad_field(edit.plan.root(),"additions")
+    assert cad_count(added,"model")==4
+    let defs = cad_field(added,"definitions")
+    for key in ["layers","blocks","linetypes","textStyles"] {
+        assert cad_count(defs,key)==1
+    }
 }

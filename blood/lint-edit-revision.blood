@@ -1,118 +1,65 @@
-// Revisions judge a moved or copied entity at its new position, an
-// erasure at the old one, and a change or stretch at the union of both.
-// Keep per-viewport boxes separate even where viewports overlap.
+// Judge each change separately on paper and in each viewport. A move
+// or copy counts only at its destination. Other changes need both states.
 namespace tsdraft
 
-priv fn le_revised(e:std.json.DocNode,space:str,s:std.json.DocNode,kind:str,layer:str) -> LePiece fails { DrawingError } {
-    let k=cad_str(e,"kind")
-    if kind=="vertices" {
-        if k!="polyline" || e.get("widths").is_some() || cad_num(e,"width")!=0.0 { fail drawing_error("Revision needs polyline side reconstruction") }
-        let o=DxJson {}
-        o.text("kind","polyline")
-        o.flag("closed",cad_bool(e,"closed"))
-        o.put("points",standard_raw(cad_field(s,"points")))
-        if s.get("bulges").is_some() { o.put("bulges",standard_raw(cad_field(s,"bulges"))) }
-        else if cad_count(s,"points")==cad_count(e,"points") && e.get("bulges") is .Some(list) { o.put("bulges",standard_raw(list)) }
-        let raw=o.json()
-        let doc=read_json(raw)?
-        return le_piece(doc.root(),space,layer,RwDwgTransform {})?
-    }
-    if kind=="change" {
-        let c=cad_field(s,"changes")
-        if k=="text" && (c.get("text").is_some() || c.get("height").is_some()) {
-            let value=cad_str(e,"value")
-            if c.get("text") is .Some(t) {
-                let (after,why)=le_value(value,t,false)?
-                if !why.is_empty() { fail drawing_error("Unresolved revised text") }
-                value=move after
-            }
-            let o=DxJson {}
-            let fields=e.fields()
-            while fields.next(e) is .Some(f) {
-                if !f.key_eq("value") && !f.key_eq("height") { o.put(f.key_str(),standard_raw(f.value)) }
-            }
-            o.text("value",value)
-            o.num("height",cad_num(c,"height",cad_num(e,"height")))
-            let raw=o.json()
-            let doc=read_json(raw)?
-            return le_piece(doc.root(),space,layer,RwDwgTransform {})?
-        }
-        return le_piece(e,space,layer,RwDwgTransform {})?
-    }
-    le_piece(e,space,layer,rw_dwg_transform(s,kind)?)?
+priv struct LeSubject {
+    old:str=""
+    now:str=""
+    step:u64=LE_GLOBAL
+    handle:str
+    id:str=""
+    model:ReadBox=ReadBox {}
+    shown:bool=false
+    missed:Vec<str> = []
 }
 
-priv fn le_text_after(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog) -> Vec<LePiece> fails { DrawingError } {
-    let seen:Vec<LePiece> = []
-    for j in 0..x.records.len() {
-        let at=x.records[j]
-        if at.kind!="entity" || at.space=="block" { continue }
-        let h=x.order[j]
-        if d.going.contains(h) { continue }
-        let space=if at.owner is .Some(pos) { le_node(cad_field(r,"layouts"),pos)? } else { cad_field(r,"model") }
-        let e=le_node(cad_field(space,"entities"),at.cursor)?
-        let k=cad_str(e,"kind")
-        if k=="insert" || k=="multileader" || k=="table" || le_dimension(k) || k=="mtext" {
-            fail drawing_error("Cloud crossings need the expanded text picture")
-        }
-        if k!="text" { continue }
-        le_spend(mut log,16000+e.raw_bytes().len())?
-        let layer=cad_str(e,"layer")
-        if p.first.get_cloned(h) is .Some(i) {
-            let kind=p.steps[i].kind
-            if kind=="erase" { continue }
-            let s=le_node(cad_field(a,"statements"),p.steps[i].cursor)?
-            let name=cad_str(cad_field(s,"changes"),"layer",layer)
-            if le_visible(d,author_key(name)) { seen.push(le_revised(e,at.parent,s,kind,name)?) }
-            if kind!="copy" { continue }
-        }
-        if le_visible(d,author_key(layer)) { seen.push(le_piece(e,at.parent,layer,RwDwgTransform {})?) }
-    }
-    for item in d.items {
-        if item.kind=="mtext" { fail drawing_error("Cloud crossings need paragraph layout") }
-        if item.kind=="text" && le_visible(d,author_key(item.layer)) {
-            le_spend(mut log,16000+item.raw.len())?
-            let doc=read_json(item.raw)?
-            seen.push(le_piece(doc.root(),item.space,item.layer,RwDwgTransform {},true)?)
-        }
-    }
-    seen
+priv fn le_delta(id:str,prefix:str) -> bool {
+    if !id.starts_with(prefix) || id.len()==prefix.len() || id.byte(prefix.len())==48 { return false }
+    for i in prefix.len()..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
 }
 
-priv fn le_crosses(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,clouds:[LeCloud],mut log:LeLog) fails { DrawingError } {
-    if clouds.is_empty() { return }
-    let texts=le_text_after(a,r,x,p,d,mut log)?
-    let sheets=cad_field(r,"layouts")
+priv fn le_crossings(key:str,clouds:[LeCloud],texts:[ReadBox],mut hits:std.BTreeSet<str>,mut log:LeLog) fails { DrawingError } {
     for cloud in clouds {
-        if cloud.bands.is_empty() { continue }
-        let crossing=false
-        for text in texts {
-            le_spend(mut log,64)?
-            let b=ReadBox {}
-            if text.space==cloud.space { b=text.box }
-            else if text.space.is_empty() {
-                let pos=x.names.get_cloned("layouts/${cloud.space}") ?? fail drawing_error("Missing cloud sheet")
-                let views=cad_field(le_node(sheets,pos)?,"viewports")
-                le_spend(mut log,views.raw_bytes().len())?
-                let it=views.elems()
-                while it.next(views) is .Some(v) {
-                    let shown=le_on_sheet(v,text)?
-                    for band in cloud.bands { if le_intersect(shown,band).known() { crossing=true; break } }
-                    if crossing { break }
-                }
-            }
-            for band in cloud.bands { if le_intersect(b,band).known() { crossing=true; break } }
-            if crossing { break }
-        }
-        if crossing {
-            let n=d.ids.get_cloned(cloud.id.ascii_lower_str()) ?? fail drawing_error("Missing cloud id")
-            let where=if cloud.space.is_empty() { "in model space" } else { "on sheet ${std.json.encode(d.items[n].space)}" }
-            le_report(mut log,"edit-revision-cloud","Revision cloud ${cloud.id} crosses text $where: move or resize the window, or accept the crossing",LE_GLOBAL,"",true)
+        if cloud.space!=key || cloud.bands.is_empty() { continue }
+        le_spend(mut log,64*texts.len())?
+        let crosses=false
+        for b in texts {
+            for band in cloud.bands { if le_intersect(b,band).known() { crosses=true; break } }
+            if crosses { let _=hits.insert(cloud.id.clone()); break }
         }
     }
 }
 
-priv fn le_revision(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut log:LeLog) fails { DrawingError } {
+priv fn le_judge_sheet(l:std.json.DocNode,old:RkBoxes,now:RkBoxes,clouds:[LeCloud],mut subjects:Vec<LeSubject>,mut log:LeLog) fails { DrawingError } {
+    let name=cad_str(l,"name")
+    let key=author_key(name)
+    let views=cad_field(l,"viewports")
+    for item in mut subjects {
+        le_spend(mut log,128+name.len()+views.raw_bytes().len())?
+        let paper=le_join(old.boxes.get_cloned(item.old) ?? ReadBox {},now.boxes.get_cloned(item.now) ?? ReadBox {})
+        let failed=false
+        if paper.known() {
+            item.shown=true
+            failed=!le_covered(clouds,key,paper,l,false,mut log)?
+        }
+        let it=views.elems()
+        let i=0u64
+        while it.next(views) is .Some(v) {
+            let b=le_join(old.boxes.get_cloned("${item.old}/$i") ?? ReadBox {},now.boxes.get_cloned("${item.now}/$i") ?? ReadBox {})
+            i+=1
+            if !b.known() { continue }
+            item.shown=true
+            if !le_covered(clouds,key,b,l,false,mut log)? && !le_covered(clouds,"",item.model,v,true,mut log)? {
+                failed=true
+                break
+            }
+        }
+        if failed { item.missed.push(if name=="model space" { name.clone() } else { std.json.encode(name) }) }
+    }
+}
+
+priv fn le_revision(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:LeDrawing,mut v:PvPlan,mut log:LeLog) fails { DrawingError } {
     if log.errors>0 { fail drawing_error("Revision needs the result of refused statements") }
     let revision=cad_field(a,"revision")
     let number=cad_str(revision,"number")
@@ -126,7 +73,11 @@ priv fn le_revision(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:L
     let rows=ids.elems()
     while rows.next(ids) is .Some(n) { let _=skip.insert(n.as_str() ?? "") }
     let clouds:Vec<LeCloud> = []
+    let kit:std.BTreeSet<str> = std.BTreeSet.new()
+    let delta="${prefix[0..prefix.len()-6]}delta-"
     for item in d.items {
+        if item.id.starts_with(prefix) || item.id.starts_with(delta) { let _=kit.insert(item.handle.clone()) }
+        if item.kind=="insert" && le_delta(item.id,delta) { let _=skip.insert(item.id.clone()) }
         if item.kind!="polyline" { continue }
         let doc=read_json(item.raw)?
         if le_cloud(doc.root(),item) is .Some(cloud) {
@@ -136,48 +87,72 @@ priv fn le_revision(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,d:L
             } else if le_hand_cloud(item.layer) { let _=skip.insert(item.id.clone()) }
         }
     }
-    le_crosses(a,r,x,p,d,clouds,mut log)?
+    let subjects:Vec<LeSubject> = []
     let judged=0u64
+    let needs=false
     for i in 0..p.steps.len() {
         let step=p.steps[i]
         let kind=step.kind
-        if kind=="xref" || kind=="layer" { continue }
-        if kind=="viewport" { fail drawing_error("Revision changes a viewport") }
-        if own.contains(i) { continue }
-        let s=le_node(cad_field(a,"statements"),step.cursor)?
+        if kind=="xref" || kind=="layer" || kind=="viewport" || own.contains(i) { continue }
         for h in step.names {
             judged+=1
-            if judged>20000 { return }
+            if judged>20000 { break }
             let j=x.handles.get_cloned(h) ?? continue
             let at=x.records[j]
-            if at.kind=="viewport" { fail drawing_error("Revision moves a viewport") }
             if at.kind!="entity" || at.space=="block" { continue }
-            let space=if at.owner is .Some(pos) { le_node(cad_field(r,"layouts"),pos)? } else { cad_field(r,"model") }
-            let e=le_node(cad_field(space,"entities"),at.cursor)?
-            let layer=cad_str(e,"layer")
-            let target=cad_str(cad_field(s,"changes"),"layer",layer)
-            let before=LePiece {}
-            let after=LePiece {}
-            if kind!="copy" && kind!="move" && le_visible(d,author_key(layer),true) {
-                before=le_piece(e,at.parent,layer,RwDwgTransform {})?
-            }
-            if kind!="erase" && le_visible(d,author_key(target)) { after=le_revised(e,at.parent,s,kind,target)? }
-            let missed=le_missed(r,clouds,before,after,mut log)?
-            if !missed.is_empty() {
-                le_report(mut log,"edit-revision-cloud","The edit ${le_verb(kind)} $h, which no cloud of revision $number encloses on $missed: cloud it with e.cloud",i,h,true)
-            }
+            let old=if kind=="copy" || kind=="move" { "" } else { h.clone() }
+            let now=if kind=="copy" { v.copies.get_cloned("$i/$h") ?? fail drawing_error("Missing copied handle") }
+                else if kind=="erase" { "" } else { h.clone() }
+            if !old.is_empty() { needs=true }
+            subjects.push(LeSubject { old:move old,now:move now,step:i,handle:h.clone() })
         }
     }
     for item in d.items {
         if skip.contains(item.id) { continue }
         judged+=1
         if judged>20000 { break }
-        if !le_visible(d,author_key(item.layer)) { continue }
-        let doc=read_json(item.raw)?
-        let piece=le_piece(doc.root(),item.space,item.layer,RwDwgTransform {},true)?
-        let missed=le_missed(r,clouds,LePiece {},piece,mut log)?
-        if !missed.is_empty() {
-            le_report(mut log,"edit-revision-cloud","No cloud of revision $number encloses addition ${std.json.encode(item.id)} on $missed. Enclose it with e.cloud and a window.",LE_GLOBAL,item.handle,true)
+        subjects.push(LeSubject { now:item.handle.clone(),handle:item.handle.clone(),id:item.id.clone() })
+    }
+    if subjects.is_empty() && clouds.is_empty() { return }
+    let outcome=read_document(pv_reads(a,r,x,p,mut v)?)?
+    let after=read_document(standard_raw(cad_field(outcome.root(),"edited")))?
+    let kept=le_index(after.root())?
+    let prior=read_document(if needs { standard_raw(r) } else { "{}" })?
+    let before=if needs { le_index(prior.root())? } else { LeIndex {} }
+    let layouts=cad_field(after.root(),"layouts")
+    if layouts.len()>128 { fail drawing_error("Revision layout limit") }
+    le_spend(mut log,(layouts.len()+1)*(after.raw().len+prior.raw().len+128*subjects.len()))?
+    let crossed:std.BTreeSet<str> = std.BTreeSet.new()
+    let it=layouts.elems()
+    for i in 0..layouts.len()+1 {
+        let layout=if i==0 { after.root() } else { it.next(layouts) ?? fail drawing_error("Missing revision layout") }
+        let name=if i==0 { "" } else { cad_str(layout,"name") }
+        let now=rk_boxes(after,kept,name,mut log.left,true,kit)?
+        let old=if needs { rk_boxes(prior,before,name,mut log.left,true)? } else { RkBoxes {} }
+        le_crossings(author_key(name),clouds,now.texts,mut crossed,mut log)?
+        if i==0 {
+            for item in mut subjects {
+                item.model=le_join(old.boxes.get_cloned(item.old) ?? ReadBox {},now.boxes.get_cloned(item.now) ?? ReadBox {})
+            }
+        } else { le_judge_sheet(layout,old,now,clouds,mut subjects,mut log)? }
+    }
+    for cloud in clouds {
+        if !crossed.contains(cloud.id) { continue }
+        let n=d.ids.get_cloned(cloud.id.ascii_lower_str()) ?? fail drawing_error("Missing cloud id")
+        let where=if cloud.space.is_empty() { "in model space" } else { "on sheet ${std.json.encode(d.items[n].space)}" }
+        le_report(mut log,"edit-revision-cloud","Revision cloud ${cloud.id} crosses text $where: move or resize the window, or accept the crossing",LE_GLOBAL,"",true)
+    }
+    for item in subjects {
+        let missed=if !item.shown && item.model.known() && !le_covered(clouds,"",item.model,r,false,mut log)? {
+            "model space"
+        } else { std.text.join(item.missed,", ") }
+        if missed.is_empty() { continue }
+        let h=item.handle
+        if item.step==LE_GLOBAL {
+            le_report(mut log,"edit-revision-cloud","No cloud of revision $number encloses addition ${std.json.encode(item.id)} on $missed. Enclose it with e.cloud and a window.",LE_GLOBAL,h,true)
+        } else {
+            let verb=le_verb(p.steps[item.step].kind)
+            le_report(mut log,"edit-revision-cloud","The edit $verb $h, which no cloud of revision $number encloses on $missed: cloud it with e.cloud",item.step,h,true)
         }
     }
 }

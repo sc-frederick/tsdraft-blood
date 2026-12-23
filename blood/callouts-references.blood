@@ -1,5 +1,48 @@
 namespace tsdraft
 
+// The reader abbreviates names past a DXF value's 2049 UTF-16 units
+// before resolving layer visibility. Use the same first and last 64
+// units, declining a split surrogate which Blood strings cannot hold.
+priv fn call_layer_key(name: str) -> str fails { DrawingError } {
+    if name.len() <= 2049 { return author_key(name) }
+    let length = lint_units16(name)
+    if length <= 2049 { return author_key(name) }
+    let first = ""
+    let last = ""
+    let pos: u64 = 0
+    for c in name.chars() {
+        let after = pos + (if c > 65535 { 2u64 } else { 1u64 })
+        if (pos < 64 && after > 64) || (pos < length-64 && after > length-64) {
+            fail drawing_error("Layer name abbreviation splits a surrogate pair")
+        }
+        if pos < 64 { first.push(std.text.from_scalar(c)) }
+        if pos >= length-64 { last.push(std.text.from_scalar(c)) }
+        pos = after
+    }
+    "\x01$length\x01${author_key(first)}\x01${author_key(last)}"
+}
+
+// A drawing can declare the file it is being drawn over. Without an
+// insert of it, that declaration contributes no additional geometry.
+priv fn call_drawing_refs(root: std.json.DocNode) fails { DrawingError } {
+    let list = cad_field(root,"xrefs")
+    let keys: std.Set<str> = std.Set.new()
+    let it = list.elems()
+    while it.next(list) is .Some(x) { let _ = keys.insert(author_key(cad_str(x,"name"))) }
+    let blocks = cad_field(root,"blocks")
+    let scan = blocks.elems()
+    for i in 0..blocks.len()+1 {
+        let space = if i == 0 { root } else { scan.next(blocks) ?? break }
+        let entities = cad_field(space,"entities")
+        let items = entities.elems()
+        while items.next(entities) is .Some(e) {
+            if cad_str(e,"kind") == "insert" && keys.contains(author_key(cad_str(e,"block"))) {
+                fail drawing_error("A drawing added for callouts cannot insert external references")
+            }
+        }
+    }
+}
+
 // A referenced drawing matters only where an insert actually displays it.
 // Follow the block graph once per reference. Nested overlays are absent
 // from this host, but off layers can still show other layers of a block.
@@ -19,7 +62,7 @@ priv fn call_references(root:std.json.DocNode,provided:std.json.DocNode,depth:u6
     if depth == 0 {
         let scan = layers.elems()
         while scan.next(layers) is .Some(l) {
-            frozen.insert(author_key(cad_str(l,"name")),cad_bool(l,"frozen") || (!draw && !cad_bool(l,"plot",true)))
+            frozen.insert(call_layer_key(cad_str(l,"name"))?,cad_bool(l,"frozen") || (!draw && !cad_bool(l,"plot",true)))
         }
     }
     let available:Map<str,str> = Map.new()
@@ -47,7 +90,7 @@ priv fn call_references(root:std.json.DocNode,provided:std.json.DocNode,depth:u6
         while it.next(list) is .Some(e) {
             if cad_str(e,"kind") != "insert" { continue }
             let layer = cad_str(e,"layer")
-            if (current.is_empty() || layer != "0") && (frozen.get_cloned(author_key(layer)) ?? false) { continue }
+            if (current.is_empty() || layer != "0") && (frozen.get_cloned(call_layer_key(layer)?) ?? false) { continue }
             let key = author_key(cad_str(e,"block"))
             if !seen.insert(key.clone()) { continue }
             if names.get_view(key) is .Some(name) {

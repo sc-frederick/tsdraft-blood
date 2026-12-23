@@ -10,23 +10,44 @@ priv struct LintPattern {
     priv families: Vec<LintPoint>,
 }
 
-priv fn lint_pattern_line(line: std.json.DocNode, mut pattern: LintPattern) -> str {
+// Hatch pattern lines belong to the enclosing record. Structural errors
+// name that record, while an unknown key only identifies the offending field.
+priv fn lint_pattern_shape(n: std.json.DocNode, shape: ModelCheck, path: str, owner: str, mut log: LintLog) -> bool {
+    let found = ModelProblems { mode:.Walk, scope:shape, messages:[], remaining:MODEL_LIMIT }
+    model_check(n,path,shape,0,mut found)
+    if found.overflow { log.complete = false; return false }
+    for message in found.extra { lint_error(mut log,LintAt {},"hatch-pattern",message) }
+    for message in found.messages { lint_error(mut log,LintAt { item:.Some(owner.clone()) },"hatch-pattern",message) }
+    found.messages.is_empty()
+}
+
+priv fn lint_pattern_typed(line: std.json.DocNode) -> bool {
+    if !lint_input_number(line,"angle") || !lint_file_pair(line,"base") || !lint_file_pair(line,"offset") { return false }
+    let dashes = line.get("dashes") ?? return true
+    dashes.is_array() && (dashes.len() > 32767 || lint_input_good_list(dashes,.Number))
+}
+
+priv fn lint_pattern_line(line: std.json.DocNode, mut pattern: LintPattern, unchecked: bool) -> str {
+    if unchecked && !lint_input_number(line,"angle") { return "its angle must be a finite number" }
     let angle = lint_num(line,"angle",0.0)
     let base = lint_point(line,"base")
     let offset = lint_point(line,"offset")
     if angle.abs() >= 1e100 { return "its angle: $RULE_LARGE" }
+    if unchecked && !lint_file_pair(line,"base") { return "its base must be a point, [x, y], of finite numbers" }
     if base.x.abs() >= 1e100 || base.y.abs() >= 1e100 { return "its base: $RULE_LARGE" }
+    if unchecked && !lint_file_pair(line,"offset") { return "its offset must be a point, [x, y], of finite numbers" }
     if offset.x.abs() >= 1e100 || offset.y.abs() >= 1e100 { return "its offset: $RULE_LARGE" }
     if lint_written(offset.y) == 0.0 { return RULE_HATCH_LINES_TOGETHER }
     pattern.max_angle = std.num.max(pattern.max_angle,angle.abs())
     pattern.base = std.num.max(pattern.base,base.x.abs()+base.y.abs())
     pattern.reach = std.num.max(pattern.reach,offset.x.abs()+offset.y.abs())
     if line.get("dashes") is .Some(dashes) {
+        if !dashes.is_array() { return "its dashes must be a list of finite numbers" }
         if dashes.len() > 32767 { return RULE_HATCH_MANY_DASHES }
         let it = dashes.elems()
         let any = dashes.len() == 0
         while it.next(dashes) is .Some(v) {
-            let x = v.as_f64() ?? 0.0
+            let x = v.as_f64() ?? return "its dashes must be a list of finite numbers"
             if x.abs() >= 1e100 { return "its dashes: $RULE_LARGE" }
             if x != 0.0 { any = true }
             pattern.reach = std.num.max(pattern.reach,x.abs())
@@ -41,36 +62,54 @@ priv fn lint_pattern_line(line: std.json.DocNode, mut pattern: LintPattern) -> s
 priv fn lint_pattern(n: std.json.DocNode, mut index: LintIndex, mut log: LintLog, place: u64 = 0) {
     let again = lint_repeats(n,["name","description"],mut index)
     if again > 0 && !lint_spend(mut index,again,LintAt { field: "item",prefix: "patterns[$place]: " },mut log) { return }
+    let owner = "patterns[$place]"
+    if log.unchecked && !lint_pattern_shape(n,.HatchPattern,owner,owner,mut log) { return }
     let name = lint_str(n,"name")
-    let title = "Hatch pattern ${std.json.encode(name)}"
+    let named = lint_file_string(n,"name")
+    let title = if named { "Hatch pattern ${std.json.encode(name)}" } else { "Hatch pattern ${lint_input_shown(n,"name")}" }
     let at = LintAt { prefix: "$title: " }
+    let typed = LintAt { prefix: "$title: ", item:.Some(owner.clone()) }
     let k = rule_name(name,mut log)
-    let head = rule_name_problem(name,k,RULE_HATCH_NAME,false)
+    let head = if named { rule_name_problem(name,k,RULE_HATCH_NAME,false) } else { "A hatch pattern's name must be a string" }
+    let bad = n.get("description").is_some() && !lint_file_string(n,"description")
     if head.is_empty() {
-        let issue = rule_text(lint_str(n,"description"))
-        if !issue.is_empty() { head = "its description: $issue" }
-    }
-    let pattern = LintPattern { valid: head.is_empty(), families: [] }
-    lint_error(mut log,at,"hatch-pattern",head)
-    let .Some(lines) = n.get("lines") else { log.complete = false; return }
-    if lines.len() == 0 || lines.len() > 32767 {
-        lint_error(mut log,at,"hatch-pattern",if lines.len() == 0 { RULE_HATCH_NO_LINES } else { RULE_HATCH_MANY })
-        pattern.valid = false
-    } else {
-        pattern.items = lines.len()
-        let it = lines.elems()
-        let i: u64 = 0
-        while it.next(lines) is .Some(line) {
-            let issue = lint_pattern_line(line,mut pattern)
-            if !issue.is_empty() {
-                lint_error(mut log,at,"hatch-pattern","line $i: $issue")
-                pattern.valid = false
-                break
-            }
-            i += 1
+        if bad { head = "A hatch pattern's description must be a string" }
+        else {
+            let issue = rule_text(lint_str(n,"description"))
+            if !issue.is_empty() { head = "its description: $issue" }
         }
     }
-    if lint_units16(name) > 255 { return }
+    let pattern = LintPattern { valid: head.is_empty(), families: [] }
+    if !named || bad { lint_error(mut log,typed,"hatch-pattern",head) }
+    else { lint_error(mut log,at,"hatch-pattern",head) }
+    if n.get("lines") is .Some(lines) && lines.is_array() {
+        if lines.len() == 0 || lines.len() > 32767 {
+            lint_error(mut log,at,"hatch-pattern",if lines.len() == 0 { RULE_HATCH_NO_LINES } else { RULE_HATCH_MANY })
+            pattern.valid = false
+        } else {
+            pattern.items = lines.len()
+            let it = lines.elems()
+            let i: u64 = 0
+            while it.next(lines) is .Some(line) {
+                if log.unchecked && !lint_pattern_shape(line,.PatternLine,"$owner.lines[$i]",owner,mut log) {
+                    pattern.valid = false
+                    break
+                }
+                let issue = lint_pattern_line(line,mut pattern,log.unchecked)
+                if !issue.is_empty() {
+                    if log.unchecked && !lint_pattern_typed(line) { lint_error(mut log,typed,"hatch-pattern","line $i: $issue") }
+                    else { lint_error(mut log,at,"hatch-pattern","line $i: $issue") }
+                    pattern.valid = false
+                    break
+                }
+                i += 1
+            }
+        }
+    } else {
+        lint_error(mut log,typed,"hatch-pattern","A hatch pattern's lines must be a list of lines, each { angle, base, offset, dashes? }")
+        pattern.valid = false
+    }
+    if !named || lint_units16(name) > 255 { return }
     if index.patterns.contains(k.key) {
         lint_error(mut log,LintAt {},"duplicate-hatch-pattern","$title is defined twice. A hatch finds its pattern by name whatever the case of its letters, as CAD programs do, and takes the first")
     } else { index.patterns.insert(k.key.clone(),move pattern) }
@@ -175,13 +214,13 @@ priv fn lint_loop_span(n: std.json.DocNode) -> LintPoint {
     LintPoint { x: high.x-low.x, y: high.y-low.y }
 }
 
-priv fn lint_family_count(span: LintPoint, angle: f64, apart: f64, mut log: LintLog) -> f64 {
+priv fn lint_family_count(span: LintPoint, angle: f64, apart: f64) -> f64 {
     let turn = ((angle%360.0)+360.0)%360.0
     if turn == 0.0 || turn == 180.0 { return (span.y/apart.abs()).floor()+1.0 }
     if turn == 90.0 || turn == 270.0 { return (span.x/apart.abs()).floor()+1.0 }
     let a = angle * std.f64.PI / 180.0
-    if a.abs() >= 800000.0 { log.complete = false; return 0.0 }
-    ((span.x*js_sin(a).abs()+span.y*js_cos(a).abs()) / apart.abs()).floor()+1.0
+    let (sin,cos) = geometry_sin_cos(a)
+    ((span.x*sin.abs()+span.y*cos.abs()) / apart.abs()).floor()+1.0
 }
 
 priv fn lint_density(count: f64) -> str {
@@ -218,14 +257,14 @@ priv fn lint_pattern_use(n: std.json.DocNode, c: std.json.DocNode, sound: bool, 
         let scale = lint_written(lint_num(c,"scale",1.0))
         reach = std.num.max(pattern.max_angle+angle.abs(),std.num.max(pattern.base*scale+away,pattern.reach*scale))
         let span = lint_loop_span(n)
-        for f in pattern.families { count += lint_family_count(span,f.x+angle,f.y*scale,mut log) }
+        for f in pattern.families { count += lint_family_count(span,f.x+angle,f.y*scale) }
     } else {
         if !sound { return "" }
         let spacing = lint_written(lint_num(c,"spacing",0.0))
         reach = std.num.max(reach,spacing)
         let span = lint_loop_span(n)
-        count = lint_family_count(span,angle,spacing,mut log)
-        if lint_bool(c,"crossed",false) { count += lint_family_count(span,angle+90.0,spacing,mut log) }
+        count = lint_family_count(span,angle,spacing)
+        if lint_bool(c,"crossed",false) { count += lint_family_count(span,angle+90.0,spacing) }
     }
     // Written with 15 digits, a number just under 1e100 would print as 1e+100.
     if reach > 9.999999999999994e99 { return RULE_PATTERN_REACH }

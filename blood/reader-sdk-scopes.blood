@@ -1,0 +1,100 @@
+// A detached batch borrows nothing from the edit. Callers can prepare
+// several batches independently, then publish each with append.
+namespace tsdraft
+
+pub struct EditBatch {
+    pub drawing: DrawingBuilder
+    priv target: str
+    priv source: str
+    priv units: str
+}
+
+/// Model units or the chosen sheet's paper units ("mm" or "in").
+pub fn EditBatch.drawing_units(b: EditBatch) -> str { b.units.clone() }
+
+/// The file's spelling of the target layout, absent for model space.
+pub fn EditBatch.layout_name(b: EditBatch) -> Option<str> {
+    if b.target.is_empty() { .None } else { .Some(b.target.clone()) }
+}
+
+/// Begin a batch in model space. The source and earlier model definitions
+/// can be referenced without declaring them again.
+pub fn EditBuilder.model(e: EditBuilder) -> EditBatch from {} fails { DrawingError } {
+    if e.units.is_empty() { fail drawing_error("Specify supported model units before adding entities") }
+    sdk_scope(e,"",e.units)?
+}
+
+/// Use an existing sheet's paper units. Draw directly in batch.drawing
+/// without opening a layout. The source's paper and viewports stay put.
+pub fn EditBuilder.layout(e: EditBuilder, name: str) -> EditBatch from {} fails { DrawingError } {
+    if name.is_empty() { fail drawing_error("Expected a layout name") }
+    let page = sdk_named(cad_field(e.snapshot.root(),"layouts"),"layouts",name)?
+    let target = cad_str(page,"name")
+    let units = if cad_num(page,"paperUnits")==1.0 { "mm" } else { "in" }
+    sdk_scope(e,target,units)?
+}
+
+priv fn sdk_scope(e: EditBuilder, target: str, units: str) -> EditBatch from {} fails { DrawingError } {
+    let d = DrawingBuilder.new(DrawingOptions { units:units.clone() })?
+    sdk_seed(e,target,mut d)?
+    EditBatch { drawing:move d,target:target.clone(),source:cad_str(e.snapshot.root(),"sha256"),units:units.clone() }
+}
+
+/// Commit one completed batch to the space it was prepared for. A
+/// conflicting definition, duplicate id or bad target leaves the edit intact.
+pub fn EditBuilder.append(mut e: EditBuilder, batch: EditBatch) fails { DrawingError } {
+    if batch.source != cad_str(e.snapshot.root(),"sha256") { fail drawing_error("Batch belongs to another source") }
+    let target = batch.layout_name() ?? ""
+    let units = batch.drawing_units()
+    if units!=batch.drawing.units || (target.is_empty() && units!=e.units) {
+        fail drawing_error("The batch requires $units for the target space")
+    }
+    sdk_drawing(mut e,batch.drawing,target,true)?
+}
+
+priv fn sdk_tags(mut d: DrawingBuilder, name: str, list: std.json.DocNode) {
+    let tags: Map<str,bool> = Map.new()
+    let it = list.elems()
+    while it.next(list) is .Some(attr) {
+        tags.insert(cad_str(attr,"tag"),attr.get("paragraph").is_some())
+    }
+    if !tags.is_empty() { d.tags.insert(author_key(name),move tags) }
+}
+
+priv fn sdk_seed(e: EditBuilder, target: str, mut d: DrawingBuilder) fails { DrawingError } {
+    let source = e.snapshot.root()
+    for table in SDK_TABLES.split(" ") {
+        let list = cad_field(source,table)
+        let it = list.elems()
+        while it.next(list) is .Some(row) {
+            let name = cad_str(row,"name")
+            if name.is_empty() || cad_bool(row,"anonymous") || cad_bool(row,"xref") { continue }
+            let key = author_record_key(table,name)
+            if table == "blocks" { sdk_tags(mut d,name,cad_field(row,"attributeDefinitions")) }
+            if table.ends_with("Styles") {
+                // Unsupported file styles should not prevent unrelated edits.
+                let value = rw_dxf_definition(table,row,false,name) ?? continue
+                d.records.insert(key.clone(),move value)
+            }
+            d.names.insert(move key,move name)
+        }
+    }
+    let slot = e.extra.slots.get_cloned(target) ?? return
+    for key in e.extra.spaces[slot].keys.items_view() {
+        let raw = e.extra.definitions.get_cloned(key) ?? fail drawing_error("Missing addition definition")
+        let doc = read_json(raw)?
+        let row = doc.root()
+        let name = cad_str(row,"name")
+        if key.starts_with("blocks/") { sdk_tags(mut d,name,cad_field(row,"attributes")) }
+        if key.starts_with("layers/") {
+            let options = LayerOptions { color:.Some(cad_num(row,"color",7.0).to_u8()),
+                frozen:.Some(cad_bool(row,"frozen")),locked:.Some(cad_bool(row,"locked")),
+                off:.Some(cad_bool(row,"off")),plot:.Some(cad_bool(row,"plot",true)) }
+            if row.get("linetype").is_some() { options.linetype = .Some(cad_str(row,"linetype")) }
+            if row.get("lineweight").is_some() { options.lineweight = .Some(.Mm(cad_num(row,"lineweight"))) }
+            d.layers.insert(author_key(name),move options)
+        }
+        d.names.insert(key.clone(),move name)
+        d.records.insert(key.clone(),move raw)
+    }
+}

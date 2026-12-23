@@ -46,6 +46,7 @@ export async function annotations(compare, refuse, plan) {
   );
   await foreignRecords(compare, refuse, plan);
   await copies(compare);
+  await dimensionFits(compare, refuse, plan);
 
   const styles = createDrawing({ units: "in" });
   styles.textStyle({ name: "TITLE", font: "Arial" });
@@ -764,4 +765,115 @@ function withSortTable(text, read, block) {
   assert.ok(at > 0 && table.includes("{ACAD_XDICTIONARY"));
 
   return Buffer.from(table.slice(0, at) + obj + table.slice(at));
+}
+
+// In the same file style DIMTOH can make one short dimension draw
+// outside and its perpendicular neighbour keep the text inside.
+async function dimensionFits(compare, refuse, plan) {
+  const d = createDrawing({ units: "in" });
+  d.layer("DIM");
+
+  const style = {
+    name: "DIMS",
+    textHeight: 1,
+    arrowhead: "architectural-tick",
+    arrowSize: 0.25,
+    extensionOffset: 0.25,
+    extensionBeyond: 0.25,
+    textGap: 0.25,
+    precision: 0,
+    textFit: "leader",
+  };
+
+  d.dimensionStyle(style);
+  const source = toDXF(d.build());
+  const turn = "\r\n74\r\n0\r\n";
+  assert.ok(source.includes(turn));
+
+  const pair = (reverse) => (e) =>
+    e.model((m) =>
+      m.layer("DIM", () => {
+        const opts = { style: "DIMS", text: "WIDE" };
+        const level = () => m.linearDimension([0, 0], [4, 0], [0, 4], { ...opts, id: "level" });
+
+        const upright = () =>
+          m.linearDimension([0, 0], [0, 4], [6, 0], { ...opts, along: "y", id: "upright" });
+
+        for (const issue of reverse ? [upright, level] : [level, upright]) issue();
+      }),
+    );
+
+  for (const value of ["0", "1", undefined]) {
+    const file = Buffer.from(
+      source.replace(turn, value === undefined ? "\r\n" : "\r\n74\r\n" + value + "\r\n"),
+    );
+
+    const read = await dxfEditor.read(file);
+
+    for (const reverse of [false, true]) {
+      const out = compare("mixed dimension fit, DIMTOH " + value, file, read, pair(reverse), "fit");
+      const back = await dxfEditor.read(out);
+      const dims = back.model.entities.filter((v) => v.kind === "dimension");
+      assert.equal(dims.length, 2);
+      assert.ok(dims.every((v) => v.style === "DIMS"));
+      assert.notEqual(dims.find((v) => v.mark.id === "level").textAt[0], 2);
+      assert.equal(dims.find((v) => v.mark.id === "upright").textAt[1] === 2, value !== "0");
+      assert.deepEqual(back.dimensionStyles, read.dimensionStyles);
+    }
+  }
+
+  const mixed = source.replace(turn, "\r\n");
+  const bytes = Buffer.from(mixed);
+
+  const overrides = (e) =>
+    e.model((m) => {
+      const opts = {
+        style: "DIMS",
+        text: "WIDE",
+        scale: 2,
+        textMove: "free",
+        textPlacement: "above",
+      };
+
+      m.linearDimension([0, 0], [4, 0], [0, 4], { ...opts, id: "level" });
+      m.alignedDimension([0, 0], [3, 4], 2, { ...opts, id: "turned" });
+      m.arcLengthDimension([0, 0], 4, 0, 90, [1, 1], { style: "DIMS", text: "WIDE", id: "arc" });
+    });
+
+  const prior = compare(
+    "dimension fit with overrides",
+    bytes,
+    await dxfEditor.read(bytes),
+    overrides,
+    "fit",
+  );
+
+  compare(
+    "replay mixed fit without duplicating styles",
+    prior,
+    await dxfEditor.read(prior),
+    overrides,
+    "fit",
+  );
+
+  const unsupported = Buffer.from(
+    mixed.replace("\r\n279\r\n1\r\n", "\r\n279\r\n1\r\n280\r\n2\r\n"),
+  );
+
+  const bad = await dxfEditor.read(unsupported);
+  refuse(unsupported, bad, plan(bad, pair(false), "fit"));
+
+  d.dimensionStyle({ ...style, name: "TSDRAFT-FIT-1" });
+  const collision = Buffer.from(toDXF(d.build()).replace(turn, "\r\n"));
+  const host = await dxfEditor.read(collision);
+  compare(
+    "mixed fit with a colliding host name and literal text",
+    collision,
+    host,
+    (e) => {
+      pair(true)(e);
+      e.model((m) => m.text([0, 9], "TSDRAFT-FIT-2", { height: 1 }));
+    },
+    "fit",
+  );
 }

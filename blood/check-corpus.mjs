@@ -1,5 +1,7 @@
 // Replay the upstream suite's saved drawings. A matching fallback is a
-// failure: every successful write must return bytes from its Blood export.
+// failure. Every successful write must return bytes from its Blood export.
+// Use --format lint --fields to also mutate the smallest eligible drawing
+// for each field. These checks never invoke an adapter's fallback.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -16,6 +18,7 @@ const { values, positionals } = parseArgs({
     dir: { type: "string", default: join(import.meta.dirname, "dist/corpus") },
     backend: { type: "string", default: "both" },
     format: { type: "string", default: "dwg" },
+    fields: { type: "boolean" },
   },
 });
 
@@ -162,6 +165,34 @@ for (const name of names) {
     if (format === "dwg" || format === "lint") compare(format, name, raw, bytes);
     else if (checked) compare(format, name, checked, bytes);
   }
+}
+
+if (values.fields) {
+  const { lintFieldCases } = await import("./check-lint-fields.mjs");
+
+  function* seeds() {
+    for (const name of names) yield readFileSync(join(values.dir, name), "utf8");
+  }
+
+  let count = 0;
+
+  for (const [label, text] of lintFieldCases(seeds())) {
+    const model = JSON.parse(text);
+    const bytes = Buffer.from(text);
+    const expected = lint(model);
+
+    for (const [backend, run] of backends) {
+      const actual = run("lint", model, bytes);
+
+      if (actual === undefined) record(backend + " fields", "declined", label);
+      else if (!same(actual, expected)) record(backend + " fields", "different", label);
+      else record(backend + " fields", "matched");
+    }
+
+    count++;
+  }
+
+  console.log("Tested", count, "field variations per backend");
 }
 
 console.log("Replayed", names.length, "test drawings", JSON.stringify(counts));

@@ -261,6 +261,18 @@ export function checkChangesAPI(call) {
     compare("changedEntity", n, { text: "New\\Pnote", height: 3 }, read);
   }
 
+  const precise = {
+    ...read,
+    textStyles: [{ ...textStyles[0], widthFactor: 1.0123456789, oblique: 2.3456789 }],
+  };
+
+  for (const fields of [{ vertical: true }, { direction: [-1, 0], textAttachment: 3 }]) {
+    const n = { ...note, ...fields, textHeight: 1 / 7, width: 10 / 3 };
+    const text = "Second\\Pline";
+    compare("notePlacement", n, { ...n, text, textHeight: 1 / 3, width: 8 / 7 }, precise);
+    compare("changedEntity", n, { text, height: 1 / 3, width: 8 / 7 }, precise);
+  }
+
   for (const c of [{ text: "" }, { boxHeight: 0 }, { text: "a".repeat(5001) }])
     compare("changedEntity", note, c, read);
 

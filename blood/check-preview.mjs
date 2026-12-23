@@ -246,13 +246,16 @@ try {
       .slice(0, 4)
       .map((h) => change(h, { text: "NEW\\PSECOND LINE", width: 2, height: 0.24, color: 4 })),
   );
+  check("fractional leader placement", callouts, [
+    change(handles[1], { text: "NEW NOTE", width: 8 / 7, height: 1 / 3 }),
+  ]);
   check("keep file codes and dynamic columns", callouts, [
     change(handles[4], { text: tabs + "NOTE" }),
     change(handles[5], { text: font + "TITLE" }),
     change(handles[6], { text: { replace: ["SECOND", "LAST"] } }),
   ]);
 
-  if (live) assert.equal(hits.preview, beforeNotes + 6);
+  if (live) assert.equal(hits.preview, beforeNotes + 9);
 
   const media = createDrawing({ units: "in" });
   media.layout("Sheet", { paper: "ANSI A" }, () => {});
