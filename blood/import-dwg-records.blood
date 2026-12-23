@@ -1,0 +1,181 @@
+// Sections 9 and 10 and the object map in ODA chapter 20. Accept the
+// AC1032 framing used by the tsdraft writer, including the wide size word.
+namespace tsdraft
+
+pub struct DwDb {
+    header: DwValue
+    measurement: u16
+    records: Vec<DwValue> = []
+    index: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    labels: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    uses: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+}
+
+pub fn DwDb.lookup(db: DwDb,key: f64) -> u64 fails { DrawingError } {
+    db.index.get_cloned(dw_handle(key)) ?? fail drawing_error("Missing DWG object ${dw_hex(key)}")
+}
+
+pub fn DwDb.object(db: DwDb,key: f64) -> view DwValue from { db } fails { DrawingError } {
+    db.records[db.lookup(key)?]
+}
+
+pub fn DwDb.name(db: DwDb,key: f64) -> str fails { DrawingError } {
+    if key == 0.0 { return "" }
+    if db.labels.get_view(dw_handle(key)) is .Some(name) { return name.to_owned() }
+    db.object(key)?.s("name")
+}
+
+pub fn DwDb.variable(db: DwDb,key: str) -> f64 {
+    for group in db.header.children { if group.has(key) { return group.n(key) } }
+    0.0
+}
+
+priv fn dw_section(c: DwgContainer,name: str) -> [u8] from { c } fails { DrawingError } {
+    let .Some(section) = c.section(name) else { fail drawing_error("Missing DWG section $name") }
+    section.data.view_of()
+}
+
+priv fn dw_fixed(data: [u8],name: str,crc: [u16],mut left: u64,mut scratch: Vec<u8>) -> DwValue fails { DrawingError } {
+    if data.len() < 46 { fail drawing_error("Short DWG $name") }
+    let sentinel = if name=="header" {
+        [0xcfu8,0x7b,0x1f,0x23,0xfd,0xde,0x38,0xa9,0x5f,0x7c,0x68,0xb8,0x4e,0x6d,0x33,0x5f]
+    } else {
+        [0x8du8,0xa1,0xc4,0xb8,0xc4,0xa9,0xf8,0xc5,0xc0,0xdc,0xf4,0x5f,0xe7,0xcf,0xb6,0x8a]
+    }
+    let size = std.bytes.load_u64_le(data,16)
+    if size < 5 || size > data.len()-42 { fail drawing_error("Invalid DWG $name size") }
+    for i in 0..16 {
+        if data[i]!=sentinel[i] || data[26+size+i]!=(sentinel[i]^255) { fail drawing_error("Invalid DWG $name sentinel") }
+    }
+    if object_crc(data[16..24+size],crc) != std.bytes.load_u16_le(data,24+size) { fail drawing_error("Bad DWG $name CRC") }
+    let bits = std.bytes.load_u32_le(data,24).to_u64()
+    if bits <= 32 || bits > size*8 { fail drawing_error("Invalid DWG $name streams") }
+    let plan = dw_schema(name)?
+    if name == "classes" {
+        let head = [0u8; 64]
+        let _ = read_object_fields(data[24..24+size],plan.code.view_of()[0..80],32,false,32,size*8-bits,64,mut head) ?? fail drawing_error("Missing DWG class count")
+        let last = std.f64.from_bits(std.bytes.load_u64_le(head,33)).to_i64()
+        if last < 499 || last > 754 { fail drawing_error("Unsupported DWG class count") }
+        // The fifth instruction repeats CLASS_FIELDS, one per class from 500.
+        plan.code[4*20+7] = (last-499).to_u8()
+    }
+    dw_decode(plan,data[24..24+size],32,size*8-bits,0,mut left,mut scratch)?
+}
+
+@derive(Copy)
+priv struct DwEntry { handle:u64, offset:u64 }
+
+priv fn dw_directory(data: [u8]) -> Vec<DwEntry> fails { DrawingError } {
+    let entries: Vec<DwEntry> = []
+    let at: u64 = 0
+    while at+4 <= data.len() {
+        let size = std.bytes.load_u16_be(data,at).to_u64()
+        let end = at+size+2
+        if size < 2 || end > data.len() { fail drawing_error("Truncated DWG object map") }
+        let bytes: Vec<u8> = Vec.filled(1+8*(size-2),0)
+        let n = read_map_part(data[at..end],mut bytes.view_of_mut()).to_u64()
+        if n == 0 || bytes[0] != 1 { fail drawing_error("Invalid DWG object map or CRC") }
+        if size == 2 {
+            if end != data.len() { fail drawing_error("Trailing DWG handle data") }
+            entries.sort_by() { a,b => std.Ord.cmp(a.offset,b.offset) }
+            return entries
+        }
+        if entries.len()+n/16 > 100000 { fail drawing_error("DWG exceeds 100000 objects") }
+        for i in 0..n/16 {
+            let handle = dw_handle(std.f64.from_bits(std.bytes.load_u64_le(bytes,1+16*i)))
+            let offset = std.f64.from_bits(std.bytes.load_u64_le(bytes,9+16*i))
+            if offset < 4.0 || offset > 67108864.0 || handle == 0 { fail drawing_error("Invalid DWG object map entry") }
+            entries.push(DwEntry { handle,offset:offset.to_u64() })
+        }
+        at = end
+    }
+    fail drawing_error("Incomplete DWG object map")
+}
+
+priv fn dw_database(c: DwgContainer,length: u64) -> DwDb fails { DrawingError } {
+    if !c.header.crc_ok || !c.page_map.checksum_ok || !c.section_map.checksum_ok { fail drawing_error("Bad DWG header or map checksum") }
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for s in c.sections {
+        if seen.contains(s.name) { fail drawing_error("Duplicate DWG section") }
+        seen.insert(s.name.clone(),true)
+        for p in s.pages {
+            if !p.header_checksum_ok || !p.data_checksum_ok { fail drawing_error("Bad DWG page checksum") }
+        }
+    }
+    let crc = object_crc_table()
+    let left = std.num.min(length*48,6000000u64)
+    let scratch: Vec<u8> = []
+    let h = dw_fixed(dw_section(c,"AcDb:Header")?,"header",crc,mut left,mut scratch)?
+    let classes = dw_fixed(dw_section(c,"AcDb:Classes")?,"classes",crc,mut left,mut scratch)?
+    let template = dw_section(c,"AcDb:Template")?
+    if template.len() < 4 { fail drawing_error("Short DWG template") }
+    let pos = 2 + 2*std.bytes.load_u16_le(template,0).to_u64()
+    if pos+2 > template.len() { fail drawing_error("Truncated DWG template") }
+    let db = DwDb { header:h,measurement:std.bytes.load_u16_le(template,pos) }
+    let objects = dw_section(c,"AcDb:AcDbObjects")?
+    if objects.len() < 4 || objects[0] != 0xca || objects[1] != 13 { fail drawing_error("Bad DWG object section") }
+    let entries = dw_directory(dw_section(c,"AcDb:Handles")?)?
+    let plans: std.BTreeMap<u64,DwPlan> = std.BTreeMap.new()
+    let frame = [0u8; 16]
+    let previous: u64 = 4
+    for e in entries {
+        if e.offset < previous || e.offset >= objects.len() || db.index.contains(e.handle) { fail drawing_error("Overlapping or duplicate DWG record") }
+        let part = objects[e.offset..objects.len()]
+        let size = read_frame(part,part.len(),true,crc,mut frame)
+        if size == 0 || frame[15] >= 128 { fail drawing_error("Invalid DWG record or CRC") }
+        previous = e.offset+size
+        let code = std.bytes.load_u16_le(frame,12).to_u64()
+        if !plans.contains(code) {
+            let name = "$code"
+            if code >= 500 {
+                name = ""
+                for cls in classes.list("classes") {
+                    if cls.n("classNumber") == code.to_f64() { name = cls.s("dxfName") }
+                }
+                if name.is_empty() { fail drawing_error("Unknown DWG class $code") }
+            }
+            plans.insert(code,dw_schema(name)?)
+        }
+        let .Some(plan) = plans.get_view(code) else { fail drawing_error("Missing DWG plan") }
+        let data = part[frame[14].to_u64()..size-2]
+        let r = dw_decode(plan,data,frame[15].to_u64(),std.bytes.load_u64_le(frame,4),e.handle,mut left,mut scratch)?
+        r.z = code.to_f64()
+        // These records need projections beyond the canonical writer. Do
+        // not return a successful read that silently drops their data.
+        match r.key {
+            "VERTEX" | "POLYLINE" | "MLINE" | "LEADER" | "OLE2FRAME" | "GROUP" |
+            "FIELD" | "FIELDLIST" | "SORTENTSTABLE" | "SPATIAL_FILTER" | "DBCOLOR" |
+            "PDFREFERENCE" | "ACDBDICTIONARYWDFLT" | "ACDBPLACEHOLDER" => {
+                fail drawing_error("Unsupported DWG record ${r.key}")
+            }
+            _ => {}
+        }
+        if dw_handle(r.n("handle")) != e.handle { fail drawing_error("Mismatched DWG handle") }
+        // Limit strings that other records can repeatedly expand by reference.
+        for f in r.children {
+            if (f.key=="name" || f.key=="tag" || f.key=="fontName") && f.text.len()>2049 {
+                fail drawing_error("DWG object name exceeds limit")
+            }
+        }
+        if r.key=="DICTIONARY" {
+            let names = r.list("names")
+            let values = r.list("entries")
+            if values.len() != names.len() { fail drawing_error("Bad DWG dictionary") }
+            for i in 0..names.len() {
+                if names[i].text.len()>2049 { fail drawing_error("DWG dictionary key exceeds limit") }
+                db.labels.insert(dw_handle(values[i].x),names[i].text.clone())
+            }
+        }
+        if r.key=="IMAGEDEF" || r.key=="PDFDEFINITION" {
+            if r.s("path").len()>4096 || r.s("page").len()>2049 { fail drawing_error("DWG reference path exceeds limit") }
+        }
+        if r.key == "IMAGE" || r.key == "PDFUNDERLAY" {
+            let def = dw_handle(r.n("definition"))
+            let count = db.uses.get_cloned(def) ?? 0
+            db.uses.insert(def,count+1)
+        }
+        db.index.insert(e.handle,db.records.len())
+        db.records.push(r)
+    }
+    db
+}

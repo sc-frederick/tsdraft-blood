@@ -7,6 +7,7 @@ node generate-page.mjs --check
 node generate-rules.mjs --check
 node generate-cad-dxf.mjs --check
 node generate-scene.mjs --check
+node generate-import-dwg.mjs --check
 blood test
 blood test --engine native
 blood check
@@ -20,5 +21,6 @@ dist/author > dist/plate.json
 node check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-scene.mjs dist/tsdraft-blood dist/plate.json --examples
 node check-import-dxf.mjs dist/tsdraft-blood --examples
+node check-import-dwg.mjs dist/tsdraft-blood
 node check-compression.mjs
 node check-engine.mjs

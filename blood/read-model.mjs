@@ -23,20 +23,34 @@ export function readSnapshot(call, symbol, input, geometry) {
 }
 
 export function readAPI(call, engine) {
+  async function snapshot(input, geometry, dwg) {
+    if (!(input instanceof Uint8Array)) throw new TypeError("Expected drawing file bytes");
+
+    if (!isBoolean(geometry)) throw new TypeError("Expected a boolean for geometry");
+    const file = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+
+    if (file.length <= (dwg ? limit : 16 * 1024 * 1024)) {
+      const json = readSnapshot(
+        call,
+        dwg ? "tsdraft_import_dwg" : "tsdraft_import_dxf",
+        file,
+        geometry,
+      );
+
+      if (json) return json;
+    }
+
+    const read = dwg ? engine.readDWG : engine.readDXF;
+
+    return JSON.stringify(await read(file, { geometry }));
+  }
+
   return {
-    async readDXFJSON(input, { geometry = false } = {}) {
-      if (!(input instanceof Uint8Array)) throw new TypeError("Expected DXF file bytes");
-
-      if (!isBoolean(geometry)) throw new TypeError("Expected a boolean for geometry");
-      const file = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-
-      if (file.length <= 16 * 1024 * 1024) {
-        const json = readSnapshot(call, "tsdraft_import_dxf", file, geometry);
-
-        if (json) return json;
-      }
-
-      return JSON.stringify(await engine.readDXF(file, { geometry }));
+    readDXFJSON(input, { geometry = false } = {}) {
+      return snapshot(input, geometry, false);
+    },
+    readDWGJSON(input, { geometry = false } = {}) {
+      return snapshot(input, geometry, true);
     },
   };
 }

@@ -1,0 +1,268 @@
+// Whole-buffer AC1032 import for canonical tsdraft files. Resolve references
+// after decoding every record, then follow the block table's ownership lists.
+// Share the JSON, space and layer builders with the standalone DXF reader.
+namespace tsdraft
+
+pub struct DwDrawing {
+    geometry: bool
+    claimed: Vec<u8>
+    bytes: u64 = 0
+    block_items: u64 = 0
+    space_items: u64 = 0
+    active: str = ""
+    model: str = ""
+    blocks: Vec<str> = []
+    xrefs: Vec<str> = []
+    sheets: Vec<DwSheet> = []
+}
+
+priv struct DwSheet { tab: f64, json: str }
+
+pub fn DwDrawing.charge(mut d:DwDrawing,n:u64) fails { DrawingError } {
+    d.bytes += n
+    if d.bytes > 67108864 { fail drawing_error("DWG read exceeds 64 MiB output limit") }
+}
+
+pub fn DwDrawing.claim(mut d:DwDrawing,db:DwDb,h:f64) -> u64 fails { DrawingError } {
+    let i = db.lookup(h)?
+    if d.claimed[i] != 0 { fail drawing_error("Repeated DWG ownership of ${dw_hex(h)}") }
+    d.claimed[i] = 1
+    i
+}
+
+priv fn dw_center(r:DwValue) -> str fails { DrawingError } {
+    let c = r.field("viewCenter")?
+    let p = r.field("viewTarget")?
+    let t = -dw_degrees(r.n("viewTwist"))*std.f64.PI/180.0
+    if t.abs()>65536.0 { fail drawing_error("Unsupported DWG viewport twist") }
+    let cos = js_cos(t)
+    let sin = js_sin(t)
+    dx_xy(p.x+c.x*cos-c.y*sin,p.y+c.x*sin+c.y*cos)
+}
+
+priv fn dw_view(mut d:DwDrawing,mut space:DxSpace,r:DwValue,db:DwDb,layer:str) fails { DrawingError } {
+    let h = r.n("height")
+    let view = r.n("viewHeight")
+    if space.sheet.fields.is_empty() {
+        space.sheet.put("center",dw_center(r)?)
+        space.sheet.num("height",view)
+        space.sheet.num("width",if h>0.0 { view*r.n("width")/h } else { 0.0 })
+        return
+    }
+    let o = DxJson {}
+    o.text("handle",r.id())
+    o.text("layer",layer)
+    o.put("center",r.xy("center"))
+    o.num("width",r.n("width"))
+    o.num("height",h)
+    o.put("viewCenter",dw_center(r)?)
+    o.num("viewHeight",view)
+    o.num("ratio",if view>0.0 { h/view } else { 0.0 })
+    o.num("twist",dw_degrees(r.n("viewTwist")))
+    let status = r.bits("status")
+    o.flag("on",(status&0x20000)==0)
+    let dir = r.field("viewDirection")?
+    o.flag("turnedView",dir.x!=0.0 || dir.y!=0.0 || dir.z<=0.0)
+    if (status&0x10000)!=0 && r.n("clipBoundary")!=0.0 { o.text("clipBy",dw_hex(r.n("clipBoundary"))) }
+    let names: Vec<str> = []
+    let total: u64 = 0
+    for frozen in r.list("frozenLayers") {
+        let name = db.name(frozen.x)?
+        total += name.len()
+        if total > 1048576 { fail drawing_error("DWG frozen layers exceed limit") }
+        names.push(std.json.encode(name))
+    }
+    o.array("frozenLayers",names)
+    d.charge(o.fields.len())?
+    space.viewports.push(o.json())
+}
+
+priv fn dw_layout(mut d:DwDrawing,db:DwDb,r:DwValue,mut space:DxSpace) fails { DrawingError } {
+    let o = DxJson {}
+    if d.sheets.len()>=10000 { fail drawing_error("Too many DWG layouts") }
+    o.text("handle",r.id())
+    o.text("name",r.s("name"))
+    o.num("tab",r.n("tabOrder"))
+    o.text("media",r.s("paperSize"))
+    o.text("plotter",r.s("printer"))
+    o.put("paperSize",dx_xy(r.n("paperWidth"),r.n("paperHeight")))
+    o.num("paperUnits",r.n("paperUnits"))
+    if r.n("drawingUnits") > 0.0 { o.num("plotScale",r.n("realWorldUnits")/r.n("drawingUnits")) }
+    o.optional("plotStyleTable",r.s("styleSheet"))
+    o.num("plotRotation",r.n("plotRotation"))
+    if db.variable("TILEMODE")==0.0 && r.n("blockRecord")==db.variable("paperSpaceBlock") && !space.sheet.fields.is_empty() {
+        space.sheet.text("layout",r.s("name"))
+        d.active = space.sheet.json()
+    }
+    dx_space_json(mut o,space,d.geometry,true)
+    d.sheets.push(DwSheet { tab:r.n("tabOrder"),json:o.json() })
+}
+
+priv fn dw_block(mut d:DwDrawing,db:DwDb,r:DwValue) fails { DrawingError } {
+    let name = r.s("name")
+    let upper = name.ascii_upper_str()
+    let model = upper == "*MODEL_SPACE"
+    let paper = upper.starts_with("*PAPER_SPACE")
+    let block = !model && !paper
+    let info = DxJson {}
+    if block {
+        info.text("name",name)
+        info.text("handle",r.id())
+        if r.n("isXref")==1.0 {
+            info.text("path",r.s("xrefPath"))
+            info.flag("overlay",r.n("isOverlaidXref")==1.0)
+            d.xrefs.push(info.json())
+            return
+        }
+        if !d.geometry && upper.starts_with("*D") {
+            let picture = true
+            for i in 2..upper.len() {
+                if upper.byte(i) < '0' || upper.byte(i) > '9' { picture = false }
+            }
+            if picture { return }
+        }
+        info.flag("anonymous",r.n("anonymous")==1.0 || name.starts_with("*"))
+        info.put("base",r.xy("basePoint"))
+    }
+    let space = DxSpace {}
+    for child in r.list("ownedEntities") {
+        let i = d.claim(db,child.x)?
+        dw_entity(mut d,db,db.records[i],mut space,block,paper)?
+    }
+    if model {
+        dx_space_json(mut info,space,d.geometry,false)
+        d.model = info.json()
+    } else if paper {
+        if r.n("layout") != 0.0 {
+            let layout = db.object(r.n("layout"))?
+            if layout.key != "LAYOUT" || layout.n("blockRecord") != r.n("handle") { fail drawing_error("Inconsistent DWG layout") }
+            dw_layout(mut d,db,layout,mut space)?
+        }
+    } else {
+        info.array("entities",space.entities)
+        info.array("attributeDefinitions",space.definitions)
+        info.put("other",space.other.json())
+        d.blocks.push(info.json())
+    }
+}
+
+priv fn dw_read(input:[u8],geometry:bool) -> str fails { DrawingError } {
+    if input.len() > 67108864 { fail drawing_error("DWG exceeds 64 MiB input limit") }
+    let .Some(c) = dwg_read_bounded(input,134217728,262144) else { fail drawing_error("Expected a complete AC1032 DWG container") }
+    let db = dw_database(c,input.len())?
+    let d = DwDrawing { geometry,claimed:Vec.filled(db.records.len(),0) }
+    let o = DxJson {}
+    o.num("format",1.0)
+    o.text("sha256",std.enc.hex_str_in(std.crypto.sha256(input),.Lower))
+    o.num("bytes",input.len().to_f64())
+    o.text("version","AC1032")
+    o.text("encoding","utf-16le")
+    o.text("fileFormat","dwg")
+    o.put("header",dw_header(db)?)
+    let kinds = ["LAYER","LTYPE","STYLE","DIMSTYLE","MLEADERSTYLE","TABLESTYLE","IMAGEDEF","PDFDEFINITION"]
+    let keys = ["layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","images","underlays"]
+    for i in 0..kinds.len() {
+        let values: Vec<str> = []
+        let controls = ["layerControl","linetypeControl","styleControl","dimstyleControl","ACAD_MLEADERSTYLE","ACAD_TABLESTYLE","ACAD_IMAGE_DICT","ACAD_PDFDEFINITIONS"]
+        let handle = db.variable(controls[i])
+        if i>=4 {
+            let root = db.object(db.variable("namedObjectsDictionary"))?
+            let names = root.list("names")
+            let entries = root.list("entries")
+            for k in 0..names.len() { if names[k].text==controls[i] && k<entries.len() { handle=entries[k].x } }
+        }
+        if handle!=0.0 {
+            let table = db.object(handle)?
+            if i==1 {
+                for key in ["byBlock","byLayer"] { values.push(dw_metadata(db,db.object(table.n(key))?)?) }
+            }
+            for ref in table.list("entries") {
+                let r = db.records[d.claim(db,ref.x)?]
+                if r.key!=kinds[i] { fail drawing_error("Unexpected DWG table record") }
+                if r.key=="STYLE" && r.s("name").is_empty() && r.n("shxFile")==1.0 { continue }
+                let item = dw_metadata(db,r)?
+                d.charge(item.len())?
+                values.push(item)
+            }
+        }
+        o.array(keys[i],values)
+    }
+    for r in db.records {
+        if r.key=="DICTIONARYVAR" && db.name(r.n("handle"))?=="PDFFRAME" {
+            if r.s("value")=="0" { o.flag("underlayFrame",false) }
+            if r.s("value")=="2" { o.text("underlayFrame","screen") }
+        }
+        if r.key == "VPORT" && db.variable("TILEMODE")!=0.0 && r.s("name").ascii_upper_str()=="*ACTIVE" {
+            let view = DxJson {}
+            view.put("center",dw_center(r)?)
+            view.num("width",r.n("viewWidth"))
+            view.num("height",r.n("viewHeight"))
+            d.active = view.json()
+        }
+    }
+    let control = db.object(db.variable("blockControl"))?
+    if control.key!="BLOCK_CONTROL" { fail drawing_error("Invalid DWG block control") }
+    let handles:Vec<f64> = []
+    for entry in control.list("entries") { handles.push(entry.x) }
+    for key in ["modelSpace","paperSpace"] { handles.push(control.n(key)) }
+    for handle in handles {
+        let record = db.records[d.claim(db,handle)?]
+        if record.key!="BLOCK_RECORD" { fail drawing_error("Invalid DWG block entry") }
+        dw_block(mut d,db,record)?
+    }
+    if d.model.is_empty() { fail drawing_error("Missing DWG model space") }
+    d.sheets.sort_by() { a,b => if a.tab<b.tab { .Less } else if a.tab>b.tab { .Greater } else { .Equal } }
+    let layouts: Vec<str> = []
+    for sheet in d.sheets { layouts.push(sheet.json.clone()) }
+    o.array("blocks",d.blocks)
+    o.array("xrefs",d.xrefs)
+    o.put("model",d.model)
+    o.array("layouts",layouts)
+    if !d.active.is_empty() { o.put("opensAt",d.active) }
+    o.put("edits","[]")
+    o.put("fields","[]")
+    o.put("otherFields","{}")
+    o.put("unread","{\"entities\":{},\"objects\":{},\"malformed\":{}}")
+    if o.fields.len()+2 > 67108864 { fail drawing_error("DWG read exceeds 64 MiB output limit") }
+    o.json()
+}
+
+pub fn import_dwg(input:[u8]) -> str fails { DrawingError } { dw_read(input,false)? }
+pub fn import_dwg_geometry(input:[u8]) -> str fails { DrawingError } { dw_read(input,true)? }
+
+priv fn dw_export(input:[u8],mut out:[u8],geometry:bool) -> u32 {
+    if out.len() < 4 { return 0 }
+    let json = dw_read(input,geometry) ?? return 0
+    if out.len() < json.len() {
+        std.bytes.store_u32_le_slice(mut out,0,json.len().to_u32())
+        return 4
+    }
+    std.slice.copy_bytes(mut out,json).to_u32()
+}
+
+@export("tsdraft_import_dwg")
+pub fn import_dwg_into(input:[u8],mut out:[u8]) -> u32 { dw_export(input,mut out,false) }
+
+@export("tsdraft_import_dwg_geometry")
+pub fn import_dwg_geometry_into(input:[u8],mut out:[u8]) -> u32 { dw_export(input,mut out,true) }
+
+test "DWG import rejects missing drawing sections and leaves output intact" {
+    let data:Vec<u8> = Vec.filled(4096,0)
+    let n = container(container_fixture(),mut data.view_of_mut()).to_u64()
+    let input = data.view_of()[0..n]
+    assert (try import_dwg(input)).is_err()
+    assert (try import_dwg_geometry(input)).is_err()
+    let out = [42u8; 8]
+    assert import_dwg_into(input,mut out[0..3])==0
+    assert import_dwg_geometry_into(input,mut out)==0
+    for byte in out { assert byte==42 }
+}
+
+test "DWG dimension overrides reject truncated pairs and preserve typed values" {
+    let data = [2u8,0,70,23,1,70,2,0,2,1]
+    let e = DwValue {}
+    for i in 0..data.len() { assert (try dw_overrides(data[0..i],mut e)).is_err() }
+    dw_overrides(data,mut e)?
+    assert e.n("textMove")==2.0
+    assert e.children.len()==1
+}

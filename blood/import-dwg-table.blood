@@ -1,0 +1,105 @@
+namespace tsdraft
+
+// Content format wins over a cell's style for each individual override.
+priv fn dw_cell_format(format:DwValue,flags:i64,mut o:DxJson) {
+    if (flags&16)!=0 { o.num("alignment",format.n("alignment")) }
+    if (flags&32)!=0 { o.num("color",dw_mask(dw_cmc(format,"color"))) }
+    if (flags&128)!=0 { o.num("textHeight",format.n("textHeight")) }
+}
+
+priv fn dw_cell(db:DwDb,cell:DwValue,mut o:DxJson) fails { DrawingError } {
+    let entries = cell.list("contents")
+    let flags = 0i64
+    if !entries.is_empty() {
+        let h = entries[0]
+        let fitted = false
+        let scale = 1.0
+        if h.has("format") {
+            let f = h.field("format")?
+            flags=f.bits("overrides")
+            dw_cell_format(f,flags,mut o)
+            scale=f.n("blockScale",1.0)
+            fitted=(flags&256)!=0 && (f.bits("propertyFlags")&256)!=0
+        }
+        if h.n("type")==4.0 {
+            o.text("block",db.name(h.n("block"))?)
+            if !fitted { o.num("blockScale",scale) }
+        } else if h.n("type")==1.0 {
+            let v = h.field("value")?
+            if (v.bits("flags")&1)==0 {
+                if v.n("dataType")==4.0 {
+                    let bytes = v.list("bytes")
+                    if !bytes.is_empty() { o.optional("text",bytes[0].text) }
+                } else { o.optional("text",v.s("valueString")) }
+            }
+        }
+    }
+    if cell.has("style") {
+        let style = cell.field("style")?
+        let mask = style.bits("overrides")
+        if style.has("format") { dw_cell_format(style.field("format")?,mask^(flags&mask),mut o) }
+        let rgb = dw_cmc(style,"background")
+        if (mask&512)!=0 && style.has("background") && rgb>>24!=200 { o.num("fill",dw_mask(rgb)) }
+    }
+}
+
+priv fn dw_table(db:DwDb,r:DwValue,mut o:DxJson) fails { DrawingError } {
+    let c = r.field("content")?
+    let rows = c.list("rows")
+    let columns = c.list("columns")
+    let w = columns.len()
+    let h = rows.len()
+    if w==0 || h==0 || w*h>200000 { fail drawing_error("Invalid DWG table size") }
+    // Zero is unmerged, one is covered. Each other slot indexes its range.
+    let spans:Vec<u64> = Vec.filled(w*h,0)
+    let merged = c.list("merged")
+    for i in 0..merged.len() {
+        let m = merged[i]
+        let top = m.bits("top")
+        let left = m.bits("left")
+        let end = m.bits("bottom")
+        let right = m.bits("right")
+        if top<0 || left<0 || end<top || right<left || end>=h.to_i64() || right>=w.to_i64() {
+            fail drawing_error("Invalid DWG merged cells")
+        }
+        for y in top.to_u64()..end.to_u64()+1 {
+            for x in left.to_u64()..right.to_u64()+1 {
+                if spans[y*w+x]!=0 { fail drawing_error("Overlapping DWG merged cells") }
+                spans[y*w+x]=1
+            }
+        }
+        spans[top.to_u64()*w+left.to_u64()]=i+2
+    }
+    let heights:Vec<str> = []
+    let widths:Vec<str> = []
+    let cells:Vec<str> = []
+    for col in columns { widths.push(model_number(col.n("width"))) }
+    for y in 0..h {
+        heights.push(model_number(rows[y].n("height")))
+        let items = rows[y].list("cells")
+        if items.len()!=w { fail drawing_error("Incomplete DWG table") }
+        for x in 0..w {
+            let span = spans[y*w+x]
+            if span==1 { continue }
+            let item = DxJson {}
+            item.num("row",y.to_f64())
+            item.num("column",x.to_f64())
+            item.num("rowSpan",if span==0 { 1.0 } else { merged[span-2].n("bottom")-y.to_f64()+1.0 })
+            item.num("columnSpan",if span==0 { 1.0 } else { merged[span-2].n("right")-x.to_f64()+1.0 })
+            dw_cell(db,items[x],mut item)?
+            cells.push(item.json())
+        }
+    }
+    o.text("kind","table")
+    o.optional("style",db.name(c.n("tableStyle"))?)
+    o.put("at",r.xy("insertion"))
+    o.put("direction",r.xy("direction"))
+    o.array("rows",heights)
+    o.array("columns",widths)
+    let title = rows[0].n("styleId")==1.0
+    let first:u64 = if title { 1 } else { 0 }
+    o.flag("title",title)
+    o.flag("header",first<h && rows[first].n("styleId")==2.0)
+    o.array("cells",cells)
+    dw_picture(db,r,mut o)?
+}

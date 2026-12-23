@@ -82,6 +82,7 @@ export const { ${overrides.join(", ")} } = await wasmEngine(bytes);
   deflatePDF(bytes: Uint8Array, level?: number): Uint8Array;
   lintJSON(json: string, options?: Parameters<typeof import("../dist/index.js").lint>[1]): ReturnType<typeof import("../dist/index.js").lint>;
   readDXFJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
+  readDWGJSON(input: Uint8Array, options?: { geometry?: boolean }): Promise<string>;
   dxfJSON(json: string): string;
   svgJSON(json: string, options?: { layout?: string; xrefs?: string }): string;
   plotJSON(json: string, options?: {
