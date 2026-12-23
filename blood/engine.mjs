@@ -19,6 +19,7 @@ import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { toDXFR12 } from "./dxf-r12.mjs";
+import { outputAPI } from "./export-model.mjs";
 import { plotAPI } from "./document.mjs";
 import { pdfAssembly } from "./pdf.mjs";
 import { plotPDF, plotPictures } from "../src/pdf.ts";
@@ -55,6 +56,7 @@ export const symbols = [
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
+  "tsdraft_output",
   "tsdraft_plot",
   "tsdraft_deflate",
   "tsdraft_vectors",
@@ -138,7 +140,7 @@ export function createEngine(call) {
     return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call, outside);
   }
 
-  return {
+  const engine = {
     ...tsdraft,
     ...lintAPI(call),
     ...geometryAPI(call),
@@ -203,6 +205,8 @@ export function createEngine(call) {
       return plots.document(pictures, options) ?? plotPictures(pictures, options, assembly());
     },
   };
+
+  return Object.assign(engine, outputAPI(call, engine));
 }
 
 export function result(symbol, output, written, optional) {

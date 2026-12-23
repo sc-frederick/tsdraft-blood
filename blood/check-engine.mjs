@@ -9,6 +9,7 @@ import { checkRender } from "./check-render.mjs";
 import { checkDXFR2018 } from "./check-dxf-r2018.mjs";
 import { checkContainer } from "./check-container.mjs";
 import { checkCurves } from "./check-curves.mjs";
+import { checkOutput } from "./check-output.mjs";
 import { checkReadContainer } from "./check-read-container.mjs";
 import { checkObjectRead } from "./check-object-read.mjs";
 import { checkObjects } from "./check-objects.mjs";
@@ -39,6 +40,7 @@ assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(wasm)), []);
 
 function checkedEngine(call) {
   checkReadContainer(call);
+  checkOutput(call);
 
   return tracedEngine(call);
 }

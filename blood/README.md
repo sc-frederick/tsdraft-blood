@@ -197,16 +197,44 @@ For standard vector sheets, `draft.svgToPDF` with plain streams or
 in one call. Fonts, missing-character callbacks and unsupported features
 use the general page writer.
 
+## Plot a saved drawing from npm
+
+The engine accepts source JSON strings directly. `dxfJSON`, `svgJSON` and
+`plotJSON` check the model and produce the complete output in Blood when
+supported. A declined operation uses the usual npm renderer and diagnostics.
+These methods keep live object getters and callbacks out of serialization.
+They are on the native and Wasm instances. The package root keeps its original API.
+
+```js
+import { readFileSync, writeFileSync } from "node:fs";
+import { wasmEngine } from "tsdraft/wasm";
+
+const bytes = readFileSync(new URL(import.meta.resolve("tsdraft/tsdraft.wasm")));
+const engine = await wasmEngine(bytes);
+const doc = readFileSync("drawing.json", "utf8");
+const xrefs = readFileSync("refs.json", "utf8");
+writeFileSync("drawing.dxf", engine.dxfJSON(doc));
+writeFileSync("drawing.svg", engine.svgJSON(doc, { xrefs }));
+writeFileSync("sheets.pdf", engine.plotJSON(doc, { xrefs, compress: true }));
+```
+
+Run `node blood/bench-json.mjs` with the release binaries. The benchmark checks
+that the whole drawing ran in Blood, verifies the output of each iteration and
+includes decoding, reference loading from strings and validation. It excludes
+disk access and engine startup.
+
 ## What runs in Blood
 
 - **DWG writes** use [field encoding](fields.blood), [object framing](objects.blood),
   [metadata sections](sections.blood),
   [page compression](lz77.blood) and [container assembly](container.blood)
   for standard AC1032 output. TypeScript builds the database and supplies field values.
-- **DWG reads** use [page decoding](decode.blood) for standard full pages
+- **DWG reads** use a [container reader](read-container.blood) that validates maps,
+  decodes section pages and checks their checksums. It supports up to 128 MiB of input
+  and output through the adapter. Unsupported files use [page decoding](decode.blood) for standard full pages
   and [handle maps and frame indexing](object-read.blood) for supported files.
   [Schema decoding](object-read-fields.blood) reads registered field layouts.
-  TypeScript still parses the container and geometry and diagnoses damaged or nonstandard input.
+  TypeScript still parses geometry and diagnoses damaged or nonstandard input.
 - **DXF** uses the [R12 writer](dxf-r12.blood) and a batched [R2018 writer](dxf-r2018.blood)
   for common entities, including inserts, paragraphs and hatches. The npm object adapter uses TypeScript for R2018 document structure and some records.
   The [native JSON writer](cad-dxf.blood) also builds the document structure,

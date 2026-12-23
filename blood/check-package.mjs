@@ -62,7 +62,15 @@ import { wasmEngine } from "tsdraft/wasm";
 import { createSession } from "tsdraft/node";
 import { toPNG } from "tsdraft/png";
 const dxf: string = api.toDXF(drawing);
-const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => wasmEngine(bytes);
+const fromBytes = async (bytes: Uint8Array): Promise<typeof api> => {
+  const engine = await wasmEngine(bytes);
+  const json = engine.toJSON(drawing);
+  const dxf: string = engine.dxfJSON(json);
+  const svg: string = engine.svgJSON(json);
+  const diagnostics: ReturnType<typeof api.lint> = engine.lintJSON(json);
+  const pdf: Uint8Array = engine.plotJSON(json, {title: "A", layouts: ["A"], compress:true});
+  return engine;
+};
 // @ts-expect-error R12 layer names cannot contain spaces.
 const bad = () => api.createDrawing({ dxf: "R12" }).layer("A WALL");
 export { createSession, toPNG, fromBytes, dxf };
@@ -223,6 +231,15 @@ export default sheet.build();
     const engine = await wasmEngine(readFileSync(new URL(import.meta.resolve("tsdraft/tsdraft.wasm"))));
     const drawing = api.createDrawing({ dxf: "R12" }).build();
     assert.equal(engine.toDXF(drawing), api.toDXF(drawing));
+    const d = api.createDrawing();
+    d.line([0, 0], [3, 4]);
+    d.layout("A", {paper:"ANSI A"}, () => d.rect([1,1],2,3));
+    const sheet = d.build();
+    const json = api.toJSON(sheet);
+    assert.equal(engine.dxfJSON(json), api.toDXF(sheet));
+    assert.equal(engine.svgJSON(json, {layout:"A"}), api.toSVG(sheet, {layout:"A"}));
+    assert.deepEqual(engine.plotJSON(json), api.toPDF(sheet));
+    assert.deepEqual(engine.plotJSON(json, {compress:true}), api.toPDF(sheet, {deflate:engine.deflatePDF}));
   `,
   );
   run(

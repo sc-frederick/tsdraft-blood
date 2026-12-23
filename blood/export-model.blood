@@ -1,0 +1,123 @@
+// Whole drawing output. A request keeps both JSON documents on their
+// original tapes. No JavaScript entity or page callback is needed.
+namespace tsdraft
+
+priv fn export_check(doc: std.json.Doc) fails { DrawingError } {
+    let report = lint_decoded(doc)
+    if !report.complete { fail drawing_error("Blood cannot check every rule for this drawing yet") }
+    for d in report.diagnostics {
+        if d.severity == "error" || d.rule == "check-capped" { fail drawing_error("${d.rule}: ${d.message}") }
+    }
+}
+
+// Keep the root document and the xref JSON alive for the whole render. An
+// xref can contain another reference map, but never an implicit file path.
+priv fn export_refs(refs: std.json.DocNode, depth: u64) fails { DrawingError } {
+    if !refs.is_object() || depth > 32 { fail drawing_error("Expected an xref object with at most 32 nesting levels") }
+    let fields = refs.fields()
+    while fields.next(refs) is .Some(f) {
+        let given = f.value
+        let drawing = given.get("drawing") ?? given
+        let text = std.text.from_utf8_slice(drawing.raw_bytes()) ?? { fail drawing_error("Expected UTF-8 JSON for xref") }
+        let doc = decode_model(text) ?? { fail drawing_error("Invalid drawing in xref ${f.key_str()}") }
+        let report = lint_decoded(doc)
+        if !report.complete { fail drawing_error("Blood cannot check every rule for xref ${f.key_str()} yet") }
+        for d in report.diagnostics {
+            if d.severity == "error" || d.rule == "check-capped" {
+                fail drawing_error("In xref ${f.key_str()}: ${d.rule}: ${d.message}")
+            }
+        }
+        if given.get("drawing") is .Some(_) && given.get("xrefs") is .Some(nested) {
+            export_refs(nested, depth + 1)?
+        }
+    }
+}
+
+// A four-byte reply is a required capacity. Even the smallest supported
+// empty model produces a document larger than this marker.
+priv fn export_bytes(bytes: [u8], mut out: [u8]) -> u32 {
+    if bytes.len <= 4 || bytes.len > 268435456 || out.len < 4 { return 0 }
+    if out.len < bytes.len {
+        std.bytes.store_u32_le_slice(mut out, 0, bytes.len.to_u32())
+        return 4
+    }
+    std.slice.copy_bytes(mut out, bytes).to_u32()
+}
+
+priv fn export_drawing(model: [u8], refs: [u8], options: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
+    let text = std.text.from_utf8_slice(model) ?? return 0
+    let doc = decode_model(text) ?? return 0
+    let config = std.text.from_utf8_slice(options) ?? return 0
+    let settings = std.json.Doc.parse_with(config, std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+    let node = settings.root()
+    if !node.is_object() { return 0 }
+    let format = cad_str(node, "format")
+    if cad_str(doc.root(), "dxf", "R2018") == "R12" {
+        if refs.len > 0 || node.get("layout").is_some() { return 0 }
+        let drawing = Drawing.from_json(model)?
+        if format == "dxf" { return export_bytes(drawing.to_dxf_r12()?, mut out) }
+        if format == "svg" { return export_bytes(drawing.to_svg()?, mut out) }
+        return 0
+    }
+    export_check(doc)?
+    if format == "dxf" {
+        if refs.len != 0 { return 0 }
+        return export_bytes(model_dxf(doc)?, mut out)
+    }
+    let json = if refs.len == 0 { "{}" } else { std.text.from_utf8_slice(refs) ?? return 0 }
+    let library = std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject }) ?? return 0
+    export_refs(library.root(), 1)?
+    if format == "svg" {
+        let layout: Option<str> = .None
+        if node.get("layout") is .Some(name) { layout = .Some(name.as_str() ?? return 0) }
+        let picture = model_svg_with_refs(doc,layout,library)?
+        return export_bytes(picture, mut out)
+    }
+    if format != "pdf" { return 0 }
+    let plot = Plotter {}
+    if node.get("compress") is .Some(v) { plot.compress = v.as_bool() ?? return 0 }
+    if node.get("title") is .Some(v) { plot.title = .Some(v.as_str() ?? return 0) }
+    let names: Vec<str> = []
+    if node.get("layouts") is .Some(list) {
+        if !list.is_array() || list.len() == 0 || list.len() > 4096 { return 0 }
+        let it = list.elems()
+        while it.next(list) is .Some(name) { names.push(name.as_str() ?? return 0) }
+    }
+    model_plot(doc, names, library, mut plot)?
+    let file = plot.finish()?
+    export_bytes(file, mut out)
+}
+
+// Two u32 lengths, then UTF-8 drawing, optional xref document and options.
+// These are separate inputs. A truncated JSON document cannot consume the
+// next document or change the requested operation.
+@export("tsdraft_output")
+pub fn drawing_output(input: [u8], mut out: [u8]) -> u32 {
+    if input.len < 10 || out.len < 4 { return 0 }
+    let n = std.bytes.load_u32_le(input, 0).to_u64()
+    let r = std.bytes.load_u32_le(input, 4).to_u64()
+    let split = 8 + n
+    let end = split + r
+    if n == 0 || n > 4194304 || r > 67108864 || end >= input.len || input.len - end > 2097152 { return 0 }
+    export_drawing(input[8..split], input[split..end], input[end..], mut out) ?? 0
+}
+
+test "whole drawing output bounds and size negotiation" {
+    let drawing = b"{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"entities\":[]}"
+    let pack = std.bytes.Bytes.new()
+    pack.push_u32_le(drawing.len().to_u32())
+    pack.push_u32_le(0)
+    pack.push_bytes(drawing)
+    pack.push_bytes(b"{\"format\":\"svg\"}")
+    let data = pack.view_of()
+    let size = [0u8; 4]
+    assert drawing_output(data, mut size) == 4
+    let n = std.bytes.load_u32_le(size, 0).to_u64()
+    assert n > 4 && n < 4096
+    let output = [0xa5u8; 4096]
+    assert drawing_output(data, mut output) == n.to_u32()
+    assert output[n] == 0xa5
+    for i in 0..data.len { assert drawing_output(data[0..i], mut output) == 0 }
+    assert drawing_output(data, mut output[0..3]) == 0
+    assert drawing_output(b"\xff\xff\xff\xff\xff\xff\xff\xff{}", mut output) == 0
+}
