@@ -22,8 +22,10 @@ const output = join(blood, "dist");
 
 // Follow static imports and re-exports from the Wasm and CLI adapters. Resolve
 // source imports to the same compiled modules as the public API.
-function copyAdapters(stage) {
+function copyAdapters(stage, native) {
   const files = new Set(["blood/wasm.mjs", "blood/stream-read.mjs"]);
+
+  if (native) files.add("blood/addon.mjs");
 
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
@@ -33,6 +35,8 @@ function copyAdapters(stage) {
       // Only top-level declarations. A "from" drawing field is not a module.
       /^((?:import|export)\s+(?:[\w$*,{}\s]+\bfrom\s+)?["'])([^"'\r\n]+)(["'])/gm,
       (match, start, specifier, end) => {
+        if (file === "blood/addon.mjs" && ["node:module", "node:util"].includes(specifier))
+          return match;
         const target = posix.join(folder, specifier);
 
         if (target.startsWith("src/") && target.endsWith(".ts")) {
@@ -56,8 +60,8 @@ function copyAdapters(stage) {
   }
 }
 
-async function addEngine(stage) {
-  copyAdapters(stage);
+async function addEngine(stage, native) {
+  copyAdapters(stage, native);
   const dir = join(stage, "blood");
   const binary = join(dir, "tsdraft.wasm");
   copyFileSync(join(output, "tsdraft.wasm"), binary);
@@ -69,11 +73,21 @@ async function addEngine(stage) {
   const { wasmEngine } = await import(pathToFileURL(join(dir, "wasm.mjs")));
   const engine = await wasmEngine(readFileSync(binary));
   const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
+  let choice = "";
+
+  if (native) {
+    const { addonName, buildAddon } = await import("./build-addon.mjs");
+    copyFileSync(buildAddon(), join(dir, addonName));
+    choice = `import { preferredAddon } from "./addon.mjs";
+const addon = preferredAddon(${JSON.stringify(addonName)});
+`;
+  }
+
   writeFileSync(
     join(dir, "node.js"),
     `import { readFileSync } from "node:fs";
 import { wasmEngine } from "./wasm.mjs";
-export const engine = await wasmEngine(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
+${choice}export const engine = ${native ? "addon ?? " : ""}await wasmEngine(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
 `,
   );
   writeFileSync(
@@ -84,7 +98,7 @@ export const { ${overrides.join(", ")} } = engine;
 `,
   );
 
-  // The CLI and the library share one Wasm instance. Protocol methods are
+  // The CLI and the library share one engine instance. Protocol methods are
   // private to the packaged CLI. Keep its original parser for inputs the
   // UTF-8 transport cannot express, such as unpaired UTF-16 surrogates.
   const cli = join(stage, "cli/dist");
@@ -214,7 +228,7 @@ export declare function wasmEngine(bytes: ArrayBuffer | Uint8Array): Promise<typ
   );
 }
 
-export async function pack() {
+export async function pack({ native = false } = {}) {
   const stage = mkdtempSync(join(tmpdir(), "tsdraft-blood-pack-"));
 
   try {
@@ -230,7 +244,7 @@ export async function pack() {
     }
 
     manifest.private = true;
-    manifest.version += "-blood";
+    manifest.version += native ? "-blood.native" : "-blood";
     delete manifest.scripts;
     delete manifest.devDependencies;
     delete manifest.packageManager;
@@ -245,7 +259,7 @@ export async function pack() {
     manifest.exports["./wasm"] = { types: "./blood/wasm.d.mts", default: "./blood/wasm.mjs" };
     manifest.exports["./tsdraft.wasm"] = "./blood/tsdraft.wasm";
     writeFileSync(join(stage, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
-    await addEngine(stage);
+    await addEngine(stage, native);
 
     const filename = execFileSync(
       "npm",
@@ -262,4 +276,4 @@ export async function pack() {
   }
 }
 
-if (import.meta.main) console.log(await pack());
+if (import.meta.main) console.log(await pack({ native: process.argv.includes("--native") }));

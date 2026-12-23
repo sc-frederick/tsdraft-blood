@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { pack } from "./pack.mjs";
 
 const root = dirname(import.meta.dirname);
-const tarball = await pack();
+const native = process.argv.includes("--native");
+const tarball = await pack({ native });
 const project = mkdtempSync(join(tmpdir(), "tsdraft-blood-consumer-"));
 const installed = join(project, "node_modules/tsdraft");
 const write = (file, text) => writeFileSync(join(project, file), text);
@@ -383,8 +384,8 @@ export default sheet.build();
   assert.match(answers[4].result.content[0].text, /pdf plots whole sheets/);
   assert.ok(answers[5].result.skills.length > 0);
   assert.equal(answers[6].result.isError, true);
-  assert.ok(read("calls").split("\n").includes("tsdraft_protocol"), "MCP routed in Wasm");
-  assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Wasm");
+  assert.ok(read("calls").split("\n").includes("tsdraft_protocol"), "MCP routed in Blood");
+  assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Blood");
   write("calls", "");
 
   const plot = render("sheet.ts", "--pdf");
@@ -393,6 +394,31 @@ export default sheet.build();
   assert.equal(plot.outputs.layouts.length, 1);
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
+
+  const used = new Set(read("backends").trim().split("\n"));
+  assert.deepEqual([...used], [native ? "native" : "wasm"]);
+
+  if (native) {
+    // The same installed tarball remains usable without native addons.
+    const program = `
+      import { toDXF } from "tsdraft";
+      import sheet from "./plan.ts";
+      if (!toDXF(sheet).includes("AC1009")) throw new Error("Expected R12 DXF");
+    `;
+
+    for (const [flags, backend] of [
+      [["--no-addons"], ""],
+      [[], "wasm"],
+    ]) {
+      write("backends", "");
+      const env = { ...traced.env, TSDRAFT_BACKEND: backend };
+      execFileSync(process.execPath, [...flags, "--input-type=module", "-e", program], {
+        ...traced,
+        env,
+      });
+      assert.deepEqual([...new Set(read("backends").trim().split("\n"))], ["wasm"]);
+    }
+  }
 
   assert.ok(
     plotted.includes("tsdraft_output") || plotted.includes("tsdraft_render"),
@@ -457,7 +483,7 @@ export default sheet.build();
     join(root, "scripts/library-alone.ts"),
     join(installed, "dist"),
   );
-  console.log("Passed installed API, CLI, Wasm call tracing, types and browser checks:", tarball);
+  console.log("Passed installed API, CLI, backend tracing, types and browser checks", tarball);
 } finally {
   rmSync(project, { recursive: true, force: true });
 }
