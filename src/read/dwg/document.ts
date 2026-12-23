@@ -2,7 +2,7 @@
 // owner, type, byte range and references together so the reader can follow links by handle.
 import { handleText } from "../model.ts";
 import type { Eed, Field, Rec } from "./schema.ts";
-import { f, fieldOf, isHandle, num, R2010, R2013 } from "./schema.ts";
+import { f, fieldOf, isHandle, countOf, graphicsCount, equalTo, R2010, R2013 } from "./schema.ts";
 import { BitReader, Malformed } from "./bits.ts";
 import { GROWTH_WORDS, RECORD_WORDS, type DecodeBudget } from "./decode.ts";
 import type { Container } from "./container.ts";
@@ -104,11 +104,11 @@ const ENTITY_START: readonly Field[] = [
   f("handle", "XH"),
   f("eed", "EED"),
   f("hasGraphics", "B"),
-  f("graphicsSize", "BLL", { from: R2010, when: (r) => r.hasGraphics === 1 }),
-  f("graphicsSize", "RL", { before: R2010, when: (r) => r.hasGraphics === 1 }),
+  f("graphicsSize", "BLL", { from: R2010, when: equalTo("hasGraphics", 1) }),
+  f("graphicsSize", "RL", { before: R2010, when: equalTo("hasGraphics", 1) }),
   f("graphics", "RC", {
-    when: (r) => r.hasGraphics === 1,
-    count: (r) => Number(r.graphicsSize),
+    when: equalTo("hasGraphics", 1),
+    count: graphicsCount,
   }),
   f("entityMode", "BB"),
 ];
@@ -377,8 +377,12 @@ function xrecordItems(
  * An XRECORD's data, and whether the file's data storage holds it (spec 20.4.104). Throws
  * `Malformed` for a record whose fields do not read.
  */
-function xrecordData(raw: ReturnType<typeof readRawObject>, budget?: DecodeBudget) {
-  const d = decodeObject(raw, new Map(), XRECORD_START, false, budget);
+function xrecordData(
+  raw: ReturnType<typeof readRawObject>,
+  budget?: DecodeBudget,
+  reader?: ObjectReader,
+) {
+  const d = decodeObject(raw, new Map(), XRECORD_START, false, budget, reader);
 
   if (d.problem !== undefined || !d.rec) throw new Malformed(d.problem ?? "no XRECORD");
   const data = fieldOf.numbers(d.rec, "data")!;
@@ -500,7 +504,7 @@ export const XRECORD_START: readonly Field[] = [
   f("noXDictionary", "B"),
   f("hasDataStoreData", "B", { from: R2013 }),
   f("size", "BL"),
-  f("data", "RC", { count: (r) => num(r, "size") }),
+  f("data", "RC", { count: countOf("size") }),
 ];
 
 /** The size of the value of an extended data item of a code (spec chapter 28, R2007 and later). */
@@ -705,6 +709,7 @@ export function buildDocument(
       entity ? ENTITY_START : OBJECT_START,
       false,
       budget,
+      reader,
     );
 
     if (start.problem !== undefined || !start.rec) {
@@ -726,7 +731,7 @@ export function buildDocument(
       extendedReferences(fieldOf.eed(start.rec, "eed")!, own, refs, eightBit, budget);
 
       if (raw.type === XRECORD || kind?.name === "XRECORD")
-        xrecordReferences(xrecordData(raw, budget).bytes, eightBit, refs, budget);
+        xrecordReferences(xrecordData(raw, budget, reader).bytes, eightBit, refs, budget);
     } catch (e) {
       if (!(e instanceof Malformed)) throw e;
       flags[i]! |= RECORD.anything;

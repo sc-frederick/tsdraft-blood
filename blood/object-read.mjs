@@ -1,3 +1,4 @@
+import { fieldReader } from "./object-read-fields.mjs";
 import { BitReader } from "../src/read/dwg/bits.ts";
 import { R2010 } from "../src/read/dwg/schema.ts";
 
@@ -113,5 +114,5 @@ export function objectReader(call) {
     };
   }
 
-  return { mapPart, frames };
+  return { mapPart, frames, decode: fieldReader(call) };
 }

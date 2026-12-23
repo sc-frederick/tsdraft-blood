@@ -589,6 +589,7 @@ function reading(
       limits,
       structuredClone(unread),
       budget,
+      objectReader,
     );
 
     const firstRead = first.read(sha256, file.length, measurement, true);
@@ -609,7 +610,18 @@ function reading(
     kept = { filter, papers };
   }
 
-  const reader = new DwgReader(document, classes, vars, options, limits, unread, budget, kept);
+  const reader = new DwgReader(
+    document,
+    classes,
+    vars,
+    options,
+    limits,
+    unread,
+    budget,
+    objectReader,
+    kept,
+  );
+
   const read = reader.read(sha256, file.length, measurement);
 
   if (budget.refused > 0)
@@ -1114,6 +1126,7 @@ class DwgReader {
   readonly #limits: DwgReadLimits;
   /** What decoding the records may still build. */
   readonly #budget: DecodeBudget;
+  readonly #objectReader: ObjectReader | undefined;
   /** With `only`: what model space keeps, and the paper spaces kept, by their records' handles. */
   readonly #part: PartKept | undefined;
   /** Each layout's paper space, by the handle of its record, keyed by its name. */
@@ -1254,10 +1267,12 @@ class DwgReader {
     limits: DwgReadLimits,
     unread: DwgReader["unreadCounts"],
     budget: DecodeBudget,
+    objectReader?: ObjectReader,
     part?: PartKept,
   ) {
     this.#doc = doc;
     this.#budget = budget;
+    this.#objectReader = objectReader;
     this.#classes = classes;
     this.#classNames = doc.classNames;
     this.#vars = vars;
@@ -1358,7 +1373,14 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(raw, this.#classNames, fields, whole, this.#budget);
+    const decoded = decodeObject(
+      raw,
+      this.#classNames,
+      fields,
+      whole,
+      this.#budget,
+      this.#objectReader,
+    );
 
     if (decoded.problem !== undefined || !decoded.rec) {
       add(this.#unread.malformed, kind);
@@ -1382,7 +1404,14 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(raw, this.#classNames, undefined, true, this.#budget);
+    const decoded = decodeObject(
+      raw,
+      this.#classNames,
+      undefined,
+      true,
+      this.#budget,
+      this.#objectReader,
+    );
 
     return decoded.problem === undefined ? decoded.rec : undefined;
   }
@@ -1399,7 +1428,14 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(raw, this.#classNames, ENTITY_COMMON, false, this.#budget);
+    const decoded = decodeObject(
+      raw,
+      this.#classNames,
+      ENTITY_COMMON,
+      false,
+      this.#budget,
+      this.#objectReader,
+    );
 
     return decoded.problem === undefined ? decoded.rec : undefined;
   }

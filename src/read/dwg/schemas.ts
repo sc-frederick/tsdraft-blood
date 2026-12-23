@@ -20,6 +20,11 @@ import {
 } from "./object-schemas.ts";
 import {
   f,
+  rule,
+  countOf,
+  fixedCount,
+  optionalCount,
+  graphicsCount,
   fieldOf,
   num,
   R2004,
@@ -60,7 +65,7 @@ export const LEADER_FIELDS = entity(
   // 0 straight, 1 a spline: DXF group 72.
   f("pathType", "BS"),
   f("pointCount", "BL"),
-  f("points", "3BD", { count: (r) => num(r, "pointCount") }),
+  f("points", "3BD", { count: countOf("pointCount") }),
   f("origin", "3BD"),
   f("extrusion", "3BD"),
   f("xDirection", "3BD"),
@@ -89,7 +94,12 @@ export const OLE_MARK = 0x5580;
  */
 export const OLE_MOST = 1e15;
 
-const oleHead = (r: Rec): boolean => num(r, "dataLength") >= OLE_HEAD;
+const oleHead = rule(
+  "atLeast",
+  ["dataLength"],
+  (r: Rec): boolean => num(r, "dataLength") >= OLE_HEAD,
+  OLE_HEAD,
+);
 
 /** What an OLE frame's record holds before its data (spec 20.4.88): DXF's groups 70 and 72, and its data's length. */
 const OLE2FRAME_START: readonly Field[] = [
@@ -106,8 +116,15 @@ const OLE2FRAME_START: readonly Field[] = [
 export const OLE2FRAME_FIELDS = entity(
   ...OLE2FRAME_START,
   f("mark", "RS", { when: oleHead }),
-  f("corners", "3RD", { when: oleHead, count: () => 4 }),
-  f("object", "RC", { count: (r) => num(r, "dataLength") - (oleHead(r) ? OLE_HEAD : 0) }),
+  f("corners", "3RD", { when: oleHead, count: fixedCount(4) }),
+  f("object", "RC", {
+    count: rule(
+      "ole",
+      ["dataLength"],
+      (r) => num(r, "dataLength") - (oleHead(r) ? OLE_HEAD : 0),
+      OLE_HEAD,
+    ),
+  }),
   f("group73", "RC"),
 );
 
@@ -129,7 +146,7 @@ export const POLYLINE_2D_FIELDS = entity(
   f("vertexCount", "BL", { from: R2004 }),
   f("firstVertex", "H", { before: R2004 }),
   f("lastVertex", "H", { before: R2004 }),
-  f("vertices", "H", { from: R2004, count: (r) => num(r, "vertexCount") }),
+  f("vertices", "H", { from: R2004, count: countOf("vertexCount") }),
   f("sequenceEnd", "H"),
 );
 
@@ -141,7 +158,7 @@ export const VERTEX_2D_FIELDS = entity(
   f("flags", "RC"),
   f("point", "3BD"),
   f("startWidth", "BD"),
-  f("endWidth", "BD", { when: (r) => num(r, "startWidth") >= 0 }),
+  f("endWidth", "BD", { when: rule("atLeast", ["startWidth"], (r) => num(r, "startWidth") >= 0) }),
   f("bulge", "BD"),
   f("vertexId", "BL", { from: R2004 }),
   f("tangent", "BD"),
@@ -170,14 +187,16 @@ export const MLINE_FIELDS = entity(
         name: "elements",
         type: [
           f("parameterCount", "BS"),
-          f("parameters", "BD", { count: (r) => num(r, "parameterCount") }),
+          f("parameters", "BD", { count: countOf("parameterCount") }),
           f("areaCount", "BS"),
-          f("areaParameters", "BD", { count: (r) => num(r, "areaCount") }),
+          f("areaParameters", "BD", { count: countOf("areaCount") }),
         ],
-        count: (_r, c) => (c.parent === undefined ? 0 : num(c.parent, "linesInStyle")),
+        count: rule("parent", ["linesInStyle"], (_r, c) =>
+          c.parent === undefined ? 0 : num(c.parent, "linesInStyle"),
+        ),
       },
     ],
-    count: (r) => num(r, "vertexCount"),
+    count: countOf("vertexCount"),
   },
   f("style", "H"),
 );
@@ -192,7 +211,7 @@ export const POLYLINE_3D_FIELDS = entity(
   f("vertexCount", "BL", { from: R2004 }),
   f("firstVertex", "H", { before: R2004 }),
   f("lastVertex", "H", { before: R2004 }),
-  f("vertices", "H", { from: R2004, count: (r) => num(r, "vertexCount") }),
+  f("vertices", "H", { from: R2004, count: countOf("vertexCount") }),
   f("sequenceEnd", "H"),
 );
 
@@ -212,14 +231,14 @@ export const GROUP_FIELDS = object(
   f("unnamed", "BS"),
   f("selectable", "BS"),
   f("entityCount", "BL"),
-  f("entities", "H", { count: (r) => num(r, "entityCount") }),
+  f("entities", "H", { count: countOf("entityCount") }),
 );
 
 /** The list of a drawing's fields (spec 20.4.77): a count, a bit, and each field by handle. */
 export const FIELDLIST_FIELDS = object(
   f("fieldCount", "BL"),
   f("unknownBit", "B"),
-  f("fields", "H", { count: (r) => num(r, "fieldCount") }),
+  f("fields", "H", { count: countOf("fieldCount") }),
 );
 
 /**
@@ -228,9 +247,9 @@ export const FIELDLIST_FIELDS = object(
  */
 export const SORTENTSTABLE_FIELDS = object(
   f("entryCount", "BL"),
-  f("sortHandles", "XH", { count: (r) => num(r, "entryCount") }),
+  f("sortHandles", "XH", { count: countOf("entryCount") }),
   f("block", "H"),
-  f("entities", "H", { count: (r) => num(r, "entryCount") }),
+  f("entities", "H", { count: countOf("entryCount") }),
 );
 
 /**
@@ -246,26 +265,29 @@ export const DBCOLOR_FIELDS = object(f("color", "CMCFULL"));
  */
 export const SPATIAL_FILTER_FIELDS = object(
   f("pointCount", "BS"),
-  f("points", "2RD", { count: (r) => num(r, "pointCount") }),
+  f("points", "2RD", { count: countOf("pointCount") }),
   f("normal", "3BD"),
   f("origin", "3BD"),
   f("displayBoundary", "BS"),
   f("frontClip", "BS"),
-  f("frontDistance", "BD", { when: (r) => num(r, "frontClip") === 1 }),
+  f("frontDistance", "BD", { when: is("frontClip", 1) }),
   f("backClip", "BS"),
-  f("backDistance", "BD", { when: (r) => num(r, "backClip") === 1 }),
-  f("inverseBlock", "BD", { count: () => 12 }),
-  f("clipTransform", "BD", { count: () => 12 }),
+  f("backDistance", "BD", { when: is("backClip", 1) }),
+  f("inverseBlock", "BD", { count: fixedCount(12) }),
+  f("clipTransform", "BD", { count: fixedCount(12) }),
 );
 
 /**
  * The value kind determines whether a field holds data, regardless of flags. Kind 0 carries none
  * (spec 20.4.99).
  */
-const holds =
-  (...kinds: number[]) =>
-  (r: Rec): boolean =>
-    kinds.includes(num(r, "dataType"));
+const holds = (...kinds: number[]) =>
+  rule(
+    "fieldValue",
+    ["dataType"],
+    (r: Rec): boolean => kinds.includes(num(r, "dataType")),
+    kinds.reduce((mask, kind) => mask | (kind || 1024), 0),
+  );
 
 /**
  * A field's value (spec 20.4.99). Its kinds 128 and 256 have no layout. Before R2007 a text is a
@@ -280,11 +302,11 @@ const FIELD_VALUE: readonly Field[] = [
   f("double", "BD", { when: holds(2) }),
   f("string", "TV", { before: R2007, when: holds(4) }),
   f("size", "BL", { before: R2007, when: holds(8, 16, 32) }),
-  f("bytes", "RC", { before: R2007, when: holds(8), count: (r) => num(r, "size") }),
+  f("bytes", "RC", { before: R2007, when: holds(8), count: countOf("size") }),
   // A text is a count of bytes and its UTF-16 units with a zero after them, in the data stream
   // where the spec gives a TV: the FIELD 0x25C holds a path of 69 characters in 140 bytes.
   f("size", "BL", { from: R2007, when: holds(4, 8, 16, 32, 512) }),
-  f("bytes", "RC", { from: R2007, when: holds(4, 8, 512), count: (r) => num(r, "size") }),
+  f("bytes", "RC", { from: R2007, when: holds(4, 8, 512), count: countOf("size") }),
   f("point", "2RD", { when: holds(16) }),
   f("point3", "3RD", { when: holds(32) }),
   f("object", "H", { when: holds(64) }),
@@ -302,9 +324,9 @@ const fieldFields = (text: "TV" | "TS") =>
     f("evaluator", "TV"),
     f("code", text),
     f("childCount", "BL"),
-    f("children", "H", { count: (r) => num(r, "childCount") }),
+    f("children", "H", { count: countOf("childCount") }),
     f("objectCount", "BL"),
-    f("objects", "H", { count: (r) => num(r, "objectCount") }),
+    f("objects", "H", { count: countOf("objectCount") }),
     f("format", "TV", { before: R2007 }),
     f("evaluationOptions", "BL"),
     f("filingOptions", "BL"),
@@ -319,7 +341,7 @@ const fieldFields = (text: "TV" | "TS") =>
     {
       name: "childValues",
       type: [f("key", "TV"), { name: "value", type: FIELD_VALUE }],
-      count: (r) => num(r, "childValueCount"),
+      count: countOf("childValueCount"),
     },
   );
 
@@ -340,12 +362,12 @@ const GRAPHICS: readonly Field[] = [
   f("graphicsSize", "RL", { before: R2010, when: is("hasGraphics", 1) }),
   f("graphics", "RC", {
     when: is("hasGraphics", 1),
-    count: (r) => Number(r.graphicsSize),
+    count: graphicsCount,
   }),
 ];
 
 /** A block record's preview, its bytes after their count (spec 20.4.52). */
-const PREVIEW: readonly Field[] = [f("preview", "RC", { count: (r) => num(r, "previewSize") })];
+const PREVIEW: readonly Field[] = [f("preview", "RC", { count: countOf("previewSize") })];
 
 /**
  * Extend the base layout with an optional graphic and type-specific fields. `after` names the
@@ -394,13 +416,13 @@ const OLD_TABLESTYLE: readonly Field[] = [
       {
         name: "borders",
         type: [f("lineweight", "BS"), f("visible", "B"), f("color", "CMCFULL")],
-        count: () => 6,
+        count: fixedCount(6),
       },
       f("dataType", "BL", { from: R2007 }),
       f("unitType", "BL", { from: R2007 }),
       f("format", "TV", { from: R2007 }),
     ],
-    count: () => 3,
+    count: fixedCount(3),
   },
 ];
 
@@ -410,7 +432,9 @@ const byBit = (
   fields: readonly (readonly [string, ScalarType, number])[],
 ): Field[] =>
   fields.map(([name, type, bit]) =>
-    f(name, type, { when: (r: Rec) => flags in r && (num(r, flags) & bit) !== 0 }),
+    f(name, type, {
+      when: rule("set", [flags], (r: Rec) => flags in r && (num(r, flags) & bit) !== 0, bit),
+    }),
   );
 
 /** A table's eighteen borders: six of its title, of its header and of its data rows. */
@@ -435,16 +459,23 @@ const OLD_TABLE_CELL: readonly Field[] = [
   // A text cell's MTEXT or field, or a block cell's block; a text cell of none holds its text,
   // and from R2007 its value holds it instead.
   f("content", "H"),
-  f("text", "TV", { before: R2007, when: (r) => num(r, "type") === 1 && isNull("content")(r) }),
+  f("text", "TV", {
+    before: R2007,
+    when: rule("empty", ["type", "content"], (r) => num(r, "type") === 1 && isNull("content")(r)),
+  }),
   f("blockScale", "BD", { when: is("type", 2) }),
   f("hasAttributes", "B", { when: is("type", 2) }),
   f("attributeCount", "BS", {
-    when: (r) => num(r, "type") === 2 && num(r, "hasAttributes") === 1,
+    when: rule(
+      "attributes",
+      ["type", "hasAttributes"],
+      (r) => num(r, "type") === 2 && num(r, "hasAttributes") === 1,
+    ),
   }),
   {
     name: "attributes",
     type: [f("index", "BS"), f("text", "TV"), f("definition", "H")],
-    count: (r) => ("attributeCount" in r ? num(r, "attributeCount") : 0),
+    count: optionalCount("attributeCount"),
   },
   f("hasOverrides", "B"),
   f("overrides", "BL", { when: is("hasOverrides", 1) }),
@@ -480,13 +511,17 @@ const OLD_TABLE: readonly Field[] = [
   f("direction", "3BD"),
   f("columnCount", "BL"),
   f("rowCount", "BL"),
-  f("columnWidths", "BD", { count: (r) => num(r, "columnCount") }),
-  f("rowHeights", "BD", { count: (r) => num(r, "rowCount") }),
+  f("columnWidths", "BD", { count: countOf("columnCount") }),
+  f("rowHeights", "BD", { count: countOf("rowCount") }),
   f("tableStyle", "H"),
   {
     name: "cells",
     type: OLD_TABLE_CELL,
-    count: (r) => num(r, "rowCount") * num(r, "columnCount"),
+    count: rule(
+      "product",
+      ["rowCount", "columnCount"],
+      (r) => num(r, "rowCount") * num(r, "columnCount"),
+    ),
   },
   f("hasTableOverrides", "B"),
   f("tableOverrides", "BL", { when: is("hasTableOverrides", 1) }),
@@ -551,15 +586,25 @@ export const MODELER_START = entity(
   f("modelerVersion", "BS", { when: is("noData", 0) }),
   {
     name: "satBlocks",
-    type: [f("size", "BL"), f("bytes", "RC", { count: (r) => num(r, "size") })],
+    type: [f("size", "BL"), f("bytes", "RC", { count: countOf("size") })],
     zeroEnded: true,
-    when: (r) => num(r, "noData") === 0 && num(r, "modelerVersion") === 1,
+    when: rule(
+      "modeler",
+      ["noData", "modelerVersion"],
+      (r) => num(r, "noData") === 0 && num(r, "modelerVersion") === 1,
+      1,
+    ),
   },
   {
     name: "sab",
     type: "RC",
     endsWith: SAB_ENDS,
-    when: (r) => num(r, "noData") === 0 && num(r, "modelerVersion") === 2,
+    when: rule(
+      "modeler",
+      ["noData", "modelerVersion"],
+      (r) => num(r, "noData") === 0 && num(r, "modelerVersion") === 2,
+      2,
+    ),
   },
 );
 

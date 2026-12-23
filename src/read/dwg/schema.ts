@@ -263,3 +263,41 @@ export const TOP: FieldContext = { parent: undefined, index: 0, prev: undefined 
 export function f(name: string, type: ScalarType, extra: Partial<Field> = {}): Field {
   return { name, type, ...extra };
 }
+
+/** Describe the operands of a schema callback for readers that run a whole layout
+ * outside JavaScript. Unregistered callbacks still run in the reference decoder. */
+type FieldRule = (rec: Rec, context: FieldContext) => number | boolean;
+
+export interface Operands {
+  op: string;
+  names: readonly string[];
+  argument: number;
+}
+
+const rules = new WeakMap<FieldRule, Operands>();
+
+export function rule<T extends FieldRule>(
+  op: string,
+  names: readonly string[],
+  fn: T,
+  argument = 0,
+): T {
+  rules.set(fn, { op, names, argument });
+
+  return fn;
+}
+
+export const operandsOf = (fn: FieldRule): Operands | undefined => rules.get(fn);
+export const countOf = (name: string) => rule("value", [name], (r) => num(r, name));
+export const fixedCount = (n: number) => rule("constant", [], () => n, n);
+
+export const optionalCount = (name: string) =>
+  rule("optional", [name], (r) => (name in r ? num(r, name) : 0));
+
+export const graphicsCount = rule("value", ["graphicsSize"], (r) => Number(r.graphicsSize));
+
+export const equalTo = (name: string, value: number) =>
+  rule("equal", [name], (r) => num(r, name) === value, value);
+
+export const hasBit = (name: string, mask: number) =>
+  rule("set", [name], (r) => (num(r, name) & mask) !== 0, mask);

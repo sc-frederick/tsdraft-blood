@@ -37,6 +37,12 @@ export interface ObjectMap {
  * Frames are requested in offset order, skipping those inside an earlier record.
  * An undefined frame is broken. */
 export interface ObjectReader {
+  /** A complete result with its charge, or undefined to retry with field diagnostics. */
+  decode?(
+    raw: RawObject,
+    fields: readonly Field[],
+    remaining: number,
+  ): { rec: Rec; layout: StreamLayout; words: number } | undefined;
   mapPart(data: Uint8Array, remaining: number): { entries: MapEntry[]; crcOk: boolean } | undefined;
   frames(
     data: Uint8Array,
@@ -198,11 +204,26 @@ export function decodeObject(
   fields: readonly Field[] | undefined = undefined,
   whole = true,
   budget?: DecodeBudget,
+  reader?: ObjectReader,
 ): DecodedObject {
   const className = classNames.get(raw.type);
   const layout = fields ?? schemaFor(raw.type, className);
 
   if (!layout) return { raw, className, rec: undefined, layout: undefined, problem: "no schema" };
+  const result = reader?.decode?.(raw, layout, budget?.left ?? Number.POSITIVE_INFINITY);
+
+  if (result) {
+    budget?.take(result.words, "");
+
+    return {
+      raw,
+      className,
+      rec: result.rec,
+      layout: result.layout,
+      problem: whole ? leftOver(result.layout) : undefined,
+    };
+  }
+
   const end = (raw.dataStart + raw.size) * 8;
   let rec: Rec | undefined;
   let streams: StreamLayout | undefined;

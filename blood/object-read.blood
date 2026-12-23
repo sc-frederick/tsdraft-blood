@@ -109,7 +109,7 @@ priv fn read_frame(data: [u8], available: u64, modern: bool, table: [u16], mut o
     }
     let bits = bytes * 8 + 2
     if bits + handles > size * 8 { return 0 }
-    if end + 2 <= data.len() && object_crc(data[0..end], table) != std.bytes.load_u16_le(data, end) {
+    if table.len() != 0 && end + 2 <= data.len() && object_crc(data[0..end], table) != std.bytes.load_u16_le(data, end) {
         bits |= 128
     }
     std.bytes.store_u32_le_slice(mut out, 0, size.to_u32())
@@ -147,6 +147,7 @@ priv fn read_frames(data: [u8], modern: bool, mut out: [u8]) -> u32 {
 pub fn object_read(data: [u8], mut out: [u8]) -> u32 {
     if data.len() == 0 { return 0 }
     let body = data[1..data.len()]
+    if data[0] == 4 { return field_batch(body, mut out) }
     if data[0] == 0 { return read_map_part(body, mut out) }
     if data[0] <= 2 { return read_frames(body, data[0] == 2, mut out) }
     if data[0] != 3 || body.len() < 2 || out.len() < 2 { return 0 }
@@ -248,4 +249,39 @@ test "record sizes and stream lengths cannot wrap down to a short record" {
         assert object_read(data, mut out) == 16 && out[14] == 0
         data[20] = 0
     }
+}
+
+// A window of adjacent records sharing a layout. Stop at a type change or
+// refusal. The caller uses the prefix only for matching record offsets and
+// layouts, replaying a refused record in TypeScript for precise diagnostics.
+priv fn field_batch(body: [u8], mut out: [u8]) -> u32 {
+    if body.len() < 9 || body.len() > 0x1fffffff || out.len() > 0xffffffff { return 0 }
+    let version = body[0]
+    let eight = body[1] != 0
+    let start = 9 + std.bytes.load_u16_le(body, 2).to_u64()
+    let limit = std.bytes.load_u32_le(body, 5).to_u64()
+    if start > body.len() { return 0 }
+    let plan = body[9..start]
+    let at = start
+    let written: u64 = 0
+    let cap = out.len()
+    let kind: u16 = 0
+    let frame = [0u8; 16]
+    let table = [0u16; 1]
+    for i in 0..body[4].to_u64() {
+        if at == body.len() { break }
+        let part = body[at..body.len()]
+        let length = read_frame(part, part.len(), version >= 24, table[0..0], mut frame)
+        if length == 0 { break }
+        let code = std.bytes.load_u16_le(frame, 12)
+        if i > 0 && code != kind { break }
+        kind = code
+        let data = part[frame[14].to_u64()..length - 2]
+        let handles = std.bytes.load_u64_le(frame, 4)
+        let size = read_object_fields(data, plan, version, eight, frame[15].to_u64(), handles, limit, mut out[written..cap]) catch { BadField { .. } => 0 }
+        if size == 0 { break }
+        written += size
+        at += length
+    }
+    written.to_u32()
 }
