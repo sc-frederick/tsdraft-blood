@@ -727,7 +727,7 @@ disk access and engine startup.
   validation](model.blood), [lint](lint.blood), [standards](standard.blood),
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
   The npm library builds drawings and edits in TypeScript. A permit set takes
-  about 23,000 small calls, and preparing each one for Blood costs more than
+  about 16,000 small calls, and preparing each one for Blood costs more than
   the work it does. The adapters for the [drawing builder](author-api.mjs) and
   the [edit builder](edit-builder.mjs) are no longer connected.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
