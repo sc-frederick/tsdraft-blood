@@ -1005,8 +1005,9 @@ The [upstream sources](../.repos/blood/) are a squashed Git subtree. A regular
 clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 [apps](../.repos/blood/apps/README.md), standard library and compiler.
 
-Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
-for a newer release. It checks the release's signature and checksum, puts the
+After every push to `blood`, and every six hours,
+[update-blood.yml](../.github/workflows/update-blood.yml) looks for a newer
+release. It checks the release's signature and checksum, puts the
 update on a branch, runs CI on it and moves `blood` to that exact commit if
 everything passes. The Mac jobs are left out, because GitHub sometimes has no Mac
 free. The workflow then starts a full run on `blood`, which includes them.
@@ -1016,7 +1017,9 @@ tries that release once more, in case a test was flaky. If it fails again, the
 workflow opens one PR with the list and leaves that release alone. A newer
 release replaces it. The update stays on its branch, `update/blood-<version>`,
 where the last commit says `Try: 2` once both tries are used. A run that can't
-fetch or apply the release has tested nothing, so it doesn't count. If the second
+fetch or apply the release has tested nothing, so it doesn't count. Nor does one
+that passes after `blood` has changed: GitHub refuses the move, and the run that
+the change started tries again on the new `blood`. If the second
 try is cut short before it opens a PR, later runs fail until someone tries again
 by hand or opens one.
 

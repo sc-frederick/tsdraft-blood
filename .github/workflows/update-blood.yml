@@ -5,6 +5,10 @@ name: Update Blood
 # that fails is tried once more by the next run, in case a test was flaky. Its
 # second commit says "Try: 2", and one that says so is not tried again.
 on:
+  # GitHub has skipped the schedule here, so every push looks too. The move below
+  # is made with the workflow's own token, and such a push starts no run.
+  push:
+    branches: [blood]
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
@@ -157,11 +161,10 @@ jobs:
     env:
       VERSION: ${{ needs.find.outputs.version }}
       SHA: ${{ needs.prepare.outputs.sha }}
-      AGAIN: ${{ inputs.again }}
     steps:
       - run: |
           # Delete the update's branch, but only while it is still at the tested commit.
-          drop() {
+          drop_once() {
             # shellcheck disable=SC2016 # These are GraphQL's variables.
             gh api graphql -f repo="$(gh api "repos/$GH_REPO" --jq .node_id)" -f ref="refs/heads/$UPDATE$VERSION" -f sha="$SHA" -f query='
               mutation($repo: ID!, $ref: GitRefname!, $sha: GitObjectID!) {
@@ -170,14 +173,21 @@ jobs:
                 ]}) { clientMutationId }
               }' >/dev/null
           }
+          # A branch left behind by a brief fault would count as a failed try.
+          drop() { drop_once || { sleep 10 && drop_once; } || { sleep 30 && drop_once; }; }
           kept="The branch $UPDATE$VERSION was kept, because it isn't at the tested commit any more or couldn't be deleted."
 
           # GitHub refuses this when the branch has moved on since the test.
           if ! gh api --method PATCH "repos/$GH_REPO/git/refs/heads/$BASE" -f sha="$SHA" -F force=false >/dev/null; then
-            next="Run it by hand again."
-            if [ "$AGAIN" != true ]; then
-              # Without its branch the release counts as new.
-              if drop; then next="The next run tries again."; else next=$kept; fi
+            # Without its branch the release counts as new, so passing uses up no try.
+            # With a PR, that would close the PR, and a release with a closed one is skipped.
+            pr=$(gh api "repos/$GH_REPO/pulls?state=all&base=$BASE&head=${GH_REPO%/*}:$UPDATE$VERSION" --jq '.[0].html_url // empty')
+            if [ -n "$pr" ]; then
+              next="Its PR is $pr. Run this by hand again."
+            elif drop; then
+              next="The next run tries again."
+            else
+              next=$kept
             fi
             echo "Blood $VERSION passed, but \`$BASE\` has changed since. $next" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1

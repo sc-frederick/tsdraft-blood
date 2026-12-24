@@ -353,6 +353,38 @@ try {
   check("fields", imported, { BASE: withModel(mtext) }, undefined, { file: "s-1.dxf" });
   check("host fields", withModel(mtext));
 
+  // A sheet's name that no field can show leaves only the texts that show it as saved.
+  const [file, sheet] = mtext.fieldText.parts;
+
+  const alone = (part, at) => ({
+    ...mtext,
+    at,
+    value: part.value,
+    fieldText: { template: "%<\\_FldIdx 0>%", parts: [part] },
+  });
+
+  const titles = withModel(mtext, alone(file, [2, 3]), alone(sheet, [2, 4]));
+  const outer = createDrawing({ units: "in" });
+  outer.xref("BASE", "source.dwg", { attach: true });
+  outer.insert("BASE", [0, 0]);
+  const attached = { BASE: { read: await dxf(outer.build()), xrefs: { BASE: titles } } };
+
+  for (const name of ["", "n".repeat(255), "n".repeat(256), "A\tB", "A\x7fB"]) {
+    const layouts = imported.layouts.map((l) => ({ ...l, name }));
+
+    for (const [kind, xrefs] of [
+      ["", { BASE: titles }],
+      ["nested ", attached],
+    ])
+      check(
+        kind + "fields on " + JSON.stringify(name.slice(-4) + name.length),
+        { ...imported, layouts },
+        xrefs,
+        undefined,
+        { file: "q.dwg" },
+      );
+  }
+
   for (const [code, evaluation] of [
     ["\u3000\\AcVar\u00a0ctab", 63],
     ["\\AcVar\u200bctab", 63],
