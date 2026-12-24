@@ -115,8 +115,68 @@ priv fn change_paste(mut to: Vec<u8>, width: u64, part: ChangeRaster, x: u64, y:
     }
 }
 
+// How much of a model to show around a change: enough to read its text, at the
+// size of the smallest near the start of the picture.
+priv fn change_around(svg: str) -> f64 {
+    let key = " data-height=\""
+    let least = 0.0f64
+    let from = 0u64
+    for _ in 0..200 {
+        let at = svg.find_from(key,from) ?? break
+        let end = svg.find_from("\"",at+key.len()) ?? break
+        let tall = std.num.parse_f64(svg[at+key.len()..end]) ?? 0.0
+        if tall > 0.0 && (least == 0.0 || tall < least) { least = tall }
+        from = end
+    }
+    least*30.0
+}
+
+priv struct ChangePage { box: CliFrameBox, count: u64 = 1 }
+
+// The parts of a model's picture that hold the changed entities, the busiest
+// first. A change can be too small to see in a picture of the whole.
+priv fn change_pages(reach: Vec<GeoBox>, page: CliFrameBox, around: f64) -> Vec<ChangePage> {
+    let pages: Vec<ChangePage> = []
+    for r in reach {
+        if !(r.low.x <= r.high.x) { continue }
+        let wide = r.high.x-r.low.x
+        let high = r.high.y-r.low.y
+        let w = std.num.min(page.w,std.num.max(std.num.max(wide*1.5,high),std.num.max(around,page.w*0.0001)))
+        let h = std.num.min(page.h,std.num.max(std.num.max(high*1.5,wide*0.3),std.num.max(around*0.6,page.h*0.0001)))
+        let x = std.num.max(page.x,std.num.min(r.low.x+wide*0.5-w*0.5,page.x+page.w-w))
+        // The picture's y goes down.
+        let y = std.num.max(page.y,std.num.min(0.0-r.low.y-high*0.5-h*0.5,page.y+page.h-h))
+        pages.push(ChangePage { box:CliFrameBox { x,y,w,h } })
+    }
+    let again = true
+    while again {
+        again = false
+        let out: Vec<ChangePage> = []
+        for p in pages {
+            let b = p.box
+            let joined = false
+            for i in 0..out.len() {
+                let a = out[i].box
+                if a.x > b.x+b.w || b.x > a.x+a.w || a.y > b.y+b.h || b.y > a.y+a.h { continue }
+                let x = std.num.min(a.x,b.x)
+                let y = std.num.min(a.y,b.y)
+                out[i] = ChangePage { box:CliFrameBox { x,y,w:std.num.max(a.x+a.w,b.x+b.w)-x,h:std.num.max(a.y+a.h,b.y+b.h)-y },count:out[i].count+p.count }
+                joined = true
+                again = true
+                break
+            }
+            if !joined { out.push(ChangePage { box:CliFrameBox { x:b.x,y:b.y,w:b.w,h:b.h },count:p.count }) }
+        }
+        pages = move out
+    }
+    pages.sort_by() { a,b => b.count.cmp(a.count) }
+    move pages
+}
+
 /// Before and after of what differs between two pictures, or nothing where they look the same.
-priv fn change_picture(old: str, new: str, fonts: CliProjectFonts) -> Option<std.bytes.Bytes> fails { DrawingError } {
+/// `reach` says where a model's changed entities are, and `parts` how many places that makes.
+/// The three busiest are shown.
+priv fn change_picture(old: str, new: str, fonts: CliProjectFonts, reach: Vec<GeoBox>, mut parts: u64) -> Option<std.bytes.Bytes> fails { DrawingError } {
     if old.len() > PNG_SOURCE_LIMIT || new.len() > PNG_SOURCE_LIMIT { return .None }
     let (a0,a1) = frame_range(old)?
     let (b0,b1) = frame_range(new)?
@@ -127,13 +187,20 @@ priv fn change_picture(old: str, new: str, fonts: CliProjectFonts) -> Option<std
     let y = std.num.min(a.y,b.y)
     let page = CliFrameBox { x,y,w:std.num.max(a.x+a.w,b.x+b.w)-x,h:std.num.max(a.y+a.h,b.y+b.h)-y }
     if !(page.w > 0.0 && page.h > 0.0) || !page.w.is_finite() || !page.h.is_finite() { return .None }
-    let (w,h) = change_fit(page,CHANGE_LOOK,CHANGE_LOOK)
-    let areas = change_areas(change_raster(old,page,w,h,fonts)?,change_raster(new,page,w,h,fonts)?)
-    if areas.is_empty() { return .None }
-    let gap = 2u64
-    while areas.len() > CHANGE_AREAS { gap = gap*2; change_join(mut areas,gap) }
     let boxes: Vec<CliFrameBox> = []
-    for area in areas { boxes.push(change_box(area,page,w,h)) }
+    let pages = change_pages(reach,page,change_around(new))
+    parts = pages.len()
+    if pages.is_empty() { pages.push(ChangePage { box:page }) }
+    pages.truncate(CHANGE_AREAS)
+    for one in pages {
+        let part = one.box
+        let (w,h) = change_fit(part,CHANGE_LOOK,CHANGE_LOOK)
+        let areas = change_areas(change_raster(old,part,w,h,fonts)?,change_raster(new,part,w,h,fonts)?)
+        let gap = 2u64
+        while areas.len() > CHANGE_AREAS/pages.len() { gap = gap*2; change_join(mut areas,gap) }
+        for area in areas { boxes.push(change_box(area,part,w,h)) }
+    }
+    if boxes.is_empty() { return .None }
     let width = 0u64
     let height = 0u64
     let tall = CHANGE_TALL/boxes.len().to_f64()

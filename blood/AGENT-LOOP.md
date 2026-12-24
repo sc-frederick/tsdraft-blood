@@ -21,17 +21,17 @@ Plain text on stdout. The first line always starts with the file and one of `dra
 is the 15-sheet set after its second-floor window heads went from 86 to 85 inches:
 
 ```text
-set.blood: drawn in 1.9 s. 104 changes since the last render, 38 s ago
+set.blood: drawn in 2.5 s. 104 changes since the last render, 38 s ago
 model: 102 changes, by layer
   A-ELEV-FINE: 54 moved
   A-GLAZ: 36 moved
   A-ANNO-TAGS: 12 moved
-  picture   out/set.changed.png
+  picture   out/set.changed.png  (3 of 11 areas)
 A-201
-  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F.; GARAGE" was "...SECOND FLOOR 7'-2" A.F.F.; GARAGE"  lib/kit.blood:103
+  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F.; GARAGE WINDOW" was "...SECOND FLOOR 7'-2" A.F.F.; GARAGE WINDOW"  lib/kit.blood:103
   picture   out/set.layout-A-201.changed.png
 A-202
-  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F." was "...SECOND FLOOR 7'-2" A.F.F."  lib/kit.blood:103
+  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1"" was "...SECOND FLOOR 7'-2""  lib/kit.blood:103
   picture   out/set.layout-A-202.changed.png
 unchanged: G-001, C-101, A-101, A-102, A-103, A-301, A-601, S-101 and 5 more sheets
 problems: 0 new, 0 fixed, 722 as before
@@ -42,7 +42,8 @@ problems: 0 new, 0 fixed, 722 as before
   that drew it. Sheets that only show a change made elsewhere say so: `A-101, S-101: show changes of
   the model`.
 - **Pictures.** A `changed` picture is only the changed areas, with before on the left and after on the
-  right at one scale. At most four, the places with the most changes first. The rest of the pictures are
+  right at one scale. At most four, the places with the most changes first. The model's shows its three
+  busiest areas and says how many there are. The rest of the pictures are
   where they always were: `out/set.svg`, `out/set.png` and one of each per sheet. A PNG that would come
   out the same isn't drawn again.
 - **Identity.** An entity with an `id` or a handle keeps it. Without one, equal entities pair first, then
