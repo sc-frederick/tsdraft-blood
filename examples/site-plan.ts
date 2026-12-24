@@ -119,7 +119,7 @@ export const standard = defineStandard({
  * folder: the vicinity map, a PNG. `rasterSize` reads its pixels, which the image must state.
  */
 export const images = {
-  "vicinity-map.png": new Uint8Array(readFileSync(new URL("./vicinity-map.png", import.meta.url))),
+  "vicinity-map.png": new Uint8Array(readFileSync(new URL("./site-plan/vicinity-map.png", import.meta.url))),
 };
 
 const vicinityPixels = rasterSize(images["vicinity-map.png"])!;
