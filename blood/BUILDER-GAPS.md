@@ -139,6 +139,8 @@ Fixed, since writing the value should do something else:
 A layer call changes only what it gives, as in TypeScript. [builder-layers_tests.blood](builder-layers_tests.blood) makes
 each of the 81 first calls that give or leave out the four states with each of the 81 second calls, and the DXF is
 TypeScript's, byte for byte. It does the same under a standard, for layer `0`, in R12 and for the layers of an edited file.
+A text style, linetype or pattern defined again is replaced whole in both. Any other definition of a name the drawing has is
+refused in both.
 
 Still different. None of these changes a drawing:
 
