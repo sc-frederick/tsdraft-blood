@@ -153,6 +153,9 @@ out, such as extents or counts. It prints
 
 `render` also takes a DXF, a DWG, a drawing's JSON or a folder with a `main.blood`.
 
+The command refuses a JSON file, such as `--assets` or a saved edit, that has a field nothing reads:
+`unknown field "imagess". Did you mean "images"?`
+
 #### The pictures
 
 | File in `out/`                                    | What it shows                                                            |

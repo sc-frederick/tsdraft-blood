@@ -35,6 +35,11 @@ file may hold.
 - Exit codes: 0 drawn, 1 not built, 2 drawn with lint errors, 64 wrong use.
 - A compile error gives the drawing's own file and line, never a name inside the generated package. So
   does a refusal, by the line of the builder's call.
+- A request in JSON is refused for a field that nothing reads, with the nearest right name
+  (`request-keys.blood`). Without that a misspelled field does nothing and says nothing. A new request, or a
+  new field in one, goes in its list there.
+- The change report compares whatever two drawings hold (`command-changes-fields.blood`), so a new field of
+  the format is named without more work. Keep it free of lists of fields to look at.
 - The text, dimension and intent checks come after `lint` in the list. They never fail a build and never
   change the exit code. A check that was asked for and did not run gives a warning that says so.
 - The report names what is not shown: a missing xref, an omitted item, a font the PNG does not have.
