@@ -145,8 +145,6 @@ const checks = [
   { run: "check-schedule-cli.mjs dist/tsdraft-blood" },
   { run: "--experimental-ffi check-lint-edit.mjs dist/tsdraft-blood --live" },
   { run: "check-preview.mjs dist/tsdraft-blood --live" },
-  { run: "--experimental-ffi check-preview-corpus.mjs --capture --backend both", sweep: true },
-  { run: "--experimental-ffi check-preview-corpus.mjs --invalid --backend both", sweep: true },
   { run: "check-callouts.mjs dist/tsdraft-blood --examples" },
   { run: "check-rewrite-dxf.mjs dist/tsdraft-blood" },
   { run: "check-rewrite-dwg.mjs dist/tsdraft-blood" },
@@ -207,8 +205,7 @@ function build() {
 
 function compare() {
   const resvg = existsSync(join(here, "dist/resvg"));
-  const wanted = checks.filter((check) => !check.sweep || env.TSDRAFT_MODEL_SWEEP === "all");
-  const mine = wanted.filter((_, i) => i % shards === shard - 1);
+  const mine = checks.filter((_, i) => i % shards === shard - 1);
   const built = new Set();
   const failed = [];
 

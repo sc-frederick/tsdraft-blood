@@ -4,96 +4,61 @@
 namespace tsdraft
 
 priv fn lint_slot(path: str, i: u64, rule: str, at: LintAt, mut log: LintLog) {
-    if !log.irregular.contains(path) { return }
+    if !lint_has(log.irregular,path) { return }
     let location = LintAt { item:.Some(path.clone()), ..at.clone() }
-    lint_error(mut log,location,rule,model_slot(path,i))
+    lint_error(mut log,location,rule,"$path has no item at index $i. An array cannot have empty slots")
 }
 
-// What goes with the drawing: "irregular", the paths of its odd lists,
-// "version", "standard" and "discipline" as lint's options give them, and
-// "context", which lint_context reads for a usual drawing. "shared" says that
-// many places hold one of its lists, and "twice" that they hold one of its
-// records, whose problems are reported only where lint first meets it.
+// A gap in a required list makes the entity unreadable. Keep the
+// shape diagnostic on the entity, before any of its semantic checks.
+priv fn lint_sparse_geometry(n: std.json.DocNode, path: str, at: LintAt, mut log: LintLog) -> bool {
+    let kind = lint_str(n,"kind")
+    if kind != "polyline" && kind != "wipeout" && kind != "hatch" { return false }
+    let field = if kind == "hatch" { "loops" } else { "points" }
+    let name = "$path.$field"
+    let list = cad_field(n,field)
+    let first = log.diagnostics.len()
+    if kind == "hatch" {
+        let it = list.elems()
+        let j = 0u64
+        while it.next(list) is .Some(boundary) {
+            lint_slot("$name[$j].points",cad_count(boundary,"points"),"format",at,mut log)
+            j += 1
+        }
+    }
+    lint_slot(name,list.len(),"format",at,mut log)
+    if first == log.diagnostics.len() { return false }
+    // Other faults in the same entity can interleave with slot errors.
+    if !lint_input_good(n,.Entity) { log.complete = false; return true }
+    for i in first..log.diagnostics.len() { log.diagnostics[i].item = .Some(path.clone()) }
+    true
+}
+
 priv fn lint_arrays(input: [u8], mut out: [u8]) -> u32 {
     let end = 5 + std.bytes.load_u32_le(input,1).to_u64()
     if end >= input.len { return 0 }
-    let options = std.json.ParseOptions { max_depth: 96, surrogates:.Reject }
+    let options = std.json.ParseOptions { surrogates:.Reject }
     let meta = std.json.Doc.parse_bytes_with(input[5..end],options) ?? return 0
-    let given = meta.root()
-    let paths = given.get("irregular") ?? return 0
-    if !paths.is_array() { return 0 }
-    let irregular: std.BTreeSet<str> = std.BTreeSet.new()
+    let paths = meta.root().get("irregular") ?? return 0
+    if !paths.is_array() || paths.len() == 0 || paths.len() > 64 { return 0 }
+    let irregular: Vec<str> = []
     let it = paths.elems()
     while it.next(paths) is .Some(item) {
         let path = item.as_str() ?? return 0
-        let _ = irregular.insert(move path)
+        if path.len() > 128 { return 0 }
+        irregular.push(move path)
     }
     let doc = std.json.Doc.parse_bytes_with(input[end..input.len],options) ?? return 0
-    if !doc.root().is_object() {
-        let log = LintLog { diagnostics: [] }
-        lint_error(mut log,LintAt {},"format","The drawing $MODEL_PLAIN")
-        return export_bytes(lint_json(LintResult { complete: true, diagnostics: log.diagnostics }),mut out)
+    if !doc.root().is_object() { return 0 }
+    let result = lint_decoded(doc,false,.None,true,irregular)
+    if meta.root().get("standard") is .Some(s) {
+        // A standard needs a structurally readable drawing even when
+        // the plain rule pass can describe more malformed data.
+        let fast = ModelProblems { messages:[], remaining:0, probing:true }
+        model_validate(doc,mut fast)
+        if fast.overflow { return 0 }
+        result = lint_adopt(doc,s,sdk_string(meta.root(),"discipline"),move result) ?? return 0
     }
-    let result = lint_supplied(doc,given,move irregular) ?? return 0
     if !result.complete { return 0 }
-    export_bytes(lint_report_json(result,true),mut out)
-}
-
-priv fn lint_supplied(doc: std.json.Doc, given: std.json.DocNode, move irregular: std.BTreeSet<str>) -> LintResult fails { DrawingError } {
-    let version = cad_str(given,"version")
-    let context = given.get("context")
-    // A list read again costs at most a unit for a cell, which takes two bytes or more.
-    let shared = if cad_bool(given,"shared") { 2*doc.raw().len } else { 0u64 }
-    if cad_bool(given,"twice") {
-        let fast = ModelProblems { messages:[], remaining:0, probing:true, live:true }
-        model_validate(doc,mut fast)
-        if fast.overflow { return LintResult { complete: false, diagnostics: [] } }
-    }
-    let log = LintLog { unchecked: true, version: version.clone(), shared, diagnostics: [], irregular }
-    let result = lint_run(doc,false,context,move log)
-    if given.get("standard") is .Some(s) {
-        // Its rules read only the parts of the drawing that have the model's shape.
-        let fast = ModelProblems { messages:[], remaining:0, probing:true, live:true }
-        model_validate(doc,mut fast)
-        let discipline = sdk_string(given,"discipline")
-        let other = !version.is_empty() && version != cad_str(doc.root(),"dxf")
-        if !fast.overflow && !other {
-            lint_measurable(doc.root())?
-            result = lint_adopt(doc,s,discipline,move result,shared)?
-        } else {
-            let text = if fast.overflow { lint_kept_drawing(doc.root()) } else { standard_raw(doc.root()) }
-            if other {
-                let kept = std.json.Doc.parse(text) ?? fail drawing_error("Cannot read the drawing against a standard")
-                text = inspect_replace(kept.root(),"dxf",std.json.encode(version))
-            }
-            let kept = std.json.Doc.parse(text) ?? fail drawing_error("Cannot read the drawing against a standard")
-            lint_measurable(kept.root())?
-            result = lint_adopt(kept,s,discipline,move result,shared)?
-        }
-    }
-    if result.complete && context is .Some(root) && root.get("xrefs") is .Some(files) {
-        let log = LintLog { diagnostics: result.diagnostics }
-        lint_referenced(doc.root(),files,cad_bool(root,"identities"),mut log)?
-        return LintResult { complete: log.complete, diagnostics: log.diagnostics }
-    }
-    move result
-}
-
-// The sheets measure what they show, which holds no number that a file cannot.
-priv fn lint_measurable(root: std.json.DocNode) fails { DrawingError } {
-    if lint_open_number(root,0) { fail drawing_error("A number is too large to measure") }
-}
-
-priv fn lint_open_number(n: std.json.DocNode, depth: u64) -> bool {
-    if depth > 32 { return false }
-    if n.is_number() { return if model_f64(n) is .Some(x) { !(x.abs() < 1e100) } else { false } }
-    if n.is_array() {
-        let it = n.elems()
-        while it.next(n) is .Some(v) { if lint_open_number(v,depth+1) { return true } }
-    }
-    if n.is_object() {
-        let it = n.fields()
-        while it.next(n) is .Some(f) { if lint_open_number(f.value,depth+1) { return true } }
-    }
-    false
+    export_bytes(lint_json(result),mut out)
 }

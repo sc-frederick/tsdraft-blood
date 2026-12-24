@@ -35,6 +35,14 @@ or from the library's tests.
 | `toDXF`                |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
 | `toPDF`                |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
 
+`lint` and `lintDWG` leave most drawings with an odd value to TypeScript: one that JSON has no form
+for, such as a field set to `undefined`, a getter or an inherited field. The same goes for a long
+list that several places share, unless the drawing is small. TypeScript is quicker at those. Its
+linter stays for the builders and `lintEdit` anyway, so the lint lines in
+[fallbacks.txt](fallbacks.txt) stay too. TypeScript also gives a report again when it has an error
+and Blood could be wrong: about a record in two places, a number of 1e100 or more, or a view that
+looks empty.
+
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
 

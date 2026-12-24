@@ -258,13 +258,72 @@ function checkSharedLists(check, strict) {
   check(shared, { version: "R2018" }, "tsdraft_output");
   strict(shared);
 
-  // A long list read again costs work, which Blood counts by the size of the drawing.
+  // Preserve the live work budget for a costly repeated list.
   const points = Array.from({ length: 128 }, (_, i) => [i, 0]);
   const poly = { kind: "polyline", layer: "0", points, closed: false };
   const large = { ...drawing, entities: [poly, poly] };
-  check(large);
   const original = lintAPI(() => assert.fail("shared work must stay live"));
+  assert.deepEqual(original.lint(large), lint(large));
   assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
+}
+
+// Reports of Blood that TypeScript has to give, and one that a wrong match spoiled.
+function checkDoubtful(api) {
+  const layers = [{ name: "0", color: 7 }];
+  const line = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
+  const base = { format: 0, units: "in", dxf: "R2018", layers, entities: [line] };
+
+  function same(drawing, options) {
+    assert.deepEqual(api.lint(drawing, options), lint(drawing, options));
+    assert.deepEqual(api.lintDWG(drawing), lintDWG(drawing));
+    const json = JSON.stringify(drawing);
+    assert.deepEqual(api.lintJSON(json, options), lint(JSON.parse(json), options));
+    assert.deepEqual(api.lintDWGJSON(json), lintDWG(JSON.parse(json)));
+  }
+
+  // A broken record is reported once, however many places hold it.
+  const broken = { ...line, to: [1, "1"] };
+  same({ ...base, entities: [broken, broken] });
+  const list = [broken];
+  same({ ...base, blocks: ["A", "B"].map((name) => ({ name, base: [0, 0], entities: list })) });
+
+  // Nothing is measured past 1e100.
+  const view = { layer: "0", corner: [1, 1], width: 4, height: 4, center: [0, 0], ratio: 1 };
+  const layouts = [{ name: "S", paper: "ANSI B", entities: [], viewports: [{ ...view, id: "a" }] }];
+  const spline = { kind: "spline", layer: "0", degree: 1, knots: [0, 0, 1, 1], view: "b" };
+  spline.controlPoints = [
+    [0, 0],
+    [1e100, 0],
+  ];
+  same({ ...base, entities: [line, spline], layouts }, { standard: BUILT_IN_STANDARD });
+
+  // A view is not empty when nobody knows where the only entity is.
+  same({ ...base, entities: [{ kind: "wipeout", layer: "0" }], layouts });
+
+  // An xref with no name is not the title block of a standard, which has a block and no xref.
+  const block = { ...base, entities: [], blocks: [{ name: "B", base: [0, 0], entities: [line] }] };
+
+  const standard = defineStandard({
+    id: "titled",
+    version: "1",
+    paperUnits: "in",
+    minTextHeight: 0.05,
+    layers: { T: { color: 1 } },
+    textRoles: {},
+    titleBlocks: {
+      sheet: {
+        paper: "ANSI B",
+        block,
+        blockName: "B",
+        layer: "T",
+        drawingArea: [1, 1, 10, 10],
+        fields: {},
+      },
+    },
+    sheetFormats: { b: { paper: "ANSI B", titleBlock: "sheet" } },
+  });
+
+  same({ ...base, xrefs: [{ name: "", path: "a.dwg" }] }, { standard });
 }
 
 function checkLiveArrays(check) {
@@ -436,7 +495,7 @@ function checkExceptional(check) {
     [{ ...image, width: NaN, misspelled: undefined }, text],
   ]) {
     [entities[0], entities[1]] = pair;
-    check(drawing);
+    assert.deepEqual(fallback.lint(drawing), lint(drawing));
   }
 
   console.log("Matched " + (count + 1) + " exceptional live drawings directly in Blood.");
@@ -550,6 +609,7 @@ export function checkLintLive(call) {
   checkExceptional(check);
   checkLiveArrays(check);
   checkSharedLists(check, strict);
+  checkDoubtful(api);
   checkRings(check);
   checkLeaderScale(check);
 
@@ -572,7 +632,7 @@ export function checkLintLive(call) {
   check({ ...base, xrefs: [{ name: "Map", path: "a.dwg" }] }, { xrefs }, "tsdraft_output");
 
   // Omitting unknown keys, dictionary entries or bad coordinates could
-  // turn an invalid drawing into a valid one. Lint has a form for them, which no strict read takes.
+  // turn an invalid drawing into a valid one. Leave the live value intact.
   const original = lintAPI(() => assert.fail("not representable"));
   const sparse = { ...base, entities: new Array(1) };
   assert.deepEqual(decode(original.fromJSON, sparse), decode(fromJSON, sparse));
@@ -591,7 +651,7 @@ export function checkLintLive(call) {
     }),
     { ...base, layersExtra: undefined },
   ]) {
-    check(drawing);
+    assert.deepEqual(original.lint(drawing), lint(drawing));
     assert.deepEqual(decode(original.fromJSON, drawing), decode(fromJSON, drawing));
   }
 

@@ -51,7 +51,7 @@ const standard = new Set([
 const shaft = Symbol("shaft");
 const readItem = Symbol("read item with an optional handle");
 
-export const chargeAt = new Map([
+const chargeAt = new Map([
   // FREE in lint and SHARED in extents.
   ["points", 64],
   ["bulges", 64],

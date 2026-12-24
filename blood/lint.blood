@@ -20,8 +20,6 @@ pub struct LintDiagnostic {
     pub entity: Option<u64> = .None,
     pub id: Option<str> = .None,
     pub item: Option<str> = .None,
-    // Which definition of its block has the attribute's tag, where an earlier one has it too.
-    priv definition: Option<u64> = .None,
 }
 
 pub struct LintResult {
@@ -30,13 +28,12 @@ pub struct LintResult {
 }
 
 priv struct LintAt {
-    // Where a live entity is, to ask whether one of its lists has odd keys.
-    priv path: str = "",
+    priv odd_clip: bool = false,
+    priv odd_pixels: bool = false,
     priv prefix: str = "",
     priv field: str = "",
     priv name: str = "",
     priv attribute: Option<str> = .None,
-    priv definition: Option<u64> = .None,
     priv entity: Option<u64> = .None,
     priv viewport: Option<u64> = .None,
     priv id: Option<str> = .None,
@@ -49,15 +46,11 @@ priv const LINT_REPORT: u64 = 33554432
 
 priv struct LintLog {
     // Live arrays whose first missing index ends the supplied prefix.
-    priv irregular: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv irregular: Vec<str> = [],
     priv copies: Vec<LintCopy> = [],
     priv complete: bool = true,
     // Whether the drawing comes with no check of its shape before this one.
     priv unchecked: bool = false,
-    // The DXF version to check for, when it is not the drawing's own.
-    priv version: str = "",
-    // The most that a drawing whose lists many places share costs to read again, which JSON has lost.
-    priv shared: u64 = 0,
     priv diagnostics: Vec<LintDiagnostic>,
     // The bytes of report it may still hold.
     priv left: u64 = LINT_REPORT,
@@ -78,7 +71,7 @@ priv fn lint_report(mut log: LintLog, at: LintAt, rule: str, severity: str, prob
     }
     log.left -= cost
     let d = LintDiagnostic { rule: rule.clone(), severity: severity.clone(), message: move message,
-        entity: at.entity, viewport: at.viewport, id: at.id.clone(), item: at.item.clone(), attribute: at.attribute.clone(), definition: at.definition }
+        entity: at.entity, viewport: at.viewport, id: at.id.clone(), item: at.item.clone(), attribute: at.attribute.clone() }
     match at.field {
         "layer" => { d.layer = .Some(at.name.clone()) },
         "linetype" => { d.linetype = .Some(at.name.clone()) },
@@ -107,10 +100,7 @@ priv fn lint_property(mut out: str, key: str, value: Option<str>) {
 }
 
 /// Preserve absent fields and the JS diagnostic names on the wire.
-pub fn lint_json(result: LintResult) -> str { lint_report_json(result,false) }
-
-// A live report also says which definition a repeated tag is of, so the adapter can find its call.
-priv fn lint_report_json(result: LintResult, live: bool) -> str {
+pub fn lint_json(result: LintResult) -> str {
     let out = "["
     for d in result.diagnostics {
         if out.len() > 1 { out.push(",") }
@@ -129,7 +119,6 @@ priv fn lint_report_json(result: LintResult, live: bool) -> str {
         if d.entity is .Some(i) { out.push(",\"entity\":$i") }
         lint_property(mut out, "id", d.id)
         lint_property(mut out, "item", d.item)
-        if live && d.definition is .Some(i) { out.push(",\"definition\":$i") }
         out.push("}")
     }
     out.push("]")
@@ -155,15 +144,6 @@ priv struct LintIndex {
     priv ids: std.BTreeMap<str, u64>,
     priv bounds: Option<LintBox> = .None,
     priv uncertain: bool = false,
-    // Whether boxing model space throws in the reference, which then knows no box.
-    priv unboxed: bool = false,
-    // Whether a coordinate that is no number at all leaves that box without numbers.
-    priv spoiled: bool = false,
-    // Whether a block has an infinite place, which can keep the whole box from overlapping a view
-    // that a part of it overlaps.
-    priv endless: bool = false,
-    // Whether an entity that no box could be found for may reach further than the whole box does.
-    priv vague: bool = false,
     // What the boxes of the entities each block holds cost.
     priv extent_cost: Vec<u64>,
     priv tolls: Vec<LintToll> = [],
@@ -177,6 +157,8 @@ priv struct LintIndex {
     priv patterns: std.BTreeMap<str, LintPattern>,
     priv table_styles: std.BTreeMap<str, LintGridStyle>,
     priv marks: Vec<LintMark>,
+    priv has_leader_symbols: bool = false,
+    priv leader_radii: Vec<Option<f64>> = [],
     priv leader_blocks: Vec<LintLeaderBlock>,
     priv leader_scales: std.BTreeMap<str, f64>,
     priv dims: std.BTreeMap<str, LintDimStyle>,
@@ -240,7 +222,7 @@ priv fn lint_str(n: std.json.DocNode, field: str) -> str {
 
 priv fn lint_num(n: std.json.DocNode, field: str, fallback: f64) -> f64 {
     let .Some(value) = n.get(field) else { return fallback }
-    model_f64(value) ?? fallback
+    value.as_f64() ?? fallback
 }
 
 priv fn lint_bool(n: std.json.DocNode, field: str, fallback: bool) -> bool {
@@ -250,7 +232,7 @@ priv fn lint_bool(n: std.json.DocNode, field: str, fallback: bool) -> bool {
 
 priv fn lint_xy(n: std.json.DocNode, i: u64) -> f64 {
     let .Some(v) = n.at(i) else { return 0.0 }
-    model_f64(v) ?? 0.0
+    v.as_f64() ?? 0.0
 }
 
 priv fn lint_has(values: [str], name: str) -> bool {
@@ -264,7 +246,7 @@ priv fn lint_written(x: f64) -> f64 {
 }
 
 priv fn lint_size(x: f64) -> str {
-    if !(x > 0.0) { return RULE_POSITIVE }
+    if x <= 0.0 { return RULE_POSITIVE }
     if lint_written(x) == 0.0 { return RULE_ZERO }
     if x >= 1e100 { return RULE_LARGE }
     ""
@@ -286,20 +268,17 @@ pub fn lint_model(doc: std.json.Doc, r2018: bool = false) -> LintResult {
 
 // Private to the engine. decode_model already checked every field and list
 // in this exact immutable document, so the CLI can start with drawing rules.
-priv fn lint_decoded(doc: std.json.Doc, r2018: bool = false, context: Option<std.json.DocNode> = .None, unchecked: bool = false, move irregular: std.BTreeSet<str> = std.BTreeSet.new()) -> LintResult {
+priv fn lint_decoded(doc: std.json.Doc, r2018: bool = false, context: Option<std.json.DocNode> = .None, unchecked: bool = false, irregular: Vec<str> = []) -> LintResult {
     if doc.raw().len > DRAWING_BYTES { return LintResult { complete: false, diagnostics: [] } }
-    let log = LintLog { unchecked, diagnostics: [], irregular }
+    let log = LintLog { unchecked, diagnostics: [], irregular:irregular.clone() }
     lint_run(doc,r2018,context,move log)
 }
 
 priv fn lint_run(doc: std.json.Doc, r2018: bool, context: Option<std.json.DocNode>, move log: LintLog) -> LintResult {
     let root = doc.root()
     let most = walk_limit(root)
-    let version = if log.version.is_empty() { lint_str(root, "dxf") } else { log.version.clone() }
-    let index = LintIndex { most, budget: most, r12: !r2018 && version == "R12", units: lint_str(root, "units"),
+    let index = LintIndex { most, budget: most, r12: !r2018 && lint_str(root, "dxf") == "R12", units: lint_str(root, "units"),
         names: std.BTreeMap.new(), handles: std.BTreeMap.new(), blocks: [], bases: [], boxes: [], fit_bounds: [], definitions: [], style_factors: std.BTreeMap.new(), tags: [], ids: std.BTreeMap.new(), extent_cost: [], placed: [], edges: [], xrefs: [], patterns: std.BTreeMap.new(), table_styles: std.BTreeMap.new(), marks: [], leader_blocks: [], leader_scales: std.BTreeMap.new(), dims: std.BTreeMap.new() }
-    // The reference counts the items of a list that many blocks share once, and allows less work.
-    if log.shared > 0 { index.loose = log.shared + most - WALK_WORK }
     // A compact request's byte count cannot bound its extents work.
     if !log.copies.is_empty() { index.costly = true }
     if context is .Some(options) { lint_other_sheets(options, mut index, mut log) }
@@ -324,6 +303,6 @@ pub fn tsdraft_lint(data: [u8], mut out: [u8]) -> u32 {
     let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) ?? return 0
     let result = lint_model(doc)
     if !result.complete { return 0 }
-    let json = lint_report_json(result,true)
+    let json = lint_json(result)
     export_bytes(json, mut out)
 }

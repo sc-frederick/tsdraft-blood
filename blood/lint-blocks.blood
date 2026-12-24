@@ -10,7 +10,7 @@ priv fn rule_file_path(path: str, kind: str) -> str {
     if kind == "xref" && key.ends_with(".dxf") { return RULE_XREF_DXF }
     if kind == "xref" && key.ends_with(".") && !key.ends_with(".dwg.") { return RULE_XREF_DOT }
     let count: u64 = 0
-    for c in path.chars() { count += model_units(c) }
+    for c in path.chars() { count += if c > 65535 { 2 } else { 1 } }
     if count > 32000 { return if image { RULE_IMAGE_LENGTH } else if underlay { RULE_UNDERLAY_LENGTH } else { RULE_XREF_LENGTH } }
     for i in 0..key.len() {
         if key.byte(i) == 92 && i + 1 < key.len() && key.byte(i + 1) == 109 && r18_escape(key, i) {
@@ -56,9 +56,9 @@ priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex
             }
         }
     } else {
-        if n.get("base") is .Some(p) && (!log.unchecked || lint_pair(p)) {
-            if !lint_finite(p) { lint_error(mut log, at, "block", "its base point must be finite numbers") }
-            else if lint_far(p) { lint_error(mut log, at, "block", "its base point: $RULE_LARGE") }
+        if n.get("base") is .Some(p) && (!log.unchecked || model_tuple(p,2)) {
+            if lint_far(p) { lint_error(mut log, at, "block", "its base point: $RULE_LARGE") }
+            if lint_xy(p, 0).abs() > 1e30 || lint_xy(p, 1).abs() > 1e30 { index.names.insert("unsafe/${k.key}", "") }
         }
         let id = index.blocks.len()
         index.ids.insert("block/${k.key}", id)
@@ -68,7 +68,6 @@ priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex
         index.edges.push([])
         index.extent_cost.push(0)
         index.bases.push(lint_point(n, "base"))
-        if lint_infinite(n,"base") { index.endless = true }
         let toll = LintToll {}
         let definitions: Vec<LintAttribute> = []
         let tags: Vec<str> = []
@@ -108,14 +107,18 @@ priv fn lint_block(n: std.json.DocNode, i: u64, xref: bool, mut index: LintIndex
                     factors = LintPoint { x: 1.0, y: 0.0 }
                     if def.get("width").is_some() { wrap = .Some(lint_written(lint_num(def, "width", 0.0))) }
                 }
-                if lint_infinite(def,"at") { index.endless = true }
+                if lint_num(def, "rotation", 0.0).abs() > 1e8 ||
+                    lint_hypot(lint_point(def, "at")) > 1e30 || h > 1e30 || factors.x.abs() > 1e10 || factors.y.abs() > 85.0 {
+                    index.names.insert("unsafe/${k.key}", "")
+                }
                 let point = lint_point(def,"at")
                 let rotation = lint_num(def,"rotation",0.0)
                 if lint_size(h).is_empty() && point.x.abs() < 1e100 && point.y.abs() < 1e100 && rotation.abs() < 1e100 {
+                    let near = factors.y.abs() <= 85.0
                     let (sin,cos) = geometry_sin_cos(lint_written(rotation)*std.f64.PI/180.0)
                     definitions.push(LintAttribute { lookup: lint_units16(tag)/256, reads: value/32, tag: move tag, wrap, height: lint_written(h),
-                        width: factors.x, point: LintPoint { x: lint_written(point.x), y: lint_written(point.y) },
-                        sin, cos, slant: js_tan(factors.y*std.f64.PI/180.0) })
+                        width: factors.x, point: LintPoint { x: lint_written(point.x), y: lint_written(point.y) }, near,
+                        sin, cos, slant: if near { js_tan(factors.y*std.f64.PI/180.0) } else { 0.0 } })
                 }
             }
         }
@@ -159,7 +162,6 @@ priv fn lint_attributes(n: std.json.DocNode, name: str, source: u64, mut index: 
         if again > 0 && !lint_spend(mut index, again, LintAt { field: "block", prefix: "the attribute $shown of block $block: " }, mut log) { continue }
         let at = LintAt { field: "block", name: name.clone(), attribute: .Some(tag.clone()), prefix: "Block $block, attribute $shown: " }
         if !named { at.attribute = .None }
-        else if tags.contains(tag) { at.definition = .Some(i) }
         let problem = if !named { "An attribute's tag must be a string" }
             else { rule_attribute_tag(tag) }
         if !problem.is_empty() { lint_error(mut log, at, "attribute", problem) }
@@ -192,15 +194,14 @@ priv fn lint_attributes(n: std.json.DocNode, name: str, source: u64, mut index: 
                 lint_error(mut log,at,"paragraph","its value: A paragraph's value must be a string")
             } else { lint_attribute_paragraph(lint_str(def, "value"), "its value", shx, at, mut log) }
             if def.get("width").is_some() {
-                let width = lint_num(def, "width", 0.0)
-                let problem = if width.is_finite() { lint_size(width) } else { "This value must be finite" }
+                let problem = lint_size(lint_num(def, "width", 0.0))
                 if !problem.is_empty() { lint_error(mut log, at, "geometry", "width: $problem") }
             }
             if def.get("align").is_some() { lint_error(mut log, at, "text-align", rule_choice("pAlign", lint_str(def,"align"))) }
             if def.get("valign").is_some() { lint_error(mut log, at, "text-align", rule_choice("pValign", lint_str(def,"valign"))) }
             lint_error(mut log, at, "paragraph", lint_option(def,"lineSpacingStyle"))
             let spacing = lint_num(def, "lineSpacing", 1.0)
-            if !(spacing >= 0.25 && spacing <= 4.0) { lint_error(mut log, at, "paragraph", RULE_SPACING) }
+            if spacing < 0.25 || spacing > 4.0 { lint_error(mut log, at, "paragraph", RULE_SPACING) }
         }
         lint_justify(def, at, paragraph, index, mut log)
         if log.unchecked && index.ids.contains("mark-definition/$source/$i") {
@@ -270,7 +271,7 @@ priv fn lint_insert(n: std.json.DocNode, at: LintAt, parent: Option<u64>, named:
                 if cost > 0 && !lint_spend(mut index, cost, at, mut log) { clean = false; break }
                 sized = turned || (sized && lint_sized_alike(index.definitions[id][i - 1],index.definitions[id][i]))
                 if sized && lint_put(index.definitions[id][i],matrix) { continue }
-                let problem = lint_placed(index.definitions[id][i], matrix)
+                let problem = lint_placed(index.definitions[id][i], matrix, mut log)
                 sized = log.complete && problem.is_empty()
                 clean = clean && sized
                 lint_error(mut log, at, "geometry", problem)
@@ -421,12 +422,13 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
                 lint_entities(b, "block", name, .Some(id), mut index, mut log)
                 let bound: Option<LintFitBounds> = if index.stopped.is_empty() { lint_fit_bound(b, id, index, mut log) } else { .None }
                 index.fit_bounds.push(bound)
-                if index.spoiled || lint_endless(index.bounds) || lint_far_text(b) { index.endless = true }
+                if index.has_leader_symbols {
+                    let radius = lint_leader_radius(b,id,index,mut log)
+                    index.leader_radii.push(radius)
+                }
                 index.boxes.push(index.bounds)
                 index.bounds = .None
                 index.uncertain = false
-                index.spoiled = false
-                index.unboxed = false
             }
             i += 1
         }
@@ -439,7 +441,7 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
         lint_entities(root, "", "", .None, mut index, mut log)
         // A sparse model still has positive length. As for a nonempty
         // list of empty inserts, its viewports see the unit box.
-        if log.irregular.contains("entities") && cad_count(root,"entities") == 0 {
+        if lint_has(log.irregular,"entities") && cad_count(root,"entities") == 0 {
             index.bounds = .Some(LintBox { low:LintPoint { x:0.0, y:0.0 }, high:LintPoint { x:1.0, y:1.0 } })
         }
     }
@@ -448,7 +450,7 @@ priv fn lint_spaces(root: std.json.DocNode, mut index: LintIndex, mut log: LintL
         if root.get("layouts") is .Some(list) { lint_layouts(root, list, mut index, mut log) }
     }
     lint_slot("layouts",cad_count(root,"layouts"),"layout",LintAt {},mut log)
-    lint_fitted(root, index, mut log) catch { DrawingError { .. } => { log.complete = false } }
+    lint_fitted(root, index.fittings, mut log) catch { DrawingError { .. } => { log.complete = false } }
     if !log.complete { return }
     lint_boxed(root, mut index, mut log)
     if !log.complete || !index.stopped.is_empty() { return }
@@ -468,6 +470,7 @@ priv struct LintAttribute {
     priv height: f64,
     // The width factor of its style, and its turn and its slant.
     priv width: f64,
+    priv near: bool,
     priv sin: f64,
     priv cos: f64,
     priv slant: f64,
@@ -556,7 +559,7 @@ priv struct LintTurn {
 
 /// Whether two attributes come out the same size and slant from any insert.
 priv fn lint_sized_alike(a: LintAttribute, b: LintAttribute) -> bool {
-    a.sin == b.sin && a.cos == b.cos && a.slant == b.slant && a.width == b.width &&
+    a.near == b.near && a.sin == b.sin && a.cos == b.cos && a.slant == b.slant && a.width == b.width &&
         a.height == b.height && a.wrap == b.wrap
 }
 
@@ -569,13 +572,14 @@ priv fn lint_put(def: LintAttribute, m: CadMatrix) -> bool {
 
 priv fn lint_scaled(def: LintAttribute) -> str { "its scale makes the attribute ${std.json.encode(def.tag)}" }
 
-priv fn lint_placed(def: LintAttribute, m: CadMatrix) -> str {
+priv fn lint_placed(def: LintAttribute, m: CadMatrix, mut log: LintLog) -> str {
     let x = m.a*def.point.x+m.c*def.point.y+m.x
     let y = m.b*def.point.x+m.d*def.point.y+m.y
     if !x.is_finite() || !y.is_finite() { return "it puts the attribute ${std.json.encode(def.tag)} at no point" }
     if x.abs() >= 1e100 || y.abs() >= 1e100 {
         return "it puts the attribute ${std.json.encode(def.tag)} at ${model_number(x)}, ${model_number(y)}. $RULE_LARGE"
     }
+    if !def.near { log.complete = false; return "" }
     let sin = def.sin
     let cos = def.cos
     let slant = def.slant

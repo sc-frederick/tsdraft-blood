@@ -1,4 +1,4 @@
-import { isFunction, isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
+import { isObjectOrArray, isPlainRecord, isString } from "../src/guards.ts";
 import { base64, base64Length } from "../src/raster.ts";
 import { isProxy, plainBytes } from "./dwg-snapshot.mjs";
 
@@ -177,11 +177,12 @@ function repeatsLists(files) {
 }
 
 export function lintContext(options, drawing) {
-  // Any other value without fields asks for nothing either.
-  if (!isObjectOrArray(options) && !isFunction(options)) return {};
+  if (options === undefined) return {};
 
   try {
     if (isProxy?.(options) || !isPlainRecord(options)) return;
+
+    if (Object.keys(options).some((key) => !supported.has(key))) return;
 
     for (const key of supported) if (key in options && !Object.hasOwn(options, key)) return;
     const { standard, version, xrefs, shx, sheets } = options;
