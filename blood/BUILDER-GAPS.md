@@ -86,30 +86,86 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of TypeScript's 661 recorded tests outside `bounded`, 632 replay with every answer the same and 6 are
-tested by hand. 17 are [not ported](reference/DROPPED.md#2-drawing-tests), as most hold values only
-JavaScript has. No builder call differs in the other 6, by case in
-[DRAWING-TESTS.md](reference/DRAWING-TESTS.md):
-
-| Tests | What they need | Whose |
-| --- | --- | --- |
-| `images/05`, `pdf/03`, `pdf/04`, `pdf/05`, `pdf/12`, `pdf-links/09` | The words of `toPDF` and `svgToPDF` for a picture that was changed by hand. Both refuse it. TypeScript says what is wrong with the element, and Blood shows where the element starts | drawing-tests |
-
-14 of the 37 tests in `bounded` fail too: 05, 06, 09, 12, 13, 14, 16, 17, 18, 19, 22, 26, 27 and 31. They are
-drawing-tests' as well, and hold how much work `extents`, `lint`, `inspectText` and `toSVG` do on drawings
-with cycles, unknown names or millions of repeats. `bounded/31` runs for more than 5 minutes in a debug build.
+[DRAWING-TESTS.md](reference/DRAWING-TESTS.md) lists each recorded test of TypeScript's library: how many replay
+with every answer the same, which are written by hand and which aren't ported, with the reason. No builder call
+differs in any of them.
 
 These differ by design, and the replay allows for them:
 
 | Difference | Why |
 | --- | --- |
 | A linetype or text style written whole in another call's options | Blood defines it first, by name, in a call of its own |
-| `centered: false` on a gradient isn't written | It is the default, and in Blood leaving an option out is the same. The drawing is the same |
+| A layer call with an option says `off`, `frozen`, `locked` and `plot` too | [Below](#options-written-at-their-defaults) |
 | Unknown options and wrong types have no refusal | The compiler refuses them, at their line |
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
 | A view of another drawing is told by the line that started that drawing | TypeScript compares objects. Two drawings started by one line, as in a loop, are not told apart |
 | `lint` runs before a drawing is plotted, drawn or inspected | A drawing with an error is refused with that error, where TypeScript's functions drew it |
 | A picture of many inserts of long splines is refused, where TypeScript draws it | Each insert of a spline counts by the spline's length. 3,000 inserts of a block of 40 dashed splines, each through 2,000 points, are refused in under 4 seconds with the insert it stopped at and what to do: `Draw a part of it with view, or insert the block fewer times`. TypeScript writes 324 MB |
+
+## Options written at their defaults
+
+In TypeScript an option that is left out is `undefined`, so `off: false` is told from no `off`. In Blood both give the
+callee `false`: an options struct holds only values, its fields' defaults must be constants, `Option<bool>` takes no plain
+`false`, and there are no trait objects. A parameter's own default can differ from its struct's, which tells a call without
+options from one with any, and no more.
+
+So each option whose default is a value that somebody could write was checked: 84 names in 184 places, in every options
+struct of `builder*.blood`. TypeScript drew each twice, with the value written and with the option left out, and the two
+drawings, DXF files and pictures were compared. For `nearest`, `on_path`, `turn`, `try_longer_reaches` and `setbacks` its code
+was read instead. [builder-given_tests.blood](builder-given_tests.blood) writes the ones that differ as a person would.
+
+Fixed, since writing the value should do something else:
+
+| Option | Written | Before | Now |
+| --- | --- | --- | --- |
+| `centered` of a gradient | `false` | Ignored | Moves the gradient, as in TypeScript. The default is true |
+| `off`, `frozen`, `locked`, `plot` of a layer | `false`, or `true` for `plot` | Ignored without `reset: true` | Works, and `reset` is gone. See below |
+| `frame` of a leader | `false` | Ignored, so a style's frame stayed | `frame: "on"` or `"off"`. `true` and `false` don't compile, and `no_frame` is gone |
+| `mask` of a leader | `false` | Ignored | The same drawing as without it, so `no_mask` is gone |
+| `bulges` of `polyline`, `hatch` and `outline`, `widths` | `[]` | Ignored | Refused in TypeScript's words |
+| `clip` of `image` and `underlay` | `[]` | Drew the whole of it | Refused in TypeScript's words |
+| `knots`, `weights` | `[]` | Ignored | Refused in TypeScript's words |
+| `columns` of a paragraph | `[]` | Ignored | Refused in TypeScript's words |
+| `header`, `header_cells`, `row_heights` of a table | `[]` | Ignored | Refused in TypeScript's words |
+| `far_shafts` | `[]` | Ignored | Refused in TypeScript's words, as `to_far_side` was |
+| `layouts` of `to_pdf` | `[]` | Plotted every sheet | Refused: `There is no layout to plot` |
+| `discipline` of `standard.drawing` | `""` | Ignored | Refused in TypeScript's words |
+| `ratio` of `draw_callouts` | `0.0` | Took the edit's ratio | Refused in TypeScript's words |
+
+A layer call can't say which of its options were written, so a call with any option says all four states. `d.on("A",
+color: 4)` on a layer that is off switches it on, where TypeScript leaves it off. Write `d.on("A", color: 4, off: true)` to
+keep it. A call without options changes nothing, as in TypeScript. An edit refuses such a call on a layer of the file
+that is off, as it refuses any change to one.
+
+Still different, and Blood can't tell:
+
+| Option | Written | What happens |
+| --- | --- | --- |
+| `crossed` with a named `pattern` | `false` | Drawn. TypeScript refuses `crossed` with a name, whatever its value |
+| `plot` of a standard's layer | `true` | Drawn as the standard says. TypeScript refuses `plot` there |
+| `color` of a layer | `BY_LAYER` | Keeps the layer's color. TypeScript refuses `"ByLayer"` there |
+| `row_heights` | `0.0` for a row | As tall as its text, which is TypeScript's `null`. TypeScript refuses 0 |
+| `centered`, `crossed`, `point_circle`, `point_square`, `mask` of a leader, `attributes` of `leader_block`, `dashes` | Their defaults | The same drawing, DXF and picture. TypeScript's JSON also holds the field |
+
+The same drawing in TypeScript, given or left out, so nothing to fix:
+
+- **True or false:** `closed`, `linetype_generation`, `invert_clip`, `transparent`, `monochrome`, `on`, `mask` of a paragraph, `text_mask`,
+  `frame` of a leader style, `attach`, `nearest`, `on_path`, `try_longer_reaches`, `draw_no_plot`, `plot_transparency`,
+  `check_leader_tips`, `check_text_size` and `warn_on_screening`.
+- **Numbers:** `linetype_scale` 1.0, `inside` 0.0, `degree` 3.0, `rotation` 0.0 of a text, a paragraph and an attribute, `width_factor` 1.0,
+  `oblique_angle` 0.0 and `stroke_width` 1.0.
+- **Text:** `units` `"in"`, `dxf` `"R2018"`, `along` `"x"`, `kind` `"text"`, `linetype` `"ByLayer"`, and `value` and `description` `""`.
+- **Points:** `base` of a block and of a pattern line, and `origin` of an ordinate dimension, at `ORIGIN`.
+- **Constants:** `color` and `transparency` `BY_LAYER`, and `lineweight` `LINEWEIGHT_BY_LAYER`, of an entity.
+- **Choices:** `turn` `.Either`, `mode` `.Multileader` and `version` `.Original`.
+- **Lists:** `marks`, `linetypes`, `fields`, `attributes` of an insert, `sheets`, `leader_layers`, `setbacks`, `shx`, `xrefs`, `page_sizes`, and a table's `rows` and `cells`. The `title`,
+  `header` and `data` of a table style are the same as `CellStyle {}`. A leader with `to_all: []` or `shafts: []` and no `to` is refused in TypeScript's words.
+
+`image_frame`, `wipeout_frame`, `underlay_frame`, `by_name_only`, `file`, `compress`, `render` and `title_cell` are Blood's own
+options, and their defaults are what the value says.
+
+Every other option starts as `UNSET`, `UNSET_TEXT`, `UNSET_POINT`, `UNSET_COUNT`, `UNSET_RGB`, `NO_VIEW` or `.None`, which nobody
+writes as a value, so 0.0, `""` and `(0.0, 0.0)` are taken as given.
 
 ## From writing the examples (track 7)
 

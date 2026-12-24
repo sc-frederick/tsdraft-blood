@@ -37,32 +37,54 @@ priv fn job_prove(req: JobRequest, mut job: JobBundle, mut out: JobOutput, mut w
     dx_array(results)
 }
 
+// Each refused edit has its own reason, which the report gives in place of this.
+priv const JOB_REFUSED: str = "The edits were refused"
+
+priv fn job_state(req: JobRequest, root: std.os.DirFd) -> JobUpdate
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError,std.os.Errno } {
+    if !req.update { return JobUpdate { id:job_id(root)? } }
+    let dir = pm_directory(root,req.out)?
+    defer std.os.DirFd.close_quiet(move dir)
+    ju_start(dir)?
+}
+
 priv fn job_render(mut req: JobRequest, root: std.os.DirFd, mut job: JobBundle) -> str
     needs { std.sys.Env, std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc,JobRename } fails { DrawingError,std.sys.IoError,std.os.Errno } {
-    let state = if req.update {
-        let dir = pm_directory(root,req.out)?
-        defer std.os.DirFd.close_quiet(move dir)
-        ju_start(dir)?
-    } else { JobUpdate { id:job_id(root)? } }
-    for i in 0..req.inputs.len() {
-        job.placements.attempt = .Some(job.edits.len())
-        job_start(req,req.inputs[i],mut job)?
-        req.started += std.mem.replace(mut job.compiled,0)
-    }
-    job.placements.attempt = .None
+    let state = job_state(req,root)?
+    for i in 0..req.inputs.len() { job_begin(mut req,i,mut job)? }
+    if !job.refusals.is_empty() && (req.in_place || job.edits.is_empty()) { fail drawing_error(JOB_REFUSED) }
     write_infer(mut req,mut job)?
     let watched = std.mem.replace(mut job.watched,DevFiles {})
     let fonts = if job.repaths { CliProjectFonts {} } else { job_fonts(req,job)? }
     dev_files_include(mut watched,std.mem.replace(mut fonts.sources,DevFiles {}))?
+    if req.cli && req.update && !req.in_place {
+        job.watched = std.mem.replace(mut watched,DevFiles {})
+        let held = job.refusals.len()
+        job_guard(req,root,mut job)?
+        watched = std.mem.replace(mut job.watched,DevFiles {})
+        if job.refusals.len() > held { job_settle(req,mut job)? }
+        if job.edits.is_empty() { fail drawing_error(JOB_REFUSED) }
+    }
     let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the installed renderer")
     let out = JobOutput { folder,fonts,remaining:job.output_left }
-    if req.update || req.in_place { ju_sheets(job,mut state) }
-    if req.update {
-        let dir = pm_directory(root,req.out)?
-        defer std.os.DirFd.close_quiet(move dir)
-        ju_reserve(req,root,dir,mut state,mut out.taken)?
+    let rows = ""
+    loop {
+        if req.update || req.in_place { ju_sheets(job,mut state) }
+        if req.update {
+            let dir = pm_directory(root,req.out)?
+            defer std.os.DirFd.close_quiet(move dir)
+            ju_reserve(req,root,dir,mut state,mut out.taken)?
+        }
+        if !req.cli { rows = job_prove(req,mut job,mut out,mut watched)?; break }
+        let held = job.refusals.len()
+        let made = job_prove_each(req,mut job,mut out,mut watched)?
+        if job.refusals.len() == held { rows = write_rows(req,job,"",made); break }
+        job_settle(req,mut job)?
+        if req.in_place || job.edits.is_empty() { fail drawing_error(JOB_REFUSED) }
+        // The refused copy may have been drawn as an xref of the others.
+        out = JobOutput { folder:out.folder.clone(),fonts:std.mem.replace(mut out.fonts,CliProjectFonts {}),remaining:job.output_left }
+        state = job_state(req,root)?
     }
-    let rows = job_prove(req,mut job,mut out,mut watched)?
     out.remaining += 2*PLOT_LIMIT-job.output_left
     let copies = std.mem.replace(mut job.copies,[])
     if req.in_place {

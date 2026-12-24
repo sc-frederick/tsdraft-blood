@@ -131,20 +131,23 @@ to a standard defines none: its texts name roles.
 
 ## d.layer(name)
 
-Defines a layer, or changes one. Options left out keep the values the layer has. `wall` and `WALL` are
-one layer, as in CAD, and keep the first spelling. To a standard, `name` is a layer of the
-standard, and only `off`, `frozen` and `locked` can be given.
+Defines a layer, or changes one. `wall` and `WALL` are one layer, as in CAD, and keep the first
+spelling. To a standard, `name` is a layer of the standard, and only `off`, `frozen` and `locked`
+can be given.
+
+A call without options changes nothing. A call with any option keeps the color, linetype and lineweight it
+leaves out, and says all of `off`, `frozen`, `locked` and `plot`: those left out get their defaults. To
+add a color to a layer that is off, give both: `d.layer("SURVEY", color: 4, off: true)`.
 
 | Option | Meaning |
 | --- | --- |
 | `color` | 1 to 255 in CAD's color index. |
 | `linetype` | Defaults to `"Continuous"`. R2018 only. |
 | `lineweight` | In millimeters. Defaults to `LINEWEIGHT_DEFAULT`, which is 0.25 mm. R2018 only. |
-| `off` | Hides the layer. R2018 only. |
+| `off` | True to hide the layer, false to show it again. R2018 only. |
 | `frozen` | Hides it and leaves it out of regeneration. Layer `0` can't be. R2018 only. |
 | `locked` | Keeps its entities from being edited in CAD. R2018 only. |
 | `plot` | False for a layer that doesn't plot. R2018 only. |
-| `reset` | True to give the options left out their defaults, in place of the values the layer has. |
 
 ## d.on(name) { d => ... }
 
@@ -329,7 +332,7 @@ d.hatch_loops([
 | `rgb1` | The gradient's first color, as `(red, green, blue)`. |
 | `rgb2` | Its second color. |
 | `tint` | In place of a second color, how light the first becomes, from 0.0 to 1.0. |
-| `centered` | True to center the gradient. |
+| `centered` | False to move the gradient toward a corner. Defaults to true. |
 
 ## d.hatch_loops(loops)
 
@@ -672,10 +675,8 @@ A note joined by an arrow to each thing it names. A line feed in `text` starts a
 | `arrow_size` | In place of its style's. |
 | `landing` | In place of its style's. |
 | `gap` | In place of its style's. |
-| `frame` | True for a frame around the note. |
-| `no_frame` | True for none, where its style has one. |
+| `frame` | `"on"` or `"off"` for a frame around the note. Defaults to its style's. |
 | `mask` | True to hide what is behind the note. |
-| `no_mask` | True for no mask. |
 | `mask_color` | A color index for the mask. |
 | `mask_offset` | How far the mask reaches, in text heights. |
 

@@ -108,6 +108,18 @@ the whole error text, and the large values among them. [pack.mjs](library-tests/
 /tmp/library-check drawn leaders/08
 ```
 
+The replay writes each call as Blood writes it, and compares the whole answer. It takes nothing out of either
+to make them agree but these:
+
+- `color` and `transparency` of a table, which can only be `"ByLayer"`, and `flags` of a hatch's outline, which
+  TypeScript doesn't read. Blood has neither option.
+- The hash of the source in `editDrawing` where the test gave `""`. Blood always fills it in.
+- The standard in an edit, the handle and the engine's own marks on an entity of `pictureDrawing`, and a run's font
+  file in `layoutParagraph`. TypeScript keeps the first two beside the answer, and Blood names a font by its family.
+- The last digits of `extents.extents` and `polylines.polylineBands`, inner functions, to 1 part in 10,000,000,000.
+
+Any other difference is in `by-hand.json`, by the number of its call, with the reason.
+
 TypeScript gave 372 of these calls a time limit. `tsdraft.library_speed.main` holds each to it, one at a
 time, and also the drawings in [speed-cases.blood](../speed-cases.blood) and the shape sweep. It has to be
 a release build:

@@ -82,16 +82,23 @@ priv fn write_options(args: [str]) -> JobRequest
 }
 
 priv fn write_infer(mut req: JobRequest, mut job: JobBundle) fails { DrawingError } {
-    if !req.infer { return }
+    if !req.infer || req.placed { return }
     let base = ""
     for item in job.edits { base = write_common(base,item.source)? }
     for host in job.hosts { base = write_common(base,host.path)? }
     if !job.current.is_empty() { base = write_common(base,job.current)? }
+    // The refused files share the root too, unless that would leave the others without one.
+    for held in job.refusals {
+        if held.source.is_empty() { continue }
+        let wide = write_common(base,held.source)?
+        if wide != "/" { base = move wide }
+    }
     if base=="/" || base.is_empty() { fail drawing_error("Expected a common project directory for the drawings") }
     req.project = write_common(req.project,base)?
     if req.project=="/" { req.project = base.clone() }
     req.root = move base
     for item in mut job.edits { item.relative = std.path.relative(req.root,item.source) }
+    req.placed = true
 }
 
 priv fn write_refused_path(req: JobRequest, source: str, mut row: DxJson) {
@@ -100,26 +107,55 @@ priv fn write_refused_path(req: JobRequest, source: str, mut row: DxJson) {
     else if pm_inside(req.root,source) { row.text("copy",std.path.join(req.out,std.path.relative(req.root,source))) }
 }
 
-priv fn write_refusals(req: JobRequest, job: JobBundle, why: str) -> str needs { std.sys.Clock } {
+// What held back an edit that passed, in a write that is every file or none.
+priv fn write_held(req: JobRequest, job: JobBundle) -> str {
+    if !job.refusals.is_empty() {
+        let first = job.refusals[0]
+        return "${if first.source.is_empty() { req.inputs[first.input].entry } else { first.source }} ${if first.sheets { "failed the check sheets" } else { "was refused" }}"
+    }
+    if job.placements.attempt is .Some(k) { return "${job.edits[k].source} was refused" }
+    ""
+}
+
+/// A row for each file named, in their order: what was written, or why it was not. `why` is what
+/// stopped the edits that weren't refused.
+priv fn write_rows(req: JobRequest, job: JobBundle, why: str, done: Vec<(u64,str)>) -> str needs { std.sys.Clock } {
     let rows: Vec<str> = []
+    let held = write_held(req,job)
     for i in 0..req.inputs.len() {
+        let made = ""
+        for (input,text) in done { if input == i { made = text.clone() } }
+        if !made.is_empty() { rows.push(move made); continue }
         let row = DxJson {}
         row.text("edit",req.inputs[i].entry)
-        if i<job.edits.len() { write_refused_path(req,job.edits[i].source,mut row) }
-        else if i==job.edits.len() && !job.current.is_empty() { write_refused_path(req,job.current,mut row) }
+        let reason = why.clone()
+        let source = if i == job.next { job.current.clone() } else { "" }
+        let details = ""
+        let blocked = req.in_place && !held.is_empty()
+        for k in 0..job.edits.len() {
+            if job.edits[k].input != i { continue }
+            source = job.edits[k].source.clone()
+            if job.refusals.is_empty() && job.placements.attempt == .Some(k) { blocked = false }
+        }
+        if job_refusal(job,i) is .Some(at) {
+            source = job.refusals[at].source.clone()
+            reason = job.refusals[at].why.clone()
+            details = job.refusals[at].details.clone()
+            blocked = false
+        }
+        if !source.is_empty() { write_refused_path(req,source,mut row) }
         row.flag("written",false)
         row.put("warnings","[]")
-        // An edit that never got ready is the one at fault. Later, any may be.
-        let bad = job.placements.attempt ?? if job.edits.len() < req.inputs.len() { job.edits.len() } else { i }
-        if bad!=i {
-            row.text("reason","Another file of the job was not written")
+        if blocked {
+            row.text("reason","$held, and a write in place writes every file of its job or none")
             row.text("refusedBy","job")
         } else {
-            row.text("reason",why)
-            if !job.refused.is_empty() { row.put("diagnostics",job.refused) }
-            if why.contains("changed after") { row.text("refusedBy","sha256") }
-            else if why.contains("CAD program has it open") { row.text("refusedBy","lock") }
-            else if req.in_place { row.text("refusedBy","path") }
+            row.text("reason",reason)
+            if !details.is_empty() { row.put("diagnostics",details) }
+            if reason.contains("changed after") { row.text("refusedBy","sha256") }
+            else if reason.contains("CAD program has it open") { row.text("refusedBy","lock") }
+            // An edit file that gives no source has failed by itself, not by any path.
+            else if req.in_place && details.is_empty() && (!source.is_empty() || job.refusals.is_empty()) && !reason.starts_with("The written file failed") { row.text("refusedBy","path") }
         }
         row.num("ms",render_elapsed(req.started).floor())
         rows.push(row.json())
@@ -151,7 +187,7 @@ priv fn write_command(args: [str]) -> u8
     }
     let rows = if ok { move reason } else {
         let _ = try write_infer(mut req,mut job)
-        write_refusals(req,job,reason)
+        write_rows(req,job,reason,[])
     }
     let response = DxJson {}
     response.text("root",req.root)
@@ -159,5 +195,5 @@ priv fn write_command(args: [str]) -> u8
     if req.in_place { response.flag("inPlace",true) }
     response.put("files",rows)
     let text = std.json.format_pretty(response.json()) ?? response.json()
-    command_answer(text,if ok { 0u8 } else { 2u8 })
+    command_answer(text,if ok && job.refusals.is_empty() { 0u8 } else { 2u8 })
 }
