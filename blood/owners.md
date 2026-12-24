@@ -176,9 +176,15 @@ Wasm, measured 2026-12-24:
 `inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
 share its snapshot of the drawing.
 
-A drawing with fewer than about 400 entities, counting the model again in each viewport, stays in
-TypeScript for `lint`, `toDXF` and the command's checks and pictures. See [small.mjs](small.mjs).
-Loading Blood takes longer than all of those together.
+Blood packs the drawing's JSON for these steps, which takes longer than TypeScript's checks of plain
+lines and texts. It wins that back where viewports draw the model many times, 25 times in the permit
+set. So TypeScript does `lint`, `toDXF` and the command's checks and pictures for these drawings. See
+[quickest.mjs](quickest.mjs):
+
+- One with fewer than about 400 entities, counting the model again in each viewport. Loading Blood
+  takes longer than all of the steps together.
+- One that its viewports draw no more than 8 times over.
+- One whose JSON is over 16 MB, about 240,000 lines, which Blood declines after packing it.
 
 ## TypeScript, small answers
 

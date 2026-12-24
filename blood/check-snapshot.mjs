@@ -12,6 +12,7 @@ import { DrawingError } from "../src/lint.ts";
 import { createAdapters } from "./engine.mjs";
 import { measuredStyle } from "./measured-style.mjs";
 import * as current from "./dwg-snapshot.mjs";
+import { forTypeScript, quickest } from "./quickest.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
 let compared = 0;
@@ -117,6 +118,63 @@ assert.throws(
   () => engine.toDXF(drawing),
   (error) => error instanceof DrawingError && capped(error.diagnostics).length === 1,
 );
+
+// The package gives Blood a drawing that viewports draw many times over, unless it is over the
+// limit, and TypeScript the rest. It decides that without packing one or running its code.
+const texts = (length, views) => ({
+  ...drawing,
+  entities: Array.from({ length: 12_000 }, (_, i) => ({
+    kind: "text",
+    layer: "0",
+    at: [i, 0],
+    value: "x".repeat(length),
+  })),
+  blocks: [],
+  layouts: Array.from({ length: views }, (_, k) => ({
+    name: `L${k}`,
+    entities: [],
+    viewports: [{}],
+  })),
+  xrefs: [],
+});
+
+const [once, often, over] = [texts(1, 8), texts(1000, 9), texts(1500, 9)];
+
+assert.ok(current.drawingBytes(often, omit));
+
+assert.equal(current.drawingBytes(over, omit), undefined);
+
+assert.deepEqual([once, often, over].map(forTypeScript), [true, false, true]);
+
+const sheets = { ...once, entities: [], layouts: often.layouts };
+
+assert.equal(forTypeScript(sheets), true);
+
+assert.equal(forTypeScript({ ...sheets, xrefs: [{}] }), false);
+
+const guarded = {
+  ...once,
+  get entities() {
+    return assert.fail("ran a getter");
+  },
+};
+
+assert.equal(forTypeScript(guarded), false);
+
+let packed = 0;
+
+const counting = quickest({
+  ...engine,
+  inOneRun: (_library, _drawing, _given, job) => {
+    packed++;
+
+    return job();
+  },
+});
+
+for (const value of [once, over, often]) counting.inOneRun(undefined, value, [], () => {});
+
+assert.equal(packed, 1);
 
 const short = points.slice(0, 63);
 const edge = points.slice(0, 64);
