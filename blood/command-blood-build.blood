@@ -1,0 +1,410 @@
+// Compile a drawing file the operator named and keep the program for as long
+// as its sources, the library and the compiler stay the same.
+namespace tsdraft
+
+priv const BLOOD_FORMAT: str = "tsdraft.blood-program.1"
+priv const BLOOD_LIMIT_NS: u64 = 300000000000
+priv const BLOOD_KEEP: u64 = 256
+
+priv struct BloodProgram {
+    exe: str = ""
+    names: Vec<str> = []
+    shifts: Vec<u64> = []
+    ms: f64 = 0.0
+    fresh: bool = false
+}
+
+// The first problem supplies the message and location. The text has them all.
+priv struct BloodProblem {
+    message: str = ""
+    rule: str = ""
+    file: str = ""
+    line: u64 = 0
+    column: u64 = 0
+    text: str = ""
+    missing: str = ""
+}
+
+priv fn blood_env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn blood_compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DrawingError } {
+    let named = blood_env("TSDRAFT_BLOOD")
+    if !named.is_empty() {
+        return std.sys.Fs.resolve(named) catch {
+            std.sys.IoError { .. } => fail drawing_error("TSDRAFT_BLOOD names $named, which does not exist")
+        }
+    }
+    let places: Vec<str> = []
+    if (try std.sys.Process.self_path()) is .Ok(me) && (try std.path.parent(me)) is .Ok(bin) {
+        places.push(std.path.join(bin,"toolchain/blood"))
+    }
+    for folder in blood_env("PATH").split(":") {
+        if folder.starts_with("/") { places.push(std.path.join(folder,"blood")) }
+    }
+    let home = blood_env("HOME")
+    if !home.is_empty() {
+        places.push(std.path.join(home,".blood/bin/blood"))
+        places.push(std.path.join(home,".local/blood/blood"))
+    }
+    for path in places {
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+        if info.kind == .File { return std.sys.Fs.resolve(path) ?? path.clone() }
+    }
+    fail drawing_error("Drawing files are written in Blood, and no Blood compiler was found. Install it, or set TSDRAFT_BLOOD to its path")
+}
+
+priv fn blood_library_file(name: str) -> bool {
+    name == "package.blood" || name == "package.lock" || (blood_name(name) && !name.ends_with("_tests.blood") && !name.ends_with("-tests.blood") &&
+        name != "workspace.blood")
+}
+
+// An installed command has the library beside it. A build in dist/ uses the checkout.
+priv fn blood_library() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DrawingError } {
+    let named = blood_env("TSDRAFT_LIBRARY")
+    let places: Vec<str> = []
+    if !named.is_empty() { places.push(named) } else if (try std.sys.Process.self_path()) is .Ok(me) && (try std.path.parent(me)) is .Ok(bin) {
+        places.push(std.path.join(bin,"library"))
+        if (try std.path.parent(bin)) is .Ok(up) {
+            places.push(std.path.join(up,"lib/tsdraft/library"))
+            places.push(move up)
+        }
+    }
+    for path in places {
+        if std.sys.Fs.exists(std.path.join(path,"builder.blood")) ?? false { return path.clone() }
+    }
+    fail drawing_error("tsdraft's Blood library is missing beside the command. Reinstall tsdraft, or set TSDRAFT_LIBRARY to its folder")
+}
+
+priv fn blood_cache() -> str needs { std.sys.Env } fails { DrawingError } {
+    let named = blood_env("TSDRAFT_CACHE")
+    if !named.is_empty() { return move named }
+    let base = blood_env("XDG_CACHE_HOME")
+    if base.starts_with("/") { return std.path.join(base,"tsdraft") }
+    let home = blood_env("HOME")
+    if home.is_empty() { fail drawing_error("Set TSDRAFT_CACHE to a folder for compiled drawings") }
+    std.path.join(home,if std.os.target() is .MacOs { "Library/Caches/tsdraft" } else { ".cache/tsdraft" })
+}
+
+priv fn blood_mark(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return ""
+    "${info.len}:${info.modified.ns}"
+}
+
+// Compare names, sizes and times only. Reading 6 MB would cost more than
+// the lookup that this guards.
+priv fn blood_library_mark(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "$folder\n"
+    let names: Vec<str> = []
+    for item in std.sys.Fs.list(folder)? { if blood_library_file(item.name) { names.push(item.name.clone()) } }
+    names.sort()
+    for name in names { out.push("$name ${blood_mark(std.path.join(folder,name))}\n") }
+    move out
+}
+
+priv fn blood_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = std.sys.Fs.read_regular_bounded(path,BLOOD_BYTES) ?? std.bytes.Bytes.new()
+    if old.len() > 0 && std.bytes.eq(old,text) { return }
+    std.sys.Fs.write_atomic(path,text)?
+}
+
+// Names and folders of the packages that package.lock pins. An installed
+// library has them in packages/, a checkout where the compiler put them.
+priv fn blood_packages(folder: str) -> Vec<(str,str)> needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let found: Vec<(str,str)> = []
+    let name = ""
+    let lock = std.path.join(folder,"package.lock")
+    if !std.sys.Fs.exists(lock)? { return move found }
+    for line in blood_text(lock)?.split("\n") {
+        let parts = line.split("\"")
+        if parts.len() != 3 { continue }
+        let field = def_trim(parts[0])
+        if field == "name:" { name = parts[1].clone() }
+        if field != "hash:" { continue }
+        let place = std.path.join(folder,"packages/$name")
+        if !std.sys.Fs.exists(place)? { place = std.path.join(folder,".blood/pkgs/${parts[1].replace("blake3:","")}") }
+        if !std.sys.Fs.exists(place)? { fail drawing_error("tsdraft's library lacks the package $name. Reinstall tsdraft, or run blood check in $folder") }
+        found.push((name.clone(),move place))
+    }
+    move found
+}
+
+// Only the workspace may pin the toolchain, and it holds every package. Blood's
+// own packages also name their test files by their place in Blood's repository.
+priv fn blood_manifest(text: str) -> str {
+    let kept: Vec<str> = []
+    let batches = false
+    for line in text.split("\n") {
+        let row = def_trim(line)
+        if row == "batches: [" { batches = true }
+        if !batches && !row.starts_with("toolchain:") && !row.starts_with("test_") { kept.push(line.replace(", source: .Blood","")) }
+        if row == "]" { batches = false }
+    }
+    std.text.join(kept,"\n")
+}
+
+priv fn blood_copy_package(from: str, to: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for item in std.sys.Fs.list(from)? {
+        let source = std.path.join(from,item.name)
+        let target = std.path.join(to,item.name)
+        if item.kind == .Dir {
+            if item.name != "fixtures" { blood_copy_package(source,target)? }
+        } else if item.name == "package.blood" { blood_put(target,blood_manifest(blood_text(source)?))? }
+        else if blood_library_file(item.name) { blood_put(target,blood_text(source)?)? }
+    }
+}
+
+// The compiler wants every package as real files in its workspace.
+priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let place = std.path.join(work,"tsdraft")
+    let stamp = std.path.join(work,"library.txt")
+    let old = std.sys.Fs.read_regular_bounded(stamp,4194304) ?? std.bytes.Bytes.new()
+    if std.bytes.eq(old,mark) { return }
+    std.sys.Fs.make_dir_all(place)?
+    let packages = blood_packages(folder)?
+    let members = "\"tsdraft\", \"drawing\""
+    for (name,from) in packages {
+        blood_copy_package(from,std.path.join(work,name))?
+        members.push(", \"$name\"")
+    }
+    blood_put(std.path.join(work,"workspace.blood"),"Workspace { members: [$members] }\n")?
+    let wanted: Set<str> = Set.new()
+    for item in std.sys.Fs.list(folder)? {
+        if !blood_library_file(item.name) { continue }
+        if item.name == "package.lock" { continue }
+        let _ = wanted.insert(item.name.clone())
+        let text = blood_text(std.path.join(folder,item.name))?
+        if item.name == "package.blood" { text = blood_manifest(text) }
+        blood_put(std.path.join(place,item.name),text)?
+    }
+    for item in std.sys.Fs.list(place)? {
+        if !wanted.contains(item.name) && blood_name(item.name) { std.sys.Fs.remove(std.path.join(place,item.name))? }
+    }
+    std.sys.Fs.write_atomic(stamp,mark)?
+}
+
+priv fn blood_stage(work: str, sources: [BloodSource], entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = std.path.join(work,"drawing")
+    std.sys.Fs.make_dir_all(place)?
+    blood_put(std.path.join(place,"package.blood"),
+        "Package {\n    name: \"drawing\"\n    entry: \"tsdraft_run.main\"\n    deps: [Dep { name: \"tsdraft\", source: .Path { path: \"../tsdraft\" } }]\n}\n")?
+    blood_put(std.path.join(place,"entry.blood"),entry)?
+    for i in 0..sources.len() { blood_put(std.path.join(place,"s$i.blood"),sources[i].text)? }
+    for item in std.sys.Fs.list(place)? {
+        if !item.name.starts_with("s") || !blood_name(item.name) { continue }
+        let index = std.num.parse_u64(item.name[1..item.name.len()-6]) ?? continue
+        if index >= sources.len() { std.sys.Fs.remove(std.path.join(place,item.name))? }
+    }
+}
+
+// Replace the staged names in anything shown to the user.
+priv fn blood_names(text: str, names: [str]) -> str {
+    let out = text.clone()
+    for i in 0..names.len() { out = out.replace("drawing/s$i.blood",names[i]) }
+    move out
+}
+
+priv fn blood_problem(diagnostics: [str], names: [str], shifts: [u64]) -> BloodProblem {
+    let result = BloodProblem {}
+    let all: Vec<str> = []
+    for raw in diagnostics {
+        all.push(blood_names(raw,names))
+        if !result.message.is_empty() { continue }
+        let lines = raw.split("\n")
+        let head = lines[0].clone()
+        if (try head.find("] ")) is .Ok(end) && head.starts_with("[") { head = head[end+2..head.len()].clone() }
+        for start in ["rejected ","unsupported "] { if head.starts_with(start) { head = head[start.len()..head.len()].clone() } }
+        if (try head.rfind(" at drawing/")) is .Ok(end) { head = head[0..end].clone() }
+        if head.ends_with(")") && (try head.rfind(" (")) is .Ok(end) { head = head[0..end].clone() }
+        if (try head.find(": ")) is .Ok(end) && !head[0..end].contains(" ") {
+            result.rule = head[0..end].clone()
+            head = head[end+2..head.len()].clone()
+        }
+        result.message = blood_names(head,names)
+        if result.rule == "unbound_name" && !head.contains(" ") {
+            result.missing = head.clone()
+            result.message.push(" is not bound")
+        } else if result.rule == "unbound_name" { result.missing = head[0..head.find(" ") ?? 0].clone() }
+        for line in lines {
+            let row = def_trim(line)
+            if row.starts_with("hint: ") { result.message.push(". ${row[6..row.len()]}"); continue }
+            if !row.starts_with("--> drawing/s") || result.line > 0 { continue }
+            let place = row[13..row.len()].clone()
+            let parts = place.split(":")
+            if parts.len() != 3 || !parts[0].ends_with(".blood") { continue }
+            let index = std.num.parse_u64(parts[0][0..parts[0].len()-6]) ?? continue
+            if index >= names.len() { continue }
+            result.file = names[index].clone()
+            result.line = std.num.parse_u64(parts[1]) ?? 0
+            result.column = std.num.parse_u64(parts[2]) ?? 0
+            if result.line == 1 && result.column > shifts[index] { result.column -= shifts[index] }
+        }
+    }
+    result.text = std.text.join(all,"\n")
+    move result
+}
+
+priv fn blood_problem_json(p: BloodProblem, name: str) -> str {
+    let out = DxJson {}
+    out.text("name",name)
+    out.text("message",p.message)
+    if p.rule.is_empty() { out.put("code","null") } else { out.text("code",p.rule) }
+    if p.file.is_empty() { out.put("file","null") } else { out.text("file",p.file) }
+    out.put("line",if p.line==0 { "null" } else { "${p.line}" })
+    out.put("column",if p.column==0 { "null" } else { "${p.column}" })
+    out.text("stack",p.text)
+    out.json()
+}
+
+// The compiler's own machine code backend skips LLVM. It falls back to LLVM
+// for code it cannot handle.
+priv fn blood_backend() -> str needs { std.sys.Env } {
+    let named = blood_env("BLOOD_DEV_BACKEND")
+    if !named.is_empty() { return move named }
+    match std.os.host_arch_raw() ?? return "" {
+        .X86_64 => if std.os.linux() { "x64" } else { "" },
+        .Aarch64 => if std.os.target() is .MacOs { "arm64" } else { "" }
+    }
+}
+
+priv fn blood_compile(compiler: str, work: str, out: str, watch: bool) -> std.sys.BytesOutput
+    needs { std.sys.Env, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = work.clone()
+    let backend = blood_backend()
+    if !backend.is_empty() { cmd.args.push("BLOOD_DEV_BACKEND=$backend") }
+    if watch { cmd.args.push("BLOOD_DAEMON=1") }
+    for arg in [compiler.clone(),"--json","build","tsdraft_run.main","--dev","-o",out.clone()] { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = BLOOD_LIMIT_NS
+    std.sys.run_bytes(cmd,DRAWING_JSON_LIMIT)?
+}
+
+priv fn blood_shape(name: str) -> str {
+    if name == "edit" {
+        "Expected pub fn source() -> tsdraft.EditSource and pub fn edit(mut e: tsdraft.EditBuilder, read: tsdraft.ReadDrawing) fails { tsdraft.DrawingError }"
+    } else { "Expected pub fn drawing() -> tsdraft.DrawingBuilder fails { tsdraft.DrawingError }" }
+}
+
+// Old programs go when there are too many. The newest are the likeliest to be asked for again.
+priv fn blood_prune(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<(u64,str)> = []
+    for item in std.sys.Fs.list(folder)? {
+        let path = std.path.join(folder,item.name)
+        let info = std.sys.Fs.lstat(path) ?? continue
+        items.push((info.modified.ns.to_u64(),move path))
+    }
+    if items.len() <= BLOOD_KEEP { return }
+    items.sort_by(|a: (u64,str), b: (u64,str)| -> Ordering { a.0.cmp(b.0) })
+    for i in 0..items.len()-BLOOD_KEEP/2 { let _ = try std.sys.Fs.remove(items[i].1) }
+}
+
+priv fn blood_failed(mut defaults: RenderDefaults, problem: BloodProblem, name: str) -> DrawingError {
+    defaults.problem = blood_problem_json(problem,name)
+    let place = if problem.file.is_empty() { "" } else if problem.line == 0 { "${problem.file}: " } else { "${problem.file}:${problem.line}: " }
+    drawing_error("$place${problem.message}")
+}
+
+/// Give the program for a drawing file, compiling it if its sources changed.
+priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodProgram
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let trouble = BloodProblem { file:path.clone() }
+    let sources = blood_gather(path,folder,mut files.sources,mut trouble) catch {
+        DrawingError { message } => { trouble.message = message; fail blood_failed(mut files.defaults,trouble,"LoadError") }
+        e => fail e
+    }
+    let form = blood_form(sources[0].text)
+    let entry = blood_entry(form,sources[0].space) catch {
+        DrawingError { message } => { trouble.message = message; fail blood_failed(mut files.defaults,trouble,"LoadError") }
+    }
+    let compiler = blood_compiler()?
+    let library = blood_library()?
+    let mark = blood_library_mark(library)?
+    let hash = std.hash.Blake3.new()
+    for part in [BLOOD_FORMAT.clone(),compiler.clone(),blood_mark(compiler),blood_backend(),mark.clone(),entry.clone()] {
+        hash.update("${part.len()}:$part")
+    }
+    let result = BloodProgram {}
+    for s in sources {
+        hash.update("${s.text.len()}:${s.text}")
+        result.names.push(s.path.clone())
+        result.shifts.push(s.shift)
+    }
+    let digest = hash.finish()
+    let key = std.enc.hex_str_in(digest[0..20],.Lower)
+    let root = std.path.join(blood_cache()?,"programs-1")
+    let programs = std.path.join(root,"built")
+    result.exe = std.path.join(programs,key)
+    if std.sys.Fs.exists(result.exe)? { result.ms = render_elapsed(start); return move result }
+    let work = std.path.join(root,"work")
+    std.sys.Fs.make_dir_all(programs)?
+    std.sys.Fs.make_dir_all(work)?
+    let exe = result.exe.clone()
+    let watch = files.memory
+    let output = std.sys.Fs.with_lock(std.path.join(root,"lock"),.Exclusive) {
+        // Another command may have built the same drawing while this one waited.
+        if std.sys.Fs.exists(exe)? { return Option<std.sys.BytesOutput>.None }
+        blood_install(library,work,mark)?
+        blood_stage(work,sources,entry)?
+        let made = std.path.join(work,"out")
+        let output = blood_compile(compiler,work,made,watch)?
+        if output.status is .Code { code:0 } {
+            std.sys.Fs.rename(made,exe)?
+            blood_prune(programs)?
+        }
+        Option.Some(move output)
+    }?
+    result.ms = render_elapsed(start)
+    result.fresh = true
+    let .Some(reply) = output else { return move result }
+    if reply.status is .Code { code:0 } { return move result }
+    if reply.timed_out { fail drawing_error("Compiling the drawing took longer than 5 minutes") }
+    let text = std.text.from_utf8_lossy(reply.stdout)
+    let list: Vec<str> = []
+    if (try std.json.Doc.parse(text)) is .Ok(doc) {
+        let found = cad_field(doc.root(),"diagnostics")
+        let it = found.elems()
+        while it.next(found) is .Some(item) { list.push(item.as_str() ?? continue) }
+    }
+    if list.is_empty() {
+        let other = "$text\n${std.text.from_utf8_lossy(reply.stderr)}"
+        list.push(def_trim(other))
+    }
+    let problem = blood_problem(list,result.names,result.shifts)
+    if !problem.missing.is_empty() {
+        let place = blood_definer(path,problem.missing,result.names)
+        if !place.is_empty() { problem.message.push(". $place defines it. Add the line // include $place") }
+    }
+    if problem.file.is_empty() && problem.message.starts_with("`tsdraft.") && (try problem.message.find("` is declared in ")) is .Ok(end) {
+        let name = problem.message[9..end].clone()
+        for s in sources {
+            let line = blood_line(s.text,name)
+            if line == 0 { continue }
+            problem.file = s.path.clone()
+            problem.line = line
+            problem.message = "tsdraft already has a public $name. Rename this one"
+            break
+        }
+    }
+    // Only the generated main is wrong when a function has another type.
+    if problem.file.is_empty() && problem.text.contains("drawing/entry.blood") {
+        let name = if blood_has(form,"edit") { "edit" } else { "drawing" }
+        problem.file = path.clone()
+        problem.line = form.lines.get_cloned(name) ?? 0
+        problem.message = "${blood_shape(name)}. ${problem.message}"
+    }
+    fail blood_failed(mut files.defaults,problem,"CompileError")
+}
+
+test "a compiler error becomes the user's file and line" {
+    let raw = "[check] rejected type_mismatch: expected `f64`, found `u64` (drawing.drawing) at drawing/s0.blood:1:59 (expr 40)\n  --> drawing/s0.blood:1:59\n   |\n1 | x\n  hint: write 4.0"
+    let p = blood_problem([raw],["/home/a/plan.blood"],[19])
+    assert p.message == "expected `f64`, found `u64`. write 4.0"
+    assert p.rule == "type_mismatch" && p.file == "/home/a/plan.blood" && p.line == 1 && p.column == 40
+    assert p.text.contains("--> /home/a/plan.blood:1:59")
+}
+
+test "a staged manifest leaves the toolchain, tests and sources to the workspace" {
+    let text = "Package {\n    name: \"svg\"\n    toolchain: \"0.0.19\"\n    deps: [Dep { name: \"xml\", source: .Blood }]\n    batches: [\n        Batch { name: \"svg\" }\n    ]\n    test_caps: [.Fs]\n    caps: []\n}"
+    assert blood_manifest(text) == "Package {\n    name: \"svg\"\n    deps: [Dep { name: \"xml\" }]\n    caps: []\n}"
+}

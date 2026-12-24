@@ -1,5 +1,4 @@
-// Optional standalone PNGs. The caller supplies the executable's directory,
-// never a path from the drawing. Only the generated picture travels on stdin.
+// PNGs of a picture, with the shipped face and any the project supplies.
 namespace tsdraft
 
 priv struct CliRaster {
@@ -8,102 +7,60 @@ priv struct CliRaster {
     coverage: Option<str> = .None
 }
 
-priv fn cr_exchange(mut child: std.sys.IoChild, source: str) -> std.bytes.Bytes
-    needs { std.sys.Process } fails { std.sys.IoError, DrawingError } {
-    child.write_all(source)?
-    child.close_stdin()
-    let png = std.bytes.Bytes.new()
-    while child.read_stdout_some(mut png)? > 0 {
-        if png.len() > 67108864 { fail drawing_error("resvg output exceeds 64 MiB") }
+priv fn cr_text(fonts: CliProjectFonts, svg: str) -> PxText fails { DrawingError } {
+    let shipped = shipped_font()?
+    let text = PxText {}
+    px_face(mut text,shipped,cf_cap(shipped) ?? 0.0)?
+    if fonts.faces.is_empty() { return move text }
+    let families = cpf_families(svg)?
+    for face in fonts.faces {
+        if face.bold || face.face.is_empty() || !families.contains(face.family) { continue }
+        text.families.insert(face.family.clone(),text.faces.len())
+        text.families.insert("${face.family} Bold",text.faces.len())
+        px_face(mut text,face.bytes.view_of(),face.cap)?
+        if fonts.index.get_cloned("${face.key} Bold") is .Some(b) && fonts.faces[b].face == face.face {
+            text.families.insert("${face.family} Bold",text.faces.len())
+            px_face(mut text,fonts.faces[b].bytes.view_of(),fonts.faces[b].cap)?
+        }
     }
-    move png
+    move text
 }
 
-priv fn cr_draw(folder: str, font: str, source: str, width: u64, timeout: u64, extra: [str]) -> std.bytes.Bytes
-    needs { std.sys.Process } fails { DrawingError, std.sys.IoError } {
-    let command = std.sys.Command {
-        program: std.path.join(folder,"resvg"),
-        args: ["--quiet","--skip-system-fonts","--use-font-file",font.clone(),
-            "--font-family","JetBrains Mono","--monospace-family","JetBrains Mono",
-            "--sans-serif-family","JetBrains Mono","--serif-family","JetBrains Mono",
-            "--background","#0b0b0c","--width","$width"],
-        cwd: folder.clone(),env: .Some([]),stdout: .Capture,stderr: .Null,timeout_ns: timeout
-    }
-    for path in extra {
-        command.args.push("--use-font-file")
-        command.args.push(path.clone())
-    }
-    command.args.push("-")
-    command.args.push("-c")
-    let options = std.sys.SpawnOptions.piped()
-    options.stderr = .Null
-    let child = std.sys.spawn_io(command,options)?
-    let png = cr_exchange(mut child,source) catch {
-        std.sys.IoError { kind,path } => { child.abort(); fail std.sys.IoError { kind,path } }
-        DrawingError { message } => { child.abort(); fail drawing_error(message) }
-    }
-    let exit = child.wait()?
-    if !(exit is std.sys.Exit.Code { code: 0 }) { fail drawing_error("resvg failed ($exit)") }
-    move png
+// The multiple that turns a written pen width into the picture's units. A
+// sheet's thinnest pen is at least a pixel. Model space has screen pens.
+priv fn cr_units(svg: str, fitted: f64, w: f64) -> f64 fails { DrawingError } {
+    let base = png_base(svg)?
+    if svg.contains(" data-layout=\"") { std.num.max(1.0,1.0/(base*(fitted/w))) }
+    else { std.num.max(1.0,fitted/1200.0)/(fitted/w)/base }
 }
 
-priv fn cr_render(folder: str, svg: str, width: f64, measure: bool, timeout: u64,
-    fonts: CliProjectFonts = CliProjectFonts {}) -> CliRaster
-    needs { std.sys.Process, std.sys.Fs } fails { DrawingError } {
-    if !std.path.is_abs_in(std.path.host_flavor(),folder) { fail drawing_error("Expected the absolute renderer directory") }
-    if svg.len() > 16777216 { fail drawing_error("The SVG exceeds 16 MiB") }
+priv fn cr_render(svg: str, width: f64, measure: bool, fonts: CliProjectFonts) -> CliRaster fails { DrawingError } {
+    if svg.len() > PNG_SOURCE_LIMIT { fail drawing_error("The SVG exceeds 32 MiB") }
     if !width.is_finite() || width < 1.0 || width != width.floor() { fail drawing_error("Expected a positive integer width") }
-    cr_picture(svg) ?? fail drawing_error("Expected a self-contained tsdraft SVG")
     let fit = cli_fitted(svg,width)?
-    if !fit.width.is_finite() || fit.width > 16000000.0 || fit.across <= 0.0 || fit.down <= 0.0 ||
-        fit.width*fit.width*(fit.down/fit.across) > 16000000.0 ||
-        (measure && (fit.across < 1e-200 || fit.down < 1e-200 || fit.across > 4e9 || fit.down > 4e9)) {
-        fail drawing_error("The picture cannot be drawn within 16000000 pixels")
-    }
-    let font = std.path.join(folder,"fonts/JetBrainsMono-Regular.ttf")
-    let bytes = std.sys.Fs.read_regular_bounded(font,1048576) ?? fail drawing_error("Cannot read JetBrainsMono-Regular.ttf")
-    let cap = cf_cap(bytes) ?? fail drawing_error("Invalid JetBrainsMono-Regular.ttf")
-    let size = fit.width.to_u64()
-    let picture = cpf_picture(fonts,svg)?
-    let settings = read_json("{\"width\":$size,\"capHeight\":${png_spelling(cap)?},\"faces\":${dx_array(picture.settings)}}")?
-    let (w,h,source) = png_prepare(svg,settings.root())?
-    // The npm renderer rounds its fitted height and scales both axes to the
-    // integer canvas. resvg's --width alone rounds up and leaves an extra row.
+    let large = "The picture cannot be drawn within 16000000 pixels"
+    if !fit.width.is_finite() || fit.across <= 0.0 || fit.down <= 0.0 { fail drawing_error(large) }
+    let (w,h) = png_box(svg)?
     let height = std.num.max(1.0,(fit.width*h/w+0.5).floor())
-    if !height.is_finite() || height*fit.width>16000000.0 {
-        fail drawing_error("The picture cannot be drawn within 16000000 pixels")
-    }
-    let rows = height.to_u64()
-    let start = (source.find("<svg ") ?? fail drawing_error("Missing PNG root"))+5
-    let sized = "${source[0..start]}width=\"$size\" height=\"$rows\" preserveAspectRatio=\"none\" ${source[start..source.len()]}"
-    let png = cpf_draw(folder,font,sized,size,timeout,fonts,picture) catch {
-        std.sys.IoError { kind,.. } => {
-            if kind == .TimedOut { fail drawing_error("resvg timed out") }
-            if kind == .NotFound { fail drawing_error("The optional resvg executable is missing") }
-            fail drawing_error("Cannot run resvg")
-        }
-        _ => ?
-    }
-    let info = raster_info(png,measure) ?? fail drawing_error("Invalid resvg output")
-    if info.jpeg || info.width != size || info.height != rows ||
-        info.color != 6 || info.depth != 8 ||
-        !std.bytes.ends_with(png.view_of(),b"\x00\x00\x00\x00IEND\xae\x42\x60\x82") {
-        fail drawing_error("Unexpected resvg image format or dimensions")
-    }
-    let coverage: Option<str> = .None
-    if measure {
-        let pixels = png_pixels(info) ?? fail drawing_error("Invalid resvg pixels")
-        coverage = .Some(png_coverage(pixels.samples,pixels.width,pixels.height,w,h))
-    }
-    CliRaster { png:move png,width:fit.width,coverage:move coverage }
+    if !height.is_finite() || height*fit.width > PX_LIMIT { fail drawing_error(large) }
+    let text = cr_text(fonts,svg)?
+    let pixels = px_render(svg,fit.width.to_u64(),height.to_u64(),cr_units(svg,fit.width,w)?,move text) ?? fail drawing_error("Expected a self-contained tsdraft SVG")
+    let coverage: Option<str> = if measure {
+        .Some(png_coverage(pixels,fit.width.to_u64(),height.to_u64(),w,h))
+    } else { .None }
+    let png = image.png_encode(image.Image { w:fit.width.to_u32(), h:height.to_u32(), pixels:move pixels }) ?? fail drawing_error("Cannot write the PNG")
+    CliRaster { png:std.bytes.Bytes.from_vec(move png), width:fit.width, coverage:move coverage }
 }
 
-priv fn cli_raster(folder: str, svg: str, width: f64, measure: bool, timeout: u64 = 120000000000,
-    fonts: CliProjectFonts = CliProjectFonts {}) -> CliRaster
-    needs { std.sys.Process, std.sys.Fs } fails { DrawingError } {
-    cr_render(folder,svg,width,measure,timeout,fonts) catch {
-        DrawingError { message } => {
-            fail drawing_error("No PNG: $message")
-        }
+priv fn cli_raster(svg: str, width: f64, measure: bool, fonts: CliProjectFonts = CliProjectFonts {}) -> CliRaster
+    fails { DrawingError } {
+    cr_render(svg,width,measure,fonts) catch {
+        DrawingError { message } => { fail drawing_error("No PNG: $message") }
     }
+}
+
+/// Draw a picture from `drawing.pictures()`, a layout or a crop as a PNG
+/// `width` pixels wide, or narrower where that would pass 16 million pixels.
+pub fn svg_png(svg: str, width: f64 = 1600.0) -> Vec<u8> fails { DrawingError } {
+    cli_raster(svg,width,false)?.png.into_vec()
 }
