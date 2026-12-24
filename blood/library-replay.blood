@@ -370,15 +370,27 @@ priv fn replay_far_shafts(n: std.json.DocNode) -> (Vec<(f64, f64)>, Vec<Vec<(f64
     if points.len() == paths.len() { (move points,[]) } else { ([],move paths) }
 }
 
+// Options that hold a function are recorded as an object of their own. A view is one too.
+priv fn replay_unwrapped(n: std.json.DocNode) -> str {
+    let fields = cad_field(n,"fields")
+    standard_raw(if fields.get("ratio").is_some() { n } else { fields })
+}
+
 // The value of a step's argument, with the values kept in files of their own put back.
 priv fn replay_whole_value(kept: reference.Archive, n: std.json.DocNode) -> str fails { reference.Failure } {
     match replay_mark(n) {
-        "value" => reference.part_text(kept,"${lint_str(n,"id")}.json")?,
+        "value" => {
+            let text = reference.part_text(kept,"${lint_str(n,"id")}.json")?
+            if !text.starts_with("{\"$$\":\"object\"") { return move text }
+            let doc = std.json.Doc.parse(text) ?? return move text
+            replay_unwrapped(doc.root())
+        }
         "text" => reference.part_text(kept,"${lint_str(n,"id")}.txt")?,
         "data" => {
             let data = reference.part(kept,"${lint_str(n,"id")}.bin")?
             "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(data,.Standard)}\"}"
         }
+        "object" => replay_unwrapped(n)
         _ => standard_raw(n)
     }
 }
@@ -425,6 +437,9 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
             if want == got { .None } else { .Some("gives $got") }
         }
         .Data(got) => {
+            if mark == "data" && lint_str(step,"fn").ends_with("toPDF") || mark == "data" && lint_str(step,"fn").ends_with("svgToPDF") {
+                return reference.compare_part(kept,"$id.bin",replay_inflated(got))
+            }
             if mark == "data" { return reference.compare_part(kept,"$id.bin",got) }
             if mark != "bytes" { return .Some("gives bytes") }
             let .Some(n) = result else { return .None }
@@ -449,6 +464,50 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
             reference.json_difference(if raw.contains("\"$$\":\"object\"") { replay_plain(n) } else { raw },got)
         }
     }
+}
+
+priv fn replay_seek(data: [u8], what: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at+what.len() <= data.len() {
+        if data[at] == what[0] && data[at..at+what.len()] == what { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+// A test compresses its plots with Node's zlib, and Blood with its own, which fits a stream into other
+// bytes. So pack.mjs keeps what each compressed stream holds, without its length, and the table at the
+// end without the places the lengths give or the ID made of all the bytes, and this does the same.
+priv fn replay_inflated(pdf: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let packed = false
+    loop {
+        let open = replay_seek(pdf,b">>\nstream\n",at) ?? break
+        let start = (replay_seek(pdf[at..open],b"/Length ",0) ?? break)+at+8
+        let end = start
+        while end < open && std.text.is_ascii_digit(pdf[end]) { end += 1 }
+        let size = std.num.parse_u64(std.text.from_utf8_lossy(pdf[start..end])) ?? break
+        let close = std.num.min(open+10+size,pdf.len())
+        let raw: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: 268435456 }
+        // An image a file held compressed stays as the file has it, with how to read it.
+        if replay_seek(pdf[end..open],b"/FlateDecode",0).is_some() && replay_seek(pdf[end..open],b"/DecodeParms",0).is_none() &&
+            (try std.compress.deflate.inflate_zlib_consumed_into(pdf[open+10..close],options,mut raw)).is_ok() {
+            packed = true
+            out.push_bytes(pdf[at..start])
+            out.push_bytes(pdf[end..open+10])
+            out.push_bytes(raw)
+        } else { out.push_bytes(pdf[at..close]) }
+        at = close
+    }
+    if !packed { return pdf.to_vec() }
+    let table = replay_seek(pdf,b"\nxref\n",at) ?? pdf.len()
+    out.push_bytes(pdf[at..table])
+    let trailer = replay_seek(pdf,b"\ntrailer\n",table) ?? table
+    let last = replay_seek(pdf,b" /ID ",trailer) ?? pdf.len()
+    out.push_bytes(pdf[trailer..last])
+    out.into_vec()
 }
 
 // Notes on a step whose arguments are values no JSON holds. Whatever Blood reads is JSON.
