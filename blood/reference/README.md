@@ -187,8 +187,8 @@ The shape sweep, 13,181 drawings with five lint answers each:
 
 | What | Count |
 | ---- | ----: |
-| `1e999` in a drawing both refuse: JavaScript reads Infinity and Blood no number, so the words differ. `toDXF` too, in 593 | 1,687 answers |
-| The warning that a viewport shows none of the drawing, in a drawing with an error, where only one gives it | 1,848 answers |
+| `1e999` in a drawing both refuse: JavaScript reads Infinity and Blood no number, so the words differ. `toDXF` too, in 593 | 1,549 answers |
+| The warning that a viewport shows none of the drawing, in a drawing with an error, where only one gives it | 20 answers |
 | Lines on how small or large an item plots, for an item an error names. The tests count them | 31 lines |
 | Whether `toSVG` draws a drawing that lint refuses. The tests count them: only TypeScript draws 129, only Blood draws 824 where TypeScript threw a `TypeError` or `RangeError`, and 4,667 where each refuses in its own words | 5,620 pictures |
 | Drawings that lint refuses and TypeScript draws, whose pictures differ. [SWEEP-PICTURES.md](SWEEP-PICTURES.md) lists each with its reason | 273 drawings |

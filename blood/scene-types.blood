@@ -63,6 +63,13 @@ priv fn scene_wrong(e: std.json.DocNode, f: SceneFields, kind: str, top: bool) -
     if !layer.is_str() { return "layer" }
     if top && f.id is .Some(id) && !id.is_str() { return "id" }
     if kind.is_empty() { return if (f.kind ?? return "kind").is_str() { "" } else { "kind" } }
+    let other = kind == "leader" || kind == "table" || kind == "insert" || kind.ends_with("-dimension")
+    if !other && f.line is .Some(v) && v.is_null() { return "linetype" }
+    scene_wrong_fields(e,kind,top)
+}
+
+// The same of what an entity of that kind has of its own.
+priv fn scene_wrong_fields(e: std.json.DocNode, kind: str, top: bool) -> str {
     let size = kind.len()
     if size > 10 && kind.ends_with("-dimension") { return scene_wrong_dimension(e,kind) }
     match kind {
@@ -85,7 +92,6 @@ priv fn scene_wrong(e: std.json.DocNode, f: SceneFields, kind: str, top: bool) -
         },
         _ => {}
     }
-    if f.line is .Some(v) && v.is_null() { return "linetype" }
     match kind {
         "text" => {
             if top && !type_point(e,"at") || !type_place(e,"at") { return "at" }
@@ -98,7 +104,9 @@ priv fn scene_wrong(e: std.json.DocNode, f: SceneFields, kind: str, top: bool) -
             if !type_word(e,"value") { return "value" }
             if !type_not_null(e,"style") { return "style" }
             if e.get("at") is .Some(v) && !v.is_array() && !v.is_str() && !v.is_null() { return "at" }
-            if (e.get("at") ?? return "").at(1) is .Some(y) && !y.is_number() && !y.is_null() { return "at" }
+            let at = e.get("at") ?? return ""
+            if at.at(1) is .Some(y) && !y.is_number() && !y.is_null() { return "at" }
+            if (at.as_str() ?? "").len() > 1 { return "at" }
         },
         "wipeout" => { if e.get("points") is .Some(list) && !type_points(list) { return "points" } },
         "hatch" => {
@@ -164,6 +172,8 @@ priv fn scene_wrong_curve(e: std.json.DocNode, f: SceneFields, kind: str, dashed
             let c = e.get("center") ?? return "center"
             if !c.is_array() { return "center" }
             for i in 0..2 { if c.at(i) is .Some(v) && !v.is_number() && !v.is_null() { return "center" } }
+            // An arc of over half a turn whose two ends are written alike is drawn as a circle.
+            if c.len() == 0 && author_turn(cad_need(e,"endAngle")-cad_need(e,"startAngle")) > 180.0 { return "center" }
             if !type_number(e,"radius",true) { return "radius" }
         },
         _ => {}
@@ -179,12 +189,83 @@ priv fn scene_wrong_dashed(e: std.json.DocNode, kind: str) -> str {
         while it.next(list) is .Some(p) { if !p.is_array() && !p.is_str() { return "points" } }
         return ""
     }
+    if kind == "line" {
+        for key in ["from","to"] { if !type_place(e,key) { return key.clone() } }
+        return ""
+    }
     if kind != "circle" && kind != "arc" { return "" }
     let c = e.get("center") ?? return "center"
     if c.is_null() || c.is_str() { return "center" }
     if c.is_array() { for i in 0..2 { if c.at(i) is .Some(v) && !v.is_number() && !v.is_null() { return "center" } } }
     let r = e.get("radius") ?? return "radius"
     if r.is_number() || (kind == "arc" && (r.is_null() || r.is_array())) { "" } else { "radius" }
+}
+
+// Whether each point is a list that JavaScript makes numbers of.
+priv fn type_spread(list: std.json.DocNode) -> bool {
+    if !list.is_array() { return true }
+    let it = list.elems()
+    while it.next(list) is .Some(p) {
+        if !p.is_array() { return false }
+        for i in 0..2 { if p.at(i) is .Some(v) && (v.is_object() || (v.is_str() && js_number(v).is_nan())) { return false } }
+    }
+    true
+}
+
+// Whether a value holds an object with a "toString" of its own. No JSON value is a function, so
+// JavaScript can make no text and no number of it.
+priv fn type_textless(v: std.json.DocNode) -> bool {
+    if v.is_array() {
+        let it = v.elems()
+        while it.next(v) is .Some(item) { if type_textless(item) { return true } }
+        return false
+    }
+    if v.get("points") is .Some(p) { return p.is_array() && type_textless(p) }
+    v.is_object() && v.get("toString").is_some()
+}
+
+// Whether a list has a point with fewer than two numbers. A mask with one has no box.
+priv fn type_short(list: std.json.DocNode) -> bool {
+    let it = list.elems()
+    while it.next(list) is .Some(p) { if p.is_array() && p.len() < 2 { return true } }
+    false
+}
+
+// A value JavaScript adds to another as text.
+priv fn type_joins(v: std.json.DocNode) -> bool { v.is_str() || v.is_array() || v.is_object() }
+
+// The upper right corner of a circle's box. JavaScript joins its center and its radius where one is no
+// number, so "5" and 1 make 51. Where neither is text and one is missing,
+// there is no corner, and the sides are -Infinity.
+priv fn scene_joined(e: std.json.DocNode) -> GeoPoint {
+    let c = cad_field(e,"center")
+    let r = cad_field(e,"radius")
+    let sides: Vec<f64> = []
+    for i in 0..2 {
+        let v = c.at(i) ?? { sides.push(if type_joins(r) { std.f64.NAN } else { -std.f64.INFINITY }); continue }
+        if type_joins(v) || type_joins(r) { sides.push(js_word_number("${js_text(v)}${js_text(r)}")) }
+        else if e.get("radius").is_none() { sides.push(-std.f64.INFINITY) }
+        else { sides.push(cad_at(c,i)+cad_num(e,"radius")) }
+    }
+    GeoPoint { x: sides[0], y: sides[1] }
+}
+
+// The first field of an entity of a type its box can't be worked out from.
+priv fn scene_wrong_box(e: std.json.DocNode, kind: str) -> str {
+    for key in ["from","to","center","radius","at","points","loops","text","textBelow"] {
+        let v = e.get(key) ?? continue
+        if key == "loops" && !v.is_array() || (key == "text" && kind == "leader" && !v.is_array()) { continue }
+        if type_textless(v) { return key.clone() }
+    }
+    match kind {
+        "line" => scene_wrong_dashed(e,kind),
+        "circle" | "arc" => if type_named(e,"center") { "" } else { "center" },
+        "text" | "paragraph" | "table" => "",
+        // The lines of a note are joined, whatever they are.
+        "leader" => { let wrong = scene_wrong_fields(e,kind,true); if wrong == "text" || wrong == "attributes" { "" } else { wrong } },
+        "wipeout" => { if e.get("points") is .Some(list) && !type_spread(list) { "points" } else { "" } },
+        _ => scene_wrong_fields(e,kind,true),
+    }
 }
 
 // The same of the styles a dimension, a leader or a text is drawn in.
