@@ -35,13 +35,41 @@ const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 2
 
 // The most a value may hold. Tests of bounded work share one list between thousands of places,
 // which JSON writes out. Their Blood tests make their input themselves.
-const MOST = 6_000_000;
+const MOST = testFile.endsWith("/bounded.test.ts") ? 34_000_000 : 6_000_000;
 let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = 500_000;
+const SHARE = testFile.endsWith("/bounded.test.ts") ? 20_000_000 : 500_000;
 let spent = new Map();
+
+// The tests of bounded work check the library's boxes with walks of their own. What those walks ask
+// of the library is left out, and each box is recorded as the one call that gives it.
+const WALKS = testFile.endsWith("/bounded.test.ts")
+  ? ["format.written", "blocks.mapPoint", "blocks.eachDrawn", "blocks.blocksByKey", "blocks.referencedByKey",
+     "measure.measureText", "measureText", "polylineBox", "extents.boxer"]
+  : [];
+
+function boxed(boxer) {
+  return (...given) => {
+    const [textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, , , tableStyles] = given;
+    return new Proxy(boxer(...given), {
+      apply(box, _, [entities]) {
+        let own;
+        const args = [entities, textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, undefined, tableStyles];
+        step("extents.extents", undefined, args, () => (own = box(entities)) ?? [0, 0, 1, 1]);
+        if (box.capped && steps) steps.at(-1).capped = true;
+        return own;
+      },
+    });
+  };
+}
+
+// Which layers a function of a layer says yes to, of those a list of entities and blocks names.
+function layersOf(fn, ...lists) {
+  const names = new Set(JSON.stringify(lists).match(/(?<="layer":")[^"]*/g));
+  return { $: "layers", names: [...names].filter((name) => fn({ name })) };
+}
 
 class Large extends Error {}
 
@@ -215,7 +243,10 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
-  const encoded = args.map((a) => pooled(encode(real(a), notes, true)));
+  const encoded = args.map((a, i) =>
+    WALKS.length && name === "extents.extents" && typeof a === "function"
+      ? layersOf(a, args[0], args[2])
+      : pooled(encode(real(a), notes, true)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
@@ -327,6 +358,8 @@ function builderProxy(target, id) {
   return proxy;
 }
 
+const called = (file, name) => (file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name);
+
 function wrap(file, namespace) {
   const wrapped = {};
   for (const [name, value] of Object.entries(namespace)) {
@@ -340,9 +373,10 @@ function wrap(file, namespace) {
       const method = (...args) => from(method, () => made_builder((a) => value(...a), args));
       wrapped[name] = method;
     }
+    else if (WALKS.includes(called(file, name))) wrapped[name] = name === "boxer" ? boxed(value) : value;
     else {
       wrapped[name] = (...args) =>
-        step(file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name, undefined, args, (a) => value(...a));
+        step(called(file, name), undefined, args, (a) => value(...a));
       Object.assign(wrapped[name], value);
     }
   }
