@@ -320,6 +320,10 @@ export { createSession, toPNG, fromBytes, dxf };
     const callbacks = { fonts:{}, missing() {} };
     assert.deepEqual(api.svgToPDF(pictures, callbacks), original.svgToPDF(pictures, callbacks));
     assert.deepEqual(api.svgToPDF([special], callbacks), original.svgToPDF([special], callbacks));
+    // A drawing with an accessor is not packed whole. Its PDF is the one caller
+    // left of the renderer that draws a sheet's marks in Blood.
+    const accessor = { ...sheet, get entities() { return sheet.entities; } };
+    assert.deepEqual(api.toPDF(accessor), original.toPDF(sheet));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
     assert.deepEqual(api.layoutParagraph(paragraph), original.layoutParagraph(paragraph));
     assert.deepEqual(api.fromJSON(JSON.stringify(sheet)), sheet);
