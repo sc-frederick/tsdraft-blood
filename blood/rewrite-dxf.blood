@@ -6,7 +6,6 @@ priv const DX_INPUT_LIMIT: u64 = 16777216
 
 priv struct RwDxfWork {
     priv plan: RwDxfPlan = RwDxfPlan {},
-    priv fits: RwDxfFits = RwDxfFits {},
     priv styles: LeIndex = LeIndex {},
     priv indexed: bool = false,
     priv local: std.BTreeSet<u64> = std.BTreeSet.new(),
@@ -14,7 +13,7 @@ priv struct RwDxfWork {
     priv reached: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv erased: std.BTreeSet<u64> = std.BTreeSet.new(),
     priv statement: u64 = 0,
-    priv copy_registry: RwDxfRegistry = RwDxfRegistry {},
+    priv copy_high: std.BTreeMap<str,u64> = std.BTreeMap.new(),
     priv copy_count: u64 = 0,
     priv sort_tables: u64 = 0,
     priv sort_entries: u64 = 0,
@@ -247,9 +246,12 @@ priv fn rw_dxf_visible(space: std.json.DocNode, mut w: RwDxfWork, layout: Option
     }
 }
 
-pub fn rewrite_dxf(file: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
-    rw_dxf_write(file,edit,"") catch {
-        DrawingError { message, .. } => { fail drawing_error(rw_refusal(file,edit,false,message)) }
+pub fn rewrite_dxf(file: [u8], edit: std.json.Doc, read: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
+    if file.len() >= 22 && std.bytes.eq(file[0..22],b"AutoCAD Binary DXF\r\n\x1a\x00") { fail drawing_error("The file is a binary DXF, which no edit takes") }
+    rw_dxf_write(file,edit,read,"") catch {
+        DrawingError { message, rule, site } => {
+            fail DrawingError { message:if de_worded(message) { message.clone() } else { "The edit could not be made: $message" },rule:rule.clone(),site }
+        }
     }
 }
 
@@ -268,23 +270,30 @@ priv fn rw_dxf_texts(d: RwDxfDoc, plan: RwDxfPlan, first: u64) fails { DrawingEr
     }
 }
 
-priv fn rw_dxf_write(file: [u8], edit: std.json.Doc, ink: str) -> std.bytes.Bytes fails { DrawingError } {
+priv fn rw_dxf_write(file: [u8], edit: std.json.Doc, read: std.json.Doc, ink: str) -> std.bytes.Bytes fails { DrawingError } {
     if edit.is_empty() || edit.raw().len > DX_INPUT_LIMIT { fail drawing_error("Invalid DXF edit size") }
     let root = edit.root()
-    let s = root.get("statements") ?? fail drawing_error("Missing DXF statements")
+    let version = cad_str(read.root(),"version","it does not name")
+    if version != "AC1032" { fail drawing_error("The file is of the format $version, and an edit writes only the 2018 format, AC1032") }
+    let p = le_steps(edit,read.root())?
+    let additions = p.extra || p.prior
+    if p.steps.is_empty() && !additions { return std.bytes.Bytes.from_vec(file.to_vec()) }
+    if ink.is_empty() {
+        if de_first_error(edit,read)? is .Some(error) { fail error }
+        if de_paths_held(root,read.root()) { return std.bytes.Bytes.from_vec(file.to_vec()) }
+    }
     let d = rw_dxf_scan(file)?
     let w = RwDxfWork { next: d.seed }
-    let dict = rw_dxf_dictionary(d, d.root, "TSDRAFT")?
-    let history = rw_dxf_dictionary(d, dict, cad_str(root, "name"))?
-    let additions = root.get("additions").is_some() || history != RW_DXF_NONE
-    let json = rw_dxf_read(file,d.clean.view_of(),root)?
-    let read = read_document(json)?
-    if ink.is_empty() { rw_preflight(edit,read)? }
-    else {
-        if history != RW_DXF_NONE { fail drawing_error("Measured replacements need their original styles") }
+    if !ink.is_empty() {
+        if p.prior { fail drawing_error("Measured replacements need their original styles") }
         rw_dxf_measured(edit,read,ink,mut w)?
     }
-    if s.len() == 0 && !additions { return rw_dxf_apply(file, 0, file.len(), mut w.plan)? }
+    // A later edit of the same name erases the earlier additions it replaces
+    // or drops, as a statement after the others would.
+    let x = if additions { le_index(read.root())? } else { LeIndex {} }
+    let reuse: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let stated = read_document(if additions { de_replaced(root,read.root(),x,p,mut reuse)? } else { standard_raw(root) })?
+    let s = stated.root().get("statements") ?? fail drawing_error("Missing DXF statements")
     let model = cad_field(read.root(), "model")
     rw_dxf_visible(model, mut w)
     let layouts = cad_field(read.root(), "layouts")
@@ -344,7 +353,9 @@ priv fn rw_dxf_write(file: [u8], edit: std.json.Doc, ink: str) -> std.bytes.Byte
     }
     if additions {
         let first = w.plan.patches.len()
-        rw_dxf_additions(d, root, read.root(), dict, history, mut w)?
+        let copies = de_copy_plan(read.root(),x,p,d.seed)?
+        copies.next = w.next
+        ax_add(d,root,read.root(),x,copies,reuse,mut w)?
         rw_dxf_texts(d, w.plan, first)?
     }
     rw_dxf_end_copies(file, d, mut w)?

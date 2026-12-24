@@ -22,6 +22,11 @@ priv struct SessionDrawing {
     state: str = "waiting"
 }
 
+// A session that starts finds the notes of earlier ones. Any but the newest, if it is older than
+// this, is only watched until it is saved, so it never keeps the drawing asked for now waiting.
+priv const SESSION_RECENT_NS: u64 = 10000000000
+priv const SESSION_WATCHED: str = "watched, and compiled once saved"
+
 // A folder nobody else can open, for this command with its library and
 // compiler. Another version of any of them has a session of its own.
 priv fn session_folder(create: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
@@ -82,14 +87,25 @@ priv fn session_notes(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.
     move names
 }
 
+priv fn session_age(note: DevVersion) -> u64 needs { std.sys.Clock } {
+    let age = std.sys.Clock.wall().ns-note.metadata.modified.ns
+    if age > 0 { age.to_u64() } else { 0 }
+}
+
 // Follow the notes that came, were renewed or went since the last look.
-priv fn session_look(folder: str, mut drawings: Vec<SessionDrawing>) needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+priv fn session_look(folder: str, idle: u64, mut drawings: Vec<SessionDrawing>) needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
     let now = std.sys.Clock.now()
     let names = session_notes(folder)?
+    let newest = ""
+    let least = idle
+    for name in names {
+        let age = session_age(dev_version(std.path.join(folder,name)) ?? continue)
+        if age < least { least = age; newest = name.clone() }
+    }
     for name in names {
         let path = std.path.join(folder,name)
         let version = dev_version(path)
-        if version.is_none() { continue }
+        let .Some(noted) = version else { continue }
         let known = false
         for i in 0..drawings.len() {
             if drawings[i].note != name { continue }
@@ -97,10 +113,14 @@ priv fn session_look(folder: str, mut drawings: Vec<SessionDrawing>) needs { std
             if drawings[i].asked != version { drawings[i].asked = version.clone(); drawings[i].used = now }
         }
         if known { continue }
+        let age = session_age(noted)
+        if age >= idle { let _ = try std.sys.Fs.remove(path); continue }
         let lines = blood_text(path)?.split("\n")
         if lines.len() != 3 { continue }
         // It may have been saved since the render that left the note.
-        drawings.push(SessionDrawing { path:lines[0].clone(),folder:lines[1].clone(),note:name.clone(),asked:move version,used:now,changed:.Some(now) })
+        let recent = age < SESSION_RECENT_NS || name == newest
+        drawings.push(SessionDrawing { path:lines[0].clone(),folder:lines[1].clone(),note:name.clone(),asked:move version,used:now.saturating_sub(age),
+            changed:if recent { .Some(now) } else { .None },state:if recent { "waiting" } else { SESSION_WATCHED } })
         let at = drawings.len()-1
         session_gather(mut drawings[at])
     }
@@ -163,7 +183,7 @@ priv fn session_loop(folder: str, idle: u64) needs { std.sys.Env, std.sys.Fs, st
             if ground.is_none() || session_ground() != ground { return }
         }
         // The folder going away fails here, which ends the session too.
-        session_look(folder,mut drawings)?
+        session_look(folder,idle,mut drawings)?
         let next: Option<u64> = .None
         for i in 0..drawings.len() {
             if dev_files_changed(mut drawings[i].sources) {

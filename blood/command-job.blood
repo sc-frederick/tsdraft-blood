@@ -38,6 +38,9 @@ priv struct JobBundle {
     report_left: u64 = DRAWING_JSON_LIMIT
     work: u64 = 100000
     current: str = ""
+    // The lines of the current edit's statements, and why lint refused it.
+    calls: Vec<str> = []
+    refused: str = ""
     // Time spent compiling, which no limit counts.
     compiled: u64 = 0
     placements: JobPlacements = JobPlacements {}
@@ -114,12 +117,27 @@ priv fn job_start(req: JobRequest, input: JobInput, mut job: JobBundle)
         dev_files_include(mut job.watched,move files.sources)?
         source = move files.defaults.source
         log = move files.defaults.log
+        job.calls = move files.defaults.statements
         move files.defaults.edit
     } else {
         let bytes = job_load(path,16777216,mut job.watched)?
         std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected a UTF-8 edit plan: $path")
     }
     let _ = job_prepare(req,path,move source,text,move log,mut job)?
+}
+
+// The diagnostics of an edit, each with the line of its statement.
+priv fn job_called(items: str, calls: [str]) -> str {
+    let doc = std.json.Doc.parse(items) ?? return items.clone()
+    let out: Vec<str> = []
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(d) {
+        let raw = standard_raw(d)
+        let i = if d.get("statement") is .Some(n) { n.as_u64() ?? calls.len } else { calls.len }
+        out.push(if i < calls.len && calls[i] != "null" { "${raw[0..raw.len()-1]},\"call\":${calls[i]}}" } else { raw })
+    }
+    dx_array(out)
 }
 
 // Keep the actual bytes for a one-file render that publishes after its
@@ -150,7 +168,18 @@ priv fn job_prepare(req: JobRequest, path: str, move source: str, text: str, mov
     let read = read_document(raw)?
     let result = if custom && req.reader is .Some(reader) {
         reader_checked(reader,source,original,read,edit,format,repath)?
-    } else { cw_checked(original,read,edit,format,repath)? }
+    } else {
+        cw_checked(original,read,edit,format,repath) catch {
+            DrawingError { message } => {
+                if message.starts_with("lintEdit gives ") && (try write_lint_errors(original,edit,format)) is .Ok(items) {
+                    job.refused = job_called(items,job.calls)
+                }
+                fail drawing_error(message)
+            }
+        }
+    }
+    result.diagnostics = job_called(result.diagnostics,job.calls)
+    job.calls = []
     if repath { job_repath(req,source,read,edit,mut result,mut warnings,mut job.watched)? }
     if result.written.len()>job.output_left { fail drawing_error("Write job copies exceed 512 MiB") }
     job.output_left -= result.written.len()

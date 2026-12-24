@@ -25,6 +25,8 @@ priv struct BloodProblem {
     column: u64 = 0
     text: str = ""
     missing: str = ""
+    /// The compiler may have more to say about the file.
+    cut: bool = false
 }
 
 priv fn blood_env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
@@ -333,6 +335,7 @@ priv fn blood_problem_json(p: BloodProblem, name: str) -> str {
     out.put("line",if p.line==0 { "null" } else { "${p.line}" })
     out.put("column",if p.column==0 { "null" } else { "${p.column}" })
     out.text("stack",p.text)
+    if p.cut { out.flag("cut",true) }
     out.json()
 }
 
@@ -465,6 +468,31 @@ priv fn blood_explain(list: [str], task: BloodTask) -> BloodProblem needs { std.
     move problem
 }
 
+// The problems after the first, by file and line, as the report's list has them.
+priv fn blood_further(list: [str], first: BloodProblem, task: BloodTask) -> str needs { std.sys.Fs } {
+    let found: Vec<(str,u64,str)> = []
+    let known: Set<str> = Set.new()
+    let _ = known.insert("${first.file}:${first.line}:${first.column}")
+    for message in list {
+        let p = blood_explain([message.clone()],task)
+        if p.file.is_empty() || !known.insert("${p.file}:${p.line}:${p.column}") { continue }
+        let row = DxJson {}
+        row.text("rule",p.rule)
+        row.text("severity","error")
+        row.text("message",p.message)
+        let call = DxJson {}
+        call.text("file",p.file)
+        call.put("line","${p.line}")
+        call.put("column","${p.column}")
+        row.put("call",call.json())
+        found.push((p.file.clone(),p.line,row.json()))
+    }
+    found.sort_by(|a: (str,u64,str), b: (str,u64,str)| -> Ordering { if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let rows: Vec<str> = []
+    for item in found { rows.push(item.2.clone()) }
+    dx_array(rows)
+}
+
 // What a build or a check of one drawing needs, and the key of its answer.
 priv struct BloodTask {
     path: str
@@ -531,6 +559,13 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     std.sys.Fs.make_dir_all(refused)?
     // A save makes this compile useless, so it ends at once and the caller starts over.
     files.mcp.watch = files.sources.clone()
+    // The session's compile of another drawing ends at once for one that somebody waits for.
+    let wanted = std.path.join(task.root,"wanted")
+    if files.quiet {
+        files.mcp.wanted = wanted.clone()
+        files.mcp.own = task.key.clone()
+        files.mcp.asked = dev_version(wanted)
+    } else { let _ = try std.sys.Fs.write_atomic(wanted,task.key) }
     let built = try std.sys.Fs.with_lock(std.path.join(task.root,"lock"),.Exclusive) {
         // Another command may have built the same drawing while this one waited.
         if std.sys.Fs.exists(exe)? { return Option<BloodReply>.None }
@@ -549,6 +584,8 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
             blood_publish(made,exe)?
             blood_prune(programs)?
         } else if !output.timed_out && blood_messages(output.text).len() > 0 && output.text.contains("--> drawing/s") {
+            // The author gets every problem at once.
+            output.text = blood_others(task,work,watch,output.text,mut files)?
             // The same text is refused again, so a render after the session needn't ask.
             let _ = try std.sys.Fs.write_atomic(known,output.text)
             blood_prune(refused)?
@@ -556,6 +593,7 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
         Option.Some(move output)
     }
     files.mcp.watch = DevFiles {}
+    files.mcp.wanted = ""
     let output = match built { .Ok(value) => value, .Err(why) => fail why }
     result.ms = render_elapsed(start)
     result.fresh = true
@@ -564,6 +602,8 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     if reply.timed_out { fail drawing_error("Compiling the drawing took longer than 5 minutes") }
     let list = blood_diagnostics(reply.text)
     let problem = blood_explain(list,task)
+    files.defaults.refused = blood_further(list,problem,task)
+    problem.cut = reply.text.starts_with(BLOOD_CUT)
     // Only the generated main is wrong when a function has another type.
     if problem.file.is_empty() && problem.text.contains("drawing/entry.blood") {
         let name = if blood_has(task.form,"edit") { "edit" } else { "drawing" }
