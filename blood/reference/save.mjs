@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { constants, gzipSync, zstdCompressSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
 import * as tsdraft from "../../src/index.ts";
 
 export const DATA = join(import.meta.dirname, "data");
@@ -61,18 +61,16 @@ export function save(name, value, { keep = false } = {}) {
   );
   const path = join(DATA, name);
   mkdirSync(dirname(path), { recursive: true });
-  for (const end of ["", ".gz", ".sum"]) rmSync(path + end, { force: true });
+  for (const end of ["", ".zst", ".sum"]) rmSync(path + end, { force: true });
   if (bytes.length <= PLAIN) {
     writeFileSync(path, bytes);
     saved.set(name, bytes.length);
     return value;
   }
-  const packed = gzipSync(bytes, { level: 9 });
-  // Byte 9 names the operating system. Keep the file the same everywhere.
-  packed[9] = 255;
+  const packed = repeats(bytes);
   const small = keep || packed.length <= PACKED;
   const out = small ? packed : Buffer.from(sum(bytes));
-  writeFileSync(path + (small ? ".gz" : ".sum"), out);
+  writeFileSync(path + (small ? ".zst" : ".sum"), out);
   saved.set(name, out.length);
   return value;
 }
