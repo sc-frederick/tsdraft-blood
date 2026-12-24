@@ -221,6 +221,17 @@ function unproxied(value, wrapFn) {
 // An inspection asks its caller which texts and leaders concern it, and which text is a leader's
 // note. What the test answered is kept: the entities it picked, and each leader's note.
 function asked(name, args, mine) {
+  // A cloud's route gives its outline when the edit is built.
+  if (name === "cloud" && typeof args[1]?.route === "function") {
+    const { route } = args[1];
+    mine.routes = [];
+    const kept = (target) => {
+      const outline = route(target);
+      mine.routes.push(outline.map((p) => [...p]));
+      return outline;
+    };
+    return [args[0], { ...args[1], route: kept }, ...args.slice(2)];
+  }
   const at = { "inspect.inspectWithin": 3, "inspect.inspectTextConcerning": 2 }[name];
   if (at === undefined || typeof args[at] !== "function") return args;
   const [picks, notes] = [new Map(), new Map()];
@@ -353,8 +364,10 @@ function from(method, run) {
 
 function builderProxy(target, id) {
   const cache = new Map();
-  const proxy = new Proxy(target, {
-    get(t, key) {
+  // An edit locks the methods its spaces refuse, and a proxy of the target itself must give those as they are.
+  const proxy = new Proxy(Object.create(Object.getPrototypeOf(target)), {
+    get(_, key) {
+      const t = target;
       const value = Reflect.get(t, key, t);
       if (typeof value !== "function" || typeof key === "symbol") return value;
       if (!cache.has(key)) {
@@ -365,6 +378,8 @@ function builderProxy(target, id) {
             same = r === t;
             return same ? undefined : r;
           }));
+          // An edit's revision takes calls of its own.
+          if (key === "revision" && got) return builderProxy(got, "s" + ++builders);
           return same ? proxy : got;
         };
         cache.set(key, method);
@@ -393,6 +408,18 @@ function wrap(file, namespace) {
     } else if (name === "createDrawing") {
       const method = (...args) => from(method, () => made_builder((a) => value(...a), args));
       wrapped[name] = method;
+    }
+    else if (name === "editDrawing") {
+      // An edit file is built from a read, and its function runs then. Each build is one step.
+      wrapped[name] = (source, ...rest) => {
+        const file = value(source, ...rest);
+        return {
+          ...file,
+          build: (read, xrefs) =>
+            step(name, undefined, [source, rest[0], read, xrefs], ([, draw, own, refs]) =>
+              value(source, draw && Object.defineProperty(draw, "length", { value: rest[0].length })).build(own, refs)),
+        };
+      };
     }
     else if (WALKS.includes(called(file, name))) wrapped[name] = name === "boxer" ? boxed(value) : value;
     else {

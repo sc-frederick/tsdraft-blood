@@ -5,7 +5,7 @@
 // ID.json, ID.bin or, for a text the engine writes, ID.txt. A long result is kept as ID.txt.sum.
 import { createHash } from "node:crypto";
 import { archive, sum } from "../save.mjs";
-import { byHand } from "./files.mjs";
+import { byHand, edits } from "./files.mjs";
 import { gzipSync } from "node:zlib";
 
 // JSON with -0 as itself. A field that is undefined is left out, as toJSON leaves it.
@@ -60,7 +60,9 @@ export function pack(file, recordings) {
   tests.forEach((t, i) => {
     if (byHand[file]?.some((title) => t.test.startsWith(title))) return;
     parts = new Map();
-    const text = json({ test: t.test, steps: t.steps.map(step) });
+    const steps = edits.includes(file) ? t.steps.filter((s) => s.fn === "editDrawing") : t.steps;
+    if (steps.length === 0) return;
+    const text = json({ test: t.test, steps: steps.map(step) });
     archive(`library/${file}/${String(i + 1).padStart(2, "0")}`, [["test.json", text], ...parts]);
   });
 }
