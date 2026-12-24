@@ -71,6 +71,24 @@ d.linetype("GAS", [0.5, -0.2], marks: [linetype_text("GAS", after: 1.0, height: 
 | `description` | Shown beside the name in CAD. |
 | `marks` | Texts and shapes in the pattern, from `linetype_text(text, after:, height:)` and `linetype_shape(file, after:, scale:)`. Each follows the length of the pattern at index `after`, from 0. |
 
+## d.known_linetype(name)
+
+Defines `DASHED`, `HIDDEN`, `CENTER`, `PHANTOM`, `DOT` or `DASHDOT` ahead of its first use, for a drawing that lists its
+linetypes in an order of its own. A layer or an entity that names one defines it too.
+
+## d.linetypes(file)
+
+Adds the linetypes in the text of a `.lin` file.
+
+```blood
+d.linetypes("*GAS,Gas ----GAS----\nA,.5,-.2,[\"GAS\",STANDARD,S=.1,X=-0.1,Y=-.05],-.25\n")
+d.layer("C-GAS", linetype: "GAS")
+```
+
+| Option | Meaning |
+| --- | --- |
+| `shx` | The compiled shape files it takes shapes from, each a name and its bytes. A shape by its name needs its file. |
+
 ## d.patterns(file)
 
 Adds the hatch patterns in the text of a pattern file. tsdraft has none of its own, so paste the
@@ -733,6 +751,18 @@ d.table(style: "SCHEDULE", at: (1.0, 6.0), columns: [1.0, 1.0],
 | `rotation` | In degrees counterclockwise. |
 | `id` | As every entity takes it. |
 
+## d.measure_table()
+
+The size `d.table` would draw a table at, without drawing it, for placing what goes below or beside it. It takes the
+options of `table`, and returns `width`, `height` and `rows`, the height of each row from the top.
+
+```blood
+let schedule = TableOptions { style: "S", at: (1.0, 9.0), columns: [0.5, 2.0], rows: [["1", "DOOR"]] }
+let size = d.measure_table(schedule)
+d.table(schedule)
+d.line((1.0, 8.5 - size.height), (3.5, 8.5 - size.height))
+```
+
 ## d.layout(name) { d, sheet => ... }
 
 Adds a sheet, which CAD shows as a tab and plots as one page at 1:1. What it draws is in the paper's units
@@ -824,6 +854,28 @@ Makes a part of this sheet, as `(left, bottom, right, top)`, go to another sheet
 The first refused call as an `Option<DrawingError>`, or `.None`. Calls after it did nothing. The command reports
 it, so a drawing file seldom asks.
 
+## d.units()
+
+The drawing's units, such as `"in"`. `d.dxf()` is its version and `d.linetype_scale()` its linetype scale.
+
+## d.dxf()
+
+`"R2018"` or `"R12"`.
+
+## d.linetype_scale()
+
+The scale every linetype is drawn at.
+
+## d.call_of(entity)
+
+The call that drew an entity, by its index in model space, as a number. `show_call(site, note)` prints the note after
+the call's file and line. It is 0 where nothing drew it.
+
+| Option | Meaning |
+| --- | --- |
+| `layout` | The sheet the entity is on. |
+| `block` | The block the entity is in. |
+
 ## d.build()?
 
 The drawing as JSON, or the first problem. A drawing file returns `d` and doesn't call it.
@@ -831,3 +883,17 @@ The drawing as JSON, or the first problem. A drawing file returns `d` and doesn'
 ## d.into_model()?
 
 The drawing as a `DrawingModel`, for a program of your own: `to_dxf()?`, `to_dwg()?`, `to_svg()?`, `to_pdf()?` and `lint()`.
+
+## Before drawing
+
+| Call | Returns |
+| --- | --- |
+| `paper_size("ARCH D")` | A paper's `units`, `width` and `height`, or `.None`. `PAPERS` lists the names. |
+| `cap_height_of("Arial")` | How tall a TrueType font's capitals are, as a share of its size. `FONTS` lists the fonts. |
+| `measure_text(TextToMeasure { value, height })` | A text's `length` and corners. `measure_paragraph` and `layout_paragraph` do the same for a paragraph. |
+| `TextFace.read(name, bytes)?` | A font file's measurements, for the `face` of a text to measure. |
+| `raster_size(bytes)` | An image file's width and height in pixels, or `.None`. |
+| `sweep(start, end)` | The counterclockwise turn from one angle to another, in degrees. |
+| `bulge_through(from, through, to)?` | The bulge of the arc through three points. |
+| `id_handle(id)?` | The handle an entity with this id has in every file. |
+| `PLOT_STYLE_TABLES`, `LINEWEIGHTS` | What a layout and an entity take. |
