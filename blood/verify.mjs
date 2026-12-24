@@ -154,6 +154,7 @@ const checks = [
   { run: "check-raster.mjs" },
   { run: "check-compression.mjs" },
   { run: "check-engine.mjs" },
+  { run: "--experimental-ffi check-held.mjs" },
 ];
 
 const { values, positionals } = parseArgs({

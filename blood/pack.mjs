@@ -188,8 +188,12 @@ export function drawingDiagnostics(library, drawing, refs, found) {
 }
 
 export function drawingPictures(library, drawing, options, sheets) {
-  if (sheets && library === installed) {
-    const pictures = engine.drawingPictures(drawing, { margin: 0, ...options });
+  if (library === installed) {
+    // The picture of a large model space takes half as long this way as in toSVG.
+    // A copy would lose what a drawing inherits, so only a plain one is copied.
+    const plain = sheets || Object.getPrototypeOf(drawing) === Object.prototype;
+    const drawn = sheets ? drawing : { ...drawing, layouts: [] };
+    const pictures = plain && engine.drawingPictures(drawn, { margin: 0, ...options });
     if (pictures) {
       for (const [i, sheet] of pictures.layouts.entries()) {
         const layout = drawing.layouts[i];
@@ -209,6 +213,7 @@ export function drawingSummaries(library, drawing) {
   );
 
   dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
+  dispatch("worker/one-run", { inOneRun: "library, drawing, given, job" });
   dispatch("worker/exports", {
     exportedXrefs: "library, drawing, referenced",
     givenDrawings: "library, drawing, referenced, previews",

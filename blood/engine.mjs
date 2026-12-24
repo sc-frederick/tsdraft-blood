@@ -4,6 +4,7 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
+import { inOneRun } from "./dwg-snapshot.mjs";
 import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
@@ -11,7 +12,6 @@ import { dwgEdits } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
-import { curvesAPI } from "./curves.mjs";
 import { containerReader } from "./read-container.mjs";
 import { objectReader } from "./object-read.mjs";
 import { previewAPI } from "./preview.mjs";
@@ -19,7 +19,6 @@ import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
 import { reviewAPI } from "./review.mjs";
 import { lintAPI } from "./lint.mjs";
-import { geometryAPI } from "./geometry.mjs";
 import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
 import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
@@ -27,31 +26,11 @@ import { toDXFR12 } from "./dxf-r12.mjs";
 import { readDWGInput, readObject } from "./read-objects.mjs";
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
-import { shxReader } from "./export-shx.mjs";
-import { canonicalAPI } from "./canonical.mjs";
-import { modelerAPI } from "./modeler.mjs";
-import { definitionsAPI } from "./definitions.mjs";
-import { tableAPI } from "./table-api.mjs";
-import { mediaAPI } from "./media-api.mjs";
-import { layoutAPI } from "./layout-api.mjs";
-import { mtextAPI } from "./mtext-api.mjs";
-import { leaderAPI } from "./leader-api.mjs";
-import { questionsAPI } from "./questions.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
-import { reachAPI } from "./reach-api.mjs";
-import { partAPI } from "./part-api.mjs";
-import { fontAPI } from "./font-api.mjs";
-import { transformAPI } from "./transform-api.mjs";
-import { changesAPI } from "./changes-api.mjs";
 import { protocolAPI } from "./mcp-protocol.mjs";
 import { cliOptionsAPI } from "./cli-options.mjs";
-import { scalarAPI } from "./scalar-api.mjs";
-import { copyAPI } from "./copy-api.mjs";
-import { additionsAPI } from "./additions-api.mjs";
-import { pictureAPI } from "./picture-api.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
-import { dimensionAPI } from "./dimension-api.mjs";
 import { pngInputAPI } from "./png-input.mjs";
 import { sheetPreviewAPI } from "./sheet-preview.mjs";
 import { briefAPI } from "./brief.mjs";
@@ -71,7 +50,6 @@ import { cliGivenAPI } from "./cli-given.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
-import { pageSizesAPI } from "./pdf-pages.mjs";
 import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
 import { pdfAssembly } from "./pdf.mjs";
@@ -90,8 +68,6 @@ export const symbols = [
   "tsdraft_lint",
   "tsdraft_lint_input",
   "tsdraft_lint_dwg",
-  "tsdraft_geometry",
-  "tsdraft_curves",
   "tsdraft_object_read",
   "tsdraft_read_container",
   "tsdraft_measure",
@@ -123,9 +99,9 @@ export const symbols = [
   "tsdraft_render",
   "tsdraft_views",
   "tsdraft_dxf_r2018",
-  "tsdraft_pdf_pages",
   "tsdraft_raster",
   "tsdraft_output",
+  "tsdraft_held",
   "tsdraft_dwg",
   "tsdraft_standard",
   "tsdraft_cli_given",
@@ -140,39 +116,17 @@ export const symbols = [
   "tsdraft_cli_docs",
   "tsdraft_cli_workbook",
   "tsdraft_cli_fonts",
-  "tsdraft_revision_kit",
   "tsdraft_cli_plan",
   "tsdraft_brief",
   "tsdraft_sheet_preview",
   "tsdraft_png_input",
   "tsdraft_coverage",
-  "tsdraft_dimension",
-  "tsdraft_author",
   "tsdraft_markup",
   "tsdraft_auxiliary",
-  "tsdraft_picture",
-  "tsdraft_edit_builder",
-  "tsdraft_additions",
-  "tsdraft_copy",
-  "tsdraft_scalar",
   "tsdraft_cli_options",
   "tsdraft_protocol",
-  "tsdraft_changes",
-  "tsdraft_transform",
-  "tsdraft_font",
-  "tsdraft_part",
-  "tsdraft_reach",
   "tsdraft_edit_audit",
-  "tsdraft_questions",
-  "tsdraft_leader",
-  "tsdraft_layout",
-  "tsdraft_media",
-  "tsdraft_table",
-  "tsdraft_canonical",
-  "tsdraft_modeler",
-  "tsdraft_definitions",
   "tsdraft_schedule",
-  "tsdraft_shx",
   "tsdraft_plot",
   "tsdraft_deflate",
   "tsdraft_vectors",
@@ -184,7 +138,6 @@ export const symbols = [
 // can be packed. See owners.md for the timings.
 const bloodCalls = new Set([
   "OlePictures",
-  "checkDrawingRead",
   "checkEditedCopy",
   "drawCallouts",
   "dwgEditor",
@@ -195,7 +148,6 @@ const bloodCalls = new Set([
   "fromJSON",
   "lint",
   "lintDWG",
-  "lintEdit",
   "placeCallouts",
   "readDWG",
   "readDXF",
@@ -204,7 +156,6 @@ const bloodCalls = new Set([
   "toDWG",
   "toDXF",
   "toPDF",
-  "toSVG",
 ]);
 
 export function createEngine(call) {
@@ -213,6 +164,16 @@ export function createEngine(call) {
   for (const name of Object.keys(tsdraft)) {
     if (!bloodCalls.has(name)) engine[name] = tsdraft[name];
   }
+
+  const { checkEditedCopy } = engine;
+
+  // Blood checks a copy of a DXF in half the time, and one of a DWG takes it three times as long.
+  engine.checkEditedCopy = async (editor, source, read, edit, written) => {
+    const dxf = editor === engine.dxfEditor || editor === tsdraft.dxfEditor;
+    const check = dxf ? checkEditedCopy : tsdraft.checkEditedCopy;
+
+    return check(editor, source, read, edit, written);
+  };
 
   return engine;
 }
@@ -326,40 +287,17 @@ export function createAdapters(call) {
     ...briefAPI(call),
     ...sheetPreviewAPI(call),
     ...pngInputAPI(call),
-    ...dimensionAPI(call),
     ...markupAPI(call),
     ...auxiliaryAPI(call),
-    ...pictureAPI(call),
-    ...additionsAPI(call),
-    ...copyAPI(call),
     ...cliOptionsAPI(call),
     ...protocolAPI(call),
-    ...changesAPI(call),
-    ...transformAPI(call),
-    ...fontAPI(call),
-    ...partAPI(call),
-    ...reachAPI(call),
     ...editAuditAPI(call),
-    ...questionsAPI(call),
-    ...leaderAPI(call),
-    ...scalarAPI(call),
-    ...layoutAPI(call),
-    ...mediaAPI(call),
-    ...tableAPI(call),
-    ...canonicalAPI(call),
-    ...modelerAPI(call),
-    ...definitionsAPI(call),
-    parseShx: shxReader(call),
-    ...geometryAPI(call),
-    ...curvesAPI(call),
     ...measureAPI(call),
-    ...pageSizesAPI(call),
     ...rasterAPI(call),
     ...codes,
     ...dwgEdits(call, storedPage, reader, decodeContainer),
     ...paragraphs,
     deflatePDF: plots.deflatePDF,
-    ...mtextAPI(call, within),
     compressPage,
     decompressPage,
     dwgJSON(json) {
@@ -393,6 +331,7 @@ export function createAdapters(call) {
     async readDXF(input, options) {
       return readDXF(input, options, call);
     },
+    inOneRun,
     drawingPictures(drawing, options) {
       return output("pictures", drawing, options);
     },
@@ -410,7 +349,9 @@ export function createAdapters(call) {
       if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
+      return version === "R12"
+        ? r12(drawing)
+        : within(() => toDXFR2018(drawing, options, call, validation.lint));
     },
     toPDF(drawing, options = {}) {
       return (

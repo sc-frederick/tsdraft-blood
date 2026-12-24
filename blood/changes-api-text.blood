@@ -1,7 +1,5 @@
 namespace tsdraft
 
-priv fn ch_problem(message:str) -> str { "{\"problem\":${std.json.encode(message)}}" }
-
 // An unknown escape consumes just one UTF-16 code unit in the host.
 // Consuming half a surrogate pair can't be represented by a Blood str.
 priv fn ch_escapes(value:str) fails { DrawingError } {
@@ -10,68 +8,6 @@ priv fn ch_escapes(value:str) fails { DrawingError } {
         if value.byte(i)=='\\' && value.byte(i+1)>=240 { fail drawing_error("Split surrogate in paragraph") }
         i+=1
     }
-}
-
-// Only the live adapter sends isolated UTF-16 code units. Never make
-// a Blood string out of a partial pair.
-priv fn ch_units(list:std.json.DocNode) -> Vec<u16> fails { DrawingError } {
-    if !list.is_array() || list.len()==0 || list.len()>4096 { fail drawing_error("Invalid edit units") }
-    let units:Vec<u16> = []
-    let it=list.elems()
-    while it.next(list) is .Some(n) {
-        let code=n.as_u64() ?? fail drawing_error("Invalid UTF-16 code unit")
-        if code>65535 { fail drawing_error("Invalid UTF-16 code unit") }
-        units.push(code.to_u16())
-    }
-    units
-}
-
-priv fn ch_written(value:str) -> str {
-    value.replace("\\","\\\\").replace("{","\\{").replace("}","\\}").replace("\n","\\P")
-}
-
-priv fn ch_unpaired(list:std.json.DocNode,whole:bool) -> str fails { DrawingError } {
-    let units=ch_units(list)?
-    let i=0u64
-    while i<units.len() {
-        let c=units[i]
-        if c>=0xd800 && c<=0xdfff {
-            if c<0xdc00 && i+1<units.len() && units[i+1]>=0xdc00 && units[i+1]<=0xdfff { i+=2; continue }
-            let before=std.utf16.utf16_to_utf8_strict(units[0..i]) ?? fail drawing_error("Invalid prefix")
-            let what=if whole { "the new value" } else { "the replacement as written" }
-            let prefix=if whole { before } else { ch_written(before) }
-            let issue=le_unheld(prefix,what,true)
-            if !issue.is_empty() { return ch_problem(issue) }
-            return ch_problem("$what holds half of a pair of surrogates, ${le_control(c.to_u32())}, at ${lint_units16(prefix)}, which a paragraph's value cannot hold")
-        }
-        i+=1
-    }
-    fail drawing_error("Expected an isolated surrogate")
-}
-
-// An ill-formed needle that occurs once in plain well-formed text must
-// start or end inside a surrogate pair. Formatted text needs the original
-// token offsets, and ambiguous searches need a JS string in the message.
-priv fn ch_split(value:str,list:std.json.DocNode,to:str) -> str fails { DrawingError } {
-    let issue=le_unheld(ch_written(to),"the replacement as written",true)
-    if !issue.is_empty() { return ch_problem(issue) }
-    let needle=ch_units(list)?
-    if (try std.utf16.utf16_to_utf8_strict(needle)) is .Ok(_) { fail drawing_error("Expected a split pair") }
-    if value.len()*needle.len()>1000000 || value.contains("\\") || value.contains("%%") ||
-        value.contains("{") || value.contains("}") || !le_unheld(value,"",true).is_empty() { fail drawing_error("Expected plain text and a split pair") }
-    let units=std.utf16.utf8_to_utf16(value)
-    let found=false
-    if units.len()>=needle.len() {
-        for i in 0..=units.len()-needle.len() {
-            let j=0u64
-            while j<needle.len() && units[i+j]==needle[j] { j+=1 }
-            if j!=needle.len() { continue }
-            if found { fail drawing_error("Ambiguous split pair") }
-            found=true
-        }
-    }
-    if !found { fail drawing_error("No split pair") }
-    ch_problem("the replacement would split a pair of surrogates")
 }
 
 priv fn ch_value(before:str,change:std.json.DocNode,paragraph:bool,standalone:bool=false) -> (str,str) fails { DrawingError } {
@@ -159,49 +95,4 @@ priv fn ch_place(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,value:str,h:f64
     placed.put("height",ch_num(height)?)
     placed.put("widthFactor",ch_num(width)?)
     placed.json()
-}
-
-priv fn ch_line(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,value:str,height:f64) -> str fails { DrawingError } {
-    let out=DxJson {}
-    out.text("value",value)
-    out.put("height",ch_num(height)?)
-    out.put("placed",ch_place(r,x,e,value,height)?)
-    out.json()
-}
-
-priv fn ch_attributes(r:std.json.DocNode,x:LeIndex,e:std.json.DocNode,c:std.json.DocNode,mut fonts:bool) -> (str,str) fails { DrawingError } {
-    if c.len()>EDIT_KEYS { fail drawing_error("Attribute change count") }
-    let list=cad_field(e,"attributes")
-    let tags:std.BTreeMap<str,(u64,std.json.DocElems)> = std.BTreeMap.new()
-    let it=list.elems()
-    for i in 0..list.len() {
-        let pos=it
-        let a=it.next(list) ?? break
-        let name=cad_str(a,"tag")
-        if !std.text.is_ascii(name) { fail drawing_error("Unicode tag folding") }
-        let key=name.ascii_upper_str()
-        let number=if tags.contains(key) { LE_GLOBAL } else { i }
-        tags.insert(move key,(number,pos))
-    }
-    let patches:Vec<str> = []
-    let left=8388608u64
-    for m in edit_members(c) {
-        if !std.text.is_ascii(m.key) { fail drawing_error("Unicode tag folding") }
-        let tag=std.json.encode(m.key)
-        let (i,pos)=tags.get_cloned(m.key.ascii_upper_str()) ?? return ("","the insert holds no attribute of the tag $tag")
-        if i==LE_GLOBAL { return ("","the insert holds two attributes of the tag $tag") }
-        let a=le_node(list,pos)?
-        let cost=a.raw_bytes().len+4096
-        if cost>left { fail drawing_error("Attribute work limit") }
-        left-=cost
-        let cursor=m.cursor
-        let change=(cursor.next(c) ?? fail drawing_error("Missing change")).value
-        fonts=true
-        let paragraph=a.get("paragraph").is_some()
-        let (value,why)=ch_value(cad_str(a,"value"),change,paragraph)?
-        if !why.is_empty() { return ("","the attribute ${tag}: $why") }
-        let patch=if paragraph { "{\"value\":${std.json.encode(value)}}" } else { ch_line(r,x,a,value,cad_num(a,"height"))? }
-        patches.push("[$i,$patch]")
-    }
-    (dx_array(patches),"")
 }

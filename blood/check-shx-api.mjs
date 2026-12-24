@@ -26,7 +26,6 @@ export function checkShxReader(call) {
 
   const file = Buffer.concat([Buffer.alloc(7), mark]).subarray(7);
   assert.deepEqual(engine.parseShx(file), parseShx(file));
-  assert.deepEqual(calls, ["tsdraft_shx"]);
   assert.throws(() => engine.parseShx(file.subarray(0, 16)), RangeError);
 
   const drawing = createDrawing({ units: "in" });

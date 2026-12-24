@@ -1,0 +1,220 @@
+name: Update Blood
+
+# Move to a new Blood release once all of CI passes on it. The update goes on a
+# branch, and this branch only moves to the commit that was tested. A release
+# that fails is tried once more by the next run, in case a test was flaky. Its
+# second commit says "Try: 2", and one that says so is not tried again.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      again:
+        description: Try again a release that failed or already has a PR
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: update-blood-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  # The schedule runs on the default branch. A run by hand updates its own.
+  BASE: ${{ github.ref_name }}
+  BOT: 41898282+github-actions[bot]@users.noreply.github.com
+
+jobs:
+  find:
+    name: Look for a release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      try: ${{ steps.find.outputs.try }}
+    steps:
+      - id: find
+        env:
+          AGAIN: ${{ inputs.again }}
+        run: |
+          now=$(gh api "repos/$GH_REPO/contents/blood/package.blood?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' |
+            sed -n 's/^ *toolchain: "\(.*\)"$/\1/p')
+          new=$(gh api repos/anomalyco/blood/releases/latest --jq '.tag_name | ltrimstr("v")')
+          [[ $now =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$(printf '%s\n' "$now" "$new" | sort -V | tail -1)" = "$now" ]; then
+            say "Blood $now is the newest release."
+            exit
+          fi
+
+          # A try by hand is the last one too.
+          try=2
+          if [ "$AGAIN" != true ]; then
+            # Count only this repository's branches, so a fork can't hold back an update.
+            pr=$(gh api --paginate "repos/$GH_REPO/pulls?state=all&base=$BASE&per_page=100" |
+              jq -r --arg end "blood-$new" '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | endswith($end)) | .html_url' |
+              head -1)
+            if [ -n "$pr" ]; then
+              say "Blood $new already has a PR: $pr"
+              exit
+            fi
+            tried=$(gh api "repos/$GH_REPO/git/matching-refs/heads/update/blood-$new" |
+              jq -r --arg ref "refs/heads/update/blood-$new" '.[] | select(.ref == $ref) | .object.sha')
+            if [ -z "$tried" ]; then
+              try=1
+            else
+              once=$(gh api "repos/$GH_REPO/git/commits/$tried" |
+                jq '.committer.email == env.BOT and (.message | split("\n") | any(. == "Try: 2") | not)')
+              if [ "$once" != true ]; then
+                say "Blood $new was tried twice, or someone is working on it. See the branch update/blood-$new."
+                exit
+              fi
+            fi
+          fi
+
+          say "Updating Blood $now to $new, try $try."
+          printf '%s\n' "version=$new" "try=$try" >>"$GITHUB_OUTPUT"
+
+  # This checks the release and changes files. It runs nothing from the release.
+  prepare:
+    name: Put it on a branch
+    needs: find
+    if: needs.find.outputs.version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.update.outputs.sha }}
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      TRY: ${{ needs.find.outputs.try }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: update
+        run: |
+          branch=update/blood-$VERSION
+          git config user.name 'github-actions[bot]'
+          git config user.email "$BOT"
+          if git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
+            git log --format=%ce "$GITHUB_SHA..origin/$branch" | grep -Fvxq "$BOT"; then
+            echo "::error::$branch holds someone's work. Finish it there, or delete the branch first."
+            exit 1
+          fi
+          blood/update-toolchain.sh "$VERSION"
+          # Recorded before the test, so a run that dies can't lose count.
+          [ "$TRY" = 1 ] || git commit --amend --no-edit --trailer "Try: 2"
+          git push --force origin "HEAD:refs/heads/$branch"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+  # The new compiler runs only in here, where the token can only read.
+  test:
+    name: CI
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  # No checkout, so nothing the update brought runs beside this token.
+  merge:
+    name: Move to the tested commit
+    needs: [find, prepare, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      AGAIN: ${{ inputs.again }}
+    steps:
+      - run: |
+          # GitHub refuses this when the branch has moved on since the test.
+          if ! gh api --method PATCH "repos/$GH_REPO/git/refs/heads/$BASE" -f sha="$SHA" -F force=false >/dev/null; then
+            next="Run it by hand again."
+            if [ "$AGAIN" != true ]; then
+              # Without its branch the release counts as new.
+              gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
+              next="The next run tries again."
+            fi
+            echo "Blood $VERSION passed, but \`$BASE\` has changed since. $next" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "\`$BASE\` now uses Blood $VERSION, at $SHA." | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
+      - &replace
+        name: Close the PRs of older releases
+        if: needs.test.result == 'success' || needs.find.outputs.try == '2'
+        run: |
+          gh api --paginate "repos/$GH_REPO/pulls?state=open&base=$BASE&per_page=100" |
+            jq -r '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | startswith("update/blood-")) | "\(.number) \(.head.ref)"' |
+            while read -r number ref; do
+              [ "$ref" = "update/blood-$VERSION" ] && continue
+              gh pr close "$number" --comment "Blood $VERSION replaces this one."
+            done
+
+  report:
+    name: Say what failed
+    needs: [find, prepare, test]
+    if: ${{ !cancelled() && needs.find.outputs.version && needs.test.result != 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      TRY: ${{ needs.find.outputs.try }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: List what failed
+        run: |
+          {
+            echo "Blood $VERSION didn't pass, so \`$BASE\` still uses the old one. These failed in [this run]($RUN):"
+            echo
+            gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+              jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") |
+                "- [\(.name)](\(.html_url)): " + (first(.steps[] | select(.conclusion == "failure") | .name) // .conclusion)'
+            if [ -n "$SHA" ] && [ "$TRY" = 1 ]; then
+              echo
+              echo "The next run tries it once more, in case a test was flaky."
+            elif [ -n "$SHA" ]; then
+              echo
+              echo "The update is on \`update/blood-$VERSION\` at $SHA. Push the fixes there and merge it as usual."
+            fi
+          } >body.md
+          tee -a "$GITHUB_STEP_SUMMARY" <body.md
+      - name: Open its PR
+        if: needs.prepare.outputs.sha && needs.find.outputs.try == '2'
+        run: |
+          branch=update/blood-$VERSION
+          number=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%/*}:$branch" --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --body-file body.md
+          elif ! gh pr create --base "$BASE" --head "$branch" --title "Update Blood to $VERSION" --body-file body.md 2>error.txt; then
+            cat error.txt
+            # Any other refusal is a fault here.
+            grep -q 'not permitted to create or approve pull requests' error.txt
+            {
+              echo
+              echo "No PR was opened: GitHub Actions may not open one here. [Open it by hand]($GITHUB_SERVER_URL/$GH_REPO/compare/$BASE...$branch?expand=1), or allow it under Settings, Actions, General."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
+      - *replace
