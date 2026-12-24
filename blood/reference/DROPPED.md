@@ -82,7 +82,7 @@ Random files and edits, answered by both libraries, show these differences that 
 - Edits of damaged DWG files, 5 of 12,620: which of two problems is named first, and a copy in a file with two
   layouts of one name.
 - Names in damaged files: a `\U+` escape in a layout's name, and bytes that are no text in the name of a block.
-- A read of more than 64 MiB as JSON is refused. TypeScript has no such limit in memory.
+- A read of more than 128 MB as JSON is refused, the limit of npm's command. TypeScript's library had none.
 - Letters added in Unicode 16 and 17 may match in one library and not in the other, by the table each holds.
 
 ## 4 builder
