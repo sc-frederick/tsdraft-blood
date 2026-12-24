@@ -51,7 +51,9 @@ printable line.
 ## Links between sheets
 
 Call `d.link(id, layout: ...)` inside a layout to make an entity of the sheet clickable in the PDF,
-or `d.link_area(area, layout: ...)` for a part of the sheet. A click goes to the sheet `layout`
+or `d.link_area(area, layout: ...)` for a part of the sheet.
+
+A click goes to the sheet `layout`
 names, or zooms to the `view` rectangle of that sheet's paper, such as a detail's panel.
 
 ```blood
@@ -81,7 +83,7 @@ that does not plot has no box and gets no link.
 The PDF writes each link as a borderless link annotation. The same drawing gives the same bytes,
 and a drawing with no links plots exactly as it did before links existed.
 
-- **A sheet the PDF lacks.** A link to a sheet outside the PDF is left out, so a single sheet's PDF
+- **A sheet the PDF lacks.** A link to a sheet outside the PDF is left out. So a single sheet's PDF
   has none to other sheets.
 - **DXF and DWG.** The links stay out of both files.
 

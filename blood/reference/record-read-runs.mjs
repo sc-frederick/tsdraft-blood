@@ -1,12 +1,14 @@
-// Make TypeScript's own answer the wanted output of every saved read-dxf and read-dwg run.
+// Make TypeScript's own answer the wanted output of every saved run of read-dxf, read-dwg,
+// edit-dxf and edit-dwg.
 //   node blood/reference/record-read-runs.mjs [names...]
 // As record-reads.mjs does for calls: Blood's readers list some keys in another order, so
-// the wanted JSON has its keys sorted and "repeat" sorts Blood's before it compares.
+// the wanted JSON has its keys sorted and "repeat" sorts Blood's before it compares. An edit is
+// compared by its bytes.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { readDWG, readDXF } from "../../src/index.ts";
+import { editDWG, editDXF, readDWG, readDXF } from "../../src/index.ts";
 
 const folder = join(import.meta.dirname, "runs");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -53,7 +55,7 @@ for (const name of names) {
   let count = 0;
   for (const run of runs) {
     const [command] = run.args;
-    if (run.program !== "tsdraft-blood" || !/^read-(dxf|dwg)$/.test(command)) continue;
+    if (run.program !== "tsdraft-blood" || !/^(read|edit)-(dxf|dwg)$/.test(command)) continue;
     const at = (file) => parts[run.files.find((f) => `{root}/${f.path}` === file).blob];
     const source = run.args.at(-1);
     const given = run.args.indexOf("--options");
@@ -66,6 +68,24 @@ for (const name of names) {
     }
     if (run.args.includes("--geometry")) options.geometry = true;
     const file = new Uint8Array(source === "-" ? parts[run.stdin] : at(source));
+    count++;
+    if (command.startsWith("edit-")) {
+      const dwg = command === "edit-dwg";
+      try {
+        const plan = JSON.parse(at(run.args[1]));
+        const scope = { geometry: true, only: plan.only, ...(dwg ? {} : { fieldText: true }) };
+        const read = await (dwg ? readDWG : readDXF)(file, scope);
+        const out = Buffer.from((dwg ? editDWG : editDXF)(file, plan, read));
+        run.stdout = keep(out, out.includes(0) ? 2048 : 16384);
+        run.status = 0;
+        run.stderr = keep(Buffer.alloc(0));
+      } catch (error) {
+        run.status = 1;
+        run.stdout = keep(Buffer.alloc(0));
+        run.stderr = keep(Buffer.from(`tsdraft: ${error.message}\n`));
+      }
+      continue;
+    }
     try {
       const read = await (command === "read-dwg" ? readDWG : readDXF)(file, options);
       run.status = 0;
@@ -76,7 +96,6 @@ for (const name of names) {
       run.stdout = keep(Buffer.alloc(0));
       run.stderr = keep(Buffer.from(`tsdraft: ${error.message}\n`));
     }
-    count++;
   }
   if (count === 0) continue;
 
@@ -108,5 +127,5 @@ for (const name of names) {
     pledgedSrcSize: data.length,
   });
   writeFileSync(path, packed);
-  console.log(`${name}: ${count} reads of ${runs.length} runs, ${packed.length} packed`);
+  console.log(`${name}: ${count} reads and edits of ${runs.length} runs, ${packed.length} packed`);
 }

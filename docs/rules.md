@@ -422,7 +422,7 @@ A warning normally allows DXF export. The exception is [`check-capped`](#check-c
 | `xref`                   | An unplaced reference may be purged when the file opens.                                                                                              |
 | `viewport`               | The viewport extends beyond the paper or its view contains nothing from model space.                                                                  |
 | `link`                   | A [sheet link](plotting.md#links-between-sheets) goes to a missing sheet or entity, or its rectangle is empty or reaches past the paper.              |
-| `linetype-shape`         | Check that the shape file is beside the drawing and has the specified shape. The drawing stores a filename. A missing shape leaves a gap in the plot. |
+| `linetype-shape`         | Check that the shape file is beside the drawing and has the shape. A missing shape leaves a gap in the plot. |
 
 ### `check-capped`
 

@@ -262,7 +262,9 @@ plotting date fields for the CAD app.
 ### A firm's title block as an xref
 
 Use a relative path from each sheet and follow
-[the border file requirements](#what-the-borders-file-may-hold). The title block's `preview` is a
+[the border file requirements](#what-the-borders-file-may-hold).
+
+The title block's `preview` is a
 drawing that stands in for the referenced file. For a file that exports its standard, the command
 uses this preview if `xrefs()` supplies no replacement. See [Standards](standard.md#the-command).
 

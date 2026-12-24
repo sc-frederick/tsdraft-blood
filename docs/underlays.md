@@ -9,6 +9,7 @@ For a standalone PNG or JPEG, use [an image](images.md).
 
 `d.underlay(path, at, ...)` places the lower-left corner of a PDF page at `at`. Here page 2
 of the architect's plan starts at the origin with a 50% fade.
+
 `pdfinfo -f 2 -l 2 arch/A-101.pdf` prints the page's width and height in points, 72 to an inch.
 
 ```blood
@@ -121,9 +122,8 @@ The saved drawing has the page number and scale, and the PDF supplies the size.
 
 ### Supported PDF structures
 
-It reads cross-reference tables, streams and hybrids, preferring newer appended
-updates, and handles packed objects in object streams and FlateDecode with or without a PNG
-predictor.
+It reads cross-reference tables, streams and hybrids, and prefers newer appended updates. It also reads
+packed objects in object streams, and FlateDecode with or without a PNG predictor.
 
 If cross-references are broken, it scans for object headers. Encrypted files work when the
 pages are outside object streams.

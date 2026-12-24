@@ -15,6 +15,25 @@ One line per case, with the reason. A failing case is not dropped: count it as f
 
 ## 6 agents
 
+`cli/test` had 60 cases for `mcp` (35), `docs` (5), `feedback` (19) and the guide (1). 57 are Blood tests
+now, and these 3 have none:
+
+- `mcp`, "MCP answers over a socket pair that Node did not recognize as its standard streams". It tested
+  how Node opens its own standard streams. Blood reads file descriptor 0.
+- `mcp`, "a waiting process that died is not given the next program". Node kept a warm process for the next
+  program. Blood starts one for each program, so none waits.
+- `feedback`, "with feedback off, the command loads nothing of it beyond the mode". It counted the modules
+  Node loaded. One native program has none to load. That nothing is kept or sent is still tested.
+
+Three are ported in part. "programs at once, and one cancelled as it starts, leave one process waiting"
+tests the queue and the cancelled call, since there is no waiting process to count. The two about
+`check` running `tsc` test the same turn of the loop with the Blood compiler, which `render` and
+`execute` run themselves.
+
+`render`'s cases about the JSON brief test the change report instead, which is what the tool answers now.
+There was no `export` command in the TypeScript.
+
+
 ## 7 examples
 
 ## 8 tools

@@ -854,6 +854,14 @@ Makes an entity of this sheet, by its `id`, go to another sheet when it is click
 
 Makes a part of this sheet, as `(left, bottom, right, top)`, go to another sheet. It takes the options of `link`.
 
+## d.draw_callouts(file, requests, options)?
+
+Places notes clear of a read file and of what is drawn so far, and draws them. It returns a report. [Editing files](../docs/editing.md) has the requests and options.
+
+## d.place_callouts(file, requests, options)?
+
+The same report without drawing anything.
+
 ## d.problem()
 
 The first refused call as an `Option<DrawingError>`, or `.None`. Calls after it did nothing. The command reports

@@ -1,0 +1,381 @@
+// The records of a DWG as an edit reads and changes them: each decoded by its
+// layout and held to encode back byte for byte before it changes, and the
+// records that own and refer to each. edit-records.ts is the reference.
+namespace tsdraft
+
+// A record, and whether its last byte is filled with ones.
+pub struct DeRecord { rec: DgValue, ones: bool }
+
+pub struct DeFile {
+    file: DgFile
+    doc: DgDocument
+    decoder: DgDecoder
+    vars: DgValue
+    crc: [u16; 2048]
+    // Each record decoded, or why it cannot be changed.
+    held: std.BTreeMap<u64,DeRecord> = std.BTreeMap.new()
+    whys: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    // The records changed so far, by their places in the document.
+    slots: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    places: Vec<u64> = []
+    changed: Vec<DeRecord> = []
+    // The records each owns, and the references to each: the record that holds
+    // one, and its place among the document's.
+    child_starts: Vec<u64> = []
+    child_list: Vec<u64> = []
+    from_starts: Vec<u64> = []
+    from_list: Vec<(u64,u64)> = []
+}
+
+// The statement of an error that belongs to none.
+priv const DE_NONE: u64 = 0xffffffffffffffff
+
+// An error of the statement at `s`, which the site of the error keeps past 0.
+priv fn de_error(message: str, s: u64) -> DrawingError { DrawingError { message:message.clone(),site:s.wrapping_add(1) } }
+
+pub fn de_open(input: [u8]) -> DeFile fails { DrawingError } {
+    let file = dg_open(input)?
+    let version = file.version
+    let units = std.num.min(input.len()*48,1073741824)
+    let decoder = DgDecoder { version,foreign_page:version < 21 && file.page != 30,layouts:dg_layout_table(version)?,
+        budget:DgBudget { units,left:units } }
+    let objects = file.sound("AcDb:AcDbObjects")?
+    let _ = file.sound("AcDb:Handles")?
+    if version >= 18 && (objects.len() < 4 || objects[0] != 0xca || objects[1] != 0x0d) {
+        fail drawing_error("the section AcDb:AcDbObjects does not start as one does")
+    }
+    let malformed = DxCounts {}
+    let fixed = dg_fixed(file,mut decoder,mut malformed)?
+    let paper = if fixed.vars.get("paperSpaceBlock") is .Some(v) { v.h } else { 0 }
+    let model = if fixed.vars.get("modelSpaceBlock") is .Some(v) { v.h } else { 0 }
+    let doc = dg_document(mut file,move fixed.classes,paper,model,mut decoder,true)?
+    decoder.budget = DgBudget { units,left:units }
+    decoder.keep = true
+    DeFile { file:move file,doc:move doc,decoder:move decoder,vars:move fixed.vars,crc:object_crc_table() }
+}
+
+pub fn DeFile.count(f: DeFile) -> u64 { f.doc.handles.len() }
+
+pub fn DeFile.kind(f: DeFile, i: u64) -> str {
+    let kind = f.doc.kinds[i]
+    if f.doc.classes.get_view(kind.to_u64()) is .Some(c) { return c.name.clone() }
+    let name = dg_fixed_kind(kind)
+    if name.is_empty() { "type $kind" } else { name }
+}
+
+pub fn DeFile.hex(f: DeFile, i: u64) -> str { dg_hex(f.doc.handles[i]) }
+
+// A record as an error names it.
+pub fn DeFile.what(f: DeFile, i: u64) -> str { "${f.kind(i)} ${f.hex(i)}" }
+
+pub fn DeFile.index(f: DeFile, h: u64) -> Option<u64> { f.doc.by_handle.get_cloned(h) }
+
+pub fn DeFile.index_hex(f: DeFile, handle: str) -> Option<u64> { f.index(dg_parse_hex(handle) ?? return .None) }
+
+// The handle a field of record i names, or 0 for none.
+pub fn DeFile.key(f: DeFile, i: u64, v: DgValue) -> u64 { dg_absolute(v,f.doc.handles[i]) ?? 0 }
+
+pub fn DeFile.field_key(f: DeFile, i: u64, r: DgValue, key: str) -> u64 {
+    if r.get(key) is .Some(v) { f.key(i,v) } else { 0 }
+}
+
+// Record i decoded, or why it cannot be changed: an empty text for one that can.
+pub fn DeFile.why(mut f: DeFile, i: u64) -> str fails { DrawingError } {
+    if f.held.contains(i) { return "" }
+    if f.whys.get_cloned(i) is .Some(why) { return why }
+    let why = f.decode(i)?
+    if !why.is_empty() { f.whys.insert(i,why.clone()) }
+    why
+}
+
+pub fn DeFile.decode(mut f: DeFile, i: u64) -> str fails { DrawingError } {
+    if (f.doc.flags[i] & (DG_BROKEN | DG_CRC | DG_ANYTHING)) != 0 { return "its record does not read whole" }
+    let .Some(plan) = f.decoder.layouts.of(f.doc.layout(i)) else { return "tsdraft has no layout for the kind ${f.kind(i)}" }
+    let begin = f.doc.begins[i].to_u64()
+    let data = f.doc.data(i)
+    let .Some(d) = f.decoder.record(data,begin,f.doc.streams[i],plan)? else { return "its record does not decode: it does not read to its end" }
+    let base = 8*(f.doc.offsets[i]+f.doc.heads[i].to_u64())
+    let end = data.len()*8
+    if d.end != d.stop { return "its record does not decode: data read to ${d.end-begin}, stream is ${d.stop-begin} bits" }
+    if d.text.is_some() && d.text_read != d.text_end { return "its record does not decode: text read to ${base+d.text_read}, ends ${base+d.text_end}" }
+    if d.handle_end+8 <= end { return "its record does not decode: ${end-d.handle_end} bits left in the handle stream" }
+    let ones = d.handle_end >= end
+    for p in d.handle_end..end { if dg_bit(data,p) == 1 { ones = true } }
+    let bytes = de_encoded(f.doc.kinds[i].to_u64(),f.decoder.layouts.plans[plan].fields,d.rec,ones,f.crc)?
+    let was = f.doc.objects.view_of()[f.doc.offsets[i]..f.doc.offsets[i]+f.doc.lengths[i]]
+    if !std.bytes.eq(bytes,was) { return "its record does not encode back to its bytes" }
+    f.held.insert(i,DeRecord { rec:move d.rec,ones })
+    ""
+}
+
+// The record as the file holds it, once `why` has found it can change.
+pub fn DeFile.was(f: DeFile, i: u64) -> view DgValue from { f } fails { DrawingError } {
+    let .Some(d) = f.held.get_view(i) else { fail drawing_error("The ${f.what(i)} is not decoded") }
+    d.rec
+}
+
+// The place of record i among the changed ones, which it joins, or an error
+// that says what changes it and why it cannot change.
+pub fn DeFile.touch(mut f: DeFile, i: u64, what: str, s: u64) -> u64 fails { DrawingError } {
+    if f.slots.get_cloned(i) is .Some(k) { return k }
+    f.need(i,what,s)?
+    let d = f.held.get_cloned(i) ?? fail drawing_error("The ${f.what(i)} is not decoded")
+    f.slots.insert(i,f.changed.len())
+    f.places.push(i)
+    f.changed.push(move d)
+    f.changed.len()-1
+}
+
+pub fn DeFile.need(mut f: DeFile, i: u64, what: str, s: u64) fails { DrawingError } {
+    let why = f.why(i)?
+    if !why.is_empty() { fail de_error("$what changes the ${f.what(i)}, and $why, so it is refused",s) }
+}
+
+// The record as the file holds it, as a value of its own.
+pub fn DeFile.old(f: DeFile, i: u64) -> DgValue fails { DrawingError } {
+    let d = f.held.get_cloned(i) ?? fail drawing_error("The ${f.what(i)} is not decoded")
+    move d.rec
+}
+
+// The record as changed so far, or as the file holds it.
+pub fn DeFile.now(f: DeFile, i: u64) -> view DgValue from { f } fails { DrawingError } {
+    if f.slots.get_cloned(i) is .Some(k) { return f.changed[k].rec }
+    f.was(i)?
+}
+
+// The common start of record i as far as its handles, or none where it does not read.
+pub fn DeFile.head(mut f: DeFile, i: u64) -> Option<DgValue> fails { DrawingError } {
+    if (f.doc.flags[i] & DG_BROKEN) != 0 { return .None }
+    let plan = f.decoder.layouts.of(if f.doc.is_entity(i) { "entity" } else { "#80" }) ?? fail drawing_error("no layout of a record's head")
+    let .Some(d) = f.decoder.record(f.doc.data(i),f.doc.begins[i].to_u64(),f.doc.streams[i],plan)? else { return .None }
+    .Some(move d.rec)
+}
+
+// The records whose owner is record i, in the order of the file.
+pub fn DeFile.children(mut f: DeFile, i: u64) -> Vec<u64> {
+    if f.child_starts.is_empty() {
+        let n = f.count()
+        let starts: Vec<u64> = Vec.filled(n+1,0)
+        let owner: Vec<u64> = Vec.filled(n,n)
+        for k in 0..n {
+            if (f.doc.flags[k] & DG_REPLACED) != 0 || f.doc.owners[k] == 0 { continue }
+            let o = f.index(f.doc.owners[k]) ?? continue
+            if o == k { continue }
+            owner[k] = o
+            starts[o+1] += 1
+        }
+        for k in 0..n { starts[k+1] += starts[k] }
+        let at = starts.clone()
+        let list: Vec<u64> = Vec.filled(starts[n],0)
+        for k in 0..n {
+            if owner[k] == n { continue }
+            list[at[owner[k]]] = k
+            at[owner[k]] += 1
+        }
+        f.child_starts = move starts
+        f.child_list = move list
+    }
+    f.child_list.view_of()[f.child_starts[i]..f.child_starts[i+1]].to_vec()
+}
+
+// Each reference to record i from another: the record that holds it, and the
+// place of the reference among the document's.
+pub fn DeFile.referrers(mut f: DeFile, i: u64) -> Vec<(u64,u64)> {
+    if f.from_starts.is_empty() {
+        let n = f.count()
+        let total = f.doc.refs.handles.len()
+        let targets: Vec<u64> = Vec.filled(total,n)
+        let starts: Vec<u64> = Vec.filled(n+1,0)
+        for k in 0..n {
+            if (f.doc.flags[k] & DG_REPLACED) != 0 { continue }
+            for r in f.doc.refs.starts[k]..f.doc.refs.starts[k+1] {
+                let t = f.index(f.doc.refs.handles[r]) ?? continue
+                if t == k { continue }
+                targets[r] = t
+                starts[t+1] += 1
+            }
+        }
+        for k in 0..n { starts[k+1] += starts[k] }
+        let at = starts.clone()
+        let list: Vec<(u64,u64)> = Vec.filled(starts[n],(0u64,0u64))
+        for k in 0..n {
+            for r in f.doc.refs.starts[k]..f.doc.refs.starts[k+1] {
+                let t = targets[r]
+                if t == n { continue }
+                list[at[t]] = (k,r)
+                at[t] += 1
+            }
+        }
+        f.from_starts = move starts
+        f.from_list = move list
+    }
+    f.from_list.view_of()[f.from_starts[i]..f.from_starts[i+1]].to_vec()
+}
+
+// The bytes of a changed record.
+pub fn DeFile.encoded(mut f: DeFile, slot: u64) -> Vec<u8> fails { DrawingError } {
+    let plan = f.plan(f.places[slot])?
+    de_encoded(f.doc.kinds[f.places[slot]].to_u64(),f.decoder.layouts.plans[plan].fields,f.changed[slot].rec,f.changed[slot].ones,f.crc)?
+}
+
+// Another record of record i's kind.
+pub fn DeFile.encode_as(mut f: DeFile, i: u64, r: DgValue, ones: bool) -> Vec<u8> fails { DrawingError } {
+    let plan = f.plan(i)?
+    de_encoded(f.doc.kinds[i].to_u64(),f.decoder.layouts.plans[plan].fields,r,ones,f.crc)?
+}
+
+pub fn DeFile.plan(mut f: DeFile, i: u64) -> u64 fails { DrawingError } {
+    f.decoder.layouts.of(f.doc.layout(i)) ?? fail drawing_error("tsdraft has no layout for the kind ${f.kind(i)}")
+}
+
+// A list of record i's handles that grows at its end, with its count.
+pub fn DgValue.append(mut r: DgValue, list: str, count: str, move v: DgValue) {
+    let k = r.at_list(list)
+    r.children[k].children.push(move v)
+    let n = r.children[k].children.len().to_f64()
+    if !count.is_empty() { r.put_n(count,n) }
+}
+
+// A list of the record, for a change to it in place.
+pub fn DgValue.at_list(mut r: DgValue, key: str) -> u64 {
+    let i = r.find(key)
+    if i == r.children.len() { r.children.push(DgValue { key:key.clone() }) }
+    i
+}
+
+pub fn DgValue.put_h(mut r: DgValue, key: str, code: f64, h: u64) { r.put(key,DgValue { h,y:code }) }
+
+pub fn DgValue.put_s(mut r: DgValue, key: str, text: str) { r.put(key,DgValue { text:text.clone() }) }
+
+pub fn DgValue.put_xy(mut r: DgValue, key: str, x: f64, y: f64, z: f64 = 0.0) { r.put(key,DgValue { x,y,z }) }
+
+pub fn DgValue.drop(mut r: DgValue, key: str) {
+    let i = r.find(key)
+    if i < r.children.len() { let _ = r.children.remove(i) ?? return }
+}
+
+pub fn de_encoded(kind: u64, fields: Vec<DwField>, rec: DgValue, ones: bool, crc: [u16]) -> Vec<u8> fails { DrawingError } {
+    let b = std.bytes.Bytes.new()
+    de_values(mut b,fields,rec,rec)?
+    de_framed(b,kind,[],if ones { 255 } else { 0 },crc)?
+}
+
+// A record from its tagged values. The header ends with four shorts and five
+// fixed bits, which its tail gives.
+priv fn de_framed(payload: [u8], kind: u64, tail: [u64], fill: u64, crc: [u16]) -> Vec<u8> fails { DrawingError } {
+    let d = FieldBits { bytes:std.bytes.Bytes.new() }
+    let t = FieldBits { bytes:std.bytes.Bytes.new() }
+    let h = FieldBits { bytes:std.bytes.Bytes.new() }
+    field_values(payload,mut d,mut t,mut h) catch { FieldError {} => { fail drawing_error("a record's values do not encode") } }
+    if kind == 0x10000 {
+        for n in tail { h.integer(n,true) }
+        h.put(0b10101,5)
+    }
+    let plain = d.finish()
+    let text = t.finish()
+    let refs = h.finish()
+    let out: Vec<u8> = Vec.filled(d.bytes.len()+t.bytes.len()+h.bytes.len()+64,0)
+    let n = frame_record(mut out.view_of_mut(),0,crc,kind,d.bytes,plain,t.bytes,text,h.bytes,refs,fill)
+    if n == 0 { fail drawing_error("a record is larger than one may be") }
+    out.view_of()[4..n].to_vec()
+}
+
+// The start a value stored against another is stored against.
+priv fn de_default(r: DgValue, key: str, prev: DgValue) -> f64 fails { DrawingError } {
+    let x = 0.0
+    let y = 0.0
+    if r.get("insertion") is .Some(v) { x = v.x; y = v.y }
+    match key {
+        "endX" => r.n("startX"), "endY" => r.n("startY"), "endZ" => r.n("startZ"),
+        "alignmentX" => x, "alignmentY" => y,
+        "scaleY" | "scaleZ" => r.n("scaleX",1.0),
+        "dx" => prev.n("x",prev.n("dx")), "dy" => prev.n("y",prev.n("dy")),
+        _ => fail drawing_error("field $key needs a default"),
+    }
+}
+
+priv fn de_values(mut b: std.bytes.Bytes, fields: Vec<DwField>, r: DgValue, prev: DgValue) fails { DrawingError } {
+    // A record holds its fields in the layout's order but for those a change added.
+    let next: u64 = 0
+    for f in fields {
+        let i = if next < r.children.len() && r.children[next].key == f.key { next } else { r.find(f.key) }
+        if i == r.children.len() { continue }
+        next = i+1
+        let v = r.children[i]
+        if f.list {
+            if f.kind == 7 {
+                b.push_byte(25)
+                b.push_u32_le(v.bytes.len().to_u32())
+                b.push_bytes(v.bytes)
+                if f.key == "insertMarks" { b.push_byte(7); b.push_byte(0) }
+            } else {
+                for k in 0..v.children.len() {
+                    if f.kind == 0 { de_values(mut b,f.nested,v.children[k],v.children[if k > 0 { k-1 } else { 0 }])? }
+                    else { de_scalar(mut b,f,v.children[k],0.0)? }
+                }
+            }
+        } else if f.kind == 0 { de_values(mut b,f.nested,v,v)? }
+        else { de_scalar(mut b,f,v,if f.kind == 17 { de_default(r,f.key,prev)? } else { 0.0 })? }
+    }
+}
+
+priv fn de_handle(mut b: std.bytes.Bytes, v: DgValue) {
+    b.push_byte(v.y.to_u8())
+    b.push_u64_le(rw_dwg_key(v.h).to_bits())
+}
+
+priv fn de_text(mut b: std.bytes.Bytes, v: DgValue) fails { DrawingError } {
+    if !v.bytes.is_empty() {
+        b.push_u32_le((v.bytes.len()/2).to_u32())
+        b.push_bytes(v.bytes)
+        return
+    }
+    let units = std.utf16.utf8_to_utf16(v.text)
+    if units.len() > 65534 { fail drawing_error("a text of ${units.len()} units does not encode") }
+    b.push_u32_le(units.len().to_u32())
+    for u in units { b.push_u16_le(u) }
+}
+
+priv fn de_scalar(mut b: std.bytes.Bytes, f: DwField, v: DgValue, base: f64) fails { DrawingError } {
+    let kind = f.kind
+    b.push_byte(if kind <= 18 { kind } else if kind == 19 { 18 } else if kind <= 22 { kind-1 } else { kind-2 })
+    match kind {
+        1 | 2 | 7 => { b.push_byte((dx_int32(v.x) & 255).to_u8()) }
+        3 | 4 | 8 | 9 => {
+            let n = (dx_int32(v.x) & 0xffffffff).to_u64()
+            if kind == 8 { b.push_u16_le((n & 65535).to_u16()) }
+            else { b.push_u32_le((if kind == 3 { n & 65535 } else { n }).to_u32()) }
+        }
+        5 => { b.push_u64_le(v.h) }
+        18 | 19 => { de_text(mut b,v)? }
+        20 | 21 => { de_handle(mut b,v) }
+        22 | 23 => {
+            b.push_u32_le((dx_int32(v.x) & 65535).to_u32())
+            b.push_u32_le((dx_int32(v.y) & 0xffffffff).to_u32())
+            b.push_byte((dx_int32(v.z) & 255).to_u8())
+            de_text(mut b,v)?
+            if v.get("book") is .Some(book) { de_text(mut b,book)? } else { b.push_u32_le(0) }
+        }
+        24 => {
+            b.push_u32_le((dx_int32(v.x) & 65535).to_u32())
+            b.push_u32_le((dx_int32(v.y) & 0xffffffff).to_u32())
+            b.push_u32_le((dx_int32(v.z) & 0xffffffff).to_u32())
+        }
+        25 => {
+            b.push_u32_le(v.children.len().to_u32())
+            for chunk in v.children {
+                b.push_u32_le(chunk.bytes.len().to_u32())
+                de_handle(mut b,chunk)
+                b.push_bytes(chunk.bytes)
+            }
+        }
+        _ => {
+            b.push_u64_le(v.x.to_bits())
+            if kind == 17 { b.push_u64_le(base.to_bits()) }
+            if kind >= 11 && kind <= 15 {
+                b.push_u64_le(v.y.to_bits())
+                if kind != 11 && kind != 13 { b.push_u64_le(v.z.to_bits()) }
+            }
+        }
+    }
+}
