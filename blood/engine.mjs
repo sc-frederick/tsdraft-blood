@@ -9,7 +9,6 @@ import { dwgFiles } from "./edit-dwg.mjs";
 import { compressPage, dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
-import { previewAPI } from "./preview.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
 import { reviewAPI } from "./review.mjs";
@@ -162,7 +161,6 @@ export function createAdapters(call) {
   }
 
   const { editDXF, dxfEditor } = dxfEdits(call);
-  const preview = previewAPI(call, tsdraft);
   const plots = plotAPI(call);
   const output = liveOutput(call, plots);
   const { readDWGDocument, ...dwgEdits } = dwgFiles(call);
@@ -195,7 +193,6 @@ export function createAdapters(call) {
     ...validation,
     ...reviewAPI(call, tsdraft),
     ...readOperations(call, tsdraft),
-    ...preview,
     ...scheduleAPI(call),
     ...standardAPI(call),
     ...cliGivenAPI(call),

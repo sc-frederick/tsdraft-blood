@@ -128,6 +128,28 @@ all 15 sheets 123 ms against 550. Pictures it needs one at a time, such as a `--
 `lintEdit` is quicker in Blood for a tiny drawing, or for an edit that adds thousands of entities to
 one. The standalone command and Blood's own edits keep Blood's copies of these checks.
 
+`lintEditJSON` and `editPreviewJSON` parse their text and ask TypeScript too, so one set of checks
+answers for an edit. Blood missed that a DWG can't hold some added texts, such as a centered "ДX".
+TypeScript is slower at `lintEditJSON` for an edit that adds a lot, and quicker or about even at the
+rest. Milliseconds for the permit set, with parsing its 3.1 MB of JSON, measured 2026-12-24. The
+first call in a new process is in brackets. "Adds" is the same move and 100 added texts:
+
+| Call and edit                | Blood, Wasm | Blood, native | TypeScript |
+| ---------------------------- | ----------: | ------------: | ---------: |
+| `lintEditJSON`, DXF, move    |     37 (64) |       26 (26) |    26 (34) |
+| `lintEditJSON`, DXF, adds    |     39 (76) |       30 (28) |   49 (106) |
+| `lintEditJSON`, DWG, move    |     38 (64) |       25 (26) |    26 (34) |
+| `lintEditJSON`, DWG, adds    |     40 (75) |       27 (32) |   59 (148) |
+| `editPreviewJSON`, DXF, move |    93 (181) |      75 (116) |    33 (45) |
+| `editPreviewJSON`, DXF, adds |   102 (219) |      92 (115) |   40 (101) |
+| `editPreviewJSON`, DWG, move |   130 (160) |      86 (116) |    32 (50) |
+| `editPreviewJSON`, DWG, adds |   110 (223) |      93 (123) |   53 (141) |
+
+[check-json.mjs](check-json.mjs) compares every call that takes or gives JSON text with its plain
+version. Two differences stay. `readDXFJSON` and `readDWGJSON` list some keys in another order. And
+`plotJSON`, `svgJSON`, `dwgJSON`, `inspectTextJSON`, `inspectDimensionsJSON` and `checkIntentJSON`
+can refuse a drawing that has an error, as `fromJSON` does, where the plain call takes it.
+
 ## TypeScript, small answers
 
 In TypeScript each of these takes under 1 ms. The median one takes 12 times as long through Wasm.

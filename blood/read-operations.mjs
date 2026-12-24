@@ -369,10 +369,17 @@ export function readOperations(call, reference) {
 
       return reference.placeCallouts(read, callouts, options);
     },
+    // TypeScript owns the checks of an edit and its preview. See owners.md.
     lintEditJSON(edit, read) {
       if (!isString(edit) || !isString(read)) throw new TypeError("Expected JSON text");
 
       return reference.lintEdit(JSON.parse(edit), JSON.parse(read));
+    },
+    editPreviewJSON(read, edit) {
+      if (!isString(read) || !isString(edit)) throw new TypeError("Expected read and edit JSON");
+      const original = JSON.parse(read);
+
+      return reference.editPreview(original, JSON.parse(edit));
     },
     lintEdit(edit, read, options) {
       const { data, ink } = lintSource(read, reference);
