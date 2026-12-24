@@ -233,6 +233,63 @@ test("a model arrow needs a target at every plotted scale, but only in views sho
   assert.match(found[0]!.message, /viewport #2 .*E-3.*1:12/);
 });
 
+for (const [units, per, paperUnits, plotScale] of [
+  ["in", 1, 0, 1],
+  ["in", 2, 0, 0.5],
+  ["in", 1, 1, 25.4],
+  ["mm", 25.4, 0, 1 / 25.4],
+] as const) {
+  test(`edited leader tips (${units}) use the printed tolerance at plot scale ${plotScale}`, async () => {
+    const d = createDrawing({ units });
+    d.line([0, -per], [0, per]);
+    d.layout("Plan", { paper: units === "in" ? "ANSI B" : "A3" }, (s) => {
+      s.viewport([12 * per, 2 * per], 4 * per, 4 * per, { center: [0, 0], ratio: 1 });
+      d.line([2 * per, 3 * per], [2 * per, 5 * per]);
+    });
+    const read = await readDXF(toDXF(d.build()), { geometry: true });
+
+    const layout = {
+      ...read.layouts[0]!,
+      media: "CUSTOM",
+      paperSize: [431.8, 279.4] as const,
+      plotRotation: 0,
+      paperUnits,
+      plotScale,
+    };
+
+    const file = { ...read, layouts: [layout] };
+
+    const edit = editDrawing({ file: "plan.dxf", sha256: read.sha256, name: "notes" }, (e) => {
+      e.layout("Plan", (page) => {
+        page.leaderStyle(paperStyle);
+
+        // One target on the layout, the other in the viewport. Each has a near hit and a miss.
+        for (const x of [2, 14]) {
+          for (const gap of [-0.04, 0.06]) {
+            page.leader("NOTE", {
+              style: "SHEET",
+              at: [(x + Math.sign(gap)) * per, 7 * per],
+              to: [(x + gap) * per, 4 * per],
+            });
+          }
+        }
+      });
+    }).build(file);
+
+    const preview = editPreview(file, edit);
+
+    const warnings = inspectReadText(preview.edited, {
+      handles: preview.added,
+      checkLeaderTips: true,
+    });
+
+    assert.deepEqual(
+      warnings.filter((w) => w.rule === "leader-tip-off-target").map((w) => w.bounds!.min[0]),
+      [2.06, 14.06].map((x) => Number((x * per).toFixed(6))),
+    );
+  });
+}
+
 test("a stretched circle has an elliptical rim and a hollow center", () => {
   const d = createDrawing({ units: "in" });
   d.leaderStyle(style);

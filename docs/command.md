@@ -400,11 +400,11 @@ drawing and shows the error.
 Pan, zoom and toggle layers to inspect the drawing. The page marks off, frozen and nonplotting
 layers and normally hides their entities.
 
-| Action                             | Result                                                                                                                              |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Click a diagnostic                 | Locate its entity and the call that drew it.                                                                                        |
-| Click an entity or viewport border | Copy its reference. If the browser blocks copying, select the displayed line. Clicking inside an insert selects the insert.         |
-| Shift-drag                         | Copy `view [x0, y0, x1, y1]` for `render --view` in drawing units. On sheets, get paper units and `layout "<name>"` for `--layout`. |
+| Action                             | Result                                                                                                                                     |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Click a diagnostic                 | Locate its entity and the call that drew it.                                                                                               |
+| Click an entity or viewport border | Copy its reference. If the browser blocks copying, select the displayed line. Clicking inside an insert selects the insert.                |
+| Shift-drag                         | Copy `view [x0, y0, x1, y1]` for `render --view` in drawing units. On sheets, get layout coordinates and `layout "<name>"` for `--layout`. |
 
 Read `plan.ts:42:7 entities[12] id "wall-n" layer A-WALL` as the call location, entity path (the
 diagnostic's `item`), ID and layer.
@@ -768,11 +768,14 @@ tsdraft render plan.ts --layout C-101 --view 29,0.5,35.5,3.5   # a sheet, in pap
 Use `x0,y0,x1,y1` from the lower-left to the upper-right corner. If the first number is negative,
 write `--view=-5,0,10,10`.
 
-| Input                    | Coordinates and contents                                                                                               |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `--view` alone           | Model space, in drawing units                                                                                          |
-| `--view` with `--layout` | Sheet in paper units. Only the visible parts of viewports appear. Miss every viewport and you see only sheet entities. |
-| Unknown layout           | Build fails with exit code 1.                                                                                          |
+For an imported layout, use the coordinates from the edit or
+warning box directly. The renderer applies the page setup's plot scale to the crop.
+
+| Input                    | Coordinates and contents                                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `--view` alone           | Model space, in drawing units                                                                                                 |
+| `--view` with `--layout` | Sheet in layout coordinates. Only the visible parts of viewports appear. Miss every viewport and you see only sheet entities. |
+| Unknown layout           | Build fails with exit code 1.                                                                                                 |
 
 ### Find the cropped output
 

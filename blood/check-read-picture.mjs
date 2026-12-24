@@ -250,6 +250,45 @@ try {
   };
 
   check("paper units", custom);
+  const scaled = createDrawing({ units: "in" });
+  scaled.line([-2, 0], [2, 0], { linetype: "HIDDEN" });
+  scaled.arc([0, 0], 1.5, 20, 250, { linetype: "HIDDEN" });
+  scaled.point([1, 1]);
+  scaled.layout("Plan", { paper: "ANSI B" }, (s) => {
+    s.viewport([14, 2], 4, 4, { center: [0, 0], ratio: 2 });
+    scaled.line([1, 1], [16, 1], { lineweight: 0.5 });
+    scaled.arc([5, 5], 2, 10, 200, { linetype: "HIDDEN" });
+    scaled.point([3, 3]);
+    scaled.text([3, 8], "PLOTTED", { height: 0.25 });
+  });
+  const sheets = await dxf(scaled.build());
+  const settings = { media: "CUSTOM", paperSize: [431.8, 279.4], plotRotation: 0 };
+
+  // A sheet can keep a paper tsdraft names, and still have a plot scale.
+  for (const [paperUnits, plotScale, page] of [
+    [1, 25.4],
+    [0, 1 / 25.4],
+    [0, 0.5, settings],
+    [1, 25.4, settings],
+    [1, 1 / 3, settings],
+    [0, 1e-320],
+    [0, -2],
+  ]) {
+    const layouts = sheets.layouts.map((l) => ({ ...l, ...page, paperUnits, plotScale }));
+    const name = "plot scale " + plotScale + (page ? " custom" : "");
+    check(name, { ...sheets, layouts });
+
+    for (const plotStyleTable of ["DWF Virtual Pens.ctb", "monochrome.ctb"])
+      check(name + " " + plotStyleTable, {
+        ...sheets,
+        layouts: layouts.map((l) => ({ ...l, plotStyleTable })),
+      });
+    check(name + " cropped", { ...sheets, layouts }, undefined, undefined, {
+      view: [3, 1, 16.5, 5],
+      margin: 0.25,
+    });
+  }
+
   const ole = frameFile(frameData(24));
 
   for (const olePictures of [false, true])

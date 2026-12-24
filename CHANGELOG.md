@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.2
+
+Imported sheets now use the plot scale saved in the page setup. Drawings created in code
+and layouts plotted at 1:1 need no changes.
+
+- A 15-inch line on a sheet set to 25.4 mm per drawing unit measures 381 mm in SVG and PDF.
+  Dash patterns scale with the drawing. The paper size and pen widths stay the same, and
+  PNG previews keep the correct line thickness.
+- On imported sheets, pass the box from a warning or edit directly to `--view`. The box and
+  margin use layout coordinates before plotting. Workbook previews also follow the plot scale.
+- Leader checks now use the printed distance from the arrow tip to its target, whether the
+  target is on the layout or visible through a viewport. Text-size warnings use the printed
+  height and report the viewport scale as it plots.
+
 ## 0.9.1
 
 Print one model on office or large-format paper in either orientation. Try the

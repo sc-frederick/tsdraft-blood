@@ -2043,7 +2043,7 @@ export function layoutPaper(paper: PaperInfo, plotScale = 1) {
       ? plotScale
       : 1;
 
-  return { width: paper.width / scale, height: paper.height / scale, scale };
+  return { width: paper.width / scale, height: paper.height / scale, units: paper.units, scale };
 }
 
 /** The sheet a viewport of a read layout must fit on. */

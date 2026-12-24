@@ -62,6 +62,9 @@ function checkSource(api) {
 
   compare(sample, 601);
   compare(sample.replace("<svg ", '<svg data-layout="A" '), 601);
+
+  for (const scale of ["25.4", "0.03937007874", "1"])
+    compare(sample.replace("<svg ", `<svg data-layout="A" data-plot-scale="${scale}" `), 601);
   compare(sample, 601, [...faces, { ...faces[1], face: "Final" }]);
   const replacement = [{ ...faces[1], face: "$&" }];
   assert.deepStrictEqual(
