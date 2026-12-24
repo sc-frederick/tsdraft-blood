@@ -42,10 +42,11 @@ for (const name of names) {
     params: { [constants.ZSTD_d_windowLogMax]: 27 },
   });
   const size = raw.readUInt32LE(0);
-  const { blobs, runs } = JSON.parse(raw.subarray(4, 4 + size));
+  const { blobs, shared = [], runs } = JSON.parse(raw.subarray(4, 4 + size));
   const parts = [];
   let start = 4 + size;
   for (const n of blobs) parts.push(raw.subarray(start, (start += n)));
+  for (const file of shared) parts.push(zstdDecompressSync(readFileSync(join(folder, "../shared", `${file}.zst`))));
   const keep = (bytes, limit = 16384) => {
     const large = bytes.length > limit;
     parts.push(large ? sum(bytes) : bytes);
@@ -123,8 +124,14 @@ for (const name of names) {
   // Only what the runs use, each once.
   const place = new Map();
   const out = [];
+  const common = [];
   const put = (i) => {
     const key = digest(parts[i]);
+    // Shared files are numbered after the blobs, whose count is known at the end.
+    if (shared.includes(key.slice(0, 16))) {
+      if (!common.includes(key.slice(0, 16))) common.push(key.slice(0, 16));
+      return -1 - common.indexOf(key.slice(0, 16));
+    }
     if (!place.has(key)) place.set(key, out.push(parts[i]) - 1);
     return place.get(key);
   };
@@ -135,7 +142,13 @@ for (const name of names) {
     for (const f of run.files) if (f.blob != null) f.blob = put(f.blob);
     for (const m of run.made) if (m.want) m.want.blob = put(m.want.blob);
   }
-  const index = Buffer.from(JSON.stringify({ blobs: out.map((b) => b.length), runs }));
+  const number = (i) => (i < 0 ? out.length - 1 - i : i);
+  for (const run of runs) {
+    if (run.stdin != null) run.stdin = number(run.stdin);
+    for (const want of [run.stdout, run.stderr, ...run.made.flatMap((m) => m.want ?? [])]) want.blob = number(want.blob);
+    for (const f of run.files) if (f.blob != null) f.blob = number(f.blob);
+  }
+  const index = Buffer.from(JSON.stringify({ blobs: out.map((b) => b.length), shared: common, runs }));
   const head = Buffer.alloc(4);
   head.writeUInt32LE(index.length);
   const data = Buffer.concat([head, index, ...out]);
