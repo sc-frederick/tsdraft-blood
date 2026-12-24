@@ -136,6 +136,12 @@ try {
     { ...leader, id: "edge", style: "N\u3000" },
     { ...leader, id: "blank", style: "\u3000" },
   ]);
+  // The text is refused before the style and the sizes.
+  compare("two faults", file, [
+    { ...leader, text: "😊", style: "missing" },
+    { ...leader, id: "delete", text: "\u007f", width: -1 },
+    { ...leader, id: "second line", text: ["A", "😊"], style: "" },
+  ]);
   const blocked = createDrawing({ units: "in" });
   blocked.leaderStyle(style);
   blocked.text([-0.1, -0.04], "BOX", { height: 0.1 });
@@ -210,6 +216,7 @@ try {
       { ...label, id: "wide", text: "\u3000" },
       { ...label, id: "wides", text: ["\u3000", "\u00a0"] },
       { ...label, id: "feed", text: "a\nb" },
+      { ...label, id: "diameter", text: "%%c5" },
     ]);
     compare("label with a tab", file, [{ ...label, text: "A\tB" }]);
     compare("rotated", file, [{ ...label, rotation: 30 }]);

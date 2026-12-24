@@ -21,10 +21,9 @@ import {
 import permit from "../examples/plan-set/set.ts";
 
 import { checkPreviewAdditions } from "./check-preview-add.mjs";
-import { checkPreviewLive } from "./check-preview-live.mjs";
 import { createAdapters } from "./engine.mjs";
 
-const hits = { preview: 0, audit: 0 };
+const hits = { lint: 0, audit: 0 };
 
 const native = process.argv.includes("--live")
   ? (await import("./native.mjs")).nativeEngine((call) => call)
@@ -35,7 +34,7 @@ const live = native
       const result = native(name, ...args);
 
       if (result?.length && result.length !== 4) {
-        if (name === "tsdraft_output") hits.preview++;
+        if (name === "tsdraft_output") hits.lint++;
 
         if (name === "tsdraft_edit_audit") hits.audit++;
       }
@@ -82,27 +81,6 @@ function check(label, input, statements = [], extra = {}) {
 
   assert.equal(actual.status, 0, label + " " + (actual.error?.message ?? actual.stderr));
   assert.deepEqual(JSON.parse(actual.stdout), expected, label);
-
-  if (live) {
-    const before = hits.preview;
-    const original = editPreview(input, edit);
-    const preview = live.editPreview(input, edit);
-    assert.deepEqual(preview, original, label + " live");
-    assert.deepEqual(live.editedRead(input, edit), original.edited, label + " edited");
-    assert.deepEqual(
-      live.editPreviewJSON(JSON.stringify(read), JSON.stringify(edit)),
-      editPreview(read, edit),
-      label + " saved",
-    );
-
-    assert.equal(hits.preview, before + 3, label + " native previews");
-
-    if (original.edited === input) assert.equal(preview.edited, input, label + " unchanged");
-
-    for (const entity of preview.drawn.model.entities ?? []) {
-      assert.ok(preview.edited.model.entities.includes(entity), label + " shared drawing record");
-    }
-  }
 
   count++;
 }
@@ -204,7 +182,6 @@ try {
   check("paper addition", r, [], adding([], { "A-101": [line] }));
   const previous = await readDWG(editDWG(bytes, plan, r), { geometry: true });
 
-  const compareLive = native && checkPreviewLive(native, r, previous, plan);
   check("replace in place", previous, [], adding([{ ...line, id: "wall" }]));
   check(
     "change kind",
@@ -279,14 +256,6 @@ try {
 
   assert.equal(unread.model.unread[0].handle, "FFFE");
   check("erase unread frame", unread, [erase("FFFE")]);
-
-  if (compareLive) {
-    const result = compareLive(unread, [erase("FFFE")]);
-    assert.equal(
-      result.edited.model.census.layers["0"].lineweights,
-      unread.model.census.layers["0"].lineweights,
-    );
-  }
 
   const media = createDrawing({ units: "in" });
   media.layout("Sheet", { paper: "ANSI A" }, () => {});
@@ -519,13 +488,6 @@ try {
     const b = await reader(blocks.build());
     const [insert, dim, label, note] = b.model.entities.map((e) => e.handle);
     const child = b.blocks.find((o) => o.name === "ONCE").entities[0].handle;
-
-    if (compareLive) {
-      // A conflict on the owner need not cover its attributes or picture.
-      compareLive(b, [move([insert]), erase(insert)]);
-      compareLive(b, [move([dim]), erase(dim)]);
-      compareLive(b, [change(insert, { attributes: { MISSING: "X" } }), move([label])]);
-    }
 
     check(
       format + " add insert",

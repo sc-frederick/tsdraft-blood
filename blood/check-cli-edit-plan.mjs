@@ -232,6 +232,40 @@ function examples(format, r) {
     plan([move([line]), erase("ABCDEF"), change(paper, { layer: "MISSING" })]),
   );
   check("repeated targets", [move(Array(2048).fill(line))]);
+
+  const copy = (handles) => ({ kind: "copy", handles, transform: { by: [10, 0] } });
+  const missing = change(circle, { layer: "MISSING" });
+  check("copy twice", [copy([line, line, text])]);
+  check("copy a missing handle", [copy(["FFFFFFF", circle])]);
+  check("same layer", [change(line, { layer: r.model.entities[0].layer })]);
+  check("missing and frozen layers", [
+    missing,
+    { kind: "layer", name: "0", changes: { frozen: true } },
+  ]);
+
+  const { additions } = core
+    .editDrawing({ file: "sample." + format, name: "R1", sha256: r.sha256 }, (e) =>
+      e.model((m) => {
+        m.line([5, 5], [6, 5], { id: "wall" });
+        m.text([5, 6], "NEW", { height: 1, id: "note" });
+      }),
+    )
+    .build(r);
+
+  check("addition", [], { additions });
+  check("addition beside a refused change", [missing, move([line])], { additions });
+  // Without the next free handle, nothing can be copied or added.
+  const { handseed: _, ...header } = r.header;
+  compare(format + " copy without a next handle", { ...r, header }, plan([copy([line]), missing]));
+  compare(
+    format + " addition without a next handle",
+    { ...r, header },
+    plan([move([line])], { additions }),
+  );
+  const { edited } = core.editPreview(r, plan([], { additions }));
+  compare(format + " replaced addition", edited, plan([move([line])], { additions }));
+  const { handle } = edited.model.entities.find((e) => e.mark?.id === "wall");
+  compare(format + " copied addition", edited, plan([copy([handle])], { additions }));
   compare(format + " malformed", r, plan([move(["not-a-handle"])]), true);
 }
 
@@ -260,6 +294,48 @@ async function inlineFont() {
     assert.ifError(svg.error);
     assert.equal(svg.status, 0, svg.stderr);
     assert.equal(svg.stdout, core.readPicture(snapshot).svg);
+  }
+}
+
+// A conflict on an owner need not cover its attributes or its picture.
+async function owners() {
+  const d = core.createDrawing({ units: "in" });
+  d.block("TAG", {}, () => {
+    d.circle([0, 0], 1);
+    d.attribute("NO", [0, 0], { value: "1", height: 0.5 });
+  });
+  d.insert("TAG", [5, 5], { attributes: { NO: "7" } });
+  d.dimensionStyle({
+    name: "DIMS",
+    textHeight: 0.2,
+    arrowSize: 0.2,
+    extensionOffset: 0.1,
+    extensionBeyond: 0.1,
+    textGap: 0.1,
+    precision: 2,
+  });
+  d.linearDimension([0, 0], [4, 0], [0, 1], { style: "DIMS" });
+  d.text([8, 8], "NOTE", { height: 0.5 });
+
+  for (const [format, read] of [
+    ["dxf", await core.readDXF(core.toDXF(d.build()), { geometry: true })],
+    ["dwg", await core.readDWG(core.toDWG(d.build()), { geometry: true })],
+  ]) {
+    const [tag, dim, note] = read.model.entities.map((e) => e.handle);
+
+    for (const statements of [
+      [move([tag]), erase(tag)],
+      [move([dim]), erase(dim)],
+      [change(tag, { attributes: { MISSING: "X" } }), move([note])],
+      [change(tag, { attributes: { NO: "8" } }), move([dim, note])],
+    ])
+      compare(format + " owners " + JSON.stringify(statements), read, {
+        format: 0,
+        file: "owners." + format,
+        name: "R1",
+        sha256: read.sha256,
+        statements,
+      });
   }
 }
 
@@ -335,6 +411,7 @@ function limits(read) {
 try {
   await inlineFont();
   await verticalNote();
+  await owners();
   const draft = drawing();
   const readDXF = await core.readDXF(core.toDXF(draft), { geometry: true });
   examples("dxf", readDXF);

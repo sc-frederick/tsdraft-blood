@@ -115,7 +115,6 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
     "inspect-read-dimensions",
     "callouts",
     "lint-edit",
-    "edit-preview",
   ].includes(settings.format);
 
   const n = span(json, read ? 64 * 1024 * 1024 : drawingLimit);
