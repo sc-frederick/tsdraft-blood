@@ -48,7 +48,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | `hatch(outline, { pattern: { name, scale } })` | `hatch(outline, pattern: "ANSI31", scale: 2.0)`, or `spacing: 0.25` |
 | `hatch([outer, hole])` | `hatch_loops([outline(outer), outline(hole)])` |
 | `linearDimension(a, b, c, { along: 30 })` | `linear_dimension(a, b, c, angle: 30.0)`. `along: "y"` is the same in both |
-| `table({ rows: [["A", { text, color }]] })` | `rows:` for text alone, or `cells: [[cell("A"), cell("B", color: 5)]]`, `covered()` for `null` |
+| `table({ rows: [["A", { text, color }]] })` | `rows:` for text alone, or `cells: [[cell("A"), cell("B", color: 5)]]`, `block_cell("FAN")` for a symbol, `covered()` for `null` |
 | `titleBlock({ title })` | `title_block(title: "PLAN", fields: [("sheetOf", "3")])` |
 | `plan.label` | `d.scale_label(plan)` |
 
