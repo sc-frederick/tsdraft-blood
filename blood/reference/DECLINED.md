@@ -301,6 +301,24 @@ None is left among the calls. These were found and fixed:
 - A write whose copy failed a check didn't say why. Runs `cli-write` 55 and 75 have the reason now.
 - After a file that could not be written, the report still named the ones after it as written. `command-render-cases-tests.blood` has the case.
 
+## Drawings that lint refuses
+
+This is an open difference. The declined calls hold 1,752 different drawings with a fault, and both commands
+drew them with `render`. Both refuse them with the same exit code but for the 7 below, but the picture beside the
+messages isn't always the same. Of the first 1,611, with Blood at commit `35b38aea`:
+
+| Blood gives | Drawings |
+| ----------- | -------: |
+| The same pictures, and leaves out the same items | 1,110 |
+| No picture, as npm | 21 |
+| Another picture. Most have a default or nothing where npm writes `NaN` or a value it converted | 227 |
+| A picture without an item npm draws, which it names. npm converts a size or place of the wrong type | 210 |
+| A picture with an item npm leaves out | 27 |
+| No picture, where npm draws one: 4 840 992 1084 1085 1093 1094 1101 1102 | 9 |
+| Another exit code: 834 836 926 976 980 981 997 | 7 |
+
+In 89 of them npm also gives a message that Blood doesn't.
+
 ## Small differences that stay
 
 Random drawings and edits, 3,000 and 4,600 of them, were given to both. The edits all gave the same
@@ -309,7 +327,6 @@ messages and the same files. Of the drawings:
 - 39 already had an error, and Blood added or left out the warning that a viewport shows none of the drawing.
 - 15 had a number of 1e17 or more. Blood says that it could not check the drawing in full. TypeScript gave rules that measure with such numbers.
 - A text or an image path with an emoji is left out of the picture of a drawing that `lint` refuses for it. TypeScript drew it.
-- 7 of 600 with a wrong value are not drawn at all, each with a message. TypeScript drew the rest of the drawing.
 
 A drawing as JSON may still hold 64 MiB, as in the npm command. The TypeScript library had no limit.
 `inspect` says that blocks nested more than 512 deep are too deep. TypeScript 0.9.1 answered at 20,000.
