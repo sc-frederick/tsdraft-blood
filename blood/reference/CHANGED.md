@@ -249,3 +249,4 @@ does:
 - Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps
 - Runs `npm-write` 10: Each edit is judged by itself without --in-place, as in `writeEdits` of TypeScript 0.9.1: the copy that passes is written and the refused one has its own reason. Copies compared with npm's, byte for byte
 - Runs `npm-write-in-place` 1: The edit held back names the one that was refused, as npm 0.9.1 does
+- Calls `picture-api` 0 6 12 18 19 20: a read paragraph is given without `align` left, `valign` top, `lineSpacing` 1 and `lineSpacingStyle` at-least, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same 23 paragraphs, and nothing else in the answers changed
