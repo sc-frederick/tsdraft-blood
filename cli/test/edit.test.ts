@@ -516,6 +516,36 @@ test("write's xref reads share the edit's deadline, skipping those out of time",
     assert.ok(at >= 149 && at < 160, texts[1]);
   }));
 
+test("write names each xref it could not give the edit's function, and stops at 16", () =>
+  inScratch(async (dir) => {
+    const d = createDrawing({ units: "in" });
+
+    for (let k = 1; k <= 18; k++) d.xref(`X${k}`, `gone-${k}.dwg`).insert(`X${k}`, [0, 0]);
+    const bytes = toDXF(d.build());
+    const source = join(dir, "plan.dxf");
+    writeFileSync(source, bytes);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const file = join(dir, "notes.edit.ts");
+    writeFileSync(
+      file,
+      [
+        `import { editDrawing } from "tsdraft";`,
+        `export default editDrawing({ file: "./plan.dxf", sha256: "${sha}", name: "notes" }, (e, read, xrefs) =>`,
+        `  e.model((d) => d.text([0, 0], "XREFS " + Object.keys(xrefs).length, { height: 0.1 })),`,
+        `);`,
+      ].join("\n"),
+    );
+    const { status, job } = writeRun(file, "--out", join(dir, "copy"));
+    assert.equal(status, 0, JSON.stringify(job));
+    const { warnings } = job.files[0];
+    assert.equal(warnings.length, 17, JSON.stringify(warnings));
+    assert.equal(
+      warnings[0],
+      `The xref "X1" of ${source} is skipped: its path "gone-1.dwg" finds no file from that file's folder, nor by its name there`,
+    );
+    assert.equal(warnings[16], "2 more xrefs are skipped, or draw another file");
+  }));
+
 test("an edit's function with a default among its parameters is told to name all three, in render and in write", () =>
   inScratch(async (dir) => {
     const file = await overBackground(dir, "e, read, xrefs = {}");

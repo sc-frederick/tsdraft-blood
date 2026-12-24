@@ -39,7 +39,21 @@ test("a relative path is found from the host's folder, and any other path by its
       assert.equal(xrefFile(host, path), join(dir, "sheets/new.dwg"), path);
 
     assert.equal(xrefFile(host, "C:plan.dwg"), undefined);
+
+    // CAD programs add `.dwg` to a path without it, one with another ending too.
+    writeFileSync(join(dir, "model/plan.v2.dwg"), "");
+    assert.equal(xrefFile(host, "../model/plan"), join(dir, "model/plan.dwg"));
+    assert.equal(xrefFile(host, "../model/plan.v2"), join(dir, "model/plan.v2.dwg"));
+    assert.equal(xrefFile(host, "C:\\Jobs\\new"), join(dir, "sheets/new.dwg"));
+
+    // A path that names no file does not find a drawing named as the folder is.
+    writeFileSync(join(dir, "sheets.dwg"), "");
+    writeFileSync(`${dir}.dwg`, "");
+
+    for (const path of ["", ".", "./", "..", "../", "gone/", "gone\\..", "C:", "C:\\"])
+      assert.equal(xrefFile(host, path), undefined, path);
   } finally {
+    rmSync(`${dir}.dwg`, { force: true });
     rmSync(dir, { recursive: true, force: true });
   }
 });
