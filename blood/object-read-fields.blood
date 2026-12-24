@@ -83,29 +83,76 @@ priv fn ObjectBits.delta(mut b: ObjectBits, data: [u8], base: u64) -> u64 fails 
 priv struct FieldOutput {
     limit: u64
     at: u64 = 32
-    words: u64 = 9
+    words: u64 = 0
+    // Charge inline text here. The npm adapter charges it once decoded.
+    charge: bool = false
+    // Count inline texts that are not ASCII, for a file of another code page.
+    page: bool = false
+    foreign: u64 = 0
+    // Why a refusal is not the record's fault: a charge past the limit, a list
+    // counted past it, or an output too small, which a caller can enlarge.
+    over: u64 = 0
+    refused: bool = false
+    full: bool = false
+}
+
+priv fn FieldOutput.take(mut w: FieldOutput, n: u64) fails { BadField } {
+    if w.words + n > w.limit {
+        w.over = n
+        fail BadField {}
+    }
+    w.words += n
+}
+
+// The UTF-16 length of inline text once its \U+XXXX escapes are read and its
+// final NUL is dropped.
+priv fn inline_units(bytes: [u8]) -> u64 {
+    let end = if bytes.len() > 0 && bytes[bytes.len()-1] == 0 { bytes.len()-1 } else { bytes.len() }
+    let n = end
+    let i: u64 = 0
+    while i + 7 <= end {
+        if bytes[i] != 92 || (bytes[i+1] | 32) != 'u' || bytes[i+2] != '+' { i += 1; continue }
+        let digits: u64 = 0
+        let zero = true
+        while digits < 4 && std.enc.hex_nibble(bytes[i+3+digits]).is_some() {
+            if bytes[i+3+digits] != 48 { zero = false }
+            digits += 1
+        }
+        if digits < 4 { i += 1; continue }
+        n -= if zero { 7 } else { 6 }
+        i += 7
+    }
+    n
+}
+
+test "inline text is charged for the characters its escapes stand for" {
+    assert inline_units(b"") == 0 && inline_units(b"\x00") == 0 && inline_units(b"ab\x00") == 2
+    assert inline_units(b"a\\U+0041b\\u+0000c") == 4
+    assert inline_units(b"\\U+004") == 6 && inline_units(b"\\U+00g1") == 7
 }
 
 priv fn FieldOutput.byte(mut w: FieldOutput, mut out: [u8], byte: u8) fails { BadField } {
-    if w.at >= out.len() { fail BadField {} }
+    if w.at >= out.len() { w.full = true; fail BadField {} }
     out[w.at] = byte
     w.at += 1
 }
 
 priv fn FieldOutput.word(mut w: FieldOutput, mut out: [u8], value: u64) fails { BadField } {
-    if w.at + 4 > out.len() || value > 0xffffffff { fail BadField {} }
+    if w.at + 4 > out.len() { w.full = true }
+    if w.full || value > 0xffffffff { fail BadField {} }
     std.bytes.store_u32_le_slice(mut out, w.at, value.to_u32())
     w.at += 4
 }
 
 priv fn FieldOutput.bits(mut w: FieldOutput, mut out: [u8], value: u64) fails { BadField } {
-    if w.at + 8 > out.len() { fail BadField {} }
+    if w.at + 8 > out.len() { w.full = true; fail BadField {} }
     std.bytes.store_u64_le_slice(mut out, w.at, value)
     w.at += 8
 }
 
 priv fn FieldOutput.bytes(mut w: FieldOutput, mut out: [u8], mut b: ObjectBits, data: [u8], n: u64) fails { BadField } {
-    if w.at + n > out.len() || b.at + 8 * n > b.end { fail BadField {} }
+    if b.at + 8 * n > b.end { fail BadField {} }
+    if w.at + n > out.len() { w.full = true; fail BadField {} }
     let at = b.at >> 3
     let shift = b.at & 7
     if shift == 0 {
@@ -148,7 +195,11 @@ priv fn FieldOutput.text(mut w: FieldOutput, mut out: [u8], mut b: ObjectBits, d
     }
     w.word(mut out, n)?
     w.bytes(mut out, mut b, data, size)?
-    if !eight { w.words += (n + 3) / 4 }
+    if !eight { w.take((n + 3) / 4)? }
+    else if w.charge {
+        if w.page { for c in out[w.at - n..w.at] { if c >= 128 { w.foreign += 1; break } } }
+        w.take((inline_units(out[w.at - n..w.at]) + 3) / 4)?
+    }
 }
 
 priv fn FieldOutput.eed(mut w: FieldOutput, mut out: [u8], mut b: ObjectBits, data: [u8]) fails { BadField } {
@@ -157,10 +208,10 @@ priv fn FieldOutput.eed(mut w: FieldOutput, mut out: [u8], mut b: ObjectBits, da
         if n >= 32768 { fail BadField {} }
         w.word(mut out, n)?
         if n == 0 { return }
-        if w.words + 20 + 3 * n > w.limit { fail BadField {} }
         let _ = w.handle(mut out, mut b, data)?
+        if b.at + 8 * n > b.end { fail BadField {} }
+        w.take(20 + 3 * n)?
         w.bytes(mut out, mut b, data, n)?
-        w.words += 20 + n * 3
     }
 }
 
@@ -189,6 +240,9 @@ priv struct ObjectFields {
     eight: bool
     slots: [f64; 257]
     fuel: u64
+    // The field being read, by its index in each layout around it.
+    path: [u8; 16] = [0u8; 16]
+    deep: u64 = 0
 }
 
 priv fn ObjectFields.text(mut s: ObjectFields, data: [u8], mut out: [u8], limited: bool) fails { BadField } {
@@ -239,7 +293,7 @@ priv fn ObjectFields.default_bits(s: ObjectFields, f: [u8], index: u64) -> u64 f
 // in binary, big integers as raw words, and points as consecutive doubles.
 priv fn ObjectFields.scalar(mut s: ObjectFields, data: [u8], mut out: [u8], f: [u8], index: u64) -> f64 fails { BadField } {
     let kind = f[0]
-    s.w.words += f[18].to_u64()
+    s.w.take(f[18].to_u64())?
     if kind == 1 || kind == 2 || kind == 7 {
         let v = s.d.take(data, if kind == 7 { 8 } else { kind.to_u64() })?
         s.w.byte(mut out, v.to_u8())?
@@ -367,12 +421,13 @@ priv fn ObjectFields.terminated(mut s: ObjectFields, data: [u8], mut out: [u8], 
     s.w.word(mut out, 0)?
     let n: u64 = 0
     while true {
-        if s.w.words >= s.w.limit { fail BadField {} }
         if f[6] == 7 {
+            s.w.take(11)?
+            s.w.take(1)?
             let size = s.d.integer(data, 4)?
-            s.w.words += 12
             if size == 0 { break }
-            if size > 2147483647 || s.w.words + 3 * size > s.w.limit { fail BadField {} }
+            if size > 2147483647 || s.d.at + 8 * size > s.d.end { fail BadField {} }
+            if s.w.words + 3 * size > s.w.limit { s.w.refused = true; fail BadField {} }
             s.w.byte(mut out, 0)?
             s.w.bits(mut out, size.to_f64().to_bits())?
             s.w.byte(mut out, 1)?
@@ -383,11 +438,13 @@ priv fn ObjectFields.terminated(mut s: ObjectFields, data: [u8], mut out: [u8], 
             n += 1
             continue
         }
+        s.w.take(if f[6] == 8 { 3 } else { 1 })?
         let v = s.d.take(data, 8)?
-        s.w.words += 1
-        if f[6] == 6 && v == 0 { break }
+        if f[6] == 6 {
+            if v == 0 { break }
+            s.w.take(2)?
+        }
         s.w.byte(mut out, v.to_u8())?
-        s.w.words += 2
         n += 1
         if f[6] == 8 {
             let p: u64 = 20
@@ -420,22 +477,23 @@ priv fn ObjectFields.list(mut s: ObjectFields, data: [u8], mut out: [u8], f: [u8
     if n * std.bytes.load_u16_le(f, 20).to_u64() > left ||
         n * std.bytes.load_u16_le(f, 22).to_u64() > text ||
         n * std.bytes.load_u16_le(f, 24).to_u64() > s.h.end - s.h.at { fail BadField {} }
-    if s.w.words + n * (2 + std.bytes.load_u16_le(f, 26).to_u64()) > s.w.limit { fail BadField {} }
+    if s.w.words + n * (2 + std.bytes.load_u16_le(f, 26).to_u64()) > s.w.limit { s.w.refused = true; fail BadField {} }
     s.w.word(mut out, n)?
-    s.w.words += 2 * n
     if f[0] == 7 {
         s.w.bytes(mut out, mut s.d, data, n)?
-        s.w.words += n
+        s.w.words += 3 * n
         return 0.0
     }
     let free: u64 = 0
     let flags: u64 = 0
     for i in 0..n {
         if f[0] != 0 {
+            s.w.take(2)?
             let _ = s.scalar(data, mut out, f, i)?
         } else {
             let before = s.d.at + s.t.at + s.h.at
-            s.w.words += 9
+            s.deep = depth + 1
+            s.w.take(11)?
             flags |= s.fields(data, mut out, f[28..f.len()], i, depth + 1)?
             if before == s.d.at + s.t.at + s.h.at {
                 free += 1
@@ -451,7 +509,8 @@ priv fn ObjectFields.fields(mut s: ObjectFields, data: [u8], mut out: [u8], plan
     let p: u64 = 0
     let flags: u64 = 0
     while p < plan.len() {
-        if p + 20 > plan.len() || s.fuel == 0 || s.w.words > s.w.limit { fail BadField {} }
+        if s.fuel == 0 { s.w.full = true }
+        if p + 20 > plan.len() || s.w.full { fail BadField {} }
         s.fuel -= 1
         let end = p + std.bytes.load_u16_le(plan, p + 16).to_u64()
         if end < p + 20 || end > plan.len() { fail BadField {} }
@@ -464,10 +523,12 @@ priv fn ObjectFields.fields(mut s: ObjectFields, data: [u8], mut out: [u8], plan
             continue
         }
         s.w.byte(mut out, f[19])?
+        s.path[depth] = f[19]
+        s.deep = depth + 1
         let value = if f[6] != 0 {
             s.list(data, mut out, f, depth)?
         } else if f[0] == 0 {
-            s.w.words += 9
+            s.w.take(9)?
             let _ = s.fields(data, mut out, f[20..f.len()], 0, depth + 1)?
             0.0
         } else { s.scalar(data, mut out, f, index)? }
@@ -480,11 +541,32 @@ priv fn ObjectFields.fields(mut s: ObjectFields, data: [u8], mut out: [u8], plan
     flags
 }
 
+// What a decode charged, and why it stopped when the record is not at fault.
+priv struct FieldReport {
+    words: u64 = 0
+    over: u64 = 0
+    foreign: u64 = 0
+    refused: bool = false
+    full: bool = false
+    path: [u8; 16] = [0u8; 16]
+    deep: u64 = 0
+}
+
+priv fn ObjectFields.report(s: ObjectFields, mut r: FieldReport) {
+    r.words = s.w.words
+    r.over = s.w.over
+    r.foreign = s.w.foreign
+    r.refused = s.w.refused
+    r.full = s.w.full
+    r.path = s.path
+    r.deep = s.deep
+}
+
 // ODA 20.1. The high part of a long string-stream size precedes the low
 // word. The flag and both size words are outside the data and text.
-priv fn read_object_fields(data: [u8], plan: [u8], version: u8, eight: bool, begin: u64, handles: u64, limit: u64, mut out: [u8]) -> u64 fails { BadField } {
+priv fn open_object_fields(data: [u8], version: u8, eight: bool, begin: u64, handles: u64, w: FieldOutput, fuel: u64) -> ObjectFields fails { BadField } {
     let end = data.len() * 8
-    if out.len() < 32 || begin + handles >= end { fail BadField {} }
+    if begin + handles >= end { fail BadField {} }
     let h = end - handles
     let stop = h
     let text = ObjectBits { at: 0, end: 0 }
@@ -507,21 +589,63 @@ priv fn read_object_fields(data: [u8], plan: [u8], version: u8, eight: bool, beg
             stop -= n
         }
     }
-    let s = ObjectFields {
+    ObjectFields {
         d: ObjectBits { at: begin, end: stop },
         t: text,
         h: ObjectBits { at: h, end },
-        w: FieldOutput { limit },
-        version, eight, slots: [0.0; 257], fuel: out.len() * 16,
+        w, version, eight, slots: [0.0; 257], fuel,
     }
-    let _ = s.fields(data, mut out, plan, 0, 0)?
-    if s.w.words > limit { fail BadField {} }
-    // Bit positions are local to the data bytes. Zero means no text.
-    let header = [s.w.at, s.w.words, s.d.at, text.at, text.end, s.t.at, s.h.at, data.len()]
-    for i in 0..8 {
-        std.bytes.store_u32_le_slice(mut out, i * 4, header[i].to_u32())
-    }
+}
+
+// Bit positions are local to the data bytes. Zero means no text.
+priv fn ObjectFields.head(s: ObjectFields, mut out: [u8], text: u64, size: u64) {
+    let header = [s.w.at, s.w.words, s.d.at, text, s.t.end, s.t.at, s.h.at, size]
+    for i in 0..8 { std.bytes.store_u32_le_slice(mut out, i * 4, header[i].to_u32()) }
+}
+
+priv fn read_object_fields(data: [u8], plan: [u8], version: u8, eight: bool, begin: u64, handles: u64, limit: u64, mut out: [u8]) -> u64 fails { BadField } {
+    let report = FieldReport {}
+    read_reported_fields(data, plan, version, eight, begin, handles, FieldOutput { limit }, mut out, mut report)?
+}
+
+priv fn read_reported_fields(data: [u8], plan: [u8], version: u8, eight: bool, begin: u64, handles: u64, w: FieldOutput, mut out: [u8], mut report: FieldReport) -> u64 fails { BadField } {
+    if out.len() < 32 { fail BadField {} }
+    let s = open_object_fields(data, version, eight, begin, handles, w, out.len() * 16)?
+    let text = s.t.at
+    let done = try s.run(data, mut out, plan)
+    s.report(mut report)
+    let _ = done?
+    s.head(mut out, text, data.len())
     s.w.at
+}
+
+priv fn ObjectFields.run(mut s: ObjectFields, data: [u8], mut out: [u8], plan: [u8]) -> u64 fails { BadField } {
+    s.w.take(9)?
+    s.fields(data, mut out, plan, 0, 0)?
+}
+
+// Chapter 10: a head, then classes to the end of the stream. Before 2007 the
+// stream ends on a whole byte, so fewer than eight bits left are its padding.
+// Returns how many classes follow the head.
+priv fn read_class_list(data: [u8], head: [u8], plan: [u8], version: u8, eight: bool, begin: u64, handles: u64, w: FieldOutput, mut out: [u8], mut report: FieldReport) -> u64 fails { BadField } {
+    let s = open_object_fields(data, version, eight, begin, handles, w, out.len() * 16)?
+    let done = try s.classes(data, mut out, head, plan)
+    s.report(mut report)
+    done?
+}
+
+priv fn ObjectFields.classes(mut s: ObjectFields, data: [u8], mut out: [u8], head: [u8], plan: [u8]) -> u64 fails { BadField } {
+    let _ = s.fields(data, mut out, head, 0, 0)?
+    let padding: u64 = if s.version < 21 { 8 } else { 1 }
+    let n: u64 = 0
+    while s.d.end - s.d.at >= padding {
+        if n >= 65536 { fail BadField {} }
+        s.deep = 0
+        s.w.take(11)?
+        let _ = s.fields(data, mut out, plan, 0, 0)?
+        n += 1
+    }
+    n
 }
 
 test "object field numbers reject reserved tags, short handles and wide keys" {

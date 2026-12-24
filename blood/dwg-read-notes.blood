@@ -1,0 +1,412 @@
+// The dimensions, leaders and tables of a DWG. entities.ts is the reference.
+namespace tsdraft
+
+// What a dimension or a leader sets of its dimension style: the pairs of
+// ACAD's extended data between the braces after DSTYLE. The list ends at its
+// closing brace, and at a value of another type than its field's.
+priv fn DgReading.overrides(mut d: DgReading, mut o: DxJson, r: DgValue) fails { DrawingError } {
+    if r.list("eed").is_empty() { return }
+    let items = d.extended(r,"ACAD")?
+    let n = items.len()
+    let i: u64 = 0
+    while i < n && !(items[i].code == 0 && items[i].says("DSTYLE")) { i += 1 }
+    if i+1 >= n || items[i+1].code != 2 || !items[i+1].says("{") { return }
+    i += 2
+    let values = DxJson {}
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    while i+1 < n && items[i].code == 70 && items[i+1].code != 2 {
+        let code = items[i].x.to_i64()
+        let key = dx_override(code)
+        let held = items[i+1]
+        i += 2
+        if key.is_empty() { continue }
+        if code < 10 {
+            if held.code != 0 { break }
+            if seen.insert(key.clone()) { values.text(key,held.text ?? "") }
+        } else if code >= 340 && code <= 345 {
+            if held.code != 5 { break }
+            if !seen.insert(key.clone()) || held.text.is_some() { continue }
+            let block = code != 340 && code != 345
+            if block && held.h == 0 { values.text(key,""); continue }
+            let name = if block { d.block_names.get_cloned(held.h) } else if code == 345 { d.linetype_names.get_cloned(held.h) }
+                else { d.style_names.get_cloned(held.h) }
+            if name is .Some(label) {
+                if block && label.is_empty() { continue }
+                o.late += dx_name_cost(label)
+                values.text(key,label)
+            }
+        } else {
+            if held.code != 70 && held.code != 40 { break }
+            if seen.insert(key.clone()) && held.x.is_finite() { values.num(key,held.x) }
+        }
+    }
+    if !values.fields.is_empty() { o.put("overrides",values.json()) }
+}
+
+priv fn DgReading.picture(d: DgReading, mut o: DxJson, r: DgValue, own: u64) {
+    let h = r.target("block",own) ?? return
+    let name = d.block_names.get_cloned(h) ?? ""
+    if !name.is_empty() { o.text("block",name); o.text("blockHandle",dg_hex(h)) }
+}
+
+pub fn DgReading.dimension(mut d: DgReading, mut o: DxJson, r: DgValue, kind: str, number: u16, own: u64) -> DgOutcome fails { DrawingError } {
+    let which: u16 = if kind == "DIMENSION" { number } else { 0 }
+    if kind == "DIMENSION" && (which < 20 || which > 26) { return .Other("DIMENSION of another kind") }
+    if which == 20 && r.num("horizontalDirection") != 0.0 { return .Other("DIMENSION ordinate in a turned coordinate system") }
+    d.pen(mut o,r,own)?
+    let radians = 180.0/std.f64.PI
+    let measurement = r.num("measurement")
+    if kind == "ARC_DIMENSION" {
+        let center = r.point("center")
+        let end = r.point("firstPoint")
+        o.text("kind","arc-length-dimension")
+        o.put("center",r.at("center"))
+        o.num("radius",js_hypot(end.x-center.x,end.y-center.y))
+        for key in ["startAngle","endAngle"] { o.num(key,dg_finite(r.num(key)*radians)) }
+        o.put("at",r.at("definitionPoint"))
+        if r.num("partial") != 0.0 { o.flag("partial",true) }
+    } else if which == 20 {
+        o.text("kind","ordinate-dimension")
+        o.text("axis",if (r.flags("flags2") & 1) != 0 { "x" } else { "y" })
+        for key in ["origin","feature","leaderEnd"] { o.put(key,r.at(key)) }
+    } else if which == 21 || which == 22 {
+        o.text("kind","dimension")
+        o.text("type",if which == 21 { "linear" } else { "aligned" })
+        o.put("from",r.at("firstPoint"))
+        o.put("to",r.at("secondPoint"))
+        o.put("line",r.at("definitionPoint"))
+        let angle = if which == 21 { dw_degrees(r.num("rotation")) } else { 0.0 }
+        if angle != 0.0 { o.num("angle",angle) }
+    } else if which == 23 {
+        o.text("kind","angular-dimension")
+        o.text("type","three-point")
+        o.put("vertex",r.at("vertex"))
+        o.put("from",r.at("firstPoint"))
+        o.put("to",r.at("secondPoint"))
+        o.put("at",r.at("arcPoint"))
+    } else if which == 24 {
+        o.text("kind","angular-dimension")
+        o.text("type","two-line")
+        o.array("first",[r.at("firstStart"),r.at("firstEnd")])
+        o.array("second",[r.at("secondStart"),r.at("secondEnd")])
+        o.put("at",r.at("arcPoint"))
+    } else {
+        // A diameter holds the far end of its line, and its center is halfway
+        // to its circle's point.
+        let c = r.point("definitionPoint")
+        let p = r.point("chordPoint")
+        o.text("kind","radial-dimension")
+        o.text("type",if which == 25 { "radius" } else if which == 26 { "diameter" } else { "jogged-radius" })
+        o.put("center",if which == 26 { dx_xy((c.x+p.x)/2.0,(c.y+p.y)/2.0) } else { r.at("definitionPoint") })
+        o.put("point",r.at("chordPoint"))
+        if which == 0 { o.put("start",r.at("start")); o.put("jog",r.at("jog")) }
+    }
+    o.put("textAt",r.at("textMidpoint"))
+    // Bit 0 of the flags off: the text stands where it was placed.
+    if (r.flags("flags") & 1) == 0 { o.flag("placed",true) }
+    if (which == 23 || which == 24) && measurement != -1.0 { measurement *= radians }
+    // An angle of radians too large for degrees is left out, as no angle.
+    if measurement.is_finite() { o.num("measurement",measurement) }
+    dw_dimension_text(dw_held(r.s("text")),mut o)
+    o.text("style",d.dimension_style_name(r.target("style",own)))
+    d.picture(mut o,r,own)
+    d.overrides(mut o,r)?
+    .Entity(DgMore {})
+}
+
+// A straight leader with a note whose last segment leaves the x direction has
+// a hook line one arrow long at its end, whose start a DXF holds as a point.
+pub fn DgReading.old_leader(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) fails { DrawingError } {
+    d.pen(mut o,r,own)?
+    let style = r.target("dimensionStyle",own)
+    let annotation = r.num("annotationType",3.0)
+    let annotated = annotation != 3.0
+    let curved = r.num("pathType") == 1.0
+    let ahead = r.num("hookline") == 1.0
+    let axis = r.point("xDirection")
+    let held = r.list("points")
+    let n = held.len()
+    let points = dg_points(held)
+    let hook = false
+    if annotated && !curved && n > 1 {
+        let end = GeoPoint { x:held[n-1].x,y:held[n-1].y }
+        let before = GeoPoint { x:held[n-2].x,y:held[n-2].y }
+        let length = js_hypot(axis.x,axis.y)
+        let ux = if length > 0.0 { axis.x/length } else { 1.0 }
+        let uy = if length > 0.0 { axis.y/length } else { 0.0 }
+        let sx = end.x-before.x
+        let sy = end.y-before.y
+        if (sx*uy-sy*ux).abs() > 1e-9*js_hypot(sx,sy) {
+            let size = if style is .Some(h) { d.hooks.get_cloned(h) ?? 0.18 } else { 0.18 }
+            let along = if ahead { size } else { -size }
+            points[n-1] = dx_xy(end.x+along*ux,end.y+along*uy)
+            points.push(dx_xy(end.x,end.y))
+            hook = true
+        }
+    }
+    o.text("kind","leader")
+    o.text("style",d.dimension_style_name(style))
+    o.array("points",points)
+    o.text("shaft",if curved { "curved" } else { "straight" })
+    o.flag("arrowhead",r.num("arrowhead") == 1.0)
+    if annotated { if r.target("annotation",own) is .Some(h) { o.text("note",dg_hex(h)) } }
+    o.num("annotationType",annotation)
+    if hook { o.flag("hook",true) }
+    // The leading CAD app's DXF keeps the hook's side only where a hook or a curve is drawn.
+    if hook || curved { o.flag("hookWithHorizontal",ahead) }
+    o.put("horizontal",dx_xy(axis.x,axis.y))
+    d.overrides(mut o,r)?
+}
+
+// Whether a multileader's note or block leaves the plane.
+priv fn dg_leader_tilts(r: DgValue) -> bool {
+    let c = r.get("context") ?? return false
+    let key = if c.num("hasText") == 1.0 { "normal" } else if c.num("hasBlock") == 1.0 { "blockNormal" } else { return false }
+    let (x,y,z) = c.direction(key)
+    x.abs() > 1e-9 || y.abs() > 1e-9 || !(z > 0.0)
+}
+
+// A color a record holds, none for one that is no color. Before 2004 it is an index alone.
+priv fn dg_color(r: DgValue, key: str, version: u8) -> str {
+    let v = r.get(key) ?? return "null"
+    if version >= 18 { return dw_color(v.y.to_u64()) }
+    let o = DxJson {}
+    if v.x != 256.0 { o.num("color",v.x) }
+    o.json()
+}
+
+priv fn dg_put_color(mut o: DxJson, key: str, json: str) { if json != "null" { o.put(key,json) } }
+
+// The labels of a multileader's block by the definitions they fill, in the
+// order the reference's object holds them: whole numbers first.
+priv fn dg_leader_labels(r: DgValue, own: u64) -> Vec<DgLabel> {
+    let out: Vec<(u64,DgLabel)> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for label in r.list("labels") {
+        let h = label.target("definition",own) ?? continue
+        if seen.contains(h) { continue }
+        if out.len() >= 1000 { break }
+        seen.insert(h)
+        out.push((dx_label_order(dg_hex(h),out.len()),DgLabel { definition:h,text:dw_held(label.s("text")) }))
+    }
+    out.sort_by() { a,b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let labels: Vec<DgLabel> = []
+    for (_,label) in out { labels.push(label.clone()) }
+    labels
+}
+
+// A multileader, from the content that says how it is drawn: every root with
+// its shafts, a note or a block, and its own properties.
+pub fn DgReading.leader(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    let none = DgValue {}
+    let c = r.get("context") ?? none
+    let version = d.decoder.version
+    let more = DgMore {}
+    let has_text = c.num("hasText") == 1.0
+    let has_block = !has_text && c.num("hasBlock") == 1.0
+    let text_at = c.at(if has_text { "location" } else if has_block { "blockLocation" } else { "contentBase" })
+    d.pen(mut o,r,own)?
+    o.text("kind","multileader")
+    if r.target("style",own) is .Some(h) {
+        if d.leader_names.get_cloned(h) is .Some(name) { o.text("style",name); o.late += dx_name_cost(name) }
+    }
+    let roots: Vec<str> = []
+    for root in c.list("roots") {
+        let shafts: Vec<str> = []
+        let colors: Vec<str> = []
+        for line in root.list("lines") {
+            shafts.push(dx_array(dg_points(line.list("points"))))
+            // From 2010 the line holds its own color, ByBlock for no override.
+            let rgb = dw_cmc_bits(line,"color") ?? 0xc1000000
+            colors.push(if rgb >> 24 == 0xc1 { "null" } else { dw_color(rgb) })
+        }
+        let item = DxJson {}
+        item.put("at",root.at("connection"))
+        item.put("direction",root.at("direction"))
+        item.num("landing",root.num("landing"))
+        item.array("shafts",shafts)
+        if roots.is_empty() { o.fields.push(","); o.fields.push(item.fields) }
+        item.array("shaftColors",colors)
+        if root.num("unknownBit") == 1.0 { item.flag("hasDirection",true) }
+        if root.num("attachmentDirection") == 1.0 { item.flag("vertical",true) }
+        let (_,_,z) = root.direction("direction")
+        if z != 0.0 { item.num("directionZ",z) }
+        roots.push(item.json())
+    }
+    if roots.is_empty() {
+        o.put("at",text_at)
+        o.put("direction","[1,0]")
+        o.num("landing",0.0)
+        o.put("shafts","[]")
+    }
+    o.array("roots",roots)
+    let shaft = dw_shaft(r.num("leaderType",1.0))
+    o.text("shaft",shaft)
+    o.text("text",if has_text { dw_held(c.s("text")) } else { "" })
+    o.put("textAt",text_at)
+    o.num("textAttachment",if has_text { c.num("alignment",1.0) } else { 1.0 })
+    o.num("width",if has_text { c.num("boundaryWidth") } else { 0.0 })
+    o.put("textDirection",if has_text { c.at("direction") } else { "[1,0]" })
+    if has_text { dg_spacing(mut o,c) } else { dg_spacing(mut o,none) }
+    if has_text { dg_put_color(mut o,"textColor",dg_color(c,"textColor",version)) }
+    o.num("overallScale",c.num("scale",1.0))
+    o.num("landingGap",c.num("landingGap"))
+    if has_text && c.num("boundaryHeight") > 0.0 { o.num("boxHeight",c.num("boundaryHeight")) }
+    o.num("textHeight",c.num("textHeight"))
+    // A note names its text style in the content, and the multileader its own.
+    let style = d.style_name(if has_text { c.target("textStyle",own) } else { r.target("textStyle",own) })
+    o.late += dx_name_cost(style)
+    o.text("textStyle",style)
+    o.num("arrowSize",c.num("arrowSize"))
+    let sides = DxJson {}
+    for (key,usual) in [("left",1.0f64),("right",1.0),("top",9.0),("bottom",9.0)] { sides.num(key,c.num("${key}Attachment",usual)) }
+    o.put("attachments",sides.json())
+    if r.num("attachmentDirection") == 1.0 { o.flag("vertical",true) }
+    if r.num("textFrame") == 1.0 { o.flag("frame",true) }
+    if has_text && c.num("backgroundMask") == 1.0 {
+        let mask = DxJson {}
+        mask.num("offsetFactor",c.num("backgroundScale",1.5))
+        if c.num("backgroundFill") != 1.0 { mask.num("color",dw_mask(dw_cmc_bits(c,"backgroundColor") ?? 0xc0000000)) }
+        o.put("mask",mask.json())
+    }
+    if has_block {
+        let b = DxJson {}
+        let h = c.target("block",own)
+        if h.is_none() { h = r.target("block",own) }
+        let name = d.block_names.get_cloned(h ?? 0) ?? ""
+        o.late += dx_name_cost(name)
+        b.text("name",name)
+        b.put("at",text_at)
+        b.num("scale",c.num("blockScale",1.0))
+        b.num("rotation",dw_degrees(c.num("blockRotation")))
+        if !r.list("labels").is_empty() {
+            more.labels = dg_leader_labels(r,own)
+            let held = DxJson {}
+            for label in more.labels { held.text(dg_hex(label.definition),label.text) }
+            more.held = held.json()
+            b.put("attributes",more.held)
+        }
+        let color = dg_color(c,"blockColor",version)
+        if color.len() > 2 && color != "null" { b.fields.push(","); b.fields.push(color[1..color.len()-1]) }
+        o.put("block",b.json())
+    }
+    let stated = DxJson {}
+    stated.text("shaft",shaft)
+    stated.flag("dogleg",r.num("doglegEnabled") == 1.0)
+    dg_put_color(mut stated,"shaftColor",dg_color(r,"leaderColor",version))
+    if r.target("leaderLinetype",own) is .Some(h) {
+        if d.linetype_names.get_cloned(h) is .Some(name) { stated.text("shaftLinetype",name); o.late += dx_name_cost(name) }
+    }
+    stated.num("shaftLineweight",r.num("leaderLineweight"))
+    dg_put_color(mut stated,"textColor",dg_color(r,"textColor",version))
+    dg_put_color(mut stated,"blockColor",dg_color(r,"blockColor",version))
+    o.put("stated",stated.json())
+    .Entity(more)
+}
+
+// A table's rows, columns and cells: the first cell of each merged range, and
+// what each cell overrides of its style.
+pub fn DgReading.table(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    let none = DgValue {}
+    let content = r.get("content") ?? none
+    let rows = content.list("rows")
+    let columns = content.list("columns")
+    let most: u64 = 0
+    for row in rows { most += row.list("cells").len() }
+    // The top left of each merged range with how far it reaches, and 0 for each
+    // other place it covers: no more places than the table has cells.
+    let places: std.BTreeMap<(u64,u64),(u64,u64)> = std.BTreeMap.new()
+    let work: u64 = 0
+    for range in content.list("merged") {
+        let top = range.num("top")
+        let left = range.num("left")
+        if !(top >= 0.0 && left >= 0.0 && top < rows.len().to_f64()) { continue }
+        let bottom = range.num("bottom").min(rows.len().to_f64()-1.0)
+        let right = range.num("right").min(columns.len().to_f64()-1.0)
+        if bottom < top || right < left { continue }
+        let (t,l) = (top.to_u64(),left.to_u64())
+        for y in t..bottom.to_u64()+1 {
+            for x in l..right.to_u64()+1 {
+                work += 1
+                if places.contains((y,x)) || work > most { return .Malformed("ACAD_TABLE whose merged cells overlap") }
+                places.insert((y,x),if y == t && x == l { (bottom.to_u64()-t+1,right.to_u64()-l+1) } else { (0u64,0u64) })
+            }
+        }
+    }
+    let cells: Vec<str> = []
+    let characters: u64 = 0
+    for y in 0..rows.len() {
+        let held = rows[y].list("cells")
+        for x in 0..held.len() {
+            let c = held[x]
+            let contents = c.list("contents")
+            let first = if contents.is_empty() { none } else { contents[0] }
+            let kind = first.num("type")
+            let text = if kind == 1.0 { if first.get("value") is .Some(v) { dw_held(dg_cell_text(v)) } else { "" } } else { "" }
+            characters += lint_units16(text)
+            let (tall,wide) = places.get_cloned((y,x)) ?? (1u64,1u64)
+            if tall == 0 { continue }
+            let item = DxJson {}
+            item.num("row",y.to_f64())
+            item.num("column",x.to_f64())
+            item.num("rowSpan",tall.to_f64())
+            item.num("columnSpan",wide.to_f64())
+            item.optional("text",text)
+            let format = first.get("format") ?? none
+            let style = c.get("style") ?? none
+            let styled = style.get("format") ?? none
+            let own_flags = format.flags("overrides")
+            let style_flags = style.flags("overrides")
+            if kind == 4.0 {
+                if first.target("block",own) is .Some(h) {
+                    item.text("block",d.block_names.get_cloned(h) ?? "")
+                    let fitted = (own_flags & 256) != 0 && (format.flags("propertyFlags") & 256) != 0
+                    if !fitted { item.num("blockScale",format.num("blockScale",1.0)) }
+                }
+            }
+            for (key,bit) in [("alignment",16i64),("textHeight",128),("color",32)] {
+                if ((own_flags | style_flags) & bit) == 0 { continue }
+                let v = (if (own_flags & bit) != 0 { format.get(key) } else { styled.get(key) }) ?? continue
+                item.num(key,if key == "color" { dw_mask(v.y.to_u64()) } else { v.x })
+            }
+            if (style_flags & 512) != 0 {
+                let fill = dw_cmc_bits(style,"background") ?? 0xc8000000
+                if fill >> 24 != 0xc8 { item.num("fill",dw_mask(fill)) }
+            }
+            cells.push(item.json())
+        }
+    }
+    d.pen(mut o,r,own)?
+    o.text("kind","table")
+    if content.target("tableStyle",own) is .Some(h) {
+        if d.table_names.get_cloned(h) is .Some(name) { o.text("style",name); o.late += dx_name_cost(name) }
+    }
+    o.put("at",r.at("insertion"))
+    o.put("direction",r.at("direction"))
+    let sizes: Vec<str> = []
+    for row in rows { sizes.push(dx_number(row.num("height"))) }
+    o.array("rows",sizes)
+    sizes = []
+    for column in columns { sizes.push(dx_number(column.num("width"))) }
+    o.array("columns",sizes)
+    let title = !rows.is_empty() && rows[0].num("styleId") == 1.0
+    let next: u64 = if title { 1 } else { 0 }
+    o.flag("title",title)
+    o.flag("header",next < rows.len() && rows[next].num("styleId") == 2.0)
+    o.array("cells",cells)
+    if r.target("block",own) is .Some(h) {
+        o.text("block",d.block_names.get_cloned(h) ?? "")
+        o.text("blockHandle",dg_hex(h))
+    }
+    .Entity(DgMore { counted:1+rows.len()+columns.len()+most+characters/32 })
+}
+
+// A text a cell's value holds: its UTF-16 units up to a zero, or its string.
+priv fn dg_cell_text(v: DgValue) -> str {
+    if (v.flags("flags") & 1) != 0 { return "" }
+    if v.num("dataType") != 4.0 { return v.s("valueString") }
+    let held = v.get("bytes") ?? return ""
+    let end: u64 = 0
+    while end+1 < held.bytes.len() && std.bytes.load_u16_le(held.bytes,end) != 0 { end += 2 }
+    dg_utf16(held.bytes.view_of()[0..end])
+}
