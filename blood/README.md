@@ -587,7 +587,7 @@ The command never opens paths supplied inside the drawing. Use `-` for the
 drawing or for the xref file when piping in data. Missing references show
 as unloaded. Use `--assets files.json` for base64 images, rendered PDF underlays,
 SHX and TrueType files. Check
-the [scene comparisons](check-scene.mjs) for tested examples. Run
+the saved [scene runs](reference/README.md#program-runs) for tested examples. Run
 `node blood/generate-scene.mjs` to refresh scene tables.
 
 Run `node blood/bench-command.mjs` after a release build to time each command
@@ -610,7 +610,7 @@ For a single picture on stdin use `pdf -`. The command accepts up to 4,096
 sheets, 64 MiB of input in total and 256 MiB of PDF output. It reads tsdraft's
 SVG dialect, including its images, links, gradients and layer groups. Use
 `--fonts files.json` for a map of font names to base64 TrueType files.
-[Plot comparisons](check-plot.mjs) cover the permit set, paper sizes, Unicode
+The saved [plot runs](reference/README.md#program-runs) cover the permit set, paper sizes, Unicode
 labels and compressed streams. Blood's zlib encoder can differ from Node's.
 
 ## Install a local npm build
@@ -760,8 +760,8 @@ disk access and engine startup.
 The byte interfaces use disjoint input and output buffers. A zero return
 declines the request. For variable-sized messages with size negotiation, a
 four-byte reply gives the needed capacity in little-endian order. The adapters
-copy results out of scratch storage before reuse. [Integration checks](check-engine.mjs)
-exercise native and Wasm calls directly. The [installed package check](check-package.mjs)
+copy results out of scratch storage before reuse. Tests replay [saved calls](reference/README.md#library-calls)
+of every export. The [installed package check](check-package.mjs)
 also checks which operations reached Blood so a fallback cannot silently
 pass as a tested port.
 
@@ -826,8 +826,8 @@ for an invalid length or insufficient space. The compressor handles data
 pages only. The container has its own system-map compressor. Edits use
 a separate greedy parse. Custom match search settings use TypeScript.
 
-The [synthetic checks](check-compression.mjs) compare output bytes against
-TypeScript and round-trip the streams through tsdraft's decoder. The
+The saved [compression calls](reference/README.md#library-calls) hold the bytes
+TypeScript also gave. The
 [benchmark](bench-compression.mjs) also checks every data page and complete
 DWG against the default writer for three example drawings.
 

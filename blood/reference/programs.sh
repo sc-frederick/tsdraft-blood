@@ -1,12 +1,17 @@
 #!/bin/sh
 # Build the programs the saved runs use, for "repeat". Development builds do.
-#   blood/reference/programs.sh [FOLDER]     defaults to blood/dist
+#   blood/reference/programs.sh          all of them, in blood/dist
+#   blood/reference/programs.sh 1/3      a third of them, for one of three machines
 set -eu
 cd "$(dirname "$0")/.."
-out=${1:-dist}
-mkdir -p "$out"
+share=${1:-1/1}
+i=0
+mkdir -p dist
 while read -r name entry; do
-    blood build "$entry" --dev -o "$out/$name"
+    i=$((i + 1))
+    if [ $((i % ${share#*/})) -eq $((${share%/*} % ${share#*/})) ]; then
+        blood build "$entry" --dev -o "dist/$name"
+    fi
 done <<'LIST'
 tsdraft-blood tsdraft.main
 repeat tsdraft.reference.repeat.main
