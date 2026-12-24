@@ -11,6 +11,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import nodeTest from "node:test";
 import { types } from "node:util";
+import { inflateSync } from "node:zlib";
 
 const root = new URL("../../../", import.meta.url).href;
 const { toSVG } = await import(new URL("src/index.ts", root).href);
@@ -299,7 +300,9 @@ function step(name, owner, args, run) {
   const finish = (result) => {
     const kinds = new Set();
     if (result === owner?.self) return result;
-    mine.result = pooled(encode(result, kinds));
+    const packed = result instanceof Uint8Array && typeof args[1]?.deflate === "function";
+    if (packed) mine.inflated = true;
+    mine.result = pooled(encode(packed ? pdfPlain(result) : result, kinds));
     if (kinds.size) mine.resultNotes = [...kinds];
     if (!owner) count();
     return result;
@@ -327,6 +330,26 @@ function step(name, owner, args, run) {
     });
   }
   return finish(result);
+}
+
+// A PDF up to its table of objects, with each stream inflated and without the length of each, so
+// that two compressors can be told apart from two pictures. pdf_plain in Blood has the same.
+function pdfPlain(bytes) {
+  const pdf = Buffer.from(bytes);
+  const end = pdf.lastIndexOf("\nxref\n");
+  const out = [];
+  let from = 0;
+  for (let at; (at = pdf.indexOf("\nstream\n", from)) >= 0 && at < end; ) {
+    const head = pdf.subarray(from, at).toString("latin1");
+    const size = Number(/\/Length (\d+)/.exec(head)[1]);
+    const start = at + 8;
+    const data = pdf.subarray(start, start + size);
+    const packed = head.includes("/FlateDecode");
+    out.push(Buffer.from((packed ? head.replace(/\/Length \d+/, "/Length ") : head) + "\nstream\n", "latin1"));
+    out.push(packed ? inflateSync(data) : data);
+    from = start + size;
+  }
+  return new Uint8Array(Buffer.concat([...out, pdf.subarray(from, end)]));
 }
 
 const draws = (g) =>
