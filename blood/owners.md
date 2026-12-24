@@ -43,6 +43,22 @@ linter stays for the builders and `lintEdit` anyway, so the lint lines in
 and Blood could be wrong: about a record in two places, a number of 1e100 or more, or a view that
 looks empty.
 
+`toDXF` writes every plain drawing in Blood, also one made for R12 that is saved as R2018. It leaves
+the same odd values, and a drawing with an error, to the [adapter](dxf-r2018.mjs). There TypeScript walks
+the drawing and Blood writes its entities. In the library's tests that is 417 drawings that are refused
+and two files of images with a field set to `undefined`, and they reach all the `toDXF` lines in
+fallbacks.txt. The lines stay. Blood would need another form of input for values that JSON has none
+for, and these drawings are rare. Milliseconds for the permit set with one such value on Wasm, measured
+2026-12-24:
+
+| Permit set with                   | Until declined | Adapter | Only the checks in Blood | TypeScript |
+| --------------------------------- | -------------: | ------: | -----------------------: | ---------: |
+| a field set to `undefined`        |              1 |     147 |                      241 |        300 |
+| a getter                          |              1 |     181 |                      284 |        259 |
+| a long list in two places         |             28 |     190 |                      299 |        274 |
+| an unknown layer, so an error     |             44 |      43 |                       43 |        107 |
+| a number that is NaN, so an error |             29 |     118 |                      140 |        108 |
+
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
 
