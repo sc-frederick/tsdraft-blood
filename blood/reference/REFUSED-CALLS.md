@@ -43,7 +43,7 @@ The compiler says `extra_struct_field: bulges`.
 ## True or false, 36 calls
 
 ```blood
-d.layer("Pipe", plot: "true")
+d.layer("Pipe", plot: .Some("true"))
 ```
 
 The compiler says ``expected `bool`, found `str```.
