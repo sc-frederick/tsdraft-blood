@@ -83,8 +83,8 @@ blood build tsdraft.reference.repeat.main --dev -o dist/repeat
 sh reference/programs.sh                 # builds the other programs into dist/
 dist/repeat dist                         # every file, or add 1/4 for a share
 dist/repeat dist inspect 12              # one run, keeping its folder to look at
-dist/repeat dist inspect 12 --accept     # take what Blood gives now as the wanted output
-dist/repeat dist inspect 12 --drop       # remove the run
+dist/repeat dist --accept "why" inspect 12   # take what Blood gives now as the wanted output
+dist/repeat dist --drop "why" inspect 12     # remove the run
 ```
 
 An input that several files of runs use is once in `shared/`, named by its SHA-256.

@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-347 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+375 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -96,6 +96,11 @@ not written either way:
 npm could not write a paragraph of over 64 slants as DWG. Blood can, and the text reads back as it was given:
 
 - calls of `dwg` 231
+
+The refusal of a picture that a PDF cannot take names the sheet and the element. `svgToPDF` of TypeScript 0.9.1 was given
+each of the 28 pictures and refuses all of them, in other words that name a character by its number:
+
+- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65
 
 ### Runs of npm's own command
 

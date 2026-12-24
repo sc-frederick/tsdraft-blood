@@ -24,8 +24,8 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,970 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
+| Match the saved output                       | 4,942 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 375 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 6     |
 | All                                          | 5,323 |
 
