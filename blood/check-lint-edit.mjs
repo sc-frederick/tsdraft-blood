@@ -140,6 +140,8 @@ try {
     "base",
     "bad|name.dwg",
     " base.dwg",
+    "\u3000base.dwg",
+    "base.dwg\u00a0",
     "base.",
     "dir/ok.dwg",
     "sub\tbase.dwg",
@@ -624,6 +626,16 @@ try {
         [],
         adding([{ ...line, layer: "A" }]),
       );
+
+      for (const value of ["NOTE", " ", "\u3000", "\u00a0"])
+        check(
+          "model text ink " + JSON.stringify(value) + " " + format + " " + table,
+          plotted,
+          [],
+          project(plotted, (q) =>
+            q.model((m) => m.layer("A", () => m.text([5, 5], value, { height: 1 }))),
+          ),
+        );
     }
   }
 
