@@ -43,6 +43,14 @@ linter stays for the builders and `lintEdit` anyway, so the lint lines in
 and Blood could be wrong: about a record in two places, a number of 1e100 or more, or a view that
 looks empty.
 
+`toDWG` checks a drawing that has a field set to `undefined` with TypeScript's linter, and Blood
+then writes it: 0.22 s native and 0.27 s on Wasm for the permit set, against 0.42 s when TypeScript
+wrote it.
+TypeScript still writes a drawing with a getter, a hidden field or another value that JSON has no
+form for, a drawing past Blood's size limits, a paragraph with more than 64 different slants, and
+any drawing once a caller has changed `FONT_METRICS`, because Blood has its own copy of those
+widths. A test does the last, so the `toDWG` line stays in [fallbacks.txt](fallbacks.txt).
+
 `toDXF` writes every plain drawing in Blood, also one made for R12 that is saved as R2018. It leaves
 the same odd values, and a drawing with an error, to the [adapter](dxf-r2018.mjs). There TypeScript walks
 the drawing and Blood writes its entities. In the library's tests that is 417 drawings that are refused

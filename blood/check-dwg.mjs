@@ -1,7 +1,7 @@
 // Whole DWG files that Blood writes from a drawing's JSON, byte for byte against TypeScript, and
 // the drawings it must leave alone.
 import assert from "node:assert/strict";
-import { FONT_METRICS, createDrawing, toDWG as reference, toJSON } from "../src/index.ts";
+import { FONT_METRICS, createDrawing, lintDWG, toDWG as reference, toJSON } from "../src/index.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import permit from "../examples/plan-set/set.ts";
 import shower from "../examples/shower/shower.ts";
@@ -11,6 +11,7 @@ import { dwgJSON, toDWG } from "./container.mjs";
 import { drawingBytes, xrefBytes, isProxy } from "./dwg-snapshot.mjs";
 import { dwgCases } from "./dwg-cases.mjs";
 import { declinedCases } from "./dwg-limit-cases.mjs";
+import { undefinedCases } from "./undefined-cases.mjs";
 
 const line = { kind: "line", layer: "0", from: [0, 0], to: [4, 3] };
 
@@ -90,6 +91,10 @@ export function checkDWG(call) {
 
   for (const [name, drawing] of Object.entries(declinedCases())) same(name, drawing, false);
 
+  // An undefined field either fails a check or leaves the file as it was.
+  for (const [name, drawing] of undefinedCases(Object.values(dwgCases())))
+    same(name, drawing, lintDWG(drawing).length === 0);
+
   // An answer of the size it needs, and then the file.
   const small = (symbol, input, capacity, optional) =>
     call(
@@ -167,7 +172,6 @@ function checkSources(same) {
       entities: [Object.defineProperty({ ...line }, "to", { get: () => [4, 3], enumerable: true })],
     }),
   );
-  standard("an undefined field", plain({ entities: [{ ...line, id: undefined }] }));
   standard("a hidden field", Object.defineProperty(plain(), "imageFrame", { value: false }));
   standard("a symbol", plain({ [Symbol("note")]: 1 }));
   const holed = [4, 0, 3];
