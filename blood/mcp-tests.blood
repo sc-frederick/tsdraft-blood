@@ -156,7 +156,7 @@ test "server/discover offers the stateless version with the skills extension, an
         let s = mcpt_new(tmp.path())?
         s.ask("server/discover",mcpt_meta(MCPT_NOW))
         s.ask("tools/list",mcpt_meta(MCPT_NOW))
-        let code = std.json.encode("pub fn run() -> u64 needs { tsdraft.Cad } fails { tsdraft.DrawingError } { 6 * 7 }")
+        let code = std.json.encode("pub fn run() -> u64 needs { Cad } fails { DrawingError } { 6 * 7 }")
         s.ask("tools/call",mcpt_meta(MCPT_NOW,"\"name\":\"execute\",\"arguments\":{\"code\":$code},"))
         s.ask("tools/list",mcpt_meta("2099-01-01"))
         let got = s.run()?
@@ -241,20 +241,37 @@ test "after initialize, the skill's files are resources an older client can read
     }
 }
 
+priv fn mcpt_pngs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$dir/work/out")? { if entry.name.ends_with(".png") { names.push(entry.name.clone()) } }
+    names.sort()
+    move names
+}
+
 test "render answers with a brief, and writes the DXF a call names" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
         s.file("sheet.json",mcpt_sheet()?)?
-        s.call("render","{\"file\":\"sheet.json\",\"images\":0,\"dxf\":\"sheet.dxf\"}")
+        s.call("render","{\"file\":\"sheet.json\",\"images\":1,\"dxf\":\"sheet.dxf\"}")
         let got = s.run()?
         let brief = mcpt_text(got[0])?
         assert brief.flag("ok")? && brief.flag("success")? && brief.num("code")? == 0.0
         assert brief.text("file")? == "sheet.json"
         assert brief.at("layouts")?.value.encode() == "[\"C-101: ARCH D, 1 viewport\"]"
-        assert got[0].list("result.content")?.len() == 1
-        assert mcpt_texts(brief.list("pictures")?,"shows")? == ["layout C-101","model"]
+        // It draws the one PNG it attaches, the sheet's.
+        let blocks = got[0].list("result.content")?
+        assert blocks.len() == 2 && blocks[1].text("mimeType")? == "image/png" && blocks[1].text("data")?.starts_with("iVBORw0KGgo")
+        let pictures = brief.list("pictures")?
+        assert mcpt_texts(pictures,"shows")? == ["layout C-101","model"]
+        assert pictures[0].flag("attached")? && pictures[0].has("width") && !pictures[1].has("png") && !pictures[1].has("width")
+        assert mcpt_pngs(s.dir)? == ["sheet.layout-C-101.png"]
+        let again = mcpt_new(tmp.path())?
+        again.call("render","{\"file\":\"sheet.json\",\"images\":0}")
+        let none = again.run()?
+        assert none[0].list("result.content")?.len() == 1 && mcpt_text(none[0])?.flag("success")?
+        assert mcpt_pngs(s.dir)? == []
         assert brief.text("dxf")? == "sheet.dxf"
         let dxf = std.sys.Fs.read_text("${s.dir}/work/sheet.dxf")?
         assert dxf.replace("\r","").starts_with("0\nSECTION")
@@ -320,7 +337,7 @@ test "the server answers a bad message with JSON-RPC's errors, and a notificatio
     }
 }
 
-priv const MCPT_RUN: str = "needs { tsdraft.Cad } fails { tsdraft.DrawingError }"
+priv const MCPT_RUN: str = "needs { Cad } fails { DrawingError }"
 
 test "execute returns only what the program returns, with what it logged and showed" {
     provide { std.sys.Host, std.os.Libc } {
@@ -328,17 +345,17 @@ test "execute returns only what the program returns, with what it logged and sho
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
         s.file("sheet.json",mcpt_sheet()?)?
-        std.sys.Fs.make_dir_all("${s.dir}/work/out")?
-        std.sys.Fs.write_atomic("${s.dir}/work/out/sheet.layout-C-101.png",b"\x89PNG\r\n\x1a\nrest")?
         s.program("""
             @derive(std.Json)
             struct Seen { ratios: Vec<f64>, code: f64, wide: bool }
             pub fn run() -> Seen $MCPT_RUN {
-                tsdraft.Cad.show("out/sheet.layout-C-101.png")?
-                let state = tsdraft.Cad.render("sheet.json")?
+                let drawn = Cad.render("sheet.json", CadRender { pngs: 1 })?
+                Cad.show(drawn.text("outputs.layouts.0.png")?)?
+                // This build draws no PNG, and takes the one shown away.
+                let state = Cad.render("sheet.json")?
                 let ratios: Vec<f64> = []
                 for v in state.list("drawing.layouts.0.viewports")? { ratios.push(v.num("ratio")?) }
-                tsdraft.Cad.log("built $${state.flag("ok")?}")?
+                Cad.log("built $${state.flag("ok")?}")?
                 Seen { ratios, code: state.num("brief.code")?, wide: state.has("outputs.layouts.0.png") }
             }
             """)
@@ -346,40 +363,51 @@ test "execute returns only what the program returns, with what it logged and sho
         assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":{\"ratios\":[120.0],\"code\":0.0,\"wide\":false},\"logs\":\"built true\\n\"}"
         let blocks = got[0].list("result.content")?
         assert blocks.len() == 2 && blocks[1].text("type")? == "image" && blocks[1].text("mimeType")? == "image/png"
-        assert blocks[1].text("data")? == std.enc.base64_str(b"\x89PNG\r\n\x1a\nrest",.Standard)
+        assert blocks[1].text("data")?.starts_with("iVBORw0KGgo") && mcpt_pngs(s.dir)? == []
     }
 }
 
-test "execute says where a program failed, and the next one still runs" {
+test "execute says where a program failed to compile" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
-        s.program("pub fn run() -> str $MCPT_RUN {\n    fail tsdraft.DrawingError { message: \"boom\" }\n}")
         s.program("// A comment\npub fn run() -> u64 $MCPT_RUN {\n    let n: u64 = \"a\"\n    n\n}")
         s.program("\n\npub fn run() -> u64 { )")
-        s.program("pub fn run() -> u64 $MCPT_RUN {\n    let list: Vec<u64> = [1]\n    let i: u64 = 7\n    list[i]\n}")
-        s.program("pub fn run() -> u64 $MCPT_RUN { let n: u64 = 0; while true { n = n.wrapping_add(1) }; n }",3000)
         s.program("struct Plain { x: f64 }\npub fn run() -> Plain $MCPT_RUN { Plain { x: 1.0 } }")
         s.program("pub fn start() -> u64 { 1 }")
+        let got = s.run()?
+        let errors: Vec<CadAnswer> = []
+        for reply in got { assert reply.flag("result.isError")?; errors.push(mcpt_text(reply)?.at("error")?) }
+        for e in errors { assert e.text("kind")? == "Compile" }
+        assert errors[0].num("line")? == 3.0 && errors[0].num("column")? == 18.0
+        assert errors[0].text("message")?.starts_with("expected `u64`, found `str`")
+        assert errors[1].num("line")? == 3.0
+        for i in 2..4 { assert errors[i].text("message")?.contains("pub fn run() -> T") && !errors[i].has("line") }
+    }
+}
+
+test "execute says where a program stopped, and the next one still runs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.program("pub fn run() -> str $MCPT_RUN {\n    fail DrawingError { message: \"boom\" }\n}")
+        s.program("pub fn run() -> u64 $MCPT_RUN {\n    let list: Vec<u64> = [1]\n    let i: u64 = 7\n    list[i]\n}")
+        s.program("pub fn run() -> u64 $MCPT_RUN { let n: u64 = 0; while true { n = n.wrapping_add(1) }; n }",3000)
         s.program("pub fn run() -> Vec<str> $MCPT_RUN { let rows: Vec<str> = []; for _ in 0..20000 { rows.push(\"abcdef\") }; rows }")
-        s.program("pub fn run() -> f64 $MCPT_RUN { tsdraft.Cad.shows(\"../plan.dxf\")?.num(\"x\")? }")
+        s.program("pub fn run() -> f64 $MCPT_RUN { Cad.shows(\"../plan.dxf\")?.num(\"x\")? }")
         s.program("pub fn run() -> u64 $MCPT_RUN { 2 }")
         let got = s.run()?
         let errors: Vec<CadAnswer> = []
-        for i in 0..9 { assert got[i].flag("result.isError")?; errors.push(mcpt_text(got[i])?.at("error")?) }
+        for i in 0..5 { assert got[i].flag("result.isError")?; errors.push(mcpt_text(got[i])?.at("error")?) }
         assert errors[0].value.encode() == "{\"kind\":\"Uncaught\",\"message\":\"boom\"}"
-        assert errors[1].text("kind")? == "Compile" && errors[1].num("line")? == 3.0 && errors[1].num("column")? == 18.0
-        assert errors[1].text("message")? == "type_mismatch: expected `u64`, found `str`\n3 |     let n: u64 = \"a\""
-        assert errors[2].text("kind")? == "Compile" && errors[2].num("line")? == 3.0
-        assert errors[3].text("kind")? == "Trap" && errors[3].num("line")? == 4.0
-        assert errors[3].text("message")? == "bounds_check: index 7 out of bounds for len 1"
-        assert errors[4].text("kind")? == "Timeout"
-        for i in 5..7 { assert errors[i].text("message")?.contains("pub fn run() -> T") }
-        assert errors[7].text("kind")? == "TooLarge"
-        assert errors[7].text("message")?.contains("180001 characters") && errors[7].text("message")?.contains("a list of 20000")
-        assert errors[8].text("kind")? == "Uncaught" && errors[8].text("message")?.contains("is outside")
-        assert mcpt_text(got[9])?.num("value")? == 2.0 && !got[9].has("result.isError")
+        assert errors[1].value.encode() == "{\"kind\":\"Trap\",\"message\":\"index 7 out of bounds for len 1 (bounds_check)\",\"line\":4}"
+        assert errors[2].text("kind")? == "Timeout"
+        assert errors[3].text("kind")? == "TooLarge"
+        assert errors[3].text("message")?.contains("180001 characters") && errors[3].text("message")?.contains("a list of 20000")
+        assert errors[4].text("kind")? == "Uncaught" && errors[4].text("message")?.contains("is outside")
+        assert mcpt_text(got[5])?.num("value")? == 2.0 && !got[5].has("result.isError")
     }
 }
 
@@ -399,7 +427,7 @@ test "execute compiles no program that asks for more than Cad" {
             "tsdraft.main(); \"ran\"",
         ]
         for body in bodies { s.program("pub fn run() -> str $MCPT_RUN { $body }") }
-        s.program("pub fn run() -> str needs { tsdraft.Cad, std.sys.Fs } fails { tsdraft.DrawingError } { std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\" }")
+        s.program("pub fn run() -> str needs { Cad, std.sys.Fs } fails { tsdraft.DrawingError } { std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\" }")
         s.program("extern service C { fn getpid() -> i32 = \"getpid\"; }\npub fn run() -> str $MCPT_RUN { provide { C } { \"$${C.getpid()}\" } }")
         s.program("@export(\"getpid\")\nfn mine() -> i32 { 1 }\npub fn run() -> str $MCPT_RUN { \"x\" }")
         let got = s.run()?
@@ -418,18 +446,18 @@ test "execute runs a turn of the loop, and edit changes text found once" {
         s.file("b.txt","aaaa")?
         s.program("""
             pub fn run() -> Vec<bool> $MCPT_RUN {
-                let before = tsdraft.Cad.render("sheet.json")?.flag("ok")?
-                tsdraft.Cad.edit("sheet.json", "\\"units\\":\\"yd\\"", "\\"units\\":\\"ft\\"")?
-                [before, tsdraft.Cad.render("sheet.json")?.flag("ok")?]
+                let before = Cad.render("sheet.json")?.flag("ok")?
+                Cad.edit("sheet.json", "\\"units\\":\\"yd\\"", "\\"units\\":\\"ft\\"")?
+                [before, Cad.render("sheet.json")?.flag("ok")?]
             }
             """)
         s.program("""
             pub fn run() -> Vec<str> $MCPT_RUN {
                 let said: Vec<str> = []
                 for (file, find) in [("a.txt", "= 1"), ("a.txt", "= 3"), ("b.txt", "aaa"), ("../b.txt", "a")] {
-                    try { tsdraft.Cad.edit(file, find, "X")? } catch { tsdraft.DrawingError { message } => said.push(message) }
+                    try { Cad.edit(file, find, "X")? } catch { tsdraft.DrawingError { message } => said.push(message) }
                 }
-                tsdraft.Cad.edit("a.txt", "a = 1", "a = '$$&'")?
+                Cad.edit("a.txt", "a = 1", "a = '$$&'")?
                 said
             }
             """)
@@ -454,15 +482,15 @@ test "execute and render read a DXF and a DWG" {
         s.program("""
             pub fn run() -> Vec<str> $MCPT_RUN {
                 let seen: Vec<str> = []
-                let near = tsdraft.Cad.shows("plan.dxf", tsdraft.CadShows { near: [5.0, 0.0], within: .Some(1.0) })?
+                let near = Cad.shows("plan.dxf", CadShows { near: [5.0, 0.0], within: .Some(1.0) })?
                 for e in near.list("entities")? { seen.push("$${e.text("kind")?} $${e.text("layer")?}") }
-                let sheet = tsdraft.Cad.shows("plan.dwg", tsdraft.CadShows { sheet: "A-101" })?
+                let sheet = Cad.shows("plan.dwg", CadShows { sheet: "A-101" })?
                 for e in sheet.list("entities")? { if e.has("viewport") && e.has("text") { seen.push(e.text("text")?) } }
                 seen
             }
             """)
         s.call("render","{\"file\":\"plan.dwg\",\"images\":0}")
-        s.call("render","{\"file\":\"plan.dxf\",\"images\":0}")
+        s.call("render","{\"file\":\"plan.dxf\",\"images\":1}")
         s.call("shows","{\"file\":\"plan.dxf\"}")
         let got = s.run()?
         assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":[\"line WALLS\",\"WORKSHOP\"]}"
@@ -471,6 +499,7 @@ test "execute and render read a DXF and a DWG" {
         let pictures = mcpt_text(got[2])?.list("pictures")?
         assert mcpt_texts(pictures,"shows")? == ["model","layout Layout1"]
         assert pictures[1].at("blank")?.value.encode() == "true" && !pictures[0].has("blank")
+        assert pictures[0].flag("attached")? && !pictures[1].has("attached")
         assert mcpt_text(got[3])?.list("entities")?.len() == 1
     }
 }
@@ -481,7 +510,7 @@ test "a call cancelled before it starts gets no answer, and the ones after it do
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
         s.file("a.txt","one")?
-        s.program("pub fn run() -> u64 $MCPT_RUN { tsdraft.Cad.edit(\"a.txt\", \"one\", \"two\")?; 0 }")
+        s.program("pub fn run() -> u64 $MCPT_RUN { Cad.edit(\"a.txt\", \"one\", \"two\")?; 0 }")
         s.lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")
         for n in 1..4 { s.program("pub fn run() -> u64 $MCPT_RUN { $n }") }
         let values: Vec<f64> = []
@@ -496,7 +525,7 @@ test "a program's log keeps its end, however much it wrote" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
         s.program("""
-            pub fn run() -> u64 needs { tsdraft.Cad, std.sys.Stdio } fails { tsdraft.DrawingError } {
+            pub fn run() -> u64 needs { Cad, std.sys.Stdio } fails { tsdraft.DrawingError } {
                 std.sys.Stdio.write_out(std.text.repeat("x", 8388608)) ?? ()
                 std.sys.Stdio.write_out("\\nTHE END\\n") ?? ()
                 1
@@ -618,5 +647,68 @@ test "lines may end in CR, LF or the input's end, and one over 4 MiB is refused 
         let seen: Vec<str> = []
         for reply in s.run()? { seen.push("${reply.at("id")?.value.encode()} ${if reply.has("error") { "${reply.num("error.code")?.to_i64()}" } else { "ok" }}") }
         assert seen == ["\"a\\\"漢🖊\" ok","null -32600","1 ok","2 ok","5 ok","7 ok"]
+    }
+}
+
+priv const MCPT_FILE: str = """
+    pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+        let d = DrawingBuilder.new()?
+        d.layer("WALLS")?
+        d.use_layer("WALLS")?
+        d.line(xy(0.0, 0.0), xy(10.0, 0.0))?
+        d
+    }
+    """
+
+test "render builds a drawing file, and gives a failed build at its line" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("plan.blood",MCPT_FILE)?
+        s.file("typo.blood",MCPT_FILE.replace("10.0, 0.0","10, 0.0"))?
+        s.file("stops.blood",MCPT_FILE.replace("    d\n}","    let ends: Vec<f64> = []\n    let i: u64 = 2\n    d.line(xy(0.0, 0.0), xy(ends[i], 0.0))?\n    d\n}"))?
+        s.file("reads.blood",MCPT_FILE.replace("    d\n}","    provide { std.sys.SystemFs } { d.layer(std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\")? }\n    d\n}"))?
+        for name in ["plan","typo","stops","reads"] { s.call("render","{\"file\":\"$name.blood\",\"images\":1}") }
+        let got = s.run()?
+        let made = mcpt_text(got[0])?
+        assert made.flag("success")? && made.text("file")? == "plan.blood" && got[0].list("result.content")?.len() == 2
+        assert got[0].text("result.content.1.mimeType")? == "image/png"
+        let faults: [(u64,u64,str)] = [(1,5,"found `u64`"),(2,8,"index 2 out of bounds"),(3,6,"does not declare capability `.Fs`")]
+        for (i,line,why) in faults {
+            assert got[i].flag("result.isError")?
+            let error = mcpt_text(got[i])?.at("error")?
+            assert error.value.encode().contains(why)
+            assert error.value.encode().contains(".blood:$line:")
+        }
+    }
+}
+
+test "render of an edit file whose build fails is the tool's error, and leaves the dxf as it was" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let d = DrawingBuilder.new()?
+        d.layer("WALLS",LayerOptions { color: .Some(3) })?
+        d.use_layer("WALLS")?
+        d.line(xy(0.0,0.0),xy(10.0,0.0))?
+        let dxf = model_dxf(read_json(d.build()?)?)?
+        s.file("plan.dxf",dxf)?
+        let sha = std.enc.hex_str_in(std.crypto.sha256(dxf),.Lower)
+        s.file("rev-1.blood","""
+            pub fn source() -> EditSource { EditSource { file: "plan.dxf", sha256: "$sha", name: "rev-1" } }
+            pub fn edit(mut e: EditBuilder) fails { DrawingError } { fail drawing_error("mid-edit") }
+            """)?
+        s.call("render","{\"file\":\"rev-1.blood\",\"images\":0,\"dxf\":\"copy.dxf\"}")
+        s.call("render","{\"file\":\"rev-1.blood\",\"images\":0,\"dxf\":\"plan.dxf\"}")
+        let got = s.run()?
+        let brief = mcpt_text(got[0])?
+        assert got[0].flag("result.isError")? && !brief.flag("ok")?
+        assert brief.text("error.message")? == "mid-edit" && brief.text("dxfError")?.contains("The build failed")
+        assert !std.sys.Fs.exists("${s.dir}/work/copy.dxf")?
+        // A path in use is refused before the build.
+        assert got[1].flag("result.isError")? && got[1].text("result.content.0.text")?.contains("plan.dxf already exists")
+        assert std.sys.Fs.read_text("${s.dir}/work/plan.dxf")? == dxf
     }
 }

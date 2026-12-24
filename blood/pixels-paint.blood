@@ -1,0 +1,253 @@
+// Clips, opacity, images and gradients. Each fills its outline into the mask
+// and then works over the pixels the mask covers.
+namespace tsdraft
+
+priv struct PxPicture {
+    span: u64
+    // Decoded, at about the size it was last drawn.
+    shown: Option<image.Image> = .None
+    w: u32 = 0
+    h: u32 = 0
+}
+
+@derive(Copy)
+priv struct PxStop {
+    at: f64
+    color: u32
+}
+
+priv struct PxGradient {
+    radial: bool
+    frame: PageMatrix
+    stops: Vec<PxStop> = []
+}
+
+@derive(Copy)
+priv struct PxBounds {
+    x0: u64 = 0
+    y0: u64 = 0
+    x1: u64 = 0
+    y1: u64 = 0
+}
+
+priv fn px_edge(value: f64, limit: u64) -> u64 {
+    if !(value > 0.0) { 0 } else if value >= limit.to_f64() { limit } else { value.to_u64() }
+}
+
+// The pixels an outline can touch.
+priv fn px_bounds(p: Px) -> PxBounds {
+    let b = svg.path_bbox(p.path)
+    if !b.valid { return PxBounds {} }
+    PxBounds {
+        x0:px_edge(b.min_x.floor()-1.0,p.canvas.width), x1:px_edge(b.max_x.ceil()+1.0,p.canvas.width),
+        y0:px_edge(b.min_y.floor()-1.0,p.canvas.height), y1:px_edge(b.max_y.ceil()+1.0,p.canvas.height)
+    }
+}
+
+priv fn px_mask(mut p: Px, even: bool) -> PxBounds fails { PageError } {
+    if p.mask.width != p.canvas.width {
+        p.mask = svg.canvas_try_new(p.canvas.width,p.canvas.height) ?? { fail PageError {} }
+    }
+    svg.raster_fill_solid(mut p.mask,p.path,svg.tf_identity(),if even { .EvenOdd } else { .NonZero },0xffffffff,mut p.raster)
+    px_bounds(p)
+}
+
+// The share `a` of 255 of the first color over the second, channel by channel.
+@inline(always)
+@overflow(wrap)
+priv fn px_mix(over: u32, under: u32, a: u32) -> u32 {
+    let b = 255-a
+    let even = (over & 0xff00ff)*a+(under & 0xff00ff)*b+0x800080
+    even = ((even+((even >> 8) & 0xff00ff)) >> 8) & 0xff00ff
+    let odd = ((over >> 8) & 0xff00ff)*a+((under >> 8) & 0xff00ff)*b+0x800080
+    odd = (odd+((odd >> 8) & 0xff00ff)) & 0xff00ff00
+    even | odd
+}
+
+priv fn px_copy(mut p: Px) -> Vec<u8> {
+    let copy = p.spare.pop() ?? Vec.with_capacity<u8>(p.canvas.pixels.len())
+    copy.clear()
+    copy.push_bytes(p.canvas.pixels.view_of())
+    move copy
+}
+
+// Blend a finished group with what was there before it.
+priv fn px_release(mut p: Px, data: [u8]) fails { PageError } {
+    let hold = p.holds.pop() ?? { fail PageError {} }
+    let stride = p.canvas.width*4
+    let size = p.canvas.pixels.len()
+    let share = (hold.opacity*255.0+0.5).to_u32()
+    let b = PxBounds { x1:p.canvas.width, y1:p.canvas.height }
+    if hold.clip is .Some(clip) {
+        p.path.clear()
+        if clip.rect.path != 0 { px_path(mut p,data,clip.rect.path,false,clip.matrix)? }
+        else { px_box_path(mut p.path,clip.matrix,clip.rect) }
+        b = px_mask(mut p,clip.rect.even)?
+        let _ = std.slice.copy_bytes(mut p.canvas.pixels.slice_mut(0,b.y0*stride),hold.before[0..b.y0*stride])
+        let _ = std.slice.copy_bytes(mut p.canvas.pixels.slice_mut(b.y1*stride,size),hold.before[b.y1*stride..size])
+        for y in b.y0..b.y1 {
+            let row = y*stride
+            let to = p.canvas.pixels.slice_mut(row,row+stride)
+            let from = hold.before[row..row+stride]
+            let mask = p.mask.pixels.slice_mut(row,row+stride)
+            let left = b.x0*4
+            let right = b.x1*4
+            let _ = std.slice.copy_bytes(mut to[0..left],from[0..left])
+            let _ = std.slice.copy_bytes(mut to[right..stride],from[right..stride])
+            let i = left
+            while i < right {
+                let a = mask[i].to_u32()
+                if share != 255 { a = (a*share+127)/255 }
+                if a != 255 {
+                    std.bytes.store_u32_le_slice(mut to,i,px_mix(std.bytes.load_u32_le(to,i),std.bytes.load_u32_le(from,i),a))
+                }
+                i += 4
+            }
+            std.slice.fill(mut mask[left..right],0u8)
+        }
+    } else {
+        let to = p.canvas.pixels.slice_mut(0,size)
+        let i = 0u64
+        while i < size {
+            std.bytes.store_u32_le_slice(mut to,i,px_mix(std.bytes.load_u32_le(to,i),std.bytes.load_u32_le(hold.before,i),share))
+            i += 4
+        }
+    }
+    p.spare.push(move hold.before)
+}
+
+priv fn px_inverse(m: PageMatrix) -> Option<PageMatrix> {
+    let det = m.a*m.d-m.b*m.c
+    if det == 0.0 || !det.is_finite() { return .None }
+    .Some(PageMatrix { a:m.d/det, b:-m.b/det, c:-m.c/det, d:m.a/det,
+        x:(m.c*m.y-m.d*m.x)/det, y:(m.b*m.x-m.a*m.y)/det })
+}
+
+priv fn px_definitions(mut p: Px, mut scan: PageScan, data: [u8]) fails { PageError } {
+    loop {
+        let t = page_tag(mut scan,data)?
+        if t.closing && t.kind == .Defs { return }
+        if t.id == 0 || t.closing { fail PageError {} }
+        let id = page_str(page_bytes(data,t.id))?
+        if t.kind == .Image {
+            if t.href == 0 || !t.single || !t.unit { fail PageError {} }
+            p.image_ids.insert(move id,p.images.len())
+            p.images.push(PxPicture { span:t.href })
+            continue
+        }
+        if (t.kind != .Linear && t.kind != .Radial) || t.single || t.transform == 0 { fail PageError {} }
+        let gradient = PxGradient { radial:t.kind == .Radial, frame:page_transform(page_bytes(data,t.transform))? }
+        loop {
+            let stop = page_tag(mut scan,data)?
+            if stop.closing && stop.kind == t.kind { break }
+            if stop.kind != .Stop || !stop.single || stop.x == 0 || stop.fill == 0 { fail PageError {} }
+            gradient.stops.push(PxStop { at:page_field(data,stop.x)?, color:px_color(px_ink(data,stop.fill)?) })
+        }
+        if gradient.stops.is_empty() { fail PageError {} }
+        p.gradient_ids.insert(move id,p.gradients.len())
+        p.gradients.push(move gradient)
+    }
+}
+
+priv fn px_stop_color(stops: [PxStop], t: f64) -> u32 {
+    let i = 0u64
+    while i < stops.len() && stops[i].at < t { i += 1 }
+    if i == 0 { return stops[0].color }
+    if i == stops.len() { return stops[i-1].color }
+    let a = stops[i-1]
+    let b = stops[i]
+    px_mix(b.color,a.color,((t-a.at)/(b.at-a.at)*255.0+0.5).to_u32())
+}
+
+priv fn px_shade(mut p: Px, name: str, m: PageMatrix, even: bool) fails { PageError } {
+    let index = p.gradient_ids.get(name) ?? { fail PageError {} }
+    let radial = p.gradients[index].radial
+    let .Some(back) = px_inverse(page_compose(m,p.gradients[index].frame)) else { return }
+    let colors = Vec.filled(1025,0u32)
+    for i in 0..1025 { colors[i] = px_stop_color(p.gradients[index].stops,i.to_f64()/1024.0) }
+    let b = px_mask(mut p,even)?
+    let stride = p.canvas.width*4
+    for y in b.y0..b.y1 {
+        let to = p.canvas.pixels.slice_mut(y*stride,(y+1)*stride)
+        let mask = p.mask.pixels.slice_mut(y*stride,(y+1)*stride)
+        for x in b.x0..b.x1 {
+            let i = x*4
+            let a = mask[i].to_u32()
+            if a == 0 { continue }
+            std.bytes.store_u32_le_slice(mut mask,i,0)
+            let q = page_apply(back,x.to_f64()+0.5,y.to_f64()+0.5)
+            let t = std.num.clamp(if radial { (q.x*q.x+q.y*q.y).sqrt() } else { q.x },0.0,1.0)
+            let color = colors[(t*1024.0+0.5).to_u64()]
+            std.bytes.store_u32_le_slice(mut to,i,px_mix(color,std.bytes.load_u32_le(to,i),a))
+        }
+    }
+}
+
+// An image drawn much smaller than it is loses lines unless every source
+// pixel counts, so shrink it to about its size on the sheet first.
+priv fn px_fit(data: [u8], span: u64, w: u32, h: u32) -> Option<image.Image> {
+    let href = page_bytes(data,span)
+    let comma = std.bytes.find_byte(href,0,href.len(),',')
+    if comma == href.len() { return .None }
+    let bytes = std.enc.base64_decode_vec(href[comma+1..href.len()],.Standard) ?? return .None
+    let full = image.decode(bytes,image.Caps { max_pixels:RASTER_PIXELS, max_chunks:1048576 }) ?? return .None
+    let to_w = if full.w > w+w/4 { w } else { full.w }
+    let to_h = if full.h > h+h/4 { h } else { full.h }
+    if to_w == full.w && to_h == full.h { return .Some(move full) }
+    .Some(image.resample(full,to_w,to_h,.Lanczos) ?? return .None)
+}
+
+priv fn px_sample(source: [u8], w: u64, h: u64, u: f64, v: f64) -> (u32,u32) {
+    let x = std.num.clamp(u*w.to_f64()-0.5,0.0,(w-1).to_f64())
+    let y = std.num.clamp(v*h.to_f64()-0.5,0.0,(h-1).to_f64())
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let across = ((x-i.to_f64())*255.0+0.5).to_u32()
+    let down = ((y-j.to_f64())*255.0+0.5).to_u32()
+    let right = if i+1 < w { 4u64 } else { 0u64 }
+    let below = if j+1 < h { w*4 } else { 0u64 }
+    let at = (j*w+i)*4
+    let a = std.bytes.load_u32_le(source,at)
+    let b = std.bytes.load_u32_le(source,at+right)
+    let c = std.bytes.load_u32_le(source,at+below)
+    let d = std.bytes.load_u32_le(source,at+below+right)
+    let mixed = px_mix(px_mix(d,c,across),px_mix(b,a,across),down)
+    if (a & b & c & d) >> 24 == 255 { return (mixed,255) }
+    // Beside a clear pixel its hidden color must not show.
+    let near = if across < 128 { if down < 128 { a } else { c } } else if down < 128 { b } else { d }
+    ((if near >> 24 == 0 { mixed } else { near }) | 0xff000000,mixed >> 24)
+}
+
+priv fn px_image(mut p: Px, data: [u8], t: PageTag, m: PageMatrix) fails { PageError } {
+    let href = page_bytes(data,t.href)
+    if href.len() < 2 || href[0] != '#' { fail PageError {} }
+    let id = page_str(href[1..href.len()])?
+    let .Some(back) = px_inverse(m) else { return }
+    let w = std.num.clamp(js_hypot(m.a,m.b).ceil(),1.0,16384.0).to_u32()
+    let h = std.num.clamp(js_hypot(m.c,m.d).ceil(),1.0,16384.0).to_u32()
+    let index = p.image_ids.get(id) ?? { fail PageError {} }
+    if p.images[index].w != w || p.images[index].h != h {
+        p.images[index].shown = px_fit(data,p.images[index].span,w,h)
+        p.images[index].w = w
+        p.images[index].h = h
+    }
+    p.path.clear()
+    px_box_path(mut p.path,m,PageRectangle { x:0.0, y:0.0, w:1.0, h:1.0 })
+    let b = px_mask(mut p,false)?
+    let .Some(source) = p.images[index].shown else { return }
+    let stride = p.canvas.width*4
+    for y in b.y0..b.y1 {
+        let to = p.canvas.pixels.slice_mut(y*stride,(y+1)*stride)
+        let mask = p.mask.pixels.slice_mut(y*stride,(y+1)*stride)
+        for x in b.x0..b.x1 {
+            let i = x*4
+            let a = mask[i].to_u32()
+            if a == 0 { continue }
+            std.bytes.store_u32_le_slice(mut mask,i,0)
+            let q = page_apply(back,x.to_f64()+0.5,y.to_f64()+0.5)
+            let (color,alpha) = px_sample(source.pixels.view_of(),source.w.to_u64(),source.h.to_u64(),q.x,q.y)
+            if alpha != 255 { a = (a*alpha+127)/255 }
+            std.bytes.store_u32_le_slice(mut to,i,px_mix(color,std.bytes.load_u32_le(to,i),a))
+        }
+    }
+}

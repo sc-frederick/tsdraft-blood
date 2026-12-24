@@ -6,6 +6,8 @@ priv struct RenderDefaults {
     typescript: str = ""
     log: str = ""
     exception: str = ""
+    problem: str = ""
+    compile_ms: f64 = 0.0
     calls: str = ""
     edit: str = ""
     statements: Vec<str> = []
@@ -20,94 +22,30 @@ priv fn render_origin(req: RenderRequest, defaults: RenderDefaults) -> str {
     if defaults.source.is_empty() { req.file.clone() } else { defaults.source.clone() }
 }
 
-// In dev the host sends bounded import records as they are discovered.
-// Consume only complete lines, leaving any partial record or the ordinary
-// result in the buffer. A timeout aborts the process group and both pipes,
-// but does not lose dependencies already accepted here.
-priv fn program_output(mut child: std.sys.IoChild,mut files: RenderQueue,header: bool = false,module: bool = true) -> (std.bytes.Bytes,u64)
+priv fn program_output(mut child: std.sys.IoChild,mut files: RenderQueue) -> std.bytes.Bytes
     needs { std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    if !header { child.close_stdin() }
+    child.close_stdin()
     let out = std.bytes.Bytes.new()
-    let count = 0u64
-    let start = 0u64
-    let scan = 0u64
     while mct_read(mut child,mut out,mut files.mcp,files.deadline)? > 0 {
-        if out.len()>DRAWING_JSON_LIMIT+1 { fail drawing_error("Drawing program output exceeds 64 MiB") }
-        if module && files.memory {
-            while scan<out.len() && out.view_of()[start]==30 {
-                scan+=1
-                if scan-start>524288 { fail drawing_error("Invalid module dependency") }
-                if out.view_of()[scan-1]!=10 { continue }
-                count+=1
-                if count>4096 { fail drawing_error("Too many module dependencies") }
-                let line = out.to_str_range(start+1,scan-1) ?? fail drawing_error("Invalid module dependency")
-                let frame = read_json(line)?
-                if cad_count(frame.root(),"files")!=1 { fail drawing_error("Invalid module dependency") }
-                program_files(mut files.sources,frame.root())?
-                start = scan
-            }
-        }
-        if header && out.len()>start && out.view_of()[out.len()-1]==10 { break }
+        if out.len()>DRAWING_JSON_LIMIT { fail drawing_error("Drawing program output exceeds 64 MiB") }
     }
-    if !header && out.len()>DRAWING_JSON_LIMIT { fail drawing_error("Drawing program output exceeds 64 MiB") }
-    (move out,start)
+    move out
 }
 
-priv fn program_start(path: str, module: bool, flag: str, timeout: u64, reporting: str) -> std.sys.IoChild
-    needs { std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+priv fn program_run(path: str, timeout: u64,mut files: RenderQueue) -> std.bytes.Bytes
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.os.Libc } fails { DrawingError, std.sys.IoError } {
     if !std.path.is_abs_in(std.path.host_flavor(),path) || std.sys.Fs.stat(path)?.kind != .File {
         fail drawing_error("Expected a local drawing program")
     }
-    let cmd = std.sys.command(if module { "node" } else { path })
-    if module {
-        let folder = std.path.parent(std.sys.Process.self_path()?) ?? fail drawing_error("Cannot find the module host")
-        cmd.args = ["--max-old-space-size=512",std.path.join(folder,"module-host.mjs"),path.clone()]
-        if !flag.is_empty() { cmd.args.push(flag.clone()) }
-        if !reporting.is_empty() { cmd.args.push(reporting.clone()) }
-    }
+    let cmd = std.sys.command(path)
     cmd.timeout_ns = timeout
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Inherit
-    std.sys.spawn_io(cmd,options)?
-}
-
-priv fn program_run(entry: str, module: bool, timeout: u64,mut files: RenderQueue) -> (std.bytes.Bytes,u64)
-    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let child = program_start(entry,module,"--calls",timeout,if files.memory { "--watch" } else { "--report" })?
-    let (bytes,offset) = program_output(mut child,mut files,false,module) catch {
-        std.sys.IoError { kind,path } => { child.abort(); fail std.sys.IoError { kind,path } }
-        DrawingError { message } => { child.abort(); fail drawing_error(message) }
-    }
+    let child = std.sys.spawn_io(cmd,options)?
+    let bytes = program_output(mut child,mut files) catch { e => { child.abort(); fail e } }
     let exit = child.wait()?
     if !(exit is std.sys.Exit.Code { code:0 }) { fail drawing_error("Drawing program failed ($exit)") }
-    (move bytes,offset)
-}
-
-// Compare with the first observation by the module loader. A save during
-// import invalidates the build even on first discovery, before the watch
-// knew about this path. A missing import can be created to fix a failure.
-priv fn program_files(mut sources: DevFiles, root: std.json.DocNode)
-    needs { std.sys.Fs } fails { DrawingError } {
-    let listed = root.get("files") ?? fail drawing_error("Missing module dependencies")
-    if !listed.is_array() || listed.len() > 4096 { fail drawing_error("Invalid module dependencies") }
-    for i in 0..listed.len() {
-        let item = listed.at(i) ?? fail drawing_error("Missing module dependency")
-        let name = item.at(0) ?? fail drawing_error("Missing module path")
-        let expected = item.at(1) ?? fail drawing_error("Missing module version")
-        let file = name.as_str() ?? ""
-        if !item.is_array() || item.len()!=2 || !std.path.is_abs_in(std.path.host_flavor(),file) ||
-            file.len()>16384 || file.contains("\x00") || (!expected.is_null() && !expected.is_str()) {
-            fail drawing_error("Invalid module dependency")
-        }
-        if file.contains("/node_modules/") { continue }
-        let current = dev_version(file)
-        if current is .Some(v) {
-            let s = v.metadata
-            let stamp = "${s.inode}:${s.len}:${s.modified.ns}:${s.changed.ns}:${v.target}"
-            if (expected.as_str() ?? "") != stamp { sources.mixed = true }
-        } else if !expected.is_null() { sources.mixed = true }
-        dev_files_record(mut sources,file,move current)?
-    }
+    move bytes
 }
 
 priv fn program_timeout(start: u64, req: RenderRequest) -> u64 needs { std.sys.Clock } fails { DrawingError } {
@@ -118,33 +56,33 @@ priv fn program_timeout(start: u64, req: RenderRequest) -> u64 needs { std.sys.C
 }
 
 priv fn program_load(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     if req.program == "edit-module" {
-        let result = edit_module(start,path,req,mut files,true)?
+        let result = edit_module(start,path,req,mut files)?
         let model = read_document(result.read)?
         return render_referenced(start,path,req,model,result.refs,mut files)?
     }
     let module = req.program == "module"
     let budget = program_timeout(start,req)?
-    let (raw,offset) = program_run(path,module,budget,mut files) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .TimedOut { fail drawing_error("Drawing program timed out") }
-            let runner = if module { "Node module host" } else { "drawing executable" }
-            fail drawing_error("Could not run $runner: ${kind.message()}")
-        },
-        _ => ?
+    let text = if module {
+        blood_drawing(path,req,budget,mut files) catch {
+            std.sys.IoError { kind:.TimedOut, .. } => fail drawing_error("Drawing program timed out")
+            e => fail e
+        }
+    } else {
+        let raw = program_run(path,budget,mut files) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut { fail drawing_error("Drawing program timed out") }
+                fail drawing_error("Could not run drawing executable: ${kind.message()}")
+            },
+            e => fail e
+        }
+        std.text.from_utf8_slice(raw) ?? fail drawing_error("Expected UTF-8 drawing program output")
     }
-    let text = std.text.from_utf8_slice(raw.view_of()[offset..]) ?? fail drawing_error("Expected UTF-8 drawing program output")
     let input = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates:.Reject }) ?? {
         fail drawing_error("Expected a drawing program to write one JSON document")
     }
     let root = input.root()
-    if module {
-        module_metadata(root,mut files)?
-        if root.get("calls") is .Some(sites) && sites.raw_bytes().len <= DRAWING_BYTES {
-            files.defaults.calls = standard_raw(sites)
-        }
-    }
     // Native programs can pipe the ordinary format 0 model straight through.
     if !module && root.get("format").is_some() {
         let model = render_document(text,false)?
@@ -159,15 +97,36 @@ priv fn program_load(start: u64, path: str, req: RenderRequest, mut files: Rende
     render_inputs(start,path,req,model,refs,mut files)?
 }
 
+// A failed build says why each file it was asked for isn't there.
+priv fn render_unbuilt(req: RenderRequest) -> DxJson {
+    if !req.snapshot && req.dxf.is_empty() && req.dwg.is_empty() { return DxJson {} }
+    let out = dev_outputs_empty()
+    if req.snapshot {
+        out.put("drawingJson","null")
+        out.text("drawingJsonError","The build failed, so there is no drawing to write as JSON")
+    }
+    for (kind,path) in [("dxf",req.dxf.clone()),("dwg",req.dwg.clone())] {
+        if path.is_empty() { continue }
+        out.put(kind,"null")
+        out.text("${kind}Error","The build failed, so no ${kind.ascii_upper_str()} is written, and a file at the path is left as it was")
+    }
+    move out
+}
+
+// A compiler error or trap already knows its file and line.
+priv fn render_problem(start: u64, path: str, req: RenderRequest, message: str, defaults: RenderDefaults) -> (str,u8)
+    needs { std.sys.Clock,std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let json = render_report(start,path,"null",render_unbuilt(req),DxJson {},RenderDiagnostics {},req.brief,1,message,"",defaults,false,false,defaults.problem)?
+    (move json,1u8)
+}
+
 priv fn render_program(start: u64, path: str, req: RenderRequest, mut files: RenderQueue) -> (str,u8)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     program_load(start,path,req,mut files) catch {
         DrawingError { message } => {
             files.items = []
-            if !files.defaults.exception.is_empty() {
-                return render_exception(start,path,req,message,files.defaults)?
-            }
-            let report = render_report(start,path,"null",DxJson {},DxJson {},RenderDiagnostics {},req.brief,2,message,"",files.defaults)?
+            if !files.defaults.problem.is_empty() { return render_problem(start,path,req,message,files.defaults)? }
+            let report = render_report(start,path,"null",render_unbuilt(req),DxJson {},RenderDiagnostics {},req.brief,2,message,"",files.defaults)?
             (move report,2u8)
         },
         _ => ?

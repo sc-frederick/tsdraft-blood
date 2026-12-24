@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import nodeTest from "node:test";
+import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
@@ -31,8 +32,34 @@ function emit(line) {
 const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 24);
 
 
-// A value as JSON. What JSON has no form for is {"$": word}, and the word is noted on the step.
-function encode(value, notes, seen = []) {
+// The most a value may hold. Tests of bounded work share one list between thousands of places,
+// which JSON writes out. Their Blood tests make their input themselves.
+const MOST = 6_000_000;
+let room = 0;
+
+// The most text one function's calls may take in one test. A test that makes thousands of random
+// calls keeps this much of them and the number left out.
+const SHARE = 1_500_000;
+let spent = new Map();
+
+class Large extends Error {}
+
+/** A value as JSON, or {"$": "large"}. */
+function encode(value, notes) {
+  room = MOST;
+  try {
+    return coded(value, notes, []);
+  } catch (error) {
+    if (!(error instanceof Large)) throw error;
+    notes.add("large");
+    return { $: "large" };
+  }
+}
+
+// What JSON has no form for is {"$": word}, and the word is noted on the step.
+function coded(value, notes, seen) {
+  room -= typeof value === "string" ? value.length + 3 : 6;
+  if (room < 0) throw new Large();
   if (value === undefined) { notes.add("undefined"); return { $: "undefined" }; }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") {
@@ -49,18 +76,29 @@ function encode(value, notes, seen = []) {
   if (typeof value === "symbol") { notes.add("symbol"); return { $: "symbol" }; }
   if (typeof value === "function") { notes.add("function"); return { $: "function" }; }
   if (refs.has(value)) return { $: "ref", id: refs.get(value) };
+  // A test that counts reads must not count this one.
+  if (types.isProxy(value)) { notes.add("proxy"); return { $: "proxy" }; }
+  if (value instanceof Uint8Array) room -= value.length;
+  if (room < 0) throw new Large();
   if (value instanceof Uint8Array) return { $: "bytes", base64: Buffer.from(value).toString("base64") };
   if (value instanceof Error) return { $: "error", name: value.name, message: value.message };
   if (seen.includes(value)) { notes.add("cycle"); return { $: "cycle" }; }
   const under = [...seen, value];
-  if (value instanceof Map) return { $: "map", entries: [...value].map((e) => encode(e, notes, under)) };
-  if (value instanceof Set) return { $: "set", items: [...value].map((e) => encode(e, notes, under)) };
+  if (value instanceof Map) return { $: "map", entries: [...value].map((e) => coded(e, notes, under)) };
+  if (value instanceof Set) return { $: "set", items: [...value].map((e) => coded(e, notes, under)) };
   if (value instanceof Promise) { notes.add("promise"); return { $: "promise" }; }
   if (Array.isArray(value)) {
-    if (value.length > 4_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
+    if (value.length * 6 > room && value.length <= 100_000_000) throw new Large();
+    if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
+    if (Object.keys(value).length > value.length) notes.add("keys");
     for (let i = 0; i < value.length; i++) {
-      if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(encode(value[i], notes, under));
+      if (value.length < 10_000 && Object.getOwnPropertyDescriptor(value, i)?.get) {
+        notes.add("getter");
+        list.push({ $: "getter" });
+        continue;
+      }
+      if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(coded(value[i], notes, under));
     }
     return list;
   }
@@ -73,12 +111,12 @@ function encode(value, notes, seen = []) {
     // Where in this file a call was made says nothing about the test.
     if (key === "call" && own.value && typeof own.value === "object" && "line" in own.value) continue;
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
-    fields[key] = encode(own.value, notes, under);
+    fields[key] = coded(own.value, notes, under);
   }
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
-    const id = "o" + ++made;
-    refs.set(value, id);
+    const id = ids.get(value) ?? "o" + ++made;
+    ids.set(value, id);
     if (proto !== Object.prototype && proto !== null && !live) fields.$class = proto.constructor?.name;
     return { $: "object", id, fields };
   }
@@ -86,6 +124,9 @@ function encode(value, notes, seen = []) {
 }
 
 let made = 0;
+const ids = new WeakMap();
+
+let cost = 0;
 
 // Values of some size are kept once, by hash.
 function pooled(value) {
@@ -94,6 +135,7 @@ function pooled(value) {
   const id = sha(text);
   if (!written.has(id)) {
     written.add(id);
+    cost += text.length;
     emit({ value: id, json: value });
   }
   return { $: "value", id };
@@ -110,8 +152,15 @@ function unproxied(value, wrapFn) {
 
 function step(name, owner, args, run) {
   // A call from inside the library, or outside any test, is not the test's own.
-  if (!steps || depth > 0) return run(args);
+  if (!steps || depth > 0 || name.startsWith("guards.")) return run(args);
+  const share = owner ? undefined : spent.get(name);
+  if (share && share.used > SHARE) {
+    share.more ??= steps[steps.push({ fn: "$more", of: name, count: 0 }) - 1];
+    share.more.count++;
+    return run(args);
+  }
   const notes = new Set();
+  cost = 0;
   const encoded = args.map((a) => pooled(encode(real(a), notes)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
@@ -126,7 +175,11 @@ function step(name, owner, args, run) {
         steps = body;
         depth = 0;
         try {
-          return fn.apply(this, given);
+          // The sheet a layout gives its callback takes calls as the builder does.
+          return fn.apply(
+            this,
+            given.map((g) => (g !== null && typeof g === "object" && typeof g.viewport === "function" ? builderProxy(g, "s" + ++builders) : g)),
+          );
         } finally {
           [steps, depth] = saved;
         }
@@ -134,16 +187,23 @@ function step(name, owner, args, run) {
     ),
   );
   if (notes.size) mine.notes = [...notes];
+  const count = () => {
+    const now = spent.get(name) ?? { used: 0 };
+    now.used += cost + JSON.stringify(mine).length;
+    spent.set(name, now);
+  };
   const finish = (result) => {
     const kinds = new Set();
     if (result === owner?.self) return result;
     mine.result = pooled(encode(result, kinds));
     if (kinds.size) mine.resultNotes = [...kinds];
+    if (!owner) count();
     return result;
   };
   const failed = (error) => {
     mine.error = { name: error?.name, message: String(error?.message ?? error) };
     if (error?.diagnostics) mine.error.diagnostics = pooled(encode(error.diagnostics, new Set()));
+    if (!owner) count();
   };
   depth++;
   let result;
@@ -265,6 +325,7 @@ if (active && out) {
         current = name;
         steps = [];
         depth = 0;
+        spent = new Map();
         const mine = steps;
         let failure;
         try {
