@@ -27,7 +27,7 @@ or from the library's tests.
 | `lint`                 |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
 | `lintDWG`              |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
 | `placeCallouts`        |                72 |    20 |     15 |                    437 |  254 |    217 |
-| `readDWG`              |               5.6 |   1.3 |    1.9 |                    568 |  620 |    586 |
+| `readDWG`‡             |               7.0 |   7.4 |    6.7 |                    374 |  298 |    316 |
 | `readDXF`              |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
 | `readPicture`          |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
 | `svgToPDF`\*           |               1.2 |   1.1 |        |                        |      |        |
@@ -43,6 +43,12 @@ editor. Blood hashes the file and lists where its records are, which was nine te
 time, and `dxfEditor.records`, `links`, `headerWithoutSeed` and `xrefPathsWritten` use the same list.
 A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The standalone command
 still has its own.
+
+‡ With geometry, measured 2026-12-24. The small drawing is the site plan example. The two languages
+share this call too. TypeScript has the only reader in the library, and `dwgEditor` uses it. Blood
+unpacks the file, hashes it, decodes its records in batches and lists their references. The
+command's whole reader in Blood takes 5.1 ms on Wasm and 4.4 native for the small drawing, and 430
+and 370 for the permit set, but refuses most broken files. Without geometry it is quicker at both.
 
 ## TypeScript, over 1 ms in either language
 
