@@ -103,10 +103,11 @@ function lower(run) {
     const folder = mkdtempSync(join(tmpdir(), "tsdraft-fallbacks-"));
 
     try {
-      execFileSync("gh", ["run", "download", run, "--name", "fallbacks", "--dir", folder], {
-        cwd: root,
-        stdio: "inherit",
-      });
+      // In a fork, gh looks for the run upstream unless it is told the repository.
+      const git = ["remote", "get-url", "origin"];
+      const origin = execFileSync("git", git, { cwd: root, encoding: "utf8" }).trim();
+      const args = ["run", "download", run, "--repo", origin, "--name", "fallbacks"];
+      execFileSync("gh", [...args, "--dir", folder], { stdio: "inherit" });
       mkdirSync(join(root, "blood/dist"), { recursive: true });
       writeFileSync(result, readFileSync(join(folder, "fallbacks.txt")));
     } finally {
