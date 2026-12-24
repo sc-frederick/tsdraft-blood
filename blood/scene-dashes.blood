@@ -10,6 +10,21 @@ priv struct SceneDashes {
     priv first: u64
 }
 
+// A pattern of more runs is worked out once for the lines in a row that draw with it.
+priv const SCENE_LONG_DASHES: u64 = 64
+
+priv struct SceneKeptDashes {
+    priv values: Vec<f64> = []
+    priv marked: bool = false
+    priv dashes: SceneDashes = SceneDashes { scale: 0.0, first: 0 }
+}
+
+priv fn SceneKeptDashes.holds(k: SceneKeptDashes, values: [f64], scale: f64, marked: bool) -> bool {
+    if k.dashes.scale != scale || k.marked != marked || k.values.len() != values.len() { return false }
+    for i in 0..values.len() { if k.values[i] != values[i] { return false } }
+    true
+}
+
 // Merge adjacent runs of the same sign. A dash split over the period
 // boundary straddles the origin, so keep both halves for end fitting.
 priv fn scene_dashes(values: [f64], scale: f64, marked: bool) -> SceneDashes {
@@ -344,12 +359,56 @@ priv fn scene_dash_line(mut shx: SceneShapes, root: std.json.DocNode, line: Scen
     scene_dash_course(mut shx,root,line,line.pts.view_of(),s,m,l,pen,mark)?
 }
 
+// The digits of the whole part that every number between two has, at the least.
+priv fn scene_least_digits(a: f64, b: f64) -> u64 {
+    if (a < 0.0) != (b < 0.0) { return 1 }
+    let least = a.abs().min(b.abs())*(1.0-1e-9)
+    if !(least >= 10.0) { return 1 }
+    if least < 1e15 { "${least.to_u64()}".len() } else { 15 }
+}
+
+// Whether the dashes along the sides of a line are sure to be longer than a picture, each side
+// with dashes of its own. A picture of that length takes a second to write.
+priv fn scene_dashes_past(p: SceneDashes, pts: [GeoPoint], m: CadMatrix, l: SceneLook) -> bool {
+    let sum = 0.0
+    for j in 1..pts.len() {
+        let d = scene_minus(pts[j],pts[j-1])
+        let size = js_hypot(d.x,d.y)
+        if size == 0.0 { continue }
+        // A side of more is drawn without them.
+        if size/p.total > 10000.0 { return false }
+        let a = scene_xy(m,l,pts[j-1])
+        let b = scene_xy(m,l,pts[j])
+        // " M x y L x y"
+        let each = 8+2*(scene_least_digits(a.x,b.x)+scene_least_digits(a.y,b.y))
+        let count = (size*scene_gauge(m,d,size)/p.total).floor()-1.0
+        if count > 0.0 { sum += count*each.to_f64() }
+        if sum > SCENE_CHARACTERS.to_f64() { return true }
+    }
+    false
+}
+
 // The dashes of a line along `pts`, which may be kept apart from it.
 priv fn scene_dash_course(mut shx: SceneShapes, root: std.json.DocNode, line: SceneLine, pts: [GeoPoint], s: Scene, m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: SceneTag) -> Option<str> fails { DrawingError } {
     let .Some(values) = s.patterns.get_view(pen.line) else { return .None }
     let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
-    let p = scene_dashes(values.view_of(),l.dash/shrink,s.marked.contains(pen.line))
+    let marked = s.marked.contains(pen.line)
+    if values.len() <= SCENE_LONG_DASHES {
+        return scene_dash_along(mut shx,root,line,pts,s,m,l,pen,mark,scene_dashes(values.view_of(),l.dash/shrink,marked),shrink)?
+    }
+    let kept = std.mem.replace(mut shx.dashes,SceneKeptDashes {})
+    if !kept.holds(values.view_of(),l.dash/shrink,marked) {
+        kept = SceneKeptDashes { values: values.to_owned(), marked, dashes: scene_dashes(values.view_of(),l.dash/shrink,marked) }
+    }
+    let made = try scene_dash_along(mut shx,root,line,pts,s,m,l,pen,mark,kept.dashes,shrink)
+    shx.dashes = move kept
+    made?
+}
+
+priv fn scene_dash_along(mut shx: SceneShapes, root: std.json.DocNode, line: SceneLine, pts: [GeoPoint], s: Scene, m: CadMatrix, l: SceneLook,
+    pen: ScenePen, mark: SceneTag, p: SceneDashes, shrink: f64) -> Option<str> fails { DrawingError } {
+    let .Some(values) = s.patterns.get_view(pen.line) else { return .None }
     if p.total <= 0.0 { return .None }
     let path = std.bytes.Bytes.new()
     let letters: Vec<str> = []
@@ -373,6 +432,8 @@ priv fn scene_dash_course(mut shx: SceneShapes, root: std.json.DocNode, line: Sc
         let clean: Vec<GeoPoint> = []
         if pts.len() < 2 { return .None }
         clean.push(pts[0])
+        // No fewer sides hold that many dashes.
+        if !line.continuous && !line.flat && pts.len() > 256 && scene_dashes_past(p,pts,m,l) { fail drawing_error(SCENE_LONG) }
         let length = 0.0
         for j in 1..pts.len() {
             let a = pts[j-1]
@@ -454,4 +515,35 @@ test "dashed course reuses dot endpoints and keeps interior corners after reflec
     let line = std.bytes.Bytes.new()
     scene_course(mut line,full,points,ends,false,true,matrix,look)?
     assert scene_str(move line) == "M 0 0 L -8.75 0 L -8.75 8.75"
+}
+
+test "dashes past a picture's length are foretold from the ends of their sides, and no others are" {
+    let p = scene_dashes([1.0,-1.0],1.0,false)
+    let still = ScenePlace {}
+    let look = SceneLook {}
+    // 9,500 dashes a side, of 6 digits across. 2,000 sides are 1,999 * 9,498 * 22 characters at the least.
+    for (sides,past) in [(1000u64,false),(2000,false),(3000,true)] {
+        let points: Vec<GeoPoint> = []
+        for i in 0..sides { points.push(GeoPoint { x: 100000.0+i.to_f64(), y: if i%2 == 0 { 0.0 } else { 19000.0 } }) }
+        assert scene_dashes_past(p,points,still.matrix,look) == past
+    }
+    // What is foretold of one side is no more than its dashes take.
+    let ends = [GeoPoint { x: -20.5, y: 3.0 }, GeoPoint { x: -950.0, y: 4000.0 }]
+    let size = js_hypot(929.5,3997.0)
+    let path = std.bytes.Bytes.new()
+    for span in scene_cut(p,size,false)? {
+        let from = GeoPoint { x: ends[0].x+(ends[1].x-ends[0].x)*span.x/size, y: ends[0].y+(ends[1].y-ends[0].y)*span.x/size }
+        let to = GeoPoint { x: ends[0].x+(ends[1].x-ends[0].x)*span.y/size, y: ends[0].y+(ends[1].y-ends[0].y)*span.y/size }
+        scene_path_line(mut path,still.matrix,look,from,to)?
+    }
+    let each = 8+2*(scene_least_digits(-20.5,-950.0)+scene_least_digits(3.0,4000.0))
+    assert each == 14 && (((size/p.total).floor()-1.0)*each.to_f64()).to_u64() < path.len()
+}
+
+test "a pattern kept for the next line is used for the same values and scale alone" {
+    let values: [f64; 2] = [1.0,-2.0]
+    let kept = SceneKeptDashes { values: values[0..2].to_vec(), dashes: scene_dashes(values,2.0,false) }
+    assert kept.holds([1.0,-2.0],2.0,false)
+    assert !kept.holds([1.0,-2.0],1.0,false) && !kept.holds([1.0,-3.0],2.0,false)
+    assert !kept.holds([1.0,-2.0],2.0,true) && !kept.holds([1.0,-2.0,1.0],2.0,false)
 }
