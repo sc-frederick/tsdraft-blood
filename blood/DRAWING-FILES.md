@@ -1,7 +1,14 @@
 # Drawing files
 
 A drawing is a `.blood` file with one public function. The command compiles it,
-runs it and draws the result.
+runs it and draws the result. Its helpers can be in other files:
+
+```blood
+// lib/border.blood
+pub fn border(mut d: DrawingBuilder) {
+    d.on("BORDER") { d => d.rect((-1.0, -1.0), 10.0, 6.0) }
+}
+```
 
 ```blood
 // A plate with four holes.
@@ -49,13 +56,13 @@ drawing, a CAD file or an MCP request never runs anything.
   their own, tests, hidden files and `out/` are left out.
 - Text the drawing prints with `dbg(...)` goes in the report's `log`.
 
-A file can also export these. Leave out the ones you don't need.
+A file can also export these, each beside `drawing()`:
 
-```blood
-pub fn xrefs() -> ModelReferences fails { DrawingError }   // refs.draw("GRID", grid()?)?
-pub fn standard() -> ModelStandard fails { DrawingError }
-pub fn intent() -> Intent
-```
+| Function | Gives |
+| --- | --- |
+| `pub fn xrefs() -> ModelReferences fails { DrawingError }` | The drawings behind its xrefs, each added with `refs.draw("GRID", grid())?` |
+| `pub fn standard() -> ModelStandard fails { DrawingError }` | The standard to check it against |
+| `pub fn intent() -> Intent` | What the plan has to hold to |
 
 ## Edit files
 
