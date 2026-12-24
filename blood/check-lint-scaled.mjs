@@ -154,8 +154,8 @@ function* cases() {
   yield { ...callout({ gap: 1e99 }), dxf: "R12" };
 }
 
-// A paragraph's codes, and how much room an arc, a fraction of an inch and a
-// hatch's lines need.
+// A paragraph's codes, a shaft its style curves, and how much room an arc, a
+// fraction of an inch and a hatch's lines need.
 function* measured() {
   for (const value of [
     "\\T2;a",
@@ -177,6 +177,11 @@ function* measured() {
   ]) {
     const paragraph = { kind: "paragraph", layer: "0", at: origin, height: 0.2, rotation: 0 };
     yield { ...base, entities: [{ ...paragraph, value }] };
+  }
+
+  // A curved shaft shorter than its arrowhead is drawn without it.
+  for (const shaft of ["curved", "straight"]) {
+    yield callout({ side: "left" }, { shaft, arrowSize: 9.9999e99 });
   }
 
   // An arc all but a whole turn round, and arrowheads too small for the angles
@@ -226,30 +231,22 @@ function* measured() {
 
 export function checkLintScaled(call) {
   const decoder = new TextDecoder();
-  const limit = 32 * 1024 * 1024;
   let count = 0;
-
-  function answer(text) {
-    const reply = requestBytes(call, "tsdraft_lint_input", Buffer.from(text), 4096, limit);
-
-    return reply && JSON.parse(decoder.decode(reply));
-  }
 
   for (const drawing of cases()) {
     const text = JSON.stringify(drawing);
-    assert.deepStrictEqual(answer(text), lint(JSON.parse(text)), text);
+
+    const reply = requestBytes(
+      call,
+      "tsdraft_lint_input",
+      Buffer.from(text),
+      4096,
+      32 * 1024 * 1024,
+    );
+
+    assert.ok(reply, text);
+    assert.deepStrictEqual(JSON.parse(decoder.decode(reply)), lint(JSON.parse(text)), text);
     count++;
-  }
-
-  // A shaft its style curves can pass the largest coordinate between points
-  // that do not. Blood may leave that to TypeScript, but not call it sound.
-  const bent = [[origin, [1e99, 9.9e99], [3e99, 9.9e99]]];
-
-  for (const side of ["left", "right", "above"]) {
-    const drawing = callout({ side, shafts: bent }, { shaft: "curved", landing: 9e99 });
-    const expected = lint(drawing);
-    assert.equal(expected.length, 1);
-    assert.deepStrictEqual(answer(JSON.stringify(drawing)) ?? expected, expected);
   }
 
   console.log("Scaled dimension and leader lint matched " + count + " direct requests.");
