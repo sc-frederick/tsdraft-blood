@@ -76,7 +76,8 @@ function measure(folder, jobs = []) {
 
   execFileSync(process.execPath, [...args, run, folder, String(rounds), jobs.join(",")], {
     stdio: "inherit",
-    timeout: 600_000,
+    // A slow CI machine has taken over seven minutes.
+    timeout: 900_000,
   });
 
   return jsonOf(join(folder, "result.json"));
