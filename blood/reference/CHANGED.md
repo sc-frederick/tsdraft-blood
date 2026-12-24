@@ -247,6 +247,7 @@ only that:
 - `dimension-api` 476 2519 2953 3034 3053 3462 3847 3848: a dimension that measures nothing, or a style with too many digits. Every value of each picture is the same
 - `live-render` 47 208 217: a block with an entity lint refuses, an image given in two sizes, and an image whose file has other pixels, which gets the same message
 - `inspect-live` 66: `inspectText` of a drawing lint refuses
+- `path` 9: a polygon of no points, which draws nothing
 
 TypeScript 0.9.1 throws on a null entity. The saved answer was Blood's own, an empty picture. Blood now
 declines it too:
