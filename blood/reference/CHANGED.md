@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-347 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+349 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -117,6 +117,8 @@ In 126 runs the JSON report has the same values too. These 60 differ:
 - A missing file is named in the system's words: `npm-render` 79.
 - Blood refuses to draw over a link at a picture's path. npm replaced the link: `npm-render` 59.
 - A drawing given as JSON has no line of source for a refusal to name: `npm-edit` 4.
+- A write whose copy fails a check has the check's first problem in its reason. npm lists the problems
+  under `checks`: `cli-write` 55 75.
 - A refused write gives the reason without npm's "The copy could not be written: ", and doesn't list the
   checks it never ran: `npm-write` 2 3 9 10 14 15, `npm-write-in-place` 1 4, `npm-write-sheets` 10 12 14
   22 30 42 44 45 46. In `npm-write` 10 one refused file stops the whole job, so its other copy isn't
@@ -244,6 +246,5 @@ does:
 - Runs `reader-sdk` 170: The size limit is 1 GB, as in read.ts of 0.9.1 (it was 64 MiB)
 - Runs `cli-project-media` 15 16: Pictures of up to 384 MiB together are read (it was 40 MiB) and any number may be missing (it was 1,024). The npm command and Blood's give the same warnings and the same pictures, byte for byte, for a 100 MB file that is not a picture and for 1,100 missing ones
 - Runs `cli-write` 22 46 66 86: A file that holds more than a read keeps is no longer refused. These ask to verify a read that was altered to say so, which the check of the read against the file now refuses
-- Runs `cli-write` 55 75: The refusal gives the first problem the check found, in the words npm's report has for it
 - Runs `cli-write` 119: A file that holds more than a read keeps and has no sheets is read as it is. npm's sheet check reads it the same way and finds nothing to prove
 - Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps

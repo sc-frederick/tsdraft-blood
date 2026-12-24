@@ -55,7 +55,8 @@ script. A script saved its calls only after every comparison with TypeScript had
 output is Blood's own where the two agreed. `reference-calls_tests.blood` replays them.
 
 A call that gave nothing was declined, and TypeScript answered or refused in its place. Those stay
-in the files too. When you teach Blood to answer one, check the answer against TypeScript.
+in the files too. When you teach Blood to answer one, check the answer against TypeScript and take the
+call out of [DECLINED.md](DECLINED.md).
 
 ```sh
 blood test reference-calls_tests.blood -k "calls schedule"
@@ -71,8 +72,8 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood declines 4,931 of the 127,700 calls, 3.9%, and TypeScript is no longer there to answer them.
-The [scoreboard](SCOREBOARD.md#calls-blood-declined) says which.
+Blood gives nothing for 4,936 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
+each, and a test holds that page to the calls.
 
 ## Program runs
 

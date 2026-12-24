@@ -25,32 +25,23 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
 | Match the saved output                       | 4,974 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 349 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 0     |
-| Fail, not listed: `cli-project-media` 15 16, since `7cf4b020` raised the media limit | 2 |
 | All                                          | 5,323 |
 
 ### Calls Blood declined
 
-Of the 127,700 saved library calls, 122,769 give the saved output. Blood declined the other 4,931, as
-it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
-declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
-them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
+Of the 127,700 saved library calls, 122,764 give the saved output. Blood gives nothing for the other
+4,936, and [DECLINED.md](DECLINED.md) has the reason for each. `reference-declined_tests.blood` fails
+on a declined call that has none.
 
-| Calls | Declined | Of |
-| ----- | -------- | -- |
-| `author-api` | 1,227 | 2,841 |
-| `dxf-r2018` | 812 | 1,037 |
-| `model` | 782 | 2,165 |
-| `raster` | 470 | 702 |
-| `dimension-api` | 457 | 3,850 |
-| `object-read` | 358 | 597 |
-| `cli-options` | 245 | 2,307 |
-| `lint-input` | 99 | 496 |
-| `live-render` | 71 | 294 |
-| `pdf-pages` | 70 | 88 |
-| `path` | 35 | 65 |
-| 86 others | 305 | 113,258 |
+| Label | Calls |
+| ----- | ----- |
+| Not a gap | 4,936 |
+| Leftover fast-path limit | 0 |
+| Real gap | 0 |
+
+The two last were fixed. DECLINED.md lists them with what was found outside the calls.
 
 ## Which track has each library test file
 
