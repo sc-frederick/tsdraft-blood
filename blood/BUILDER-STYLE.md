@@ -66,7 +66,7 @@ Pass the view itself, `view: plan`. `plan.paper(0.125)` and `d.text_role("note")
 ## Size
 
 The mounting plate, without comments or the last `build()`: `examples/author/main.blood` before and after, and
-`plate()` in `check-builder.mjs`.
+the same plate through the TypeScript library.
 
 | | Lines | Characters | Tokens |
 | --- | ---: | ---: | ---: |

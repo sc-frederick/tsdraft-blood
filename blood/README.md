@@ -51,8 +51,7 @@ blood pkg add https://github.com/sc-frederick/tsdraft-blood --path blood --name 
 ```
 
 `--allow-ffi` is for the one system call that puts a finished job in place without replacing
-another. Until the exports for the old JavaScript adapters are removed, Blood also asks for an
-`--allow-callback` for each of them, about 96.
+another.
 
 ## Build and verify
 
@@ -83,8 +82,7 @@ exports it, reads the DXF and DWG back, edits the DWG, prints the guide and runs
 MCP.
 
 The tests compare with [the reference](reference/README.md), the recorded output of the TypeScript
-tsdraft 0.9.1. Until they cover everything, `node verify.mjs` also runs the older comparisons with
-the TypeScript itself. Those need Node 26, pnpm and Clang 20, and go with it.
+tsdraft 0.9.1.
 
 To change the version, edit `package.blood` and `TSDRAFT_VERSION` in
 [command-home.blood](command-home.blood), then the manifests and the skill that
