@@ -1,54 +1,12 @@
 # Plotting
 
 To write the whole set and a PDF for each sheet, run
-[`tsdraft render plan.ts --pdf`](#the-command). From TypeScript, use `toPDF` with a drawing that
-has at least one layout. Both work without a CAD program.
-
-## Write a set from TypeScript
-
-```ts
-import { writeFileSync } from "node:fs";
-import { deflateSync } from "node:zlib";
-import { toPDF } from "tsdraft";
-
-const deflate = (bytes: Uint8Array) => deflateSync(bytes);
-writeFileSync("set.pdf", toPDF(drawing, { xrefs, deflate })); // every layout, in order
-writeFileSync("A-101.pdf", toPDF(drawing, { layouts: ["A-101"], xrefs, deflate }));
-```
-
-`set.pdf` contains every layout in tab order. `A-101.pdf` contains just the A-101 sheet.
-`toPDF(drawing, options)` returns PDF bytes for the preview contents without running `lint`.
-
-### Select pages and assets
-
-| Option             | What to supply                                                                                                              |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `layouts`          | Layout names in page order. Omit for all tabs.                                                                              |
-| `xrefs`            | Each reference by name, as a `Drawing` or `{ drawing, xrefs }` for nested attachments. A missing drawing plots nothing.     |
-| `plotTransparency` | Set to `true` to [plot transparency](transparency.md). The default page setup plots every entity opaque.                    |
-| `fonts`            | TrueType files keyed by names in `FONTS`. See [Text](#text).                                                                |
-| `missing`          | Callback for sheets with missing characters. It gets the layout name, characters printed as `?` and zero-based page number. |
-| `title`            | Document title shown by a viewer in place of the filename                                                                   |
-
-### Compress a PDF
-
-Pass a synchronous `deflate` function that returns zlib bytes, such as Node's `zlib.deflateSync`.
-The writer calls it for each page. An asynchronous `CompressionStream` won't work.
-
-Without compression, the file can be several times larger.
-
-The same drawing, options and compressor give identical bytes. The file contains no date and takes
-its ID from a content hash.
-
-### If the plot throws RangeError
-
-Check for an unknown layout name, an empty `layouts` list or a drawing with no sheets. If a page
-would exceed 1,000,000,000 bytes or the whole file would exceed 2,000,000,000 bytes, the error
-names the page.
+[`tsdraft render plan.blood --pdf`](#the-command). It needs a drawing with at least one layout and
+no CAD program. A drawing on layouts plots with every sheet in tab order.
 
 ## What a page holds
 
-Start with the sheet shown by `toSVG(drawing, { layout })`. Each PDF page has its layout name as a
+A page is the sheet as its picture shows it. Each PDF page has its layout name as a
 bookmark and page label. PDF layers use the picture's names, including `XREF|LAYER`, so you can
 hide them individually in a viewer.
 
@@ -82,73 +40,65 @@ printable line.
 
 ### Backgrounds and fills
 
-- [Images](images.md#plotting) use the file bytes in `images`. The PDF keeps each file once,
+- [Images](images.md#plotting) use their files' bytes. The PDF keeps each file once,
   applies the clip and draws the frame in its pen.
-- [Underlays](underlays.md#plotting) take page pictures from `underlays`. They keep their own
-  colors under any plot style, with fade, contrast, monochrome, clip and `underlayFrame` settings.
+- [Underlays](underlays.md#plotting) take pictures of their pages. They keep their own
+  colors under any plot style, with fade, contrast, monochrome, clip and `underlay_frame` settings.
 - [Fills, wipeouts and masks](fills.md) cover earlier content. Wipeouts and masks use paper white or
   the mask's own color.
 - Hatches use loop parity or clip pattern lines and dashes to the loops.
 
 ## Links between sheets
 
-Call `sheet.link(at, { layout, view, title })` inside a layout's `draw` to make a place on the
-sheet clickable in the PDF. A click goes to the sheet `layout` names, or zooms to the `view`
-rectangle of that sheet's paper, such as a detail's panel.
+Call `d.link(id, layout: ...)` inside a layout to make an entity of the sheet clickable in the PDF,
+or `d.link_area(area, layout: ...)` for a part of the sheet. A click goes to the sheet `layout`
+names, or zooms to the `view` rectangle of that sheet's paper, such as a detail's panel.
 
-```ts
-d.layout("G-001", { paper: "ARCH D" }, (sheet) => {
-  d.text([2, 20], "3 / S-6", { height: 0.125, id: "ref-s6-3" });
-  // The box where the text plots, to the detail's panel on S-6.
-  sheet.link("ref-s6-3", { layout: "S-6", view: [24, 12, 35, 23], title: "3 / S-6  Connections" });
-  // A rectangle of the sheet, in paper units, to the whole of S-6.
-  sheet.link([1, 1, 4, 1.5], { layout: "S-6" });
-});
-d.layout("S-6", { paper: "ARCH D" }, (sheet) => {
-  // ...
-});
+```blood
+d.layout("G-001", paper: "ARCH D") { d, _ =>
+    d.text((2.0, 20.0), "3 / S-6", height: 0.125, id: "ref-s6-3")
+    // The box where the text plots, to the detail's panel on S-6.
+    d.link("ref-s6-3", layout: "S-6", view: (24.0, 12.0, 35.0, 23.0), title: "3 / S-6  Connections")
+    // A rectangle of the sheet, in paper units, to the whole of S-6.
+    d.link_area((1.0, 1.0, 4.0, 1.5), layout: "S-6")
+}
+d.layout("S-6", paper: "ARCH D") { d, _ =>
+    d.text((24.0, 11.0), "3  CONNECTIONS", height: 0.25)
+}
 ```
 
-| Argument | What to give                                                                                                      |
-| -------- | ----------------------------------------------------------------------------------------------------------------- |
-| `at`     | `[x0, y0, x1, y1]` in paper units, lower-left corner first, or the `id` of an entity already drawn on this sheet. |
-| `layout` | The target sheet's name. It may be this sheet or one drawn later.                                                 |
-| `view`   | Optional. `[x0, y0, x1, y1]` on the target's paper. Without it, the link shows the whole page.                    |
-| `title`  | Optional. The text a viewer shows for the link.                                                                   |
+| Argument | What to give                                                                                             |
+| -------- | -------------------------------------------------------------------------------------------------------- |
+| `id`     | The `id` of an entity already drawn on this sheet.                                                       |
+| `area`   | `(left, bottom, right, top)` in paper units.                                                             |
+| `layout` | The target sheet's name. It may be this sheet or one drawn later.                                        |
+| `view`   | Optional. `(left, bottom, right, top)` on the target's paper. Without it, the link shows the whole page. |
+| `title`  | Optional. The text a viewer shows for the link.                                                          |
 
-An entity's box comes from `extents`. For a text it covers the plotted length and the part below
-the baseline. An entity on a layer that does not plot has no box and gets no link.
+For a text the box covers the plotted length and the part below the baseline. An entity on a layer
+that does not plot has no box and gets no link.
 
 The PDF writes each link as a borderless link annotation. The same drawing gives the same bytes,
 and a drawing with no links plots exactly as it did before links existed.
 
-- **A sheet the PDF lacks.** A link to a sheet outside the PDF is left out. `toPDF(drawing,
-  { layouts: ["G-001"] })` has no links to other sheets.
-- **A set of files.** Give `toPDF` the list of sheets. A link finds its target there by name.
-  Tell `lint` the other sheets with `lint(drawing, { sheets })`.
-- **The command.** `tsdraft render plan.ts --pdf` writes the links in the set's PDF.
+- **A sheet the PDF lacks.** A link to a sheet outside the PDF is left out, so a single sheet's PDF
+  has none to other sheets.
 - **DXF and DWG.** The links stay out of both files.
 
-`lint` warns with the rule `link` about each of these:
+The rule `link` is about each of these:
 
 - a target sheet it doesn't know
-- an `at` that names no entity on the sheet
+- an `id` that names no entity on the sheet
 - a rectangle that is empty or reaches past its paper
 
 ## Text
 
-Text plots at the position and length given by `measureText`. Capital letters reach the specified
+Text plots at the position and length given by `measure_text`. Capital letters reach the specified
 text height.
 
-In `fonts`, supply each TrueType file under its name in `FONTS`.
-
-```ts
-const fonts = { Arial: readFileSync("arial.ttf"), "Times New Roman": readFileSync("times.ttf") };
-writeFileSync("set.pdf", toPDF(drawing, { xrefs, deflate, fonts }));
-```
-
-For bold paragraph runs, use `boldFontKey` to append ` Bold` to the font name. For example, supply
-`{ "Arial Bold": readFileSync("arialbd.ttf") }`. `FONTS` names each bold file.
+The command finds the TrueType files of the drawing's fonts on the system and in
+[the project](command.md#supplying-a-projects-fonts). For bold paragraph runs it looks for the bold
+file beside the regular one, such as `arialbd.ttf`.
 
 ### Embed a font
 
@@ -159,7 +109,7 @@ The set embeds each font once, limited to the glyphs on its pages. This keeps sy
   subsetting.
 - PostScript outlines, collections, truncated files and cyclic glyph definitions fall back to a
   standard face.
-- Missing glyphs and control characters print as `?` and go to `missing`.
+- Missing glyphs and control characters print as `?` and go to `pdfMissing`.
 
 The plotter stretches both original and substitute fonts to the plotted length. The font determines
 how the plotter measures capital height.
@@ -182,38 +132,20 @@ faces.
 
 Helvetica, Times and Courier match the widths of Arial, Times New Roman and Courier New
 respectively. Other known fonts use the face of their kind, scaled to the capital height and text
-length. An unknown font outside `FONTS` uses Courier, like the picture's `Standard` style.
+length. An unknown font uses Courier, like the picture's `Standard` style.
 
 ### Diagnose a question mark
 
-The built-in faces replace characters outside Windows-1252, such as `≥`, with `?` and report them
-to `missing`. Windows-1252 characters in 0x80–0x9F, such as `–` and `“`, retain their shapes. Both
-cases use the width `measureText` assigns to `?`.
+The built-in faces replace characters outside Windows-1252, such as `≥`, with `?` and `pdfMissing`
+reports them. Windows-1252 characters in 0x80–0x9F, such as `–` and `“`, retain their shapes. Both
+cases use the width `measure_text` assigns to `?`.
 
-Call `pdfFace(font, file)` with the file from `fonts`. For an embedded font it returns the
-PostScript name, such as `ArialMT`. Otherwise it returns `Helvetica`, `Times-Roman` or `Courier`.
-
-## A set of files
-
-If each sheet has its own file, pass `toPDF` a list of sheets in the order you want them to appear.
-
-```ts
-const sheets = [
-  { drawing: siteDrawing, layout: "C-101", xrefs },
-  { drawing: planDrawing, layout: "A-101", xrefs },
-];
-writeFileSync("set.pdf", toPDF(sheets, { deflate }));
-```
-
-Use `svgToPDF(pictures, options)` to plot the layout pictures returned by `toSVG`, one page per
-picture. The command reuses its pictures this way.
-
-Generate the pictures with the same tsdraft version. `svgToPDF` checks `data-picture` against its
-own format. A `RangeError` names the first unsupported element, attribute or format.
+`pdfFonts` in the report names the face each font plotted in: an embedded one's PostScript name,
+such as `ArialMT`, or `Helvetica`, `Times-Roman` or `Courier`.
 
 ## The command
 
-Run `tsdraft render plan.ts --pdf`. Look beside the pictures for these outputs.
+Run `tsdraft render plan.blood --pdf`. Look beside the pictures for these outputs.
 
 | File or report field       | Contents                                       |
 | -------------------------- | ---------------------------------------------- |
@@ -222,12 +154,12 @@ Run `tsdraft render plan.ts --pdf`. Look beside the pictures for these outputs.
 | `pdfFonts`                 | Actual faces used for the sheet                |
 | `pdfMissing`               | Characters the faces lack                      |
 
-The CLI uses the PNG's TrueType files from the operating system or Liberation Sans, Serif or Mono
-for Arial, Times New Roman and Courier New. If no file is available, check `pdfFonts` for the
+The command uses the PNG's TrueType files from the operating system or Liberation Sans, Serif or
+Mono for Arial, Times New Roman and Courier New. If no file is available, check `pdfFonts` for the
 standard face used.
 
 In `tsdraft dev`, open `/drawing.pdf` for the set or `/drawing.pdf?layout=<name>` for a sheet.
 Both are linked from the preview.
 
-**If there is no PDF**, check for `--draw-no-plot` or a build that omitted items refused by
-`lint`. Neither command plots those pictures. See [The command](command.md).
+**If there is no PDF**, check for `--draw-no-plot` or a build with errors. See
+[The command](command.md).

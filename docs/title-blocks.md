@@ -8,62 +8,47 @@ fields.
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Building a reusable border | [Draw the border and fields together](#a-title-block-drawn-in-code).                                                 |
 | Existing DWG border        | [Reference the border](#a-firms-border-under-a-sheet) as an [xref](xrefs.md) and put the sheet's own fields over it. |
-| Drawing under a standard   | [Choose a sheet format](#the-title-block-of-a-standard) and fill its fields with `sheet.titleBlock()`.               |
+| Drawing under a standard   | [Choose a sheet format](#the-title-block-of-a-standard) and fill its fields with `d.title_block()`.                  |
 
 **Before re-exporting**, put changes back in the code. A field edited in CAD with `-ATTEDIT`
 survives a save, but the next export restores the values from the code.
 
 ## A title block drawn in code
 
-Draw the block in paper units and insert it at `[0, 0]` on the layout. Define each field once,
+Draw the block in paper units and insert it at `(0.0, 0.0)` on the layout. Define each field once,
 then give it a value per insert. This example produces sheet C-101.
 
-```ts
-import { createDrawing, toDXF, toSVG } from "tsdraft";
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.text_style("TITLE", "Arial")
+    d.layer("G-ANNO-TTLB", color: 7, lineweight: 0.35)
+    d.layer("G-ANNO-NPLT", color: 8, plot: false)
+    d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
 
-const d = createDrawing({ units: "ft" });
-d.textStyle({ name: "TITLE", font: "Arial" });
-d.layer("G-ANNO-TTLB", { color: 7, lineweight: 0.35 });
-d.layer("G-ANNO-NPLT", { color: 8, plot: false });
-d.layer("C-PROP", { color: 2, lineweight: 0.5 }, () => d.rect([0, 0], 100, 140));
+    // An ARCH D sheet is 36 by 24 inches. The border is half an inch inside the paper.
+    d.block("TITLE BLOCK") { d =>
+        d.rect((0.5, 0.5), 35.0, 23.0, lineweight: 0.7)
+        d.rect((29.5, 0.5), 6.0, 2.0, lineweight: 0.7)
+        d.line((29.5, 1.5), (35.5, 1.5))
+        d.text((29.6, 2.3), "SHEET TITLE", height: 0.0625, style: "TITLE")
+        d.attribute("TITLE", (29.6, 1.7), value: "-", prompt: "Sheet title", height: 0.1875, style: "TITLE")
+        d.text((29.6, 1.3), "SHEET", height: 0.0625, style: "TITLE")
+        d.attribute("SHEET", (35.3, 0.7), value: "-", prompt: "Sheet number", height: 0.375, style: "TITLE",
+            align: "right")
+    }
 
-// An ARCH D sheet is 36 by 24 inches. The border is half an inch inside the paper.
-d.block("TITLE BLOCK", {}, () => {
-  d.rect([0.5, 0.5], 35, 23, { lineweight: 0.7 });
-  d.rect([29.5, 0.5], 6, 2, { lineweight: 0.7 });
-  d.line([29.5, 1.5], [35.5, 1.5]);
-  d.text([29.6, 2.3], "SHEET TITLE", { height: 1 / 16, style: "TITLE" });
-  d.attribute("TITLE", [29.6, 1.7], {
-    value: "-",
-    prompt: "Sheet title",
-    height: 3 / 16,
-    style: "TITLE",
-  });
-  d.text([29.6, 1.3], "SHEET", { height: 1 / 16, style: "TITLE" });
-  d.attribute("SHEET", [35.3, 0.7], {
-    value: "-",
-    prompt: "Sheet number",
-    height: 3 / 8,
-    style: "TITLE",
-    align: "right",
-  });
-});
-
-d.layout("C-101", { paper: "ARCH D" }, (sheet) => {
-  d.layer("G-ANNO-TTLB", {}, () =>
-    d.insert("TITLE BLOCK", [0, 0], {
-      id: "title-block",
-      attributes: { TITLE: "SITE PLAN", SHEET: sheet.name },
-    }),
-  );
-  d.layer("G-ANNO-NPLT", {}, () =>
-    sheet.viewport([1, 3], 34, 20, { center: [50, 70], ratio: 120, id: "plan" }),
-  );
-});
-
-const drawing = d.build();
-toDXF(drawing);
-toSVG(drawing, { layout: "C-101" }); // the sheet, with its fields filled
+    d.layout("C-101", paper: "ARCH D") { d, sheet =>
+        d.on("G-ANNO-TTLB") { d =>
+            d.insert("TITLE BLOCK", (0.0, 0.0), id: "title-block",
+                attributes: [("TITLE", "SITE PLAN"), ("SHEET", sheet.name.clone())])
+        }
+        d.on("G-ANNO-NPLT") { d =>
+            d.viewport((1.0, 3.0), 34.0, 20.0, center: (50.0, 70.0), ratio: 120.0, id: "plan")
+        }
+    }
+    d
+}
 ```
 
 ### Check the fields on C-101
@@ -79,7 +64,7 @@ toSVG(drawing, { layout: "C-101" }); // the sheet, with its fields filled
   only the block name distinguishes the fields.
 
 For a border, seven fields, a revision table and seal space, see the built-in `plain` title block
-in [`examples/site-plan.ts`](../examples/site-plan.ts). It uses
+in [`examples/site-plan`](../examples/site-plan/site-plan.blood). It uses
 [a standard](#the-title-block-of-a-standard).
 
 ### The edge of the paper
@@ -93,51 +78,55 @@ on every side.
 Keep the firm's existing title block as a DWG border. Reference it on the sheet's layout. Put the
 sheet's attribute definitions in a separate block, aligning each field with its box on the border.
 
-```ts
-import { createDrawing, toDXF, toSVG } from "tsdraft";
+```blood
+// Stands for the firm's border, border.dwg, in the pictures. The file itself is drawn in model
+// space, in inches, with its lower-left corner at 0, 0.
+fn border() -> DrawingBuilder {
+    let b = create_drawing(units: "in")
+    b.text_style("FIRM", "Arial")
+    b.on("TB-HEAVY", color: 1, lineweight: 0.7) { b =>
+        b.rect((0.5, 0.5), 35.0, 23.0)
+        b.rect((29.5, 0.5), 6.0, 2.0)
+        b.line((29.5, 1.5), (35.5, 1.5))
+    }
+    b.text((29.6, 2.2), "FIRM NAME", height: 0.2, style: "FIRM")
+    b
+}
 
-// border.ts: stands for the firm's border, border.dwg, in the preview. The file itself is
-// drawn in model space, in inches, with its lower-left corner at 0, 0.
-const b = createDrawing({ units: "in" });
-b.textStyle({ name: "FIRM", font: "Arial" });
-b.layer("TB-HEAVY", { color: 1, lineweight: 0.7 });
-b.rect([0.5, 0.5], 35, 23);
-b.layer("TB-HEAVY", {}, () => b.rect([29.5, 0.5], 6, 2).line([29.5, 1.5], [35.5, 1.5]));
-b.text([29.6, 2.2], "FIRM NAME", { height: 0.2, style: "FIRM" });
-const border = b.build();
+pub fn xrefs() -> ModelReferences fails { DrawingError } {
+    let refs = ModelReferences.new()
+    refs.draw("BORDER", border())?
+    refs
+}
 
-// sheet.ts: a sheet in the folder of border.dwg.
-const d = createDrawing({ units: "ft" });
-d.textStyle({ name: "TITLE", font: "Arial" });
-d.layer("X-BORD", { color: 7, lineweight: 0.35 });
-d.layer("G-ANNO-TTLB", { color: 7 });
-d.layer("G-ANNO-NPLT", { color: 8, plot: false });
-d.layer("C-PROP", { color: 2, lineweight: 0.5 }, () => d.rect([0, 0], 100, 140));
+// A sheet in the folder of border.dwg.
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.text_style("TITLE", "Arial")
+    d.layer("X-BORD", color: 7, lineweight: 0.35)
+    d.layer("G-ANNO-NPLT", color: 8, plot: false)
+    d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
 
-d.xref("BORDER", "border.dwg");
-// The sheet's fields, each where the border has a box for it.
-d.block("SHEET FIELDS", {}, () => {
-  d.attribute("TITLE", [29.6, 1.7], { value: "-", height: 3 / 16, style: "TITLE" });
-  d.attribute("SHEET", [35.3, 0.7], { value: "-", height: 3 / 8, style: "TITLE", align: "right" });
-});
+    d.xref("BORDER", "border.dwg")
+    // The sheet's fields, each where the border has a box for it.
+    d.block("SHEET FIELDS") { d =>
+        d.attribute("TITLE", (29.6, 1.7), value: "-", height: 0.1875, style: "TITLE")
+        d.attribute("SHEET", (35.3, 0.7), value: "-", height: 0.375, style: "TITLE", align: "right")
+    }
 
-d.layout("C-101", { paper: "ARCH D" }, (sheet) => {
-  // The border, on the paper at a scale of 1: an inch of the border is an inch of paper.
-  d.layer("X-BORD", {}, () => d.insert("BORDER", [0, 0], { id: "border" }));
-  d.layer("G-ANNO-TTLB", {}, () =>
-    d.insert("SHEET FIELDS", [0, 0], {
-      id: "fields",
-      attributes: { TITLE: "SITE PLAN", SHEET: sheet.name },
-    }),
-  );
-  d.layer("G-ANNO-NPLT", {}, () =>
-    sheet.viewport([1, 3], 34, 20, { center: [50, 70], ratio: 120, id: "plan" }),
-  );
-});
-
-const drawing = d.build();
-toDXF(drawing); // holds the path "border.dwg" and the fields, and nothing of the border
-toSVG(drawing, { layout: "C-101", xrefs: { BORDER: border } }); // the sheet over the border
+    d.layout("C-101", paper: "ARCH D") { d, sheet =>
+        // The border, on the paper at a scale of 1: an inch of the border is an inch of paper.
+        d.on("X-BORD") { d => d.insert("BORDER", (0.0, 0.0), id: "border") }
+        d.on("G-ANNO-TTLB", color: 7) { d =>
+            d.insert("SHEET FIELDS", (0.0, 0.0), id: "fields",
+                attributes: [("TITLE", "SITE PLAN"), ("SHEET", sheet.name.clone())])
+        }
+        d.on("G-ANNO-NPLT") { d =>
+            d.viewport((1.0, 3.0), 34.0, 20.0, center: (50.0, 70.0), ratio: 120.0, id: "plan")
+        }
+    }
+    d
+}
 ```
 
 The leading CAD app loads `border.dwg` each time it opens the sheet, draws it on the layout under
@@ -152,7 +141,7 @@ missing files.
 | Check           | How to prepare the border                                                                                                          |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Geometry        | Put the border in model space. If it lives on a template layout, export it once to a separate DWG. Only model space comes through. |
-| Origin          | Put the lower-left corner at `0, 0` for an insert at `[0, 0]`.                                                                     |
+| Origin          | Put the lower-left corner at `0, 0` for an insert at `(0.0, 0.0)`.                                                                 |
 | Size            | For inch sheets, use paper inches and insert at scale 1, even for models in feet.                                                  |
 | Unit conversion | If border and paper units differ, apply the conversion on the insert.                                                              |
 | Layers          | Layer `0` follows the insert. Other layers keep their file properties and appear with names like `BORDER\|TB-HEAVY`.               |
@@ -171,59 +160,58 @@ Edit the attributes in the sheet with `-ATTEDIT`. Update the source values befor
 ## The title block of a standard
 
 A standard's sheet format supplies paper, plot style, title block and zones. In this example,
-`sheet.titleBlock()` fills the title, the layout supplies the sheet number and the viewport
+`d.title_block()` fills the title, the layout supplies the sheet number and the viewport
 supplies the scale.
 
-```ts
-import { BUILT_IN_STANDARD, createDrawing } from "tsdraft";
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let standard = ModelStandard.named("tsdraft/standard.json")?
+    let d = standard.drawing(units: "ft", fields: [
+        ("project", "RESIDENCE AT LOT 12"), ("date", "2026-11-13"), ("drawnBy", "AB"), ("checkedBy", "CD"),
+    ])
+    let plan = d.view("plan", scale: "1in-10ft")
+    d.on("C-PROP") { d => d.rect((0.0, 0.0), 100.0, 140.0) }
 
-const d = createDrawing({
-  units: "ft",
-  standard: BUILT_IN_STANDARD,
-  fields: { project: "RESIDENCE AT LOT 12", date: "2026-11-13", drawnBy: "AB", checkedBy: "CD" },
-});
-const plan = d.view("plan", { scale: "1in-10ft" });
-d.layer("C-PROP", () => d.rect([0, 0], 100, 140));
-
-d.layout("C-101", { sheetFormat: "arch-d" }, (sheet) => {
-  sheet.titleBlock({ title: "SITE PLAN" });
-  const views = sheet.zone("views");
-  d.layer("G-ANNO-NPLT", () =>
-    sheet.viewport([views.left, views.bottom], views.width, views.height, {
-      view: plan,
-      center: [50, 70],
-    }),
-  );
-});
+    d.layout("C-101", sheet_format: "arch-d") { d, _ =>
+        d.title_block(title: "SITE PLAN")
+        let views = d.zone("views")
+        d.on("G-ANNO-NPLT") { d =>
+            d.viewport((views.left, views.bottom), views.width, views.height, view: plan, center: (50.0, 70.0))
+        }
+    }
+    d
+}
 ```
 
 ### Position the sheet contents
 
-| Call or field                         | Use                                                                                                         |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `layout(name, { sheetFormat }, draw)` | Select an explicit format. Omit `paper` and `plotStyle`.                                                    |
-| `layout(name, draw)`                  | Use `defaultSheetFormat`.                                                                                   |
-| `sheet.drawingArea`                   | Box inside the border                                                                                       |
-| `sheet.zone(name)`                    | A named part such as `views`. Both boxes give `{ left, bottom, right, top, width, height }` in paper units. |
-| `sheet.titleBlock(fields)`            | Place the title block once on its specified layer.                                                          |
+| Call or field                         | Use                                                                                                                  |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `d.layout(name, sheet_format: "...")` | Select an explicit format. Omit `paper` and `plot_style`.                                                            |
+| `d.layout(name)`                      | Use `"defaultSheetFormat"`.                                                                                          |
+| `sheet.drawing_area`                  | Box inside the border                                                                                                |
+| `d.zone(name)`                        | A named part such as `views`. Both boxes have `left`, `bottom`, `right`, `top`, `width` and `height` in paper units. |
+| `d.title_block(...)`                  | Place the title block once on its specified layer.                                                                   |
 
-A generated block goes at `[0, 0]`. An xref uses its insertion point, with any field block over it.
+A generated block goes at `(0.0, 0.0)`. An xref uses its insertion point, with any field block over
+it.
 
 The builder assigns `<layout name>.title-block` and `<layout name>.border` when valid as IDs. An
 insert whose name would produce an invalid ID gets none.
 
 ### Resolve a field value
 
-Check these sources in order. Use the field purpose, such as `title` or `drawnBy`, as the key. Use
-the tag for a field without a purpose.
+Check these sources in order. The options of `d.title_block()` name the purposes, such as `title` or
+`drawn_by`. In `fields`, use the purpose as the standard spells it, such as `"drawn_by"`, or the tag
+for a field without a purpose.
 
-1. The `fields` passed to `titleBlock()` on the sheet.
-2. Drawing-wide `fields` passed to `createDrawing`.
+1. What `d.title_block()` gives on the sheet.
+2. Drawing-wide `fields` given to `standard.drawing()`.
 3. Builder defaults. The numbering rule depends on
    [how you keep the sheets](#one-drawing-or-a-file-per-sheet). The scale is the single viewport
    scale label or `AS NOTED` for several scales.
 
-The scale is written when the layout callback returns. You can place the title block before the
+The scale is written when the layout ends. You can place the title block before the
 viewports.
 
 A field's `source` identifies who fills it. tsdraft writes block attributes. The leading CAD app
@@ -234,7 +222,7 @@ handles fields based on a filename, layout name or opening or plotting date.
 The title block, nested blocks and text styles enter the drawing once under their original names.
 Layers use `0` for inheritance or the standard's named properties.
 
-A different definition under the same name or a later `block()` call with that name is refused.
+A different definition under the same name or a later `d.block()` with that name is refused.
 Renaming would change handles used by referencing drawings. A refusal adds none of the conflicting
 set and leaves the sheet without the attempted placement.
 
@@ -242,14 +230,14 @@ set and leaves the sheet without the attempted placement.
 
 Set `sheetFiles` on the standard.
 
-| Mode                      | Sheet number                                    | Layouts                                                        |
-| ------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
-| `"one-drawing"` (default) | Unique layout name                              | One tab per sheet in the set                                   |
-| `"sheet-per-file"`        | Set in `createDrawing` fields or `titleBlock()` | One for a sheet, none for a model. A second layout is refused. |
+| Mode                      | Sheet number                                       | Layouts                                                        |
+| ------------------------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| `"one-drawing"` (default) | Unique layout name                                 | One tab per sheet in the set                                   |
+| `"sheet-per-file"`        | Set in the drawing's `fields` or `d.title_block()` | One for a sheet, none for a model. A second layout is refused. |
 
 #### A set in one drawing
 
-Leave `number` out of drawing-wide `fields`. If you supply it to `titleBlock()` it must match the
+Leave `number` out of drawing-wide `fields`. If you supply it to `d.title_block()` it must match the
 layout name. Sheet fields are attributes placed over the firm's drawing.
 
 Avoid filename and layout-name sources here. The filename is identical on every sheet. `CTAB`
@@ -268,38 +256,30 @@ Check the sheet number before saving.
 - Avoid Windows device names in any case and with any extension, including `CON`, `PRN`, `AUX`,
   `NUL`, `COM1` through `COM9` and `LPT1` through `LPT9`.
 
-A layout-name field must match the tab. `titleBlock()` refuses any other value. Leave opening and
+A layout-name field must match the tab. `d.title_block()` refuses any other value. Leave opening and
 plotting date fields for the CAD app.
 
 ### A firm's title block as an xref
 
 Use a relative path from each sheet and follow
 [the border file requirements](#what-the-borders-file-may-hold). The title block's `preview` is a
-`Drawing` that stands in for the referenced file.
-
-Pass `toSVG(drawing, { layout, xrefs: { BORDER: titleBlock.preview } })`. For a file that exports
-its standard, the CLI uses this preview if `xrefs` supplies no replacement. See
-[Standards](standard.md#the-command).
+drawing that stands in for the referenced file. For a file that exports its standard, the command
+uses this preview if `xrefs()` supplies no replacement. See [Standards](standard.md#the-command).
 
 ## The preview
 
-`toSVG(drawing, { layout })` draws each sheet insert with its attribute values. For an xref border,
-supply the referenced drawing as in the example above. Otherwise the preview omits the border.
+A render draws each sheet insert with its attribute values. For an xref border, supply the
+referenced drawing as in the example above. Otherwise the preview omits the border.
 
-To read title block fields without a picture, check `drawing.layouts` in the [`tsdraft`
-command](command.md) output. It lists each layout's inserts and every attribute value.
+To read title block fields without a picture, check `drawing.layouts` in the [report's
+JSON](command.md#the-json). It lists each layout's inserts and every attribute value.
 
-For pictures, the command gets the border from the drawing file's `xrefs` export.
-
-```ts
-export const xrefs = { BORDER: border };
-export default drawing;
-```
+For pictures, the command gets the border from the drawing file's [`xrefs()`](xrefs.md#the-preview).
 
 ### Catch a field that runs past its box
 
-1. Estimate plotted length with [`measureText`](text.md#how-long-a-text-is). A value that fits in
-   the PNG fits on paper.
+1. Work out the plotted length with [`measure_text`](text.md#how-long-a-text-is). A value that fits
+   in the PNG fits on paper.
 2. Draw a closed field boundary, for example with `rect`. A `text-leaves-boundary` warning
    identifies the insert and attribute tag.
 3. Inspect the title block with `tsdraft render <file> --layout <name> --view x0,y0,x1,y1`. See

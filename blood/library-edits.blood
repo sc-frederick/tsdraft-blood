@@ -1,0 +1,198 @@
+// The edits and callouts of a recorded test: an edit's model draws on a batch of the edit, and
+// drawCallouts on the builder it is given. The reads a test makes are kept for its edits.
+namespace tsdraft
+
+priv struct ReplayReads {
+    priv texts: Map<str,str> = Map.new()
+}
+
+priv fn edits_keep(mut r: ReplayReads, step: std.json.DocNode) needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let .Some(result) = step.get("result") else { return }
+    let text = replay_whole_value(result)?
+    let doc = std.json.Doc.parse(text) ?? return
+    r.texts.insert(cad_str(doc.root(),"sha256"),text.clone())
+}
+
+priv fn edits_read(text: str, file: str) -> ReadDrawing from {} fails { Untyped } {
+    let given = replay_parse(text)?
+    let data = std.json.Doc.new()
+    data.parse_into(replay_plain(given.root())) catch { std.json.Bad { .. } => { fail Untyped { why:"a damaged read" } } }
+    let read = ReadDrawing { file:file.clone(),source:Vec.new(),data:move data,dwg:false }
+    move read
+}
+
+priv fn edits_text_lines(n: std.json.DocNode) -> Vec<str> fails { Untyped } {
+    if n.is_str() { return [replay_str(n)?] }
+    replay_vec_str(n)?
+}
+
+priv fn edits_points(n: std.json.DocNode) -> Vec<Point> fails { Untyped } {
+    let out: Vec<Point> = []
+    let it = n.elems()
+    while it.next(n) is .Some(p) { out.push(replay_point(p)?) }
+    move out
+}
+
+priv fn edits_label(n: std.json.DocNode) -> Label fails { Untyped } {
+    replay_known(n,["id","kind","text","textStyle","textHeight","maxLines","near","rotation","within","along","turn","nearest","onPath","layer"])?
+    let anchor: LabelAnchor = if n.get("along") is .Some(path) {
+        let p = LabelPath { points:edits_points(path)? }
+        if n.get("turn") is .Some(v) {
+            p.turn = match replay_str(v)? { "level" => .Level, "along" => .Along, "either" => .Either, _ => { fail Untyped { why:"a turn" } } }
+        }
+        if n.get("nearest") is .Some(v) { p.nearest = replay_bool(v)? }
+        if n.get("onPath") is .Some(v) { p.on_path = replay_bool(v)? }
+        .Along(p)
+    } else if n.get("rotation") is .Some(angle) { .Rotated(replay_point(replay_need(n,"near")?)?,replay_f64(angle)?) }
+        else { .Near(replay_point(replay_need(n,"near")?)?) }
+    let l = Label { id:replay_str(replay_need(n,"id")?)?,text:edits_text_lines(replay_need(n,"text")?)?,anchor:move anchor,
+        text_height:replay_f64(replay_need(n,"textHeight")?)?,within:replay_f64(replay_need(n,"within")?)? }
+    if n.get("textStyle") is .Some(v) { l.text_style = .Some(replay_str(v)?) }
+    if n.get("layer") is .Some(v) { l.layer = .Some(replay_str(v)?) }
+    if n.get("maxLines") is .Some(v) { l.max_lines = .Some(replay_whole(v,1e9)?.to_u64()) }
+    move l
+}
+
+priv fn edits_callout(n: std.json.DocNode) -> Callout fails { Untyped } {
+    replay_known(n,["id","text","style","to","within","along","side","textStyle","textHeight","width","arrowSize","landing","gap","reachInches","maxLines","view","role"])?
+    let target: CalloutTarget = if n.get("along") is .Some(path) { .Along(edits_points(path)?) } else {
+        let to = replay_point(replay_need(n,"to")?)?
+        if n.get("within") is .Some(r) { .Within(to,replay_f64(r)?) } else { .To(to) }
+    }
+    let c = Callout { id:replay_str(replay_need(n,"id")?)?,text:edits_text_lines(replay_need(n,"text")?)?,
+        style:replay_str(replay_need(n,"style")?)?,target:move target }
+    if n.get("side") is .Some(v) { c.side = .Some(replay_str(v)?) }
+    if n.get("textStyle") is .Some(v) { c.text_style = .Some(replay_str(v)?) }
+    if n.get("textHeight") is .Some(v) { c.text_height = .Some(replay_f64(v)?) }
+    if n.get("width") is .Some(v) { c.width = .Some(replay_f64(v)?) }
+    if n.get("arrowSize") is .Some(v) { c.arrow_size = .Some(replay_f64(v)?) }
+    if n.get("landing") is .Some(v) { c.landing = .Some(replay_f64(v)?) }
+    if n.get("gap") is .Some(v) { c.gap = .Some(replay_f64(v)?) }
+    if n.get("reachInches") is .Some(v) { c.reach_inches = .Some(replay_f64(v)?) }
+    if n.get("maxLines") is .Some(v) { c.max_lines = .Some(replay_whole(v,1e9)?.to_u64()) }
+    if n.get("view") is .Some(v) { c.view = .Some(replay_str(v)?) }
+    if n.get("role") is .Some(v) { c.role = .Some(replay_str(v)?) }
+    move c
+}
+
+priv fn edits_references(n: std.json.DocNode) -> ReadReferences fails { Untyped, DrawingError } {
+    let refs = ReadReferences.new()
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let given = f.value
+        let own = given.get("read")
+        let read = edits_read(replay_plain(own ?? given),"")?
+        if own.is_some() && given.get("xrefs") is .Some(inner) { refs.add(f.key_str(),read,edits_references(inner)?)? }
+        else { refs.add(f.key_str(),read)? }
+    }
+    move refs
+}
+
+priv fn edits_draw_callouts(mut d: DrawingBuilder, args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let file = edits_read(standard_raw(replay_given(args,1)?),"file.dxf")?
+    let list = replay_given(args,2)?
+    replay_want_list(list,0,"a list of callouts")?
+    let requests: Vec<Placeable> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        requests.push(if cad_str(n,"kind") == "label" { .Label(edits_label(n)?) } else { .Callout(edits_callout(n)?) })
+    }
+    let o = CalloutOptions {}
+    let refs = ReadReferences.new()
+    if replay_options(args,3) is .Some(n) {
+        replay_known(n,["as","leaderLayer","ratio","leaderLayers","tryLongerReaches","drawNoPlot","xrefs","pageSizes"])?
+        let mode = if n.get("as") is .Some(v) { replay_str(v)? } else { "multileader" }
+        if mode == "lines" { o.mode = .Lines(if n.get("leaderLayer") is .Some(v) { .Some(replay_str(v)?) } else { .None }) }
+        else if mode != "multileader" || n.get("leaderLayer").is_some() { fail Untyped { why:"a way to draw callouts" } }
+        if n.get("ratio") is .Some(v) { o.ratio = replay_f64(v)? }
+        if n.get("leaderLayers") is .Some(v) { o.leader_layers = replay_vec_str(v)? }
+        if n.get("tryLongerReaches") is .Some(v) { o.try_longer_reaches = replay_bool(v)? }
+        if n.get("drawNoPlot") is .Some(v) { o.draw_no_plot = replay_bool(v)? }
+        if n.get("xrefs") is .Some(v) { refs = edits_references(v)? }
+        if n.get("pageSizes").is_some() { fail Untyped { why:"page sizes" } }
+    }
+    d.draw_callouts(file,requests,o,refs)?.json()
+}
+
+priv fn replay_draw_callouts(mut r: Replay, step: std.json.DocNode, args: std.json.DocNode) needs { std.sys.Fs } {
+    let first = args.at(0) ?? args
+    let at = if replay_mark(first) == "ref" && !lint_str(first,"id").starts_with("s") { r.slots.lookup(lint_str(first,"id")) ?? { r.report.wrong.push("drawCallouts: the builder was not made"); return } }
+        else { r.open }
+    let answer: Answer = .Drawn
+    let drawn = edits_draw_callouts(mut r.builders[at],args) catch {
+        Untyped { why } => { answer = .Untyped(why); "" }
+        DrawingError { message, .. } => { answer = .Refused(message); "" }
+    }
+    if answer is .Drawn { answer = .Json(drawn) }
+    replay_judge(mut r,step,move answer)
+}
+
+priv fn edits_source(reads: ReplayReads, args: std.json.DocNode) -> str fails { Untyped } {
+    let n = replay_given(args,0)?
+    reads.texts.get_cloned(cad_str(n,"sha256")) ?? fail Untyped { why:"no read of the file" }
+}
+
+priv fn edits_options(args: std.json.DocNode) -> EditOptions fails { Untyped } {
+    let n = replay_given(args,0)?
+    let o = EditOptions {}
+    if n.get("units") is .Some(v) { o.units = .Some(replay_str(v)?) }
+    if n.get("ratio") is .Some(v) { o.ratio = .Some(replay_f64(v)?) }
+    move o
+}
+
+priv fn edits_layer_change(text: str) -> (str,LayerChange) fails { Untyped } {
+    let doc = std.json.Doc.parse(text) ?? fail Untyped { why:"damaged arguments" }
+    let args = doc.root()
+    let n = replay_given(args,1)?
+    replay_known(n,["on","frozen","locked","plot"])?
+    let c = LayerChange {}
+    if n.get("on") is .Some(v) { c.on = .Some(replay_bool(v)?) }
+    if n.get("frozen") is .Some(v) { c.frozen = .Some(replay_bool(v)?) }
+    if n.get("locked") is .Some(v) { c.locked = .Some(replay_bool(v)?) }
+    if n.get("plot") is .Some(v) { c.plot = .Some(replay_bool(v)?) }
+    (replay_name(args)?,c)
+}
+
+priv fn edits_layer_step(mut e: EditBuilder, text: str) -> bool {
+    let (name,change) = edits_layer_change(text) catch { Untyped { .. } => { return false } }
+    e.layer(name,change) catch { DrawingError { .. } => { return false } }
+    true
+}
+
+// editDrawing: its callback's calls on the edit, and those of each space it draws in.
+priv fn replay_edit(mut r: Replay, reads: ReplayReads, step: std.json.DocNode, args: std.json.DocNode)
+    needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let source = edits_source(reads,args) catch { Untyped { why } => { r.report.wrong.push("editDrawing: $why"); return } }
+    let file = cad_str(args.at(0) ?? args,"file")
+    let read = edits_read(source,file) catch { Untyped { why } => { r.report.wrong.push("editDrawing: $why"); return } }
+    let options = edits_options(args) catch { Untyped { why } => { replay_judge(mut r,step,.Untyped(why)); return } }
+    let e = read.edit(cad_str(args.at(0) ?? args,"name"),options) catch {
+        DrawingError { message, .. } => { replay_judge(mut r,step,.Refused(message)); return }
+    }
+    let body = cad_field(step,"body")
+    let it = body.elems()
+    while it.next(body) is .Some(inner) {
+        let name = lint_str(inner,"fn")
+        if name == "layer" {
+            if edits_layer_step(mut e,replay_arguments(inner)?) { r.report.same += 1 }
+            else { r.report.wrong.push("editDrawing: a layer change is refused") }
+            continue
+        }
+        if name != "model" { r.report.wrong.push("editDrawing: no $name of an edit yet"); continue }
+        let batch = e.model() catch { DrawingError { message, .. } => { replay_judge(mut r,inner,.Refused(message)); continue } }
+        let before = r.open
+        r.open = r.builders.len()
+        r.builders.push(batch.drawing.clone())
+        replay_steps(mut r,cad_field(inner,"body"))?
+        batch.drawing = r.builders[r.open].clone()
+        r.open = before
+        if inner.get("error").is_some() { r.report.same += 1; continue }
+        let answer: Answer = .Drawn
+        e.append(batch) catch { DrawingError { message, .. } => { answer = .Refused(message) } }
+        replay_judge(mut r,inner,move answer)
+    }
+    if step.get("error").is_some() { r.report.same += 1; return }
+    let made = try e.build()
+    if made is .Err(why) { r.report.wrong.push("editDrawing: is refused, and the reference takes it: ${why.message}") }
+    else { r.report.same += 1 }
+}

@@ -1,0 +1,471 @@
+// What a DWG's record of an entity reads as, in the world's coordinates and
+// with the pen it sets for itself. entities.ts is the reference.
+namespace tsdraft
+
+// An entity, a kind left out and why, a record that is broken, or a kind not read.
+pub enum DgOutcome { Entity(DgMore), Other(str), Malformed(str), Unread }
+
+// What a table counts as it is read, and a leader's labels until their tags are read.
+pub struct DgMore { counted: u64 = 0, labels: Vec<DgLabel> = [], held: str = "" }
+
+// An entity's true color, which it holds beside its index.
+pub fn DgReading.true_color(d: DgReading, r: DgValue) -> Option<f64> {
+    let v = r.get("color") ?? return .None
+    if d.decoder.version >= 18 && (v.x.to_u64() & 0xc000) == 0x8000 { .Some((v.y.to_u64() & 0xffffff).to_f64()) } else { .None }
+}
+
+// The linetype an entity sets for itself, empty for ByLayer.
+pub fn DgReading.linetype_of(d: DgReading, r: DgValue, own: u64) -> str {
+    match r.flags("linetypeFlags") {
+        1 => "ByBlock", 2 => "Continuous",
+        3 => if r.target("linetype",own) is .Some(h) { d.linetype_name(h) } else { "" },
+        _ => ""
+    }
+}
+
+pub fn DgReading.pen(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) fails { DrawingError } {
+    let layer = d.layer_name(r.target("layer",own))
+    d.pen_cost = 1+dx_name_cost(layer)
+    d.pen_book = ""
+    o.text("handle",dg_hex(own))
+    o.text("layer",layer)
+    let index = if r.get("color") is .Some(v) { (v.x.to_u64() & 0x1ff).to_f64() } else { 256.0 }
+    if index != 256.0 { o.num("color",index) }
+    let color = d.true_color(r)
+    if r.target("colorBook",own) is .Some(h) {
+        d.read_book(h)?
+        if d.books.get_view(h) is .Some(held) {
+            if held is .Some(book) {
+                color = .Some(book.rgb.to_f64())
+                let names = DxJson {}
+                names.text("book",book.book)
+                names.text("name",book.name)
+                d.pen_book = names.json()
+                d.pen_cost += dx_name_cost(book.book)+dx_name_cost(book.name)
+            }
+        }
+    }
+    if color is .Some(rgb) { o.num("trueColor",rgb) }
+    if !d.pen_book.is_empty() { o.put("colorBook",d.pen_book) }
+    if r.get("color") is .Some(v) {
+        let alpha = v.z.to_u64()
+        if alpha >> 24 == 1 { o.text("alpha","ByBlock") } else if alpha >> 24 == 2 { o.num("alpha",(alpha & 255).to_f64()) }
+    }
+    let line = d.linetype_of(r,own)
+    if !line.is_empty() && def_trim(line).ascii_upper_str() != "BYLAYER" {
+        o.text("linetype",line)
+        d.pen_cost += dx_name_cost(line)
+    }
+    let weight = dw_weight(dx_int32(r.num("lineweight",29.0)))
+    if weight != -1.0 { o.num("lineweight",weight) }
+    let scale = r.num("linetypeScale",1.0)
+    if scale != 1.0 { o.num("linetypeScale",scale) }
+    if r.list("eed").is_empty() { return }
+    let mark = dg_mark_json(d.extended(r,"TSDRAFT")?)
+    if !mark.is_empty() { o.put("mark",mark) }
+}
+
+// The mark of an edit's addition, from the five texts of its extended data.
+priv fn dg_mark_json(items: [DgSet]) -> str {
+    if items.len() != 5 { return "" }
+    let held: Vec<str> = []
+    for s in items { held.push((s.text ?? return "").clone()) }
+    if held[0] != "1" || held[1].is_empty() || held[2].is_empty() || held[4].is_empty() || dx_handle(held[3]).is_empty() { return "" }
+    let mark = DxJson {}
+    mark.text("format",held[0])
+    mark.text("name",held[1])
+    mark.text("id",held[2])
+    mark.text("handle",held[3])
+    mark.text("hash",held[4])
+    mark.json()
+}
+
+priv fn dg_text_face(r: DgValue) -> f64 { if r.num("extrusionIsDefault",1.0) == 1.0 { 1.0 } else { r.face() } }
+
+// A point as its entity's plane places it.
+priv fn dg_flat_at(p: GeoPoint, face: f64) -> str { dx_xy(if face == -1.0 { -p.x } else { p.x },p.y) }
+
+// Where a text, an attribute or an attribute definition is: the point it
+// starts at, and the points it is set between.
+pub fn DgReading.placement(d: DgReading, mut o: DxJson, r: DgValue, own: u64) {
+    let face = dg_text_face(r)
+    let aligns = ["left","center","right","aligned","middle","fit"]
+    let h = r.num("horizontalAlignment")
+    let align = if h >= 0.0 && h < 6.0 && h == h.trunc() { aligns[h.to_u64()].clone() } else { "left" }
+    let v = r.num("verticalAlignment")
+    // A text fitted or aligned between its points, or set on its middle, has no vertical one.
+    let valign = if align != "left" && align != "center" && align != "right" { "baseline" }
+        else if v == 1.0 { "bottom" } else if v == 2.0 { "middle" } else if v == 3.0 { "top" } else { "baseline" }
+    let at = dg_flat_at(r.point("insertion"),face)
+    o.put("at",at)
+    o.text("startFrom","file")
+    o.put("stored",at)
+    if align != "left" || valign != "baseline" {
+        let to = if r.has("alignmentX") { GeoPoint { x:r.num("alignmentX"),y:r.num("alignmentY") } } else { GeoPoint { x:0.0,y:0.0 } }
+        o.put("alignAt",dg_flat_at(to,face))
+    }
+    o.num("height",r.num("height"))
+    // Seen from below, a text turns the other way and reads backward.
+    let turn = dw_degrees(r.num("rotation"))
+    o.num("rotation",if face == -1.0 { lint_angle(-turn) } else { turn })
+    o.text("style",d.style_name(r.target("style",own)))
+    if align != "left" { o.text("align",align) }
+    if valign != "baseline" { o.text("valign",valign) }
+    let width = r.num("widthFactor",1.0)
+    if width != 1.0 { o.num("widthFactor",width) }
+    let oblique = dw_degrees(r.num("oblique"))
+    if oblique != 0.0 { o.num("oblique",oblique) }
+    let flags = r.flags("generation")
+    if ((flags & 2) != 0) != (face == -1.0) { o.flag("backward",true) }
+    if (flags & 4) != 0 { o.flag("upsideDown",true) }
+}
+
+// The multiline text of an attribute or a definition of paragraph text.
+priv fn dg_paragraph_of(r: DgValue) -> Option<view DgValue> from { r } {
+    if r.num("attributeType",1.0) <= 1.0 { return .None }
+    r.get("paragraph")
+}
+
+priv fn dg_axis_turn(r: DgValue) -> f64 {
+    let (dx,dy,_) = r.direction("xAxis")
+    if dx == 0.0 && dy == 0.0 { 0.0 } else { lint_angle(dw_degrees(js_atan2(dy,dx))) }
+}
+
+pub fn DgReading.paragraph(d: DgReading, p: DgValue, own: u64) -> str {
+    let o = DxJson {}
+    o.put("at",p.at("insertion"))
+    o.num("height",p.num("textHeight"))
+    o.num("width",p.num("rectWidth"))
+    o.num("attachment",p.num("attachment",1.0))
+    o.num("rotation",dg_axis_turn(p))
+    o.text("style",d.style_name(p.target("style",own)))
+    dg_spacing(mut o,p)
+    if p.face() == -1.0 { o.flag("mirrored",true) }
+    o.json()
+}
+
+priv fn dg_spacing(mut o: DxJson, r: DgValue) {
+    o.num("lineSpacing",r.num("lineSpacingFactor",1.0))
+    o.text("lineSpacingStyle",if r.num("lineSpacingStyle",1.0) == 2.0 { "exactly" } else { "at-least" })
+}
+
+pub fn DgReading.attribute(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    if dg_broken(r) { return .Malformed("ATTRIB with a number that is not finite") }
+    if dg_text_face(r) == 0.0 { return .Other("ATTRIB in 3D") }
+    let value = dw_held(r.s("text"))
+    let paragraph = ""
+    if dg_paragraph_of(r) is .Some(p) {
+        if p.face() == 0.0 { return .Other("ATTRIB of paragraph text in 3D") }
+        value = dw_held(p.s("text"))
+        paragraph = d.paragraph(p,own)
+    }
+    d.pen(mut o,r,own)?
+    d.placement(mut o,r,own)
+    o.text("tag",dw_held(r.s("tag")))
+    o.text("value",value)
+    // Its own flag, or the entity's, as a dynamic block's state hides it.
+    if (r.flags("flags") & 1) != 0 || r.num("invisible") == 1.0 { o.flag("invisible",true) }
+    if !paragraph.is_empty() { o.put("paragraph",paragraph) }
+    if dx_past_doubles(o.fields) { return .Malformed("ATTRIB with a number past the doubles") }
+    .Entity(DgMore {})
+}
+
+// An insert, but for its tags and its attributes. Gives its point and scale.
+priv fn dg_insert(mut o: DxJson, r: DgValue, face: f64, name: str, block: Option<u64>) -> (str,str) {
+    let flags = r.flags("scaleFlags")
+    let sx = if (flags & 1) == 0 { r.num("scaleX",1.0) } else { 1.0 }
+    let sy = if (flags & 2) == 0 { r.num("scaleY",1.0) } else if flags == 3 { 1.0 } else { sx }
+    let turn = dw_degrees(r.num("rotation"))
+    let columns = r.num("columns",1.0).floor().max(1.0)
+    let rows = r.num("rows",1.0).floor().max(1.0)
+    if columns > 1.0 || rows > 1.0 {
+        let array = DxJson {}
+        array.num("columns",columns)
+        array.num("rows",rows)
+        array.num("columnSpacing",r.num("columnSpacing")*(if face == -1.0 { -1.0 } else { 1.0 }))
+        array.num("rowSpacing",r.num("rowSpacing"))
+        o.put("array",array.json())
+    }
+    o.text("kind","insert")
+    o.text("block",name)
+    if block is .Some(h) { o.text("blockHandle",dg_hex(h)) }
+    let at = dg_flat_at(r.point("insertion"),face)
+    let scale = dx_xy(if face == -1.0 { -sx } else { sx },sy)
+    o.put("at",at)
+    o.put("scale",scale)
+    o.num("rotation",if face == -1.0 { lint_angle(-turn) } else { turn })
+    (at,scale)
+}
+
+// What an entity of a kind with nothing after it reads as.
+pub fn DgReading.project(mut d: DgReading, mut o: DxJson, r: DgValue, kind: str, number: u16, own: u64, frame: [u8]) -> DgOutcome fails { DrawingError } {
+    if dg_broken(r) { return .Malformed("$kind with a number that is not finite") }
+    let face = r.face()
+    match kind {
+        "CIRCLE" | "ARC" | "SOLID" | "TRACE" | "ELLIPSE" | "HATCH" | "MLINE" | "LEADER" => { if face == 0.0 { return .Other("$kind in 3D") } }
+        "TEXT" => { if dg_text_face(r) == 0.0 { return .Other("TEXT in 3D") } }
+        "DIMENSION" | "LARGE_RADIAL_DIMENSION" => { if face != 1.0 { return .Other(if face == -1.0 { "DIMENSION seen from below" } else { "DIMENSION in 3D" }) } }
+        "MTEXT" | "ARC_DIMENSION" => { if face != 1.0 { return .Other("$kind ${if face == -1.0 { "seen from below" } else { "in 3D" }}") } }
+        "MULTILEADER" => { if dg_leader_tilts(r) { return .Other("MULTILEADER in 3D") } }
+        _ => {}
+    }
+    match kind {
+        "LINE" => {
+            d.pen(mut o,r,own)?
+            o.text("kind","line")
+            o.put("from",dx_xy(r.num("startX"),r.num("startY")))
+            o.put("to",dx_xy(r.num("endX"),r.num("endY")))
+        }
+        "CIRCLE" | "ARC" => {
+            d.pen(mut o,r,own)?
+            o.text("kind",kind.ascii_lower_str())
+            o.put("center",dg_flat_at(r.point("center"),face))
+            o.num("radius",r.num("radius"))
+            if kind == "ARC" {
+                // Seen from below, an arc runs the other way: its end is the world's start.
+                let start = dw_degrees(r.num("startAngle"))
+                let end = dw_degrees(r.num("endAngle"))
+                o.num("start",if face == -1.0 { lint_angle(180.0-end) } else { start })
+                o.num("end",if face == -1.0 { lint_angle(180.0-start) } else { end })
+            }
+        }
+        "POINT" => {
+            d.pen(mut o,r,own)?
+            o.text("kind","point")
+            o.put("at",r.at("at"))
+            // The figure is turned clockwise in its own coordinates.
+            let turn = dw_degrees(r.num("xAngle"))
+            let rotation = lint_angle(if face == -1.0 { turn } else { -turn })
+            if rotation != 0.0 { o.num("rotation",rotation) }
+        }
+        "TEXT" => {
+            d.pen(mut o,r,own)?
+            o.text("kind","text")
+            d.placement(mut o,r,own)
+            o.text("value",dw_held(r.s("text")))
+        }
+        "MTEXT" => {
+            let text = r.s("text")
+            if text.len() > 1048576 && lint_units16(text) > 1048576 { return .Malformed("MTEXT of more than 1048576 characters") }
+            d.pen(mut o,r,own)?
+            o.text("kind","mtext")
+            o.put("at",r.at("insertion"))
+            o.num("height",r.num("textHeight"))
+            o.num("attachment",r.num("attachment",1.0))
+            o.num("rotation",dg_axis_turn(r))
+            o.text("style",d.style_name(r.target("style",own)))
+            o.text("value",dw_held(text))
+            dg_spacing(mut o,r)
+            dg_columns(mut o,r)
+            dg_mask(mut o,r)
+        }
+        "SOLID" | "TRACE" => {
+            d.pen(mut o,r,own)?
+            o.text("kind","solid")
+            let corners: Vec<str> = []
+            for key in ["corner1","corner2","corner4","corner3"] { corners.push(dg_flat_at(r.point(key),face)) }
+            o.array("points",corners)
+            if kind == "TRACE" { o.flag("trace",true) }
+        }
+        "OLE2FRAME" => {
+            if frame.is_empty() { return .Other("OLE2FRAME with no corners") }
+            d.pen(mut o,r,own)?
+            o.text("kind","ole-frame")
+            // Its upper-left and lower-right corners, the first and third its data holds.
+            o.array("corners",[dx_xy(dg_f64(frame,2),dg_f64(frame,10)),dx_xy(dg_f64(frame,50),dg_f64(frame,58))])
+        }
+        "LWPOLYLINE" => {
+            let flag = r.flags("flag")
+            let turned = if (flag & 1) != 0 { face } else { 1.0 }
+            if turned == 0.0 { return .Other("LWPOLYLINE in 3D") }
+            d.pen(mut o,r,own)?
+            dg_light(mut o,r,flag,turned)
+        }
+        "ELLIPSE" => { d.pen(mut o,r,own)?; dg_ellipse(mut o,r,face) }
+        "SPLINE" => { return d.spline(mut o,r,own)? }
+        "HATCH" => { return d.hatch(mut o,r,own,face)? }
+        "MLINE" => { return d.multiline(mut o,r,own)? }
+        "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" => { return d.dimension(mut o,r,kind,number,own)? }
+        "LEADER" => { d.old_leader(mut o,r,own)? }
+        "MULTILEADER" => { return d.leader(mut o,r,own)? }
+        "IMAGE" => { return d.image_entity(mut o,r,own)? }
+        "WIPEOUT" => { return d.wipeout(mut o,r,own)? }
+        "PDFUNDERLAY" | "PDFREFERENCE" => { return d.underlay_entity(mut o,r,own)? }
+        "ACAD_TABLE" => { return d.table(mut o,r,own)? }
+        "3DSOLID" | "REGION" | "BODY" => {
+            d.pen(mut o,r,own)?
+            mod_entity(mut o,kind,d.solid(r)?)
+        }
+        _ => { return .Unread }
+    }
+    .Entity(DgMore {})
+}
+
+// A solid's edges, from the text form in its cipher or the binary one. A file
+// from 2013 on keeps them in its data storage, which is not read.
+priv fn DgReading.solid(d: DgReading, r: DgValue) -> ModResult fails { DrawingError } {
+    if r.num("noData") != 0.0 {
+        return ModResult { unread:if r.num("noData") == 1.0 && d.decoder.version < 27 { 0 } else { -1 } }
+    }
+    let version = r.num("modelerVersion")
+    if version == 1.0 {
+        let text = ""
+        for block in r.list("satBlocks") { if block.get("bytes") is .Some(v) { for b in v.bytes { text.push_scalar(b.to_u32()) } } }
+        return mod_text(decipher_sat(text))?
+    }
+    if version == 2.0 { if r.get("sab") is .Some(v) { return mod_binary(v.bytes)? } }
+    ModResult {}
+}
+
+// The sides of a polyline, and its line as each side draws it.
+priv fn dg_sides(mut o: DxJson, points: Vec<str>, closed: bool, bulges: [f64], widths: [(f64,f64)], width: f64, face: f64) {
+    let sides = if closed || points.is_empty() { points.len() } else { points.len()-1 }
+    o.text("kind","polyline")
+    o.array("points",points)
+    o.flag("closed",closed)
+    let bent: Vec<str> = []
+    let wide: Vec<str> = []
+    let (any_bent,any_wide) = (false,false)
+    for i in 0..sides {
+        let b = if i < bulges.len() { bulges[i] } else { 0.0 }
+        if b != 0.0 { any_bent = true }
+        bent.push(dx_number(if face == -1.0 { -b+0.0 } else { b+0.0 }))
+        let (from,to) = if i < widths.len() { widths[i] } else { (0.0f64,0.0f64) }
+        if from != 0.0 || to != 0.0 { any_wide = true }
+        wide.push(dx_xy(from,to))
+    }
+    if any_bent { o.array("bulges",bent) }
+    if any_wide { o.array("widths",wide) } else if width != 0.0 { o.num("width",width) }
+}
+
+priv fn dg_light(mut o: DxJson, r: DgValue, flag: i64, face: f64) {
+    let points: Vec<str> = []
+    for p in r.list("points") {
+        let first = points.is_empty()
+        points.push(dg_flat_at(GeoPoint { x:p.num(if first { "x" } else { "dx" }),y:p.num(if first { "y" } else { "dy" }) },face))
+    }
+    let bulges: Vec<f64> = []
+    for b in r.list("bulges") { bulges.push(b.x) }
+    let widths: Vec<(f64,f64)> = []
+    for w in r.list("widths") { widths.push((w.x,w.y)) }
+    dg_sides(mut o,points,(flag & 512) != 0,bulges,widths,r.num("constantWidth"),face)
+    if (flag & 256) != 0 { o.flag("linetypeGeneration",true) }
+}
+
+// A 2D polyline from its vertices, or a level 3D one as the plan it draws.
+priv fn dg_heavy(mut o: DxJson, r: DgValue, vertices: [DgValue], three: bool) -> DgOutcome {
+    let broken = three && dg_broken(r)
+    for v in vertices { if dg_broken(v) { broken = true; break } }
+    if broken { return .Malformed("POLYLINE with a number that is not finite") }
+    let face = if three { 1.0 } else { r.face() }
+    let points: Vec<str> = []
+    let bulges: Vec<f64> = []
+    let widths: Vec<(f64,f64)> = []
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for v in vertices {
+        if (v.flags("flags") & 16) != 0 { continue }
+        points.push(dg_flat_at(v.point("point"),face))
+        if three {
+            let (_,_,z) = v.direction("point")
+            low = low.min(z)
+            high = high.max(z)
+            continue
+        }
+        bulges.push(v.num("bulge"))
+        let start = v.num("startWidth")
+        widths.push(if start < 0.0 { (-start,-start) } else { (start,v.num("endWidth")) })
+    }
+    if high-low > 1e-9 { return .Other("POLYLINE in 3D") }
+    let flags = r.flags("flags")
+    dg_sides(mut o,points,(flags & 1) != 0,bulges,widths,0.0,face)
+    if (flags & 128) != 0 { o.flag("linetypeGeneration",true) }
+    o.flag("heavy",true)
+    .Entity(DgMore {})
+}
+
+// Seen from below, an ellipse runs from a turn less its end to a turn less its start.
+priv fn dg_ellipse(mut o: DxJson, r: DgValue, face: f64) {
+    let turn = 2.0*std.f64.PI
+    let start = r.num("startParameter")
+    let end = r.num("endParameter")
+    o.text("kind","ellipse")
+    o.put("center",r.at("center"))
+    o.put("majorAxis",r.at("majorAxis"))
+    o.num("ratio",r.num("ratio"))
+    if (end-start).abs() >= turn*(1.0-1e-12) { return }
+    o.num("startParameter",lint_angle(dw_degrees(if face == -1.0 { turn-end } else { start })))
+    o.num("endParameter",lint_angle(dw_degrees(if face == -1.0 { turn-start } else { end })))
+}
+
+// An MTEXT's columns: static ones by their count, dynamic ones by their
+// height, or one by one up to the first of no height, which takes the rest.
+// The width of one with columns is each column's.
+priv fn dg_columns(mut o: DxJson, r: DgValue) {
+    let kind = r.n("columnType")
+    let width = r.num("columnWidth")
+    let gutter = r.num("gutter")
+    let columns = DxJson {}
+    if (kind == 1.0 || kind == 2.0) && width > 0.0 && gutter >= 0.0 {
+        let height = r.num("rectHeight")
+        if kind == 1.0 {
+            let count = r.num("columnHeightCount")
+            if count >= 1.0 { columns.num("count",count); columns.num("height",height) }
+        } else if r.num("autoHeight",1.0) != 0.0 { columns.num("height",height) }
+        else {
+            let heights: Vec<str> = []
+            for h in r.list("columnHeights") { if !(h.x > 0.0) { break }; heights.push(dx_number(h.x)) }
+            if !heights.is_empty() { columns.array("heights",heights) }
+        }
+    }
+    if columns.fields.is_empty() { o.num("width",r.num("rectWidth")); return }
+    columns.num("gutter",gutter)
+    o.num("width",width)
+    o.put("columns",columns.json())
+}
+
+priv fn dg_mask(mut o: DxJson, r: DgValue) {
+    let flags = r.flags("backgroundFlags")
+    if (flags & 1) == 0 { return }
+    let mask = DxJson {}
+    if (flags & 2) == 0 {
+        let raw = dw_cmc_bits(r,"backgroundColor") ?? 0xc0000000
+        if raw >> 24 == 0xc2 { mask.num("trueColor",(raw & 0xffffff).to_f64()) } else { mask.num("color",dw_mask(raw)) }
+    }
+    mask.num("offsetFactor",r.num("backgroundScale",1.5))
+    o.put("mask",mask.json())
+}
+
+// The bytes of an OLE frame, with the four corners they start with, where the
+// record states their length and they are a frame's. Empty otherwise.
+priv fn dg_ole_frame(data: [u8], d: DgDecoded) -> Vec<u8> {
+    let n = d.rec.n("dataLength",-1.0)
+    if n != n.trunc() || n < 98.0 || n > data.len().to_f64() { return [] }
+    let size = n.to_u64()
+    if !d.whole(d.end+8*(size+1)) { return [] }
+    let out: Vec<u8> = []
+    for k in 0..size { out.push(dg_bit_byte(data,d.end+8*k)) }
+    if std.bytes.load_u16_le(out,0) != 0x5580 { return [] }
+    for k in 0..12 { if !(dg_f64(out,2+8*k).abs() <= 1e15) { return [] } }
+    out
+}
+
+// An Autodesk Civil point, from the plan coordinate its custom data repeats or
+// the cross its graphics draw.
+pub fn DgReading.civil(mut d: DgReading, mut o: DxJson, r: DgValue, kind: str, own: u64, i: u64, from: u64, to: u64) -> DgOutcome fails { DrawingError } {
+    let at = GeoPoint { x:0.0,y:0.0 }
+    if kind == "AECC_POINT" {
+        if to < from { return .Malformed("AECC_POINT whose record ends before its custom data") }
+        if to-from > 65536 { return .Malformed("AECC_POINT with custom data past the limit") }
+        at = dg_survey_point(d.doc.data(i),from,to,mut d.decoder.budget)? ?? return .Malformed("AECC_POINT whose position cannot be told")
+    } else {
+        let graphics = r.get("graphics") ?? return .Malformed("AECC_COGO_POINT with no proxy graphics")
+        let (whole,found) = dg_marker(graphics.bytes)
+        if !whole { return .Malformed("AECC_COGO_POINT whose proxy graphics do not read") }
+        at = found ?? return .Malformed("AECC_COGO_POINT whose position cannot be told")
+    }
+    d.pen(mut o,r,own)?
+    o.text("kind","point")
+    o.put("at",dx_xy(at.x,at.y))
+    .Entity(DgMore {})
+}

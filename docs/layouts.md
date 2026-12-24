@@ -7,59 +7,53 @@ one page.
 Here the lot measures 100 × 140 ft. Sheet C-101 shows it on ARCH D at 1 inch to 10 ft. The
 half-inch margin belongs to the paper.
 
-```ts
-import { createDrawing, toDXF, toSVG } from "tsdraft";
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
+    d.layer("G-ANNO-NPLT", color: 8, plot: false)
 
-const d = createDrawing({ units: "ft" });
-d.layer("C-PROP", { color: 2, lineweight: 0.5 }, () => d.rect([0, 0], 100, 140));
-d.layer("G-ANNO-NPLT", { color: 8, plot: false });
-
-d.layout("C-101", { paper: "ARCH D" }, (sheet) => {
-  // On the sheet, lengths are inches of paper from its lower-left corner.
-  d.rect([0.5, 0.5], sheet.width - 1, sheet.height - 1, { lineweight: 0.7 });
-  d.text([1, 1], "SITE PLAN", { height: 0.25 });
-  // The model at 1" = 10', in a viewport whose border does not plot.
-  d.layer("G-ANNO-NPLT", {}, () =>
-    sheet.viewport([1, 2], 26, 21, { center: [50, 70], ratio: 120, id: "plan" }),
-  );
-});
-
-const drawing = d.build();
-toDXF(drawing); // opens on the sheet, ready to plot
-toSVG(drawing, { layout: "C-101" }); // the sheet as it plots
+    d.layout("C-101", paper: "ARCH D") { d, sheet =>
+        // On the sheet, lengths are inches of paper from its lower-left corner.
+        d.rect((0.5, 0.5), sheet.width - 1.0, sheet.height - 1.0, lineweight: 0.7)
+        d.text((1.0, 1.0), "SITE PLAN", height: 0.25)
+        // The model at 1" = 10', in a viewport whose border does not plot.
+        d.on("G-ANNO-NPLT") { d =>
+            d.viewport((1.0, 2.0), 26.0, 21.0, center: (50.0, 70.0), ratio: 120.0, id: "plan")
+        }
+    }
+    d
+}
 ```
 
 ## A layout
 
-With `d.layout(name, { paper, plotStyle }, draw)`, everything in the `draw` callback goes on the
-sheet. The current layer starts at `"0"`. Change it with `d.layer(...)`.
+With `d.layout(name, paper: ...) { d, sheet => ... }`, everything drawn between the braces goes on
+the sheet. The current layer starts at `"0"`. Change it with `d.on(...)`.
 
 1. Add each layout once, in tab order. The leading CAD app opens on the first one. You can add any
    number of layouts.
-2. Keep layout calls outside blocks and other layouts. Define blocks before `draw` and insert them
+2. Keep layout calls outside blocks and other layouts. Define blocks before a layout and insert them
    inside it.
 3. Position content using `sheet.name`, `sheet.paper`, `sheet.units`, `sheet.width` and
    `sheet.height`.
-4. Make a view title or a callout go to another sheet in the PDF with `sheet.link()`. See
+4. Make a view title or a callout go to another sheet in the PDF with `d.link()`. See
    [Links between sheets](plotting.md#links-between-sheets).
-
-If `draw` throws, the builder releases the layout, its name, IDs and contents. Drawing-wide layers,
-linetypes, text styles and xrefs created in the callback remain.
 
 ### Use a drawing standard
 
-Call `d.layout(name, { sheetFormat }, draw)` to take paper and plot style from a named format. Or
-use `d.layout(name, draw)` for the standard's `defaultSheetFormat`.
+`d.layout(name) { d, sheet => ... }` takes paper and plot style from the standard's
+`"defaultSheetFormat"`. `sheet_format: "..."` names another format.
 
-The sheet also provides `sheet.drawingArea`, `sheet.zone(name)` and `sheet.titleBlock()`. See
-[Title blocks](title-blocks.md#the-title-block-of-a-standard).
+`sheet.drawing_area` and `d.zone(name)` say where to draw, and `d.title_block()` places the title
+block. See [Title blocks](title-blocks.md#the-title-block-of-a-standard).
 
 Under a standard, names must also pass the leading CAD app's `AUDIT` comparison. For example,
 `STRAßE` and `STRASSE` conflict even though the app can keep both tabs.
 
 ### Paper
 
-Choose `paper` from `PAPERS`. The leading CAD app's `DWG To PDF.pc3` plotter offers these sizes as
+Choose `paper` from this list. The leading CAD app's `DWG To PDF.pc3` plotter offers these sizes as
 full bleed, with no reserved margin.
 
 Use the name as shown for landscape or append ` portrait` for an upright sheet.
@@ -87,9 +81,9 @@ For example, `"Tabloid"` is 17 × 11 inches and `"Tabloid portrait"` is 11 × 17
 | `ISO A4`  | `A4`                | 297 × 210 mm             |
 | `ISO A5`  | `A5`                | 210 × 148 mm             |
 
-Measure from `[0, 0]` at the lower left in `sheet.units`, inches for ARCH and ANSI or
+Measure from `(0.0, 0.0)` at the lower left in `sheet.units`, inches for ARCH and ANSI or
 millimetres for ISO, regardless of model units. For a drawing that uses both, choose
-a margin with `const margin = sheet.units === "mm" ? 12 : 0.5`.
+a margin with `let margin = if sheet.units == "mm" { 12.0 } else { 0.5 }`.
 
 **Printing to scale.** Choose the matching paper in the printer dialog and print the PDF
 at actual size (100%). Fitting to the printable area changes the scale. Keep the border
@@ -99,8 +93,7 @@ and notes inside the printer's margins even though the PDF goes to the edge.
 file written with `"Letter portrait"` therefore reports `"ANSI A portrait"`.
 
 For ARCH E, ARCH E1, ANSI E, ANSI F and ISO A0 the plotter has only an upright medium.
-Landscape uses a quarter turn and portrait uses none. `PaperInfo.medium` gives the stored
-size and rotation.
+Landscape uses a quarter turn and portrait uses none.
 
 Page setups need exact plotter names such as `ARCH_full_bleed_D_(36.00_x_24.00_Inches)`, which is
 why the list is fixed. For an unknown name the leading CAD app uses matching dimensions if
@@ -108,36 +101,32 @@ available. Otherwise it plots nothing.
 
 ### Print one drawing on ARCH D, Tabloid and A4
 
-Save this as `bench.ts`. Draw a 96 × 36 inch workbench once. Each viewport centers on
+Save this as `bench.blood`. Draw a 96 × 36 inch workbench once. Each viewport centers on
 the same point in model inches, while its margin uses the units of its sheet.
 
-```ts
-import { createDrawing } from "tsdraft";
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "in")
+    d.rect((0.0, 0.0), 96.0, 36.0)
+    d.layer("VIEWPORTS", color: 8, plot: false)
 
-const d = createDrawing({ units: "in" });
-d.rect([0, 0], 96, 36);
-d.layer("VIEWPORTS", { color: 8, plot: false });
-
-for (const [paper, ratio] of [
-  ["ARCH D", 4],
-  ["Tabloid", 8],
-  ["A4", 12],
-] as const) {
-  d.layout(paper, { paper }, (sheet) => {
-    const margin = sheet.units === "mm" ? 12 : 0.5;
-    const width = sheet.width - 2 * margin;
-    const height = sheet.height - 2 * margin;
-    d.layer("VIEWPORTS", {}, () =>
-      sheet.viewport([margin, margin], width, height, { center: [48, 18], ratio }),
-    );
-    d.text([margin, margin], `WORKBENCH  1:${ratio}`, { height: margin / 3 });
-  });
+    let sizes: Vec<(str, f64)> = [("ARCH D", 4.0), ("Tabloid", 8.0), ("A4", 12.0)]
+    for (paper, ratio) in sizes {
+        d.layout(paper, paper: paper.clone()) { d, sheet =>
+            let margin = if sheet.units == "mm" { 12.0 } else { 0.5 }
+            let width = sheet.width - 2.0 * margin
+            let height = sheet.height - 2.0 * margin
+            d.on("VIEWPORTS") { d =>
+                d.viewport((margin, margin), width, height, center: (48.0, 18.0), ratio: ratio)
+            }
+            d.text((margin, margin), "WORKBENCH  1:$ratio", height: margin / 3.0)
+        }
+    }
+    d
 }
-
-export default d.build();
 ```
 
-Run `npx tsdraft render bench.ts --pdf`. Open `out/bench.pdf` for the three-page set
+Run `tsdraft render bench.blood --pdf`. Open `out/bench.pdf` for the three-page set
 or print the individual PDFs beside it on the matching printers.
 
 At **Actual size**, the long edge measures 24 inches on ARCH D, 12 inches on Tabloid
@@ -152,12 +141,12 @@ Only the paper and plot style table vary between layouts.
 | Plotter          | `DWG To PDF.pc3`                             |
 | What to plot     | The layout                                   |
 | Scale            | 1:1                                          |
-| Plot style table | One of `PLOT_STYLE_TABLES`                   |
+| Plot style table | The one you choose                           |
 | Lineweights      | Plotted, each line as wide as its lineweight |
 | Orientation      | Landscape or portrait, set by `paper`        |
 
-`plotStyle` is one of `PLOT_STYLE_TABLES`, the color-dependent tables the leading CAD app
-installs. Each plots a line as wide as its lineweight, apart from `DWF Virtual Pens.ctb`:
+`plot_style` is one of the color-dependent tables the leading CAD app installs. Each plots a line as
+wide as its lineweight, apart from `DWF Virtual Pens.ctb`:
 
 | Table                  | Colors                                                           |
 | ---------------------- | ---------------------------------------------------------------- |
@@ -166,7 +155,7 @@ installs. Each plots a line as wide as its lineweight, apart from `DWF Virtual P
 | `Grayscale.ctb`        | Each color in a gray of its own, and 7 in black                  |
 | `DWF Virtual Pens.ctb` | Each color in the color of its pen, and every line 0.254 mm wide |
 
-`toSVG` uses the selected table's colors and widths. Under `DWF Virtual Pens.ctb`, all pens and
+Pictures use the selected table's colors and widths. Under `DWF Virtual Pens.ctb`, all pens and
 viewport borders plot at 0.254 mm.
 
 Pen colors in that table can differ from the index. For example, 9 plots as `#c0c0c0` and 12 as
@@ -193,60 +182,56 @@ For example, `Ꭰ1` and `ꭰ1` stay distinct, as do `straße` and `STRASSE` and 
 
 ## A viewport
 
-Call `sheet.viewport(corner, width, height, { center, ratio, id, frozenLayers, twist })`. The
+Call `d.viewport(corner, width, height, center: ..., ratio: ...)` inside the layout. The
 viewport is locked against zooming, like a locked `MVIEW` in the leading CAD app.
 
 | Value                       | Coordinate system                                                                            |
 | --------------------------- | -------------------------------------------------------------------------------------------- |
 | `corner`, `width`, `height` | Lower-left corner and size on paper                                                          |
 | `center`                    | Model point at the middle of the viewport, in drawing units                                  |
-| `ratio`                     | Model length divided by plotted length in matching units, as for [`fromPaper`](../README.md) |
+| `ratio`                     | Model length divided by plotted length in matching units, as for `from_paper`                |
 | `id`                        | Unique across entities and viewports                                                         |
-| `frozenLayers`              | [Layers to hide in this view alone](#frozen-layers-and-a-twist), like `VPLAYER`              |
+| `frozen_layers`             | [Layers to hide in this view alone](#frozen-layers-and-a-twist), like `VPLAYER`              |
 | `twist`                     | Counterclockwise degrees around the view center. Default 0. Stay within one turn either way. |
 
 ### Pick the ratio
 
 | Printed scale | `ratio` |
 | ------------- | ------- |
-| 1 in = 10 ft  | `120`   |
-| 1/8 in = 1 ft | `96`    |
-| 1:50          | `50`    |
+| 1 in = 10 ft  | `120.0` |
+| 1/8 in = 1 ft | `96.0`  |
+| 1:50          | `50.0`  |
 
 At 1:50, one inch of paper shows 50 inches, or 1,270 mm, in the model.
 
 The file stores rectangle height and visible model height. The CAD app divides the first by the
-second to get the scale. `viewportView(viewport, paperUnits, units)` calculates the model height
-and visible box from the ratio and units.
+second to get the scale.
 
 ### Frozen layers and a twist
 
-Use multiple viewports to show the same model in different ways. The [example
-sheet](../examples/site-plan.ts) pairs a plan with a smaller, rotated key plan of the same lot.
+Use multiple viewports to show the same model in different ways. The
+[example sheet](../examples/site-plan/site-plan.blood) pairs a plan with a smaller, rotated key plan
+of the same lot.
 
-```ts
-d.layer("G-ANNO-NPLT", () =>
-  sheet.viewport([21, 2], 6.5, 6.5, {
-    center: [50, 70],
-    ratio: 480,
-    twist: 30,
-    frozenLayers: ["C-ANNO-TEXT", "C-ANNO-DIMS"],
-  }),
-);
+```blood
+d.on("G-ANNO-NPLT") { d =>
+    d.viewport((21.0, 2.0), 6.5, 6.5, center: (50.0, 70.0), ratio: 480.0, twist: 30.0,
+        frozen_layers: ["C-ANNO-TEXT", "C-ANNO-DIMS"])
+}
 ```
 
 #### Hide a layer in one view
 
-List the layer in `frozenLayers` to hide it without changing the model or other viewports.
+List the layer in `frozen_layers` to hide it without changing the model or other viewports.
 
 Freezing an insert's layer hides its whole block. Layer `0` inside a block follows the insert's
 layer.
 
-Use a defined layer or a declared xref layer. For example, `frozenLayers: ["BASE|WALL"]` hides the
+Use a defined layer or a declared xref layer. For example, `frozen_layers: ["BASE|WALL"]` hides the
 `WALL` layer of `BASE` and keeps the host's `WALL`. Names follow layer case rules and duplicates
 count once.
 
-The builder and `lint` check the xref and layer spelling. If the layer is missing from the
+The builder checks the xref and layer spelling. If the layer is missing from the
 referenced file, the freeze hides nothing.
 
 The host records the layer with color 7 and linetype Continuous. It sets `VISRETAIN` to 1 to
@@ -260,25 +245,24 @@ properties.
 At `twist: 30`, an eastbound line rises 30° on the sheet. Model text turns with it. Rotate a
 paper-space north arrow by the same angle to keep it true.
 
-The file stores the center after the twist in view coordinates to six decimals. `viewportView`
-returns the bounding box around the rotated model rectangle, its `twist` and `displayCenter`.
+The file stores the center after the twist in view coordinates to six decimals.
 
 ### One plan on two sheets
 
 In a drawing in feet under the built-in standard, both sheets can show the same plan:
 
-```ts
-const plan = d.view("plan", { scale: "1-8in-1ft" });
+```blood
+let plan = d.view("plan", scale: "1-8in-1ft")
 // Drawn once: the tag at the match line shows on both sheets.
-d.layer("C-ANNO-TEXT", () => d.text([1104, 40], "F-2", { role: "label", view: plan }));
-d.layout("S-101A", (sheet) =>
-  d.layer("G-ANNO-NPLT", () => sheet.viewport([2, 2], 26, 20, { view: plan, center: [1004, 60] })),
-);
-d.layout("S-101B", (sheet) =>
-  d.layer("G-ANNO-NPLT", () =>
-    sheet.viewport([2, 2], 26, 20, { view: plan, id: "plan-b", center: [1208, 60] }),
-  ),
-);
+d.on("C-ANNO-TEXT") { d => d.text((1104.0, 40.0), "F-2", role: "label", view: plan) }
+d.layout("S-101A") { d, _ =>
+    d.on("G-ANNO-NPLT") { d => d.viewport((2.0, 2.0), 26.0, 20.0, view: plan, center: (1004.0, 60.0)) }
+}
+d.layout("S-101B") { d, _ =>
+    d.on("G-ANNO-NPLT") { d =>
+        d.viewport((2.0, 2.0), 26.0, 20.0, view: plan, id: "plan-b", center: (1208.0, 60.0))
+    }
+}
 ```
 
 If both viewports end at the match line, you're done. In an overlap, an annotation meant for one
@@ -309,10 +293,10 @@ lineweight.
 
 ### Linetypes on a sheet
 
-Judge dashes on the **layout**. The pattern and `linetypeScale` set a paper length independent of
+Judge dashes on the **layout**. The pattern and `linetype_scale` set a paper length independent of
 viewport scale. `DASHED` at 0.5 prints a 1/4 in dash at both 1 in = 10 ft and 1 in = 20 ft.
 
-On the model tab and in `toSVG` without `layout`, that dash measures 1/4 of a drawing unit. On a
+On the model tab and in its picture, that dash measures 1/4 of a drawing unit. On a
 100 ft plan, quarter-foot dashes may appear solid.
 
 #### How the pattern fits
@@ -332,24 +316,22 @@ With `DASHED` at 0.5, each repeat has a 1/4 in dash and 1/8 in gap.
 
 #### Keep pipe labels and symbols on the line
 
-1. Read the firm's linetypes with `parseLinetypes(text)`. A linetype's `marks` repeat its letters
-   so they move with the pipe.
-2. Set `linetypeGeneration: true` to continue the pattern past polyline vertices. Short segments
+1. Define the firm's linetypes with [`d.linetype()`](../blood/builder.md). A linetype's `marks`
+   repeat its letters so they move with the pipe.
+2. Set `linetype_generation: true` to continue the pattern past polyline vertices. Short segments
    between bends can then carry letters.
-3. For shapes such as fence circles or insulation loops, copy the shape file beside the drawing for
-   the CLI.
-4. Pass the shape file's bytes as `shx` to `toSVG`, `toPDF` and `lint`. Missing shapes leave gaps
-   and trigger `linetype-shape`.
+3. For shapes such as fence circles or insulation loops, copy the shape file beside the drawing.
+   Missing shapes leave gaps and trigger `linetype-shape`.
 
 ## What is drawn on a sheet
 
 Sheets use the same options and rules as model space for lines, circles, arcs, polylines, text,
 block inserts and xref inserts.
 
-| Where to draw | What to put there                                                                                |
-| ------------- | ------------------------------------------------------------------------------------------------ |
-| Sheet         | Border, title block, notes, legends, each view's title and its graphic scale                     |
-| Model space   | Dimensions and labels you read in the plan. Size them with `fromPaper` for the viewport's ratio. |
+| Where to draw | What to put there                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------- |
+| Sheet         | Border, title block, notes, legends, each view's title and its graphic scale                      |
+| Model space   | Dimensions and labels you read in the plan. Size them with `from_paper` for the viewport's ratio. |
 
 Define a symbol once as a block. Insert it in model space at the plan's scale and in the sheet
 legend at its plotted size.
@@ -365,7 +347,7 @@ ids.
 
 ## The preview
 
-`toSVG(drawing, { layout: name })` draws a sheet as it plots.
+`tsdraft render` draws each sheet as it plots, and the model alone.
 
 The white sheet uses paper units. Lineweights and dashes keep their plotted sizes through each
 viewport. The selected plot table sets colors and widths, including black for indexed colors under
@@ -374,22 +356,20 @@ viewport. The selected plot table sets colors and widths, including black for in
 Each `data-viewport` group uses the viewport index. Its contents are scaled, twisted, filtered for
 frozen layers and clipped to the intersection of the viewport, paper and picture.
 
-| Preview detail           | Meaning                                                                                       |
-| ------------------------ | --------------------------------------------------------------------------------------------- |
-| Hidden first rectangle   | Visible part of the viewport, used for positioning                                            |
-| Empty group with no clip | No visible area or nothing to draw in it                                                      |
-| Only a border            | Check for viewport lint errors                                                                |
-| Missing border           | Check that its layer is on, thawed and set to plot. `drawNoPlot` includes nonplotting layers. |
+| Preview detail           | Meaning                                                                                           |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| Hidden first rectangle   | Visible part of the viewport, used for positioning                                                |
+| Empty group with no clip | No visible area or nothing to draw in it                                                          |
+| Only a border            | Check for viewport errors                                                                         |
+| Missing border           | Check that its layer is on, thawed and set to plot. `--draw-no-plot` includes nonplotting layers. |
 
 A plotted border uses the thinnest printable line except under `DWF Virtual Pens.ctb`, where it is
 0.254 mm.
 
-Without `layout`, `toSVG` draws model space.
+## What is reported
 
-## What lint reports
-
-`lint` warns when a viewport extends past the paper or shows none of the model. It also warns
-of a broken [link](plotting.md#links-between-sheets). For a rotated view,
+A warning says when a viewport extends past the paper or shows none of the model. Another names
+a broken [link](plotting.md#links-between-sheets). For a rotated view,
 it checks whether any model geometry reaches into the rotated rectangle.
 
 | Viewport setting       | Error condition                                                                       |
@@ -400,11 +380,10 @@ it checks whether any model geometry reaches into the rotated rectangle.
 
 ## Handles
 
-`layoutHandles(name)` returns stable handles for the layout, its block record, both DXF block
-boundaries and the viewport for the whole sheet. It lowercases A–Z in the layout name.
-
-A named viewport or sheet entity uses `idHandle(id)`. These handles survive changes elsewhere in
-the drawing.
+The handles of a layout, its block record, both DXF block boundaries and the viewport for the whole
+sheet come from the layout's name, with A–Z lowercased. A viewport or sheet entity with an ID has
+its [ID's handle](format.md#an-id-gives-a-handle). These handles survive changes elsewhere in the
+drawing.
 
 ## What a file holds
 

@@ -1,0 +1,84 @@
+// The fixed sections of a DWG: its header variables, its classes and its
+// template, each held to the size it states. sections.ts is the reference.
+namespace tsdraft
+
+pub struct DgFixed {
+    vars: DgValue = DgValue {}
+    classes: std.BTreeMap<u64,DgClass> = std.BTreeMap.new()
+    measurement: Option<f64> = .None
+}
+
+priv struct DgFrame { start: u64, size: u64, begin: u64, handles: u64, sound: bool }
+
+// The size fields that start the header and the class list, and the streams
+// they state. None for a section of another shape.
+priv fn dg_framed(data: [u8], classes: bool, version: u8, maintenance: u8) -> Option<DgFrame> {
+    if data.len() < 42 { return .None }
+    let mark = if classes { b"\x8d\xa1\xc4\xb8\xc4\xa9\xf8\xc5\xc0\xdc\xf4\x5f\xe7\xcf\xb6\x8a" }
+        else { b"\xcf\x7b\x1f\x23\xfd\xde\x38\xa9\x5f\x7c\x68\xb8\x4e\x6d\x33\x5f" }
+    if !std.bytes.eq(data[0..16],mark) { return .None }
+    let high = version >= 32 || (version >= 24 && maintenance > 3)
+    let start: u64 = if high { 24 } else { 20 }
+    let size = std.bytes.load_u32_le(data,16).to_u64()
+    if high && std.bytes.load_u32_le(data,20) != 0 { return .None }
+    if start+size+2 > data.len() { return .None }
+    let sound = object_crc(data[16..start+size],object_crc_table()) == std.bytes.load_u16_le(data,start+size)
+    if version < 21 { return .Some(DgFrame { start,size,begin:0,handles:0,sound }) }
+    if size < 4 { return .None }
+    let bits = std.bytes.load_u32_le(data,start).to_u64()
+    if bits <= 32 || bits > size*8 { return .None }
+    .Some(DgFrame { start,size,begin:32,handles:size*8-bits,sound })
+}
+
+// The header's variables, whose layout goes in two halves.
+priv fn dg_header(data: [u8], f: DgFrame, mut decoder: DgDecoder) -> Option<DgValue> fails { DrawingError } {
+    let plan = decoder.layouts.of("header") ?? return .None
+    let payload = data[f.start..f.start+f.size]
+    // Its two halves are one record, which is charged once.
+    decoder.budget.left += 18
+    let read = decoder.record(payload,f.begin,f.handles,plan)?
+    decoder.budget.left -= std.num.min(18u64,decoder.budget.left)
+    let d = read ?? return .None
+    let vars = DgValue {}
+    for half in mut d.rec.children { for v in mut half.children { vars.children.push(std.mem.replace(mut v,DgValue {})) } }
+    .Some(vars)
+}
+
+pub fn dg_fixed(file: DgFile, mut decoder: DgDecoder, mut malformed: DxCounts) -> DgFixed fails { DrawingError } {
+    let out = DgFixed {}
+    for name in ["AcDb:Header","AcDb:Classes"] {
+        let part = file.part(name) ?? continue
+        if !part.problem.is_empty() { continue }
+        let classes = name == "AcDb:Classes"
+        let .Some(frame) = dg_framed(part.data,classes,file.version,file.maintenance) else {
+            malformed.add("the section $name, which cannot be read")
+            continue
+        }
+        let sound = if classes { dg_classes(part.data,frame,mut decoder,mut out.classes,mut malformed)? }
+            else if dg_header(part.data,frame,mut decoder)? is .Some(vars) { out.vars = move vars; true } else { false }
+        if !sound { malformed.add("the section $name, which cannot be read") }
+        else if !frame.sound { malformed.add("the section $name, whose CRC does not match") }
+    }
+    if file.part("AcDb:Template") is .Some(part) {
+        if part.problem.is_empty() {
+            let data = part.data.view_of()
+            let at = if data.len() < 2 { data.len() } else { 2+2*std.bytes.load_u16_le(data,0).to_u64() }
+            if at+2 > data.len() { malformed.add("the section AcDb:Template, which cannot be read") }
+            else { out.measurement = .Some(std.bytes.load_u16_le(data,at).to_f64()) }
+        }
+    }
+    out
+}
+
+priv fn dg_classes(data: [u8], f: DgFrame, mut decoder: DgDecoder, mut classes: std.BTreeMap<u64,DgClass>, mut malformed: DxCounts) -> bool fails { DrawingError } {
+    // An empty list of the 2000 format has no head either.
+    if f.size == 0 && decoder.version == 15 { return true }
+    let list = decoder.class_list(data[f.start..f.start+f.size],f.begin,f.handles)? ?? return false
+    for c in list {
+        let number = c.n("classNumber")
+        // Types below 500 are fixed ones, which no class may take.
+        if number != number.trunc() || number < 500.0 { malformed.add("a class whose number is not that of a class"); continue }
+        classes.insert(number.to_u64(),DgClass { name:c.s("dxfName"),entity:c.n("itemClassId") == 498.0 })
+    }
+    true
+}

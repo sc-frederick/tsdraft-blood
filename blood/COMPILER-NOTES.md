@@ -46,3 +46,41 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
   ```
 
 - A workspace may not hold symbolic links, and only `workspace.blood` may name the toolchain.
+- A type with a `[u8]` field counts as something that can keep a borrow, and `std.json.Doc` has one. So
+  this is refused as `LenderKilled`, though `put` copies the name and no `from` says otherwise:
+
+  ```blood
+  pub struct A { list: Vec<str> = [], doc: std.json.Doc }
+  pub fn A.put(mut a: A, name: str) { a.list.push(name.clone()) }
+  pub fn all(mut a: A) { for x in names() { a.put(x.name) } }
+  ```
+
+  `Box<Doc>` and `Vec<Doc>` don't help. A `Vec<u8>` or `str` does, so `EditBuilder` holds its read as text
+  and parses it when a call needs it. A type that callers pass borrowed names to can't hold a `Doc`.
+- A tuple written as a parameter's default counts as no default, and the call is refused for a missing argument. A
+  constant works, which is what `ORIGIN` is for:
+
+  ```blood
+  fn f(a: u8, p: (f64, f64) = (1.0, 2.0)) -> f64 { p.0 }
+  fn g() -> f64 { f(1) }
+  ```
+
+- Numbers in a tuple or a list of tuples kept in a local have no type until one is written:
+  `let p: (f64, f64) = (0.0, 0.0)`. As an argument they take the parameter's.
+- Labels at a call fill only a last parameter that is a struct. `f(b: 1)` for a plain parameter `b` is refused.
+- `std.dbg_site()` as a parameter's default is the place of the call, as a number. Only `std.dbg` turns it into a file and
+  line, on stderr, and only in a build with `--dev` or `--symbols`. It has no column.
+
+- Without LLD, GNU `ld` 2.42 (Ubuntu 24.04) refuses some programs. This one is enough, built from
+  nothing with `--dev`. A drawing linked, and 4 of the 22 MCP tests didn't.
+
+  ```blood
+  namespace tls
+  pub fn main() -> u8 { 0 }
+  ```
+
+      ld: __blood_heap_allocs: TLS definition in ob8d66….o section .tbss.__blood_heap_allocs
+      mismatches non-TLS reference in libblood_std-….a
+
+  An archive member refers to the thread-local symbol as an ordinary one. LLD accepts it, so install
+  the package `lld`. Blood's own hint for a missing compiler asks for it, but nothing checks.

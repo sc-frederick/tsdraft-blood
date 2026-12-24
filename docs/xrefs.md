@@ -5,28 +5,41 @@ stores the path as an external reference (xref). The leading CAD app reloads the
 space each time you open the host.
 
 Name the file with `d.xref`, place it with `d.insert` and
-[pass the drawing to the preview](#the-preview).
+[give the drawing to the preview](#the-preview). Here a base plan is drawn once for all the sheets,
+and kept in a file of its own.
 
-```ts
-import { writeFileSync } from "node:fs";
-import { createDrawing, toDWG, toSVG } from "tsdraft";
+```blood
+// base.blood
+pub fn base() -> DrawingBuilder {
+    let b = create_drawing(units: "ft")
+    b.on("C-PROP", color: 2) { b => b.rect((0.0, 0.0), 75.0, 120.0) }
+    b.on("C-BLDG", color: 1) { b => b.rect((20.0, 30.0), 35.0, 50.0, id: "footprint") }
+    b
+}
 
-// Write the base plan once for all the sheets.
-const b = createDrawing({ units: "ft" });
-b.layer("C-PROP", { color: 2 }, () => b.rect([0, 0], 75, 120));
-b.layer("C-BLDG", { color: 1 }, () => b.rect([20, 30], 35, 50, { id: "footprint" }));
-const base = b.build();
-writeFileSync("base.dwg", toDWG(base));
+pub fn drawing() -> DrawingBuilder fails { DrawingError } { base() }
+```
 
-// Place the base under the notes and save the sheet beside it.
-const d = createDrawing({ units: "ft" });
-d.xref("BASE", "base.dwg");
-d.layer("X-BASE", { color: 8 }, () => d.insert("BASE", [0, 0], { id: "base" }));
-d.layer("C-ANNO", { color: 7 }, () => d.text([20, 85], "PROPOSED HOUSE", { height: 2 }));
-const sheet = d.build();
+The sheet places the base under its notes. `tsdraft render base.blood --dwg base.dwg` writes the
+file it names. `xrefs()` gives the same drawing to the pictures.
 
-writeFileSync("sheet.dwg", toDWG(sheet)); // stores the path and one insert
-toSVG(sheet, { xrefs: { BASE: base } }); // draws the base under the notes
+```blood
+// sheet.blood
+// include base.blood
+
+pub fn xrefs() -> ModelReferences fails { DrawingError } {
+    let refs = ModelReferences.new()
+    refs.draw("BASE", base())?
+    refs
+}
+
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.xref("BASE", "base.dwg")
+    d.on("X-BASE", color: 8) { d => d.insert("BASE", (0.0, 0.0), id: "base") }
+    d.on("C-ANNO", color: 7) { d => d.text((20.0, 85.0), "PROPOSED HOUSE", height: 2.0) }
+    d
+}
 ```
 
 ## Referencing a file
@@ -37,16 +50,17 @@ filename.
 Resolve `path` from your drawing's folder. Keep the same relative locations when moving the files.
 The referenced file supplies the entities, base point and attribute definitions.
 
-### Reference a drawing produced by a script
+### Reference a drawing file of your own
 
-Write `toDWG(base)` directly to `base.dwg` and reference it with `d.xref("BASE", "base.dwg")`.
-If you use `toDXF`, open the DXF in CAD and save it as a DWG first.
+Write it with `tsdraft render base.blood --dwg base.dwg` and reference it with
+`d.xref("BASE", "base.dwg")`. An xref can't be a DXF. If you only have a DXF, open it in CAD and
+save it as a DWG first.
 
 The referenced DWG controls whether you can edit it in place from the host.
 
 | Source                 | `XEDIT` in the DWG                | `-REFEDIT` in the host                 |
 | ---------------------- | --------------------------------- | -------------------------------------- |
-| `toDWG`                | 0                                 | Reports that the xref is not editable. |
+| A DWG tsdraft wrote    | 0                                 | Reports that the xref is not editable. |
 | R2018 DXF saved as DWG | 0, from `$XEDIT` in the DXF       | Reports that the xref is not editable. |
 | R12 DXF saved as DWG   | 1, because the DXF omits `$XEDIT` | Allows in-place editing.               |
 
@@ -59,9 +73,11 @@ and save it.
 Suppose a sheet references a model, and the model references a survey. Decide who needs to see the
 survey.
 
-```ts
-d.xref("SURVEY", "survey.dwg"); // an overlay
-d.xref("BASE", "base.dwg", { attach: true }); // an attachment
+```blood
+d.xref("SURVEY", "survey.dwg") // an overlay
+d.xref("BASE", "base.dwg", attach: true) // an attachment
+d.insert("SURVEY", (0.0, 0.0))
+d.insert("BASE", (0.0, 0.0))
 ```
 
 | Choice on the model | In the model | On the sheet              |
@@ -76,11 +92,11 @@ Only model space comes through. The referenced file keeps its own layouts.
 
 ## Placing an xref
 
-Use `d.insert(name, at, options)` on the current layer with `scale`, `rotation` and `id` as for a
+Use `d.insert(name, at, ...)` on the current layer with `scale`, `rotation` and `id` as for a
 block. An xref insert cannot set `attributes`.
 
 Place the reference in model space, a block or a layout as many times as needed. **Place it at
-least once.** The leading CAD app purges unplaced references on open and `lint` warns about them.
+least once.** The leading CAD app purges unplaced references on open, and a warning says so.
 A [border on a sheet](title-blocks.md) counts.
 
 ### Units
@@ -89,8 +105,9 @@ Write an explicit scale when units differ. The leading CAD app calculates a conv
 drafter attaches a file, then keeps the stored scale on later opens. Here the base uses feet and
 the sheet uses inches.
 
-```ts
-d.insert("BASE", [0, 0], { scale: 12 });
+```blood
+d.xref("PLAN", "plan.dwg")
+d.insert("PLAN", (0.0, 0.0), scale: 12.0)
 ```
 
 ## The path
@@ -105,7 +122,7 @@ d.insert("BASE", [0, 0], { scale: 12 });
 | Trailing dot       | Allowed immediately after `.dwg`                                                                      |
 | Long path          | Can exceed 260 characters. Keep the supplied path within 32,000.                                      |
 
-### If the builder or lint refuses a path
+### If a path is refused
 
 | Problem           | What to change                                                                                                            |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -128,14 +145,14 @@ valid path fails to load, see [A missing file](#a-missing-file).
 These rules apply when tsdraft writes a new drawing. An existing file can contain any path the
 leading CAD app accepted, including an absolute path on another drive.
 
-To change it, use `e.xref(name, { path })`. The editor writes the path as given. See [A new path for
-an xref](editing.md#a-new-path-for-an-xref).
+To change it, use `e.xref(name, path: ...)`. The editor writes the path as given. See
+[A new path for an xref](editing.md#a-new-path-for-an-xref).
 
 ## A missing file
 
-**Check the actual file that loaded.** `lint` cannot inspect the filesystem. When the named path
-fails, the leading CAD app tries the same filename beside the drawing. It can report a successful
-load from there without showing where it looked.
+**Check the actual file that loaded.** The checks of a drawing don't look at its files. When the
+named path fails, the leading CAD app tries the same filename beside the drawing. It can report a
+successful load from there without showing where it looked.
 
 1. Check the folder named in the path.
 2. Look for a stray file beside the drawing. For example, a missing `gone\base.dwg` can silently
@@ -172,7 +189,7 @@ The leading CAD app applies the same layer rules to xref inserts and block inser
 
 ## Handles
 
-Use `blockHandle(name)` for the xref's block record and `idHandle(id)` for an insert with an id. See
+The xref's block record has a handle from its name, and an insert with an id one from the id. See
 [Handles](blocks.md#handles).
 
 With an xref, the drawing's `$HANDSEED` is `20000000000000`.
@@ -182,16 +199,14 @@ With an xref, the drawing's `$HANDSEED` is `20000000000000`.
 Two drawings can overlay each other because the app stops at each direct overlay. Two mutual
 attachments form a cycle. The app reports it and stops before loading the same drawing again.
 
-Provide the [nested drawings](#nested-xrefs) to `lint` to catch cycles. One drawing alone cannot
+Provide the [nested drawings](#nested-xrefs) to catch cycles. One drawing alone cannot
 establish a cycle across files.
 
 ## The preview
 
-Supply the referenced drawing to `toSVG`. The function opens no files.
-
-```ts
-toSVG(sheet, { xrefs: { BASE: base } });
-```
+Write `xrefs()` beside `drawing()` to give the drawings that the pictures show, as in the sheet
+above. Without it, `tsdraft render --xref BASE=base.dwg` takes one from a file, and
+`--project-xrefs` finds them all from their paths.
 
 Each insert produces a `<g data-entity data-layer data-block data-xref>` group with the path in
 `data-xref`. The group places the supplied model space at the insert using the layer rules above.
@@ -203,13 +218,14 @@ Each insert produces a `<g data-entity data-layer data-block data-xref>` group w
 
 ### Nested xrefs
 
-Give a drawing as `{ drawing, xrefs }` to draw what it attaches, with the drawings its own xrefs
-stand for, and so on down:
+To draw what a drawing attaches, give the drawings its own xrefs stand for as a third argument, and
+so on down.
 
-```ts
-toSVG(sheet, {
-  xrefs: { MODEL: { drawing: model, xrefs: { BASE: base, SURVEY: survey } } },
-});
+```blood
+let inside = ModelReferences.new()
+inside.draw("SURVEY", create_drawing(units: "ft"))?
+let refs = ModelReferences.new()
+refs.draw("MODEL", create_drawing(units: "ft"), inside)?
 ```
 
 An attachment appears inside the model group at its inserted position. Layer names use the
@@ -221,31 +237,15 @@ supplied.
 | Condition                                                 | Result                                  |
 | --------------------------------------------------------- | --------------------------------------- |
 | Drawing already in the chain, including the host          | Stop before drawing it again.           |
-| Nested chain reaches `XREF_DEPTH`                         | Draw at most 16 levels down.            |
+| Nested chain is 16 deep                                   | Draw at most 16 levels down.            |
 | More than 4,096 supplied names inside referenced drawings | Draw only the host's direct references. |
 
 #### Find a reference that was skipped
 
-- `lint(sheet, { xrefs })` warns about omitted drawings and gives a chain such as
-  `Xref "MODEL" > "SURVEY"`. `xref` holds its first name. Lint each supplied drawing separately.
-- `drawnXrefs(sheet, xrefs)` returns just the references drawn, in the same form.
-- `findXref(drawing, name)` returns the reference placed by the named insert.
-- `toPDF` takes the same `xrefs`. `inspectText` checks direct references only.
+The report warns about omitted drawings and gives a chain such as `Xref "MODEL" > "SURVEY"`. `xref`
+holds its first name. In `drawing.xrefs`, look for `shown: true`, the supplied drawing's `units` and
+its own `xrefs`.
 
-### Export references for the CLI
-
-In a drawing file for the `tsdraft` command, export the drawings beside the default export:
-
-```ts
-import base from "./base.ts";
-
-export const xrefs = { BASE: base };
-export default d.build();
-```
-
-Use `{ drawing, xrefs }` here too for nested attachments. In `drawing.xrefs`, look for
-`shown: true`, the supplied drawing's `units` and its own `xrefs`.
-
-**`shown` confirms the picture only.** For TypeScript drawings, the CLI trusts your export without
-comparing it with the file on disk. It lints each drawn reference at every depth and reports and
+**`shown` confirms the picture only.** The command trusts your `xrefs()` without
+comparing it with the file on disk. It checks each drawn reference at every depth and reports and
 omits drawings with errors. See [The tsdraft command](command.md).

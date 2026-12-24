@@ -1,0 +1,466 @@
+// Every problem of a standard whose own fields are sound, in the order the reference finds them:
+// its parent, the entries the two make together, and what each refers to. The resolver stops at
+// its first problem, so this runs only once it has refused a standard.
+namespace tsdraft
+
+priv struct ScEntry {
+    priv name: str
+    priv value: str
+    priv path: str
+    /// Whether the entry is the parent's own, unchanged.
+    priv kept: bool = false
+    priv gone: bool = false
+}
+
+priv struct ScOwner {
+    priv name: str
+    priv json: str
+    priv owner: str
+}
+
+priv struct ScTables {
+    priv entries: Map<str,Vec<ScEntry>> = Map.new()
+    priv index: Map<str,u64> = Map.new()
+    priv problems: StandardProblems = StandardProblems {}
+    priv units: str = "in"
+    priv one: bool = true
+    priv minimum: f64 = 0.0
+}
+
+priv const SC_SECTIONS: [str; 10] = ["disciplines","pens","linetypes","layers","textRoles","scales",
+    "dimensionStyles","leaderStyles","titleBlocks","sheetFormats"]
+
+priv fn sc_word(section: str) -> str {
+    match section {
+        "disciplines" => "discipline", "pens" => "pen", "linetypes" => "linetype", "layers" => "layer",
+        "textRoles" => "text role", "scales" => "scale", "dimensionStyles" => "dimension style",
+        "leaderStyles" => "leader style", "titleBlocks" => "title block", _ => "sheet format"
+    }
+}
+
+// The entries of a field that may be missing.
+priv fn sc_members(n: std.json.DocNode, field: str) -> Vec<ModelMember> {
+    if n.get(field) is .Some(map) { model_members(map) } else { [] }
+}
+
+priv fn sc_capital(text: str) -> str {
+    if text.is_empty() { return "" }
+    let head = std.text.from_scalar(std.text.ascii_upper(text.byte(0)).to_u32())
+    let rest = text[1..text.len()].clone()
+    "$head$rest"
+}
+
+priv fn sc_missing(section: str, name: str, owner: str = "") -> str {
+    let word = sc_word(section)
+    let parents = if owner.is_empty() { "" } else { ", which the parent's ${sc_word(owner)} names," }
+    let more = if section == "linetypes" { " or Continuous" } else { "" }
+    "${sc_capital(word)} ${std.json.encode(name)}$parents is not a $word of the standard. Add it to $section, or name one of its ${word}s$more"
+}
+
+priv fn sc_refer(mut t: ScTables, section: str, name: str, path: str, owner: str = "") {
+    if section == "linetypes" && standard_key(section,name) == "continuous" { return }
+    if sc_find(t,section,name).is_none() { standard_add(mut t.problems,path,sc_missing(section,name,owner)) }
+}
+
+priv fn sc_find(t: ScTables, section: str, name: str) -> Option<u64> {
+    let i = t.index.lookup("$section/${standard_key(section,name)}") ?? return .None
+    let list = t.entries.get_view(section) ?? return .None
+    if list[i].gone { .None } else { .Some(i) }
+}
+
+priv fn sc_value(t: ScTables, section: str, name: str) -> Option<str> {
+    let i = sc_find(t,section,name) ?? return .None
+    let list = t.entries.get_view(section) ?? return .None
+    .Some(list[i].value.clone())
+}
+
+priv fn sc_list(t: ScTables, section: str) -> Vec<ScEntry> {
+    let out: Vec<ScEntry> = []
+    if t.entries.get_view(section) is .Some(list) {
+        for i in 0..list.len() { if !list[i].gone { out.push(list[i].clone()) } }
+    }
+    move out
+}
+
+// The fields of an entry that name another, in the reference's order.
+priv fn sc_references(mut t: ScTables, section: str, n: std.json.DocNode, path: str, kept: bool) {
+    let fields: Vec<str> = match section {
+        "layers" => ["linetype","pen","discipline"],
+        "textRoles" | "scales" => ["discipline"],
+        "dimensionStyles" | "leaderStyles" => ["role","discipline"],
+        "titleBlocks" => ["layer"],
+        "sheetFormats" => ["titleBlock","discipline"],
+        _ => []
+    }
+    for field in fields {
+        if n.get(field) is .Some(v) {
+            if v.as_str() is .Some(name) {
+                sc_refer(mut t,standard_target(field),name,"$path.$field",if kept { section } else { "" })
+            }
+        }
+    }
+}
+
+priv const SC_ONE_DRAWING: str = "byDiscipline holds only under sheetFiles \"sheet-per-file\", where each discipline's model is a drawing of its own. In one drawing a name has one set of properties, so give each discipline's entry a name of its own"
+priv const SC_OF_ONE: str = "An entry of one discipline has one set of fields. byDiscipline is for an entry that every discipline shares"
+
+priv fn sc_by_discipline(mut t: ScTables, section: str, n: std.json.DocNode, path: str, kept: bool) {
+    let .Some(by) = n.get("byDiscipline") else { return }
+    let where = "$path.byDiscipline"
+    if t.one { standard_add(mut t.problems,where,SC_ONE_DRAWING) }
+    if n.get("discipline").is_some() { standard_add(mut t.problems,where,SC_OF_ONE) }
+    for m in model_members(by) {
+        let cursor = m.cursor
+        let f = cursor.next(by) ?? continue
+        let at = "$where[${std.json.encode(m.key)}]"
+        sc_refer(mut t,"disciplines",m.key,at,if kept { section } else { "" })
+        sc_references(mut t,section,f.value,at,kept)
+        if section == "textRoles" && (f.value.get("height").is_some() || f.value.get("minTextHeight").is_some()) {
+            sc_role_height(mut t,f.value,n,at)
+        }
+    }
+}
+
+priv fn sc_role_height(mut t: ScTables, n: std.json.DocNode, base: std.json.DocNode, path: str) {
+    let own = n.get("minTextHeight")
+    if own.is_none() { own = base.get("minTextHeight") }
+    let minimum = if own is .Some(v) { v.as_f64() ?? t.minimum } else { t.minimum }
+    let given = if n.get("height") is .Some(v) { v } else { base.get("height") ?? return }
+    let height = given.as_f64() ?? return
+    if lint_written(height) < lint_written(minimum) {
+        let owner = if own.is_none() { "standard" } else { "role" }
+        standard_add(mut t.problems,"$path.height","A text role's height, ${model_number(height)}, is below the $owner's minTextHeight, ${model_number(minimum)}")
+    }
+}
+
+// An entry with its defaults, and the drawings it holds or names.
+priv fn sc_drawing(mut t: ScTables, n: std.json.DocNode, path: str, files: std.json.DocNode) -> Option<str> {
+    let json = standard_raw(n)
+    if n.as_str() is .Some(name) {
+        if name == STANDARD_PLAIN_SPECIFIER { return .Some(STANDARD_PLAIN.clone()) }
+        let .Some(given) = files.get(name) else {
+            let shown = std.json.encode(name)
+            standard_add(mut t.problems,path,"$shown is not in options.files. The library reads no file: pass the value JSON.parse gives for it as files[$shown]")
+            return .None
+        }
+        json = if given.is_str() { given.as_str() ?? "" } else { standard_raw(given) }
+    }
+    let doc = model_document(json,false) catch {
+        ModelError { problems, .. } => { for p in problems { standard_add(mut t.problems,path,p) }; return .None }
+    }
+    let (report,_) = lint_input_version(doc,false)
+    let sound = true
+    for d in report.diagnostics {
+        if d.severity != "error" { continue }
+        sound = false
+        standard_add(mut t.problems,if d.item is .Some(item) { "$path.$item" } else { "$path" },d.message)
+    }
+    if sound { .Some(move json) } else { .None }
+}
+
+priv fn sc_defaults(mut t: ScTables, n: std.json.DocNode, spec: std.json.DocNode, path: str, files: std.json.DocNode) -> str {
+    let out = DxJson {}
+    let fields = cad_field(spec,"fields")
+    let it = fields.fields()
+    while it.next(fields) is .Some(f) {
+        let name = f.key_str()
+        if n.get(name) is .Some(own) {
+            if cad_str(f.value,"kind") == "drawing" {
+                if sc_drawing(mut t,own,"$path.$name",files) is .Some(json) { out.put(name,json) }
+            } else { out.put(name,standard_raw(own)) }
+        } else if f.value.get("default") is .Some(value) { out.put(name,standard_raw(value)) }
+    }
+    out.json()
+}
+
+priv fn sc_merge(mut t: ScTables, section: str, parent: std.json.DocNode, child: std.json.DocNode,
+    spec: std.json.DocNode, files: std.json.DocNode, extends: bool) {
+    let list: Vec<ScEntry> = []
+    let own = cad_field(parent,section)
+    for m in sc_members(parent,section) {
+        let cursor = m.cursor
+        let f = cursor.next(own) ?? continue
+        t.index.insert("$section/${standard_key(section,m.key)}",list.len())
+        list.push(ScEntry { name:m.key.clone(),value:standard_raw(f.value),path:"$section[\"${m.key}\"]",kept:true })
+    }
+    let given = cad_field(child,section)
+    for m in sc_members(child,section) {
+        let cursor = m.cursor
+        let f = cursor.next(given) ?? continue
+        let key = "$section/${standard_key(section,m.key)}"
+        let path = "$section[${std.json.encode(m.key)}]"
+        let old = t.index.lookup(key)
+        if f.value.is_null() {
+            if old is .Some(i) { list[i].gone = true; let _ = t.index.remove(key) }
+            else {
+                let why = if extends { "the parent has no ${sc_word(section)} of this name" } else { "the standard extends nothing" }
+                standard_add(mut t.problems,path,"null removes the parent's entry of this name, and $why")
+            }
+            continue
+        }
+        let value = sc_defaults(mut t,f.value,spec,path,files)
+        if old is .Some(i) { list[i].value = move value; list[i].kept = false }
+        else {
+            t.index.insert(key,list.len())
+            list.push(ScEntry { name:m.key.clone(),value:move value,path:"$section[\"${m.key}\"]" })
+        }
+    }
+    t.entries.insert(section.clone(),move list)
+}
+
+@derive(Copy)
+priv struct ScName {
+    priv style: u64
+    /// The place of the scale plus one, or 0 for the style alone.
+    priv scale: u64
+}
+
+priv struct ScNames {
+    priv styles: Vec<str> = []
+    priv scales: Vec<str> = []
+    priv what: str
+}
+
+priv fn sc_named(n: ScNames, at: ScName) -> str {
+    let scale = if at.scale == 0 { "" } else { " at the scale ${std.json.encode(n.scales[at.scale-1])}" }
+    "the ${n.what} ${std.json.encode(n.styles[at.style])}$scale"
+}
+
+priv fn sc_splits(key: str) -> Vec<(str,str)> {
+    let out: Vec<(str,str)> = []
+    for i in 0..key.len() {
+        if key.byte(i) == '-' { out.push((key[0..i].clone(),key[i+1..key.len()].clone())) }
+    }
+    move out
+}
+
+priv fn sc_audit(name: str) -> str { standard_name(name).audit.clone() }
+
+// Two generated names, STYLE or STYLE-SCALE, that come to one: each with the earlier of the two.
+priv fn sc_shared(n: ScNames, renamed: std.Set<str>) -> Vec<(ScName,ScName)> {
+    let style_keys: Vec<str> = []
+    for id in n.styles { style_keys.push(sc_audit(id.ascii_upper_str())) }
+    let scale_keys: Vec<str> = []
+    for id in n.scales { scale_keys.push(sc_audit(id)) }
+    let style_at: Map<str,u64> = Map.new()
+    for i in 0..style_keys.len() { style_at.insert(style_keys[i].clone(),i) }
+    let scale_at: Map<str,u64> = Map.new()
+    for i in 0..scale_keys.len() { scale_at.insert(scale_keys[i].clone(),i) }
+    let names: Vec<ScName> = []
+    for i in 0..style_keys.len() {
+        for (head,tail) in sc_splits(style_keys[i]) {
+            if style_at.lookup(head) is .Some(style) && scale_at.lookup(tail) is .Some(scale) {
+                names.push(ScName { style:i,scale:0 })
+                names.push(ScName { style,scale:scale+1 })
+            }
+        }
+    }
+    let parts: Map<str,Vec<(u64,u64)>> = Map.new()
+    for i in 0..scale_keys.len() {
+        for (head,tail) in sc_splits(scale_keys[i]) {
+            if scale_at.lookup(tail) is .Some(rest) {
+                let found = parts.remove(head) ?? []
+                found.push((i,rest))
+                parts.insert(head.clone(),move found)
+            }
+        }
+    }
+    for i in 0..style_keys.len() {
+        for (head,part) in sc_splits(style_keys[i]) {
+            let style = style_at.lookup(head) ?? continue
+            if parts.get_view(part) is .Some(found) {
+                for j in 0..found.len() {
+                    let (scale,rest) = found[j]
+                    if names.len() > 1000000 { break }
+                    names.push(ScName { style,scale:scale+1 })
+                    names.push(ScName { style:i,scale:rest+1 })
+                }
+            }
+        }
+    }
+    names.sort_by() { a, b => if a.style != b.style { std.Ord.cmp(a.style,b.style) } else { std.Ord.cmp(a.scale,b.scale) } }
+    let first: Map<str,u64> = Map.new()
+    let out: Vec<(ScName,ScName)> = []
+    for i in 0..names.len() {
+        let at = names[i]
+        if i > 0 && names[i-1].style == at.style && names[i-1].scale == at.scale { continue }
+        if renamed.contains("${at.style}/${at.scale}") { continue }
+        let key = if at.scale == 0 { style_keys[at.style].clone() } else { "${style_keys[at.style]}-${scale_keys[at.scale-1]}" }
+        if first.lookup(key) is .Some(j) { out.push((at,names[j])) } else { first.insert(move key,i) }
+    }
+    move out
+}
+
+priv fn sc_dimension_styles(mut t: ScTables) fails { DrawingError } {
+    let styles = sc_list(t,"dimensionStyles")
+    let n = ScNames { what:"dimension style" }
+    for e in styles { n.styles.push(e.name.clone()) }
+    for e in sc_list(t,"scales") { n.scales.push(e.name.clone()) }
+    let scale_at: Map<str,u64> = Map.new()
+    for i in 0..n.scales.len() { scale_at.insert(standard_key("scales",n.scales[i]),i) }
+    let renamed: std.Set<str> = std.Set.new()
+    // Each name the document gives: the style, the scale, the name and where it is written.
+    let own: Vec<(ScName,str,str)> = []
+    for i in 0..styles.len() {
+        let doc = read_json(styles[i].value)?
+        let root = doc.root()
+        if root.get("layoutName") is .Some(v) {
+            let _ = renamed.insert("$i/0")
+            own.push((ScName { style:i,scale:0 },v.as_str() ?? "","${styles[i].path}.layoutName"))
+        }
+        let names = cad_field(root,"scaleNames")
+        for m in sc_members(root,"scaleNames") {
+            let cursor = m.cursor
+            let f = cursor.next(names) ?? continue
+            let at = scale_at.lookup(standard_key("scales",m.key)) ?? continue
+            let _ = renamed.insert("$i/${at+1}")
+            own.push((ScName { style:i,scale:at+1 },f.value.as_str() ?? "","${styles[i].path}.scaleNames[${std.json.encode(m.key)}]"))
+        }
+    }
+    let shared = sc_shared(n,renamed)
+    for i in 0..styles.len() {
+        let e = styles[i].clone()
+        let doc = read_json(e.value)?
+        let root = doc.root()
+        sc_references(mut t,"dimensionStyles",root,e.path,e.kept)
+        sc_by_discipline(mut t,"dimensionStyles",root,e.path,e.kept)
+        for m in sc_members(root,"scaleNames") { sc_refer(mut t,"scales",m.key,"${e.path}.scaleNames[${std.json.encode(m.key)}]") }
+        for (name,other) in shared {
+            if name.style != i { continue }
+            standard_add(mut t.problems,e.path,"${sc_capital(sc_named(n,name))} and ${sc_named(n,other)} have names that the leading CAD app takes for one dimension style. Rename the style or the scale")
+        }
+    }
+    let style_keys: Map<str,u64> = Map.new()
+    for i in 0..n.styles.len() { style_keys.insert(sc_audit(n.styles[i].ascii_upper_str()),i) }
+    let scale_keys: Map<str,u64> = Map.new()
+    for i in 0..n.scales.len() { scale_keys.insert(sc_audit(n.scales[i]),i) }
+    let given: Map<str,ScName> = Map.new()
+    for (at,name,path) in own {
+        let key = sc_audit(name)
+        let other = given.lookup(key)
+        if other.is_none() && style_keys.lookup(key) is .Some(style) && !renamed.contains("$style/0") {
+            other = .Some(ScName { style,scale:0 })
+        }
+        for (head,tail) in sc_splits(key) {
+            if other.is_some() { break }
+            if style_keys.lookup(head) is .Some(style) && scale_keys.lookup(tail) is .Some(scale) && !renamed.contains("$style/${scale+1}") {
+                other = .Some(ScName { style,scale:scale+1 })
+            }
+        }
+        if other is .Some(o) {
+            standard_add(mut t.problems,path,"${sc_capital(sc_named(n,at))} and ${sc_named(n,o)} have names that the leading CAD app takes for one dimension style, ${std.json.encode(name)}. Give one another name")
+        } else { given.insert(move key,at) }
+    }
+}
+
+priv fn sc_leader_styles(mut t: ScTables) fails { DrawingError } {
+    let styles = sc_list(t,"leaderStyles")
+    let n = ScNames { what:"leader style" }
+    for e in styles { n.styles.push(e.name.clone()) }
+    for e in sc_list(t,"scales") { n.scales.push(e.name.clone()) }
+    let shared = sc_shared(n,std.Set.new())
+    for i in 0..styles.len() {
+        let e = styles[i].clone()
+        let doc = read_json(e.value)?
+        sc_references(mut t,"leaderStyles",doc.root(),e.path,e.kept)
+        sc_by_discipline(mut t,"leaderStyles",doc.root(),e.path,e.kept)
+        for (name,other) in shared {
+            if name.style != i { continue }
+            standard_add(mut t.problems,e.path,"${sc_capital(sc_named(n,name))} and ${sc_named(n,other)} have names that the leading CAD app takes for one leader style. Rename the style or the scale")
+        }
+    }
+}
+
+// The parent's id, version and chain, where the standard is one of them.
+priv fn sc_loops(parent: std.json.DocNode, id: str, version: str) -> bool {
+    if cad_str(parent,"id") == id && cad_str(parent,"version") == version { return true }
+    let chain = cad_field(parent,"chain")
+    let it = chain.elems()
+    while it.next(chain) is .Some(link) {
+        if cad_str(link,"id") == id && cad_str(link,"version") == version { return true }
+    }
+    false
+}
+
+priv fn sc_default(mut t: ScTables, doc: std.json.DocNode, parent: std.json.DocNode, field: str) {
+    let section = standard_target(field)
+    let given = doc.get(field) ?? parent.get(field) ?? return
+    let name = given.as_str() ?? return
+    if sc_find(t,section,name).is_some() { return }
+    let word = sc_word(section)
+    standard_add(mut t.problems,field,if doc.get(field).is_some() { sc_missing(section,name) }
+        else { "${sc_capital(word)} ${std.json.encode(name)}, the parent's $field, is not a $word of the standard. Set $field to one of its ${word}s" })
+}
+
+/// Why the library refuses a standard, or what the resolver said where this finds nothing.
+priv fn standard_refusal(document: std.json.DocNode, files: std.json.DocNode, first: str) -> str fails { DrawingError } {
+    let schema = standard_parse(STANDARD_SCHEMA)?
+    let shape = StandardProblems { update:standard_update(document) }
+    standard_explain(document,schema.root(),"","The standard",false,mut shape)
+    if !shape.complete { return first.clone() }
+    if shape.count > 0 { return standard_problem_message(shape) }
+    let t = ScTables {}
+    let empty = standard_parse("{}")?
+    let base = "{}"
+    if document.get("extends") is .Some(value) {
+        if value.as_str() is .Some(name) && name != STANDARD_SPECIFIER && files.get(name).is_none() {
+            let shown = std.json.encode(name)
+            standard_add(mut t.problems,"extends","$shown is not in options.files. The library reads no file: pass the standard it names as files[$shown]")
+            return standard_problem_message(t.problems)
+        }
+        base = standard_parent(document,files,empty.root(),schema.root()) catch {
+            DrawingError { .. } => {
+                standard_add(mut t.problems,"extends","The parent is not a standard: give extends a Standard that defineStandard made, unchanged, or a string that options.files gives one for")
+                return standard_problem_message(t.problems)
+            }
+        }
+    }
+    let above = standard_parse(base)?
+    let parent = above.root()
+    let extends = document.get("extends").is_some()
+    if extends && sc_loops(parent,cad_str(document,"id"),cad_str(document,"version")) {
+        standard_add(mut t.problems,"extends","The standard ${rp_raw(document,"id")} version ${rp_raw(document,"version")} extends itself")
+        return standard_problem_message(t.problems)
+    }
+    let own = cad_str(document,"paperUnits")
+    t.units = if extends { cad_str(parent,"paperUnits") } else { own.clone() }
+    if extends && !own.is_empty() && own != t.units {
+        standard_add(mut t.problems,"paperUnits","A standard keeps its parent's paperUnits, ${std.json.encode(t.units)}")
+    }
+    let fields = cad_field(schema.root(),"fields")
+    for section in SC_SECTIONS {
+        sc_merge(mut t,section,parent,document,cad_field(cad_field(fields,section),"element"),files,extends)
+    }
+    let sheets = document.get("sheetFiles") ?? parent.get("sheetFiles") ?? cad_field(cad_field(fields,"sheetFiles"),"default")
+    t.one = (sheets.as_str() ?? "") == "one-drawing"
+    t.minimum = cad_num(document,"minTextHeight",cad_num(parent,"minTextHeight"))
+    for field in ["defaultSheetFormat","defaultDimensionStyle","defaultLeaderStyle"] { sc_default(mut t,document,parent,field) }
+    for section in ["layers","linetypes"] {
+        let seen: Map<str,str> = Map.new()
+        for e in sc_list(t,section) {
+            let key = sc_audit(e.name)
+            if seen.lookup(key) is .Some(other) {
+                if standard_key(section,other) != standard_key(section,e.name) {
+                    let what = sc_word(section)
+                    standard_add(mut t.problems,"$section[${std.json.encode(e.name)}]","The leading CAD app keeps this $what and ${std.json.encode(other)} as two ${what}s, but its AUDIT reports them as one duplicate name")
+                    continue
+                }
+            }
+            seen.insert(move key,e.name.clone())
+        }
+    }
+    for section in ["layers","textRoles","scales"] {
+        for e in sc_list(t,section) {
+            let doc = read_json(e.value)?
+            if section == "textRoles" { sc_role_height(mut t,doc.root(),empty.root(),e.path) }
+            sc_references(mut t,section,doc.root(),e.path,e.kept)
+            if section != "scales" { sc_by_discipline(mut t,section,doc.root(),e.path,e.kept) }
+        }
+    }
+    sc_dimension_styles(mut t)?
+    sc_leader_styles(mut t)?
+    sc_title_blocks(mut t)?
+    sc_sheet_formats(mut t)?
+    if t.problems.count == 0 { return first.clone() }
+    standard_problem_message(t.problems)
+}

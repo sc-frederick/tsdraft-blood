@@ -4,94 +4,95 @@
 [`--in-place`](#writing-into-the-firms-file---in-place) to replace the source and save a backup. A
 SHA-256 check ensures edits apply only to the bytes you reviewed.
 
-**DXF and DWG.** The npm package saves edits of a DXF or a DWG of the 2018 format. It
-[reads and previews DWG files](reading.md#dwg) of 2000 through 2018. In code, `editDXF` and
-`editDWG` make the copy that `tsdraft write` makes.
+**DXF and DWG.** An edit can change a DXF or a DWG of the 2018 format. tsdraft
+[reads and previews DWG files](reading.md#dwg) of 2000 through 2018.
 
 ## Choose an operation
 
-| Goal                                | Start with                                                                                                                            |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Remove, move, scale or turn objects | [`e.erase(...handles)` or `e.move(handles, transform)`](#erase-and-move)                                                              |
-| Repeat or reflect a detail          | [`e.copy(handles, transform)`](#copy) or [`e.mirror(handles, line)`](#mirror)                                                         |
-| Reshape a boundary                  | [`e.stretch(handles, { window, by })` or `e.vertices(handle, { points, bulges })`](#stretch-and-vertices)                             |
-| Change a label, pen, layer or view  | [`e.change(handle, changes)`, `e.layer(name, changes)` or `e.viewport(handle, changes)`](#change-a-text-a-pen-a-layer-and-a-viewport) |
-| Relink a file                       | [`e.xref(name, { path })`](#a-new-path-for-an-xref)                                                                                   |
-| Add geometry or labels              | [`e.model(draw)` or `e.layout(name, draw)`](#additions)                                                                               |
-| Extend a schedule                   | [`e.row(schedule, row)`](#a-row-added-to-a-schedule)                                                                                  |
-| Mark a revision                     | [`e.revision(record)`, `e.cloud(around, options)` or `e.delta(at, options)`](#a-revision-clouds-a-delta-and-a-row)                    |
+| Goal                                | Start with                                                                                      |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Remove, move, scale or turn objects | [`e.erase`, `e.translate` or `e.transform`](#erase-and-move)                                    |
+| Repeat or reflect a detail          | [`e.duplicate`](#copy) or [`e.mirror`](#mirror)                                                 |
+| Reshape a boundary                  | [`e.stretch` or `e.vertices`](#stretch-and-vertices)                                            |
+| Change a label, pen, layer or view  | [`e.change`, `e.layer` or `e.viewport`](#change-a-text-a-pen-a-layer-and-a-viewport)            |
+| Relink a file                       | [`e.xref`](#a-new-path-for-an-xref)                                                             |
+| Add geometry or labels              | [`e.model` or `e.layout`, then `e.append`](#additions)                                          |
+| Extend a schedule                   | [`e.row`](#a-row-added-to-a-schedule)                                                           |
+| Mark a revision                     | [`e.revision`, `e.cloud`, `e.delta` and `e.revision_row`](#a-revision-clouds-a-delta-and-a-row) |
 
 Start with [an edit file](#the-edit-file), [preview the result](#the-preview), then
 [write and check the copy](#tsdraft-write).
 
 ## The edit file
 
-Save a TypeScript module that exports `editDrawing`'s result. **Replace `9c1f…` in these examples
-with the full `DrawingRead.sha256` of your source.** Use
-[a geometry read](reading.md#the-read-model) for handles.
+An edit file has two functions. `source()` names the file to change and `edit()` changes it.
+**Replace `9c1f…` in these examples with the hash that `sha256sum` prints for your file.**
+[`tsdraft shows`](reading.md#what-a-sheet-shows) and [a geometry read](reading.md#the-read-model)
+give the handles.
 
-```ts
-// rev-1.edit.ts
-import { editDrawing } from "tsdraft";
+A handle is text, and a point in an edit is `xy(x, y)`. Each call on `e` can fail, so it ends in
+`?`.
 
-export default editDrawing({
-  file: "../1_Model/FLOOR PLAN.dxf",
-  sha256: "9c1f…", // the file's, as `DrawingRead.sha256` gives it
-  name: "rev-1",
-});
+```blood
+// rev-1.blood
+pub fn source() -> EditSource {
+    EditSource {
+        file: "../1_Model/FLOOR PLAN.dxf",
+        sha256: "9c1f…", // what `sha256sum` prints for the file
+        name: "rev-1"
+    }
+}
+
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
+    e.erase(["436D8"])?
+}
 ```
 
-| Setting    | What to supply                                                       |
-| ---------- | -------------------------------------------------------------------- |
-| `file`     | Path relative to the edit file                                       |
-| `sha256`   | Hash of the original file bytes                                      |
-| `name`     | 1–64 letters, digits, `-` or `_`                                     |
-| `sheets`   | Paths from the edit file to sheets that show this model as an xref   |
-| `units`    | Drawing units if `$INSUNITS` is 0                                    |
-| `standard` | Standard for additions                                               |
-| `ratio`    | Plot ratio, 0.01–1,000,000, as for `fromPaper`. At 1" = 20' use 240. |
+| Field                 | What to supply                                                             |
+| --------------------- | -------------------------------------------------------------------------- |
+| `file`                | Path relative to the edit file                                             |
+| `sha256`              | Hash of the original file bytes                                            |
+| `name`                | 1–64 letters, digits, `-` or `_`                                           |
+| `sheets`              | Paths from the edit file to sheets that show this model as an xref         |
+| `layouts`, `areas`    | [The part of a large file](reading.md#reading-what-a-layout-shows) to read |
+| `units: .Some("ft")`  | Drawing units if `$INSUNITS` is 0                                          |
+| `standard: .Some(s)`  | [Standard](standard.md) for additions                                      |
+| `ratio: .Some(240.0)` | Plot ratio, 0.01–1,000,000. 240 is 1" = 20'.                               |
 
 With `ratio`, the render checks new or moved text and leaders for
 [1/32 in clearance on paper](text.md#clear-on-paper-under-a-plot-scale) from existing and edited
 content.
 
-### Write a repeatable edit
+### What `edit()` can take
 
-The second argument is a callback. It can run repeatedly, so produce the same edit without changing
-external state.
+- `edit(mut e: EditBuilder)` uses handles you already know.
+- `edit(mut e: EditBuilder, read: ReadDrawing)` also gets
+  [the source's geometry](reading.md#read-in-blood).
+- `edit(mut e: EditBuilder, read: ReadDrawing, xrefs: ReadReferences)` also gets the reads of the
+  files it attaches. Pass them to [`draw_callouts`](#callouts-placed-clear).
 
-- `(e) => { ... }` uses handles you already know.
-- `(e, read) => { ... }` gets the source geometry on first use.
-- `(e, read, xrefs) => { ... }` also gets the reference reads used for rendering. Pass them to
-  [`drawCallouts`](#callouts-placed-clear).
-
-### Pass an edit between processes
-
-`editDrawing` returns an `EditFile` with `{ source, build }`. Call `build(read, xrefs)` for a
-JSON-compatible `Edit` you can send with the file bytes.
-
-Use `checkEdit(value)` to list data problems as `checkDrawingRead` does for a read. The check is
-bounded on any value. `EDIT_FORMAT` is 0 and can change.
+Every render and write runs the file again, so make the same edit each time.
 
 ## Erase and move
 
-```ts
-export default editDrawing(
-  { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "rev-1" },
-  (e) => {
-    e.erase("436D8", "436D9");
-    e.move(["4360A", "4360C"], { by: [0, -14.25] });
-    e.move(["4361E"], { about: [1204, 880], rotate: 90, scale: 0.5 });
-  },
-);
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "rev-1" }
+}
+
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
+    e.erase(["436D8", "436D9"])?
+    e.translate(["4360A", "4360C"], xy(0.0, -14.25))?
+    e.transform(["4361E"], EditTransform { about: .Some(xy(1204.0, 880.0)), rotate: .Some(90.0), scale: .Some(0.5) })?
+}
 ```
 
 Handles are the hexadecimal strings from the read, in either case. The example removes two
-entities, shifts two down by 14.25 units and turns another 90° at half size around `[1204, 880]`.
+entities, shifts two down by 14.25 units and turns another 90° at half size around `(1204, 880)`.
 
 ### What erasing removes
 
-`e.erase(...handles)` removes owned records, including insert attributes, polyline vertices,
+`e.erase(handles)` removes owned records, including insert attributes, polyline vertices,
 extension dictionaries, image reactors and text fields. Dimension and table pictures survive if
 another record names their block.
 
@@ -102,6 +103,8 @@ Among unread objects, you can erase only an unplaceable or rejected `OLE2FRAME` 
 `unread`.
 
 ### How a move works
+
+`e.translate(handles, by)` moves. `e.transform(handles, EditTransform { ... })` can do all of these.
 
 1. Set `about` if you specify `scale` or `rotate`.
 2. Scale and turn counterclockwise in degrees around that point.
@@ -118,7 +121,7 @@ Among unread objects, you can erase only an unplaceable or rejected `OLE2FRAME` 
 
 ### Check before moving or erasing
 
-`lintEdit(edit, read)` returns diagnostics without throwing.
+A render or write gives these diagnostics, with the line of the call.
 
 | Diagnostic              | What to check                                                                                                     |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -140,30 +143,15 @@ erasing its associative dimension.
 The writer checks original records for unhandled references to erased objects, dynamic block
 definitions and duplicate handles.
 
-### Upright labels
-
-`uprightTurns(read, { viewport, twist })` finds upside-down model text and paragraphs in the
-viewport's file. It skips mirrored text, block text and attributes. For labels shown through an
-xref, it returns `[]`.
-
-1. Supply the viewport handle. Omit `twist` for the stored angle or pass the new angle in degrees.
-2. For each `{ handle, transform }`, call `e.move([handle], transform)` to rotate 180° about the box
-   center. Paragraphs use first-column width and layout height.
-
-Angles run counterclockwise from the sheet's +X axis. The function selects angles above 90° through
-270°. Within 1e-9° of either boundary, it turns downward text only.
-
-If two views conflict, choose which one should show the label upright.
-
 ## Copy
 
-```ts
+```blood
 // The sheet's design as it is, kept beside it before the client's revisions.
-e.copy(["4360A", "4360C", "4368F"], { by: [2400, 0] });
+e.duplicate(["4360A", "4360C", "4368F"], EditTransform { by: .Some(xy(2400.0, 0.0)) })?
 ```
 
-`e.copy` applies the [move transform](#how-a-move-works) and appends copies in the original space,
-here 2,400 units to the right. Copied inserts join their blocks' insert lists.
+`e.duplicate` applies the [move transform](#how-a-move-works) and appends copies in the original
+space, here 2,400 units to the right. Copied inserts join their blocks' insert lists.
 
 ### What a copy keeps
 
@@ -194,8 +182,7 @@ Start at `$HANDSEED`. Process statements, then handles in each statement, in the
 4. Allocate remaining records hidden from the read, including `SEQEND`, polyline vertices, owned
    dictionaries, `BLOCK` and `ENDBLK`.
 
-`editedRead` predicts both writers' handles. Its `header.handseed` follows visible allocations,
-while the file seed also accounts for hidden records. Handles cannot exceed `FFFFFFFFFFFFFFFF`.
+Handles cannot exceed `FFFFFFFFFFFFFFFF`.
 
 ### Fix a refused copy
 
@@ -218,39 +205,22 @@ against actual records.
 
 ## Mirror
 
-```ts
+```blood
 // The door at 4371C hung on its other side, then swung out of the room: its wall runs along X.
-e.mirror(
-  ["4371C"],
-  [
-    [1204.5, 880],
-    [1204.5, 881],
-  ],
-);
-e.mirror(
-  ["4372A"],
-  [
-    [1180, 902.25],
-    [1181, 902.25],
-  ],
-);
+e.mirror(["4371C"], (xy(1204.5, 880.0), xy(1204.5, 881.0)))?
+e.mirror(["4372A"], (xy(1180.0, 902.25), xy(1181.0, 902.25)))?
 // A plan's restroom drawn again as its mirror beside it, the source kept.
-e.copy(["4380B", "4380C", "4380D"], {
-  mirror: [
-    [1300, 0],
-    [1300, 1],
-  ],
-});
+e.duplicate(["4380B", "4380C", "4380D"], EditTransform { mirror: .Some((xy(1300.0, 0.0), xy(1300.0, 1.0))) })?
 ```
 
 Pick two distinct points on the mirror line. The first two calls reverse doors in place. The last
 keeps the restroom and adds a reflected copy.
 
-| Intent                                               | Call                                                        |
-| ---------------------------------------------------- | ----------------------------------------------------------- |
-| Keep the handles, including insert attribute handles | `e.mirror(handles, line)` or a move with `{ mirror: line }` |
-| Keep both versions                                   | `e.copy(handles, { mirror: line })`                         |
-| Translate after reflection                           | Include `by`. Omit `about`, `rotate` and `scale`.           |
+| Intent                                               | Call                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------- |
+| Keep the handles, including insert attribute handles | `e.mirror(handles, (a, b))`                                               |
+| Keep both versions                                   | `e.duplicate(handles, EditTransform { mirror: .Some((a, b)) })`           |
+| Translate after reflection                           | `e.transform` with `mirror` and `by`. Omit `about`, `rotate` and `scale`. |
 
 This matches `MIRROR` with `MIRRTEXT` 0. The edit refuses nearly identical endpoints.
 
@@ -272,8 +242,8 @@ Otherwise reflect over the baseline.
 
 ### Check reflected text
 
-`FONTS` provides widths along the baseline. Only SHX also gives vertical ink placement here.
-TrueType estimates stay between baseline and capital top.
+[The measured fonts](text.md) provide widths along the baseline. Only SHX also gives vertical ink
+placement here. TrueType estimates stay between baseline and capital top.
 
 For `edit-mirror-text`, check for small shifts in text or attribute placement, especially TrueType
 across the baseline and unavailable fonts.
@@ -290,31 +260,19 @@ The ordinary move checks still apply. Writers also refuse annotative entities wi
 
 ## Stretch and vertices
 
-```ts
-e.stretch(["4361F", "4360A"], {
-  window: [
-    [82960, 156080],
-    [83660, 156100],
-  ],
-  by: [0, -14.25],
-});
-e.vertices("1035F0F", {
-  points: [
-    [24297, 98179.4],
-    [24297, 97720.5],
-    [23658.2, 97720.5],
-  ],
-});
+```blood
+e.stretch(["4361F", "4360A"], xy(82960.0, 156080.0), xy(83660.0, 156100.0), xy(0.0, -14.25))?
+e.vertices("1035F0F", [xy(24297.0, 98179.4), xy(24297.0, 97720.5), xy(23658.2, 97720.5)])?
 ```
 
 ### Move points in a crossing window
 
-`e.stretch(handles, { window, by })` acts only on the named entities. Define `window` by two
-opposite corners, including the edges. Here the selected points move down 14.25 units.
+`e.stretch(handles, a, b, by)` acts only on the named entities. `a` and `b` are opposite
+corners of the window, edges included. Here the selected points move down 14.25 units.
 
 | Selection                                           | Result                                                                                                                        |
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| All eligible points inside                          | The entity moves as with `e.move`, including a dimension's picture.                                                           |
+| All eligible points inside                          | The entity moves as with `e.translate`, including a dimension's picture.                                                      |
 | No points inside                                    | No change. Check `edit-stretch-unchanged`.                                                                                    |
 | Line, lightweight or 2D polyline, 2D solid or trace | Move each selected point. Preserve polyline widths. If one side endpoint moves, recalculate the bulge to preserve arc height. |
 | Arc with one end inside                             | Move that end and keep arc height. Trigonometric rounding at the edge counts as on the edge.                                  |
@@ -328,7 +286,7 @@ points directly.
 #### Resolve `edit-stretch`
 
 - **Partial dimension.** If label, overrides and inherited pen can be preserved, the refusal
-  offers a replacement `d.linearDimension` or `d.alignedDimension` call.
+  offers a replacement dimension.
 - **Partial hatch.** Look for nonlinear `edges` (arcs, ellipses or splines) or stored lines that
   fail to join end to start. Move the whole hatch or erase and redraw it.
 - **Degenerate geometry.** Keep arc midpoints out of the window if an end stays outside. Avoid
@@ -343,7 +301,7 @@ dimension. Partial arcs, hatches and 2D solids require a view from above.
 
 ### Replace polyline vertices
 
-`e.vertices(handle, { points, bulges })` sets world-coordinate points on a lightweight or 2D
+`e.vertices(handle, points, bulges)` sets world-coordinate points on a lightweight or 2D
 polyline. Omit `bulges` to keep existing ones. Widths stay unchanged.
 
 | If you see `edit-vertices`                   | Correction                                                          |
@@ -359,39 +317,36 @@ dimensions unless the edit also erases the dependent object.
 Stretch and vertex changes affect the same owned records as moves. Use each handle in one statement
 only. For `edit-part` on a clip, move it with its viewport.
 
-### Inspect the proposed state
-
-`editedRead(read, edit)` reflects removals, placements, new points, changes, additions, marks and
-the edit record. It updates lists, per-layer census and fields discarded by a whole-value change.
-
-Counts of unlisted owned objects from erased entities and fields counted by code remain those of
-the source.
-
 ## Change a text, a pen, a layer and a viewport
 
-```ts
-export default editDrawing(
-  { file: "../2_Sheets/TITLE BLOCK.dwg", sha256: "9c1f…", name: "rev-1" },
-  (e) => {
-    e.change("126DD", { text: { replace: ["2021", "2026"] } });
-    e.change("126CA", { text: "100 MAIN STREET\\PSPRINGFIELD", width: 2.7 });
-    e.change("1270A", { text: "11.19.2026" });
-    e.change("4361E", { layer: "A-GLAZ-IDEN", color: 1, lineweight: 35 });
-    e.change("436A0", { attributes: { SHEET: "C-3", ADDRESS: { replace: ["NORTH", "SOUTH"] } } });
-    e.layer("SURVEY|TOPO", { frozen: true });
-    e.layer("SURVEY|EOP", { color: 250 });
-    e.viewport("2C41", { center: [1204.5, 880], ratio: 1 / 240, freeze: ["SURVEY|TEXT"] });
-  },
-);
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../2_Sheets/TITLE BLOCK.dwg", sha256: "9c1f…", name: "rev-1" }
+}
+
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
+    e.change("126DD", EntityChange { text: .Some(.Replace("2021", "2026")) })?
+    e.change("126CA", EntityChange { text: .Some(.Value("100 MAIN STREET\\PSPRINGFIELD")), width: .Some(2.7) })?
+    e.change("1270A", EntityChange { text: .Some(.Value("11.19.2026")) })?
+    e.change("4361E", EntityChange { layer: .Some("A-GLAZ-IDEN"), color: .Some(.Index(1)), lineweight: .Some(.Mm(0.35)) })?
+    e.change("436A0", EntityChange { attributes: [("SHEET", .Value("C-3")), ("ADDRESS", .Replace("NORTH", "SOUTH"))] })?
+    e.layer("SURVEY|TOPO", LayerChange { frozen: .Some(true) })?
+    e.layer("SURVEY|EOP", LayerChange { color: .Some(.Index(250)) })?
+    e.viewport("2C41", ViewportChange {
+        center: .Some(xy(1204.5, 880.0)),
+        ratio: .Some(1.0 / 240.0),
+        freeze: .Some(["SURVEY|TEXT"])
+    })?
+}
 ```
 
-`e.change(handle, changes)` keeps the entity's handle, record, style and any formatting you leave
-alone. The first call changes one occurrence of `2021`. The second replaces the entire address,
-including the paragraph break.
+`e.change(handle, EntityChange { ... })` keeps the entity's handle, record, style and any formatting
+you leave alone. The first call changes one occurrence of `2021`. The second replaces the entire
+address, including the paragraph break.
 
 ### Replace a word or the whole value
 
-For `text`, supply a complete value including codes, or `{ replace: [from, to] }`. Use
+For `text`, supply a complete value including codes as `.Value(text)`, or `.Replace(from, to)`. Use
 `attributes` to make the same edits by tag on an insert.
 
 | Input                            | How `from` must match                                                                                  |
@@ -405,8 +360,8 @@ escapes `\`, `{` and `}` and writes line endings as `\P`. A group or stack insid
 part disappears with it.
 
 The edit refuses a code that would change later characters, a column break (`\N`) inside the match
-or a split surrogate pair. A whole paragraph value must pass `parseParagraph`, with the exceptions
-below.
+or a split surrogate pair. A whole paragraph value must follow [the paragraph codes](paragraphs.md),
+with the exceptions below.
 
 #### Keep existing paragraph codes
 
@@ -430,7 +385,7 @@ Paragraph layout drops other controls in U+0000–U+001F except tab, plus U+007F
 keeps them.
 
 **Substring edits preserve stored controls.** For example,
-`{ replace: ["NOTE\nSECOND", "NOTE SECOND"] }` works across `\P` but fails across a stored line
+`.Replace("NOTE\nSECOND", "NOTE SECOND")` works across `\P` but fails across a stored line
 feed. Replace the words on either side separately.
 
 A complete value replaces all old controls. Exclude U+0000–U+001F except tab, and U+007F. If the
@@ -438,19 +393,19 @@ message names form feed U+000C, look for `\f` where you intended `\\f`.
 
 #### Keep a file's font codes
 
-For fonts outside `FONTS`, edit the stored words or reuse an existing `\f` or `\F` code in a full
-replacement.
+For fonts outside [the measured ones](text.md), edit the stored words or reuse an existing `\f` or
+`\F` code in a full replacement.
 
 - Match letter, name, case, folder, extension and options like `|b0|i0|c0|p34` exactly. Aliases and
   empty `\f;` fail.
-- If only a style names the font, use that style without a code. New drawings require `FONTS`, whose
-  usual checks still apply.
+- If only a style names the font, use that style without a code. New drawings require a measured
+  font.
 - If refused, also check for names over 255 characters or an incomplete scan.
 
 The scan covers paragraph text, attributes, multileader notes, table cells and dimension text in
 retained spaces and blocks.
 
-- It skips stacks (where `\F` is literal) and content outside `only` or beyond read limits.
+- It skips stacks (where `\F` is literal) and content outside what was read or beyond read limits.
 - Strings of 256 or more characters share a 64 Mi character limit. Repeats count once.
 
 **`edit-font`** names fonts and preview substitutes once per statement. The copy keeps the exact
@@ -469,7 +424,7 @@ forcing content into a second column.
 
 #### Preserve dynamic column breaks
 
-For columns stored as `{ height }`, a replacement of text alone may leave existing `\N` codes
+For columns stored as a `height`, a replacement of text alone may leave existing `\N` codes
 elsewhere in the note.
 
 - Keep each break outside the replaced part. Preserve the original stored count, even if fewer
@@ -487,7 +442,7 @@ or more heights keep their normal rules.
 Changing text or height can shift a justified label's start. Aligned and fitted labels adjust height
 or width factor to stay between the original points.
 
-Measure with `FONTS` or a [supplied TrueType file](text.md#using-a-truetype-file).
+Measuring needs a measured font or a [supplied TrueType file](text.md#using-a-truetype-file).
 [Middle](reading.md) also needs ink heights.
 
 Check for these causes of an uncertain start.
@@ -496,23 +451,22 @@ Check for these causes of an uncertain start.
 - Leading or trailing spaces on centered or right-justified text
 - `%%` codes, backward text or upside-down text
 
-| Format | If the start is uncertain                                                                                                                |
-| ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| DXF    | Write the computed start when available. Otherwise keep the stored one for CAD to recalculate.                                           |
-| DWG    | CAD uses stored start and size. `lintEdit` reports `edit-change` based on `fileFormat` or the writer's `format`, regardless of filename. |
+| Format | If the start is uncertain                                                                      |
+| ------ | ---------------------------------------------------------------------------------------------- |
+| DXF    | Write the computed start when available. Otherwise keep the stored one for CAD to recalculate. |
+| DWG    | CAD uses stored start and size, so the edit gets `edit-change`.                                |
 
 For `edit-change`, check the style, font and reason in the message. Replace a standalone label by
 erasing it and adding left-justified text at an explicit point. Erasing an attribute requires
 erasing its entire insert.
 
-**DWG length.** `MOST_STORED_TEXT` is 65,534 characters. This covers new text, notes and attributes,
-plus paragraph values the copy stores again, even unchanged.
+**DWG length.** A stored text has at most 65,534 characters. This covers new text, notes and
+attributes, plus paragraph values the copy stores again, even unchanged.
 
-`storedLength` counts a `\M+` escape as eight characters when a digit from 1 to 5 and four hex
-digits follow it.
+A `\M+` escape counts as eight characters when a digit from 1 to 5 and four hex digits follow it.
 
 **Writer-only refusal.** A downward extrusion plus a backward flag can cancel in the read. Even
-after a clean `lintEdit`, the writer can refuse a change that would move this label's start or
+after a clean render, the writer can refuse a change that would move this label's start or
 change its width factor.
 
 ### Change a multileader note
@@ -532,8 +486,7 @@ note box and drops the stale compatibility picture so CAD can redraw it.
 #### Clear a mask that hides too much
 
 For a non-annotative leader without columns, inspect `boxHeight` on the read. If the mask hides
-geometry below the note, set `boxHeight: 0` to fit the text. Zero is the only accepted box height
-for this edit.
+geometry below the note, set `fit_note_box: true` to fit the mask to the text.
 
 **Check in CAD.** The preview already fits the mask, so a box-only change produces no changed-sheet
 picture.
@@ -551,19 +504,18 @@ picture.
 
 A 2D polyline carries the pen changes to its vertices.
 
-| Field           | Value                                                                            |
-| --------------- | -------------------------------------------------------------------------------- |
-| `layer`         | Existing layer name                                                              |
-| `color`         | 1–255, 0 for ByBlock or 256 for ByLayer                                          |
-| `trueColor`     | `0xRRGGBB` with nearest index alongside                                          |
-| `linetype`      | Existing linetype, `ByLayer` or `ByBlock`                                        |
-| `lineweight`    | Hundredths of a millimeter (35 means 0.35 mm), `ByLayer`, `ByBlock` or `Default` |
-| `linetypeScale` | Entity scale for the pattern (group 48)                                          |
+| Field            | Value                                                                                       |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| `layer`          | `.Some("NAME")`, an existing layer                                                          |
+| `color`          | `.Some(.Index(1))` to 255, `.Some(.ByLayer)`, `.Some(.ByBlock)` or `.Some(.TrueColor(rgb))` |
+| `linetype`       | `.Some("DASHED")`, an existing linetype, or `"ByLayer"` or `"ByBlock"`                      |
+| `lineweight`     | `.Some(.Mm(0.35))`, `.Some(.ByLayer)`, `.Some(.ByBlock)` or `.Some(.Default)`               |
+| `linetype_scale` | `.Some(0.5)`, the entity's scale for the pattern (group 48)                                 |
 
 ### Edit a layer or viewport
 
-`e.layer(name, changes)` modifies a layer table record. Set `on`, `frozen`, `locked`, `plot`,
-`color`, `trueColor`, `linetype` or `lineweight`.
+`e.layer(name, LayerChange { ... })` modifies a layer table record. Set `on`, `frozen`, `locked`,
+`plot`, `color`, `linetype` or `lineweight`.
 
 For `XREF|LAYER`, the host stores the override and sets `$VISRETAIN` to 1 to preserve it on reload.
 Use a host linetype or one it holds from the xref, such as `SURVEY|PHANTOM2`.
@@ -571,7 +523,7 @@ Use a host linetype or one it holds from the xref, such as `SURVEY|PHANTOM2`.
 For `edit-layer`, check that the host has a layer record. A DWG host with `VISRETAIN` 0 lacks xref
 layer records and refuses the change.
 
-**Viewport.** Use `e.viewport(handle, changes)` to modify only that viewport.
+**Viewport.** Use `e.viewport(handle, ViewportChange { ... })` to modify only that viewport.
 
 | Goal                    | Fields                                                                               |
 | ----------------------- | ------------------------------------------------------------------------------------ |
@@ -582,31 +534,33 @@ layer records and refuses the change.
 A larger frame shows more of the model at the same center and ratio. On a clipped viewport,
 `e.viewport` refuses a frame change because it would leave the outline behind.
 
-If `e.move` or `e.viewport` puts the frame past the paper edge, `lintEdit` gives an
-`edit-viewport` warning. You can save the edit, but only the part on paper plots.
+If an edit puts the frame past the paper edge, it gets an `edit-viewport` warning. You can save the
+edit, but only the part on paper plots.
 
 ### Before retrying a change
 
 - **`edit-change`.** Check that the property exists, `from` matches once and the file defines the
   layer, linetype or tag.
-- **`edit-viewport`.** Fit the new view inside one area or layout window covered by `only`.
+- **`edit-viewport`.** Fit the new view inside one area or layout window covered by `layouts` and
+  `areas`.
 - **`edit-block`.** Avoid repeated blocks. For `edit-block-definition`, verify the singly inserted
   block's coordinates.
 - **`edit-locked-layer`.** Confirm the change to the object on the locked layer.
 
 ## A new path for an xref
 
-```ts
-export default editDrawing(
-  { file: "./2_Sheets/A-101.dwg", sha256: "9c1f…", name: "repath" },
-  (e) => {
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "./2_Sheets/A-101.dwg", sha256: "9c1f…", name: "repath" }
+}
+
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
     // The sheet's model was moved into a folder of its own.
-    e.xref("FLOOR PLAN", { path: "../1_Model/FLOOR PLAN.dwg" });
-  },
-);
+    e.xref("FLOOR PLAN", "../1_Model/FLOOR PLAN.dwg")?
+}
 ```
 
-Find the block name and path in `read.xrefs`. `e.xref(name, { path })` uses CAD name matching and
+Find the block name and path in `read.xrefs()`. `e.xref(name, path)` uses CAD name matching and
 preserves inserts, layer overrides, clips and attachment or overlay mode.
 
 **Resolve relative paths from the host drawing's folder.** The edit file can live elsewhere. The
@@ -633,16 +587,16 @@ Keep relative paths valid by choosing a sibling output folder or
 
 ### Repath several sheets
 
-1. Create an edit per host, for example `A-101.repath.edit.ts`.
+1. Create an edit per host, for example `A-101-repath.blood`.
 2. Set each `sha256` from `sha256sum` on that host or `edit.read` in the JSON from `render`.
 3. From the job folder beside `1_Model` and `2_Sheets`, run the job and check a copy.
 
 ```sh
-tsdraft write A-101.repath.edit.ts A-102.repath.edit.ts … A-110.repath.edit.ts --out 2_Sheets-repathed
+tsdraft write A-101-repath.blood A-102-repath.blood … A-110-repath.blood --out 2_Sheets-repathed
 tsdraft render 2_Sheets-repathed/A-101.dwg
 ```
 
-A shell expands `*.repath.edit.ts` to the edit filenames. From either `2_Sheets` or
+A shell expands `*-repath.blood` to the edit filenames. From either `2_Sheets` or
 `2_Sheets-repathed`, `../1_Model/FLOOR PLAN.dwg` still points to the same model.
 
 A failed sheet does not block independent copies. With `--in-place`, all sheets must succeed
@@ -653,19 +607,19 @@ construction, including hash mismatches and read failures, don't count.
 
 ### Select xrefs from the read
 
-```ts
-export default editDrawing(
-  { file: "./2_Sheets/A-102.dwg", sha256: "4b7e…", name: "repath" },
-  (e, read) => {
-    for (const x of read.xrefs) {
-      // A name with `|` is nested in another xref, whose file holds its path.
-      if (x.name.includes("|")) continue;
-      const path = x.path.replaceAll("\\", "/");
-      const name = path.split("/").pop()!;
-      if (path.startsWith("../MODEL/")) e.xref(x.name, { path: `../1_Model/${name}` });
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "./2_Sheets/A-102.dwg", sha256: "4b7e…", name: "repath" }
+}
+
+pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
+    for x in read.xrefs() {
+        // A name with `|` is nested in another xref, whose file holds its path.
+        if x.name.contains("|") || !x.path.starts_with("..\\MODEL\\") { continue }
+        let file = x.path["..\\MODEL\\".len()..x.path.len()]
+        e.xref(x.name, "../1_Model/$file")?
     }
-  },
-);
+}
 ```
 
 ### Resolve `edit-xref`
@@ -683,14 +637,14 @@ Check the replacement path against these limits.
 | Reserved characters | Avoid `* ? < > \| "`. Use `:` only after a drive letter.                                                               |
 | Escapes             | Avoid a backslash followed by `M+`, a digit from 1 to 5 and four hex digits. CAD can convert it to a single character. |
 | Character range     | Exclude U+0000–U+001F, U+007F, unpaired surrogates, characters above U+FFFF and U+E800–U+E8FF.                         |
-| Length              | At most 32,000 characters. Longer paths throw `EditError` or give `edit-malformed` when linting an `Edit` directly.    |
+| Length              | At most 32,000 characters. Longer paths are refused.                                                                   |
 
-Use one statement per xref to avoid `edit-twice`. For an existing file, `lintEdit` permits
+Use one statement per xref to avoid `edit-twice`. For an existing file, an edit permits
 absolute paths and relative paths outside the project, such as `../../other job/plan.dwg`.
 
 ### Find a missing reference
 
-`editedRead` shows the new path. `tsdraft write` resolves it the same way the preview does.
+`tsdraft write` resolves it the same way the preview does.
 
 1. Try a relative path from the host's folder.
 2. If missing, try just its filename in that folder.
@@ -705,31 +659,36 @@ use the same xref name for different files, the preview shows one file in both p
 
 ## Additions
 
-```ts
-export default editDrawing(
-  { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "rev-1" },
-  (e) => {
-    e.model((d) => {
-      d.layer("NOTES", () =>
-        d.text([1204.5, 880], "NEW WINDOW G", { height: 4.5, style: "ROMANS" }),
-      );
-      d.layer("DIMENSIONS", () =>
-        d.linearDimension([1200, 860], [1236, 860], [0, 850], { style: "DETAILS", id: "g-width" }),
-      );
-    });
-    e.layout("FLOOR PLAN", (sheet) =>
-      sheet.layer("REV-1", { color: 6 }, () => sheet.rect([20, 2], 3, 2)),
-    );
-  },
-);
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "rev-1" }
+}
+
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
+    let model = e.model()?
+    model.drawing.on("NOTES") { d =>
+        d.text((1204.5, 880.0), "NEW WINDOW G", height: 4.5, style: "ROMANS")
+    }
+    model.drawing.on("DIMENSIONS") { d =>
+        d.linear_dimension((1200.0, 860.0), (1236.0, 860.0), (0.0, 850.0), style: "DETAILS", id: "g-width")
+    }
+    e.append(model)?
+
+    let sheet = e.layout("FLOOR PLAN")?
+    sheet.drawing.on("REV-1", color: 6) { d => d.rect((20.0, 2.0), 3.0, 2.0) }
+    e.append(sheet)?
+}
 ```
 
 ### Choose where to draw
 
-| Call                   | Coordinates and scale                                                    |
-| ---------------------- | ------------------------------------------------------------------------ |
-| `e.model(draw)`        | Use `$INSUNITS` or the edit's `units` for a unitless file.               |
-| `e.layout(name, draw)` | Use the paper units of an existing layout. Check `ReadLayout.plotScale`. |
+| Call              | Coordinates and scale                                              |
+| ----------------- | ------------------------------------------------------------------ |
+| `e.model()?`      | Use `$INSUNITS` or the edit's `units` for a unitless file.         |
+| `e.layout(name)?` | Use the paper units of an existing layout. Check its `plot_scale`. |
+
+Each gives a batch. Draw on its `drawing` with [the calls of a new drawing](../blood/builder.md),
+then add it with `e.append(batch)?`. **Without `append`, nothing is added.**
 
 Name a layer on every addition. You can add entities to existing spaces. You cannot add layouts or
 viewports here.
@@ -738,7 +697,7 @@ Reuse the source file's layers, linetypes, blocks and styles. For `file-definiti
 conflicting options or define a missing name. A layer name alone reuses the file's definition.
 
 Use `Standard` for the file's standard multileader, dimension or table style. A standard's text
-role or leader `styleName` can select an existing style. A new drawing refuses `styleName` set to
+role or leader `style_name` can select an existing style. A new drawing refuses `style_name` set to
 `Standard`.
 
 ### Match the file's font
@@ -758,8 +717,7 @@ beyond the ink.
 ### Fit a dimension to an existing style
 
 Set `scale` to override `DIMSCALE` through `ACAD`, `DSTYLE` extended data. For ticks,
-`lineExtension` (`DIMDLE`) controls how far the line continues past each extension line and defaults
-to arrow size.
+`DIMDLE` controls how far the line continues past each extension line and defaults to arrow size.
 
 Linear or aligned text can move outside when `DIMTIX` is 0, `DIMTOFL` is 1 and `DIMATFIT` is 3.
 [The file's choice of movement](dimensions.md#a-text-that-does-not-fit) comes from `DIMTMOVE`.
@@ -770,7 +728,7 @@ Linear or aligned text can move outside when `DIMTIX` is 0, `DIMTOFL` is 1 and `
 | 1            | Draw a leader               |
 | 2            | Move clear without a leader |
 
-Text stays inside in the cases below. `lintEdit` warns if text needs to move under these or other
+Text stays inside in the cases below. A render warns if text needs to move under these or other
 unsupported settings.
 
 - `DIMSOXD` is 1.
@@ -780,10 +738,10 @@ unsupported settings.
 
 **Set placement explicitly**
 
-- **Move one label.** Set [`textAt` and `textMove`](dimensions.md#placing-the-text-yourself). Copy
-  an old `textAt` only for `placed: true`. Otherwise let the measurement follow the endpoints.
-- **Override placement.** Use `textPlacement: "centered"` or `textPlacement: "above"` for `DIMTAD`
-  outside 0 or 1. Both `textPlacement` and `textMove` are `DSTYLE` overrides.
+- **Move one label.** Set [`text_at` and `text_move`](dimensions.md#placing-the-text-yourself). Copy
+  the read's `textAt` only for `placed: true`. Otherwise let the measurement follow the endpoints.
+- **Override placement.** Use `text_placement: "centered"` or `text_placement: "above"` for `DIMTAD`
+  outside 0 or 1. Both `text_placement` and `text_move` are `DSTYLE` overrides.
 - **Horizontal alignment.** Choose a style with `DIMJUST` 0. Other values fail lint.
 
 ### Track additions across edits
@@ -802,8 +760,8 @@ format 1's five strings, including a handle.
 In the named object dictionary, `TSDRAFT` holds one `XRECORD` per edit. Groups 70, 1 and 2 give
 format, ID and handle respectively.
 
-`markUnchanged(entity)` requires the original handle and matching hash. Moving changes the hash,
-while `COPY`, `MIRROR` and `ARRAY` keep the original object's handle in the mark. Saving alone
+An addition counts as unchanged with its original handle and a matching hash. Moving changes the
+hash, while `COPY`, `MIRROR` and `ARRAY` keep the original object's handle in the mark. Saving alone
 preserves marks in either format.
 
 ### Adding an image or PDF page
@@ -811,13 +769,13 @@ preserves marks in either format.
 Use [`image`](images.md) and [`underlay`](underlays.md) in model space, on a layout or inside a
 new block. Give each placement its own id so a later revision can replace it.
 
-```ts
-e.model((m) =>
-  m.layer("MAPS", () => {
-    m.image("maps/site.png", [10, 10], { pixels: [800, 600], width: 40, id: "site" });
-    m.underlay("details.pdf", [60, 10], { page: "2", pageSize: [11, 8.5], id: "section" });
-  }),
-);
+```blood
+let model = e.model()?
+model.drawing.on("MAPS") { d =>
+    d.image("maps/site.png", (10.0, 10.0), pixels: (800.0, 600.0), width: 40.0, id: "site")
+    d.underlay("details.pdf", (60.0, 10.0), page: "2", page_size: (11.0, 8.5), id: "section")
+}
+e.append(model)?
 ```
 
 The example uses the existing `MAPS` layer. Give image dimensions in pixels and PDF page dimensions
@@ -835,8 +793,7 @@ written copy for delivery.
 
 ### A later edit of the same name
 
-Reuse the edit name to replace its earlier additions. Check `replacement(read, edit)` before
-writing.
+Reuse the edit name to replace its earlier additions. A render says which it replaces.
 
 | Existing addition           | Result or next step                                                           |
 | --------------------------- | ----------------------------------------------------------------------------- |
@@ -845,7 +802,7 @@ writing.
 | ID omitted                  | Erase the unchanged addition. Adding nothing removes all unchanged additions. |
 | Someone modified it         | For `edit-mark-changed`, explicitly erase by handle or use another ID.        |
 | Someone deleted it          | For `edit-mark-erased`, use another ID.                                       |
-| Outside `only`              | For `edit-only`, include its area in the read.                                |
+| Outside the read            | For `edit-only`, include its area in the read.                                |
 
 A differently named edit leaves the additions alone unless it explicitly moves or erases them by
 handle.
@@ -873,15 +830,8 @@ threshold leaves at least 20% black ink.
 Check the addition, layer, layout and table named in the warning. An insert uses its lightest
 stroke, including inherited colors. Model additions count only in views that show them.
 
-```ts
-const warnings = lintEdit(edit, read, {
-  plotStyleTables: { "Office.ctb": bytes },
-  maxPlotGray: 190,
-});
-```
 
-Supply table files as byte arrays keyed by filename. Project tables take precedence over built-ins.
-True color plots as given.
+A table file in the project takes precedence over a built-in one. True color plots as given.
 
 The check recognizes the four named plot styles used in pictures plus `Screening 25%.ctb`,
 `Screening 50%.ctb` and `Screening 75%.ctb`.
@@ -892,64 +842,66 @@ behavior, lineweights, transparency and image pixels.
 
 ### Callouts placed clear
 
-Use `drawCallouts(d, read, callouts)` to fit notes around a crowded model. It draws each
-successful placement as a multileader on the current layer. Supply a read with `geometry` and set
-the edit's `ratio`.
+`draw_callouts` fits notes around a crowded model. It draws each successful placement as a
+multileader on the current layer, so choose it first with `use_layer`. The edit's `source()` and the
+options both need the `ratio`.
 
-```ts
-export default editDrawing(
-  { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "e-2", ratio: 48 },
-  (e, read) =>
-    e.model((d) =>
-      d.layer("E-ANNO", () => {
-        const placed = drawCallouts(d, read, [
-          { id: "gfci", text: "GFCI RECEPTACLE 20A", to: [312, 96], style: "NOTES" },
-          {
-            id: "run",
-            text: '3/4" EMT TO PANEL A',
-            along: [
-              [300, 40],
-              [420, 40],
-            ],
-            style: "NOTES",
-            maxLines: 2,
-          },
-        ]);
-        // Each is { placed: true, text, leader, lengthInches } or { placed: false, code, reason }.
-      }),
-    ),
-);
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../1_Model/FLOOR PLAN.dxf", sha256: "9c1f…", name: "e-2", ratio: .Some(48.0) }
+}
+
+pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
+    let model = e.model()?
+    model.drawing.use_layer("E-ANNO")
+    let gfci = Callout { id: "gfci", text: ["GFCI RECEPTACLE 20A"], target: .To(xy(312.0, 96.0)), style: "NOTES" }
+    let run = Callout {
+        id: "run",
+        text: ["3/4\" EMT TO PANEL A"],
+        target: .Along([xy(300.0, 40.0), xy(420.0, 40.0)]),
+        style: "NOTES",
+        max_lines: .Some(2)
+    }
+    let placed = model.drawing.draw_callouts(read, [.Callout(gfci), .Callout(run)], CalloutOptions { ratio: 48.0 })?
+    for note in placed.items() {
+        if note.outcome is .Unplaced(_, reason) { fail drawing_error("${note.id}: $reason") }
+    }
+    e.append(model)?
+}
 ```
 
 #### Choose a tip and a reach
 
-Supply an `id`, `text` (a string or list of lines) and leader `style` from the file, edit or
-standard, as for `d.leader`.
+Supply an `id`, `text` (a list of lines), a `target` and a leader `style` from the file, edit or
+standard, as for `d.leader`. A field below that a callout leaves out takes `.Some(value)` when set.
 
-| Option                             | Use it to                                                                                                                                  |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `to` or `along`                    | Point at a specific location or allow any point on a path. Paths are tried from the middle out.                                            |
-| `side`                             | Prefer one side for the note.                                                                                                              |
-| `reachInches`                      | Limit paper length from tip through bends to the end of the landing. Range 1/16–12 in, default 3 in. `lengthInches` reports actual length. |
-| `maxLines`                         | Wrap a one-line note between words. Default 1, maximum 4.                                                                                  |
-| `textStyle`, `textHeight`, `width` | Style and size the text in drawing units.                                                                                                  |
-| `arrowSize`, `landing`, `gap`      | Size the leader in drawing units.                                                                                                          |
-| `view`, `role`                     | Preserve the standard's leader options.                                                                                                    |
+| Field                                | Use it to                                                                                                                                   |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target: .To(p)`                     | Point at a specific location.                                                                                                               |
+| `target: .Within(p, d)`              | Point within `d` drawing units of it, up to 1 in on paper.                                                                                  |
+| `target: .Along(points)`             | Allow any point on a path, tried from the middle out.                                                                                       |
+| `side`                               | Prefer one side for the note.                                                                                                               |
+| `reach_inches`                       | Limit paper length from tip through bends to the end of the landing. Range 1/16–12 in, default 3 in. `length_inches` reports actual length. |
+| `max_lines`                          | Wrap a one-line note between words. Default 1, maximum 4.                                                                                   |
+| `text_style`, `text_height`, `width` | Style and size the text in drawing units.                                                                                                   |
+| `arrow_size`, `landing`, `gap`       | Size the leader in drawing units.                                                                                                           |
+| `view`, `role`                       | Preserve the standard's leader options.                                                                                                     |
 
 Raise the 3 in default only where needed. Choose straight leaders because the search cannot measure
 curved styles or file styles without leader lines.
 
 #### Retry an unplaced note
 
-Unplaced callouts are omitted from the drawing. Check every returned `code`.
+Unplaced callouts are omitted from the drawing. The report lists one outcome per request:
+`.Leader(placed)`, `.Label(placed)` or `.Unplaced(code, reason)`.
 
-| Code          | Cause and next step                                                                                     |
-| ------------- | ------------------------------------------------------------------------------------------------------- |
-| `bad-input`   | Fix the shape or the `d.leader` error in the message.                                                   |
-| `tip-on-text` | Every candidate is within 5/128 in of text. Move the tip or adjust `within` or `along`.                 |
-| `no-room`     | Increase reach for that note or allow wrapping.                                                         |
-| `work-limit`  | The search or final checks exhausted their budget. Submit fewer callouts or increase reach selectively. |
-| `warned`      | A check still flagged the placement. For a conflict between two, only the later item is removed.        |
+| Code         | Cause and next step                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------------------- |
+| `.BadInput`  | Fix the shape or the `d.leader` error in the message.                                                   |
+| `.TipOnText` | Every candidate is within 5/128 in of text. Move the tip, or use `.Within` or `.Along`.                 |
+| `.NoRoom`    | Increase reach for that note or allow wrapping.                                                         |
+| `.WorkLimit` | The search or final checks exhausted their budget. Submit fewer callouts or increase reach selectively. |
+| `.Warned`    | A check still flagged the placement. For a conflict between two, only the later item is removed.        |
 
 #### How much room to leave
 
@@ -980,185 +932,145 @@ length.
 Without an explicit `landing`, the search tries the shorter of 1/16 in and half the style length,
 then no landing. These add 1/8 in and 1/4 in respectively. Inspect the returned `landing`.
 
-With `tryLongerReaches: true`, notes without explicit reaches retry alone at 6 in, then 8 in. If
+With `try_longer_reaches: true`, notes without explicit reaches retry alone at 6 in, then 8 in. If
 needed, the whole set retries at each distance.
 
-The search favors more placements, then lower cost. Lengthened results report `reachInches`.
+The search favors more placements, then lower cost. Lengthened results report `reach_inches`.
 
 Placement is deterministic and work is bounded per callout. Expect a few tenths of a second for
 about 15 notes over 400 entities. Longer retries can take up to three times as long.
 
 #### Include visible xrefs
 
-Call from model space with the edit's `ratio`. Calls from `e.layout` or with a missing or mismatched
-ratio throw.
+Pass the third parameter of `edit`, `xrefs`, to keep notes clear of the attached files too. It holds
+the reads that rendering uses. Call from model space with the edit's `ratio`. Calls on a layout or
+with a missing or mismatched ratio are refused.
 
-Forward the edit callback's third parameter, `xrefs`, to reuse the
-[read cache](command.md#the-read-cache) shared by rendering, `tsdraft dev` and `tsdraft write`. You
-need no separate DWG reader.
+Attachments can extend 16 drawings deep, with 32 total reads. Missing or unreadable files are left
+out.
 
-Attachments can extend 16 drawings deep, with 32 total reads. Saving a reference rebuilds it.
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../1_Model/FLOOR PLAN.dwg", sha256: "9c1f…", name: "e-2", ratio: .Some(48.0) }
+}
 
-When supplying `xrefs` yourself, follow `inspectReadText`.
-
-- Include visible direct inserts and references through blocks. Nest attachments under their host,
-  for example `{ CHILD: { read, xrefs: { SUB: read } } }`.
-- Skip nested overlays. At top level, skip inserts on frozen layers. Skip nonplotting layers unless
-  `drawNoPlot` includes them.
-- Supply reads for layers inside xrefs because the host controls visibility.
-- A missing read or `null` throws. To ignore a missing file deliberately, use an empty drawing's
-  read under its name.
-
-```ts
-export default editDrawing(
-  { file: "../1_Model/FLOOR PLAN.dwg", sha256: "9c1f…", name: "e-2", ratio: 48 },
-  (e, read, xrefs) =>
-    e.model((d) =>
-      d.layer("E-ANNO", () => {
-        drawCallouts(d, read, callouts, { xrefs });
-      }),
-    ),
-);
+pub fn edit(mut e: EditBuilder, read: ReadDrawing, xrefs: ReadReferences) fails { DrawingError } {
+    let model = e.model()?
+    model.drawing.use_layer("E-ANNO")
+    let gfci = Callout { id: "gfci", text: ["GFCI RECEPTACLE 20A"], target: .To(xy(312.0, 96.0)), style: "NOTES" }
+    let _ = model.drawing.draw_callouts(read, [.Callout(gfci)], CalloutOptions { ratio: 48.0 }, xrefs)?
+    e.append(model)?
+}
 ```
-
-Name all three parameters explicitly. A default or rest parameter prevents loading, so accessing
-`xrefs` throws. Automatic loading omits missing or unreadable files.
 
 #### Return placements without drawing
 
-Call `placeCallouts(read, callouts, { ratio, drawing, standard })`. Pass the current `d.build()`
-result for additional obstacles and style definitions, and the edit's standard. Draw placements
-with `d.leader(p.text, p.leader)`.
+`model.drawing.place_callouts(read, requests, options)?` gives the same report without drawing.
+Draw a placement with `d.leader(note, placed.leader)`.
 
-Both functions require geometry and accept at most 1,000 callouts. They see the original file
-before any erasures, moves or changes. Looking up a standard's leader style defines it in `d`.
-
-### Notes over a file you do not deliver
-
-To place sewer notes over a reference survey, pass `drawCallouts` the builder from
-`createDrawing`, a survey read with `geometry` and your sheet's `ratio`.
-
-The search avoids the survey and anything already drawn. Define label text styles in `d`. Where
-definitions overlap, the builder's text and leader styles determine measurements.
+Both functions accept at most 1,000 callouts. They see the original file before any erasures, moves
+or changes, and what the batch has drawn so far.
 
 #### Draw plain leader lines
 
-Use `as: "lines"` for a recipient that reads lines instead of multileaders.
+Use the mode `.Lines(.Some("LAYER"))` for a recipient that reads lines instead of multileaders.
 
 Each note becomes a paragraph in the same box. An open polyline without an arrowhead runs from the
-tip through the bend and `at` to the landing end. Both use the current layer unless `leaderLayer`
-redirects the polyline.
+tip through the bend to the landing end. Both use the current layer unless the mode names one for
+the polyline.
 
 Clearance checks treat these polylines as leaders. Lines meeting end to end look like one leader, so
-tips cannot coincide. For `no-room` at a shared tip, supply `within`.
+tips cannot coincide. For `.NoRoom` at a shared tip, use `.Within`.
 
-```ts
-import { readFileSync, writeFileSync } from "node:fs";
-import { createDrawing, drawCallouts, readDXF, toDXF } from "tsdraft";
-
-const survey = await readDXF(readFileSync("inputs/survey.dxf"), { geometry: true });
-const d = createDrawing({ units: "ft" });
-d.leaderStyle({ name: "LABEL", textHeight: 3.75, arrowSize: 5, landing: 5, gap: 2.5 });
-
-d.layer("C-SSWR-PIPE", () =>
-  d.polyline([
-    [20120, 8100],
-    [20358, 8132],
-  ]),
-);
-
-d.layer("C-SSWR-ANNO", () => {
-  const placed = drawCallouts(
-    d,
-    survey,
-    [{ id: "mh-1", text: ["MH-1", "STA 2+40.14", "RIM 15.42"], to: [20358, 8132], style: "LABEL" }],
-    { ratio: 480, as: "lines", leaderLayer: "C-SSWR-LEAD" },
-  );
-  // Each is { placed: true, text, leader, note, path, lengthInches } or { placed: false, code, reason }.
-});
-
-writeFileSync("plan.dxf", toDXF(d.build()));
+```blood
+let model = e.model()?
+model.drawing.leader_style("LABEL", text_height: 3.75, arrow_size: 5.0, landing: 5.0, gap: 2.5)
+model.drawing.on("C-SSWR-PIPE") { d => d.polyline([(20120.0, 8100.0), (20358.0, 8132.0)]) }
+model.drawing.use_layer("C-SSWR-ANNO")
+let manhole = Callout {
+    id: "mh-1",
+    text: ["MH-1", "STA 2+40.14", "RIM 15.42"],
+    target: .To(xy(20358.0, 8132.0)),
+    style: "LABEL"
+}
+let lines = CalloutOptions { ratio: 480.0, mode: .Lines(.Some("C-SSWR-LEAD")) }
+let placed = model.drawing.draw_callouts(read, [.Callout(manhole)], lines)?
+e.append(model)?
 ```
 
-Each placement provides `path` for the leader and `note` with `value`, `at`, `align`, `height`,
-`box` and any `width` and `style`.
+A placed callout has the `path` of the leader and a `note` with its `paragraph` and the `low` and
+`high` corners of its box.
 
 #### Retry without crossing existing leaders
 
-A second pass treats lines on `leaderLayer` and each layer in `leaderLayers` as leaders to avoid.
+A second call treats lines on the mode's layer and each layer in `leader_layers` as leaders to
+avoid. So call again with only the requests that were not placed.
 
-```ts
-const lines = { ratio: 480, as: "lines", leaderLayer: "C-SSWR-LEAD" } as const;
-const first = drawCallouts(d, survey, callouts, lines);
-const missed = callouts.filter((c, k) => !first[k]!.placed);
-drawCallouts(
-  d,
-  survey,
-  missed.map((c) => ({ ...c, within: 2 })),
-  lines,
-);
-```
+For `.TipOnText`, check the distance to the nearest clear point and give it to `.Within`.
 
-For `tip-on-text`, check the distance to the nearest clear point. Set `within` in drawing units, up
-to 1 in on paper.
+The search tries the point first, then nearby points at a cost of twice the offset. Check `path` for
+the actual tip.
 
-The search tries `to` first, then nearby points at a cost of twice the offset. Check `leader.to` and
-`path` for the actual tip.
-
-Use `along` if any point on a line works. Retry every unplaced note with a larger tolerance,
-`maxLines`, a manual split or its own `reachInches`.
-
-```ts
-const crossing = { id: "wm-x", text: 'EX 8" WM CROSSING', to: [20367.05, 8151.9], style: "LABEL" };
+```blood
 // tip-on-text: "… the nearest point clear of them is about 0.63 drawing units away, …"
-drawCallouts(d, survey, [{ ...crossing, within: 1.9 }], lines);
+let crossing = Callout {
+    id: "wm-x",
+    text: ["EX 8\" WM CROSSING"],
+    target: .Within(xy(20367.05, 8151.9), 1.9),
+    style: "LABEL"
+}
 ```
+
+Use `.Along` if any point on a line works. Retry every unplaced note with a larger tolerance,
+`max_lines`, a manual split or its own `reach_inches`.
 
 #### Include labels without leaders
 
-Use `kind: "label"` for a run's length and slope or a station beside a tick. Submit all text
+Use a `Label` for a run's length and slope or a station beside a tick. Submit all text
 together. The search places labels first so leaders can route around them with up to three bends.
 
-| Option              | Effect                                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------- |
-| `near`              | Keep the label box within `within` of a point.                                          |
-| `along`             | Keep the box center within `within` of a path. Rotate with the path or stay level.      |
-| `nearest`           | Keep the center closer to its own path than to other labels' paths.                     |
-| `onPath`            | Let its path approach without crossing the label. Other lines still keep 1/32 in clear. |
-| `maxLines`, `layer` | Wrap between words or choose a drawing layer.                                           |
+| Field                      | Effect                                                                                  |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| `anchor: .Near(p)`         | Keep the label box within `within` of a point.                                          |
+| `anchor: .Rotated(p, a)`   | The same, turned `a` degrees.                                                           |
+| `anchor: .Along(path)`     | Keep the box center within `within` of a path. Rotate with the path or stay level.      |
+| `nearest` of a `LabelPath` | Keep the center closer to its own path than to other labels' paths.                     |
+| `on_path` of a `LabelPath` | Let its path approach without crossing the label. Other lines still keep 1/32 in clear. |
+| `max_lines`, `layer`       | Wrap between words or choose a drawing layer.                                           |
 
-```ts
-const pipe: Point[] = [[20120, 8100], [20358, 8132], [20398, 8220]]; // prettier-ignore
-d.layer("C-SSWR-PIPE", () => d.polyline(pipe));
-d.layer("C-SSWR-STAN", () => d.line([20380.04, 8187.74], [20385.5, 8185.26]));
+```blood
+let model = e.model()?
+let pipe = [xy(20120.0, 8100.0), xy(20358.0, 8132.0), xy(20398.0, 8220.0)]
+model.drawing.on("C-SSWR-STAN") { d => d.line((20380.04, 8187.74), (20385.5, 8185.26)) }
+model.drawing.use_layer("C-SSWR-ANNO")
 
-const run = { kind: "label", textHeight: 3.75, within: 45, nearest: true, onPath: true, maxLines: 2, layer: "C-SSWR-ANNO" } as const; // prettier-ignore
-
-d.layer("C-SSWR-ANNO", () => {
-  const placed = drawCallouts(
-    d,
-    survey,
-    [
-      { id: "mh-1", text: ["MH-1", "STA 2+40.14", "RIM 15.42"], to: pipe[1]!, within: 2.9, style: "LABEL" }, // prettier-ignore
-      { ...run, id: "run-0", text: '240 LF 8" PVC @ 0.80%', along: [pipe[0]!, pipe[1]!] },
-      { ...run, id: "run-1", text: '97 LF 8" PVC @ 1.00%', along: [pipe[1]!, pipe[2]!] },
-      { kind: "label", id: "sta-3", text: "3+00", textHeight: 3.75, near: [20382.77, 8186.5], within: 13, layer: "C-SSWR-STAN" }, // prettier-ignore
-    ],
-    { ratio: 480, as: "lines", leaderLayer: "C-SSWR-LEAD" },
-  );
-  console.log(placed.map((p) => (p.placed ? p.id : `${p.id}: ${p.code}`)));
-  // [ 'mh-1', 'run-0', 'run-1', 'sta-3' ]
-});
+let requests: Vec<Placeable> = [
+    .Label(Label {
+        id: "sta-3", text: ["3+00"], text_height: 3.75, layer: .Some("C-SSWR-STAN"),
+        anchor: .Near(xy(20382.77, 8186.5)), within: 13.0
+    })
+]
+let runs = ["240 LF 8\" PVC @ 0.80%", "97 LF 8\" PVC @ 1.00%"]
+for i in 0..runs.len() {
+    let path = LabelPath { points: [pipe[i], pipe[i + 1]], nearest: true, on_path: true }
+    requests.push(.Label(Label {
+        id: "run-$i", text: [runs[i].clone()], text_height: 3.75, max_lines: .Some(2),
+        anchor: .Along(path), within: 45.0
+    }))
+}
+let options = CalloutOptions { ratio: 480.0, mode: .Lines(.Some("C-SSWR-LEAD")) }
+let placed = model.drawing.draw_callouts(read, requests, options)?
+e.append(model)?
 ```
 
-Look for `{ kind: "label", placed: true, text, note, corners }`. The box center is `note.at`.
-Retry unplaced labels with a larger `within`, more lines or a manual split.
+A placed label has its `text`, `note` and `corners`. Retry unplaced labels with a larger `within`,
+more lines or a manual split.
 
-**Check the whole plan.** Build warnings alone omit the background survey. Run the renderer
-against it and identify the leader layer.
+**Check the whole plan.** The render checks the notes against the whole file, and `--leader-layers`
+names the layer of the leader lines.
 
 ```sh
-tsdraft render plan.ts --ratio 480 --over inputs/survey.dxf --leader-layers C-SSWR-LEAD
+tsdraft render notes.blood --leader-layers C-SSWR-LEAD
 ```
 
 ## A row added to a schedule
@@ -1166,32 +1078,29 @@ tsdraft render plan.ts --ratio 480 --over inputs/survey.dxf --leader-layers C-SS
 To add a window type G below F, first read the lines, polyline cells and labels as a grid. Pick a
 window that encloses the entire schedule.
 
-```ts
-export default editDrawing(
-  { file: "../1_Model/FLOOR PLAN.dwg", sha256: "6d6f…", name: "rev-1" },
-  (e, read) => {
-    const window = [
-      [1200, 860],
-      [1900, 1110],
-    ] as const;
-    const f = readSchedule(read, { window }).cells.find((c) => c.text === "F")!;
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "../1_Model/FLOOR PLAN.dwg", sha256: "6d6f…", name: "rev-1" }
+}
 
-    e.row(
-      { window },
-      {
-        after: f.row,
-        cells: ["G", "SINGLE HUNG", `3'-0"`, `2'-4"`, "NO", "YES", "ALUMINUM"],
-      },
-    );
-  },
-);
+pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
+    let schedule = ScheduleWhere { window: (xy(1200.0, 860.0), xy(1900.0, 1110.0)) }
+    let below = 0
+    for cell in read.schedule(schedule)?.cells {
+        if cell.text == "F" { below = cell.row }
+    }
+    let cells = ["G", "SINGLE HUNG", "3'-0\"", "2'-4\"", "NO", "YES", "ALUMINUM"]
+    let row = ScheduleChange { row: .After(below), cells: [] }
+    for text in cells { row.cells.push(.Some(text.clone())) }
+    e.row(schedule, [row])?
+}
 ```
 
 ### Read the original grid
 
-Call `readSchedule(read, { window, layout })` in model space or on a layout. `columns` and `rows`
-come from straight cell edges. Each entry in `cells` gives starting row and column, spans, box,
-plain text from top to bottom and content handles.
+Call `read.schedule(ScheduleWhere { window: (a, b) })?` in model space, or on a layout with
+`layout: .Some(name)`. `columns` and `rows` come from straight cell edges. Each entry in `cells`
+gives starting row and column, spans, box, plain text from top to bottom and content handles.
 
 - A merged cell appears once. Edges closer than 1/20 of the smallest text count as one.
 - An edge must close a cell and connect to the outside grid. Interior tags, rules and dashes
@@ -1201,8 +1110,8 @@ plain text from top to bottom and content handles.
 
 ### Insert before or after a row
 
-`e.row(schedule, { after, cells })` grows the grid downward by the template row's height. Use
-`{ before, cells }` to grow upward. Crossing frames and merged cells stretch, and the edit fills
+A `ScheduleChange` with `.After(row)` grows the grid downward by the template row's height. Use
+`.Before(row)` to grow upward. Crossing frames and merged cells stretch, and the edit fills
 missing bottom edges using the original pen.
 
 The new row copies boxes, lines, circles, text and paragraphs with their layers, styles, heights,
@@ -1210,9 +1119,9 @@ justification and pens. Give one value per cell, left to right.
 
 | Cell value  | Result                                                                |
 | ----------- | --------------------------------------------------------------------- |
-| String      | Replace the visible text and keep opening codes such as color.        |
-| `""`        | Leave the cell empty.                                                 |
-| `undefined` | Retain the original text. Required for a cell spanning multiple rows. |
+| `.Some(s)`  | Replace the visible text and keep opening codes such as color.        |
+| `.Some("")` | Leave the cell empty.                                                 |
+| `.None`     | Retain the original text. Required for a cell spanning multiple rows. |
 
 A spanning cell grows with the row. Its content stays at the top, middle or bottom according to
 the third containing its center. Inserting after the bottom row of a merged cell or before its top
@@ -1223,26 +1132,23 @@ row is ambiguous and fails.
 Give every insertion for a schedule in one call. Here B and C go below row 1. The second cell of
 the original row 2 changes as it moves down.
 
-```ts
-e.row(
-  schedule,
-  [
-    { after: 1, cells: ["B", "OFFICE"] },
-    { after: 1, cells: ["C", "HALL"] },
-  ],
-  { revise: [{ row: 2, cells: [undefined, "LOBBY"] }] },
-);
+```blood
+let schedule = ScheduleWhere { window: (xy(1200.0, 860.0), xy(1900.0, 1110.0)) }
+e.row(schedule, [
+    ScheduleChange { row: .After(1), cells: [.Some("B"), .Some("OFFICE")] },
+    ScheduleChange { row: .After(1), cells: [.Some("C"), .Some("HALL")] },
+    ScheduleChange { row: .Revise(2), cells: [.None, .Some("LOBBY")] }
+])?
 ```
 
-Count from 0 in the **original grid**. Use `ScheduleRow` for a required `after` field or
-`ScheduleInsertion` for either direction.
+Count from 0 in the **original grid**.
 
-1. Pick one direction per edge. List rows top to bottom even with `before`.
-2. Take formats and `undefined` values from the original template.
-3. In `revise`, give each cell a value once. Use `undefined` to leave it alone and `""` to clear
+1. Pick one direction per edge. List rows top to bottom even with `.Before`.
+2. Take formats and `.None` cells from the original template.
+3. In `.Revise`, give each cell a value once. Use `.None` to leave it alone and `.Some("")` to clear
    it. Revised text that moves is erased and redrawn.
 
-### Resolve a schedule `EditError`
+### Resolve a refused schedule row
 
 | Check          | What to do                                                                                                               |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -1261,34 +1167,38 @@ in the surrounding space.
 
 ## A revision: clouds, a delta and a row
 
-Call `e.revision` once per edit. Use the returned `cloud` to mark changes, `delta` to place the
-revision number and `row` to update the title block.
+Call `e.revision` once per edit. Then `e.cloud` marks changes, `e.delta` places the revision number
+and `e.revision_row` updates the title block.
 
-```ts
-export default editDrawing({ file: "./M-101.dwg", sha256: "9c1f…", name: "rev-2" }, (e, read) => {
-  const rev = e.revision({
-    number: "2",
-    date: "12/01/26",
-    description: "MEP COORDINATION",
-    by: "AI",
-  });
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "./M-101.dwg", sha256: "9c1f…", name: "rev-2" }
+}
 
-  e.change("4361E", { text: 'NEW RTU-2 ON 14" CURB' });
-  rev.delta({ cloud: rev.cloud(["4361E"]) });
-  rev.row({ layout: "M-101" });
-});
+pub fn edit(mut e: EditBuilder) fails { DrawingError } {
+    e.revision(RevisionRecord {
+        number: "2",
+        date: .Some("12/01/26"),
+        description: .Some("MEP COORDINATION"),
+        by: .Some("AI")
+    })?
+    e.change("4361E", EntityChange { text: .Some(.Value("NEW RTU-2 ON 14\" CURB")) })?
+    let cloud = e.cloud(.Handles(["4361E"]))?
+    e.delta(.Cloud(cloud))?
+    e.revision_row(.Layout("M-101", []))?
+}
 ```
 
 ### Place clouds around the change
 
-Call `rev.cloud(around, options)` or `e.cloud` with handles or `{ window: [corner, corner] }`.
+Call `e.cloud` with `.Handles([...])` or `.Window(a, b)`, and a `CloudPlacement` when it needs one.
 
-| Target                                            | Choose a space                                           |
-| ------------------------------------------------- | -------------------------------------------------------- |
-| Handles on one layout or shown by just one layout | Let the revision infer the sheet.                        |
-| Handles visible on several layouts                | Pass `options.layout`.                                   |
-| Window                                            | Set `layout` for paper or `model: true` for model space. |
-| Geometry in the model itself                      | Use `model: true`.                                       |
+| Target                                            | Choose a space                                        |
+| ------------------------------------------------- | ----------------------------------------------------- |
+| Handles on one layout or shown by just one layout | Let the revision infer the sheet.                     |
+| Handles visible on several layouts                | `CloudPlacement { space: .Layout("M-101") }`          |
+| Window                                            | `.Layout(name)` for paper or `.Model` for model space |
+| Geometry in the model itself                      | `CloudPlacement { space: .Model }`                    |
 
 Clouds use the final positions, including moves, new text lengths and new viewport positions.
 Erased objects use the old position. A move from one sheet to another puts the cloud on the
@@ -1308,46 +1218,44 @@ paper drawing including its border. Whole-sheet clouds fail.
 - **Route.** The default rectangle shifts outward to clear text, including through viewports. If
   blocked within bounds, it stays put and warns.
 
-Set `route: rectangleRoute` to skip the adjustment or supply your own route.
-
 ### Place the delta
 
-`rev.delta(at, options)` or `e.delta` inserts the file's delta block on the revision layer and
+`e.delta(at, placement)` inserts the file's delta block on the revision layer and
 writes the revision number into its attribute. A missing block fails.
 
-Pass a point with `layout` or `model: true`, or pass `{ cloud }` to place the delta just outside the
-cloud's upper right corner.
+Pass `.Cloud(cloud)` to place the delta just outside the cloud's upper right corner, or `.At(point)`
+with a `DeltaPlacement { space: ... }`.
 
 Existing inserts in that space determine scale. Otherwise use 1 on paper or the cloud's scale in the
 model.
 
 ### Fill the revision row
 
-Choose a form for `rev.row(where)`.
+Choose a form for `e.revision_row`.
 
-| Form                                     | Behavior                                                                                                   |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `{ grid: { window, layout } }`           | Fill the empty row next to the last filled one or add one with `e.row`.                                    |
-| `{ titleBlock: handle }` or `{ layout }` | Use `e.change` to fill attributes after the last numbered row, such as `REV1`, `DATE1`, `DESC1` and `BY1`. |
+| Form                                             | Behavior                                                                                                   |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `.Grid(ScheduleWhere { ... }, [])`               | Fill the empty row next to the last filled one or add one with `e.row`.                                    |
+| `.TitleBlock(handle, [])` or `.Layout(name, [])` | Use `e.change` to fill attributes after the last numbered row, such as `REV1`, `DATE1`, `DESC1` and `BY1`. |
 
 The grid grows upward if numbered rows sit above the heading. Match headings like `NO.`, `DATE`,
-`DESCRIPTION` and `BY` or supply `columns`. A merged cell with text counts as filled on every row it
-spans.
+`DESCRIPTION` and `BY` or list the columns, as in `[(.Number, 0), (.Date, 1)]`. A merged cell with
+text counts as filled on every row it spans.
 
-For attribute rows, supply `tags` or use numbered prefixes `REV`, `REV_NO`, `DATE`, `REV_DATE`,
-`DESC`, `DESCRIPTION`, `BY` or `INITIALS`. A match must start at the beginning. `NOTE1`,
-`SHEETNO1` and `ISSUE_DATE1` are excluded.
+For attribute rows, list the tags, as in `[(.Number, "REVNO")]`, or use numbered prefixes `REV`,
+`REV_NO`, `DATE`, `REV_DATE`, `DESC`, `DESCRIPTION`, `BY` or `INITIALS`. A match must start at the
+beginning. `NOTE1`, `SHEETNO1` and `ISSUE_DATE1` are excluded.
 
 ### Resolve layer and block names
 
-For a partial read, set `record.layer` explicitly. For numbered layers, use the current revision's
+For a partial read, set `layer` explicitly. For numbered layers, use the current revision's
 number. Cloud shape alone is ambiguous because shrubs can look identical.
 
-| Setting              | How the edit infers it                                                                               |
-| -------------------- | ---------------------------------------------------------------------------------------------------- |
-| `record.layer`       | Revision-named layer with existing clouds (like `G-ANNO-REVS`), delta layer or unique revision layer |
-| `record.delta.block` | Attributed block named for a delta or revision                                                       |
-| `record.delta.tag`   | Sole attribute or number prefix like `REV` or `DELTA`. `SHEET_NO` doesn't qualify.                   |
+| Setting       | How the edit infers it                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------- |
+| `layer`       | Revision-named layer with existing clouds (like `G-ANNO-REVS`), delta layer or unique revision layer |
+| `delta_block` | Attributed block named for a delta or revision                                                       |
+| `delta_tag`   | Sole attribute or number prefix like `REV` or `DELTA`. `SHEET_NO` doesn't qualify.                   |
 
 ### Resolve `edit-revision-cloud`
 
@@ -1356,18 +1264,14 @@ space. Clouds on off, frozen or nonplotting layers enclose nothing.
 
 | Change                          | Where coverage is needed                                                                                                            |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Addition, move or copy          | Final location. For an addition, use the reported ID or position and draw a window with `rev.cloud`.                                |
+| Addition, move or copy          | Final location. For an addition, use the reported ID or position and draw a window with `e.cloud`.                                  |
 | Erasure                         | Original location                                                                                                                   |
 | Change, stretch or reshape      | Both locations                                                                                                                      |
 | Revision clouds, deltas and row | No further cloud. A hand-drawn cloud on a revision layer also needs none, but only this revision's own clouds cover other geometry. |
 
-Read `revision.number` on the `Edit`. Optional `statements` and `rowAdditions` list the statement
-indices and addition positions used to write the row.
+### Diagnose a refused revision
 
-### Diagnose a revision `EditError`
-
-- **Order and inputs.** Declare one revision before its cloud, delta or row. Check argument
-  shapes.
+- **Order.** Declare one revision before its cloud, delta or row.
 - **Visibility.** Check for missing handles, mixed layouts or invisible targets.
 - **Cloud.** Give the window an area and a space. Check for too many arcs or an entire sheet inside
   the cloud.
@@ -1386,9 +1290,9 @@ When an edit affects a pasted workbook, flag it for the person issuing the sheet
 2. Record the frame handle **and** its drawing path relative to the edit file. Use the
    attachment's path for an attached frame. Different drawings can reuse a handle.
 
-```ts
-e.stale({ file: "./plan.dxf", handle: "1A3" }, "Update the total in row 5");
-e.unchanged({ file: "./notes.dxf", handle: "1A3" });
+```blood
+e.stale(WorkbookFrame { file: "./plan.dxf", handle: "1A3" }, "Update the total in row 5")?
+e.unchanged(WorkbookFrame { file: "./notes.dxf", handle: "1A3" })?
 ```
 
 After `tsdraft write`, inspect `workbooks` in each edit's JSON. The report covers the edited
@@ -1410,8 +1314,8 @@ without a visible frame warns. Neither call modifies or recalculates a workbook.
 
 ## The preview
 
-Run `tsdraft render` or `tsdraft dev` with the edit file. The normal picture shows
-`editedRead(read, edit)` with the drawing's pens and local xrefs.
+Run `tsdraft render` or `tsdraft dev` with the edit file. The normal picture shows the drawing with
+the edit made, its own pens and local xrefs.
 
 ### Compare the pictures
 
@@ -1444,35 +1348,27 @@ the statement's call.
   both positions. Move in block coordinates. Editing the insert covers the whole block.
 - **Multiple inserts.** The definition stays protected even if only one insert appears in the
   read.
-- **Several statements.** Pass the result of `editedRead` once as `after` to
-  `statementPlace(read, statement, after)` to share placement work.
 
 ### Check labels at plot size
 
-On paper, `inspectReadText` with `handles` reports `text-over-linework` within 1/32 in of layout
-linework. Both that gap and the paper edges use `ReadLayout.plotScale`, the paper units per
+On paper, a new or changed text gets `text-over-linework` within 1/32 in of layout
+linework. Both that gap and the paper edges use the layout's `plotScale`, the paper units per
 layout unit.
 
 For example, a layout drawn in inches on millimetre paper at 25.4 keeps 1/32 of a layout unit
 clear. A paper multileader note also checks text and linework
 [visible through a viewport](text.md#text-as-it-plots).
 
-For repeat previews, `dev` retains the read and entity fragments in a separate process. Saves
-reassemble those fragments, omitting erased entities and redrawing moved ones. Core helpers
-include `editPreview`, `changesPicture` and `statementPlace`.
-
 ## The copy
 
-`editDXF(bytes, edit, read)` edits a text DXF in 2018 format (`AC1032`). Unchanged records retain
-their original bytes and line endings. A no-op returns an identical file.
+A DXF copy is a text DXF in 2018 format (`AC1032`). Unchanged records retain their original bytes
+and line endings. A no-op returns an identical file.
 
-`editDWG(bytes, edit, read)` edits a DWG in 2018 format (`AC1032`), with the `read` that
-`dwgEditor.read(bytes)` gives. Records the edit does not change keep their bytes, and the
+A DWG copy is in 2018 format (`AC1032`). Records the edit does not change keep their bytes, and the
 sections around them are written anew.
 
-For `EditError`, check the source hash and read, format, binary encoding, record limits and lint
-errors. The file's records can also reject an operation. `statement` gives its position in the
-edit.
+When an edit is refused, check the source hash, format, binary encoding, record limits and
+diagnostics. The file's records can also reject an operation.
 
 ### What the DXF writer changes
 
@@ -1490,42 +1386,17 @@ The writer advances `$HANDSEED` past all new handles.
   increase table counts.
 - Objects append to `OBJECTS` with dictionary entries, classes to `CLASSES`.
 
-### Register a DWG editor
-
-The core edits a DWG with its own `dwgEditor` when no installed package reads DWG files. A
-package that reads DWG files can supply its own editor too, which `tsdraft write` then uses. It
-declares the editor next to its reader in `package.json`.
-
-```json
-{
-  "tsdraft": { "editors": { ".dwg": "./dist/edit.js" } }
-}
-```
-
-Export `editor` as a `FileEditor`, like the core's `dxfEditor`. Provide geometry reads, edit and
-structure checks, keyed records, owners and referenced handles.
-
-- **Read format.** Return a `DrawingRead` at the running `READ_FORMAT` (1). The CLI accepts format
-  0 from older readers, but consumes an editor's read directly.
-- **Handles.** Use `copyPlan(read, edit, seed)` or `copyPlanOf(read, edit)` for the read's seed.
-  Look up a record by `copyKey(statement, handle, of?)`.
-- **Anonymous blocks.** For recreated records including `*U` and attribute definitions, `of`
-  identifies the original insert.
-- **Diagnostics.** `isContext` identifies scale contexts. `Refusals` collects copy failures into
-  one `EditError`.
-
 ## The checks of every job
 
-`checkEditedCopy(editor, source, read, edit, written)` compares a copy with its own source. That
-separates existing defects from new ones. `tsdraft write` checks sheets after it has copies for
-the whole job.
+`tsdraft write` compares each copy with its own source, which separates existing defects from new
+ones. It checks sheets after it has copies for the whole job.
 
 | Check          | Passing condition                                                                                                                           |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `read-back`    | The file reads without increasing `unread.malformed`.                                                                                       |
 | `structure`    | No new structural defects. `own` counts preexisting ones.                                                                                   |
 | `before-after` | The records and read agree with the intended edit.                                                                                          |
-| `lint`         | No `lintEdit` errors, including additions.                                                                                                  |
+| `lint`         | No errors in the edit, including additions.                                                                                                 |
 | `sheets`       | All affected sheets can be drawn with the passing copies in place. Changed layouts produce PNG and PDF files. Repaths use byte checks only. |
 
 ### What `before-after` compares
@@ -1534,10 +1405,9 @@ the whole job.
   follow the edit or ownership of affected records.
   [Repaths have stricter checks](#a-new-path-for-an-xref).
 - New handles start at the original `$HANDSEED`. Only that seed changes in the header.
-- The read matches `editedRead` to nine digits. Counts of unrecognized object kinds stay within
-  source plus added records.
-- `ReadOptions.blocks` keeps `addedBlocks` separate during partial reads. Blocks still over the
-  limit must match the expected entity count and appear in `notCompared`.
+- The read matches the planned result to nine digits. Counts of unrecognized object kinds stay
+  within source plus added records.
+- Blocks over the read limit must match the expected entity count and appear in `notCompared`.
 
 ### When the first difference is a read limit
 
@@ -1545,11 +1415,10 @@ A partial read takes entities in file order when they fit the remaining budget. 
 length, erasing or adding an entity can change which later entities fit. The check names the first
 difference and flags this possible cause.
 
-Use `only` with model `{ areas }` or named `{ layouts }` around the edit. If the difference is
-inside a block, narrowing the window won't help. The read still takes whole blocks against
-`BLOCK_ITEMS`.
+Give `areas` or `layouts` around the edit in `source()`. If the difference is inside a block,
+narrowing the window won't help. The read still takes whole blocks.
 
-### What `dxfStructure(bytes)` checks
+### What `structure` checks
 
 Look for the same kinds of broken references that `AUDIT` reports in CAD.
 
@@ -1560,14 +1429,14 @@ Look for the same kinds of broken references that `AUDIT` reports in CAD.
 - A stored block insert list names every insert.
 
 Defects identify handles and names so source and copy can be compared even at different offsets.
-Unreadable groups produce one `unreadable` defect. The check never throws.
+Unreadable groups produce one `unreadable` defect.
 
 ## `tsdraft write`
 
 Use a separate output directory for edited copies. `tsdraft write` prints one JSON report per job.
 
-```text
-tsdraft write <edit file>... [--in-place] [--out <dir>] [--root <dir>] [--reader <package>] [--timeout <ms>]
+```sh
+tsdraft write rev-1.blood --out revised
 ```
 
 For a single DXF, `tsdraft render <edit file> --dxf <path>` runs the same job after a clean build.
@@ -1609,7 +1478,7 @@ Each affected edit's checks list `file`, `layout`, `png` and `pdf` per differenc
 1,600-pixel-wide PNG and plotted PDF use `<name>.layout-<layout>` under the relative path, numbered
 for collisions.
 
-For paper outside `PAPERS`, the PDF uses the read's units and medium rotation.
+For [a paper size of its own](layouts.md), the PDF uses the read's units and medium rotation.
 
 ### Locate and rerun the output
 
@@ -1628,13 +1497,6 @@ models and sheets.
 
 **Exit status.** Expect 0 when every copy was written and 2 otherwise. Without a PNG renderer,
 nothing is written.
-
-**The DWG editor.** The core edits a DWG unless an installed package reads DWG files. Then that
-package's editor is used. It is found like a reader (see [Which reader](command.md#which-reader))
-or named with `--reader`.
-
-When that package declares no editor, `write` refuses the file and does not fall back to the
-core's.
 
 ### Writing into the firm's file: `--in-place`
 
@@ -1662,22 +1524,3 @@ cannot repeat the plan in place because the backup now holds the original hash.
 Keep drawings closed during the write. On a shared folder someone could open a file between the
 last check and the rename. The backup keeps the file they opened.
 
-### Process and time limits
-
-| Limit of one edit's process                   | Default |
-| --------------------------------------------- | ------- |
-| The process's heap, as `--max-old-space-size` | 4096 MB |
-| The time until it answers                     | 300 s   |
-| The size of the file it writes                | 1 GB    |
-
-**Xref budget.** All xref reads share the edit deadline minus 30 seconds or one quarter of the
-timeout, whichever reserve is greater. A `--timeout` of 30 seconds or less skips all xref reads,
-even cached ones.
-
-Each read has at most 120 seconds within the remaining budget. Shared time exhausted or
-unavailable produces an entry in `warnings` and the edit continues without that read. A read
-reaching its own 120-second limit is omitted without a warning.
-
-Where available, `prlimit --core=1:1 --cpu=<seconds> --` bounds the process. A separate process
-draws changed sheets with the same heap and one edit's time per file drawn. Individual reads keep
-their own limits.

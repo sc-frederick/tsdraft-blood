@@ -1,0 +1,525 @@
+// The splines, hatches, multilines, images and civil points of a DWG.
+// entities.ts, aecc-point.ts and cogo-point.ts are the reference.
+namespace tsdraft
+
+priv fn dg_numbers(list: [DgValue]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in list { out.push(dx_number(v.x+0.0)) }
+    out
+}
+
+priv fn dg_points(list: [DgValue]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in list { out.push(dx_xy(v.x,v.y)) }
+    out
+}
+
+// A spline by fit points holds no control points, which are worked out as the
+// leading CAD app works them out. A closed one holds its first point again.
+pub fn DgReading.spline(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    let degree = r.num("degree")
+    if r.has("fitPoints") {
+        let fit = r.list("fitPoints")
+        for p in fit { if p.z.abs() > 1e-9 { return .Other("SPLINE in 3D") } }
+        // Before 2013 a spline holds no knot parameter, and its knots are spaced by the chord.
+        let mode = r.num("knotParameter")
+        if mode != 0.0 && mode != 1.0 && mode != 2.0 { return .Other("SPLINE of knot parameter ${dx_number(mode)}") }
+        if degree != 3.0 { return .Other("SPLINE by fit points of degree ${dx_number(degree)}") }
+        let n = fit.len()
+        let closed = n >= 4 && fit[0].x == fit[n-1].x && fit[0].y == fit[n-1].y
+        if n < 2 { return .Malformed("SPLINE with fewer than 2 fit points") }
+        d.pen(mut o,r,own)?
+        let input = std.bytes.Bytes.new()
+        input.push_byte(7)
+        input.push_byte(mode.to_u8())
+        for _ in 0..6 { input.push_byte(0) }
+        let tangents: u64 = 0
+        for key in ["startTangent","endTangent"] {
+            let t = r.point(key)
+            input.push_u64_le(t.x.to_bits())
+            input.push_u64_le(t.y.to_bits())
+            if t.x != 0.0 || t.y != 0.0 { o.put(key,dx_xy(t.x,t.y)); tangents += 1 }
+        }
+        for p in fit {
+            input.push_u64_le(p.x.to_bits())
+            input.push_u64_le(p.y.to_bits())
+        }
+        let out: Vec<u8> = Vec.filled((n+6)*8+(n+2)*16,0)
+        if curve_fit(input,mut out.view_of_mut()) == 0 { fail drawing_error("A spline of $n fit points is past what a read fits") }
+        let knots: Vec<str> = []
+        let controls: Vec<str> = []
+        for i in 0..n+6 { knots.push(dx_number(curve_number(out,i*8))) }
+        for i in 0..n+2 {
+            let at = (n+6)*8+i*16
+            controls.push(dx_xy(curve_number(out,at),curve_number(out,at+8)))
+        }
+        o.text("kind","spline")
+        o.num("degree",3.0)
+        o.array("knots",knots)
+        o.array("controlPoints",controls)
+        o.flag("closed",closed)
+        if closed && tangents == 2 { o.flag("periodic",true) }
+        o.array("fitPoints",dg_points(fit[0..if closed { n-1 } else { n }]))
+        o.num("fitTolerance",r.num("fitTolerance"))
+        o.text("knotSpacing",if mode == 0.0 { "chord" } else if mode == 1.0 { "square-root" } else { "uniform" })
+        return .Entity(DgMore {})
+    }
+    let controls: Vec<str> = []
+    let weights: Vec<str> = []
+    for c in r.list("controls") {
+        if c.get("point") is .Some(p) {
+            if p.z.abs() > 1e-9 { return .Other("SPLINE in 3D") }
+            controls.push(dx_xy(p.x,p.y))
+        } else { controls.push("[0,0]") }
+        weights.push(dx_number(c.num("weight",1.0)))
+    }
+    let knots = r.list("knots")
+    let n = knots.len()
+    if degree != degree.trunc() || degree < 1.0 || n.to_f64() != controls.len().to_f64()+degree+1.0 {
+        return .Malformed("SPLINE whose knots do not match its degree and control points")
+    }
+    d.pen(mut o,r,own)?
+    o.text("kind","spline")
+    o.num("degree",degree)
+    let held: Vec<str> = []
+    for k in knots { held.push(dx_number(k.x)) }
+    o.array("knots",held)
+    o.array("controlPoints",controls)
+    if r.num("weighted") == 1.0 { o.array("weights",weights) }
+    o.flag("closed",r.num("closed") == 1.0)
+    // Before 2013 a closed spline can be marked periodic even with clamped
+    // knots at the ends, which make it none.
+    if r.num("periodic") == 1.0 {
+        let clamped = true
+        for k in 1..degree.to_u64()+1 {
+            if knots[k].x != knots[0].x || knots[n-1-k].x != knots[n-1].x { clamped = false; break }
+        }
+        if r.has("splineFlags") || !clamped { o.flag("periodic",true) }
+    }
+    .Entity(DgMore {})
+}
+
+// A multiline's elements: each vertex's parameters place the element there, by
+// how far along the miter, then along the segment. A further one breaks it.
+pub fn DgReading.multiline(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    let count = r.num("linesInStyle").min(64.0).max(0.0).to_u64()
+    let elements: Vec<Vec<str>> = []
+    for _ in 0..count { elements.push([]) }
+    let broken = false
+    let vertices = r.list("vertices")
+    for k in 0..vertices.len() {
+        let v = vertices[k]
+        let at = v.point("point")
+        let along = v.point("direction")
+        let miter = v.point("miter")
+        let held = v.list("elements")
+        for i in 0..held.len() {
+            if held[i].num("parameterCount") > 2.0 { return .Other("MLINE with breaks") }
+            let parameters = held[i].list("parameters")
+            if parameters.is_empty() || i >= count { continue }
+            let offset = parameters[0].x
+            let start = if parameters.len() > 1 { parameters[1].x } else { 0.0 }
+            if start != 0.0 && k > 0 { broken = true }
+            elements[i].push(dx_xy(at.x+miter.x*offset+along.x*start,at.y+miter.y*offset+along.y*start))
+        }
+    }
+    if broken { return .Other("MLINE with breaks") }
+    d.pen(mut o,r,own)?
+    let kept: Vec<str> = []
+    for e in elements { if e.len() > 1 { kept.push(dx_array(e)) } }
+    o.text("kind","mline")
+    o.array("elements",kept)
+    o.flag("closed",(r.flags("openClosed") & 2) != 0)
+    .Entity(DgMore {})
+}
+
+// The points and bulges that draw a loop of a hatch, beside its analytic edges.
+priv struct DgLoop { face: f64, height: f64, points: Vec<str> = [], bulges: Vec<str> = [], bent: bool = false, edges: Vec<str> = [] }
+
+priv fn DgLoop.add(mut l: DgLoop, p: GeoPoint, bulge: f64 = 0.0) {
+    l.points.push(dg_flat_at(p,l.face))
+    if bulge != 0.0 { l.bent = true }
+    l.bulges.push(dx_number(if l.face == -1.0 { -bulge+0.0 } else { bulge+0.0 }))
+}
+
+priv fn DgLoop.world(l: DgLoop, p: GeoPoint) -> str { dx_world(if l.face == -1.0 { -p.x } else { p.x },p.y,l.height) }
+
+priv fn dg_hatch_parameter(a: f64, ratio: f64, circle: bool) -> f64 {
+    if circle { return dw_degrees(a) }
+    let turn = 2.0*std.f64.PI
+    let r = a%turn
+    let t = js_atan2(js_sin(r),ratio*js_cos(r))
+    (t+turn*((a-t)/turn+0.5).floor())*180.0/std.f64.PI
+}
+
+// An arc of a circle or an ellipse. A circle has a bulge, split into halves
+// where it is whole, and an ellipse straight sides, 64 to a turn.
+priv fn DgLoop.round(mut l: DgLoop, edge: DgValue, circle: bool) {
+    let center = edge.point("center")
+    let radius = edge.num("radius")
+    let axis = if circle { GeoPoint { x:radius,y:0.0 } } else { edge.point("majorEnd") }
+    let ratio = if circle { 1.0 } else { edge.num("ratio") }
+    let start = edge.num("startAngle")
+    let end = edge.num("endAngle")
+    let sign = if edge.num("counterclockwise") == 1.0 { 1.0 } else { -1.0 }
+    let turn = 2.0*std.f64.PI
+    let whole = ((end-start).abs()-turn).abs() <= 1e-9 || (circle && start == end)
+    let first = dg_hatch_parameter(start,ratio,circle)
+    let o = DxJson {}
+    o.text("kind","ellipse")
+    o.put("center",l.world(center))
+    o.put("majorAxis",dx_world(if l.face == -1.0 { -axis.x } else { axis.x },axis.y,0.0))
+    o.put("normal",dx_world(0.0,0.0,sign*l.face))
+    o.num("ratio",ratio)
+    o.num("startParameter",first)
+    o.num("endParameter",if whole { first+360.0 } else { dg_hatch_parameter(end,ratio,circle) })
+    l.edges.push(o.json())
+    let sweep = ((end-start)%turn+turn)%turn
+    if sweep == 0.0 && end != start { sweep = turn }
+    let from = if sign == 1.0 { start } else { -start }
+    if circle {
+        let pieces: u64 = if sweep >= turn { 2 } else { 1 }
+        let bulge = if pieces == 2 { sign } else { sign*js_tan(sweep/4.0) }
+        for i in 0..pieces {
+            let t = if i == 0 { from } else { from+sign*std.f64.PI }
+            l.add(GeoPoint { x:center.x+radius*js_cos(t),y:center.y+radius*js_sin(t) },bulge)
+        }
+        return
+    }
+    if !sweep.is_finite() { return }
+    let steps = (64.0*sweep/turn).ceil().max(1.0)
+    for i in 0..steps.to_u64() { l.add(scene_ellipse_point(center,axis,ratio,from+sign*sweep*i.to_f64()/steps)) }
+}
+
+// A spline as 16 straight sides to each span of its knots. False for one whose
+// knots do not match its degree and control points.
+priv fn DgLoop.spline(mut l: DgLoop, edge: DgValue) -> bool {
+    let degree = edge.num("degree")
+    let rational = edge.num("rational") == 1.0
+    let knots: Vec<f64> = []
+    for k in edge.list("knots") { knots.push(k.x) }
+    let poles: Vec<CurvePole> = []
+    let controls: Vec<str> = []
+    let weights: Vec<str> = []
+    for c in edge.list("controls") {
+        let p = c.point("point")
+        let w = if rational { c.num("weight",1.0) } else { 1.0 }
+        weights.push(dx_number(w))
+        controls.push(l.world(p))
+        poles.push(CurvePole { x:p.x*w,y:p.y*w,w })
+    }
+    if degree != degree.trunc() || degree < 1.0 || degree > 11.0 || poles.len().to_f64() <= degree ||
+        knots.len().to_f64() != poles.len().to_f64()+degree+1.0 { return false }
+    let n = degree.to_u64()
+    let spans: Vec<f64> = []
+    for k in n..poles.len()+1 { if spans.is_empty() || knots[k] > spans[spans.len()-1] { spans.push(knots[k]) } }
+    if spans.len() < 2 { return false }
+    for i in 1..spans.len() {
+        for j in 0..16 {
+            let u = spans[i-1]+(spans[i]-spans[i-1])*j.to_f64()/16.0
+            let p = curve_blossom(knots,poles,n,dx_span(knots,n,poles.len(),u),u,0.0,0)
+            l.add(GeoPoint { x:p.x/p.w,y:p.y/p.w })
+        }
+    }
+    let list: Vec<str> = []
+    for u in knots { list.push(dx_number(u)) }
+    let o = DxJson {}
+    o.text("kind","spline")
+    o.num("degree",degree)
+    o.array("knots",list)
+    o.array("controlPoints",controls)
+    if rational { o.array("weights",weights) }
+    l.edges.push(o.json())
+    true
+}
+
+pub fn DgReading.hatch(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64, face: f64) -> DgOutcome fails { DrawingError } {
+    let loops: Vec<str> = []
+    let associative = r.num("associative") == 1.0
+    for path in r.list("paths") {
+        let l = DgLoop { face,height:face*r.num("elevation") }
+        let poly = (path.flags("flags") & 2) != 0
+        if poly { for p in path.list("points") { l.add(p.point("point"),p.num("bulge")) } }
+        else {
+            for edge in path.list("edges") {
+                let kind = edge.num("type")
+                if kind == 1.0 {
+                    let from = edge.point("start")
+                    let line = DxJson {}
+                    line.text("kind","line")
+                    line.put("from",l.world(from))
+                    line.put("to",l.world(edge.point("end")))
+                    l.edges.push(line.json())
+                    l.add(from)
+                } else if kind == 2.0 || kind == 3.0 { l.round(edge,kind == 2.0) }
+                else if kind == 4.0 {
+                    if !l.spline(edge) {
+                        return .Malformed("HATCH with a spline edge whose knots do not match its degree and control points")
+                    }
+                } else { return .Malformed("HATCH with an edge of no known kind") }
+            }
+        }
+        let item = DxJson {}
+        item.array("points",l.points)
+        if l.bent { item.array("bulges",l.bulges) }
+        item.num("flags",path.num("flags"))
+        if associative {
+            // The entities an associative hatch's loop is made from.
+            let made: Vec<str> = []
+            for h in path.targets("boundaries",own) { made.push(std.json.encode(dg_hex(h))) }
+            if !made.is_empty() { item.array("boundaries",made) }
+        }
+        if !poly { item.array("edges",l.edges) }
+        loops.push(item.json())
+    }
+    d.pen(mut o,r,own)?
+    let solid = r.num("solid") == 1.0
+    o.text("kind","hatch")
+    o.text("pattern",r.s("name"))
+    o.flag("solid",solid)
+    let style = r.num("style")
+    o.text("style",if style == 1.0 { "outer" } else if style == 2.0 { "ignore" } else { "normal" })
+    if associative { o.flag("associative",true) }
+    o.array("loops",loops)
+    if !solid {
+        o.num("patternType",r.num("patternType"))
+        o.num("patternAngle",dw_degrees(r.num("patternAngle")))
+        o.num("patternScale",r.num("patternScale"))
+        if r.num("patternDouble") == 1.0 { o.flag("crossed",true) }
+        // The lines as the file holds them, their angles in radians where a DXF has degrees.
+        let lines: Vec<str> = []
+        for line in r.list("patternLines") {
+            let item = DxJson {}
+            let angle = dw_degrees(line.num("angle"))
+            item.num("angle",if face == -1.0 { 180.0-angle } else { angle })
+            item.put("base",dg_flat_at(line.point("through"),face))
+            item.put("offset",dg_flat_at(line.point("offset"),face))
+            let dashes = dg_numbers(line.list("dashes"))
+            if !dashes.is_empty() { item.array("dashes",dashes) }
+            lines.push(item.json())
+        }
+        o.array("patternLines",lines)
+    }
+    if r.num("gradient") != 0.0 { o.put("gradient",dg_gradient(r,face)) }
+    .Entity(DgMore {})
+}
+
+priv fn dg_gradient(r: DgValue, face: f64) -> str {
+    let degrees = r.num("gradientAngle")*(180.0/std.f64.PI)
+    let angle = if degrees.is_finite() { std.num.parse_f64(std.text.fmt_f64_sci(degrees,11)) ?? 0.0 } else { degrees }
+    let colors: Vec<str> = []
+    for held in r.list("gradientColors") {
+        let rgb = dw_cmc_bits(held,"color") ?? 0
+        if rgb >> 24 == 0xc2 && colors.len() < 2 { colors.push(dx_number((rgb & 0xffffff).to_f64())) }
+    }
+    let g = DxJson {}
+    g.text("name",r.s("gradientName"))
+    g.num("angle",if face == -1.0 { 180.0-angle } else { angle })
+    g.flag("centered",r.num("gradientShift") == 0.0)
+    g.array("colors",colors)
+    if r.num("gradientSingleColor") == 1.0 { g.num("tint",r.num("gradientTint").to_f32().to_f64()) }
+    g.json()
+}
+
+// A vector that leaves the plane by more than a billionth of its length.
+priv fn dg_tilted(r: DgValue, key: str) -> bool {
+    let i = r.find(key)
+    if i == r.children.len() { return false }
+    let v = r.children[i]
+    v.z.abs() > 1e-9*js_hypot(js_hypot(v.x,v.y),v.z)
+}
+
+// A point of an image's pixels, as its clip holds them, in the drawing.
+priv fn dg_pixel(r: DgValue, x: f64, y: f64) -> str {
+    let at = r.point("at")
+    let u = r.point("u")
+    let v = r.point("v")
+    let s = x+0.5
+    let t = r.point("pixels").y-y-0.5
+    dx_xy(at.x+s*u.x+t*v.x,at.y+s*u.y+t*v.y)
+}
+
+// A wipeout clips an image of one pixel to a polygon, or to a rectangle by two corners.
+pub fn DgReading.wipeout(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    if dg_tilted(r,"u") || dg_tilted(r,"v") { return .Other("WIPEOUT in 3D") }
+    d.pen(mut o,r,own)?
+    let rectangle = r.num("clipType") == 1.0
+    let held = r.list(if rectangle { "clipCorners" } else { "clipPoints" })
+    let points: Vec<str> = []
+    if rectangle && held.len() == 2 {
+        let a = GeoPoint { x:held[0].x,y:held[0].y }
+        let b = GeoPoint { x:held[1].x,y:held[1].y }
+        points = [dg_pixel(r,a.x,a.y),dg_pixel(r,b.x,a.y),dg_pixel(r,b.x,b.y),dg_pixel(r,a.x,b.y)]
+    } else { for p in held { points.push(dg_pixel(r,p.x,p.y)) } }
+    o.text("kind","wipeout")
+    o.array("points",points)
+    .Entity(DgMore {})
+}
+
+pub fn DgReading.image_entity(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    if dg_tilted(r,"u") || dg_tilted(r,"v") { return .Other("IMAGE in 3D") }
+    let definition = r.target("definition",own)
+    let path = if d.image(definition)? is .Some(k) { d.images[k].path.clone() } else { "" }
+    d.pen(mut o,r,own)?
+    let kind = r.num("clipType")
+    let held = r.list(if kind == 1.0 { "clipCorners" } else { "clipPoints" })
+    let n = held.len()
+    let corners: Vec<GeoPoint> = []
+    for p in held { corners.push(GeoPoint { x:p.x,y:p.y }) }
+    let inverted = r.num("clipMode") == 1.0
+    let pixels = r.point("pixels")
+    o.text("kind","image")
+    o.text("path",path)
+    if definition is .Some(h) { o.text("definition",dg_hex(h)) }
+    for key in ["pixels","at","u","v"] { o.put(key,r.at(key)) }
+    // The whole image's own boundary clips nothing, unless it is turned round.
+    if n > 0 && (r.num("clipOn") == 1.0 || inverted || !dx_whole_clip(kind,corners,pixels.x,pixels.y)) {
+        if kind != 1.0 && n > 1 && corners[0].x == corners[n-1].x && corners[0].y == corners[n-1].y { n -= 1 }
+        let clip: Vec<str> = []
+        for i in 0..n { clip.push(dg_pixel(r,corners[i].x,corners[i].y)) }
+        o.array("clip",clip)
+    }
+    let display = r.flags("display")
+    if inverted { o.flag("invertClip",true) }
+    if (display & 8) != 0 { o.flag("transparent",true) }
+    if (display & 1) == 0 { o.flag("hidden",true) }
+    if (display & 4) == 0 { o.flag("unclipped",true) }
+    for (key,usual) in [("brightness",50.0f64),("contrast",50.0),("fade",0.0)] {
+        let n = r.num(key,usual)
+        if n != usual { o.num(key,n) }
+    }
+    .Entity(DgMore {})
+}
+
+// A page of a PDF, whose clip is in inches from the page's lower-left corner.
+pub fn DgReading.underlay_entity(mut d: DgReading, mut o: DxJson, r: DgValue, own: u64) -> DgOutcome fails { DrawingError } {
+    let (nx,ny,nz) = r.direction("extrusion")
+    if nx.abs() > 1e-9 || ny.abs() > 1e-9 || !(nz > 0.0) { return .Other("PDFUNDERLAY in 3D") }
+    let flags = dx_int32(r.num("flags",2.0))
+    let definition = r.target("definition",own)
+    let (path,page) = ("","")
+    if d.underlay(definition)? {
+        if d.underlays.get_view(definition ?? 0) is .Some(held) { path = held.path.clone(); page = held.page.clone() }
+    }
+    let at = r.point("at")
+    let sx = r.num("scaleX",1.0)
+    let sy = r.num("scaleY",1.0)
+    let rotation = lint_angle(dw_degrees(r.num("rotation")))
+    let clip: Vec<str> = []
+    if r.list("clip").len() >= 2 {
+        let turn = rotation*std.f64.PI/180.0
+        let c = js_cos(turn)
+        let s = js_sin(turn)
+        for p in r.list("clip") {
+            let x = p.x*sx
+            let y = p.y*sy
+            clip.push(dx_xy(at.x+x*c-y*s,at.y+x*s+y*c))
+            if dx_past_doubles(clip[clip.len()-1]) { return .Malformed("PDFUNDERLAY whose clip is past the doubles") }
+        }
+    }
+    d.pen(mut o,r,own)?
+    o.text("kind","underlay")
+    o.text("path",path)
+    o.text("page",page)
+    if definition is .Some(h) { o.text("definition",dg_hex(h)) }
+    o.put("at",dx_xy(at.x,at.y))
+    o.put("scale",dx_xy(sx,sy))
+    o.num("rotation",rotation)
+    if !clip.is_empty() {
+        o.array("clip",clip)
+        if (flags & 1) == 0 { o.flag("unclipped",true) }
+        if (flags & 16) != 0 { o.flag("invertClip",true) }
+    }
+    if (flags & 4) != 0 { o.flag("monochrome",true) }
+    if (flags & 2) == 0 { o.flag("hidden",true) }
+    let fade = r.num("fade")
+    let contrast = r.num("contrast",100.0)
+    if fade != 0.0 { o.num("fade",fade) }
+    if contrast != 100.0 { o.num("contrast",contrast) }
+    .Entity(DgMore {})
+}
+
+// The one plan position the coordinate triples of an AECC_POINT's custom data
+// repeat, where one of its copies is level. None where that is not told.
+priv fn dg_survey_point(data: [u8], from: u64, to: u64, mut budget: DgBudget) -> Option<GeoPoint> fails { DrawingError } {
+    // Each position seen: 1 for one with no level copy, and 2 for one with.
+    let groups: std.BTreeMap<(u64,u64),u8> = std.BTreeMap.new()
+    let found: Option<GeoPoint> = .None
+    let several = false
+    for at in from..to {
+        if at+134 > to { break }
+        // Short forms of a number are plentiful in misaligned bits, and so are
+        // tiny and astronomically large ones.
+        if dw_civil_tag(data,at) != 0 || dw_civil_tag(data,at+66) != 0 { continue }
+        let x = dw_civil_number(data,at+2)
+        let y = dw_civil_number(data,at+68)
+        if !(x.abs() >= 1e-6 && x.abs() <= 1e9 && y.abs() >= 1e-6 && y.abs() <= 1e9) { continue }
+        let z = match dw_civil_tag(data,at+132) {
+            0 => if at+198 <= to { dw_civil_number(data,at+134) } else { continue },
+            1 => 1.0, 2 => 0.0, _ => continue
+        }
+        if !z.is_finite() { continue }
+        budget.take(11,"triples")?
+        let key = (x.to_bits(),y.to_bits())
+        let seen = groups.get_cloned(key) ?? 0u8
+        let flat = seen == 2 || z == 0.0
+        if seen != 0 && flat {
+            if found is .Some(p) { if p.x != x || p.y != y { several = true } }
+            found = .Some(GeoPoint { x,y })
+        }
+        groups.insert(key,if flat { 2u8 } else { 1u8 })
+    }
+    if several { .None } else { found }
+}
+
+// An AECC_COGO_POINT draws itself as two equal axis-aligned segments that
+// cross at their midpoints. Only that proves where it is. False for graphics
+// that do not read.
+priv fn dg_marker(bytes: [u8]) -> (bool,Option<GeoPoint>) {
+    let n = bytes.len()
+    if n < 8 || std.bytes.load_u32_le(bytes,0).to_u64() != n { return (false,.None) }
+    let count = std.bytes.load_u32_le(bytes,4).to_u64()
+    if count == 0 || count > (n-8)/8 { return (false,.None) }
+    let ends: Vec<f64> = []
+    let lines: u64 = 0
+    let plain = true
+    let at: u64 = 8
+    for _ in 0..count {
+        if at+8 > n { return (false,.None) }
+        let size = std.bytes.load_u32_le(bytes,at).to_u64()
+        let kind = std.bytes.load_u32_le(bytes,at+4)
+        if size < 8 || at+size > n { return (false,.None) }
+        match kind {
+            // Text, and the transforms of what follows.
+            10 | 11 | 29 | 30 | 31 | 36 | 38 => { plain = false }
+            6 => {
+                if size < 12 || (size-12)%24 != 0 || std.bytes.load_u32_le(bytes,at+8).to_u64() != (size-12)/24 { return (false,.None) }
+                lines += 1
+                if size == 60 { for k in 0..6 { ends.push(dg_f64(bytes,at+12+8*k)) } }
+            }
+            _ => {}
+        }
+        at += size
+    }
+    if at != n { return (false,.None) }
+    if !plain || lines != 2 || ends.len() != 12 { return (true,.None) }
+    for e in ends { if !e.is_finite() { return (true,.None) } }
+    let (a,b): (u64,u64) = if dg_runs(ends,0,1) && dg_runs(ends,6,0) { (0,6) } else if dg_runs(ends,0,0) && dg_runs(ends,6,1) { (6,0) } else { return (true,.None) }
+    let across = dg_run(ends,a)
+    if !(across > 0.0) || (across-dg_run(ends,b)).abs() > across.max(1.0)*1e-7 { return (true,.None) }
+    let x = (ends[a]+ends[a+3])/2.0
+    let y = (ends[a+1]+ends[a+4])/2.0
+    let z = (ends[a+2]+ends[a+5])/2.0
+    let other = (ends[b+2]+ends[b+5])/2.0
+    let gap = js_hypot(js_hypot(x-(ends[b]+ends[b+3])/2.0,y-(ends[b+1]+ends[b+4])/2.0),z-other)
+    if !x.is_finite() || !y.is_finite() || z.abs() > 1e-9 || other.abs() > 1e-9 || gap > 1e-7 { return (true,.None) }
+    (true,.Some(GeoPoint { x,y }))
+}
+
+priv fn dg_run(ends: [f64], at: u64) -> f64 { js_hypot(js_hypot(ends[at+3]-ends[at],ends[at+4]-ends[at+1]),ends[at+5]-ends[at+2]) }
+
+// Whether a segment does not move along an axis, 0 for x and 1 for y.
+priv fn dg_runs(ends: [f64], at: u64, axis: u64) -> bool {
+    let size = dg_run(ends,at)
+    size > 0.0 && (ends[at+3+axis]-ends[at+axis]).abs() <= size*1e-9
+}

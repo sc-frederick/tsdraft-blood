@@ -1,0 +1,268 @@
+// The problems of a standard's title blocks and sheet formats, for standard-collect.blood.
+namespace tsdraft
+
+priv struct ScTitles {
+    priv blocks: Map<str,ScOwner> = Map.new()
+    priv styles: Map<str,ScOwner> = Map.new()
+    priv xrefs: Map<str,ScOwner> = Map.new()
+    priv order: Vec<str> = []
+    priv roles: Map<str,str> = Map.new()
+}
+
+priv fn sc_box(n: std.json.DocNode) -> [f64; 4] {
+    [lint_written(cad_at(n,0)),lint_written(cad_at(n,1)),lint_written(cad_at(n,2)),lint_written(cad_at(n,3))]
+}
+
+priv fn sc_box_in(mut t: ScTables, n: std.json.DocNode, outer: [f64; 4], shown: str, what: str, path: str) {
+    let b = sc_box(n)
+    if !(b[0] < b[2] && b[1] < b[3]) {
+        standard_add(mut t.problems,path,"A box is [left, bottom, right, top], with left less than right and bottom less than top")
+    } else if b[0] < outer[0] || b[1] < outer[1] || b[2] > outer[2] || b[3] > outer[3] {
+        standard_add(mut t.problems,path,"The box reaches past $what, [$shown]")
+    }
+}
+
+priv fn sc_shown_box(n: std.json.DocNode) -> str {
+    "${model_number(cad_at(n,0))}, ${model_number(cad_at(n,1))}, ${model_number(cad_at(n,2))}, ${model_number(cad_at(n,3))}"
+}
+
+priv fn sc_paper(mut t: ScTables, name: str, path: str) -> Option<CadPaper> {
+    let paper = cad_paper(name) ?? return .None
+    let units = if paper.inches { "in" } else { "mm" }
+    if units != t.units {
+        standard_add(mut t.problems,path,"The paper ${std.json.encode(name)} is in \"$units\", and the standard's paperUnits are ${std.json.encode(t.units)}")
+    }
+    .Some(move paper)
+}
+
+priv fn sc_units(units: str, paper: str) -> str {
+    "The drawing is in ${std.json.encode(units)}, and the standard's paperUnits are ${std.json.encode(paper)}. A title block is drawn in paper units"
+}
+
+priv fn sc_owned(mut t: ScTables, mut found: Map<str,ScOwner>, kind: str, name: str, json: str, id: str, path: str) {
+    let key = sc_audit(name)
+    if found.get_view(key) is .Some(other) {
+        if other.json != json {
+            standard_add(mut t.problems,"$path.block","The title blocks ${std.json.encode(other.owner)} and ${std.json.encode(id)} both hold a $kind ${std.json.encode(name)}, with different definitions. A drawing holds one $kind of a name: give one of them another name")
+        }
+        return
+    }
+    found.insert(move key,ScOwner { name:name.clone(),json:json.clone(),owner:id.clone() })
+}
+
+priv fn sc_holds(d: std.json.DocNode, leader: bool) -> bool {
+    let blocks = cad_field(d,"blocks")
+    let lists: Vec<std.json.DocNode> = [cad_field(d,"entities")]
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(b) { lists.push(cad_field(b,"entities")) }
+    for list in lists {
+        let scan = list.elems()
+        while scan.next(list) is .Some(e) {
+            let kind = cad_str(e,"kind")
+            if if leader { kind == "leader" } else { kind.ends_with("-dimension") } { return true }
+        }
+    }
+    false
+}
+
+// What a title block's drawing brings into a sheet's. The tags of its block, or nothing where the
+// drawing has no such block.
+priv fn sc_title_drawing(mut t: ScTables, mut titles: ScTitles, d: std.json.DocNode, block: str, id: str, title: str) -> Option<std.Set<str>> fails { DrawingError } {
+    let path = "$title.block"
+    if cad_str(d,"units") != t.units { standard_add(mut t.problems,path,sc_units(cad_str(d,"units"),t.units)) }
+    let blocks = cad_field(d,"blocks")
+    let by_name: Map<str,u64> = Map.new()
+    let rows: Vec<std.json.DocNode> = []
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(b) { by_name.insert(author_key(cad_str(b,"name")),rows.len()); rows.push(b) }
+    let .Some(start) = by_name.lookup(author_key(block)) else {
+        standard_add(mut t.problems,path,"The title block's drawing has no block ${std.json.encode(block)}, which blockName names")
+        return .None
+    }
+    for (field,what) in [("dimensionStyles","a dimension style"),("leaderStyles","a leader style"),("layouts","a layout"),("xrefs","an xref")] {
+        if cad_count(d,field) > 0 { standard_add(mut t.problems,path,"A title block's drawing cannot hold $what") }
+    }
+    if sc_holds(d,false) { standard_add(mut t.problems,path,"A title block's drawing cannot hold a dimension") }
+    if sc_holds(d,true) { standard_add(mut t.problems,path,"A title block's drawing cannot hold a leader") }
+    let lines = cad_field(d,"linetypes")
+    let scan = lines.elems()
+    while scan.next(lines) is .Some(line) {
+        let name = cad_str(line,"name")
+        let shown = std.json.encode(name)
+        let .Some(own) = sc_value(t,"linetypes",name) else {
+            standard_add(mut t.problems,path,"The title block's drawing defines the linetype $shown, which the standard does not have")
+            continue
+        }
+        let given = read_json(own)?
+        let same = cad_str(given.root(),"description") == cad_str(line,"description") &&
+            canonical_json(rp_raw(given.root(),"pattern"))? == canonical_json(rp_raw(line,"pattern"))?
+        if !same { standard_add(mut t.problems,path,"The title block's drawing defines the linetype $shown otherwise than the standard does") }
+    }
+    let todo: Vec<u64> = [start]
+    let seen: std.Set<u64> = std.Set.new()
+    let _ = seen.insert(start)
+    let used: std.Set<str> = std.Set.new()
+    let tags: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    while i < todo.len() {
+        let b = rows[todo[i]]
+        let layers: std.Set<str> = std.Set.new()
+        for field in ["entities","attributes"] {
+            let list = cad_field(b,field)
+            let items = list.elems()
+            while items.next(list) is .Some(e) {
+                let layer = cad_str(e,"layer")
+                if layers.insert(layer.clone()) && layer != "0" && sc_find(t,"layers",layer).is_none() {
+                    standard_add(mut t.problems,path,"The block ${std.json.encode(cad_str(b,"name"))} draws on the layer ${std.json.encode(layer)}, which is not a layer of the standard. A title block draws on layer 0 or on layers of the standard")
+                }
+                let kind = cad_str(e,"kind")
+                if field == "attributes" { if i == 0 { let _ = tags.insert(cad_str(e,"tag")) } }
+                else if kind == "insert" {
+                    if by_name.lookup(author_key(cad_str(e,"block"))) is .Some(j) { if seen.insert(j) { todo.push(j) } }
+                }
+                if (field == "attributes" || kind == "text" || kind == "paragraph") && e.get("style").is_some() {
+                    let _ = used.insert(author_key(cad_str(e,"style")))
+                }
+            }
+        }
+        i += 1
+    }
+    for j in todo {
+        sc_owned(mut t,mut titles.blocks,"block",cad_str(rows[j],"name"),canonical_json(rows[j].raw_bytes())?,id,title)
+    }
+    let styles = cad_field(d,"textStyles")
+    let all = styles.elems()
+    while all.next(styles) is .Some(style) {
+        let name = cad_str(style,"name")
+        if !used.contains(author_key(name)) { continue }
+        sc_owned(mut t,mut titles.styles,"text style",name,canonical_json(style.raw_bytes())?,id,title)
+        if titles.roles.lookup(sc_audit(name)) is .Some(role) {
+            standard_add(mut t.problems,path,"The title block's text style ${std.json.encode(name)} has the name of the text style of the role ${std.json.encode(role)}. Give one of them another name")
+        }
+    }
+    .Some(move tags)
+}
+
+priv fn sc_fields(mut t: ScTables, n: std.json.DocNode, path: str, paper: Option<CadPaper>, tags: Option<std.Set<str>>) {
+    let xref = n.get("xref").is_some()
+    let block = n.get("block").is_some()
+    let fields = cad_field(n,"fields")
+    for m in sc_members(n,"fields") {
+        let cursor = m.cursor
+        let f = cursor.next(fields) ?? continue
+        let at = "$path.fields[${std.json.encode(m.key)}]"
+        if f.value.get("box") is .Some(b) {
+            if paper is .Some(p) { sc_box_in(mut t,b,[0.0,0.0,p.width,p.height],"0, 0, ${model_number(p.width)}, ${model_number(p.height)}","the paper","$at.box") }
+        }
+        let source = cad_str(f.value,"source","attribute")
+        if source != "attribute" && !xref {
+            standard_add(mut t.problems,"$at.source","A field whose source is ${std.json.encode(source)} is a field of the xref's drawing that the leading CAD app fills, and this title block has no xref")
+        }
+        if (source == "fileName" || source == "layoutName") && t.one { standard_add(mut t.problems,"$at.source",SC_READS_A_NAME) }
+        if source != "attribute" { continue }
+        if !block {
+            standard_add(mut t.problems,at,"A field whose source is \"attribute\" is written in an attribute of the title block's block, and this title block has no block")
+        } else if tags is .Some(known) {
+            if !known.contains(m.key) {
+                standard_add(mut t.problems,at,"The block ${std.json.encode(cad_str(n,"blockName"))} has no attribute with the tag ${std.json.encode(m.key)}, which a field whose source is \"attribute\" is written in")
+            }
+        }
+    }
+}
+
+priv const SC_READS_A_NAME: str = "Under sheetFiles \"one-drawing\" no field reads the file's name or the layout's name: the builder writes each field a sheet fills as an attribute. One drawing has one file name, and its layouts' names are its sheets' numbers, which the builder writes as attributes, so a field that read the layout's name in the title's place would plot the number there. Make the field an attribute"
+
+priv fn sc_title_blocks(mut t: ScTables) fails { DrawingError } {
+    let titles = ScTitles {}
+    for e in sc_list(t,"textRoles") {
+        let doc = read_json(e.value)?
+        titles.roles.insert(sc_audit(cad_str(doc.root(),"styleName",e.name.ascii_upper_str())),e.name.clone())
+    }
+    for e in sc_list(t,"titleBlocks") {
+        let doc = read_json(e.value)?
+        let n = doc.root()
+        let path = e.path
+        let paper = sc_paper(mut t,cad_str(n,"paper"),"$path.paper")
+        sc_references(mut t,"titleBlocks",n,path,e.kept)
+        let block = n.get("block").is_some()
+        let xref = n.get("xref").is_some()
+        let named = n.get("blockName").is_some()
+        if !block && !xref { standard_add(mut t.problems,path,"A title block has a block that tsdraft draws, an xref of the firm's own drawing, or both") }
+        if block && !named { standard_add(mut t.problems,"$path.blockName","A title block with a block names it with blockName") }
+        if !block && named { standard_add(mut t.problems,"$path.blockName","blockName names the block of block, and this title block has no block") }
+        if n.get("preview").is_some() && !xref { standard_add(mut t.problems,"$path.preview","A preview is drawn in place of an xref, and this title block has no xref") }
+        let area = cad_field(n,"drawingArea")
+        if paper is .Some(p) { sc_box_in(mut t,area,[0.0,0.0,p.width,p.height],"0, 0, ${model_number(p.width)}, ${model_number(p.height)}","the paper","$path.drawingArea") }
+        if n.get("box") is .Some(b) { sc_box_in(mut t,b,sc_box(area),sc_shown_box(area),"the drawing area","$path.box") }
+        // What the drawing holds twice is told after the fields, so its problems are kept back.
+        let before = t.problems
+        t.problems = StandardProblems {}
+        let drawn: Option<std.Set<str>> = .None
+        let held: StandardProblems = StandardProblems {}
+        if block && named {
+            let own = read_json(rp_raw(n,"block"))?
+            drawn = sc_title_drawing(mut t,mut titles,own.root(),cad_str(n,"blockName"),e.name,path)?
+        }
+        for line in t.problems.shown { if sc_twice(line) { held.shown.push(line.clone()) } else { before.shown.push(line.clone()) } }
+        before.count += t.problems.count
+        t.problems = move before
+        sc_fields(mut t,n,path,paper,drawn)
+        if n.get("preview") is .Some(preview) {
+            let units = cad_str(preview,"units")
+            if units != t.units { standard_add(mut t.problems,"$path.preview",sc_units(units,t.units)) }
+        }
+        for line in held.shown { t.problems.shown.push(line.clone()) }
+        if n.get("xref") is .Some(ref) {
+            let name = cad_str(ref,"name")
+            let file = cad_str(ref,"path")
+            let key = sc_audit(name)
+            if titles.xrefs.get_view(key) is .Some(other) {
+                if other.json != file {
+                    standard_add(mut t.problems,"$path.xref.path","The title blocks ${std.json.encode(other.owner)} and ${std.json.encode(e.name)} both have an xref ${std.json.encode(name)}, at different paths. A drawing holds one xref of a name: give one of them another name")
+                }
+            } else {
+                titles.order.push(key.clone())
+                titles.xrefs.insert(move key,ScOwner { name:move name,json:move file,owner:e.name.clone() })
+            }
+        }
+    }
+    for key in titles.order {
+        let xref = titles.xrefs.get_cloned(key) ?? continue
+        if titles.blocks.get_view(key) is .Some(block) {
+            standard_add(mut t.problems,"titleBlocks[${std.json.encode(xref.owner)}].xref.name","The xref ${std.json.encode(xref.name)} has the name of the block ${std.json.encode(block.name)} of the title block ${std.json.encode(block.owner)}. An xref is a block to the leading CAD app: give one of them another name")
+        }
+    }
+}
+
+priv fn sc_same_paper(a: str, b: str) -> bool {
+    let p = cad_paper(a) ?? return false
+    let q = cad_paper(b) ?? return true
+    p.media == q.media && p.rotated == q.rotated
+}
+
+priv fn sc_twice(line: str) -> bool {
+    line.contains(".block: The title blocks ") || line.contains(".block: The title block's text style ")
+}
+
+priv fn sc_sheet_formats(mut t: ScTables) fails { DrawingError } {
+    for e in sc_list(t,"sheetFormats") {
+        let doc = read_json(e.value)?
+        let n = doc.root()
+        let name = cad_str(n,"paper")
+        let paper = sc_paper(mut t,name,"${e.path}.paper")
+        sc_references(mut t,"sheetFormats",n,e.path,e.kept)
+        let raw = sc_value(t,"titleBlocks",cad_str(n,"titleBlock")) ?? continue
+        let title = read_json(raw)?
+        let other = cad_str(title.root(),"paper")
+        if paper.is_some() && !sc_same_paper(name,other) {
+            standard_add(mut t.problems,"${e.path}.paper","The sheet format's paper, ${std.json.encode(name)}, is not its title block's, ${std.json.encode(other)}")
+        }
+        let area = cad_field(title.root(),"drawingArea")
+        let zones = cad_field(n,"zones")
+        for m in sc_members(n,"zones") {
+            let cursor = m.cursor
+            let f = cursor.next(zones) ?? continue
+            sc_box_in(mut t,f.value,sc_box(area),sc_shown_box(area),"the title block's drawing area","${e.path}.zones[${std.json.encode(m.key)}]")
+        }
+    }
+}

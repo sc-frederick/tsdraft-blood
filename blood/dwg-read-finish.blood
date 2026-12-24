@@ -1,0 +1,357 @@
+// The read of a DWG from its bytes to its JSON. reader.ts is the reference.
+namespace tsdraft
+
+// The record of each edit of tsdraft's, from the drawing's TSDRAFT dictionary.
+priv fn DgReading.read_edits(mut d: DgReading) fails { DrawingError } {
+    for (name,h) in d.named("TSDRAFT")? {
+        let groups = d.xrecord(.Some(h))? ?? continue
+        if d.edits.len() >= 200000 { continue }
+        let additions: Vec<str> = []
+        let id = ""
+        for g in groups {
+            if g.code == 1 { id = g.text.clone() ?? "" }
+            else if g.code == 2 && !id.is_empty() {
+                let handle = dx_handle(def_trim(g.text.clone() ?? ""))
+                if !handle.is_empty() {
+                    let item = DxJson {}
+                    item.text("id",id)
+                    item.text("handle",dx_key(handle))
+                    additions.push(item.json())
+                }
+                id = ""
+            }
+        }
+        let o = DxJson {}
+        o.text("name",name)
+        o.text("handle",dg_hex(h))
+        o.array("additions",additions)
+        d.edits.push(o.json())
+    }
+}
+
+@derive(Copy)
+priv struct DgDrawn { by: u64, handle: u64, at: u64 }
+
+// The order a store draws what it keeps in, where a sort table gives one, and
+// its entities without those its names left out.
+priv fn DgReading.draw_order(mut d: DgReading, s: u64) -> Option<Vec<str>> {
+    let list: Vec<DgDrawn> = []
+    let sorted = d.places[s].sorts.is_some()
+    if d.places[s].sorts is .Some(sorts) {
+        for k in 0..d.places[s].handles.len() {
+            if d.stores[s].entities[k].is_empty() { continue }
+            let handle = d.places[s].handles[k]
+            list.push(DgDrawn { by:sorts.get_cloned(handle) ?? handle,handle,at:k })
+        }
+    }
+    d.stores[s].entities = d.stores[s].kept()
+    if !sorted { return .None }
+    list.sort_by() { a,b => if a.by == b.by { std.Ord.cmp(a.at,b.at) } else { std.Ord.cmp(a.by,b.by) } }
+    let out: Vec<str> = []
+    for e in list { out.push(std.json.encode(dg_hex(e.handle))) }
+    .Some(out)
+}
+
+pub fn DgReading.block_list(mut d: DgReading) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..d.blocks.len() {
+        let s = d.blocks[k]
+        let order = d.draw_order(s)
+        let info = std.mem.replace(mut d.stores[s].info,DxJson {})
+        info.array("entities",d.stores[s].entities)
+        info.array("attributeDefinitions",d.stores[s].definitions)
+        info.put("other",d.stores[s].other.json())
+        if order is .Some(list) { info.array("drawOrder",list) }
+        out.push(info.json())
+    }
+    out
+}
+
+pub struct DgSheet { layout: u64, store: Option<u64> }
+
+// The layouts in the order of their tabs, each paper space the first's that
+// names it, and the name of the layout that has each.
+priv fn DgReading.sheets(mut d: DgReading, mut named: std.BTreeMap<u64,str>) -> Vec<DgSheet> {
+    let order: Vec<u64> = []
+    for i in 0..d.layouts.len() { order.push(i) }
+    order.sort_by() { a,b =>
+        if d.layouts[a].tab < d.layouts[b].tab { .Less } else if d.layouts[a].tab > d.layouts[b].tab { .Greater } else { std.Ord.cmp(a,b) }
+    }
+    let out: Vec<DgSheet> = []
+    for i in order {
+        let store: Option<u64> = .None
+        if d.layouts[i].record is .Some(h) {
+            if named.contains(h) { d.malformed.add("a layout whose paper space another layout has") }
+            else { named.insert(h,d.layouts[i].name.clone()); store = d.spaces.get_cloned(h) }
+        }
+        // The model tab's layout is model space's, which the read holds as `model`.
+        if store == d.model || std.text.upper(d.layouts[i].name) == "MODEL" { continue }
+        out.push(DgSheet { layout:i,store })
+    }
+    out
+}
+
+// The viewports of a paper space, less its own view of the paper, which is
+// told by its place.
+priv fn DgReading.windows(d: DgReading, s: u64) -> Vec<str> {
+    let own: u64 = if d.places[s].own is .Of(h) { h } else { 0 }
+    let out: Vec<str> = []
+    for w in d.places[s].windows { if w.handle != own { out.push(w.json.clone()) } }
+    out
+}
+
+// The view the file opens at: model space's own, or that of the paper in the
+// header's paper space.
+priv fn DgReading.opens_at(d: DgReading, named: std.BTreeMap<u64,str>) -> Option<str> {
+    if !d.vars.is("TILEMODE",0.0) { return d.view.clone() }
+    let h = d.variable_handle("paperSpaceBlock") ?? return .None
+    let name = named.get_view(h) ?? return .None
+    let s = d.spaces.get_cloned(h) ?? return .None
+    let .Of(own) = d.places[s].own else { return .None }
+    for w in d.places[s].windows {
+        if w.handle != own { continue }
+        let width = if w.height > 0.0 { w.tall*w.width/w.height } else { 0.0 }
+        if !width.is_finite() { return .None }
+        let o = DxJson {}
+        o.text("layout",name)
+        o.put("center",w.center)
+        o.num("height",w.tall)
+        o.num("width",width)
+        return .Some(o.json())
+    }
+    .None
+}
+
+priv fn DgReading.header(d: DgReading, scale: Option<f64>, frame: Option<f64>) -> str {
+    let o = DxJson {}
+    for (key,name) in [("insunits","INSUNITS"),("ltscale","LTSCALE"),("psltscale","PSLTSCALE"),("dimscale","DIMSCALE"),
+        ("pdmode","PDMODE"),("pdsize","PDSIZE")] { if d.vars.has(name) { dg_put_number(mut o,key,d.vars.n(name)) } }
+    if d.vars.get("HANDSEED") is .Some(v) { o.text("handseed",dg_hex(v.h)) }
+    if d.measurement is .Some(n) { o.num("measurement",n) }
+    if scale is .Some(n) { o.num("msltscale",n) }
+    if frame is .Some(n) { o.num("wipeoutFrame",n) }
+    if d.dimstyle_names.get_cloned(d.variable_handle("DIMSTYLE") ?? 0) is .Some(name) { o.text("dimstyle",name) }
+    if d.style_names.get_cloned(d.variable_handle("TEXTSTYLE") ?? 0) is .Some(name) { o.text("textstyle",name) }
+    if d.layer_names.get_cloned(d.variable_handle("CLAYER") ?? 0) is .Some(name) { o.text("clayer",name) }
+    o.json()
+}
+
+// The images the drawing's dictionary lists, and the PDF pages: those it lists,
+// then the others in the order of their handles.
+priv fn DgReading.media(d: DgReading, mut o: DxJson) {
+    let images: Vec<str> = []
+    for i in d.image_list {
+        let image = d.images[i]
+        let item = DxJson {}
+        item.text("handle",dg_hex(image.handle))
+        item.text("name",image.name)
+        item.text("path",image.path)
+        item.put("pixels",image.pixels)
+        item.flag("loaded",image.loaded)
+        item.num("images",image.images.to_f64())
+        images.push(item.json())
+    }
+    o.array("images",images)
+    let handles = d.underlay_list.clone()
+    for (h,page) in d.underlays.entries_cloned() { if page.name.is_none() { handles.push(h) } }
+    let pages: Vec<str> = []
+    for h in handles {
+        if pages.len() >= d.rooms.limits.census { break }
+        let page = d.underlays.get_view(h) ?? continue
+        let item = DxJson {}
+        item.text("handle",dg_hex(h))
+        item.text("name",page.name.clone() ?? "")
+        item.text("path",page.path)
+        item.text("page",page.page)
+        item.num("underlays",(d.underlay_uses.get_cloned(h) ?? 0).to_f64())
+        pages.push(item.json())
+    }
+    o.array("underlays",pages)
+}
+
+// Walks the whole file. `scales` are the three variables of the drawing's own
+// dictionary a read gives, which the sweep takes for housekeeping.
+priv fn DgReading.walk_file(mut d: DgReading) -> Vec<Option<f64>> fails { DrawingError } {
+    d.seen = Vec.filled(d.doc.kinds.len(),false)
+    d.lost = Vec.filled(d.doc.kinds.len(),false)
+    d.read_tables()?
+    d.paragraph_copies()?
+    d.read_blocks()?
+    d.name_styles()
+    d.charge_names()
+    d.read_layouts()?
+    d.read_edits()?
+    d.read_clips()?
+    let out: Vec<Option<f64>> = []
+    for name in ["MSLTSCALE","WIPEOUTFRAME","PDFFRAME"] { out.push(d.variable(name)?) }
+    d.sweep()?
+    out
+}
+
+pub fn DgReading.finish(mut d: DgReading, file: [u8], scales: [Option<f64>], page: u64) -> str fails { DrawingError } {
+    let named: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let sheets = d.sheets(mut named)
+    for s in d.space_order { if d.places[s].own is .Unknown { d.malformed.add("a paper space whose own viewport cannot be told") } }
+    for s in d.space_order {
+        if d.model != .Some(s) && !named.contains(d.places[s].handle) && !d.stores[s].layers.is_empty() { d.malformed.add("paper space with no layout") }
+    }
+    let o = DxJson {}
+    o.num("format",1.0)
+    o.text("sha256",std.enc.hex_str_in(std.crypto.sha256(file),.Lower))
+    o.num("bytes",file.len().to_f64())
+    o.text("version","AC10${d.decoder.version}")
+    if d.decoder.version < 21 {
+        // Before 2007, code page 30 is ANSI_1252.
+        if page == 30 { o.text("codepage","ANSI_1252") }
+        o.text("encoding","windows-1252")
+    } else { o.text("encoding","utf-16le") }
+    o.text("fileFormat","dwg")
+    o.put("header",d.header(scales[0],scales[1]))
+    o.array("layers",d.layers)
+    let lines: Vec<str> = []
+    for l in d.linetypes { lines.push(l.json()) }
+    o.array("linetypes",lines)
+    o.array("textStyles",d.text_styles)
+    o.array("dimensionStyles",d.dimension_styles)
+    o.array("leaderStyles",d.leader_styles)
+    o.array("tableStyles",d.table_styles)
+    let opens = d.opens_at(named)
+    let fields = DxJson {}
+    d.read_fields(mut fields,named)?
+    d.media(mut o)
+    if scales[2] is .Some(n) {
+        if n == 0.0 { o.flag("underlayFrame",false) }
+        if n == 2.0 { o.text("underlayFrame","screen") }
+    }
+    d.part.describe(mut o)
+    o.array("blocks",d.block_list())
+    o.array("xrefs",d.xrefs)
+    let model = DxJson {}
+    d.space_json(mut model,d.model,d.geometry,false)
+    o.put("model",model.json())
+    let layouts: Vec<str> = []
+    for sheet in sheets {
+        let info = std.mem.replace(mut d.layouts[sheet.layout].info,DxJson {})
+        let drawn = d.geometry
+        if sheet.store is .Some(s) { drawn = drawn && d.keeps_space(s) }
+        d.space_json(mut info,sheet.store,drawn,true)
+        layouts.push(info.json())
+    }
+    o.array("layouts",layouts)
+    if opens is .Some(view) { o.put("opensAt",view) }
+    o.array("edits",d.edits)
+    o.join(fields)
+    if d.decoder.budget.refused > 0 { d.malformed.add("a list longer than the read may build",d.decoder.budget.refused) }
+    if d.decoder.foreign > 0 { d.malformed.add("text in code page $page, read as ANSI_1252",d.decoder.foreign) }
+    let unread = DxJson {}
+    unread.put("entities",d.unknown.json())
+    unread.put("objects",d.objects.json())
+    unread.put("malformed",d.malformed.json())
+    o.put("unread",unread.json())
+    o.json()
+}
+
+priv fn DgReading.space_json(mut d: DgReading, mut o: DxJson, store: Option<u64>, drawn: bool, paper: bool) {
+    let .Some(s) = store else { dx_space_json(mut o,DxSpace {},drawn,paper); return }
+    d.stores[s].viewports = d.windows(s)
+    let order = d.draw_order(s)
+    dx_space_json(mut o,d.stores[s],drawn,paper)
+    if drawn { if order is .Some(list) { o.array("drawOrder",list) } }
+}
+
+// Works out what a read of a part keeps, from a read of the same file without geometry.
+priv fn DgReading.select(mut d: DgReading, mut first: DgReading) fails { DrawingError } {
+    let named: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let choices: Vec<ReadChoice> = []
+    let sheets = first.sheets(mut named)
+    for sheet in sheets {
+        let windows: Vec<str> = if sheet.store is .Some(s) { first.windows(s) } else { [] }
+        choices.push(ReadChoice { name:first.layouts[sheet.layout].name.clone(),windows:move windows })
+    }
+    d.part.choose(choices)?
+    // The first layout of each name, in the order of their tabs.
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in first.tabs() {
+        let record = first.layouts[i].record ?? continue
+        if named.get_cloned(record) != .Some(first.layouts[i].name.clone()) { continue }
+        if known.insert(first.layouts[i].name.clone()) && d.part.keeps_layout(first.layouts[i].name) { d.papers.insert(record) }
+    }
+    if d.part.everything { return }
+    if d.part.field_text { d.boxes.fields = first.field_reach()? }
+    let reach = std.mem.replace(mut d.boxes.fields,std.BTreeMap.new())
+    d.box_blocks = first.block_list()
+    d.boxes = read_boxes(first.text_styles,first.dimension_styles,d.box_blocks,true)?
+    d.boxes.fields = move reach
+}
+
+priv fn DgReading.tabs(d: DgReading) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..d.layouts.len() { order.push(i) }
+    order.sort_by() { a,b =>
+        if d.layouts[a].tab < d.layouts[b].tab { .Less } else if d.layouts[a].tab > d.layouts[b].tab { .Greater } else { std.Ord.cmp(a,b) }
+    }
+    order
+}
+
+// Reads a DWG from its bytes, or says why it cannot be read at all. What the
+// read does not understand it counts.
+pub fn dg_read(input: [u8], move part: ReadPart, limits: ReadLimits = ReadLimits {}) -> str fails { DrawingError } {
+    let file = dg_open(input)?
+    let version = file.version
+    let units = std.num.min(input.len()*48,1073741824)
+    let decoder = DgDecoder { version,foreign_page:version < 21 && file.page != 30,layouts:dg_layout_table(version)?,
+        budget:DgBudget { units,left:units } }
+    let objects = file.sound("AcDb:AcDbObjects")?
+    let _ = file.sound("AcDb:Handles")?
+    if version >= 18 && (objects.len() < 4 || objects[0] != 0xca || objects[1] != 0x0d) {
+        fail drawing_error("the section AcDb:AcDbObjects does not start as one does")
+    }
+    let malformed = DxCounts {}
+    for s in file.parts {
+        if !s.problem.is_empty() && (s.name == "AcDb:Header" || s.name == "AcDb:Classes" || s.name == "AcDb:Template") {
+            malformed.add("the section ${s.name}, which cannot be read")
+        }
+    }
+    if file.bad_pages > 0 { malformed.add("a page whose checksum does not match",file.bad_pages) }
+    if !file.header_ok { malformed.add("the file header, whose CRC does not match") }
+    if !file.page_map_ok { malformed.add("the page map, whose checksum does not match") }
+    if !file.section_map_ok { malformed.add("the section map, whose checksum does not match") }
+    let fixed = dg_fixed(file,mut decoder,mut malformed)?
+    let page = file.page
+    let paper = if fixed.vars.get("paperSpaceBlock") is .Some(v) { v.h } else { 0 }
+    let model = if fixed.vars.get("modelSpaceBlock") is .Some(v) { v.h } else { 0 }
+    let doc = dg_document(mut file,move fixed.classes,paper,model,mut decoder)?
+    if doc.map_bad > 0 { malformed.add("a part of the object map whose CRC does not match",doc.map_bad) }
+    if doc.past > 0 { malformed.add("an object whose references are past the limit",doc.past) }
+    let geometry = part.geometry
+    let d = DgReading { doc:move doc,decoder:move decoder,vars:move fixed.vars,measurement:fixed.measurement,
+        rooms:DxRooms { limits },malformed:malformed.clone() }
+    if geometry && part.only.is_some() {
+        // The layouts and the blocks first, which leaves the document as it found it.
+        let owners = d.doc.owners.clone()
+        d.finding = true
+        d.part = ReadPart { field_text:false,own:part.own.clone() }
+        let _ = d.walk_file()?
+        let none = DgDocument { version:0,objects:[] }
+        let idle = DgDecoder { version:0,layouts:DgLayouts {},budget:DgBudget { units:0,left:0 } }
+        let second = DgReading { doc:none,decoder:idle,vars:DgValue {},measurement:d.measurement,
+            rooms:DxRooms { limits },malformed:move malformed,part:move part }
+        second.select(mut d)?
+        second.doc = std.mem.replace(mut d.doc,DgDocument { version:0,objects:[] })
+        second.decoder = std.mem.replace(mut d.decoder,DgDecoder { version:0,layouts:DgLayouts {},budget:DgBudget { units:0,left:0 } })
+        second.vars = std.mem.replace(mut d.vars,DgValue {})
+        second.doc.owners = move owners
+        d = move second
+    } else { d.part = move part }
+    d.geometry = geometry
+    let scales = d.walk_file()?
+    d.finish(input,scales,page)?
+}
+
+// Reads a DWG with the options of TypeScript's `readDWG`, as JSON. The text of
+// fields is given only where it is asked for.
+pub fn read_dwg_with(input: [u8], options: std.json.Doc) -> str fails { DrawingError } {
+    let part = read_options(options.root(),false)?
+    part.field_text = cad_bool(options.root(),"fieldText")
+    dg_read(input,move part)?
+}

@@ -1,17 +1,16 @@
 # Rules
 
-Find the `rule` in a diagnostic, then check its `severity`, `item` and `call`. See the
-[README](../README.md#checks) for where checks run.
+Find the `rule` in a diagnostic, then check its `severity`, `item` and `call`. Each render runs
+these checks.
 
 | Report                                      | What to do                                                                         |
 | ------------------------------------------- | ---------------------------------------------------------------------------------- |
 | [File error](#errors)                       | Fix the value before writing DXF.                                                  |
 | [Warning](#warnings)                        | Inspect the result. **`check-capped` blocks export** because checks stopped early. |
-| [Standard diagnostic](#a-drawings-standard) | Check the firm's standard and the discipline supplied to `lint`.                   |
+| [Standard diagnostic](#a-drawings-standard) | Check the firm's standard and the drawing's discipline.                            |
 
 For a refused option, look up the method with `tsdraft docs`. For example, `tsdraft docs d.leader`
-lists supported leader options. A misspelled top-level key can trigger `unknown-option` even if
-supplied through a variable.
+lists supported leader options.
 
 ## Numbers
 
@@ -31,9 +30,9 @@ drawing if it encounters a forbidden character.
 - **Characters.** Exclude line breaks and ``< > / \ " : ; ? * | = ` ^ ,``. See the full list of
   [forbidden characters](layer-names.md#layer-name-characters).
 - **Case.** `wall` and `WALL` name one layer. tsdraft keeps the first spelling and follows
-  [CAD case rules](layer-names.md#layer-names-and-case), which differ from JavaScript's.
+  [CAD case rules](layer-names.md#layer-names-and-case), which differ from Unicode's.
 - **R12.** Use up to 31 characters from A–Z, a–z, digits, `$`, `_` or `-`. See
-  [DXF versions](../README.md#dxf-versions).
+  [DXF versions](../README.md#files).
 - **Color.** Choose a whole number from 1 to 255.
 
 ### Sizes and single-line text
@@ -63,7 +62,7 @@ circle. Equal written angles produce a zero-length arc.
 ### Paragraph text
 
 For a `paragraph` error, use R2018 and check the
-[paragraph rules](paragraphs.md#what-lint-refuses).
+[paragraph rules](paragraphs.md#what-is-refused).
 
 | Check      | Requirement                                                                                                        |
 | ---------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -79,26 +78,26 @@ For a `paragraph` error, use R2018 and check the
 Both require R2018. Supply a nonempty path relative to the drawing folder without `* ? < > | : "`.
 Absolute paths can break on another machine.
 
-| Check                                      | Requirement                                                                                           |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| [Image](images.md#what-lint-refuses)       | Give the same actual `pixels` for every use of a file. Both must be integers from 1 to 2,147,483,647. |
-| Image size                                 | Keep width and height positive after rounding.                                                        |
-| [Underlay](underlays.md#what-lint-refuses) | Use a page number string starting at `"1"` and two positive `pageSize` values.                        |
-| Underlay appearance                        | Use integers from 0 to 80 for fade and 20 to 100 for contrast.                                        |
-| Rectangular clip                           | Supply opposite corners of a nonempty rectangle aligned to the image or page.                         |
-| Polygon clip                               | Supply at least three distinct points and at most 10,000 points.                                      |
-| `invertClip`                               | Provide a clip.                                                                                       |
+| Check                                    | Requirement                                                                                           |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| [Image](images.md#what-is-refused)       | Give the same actual `pixels` for every use of a file. Both must be integers from 1 to 2,147,483,647. |
+| Image size                               | Keep width and height positive after rounding.                                                        |
+| [Underlay](underlays.md#what-is-refused) | Use a page number string starting at `"1"` and two positive `page_size` values.                       |
+| Underlay appearance                      | Use integers from 0 to 80 for fade and 20 to 100 for contrast.                                        |
+| Rectangular clip                         | Supply opposite corners of a nonempty rectangle aligned to the image or page.                         |
+| Polygon clip                             | Supply at least three distinct points and at most 10,000 points.                                      |
+| `invert_clip`                            | Provide a clip.                                                                                       |
 
 ### Hatches, wipeouts and masks
 
 See [Fills, wipeouts and masks](fills.md) for R2018 examples.
 
-| Object                     | Check                                                                                                       |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `hatch`                    | At least one loop with three points or two joined by an arc. Supply one bulge per side if set.              |
-| `wipeout`                  | At least three points that remain noncollinear when written. Sides cannot cross. `wipeoutFrame` is boolean. |
-| Paragraph or leader mask   | Boolean or `{ color?, offsetFactor? }`. Color index 1–256, factor 1–5. Paragraphs must have no columns.     |
-| Dimension style `textMask` | Boolean or `{ color }`                                                                                      |
+| Object                      | Check                                                                                                        |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `hatch`                     | At least one loop with three points or two joined by an arc. Supply one bulge per side if set.               |
+| `wipeout`                   | At least three points that remain noncollinear when written. Sides cannot cross. `wipeout_frame` is boolean. |
+| Paragraph or leader mask    | Boolean or `{ color?, offsetFactor? }`. Color index 1–256, factor 1–5. Paragraphs must have no columns.      |
+| Dimension style `text_mask` | Boolean or `{ color }`                                                                                       |
 
 #### Hatch patterns
 
@@ -155,30 +154,28 @@ standard, choose one of its linetypes.
   identical, including `Conti` plus a soft hyphen plus `nuous`.
 - **First use.** Referencing `DASHED`, `HIDDEN`, `CENTER`, `PHANTOM`, `DASHDOT` or `DOT` defines it
   if missing.
-- **Custom literals.** Set `linetypes` in `createDrawing` or keep the builder returned by
-  `d.linetype(definition)`. Later calls cannot update an earlier variable's type.
-- **Dynamic names.** tsdraft checks these at runtime.
-- **Inline definitions.** Use `linetype: FENCE` to define a pattern on first use. Later definitions
-  must match its pattern and description. Call `linetype()` to change it.
+- **Your own.** Define one with `d.linetype(name, pattern)` before using it. Calling it again
+  changes it.
 
 #### Check the pattern and marks
 
-| Part        | Requirement                                                                                                        |
-| ----------- | ------------------------------------------------------------------------------------------------------------------ |
-| Pattern     | No lengths for solid, otherwise 2–12. `AUDIT` flags a single length. More than 12 can invalidate the drawing.      |
-| Length      | Use 0 for dots. Dashes and gaps must survive rounding. Magnitudes of 0.000001 or more are safe.                    |
-| Total       | Keep the sum of absolute lengths below 1e100.                                                                      |
-| Description | One line of permitted text, at most 249 characters before CAD truncation                                           |
-| `marks`     | Order by `after`, at most one per pattern length end. Marks and polyline `linetypeGeneration` require R2018.       |
-| Text        | At least one character, positive written height and a defined text style (default `Standard`).                     |
-| Text limit  | 256 characters total, counting one extra per text (512 bytes in DWG).                                              |
-| Shape       | Integer `glyph` from 1 to 65535 in a named shape file. Given the file, `parseLinetypes` resolves names to numbers. |
-| Shape scale | Must stay nonzero. A negative scale turns the shape 180°.                                                          |
-| `orient`    | `relative`, `absolute` or `upright`                                                                                |
+| Part        | Requirement                                                                                                       |
+| ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| Pattern     | No lengths for solid, otherwise 2–12. `AUDIT` flags a single length. More than 12 can invalidate the drawing.     |
+| Length      | Use 0 for dots. Dashes and gaps must survive rounding. Magnitudes of 0.000001 or more are safe.                   |
+| Total       | Keep the sum of absolute lengths below 1e100.                                                                     |
+| Description | One line of permitted text, at most 249 characters before CAD truncation                                          |
+| `marks`     | Order by `after`, at most one per pattern length end. Marks and polyline `linetype_generation` require R2018.     |
+| Text        | At least one character, positive written height and a defined text style (default `Standard`).                    |
+| Text limit  | 256 characters total, counting one extra per text (512 bytes in DWG).                                             |
+| Shape       | Integer `glyph` from 1 to 65535 in a named shape file. `tsdraft parse-lin --shx FILE` gives the numbers of names. |
+| Shape scale | Must stay nonzero. A negative scale turns the shape 180°.                                                         |
+| `orient`    | `relative`, `absolute` or `upright`                                                                               |
 
 ### Text styles and alignment
 
-Use `Standard` or a style the drawing defines. To change an existing definition, call `textStyle()`.
+Use `Standard` or a style the drawing defines. To change an existing definition, call
+`text_style()`.
 
 | Check         | Requirement                                               | What the leading CAD app does                                      |
 | ------------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -325,8 +322,9 @@ discards drawings that reference missing dimension styles.
   defined text style.
 - **Sizes.** Text height and both scales must be positive. Arrow size, extensions and gap can be
   zero.
-- **Value.** Use integer precision 0–8 and an arrowhead from `ARROWHEADS`. `AUDIT` flags most
-  violations. See [Dimensions](dimensions.md#what-lint-reports).
+- **Value.** Use integer precision 0–8 and one of the
+  [arrowheads](dimensions.md#names-text-and-marks). `AUDIT` flags most violations. See
+  [Dimensions](dimensions.md#what-is-refused).
 
 #### Labels and measured values
 
@@ -350,17 +348,17 @@ Round the measured value to the style's precision before checking its magnitude 
   when opening the file.
 - **Ticks.** Reserve `_ArchTick` and `_Oblique` in every case. CAD uses these blocks to draw ticks.
 - **Appearance.** Choose from the style's listed options. Use stacked fractions only for feet and
-  inches. Omit [unsupported dimension features](dimensions.md#what-lint-reports).
+  inches. Omit [unsupported dimension features](dimensions.md#what-is-refused).
 
 ### Leaders
 
 - Define a unique style following dimension style naming rules. Reserve `Standard`. Both leader
   and style must reference defined text styles.
 - Keep text height, scale and note width positive. Arrow size, landing and gap can be zero.
-- Use `LEADER_ARROWHEADS` and `LEADER_ATTACHMENTS`. Supply a boolean mask or a color index and
-  factor from 1 to 5.
+- Use one of the [arrowheads and attachments](leaders.md#a-leader-style). A mask's offset is from 1
+  to 5.
 - For a block leader, name a defined block and remove note-only settings. See
-  [Leaders](leaders.md#what-lint-reports).
+  [Leaders](leaders.md#what-is-refused).
 - **Note.** Include at least one paragraph with a non-space character. Exclude `\`, `{` and `}`.
 - **Shafts.** Supply at least one shaft. Each shaft's first segment must retain length at six
   decimals. Keep every drawn magnitude below 1e100.
@@ -381,8 +379,8 @@ the same handle. Check [entity IDs](format.md#an-id-gives-a-handle) as well as
 
 ### Drawing data and fields
 
-Set `format: 0`. See [Format 0](format.md#format-0) for the record shapes. `lint` accepts plain
-data and reports a missing or mistyped field, an unknown entity `kind`, non-array list, empty slot
+Set `format: 0`. See [Format 0](format.md#format-0) for the record shapes. The checks
+report a missing or mistyped field, an unknown entity `kind`, non-array list, empty slot
 or non-object item by path.
 
 For example, `entities[3].from must be a point, [x, y]` identifies the bad value. `item` gives the
@@ -397,19 +395,16 @@ paper or a viewport with no drawable view also carries `item`.
 | Other records, including sheet entities                | `format`                                                     |
 
 An invalid shape skips the rest of the checks for that object. References to it get no additional
-error for that failure. An object shared in code is reported where first encountered.
+error for that failure.
 
 **Unrecognized fields.** The message can suggest a spelling, as in
 `layers[1]: unknown field "colour". Did you mean "color"?`. A field from another kind, such as
 `scale` on text, gets no hint. Remove unsupported fields such as `thickness`.
 
-**Plain data only.** A `Proxy` runs its own traps on access. Their work, exceptions and failure to
-return can affect `lint`.
-
 ### Tables and inherited definitions
 
 - For `table` or `table-style` errors, check
-  [cell counts, spans, dimensions and style names](tables.md#what-lint-reports). Define each style
+  [cell counts, spans, dimensions and style names](tables.md#what-is-refused). Define each style
   once before use to avoid `duplicate-table-style` and `undefined-table-style`.
 - For `file-definition`, an edit is trying to redefine something the original file owns. Reuse its
   definition or choose a new name for the [addition](editing.md#additions).
@@ -419,22 +414,20 @@ return can affect `lint`.
 
 A warning normally allows DXF export. The exception is [`check-capped`](#check-capped).
 
-| Rule                     | What to look for                                                                                                                                     |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zero-length`            | A line, polyline or arc has no length, possibly after rounding.                                                                                      |
-| `text`                   | Inspect `%%` codes in text, dimension labels, prefixes, suffixes and leader notes. CAD stores them literally but displays `%%d` as ° and `%%%` as %. |
-| `paragraph-code-in-text` | A single-line label contains paragraph formatting. Use `d.paragraph` if formatting was intended.                                                     |
-| `xref`                   | An unplaced reference may be purged when the file opens.                                                                                             |
-| `viewport`               | The viewport extends beyond the paper or its view contains nothing from model space.                                                                 |
-| `link`                   | A [sheet link](plotting.md#links-between-sheets) goes to a missing sheet or entity, or its rectangle is empty or reaches past the paper.             |
-| `linetype-shape`         | Check that `shx` includes a readable file containing the specified shape. The drawing stores a filename. A missing shape leaves a gap in the plot.   |
+| Rule                     | What to look for                                                                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zero-length`            | A line, polyline or arc has no length, possibly after rounding.                                                                                       |
+| `text`                   | Inspect `%%` codes in text, dimension labels, prefixes, suffixes and leader notes. CAD stores them literally but displays `%%d` as ° and `%%%` as %.  |
+| `paragraph-code-in-text` | A single-line label contains paragraph formatting. Use `d.paragraph` if formatting was intended.                                                      |
+| `xref`                   | An unplaced reference may be purged when the file opens.                                                                                              |
+| `viewport`               | The viewport extends beyond the paper or its view contains nothing from model space.                                                                  |
+| `link`                   | A [sheet link](plotting.md#links-between-sheets) goes to a missing sheet or entity, or its rectangle is empty or reaches past the paper.              |
+| `linetype-shape`         | Check that the shape file is beside the drawing and has the specified shape. The drawing stores a filename. A missing shape leaves a gap in the plot. |
 
 ### `check-capped`
 
-**`lint` stopped at the location in the warning.** The remaining entities are unchecked. Like an
-error, this warning makes `toDXF` throw `DrawingError`.
-
-Inspect the exception's `diagnostics`. Other code can throw `DrawingError` for its own checks.
+**The checks stopped at the location in the warning.** The remaining entities are unchecked. Like an
+error, this warning keeps the file from being written.
 
 The repeated checks allow 500,000 work units plus 16 per entity and attribute definition. A shared
 list counts once when calculating that allowance. Look for repeated work in these places.
@@ -444,23 +437,20 @@ list counts once when calculating that allowance. Look for repeated work in thes
 - Dimension style prefixes and suffixes read for each dimension.
 - Paths back through block cycles when naming their members in errors.
 - Model and layout extents used by DXF and viewports.
-- In drawings built in code, repeated reads of shared lists, lists of 64 or more points and insert
-  values past the first 64.
-- Repeated reads of strings of at least 256 characters in those drawings.
 
 Other checks take time proportional to the stored drawing. Even deeply nested blocks are checked
 by what they contain.
 
 ## A drawing's standard
 
-Use `lint(drawing, { standard })` to apply firm rules to a drawing from any source, including JSON.
-Set `discipline` for entries with discipline-specific fields.
+Write [`standard()`](standard.md#the-command) beside `drawing()` to apply a firm's rules on every
+build. For a drawing's JSON, use `tsdraft lint --standard RESOLVED.json`, with `--discipline` for
+entries with discipline-specific fields.
 
-Without `standard`, `lint` skips these checks. Standard violations alone allow `toDXF` to write the
-file and CAD to open it.
+Without a standard, these checks don't run. Standard violations alone allow the file to be written
+and CAD to open it.
 
-`lint` validates standards from any copy of tsdraft and recomputes the hash. Invalid data or a
-mismatch produces a single `standard` error and stops the standard checks.
+An invalid standard produces a single `standard` error and stops the standard checks.
 
 ### Errors in layers, linetypes and pens
 
@@ -505,7 +495,7 @@ mismatch produces a single `standard` error and stops the standard checks.
 | `sheet-format-ambiguous`     | Several formats share the paper. No title block matches or plot style cannot distinguish matches. Drawing area, title block and fields go unchecked. |
 | `title-block-missing`        | No insert for the chosen format's title block.                                                                                                       |
 | `title-block-field-unset`    | An omitted attribute uses the definition's default.                                                                                                  |
-| `title-block-field-overflow` | `measureText` puts the field value past its box.                                                                                                     |
+| `title-block-field-overflow` | The field's value is longer than its box.                                                                                                            |
 | `discipline-unknown`         | Without a discipline, none of the discipline-specific versions of an entry was checked.                                                              |
 
 #### `viewport-shows-other-view`
@@ -513,11 +503,12 @@ mismatch produces a single `standard` error and stops the standard checks.
 Move the views apart in model space or freeze the unwanted layer in the affected viewport. For
 example, check for adjacent elevations or plan notes on a furniture plan.
 
-You get one warning per affected viewport. For text, inserts, dimensions and leaders, `lint` checks
-for content meant for another view at the same scale. It checks tagged linework at every scale.
+You get one warning per affected viewport. For text, inserts, dimensions and leaders, the check
+looks for content meant for another view at the same scale. It checks tagged linework at every
+scale.
 
-- **View match.** `lint` compares the entity's `view` with the viewport's `view` or, if missing, its
-  ID. It skips entities without `view`.
+- **View match.** The check compares the entity's `view` with the viewport's `view` or, if missing,
+  its ID. It skips entities without `view`.
 - **Visibility.** The geometry check accounts for viewport twist and frozen layers. Dash gaps and
   overlaid masks cannot suppress the warning.
 
@@ -540,7 +531,7 @@ each pair of names the leading CAD app considers identical gets its own problem.
 ### How the standard checks a sheet
 
 **Sheet format.** Match by paper, then by inserted title block and plot style table when several
-formats share the paper. If they share a title block, `lint` checks against that block.
+formats share the paper. If they share a title block, the check is against that block.
 
 **Text height.** Check each viewport where the text box meets the view and the layer is visible,
 thawed and plotting. Compare heights at six decimals.
