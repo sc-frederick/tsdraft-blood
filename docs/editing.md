@@ -534,6 +534,16 @@ layer records and refuses the change.
 A larger frame shows more of the model at the same center and ratio. On a clipped viewport,
 `e.viewport` refuses a frame change because it would leave the outline behind.
 
+A new `twist` can leave model text upside down. `read.upright_turns` gives a half turn for each text the
+viewport would show so.
+
+```blood
+e.viewport("2F", ViewportChange { twist: .Some(180.0) })?
+for turn in read.upright_turns("2F", .Some(180.0))? {
+    e.transform([turn.handle.clone()], turn.transform)?
+}
+```
+
 If an edit puts the frame past the paper edge, it gets an `edit-viewport` warning. You can save the
 edit, but only the part on paper plots.
 
@@ -1231,7 +1241,21 @@ paper drawing including its border. Whole-sheet clouds fail.
 - **Plotted size.** `arc` defaults to 3/8 in or 10 mm, `offset` to 1/8 in or 3 mm.
 - **Model scale.** Use the first visible viewport or `$DIMSCALE`.
 - **Route.** The default rectangle shifts outward to clear text, including through viewports. If
-  blocked within bounds, it stays put and warns.
+  blocked within bounds, it stays put and warns. `route: .Rectangle` keeps the rectangle in place.
+
+For a shape of your own, ask `e.cloud_targets` for the box, offset and bounds of each cloud, then give one
+list of points for each. The points go around the target, outside its offset and inside its bounds.
+
+```blood
+let target = e.cloud_targets(.Handles(["4361E"]))?[0].clone()
+let gap = target.offset
+let (low, high) = (target.low, target.high)
+let outline: Vec<Point> = [
+    xy(low.x - gap, low.y - gap), xy(high.x + gap, low.y - gap),
+    xy(high.x + gap, high.y + gap), xy(low.x - gap, high.y + gap)
+]
+let cloud = e.cloud(.Handles(["4361E"]), CloudPlacement { route: .Outlines([outline]) })?
+```
 
 ### Place the delta
 
