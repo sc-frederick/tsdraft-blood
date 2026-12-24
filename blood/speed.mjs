@@ -9,6 +9,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  globSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -29,10 +30,14 @@ const engines = ["wasm", "native"];
 const rounds = 15;
 
 // The installed command on the permit set, a new process each time, as a user runs it. Only Wasm:
-// this job has no addon.
+// this job has no addon. The optional PNG renderer takes most of a render and as long in each
+// package, so the first is timed without it.
 const commands = {
-  "command render": ["--out", "out"],
-  "command render --pdf --dxf": ["--pdf", "--dxf", "out/set.dxf", "--out", "out"],
+  "command render": { project: "plain", args: ["--out", "out"] },
+  "command render --pdf --dxf": {
+    project: "pngs",
+    args: ["--pdf", "--dxf", "out/set.dxf", "--out", "out"],
+  },
 };
 
 const commandRounds = 5;
@@ -79,31 +84,46 @@ export const call = lazyCaller(() => nativeEngine((call) => call));
 `,
   );
 
-  const command = join(folder, "command");
-  install(command, "published", published, "dist/index.js");
-  install(command, "wasm", join(folder, "wasm/package"), "blood/index.js");
+  for (const project of ["plain", "pngs"]) {
+    install(join(folder, project), "published", published);
+    install(join(folder, project), "wasm", join(folder, "wasm/package"));
+  }
+
+  const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
+  mkdirSync(join(folder, "pngs/node_modules/@resvg"), { recursive: true });
+  symlinkSync(renderer, join(folder, "pngs/node_modules/@resvg/resvg-js"));
 }
 
-// The command finds the library and the PNG renderer where npm puts them.
-function install(folder, side, from, entry) {
-  const modules = join(folder, side, "node_modules");
-  mkdirSync(join(modules, "@resvg"), { recursive: true });
-  cpSync(from, join(modules, "tsdraft"), { recursive: true });
-  const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
-  symlinkSync(renderer, join(modules, "@resvg/resvg-js"));
-  place(folder, side, join(modules, "tsdraft", entry));
+// The command finds the library and the PNG renderer in a node_modules, as npm puts them. It hands
+// whole sets of pictures to Blood only for a drawing that imports the package itself, as a user's
+// does, and not through another file.
+function install(folder, side, from) {
+  const project = join(folder, side);
+  cpSync(from, join(project, "node_modules/tsdraft"), { recursive: true });
+  writeFileSync(join(project, "package.json"), '{ "type": "module" }\n');
+  const examples = join(project, "examples");
+
+  for (const part of ["plan-set", "lib"])
+    cpSync(join(root, "examples", part), join(examples, part), { recursive: true });
+
+  for (const file of globSync("**/*.ts", { cwd: examples })) {
+    const path = join(examples, file);
+    const source = readFileSync(path, "utf8");
+    writeFileSync(path, source.replace(/"(\.\.\/)+src\/index\.ts"/g, '"tsdraft"'));
+  }
 }
 
 function runCommand(folder, side, name) {
-  const cwd = join(folder, "command", side);
+  const { project, args } = commands[name];
+  const cwd = join(folder, project, side);
   rmSync(join(cwd, "out"), { recursive: true, force: true });
   mkdirSync(join(cwd, "out"));
   const cli = join(cwd, "node_modules/tsdraft/cli/dist/cli.js");
-  const args = [cli, "render", "examples/plan-set/set.ts", ...commands[name]];
+  const all = [cli, "render", "examples/plan-set/set.ts", ...args];
   const env = { ...process.env, XDG_CACHE_HOME: join(cwd, "cache") };
   const start = performance.now();
   const options = { cwd, env, encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024 };
-  const { status, stderr } = spawnSync(process.execPath, args, options);
+  const { status, stderr } = spawnSync(process.execPath, all, options);
   const ms = performance.now() - start;
 
   if (status !== 0) throw new Error(`${name} on ${side} ended with ${status}: ${stderr}`);
