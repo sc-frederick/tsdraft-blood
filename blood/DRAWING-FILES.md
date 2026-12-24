@@ -7,11 +7,11 @@ runs it and draws the result.
 // A plate with four holes.
 // include lib/border.blood
 
-pub fn drawing() -> tsdraft.DrawingBuilder fails { tsdraft.DrawingError } {
-    let d = tsdraft.DrawingBuilder.new()?
-    d.layer("STEEL", tsdraft.LayerOptions { color: .Some(3) })?
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = DrawingBuilder.new()?
+    d.layer("STEEL", LayerOptions { color: .Some(3) })?
     d.use_layer("STEEL")?
-    d.rect(tsdraft.xy(0.0, 0.0), 8.0, 4.0)?
+    d.rect(xy(0.0, 0.0), 8.0, 4.0)?
     border(mut d)?
     d
 }
@@ -29,8 +29,10 @@ CAD file or an MCP request never runs anything.
 
 ## Rules
 
-- Write no `package.blood` and no `namespace`. Every file is in one namespace, so
-  call a function from another file by its name. A `namespace` line is allowed.
+- Write no `package.blood` and no `namespace`. Every file is in the namespace
+  `tsdraft`, so `xy()`, `DrawingBuilder` and functions from your other files need no
+  prefix. tsdraft's public names are taken. Its private ones don't clash with yours.
+  With a `namespace` line of your own, write `tsdraft.xy()`.
 - The command checks and draws the builder you return. Don't call `build()`.
 - Compiling skips a file nobody names. List the others in comments at the start of a line.
   Paths start from the file with the comment, and included files can include more.
@@ -48,9 +50,9 @@ CAD file or an MCP request never runs anything.
 A file can also export these. Leave out the ones you don't need.
 
 ```blood
-pub fn xrefs() -> tsdraft.ModelReferences fails { tsdraft.DrawingError }   // refs.draw("GRID", grid()?)?
-pub fn standard() -> tsdraft.ModelStandard fails { tsdraft.DrawingError }
-pub fn intent() -> tsdraft.Intent
+pub fn xrefs() -> ModelReferences fails { DrawingError }   // refs.draw("GRID", grid()?)?
+pub fn standard() -> ModelStandard fails { DrawingError }
+pub fn intent() -> Intent
 ```
 
 ## Edit files
@@ -59,12 +61,12 @@ An edit file changes an existing DXF or DWG. `source()` names the file, by its p
 the edit file, and the SHA-256 of the bytes it was planned on. `sha256sum` prints it.
 
 ```blood
-pub fn source() -> tsdraft.EditSource {
-    tsdraft.EditSource { file: "floor.dwg", sha256: "8c5e35fe…", name: "rev-1" }
+pub fn source() -> EditSource {
+    EditSource { file: "floor.dwg", sha256: "8c5e35fe…", name: "rev-1" }
 }
 
-pub fn edit(mut e: tsdraft.EditBuilder, read: tsdraft.ReadDrawing) fails { tsdraft.DrawingError } {
-    e.translate(["2F"], tsdraft.xy(12.0, 0.0))?
+pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
+    e.translate(["2F"], xy(12.0, 0.0))?
 }
 ```
 
@@ -73,7 +75,7 @@ tsdraft render revise.blood                  # the edited sheets, with the chang
 tsdraft write revise.blood --out revised     # a checked copy. --in-place replaces the original
 ```
 
-`read` can be left out. A third parameter, `xrefs: tsdraft.ReadReferences`, holds the
+`read` can be left out. A third parameter, `xrefs: ReadReferences`, holds the
 reads of the file's xrefs. `EditSource` also takes `units`, `ratio`, `sheets`,
 `layouts`, `areas` and `standard`.
 
@@ -84,7 +86,7 @@ The report's `error` has `name`, `message`, `file`, `line` and `column`.
 | `name` | Meaning |
 | --- | --- |
 | `CompileError` | The compiler refused the file. `stack` has every message |
-| `DrawingError` | The builder refused a call, or the file used `fail tsdraft.drawing_error("...")` |
+| `DrawingError` | The builder refused a call, or the file used `fail drawing_error("...")` |
 | `Trap` | A bounds, overflow or similar check stopped the program |
 | `LoadError` | A missing include or function |
 | `Timeout` | It ran past `--timeout`. Compiling doesn't count |
@@ -99,5 +101,5 @@ On omabox, for the agents of this experiment:
 
 ```sh
 export TSDRAFT_BLOOD=~/.local/share/tsdraft-all-blood/bin/blood
-cd blood && ./build.sh command && dist/tsdraft render ../examples/plate.blood
+cd blood && ./build.sh command && dist/tsdraft render ../examples/shower/shower.blood
 ```
