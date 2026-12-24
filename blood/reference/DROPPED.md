@@ -138,7 +138,7 @@ Random files and edits, answered by both libraries, show these differences that 
   - `read-cache`: all 12 cases.
 - It tested npm's reading and drawing of parts of a file for speed. Blood reads and draws whole files, and saved runs hold the pictures.
   - `xref-reads`: "a partial edit suggests blocks to the sheet reader without supplying its geometry"; "an edited attachment shares a complete read but keeps only its own window"; "a missed layout, refusal, missing block or capped model falls back to a fresh read"; "xrefDeadline keeps 30 s or a quarter of the edit's time for the edit and its checks"; "editXrefs caps one read at 120 s and skips the reads the shared deadline reaches".
-  - `xref-areas`: all 4 cases.
+  - `xref-areas`: all 4 cases. Blood reads by area only a file that holds more than a read keeps. `media-size-tests.blood` checks that through `write`.
   - `sheet-preview`: all 4 cases.
   - `fields`: "the preview keeps fragments only while no picture ran out of its work on fields, and no text of fields is new".
 

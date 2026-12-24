@@ -1,0 +1,177 @@
+// A read keeps a set amount of geometry. Where a drawing under a sheet holds
+// more, read it again with only what the job's sheets show of it, so a large
+// background does not stop an edit. Ordinary jobs never come here.
+namespace tsdraft
+
+priv const JX_WINDOWS: u64 = 1024
+priv const JX_DEPTH: u64 = 16
+
+// What the sheets need of one drawing. No window: no sheet shows it.
+priv struct JxPart {
+    whole: bool = false
+    boxes: Vec<GeoBox> = []
+}
+
+priv fn jx_holds(a: GeoBox, b: GeoBox) -> bool {
+    b.low.x>=a.low.x && b.low.y>=a.low.y && b.high.x<=a.high.x && b.high.y<=a.high.y
+}
+
+// Another route to a drawing can widen what is read of it, never trim it.
+// Past what a read takes, one box holds every window.
+priv fn jx_together(mut part: JxPart, boxes: Vec<GeoBox>) {
+    if part.whole { return }
+    for box in boxes {
+        let held = for kept in part.boxes { if jx_holds(kept,box) { break true } } else { false }
+        if !held { part.boxes.push(box) }
+    }
+    if part.boxes.len() <= JX_WINDOWS { return }
+    let all = part.boxes[0]
+    for box in part.boxes { all.include(box.low); all.include(box.high) }
+    part.boxes = [all]
+}
+
+priv fn jx_json(boxes: Vec<GeoBox>) -> str {
+    let items: Vec<str> = []
+    for box in boxes { items.push("[${rp_pair(box.low)},${rp_pair(box.high)}]") }
+    dx_array(items)
+}
+
+// What paper or a block inserts is read whole. `seen` counts every block
+// the model or a sheet reaches, so a block nothing draws asks for nothing.
+priv struct JxReach {
+    whole: Set<str> = Set.new()
+    seen: Set<str> = Set.new()
+    queue: Vec<str> = []
+}
+
+priv fn jx_reach(mut r: JxReach, list: std.json.DocNode, whole: bool) {
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") != "insert" { continue }
+        let key = author_key(cad_str(e,"block"))
+        if whole { r.whole.insert(key.clone()) }
+        if r.seen.insert(key.clone()) { r.queue.push(move key) }
+    }
+}
+
+priv fn jx_whole(root: std.json.DocNode, paper: bool) -> Set<str> {
+    let r = JxReach {}
+    jx_reach(mut r,cad_field(cad_field(root,"model"),"entities"),false)
+    if paper {
+        let layouts = cad_field(root,"layouts")
+        let it = layouts.elems()
+        while it.next(layouts) is .Some(page) { jx_reach(mut r,cad_field(page,"entities"),true) }
+    }
+    let blocks: Map<str,u64> = Map.new()
+    let list = cad_field(root,"blocks")
+    for i in 0..list.len() { blocks.insert(author_key(cad_str(list.at(i) ?? continue,"name")),i) }
+    let at = 0u64
+    while at < r.queue.len() {
+        let block = blocks.get_cloned(r.queue[at])
+        at += 1
+        if block is .Some(i) { jx_reach(mut r,cad_field(list.at(i) ?? continue,"entities"),true) }
+    }
+    std.mem.replace(mut r.whole,Set.new())
+}
+
+priv fn jx_areas(read: std.json.Doc, name: str, layout: str) -> Vec<GeoBox> fails { DrawingError } {
+    let ask = DxJson {}
+    ask.text("kind","areas")
+    ask.text("xref",name)
+    ask.put("layout",layout)
+    let answer = read_document(read_question(read,read_document(ask.json())?)?)?
+    let list = answer.root()
+    let boxes: Vec<GeoBox> = []
+    for i in 0..list.len() {
+        let pair = list.at(i) ?? continue
+        let low = pair.at(0) ?? continue
+        let high = pair.at(1) ?? continue
+        boxes.push(GeoBox { low:GeoPoint { x:cad_at(low,0),y:cad_at(low,1) },high:GeoPoint { x:cad_at(high,0),y:cad_at(high,1) } })
+    }
+    move boxes
+}
+
+priv fn jx_blank(count: u64) -> Vec<JxPart> {
+    let parts: Vec<JxPart> = []
+    for _ in 0..count { parts.push(JxPart {}) }
+    move parts
+}
+
+priv fn jx_wanted(part: JxPart) -> bool { part.whole || !part.boxes.is_empty() }
+
+priv fn jx_children(file: RenderXrefFile, read: std.json.Doc, given: JxPart, host: bool, mut next: Vec<JxPart>) fails { DrawingError } {
+    let whole = jx_whole(read.root(),host)
+    let sheets: Vec<str> = []
+    if host {
+        let layouts = cad_field(read.root(),"layouts")
+        for i in 0..layouts.len() { sheets.push(std.json.encode(cad_str(layouts.at(i) ?? continue,"name"))) }
+    } else if !given.whole { sheets.push(jx_json(given.boxes)) }
+    for (name,child) in file.children {
+        if child == 0 { continue }
+        if given.whole || whole.contains(author_key(name)) { next[child].whole = true; continue }
+        for sheet in sheets {
+            let boxes = jx_areas(read,name,sheet)?
+            jx_together(mut next[child],boxes)
+        }
+    }
+}
+
+// Carry the sheets' windows down through the attachments, a level at a time.
+priv fn jx_parts(state: ProjectXrefs, host: std.json.Doc) -> Vec<JxPart> fails { DrawingError } {
+    let count = state.graph.files.len()
+    let parts = jx_blank(count)
+    let level = jx_blank(count)
+    jx_children(state.graph.files[0],host,JxPart {},true,mut level)?
+    for _ in 1..JX_DEPTH {
+        let next = jx_blank(count)
+        let more = false
+        for slot in 1..count {
+            if !jx_wanted(level[slot]) { continue }
+            more = true
+            if level[slot].whole { parts[slot].whole = true } else { jx_together(mut parts[slot],level[slot].boxes.clone()) }
+            if state.graph.files[slot].children.is_empty() { continue }
+            let read = read_document(state.graph.files[slot].read)?
+            jx_children(state.graph.files[slot],read,level[slot],false,mut next)?
+        }
+        if !more { break }
+        level = move next
+    }
+    move parts
+}
+
+priv fn jx_windows(anchor: std.os.DirFd, mut state: ProjectXrefs, host: std.json.Doc, copies: [JobCopy])
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError } {
+    if state.job.truncated.is_empty() { return }
+    let large = state.job.truncated.clone()
+    let asked: Map<u64,str> = Map.new()
+    // A parent read over its windows can hold an insert its first read ran out before.
+    for _ in 0..JX_DEPTH {
+        let parts = jx_parts(state,host)?
+        let changed = false
+        for slot in 1..parts.len() {
+            if !large.contains(slot) || parts[slot].whole { continue }
+            if parts[slot].boxes.is_empty() { let _ = state.job.truncated.remove(slot); continue }
+            let only = "{\"areas\":${jx_json(parts[slot].boxes)}}"
+            if asked.get_cloned(slot) == .Some(only.clone()) { continue }
+            let (file,copy) = state.job.places.get_cloned(slot) ?? continue
+            let options = "{\"geometry\":true,\"oleObjects\":true,\"olePictures\":true,\"only\":$only}"
+            let settings = read_settings(options)?
+            let dwg = state.graph.files[slot].dwg
+            let raw = if copy is .Some(i) { read_file_with(copies[i].data,settings,dwg)? } else {
+                let room = DRAWING_FILE_LIMIT
+                let bytes = pm_read(anchor,px_relative(state.root,file),DRAWING_FILE_LIMIT,mut room) ?? fail drawing_error("Cannot read the xref $file again")
+                read_file_with(bytes,settings,dwg)?
+            }
+            let doc = read_document(raw)?
+            inspect_checked_read(doc)?
+            if jx_truncated(doc) { state.job.truncated.insert(slot) } else { let _ = state.job.truncated.remove(slot) }
+            let old = state.graph.files[slot].read.len()
+            if raw.len() > READ_SET_LIMIT-(state.graph.bytes-old) { fail drawing_error("The combined xref request exceeds 256 MB") }
+            state.graph.bytes = state.graph.bytes-old+raw.len()
+            state.graph.files[slot].read = move raw
+            asked.insert(slot,move only)
+            changed = true
+        }
+        if !changed { break }
+    }
+}
