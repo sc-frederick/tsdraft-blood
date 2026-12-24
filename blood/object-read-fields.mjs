@@ -1,5 +1,38 @@
 import { holds, operandsOf, R2004, R2007 } from "../src/read/dwg/schema.ts";
 
+// Where the records of a file's objects lie, in the order of their offsets.
+export const directories = new WeakMap();
+
+export class Directory {
+  offsets = [];
+  ends = [];
+  types = [];
+  get count() {
+    return this.offsets.length;
+  }
+  add(offset, end, type) {
+    // One inside the record before it is never read.
+    if (this.count && offset < this.ends[this.count - 1]) return;
+    this.offsets.push(offset);
+    this.ends.push(end);
+    this.types.push(type);
+  }
+  /** The first record past `offset`. */
+  after(offset) {
+    let low = 0;
+    let high = this.count;
+
+    while (low < high) {
+      const middle = (low + high) >> 1;
+
+      if (this.offsets[middle] <= offset) low = middle + 1;
+      else high = middle;
+    }
+
+    return low;
+  }
+}
+
 // One plan per schema identity and version. Only names referenced by
 // predicates, counts or defaults need a register. No callback is invoked
 // during a successful decode. Unknown rules leave a layout to TypeScript.
@@ -178,6 +211,7 @@ class Values {
     this.decode8 = format.version < R2007 && format.decode8;
     this.p = 0;
     this.extra = 0;
+    this.finite = true;
   }
   byte() {
     return this.data[this.p++];
@@ -189,8 +223,11 @@ class Values {
   }
   number() {
     this.p += 8;
+    const value = this.v.getFloat64(this.p - 8, true);
 
-    return this.v.getFloat64(this.p - 8, true);
+    if (!Number.isFinite(value)) this.finite = false;
+
+    return value;
   }
   handle() {
     return { code: this.byte(), value: this.number() };
@@ -294,10 +331,11 @@ class Values {
         return this.number();
     }
   }
-  record(layout) {
+  /** The fields of `layout`, as far as the first `most` of them. */
+  record(layout, most = 255) {
     const rec = {};
 
-    for (let i = this.byte(); i !== 255; i = this.byte()) {
+    for (let i = this.byte(); i < most; i = this.byte()) {
       const f = layout[i];
 
       if (!f.list) rec[f.name] = this.scalar(f);
@@ -318,84 +356,142 @@ class Values {
   }
 }
 
+// Records to decode at once. A batch holds the asked record and those after it in the file that
+// take the same layout, since a read asks for most of them soon.
+const firstBatch = 8;
+const mostBatch = 128;
+const batchBytes = 8192;
+// How many records to look through for a batch's.
+
+const reach = 1024;
+
 export function fieldReader(call) {
-  // Save at most one sequential batch per active drawing. Only speculate
-  // after consecutive hits on the same layout: random peeks stay bounded.
-  const batches = new WeakMap();
+  // What each file's records decoded to, one batch for each layout. No result depends on it: a
+  // record decodes the same alone.
+  const files = new WeakMap();
   const scratch = new Uint8Array(16384);
 
-  return (raw, fields, remaining) => {
-    const { format, reader, offset, bytes, size, dataStart } = raw;
+  function decode(raw, plan, remaining, held, takes) {
+    const { format, reader, offset, bytes, size, type } = raw;
+    const data = reader.data;
+
+    if (!takes) held.types.add(type);
+    const wanted = takes ?? ((other) => held.types.has(other));
+    held.count = held.used * 2 >= held.places.size ? Math.min(mostBatch, held.count * 2) : 1;
+    held.used = 0;
+    held.places.clear();
+    const head = 10 + plan.bytes.length;
+    const alone = bytes.length >= 1024 || held.count === 1;
+    const most = head + (alone ? bytes.length : batchBytes);
+    const input = most <= scratch.length ? scratch : new Uint8Array(most);
+    const offsets = [offset];
+    input.set(bytes, head);
+    let end = head + bytes.length;
+    const known = alone ? undefined : directories.get(data);
+
+    if (known) {
+      let i = known.after(offset);
+      const stop = Math.min(known.count, i + reach);
+
+      for (; i < stop && offsets.length < held.count; i++) {
+        if (!wanted(known.types[i])) continue;
+        const from = known.offsets[i];
+        const to = known.ends[i];
+
+        if (end + to - from > most) break;
+        input.set(data.subarray(from, to), end);
+        end += to - from;
+        offsets.push(from);
+      }
+    }
+
+    input[0] = takes ? 5 : 4;
+    input[1] = format.version;
+    input[2] = Number(!!format.decode8);
+    input[3] = plan.bytes.length & 255;
+    input[4] = plan.bytes.length >>> 8;
+    input[5] = offsets.length;
+    view(input).setUint32(6, Math.min(remaining, 0xffffffff), true);
+    input.set(plan.bytes, 10);
+    const capacity = alone ? Math.min(8 * 1024 * 1024, 1024 + size * (takes ? 16 : 8)) : 48 * 1024;
+    const result = call("tsdraft_object_read", input.subarray(0, end), capacity, true);
+
+    if (!result) return false;
+    held.values = new Values(result, format);
+
+    // Blood stops at a record it refuses, so the last ones may be missing.
+    for (let i = 0, p = 0; p < result.length; i++) {
+      held.places.set(offsets[i], p);
+      p += held.values.v.getUint32(p, true);
+
+      if (takes) p += 4 + 9 * listed(held.values, p);
+    }
+
+    return true;
+  }
+
+  // The number of references after a record, none where Blood leaves them to TypeScript.
+  const unlisted = 0xffffffff;
+
+  function listed(values, p) {
+    const n = values.v.getUint32(p, true);
+
+    return n === unlisted ? 0 : n;
+  }
+
+  function read(raw, fields, remaining, common, takes) {
+    const { format, reader, offset, size, dataStart } = raw;
     const plan = objectPlan(fields, format.version);
 
     if (!plan || size > 4 * 1024 * 1024) return;
-    const data = reader.data;
-    let held = batches.get(data);
+    let file = files.get(reader.data);
 
-    const sequential =
-      held && held.fields === fields && held.offset === offset && held.format === format;
+    if (file?.format !== format) files.set(reader.data, (file = { format, layouts: new Map() }));
+    let held = file.layouts.get(fields);
 
-    if (!sequential || held.p === held.data.length) {
-      const count = sequential && bytes.length < 1024 ? 128 : 1;
-      const length = count === 1 ? bytes.length : Math.min(8192, data.length - offset);
-      const start = 10 + plan.bytes.length;
-
-      const input =
-        start + length <= scratch.length
-          ? scratch.subarray(0, start + length)
-          : new Uint8Array(start + length);
-
-      input[0] = 4;
-      input[1] = format.version;
-      input[2] = Number(!!format.decode8);
-      input[3] = plan.bytes.length & 255;
-      input[4] = plan.bytes.length >>> 8;
-      input[5] = count;
-      view(input).setUint32(6, Math.min(remaining, 0xffffffff), true);
-      input.set(plan.bytes, 10);
-      input.set(data.subarray(offset, offset + length), start);
-      const capacity = count === 1 ? Math.min(8 * 1024 * 1024, 1024 + size * 8) : 48 * 1024;
-      const result = call("tsdraft_object_read", input, capacity, true);
-
-      if (!result) return;
-      held = new Values(result, format);
-      held.fields = fields;
-      held.format = format;
-      batches.set(data, held);
+    if (!held) {
+      held = {
+        values: undefined,
+        places: new Map(),
+        types: new Set(),
+        count: firstBatch / 2,
+        used: 0,
+      };
+      file.layouts.set(fields, held);
     }
 
-    held.offset = offset + bytes.length;
-    const at = held.p;
-    const next = at + held.word();
-    const words = held.word();
+    if (!held.places.has(offset) && !decode(raw, plan, remaining, held, takes)) return;
+    const values = held.values;
+    const at = held.places.get(offset);
+    values.p = at;
+    const next = at + values.word();
+    const words = values.word();
 
     // Legacy text conversion reports unsupported code pages as a side effect.
     // Reserve its worst case before calling it, so a retry never reports twice.
-    if (words + (held.decode8 ? size : 0) > remaining) {
-      held.p = next;
-
-      return;
-    }
+    if (words + (values.decode8 ? size : 0) > remaining) return;
 
     const base = dataStart * 8;
-    const dataEnd = base + held.word();
-    const start = held.word();
-    const stop = held.word();
-    const read = held.word();
-    const handleEnd = base + held.word();
+    const dataEnd = base + values.word();
+    const from = values.word();
+    const stop = values.word();
+    const read = values.word();
+    const handleEnd = base + values.word();
     const end = base + 8 * size;
     const handleStart = end - raw.handleStreamBits;
 
-    if (held.word() !== size) {
-      batches.delete(data);
+    if (values.word() !== size) {
+      held.places.clear();
 
       return;
     }
+
+    held.used++;
 
     const layout = {
       dataStart: reader.pos,
       dataEnd,
-      textStart: start ? base + start : -1,
+      textStart: from ? base + from : -1,
       textEnd: stop ? base + stop : -1,
       textRead: format.version < R2007 ? dataEnd : read ? base + read : -1,
       flagBit: handleStart - Number(format.version >= R2007),
@@ -404,11 +500,31 @@ export function fieldReader(call) {
       end,
     };
 
-    held.extra = 0;
-    const rec = held.record(plan.layout);
+    values.extra = 0;
+    values.finite = true;
+    // Reading a code page's text has a side effect, so those formats keep every field.
+    const most = common && !values.decode8 ? objectPlan(common, format.version).layout.length : 255;
+    const rec = values.record(plan.layout, most);
 
-    if (held.p !== next) throw new RangeError("Invalid field result");
+    if (most === 255 && values.p !== next) throw new RangeError("Invalid field result");
 
-    return { rec, layout, words: words + held.extra };
+    const finite = most === 255 && values.finite;
+    const result = { rec, layout, words: words + values.extra, finite };
+
+    // A large record is read once, so its bytes need not wait for another.
+    if (values.data.length > 48 * 1024) held.places.clear();
+
+    if (!takes || values.v.getUint32(next, true) === unlisted) return result;
+    const references = [];
+
+    for (let n = listed(values, next), p = next + 4; n > 0; n--, p += 9)
+      references.push({ code: values.data[p], handle: values.v.getFloat64(p + 1, true) });
+
+    return { ...result, references };
+  }
+
+  return {
+    decode: (raw, fields, remaining, common) => read(raw, fields, remaining, common),
+    start: (raw, fields, remaining, takes) => read(raw, fields, remaining, undefined, takes),
   };
 }

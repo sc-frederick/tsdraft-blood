@@ -42,9 +42,13 @@ const helpers = new Set([
   "text-font.ts:textInk",
 ]);
 
-// The part of a job that TypeScript owns. Blood finds a DXF's records and digest, and TypeScript
-// makes the edit from them. See owners.md.
-const owned = new Set(["edit/dxf.ts:editDXFWith"]);
+// The part of a job that TypeScript owns. Blood finds a file's records and digest and decodes a
+// DWG's, and TypeScript makes the edit or the read from them. See owners.md.
+const owned = new Set([
+  "edit/dxf.ts:editDXFWith",
+  "read/dwg/reader.ts:readDWGBytes",
+  "read/dwg/reader.ts:readDWGDocument",
+]);
 
 const isHelper = (label) =>
   label.startsWith("guards.ts:") || helpers.has(label) || owned.has(label);

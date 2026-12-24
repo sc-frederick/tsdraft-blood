@@ -453,12 +453,9 @@ export default sheet.build();
     assert.ifError(job.error);
     assert.equal(job.status, 0, String(job.stderr));
     assert.deepEqual(JSON.parse(String(job.output[3])), JSON.parse(read(type + ".json")));
-    assert.ok(
-      read("calls")
-        .split("\n")
-        .includes("tsdraft_import_" + type + "_with"),
-      type + " worker skipped Blood",
-    );
+    // Blood reads a DWG's objects for the library's reader, and a DXF whole.
+    const symbol = type === "dwg" ? "tsdraft_object_read" : "tsdraft_import_dxf_with";
+    assert.ok(read("calls").split("\n").includes(symbol), type + " worker skipped Blood");
   }
 
   write("calls", "");

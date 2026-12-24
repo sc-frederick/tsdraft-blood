@@ -663,6 +663,9 @@ export function buildDocument(
   const classNames = new Map<number, string>();
 
   for (const [n, c] of classes) classNames.set(n, c.name);
+  const isEntity = (type: number): boolean => classes.get(type)?.entity ?? isEntityType(type);
+  const isObject = (type: number): boolean => !isEntity(type);
+  const room = (): number => budget?.left ?? Number.POSITIVE_INFINITY;
   /** Where the record before ends, so that one inside it is not read. */
   let reached = 0;
   let past = 0;
@@ -701,16 +704,14 @@ export function buildDocument(
 
     if (!raw.crcOk) flags[i]! |= RECORD.crc;
     const kind = classes.get(raw.type);
-    const entity = kind === undefined ? isEntityType(raw.type) : kind.entity;
+    const entity = isEntity(raw.type);
+    const fields = entity ? ENTITY_START : OBJECT_START;
+    const known = reader?.start?.(raw, fields, room(), entity ? isEntity : isObject);
 
-    const start = decodeObject(
-      raw,
-      classNames,
-      entity ? ENTITY_START : OBJECT_START,
-      false,
-      budget,
-      reader,
-    );
+    if (known) budget?.take(known.words, "");
+
+    const start: { rec: Rec | undefined; problem?: string | undefined } =
+      known ?? decodeObject(raw, classNames, fields, false, budget);
 
     if (start.problem !== undefined || !start.rec) {
       flags[i]! |= RECORD.broken | RECORD.anything;
@@ -723,9 +724,22 @@ export function buildDocument(
     const mode = entity ? fieldOf.number(start.rec, "entityMode") : 0;
 
     try {
-      const end = (raw.dataStart + raw.size) * 8;
-      const stream = new BitReader(objects, end - raw.handleStreamBits, end);
-      const first = streamReferences(stream, own, refs, budget);
+      let first: number | undefined;
+      const listed = known?.references;
+
+      if (listed && listed.length * RECORD_WORDS <= room()) {
+        first = listed[0]?.handle;
+
+        for (const { code, handle } of listed) {
+          budget?.take(RECORD_WORDS, "references");
+          refs.add(handle, code, HELD.handles);
+        }
+      } else {
+        const end = (raw.dataStart + raw.size) * 8;
+        const stream = new BitReader(objects, end - raw.handleStreamBits, end);
+        first = streamReferences(stream, own, refs, budget);
+      }
+
       owners[i] = ownerOf(mode, header, first);
       const eightBit = format.decode8 !== undefined;
       extendedReferences(fieldOf.eed(start.rec, "eed")!, own, refs, eightBit, budget);

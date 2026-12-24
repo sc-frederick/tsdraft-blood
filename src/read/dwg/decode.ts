@@ -104,6 +104,17 @@ const WORDS: Readonly<Record<ScalarType, number>> = {
 /** About what an object of up to four fields builds, with the slot that holds it, in 8-byte words. */
 export const RECORD_WORDS = 9;
 
+/** The last record whose decoder found every number finite as it read them. */
+let lastFinite: Rec | undefined;
+
+/** Notes that every number `record` holds is finite, so that the next check need not look. */
+export const noteFinite = (record: Rec): void => {
+  lastFinite = record;
+};
+
+/** True for a record just noted as finite. Any other needs its fields checked. */
+export const knownFinite = (record: Rec): boolean => record === lastFinite;
+
 /**
  * What each slot of a list costs past its word while the list grows: the copies a growing array
  * leaves behind until they are collected.

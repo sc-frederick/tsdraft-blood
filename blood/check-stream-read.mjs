@@ -131,7 +131,11 @@ export async function checkStreamRead(call) {
   const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
-    if (result?.length > 4 && (name !== "tsdraft_dxf_read" || args[0][0] === 0)) calls.push(name);
+    // A DWG's container and records take many calls, and its digest one.
+    const many = /^tsdraft_(object_read|read_container)$/.test(name);
+
+    if (result?.length > 4 && !many && (name !== "tsdraft_dxf_read" || args[0][0] === 0))
+      calls.push(name);
 
     return result;
   });
@@ -145,7 +149,7 @@ export async function checkStreamRead(call) {
     calls.length = 0;
     const source = Readable.from(parts, { objectMode: false });
     const actual = await streamRead(read, source, options, dwg);
-    assert.deepEqual(calls, [dwg ? "tsdraft_import_dwg_with" : "tsdraft_import_dxf_with"]);
+    assert.deepEqual(calls, [dwg ? "tsdraft_sha256" : "tsdraft_import_dxf_with"]);
     assert.deepEqual(actual, await reference(file, options));
 
     const partial = { geometry: true, only: { layouts: [site.layouts[0].name] }, blocks: [] };

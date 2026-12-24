@@ -114,6 +114,7 @@ for (const version of [15, 18, 21, 24, 27, 32]) {
     rec: reference.rec,
     layout: reference.layout,
     words: cost,
+    finite: true,
   });
   assert.equal(reader.decode(raw, fields, cost - 1), undefined);
 
@@ -167,6 +168,13 @@ export async function checkObjectRead(engine) {
     decode(raw, layout, left) {
       const result = reader.decode(raw, layout, left);
       assert.ok(result, "schema " + raw.type);
+      decoded++;
+
+      return result;
+    },
+    start(raw, layout, left, takes) {
+      const result = reader.start(raw, layout, left, takes);
+      assert.ok(result?.references, "start of " + raw.type);
       decoded++;
 
       return result;
