@@ -16,7 +16,7 @@ implementation. The commands below do not publish a package.
 ## Build and verify
 
 Install [Blood](../.repos/blood/README.md#get-started), Clang and LLD
-(`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.19. We tested
+(`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.21. We tested
 Clang and LLD 20 and 23. Clang 18 rejects the `getelementptr nuw` instructions
 Blood writes for Wasm. The development tests use experimental `node:ffi` on
 64-bit Linux with Node 26. The standalone command and npm users do not need

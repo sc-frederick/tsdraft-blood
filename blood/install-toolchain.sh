@@ -3,8 +3,8 @@
 # Ubuntu 24.04 ships Clang 18, which rejects the Wasm IR Blood writes.
 set -eu
 llvm=20
-version=0.0.19
-sha=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+version=0.0.21
+sha=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
 prefix=${BLOOD_PREFIX:-$HOME/.blood-ci}
 if ! [ -x "/usr/lib/llvm-$llvm/bin/wasm-ld" ]; then
     . /etc/os-release
