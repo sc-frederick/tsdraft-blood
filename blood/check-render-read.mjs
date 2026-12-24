@@ -176,6 +176,18 @@ function withWarnings() {
   return Buffer.from(dxf.slice(0, at) + records.join("") + dxf.slice(at));
 }
 
+// Both files are missing, but only the shown image needs its own.
+function withHiddenImage() {
+  const d = library.createDrawing();
+  d.image("shown.png", [0, 0], { pixels: [24, 8], width: 3 });
+  d.image("hidden.png", [0, 5], { pixels: [24, 8], width: 3 });
+  const dxf = library.toDXF(d.build());
+  const at = dxf.indexOf("\r\n70\r\n7\r\n", dxf.lastIndexOf("AcDbRasterImage\r\n"));
+  assert.ok(at > 0);
+
+  return Buffer.from(dxf.slice(0, at) + "\r\n70\r\n6\r\n" + dxf.slice(at + 9));
+}
+
 // Collect file observations locally when calling the worker outside its process.
 collect([]);
 
@@ -192,6 +204,7 @@ try {
   }
 
   await compare("warnings.dxf", withWarnings());
+  await compare("hidden image.dxf", withHiddenImage());
   await compare("workshop.dwg", readFileSync(new URL("../test/workshop.dwg", import.meta.url)));
   await both("Plans été", sheets());
   await both("Permit", permit);
