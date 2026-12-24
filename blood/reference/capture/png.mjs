@@ -1,5 +1,6 @@
 // Pictures and the PNGs resvg makes of them with the shipped font alone, so
 // that they are the same on every machine.
+import { readFileSync } from "node:fs";
 import { crc32, deflateSync } from "node:zlib";
 import { toPNG } from "../../../cli/src/png.ts";
 import kitchen from "../../../examples/outdoor-kitchen.ts";
@@ -117,6 +118,20 @@ ${pen(5, "")}${pen(22, ' stroke-linecap="round"')}${pen(39, ' stroke-linecap="ro
 <path d="M 70 40 L 90 40 L 80 55 Z" stroke="#ff00ff" stroke-width="5"/><path d="M 95 50 L 95 50" stroke="#ffff00" stroke-width="12" stroke-linecap="round"/>
 </g>
 </svg>
+`,
+  800,
+);
+
+// What an edit erases and moves, as src/edit/changes.ts marks it.
+const changes = readFileSync(new URL("../../../src/edit/changes.ts", import.meta.url), "utf8");
+const [, lines] = /const STYLE =([\s\S]*?);\n\n/.exec(changes);
+const style = Array.from(lines.matchAll(/"(?:[^"\\]|\\.)*"/g), ([part]) => JSON.parse(part)).join("");
+await picture(
+  "changes",
+  head.replace("\n<rect", style + "\n<rect") +
+    `<g class="tsdraft-erased" stroke-dasharray="0.5 0.25" data-change="erased"><line x1="1" y1="2" x2="30" y2="9" stroke="#0000ff" stroke-width="0.08"/><path d="M 3 12 A 5 5 0 0 0 13 12 L 13 20 L 3 20 Z" fill="#00ff00" stroke="none" stroke-width="0.05"/><text transform="translate(15 20) scale(1 -1)" font-size="1.2" font-family="Arial" data-height="0.9" fill="#000000" stroke="none" data-font="Arial">ERASED</text></g>
+<g class="tsdraft-moved-from" stroke-dasharray="1 0.5" data-change="moved-from"><g transform="translate(20 4) scale(0.5)"><circle cx="8" cy="12" r="7" stroke="#ff00ff" stroke-width="0.2"/></g><polyline points="16,16 30,16 30,22" stroke="#000000" stroke-width="0.06"/></g>
+<g opacity="0.3"><line x1="1" y1="23" x2="35" y2="1" stroke="#000000" stroke-width="0.05"/></g></g></svg>
 `,
   800,
 );

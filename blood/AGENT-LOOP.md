@@ -96,3 +96,29 @@ usually there.
 - `TSDRAFT_SESSION=off` keeps `render` from starting it. Nothing else changes.
 
 `tsdraft mcp` uses the same session, and its `render` tool gives the same text with the pictures as images.
+
+## What reads badly
+
+Notes from track 6, the first reader, after about 25 renders of a small plan and the site plan. The
+settled loop is good: 0.1 s for a render after a save, against 0.8 s without the session, and the
+report named each side effect.
+
+1. **The session makes the first minutes slower.** On starting it compiles every drawing that has a note
+   in the cache, one at a time, whatever its age. With eight old files there, a one-line save waited
+   17.2 s, then 4.9 s and 4.1 s, against 0.8 s with `TSDRAFT_SESSION=off`. Leave out notes older than the
+   15 minutes, and don't start on another drawing while one that is being edited waits.
+2. **`(guess)` where nothing else fits.** The only rectangle on `C-SETB` changed its size, and its line
+   says `(guess)`. An agent learns to skip the word.
+3. **A text that moved and was reworded** takes a line of coordinates: `changed text on A-BLDG at 40,41:
+   at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE`. Better: `reworded text on A-BLDG
+   "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE", and moved by 6,0`.
+4. **Layer 0 in a sum** is `0: 30 added`, which reads as a count of nothing. `layer 0: 30 added`.
+5. **Two kinds of `#`.** `#walk` in the changes is an `id`, and `line #4` in the problem on the same line
+   is a number no one can look up. The problem could say `line #walk`.
+6. **The pictures don't say where to look.** The halves have no `before` and `after`, and nothing marks
+   the change. On the site plan `25.0'` became `30.0'` in a picture of nine rows of figures. A thin box
+   around each change would do.
+7. **`changed.png` goes on the next render.** An agent that renders twice before it looks has lost the
+   picture, and the report says only that nothing changed.
+8. **One compile error at a time.** Two misspelled options in two calls took two rounds. `--check` found
+   one of them too, and printed it twice: under the first line and again under `check: 1 problem`.
