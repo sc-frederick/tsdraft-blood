@@ -235,3 +235,8 @@ does:
 - Runs `import-dwg` 314: The size limit is 1 GB, as in read.ts and write.ts of 0.9.1 (it was 64 MiB); a file of 64 MiB of zeros gets TypeScript's own words
 - Runs `cli-write` 23 47: The size limit is 1 GB, as in write.ts of 0.9.1 (it was 64 MiB)
 - Runs `reader-sdk` 170: The size limit is 1 GB, as in read.ts of 0.9.1 (it was 64 MiB)
+- Runs `cli-project-media` 15 16: Pictures of up to 384 MiB together are read (it was 40 MiB) and any number may be missing (it was 1,024). The npm command and Blood's give the same warnings and the same pictures, byte for byte, for a 100 MB file that is not a picture and for 1,100 missing ones
+- Runs `cli-write` 22 46 66 86: A file that holds more than a read keeps is no longer refused. These ask to verify a read that was altered to say so, which the check of the read against the file now refuses
+- Runs `cli-write` 55 75: The refusal gives the first problem the check found, in the words npm's report has for it
+- Runs `cli-write` 119: A file that holds more than a read keeps and has no sheets is read as it is. npm's sheet check reads it the same way and finds nothing to prove
+- Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps

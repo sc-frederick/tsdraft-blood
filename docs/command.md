@@ -442,6 +442,6 @@ each font.
 | A DXF or DWG to read                     | 1 GB, and 128 MB as the JSON of its read    |
 | One run of a drawing                     | 10 seconds, or `--timeout`                  |
 | One edit in `tsdraft write`              | 5 minutes, or `--timeout`                   |
-| Pictures and other outputs of one render | 512 MiB                                     |
+| Pictures and other outputs of one render | 2 GiB, of which SVG 1 GiB                   |
 | Image, PDF and shape files it shows      | 384 MiB                                     |
 | One PNG                                  | 16 million pixels. A tall one gets narrower |

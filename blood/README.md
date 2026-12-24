@@ -256,7 +256,7 @@ The default timeout is 120 seconds for the job. Use `--timeout MS` to set
 a limit from 1 to 600000 ms. A failed check, changed input, or conflicting
 destination leaves the new set unpublished. Publication uses an exclusive
 directory rename on Linux or macOS. The limits are 256 edits, 4096 output
-files and 512 MiB of output. Only `write` accepts `--in-place`.
+files and 2 GiB of output. Only `write` accepts `--in-place`.
 
 To revise **an existing output directory**, add `--update`. Keep the original
 project as input. The writer checks the record against each file it would
@@ -265,7 +265,7 @@ replacement. A directory without a record can receive new files at unused
 paths. Unrelated files stay in place. A missing legacy sheet frees its plot
 names only when the writer can confirm its absence inside the project.
 Updates accept up to 32,768 previous picture entries and verify up to
-512 MiB of prior outputs.
+2 GiB of prior outputs.
 
 An update stages its files under `.tsdraft-update.lock`, exchanges each
 replacement with a backup and installs the record last. Other processes
@@ -383,7 +383,7 @@ has one candidate. Width defaults to 1600 pixels and can shrink to fit the image
 limits. The full report includes dimensions and sheet coverage. A failed raster
 step leaves its SVG available and records the cause.
 
-The command checks all requested files and keeps up to 512 MiB of generated
+The command checks all requested files and keeps up to 2 GiB of generated
 content before writing. Each destination is replaced atomically. A filesystem
 failure during the final writes can leave a partially updated directory.
 Keep the three Markdown books from `blood/dist` beside the executable to
@@ -527,7 +527,7 @@ blood/dist/tsdraft pdf --compress --title "Permit set" first.svg second.svg > sm
 ```
 
 For a single picture on stdin use `pdf -`. The command accepts up to 4,096
-sheets, 64 MiB of input in total and 256 MiB of PDF output. It reads tsdraft's
+sheets and 1 GiB each of SVG input and PDF output. It reads tsdraft's
 SVG dialect, including its images, links, gradients and layer groups. Use
 `--fonts files.json` for a map of font names to base64 TrueType files.
 
