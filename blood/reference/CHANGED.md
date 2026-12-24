@@ -221,3 +221,5 @@ does:
 - `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
 - Calls `picture-api` 0, 10 and 11: a hatch loop has no `flags` in the drawing of a read, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same loops
 - Calls `table-api` 12 61 67 71 76 82 88 94 99 104 110 116 121 126 132 138 144 150 155 160 166 171 177 183 189 195 201 206 212 217: a measured table also gives its `columns`, as `measureTable` of TypeScript 0.9.1 does. They are the widths the table was given, and nothing else in the answers changed
+- Runs `cli-write` 126: the edit is no longer refused for the work its screening takes. `editDXF` of TypeScript 0.9.1 writes the same file, byte for byte
+- Runs `plot-pair` 16 17: a sheet's stream may be of any size. `svgToPDF` of TypeScript 0.9.1 makes the same three PDFs, byte for byte

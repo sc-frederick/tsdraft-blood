@@ -11,3 +11,7 @@ Both refuse, in other words, for track 3:
 
 - `rewrite-scope` 31: an edit erases a record the read leaves out
 - `rewrite-scope` 36 95: an area that is not two corners
+
+Blood refuses pictures that TypeScript plots, for track 2:
+
+- `plot-pair` 14 15: a set with over 16,384 layers, the limit of `page_layer_number`. The saved refusal was Blood's, and the new one says that the first line on the next layer is something tsdraft does not draw
