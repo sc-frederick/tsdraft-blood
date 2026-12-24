@@ -18,6 +18,8 @@ priv struct QAnswer {
     fields: Vec<str> = []
     boxes: Vec<GeoBox> = []
     chain: Vec<QChain> = []
+    // The blocks of the chain, which no insert enters again.
+    open: std.BTreeSet<u64> = std.BTreeSet.new()
     generation: u64 = 0
     ready: bool = false
     clips: u64 = 0
@@ -99,8 +101,21 @@ priv fn q_show(book: QBook,mut result: QAnswer,piece: QPiece,layer: QLayer,color
     result.boxes.push(box)
 }
 
-priv fn q_walk(book: QBook,source: u64,index: u64,view: QView,outer: CadMatrix,
-    inherited: QLayer,parent: str,mut result: QAnswer) fails { DrawingError } {
+// A block the walk is in, and what its entities draw with.
+priv struct QLevel {
+    slot: u64
+    next: u64 = 0
+    matrix: CadMatrix
+    layer: QLayer
+    color: str
+    generation: u64
+    ready: bool
+    clips: u64
+}
+
+// Shows an entity, or enters the block of an insert.
+priv fn q_enter(book: QBook,source: u64,index: u64,view: QView,outer: CadMatrix,inherited: QLayer,parent: str,
+    mut result: QAnswer,mut levels: Vec<QLevel>) fails { DrawingError } {
     let piece = q_pieces(book,source)[index]
     let inside = !result.chain.is_empty()
     let layer = if inside && piece.inherit { inherited } else { piece.layer }
@@ -111,55 +126,84 @@ priv fn q_walk(book: QBook,source: u64,index: u64,view: QView,outer: CadMatrix,
         return
     }
     if piece.target == std.u64.MAX || layer.frozen || view.frozen.contains(layer.key) { return }
-    for step in result.chain { if step.slot == piece.target { return } }
-    if !inspect_spend(mut result.log,1) { return }
-    if result.chain.len() >= 64 { fail drawing_error("Question insert depth exceeds 64") }
+    if result.open.contains(piece.target) || !inspect_spend(mut result.log,1) { return }
     let matrix = if inside { cad_compose(outer,piece.matrix) } else { piece.matrix }
     let n = piece.points.len()
     result.clips += n
     result.chain.push(QChain { source,index,slot:piece.target,matrix,handle:piece.handle.clone(),xref:piece.xref.clone(),
         inverted:piece.inverted })
-    let generation = result.generation
-    let previous = result.ready
+    let _ = result.open.insert(piece.target)
+    levels.push(QLevel { slot:piece.target,matrix,layer:layer.clone(),color,generation:result.generation,ready:result.ready,clips:n })
     result.ready = false
-    for child in 0..book.spaces[piece.target].pieces.len() {
-        if !inspect_spend(mut result.log,1) { break }
-        q_walk(book,piece.target,child,view,matrix,layer,color,mut result)?
-        if result.log.capped { break }
-    }
-    let _ = result.chain.pop() ?? fail drawing_error("Empty question chain")
-    result.clips -= n
-    result.ready = previous && generation == result.generation
 }
+
+// The walk keeps its own stack, so blocks nested any depth are walked.
+priv fn q_walk(book: QBook,source: u64,index: u64,view: QView,outer: CadMatrix,
+    inherited: QLayer,parent: str,mut result: QAnswer) fails { DrawingError } {
+    let levels: Vec<QLevel> = []
+    q_enter(book,source,index,view,outer,inherited,parent,mut result,mut levels)?
+    while !levels.is_empty() {
+        let at = levels.len()-1
+        let slot = levels[at].slot
+        let child = levels[at].next
+        if !result.log.capped && child < book.spaces[slot].pieces.len() && inspect_spend(mut result.log,1) {
+            levels[at].next = child+1
+            let matrix = levels[at].matrix
+            let layer = levels[at].layer.clone()
+            let color = levels[at].color.clone()
+            q_enter(book,slot,child,view,matrix,layer,color,mut result,mut levels)?
+            continue
+        }
+        let done = levels.pop() ?? break
+        let _ = try result.chain.pop()
+        let _ = result.open.remove(done.slot)
+        result.clips -= done.clips
+        result.ready = done.ready && done.generation == result.generation
+    }
+}
+
+priv struct QNested { slot: u64, next: u64 = 0, matrix: CadMatrix }
 
 // Compose first, then enclose the local box. Progressively rotating a
 // parent's enclosing rectangle would admit spurious hits on a sheet.
-priv fn q_model_box(book: QBook,item: QPiece,outer: CadMatrix,mut open: Vec<u64>,
-    mut left: u64,mut box: GeoBox) fails { DrawingError } {
+priv fn q_model_box(book: QBook,item: QPiece,mut left: u64,mut box: GeoBox) fails { DrawingError } {
     if item.kind != "insert" { scene_merge(mut box,item.box); return }
+    let open: std.BTreeSet<u64> = std.BTreeSet.new()
+    let levels: Vec<QNested> = []
+    q_nest(book,item,q_identity(),mut left,mut box,mut open,mut levels)?
+    while !levels.is_empty() {
+        let at = levels.len()-1
+        let slot = levels[at].slot
+        let next = levels[at].next
+        if left > 0 && next < book.spaces[slot].inserts.len() {
+            levels[at].next = next+1
+            let matrix = levels[at].matrix
+            q_nest(book,book.spaces[slot].pieces[book.spaces[slot].inserts[next]],matrix,mut left,mut box,mut open,mut levels)?
+            continue
+        }
+        let _ = try levels.pop()
+        let _ = open.remove(slot)
+    }
+}
+
+priv fn q_nest(book: QBook,item: QPiece,outer: CadMatrix,mut left: u64,mut box: GeoBox,
+    mut open: std.BTreeSet<u64>,mut levels: Vec<QNested>) fails { DrawingError } {
     if item.target == std.u64.MAX || left == 0 { return }
     left -= 1
-    for slot in open { if slot == item.target { return } }
-    if open.len() >= 64 { fail drawing_error("Question insert depth exceeds 64") }
-    let matrix = if open.is_empty() { item.matrix } else { cad_compose(outer,item.matrix) }
+    if !open.insert(item.target) { return }
+    let matrix = if levels.is_empty() { item.matrix } else { cad_compose(outer,item.matrix) }
     scene_corners(matrix,book.spaces[item.target].own,mut box)?
-    open.push(item.target)
-    for i in book.spaces[item.target].inserts {
-        if left == 0 { break }
-        q_model_box(book,book.spaces[item.target].pieces[i],matrix,mut open,mut left,mut box)?
-    }
-    let _ = open.pop() ?? fail drawing_error("Empty model chain")
+    levels.push(QNested { slot:item.target,matrix })
 }
 
 priv fn q_sheet(book: QBook,sheet: std.json.DocNode,mut result: QAnswer) fails { DrawingError } {
     let model = q_pieces(book,0)
     let boxes: Vec<GeoBox> = []
     let indices: Vec<u64> = []
-    let open: Vec<u64> = []
     let left: u64 = 4000000
     for i in 0..model.len() {
         let box = cad_empty()
-        q_model_box(book,model[i],q_identity(),mut open,mut left,mut box)?
+        q_model_box(book,model[i],mut left,mut box)?
         if left == 0 { result.log.capped = true; return }
         if box.low.x <= box.high.x { boxes.push(box); indices.push(i) }
     }

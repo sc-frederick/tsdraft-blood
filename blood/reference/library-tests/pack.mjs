@@ -8,12 +8,15 @@ import { archive, sum } from "../save.mjs";
 import { byHand, edits } from "./files.mjs";
 import { gzipSync } from "node:zlib";
 
-// JSON with -0 as itself. A field that is undefined is left out, as toJSON leaves it.
+// JSON with -0 as itself. A field that is undefined is left out, as toJSON leaves it, but not one the
+// library refuses by its name alone.
 function json(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (value.$ === "-0") return "-0";
   if (Array.isArray(value)) return `[${value.map(json).join(",")}]`;
-  const fields = Object.entries(value).filter(([, v]) => v !== undefined && v?.$ !== "undefined");
+  const fields = Object.entries(value).filter(
+    ([k, v]) => v !== undefined && (v?.$ !== "undefined" || k === "__proto__"),
+  );
   return `{${fields.map(([k, v]) => `${JSON.stringify(k)}:${json(v)}`).join(",")}}`;
 }
 
