@@ -23,7 +23,7 @@ import { grayPng } from "../cli/test/pixels.ts";
 import { timeLimit } from "../test/time-limit.ts";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
-const png = existsSync(join(dirname(binary), "resvg"));
+const png = true;
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "dev command ")));
 const local = (name) => join(cwd, name);
 const env = { PATH: "" };
@@ -323,10 +323,7 @@ async function unavailable() {
       assert.equal(s.ok, true);
       assert.equal(s.outputs.pdf, null);
       assert.match(s.outputs.pdfError, /--draw-no-plot/);
-      assert.equal(s.outputs.png, null);
-      assert.match(s.outputs.pngError, /No PNG/);
       await get(base + "/drawing.pdf", 409);
-      await get(base + "/drawing.png", 501);
       await get(s.outputs.svg);
       const model = createDrawing({ units: "mm" });
       model.line([0, 0], [3, 5]);

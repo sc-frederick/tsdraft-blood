@@ -1,9 +1,7 @@
-// End-to-end PNG selection and image attachments. Run after install-resvg.sh.
+// End-to-end PNG selection and image attachments.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync,
-  existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -29,7 +27,7 @@ function run(argv, input = "", program = binary) {
     cwd,
     input,
     encoding: "utf8",
-    env: { PATH: "" },
+    env: { PATH: "", TSDRAFT_SYSTEM_FONTS: "0" },
     maxBuffer: 32 * 1024 * 1024,
     timeout: timeLimit(60000),
   });
@@ -128,19 +126,8 @@ try {
   assert.equal(send({ images: 0 }).content.length, 1);
   assert.equal(send({ images: 9 }).isError, true);
 
-  // An installation without the optional files can always produce SVGs.
-  const bare = join(cwd, "without-optional-renderer");
-  copyFileSync(binary, bare);
-  const missing = run([...args, "--pngs", "2", "--out", "elsewhere"], "", bare);
-  assert.equal(missing.ok, true);
-  assert.ok(existsSync(missing.outputs.svg));
-  assert.ok(existsSync(missing.outputs.layouts[1].svg));
-  assert.equal(missing.outputs.layouts[1].png, null);
-  assert.match(missing.outputs.layouts[1].pngError, /No PNG/);
-  assert.equal(missing.diagnostics.filter((item) => item.rule === "png-failed").length, 1);
-  assert.equal(brief(missing, 0, cwd).success, false);
   console.log(
-    "Matched standalone PNG selection, coverage, viewport, missing renderer and MCP image attachments.",
+    "Matched standalone PNG selection, coverage, viewport and MCP image attachments.",
   );
 } finally {
   rmSync(cwd, { recursive: true, force: true });
