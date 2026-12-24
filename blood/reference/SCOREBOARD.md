@@ -1,0 +1,35 @@
+# Scoreboard
+
+Each track keeps its own row. Cases are test cases ported, failing in Blood, and left to port.
+
+| Track           | Done | Failing | Left        | Notes                                                  |
+| --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
+| 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
+| 2 drawing-tests |      |         |             |                                                        |
+| 3 reading-tests |      |         |             |                                                        |
+| 4 builder       |      |         |             |                                                        |
+| 5 command       |      |         |             |                                                        |
+| 6 agents        |      |         |             |                                                        |
+| 7 examples      |      |         |             |                                                        |
+| 8 tools         |      |         |             |                                                        |
+
+TypeScript, JavaScript and npm files left: 915 (started at 915)
+
+## Which track has each library test file
+
+Every `test/*.test.ts` is in one list below. Counts are the `test(` calls in the file. A call in a
+loop counts once here, and as the cases it makes in the track's own table.
+
+Track 2, drawing-tests: 45 files with 698 cases, the seven shares of `test/shape-sweep/`, and the
+7 files with 18 cases that test the TypeScript repository's own tools and pages:
+`guide`, `docs-prose`, `plugins`, `lint-ratchet`, `time-limit`, `time-limit-rule`, `verify-tools`.
+
+`blocks` 13, `bounded` 37, `curves` 8, `dimensions` 39, `drawing` 7, `drawn` 19, `format` 7, `gradients` 2, `grid-figure` 2, `images` 24, `inspect-dimensions` 17, `inspect-over` 10, `inspect-scale` 16, `inspect` 42, `intent` 16, `layouts` 30, `leaders` 11, `leader-tips` 11, `linetypes` 8, `measure` 7, `model-colors` 4, `named-linetypes` 5, `paragraphs` 22, `patterns` 8, `pdf-links` 11, `pdf-pages` 24, `pdf` 12, `place-callouts` 74, `plan-set` 1, `point-options` 3, `points` 11, `polylines` 25, `printed-heights` 5, `rules` 38, `shapes` 12, `shape` 4, `standard-lint` 30, `standard` 17, `tables` 23, `text-font` 10, `truetype` 2, `underlays` 10, `unknown-options` 5, `viewport-notes` 6, `xrefs` 10.
+
+Track 3, reading-tests: 24 files with 409 cases.
+
+`edit-additions` 24, `edit-change` 26, `edit-copy` 30, `edit-mirror` 7, `edit-notes` 3, `edit-revision` 40, `edit-upright` 4, `edit-xref` 16, `edit` 19, `export` 27, `inspect-read-text` 15, `modeler` 5, `ole-picture` 8, `plot-ink` 5, `read-dwg` 3, `read-fields` 23, `read-fuzz` 16, `read-kept` 6, `read-leader-fields` 14, `read-part` 12, `read-picture` 28, `read-questions` 10, `read` 62, `write-dwg` 6.
+
+A file goes with what it asserts, not what it calls: `inspect-over` checks a new drawing over a
+file, so it is track 2's, and `export` checks the written DXF, so it is track 3's. The helpers in
+`test/` without `.test.ts` hold no cases and go with the files that import them.
