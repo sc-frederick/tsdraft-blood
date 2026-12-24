@@ -36,13 +36,39 @@ export interface ObjectMap {
 /** Optional per-read decoder. A refused part is read here for its precise diagnostic.
  * Frames are requested in offset order, skipping those inside an earlier record.
  * An undefined frame is broken. */
+export interface FieldsRead {
+  rec: Rec;
+  layout: StreamLayout;
+  /** What the fields charge a budget. */
+  words: number;
+}
+
+/** The start of a record, with each reference its handle stream lists. */
+export interface StartRead extends FieldsRead {
+  references?: readonly { code: number; handle: number }[];
+}
+
 export interface ObjectReader {
+  /** The file's SHA-256, in lowercase hex. */
+  sha256?(file: Uint8Array): string;
   /** A complete result with its charge, or undefined to retry with field diagnostics. */
   decode?(
     raw: RawObject,
     fields: readonly Field[],
     remaining: number,
-  ): { rec: Rec; layout: StreamLayout; words: number } | undefined;
+    /** The fields that start `fields`, where the caller needs only those. */
+    common?: readonly Field[],
+  ): FieldsRead | undefined;
+  /**
+   * The start of a record as `decode` reads it, with the references of its handle stream where
+   * they all read. `takes` says which types start with `fields`.
+   */
+  start?(
+    raw: RawObject,
+    fields: readonly Field[],
+    remaining: number,
+    takes: (type: number) => boolean,
+  ): StartRead | undefined;
   mapPart(data: Uint8Array, remaining: number): { entries: MapEntry[]; crcOk: boolean } | undefined;
   frames(
     data: Uint8Array,
@@ -197,6 +223,7 @@ export { schemaFor };
  * Decodes one object with `fields`, its type's layout by default. With `whole`, the default, the
  * layout must read its data, string and handle streams to their ends; without it, a layout of
  * the object's start reads just that. What it builds is charged to `budget` where one is given.
+ * With `common`, the fields the layout starts with, the record may leave out those after them.
  */
 export function decodeObject(
   raw: RawObject,
@@ -205,12 +232,13 @@ export function decodeObject(
   whole = true,
   budget?: DecodeBudget,
   reader?: ObjectReader,
+  common?: readonly Field[],
 ): DecodedObject {
   const className = classNames.get(raw.type);
   const layout = fields ?? schemaFor(raw.type, className);
 
   if (!layout) return { raw, className, rec: undefined, layout: undefined, problem: "no schema" };
-  const result = reader?.decode?.(raw, layout, budget?.left ?? Number.POSITIVE_INFINITY);
+  const result = reader?.decode?.(raw, layout, budget?.left ?? Number.POSITIVE_INFINITY, common);
 
   if (result) {
     budget?.take(result.words, "");

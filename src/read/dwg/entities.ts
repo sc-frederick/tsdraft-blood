@@ -206,8 +206,18 @@ const degrees = (a: number): number => ((a % 360) + 360) % 360;
 /** Radians as degrees. */
 export const inDegrees = (radians: number): number => (radians * 180) / Math.PI;
 
+/** The last record whose decoder found every number finite as it read them. */
+let lastFinite: Rec | undefined;
+
+/** Notes that every number `record` holds is finite, so that the next check need not look. */
+export const finite = (record: Rec): void => {
+  lastFinite = record;
+};
+
 /** True when a number the record holds is not finite. Check its fields without copying them. */
 export function brokenNumber(record: Rec): boolean {
+  if (record === lastFinite) return false;
+
   if ("code" in record || "raw" in record) return false;
 
   for (const key in record) if (Object.hasOwn(record, key) && brokenValue(record[key])) return true;
