@@ -27,7 +27,7 @@ or from the library's tests.
 | `lint`                 |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
 | `lintDWG`              |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
 | `placeCallouts`        |                72 |    20 |     15 |                    437 |  254 |    217 |
-| `readDWG`‡             |               7.0 |   7.4 |    6.7 |                    374 |  298 |    316 |
+| `readDWG`‡             |               6.8 |   6.5 |    5.8 |                    340 |  236 |    238 |
 | `readDXF`              |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
 | `readPicture`          |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
 | `svgToPDF`\*           |               1.2 |   1.1 |        |                        |      |        |
@@ -47,8 +47,9 @@ still has its own.
 ‡ With geometry, measured 2026-12-24. The small drawing is the site plan example. The two languages
 share this call too. TypeScript has the only reader in the library, and `dwgEditor` uses it. Blood
 unpacks the file, hashes it, decodes its records in batches and lists their references. The
-command's whole reader in Blood takes 5.1 ms on Wasm and 4.4 native for the small drawing, and 430
-and 370 for the permit set, but refuses most broken files. Without geometry it is quicker at both.
+command's whole reader in Blood takes 4.1 ms on Wasm and 3.9 native for the small drawing, and 408
+and 323 for the permit set, but refuses most broken files. Without geometry it is quicker at every
+size: 114 ms against 128 on Wasm for the permit set, and 87 against 115 native.
 
 ## TypeScript, over 1 ms in either language
 
