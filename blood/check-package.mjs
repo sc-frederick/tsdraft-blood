@@ -334,13 +334,8 @@ export { createSession, toPNG, fromBytes, dxf };
     "output",
     "rewrite_dxf",
     "rewrite_dwg",
-    "scalar",
     "render",
     "dwg",
-    "measure",
-    "curves",
-    "paragraph",
-    "paragraph_layout",
     "lint",
     "vectors",
     "plot",
@@ -351,7 +346,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "edit_dxf",
     "operators",
     "path",
-    "geometry",
     "dxf_r2018",
     "dxf_read",
     "sections",
@@ -369,6 +363,10 @@ export { createSession, toPNG, fromBytes, dxf };
   ]) {
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
+
+  // The library answers small questions itself. See owners.md.
+  for (const name of ["scalar", "measure", "curves", "paragraph", "paragraph_layout", "geometry"])
+    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
 
   write("calls", "");
 

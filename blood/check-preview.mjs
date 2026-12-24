@@ -22,7 +22,7 @@ import permit from "../examples/plan-set/set.ts";
 
 import { checkPreviewAdditions } from "./check-preview-add.mjs";
 import { checkPreviewLive } from "./check-preview-live.mjs";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 const hits = { preview: 0, audit: 0 };
 
@@ -31,7 +31,7 @@ const native = process.argv.includes("--live")
   : undefined;
 
 const live = native
-  ? createEngine((name, ...args) => {
+  ? createAdapters((name, ...args) => {
       const result = native(name, ...args);
 
       if (result?.length && result.length !== 4) {
