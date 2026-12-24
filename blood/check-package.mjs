@@ -328,6 +328,21 @@ export { createSession, toPNG, fromBytes, dxf };
   `,
   );
   checkCalls();
+
+  // A program that only builds a drawing must not wait for the engine.
+  run(
+    process.execPath,
+    "--input-type=module",
+    "-e",
+    `
+    import assert from "node:assert/strict";
+    const loaded = () => assert.fail("building loaded the engine");
+    WebAssembly.Module = WebAssembly.instantiate = process.dlopen = loaded;
+    const { createDrawing, measureText } = await import("tsdraft");
+    const { length } = measureText({ value: "NOTE", height: 1 });
+    assert.equal(createDrawing().line([0, 0], [length, 0]).build().entities.length, 1);
+  `,
+  );
   const reached = new Set(read("calls").trim().split("\n"));
 
   for (const name of [
