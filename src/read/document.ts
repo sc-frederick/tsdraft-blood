@@ -335,3 +335,11 @@ export class DxfDocumentReader {
     [this.#references[2 * k], this.#references[2 * k + 1]] = parts;
   }
 }
+
+/** The document of a DXF held whole. */
+export function dxfDocument(bytes: Uint8Array): DxfDocument {
+  const reader = new DxfDocumentReader();
+  reader.push(bytes);
+
+  return reader.end();
+}

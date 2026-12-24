@@ -254,32 +254,13 @@ function restore(read, dwg) {
   return read;
 }
 
-// A geometry read can later be used as the basis of an edit. Keep Blood's
-// immutable text privately by identity until the editor takes it. Rebuild
-// the original aliases and undefined handles only if an edit needs them.
-const dxfSources = new WeakMap();
 const parse = JSON.parse;
-
-export function takeDXFSource(read) {
-  const source = dxfSources.get(read);
-
-  if (!source) return;
-  dxfSources.delete(read);
-
-  return () => restore(parse(source), false);
-}
 
 // The read of a whole DXF, or nothing where the library gives no answer.
 export function dxfObject(call, file, settings, from) {
   const json = dxfSnapshot(call, file, settings, from);
 
-  if (!json) return;
-  const read = restore(parse(json), false);
-
-  if (Object.hasOwn(read.model, "entities") && !Object.hasOwn(read, "blocksAsked"))
-    dxfSources.set(read, json);
-
-  return read;
+  return json && restore(parse(json), false);
 }
 
 // Return undefined before touching a stream, or for a DWG, an accessor or

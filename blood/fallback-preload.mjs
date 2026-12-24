@@ -41,7 +41,12 @@ const helpers = new Set([
   "text-font.ts:textInk",
 ]);
 
-const isHelper = (label) => label.startsWith("guards.ts:") || helpers.has(label);
+// The part of a job that TypeScript owns. Blood finds a DXF's records and digest, and TypeScript
+// makes the edit from them. See owners.md.
+const owned = new Set(["edit/dxf.ts:editDXFWith"]);
+
+const isHelper = (label) =>
+  label.startsWith("guards.ts:") || helpers.has(label) || owned.has(label);
 
 const isFunction = (value) =>
   value instanceof Function && !/^class\b/.test(Function.prototype.toString.call(value));
