@@ -1,0 +1,344 @@
+// The records an edit of a DXF reaches: what an erasure takes with it, by
+// ownership and by the records that follow an insert or a heavy polyline, each
+// reference to what it takes, made by a rule here or refused, and what a move
+// takes with it. src/edit/dxf-records.ts is the reference.
+namespace tsdraft
+
+// An error of a record's change, by the statement that reaches it.
+priv fn xe_blamed(e: DrawingError, what: str, s: u64) -> DrawingError {
+    if e.site != 0 { DrawingError { message:e.message.clone(),rule:e.rule.clone(),site:e.site } } else { de_error("$what: ${e.message}",s) }
+}
+
+pub fn XeFile.take(f: XeFile, mut w: XeWork, i: u64, s: u64, erase: bool) fails { DrawingError } {
+    if f.records[i].handled && f.twice.contains(f.records[i].handle) {
+        fail de_error("The file holds ${cad_hex(f.records[i].handle)} in more than one record, so no edit reaches it",s)
+    }
+    if w.reached(i) is .Some(was) {
+        if was != s { fail de_error("Statements $was and $s both reach ${f.name(i)}",s) }
+    }
+    if erase { w.erased.add(i,s) } else { w.moved.add(i,s) }
+}
+
+pub fn DeNames.of(n: DeNames, i: u64) -> Option<u64> { if n.at.get_cloned(i) is .Some(k) { .Some(n.list[k].1) } else { .None } }
+
+pub fn XeWork.reached(w: XeWork, i: u64) -> Option<u64> { if w.erased.of(i) is .Some(s) { .Some(s) } else { w.moved.of(i) } }
+
+// The block record of a dimension's or a table's picture, and whether another
+// record names that block too.
+pub fn XeFile.picture(mut f: XeFile, i: u64) -> Option<(u64,bool)> fails { DrawingError } {
+    if !xe_pictured(f.records[i].kind) { return .None }
+    let name = xe_get(f.groups(i)?,2) ?? return .None
+    let start = name.ascii_upper_str()
+    if !start.starts_with("*D") && !start.starts_with("*T") { return .None }
+    let record = f.block(name)? ?? return .None
+    .Some((record,f.uses(name)? > 1))
+}
+
+// Makes each erasure, move, stretch and change of an edit in the file's records.
+priv fn xe_records(mut f: XeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, p: LePlan, mut w: XeWork) fails { DrawingError } {
+    let stretch = de_stretches(a,r,x,p)?
+    let pointed: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for k in 0..stretch.points.len() { pointed.insert(stretch.points[k].handle.clone(),k) }
+    // Each record given new points, by its statement, and the records that follow it.
+    let repointed = DeNames {}
+    let following: std.BTreeSet<u64> = std.BTreeSet.new()
+    let transforms: Vec<Option<Xf>> = []
+    let mirrors = false
+    for n in 0..p.steps.len() {
+        let kind = p.steps[n].kind
+        let s = le_node(cad_field(a,"statements"),p.steps[n].cursor)?
+        let t: Option<Xf> = if kind == "move" { .Some(de_applied(cad_field(s,"transform"))?) }
+            else if kind == "stretch" { .Some(de_shift(cad_point(s,"by"))) } else { .None }
+        if t is .Some(by) { if by.mirror { mirrors = true } }
+        transforms.push(move t)
+        if kind != "erase" && kind != "move" && kind != "stretch" && kind != "vertices" { continue }
+        for h in p.steps[n].names {
+            // A stretch changes what it moves whole or gives new points; the check refuses the rest.
+            let given = if pointed.get_cloned(h) is .Some(k) { stretch.points[k].statement == n } else { false }
+            if kind == "vertices" && !given { continue }
+            if kind == "stretch" && !given && stretch.moved.get_cloned(h) != .Some(n) { continue }
+            let i = f.record_of(h,n)?
+            let erase = kind == "erase"
+            f.take(mut w,i,n,erase)?
+            for k in f.followers(i)? {
+                f.take(mut w,k,n,erase)?
+                if given { let _ = following.insert(k) }
+            }
+            if given { repointed.add(i,n); continue }
+            let own = f.kind(i)
+            if f.picture(i)? is .Some(picture) {
+                let (block,shared) = picture
+                // A picture another record names stays for that one.
+                if erase { if !shared { f.take(mut w,block,n,true)? } }
+                // A table's picture is in the table's own coordinates, and moves with it as it stands.
+                else if own != "ACAD_TABLE" {
+                    if shared { fail de_error("${f.name(i)} is a dimension whose picture block another record names too, so no edit moves it",n) }
+                    for k in f.owns(block) {
+                        let part = f.records[k].kind
+                        if f.records[k].section == "BLOCKS" && part != "BLOCK" && part != "ENDBLK" { f.take(mut w,k,n,false)? }
+                    }
+                }
+            }
+            if erase || own != "VIEWPORT" { continue }
+            // Its clip moves whole, a heavy polyline with its vertices.
+            let clip = f.at(xe_get(f.groups(i)?,340) ?? "0") ?? continue
+            if f.records[clip].handle == 0 { continue }
+            f.take(mut w,clip,n,false)?
+            for k in f.followers(clip)? { f.take(mut w,k,n,false)? }
+        }
+    }
+    for (i,s) in xe_changes(mut f,a,r,x,mut w)?.list {
+        if w.reached(i) is .Some(was) { fail de_error("${f.name(i)} is reached by statement $was and by $s",s) }
+        w.erased.add(i,s)
+    }
+    xe_erase(mut f,mut w)?
+    for (i,s) in repointed.list {
+        let k = pointed.get_cloned(cad_hex(f.records[i].handle)) ?? fail drawing_error("Missing new points")
+        let step = le_node(cad_field(a,"statements"),p.steps[s].cursor)?
+        xe_repoint(f,i,s,step,r,x,stretch.points,k,pointed,mut w)?
+        xe_associations(f,i,s,w,repointed)?
+    }
+    let inks: std.BTreeMap<str,DeInk> = std.BTreeMap.new()
+    if mirrors {
+        let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+        for (i,_) in w.moved.list { if f.records[i].handled { let _ = wanted.insert(cad_hex(f.records[i].handle)) } }
+        inks = de_inks(r,x,wanted)?
+    }
+    for (i,s) in w.moved.list.clone() {
+        if repointed.at.contains(i) || following.contains(i) { continue }
+        let t = transforms[s] ?? continue
+        if t.mirror && f.extension(i,"AcDbContextDataManager")?.is_some() {
+            fail de_error("${f.name(i)} is annotative, and no mirror is made of its scale contexts",s)
+        }
+        let what = f.name(i)
+        let made = f.move_record(i,t,inks) catch { e => { fail xe_blamed(e,what,s) } }
+        w.make(i,move made,what,s)?
+        xe_associations(f,i,s,w,repointed)?
+    }
+}
+
+// The dimension a DIMASSOC is of: the owner of the dictionary that owns it.
+pub fn XeFile.measured(f: XeFile, i: u64) -> Option<u64> { if f.owner_at(i) is .Some(d) { f.owner(d) } else { .None } }
+
+pub fn XeFile.move_record(f: XeFile, i: u64, t: Xf, inks: std.BTreeMap<str,DeInk>) -> XeMade fails { DrawingError } {
+    xe_move(f.records[i].kind,f.groups(i)?,t,f.polyline(i)?,inks)?
+}
+
+// The groups of the heavy polyline a vertex is in the coordinates of, or none.
+pub fn XeFile.polyline(f: XeFile, i: u64) -> Vec<XeGroup> fails { DrawingError } {
+    if f.records[i].kind != "VERTEX" { return [] }
+    f.groups(f.owner_at(i) ?? return [])?
+}
+
+// What an erasure owns goes with it, at any depth, and each reference to what
+// goes comes out of what stays.
+priv fn xe_erase(mut f: XeFile, mut w: XeWork) fails { DrawingError } {
+    let q: u64 = 0
+    while q < w.erased.list.len() {
+        let (i,s) = w.erased.list[q]
+        q += 1
+        let queue = f.owns(i)
+        for k in f.followers(i)? { queue.push(k) }
+        for child in queue {
+            if w.erased.at.contains(child) { continue }
+            let r = f.records[child]
+            if r.handled && f.twice.contains(r.handle) { fail de_error("The file holds ${cad_hex(r.handle)} in more than one record, so no edit erases it",s) }
+            if w.moved.of(child) is .Some(was) { fail de_error("${f.name(child)} is moved by statement $was and erased with ${f.name(i)}",s) }
+            w.erased.add(child,s)
+        }
+    }
+    let gone: std.BTreeSet<u64> = std.BTreeSet.new()
+    for (i,_) in w.erased.list { if f.records[i].handled { let _ = gone.insert(f.records[i].handle) } }
+    if gone.is_empty() { return }
+    for j in 0..f.records.len() {
+        if w.erased.at.contains(j) { continue }
+        let end = if j+1 < f.records.len() { f.records[j+1].first } else { f.references.len() }
+        for k in f.records[j].first..end {
+            if !gone.contains(f.references[k].handle) { continue }
+            let out = xe_unlinked(f,j,gone,w)?
+            w.add(j,move out)
+            break
+        }
+    }
+}
+
+// The splices that take what goes out of a record that stays.
+priv fn xe_unlinked(f: XeFile, j: u64, gone: std.BTreeSet<u64>, w: XeWork) -> Vec<XeSplice> fails { DrawingError } {
+    let kind = f.records[j].kind
+    let groups = f.groups(j)?
+    let out: Vec<XeSplice> = []
+    let braces = ""
+    let extended = false
+    let counted = XE_NONE
+    let fields: f64 = 0.0
+    let k: u64 = 0
+    while k < groups.len() {
+        let g = groups[k]
+        k += 1
+        let c = g.code
+        if c == 1001 { extended = true }
+        if c == 102 { let v = g.text.trim(); braces = if v.starts_with("{") { v.ascii_upper_str() } else { "" }; continue }
+        if kind == "FIELDLIST" && c == 90 && counted == XE_NONE && braces.is_empty() { counted = k-1 }
+        if !xe_refers(c) { continue }
+        let h = xe_handle(g.text) ?? continue
+        if !gone.contains(h) { continue }
+        let own = cad_hex(h)
+        let by = w.erased.of(f.by.get_cloned(h) ?? XE_NONE) ?? XE_NONE
+        let why = ""
+        if extended { why = "names in its extended data" }
+        else if kind == "DIMASSOC" {
+            let dimension = f.measured(j)
+            let what = if dimension is .Some(d) { cad_hex(d) } else { "of the DIMASSOC ${f.name(j)}" }
+            fail de_error("$own is named by the associative dimension $what: erase the dimension in the same edit, or leave $own",by)
+        }
+        else if braces == "{ACAD_REACTORS" && c == 330 { out.push(xe_out(g)) }
+        else if braces.is_empty() && kind == "DICTIONARY" && (c == 350 || c == 360) {
+            // An entry of a dictionary, its name and its object.
+            if k < 2 || groups[k-2].code != 3 { why = "names as a dictionary's object without its name" }
+            else { out.push(xe_out(groups[k-2])); out.push(xe_out(g)) }
+        }
+        else if braces == "{BLKREFS" && c == 331 && kind == "BLOCK_RECORD" { out.push(xe_out(g)) }
+        else if !braces.is_empty() { why = "names in its $braces group" }
+        else if kind == "GROUP" && c == 340 { out.push(xe_out(g)) }
+        else if kind == "SORTENTSTABLE" && c == 331 {
+            // The erased entity's pair goes. A sort handle is a key and no pointer, so one that
+            // names an erased entity in another entity's pair stays.
+            out.push(xe_out(g))
+            if k < groups.len() && groups[k].code == 5 { out.push(xe_out(groups[k])); k += 1 }
+        }
+        else if kind == "FIELDLIST" && c == 330 { out.push(xe_out(g)); fields += 1.0 }
+        else if kind == "LEADER" && c == 340 { why = "names as its note" }
+        else if kind == "HATCH" && c == 330 { why = "is bounded by" }
+        else { why = "names by its group $c" }
+        if !why.is_empty() { fail de_error("${f.name(j)}, a $kind, $why $own, which the edit erases",by) }
+    }
+    if fields > 0.0 && counted != XE_NONE { xe_set(mut out,groups[counted],xe_number(groups[counted])-fields)? }
+    out
+}
+
+// Whether the record a handle names is erased, or changed by the same
+// statement in the same way.
+priv fn xe_together(f: XeFile, h: str, s: u64, partial: bool, w: XeWork, repointed: DeNames) -> bool {
+    let j = f.at(h) ?? return false
+    w.erased.at.contains(j) || (w.moved.of(j) == .Some(s) && repointed.at.contains(j) == partial)
+}
+
+// Refuses a move that would part an associative dimension or hatch from what it
+// names: each moves only with the other, in the same statement, or with the
+// other erased. One a stretch gives new points goes with another it gives new
+// points, and an associative dimension lets it go only when it is erased.
+priv fn xe_associations(f: XeFile, i: u64, s: u64, w: XeWork, repointed: DeNames) fails { DrawingError } {
+    let groups = f.groups(i)?
+    let partial = repointed.at.contains(i)
+    let reactors = false
+    for g in groups {
+        if g.code == 1001 { break }
+        if g.code == 102 { reactors = g.text.trim().ascii_upper_str() == "{ACAD_REACTORS"; continue }
+        if !reactors || g.code != 330 { continue }
+        let j = f.at(g.text) ?? continue
+        if f.records[j].kind == "DIMASSOC" {
+            // The dimension owns the dictionary that owns its DIMASSOC.
+            let dimension = f.measured(j)
+            let name = if dimension is .Some(d) { cad_hex(d) } else { "?" }
+            let lets = if dimension.is_none() { false }
+                else if partial { w.erased.at.contains(f.at(name) ?? XE_NONE) } else { xe_together(f,name,s,partial,w,repointed) }
+            if !lets { fail de_error("${f.name(i)} is named by the associative dimension $name: move both in one statement, by a move alone, or erase the dimension",s) }
+        } else if f.records[j].kind == "HATCH" && !xe_together(f,g.text,s,partial,w,repointed) {
+            fail de_error("${f.name(i)} bounds the associative hatch ${f.name(j)}, which moves only with it",s)
+        }
+    }
+    let kind = f.records[i].kind
+    // A hatch given new points has had each loop's boundary held to it.
+    if kind == "HATCH" && !partial && xe_value(groups,71) == 1.0 {
+        for b in xe_boundaries(groups) {
+            if !xe_together(f,b,s,partial,w,repointed) {
+                fail de_error("${f.name(i)} is an associative hatch whose boundary $b moves only with it",s)
+            }
+        }
+    }
+    if !xe_dimension(kind) { return }
+    let d = f.by.get_cloned(xe_extension(groups) ?? return) ?? return
+    let entries = f.groups(d)?
+    for k in 1..entries.len() {
+        if entries[k-1].code != 3 || entries[k-1].text.trim() != "ACAD_DIMASSOC" { continue }
+        for g in f.groups(f.at(entries[k].text) ?? continue)? {
+            if g.code == 331 && !xe_together(f,g.text,s,partial,w,repointed) {
+                fail de_error("${f.name(i)} is an associative dimension of ${dx_key(g.text.trim())}, which moves only with it",s)
+            }
+        }
+    }
+}
+
+// The boundary of each loop of a hatch, in order.
+priv fn xe_boundaries(groups: Vec<XeGroup>) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for g in groups {
+        if g.code == 1001 { break }
+        if g.code == 100 { inside = g.text.trim() == "AcDbHatch" }
+        if inside && g.code == 330 { out.push(dx_key(g.text.trim())) }
+    }
+    out
+}
+
+// Gives a record its new points.
+priv fn xe_repoint(f: XeFile, i: u64, s: u64, step: std.json.DocNode, r: std.json.DocNode, x: LeIndex, points: Vec<DePointed>, at: u64, pointed: std.BTreeMap<str,u64>, mut w: XeWork) fails { DrawingError } {
+    let kind = f.kind(i)
+    let what = f.name(i)
+    let groups = f.groups(i)?
+    let doc = read_json(points[at].now)?
+    let e = doc.root()
+    let shape = cad_str(e,"kind")
+    let stretch = cad_str(step,"kind") == "stretch"
+    let cornered = kind == "SOLID" || kind == "TRACE"
+    if stretch && cornered && xe_facing(groups) != 1.0 { fail de_error("$what: the $kind is not seen from above, +Z",s) }
+    if stretch && (cornered || kind == "LINE") {
+        let window = ReadBox {}
+        window.points(cad_field(step,"window"))
+        let t = de_shift(cad_point(step,"by"))
+        t.window = .Some(window)
+        w.make(i,xe_move(kind,groups,t,[],std.BTreeMap.new())?,what,s)?
+    } else if kind == "LWPOLYLINE" && shape == "polyline" { w.make(i,xe_light_points(groups,e)?,what,s)? }
+    else if kind == "ARC" && shape == "arc" { w.make(i,xe_arc_points(groups,e)?,what,s)? }
+    else if kind == "POLYLINE" && shape == "polyline" {
+        let vertices: Vec<u64> = []
+        for k in f.followers(i)? { if f.records[k].kind == "VERTEX" { vertices.push(k) } }
+        let made: Vec<(u64,Vec<XeSplice>)> = []
+        let why = f.vertex_points(groups,vertices,e,mut made)?
+        if !why.is_empty() { fail de_error("$what: $why",s) }
+        for (k,list) in made { w.add(k,list.clone()) }
+    } else if kind == "HATCH" && shape == "hatch" {
+        if cad_bool(e,"associative") {
+            let why = xe_bounded(groups,points,at,s,r,x,pointed)?
+            if !why.is_empty() { fail de_error("$what: $why",s) }
+        }
+        w.make(i,xe_loop_points(groups,e)?,what,s)?
+    } else { fail de_error("$what: a $kind is not given new points by this version of tsdraft",s) }
+}
+
+// Each loop of an associative hatch is the copy of its one boundary: a
+// polyline the same statement stretches, or one it leaves with the loop.
+priv fn xe_bounded(groups: Vec<XeGroup>, points: Vec<DePointed>, at: u64, s: u64, r: std.json.DocNode, x: LeIndex, pointed: std.BTreeMap<str,u64>) -> str fails { DrawingError } {
+    let was = read_json(points[at].was)?
+    let now = read_json(points[at].now)?
+    let before = cad_field(was.root(),"loops")
+    let after = cad_field(now.root(),"loops")
+    let bounds = xe_boundaries(groups)
+    if bounds.len() != before.len() { return "an associative hatch is stretched only where each loop has one boundary" }
+    for k in 0..bounds.len() {
+        let b = bounds[k]
+        let why = "an associative hatch is stretched only with each boundary, a polyline its loop copies, stretched by the same statement: $b is not"
+        let j = x.handles.get_cloned(b) ?? return why
+        if x.records[j].kind != "entity" { return why }
+        let old = before.at(k) ?? return why
+        let doc = read_json(pv_source(r,x.records[j])?)?
+        if cad_str(doc.root(),"kind") != "polyline" || !xf_same(old,doc.root())? { return why }
+        if pointed.get_cloned(b) is .Some(n) { if points[n].statement != s { return why }; continue }
+        // The loop as it was, which is closed.
+        let patch = PvPatch {}
+        patch.put("closed","true")
+        let whole = read_json(patch.apply(old))?
+        if !xf_same(after.at(k) ?? return why,whole.root())? { return why }
+    }
+    ""
+}

@@ -5,8 +5,8 @@ has the rules that hold for every change. Paths are from `blood/`.
 
 ## Clean-room rules for DWG
 
-These rules apply to `dwg*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `rewrite-dwg*.blood`,
-`object-read*.blood`, `read-container*.blood`, their callers, documentation and tests.
+These rules apply to `dwg*.blood`, `object-read*.blood`, `read-container*.blood`, their callers,
+documentation and tests.
 
 - Use the ODA's published _Open Design Specification for .dwg files_, the DXF Reference and independent
   experiments with drawings created for that purpose. Use the published MS-CFB and MS-OLEDS
@@ -46,7 +46,7 @@ These rules apply to `dwg*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `re
 
 ## The editors
 
-- `rewrite-dxf*.blood` and `rewrite-dwg*.blood` change only the source they are given. Each checks the
+- `dxf-edit*.blood` and `dwg-edit*.blood` change only the source they are given. Each checks the
   source's SHA-256 and every condition on it before the first byte is returned, and refuses the whole
   edit rather than write part of it.
 - Every byte the edit does not name stays as it was. `edit-audit*.blood` reads the written file again with
