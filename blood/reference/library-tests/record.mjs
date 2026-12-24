@@ -13,7 +13,8 @@ import nodeTest from "node:test";
 import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
-const { toSVG } = await import(new URL("src/index.ts", root).href);
+const { toSVG, textFontOf } = await import(new URL("src/index.ts", root).href);
+const { textInk } = await import(new URL("src/text-font.ts", root).href);
 const { READ_PAPER, READ_PLOT_SCALE } = await import(new URL("src/picture-marks.ts", root).href);
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
@@ -97,6 +98,16 @@ class Large extends Error {}
 // A read's picture holds each layout's paper under a symbol. An argument shows it under the plain
 // names Blood's picture of a read uses. A result is left as the test sees it.
 let shown = false;
+
+// `withTextFonts` ties a measured face to a text style where no key shows it. An argument, and what
+// that function returns, show it as `$face`. A face it can use, not a copy of one, has `$ttf`.
+let facing = false;
+
+function faceOf(value) {
+  if (!facing) return {};
+  const face = textFontOf(value);
+  return { ...(face && { $face: { ...face, $ttf: true } }), ...(facing === "withTextFonts" && textInk(value) && { $ttf: true }) };
+}
 
 function paperOf(value) {
   const paper = value[READ_PAPER];
@@ -183,7 +194,7 @@ function coded(value, notes, seen) {
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
     fields[key] = coded(own.value, notes, under);
   }
-  Object.assign(fields, paperOf(value));
+  Object.assign(fields, paperOf(value), faceOf(value));
   const proto = Object.getPrototypeOf(value);
   // A face is frozen where it is measured. A copy of one has no measurements, and Blood can't make one.
   if (Object.keys(value).join() === "file,family,capHeight" && !Object.isFrozen(value)) notes.add("unmeasured");
@@ -282,7 +293,9 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
+  facing = name;
   const encoded = args.map((a) => pooled(encode(real(a), notes, true)));
+  facing = false;
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
@@ -317,7 +330,9 @@ function step(name, owner, args, run) {
   const finish = (result) => {
     const kinds = new Set();
     if (result === owner?.self) return result;
+    facing = name === "withTextFonts" && name;
     mine.result = pooled(encode(result, kinds));
+    facing = false;
     if (kinds.size) mine.resultNotes = [...kinds];
     if (!owner) count();
     return result;

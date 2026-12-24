@@ -8,6 +8,69 @@ priv fn files_data(n: std.json.DocNode) -> Vec<u8> fails { Untyped } {
     replay_bytes(n)?
 }
 
+// The faces `withTextFonts` tied to a read's text styles, which record.mjs shows as `$$face`.
+priv fn files_ink(face: std.json.DocNode) -> CliProjectFace fails { Untyped, DrawingError } {
+    let bytes = replay_bytes(face.get("bytes") ?? fail Untyped { why:"a face without measurements" })?
+    let family = TextFace.read(cad_str(face,"file"),bytes)?.family()
+    CliProjectFace { key:std.text.lower(family),face:family.clone(),family:family.clone(),cap:0.0,pdf:"",bytes:std.bytes.Bytes.from_vec(bytes),bold:false,file:cad_str(face,"file") }
+}
+
+priv fn files_inks(read: std.json.DocNode) -> Vec<ReadInk> fails { Untyped, DrawingError } {
+    let fonts = CliProjectFonts {}
+    let seen: Set<str> = Set.new()
+    let styles = cad_field(read,"textStyles")
+    let it = styles.elems()
+    while it.next(styles) is .Some(style) {
+        let face = style.get("$$face") ?? continue
+        if seen.insert(cad_str(face,"file")) { fonts.faces.push(files_ink(face)?) }
+    }
+    cli_read_fonts(fonts)?
+}
+
+/// A read with the measurements of its faces, as the command gives it to an edit and its check.
+priv fn files_read(n: std.json.DocNode) -> std.json.Doc from {} fails { Untyped, DrawingError } {
+    let inks = files_inks(n)?
+    let text = rp_measured(replay_plain(n),inks)?
+    let doc = std.json.Doc.new()
+    doc.parse_into(text) catch { std.json.Bad { .. } => { fail Untyped { why:"a damaged record" } } }
+    move doc
+}
+
+/// `withTextFonts`: the read, with the face of each text style that one of the fonts fits.
+priv fn files_with_fonts(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let list = replay_given(args,1)?
+    let fonts = CliProjectFonts {}
+    let it = list.elems()
+    while it.next(list) is .Some(face) { fonts.faces.push(files_ink(face)?) }
+    let inks = cli_read_fonts(fonts)?
+    let index = ReadFontIndex {}
+    rp_font_index(mut index,inks)
+    let read = replay_parse(replay_plain(replay_given(args,0)?))?
+    let rows: Vec<str> = []
+    let styles = cad_field(read.root(),"textStyles")
+    let scan = styles.elems()
+    while scan.next(styles) is .Some(style) {
+        let id = rp_font_match(style,index,inks) ?? { rows.push(standard_raw(style)); continue }
+        let face = DxJson {}
+        face.text("file",fonts.faces[id].file)
+        face.text("family",fonts.faces[id].face)
+        face.num("capHeight",inks[id].font.cap)
+        face.flag("$$ttf",true)
+        let patch = PvPatch {}
+        patch.put("$$face",face.json())
+        rows.push(patch.apply(style))
+    }
+    let patch = PvPatch {}
+    patch.put("textStyles",dx_array(rows))
+    patch.apply(read.root())
+}
+
+/// `notePlacement`: how far a leader's note moves when its text or size changes.
+priv fn files_note(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let read = files_read(replay_given(args,2)?)?
+    ch_placement(read.root(),ch_index(read.root())?,replay_given(args,0)?,replay_given(args,1)?)?
+}
+
 priv fn files_options(args: std.json.DocNode, i: u64) -> str fails { Untyped } {
     if replay_options(args,i) is .Some(n) { return replay_plain(n) }
     "{}"
@@ -45,7 +108,7 @@ priv fn files_conversion(args: std.json.DocNode) -> str fails { Untyped, Drawing
     }
     o.put("xrefs",refs)
     o.put("pageSizes",sizes)
-    pic_convert(o.json())?
+    pic_convert(o.json(),files_inks(replay_given(args,0)?)?)?
 }
 
 /// The picture of a read's model space, or of one of its layouts.
@@ -59,6 +122,7 @@ priv fn files_picture_text(args: std.json.DocNode, move sheet: Option<str>, piec
     if !o.files.fields.is_empty() { assets = .Some(replay_parse(o.files.json())?) }
     let layout = node.root().get("layout")
     let options = scene_options(node.root())?
+    options.measured = files_inks(replay_given(args,0)?)?
     let name = sheet
     if name.is_none() && layout is .Some(given) { name = .Some(replay_str(given)?) }
     read_picture(doc,name,refs,assets,options,pieces)?
@@ -185,13 +249,13 @@ priv fn files_converted(args: std.json.DocNode) -> Answer fails { Untyped, Drawi
 
 priv fn files_edit(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
     let edit = replay_parse(replay_plain(replay_given(args,1)?))?
-    let read = replay_parse(replay_plain(replay_given(args,2)?))?
+    let read = files_read(replay_given(args,2)?)?
     let made = edit_copy(files_data(replay_given(args,0)?)?,edit,read,false)?
     .Data(made.into_vec())
 }
 
 priv fn files_checked(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
-    let read = replay_parse(replay_plain(replay_given(args,2)?))?
+    let read = files_read(replay_given(args,2)?)?
     let edit = replay_parse(replay_plain(replay_given(args,3)?))?
     .Json(check_edited_copy(files_data(replay_given(args,1)?)?,read,edit,files_data(replay_given(args,4)?)?,false)?)
 }
@@ -228,14 +292,16 @@ priv fn replay_file_answer(name: str, args: std.json.DocNode) -> Option<Answer> 
             let options = replay_parse(files_options(args,1)?)?
             .Json(inspect_read_dimensions(read,options)?)
         }
+        "withTextFonts" => .Json(files_with_fonts(args)?),
+        "notePlacement" => .Json(files_note(args)?),
         "editPreview" => {
-            let read = replay_parse(replay_plain(replay_given(args,0)?))?
+            let read = files_read(replay_given(args,0)?)?
             let edit = replay_parse(replay_plain(replay_given(args,1)?))?
             .Json(edit_preview(edit,read)?)
         }
         "lintEdit" => {
             let edit = replay_parse(replay_plain(replay_given(args,0)?))?
-            let read = replay_parse(replay_plain(replay_given(args,1)?))?
+            let read = files_read(replay_given(args,1)?)?
             let options = files_options(args,2)?
             .Json(read_lint(edit,read,options)?)
         }
