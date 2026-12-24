@@ -99,8 +99,10 @@ usually there.
   user may open. A folder that belongs to another user, or that others may write, isn't used.
 - **It ends** 15 minutes after the last render or save, on `tsdraft session stop`, or when the command
   or its cache is replaced or removed. A lock held for its life means there is never a second one.
-- **A drawing ends with its command.** `render` runs the program through `tsdraft hold`, which Linux ends
-  when the command goes, even by `kill -9`. On macOS a CPU limit does that, and nobody has tested it.
+- **Nothing outlives the command that started it**, even after `kill -9` or a closed terminal. That holds for a
+  drawing, a program of `execute`, one given with `--input program`, and a compiler with its helpers. All run
+  through `tsdraft hold`, in [command-hold.blood](command-hold.blood). On macOS a drawing gets a CPU limit
+  in its place, and a compiler's helpers finish by themselves. Nobody has tested macOS.
 - `TSDRAFT_SESSION=off` keeps `render` from starting it. Nothing else changes.
 
 From save to answer took 0.04 to 0.7 s once the session had 5 s to compile, and 1 to 3.4 s when `render` was
