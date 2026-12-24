@@ -51,6 +51,68 @@ export async function checkDXFRead(engine) {
     );
   }
 
+  // A partial read keeps a paragraph whose tall letters or columns can reach
+  // the area, so copies stand further and further from it.
+  const d = createDrawing({ units: "in" });
+
+  for (const [i, value] of ["\\H2;a", "\\H4x;a", "\\W3;a", "\\H10;a", "\\H1;\\H3x;b"].entries()) {
+    for (let x = 2; x < 300; x *= 1.2) d.paragraph(value, { at: [x, i], height: 0.5 });
+  }
+
+  for (const columns of [
+    { count: 3, height: 2, gutter: 3 },
+    { heights: [2, 9, 3], gutter: 1 },
+  ]) {
+    for (let x = 2; x < 300; x *= 1.2)
+      d.paragraph("one two three", { at: [x, 0], height: 0.5, width: 4, columns });
+  }
+
+  const words = toDXF(d.build()).replaceAll("\\H10;", "\\H1e1;");
+
+  const corner = [
+    [-1, -1],
+    [0, 0],
+  ];
+
+  await compare(words, { geometry: true, only: { areas: [corner] } });
+
+  // Styles marked annotative, and an insert with a color from a color book.
+  const styled = createDrawing({ units: "in" });
+  styled.textStyle({ name: "NOTE", font: "Arial" });
+  styled.dimensionStyle({
+    name: "SIZE",
+    textHeight: 0.1,
+    arrowSize: 0.1,
+    extensionOffset: 0.05,
+    extensionBeyond: 0.1,
+    textGap: 0.05,
+    precision: 2,
+  });
+  styled.block("PART", {}, () => styled.line([0, 0], [1, 0]));
+  styled.layout("A-1", { paper: "ANSI A" }, () => styled.insert("PART", [5, 5]));
+
+  const flags = "1001\nAcadAnnotative\n1000\nAnnotativeData\n1002\n{\n1070\n1\n1070\n1\n1002\n}\n";
+  const lines = toDXF(styled.build()).split("\r\n");
+  let kind;
+  let extended = "";
+
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    if (lines[i] === "0") {
+      if (kind === "STYLE" || kind === "DIMSTYLE") extended += flags;
+
+      if (kind === "INSERT") extended += "430\nBOOK$RED 1\n";
+      kind = lines[i + 1];
+    }
+
+    extended += lines[i] + "\n" + lines[i + 1] + "\n";
+  }
+
+  const listed = await readDXF(extended);
+  const styles = [...listed.textStyles, ...listed.dimensionStyles];
+  assert.ok(styles.every((style) => style.annotative));
+  await compare(extended);
+  await compare(extended, { geometry: true });
+
   const header = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\n";
   const layer = "\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nLAYER\n2\nCaf";
   const end = "\n0\nENDSEC\n0\nEOF";
@@ -69,6 +131,24 @@ export async function checkDXFRead(engine) {
   const padded = header.replace("\n9\n", "\n\u30009\u00a0\n") + "ANSI_1252" + layer + "é 雪" + end;
   await compare(encoder.encode(padded));
   await compare(encoder.encode(padded), {}, 1);
+
+  // A number that is only white space, in any script, is one not given. A color
+  // and a linetype scale then take their defaults instead of zero.
+  const blanks = [
+    "",
+    " ",
+    "\u00a0",
+    "\u1680",
+    "\u2003",
+    "\u202f",
+    "\u205f",
+    "\u3000",
+    "\ufeff",
+    "é",
+  ];
+
+  const points = blanks.map((v) => "\n0\nPOINT\n10\n1\n20\n2\n48\n" + v + "\n62\n" + v);
+  await compare("0\nSECTION\n2\nENTITIES" + points.join("") + end, { geometry: true });
 
   // Strings are already UTF-8, even with a legacy header. Split the BOM,
   // CRLF, whitespace around a signed code, and a four-byte scalar.
