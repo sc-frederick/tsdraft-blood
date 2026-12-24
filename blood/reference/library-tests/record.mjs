@@ -13,6 +13,7 @@ import nodeTest from "node:test";
 import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
+const { READ_PAPER, READ_PLOT_SCALE } = await import(new URL("src/picture-marks.ts", root).href);
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
 const out = process.env.TSDRAFT_RECORD;
@@ -34,19 +35,63 @@ const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 2
 
 // The most a value may hold. Tests of bounded work share one list between thousands of places,
 // which JSON writes out. Their Blood tests make their input themselves.
-const MOST = 6_000_000;
+const MOST = testFile.endsWith("/bounded.test.ts") ? 34_000_000 : 6_000_000;
 let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = 500_000;
+const SHARE = testFile.endsWith("/bounded.test.ts") ? 20_000_000 : 500_000;
 let spent = new Map();
+
+// The tests of bounded work check the library's boxes with walks of their own. What those walks ask
+// of the library is left out, and each box is recorded as the one call that gives it.
+const WALKS = testFile.endsWith("/bounded.test.ts")
+  ? ["format.written", "blocks.mapPoint", "blocks.eachDrawn", "blocks.blocksByKey", "blocks.referencedByKey",
+     "measure.measureText", "measureText", "polylineBox", "extents.boxer"]
+  : [];
+
+function boxed(boxer) {
+  return (...given) => {
+    const [textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, , , tableStyles] = given;
+    return new Proxy(boxer(...given), {
+      apply(box, _, [entities]) {
+        let own;
+        const args = [entities, textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, undefined, tableStyles];
+        step("extents.extents", undefined, args, () => (own = box(entities)) ?? [0, 0, 1, 1]);
+        if (box.capped && steps) steps.at(-1).capped = true;
+        return own;
+      },
+    });
+  };
+}
+
+// Which layers a function of a layer says yes to, of those a list of entities and blocks names.
+function layersOf(fn, ...lists) {
+  const names = new Set(JSON.stringify(lists).match(/(?<="layer":")[^"]*/g));
+  return { $: "layers", names: [...names].filter((name) => fn({ name })) };
+}
 
 class Large extends Error {}
 
+// A read's picture holds each layout's paper under a symbol. An argument shows it under the plain
+// names Blood's picture of a read uses. A result is left as the test sees it.
+let shown = false;
+
+function paperOf(value) {
+  const paper = value[READ_PAPER];
+  if (!shown || !paper) return {};
+  const scale = value[READ_PLOT_SCALE];
+  return {
+    _media: paper.media, _w: paper.width, _h: paper.height, _in: paper.units === "in",
+    _turn: paper.medium.rotation === 1,
+    ...(scale !== undefined && { _plotScale: scale }),
+  };
+}
+
 /** A value as JSON, or {"$": "large"}. */
-function encode(value, notes) {
+function encode(value, notes, argument = false) {
   room = MOST;
+  shown = argument;
   try {
     return coded(value, notes, []);
   } catch (error) {
@@ -114,6 +159,7 @@ function coded(value, notes, seen) {
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
     fields[key] = coded(own.value, notes, under);
   }
+  Object.assign(fields, paperOf(value));
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
     const id = ids.get(value) ?? "o" + ++made;
@@ -151,6 +197,41 @@ function unproxied(value, wrapFn) {
   return real(value);
 }
 
+// An inspection asks its caller which texts and leaders concern it, and which text is a leader's
+// note. What the test answered is kept: the entities it picked, and each leader's note.
+function asked(name, args, mine) {
+  const at = { "inspect.inspectWithin": 3, "inspect.inspectTextConcerning": 2 }[name];
+  if (at === undefined || typeof args[at] !== "function") return args;
+  const [picks, notes] = [new Map(), new Map()];
+  mine.picks = [];
+  const given = [...args];
+  given[at] = (layout, place) => {
+    const yes = args[at](layout, place);
+    const pick = [layout ?? "", place.entity, place.attribute ?? ""];
+    if (yes && !picks.has(String(pick))) {
+      picks.set(String(pick), pick);
+      mine.picks.push(pick);
+    }
+    return yes;
+  };
+  const noteOf = args[at + 1]?.noteOf;
+  if (noteOf) {
+    mine.notesOf = [];
+    given[at + 1] = {
+      ...args[at + 1],
+      noteOf(layout, leader) {
+        const note = noteOf(layout, leader);
+        if (note && !notes.has(leader.entity)) {
+          notes.set(leader.entity, true);
+          mine.notesOf.push([leader.entity, note.entity]);
+        }
+        return note;
+      },
+    };
+  }
+  return given;
+}
+
 function step(name, owner, args, run) {
   // A call from inside the library, or outside any test, is not the test's own.
   if (!steps || depth > 0 || name.startsWith("guards.")) return run(args);
@@ -162,24 +243,28 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
-  const encoded = args.map((a) => pooled(encode(real(a), notes)));
+  const encoded = args.map((a, i) =>
+    WALKS.length && name === "extents.extents" && typeof a === "function"
+      ? layersOf(a, args[0], args[2])
+      : pooled(encode(real(a), notes, true)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
   const list = steps;
   list.push(mine);
-  const callbacks = args.map((a) =>
-    unproxied(a, (fn) =>
+  const callbacks = asked(name, args, mine).map((a) =>
+    unproxied(a, mine.picks ? undefined : (fn) =>
       function (...given) {
         const saved = [steps, depth];
         const body = (mine.body ??= []);
         steps = body;
         depth = 0;
         try {
-          // The sheet a layout gives its callback takes calls as the builder does.
+          // The sheet a layout gives its callback, an edit and the space it draws in take calls as
+          // the builder does.
           return fn.apply(
             this,
-            given.map((g) => (g !== null && typeof g === "object" && typeof g.viewport === "function" ? builderProxy(g, "s" + ++builders) : g)),
+            given.map((g) => (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
           );
         } finally {
           [steps, depth] = saved;
@@ -226,6 +311,9 @@ function step(name, owner, args, run) {
   return finish(result);
 }
 
+const draws = (g) =>
+  g !== null && typeof g === "object" && !refs.has(g) && (typeof g.viewport === "function" || typeof g.leaderStyle === "function");
+
 let builders = 0;
 
 // The library reads where a call was made from the stack. The frames of this file are left out.
@@ -270,6 +358,8 @@ function builderProxy(target, id) {
   return proxy;
 }
 
+const called = (file, name) => (file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name);
+
 function wrap(file, namespace) {
   const wrapped = {};
   for (const [name, value] of Object.entries(namespace)) {
@@ -283,9 +373,10 @@ function wrap(file, namespace) {
       const method = (...args) => from(method, () => made_builder((a) => value(...a), args));
       wrapped[name] = method;
     }
+    else if (WALKS.includes(called(file, name))) wrapped[name] = name === "boxer" ? boxed(value) : value;
     else {
       wrapped[name] = (...args) =>
-        step(file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name, undefined, args, (a) => value(...a));
+        step(called(file, name), undefined, args, (a) => value(...a));
       Object.assign(wrapped[name], value);
     }
   }

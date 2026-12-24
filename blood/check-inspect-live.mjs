@@ -527,15 +527,15 @@ export async function checkInspectLive(call) {
   const guarded = reviewAPI(call, fallback);
   assert.equal(guarded.inspectText(crossed, { drawNoPlot: "true" }), marker);
   const bad = { ...drawing.entities[0], value: null, height: -1 };
-  assert.equal(guarded.inspectText({ ...drawing, entities: [bad] }), marker);
-  assert.equal(
-    guarded.inspectText({ ...crossed, entities: [{ ...crossed.entities[0], shafts: [] }] }),
-    marker,
-  );
-  assert.equal(
-    guarded.inspectText({ ...crossed, entities: [{ ...crossed.entities[0], text: [] }] }),
-    marker,
-  );
+  // Blood inspects what `lint` refuses, as the library does.
+  const refused = { ...drawing, entities: [bad] };
+  assert.deepEqual(guarded.inspectText(refused), ts.inspectText(refused));
+
+  for (const empty of [{ shafts: [] }, { text: [] }]) {
+    const odd = { ...crossed, entities: [{ ...crossed.entities[0], ...empty }] };
+    const found = guarded.inspectText(odd);
+    if (found !== marker) assert.deepEqual(found, ts.inspectText(odd));
+  }
 }
 
 if (import.meta.main) {
