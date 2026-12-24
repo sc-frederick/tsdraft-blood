@@ -8,6 +8,9 @@ Starts a drawing without a standard.
 | `dxf` | The DXF version it is checked against and written as: `"R2018"`, the default, or `"R12"`. |
 | `linetype_scale` | Multiplies every linetype's pattern. Defaults to 1.0. |
 | `point_style` | The figure every point plots as. Defaults to a dot. With it come `point_circle` and `point_square`, true to draw either around the figure, and its size as `point_size` in drawing units or `point_percent` of the screen. R2018 only. |
+| `image_frame` | False for no frame around the drawing's images. Defaults to true. |
+| `wipeout_frame` | False for no frame around its wipeouts. Defaults to true. |
+| `underlay_frame` | `"on"`, the default, `"screen"` for frames that show in CAD and don't plot, or `"off"`. |
 
 ## ModelStandard.drawing()
 
@@ -35,6 +38,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | `discipline` | The discipline of a model drawing, or of a sheet under `sheetFiles` `"sheet-per-file"`. An entry of the standard with `byDiscipline` takes that discipline's fields. |
 | `fields` | What the drawing's sheets share in their title blocks, as `(name, value)`: what a field fills, such as `project`, or its tag. `title_block()` gives a sheet's own. Under `sheetFiles` `"one-drawing"` a sheet's number is its layout's name, and `fields` gives none. |
 | `point_style` | With `point_circle`, `point_square`, `point_size` and `point_percent`, as `create_drawing` takes them. |
+| `image_frame` | With `wipeout_frame` and `underlay_frame`, as `create_drawing` takes them. |
 
 ## Options of every entity
 
