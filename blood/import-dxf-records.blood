@@ -13,10 +13,18 @@ pub struct DxRecord {
     // Only the complete, immutable file records have a presence filter.
     // Manually assembled subrecords start with all codes possible.
     priv codes: u64 = std.u64.MAX,
+    // A record of its own, and one with more groups than a read keeps.
+    priv record: bool = false,
+    priv overflow: bool = false,
+    // What a table's own subclass holds, from its marker on, where it has one.
+    priv table: Vec<DxPair> = [],
+    priv tabled: bool = false,
 }
 
 pub struct DxScan {
     priv at: u64 = 0,
+    // The lines before the bytes given, for what an error names.
+    priv lines: u64 = 0,
     priv section: str = "",
     priv count: u64 = 0,
     priv eof: bool = false,
@@ -26,6 +34,13 @@ pub struct DxScan {
     priv blocks: u64 = 0,
     priv entities: u64 = 0,
     priv sections: u64 = 0,
+    // What a tolerant read is in the middle of.
+    priv geometry: bool = false,
+    priv passing: bool = false,
+    priv block: bool = false,
+    priv r12: bool = false,
+    priv variable_name: str = "",
+    priv variables: std.BTreeMap<str,str> = std.BTreeMap.new(),
 }
 
 // Header keywords are ASCII even in a legacy drawing. For AC1009 read
@@ -41,7 +56,7 @@ priv fn dx_ansi(bytes: [u8]) -> str {
     value
 }
 
-priv fn DxScan.line_end(mut s: DxScan, input: [u8], limit: u64) -> u64 fails { DrawingError } {
+pub fn DxScan.line_end(mut s: DxScan, input: [u8], limit: u64) -> u64 fails { DrawingError } {
     let start = s.at
     if start >= input.len() { fail drawing_error("Incomplete DXF group at byte $start") }
     let end = start
@@ -54,54 +69,17 @@ priv fn DxScan.line_end(mut s: DxScan, input: [u8], limit: u64) -> u64 fails { D
     end
 }
 
-priv fn DxScan.line(mut s: DxScan, input: [u8], limit: u64, reading: bool, page: u64) -> str fails { DrawingError } {
+pub fn DxScan.line(mut s: DxScan, input: [u8], limit: u64) -> str fails { DrawingError } {
     let start = s.at
-    // Four source bytes per character are possible in GB18030.
-    let end = s.line_end(input,if reading { 4194304 } else { limit })?
+    let end = s.line_end(input,limit)?
     let bytes = input[start..end]
-    let value = if s.legacy && !std.bytes.is_ascii(bytes) { dx_ansi(bytes) }
-        else if !reading { std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected UTF-8 DXF at byte $start") }
-        else if page != 0 && !std.bytes.is_ascii(bytes) { dx_decode_bytes(bytes,page) }
-        else { std.text.from_utf8_lossy(bytes) }
-    // The decoded limit includes any CR before LF, even though returned
-    // values omit that CR. A UTF-8 byte count is an upper bound on units.
-    if reading && value.len() >= 1048576 {
-        let cr = end < input.len() && input[end] == '\r'
-        if lint_units16(value) > (if cr { 1048575u64 } else { 1048576u64 }) {
-            fail drawing_error("DXF line exceeds 1048576 characters")
-        }
-    }
-    value
+    if s.legacy && !std.bytes.is_ascii(bytes) { return dx_ansi(bytes) }
+    std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected UTF-8 DXF at byte $start")
 }
 
-// Most codes are short, padded ASCII integers. Borrow their digits
-// directly from the file. Non-ASCII whitespace and unusual spellings
-// still pass through the same code-page decoder and trim as a value.
-priv fn DxScan.code(mut s: DxScan, input: [u8], reading: bool, page: u64) -> i64 fails { DrawingError } {
+pub fn DxScan.code(mut s: DxScan, input: [u8]) -> i64 fails { DrawingError } {
     let start = s.at
-    if reading {
-        // Most group codes fit in three digits. Recognize an unpadded
-        // line in one pass and leave all other forms to the general path.
-        let at = start
-        let code = 0i64
-        while at < input.len() && at-start < 3 && input[at] >= '0' && input[at] <= '9' {
-            code = 10*code+(input[at]-'0').to_i64()
-            at += 1
-        }
-        if at != start {
-            if at < input.len() && input[at] == '\r' { at += 1 }
-            if at < input.len() && input[at] == '\n' { s.at = at+1; return code }
-        }
-        let end = s.line_end(input,4194304)?
-        if end-start <= 64 {
-            let key = std.bytes.trim_ascii(input[start..end])
-            if dx_group_number(key) is .Some(n) { return n }
-        }
-        s.at = start
-    }
-    let raw = s.line(input,64,reading,page)?
-    let key = if reading { def_trim(raw) } else { raw.trim() }
-    dx_group_number(key) ?? fail drawing_error("Invalid DXF group at byte $start")
+    dx_group_number(s.line(input,64)?.trim()) ?? fail drawing_error("Invalid DXF group at byte $start")
 }
 
 priv fn dx_group_number(key: [u8]) -> Option<i64> {
@@ -129,42 +107,57 @@ priv fn dx_header_token(bytes: [u8]) -> str {
     text
 }
 
-priv fn dx_header_encoding(input: [u8]) -> (str,str) fails { DrawingError } {
-    let scan = DxScan {}
-    let version = ""
-    let page = ""
-    let after = 0i64
-    while scan.at < input.len() {
-        scan.groups += 1
-        if scan.groups > 1000000 { fail drawing_error("DXF exceeds one million groups") }
-        let start = scan.at
-        let key_end = scan.line_end(input,4194304)?
-        if scan.at == input.len() { break }
-        let value = scan.at
-        let end = scan.line_end(input,4194304)?
-        let raw = input[start..key_end]
-        let code = dx_group_number(std.bytes.trim_ascii(raw)) ?? (dx_group_number(dx_header_token(raw)) ?? continue)
-        if code != 0 && code != 9 && after == 0 { continue }
-        let token = dx_header_token(input[value..end])
-        if code == 0 && (token == "ENDSEC" || token == "EOF") { break }
-        if after != 0 {
-            if code == after {
-                if token.is_empty() { fail drawing_error("Empty DXF encoding variable") }
-                if code == 1 && version.is_empty() { version = move token }
-                else if code == 3 && page.is_empty() { page = move token }
-            }
-            after = 0
-            if !version.is_empty() && !page.is_empty() { break }
-        } else if code == 9 {
-            if token == "\x24ACADVER" { after = 1 }
-            if token == "\x24DWGCODEPAGE" { after = 3 }
+/// The version and the code page a header gives, each the first it does.
+pub struct DxHeader {
+    priv version: Option<str> = .None
+    priv page: Option<str> = .None
+    // The code whose value the group before asked for.
+    priv after: i64 = 0
+    priv done: bool = false
+}
+
+pub fn DxHeader.group(mut h: DxHeader, raw: [u8], value: [u8]) {
+    let code = dx_group_number(std.bytes.trim_ascii(raw)) ?? (dx_group_number(dx_header_token(raw)) ?? return)
+    if code != 0 && code != 9 && h.after == 0 { return }
+    let token = dx_header_token(value)
+    if code == 0 && (token == "ENDSEC" || token == "EOF") { h.done = true; return }
+    if h.after != 0 {
+        if code == h.after {
+            if code == 1 && h.version.is_none() { h.version = .Some(move token) }
+            else if code == 3 && h.page.is_none() { h.page = .Some(move token) }
         }
+        h.after = 0
+    } else if code == 9 {
+        if token == "\x24ACADVER" { h.after = 1 }
+        if token == "\x24DWGCODEPAGE" { h.after = 3 }
     }
-    (move version,move page)
+}
+
+/// Where a line of the header starts and ends, and where the next one does.
+priv fn dx_header_line(input: [u8], start: u64, line: u64) -> (u64,u64) fails { DrawingError } {
+    let at = start
+    while at < input.len() && input[at] != '\n' { at += 1 }
+    if at-start > 4194304 { fail dx_too_long(line) }
+    (if at > start && input[at-1] == '\r' { at-1 } else { at }, at+1)
+}
+
+priv fn dx_header_encoding(input: [u8]) -> DxHeader fails { DrawingError } {
+    let h = DxHeader {}
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < input.len() && !h.done {
+        let (end,value) = dx_header_line(input,at,line)?
+        if value >= input.len() { break }
+        let (stop,next) = dx_header_line(input,value,line+1)?
+        h.group(input[at..end],input[value..stop])
+        at = next
+        line += 2
+    }
+    h
 }
 
 pub fn DxScan.next(mut s: DxScan, input: [u8]) -> DxRecord fails { DrawingError } {
-    dx_scan_record(mut s,input,false)?
+    dx_scan_record(mut s,input)?
 }
 
 // These records never populate the symbol index or depend on other
@@ -191,18 +184,15 @@ priv fn dx_checked_value(code: i64, value: [u8]) -> bool {
     true
 }
 
-// A snapshot ends at EOF, even when a producer appends padding. Editing
-// requires exact record boundaries, valid UTF-8 and no unscanned suffix.
-priv fn dx_scan_record(mut s: DxScan, input: [u8], reading: bool, page: u64 = 0) -> DxRecord fails { DrawingError } {
-    let r = DxRecord { codes:if reading && !s.indexing { 0u64 } else { std.u64.MAX } }
+// Editing requires exact record boundaries, valid UTF-8 and no unscanned suffix.
+priv fn dx_scan_record(mut s: DxScan, input: [u8]) -> DxRecord fails { DrawingError } {
+    let r = DxRecord {}
     let xdata = false
-    let skip_values = false
-    let kept = 0u64
     let work: u64 = 4
-    if s.at == 0 && input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { s.at = 3 }
+    if s.at == 0 && std.bytes.starts_with(input,b"\xef\xbb\xbf") { s.at = 3 }
     while s.at < input.len() {
         let start = s.at
-        let code = s.code(input,reading,page)?
+        let code = s.code(input)?
         if code == 0 && !r.kind.is_empty() {
             s.at = start
             break
@@ -210,37 +200,15 @@ priv fn dx_scan_record(mut s: DxScan, input: [u8], reading: bool, page: u64 = 0)
         s.groups += 1
         if s.groups > 1000000 { fail drawing_error("DXF exceeds one million groups") }
         if code == 1001 { xdata = true }
-        let discard = (code == 999 && !xdata && r.kind != "DICTIONARY") ||
-            (code == 310 && (r.kind != "OLE2FRAME" || xdata)) || code == 311
-        // Preserve group and block budgets even on the index pass.
-        if skip_values && (discard || kept < 200000) {
-            let at = s.at
-            let end = s.line_end(input,4194304)?
-            let raw = input[at..end]
-            if raw.len() < 1048576 && std.bytes.is_ascii(raw) && (discard || dx_checked_value(code,raw)) {
-                work += 1 + raw.len()/32
-                if !discard { kept += 1 }
-                continue
-            }
-            s.at = at
-        }
-        let value = s.line(input,1048576,reading,page)?
+        let value = s.line(input,1048576)?
         work += 1 + value.len()/32
         // Comments inside xdata occupy a position in the application's
         // values. In a dictionary they can separate a key from a pointer.
-        if discard { continue }
+        if (code == 999 && !xdata && r.kind != "DICTIONARY") ||
+            (code == 310 && (r.kind != "OLE2FRAME" || xdata)) || code == 311 { continue }
         if code == 0 {
             if value.is_empty() || value.len() > 256 { fail drawing_error("Invalid DXF record name") }
-            // A trimmed EOF ends the byte stream, but only a literal EOF
-            // ends a section. A padded name still counts as its own record.
-            r.kind = if value == "MLEADER" { "MULTILEADER" } else if reading { value.clone() } else { value.trim() }
-            if reading && def_trim(value) == "EOF" {
-                s.at = input.len()
-                s.eof = true
-                break
-            }
-            skip_values = s.indexing && (s.section == "BLOCKS" || s.section == "ENTITIES") &&
-                dx_simple_record(r.kind)
+            r.kind = if value == "MLEADER" { "MULTILEADER" } else { value.trim() }
             if (r.kind == "DICTIONARY" || r.kind == "XRECORD") && value != r.kind {
                 fail drawing_error("Ambiguous DXF dictionary or record name")
             }
@@ -248,15 +216,8 @@ priv fn dx_scan_record(mut s: DxScan, input: [u8], reading: bool, page: u64 = 0)
             if r.kind.is_empty() { fail drawing_error("Expected DXF record at byte $start") }
             // A sort table can hold 400,000 pairs plus its object header.
             // Keep the per-file million-group budget in force as well.
-            if kept >= 200000 && (r.kind != "SORTENTSTABLE" || s.section != "OBJECTS" ||
-                kept >= 800032) { fail drawing_error("Too many groups in DXF record") }
-            kept += 1
-            // Reserve only for the materialized record. A sequence can
-            // hold many tiny children, so grow those on demand.
-            if kept == 1 && reading && !s.indexing && r.kind != "VERTEX" && r.kind != "ATTRIB" {
-                r.groups.reserve(16)
-            }
-            r.codes |= 1u64 << (code & 63).to_u64()
+            if r.groups.len() >= 200000 && (r.kind != "SORTENTSTABLE" || s.section != "OBJECTS" ||
+                r.groups.len() >= 800032) { fail drawing_error("Too many groups in DXF record") }
             r.groups.push(DxPair { code, value: move value })
         }
     }
@@ -271,18 +232,18 @@ priv fn dx_scan_record(mut s: DxScan, input: [u8], reading: bool, page: u64 = 0)
         if !s.section.is_empty() || !r.has(2) { fail drawing_error("Invalid DXF SECTION") }
         s.sections += 1
         if r.raw(2).len() > 256 { fail drawing_error("Invalid DXF section name") }
-        s.section = if reading { def_trim(r.raw(2)).ascii_upper_str() } else { r.raw(2).trim().ascii_upper_str() }
+        s.section = r.raw(2).trim().ascii_upper_str()
         if s.section.is_empty() { fail drawing_error("Missing DXF section name") }
     } else if r.kind == "ENDSEC" {
-        if !reading && s.section.is_empty() { fail drawing_error("Unexpected DXF ENDSEC") }
+        if s.section.is_empty() { fail drawing_error("Unexpected DXF ENDSEC") }
         s.section = ""
     } else if r.kind == "EOF" {
-        if !reading && s.sections == 0 { fail drawing_error("DXF has no sections") }
+        if s.sections == 0 { fail drawing_error("DXF has no sections") }
         if !s.section.is_empty() || !r.groups.is_empty() || s.at != input.len() {
             fail drawing_error("Unclosed DXF section or trailing records")
         }
         s.eof = true
-    } else if r.kind.is_empty() || (!reading && s.section.is_empty()) {
+    } else if r.kind.is_empty() || s.section.is_empty() {
         fail drawing_error("Incomplete DXF or record outside section")
     }
     r
@@ -345,6 +306,32 @@ pub fn DxRecord.owner(r: DxRecord) -> str {
     ""
 }
 
+pub fn DxRecord.has_owner(r: DxRecord) -> bool {
+    let inside = false
+    for p in r.groups {
+        if p.code == 102 { inside = p.value.starts_with("{") }
+        else if !inside && p.code == 330 { return true }
+    }
+    false
+}
+
+/// The handle of a record of a table: a dimension style's is in group 105.
+pub fn DxRecord.table_handle(r: DxRecord) -> str {
+    let h = r.handle()
+    if h.is_empty() { r.handle(105) } else { h }
+}
+
+/// What the group an application opens with 102 holds under a code.
+priv fn dx_in_group(r: DxRecord, group: str, code: i64) -> Option<str> {
+    if !r.has(102) { return .None }
+    let inside = false
+    for p in r.groups {
+        if p.code == 102 { inside = p.value == group }
+        else if inside && p.code == code { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
 priv fn dx_handle(value: str) -> str {
     if value.len() > 16 { return "" }
     for i in 0..value.len() {
@@ -367,7 +354,8 @@ pub fn DxRecord.handle(r: DxRecord, code: i64 = 5) -> str {
 }
 
 priv fn dx_num(value: str, fallback: f64 = 0.0) -> f64 {
-    let n = std.num.parse_f64(value.trim_view()) ?? return fallback
+    if dx_blank(value) { return fallback }
+    let n = dx_js(value)
     if n.is_finite() { n } else { fallback }
 }
 
@@ -377,19 +365,30 @@ pub fn DxRecord.n(r: DxRecord, code: i64, fallback: f64 = 0.0) -> f64 {
     dx_num(r.groups[i].value, fallback)
 }
 
-pub fn DxRecord.bits(r: DxRecord, code: i64 = 70) -> i64 {
+pub fn DxRecord.number(r: DxRecord, code: i64) -> Option<f64> {
     let i = r.find(code)
-    if i == r.groups.len() { return 0 }
-    std.num.parse_i64(r.groups[i].value.trim_view()) ?? 0
+    if i == r.groups.len() { return .None }
+    dx_optional_number(r.groups[i].value)
+}
+
+pub fn DxRecord.bits(r: DxRecord, code: i64 = 70) -> i64 {
+    dx_int(r.n(code))
 }
 
 // Append ordinary decimal coordinates in place. The exponent ranges
 // where JSON and the compact formatter differ still use model_number.
 priv fn dx_push_number(mut out: str, x: f64) {
+    if !x.is_finite() { out.push(DX_PAST); return }
     if x == 0.0 || (x.abs() >= 0.0001 && x.abs() < 1e16) {
         std.text.push_f64_shortest_compact(mut out,x)
     } else { out.push(model_number(x)) }
 }
+
+/// Stands in the JSON where a number past the doubles would. No string holds
+/// it, since JSON escapes it there.
+priv const DX_PAST: str = "\x01"
+
+priv fn dx_number(x: f64) -> str { if x.is_finite() { model_number(x) } else { DX_PAST } }
 
 priv fn dx_xy(x: f64, y: f64) -> str {
     let out = "["
@@ -442,7 +441,6 @@ priv fn dx_pass(value: str, multibyte: bool) -> str {
 }
 
 priv fn dx_text(raw: str, twice: bool = false, multibyte: bool = true) -> str fails { DrawingError } {
-    if raw.len() > 3145728 { fail drawing_error("DXF text exceeds three MiB") }
     if !raw.contains("^") && !raw.contains("\\") { return raw.clone() }
     let value = ""
     let i: u64 = 0
@@ -470,7 +468,6 @@ pub fn DxRecord.name(r: DxRecord, code: i64, fallback: str = "") -> str fails { 
 }
 
 priv fn dx_name(raw: str) -> str fails { DrawingError } {
-    if raw.len() > 4096 { fail drawing_error("DXF name too long") }
     dx_text(raw,false,false)?
 }
 
@@ -485,7 +482,7 @@ priv fn dx_quoted(mut out: str, value: str) {
     out.push("\"")
 }
 
-priv fn DxJson.key(mut o: DxJson, name: str) {
+pub fn DxJson.key(mut o: DxJson, name: str) {
     if !o.fields.is_empty() { o.fields.push(",") }
     dx_quoted(mut o.fields,name)
     o.fields.push(":")
@@ -508,7 +505,7 @@ pub fn DxJson.num(mut o: DxJson, key: str, n: f64) {
     dx_push_number(mut o.fields,n)
 }
 pub fn DxJson.number(mut o: DxJson, key: str, r: DxRecord, code: i64) {
-    if r.has(code) { o.num(key, r.n(code)) }
+    if r.number(code) is .Some(n) { o.num(key,n) }
 }
 pub fn DxJson.flag(mut o: DxJson, key: str, b: bool) { o.put(key, if b { "true" } else { "false" }) }
 pub fn DxJson.array(mut o: DxJson, key: str, items: Vec<str>) { o.put(key, dx_array(items)) }
@@ -532,19 +529,17 @@ pub fn DxCounts.json(c: DxCounts) -> str {
     o.json()
 }
 
-test "DXF symbol indexing charges skipped groups and decoded bytes" {
-    let input = b"0\nLINE\n 10\n-0.25\n20\n3\n999\n01234567890123456789012345678901\n311\nff\n0\nENDSEC\n"
-    let index = DxScan { indexing:true,section:"ENTITIES" }
-    let scan = DxScan { section:"ENTITIES" }
-    let indexed = dx_scan_record(mut index,input,true) ?? DxRecord {}
-    let full = dx_scan_record(mut scan,input,true) ?? DxRecord {}
-    assert indexed.kind == "LINE" && indexed.groups.is_empty()
-    assert full.groups.len() == 2 && full.n(10) == -0.25
-    assert index.at == scan.at && index.groups == 5 && scan.groups == index.groups
-    assert index.entities == 10 && index.entities == scan.entities
-    let over = DxScan { indexing:true,section:"ENTITIES",entities:399991 }
-    let refused = try { let _ = dx_scan_record(mut over,input,true)?; false } catch { DrawingError { .. } => true }
-    assert refused
+test "DXF symbol indexing passes over the numbers it has checked" {
+    let input = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n 10\n-0.25\n20\n3\n311\nff\n0\nENDSEC\n"
+    let index = DxScan { indexing:true, geometry:true }
+    let scan = DxScan { geometry:true }
+    for _ in 0..2 {
+        let indexed = index.read(input,0)?
+        let full = scan.read(input,0)?
+        assert indexed.kind == full.kind && index.at == scan.at
+        if full.kind == "LINE" { assert indexed.groups.is_empty() && full.groups.len() == 2 && full.n(10) == -0.25 }
+    }
+    assert scan.section == "ENTITIES"
 }
 
 test "DXF in-place JSON matches escaped keys and shortest coordinates" {
@@ -559,9 +554,9 @@ test "DXF in-place JSON matches escaped keys and shortest coordinates" {
 }
 
 test "DXF import presence filter preserves repeated and colliding codes" {
-    let scan = DxScan { section:"ENTITIES" }
+    let scan = DxScan { section:"ENTITIES", geometry:true }
     let input = b"0\r\nLINE\r\n10\n3\n074\n4\n10\n5\n-54\nextra\n9999\nmore\n0\nENDSEC\n"
-    let record = dx_scan_record(mut scan,input,true)?
+    let record = scan.read(input,0)?
     assert record.find(10) == 0 && record.find(10,1) == 2
     assert record.find(74) == 1 && record.find(-54) == 3
     assert record.has(9999) && !record.has(138) && !record.has(40)

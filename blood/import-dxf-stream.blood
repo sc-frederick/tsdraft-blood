@@ -1,0 +1,140 @@
+// A DXF that comes in pieces, checked as each arrives, so that a file no read
+// takes stops its producer at the piece that shows it. The caller holds the
+// file and hands back this state with the bytes from its first open pair.
+namespace tsdraft
+
+priv const DX_STATE: u64 = 36
+/// The bytes that may come before the header has named the encoding.
+priv const DX_HEADER_WAIT: u64 = 16777216
+
+@derive(Copy)
+priv struct DxStream {
+    // 0 looks for the header's end, 1 checks groups and 2 is past EOF.
+    phase: u32 = 0
+    after: u32 = 0
+    // No $ACADVER yet, one before AC1021, or a later one.
+    version: u32 = 0
+    // One more than the code page, once the header names it.
+    page: u32 = 0
+    lines: u32 = 0
+    // Where the bytes given start in the file, and where the file ends.
+    from: u32 = 0
+    total: u32 = 0
+    // Where the search for the header stopped.
+    header: u32 = 0
+}
+
+/// One past the last line feed, or 0.
+priv fn dx_last_line(input: [u8]) -> u64 {
+    let at = input.len()
+    while at > 0 && input[at-1] != '\n' { at -= 1 }
+    at
+}
+
+/// Whether a code line and its value line both end before `last`.
+priv fn dx_pair_ends(input: [u8], start: u64, last: u64) -> bool {
+    let at = start
+    while at < last && input[at] != '\n' { at += 1 }
+    at+1 < last
+}
+
+priv fn dx_stream_header(input: [u8], mut s: DxStream, end: bool) fails { DrawingError } {
+    if s.from == 0 && std.bytes.starts_with(input,DX_BINARY) { fail dx_binary() }
+    let h = DxHeader { after:s.after.to_i64() }
+    if s.version != 0 { h.version = .Some("") }
+    if s.page != 0 { h.page = .Some("") }
+    let last = if end { input.len() } else { dx_last_line(input) }
+    let at: u64 = 0
+    while at < last && !h.done && (end || dx_pair_ends(input,at,last)) {
+        let (stop,value) = dx_header_line(input,at,s.lines.to_u64()+1)?
+        if value >= input.len() { break }
+        let (close,next) = dx_header_line(input,value,s.lines.to_u64()+2)?
+        h.group(input[at..stop],input[value..close])
+        if s.version == 0 && h.version is .Some(v) { s.version = if std.text.upper(v) >= "AC1021" { 2 } else { 1 } }
+        if s.page == 0 && h.page is .Some(p) { s.page = dx_page(.Some(""),.Some(p.clone())).to_u32()+1 }
+        s.lines += 2
+        at = if next < input.len() { next } else { input.len() }
+    }
+    if !h.done && at < input.len() {
+        let (_,value) = dx_header_line(input,at,s.lines.to_u64()+1)?
+        if value < input.len() { let _ = dx_header_line(input,value,s.lines.to_u64()+2)? }
+    }
+    s.after = h.after.to_u32()
+    s.from += at.to_u32()
+    if h.done || (s.version != 0 && s.page != 0) || end || s.total.to_u64() >= DX_HEADER_WAIT {
+        s.page = if s.version != 1 { 0 } else if s.page == 0 { 1252 } else { s.page-1 }
+        s.phase = 1
+        s.header = s.from
+        s.from = 0
+        s.lines = 0
+    }
+}
+
+priv fn dx_stream_groups(input: [u8], mut s: DxStream, end: bool) fails { DrawingError } {
+    let page = s.page.to_u64()
+    let scan = DxScan { legacy:page == 1252 || page == 1, lines:s.lines.to_u64() }
+    if s.from == 0 && page == 0 && std.bytes.starts_with(input,b"\xef\xbb\xbf") { scan.at = 3 }
+    let last = if end { input.len() } else { dx_last_line(input) }
+    while end || dx_pair_ends(input,scan.at,last) {
+        let .Some((code,from,to)) = scan.pair(input,page)? else { break }
+        s.lines += 2
+        if code == 0 && def_trim(scan.decode(input[from..to],page)) == "EOF" { s.phase = 2; return }
+    }
+    // A byte order mark alone is kept for the first pair.
+    if s.lines != 0 { s.from += scan.at.to_u32() }
+    // What is left of a pair can already hold a line too long.
+    while scan.at < input.len() { scan.pass_line(input,page)? }
+}
+
+priv fn dx_stream_step(input: [u8], mut out: [u8]) -> u64 fails { DrawingError } {
+    let s = DxStream { phase:std.bytes.load_u32_le(input,4)&255,
+        after:std.bytes.load_u32_le(input,8),
+        version:std.bytes.load_u32_le(input,12), page:std.bytes.load_u32_le(input,16),
+        lines:std.bytes.load_u32_le(input,20), from:std.bytes.load_u32_le(input,24),
+        total:std.bytes.load_u32_le(input,28) }
+    let end = (std.bytes.load_u32_le(input,4) & 256) != 0
+    if s.total.to_u64() > DX_INPUT_LIMIT { fail drawing_error("The DXF is larger than $DX_INPUT_LIMIT bytes") }
+    let piece = input[DX_STATE..]
+    if s.phase == 0 { dx_stream_header(piece,mut s,end)? }
+    else if s.phase == 1 { dx_stream_groups(piece,mut s,end)? }
+    let values = [2u32,s.phase,s.after,s.version,s.page,s.lines,s.from,s.total,s.header]
+    for i in 0..9 { std.bytes.store_u32_le_slice(mut out,4*i,values[i]) }
+    DX_STATE
+}
+
+priv fn dx_stream_refusal(message: str, mut out: [u8]) -> u32 {
+    let text = "!$message"
+    if text.len() > out.len() { return 0 }
+    std.slice.copy_bytes(mut out,text).to_u32()
+}
+
+/// The state after a piece, or "!" and what is wrong with the file.
+priv fn dx_stream(input: [u8], mut out: [u8]) -> u32 {
+    if input.len() < DX_STATE || out.len() < DX_STATE { return 0 }
+    let size = dx_stream_step(input,mut out) catch { DrawingError { message } => { return dx_stream_refusal(message,mut out) } }
+    size.to_u32()
+}
+
+/// A space, or "!" and what is wrong with options that no file can mend.
+priv fn dx_stream_options(input: [u8], mut out: [u8]) -> u32 {
+    let doc = read_settings(std.text.from_utf8_slice(input) ?? return 0) ?? return 0
+    read_options_held(doc.root()) catch { DrawingError { message } => { return dx_stream_refusal(message,mut out) } }
+    std.slice.copy_bytes(mut out," ").to_u32()
+}
+
+test "a stream is refused at the piece that shows it cannot be read" {
+    let step = [0u8; 256]
+    let file = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\nbad\nvalue\n"
+    // The header ends first, and the groups are then checked from the start.
+    let request = [0u8; 256]
+    let size = 36+std.slice.copy_bytes(mut request[36..],file)
+    request[0] = 2
+    assert dx_stream(request[0..size],mut step) == 36
+    assert std.bytes.load_u32_le(step,4) == 1 && std.bytes.load_u32_le(step,24) == 0
+    std.slice.copy_bytes(mut request,step[0..36])
+    size = dx_stream(request[0..size],mut step).to_u64()
+    assert std.bytes.eq(step[0..size],"!Line 11 should hold a group code, an integer, and holds something else")
+    assert dx_stream_options(b"{\"blocks\":[\"A1\"]}",mut step) == 1
+    size = dx_stream_options(b"{\"blocks\":[\"no\"]}",mut step).to_u64()
+    assert std.bytes.eq(step[0..size],"!`blocks` names a block by a value that is not a handle")
+}

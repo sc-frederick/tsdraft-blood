@@ -19,6 +19,19 @@ priv struct DxFieldIndex {
     ids: std.BTreeMap<str,u64> = std.BTreeMap.new()
     records: Vec<DxField> = []
     chars: u64 = 4000000
+    // False where a read gives no text its fields.
+    kept: bool = true
+    texts: Vec<DxFieldText> = []
+    past: u64 = 0
+}
+
+/// An MTEXT with an extension dictionary, which may show fields.
+priv struct DxFieldText {
+    handle: str
+    dictionary: str
+    shown: DxJson
+    space: str
+    block: Option<str>
 }
 
 priv struct DxFieldRead {
@@ -34,30 +47,44 @@ priv fn dx_word(c: u8) -> bool {
     c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }
 
-priv fn dx_field_kind(code: str) -> str {
-    let raw = code.trim()
-    if !raw.starts_with("\\") { return "" }
-    let i: u64 = 1
-    while i < raw.len() && dx_word(raw.byte(i)) { i += 1 }
-    if i == 1 { return "" }
-    let kind = raw[0..i].clone()
-    if kind.ascii_lower_str() != "\\acvar" || i == raw.len() || raw.byte(i) > 32 { return kind }
-    let rest = raw[i..raw.len()].trim()
-    if rest.is_empty() || !dx_word(rest.byte(0)) || (rest.byte(0) >= '0' && rest.byte(0) <= '9') { return kind }
-    let j: u64 = 1
-    while j < rest.len() && (dx_word(rest.byte(j)) || rest.byte(j) == '.') { j += 1 }
-    "$kind ${rest[0..j]}"
+/// Where the white space at `at` ends.
+priv fn dx_past_space(value: str, at: u64) -> u64 {
+    for (i,c) in value[at..value.len()].char_indices() { if !def_space(c) { return at+i } }
+    value.len()
 }
 
-priv fn dx_field_kept(kind: str, code: str) -> bool {
-    let key = kind.ascii_lower_str()
-    if key != "\\acdiesel" {
-        for name in ["\\acvar ctab","\\acvar date","\\acvar filename"] {
-            if key == name || key.starts_with("$name.") { return true }
-        }
-        return false
+/// Where a run of a word's letters, or of those and dots, ends.
+priv fn dx_past_word(value: str, at: u64, dots: bool = false) -> u64 {
+    let i = at
+    while i < value.len() && (dx_word(value.byte(i)) || (dots && value.byte(i) == '.')) { i += 1 }
+    i
+}
+
+priv fn dx_field_kind(code: str) -> str {
+    let start = dx_past_space(code,0)
+    if start == code.len() || code.byte(start) != '\\' { return "" }
+    let end = dx_past_word(code,start+1)
+    if end == start+1 { return "" }
+    let kind = code[start..end].clone()
+    if kind.ascii_lower_str() != "\\acvar" { return kind }
+    let from = dx_past_space(code,end)
+    if from == end || from == code.len() || !dx_word(code.byte(from)) || (code.byte(from) >= '0' && code.byte(from) <= '9') {
+        return kind
     }
+    "$kind ${code[from..dx_past_word(code,from,true)]}"
+}
+
+/// True for a code the read gives: the file's name, the layout's name, or today's date.
+priv fn dx_field_kept(kind: str, code: str) -> bool {
     let raw = code.ascii_lower_str()
+    if kind.ascii_lower_str() != "\\acdiesel" {
+        let start = dx_past_space(raw,0)
+        if !raw[start..raw.len()].starts_with("\\acvar") { return false }
+        let from = dx_past_space(raw,start+6)
+        if from == start+6 { return false }
+        let name = raw[from..dx_past_word(raw,from)]
+        return name == "filename" || name == "ctab" || name == "date"
+    }
     let pos: u64 = 0
     while true {
         let at = raw.find_from("ctab",pos) ?? break
@@ -67,24 +94,39 @@ priv fn dx_field_kept(kind: str, code: str) -> bool {
     false
 }
 
+/// True for all of a code in small letters, where `_` stands for white space and `~` for any or none.
+priv fn dx_spelled(code: str, form: str) -> bool {
+    let at: u64 = 0
+    for i in 0..form.len() {
+        let c = form.byte(i)
+        if c == '_' || c == '~' {
+            let past = dx_past_space(code,at)
+            if c == '_' && past == at { return false }
+            at = past
+        } else {
+            if at >= code.len() || code.byte(at) != c { return false }
+            at += 1
+        }
+    }
+    at == code.len()
+}
+
 priv fn dx_worked(code: str) -> bool {
-    let raw = ""
-    for c in code.ascii_lower_str().chars() {
-        if c > 32 { raw.push_scalar(c) }
+    let raw = def_trim(code).ascii_lower_str()
+    for form in ["\\acvar_ctab","\\acvar_filename_\\f_\"%fn2\"","\\acvar_filename_\\f_\"%tc1%fn2\"",
+        "\\acdiesel_\x24(~getvar~,~ctab~)","\\acdiesel_\x24(~substr~,~\x24(~getvar~,~ctab~)~,~1~)"] {
+        if dx_spelled(raw,form) { return true }
     }
-    match raw {
-        "\\acvarctab" | "\\acvarfilename\\f\"%fn2\"" | "\\acvarfilename\\f\"%tc1%fn2\"" |
-        "\\acdiesel\x24(getvar,ctab)" | "\\acdiesel\x24(substr,\x24(getvar,ctab),1)" => true
-        _ => false
-    }
+    false
 }
 
 priv fn dx_field_record(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
     let handle = r.handle()
-    if handle.is_empty() { fail drawing_error("Missing DXF FIELD handle") }
+    if handle.is_empty() { return }
     let key = dx_key(handle)
     if s.fields.ids.contains(key) { s.malformed.add("FIELD of a handle another has"); return }
-    let rec = r.section("AcDbField")
+    if s.fields.records.len() >= DX_LISTED { s.fields.past += 1; return }
+    let rec = dx_subclass(r,"AcDbField")
     let field = DxField { handle:move handle, root:rec.raw(1) == "_text", evaluation:rec.n(91,-1.0) }
     let code = ""
     let value = ""
@@ -100,7 +142,7 @@ priv fn dx_field_record(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
         field.code = if field.root { dx_text(code)? } else { move code }
     }
     let length = lint_units16(value)
-    if length > 4096 { field.saved = false }
+    if length > 4096 || !s.fields.kept { field.saved = false }
     if field.saved {
         if length > s.fields.chars {
             s.fields.chars = 0
@@ -144,29 +186,34 @@ priv fn dx_placed(template: str, parts: [u64], index: DxFieldIndex, value: str) 
     count == parts.len() && text == value
 }
 
+/// The text of an MTEXT's fields, which `value` must be, or "not kept".
 priv fn dx_field_text(mut state: DxFieldRead, fields: DxFieldIndex, root: DxField, value: str) -> str {
+    let none = "\"not kept\""
     let count = root.children.len()
-    if !root.root || count == 0 || count > 64 || root.too_long { return "\"not kept\"" }
-    if state.work < count+2 { state.work = 0; return "\"not kept\"" }
+    if state.work < 2 { return none }
+    if !root.root || count == 0 || count > 64 { state.work -= 2; return none }
+    if state.work < count+2 { state.work = 0; return none }
     state.work -= count+2
     let ids: Vec<u64> = []
     let chars = lint_units16(root.code)
+    let spent = false
     for key in root.children {
-        let i = fields.ids.get_cloned(key) ?? return "\"not kept\""
+        let i = fields.ids.get_cloned(key) ?? continue
         let child = fields.records[i]
-        if child.spent { state.other.add("field text past the limit"); return "\"not kept\"" }
+        if child.spent { spent = true }
         if !child.saved || child.too_long || !child.children.is_empty() || child.evaluation < 0.0 ||
-            child.evaluation > 9007199254740991.0 || child.evaluation != child.evaluation.trunc() { return "\"not kept\"" }
+            child.evaluation > 9007199254740991.0 || child.evaluation != child.evaluation.trunc() { continue }
         chars += lint_units16(child.code)+lint_units16(child.value)
         ids.push(i)
     }
-    if chars > state.chars {
-        state.chars = 0
-        state.other.add("field text past the limit")
-        return "\"not kept\""
+    if !spent {
+        if ids.len() != count || root.too_long { return none }
+        spent = chars > state.chars
+        if spent { state.chars = 0 }
     }
+    if spent { state.other.add("field text past the limit"); return none }
     state.chars -= chars
-    if !dx_placed(root.code,ids,fields,value) { return "\"not kept\"" }
+    if !dx_placed(root.code,ids,fields,value) { return none }
     let parts: Vec<str> = []
     for i in ids {
         let child = fields.records[i]
@@ -182,67 +229,121 @@ priv fn dx_field_text(mut state: DxFieldRead, fields: DxFieldIndex, root: DxFiel
     out.json()
 }
 
-priv fn dx_fields(mut d: DxImport, s: DxSymbols, r: DxRecord, target: u64, block: str) -> str fails { DrawingError } {
-    if r.kind != "MTEXT" || !r.has(102) { return "" }
-    let dict = r.section("{ACAD_XDICTIONARY",102).handle(360)
-    if dict.is_empty() { return "" }
-    let group = s.lookup("ACAD_FIELD",dict)
-    if group.is_empty() { return "" }
-    let top = s.lookup("TEXT",group)
-    let attach = d.part.field_text && (d.geometry || target == 4096) && r.n(60) != 1.0
-    let missing = if attach { "\"not kept\"" } else { "" }
-    let root_id = s.fields.ids.get_cloned(top) ?? return missing
-    let stack: Vec<u64> = [root_id]
-    while !stack.is_empty() {
-        let id = stack.pop() ?? break
-        let field = s.fields.records[id]
-        let key = dx_key(field.handle)
-        if d.fields.seen.contains(key) { continue }
-        d.fields.seen.insert(move key,true)
-        let cost = field.children.len()+1
-        if cost > d.fields.work { fail drawing_error("DXF field traversal budget exceeded") }
-        d.fields.work -= cost
-        for j in 0..field.children.len() {
-            if s.fields.ids.get_cloned(field.children[field.children.len()-1-j]) is .Some(next) { stack.push(next) }
+/// Holds an MTEXT that may show fields until every object is known.
+priv fn dx_field_place(mut s: DxSymbols, r: DxRecord, space: str, block: Option<str>) fails { DrawingError } {
+    let dictionary = dx_in_group(r,"{ACAD_XDICTIONARY",360) ?? return
+    let layer = r.name(8,"0")?
+    if lint_units16(layer) > DX_NAME { return }
+    if s.fields.texts.len() >= DX_LISTED { s.fields.past += 1; return }
+    let o = DxJson {}
+    let handle = r.handle()
+    o.optional("handle",handle)
+    o.put("at",r.xy(10))
+    o.num("height",r.n(40))
+    o.num("width",r.n(41))
+    o.text("layer",layer)
+    s.fields.texts.push(DxFieldText { handle:dx_key(handle), dictionary, shown:move o, space:space.clone(), block:block.clone() })
+}
+
+/// The field an extension dictionary's text shows, by its handle.
+priv fn dx_field_top(s: DxSymbols, dictionary: str) -> Option<str> {
+    let group = s.found("ACAD_FIELD",dictionary) ?? return .None
+    s.found("TEXT",group)
+}
+
+/// Walk the fields of each MTEXT within one budget, and count what is not kept.
+priv fn dx_walk_fields(mut s: DxSymbols) -> DxFieldRead fails { DrawingError } {
+    let out = DxFieldRead { chars:s.fields.chars }
+    if s.fields.texts.is_empty() && s.fields.records.is_empty() && s.fields.past == 0 { return out }
+    let names: std.BTreeMap<str,str> = std.BTreeMap.new()
+    for r in s.layouts {
+        let layout = dx_subclass(r,"AcDbLayout")
+        let space = std.text.upper(s.lookup("BLOCK_RECORD",layout.raw(330)))
+        if !names.contains(space) { names.insert(move space,layout.name(1)?) }
+    }
+    if s.layouts.is_empty() { names.insert("*PAPER_SPACE","Layout1") }
+    let past = s.fields.past
+    let exhausted = false
+    let reach = out.work
+    for text in s.fields.texts {
+        let top = dx_field_top(s,text.dictionary) ?? continue
+        if s.fields.ids.get_cloned(top) is .Some(id) {
+            let children = s.fields.records[id].children
+            if !text.handle.is_empty() && children.len() <= 64 && reach > children.len() {
+                reach -= children.len()+1
+                let shown: u64 = 0
+                for key in children {
+                    if s.fields.ids.get_cloned(key) is .Some(child) { if s.fields.records[child].worked { shown += 1 } }
+                }
+                if shown > 0 { out.reached.insert(text.handle.clone(),shown) }
+            } else if !text.handle.is_empty() && children.len() <= 64 { reach = 0 }
         }
-        if field.root { continue }
-        let kind = dx_field_kind(field.code)
-        if field.too_long { d.fields.other.add("other") }
-        else if field.code.is_empty() { d.fields.other.add("empty") }
-        else if kind.is_empty() { d.fields.other.add("other") }
-        else if !dx_field_kept(kind,field.code) { d.fields.other.add(kind) }
+        if out.work == 0 { past += 1; exhausted = true; continue }
+        let stack: Vec<str> = [top]
+        let cut = false
+        while !stack.is_empty() && out.work > 0 {
+            let key = stack.pop() ?? break
+            // A field is read once, however many texts reach it: it is kept for the first.
+            if out.seen.contains(key) { continue }
+            out.work -= 1
+            out.seen.insert(key.clone(),true)
+            let id = s.fields.ids.get_cloned(key) ?? continue
+            let field = s.fields.records[id]
+            if !field.root {
+                let kind = if field.too_long { "" } else { dx_field_kind(field.code) }
+                if field.too_long { out.other.add("other") }
+                else if kind.is_empty() { out.other.add(if field.code.is_empty() { "empty" } else { "other" }) }
+                else if !dx_field_kept(kind,field.code) { out.other.add(kind) }
+                else if out.output.len() >= DX_LISTED { past += 1 }
+                else {
+                    let shown = DxJson { fields:text.shown.fields.clone() }
+                    if !text.space.is_empty() && text.space != "*MODEL_SPACE" {
+                        if names.get_cloned(text.space) is .Some(layout) { shown.text("layout",layout) }
+                    }
+                    if text.block is .Some(block) { shown.text("block",block) }
+                    let o = DxJson {}
+                    o.text("handle",field.handle)
+                    o.text("code",field.code)
+                    o.put("text",shown.json())
+                    out.output.push(o.json())
+                }
+            }
+            let count = field.children.len()
+            if count > 0 && count >= out.work { cut = true }
+            out.work -= std.num.min(count,out.work)
+            if out.work > 0 {
+                for j in 0..count { stack.push(field.children[count-1-j].clone()) }
+            }
+        }
+        if !stack.is_empty() || cut { past += 1; exhausted = true }
+    }
+    for field in s.fields.records {
+        // Once the budget ran out, a field not reached may be one an MTEXT shows.
+        if !field.root && !out.seen.contains(dx_key(field.handle)) {
+            out.other.add(if exhausted { "past the limit" } else { "not on an MTEXT" })
+        }
+    }
+    for _ in 0..past { out.other.add("past the limit") }
+    out
+}
+
+/// Give a kept MTEXT the text of its fields, where it shows any.
+priv fn dx_fields(mut json: str, mut state: DxFieldRead, s: DxSymbols, dictionary: str) fails { DrawingError } {
+    let known = false
+    for kind in ["ACAD_FIELD","TEXT","ACAD_FILTER","SPATIAL"] { if s.found(kind,dictionary).is_some() { known = true } }
+    let text = "\"not kept\""
+    if state.work >= 2 {
+        if (!known && !s.past) || (known && s.found("ACAD_FIELD",dictionary).is_none()) { state.work -= 1; return }
+        if !known { state.work -= 1 }
         else {
-            let text = DxJson {}
-            text.optional("handle",r.handle())
-            text.put("at",r.xy(10))
-            text.num("height",r.n(40))
-            text.num("width",r.n(41))
-            text.text("layer",r.name(8,"0")?)
-            if target == 4096 { text.text("block",block) }
-            else if target != 0 {
-                let layout = s.lookup("LAYOUT",r.owner())
-                text.optional("layout",if layout.is_empty() { s.lookup("LAYOUT",s.handles.get_cloned("BLOCK_RECORD:${author_key(block)}") ?? "") } else { move layout })
-            }
-            let o = DxJson {}
-            o.text("handle",field.handle)
-            o.text("code",field.code)
-            o.put("text",text.json())
-            dx_save(mut d.fields.output,mut d.size,o.json())
-            if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF field census exceeds output limit") }
+            let top = dx_field_top(s,dictionary) ?? ""
+            if s.fields.ids.get_cloned(top) is .Some(id) {
+                let doc = read_json(json)?
+                text = dx_field_text(mut state,s.fields,s.fields.records[id],cad_str(doc.root(),"value"))
+            } else { state.work -= 2 }
         }
     }
-    if !attach { return "" }
-    let root = s.fields.records[root_id]
-    if root.children.len() <= 64 && d.part.active && !r.handle().is_empty() {
-        let shown: u64 = 0
-        for key in root.children {
-            if s.fields.ids.get_cloned(key) is .Some(id) {
-                if s.fields.records[id].worked { shown += 1 }
-            }
-        }
-        if shown > 0 { d.fields.reached.insert(dx_key(r.handle()),shown) }
-    }
-    dx_field_text(mut d.fields,s.fields,root,dx_mtext(r)?)
+    json = "${json[0..json.len()-1]},\"fieldText\":$text}"
 }
 
 priv fn dx_finish_fields(mut o: DxJson, mut state: DxFieldRead, fields: DxFieldIndex) {

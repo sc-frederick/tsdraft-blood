@@ -5,7 +5,7 @@ priv fn dx_pen(mut o: DxJson, r: DxRecord, layer: str, book: bool = true) fails 
     o.text("layer", layer)
     if r.n(62, 256.0) != 256.0 { o.num("color", r.n(62)) }
     o.number("trueColor", r, 420)
-    if book && r.has(430) {
+    if book {
         let v = r.name(430)?
         if !v.is_empty() {
             let color = DxJson {}
@@ -18,7 +18,7 @@ priv fn dx_pen(mut o: DxJson, r: DxRecord, layer: str, book: bool = true) fails 
     let alpha = r.bits(440)
     if (alpha >> 24) == 1 { o.text("alpha", "ByBlock") }
     if (alpha >> 24) == 2 { o.num("alpha", (alpha & 255).to_f64()) }
-    if r.has(6) && r.raw(6).trim().ascii_upper_str() != "BYLAYER" { o.text("linetype", r.name(6)?) }
+    if r.has(6) && def_trim(r.raw(6)).ascii_upper_str() != "BYLAYER" { o.text("linetype", r.name(6)?) }
     if r.n(370, -1.0) != -1.0 { o.num("lineweight", r.n(370)) }
     if r.n(48, 1.0) != 1.0 { o.num("linetypeScale", r.n(48)) }
     // The mark belongs to the entity base, including an INSERT in a
@@ -28,84 +28,99 @@ priv fn dx_pen(mut o: DxJson, r: DxRecord, layer: str, book: bool = true) fails 
 
 priv fn dx_block_name(mut o: DxJson, s: DxSymbols, name: str) {
     o.text("block", name)
-    o.optional("blockHandle", s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") ?? "")
+    if lint_units16(name) > DX_NAME { return }
+    if s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") is .Some(h) { o.text("blockHandle", h) }
 }
 
 priv fn dx_tilted(r: DxRecord) -> bool {
     r.n(210).abs() > 1e-9 || r.n(220).abs() > 1e-9 || r.n(230,1.0) == 0.0
 }
 
-// Construction lines use a world-space direction. Raster and underlay
-// planes are checked with the coordinates in their own subclasses.
-priv fn dx_out_of_plane(r: DxRecord) -> bool {
-    match r.kind {
-        "LINE" | "POINT" | "IMAGE" | "WIPEOUT" | "PDFUNDERLAY" => false
-        "RAY" | "XLINE" => r.n(31) != 0.0 || (r.n(11) == 0.0 && r.n(21) == 0.0)
-        _ => dx_tilted(r)
-    }
-}
+/// What each point of a polyline gives the side from it to the next.
+@derive(Copy)
+priv struct DxSide { x: f64 = 0.0, y: f64 = 0.0, bulge: f64 = 0.0, start: f64 = 0.0, end: f64 = 0.0 }
 
-priv fn dx_sign(r: DxRecord) -> f64 {
-    if r.kind == "POINT" && dx_tilted(r) { return 1.0 }
-    if r.kind == "POLYLINE" && (r.bits() & 8) != 0 { return 1.0 }
-    if r.kind == "LINE" || r.kind == "MTEXT" || r.kind == "MULTILEADER" { return 1.0 }
-    if r.n(230, 1.0) < 0.0 { -1.0 } else { 1.0 }
+priv fn dx_light_sides(r: DxRecord) -> Vec<DxSide> {
+    let out: Vec<DxSide> = []
+    let v = DxSide {}
+    let open = false
+    let placed = false
+    for g in r.groups {
+        if g.code == 10 {
+            if open && placed { out.push(v) }
+            v = DxSide { x:dx_js(g.value) }
+            open = true
+            placed = false
+        } else if !open { continue }
+        else if g.code == 20 { if !placed { v.y = dx_js(g.value); placed = true } }
+        else if g.code == 42 { v.bulge = dx_js(g.value) }
+        else if g.code == 40 { v.start = dx_js(g.value) }
+        else if g.code == 41 { v.end = dx_js(g.value) }
+    }
+    if open && placed { out.push(v) }
+    out
 }
 
 priv fn dx_polyline(mut o: DxJson, r: DxRecord, children: [DxRecord], sign: f64) fails { DrawingError } {
     let flags = r.bits()
     let heavy = r.kind == "POLYLINE"
     let three = heavy && (flags & 8) != 0
+    let face = if three { 1.0 } else { sign }
     let closed = (flags & 1) != 0
+    let sides: Vec<DxSide> = []
+    if heavy {
+        for v in children {
+            // A spline's frame point is not a point of the polyline.
+            if (v.bits() & 16) != 0 { continue }
+            sides.push(DxSide { x:v.n(10), y:v.n(20), bulge:v.n(42), start:v.n(40,r.n(40)), end:v.n(41,r.n(41)) })
+        }
+    } else { sides = dx_light_sides(r) }
     let points: Vec<str> = []
     let bulges: Vec<str> = []
     let widths: Vec<str> = []
-    let first_bend: u64 = 0
-    let first_width: u64 = 0
-    let pos = r.find(10)
-    let index: u64 = 0
-    let a = if heavy { r.n(40) } else { 0.0 }
-    let b = if heavy { r.n(41) } else { 0.0 }
-    while (heavy && index < children.len()) || (!heavy && pos < r.groups.len()) {
-        let end = if heavy { pos } else { r.find(10, pos+1) }
-        let part = if heavy { DxRecord {} } else { r.part(pos, end) }
-        let v = if heavy { children[index] } else { part }
-        index += 1
-        pos = end
-        if heavy && (v.bits() & 16) != 0 { continue }
-        if !heavy && (!v.has(10) || !v.has(20)) { fail drawing_error("Incomplete DXF polyline vertex") }
-        points.push(dx_xy(sign*v.n(10)+0.0,v.n(20)+0.0))
-        let bulge = sign*v.n(42)
-        let start = v.n(40, a)
-        let finish = v.n(41, b)
-        bulges.push(model_number(bulge+0.0))
-        widths.push(dx_xy(start, finish))
-        if first_bend == 0 && bulge != 0.0 { first_bend = points.len() }
-        if first_width == 0 && (start != 0.0 || finish != 0.0) { first_width = points.len() }
-    }
-    if !heavy && r.has(90) && r.n(90) != points.len().to_f64() { fail drawing_error("Inconsistent DXF LWPOLYLINE count") }
-    if !closed && !points.is_empty() {
-        let _ = widths.pop() ?? ""
-        let _ = bulges.pop() ?? ""
+    let bent = false
+    let wide = false
+    let last = if closed || sides.is_empty() { sides.len() } else { sides.len()-1 }
+    for i in 0..sides.len() {
+        let v = sides[i]
+        points.push(dx_xy(face*v.x,v.y))
+        if i == last { break }
+        if v.bulge != 0.0 { bent = true }
+        if v.start != 0.0 || v.end != 0.0 { wide = true }
+        bulges.push(dx_number(face*v.bulge+0.0))
+        widths.push(dx_xy(v.start,v.end))
     }
     o.text("kind", "polyline")
     o.array("points", points)
     o.flag("closed", closed)
-    if first_bend != 0 && first_bend <= bulges.len() && !three { o.array("bulges", bulges) }
-    if first_width != 0 && first_width <= widths.len() && !three { o.array("widths", widths) }
+    if bent && !three { o.array("bulges", bulges) }
+    if wide && !three { o.array("widths", widths) }
     else if !heavy && r.n(43) != 0.0 { o.num("width", r.n(43)) }
     if (flags & 128) != 0 { o.flag("linetypeGeneration", true) }
     if heavy { o.flag("heavy", true) }
 }
 
-priv fn dx_insert(mut o: DxJson, r: DxRecord, children: [DxRecord], mut s: DxSymbols, sign: f64, geometry: bool) -> Vec<str> fails { DrawingError } {
+/// An insert with its attributes. A space lists it whether or not the read keeps it.
+priv fn dx_insert(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: DxSymbols, face: f64,
+    geometry: bool, block: bool, paper: bool, layer: str) -> u64 fails { DrawingError } {
+    let keep = geometry || block
+    if keep && r.n(60) == 1.0 { space.other.add("invisible"); keep = false }
+    else if keep && face == 0.0 { space.other.add("INSERT in 3D"); keep = false }
+    else if keep && !s.checked_numbers && dx_broken(r) {
+        s.malformed.add("INSERT with a number that is not finite")
+        keep = false
+    }
+    let sign = if face < 0.0 { -1.0 } else { 1.0 }
+    let o = DxJson {}
+    o.fields.reserve(128)
+    dx_pen(mut o,r,layer,geometry || block)?
     o.text("kind", "insert")
     dx_block_name(mut o, s, r.name(2)?)
     o.put("at", r.xy(10, sign))
     o.put("scale", dx_xy(sign*r.n(41, 1.0), r.n(42, 1.0)))
     o.num("rotation", if sign < 0.0 { lint_angle(-r.n(50)) } else { r.n(50) })
-    let columns = std.num.max(1.0, r.n(70).floor())
-    let rows = std.num.max(1.0, r.n(71).floor())
+    let columns = std.num.max(1.0, r.n(70,1.0).floor())
+    let rows = std.num.max(1.0, r.n(71,1.0).floor())
     if columns > 1.0 || rows > 1.0 {
         let array = DxJson {}
         array.num("columns", columns)
@@ -118,23 +133,40 @@ priv fn dx_insert(mut o: DxJson, r: DxRecord, children: [DxRecord], mut s: DxSym
     let tags: std.BTreeMap<str, bool> = std.BTreeMap.new()
     let attributes: Vec<str> = []
     for child in children {
-        let attr = DxJson {}
-        if geometry { dx_pen(mut attr, child, child.name(8,"0")?)? }
-        let long = dx_long_paragraph(child)
-        if long && geometry { s.malformed.add("ATTRIB of more than 1048576 characters") }
-        let filled = !long && dx_attribute(mut attr, child, s, dx_sign(child))?
+        let parts = dx_attribute_parts(child)
         if child.has(2) {
             let tag = dx_text(child.raw(2), true)?
-            if tag.len() > 4096 { fail drawing_error("DXF attribute tag too long") }
-            if !tags.contains(tag) { names.push(tag.clone()) }
-            tags.insert(move tag, filled)
+            if lint_units16(tag) > DX_NAME {
+                s.malformed.add("ATTRIB with a tag longer than $DX_NAME characters")
+                continue
+            }
+            if tags.contains(tag) || names.len() < 1000 {
+                if !tags.contains(tag) { names.push(tag.clone()) }
+                tags.insert(move tag, parts.filled()?)
+            }
         }
-        if geometry && !long { attributes.push(attr.json()) }
+        if !keep || !geometry { continue }
+        if attributes.len() >= 1000 { space.other.add("past the limit"); continue }
+        if !s.checked_numbers && dx_broken(child) { s.malformed.add("ATTRIB with a number that is not finite"); continue }
+        let side = dx_facing(child)
+        if side == 0.0 { space.other.add("ATTRIB in 3D"); continue }
+        if parts.long { s.malformed.add("ATTRIB of more than 1048576 characters"); continue }
+        if parts.tilted { space.other.add("ATTRIB of paragraph text in 3D"); continue }
+        let attr = DxJson {}
+        dx_pen(mut attr, child, child.name(8,"0")?)?
+        dx_attribute(mut attr, child, s, side)?
+        attributes.push(attr.json())
     }
     let listed = DxJson {}
     for name in names { listed.flag(name, tags.get_cloned(name) ?? false) }
     o.put("tags", listed.json())
-    attributes
+    if paper && space.paper_inserts.len() < DX_LISTED { space.paper_inserts.push(o.json()) }
+    if !keep { return o.fields.len() }
+    if geometry { o.array("attributes",attributes) }
+    let clip = dx_clip(r,mut s)
+    if !clip.is_empty() { o.put("clip",clip) }
+    space.entities.push(o.json())
+    o.fields.len()
 }
 
 priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
@@ -142,12 +174,18 @@ priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingEr
     let kind = flags & 15
     let measurement = r.n(42, 1.0)
     if r.kind == "ARC_DIMENSION" {
-        let arc = r.section("AcDbArcDimension")
+        // The arc's own groups follow its subclass marker: the common part holds a 41 and a 70 too.
+        let arc = DxRecord {}
+        for i in 0..r.groups.len() {
+            if r.groups[i].code == 100 && r.groups[i].value == "AcDbArcDimension" { arc = r.part(i,r.groups.len()); break }
+        }
         o.text("kind", "arc-length-dimension")
         o.put("center", r.xy(15))
         o.num("radius", js_hypot(r.n(13)-r.n(15), r.n(23)-r.n(25)))
-        o.num("startAngle", arc.n(40)*(180.0/std.f64.PI))
-        o.num("endAngle", arc.n(41)*(180.0/std.f64.PI))
+        for (code,key) in [(40i64,"startAngle"),(41,"endAngle")] {
+            let angle = arc.n(code)*(180.0/std.f64.PI)
+            o.num(key, if angle.is_finite() { angle } else { 0.0 })
+        }
         o.put("at", r.xy(10))
         if arc.n(70) != 0.0 { o.flag("partial", true) }
     } else if kind <= 1 {
@@ -169,7 +207,7 @@ priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingEr
         o.put("origin", r.xy(10))
         o.put("feature", r.xy(13))
         o.put("leaderEnd", r.xy(14))
-    } else if kind == 2 || kind == 5 {
+    } else {
         o.text("kind", "angular-dimension")
         if kind == 5 {
             o.text("type", "three-point")
@@ -184,10 +222,10 @@ priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingEr
             o.put("at", r.xy(16))
         }
         if measurement != -1.0 { measurement *= 180.0/std.f64.PI }
-    } else { fail drawing_error("Unsupported DXF dimension type") }
+    }
     o.put("textAt", r.xy(11))
     if (flags & 128) != 0 { o.flag("placed", true) }
-    if measurement.is_finite() && (r.has(42) || s.version.is_empty() || s.version > "AC1009") {
+    if measurement.is_finite() && (r.number(42).is_some() || !s.r12 || r.kind == "ARC_DIMENSION") {
         o.num("measurement", measurement)
     }
     let text = dx_text(r.raw(1))?
@@ -208,13 +246,13 @@ priv fn dx_dimension(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingEr
     dx_overrides(mut o,r,s)
 }
 
-priv fn dx_geometry(mut o: DxJson, r: DxRecord, children: [DxRecord], s: DxSymbols, sign: f64) -> bool fails { DrawingError } {
+priv fn dx_geometry(mut o: DxJson, r: DxRecord, s: DxSymbols, sign: f64) fails { DrawingError } {
     match r.kind {
         "LINE" => { o.text("kind","line"); o.put("from",r.xy(10)); o.put("to",r.xy(11)) }
         "POINT" => {
             o.text("kind","point")
             o.put("at",r.xy(10))
-            let rotation = lint_angle(-sign*r.n(50))
+            let rotation = lint_angle(if sign < 0.0 { r.n(50) } else { -r.n(50) })
             if rotation != 0.0 { o.num("rotation", rotation) }
         }
         "CIRCLE" | "ARC" => {
@@ -235,27 +273,19 @@ priv fn dx_geometry(mut o: DxJson, r: DxRecord, children: [DxRecord], s: DxSymbo
         }
         "SOLID" | "TRACE" => {
             o.text("kind","solid")
-            o.array("points",[r.xy(10,sign),r.xy(11,sign),r.xy(if r.has(13) { 13 } else { 12 },sign),r.xy(12,sign)])
+            let corners: Vec<str> = []
+            for code in [10i64,11,13,12] { corners.push(r.xy(if r.has(code) { code } else { 12 },sign)) }
+            o.array("points",corners)
             if r.kind == "TRACE" { o.flag("trace",true) }
         }
         "LEADER" => { dx_leader(mut o,r)?; dx_overrides(mut o,r,s) }
-        "ACAD_TABLE" => { dx_grid(mut o,r,s)? }
-        "POLYLINE" | "LWPOLYLINE" => { dx_polyline(mut o,r,children,sign)? }
+        "LWPOLYLINE" => { dx_polyline(mut o,r,[],sign)? }
         "TEXT" => {
             let value = dx_text(r.raw(1),true)?
             o.text("kind","text")
             dx_placement(mut o,r,value,s,sign,false,false)?
             o.text("value",value)
         }
-        "MTEXT" => {
-            o.text("kind","mtext")
-            let at = r.find(101)
-            if at < r.groups.len() { dx_paragraph(mut o,r.part(0,at),r.part(at+1,r.groups.len()))? }
-            else { dx_paragraph(mut o,r,DxRecord {})? }
-            o.text("value",dx_mtext(r)?)
-        }
-        "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => { dx_dimension(mut o,r,s)? }
-        _ => { return false }
+        _ => { dx_dimension(mut o,r,s)? }
     }
-    true
 }

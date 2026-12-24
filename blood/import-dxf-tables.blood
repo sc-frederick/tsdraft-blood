@@ -7,11 +7,22 @@ pub struct DxSymbols {
     priv fonts: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     priv faces: Vec<std.bytes.Bytes> = [],
     priv malformed: DxCounts = DxCounts {},
+    priv clipped: u64 = 0,
     priv sort_entries: u64 = 0,
-    priv order: std.BTreeMap<str, u64> = std.BTreeMap.new(),
-    priv uses: DxCounts = DxCounts {},
-    priv version: str = "",
-    priv codepage: str = "",
+    priv objects: DxCounts = DxCounts {},
+    priv images: DxCounts = DxCounts {},
+    priv pdfs: DxCounts = DxCounts {},
+    // The dictionaries the root names, and what those list, in their order.
+    priv dictionaries: u64 = 0,
+    priv past: bool = false,
+    priv root: str = "",
+    priv named: DxDictionaries = DxDictionaries {},
+    priv held: DxHeld = DxHeld {},
+    priv layouts: Vec<DxRecord> = [],
+    priv edits: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    priv r12: bool = false,
+    priv version: Option<str> = .None,
+    priv codepage: Option<str> = .None,
     priv paper: bool = false,
     priv legacy: bool = false,
     priv checked_numbers: bool = false,
@@ -19,239 +30,215 @@ pub struct DxSymbols {
 }
 
 pub fn DxSymbols.lookup(s: DxSymbols, kind: str, handle: str) -> str {
-    if handle.is_empty() { return "" }
-    s.names.get_cloned("$kind:${dx_key(handle)}") ?? ""
+    s.found(kind,handle) ?? ""
 }
 
-pub fn DxSymbols.variables(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
-    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
-    for i in 0..r.groups.len() {
-        if r.groups[i].code != 9 || i+1 == r.groups.len() { continue }
-        let key = r.groups[i].value.trim().ascii_upper_str()
-        if !key.starts_with("\x24") || seen.contains(key) { continue }
-        seen.insert(key.clone(), true)
-        let field = key[1..key.len()].clone().ascii_lower_str()
-        let v = r.groups[i+1].value.clone()
-        match field {
-            "acadver" => { if r.groups[i+1].code == 1 { s.version = v.trim() } }
-            "dwgcodepage" => { if r.groups[i+1].code == 3 { s.codepage = v.trim() } }
-            "handseed" => { s.header.optional(field, dx_key(dx_handle(v.trim()))) }
-            "tilemode" => { s.paper = dx_num(v, 1.0) == 0.0 }
-            "clayer" | "textstyle" | "dimstyle" => { s.header.text(field, dx_text(v)?) }
-            "insunits" | "measurement" | "ltscale" | "psltscale" | "msltscale" | "dimscale" | "pdmode" | "pdsize" => {
-                if dx_optional_number(v) is .Some(n) { s.header.num(field, n) }
-            }
-            _ => {}
-        }
-    }
+/// What a record of a handle is named, where one of the kind has it.
+pub fn DxSymbols.found(s: DxSymbols, kind: str, handle: str) -> Option<str> {
+    if dx_handle(handle).is_empty() { return .None }
+    s.names.get_cloned("$kind:${dx_key(handle)}")
 }
 
 priv fn dx_optional_number(v: str) -> Option<f64> {
-    let n = std.num.parse_f64(v.trim_view()) ?? return .None
+    if dx_blank(v) { return .None }
+    let n = dx_js(v)
     if n.is_finite() { .Some(n) } else { .None }
 }
 
+/// An application's extended data: what follows each 1001 that names it.
+priv fn dx_xdata(r: DxRecord, app: str) -> DxRecord {
+    let out = DxRecord {}
+    let inside = false
+    for p in r.groups {
+        if p.code == 1001 { inside = std.text.upper(p.value) == app }
+        else if inside { out.groups.push(DxPair { code:p.code, value:p.value.clone() }) }
+    }
+    out
+}
+
 priv fn dx_family(r: DxRecord) -> str fails { DrawingError } {
-    r.section("ACAD", 1001).name(1000)?
+    dx_xdata(r,"ACAD").name(1000)?
+}
+
+/// The tag of an attribute definition a block holds, by its handle.
+pub fn DxSymbols.tag(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let h = dx_key(r.handle())
+    if h.is_empty() || s.names.contains("TAG:$h") { return }
+    s.names.insert("TAG:$h",dx_text(dx_attribute_parts(r).text.raw(2),true)?)
 }
 
 pub fn DxSymbols.record(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
-    let h = dx_key(r.handle())
-    if r.kind == "FIELD" { dx_field_record(mut s,r)?; return }
-    if r.kind == "LAYOUT" {
-        let layout = r.section("AcDbLayout")
-        let id = dx_key(layout.handle(330))
-        if !id.is_empty() && !s.names.contains("LAYOUT:$id") { s.names.insert("LAYOUT:$id",layout.name(1)?) }
-        return
-    }
-    if r.kind == "SPATIAL_FILTER" {
-        if h.is_empty() { return }
-        let clip = dx_spatial(r.section("AcDbSpatialFilter"))
-        if clip.is_empty() { return }
-        if s.names.contains("CLIP:$h") { s.malformed.add("SPATIAL_FILTER of a handle another has") }
-        else { s.names.insert("CLIP:$h",move clip) }
-        return
-    }
-    if r.kind == "SORTENTSTABLE" { dx_sort_table(mut s,r); return }
-    if r.kind == "DICTIONARY" {
-        if h.is_empty() { return }
-        if s.names.contains("DICTIONARY:$h") { s.malformed.add("DICTIONARY of a handle another has"); return }
-        s.names.insert("DICTIONARY:$h","")
-        for i in 1..r.groups.len() {
-            let code = r.groups[i].code
-            if r.groups[i-1].code != 3 || (code != 350 && code != 360) { continue }
-            let k = dx_key(dx_handle(r.groups[i].value))
-            if k.is_empty() { continue }
-            if k == h { s.malformed.add("DICTIONARY entry that points at itself"); continue }
-            if r.groups[i-1].value.len() > 4096 { fail drawing_error("DXF dictionary key too long") }
-            let name = dx_text(r.groups[i-1].value)?
-            if !s.order.contains(k) {
-                s.names.insert("SPELL:$k",r.groups[i].value.clone())
-                let order = s.order.len()
-                s.order.insert(k.clone(),order)
-            }
-            if name == "ACAD_FIELD" || name == "TEXT" || name == "ACAD_FILTER" || name == "SPATIAL" { s.names.insert("$name:$h",k.clone()) }
-            if !s.names.contains("DICT:$k") { s.names.insert("DICT:$k", name.clone()) }
-            s.handles.insert("DICT:$name", k.clone())
-        }
-        return
-    }
-    if r.kind == "DICTIONARYVAR" {
-        let variable = r.section("DictionaryVariables")
-        if h.is_empty() || !variable.has(1) { return }
-        if s.names.contains("VAR:$h") { s.malformed.add("DICTIONARYVAR of a handle another has") }
-        else { s.names.insert("VAR:$h",variable.raw(1)) }
-        return
-    }
-    if r.kind == "ATTDEF" {
-        if !h.is_empty() && !s.names.contains("TAG:$h") {
-            if r.raw(2).len() > 4096 { fail drawing_error("DXF tag too long") }
-            s.names.insert("TAG:$h",dx_text(r.raw(2),true)?)
-        }
-        return
-    }
-    if r.kind == "TABLESTYLE" {
-        let first = r.find(280)
-        if first < r.groups.len() {
-            let second = r.find(280,first+1)
-            if second < r.groups.len() { s.names.insert("TITLE:$h",r.groups[second].value.clone()) }
-        }
-        s.names.insert("HEADER:$h",r.raw(281))
-        return
-    }
-    if r.kind == "IMAGEDEF" || r.kind == "PDFDEFINITION" {
-        if h.is_empty() { return }
-        if s.names.contains("${r.kind}:$h") {
-            s.malformed.add("${r.kind} of a handle another has")
-            return
-        }
-        let definition = dx_image_definition(r)
-        s.names.insert("${r.kind}:$h", definition.name(1)?)
-        if r.kind == "PDFDEFINITION" { s.names.insert("PAGE:$h", definition.name(2)?) }
-        return
-    }
-    if r.kind != "STYLE" && r.kind != "LTYPE" && r.kind != "BLOCK_RECORD" && r.kind != "LAYER" { return }
+    if r.kind != "STYLE" && r.kind != "LTYPE" && r.kind != "LAYER" && r.kind != "BLOCK_RECORD" { return }
+    let handle = r.table_handle()
+    let h = dx_key(handle)
+    let name = r.name(2)?
+    let key = "${r.kind}:$h"
     if r.kind == "BLOCK_RECORD" {
         // A repeated handle does not create a second record by name.
         if h.is_empty() { return }
-        if s.names.contains("BLOCK_RECORD:$h") {
-            s.malformed.add("BLOCK_RECORD of a handle another has")
-            return
-        }
+        if s.names.contains(key) { s.malformed.add("BLOCK_RECORD of a handle another has"); return }
         let inside = false
         for p in r.groups {
-            if p.code == 1001 { inside = p.value.trim().ascii_upper_str() == "ACDBBLOCKREPBTAG" }
+            if p.code == 1001 {
+                if inside { break }
+                inside = std.text.upper(def_trim(p.value)) == "ACDBBLOCKREPBTAG"
+            }
             if inside && p.code == 1005 {
-                let state = dx_key(dx_handle(p.value.trim()))
-                if state != "0" { s.names.insert("STATE:$h",state.clone()) }
+                let state = dx_key(dx_handle(def_trim(p.value)))
+                if !state.is_empty() && state != "0" { s.names.insert("STATE:$h",move state) }
                 break
             }
         }
     }
-    let name = r.name(2)?
-    let key = "${r.kind}:$h"
-    if !h.is_empty() {
-        if s.names.contains(key) { s.malformed.add("${r.kind} of a handle another has") }
+    let listed = r.kind != "STYLE" || !name.is_empty() || (r.bits() & 1) == 0
+    if r.kind == "STYLE" && !h.is_empty() {
+        if s.names.contains("SHAPE:$h") { s.malformed.add("STYLE of a handle another has") }
         else {
-            s.names.insert(move key, name.clone())
-            if r.kind == "STYLE" {
-                s.names.insert("FILE:$h", r.name(3)?)
-                s.names.insert("HEIGHT:$h", r.raw(40))
-            }
+            s.names.insert("SHAPE:$h",name.clone())
+            s.names.insert("FILE:$h",r.name(3)?)
+            s.names.insert("HEIGHT:$h",r.raw(40))
         }
     }
+    if !h.is_empty() && listed {
+        if !s.names.contains(key) { s.names.insert(move key,name.clone()) }
+        else if r.kind != "STYLE" { s.malformed.add("${r.kind} of a handle another has") }
+    }
+    if r.kind == "LAYER" || !listed { return }
     let by_name = "${r.kind}:${author_key(name)}"
     if s.handles.contains(by_name) {
         if r.kind == "LTYPE" { s.malformed.add("LTYPE with a name another has") }
         return
     }
-    s.handles.insert(move by_name, r.handle())
-    if r.kind == "STYLE" {
-        let family = dx_family(r)?
-        let file = r.name(3)?
-        let font = cad_font(if family.is_empty() { if file == "txt" { "txt.shx" } else { file.clone() } } else { family.clone() }) ?? return
-        let id = "FONT:${font.index}"
-        let index = s.fonts.get_cloned(id) ?? s.faces.len()
-        if index == s.faces.len() {
-            s.fonts.insert(move id, index)
-            s.faces.push(cad_face(font))
-        }
-        s.fonts.insert(author_key(name), index)
+    if lint_units16(name) > DX_NAME && r.kind != "LTYPE" { return }
+    s.handles.insert(move by_name,handle)
+    if r.kind != "STYLE" { return }
+    let family = dx_family(r)?
+    let file = r.name(3)?
+    let font = cad_font(dx_font(if family.is_empty() { file } else { family })) ?? return
+    let id = "FONT:${font.index}"
+    let index = s.fonts.get_cloned(id) ?? s.faces.len()
+    if index == s.faces.len() {
+        s.fonts.insert(move id,index)
+        s.faces.push(cad_face(font))
+    }
+    s.fonts.insert(author_key(name),index)
+}
+
+/// The font a style names by its name or its file, in any case and with or
+/// without its folder and extension. Empty for any other.
+priv fn dx_font(named: str) -> str {
+    let key = std.text.lower(def_trim(named))
+    let from: u64 = 0
+    for i in 0..key.len() { if key.byte(i) == '/' || key.byte(i) == '\\' { from = i+1 } }
+    match key[from..key.len()].clone() {
+        "txt.shx" | "txt" => "txt.shx"
+        "monotxt.shx" | "monotxt" => "monotxt.shx"
+        "simplex.shx" | "simplex" => "simplex.shx"
+        "romans.shx" | "romans" => "romans.shx"
+        "romand.shx" | "romand" => "romand.shx"
+        "romanc.shx" | "romanc" => "romanc.shx"
+        "romant.shx" | "romant" => "romant.shx"
+        "complex.shx" | "complex" => "complex.shx"
+        "italic.shx" | "italic" => "italic.shx"
+        "isocp.shx" | "isocp" => "isocp.shx"
+        "isoct.shx" | "isoct" => "isoct.shx"
+        "arial" | "arial.ttf" => "Arial"
+        "calibri" | "calibri.ttf" => "Calibri"
+        "baskerville old face" | "baskvill.ttf" | "baskvill" => "Baskerville Old Face"
+        "consolas" | "consola.ttf" | "consola" => "Consolas"
+        "courier new" | "cour.ttf" | "cour" => "Courier New"
+        "georgia" | "georgia.ttf" => "Georgia"
+        "segoe ui" | "segoeui.ttf" | "segoeui" => "Segoe UI"
+        "tahoma" | "tahoma.ttf" => "Tahoma"
+        "times new roman" | "times.ttf" | "times" => "Times New Roman"
+        "trebuchet ms" | "trebuc.ttf" | "trebuc" => "Trebuchet MS"
+        "verdana" | "verdana.ttf" => "Verdana"
+        _ => ""
     }
 }
 
 priv fn dx_annotative(r: DxRecord) -> bool {
-    let x = r.section("AcadAnnotative", 1001)
+    let x = dx_xdata(r,"ACADANNOTATIVE")
     let first = x.find(1070)
     if first == x.groups.len() { return false }
     let second = x.find(1070, first+1)
-    second < x.groups.len() && x.groups[second].value.trim() == "1"
+    second < x.groups.len() && def_trim(x.groups[second].value) == "1"
 }
 
 priv fn dx_ltype(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
     let pattern: Vec<str> = []
     let marks: Vec<str> = []
     let complex = false
-    let size: u64 = 0
-    let i: u64 = 0
-    while i < r.groups.len() {
-        let code = r.groups[i].code
-        if code == 49 { pattern.push(model_number(dx_num(r.groups[i].value))) }
-        if code == 74 && !pattern.is_empty() {
-            let flags = std.num.parse_i64(r.groups[i].value.trim()) ?? 0
-            if flags != 0 { complex = true }
-            if (flags & 6) != 0 {
-                let end = r.find(49, i+1)
-                let m = r.part(i+1, end)
-                let h = m.handle(340)
-                let a = DxJson {}
-                a.num("after", (pattern.len()-1).to_f64())
-                if m.n(50) != 0.0 { a.num("rotation", m.n(50)) }
-                if (flags & 1) != 0 { a.text("orient", "absolute") }
-                else if (flags & 8) != 0 { a.text("orient", "upright") }
-                if m.n(44) != 0.0 || m.n(45) != 0.0 { a.put("offset", dx_xy(m.n(44), m.n(45))) }
-                if (flags & 2) != 0 {
-                    a.text("text", m.name(9)?)
-                    a.text("style", s.lookup("STYLE", h))
-                    let fixed = dx_num(s.lookup("HEIGHT", h))
-                    a.num("height", m.n(46, 1.0) * (if fixed > 0.0 { fixed } else { 1.0 }))
-                } else {
-                    a.num("glyph", m.n(75))
-                    a.text("file", s.lookup("FILE", h))
-                    a.num("scale", m.n(46, 1.0))
-                }
-                size += a.fields.len()
-                if size > 1048576 { fail drawing_error("DXF linetype marks exceed limit") }
-                if s.names.contains("STYLE:${dx_key(h)}") { marks.push(a.json()) }
-                i = end
+    let m = DxRecord {}
+    let flags: i64 = 0
+    let after: u64 = 0
+    for g in r.groups {
+        if g.code == 49 || (g.code == 74 && !pattern.is_empty()) {
+            let n = dx_js(g.value)
+            if g.code == 49 {
+                if flags != 0 { dx_mark(mut marks,m,flags,after,s)? }
+                flags = 0
+                if n.is_finite() { pattern.push(dx_number(n)) }
                 continue
             }
-        }
-        i += 1
+            if n != 0.0 { complex = true }
+            if (dx_int(n) & 6) == 0 || !n.is_finite() { continue }
+            if flags != 0 { dx_mark(mut marks,m,flags,after,s)? }
+            m = DxRecord {}
+            flags = dx_int(n)
+            after = pattern.len()-1
+        } else if flags != 0 { m.groups.push(DxPair { code:g.code, value:g.value.clone() }) }
     }
+    if flags != 0 { dx_mark(mut marks,m,flags,after,s)? }
     if r.has(3) { o.text("description", r.name(3)?) }
     o.array("pattern", pattern)
     o.flag("complex", complex)
     if !marks.is_empty() { o.array("marks", marks) }
 }
 
+/// A text or a shape after a dash. One of no style, or with a number that is not finite, is left out.
+priv fn dx_mark(mut marks: Vec<str>, m: DxRecord, flags: i64, after: u64, s: DxSymbols) fails { DrawingError } {
+    for code in [46i64,50,44,45] { if !dx_js(m.raw(code)).is_finite() { return } }
+    let h = dx_handle(def_trim(m.raw(340)))
+    let .Some(style) = s.found("SHAPE",h) else { return }
+    let size = if m.has(46) { dx_js(m.raw(46)) } else { 1.0 }
+    let a = DxJson {}
+    a.num("after", after.to_f64())
+    if m.n(50) != 0.0 { a.num("rotation", m.n(50)) }
+    if (flags & 1) != 0 { a.text("orient", "absolute") }
+    else if (flags & 8) != 0 { a.text("orient", "upright") }
+    if m.n(44) != 0.0 || m.n(45) != 0.0 { a.put("offset", dx_xy(m.n(44), m.n(45))) }
+    if (flags & 2) != 0 {
+        a.text("text", m.name(9)?)
+        a.text("style", style)
+        let fixed = dx_num(s.lookup("HEIGHT", h))
+        a.num("height", size * (if fixed > 0.0 { fixed } else { 1.0 }))
+    } else {
+        let glyph = dx_js(m.raw(75))
+        if !glyph.is_finite() || glyph != glyph.trunc() { return }
+        a.num("glyph", glyph)
+        a.text("file", s.lookup("FILE", h))
+        a.num("scale", size)
+    }
+    marks.push(a.json())
+}
+
 // R12 stores a block name here. Later files use block record handles.
 priv fn dx_arrow(r: DxRecord, s: DxSymbols, group: i64) -> str fails { DrawingError } {
     let block = s.lookup("BLOCK_RECORD", r.handle(group+337))
-    if block.is_empty() && !s.version.is_empty() && s.version <= "AC1009" { return r.name(group)? }
+    if block.is_empty() && s.r12 { return r.name(group)? }
     block
 }
 
 priv fn dx_table(r: DxRecord, s: DxSymbols) -> str fails { DrawingError } {
     let o = DxJson {}
-    let h = r.handle()
-    o.optional("handle", if h.is_empty() { r.handle(105) } else { h.clone() })
+    o.optional("handle", r.table_handle())
     let name = r.name(2)?
     o.text("name", name)
     let flags = r.bits()
     match r.kind {
         "LAYER" => {
-            if r.has(62) { o.num("color", r.n(62).abs()) }
+            if r.number(62) is .Some(n) { o.num("color", n.abs()) }
             o.number("trueColor", r, 420)
             if r.has(6) { o.text("linetype", r.name(6)?) }
             o.number("lineweight", r, 370)
@@ -264,7 +251,7 @@ priv fn dx_table(r: DxRecord, s: DxSymbols) -> str fails { DrawingError } {
         "LTYPE" => { dx_ltype(mut o, r, s)? }
         "STYLE" => {
             if r.has(3) { o.text("font", r.name(3)?) }
-            o.optional("bigFont", r.name(4)?)
+            if !r.raw(4).is_empty() { o.text("bigFont", r.name(4)?) }
             o.optional("family", dx_family(r)?)
             o.number("height", r, 40)
             o.number("widthFactor", r, 41)
@@ -306,15 +293,19 @@ priv fn dx_table(r: DxRecord, s: DxSymbols) -> str fails { DrawingError } {
             o.num("textJustification", r.n(280))
             o.num("suppressOutsideLines", r.n(175))
             o.optional("suffix", r.name(3)?)
-            o.optional("textStyle", s.lookup("STYLE", r.handle(340)))
+            if s.found("STYLE", r.handle(340)) is .Some(style) { o.text("textStyle", style) }
             o.optional("arrowheadBlock", dx_arrow(r,s,5)?)
             o.optional("firstArrowheadBlock", dx_arrow(r,s,6)?)
             o.optional("secondArrowheadBlock", dx_arrow(r,s,7)?)
-            o.optional("lineLinetype", s.lookup("LTYPE", r.handle(345)))
-            if r.n(69) != 0.0 {
-                o.num("textFill", r.n(69))
-                let color = r.find(70, r.find(69)+1)
-                if r.n(69) == 2.0 && color < r.groups.len() { o.num("textFillColor", dx_num(r.groups[color].value)) }
+            if s.found("LTYPE", r.handle(345)) is .Some(line) { o.text("lineLinetype", line) }
+            let at = r.find(69)
+            let fill = if at < r.groups.len() { dx_js(r.groups[at].value) } else { 0.0 }
+            if fill.is_finite() && fill != 0.0 {
+                o.num("textFill", fill)
+                let color = r.find(70, at)
+                if fill == 2.0 && color < r.groups.len() && dx_js(r.groups[color].value).is_finite() {
+                    o.num("textFillColor", dx_js(r.groups[color].value))
+                }
             }
         }
         _ => {}

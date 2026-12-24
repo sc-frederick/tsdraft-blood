@@ -3,14 +3,15 @@
 // Only the current record and its immediate sequence children are retained.
 namespace tsdraft
 
-priv const DX_INPUT_LIMIT: u64 = 16777216
-priv const DX_OUTPUT_LIMIT: u64 = 67108864
+priv const DX_INPUT_LIMIT: u64 = 1073741824
+priv const DX_EDIT_LIMIT: u64 = 16777216
+// The longest string the host makes of a read.
+priv const DX_OUTPUT_LIMIT: u64 = 536870888
 
-priv struct DxImport {
+pub struct DxImport {
     priv geometry: bool,
     priv part: ReadPart = ReadPart {},
     priv fields: DxFieldRead = DxFieldRead {},
-    priv history: EaHistory = EaHistory {},
     priv spaces: Vec<DxSpace> = [],
     priv order: Vec<DxQueued> = [],
     priv index: std.BTreeMap<str, u64> = std.BTreeMap.new(),
@@ -20,22 +21,32 @@ priv struct DxImport {
     priv lines: Vec<str> = [],
     priv styles: Vec<str> = [],
     priv dims: Vec<str> = [],
-    priv leaders: Vec<DxDefinition> = [],
-    priv tables: Vec<DxDefinition> = [],
-    priv definitions: std.BTreeSet<str> = std.BTreeSet.new(),
-    priv images: Vec<DxDefinition> = [],
-    priv pdfs: Vec<DxDefinition> = [],
     priv blocks: Vec<str> = [],
     priv xrefs: Vec<str> = [],
     priv unknown: DxCounts = DxCounts {},
-    priv objects: DxCounts = DxCounts {},
     priv size: u64 = 0,
+    // What entities go to now, and the record that owns those after it.
+    priv records: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv papers: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    // The paper spaces a read of a part keeps.
+    priv papers_kept: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv space: u64 = DX_NO_SPACE,
+    priv space_name: str = "",
+    priv in_block: bool = false,
+    priv block_name: str = "",
+    priv info: DxJson = DxJson {},
+    priv block: DxSpace = DxSpace {},
+    priv asked: bool = false,
+    priv room: ReadRoom = ReadRoom {},
+    priv owning: bool = false,
+    priv owner: DxRecord = DxRecord {},
+    priv owned: Vec<DxRecord> = [],
 }
 
 priv fn dx_index(mut d: DxImport, name: str) -> u64 fails { DrawingError } {
     let index = d.index.get_cloned(name) ?? d.spaces.len()
     if index == d.spaces.len() {
-        if index >= 4096 { fail drawing_error("Too many DXF spaces") }
+        dx_room(index,"spaces")?
         d.index.insert(name.clone(),index)
         d.spaces.push(DxSpace {})
     }
@@ -63,180 +74,181 @@ priv fn dx_integer(c: i64) -> bool {
         (c >= 370 && c <= 389) || (c >= 420 && c <= 429) || (c >= 440 && c <= 449)
 }
 
-// Invalid entity numbers belong in the census but cannot yield geometry.
-// Keep metadata and the separate rewrite scan strict.
-priv fn dx_recoverable(r: DxRecord) -> bool {
-    dx_known(r.kind) && r.kind != "OLE2FRAME" && r.kind != "VIEWPORT" && r.kind != "VERTEX" && r.kind != "ATTRIB"
-}
-
 priv fn dx_broken(r: DxRecord) -> bool {
     for p in r.groups {
-        let c = p.code
-        if dx_double(c) || (r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97))) {
-            if !p.value.trim_view().is_empty() && dx_optional_number(p.value).is_none() { return true }
-        }
+        if dx_double(p.code) && !dx_js(p.value).is_finite() { return true }
     }
     false
 }
 
-priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: DxSymbols,
-    geometry: bool, block: bool, paper: bool, field_text: str, ole: [u8], part: ReadPart) -> u64 fails { DrawingError } {
-    let layer = r.name(8,"0")?
-    let sign = dx_sign(r)
-    if !block { dx_count(mut space,r,layer,sign)? }
-    if r.kind == "VIEWPORT" {
-        if block { space.other.add("VIEWPORT") }
-        else if dx_past_doubles(r) {
-            s.malformed.add("VIEWPORT with a number past the doubles")
-            return 0
-        } else { dx_viewport(mut space,r,layer,s)? }
-        if !block && r.n(69) != 1.0 && !space.viewports.is_empty() { return space.viewports[space.viewports.len()-1].len() }
-        return 0
-    }
-    if !geometry && !block && !(paper && r.kind == "INSERT") { return 0 }
-    let hidden = r.n(60) == 1.0
-    if hidden && (!block || r.kind != "ATTDEF") {
-        if geometry || block { space.other.add("invisible") }
-        if !paper || r.kind != "INSERT" { return 0 }
-    }
-    let o = DxJson {}
-    if (r.kind == "MTEXT" || r.kind == "ATTDEF") && dx_long_paragraph(r) {
-        s.malformed.add("${r.kind} of more than 1048576 characters")
-        return 0
-    }
-    if r.kind == "ATTDEF" {
-        if block {
-            if !s.checked_numbers && dx_broken(r) {
-                s.malformed.add("ATTDEF with a number that is not finite")
-                return 0
-            }
-            o.optional("handle",r.handle())
-            o.text("layer",layer)
-            let _ = dx_attribute(mut o,r,s,sign)?
-            space.definitions.push(o.json())
+/// What is wrong with a hatch, or any other kind, in the words the read counts it by.
+/// A number past the doubles is marked in the JSON where it was written.
+priv enum DxReading { Good, Other(str), Malformed(str) }
+
+priv fn dx_in_space(r: DxRecord, face: f64) -> str {
+    let kind = if r.kind == "LARGE_RADIAL_DIMENSION" { "DIMENSION" } else { r.kind.clone() }
+    match r.kind {
+        "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE" | "LWPOLYLINE" | "MLINE" | "TEXT" | "HATCH" |
+        "LEADER" | "SOLID" | "TRACE" => if face == 0.0 { "$kind in 3D" } else { "" }
+        "MTEXT" | "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" | "ACAD_TABLE" => {
+            let face = dx_facing(r)
+            if face == 0.0 { "$kind in 3D" } else if face < 0.0 { "$kind seen from below" } else { "" }
         }
+        "RAY" | "XLINE" => {
+            let length = js_hypot(r.n(11),r.n(21))
+            if r.n(31) != 0.0 || !(length > 0.0) { "$kind in 3D" } else { "" }
+        }
+        _ => ""
+    }
+}
+
+/// One entity of a space or a block. `geometry` is false where a space only counts it.
+priv fn dx_entity(mut space: DxSpace, r: DxRecord, children: [DxRecord], mut s: DxSymbols,
+    geometry: bool, block: bool, paper: bool, ole: [u8], part: ReadPart, layer: str) -> u64 fails { DrawingError } {
+    let face = dx_face(r)
+    let sign = if face < 0.0 { -1.0 } else { 1.0 }
+    if !block && r.kind != "POLYLINE" { dx_count(mut space,r,layer,face)? }
+    let keeps = geometry || block
+    let hidden = r.n(60) == 1.0
+    if r.kind == "INSERT" { return dx_insert(mut space,r,children,mut s,face,geometry,block,paper,layer)? }
+    if r.kind == "VIEWPORT" {
+        if block { space.other.add("VIEWPORT"); return 0 }
+        if !dx_viewport(mut space,r,layer,s)? { s.malformed.add("VIEWPORT with a number past the doubles") }
+        if r.n(69) != 1.0 && !space.viewports.is_empty() { return space.viewports[space.viewports.len()-1].len() }
+        return 0
+    }
+    if r.kind == "ATTDEF" && block {
+        let problem = dx_attdef_problem(r)
+        if !problem.is_empty() {
+            if problem.ends_with("in 3D") { space.other.add(problem) } else { s.malformed.add(problem) }
+            return 0
+        }
+        let o = DxJson {}
+        o.optional("handle",r.handle())
+        o.text("layer",layer)
+        dx_attribute(mut o,r,s,sign)?
+        space.definitions.push(o.json())
         return o.fields.len()
     }
+    if r.kind == "ATTDEF" && (!geometry || !hidden) { return 0 }
+    if !keeps { return 0 }
+    if hidden { space.other.add("invisible"); return 0 }
     if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) {
         space.other.add(r.kind)
-        if !block && !r.handle().is_empty() {
-            o.text("handle",r.handle())
-            o.text("kind",r.kind)
-            o.text("layer",layer)
-            space.unread.push(o.json())
-        }
+        if block || r.handle().is_empty() { return 0 }
+        let o = DxJson {}
+        o.text("handle",r.handle())
+        o.text("kind",r.kind)
+        o.text("layer",layer)
+        space.unread.push(o.json())
         return o.fields.len()
     }
-    if !s.checked_numbers && dx_recoverable(r) && r.kind != "POLYLINE" && dx_broken(r) {
-        s.malformed.add("${r.kind} with a number that is not finite")
-        return 0
-    }
-    if dx_past_doubles(r) {
-        if r.kind == "IMAGE" { s.malformed.add("IMAGE whose clip is past the doubles") }
-        else { s.malformed.add("${r.kind} with a number past the doubles") }
-        return 0
-    }
-    let three = r.kind == "POLYLINE" && (r.bits() & 8) != 0
-    if !three && dx_out_of_plane(r) {
-        space.other.add("${r.kind} in 3D")
-        return 0
-    }
-    if sign < 0.0 && (r.kind == "DIMENSION" || r.kind == "ARC_DIMENSION" || r.kind == "ACAD_TABLE") {
-        space.other.add("${r.kind} seen from below")
-        return 0
-    }
-    if r.kind == "POLYLINE" {
-        let low: f64 = 1e100
-        let high: f64 = -1e100
-        if three {
-            for child in children {
-                if (child.bits() & 16) != 0 { continue }
-                let z = child.n(30)
-                low = low.min(z)
-                high = high.max(z)
-            }
-        }
-        if (r.bits() & 80) != 0 || (low <= high && high-low > 1e-9) { space.other.add("POLYLINE in 3D"); return 0 }
-        if !s.checked_numbers {
-            let broken = dx_broken(r)
-            for child in children { if dx_broken(child) { broken = true; break } }
-            if broken { s.malformed.add("POLYLINE with a number that is not finite"); return 0 }
-        }
-    }
-    if r.kind == "MTEXT" && r.n(230,1.0) < 0.0 { space.other.add("MTEXT seen from below"); return 0 }
+    let o = DxJson {}
     o.fields.reserve(128)
-    dx_pen(mut o,r,layer,geometry || block)?
-    if r.kind == "INSERT" {
-        let attrs = dx_insert(mut o,r,children,mut s,sign,geometry)?
-        if paper { space.paper_inserts.push(o.json()) }
-        if hidden || (!geometry && !block) { return o.fields.len() }
-        if geometry { o.array("attributes",attrs) }
-        let clip = dx_clip(r,s)
-        if !clip.is_empty() { o.put("clip",clip) }
-    } else if r.kind == "OLE2FRAME" {
-        o.text("kind","ole-frame")
-        o.array("corners",[dx_ole_point(ole,2),dx_ole_point(ole,50)])
-        if geometry { read_ole(mut o,ole,part.ole_objects,part.ole_pictures) }
-    } else if mod_kind(r.kind) {
-        if !mod_dxf(mut o,r)? {
-            s.malformed.add("${r.kind} of more than 1048576 characters of modeler text")
-            return 0
-        }
-    } else if r.kind == "DIMENSION" && (r.bits() & 15) == 6 && r.n(51) != 0.0 {
-        space.other.add("DIMENSION ordinate in a turned coordinate system")
-        return 0
-    } else if r.kind == "WIPEOUT" || r.kind == "IMAGE" {
-        let image = r.section(if r.kind == "IMAGE" { "AcDbRasterImage" } else { "AcDbWipeout" })
-        if image.n(30).abs() > 1e-9 || image.n(31).abs() > 1e-9 || image.n(32).abs() > 1e-9 {
-            space.other.add("${r.kind} in 3D")
-            return 0
-        }
-        if r.kind == "IMAGE" { dx_image(mut o,image,s)? }
-        else { dx_wipeout(mut o,image)? }
-    } else if r.kind == "PDFUNDERLAY" {
-        let pdf = r.section("AcDbUnderlayReference")
-        if dx_tilted(pdf) || pdf.n(230,1.0) < 0.0 {
-            space.other.add("PDFUNDERLAY in 3D")
-            return 0
-        }
-        if !dx_underlay(mut o,pdf,s) {
-            s.malformed.add("PDFUNDERLAY whose clip is past the doubles")
-            return 0
-        }
-    } else if r.kind == "ELLIPSE" {
-        let ellipse = r.section("AcDbEllipse")
-        if ellipse.n(30).abs() > 1e-9 || ellipse.n(31).abs() > 1e-9 {
-            space.other.add("ELLIPSE in 3D")
-            return 0
-        }
-        if !dx_ellipse(mut o,ellipse,sign) {
-            s.malformed.add("ELLIPSE with a ratio outside 0 to 1 or an axis of no length")
-            return 0
-        }
-    } else if r.kind == "HATCH" {
-        if !dx_hatch(mut o,r.section("AcDbHatch"),sign)? {
-            s.malformed.add("HATCH whose pattern lines do not follow their counts")
-            return 0
-        }
-    } else if r.kind == "MLINE" {
-        if !dx_mline(mut o,r)? { space.other.add("MLINE with breaks"); return 0 }
-    } else if r.kind == "MULTILEADER" {
-        if !dx_multileader(mut o,r,s)? { space.other.add("MULTILEADER in 3D"); return 0 }
-    } else if r.kind == "SPLINE" {
-        let spline = dx_subclass(r,"AcDbSpline")
-        for p in spline.groups {
-            if (p.code == 30 || p.code == 31) && dx_num(p.value).abs() > 1e-9 { space.other.add("SPLINE in 3D"); return 0 }
-        }
-        if !dx_spline(mut o,spline) {
-            s.malformed.add("SPLINE whose counts disagree with its groups or its degree")
-            return 0
-        }
-    } else if !dx_geometry(mut o,r,children,s,sign)? {
-        fail drawing_error("Unsupported DXF geometry: ${r.kind}")
+    match dx_reading(mut o,r,children,mut s,face,sign,ole,part,layer)? {
+        .Other(why) => { space.other.add(why); return 0 }
+        .Malformed(why) => { s.malformed.add(why); return 0 }
+        .Good => {}
     }
-    if !field_text.is_empty() { o.put("fieldText",field_text) }
+    // An operation on finite numbers can make one past the doubles.
+    if o.fields.contains(DX_PAST) { s.malformed.add("${r.kind} with a number past the doubles"); return 0 }
     space.entities.push(o.json())
     o.fields.len()
+}
+
+priv fn dx_reading(mut o: DxJson, r: DxRecord, children: [DxRecord], mut s: DxSymbols, face: f64, sign: f64,
+    ole: [u8], part: ReadPart, layer: str) -> DxReading fails { DrawingError } {
+    if r.kind == "POLYLINE" {
+        let flags = r.bits()
+        let three = (flags & 8) != 0
+        let low = std.f64.INFINITY
+        let high = -std.f64.INFINITY
+        let broken = false
+        for child in children {
+            if !s.checked_numbers && dx_broken(child) { broken = true }
+            if (child.bits() & 16) != 0 { continue }
+            let z = child.n(30)
+            low = low.min(z)
+            high = high.max(z)
+        }
+        if (flags & 80) != 0 || (!three && face == 0.0) || (three && low <= high && high-low > 1e-9) {
+            return .Other("POLYLINE in 3D")
+        }
+        if broken || (!s.checked_numbers && dx_broken(r)) { return .Malformed("POLYLINE with a number that is not finite") }
+        dx_pen(mut o,r,layer)?
+        dx_polyline(mut o,r,children,sign)?
+        return .Good
+    }
+    if r.kind == "OLE2FRAME" {
+        if dx_ole_broken(r) { return .Malformed("OLE2FRAME with a number that is not finite") }
+        dx_pen(mut o,r,layer)?
+        o.text("kind","ole-frame")
+        o.array("corners",[dx_ole_point(ole,2),dx_ole_point(ole,50)])
+        if part.geometry { read_ole(mut o,ole,part.ole_objects,part.ole_pictures) }
+        return .Good
+    }
+    if r.kind == "ACAD_TABLE" {
+        let why = dx_in_space(r,face)
+        if !why.is_empty() { return .Other(why) }
+        if !r.tabled { return .Malformed("ACAD_TABLE with no AcDbTable") }
+        if dx_broken(r) { return .Malformed("ACAD_TABLE with a number that is not finite") }
+        dx_pen(mut o,r,layer)?
+        return dx_grid(mut o,r,s)?
+    }
+    if !s.checked_numbers && dx_broken(r) { return .Malformed("${r.kind} with a number that is not finite") }
+    let why = dx_in_space(r,face)
+    if !why.is_empty() { return .Other(why) }
+    dx_pen(mut o,r,layer)?
+    if mod_kind(r.kind) {
+        if !mod_dxf(mut o,r)? { return .Malformed("${r.kind} of more than 1048576 characters of modeler text") }
+        return .Good
+    }
+    match r.kind {
+        "MTEXT" => {
+            if dx_long_paragraph(r) { return .Malformed("MTEXT of more than 1048576 characters") }
+            o.text("kind","mtext")
+            let at = r.find(101)
+            if at < r.groups.len() { dx_paragraph(mut o,r.part(0,at),r.part(at+1,r.groups.len()))? }
+            else { dx_paragraph(mut o,r,DxRecord {})? }
+            o.text("value",dx_mtext(r)?)
+            .Good
+        }
+        "WIPEOUT" | "IMAGE" => {
+            let image = dx_subclass(r,if r.kind == "IMAGE" { "AcDbRasterImage" } else { "AcDbWipeout" })
+            if image.n(30).abs() > 1e-9 || image.n(31).abs() > 1e-9 || image.n(32).abs() > 1e-9 {
+                return .Other("${r.kind} in 3D")
+            }
+            if r.kind == "WIPEOUT" { dx_wipeout(mut o,image); return .Good }
+            if !dx_image(mut o,image,s) { return .Malformed("IMAGE whose clip is past the doubles") }
+            .Good
+        }
+        "PDFUNDERLAY" => {
+            let pdf = dx_subclass(r,"AcDbUnderlayReference")
+            if dx_facing(pdf) <= 0.0 { return .Other("PDFUNDERLAY in 3D") }
+            if !dx_underlay(mut o,pdf,s) { return .Malformed("PDFUNDERLAY whose clip is past the doubles") }
+            .Good
+        }
+        "ELLIPSE" => {
+            let ellipse = dx_subclass(r,"AcDbEllipse")
+            if ellipse.n(30).abs() > 1e-9 || ellipse.n(31).abs() > 1e-9 { return .Other("ELLIPSE in 3D") }
+            if !dx_ellipse(mut o,ellipse,sign) {
+                return .Malformed("ELLIPSE with a ratio outside 0 to 1 or an axis of no length")
+            }
+            .Good
+        }
+        "HATCH" => dx_hatch(mut o,dx_subclass(r,"AcDbHatch"),sign)?
+        "MLINE" => if dx_mline(mut o,r) { .Good } else { .Other("MLINE with breaks") }
+        "MULTILEADER" => if dx_multileader(mut o,r,s)? { .Good } else { .Other("MULTILEADER in 3D") }
+        "SPLINE" => dx_spline(mut o,dx_subclass(r,"AcDbSpline"))
+        "DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
+            let kind = r.bits() & 15
+            if kind == 6 && r.n(51) != 0.0 { return .Other("DIMENSION ordinate in a turned coordinate system") }
+            if kind > 6 && kind != 9 { return .Other("DIMENSION of another kind") }
+            dx_dimension(mut o,r,s)?
+            .Good
+        }
+        _ => { dx_geometry(mut o,r,s,sign)?; .Good }
+    }
 }
 
 priv fn dx_save(mut list: Vec<str>, mut size: u64, move value: str) {
@@ -245,62 +257,28 @@ priv fn dx_save(mut list: Vec<str>, mut size: u64, move value: str) {
 }
 
 priv fn dx_metadata(mut d: DxImport, r: DxRecord, mut s: DxSymbols, table: bool) fails { DrawingError } {
-    if table {
-        match r.kind {
-            "LAYER" => { dx_save(mut d.layers,mut d.size,dx_table(r,s)?) }
-            "LTYPE" => { dx_save(mut d.lines,mut d.size,dx_table(r,s)?) }
-            "STYLE" => { if !r.raw(2).is_empty() || (r.bits() & 1) == 0 { dx_save(mut d.styles,mut d.size,dx_table(r,s)?) } }
-            "DIMSTYLE" => { dx_save(mut d.dims,mut d.size,dx_table(r,s)?) }
-            "VPORT" => {
-                if d.active.is_empty() && r.raw(2).ascii_upper_str() == "*ACTIVE" {
-                    let o = DxJson {}
-                    o.put("center",dx_view_center(r))
-                    o.num("height",r.n(40))
-                    o.num("width",r.n(40)*r.n(41,1.0))
-                    d.active = o.json()
-                }
-            }
-            _ => {}
-        }
+    if !table {
+        if r.kind == "LAYOUT" { dx_room(d.layouts.len(),"layouts")?; d.layouts.push(dx_layout(r,s)?) }
         return
     }
     match r.kind {
-        "FIELD" => {}
-        "DICTIONARY" => {
-            if !d.history.dictionaries.contains(dx_key(r.handle())) { ea_history(mut d.history,r)? }
+        "LAYER" => { dx_room(d.layers.len(),"layers")?; dx_save(mut d.layers,mut d.size,dx_table(r,s)?) }
+        "LTYPE" => { dx_room(d.lines.len(),"linetypes")?; dx_save(mut d.lines,mut d.size,dx_table(r,s)?) }
+        "STYLE" => {
+            if r.name(2)?.is_empty() && (r.bits() & 1) != 0 { return }
+            dx_room(d.styles.len(),"text styles")?
+            dx_save(mut d.styles,mut d.size,dx_table(r,s)?)
         }
-        "XRECORD" => {
-            if dx_key(dx_handle(r.owner())) == d.history.dictionary && d.history.records.contains(dx_key(r.handle())) {
-                s.malformed.add("XRECORD of a handle another has")
-            } else { ea_history(mut d.history,r)? }
+        "DIMSTYLE" => { dx_room(d.dims.len(),"dimension styles")?; dx_save(mut d.dims,mut d.size,dx_table(r,s)?) }
+        "VPORT" => {
+            if !d.active.is_empty() || std.text.upper(r.name(2)?) != "*ACTIVE" { return }
+            let o = DxJson {}
+            o.put("center",dx_view_center(r))
+            o.num("height",r.n(40))
+            o.num("width",r.n(40)*r.n(41,1.0))
+            if !o.fields.contains(DX_PAST) { d.active = o.json() }
         }
-        "SPATIAL_FILTER" => {}
-        "SORTENTSTABLE" => {
-            let h = dx_sort_owner(r)
-            if !s.names.contains("ORDER:$h") { d.objects.add(r.kind) }
-        }
-        "LAYOUT" => {
-            if d.layouts.len() >= 4096 { fail drawing_error("Too many DXF layouts") }
-            d.layouts.push(dx_layout(r,s)?)
-        }
-        "MLEADERSTYLE" | "TABLESTYLE" => {
-            // The first edit adding a leader writes its style object before
-            // Standard. The style list follows the dictionary, as images do.
-            if s.lookup("DICT",r.handle()).is_empty() { return }
-            let def = dx_definition(r,s)?
-            d.size += def.value.len()
-            if r.kind == "MLEADERSTYLE" { d.leaders.push(move def) }
-            else { d.tables.push(move def) }
-        }
-        "IMAGEDEF" | "PDFDEFINITION" => {
-            let handle = dx_key(r.handle())
-            if handle.is_empty() || !d.definitions.insert("${r.kind}:$handle") { return }
-            let def = dx_definition(r,s)?
-            d.size += def.value.len()
-            if r.kind == "IMAGEDEF" { d.images.push(move def) }
-            else { d.pdfs.push(move def) }
-        }
-        _ => { if !dx_housekeeping(r.kind) { d.objects.add(r.kind) } }
+        _ => {}
     }
 }
 
@@ -308,48 +286,50 @@ priv fn dx_metadata(mut d: DxImport, r: DxRecord, mut s: DxSymbols, table: bool)
 // set of encodings and can skip unrecognised codes during discovery.
 priv fn dx_legacy(input: [u8]) -> bool fails { DrawingError } {
     let probe = DxScan { legacy:true }
-    let first = probe.next(input)?
+    let _ = probe.next(input)?
     if probe.section != "HEADER" { return false }
-    let s = DxSymbols {}
-    s.variables(first)?
-    let page = dx_page(s.version,s.codepage)
-    if page != 0 && !s.codepage.is_empty() && s.codepage.ascii_upper_str() != "ANSI_1252" {
+    let header = dx_header_encoding(input)?
+    let page = dx_page(header.version,header.page)
+    let codepage = header.page ?? ""
+    if page != 0 && !codepage.is_empty() && codepage.ascii_upper_str() != "ANSI_1252" {
         fail drawing_error("Unsupported DXF edit code page")
     }
     page == 1252
 }
 
-priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page: u64 = 0) fails { DrawingError } {
-    let scan = DxScan { legacy:s.legacy, indexing:reading }
+priv fn dx_index_file(input: [u8], legacy: bool) fails { DrawingError } {
+    let scan = DxScan { legacy }
     let header = false
-    // When every drawing number was finite in the index, the geometry
-    // pass need not parse them all again to classify malformed entities.
-    let checked = reading
+    let in_table = false
+    let in_block = false
+    let children = ""
     while !scan.eof {
-        let r = dx_scan_record(mut scan,input,reading,page)?
+        let r = scan.next(input)?
         if r.kind == "SECTION" && scan.section != "HEADER" && scan.section != "CLASSES" && scan.section != "TABLES" &&
             scan.section != "BLOCKS" && scan.section != "ENTITIES" && scan.section != "OBJECTS" &&
             scan.section != "THUMBNAILIMAGE" && scan.section != "ACDSDATA" {
             fail drawing_error("Unsupported DXF section ${scan.section}")
         }
+        // An edit writes records back by their place, so each must be where it belongs.
+        if r.kind == "TABLE" || r.kind == "ENDTAB" {
+            if (r.kind == "TABLE") == in_table { fail drawing_error("Unexpected DXF ${r.kind}") }
+            in_table = !in_table
+        }
+        if r.kind == "BLOCK" || r.kind == "ENDBLK" {
+            if scan.section != "BLOCKS" || (r.kind == "BLOCK") == in_block { fail drawing_error("Unexpected DXF ${r.kind}") }
+            in_block = !in_block
+        } else if scan.section == "BLOCKS" && r.kind != "SECTION" && !in_block { fail drawing_error("DXF record outside BLOCK") }
+        if r.kind == "ENDSEC" && (in_table || in_block) { fail drawing_error("DXF section ends inside a table or block") }
+        if !children.is_empty() {
+            if r.kind == "SEQEND" { children = "" }
+            else if r.kind != children { fail drawing_error("Missing DXF SEQEND") }
+        } else if r.kind == "ATTRIB" || r.kind == "VERTEX" || r.kind == "SEQEND" { fail drawing_error("Unowned DXF ${r.kind}") }
+        else if r.kind == "POLYLINE" { children = "VERTEX" }
+        else if r.kind == "INSERT" && r.n(66) == 1.0 { children = "ATTRIB" }
         if r.kind == "SECTION" && scan.section == "HEADER" {
-            // Only the first header sets the decoding of the byte stream.
-            if header && reading { continue }
             if header || scan.sections != 1 { fail drawing_error("Expected one initial DXF HEADER") }
             header = true
-            s.variables(r)?
-        } else if scan.section == "TABLES" {
-            if r.kind == "STYLE" || r.kind == "LTYPE" || r.kind == "BLOCK_RECORD" || r.kind == "LAYER" { s.record(r)? }
-        } else if scan.section == "OBJECTS" || (scan.section == "BLOCKS" && r.kind == "ATTDEF") {
-            s.record(r)?
-        } else if (scan.section == "BLOCKS" || scan.section == "ENTITIES") &&
-            (r.kind == "IMAGE" || r.kind == "PDFUNDERLAY") {
-            s.uses.add(dx_key(r.handle(340)))
         }
-        let drawing = reading && (scan.section == "BLOCKS" || scan.section == "ENTITIES")
-        // A finite angle may exceed the range of doubles in degrees.
-        // Only its measurement is omitted. Keep the edit scan strict.
-        let angular = drawing && r.kind == "DIMENSION" && ((r.bits() & 15) == 2 || (r.bits() & 15) == 5)
         let frame = false
         for p in r.groups {
             let c = p.code
@@ -360,30 +340,18 @@ priv fn dx_index_file(input: [u8], mut s: DxSymbols, reading: bool = false, page
                 if c == 1001 { frame = false }
                 if frame && (c == 10 || c == 20 || c == 30 || c == 11 || c == 21 || c == 31) { continue }
             }
-            if reading && r.kind == "FIELD" && c == 91 { continue }
-            if drawing && r.kind == "MULTILEADER" && c >= 90 && c <= 93 { continue }
-            if drawing && r.kind == "HATCH" && ((c >= 70 && c <= 79) || (c >= 91 && c <= 97)) &&
-                dx_optional_number(p.value).is_none() { checked = false; continue }
             if dx_integer(c) && !p.value.is_empty() {
                 let _ = std.num.parse_i64(p.value.trim_view()) ?? fail drawing_error("Invalid DXF integer in group $c")
             }
             if dx_double(c) {
                 if p.value.len() > 128 { fail drawing_error("DXF numeric field too long") }
-                let .Some(n) = dx_optional_number(p.value) else {
-                    if drawing && (dx_recoverable(r) || r.kind == "VERTEX") { checked = false; continue }
-                    fail drawing_error("Invalid DXF number in group $c")
-                }
-                if (drawing && r.kind == "MTEXT" && c == 50) || (angular && c == 42) { continue }
-                // The underlay decoder checks each scaled clip point before emitting it.
-                if drawing && r.kind == "PDFUNDERLAY" && (c == 41 || c == 42) { continue }
+                let n = dx_optional_number(p.value) ?? fail drawing_error("Invalid DXF number in group $c")
                 if n.abs() >= 1e100 || ((c == 50 || c == 51) && n.abs() > 1e6) {
-                    if drawing && dx_past_doubles(r) { checked = false; break }
                     fail drawing_error("DXF number outside supported range")
                 }
             }
         }
     }
-    s.checked_numbers = checked
 }
 
 priv fn dx_picture(name: str) -> bool {
@@ -394,253 +362,161 @@ priv fn dx_picture(name: str) -> bool {
     true
 }
 
-priv fn dx_read_file(input: [u8], mut d: DxImport, mut s: DxSymbols, reading: bool = false, page: u64 = 0) fails { DrawingError } {
-    let scan = DxScan { legacy:s.legacy }
-    d.fields.chars = s.fields.chars
-    let block_name = ""
-    let room = ReadRoom {}
-    let asked = false
-    let in_table = false
-    let _ = dx_index(mut d,"*MODEL_SPACE")?
-    let in_block = false
-    let skip = false
-    let target: u64 = 0
-    let info = DxJson {}
-    let block = DxSpace {}
-    while !scan.eof {
-        let r = dx_scan_record(mut scan,input,reading,page)?
-        if scan.section == "TABLES" {
-            if r.kind == "TABLE" {
-                if in_table { fail drawing_error("Nested DXF TABLE") }
-                in_table = true
-            } else if r.kind == "ENDTAB" {
-                if !in_table { fail drawing_error("Unexpected DXF ENDTAB") }
-                in_table = false
-            }
-        }
-        if r.kind == "ENDSEC" && in_table { fail drawing_error("DXF TABLE is missing ENDTAB") }
-        if r.kind == "ENDSEC" && in_block { fail drawing_error("DXF BLOCK is missing ENDBLK") }
-        if r.kind == "SECTION" || r.kind == "ENDSEC" || r.kind == "EOF" { continue }
-        if scan.section.is_empty() || scan.section == "HEADER" { s.malformed.add(r.kind); continue }
-        if scan.section == "TABLES" || scan.section == "OBJECTS" {
-            dx_metadata(mut d,r,mut s,scan.section == "TABLES")?
-            if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF metadata exceeds output limit") }
-            continue
-        }
-        if scan.section != "BLOCKS" && scan.section != "ENTITIES" { continue }
-        if r.kind == "BLOCK" {
-            if in_block || scan.section != "BLOCKS" { fail drawing_error("Unexpected DXF BLOCK") }
-            in_block = true
-            let name = r.name(2,r.raw(3))?
-            block_name = name.clone()
-            let owner = r.owner()
-            let handle = dx_handle(owner)
-            asked = d.part.own.contains(dx_key(handle))
-            let upper = name.ascii_upper_str()
-            let flags = r.bits()
-            target = 4096
-            info = DxJson {}
-            block = DxSpace {}
-            info.optional("handle",owner)
-            info.text("name",name)
-            if upper == "*MODEL_SPACE" || upper.starts_with("*PAPER_SPACE") {
-                target = dx_index(mut d,upper)?
-            } else if (flags & 4) != 0 {
-                info.text("path",r.name(1)?)
-                info.flag("overlay",(flags & 8) != 0)
-                let count: u64 = 0
-                for p in r.groups { if p.code == 1 { count += 1 } }
-                if count > 1 { info.num("paths",count.to_f64()) }
-                d.xrefs.push(info.json())
-                skip = true
-            } else if !d.geometry && dx_picture(upper) { skip = true }
-            else {
-                info.put("base",r.xy(10))
-                info.optional("stateOf",s.lookup("STATE",handle))
-                info.flag("anonymous",(flags & 1) != 0 || name.starts_with("*"))
-            }
-            continue
-        }
-        if r.kind == "ENDBLK" {
-            if !in_block { fail drawing_error("Unexpected DXF ENDBLK") }
-            if !skip && target == 4096 {
-                dx_draw_order(mut info,s,block_name,block.entities)?
-                info.array("entities",block.entities)
-                info.array("attributeDefinitions",block.definitions)
-                info.put("other",block.other.json())
-                d.blocks.push(info.json())
-            }
-            in_block = false
-            skip = false
-            continue
-        }
-        if scan.section == "BLOCKS" && !in_block { fail drawing_error("DXF record outside BLOCK") }
-        let ole: Vec<u8> = if r.kind == "OLE2FRAME" { dx_ole_data(r) } else { [] }
-        if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) { d.unknown.add(r.kind) }
-        if skip { continue }
-        if !in_block {
-            // Validate before stripping leading zeroes. An overlong
-            // owner cannot put a marked entity on somebody else's sheet.
-            let owner = s.lookup("BLOCK_RECORD",dx_handle(r.owner())).ascii_upper_str()
-            target = if owner.starts_with("*PAPER_SPACE") { dx_index(mut d,owner)? }
-                else if r.n(67) == 1.0 { dx_index(mut d,"*PAPER_SPACE")? }
-                else { 0 }
-        }
-        let children: Vec<DxRecord> = []
-        if r.kind == "POLYLINE" || (r.kind == "INSERT" && r.n(66) == 1.0) {
-            let poly = r.kind == "POLYLINE"
-            while true {
-                let child = dx_scan_record(mut scan,input,reading,page)?
-                if child.kind == "SEQEND" { break }
-                if child.kind != (if poly { "VERTEX" } else { "ATTRIB" }) { fail drawing_error("Missing DXF SEQEND after ${r.kind}") }
-                if children.len() >= (if poly { 100000 } else { 1000 }) { fail drawing_error("Too many DXF sequence children") }
-                children.push(move child)
-            }
-        } else if r.kind == "ATTRIB" || r.kind == "VERTEX" || r.kind == "SEQEND" {
-            fail drawing_error("Unowned DXF ${r.kind}")
-        }
-        let field_text = dx_fields(mut d,s,r,target,block_name)?
-        if target == 4096 {
-            let entities = block.entities.len()
-            let defs = block.definitions.len()
-            d.size += dx_entity(mut block,r,children,mut s,d.geometry,true,false,field_text,ole,d.part)?
-            if block.entities.len() > entities {
-                let doc = read_json(block.entities[entities])?
-                if !room.take(read_entity_cost(doc.root()),asked) {
-                    let _ = block.entities.pop() ?? ""
-                    block.other.add("past the limit")
-                }
-            } else if block.definitions.len() > defs {
-                let doc = read_json(block.definitions[defs])?
-                if !room.take(read_definition_cost(doc.root()),asked) {
-                    let _ = block.definitions.pop() ?? ""
-                    block.other.add("past the limit")
-                }
-            }
-        } else {
-            d.size += dx_entity(mut d.spaces[target],r,children,mut s,d.geometry,false,target != 0,field_text,ole,d.part)?
-            // Defer the shared geometry budget until the selected windows are known.
-            if !d.spaces[target].entities.is_empty() {
-                let value = d.spaces[target].entities.pop() ?? fail drawing_error("Missing DXF entity")
-                let cost = if d.part.active { 0u8 } else { dx_fixed_cost(r) }
-                d.order.push(DxQueued { target, value:move value, cost })
-            } else if !d.spaces[target].unread.is_empty() {
-                let value = d.spaces[target].unread.pop() ?? fail drawing_error("Missing unread DXF entity")
-                d.order.push(DxQueued { target, value:move value, unread:true })
-            }
-        }
-        if d.size > DX_OUTPUT_LIMIT { fail drawing_error("DXF geometry exceeds output limit") }
-    }
+/// A variable the root's dictionary names: its number, where it has one.
+priv fn dx_variable(s: DxSymbols, handle: str) -> Option<f64> {
+    if handle.is_empty() { return .None }
+    let value = s.found("VAR",handle) ?? return .None
+    let n = dx_js(value)
+    if n.is_finite() { .Some(n) } else { .None }
 }
 
-priv fn dx_finish(input: [u8], mut d: DxImport, mut s: DxSymbols, decoded: bool = false) -> str fails { DrawingError } {
+priv fn dx_finish(size: u64, sha: [u8;32], mut d: DxImport, mut s: DxSymbols, encoding: str) -> str fails { DrawingError } {
     let o = DxJson {}
     o.num("format",1.0)
-    o.text("sha256",std.enc.hex_str_in(std.crypto.sha256(input),.Lower))
-    o.num("bytes",input.len().to_f64())
-    o.optional("version",s.version)
-    o.optional("codepage",s.codepage)
-    o.text("encoding",if decoded { "utf-8" } else { dx_encoding(dx_page(s.version,s.codepage)) })
+    o.text("sha256",std.enc.hex_str_in(sha,.Lower))
+    o.num("bytes",size.to_f64())
+    if s.version is .Some(version) { o.text("version",version) }
+    if s.codepage is .Some(codepage) { o.text("codepage",codepage) }
+    o.text("encoding",encoding)
     o.text("fileFormat","dxf")
-    let frame = s.lookup("VAR",s.handles.get_cloned("DICT:WIPEOUTFRAME") ?? "")
-    if dx_optional_number(frame) is .Some(n) {
-        if n == n.trunc() { s.header.num("wipeoutFrame",n) }
+    if dx_variable(s,s.named.wipeout_frame) is .Some(n) { if n == n.trunc() { s.header.num("wipeoutFrame",n) } }
+    if dx_variable(s,s.named.pdf_frame) is .Some(n) {
+        if n == 0.0 { o.flag("underlayFrame",false) }
+        if n == 2.0 { o.text("underlayFrame","screen") }
     }
-    let pdf = s.lookup("VAR",s.handles.get_cloned("DICT:PDFFRAME") ?? "")
-    if pdf == "0" { o.flag("underlayFrame",false) }
-    if pdf == "2" { o.text("underlayFrame","screen") }
     o.put("header",s.header.json())
     o.array("layers",d.layers)
     o.array("linetypes",d.lines)
     o.array("textStyles",d.styles)
     o.array("dimensionStyles",d.dims)
-    o.array("leaderStyles",dx_definitions(mut d.leaders))
-    o.array("tableStyles",dx_definitions(mut d.tables))
+    o.array("leaderStyles",dx_leader_styles(s))
+    o.array("tableStyles",dx_table_styles(s)?)
     o.array("blocks",d.blocks)
     o.array("xrefs",d.xrefs)
-    o.array("images",dx_definitions(mut d.images))
-    o.array("underlays",dx_definitions(mut d.pdfs))
-    dx_finish_fields(mut o,mut d.fields,s.fields)
-    o.put("edits",ea_edits(d.history)?)
+    o.array("images",dx_definitions(s,"IMAGEDEF")?)
+    o.array("underlays",dx_definitions(s,"PDFDEFINITION")?)
+    o.array("edits",dx_edits(s))
+    // A file before R2000 has one paper space and no LAYOUT.
     if d.layouts.is_empty() && d.index.contains("*PAPER_SPACE") {
         let info = DxJson {}
         info.num("plotRotation",0.0)
         d.layouts.push(DxLayout { info: move info,name:"Layout1",tab:1.0,space:"*PAPER_SPACE" })
     }
-    if s.paper { d.active = "" }
     // A paper space belongs to its first LAYOUT in file order. Tab order
     // only changes where that layout appears in the result.
-    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let opens = ""
     for layout in mut d.layouts {
-        if layout.space == "*MODEL_SPACE" || !d.index.contains(layout.space) { continue }
-        layout.shared = seen.contains(layout.space)
-        if !layout.shared { seen.insert(layout.space.clone(),true) }
+        let first = seen.insert(layout.space.clone())
+        layout.shared = !first && d.index.contains(layout.space)
+        if first && layout.space == "*PAPER_SPACE" { opens = layout.name.clone() }
+    }
+    if s.paper {
+        d.active = ""
+        if d.index.get_cloned("*PAPER_SPACE") is .Some(id) {
+            if seen.contains("*PAPER_SPACE") && !d.spaces[id].sheet.fields.is_empty() && !d.spaces[id].sheet.fields.contains(DX_PAST) {
+                d.spaces[id].sheet.text("layout",opens)
+                d.active = d.spaces[id].sheet.json()
+            }
+        }
     }
     d.layouts.sort_by() { a,b => if a.tab < b.tab { .Less } else if a.tab > b.tab { .Greater } else { .Equal } }
-    if d.geometry { dx_select(mut d)? }
+    if d.geometry { dx_select(mut d,s)? }
+    o.array("fields",d.fields.output)
+    o.put("otherFields",d.fields.other.json())
     d.part.describe(mut o)
+    let none = DxSpace {}
     let model = DxJson {}
-    dx_space_json(mut model,d.spaces[0],d.geometry,false)
-    if d.geometry { dx_draw_order(mut model,s,"*MODEL_SPACE",d.spaces[0].entities)? }
+    if d.index.get_cloned("*MODEL_SPACE") is .Some(id) {
+        dx_space_json(mut model,d.spaces[id],d.geometry,false)
+        if d.geometry { dx_draw_order(mut model,s,"*MODEL_SPACE",d.spaces[id].entities)? }
+    } else { dx_space_json(mut model,none,d.geometry,false); if d.geometry { dx_draw_order(mut model,s,"*MODEL_SPACE",[])? } }
     o.put("model",model.json())
     let layouts: Vec<str> = []
     for layout in mut d.layouts {
-        if layout.space == "*MODEL_SPACE" || layout.name.ascii_upper_str() == "MODEL" { continue }
+        if layout.space == "*MODEL_SPACE" || std.text.upper(layout.name) == "MODEL" { continue }
         let layout_name = layout.name.clone()
         let tab = layout.tab
         layout.info.text("name",layout_name)
         layout.info.num("tab",tab)
-        let id = d.index.get_cloned(layout.space) ?? 0
-        let drawn = d.geometry && (!d.part.active || d.spaces[id].selected ||
-            (id == 0 && d.part.kept.contains(author_record_key("layouts",layout.name))))
-        if id == 0 || layout.shared {
-            if id != 0 { s.malformed.add("LAYOUT of a paper space another layout has") }
-            dx_space_json(mut layout.info,DxSpace {},drawn,true)
-        } else {
+        if layout.shared { s.malformed.add("LAYOUT of a paper space another layout has") }
+        let drawn = d.geometry && (!d.part.active || d.papers_kept.contains(layout.space))
+        let id = d.index.get_cloned(layout.space) ?? DX_NO_SPACE
+        if id == DX_NO_SPACE || layout.shared { dx_space_json(mut layout.info,none,drawn,true) }
+        else {
             dx_space_json(mut layout.info,d.spaces[id],drawn,true)
-            if drawn {
-                let space = layout.space.clone()
-                dx_draw_order(mut layout.info,s,space,d.spaces[id].entities)?
-            }
-            if s.paper && layout.space == "*PAPER_SPACE" && !d.spaces[id].sheet.fields.is_empty() {
-                d.spaces[id].sheet.text("layout",layout.name)
-                d.active = d.spaces[id].sheet.json()
-            }
+            if drawn { dx_draw_order(mut layout.info,s,layout.space.clone(),d.spaces[id].entities)? }
         }
         layouts.push(layout.info.json())
     }
-    for _ in seen.len()+1..d.spaces.len() { s.malformed.add("paper space with no layout") }
+    for name in d.index.keys_cloned() {
+        if name != "*MODEL_SPACE" && !seen.contains(name) { s.malformed.add("paper space with no layout") }
+    }
     o.array("layouts",layouts)
     if !d.active.is_empty() { o.put("opensAt",d.active) }
     let unread = DxJson {}
     unread.put("entities",d.unknown.json())
-    unread.put("objects",d.objects.json())
+    unread.put("objects",s.objects.json())
     unread.put("malformed",s.malformed.json())
     o.put("unread",unread.json())
-    if o.fields.len()+2 > DX_OUTPUT_LIMIT { fail drawing_error("DXF import exceeds output limit") }
+    if o.fields.len()+2 > DX_OUTPUT_LIMIT { fail drawing_error("The read of the DXF is too large") }
     o.json()
 }
 
-priv fn dx_import_part(input: [u8], move part: ReadPart, decoded: bool = false) -> str fails { DrawingError } {
-    if input.is_empty() || input.len() > DX_INPUT_LIMIT { fail drawing_error("Expected DXF input of 1 to 16777216 bytes") }
-    if decoded && !std.bytes.is_valid_utf8(input) { fail drawing_error("Expected UTF-8 DXF text") }
-    let (version,codepage) = dx_header_encoding(input)?
+priv const DX_BINARY: str = "AutoCAD Binary DXF"
+
+/// How a read that came as a stream was fed. The header is looked for in the
+/// first pieces only, and a producer may write over a piece it has given while
+/// the reader waits for the end of the header.
+@derive(Copy)
+priv struct DxFed {
+    // The bytes the header was looked for in, or none for all of them.
+    header: u64 = 0
+    // The length of a copy of them as they were given, before the file.
+    given: u64 = 0
+}
+
+priv fn dx_import_part(input: [u8], move part: ReadPart, decoded: bool = false, fed: DxFed = DxFed {}) -> str fails { DrawingError } {
+    if input.len() > DX_INPUT_LIMIT { fail drawing_error("The DXF is larger than $DX_INPUT_LIMIT bytes") }
+    if fed.given > input.len() || fed.header > input.len() { fail drawing_error("Expected the length of a stream's header") }
+    let file = input[fed.given..]
+    let given = if fed.given == 0 { input } else { input[0..fed.given] }
+    if std.bytes.starts_with(given,DX_BINARY) { fail dx_binary() }
+    let header = dx_header_encoding(if fed.header == 0 { given } else { input[0..fed.header] })?
+    let version = std.mem.take(mut header.version)
+    let codepage = std.mem.take(mut header.page)
     let page = if decoded { 0u64 } else { dx_page(version,codepage) }
     let s = DxSymbols { legacy:page == 1252 || page == 1 }
-    dx_index_file(input,mut s,true,page)?
+    let fields = dx_index_all(file,mut s,part.geometry,part.field_text,page)?
     s.version = move version
     s.codepage = move codepage
-    let d = DxImport { geometry:part.geometry, part:move part }
-    dx_read_file(input,mut d,mut s,true,page)?
-    dx_finish(input,mut d,mut s,decoded)?
+    let papers = if part.active { dx_papers(part,s)? } else { std.BTreeSet<str>.new() }
+    let d = DxImport { geometry:part.geometry, papers_kept:move papers, part:move part, fields:move fields }
+    dx_read_all(file,mut d,mut s,page)?
+    let sha = if fed.given == 0 { std.crypto.sha256(input) } else {
+        let hash = std.crypto.Sha256.new()
+        hash.update(given)
+        hash.update(file[if fed.given < file.len() { fed.given } else { file.len() }..])
+        hash.finish()
+    }
+    dx_finish(file.len(),sha,mut d,mut s,if decoded { "utf-8" } else { dx_encoding(page) })?
+}
+
+priv fn dx_binary() -> DrawingError {
+    drawing_error("This is a binary DXF, which tsdraft does not read. Save it as an ASCII DXF")
 }
 
 priv fn dx_import(input: [u8], geometry: bool) -> str fails { DrawingError } {
     dx_import_part(input, ReadPart { geometry })?
 }
 
+priv fn dx_import_held(input: [u8], options: std.json.Doc, decoded: bool) -> str fails { DrawingError } {
+    let fed = DxFed { header:cad_num(options.root(),"header").to_u64(), given:cad_num(options.root(),"given").to_u64() }
+    dx_import_part(input,read_options_held(options.root())?,decoded,fed)?
+}
+
 pub fn import_dxf_with(input: [u8], options: std.json.Doc) -> str fails { DrawingError } {
-    dx_import_part(input,read_options(options.root())?)?
+    dx_import_held(input,options,false)?
 }
 
 pub fn import_dxf(input: [u8]) -> str fails { DrawingError } { dx_import(input,false)? }
@@ -648,7 +524,8 @@ pub fn import_dxf_geometry(input: [u8]) -> str fails { DrawingError } { dx_impor
 
 priv fn dx_result(input: [u8], mut out: [u8], geometry: bool) -> u32 {
     if out.len() < 4 { return 0 }
-    let json = dx_import(input,geometry) ?? return 0
+    // What a read refuses starts with a mark no JSON does, for the host to throw.
+    let json = dx_import(input,geometry) catch { DrawingError { message } => "!$message" }
     if out.len() < json.len() {
         std.bytes.store_u32_le_slice(mut out,0,json.len().to_u32())
         return 4
@@ -677,17 +554,18 @@ test "DXF import distinguishes census, geometry and malformed input" {
     assert std.bytes.load_u32_le(out,0) == full.len().to_u32()
     assert import_dxf_geometry_into(input,mut out) == full.len().to_u32()
     assert std.bytes.eq(out[0..full.len()],full)
-    assert import_dxf_into(b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n",mut out) == 0
-    assert import_dxf_into(b"0\nSECTION\n2\nENTITIES\n0\nPOLYLINE\n0\nENDSEC\n0\nEOF\n",mut out) == 0
+    let size = import_dxf_into(b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n",mut out).to_u64()
+    assert std.bytes.eq(out[0..size],"!The file ends after group code \"10\", with no value")
+    let open = import_dxf(b"0\nSECTION\n2\nENTITIES\n0\nPOLYLINE\n0\nENDSEC\n0\nEOF\n") ?? ""
+    assert open.contains("\"POLYLINE\":1")
 }
 
 test "DXF import recovery does not relax the edit scanner" {
     let broken = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\nNaN\n0\nENDSEC\n0\nEOF\n"
     let read = import_dxf_geometry(broken) ?? ""
     assert read.contains("\"LINE with a number that is not finite\":1")
-    let s = DxSymbols {}
     let refused = false
-    dx_index_file(broken,mut s) catch { DrawingError { .. } => { refused = true } }
+    dx_index_file(broken,false) catch { DrawingError { .. } => { refused = true } }
     assert refused
     let legacy = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\nANSI_932\n0\nENDSEC\n0\nEOF\n"
     let snapshot = import_dxf(legacy) ?? ""
