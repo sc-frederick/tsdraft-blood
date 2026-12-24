@@ -83,8 +83,8 @@ blood build tsdraft.reference.repeat.main --dev -o dist/repeat
 sh reference/programs.sh                 # builds the other programs into dist/
 dist/repeat dist                         # every file, or add 1/4 for a share
 dist/repeat dist inspect 12              # one run, keeping its folder to look at
-dist/repeat dist inspect 12 --accept     # take what Blood gives now as the wanted output
-dist/repeat dist inspect 12 --drop       # remove the run
+dist/repeat dist --accept "why" inspect 12   # take what Blood gives now as the wanted output
+dist/repeat dist --drop "why" inspect 12     # remove the run
 ```
 
 An input that several files of runs use is once in `shared/`, named by its SHA-256.
@@ -110,6 +110,9 @@ builder record gains a field. A new builder call goes in `replay_op` in `library
 
 Cases of our own, for what the library's tests leave out, are written the same way in
 `library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
+
+`data/library/declined-builder/` holds 1,193 requests that the old bridge declined, with odd numbers after them.
+They were recorded the same way from a script that read the saved calls, which isn't kept.
 
 ## Storage
 
