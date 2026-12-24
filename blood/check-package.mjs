@@ -113,7 +113,10 @@ try {
     "plan.ts",
     `import "./trace.mjs";
 import { createDrawing, type Drawing } from "tsdraft";
-const drawing: Drawing = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]).build();
+const d = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]);
+// TypeScript answers a small drawing, so that Blood doesn't load for it.
+for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
+const drawing: Drawing = d.build();
 export default drawing;
 `,
   );
@@ -377,6 +380,13 @@ export { createSession, toPNG, fromBytes, dxf };
     "dxf_read",
     "read_container",
     "pdf",
+  ]) {
+    assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
+  }
+
+  // The library and the command answer small questions themselves. See owners.md.
+  for (const name of [
+    "measure",
     "brief",
     "cli_plan",
     "cli_fonts",
@@ -385,11 +395,8 @@ export { createSession, toPNG, fromBytes, dxf };
     "coverage",
     "sheet_preview",
   ]) {
-    assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
+    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
   }
-
-  // The library answers small questions itself. See owners.md.
-  assert.ok(!reached.has("tsdraft_measure"), "A small call went to Blood");
 
   write("calls", "");
 
@@ -411,7 +418,14 @@ export { createSession, toPNG, fromBytes, dxf };
 
   const guide = execFileSync(process.execPath, [cli, "docs", "guide"], traced);
   assert.equal(guide, readFileSync(join(root, "docs/guide.md"), "utf8"));
-  assert.equal(read("calls"), "", "docs made no call to Blood");
+  write(
+    "small.ts",
+    `import { createDrawing } from "tsdraft";
+export default createDrawing().line([0, 0], [3, 4]).build();
+`,
+  );
+  assert.equal(render("small.ts", "--dxf", "small.dxf").ok, true);
+  assert.equal(read("calls"), "", "docs and a small drawing made no call to Blood");
   write("calls", "");
 
   const state = render("plan.ts", "--dxf", "plan.dxf");
@@ -426,7 +440,10 @@ export { createSession, toPNG, fromBytes, dxf };
     "sheet.ts",
     `import { createDrawing } from "tsdraft";
 const sheet = createDrawing();
-sheet.layout("A", { paper: "ANSI A" }, () => sheet.rect([1, 1], 3, 2));
+sheet.layout("A", { paper: "ANSI A" }, () => {
+  sheet.rect([1, 1], 3, 2);
+  for (let i = 0; i < 500; i++) sheet.line([i / 100, 5], [i / 100, 6]);
+});
 export default sheet.build();
 `,
   );
