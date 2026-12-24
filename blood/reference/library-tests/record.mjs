@@ -151,6 +151,41 @@ function unproxied(value, wrapFn) {
   return real(value);
 }
 
+// An inspection asks its caller which texts and leaders concern it, and which text is a leader's
+// note. What the test answered is kept: the entities it picked, and each leader's note.
+function asked(name, args, mine) {
+  const at = { "inspect.inspectWithin": 3, "inspect.inspectTextConcerning": 2 }[name];
+  if (at === undefined || typeof args[at] !== "function") return args;
+  const [picks, notes] = [new Map(), new Map()];
+  mine.picks = [];
+  const given = [...args];
+  given[at] = (layout, place) => {
+    const yes = args[at](layout, place);
+    const pick = [layout ?? "", place.entity, place.attribute ?? ""];
+    if (yes && !picks.has(String(pick))) {
+      picks.set(String(pick), pick);
+      mine.picks.push(pick);
+    }
+    return yes;
+  };
+  const noteOf = args[at + 1]?.noteOf;
+  if (noteOf) {
+    mine.notesOf = [];
+    given[at + 1] = {
+      ...args[at + 1],
+      noteOf(layout, leader) {
+        const note = noteOf(layout, leader);
+        if (note && !notes.has(leader.entity)) {
+          notes.set(leader.entity, true);
+          mine.notesOf.push([leader.entity, note.entity]);
+        }
+        return note;
+      },
+    };
+  }
+  return given;
+}
+
 function step(name, owner, args, run) {
   // A call from inside the library, or outside any test, is not the test's own.
   if (!steps || depth > 0 || name.startsWith("guards.")) return run(args);
@@ -168,8 +203,8 @@ function step(name, owner, args, run) {
   if (limit) mine.ms = limit;
   const list = steps;
   list.push(mine);
-  const callbacks = args.map((a) =>
-    unproxied(a, (fn) =>
+  const callbacks = asked(name, args, mine).map((a) =>
+    unproxied(a, mine.picks ? undefined : (fn) =>
       function (...given) {
         const saved = [steps, depth];
         const body = (mine.body ??= []);
