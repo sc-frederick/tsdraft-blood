@@ -23,8 +23,8 @@ need no CAD program, no account and no upload.
 
 [Install tsdraft](blood/README.md#install), then [connect your agent](#agents) or draw by hand.
 
-[![CI](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/ci.yml/badge.svg?branch=blood)](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/ci.yml)
-[![License](https://img.shields.io/npm/l/tsdraft?color=1aafc8)](LICENSE)
+[![CI](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/all-blood.yml/badge.svg?branch=experiment/all-blood)](https://github.com/sc-frederick/tsdraft-blood/actions/workflows/all-blood.yml)
+[![License](https://img.shields.io/badge/license-MIT-1aafc8)](LICENSE)
 
 <a href="https://github.com/Surfside-Software/tsdraft/tree/main/examples">
   <picture>
@@ -178,8 +178,8 @@ and start the server with `--no-execute` for a client you don't trust.
 | [`examples/`](examples)        | Drawings to read and render                                                       |
 | [`plugins/`](plugins/tsdraft)  | The plugin for Claude Code and Codex                                              |
 
-[PORT.md](PORT.md) says what is left of the TypeScript and when it goes. To change something, read
-[CONTRIBUTING.md](CONTRIBUTING.md).
+To change something, read [CONTRIBUTING.md](CONTRIBUTING.md). [PORT.md](PORT.md) has the rules the move
+from TypeScript followed.
 
 ## License
 

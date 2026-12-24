@@ -9,11 +9,10 @@ other work. Never push to them, merge into them or edit them.
 A person or agent with only the Blood toolchain can write a drawing in Blood, render it, preview it,
 plot it, export DXF and DWG, and read and edit existing files. Output matches tsdraft 0.9.1.
 
-At the end the branch has no `.ts`, `.mjs` or `.js` file, no `package.json`, lockfile or tsconfig, and
-no step that needs Node. The one exception is script inside the preview page, because browsers run
-nothing else. Keep it small. Outside `.repos/`, this must print nothing:
-
-    git ls-files | grep -E '\.(ts|mts|mjs|cjs|js|jsx|tsx)$|package\.json|pnpm|tsconfig'
+The branch has no `.ts`, `.mjs` or `.js` file, no `package.json`, lockfile or tsconfig, and no step
+that needs Node. Commit `08694c6e` deleted the last of them, and `.github/no-scripts.sh` fails in CI if
+one comes back outside `.repos/`. The one exception is script inside the preview page, because browsers
+run nothing else. Keep it small.
 
 This is one half of a comparison, so honest results matter as much as finishing. If something can't
 be done well in Blood, say so with the evidence.
@@ -72,14 +71,13 @@ safety, lost work, broken files or drawing output still get ported.
 | 1 reference | `blood/reference/`, the Blood test harness, CI, the scoreboard, final removal of `src/` and `cli/` |
 | 2 drawing-tests | Library tests about making, checking, drawing and plotting |
 | 3 reading-tests | Library tests about reading, editing and writing DXF and DWG |
-| 4 builder | `DrawingBuilder`: every method and option of `src/drawing.ts`, errors with file and line, the shorter form |
+| 4 builder | `DrawingBuilder`: every method and option of TypeScript's `src/drawing.ts`, errors with file and line, the shorter form |
 | 5 command | `render`, `dev`, `shows`, `write`, loading `.blood` files, project files, the read cache |
 | 6 agents | `mcp`, `docs`, `feedback`, `export`, all guides, skills and plugins, rewritten for Blood |
 | 7 examples | Everything in `examples/`, written by hand in Blood as a user would |
 | 8 tools | PNG output, fonts, images, generators, build and check scripts, install and packaging |
 
 Work in your own area. For a change in another's area, keep it small and say so in the commit.
-Delete a TypeScript or JavaScript file when the thing that replaces it passes and nothing left uses it.
 
 ## Working rules
 

@@ -155,7 +155,7 @@ Also dropped:
   Blood reads DXF and DWG files itself and compiles `.blood` files. `--reader` is refused in those words.
 - npm's flags about TypeScript, and `--brief`. The report of what changed is what a render prints now, and
   `--json` gives the full one.
-- The 13 `check-*.mjs` still in `blood/`. Each compared the command with npm's or raced it from Node:
+- The last 13 `check-*.mjs`. Each compared the command with npm's or raced it from Node:
 
 | Script | What replaces it |
 | --- | --- |

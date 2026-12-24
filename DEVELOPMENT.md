@@ -4,8 +4,10 @@ Everything is Blood and lives in `blood/`. [Build and verify](blood/README.md#bu
 the commands. [AGENTS.md](AGENTS.md) and [the rules for tsdraft](docs/agents/README.md) say what a
 change must keep.
 
-The TypeScript in `src/`, `cli/` and `test/` is still here so that its answers can be recorded.
-It is being removed, so nothing new should depend on it.
+There is no TypeScript, JavaScript or npm file, and CI's [no-scripts.sh](.github/no-scripts.sh) fails if
+one is added. The one script is inside the preview page, `blood/page.html`. The TypeScript of tsdraft
+0.9.1 is on the branch `blood`, and [the reference](blood/reference/README.md#record-more-of-091) says how
+to record more of its answers.
 
 ## CI
 
