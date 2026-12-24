@@ -24,10 +24,10 @@ const notes = encoder.encode('{"format":"callouts"}');
 const rules = encoder.encode('{"format":"lint-edit"}');
 const liveRules = encoder.encode('{"format":"lint-edit","live":true}');
 
-function text(value, limit = max) {
+function text(value) {
   if (!isString(value)) throw new TypeError("Expected JSON text");
 
-  if (value.length && value.length <= limit && value.isWellFormed()) return value;
+  if (value.length && value.length <= max && value.isWellFormed()) return value;
 }
 
 // A nested file can carry non-JSON style metrics like the host. The
@@ -370,10 +370,9 @@ export function readOperations(call, reference) {
       return reference.placeCallouts(read, callouts, options);
     },
     lintEditJSON(edit, read) {
-      return (
-        action("lint-edit", text(read), text(edit, plans)) ??
-        reference.lintEdit(JSON.parse(edit), JSON.parse(read))
-      );
+      if (!isString(edit) || !isString(read)) throw new TypeError("Expected JSON text");
+
+      return reference.lintEdit(JSON.parse(edit), JSON.parse(read));
     },
     lintEdit(edit, read, options) {
       const { data, ink } = lintSource(read, reference);
