@@ -1,0 +1,355 @@
+// Draws a floor plan of a level at the set's origin in model space: the walls as their clean
+// outline, openings, doors, windows, stairs and fixtures, and, for an architectural sheet, the
+// tags and the dimension strings.
+namespace tsdraft
+
+/// The layer each part of a plan is on.
+struct PlanLayers { wall: str, low: str, door: str, glaz: str, fixt: str, stair: str, ovhd: str }
+
+fn arch_layers() -> PlanLayers {
+    PlanLayers { wall: "A-WALL", low: "A-WALL-PRHT", door: "A-DOOR", glaz: "A-GLAZ", fixt: "P-FIXT", stair: "A-FLOR-STRS", ovhd: "A-FLOR-OVHD" }
+}
+/// One gray layer for every part, as the base plan under the MEP and framing sheets.
+fn base_layers(l: str) -> PlanLayers {
+    PlanLayers { wall: l.clone(), low: l.clone(), door: l.clone(), glaz: l.clone(), fixt: l.clone(), stair: l.clone(), ovhd: l.clone() }
+}
+
+fn any_contains(list: [Rect], x: f64, y: f64) -> bool {
+    for r in list { if r.contains(x, y) { return true } }
+    false
+}
+
+/// The numbers in order, each once.
+fn ordered(move list: Vec<f64>) -> Vec<f64> {
+    list.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<f64> = []
+    for x in list { if out.is_empty() || out[out.len() - 1] != x { out.push(x) } }
+    out
+}
+
+/// The outline of the union of wall rectangles, less the cuts, as lines merged along each run.
+/// The walls are axis-aligned, so a grid of every x and y they hold decides each cell.
+fn Sheets.outline(mut s: Sheets, walls: [Rect], cuts: [Rect]) fails { DrawingError } {
+    let across: Vec<f64> = []
+    let up: Vec<f64> = []
+    for list in [walls, cuts] { for r in list { across.push(r.x0); across.push(r.x1); up.push(r.y0); up.push(r.y1) } }
+    let xs = ordered(move across)
+    let ys = ordered(move up)
+    let nx = xs.len() - 1
+    let ny = ys.len() - 1
+    // A border of empty cells around the grid: cell i, j is at (j + 1) * wide + i + 1.
+    let wide = nx + 2
+    let filled: Vec<bool> = Vec.filled(wide * (ny + 2), false)
+    for j in 0..ny { for i in 0..nx {
+        let x = (xs[i] + xs[i + 1]) / 2.0
+        let y = (ys[j] + ys[j + 1]) / 2.0
+        filled[(j + 1) * wide + i + 1] = any_contains(walls, x, y) && !any_contains(cuts, x, y)
+    } }
+    for j in 0..=ny {
+        let start: Option<u64> = .None
+        for i in 0..=nx {
+            let edge = i < nx && filled[j * wide + i + 1] != filled[(j + 1) * wide + i + 1]
+            if edge { start = .Some(start ?? i) }
+            else if start is .Some(from) { s.level(ys[j], xs[from], xs[i])?; start = .None }
+        }
+    }
+    for i in 0..=nx {
+        let start: Option<u64> = .None
+        for j in 0..=ny {
+            let edge = j < ny && filled[(j + 1) * wide + i] != filled[(j + 1) * wide + i + 1]
+            if edge { start = .Some(start ?? j) }
+            else if start is .Some(from) { s.upright(xs[i], ys[from], ys[j])?; start = .None }
+        }
+    }
+}
+
+/// A door leaf `w` wide and its swing, hinged at `from` along the wall.
+fn Sheets.leaf(mut s: Sheets, o: Opening, at_end: bool, w: f64, from: f64) fails { DrawingError } {
+    let out = o.swing > 0.0
+    if o.along_x() {
+        let hinge = xy(from, if out { o.cut.y1 } else { o.cut.y0 })
+        let start = if out { if at_end { 90.0 } else { 0.0 } } else if at_end { 180.0 } else { 270.0 }
+        s.line(hinge, xy(hinge.x, hinge.y + o.swing * w))?
+        s.arc(hinge, w, start, start + 90.0)?
+    } else {
+        let hinge = xy(if out { o.cut.x1 } else { o.cut.x0 }, from)
+        let start = if out { if at_end { 270.0 } else { 0.0 } } else if at_end { 180.0 } else { 90.0 }
+        s.line(hinge, xy(hinge.x + o.swing * w, hinge.y))?
+        s.arc(hinge, w, start, start + 90.0)?
+    }
+}
+
+/// An opening as its wall sees it: `a` along the wall and `c` across it.
+fn Opening.p(o: Opening, a: f64, c: f64) -> Point { if o.along_x() { xy(a, c) } else { xy(c, a) } }
+
+/// Draws an opening's door or window in its cut.
+fn Sheets.opening(mut s: Sheets, o: Opening, l: PlanLayers) fails { DrawingError } {
+    let c = o.cut
+    let w = o.width()
+    let (start, end, low, high) = if o.along_x() { (c.x0, c.x1, c.y0, c.y1) } else { (c.y0, c.y1, c.x0, c.x1) }
+    let mid = (low + high) / 2.0
+    match o.kind {
+        .Window => {
+            s.on(l.glaz)?
+            for x in [low, high, mid - 0.75, mid + 0.75] { s.line(o.p(start, x), o.p(end, x))? }
+        }
+        .Door => {
+            s.on(l.door)?
+            s.leaf(o, o.hinge_at_end, w, if o.hinge_at_end { end } else { start })?
+        }
+        .Double => {
+            s.on(l.door)?
+            s.leaf(o, false, w / 2.0, start)?
+            s.leaf(o, true, w / 2.0, end)?
+        }
+        .Slider => {
+            // Four panels, two fixed outside and two that slide inside them.
+            s.on(l.door)?
+            let q = w / 4.0
+            for k in [0.0f64, 1.0, 2.0, 3.0] {
+                let x = mid + (if k == 1.0 || k == 2.0 { -1.25 } else { 1.25 })
+                s.line(o.p(start + k * q, x), o.p(start + (k + 1.0) * q + (if k < 3.0 { 2.0 } else { 0.0 }), x))?
+            }
+            s.on(l.glaz)?
+            s.line(o.p(start, low), o.p(end, low))?
+            s.line(o.p(start, high), o.p(end, high))?
+        }
+        .Overhead => {
+            s.on(l.door)?
+            for back in [1.0f64, 2.5] { s.line(o.p(start, high - back), o.p(end, high - back))? }
+            // The door's tracks overhead, back to its opener.
+            s.on(l.ovhd)?
+            for a in [start, end] { s.line(o.p(a, high), o.p(a, high + 108.0))? }
+        }
+        .Bifold => {
+            s.on(l.door)?
+            let q = w / 4.0
+            s.path([o.p(start, high), o.p(start + q, high + 6.0), o.p(start + 2.0 * q, high), o.p(start + 3.0 * q, high + 6.0), o.p(start + 4.0 * q, high)])?
+        }
+        .Cased => {
+            s.on(l.ovhd)?
+            s.line(o.p(start, mid), o.p(end, mid))?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures, each drawn from its back edge at a point on a wall, facing the room.
+
+@derive(Copy)
+struct Stand { at: Point, c: f64, s: f64 }
+fn stand(x: f64, y: f64, turn: f64) -> Stand {
+    let t = turn * std.f64.PI / 180.0
+    Stand { at: xy(x, y), c: cos(t), s: sin(t) }
+}
+fn Stand.o(f: Stand, x: f64, y: f64) -> Point { xy(f.at.x + x * f.c - y * f.s, f.at.y + x * f.s + y * f.c) }
+
+fn Sheets.fixture_box(mut s: Sheets, f: Stand, x0: f64, y0: f64, x1: f64, y1: f64) fails { DrawingError } {
+    s.shape([f.o(x0, y0), f.o(x1, y0), f.o(x1, y1), f.o(x0, y1)])?
+}
+/// A bowl: an oval of `n` sides around cx, cy.
+fn Sheets.bowl(mut s: Sheets, f: Stand, cx: f64, cy: f64, rx: f64, ry: f64, n: u64 = 20) fails { DrawingError } {
+    let ring: Vec<Point> = []
+    for k in 0..n {
+        let a = 2.0 * std.f64.PI * k.to_f64() / n.to_f64()
+        ring.push(f.o(cx + rx * cos(a), cy + ry * sin(a)))
+    }
+    s.shape(ring)?
+}
+fn Sheets.toilet(mut s: Sheets, f: Stand) fails { DrawingError } {
+    s.fixture_box(f, -10.0, 0.0, 10.0, 8.0)?
+    s.bowl(f, 0.0, 18.0, 7.5, 10.0)?
+}
+fn Sheets.lav(mut s: Sheets, f: Stand, width: f64, bowls: u64 = 1) fails { DrawingError } {
+    s.fixture_box(f, -width / 2.0, 0.0, width / 2.0, 22.0)?
+    if bowls == 1 { s.bowl(f, 0.0, 11.0, 8.0, 6.0)?; return }
+    s.bowl(f, -width / 4.0, 11.0, 8.0, 6.0)?
+    s.bowl(f, width / 4.0, 11.0, 8.0, 6.0)?
+}
+fn Sheets.tub(mut s: Sheets, f: Stand) fails { DrawingError } {
+    s.fixture_box(f, -30.0, 0.0, 30.0, 32.0)?
+    s.bowl(f, 0.0, 16.0, 26.0, 12.0, 28)?
+}
+fn Sheets.shower(mut s: Sheets, f: Stand, w: f64, depth: f64) fails { DrawingError } {
+    s.fixture_box(f, -w / 2.0, 0.0, w / 2.0, depth)?
+    s.line(f.o(-w / 2.0, 0.0), f.o(w / 2.0, depth))?
+    s.line(f.o(w / 2.0, 0.0), f.o(-w / 2.0, depth))?
+    s.circle(f.o(0.0, depth / 2.0), 2.0)?
+}
+
+/// The stairs: treads of 10" going north, with the cut and the arrow.
+fn Sheets.stairs(mut s: Sheets, first: bool, l: PlanLayers) fails { DrawingError } {
+    let (x0, x1, y0, run) = (stair_x0, stair_x1, stair_y0, stair_tread)
+    let last = stair_treads.to_u64()
+    s.on(l.stair)?
+    for k in 0..=(if first { 9 } else { last }) { s.level(y0 + k.to_f64() * run, x0, x1)? }
+    // The handrail and the arrow up the run.
+    s.upright(x0 + 3.0, y0, y0 + stair_treads * run)?
+    let mid = (x0 + x1) / 2.0
+    if first {
+        s.line(xy(x0, y0 + 9.6 * run), xy(x1, y0 + 8.4 * run))?
+        s.path([xy(mid, y0 + 6.0), xy(mid, y0 + 8.4 * run)])?
+        s.on(l.ovhd)?
+        for k in 10..=last { s.level(y0 + k.to_f64() * run, x0, x1)? }
+    } else { s.path([xy(mid, y0 + stair_treads * run - 6.0), xy(mid, y0 + 6.0)])? }
+}
+
+/// The fixtures of the first floor.
+fn Sheets.l1_fixtures(mut s: Sheets) fails { DrawingError } {
+    // Kitchen: counters on the north and west walls, the island, the sink under the window.
+    // The west counter stops short of doors 105 and 107; the fridge stands past door 107.
+    s.box(rect(172.5, 496.0, 379.5, 520.0))?
+    s.box(rect(136.5, 354.0, 160.5, 434.0))?
+    s.box(rect(204.0, 384.0, 312.0, 426.0))?
+    let sink = stand(252.0, 520.0, 180.0)
+    s.fixture_box(sink, -16.0, 3.0, -1.0, 19.0)?
+    s.fixture_box(sink, 1.0, 3.0, 16.0, 19.0)?
+    let range = stand(136.5, 394.0, -90.0)
+    s.fixture_box(range, -15.0, 0.0, 15.0, 24.0)?
+    for (x, y) in [(-7.0f64, 7.0f64), (7.0f64, 7.0f64), (-7.0f64, 17.0f64), (7.0f64, 17.0f64)] { s.circle(range.o(x, y), 4.0)? }
+    let fridge = stand(136.5, 494.0, -90.0)
+    s.fixture_box(fridge, -18.0, 0.0, 18.0, 30.0)?
+    s.line(fridge.o(-18.0, 30.0), fridge.o(18.0, 0.0))?
+    // Laundry, powder and the water heater in the garage.
+    let washer = stand(70.0, 408.0, 180.0)
+    s.fixture_box(washer, -28.0, 0.0, -1.0, 27.0)?
+    s.fixture_box(washer, 1.0, 0.0, 28.0, 27.0)?
+    s.circle(washer.o(-14.5, 13.5), 10.0)?
+    // Powder room: the water closet's centerline 20" from the north wall and 15" from the
+    // vanity south of it, with 36" clear in front (FBC-R P2705.1).
+    s.toilet(stand(8.0, powder_wc, -90.0))?
+    s.lav(stand(8.0, powder_vanity, -90.0), 30.0)?
+    s.circle(xy(240.0, 262.0), 11.0)?
+}
+
+/// The fixtures of the second floor: bath 2 and the owner's bath.
+fn Sheets.l2_fixtures(mut s: Sheets) fails { DrawingError } {
+    s.tub(stand(141.0, 312.0, 180.0))?
+    s.toilet(stand(80.0, 240.0, -90.0))?
+    s.lav(stand(141.0, 208.5, 0.0), 48.0)?
+    s.lav(stand(501.0, 168.0, 180.0), 96.0, 2)?
+    s.shower(stand(570.0, 6.0, 0.0), 84.0, 48.0)?
+    s.tub(stand(430.0, 6.0, 0.0))?
+    s.toilet(stand(618.0, 120.0, 90.0))?
+}
+
+/// Draws a level's plan at the set's origin.
+fn Sheets.plan(mut s: Sheets, level: Level, l: PlanLayers) fails { DrawingError } {
+    let first = level.number == 1
+    let walls = level.exterior.clone()
+    for r in level.interior { walls.push(r) }
+    let cuts = [o.cut for o in level.openings]
+    s.on(l.wall)?
+    s.outline(walls, cuts)?
+    s.on(l.low)?
+    s.outline(level.low, [])?
+    for o in level.openings { s.opening(o, l)? }
+    s.stairs(first, l)?
+    s.on(l.fixt)?
+    if first {
+        s.l1_fixtures()?
+        s.outside(l)?
+        // The lanai's slab edge and its columns.
+        s.on(l.wall)?
+        s.path([xy(lanai.x0, lanai.y0), xy(lanai.x0, lanai.y1), xy(lanai.x1, lanai.y1), xy(lanai.x1, lanai.y0)])?
+        for x in [lanai.x0, lanai.x1 - 12.0] { s.rect(xy(x, lanai.y1 - 12.0), 12.0, 12.0)? }
+        // The beam over the porch, and the lanai's beam.
+        s.on(l.ovhd)?
+        s.level(4.0, 272.0, 376.0)?
+        s.level(lanai.y1 - 6.0, lanai.x0, lanai.x1)?
+    } else {
+        s.l2_fixtures()?
+        s.on(l.ovhd)?
+        let a = attic_access
+        s.box(a)?
+        s.line(xy(a.x0, a.y0), xy(a.x1, a.y1))?
+        s.line(xy(a.x0, a.y1), xy(a.x1, a.y0))?
+    }
+}
+
+/// The first floor's steps and guards, all from the model.
+fn Sheets.outside(mut s: Sheets, l: PlanLayers) fails { DrawingError } {
+    // Garage steps at door 103: the landing's edge, the treads and a handrail on the west.
+    s.on(l.stair)?
+    let g = garage_steps
+    let edge = garage_steps_top - garage_landing
+    let foot = edge - (g.risers - 1.0) * g.tread
+    for k in 0..g.risers.to_u64() { s.level(edge - k.to_f64() * g.tread, g.x0, g.x1)? }
+    s.upright(g.x0, garage_steps_top, foot)?
+    s.upright(g.x1, garage_steps_top, foot)?
+    s.upright(g.x1 - 2.0, garage_steps_top - 6.0, foot)?
+    // The front entry stair, south of the porch, and the lanai steps down to the pool deck, with
+    // a handrail each side.
+    for (steps, top, way) in [(entry, 0.0f64, -1.0f64), (lanai_steps, lanai.y1, 1.0f64)] {
+        let run = (steps.risers - 1.0) * steps.tread
+        for k in 0..steps.risers.to_u64() { s.level(top + way * k.to_f64() * steps.tread, steps.x0, steps.x1)? }
+        for x in [steps.x0, steps.x1] { s.upright(x, top, top + way * run)? }
+        for x in [steps.x0 + 2.0, steps.x1 - 2.0] { s.upright(x, top - way * 6.0, top + way * (run + 12.0))? }
+    }
+    // 36" guards at the porch's open edge, each side of the stair, and on the lanai's open sides.
+    // Each guard is drawn as the legend shows it, two lines 2" apart, and returns to the
+    // stair's handrails.
+    s.on(l.low)?
+    for (a, b) in [(272.0f64, entry.x0 + 2.0), (entry.x1 - 2.0, 376.0f64)] { s.rect(xy(a, 0.0), b - a, 2.0)? }
+    s.rect(lanai.low(), 2.0, lanai.h())?
+    s.rect(xy(lanai.x1 - 2.0, lanai.y0), 2.0, lanai.h())?
+    s.rect(xy(lanai.x0, lanai.y1 - 2.0), lanai_steps.x0 + 2.0 - lanai.x0, 2.0)?
+    s.rect(xy(lanai_steps.x1 - 2.0, lanai.y1 - 2.0), lanai.x1 - lanai_steps.x1 + 2.0, 2.0)?
+}
+
+/// Tags of rooms, doors and windows, sized for view `v`.
+fn Sheets.plan_tags(mut s: Sheets, level: Level, v: View) fails { DrawingError } {
+    s.on("A-ANNO-TAGS")?
+    for room in level.rooms {
+        let area = round_up(room.area ?? room.rect.sf())
+        let words = if room.rect.w() < 80.0 || room.rect.h() < 60.0 { "" }
+            else if room.ceiling.is_empty() { "${plain(area)} SF" } else { "${plain(area)} SF  |  ${room.ceiling}" }
+        s.insert("ROOM TAG", room.tag_at ?? room.rect.middle(), scale: v.p(1.0), tags: [("ROOM", room.name.clone()), ("AREA", words)])?
+    }
+    for o in level.openings {
+        if o.tag.is_empty() { continue }
+        let c = o.cut.middle()
+        // A tag sits off the wall on the inside of the opening's swing, or on the room side.
+        let off = v.p(0.3)
+        let at = if o.along_x() { xy(c.x, c.y + (o.tag_side ?? (if c.y > 264.0 { -1.0 } else { 1.0 })) * off) }
+            else { xy(c.x + (o.tag_side ?? (if c.x > 312.0 { -1.0 } else { 1.0 })) * off, c.y) }
+        if o.is_window() {
+            s.insert("WINDOW TAG", at, scale: v.p(1.0), tags: [("WINDOW", o.tag.clone())])?
+            s.put(xy(at.x, at.y - v.p(0.17)), o.mark, v.p(h_small), align: "center", valign: "top")?
+        } else { s.insert("DOOR TAG", at, scale: v.p(1.0), tags: [("DOOR", o.tag.clone())])? }
+    }
+}
+
+/// The exterior dimension strings of a level: openings, jogs and overall, on all four sides.
+fn Sheets.plan_dims(mut s: Sheets, level: Level, v: View) fails { DrawingError } {
+    s.on("A-ANNO-DIMS")?
+    for side in ["S", "N", "E", "W"] {
+        let level_run = side == "S" || side == "N"
+        let near = side == "S" || side == "W"
+        let far = if level_run { house_d } else { house_w }
+        let face = if near { 0.0 } else { far }
+        let ends: Vec<f64> = [0.0f64, if level_run { house_w } else { house_d }]
+        let corners = ends.clone()
+        if side == "S" && level.number == 1 { corners.push(264.0); corners.push(376.0) }
+        let every = corners.clone()
+        for o in level.openings {
+            if !o.exterior || o.along_x() != level_run { continue }
+            let c = o.cut
+            if match side { "S" => c.y0 < 100.0, "N" => c.y1 > house_d - 20.0, "W" => c.x0 < 20.0, _ => c.x1 > house_w - 20.0 } {
+                every.push(if level_run { c.middle().x } else { c.middle().y })
+            }
+        }
+        // Outward from the wall: the openings, the jogs when there are any, and overall.
+        let strings: Vec<Vec<f64>> = [every]
+        if corners.len() > 2 { strings.push(corners) }
+        strings.push(ends)
+        for k in 0..strings.len() {
+            let points = [if level_run { xy(a, face) } else { xy(face, a) } for a in strings[k]]
+            let line = face + (if near { -1.0 } else { 1.0 }) * (v.p(0.75) + v.p(0.375) * k.to_f64())
+            if level_run { s.dims_x(v, points, line)? } else { s.dims_y(v, points, line)? }
+        }
+    }
+}
+
+/// An elevation as a plan note writes it: `11.00' NAVD`.
+fn navd(feet: f64) -> str { "${f2(feet)}' NAVD" }
