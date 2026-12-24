@@ -11,6 +11,7 @@ import type { SheetsRequest, DrawnSheet } from "./protocol.ts";
 import type { CoreLibrary } from "./library.ts";
 import { track } from "./imports.ts";
 import { readersOf, type Readers, type ReadContext, readContext, pictured } from "./reads.ts";
+import { layoutPictures } from "./sheet-set.ts";
 
 /** A sheet an edit names, kept for the next edit: its read, and the xrefs that are the source. */
 export interface KeptSheet {
@@ -157,9 +158,11 @@ export async function drawSheets({
             });
       }
 
+      const pictureOf = layoutPictures(library, read, context.options);
+
       for (const layout of pictured(read)) {
         try {
-          const svg = library.readPicture(read, { ...context.options, layout }).svg;
+          const svg = pictureOf(layout);
 
           const workbooks = review
             ? workbookViews(file, context.found, library.sheetShows(read, layout, context.options))
