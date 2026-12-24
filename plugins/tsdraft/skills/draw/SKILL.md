@@ -12,11 +12,11 @@ project in an empty folder.
 ```sh
 npm init -y
 npm pkg set type=module
-npm install --save-dev --save-exact tsdraft@0.9.1 typescript @types/node
+npm install --save-dev --save-exact tsdraft@0.9.2 typescript @types/node
 ```
 
 Read `node_modules/tsdraft/docs/guide.md` for the drawing and check loop. The plugin
-starts `tsdraft@0.9.1` as an MCP server. Skip the guide's installation and server
+starts `tsdraft@0.9.2` as an MCP server. Skip the guide's installation and server
 registration steps. If the project uses a different version, run the project's
 `npx tsdraft` commands from its own guide.
 

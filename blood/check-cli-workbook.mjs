@@ -189,6 +189,8 @@ function checkCrops(api) {
       svg,
       "",
       "<svg/>",
+      svg.replace("<svg ", '<svg data-layout="A" data-plot-scale="25.4" '),
+      "<svg/>" + svg.replace("<svg ", '<svg data-plot-scale="25.4" '),
       "\ufeff🖋" + svg + svg,
       'viewBox=""' + svg,
       "<svg viewBox='a'></svg>",

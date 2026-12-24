@@ -20,7 +20,8 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
 import { test } from "node:test";
-import { createDrawing, readDXF, toDXF } from "tsdraft";
+import { workbookCrop } from "../src/workbooks.ts";
+import { createDrawing, readDXF, toDXF, toSVG } from "tsdraft";
 import { frameData, frameFile, linkedFrame } from "../../test/ole-drawing.ts";
 import type { WriteJob } from "../src/write.ts";
 import { decode, grayPng, pdfPage } from "./pixels.ts";
@@ -264,6 +265,25 @@ test("an edit preview and the changed sheet load the image and PDF page the edit
       assert.equal(pdf.match(/\/Subtype\s*\/Image\b/g)?.length, 2, sheet.layout);
     }
   }));
+
+test("the workbook crop and marker follow the imported layout's plot scale", async () => {
+  const d = createDrawing({ units: "in" });
+  d.layout("A", { paper: "ANSI B" }, () => {});
+  const read = await readDXF(toDXF(d.build()), { geometry: true });
+
+  const layout = { ...read.layouts[0]!, paperUnits: 1, plotScale: 25.4 };
+  const svg = toSVG({ ...read, layouts: [layout] }, { layout: "A" });
+
+  const crop = workbookCrop(svg, {
+    file: "plan.dxf",
+    linked: true,
+    handle: "AB",
+    box: [5, 5, 10, 10],
+  });
+
+  assert.ok(crop.includes('viewBox="95.25 -285.75 190.5 190.5"'));
+  assert.ok(crop.includes('<rect x="127" y="-254" width="127" height="127" fill="none"'));
+});
 
 test("a workbook paste gets its own labelled crop, even on an unchanged sheet", () =>
   inScratch(async (dir) => {

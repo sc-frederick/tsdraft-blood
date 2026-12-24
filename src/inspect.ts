@@ -57,7 +57,7 @@ import {
   paragraphMeasurer,
 } from "./paragraphs.ts";
 import { fromPaper, plotRatioProblem, type PaperScale } from "./paper.ts";
-import { paperInfo, type PaperInfo } from "./papers.ts";
+import { paperInfo } from "./papers.ts";
 import { arcPoint, polylineBands, polylineSides } from "./polylines.ts";
 import { READ_PAPER, READ_PLOT_SCALE, type ReadPaperLayout } from "./picture-marks.ts";
 import type { DrawingRead, ReadEntity } from "./read/model.ts";
@@ -361,6 +361,8 @@ interface TipQuery {
   readonly through?: boolean;
   found: boolean;
 }
+
+type LayoutPaper = ReturnType<typeof layoutPaper>;
 
 type Projection = NonNullable<ReturnType<typeof noteProjection>>;
 
@@ -1180,7 +1182,7 @@ export function inspectWithin(
   let checkView: ((view: NoteView) => void) | undefined;
 
   let checkSizesIn:
-    | ((viewport: Viewport, paper: PaperInfo, layout: string, index: number) => void)
+    | ((viewport: Viewport, paper: LayoutPaper, layout: string, index: number) => void)
     | undefined;
 
   const reportSizes: (() => void)[] = [];
@@ -1271,12 +1273,10 @@ export function inspectWithin(
   const space = (
     entities: readonly Entity[],
     layout?: string,
-    paper?: PaperInfo,
+    paper?: LayoutPaper,
     viewports?: readonly Viewport[],
-    plotScale?: number,
   ): void => {
-    const sheet = paper && layoutPaper(paper, plotScale);
-    const paperBox: Box | undefined = sheet && [0, 0, sheet.width, sheet.height];
+    const paperBox: Box | undefined = paper && [0, 0, paper.width, paper.height];
     // The caller's scale is model space's. Layout clearance applies only to linework.
     const clear = layout === undefined ? clearance : undefined;
     const layoutChecks = layout === undefined ? undefined : judged.layoutLinework;
@@ -1959,6 +1959,8 @@ export function inspectWithin(
       // one attribute of an insert without touching the rest of its text.
       const wantedTags = new Map<number, Set<string | undefined>>();
 
+      // Layout notes are measured in printed paper units. Model notes stay in model units.
+      const heightOf = (text: PlacedText) => written(text.height * (paper?.scale ?? 1));
       const sizes = judged.editSize && noteHeights();
       const notes = new Map<number, PlacedText>();
 
@@ -1973,7 +1975,7 @@ export function inspectWithin(
             if (note && !notes.has(text.entity)) {
               notes.set(text.entity, text);
 
-              if (!added) sizes!.count(key(text.layer), written(text.height));
+              if (!added) sizes!.count(key(text.layer), heightOf(text));
             }
 
             if (!added) continue;
@@ -1991,14 +1993,14 @@ export function inspectWithin(
           if (!wantedTags.has(text.entity)) continue;
           const usual = sizes.usual(key(text.layer));
 
-          if (usual === undefined || written(text.height) >= usual.height) continue;
+          if (usual === undefined || heightOf(text) >= usual.height) continue;
           const units = paper?.units ?? drawing.units;
 
           warn(
             "text-smaller-than-notes",
             text,
             () =>
-              `${named(text)} is ${written(text.height)} ${units} tall. Most existing notes ${usual.where} are ${usual.height} ${units} tall`,
+              `${named(text)} is ${heightOf(text)} ${units} tall. Most existing notes ${usual.where} are ${usual.height} ${units} tall`,
             quotes(text),
           );
         }
@@ -2026,7 +2028,7 @@ export function inspectWithin(
       >();
 
       const consider = (text: PlacedText, minimum: number, units: Units, at: string) => {
-        if (text.entity >= ownCount || written(text.height) >= written(minimum)) return;
+        if (text.entity >= ownCount || heightOf(text) >= written(minimum)) return;
 
         if (!checkHeight(text)) return;
         const held = small.get(text.entity);
@@ -2064,8 +2066,11 @@ export function inspectWithin(
 
           if (!projection) return;
           const { box, sheet, clip } = projection;
-          const here = `in viewport #${index} of layout ${shown(name)} at 1:${viewport.ratio}`;
-          const minimum = fromPaper(3 / 32, "in", { ratio: viewport.ratio, units: drawing.units });
+          const here = `in viewport #${index} of layout ${shown(name)} at 1:${projection.ratio}`;
+
+          const minimum =
+            fromPaper(3 / 32, "in", { ratio: viewport.ratio, units: drawing.units }) / paper.scale;
+
           const keys = new Set(filled(viewport.frozenLayers).map(key));
 
           const freezes = (ref: LayerRef) =>
@@ -2152,7 +2157,7 @@ export function inspectWithin(
             "text-too-small",
             text,
             () =>
-              `${named(text)} is ${written(text.height)} ${units} tall. It needs at least ${written(minimum)} ${units} to plot at 3/32 in ${at}`,
+              `${named(text)} is ${heightOf(text)} ${units} tall. It needs at least ${written(minimum)} ${units} to plot at 3/32 in ${at}`,
             quotes(text) + at.length,
           );
         }
@@ -3156,7 +3161,7 @@ export function inspectWithin(
     if (checks && (textConcerned?.includes(true) === true || collect)) {
       const lineClear =
         layoutChecks && paper
-          ? clearanceOf({ ratio: 1, units: paper.units }, undefined, sheet?.scale)
+          ? clearanceOf({ ratio: 1, units: paper.units }, undefined, paper.scale)
           : clear;
 
       lineworkChecks.push(() => overLinework(textConcerned ?? [], checks, lineClear));
@@ -3197,7 +3202,12 @@ export function inspectWithin(
     const paper =
       read[READ_PAPER] ?? (isString(layout.paper) ? paperInfo(layout.paper) : undefined);
 
-    space(layout.entities, layout.name, paper, layout.viewports, read[READ_PLOT_SCALE]);
+    space(
+      layout.entities,
+      layout.name,
+      paper && layoutPaper(paper, read[READ_PLOT_SCALE]),
+      layout.viewports,
+    );
   }
 
   for (const check of lineworkChecks) if (!capped) check();
@@ -3670,7 +3680,7 @@ function shoelace(points: readonly Point[]): number {
 }
 
 /** The same paper clip and view as the plot, in both directions. */
-function noteProjection(viewport: Viewport, paper: PaperInfo, units: Units) {
+function noteProjection(viewport: Viewport, paper: LayoutPaper, units: Units) {
   const view = validViewportView(viewport, paper.units, units);
   const [x, y] = view.paperCenter;
 
@@ -3699,7 +3709,11 @@ function noteProjection(viewport: Viewport, paper: PaperInfo, units: Units) {
     return [x + u * cos - v * sin, y + u * sin + v * cos];
   };
 
-  return { model, sheet, clip, scale: view.scale, box: view.box };
+  // The viewport maps model coordinates to the layout. Its printed ratio also
+  // accounts for the page setup, which can convert between inches and millimetres.
+  const ratio = viewport.ratio / paper.scale;
+
+  return { model, sheet, clip, scale: view.scale, box: view.box, ratio };
 }
 
 function boxPoints([x, y, u, v]: Box): Point[] {
@@ -3716,14 +3730,15 @@ function boxPoints([x, y, u, v]: Box): Point[] {
 function checkSheetTips(
   sheet: TipSpace,
   model: TipSpace | undefined,
-  paper: PaperInfo,
+  paper: LayoutPaper,
   layout: string,
   viewports: readonly Viewport[],
   units: Units,
   tolerance: number,
   spend: (cost: number) => boolean,
 ): void {
-  const radius = fromPaper(tolerance, "in", { units: paper.units, ratio: 1 });
+  // Search the layout in its own units before projecting the radius into each view.
+  const radius = fromPaper(tolerance, "in", { units: paper.units, ratio: 1 }) / paper.scale;
   const place = `on layout ${shown(layout)}`;
 
   const paperTips = sheet.arrows.map((arrow) => ({
@@ -3780,7 +3795,7 @@ function checkSheetTips(
       });
 
       model.search(queries, view, freezes);
-      const where = `in viewport #${index} ${place} at 1:${viewport.ratio}`;
+      const where = `in viewport #${index} ${place} at 1:${view.ratio}`;
       const reached = new Set<Arrow>();
 
       for (const q of queries) {
