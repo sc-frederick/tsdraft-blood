@@ -1,5 +1,6 @@
 // Internal to the package. Only wasm.mjs is a public entry.
 import { createEngine, result, symbols } from "./engine.mjs";
+import { holding } from "./held.mjs";
 
 // The instance owns a reusable pair of page buffers. Larger requests are
 // freed on return, after copying the result out of linear memory.
@@ -14,7 +15,7 @@ export function callerOf(wasm) {
 
   if (!scratch) throw new RangeError("Cannot allocate Blood page buffers");
 
-  return (symbol, input, capacity, optional) => {
+  return holding((symbol, input, capacity, optional) => {
     const size = input.length + capacity;
 
     if (size > 0xffffffff) throw new RangeError("Request exceeds WebAssembly address space");
@@ -32,7 +33,7 @@ export function callerOf(wasm) {
     } finally {
       if (size > scratchSize) wasm.blood_free(ptr, size);
     }
-  };
+  });
 }
 
 // Node can compile without waiting, so an engine there can leave loading to

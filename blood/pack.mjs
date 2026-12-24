@@ -209,6 +209,7 @@ export function drawingSummaries(library, drawing) {
   );
 
   dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
+  dispatch("worker/one-run", { inOneRun: "library, drawing, given, job" });
   dispatch("worker/exports", {
     exportedXrefs: "library, drawing, referenced",
     givenDrawings: "library, drawing, referenced, previews",

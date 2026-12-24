@@ -5,7 +5,16 @@ import type { Drawing, DrawingRead, ReadPart, XrefDrawings, UnderlayPageSizes } 
 import type { BuildDiagnostic, DrawingSummary } from "../state.ts";
 import { fileVersion } from "../version.ts";
 import { SAVED_FIELD } from "../fields-preview.ts";
-import { readShown, walkXrefs, XREFS_READ, type SheetHint } from "../xref-reads.ts";
+import {
+  quoted,
+  readShown,
+  walkXrefs,
+  xrefProblem,
+  xrefWarnings,
+  XREFS_PAST,
+  XREFS_READ,
+  type SheetHint,
+} from "../xref-reads.ts";
 import { type BuildRequest, type WorkerResult, type Timings, now } from "./protocol.ts";
 import type { PictureFiles, Library, CoreLibrary } from "./library.ts";
 import { moduleCounts, track, readFiles } from "./imports.ts";
@@ -33,7 +42,6 @@ export async function readersOf(
   const { findProject, findReaders, readerOrRefuse, ReaderRefusal } = await import("../readers.ts");
 
   const { cacheFolder, ReadCache } = await import("../read-cache.ts");
-  const { NOT_LOADED } = await import("../read.ts");
   const at = cwd ?? process.cwd();
   const project = findProject(at, [file]);
   const folder = cacheFolder(project);
@@ -60,7 +68,7 @@ export async function readersOf(
 
   const measured = (read: DrawingRead) => (fonts.length ? withTextFonts(read, fonts) : read);
 
-  return { cache, readerOf, ReaderRefusal, NOT_LOADED, measured };
+  return { cache, readerOf, ReaderRefusal, measured };
 }
 
 export type Readers = Awaited<ReturnType<typeof readersOf>>;
@@ -108,7 +116,7 @@ interface XrefReads {
  */
 export async function readContext(
   library: CoreLibrary,
-  { cache, readerOf, ReaderRefusal, NOT_LOADED, measured: inFonts }: Readers,
+  { cache, readerOf, ReaderRefusal, measured: inFonts }: Readers,
   file: string,
   read: DrawingRead,
   drawNoPlot: boolean,
@@ -119,18 +127,11 @@ export async function readContext(
   const diagnostics: BuildDiagnostic[] = [];
   const foundAs = new Map<string, string>();
   let reads = 0;
-  // The host's xrefs whose warning says why they are not drawn, by name as the library keys it.
-  const refused = new Set<string>();
+  // Each xref not drawn, or drawn from another file, says so once.
+  const told = new Set<string>();
 
-  /** An xref's own warning of why it is not drawn; the count of the host's not given leaves it out. */
-  const notDrawn = (depth: number, name: string, key: string, at: string, why: string) => {
-    if (depth === 0) refused.add(key);
-    diagnostics.push({
-      rule: "read-picture",
-      severity: "warning",
-      message: `The xref ${JSON.stringify(name)}, ${at}, is not drawn: ${why}`,
-    });
-  };
+  const notDrawn = (name: string, at: string, why: string) =>
+    told.add(`The xref ${quoted(name)}, ${at}, is not drawn: ${why}`);
 
   const xrefs = await walkXrefs<
     PictureFiles & { read: DrawingRead; pageSizes?: UnderlayPageSizes }
@@ -138,12 +139,10 @@ export async function readContext(
     file,
     read,
     library.layerKey,
-    async ({ name, key, found, depth }, part) => {
+    async ({ name, found }, part) => {
       // A longer path can need more of this xref. If that read fails, the
       // smaller read no longer proves the sheet can show an edit to it.
       foundAs.delete(name);
-
-      if (reads >= XREFS_READ) return undefined;
 
       // Attached, and shown by no layout: found, and nothing of it is drawn.
       if (part === null) {
@@ -154,6 +153,13 @@ export async function readContext(
 
       const given = how.readFor?.(found);
       const actual = how.fileFor?.(found) ?? found;
+
+      if (reads >= XREFS_READ) {
+        notDrawn(name, actual, XREFS_PAST);
+
+        return undefined;
+      }
+
       track(actual, fileVersion(actual));
       let got: { read: DrawingRead } | { skipped: string };
 
@@ -165,7 +171,7 @@ export async function readContext(
           xrefReader = readerOf(/\.[^.]*$/.exec(actual)![0]);
         } catch (error) {
           // The xref is not drawn, and the warning says why: no reader, or two.
-          if (error instanceof ReaderRefusal) notDrawn(depth, name, key, actual, error.message);
+          if (error instanceof ReaderRefusal) notDrawn(name, actual, error.message);
 
           return undefined;
         }
@@ -185,8 +191,7 @@ export async function readContext(
       }
 
       if (!("read" in got)) {
-        // A reader that could not be loaded says why, as `shows` does.
-        if (got.skipped.startsWith(NOT_LOADED)) notDrawn(depth, name, key, actual, got.skipped);
+        notDrawn(name, actual, got.skipped);
 
         return undefined;
       }
@@ -198,7 +203,11 @@ export async function readContext(
     // A place looked where no file was: one that appears there is drawn.
     (at) => track(at, fileVersion(at)),
     how.byArea ? library : undefined,
+    (problem) => told.add(xrefProblem(problem)),
   );
+
+  for (const message of xrefWarnings(told))
+    diagnostics.push({ rule: "read-picture", severity: "warning", message });
 
   // Charge the image budget once, even when a second path widened a read.
   for (const [name, held] of Object.entries(xrefs)) {
@@ -259,22 +268,9 @@ export async function readContext(
     });
   }
 
-  for (const [kind, all] of Object.entries(notes.notDrawn)) {
-    // The count of xrefs not given leaves out those with a warning of their own, unless a drawing
-    // of that name came from elsewhere, as from an xref of an xref.
-    const supplied = new Set(Object.keys(xrefs).map((name) => library.layerKey(name)));
-
-    const n =
-      kind === "an xref whose drawing is not given"
-        ? all -
-          read.xrefs.filter((x) => {
-            const k = library.layerKey(x.name);
-
-            return refused.has(k) && !supplied.has(k);
-          }).length
-        : all;
-
-    if (n <= 0) continue;
+  for (const [kind, n] of Object.entries(notes.notDrawn)) {
+    // Each of these has a warning of its own above, which names it.
+    if (kind === "an xref whose drawing is not given") continue;
     diagnostics.push({
       rule: "read-picture",
       severity: "warning",

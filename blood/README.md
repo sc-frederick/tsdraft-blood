@@ -16,7 +16,7 @@ implementation. The commands below do not publish a package.
 ## Build and verify
 
 Install [Blood](../.repos/blood/README.md#get-started), Clang and LLD
-(`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.19. We tested
+(`wasm-ld`). The [manifest](package.blood) pins the Blood version. We tested
 Clang and LLD 20 and 23. Clang 18 rejects the `getelementptr nuw` instructions
 Blood writes for Wasm. The development tests use experimental `node:ffi` on
 64-bit Linux with Node 26. The standalone command and npm users do not need
@@ -73,6 +73,41 @@ node blood/fallbacks.mjs lower <run id>
 
 To count here instead, build Wasm and run `pnpm build:lib`, then run
 `node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.
+
+### Speed limits
+
+CI times our package and the published `tsdraft@0.9.2` on the permit set, taking
+turns in one process, and divides each time of ours by the one beside it. A job
+fails when the median of 15 rounds is over its limit in
+[speed-limits.json](speed-limits.json), and again in a new process. Only the
+ratio counts, so the machine's own speed doesn't matter. The same code has
+measured within 5% from run to run in a sandbox.
+
+Each limit is about 1.3 times the ratio when it was set. It catches a job that
+gets clearly slower, such as the builder going back through Blood, and not a
+few percent. For those, compare the ratios in the logs of two runs. `toSVG`,
+`lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured but have no
+limit yet.
+
+A change that makes a job faster should lower its limit in the same PR, or the
+gain can be lost without anyone noticing. This takes the result of that PR's
+run, and only ever lowers a limit:
+
+```sh
+node blood/speed.mjs tighten <run id>
+```
+
+To hold a job tighter than that, or to give one its first limit, edit the file.
+Leave at least 15% over the highest ratio you see in three runs. Raising a
+limit is an edit too, so the PR has to say why.
+
+Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
+for the lint, PDF and DWG, so work shared between them shows there.
+
+To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
+It takes about three minutes and needs a machine that is otherwise idle.
+[speed.mjs](speed.mjs) prepares the packages and
+[speed-run.mjs](speed-run.mjs) times them.
 
 ## Author a drawing in Blood
 
@@ -335,7 +370,9 @@ For automatic discovery use `--project-dir DIR --project-xrefs` with the
 original DXF or DWG, or with an edit module. The first matching file for
 each reference name wins, starting with direct attachments. Windows path
 separators work on POSIX. An absolute CAD path can supply a basename beside
-its parent drawing. Discovery skips symlinks, cycles and nested overlays.
+its parent drawing. A path that ends in neither `.dwg` nor `.dxf` is looked
+for with `.dwg` added first. Each reference left out has a warning that says
+why. Discovery skips symlinks, cycles and nested overlays.
 Choose one source for CAD references per command.
 
 ### Run a trusted drawing program
@@ -648,8 +685,8 @@ offline in a temporary directory, runs API and CLI examples, checks the types
 and browser entry point and traces calls to the selected engine. Use
 `node blood/pack.mjs` or `node blood/pack.mjs --native` to pack only.
 
-- `tsdraft-0.9.2-blood.tgz` uses Wasm in Node.
-- `tsdraft-0.9.2-blood.native.tgz` includes Wasm, a Node-API addon and
+- `tsdraft-0.9.3-blood.tgz` uses Wasm in Node.
+- `tsdraft-0.9.3-blood.native.tgz` includes Wasm, a Node-API addon and
   the standalone `tsdraft-blood` command for the builder's Linux architecture.
   The [build](build-addon.mjs) supports
   x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
@@ -657,7 +694,7 @@ and browser entry point and traces calls to the selected engine. Use
   We tested the Linux x64 archive on Node 22, 24 and 26. The addon can depend on
   the builder's glibc version. There is no consumer install script.
 
-Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.2-blood.native.tgz`.
+Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.3-blood.native.tgz`.
 The package name remains `tsdraft`. Node tries the addon included in a native
 archive first and uses Wasm if the platform or runtime cannot load it.
 `TSDRAFT_BACKEND=wasm` selects Wasm. `TSDRAFT_BACKEND=native` on a native
@@ -881,14 +918,33 @@ The [upstream sources](../.repos/blood/) are a squashed Git subtree. A regular
 clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 [apps](../.repos/blood/apps/README.md), standard library and compiler.
 
-To upgrade, set `version` to the new release number without the `v` and run
-these commands from the repository root with a clean working tree.
+Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
+for a newer release. It checks the release's signature and checksum, puts the
+update on a branch, runs the whole of CI on it and moves `blood` to that exact
+commit if everything passes. If something fails, the run fails, its summary lists
+what broke, and the update stays on its branch, `update/blood-<version>`. It also
+opens one PR with that list if the repository lets Actions open PRs (Settings,
+Actions, General). It doesn't try that release again. A newer release replaces it.
+
+To finish an update that failed, push the fixes to its branch and merge it with a PR.
+To try again from the start, run the workflow by hand with "Try again" ticked:
 
 ```sh
-git subtree pull --prefix=.repos/blood https://github.com/anomalyco/blood.git "v$version" --squash
-cd blood
-blood toolchain install "$version"
-blood toolchain use "$version"
+gh workflow run update-blood.yml --repo sc-frederick/tsdraft-blood -f again=true
 ```
 
-Repeat the checks above and commit the updated pin with the subtree update.
+It skips a release that already has a PR here, open or closed, from a branch
+ending in `blood-<version>`, so an update made by hand is left alone.
+
+The version is in [package.blood](package.blood), its checksum is in
+[toolchain.sha256](toolchain.sha256), and the sources are the subtree. To change
+all three by hand, run this on a clean branch. It runs nothing from the release:
+
+```sh
+blood/update-toolchain.sh 0.0.22
+```
+
+Nothing needs installing after an update. The first `blood` command in a checkout
+that has it downloads the pinned compiler beside the ones you have. Checkouts on
+an older version keep using theirs. To download it ahead of time, run
+`blood toolchain install 0.0.22`.

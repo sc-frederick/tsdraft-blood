@@ -14,6 +14,9 @@ import { together, xrefParts, type AreaTools, type XrefPart } from "./xref-areas
 /** The most xrefs of a read file whose drawings a build reads. */
 export const XREFS_READ = 32;
 
+/** Why an xref is skipped past `XREFS_READ`. */
+export const XREFS_PAST = `a drawing's build reads ${XREFS_READ} files of its xrefs and no more`;
+
 /**
  * The most drawings down a chain of xrefs is read, the host's own xrefs the first: the library's
  * `XREF_DEPTH`, how far the pictures and `placeCallouts` follow one. The worker loads no copy of
@@ -59,6 +62,79 @@ export interface XrefFound {
   readonly depth: number;
 }
 
+/** The most xrefs the warnings of a picture or an edit name. */
+const XREFS_TOLD = 16;
+
+/** The warnings of `told`, each once: the first `XREFS_TOLD`, then how many more there are. */
+export function xrefWarnings(told: ReadonlySet<string>, left = "are not drawn"): string[] {
+  const more = told.size - XREFS_TOLD;
+  const first = [...told].slice(0, XREFS_TOLD);
+
+  return more > 0 ? [...first, `${more} more xrefs ${left}, or draw another file`] : first;
+}
+
+/** The most characters of a drawing's own text a warning quotes. */
+const MOST_QUOTED = 260;
+
+/**
+ * A name or path from a drawing, quoted for a warning. A long one loses its middle, so a path keeps
+ * its file's name. Controls, and the marks that turn text about, are written as escapes.
+ */
+export function quoted(text: string): string {
+  const half = MOST_QUOTED / 2;
+  const short = text.length > MOST_QUOTED ? `${text.slice(0, half)}…${text.slice(-half)}` : text;
+
+  return JSON.stringify(short).replace(
+    /[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+/** Why an xref draws nothing, or draws a file other than the one its own path finds. */
+export type XrefProblem = {
+  readonly name: string;
+  /** The file that holds the xref, and the path it gives. */
+  readonly from: string;
+  readonly path: string;
+} & (
+  | { readonly kind: "missing" }
+  | { readonly kind: "itself" | "type"; readonly found: string }
+  | { readonly kind: "deep" }
+  /** Another xref of the name was met first, and its file is drawn for both. */
+  | {
+      readonly kind: "shared";
+      readonly found: string | undefined;
+      readonly drawn: string;
+      /** True when a name of its own would not show its file, which cannot be read either. */
+      readonly unreadable: boolean;
+    }
+);
+
+/** The warning for a problem. `left` says what the lack of a file does, `is not drawn` in a picture. */
+export function xrefProblem(problem: XrefProblem, left = "is not drawn"): string {
+  const { name, from, path } = problem;
+  const xref = `The xref ${quoted(name)} of ${from}`;
+  const given = quoted(path);
+
+  switch (problem.kind) {
+    case "missing":
+      return `${xref} ${left}: its path ${given} finds no file from that file's folder, nor by its name there`;
+    case "itself":
+      return `${xref} ${left}: its path ${given} finds ${problem.found}, the drawing itself`;
+    case "type":
+      return `${xref} ${left}: its path ${given} finds ${problem.found}, which is not a .dwg or .dxf file`;
+    case "deep":
+      return `${xref} ${left}: a chain of xrefs is followed ${XREFS_DEEP} drawings down and no further`;
+    case "shared": {
+      const one = `CAD programs load one file for each xref name, in a drawing and everything it attaches`;
+
+      return problem.found === undefined
+        ? `${xref} has the path ${given}, which finds no file, so ${problem.drawn}, another xref's file, is used for it: ${one}`
+        : `${xref} has the path ${given}, ${problem.found}, but ${problem.drawn} is used for it: ${one}${problem.unreadable ? "" : ". Rename one of the xrefs to show both files"}`;
+    }
+  }
+}
+
 /**
  * The reads of `file`'s xrefs, from `read`, the file's read, and of theirs: each found from the
  * path the file that holds it gives, from that file's folder, or else by its name in that folder,
@@ -68,6 +144,8 @@ export interface XrefFound {
  * told each place looked where no file was, so that one appearing there is seen.
  * With `areas`, collect all the windows at a depth before reading a shared attachment.
  * Another path farther down can widen a read but never trim it.
+ * `report` is told, once the walk is done, of each xref with no file to read and of each whose
+ * name draws another file. What `readOne` leaves out is its own to tell.
  */
 export async function walkXrefs<T extends { readonly read: DrawingRead }>(
   file: string,
@@ -76,9 +154,47 @@ export async function walkXrefs<T extends { readonly read: DrawingRead }>(
   readOne: (xref: XrefFound, part: XrefPart) => Promise<T | undefined>,
   passed: (at: string) => void,
   areas?: AreaTools,
+  report?: (problem: XrefProblem) => void,
 ): Promise<Record<string, XrefGiven<T>>> {
   const xrefs: Record<string, XrefGiven<T>> = Object.create(null);
   const named = new Map<string, { xref: XrefFound; part: XrefPart; via: Set<string> }>();
+  /** Each xref met, by its holder, name and path, with the file that path finds. */
+  const met = new Map<string, Met>();
+  /** The files `readOne` gave no read of. */
+  const failed = new Set<string>();
+
+  interface Met {
+    readonly name: string;
+    readonly key: string;
+    readonly from: string;
+    readonly path: string;
+    readonly found: string | undefined;
+    /** Why the file its path finds cannot be read, when it cannot. */
+    readonly kind: "missing" | "itself" | "type" | undefined;
+  }
+
+  const meet = (from: string, { name, path }: DrawingRead["xrefs"][number], key: string): Met => {
+    // A DXF can hold two xrefs whose names differ only in case, each with its own path.
+    const id = `${from}\0${key}\0${path}`;
+    let one = met.get(id);
+
+    if (!one) {
+      const found = xrefFile(from, path, passed);
+
+      const kind =
+        found === undefined
+          ? "missing"
+          : !/\.(dxf|dwg)$/i.test(found)
+            ? "type"
+            : isFileItself(found, file)
+              ? "itself"
+              : undefined;
+
+      met.set(id, (one = { name, key, from, path, found, kind }));
+    }
+
+    return one;
+  };
 
   interface Parent {
     readonly list: DrawingRead["xrefs"];
@@ -120,14 +236,13 @@ export async function walkXrefs<T extends { readonly read: DrawingRead }>(
 
         if (path.has(key)) continue;
 
+        const own = meet(from, xref, key);
         const prior = named.get(key);
 
         if (prior && (!prior.part || prior.xref.depth === depth)) continue;
-        const found = prior?.xref.found ?? xrefFile(from, xref.path, passed);
+        const found = prior?.xref.found ?? (own.kind === undefined ? own.found : undefined);
 
-        if (found === undefined || !/\.(dxf|dwg)$/i.test(found) || isFileItself(found, file)) {
-          continue;
-        }
+        if (found === undefined) continue;
 
         const name = prior?.xref.name ?? xref.name;
         const via = new Set(prior?.via);
@@ -161,6 +276,8 @@ export async function walkXrefs<T extends { readonly read: DrawingRead }>(
         const got = held ?? (await readOne(request, part));
 
         if (got === undefined) {
+          if (part !== null) failed.add(found);
+
           // A failed extension must not leave a smaller read looking complete.
           if (prior) {
             delete xrefs[name];
@@ -186,6 +303,26 @@ export async function walkXrefs<T extends { readonly read: DrawingRead }>(
 
     level = next;
   }
+
+  if (!report) return xrefs;
+
+  for (const { name, key, from, path, found, kind } of met.values()) {
+    const held = named.get(key)?.xref;
+    const drawn = held && xrefs[held.name] ? held.found : undefined;
+
+    if (drawn === undefined) {
+      if (kind === "missing") report({ kind, name, from, path });
+      else if (kind !== undefined) report({ kind, name, from, path, found: found! });
+    } else if (found === undefined || !isFileItself(found, drawn)) {
+      const unreadable = found === undefined || kind !== undefined || failed.has(found);
+      report({ kind: "shared", name, from, path, found, drawn, unreadable });
+    }
+  }
+
+  // What is left lies past the last drawing a chain is followed to.
+  for (const { list, from } of level)
+    for (const { name, path, overlay } of list)
+      if (!overlay && !named.has(keyOf(name))) report({ kind: "deep", name, from, path });
 
   return xrefs;
 }
@@ -343,8 +480,10 @@ export interface XrefReaders {
   readonly limits?: ReadLimits;
   /** The end the reads share, as `Date.now` gives it: each gets no longer than what is left. */
   readonly deadline?: number;
-  /** Told of each xref skipped because the shared deadline left its read no time. */
-  readonly outOfTime?: (xref: XrefFound) => void;
+  /** Told of each xref whose file is found and not read, and why. */
+  readonly skipped?: (xref: XrefFound, why: string) => void;
+  /** Told of each xref with no file to read, and each whose name draws another file. */
+  readonly report?: (problem: XrefProblem) => void;
   readonly readerOf: (extension: string) => ReaderPackage | null;
   readonly ReaderRefusal: abstract new (message: string) => Error;
 }
@@ -371,15 +510,22 @@ export function editXrefs(
     async (xref) => {
       const { found } = xref;
 
-      if (reads >= XREFS_READ) return undefined;
+      if (reads >= XREFS_READ) {
+        readers.skipped?.(xref, XREFS_PAST);
+
+        return undefined;
+      }
+
       seen(found);
       let reader;
 
       try {
         reader = readers.readerOf(extname(found));
       } catch (error) {
-        if (error instanceof readers.ReaderRefusal) return undefined;
-        throw error;
+        if (!(error instanceof readers.ReaderRefusal)) throw error;
+        readers.skipped?.(xref, error.message);
+
+        return undefined;
       }
 
       reads++;
@@ -393,11 +539,7 @@ export function editXrefs(
           const most = limits?.timeoutMs ?? READ_TIMEOUT;
           const timeoutMs = Math.min(most, left);
 
-          if (timeoutMs <= 0) {
-            readers.outOfTime?.(xref);
-
-            return { skipped: XREF_OUT_OF_TIME };
-          }
+          if (timeoutMs <= 0) return { skipped: XREF_OUT_OF_TIME };
 
           shared = left <= most;
           limits = { ...limits, timeoutMs };
@@ -405,19 +547,21 @@ export function editXrefs(
 
         const got = await readers.cache.read(found, reader, limits, options);
 
-        if (shared && "skipped" in got && got.skipped.startsWith("the read took longer than")) {
-          readers.outOfTime?.(xref);
-
+        if (shared && "skipped" in got && got.skipped.startsWith("the read took longer than"))
           return { skipped: XREF_OUT_OF_TIME };
-        }
 
         return got;
       };
 
       const got = await readShown(library, read, { geometry: true });
 
-      return "read" in got ? { read: got.read } : undefined;
+      if ("read" in got) return { read: got.read };
+      readers.skipped?.(xref, got.skipped);
+
+      return undefined;
     },
     seen,
+    undefined,
+    readers.report,
   );
 }
