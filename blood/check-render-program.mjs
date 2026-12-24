@@ -27,7 +27,7 @@ const script = (body) =>
   writeFileSync(local("compiler"), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
 
 function render(args, code = 0, environment = env) {
-  const result = spawnSync(cli, ["render", ...args], {
+  const result = spawnSync(cli, ["render", "--json", ...args], {
     encoding: "utf8",
     timeout,
     env: environment,
@@ -84,7 +84,7 @@ function checkProgram() {
     ["compiler", "--input=program", "--brief=false"],
     ["compiler", "--", "--input=program"],
   ]) {
-    const bad = spawnSync(cli, ["render", ...params], { cwd, env, timeout, encoding: "utf8" });
+    const bad = spawnSync(cli, ["render", "--json", ...params], { cwd, env, timeout, encoding: "utf8" });
     assert.ifError(bad.error);
     assert.equal(bad.signal, null);
     assert.ok(bad.status === 1 || bad.status === 2);

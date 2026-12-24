@@ -1,24 +1,18 @@
 ---
 name: draw
-description: Draw, check and hand over a 2D CAD drawing with tsdraft, in TypeScript, as DXF, DWG and PDF, and change a firm's DXF or DWG through an edit file. Use before writing or editing a tsdraft drawing file, or when a brief from render is unclear. Not for 3D models.
+description: Draw, check and hand over a 2D CAD drawing with tsdraft, in Blood, as DXF, DWG and PDF, and change a firm's DXF or DWG through an edit file. Use before writing or editing a tsdraft drawing file, or when what a render says is unclear. Not for 3D models.
 ---
 
 # Draw with tsdraft
 
-Use Node.js 22.18 or later. Drawing files run as code. Open a trusted project in
-the client, and keep its installed version and module settings. Start a new
-project in an empty folder.
+A drawing is one `.blood` file, in any folder. It needs no project and no install.
 
-```sh
-npm init -y
-npm pkg set type=module
-npm install --save-dev --save-exact tsdraft@0.9.1 typescript @types/node
-```
+1. Read the primer: `tsdraft docs blood`. It is one page with all the Blood a drawing needs.
+2. Read the guide: `tsdraft docs guide`. It has the builder's calls, the loop and the page to read for
+   each task.
+3. Write the file, then call the `render` tool. Read what changed, look at the picture and fix.
 
-Read `node_modules/tsdraft/docs/guide.md` for the drawing and check loop. The plugin
-starts `tsdraft@0.9.1` as an MCP server. Skip the guide's installation and server
-registration steps. If the project uses a different version, run the project's
-`npx tsdraft` commands from its own guide.
+If there is no `render` tool, run `tsdraft render plan.blood` in the shell. It says the same.
 
-Use `render` with `check: true`. Check the exit code and TypeScript diagnostics even
-when the brief says `ok: true`. Inspect the sheet and close-ups before handoff.
+If `tsdraft` is not found, tell the user to install it and the Blood compiler. Don't look for it on npm:
+that package draws from TypeScript.
