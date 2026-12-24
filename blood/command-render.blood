@@ -36,24 +36,51 @@ priv fn render_exports(mut outputs: DxJson, req: RenderRequest, doc: std.json.Do
 }
 
 priv fn render_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let req = render_request(render_cli_args(args)?,true)?
+    let req = try {
+        front_check(args)?
+        render_request(render_cli_args(args)?,true)?
+    } catch {
+        DrawingError { message } => return command_misuse("render",message)
+        e => fail e
+    }
     req.places = font_places()
     if !req.reader_name.is_empty() {
         let reader = reader_authorize(req.reader_name,[req.file.clone()]) catch {
             DrawingError { message } => {
                 let (json,code) = reader_failure(std.sys.Clock.now(),std.sys.Fs.resolve(req.file)?,req,message)?
-                std.sys.Stdio.write_out("$json\n")?
-                return code
+                return command_answer(command_pretty(json)?,code)
             }
         }
         req.reader = .Some(move reader)
     }
+    if req.pngs.is_none() { req.pngs = .Some(65536) }
     let files = RenderQueue {}
-    let (report,code) = render_checked(req,mut files)?
+    let (report,code) = render_current(req,mut files)?
     render_queue_commit(files,req)?
-    std.sys.Stdio.write_out(report)?
-    std.sys.Stdio.write_out("\n")?
-    code
+    command_answer(command_pretty(report)?,code)
+}
+
+// Files saved during a render make its answer an old one, so it starts over.
+priv fn render_current(req: RenderRequest, mut files: RenderQueue) -> (str,u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    for _ in 0..RENDER_TRIES {
+        files = RenderQueue {}
+        try {
+            let answer = render_checked(req,mut files)?
+            if !render_moved(files) { return answer }
+        } catch { e => { if !render_moved(files) { fail e } } }
+        // An editor may write a file in parts.
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail drawing_error("The drawing's files kept changing, so there is no picture of them. Render again when they are saved")
+}
+
+priv const RENDER_TRIES: u64 = 20
+
+priv fn render_moved(files: RenderQueue) -> bool needs { std.sys.Fs } {
+    if files.sources.mixed { return true }
+    for item in files.sources.entries { if dev_version(item.path) != item.version { return true } }
+    false
 }
 
 // The compiler has its own time limit. It can report problems without
@@ -74,6 +101,7 @@ priv fn render_run(begun: u64, req: RenderRequest, mut files: RenderQueue) -> (s
     let path = if req.file == "-" { "-" } else { std.sys.Fs.resolve(req.file)? }
     let start = begun
     if req.program == "module" || req.program == "edit-module" {
+        if req.check { files.defaults.check = blood_checked(path,req.with,mut files)? }
         let made = blood_program(path,req.with,mut files) catch {
             DrawingError { message } => {
                 if files.defaults.problem.is_empty() { fail drawing_error(message) }
@@ -89,7 +117,7 @@ priv fn render_run(begun: u64, req: RenderRequest, mut files: RenderQueue) -> (s
     // A program can return a failed report after its child times out. A
     // synchronous render can also finish late, including during output
     // preparation. Decide once, before any caller publishes the queue.
-    let limit = if req.timeout_ms>0.0 { req.timeout_ms } else if !req.program.is_empty() { 120000.0 } else { 0.0 }
+    let limit = if req.timeout_ms>0.0 { req.timeout_ms } else if !req.program.is_empty() { 10000.0 } else { 0.0 }
     let budget = (limit*1000000.0).to_u64()
     files.deadline = start+budget
     let answer = render_build(start,path,req,mut files) catch {
@@ -139,7 +167,7 @@ priv fn render_document(value: str, imported: bool) -> std.json.Doc from { value
             ModelError { problems, .. } => {
                 let message = ""
                 for problem in problems {
-                    if !message.is_empty() { message.push("\ntsdraft-blood: ") }
+                    if !message.is_empty() { message.push("\ntsdraft: ") }
                     message.push(problem)
                 }
                 fail drawing_error(message)

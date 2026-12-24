@@ -6,6 +6,9 @@ priv struct AuthorStandard {
     paper: str
     plot: str
     single: bool
+    // How a refusal names the standard, and the pens it lists.
+    title: str = ""
+    pens: str = ""
     fields: Map<str,str> = Map.new()
     entries: Map<str,(str,str)> = Map.new()
     defaults: Map<str,str> = Map.new()
@@ -28,10 +31,12 @@ pub struct DrawingView {
     // Drawing units in a unit of paper at full size.
     priv metric: bool = false
     priv units: u8 = 0
+    // Tells a view of this drawing from one that has its place in another.
+    priv mark: u64 = 0
 }
 
 /// The default of an optional view, for a helper that passes one on.
-pub const NO_VIEW: DrawingView = DrawingView { slot: 0, ratio: 1.0, metric: false, units: 0 }
+pub const NO_VIEW: DrawingView = DrawingView { slot: 0, ratio: 1.0, metric: false, units: 0, mark: 0 }
 
 priv const VIEW_UNITS: [str; 5] = ["in","ft","mm","cm","m"]
 
@@ -39,10 +44,14 @@ priv const VIEW_UNITS: [str; 5] = ["in","ft","mm","cm","m"]
 pub fn from_paper(length: f64,paper_units: str,ratio: f64,units: str) -> f64 fails { DrawingError } {
     author_choice("paper units",paper_units,["in","mm"])?
     author_choice("units",units,["in","ft","mm","cm","m"])?
-    if !length.is_finite() || length < 0.0 { fail drawing_error("Invalid paper length") }
-    if !ratio.is_finite() || ratio <= 0.0 { fail drawing_error("Invalid view ratio") }
+    if !length.is_finite() { fail refusal("geometry", "The paper length must be a finite number") }
+    if !ratio.is_finite() { fail refusal("geometry", "The ratio must be a finite number") }
+    if length < 0.0 { fail refusal("geometry", "The paper length cannot be negative") }
+    if ratio <= 0.0 { fail refusal("geometry", RULE_RATIO) }
     let x = lya_length(length,ratio,paper_units,units)
-    if !(x < 1e100) { fail drawing_error("Paper length exceeds drawing limits") }
+    if !(x < 1e100) {
+        fail refusal("geometry", "The result is 1e100 drawing units or more, and the leading CAD app reads only two exponent digits from DXF. Use a shorter paper length or a smaller ratio")
+    }
     if lint_written(x) == 0.0 { 0.0 } else { x }
 }
 
@@ -56,8 +65,8 @@ pub fn DrawingView.paper(v: DrawingView, length: f64) -> f64 { view_length(v,len
 
 priv fn author_selected(entry: std.json.DocNode, discipline: str) -> str {
     let choices = entry.get("byDiscipline") ?? return standard_raw(entry)
-    // A missing discipline is an error only when this entry is used.
-    if discipline.is_empty() { return "" }
+    // A missing discipline is an error only when this entry is used, and then lists these.
+    if discipline.is_empty() { return author_disciplines(choices) }
     let chosen = choices.get(discipline) ?? return standard_raw(entry)
     let out = DxJson {}
     let fields = entry.fields()
@@ -70,7 +79,26 @@ priv fn author_selected(entry: std.json.DocNode, discipline: str) -> str {
     out.json()
 }
 
-priv fn author_discipline(s: std.json.DocNode,discipline: str,single: bool) -> str fails { DrawingError } {
+// What an entry's own disciplines are called, where the drawing names none.
+priv fn author_disciplines(choices: std.json.DocNode) -> str {
+    if choices.len() == 0 { return "byDiscipline" }
+    let listed = if choices.len() == 1 { "the discipline " } else { "the disciplines " }
+    let i = 0u64
+    let fields = choices.fields()
+    while fields.next(choices) is .Some(field) {
+        if i > 0 { listed.push(if i+1 == choices.len() { " and " } else { ", " }) }
+        listed.push(field.key_str())
+        i += 1
+    }
+    move listed
+}
+
+priv fn author_unnamed(section: str, name: str, listed: str) -> str {
+    let what = match section { "layers" => "Layer", "textRoles" => "Text role", "dimensionStyles" => "Dimension style", _ => "Leader style" }
+    "$what ${std.json.encode(name)} has fields of its own in $listed of the standard, so a drawing that uses it names its discipline, as createDrawing({ standard, discipline })"
+}
+
+priv fn author_discipline(s: std.json.DocNode,discipline: str,data: AuthorStandard) -> str fails { DrawingError } {
     let selected = ""
     if !discipline.is_empty() {
         let list = cad_field(s,"disciplines")
@@ -81,8 +109,8 @@ priv fn author_discipline(s: std.json.DocNode,discipline: str,single: bool) -> s
                 break
             }
         }
-        if selected.is_empty() { fail drawing_error("Unknown discipline $discipline") }
-        if !single { fail drawing_error("Only a sheet-per-file standard accepts a discipline") }
+        if selected.is_empty() { fail refusal("standard", author_lacks("disciplines",discipline,data)) }
+        if !data.single { fail refusal("standard", DRAWN_DISCIPLINE_ONE_DRAWING) }
     }
     move selected
 }
@@ -91,14 +119,15 @@ priv fn author_discipline(s: std.json.DocNode,discipline: str,single: bool) -> s
 priv fn standard_builder(resolved: std.json.Doc, options: DrawingOptions = DrawingOptions {},
     discipline: str = "",fields: Map<str,str> = Map.new()) -> DrawingBuilder fails { DrawingError } {
     if options.dxf != "R2018" || !options.linetypes.is_empty() || options.linetype_scale != 1.0 {
-        fail drawing_error("A standard requires R2018 and supplies the linetypes and scale")
+        fail refusal("standard", if options.dxf != "R2018" { DRAWN_R12 } else if !options.linetypes.is_empty() { DRAWN_LINETYPE_DEFINED } else { DRAWN_LINETYPE_SCALE })
     }
-    let checked = read_standard(resolved)?
+    let checked = read_standard(resolved) catch { _ => { fail refusal("standard", DRAWN_NOT_A_STANDARD) } }
     let doc = standard_parse(checked)?
     let s = doc.root()
     let data = AuthorStandard { paper: cad_str(s,"paperUnits"),plot: cad_str(s,"plotStyle"),
-        single: cad_str(s,"sheetFiles") == "sheet-per-file" }
-    let selected = author_discipline(s,discipline,data.single)?
+        single: cad_str(s,"sheetFiles") == "sheet-per-file", title: author_standard_title(s), pens: author_pens(s) }
+    author_title_defaults(mut data,s,fields)?
+    let selected = author_discipline(s,discipline,data)?
     for section in ["layers","linetypes","pens","textRoles","dimensionStyles","leaderStyles","scales","sheetFormats","titleBlocks"] {
         let list = cad_field(s,section)
         let it = list.fields()
@@ -110,7 +139,6 @@ priv fn standard_builder(resolved: std.json.Doc, options: DrawingOptions = Drawi
     data.defaults.insert("dimensionStyles",cad_str(s,"defaultDimensionStyle"))
     data.defaults.insert("leaderStyles",cad_str(s,"defaultLeaderStyle"))
     data.defaults.insert("sheetFormats",cad_str(s,"defaultSheetFormat"))
-    author_title_defaults(mut data,s,fields)?
     let config = options.clone()
     config.linetype_scale = cad_num(s,"linetypeScale",1.0)
     let d = blank_drawing(config)?
@@ -118,12 +146,97 @@ priv fn standard_builder(resolved: std.json.Doc, options: DrawingOptions = Drawi
     move d
 }
 
-priv fn author_standard_entry(d: DrawingBuilder, section: str, requested: str) -> (str,str) fails { DrawingError } {
-    let .Some(s) = d.standard else { fail drawing_error("This drawing has no standard") }
-    let name = if requested.is_empty() { s.defaults.get_cloned(section) ?? "" } else { requested.clone() }
+priv fn author_standard_title(s: std.json.DocNode) -> str {
+    "the standard ${std.json.encode(cad_str(s,"id"))} version ${cad_str(s,"version")}"
+}
+
+// The pens with their lineweights, as a refused lineweight lists them.
+priv fn author_pens(s: std.json.DocNode) -> str {
+    let list = cad_field(s,"pens")
+    if list.len() == 0 { return "The standard has no pen" }
+    let out = "The standard's pens are "
+    let i = 0u64
+    let it = list.fields()
+    while it.next(list) is .Some(pen) {
+        if i > 0 { out.push(if i+1 == list.len() { " and " } else { ", " }) }
+        out.push("${pen.key_str()} ${model_number(cad_num(pen.value,"lineweight"))}")
+        i += 1
+    }
+    out.push(" mm")
+    move out
+}
+
+priv fn author_section_rule(section: str) -> str {
+    match section {
+        "layers" => "layer-outside-standard",
+        "linetypes" => "linetype-outside-standard",
+        "pens" => "pen-outside-standard",
+        "scales" => "scale-outside-standard",
+        "dimensionStyles" => "dimension-style-outside-standard",
+        "leaderStyles" => "leader-style-outside-standard",
+        "sheetFormats" => "sheet-format-outside-standard",
+        "textRoles" => "role",
+        _ => "standard"
+    }
+}
+
+// The name is no entry of the standard. The message shows how to add one.
+priv fn author_lacks(section: str, name: str, s: AuthorStandard) -> str {
+    let n = std.json.encode(name)
+    if std.text.ascii_upper_str(name) == "STANDARD" {
+        if section == "dimensionStyles" { return "Dimension style $n is in no standard: its name in the leading CAD app would be STANDARD, which that app takes for the dimension style Standard that every drawing has. Use one of the standard's dimension styles" }
+        if section == "leaderStyles" { return "Leader style $n is in no standard: its name in the leading CAD app would be STANDARD, which is that app's own leader style. Use one of the standard's leader styles" }
+    }
+    let (kind,one,fields) = match section {
+        "layers" => ("Layer","layer","{ color: 7 }"),
+        "linetypes" => ("Linetype","linetype","{ pattern: [0.5, -0.25] }"),
+        "pens" => ("Pen","pen","{ lineweight: 0.25 }"),
+        "disciplines" => ("Discipline","discipline","{ title: $n }"),
+        "textRoles" => ("Role","text role","{ font: \"Arial\", height: 0.125 }"),
+        "scales" => ("Scale","scale","{ label: $n, ratio: 1 }"),
+        "dimensionStyles" => ("Dimension style","dimension style","role, arrowSize, extensionOffset, extensionBeyond, textGap and writing"),
+        "leaderStyles" => ("Leader style","leader style","role, arrowSize, landing and gap"),
+        _ => ("Sheet format","sheet format","paper and its titleBlock")
+    }
+    let most = match section {
+        "linetypes" => "linetypes or Continuous",
+        "textRoles" => "roles",
+        _ => "${one}s"
+    }
+    let add = if fields.starts_with("{") { "to the standard, as $section: { $n: $fields } in defineStandard" }
+        else { "to the standard's $section in defineStandard, with its $fields" }
+    "$kind $n is not a $one of ${s.title}. Add it $add, or use one of its $most"
+}
+
+priv fn author_no_default(section: str, s: AuthorStandard) -> str {
+    let given = match section {
+        "dimensionStyles" => "defaultDimensionStyle. Give the dimension the style of the standard it is drawn in, or set defaultDimensionStyle",
+        "leaderStyles" => "defaultLeaderStyle. Give the leader a leader style of the standard it is drawn in, or set defaultLeaderStyle",
+        _ => "defaultSheetFormat. Give the layout the sheetFormat it is drawn on, or set defaultSheetFormat"
+    }
+    "${capitalized(s.title)} has no $given in the standard"
+}
+
+// The entry of a name, or the section's default where none is given. The
+// fields it has are not yet there where they wait for a discipline.
+priv fn author_standard_find(d: DrawingBuilder, section: str, requested: str) -> (str,str) fails { DrawingError } {
+    let .Some(s) = d.standard else {
+        fail refusal(author_section_rule(section), match section {
+            "pens" => DRAWN_PEN_WITHOUT_STANDARD,
+            "scales" => DRAWN_SCALE_WITHOUT_STANDARD,
+            "textRoles" => DRAWN_ROLE_WITHOUT_STANDARD,
+            _ => DRAWN_ZONE_WITHOUT_STANDARD
+        })
+    }
+    let name = if given(requested) { requested.clone() } else { s.defaults.get_cloned(section) ?? "" }
+    if !given(requested) && name.is_empty() { fail refusal(author_section_rule(section), author_no_default(section,s)) }
     let key = standard_key(section,name)
-    let .Some((id,value)) = s.entries.get_cloned("$section/$key") else { fail drawing_error("Unknown $section entry $name") }
-    if value.is_empty() { fail drawing_error("Select a discipline for $section entry $name") }
+    s.entries.get_cloned("$section/$key") ?? fail refusal(author_section_rule(section), author_lacks(section,name,s))
+}
+
+priv fn author_standard_entry(d: DrawingBuilder, section: str, requested: str) -> (str,str) fails { DrawingError } {
+    let (id,value) = author_standard_find(d,section,requested)?
+    if !value.starts_with("{") { fail refusal("standard", author_unnamed(section,id,value)) }
     (move id,move value)
 }
 
@@ -136,6 +249,8 @@ priv fn put_standard_pen(d: DrawingBuilder, requested: str) -> Lineweight fails 
 
 /// Define a named standard linetype on first use and return its spelling.
 priv fn put_standard_linetype(mut d: DrawingBuilder, requested: str) -> str fails { DrawingError } {
+    let problem = author_name_issue("linetypes",requested)
+    if !problem.is_empty() { fail author_named("linetypes",requested,"undefined-linetype",problem) }
     if author_key(requested) == "continuous" { return "Continuous" }
     let (name,json) = author_standard_entry(d,"linetypes",requested)?
     if d.names.contains(author_record_key("linetypes",name)) { return name }
@@ -151,8 +266,12 @@ priv fn put_standard_linetype(mut d: DrawingBuilder, requested: str) -> str fail
 
 /// Define and select a layer, resolving its pen and linetype on first use.
 priv fn put_standard_layer(mut d: DrawingBuilder, requested: str, options: LayerState = LayerState {}) -> str fails { DrawingError } {
+    let problem = author_name_issue("layers",requested)
+    if !problem.is_empty() { fail author_named("layers",requested,"layer-name",problem) }
+    if requested == "0" { fail refusal("layer-outside-standard", DRAWN_LAYER_ZERO) }
+    let _ = author_standard_find(d,"layers",requested)?
     if options.color.is_some() || options.linetype.is_some() || options.lineweight.is_some() || options.plot.is_some() {
-        fail drawing_error("The standard supplies the layer properties")
+        fail author_named("layers",requested,"layer-differs-from-standard",DRAWN_LAYER_PROPERTIES)
     }
     let (name,json) = author_standard_entry(d,"layers",requested)?
     let doc = read_json(json)?
@@ -167,23 +286,29 @@ priv fn put_standard_layer(mut d: DrawingBuilder, requested: str, options: Layer
     put_layer(mut d, name,layer)?
 }
 
+priv fn view_mark(text: str) -> u64 {
+    let mark = 7u64
+    for c in text.chars() { mark = (mark*31+c.to_u64()) % 1000000007 }
+    mark
+}
+
 priv fn author_view(d: DrawingBuilder,id: str,scale: str,slot: u64) -> AuthorView fails { DrawingError } {
     let (name,json) = author_standard_entry(d,"scales",scale)?
-    let .Some(s) = d.standard else { fail drawing_error("Declare views with a standard") }
+    let .Some(s) = d.standard else { fail refusal("scale-outside-standard", DRAWN_SCALE_WITHOUT_STANDARD) }
     let doc = read_json(json)?
     let ratio = cad_num(doc.root(),"ratio")
     let units = 0u8
     while units < 4 && VIEW_UNITS[units.to_u64()] != d.units { units += 1 }
     AuthorView { id:id.clone(),scale:move name,label:cad_str(doc.root(),"label"),ratio,
-        shown:DrawingView { slot,ratio,metric:s.paper == "mm",units } }
+        shown:DrawingView { slot,ratio,metric:s.paper == "mm",units,mark:view_mark("$id/$name") } }
 }
 
 /// Reserve a drawing-wide id. A view is drawing metadata, never a JSON table.
 priv fn put_view(mut d: DrawingBuilder, id: str, scale: str) -> DrawingView fails { DrawingError } {
-    let issue = rule_id(id)
-    if !issue.is_empty() { fail drawing_error(issue) }
+    if d.standard.is_none() { fail refusal("scale-outside-standard", DRAWN_SCALE_WITHOUT_STANDARD) }
+    author_sound("id",rule_id(id))?
     let key = author_key(id)
-    if d.ids.contains(key) { fail drawing_error("Duplicate id $id") }
+    if d.ids.contains(key) { fail author_twin_id(d,id) }
     let view = author_view(d,id,scale,d.views.len()+1)?
     let _ = author_entity_handles(mut d,.Some(id.clone()),.Entity)?
     let _ = d.ids.insert(key)

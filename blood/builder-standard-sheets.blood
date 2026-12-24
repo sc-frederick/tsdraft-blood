@@ -26,49 +26,70 @@ priv struct StandardViewport {
     priv twist: Option<f64> = .None
 }
 
-priv fn put_begin_standard_layout(mut d: DrawingBuilder,name: str,format: str = "") fails { DrawingError } {
+priv fn put_begin_standard_layout(mut d: DrawingBuilder,name: str,format: str = UNSET_TEXT) fails { DrawingError } {
+    let _ = author_layout_new(d,name)?
+    let (id,paper,plot) = author_standard_sheet(d,name,format) catch {
+        DrawingError { message, rule, .. } => { fail author_named("layouts",name,rule,message) }
+    }
+    put_begin_layout(mut d, name,paper,plot)?
+    d.space.sheet.format = move id
+}
+
+// The paper and plot styles of a new sheet, which the standard may allow just one of.
+priv fn author_standard_sheet(d: DrawingBuilder, name: str, format: str) -> (str,str,Option<str>) fails { DrawingError } {
     let (id,json) = author_standard_entry(d,"sheetFormats",format)?
     let doc = read_json(json)?
-    let .Some(s) = d.standard else { fail drawing_error("Missing standard") }
+    let .Some(s) = d.standard else { fail refusal("layout", DRAWN_ZONE_WITHOUT_STANDARD) }
     let audit = standard_name(name).audit
     for key in d.names.keys_view() {
         if !key.starts_with("layouts/") { continue }
-        if s.single { fail drawing_error("This standard allows one sheet per file") }
-        if standard_name(d.names.get_cloned(key) ?? "").audit == audit { fail drawing_error("Duplicate layout name") }
+        if s.single { fail refusal("sheet-per-file", DRAWN_SECOND_LAYOUT) }
+        let other = d.names.get_cloned(key) ?? ""
+        if standard_name(other).audit == audit {
+            fail refusal("duplicate-layout", "The leading CAD app's AUDIT takes this name and that of the layout ${std.json.encode(other)} for one, as it takes a composed letter and its decomposed form, ß and ss, a name with a soft hyphen and without, and σ and ς. That app keeps both layouts, and a drawing drawn to a standard holds its layouts' names to AUDIT's comparison, as it holds its blocks' and its text styles'. Give this layout another name")
+        }
     }
     let table = cad_str(doc.root(),"plotStyle",s.plot)
     let plot: Option<str> = if table == "monochrome.ctb" { .None } else { .Some(move table) }
-    put_begin_layout(mut d, name,cad_str(doc.root(),"paper"),plot)?
-    d.space.sheet.format = move id
+    let paper = cad_str(doc.root(),"paper")
+    let (units,_,_) = rule_paper(paper)
+    if units != s.paper { fail refusal("layout", "the paper ${std.json.encode(paper)} is in $units, and ${s.title} has its paper units in ${s.paper}: a sheet of a standard is in the standard's paper units, which its text roles and dimension styles are sized in") }
+    (move id,move paper,move plot)
 }
 
 priv fn author_sheet_format(d: DrawingBuilder) -> str fails { DrawingError } {
     author_require_sheet(d)?
-    if d.space.sheet.format.is_empty() { fail drawing_error("Open a standard layout first") }
+    if d.space.sheet.format.is_empty() { fail refusal("layout", DRAWN_TITLE_BLOCK_WITHOUT_STANDARD) }
     let (_,json) = author_standard_entry(d,"sheetFormats",d.space.sheet.format)?
     json
 }
 
 priv fn put_zone(d: DrawingBuilder,name: str) -> SheetZone fails { DrawingError } {
     author_require_sheet(d)?
-    if d.space.sheet.format.is_empty() { fail drawing_error("Open a standard layout first") }
+    if d.space.sheet.format.is_empty() { fail refusal("layout", DRAWN_ZONE_WITHOUT_STANDARD) }
     put_standard_zone(d, d.space.sheet.format,name)?
 }
 
 /// Query a zone before opening a sheet, for sizing model geometry.
 priv fn put_standard_zone(d: DrawingBuilder, sheet_format: str, name: str) -> SheetZone fails { DrawingError } {
-    let (_,json) = author_standard_entry(d,"sheetFormats",sheet_format)?
+    let (id,json) = author_standard_entry(d,"sheetFormats",sheet_format)?
     let format = read_json(json)?
-    author_zone(cad_field(format.root(),"zones"),name)?
+    author_zone(cad_field(format.root(),"zones"),name,id)?
 }
 
-priv fn author_zone(zones: std.json.DocNode, name: str) -> SheetZone fails { DrawingError } {
+priv fn author_zone(zones: std.json.DocNode, name: str, format: str) -> SheetZone fails { DrawingError } {
     let key = standard_key("zones",name)
+    let names = ""
+    let last = ""
     let it = zones.fields()
     while it.next(zones) is .Some(f) {
+        if !last.is_empty() { names.push(if names.is_empty() { last } else { ", $last" }) }
+        last = f.key_str()
         if standard_key("zones",f.key_str()) == key { return author_box(f.value)? }
     }
-    fail drawing_error("No zone $name in this sheet format")
+    let listed = if last.is_empty() { "It has no zone, so lay the sheet out by its drawingArea" }
+        else if names.is_empty() { "Its zones are $last" } else { "Its zones are $names and $last" }
+    fail refusal("layout", "The sheet format ${std.json.encode(format)} has no zone ${std.json.encode(name)}. $listed")
 }
 
 priv fn author_box(box: std.json.DocNode) -> SheetZone fails { DrawingError } {
@@ -86,25 +107,14 @@ priv fn put_standard_viewport(mut d: DrawingBuilder,view: str,corner: Point,widt
     options: StandardViewport = StandardViewport {}) fails { DrawingError } {
     author_require_sheet(d)?
     let v = author_declared_view(d,view)?
-    let (paper,_,_) = rule_paper(d.space.paper)
-    let ask = DxJson {}
-    ask.text("paper",paper)
-    ask.text("units",d.units)
-    ask.put("corner",author_point(corner)?)
-    ask.put("center",author_point(center)?)
-    ask.put("width",author_size(width,"width")?)
-    ask.put("height",author_size(height,"height")?)
-    ask.num("ratio",v.ratio)
-    if options.twist is .Some(turn) { ask.put("twist",author_number(turn)?) }
-    let doc = read_json(ask.json())?
-    let checked = read_json(lya_view(doc.root(),false)?)?
-    if checked.root().get("problem").is_some() { fail drawing_error(cad_str(checked.root(),"problem")) }
     let item = Viewport { id:.Some(options.id.clone() ?? v.id.clone()),view:.Some(v.id.clone()),corner,width,height,center,
         ratio:v.ratio,frozen_layers:options.frozen_layers.clone(),twist:options.twist }
     if options.id.is_none() {
         let key = author_key(v.id)
         let shown = "shown/$key"
-        if d.ids.contains(shown) { fail drawing_error("Give this viewport an id of its own") }
+        if d.ids.contains(shown) {
+            fail refusal("duplicate-id", "The view ${std.json.encode(v.id)} is already shown by a viewport that took its id. Give this viewport an id of its own, as { view: ${v.id}, id: ${std.json.encode("${v.id}-2")}, center }")
+        }
         // Temporarily lend the declaration's id to the normal viewport
         // writer. A discarded sheet releases only the borrowed use.
         let _ = d.ids.remove(key)
@@ -129,7 +139,7 @@ priv fn author_sheet_label(sheet: AuthorSheet) -> str {
 priv fn author_finish_sheet(mut d: DrawingBuilder) fails { DrawingError } {
     if d.space.sheet.format.is_empty() { return }
     if d.standard is .Some(s) && s.single && d.space.sheet.number.is_empty() && !s.fields.contains("number") {
-        fail drawing_error("A sheet-per-file drawing requires a sheet number")
+        fail refusal("sheet-per-file", DRAWN_SHEET_WITHOUT_NUMBER)
     }
     if d.space.sheet.scale_tags.is_empty() || d.space.sheet.label.is_empty() { return }
     let label = author_sheet_label(d.space.sheet)
