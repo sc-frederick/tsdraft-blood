@@ -64,29 +64,51 @@ priv fn px_mix(over: u32, under: u32, a: u32) -> u32 {
     even | odd
 }
 
-priv fn px_copy(mut p: Px) -> Vec<u8> {
-    let copy = p.spare.pop() ?? Vec.with_capacity<u8>(p.canvas.pixels.len())
-    copy.clear()
-    copy.push_bytes(p.canvas.pixels.view_of())
-    move copy
+// Keep the rows an outline is about to draw on, for each open group. An edit's
+// picture can have a group for every entity, so never copy the whole canvas.
+priv fn px_touch(mut p: Px, b: svg.BBox) {
+    if !b.valid { return }
+    let y0 = px_edge(b.min_y.floor()-1.0,p.canvas.height)
+    let y1 = px_edge(b.max_y.ceil()+1.0,p.canvas.height)
+    if y0 >= y1 { return }
+    let stride = p.canvas.width*4
+    for i in 0..p.holds.len() {
+        let from = p.holds[i].y0
+        let to = p.holds[i].y1
+        if from == to { from = y0; to = y0 }
+        if y0 < from {
+            let _ = std.slice.copy_bytes(mut p.holds[i].before.slice_mut(y0*stride,from*stride),p.canvas.pixels[y0*stride..from*stride])
+            from = y0
+        }
+        if y1 > to {
+            let _ = std.slice.copy_bytes(mut p.holds[i].before.slice_mut(to*stride,y1*stride),p.canvas.pixels[to*stride..y1*stride])
+            to = y1
+        }
+        p.holds[i].y0 = from
+        p.holds[i].y1 = to
+    }
 }
 
 // Blend a finished group with what was there before it.
 priv fn px_release(mut p: Px, data: [u8]) fails { PageError } {
     let hold = p.holds.pop() ?? { fail PageError {} }
     let stride = p.canvas.width*4
-    let size = p.canvas.pixels.len()
     let share = (hold.opacity*255.0+0.5).to_u32()
-    let b = PxBounds { x1:p.canvas.width, y1:p.canvas.height }
     if hold.clip is .Some(clip) {
         p.path.clear()
         if clip.rect.path != 0 { px_path(mut p,data,clip.rect.path,false,clip.matrix)? }
         else { px_box_path(mut p.path,clip.matrix,clip.rect) }
-        b = px_mask(mut p,clip.rect.even)?
-        let _ = std.slice.copy_bytes(mut p.canvas.pixels.slice_mut(0,b.y0*stride),hold.before[0..b.y0*stride])
-        let _ = std.slice.copy_bytes(mut p.canvas.pixels.slice_mut(b.y1*stride,size),hold.before[b.y1*stride..size])
+        let b = px_mask(mut p,clip.rect.even)?
+        for y in hold.y0..hold.y1 {
+            if y >= b.y0 && y < b.y1 { continue }
+            let _ = std.slice.copy_bytes(mut p.canvas.pixels.slice_mut(y*stride,(y+1)*stride),hold.before[y*stride..(y+1)*stride])
+        }
         for y in b.y0..b.y1 {
             let row = y*stride
+            if y < hold.y0 || y >= hold.y1 {
+                std.slice.fill(mut p.mask.pixels.slice_mut(row+b.x0*4,row+b.x1*4),0u8)
+                continue
+            }
             let to = p.canvas.pixels.slice_mut(row,row+stride)
             let from = hold.before[row..row+stride]
             let mask = p.mask.pixels.slice_mut(row,row+stride)
@@ -106,9 +128,9 @@ priv fn px_release(mut p: Px, data: [u8]) fails { PageError } {
             std.slice.fill(mut mask[left..right],0u8)
         }
     } else {
-        let to = p.canvas.pixels.slice_mut(0,size)
-        let i = 0u64
-        while i < size {
+        let to = p.canvas.pixels.slice_mut(0,hold.y1*stride)
+        let i = hold.y0*stride
+        while i < hold.y1*stride {
             std.bytes.store_u32_le_slice(mut to,i,px_mix(std.bytes.load_u32_le(to,i),std.bytes.load_u32_le(hold.before,i),share))
             i += 4
         }
@@ -165,6 +187,7 @@ priv fn px_shade(mut p: Px, name: str, m: PageMatrix, even: bool) fails { PageEr
     let .Some(back) = px_inverse(page_compose(m,p.gradients[index].frame)) else { return }
     let colors = Vec.filled(1025,0u32)
     for i in 0..1025 { colors[i] = px_stop_color(p.gradients[index].stops,i.to_f64()/1024.0) }
+    px_touch(mut p,svg.path_bbox(p.path))
     let b = px_mask(mut p,even)?
     let stride = p.canvas.width*4
     for y in b.y0..b.y1 {
@@ -233,6 +256,7 @@ priv fn px_image(mut p: Px, data: [u8], t: PageTag, m: PageMatrix) fails { PageE
     }
     p.path.clear()
     px_box_path(mut p.path,m,PageRectangle { x:0.0, y:0.0, w:1.0, h:1.0 })
+    px_touch(mut p,svg.path_bbox(p.path))
     let b = px_mask(mut p,false)?
     let .Some(source) = p.images[index].shown else { return }
     let stride = p.canvas.width*4
