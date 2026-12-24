@@ -4,7 +4,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
-| 1 reference     | 211  | 0       | 14          | Scripts, of 225. 13 are track 5's and `write-job-parity` has no replacement. [Below](#the-check-scripts) |
+| 1 reference     | 212  | 0       | 13          | Scripts, of 225. The 13 are track 5's. [Below](#the-check-scripts), with the saved runs and calls |
 | 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 0    | 22      | 387         | None is a Blood test yet. 414 recorded cases replay through `dist/replay`: 392 match TypeScript in every call it can replay, 22 do not. Calls to edit, picture and SVG functions are not replayed yet. All 97 `calls` files pass |
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
@@ -17,15 +17,12 @@ TypeScript, JavaScript and npm files left: 457 (started at 915)
 
 ## The check scripts
 
-225 `check-*.mjs` compared Blood with TypeScript. 211 are gone: what they compared is saved in `calls`,
-`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). These 14 remain:
-
-- 13 in track 5's area, still in `blood/`: `cli-dev-http`, `cli-dev-watch`, `cli-publish`, `dev-command`,
-  `edit-module`, `module-host`, `reader-host`, `reader-render`, `render-program`, `render-typescript`,
-  `write-cli`, `write-place` and `write-races`. `module-host.mjs`, `reader-host.mjs` and
-  `build-module-host.mjs` are with them. They don't run in CI: they need Node and the adapters.
-- `write-job-parity` is deleted with nothing in its place. Its edits were TypeScript. It wrote a DWG
-  xref and its DXF host in one job, with one picture in both, and compared the pages and PDFs.
+225 `check-*.mjs` compared Blood with TypeScript. 212 are gone: what they compared is saved in `calls`,
+`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). These 13 remain in `blood/`,
+all in track 5's area: `cli-dev-http`, `cli-dev-watch`, `cli-publish`, `dev-command`, `edit-module`,
+`module-host`, `reader-host`, `reader-render`, `render-program`, `render-typescript`, `write-cli`,
+`write-place` and `write-races`. `module-host.mjs`, `reader-host.mjs` and `build-module-host.mjs` are
+with them. CI doesn't run them, since they need Node and the adapters.
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
