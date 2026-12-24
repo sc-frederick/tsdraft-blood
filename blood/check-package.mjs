@@ -359,7 +359,8 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "output",
-    "rewrite_dxf",
+    "dxf_document",
+    "sha256",
     "rewrite_dwg",
     "dwg",
     "lint",
@@ -368,7 +369,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "object_read",
     "quick",
     "handles",
-    "edit_dxf",
     "dxf_r2018",
     "dxf_read",
     "sections",

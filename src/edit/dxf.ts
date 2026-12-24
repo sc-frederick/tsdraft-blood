@@ -1,16 +1,15 @@
 // `editDXF`: the edited copy of a firm's DXF. Each record the edit does not change is copied as
 // the file holds it, line ends included, so an edit that changes nothing gives the file back.
-import { DxfDocumentReader, type DxfDocument } from "../read/document.ts";
+import { dxfDocument, type DxfDocument } from "../read/document.ts";
 import { BINARY } from "../read/groups.ts";
 import type { DrawingRead } from "../read/model.ts";
 import { sha256 } from "../sha256.ts";
-import { recordEdits, type RecordEdits } from "./dxf-records.ts";
+import { recordEdits } from "./dxf-records.ts";
 import { lintEdit } from "./lint.ts";
 import { addedOf, startsOf } from "./added.ts";
 import { planRecord } from "./additions.ts";
 import { replacement, withReplacement, writesAdditions } from "./replaced.ts";
 import {
-  type AddedRecords,
   addedRecords,
   addRecord,
   dxfAdditionsFile,
@@ -19,8 +18,16 @@ import {
 } from "./dxf-additions.ts";
 import { EditError, editToMake, type Edit } from "./model.ts";
 import { copies, copyPlan } from "./copy.ts";
-import { copiedRecords, type CopiedRecords } from "./dxf-copy.ts";
+import { copiedRecords } from "./dxf-copy.ts";
 import { xrefPathsHeld } from "./xref.ts";
+
+/** What an edit asks of a file as a whole: its SHA-256, and where its records are. */
+export interface DxfFile {
+  sha256(bytes: Uint8Array): string;
+  document(bytes: Uint8Array): DxfDocument;
+}
+
+export const dxfFile: DxfFile = { sha256, document: dxfDocument };
 
 /** The one format an edit writes: the 2018 format's. */
 export const EDIT_VERSION = "AC1032";
@@ -51,13 +58,11 @@ export function headerValue(bytes: Uint8Array, doc: DxfDocument, name: string): 
  * The document of a DXF an edit may be made in, or an `EditError` for one it refuses: one given
  * as binary, past the document's caps, or of a format other than 2018's.
  */
-export function editableDXF(bytes: Uint8Array): DxfDocument {
+function editableDXF(bytes: Uint8Array, file: DxfFile): DxfDocument {
   const head = new TextDecoder("latin1").decode(bytes.subarray(0, BINARY.length));
 
   if (head === BINARY) throw new EditError("The file is a binary DXF, which no edit takes");
-  const reader = new DxfDocumentReader();
-  reader.push(bytes);
-  const doc = reader.end();
+  const doc = file.document(bytes);
 
   if (doc.capped)
     throw new EditError("The file holds more records than an edit lists, so no edit takes it");
@@ -71,10 +76,8 @@ export function editableDXF(bytes: Uint8Array): DxfDocument {
   return doc;
 }
 
-/** Checks that the bytes are those the edit was planned on, and those the read was of. */
-export function checkHash(bytes: Uint8Array, edit: Edit, read: DrawingRead | undefined): void {
-  const hash = sha256(bytes);
-
+/** Checks that the bytes, by their SHA-256, are those the edit was planned on, and those the read was of. */
+function checkHash(hash: string, edit: Edit, read: DrawingRead | undefined): void {
   if (hash !== edit.sha256)
     throw new EditError(
       `The file's SHA-256 is ${hash}, not the ${edit.sha256} the edit was planned on: it changed after the edit was planned`,
@@ -89,26 +92,20 @@ export function checkHash(bytes: Uint8Array, edit: Edit, read: DrawingRead | und
  * is not the edit's, for a file an edit refuses, and for a statement it cannot make.
  */
 export function editDXF(bytes: Uint8Array, edit: Edit, read: DrawingRead): Uint8Array {
-  return editDXFWithRecords(bytes, edit, read);
+  return editDXFWith(bytes, edit, read, dxfFile);
 }
 
-interface RecordRewrite extends RecordEdits {
-  readonly bytes: Uint8Array;
-  readonly doc: DxfDocument;
-  readonly extra?: { readonly copied: CopiedRecords; readonly added: AddedRecords };
-}
-
-/** A rewriter can decline a plan, leaving the original pass to write it or diagnose it. */
-export function editDXFWithRecords(
+/** `editDXF`, with the file's SHA-256 and its records found by `source`. */
+export function editDXFWith(
   bytes: Uint8Array,
   edit: Edit,
   read: DrawingRead,
-  rewrite?: (records: RecordRewrite) => Uint8Array | undefined,
+  source: DxfFile,
 ): Uint8Array {
   try {
     const made = editToMake(edit);
-    checkHash(bytes, made, read);
-    const doc = editableDXF(bytes);
+    checkHash(source.sha256(bytes), made, read);
+    const doc = editableDXF(bytes, source);
 
     const adds = writesAdditions(read, made);
     const copying = copies(made);
@@ -127,7 +124,9 @@ export function editDXFWithRecords(
         ? recordEdits(bytes, doc, stated, read)
         : { erased: new Set<number>(), patched: new Map<number, Uint8Array>() };
 
-    let extra: RecordRewrite["extra"];
+    let before: ReadonlyMap<number, string> = new Map();
+    let texts: ReadonlyMap<number, string> = new Map();
+    let seed: ReturnType<typeof withHandseed>;
 
     if (adds || copying) {
       const file = dxfAdditionsFile(bytes, doc);
@@ -164,18 +163,6 @@ export function editDXFWithRecords(
               base,
             );
 
-      extra = { copied, added };
-    }
-
-    const result = rewrite?.({ bytes, doc, erased, patched, ...(extra && { extra }) });
-
-    if (result !== undefined) return result;
-    let before: ReadonlyMap<number, string> = new Map();
-    let texts: ReadonlyMap<number, string> = new Map();
-    let seed: ReturnType<typeof withHandseed>;
-
-    if (extra) {
-      const { copied, added } = extra;
       const joined = new Map(copied.before);
 
       for (const [i, t] of added.before) joined.set(i, (joined.get(i) ?? "") + t);

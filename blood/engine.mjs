@@ -11,7 +11,7 @@ import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
-import { editDXF } from "./edit-dxf.mjs";
+import { dxfEdits } from "./edit-dxf.mjs";
 import { containerReader } from "./read-container.mjs";
 import { objectReader } from "./object-read.mjs";
 import { previewAPI } from "./preview.mjs";
@@ -86,11 +86,11 @@ export const symbols = [
   "tsdraft_import_dxf",
   "tsdraft_import_dxf_geometry",
   "tsdraft_dxf_read",
-  "tsdraft_edit_dxf",
+  "tsdraft_dxf_document",
+  "tsdraft_sha256",
   "tsdraft_check_edit",
   "tsdraft_rewrite_dwg",
   "tsdraft_rewrite_dxf",
-  "tsdraft_rewrite_dxf_read",
   "tsdraft_rewrite_supported",
   "tsdraft_render",
   "tsdraft_views",
@@ -217,7 +217,7 @@ export function createAdapters(call) {
     return toDXFR12(drawing, call, validation.lint);
   }
 
-  const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
+  const { editDXF, dxfEditor } = dxfEdits(call);
   const preview = previewAPI(call, tsdraft);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
@@ -324,10 +324,9 @@ export function createAdapters(call) {
 
       return await readDWGInput(call, input, options, storedPage, reader, decodeContainer);
     },
-    editDXF: editDxf,
+    editDXF,
     dxfEditor: {
-      ...tsdraft.dxfEditor,
-      edit: editDxf,
+      ...dxfEditor,
       async read(bytes, only, blocks, fieldText) {
         const options = {
           geometry: true,

@@ -5,12 +5,12 @@ import assert from "node:assert/strict";
 const encoder = new TextEncoder();
 const symbol = "tsdraft_rewrite_supported";
 
-function request(read, plan, dwg) {
+function request(read, plan) {
   const a = encoder.encode(JSON.stringify(plan));
   const r = encoder.encode(JSON.stringify(read));
   const data = new Uint8Array(6 + a.length + r.length);
   new DataView(data.buffer).setUint32(0, a.length, true);
-  data[4] = Number(dwg);
+  data[4] = 1;
   // Defer lint so a lint refusal cannot hide a policy mistake.
   data[5] = 1;
   data.set(a, 6);
@@ -19,11 +19,11 @@ function request(read, plan, dwg) {
   return data;
 }
 
-export function checkRewritePolicy(call, dwg, read, move, previous, replay) {
+export function checkRewritePolicy(call, read, move, previous, replay) {
   function check(source, plan, expected, change) {
     const copy = structuredClone(source);
     change?.(copy);
-    const result = call(symbol, request(copy, plan, dwg), 2, true);
+    const result = call(symbol, request(copy, plan), 2, true);
     assert.deepEqual([...result], expected);
   }
 
@@ -52,7 +52,7 @@ export function checkRewritePolicy(call, dwg, read, move, previous, replay) {
     r.blocks.push(r.blocks.find((b) => b.name === "Pin"));
   });
 
-  const data = request(read, move, dwg);
+  const data = request(read, move);
   assert.equal(call(symbol, data, 1, true), undefined);
   assert.equal(call(symbol, data.subarray(0, 6), 2, true), undefined);
   data[5] = 2;
