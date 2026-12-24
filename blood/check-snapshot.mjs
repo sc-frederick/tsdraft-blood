@@ -12,7 +12,7 @@ import { DrawingError } from "../src/lint.ts";
 import { createAdapters } from "./engine.mjs";
 import { measuredStyle } from "./measured-style.mjs";
 import * as current from "./dwg-snapshot.mjs";
-import { forTypeScript, quickest } from "./quickest.mjs";
+import { bloodsJobs, quickest } from "./quickest.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
 let compared = 0;
@@ -119,62 +119,74 @@ assert.throws(
   (error) => error instanceof DrawingError && capped(error.diagnostics).length === 1,
 );
 
-// The package gives Blood a drawing that viewports draw many times over, unless it is over the
-// limit, and TypeScript the rest. It decides that without packing one or running its code.
-const texts = (length, views) => ({
+// The package gives each job of a drawing to the quicker engine. It decides that without packing
+// the drawing or running its code.
+const plain = (entities, viewports = 0) => ({
   ...drawing,
-  entities: Array.from({ length: 12_000 }, (_, i) => ({
-    kind: "text",
-    layer: "0",
-    at: [i, 0],
-    value: "x".repeat(length),
-  })),
+  entities,
   blocks: [],
-  layouts: Array.from({ length: views }, (_, k) => ({
-    name: `L${k}`,
-    entities: [],
-    viewports: [{}],
-  })),
+  layouts: [{ name: "A", entities: [], viewports: Array(viewports).fill({}) }],
   xrefs: [],
 });
 
-const [once, often, over] = [texts(1, 8), texts(1000, 9), texts(1500, 9)];
+const some = (length, item) => Array.from({ length }, () => ({ layer: "0", at: [0, 0], ...item }));
+const texts = (length) => some(12_000, { kind: "text", value: "x".repeat(length) });
 
-assert.ok(current.drawingBytes(often, omit));
+const table = {
+  kind: "table",
+  columns: Array(5).fill(1),
+  rows: Array(1000).fill(Array(5).fill("A")),
+};
 
-assert.equal(current.drawingBytes(over, omit), undefined);
+const dimensions = some(2000, { kind: "linear-dimension" });
+const [bloods, ours] = [true, false];
 
-assert.deepEqual([once, often, over].map(forTypeScript), [true, false, true]);
+const cases = [
+  ["plain texts", plain(texts(1)), [ours, ours, ours]],
+  ["texts in many viewports", plain(texts(1000), 9), [ours, bloods, bloods]],
+  ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours]],
+  ["a table", plain([table]), [bloods, bloods, bloods]],
+  ["dimensions", plain(dimensions), [bloods, bloods, ours]],
+  ["leaders", plain(some(1000, { kind: "leader" })), [bloods, bloods, bloods]],
+  ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours]],
+  ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
+];
 
-const sheets = { ...once, entities: [], layouts: often.layouts };
-
-assert.equal(forTypeScript(sheets), true);
-
-assert.equal(forTypeScript({ ...sheets, xrefs: [{}] }), false);
+for (const [name, value, [text, pictures, checks]] of cases) {
+  assert.deepEqual(bloodsJobs(value), { text, pictures, checks }, name);
+}
 
 const guarded = {
-  ...once,
+  ...plain([]),
   get entities() {
     return assert.fail("ran a getter");
   },
 };
 
-assert.equal(forTypeScript(guarded), false);
+assert.deepEqual(bloodsJobs(guarded), { text: bloods, pictures: bloods, checks: bloods });
 
-let packed = 0;
+assert.ok(current.drawingBytes(cases[1][1], omit));
 
-const counting = quickest({
+assert.equal(current.drawingBytes(cases[2][1], omit), undefined);
+
+const calls = [];
+const record = (name) => (_library, _drawing, _given, job) => (calls.push(name), job?.());
+
+const routed = quickest({
   ...engine,
-  inOneRun: (_library, _drawing, _given, job) => {
-    packed++;
-
-    return job();
-  },
+  inOneRun: record("inOneRun"),
+  dimensionWarnings: record("dimensionWarnings"),
+  drawingSummaries: record("drawingSummaries"),
 });
 
-for (const value of [once, over, often]) counting.inOneRun(undefined, value, [], () => {});
+for (const [, value] of [cases[0], cases[2], cases[4]]) {
+  routed.inOneRun(undefined, value, [], () => {
+    routed.dimensionWarnings(undefined, value, {}, false, () => calls.push("ours"));
+    routed.drawingSummaries(undefined, value, () => calls.push("ours"));
+  });
+}
 
-assert.equal(packed, 1);
+assert.deepEqual(calls, ["ours", "ours", "ours", "ours", "inOneRun", "ours", "drawingSummaries"]);
 
 const short = points.slice(0, 63);
 const edge = points.slice(0, 64);
