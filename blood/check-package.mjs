@@ -214,7 +214,7 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.equal(api.toDXF(sheet,version), original.toDXF(sheet,version));
     const dwg = api.toDWG(sheet);
     assert.deepEqual(dwg, original.toDWG(sheet));
-    // A getter uses the adapter for writing DWG sections individually.
+    // TypeScript writes a drawing with a getter, and Blood only compresses its pages.
     const lazy = { ...sheet, get entities(){return sheet.entities;} };
     assert.deepEqual(api.toDWG(lazy),dwg);
     assert.deepEqual(await api.readDWG(dwg), await original.readDWG(dwg));
@@ -363,6 +363,7 @@ export { createSession, toPNG, fromBytes, dxf };
     "sha256",
     "rewrite_dwg",
     "dwg",
+    "compress_page",
     "lint",
     "plot",
     "object_read",
