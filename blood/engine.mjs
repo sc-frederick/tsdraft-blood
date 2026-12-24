@@ -9,7 +9,7 @@ import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgFiles } from "./edit-dwg.mjs";
-import { dwgJSON, toDWG } from "./container.mjs";
+import { compressPage, dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
 import { previewAPI } from "./preview.mjs";
@@ -53,8 +53,6 @@ import { plotAPI } from "./document.mjs";
 import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
 
-const capacity = DEFAULT_PAGE_SIZE + 4 + Math.ceil((DEFAULT_PAGE_SIZE - 18) / 255);
-
 export const symbols = [
   "tsdraft_compress_page",
   "tsdraft_decompress_page",
@@ -69,12 +67,8 @@ export const symbols = [
   "tsdraft_measure",
   "tsdraft_paragraph",
   "tsdraft_paragraph_layout",
-  "tsdraft_container",
-  "tsdraft_sections",
   "tsdraft_handles",
   "tsdraft_quick",
-  "tsdraft_objects",
-  "tsdraft_fields",
   "tsdraft_import_dwg_with",
   "tsdraft_import_dxf_with",
   "tsdraft_check_read",
@@ -172,14 +166,6 @@ export function createEngine(call) {
 
 /** Every call Blood implements, for the checks that compare them with TypeScript. */
 export function createAdapters(call) {
-  function compressPage(page) {
-    if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
-      throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
-    }
-
-    return call("tsdraft_compress_page", page, capacity);
-  }
-
   function decompressPage(encoded, expectedLength) {
     if (
       !(encoded instanceof Uint8Array) ||
@@ -295,7 +281,7 @@ export function createAdapters(call) {
     ...dwgEdits,
     ...paragraphs,
     deflatePDF: plots.deflatePDF,
-    compressPage,
+    compressPage: (page) => compressPage(page, call),
     decompressPage,
     dwgJSON(json) {
       return within(() => dwgJSON(json, call));

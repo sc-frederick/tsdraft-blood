@@ -337,9 +337,6 @@ export function layoutFile(
   return file.slice();
 }
 
-/** Internal alternate for `buildContainer` with its default options. */
-export type ContainerBuilder = (sections: readonly SectionInput[]) => Uint8Array;
-
 /** Builds a whole file from section contents. */
 export function buildContainer(
   sections: readonly SectionInput[],

@@ -244,14 +244,6 @@ export class BitWriter {
     if (rest) this.bits(0, 8 - rest);
   }
 
-  /** Copies the zero-padded bytes into a batch and returns the next offset. */
-  copyTo(target: Uint8Array, offset: number): number {
-    const length = Math.ceil(this.len / 8);
-    target.set(this.buf.subarray(0, length), offset);
-
-    return offset + length;
-  }
-
   /** The bytes written, zero-padded to a whole byte. */
   toBytes(): Uint8Array {
     return this.buf.slice(0, (this.len + 7) >> 3);
