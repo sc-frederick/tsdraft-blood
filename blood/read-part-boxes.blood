@@ -94,9 +94,6 @@ pub struct ReadBoxes {
     styles: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
     dimensions: std.BTreeMap<str,ReadStyle> = std.BTreeMap.new()
     widest: ReadStyle = ReadStyle {}
-    // A public filter sees finished positions and decoded edges. Import passes
-    // may still lack these, and defer anonymous dimension/table pictures.
-    finished: bool = false
     // DXF gives an entity of a space its block's handle after it is kept, so
     // until then the block is found by name, unless a table names it itself.
     late_blocks: bool = false
@@ -108,13 +105,10 @@ pub struct ReadBoxes {
     keys: Vec<str> = []
 }
 
-priv fn read_box_key(handle: str, finished: bool) -> str {
-    if finished && dx_handle(handle).is_empty() { return "" }
-    dx_key(handle)
-}
-
-priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str], finished: bool = false) -> ReadBoxes fails { DrawingError } {
-    let index = ReadBoxes { finished }
+// The import passes lack decoded edges and some computed positions, and defer
+// anonymous dimension and table pictures.
+priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str]) -> ReadBoxes fails { DrawingError } {
+    let index = ReadBoxes {}
     for raw in styles {
         let doc = read_json(raw)?
         let t = doc.root()
@@ -144,10 +138,10 @@ priv fn read_boxes(styles: [str], dimensions: [str], blocks: [str], finished: bo
         let n = doc.root()
         let key = author_key(cad_str(n,"name"))
         index.keys.push(key.clone())
-        if !finished && dx_picture(key.ascii_upper_str()) { continue }
+        if dx_picture(key.ascii_upper_str()) { continue }
         let id = if index.names.contains(key) { blocks.len() } else { i }
         index.names.insert(move key,id)
-        let handle = read_box_key(cad_str(n,"handle"),finished)
+        let handle = dx_key(cad_str(n,"handle"))
         if !handle.is_empty() && !index.handles.contains(handle) { index.handles.insert(move handle,i) }
     }
     index
@@ -203,7 +197,7 @@ priv fn read_columns(e: std.json.DocNode, length: f64) -> f64 {
 
 pub fn ReadBoxes.block(mut index: ReadBoxes, blocks: [str], name: str, handle: str, depth: u64) -> ReadBlockBox fails { DrawingError } {
     let key = author_key(name)
-    let i = index.handles.get_cloned(read_box_key(handle,index.finished)) ?? blocks.len()
+    let i = index.handles.get_cloned(dx_key(handle)) ?? blocks.len()
     if i == blocks.len() || (!name.is_empty() && index.keys[i] != key) {
         i = index.names.get_cloned(key) ?? blocks.len()
     }
@@ -293,33 +287,8 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
         }
         "solid" | "wipeout" => { b.points(cad_field(e,"points")) }
         "ole-frame" => { b.points(cad_field(e,"corners")) }
-        "3dsolid" | "region" | "body" => {
-            if !index.finished { return ReadBox { unknown:true } }
-            let list = cad_field(e,"edges")
-            let it = list.elems()
-            while it.next(list) is .Some(edge) {
-                match cad_str(edge,"kind") {
-                    "line" => { b.at(edge,"from"); b.at(edge,"to") }
-                    "ellipse" => {
-                        let axis = cad_field(edge,"majorAxis")
-                        let x = cad_at(axis,0).abs()
-                        let y = cad_at(axis,1).abs()
-                        let z = cad_at(axis,2).abs()
-                        let m = x.max(y).max(z)
-                        let radius = 0.0
-                        if m > 0.0 {
-                            let a = x/m
-                            let c = y/m
-                            let d = z/m
-                            let sum = a*a+c*c
-                            radius = (sum+(d*d-((sum-a*a)-c*c))).sqrt()*m
-                        }
-                        b.at(edge,"center",radius)
-                    }
-                    _ => { b.points(cad_field(edge,"controlPoints")) }
-                }
-            }
-        }
+        // A body's edges are decoded after the selection.
+        "3dsolid" | "region" | "body" => { b.unknown = true }
         "hatch" => {
             let loops = cad_field(e,"loops")
             let it = loops.elems()
@@ -351,7 +320,7 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
             // computes justified starts from font widths. At that point
             // the text still starts at its alignment point. Block bounds
             // use the finished first pass and include the computed start.
-            if index.finished || depth != 0 || kind != "text" || cad_str(e,"startFrom") != "widths" { b.at(e,"at",pad) }
+            if depth != 0 || kind != "text" || cad_str(e,"startFrom") != "widths" { b.at(e,"at",pad) }
         }
         "insert" => {
             let handle = if index.late_blocks && depth == 0 { "" } else { cad_str(e,"blockHandle") }
@@ -361,7 +330,7 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
             let it = attrs.elems()
             while it.next(attrs) is .Some(a) {
                 let radius = index.reach(a,lint_units16(cad_str(a,"value")).to_f64())
-                if index.finished || depth != 0 || cad_str(a,"startFrom") != "widths" { b.at(a,"at",radius) }
+                if depth != 0 || cad_str(a,"startFrom") != "widths" { b.at(a,"at",radius) }
                 b.at(a,"stored",radius)
             }
         }
@@ -417,4 +386,21 @@ pub fn ReadBoxes.entity(mut index: ReadBoxes, blocks: [str], e: std.json.DocNode
         _ => { b.unknown = true }
     }
     b
+}
+
+test "selection leaves deferred pictures and bodies unknown and texts at their alignment point" {
+    let blocks: Vec<str> = ["""
+        {"name":"*D1","handle":"1A","base":[0,0],"attributeDefinitions":[],"other":{},
+         "entities":[{"kind":"line","from":[1,1],"to":[2,2]}]}
+        """]
+    let index = read_boxes([],[],blocks)?
+    assert !index.block(blocks,"*D1","1A",0)?.bounds.known()
+    let text = read_json("""
+        {"kind":"text","height":1,"value":"1","at":[50,0],"stored":[0,0],"startFrom":"widths"}
+        """)?
+    assert index.entity(blocks,text.root())?.x1 == 3.0
+    let body = read_json("""
+        {"kind":"body","edges":[{"kind":"line","from":[1,1,0],"to":[10,4,0]}]}
+        """)?
+    assert !index.entity(blocks,body.root())?.known()
 }

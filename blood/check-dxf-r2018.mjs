@@ -286,6 +286,18 @@ function annotations() {
     arrowhead: "dot",
   });
   d.leader("VALVE", { style: "N", at: [4, 2], to: [0, 0] });
+  // Sizes multiplied by the style's scale are rounded before the text is laid out.
+  d.leaderStyle({
+    name: "SCALED",
+    textHeight: 0.123457,
+    arrowSize: 0.12,
+    landing: 0.234567,
+    gap: 0.054321,
+    scale: 3.333333,
+  });
+  const long = "A LONG NOTE ".repeat(20);
+  d.leader(long, { style: "SCALED", at: [4, 9], to: [0, 8], side: "left" });
+  d.leader(long, { style: "SCALED", at: [4, 12], to: [0, 8], side: "above" });
   d.block("MARK", {}, () => d.circle([0, 0], 1));
   // The polyline sets the symbol's left edge and the spline its right.
   d.block("SYMBOL", {}, () => {
