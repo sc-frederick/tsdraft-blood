@@ -7,7 +7,7 @@ Starts a drawing without a standard.
 | `units` | `"in"`, the default, `"ft"`, `"mm"`, `"cm"` or `"m"`. |
 | `dxf` | The DXF version it is checked against and written as: `"R2018"`, the default, or `"R12"`. |
 | `linetype_scale` | Multiplies every linetype's pattern. Defaults to 1.0. |
-| `point_style` | The figure every point plots as. Defaults to a dot. With it come `point_circle` and `point_square`, true to draw either around the figure, and its size as `point_size` in drawing units or `point_percent` of the screen. R2018 only. |
+| `point_style` | The figure every point plots as. Defaults to a dot. With it come `point_circle` and `point_square`, true to draw either around the figure, and its size as `point_size` in drawing units or, in its place, `point_percent` of the screen. R2018 only. |
 | `image_frame` | False for no frame around the drawing's images. Defaults to true. |
 | `wipeout_frame` | False for no frame around its wipeouts. Defaults to true. |
 | `underlay_frame` | `"on"`, the default, `"screen"` for frames that show in CAD and don't plot, or `"off"`. |
@@ -331,11 +331,11 @@ d.hatch_loops([
 | --- | --- |
 | `bulges` | Makes sides of the outline arcs, as a polyline's do. `outline(points, bulges: [...])` does for one of several. |
 | `pattern` | A pattern that `patterns()` or `pattern()` added, by its name. |
-| `scale` | The pattern's scale. Defaults to 1.0. |
+| `scale` | The scale of a `pattern`. Defaults to 1.0. |
 | `spacing` | In place of a pattern, lines this far apart. |
 | `crossed` | True to cross them with as many square to them. |
 | `angle` | Turns the pattern, the lines or the gradient, in degrees. |
-| `origin` | A point the pattern or the lines start from. |
+| `origin` | A point the pattern or the lines start from. A gradient has none. |
 | `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"inverted-cylinder"`, `"spherical"`, `"inverted-spherical"`, `"hemispherical"`, `"inverted-hemispherical"`, `"curved"` or `"inverted-curved"`. |
 | `rgb1` | The gradient's first color, as `(red, green, blue)`. |
 | `rgb2` | Its second color. |
@@ -449,9 +449,9 @@ entity does.
 | Option | Meaning |
 | --- | --- |
 | `scale` | One number for both axes. A negative one mirrors the block. Defaults to 1.0. |
-| `scale_xy` | One for each axis, such as `(-1.0, 1.0)`. |
+| `scale_xy` | In place of `scale`, one for each axis, such as `(-1.0, 1.0)`. |
 | `rotation` | In degrees counterclockwise about `at`. |
-| `attributes` | `(tag, value)` for each attribute to set. The others keep their defaults. |
+| `attributes` | `(tag, value)` for each attribute to set, once. The others keep their defaults. |
 | `view` | With a standard and in model space, the view it is read in, in place of a scale. A block drawn in paper units then plots at its size. A block that holds texts with roles needs one. |
 
 ## d.xref(name, path)
@@ -755,10 +755,10 @@ d.table(style: "SCHEDULE", at: (1.0, 6.0), columns: [1.0, 1.0],
 | `rows` | Rows of text, a text for each column. |
 | `cells` | Rows of cells, for more than text: `cell(text)` with `columns` and `rows` to span, `align`, `valign`, `text_height`, `color`, `fill`, `block` and `block_scale`, and `covered()` for each cell another spans. They follow `rows`. |
 | `title` | The title, in one cell across every column. |
-| `title_cell` | The title as a list of one `cell()`. |
+| `title_cell` | In place of `title`, a list of one `cell()`. |
 | `title_height` | The least height of the title's row. |
 | `header` | The header row's texts. |
-| `header_cells` | The header row as cells. |
+| `header_cells` | In place of `header`, the header row as cells. |
 | `header_height` | Its least height. |
 | `row_heights` | The least height of each row, or `FIT_HEIGHT` for as tall as its cells need. |
 | `rotation` | In degrees counterclockwise. |
@@ -833,7 +833,7 @@ show, or `AS NOTED` for several. With a standard only.
 | `scale` | In place of the one worked out. |
 | `drawn_by` | Who drew it. |
 | `checked_by` | Who checked it. |
-| `fields` | `(tag, value)` for the others. |
+| `fields` | `(tag, value)` for the others, each once. |
 
 ## d.viewport(corner, across, up)
 

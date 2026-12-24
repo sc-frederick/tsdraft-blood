@@ -4,28 +4,27 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
-| 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
+| 1 reference     | 225  | 0       | 0           | Scripts, all replaced and deleted. [Below](#the-check-scripts), with the saved runs and calls |
 | 2 drawing-tests | 696  | 0       | 0           | Of 708, with 12 in [DROPPED.md](DROPPED.md#2-drawing-tests). 670 are replayed, 19 written by hand and 7 are the shares of the shape sweep. 557 of the replayed match in full. The other 113 leave out calls: 59 that differ for a reason, 83 the Blood compiler refuses, 537 on values the recording doesn't hold, and in 18 tests all but a sample. 145 calls stopped at a limit their test set, and are compared again without it. [DRAWING-TESTS.md](DRAWING-TESTS.md) has each |
 | 3 reading-tests | 410  | 0       | 0           | Of 414, 4 are in [DROPPED.md](DROPPED.md#3-reading-tests). 380 are replayed and 30 have a test by hand, by case in [READING-TESTS.md](READING-TESTS.md) |
 | 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names the other 23 |
 | 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
 | 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
-| 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
-| 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
+| 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. |
+| 8 tools         | 2    | 0       | 0           | PNG, install test and preview page. [SCRIPTS.md](SCRIPTS.md) says what happened to each script |
 
-TypeScript, JavaScript and npm files left: 426 (started at 915)
+TypeScript, JavaScript and npm files left: 0 (started at 915). CI's `no-scripts.sh` keeps it so.
 
 ## The check scripts
 
-225 `check-*.mjs` compared Blood with TypeScript. 212 are gone: what they compared is saved in `calls`,
-`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). 13 remain in `blood/`, in track
-5's area. Nothing needs or runs them, and [DROPPED.md](DROPPED.md#5-command) says what replaces each. They can
-be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used.
+225 `check-*.mjs` compared Blood with TypeScript, and all are gone. What they compared is saved in `calls`,
+`runs` and `data`, or tested in Blood, or dropped with a reason: see [1 reference](DROPPED.md#1-reference) and
+[5 command](DROPPED.md#5-command).
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,979 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 344 |
+| Match the saved output                       | 4,973 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 350 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 0     |
 | All                                          | 5,323 |
 

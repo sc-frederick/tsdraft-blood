@@ -10,7 +10,8 @@ and nothing else, so it judges both versions and any way of writing the change.
 
 1. Copy the example's folder somewhere outside this repository, with tsdraft installed as a user has it.
    Keep `site-plan`, `outdoor-kitchen`, `shower` and `plan-set` in their own language, with the library
-   file they share. The TypeScript ones import `../src/index.ts`, which becomes `tsdraft`.
+   file they share. The TypeScript ones are on the branch `blood`. They import `../src/index.ts`, which
+   becomes `tsdraft`.
 2. Render the untouched drawing to `before.dxf` with `tsdraft render <file> --dxf before.dxf`.
 3. Give a fresh agent the folder, the skill of that version and the request as it stands below. Don't
    give it this page, the checker or another task.

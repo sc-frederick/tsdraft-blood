@@ -110,7 +110,7 @@ The file also stores an empty single-line text for each paragraph attribute and 
 | Option       | Meaning                                                        |
 | ------------ | -------------------------------------------------------------- |
 | `scale`      | One factor for both axes. A negative factor mirrors the block. |
-| `scale_xy`   | One for each axis, such as `(-1.0, 1.0)`                       |
+| `scale_xy`   | In place of `scale`, one for each axis, such as `(-1.0, 1.0)`  |
 | `rotation`   | Degrees counterclockwise around `at`                           |
 | `id`         | Name of this insert                                            |
 | `attributes` | `(tag, value)` overrides                                       |

@@ -30,7 +30,10 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
   `frozen`, `locked` and `plot` need `.Some(true)` or `.Some(false)`.
 - **No `?` on a drawing call.** The first refused call stays in the drawing with its message, rule and place, later calls
   do nothing, and `build()` or `into_model()` fails with it. `d.problem()` returns it earlier. Calls that return a
-  value of their own, such as `ModelStandard.define(...)?` and `bulge_through(...)?`, still need `?`.
+  value of their own, such as `ModelStandard.define(...)?` and `bulge_through(...)?`, still need `?`. Inside
+  `{ d => ... }` one more goes after the closing brace, since a block, a layer or a layout fails with what is in it.
+- **One way to say a thing in a call.** Two options for the same thing, such as `scale` and `scale_xy`, are refused
+  together, with both named, and so is an option that does nothing without another.
 - **`{ d => ... }` for a block, a layer or a layout.** `on` draws on a layer and goes back. `use_layer` stays on it.
   `begin_block`, `end_block`, `begin_layout` and `end_layout` are for a drawing split over functions.
 - A helper takes `mut d: DrawingBuilder` and needs no `fails`. Call it with `mut d`.

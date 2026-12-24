@@ -22,18 +22,12 @@ started, except the `check-*.mjs` comparisons, which are track 1's. There were 1
 | Test inputs such as `dwg-cases.mjs` and `legacy-dwg-fixtures.mjs` | In the saved calls and runs |
 | `generate-read-guard.mjs`, `read-guard-lists.mjs`, `paragraph-fonts.mjs` | Unnecessary. The Blood files they wrote are source now |
 | `verify.mjs`, `build.sh` | Replaced by the jobs of `all-blood.yml` and `blood run tsdraft.pack.main -- stage` |
-
 | `module-host.mjs`, `reader-host.mjs`, `build-module-host.mjs` | Dropped with `--reader`. [DROPPED.md](DROPPED.md#5-command) |
+| 13 `check-*.mjs` | Replaced by saved runs and Blood tests. [DROPPED.md](DROPPED.md#5-command) names them for each |
+| `dwg-read-plans.mjs`, `object-read-fields.mjs` | Unnecessary. The Blood files they wrote are source now |
+| `reference/**/*.mjs` (17) | They recorded the TypeScript's answers. `dist/reference --save` and `--accept` keep new ones. [README.md](README.md#record-more-of-091) says how to run the old ones |
+| `scripts/{standard-files,test-reporter}.ts` | Dropped with the TypeScript tests |
 
-## Left, and what each waits for
+## Left
 
-| Files | Waits for |
-| --- | --- |
-| 13 `check-*.mjs` | Nothing. They can be deleted. [DROPPED.md](DROPPED.md#5-command) says what replaces each |
-| 16 files of `cli/test` with their `fixtures/`, and `cli/src/{brief,cli-options,cli,command-render,dev,shows}.ts` | Nothing. They can be deleted. [COMMAND-TESTS.md](COMMAND-TESTS.md) accounts for the cases |
-| `dwg-read-plans.mjs`, `object-read-fields.mjs` | Track 3, which still changes the plans they write |
-| `reference/**/*.mjs` (16) | The last TypeScript answers other tracks want to record |
-| `scripts/standard-files.ts` | Track 2's port of `test/standard.test.ts` |
-| `scripts/test-reporter.ts` | The end of the TypeScript tests |
-
-`install-toolchain.sh` stays for CI. It installs only Blood and LLD now.
+None. `install-toolchain.sh` stays for CI. It installs only Blood and LLD now.

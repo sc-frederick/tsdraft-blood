@@ -2,8 +2,8 @@
 
 tsdraft makes 2D drawings as code. All of it is Blood, in `blood/`. Read
 [the rules for each part](docs/agents/README.md) before changing one. On `experiment/all-blood`, read
-[PORT.md](PORT.md) first: it says who owns what and which TypeScript is still there. Write no new
-TypeScript, and depend on none.
+[PORT.md](PORT.md) first: it says who owns what. There is no TypeScript, JavaScript or npm file outside
+`.repos/`, and CI fails if one comes back.
 
 A drawing must come out as tsdraft 0.9.1 made it. Its recorded output in
 [blood/reference](blood/reference/README.md) is what the tests compare with.
