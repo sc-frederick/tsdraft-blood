@@ -97,6 +97,7 @@ reads. Its [typed records](builder-records.blood) cover R2018 entities, layers,
 blocks, layouts, viewports and styles. The [mounting plate](examples/author/main.blood)
 shows how to create a block, place it four times and add a dimension, leader
 and sheet. Use `catalog` for more [entity examples](examples/author/catalog.blood).
+Whole drawings, up to a set of 29 sheets, are in [examples](../examples/README.md).
 
 ```sh
 cd blood
@@ -139,16 +140,13 @@ For placement and annotation, see the [callout example](examples/annotate/main.b
 
 ## Standalone command
 
-Build and plot the [permit set](examples/author/main.blood) from the repository
-root. Its model and external border are both authored in Blood. These commands
-use only local files after the build.
+Build and plot the [permit set](../examples/README.md#permit-set) from the repository
+root. Its house, its sheets and its external border are all drawn in Blood. These commands
+use only local files, and the first needs Blood on your `PATH`.
 
 ```sh
 cli=blood/dist/tsdraft
-author=blood/dist/author
-"$author" permit > blood/dist/permit.json
-"$author" permit-xrefs > blood/dist/refs.json
-"$cli" render blood/dist/permit.json --xrefs blood/dist/refs.json \
+"$cli" render examples/plan-set/set.blood \
   --out blood/dist/sheets --pdf --json \
   --dxf blood/dist/permit.dxf --dwg blood/dist/permit.dwg > blood/dist/report.json
 "$cli" docs text-sizes blood/dist/report.json
