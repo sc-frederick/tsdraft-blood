@@ -1,0 +1,159 @@
+// A picture of only what changed: before on the left, after on the right.
+// The two versions are drawn small to find where they differ, and then those
+// areas are drawn again, large enough to read.
+namespace tsdraft
+
+priv const CHANGE_LOOK: f64 = 1000.0
+priv const CHANGE_WIDE: f64 = 760.0
+priv const CHANGE_TALL: f64 = 760.0
+priv const CHANGE_CELL: u64 = 16
+/// Areas in one picture. More of them are drawn as one.
+priv const CHANGE_AREAS: u64 = 3
+
+priv struct ChangeRaster { w: u64, h: u64, pixels: Vec<u8> }
+
+priv struct ChangeCells { low_x: u64, low_y: u64, high_x: u64, high_y: u64 }
+
+priv fn change_window(svg: str, b: CliFrameBox) -> str fails { DrawingError } {
+    let (from,to) = frame_range(svg)?
+    let out = std.text.with_capacity(svg.len()+128)
+    out.push(svg[0..from])
+    out.push("${b.x} ${b.y} ${b.w} ${b.h}")
+    let rest = to
+    // The sheet or the margin behind a model fills what is shown.
+    if frame_background(svg,to) is .Some((start,end)) {
+        out.push(svg[to..start])
+        out.push("x=\"${b.x}\" y=\"${b.y}\" width=\"${b.w}\" height=\"${b.h}\"")
+        rest = end
+    }
+    out.push(svg[rest..svg.len()])
+    move out
+}
+
+priv fn change_raster(svg: str, b: CliFrameBox, w: u64, h: u64, fonts: CliProjectFonts) -> ChangeRaster fails { DrawingError } {
+    let shown = change_window(svg,b)?
+    let text = cr_text(fonts,shown)?
+    let pixels = px_render(shown,w,h,cr_units(shown,w.to_f64(),b.w)?,move text) ?? fail drawing_error("Expected a self-contained tsdraft SVG")
+    ChangeRaster { w,h,pixels:move pixels }
+}
+
+priv fn change_fit(b: CliFrameBox, wide: f64, tall: f64) -> (u64,u64) {
+    let scale = std.num.min(wide/b.w,tall/b.h)
+    (std.num.max(1.0f64,(b.w*scale+0.5).floor()).to_u64(),std.num.max(1.0f64,(b.h*scale+0.5).floor()).to_u64())
+}
+
+// Cells of the page that differ, joined where they touch or nearly do.
+priv fn change_areas(a: ChangeRaster, b: ChangeRaster) -> Vec<ChangeCells> {
+    let across = (a.w+CHANGE_CELL-1)/CHANGE_CELL
+    let down = (a.h+CHANGE_CELL-1)/CHANGE_CELL
+    let hit: Vec<bool> = Vec.filled(across*down,false)
+    let p = a.pixels.view_of()
+    let q = b.pixels.view_of()
+    let line = a.w*4
+    for y in 0..a.h {
+        let from = y*line
+        if std.bytes.eq(p[from..from+line],q[from..from+line]) { continue }
+        for x in 0..a.w {
+            let i = from+x*4
+            if p[i] != q[i] || p[i+1] != q[i+1] || p[i+2] != q[i+2] { hit[(y/CHANGE_CELL)*across+x/CHANGE_CELL] = true }
+        }
+    }
+    let areas: Vec<ChangeCells> = []
+    for y in 0..down {
+        for x in 0..across { if hit[y*across+x] { areas.push(ChangeCells { low_x:x,low_y:y,high_x:x+1,high_y:y+1 }) } }
+        // Joining as rows come keeps the list short.
+        change_join(mut areas,3)
+    }
+    move areas
+}
+
+priv fn change_near(a: ChangeCells, b: ChangeCells, gap: u64) -> bool {
+    a.low_x <= b.high_x+gap && b.low_x <= a.high_x+gap && a.low_y <= b.high_y+gap && b.low_y <= a.high_y+gap
+}
+
+priv fn change_both(a: ChangeCells, b: ChangeCells) -> ChangeCells {
+    ChangeCells { low_x:std.num.min(a.low_x,b.low_x),low_y:std.num.min(a.low_y,b.low_y),high_x:std.num.max(a.high_x,b.high_x),high_y:std.num.max(a.high_y,b.high_y) }
+}
+
+priv fn change_join(mut areas: Vec<ChangeCells>, gap: u64) {
+    let again = true
+    while again {
+        again = false
+        let out: Vec<ChangeCells> = []
+        for area in areas {
+            let joined = false
+            for i in 0..out.len() {
+                if change_near(out[i],area,gap) { out[i] = change_both(out[i],area); joined = true; again = true; break }
+            }
+            if !joined { out.push(change_both(area,area)) }
+        }
+        areas = move out
+    }
+}
+
+// The smallest area worth showing keeps some of its surroundings.
+priv fn change_box(area: ChangeCells, page: CliFrameBox, w: u64, h: u64) -> CliFrameBox {
+    let cell = CHANGE_CELL.to_f64()*page.w/w.to_f64()
+    let tall = CHANGE_CELL.to_f64()*page.h/h.to_f64()
+    let least = page.w*0.2
+    let wide = (area.high_x-area.low_x).to_f64()*cell
+    let high = (area.high_y-area.low_y).to_f64()*tall
+    let x = page.x+area.low_x.to_f64()*cell+wide*0.5
+    let y = page.y+area.low_y.to_f64()*tall+high*0.5
+    wide = std.num.min(std.num.max(wide*1.3+2.0*cell,least),page.w)
+    high = std.num.min(std.num.max(high*1.3+2.0*tall,std.num.max(least*0.5,wide*0.3)),page.h)
+    let left = std.num.max(page.x,std.num.min(x-wide*0.5,page.x+page.w-wide))
+    let top = std.num.max(page.y,std.num.min(y-high*0.5,page.y+page.h-high))
+    CliFrameBox { x:left,y:top,w:wide,h:high }
+}
+
+priv fn change_paste(mut to: Vec<u8>, width: u64, part: ChangeRaster, x: u64, y: u64) {
+    for row in 0..part.h {
+        let from = row*part.w*4
+        let at = ((y+row)*width+x)*4
+        for i in 0..part.w*4 { to[at+i] = part.pixels[from+i] }
+    }
+}
+
+/// Before and after of what differs between two pictures, or nothing where they look the same.
+priv fn change_picture(old: str, new: str, fonts: CliProjectFonts) -> Option<std.bytes.Bytes> fails { DrawingError } {
+    if old.len() > PNG_SOURCE_LIMIT || new.len() > PNG_SOURCE_LIMIT { return .None }
+    let (a0,a1) = frame_range(old)?
+    let (b0,b1) = frame_range(new)?
+    let a = frame_box(old[a0..a1])?
+    let b = frame_box(new[b0..b1])?
+    // A model's picture grows with the drawing. Both are shown over one area.
+    let x = std.num.min(a.x,b.x)
+    let y = std.num.min(a.y,b.y)
+    let page = CliFrameBox { x,y,w:std.num.max(a.x+a.w,b.x+b.w)-x,h:std.num.max(a.y+a.h,b.y+b.h)-y }
+    if !(page.w > 0.0 && page.h > 0.0) || !page.w.is_finite() || !page.h.is_finite() { return .None }
+    let (w,h) = change_fit(page,CHANGE_LOOK,CHANGE_LOOK)
+    let areas = change_areas(change_raster(old,page,w,h,fonts)?,change_raster(new,page,w,h,fonts)?)
+    if areas.is_empty() { return .None }
+    let gap = 2u64
+    while areas.len() > CHANGE_AREAS { gap = gap*2; change_join(mut areas,gap) }
+    let boxes: Vec<CliFrameBox> = []
+    for area in areas { boxes.push(change_box(area,page,w,h)) }
+    let width = 0u64
+    let height = 0u64
+    let tall = CHANGE_TALL/boxes.len().to_f64()
+    for box in boxes {
+        let (bw,bh) = change_fit(box,CHANGE_WIDE,std.num.max(tall,320.0))
+        width = std.num.max(width,2*bw+CHANGE_LINE)
+        height += bh+(if height == 0 { 0 } else { CHANGE_LINE })
+    }
+    let pixels: Vec<u8> = Vec.filled(width*height*4,255)
+    // Whatever no picture covers, and the line between the two, is grey.
+    for i in 0..width*height { for k in 0..3 { pixels[i*4+k] = 150 } }
+    let top = 0u64
+    for box in boxes {
+        let (bw,bh) = change_fit(box,CHANGE_WIDE,std.num.max(tall,320.0))
+        change_paste(mut pixels,width,change_raster(old,box,bw,bh,fonts)?,0,top)
+        change_paste(mut pixels,width,change_raster(new,box,bw,bh,fonts)?,bw+CHANGE_LINE,top)
+        top += bh+CHANGE_LINE
+    }
+    let png = image.png_encode(image.Image { w:width.to_u32(),h:height.to_u32(),pixels:move pixels }) ?? fail drawing_error("Cannot write the PNG")
+    .Some(std.bytes.Bytes.from_vec(move png))
+}
+
+priv const CHANGE_LINE: u64 = 6

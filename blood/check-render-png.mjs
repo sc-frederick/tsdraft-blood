@@ -20,7 +20,7 @@ import { timeLimit } from "../test/time-limit.ts";
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "blood png ")));
 const name = "Shop.json";
-const args = ["render", name, "--width", "288"];
+const args = ["render", "--json", name, "--width", "288"];
 
 function run(argv, input = "", program = binary) {
   const child = spawnSync(program, argv, {

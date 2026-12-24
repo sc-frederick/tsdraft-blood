@@ -1,0 +1,259 @@
+// What differs between two versions of one drawing, entity by entity. Both
+// are the model's JSON: a drawing's own, or a read of a DXF or DWG after its
+// edit. AGENT-LOOP.md says how a pair is chosen and when it is a guess.
+namespace tsdraft
+
+priv struct ChangeRow {
+    change: str
+    kind: str
+    layer: str = ""
+    /// What a reader sees after the change and the kind.
+    text: str = ""
+    guess: bool = false
+    /// The entity's place in the new list, for the line that drew it.
+    index: Option<u64> = .None
+}
+
+priv struct ChangePlace {
+    /// "model", a sheet's name, "block NAME" or "definitions".
+    name: str
+    space: str
+    rows: Vec<ChangeRow> = []
+}
+
+priv struct ChangeEntity {
+    index: u64
+    raw: str
+    kind: str = ""
+    layer: str = ""
+    /// Its id or handle, and nothing for one that has neither.
+    name: str = ""
+    /// The record with its points measured from the first.
+    shape: str = ""
+    first: Option<GeoPoint> = .None
+    mate: Option<u64> = .None
+}
+
+// The fields that hold points. Any pair of numbers in them moves with the entity.
+priv const CHANGE_POINTS: [str; 20] = ["at","from","to","center","corner","points","line","shafts","start","end","stored","alignAt",
+    "boundary","loops","outline","vertex","vertices","first","second","position"]
+priv const CHANGE_WORDS: [str; 4] = ["value","text","content","title"]
+priv const CHANGE_LOOKS: [str; 9] = ["layer","color","rgb","trueColor","linetype","lineweight","transparency","linetypeScale","style"]
+priv const CHANGE_NAMES: [str; 3] = ["id","handle","owner"]
+
+priv fn change_pair(n: std.json.DocNode) -> Option<GeoPoint> {
+    if !n.is_array() || n.len() < 2 || n.len() > 3 { return .None }
+    let x = (n.at(0) ?? return .None).as_f64() ?? return .None
+    let y = (n.at(1) ?? return .None).as_f64() ?? return .None
+    .Some(GeoPoint { x,y })
+}
+
+// Write a value with its points measured from `first`, which the first point sets.
+priv fn change_points(n: std.json.DocNode, moving: bool, mut first: Option<GeoPoint>, mut out: str) {
+    if n.is_array() {
+        if moving && change_pair(n) is .Some(p) {
+            let from = first ?? p
+            if first.is_none() { first = .Some(p) }
+            out.push("(${change_number(p.x-from.x)},${change_number(p.y-from.y)}")
+            if n.at(2) is .Some(more) { out.push(",${standard_raw(more)}") }
+            out.push(")")
+            return
+        }
+        out.push("[")
+        let it = n.elems()
+        while it.next(n) is .Some(item) { change_points(item,moving,mut first,mut out); out.push(",") }
+        out.push("]")
+    } else if n.is_object() {
+        out.push("{")
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let key = f.key_str()
+            out.push("$key:")
+            change_points(f.value,moving || lint_has(CHANGE_POINTS,key),mut first,mut out)
+            out.push(",")
+        }
+        out.push("}")
+    } else { out.push(standard_raw(n)) }
+}
+
+/// A number as a report prints it.
+priv fn change_number(x: f64) -> str {
+    let near = (x*10000.0+0.5).floor()/10000.0
+    model_number(if near == 0.0 { 0.0 } else { near })
+}
+
+// The record without some of its fields.
+priv fn change_without(n: std.json.DocNode, names: [str]) -> str {
+    let out = ""
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        if lint_has(names,key) || lint_has(CHANGE_NAMES,key) { continue }
+        out.push("$key:${standard_raw(f.value)},")
+    }
+    move out
+}
+
+priv fn change_entity(raw: str, index: u64) -> ChangeEntity {
+    let e = ChangeEntity { index,raw:raw.clone() }
+    let doc = std.json.Doc.parse(raw) ?? return move e
+    let n = doc.root()
+    e.kind = cad_str(n,"kind",if n.get("ratio").is_some() { "viewport" } else if n.get("tag").is_some() { "attribute" } else { "entity" })
+    e.layer = cad_str(n,"layer")
+    e.name = cad_str(n,"id",cad_str(n,"handle"))
+    let out = ""
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        if lint_has(CHANGE_NAMES,key) { continue }
+        out.push("$key:")
+        change_points(f.value,lint_has(CHANGE_POINTS,key),mut e.first,mut out)
+        out.push(",")
+    }
+    e.shape = move out
+    move e
+}
+
+priv fn change_items(list: std.json.DocNode, mut into: Vec<str>) {
+    if !list.is_array() { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) { into.push(standard_raw(n)) }
+}
+
+priv fn change_queue(mut held: Map<str,Vec<u64>>, key: str, i: u64) {
+    let list = held.remove(key) ?? []
+    list.push(i)
+    held.insert(key.clone(),move list)
+}
+
+priv fn change_mate(mut old: Vec<ChangeEntity>, mut new: Vec<ChangeEntity>, o: u64, n: u64) {
+    old[o].mate = .Some(n)
+    new[n].mate = .Some(o)
+}
+
+// Pair what is left by a key. Several with one key pair in order.
+priv fn change_by(mut old: Vec<ChangeEntity>, mut new: Vec<ChangeEntity>, mut unsure: Set<u64>, key: (ChangeEntity) -> str) {
+    let held: Map<str,Vec<u64>> = Map.new()
+    let wanted: Map<str,Vec<u64>> = Map.new()
+    let order: Vec<str> = []
+    for i in 0..old.len() { if old[i].mate.is_none() { let k = key(old[i]); if !k.is_empty() { change_queue(mut held,k,i) } } }
+    for i in 0..new.len() {
+        if new[i].mate.is_some() { continue }
+        let k = key(new[i])
+        if k.is_empty() || !held.contains(k) { continue }
+        if !wanted.contains(k) { order.push(k.clone()) }
+        change_queue(mut wanted,k,i)
+    }
+    for k in order {
+        let a = held.remove(k) ?? continue
+        let b = wanted.remove(k) ?? continue
+        let count = std.num.min(a.len(),b.len())
+        // Several that all moved alike are no guess.
+        let alike = a.len() == b.len()
+        for i in 1..count { if change_shift(old[a[i]],new[b[i]]) != change_shift(old[a[0]],new[b[0]]) { alike = false } }
+        for i in 0..count {
+            change_mate(mut old,mut new,a[i],b[i])
+            if !alike && (a.len() > 1 || b.len() > 1) { let _ = unsure.insert(b[i]) }
+        }
+    }
+}
+
+priv fn change_shift(a: ChangeEntity, b: ChangeEntity) -> str {
+    let .Some(p) = a.first else { return "" }
+    let .Some(q) = b.first else { return "" }
+    "${change_number(q.x-p.x)},${change_number(q.y-p.y)}"
+}
+
+priv fn change_stripped(e: ChangeEntity, names: [str]) -> str {
+    let doc = std.json.Doc.parse(e.raw) ?? return ""
+    "${e.kind}:${change_without(doc.root(),names)}"
+}
+
+// Those between the same two neighbours, of one kind and in order.
+priv fn change_between(mut old: Vec<ChangeEntity>, mut new: Vec<ChangeEntity>, mut unsure: Set<u64>) {
+    let runs: Map<str,Vec<u64>> = Map.new()
+    let last = "start"
+    for i in 0..old.len() {
+        if old[i].mate is .Some(m) { last = "$m"; continue }
+        change_queue(mut runs,"$last/${old[i].kind}",i)
+    }
+    let found: Map<str,Vec<u64>> = Map.new()
+    let order: Vec<str> = []
+    last = "start"
+    for i in 0..new.len() {
+        if new[i].mate.is_some() { last = "$i"; continue }
+        let key = "$last/${new[i].kind}"
+        if !runs.contains(key) { continue }
+        if !found.contains(key) { order.push(key.clone()) }
+        change_queue(mut found,key,i)
+    }
+    for key in order {
+        let a = runs.remove(key) ?? continue
+        let b = found.remove(key) ?? continue
+        // One that became many, or many one, has no pair worth naming.
+        if a.len() != b.len() { continue }
+        for i in 0..a.len() {
+            change_mate(mut old,mut new,a[i],b[i])
+            let _ = unsure.insert(b[i])
+        }
+    }
+}
+
+priv fn change_rows(was: Vec<str>, now: Vec<str>) -> Vec<ChangeRow> {
+    // Equal records pair first. They are nearly all, so only the rest is read.
+    let held: Map<str,Vec<u64>> = Map.new()
+    for i in 0..was.len() { change_queue(mut held,was[i],i) }
+    let taken: Set<u64> = Set.new()
+    let rest: Vec<u64> = []
+    let mates: Map<u64,u64> = Map.new()
+    for i in 0..now.len() {
+        let list = held.remove(now[i]) ?? { rest.push(i); [] }
+        if list.is_empty() { if !rest.contains(i) { rest.push(i) } }
+        else {
+            // The first of them, so that order holds.
+            let o = list.remove(0) ?? 0
+            let _ = taken.insert(o)
+            mates.insert(o,i)
+        }
+        if !list.is_empty() { held.insert(now[i].clone(),move list) }
+    }
+    if rest.is_empty() && taken.len() == was.len() { return [] }
+    let old: Vec<ChangeEntity> = []
+    let new: Vec<ChangeEntity> = []
+    // An equal one stays in place as a neighbour, unread.
+    for i in 0..was.len() {
+        old.push(if mates.get_cloned(i) is .Some(m) { ChangeEntity { index:i,raw:"",mate:.Some(m) } } else { change_entity(was[i],i) })
+    }
+    let left: Set<u64> = Set.new()
+    for i in rest { let _ = left.insert(i) }
+    for i in 0..now.len() {
+        new.push(if left.contains(i) { change_entity(now[i],i) } else { ChangeEntity { index:i,raw:"",mate:.Some(0) } })
+    }
+    let unsure: Set<u64> = Set.new()
+    change_by(mut old,mut new,mut unsure,|e: ChangeEntity| -> str { e.name.clone() })
+    // An id is certain, also where several entities share one.
+    unsure = Set.new()
+    change_by(mut old,mut new,mut unsure,|e: ChangeEntity| -> str { if e.first.is_none() || !e.name.is_empty() { "" } else { "${e.kind}:${e.shape}" } })
+    change_by(mut old,mut new,mut unsure,|e: ChangeEntity| -> str { if e.name.is_empty() { change_stripped(e,CHANGE_WORDS) } else { "" } })
+    change_by(mut old,mut new,mut unsure,|e: ChangeEntity| -> str { if e.name.is_empty() { change_stripped(e,CHANGE_LOOKS) } else { "" } })
+    // One of its kind in the same place on its layer.
+    change_by(mut old,mut new,mut unsure,|e: ChangeEntity| -> str {
+        if !e.name.is_empty() { return "" }
+        if e.first is .Some(p) { "${e.kind}:${e.layer}:${change_number(p.x)},${change_number(p.y)}" } else { "" }
+    })
+    change_between(mut old,mut new,mut unsure)
+    let rows: Vec<ChangeRow> = []
+    for i in 0..new.len() {
+        if !left.contains(i) { continue }
+        if new[i].mate is .Some(m) {
+            let row = change_differ(old[m],new[i])
+            row.guess = unsure.contains(i)
+            row.index = .Some(i)
+            rows.push(move row)
+        } else {
+            rows.push(ChangeRow { change:"added",kind:change_kind(new[i]),layer:new[i].layer.clone(),text:change_label(new[i]),index:.Some(i) })
+        }
+    }
+    for e in old { if e.mate.is_none() { rows.push(ChangeRow { change:"removed",kind:change_kind(e),layer:e.layer.clone(),text:change_label(e) }) } }
+    move rows
+}

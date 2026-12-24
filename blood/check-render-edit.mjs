@@ -33,7 +33,7 @@ let cases = 0;
 let files = 0;
 
 function invoke(args) {
-  const result = spawnSync(binary, ["render", ...args], {
+  const result = spawnSync(binary, ["render", "--json", ...args], {
     cwd,
     encoding: "utf8",
     env: { ...process.env, PATH: "" },

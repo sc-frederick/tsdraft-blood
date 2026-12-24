@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { gzipSync } from "node:zlib";
+import { constants, gzipSync, zstdCompressSync } from "node:zlib";
 import * as tsdraft from "../../src/index.ts";
 
 export const DATA = join(import.meta.dirname, "data");
@@ -19,6 +19,34 @@ export function sum(bytes) {
     marks += sha256(bytes.subarray(i, i + CHUNK)).slice(0, 8);
   }
   return `length ${bytes.length}\nsha256 ${sha256(bytes)}\nchunk ${CHUNK}\n${marks}\n`;
+}
+
+// Tests repeat a drawing with small changes, so the packer looks back over the whole of it.
+const repeats = (bytes) =>
+  zstdCompressSync(bytes, {
+    params: {
+      [constants.ZSTD_c_compressionLevel]: 19,
+      [constants.ZSTD_c_windowLog]: 25,
+      [constants.ZSTD_c_enableLongDistanceMatching]: 1,
+    },
+    pledgedSrcSize: bytes.length,
+  });
+
+/** Save named parts in one file, NAME.zst: a line of JSON with the place of each, then the parts. */
+export function archive(name, parts) {
+  if (saved.has(name)) throw new Error("Saved twice: " + name);
+  const bodies = parts.map(([, body]) => Buffer.from(body));
+  const index = {};
+  let at = 0;
+  parts.forEach(([part], i) => {
+    index[part] = [at, bodies[i].length];
+    at += bodies[i].length;
+  });
+  const out = repeats(Buffer.concat([Buffer.from(JSON.stringify(index) + "\n"), ...bodies]));
+  const path = join(DATA, name + ".zst");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, out);
+  saved.set(name, out.length);
 }
 
 /**
@@ -55,7 +83,7 @@ export function prune() {
     if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
     const name = relative(DATA, path);
-    if (!saved.has(name) && !saved.has(name.replace(/\.(gz|sum)$/, ""))) rmSync(path);
+    if (!saved.has(name) && !saved.has(name.replace(/\.(gz|zst|sum)$/, ""))) rmSync(path);
   }
 }
 

@@ -37,7 +37,7 @@ const png = true;
 let count = 0;
 
 function run(name, args = flags, failure) {
-  const result = spawnSync(binary, ["render", name, ...args, "--out", "export-" + ++count], {
+  const result = spawnSync(binary, ["render", "--json", name, ...args, "--out", "export-" + ++count], {
     cwd,
     env: { PATH: "" },
     encoding: "utf8",
