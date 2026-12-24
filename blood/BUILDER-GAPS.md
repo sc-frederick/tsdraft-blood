@@ -5,8 +5,9 @@ the TypeScript `examples/`, `docs/` and README. [BUILDER-STYLE.md](BUILDER-STYLE
 differ.
 
 Every row is closed but for the differences listed under it. `ok` means the same options, the same rules
-and the same words in a refusal. Each method has a Blood test: `library_check` replays the calls that
-TypeScript's own tests make, as `reference/library-tests` recorded them, and `builder*tests.blood` holds the rest.
+and the same words in a refusal. Each call is in a test that `blood test` runs, most with the
+output or the message that TypeScript gives. `library_check` also replays the calls that TypeScript's own tests make, as
+`reference/library-tests` recorded them.
 
 ## DrawingBuilder
 
@@ -42,7 +43,10 @@ TypeScript's own tests make, as `reference/library-tests` recorded them, and `bu
 
 The location is a number the compiler passes in for a parameter's default, `std.dbg_site()`. Only the compiler's
 own message can turn it into a file and line, in a build with `--dev` or `--symbols`, so a plain `--release` program
-reports the message alone. COST
+reports the message alone.
+In Boat, building the permit set of 15 sheets took a median of 12.2 ms before this work and 14.2 ms after, for the
+same bytes. Taking the locations out changed no time that could be measured, and 124 KB of a 7.8 MB program. The rest
+of the 2 ms is the added options and checks. Memory went from 13.9 to 14.4 MB.
 
 ## Other exports a drawing file uses
 
@@ -66,7 +70,10 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Against the recorded calls of TypeScript's tests, REPLAY
+Of the recorded calls of TypeScript's 661 tests that Blood can replay, 147,168 give the same. In the builder's own calls,
+3 refusals have other words, 10 are missing, none are false, and 23 results differ or can't be written. 283 tests pass
+whole. Most of the others stop at functions that aren't the builder's and that the replay doesn't call yet.
+The rows below, and calls the replay can't make, such as a builder made outside its test, account for all 36.
 
 | Difference | Why |
 | --- | --- |
