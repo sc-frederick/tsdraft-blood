@@ -1,4 +1,4 @@
-// End-to-end PNG selection and image attachments.
+// End-to-end PNG selection. mcp-tests.blood has the images of the render tool.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -11,9 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { brief } from "../cli/src/brief.ts";
 import { PNG_SKIPPED } from "../cli/src/brief-constants.ts";
-import { renderResult } from "../cli/src/brief-mcp.ts";
 import { createDrawing, toJSON } from "../src/index.ts";
 import { timeLimit } from "../test/time-limit.ts";
 
@@ -22,10 +20,9 @@ const cwd = realpathSync(mkdtempSync(join(tmpdir(), "blood png ")));
 const name = "Shop.json";
 const args = ["render", "--json", name, "--width", "288"];
 
-function run(argv, input = "", program = binary) {
-  const child = spawnSync(program, argv, {
+function run(argv) {
+  const child = spawnSync(binary, argv, {
     cwd,
-    input,
     encoding: "utf8",
     env: { PATH: "", TSDRAFT_SYSTEM_FONTS: "0" },
     maxBuffer: 32 * 1024 * 1024,
@@ -37,28 +34,6 @@ function run(argv, input = "", program = binary) {
   assert.equal(child.stderr, "");
 
   return JSON.parse(child.stdout);
-}
-
-function read(path) {
-  return {
-    type: "image",
-    mimeType: "image/png",
-    data: readFileSync(join(cwd, path)).toString("base64"),
-  };
-}
-
-function send(fields) {
-  const params = { name: "render", arguments: { file: name, width: 288, ...fields } };
-
-  const reply = run(
-    ["mcp"],
-    JSON.stringify({ jsonrpc: "2.0", id: 27, method: "tools/call", params }) + "\n",
-  );
-
-  assert.equal(reply.id, 27);
-  assert.equal(reply.error, undefined);
-
-  return reply.result;
 }
 
 function png(picture) {
@@ -94,21 +69,6 @@ try {
   assert.equal(first.name, "Plan A");
   assert.ok(one.timings.png > 0);
 
-  const two = run([...args, "--pngs", "2", "--pdf", "--compress"]);
-  const firstTwo = brief(two, 0, cwd);
-  const result = send({ pdf: true, compress: true });
-  const made = JSON.parse(result.content[0].text);
-  assert.ok(made.ms >= 0);
-  firstTwo.ms = made.ms;
-  const expected = renderResult(firstTwo, 0, 2, read);
-  assert.deepEqual(JSON.parse(expected.content[0].text), made);
-  assert.deepEqual(result.content.slice(1), expected.content.slice(1));
-  assert.equal(result.content.length, 3);
-  assert.equal(made.pictures[0].attached, true);
-  assert.equal(made.pictures[1].attached, true);
-  assert.equal(made.pictures[2].attached, undefined);
-  assert.equal(made.pictures[3].attached, undefined);
-
   const three = run([...args, "--pngs", "3"]);
   png(three.outputs);
   assert.equal(three.outputs.coverage, undefined);
@@ -120,14 +80,8 @@ try {
     assert.ok(sheet.coverage);
   }
 
-  const view = send({ images: 1, view: [0, 0, 4, 5], layout: "Plan A" });
-  assert.equal(view.content.length, 2);
-  assert.equal(view.content[1].data, read("out/Shop.view.png").data);
-  assert.equal(send({ images: 0 }).content.length, 1);
-  assert.equal(send({ images: 9 }).isError, true);
-
   console.log(
-    "Matched standalone PNG selection, coverage, viewport and MCP image attachments.",
+    "Matched standalone PNG selection and coverage.",
   );
 } finally {
   rmSync(cwd, { recursive: true, force: true });

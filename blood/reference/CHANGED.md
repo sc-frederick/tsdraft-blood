@@ -1,0 +1,108 @@
+# Output that differs from TypeScript 0.9.1 on purpose
+
+`repeat DIST --accept "why" NAME RUN...` and `reference --accept "why" NAME CALL...` add a line here
+and save what those runs or calls give now. The reference then holds Blood's own output for them, so
+say what makes the new output right.
+
+- Runs `command` 13 14 15: The help no longer calls PNGs optional, since Blood draws them
+- Runs `command` 73 74 75 76: A refused drawing lists its problems, as DrawingError in src/lint.ts words them
+- Runs `render-png` 1 2 3 4 5 6: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `dev-command` 0 4: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `render-project` 13 15: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `cli-project-fonts` 0 2 4 13: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `render-typescript` 3 4: A module is now a Blood file, so the refusal of a JSON or DWG file says what it must export
+- Runs `write-job` 13: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `write-update` 0 1 2: Blood draws the PNG itself, not resvg. The picture is compared with resvg's in the tools track
+- Runs `mcp-skills`, `mcp-modules` and `mcp-execute`, all 7 removed: the MCP server has new tools, tested in mcp-tests.blood
+- Runs `mcp-native` 1, removed: the MCP server has new tools, tested in mcp-tests.blood
+- Runs `render-png` 3 7, removed: the MCP server has new tools, tested in mcp-tests.blood
+- Runs `cli-dev-state` 0 1 2 3 4 5 6 7 8 9 10 11 12: The repeat program now hides session ids
+- Runs `cli-write` 89 90 100 114 116 118: The new DXF reader writes keys in another order; the values are the ones saved before
+- Runs `import-modeler` 0 1: The new DXF reader writes keys in another order; the values are the ones saved before
+- Runs `job-xrefs` 0 1 2 3 4 5: The new DXF reader writes keys in another order; the values are the ones saved before
+- Runs `reader-sdk` 0 24 95: The new DXF reader writes keys in another order; the values are the ones saved before
+- Runs `rewrite-scope` 0 1 2 11 19 22 42 53 55 57: The new DXF reader writes keys in another order; the values are the ones saved before
+- Runs `callouts` 12 21 22: The command is now called tsdraft in its messages
+- Runs `cli-given` 13 14: The command is now called tsdraft in its messages
+- Runs `cli-shows` 0 1 2 3 4 5 6 7 8 9 10 12 13 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32: The command is now called tsdraft in its messages
+- Runs `command` 4 5 9 31 32 33 37 38 39 40 41 42 43 44 45 46 54 55 58 59 60 61 62 63 72 73 74 75 76 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116: The command is now called tsdraft in its messages
+- Runs `command-feedback` 12: The command is now called tsdraft in its messages
+- Runs `command-write` 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 28 29 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 52 53 54 55 56 57 58 59: The command is now called tsdraft in its messages
+- Runs `data` 10 11 12 13 14 15: The command is now called tsdraft in its messages
+- Runs `dev-command` 5: The command is now called tsdraft in its messages
+- Runs `edit-audit-cli` 14: The command is now called tsdraft in its messages
+- Runs `embed` 20 21 22: The command is now called tsdraft in its messages
+- Runs `import-modeler` 4: The command is now called tsdraft in its messages
+- Runs `inspect` 2 3 70 71 72 73: The command is now called tsdraft in its messages
+- Runs `inspect-read` 78 79: The command is now called tsdraft in its messages
+- Runs `lint-context-cli` 133 134 135 136: The command is now called tsdraft in its messages
+- Runs `many-attributes` 18 19 20 21 22 23 24 25: The command is now called tsdraft in its messages
+- Runs `mcp-native` 3 5: The command is now called tsdraft in its messages
+- Runs `plot` 2 6 7 8 9 10 11 12 13 14 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65 66 67 68 69: The command is now called tsdraft in its messages
+- Runs `project-xrefs` 26: The command is now called tsdraft in its messages
+- Runs `questions-cli` 5 6 7: The command is now called tsdraft in its messages
+- Runs `reader-host` 0: The command is now called tsdraft in its messages
+- Runs `render-command` 6 7 8 17 19: The command is now called tsdraft in its messages
+- Runs `render-program` 5: The command is now called tsdraft in its messages
+- Runs `render-project` 3: The command is now called tsdraft in its messages
+- Runs `render-review` 7 9: The command is now called tsdraft in its messages
+- Runs `rewrite-dwg` 16 17 18 19 20 21 22 23 24 25 26 29 30 31 32 33 59 66 86 87 144 182 188 189 190 224 228 229 230 239 240: The command is now called tsdraft in its messages
+- Runs `rewrite-dxf` 17 18 20 21 22 26 43 44 45 72 73 78 82 86 87 88 92 97 100 113 119 144 157 158 172 181 182 183 191 195 196 198 199 201 202 222 225 227 234 243 249 250 253 254 255 256 257: The command is now called tsdraft in its messages
+- Runs `rewrite-scope` 5 18 23 24 25 26 27 28 29 30 31 32 33 34 35 36 40 41 47 48 49 50 51 52 58 64 77 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100: The command is now called tsdraft in its messages
+- Runs `scene-options` 2 3 4 5 6 7: The command is now called tsdraft in its messages
+- Runs `shx` 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 78: The command is now called tsdraft in its messages
+- Runs `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101: The command is now called tsdraft in its messages
+- Runs `write-dwg` 33 34 35 36 37 38: The command is now called tsdraft in its messages
+- Runs `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29: The command is now called tsdraft in its messages
+- Runs `cli-given` 0 1 2 3 4 5 6 7 8 9 10 11 12 15 16 17 18 19 20 21 22: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `cli-media-ready` 0 1 2 3 4 5 6: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `cli-render-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `cli-shows` 15 31: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `cli-write` 14 16 97: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `command` 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 34 35 36 47 64: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `dev-command` 0 1 2 3 4 6 7 8 9 10 11 12 13: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `dwg-attributes` 1 12 19 20 22 25 34 35 37 38 40 42 46 52 63 71 74 75 81 83 87 91 95 96 98 111 112 114 121: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `edit-module` 0 1 2: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `job-xrefs` 9: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `many-attributes` 15 17: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `mcp-native` 0 1 2 4: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `project-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 27 28 29 30 31: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-command` 0 3 4 5 9 10 11 12 13 14 15 16 18 20: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-edit` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-png` 0 1 2 3 4: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-program` 0 1 2 3 4 6 7 8 9 10 11 12: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-project` 0 1 2 4 5 6 7 8 9 10 11 12 13 14 15: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `render-review` 0 1 2 3 4 5 6 8 10 11 12: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `rewrite-scope` 37 38 39: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `write-dwg` 39: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 62 64 65 66 67 68 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101: The refusal is now TypeScript's, word for word: defineStandard gives the same text for all 57
+- Runs `plot` 6: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts
+- Runs `callouts` 12 21: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts
+- Runs `reader-sdk` 46 93: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts
+- Calls `preview` 77 78 79 80 123 124 155 156 157 158 200 201: Keys in another order since the readers were rewritten. The values are those the library of commit 0ed4842 gives, compared as JSON
+- Runs `cli-write` 89 90 100 102 103 113 114 115 116 117 118: Keys in another order since the readers were rewritten. The values are the ones saved before, compared as JSON
+- Runs `reader-sdk` 0 24 47 71 95 99 156: Keys in another order since the readers were rewritten. The values are the ones saved before, compared as JSON
+- Runs `job-xrefs` 0 1 2 3 4 5: Keys in another order since the readers were rewritten. The values are the ones saved before, compared as JSON
+- Runs `cli-write` 38 40 110: The refusal is now readDWG's and readDXF's text, in src/read
+- Runs `reader-sdk` 171: The refusal is now readDWG's and readDXF's text, in src/read
+- Runs `rewrite-scope` 96 97 98: The refusal is now readDWG's and readDXF's text, in src/read
+- Runs `cli-shows` 32 33: The refusal is now readDWG's and readDXF's text, in src/read
+- Runs `import-dwg` 314: The command reads at most 16 MiB of a file and says so. readDWG has no such limit
+- Runs `render-command` 0 3 20: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-review` 0 1 2 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `command` 13 14 15 25 26 27 46 48 54 55: Help and usage of render --json and of docs with any page, which npm does not have
+- Runs `mcp-native` 0 2 4: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-edit` 0 1 2 3 6 7 8 9 10 11 14 15 16 17 18 19: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-media-ready` 0 1 2 3 4 5 6: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-render-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-program` 0 1 11: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-given` 0 1 2 3 4 5 6 7 8 9 10 11 12 15 16 17 18 19 20 21 22: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `edit-module` 0 1 2: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-png` 0 1 2 3 4 5: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `dev-command` 0 1 2 3 4: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `project-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-project` 0 1 2 7 8 9 10 11 12 13 14 15: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
+- Runs `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them

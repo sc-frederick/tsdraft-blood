@@ -39,6 +39,7 @@ function builtProgram(bytes) {
 
 function tree(root) {
   const found = new Map();
+  const inodes = new Map();
 
   function walk(folder) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
@@ -54,11 +55,14 @@ function tree(root) {
       } else if (entry.isSymbolicLink()) found.set(name, { link: fs.readlinkSync(path) });
       else if (entry.isFile()) {
         try {
-          found.set(name, { bytes: fs.readFileSync(path), mode: fs.statSync(path).mode & 0o777 });
+          const { mode, nlink, ino } = fs.statSync(path);
+          const first = nlink > 1 ? inodes.get(ino) : undefined;
+          if (nlink > 1 && !first) inodes.set(ino, name);
+          found.set(name, { bytes: fs.readFileSync(path), mode: mode & 0o777, hard: first });
         } catch {
           found.set(name, { odd: true });
         }
-      } else found.set(name, { odd: true });
+      } else found.set(name, entry.isFIFO() ? { fifo: true } : { odd: true });
     }
   }
 
@@ -73,6 +77,7 @@ export function settle(bytes, root) {
   return Buffer.from(
     text
       .replaceAll(root, "{root}")
+      .replaceAll(root.slice(1), "{bare}")
       .replaceAll(dist, "{dist}")
       .replaceAll(repo + "/", "{root}/repo/")
       .replace(/(\\?"(?:ms|\w+Ms|pid|finishedAt|startedAt)\\?": ?)[\d.]+/g, "$10")
@@ -87,7 +92,7 @@ function changes(before, after, root) {
   const gone = [...before.keys()].filter((k) => !after.has(k)).sort();
   for (const [path, now] of after) {
     const old = before.get(path);
-    if (now.dir || now.odd) {
+    if (now.dir || now.odd || now.fifo) {
       if (!old) made.push({ path, dir: true });
     } else if (now.link !== undefined) {
       if (old?.link !== now.link) made.push({ path, link: now.link.replaceAll(root, "{root}") });
@@ -136,6 +141,8 @@ function repeat(entry, files) {
 
     if (f.dir) fs.mkdirSync(to, { recursive: true });
     else if (f.odd) odd = true;
+    else if (f.fifo) real.spawnSync("mkfifo", [to]);
+    else if (f.hard && fs.existsSync(join(root, f.hard))) fs.linkSync(join(root, f.hard), to);
     else if (f.link !== undefined) fs.symlinkSync(f.link.replaceAll(base, root), to);
     else {
       fs.writeFileSync(to, move(f.bytes));
@@ -213,7 +220,14 @@ function record(program, args, options, run) {
     .filter(([k, v]) => v !== undefined && process.env[k] !== v && k !== "PATH")
     .map(([k, v]) => `${k}=${String(v).replaceAll(base, "{root}")}`);
 
-  if (!env.some((e) => e.startsWith("TSDRAFT_FEEDBACK="))) env.push("TSDRAFT_FEEDBACK=off");
+  env.push("TSDRAFT_SYSTEM_FONTS=0");
+
+  const feedback = (options.env ?? process.env).TSDRAFT_FEEDBACK;
+
+  if (feedback !== undefined && !env.some((e) => e.startsWith("TSDRAFT_FEEDBACK="))) {
+    env.push("TSDRAFT_FEEDBACK=" + feedback);
+  }
+
   const inside = relative(base, cwd);
 
   const entry = {

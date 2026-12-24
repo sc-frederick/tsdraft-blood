@@ -34,9 +34,6 @@ Create, inspect and edit CAD drawings with TypeScript.
   dev        Preview a drawing as you edit it
   shows      List entities in a drawing or sheet
   write      Apply edits to drawing files
-  docs       Read the guide and reference offline
-  mcp        Start the MCP server
-  feedback   Manage feedback reports and sharing
 
 Run tsdraft <command> --help for options, e.g. tsdraft render --help.
 `;
@@ -93,39 +90,12 @@ Example: tsdraft write edits.ts --out revised
   --in-place              Replace originals and overwrite prior .bak backups
   --reader <package|dir>  Choose a DWG editor
   --timeout <ms>          Build time limit (default: 10000)`,
-  docs: `Usage: tsdraft docs [topic]
-
-List topics or read one offline.
-
-  tsdraft docs setup                Get started
-  tsdraft docs line                 Look up a builder call
-  tsdraft docs guide                Read the entire guide
-  tsdraft docs command              Read the full command reference
-  tsdraft docs text-sizes [report.json]  Look up text heights by scale`,
-  mcp: `Usage: tsdraft mcp
-
-Serve the render and execute tools over standard input and output.
-Example: claude mcp add tsdraft -- npx tsdraft mcp`,
-  feedback: `Usage: tsdraft feedback --kind <kind> --subject <subject> [options]
-       tsdraft feedback mode [on|off]
-       tsdraft feedback list [--json]
-
-Sharing is off by default. When enabled, only the report ID, kind, subject
-and tsdraft version are sent. Free text stays local.
-Example: tsdraft feedback --kind bug --subject render
-
-  --kind <kind>        bug, confusing, missing_capability, wrong_docs or other
-  --subject <subject>  A command, tool, library feature or general
-  --expected <text>    What you expected (up to 300 characters)
-  --actual <text>      What happened (up to 300 characters)
-  --workaround <text>  How you worked around it (up to 300 characters)`,
 };
 
 function isCommand(name: string): name is keyof typeof COMMAND_HELP {
   return Object.hasOwn(COMMAND_HELP, name);
 }
 
-// `tsdraft mcp` gives `process.stdout.write` to stderr, so the end waits on the streams' own.
 // Each stream's first failure is kept from the start, before anything is written, so that a
 // failed write to one, such as a warning to a closed stderr, never ends the command before it
 // has written the other.
@@ -203,93 +173,6 @@ async function main(): Promise<number | undefined> {
   };
 
   optionsAt("command");
-
-  if (command === "docs") {
-    const { docs, sizesFromReport } = await import("./docs.ts");
-    const file = positionals[2];
-    const answer = file === undefined ? docs(target) : sizesFromReport(file);
-
-    if (file !== undefined && answer === undefined)
-      usage(
-        "tsdraft docs text-sizes needs a full render report with drawing.textSizes. Run tsdraft render plan.ts > report.json.",
-      );
-
-    if (answer === undefined)
-      usage(`No topic ${JSON.stringify(target)}. Run tsdraft docs to list the topics.`);
-    process.stdout.write(answer);
-
-    return 0;
-  }
-
-  if (command === "feedback") {
-    const [action, value, ...more] = positionals.slice(1);
-
-    // The mode alone is read here: with feedback off, nothing more of it is loaded.
-    const { configFile, feedbackMode, MODES, OFF_MESSAGE, setFeedbackMode } =
-      await import("./feedback-mode.ts");
-
-    if (action === "mode") {
-      if (more.length > 0) usage("Give one mode: on or off.");
-      const mode = value === undefined ? undefined : MODES.find((m) => m === value);
-
-      if (value !== undefined && mode === undefined) {
-        usage(`A mode is on or off, not ${JSON.stringify(value)}.`);
-      }
-
-      const file = mode === undefined ? configFile() : setFeedbackMode(mode);
-      const now = feedbackMode();
-      const overridden = mode !== undefined && now.mode !== mode;
-
-      process.stdout.write(
-        `${JSON.stringify(
-          {
-            ...now,
-            file,
-            ...(overridden && {
-              note: `TSDRAFT_FEEDBACK is set, and it wins: the mode in effect is ${now.mode}.`,
-            }),
-          },
-          null,
-          2,
-        )}\n`,
-      );
-
-      return 0;
-    }
-
-    if (action !== undefined && action !== "list") {
-      usage(`feedback has no ${JSON.stringify(action)}: give a report, mode or list.`);
-    }
-
-    const setting = feedbackMode();
-
-    // A report needs feedback on; the saved copies may be listed at any time.
-    if (action === undefined && setting.mode === "off") {
-      process.stderr.write(`${setting.problem ?? OFF_MESSAGE}\n`);
-
-      return 1;
-    }
-
-    const { feedbackCommand, FeedbackUsage } = await import("./feedback.ts");
-
-    let code;
-
-    try {
-      code = await feedbackCommand(positionals.slice(1), values);
-    } catch (error) {
-      if (error instanceof FeedbackUsage) usage(error.message);
-      throw error;
-    }
-
-    return code;
-  }
-
-  if (command === "mcp") {
-    const { serve } = await import("./mcp.ts");
-    await serve();
-
-    return 0;
-  }
 
   if (command === "write") {
     const edits = positionals.slice(1);

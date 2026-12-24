@@ -52,8 +52,9 @@ For labels, paragraphs and multileader notes **in an existing drawing**, supply 
 The [command](command.md#supplying-a-projects-fonts) searches the project's `fonts` folder, the
 standard's `fontFiles` and `TSDRAFT_FONTS`.
 
-The match is by family and filename when both are present. Paths and case do not matter. Use a
-static, regular TrueType face that permits subset embedding. New text styles remain limited to the
+The match is by family and filename when both are present. Paths and case do not matter.
+
+Use a static, regular TrueType face that permits subset embedding. New text styles remain limited to the
 fonts above. An SVG viewer needs access to the font.
 
 ### When a supplied font gives an estimate
@@ -271,7 +272,8 @@ xref once, so a large xref placed once can be checked in full.
 ### Check additions to an existing drawing
 
 [Rendering an edit](editing.md) checks the texts and leaders it adds or changes against the rest of
-the file: paragraphs, attributes, dimension labels, multileader notes and both new and old leaders.
+the file. That includes attributes, dimension labels, multileader notes and both new and old leaders.
+
 A collision the file already had cannot hide a new one, and one between two untouched entities isn't
 reported. A block's own labels, leaders and outlines are exempt.
 
