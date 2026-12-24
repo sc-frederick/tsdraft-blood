@@ -20,10 +20,16 @@ priv fn module_source(path: str, declaration: std.json.DocNode) -> str fails { D
     shows_path(parent,name)
 }
 
+// Reading the source and its xrefs has a limit of its own, as the time is not the edit's.
+priv const MODULE_READS: f64 = 150000.0
+
 priv fn module_exchange(mut child: std.sys.IoChild, program: BloodProgram, path: str, req: RenderRequest, mut files: RenderQueue) -> ModuleRead
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    // It answers and then waits, so nothing follows a record.
+    // After its second record, the program says which call made each statement.
     let rest = std.bytes.Bytes.new()
+    let whole = files.deadline
+    let limit = (render_allowed(req)*1000000.0).to_u64()
+    if !req.job { files.deadline = std.sys.Clock.now()+limit }
     let first = blood_record(mut child,mut files,mut rest)?
     if first.is_empty() { fail blood_ended(child.wait_within(5000000000)? ?? .Code { code:255 },program,mut files) }
     blood_refusal(first,program,mut files)?
@@ -35,6 +41,7 @@ priv fn module_exchange(mut child: std.sys.IoChild, program: BloodProgram, path:
     files.defaults.source = source.clone()
     if req.job { job_cad(if req.job_auto { "/" } else { req.project.clone() },source)? }
     dev_files_record(mut files.sources,source,dev_version(source))?
+    let begun = std.sys.Clock.now()
     let config = DxJson {}
     config.flag("geometry",true)
     if spec.get("only") is .Some(only) { config.put("only",standard_raw(only)) }
@@ -57,6 +64,14 @@ priv fn module_exchange(mut child: std.sys.IoChild, program: BloodProgram, path:
     if read.len()+(if given { refs.len() } else { 0u64 })+24 > 2*DRAWING_JSON_LIMIT {
         fail drawing_error("Edit read and references exceed 128 MiB")
     }
+    if !req.job {
+        let most = std.num.max(MODULE_READS,render_allowed(req))
+        if render_elapsed(begun) > most {
+            files.defaults.slow = "The edit's file and its xrefs took longer than ${model_number(most)} ms to read"
+            fail drawing_error(files.defaults.slow)
+        }
+        files.deadline = std.sys.Clock.now()+limit
+    }
     child.write_all("{\"read\":")?
     child.write_all(read)?
     if given {
@@ -75,16 +90,12 @@ priv fn module_exchange(mut child: std.sys.IoChild, program: BloodProgram, path:
         fail drawing_error("The module returned a plan for a different source")
     }
     if plan.raw_bytes().len > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
-    if reply.root().get("statementCalls") is .Some(calls) && calls.is_array() &&
-        calls.len() == cad_count(plan,"statements") && calls.len() <= 100000 && calls.raw_bytes().len <= DRAWING_BYTES {
-        let it = calls.elems()
-        while it.next(calls) is .Some(item) {
-            if item.is_object() && item.raw_bytes().len <= 65536 && !cad_str(item,"file").is_empty() &&
-                (cad_field(item,"line").as_u64() ?? 0) > 0 && (cad_field(item,"column").as_u64() ?? 0) > 0 {
-                files.defaults.statements.push(standard_raw(item))
-            } else { files.defaults.statements.push("null") }
-        }
+    while mct_read(mut child,mut rest,mut files.mcp,files.deadline)? > 0 {
+        if rest.len() > DRAWING_JSON_LIMIT { fail drawing_error("The edit's output exceeds 64 MiB") }
     }
+    // The same limit goes on over the pictures if the caller named one.
+    if whole==0 { files.deadline = 0 }
+    files.defaults.statements = blood_statements(program,std.text.from_utf8_lossy(rest.view_of()),cad_count(plan,"statements"))
     files.defaults.edit = standard_raw(plan)
     // The callback receives geometry alone for its source. Preview and
     // xrefs also request pictures. Reuse the same source bytes if a frame
@@ -99,10 +110,16 @@ priv fn module_exchange(mut child: std.sys.IoChild, program: BloodProgram, path:
 priv fn edit_module(start: u64, entry: str, req: RenderRequest, mut files: RenderQueue) -> ModuleRead
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     let program = blood_ready(entry,req,mut files)?
-    let child = blood_start(program,program_timeout(start,req)?)?
+    // The exchange times the edit itself. This only ends what that would miss.
+    let child = blood_start(program,if req.job { program_timeout(start,req)? }
+        else { ((render_allowed(req)*3.0+MODULE_READS)*1000000.0).to_u64() })?
     let result = module_exchange(mut child,program,entry,req,mut files) catch {
         std.sys.IoError { kind,path } => {
             child.abort()
+            if kind == .TimedOut && !req.job {
+                files.defaults.slow = render_slow(render_allowed(req))
+                fail drawing_error(files.defaults.slow)
+            }
             if kind == .TimedOut { fail drawing_error("The edit's process took longer than ${model_number((if req.timeout_ms > 0.0 { req.timeout_ms } else { 10000.0 })/1000.0)} s, and was ended") }
             fail drawing_error("Edit module: $path: ${kind.message()}")
         },

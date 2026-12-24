@@ -80,7 +80,7 @@ pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
 ```
 
 ```sh
-tsdraft render revise.blood                  # the edited sheets, with the changes marked
+tsdraft render revise.blood                  # the edited sheets, and what changed. --changes also marks it
 tsdraft write revise.blood --out revised     # a checked copy. --in-place replaces the original
 ```
 

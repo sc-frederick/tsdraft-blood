@@ -1,0 +1,326 @@
+// The cases of cli/test/edit.test.ts about xrefs, --dxf and what an edit is warned of.
+namespace tsdraft
+
+priv const CASES_MOVE: str = "xy(20.0, 0.0))?"
+
+priv fn cases_move(p: CasePlan) -> str { cases_edit(p.sha,"    e.translate([\"${p.circle}\"], $CASES_MOVE") }
+
+/// A sheet that shows the xref BG, which holds a line and a text, and an edit
+/// of it with this body.
+priv fn cases_background(c: Cases, params: str, body: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let bg = create_drawing(units: "in")
+    bg.line((-5.0,0.5),(5.0,0.5))
+    bg.text((-5.0,5.0),"BACKGROUND",height: 0.1)
+    c.put("bg.dxf",cases_dxf(bg)?)?
+    let d = create_drawing(units: "in")
+    d.xref("BG","bg.dwg",attach: true)
+    d.insert("BG",(0.0,0.0))
+    // The builder names only a DWG.
+    let dxf = cases_dxf(d)?.replace("bg.dwg","bg.dxf")
+    c.put("plan.dxf",dxf)?
+    c.put("notes.blood",cases_edit(cases_sha(dxf),body,params,", ratio: .Some(1.0)"))?
+}
+
+priv const CASES_XREFS: str = ", read: ReadDrawing, xrefs: ReadReferences"
+
+@timeout(secs: 150)
+test "an edit that gives an xref a new path has no picture of changes in render or dev" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let d = create_drawing(units: "ft")
+        d.xref("MODEL","old/M-1.dwg",attach: true)
+        d.insert("MODEL",(0.0,0.0))
+        d.line((0.0,0.0),(10.0,0.0))
+        d.layout("Sheet",paper: "ARCH D") { d, _ => d.viewport((2.0,2.0),20.0,16.0,center: (5.0,0.0),ratio: 12.0) }
+        let dxf = cases_dxf(d)?
+        c.put("plan.dxf",dxf)?
+        c.put("repath.blood",cases_edit(cases_sha(dxf),"    e.xref(\"MODEL\", \"M-1.dwg\")?"))?
+        let got = c.render("repath.blood",["--changes"])?
+        assert cases_fine(got)
+        let state = got.1
+        assert state.raw("outputs.changes") == "null"
+        assert c.has("repath.svg") && state.all("outputs.layouts").len() == 1
+        assert state.n("outputs.layouts.0.coverage.occupiedPercent") > 0.0
+        for name in c.names()? { assert !name.contains(".changes.") }
+        assert cases_rules(state,"edit-xref")?[0].s("severity") == "warning"
+    }
+}
+
+@timeout(secs: 150)
+test "an edit's function that takes the xrefs is given the render's reads of them, in render and in write" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        cases_background(c,CASES_XREFS,"""
+                let more = e.model()?
+                let bg = xrefs.read("BG")?
+                more.drawing.text((20.0, 20.0), "GIVEN $${xrefs.has("BG")} $${bg.query()?.len()}", height: 0.1)
+                e.append(more)?
+            """)?
+        let got = c.render("notes.blood")?
+        assert cases_fine(got)
+        assert c.text("notes.svg")?.contains(">GIVEN true 2<")
+        // The written copy is made from the same reads.
+        let written = c.render("notes.blood",["--dxf",c.path("copy/plan.dxf")])?
+        assert cases_fine(written)
+        assert cases_words(c.text("copy/plan.dxf")?)? == ["GIVEN true 2"]
+        // An xref whose file is gone is not given.
+        std.sys.Fs.rename(c.path("bg.dxf"),c.path("bg.gone"))?
+        let gone = c.render("notes.blood")?
+        assert gone.0 != 0 && gone.1.s("error.message").contains("BG")
+    }
+}
+
+@timeout(secs: 150)
+test "write reads an edit's xrefs cold within a time limit under the default read's, and a function of two parameters reads none" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        cases_background(c,", read: ReadDrawing","""
+                let more = e.model()?
+                more.drawing.text((20.0, 20.0), "TWO", height: 0.1)
+                e.append(more)?
+            """)?
+        // A read of this one would fail, and say so.
+        c.put("bg.dxf","not a drawing")?
+        let (code,job) = c.write("notes.blood",["--timeout","60000","--out",c.path("two")])?
+        assert code == 0 && job.b("files.0.written") && !job.raw("files.0.warnings").contains("BG")
+        assert cases_words(c.text("two/plan.dxf")?)? == ["TWO"]
+    }
+}
+
+@timeout(secs: 150)
+test "write skips an xref over its file size limit" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        cases_background(c,CASES_XREFS,"""
+                let more = e.model()?
+                more.drawing.text((20.0, 20.0), if xrefs.has("BG") { "GIVEN" } else { "SKIPPED" }, height: 0.1)
+                e.append(more)?
+            """)?
+        // A file of zeros past the limit, which takes no room on the disk.
+        assert (try std.sys.run_bytes(sess_shell("truncate -s 70000000 \"$$0\"",c.path("bg.dxf")),1000)).is_ok()
+        let (code,job) = c.write("notes.blood",["--out",c.path("out")])?
+        assert code == 0 && job.b("files.0.written")
+        assert cases_words(c.text("out/plan.dxf")?)? == ["SKIPPED"]
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file of a DXF writes the copy tsdraft write makes, and exits 0" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        let to = c.path("copy/plan.dxf")
+        let got = c.render("rev-1.blood",["--dxf",to.clone()])?
+        assert cases_fine(got) && got.1.s("outputs.dxf") == to
+        assert c.text("plan.dxf")? == p.dxf
+        let copy = c.text("copy/plan.dxf")?
+        assert copy != p.dxf
+        // Beside the copy only write's record, which lists it.
+        assert c.names("copy")? == [".tsdraft-write.json","plan.dxf"]
+        // The loop renders again to the same path, and replaces its own copy.
+        assert c.render("rev-1.blood",["--dxf",to.clone()])?.0 == 0
+        // tsdraft write makes the same bytes, and each replaces the other's.
+        let (code,job) = c.write("rev-1.blood",["--out",c.path("copy")])?
+        assert code == 0 && job.s("files.0.copy") == to
+        assert c.text("copy/plan.dxf")? == copy
+        assert c.render("rev-1.blood",["--dxf",to.clone()])?.0 == 0
+        // A copy a person changed is theirs.
+        c.put("copy/plan.dxf","a person's change")?
+        let (kept,state) = c.render("rev-1.blood",["--dxf",to.clone()])?
+        assert kept == 1 && state.s("outputs.dxfError").contains("changed since a write made it")
+        assert c.text("copy/plan.dxf")? == "a person's change"
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file never replaces a file a write did not make, nor the source" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        // Another of the firm's files beside the source, which the edit does not name.
+        c.put("A-102.dxf","the firm's A-102")?
+        let (code,foreign) = c.render("rev-1.blood",["--dxf",c.path("A-102.dxf")])?
+        assert code == 1 && foreign.raw("outputs.dxf") == "null"
+        assert foreign.s("outputs.dxfError").contains("is a file a write did not make")
+        assert c.text("A-102.dxf")? == "the firm's A-102"
+        let (again,itself) = c.render("rev-1.blood",["--dxf",c.path("plan.dxf")])?
+        assert again == 1 && itself.s("outputs.dxfError").contains("is the source itself, which a write never replaces: give --dxf <another path>")
+        assert c.text("plan.dxf")? == p.dxf
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file whose source changed writes nothing, and exits 2" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf","${p.dxf}\n")?
+        c.put("rev-1.blood",cases_move(p))?
+        c.put("copy.dxf","an earlier copy")?
+        let (code,state) = c.render("rev-1.blood",["--dxf",c.path("copy.dxf")])?
+        assert code == 2 && cases_rules(state,"edit-hash")?.len() == 1
+        assert state.raw("outputs.dxf") == "null" && state.s("outputs.dxfError").contains("The build reported errors")
+        assert c.text("copy.dxf")? == "an earlier copy"
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file gives a failure to set up the write as dxfError, and exits 1" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        c.put("shut/keep.txt","")?
+        cases_mode(c.path("shut"),"500")
+        let (code,state) = c.render("rev-1.blood",["--dxf",c.path("shut/copy.dxf")])?
+        cases_mode(c.path("shut"),"700")
+        assert code == 1 && state.raw("outputs.dxf") == "null"
+        assert state.s("outputs.dxfError").starts_with("The edited copy could not be written: ")
+        assert c.names("shut")? == ["keep.txt"]
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file never replaces a project's own file at the record's path" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        c.put("copy/.tsdraft-write.json","{\"owner\":\"project fixture\"}")?
+        let (code,state) = c.render("rev-1.blood",["--dxf",c.path("copy/plan.dxf")])?
+        assert code == 1 && state.s("outputs.dxfError").contains("is there and is no record of a write")
+        assert c.text("copy/.tsdraft-write.json")? == "{\"owner\":\"project fixture\"}" && !c.has("copy/plan.dxf")
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file never replaces a file at the path it cannot read" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        c.put("other.dxf","the firm's other file")?
+        cases_mode(c.path("other.dxf"),"200")
+        let (code,state) = c.render("rev-1.blood",["--dxf",c.path("other.dxf")])?
+        cases_mode(c.path("other.dxf"),"600")
+        assert code == 1 && state.s("outputs.dxfError").contains("cannot be read to tell whether a write made it")
+        assert c.text("other.dxf")? == "the firm's other file"
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file takes no link, nor a record whose copies or pictures are not of a write, for a write's" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_move(p))?
+        let to = c.path("copy/plan.dxf")
+        for record in ["{\"copies\":{\"plan.dxf\":\"a project's own value\"}}",
+            "{\"copies\":{},\"pictures\":{\"plan.png\":\"a value\"}}",
+            "{\"copies\":{},\"pictures\":{\"plan.png\":{\"sha256\":\"${"a".repeat(64)}\",\"sheet\":\"plan.dxf\",\"owner\":\"a project\"}}}"] {
+            c.put("copy/.tsdraft-write.json",record)?
+            let (code,state) = c.render("rev-1.blood",["--dxf",to.clone()])?
+            assert code == 1 && state.s("outputs.dxfError").contains("is there and is no record of a write")
+            assert !c.has("copy/plan.dxf")
+        }
+        // A link at the record's path, to a record of another folder.
+        c.put("record.json","{\"copies\":{}}")?
+        std.sys.Fs.remove_tree(c.path("copy/.tsdraft-write.json"))?
+        std.sys.Fs.symlink("../record.json",c.path("copy/.tsdraft-write.json"))?
+        let (linked,said) = c.render("rev-1.blood",["--dxf",to.clone()])?
+        assert linked == 1 && said.s("outputs.dxfError").contains("is there and is no record of a write")
+        assert std.sys.Fs.lstat(c.path("copy/.tsdraft-write.json"))?.kind == .Symlink
+        // A link at the copy's path, to a file whose bytes the record names.
+        std.sys.Fs.remove_tree(c.path("copy/.tsdraft-write.json"))?
+        c.put("firm.dxf","the firm's file")?
+        std.sys.Fs.symlink("../firm.dxf",to)?
+        c.put("copy/.tsdraft-write.json","{\"copies\":{\"plan.dxf\":\"${cases_sha("the firm's file")}\"}}")?
+        let (code,copy) = c.render("rev-1.blood",["--dxf",to.clone()])?
+        assert code == 1 && copy.s("outputs.dxfError").contains("plan.dxf is a link, which a write never replaces")
+        assert std.sys.Fs.lstat(to)?.kind == .Symlink && c.text("firm.dxf")? == "the firm's file"
+    }
+}
+
+@timeout(secs: 150)
+test "render of a DWG with --dxf says to change it with an edit file and tsdraft write" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("sample.dwg","a DWG")?
+        let ran = c.run(["render",c.path("sample.dwg"),"--dxf",c.path("copy.dxf")])?
+        assert ran.code == 64 && ran.err.contains("a DWG with an edit file and tsdraft write")
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf of an edit file whose build fails leaves the source as it was, and exits 1" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_edit(p.sha,"    fail drawing_error(\"mid-edit\")"))?
+        let (code,state) = c.render("rev-1.blood",["--dxf",c.path("plan.dxf")])?
+        assert code == 1 && !state.b("ok") && state.s("error.message").contains("mid-edit")
+        assert state.raw("outputs.dxf") == "null" && state.s("outputs.dxfError").contains("The build failed")
+        assert c.text("plan.dxf")? == p.dxf
+    }
+}
+
+@timeout(secs: 150)
+test "an edit's function that never returns is ended at --timeout once the reads are done" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("loop.blood",cases_edit(p.sha,"    let n = 0u64\n    while n < 1 { n = n*2 }"))?
+        let (code,state) = c.render("loop.blood",["--timeout","2000"])?
+        assert code == 1 && state.s("error.name") == "Timeout" && state.s("error.message").contains("longer than 2000 ms")
+    }
+}
+
+@timeout(secs: 150)
+test "an edit with an xref that never returns is ended at --timeout once the reads are done" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        cases_background(c,CASES_XREFS,"    let n = if xrefs.has(\"BG\") { 0u64 } else { 1 }\n    while n < 1 { n = n*2 }")?
+        let (code,state) = c.render("notes.blood",["--timeout","2000"])?
+        assert code == 1 && state.s("error.name") == "Timeout" && state.s("error.message").contains("longer than 2000 ms")
+    }
+}
