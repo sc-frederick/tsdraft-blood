@@ -5,7 +5,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 212  | 0       | 13          | Scripts, of 225. The 13 are track 5's. [Below](#the-check-scripts), with the saved runs and calls |
-| 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
+| 2 drawing-tests | 696  | 0       | 0           | Of 708, with 12 in [DROPPED.md](DROPPED.md#2-drawing-tests). 671 are replayed, 18 written by hand and 7 are the shares of the shape sweep. 52 of the replayed leave out calls that differ for a reason, by case in [DRAWING-TESTS.md](DRAWING-TESTS.md) |
 | 3 reading-tests | 375  | 0       | 39          | Of 414, by case in [READING-TESTS.md](READING-TESTS.md). The 39 left need a hand port: callbacks, streams, limits and lone surrogates |
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
 | 5 command       |      |         |             |                                                        |
@@ -75,12 +75,7 @@ file, so it is track 2's, and `export` checks the written DXF, so it is track 3'
 
 ## What the recorded library tests need from the builder
 
-For track 4. Each line of `/tmp/library-check rules drawn leaders blocks drawing format` that names a
-builder call and an error text is a refusal the builder words otherwise or does not make. The
-[README](README.md) says how to run it. The largest groups are paragraph codes, records a standard
-rules out, names (the reference starts with `Layer "A":`), undefined linetypes and pens, and an
-insert's scale on its attributes.
+Nothing now. 19 calls still differ, because a Blood builder or view has another shape:
+a second definition of one name, an option left out against one given its default, a view changed after
+it was made, and calls after a refused one. DRAWING-TESTS.md gives the reason of each.
 
-`parse_paragraph(value)?.problem` in `paragraph-text.blood` gives the reference's words for every
-paragraph the builder must refuse, about 28 of these refusals. `measure_text`, `layout_paragraph`
-and `measure_paragraph` in `text-measure.blood` measure as `measureText` and the rest do.
