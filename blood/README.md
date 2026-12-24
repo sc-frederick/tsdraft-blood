@@ -726,20 +726,10 @@ disk access and engine startup.
 - **Authoring and checks** include the [typed builder](builder.blood), [model
   validation](model.blood), [lint](lint.blood), [standards](standard.blood),
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
-  The [npm builder](author-api.mjs) sends plain drawing settings, layer
-  changes, geometry, colors, transparency and strokes to Blood as it draws.
-  Blood validates and copies linetypes, text styles, annotation styles and
-  hatch definitions. With a resolved standard, it checks discipline selection,
-  title fields and pen assignments. Blood selects the dimension writing for
-  model or paper units and builds styled dimensions, leaders and text. It
-  scales block insertions by view and checks every attribute after the
-  writer applies the block's base, rotation, scale and reflection. A viewport
-  checks its paper and model dimensions, then looks up just the layers it
-  freezes, including layers in external references. Blood handles block,
-  xref and layout names and their stable handles. It validates attribute
-  definitions, paper sizes, plot styles and links between sheets. JS retains live
-  registries, adopts standards from other library copies and
-  tracks view identity, call sites and callbacks.
+  The npm library builds drawings and edits in TypeScript. A permit set takes
+  about 23,000 small calls, and preparing each one for Blood costs more than
+  the work it does. The adapters for the [drawing builder](author-api.mjs) and
+  the [edit builder](edit-builder.mjs) are no longer connected.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test

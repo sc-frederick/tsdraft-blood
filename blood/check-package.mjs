@@ -77,7 +77,7 @@ function checkCommand(manifest) {
 function checkCalls() {
   const calls = read("calls").split("\n");
   assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
-  assert.ok(calls.includes("tsdraft_author"), "Blood built the line");
+  assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
   assert.ok(calls.includes("tsdraft_output"), "Blood rendered the drawing");
 }
 
