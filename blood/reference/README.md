@@ -111,6 +111,9 @@ builder record gains a field. A new builder call goes in `replay_op` in `library
 Cases of our own, for what the library's tests leave out, are written the same way in
 `library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
 
+`data/library/declined-builder/` holds 1,193 requests that the old bridge declined, with odd numbers after them.
+They were recorded the same way from a script that read the saved calls, which isn't kept.
+
 ## Storage
 
 Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.zst`.
