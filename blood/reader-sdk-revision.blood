@@ -12,10 +12,35 @@ pub struct RevisionRecord {
 
 pub enum CloudAround { Handles(Vec<str>), Window(Point,Point) }
 pub enum RevisionSpace { Auto, Model, Layout(str) }
+/// The outline a cloud's arcs follow.
+pub enum CloudRoute {
+    /// A rectangle around the target, moved to clear text where the sheet has room.
+    ClearText,
+    /// The rectangle alone, inside the sheet.
+    Rectangle,
+    /// Your own points, one list for each cloud, in the order of EditBuilder.cloud_targets.
+    Outlines(Vec<Vec<Point>>)
+}
+
 pub struct CloudPlacement {
     pub space: RevisionSpace = .Auto
+    /// The length of each arc as plotted. 3/8 in or 10 mm when not given.
     pub arc: Option<f64> = .None
+    /// How far outside the target, as plotted. 1/8 in or 3 mm when not given.
     pub offset: Option<f64> = .None
+    pub route: CloudRoute = .ClearText
+}
+
+/// What one cloud goes around, in the coordinates and units of its space.
+pub struct CloudTarget {
+    /// Absent for model space.
+    pub layout: Option<str>
+    pub low: Point
+    pub high: Point
+    pub offset: f64
+    pub arc: f64
+    /// On a sheet, the box the outline stays inside.
+    pub bounds: Option<(Point,Point)>
 }
 pub struct RevisionCloud { pub id: str }
 pub enum DeltaAt { At(Point), Cloud(RevisionCloud) }
@@ -56,14 +81,21 @@ priv fn sdk_record(r: SdkRevision) -> str {
 priv fn sdk_revision_request(e: EditBuilder, op: str) -> DxJson fails { DrawingError } {
     let request = DxJson {}
     if e.rev.current.is_empty() {
-        if op != "revision" { fail drawing_error("$op: declare the revision first") }
+        if op != "revision" { fail drawing_error("$op: declare the revision first, with e.revision({ number, date, description, by })") }
     } else { request.put("current",e.rev.current) }
     request.optional("layer",e.rev.layer)
     request.text("op",op)
     request
 }
 
+// The kit marks its own refusals, so its planners can tell them from a fault.
 priv fn sdk_kit(e: EditBuilder, request: DxJson) -> str from {} fails { DrawingError } {
+    sdk_kit_answer(e,request) catch {
+        DrawingError { message, rule, .. } => fail refusal(rule,if message.starts_with("revision-kit/") { message[13..message.len()].clone() } else { message.clone() })
+    }
+}
+
+priv fn sdk_kit_answer(e: EditBuilder, request: DxJson) -> str from {} fails { DrawingError } {
     let doc = read_document(request.json())?
     let n = doc.root()
     let held = sdk_held(e)?
@@ -118,20 +150,60 @@ priv fn sdk_defer(mut rev: SdkRevision, item: DxJson, layer: str) fails { Drawin
     rev.asked.push(item.json())
 }
 
+priv fn sdk_cloud_options(placement: CloudPlacement) -> DxJson {
+    let o = sdk_placement(placement.space)
+    if placement.arc is .Some(v) { o.put("arc",sdk_json_number(v)) }
+    if placement.offset is .Some(v) { o.put("offset",sdk_json_number(v)) }
+    o
+}
+
+priv fn sdk_cloud_request(e: EditBuilder, around: CloudAround, o: DxJson) -> DxJson fails { DrawingError } {
+    let request = sdk_revision_request(e,"cloud")?
+    match around {
+        .Handles(list) => request.put("around",sdk_names(list)),
+        .Window(a,b) => request.put("around","{\"window\":${sdk_json_line(a,b)}}")
+    }
+    request.put("options",o.json())
+    request
+}
+
+/// What EditBuilder.cloud would go around if the edit ended here, for outlines of your own: one
+/// target for each cloud it draws. A later statement can move the target.
+pub fn EditBuilder.cloud_targets(e: EditBuilder, around: CloudAround,
+    placement: CloudPlacement = CloudPlacement {}) -> Vec<CloudTarget> fails { DrawingError } {
+    let o = sdk_cloud_options(placement)
+    let first = sdk_cloud_request(e,around,o)?
+    first.put("count","${e.rev.ids.len()}")
+    let reply = read_json(sdk_kit(e,first)?)?
+    let request = sdk_revision_request(e,"plans")?
+    request.put("options",o.json())
+    request.text("id",cad_str(reply.root(),"id"))
+    request.put("ask",rp_raw(reply.root(),"ask"))
+    let after = sdk_after(e)?
+    if !after.is_empty() { request.put("after",after) }
+    request.array("statements",e.statements)
+    let doc = read_document(sdk_kit(e,request)?)?
+    let out: Vec<CloudTarget> = []
+    let list = cad_field(doc.root(),"plans")
+    let it = list.elems()
+    while it.next(list) is .Some(plan) {
+        let t = cad_field(plan,"target")
+        let box = cad_field(t,"box")
+        let target = CloudTarget { layout:if t.get("layout") is .Some(n) { n.as_str() } else { .None },low:xy(cad_at(box,0),cad_at(box,1)),high:xy(cad_at(box,2),cad_at(box,3)),
+            offset:cad_num(t,"offset"),arc:cad_num(t,"arc"),bounds:.None }
+        if t.get("bounds") is .Some(b) { target.bounds = .Some((xy(cad_at(b,0),cad_at(b,1)),xy(cad_at(b,2),cad_at(b,3)))) }
+        out.push(move target)
+    }
+    out
+}
+
 /// Validate targets now. Placement uses the read after all statements,
 /// including the ones made after this call.
 pub fn EditBuilder.cloud(mut e: EditBuilder, around: CloudAround,
     placement: CloudPlacement = CloudPlacement {}, site: u64 = std.dbg_site()) -> RevisionCloud fails { DrawingError } {
     e.site = site
-    let request = sdk_revision_request(e,"cloud")?
-    let o = sdk_placement(placement.space)
-    if placement.arc is .Some(v) { o.put("arc",author_number(v)?) }
-    if placement.offset is .Some(v) { o.put("offset",author_number(v)?) }
-    match around {
-        .Handles(list) => request.put("around",sdk_strings(list,100000,16)?),
-        .Window(a,b) => request.put("around","{\"window\":${sdk_pair(a,b)?}}")
-    }
-    request.put("options",o.json())
+    let o = sdk_cloud_options(placement)
+    let request = sdk_cloud_request(e,around,o)?
     request.put("count","${e.rev.ids.len()}")
     let reply = read_json(sdk_kit(e,request)?)?
     let item = DxJson {}
@@ -139,6 +211,19 @@ pub fn EditBuilder.cloud(mut e: EditBuilder, around: CloudAround,
     let id = cad_str(n,"id")
     item.text("id",id)
     item.put("ask",rp_raw(n,"ask"))
+    match placement.route {
+        .ClearText => {}
+        .Rectangle => o.flag("rectangle",true),
+        .Outlines(lists) => {
+            let all: Vec<str> = []
+            for list in lists {
+                let points: Vec<str> = []
+                for p in list { points.push(sdk_json_point(p)) }
+                all.push(dx_array(points))
+            }
+            o.array("outlines",all)
+        }
+    }
     item.put("options",o.json())
     sdk_defer(mut e.rev,item,cad_str(n,"layer"))?
     e.rev.ids.push(std.json.encode(id))
@@ -151,10 +236,10 @@ pub fn EditBuilder.delta(mut e: EditBuilder, at: DeltaAt,
     e.site = site
     let request = sdk_revision_request(e,"delta")?
     let o = sdk_placement(placement.space)
-    if placement.rotation is .Some(v) { o.put("rotation",author_number(v)?) }
-    if placement.scale is .Some(v) { o.put("scale",author_number(v)?) }
+    if placement.rotation is .Some(v) { o.put("rotation",sdk_json_number(v)) }
+    if placement.scale is .Some(v) { o.put("scale",sdk_json_number(v)) }
     let point = match at {
-        .At(p) => author_point(p)?,
+        .At(p) => sdk_json_point(p),
         .Cloud(c) => "{\"cloud\":${std.json.encode(c.id)}}"
     }
     request.put("at",point)

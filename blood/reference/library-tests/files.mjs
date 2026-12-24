@@ -7,6 +7,12 @@ points polylines printed-heights rules shapes shape standard-lint standard table
 truetype underlays unknown-options viewport-notes xrefs bounded
 `.trim().split(/\s+/);
 
+// The files about editing a drawing, of which only the edits that editDrawing builds are kept here.
+// What else they ask is in data/reading/.
+export const edits = `
+edit edit-additions edit-copy edit-mirror edit-revision edit-upright edit-xref plot-ink write-dwg
+`.trim().split(/\s+/);
+
 // Tests written out in Blood, with the input they make, since it is large and simply made.
 export const byHand = {
   intent: ["what the work of a call could not take"],
