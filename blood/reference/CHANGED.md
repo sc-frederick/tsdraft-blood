@@ -220,3 +220,4 @@ does:
 - `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
 - `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
 - Calls `picture-api` 0, 10 and 11: a hatch loop has no `flags` in the drawing of a read, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same loops
+- Calls `table-api` 12: a measured table also gives its `columns`, as `measureTable` of TypeScript 0.9.1 does. Nothing else in the answer changed
