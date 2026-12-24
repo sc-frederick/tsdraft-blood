@@ -1,0 +1,221 @@
+// How a report names an entity and what changed about it.
+namespace tsdraft
+
+priv fn change_kind(e: ChangeEntity) -> str {
+    if e.kind != "polyline" { return e.kind.clone() }
+    let doc = std.json.Doc.parse(e.raw) ?? return "polyline"
+    let points = cad_field(doc.root(),"points")
+    if !cad_bool(doc.root(),"closed") || points.len() != 4 { return "polyline" }
+    let across: Set<str> = Set.new()
+    let up: Set<str> = Set.new()
+    let it = points.elems()
+    while it.next(points) is .Some(p) {
+        let at = change_pair(p) ?? return "polyline"
+        let _ = across.insert(change_number(at.x))
+        let _ = up.insert(change_number(at.y))
+    }
+    if across.len() == 2 && up.len() == 2 { "rect" } else { "polyline" }
+}
+
+priv fn change_quote(value: str) -> str {
+    let text = value.replace("\\P"," / ").replace("\n"," / ")
+    if text.len() > 48 { text = "${text[0..text.floor_char_boundary(45)]}..." }
+    "\"$text\""
+}
+
+priv fn change_words(n: std.json.DocNode) -> str {
+    for key in CHANGE_WORDS {
+        let v = n.get(key) ?? continue
+        if v.as_str() is .Some(text) { return text.clone() }
+        if v.is_array() {
+            let parts: Vec<str> = []
+            let it = v.elems()
+            while it.next(v) is .Some(item) { if item.as_str() is .Some(text) { parts.push(text.clone()) } }
+            if !parts.is_empty() { return std.text.join(parts," / ") }
+        }
+    }
+    ""
+}
+
+priv fn change_spot(p: GeoPoint) -> str { "${change_number(p.x)},${change_number(p.y)}" }
+
+// The width and height that its points take up.
+priv fn change_size(n: std.json.DocNode) -> Option<(f64,f64)> {
+    let points = n.get("points") ?? return .None
+    let box = cad_empty()
+    let it = points.elems()
+    while it.next(points) is .Some(p) { box.include(change_pair(p) ?? return .None) }
+    if points.len() < 2 { return .None }
+    .Some((box.high.x-box.low.x,box.high.y-box.low.y))
+}
+
+/// What tells this entity from others of its kind.
+priv fn change_label(e: ChangeEntity) -> str {
+    let out: Vec<str> = []
+    if !e.name.is_empty() { out.push("#${e.name}") }
+    let doc = std.json.Doc.parse(e.raw) ?? return std.text.join(out," ")
+    let n = doc.root()
+    if e.kind == "attribute" { out.push(cad_str(n,"tag")) }
+    let words = change_words(n)
+    if !words.is_empty() { out.push(change_quote(words)) }
+    if n.get("block").is_some() { out.push("of ${cad_str(n,"block")}") }
+    if n.get("from").is_some() && n.get("to").is_some() {
+        out.push("from ${change_spot(cad_point(n,"from"))} to ${change_spot(cad_point(n,"to"))}")
+    } else if e.first is .Some(p) { out.push("at ${change_spot(p)}") }
+    if n.get("radius").is_some() { out.push("radius ${change_number(cad_num(n,"radius"))}") }
+    if change_size(n) is .Some((w,h)) { out.push("${change_number(w)} x ${change_number(h)}") }
+    std.text.join(out," ")
+}
+
+priv fn change_value(v: std.json.DocNode) -> str {
+    if change_pair(v) is .Some(p) { return change_spot(p) }
+    if v.as_f64() is .Some(x) { return change_number(x) }
+    if v.as_str() is .Some(text) { return if text.len() > 48 { change_quote(text) } else { text.clone() } }
+    let raw = standard_raw(v)
+    if raw.len() > 40 { "" } else { raw }
+}
+
+priv fn change_note(key: str, was: str, now: str) -> str {
+    if was.is_empty() && now.is_empty() { "$key" } else if now.is_empty() { "no $key, was $was" }
+    else if was.is_empty() { "$key $now" } else { "$key $now was $was" }
+}
+
+// The fields that differ, at most three of them with their values.
+priv fn change_fields(a: std.json.DocNode, b: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    let more = 0u64
+    let size = ""
+    if change_size(a) is .Some((w,h)) && change_size(b) is .Some((x,y)) {
+        if change_number(w) != change_number(x) || change_number(h) != change_number(y) {
+            size = "size ${change_number(x)} x ${change_number(y)} was ${change_number(w)} x ${change_number(h)}"
+        }
+    }
+    let it = b.fields()
+    while it.next(b) is .Some(f) {
+        let key = f.key_str()
+        if lint_has(CHANGE_NAMES,key) { continue }
+        let now = standard_raw(f.value)
+        let was = if a.get(key) is .Some(v) { v } else { cad_field(a,"") }
+        if a.get(key).is_some() && standard_raw(was) == now { continue }
+        let line = if key == "points" && !size.is_empty() { size.clone() }
+            else if a.get(key).is_none() { change_note(key,"",change_value(f.value)) }
+            else { change_note(key,change_value(was),change_value(f.value)) }
+        if out.len() < 3 { out.push(move line) } else { more += 1 }
+    }
+    let left = a.fields()
+    while left.next(a) is .Some(f) {
+        let key = f.key_str()
+        if lint_has(CHANGE_NAMES,key) || b.get(key).is_some() { continue }
+        if out.len() < 3 { out.push(change_note(key,change_value(f.value),"")) } else { more += 1 }
+    }
+    if more > 0 { out.push("$more more") }
+    std.text.join(out,", ")
+}
+
+priv fn change_differ(a: ChangeEntity, b: ChangeEntity) -> ChangeRow {
+    let row = ChangeRow { change:"changed",kind:change_kind(b),layer:b.layer.clone() }
+    let name = if b.name.is_empty() { "" } else { "#${b.name} " }
+    let x = std.json.Doc.parse(a.raw) ?? return move row
+    let y = std.json.Doc.parse(b.raw) ?? return move row
+    if a.shape == b.shape && a.kind == b.kind {
+        row.change = "moved"
+        let words = change_words(y.root())
+        row.text = "$name${if words.is_empty() { "" } else { "${change_quote(words)} " }}by ${change_shift(a,b)}"
+        return move row
+    }
+    if change_stripped(a,CHANGE_WORDS) == change_stripped(b,CHANGE_WORDS) {
+        row.change = "reworded"
+        row.text = "$name${change_quote(change_words(y.root()))} was ${change_quote(change_words(x.root()))}"
+        return move row
+    }
+    let spot = if name.is_empty() && b.first is .Some(p) { "at ${change_spot(p)}: " } else { name.clone() }
+    row.text = "$spot${change_fields(x.root(),y.root())}"
+    move row
+}
+
+// A layer, style or other definition, by its name.
+priv fn change_table(old: std.json.DocNode, new: std.json.DocNode, key: str, kind: str, mut rows: Vec<ChangeRow>) {
+    let a = cad_field(old,key)
+    let b = cad_field(new,key)
+    if standard_raw(a) == standard_raw(b) { return }
+    let held: Map<str,str> = Map.new()
+    let it = a.elems()
+    while it.next(a) is .Some(n) { held.insert(author_key(cad_str(n,"name")),standard_raw(n)) }
+    let scan = b.elems()
+    while scan.next(b) is .Some(n) {
+        let name = cad_str(n,"name")
+        let was = held.remove(author_key(name)) ?? { rows.push(ChangeRow { change:"added",kind:kind.clone(),text:move name }); continue }
+        if was == standard_raw(n) { continue }
+        let doc = std.json.Doc.parse(was) ?? continue
+        rows.push(ChangeRow { change:"changed",kind:kind.clone(),text:"$name: ${change_fields(doc.root(),n)}" })
+    }
+    let again = a.elems()
+    while again.next(a) is .Some(n) {
+        if held.contains(author_key(cad_str(n,"name"))) { rows.push(ChangeRow { change:"removed",kind:kind.clone(),text:cad_str(n,"name") }) }
+    }
+}
+
+// A sheet or a block by its name, or an empty record.
+priv fn change_named(root: std.json.DocNode, field: str, name: str) -> str {
+    let list = cad_field(root,field)
+    let it = list.elems()
+    while it.next(list) is .Some(n) { if author_key(cad_str(n,"name")) == author_key(name) { return standard_raw(n) } }
+    "{}"
+}
+
+priv fn change_model(root: std.json.DocNode) -> str {
+    let list = if root.get("model") is .Some(model) { rp_raw(model,"entities","[]") } else { rp_raw(root,"entities","[]") }
+    "{\"entities\":$list}"
+}
+
+priv fn change_space(old: str, new: str, name: str, space: str) -> ChangePlace {
+    let was: Vec<str> = []
+    let now: Vec<str> = []
+    let a = std.json.Doc.parse(old) ?? return ChangePlace { name:name.clone(),space:space.clone() }
+    let b = std.json.Doc.parse(new) ?? return ChangePlace { name:name.clone(),space:space.clone() }
+    for key in ["entities","viewports","attributes"] {
+        change_items(cad_field(a.root(),key),mut was)
+        change_items(cad_field(b.root(),key),mut now)
+    }
+    ChangePlace { name:name.clone(),space:space.clone(),rows:change_rows(was,now) }
+}
+
+/// Every place that changed, the model first and then sheets, blocks and definitions.
+priv fn drawing_changes(old: std.json.Doc, new: std.json.Doc) -> Vec<ChangePlace> {
+    let a = old.root()
+    let b = new.root()
+    let places: Vec<ChangePlace> = []
+    places.push(change_space(change_model(a),change_model(b),"model","m"))
+    for (field,prefix,space) in [("layouts","","l"),("blocks","block ","b")] {
+        let list = cad_field(b,field)
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let name = cad_str(n,"name")
+            let was = change_named(a,field,name)
+            let place = change_space(was,standard_raw(n),"$prefix$name","$space$name")
+            if was == "{}" {
+                let count = place.rows.len()
+                place.rows = [ChangeRow { change:"added",kind:if space == "l" { "sheet" } else { "block" },text:"with $count ${if count == 1 { "entity" } else { "entities" }}" }]
+            }
+            places.push(move place)
+        }
+        let gone = cad_field(a,field)
+        let scan = gone.elems()
+        while scan.next(gone) is .Some(n) {
+            let name = cad_str(n,"name")
+            if change_named(b,field,name) != "{}" { continue }
+            places.push(ChangePlace { name:"$prefix$name",space:"$space$name",rows:[ChangeRow { change:"removed",kind:if space == "l" { "sheet" } else { "block" } }] })
+        }
+    }
+    let rows: Vec<ChangeRow> = []
+    for (key,kind) in [("layers","layer"),("linetypes","linetype"),("textStyles","text style"),("dimensionStyles","dimension style"),
+        ("leaderStyles","leader style"),("tableStyles","table style"),("patterns","pattern"),("xrefs","xref")] { change_table(a,b,key,kind,mut rows) }
+    for key in ["units","dxf","linetypeScale","pointStyle"] {
+        if rp_raw(a,key,"") == rp_raw(b,key,"") { continue }
+        rows.push(ChangeRow { change:"changed",kind:"drawing",text:"$key ${change_value(cad_field(b,key))} was ${change_value(cad_field(a,key))}" })
+    }
+    places.push(ChangePlace { name:"definitions",space:"d",rows:move rows })
+    let out: Vec<ChangePlace> = []
+    for place in move places { if !place.rows.is_empty() { out.push(move place) } }
+    move out
+}
