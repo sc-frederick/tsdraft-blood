@@ -393,8 +393,8 @@ d.paragraph("GENERAL NOTES\n1. ALL WORK SHALL COMPLY WITH ${paragraph_underline(
 | `column_height` | Their height. Without a count, as many columns as the text takes. |
 | `column_gutter` | The room between columns. |
 | `mask` | True to hide what is drawn before it behind its box. |
-| `mask_color` | A color index for the mask, in place of the background. |
-| `mask_offset` | How far the mask reaches, from 1.0 to 5.0 times the text's height. Defaults to 1.5. |
+| `mask_color` | Beside `mask: true`, its color index, or 256 for the layer's, in place of the background. |
+| `mask_offset` | Beside `mask: true`, how far it reaches, from 1.0 to 5.0 times the text's height. Defaults to 1.5. |
 
 ## d.block(name) { d => ... }
 
@@ -546,7 +546,7 @@ d.dimension_style("PLAN", text_height: 0.1, arrow_size: 0.1, extension_offset: 0
 | `angle_precision` | An angle's decimals, 0 to 8. In degrees, minutes and seconds, 1 and 2 add the minutes, 3 and 4 the seconds, and more their decimals. |
 | `suppress_angle_zeros` | As `suppress_zeros`, for an angle. |
 | `text_mask` | True to hide what is behind the text. |
-| `mask_color` | A color index for that mask. |
+| `mask_color` | Beside `text_mask: true`, the mask's color index, or 256 for the layer's. |
 | `arc_symbol` | An arc length's symbol `"before"` its text, the default, `"above"` it, or `"none"`. |
 
 ## Options of every dimension
@@ -685,8 +685,8 @@ A note joined by an arrow to each thing it names. A line feed in `text` starts a
 | `gap` | In place of its style's. |
 | `frame` | `"on"` or `"off"` for a frame around the note. Defaults to its style's. |
 | `mask` | True to hide what is behind the note. |
-| `mask_color` | A color index for the mask. |
-| `mask_offset` | How far the mask reaches, in text heights. |
+| `mask_color` | Beside `mask: true`, its color index, or 256 for the layer's. |
+| `mask_offset` | Beside `mask: true`, how far it reaches, in text heights. |
 
 ## d.leader_block(block)
 

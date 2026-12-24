@@ -212,7 +212,8 @@ A polygon that would hide nothing in CAD is refused. You can repeat the first po
 ## Masks
 
 Give a paragraph or leader `mask: true` to hide the linework behind its text in the background's
-color. Paragraphs with columns cannot take a mask.
+color. Paragraphs with columns cannot take a mask. The settings below go beside `mask: true`, and are
+refused without it.
 
 ```blood
 d.paragraph("VERIFY ALL DIMENSIONS IN THE FIELD", at: (1.0, 6.0), width: 2.5, height: 0.1, mask: true)

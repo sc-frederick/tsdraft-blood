@@ -112,7 +112,7 @@ follow when a drafter moves the note.
 - `attachment`, `vertical_attachment` and `shaft` replace their style settings, and so does `frame`, as
   `"on"` or `"off"`.
 - `width` sets a positive wrap width multiplied by the style scale.
-- `mask: true` clears the background. `mask_color` takes an index 1–255 or 256 for the layer, and
+- `mask: true` clears the background. Beside it, `mask_color` takes an index 1–255 or 256 for the layer, and
   `mask_offset` a factor from 1 to 5, default 1.5.
 - `text_style`, `text_height`, `arrow_size`, `landing` and `gap` override style values. Sizes use
   the style scale. The file keeps overrides when a drafter edits the style.
