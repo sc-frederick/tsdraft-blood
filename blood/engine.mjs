@@ -52,8 +52,7 @@ import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
 import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
-import { pdfAssembly } from "./pdf.mjs";
-import { plotPDF, plotPictures } from "../src/pdf.ts";
+import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
 
 const capacity = DEFAULT_PAGE_SIZE + 4 + Math.ceil((DEFAULT_PAGE_SIZE - 18) / 255);
@@ -71,8 +70,6 @@ export const symbols = [
   "tsdraft_object_read",
   "tsdraft_read_container",
   "tsdraft_measure",
-  "tsdraft_operators",
-  "tsdraft_path",
   "tsdraft_paragraph",
   "tsdraft_paragraph_layout",
   "tsdraft_container",
@@ -81,7 +78,6 @@ export const symbols = [
   "tsdraft_quick",
   "tsdraft_objects",
   "tsdraft_fields",
-  "tsdraft_svg_parse",
   "tsdraft_import_dwg_with",
   "tsdraft_import_dxf_with",
   "tsdraft_check_read",
@@ -129,7 +125,6 @@ export const symbols = [
   "tsdraft_schedule",
   "tsdraft_plot",
   "tsdraft_deflate",
-  "tsdraft_vectors",
   "tsdraft_pdf",
 ];
 
@@ -226,10 +221,10 @@ export function createAdapters(call) {
   const preview = previewAPI(call, tsdraft);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
-  const output = liveOutput(call, plots.deflatePDF);
+  const output = liveOutput(call, plots);
   const reader = objectReader(call);
   const decodeContainer = containerReader(call);
-  const { within, outside, ...paragraphs } = paragraphLayoutAPI(call);
+  const { within, ...paragraphs } = paragraphLayoutAPI(call);
 
   // Sheet labels, dimensions and table cells repeat across viewports. Keep
   // parsed codes private to one plot. Layout still uses each instance's style.
@@ -256,8 +251,24 @@ export function createAdapters(call) {
     return (drawing, options) => toSVG(drawing, options, call, parse, views(drawing, options));
   }
 
-  function assembly() {
-    return pdfAssembly((input, size) => call("tsdraft_pdf", input, size), call, outside);
+  // The drawings that JSON can't carry to Blood, and the ones it finds a fault
+  // in. TypeScript draws their sheets, as toSVG does, and Blood plots those.
+  function plotSheets(drawing, options) {
+    const pictures = [];
+
+    try {
+      for (const picture of sheetPictures(drawing, options)) pictures.push(picture);
+    } catch (error) {
+      function next() {
+        throw error;
+      }
+
+      // A sheet that is drawn but can't be plotted is the first at fault.
+      if (pictures.length) plots.document(pictures, options, next);
+      next();
+    }
+
+    return plots.document(pictures, options);
   }
 
   const { importedSVG, ...imported } = importedAPI(call, tsdraft);
@@ -353,13 +364,10 @@ export function createAdapters(call) {
         : within(() => toDXFR2018(drawing, options, call, validation.lint));
     },
     toPDF(drawing, options = {}) {
-      return (
-        output("pdf", drawing, options) ??
-        within(() => plotPDF(drawing, options, assembly(), renderer()))
-      );
+      return output("pdf", drawing, options) ?? plotSheets(drawing, options);
     },
     svgToPDF(pictures, options = {}) {
-      return plots.document(pictures, options) ?? plotPictures(pictures, options, assembly());
+      return plots.document(pictures, options);
     },
   };
 

@@ -43,29 +43,22 @@ priv fn page_clip(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], clips
     w.paint.tracing = true
     w.paint.clips.push(PageBounds {})
     if rect.path != 0 {
-        let raw = page_bytes(data,rect.path)
-        if raw.len() == 0 || raw.len() > 2097152 { fail PageError {} }
-        let want = std.num.max(4096u64,raw.len()*14+16)
-        if scratch.len() < want { scratch.resize(want,0) }
-        let n = page_pieces(raw,false,1.0,mut scratch.slice_mut(0,want)) ?? { fail PageError {} }
-        page_outline(mut w,mut out,group.matrix,scratch.view_range(0,n))?
+        page_pieces(page_bytes(data,rect.path),false,1.0,mut scratch) ?? { fail PageError {} }
+        page_outline(mut w,mut out,group.matrix,scratch)?
         out.push_bytes(if rect.even { "W* n\n" } else { "W n\n" })
     } else { page_box(mut w, mut out, group.matrix, rect, true)? }
     page_clip_bounds(mut w.paint)
 }
 
-// The command stream comes from the checked parser in path.blood. R
-// carries a host cross-check for rotations. These curves already use
-// the same trigonometry as the standalone document writer.
+// The command stream comes from the checked parser in path.blood.
 priv fn page_outline(mut w: PageWriter, mut out: std.bytes.Bytes, m: PageMatrix, pieces: [u8]) fails { PageError } {
     let i: u64 = 0
     while i < pieces.len() {
         // One path can hold most of a sheet.
-        if out.len() > w.limit { fail PageError {} }
+        if out.len() > w.limit { fail PageError { kind: .Large } }
         let op = pieces[i]
         i += 1
         if op == 'Z' { out.push_bytes(b"h\n"); continue }
-        if op == 'R' { i += 24; continue }
         if op == 'C' {
             for _ in 0..2 {
                 page_point(mut w, mut out, m, svg_number(pieces, i), svg_number(pieces, i+8), PAGE_NEXT)?
@@ -81,9 +74,9 @@ priv fn page_outline(mut w: PageWriter, mut out: std.bytes.Bytes, m: PageMatrix,
 // Points and paths without arcs are written as they are read. An arc's
 // curves are bounded by the length of its path, so it is collected first.
 priv fn page_route(mut w: PageWriter, mut out: std.bytes.Bytes, m: PageMatrix, text: [u8], points: bool) fails { PathError, PageError } {
-    let c = PathCursor { read: 0, written: 0 }
+    let c = PathCursor {}
     while c.read < text.len() {
-        if out.len() > w.limit { fail PageError {} }
+        if out.len() > w.limit { fail PageError { kind: .Large } }
         let kind = if !points { path_letter(mut c, text)? } else if c.read == 0 { 'M' } else { 'L' }
         if kind == 'Z' { out.push_bytes(b"h\n"); continue }
         if kind == 'C' {
@@ -108,10 +101,13 @@ priv fn page_inks(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], group
     if stroke == PAGE_NONE && fill == PAGE_NONE { return false }
     page_rgb(mut w, mut out, stroke, true)
     page_rgb(mut w, mut out, fill, false)
+    let pen = if thinnest { 0.0 } else { width * (if group.scale < 0.0 { page_pen(group.matrix) } else { group.scale }) }
     if stroke != PAGE_NONE {
-        let pen = if thinnest { 0.0 } else { width * (if group.scale < 0.0 { page_pen(group.matrix) } else { group.scale }) }
         w.paint.pad = pen/2.0 + 1.0
         page_width(mut w, mut out, pen)?
+    } else if !(pen < 1e15) {
+        // Its width is written nowhere, and refused as one that is.
+        fail PageError { kind: .Number, value: pen }
     }
     true
 }
@@ -160,7 +156,7 @@ priv fn page_line(mut scan: PageScan, data: [u8], mut w: PageWriter, mut out: st
 
 priv fn page_figure(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], tag: PageTag, group: PageGroup,
         mut scratch: std.bytes.Bytes) fails { PageError } {
-    if tag.hidden { return }
+    if tag.hidden || tag.sheet { return }
     let m = group.matrix
     let stroke = page_ink(mut w, data, group.stroke)?
     let fill = page_ink(mut w, data, group.fill)?
@@ -176,29 +172,28 @@ priv fn page_figure(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], tag
             page_point(mut w, mut out, m, r.w, r.h, PAGE_LINE)?
         }
     } else {
-        let scale = if group.stretch < 0.0 { page_stretch(m) } else { group.stretch }
-        if !scale.is_finite() { fail PageError {} }
         let raw = page_bytes(data, tag.path)
-        if raw.len() > 2097152 { fail PageError {} }
-        if draw && raw.len() != 0 && (kind == .Polyline || kind == .Polygon ||
+        if raw.is_empty() && kind == .Path { fail PageError {} }
+        if raw.is_empty() && (kind == .Polyline || kind == .Polygon) { return }
+        if draw && (kind == .Polyline || kind == .Polygon ||
             (kind == .Path && std.bytes.find_byte(raw, 0, raw.len(), 'A') == raw.len())) {
-            page_route(mut w, mut out, m, raw, kind != .Path) ?? { fail PageError {} }
+            page_route(mut w, mut out, m, raw, kind != .Path) catch {
+                PathError { .. } => { fail PageError {} },
+                PageError { kind: why, value } => { fail PageError { kind: why, value } }
+            }
             if kind == .Polygon { out.push_bytes(b"h\n") }
             page_operator(mut out, page_shown(stroke, fill, tag.even))
             return
         }
-        let want = std.num.max(4096u64, raw.len() * (if kind == .Path { 14 } else { 5 }) + 16)
-        if scratch.len() < want { scratch.resize(want, 0) }
-        let n = if kind == .Circle || kind == .Ellipse {
+        let scale = if group.stretch < 0.0 { page_stretch(m) } else { group.stretch }
+        if kind == .Circle || kind == .Ellipse {
             let r = page_rectangle(data, tag)?
-            page_circle(r.x, r.y, r.w, r.h, scale, mut scratch.slice_mut(0, want)) ?? { fail PageError {} }
+            page_circle(r.x, r.y, r.w, r.h, scale, mut scratch) ?? { fail PageError {} }
         } else if kind == .Path || kind == .Polyline || kind == .Polygon {
-            if raw.len() == 0 { fail PageError {} }
-            page_pieces(raw, kind != .Path, scale, mut scratch.slice_mut(0, want)) ?? { fail PageError {} }
+            page_pieces(raw, kind != .Path, scale, mut scratch) ?? { fail PageError {} }
         } else { fail PageError {} }
-        if !draw || n == 0 { return }
-        page_outline(mut w, mut out, m, scratch.view_range(0, n))?
-        if kind == .Polygon { out.push_bytes(b"h\n") }
+        if !draw { return }
+        page_outline(mut w, mut out, m, scratch)?
     }
     page_operator(mut out, page_shown(stroke, fill, tag.even))
 }
@@ -220,21 +215,21 @@ test "a path written as it is read matches its collected pieces" {
     let m = PageMatrix { a: 0.5, b: 0.25, c: -3.0, d: 72.0, x: 4.0, y: -9.5 }
     for (text, points) in [("M 0 0 L 1.5 -2 C 1 2 3 4 5 6 Z M 7 8 L 0.25 1e2", false), ("M 1,2 L\t3 ,4 Z", false), ("M 1 2  L 3 4", false), ("L 1 1", false),
         ("0,0 1.5,-2 3,4", true), ("0 0,, 4e-1,-.5", true), ("M 200 4 L 9000 -9000", false)] {
-        let pieces = [0u8; 512]
-        let n = page_pieces(text, points, 1.0, mut pieces)?
+        let pieces = std.bytes.Bytes.new()
+        page_pieces(text, points, 1.0, mut pieces)?
         let a = std.bytes.Bytes.new()
         let b = std.bytes.Bytes.new()
         let w = PageWriter {}
-        page_outline(mut w, mut a, m, pieces[0..n])?
+        page_outline(mut w, mut a, m, pieces)?
         page_route(mut w, mut b, m, text, points)?
         assert !a.is_empty() && std.bytes.eq(a.view_of(), b.view_of())
     }
     for text in ["", " ", "  M 1 2", "M 1", "M 1 2 L 3 4,", "M 1 2 Q 1 2", "M 1 2 L 3 x", "MM 1 2", "M 1e999 0"] {
-        let pieces = [0u8; 512]
-        let slow = page_pieces(text, false, 1.0, mut pieces) ?? 0
+        let pieces = std.bytes.Bytes.new()
+        let slow = (try page_pieces(text, false, 1.0, mut pieces)).is_ok()
         let out = std.bytes.Bytes.new()
         let w = PageWriter {}
         page_route(mut w, mut out, PageMatrix {}, text, false) ?? { out.clear() }
-        assert slow == 0 && out.is_empty()
+        assert !slow && out.is_empty()
     }
 }

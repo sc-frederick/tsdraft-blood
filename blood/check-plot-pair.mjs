@@ -58,32 +58,17 @@ function check(sheets, modes, reference = false) {
   }
 }
 
-function checkLimits() {
-  const first = join(dir, "layers.svg");
-  const next = join(dir, "limit.svg");
-  writeFileSync(first, page("Layers", Array.from({ length: 16384 }, (_, i) => line(i)).join("")));
-
-  function reject(sheet, message) {
-    writeFileSync(next, sheet);
-
-    for (const strategy of ["twice", "pair"]) {
-      const { status, stderr } = spawnSync(binary, [strategy, "plain", first, next], {
-        maxBuffer: 8 * 1024 * 1024,
-      });
-
-      assert.equal(status, 1);
-      assert.equal(stderr.toString().trim(), message);
-    }
-  }
-
-  reject(page("Full", line("new")), "Unsupported or malformed vector content on sheet 2 (Full)");
-
-  // A /oc4 reference fits the 3x input budget with two bytes left. In the
-  // set this layer is /oc10003, so the closing EMC would cross the limit.
+// More layers than a set of drawings has, and a page several times as long as its picture. The
+// layer that is /oc4 in its own file is /oc10003 in the set.
+function checkLarge() {
+  const layers = Array.from({ length: 16384 }, (_, i) => line(i)).join("");
   const steps = " L 1 1 L 2 2".repeat(160);
   const path = `<path d="M 0 0${steps}" data-layer="9999" transform="translate(123456789.0123 987654321.0543)" fill="none" stroke="#000000"/>`;
-  const padded = path.padEnd(3548 - page("Max", "").length);
-  reject(page("Max", padded), "Vector stream for sheet 2 is too large");
+  check(
+    [page("Layers", layers), page("One more", line("new")), page("Long", path)],
+    ["plain"],
+    true,
+  );
 }
 
 function page(name, body) {
@@ -138,7 +123,7 @@ try {
     ],
     ["plain", "compress", "levels", "one", "set"],
   );
-  checkLimits();
+  checkLarge();
   console.log(
     "Paired PDF bytes matched for all permit sheets, the combined set and mixed resources.",
   );

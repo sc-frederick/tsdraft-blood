@@ -1,6 +1,6 @@
 import { FONT_METRICS_RANGES } from "../src/font-metrics.ts";
 import { FONTS } from "../src/fonts.ts";
-import { isFunction, isNumber, isString } from "../src/guards.ts";
+import { isNumber, isString } from "../src/guards.ts";
 import { parseParagraph } from "../src/paragraph-codes.ts";
 import {
   layoutWithCodes,
@@ -290,34 +290,21 @@ export function layoutScopes(layout) {
   /** The layouts the call being run shares, or undefined between calls. */
   let session;
 
-  function inSession(next, run) {
-    const before = session;
-    session = next;
-
-    try {
-      return withLayoutBackend(next, run);
-    } finally {
-      session = before;
-    }
-  }
-
   return {
     /**
      * Runs a synchronous call of the library, and lays each paragraph out once for as long as it
      * runs. A call inside another shares its layouts. Nothing here reaches a call outside it, and
      * work after an `await` in `run` is the reference's.
      */
-    within: (run) => inSession(session ?? layoutSession(layout), run),
-    /**
-     * A caller's own function as `within` must call it, so that what it asks of the library is
-     * laid out anew by the library it asks. Anything else stays as it is.
-     */
-    outside(callback) {
-      if (!isFunction(callback)) return callback;
+    within(run) {
+      const before = session;
+      session ??= layoutSession(layout);
 
-      return function (...args) {
-        return inSession(undefined, () => callback.apply(this, args));
-      };
+      try {
+        return withLayoutBackend(session, run);
+      } finally {
+        session = before;
+      }
     },
   };
 }

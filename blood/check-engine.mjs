@@ -67,8 +67,9 @@ import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
-import { createEngine } from "./engine.mjs";
-import { checkPage, tracedEngine } from "./check-page.mjs";
+import { checkTold } from "./check-told.mjs";
+import { createAdapters, createEngine } from "./engine.mjs";
+import { checkPage } from "./check-page.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -158,7 +159,7 @@ async function checkedEngine(call) {
   await checkEditAudit(call);
   checkShxReader(call);
 
-  const engine = tracedEngine(call);
+  const engine = createAdapters(call);
   checkOwners(call);
 
   const drawing = engine.createDrawing({ units: "in" }).line([0, 0], [3, 4]).build();
@@ -221,6 +222,7 @@ for (const engine of engines) {
 
   checkPath(engine);
   checkPDF(engine);
+  checkTold(engine);
 }
 
 async function* chunks(bytes) {
