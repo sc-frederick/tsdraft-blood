@@ -57,7 +57,7 @@ priv fn scene_arc_cuts(mut cuts: Vec<f64>, arc: SceneArc, origin: GeoPoint, d: G
 // Clip a parallel family to the even-odd interior. An edge on the line
 // itself is removed from the spans before fitting dashes in pattern space.
 priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, sides: [(GeoPoint,GeoPoint,Option<SceneArc>)], box: GeoBox,
-    base: GeoPoint, offset: GeoPoint, angle: f64, dashes: [f64], mut budget: u64) fails { DrawingError } {
+    base: GeoPoint, offset: GeoPoint, angle: f64, dashes: [f64], mut walked: u64) fails { DrawingError } {
     let d = cad_direction(angle)
     let normal = GeoPoint { x: -d.y, y: d.x }
     let step = offset.x*normal.x+offset.y*normal.y
@@ -81,8 +81,8 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
     let spans: Vec<GeoPoint> = []
     while k <= last {
         let cost = 1+sides.len()/32
-        if budget < cost || k == k+1.0 { fail drawing_error("SVG hatch line limit exceeded") }
-        budget -= cost
+        if k == k+1.0 { fail drawing_error("SVG hatch line limit exceeded") }
+        scene_spend(mut walked,cost)?
         let origin = cad_shift(base,offset,k)
         k += 1.0
         cuts.clear()
@@ -104,6 +104,7 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
             let crossing = cad_shift(a,scene_minus(b,a),p/(p-q))
             cuts.push(cad_dot(origin,crossing,d))
         }
+        scene_spend(mut walked,1+(cuts.len()+runs.len())/8)?
         cuts.sort_by() { a,b => scene_order(a,b) }
         runs.sort_by() { a,b => scene_order(a.x,b.x) }
         let first: u64 = 0
@@ -126,9 +127,7 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
             }
             let t = (span.x/period).floor()*period
             while t <= span.y {
-                let repeat = 1+dashes.len()/32
-                if budget < repeat { fail drawing_error("SVG hatch repeat limit exceeded") }
-                budget -= repeat
+                scene_spend(mut walked,1+dashes.len()/32)?
                 let old = t
                 for dash in dashes {
                     let end = t+dash.abs()
@@ -143,7 +142,7 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
     }
 }
 
-priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
+priv fn scene_hatch(mut walked: u64, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
     pen: ScenePen, tag: SceneTag, gradient: u64, scope: str, mut definition: str, mut box: GeoBox) -> str fails { DrawingError } {
     let shade = SceneShade {}
     let shaded = e.get("gradient").is_some()
@@ -162,6 +161,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
     let path = std.bytes.Bytes.new()
     let sides: Vec<(GeoPoint,GeoPoint,Option<SceneArc>)> = []
     let patterned = e.get("pattern").is_some()
+    let corners: u64 = 0
     while reader.next(loops) is .Some(ring) {
         let list = cad_field(ring,"points")
         let points = list.elems()
@@ -173,6 +173,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
             all.push(v)
         }
         if all.len() < 2 { fail drawing_error("Invalid hatch loop") }
+        corners += all.len()
         if ring.get("bulges").is_some() {
             let scratch = scene_scratch()
             cad_polyline(mut scratch,ring,true,mut box)?
@@ -200,11 +201,12 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         if !patterned { path.push_bytes(b" Z") }
     }
     if l.measure { return "" }
+    if !patterned { scene_spend(mut walked,loops.len())? }
     let mark = scene_tag_str(tag)
     if shaded {
         let id = "tsdraft-gradient-$scope$gradient"
         definition = scene_gradient(cad_field(e,"gradient"),shade,id,m,l)?
-        if definition.is_empty() { return "<g $mark/>" }
+        if definition.is_empty() { scene_spend(mut walked,corners)?; return "<g $mark/>" }
         return "<path d=\"${scene_str(move path)}\" fill=\"url(#$id)\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\" data-gradient=\"\"/>"
     }
     if !patterned { return "<path d=\"${scene_str(move path)}\" fill=\"${pen.color}\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\"/>" }
@@ -221,7 +223,11 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
     let lines = cad_field(source,"lines")
     let count: u64 = if user { if cad_bool(pattern,"crossed") { 2 } else { 1 } } else { lines.len() }
     let it = lines.elems()
-    let budget: u64 = 2000000
+    // Placing a pattern is paid for by its lines and their dashes.
+    let items: u64 = 0
+    let sizes = lines.elems()
+    while sizes.next(lines) is .Some(line) { items += 1+cad_count(line,"dashes") }
+    if !user { scene_spend(mut walked,items/16)? }
     for i in 0..count {
         let line = it.next(lines) ?? root
         let turn = angle+(if user { i.to_f64()*90.0 } else { cad_num(line,"angle") })
@@ -233,7 +239,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         let dash = runs.elems()
         let pattern_dashes: Vec<f64> = []
         while dash.next(runs) is .Some(item) { pattern_dashes.push(scene_fifteen((item.as_f64() ?? 0.0)*scale)) }
-        scene_family(mut path,m,l,sides,shade.plain,base,offset,scene_fifteen(turn),pattern_dashes,mut budget)?
+        scene_family(mut path,m,l,sides,shade.plain,base,offset,scene_fifteen(turn),pattern_dashes,mut walked)?
     }
     if path.is_empty() { return "<g $mark/>" }
     "<path d=\"${scene_str(move path)}\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} stroke-linecap=\"round\" $mark data-hatch=\"\"/>"

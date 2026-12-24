@@ -16,6 +16,8 @@ priv struct Scene {
     priv layers: Map<str, SceneLayer>
     priv patterns: Map<str, Vec<f64>>
     priv marked: std.Set<str> = std.Set.new()
+    // What scaling a linetype of many lengths costs, for those with any cost.
+    priv long: Map<str,u64> = Map.new()
     priv loaded: Map<u64, (str,u64)> = Map.new()
 }
 
@@ -80,6 +82,7 @@ priv struct SceneBox {
     priv figures: f64 = 0.0
     priv first: u64 = 0
     priv count: u64 = 0
+    priv least: u64 = 0
 }
 
 priv struct ScenePass {
@@ -94,6 +97,14 @@ priv struct ScenePass {
     priv defs: str = ""
     priv gradients: u64 = 0
     priv work: u64 = 0
+    // What the picture at hand has spent of SCENE_WALKED.
+    priv walked: u64 = 0
+    // The least that walking the insert at hand spends, found while measuring.
+    priv least: u64 = 0
+    // What the tables of model space cost a picture that looks through it.
+    priv tables: u64 = 0
+    priv tabled: std.Set<str> = std.Set.new()
+    priv views: u64 = 0
     priv count: u64 = 0
     priv boxes: Vec<SceneBox> = []
     priv runs: Vec<SceneRun> = []
@@ -149,7 +160,10 @@ priv fn scene_prepare(root: std.json.DocNode, options: SceneOptions) -> Scene fa
             pattern.push(value)
         }
         let key = author_key(cad_str(line,"name"))
-        if cad_count(line,"marks") > 0 { let _ = scene.marked.insert(key.clone()) }
+        let marks = cad_count(line,"marks")
+        if marks > 0 { let _ = scene.marked.insert(key.clone()) }
+        let cost = (pattern.len()+1+marks)/32+marks/32
+        if cost > 0 { scene.long.insert(key.clone(),cost) }
         if !pattern.is_empty() { scene.patterns.insert(move key, move pattern) }
     }
     scene
@@ -454,6 +468,7 @@ priv fn scene_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.Do
     }
     let child = scene_child(e,record,s,l,at,layer,color,b,origin,scale,angle,pass.relative)?
     child.calls += 1
+    if !b.xref || s.loaded.contains(k) { scene_enter(mut pass,l)? }
     let before = pass.count
     let clipped = pass.read.enabled && l.view && !l.table.is_empty() && rp_clip(mut pass.read,e,child.matrix)
     if b.xref {
@@ -517,7 +532,7 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
     let entities = list.elems()
     let index: u64 = 0
     let top = at.depth == 0
-    if top && !l.view { scene_check_cost(root,space,s,refs,library,pass.work,twice)? }
+    if top && !l.view { scene_check_cost(root,space,s,refs,library,pass.work,twice,twice || !l.measure)? }
     // The reference box is the union of the block's own geometry in
     // local coordinates. Each nested insert uses its composed transform.
     let own = cad_empty()
@@ -562,9 +577,14 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                 } else { continue }
             }
         }
-        if top && l.measure { pass.boxes.push(SceneBox {}); pass.figures = 0.0 }
+        if top && l.measure { pass.boxes.push(SceneBox {}); pass.figures = 0.0; pass.least = 0 }
         let f = scene_fields(e)
         let kind = scene_field_str(f.kind)
+        // Reading an entity of a block is a step, which drawing it gives back.
+        if !top {
+            if !l.measure { scene_spend(mut pass.walked,1)? }
+            else if kind == "insert" { pass.least += 1 }
+        }
         if l.measure && kind == "point" && at.prefix.is_empty() { pass.figures = pass.figures.max(at.figures) }
         scene_style_layer(mut style,s,l,at,scene_field_str(f.layer))?
         if style.hidden || (style.layer.off && kind != "insert") { continue }
@@ -575,6 +595,7 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
         if pass.work > SCENE_WORK_LIMIT { fail drawing_error("SVG exceeds entity walk limit") }
         let bounds = cad_empty()
         scene_style_pen(mut style,e,f,l,at)?
+        if !l.measure && kind != "insert" { scene_long_line(mut pass,s,layer_scene,style.pen)? }
         let alpha: u64 = 255
         if l.transparency && kind != "insert" && kind != "table" {
             if kind == "leader" || kind.ends_with("-dimension") { style.pen.alpha = scene_alpha(e,at) }
@@ -593,6 +614,7 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                 }
                 if alpha < 255 { scene_push(mut pass,"</g>")? }
                 pass.count += 1
+                if !top { pass.walked -= 1 }
             }
             continue
         }
@@ -629,8 +651,10 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                     // system. Keep the full probe for their containing branch.
                     if cad_count(record,"attributes") > 0 { pass.tree.blocked += 1 }
                 }
+                scene_enter(mut pass,l)?
                 return .Some(SceneEntry { k, saved, ticket, child: move child, clipped, through: through && style.name == "0" })
             }
+            if top && l.view && pass.walked+pass.boxes[i].least > SCENE_WALKED { fail scene_walked_error() }
             if !top && style.name == "0" {
                 scene_insert(mut pass,root,e,s,layer_root,layer_scene,refs,library,l,at,style.layer,style.pen.color,mark,k,name,origin,scale,angle,mut bounds)?
             } else {
@@ -651,7 +675,9 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
             if !top && kind == "spline" && scene_placed_spline(mut pass.body,mut pass.curves,e,i,s,layer_scene,at,l,style.pen,mark,mut local)? {}
             else if kind == "image" || kind == "underlay" {
                 pass.body.push_str(scene_image(e,kind == "underlay",s,at,l,style.pen,mark,mut pass.media,mut def,mut local)?)
-            } else { scene_figure(mut pass.body,mut pass.shapes,mut pass.layouts,root,e,f,kind,s,layer_root,layer_scene,l,at,style.pen,mark,i,mut symbols,pass.gradients,pass.media.scope,mut def,mut local)? }
+            } else { scene_figure(mut pass.body,mut pass.shapes,mut pass.layouts,mut pass.walked,root,e,f,kind,s,layer_root,layer_scene,l,at,style.pen,mark,i,mut symbols,pass.gradients,pass.media.scope,mut def,mut local)? }
+            if kind == "table" { scene_spend_table(mut pass,e,l,at,i,symbols.len())? }
+            else if !top && !l.measure { scene_spend(mut pass.walked,symbols.len())? }
             if top { bounds = local }
             else {
                 scene_merge(mut own,local)
@@ -670,10 +696,12 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                 if alpha < 255 { pass.body.push_bytes(b"</g>") }
                 scene_check_size(pass)?
                 pass.count += 1
+                if !top { pass.walked -= 1 }
             } else { pass.body.truncate(start) }
         }
         let own_bounds = bounds
         let own_figures = pass.figures
+        let least = pass.least
         let first = pass.symbols.len()
         // Leader content and table-cell blocks are ordinary inserts with
         // the source entity's index, drawn after its own geometry.
@@ -687,14 +715,15 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                     if j >= item.count { fail drawing_error("Inconsistent SVG symbol count") }
                     let held = pass.symbols[item.first+j]
                     if !scene_reaches(held.bounds,l,held.slack,held.figures) { continue }
+                    if pass.walked+held.least > SCENE_WALKED { fail scene_walked_error() }
                 }
-                if top && l.measure { pass.figures = 0.0 }
+                if top && l.measure { pass.figures = 0.0; pass.least = 0 }
                 let piece = cad_empty()
                 let size = GeoPoint { x: symbol.scale, y: symbol.scale }
                 scene_insert(mut pass,root,e,s,root,s,refs,library,l,at,style.layer,color,part,symbol.id,s.plan.blocks[symbol.id].name,
                     symbol.origin,size,symbol.angle,mut piece)?
                 if top && l.measure {
-                    pass.symbols.push(SceneBox { bounds: piece, slack: scene_slack(piece,"insert"), figures: pass.figures })
+                    pass.symbols.push(SceneBox { bounds: piece, slack: scene_slack(piece,"insert"), figures: pass.figures, least: pass.least })
                 }
                 scene_merge(mut bounds,piece)
                 if !top { scene_merge(mut box,piece) }
@@ -706,7 +735,7 @@ priv fn scene_chunk(mut pass: ScenePass, root: std.json.DocNode, space: std.json
                 let count = std.utf16.utf8_to_utf16(scene_path(e,s.reading)).len()
                 extra = (std.num.max(28u64,6+count)+1).to_f64()*0.2*cad_round(cad_num(e,"scale",1.0)).abs()
             }
-            pass.boxes[i] = SceneBox { bounds: own_bounds, slack: extra, figures: own_figures, first, count: symbols.len() }
+            pass.boxes[i] = SceneBox { bounds: own_bounds, slack: extra, figures: own_figures, first, count: symbols.len(), least }
         }
         if top && !l.view && !l.measure && f.id.is_some() { pass.ids.insert(author_key(cad_str(e, "id")), own_bounds) }
         if top || kind == "insert" { scene_merge(mut box, bounds) }
@@ -760,6 +789,8 @@ priv fn scene_svg(doc: std.json.Doc, layout: Option<str>, refs: std.json.Doc, as
 priv fn scene_model_picture(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode,
     library: [Scene], measured: GeoBox, options: SceneOptions) -> str fails { DrawingError } {
     let bounds = measured
+    scene_start_walk(mut pass)
+    if options.view.is_some() { scene_look_through(mut pass)? }
     let look = SceneLook { dash: cad_num(root,"linetypeScale",1.0) }
     if options.view is .Some(view) {
         bounds = view
