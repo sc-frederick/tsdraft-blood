@@ -170,7 +170,8 @@ function coded(value, notes, seen) {
     }
     return list;
   }
-  const fields = {};
+  // A field may be called __proto__, which an assignment takes for the object's own.
+  const fields = Object.keys(value).includes("__proto__") ? Object.create(null) : {};
   let live = false;
   for (const key of Object.keys(value)) {
     room -= key.length + 4;

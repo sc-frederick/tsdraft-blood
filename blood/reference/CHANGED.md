@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-263 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+277 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -74,6 +74,12 @@ Runs that were in the first list and changed again, each looked at:
   22 24 27, `render-project` 2.
 - `--dwg` and `--dxf` remove the older file when the drawing has errors, as `cli/src/render.ts` does with
   a DXF. `render-review` 11 12.
+
+`lint` declined two calls and gives TypeScript's error for them now. It leaves out the warning TypeScript
+adds, that a viewport shows none of the drawing, until the error is fixed. A drawing with an error is
+not written either way:
+
+- calls of `model` 1284 1427
 
 ## Changes that match TypeScript
 
@@ -144,6 +150,15 @@ only that:
 
 - `live-render` 264 265 266 267 268 269 270 271 272 273: paragraphs lint refuses, which toSVG and toPDF still draw
 - `output` 163 164: a picture of 14,122,237 bytes, with a list or a drawing that holds nothing in place of its xrefs
+
+`lint` declined these and answers them in full now, word for word as TypeScript 0.9.1 does:
+
+- calls of `model` 617 619 621 691 765 842 844 888 890 956 966 1017 1019 1026 1056 1062 1064 1086 1147 1199 1212 1226 1259 1261 1263 1267 1269 1276 1279 1281 1286 1288 1290 1293 1295 1472 1476 1498 1502 1504 1507 1510 1531 1533 1537 1542
+
+A sheet the `pdf` command can't write is refused in the words of `svgToPDF`, where Blood had two sentences for
+everything. All 29 were compared with TypeScript 0.9.1 on the same sheets:
+
+- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 43 44 45 46 47 48 49 50 51 54 60 61 62 65 68 69
 
 ## Removed runs
 

@@ -157,15 +157,37 @@ priv fn lint_leader_symbol(n: std.json.DocNode, block: str, at: LintAt, index: L
         // A block with an entity no rule can read has no outline, and an error above.
         if !lint_has_error(log.diagnostics) && !index.edges[id].is_empty() && index.fit_bounds[id].is_none() &&
             (id >= index.leader_radii.len() || index.leader_radii[id].is_none()) {
-            log.complete = false
+            // A block with an error of its own has no outline to hold the leader to.
+            if !lint_refused(log) { log.complete = false }
         }
+    }
+}
+
+// A block can hold one defined after it, so go round until each has its own. The outline follows
+// inserts no deeper than OUTLINE_DEPTH, so what is still open after that many rounds adds nothing.
+priv fn lint_leader_radii(root: std.json.DocNode, mut index: LintIndex, mut log: LintLog) {
+    for _ in 0..index.blocks.len() { index.leader_radii.push(.None) }
+    let blocks = cad_field(root,"blocks")
+    for round in 0..OUTLINE_DEPTH+1 {
+        let open = false
+        let it = blocks.elems()
+        let source: u64 = 0
+        while it.next(blocks) is .Some(b) {
+            source += 1
+            let id = index.ids.get_cloned("source/${source-1}") ?? continue
+            if index.leader_radii[id].is_some() { continue }
+            let radius = lint_leader_radius(b,id,round == OUTLINE_DEPTH,index,mut log)
+            if radius.is_none() { open = true }
+            index.leader_radii[id] = radius
+        }
+        if !open { return }
     }
 }
 
 // A leader's attachment needs a finite outline, even for symbols the grid
 // fitter cannot size (e.g. an arc on top of a nested insert). Bound its
 // distance from the base once per definition, without expanding the graph.
-priv fn lint_leader_radius(block: std.json.DocNode, id: u64, index: LintIndex, mut log: LintLog) -> Option<f64> {
+priv fn lint_leader_radius(block: std.json.DocNode, id: u64, last: bool, index: LintIndex, mut log: LintLog) -> Option<f64> {
     let .Some(list) = block.get("entities") else { return .None }
     let base = index.bases[id]
     let radius = 0.0
@@ -184,17 +206,38 @@ priv fn lint_leader_radius(block: std.json.DocNode, id: u64, index: LintIndex, m
             "insert" => {
                 let key = rule_name(lint_str(n,"block"),mut log)
                 let .Some(child) = index.ids.get_cloned("block/${key.key}") else { return .None }
-                if child >= index.leader_radii.len() { return .None }
-                let .Some(r) = index.leader_radii[child] else { return .None }
+                let r = index.leader_radii[child] ?? { if !last { return .None }; 0.0 }
                 let scale = lint_insert_scale(n)
                 let high = std.num.max(scale.x.abs(),scale.y.abs())
                 if high > 1e4 { return .None }
                 distance+high*r
             },
-            _ => return .None,
+            // The outline takes no text or fill. A bulge strays from its side by no more than the
+            // side times it, and a curve through points from them by far less than this.
+            "polyline" => {
+                let most = lint_largest(n)
+                4.0*most*(1.0+most)
+            },
+            "ellipse" => 4.0*lint_largest(n),
+            "spline" => 1e9*lint_largest(n),
+            _ => 0.0,
         }
         if !reach.is_finite() || reach > 1e30 { return .None }
         radius = std.num.max(radius,reach)
     }
     .Some(radius)
+}
+
+/// The largest number an entity holds, at any depth.
+priv fn lint_largest(n: std.json.DocNode) -> f64 {
+    if n.is_number() { return (n.as_f64() ?? std.f64.INFINITY).abs() }
+    let most = 0.0
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(x) { most = std.num.max(most,lint_largest(x)) }
+    } else if n.is_object() {
+        let it = n.fields()
+        while it.next(n) is .Some(f) { most = std.num.max(most,lint_largest(f.value)) }
+    }
+    most
 }
