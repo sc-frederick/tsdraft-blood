@@ -5,10 +5,10 @@
 // one.
 import { isKeyed, isNumber, isString } from "../guards.ts";
 import type { DrawingRead, ReadPart, ReadXref } from "../read/model.ts";
-import { DxfDocumentReader, type DxfDocument } from "../read/document.ts";
+import type { DxfDocument } from "../read/document.ts";
 import { readDXFDocument } from "../read/dxf.ts";
 import { MOST_OWN_BLOCKS } from "../read/part.ts";
-import { editDXF } from "./dxf.ts";
+import { dxfFile, editDXFWith, type DxfFile } from "./dxf.ts";
 import type { Edit } from "./model.ts";
 import { replacement, withReplacement, writesAdditions } from "./replaced.ts";
 import { copies } from "./copy.ts";
@@ -174,8 +174,8 @@ function keysOf(document: DxfDocument, bytes: Uint8Array): string[] {
   return keys;
 }
 
-/** The editor of the 2018 format's DXF, in the core. */
-export const dxfEditor: FileEditor = {
+/** The editor of the 2018 format's DXF, with each file's SHA-256 and records found by `file`. */
+export const dxfEditorWith = (file: DxfFile): FileEditor => ({
   read: async (bytes, only, blocks, fieldText) =>
     (
       await readDXFDocument(bytes, {
@@ -185,12 +185,10 @@ export const dxfEditor: FileEditor = {
         ...(fieldText !== undefined && { fieldText }),
       })
     ).read,
-  edit: editDXF,
+  edit: (bytes, edit, read) => editDXFWith(bytes, edit, read, file),
   structure: dxfStructure,
   headerWithoutSeed(bytes, visretain = false) {
-    const reader = new DxfDocumentReader();
-    reader.push(bytes);
-    const document = reader.end();
+    const document = file.document(bytes);
 
     for (let i = 0; i < document.count; i++) {
       const start = document.starts[i]!;
@@ -210,13 +208,11 @@ export const dxfEditor: FileEditor = {
 
     return "";
   },
-  xrefPathsWritten: xrefPathsSpliced,
+  xrefPathsWritten: (source, paths) => xrefPathsSpliced(source, paths, file.document),
   records(bytes) {
     // A record keyed by its handle, or by its place among the records with none.
     const out = new Map<string, Uint8Array>();
-    const reader = new DxfDocumentReader();
-    reader.push(bytes);
-    const document = reader.end();
+    const document = file.document(bytes);
     const keys = keysOf(document, bytes);
 
     for (let i = 0; i < document.count; i++) {
@@ -228,9 +224,7 @@ export const dxfEditor: FileEditor = {
   },
   links(bytes) {
     const out = new Map<string, RecordLinks>();
-    const reader = new DxfDocumentReader();
-    reader.push(bytes);
-    const document = reader.end();
+    const document = file.document(bytes);
     const keys = keysOf(document, bytes);
 
     const names = dictionaryNames(bytes, document);
@@ -248,7 +242,10 @@ export const dxfEditor: FileEditor = {
 
     return out;
   },
-};
+});
+
+/** The editor of the 2018 format's DXF, in the core. */
+export const dxfEditor: FileEditor = dxfEditorWith(dxfFile);
 
 /** Each dictionary's entries, each name's handle, by the record's place. */
 function dictionaryNames(

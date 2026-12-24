@@ -1,81 +1,92 @@
-import { editDXFWithRecords } from "../src/edit/dxf.ts";
+// Edits a DXF with src/edit. Blood hashes the file and finds its records, most of the work of an edit.
+import { dxfEditorWith } from "../src/edit/checks.ts";
+import { editDXFWith } from "../src/edit/dxf.ts";
+import { EditError } from "../src/edit/model.ts";
+import { requestBytes } from "./response.mjs";
 
-// Keep the original file binary. Only copy/addition records are strings.
-// Bound scratch space before allocating it, including up to three UTF-8
-// bytes per UTF-16 unit. Larger edits stay on the TypeScript path.
-function rewrite({ bytes, doc, erased, patched, extra }, call) {
-  const { copied, added } = extra ?? {};
-  const seed = copied ? copied.next.toString(16).toUpperCase() : "";
-  const variable = copied && doc.header().find((v) => v.name === "$HANDSEED");
+// The largest file Blood reads, DX_INPUT_LIMIT.
+const largest = 1024 * 1024 * 1024;
+const decoder = new TextDecoder();
 
-  if (copied && (!variable || seed.length > 16)) return undefined;
-  let capacity = bytes.length + seed.length;
+// Two words, the low one first, as the hexadecimal digits of one number.
+function hex(low, high) {
+  const digits = low.toString(16).toUpperCase();
 
-  for (const value of patched.values()) capacity += value.length;
-
-  if (extra) {
-    for (const map of [copied.before, added.before, copied.patched, added.patched]) {
-      for (const value of map.values()) capacity += 3 * value.length;
-    }
-  }
-
-  const size = 16 + 24 * doc.count + capacity;
-
-  if (size > 256 * 1024 * 1024) return undefined;
-  const input = new Uint8Array(size);
-  const view = new DataView(input.buffer);
-  const encoder = new TextEncoder();
-  let at = 0;
-
-  function word(value) {
-    view.setUint32(at, value, true);
-    at += 4;
-  }
-
-  function text(value) {
-    if (value === undefined) return 0;
-    const { written } = encoder.encodeInto(value, input.subarray(at));
-    at += written;
-
-    return written;
-  }
-
-  word(bytes.length);
-  word(variable?.start ?? 0);
-  word(variable?.length ?? 0);
-  word(seed.length);
-  text(seed);
-  input.set(bytes, at);
-  at += bytes.length;
-
-  for (let i = 0; i < doc.count; i++) {
-    const row = at;
-    at += 24;
-    const held = patched.get(i);
-    const copy = copied?.patched.get(i);
-    const addition = added?.patched.get(i);
-    const end = doc.starts[i] + doc.length(i);
-    view.setUint32(row, end | (erased.has(i) ? 0x80000000 : 0), true);
-    view.setUint32(row + 4, text(copied?.before.get(i)), true);
-    view.setUint32(row + 8, text(added?.before.get(i)), true);
-
-    // Bias patch sizes by one so an empty replacement differs from no patch.
-    view.setUint32(row + 12, held === undefined ? 0 : held.length + 1, true);
-
-    if (held !== undefined) {
-      input.set(held, at);
-      at += held.length;
-    }
-
-    view.setUint32(row + 16, copy === undefined ? 0 : text(copy) + 1, true);
-    view.setUint32(row + 20, addition === undefined ? 0 : text(addition) + 1, true);
-  }
-
-  // Zero asks the reference pass to give the precise EditError, including
-  // which conflicting patch came first in the edit's insertion order.
-  return call("tsdraft_edit_dxf", input.subarray(0, at), at - 16 - 24 * doc.count, true);
+  return high === 0 ? digits : high.toString(16).toUpperCase() + digits.padStart(8, "0");
 }
 
-export function editDXF(bytes, edit, read, call) {
-  return editDXFWithRecords(bytes, edit, read, (records) => rewrite(records, call));
+// The reply of dxf-document.blood as the DxfDocument of src/read/document.ts.
+function documentOf(bytes, reply) {
+  const words = new Uint32Array(reply.buffer, reply.byteOffset, 5);
+  const [count, links, variables, names, capped] = words;
+  let at = reply.byteOffset + words.byteLength;
+
+  function list(length) {
+    const out = new Uint32Array(reply.buffer, at, length);
+    at += out.byteLength;
+
+    return out;
+  }
+
+  const starts = list(count);
+  const kinds = list(count);
+  const has = list(count);
+  const first = list(count);
+  const handles = list(2 * count);
+  const owners = list(2 * count);
+  const codes = list(links);
+  const references = list(2 * links);
+  const spans = list(2 * variables);
+  const text = reply.subarray(at - reply.byteOffset);
+  const labels = decoder.decode(text.subarray(names)).split("\n");
+
+  return {
+    bytes: bytes.length,
+    count,
+    starts: Float64Array.from(starts),
+    kinds: Uint16Array.from(kinds),
+    sections: Uint16Array.from(kinds, (kind) => kind >>> 16),
+    names: decoder.decode(text.subarray(0, names)).split("\n").slice(0, -1),
+    capped: capped === 1,
+    length: (i) => (i + 1 < count ? starts[i + 1] : bytes.length) - starts[i],
+    handle: (i) => (has[i] & 1 ? hex(handles[2 * i], handles[2 * i + 1]) : undefined),
+    owner: (i) => (has[i] & 2 ? hex(owners[2 * i], owners[2 * i + 1]) : undefined),
+    references(i) {
+      const out = [];
+
+      for (let k = first[i]; k < (i + 1 < count ? first[i + 1] : links); k++)
+        out.push({ code: codes[k], handle: hex(references[2 * k], references[2 * k + 1]) });
+
+      return out;
+    },
+    header: () =>
+      Array.from({ length: variables }, (_, i) => ({
+        name: labels[i],
+        start: spans[2 * i],
+        length: spans[2 * i + 1],
+      })),
+  };
+}
+
+export function dxfEdits(call) {
+  function sized(bytes) {
+    if (bytes.length > largest) throw new EditError(`The DXF is larger than ${largest} bytes`);
+
+    return bytes;
+  }
+
+  const file = {
+    sha256: (bytes) => decoder.decode(call("tsdraft_sha256", sized(bytes), 64)),
+    document(bytes) {
+      const capacity = 1024 + (sized(bytes).length >> 1);
+
+      return documentOf(bytes, requestBytes(call, "tsdraft_dxf_document", bytes, capacity));
+    },
+  };
+
+  return {
+    file,
+    dxfEditor: dxfEditorWith(file),
+    editDXF: (bytes, edit, read) => editDXFWith(bytes, edit, read, file),
+  };
 }

@@ -1,5 +1,6 @@
 // Read broken DXF files with Blood and with TypeScript, and expect the same
-// read or the same error. Blood must answer every one of them itself.
+// read or the same error, and the same list of records for an edit. Blood must
+// answer every one of them itself.
 //
 //   node --experimental-ffi check-dxf-fuzz.mjs                  20 s of each backend
 //   node --experimental-ffi check-dxf-fuzz.mjs --seed 7 --seconds 300 --backend native
@@ -13,8 +14,10 @@ import { parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
+import { dxfFile } from "../src/edit/dxf.ts";
 import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
+import { dxfEdits } from "./edit-dxf.mjs";
 import { createEngine } from "./engine.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -225,7 +228,26 @@ async function outcome(read, bytes, options, form) {
   }
 }
 
-async function compare(read, bytes, options, form) {
+/** What an edit asks of the file as a whole. */
+function listed({ sha256, document }, bytes) {
+  const { length, handle, owner, references, header, ...lists } = document(bytes);
+
+  return {
+    sha256: sha256(bytes),
+    ...lists,
+    header: header(),
+    records: Array.from({ length: lists.count }, (_, i) => ({
+      length: length(i),
+      handle: handle(i),
+      owner: owner(i),
+      references: references(i),
+    })),
+  };
+}
+
+const unlisted = (file, bytes) => difference(listed(dxfFile, bytes), listed(file, bytes));
+
+async function compare({ readDXF: read, file }, bytes, options, form) {
   const want = await outcome(readDXF, bytes, options, form);
   const got = await outcome(read, bytes, options, form);
 
@@ -236,7 +258,10 @@ async function compare(read, bytes, options, form) {
   if (want.seen.join() !== got.seen.join())
     return { want, difference: `want ${want.seen.length} pieces, got ${got.seen.length}` };
 
-  return { want, difference: want.read && difference(want.read, got.read) };
+  return {
+    want,
+    difference: (want.read && difference(want.read, got.read)) ?? unlisted(file, bytes),
+  };
 }
 
 const { values: given } = parseArgs({
@@ -250,13 +275,15 @@ const { values: given } = parseArgs({
 });
 
 function engineOf(call) {
-  return createEngine((name, ...args) => {
+  const { readDXF: read } = createEngine((name, ...args) => {
     const result = call(name, ...args);
 
     if (name.startsWith("tsdraft_import_dxf") && !result) throw new Error("Blood declined a DXF");
 
     return result;
   });
+
+  return { readDXF: read, file: dxfEdits(call).file };
 }
 
 const dxf = (...lines) => new TextEncoder().encode(lines.join("\n") + "\n");
@@ -304,6 +331,29 @@ const fixed = [
   [dxf(...section("ENTITIES", "0", "TEXT", "1", "x".repeat(1_100_000))), {}, 16_384],
 ];
 
+// Names with every Latin-1 character but a line feed, a kind longer than a name is read, and more
+// names, header variables, records and references than a document lists.
+const wide = Array.from({ length: 256 }, (_, i) => (i === 10 ? "" : String.fromCharCode(i)));
+
+const many = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join("");
+
+const documents = [
+  "",
+  "\r",
+  "0",
+  "\xef\xbb\xbf0\nEOF\n0\nLINE\n",
+  "\xef\xbb\xbf\n0\nLINE\n-0\nCIRCLE\n",
+  `0\n${"K".repeat(70)}\n0\n${"K".repeat(63)}\r\r\n0\n${" ".repeat(80)}\n`,
+  wide
+    .map((c) => `0\nA${c}b\n0\nSECTION\n2\n${c}hea${c}der${c}\n330\n${c}1f${c}\n0\nENDSEC\n`)
+    .join(""),
+  "0\nSECTION\n2\nHEADER\n" + wide.map((c) => `9\n${c}$V${c}v${c}\n5\n1\n`).join(""),
+  many(66_000, (i) => `0\nK${i}\n5\n${i}\n`),
+  "0\nSECTION\n2\nHEADER\n" + many(66_000, (i) => `9\n$V${i}\n70\n0\n`),
+  "0\n\n".repeat(4_194_400),
+  "0\nLINE\n" + "330\nFFFFFFFFFFFFFFFF\n".repeat(8_388_700),
+];
+
 const engines = [];
 
 if (given.backend !== "wasm") engines.push(["native", nativeEngine(engineOf)]);
@@ -335,7 +385,7 @@ if (given.again) {
       : { options: { geometry: true } };
 
     for (const [backend, engine] of engines) {
-      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { difference: found } = await compare(engine, bytes, options, form);
       console.log(`${backend} ${name}: ${found ?? "same"}`);
 
       if (found) keep(found, bytes, options, form);
@@ -354,9 +404,16 @@ if (given.again) {
     const count = { reads: 0, errors: 0 };
 
     for (const [bytes, options, form] of fixed) {
-      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { difference: found } = await compare(engine, bytes, options, form);
 
       if (found) keep(found, bytes, options, form);
+    }
+
+    for (const text of documents) {
+      const bytes = new Uint8Array(Buffer.from(text, "latin1"));
+      const found = unlisted(engine.file, bytes);
+
+      if (found) keep(found, bytes);
     }
 
     while (performance.now() < end) {
@@ -370,7 +427,7 @@ if (given.again) {
       const coin = next();
       const size = (coin < 0.8 ? -1 : 1) * (2 + Math.floor(next() ** 3 * 40_000));
       const form = coin < 0.6 ? 0 : coin < 0.7 ? 1 : size;
-      const { want, difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { want, difference: found } = await compare(engine, bytes, options, form);
       count[want.error === undefined ? "reads" : "errors"]++;
 
       if (found) keep(found, bytes, options, form);

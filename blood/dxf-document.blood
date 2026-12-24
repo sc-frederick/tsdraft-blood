@@ -1,0 +1,246 @@
+// Where each record and header variable of a DXF is, as src/read/document.ts lists them. The
+// editor in src/edit makes the edit over this list. It takes any bytes: a broken file has records too.
+namespace tsdraft
+
+priv const DOC_RECORDS: u64 = 4194304
+priv const DOC_REFERENCES: u64 = 8388608
+priv const DOC_NAMES: u64 = 65536
+/// How much of a line is read: enough for a group code, a kind, a name or a handle.
+priv const DOC_HEAD: u64 = 64
+/// The words before the lists: records, references, variables, bytes of names, whether it is cut short.
+priv const DOC_WORDS: u64 = 5
+
+priv struct DxfList {
+    capped: bool = false
+    /// The kinds and sections, each once and each ended by a line feed, which no name can hold.
+    names: str = "\n"
+    places: std.Map<str,u32> = std.Map.new()
+    starts: Vec<u32> = []
+    /// Each record's kind, with its section above it.
+    kinds: Vec<u32> = []
+    /// 1 for a handle, and 2 for an owner.
+    has: Vec<u32> = []
+    handles: Vec<u64> = []
+    owners: Vec<u64> = []
+    first: Vec<u32> = []
+    codes: Vec<u32> = []
+    references: Vec<u64> = []
+    variables: str = ""
+    spans: Vec<(u32,u32)> = []
+    /// The last variable has no end yet.
+    open: bool = false
+    section: u32 = 0
+    header: bool = false
+    /// The next group 2 names a section.
+    named: bool = false
+    braces: bool = false
+    /// The last record is a dimension style, which has its handle in another group.
+    style: bool = false
+}
+
+priv fn doc_space(c: u8) -> bool { (c >= 9 && c <= 13) || c == 32 || c == 160 }
+
+/// Latin-1 without the white space JavaScript trims from it.
+priv fn doc_trim(text: [u8]) -> [u8] from { text } {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && doc_space(text[a]) { a += 1 }
+    while b > a && doc_space(text[b-1]) { b -= 1 }
+    text[a..b]
+}
+
+priv fn doc_text(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_char(std.text.Char(b.to_u32())) }
+    out
+}
+
+/// A group code of up to six digits, or none where the line holds anything else.
+priv fn doc_code(line: [u8]) -> Option<i64> {
+    let text = doc_trim(line)
+    let at: u64 = if !text.is_empty() && text[0] == '-' { 1 } else { 0 }
+    if text.len() == at || text.len()-at > 6 { return .None }
+    let n: i64 = 0
+    for i in at..text.len() {
+        if text[i] < '0' || text[i] > '9' { return .None }
+        n = n*10+(text[i]-'0').to_i64()
+    }
+    .Some(if at == 1 { -n } else { n })
+}
+
+priv fn doc_handle(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 16 { return .None }
+    let n: u64 = 0
+    for b in text { n = (n<<4)|(std.enc.hex_nibble(b) ?? return .None).to_u64() }
+    .Some(n)
+}
+
+/// The codes the DXF Reference gives the handle of another object.
+priv fn doc_refers(c: i64) -> bool {
+    (c >= 320 && c <= 369) || (c >= 390 && c <= 399) || c == 480 || c == 481 || c == 1005
+}
+
+/// The place of a name among the names. The empty one is the first.
+priv fn DxfList.place(mut d: DxfList, name: str) -> u32 {
+    if name.is_empty() { return 0 }
+    if d.places.get_cloned_str(name) is .Some(at) { return at }
+    let at = d.places.len()+1
+    if at >= DOC_NAMES { d.capped = true; return 0 }
+    d.places.put(name.clone(),at.to_u32())
+    d.names.push(name)
+    d.names.push("\n")
+    at.to_u32()
+}
+
+priv fn DxfList.record(mut d: DxfList, start: u64, kind: [u8]) {
+    if d.starts.len() >= DOC_RECORDS { d.capped = true; return }
+    let place = d.place(doc_text(kind))
+    d.starts.push(start.to_u32())
+    d.kinds.push(place|(d.section<<16))
+    d.has.push(0)
+    d.handles.push(0)
+    d.owners.push(0)
+    d.first.push(d.codes.len().to_u32())
+    d.style = std.bytes.eq(kind,b"DIMSTYLE")
+    d.braces = false
+}
+
+priv fn DxfList.close(mut d: DxfList, end: u64) {
+    if !d.open { return }
+    d.open = false
+    let i = d.spans.len()-1
+    let (start,_) = d.spans[i]
+    d.spans[i] = (start,end.to_u32()-start)
+}
+
+/// Lists one group. It gives false for the end of the file.
+priv fn DxfList.group(mut d: DxfList, code: i64, value: [u8], start: u64) -> bool {
+    let text = doc_trim(value)
+    if code == 0 {
+        // Bytes before the first group 0 are a record of their own.
+        if d.starts.is_empty() && start > 0 { d.record(0,b"") }
+        let ends = std.bytes.eq(value,b"ENDSEC")
+        if ends { d.close(start) }
+        d.record(start,value)
+        if std.bytes.eq(value,b"SECTION") { d.named = true }
+        else if ends { d.section = 0; d.header = false }
+        else if std.bytes.eq(text,b"EOF") { return false }
+        return true
+    }
+    if d.starts.is_empty() { return true }
+    let i = d.starts.len()-1
+    if d.named && code == 2 {
+        d.named = false
+        let name = std.text.upper(doc_text(text))
+        d.section = d.place(name)
+        d.header = d.section != 0 && name == "HEADER"
+        d.kinds[i] = (d.kinds[i]&0xffff)|(d.section<<16)
+        return true
+    }
+    if d.header && code == 9 {
+        d.close(start)
+        if d.spans.len() >= DOC_NAMES { d.capped = true; return true }
+        d.variables.push(doc_text(text))
+        d.variables.push("\n")
+        d.spans.push((start.to_u32(),0))
+        d.open = true
+        return true
+    }
+    if code == 102 { d.braces = !text.is_empty() && text[0] == '{'; return true }
+    if !d.header && code == (if d.style { 105 } else { 5 }) && d.has[i]&1 == 0 {
+        if doc_handle(text) is .Some(handle) { d.has[i] |= 1; d.handles[i] = handle }
+        return true
+    }
+    if !doc_refers(code) { return true }
+    let handle = doc_handle(text) ?? return true
+    if code == 330 && !d.braces && d.has[i]&2 == 0 { d.has[i] |= 2; d.owners[i] = handle }
+    if d.codes.len() >= DOC_REFERENCES { d.capped = true; return true }
+    d.codes.push(code.to_u32())
+    d.references.push(handle)
+    true
+}
+
+priv fn doc_list(file: [u8]) -> DxfList {
+    let d = DxfList {}
+    let at: u64 = 0
+    let code: Option<i64> = .None
+    let code_at: u64 = 0
+    let value = false
+    while at < file.len() && !d.capped {
+        let start = at
+        while at < file.len() && file[at] != 10 { at += 1 }
+        let line = file[start..std.num.min(at,start+DOC_HEAD)]
+        at += 1
+        // A byte order mark at the start of the file is no part of its first group code.
+        if start == 0 && line.len() >= 3 && line[0] == 239 && line[1] == 187 && line[2] == 191 { line = line[3..] }
+        if !line.is_empty() && line[line.len()-1] == 13 { line = line[0..line.len()-1] }
+        value = !value
+        if value { code = doc_code(line); code_at = start; continue }
+        if code is .Some(c) && !d.group(c,line,code_at) { break }
+    }
+    if d.starts.is_empty() { d.record(0,b"") }
+    d.close(file.len())
+    d
+}
+
+priv fn doc_word(mut out: [u8], mut at: u64, value: u32) {
+    std.bytes.store_u32_le_slice(mut out,at,value)
+    at += 4
+}
+
+priv fn doc_wide(mut out: [u8], mut at: u64, value: u64) {
+    doc_word(mut out,mut at,(value&0xffffffff).to_u32())
+    doc_word(mut out,mut at,(value>>32).to_u32())
+}
+
+// The reply is little-endian words, then the names and the variables' names as text. The words are
+// the counts of DOC_WORDS; each record's start, kind and section, flags, first reference, handle and
+// owner; each reference's code and handle; and each variable's start and length. A list is whole
+// before the next begins.
+@export("tsdraft_dxf_document")
+pub fn dxf_document(file: [u8], mut out: [u8]) -> u32 {
+    if file.len() > 1073741824 || out.len() < 4 { return 0 }
+    let d = doc_list(file)
+    let size = 4*DOC_WORDS+32*d.starts.len()+12*d.codes.len()+8*d.spans.len()+d.names.len()+d.variables.len()
+    if size > out.len() {
+        std.bytes.store_u32_le_slice(mut out,0,size.to_u32())
+        return 4
+    }
+    let at: u64 = 0
+    doc_word(mut out,mut at,d.starts.len().to_u32())
+    doc_word(mut out,mut at,d.codes.len().to_u32())
+    doc_word(mut out,mut at,d.spans.len().to_u32())
+    doc_word(mut out,mut at,d.names.len().to_u32())
+    doc_word(mut out,mut at,if d.capped { 1 } else { 0 })
+    for v in d.starts { doc_word(mut out,mut at,v) }
+    for v in d.kinds { doc_word(mut out,mut at,v) }
+    for v in d.has { doc_word(mut out,mut at,v) }
+    for v in d.first { doc_word(mut out,mut at,v) }
+    for v in d.handles { doc_wide(mut out,mut at,v) }
+    for v in d.owners { doc_wide(mut out,mut at,v) }
+    for v in d.codes { doc_word(mut out,mut at,v) }
+    for v in d.references { doc_wide(mut out,mut at,v) }
+    for (start,length) in d.spans { doc_word(mut out,mut at,start); doc_word(mut out,mut at,length) }
+    let _ = std.slice.copy_bytes(mut out[at..at+d.names.len()],d.names)
+    at += d.names.len()
+    let _ = std.slice.copy_bytes(mut out[at..size],d.variables)
+    size.to_u32()
+}
+
+@export("tsdraft_sha256")
+pub fn sha256_hex(data: [u8], mut out: [u8]) -> u32 {
+    export_bytes(std.enc.hex_str_in(std.crypto.sha256(data),.Lower),mut out)
+}
+
+test "a document lists the records, handles and variables of any bytes" {
+    let d = doc_list("0\nSECTION\n2\nheader\n9\n\x24ACADVER\n1\nAC1032\n0\nENDSEC\n0\nLINE\n5\n0a\n102\n{X\n330\n1\n102\n}\n330\n2\n0\nEOF\n0\nLINE\n")
+    assert d.names == "\nSECTION\nHEADER\nENDSEC\nLINE\nEOF\n" && d.variables == "\x24ACADVER\n"
+    assert d.starts.len() == 4 && d.has[2] == 3 && d.handles[2] == 10 && d.owners[2] == 2
+    assert d.references.len() == 2 && d.spans.len() == 1
+    let empty = doc_list("")
+    assert empty.starts.len() == 1 && empty.names == "\n"
+    let head = doc_list("1\nx\n0\nDIMSTYLE\n5\n1\n105\n2\n")
+    assert head.starts.len() == 2 && head.handles[1] == 2
+    let short = [0u8; 8]
+    assert dxf_document("",mut short) == 4 && std.bytes.load_u32_le(short,0) == 53
+}

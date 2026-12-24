@@ -18,7 +18,7 @@ import { fileOutsideText } from "../src/dimensions.ts";
 import { adler32 } from "../src/raster.ts";
 import { screened, packedTable } from "../test/plot-table.ts";
 import { drawingBytes, editPathBytes, plainBytes } from "./dwg-snapshot.mjs";
-import { editDXF as writeDXF } from "./edit-dxf.mjs";
+import { dxfEdits } from "./edit-dxf.mjs";
 import { readOperations } from "./read-operations.mjs";
 
 export async function checkLintEditOptions(call) {
@@ -75,6 +75,8 @@ export async function checkLintEditOptions(call) {
   const xrefFile = new TextEncoder().encode(toDXF(base.build()));
   const host = await readDXF(xrefFile, { geometry: true });
 
+  const edits = dxfEdits(call);
+
   for (const path of [
     "real.dwg",
     "site\ufffd.dwg",
@@ -96,9 +98,9 @@ export async function checkLintEditOptions(call) {
     assert.deepEqual(drawingBytes(edit), ordinary);
 
     if (reports.some((r) => r.severity === "error")) {
-      assert.throws(() => writeDXF(xrefFile, edit, host, call), EditError);
+      assert.throws(() => edits.editDXF(xrefFile, edit, host), EditError);
     } else {
-      const copy = writeDXF(xrefFile, edit, host, call);
+      const copy = edits.editDXF(xrefFile, edit, host);
       assert.deepEqual(copy, editDXF(xrefFile, edit, host));
       assert.equal((await readDXF(copy)).xrefs[0].path, path);
     }
