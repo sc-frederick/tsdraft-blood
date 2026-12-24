@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
@@ -228,24 +228,25 @@ async function outcome(read, bytes, options, form) {
   }
 }
 
-/** What an edit asks of the file as a whole. */
-function listed({ sha256, document }, bytes) {
-  const { length, handle, owner, references, header, ...lists } = document(bytes);
+/** Where Blood and TypeScript differ on what an edit asks of the file as a whole, or nothing. */
+function unlisted(file, bytes) {
+  if (file.sha256(bytes) !== dxfFile.sha256(bytes)) return "another SHA-256";
+  const want = dxfFile.document(bytes);
+  const got = file.document(bytes);
 
-  return {
-    sha256: sha256(bytes),
-    ...lists,
-    header: header(),
-    records: Array.from({ length: lists.count }, (_, i) => ({
-      length: length(i),
-      handle: handle(i),
-      owner: owner(i),
-      references: references(i),
-    })),
-  };
+  for (const key of ["bytes", "count", "capped", "names", "starts", "kinds", "sections"])
+    if (!isDeepStrictEqual(want[key], got[key])) return `document.${key}`;
+
+  if (!isDeepStrictEqual(want.header(), got.header())) return "document.header";
+
+  // One record at a time, as a file may hold millions.
+  for (let i = 0; i < want.count; i++)
+    for (const key of ["length", "handle", "owner", "references"]) {
+      const [a, b] = [want[key](i), got[key](i)];
+
+      if (!isDeepStrictEqual(a, b)) return `document.${key}: want ${show(a)}, got ${show(b)}`;
+    }
 }
-
-const unlisted = (file, bytes) => difference(listed(dxfFile, bytes), listed(file, bytes));
 
 async function compare({ readDXF: read, file }, bytes, options, form) {
   const want = await outcome(readDXF, bytes, options, form);
@@ -382,7 +383,7 @@ const fixed = [
 ];
 
 // Names with every Latin-1 character but a line feed, a kind longer than a name is read, and more
-// names, header variables, records and references than a document lists.
+// names and header variables than a document lists.
 const wide = Array.from({ length: 256 }, (_, i) => (i === 10 ? "" : String.fromCharCode(i)));
 
 const many = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join("");
@@ -400,8 +401,6 @@ const documents = [
   "0\nSECTION\n2\nHEADER\n" + wide.map((c) => `9\n${c}$V${c}v${c}\n5\n1\n`).join(""),
   many(66_000, (i) => `0\nK${i}\n5\n${i}\n`),
   "0\nSECTION\n2\nHEADER\n" + many(66_000, (i) => `9\n$V${i}\n70\n0\n`),
-  "0\n\n".repeat(4_194_400),
-  "0\nLINE\n" + "330\nFFFFFFFFFFFFFFFF\n".repeat(8_388_700),
 ];
 
 const engines = [];

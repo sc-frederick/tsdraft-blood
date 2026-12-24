@@ -22,7 +22,7 @@ or from the library's tests.
 | `drawCallouts`         |               110 |    20 |     17 |                    523 |  354 |    302 |
 | `dxfStructure`         |               0.6 |   0.3 |  0.099 |                    325 |   63 |     37 |
 | `editDWG`              |                46 |    24 |     36 |                    574 |  393 |    441 |
-| `editDXF`              |                10 |   9.7 |    6.4 |                    289 |  302 |    301 |
+| `editDXF`†             |               0.2 |  0.09 |   0.06 |                    156 |   39 |     25 |
 | `fromJSON`             |               0.4 |   0.2 |  0.066 |                    283 |   27 |     23 |
 | `lint`                 |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
 | `lintDWG`              |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
@@ -37,6 +37,12 @@ or from the library's tests.
 
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
+
+† One line moved, measured 2026-12-24. The two languages share this call. TypeScript has the only
+editor. Blood hashes the file and lists where its records are, which was nine tenths of an edit's
+time, and `dxfEditor.records`, `links`, `headerWithoutSeed` and `xrefPathsWritten` use the same list.
+A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The standalone command
+still has its own.
 
 ## TypeScript, over 1 ms in either language
 

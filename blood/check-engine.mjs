@@ -106,6 +106,11 @@ function checkOwners(call) {
     assert.deepEqual(engine[name](drawing), reference[name](drawing), name);
     assert.ok(calls > before, name + " must run in Blood");
   }
+
+  const file = new TextEncoder().encode(reference.toDXF(drawing));
+  const before = calls;
+  assert.deepEqual(engine.dxfEditor.records(file), reference.dxfEditor.records(file));
+  assert.equal(calls, before + 1, "Blood must list the records an edit is made on");
 }
 
 async function checkedEngine(call) {
