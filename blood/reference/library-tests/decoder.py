@@ -18,10 +18,10 @@ ControlSplineOptions ControlSpline TextOptions Text Paragraph InsertOptions Inse
 AlignedDimension RadiusDimension DiameterDimension JoggedRadiusDimension AngularDimension
 ArcLengthDimension OrdinateDimension Leader Image Underlay HatchOptions Hatch WipeoutOptions Wipeout
 Table Linetype TextStyle HatchPattern Xref DimensionStyle LeaderStyle TableStyle Attribute
-ParagraphAttribute Viewport HatchLoop""".split()
+ParagraphAttribute Viewport HatchLoop Vec<str> Vec<Point> Vec<HatchPattern> LinetypeText LinetypeGlyph TableCellContent Map<str,str>""".split()
 
 # Read by hand in library-builder.blood.
-BY_HAND = """EntityColor EntityTransparency Lineweight PointSize LinetypeMark Glyph TableCell TextMask
+BY_HAND = """HatchGradient MaskFill EntityColor EntityTransparency Lineweight PointSize LinetypeMark Glyph TableCell TextMask
 UnderlayFrame HatchPatternChoice GradientColors Point""".split()
 
 PRIMITIVE = {"f64": "replay_f64", "str": "replay_str", "bool": "replay_bool", "u8": "replay_u8", "u64": "replay_u64"}
@@ -60,7 +60,7 @@ def reader(kind):
     if kind in PRIMITIVE:
         return PRIMITIVE[kind]
     if kind.startswith("Vec<") or kind.startswith("Option<") or kind.startswith("Map<"):
-        name = "replay_" + re.sub(r"\W+", "_", snake(kind.replace(" ", "").replace("Vec", "vec").replace("Option", "maybe").replace("Map", "map"))).strip("_")
+        name = "replay_" + re.sub(r"\W+", "_", snake(kind.replace(" ", "").replace("Vec", "vec").replace("Option", "maybe").replace("Map", "map"))).strip("_").replace("__", "_")
         if name not in made:
             made.add(name)
             if kind.startswith("Vec<"):

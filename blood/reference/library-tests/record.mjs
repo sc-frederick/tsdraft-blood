@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import nodeTest from "node:test";
+import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
@@ -70,6 +71,8 @@ function coded(value, notes, seen) {
   if (typeof value === "symbol") { notes.add("symbol"); return { $: "symbol" }; }
   if (typeof value === "function") { notes.add("function"); return { $: "function" }; }
   if (refs.has(value)) return { $: "ref", id: refs.get(value) };
+  // A test that counts reads must not count this one.
+  if (types.isProxy(value)) { notes.add("proxy"); return { $: "proxy" }; }
   if (value instanceof Uint8Array) room -= value.length;
   if (room < 0) throw new Large();
   if (value instanceof Uint8Array) return { $: "bytes", base64: Buffer.from(value).toString("base64") };
@@ -80,9 +83,16 @@ function coded(value, notes, seen) {
   if (value instanceof Set) return { $: "set", items: [...value].map((e) => coded(e, notes, under)) };
   if (value instanceof Promise) { notes.add("promise"); return { $: "promise" }; }
   if (Array.isArray(value)) {
+    if (value.length * 6 > room && value.length <= 100_000_000) throw new Large();
     if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
+    if (Object.keys(value).length > value.length) notes.add("keys");
     for (let i = 0; i < value.length; i++) {
+      if (value.length < 10_000 && Object.getOwnPropertyDescriptor(value, i)?.get) {
+        notes.add("getter");
+        list.push({ $: "getter" });
+        continue;
+      }
       if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(coded(value[i], notes, under));
     }
     return list;
@@ -100,8 +110,8 @@ function coded(value, notes, seen) {
   }
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
-    const id = "o" + ++made;
-    refs.set(value, id);
+    const id = ids.get(value) ?? "o" + ++made;
+    ids.set(value, id);
     if (proto !== Object.prototype && proto !== null && !live) fields.$class = proto.constructor?.name;
     return { $: "object", id, fields };
   }
@@ -109,6 +119,7 @@ function coded(value, notes, seen) {
 }
 
 let made = 0;
+const ids = new WeakMap();
 
 // Values of some size are kept once, by hash.
 function pooled(value) {
@@ -149,7 +160,11 @@ function step(name, owner, args, run) {
         steps = body;
         depth = 0;
         try {
-          return fn.apply(this, given);
+          // The sheet a layout gives its callback takes calls as the builder does.
+          return fn.apply(
+            this,
+            given.map((g) => (g !== null && typeof g === "object" && typeof g.viewport === "function" ? builderProxy(g, "s" + ++builders) : g)),
+          );
         } finally {
           [steps, depth] = saved;
         }

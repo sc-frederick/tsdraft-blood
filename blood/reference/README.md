@@ -48,6 +48,21 @@ A failure gives the byte and line, or the JSON path, with both sides. `drawing(.
 files writes `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
 `lint.json`, `text.json` and `dimensions.json`. A refused output has its message in `NAME.error`.
 
+## The TypeScript library's own tests
+
+`data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
+the whole error text. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
+To see what differs, from the repository root:
+
+```
+(cd blood && blood build tsdraft.library_check.main --dev -o /tmp/library-check)
+/tmp/library-check drawn leaders/08
+```
+
+`LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
+`python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
+builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
+
 ## Storage
 
 Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.gz`.
