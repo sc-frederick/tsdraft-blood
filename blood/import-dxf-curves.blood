@@ -1,46 +1,61 @@
 namespace tsdraft
 
-priv fn dx_values(r: DxRecord, code: i64) -> Vec<str> {
-    let out: Vec<str> = []
-    for p in r.groups { if p.code == code { out.push(model_number(dx_num(p.value))) } }
-    out
-}
-
-priv fn dx_points(r: DxRecord, code: i64) -> Vec<str> {
-    let out: Vec<str> = []
+/// Each value of a group that starts a point, and what the group after it adds: 0 where none does.
+priv fn dx_pairs(r: DxRecord, code: i64) -> Vec<GeoPoint> {
+    let out: Vec<GeoPoint> = []
     for i in 0..r.groups.len() {
         if r.groups[i].code != code { continue }
-        let y = if i+1 < r.groups.len() && r.groups[i+1].code == code+10 { dx_num(r.groups[i+1].value) } else { 0.0 }
-        out.push(dx_xy(dx_num(r.groups[i].value),y))
+        let y = if i+1 < r.groups.len() && r.groups[i+1].code == code+10 { dx_js(r.groups[i+1].value) } else { 0.0 }
+        out.push(GeoPoint { x:dx_js(r.groups[i].value), y })
     }
     out
 }
 
-priv fn dx_spline(mut o: DxJson, r: DxRecord) -> bool {
+priv fn dx_points(points: [GeoPoint]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in points { out.push(dx_xy(p.x,p.y)) }
+    out
+}
+
+priv fn dx_values(r: DxRecord, code: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.groups { if p.code == code { out.push(dx_number(dx_js(p.value))) } }
+    out
+}
+
+priv fn dx_spline(mut o: DxJson, r: DxRecord) -> DxReading {
     let flags = r.bits()
     let degree = r.n(71,3.0)
     let knots = dx_values(r,40)
-    let weights = dx_values(r,41)
-    let controls = dx_points(r,10)
-    let fit = dx_points(r,11)
+    // Weights count only for a spline marked rational, as the leading CAD app reads them.
+    let weights: Vec<str> = if (flags & 4) != 0 { dx_values(r,41) } else { [] }
+    let controls = dx_pairs(r,10)
+    let fit = dx_pairs(r,11)
+    for i in 0..r.groups.len() {
+        let code = r.groups[i].code
+        if (code == 10 || code == 11) && i+2 < r.groups.len() && r.groups[i+2].code == code+20 &&
+            dx_js(r.groups[i+2].value).abs() > 1e-9 { return .Other("SPLINE in 3D") }
+    }
     if degree < 1.0 || degree > 11.0 || degree != degree.trunc() ||
         r.n(72) != knots.len().to_f64() || r.n(73) != controls.len().to_f64() || r.n(74) != fit.len().to_f64() ||
+        (!weights.is_empty() && weights.len() != controls.len()) ||
         (!controls.is_empty() && knots.len().to_f64() != controls.len().to_f64()+degree+1.0) ||
-        (controls.is_empty() && fit.len() < 2) { return false }
+        (controls.is_empty() && fit.len() < 2) {
+        return .Malformed("SPLINE whose counts disagree with its groups or its degree")
+    }
     o.text("kind","spline")
     o.num("degree",degree)
     o.array("knots",knots)
-    o.array("controlPoints",controls)
-    if (flags & 4) != 0 && !weights.is_empty() {
-        if weights.len() != controls.len() { return false }
-        o.array("weights",weights)
-    }
+    o.array("controlPoints",dx_points(controls))
+    if !weights.is_empty() { o.array("weights",weights) }
     let closed = (flags & 1) != 0
     o.flag("closed",closed)
     if (flags & 2) != 0 { o.flag("periodic",true) }
     if !fit.is_empty() {
-        if closed && fit.len() > 2 && fit[0] == fit[fit.len()-1] { let _ = fit.pop() ?? "" }
-        o.array("fitPoints",fit)
+        // A fit closed by its first point again at its end gives that point once.
+        let n = fit.len()
+        if closed && n > 2 && fit[0].x == fit[n-1].x && fit[0].y == fit[n-1].y { n -= 1 }
+        o.array("fitPoints",dx_points(fit[0..n]))
         o.number("fitTolerance",r,44)
     }
     if r.has(12) { o.put("startTangent",r.xy(12)) }
@@ -50,119 +65,11 @@ priv fn dx_spline(mut o: DxJson, r: DxRecord) -> bool {
         else if (flags & 128) != 0 { o.text("knotSpacing","uniform") }
         else if (flags & 32) != 0 { o.text("knotSpacing","chord") }
     }
-    true
+    .Good
 }
 
-// Pattern counts describe consecutive groups. An unrelated 49 or 53
-// later in the record cannot supply a missing dash or line.
-priv fn dx_pattern_value(r: DxRecord, mut i: u64, code: i64) -> f64 {
-    if i >= r.groups.len() || r.groups[i].code != code { return 0.0 }
-    i += 1
-    dx_num(r.groups[i-1].value)
-}
-
-priv fn dx_pattern(mut o: DxJson, r: DxRecord, sign: f64) -> bool {
-    let i = r.find(76)
-    for (code,key) in [(76i64,"patternType"),(52,"patternAngle"),(41,"patternScale")] {
-        if i < r.groups.len() && r.groups[i].code == code { o.num(key,dx_pattern_value(r,mut i,code)) }
-    }
-    if dx_pattern_value(r,mut i,77) == 1.0 { o.flag("crossed",true) }
-    let count = dx_pattern_value(r,mut i,78)
-    let lines: Vec<str> = []
-    while i < r.groups.len() && r.groups[i].code == 53 {
-        if lines.len().to_f64() >= count { return false }
-        let item = DxJson {}
-        let angle = dx_pattern_value(r,mut i,53)
-        item.num("angle",if sign < 0.0 { 180.0-angle } else { angle })
-        let x = dx_pattern_value(r,mut i,43)
-        let y = dx_pattern_value(r,mut i,44)
-        item.put("base",dx_xy(sign*x,y))
-        let dx = dx_pattern_value(r,mut i,45)
-        let dy = dx_pattern_value(r,mut i,46)
-        item.put("offset",dx_xy(sign*dx,dy))
-        let expected = dx_pattern_value(r,mut i,79)
-        let dashes: Vec<str> = []
-        while i < r.groups.len() && r.groups[i].code == 49 {
-            if dashes.len().to_f64() >= expected { return false }
-            dashes.push(model_number(dx_pattern_value(r,mut i,49)))
-        }
-        if dashes.len().to_f64() != expected { return false }
-        if !dashes.is_empty() { item.array("dashes",dashes) }
-        lines.push(item.json())
-    }
-    if lines.len().to_f64() != count { return false }
-    o.array("patternLines",lines)
-    true
-}
-
-priv fn dx_hatch(mut o: DxJson, r: DxRecord, sign: f64) -> bool fails { DrawingError } {
-    o.text("kind","hatch")
-    o.text("pattern",r.name(2)?)
-    let solid = r.n(70) == 1.0
-    let associative = r.n(71) == 1.0
-    o.flag("solid",solid)
-    o.text("style",if r.n(75) == 1.0 { "outer" } else if r.n(75) == 2.0 { "ignore" } else { "normal" })
-    if associative { o.flag("associative",true) }
-    let loops: Vec<str> = []
-    let room: u64 = 200000
-    let elevation = sign*r.n(30)
-    let end_loops = r.find(75)
-    let pos = r.find(92)
-    while pos < end_loops {
-        let end = std.num.min(r.find(92,pos+1),end_loops)
-        let path = r.part(pos,end)
-        let flags = path.bits(92)
-        let item = DxJson {}
-        item.num("flags",flags.to_f64())
-        let points: Vec<str> = []
-        let bulges: Vec<str> = []
-        let boundaries: Vec<str> = []
-        let bent = false
-        for i in 0..path.groups.len() {
-            let code = path.groups[i].code
-            if code == 330 { boundaries.push(std.json.encode(path.groups[i].value.trim().ascii_upper_str())) }
-            if (flags & 2) == 0 || code != 10 { continue }
-            if i+1 == path.groups.len() || path.groups[i+1].code != 20 { fail drawing_error("Incomplete DXF HATCH point") }
-            points.push(dx_xy(sign*dx_num(path.groups[i].value),dx_num(path.groups[i+1].value)))
-            let b = if i+2 < path.groups.len() && path.groups[i+2].code == 42 { sign*dx_num(path.groups[i+2].value) } else { 0.0 }
-            if b != 0.0 { bent = true }
-            bulges.push(model_number(b))
-        }
-        if (flags & 2) == 0 {
-            dx_hatch_edges(mut item,path,sign,elevation,mut room)?
-        } else {
-            if points.len().to_f64() != path.n(93) { fail drawing_error("Inconsistent DXF HATCH vertex count") }
-            item.array("points",points)
-            if bent { item.array("bulges",bulges) }
-        }
-        if associative && !boundaries.is_empty() { item.array("boundaries",boundaries) }
-        loops.push(item.json())
-        pos = end
-    }
-    if loops.len().to_f64() != r.n(91,-1.0) { fail drawing_error("Inconsistent DXF HATCH loop count") }
-    o.array("loops",loops)
-    if !solid && !dx_pattern(mut o,r,sign) { return false }
-    if r.n(450) != 0.0 {
-        let g = DxJson {}
-        g.text("name",r.raw(470))
-        let angle = dx_num(std.text.fmt_f64_sci(r.n(460)*(180.0/std.f64.PI),11))
-        g.num("angle",if sign < 0.0 { 180.0-angle } else { angle })
-        g.flag("centered",r.n(461) == 0.0)
-        let colors: Vec<str> = []
-        for p in r.groups {
-            if p.code == 421 && colors.len() < 2 { colors.push(model_number(((std.num.parse_i64(p.value) ?? 0) & 0xffffff).to_f64())) }
-        }
-        g.array("colors",colors)
-        if r.n(452) == 1.0 {
-            if r.n(462).abs() > 1e30 { fail drawing_error("Invalid DXF gradient tint") }
-            g.num("tint",r.n(462).to_f32().to_f64())
-        }
-        o.put("gradient",g.json())
-    }
-    true
-}
-
-priv fn dx_image(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
+/// False for an image with a point of its clip past the doubles.
+priv fn dx_image(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool {
     let h = r.handle(340)
     let flags = r.bits()
     o.text("kind","image")
@@ -172,27 +79,25 @@ priv fn dx_image(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError 
     o.put("at",r.xy(10))
     o.put("u",r.xy(11))
     o.put("v",r.xy(12))
-    let clip: Vec<str> = []
-    let full = r.n(71,1.0) == 1.0
-    let x0 = r.n(10)
-    let y0 = r.n(20)
-    let ux = r.n(11)
-    let uy = r.n(21)
-    let vx = r.n(12)
-    let vy = r.n(22)
     let width = r.n(13)
     let height = r.n(23)
-    for i in 0..r.groups.len() {
-        if r.groups[i].code != 14 { continue }
-        if i+1 == r.groups.len() || r.groups[i+1].code != 24 { fail drawing_error("Incomplete DXF IMAGE clip") }
-        let x = dx_num(r.groups[i].value)+0.5
-        let y = height-dx_num(r.groups[i+1].value)-0.5
-        if clip.is_empty() { full = full && x == 0.0 && y == height }
-        else { full = full && x == width && y == 0.0 }
-        clip.push(dx_xy(x0+x*ux+y*vx,y0+x*uy+y*vy))
+    let held = dx_pairs(r,14)
+    let n = held.len()
+    let form = r.n(71,1.0)
+    if form != 1.0 && n > 1 && held[0].x == held[n-1].x && held[0].y == held[n-1].y { n -= 1 }
+    let clip: Vec<str> = []
+    for i in 0..n {
+        let x = held[i].x+0.5
+        let y = height-held[i].y-0.5
+        let a = r.n(10)+x*r.n(11)+y*r.n(12)
+        let b = r.n(20)+x*r.n(21)+y*r.n(22)
+        if !a.is_finite() || !b.is_finite() { return false }
+        clip.push(dx_xy(a,b))
     }
-    if r.n(71,1.0) != 1.0 && clip.len() > 1 && clip[0] == clip[clip.len()-1] { let _ = clip.pop() ?? "" }
-    if !clip.is_empty() && (!full || clip.len() != 2 || r.n(280) != 0.0 || r.n(290) != 0.0) { o.array("clip",clip) }
+    let whole = form == 1.0 && n == 2 && dx_edge(held[0].x.min(held[1].x),-0.5,width) &&
+        dx_edge(held[0].y.min(held[1].y),-0.5,height) && dx_edge(held[0].x.max(held[1].x),width-0.5,width) &&
+        dx_edge(held[0].y.max(held[1].y),height-0.5,height)
+    if !clip.is_empty() && (!whole || r.n(280) != 0.0 || r.n(290) != 0.0) { o.array("clip",clip) }
     if r.n(290) != 0.0 { o.flag("invertClip",true) }
     if (flags & 8) != 0 { o.flag("transparent",true) }
     if (flags & 1) == 0 { o.flag("hidden",true) }
@@ -200,7 +105,11 @@ priv fn dx_image(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError 
     if r.n(281,50.0) != 50.0 { o.num("brightness",r.n(281)) }
     if r.n(282,50.0) != 50.0 { o.num("contrast",r.n(282)) }
     if r.n(283) != 0.0 { o.num("fade",r.n(283)) }
+    true
 }
+
+/// True at an edge of an image, to a billionth of its side.
+priv fn dx_edge(value: f64, edge: f64, side: f64) -> bool { (value-edge).abs() <= 1e-9*side.max(1.0) }
 
 priv fn dx_ellipse(mut o: DxJson, r: DxRecord, sign: f64) -> bool {
     let ratio = r.n(40,1.0)
@@ -220,46 +129,51 @@ priv fn dx_ellipse(mut o: DxJson, r: DxRecord, sign: f64) -> bool {
 
 // Groups 74/41 belong to one element at the current vertex. A second
 // parameter sets the start along the segment. Group 75/42 is area fill.
-priv fn dx_mline(mut o: DxJson, r: DxRecord) -> bool fails { DrawingError } {
+/// False for a multiline with breaks.
+priv fn dx_mline(mut o: DxJson, r: DxRecord) -> bool {
     let elements: Vec<Vec<str>> = []
-    let count = r.bits(73)
-    for _ in 0..std.num.clamp(count,0,64).to_u64() { elements.push([]) }
+    let count = r.n(73).min(64.0)
+    while elements.len().to_f64()+1.0 <= count { elements.push([]) }
     let vertex = GeoPoint { x:0.0,y:0.0 }
     let along = GeoPoint { x:0.0,y:0.0 }
     let miter = GeoPoint { x:0.0,y:0.0 }
     let vertices = 0u64
     let element = 0u64
-    let remaining = 0i64
-    let offset: Option<f64> = .None
+    let expecting: f64 = 0.0
+    let given = 0u64
+    let offset: f64 = 0.0
+    let start: f64 = 0.0
+    let broken = false
     for i in 0..r.groups.len() {
         let code = r.groups[i].code
+        let value = dx_js(r.groups[i].value)
         if code >= 11 && code <= 13 {
-            if i+1 >= r.groups.len() || r.groups[i+1].code != code+10 {
-                fail drawing_error("Incomplete DXF MLINE point")
-            }
-            let point = GeoPoint { x:dx_num(r.groups[i].value), y:dx_num(r.groups[i+1].value) }
+            // The group after gives the other coordinate, whatever its code.
+            let y = if i+1 < r.groups.len() { dx_js(r.groups[i+1].value) } else { std.f64.from_bits(JS_NAN) }
+            let point = GeoPoint { x:value, y }
             if code == 11 { vertex = point; vertices += 1; element = 0 }
             else if code == 12 { along = point }
             else { miter = point }
         } else if code == 74 && vertices > 0 {
-            remaining = std.num.parse_i64(r.groups[i].value.trim()) ?? 0
-            if remaining > 2 { return false }
-            if remaining == 0 { element += 1 }
-            offset = .None
-        } else if code == 41 && remaining > 0 {
-            let value = dx_num(r.groups[i].value)
-            remaining -= 1
-            if remaining > 0 { offset = .Some(value); continue }
+            if value > 2.0 { return false }
+            expecting = value
+            given = 0
+            if value == 0.0 { element += 1 }
+        } else if code == 41 && vertices > 0 && expecting > 0.0 {
+            if given == 0 { offset = value; start = 0.0 }
+            if given == 1 { start = value }
+            given += 1
+            if given.to_f64() != expecting { continue }
             if element < elements.len() {
-                let start = if offset.is_some() { value } else { 0.0 }
-                let distance = offset ?? value
-                if vertices > 1 && start != 0.0 { return false }
-                elements[element].push(dx_xy(vertex.x+miter.x*distance+along.x*start,
-                    vertex.y+miter.y*distance+along.y*start))
+                if start != 0.0 && vertices > 1 { broken = true }
+                elements[element].push(dx_xy(vertex.x+miter.x*offset+along.x*start,vertex.y+miter.y*offset+along.y*start))
             }
             element += 1
+            given = 0
+            expecting = 0.0
         }
     }
+    if broken { return false }
     let lines: Vec<str> = []
     for points in elements { if points.len() > 1 { lines.push(dx_array(points)) } }
     o.text("kind","mline")

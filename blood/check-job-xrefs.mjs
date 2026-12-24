@@ -191,7 +191,11 @@ try {
   run(read, [[alias, changed]], /hard link/);
   run(read, [...edits, [alias, changed]], /hard link/);
   run(read, [...edits, ...edits], /Duplicate/);
-  run(read, [[base, Buffer.from("unreadable")]], /DXF/i);
+  run(
+    read,
+    [[base, Buffer.from("unreadable")]],
+    /The file ends after group code "unreadable", with no value/,
+  );
   run(read, [[root + "/../job/parts/base.dxf", changed]], /source/);
   run(read, [[join(cwd, "other.dxf"), changed]], /source/);
 

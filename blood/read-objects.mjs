@@ -5,24 +5,14 @@ import { readDWGBytes } from "../src/read/dwg/reader.ts";
 import { ReadError } from "../src/read/groups.ts";
 import { canonicalHandle } from "../src/read/model.ts";
 import { isProxy } from "./dwg-snapshot.mjs";
-import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
+import { dxfSettings } from "./dxf-settings.mjs";
+import { dxfSnapshot, readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
 
 const utf8 = new TextEncoder();
 const mb = 1024 * 1024;
 const bufferPrototype = globalThis.Buffer?.prototype;
 
-function bytesOf(input, dwg) {
-  const limit = (dwg ? 64 : 16) * mb;
-
-  if (isString(input) && !dwg) {
-    if (input.length > limit || !input.isWellFormed()) return;
-    const file = utf8.encode(input);
-
-    if (file.length <= limit) return file;
-
-    return;
-  }
-
+function bytesOf(input) {
   if (isProxy?.(input) || !(input instanceof Uint8Array)) return;
   const prototype = Object.getPrototypeOf(input);
 
@@ -32,7 +22,11 @@ function bytesOf(input, dwg) {
     if (Object.hasOwn(input, key)) return;
   }
 
-  if (!(input.buffer instanceof ArrayBuffer) || input.byteLength > limit || input.byteLength === 0)
+  if (
+    !(input.buffer instanceof ArrayBuffer) ||
+    input.byteLength > 64 * mb ||
+    input.byteLength === 0
+  )
     return;
 
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -50,7 +44,23 @@ function handles(rows) {
   }
 }
 
-function placement(text) {
+// For a DXF Blood writes the alignment point after the stored one where the file gives
+// a single point for both.
+function alignedAtStored(text) {
+  if (!text.alignAt || !samePoint(text.alignAt, text.stored)) return false;
+
+  for (const key in text) {
+    if (key === "alignAt") return false;
+
+    if (key === "stored") return true;
+  }
+
+  return false;
+}
+
+function placement(text, dwg) {
+  if (!dwg && alignedAtStored(text)) text.alignAt = text.stored;
+
   if (text.startFrom === "file") text.at = text.stored;
   else if (text.startFrom === "alignment") text.at = text.alignAt;
 }
@@ -108,18 +118,14 @@ function space(s, dwg) {
       handles(s.inserts);
     }
 
-    if (s.inserts) {
-      if (s.inserts.length !== census.inserts.length) return false;
+    // Both lists take a row of each insert in one order, the census up to its limit.
+    for (const [i, insert] of (s.inserts ?? []).entries()) {
+      const row = census.inserts[i];
+      dictionary(insert.tags);
 
-      for (let i = 0; i < s.inserts.length; i++) {
-        const insert = s.inserts[i],
-          row = census.inserts[i];
-
-        if (!sameInsert(row, insert)) return false;
-        dictionary(insert.tags);
-        row.at = insert.at;
-        row.scale = insert.scale;
-      }
+      if (!row) continue;
+      row.at = insert.at;
+      row.scale = insert.scale;
     }
   }
 
@@ -128,13 +134,13 @@ function space(s, dwg) {
     handles(s.attributeDefinitions);
   }
 
-  for (const def of s.attributeDefinitions ?? []) placement(def);
+  for (const def of s.attributeDefinitions ?? []) placement(def, dwg);
   let next = 0;
 
   for (const e of s.entities ?? []) {
     switch (e.kind) {
       case "text":
-        placement(e);
+        placement(e, dwg);
         break;
       case "multileader":
         leader(e);
@@ -144,13 +150,16 @@ function space(s, dwg) {
 
         if (!dwg) handles(e.attributes);
 
-        for (const a of e.attributes ?? []) placement(a);
+        for (const a of e.attributes ?? []) placement(a, dwg);
 
         if (!census) break;
+        let at = next;
 
-        while (next < census.inserts.length && !sameInsert(e, census.inserts[next])) next++;
+        while (at < census.inserts.length && !sameInsert(e, census.inserts[at])) at++;
 
-        if (next === census.inserts.length) return false;
+        // An insert past the census's limit has no row.
+        if (at === census.inserts.length) break;
+        next = at;
         const row = census.inserts[next];
         e.at = row.at;
         e.scale = row.scale;
@@ -164,31 +173,40 @@ function space(s, dwg) {
       }
     }
   }
-
-  return true;
 }
 
+// The fields of one MTEXT share its point with each other, and in a DXF with
+// its row of the census. Its place, handle and point tell which row that is,
+// since a broken file can repeat a handle or leave it out.
 function fields(read, dwg) {
-  if (!read.fields.length) return true;
+  if (!read.fields.length) return;
   const points = new Map();
+  const spell = (n) => (Object.is(n, -0) ? "-0" : n);
+  const key = (space, handle, [x, y]) => JSON.stringify([space, handle, spell(x), spell(y)]);
 
   if (!dwg)
-    for (const s of [read.model, ...read.layouts]) {
-      for (const t of s.census.texts)
-        if (t.kind === "MTEXT" && t.handle) points.set(t.handle, t.at);
+    for (const [s, space] of [
+      [read.model, "model"],
+      ...read.layouts.map((l) => [l, "layout " + l.name]),
+    ]) {
+      for (const t of s.census.texts) {
+        const at = key(space, t.handle, t.at);
+
+        if (t.kind === "MTEXT" && !points.has(at)) points.set(at, t.at);
+      }
     }
 
   for (const { text } of read.fields) {
-    if (!text.handle) return false;
-    const at = points.get(text.handle);
+    const { block, layout } = text;
 
-    if (at) {
-      if (!samePoint(at, text.at)) return false;
-      text.at = at;
-    } else points.set(text.handle, text.at);
+    const space =
+      block !== undefined ? "block " + block : layout !== undefined ? "layout " + layout : "model";
+
+    const at = key(space, text.handle, text.at);
+
+    if (points.has(at)) text.at = points.get(at);
+    else points.set(at, text.at);
   }
-
-  return true;
 }
 
 function restore(read, dwg) {
@@ -220,15 +238,20 @@ function restore(read, dwg) {
       read.layouts,
     ])
       handles(list);
+
+    for (const field of read.fields)
+      if (!Object.hasOwn(field.text, "handle")) field.text = { handle: undefined, ...field.text };
   }
 
-  if (!space(read.model, dwg)) return;
+  space(read.model, dwg);
 
-  for (const block of read.blocks) if (!space(block, dwg)) return;
+  for (const block of read.blocks) space(block, dwg);
 
-  for (const layout of read.layouts) if (!space(layout, dwg)) return;
+  for (const layout of read.layouts) space(layout, dwg);
 
-  if (fields(read, dwg)) return read;
+  fields(read, dwg);
+
+  return read;
 }
 
 // A geometry read can later be used as the basis of an edit. Keep Blood's
@@ -237,62 +260,53 @@ function restore(read, dwg) {
 const dxfSources = new WeakMap();
 const parse = JSON.parse;
 
-function identify(read, stream) {
-  read.sha256 = stream.sha256;
-  read.bytes = stream.bytes;
-  read.encoding = stream.encoding;
-
-  for (const key of ["version", "codepage"]) {
-    if (Object.hasOwn(stream, key)) read[key] = stream[key];
-    else delete read[key];
-  }
-}
-
-export function finishDXF(read, stream) {
-  identify(read, stream);
-  const source = dxfSources.get(read);
-
-  // Retain only the stream's primitive fields, never the stream or a
-  // reference to the public read. Its bytes can differ from decoded text.
-  if (source) {
-    source.stream = Object.create(null);
-    identify(source.stream, stream);
-  }
-
-  return read;
-}
-
 export function takeDXFSource(read) {
   const source = dxfSources.get(read);
 
   if (!source) return;
   dxfSources.delete(read);
 
-  return () => {
-    const original = restore(parse(source.json), false);
-
-    if (original && source.stream) identify(original, source.stream);
-
-    return original;
-  };
+  return () => restore(parse(source), false);
 }
 
-// Return undefined before touching a stream, accessor, or unsupported input.
-// The host reader is responsible for the public diagnostics on a refusal.
+// The read of a whole DXF, or nothing where the library gives no answer.
+export function dxfObject(call, file, settings, from) {
+  const json = dxfSnapshot(call, file, settings, from);
+
+  if (!json) return;
+  const read = restore(parse(json), false);
+
+  if (Object.hasOwn(read.model, "entities") && !Object.hasOwn(read, "blocksAsked"))
+    dxfSources.set(read, json);
+
+  return read;
+}
+
+// Return undefined before touching a stream, or for a DWG, an accessor or
+// unsupported input. The host reader is responsible for a DWG's diagnostics.
 export function readObject(call, input, options, dwg = false) {
-  const file = bytesOf(input, dwg);
+  if (!dwg) {
+    const decoded = isString(input);
+
+    if (!decoded && !(input instanceof Uint8Array)) return;
+
+    const file = decoded
+      ? utf8.encode(input)
+      : new Uint8Array(input.buffer, input.byteOffset, input.length);
+
+    return dxfObject(call, file, dxfSettings(options ?? {}), { decoded });
+  }
+
+  const file = bytesOf(input);
 
   if (!file) return;
-  const symbol = dwg ? "tsdraft_import_dwg" : "tsdraft_import_dxf";
-  const decoded = isString(input);
+  const symbol = "tsdraft_import_dwg";
   let json;
 
   if (options !== undefined && (isProxy?.(options) || !isPlainRecord(options))) return;
 
-  if (decoded || (options && Object.keys(options).some((key) => key !== "geometry"))) {
-    // A string is already decoded. Pass that fact even for a census with
-    // no options so the reader can ignore a legacy code page header.
-    json = readOptionsSnapshot(call, symbol, file, options ?? {}, decoded);
+  if (options && Object.keys(options).some((key) => key !== "geometry")) {
+    json = readOptionsSnapshot(call, symbol, file, options);
   } else {
     const geometry = options && Object.hasOwn(options, "geometry") ? options.geometry : false;
 
@@ -300,14 +314,7 @@ export function readObject(call, input, options, dwg = false) {
     json = readSnapshot(call, symbol, file, geometry);
   }
 
-  if (!json) return;
-
-  const read = restore(parse(json), dwg);
-
-  if (!dwg && read && Object.hasOwn(read.model, "entities") && !Object.hasOwn(read, "blocksAsked"))
-    dxfSources.set(read, { json, stream: undefined });
-
-  return read;
+  if (json) return restore(parse(json), true);
 }
 
 // The DWG document reader holds views until the stream ends. In particular,

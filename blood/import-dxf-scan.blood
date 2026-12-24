@@ -1,0 +1,313 @@
+// Read the records of any DXF as src/read/dxf.ts does, however broken.
+// Only a line that is no group, or one too long, stops a read. The strict
+// scanner in import-dxf-records.blood is for files an edit writes back.
+namespace tsdraft
+
+// The most groups one record keeps, and the longest name a record can have.
+priv const DX_GROUPS: u64 = 1000000
+priv const DX_NAME: u64 = 2049
+
+/// How much of a record its reader needs.
+@derive(Copy)
+priv enum DxKeep { Nothing, Census, Shown, All }
+
+/// JavaScript's `Number` of a string: NaN for one it does not take.
+priv fn dx_js(value: str) -> f64 {
+    let bytes: [u8] = value
+    let a: u64 = 0
+    let b = bytes.len()
+    while a < b && (bytes[a] == 32 || (bytes[a] >= 9 && bytes[a] <= 13)) { a += 1 }
+    while b > a && (bytes[b-1] == 32 || (bytes[b-1] >= 9 && bytes[b-1] <= 13)) { b -= 1 }
+    if a == b { return 0.0 }
+    if bytes[a] >= 128 || bytes[b-1] >= 128 {
+        let bare = def_trim(value)
+        if bare.len() == value.len() { return std.f64.from_bits(JS_NAN) }
+        return dx_js(bare)
+    }
+    let i = a
+    if bytes[i] == '-' || bytes[i] == '+' { i += 1 }
+    if b-i == 8 && std.bytes.eq(bytes[i..b],b"Infinity") {
+        return if bytes[a] == '-' { -std.f64.INFINITY } else { std.f64.INFINITY }
+    }
+    if i == a && b-a > 2 && bytes[a] == '0' && bytes[a+1] > '9' {
+        let mark = bytes[a+1]|32
+        if mark == 'x' || mark == 'o' || mark == 'b' {
+            return def_number(value[a..b]) ?? std.f64.from_bits(JS_NAN)
+        }
+    }
+    let digits: u64 = 0
+    while i < b && bytes[i] >= '0' && bytes[i] <= '9' { i += 1; digits += 1 }
+    if i < b && bytes[i] == '.' {
+        i += 1
+        while i < b && bytes[i] >= '0' && bytes[i] <= '9' { i += 1; digits += 1 }
+    }
+    if digits == 0 { return std.f64.from_bits(JS_NAN) }
+    let small = false
+    if i < b {
+        if (bytes[i]|32) != 'e' { return std.f64.from_bits(JS_NAN) }
+        i += 1
+        if i < b && (bytes[i] == '-' || bytes[i] == '+') { small = bytes[i] == '-'; i += 1 }
+        let first = i
+        while i < b && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if first == i || i != b { return std.f64.from_bits(JS_NAN) }
+    }
+    std.num.parse_f64_bytes(bytes[a..b]) ?? {
+        // The grammar is known to hold, so only the size of the number refused it.
+        let size: f64 = if small { 0.0 } else { std.f64.INFINITY }
+        if bytes[a] == '-' { -size } else { size }
+    }
+}
+
+priv fn dx_blank(value: str) -> bool {
+    if value.is_empty() { return true }
+    let c = value.byte(0)
+    if c > 32 && c < 128 { return false }
+    !def_nonblank(value)
+}
+
+/// JavaScript's conversion to a signed 32-bit integer, which its bit operators read.
+priv fn dx_int(n: f64) -> i64 {
+    if !n.is_finite() { return 0 }
+    let whole = n.trunc()
+    if whole >= -2147483648.0 && whole <= 2147483647.0 { return whole.to_i64() }
+    let m = whole % 4294967296.0
+    if m < 0.0 { m += 4294967296.0 }
+    let v = m.to_i64()
+    if v >= 2147483648 { v-4294967296 } else { v }
+}
+
+priv fn dx_line_number(input: [u8], start: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..start { if input[i] == '\n' { n += 1 } }
+    n
+}
+
+priv fn dx_too_long(line: u64) -> DrawingError {
+    drawing_error("Line $line is longer than 1048576 UTF-16 code units")
+}
+
+/// The end of the line at `s.at`, without its line feed or a carriage return
+/// before one, leaving `s.at` past it.
+pub fn DxScan.pass_line(mut s: DxScan, input: [u8], page: u64) -> u64 fails { DrawingError } {
+    let start = s.at
+    let end = start
+    while end < input.len() && input[end] != '\n' { end += 1 }
+    s.at = if end < input.len() { end+1 } else { end }
+    // One decoded character takes at least a byte, and at most four in GB18030.
+    if end-start > 1048576 {
+        let units = if end-start > 4194304 { 1048577u64 }
+            else if page == 0 { lint_units16(std.text.from_utf8_lossy(input[start..end])) }
+            else if page == 1252 || page == 1 { end-start }
+            else { lint_units16(dx_decode_bytes(input[start..end],page)) }
+        if units > 1048576 { fail dx_too_long(s.lines+dx_line_number(input,start)) }
+    }
+    if end > start && input[end-1] == '\r' { end -= 1 }
+    end
+}
+
+pub fn DxScan.decode(s: DxScan, bytes: [u8], page: u64) -> str {
+    if std.bytes.is_ascii(bytes) || page == 0 { return std.text.from_utf8_lossy(bytes) }
+    if s.legacy { return dx_ansi(bytes) }
+    dx_decode_bytes(bytes,page)
+}
+
+/// The next group's code, and where its value starts and ends. None at the end of the file.
+pub fn DxScan.pair(mut s: DxScan, input: [u8], page: u64) -> Option<(i64,u64,u64)> fails { DrawingError } {
+    let start = s.at
+    if start >= input.len() { return .None }
+    let at = start
+    let code = 0i64
+    while at < input.len() && at-start < 3 && input[at] >= '0' && input[at] <= '9' {
+        code = 10*code+(input[at]-'0').to_i64()
+        at += 1
+    }
+    if at != start && at < input.len() && input[at] == '\r' { at += 1 }
+    let known = at != start && at < input.len() && input[at] == '\n'
+    let end = at
+    if known { s.at = at+1 } else { end = s.pass_line(input,page)? }
+    if s.at >= input.len() {
+        // Without a value line there is no group, only what may be left of one.
+        let raw = def_trim(s.decode(input[start..end],page))
+        if raw.is_empty() { return .None }
+        fail drawing_error("The file ends after group code ${dx_first(raw,80)}, with no value")
+    }
+    let from = s.at
+    let to = s.pass_line(input,page)?
+    if known { return .Some((code,from,to)) }
+    let raw = input[start..end]
+    if dx_group_number(std.bytes.trim_ascii(raw)) is .Some(n) { return .Some((n,from,to)) }
+    if dx_group_number(def_trim(s.decode(raw,page))) is .Some(n) { return .Some((n,from,to)) }
+    fail drawing_error("Line ${s.lines+dx_line_number(input,start)} should hold a group code, an integer, and holds something else")
+}
+
+/// The first `count` UTF-16 units of a string in JSON, which spells half a pair as an escape.
+priv fn dx_first(value: str, count: u64) -> str {
+    let units: u64 = 0
+    for (i,c) in value.char_indices() {
+        units += if c > 65535 { 2 } else { 1 }
+        if units <= count { continue }
+        let text = std.json.encode(value[0..i])
+        if units == count+1 && c > 65535 {
+            text = text[0..text.len()-1].clone()
+            let half = 0xd800+((c-65536)>>10)
+            text.push("\\u${std.enc.hex_str_in([(half>>8).to_u8(),(half&255).to_u8()],.Lower)}\"")
+        }
+        return text
+    }
+    std.json.encode(value)
+}
+
+priv fn dx_object_kept(kind: str) -> bool {
+    match kind {
+        "DICTIONARY" | "FIELD" | "LAYOUT" | "IMAGEDEF" | "PDFDEFINITION" | "DICTIONARYVAR" |
+        "SORTENTSTABLE" | "TABLESTYLE" | "MLEADERSTYLE" | "XRECORD" | "SPATIAL_FILTER" => true
+        _ => false
+    }
+}
+
+/// The kinds a space reads whole without geometry.
+priv fn dx_space_reads(kind: str) -> bool {
+    match kind {
+        "ATTRIB" | "DIMENSION" | "IMAGE" | "INSERT" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" |
+        "MTEXT" | "OLE2FRAME" | "PDFUNDERLAY" | "POLYLINE" | "SEQEND" | "TEXT" | "VIEWPORT" => true
+        _ => false
+    }
+}
+
+pub fn DxScan.keep(s: DxScan, kind: str) -> DxKeep {
+    match s.section {
+        "TABLES" => .All
+        "OBJECTS" => if dx_object_kept(kind) { .All } else { .Nothing }
+        "BLOCKS" => {
+            if kind == "BLOCK" || kind == "ENDBLK" { return .All }
+            if s.passing { return .Nothing }
+            if s.block { return if dx_known(kind) { .All } else { .Shown } }
+            s.keep_space(kind)
+        }
+        "ENTITIES" => s.keep_space(kind)
+        _ => .Nothing
+    }
+}
+
+pub fn DxScan.keep_space(s: DxScan, kind: str) -> DxKeep {
+    if s.geometry { return if dx_known(kind) { .All } else { .Census } }
+    if dx_space_reads(kind) { .All } else if kind == "VERTEX" { .Nothing } else { .Census }
+}
+
+/// The section a group names, after `0 SECTION` and before the name.
+pub fn DxScan.name_section(mut s: DxScan, value: str) {
+    s.section = def_trim(value).ascii_upper_str()
+}
+
+pub fn DxScan.table_group(s: DxScan, mut r: DxRecord, raw: [u8], code: i64, page: u64) {
+    if code == 310 || code == 311 { return }
+    r.table.push(DxPair { code, value:if code == 1004 { "" } else { s.decode(raw,page) } })
+}
+
+/// The next record. Header variables go to `s.variables` as they are passed.
+/// An empty kind is what the file holds outside any record.
+pub fn DxScan.read(mut s: DxScan, input: [u8], page: u64) -> DxRecord fails { DrawingError } {
+    let r = DxRecord { codes:if s.indexing { std.u64.MAX } else { 0u64 } }
+    if s.at == 0 && page == 0 && std.bytes.starts_with(input,b"\xef\xbb\xbf") { s.at = 3 }
+    let keep: DxKeep = .Nothing
+    let count: u64 = 0
+    let quick = false
+    let started = false
+    while true {
+        let start = s.at
+        let .Some((code,from,to)) = s.pair(input,page)? else { break }
+        if code == 0 {
+            if started { s.at = start; return r }
+            started = true
+            let value = s.decode(input[from..to],page)
+            if def_trim(value) == "EOF" { s.at = input.len(); s.eof = true }
+            if value == "SECTION" { s.section = "?"; r.kind = move value; continue }
+            if value == "ENDSEC" || value == "EOF" {
+                s.section = ""
+                r.kind = move value
+                if s.eof { return r }
+                continue
+            }
+            r.kind = if value == "MLEADER" { "MULTILEADER" } else { move value }
+            keep = s.keep(r.kind)
+            r.record = true
+            quick = s.indexing && dx_simple_record(r.kind) && r.kind != "BLOCK" && r.kind != "ENDBLK" && (s.section == "BLOCKS" || s.section == "ENTITIES")
+            if s.eof { return r }
+            continue
+        }
+        if s.section == "?" {
+            if code == 2 { s.name_section(s.decode(input[from..to],page)) }
+            continue
+        }
+        if s.section == "HEADER" {
+            s.variable(code,s.decode(input[from..to],page))
+            continue
+        }
+        if !r.record { continue }
+        // A table's own groups are another reader's, whatever is kept of its record.
+        if r.tabled { s.table_group(mut r,input[from..to],code,page); continue }
+        if r.kind == "ACAD_TABLE" && code == 100 && def_trim(s.decode(input[from..to],page)) == "AcDbTable" {
+            r.tabled = true
+            continue
+        }
+        match keep {
+            .Nothing => { continue }
+            .Census => {
+                if code != 5 && code != 6 && code != 8 && code != 60 && code != 62 && code != 67 &&
+                    code != 102 && code != 330 && code != 370 && code != 420 { continue }
+            }
+            .Shown => { if code != 60 { continue } }
+            .All => {}
+        }
+        if (code == 310 && r.kind != "OLE2FRAME") || code == 311 { continue }
+        if count >= DX_GROUPS { r.overflow = true; continue }
+        count += 1
+        let raw = input[from..to]
+        if quick && (r.kind != "MTEXT" || code == 1 || code == 3) && std.bytes.is_ascii(raw) && dx_checked_value(code,raw) { continue }
+        r.codes |= 1u64 << (code & 63).to_u64()
+        let value = if code == 1004 { "" } else { s.decode(raw,page) }
+        if r.groups.is_empty() && !s.indexing && r.kind != "VERTEX" && r.kind != "ATTRIB" { r.groups.reserve(16) }
+        r.groups.push(DxPair { code, value: move value })
+    }
+    s.eof = true
+    r
+}
+
+// The first group after a name gives the variable, whatever its code. Later
+// headers add what earlier ones left out.
+pub fn DxScan.variable(mut s: DxScan, code: i64, value: str) {
+    if s.indexing { return }
+    if code == 9 { s.variable_name = def_trim(value).ascii_upper_str(); return }
+    match s.variable_name {
+        "\x24INSUNITS" | "\x24MEASUREMENT" | "\x24LTSCALE" | "\x24PSLTSCALE" | "\x24MSLTSCALE" |
+        "\x24DIMSCALE" | "\x24PDMODE" | "\x24PDSIZE" | "\x24DIMSTYLE" | "\x24TEXTSTYLE" |
+        "\x24CLAYER" | "\x24TILEMODE" | "\x24ACADVER" | "\x24HANDSEED" => {
+            if s.variables.contains(s.variable_name) { return }
+            if s.variable_name == "\x24ACADVER" { s.r12 = def_trim(value).ascii_upper_str() <= "AC1009" }
+            s.variables.insert(s.variable_name.clone(),value.clone())
+        }
+        _ => {}
+    }
+}
+
+/// What the read model holds of the header variables.
+priv fn dx_header(mut s: DxSymbols, scan: DxScan) fails { DrawingError } {
+    let o = DxJson {}
+    for (key,field) in [("\x24INSUNITS","insunits"),("\x24MEASUREMENT","measurement"),("\x24LTSCALE","ltscale"),
+        ("\x24PSLTSCALE","psltscale"),("\x24MSLTSCALE","msltscale"),("\x24DIMSCALE","dimscale"),
+        ("\x24PDMODE","pdmode"),("\x24PDSIZE","pdsize")] {
+        if scan.variables.get_cloned(key) is .Some(v) {
+            if dx_optional_number(v) is .Some(n) { o.num(field,n) }
+        }
+    }
+    for (key,field) in [("\x24DIMSTYLE","dimstyle"),("\x24TEXTSTYLE","textstyle")] {
+        if scan.variables.get_cloned(key) is .Some(v) { o.text(field,dx_text(v)?) }
+    }
+    if scan.variables.get_cloned("\x24HANDSEED") is .Some(v) {
+        let seed = dx_handle(def_trim(v))
+        if !seed.is_empty() { o.text("handseed",dx_key(seed)) }
+    }
+    if scan.variables.get_cloned("\x24CLAYER") is .Some(v) { o.text("clayer",dx_text(v)?) }
+    if scan.variables.get_cloned("\x24TILEMODE") is .Some(v) { s.paper = dx_js(v) == 0.0 }
+    s.header = move o
+}
