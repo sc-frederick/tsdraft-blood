@@ -305,6 +305,26 @@ const bookColor = (() => {
   );
 })();
 
+// A leader, by the place of each number in its record. A blank one is 0, and not what a missing one is.
+const leader = (() => {
+  const d = createDrawing();
+  d.leaderStyle({ name: "NOTES", textHeight: 0.1, arrowSize: 0.1, landing: 0.2, gap: 0.05 });
+  d.leader("M", { style: "NOTES", at: [10, 10], to: [5, 5] });
+  const text = toDXF(d.build());
+  const start = text.indexOf("CONTEXT_DATA{");
+  const end = start + text.slice(start).search(/\r\n0\r\n[A-Z]/);
+
+  return { before: text.slice(0, start), record: text.slice(start, end), after: text.slice(end) };
+})();
+
+const blanked = [40, 43, 45, 90, 140, 141, 145, 170, 171, 172, 174, 175, 272, 273, 290, 296].map(
+  (code) => {
+    const record = leader.record.replaceAll(new RegExp(`(\n${code}\r\n)[^\r]*`, "g"), "$1 ");
+
+    return [Buffer.from(leader.before + record + leader.after), { geometry: true }, 0];
+  },
+);
+
 // Files that once read otherwise, with their options and form.
 const fixed = [
   [bookColor, { geometry: true, only: { layouts: ["One"] } }, 0],
@@ -319,6 +339,36 @@ const fixed = [
         ..."0 TABLE 2 LTYPE 0 LTYPE 5 A2 100 AcDbLinetypeTableRecord".split(" "),
         ..."2 GAS 70 0 73 2 40 1 49 0.5 74 2 75 0".split(" "),
         ..."340 A1 46 1e200 9 GAS 49 -0.5 74 0 0 ENDTAB".split(" "),
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
+  ...blanked,
+  // An arc's partial flag that is no number.
+  ...["x", " ", "0", "1"].map((flag) => [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 ARC_DIMENSION 5 A1 100 AcDbEntity 8 0 100 AcDbDimension 2 *D1 70 5".split(" "),
+        ..."100 AcDbArcDimension 13 1 23 0 15 0 25 0 40 0 41 1 70".split(" "),
+        flag,
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ]),
+  // An entity no reader knows, past the room for geometry.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n".repeat(133_334) +
+          "0\nACAD_PROXY_ENTITY\n5\nA1\n8\n0",
       ),
       "0",
       "EOF",
