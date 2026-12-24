@@ -1,0 +1,421 @@
+// The tables of a DWG: linetypes, layers, text and dimension styles, and the
+// dictionaries of leader styles, table styles, images and PDF pages.
+namespace tsdraft
+
+priv struct DgMark { linetype: u64, after: u64, dash: DgValue, style: Option<u64>, text: str }
+
+pub fn DgReading.read_tables(mut d: DgReading) fails { DrawingError } {
+    for e in d.entries("appidControl",0x42,0x43,[],[])? { d.app_names.insert(e.handle,e.rec.s("name")) }
+    // A dash with a text or a shape is named once the styles are read.
+    let marks: Vec<DgMark> = []
+    for e in d.entries("linetypeControl",0x38,0x39,["byBlock","byLayer"],[])? { d.linetype(e,mut marks) }
+    for e in d.entries("layerControl",0x32,0x33,[],[])? { d.layer(e) }
+    let styles: std.BTreeMap<u64,DgStyle> = std.BTreeMap.new()
+    for e in d.entries("styleControl",0x34,0x35,[],[])? { d.text_style(e,mut styles)? }
+    d.linetype_marks(marks,styles)
+    for e in d.entries("dimstyleControl",0x44,0x45,[],[])? { d.dimension_style(e)? }
+    for e in d.entries("vportControl",0x40,0x41,[],[])? {
+        // The first `*Active` record is the view model space opens at.
+        if d.view.is_none() && std.text.upper(e.rec.s("name")) == "*ACTIVE" { d.view = dg_active_view(e.rec) }
+    }
+    let _ = d.entries("viewControl",0x3c,0x3d,[],[])?
+    let _ = d.entries("ucsControl",0x3e,0x3f,[],[])?
+    d.read_leader_styles()?
+    d.read_table_styles()?
+    for (name,h) in d.named("ACAD_IMAGE_DICT")? {
+        let i = d.image(.Some(h))? ?? continue
+        if d.images[i].listed { continue }
+        d.images[i].listed = true
+        d.images[i].name = name.clone()
+        d.image_list.push(i)
+    }
+    for (name,h) in d.named("ACAD_PDFDEFINITIONS")? {
+        if !d.underlay(.Some(h))? { continue }
+        let page = d.underlays.get_cloned(h) ?? continue
+        if page.name.is_some() { continue }
+        page.name = .Some(name.clone())
+        d.underlays.insert(h,move page)
+        d.underlay_list.push(h)
+    }
+}
+
+pub fn DgReading.linetype(mut d: DgReading, e: DgEntryRecord, mut marks: Vec<DgMark>) {
+    let r = e.rec
+    let name = r.s("name")
+    d.linetype_names.insert(e.handle,name.clone())
+    let files = r.list("shxFiles")
+    let area: Vec<u8> = if r.get("textArea") is .Some(v) { v.bytes.clone() } else { [] }
+    let pattern: Vec<str> = []
+    let complex = false
+    let dashes = r.list("dashes")
+    for k in 0..dashes.len() {
+        let dash = dashes[k]
+        let flags = dash.flags("elementFlags")
+        if flags != 0 { complex = true }
+        // A dash whose length is not finite is missing from the pattern.
+        let length = dash.n("length")
+        let text = ""
+        if (flags & 2) != 0 { text = d.dash_text(area,dash.n("glyphNumber")) }
+        if !length.is_finite() { continue }
+        pattern.push(dx_number(length))
+        if (flags & 6) == 0 { continue }
+        let style: Option<u64> = if k < files.len() { dg_absolute(files[k],e.handle) } else { .None }
+        marks.push(DgMark { linetype:d.linetypes.len(),after:pattern.len()-1,dash:dash.clone(),style,text:move text })
+    }
+    let o = DxJson {}
+    o.text("handle",dg_hex(e.handle))
+    o.text("name",name)
+    if r.has("description") { o.text("description",dw_held(r.s("description"))) }
+    o.array("pattern",pattern)
+    o.flag("complex",complex)
+    d.linetypes.push(move o)
+}
+
+// A text runs from its shape number, in 16-bit units, to a 16-bit 0, and
+// before 2007 in bytes to a 0 byte.
+priv fn DgReading.dash_text(mut d: DgReading, area: [u8], from: f64) -> str {
+    let n = area.len()
+    if d.decoder.version < 21 {
+        if !(from >= 0.0 && from < n.to_f64()) { d.malformed.add("LTYPE whose text is outside its text area") }
+        if from < 0.0 { return "" }
+        let start = std.num.min(from.to_u64(),n)
+        let end = start
+        while end < n && area[end] != 0 { end += 1 }
+        return d.decoder.held_text(area[start..end])
+    }
+    if from < 0.0 || 2.0*from >= n.to_f64() { return "" }
+    let start = 2*from.to_u64()
+    let end = start
+    while end+1 < n && std.bytes.load_u16_le(area,end) != 0 { end += 2 }
+    dg_utf16(area[start..end])
+}
+
+priv fn DgReading.linetype_marks(mut d: DgReading, marks: [DgMark], styles: std.BTreeMap<u64,DgStyle>) {
+    let k: u64 = 0
+    while k < marks.len() {
+        let at = marks[k].linetype
+        let list: Vec<str> = []
+        while k < marks.len() && marks[k].linetype == at {
+            if dg_mark(marks[k],styles) is .Some(json) { list.push(move json) }
+            k += 1
+        }
+        if !list.is_empty() { d.linetypes[at].array("marks",list) }
+    }
+}
+
+// A mark whose numbers are not finite, or whose style is not found, is left out.
+priv fn dg_mark(m: DgMark, styles: std.BTreeMap<u64,DgStyle>) -> Option<str> {
+    let style = styles.get_view(m.style ?? return .None) ?? return .None
+    let size = m.dash.n("scale")
+    let (x,y) = (m.dash.n("offsetX"),m.dash.n("offsetY"))
+    let turn = dw_degrees(m.dash.n("rotation"))
+    if !size.is_finite() || !x.is_finite() || !y.is_finite() || !turn.is_finite() { return .None }
+    let flags = m.dash.flags("elementFlags")
+    let o = DxJson {}
+    o.num("after",m.after.to_f64())
+    if turn != 0.0 { o.num("rotation",turn) }
+    if (flags & 1) != 0 { o.text("orient","absolute") } else if (flags & 8) != 0 { o.text("orient","upright") }
+    if x != 0.0 || y != 0.0 { o.put("offset",dx_xy(x,y)) }
+    if (flags & 2) != 0 {
+        o.text("text",m.text)
+        o.text("style",style.name)
+        o.num("height",size*(if style.height.is_finite() && style.height > 0.0 { style.height } else { 1.0 }))
+    } else {
+        o.num("glyph",(m.dash.flags("glyphNumber") & 65535).to_f64())
+        o.text("file",style.font)
+        o.num("scale",size)
+    }
+    .Some(o.json())
+}
+
+pub fn DgReading.linetype_name(d: DgReading, h: u64) -> str { d.linetype_names.get_cloned(h) ?? dg_hex(h) }
+
+pub fn DgReading.layer(mut d: DgReading, e: DgEntryRecord) {
+    let r = e.rec
+    let name = r.s("name")
+    d.layer_names.insert(e.handle,name.clone())
+    let bits = r.flags("values")
+    let rgb = dw_cmc_bits(r,"color") ?? 0
+    let o = DxJson {}
+    o.text("handle",dg_hex(e.handle))
+    o.text("name",name)
+    if rgb >> 24 == 0xc2 {
+        o.num("color",dw_nearest(rgb))
+        o.num("trueColor",(rgb & 0xffffff).to_f64())
+    } else if rgb >> 24 == 0xc3 { o.num("color",(rgb & 255).to_f64()) }
+    if r.target("linetype",e.handle) is .Some(h) { o.text("linetype",d.linetype_name(h)) }
+    o.num("lineweight",dw_weight((bits >> 5) & 31))
+    o.flag("on",(bits & 2) == 0)
+    o.flag("frozen",(bits & 1) != 0)
+    o.flag("locked",(bits & 8) != 0)
+    o.flag("plot",(bits & 16) != 0)
+    o.flag("xref",(r.flags("xrefIndexPlus1") & 256) != 0 || name.contains("|"))
+    d.layers.push(o.json())
+}
+
+// The 32 bits of a color, where the record holds one.
+priv fn dw_cmc_bits(r: DgValue, key: str) -> Option<u64> {
+    let v = r.get(key) ?? return .None
+    .Some(v.y.to_u64())
+}
+
+priv fn dg_put_number(mut o: DxJson, key: str, x: f64) { if x.is_finite() { o.num(key,x) } }
+
+pub fn DgReading.text_style(mut d: DgReading, e: DgEntryRecord, mut styles: std.BTreeMap<u64,DgStyle>) fails { DrawingError } {
+    let r = e.rec
+    let name = r.s("name")
+    let font = r.s("fontName")
+    let shapes = r.is("shxFile",1.0)
+    styles.insert(e.handle,DgStyle { name:name.clone(),font:font.clone(),height:r.n("fixedHeight") })
+    // A linetype can use an unnamed shape file's style, which no text does.
+    if shapes && (name.is_empty() || std.text.upper(name) == "SHAPE|REF") { return }
+    d.style_names.insert(e.handle,name.clone())
+    let key = std.text.upper(name)
+    if !d.styles_by_name.contains(key) { d.styles_by_name.insert(move key,e.handle) }
+    let o = DxJson {}
+    o.text("handle",dg_hex(e.handle))
+    o.text("name",name)
+    o.text("font",font)
+    o.optional("bigFont",r.s("bigFontName"))
+    for set in d.extended(r,"ACAD")? { if set.code == 0 { o.optional("family",set.text ?? ""); break } }
+    dg_put_number(mut o,"height",r.n("fixedHeight"))
+    dg_put_number(mut o,"widthFactor",r.n("widthFactor"))
+    dg_put_number(mut o,"oblique",dw_degrees(r.n("oblique")))
+    o.flag("annotative",d.annotative(r)?)
+    o.flag("glyphFile",shapes)
+    d.text_styles.push(o.json())
+}
+
+pub fn DgReading.annotative(mut d: DgReading, r: DgValue) -> bool fails { DrawingError } {
+    let n: u64 = 0
+    for set in d.extended(r,"AcadAnnotative")? {
+        if set.code != 70 { continue }
+        n += 1
+        if n == 2 { return set.x == 1.0 }
+    }
+    false
+}
+
+// A color as group 62 holds an index: 0 ByBlock, 256 ByLayer. None for a true color.
+priv fn dg_color_index(v: DgValue, version: u8) -> Option<f64> {
+    if version < 18 { return .Some(v.x) }
+    let bits = v.y.to_u64()
+    match bits >> 24 { 0xc0 => .Some(256.0), 0xc1 => .Some(0.0), 0xc3 => .Some((bits & 255).to_f64()), 0xc2 => .None, _ => .None }
+}
+
+pub fn DgReading.dimension_style(mut d: DgReading, e: DgEntryRecord) fails { DrawingError } {
+    let r = e.rec
+    let own = e.handle
+    let name = r.s("name")
+    d.dimstyle_names.insert(own,name.clone())
+    let size = r.n("DIMASZ",std.f64.NAN)
+    let scale = r.n("DIMSCALE",std.f64.NAN)
+    if size.is_finite() { d.hooks.insert(own,size*(if scale.is_finite() && scale > 0.0 { scale } else { 1.0 })) }
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    o.text("name",name)
+    o.flag("annotative",d.annotative(r)?)
+    for (key,field) in [("scale","DIMSCALE"),("textHeight","DIMTXT"),("arrowSize","DIMASZ"),("lengthUnits","DIMLUNIT"),
+        ("precision","DIMDEC"),("lengthFactor","DIMLFAC"),("textVertical","DIMTAD"),("textInside","DIMTIX"),
+        ("textMove","DIMTMOVE"),("fitOrder","DIMATFIT"),("textJustification","DIMJUST"),("suppressOutsideLines","DIMSOXD"),
+        ("fraction","DIMFRAC"),("fractionScale","DIMTFAC"),("dimensionLineweight","DIMLWD"),("extensionLineweight","DIMLWE"),
+        ("extensionOffset","DIMEXO"),("extensionBeyond","DIMEXE"),("textGap","DIMGAP"),("lineExtension","DIMDLE"),
+        ("zeros","DIMZIN"),("textLevelInside","DIMTIH"),("textLevelOutside","DIMTOH"),("lineInside","DIMTOFL"),
+        ("rounding","DIMRND"),("alternateUnits","DIMALT"),("tolerances","DIMTOL"),("limits","DIMLIM"),("tickSize","DIMTSZ"),
+        ("separateArrows","DIMSAH")] {
+        if r.has(field) { dg_put_number(mut o,key,r.n(field)) }
+    }
+    o.optional("suffix",r.s("DIMPOST"))
+    let fill = r.n("DIMTFILL")
+    if fill != 0.0 && r.has("DIMTFILL") { dg_put_number(mut o,"textFill",fill) }
+    if fill == 2.0 { o.num("textFillColor",dw_mask(dw_cmc_bits(r,"DIMTFILLCLR") ?? 0)) }
+    if r.get("DIMCLRD") is .Some(v) { if dg_color_index(v,d.decoder.version) is .Some(n) { o.num("lineColor",n) } }
+    let line = r.target("DIMLTYPE",own)
+    if line.is_none() { line = d.dimension_linetype(r)? }
+    d.dimension_drafts.push(DgDraft { json:move o,text:r.target("DIMTXSTY",own),blocks:[
+        ("arrowheadBlock",r.target("DIMBLK",own)),("firstArrowheadBlock",r.target("DIMBLK1",own)),
+        ("secondArrowheadBlock",r.target("DIMBLK2",own))],line })
+}
+
+// Before 2007 a style holds no linetype of its dimension line, whose handle
+// follows the code 380 in extended data.
+priv fn DgReading.dimension_linetype(mut d: DgReading, r: DgValue) -> Option<u64> fails { DrawingError } {
+    if d.decoder.version >= 21 { return .None }
+    let sets = d.extended(r,"ACAD_DSTYLE_DIM_LINETYPE")?
+    for k in 0..sets.len() {
+        if sets[k].code != 70 || sets[k].x != 380.0 { continue }
+        if k+1 == sets.len() || sets[k+1].code != 5 || sets[k+1].text.is_some() || sets[k+1].h == 0 { return .None }
+        return .Some(sets[k+1].h)
+    }
+    .None
+}
+
+// The styles' JSON, once every record they name is read.
+pub fn DgReading.name_styles(mut d: DgReading) {
+    let leaders = std.mem.replace(mut d.leader_drafts,[])
+    for draft in leaders { d.leader_styles.push(d.style_json(draft)) }
+    let dimensions = std.mem.replace(mut d.dimension_drafts,[])
+    for draft in dimensions { d.dimension_styles.push(d.style_json(draft)) }
+}
+
+priv fn DgReading.style_json(d: DgReading, draft: DgDraft) -> str {
+    let o = DxJson { fields:draft.json.fields.clone() }
+    if draft.text is .Some(h) { if d.style_names.get_cloned(h) is .Some(name) { o.text("textStyle",name) } }
+    for (key,h) in draft.blocks { if h is .Some(at) { o.optional(key,d.block_names.get_cloned(at) ?? "") } }
+    if draft.line is .Some(h) { if d.linetype_names.get_cloned(h) is .Some(name) { o.text("lineLinetype",name) } }
+    o.json()
+}
+
+priv fn DgReading.read_leader_styles(mut d: DgReading) fails { DrawingError } {
+    for (name,h) in d.named("ACAD_MLEADERSTYLE")? {
+        if d.leader_names.contains(h) { continue }
+        d.leader_names.insert(h,name.clone())
+        let i = d.index(.Some(h)) ?? continue
+        if d.kind(i) != "MLEADERSTYLE" { continue }
+        let r = d.decode(.Some(i))? ?? continue
+        let o = DxJson {}
+        o.text("handle",dg_hex(h))
+        o.text("name",name)
+        o.num("textHeight",r.num("textHeight",0.18))
+        o.num("arrowSize",r.num("arrowSize",0.18))
+        o.num("landing",r.num("doglegLength",0.36))
+        o.num("gap",r.num("landingGap",0.09))
+        o.num("scale",r.num("scale",1.0))
+        o.num("attachment",r.num("leftAttachment",1.0))
+        o.flag("frame",r.num("textFrame") != 0.0)
+        o.num("direction",r.num("attachmentDirection"))
+        o.text("shaft",dw_shaft(r.num("leaderType",1.0)))
+        o.flag("dogleg",r.num("doglegEnabled") == 1.0)
+        d.leader_drafts.push(DgDraft { json:move o,text:r.target("textStyle",h),blocks:[("arrowheadBlock",r.target("arrowhead",h))] })
+    }
+}
+
+pub fn DgReading.style_name(d: DgReading, h: Option<u64>) -> str {
+    d.style_names.get_cloned(h ?? return "Standard") ?? "Standard"
+}
+
+// Margins come from the table's own cell style, and the title's, the header's
+// and the data's by their numbers.
+priv fn DgReading.read_table_styles(mut d: DgReading) fails { DrawingError } {
+    for (name,h) in d.named("ACAD_TABLESTYLE")? {
+        let i = d.index(.Some(h)) ?? continue
+        if d.seen[i] || d.kind(i) != "TABLESTYLE" { continue }
+        let r = d.decode(.Some(i))? ?? continue
+        if dg_broken(r) {
+            d.malformed.add("TABLESTYLE with a number that is not finite")
+            d.lose(i)
+            continue
+        }
+        d.table_names.insert(h,name.clone())
+        let o = DxJson {}
+        o.text("handle",dg_hex(h))
+        o.text("name",name)
+        if r.has("rows") {
+            o.num("horizontalMargin",r.num("horizontalMargin"))
+            o.num("verticalMargin",r.num("verticalMargin"))
+            let rows = r.list("rows")
+            for (key,at) in [("title",1u64),("header",2),("data",0)] {
+                let none = DgValue {}
+                o.put(key,d.row_style(if at < rows.len() { rows[at] } else { none },h,true))
+            }
+            d.old_styles.insert(h,move r)
+        } else {
+            let margins: Vec<f64> = []
+            if r.get("table") is .Some(t) { if t.get("style") is .Some(s) { for v in s.list("margins") { margins.push(v.x) } } }
+            // A style that stores no margins has the leading CAD app's own.
+            o.num("horizontalMargin",margins.get(1) ?? 0.06)
+            o.num("verticalMargin",margins.get(0) ?? 0.06)
+            for (key,id) in [("title",1.0f64),("header",2.0),("data",3.0)] {
+                let style = DgValue {}
+                for s in r.list("styles") { if s.is("id",id) { if s.get("style") is .Some(v) { style = v.to_owned() }; break } }
+                o.put(key,d.row_style(style,h,false))
+            }
+        }
+        d.table_styles.push(o.json())
+    }
+}
+
+priv fn DgReading.row_style(d: DgReading, r: DgValue, own: u64, old: bool) -> str {
+    let none = DgValue {}
+    if !old { if r.get("format") is .Some(held) { return d.row_json(r,held,own,false) } }
+    d.row_json(r,if old { r } else { none },own,old)
+}
+
+priv fn DgReading.row_json(d: DgReading, r: DgValue, format: DgValue, own: u64, old: bool) -> str {
+    let o = DxJson {}
+    o.text("textStyle",d.style_name(format.target("textStyle",own)))
+    o.num("textHeight",format.num("textHeight"))
+    o.num("alignment",format.num("alignment",1.0))
+    o.num("color",dw_mask(dw_cmc_bits(format,if old { "textColor" } else { "color" }) ?? 0xc1000000))
+    if old {
+        if r.is("filled",1.0) { o.num("fill",dw_mask(dw_cmc_bits(r,"fillColor") ?? 0xc1000000)) }
+    } else {
+        let fill = dw_cmc_bits(r,"background") ?? 0xc8000000
+        if fill >> 24 != 0xc8 { o.num("fill",dw_mask(fill)) }
+    }
+    let borders = r.list("borders")
+    o.num("lineweight",if borders.is_empty() { -2.0 } else { borders[0].num("lineweight",-2.0) })
+    o.json()
+}
+
+// An image definition, decoded once: its index in `images`.
+pub fn DgReading.image(mut d: DgReading, h: Option<u64>) -> Option<u64> fails { DrawingError } {
+    let h = h ?? return .None
+    if d.image_at.get_cloned(h) is .Some(i) { return .Some(i) }
+    let i = d.index(.Some(h)) ?? return .None
+    if d.seen[i] || d.kind(i) != "IMAGEDEF" { return .None }
+    let r = d.decode(.Some(i))? ?? return .None
+    if dg_broken(r) {
+        d.malformed.add("IMAGEDEF with a number that is not finite")
+        d.lose(i)
+        return .None
+    }
+    d.image_at.insert(h,d.images.len())
+    d.images.push(DgImage { handle:h,path:r.s("path"),pixels:r.at("pixels"),loaded:r.is("loaded",1.0) })
+    .Some(d.images.len()-1)
+}
+
+// Reads a PDF definition once. False for a handle that is none that reads.
+pub fn DgReading.underlay(mut d: DgReading, h: Option<u64>) -> bool fails { DrawingError } {
+    let h = h ?? return false
+    if d.underlays.contains(h) { return true }
+    let i = d.index(.Some(h)) ?? return false
+    if d.seen[i] || d.kind(i) != "PDFDEFINITION" { return false }
+    let r = d.decode(.Some(i))? ?? return false
+    d.underlays.insert(h,DgUnderlay { path:r.s("path"),page:r.s("page") })
+    true
+}
+
+// A color of a book, decoded once: the record of its true color and names.
+pub fn DgReading.read_book(mut d: DgReading, h: u64) fails { DrawingError } {
+    if d.books.contains(h) { return }
+    let found: Option<DgBook> = .None
+    if d.index(.Some(h)) is .Some(i) {
+        if d.kind(i) == "DBCOLOR" {
+            if d.decode(.Some(i))? is .Some(r) {
+                if r.get("color") is .Some(c) {
+                    let bits = c.y.to_u64()
+                    if bits >> 24 == 0xc2 { found = .Some(DgBook { rgb:bits & 0xffffff,book:c.s("book"),name:c.text.clone() }) }
+                }
+            }
+            if found.is_none() { d.lose(i) }
+        }
+    }
+    d.books.insert(h,move found)
+}
+
+// The view of a `*Active` viewport, from its center, target and twist.
+priv fn dg_active_view(r: DgValue) -> Option<str> {
+    let height = r.n("viewHeight")
+    let width = r.n("viewWidth")
+    let c = r.get("viewCenter") ?? return .None
+    let at = r.get("viewTarget") ?? return .None
+    let t = -dw_degrees(r.n("viewTwist"))*std.f64.PI/180.0
+    let center = dx_xy(at.x+c.x*js_cos(t)-c.y*js_sin(t),at.y+c.x*js_sin(t)+c.y*js_cos(t))
+    if dx_past_doubles(center) || !height.is_finite() || !width.is_finite() { return .None }
+    let o = DxJson {}
+    o.put("center",center)
+    o.num("height",height)
+    o.num("width",width)
+    .Some(o.json())
+}

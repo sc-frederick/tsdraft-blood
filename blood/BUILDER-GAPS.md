@@ -5,8 +5,9 @@ the TypeScript `examples/`, `docs/` and README. [BUILDER-STYLE.md](BUILDER-STYLE
 differ.
 
 Every row is closed but for the differences listed under it. `ok` means the same options, the same rules
-and the same words in a refusal. Each method has a Blood test: `library_check` replays the calls that
-TypeScript's own tests make, as `reference/library-tests` recorded them, and `builder*tests.blood` holds the rest.
+and the same words in a refusal. Each call is in a test that `blood test` runs, most with the
+output or the message that TypeScript gives. `library_check` also replays the calls that TypeScript's own tests make, as
+`reference/library-tests` recorded them.
 
 ## DrawingBuilder
 
@@ -42,7 +43,10 @@ TypeScript's own tests make, as `reference/library-tests` recorded them, and `bu
 
 The location is a number the compiler passes in for a parameter's default, `std.dbg_site()`. Only the compiler's
 own message can turn it into a file and line, in a build with `--dev` or `--symbols`, so a plain `--release` program
-reports the message alone. COST
+reports the message alone.
+In Boat, building the permit set of 15 sheets took a median of 12.2 ms before this work and 14.2 ms after, for the
+same bytes. Taking the locations out changed no time that could be measured, and 124 KB of a 7.8 MB program. The rest
+of the 2 ms is the added options and checks. Memory went from 13.9 to 14.4 MB.
 
 ## Other exports a drawing file uses
 
@@ -66,7 +70,9 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Against the recorded calls of TypeScript's tests, REPLAY
+Of TypeScript's 661 recorded tests, 530 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
+have other words, 11 are missing, 2 are false, and 18 results differ or can't be written. The rows below explain all 37.
+Most of the other failures are functions the replay doesn't call yet.
 
 | Difference | Why |
 | --- | --- |
@@ -77,7 +83,11 @@ Against the recorded calls of TypeScript's tests, REPLAY
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
 | Two dimensions with coordinates past 1e90 are refused in other words | The checker's own range is smaller |
 | A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
-| Unknown options and wrong types have no refusal | The compiler refuses them, at their line |
+| Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
+| An edit can't be drawn to a standard: no view, role or pen in one (4 calls) | `EditOptions` takes no standard. This is left, with the edit SDK of the reading track |
+| A layer of the file given other properties by an addition isn't refused | Left, as above. The replay doesn't reach it |
+| `createDrawing({ linetypes })`, and the 6 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
+| 2 calls on a read that the test changed by hand | The replay can't make them. The rule has a test of its own |
 
 ## From writing the examples (track 7)
 

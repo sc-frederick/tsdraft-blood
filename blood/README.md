@@ -112,8 +112,9 @@ dist/author catalog | dist/tsdraft shape -
 ```
 
 `shape` checks the fields and types of R12 and R2018 drawing JSON. It skips
-drawing rules such as whether a layer exists or a dimension fits. The builder
-takes resolved styles and view references. `check` applies the drawing rules.
+drawing rules such as whether a layer exists or a dimension fits. `check` applies them.
+The builder refuses a call that breaks a rule, in TypeScript's words, and names its line in a
+`--dev` build. [builder.md](builder.md) lists its calls and [BUILDER-GAPS.md](BUILDER-GAPS.md) what differs.
 `lint` prints the diagnostics as JSON and exits with status 1 for an error.
 The [standalone R2018 writer](cad-dxf.blood) checks the same rules before
 emitting DXF. Unsupported rules and entities stop the command before output.
