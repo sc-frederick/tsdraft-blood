@@ -131,7 +131,9 @@ The installed command is timed too, with a new process each time: `render` and
 `render --pdf --dxf` of the permit set on Wasm, median of 5. The first has no PNG
 renderer, which takes most of a render and as long in each package. These limits
 are never over 1, whatever the CI runs gave: the command must not be slower than
-the published one.
+the published one. They catch a clear slowdown, not a small one: loading the whole
+library in each process again adds 7 to 19%, and would pass. Without the optional
+`@resvg/resvg-js`, the script says that it skips the second.
 
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.

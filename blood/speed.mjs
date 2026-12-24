@@ -9,6 +9,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   globSync,
   mkdirSync,
   mkdtempSync,
@@ -41,6 +42,9 @@ const commands = {
 };
 
 const commandRounds = 5;
+
+// The commands that this machine can't run.
+const skipped = [];
 
 // Room over the highest ratio of a few CI runs before a job fails. The same
 // code has differed by 12% from one CI run to another.
@@ -89,9 +93,17 @@ export const call = lazyCaller(() => nativeEngine((call) => call));
     install(join(folder, project), "wasm", join(folder, "wasm/package"));
   }
 
-  const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
+  const renderer = join(root, "node_modules/@resvg/resvg-js");
+
+  if (!existsSync(renderer)) {
+    skipped.push(...Object.keys(commands).filter((name) => commands[name].project === "pngs"));
+    console.log(`Skipping ${skipped.join(", ")}: the optional @resvg/resvg-js isn't installed.`);
+
+    return;
+  }
+
   mkdirSync(join(folder, "pngs/node_modules/@resvg"), { recursive: true });
-  symlinkSync(renderer, join(folder, "pngs/node_modules/@resvg/resvg-js"));
+  symlinkSync(realpathSync(renderer), join(folder, "pngs/node_modules/@resvg/resvg-js"));
 }
 
 // The command finds the library and the PNG renderer in a node_modules, as npm puts them. It hands
@@ -137,7 +149,7 @@ function measureCommands(folder, only) {
   const results = {};
 
   for (const name of Object.keys(commands)) {
-    if (only.length && !only.includes(name)) continue;
+    if (skipped.includes(name) || (only.length && !only.includes(name))) continue;
     const times = { published: [], wasm: [] };
 
     for (let round = 0; round <= commandRounds; round++) {
@@ -215,7 +227,9 @@ async function check() {
     save(result, first);
 
     for (const engine of engines) {
-      const unknown = Object.keys(limits[engine]).filter((name) => !first[name]);
+      const unknown = Object.keys(limits[engine]).filter(
+        (name) => !first[name] && !skipped.includes(name),
+      );
 
       if (unknown.length) throw new Error("No such job: " + unknown.join(", "));
     }
