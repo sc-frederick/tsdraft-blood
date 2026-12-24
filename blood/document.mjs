@@ -32,11 +32,13 @@ const unlone = (text) =>
     String.fromCharCode(c.codePointAt(0) - 0x102000),
   );
 
-// Whether a font map runs code of the caller for a file.
+// Whether a font map runs code of the caller for a file, or a file's bytes are gone.
 const loads = (fonts) =>
   fonts !== undefined &&
   (isProxy?.(fonts) ||
-    Object.values(Object.getOwnPropertyDescriptors(fonts)).some(({ get }) => get));
+    Object.values(Object.getOwnPropertyDescriptors(fonts)).some(
+      ({ get, value }) => get || (value instanceof Uint8Array && value.buffer.detached),
+    ));
 
 // The host's part in a file: its compressor and its listener. They run once
 // Blood has drawn every sheet, in the order TypeScript calls them.
@@ -175,11 +177,7 @@ export function plotAPI(call) {
     const events = compress || host.missing !== undefined;
     let pages = [];
 
-    for (const svg of pictures) {
-      // What is no string is read as one, but for this first look at it.
-      if (host.fonts) svg.includes("<text");
-      pages.push(`${svg}`);
-    }
+    for (const svg of pictures) pages.push(`${svg}`);
 
     const given = pages;
     let title = host.title;

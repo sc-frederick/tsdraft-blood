@@ -767,7 +767,8 @@ gives the bytes or the error of `src/pdf.ts` for any picture. A `deflate` or
 TypeScript plots a set of more than 256 MiB, before compression, of SVG and
 fonts, page content, decoded photos or finished file, so Blood's copies stay
 within Wasm's memory. It also plots with a font map that has getters or is a
-proxy, since it asks only for the fonts the sheets name.
+proxy, since it asks only for the fonts the sheets name. Only Node can tell a
+proxy from a plain map, so in a browser a proxy is asked for every font it lists.
 `draft.toPDF` draws and plots in one call as well. A drawing that JSON can't
 carry, or that has an error, is drawn by TypeScript's `toSVG` and plotted from
 those pictures.

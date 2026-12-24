@@ -257,6 +257,12 @@ function checkCalls(engine, [plain, , every]) {
     () => [[every], { fonts: { Arial: "file" } }],
     () => [[every], { fonts: { Arial: new Uint8Array(3) } }],
     () => [[every], { fonts: { Arial: file.slice(0, 5000) } }],
+    () => {
+      const gone = file.slice();
+      structuredClone(gone, { transfer: [gone.buffer] });
+
+      return [[every], { fonts: { Arial: gone } }];
+    },
     () => [[every], { fonts: { Arial: file, "": file, "\ud800": file } }],
     () => [[plain, every], { fonts: { "Courier New Bold": font }, deflate: deflateSync }],
     () => [[plain.replaceAll("Arial", "\ud800")], { fonts: { "\ud800": file } }],
@@ -314,6 +320,7 @@ function checkFaults(engine, [, , every]) {
     [link, link.replace("<rect ", '<rect data-paper-sheet="" ')],
     ['stroke-width="1"', 'stroke-width="1e15"'],
     ['fill="none">', 'fill="none" stroke-width="1e15">'],
+    ["rotate(30 1 0)", "skewX(450)"],
   ];
 
   for (const [from, to] of faults) {
@@ -323,24 +330,30 @@ function checkFaults(engine, [, , every]) {
     assert.ok(found.same, JSON.stringify({ from: String(from), to: String(to), ...found }));
   }
 
-  // Names that nest, and attributes no reader uses, take time in proportion to their length.
-  const name = "L".repeat(200_000);
+  // Long names that lines keep coming back to, and attributes no reader uses, take time in
+  // proportion to their length. The wide space has the second reader take the picture.
+  const layer = (end) => "L".repeat(1_000_000) + end;
   const line = '<path d="M 0 0 L 1 1" stroke="#000000"/>';
+  const other = line.replace("/>", ' data-layer="A"/>');
+  const head = every.slice(0, every.indexOf(">") + 1);
+  const layered = (name, count) => `<g data-layer="${name}">${(line + other).repeat(count)}</g>`;
   const notes = Array.from({ length: 40_000 }, (_, i) => ` data-n${i}=""`).join("");
 
-  for (const body of [
-    `<g data-layer="${name}">${line.repeat(4_000)}</g>`,
-    `<g${notes}>${line}</g>`,
-    `<g${notes}><x/></g>`,
+  for (const [label, ...bodies] of [
+    ["long names", ...["B", "C"].map((end) => layered(layer(end), 4_000))],
+    ["attributes", `<g${notes}>${line}</g>`],
   ]) {
-    const picture = every.slice(0, every.indexOf(">") + 1) + body + "</svg>";
+    const pictures = bodies.map((body) => `${head}\u2003${body}</svg>`);
     const start = performance.now();
-    engine.svgToPDF([picture.replace("<x/>", line)]);
+    engine.svgToPDF(pictures);
     const spent = performance.now() - start;
-    const found = samePicture(engine, [picture]);
-    assert.ok(found.same, found.want);
-    assert.ok(spent < 2_000, `${Math.round(spent)} ms for ${body.slice(0, 20)}`);
+    const found = samePicture(engine, pictures);
+    assert.ok(found.same && !found.refused, found.want);
+    assert.ok(spent < 2_000, `${Math.round(spent)} ms for ${label}`);
   }
+
+  const refused = samePicture(engine, [`${head}<g${notes}><x/></g></svg>`]);
+  assert.ok(refused.same && refused.refused, refused.want);
 
   // A sheet that can't be drawn ends the file where TypeScript ends it.
   const d = createDrawing({ units: "in" });
