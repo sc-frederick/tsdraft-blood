@@ -258,9 +258,9 @@ notes="$tmp/notes.md"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$api_sigs_name" "$api_sigs_sha"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$sums_name" "$combined_digest"
   if [ "$include_windows" = true ]; then
-    printf '\n*(Windows x86_64 is experimental in 0.x and was staged from a verified `.github/workflows/windows.yml` cold-bootstrap run at this commit.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was built and verified via `.github/workflows/windows.yml` cold-bootstrap in this release run.)*\n'
   else
-    printf '\n*(Windows x86_64 is experimental in 0.x and is not included in this release; under immutable releases, pass `include_windows=true` with a verified `.github/workflows/windows.yml` `windows_artifact_run` before publishing.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was omitted from this release via `include_windows=false`.)*\n'
   fi
 } > "$notes"
 
@@ -274,14 +274,7 @@ esac
 [ "${notes_tail%x}" != $'\n\n' ] || die "Release notes $notes end with a doubled newline."
 body_sha=$(sha256_of "$notes")
 
-title_platforms="macOS arm64 + Linux x86-64"
-if [ "$include_linux_arm64" = true ]; then
-  title_platforms="$title_platforms + Linux arm64"
-fi
-if [ "$include_windows" = true ]; then
-  title_platforms="$title_platforms + experimental Windows x86-64"
-fi
-release_title="Blood $version ($title_platforms)"
+release_title="$tag"
 
 expected_assets=$(jq -cn \
   --arg ln "$linux_name" --argjson ls "$linux_size" --arg ld "sha256:$linux_sha" \

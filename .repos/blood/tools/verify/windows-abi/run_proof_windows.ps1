@@ -98,20 +98,19 @@ function Find-MsvcAndSdk {
     $msvcBaseCandidates = @()
     $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
-        $vsInstalls = & $vswhere -latest -products * -requires $VsReq -property installationPath 2>$null
+        $vsInstalls = & $vswhere -latest -prerelease -products * -requires $VsReq -property installationPath 2>$null
         foreach ($inst in $vsInstalls) {
             if (-not [string]::IsNullOrWhiteSpace($inst)) {
                 $msvcBaseCandidates += (Join-Path $inst "VC\Tools\MSVC")
             }
         }
     }
-    $msvcBaseCandidates += @(
-        "C:\Program Files\Microsoft Visual Studio\2026\BuildTools\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
-    )
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("Enterprise", "Professional", "Community", "Insiders", "BuildTools")) {
+            $msvcBaseCandidates += "C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\MSVC"
+        }
+        $msvcBaseCandidates += "C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\MSVC"
+    }
     $msvcDir = $null
     foreach ($cand in $msvcBaseCandidates) {
         if (Test-Path $cand) {
@@ -231,7 +230,7 @@ function Assert-TrapResult {
     if (-not ($Res.StderrText.Contains("bounds_check") -or $Res.StderrText.Contains("blood trap"))) {
         throw "$Label expected Blood trap message on stderr, got: $($Res.StderrText)"
     }
-    $btFrames = [regex]::Matches($Res.StderrText, "(?m)^\s+#\d+\s+0x[0-9a-fA-F]+")
+    $btFrames = [regex]::Matches($Res.StderrText, '(?m)^[ \t]+#\d+[ \t]+(?:0x[0-9a-fA-F]+|\S(?:.*\S)?(?: \+ |\+)0x[0-9a-fA-F]+ \(0x[0-9a-fA-F]+\))\r?$')
     if (-not $Res.StderrText.Contains("backtrace:") -or $btFrames.Count -lt 1) {
         throw "$Label expected RtlCaptureStackBackTrace frames on stderr, got: $($Res.StderrText)"
     }
@@ -388,7 +387,7 @@ $scrubEnv["BLOOD_RT_NOCACHE"] = "1"
 Invoke-StressPass -Label "exe.scrub_nocache" -FilePath $exePath -Env $scrubEnv -PassMarker "WIN_M1_EXE_ALL_PASS" -Iters $StressIters -ForbidCr
 
 Write-Host "==> [EXE 4/4] Trap subprocess (--trigger-trap -> exit 101, SEH backtrace, < ${TrapMaxMs} ms, no WerFault)"
-$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap")
+$trapRes = Invoke-RawProcess -FilePath $exePath -Arguments @("--trigger-trap") -Env @{ BLOOD_BACKTRACE = "1" }
 Assert-TrapResult -Label "exe.trap_no_werfault" -Res $trapRes -MaxMs $TrapMaxMs
 }
 

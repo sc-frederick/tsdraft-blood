@@ -1,4 +1,4 @@
-# `image` — RGBA8 in Blood
+# image
 
 `image.decode` returns tightly packed **straight** RGBA, left to right and top to bottom.
 A pixel occupies four bytes, including the RGB behind zero alpha. No EXIF rotation,
@@ -41,6 +41,10 @@ samples to the tRNS key, then strip the low byte of 16-bit samples.
 16-bit grayscale saturates at 255 and transparency compares converted bytes.
 For example, gray16 samples 2 and 258 with key 258 yield gray/alpha pairs
 (0, 255) and (1, 0) with libpng, (2, 0) and (255, 255) with Pillow.
+
+PNG decoding ignores unused IDAT bytes after the verified zlib checksum.
+An index outside the palette produces an opaque black pixel. A missing or
+malformed palette in an indexed image still fails with `Malformed`.
 
 `decode` uses libjpeg-turbo's packed saturation and Pillow's nearest-byte
 CMYK rounding. `jpeg_decode(bytes, caps, scale)` follows the scaled ABI:
