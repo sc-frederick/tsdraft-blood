@@ -138,6 +138,13 @@ Only the command's name in a message changed, from `tsdraft-blood` to npm's `tsd
 - `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29
 - `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
 
+Saved library calls that Blood declined, and now answers as TypeScript 0.9.1 does. Each answer was compared
+with TypeScript's: the same bytes for the pictures and PDFs, and the same length for `output`, which gives
+only that:
+
+- `live-render` 264 265 266 267 268 269 270 271 272 273: paragraphs lint refuses, which toSVG and toPDF still draw
+- `output` 163 164: a picture of 14,122,237 bytes, with a list or a drawing that holds nothing in place of its xrefs
+
 ## Removed runs
 
 - `mcp-skills`, `mcp-modules` and `mcp-execute`, all 7 removed: the MCP server has new tools, tested in mcp-tests.blood

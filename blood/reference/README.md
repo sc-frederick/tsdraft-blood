@@ -71,7 +71,7 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood declined 6,095 of the 127,700 calls, 4.8%, and TypeScript is no longer there to answer them.
+Blood declines 6,023 of the 127,700 calls, 4.7%, and TypeScript is no longer there to answer them.
 The [scoreboard](SCOREBOARD.md#calls-blood-declined) says which.
 
 ## Program runs

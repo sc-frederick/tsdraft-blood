@@ -33,7 +33,7 @@ with them. CI doesn't run them, since they need Node and the adapters.
 
 ### Calls Blood declined
 
-Of the 127,700 saved library calls, 121,605 give the saved output. Blood declined the other 6,095, as
+Of the 127,700 saved library calls, 121,677 give the saved output. Blood declined the other 6,023, as
 it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
 declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
 them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
@@ -42,17 +42,17 @@ them. The library's own tests, which the other tracks replay, are the better mea
 | ----- | -------- | -- |
 | `author-api` | 1,227 | 2,841 |
 | `paragraph` | 1,099 | 40,217 |
-| `model` | 830 | 2,165 |
 | `dxf-r2018` | 812 | 1,037 |
+| `model` | 782 | 2,165 |
 | `raster` | 470 | 702 |
 | `dimension-api` | 457 | 3,850 |
 | `object-read` | 358 | 597 |
 | `cli-options` | 245 | 2,307 |
 | `lint-input` | 99 | 496 |
-| `live-render` | 93 | 294 |
+| `live-render` | 71 | 294 |
 | `pdf-pages` | 70 | 88 |
 | `path` | 37 | 65 |
-| 85 others | 298 | 73,041 |
+| 85 others | 296 | 73,041 |
 
 ## Which track has each library test file
 

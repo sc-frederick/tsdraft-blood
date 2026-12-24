@@ -82,7 +82,9 @@ for (const file of files) {
       apart.push(`\`${id}\` ${[...why].map(([w, c]) => `call ${c.join(", ")}: ${reason(w)}`).join(" ")}`);
     }
     if (left.length) partial.push(`${id}: ${left.join(", ")}`);
-    tests.push(`test ${quoted(`${file}: ${title}`)} { provide { std.sys.Host } { library_case("${id}"${calls.length ? `, "${calls.join(",")}"` : ""})? } }`);
+    // Hostile input takes a development build past the 30 s a test gets. The recorded limits hold inside.
+    const long = file === "bounded" ? "@timeout(secs: 300)\n" : "";
+    tests.push(`${long}test ${quoted(`${file}: ${title}`)} { provide { std.sys.Host } { library_case("${id}"${calls.length ? `, "${calls.join(",")}"` : ""})? } }`);
   }
   table.push(row);
   const out = join(blood, `library-${file}_tests.blood`);
