@@ -45,7 +45,22 @@ function run(input, args, reject = false, file = "-") {
 
   checks++;
 
-  return result.stdout;
+  return reject ? result.stderr.toString() : result.stdout;
+}
+
+// The reader refuses with the message TypeScript throws.
+function refuses(input, args, fn) {
+  let message;
+
+  try {
+    fn();
+  } catch (error) {
+    message = error.message;
+  }
+
+  assert.ok(message, "TypeScript accepts " + args.join(" "));
+  const text = run(input, args, true).trim();
+  assert.equal(text, message, args.join(" "));
 }
 
 function compare(actual, expected, label) {
@@ -329,9 +344,15 @@ await checkBatches("dxf", toDXF, readDXF, editDXF);
 
 await checkBatches("dwg", toDWG, readDWG, editDWG);
 
-function revisionSheet(blank) {
+function revisionSheet({
+  blank = true,
+  up = false,
+  layers = { "G-ANNO-REVS": { color: 3 } },
+  clouds = [],
+} = {}) {
   const d = createDrawing({ units: "in" });
-  d.layer("G-ANNO-REVS", { color: 3 });
+
+  for (const [name, options] of Object.entries(layers)) d.layer(name, options);
   d.textStyle({ name: "Tags", font: "romans.shx" });
   d.block("REVDELTA", {}, () => {
     d.polyline(
@@ -353,6 +374,21 @@ function revisionSheet(blank) {
   });
   d.circle([1, 1], 0.5);
   d.text([1, 2], "NOTE", { height: 0.2 });
+
+  for (const layer of clouds) {
+    d.layer(layer, () => {
+      d.cloud(
+        [
+          [4, 4],
+          [7, 4],
+          [7, 6],
+          [4, 6],
+        ],
+        { arc: 0.5 },
+      );
+    });
+  }
+
   d.layout("PLAN", { paper: "ARCH D" }, (s) => {
     s.viewport([2, 2], 9, 12, { center: [0, 0], ratio: 2 });
     s.viewport([12, 3], 9, 12, { center: [0, 0], ratio: 2, twist: 30 });
@@ -363,12 +399,14 @@ function revisionSheet(blank) {
     for (const v of y) d.line([x[0], v], [x.at(-1), v]);
 
     for (const u of x) d.line([u, y[0]], [u, y.at(-1)]);
+
+    if (up) y.reverse();
     [
       ["NO.", "DATE", "DESCRIPTION", "BY"],
       ["1", "10/01/26", "PERMIT", "SF"],
     ].forEach((values, j) => {
       values.forEach((value, i) => {
-        const at = [x[i] + 0.1, y[j + 1] + 0.3];
+        const at = [x[i] + 0.1, Math.min(y[j], y[j + 1]) + 0.3];
 
         if (j === 1 && i === 2) d.paragraph(value, { at, height: 0.15, width: 2 });
         else if (i === 3) d.text(at, value, { height: 0.1, style: "Tags", color: 2 });
@@ -380,12 +418,14 @@ function revisionSheet(blank) {
   return d.build();
 }
 
-for (const [blank, encode, decode] of [
-  [true, toDXF, readDXF],
-  [false, toDXF, readDXF],
-  [true, toDWG, readDWG],
+for (const [options, encode, decode] of [
+  [{}, toDXF, readDXF],
+  [{ blank: false }, toDXF, readDXF],
+  [{}, toDWG, readDWG],
+  [{ up: true }, toDXF, readDXF],
+  [{ up: true, blank: false }, toDXF, readDXF],
 ]) {
-  const input = Buffer.from(encode(revisionSheet(blank)));
+  const input = Buffer.from(encode(revisionSheet(options)));
   const read = await decode(input, { geometry: true });
   const source = { file: "-", name: "revision", sha256: read.sha256 };
   const circle = read.model.entities[0].handle;
@@ -496,14 +536,69 @@ for (const [blank, encode, decode] of [
     e.row(grid, [], { revise: [{ row: 1, cells: [undefined, undefined, "TEXT", undefined] }] }),
   );
 
-  for (const args of [
-    [...command, "title", title, "layout", "PLAN"],
-    [...command, "window", "-", "0", "0", "0", "1"],
-    [...command, "grid", ...where, "grid", ...where],
-    ["row", ...where, "after", "1", "too few"],
-    ["schedule", "Missing", ...where.slice(1)],
+  const missing = ["Missing", ...where.slice(1)];
+
+  const flat = [
+    [0, 0],
+    [0, 1],
+  ];
+
+  for (const [args, draw] of [
+    [
+      ["title", title, "layout", "PLAN"],
+      (r) => (r.row({ titleBlock: title }), r.row({ layout: "PLAN" })),
+    ],
+    [["title", circle], (r) => r.row({ titleBlock: circle })],
+    [["layout", "Missing"], (r) => r.row({ layout: "Missing" })],
+    [["grid", ...where, "grid", ...where], (r) => (r.row({ grid }), r.row({ grid }))],
+    [["grid", ...missing], (r) => r.row({ grid: { ...grid, layout: "Missing" } })],
+    [["window", "-", "0", "0", "0", "1"], (r) => r.cloud({ window: flat }, { model: true })],
+    [["cloud", "-", "DEADBEEF"], (r) => r.cloud(["DEADBEEF"], { model: true })],
+    [["cloud", "-", title], (r) => r.cloud([title], { model: true })],
+    [["cloud", "Missing", circle], (r) => r.cloud([circle], { layout: "Missing" })],
+    [["delta", "Missing", "0", "0"], (r) => r.delta([0, 0], { layout: "Missing" })],
   ])
-    run(input, args, true);
+    refuses(input, [...command, ...args], () =>
+      editDrawing(source, (e) => draw(e.revision(revision))).build(read),
+    );
+
+  // The two word this one differently.
+  run(input, ["row", ...where, "after", "1", "too few"], true);
+  refuses(input, ["schedule", ...missing], () =>
+    readSchedule(read, { ...grid, layout: "Missing" }),
+  );
+}
+
+// Which layer a cloud or a delta goes on when the edit names none.
+for (const [accepted, names, clouds] of [
+  [true, ["REV-1", "REV-2"]],
+  [true, ["CLOUD"], ["CLOUD"]],
+  [false, []],
+  [false, ["SHRUB-REV", "CLOUD"]],
+  [false, ["REV", "A-REV"]],
+  [false, ["REV-1", "REV-3"]],
+  [false, ["REV", "A-REV"], ["REV", "A-REV"]],
+  [false, ["CLOUD-A", "CLOUD-B"], ["CLOUD-A", "CLOUD-B"]],
+  [false, ["CLOUD", "G-ANNO-REVS"], ["CLOUD"]],
+  [false, ["REV-OFF"]],
+]) {
+  const layers = Object.fromEntries(names.map((n) => [n, { frozen: n === "REV-OFF" }]));
+  const input = Buffer.from(toDXF(revisionSheet({ layers, clouds })));
+  const read = await readDXF(input, { geometry: true });
+  const source = { file: "-", name: "revision", sha256: read.sha256 };
+  const circle = read.model.entities[0].handle;
+  const revision = { number: "2", date: "", description: "", by: "" };
+
+  for (const [args, draw] of [
+    [["cloud", "-", circle], (r) => r.cloud([circle], { model: true })],
+    [["delta", "-", "0", "0"], (r) => r.delta([0, 0], { model: true })],
+  ]) {
+    const command = ["revision", "2", "", "", "", ...args];
+    const build = () => editDrawing(source, (e) => draw(e.revision(revision))).build(read);
+
+    if (accepted) assert.deepEqual(json(JSON.parse(run(input, command))), json(build()));
+    else refuses(input, command, build);
+  }
 }
 
 const fixture = resolve(import.meta.dirname, "../test/workshop.dwg");
