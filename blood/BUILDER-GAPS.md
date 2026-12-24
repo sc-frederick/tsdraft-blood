@@ -70,10 +70,9 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of the recorded calls of TypeScript's 661 tests that Blood can replay, 147,168 give the same. In the builder's own calls,
-3 refusals have other words, 10 are missing, none are false, and 23 results differ or can't be written. 283 tests pass
-whole. Most of the others stop at functions that aren't the builder's and that the replay doesn't call yet.
-The rows below, and calls the replay can't make, such as a builder made outside its test, account for all 36.
+Of TypeScript's 661 recorded tests, 531 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
+have other words, 11 are missing, 2 are false, and 18 results differ or can't be written. The rows below explain all 37.
+Most of the other failures are functions the replay doesn't call yet.
 
 | Difference | Why |
 | --- | --- |
@@ -84,7 +83,11 @@ The rows below, and calls the replay can't make, such as a builder made outside 
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
 | Two dimensions with coordinates past 1e90 are refused in other words | The checker's own range is smaller |
 | A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
-| Unknown options and wrong types have no refusal | The compiler refuses them, at their line |
+| Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
+| An edit can't be drawn to a standard: no view, role or pen in one (4 calls) | `EditOptions` takes no standard. This is left, with the edit SDK of the reading track |
+| A layer of the file given other properties by an addition isn't refused | Left, as above. The replay doesn't reach it |
+| `createDrawing({ linetypes })`, and the 6 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
+| 2 calls on a read that the test changed by hand | The replay can't make them. The rule has a test of its own |
 
 ## From writing the examples (track 7)
 

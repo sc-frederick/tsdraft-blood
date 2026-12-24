@@ -1,0 +1,723 @@
+// The blocks and the spaces of a DWG: what each block's record owns, walked in
+// its order, and the entities each keeps.
+namespace tsdraft
+
+priv struct DgBlock { i: u64, handle: u64, name: str, rec: DgValue }
+
+// The handles from `first` to `last` of a chain of the 2000 format, whose
+// entities name their next, or are followed by the next handle.
+pub fn DgReading.chain(mut d: DgReading, first: Option<u64>, last: Option<u64>) -> Vec<u64> fails { DrawingError } {
+    let out: Vec<u64> = []
+    let h = first ?? return out
+    while !d.chained.contains(h) && out.len() < d.doc.kinds.len() {
+        d.chained.insert(h)
+        out.push(h)
+        if last == .Some(h) { break }
+        let i = d.index(.Some(h)) ?? break
+        let entity = d.peek(i,"entity",false)? ?? break
+        if entity.target("nextEntity",h) is .Some(next) { h = next; continue }
+        if entity.num("noLinks") != 1.0 || h+1 >= 1u64 << 54 { break }
+        h += 1
+    }
+    out
+}
+
+// What a record owns: a list, or before 2004 the ends of a chain.
+pub fn DgReading.owned(mut d: DgReading, r: DgValue, own: u64, list: str, first: str, last: str) -> Vec<u64> fails { DrawingError } {
+    if d.decoder.version >= 18 { return r.targets(list,own) }
+    d.chain(r.target(first,own),r.target(last,own))?
+}
+
+// The sort handle of each entity a block's sort table maps, by the entity.
+priv fn DgReading.sort_table(mut d: DgReading, r: DgValue, own: u64) -> Option<std.BTreeMap<u64,u64>> fails { DrawingError } {
+    let i = d.index(d.entry(r.target("xDictionary",own),"ACAD_SORTENTS")?) ?? return .None
+    if d.kind(i) != "SORTENTSTABLE" { return .None }
+    let table = d.decode(.Some(i))? ?? return .None
+    let entities = table.targets("entities",d.doc.handles[i])
+    let sorts = table.list("sortHandles")
+    let out: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for k in 0..std.num.min(entities.len(),sorts.len()) { if !out.contains(entities[k]) { out.insert(entities[k],sorts[k].h) } }
+    .Some(out)
+}
+
+pub fn DgReading.read_blocks(mut d: DgReading) fails { DrawingError } {
+    let blocks: Vec<DgBlock> = []
+    // Every name first, for the inserts that name a block later in the table.
+    let records = d.entries("blockControl",0x30,0x31,[],["modelSpace","paperSpace"])?
+    for e in mut records {
+        let rec = std.mem.replace(mut e.rec,DgValue {})
+        // The record of an anonymous block holds only `*` and its letter, and its BLOCK the whole name.
+        let name = rec.s("name")
+        if d.index(rec.target("blockEntity",e.handle)) is .Some(at) {
+            if d.kind(at) == "BLOCK" {
+                if d.decode(.Some(at))? is .Some(entity) { if !entity.s("name").is_empty() { name = entity.s("name") } }
+            }
+        }
+        if d.index(rec.target("endBlock",e.handle)) is .Some(at) { if d.kind(at) == "ENDBLK" { let _ = d.decode(.Some(at))? } }
+        d.block_names.insert(e.handle,name.clone())
+        blocks.push(DgBlock { i:e.i,handle:e.handle,name:move name,rec:move rec })
+    }
+    for b in blocks { d.read_block(b)? }
+}
+
+priv fn dg_dimension_picture(name: str) -> bool {
+    if name.len() < 2 || name.byte(0) != '*' || (name.byte(1) & 95) != 'D' { return false }
+    for i in 2..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+pub fn DgReading.read_block(mut d: DgReading, b: DgBlock) fails { DrawingError } {
+    let own = b.handle
+    let long = lint_units16(b.name) > DX_NAME
+    if long { d.lose(b.i) }
+    let upper = std.text.upper(b.name)
+    let owned = d.owned(b.rec,own,"ownedEntities","firstEntity","lastEntity")?
+    let sorts = d.sort_table(b.rec,own)?
+    if long {
+        d.malformed.add("BLOCK with a name longer than $DX_NAME characters")
+        d.pass_over(owned)
+        return
+    }
+    if upper == DX_MODEL || upper.starts_with("*PAPER_SPACE") {
+        let s = d.space_of(own)
+        if upper == DX_MODEL && d.model.is_none() { d.model = .Some(s) }
+        if sorts.is_some() && d.places[s].sorts.is_none() { d.places[s].sorts = move sorts }
+        d.walk(own,owned,s,true)?
+        return
+    }
+    if b.rec.is("isXref",1.0) {
+        let o = DxJson {}
+        o.text("handle",dg_hex(own))
+        o.text("name",b.name)
+        o.text("path",b.rec.s("xrefPath"))
+        o.flag("overlay",b.rec.is("isOverlaidXref",1.0))
+        d.xrefs.push(o.json())
+        d.pass_over(owned)
+        return
+    }
+    // A dimension's picture is left out of a read without geometry.
+    if !d.geometry && dg_dimension_picture(b.name) { d.pass_over(owned); return }
+    let info = DxJson {}
+    info.text("handle",dg_hex(own))
+    info.text("name",b.name)
+    info.put("base",b.rec.at("basePoint"))
+    info.flag("anonymous",b.rec.is("anonymous",1.0) || b.name.starts_with("*"))
+    // A dynamic block's state names the dynamic block.
+    for set in d.extended(b.rec,"AcDbBlockRepBTag")? {
+        if set.code != 5 { continue }
+        if set.text.is_none() && set.h != 0 { info.text("stateOf",dg_hex(set.h)) }
+        break
+    }
+    let s = d.stores.len()
+    d.stores.push(DxSpace { name:b.name.clone(),info:move info,block:true,own_room:d.part.own.contains(dg_hex(own)) })
+    d.places.push(DgStore { handle:own,sorts:move sorts })
+    d.blocks.push(s)
+    d.walk(own,owned,s,false)?
+}
+
+priv fn DgReading.space_of(mut d: DgReading, h: u64) -> u64 {
+    if d.spaces.get_cloned(h) is .Some(s) { return s }
+    let s = d.stores.len()
+    d.stores.push(DxSpace {})
+    d.places.push(DgStore { handle:h })
+    d.spaces.insert(h,s)
+    d.space_order.push(s)
+    s
+}
+
+priv fn dg_read_kind(kind: str) -> bool {
+    kind == "PDFREFERENCE" || (kind != "RAY" && kind != "XLINE" && dx_known(kind))
+}
+
+// The entities of a block the model keeps nothing of: those of a kind it does not read are counted.
+priv fn DgReading.pass_over(mut d: DgReading, owned: [u64]) {
+    for h in owned {
+        let i = d.index(.Some(h)) ?? continue
+        if d.seen[i] || d.flagged(i) { continue }
+        d.seen[i] = true
+        let kind = d.kind(i)
+        if !dg_read_kind(kind) { d.unknown.add(kind); d.lose(i) }
+    }
+}
+
+// The entities a block's record lists, in its order, into a space or a block.
+priv fn DgReading.walk(mut d: DgReading, owner: u64, owned: [u64], s: u64, space: bool) fails { DrawingError } {
+    let unreadable = false
+    let paper = space && d.model != .Some(s)
+    for h in owned {
+        let unset = paper && d.places[s].own is .Unset
+        let at = d.index(.Some(h))
+        let i = at ?? { if unset { unreadable = true }; continue }
+        // A paper space's first entity that is not there may have been its own viewport.
+        if d.seen[i] { if unset { unreadable = true }; continue }
+        // A record whose frame does not read names no owner of its own: the list it is in does.
+        if d.doc.owners[i] == 0 { d.doc.owners[i] = owner }
+        if unset {
+            if (d.doc.flags[i] & DG_BROKEN) != 0 { unreadable = true }
+            else if d.kind(i) == "VIEWPORT" { d.places[s].own = if unreadable { .Unknown } else { .Of(d.doc.handles[i]) } }
+        }
+        d.entity(i,s,space)?
+    }
+}
+
+// Whether what the space draws is kept, which a read of a part keeps of some papers alone.
+pub fn DgReading.keeps_space(d: DgReading, s: u64) -> bool { !d.part.active || d.model == .Some(s) || d.papers.contains(d.places[s].handle) }
+
+pub fn DgReading.layer_name(d: DgReading, h: Option<u64>) -> str {
+    let h = h ?? return "0"
+    d.layer_names.get_cloned(h) ?? dg_hex(h)
+}
+
+// One entity of a space or a block.
+priv fn DgReading.entity(mut d: DgReading, i: u64, s: u64, space: bool) fails { DrawingError } {
+    let kind = d.kind(i)
+    let kind_number = d.doc.kinds[i]
+    let own = d.doc.handles[i]
+    // A read of a part first needs the viewports, the blocks an insert may show
+    // and the text fields. The final pass still decodes and checks every record.
+    if d.finding && space && (kind == "LINE" || kind == "LWPOLYLINE" || kind == "HATCH" || kind == "ARC" || kind == "CIRCLE") {
+        d.seen[i] = true
+        return
+    }
+    if !d.doc.is_entity(i) { d.seen[i] = true; d.malformed.add("$kind among a block's entities"); d.lose(i); return }
+    if d.copies.contains(i) { d.seen[i] = true; return }
+    if kind == "ATTRIB" || kind == "VERTEX" || kind == "SEQEND" { d.seen[i] = true; d.malformed.add(kind); d.lose(i); return }
+    // A solid's modeler data is read without its wireframe, and the object
+    // after a frame's corners only where the frame is kept.
+    let solid = dx_solid_kind(kind)
+    let ole = kind_number == 74
+    let layout = d.doc.layout(i)
+    let whole = !solid && !ole && d.decoder.layouts.of(layout).is_some()
+    let named = if solid { "modeler" } else if ole { "ole" } else if whole { layout.clone() }
+        else if kind == "DIMENSION" { "dimension" } else { "entity" }
+    let read = d.decoded(.Some(i),named,whole)? ?? return
+    let frame: Vec<u8> = if ole { dg_ole_frame(d.doc.data(i),read) } else { [] }
+    let corners = !frame.is_empty()
+    let (end,stop) = (read.end,read.stop)
+    let r = d.restored(read.rec,kind,own)?
+    let civil = kind == "AECC_POINT" || kind == "AECC_COGO_POINT"
+    let known = (civil || dg_read_kind(kind)) && (!ole || corners)
+    if !known { d.lose(i) }
+    let definition = r.target("definition",own)
+    if kind == "IMAGE" { if d.image(definition)? is .Some(k) { if d.images[k].listed { d.images[k].images += 1 } } }
+    if kind == "PDFUNDERLAY" || kind == "PDFREFERENCE" {
+        if definition is .Some(h) {
+            let uses = d.underlay_uses.get_cloned(h) ?? 0
+            if uses > 0 || d.underlay_uses.len() < d.rooms.limits.census { d.underlay_uses.insert(h,uses+1) }
+        }
+    }
+    let layer = d.layer_name(r.target("layer",own))
+    if lint_units16(layer) > DX_NAME { d.malformed.add("$kind on a layer longer than $DX_NAME characters"); d.lose(i); return }
+    if !known { d.unknown.add(kind) }
+    if space { d.count(s,r,kind,own,layer)? }
+    let kept = !space || (d.geometry && d.keeps_space(s))
+    let hidden = r.is("invisible",1.0)
+    match kind {
+        "INSERT" => { d.insert(r,own,s,space,kept)?; return }
+        "ATTDEF" => {
+            // A space keeps no attribute definition, but counts one that does not show.
+            if !space { d.definition(r,own,s)? } else if kept && hidden { d.stores[s].other.add("invisible") }
+            return
+        }
+        "VIEWPORT" => {
+            if !space { d.stores[s].other.add("VIEWPORT"); return }
+            let window = d.window(r,own) ?? { d.malformed.add("VIEWPORT with a number past the doubles"); return }
+            if d.places[s].windows.len() < d.rooms.limits.census { d.places[s].windows.push(move window) } else { d.stores[s].capped = true }
+            return
+        }
+        "MTEXT" => { d.field_text(r,own,layer,s,space) }
+        "POLYLINE" => { if kept && (kind_number == 15 || kind_number == 16) { d.polyline(i,r,own,kind_number == 16,s)?; return } }
+        _ => {}
+    }
+    if !kept { return }
+    if hidden { d.stores[s].other.add("invisible"); return }
+    if !known && space { d.unread_entity(s,kind,own,layer); return }
+    if !whole && !solid && !corners && !civil {
+        d.stores[s].other.add(match kind { "DIMENSION" => "DIMENSION of another kind", "POLYLINE" => "POLYLINE in 3D", _ => kind.clone() })
+        return
+    }
+    let o = DxJson {}
+    let outcome = if civil { d.civil(mut o,r,kind,own,i,end,stop)? } else { d.project(mut o,r,kind,kind_number,own,frame)? }
+    d.settle(i,s,r,kind,own,outcome,move o,frame)?
+}
+
+// Lists an entity of a kind the reader does not read in its space.
+priv fn DgReading.unread_entity(mut d: DgReading, s: u64, kind: str, own: u64, layer: str) {
+    let cost = 3+dx_name_cost(kind)+dx_name_cost(layer)
+    if !d.rooms.spend(d.stores[s],cost) { d.stores[s].other.add("past the limit"); return }
+    d.stores[s].other.add(kind)
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    o.text("kind",kind)
+    o.text("layer",layer)
+    d.stores[s].unread.push(o.json())
+}
+
+priv fn DgReading.settle(mut d: DgReading, i: u64, s: u64, r: DgValue, kind: str, own: u64, outcome: DgOutcome, move o: DxJson, frame: [u8]) fails { DrawingError } {
+    match outcome {
+        .Unread => { d.stores[s].other.add(kind); return }
+        .Other(why) => { d.stores[s].other.add(why); return }
+        .Malformed(why) => { d.malformed.add(why); d.lose(i); return }
+        .Entity(more) => {
+            if dx_past_doubles(o.fields) { d.malformed.add("$kind with a number past the doubles"); d.lose(i); return }
+            // A table whose count passes the room left is refused, spending nothing.
+            if more.counted > d.rooms.room(d.stores[s]) { d.stores[s].other.add("past the limit"); return }
+            let late = DgLate { store:s,entity:d.stores[s].entities.len(),cost:o.late,labels:more.labels.clone(),held:more.held.clone() }
+            // What a plain kind costs is known without its JSON.
+            let points: i64 = match kind { "LINE" => 2, "CIRCLE" | "ARC" | "ELLIPSE" => 1, "SOLID" | "TRACE" => 4, _ => 0 }
+            let cost = if points > 0 { d.pen_cost+points } else { 0 }
+            if frame.len() > 0 {
+                // What the frame holds is read once it is known to be kept.
+                let json = o.json()
+                if !d.keep(s,json,own,cost,0)? { return }
+                if d.part.ole_objects || d.part.ole_pictures {
+                    read_ole(mut o,frame,d.part.ole_objects,d.part.ole_pictures,mut d.ole)
+                    let at = d.stores[s].entities.len()-1
+                    d.stores[s].entities[at] = o.json()
+                }
+                return
+            }
+            let owed = late.cost
+            if !d.keep(s,o.json(),own,cost,owed)? { return }
+            if kind == "ACAD_TABLE" { if owed > 0 { d.tables.push(move late) } }
+            else if kind == "MULTILEADER" { if owed > 0 || !late.held.is_empty() { d.leaders.push(move late) } }
+            else if owed > 0 { d.overrides.push(move late) }
+            else if kind == "MTEXT" && d.part.field_text { d.fields.show(s,late.entity,r.target("xDictionary",own)) }
+        }
+    }
+}
+
+// Keeps an entity in its store, within the store's limit, or counts why not.
+// `owed` is the part of its cost charged once the file is read.
+pub fn DgReading.keep(mut d: DgReading, s: u64, move json: str, own: u64, cost: i64, owed: i64) -> bool fails { DrawingError } {
+    let full = cost
+    let filtered = d.part.active && !d.part.everything && d.model == .Some(s)
+    if cost == 0 || filtered {
+        let doc = read_json(json)?
+        if filtered && !d.part.keeps(d.boxes.entity(d.box_blocks,doc.root())?) {
+            d.stores[s].other.add("outside what was read")
+            return false
+        }
+        full = read_entity_cost(doc.root()).to_i64()-owed
+    }
+    if !d.rooms.spend(d.stores[s],full) { d.stores[s].other.add("past the limit"); return false }
+    d.stores[s].entities.push(move json)
+    d.places[s].handles.push(own)
+    true
+}
+
+// What a space's census counts and lists of an entity.
+priv fn DgReading.count(mut d: DgReading, s: u64, r: DgValue, kind: str, own: u64, layer: str) fails { DrawingError } {
+    let raw = dx_int32(r.n("color",256.0))
+    let line = d.linetype_of(r,own)
+    let weight = dw_weight(dx_int32(r.n("lineweight",29.0)))
+    d.stores[s].count(kind,layer,(raw & 0x1ff) != 256 || d.true_color(r).is_some(),
+        !line.is_empty() && def_trim(line).ascii_upper_str() != "BYLAYER",if weight != -1.0 { .Some(weight) } else { .None })
+    let which: u64 = match kind { "TEXT" | "MTEXT" => 0, "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" => 1, _ => return }
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    o.text("layer",layer)
+    if which == 0 {
+        o.text("kind",kind)
+        o.text("style",d.style_name(r.target("style",own)))
+        let at = r.point("insertion")
+        let height = r.num(if kind == "TEXT" { "height" } else { "textHeight" })
+        o.put("at",dx_xy(if kind == "TEXT" && dg_text_face(r) == -1.0 { -at.x } else { at.x },at.y))
+        o.num("height",height)
+        if kind == "MTEXT" { let text = r.s("text"); if text.contains("\\H") { dx_heights(mut o,text,height) } }
+        if d.stores[s].texts.len() < d.rooms.limits.census { d.stores[s].texts.push(o.json()); return }
+    } else {
+        o.text("style",d.dimension_style_name(r.target("style",own)))
+        let at = r.point("textMidpoint")
+        o.put("at",dx_xy(if r.face() == -1.0 { -at.x } else { at.x },at.y))
+        let set = for x in d.extended(r,"ACAD")? { if x.code == 0 && x.says("DSTYLE") { break true } } else { false }
+        o.flag("overrides",set)
+        if d.stores[s].dimensions.len() < d.rooms.limits.census { d.stores[s].dimensions.push(o.json()); return }
+    }
+    d.stores[s].past[which] += 1
+    d.stores[s].capped = true
+}
+
+pub fn DgReading.dimension_style_name(d: DgReading, h: Option<u64>) -> str { d.dimstyle_names.get_cloned(h ?? return "Standard") ?? "Standard" }
+
+// A viewport, or none for one whose numbers pass the doubles.
+priv fn DgReading.window(d: DgReading, r: DgValue, own: u64) -> Option<DgWindow> {
+    let height = r.num("height")
+    let tall = r.num("viewHeight")
+    let twist = dw_degrees(r.num("viewTwist"))
+    let c = r.point("viewCenter")
+    let (tx,ty,_) = r.direction("viewTarget")
+    // The view's center turns with its twist and starts at its target.
+    let t = -twist*std.f64.PI/180.0
+    let center = dx_xy(tx+c.x*js_cos(t)-c.y*js_sin(t),ty+c.x*js_sin(t)+c.y*js_cos(t))
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    o.text("layer",d.layer_name(r.target("layer",own)))
+    o.put("center",r.at("center"))
+    o.num("width",r.num("width"))
+    o.num("height",height)
+    o.put("viewCenter",center)
+    o.num("viewHeight",tall)
+    o.num("ratio",if tall > 0.0 { height/tall } else { 0.0 })
+    o.num("twist",twist)
+    let status = r.flags("status")
+    o.flag("on",(status & 0x20000) == 0)
+    let frozen: Vec<str> = []
+    for h in r.targets("frozenLayers",own) { frozen.push(std.json.encode(d.layer_name(.Some(h)))) }
+    o.array("frozenLayers",frozen)
+    let (dx,dy,dz) = r.direction("viewDirection")
+    o.flag("turnedView",dx != 0.0 || dy != 0.0 || dz <= 0.0)
+    if (status & 0x10000) != 0 { if r.target("clipBoundary",own) is .Some(h) { o.text("clipBy",dg_hex(h)) } }
+    if dx_past_doubles(o.fields) { return .None }
+    .Some(DgWindow { handle:own,json:o.json(),center,width:r.num("width"),height,tall })
+}
+
+// A heavy polyline with the vertices it owns. Once its points reach what its
+// store may still keep, it decodes no more of them and is counted.
+priv fn DgReading.polyline(mut d: DgReading, i: u64, r: DgValue, own: u64, three: bool, s: u64) fails { DrawingError } {
+    if r.is("invisible",1.0) { d.stores[s].other.add("invisible"); return }
+    if !three {
+        // 8 is a 3D polyline, 16 a mesh and 64 a face mesh.
+        if (r.flags("flags") & 88) != 0 || r.face() == 0.0 { d.stores[s].other.add("POLYLINE in 3D"); return }
+        if dg_broken(r) { d.malformed.add("POLYLINE with a number that is not finite"); d.lose(i); return }
+    }
+    let vertices: Vec<DgValue> = []
+    let points: u64 = 0
+    let over = false
+    let broken = false
+    let room = d.rooms.room(d.stores[s])
+    for h in d.owned(r,own,"vertices","firstVertex","lastVertex")? {
+        let at = d.index(.Some(h)) ?? continue
+        if d.seen[at] { continue }
+        if points >= room { over = true; break }
+        if d.doc.kinds[at] != (if three { 11u16 } else { 10 }) {
+            d.seen[at] = true
+            d.malformed.add("${d.kind(at)} among a polyline's vertices")
+            d.lose(at)
+            continue
+        }
+        let vertex = d.decode(.Some(at))? ?? { broken = true; continue }
+        // A spline's frame point is not one of its points, and costs nothing.
+        if (vertex.flags("flags") & 16) == 0 { points += 1 }
+        vertices.push(move vertex)
+    }
+    d.end_sequence(r,own)?
+    if over { d.stores[s].other.add("past the limit"); return }
+    if broken { d.malformed.add("POLYLINE with a vertex that does not read"); d.lose(i); return }
+    let o = DxJson {}
+    d.pen(mut o,r,own)?
+    match dg_heavy(mut o,r,vertices,three) {
+        .Other(why) => { d.stores[s].other.add(why) }
+        .Malformed(why) => { d.malformed.add(why); d.lose(i) }
+        _ => { let _ = d.keep(s,o.json(),own,0,0)? }
+    }
+}
+
+priv fn DgReading.end_sequence(mut d: DgReading, r: DgValue, own: u64) fails { DrawingError } {
+    let end = d.index(r.target("sequenceEnd",own)) ?? return
+    // Bits may be left after the handles of a model space insert's SEQEND.
+    if d.kind(end) == "SEQEND" && !d.seen[end] { let _ = d.decode(.Some(end),"",false)? }
+}
+
+// An insert, with its attributes, which follow it in the file.
+priv fn DgReading.insert(mut d: DgReading, r: DgValue, own: u64, s: u64, space: bool, kept: bool) fails { DrawingError } {
+    let o = DxJson {}
+    d.pen(mut o,r,own)?
+    let book = d.pen_book.clone()
+    let face = r.face()
+    let block = r.target("block",own)
+    let name = if block is .Some(h) { d.block_names.get_cloned(h) ?? "" } else { "" }
+    let (at,scale) = dg_insert(mut o,r,face,name,block)
+    let past = dx_past_doubles(o.fields)
+    let keep = kept
+    if kept {
+        if r.is("invisible",1.0) { d.stores[s].other.add("invisible"); keep = false }
+        else if face == 0.0 { d.stores[s].other.add("INSERT in 3D"); keep = false }
+        else if dg_broken(r) { d.malformed.add("INSERT with a number that is not finite"); keep = false }
+        else if past { d.malformed.add("INSERT with a number past the doubles"); keep = false }
+    }
+    let attributes: Vec<str> = []
+    let full = keep && d.geometry
+    let cost: i64 = 0
+    if full {
+        let doc = read_json(o.json())?
+        cost = read_entity_cost(doc.root()).to_i64()
+    }
+    let over = false
+    let tags = DgTags {}
+    for h in d.owned(r,own,"attributes","firstAttribute","lastAttribute")? {
+        let i = d.index(.Some(h)) ?? continue
+        if d.seen[i] { continue }
+        if d.kind(i) != "ATTRIB" {
+            d.seen[i] = true
+            d.malformed.add("${d.kind(i)} among an insert's attributes")
+            d.lose(i)
+            continue
+        }
+        if d.copies.contains(i) { d.seen[i] = true; continue }
+        let stored = d.decode(.Some(i))? ?? continue
+        let a = d.restored(stored,"ATTRIB",h)?
+        let tag = dw_held(a.s("tag"))
+        if lint_units16(tag) > DX_NAME { d.malformed.add("ATTRIB with a tag longer than $DX_NAME characters"); continue }
+        let filled = if a.get("paragraph") is .Some(p) { !p.s("text").is_empty() } else { !a.s("text").is_empty() }
+        if tags.add(tag,filled) { cost += 1+dx_name_cost(tag) }
+        if !full || over { continue }
+        if attributes.len() >= 1000 { d.stores[s].other.add("past the limit"); continue }
+        let item = DxJson {}
+        match d.attribute(mut item,a,h)? {
+            .Malformed(why) => { d.malformed.add(why) }
+            .Other(why) => { d.stores[s].other.add(why) }
+            _ => {
+                cost += dg_attribute_cost(item.json())?
+                if cost > d.rooms.room(d.stores[s]).to_i64() { over = true } else { attributes.push(item.json()) }
+            }
+        }
+    }
+    d.end_sequence(r,own)?
+    o.put("tags",tags.json())
+    if keep {
+        let whole = DxJson { fields:o.fields.clone() }
+        if full { whole.array("attributes",attributes) }
+        if over {
+            let outside = d.part.active && !d.part.everything && d.model == .Some(s)
+            if outside {
+                let doc = read_json(o.json())?
+                outside = !d.part.keeps(d.boxes.entity(d.box_blocks,doc.root())?)
+            }
+            d.stores[s].other.add(if outside { "outside what was read" } else { "past the limit" })
+        } else {
+            let entity = d.stores[s].entities.len()
+            if d.keep(s,whole.json(),own,0,0)? && d.clipped.len() < d.rooms.limits.census {
+                if r.target("xDictionary",own) is .Some(dictionary) { d.clipped.push(DgClipped { store:s,entity,dictionary }) }
+            }
+        }
+    }
+    if !space { return }
+    if d.stores[s].inserts.len() < d.rooms.limits.census {
+        let item = DxJson {}
+        item.text("handle",dg_hex(own))
+        item.text("layer",d.layer_name(r.target("layer",own)))
+        item.text("block",name)
+        item.put("at",at)
+        item.put("scale",scale)
+        d.stores[s].inserts.push(item.json())
+    } else {
+        d.stores[s].past[2] += 1
+        d.stores[s].capped = true
+    }
+    if d.model != .Some(s) && !past && d.stores[s].paper_inserts.len() < d.rooms.limits.census {
+        // Without geometry a read keeps no text, a color book's names among it.
+        let json = o.json()
+        if !d.geometry && !book.is_empty() { json = json.replace(",\"colorBook\":$book","") }
+        d.stores[s].paper_inserts.push(move json)
+    }
+}
+
+// An insert's tags, each with whether it shows a text, up to 1000 of them.
+pub struct DgTags { names: Vec<str> = [], filled: std.BTreeMap<str,bool> = std.BTreeMap.new() }
+
+pub fn DgTags.add(mut t: DgTags, tag: str, filled: bool) -> bool {
+    let new = !t.filled.contains(tag)
+    if new && t.names.len() >= 1000 { return false }
+    if new { t.names.push(tag.clone()) }
+    t.filled.insert(tag.clone(),filled)
+    new
+}
+
+pub fn DgTags.json(t: DgTags) -> str {
+    let o = DxJson {}
+    for name in t.names { o.flag(name,t.filled.get_cloned(name) ?? false) }
+    o.json()
+}
+
+// What an attribute of an insert costs, counted as part of one.
+priv fn dg_attribute_cost(json: str) -> i64 fails { DrawingError } {
+    let none = read_json("{\"kind\":\"insert\"}")?
+    let one = read_json("{\"kind\":\"insert\",\"attributes\":[$json]}")?
+    read_entity_cost(one.root()).to_i64()-read_entity_cost(none.root()).to_i64()
+}
+
+priv fn DgReading.definition(mut d: DgReading, r: DgValue, own: u64, s: u64) fails { DrawingError } {
+    if dg_text_face(r) == 0.0 { d.stores[s].other.add("ATTDEF in 3D"); return }
+    if dg_broken(r) { d.malformed.add("ATTDEF with a number that is not finite"); return }
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    d.placement(mut o,r,own)
+    let value = dw_held(r.s("text"))
+    if dg_paragraph_of(r) is .Some(p) {
+        if p.face() == 0.0 { d.stores[s].other.add("ATTDEF of paragraph text in 3D"); return }
+        value = dw_held(p.s("text"))
+        o.put("paragraph",d.paragraph(p,own))
+    }
+    let tag = dw_held(r.s("tag"))
+    o.text("tag",tag)
+    o.text("prompt",dw_held(r.s("prompt")))
+    o.text("default",value)
+    o.text("layer",d.layer_name(r.target("layer",own)))
+    let flags = r.flags("flags")
+    o.flag("invisible",(flags & 1) != 0 || r.is("invisible",1.0))
+    o.flag("constant",(flags & 2) != 0)
+    let past = dx_past_doubles(o.fields)
+    let doc = read_json(o.json().replace("\x01","0"))?
+    let cost = read_definition_cost(doc.root()).to_i64()
+    if !d.rooms.fits(d.stores[s],cost) { d.stores[s].other.add("past the limit"); return }
+    if past { d.malformed.add("ATTDEF with a number past the doubles"); return }
+    let _ = d.rooms.spend(d.stores[s],cost)
+    d.stores[s].definitions.push(o.json())
+    d.places[s].tags.push((own,move tag))
+}
+
+// The layouts, in the order of the file.
+pub fn DgReading.read_layouts(mut d: DgReading) fails { DrawingError } {
+    for i in 0..d.doc.kinds.len() {
+        if d.seen[i] || (d.doc.flags[i] & DG_REPLACED) != 0 || d.kind(i) != "LAYOUT" { continue }
+        let r = d.decode(.Some(i))? ?? continue
+        let own = d.doc.handles[i]
+        let o = DxJson {}
+        o.text("handle",dg_hex(own))
+        o.text("name",r.s("name"))
+        o.num("tab",r.n("tabOrder"))
+        o.text("media",r.s("paperSize"))
+        o.text("plotter",r.s("printer"))
+        if r.n("paperWidth").is_finite() && r.n("paperHeight").is_finite() {
+            o.put("paperSize",dx_xy(r.n("paperWidth"),r.n("paperHeight")))
+        }
+        o.num("paperUnits",r.n("paperUnits"))
+        let scale = if r.n("drawingUnits") > 0.0 { r.n("realWorldUnits")/r.n("drawingUnits") } else { std.f64.NAN }
+        dg_put_number(mut o,"plotScale",scale)
+        o.optional("plotStyleTable",r.s("styleSheet"))
+        o.num("plotRotation",r.n("plotRotation"))
+        d.layouts.push(DgLayout { handle:own,name:r.s("name"),tab:r.n("tabOrder"),record:r.target("blockRecord",own),info:move o })
+    }
+}
+
+// Each kept insert's clip: the spatial filter its extension dictionary leads to.
+pub fn DgReading.read_clips(mut d: DgReading) fails { DrawingError } {
+    let clipped = std.mem.replace(mut d.clipped,[])
+    for c in clipped {
+        let spatial = d.entry(d.entry(.Some(c.dictionary),"ACAD_FILTER")?,"SPATIAL")?
+        let outline = d.spatial_filter(spatial)?
+        if outline.is_empty() { continue }
+        let json = std.mem.replace(mut d.stores[c.store].entities[c.entity],"")
+        d.stores[c.store].entities[c.entity] = "${json[0..json.len()-1]},\"clip\":{\"outline\":$outline}}"
+    }
+}
+
+priv fn DgReading.spatial_filter(mut d: DgReading, h: Option<u64>) -> str fails { DrawingError } {
+    let h = h ?? return ""
+    if d.filters.get_cloned(h) is .Some(held) { return held }
+    let i = d.index(.Some(h)) ?? return ""
+    if d.kind(i) != "SPATIAL_FILTER" { return "" }
+    let outline = if d.decode(.Some(i))? is .Some(r) { dg_outline(r) } else { "" }
+    d.filters.insert(h,outline.clone())
+    outline
+}
+
+// A spatial filter's outline in the coordinates of the block its insert
+// places, empty for one that clips nothing.
+priv fn dg_outline(r: DgValue) -> str {
+    let points = r.list("points")
+    if r.is("displayBoundary",0.0) || points.len() < 2 || points.len() > 4096 { return "" }
+    let normal = r.get("normal") ?? return ""
+    if normal.x != 0.0 || normal.y != 0.0 || !(normal.z > 0.0) { return "" }
+    let origin = r.get("origin") ?? return ""
+    let m = r.list("inverseBlock")
+    if m.len() != 12 { return "" }
+    let corners: Vec<GeoPoint> = []
+    for p in points { corners.push(GeoPoint { x:p.x+origin.x,y:p.y+origin.y }) }
+    if corners.len() == 2 {
+        let (a,b) = (corners[0],corners[1])
+        corners = [a,GeoPoint { x:b.x,y:a.y },b,GeoPoint { x:a.x,y:b.y }]
+    }
+    let out: Vec<str> = []
+    for p in corners { out.push(dx_xy(m[0].x*p.x+m[1].x*p.y+m[3].x,m[4].x*p.x+m[5].x*p.y+m[7].x)) }
+    let json = dx_array(out)
+    if dx_past_doubles(json) { "" } else { json }
+}
+
+// Charges the names of tables, leaders and overrides to the room each entity
+// was kept in, and leaves out one they no longer fit.
+pub fn DgReading.charge_names(mut d: DgReading) {
+    let tags: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    for s in d.blocks { for (h,tag) in d.places[s].tags { if !tags.contains(h) { tags.insert(h,tag.clone()) } } }
+    let tables = std.mem.replace(mut d.tables,[])
+    for e in tables { d.charge(e,e.cost) }
+    let leaders = std.mem.replace(mut d.leaders,[])
+    for e in leaders {
+        // A leader's labels are keyed by the definitions they fill until the blocks are read.
+        let cost = e.cost
+        let labels = DxJson {}
+        let named: std.BTreeSet<str> = std.BTreeSet.new()
+        for label in e.labels {
+            let tag = tags.get_cloned(label.definition) ?? continue
+            if lint_units16(tag) > DX_NAME || !named.insert(tag.clone()) { continue }
+            labels.text(tag,label.text)
+            cost += dx_name_cost(tag)-dx_name_cost(dg_hex(label.definition))
+        }
+        if !d.charge(e,cost) || e.held.is_empty() { continue }
+        let json = std.mem.replace(mut d.stores[e.store].entities[e.entity],"")
+        let with = if labels.fields.is_empty() { "" } else { ",\"attributes\":${labels.json()}" }
+        d.stores[e.store].entities[e.entity] = json.replace(",\"attributes\":${e.held}",with)
+    }
+    let overrides = std.mem.replace(mut d.overrides,[])
+    for e in overrides { d.charge(e,e.cost) }
+}
+
+priv fn DgReading.charge(mut d: DgReading, e: DgLate, cost: i64) -> bool {
+    if d.rooms.spend(d.stores[e.store],cost) { return true }
+    d.stores[e.store].other.add("past the limit")
+    d.stores[e.store].entities[e.entity] = ""
+    false
+}
+
+priv fn dg_housekeeping(kind: str, version: u8) -> bool {
+    match kind {
+        "BLOCK_CONTROL" | "LAYER_CONTROL" | "STYLE_CONTROL" | "LTYPE_CONTROL" | "VIEW_CONTROL" | "VIEW" | "UCS_CONTROL" | "UCS" |
+        "VPORT_CONTROL" | "VPORT" | "APPID_CONTROL" | "APPID" | "DIMSTYLE_CONTROL" | "VP_ENT_HDR_CONTROL" | "VP_ENT_HDR" |
+        "BLOCK" | "ENDBLK" | "SEQEND" | "DUMMY" | "LONG_TRANSACTION" |
+        "ACDBDETAILVIEWSTYLE" | "ACDBPLACEHOLDER" | "ACDBSECTIONVIEWSTYLE" | "CELLSTYLEMAP" | "DICTIONARYVAR" | "FIELDLIST" |
+        "IMAGEDEF_REACTOR" | "MATERIAL" | "MLEADERSTYLE" | "MLINESTYLE" | "PLOTSETTINGS" | "RASTERVARIABLES" | "SCALE" |
+        "SPATIAL_FILTER" | "SUN" | "TABLESTYLE" | "VISUALSTYLE" | "WIPEOUTVARIABLES" | "XRECORD" => true
+        // A 2004 file keeps a DATATABLE for each table, which the CAD app drops on opening it.
+        "DATATABLE" => version < 24
+        _ => false
+    }
+}
+
+// Every record no walk reached: counted by kind, or taken as housekeeping.
+pub fn DgReading.sweep(mut d: DgReading) fails { DrawingError } {
+    let count = d.doc.kinds.len()
+    for i in 0..count {
+        if (d.doc.flags[i] & DG_REPLACED) == 0 { continue }
+        d.malformed.add("an object whose handle the object map names again")
+        d.seen[i] = true
+        d.lose(i)
+    }
+    for i in 0..count {
+        if d.seen[i] || d.flagged(i) { continue }
+        let kind = d.kind(i)
+        if d.doc.is_entity(i) {
+            d.seen[i] = true
+            // An entity another one owns, such as a vertex of a polyline the
+            // model counts but does not read, is kept with it.
+            let held = if d.index(.Some(d.doc.owners[i])) is .Some(owner) { d.seen[owner] && d.doc.is_entity(owner) } else { false }
+            if !held { d.malformed.add("$kind that no block holds"); d.lose(i) }
+            continue
+        }
+        match kind {
+            // Decoded when the fields are walked.
+            "FIELD" => { continue }
+            "DICTIONARY" | "ACDBDICTIONARYWDFLT" => { let _ = d.dictionary(.Some(d.doc.handles[i]))? }
+            // Listed as a DXF's are, those nothing names among them.
+            "PDFDEFINITION" => {
+                if !d.underlay(.Some(d.doc.handles[i]))? && !d.seen[i] { d.objects.add(kind); d.lose(i) }
+            }
+            "LAYER" | "LTYPE" | "STYLE" | "DIMSTYLE" | "BLOCK_RECORD" | "LAYOUT" => {
+                d.malformed.add("$kind that its table does not list")
+                d.lose(i)
+            }
+            _ => { if !dg_housekeeping(kind,d.decoder.version) { d.objects.add(kind); d.lose(i) } }
+        }
+        d.seen[i] = true
+    }
+}

@@ -1,0 +1,551 @@
+// The container of a DWG, read as far as it holds: chapters 3, 4 and 5 of the
+// ODA specification for 2000, 2004 and later, and 2007. A file whose header or
+// maps cannot be followed fails here. A section whose pages are not sound keeps
+// the reason, for the reader to weigh. container.ts, container2000.ts and
+// container2007.ts are the reference.
+namespace tsdraft
+
+// The file may ask for 64 times its size and 1.5 GiB, and no more. A drawing
+// has about fifteen sections, and a 1 GB one about 36,000 pages.
+priv const DG_MOST_BYTES: u64 = 1610612736
+priv const DG_MOST_PAGE: u64 = 67108864
+priv const DG_MOST_PAGES: u64 = 4194304
+priv const DG_MOST_SECTIONS: u64 = 1024
+priv const DG_FIRST_PAGE: u64 = 256
+priv const DG_2007_PAGES: u64 = 1152
+
+pub struct DgPart {
+    name: str
+    data: Vec<u8> = []
+    // Why the section cannot be read, or empty.
+    problem: str = ""
+}
+
+pub struct DgFile {
+    version: u8
+    maintenance: u8 = 0
+    page: u64 = 0
+    parts: Vec<DgPart> = []
+    // Pages whose checksum does not match.
+    bad_pages: u64 = 0
+    header_ok: bool = true
+    page_map_ok: bool = true
+    section_map_ok: bool = true
+}
+
+pub fn DgFile.part(f: DgFile, name: str) -> Option<view DgPart> from { f } {
+    for i in 0..f.parts.len() { if f.parts[i].name == name { return f.parts.get_view(i) } }
+    .None
+}
+
+pub fn DgFile.sound(f: DgFile, name: str) -> [u8] from { f } fails { DrawingError } {
+    let .Some(part) = f.part(name) else { fail drawing_error("the file has no section $name") }
+    if !part.problem.is_empty() { fail drawing_error("the section $name cannot be read: ${part.problem}") }
+    part.data.view_of()
+}
+
+// A 64-bit size prints as the nearest double, as a JavaScript number does.
+priv fn dg_size(n: u64) -> str { dx_number(n.to_f64()) }
+
+priv fn dg_take(mut left: u64, n: u64, what: str) fails { DrawingError } {
+    if n > left {
+        fail drawing_error("$what states ${dg_size(n)} bytes, past the $left bytes a read of this file may decompress")
+    }
+    left -= n
+}
+
+priv struct DgStream { at: u64 = 0, made: u64 = 0 }
+
+priv fn DgStream.byte(mut s: DgStream, src: [u8]) -> u64 fails { DrawingError } {
+    if s.at >= src.len() { fail drawing_error("lz77: input ends at ${s.at}") }
+    s.at += 1
+    src[s.at-1].to_u64()
+}
+
+priv fn DgStream.literal(mut s: DgStream, src: [u8]) -> u64 fails { DrawingError } {
+    let b = s.byte(src)?
+    if b >= 1 && b <= 14 { return b+3 }
+    if b >= 16 { s.at -= 1; return 0 }
+    if b == 15 { return 18 }
+    let total: u64 = 15
+    while true {
+        let n = s.byte(src)?
+        if n != 0 { return total+n+3 }
+        total += 255
+    }
+    0
+}
+
+priv fn DgStream.long(mut s: DgStream, src: [u8]) -> u64 fails { DrawingError } {
+    let total: u64 = 0
+    while true {
+        let n = s.byte(src)?
+        if n != 0 { return total+n }
+        total += 255
+    }
+    0
+}
+
+priv fn DgStream.skip(mut s: DgStream, src: [u8], size: u64, n: u64) fails { DrawingError } {
+    if s.made+n > size { fail drawing_error("lz77: literal run of $n overruns output at ${s.made}") }
+    if s.at+n > src.len() { fail drawing_error("lz77: input ends at ${src.len()}") }
+    s.at += n
+    s.made += n
+}
+
+// Follow a stream the decoder declined, to say what is wrong with it. Nothing
+// is written: an opcode's meaning does not depend on the bytes before it.
+priv fn dg_stream_problem(src: [u8], kept: u64, size: u64, exact: bool) fails { DrawingError } {
+    let s = DgStream {}
+    s.skip(src,size,s.literal(src)?)?
+    while true {
+        let op = s.byte(src)?
+        if op == 0x11 { break }
+        if op < 16 { fail drawing_error("lz77: opcode ${std.text.fmt_hex_u64(op,1)} at ${s.at-1}") }
+        let length: u64 = 0
+        let offset: u64 = 0
+        let lit: u64 = 0
+        if op >= 0x40 {
+            length = (op >> 4)-1
+            offset = ((s.byte(src)? << 2) | ((op & 12) >> 2))+1
+            lit = op & 3
+        } else {
+            let near = op >= 0x20
+            length = if near {
+                if op == 0x20 { s.long(src)?+0x21 } else { op-0x1e }
+            } else if (op & 7) == 0 { s.long(src)?+9 } else { (op & 7)+2 }
+            let low = s.byte(src)?
+            offset = (low >> 2) | (s.byte(src)? << 6)
+            offset += if near { 1 } else if (op & 8) != 0 { 0x8000 } else { 0x4000 }
+            lit = low & 3
+        }
+        if offset > s.made { fail drawing_error("lz77: offset $offset before start at ${s.made}") }
+        if s.made+length > size { fail drawing_error("lz77: match of $length overruns output at ${s.made}") }
+        s.made += length
+        s.skip(src,size,if lit == 0 { s.literal(src)? } else { lit })?
+    }
+    if s.made < kept || (exact && s.made != kept) { fail drawing_error("it holds ${s.made} bytes") }
+    if s.at+2 > src.len() || src[s.at] != 0 || src[s.at+1] != 0 {
+        fail drawing_error("two zero bytes do not follow its terminator")
+    }
+}
+
+priv struct DgSystem { data: Vec<u8>, ok: bool }
+
+priv fn dg_system(file: [u8], at: u64, mut left: u64, what: str) -> DgSystem fails { DrawingError } {
+    if at > file.len() || file.len()-at < 20 { fail drawing_error("the $what is not in the file") }
+    let head = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut head,file[at..at+16])
+    let size = std.bytes.load_u32_le(head,4).to_u64()
+    let count = std.bytes.load_u32_le(head,8).to_u64()
+    if at+20+count > file.len() { fail drawing_error("the $what runs past the end of the file") }
+    dg_take(mut left,size,"the $what")?
+    let stored = file[at+20..at+20+count]
+    let sum = std.compress.deflate.adler32_from(std.compress.deflate.adler32_from(0,head),stored)
+    let ok = sum == std.bytes.load_u32_le(file,at+16)
+    if std.bytes.load_u32_le(head,12) != 2 {
+        if count < size { fail drawing_error("the $what does not decompress: it stores $count bytes") }
+        return DgSystem { data:stored[0..size].to_vec(),ok }
+    }
+    let data: Vec<u8> = Vec.filled(size,0)
+    if decode_container_stream(stored,mut data.view_of_mut(),size,true).is_none() {
+        dg_stream_problem(stored,size,size,true) catch {
+            DrawingError { message } => { fail drawing_error("the $what does not decompress: $message") }
+        }
+        fail drawing_error("the $what does not decompress")
+    }
+    DgSystem { data,ok }
+}
+
+@derive(Copy)
+priv struct DgPlace { size: u64, address: u64, named: bool }
+
+priv struct DgPages { places: Vec<DgPlace> = [], by_number: std.BTreeMap<u64,u64> = std.BTreeMap.new() }
+
+@derive(Copy)
+priv struct DgStored { number: u64, start: u64, at: u64, count: u64 }
+
+// The page's own header names its bytes. It is masked by its address.
+priv fn dg_data_page(file: [u8], mut pages: DgPages, number: u64, mut problem: str, mut ok: bool) -> Option<(u64,u64)> {
+    let missing = "page $number is not in the file"
+    let .Some(i) = pages.by_number.get_cloned(number) else { dx_once(mut problem,missing); return .None }
+    let place = pages.places[i]
+    if place.address+32 > file.len() { dx_once(mut problem,missing); return .None }
+    if place.named { dx_once(mut problem,"page $number is named twice"); return .None }
+    pages.places[i].named = true
+    let head = [0u8; 32]
+    let mask = DATA_HEADER_MASK ^ (place.address & 0xffffffff).to_u32()
+    for k in 0..8 {
+        std.bytes.store_u32_le_slice(mut head,k*4,std.bytes.load_u32_le(file,place.address+k*4) ^ mask)
+    }
+    if std.bytes.load_u32_le(head,0) != DATA_PAGE_KIND { dx_once(mut problem,"page $number is not a data page"); return .None }
+    let count = std.bytes.load_u32_le(head,8).to_u64()
+    if 32+count > place.size {
+        dx_once(mut problem,"page $number holds more than its place in the page map")
+        return .None
+    }
+    let at = place.address+32
+    if at+count > file.len() { dx_once(mut problem,"page $number runs past the end of the file"); return .None }
+    let head_sum = std.bytes.load_u32_le(head,24)
+    std.bytes.store_u32_le_slice(mut head,24,0)
+    let sum = std.compress.deflate.adler32_from(0,file[at..at+count])
+    ok = sum == std.bytes.load_u32_le(head,28) && std.compress.deflate.adler32_from(sum,head) == head_sum
+    .Some((at,count))
+}
+
+priv fn dg_open_2004(file: [u8], mut out: DgFile) fails { DrawingError } {
+    if file.len() < DG_FIRST_PAGE { fail drawing_error("the file is too short for a DWG") }
+    let left = std.num.min(DG_MOST_BYTES,file.len()*64)
+    let header = dwg_read_header(file)
+    out.header_ok = header.crc_ok
+    let first = if header.page_map_address > file.len() { file.len() } else { header.page_map_address+DG_FIRST_PAGE }
+    let pm = dg_system(file,first,mut left,"page map")?
+    out.page_map_ok = pm.ok
+    let pages = DgPages {}
+    let address = DG_FIRST_PAGE
+    let o: u64 = 0
+    while o+8 <= pm.data.len() {
+        let number = std.bytes.load_u32_le(pm.data,o).to_u64()
+        let size = std.bytes.load_u32_le(pm.data,o+4).to_u64()
+        // A gap has a negative number and four words of the free list.
+        let gap = number >= 0x80000000
+        o += if gap { 24 } else { 8 }
+        if pages.places.len() >= DG_MOST_PAGES { fail drawing_error("the page map lists more than $DG_MOST_PAGES pages") }
+        if !gap { pages.by_number.insert(number,pages.places.len()) }
+        pages.places.push(DgPlace { size,address,named:false })
+        address += size
+    }
+    let .Some(place) = pages.by_number.get_cloned(header.section_map_id.to_u64()) else {
+        fail drawing_error("the section map's page is not in the page map")
+    }
+    let sm = dg_system(file,pages.places[place].address,mut left,"section map")?
+    out.section_map_ok = sm.ok
+    let map = sm.data.view_of()
+    if map.len() < 20 { fail drawing_error("the section map is too short") }
+    let count = std.bytes.load_u32_le(map,0).to_u64()
+    if count*96 > map.len()-20 || count > DG_MOST_SECTIONS { fail drawing_error("the section map lists $count sections") }
+    let at: u64 = 20
+    for _ in 0..count {
+        if at+96 > map.len() { fail drawing_error("the section map ends inside a section") }
+        dg_section_2004(file,map,mut at,mut pages,mut left,mut out)?
+    }
+}
+
+priv fn dg_section_2004(file: [u8], map: [u8], mut at: u64, mut pages: DgPages, mut left: u64, mut out: DgFile) fails { DrawingError } {
+    let head = map[at..at+96]
+    at += 96
+    let size = std.bytes.load_u64_le(head,0)
+    let count = std.bytes.load_u32_le(head,8).to_u64()
+    let most = std.bytes.load_u32_le(head,12).to_u64()
+    let part = DgPart { name:"" }
+    for c in head[32..96] {
+        if c == 0 { break }
+        part.name.push_scalar(c.to_u32())
+    }
+    if count > (map.len()-at)/16 { fail drawing_error("the section map lists more pages of ${part.name} than it holds") }
+    dg_take(mut left,size,"the section ${part.name}")?
+    if most > DG_MOST_PAGE || (most == 0 && size > 0) { dx_once(mut part.problem,"a page size of $most bytes") }
+    if std.bytes.load_u32_le(head,28) != 0 { dx_once(mut part.problem,"its pages are encrypted") }
+    let stored: Vec<DgStored> = []
+    for _ in 0..count {
+        let number = std.bytes.load_u32_le(map,at).to_u64()
+        let start = std.bytes.load_u64_le(map,at+8)
+        at += 16
+        let ok = true
+        let .Some((from,length)) = dg_data_page(file,mut pages,number,mut part.problem,mut ok) else { continue }
+        if !ok { out.bad_pages += 1 }
+        if start >= size { dx_once(mut part.problem,"page $number starts past the section's end") }
+        stored.push(DgStored { number,start,at:from,count:length })
+    }
+    if part.problem.is_empty() {
+        let starts: Vec<u64> = []
+        for p in stored { starts.push(p.start) }
+        starts.sort()
+        for k in 1..starts.len() {
+            if starts[k] < std.num.min(starts[k-1]+most,size) { dx_once(mut part.problem,"two of its pages overlap") }
+        }
+    }
+    if part.problem.is_empty() {
+        part.data = Vec.filled(size,0)
+        let packed = std.bytes.load_u32_le(head,20) == 2
+        for p in stored {
+            let end = std.num.min(p.start+most,size)
+            dg_fill(file[p.at..p.at+p.count],mut part.data.items.slice_mut(p.start,end),most,packed) catch {
+                DrawingError { message } => {
+                    part.problem = "page ${p.number} does not decompress: $message"
+                    part.data = []
+                    break
+                }
+            }
+        }
+    }
+    out.parts.push(move part)
+}
+
+priv fn dg_fill(src: [u8], mut out: [u8], most: u64, packed: bool) fails { DrawingError } {
+    if !packed {
+        if src.len() < out.len() { fail drawing_error("it stores ${src.len()} bytes") }
+        let _ = std.slice.copy_bytes(mut out,src[0..out.len()])
+        return
+    }
+    if decode_container_stream(src,mut out,most,true).is_some() { return }
+    dg_stream_problem(src,out.len(),most,false)?
+    fail drawing_error("it holds other bytes than it states")
+}
+
+// Chapter 3. The object map of a 2000 file gives addresses in the file, so its
+// objects keep the file's bytes up to the map.
+priv fn dg_open_2000(file: [u8], mut out: DgFile) fails { DrawingError } {
+    if file.len() < 128 { fail drawing_error("the file is too short for a DWG") }
+    let count = std.bytes.load_u32_le(file,21).to_u64()
+    if count < 3 || count > 64 { fail drawing_error("the file header lists $count section locators") }
+    let end = 25+count*9
+    if end+18 > file.len() { fail drawing_error("the file header runs past the file") }
+    if !std.bytes.eq(file[end+2..end+18],b"\x95\xa0\x4e\x28\x99\x82\x1a\xe5\x5e\x41\xe0\x5f\x9d\x3a\x4d\x00") {
+        fail drawing_error("the file header's sentinel does not match")
+    }
+    let seen = [false; 256]
+    let starts = [0u64; 256]
+    let sizes = [0u64; 256]
+    for i in 0..count {
+        let at = 25+i*9
+        let id = file[at].to_u64()
+        starts[id] = std.bytes.load_u32_le(file,at+1).to_u64()
+        sizes[id] = std.bytes.load_u32_le(file,at+5).to_u64()
+        if seen[id] { fail drawing_error("the file header lists section $id twice") }
+        if starts[id]+sizes[id] > file.len() { fail drawing_error("section $id runs past the end of the file") }
+        seen[id] = true
+    }
+    for id in 0..3 { if !seen[id] { fail drawing_error("the file header names no section $id") } }
+    let names = ["AcDb:Header","AcDb:Classes","AcDb:Handles","AcDb:ObjFreeSpace","AcDb:Template","AcDb:AuxHeader"]
+    out.parts.push(DgPart { name:"AcDb:AcDbObjects",data:file[0..starts[2]].to_vec() })
+    for id in 0..6 {
+        if seen[id] { out.parts.push(DgPart { name:names[id].clone(),data:file[starts[id]..starts[id]+sizes[id]].to_vec() }) }
+    }
+}
+
+// Chapter 5. Pages are Reed-Solomon coded and interleaved. Their data bytes
+// are taken as they are, and the checksums' seeds are the file's own.
+priv fn dg_word(data: [u8], at: u64, what: str) -> u64 fails { DrawingError } {
+    let n = std.bytes.load_u64_le(data,at)
+    if n >= 1u64 << 53 { fail drawing_error("the $what is past any file") }
+    n
+}
+
+priv fn dg_blocks(file: [u8], at: u64, blocks: u64, width: u64, size: u64, what: str) -> Vec<u8> fails { DrawingError } {
+    if at > file.len() || blocks > (file.len()-at)/255 { fail drawing_error("the $what runs past the end of the file") }
+    let data: Vec<u8> = Vec.filled(size,0)
+    for i in 0..size { data[i] = file[at+(i%width)*blocks+i/width] }
+    data
+}
+
+priv fn dg_expand(src: [u8], size: u64, what: str) -> Vec<u8> fails { DrawingError } {
+    let data: Vec<u8> = Vec.filled(size,0)
+    dw07_expand(src,mut data.view_of_mut()) catch {
+        DrawingError { message } => { fail drawing_error("the $what does not decompress: $message") }
+    }
+    data
+}
+
+priv fn dg_system_2007(file: [u8], at: u64, stored: u64, size: u64, factor: u64, mut left: u64, what: str, room: u64) -> Vec<u8> fails { DrawingError } {
+    if stored == 0 || stored > file.len() || factor == 0 || factor > file.len() {
+        fail drawing_error("the $what states $stored bytes $factor times")
+    }
+    dg_take(mut left,size,"the $what")?
+    let blocks = ((stored+7)/8*8*factor+238)/239
+    if blocks > room/255 { fail drawing_error("the $what runs past its place in the page map") }
+    dg_expand(dg_blocks(file,at,blocks,239,stored,what)?,size,what)?
+}
+
+priv fn dg_open_2007(file: [u8], mut out: DgFile) fails { DrawingError } {
+    if file.len() < DG_2007_PAGES { fail drawing_error("the file is too short for a DWG") }
+    let left = std.num.min(DG_MOST_BYTES,file.len()*64)
+    let coded = dg_blocks(file,128,3,239,717,"file header")?
+    let word = std.bytes.load_u32_le(coded,24).to_u64()
+    let plain = word >= 0x80000000
+    let length = if plain { 0x100000000-word } else { word }
+    if length > 685 { fail drawing_error("the file header states too many bytes") }
+    let head = dg_expand(coded.view_of()[32..32+length],if plain { length } else { 272 },"file header")?
+    if head.len() < 272 { fail drawing_error("the file header is too short") }
+    let names = ["headerSize","fileSize","","pageMapFactor","","pageMap2Offset","pageMap2Id","pageMapOffset","pageMapId",
+        "header2Offset","pageMapSizeCompressed","pageMapSize","pageCount","pageMaxId"]
+    for k in 0..14 { if !names[k].is_empty() { let _ = dg_word(head,k*8,"file header's ${names[k]}")? } }
+    let more = ["sectionCount","sectionMapSizeCompressed","sectionMapId","sectionMapSize","sectionMapFactor"]
+    let places = [160u64,176,192,200,216]
+    let held = [0u64; 5]
+    for k in 0..5 { held[k] = dg_word(head,places[k],"file header's ${more[k]}")? }
+    let map = dg_system_2007(file,DG_2007_PAGES+std.bytes.load_u64_le(head,56),std.bytes.load_u64_le(head,80),
+        std.bytes.load_u64_le(head,88),std.bytes.load_u64_le(head,24),mut left,"page map",0xffffffffffffffff)?
+    let pages = DgPages {}
+    let address = DG_2007_PAGES
+    let o: u64 = 0
+    let twice: Option<u64> = .None
+    while o+16 <= map.len() {
+        let size = std.bytes.load_u64_le(map,o)
+        let number = std.bytes.load_u64_le(map,o+8)
+        o += 16
+        if size > file.len()-address { fail drawing_error("the page map lists a page past the end of the file") }
+        if pages.places.len() >= DG_MOST_PAGES { fail drawing_error("the page map lists more than $DG_MOST_PAGES pages") }
+        // A page of a negative number is a gap, which no section names.
+        if number < 1u64 << 63 {
+            let key = number.to_f64().to_u64()
+            if pages.by_number.contains(key) && twice.is_none() { twice = .Some(key) }
+            pages.by_number.insert(key,pages.places.len())
+        }
+        pages.places.push(DgPlace { size,address,named:false })
+        address += size
+    }
+    if twice is .Some(n) { fail drawing_error("the page map lists page ${dg_size(n)} twice") }
+    let .Some(i) = pages.by_number.get_cloned(held[2]) else { fail drawing_error("the section map's page is not in the page map") }
+    let sections = dg_system_2007(file,pages.places[i].address,held[1],held[3],held[4],mut left,"section map",pages.places[i].size)?
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at+64 <= sections.len() {
+        if kept >= DG_MOST_SECTIONS { fail drawing_error("the section map lists more than $DG_MOST_SECTIONS sections") }
+        if dg_section_2007(file,sections,mut at,mut pages,mut left,mut out)? { kept += 1 }
+    }
+}
+
+@derive(Copy)
+priv struct DgPage2007 { offset: u64, number: u64, size: u64, stored: u64 }
+
+priv fn dg_section_2007(file: [u8], map: [u8], mut at: u64, mut pages: DgPages, mut left: u64, mut out: DgFile) -> bool fails { DrawingError } {
+    let words = [0u64; 8]
+    for k in [0u64,1,2,4,6,7] { words[k] = dg_word(map,at+k*8,"section map")? }
+    let size = words[0]
+    let encoding = words[6]
+    let count = words[7]
+    at += 64
+    if words[4] > 512 || words[4] > map.len()-at { fail drawing_error("the section map ends inside a section's name") }
+    let part = DgPart { name:"" }
+    let units: u64 = 0
+    while 2*units+1 < words[4] && std.bytes.load_u16_le(map,at+2*units) != 0 { units += 1 }
+    part.name = dg_utf16(map[at..at+2*units])
+    at += words[4]
+    if count > (map.len()-at)/56 || count > pages.places.len() {
+        fail drawing_error("the section map lists more pages of ${part.name} than it holds")
+    }
+    let refs: Vec<DgPage2007> = []
+    for _ in 0..count {
+        refs.push(DgPage2007 { offset:dg_word(map,at,"section map")?,number:dg_word(map,at+16,"section map")?,
+            size:dg_word(map,at+24,"section map")?,stored:dg_word(map,at+32,"section map")? })
+        at += 56
+    }
+    if part.name.is_empty() && size == 0 { return false }
+    if words[1] > DG_MOST_PAGE || (words[1] == 0 && size > 0) { dx_once(mut part.problem,"a page size of ${words[1]} bytes") }
+    if words[2] != 0 { dx_once(mut part.problem,"its pages are encrypted") }
+    if encoding != 1 && encoding != 4 { dx_once(mut part.problem,"an encoding of $encoding") }
+    dg_take(mut left,size,"the section ${part.name}")?
+    let order = refs.clone()
+    order.sort_by() { a,b => std.Ord.cmp(a.offset,b.offset) }
+    for k in 0..order.len() {
+        let p = order[k]
+        if p.size > DG_MOST_PAGE || p.offset >= size { dx_once(mut part.problem,"page ${p.number} holds more than its part of the section") }
+        if k > 0 && p.offset < order[k-1].offset+order[k-1].size { dx_once(mut part.problem,"two of its pages overlap") }
+    }
+    if part.problem.is_empty() {
+        part.data = Vec.filled(size,0)
+        for p in refs {
+            dg_fill_2007(file,p,encoding == 4,mut pages,mut left,mut part.data.view_of_mut()) catch {
+                DrawingError { message } => {
+                    part.problem = message.clone()
+                    part.data = []
+                    break
+                }
+            }
+        }
+    }
+    out.parts.push(move part)
+    true
+}
+
+priv fn dg_fill_2007(file: [u8], p: DgPage2007, coded: bool, mut pages: DgPages, mut left: u64, mut out: [u8]) fails { DrawingError } {
+    let n = p.number
+    let .Some(i) = pages.by_number.get_cloned(n) else { fail drawing_error("page $n is not in the file") }
+    let place = pages.places[i]
+    if place.named { fail drawing_error("page $n is named twice") }
+    pages.places[i].named = true
+    if p.stored == 0 || p.stored > place.size { fail drawing_error("page $n stores more than its place in the page map") }
+    let blocks = ((p.stored+7)/8*8+250)/251
+    if coded && blocks*255 > place.size { fail drawing_error("page $n runs past its place in the page map") }
+    // A last page decompresses whole, with the zeros past the section's end.
+    let room = out.len()-p.offset
+    dg_take(mut left,if p.size > room { p.size-room } else { 0 },"page $n")?
+    let raw: Vec<u8> = if coded { dg_blocks(file,place.address,blocks,251,p.stored,"page $n")? } else { [] }
+    let src = if coded { raw.view_of() } else { file[place.address..place.address+p.stored] }
+    let data = dg_expand(src,p.size,"page $n")?
+    let kept = std.num.min(room,p.size)
+    let _ = std.slice.copy_bytes(mut out[p.offset..p.offset+kept],data.view_of()[0..kept])
+}
+
+// UTF-16 to text. Half of a surrogate pair stands alone in a damaged file, and
+// reads as U+FFFD, since no UTF-8 holds it.
+priv fn dg_utf16(data: [u8]) -> str {
+    let text = ""
+    let at: u64 = 0
+    while at+1 < data.len() {
+        let c = std.bytes.load_u16_le(data,at).to_u32()
+        at += 2
+        if c >= 0xd800 && c <= 0xdfff {
+            let low = if at+1 < data.len() { std.bytes.load_u16_le(data,at).to_u32() } else { 0 }
+            if c < 0xdc00 && low >= 0xdc00 && low <= 0xdfff {
+                c = 65536+(c-0xd800)*1024+low-0xdc00
+                at += 2
+            } else { c = 0xfffd }
+        }
+        text.push_scalar(c)
+    }
+    text
+}
+
+pub fn dg_open(file: [u8]) -> DgFile fails { DrawingError } {
+    let version = dx_ansi_latin(file[0..std.num.min(6u64,file.len())])
+    let out = DgFile { version:match version {
+        "AC1015" => 15u8, "AC1018" => 18, "AC1021" => 21, "AC1024" => 24, "AC1027" => 27, "AC1032" => 32,
+        _ => { fail drawing_error("the file is a DWG of version ${std.json.encode(version)}, and readDWG reads the formats of 2000 to 2018: AC1015, AC1018, AC1021, AC1024, AC1027 and AC1032") }
+    } }
+    if file.len() > 20 {
+        out.maintenance = file[11]
+        out.page = std.bytes.load_u16_le(file,19).to_u64()
+    }
+    match out.version {
+        15 => { dg_open_2000(file,mut out)? }
+        21 => { dg_open_2007(file,mut out)? }
+        _ => { dg_open_2004(file,mut out)? }
+    }
+    out
+}
+
+priv fn dx_ansi_latin(bytes: [u8]) -> str {
+    let text = ""
+    for b in bytes { text.push_scalar(b.to_u32()) }
+    text
+}
+
+test "a DWG that is not one, or stops short, is named as the TypeScript reader names it" {
+    assert (try dg_open(b"AC1009")) is .Err(DrawingError { message }) && message ==
+        "the file is a DWG of version \"AC1009\", and readDWG reads the formats of 2000 to 2018: AC1015, AC1018, AC1021, AC1024, AC1027 and AC1032"
+    for version in [b"AC1015",b"AC1021",b"AC1032"] {
+        assert (try dg_open(version)) is .Err(DrawingError { message }) && message == "the file is too short for a DWG"
+    }
+    let file: Vec<u8> = Vec.filled(4096,0)
+    let n = container(container_fixture(),mut file.view_of_mut()).to_u64()
+    let whole = dg_open(file.view_of()[0..n])?
+    assert std.bytes.eq(whole.sound("AcDb:AcDbObjects")?,b"abcdabcd")
+    assert whole.header_ok && whole.page_map_ok && whole.section_map_ok && whole.bad_pages == 0
+    assert (try whole.sound("absent")) is .Err(DrawingError { message }) && message == "the file has no section absent"
+}
+
+priv fn dg_says(src: [u8], kept: u64, size: u64) -> str {
+    dg_stream_problem(src,kept,size,false) catch { DrawingError { message } => { return message.clone() } }
+    ""
+}
+
+test "a container stream names the first thing wrong with it" {
+    assert dg_says(b"",1,1) == "lz77: input ends at 0"
+    assert dg_says(b"\x01abcd\x9e\x00XY\x11\x00\x00",14,13) == "lz77: literal run of 2 overruns output at 12"
+    assert dg_says(b"\x01abcd\x9e\x00XY\x11\x00\x00",14,14) == ""
+    assert dg_says(b"\x01abcd\x9e\x00XY\x11\x00",14,14) == "two zero bytes do not follow its terminator"
+    assert dg_says(b"\x01abcd\x9e\x00XY\x11\x00\x00",15,20) == "it holds 14 bytes"
+    assert dg_says(b"\x01abcd\x9e\x05XY",15,20) == "lz77: offset 24 before start at 4"
+}
