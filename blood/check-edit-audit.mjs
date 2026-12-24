@@ -100,10 +100,10 @@ export async function auditExample() {
 
 export async function checkEditAudit(call) {
   await checkAuditReports(call);
-  const { createEngine } = await import("./engine.mjs");
+  const { createAdapters } = await import("./engine.mjs");
   let native = 0;
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_edit_audit" && result?.length > 4) native++;

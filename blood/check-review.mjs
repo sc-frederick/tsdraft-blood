@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import * as ts from "../src/index.ts";
 import { reviewAPI } from "./review.mjs";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import { dwgCases } from "./dwg-cases.mjs";
 import site, { intent } from "../examples/site-plan.ts";
 
 export async function checkReview(call) {
   const hits = [];
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const data = call(name, ...args);
 
     if (data?.length && data.length !== 4) hits.push(name);
@@ -202,7 +202,7 @@ export async function checkReview(call) {
   check("DWG source locations", "lint_dwg", () => engine.lintDWG(changed), ts.lintDWG(changed));
   assert.throws(() => engine.lintDWGJSON(3), TypeError);
   assert.throws(() => engine.lintDWGJSON("{"), SyntaxError);
-  const fallback = createEngine(() => undefined);
+  const fallback = createAdapters(() => undefined);
   assert.deepEqual(fallback.inspectText(drawing), warnings);
   assert.deepEqual(fallback.lintDWG(changed), ts.lintDWG(changed));
 }

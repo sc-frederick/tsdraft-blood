@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
 import site from "../examples/site-plan.ts";
 import { readDWG, readDXF, toDWG, toDXF } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import { streamRead } from "./stream-read.mjs";
 
 const options = { geometry: true, fieldText: true, olePictures: true };
@@ -128,7 +128,7 @@ async function accessOrder(read, dwg) {
 export async function checkStreamRead(call) {
   const calls = [];
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (result?.length > 4 && (name !== "tsdraft_dxf_read" || args[0][0] === 0)) calls.push(name);

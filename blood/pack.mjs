@@ -75,20 +75,22 @@ async function addEngine(stage, native) {
   const engine = await wasmEngine(readFileSync(binary));
   const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
   let choice = "";
+  let load = "wasm";
 
   if (native) {
     const { addonName, buildAddon } = await import("./build-addon.mjs");
     copyFileSync(buildAddon(), join(dir, addonName));
     choice = `import { preferredAddon } from "./addon.mjs";
-const addon = preferredAddon(${JSON.stringify(addonName)});
 `;
+    load = `() => preferredAddon(${JSON.stringify(addonName)}, (call) => call) ?? wasm()`;
   }
 
   writeFileSync(
     join(dir, "node.js"),
     `import { readFileSync } from "node:fs";
-import { wasmEngine } from "./wasm.mjs";
-${choice}export const engine = ${native ? "addon ?? " : ""}await wasmEngine(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
+import { lazyEngine, wasmCaller } from "./load.mjs";
+${choice}const wasm = () => wasmCaller(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
+export const engine = lazyEngine(${load});
 `,
   );
   writeFileSync(

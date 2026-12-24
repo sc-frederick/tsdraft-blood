@@ -9,13 +9,13 @@ import {
   toDXF,
   toDWG,
 } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 export async function checkRewrite(call) {
   let checked = 0;
   const written = { dwg: 0, dxf: 0 };
 
-  const engine = createEngine((symbol, ...args) => {
+  const engine = createAdapters((symbol, ...args) => {
     const data = call(symbol, ...args);
 
     if (data && data.length !== 4) {
