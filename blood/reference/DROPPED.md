@@ -29,6 +29,33 @@ Of the recorded library calls:
   changes and Blood only joined the bytes. `dxf-edit.blood` does both, and the calls that give a whole
   edit and its file are kept.
 
+Of the 414 recorded test cases, by [case](READING-TESTS.md), 4 have no Blood test:
+
+- `edit-change/05`: a replacement that splits a pair of surrogates. Blood text is UTF-8, so no
+  program can hand over half of a pair.
+- `read/04`: `readDXF` of a number, an array or `null`. `ReadDrawing.open` takes bytes, and the compiler
+  refuses the rest.
+- `read/05`: a stream that gives chunks other than bytes, or an error of its own. Blood reads a file whole.
+- `read/10`: tsdraft's own SHA-256 fed in chunks. Blood uses the standard library's.
+
+Of the cases that are replayed, these calls are left out:
+
+- `edit-xref/03` calls 40, 41, 43 and 44: paths and names with half of a surrogate pair, as above.
+- `edit/05` calls 10 and 11: TypeScript gave `Cannot read properties of undefined (reading 'entities')`
+  for a read without geometry. Blood says that the read has no geometry.
+- `read-picture/12` call 2: an xref named `__proto__`, which the recording lost.
+- `read-picture/23` call 2 and `read-picture/25` call 1: reads that name each other in a cycle. In Blood
+  the reads of xrefs are a tree of up to 256 reads and 16 levels. A nested attachment has a test by hand.
+- `read/39` calls 3 and 4: a getter and a hole in an array, which JSON can't hold.
+- `write-dwg/05` calls 1, 2 and 4: the test took a font out of TypeScript's table of widths while it ran.
+  Every font of Blood's table has its widths.
+- `edit-additions/20` call 19 and `edit-change/26` call 13: the test gave a reader of its own that hid a
+  link, and a smaller limit. Each has a test by hand.
+
+Steps inside TypeScript that have no call in Blood, but whose results are replayed in the same case:
+`arcPoint`, `costOf`, `dxfEditor.links`, `dxfEditor.records`, `fieldReachOf`, `leaderCount`,
+`replacement` and `sideArc`. `activeView`, `partFilter`, `plotGrays` and `readDXFDocument` are tested by hand.
+
 ## 4 builder
 
 ## 5 command

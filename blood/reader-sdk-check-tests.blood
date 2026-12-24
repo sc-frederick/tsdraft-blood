@@ -1,0 +1,114 @@
+// The checks of a written copy, a picture's notes, clouds of one's own outline and half turns for
+// a twisted viewport, as a Blood program calls them.
+namespace tsdraft
+
+priv fn sdk_reads(move d: DrawingBuilder, dwg: bool) -> ReadDrawing from {} fails { DrawingError } {
+    let m = d.into_model()?
+    let bytes = if dwg { m.to_dwg()? } else { sdk_bytes(m.to_dxf()?) }
+    ReadDrawing.open("plan",move bytes)?
+}
+
+priv fn sdk_plan() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "in")
+    d.layer("Notes")
+    d.line((1.0,2.0), (5.0,6.0))
+    d.on("Notes") { d => d.text((10.0,10.0), "East", height: 1.0); d.text((10.0,20.0), "West", height: 1.0) }
+    d.begin_layout("Plan", paper: "ANSI A")
+    d.viewport((1.0,1.0), 6.0, 4.0, center: (10.0,10.0), ratio: 0.1)
+    d.end_layout()
+    d
+}
+
+test "reader SDK checks a written copy against the edit, in DXF and DWG" {
+    for dwg in [false,true] {
+        let r = sdk_reads(move sdk_plan()?,dwg)?
+        let line = r.query(EntityQuery { kind:.Some("line") })?[0].handle.clone()
+        let e = r.edit("moved")?
+        e.translate([line.clone()],xy(2.0,1.0))?
+        let plan = e.build()?
+        assert r.lint_edit(plan)?.is_empty()
+        let written = r.apply(plan)?
+        let names: Vec<str> = []
+        for check in r.check_copy(plan,written)? {
+            assert check.passed && check.problems.is_empty() && check.not_compared.is_empty()
+            names.push(check.name.clone())
+        }
+        assert names == ["read-back","structure","before-after","lint"]
+        // The source itself isn't the copy the edit asks for.
+        let missed: Vec<str> = []
+        for check in r.check_copy(plan,r.bytes())? { if !check.passed { missed.push(check.name.clone()) } }
+        assert missed == ["before-after"]
+    }
+}
+
+test "reader SDK tells what a picture leaves out" {
+    let d = sdk_plan()?
+    d.xref("SURVEY", "survey.dwg")
+    d.insert("SURVEY", (0.0,0.0))
+    let r = sdk_reads(move d,false)?
+    let bare = r.picture()?
+    assert bare.svg == r.to_svg()? && bare.fonts.is_empty()
+    assert bare.not_drawn.len() == 1 && bare.not_drawn[0].0 == "an xref whose drawing is not given" && bare.not_drawn[0].1 == 1
+    let given = ReadReferences.new()
+    given.add("survey",sdk_reads(move sdk_plan()?,false)?)?
+    let whole = r.picture(refs: given)?
+    assert whole.not_drawn.is_empty() && whole.svg.contains("data-layer=\"SURVEY|Notes\"")
+    assert r.picture(layout: .Some("Plan"))?.svg == r.to_svg(.Some("Plan"))?
+    assert (try r.picture(layout: .Some("No such sheet"))).is_err()
+}
+
+test "reader SDK draws a cloud along an outline of one's own" {
+    let r = sdk_reads(move sdk_plan()?,false)?
+    let e = r.edit("rev")?
+    e.revision(RevisionRecord { number:"1",layer:.Some("Notes") })?
+    let line = r.query(EntityQuery { kind:.Some("line") })?[0].handle.clone()
+    let around: CloudAround = .Handles([line.clone()])
+    let place = CloudPlacement { space:.Model,arc:.Some(0.5),offset:.Some(0.25) }
+    let targets = e.cloud_targets(around,place)?
+    assert targets.len() == 1
+    let t = targets[0]
+    assert t.layout.is_none() && t.low.x == 1.0 && t.low.y == 2.0 && t.high.x == 5.0 && t.high.y == 6.0 && t.bounds.is_none()
+    // A triangle around the target instead of a rectangle.
+    let gap = t.offset
+    let outline: Vec<Point> = [xy(t.low.x-gap,t.low.y-gap),xy(t.high.x+3.0*gap,t.high.y+gap),xy(t.low.x-gap,t.high.y+4.0*gap)]
+    place.route = .Outlines([outline.clone()])
+    let _ = e.cloud(around,place)?
+    place.route = .Rectangle
+    let _ = e.cloud(around,place)?
+    let plan = e.build()?
+    assert r.lint_edit(plan)?.is_empty()
+    let copy = ReadDrawing.open("plan.dxf",r.apply(plan)?)?
+    let clouds = copy.query(EntityQuery { kind:.Some("polyline") })?
+    assert clouds.len() == 2
+    let .Polyline(path) = clouds[0].geometry else { fail drawing_error("Expected a cloud's path") }
+    let top = t.low.y
+    for v in path.points { top = top.max(v.y) }
+    assert top > t.high.y+3.5*gap
+}
+
+test "reader SDK turns the texts a twisted viewport shows upside down" {
+    let r = sdk_reads(move sdk_plan()?,false)?
+    let view = r.layouts()[0].viewports[0].handle.clone()
+    assert r.upright_turns(view)?.is_empty()
+    let turns = r.upright_turns(view,.Some(180.0))?
+    assert !turns.is_empty()
+    let e = r.edit("turned")?
+    e.viewport(view,ViewportChange { twist:.Some(180.0) })?
+    for turn in turns { e.transform([turn.handle.clone()],turn.transform)? }
+    let copy = ReadDrawing.open("plan.dxf",r.apply(e.build()?)?)?
+    assert copy.upright_turns(view)?.is_empty()
+}
+
+test "reader SDK lists as many diagnostics of an edit as asked" {
+    let r = sdk_reads(move sdk_plan()?,false)?
+    let e = r.edit("odd")?
+    let batch = e.model()?
+    // An address without its scheme, once in each of three texts.
+    for i in 0..3u64 { batch.drawing.text((30.0,10.0*i.to_f64()), "", height: 1.0) }
+    e.append(batch)?
+    let plan = e.build()?
+    let all = r.lint_edit(plan)?
+    assert all.len() > 1
+    let one = r.lint_edit(plan,LintEditOptions { most:1 })?
+    assert one.len() == 2 && one[1].rule == "edit-limit"
+}

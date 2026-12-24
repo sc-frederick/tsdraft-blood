@@ -45,6 +45,30 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
   pub fn start(read: ReadDrawing) -> EditBuilder from {} fails { DrawingError } { read.edit("a")? }
   ```
 
+- The same happens to any function that passes something of its own to a call giving a struct with a `Doc`:
+  a local text, or a default value the caller left out. A literal or a parameter is accepted. So
+  `ReadDrawing.open` moves its options, and a function that opens a read should take the name as a parameter:
+
+  ```blood
+  pub fn load(bytes: [u8]) -> ReadDrawing from {} fails { DrawingError } {
+      let name = "plan-${bytes.len()}.dxf"
+      ReadDrawing.open(name,bytes.to_vec())?
+  }
+  ```
+
+- A pattern binds a copy of what an `Option` holds, so changing it is lost, without a word. Take the value out,
+  change it and put it back:
+
+  ```blood
+  pub struct Count { n: u64 = 0 }
+  pub fn Count.up(mut c: Count) { c.n += 1 }
+  test "a payload" {
+      let held: Option<Count> = .Some(Count {})
+      if held is .Some(c) { c.up() }
+      if held is .Some(c) { assert c.n == 1 } // fails: 0
+  }
+  ```
+
 - A workspace may not hold symbolic links, and only `workspace.blood` may name the toolchain.
 - A type with a `[u8]` field counts as something that can keep a borrow, and `std.json.Doc` has one. So
   this is refused as `LenderKilled`, though `put` copies the name and no `from` says otherwise:
