@@ -58,6 +58,49 @@ function compare(label, bytes, read, draw, name) {
   return actual;
 }
 
+// Files where the renamed block names and the first code line of an MTEXT end
+// in the other way from the rest.
+async function lineEndings() {
+  const d = createDrawing();
+  d.block("INNER", {}, () => d.circle([1, 2], 1));
+  d.block("OUTER", {}, () => {
+    d.attribute("NO", [0, 0], { height: 0.25, value: "1" });
+    d.insert("INNER", [2, 3]);
+  });
+
+  for (const x of [0, 15, 30]) d.insert("OUTER", [x, 3], { attributes: { NO: "7" } });
+  d.paragraph("Original", { at: [2, 3], width: 10, height: 1 });
+  const lines = toDXF(d.build()).split(/\r?\n/);
+
+  const names = new Map([
+    ["OUTER", "*U21"],
+    ["INNER", "*U22"],
+  ]);
+
+  for (const [eol, other] of [
+    ["\r\n", "\n"],
+    ["\n", "\r\n"],
+  ]) {
+    const ended = lines.map((line, i) => {
+      const renamed = names.get(line.trim());
+      const end = renamed || lines[i + 1] === "MTEXT" ? other : eol;
+
+      return (renamed ?? line) + (i + 1 === lines.length ? "" : end);
+    });
+
+    const file = Buffer.from(ended.join(""));
+    const read = await dxfEditor.read(file);
+    const [a, b, , note] = read.model.entities;
+    compare("mixed ends, copied blocks", file, read, (e) =>
+      e.copy([a.handle, b.handle], { by: [1, -4] }),
+    );
+    compare("mixed ends, long paragraph", file, read, (e) =>
+      e.change(note.handle, { text: "New ".repeat(100), color: 3 }),
+    );
+    compare("mixed ends, new entity", file, read, (e) => e.model((m) => m.circle([5, 2], 1)));
+  }
+}
+
 function refuse(bytes, read, edit) {
   assert.throws(() => editDXF(bytes, edit, read));
   const result = run(bytes, edit);
@@ -162,6 +205,24 @@ try {
     e.change(text, { text: { replace: ["Café", "North Ø"] }, height: 1 });
     e.layer("NOTES", { locked: true, plot: false, on: false, trueColor: 0x0099bc });
   });
+  compare("default pen", bytes, read, (e) =>
+    e.change(text, { lineweight: "Default", linetype: "ByBlock", color: 0 }),
+  );
+  compare("clipped image", bytes, read, (e) =>
+    e.model((m) =>
+      m.image("maps/plan.png", [3, 1], {
+        pixels: [90, 60],
+        width: 2,
+        rotation: 21,
+        clip: [
+          [-0, 0],
+          [10, 25],
+          [30, 5],
+        ],
+      }),
+    ),
+  );
+  await lineEndings();
   compare("copy", bytes, read, (e) => e.copy([text, line, arc], { by: [2, 3] }));
 
   const changed = compare("add and copy", bytes, read, (e) => {
@@ -327,6 +388,14 @@ try {
       on: false,
       freeze: ["RED"],
     }),
+  );
+
+  const frozen = compare("freeze", hostFile, sheet, (e) =>
+    e.viewport(viewport, { freeze: ["RED"] }),
+  );
+
+  compare("thaw", frozen, await dxfEditor.read(frozen), (e) =>
+    e.viewport(viewport, { thaw: ["RED"] }),
   );
   refuse(
     hostFile,

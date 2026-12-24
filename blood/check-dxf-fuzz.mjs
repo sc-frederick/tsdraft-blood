@@ -16,6 +16,7 @@ import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
 import { dxfFile } from "../src/edit/dxf.ts";
 import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
+import { frameData } from "../test/ole-drawing.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
 import { createEngine } from "./engine.mjs";
@@ -171,7 +172,8 @@ function difference(expected, actual) {
     if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return `${path}: prototype`;
     const keys = Object.keys(a);
 
-    if (keys.length !== Object.keys(b).length || !keys.every((key) => Object.hasOwn(b, key)))
+    // Messages list counts in the order of their keys.
+    if (keys.join("\0") !== Object.keys(b).join("\0"))
       return `${path}: want keys ${keys}, got ${Object.keys(b)}`;
 
     for (const key of keys) {
@@ -326,6 +328,28 @@ const blanked = [40, 43, 45, 90, 140, 141, 145, 170, 171, 172, 174, 175, 272, 27
   },
 );
 
+// Two sheets with a picture each. The file has sheet B first, which says its picture holds nearly
+// all the bytes a read may, so A has no room for its own, even in a read of A alone.
+const spentFrame = (() => {
+  const d = createDrawing();
+
+  for (const name of ["A", "B"]) d.layout(name, { paper: "ARCH D" }, () => d.line([0, 0], [1, 1]));
+  const data = frameData();
+  const groups = data.toString("hex").match(/.{1,252}/g);
+  const sizes = [100_662_912, data.length];
+
+  return Buffer.from(
+    toDXF(d.build()).replace(
+      /(\n *0\r\n)LINE(\r\n[^]*?\n100\r\n)AcDbLine\r\n[^]*?(?=\n *0\r\n[A-Z])/g,
+      (_, a, b) => {
+        const lines = ["AcDbOle2Frame", "70", "2", "90", sizes.shift()];
+
+        return `${a}OLE2FRAME${b}${[...lines, ...groups.flatMap((g) => ["310", g]), "1", "OLE"].join("\r\n")}\r`;
+      },
+    ),
+  );
+})();
+
 // Files that once read otherwise, with their options and form.
 const fixed = [
   [bookColor, { geometry: true, only: { layouts: ["One"] } }, 0],
@@ -375,6 +399,26 @@ const fixed = [
       "EOF",
     ),
     { geometry: true },
+    0,
+  ],
+  // Counts of what is left out, in the order the file has them.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 LINE 5 A0 8 0 10 0 20 0 11 1 21 1".split(" "),
+        ..."0 ACAD_PROXY_ENTITY 5 A1 8 0 0 LINE 5 A2 8 0 60 1 10 0 20 0 11 1 21 1".split(" "),
+        ..."0 XLINE 5 A3 8 0 10 0 20 0 30 0 11 0 21 0 31 1 0 ACAD_PROXY_ENTITY 5 A4 8 0".split(" "),
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
+  [
+    spentFrame,
+    { geometry: true, olePictures: true, oleObjects: true, only: { layouts: ["A"] } },
     0,
   ],
   // Lines too long for a read, which arrive in many pieces.

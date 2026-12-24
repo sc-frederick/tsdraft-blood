@@ -47,7 +47,7 @@ function renamed(font, name) {
 }
 
 export async function checkImported(call) {
-  // Pictures, PDFs and edited files Blood answered, rather than TypeScript.
+  // Pictures, PDFs and edits Blood took part in, rather than TypeScript alone.
   let pictures = 0;
 
   const engine = createAdapters((name, ...args) => {
@@ -55,7 +55,7 @@ export async function checkImported(call) {
 
     if (name === "tsdraft_output" && result && result.length !== 4) pictures++;
 
-    if (/^tsdraft_rewrite_d(xf|wg)$/.test(name) && result) pictures++;
+    if (/^tsdraft_(rewrite_dwg|dxf_document)$/.test(name) && result) pictures++;
 
     return result;
   });
@@ -217,8 +217,8 @@ export async function checkImported(call) {
   check("font name", () => engine.toPDF(noted, { fonts }), toPDF(noted, { fonts }));
 
   // A note keeps the paragraph and font codes its new text gives, and words
-  // replaced in a paragraph stay words. The editor writes a file in Blood
-  // when it has read it there too.
+  // replaced in a paragraph stay words. Blood writes a DWG that it has read,
+  // and lists a DXF's records for the editor.
   marked.paragraph("SEE PLANS", { at: [1, 20], height: 0.5 });
   const marks = marked.build();
   const path = { replace: ["PLANS", "C:\\Plans {A}"] };

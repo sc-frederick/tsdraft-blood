@@ -10,7 +10,6 @@ import { addedOf, startsOf } from "./added.ts";
 import { planRecord } from "./additions.ts";
 import { replacement, withReplacement, writesAdditions } from "./replaced.ts";
 import {
-  type AddedRecords,
   addedRecords,
   addRecord,
   dxfAdditionsFile,
@@ -19,7 +18,7 @@ import {
 } from "./dxf-additions.ts";
 import { EditError, editToMake, type Edit } from "./model.ts";
 import { copies, copyPlan } from "./copy.ts";
-import { copiedRecords, type CopiedRecords } from "./dxf-copy.ts";
+import { copiedRecords } from "./dxf-copy.ts";
 import { xrefPathsHeld } from "./xref.ts";
 
 /** What an edit asks of a file as a whole: its SHA-256, and where its records are. */
@@ -125,7 +124,9 @@ export function editDXFWith(
         ? recordEdits(bytes, doc, stated, read)
         : { erased: new Set<number>(), patched: new Map<number, Uint8Array>() };
 
-    let extra: { readonly copied: CopiedRecords; readonly added: AddedRecords } | undefined;
+    let before: ReadonlyMap<number, string> = new Map();
+    let texts: ReadonlyMap<number, string> = new Map();
+    let seed: ReturnType<typeof withHandseed>;
 
     if (adds || copying) {
       const file = dxfAdditionsFile(bytes, doc);
@@ -162,15 +163,6 @@ export function editDXFWith(
               base,
             );
 
-      extra = { copied, added };
-    }
-
-    let before: ReadonlyMap<number, string> = new Map();
-    let texts: ReadonlyMap<number, string> = new Map();
-    let seed: ReturnType<typeof withHandseed>;
-
-    if (extra) {
-      const { copied, added } = extra;
       const joined = new Map(copied.before);
 
       for (const [i, t] of added.before) joined.set(i, (joined.get(i) ?? "") + t);
