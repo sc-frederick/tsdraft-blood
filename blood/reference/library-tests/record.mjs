@@ -112,7 +112,8 @@ function paperOf(value) {
 
 /** A value as JSON, or {"$": "large"}. */
 function encode(value, notes, argument = false) {
-  room = MOST;
+  // A long text or file the reference gives is kept as its hashes.
+  room = !argument && (typeof value === "string" || value instanceof Uint8Array) ? Infinity : MOST;
   shown = argument;
   try {
     return coded(value, notes, []);
@@ -346,10 +347,19 @@ function pdfPlain(bytes) {
     const data = pdf.subarray(start, start + size);
     const packed = head.includes("/FlateDecode");
     out.push(Buffer.from((packed ? head.replace(/\/Length \d+/, "/Length ") : head) + "\nstream\n", "latin1"));
-    out.push(packed ? inflateSync(data) : data);
+    out.push(packed ? inflated(data) : data);
     from = start + size;
   }
   return new Uint8Array(Buffer.concat([...out, pdf.subarray(from, end)]));
+}
+
+// The data of a broken PNG goes into the PDF as it is.
+function inflated(data) {
+  try {
+    return inflateSync(data);
+  } catch {
+    return data;
+  }
 }
 
 const draws = (g) =>
