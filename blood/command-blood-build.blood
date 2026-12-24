@@ -284,19 +284,19 @@ priv fn blood_problem_json(p: BloodProblem, name: str) -> str {
 priv struct BloodReply {
     ok: bool = false
     timed_out: bool = false
+    exit: str = ""
     text: str = ""
 }
 
-// This leaves the compiler on LLVM. Its own x64 backend is no faster when a
-// number changes and takes twice as long when a function is added or removed.
-// Its --json doubles the time of a build, so the messages come from stderr.
-// A client that cancels an MCP call ends the compiler too.
-priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
+// Run the compiler in the workspace. Its --json doubles the time of a build,
+// so the messages come from stderr. A client that cancels an MCP call ends it too.
+priv fn blood_run(compiler: str, work: str, args: [str], watch: bool, mut input: MctInput, limit: u64) -> BloodReply
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     let cmd = std.sys.command("/usr/bin/env")
     cmd.cwd = work.clone()
     if watch { cmd.args.push("BLOOD_DAEMON=1") }
-    for arg in [compiler.clone(),"build","tsdraft_run.main","--dev","-o",out.clone()] { cmd.args.push(arg.clone()) }
+    cmd.args.push(compiler.clone())
+    for arg in args { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = limit
     let said = std.path.join(work,"stderr.txt")
     let options = std.sys.SpawnOptions.piped()
@@ -315,12 +315,20 @@ priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input
         e => { child.abort(); fail e }
     }
     if reply.timed_out { child.abort(); return move reply }
-    reply.ok = child.wait()? is .Code { code:0 }
+    reply.exit = "${child.wait()?}"
+    reply.ok = reply.exit == "${std.sys.Exit.Code { code:0 }}"
     if !reply.ok {
         reply.text = std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(said,1048576) ?? std.bytes.Bytes.new()).view_of())
         reply.text.push(std.text.from_utf8_lossy(bytes.view_of()))
     }
     move reply
+}
+
+// This leaves the compiler on LLVM. Its own x64 backend is no faster when a
+// number changes and takes twice as long when a function is added or removed.
+priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    blood_run(compiler,work,["build","tsdraft_run.main","--dev","-o",out.clone()],watch,mut input,limit)?
 }
 
 // The compiler's messages, or whatever it said in their place.
@@ -361,10 +369,44 @@ priv fn blood_failed(mut defaults: RenderDefaults, problem: BloodProblem, name: 
     drawing_error("$place${problem.message}")
 }
 
-/// Give the program for a drawing file, compiling it if its sources changed.
-priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodProgram
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    let start = std.sys.Clock.now()
+// Say in the user's terms what the compiler said about the staged files.
+priv fn blood_explain(list: [str], task: BloodTask) -> BloodProblem needs { std.sys.Fs } {
+    let problem = blood_problem(list,task.names,task.shifts)
+    if !problem.missing.is_empty() {
+        let place = blood_definer(task.path,problem.missing,task.names)
+        if !place.is_empty() { problem.message.push(". $place defines it. Add the line // include $place") }
+    }
+    if problem.file.is_empty() && problem.message.starts_with("`tsdraft.") && (try problem.message.find("` is declared in ")) is .Ok(end) {
+        let name = problem.message[9..end].clone()
+        for s in task.sources {
+            let line = blood_line(s.text,name)
+            if line == 0 { continue }
+            problem.file = s.path.clone()
+            problem.line = line
+            problem.message = "tsdraft already has a public $name. Rename this one"
+            break
+        }
+    }
+    move problem
+}
+
+// What a build or a check of one drawing needs, and the key of its answer.
+priv struct BloodTask {
+    path: str
+    sources: Vec<BloodSource>
+    names: Vec<str> = []
+    shifts: Vec<u64> = []
+    form: BloodForm
+    entry: str
+    compiler: str
+    library: str
+    mark: str
+    root: str
+    key: str = ""
+}
+
+priv fn blood_task(path: str, folder: str, mut files: RenderQueue) -> BloodTask
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
     let trouble = BloodProblem { file:path.clone() }
     let sources = blood_gather(path,folder,mut files.sources,mut trouble) catch {
         DrawingError { message } => { trouble.message = message; fail blood_failed(mut files.defaults,trouble,"LoadError") }
@@ -381,31 +423,40 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     for part in [BLOOD_FORMAT.clone(),compiler.clone(),blood_mark(compiler),mark.clone(),entry.clone()] {
         hash.update("${part.len()}:$part")
     }
-    let result = BloodProgram {}
+    let names: Vec<str> = []
+    let shifts: Vec<u64> = []
     for s in sources {
         hash.update("${s.text.len()}:${s.text}")
-        result.names.push(s.path.clone())
-        result.shifts.push(s.shift)
+        names.push(s.path.clone())
+        shifts.push(s.shift)
     }
     let digest = hash.finish()
-    let key = std.enc.hex_str_in(digest[0..20],.Lower)
-    let root = std.path.join(blood_cache()?,"programs-1")
-    let programs = std.path.join(root,"built")
-    result.exe = std.path.join(programs,key)
+    BloodTask { path:path.clone(),sources:move sources,names:move names,shifts:move shifts,form:move form,entry:move entry,compiler:move compiler,
+        library:move library,mark:move mark,root:std.path.join(blood_cache()?,"programs-1"),key:std.enc.hex_str_in(digest[0..20],.Lower) }
+}
+
+/// Give the program for a drawing file, compiling it if its sources changed.
+priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodProgram
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let task = blood_task(path,folder,mut files)?
+    let result = BloodProgram { names:task.names.clone(),shifts:task.shifts.clone() }
+    let programs = std.path.join(task.root,"built")
+    result.exe = std.path.join(programs,task.key)
     if std.sys.Fs.exists(result.exe)? { result.ms = render_elapsed(start); return move result }
-    let work = std.path.join(root,"work")
+    let work = std.path.join(task.root,"work")
     std.sys.Fs.make_dir_all(programs)?
     std.sys.Fs.make_dir_all(work)?
     let exe = result.exe.clone()
     let watch = files.memory
-    let edits = blood_has(form,"edit")
-    let output = std.sys.Fs.with_lock(std.path.join(root,"lock"),.Exclusive) {
+    let edits = blood_has(task.form,"edit")
+    let output = std.sys.Fs.with_lock(std.path.join(task.root,"lock"),.Exclusive) {
         // Another command may have built the same drawing while this one waited.
         if std.sys.Fs.exists(exe)? { return Option<BloodReply>.None }
-        blood_install(library,work,mark)?
-        blood_stage(work,sources,entry)?
+        blood_install(task.library,work,task.mark)?
+        blood_stage(work,task.sources,task.entry)?
         let made = std.path.join(work,if edits { "edit" } else { "out" })
-        let output = blood_compile(compiler,work,made,watch,mut files.mcp)?
+        let output = blood_compile(task.compiler,work,made,watch,mut files.mcp)?
         if output.ok {
             // The next build patches this file, whichever drawing it is for.
             // Without the file it would generate the whole library again.
@@ -420,27 +471,12 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     if reply.ok { return move result }
     if reply.timed_out { fail drawing_error("Compiling the drawing took longer than 5 minutes") }
     let list = blood_diagnostics(reply.text)
-    let problem = blood_problem(list,result.names,result.shifts)
-    if !problem.missing.is_empty() {
-        let place = blood_definer(path,problem.missing,result.names)
-        if !place.is_empty() { problem.message.push(". $place defines it. Add the line // include $place") }
-    }
-    if problem.file.is_empty() && problem.message.starts_with("`tsdraft.") && (try problem.message.find("` is declared in ")) is .Ok(end) {
-        let name = problem.message[9..end].clone()
-        for s in sources {
-            let line = blood_line(s.text,name)
-            if line == 0 { continue }
-            problem.file = s.path.clone()
-            problem.line = line
-            problem.message = "tsdraft already has a public $name. Rename this one"
-            break
-        }
-    }
+    let problem = blood_explain(list,task)
     // Only the generated main is wrong when a function has another type.
     if problem.file.is_empty() && problem.text.contains("drawing/entry.blood") {
-        let name = if blood_has(form,"edit") { "edit" } else { "drawing" }
+        let name = if blood_has(task.form,"edit") { "edit" } else { "drawing" }
         problem.file = path.clone()
-        problem.line = form.lines.get_cloned(name) ?? 0
+        problem.line = task.form.lines.get_cloned(name) ?? 0
         problem.message = "${blood_shape(name)}. ${problem.message}"
     }
     fail blood_failed(mut files.defaults,problem,"CompileError")
