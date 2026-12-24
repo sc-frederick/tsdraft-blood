@@ -150,6 +150,36 @@ version. Two differences stay. `readDXFJSON` and `readDWGJSON` list some keys in
 `plotJSON`, `svgJSON`, `dwgJSON`, `inspectTextJSON`, `inspectDimensionsJSON` and `checkIntentJSON`
 can refuse a drawing that has an error, as `fromJSON` does, where the plain call takes it.
 
+## The installed command
+
+`tsdraft render` starts a process for the build, one for the PNGs and one for the PDFs. Each used to
+load the library and the engine, for 200 to 260 ms, and to compile the Wasm at its first call. Now
+[pack.mjs](pack.mjs) gives each process only the modules it uses, and Blood only the steps it wins.
+Milliseconds for the permit set's `render`, and for a render of its DXF from `readSet` down, both on
+Wasm, measured 2026-12-24:
+
+| Step                                     | Blood | TypeScript |
+| ---------------------------------------- | ----: | ---------: |
+| `drawingPictures`                        |   231 |      1,296 |
+| `textWarnings`                           |   268 |        759 |
+| `dimensionWarnings`                      |    49 |         91 |
+| `drawingSummaries`                       |    23 |         47 |
+| Parse the options, which loaded Blood    |    76 |          1 |
+| `exportedXrefs`                          |    57 |          4 |
+| Fonts for 16 PNGs                        |    85 |         16 |
+| `intentWarnings`                         |    35 |          7 |
+| `farFromOrigin`                          |    18 |        0.3 |
+| `readSet`                                | 1,324 |      4,295 |
+| Prepare 16 pictures for the PNG renderer |   269 |        103 |
+| Look for blank sheets in 15 PNGs         |    89 |         78 |
+
+`inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
+share its snapshot of the drawing.
+
+A drawing with fewer than about 400 entities, counting the model again in each viewport, stays in
+TypeScript for `lint`, `toDXF` and the command's checks and pictures. See [small.mjs](small.mjs).
+Loading Blood takes longer than all of those together.
+
 ## TypeScript, small answers
 
 In TypeScript each of these takes under 1 ms. The median one takes 12 times as long through Wasm.
