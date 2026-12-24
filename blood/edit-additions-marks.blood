@@ -77,3 +77,102 @@ pub fn AdPlan.mark(mut p: AdPlan) fails { DrawingError } {
         for m in marks { p.marks.push(m.clone()) }
     }
 }
+
+priv fn rw_dxf_plain(n: std.json.DocNode, depth: u64) -> str fails { DrawingError } {
+    if depth > 32 { fail drawing_error("DXF mark nesting limit exceeded") }
+    if n.is_array() {
+        let parts: Vec<str> = []
+        let it = n.elems()
+        while it.next(n) is .Some(v) { parts.push(rw_dxf_plain(v, depth+1)?) }
+        return dx_array(parts)
+    }
+    if n.is_object() {
+        let keys: Vec<str> = []
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            let key = f.key_str()
+            if key != "handle" && !key.ends_with("Handle") { keys.push(move key) }
+        }
+        keys.sort_by() { a, b => std.Ord.cmp(a, b) }
+        let o = DxJson {}
+        for k in keys { o.put(k, rw_dxf_plain(cad_field(n, k), depth+1)?) }
+        return o.json()
+    }
+    if n.as_f64() is .Some(x) {
+        // Mark format 1 uses JSON numbers after rounding to six decimals.
+        // Both an input -0 and a coordinate that rounded to -0 write as 0.
+        let rounded = lint_written(x)
+        if rounded == 0.0 { return "0" }
+        return model_number(rounded)
+    }
+    std.text.from_utf8_slice(n.raw_bytes()) ?? fail drawing_error("Invalid DXF mark value")
+}
+
+priv fn rw_dxf_hash(e: std.json.DocNode) -> str fails { DrawingError } {
+    let kind = cad_str(e, "kind")
+    let fields = match kind {
+        "line" => "from to"
+        "polyline" => "points closed bulges width widths linetypeGeneration heavy"
+        "circle" => "center radius"
+        "arc" => "center radius start end"
+        "text" => "value point backward upsideDown height rotation style align valign widthFactor oblique"
+        "mtext" => "at height width attachment rotation style value lineSpacing lineSpacingStyle columns mask"
+        "point" => "at rotation"
+        "insert" => "block at scale rotation attributes clip"
+        "dimension" => "type from to line angle textAt text textBelow style"
+        "radial-dimension" => "type center point start jog placed textAt text textBelow style"
+        "angular-dimension" => "type vertex from to first second at placed textAt text textBelow style"
+        "ordinate-dimension" => "axis origin feature leaderEnd placed textAt text textBelow style"
+        "arc-length-dimension" => "center radius startAngle endAngle at placed partial textAt text textBelow style"
+        "multileader" => "style shafts at direction landing shaft text textAttachment width textHeight textStyle arrowSize frame mask roots attachments left right top bottom vertical block name scale rotation attributes"
+        "table" => "style at direction rows columns title header cells"
+        "image" => "path pixels at u v clip invertClip transparent hidden brightness contrast fade"
+        "underlay" => "path page at scale rotation clip invertClip hidden monochrome fade contrast"
+        "solid" | "wipeout" => "points"
+        "hatch" => "pattern solid style loops patternType patternAngle patternScale crossed patternLines gradient"
+        "ellipse" => "center majorAxis ratio startParameter endParameter normal"
+        "spline" => "degree controlPoints weights closed periodic fitPoints startTangent endTangent fitTolerance knotSpacing"
+        _ => { fail drawing_error("Unsupported DXF addition mark for $kind") }
+    }
+    let keys = "kind layer color trueColor colorBook alpha linetype lineweight linetypeScale $fields".split(" ")
+    keys.sort_by() { a, b => std.Ord.cmp(a, b) }
+    let o = DxJson {}
+    for key in keys {
+        if key == "style" && cad_str(e, "style") == RW_DXF_STANDARD { o.text("style", "Standard") }
+        else if key == "point" && kind == "text" {
+            let point = e.get("alignAt") ?? cad_field(e, "at")
+            o.put(key, rw_dxf_plain(point, 0)?)
+        } else if (kind == "insert" && key == "attributes") || (kind == "multileader" && key == "roots") || (kind == "hatch" && key == "loops") {
+            let list = e.get(key) ?? continue
+            let parts: Vec<str> = []
+            let it = list.elems()
+            while it.next(list) is .Some(n) {
+                let item = DxJson {}
+                if kind == "hatch" {
+                    rw_dxf_fields(mut item, n, "points bulges flags boundaries")?
+                } else if kind == "insert" {
+                    rw_dxf_fields(mut item, n, "layer color trueColor colorBook alpha linetype lineweight linetypeScale height rotation style align valign widthFactor oblique tag value invisible paragraph backward upsideDown")?
+                    item.put("point", rw_dxf_raw(n.get("alignAt") ?? cad_field(n, "at"))?)
+                } else {
+                    rw_dxf_fields(mut item, n, "at direction landing shafts")?
+                }
+                let text = item.json()
+                let doc = std.json.Doc.parse(text) ?? fail drawing_error("Invalid nested DXF mark")
+                parts.push(rw_dxf_plain(doc.root(), 0)?)
+            }
+            o.array(key, parts)
+        } else if e.get(key) is .Some(v) { o.put(key, rw_dxf_plain(v, 0)?) }
+    }
+    let digest = std.enc.hex_str_in(std.crypto.sha256(o.json()), .Lower)
+    digest[0..32].clone()
+}
+
+priv fn rw_dxf_id(e: std.json.DocNode, i: u64, space: str) -> str {
+    let auto = if space.is_empty() { "@model/$i" } else { "@layout/$space/$i" }
+    cad_str(e, "id", auto)
+}
+
+test "edit marks normalize signed zeros after rounding without losing small nonzero values" {
+    let input = read_json("[-0.0,0,-0.00000049,0.00000049,-0.00000051,0.00000051,-2.125]")?
+    assert rw_dxf_plain(input.root(), 0)? == "[0,0,0,0,-0.000001,0.000001,-2.125]"
+}
