@@ -151,9 +151,15 @@ value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, a
 
 - `1e999`. JavaScript reads it as Infinity and Blood as no number, so both must refuse it, in any words.
 - In a drawing with an error, the warning that a viewport shows none of it.
-- In a drawing with an error, 34 lines on how small or large an item plots, for an item the error names.
+- In a drawing with an error, 31 lines on how small or large an item plots, for an item the error names.
   The tests count them.
-- What `toSVG` draws of a drawing that `toDXF` refuses. It must only end in time.
+- How `toSVG` fails at a drawing that `toDXF` refuses, and whether it does where npm's throws. It must
+  only end in time.
+- 278 drawings of that kind whose pictures differ, listed with the reasons in
+  [SWEEP-PICTURES.md](SWEEP-PICTURES.md).
+
+`data/library/sweep-pictures.zst` has the checksum of each picture npm drew: 3,796 different ones, of
+model space and of each sheet. npm drew the model space of 8,260 of the drawings that `toDXF` refuses.
 
 To list what differs, build `tsdraft.sweep_check.main` and run it with a share, such as `1 7`.
 `node blood/reference/capture.mjs sweep` records it again.

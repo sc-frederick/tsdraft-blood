@@ -279,8 +279,7 @@ messages and the same files. Of the drawings:
 
 - 39 already had an error, and Blood added or left out the warning that a viewport shows none of the drawing.
 - 15 had a number of 1e17 or more. Blood says that it could not check the drawing in full. TypeScript gave rules that measure with such numbers.
-- A text or an image path with an emoji is left out of the picture of a drawing that `lint` refuses for it. TypeScript drew it.
-- 7 of 600 with a wrong value are not drawn at all, each with a message. TypeScript drew the rest of the drawing.
+- One with an error is drawn as TypeScript drew it. [SWEEP-PICTURES.md](SWEEP-PICTURES.md) lists the pictures that differ among 8,260.
 
 A drawing as JSON may still hold 64 MiB, as in the npm command. The TypeScript library had no limit.
 `inspect` says that blocks nested more than 512 deep are too deep. TypeScript 0.9.1 answered at 20,000.

@@ -88,8 +88,8 @@ it is refused:
 - `command` 13 14 15 16 17 18 19 20 21 22 23 24
 
 `lint` declined two calls and gives TypeScript's error for them now. It leaves out the warning TypeScript
-adds, that a viewport shows none of the drawing, until the error is fixed. A drawing with an error is
-not written either way:
+adds, that a viewport shows none of the drawing, until the error is fixed. The SVG, the PDF and the other
+warnings of `render` are TypeScript's. A drawing with an error is not written either way:
 
 - calls of `model` 1284 1427
 
