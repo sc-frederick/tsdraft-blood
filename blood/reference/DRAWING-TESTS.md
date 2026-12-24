@@ -29,11 +29,11 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `model-colors` | 4 | 3 | 0 | 0 | 1 |
 | `named-linetypes` | 5 | 0 | 0 | 0 | 5 |
 | `paragraphs` | 22 | 19 | 0 | 0 | 3 |
-| `patterns` | 8 | 5 | 0 | 0 | 3 |
+| `patterns` | 8 | 7 | 0 | 0 | 1 |
 | `pdf-links` | 11 | 8 | 0 | 0 | 3 |
 | `pdf-pages` | 24 | 21 | 0 | 0 | 3 |
 | `pdf` | 12 | 5 | 0 | 0 | 7 |
-| `place-callouts` | 74 | 67 | 0 | 0 | 7 |
+| `place-callouts` | 74 | 69 | 0 | 0 | 5 |
 | `plan-set` | 1 | 1 | 0 | 0 | 0 |
 | `point-options` | 3 | 2 | 0 | 0 | 1 |
 | `points` | 11 | 10 | 0 | 0 | 1 |
@@ -52,7 +52,7 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `viewport-notes` | 6 | 5 | 0 | 0 | 1 |
 | `xrefs` | 10 | 9 | 0 | 0 | 1 |
 | `bounded` | 37 | 18 | 0 | 0 | 19 |
-| **All** | 698 | 543 | 2 | 0 | 153 |
+| **All** | 698 | 547 | 2 | 0 | 149 |
 
 ## Failing
 
@@ -109,9 +109,7 @@ Each with the first call that differs, and how many do.
 - `paragraphs/04` a paragraph is read in time in proportion to its value, however it is made: 1 differ. `layoutParagraph: [3] is refused, and the reference takes it: MTEXT output exceeds 64 MiB`
 - `paragraphs/08` columns take a paragraph's lines in turn, where the leading CAD app sets them: 1 differ. `paragraphColumnsHeld: [10] no call of paragraphColumnsHeld yet`
 - `paragraphs/12` a line feed a file holds in a paragraph ends its line, as \P does: 8 differ. `toSVG: [21] is refused, and the reference takes it: Invalid live SVG model`
-- `patterns/02` a read hatch's pattern builds the same pattern lines again: 3 differ. `hatch: [12] cannot be written in Blood: no field flags`
-- `patterns/03` a named hatch uses the written scale and angle without moving the base: 2 differ. `hatch: [10] cannot be written in Blood: no field flags`
-- `patterns/04` a mirrored hatch's own crossed lines use their read directions: 3 differ. `hatch: [8] cannot be written in Blood: no field flags`
+- `patterns/04` a mirrored hatch's own crossed lines use their read directions: 1 differ. `hatchPatternOf: [13] is refused, and the reference takes it:`
 - `pdf-links/03` lint warns of a link that goes nowhere or reaches off its paper: 1 differ. `lint: [16] $[0].severity is "warning", wanted "error"`
 - `pdf-links/07` a link goes to a sheet of another drawing in a set of files: 1 differ. `toPDF: [10] is refused, and the reference takes it: Expected an xref object with at most 32 nesting levels`
 - `pdf-links/09` svgToPDF reads a link only as toSVG writes one: 4 differ. `svgToPDF: [11] is refused in other words`
@@ -125,11 +123,9 @@ Each with the first call that differs, and how many do.
 - `pdf/08` a page sets the thinnest pen 0 wide, turns ARCH E as the plotter holds it, and says what it lacks: 3 differ. `toPDF: [9] 3c028d359d29e151.bin differs at byte 3063 (line 58), wanted 3506 bytes, got 3488`
 - `pdf/11` a TrueType font given a file is embedded, cut to the characters set, each in its own glyph: 3 differ. `toPDF: [8] 11e34cdac0145cce.bin differs at byte 35 (line 4), wanted 7430 bytes, got 5627`
 - `pdf/12` with plotTransparency an entity plots in a transparency group at its opacity, and opaque without: 1 differ. `svgToPDF: [61] is refused in other words`
-- `place-callouts/09` a leader style named by a standard's id is found as d.leader finds it: 1 differ. `drawCallouts: [10] $[0].placed is false, wanted true`
-- `place-callouts/14` under a standard a callout takes a view and a style's id, and its leader suits the builder: 2 differ. `view: [14] is refused, and the reference takes it: view() declares a view at a scale of the drawing's standard, and this drawing has none. Draw to a standard with createDrawing({ standard }), or give a viewport its ratio`
 - `place-callouts/30` a style of the file tsdraft cannot draw says why, not that it is not defined: 2 differ. `linearDimension: [7] is refused in other words`
-- `place-callouts/34` under a standard, an undrawn file leader style says why it cannot be drawn: 1 differ. `leader: [8] is refused in other words`
-- `place-callouts/36` under a standard, the firm's own leader style refuses a view its builder did not declare: 3 differ. `leader: [12] is refused in other words`
+- `place-callouts/34` under a standard, an undrawn file leader style says why it cannot be drawn: 1 differ. `leader: [8] is taken, and the reference refuses it: Leader style "N" is the file's, but tsdraft cannot draw one in it: it draws no leader lines. Give another style tsdraft can draw, or define one under a name the file does not hold`
+- `place-callouts/36` under a standard, the firm's own leader style refuses a view its builder did not declare: 1 differ. `leader: [12] is refused in other words`
 - `place-callouts/46` as: "lines" draws each note as a paragraph and its leader as a polyline, as clear: 2 differ. `inspect-read-text.readTextFrame: [430] no call of inspect-read-text.readTextFrame yet`
 - `place-callouts/70` a note's own path is skipped before the checks pick the linework it lies over, so a later line is still found: 1 differ. `inspect-read-text.inspectReadTextWith: [9] no call of inspect-read-text.inspectReadTextWith yet`
 - `point-options/01` builder options take point variables and keep a copy as a pair: 1 differ. `measureTable: [13] $.columns is missing, wanted [2]`

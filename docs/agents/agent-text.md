@@ -1,11 +1,11 @@
 # The text an agent reads
 
-Rules for agents who change what an agent using tsdraft reads: the guide in `docs/guide.md`,
-which is also the skill `draw`, since `tsdraft mcp` serves it as `SKILL.md` under the frontmatter
-in `cli/assets/skills/draw/SKILL.md`, with the pages beside the guide as the skill's other files
-(`cli/src/skills.ts`); the MCP server's instructions and its tools' descriptions
-(`cli/src/mcp.ts`); each command's `--help`; and the messages of a refusal or a diagnostic.
-[README.md](README.md) has the rules that hold for every change.
+Rules for agents who change what an agent using tsdraft reads: the guide in `docs/guide.md`, which is
+also the skill `draw`; the primer in `docs/blood.md`; the other pages in `docs/`, which `tsdraft docs`
+prints and `tsdraft mcp` serves as the skill's files; the MCP server's instructions and its tools'
+descriptions (`blood/command-mcp.blood`, `blood/command-mcp-execute.blood`); each command's `--help`
+(`blood/command-help.blood`); and the words of a refusal or a diagnostic. [README.md](README.md) has the
+rules that hold for every change.
 
 ## What the text is for
 
@@ -39,25 +39,31 @@ When a line goes in, look for one to take out.
 
 ## Where each thing goes
 
-| What                                                  | Where                                |
-| ----------------------------------------------------- | ------------------------------------ |
-| What every drawing needs: setup, the loop, the checks | `docs/guide.md`, which is the skill  |
-| What every MCP run needs before the skill is read     | The server's instructions            |
-| What one tool or argument does                        | Its description in `cli/src/mcp.ts`  |
-| What some drawings need: a kind of entity, sheets     | Its page, routed from the guide      |
-| A command's arguments and what it prints              | `docs/command.md`; `--help` is short |
-| What to do when a call is wrong                       | The refusal or diagnostic itself     |
-| How tsdraft works inside                              | A page in `docs/agents/`             |
-| What changed and when                                 | `CHANGELOG.md`                       |
-| Why a line was added or cut                           | The pull request                     |
+| What | Where |
+| --- | --- |
+| What every drawing needs: setup, the loop, the checks | `docs/guide.md`, which is the skill |
+| What an agent needs to write Blood at all | `docs/blood.md`, under 1,500 tokens |
+| What every MCP run needs before the skill is read | The server's instructions |
+| What one tool or argument does | Its description in `blood/command-mcp.blood` |
+| What some drawings need: a kind of entity, sheets | Its page, routed from the guide |
+| A command's arguments and what it prints | `docs/command.md`; `--help` is short |
+| What to do when a call is wrong | The refusal or diagnostic itself |
+| How tsdraft works inside | A page in `docs/agents/` |
+| What changed and when | `CHANGELOG.md` |
+| Why a line was added or cut | The pull request |
 
 ## Writing it
 
 - Show the real command and the output it really gives, cut to the part that matters, never
   a made-up one.
-- Run every command and snippet before it ships, and again when what it shows changes.
+- Run every command and snippet before it ships, and again when what it shows changes. The tests build
+  every `blood` sample in the pages, the skills and the readmes, and draw the guide's drawing to compare
+  what the guide says `render` prints (`blood/docs-loop-tests.blood`). A sample that is part of a drawing
+  gets the rest from `blood/doc-samples-given.blood`. Mark one that must not build as `text`.
 - A number names where it comes from: a limit in the code, the format, or a run that was
   measured.
+- Name a Blood call as Blood spells it, `text_height` and not `textHeight`. The names of fields in JSON
+  keep their own spelling.
 - Say what a check does not establish, beside what it does.
 - Keep a fact's condition with it. "Only where…" and "unless…" are what a short line drops first.
 

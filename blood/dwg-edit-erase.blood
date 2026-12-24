@@ -1,0 +1,228 @@
+// What an erasure takes out of a DWG, and how each record that refers to it
+// changes. Every reference to what goes, from a record that stays, must be one
+// a rule here takes out of a list of that record. edit-erase.ts is the reference.
+namespace tsdraft
+
+// The statement that takes out each record.
+pub struct DeGone { by: std.BTreeMap<u64,u64> = std.BTreeMap.new(), order: Vec<u64> = [] }
+
+pub fn DeGone.has(g: DeGone, i: u64) -> bool { g.by.contains(i) }
+
+pub fn DeGone.take(mut g: DeGone, i: u64, s: u64) {
+    if g.by.contains(i) { return }
+    g.by.insert(i,s)
+    g.order.push(i)
+}
+
+priv fn de_control(kind: u16) -> bool {
+    kind == 48 || kind == 50 || kind == 52 || kind == 56 || kind == 60 || kind == 62 || kind == 64 || kind == 66 || kind == 68
+}
+
+priv fn de_dimension(kind: str) -> bool { kind == "DIMENSION" || kind == "LARGE_RADIAL_DIMENSION" || kind == "ARC_DIMENSION" }
+
+// Takes the handles `gone` names out of a list of record i, with what is kept
+// beside each by its place, and sets the list's count.
+priv fn de_unlist(f: DeFile, i: u64, mut r: DgValue, gone: DeGone, list: str, beside: str, count: str) {
+    let at = r.find(list)
+    if at == r.children.len() { return }
+    let kept: Vec<bool> = []
+    let whole = true
+    for h in r.children[at].children {
+        let t = f.index(f.key(i,h))
+        let keep = if t is .Some(k) { !gone.has(k) } else { true }
+        if !keep { whole = false }
+        kept.push(keep)
+    }
+    if whole { return }
+    for key in [list.clone(),beside.clone()] {
+        let k = r.find(key)
+        if key.is_empty() || k == r.children.len() { continue }
+        // A list of bytes keeps one a place too.
+        let bytes: Vec<u8> = []
+        for j in 0..r.children[k].bytes.len() { if j >= kept.len() || kept[j] { bytes.push(r.children[k].bytes[j]) } }
+        r.children[k].bytes = move bytes
+        let left: Vec<DgValue> = []
+        for j in 0..r.children[k].children.len() {
+            if j >= kept.len() || kept[j] { left.push(std.mem.replace(mut r.children[k].children[j],DgValue {})) }
+        }
+        r.children[k].children = move left
+    }
+    if !count.is_empty() { let n = r.children[at].children.len(); r.put_n(count,n.to_f64()) }
+}
+
+priv fn de_unlist_all(f: DeFile, i: u64, mut r: DgValue, gone: DeGone) {
+    let kind = f.doc.kinds[i]
+    let name = if f.doc.classes.get_view(kind.to_u64()) is .Some(c) { c.name.clone() } else { "" }
+    de_unlist(f,i,mut r,gone,"reactors","","reactorCount")
+    if kind == 49 {
+        de_unlist(f,i,mut r,gone,"ownedEntities","","ownedCount")
+        de_unlist(f,i,mut r,gone,"inserts","insertMarks","")
+    } else if de_control(kind) { de_unlist(f,i,mut r,gone,"entries","","entryCount") }
+    else if kind == 72 { de_unlist(f,i,mut r,gone,"entities","","entityCount") }
+    else if kind == 42 { de_unlist(f,i,mut r,gone,"entries","names","entryCount") }
+    else if name == "SORTENTSTABLE" { de_unlist(f,i,mut r,gone,"entities","sortHandles","entryCount") }
+    else if name == "FIELDLIST" { de_unlist(f,i,mut r,gone,"fields","","fieldCount") }
+}
+
+// The first handle of a record that goes, at any depth, by its field. The
+// reference looks from the last field to the first.
+priv fn de_left(f: DeFile, i: u64, r: DgValue, fields: Vec<DwField>, gone: DeGone, path: str) -> str {
+    let n = r.children.len()
+    for back in 0..n {
+        let v = r.children[n-1-back]
+        for g in fields {
+            if g.key != v.key { continue }
+            if g.kind != 0 && g.kind != 20 && g.kind != 21 { break }
+            let at = if path.is_empty() { v.key.clone() } else { "$path.${v.key}" }
+            let m = if g.list { v.children.len() } else { 1 }
+            for b in 0..m {
+                let k = m-1-b
+                let place = "$at${if g.list { ".$k" } else { "" }}"
+                let found = if g.list { de_left_in(f,i,v.children[k],g,gone,place) } else { de_left_in(f,i,v,g,gone,place) }
+                if !found.is_empty() { return found }
+            }
+            break
+        }
+    }
+    ""
+}
+
+priv fn de_left_in(f: DeFile, i: u64, v: DgValue, g: DwField, gone: DeGone, path: str) -> str {
+    if g.kind == 0 { return de_left(f,i,v,g.nested,gone,path) }
+    if f.index(f.key(i,v)) is .Some(t) { if gone.has(t) { return path.clone() } }
+    ""
+}
+
+// True when a picture's block is *D or *T, and only its table, what it owns
+// and the entity `of` refer to it.
+priv fn de_alone(mut f: DeFile, b: u64, of: u64) -> bool fails { DrawingError } {
+    if f.doc.kinds[b] != 49 || !f.why(b)?.is_empty() { return false }
+    let name = f.was(b)?.s("name").ascii_upper_str()
+    if !name.starts_with("*D") && !name.starts_with("*T") { return false }
+    let own: std.BTreeSet<u64> = std.BTreeSet.new()
+    let _ = own.insert(b)
+    let queue: Vec<u64> = [b]
+    let at: u64 = 0
+    while at < queue.len() {
+        for c in f.children(queue[at]) { if own.insert(c) { queue.push(c) } }
+        at += 1
+    }
+    for (r,_) in f.referrers(b) { if r != of && !own.contains(r) && !de_control(f.doc.kinds[r]) { return false } }
+    true
+}
+
+// Takes out each record `named` gives with its statement, and what it owns: an
+// insert's attributes, a polyline's vertices, a dictionary and its entries, and
+// the block of a picture.
+priv fn de_erase(mut f: DeFile, named: Vec<(u64,u64)>) -> DeGone fails { DrawingError } {
+    let gone = DeGone {}
+    if named.is_empty() { return gone }
+    for (i,s) in named { gone.take(i,s) }
+    let at: u64 = 0
+    while at < gone.order.len() {
+        let i = gone.order[at]
+        at += 1
+        let s = gone.by.get_cloned(i) ?? 0
+        if (f.doc.flags[i] & (DG_ANYTHING | DG_BROKEN)) != 0 {
+            let why = if (f.doc.flags[i] & DG_ANYTHING) != 0 { f.unread(i)?.0 } else { "its record does not read" }
+            fail de_error("The erasure takes out the ${f.what(i)}, whose references do not all read ($why), so what refers to it cannot be told",s)
+        }
+        if f.head(i)? is .Some(head) {
+            if head.is("hasDataStoreData",1.0) {
+                fail de_error("The erasure takes out the ${f.what(i)}, whose data the file's data storage holds, which no edit changes",s)
+            }
+        }
+        for c in f.children(i) { gone.take(c,s) }
+        let kind = f.kind(i)
+        if (de_dimension(kind) || kind == "ACAD_TABLE") && f.why(i)?.is_empty() {
+            if f.index(f.field_key(i,f.was(i)?,"block")) is .Some(b) { if de_alone(mut f,b,i)? { gone.take(b,s) } }
+        }
+    }
+    for v in f.vars.children {
+        if !(v.y >= 2.0 && v.y <= 5.0) || v.h == 0 { continue }
+        if f.index(v.h) is .Some(i) {
+            if gone.by.get_cloned(i) is .Some(s) { fail de_error("The erasure takes out the ${f.what(i)}, which the file's header names",s) }
+        }
+    }
+    let touched: Vec<(u64,u64)> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for e in gone.order {
+        let s = gone.by.get_cloned(e) ?? 0
+        for (r,at) in f.referrers(e) {
+            if gone.has(r) { continue }
+            let held = f.doc.refs.held[at]
+            if held != DG_IN_HANDLES {
+                fail de_error("The erasure takes out the ${f.what(e)}, which the ${f.what(r)} names in its ${if held == DG_IN_DATA { "data" } else { "extended data" }}",s)
+            }
+            if seen.insert(r) { touched.push((r,s)) }
+        }
+    }
+    f.search(gone,named[0].1)?
+    for (r,s) in touched {
+        let slot = f.touch(r,"The erasure",s)?
+        let rec = std.mem.replace(mut f.changed[slot].rec,DgValue {})
+        de_unlist_all(f,r,mut rec,gone)
+        let plan = f.decoder.layouts.of(f.doc.layout(r)) ?? 0
+        let left = de_left(f,r,rec,f.decoder.layouts.plans[plan].fields,gone,"")
+        if !left.is_empty() {
+            fail de_error("The erasure takes out what the ${f.what(r)} names by its $left, which no rule takes out of it, so it is refused",s)
+        }
+        f.changed[slot].rec = move rec
+    }
+    gone
+}
+
+// A record whose references do not all read may refer to what goes, but for an
+// XRECORD whose data alone does not read and holds none of the handles.
+pub fn DeFile.search(mut f: DeFile, gone: DeGone, first: u64) fails { DrawingError } {
+    for i in 0..f.count() {
+        if gone.has(i) || (f.doc.flags[i] & DG_REPLACED) != 0 || (f.doc.flags[i] & DG_ANYTHING) == 0 { continue }
+        let (why,data) = f.unread(i)?
+        let .Some(bytes) = data else {
+            fail de_error("The ${f.what(i)}'s references do not all read ($why), so it may refer to what the erasure takes out, and the erasure is refused. An edit may still move or change what it would take out",first)
+        }
+        let handles: Vec<u64> = []
+        for e in gone.order { handles.push(f.doc.handles[e]) }
+        if de_found(bytes,handles) is .Some(hit) {
+            let e = gone.order[hit.handle]
+            fail de_error("The erasure takes out the ${f.what(e)}, whose handle the ${f.what(i)}'s data holds at byte ${hit.at} as ${hit.how}, and $why, so it may refer to the ${f.what(e)}, and the erasure is refused. An edit may still move or change it",gone.by.get_cloned(e) ?? 0)
+        }
+    }
+}
+
+pub struct DeFound { at: u64, handle: u64, how: str }
+
+// The first place data holds one of the handles: as 8 bytes, lowest or highest
+// first, at any byte, then as its digits among hexadecimal digits of 8-bit
+// text, or of UTF-16 text lowest byte first.
+pub fn de_found(data: [u8], handles: Vec<u64>) -> Option<DeFound> {
+    let values: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for k in 0..handles.len() { if !values.contains(handles[k]) { values.insert(handles[k],k) } }
+    let at: u64 = 0
+    while at+8 <= data.len() {
+        if values.get_cloned(std.bytes.load_u64_le(data,at)) is .Some(k) { return .Some(DeFound { at,handle:k,how:"8 bytes lowest first" }) }
+        if values.get_cloned(std.bytes.load_u64_be(data,at)) is .Some(k) { return .Some(DeFound { at,handle:k,how:"8 bytes highest first" }) }
+        at += 1
+    }
+    for (width,from) in [(1u64,0u64),(2,0),(2,1)] {
+        let at = from
+        while at+width <= data.len() {
+            let value: u64 = 0
+            let p = at
+            // 14 digits hold any handle a read takes.
+            for n in 0..14 {
+                if p+width > data.len() || (width == 2 && data[p+1] != 0) || !std.text.is_ascii_hexdigit(data[p]) { break }
+                let c = data[p]
+                value = (value << 4) | (if c < 58 { c-48 } else { (c | 32)-87 }).to_u64()
+                p += width
+                // Its shortest form has no zero before it.
+                if value < 1u64 << (4*n) { break }
+                if values.get_cloned(value) is .Some(k) {
+                    return .Some(DeFound { at,handle:k,how:if width == 1 { "text" } else { "UTF-16 text, lowest byte first" } })
+                }
+            }
+            at += width
+        }
+    }
+    .None
+}

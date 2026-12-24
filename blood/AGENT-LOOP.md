@@ -21,17 +21,17 @@ Plain text on stdout. The first line always starts with the file and one of `dra
 is the 15-sheet set after its second-floor window heads went from 86 to 85 inches:
 
 ```text
-set.blood: drawn in 1.9 s. 104 changes since the last render, 38 s ago
+set.blood: drawn in 2.5 s. 104 changes since the last render, 38 s ago
 model: 102 changes, by layer
   A-ELEV-FINE: 54 moved
   A-GLAZ: 36 moved
   A-ANNO-TAGS: 12 moved
-  picture   out/set.changed.png
+  picture   out/set.changed.png  (3 of 11 areas)
 A-201
-  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F.; GARAGE" was "...SECOND FLOOR 7'-2" A.F.F.; GARAGE"  lib/kit.blood:103
+  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F.; GARAGE WINDOW" was "...SECOND FLOOR 7'-2" A.F.F.; GARAGE WINDOW"  lib/kit.blood:103
   picture   out/set.layout-A-201.changed.png
 A-202
-  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1" A.F.F." was "...SECOND FLOOR 7'-2" A.F.F."  lib/kit.blood:103
+  reworded  text on G-ANNO-TEXT "...SECOND FLOOR 7'-1"" was "...SECOND FLOOR 7'-2""  lib/kit.blood:103
   picture   out/set.layout-A-202.changed.png
 unchanged: G-001, C-101, A-101, A-102, A-103, A-301, A-601, S-101 and 5 more sheets
 problems: 0 new, 0 fixed, 722 as before
@@ -42,7 +42,8 @@ problems: 0 new, 0 fixed, 722 as before
   that drew it. Sheets that only show a change made elsewhere say so: `A-101, S-101: show changes of
   the model`.
 - **Pictures.** A `changed` picture is only the changed areas, with before on the left and after on the
-  right at one scale. At most four, the places with the most changes first. The rest of the pictures are
+  right at one scale. At most four, the places with the most changes first. The model's shows its three
+  busiest areas and says how many there are. The rest of the pictures are
   where they always were: `out/set.svg`, `out/set.png` and one of each per sheet. A PNG that would come
   out the same isn't drawn again.
 - **Identity.** An entity with an `id` or a handle keeps it. Without one, equal entities pair first, then
@@ -95,3 +96,29 @@ usually there.
 - `TSDRAFT_SESSION=off` keeps `render` from starting it. Nothing else changes.
 
 `tsdraft mcp` uses the same session, and its `render` tool gives the same text with the pictures as images.
+
+## What reads badly
+
+Notes from track 6, the first reader, after about 25 renders of a small plan and the site plan. The
+settled loop is good: 0.1 s for a render after a save, against 0.8 s without the session, and the
+report named each side effect.
+
+1. **The session makes the first minutes slower.** On starting it compiles every drawing that has a note
+   in the cache, one at a time, whatever its age. With eight old files there, a one-line save waited
+   17.2 s, then 4.9 s and 4.1 s, against 0.8 s with `TSDRAFT_SESSION=off`. Leave out notes older than the
+   15 minutes, and don't start on another drawing while one that is being edited waits.
+2. **`(guess)` where nothing else fits.** The only rectangle on `C-SETB` changed its size, and its line
+   says `(guess)`. An agent learns to skip the word.
+3. **A text that moved and was reworded** takes a line of coordinates: `changed text on A-BLDG at 40,41:
+   at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE`. Better: `reworded text on A-BLDG
+   "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE", and moved by 6,0`.
+4. **Layer 0 in a sum** is `0: 30 added`, which reads as a count of nothing. `layer 0: 30 added`.
+5. **Two kinds of `#`.** `#walk` in the changes is an `id`, and `line #4` in the problem on the same line
+   is a number no one can look up. The problem could say `line #walk`.
+6. **The pictures don't say where to look.** The halves have no `before` and `after`, and nothing marks
+   the change. On the site plan `25.0'` became `30.0'` in a picture of nine rows of figures. A thin box
+   around each change would do.
+7. **`changed.png` goes on the next render.** An agent that renders twice before it looks has lost the
+   picture, and the report says only that nothing changed.
+8. **One compile error at a time.** Two misspelled options in two calls took two rounds. `--check` found
+   one of them too, and printed it twice: under the first line and again under `check: 1 problem`.

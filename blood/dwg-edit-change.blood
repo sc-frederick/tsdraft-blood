@@ -1,0 +1,452 @@
+// Each change of an entity, a layer, a viewport and an xref, made in the
+// records it reaches. The values are those the read of the copy shows. A whole
+// value takes the fields of its text out, which the erasure makes.
+// edit-change.ts is the reference.
+namespace tsdraft
+
+// A lineweight's place in the list a DWG names one by: 29 is ByLayer, 30
+// ByBlock and 31 the default.
+priv fn de_weight(v: std.json.DocNode) -> f64 {
+    if v.as_str() is .Some(name) { return if name == "ByLayer" { 29.0 } else if name == "ByBlock" { 30.0 } else { 31.0 } }
+    let w = v.as_f64() ?? -3.0
+    for i in 0..24 { if dw_weight(i.to_i64()) == w { return i.to_f64() } }
+    31.0
+}
+
+pub fn DeFile.record_of(f: DeFile, handle: str, s: u64) -> u64 fails { DrawingError } {
+    f.index_hex(handle) ?? fail de_error("The file holds no record of the handle $handle",s)
+}
+
+// The handle of a layer or a linetype the read names, or an empty text.
+priv fn de_named(r: std.json.DocNode, x: LeIndex, list: str, name: str) -> str fails { DrawingError } {
+    let pos = x.names.get_cloned("$list/${author_key(name)}") ?? return ""
+    let n = le_node(cad_field(r,list),pos)?
+    if n.get("handle").is_some() { cad_str(n,"handle") } else { "" }
+}
+
+pub fn DeFile.set_pen(mut f: DeFile, slot: u64, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, s: u64) fails { DrawingError } {
+    if c.get("layer").is_some() {
+        let h = de_named(r,x,"layers",cad_str(c,"layer"))?
+        if h.is_empty() { fail de_error("The file holds no layer ${std.json.encode(cad_str(c,"layer"))}",s) }
+        let key = f.doc.handles[f.record_of(h,s)?]
+        f.changed[slot].rec.put_h("layer",5.0,key)
+    }
+    if c.get("color").is_some() || c.get("trueColor").is_some() {
+        let i = f.changed[slot].rec.find("color")
+        let was = if i < f.changed[slot].rec.children.len() { f.changed[slot].rec.children[i].clone() } else { DgValue {} }
+        let faded = dx_int32(was.x) & 0x2000
+        let next = DgValue { z:if faded != 0 { was.z } else { 0.0 } }
+        if c.get("trueColor").is_some() {
+            let rgb = cad_num(c,"trueColor").to_u64()
+            next.x = (0x8000 | faded | dw_nearest(rgb).to_i64()).to_f64()
+            next.y = (0xc2000000 | rgb).to_f64()
+        } else { next.x = (cad_num(c,"color").to_i64() | faded).to_f64() }
+        f.changed[slot].rec.put("color",move next)
+        f.changed[slot].rec.drop("colorBook")
+    }
+    if c.get("linetype").is_some() {
+        let given = cad_str(c,"linetype")
+        let name = pv_named(r,x,"linetypes",given)?
+        let key = author_key(given)
+        let known = key == "bylayer" || key == "byblock" || x.names.contains("linetypes/$key")
+        let flags: f64 = if !known { 3.0 } else if name == "ByLayer" { 0.0 } else if name == "ByBlock" { 1.0 }
+            else if name.ascii_lower_str() == "continuous" { 2.0 } else { 3.0 }
+        if flags == 3.0 {
+            let h = de_named(r,x,"linetypes",given)?
+            if h.is_empty() { fail de_error("The file holds no linetype ${std.json.encode(given)}",s) }
+            let line = f.doc.handles[f.record_of(h,s)?]
+            f.changed[slot].rec.put_h("linetype",5.0,line)
+        } else { f.changed[slot].rec.drop("linetype") }
+        f.changed[slot].rec.put_n("linetypeFlags",flags)
+    }
+    if c.get("lineweight") is .Some(w) { f.changed[slot].rec.put_n("lineweight",de_weight(w)) }
+    if c.get("linetypeScale").is_some() { f.changed[slot].rec.put_n("linetypeScale",cad_num(c,"linetypeScale")) }
+}
+
+// A text's new value as a DWG stores it: a backslash that starts an escape of
+// an old code page is one itself.
+priv fn de_stored(value: str, what: str, s: u64) -> str fails { DrawingError } {
+    let why = le_long(what,value)
+    if !why.is_empty() { fail de_error(why,s) }
+    let bytes: [u8] = value
+    let out = ""
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\\' || !dwg_multibyte(bytes,i) { continue }
+        out.push(value[from..i])
+        out.push("\\M+1005C")
+        from = i+1
+    }
+    if from == 0 { return value.clone() }
+    out.push(value[from..value.len()])
+    out
+}
+
+// A single-line text's value and place, from the read before and after.
+priv fn de_set_line(mut r: DgValue, was: std.json.DocNode, now: std.json.DocNode, read: std.json.DocNode, x: LeIndex, what: str, attribute: bool, s: u64) fails { DrawingError } {
+    let value = cad_str(now,"value")
+    let height = cad_num(now,"height")
+    let other = value != cad_str(was,"value")
+    // The app draws a DWG's text from the start and the size it stores.
+    if other || height != cad_num(was,"height") {
+        let why = le_stored(read,x,was,what,attribute,value,height)?
+        if !why.is_empty() { fail de_error(why,s) }
+    }
+    let (a,b) = (cad_point(was,"stored"),cad_point(now,"stored"))
+    let moved = a.x != b.x || a.y != b.y
+    let factor = cad_num(now,"widthFactor",1.0)
+    let refitted = factor != cad_num(was,"widthFactor",1.0)
+    if (moved || refitted) && de_text_face(r) != 1.0 {
+        fail de_error("$what is a justified text seen from below, whose start a change of it is not placed again for",s)
+    }
+    if other { r.put_s("text",de_stored(value,what,s)?) }
+    r.put_n("height",height)
+    if moved {
+        let i = r.find("insertion")
+        if i < r.children.len() { r.children[i].x = b.x; r.children[i].y = b.y } else { r.put_xy("insertion",b.x,b.y) }
+    }
+    if refitted {
+        let flags = r.bits("dataFlags")
+        if factor == 1.0 { r.put_n("dataFlags",(flags | 0x10).to_f64()); r.drop("widthFactor") }
+        else { r.put_n("dataFlags",(flags & ~0x10).to_f64()); r.put_n("widthFactor",factor) }
+    }
+}
+
+// Whether a multileader holds a note, and one a change of it can set.
+pub fn DeFile.check_note(mut f: DeFile, i: u64, r: DgValue, what: str, box: bool, s: u64) fails { DrawingError } {
+    let none = if box { "$what holds no note box" } else { "$what holds no note" }
+    if f.kind(i) != "MULTILEADER" { fail de_error(none,s) }
+    let c = r.get("context") ?? fail de_error(none,s)
+    let dictionary = f.target(i,r,"xDictionary")
+    if r.is("annotative",1.0) || f.entry(dictionary,"AcDbContextDataManager")?.is_some() {
+        fail de_error(if box { "$what is annotative, with a note box for each scale" } else { "$what is annotative, with a note for each scale" },s)
+    }
+    if !c.is("hasText",1.0) { fail de_error(none,s) }
+    if c.n("columnType") != 0.0 {
+        fail de_error("$what: its note is in columns, ${if box { "whose box a fit to the text is not made for" } else { "which a change of it is not made for" }}",s)
+    }
+    if box { return }
+    let d = c.point("direction")
+    if !(d.x > 0.0) || d.y.abs() > 1e-9 { fail de_error("$what: its note is turned, which a change of it is not placed for",s) }
+    if c.n("lineSpacingFactor",1.0) != 1.0 { fail de_error("$what: its note's line spacing is not 1, which a change of it is not placed for",s) }
+}
+
+// A multileader's note, moved as its attachment holds it, and its box fitted
+// to its text. The picture saved with it would show the note as it was, and goes.
+priv fn de_set_note(mut r: DgValue, was: std.json.DocNode, now: std.json.DocNode, read: std.json.DocNode, x: LeIndex, what: str, s: u64) fails { DrawingError } {
+    let at = r.find("context")
+    let text = cad_str(now,"text")
+    if text != cad_str(was,"text") { r.children[at].put_s("text",de_stored(text,what,s)?) }
+    if cad_num(now,"textHeight") != cad_num(was,"textHeight") {
+        r.children[at].put_n("textHeight",cad_num(now,"textHeight"))
+        // The bit of its own properties for its text height.
+        r.put_n("overrides",(r.bits("overrides") | 0x10000).to_f64())
+    }
+    if cad_num(now,"width") != cad_num(was,"width") { r.children[at].put_n("boundaryWidth",cad_num(now,"width")) }
+    if r.children[at].n("boundaryHeight") != 0.0 { r.children[at].put_n("boundaryHeight",0.0) }
+    let placed = read_json(ch_placement(read,x,was,now)?)?
+    if !placed.root().is_str() {
+        let p = cad_point(now,"textAt")
+        let z = r.children[at].get("location") ?? DgValue {}
+        r.children[at].put_xy("location",p.x,p.y,z.z)
+        let shift = cad_point(placed.root(),"baseShift")
+        if shift.x != 0.0 || shift.y != 0.0 {
+            let base = r.children[at].get("contentBase") ?? DgValue {}
+            r.children[at].put_xy("contentBase",base.x+shift.x,base.y+shift.y,base.z)
+        }
+    }
+    r.put_n("hasGraphics",0.0)
+    r.drop("graphicsSize")
+    r.drop("graphics")
+}
+
+// The dictionary of a text's fields, its extension dictionary's ACAD_FIELD.
+pub fn DeFile.fields_of(mut f: DeFile, i: u64) -> Option<u64> fails { DrawingError } {
+    if !f.why(i)?.is_empty() { return .None }
+    let dictionary = f.target(i,f.was(i)?,"xDictionary")
+    f.entry(dictionary,"ACAD_FIELD")?
+}
+
+pub fn DeFile.field_erasure(mut f: DeFile, handle: str, change: std.json.DocNode, s: u64, mut out: Vec<(u64,u64)>) fails { DrawingError } {
+    let i = f.record_of(handle,s)?
+    let field = f.fields_of(i)? ?? return
+    if !change.is_str() {
+        fail de_error("$handle shows a field, which writes its own value back over a part of it: give it a whole value, which takes the field out",s)
+    }
+    out.push((field,s))
+}
+
+// The records whole values take out with their fields, for the erasure.
+priv fn de_field_erasures(mut f: DeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex) -> Vec<(u64,u64)> fails { DrawingError } {
+    let out: Vec<(u64,u64)> = []
+    let list = cad_field(a,"statements")
+    let it = list.elems()
+    let n: u64 = 0
+    while it.next(list) is .Some(s) {
+        let statement = n
+        n += 1
+        if cad_str(s,"kind") != "change" { continue }
+        let c = cad_field(s,"changes")
+        let h = le_handle(s)
+        if c.get("text") is .Some(t) { f.field_erasure(h,t,statement,mut out)? }
+        let tags = c.get("attributes") ?? continue
+        let j = x.handles.get_cloned(h) ?? continue
+        if x.records[j].kind != "entity" { continue }
+        let doc = read_json(pv_source(r,x.records[j])?)?
+        let e = doc.root()
+        if cad_str(e,"kind") != "insert" { continue }
+        let each = tags.fields()
+        while each.next(tags) is .Some(t) {
+            let name = t.key_str().ascii_upper_str()
+            let attributes = cad_field(e,"attributes")
+            let some = attributes.elems()
+            while some.next(attributes) is .Some(v) {
+                if v.get("handle").is_some() && cad_str(v,"tag").ascii_upper_str() == name { f.field_erasure(cad_str(v,"handle"),t.value,statement,mut out)? }
+            }
+        }
+    }
+    out
+}
+
+priv const DE_OVERRIDE: str = "AcXRefLayerPropertyOverride"
+
+// Which properties of an xref's layer its host sets, as the bits of its
+// extended data.
+pub fn DeFile.set_overrides(mut f: DeFile, i: u64, slot: u64, c: std.json.DocNode, s: u64) fails { DrawingError } {
+    let bits: u32 = 0
+    for (key,bit) in [("on",1u32),("frozen",2u32),("locked",4u32),("plot",8u32),("linetype",32u32),("lineweight",64u32),("color",0x110u32),("trueColor",0x110u32)] {
+        if c.get(key).is_some() { bits |= bit }
+    }
+    let at = f.changed[slot].rec.find("eed")
+    if at < f.changed[slot].rec.children.len() {
+        for k in 0..f.changed[slot].rec.children[at].children.len() {
+            let chunk = f.changed[slot].rec.children[at].children[k].clone()
+            let app = f.index(f.key(i,chunk)) ?? continue
+            if !f.why(app)?.is_empty() || f.was(app)?.s("name") != DE_OVERRIDE { continue }
+            // A 1071 is the byte 71 and four of a number.
+            if chunk.bytes.len() != 5 || chunk.bytes[0] != 71 {
+                fail de_error("The xref's layer ${f.hex(i)} holds an AcXRefLayerPropertyOverride that is not one long, which a host's change of it sets",s)
+            }
+            let was = std.bytes.load_u32_le(chunk.bytes,1)
+            f.changed[slot].rec.children[at].children[k].bytes = de_long(was | bits)
+            return
+        }
+    }
+    // A layer that holds none takes it, where the file registers the application.
+    for k in 0..f.count() {
+        if f.doc.kinds[k] != 67 || !f.why(k)?.is_empty() || f.was(k)?.s("name") != DE_OVERRIDE { continue }
+        let list = f.changed[slot].rec.at_list("eed")
+        f.changed[slot].rec.children[list].children.push(DgValue { h:f.doc.handles[k],y:5.0,bytes:de_long(bits) })
+        return
+    }
+    fail de_error("The xref's layer ${f.hex(i)} holds no AcXRefLayerPropertyOverride, which a host's change of it sets, and the file registers no such application",s)
+}
+
+priv fn de_long(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(5,71)
+    container_words(mut out.view_of_mut(),1,[v])
+    out
+}
+
+// Makes each change of the edit in the records it reaches.
+priv fn de_changes(mut f: DeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex) fails { DrawingError } {
+    let list = cad_field(a,"statements")
+    let it = list.elems()
+    let n: u64 = 0
+    while it.next(list) is .Some(s) {
+        let c = cad_field(s,"changes")
+        match cad_str(s,"kind") {
+            "xref" => { de_change_xref(mut f,s,c,r,x,n)? }
+            "change" => { de_change_entity(mut f,s,c,r,x,n)? }
+            "layer" => { de_change_layer(mut f,s,c,r,x,n)? }
+            "viewport" => { de_change_viewport(mut f,s,c,r,x,n)? }
+            _ => {}
+        }
+        n += 1
+    }
+}
+
+priv fn de_change_xref(mut f: DeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, n: u64) fails { DrawingError } {
+    let name = std.json.encode(cad_str(s,"name"))
+    let (h,held) = de_xref(r,cad_str(s,"name"))
+    if h.is_empty() { fail de_error("The file holds no record of the xref $name",n) }
+    let i = f.record_of(h,n)?
+    let slot = f.touch(i,"The change",n)?
+    if f.kind(i) != "BLOCK_RECORD" || !f.changed[slot].rec.is("isXref",1.0) { fail de_error("The record ${f.hex(i)} is not the xref $name",n) }
+    let path = cad_str(c,"path")
+    if path != held { f.changed[slot].rec.put_s("xrefPath",de_stored(path,name,n)?) }
+}
+
+// The handle and the path of the xref a statement names.
+priv fn de_xref(r: std.json.DocNode, name: str) -> (str,str) {
+    let key = author_key(name)
+    let list = cad_field(r,"xrefs")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if author_key(cad_str(e,"name")) == key { return (cad_str(e,"handle"),cad_str(e,"path")) }
+    }
+    ("","")
+}
+
+priv fn de_change_entity(mut f: DeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, n: u64) fails { DrawingError } {
+    let h = le_handle(s)
+    let at = x.handles.get_cloned(h) ?? fail de_error("$h is not an entity the read keeps",n)
+    if x.records[at].kind != "entity" { fail de_error("$h is not an entity the read keeps",n) }
+    let i = f.record_of(h,n)?
+    f.check_block(i,n,"changes")?
+    let before = read_json(pv_source(r,x.records[at])?)?
+    let was = before.root()
+    let text = pv_change(was,c,r,x) catch { DrawingError { message, .. } => { fail de_error("$h: $message",n) } }
+    let after = read_json(text)?
+    let now = after.root()
+    let slot = f.touch(i,"The change",n)?
+    f.set_pen(slot,c,r,x,n)?
+    let pen = false
+    for key in ["layer","color","trueColor","linetype","lineweight","linetypeScale"] { if c.get(key).is_some() { pen = true } }
+    let kind = f.doc.kinds[i]
+    // A heavy polyline's vertices, and the end of their list or an insert's attributes, take its pen.
+    if pen && (kind == 7 || kind == 15 || kind == 16) {
+        let rec = f.changed[slot].rec.clone()
+        let follow = if kind == 7 { [] } else { f.targets(i,rec,"vertices") }
+        if f.target(i,rec,"sequenceEnd") is .Some(end) { follow.push(end) }
+        for k in follow {
+            // The end of a list draws nothing: one that does not decode keeps its pen.
+            if f.kind(k) == "SEQEND" && !f.why(k)?.is_empty() { continue }
+            let one = f.touch(k,"The change",n)?
+            f.set_pen(one,c,r,x,n)?
+        }
+    }
+    let shape = cad_str(was,"kind")
+    let (texted,sized,wide) = (c.get("text").is_some(),c.get("height").is_some(),c.get("width").is_some())
+    if shape == "text" { de_set_line(mut f.changed[slot].rec,was,now,r,x,h,false,n)? }
+    else if shape == "mtext" {
+        if texted { f.changed[slot].rec.put_s("text",de_stored(cad_str(now,"value"),h,n)?) }
+        if sized { f.changed[slot].rec.put_n("textHeight",cad_num(now,"height")) }
+        if wide {
+            // A dynamic column's width is the paragraph's.
+            for key in ["rectWidth","rectWidthAgain","columnWidth"] {
+                if key == "rectWidth" || f.changed[slot].rec.has(key) { f.changed[slot].rec.put_n(key,cad_num(now,"width")) }
+            }
+        }
+    } else if shape == "multileader" && (texted || sized || wide) {
+        let rec = f.changed[slot].rec.clone()
+        f.check_note(i,rec,h,false,n)?
+        de_set_note(mut f.changed[slot].rec,was,now,r,x,h,n)?
+    }
+    if c.get("boxHeight").is_some() {
+        let rec = f.changed[slot].rec.clone()
+        f.check_note(i,rec,h,true,n)?
+        let k = f.changed[slot].rec.find("context")
+        f.changed[slot].rec.children[k].put_n("boundaryHeight",0.0)
+    }
+    let tags = c.get("attributes") ?? return
+    if shape != "insert" { return }
+    let olds = cad_field(was,"attributes")
+    let news = cad_field(now,"attributes")
+    let it = tags.fields()
+    while it.next(tags) is .Some(t) {
+        let name = t.key_str().ascii_upper_str()
+        let k: u64 = 0
+        let each = olds.elems()
+        let found = olds
+        while each.next(olds) is .Some(v) { if cad_str(v,"tag").ascii_upper_str() == name { found = v; break }; k += 1 }
+        let next = news.at(k) ?? fail de_error("$h holds no attribute ${std.json.encode(t.key_str())}",n)
+        if found.get("handle").is_none() { fail de_error("$h holds no attribute ${std.json.encode(t.key_str())}",n) }
+        let j = f.record_of(cad_str(found,"handle"),n)?
+        let one = f.touch(j,"The change",n)?
+        let what = "The attribute ${std.json.encode(cad_str(found,"tag"))} of $h"
+        if found.get("paragraph").is_some() {
+            let p = f.changed[one].rec.find("paragraph")
+            if p == f.changed[one].rec.children.len() { fail de_error("The attribute ${cad_str(found,"handle")} holds no paragraph",n) }
+            f.changed[one].rec.children[p].put_s("text",de_stored(cad_str(next,"value"),what,n)?)
+        } else { de_set_line(mut f.changed[one].rec,found,next,r,x,what,true,n)? }
+    }
+}
+
+priv fn de_change_layer(mut f: DeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, n: u64) fails { DrawingError } {
+    let name = cad_str(s,"name")
+    let h = de_named(r,x,"layers",name)?
+    if h.is_empty() { fail de_error("The file holds no record of the layer ${std.json.encode(name)}",n) }
+    let i = f.record_of(h,n)?
+    let slot = f.touch(i,"The change",n)?
+    let v = f.changed[slot].rec.bits("values")
+    for (key,mask,reverse) in [("frozen",1i64,false),("on",2i64,true),("locked",8i64,false),("plot",16i64,false)] {
+        if c.get(key).is_none() { continue }
+        if cad_bool(c,key) != reverse { v |= mask } else { v &= ~mask }
+    }
+    if c.get("lineweight") is .Some(w) { v = (v & ~0x3e0) | (de_weight(w).to_i64() << 5) }
+    f.changed[slot].rec.put_n("values",v.to_f64())
+    if c.get("color").is_some() { f.changed[slot].rec.put("color",DgValue { y:(0xc3000000 | cad_num(c,"color").to_u64()).to_f64() }) }
+    if c.get("trueColor").is_some() { f.changed[slot].rec.put("color",DgValue { y:(0xc2000000 | cad_num(c,"trueColor").to_u64()).to_f64() }) }
+    if c.get("linetype").is_some() {
+        let line = de_named(r,x,"linetypes",cad_str(c,"linetype"))?
+        if line.is_empty() { fail de_error("The file holds no linetype ${std.json.encode(cad_str(c,"linetype"))}",n) }
+        let key = f.doc.handles[f.record_of(line,n)?]
+        f.changed[slot].rec.put_h("linetype",5.0,key)
+    }
+    let pos = x.names.get_cloned("layers/${author_key(name)}") ?? return
+    if cad_bool(le_node(cad_field(r,"layers"),pos)?,"xref") { f.set_overrides(i,slot,c,n)? }
+}
+
+priv fn de_change_viewport(mut f: DeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, n: u64) fails { DrawingError } {
+    let h = le_handle(s)
+    let at = x.handles.get_cloned(h) ?? fail de_error("$h is not a viewport the read keeps",n)
+    if x.records[at].kind != "viewport" { fail de_error("$h is not a viewport the read keeps",n) }
+    let i = f.record_of(h,n)?
+    let slot = f.touch(i,"The change",n)?
+    let before = read_json(pv_source(r,x.records[at])?)?
+    let doc = read_json(pv_view(before.root(),c,r,x)?)?
+    let after = doc.root()
+    if c.get("center").is_some() || c.get("twist").is_some() {
+        // In the coordinates of the display, which turn with its twist from its target.
+        let target = f.changed[slot].rec.point("viewTarget")
+        let center = cad_point(after,"viewCenter")
+        let t = cad_num(after,"twist")*std.f64.PI/180.0
+        let (dx,dy) = (center.x-target.x,center.y-target.y)
+        f.changed[slot].rec.put_xy("viewCenter",dx*js_cos(t)-dy*js_sin(t),dx*js_sin(t)+dy*js_cos(t))
+    }
+    if c.get("twist").is_some() { f.changed[slot].rec.put_n("viewTwist",cad_num(after,"twist")*std.f64.PI/180.0) }
+    if c.get("ratio").is_some() { f.changed[slot].rec.put_n("viewHeight",cad_num(after,"viewHeight")) }
+    if c.get("corner").is_some() || c.get("width").is_some() || c.get("height").is_some() {
+        let was = f.changed[slot].rec.get("center") ?? DgValue {}
+        let z = was.z
+        let center = cad_point(after,"center")
+        f.changed[slot].rec.put_xy("center",center.x,center.y,z)
+        for key in ["width","height","viewHeight"] { f.changed[slot].rec.put_n(key,cad_num(after,key)) }
+    }
+    if c.get("on").is_some() {
+        let status = f.changed[slot].rec.bits("status")
+        f.changed[slot].rec.put_n("status",(if cad_bool(c,"on") { status & ~0x20000 } else { status | 0x20000 }).to_f64())
+    }
+    if c.get("freeze").is_none() && c.get("thaw").is_none() { return }
+    let thaw = f.layer_keys(cad_field(c,"thaw"),r,x,n)?
+    let k = f.changed[slot].rec.at_list("frozenLayers")
+    let held: Vec<DgValue> = []
+    let keys: Vec<u64> = []
+    for v in f.changed[slot].rec.children[k].children {
+        let key = f.key(i,v)
+        if thaw.contains(key) { continue }
+        keys.push(key)
+        held.push(v.clone())
+    }
+    for key in f.layer_keys(cad_field(c,"freeze"),r,x,n)? {
+        if keys.contains(key) { continue }
+        keys.push(key)
+        held.push(DgValue { h:key,y:4.0 })
+    }
+    f.changed[slot].rec.put_n("frozenLayerCount",held.len().to_f64())
+    f.changed[slot].rec.children[k].children = move held
+}
+
+// The handles of the layers a list names.
+pub fn DeFile.layer_keys(f: DeFile, names: std.json.DocNode, r: std.json.DocNode, x: LeIndex, s: u64) -> Vec<u64> fails { DrawingError } {
+    let out: Vec<u64> = []
+    let it = names.elems()
+    while it.next(names) is .Some(v) {
+        let name = v.as_str() ?? ""
+        let h = de_named(r,x,"layers",name)?
+        if h.is_empty() { fail de_error("The file holds no layer ${std.json.encode(name)}",s) }
+        out.push(f.doc.handles[f.record_of(h,s)?])
+    }
+    out
+}

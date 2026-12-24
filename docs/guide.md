@@ -6,52 +6,56 @@ Your drawing file calls a builder. tsdraft compiles it, checks the drawing again
 a preview and writes a DXF or DWG.
 
 If you have never written Blood, read [blood.md](blood.md) first. It is one page and has all you
-need. Then start here for every drawing, and use the tables below to open only the references you
+need.
+
+Then start here for every drawing, and use the tables below to open only the references you
 need. `tsdraft docs <call>` prints one builder call with its options.
 
 ## Start with the task
 
 ### Sheets, standards and annotation
 
-| Task                                           | Start with                                                    | Page                                                                             |
-| ---------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| A sheet: border, title block, viewports, notes | `examples/site-plan/site-plan.blood`                          | [Sheets](#a-sheet), [layouts.md](layouts.md), [title-blocks.md](title-blocks.md) |
-| A firm's layers, pens, text roles, scales      | `ModelStandard.define(json)?`, then `standard.drawing()`      | [standard.md](standard.md)                                                       |
-| Notes of more than one line, lists, columns    | `d.paragraph`, `paragraph_list`, `measure_paragraph`          | [paragraphs.md](paragraphs.md)                                                   |
-| Text that must fit a box or a cell             | `measure_text`                                                | [text.md](text.md)                                                               |
-| Dimensions                                     | `d.dimension_style`, then `d.linear_dimension`                | [dimensions.md](dimensions.md)                                                   |
-| Callouts that point at something               | `d.leader_style`, then `d.leader`                             | [leaders.md](leaders.md)                                                         |
-| A schedule or a legend                         | `d.table_style`, then `d.table`                               | [tables.md](tables.md)                                                           |
+| Task                                           | Start with                                               | Page                                                                             |
+| ---------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| A sheet: border, title block, viewports, notes | `examples/site-plan/site-plan.blood`                     | [Sheets](#a-sheet), [layouts.md](layouts.md), [title-blocks.md](title-blocks.md) |
+| A firm's layers, pens, text roles, scales      | `ModelStandard.define(json)?`, then `standard.drawing()` | [standard.md](standard.md)                                                       |
+| Notes of more than one line, lists, columns    | `d.paragraph`, `paragraph_list`, `measure_paragraph`     | [paragraphs.md](paragraphs.md)                                                   |
+| Text that must fit a box or a cell             | `measure_text`                                           | [text.md](text.md)                                                               |
+| Dimensions                                     | `d.dimension_style`, then `d.linear_dimension`           | [dimensions.md](dimensions.md)                                                   |
+| Callouts that point at something               | `d.leader_style`, then `d.leader`                        | [leaders.md](leaders.md)                                                         |
+| A schedule or a legend                         | `d.table_style`, then `d.table`                          | [tables.md](tables.md)                                                           |
 
 ### Geometry and appearance
 
-| Task                                                      | Start with                                                  | Page                                                       |
-| --------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
-| A symbol that repeats, attributes                         | `d.block`, `d.attribute`, `d.insert`                        | [blocks.md](blocks.md)                                     |
-| Arcs in a polyline, wide or rounded lines, clouds, donuts | `d.polyline` with `bulges`, `width` or `radius`, `d.cloud`  | [polylines.md](polylines.md)                               |
-| Ellipses, splines, points                                 | `d.ellipse`, `d.spline`, `d.point`                          | [curves.md](curves.md), [points.md](points.md)             |
-| Hatches, gradients, wipeouts, masks                       | `d.hatch`, `d.wipeout`                                      | [fills.md](fills.md)                                       |
-| Lettered linetypes, such as a water line                  | `d.linetype` with `linetype_text`                           | [layouts.md](layouts.md#linetypes-on-a-sheet)              |
-| Colors, transparency                                      | `color`, `rgb` and `transparency`                           | [colors.md](colors.md), [transparency.md](transparency.md) |
+| Task                                                      | Start with                                                 | Page                                                       |
+| --------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- |
+| A symbol that repeats, attributes                         | `d.block`, `d.attribute`, `d.insert`                       | [blocks.md](blocks.md)                                     |
+| Arcs in a polyline, wide or rounded lines, clouds, donuts | `d.polyline` with `bulges`, `width` or `radius`, `d.cloud` | [polylines.md](polylines.md)                               |
+| Ellipses, splines, points                                 | `d.ellipse`, `d.spline`, `d.point`                         | [curves.md](curves.md), [points.md](points.md)             |
+| Hatches, gradients, wipeouts, masks                       | `d.hatch`, `d.wipeout`                                     | [fills.md](fills.md)                                       |
+| Lettered linetypes, such as a water line                  | `d.linetype` with `linetype_text`                          | [layouts.md](layouts.md#linetypes-on-a-sheet)              |
+| Colors, transparency                                      | `color`, `rgb` and `transparency`                          | [colors.md](colors.md), [transparency.md](transparency.md) |
 
 ### Files, output and checks
 
-| Task                                            | Start with                                      | Page                                                 |
-| ----------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------- |
-| Raster images, a PDF page under the drawing     | `d.image`, `d.underlay`                         | [images.md](images.md), [underlays.md](underlays.md) |
-| Another drawing's DWG as a reference            | `d.xref`, then `d.insert`                       | [xrefs.md](xrefs.md)                                 |
-| A building kept out of its setbacks             | `pub fn intent()`                               | [intent.md](intent.md)                               |
-| Read a firm's DXF or DWG, or what a sheet shows | `tsdraft shows <file> --sheet <layout>`         | [reading.md](reading.md)                             |
-| Change a firm's drawing                         | An edit file and `tsdraft write`                | [editing.md](editing.md)                             |
-| Plot to PDF                                     | `render` with `pdf`                             | [plotting.md](plotting.md)                           |
-| Every rule the checks hold                      | The diagnostic's `rule`                         | [rules.md](rules.md)                                 |
-| The command, the MCP tools and the JSON in full | `tsdraft docs command`                          | [command.md](command.md)                             |
+| Task                                            | Start with                              | Page                                                 |
+| ----------------------------------------------- | --------------------------------------- | ---------------------------------------------------- |
+| Raster images, a PDF page under the drawing     | `d.image`, `d.underlay`                 | [images.md](images.md), [underlays.md](underlays.md) |
+| Another drawing's DWG as a reference            | `d.xref`, then `d.insert`               | [xrefs.md](xrefs.md)                                 |
+| A building kept out of its setbacks             | `pub fn intent()`                       | [intent.md](intent.md)                               |
+| Read a firm's DXF or DWG, or what a sheet shows | `tsdraft shows <file> --sheet <layout>` | [reading.md](reading.md)                             |
+| Change a firm's drawing                         | An edit file and `tsdraft write`        | [editing.md](editing.md)                             |
+| Plot to PDF                                     | `render` with `pdf`                     | [plotting.md](plotting.md)                           |
+| Every rule the checks hold                      | The diagnostic's `rule`                 | [rules.md](rules.md)                                 |
+| The command, the MCP tools and the JSON in full | `tsdraft docs command`                  | [command.md](command.md)                             |
 
 ## Setup
 
 The command is one program, `tsdraft`, with its library and these pages beside it. It needs the
 Blood compiler to build drawing files, and finds it in `TSDRAFT_BLOOD`, on `PATH`, in `~/.blood/bin`
-or in `~/.local/blood`. There is no project to set up: a drawing is one `.blood` file in any folder.
+or in `~/.local/blood`.
+
+There is no project to set up: a drawing is one `.blood` file in any folder.
 
 ### Connect the MCP server
 
@@ -114,9 +118,10 @@ On a layout, lengths are already in paper units.
 Under a standard, several viewports can show one view, as in a plan split across sheets. Its
 annotation appears in each viewport.
 
-- Measure plotted length with `measure_text(TextToMeasure { value: "LOT 12", height: note }).length`.
-  Never guess. The `Standard` font, `txt.shx`, has wider capitals than most screen fonts, so notes
-  sized by eye run long.
+- Measure plotted length with
+  `measure_text(TextToMeasure { value: "LOT 12", height: note }).length`. Never guess.
+- The `Standard` font, `txt.shx`, has wider capitals than most screen fonts, so notes sized by eye run
+  long.
 - Use one `d.paragraph` per multiline note. It wraps at its width. Never split it into separate
   single-line text objects.
 - Space lines in a column of texts at least one and a half text heights apart.
@@ -196,25 +201,25 @@ d.layout("A-101", paper: "ARCH D") { d, sheet => // in inches of paper
 Under a standard, lay out [a sheet](#a-sheet) with `d.view(id, scale: ...)`, `d.zone(name)` and
 `d.title_block(...)`.
 
-`d.image(path, at, ...)` and `d.underlay(path, at, ...)` place files, by their paths from the drawing's folder.
+`d.image(path, at, ...)` and `d.underlay(path, at, ...)` place files, by their paths from the
+drawing's folder.
 
 ## The loop
 
-Save the file with your own file tools, render it, read what changed, look at the picture of the change,
-and fix. Render after every save. It costs little: the drawing compiles in the background while you think.
+Save the file with your own file tools, render it, read what changed, look at the picture of the
+change, and fix. Render after every save. It costs little: the drawing compiles in the background
+while you think.
 
 ### 1. Save and render
 
-Use the `render` tool with `{ "file": "plan.blood" }`, or run `tsdraft render plan.blood`. Both give the
-same text. For the example above, the first render says:
+Use the `render` tool with `{ "file": "plan.blood" }`, or run `tsdraft render plan.blood`. Both give
+the same text. For the example above, the first render says:
 
 ```text
-plan.blood: drawn in 0.4 s. First render, nothing to compare with
-
-model  100 x 143.3 ft, 5 entities  out/plan.png
-
-problems: 1 new
-  new       warning zero-length in model: line "walk": the line has no length  plan.blood:19
+plan.blood: drawn in 2.5 s. First render, nothing to compare with
+model, 100 x 143.3125 ft, 5 entities  out/plan.png
+problems: 1
+  warning zero-length: line #4: the line has no length  plan.blood:17
 ```
 
 ### 2. Read what changed
@@ -222,51 +227,53 @@ problems: 1 new
 Say `walk` now goes to `(50.0, 25.0)` and the lot's text says `LOT 14`. Save and render again.
 
 ```text
-plan.blood: drawn in 0.1 s. 2 changes since the render of 12:04:10
-
+plan.blood: drawn in 0.8 s. 2 changes since the last render, 24 s ago
 model
   reworded  text on C-PROP "LOT 14" was "LOT 12"  plan.blood:10
-  changed   line "walk" on A-BLDG from 50,30 to 50,25 was 50,30 to 50,30  plan.blood:19
+  changed   line on A-BLDG #walk to 50,25 was 50,30  plan.blood:17
   picture   out/plan.changed.png
-
-problems: 1 fixed
-  fixed     warning zero-length in model: line "walk": the line has no length
+problems: 0 new, 1 fixed, 0 as before
+  fixed     warning zero-length: line #4: the line has no length  plan.blood:17
 ```
 
-**Compare the list with what you meant to do.** An extra line is a side effect, such as a note that moved
-because its anchor did. A missing one means the edit did not reach the drawing. Each line ends in the line
-of your file that drew it.
+**Compare the list with what you meant to do.** An extra line is a side effect: a note
+moved because its anchor did. A missing one means the edit did not reach the drawing.
+
+Each line ends
+in the line of your file that drew it.
 
 - `unchanged` names the sheets that look the same. You need not look at them again.
-- `(guess)` says more than one old entity fits. Give an entity an `id` to follow it for certain.
+- `#walk` is an entity's `id`. A line with `(guess)` found the old entity by its place. Give an
+  entity an `id` to follow it for certain.
 - `new` problems came with this save. Fix them before you go on.
 
-If the first line says `not built`, the lines under it are the problems, each with its place. Fix those
-and render again. Nothing is lost: the next good render compares with the last good one.
+If the first line says `not built`, the line under it is the problem with its place. Fix it and
+render again. Nothing is lost: the next good render compares with the last good one.
 
 ### 3. Look at the picture
 
-Open the `picture` under each place, or look at the images that come with the `render` tool. The left half
-is before and the right half after, and only the changed area is drawn. On a first render, open each sheet
-and then model space.
+Open the `picture` under each place, or look at the images that come with the `render` tool. The
+left half is before and the right half after, and only the changed area is drawn. On a first render,
+open each sheet and then model space.
 
-The text says what the drawing holds. Only the picture shows whether it reads well. Look for text cut by
-a viewport's frame, labels upside down and new work on top of old.
+The text says what the drawing holds. Only the picture shows whether it reads well. Look for text
+cut by a viewport's frame, labels upside down and new work on top of old.
 
 To read small text, draw a rectangle around it: `--view x0,y0,x1,y1`, or `view` in the tool, with
 `layout` for a sheet. At 1600 pixels wide, 3/32" text on an ARCH D sheet is only 4 pixels high.
 
 ### 4. Fix and repeat
 
-Stop when the last render changed only what you meant, no problem is new and the pictures look right.
+Stop when the last render changed only what you meant, no problem is new and the pictures look
+right.
 
 ### When to ask for more
 
-| You need                                                                | Use                                                                      |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Every change, where the text sums them up by layer                      | `tsdraft render plan.blood --json`, under `changed`                      |
-| Extents, counts, a viewport's box, an insert's attributes, a dimension's text | [The same JSON](command.md#the-json), with a program such as `jq`  |
-| The same through MCP, or to try several edits in one call               | [`execute`](command.md#combine-steps-with-execute)                       |
+| You need                                                                      | Use                                                               |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Every change, where the text sums them up by layer                            | `tsdraft render plan.blood --json`, under `changed`               |
+| Extents, counts, a viewport's box, an insert's attributes, a dimension's text | [The same JSON](command.md#the-json), with a program such as `jq` |
+| The same through MCP, or to try several edits in one call                     | [`execute`](command.md#combine-steps-with-execute)                |
 
 ```blood
 pub fn run() -> str needs { Cad } fails { DrawingError } {
@@ -322,8 +329,9 @@ For small models far from the origin, the build warns `picture-far-from-origin`.
 Draw the site and building at real size in **model space**. Keep plan annotation there too,
 including dimensions and labels. Size it with `from_paper` for the viewport's ratio.
 
-Draw the **layout** at plotted size in `sheet.units` (inches for ARCH and ANSI, millimeters for ISO).
-Include the border, title block, notes, legend, each view's title, north arrow and graphic scale.
+Draw the **layout** at plotted size in `sheet.units` (inches for ARCH and ANSI, millimeters for
+ISO). Include the border, title block, notes, legend, each view's title, north arrow and graphic
+scale.
 
 Never scale up a sheet around the plan in model space. A drafter would find oversized notes and no
 sheet to plot.
@@ -356,8 +364,8 @@ for the standard. To make a callout go to another sheet in the PDF, use
 ### DXF and DWG
 
 Run `tsdraft render plan.blood --dxf plan.dxf --dwg plan.dwg`, or set `dxf` and `dwg` in the
-`render` tool, which writes only to new paths. Each file is written when the drawing has no errors, and
-`dxfError` or `dwgError` says why one isn't.
+`render` tool, which writes only to new paths. Each file is written when the drawing has no errors,
+and `dxfError` or `dwgError` says why one isn't.
 
 ### PDF sheets
 
@@ -398,8 +406,8 @@ Say what you made, which checks ran, what they showed and what no check covered.
 - Color book colors.
 - A new drawing over a read file. It imports nothing from that file and its pictures omit the file.
 
-To keep notes clear of a read file, use
-[`draw_callouts`](editing.md#callouts-placed-clear). For text clearance, use
+To keep notes clear of a read file, use [`draw_callouts`](editing.md#callouts-placed-clear). For
+text clearance, use
 [`tsdraft render plan.blood --ratio 480 --over survey.dxf`](command.md#notes-over-another-drawing).
 
 To change a firm's DXF or DWG, write an edit file.

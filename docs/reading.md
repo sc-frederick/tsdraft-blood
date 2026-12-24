@@ -674,8 +674,8 @@ unknown boxes, such as xref inserts.
 The filter includes inactive viewports and ignores clips and frozen layers. Use [sheet
 queries](#what-a-sheet-shows) for actual visibility.
 
-**If the read is refused**, check for an unknown layout, `Model`, an empty selection, invalid or
-nonfinite corners or more than 1,024 windows and areas combined.
+**If the read is refused**, look for an unknown layout, `Model`, an empty selection or invalid
+corners. A read takes at most 1,024 windows and areas combined.
 
 ### Blocks read apart
 

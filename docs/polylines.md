@@ -124,5 +124,5 @@ For a `geometry` error, check these conditions.
   a negative per-side width without an `AUDIT` error.
 - Choose either `width` or `widths` and use R2018 for arcs or widths.
 
-The check of an [intent](intent.md) takes only outlines of straight sides, and leaves a property
-line or a footprint with an arc unchecked, with an `intent-unchecked` warning.
+The check of an [intent](intent.md) takes only outlines of straight sides. A property line or a footprint
+with an arc gets an `intent-unchecked` warning.

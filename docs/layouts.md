@@ -82,7 +82,9 @@ For example, `"Tabloid"` is 17 × 11 inches and `"Tabloid portrait"` is 11 × 17
 | `ISO A5`  | `A5`                | 210 × 148 mm             |
 
 Measure from `(0.0, 0.0)` at the lower left in `sheet.units`, inches for ARCH and ANSI or
-millimetres for ISO, regardless of model units. For a drawing that uses both, choose
+millimetres for ISO, regardless of model units.
+
+For a drawing that uses both, choose
 a margin with `let margin = if sheet.units == "mm" { 12.0 } else { 0.5 }`.
 
 **Printing to scale.** Choose the matching paper in the printer dialog and print the PDF
@@ -380,10 +382,12 @@ it checks whether any model geometry reaches into the rotated rectangle.
 
 ## Handles
 
-The handles of a layout, its block record, both DXF block boundaries and the viewport for the whole
-sheet come from the layout's name, with A–Z lowercased. A viewport or sheet entity with an ID has
-its [ID's handle](format.md#an-id-gives-a-handle). These handles survive changes elsewhere in the
+A layout's five handles come from its name, with A–Z lowercased. They are the layout's, its block
+record's, both DXF block boundaries' and that of the viewport for the whole sheet. These handles survive changes elsewhere in the
 drawing.
+
+A viewport or sheet entity with an ID has its
+[ID's handle](format.md#an-id-gives-a-handle).
 
 ## What a file holds
 

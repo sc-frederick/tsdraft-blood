@@ -15,8 +15,10 @@ Run `tsdraft` to list the commands and `tsdraft render --help` for one command's
 ## Before you run a file
 
 **Only render files you trust.** A `.blood` file is a program. The command compiles it and runs it
-with your permissions. The compiler refuses a drawing that opens a file, starts a process or uses
-the network, but that check is on the source and is not a sandbox.
+with your permissions.
+
+The compiler refuses a drawing that opens a file, starts a process or uses the network. That check is
+on the source and is not a sandbox.
 
 Install tsdraft and the Blood compiler as [the install page](../blood/README.md#install) says. The
 command looks for the compiler in `TSDRAFT_BLOOD`, then on `PATH`, then in `~/.blood/bin` and
@@ -73,53 +75,49 @@ the largest ratio that shows the text.
 
 ### Render a drawing
 
-`tsdraft render plan.blood` draws the file, compares it with the last render of the same file and
-says what changed.
+`tsdraft render lot.blood` draws the file, compares it with the last render of the same file and
+says what changed. Here the house of [the lot in the readme](../README.md#a-drawing) went 6 ft to
+the right and got another label.
 
 ```text
-lot.blood: drawn in 0.3 s. 4 changes since the render of 12:04:10
-
+lot.blood: drawn in 1.3 s. 4 changes since the last render, 1 s ago
 model
-  moved     rect on A-BLDG by 6,0  lot.blood:24
-  reworded  text on A-BLDG "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE"  lot.blood:25
-  changed   line on C-PAVE from 86,30 to 86,-12 was 80,30 to 80,-12 (guess)  lot.blood:30
-  added     circle on L-PLNT at 12,40 radius 3  lot.blood:35
+  moved     rect on A-BLDG #house by 6,0  lot.blood:24
+  changed   text on A-BLDG at 40,41: at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE (guess)  lot.blood:25
+  moved     line on C-PAVE by 6,0  lot.blood:28
+  moved     line on C-PAVE by 6,0  lot.blood:29
   picture   out/lot.changed.png
-C-101
-  shows changes of the model
-  picture   out/lot.layout-C-101.changed.png
-unchanged: C-102, C-103 and 12 more sheets
-
-problems: 1 new, 1 fixed, 2 as before
-  new       warning text-overlap on C-101: "RESIDENCE, 2 STORY" overlaps "SETBACK"  lot.blood:25
-  fixed     error undefined-block: Block "TREE" is not defined
 ```
 
-| Part                           | How to read it                                                                                      |
-| ------------------------------ | --------------------------------------------------------------------------------------------------- |
-| First line                     | The file, then `drawn` or `not built`. No change is this line alone, with any problems that remain. |
-| `model`, a sheet, `block NAME` | Where the changes under it are. Each line ends in the line of the file that drew it.                |
-| `(guess)`                      | More than one entity could be the old one. Give the entity an `id` for a certain answer.            |
-| `picture`                      | [Before and after](#the-pictures), only the changed area. At most four, the largest changes first.  |
-| `unchanged`                    | Sheets that look the same. Their pictures were not drawn again.                                     |
-| `problems`                     | [What the checks found](rules.md), new ones in full.                                                |
+| Part                           | How to read it                                                                                                   |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| First line                     | The file, then `drawn` or `not built`. No change is this line alone, with any problems that remain.              |
+| `model`, a sheet, `block NAME` | Where the changes under it are. Each line ends in the line of the file that drew it.                             |
+| `definitions`                  | Layers, styles and the like that were added, removed or changed.                                                 |
+| `#house`                       | The entity's `id`.                                                                                               |
+| `(guess)`                      | The old entity was picked by its place or its neighbours. Give the entity an `id` for a certain answer.          |
+| `picture`                      | [Before and after](#the-pictures), only the changed areas. At most four, the places with the most changes first. |
+| `show changes of the model`    | Sheets that changed only through their viewports.                                                                |
+| `unchanged`                    | Sheets that look the same. Their pictures were not drawn again.                                                  |
+| `problems`                     | [What the checks found](rules.md): new and fixed ones, and every error until it is gone. The rest are counted.   |
 
 A place with more than 12 changes is summed up by layer. The first render of a file says
-`First render, nothing to compare with` and lists the model and the sheets with their pictures. The
-first render of an edit file compares with the drawing it edits.
+`First render, nothing to compare with` and lists the model and the sheets with their pictures.
 
-A file that does not build gives every problem and its place. The next good render compares with the
-last good one.
+The first render of an edit file compares with the drawing it edits.
+
+A file that does not build gives the problem and its place. The next good render compares with the
+last good one. `--check` has the compiler look at every function and lists all of its errors at
+once.
 
 ```text
-lot.blood: not built, 2 problems
-  lot.blood:12:9  type_mismatch: expected `f64`, found `u64`. write 4.0
-  lib/house.blood:4  geometry: radius: This value must be greater than 0
+plan.blood: not built, 1 problem
+  plan.blood:10:47  type_mismatch: expected `f64`, found `u64`: a length or an angle has a decimal point, such as 12.0
 ```
 
-**When to ask for the whole report.** Use `--json` for a value the text leaves out: extents, counts,
-every insert or dimension, or each change where the text gives a sum. It prints [one JSON
-document](#the-json) and no text.
+**When to ask for the whole report.** Use `--json` for a value the text leaves
+out, such as extents or counts. It prints
+[one JSON document](#the-json) and no text.
 
 | Exit code | Meaning                                                   |
 | --------- | --------------------------------------------------------- |
@@ -159,16 +157,20 @@ document](#the-json) and no text.
 | `lot.changes.svg`, `lot.layout-C-101.changes.svg` | For an edit file, [the marked changes](editing.md#compare-the-pictures)  |
 
 Pictures use plot colors, so a light pen can look faint. Layers that are off, frozen or set not to
-plot are absent. In the default `out/`, a render removes pictures that no longer belong to the
+plot are absent.
+
+In the default `out/`, a render removes pictures that no longer belong to the
 drawing. A folder of your own is left alone.
 
 ### The background session
 
-Compiling is the slow part. So the first `render` of a `.blood` file starts one background process
-that compiles your drawings when you save them, and the next `render` finds its program ready.
+Compiling is the slow part. So the first `render` of a `.blood` file starts one background process,
+which compiles your drawings when you save them. The next `render` finds its program ready.
 
 You never have to start or stop it. It only compiles and never runs a drawing. `render` compares the
-sources as they are now, so it can't answer from an old program. It ends 15 minutes after the last
+sources as they are now, so it can't answer from an old program.
+
+It ends 15 minutes after the last
 render or save.
 
 ```sh
@@ -261,8 +263,9 @@ It can return text, a number, a list or a struct with `@derive(std.Json)`, up to
 of JSON. It has two minutes, or up to ten with `timeout`.
 
 **`execute` runs code.** The compiler refuses a program that uses files, processes, the network or
-the environment, other than through these calls, and they refuse paths outside the folder. That is a
-check by the compiler of an early language and not a sandbox. Start the server with `--no-execute`
+the environment. Only these calls reach files, and they refuse paths outside the folder.
+
+That is a check by the compiler of an early language and not a sandbox. Start the server with `--no-execute`
 for a client you don't trust.
 
 ## Agent feedback
@@ -312,7 +315,9 @@ tsdraft render plan.blood --view 20,30,80,70                     # model space, 
 tsdraft render plan.blood --layout C-101 --view 29,0.5,35.5,3.5  # a sheet, in paper units
 ```
 
-The corners are lower left, then upper right. Start just outside a problem's `bounds`. If the first
+The corners are lower left, then upper right. Start just outside a problem's `bounds`.
+
+If the first
 number is negative, write `--view=-5,0,10,10`. The picture is `out/plan.view.png`.
 
 A small drawing far from the origin can look misplaced, because pictures of all of model space keep
@@ -331,7 +336,9 @@ tsdraft render plan.blood --ratio 480 --over inputs/survey.dxf --over-skip TOPO-
 
 With `--ratio`, text needs
 [1/32 in of clearance on paper](text.md#clear-on-paper-under-a-plot-scale). A background never warns
-about itself. In a warning, `overHandle` names its entity. An edit file gives its `ratio` in
+about itself.
+
+In a warning, `overHandle` names its entity. An edit file gives its `ratio` in
 `source()` and needs neither option.
 
 ## The JSON
@@ -387,7 +394,9 @@ Each entry of `diagnostics` has a `rule`, a `severity` and a `message`. Errors c
 ## Images
 
 Pictures and PDF pages are read beside the drawing, from the path as written. A missing one draws as
-a frame with its path and gives a warning. For a PDF page, put `<file>.page<N>.png` beside the PDF.
+a frame with its path and gives a warning.
+
+For a PDF page, put `<file>.page<N>.png` beside the PDF.
 See [Images](images.md#plotting) and [Underlays](underlays.md#plotting).
 
 ## Supplying a project's fonts
@@ -400,18 +409,23 @@ under the filename the style names. The command takes the first usable file from
 3. `TSDRAFT_FONTS`, a file or folder, or a list of them separated as for `PATH`.
 
 `render`, `dev` and `write` measure with these files. A PDF embeds only the glyphs it needs, so use
-files whose license allows that. Font collections, variable fonts and links are skipped. The drawing
+files whose license allows that.
+
+Font collections, variable fonts and links are skipped. The drawing
 keeps only the style's name.
 
 ## Fonts in a PNG
 
-The PNG uses the machine's own file for a TrueType font, or one with the same widths: Liberation
-Sans for Arial, Liberation Serif for Times New Roman and Liberation Mono for Courier New. For any
-other font, and for SHX fonts, it uses JetBrains Mono. `TSDRAFT_SYSTEM_FONTS=0` leaves the machine's
+The PNG uses the machine's own file for a TrueType font, or one with the same widths. That is
+Liberation Sans for Arial, Serif for Times New Roman and Mono for Courier New.
+
+For any other font, and for SHX fonts, it uses JetBrains Mono. `TSDRAFT_SYSTEM_FONTS=0` leaves the machine's
 fonts out.
 
 Each text keeps its plotted start, length and height. If a note runs past a line in the PNG, it also
-does on paper. Only the shapes of letters can differ. `pngFonts` in the JSON names the face used for
+does on paper.
+
+Only the shapes of letters can differ. `pngFonts` in the JSON names the face used for
 each font.
 
 ## Limits

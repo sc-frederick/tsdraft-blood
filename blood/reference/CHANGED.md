@@ -105,3 +105,15 @@ say what makes the new output right.
 - Runs `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
 - Runs `render-project` 0 1 2 7 8 9 10 11 12 13 14 15: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
 - Runs `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
+- Runs `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
+- Runs `rewrite-scope` 18 77: A key given twice in the edit's JSON is refused. JSON.parse keeps the last
+- Runs `rewrite-scope` 96 97 98 100: The command reads the file itself, so it says that the edit could not be made and then gives readDWG's text
+- Runs `rewrite-dwg` 18: The command reads the file itself, so it says that the edit could not be made and then gives readDWG's text
+- Runs `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22: The command is now called tsdraft in its messages
+- Runs `schedule-cli` 2 3: The command is now called tsdraft in its messages
+- Runs `render-typescript` 0 1 2 3 4: A module is a Blood file, so --check says it is for one, and the exit code for bad usage is 64
+- Runs `render-edit` 20 21 22 23: Exit code 64 and a pointer to --help for bad usage. PNGs by default. The report says what changed
+- Runs `render-edit` 1 3 9 11: The picture of what changed is drawn at a size that can be seen, by track 5
+- Runs `edit-module` 0 1 2: The picture of what changed is drawn at a size that can be seen, by track 5
+- Runs `dev-command` 2 3: The picture of what changed is drawn at a size that can be seen, by track 5
+- Runs `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
