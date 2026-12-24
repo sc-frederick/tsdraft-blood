@@ -4,32 +4,30 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
-| 1 reference     | 212  | 0       | 13          | Scripts, of 225. The 13 are track 5's. [Below](#the-check-scripts), with the saved runs and calls |
+| 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
 | 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 375  | 0       | 39          | Of 414, by case in [READING-TESTS.md](READING-TESTS.md). The 39 left need a hand port: callbacks, streams, limits and lone surrogates |
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
-| 5 command       |      |         |             |                                                        |
+| 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
 | 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
 | 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
-TypeScript, JavaScript and npm files left: 458 (started at 915)
+TypeScript, JavaScript and npm files left: 455 (started at 915)
 
 ## The check scripts
 
 225 `check-*.mjs` compared Blood with TypeScript. 212 are gone: what they compared is saved in `calls`,
-`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). These 13 remain in `blood/`,
-all in track 5's area: `cli-dev-http`, `cli-dev-watch`, `cli-publish`, `dev-command`, `edit-module`,
-`module-host`, `reader-host`, `reader-render`, `render-program`, `render-typescript`, `write-cli`,
-`write-place` and `write-races`. `module-host.mjs`, `reader-host.mjs` and `build-module-host.mjs` are
-with them. CI doesn't run them, since they need Node and the adapters.
+`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). 13 remain in `blood/`, in track
+5's area. Nothing needs or runs them, and [DROPPED.md](DROPPED.md#5-command) says what replaces each. They can
+be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used.
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,867 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 277 |
+| Match the saved output                       | 4,972 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 4     |
-| All                                          | 5,148 |
+| All                                          | 5,323 |
 
 ### Calls Blood declined
 

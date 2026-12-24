@@ -48,6 +48,76 @@ Of the recorded library calls:
 
 ## 5 command
 
+106 of the 276 cases. [COMMAND-TESTS.md](COMMAND-TESTS.md) says where each of the other 170 is.
+
+- A drawing can only write to its output. It can start no process, so nothing holds its pipes.
+  - `render`: "a timeout ends a build whose pipes a child of the drawing holds"; "a successful build does not wait for a child holding its pipes".
+- Every build is a new process of a compiled program. It has no worker to imitate and no answer left from an earlier build.
+  - `render`: "a drawing file cannot answer as the worker"; "a drawing file cannot extend its timeout by imitating a read"; "a second stale answer from a child that loaded nothing fails the build".
+  - `write`: "write's reasons for a malformed answer are grammatical".
+- It tested a JavaScript value or loader: a CommonJS module.
+  - `render`: "a drawing file Node reads as CommonJS says how to make it a module".
+- There is one library, the command's own, so no other copy of tsdraft can be older or missing something.
+  - `render`: "a drawing is checked and drawn by its project's copy of tsdraft"; "an intent that the drawing's copy of tsdraft cannot check is warned of, never passed over"; "a copy of tsdraft from before the SHX names is given the shape files under its own names"; "a standard that the drawing's copy of tsdraft cannot check is warned of, never passed over"; "render --drawing-json refuses an absolute shape file a copy from before the SHX names gives as `shape`"; "a view gets the far-from-origin warning from a copy of tsdraft that writes it where the drawing is"; "--over and --leader-layers that the drawing's copy of tsdraft does not read are warned of".
+- It tested a JavaScript value or loader: `NODE_OPTIONS`. The compiler gives each call its place.
+  - `render`: "dev's calls name the place a formatter preloaded through NODE_OPTIONS gives".
+- It tested a JavaScript value or loader: an error without a stack. The compiler gives each call its place.
+  - `render`: "dev's calls keep each sheet's layout and viewports when no stack can be read".
+- It tested a JavaScript value or loader: a link in `node_modules`.
+  - `render`: "dev rebuilds when a package link in node_modules is pointed at another folder".
+- It tested a JavaScript value or loader: a getter.
+  - `render`: "a getter in the export `standard` never runs: lint's error stands, with exit 2".
+- It tested a JavaScript value or loader: a proxy.
+  - `render`: "a refused standard gives no preview, and a proxy is never asked: exit 2, not a timeout".
+- The compiler refuses an unknown field in every build, so none reaches render.
+  - `render`: "render catches an unknown key in a variable without a type check".
+- It tested a JavaScript value or loader: an array with extra keys.
+  - `render`: "render --drawing-json refuses a list with a key past its items".
+- Blood draws the PNGs in the command. There is no renderer process to die.
+  - `render`: "render says which picture the renderer died on, and gives the rest".
+- Plots are not sent between processes, so none can fail to be sent.
+  - `render`: "a plot that cannot be sent fails alone, and the next plot runs".
+- Reads count against one limit for the whole build, not a share of it. The two cases about an edit that never returns are ported.
+  - `edit`: "write's xref reads share the edit's deadline, skipping those out of time".
+- An edit file is compiled and run once, and applied to the bytes that were already read. There is no second load to differ.
+  - `edit`: "render --dxf of an edit file writes nothing when the edit names another source than it built"; "render --dxf of an edit file writes nothing when the edit names another SHA-256 as it is applied"; "render --dxf of an edit file writes nothing when a later load drops a sheet its build named"; "render --dxf of an edit file writes nothing when the edit it loads again is not the one it previewed"; "render --dxf of an edit file writes nothing when its source is a link pointed elsewhere after the build".
+  - `write`: "write refuses an edit file that names other sheets when loaded again, and keeps its deadline"; "write never replaces the file its edit's process read, though a link led elsewhere at the first load".
+- The edited copy is made in memory. A render has no folder of its own to remove.
+  - `edit`: "render --dxf of an edit file removes its write's folder when it is ended".
+- Blood reads DXF and DWG files itself, so there is no reader package to find, load, choose, limit or warn of.
+  - `read`: "the readers are the dependencies of the project whose tsdraft is the one running"; "two readers of one extension are refused, and --reader picks one"; "a folder that lists tsdraft and resolves another copy stops the walk"; "a project inside an input path is not used"; "a dependency that resolves inside an input path is not a reader"; "a folder whose tsdraft is another copy finds readers where the running tsdraft finds them"; "the walk from the running tsdraft's own install passes over the paths given to read"; "a found reader is used whatever tsdraft it would load: one that refers to itself, and one whose editor has its own"; "a reader denied a file it reads as it loads says which, and to link its tsdraft only for tsdraft's"; "a reader whose error cannot be inspected, or holds a denial past eight causes, keeps its own message"; "a reader that fails to load for any other reason keeps Node's message"; "a reader that cannot load gives its reason where its file is left out: an xref in render, the file in shows"; "the count of xrefs not given keeps one whose own warning a drawing of its name made moot"; "render never takes a reader from the folder of the drawing it was given"; "a read comes back checked, with the reader that read it"; "a reader is given none of the command's secrets, proxies or NODE_OPTIONS"; "a read in format 0 comes back in the current format, and one with format 1's fields or a later format is refused"; "at most two reads run at once, across callers"; "a reader that holds ever more memory is ended at its heap, with no core"; "a reader may not write files, and may import tsdraft through pnpm's link"; "a reader may not start a process or a worker, or read outside the two packages"; "a DWG needs no package and still respects the user's choice of reader"; "the core reads a DXF in a process of its own"; "the reader gets the entire input pipe even when Node presents an empty stdin".
+  - `write`: "write refuses a DWG when --reader names a package that reads DWG files and edits none".
+- The command reads files itself. Ending it ends the read.
+  - `read`: "a command ended by SIGTERM ends its reads, and then ends by SIGTERM".
+- It replaced Node's file functions inside the process to win a race. Blood opens files without following links and compares their identity before it publishes; `write-live-tests.blood` races a real write from outside.
+  - `write`: "write reads no link put at the source's real path after it was found"; "write does not read a source through an ancestor link put at its real path"; "readRecord does not follow a link swapped in after lstat".
+- No process of the command waits with a library loaded. The session's own checks (`session-live-tests.blood`) replace these cases.
+  - `warm`: all 19 cases.
+- Blood keeps no reads. It reads each file again, so none can be out of date.
+  - `read-cache`: all 12 cases.
+- It tested npm's reading and drawing of parts of a file for speed. Blood reads and draws whole files, and saved runs hold the pictures.
+  - `xref-reads`: "a partial edit suggests blocks to the sheet reader without supplying its geometry"; "an edited attachment shares a complete read but keeps only its own window"; "a missed layout, refusal, missing block or capped model falls back to a fresh read"; "xrefDeadline keeps 30 s or a quarter of the edit's time for the edit and its checks"; "editXrefs caps one read at 120 s and skips the reads the shared deadline reaches".
+  - `xref-areas`: all 4 cases.
+  - `sheet-preview`: all 4 cases.
+  - `fields`: "the preview keeps fragments only while no picture ran out of its work on fields, and no text of fields is new".
+
+Also dropped:
+
+- `--reader`, `module-host.mjs` and `reader-host.mjs`. They ran npm reader packages and TypeScript modules.
+  Blood reads DXF and DWG files itself and compiles `.blood` files. `--reader` is refused in those words.
+- npm's flags about TypeScript, and `--brief`. The report of what changed is what a render prints now, and
+  `--json` gives the full one.
+- The 13 `check-*.mjs` still in `blood/`. Each compared the command with npm's or raced it from Node:
+
+| Script | What replaces it |
+| --- | --- |
+| `cli-dev-http`, `cli-dev-watch`, `dev-command` | `command-live-tests.blood`, `cli-dev-watch-tests.blood`, the saved `dev-command` runs |
+| `cli-publish` | The saved `cli-publish` runs, and four writes at once in `write-live-tests.blood` |
+| `write-place`, `write-races` | `write-live-tests.blood` |
+| `write-cli` | The saved `npm-write*` runs |
+| `edit-module`, `render-program`, `render-typescript` | The saved runs of the same names, `command-render-cases-tests.blood` |
+| `module-host`, `reader-host`, `reader-render` | Nothing. The hosts are gone |
+
 ## 6 agents
 
 `cli/test` had 60 cases for `mcp` (35), `docs` (5), `feedback` (19) and the guide (1). 57 are Blood tests

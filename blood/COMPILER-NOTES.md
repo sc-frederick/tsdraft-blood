@@ -32,6 +32,42 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
 - An unoptimised x64 program took 400 to build a set of 15 sheets, LLVM `--dev` 120, and
   `--release` 23. `--release` took twice as long to compile.
 
+## From save to answer
+
+Seconds from calling `tsdraft render` to its answer, with pictures, in a release build on a Boat machine
+with 4 virtual CPUs. The session starts to compile at the save, so the wait shrinks when an agent takes
+some seconds before it calls.
+
+| Drawing and change | At once | 5 s after the save | 15 s after | Without a session |
+| --- | --- | --- | --- | --- |
+| Shower, first render | 4.8 to 5.2 | | | |
+| Shower, nothing changed | 0.04 | | | |
+| Shower, a number | 1.95 to 2.0 | 0.25 | 0.20 | 1.8 |
+| Shower, a new function | 1.95 | 0.16 | 0.16 | 2.0 |
+| Shower, a new library call | 1.1 to 1.2 | 0.16 | 0.16 | 1.1 |
+| 15 sheets, first render | 6 to 7 | | | |
+| 15 sheets, nothing changed | 0.35 to 0.56 | | | |
+| 15 sheets, a number | 1.35 to 1.6 | 0.43 to 0.56 | 0.5 | 1.65 |
+| 15 sheets, a new function | 2.5 to 3.3 | 0.64 | 0.69 | 3.6 |
+| 15 sheets, a new library call | 2.5 to 3.4 | 0.67 | 0.61 | |
+
+npm's command took 5.1 s for the same 15 sheets on that machine, with nothing to compile.
+
+| Report | Shower | 15 sheets |
+| --- | --- | --- |
+| One changed number | 1,030 bytes, 406 tokens | 357 bytes, 141 tokens |
+| First render | 261 tokens | 744 tokens |
+| Full `--json` | 24,559 bytes, 7,000 tokens | 741,111 bytes, 223,000 tokens |
+
+Tokens are counted with `o200k_base`. One compile error took 1.9 s to report. It took 0.7 s when the report
+stopped at the first, but five errors now come in one answer after 4.4 s instead of five.
+
+There is no read cache. A DXF of 7 MB with 60,000 entities is read and answered by `shows` in 0.27 s there.
+npm, which did keep its reads, took 2.6 s for it and then 1.1 s from its cache on omabox.
+
+What didn't help, or wasn't tried: a prebuilt library could save about a third at best, by the measurement
+above, and Blood has no way to link one. A library trimmed to what a drawing calls is not tried.
+
 ## Surprises
 
 - The x64 backend can't emit the CPU's CRC-32 instruction, so one call to `std.hash.crc32` sends the
