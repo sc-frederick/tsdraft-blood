@@ -54,10 +54,36 @@ priv fn render_command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
         req.reader = .Some(move reader)
     }
     if req.pngs.is_none() { req.pngs = .Some(65536) }
+    let begun = std.sys.Clock.now()
     let files = RenderQueue {}
     let (report,code) = render_current(req,mut files)?
     render_queue_commit(files,req)?
-    command_answer(command_pretty(report)?,code)
+    render_keep(req,mut files)
+    if req.json { return command_answer(command_pretty(report)?,code) }
+    let text = render_told(report,files.track.changed,std.sys.Fs.resolve(".")?,render_elapsed(begun),render_tracked(req))?
+    command_answer(def_trim(text),code)
+}
+
+// A view shows one part, and a file on stdin has no last time.
+priv fn render_tracked(req: RenderRequest) -> bool { req.window.is_none() && req.file != "-" }
+
+priv fn render_follow(req: RenderRequest, mut files: RenderQueue) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !render_tracked(req) { return }
+    files.track.on = true
+    files.track.mark = blood_mark(std.sys.Process.self_path() ?? "")
+    let path = last_path(req) ?? return
+    files.track.last = last_read(path)
+}
+
+/// Remember an answered render, after its files are written.
+priv fn render_keep(req: RenderRequest, mut files: RenderQueue) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !files.track.on || files.track.whole.is_empty() { return }
+    // Without a cache the next render says it is the first.
+    let _: Option<()> = try {
+        let last = RenderLast { at:(std.sys.Clock.wall().ns/1000000).to_u64(),doc:std.mem.replace(mut files.track.whole,""),
+            problems:files.track.problems.clone(),pictures:std.mem.replace(mut files.track.pictures,[]) }
+        last_write(last_path(req)?,last)?
+    }
 }
 
 // Files saved during a render make its answer an old one, so it starts over.
@@ -65,6 +91,7 @@ priv fn render_current(req: RenderRequest, mut files: RenderQueue) -> (str,u8)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     for _ in 0..RENDER_TRIES {
         files = RenderQueue {}
+        render_follow(req,mut files)
         try {
             let answer = render_checked(req,mut files)?
             if !render_moved(files) { return answer }
@@ -114,12 +141,12 @@ priv fn render_run(begun: u64, req: RenderRequest, mut files: RenderQueue) -> (s
         start = std.sys.Clock.now()
     }
     files.started = start
-    // A program can return a failed report after its child times out. A
-    // synchronous render can also finish late, including during output
-    // preparation. Decide once, before any caller publishes the queue.
-    let limit = if req.timeout_ms>0.0 { req.timeout_ms } else if !req.program.is_empty() { 10000.0 } else { 0.0 }
+    // The drawing's own process has a limit of its own, 10 s if none is
+    // given. A limit the caller names also covers the checks and pictures:
+    // many sheets on a busy machine are no reason to blame a loop.
+    let limit = req.timeout_ms
     let budget = (limit*1000000.0).to_u64()
-    files.deadline = start+budget
+    files.deadline = if budget > 0 { start+budget } else { 0 }
     let answer = render_build(start,path,req,mut files) catch {
         e => {
             if budget==0 || std.sys.Clock.now()-start<budget { fail e }
@@ -136,7 +163,7 @@ priv fn render_timeout(start: u64,path: str,req: RenderRequest,mut files: Render
     files.items = []
     files.copy = .None
     let message = "The drawing file took longer than ${model_number(limit)} ms to build. Look for a loop that never ends"
-    let json = render_report(start,path,"null",DxJson {},DxJson {},RenderDiagnostics {},req.brief,1,message,"",files.defaults,false,true)?
+    let json = render_report(start,path,"null",DxJson {},DxJson {},RenderDiagnostics {},message,"",files.defaults,false,true)?
     (move json,1u8)
 }
 
@@ -278,7 +305,10 @@ priv fn render_loaded(start: u64,path: str,req: RenderRequest,doc: std.json.Doc,
         recovered.recovered = true
         let result = try render_authored(req,doc,kept,references,entries,assets,recovered,settings,summary,found,omitted,path,mut retry)
         match move result {
-            .Ok(made) => { return render_finish(start,path,req,kept,move made,mut retry,mut files,"",omitted)? },
+            .Ok(made) => {
+                files.track.whole = standard_raw(doc.root())
+                return render_finish(start,path,req,kept,move made,mut retry,mut files,"",omitted)?
+            },
             .Err(_) => {}
         }
     }

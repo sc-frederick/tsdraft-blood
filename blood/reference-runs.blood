@@ -154,7 +154,9 @@ priv fn Runs.moved(r: Runs, i: u64, p: Places) -> Vec<u8> {
 
 priv fn Runs.check(r: Runs, want: Want, got: [u8], what: str) -> Option<str> {
     let saved = r.blob(want.blob)
-    let why = if want.sum { summed(std.text.from_utf8_slice(saved) ?? "",got) } else { difference(saved,got) }
+    let why = if want.sum { summed(std.text.from_utf8_slice(saved) ?? "",got) }
+        else if what == "stdout" || what == "stderr" { difference(std.bytes.of_str(named(saved)),std.bytes.of_str(named(got))) }
+        else { difference(saved,got) }
     let .Some(text) = why else { return .None }
     .Some("$what $text")
 }
@@ -199,6 +201,34 @@ priv fn shell(script: str, path: str) needs { std.sys.Process } fails { std.sys.
     let _ = std.sys.run_bytes(cmd,65536)?
 }
 
+// The command had another name when the runs were saved.
+priv fn named(text: [u8]) -> str { std.text.from_utf8_lossy(text).replace("tsdraft-blood","tsdraft") }
+
+// Since the runs, render draws PNGs unless told not to, and compresses every PDF.
+priv fn newer(path: str, args: [str]) -> bool {
+    for arg in args { if arg == "--pngs" && path.ends_with(".png") || arg == "--compress" && path.ends_with(".pdf") { return false } }
+    path.ends_with(".png") || path.ends_with(".pdf")
+}
+
+// A report's drawing, problems and error are what must not change. Its
+// layout, times and list of files have. Names the first part that did.
+priv fn answers_differ(was: [u8], now: [u8]) -> Option<str> {
+    let a = std.json.Doc.parse(std.text.from_utf8_lossy(was).replace("{times}","{}")) ?? return .Some("other output")
+    let b = std.json.Doc.parse(std.text.from_utf8_lossy(now).replace("{times}","{}")) ?? return .Some("no JSON")
+    for key in ["ok","success","error","drawing","diagnostics","edit","rules","layouts"] {
+        let x = if a.root().get(key) is .Some(n) { encoded(n) } else { "" }
+        let y = if b.root().get(key) is .Some(n) { encoded(n) } else { "" }
+        if x != y { return .Some("$key ${x[0..x.floor_char_boundary(std.num.min(x.len(),300))]}\n  got $key ${y[0..y.floor_char_boundary(std.num.min(y.len(),300))]}") }
+    }
+    .None
+}
+
+priv fn encoded(n: std.json.DocNode) -> str {
+    let raw = std.text.from_utf8_lossy(n.raw_bytes())
+    let v = std.json.Value.parse(raw) ?? return raw
+    v.encode()
+}
+
 /// Repeat a run in an empty folder. Gives every difference.
 pub fn Runs.repeat(r: Runs, run: Run, p: Places) -> Vec<str> needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
     let wrong: Vec<str> = []
@@ -215,8 +245,10 @@ pub fn Runs.repeat(r: Runs, run: Run, p: Places) -> Vec<str> needs { std.sys.Fs,
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c","cat \"$$0\" | { \"$$@\"; }",given.clone(),"${p.dist}/${run.program}"]
     for arg in run.args { cmd.args.push(p.fill(arg)) }
+    // The runs are from before render printed lines to read, and kept its last picture.
+    if !run.args.is_empty() && run.args[0] == "render" { cmd.args.push("--json") }
     cmd.cwd = if run.cwd == "" { p.root.clone() } else { "${p.root}/${run.cwd}" }
-    let env: Vec<str> = ["PATH=/usr/bin:/bin","HOME=${p.root}"]
+    let env: Vec<str> = ["PATH=/usr/bin:/bin","HOME=${p.root}","TSDRAFT_CACHE=${p.root}.cache","TSDRAFT_SESSION=off","TSDRAFT_SYSTEM_FONTS=0"]
     for e in run.env { env.push(p.fill(e)) }
     cmd.env = .Some(move env)
     cmd.timeout_ns = 120000000000
@@ -226,7 +258,13 @@ pub fn Runs.repeat(r: Runs, run: Run, p: Places) -> Vec<str> needs { std.sys.Fs,
     if status != run.status {
         wrong.push("exit ${status ?? -1}, wanted ${run.status ?? -1}: ${excerpt(result.stderr,0)}")
     }
-    if r.check(run.stdout,p.settle(result.stdout),"stdout") is .Some(why) { wrong.push(why) }
+    let renders = !run.args.is_empty() && run.args[0] == "render"
+    if renders && !run.stdout.sum {
+        let want = r.blob(run.stdout.blob)
+        let got = p.settle(result.stdout)
+        // A brief was JSON of its own, which the lines to read replace.
+        if (want.len() > 0 || got.len() > 0) && !run.args.contains("--brief") { if answers_differ(want,got) is .Some(why) { wrong.push("stdout $why") } }
+    } else if r.check(run.stdout,p.settle(result.stdout),"stdout") is .Some(why) { wrong.push(why) }
     if r.check(run.stderr,p.settle(result.stderr),"stderr") is .Some(why) { wrong.push(why) }
 
     let after: Vec<Seen> = []
@@ -236,6 +274,7 @@ pub fn Runs.repeat(r: Runs, run: Run, p: Places) -> Vec<str> needs { std.sys.Fs,
     let made: std.Set<str> = std.Set.new()
     for m in run.made {
         made.insert(m.path.clone())
+        if renders && newer(m.path,run.args) { continue }
         if !now.contains(m.path) {
             wrong.push("${m.path} was not made")
             continue
@@ -254,10 +293,10 @@ pub fn Runs.repeat(r: Runs, run: Run, p: Places) -> Vec<str> needs { std.sys.Fs,
     for f in before {
         if !now.contains(f.path) && !run.gone.contains(f.path) { wrong.push("${f.path} is gone") }
     }
-    for f in after { if !had.contains(f.path) && !made.contains(f.path) { wrong.push("${f.path} should not be there") } }
+    for f in after { if !had.contains(f.path) && !made.contains(f.path) && !(renders && newer(f.path,run.args)) { wrong.push("${f.path} should not be there") } }
     // An input the run was not seen to change must keep its bytes.
     for f in run.files {
-        if made.contains(f.path) || !now.contains(f.path) { continue }
+        if made.contains(f.path) || !now.contains(f.path) || (renders && newer(f.path,run.args)) { continue }
         if f.blob is .Some(i) {
             let moved = r.moved(i,p)
             if (std.sys.Fs.read("${p.root}/${f.path}") ?? []) != moved { wrong.push("${f.path} changed") }

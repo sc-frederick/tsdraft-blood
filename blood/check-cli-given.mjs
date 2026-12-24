@@ -192,7 +192,7 @@ function checkCommand(binary, cwd) {
 
   givenCases(({ label, drawing, refs, settings, problem, drawn, diagnostics, standard, xrefs }) => {
     const out = join(cwd, String(++count));
-    const args = ["render", save("saved", drawing), "--out", out, "--xrefs", save("given", refs)];
+    const args = ["render", "--json", save("saved", drawing), "--out", out, "--xrefs", save("given", refs)];
 
     if (settings.standard) args.push("--standard", save("standard", settings.standard));
 

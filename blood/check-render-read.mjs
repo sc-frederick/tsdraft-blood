@@ -61,7 +61,7 @@ async function compare(label, data) {
   const { svg, min, max } = framed(library.readPicture(read, { ...options, margin: 0 }).svg);
   const names = pictured(read);
 
-  const run = spawnSync(binary, ["render", file, "--out", out], {
+  const run = spawnSync(binary, ["render", "--json", file, "--out", out], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });

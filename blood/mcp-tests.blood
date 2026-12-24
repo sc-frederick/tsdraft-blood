@@ -245,33 +245,37 @@ priv fn mcpt_pngs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoE
     move names
 }
 
-test "render answers with a brief, and writes the DXF a call names" {
+test "render says what it drew and what changed, and writes the DXF a call names" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let s = mcpt_new(tmp.path())?
-        s.file("sheet.json",mcpt_sheet()?)?
+        let sheet = mcpt_sheet()?
+        s.file("sheet.json",sheet)?
         s.call("render","{\"file\":\"sheet.json\",\"images\":1,\"dxf\":\"sheet.dxf\"}")
         let got = s.run()?
-        let brief = mcpt_text(got[0])?
-        assert brief.flag("ok")? && brief.flag("success")? && brief.num("code")? == 0.0
-        assert brief.text("file")? == "sheet.json"
-        assert brief.at("layouts")?.value.encode() == "[\"C-101: ARCH D, 1 viewport\"]"
-        // It draws the one PNG it attaches, the sheet's.
+        let said = got[0].text("result.content.0.text")?
+        assert said.starts_with("sheet.json: drawn in ") && said.contains(". First render, nothing to compare with\n")
+        assert said.contains("\nC-101, 36 x 24 in, ") && said.contains("  out/sheet.layout-C-101.png\n") && said.contains("\nwrote sheet.dxf")
+        // It attaches the sheet, which is what is read, and draws the rest too.
         let blocks = got[0].list("result.content")?
         assert blocks.len() == 2 && blocks[1].text("mimeType")? == "image/png" && blocks[1].text("data")?.starts_with("iVBORw0KGgo")
-        let pictures = brief.list("pictures")?
-        assert mcpt_texts(pictures,"shows")? == ["layout C-101","model"]
-        assert pictures[0].flag("attached")? && pictures[0].has("width") && !pictures[1].has("png") && !pictures[1].has("width")
-        assert mcpt_pngs(s.dir)? == ["sheet.layout-C-101.png"]
-        let again = mcpt_new(tmp.path())?
-        again.call("render","{\"file\":\"sheet.json\",\"images\":0}")
-        let none = again.run()?
-        assert none[0].list("result.content")?.len() == 1 && mcpt_text(none[0])?.flag("success")?
-        assert mcpt_pngs(s.dir)? == []
-        assert brief.text("dxf")? == "sheet.dxf"
+        assert mcpt_pngs(s.dir)? == ["sheet.layout-C-101.png","sheet.png"]
         let dxf = std.sys.Fs.read_text("${s.dir}/work/sheet.dxf")?
         assert dxf.replace("\r","").starts_with("0\nSECTION")
+        let same = mcpt_new(tmp.path())?
+        same.call("render","{\"file\":\"sheet.json\"}")
+        let none = same.run()?
+        assert none[0].list("result.content")?.len() == 1 && none[0].text("result.content.0.text")?.contains("Nothing changed since the last render")
+        assert mcpt_pngs(s.dir)? == ["sheet.layout-C-101.png","sheet.png"]
+        s.file("sheet.json",sheet.replace("SITE PLAN","CHANGED"))?
+        let again = mcpt_new(tmp.path())?
+        again.call("render","{\"file\":\"sheet.json\"}")
+        let after = again.run()?
+        let told = after[0].text("result.content.0.text")?
+        assert told.contains("1 change since the last render") && told.contains("reworded") && told.contains("\"CHANGED\" was \"SITE PLAN\"")
+        // Before and after of the changed area, not the whole sheet.
+        assert after[0].list("result.content")?.len() == 2 && told.contains(".changed.png")
     }
 }
 
@@ -498,12 +502,10 @@ test "execute and render read a DXF and a DWG" {
         s.call("shows","{\"file\":\"plan.dxf\"}")
         let got = s.run()?
         assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":[\"line WALLS\",\"WORKSHOP\"]}"
-        assert mcpt_texts(mcpt_text(got[1])?.list("pictures")?,"shows")? == ["layout A-101","model"]
-        // Model space comes before the blank sheet that a DXF carries.
-        let pictures = mcpt_text(got[2])?.list("pictures")?
-        assert mcpt_texts(pictures,"shows")? == ["model","layout Layout1"]
-        assert pictures[1].at("blank")?.value.encode() == "true" && !pictures[0].has("blank")
-        assert pictures[0].flag("attached")? && !pictures[1].has("attached")
+        assert got[1].text("result.content.0.text")?.contains("  out/plan.dwg.layout-A-101.png")
+        // The blank sheet that a DXF carries is never attached.
+        let model = std.enc.base64_str(std.sys.Fs.read("${s.dir}/work/out/plan.dxf.png")?,.Standard)
+        assert got[2].list("result.content")?.len() == 2 && got[2].text("result.content.1.data")? == model
         assert mcpt_text(got[3])?.list("entities")?.len() == 1
     }
 }
@@ -629,7 +631,7 @@ test "every path a client names stays in the project" {
         }
         for i in refused.len()..refused.len()+3 { assert got[i].flag("result.isError")? }
         assert std.text.join(accepted,"\n") == ""
-        assert mcpt_text(got[refused.len()+3])?.at("dwg")?.value.encode() == "\"new-copy.dwg\""
+        assert got[refused.len()+3].text("result.content.0.text")?.contains("\nwrote new-copy.dwg")
         assert std.sys.Fs.exists("${s.dir}/work/new-copy.dwg")?
         for name in ["spill.dxf","spill.dwg","plan.dxf.svg","work/new.dwg"] { assert !std.sys.Fs.exists("${s.dir}/$name")? }
         assert std.sys.Fs.read_text("${s.dir}/outside.dxf")? == plan && std.sys.Fs.read_text("${s.dir}/work/made.dwg")? == "taken"
@@ -679,16 +681,15 @@ test "render builds a drawing file, and gives a failed build at its line" {
         s.file("reads.blood",MCPT_FILE.replace("    d\n}","    provide { std.sys.SystemFs } { d.layer(std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\") }\n    d\n}"))?
         for name in ["plan","typo","stops","reads","refused"] { s.call("render","{\"file\":\"$name.blood\",\"images\":1}") }
         let got = s.run()?
-        let made = mcpt_text(got[0])?
-        assert made.flag("success")? && made.text("file")? == "plan.blood" && got[0].list("result.content")?.len() == 2
+        assert got[0].text("result.content.0.text")?.starts_with("plan.blood: drawn in ") && got[0].list("result.content")?.len() == 2
         assert got[0].text("result.content.1.mimeType")? == "image/png"
         let faults: Vec<(u64,u64,str)> = [(1,5,"found `u64`"),(2,8,"index 2 out of bounds"),(3,6,"does not declare capability `.Fs`"),
-            (4,5,"Block \\\"TREE\\\" is not defined")]
+            (4,5,"Block \"TREE\" is not defined")]
         for (i,line,why) in faults {
             assert got[i].flag("result.isError")?
-            let error = mcpt_text(got[i])?.at("error")?
-            assert error.value.encode().contains(why)
-            assert error.value.encode().contains(".blood:$line")
+            let said = got[i].text("result.content.0.text")?
+            assert said.contains(why)
+            assert said.contains(".blood:$line")
         }
     }
 }
@@ -709,9 +710,9 @@ test "render of an edit file whose build fails is the tool's error, and leaves t
         s.call("render","{\"file\":\"rev-1.blood\",\"images\":0,\"dxf\":\"copy.dxf\"}")
         s.call("render","{\"file\":\"rev-1.blood\",\"images\":0,\"dxf\":\"plan.dxf\"}")
         let got = s.run()?
-        let brief = mcpt_text(got[0])?
-        assert got[0].flag("result.isError")? && !brief.flag("ok")?
-        assert brief.text("error.message")? == "mid-edit" && brief.text("dxfError")?.contains("The build failed")
+        let said = got[0].text("result.content.0.text")?
+        assert got[0].flag("result.isError")? && said.starts_with("rev-1.blood: not built")
+        assert said.contains("mid-edit") && said.contains("no DXF: The build failed")
         assert !std.sys.Fs.exists("${s.dir}/work/copy.dxf")?
         // A path in use is refused before the build.
         assert got[1].flag("result.isError")? && got[1].text("result.content.0.text")?.contains("plan.dxf already exists")
