@@ -228,7 +228,7 @@ The saved runs, 5,323 in `runs/`:
 | JSON compared with its keys sorted | 1,235 |
 | `--json` added to `render`, which now prints lines to read without it | 341 |
 | Outputs compared by SHA-256, which lets nothing pass | 1,039 |
-| Accepted runs that differ from npm, by [reason](CHANGED.md#accepted-differences-from-typescript-091) | 369 |
+| Accepted runs that differ from npm, by [reason](CHANGED.md#accepted-differences-from-typescript-091) | 628 |
 
 ## Storage
 

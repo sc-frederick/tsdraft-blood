@@ -23,8 +23,8 @@ TypeScript, JavaScript and npm files left: 0 (started at 915). CI's `no-scripts.
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,954 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 369 |
+| Match the saved output                       | 4,695 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 628 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 0     |
 | All                                          | 5,323 |
 
