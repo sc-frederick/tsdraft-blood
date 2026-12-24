@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createDrawing, parseShx, toSVG } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import { outputAPI } from "./export-model.mjs";
 
 export function checkShxReader(call) {
   const calls = [];
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const bytes = call(name, ...args);
 
     if (bytes?.length > 4) calls.push(name);

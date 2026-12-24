@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readDWG, readDXF, ReadError, toDWG, toDXF } from "../src/index.ts";
 import { partDrawing, PART_AREA } from "../test/part-drawing.ts";
 import site from "../examples/site-plan.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 async function* pieces(bytes) {
   yield bytes.subarray(0, 2);
@@ -77,7 +77,7 @@ export async function checkIterableReads(call, identities) {
   let batches = 0;
   let decline = false;
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const importing = name.startsWith("tsdraft_import_");
 
     if (name === "tsdraft_dxf_read" && args[0][0] === 0) batches++;

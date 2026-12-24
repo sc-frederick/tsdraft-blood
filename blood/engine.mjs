@@ -179,7 +179,46 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
+// The public calls that run in Blood. Each does a lot of work at once. The rest
+// are quicker in TypeScript, mostly because they finish sooner than a request
+// can be packed. See owners.md for the timings.
+const bloodCalls = new Set([
+  "OlePictures",
+  "checkDrawingRead",
+  "checkEditedCopy",
+  "drawCallouts",
+  "dwgEditor",
+  "dxfEditor",
+  "dxfStructure",
+  "editDWG",
+  "editDXF",
+  "fromJSON",
+  "lint",
+  "lintDWG",
+  "lintEdit",
+  "placeCallouts",
+  "readDWG",
+  "readDXF",
+  "readPicture",
+  "svgToPDF",
+  "toDWG",
+  "toDXF",
+  "toPDF",
+  "toSVG",
+]);
+
 export function createEngine(call) {
+  const engine = createAdapters(call);
+
+  for (const name of Object.keys(tsdraft)) {
+    if (!bloodCalls.has(name)) engine[name] = tsdraft[name];
+  }
+
+  return engine;
+}
+
+/** Every call Blood implements, for the checks that compare them with TypeScript. */
+export function createAdapters(call) {
   function compressPage(page) {
     if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
       throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");

@@ -9,13 +9,13 @@ import {
   ReadError,
 } from "../src/index.ts";
 import permit from "../examples/plan-set/set.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 export async function checkReadModel(call) {
   let hits = 0;
   let guards = 0;
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name.startsWith("tsdraft_import_") && result?.length > 4) hits++;

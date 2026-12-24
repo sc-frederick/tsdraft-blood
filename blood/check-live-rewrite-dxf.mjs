@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import * as ref from "../src/index.ts";
 import { READ_LIMITS, readDXFWithin } from "../src/read/dxf.ts";
 import { attachTextFont } from "../src/text-font.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 const bytes = (s) => new TextEncoder().encode(s);
 
@@ -257,7 +257,7 @@ export async function checkImportedEdits(call, drawing, outcome) {
   let policies = 0;
   let rewrites = 0;
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name.startsWith("tsdraft_import_dxf") && result?.length > 4) imports++;

@@ -23,7 +23,7 @@ import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
 import { lintAPI } from "./lint.mjs";
 import { rasterSamples } from "./check-raster-samples.mjs";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 export function checkOutput(call) {
   let complete = 0;
@@ -40,7 +40,7 @@ export function checkOutput(call) {
     return bytes;
   }
 
-  const engine = createEngine(tracked);
+  const engine = createAdapters(tracked);
   const direct = liveOutput(tracked);
 
   function compare(actual, expected, what) {

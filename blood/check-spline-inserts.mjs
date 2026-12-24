@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { toSVG } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
@@ -69,7 +69,7 @@ export function checkSplineInserts(native, wasm, stress = false) {
       let calls = 0;
       let retries = 0;
 
-      const engine = createEngine((symbol, ...args) => {
+      const engine = createAdapters((symbol, ...args) => {
         const data = call(symbol, ...args);
 
         if (symbol === "tsdraft_output" && data?.length > 4) calls++;

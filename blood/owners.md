@@ -1,0 +1,98 @@
+# Who answers each public call
+
+`createEngine` in [engine.mjs](engine.mjs) sends 22 public calls to Blood. TypeScript answers the rest,
+including `createDrawing`, `DrawingBuilder` and `editDrawing`.
+
+A call goes to Blood when it does enough work at once to repay packing the drawing, and it is
+part of linting, reading or writing a file, or plotting. Loading the engine costs time too,
+as the last table shows.
+
+Times are median milliseconds for one call in a warm process, on a default Boat VM with Node
+26.15.1, measured 2026-12-23. The arguments were recorded while the permit set and a small drawing
+of four entities were built, linted, plotted, written, read back and edited. A star means the
+small drawing never makes the call, so the arguments came from a drawing with every kind of entity
+or from the library's tests.
+
+## Blood
+
+| Call               | Small: TypeScript |  Wasm | Native | Permit set: TypeScript | Wasm | Native |
+| ------------------ | ----------------: | ----: | -----: | ---------------------: | ---: | -----: |
+| `checkDrawingRead` |               0.1 |   0.1 |    0.1 |                    224 |  297 |    229 |
+| `checkEditedCopy`  |                27 |    27 |     22 |                   2712 | 2974 |   3066 |
+| `drawCallouts`     |               110 |    20 |     17 |                    523 |  354 |    302 |
+| `dxfStructure`     |               0.6 |   0.3 |  0.099 |                    325 |   63 |     37 |
+| `editDWG`          |                46 |    24 |     36 |                    574 |  393 |    441 |
+| `editDXF`          |                10 |   9.7 |    6.4 |                    289 |  302 |    301 |
+| `fromJSON`         |               0.4 |   0.2 |  0.066 |                    283 |   27 |     23 |
+| `lint`             |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
+| `lintDWG`          |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
+| `lintEdit`         |                11 |   1.7 |    0.3 |                     39 |  223 |    254 |
+| `placeCallouts`    |                72 |    20 |     15 |                    437 |  254 |    217 |
+| `readDWG`          |               5.6 |   1.3 |    1.9 |                    568 |  620 |    586 |
+| `readDXF`          |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
+| `readPicture`      |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
+| `svgToPDF`\*       |               1.2 |   1.1 |        |                        |      |        |
+| `toDWG`            |               8.5 |   2.5 |    0.9 |                   2011 |  274 |    215 |
+| `toDXF`            |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
+| `toPDF`            |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
+| `toSVG`            |               0.1 |   0.2 |    0.2 |                     17 |  101 |    104 |
+
+The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
+edit the same way as the calls above. So does `OlePictures`, which only the readers use.
+
+`lintEdit`, `toSVG`, `checkDrawingRead` and `checkEditedCopy` are still slower in Blood on the permit
+set. They stay because linting, editing and plotting belong to Blood, and packing takes most of that time.
+
+## TypeScript, over 1 ms in either language
+
+| Call                    | Small: TypeScript |  Wasm | Native | Permit set: TypeScript | Wasm | Native |
+| ----------------------- | ----------------: | ----: | -----: | ---------------------: | ---: | -----: |
+| `addedBlocks`           |            <0.001 | 0.011 |  0.014 |                    2.5 |  3.0 |    0.4 |
+| `addedOf`               |               2.7 |   6.3 |    4.2 |                    4.3 |  6.6 |    7.2 |
+| `checkIntent`           |                   |       |        |                    1.0 |  149 |     70 |
+| `copyPlanOf`            |             0.028 | 0.049 |  0.025 |                    2.9 |  8.2 |    9.3 |
+| `drawingImages`         |            <0.001 | 0.020 |  0.010 |                    0.5 |  9.4 |    7.7 |
+| `drawingTables`         |            <0.001 | 0.006 |  0.006 |                    6.6 |   13 |     16 |
+| `drawingUnderlays`      |            <0.001 | 0.013 |  0.010 |                    1.0 |  9.8 |     11 |
+| `editedRead`            |               4.8 |   1.7 |    0.8 |                     23 |  422 |    304 |
+| `editPreview`           |                11 |   3.5 |    1.8 |                     38 |  309 |    293 |
+| `fieldReachOf`\*        |               3.8 |   171 |        |                        |      |        |
+| `inspectDimensions`     |             0.005 | 0.062 |  0.056 |                     33 |  112 |    104 |
+| `inspectReadDimensions` |               0.2 |   0.9 |    0.3 |                    101 |  327 |    280 |
+| `inspectReadText`       |               0.5 |   0.8 |    0.3 |                    162 |  291 |    268 |
+| `inspectText`           |               0.1 |   0.4 |  0.090 |                    114 |  127 |    131 |
+| `joinPicture`           |             0.002 | 0.050 |  0.027 |                  0.013 |   13 |    2.8 |
+| `leaderCount`\*         |             0.002 |   0.2 |    0.2 |                    0.3 |   68 |     86 |
+| `leaderPlacesBlock`     |            <0.001 | 0.020 |  0.020 |                    0.1 |   23 |     20 |
+| `pictureDrawing`        |             0.030 |   0.2 |    0.2 |                     57 |  418 |    260 |
+| `planAdditions`         |               9.5 |   7.8 |     14 |                    2.5 |  4.3 |    5.6 |
+| `readAdditionsFile`     |             0.012 | 0.058 |  0.041 |                    5.9 |   17 |     16 |
+| `sheetShows`            |               0.1 |   0.4 |    0.3 |                    5.5 |  300 |    256 |
+| `tableBox`\*            |             0.044 | 0.078 |  0.067 |                    0.8 |  1.1 |    1.3 |
+| `tablePicture`\*        |             0.052 |   0.1 |    0.1 |                    0.8 |  2.0 |    1.5 |
+| `toJSON`                |             0.015 | 0.027 |  0.022 |                    6.3 |   24 |     23 |
+
+## TypeScript, small answers
+
+In TypeScript each of these takes under 1 ms. The median one takes 12 times as long through Wasm.
+Blood is quicker for 18 of them, by 0.4 ms at most: `blockHandle`, `dimensionPictureHandles`, `indexRead`, `layoutCellText`, `layoutDimensionText`, `layoutMtext`, `layoutParagraph`, `markHash`, `matchedIndex`, `measureDimensionText`, `measureMtext`, `measureParagraph`, `measureTable`, `paragraphColumnsHeld`, `pdfFace`, `pdfPageSize`, `readTextFont`, `sabEdges`.
+
+`additionIds`, `addsNothing`, `angleNumber`, `applied`, `arcLengthArc`, `arrowheadHandles`, `attachmentCode`, `attachmentPlace`, `attributeDefinitionHandle`, `attributeHandle`, `attributeNamed`, `attributeParagraph`, `attributesEndHandle`, `attributeTextStart`, `blockHandle`, `bold`, `boldFontKey`, `bulgeThrough`, `canonicalHandle`, `capHeightOf`, `cellStyleOf`, `changedEntity`, `changedLayer`, `changedParagraph`, `changedViewport`, `changesPicture`, `checkEdit`, `clamped`, `copies`, `copyKey`, `copyPlan`, `decipherSat`, `defineStandard`, `dimensionAngle`, `dimensionArcPoints`, `dimensionFileText`, `dimensionMask`, `dimensionMeasure`, `dimensionPicture`, `dimensionPictureHandles`, `dimensionStyleHandle`, `dimensionTextMove`, `dimensionTextParts`, `dimensionTexts`, `drawingLayers`, `drawnRecords`, `drawnXrefs`, `edgesInPlan`, `editedPicture`, `editReach`, `ellipseBox`, `ellipsePoint`, `fifteenDigits`, `fileKind`, `findBlock`, `findDimensionStyle`, `findLayout`, `findLeaderStyle`, `findXref`, `fitSpline`, `fromImagePixels`, `fromPage`, `fromPaper`, `gradientDegrees`, `gradientPicture`, `gradientWritten`, `gridCells`, `handleText`, `hatchLines`, `hatchPatternOf`, `heldByBlock`, `heldColor`, `idHandle`, `imageClip`, `imageCorners`, `imageDefinitionHandle`, `imageDefinitions`, `imageDictionaryHandle`, `imageFrame`, `imagePathKey`, `imageReactorHandle`, `imageVectors`, `indexRead`, `isContext`, `isFitSpline`, `layerKey`, `layerNamed`, `layoutCellText`, `layoutDimensionText`, `layoutHandles`, `layoutMtext`, `layoutParagraph`, `leaderArrowheadHandles`, `leaderArrowheadInfo`, `leaderAttachment`, `leaderOwnFlags`, `leaderPicture`, `leaderSide`, `leaderSizes`, `leaderStyleDictionaryHandle`, `leaderStyleHandle`, `leaderVerticalAttachment`, `lineSpacing`, `lineSpacingStyleCode`, `linetypeNamed`, `list`, `loopBulged`, `markGroups`, `markHash`, `markOf`, `markUnchanged`, `maskOf`, `matchedIndex`, `measureDimensionText`, `measureMtext`, `measureParagraph`, `measureTable`, `measureText`, `mirroredAttachment`, `mirroredText`, `missingLines`, `movedEntity`, `mtextOfLabel`, `nearPoint`, `noteAttachmentPoint`, `notePlacement`, `ownBlocks`, `pageOf`, `paragraphAttachment`, `paragraphColumnsHeld`, `paragraphDirection`, `paragraphFormat`, `paragraphGutter`, `paragraphInStyle`, `paragraphReads`, `parseLinetypes`, `parseParagraph`, `parsePatterns`, `parseShx`, `partFilter`, `patternFinder`, `pdfFace`, `pdfPageSize`, `pictureTexts`, `placeAttribute`, `placedText`, `placeId`, `placer`, `plain`, `planRecord`, `pointStyleOf`, `polylineBox`, `rasterSize`, `rasterVariablesHandle`, `reachOf`, `readAlpha`, `readColor`, `readSchedule`, `readTextFont`, `recordAdditions`, `rectangleRoute`, `refersBy`, `replacement`, `reverses`, `rgbNumber`, `sabEdges`, `sameRun`, `satEdges`, `seenFromBelow`, `shxFileKey`, `spaceShows`, `splineBox`, `splinePoint`, `stack`, `statementPlace`, `storedColor`, `storedLength`, `storedStartProblem`, `storedTransparency`, `stretchApplied`, `stretchedEntity`, `stretchPlan`, `subscript`, `superscript`, `sweep`, `tableInserts`, `tableMargins`, `tableMatrix`, `tableMeasures`, `tableParagraph`, `tablePictureHandle`, `tableRows`, `tableStyleDictionaryHandle`, `textStartOffset`, `tintColor`, `toImagePixels`, `toPage`, `transformOf`, `transformProblem`, `underlayClip`, `underlayColor`, `underlayCorners`, `underlayDefinitionHandle`, `underlayDefinitions`, `underlayDictionaryHandle`, `underlayFlags`, `underlayFrame`, `underlayFrameValue`, `underlayFrameVariableHandle`, `underlayPathKey`, `underlayVectors`, `underline`, `uprightTurns`, `validTableStyleHandle`, `variableDictionaryHandle`, `verticalAttachmentCode`, `viewportView`, `viewportWindow`, `wholeImageClip`, `wipeoutClip`, `wipeoutCount`, `wipeoutFrameVariableHandle`, `wipeoutPicture`, `wipeoutVariablesHandle`, `withReplacement`, `withTextFonts`, `writesAdditions`, `writtenImagePath`, `xrefAreas`, `xrefOf`, `xrefPathsHeld`.
+
+## The first call in a fresh process
+
+Milliseconds for the first call, median of five processes on the same VM. Loading the engine is extra:
+about 130 ms for Wasm, 89 ms for the native library and 83 ms for the Node addon.
+
+| Call      | Small: TypeScript | Wasm | Native | Addon | Permit set: TypeScript | Wasm | Native | Addon |
+| --------- | ----------------: | ---: | -----: | ----: | ---------------------: | ---: | -----: | ----: |
+| `lint`    |                12 |   20 |    2.3 |   3.0 |                    386 |  222 |    137 |   132 |
+| `readDWG` |                27 |   36 |    4.9 |   4.8 |                   1030 |  876 |    497 |   508 |
+| `readDXF` |                13 |   28 |    3.0 |   2.6 |                    543 |  334 |    135 |   131 |
+| `toDWG`   |               100 |   36 |    3.1 |   3.0 |                   2249 |  506 |    194 |   206 |
+| `toDXF`   |                19 |   30 |    3.0 |   3.3 |                    730 |  329 |    153 |   144 |
+| `toPDF`   |                28 |   38 |    3.2 |   3.2 |                   1418 |  370 |    136 |   160 |
+| `toSVG`   |                11 |   28 |    3.2 |   3.4 |                     28 |  274 |    141 |   129 |
+
+For one small drawing in a fresh process, TypeScript finishes before the engine has loaded. `toDWG`
+is the exception, and about even.
