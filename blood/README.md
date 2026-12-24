@@ -16,7 +16,7 @@ implementation. The commands below do not publish a package.
 ## Build and verify
 
 Install [Blood](../.repos/blood/README.md#get-started), Clang and LLD
-(`wasm-ld`). The [manifest](package.blood) pins Blood 0.0.19. We tested
+(`wasm-ld`). The [manifest](package.blood) pins the Blood version. We tested
 Clang and LLD 20 and 23. Clang 18 rejects the `getelementptr nuw` instructions
 Blood writes for Wasm. The development tests use experimental `node:ffi` on
 64-bit Linux with Node 26. The standalone command and npm users do not need
@@ -919,14 +919,33 @@ The [upstream sources](../.repos/blood/) are a squashed Git subtree. A regular
 clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 [apps](../.repos/blood/apps/README.md), standard library and compiler.
 
-To upgrade, set `version` to the new release number without the `v` and run
-these commands from the repository root with a clean working tree.
+Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
+for a newer release. It checks the release's signature and checksum, puts the
+update on a branch, runs the whole of CI on it and moves `blood` to that exact
+commit if everything passes. If something fails, the run fails, its summary lists
+what broke, and the update stays on its branch, `update/blood-<version>`. It also
+opens one PR with that list if the repository lets Actions open PRs (Settings,
+Actions, General). It doesn't try that release again. A newer release replaces it.
+
+To finish an update that failed, push the fixes to its branch and merge it with a PR.
+To try again from the start, run the workflow by hand with "Try again" ticked:
 
 ```sh
-git subtree pull --prefix=.repos/blood https://github.com/anomalyco/blood.git "v$version" --squash
-cd blood
-blood toolchain install "$version"
-blood toolchain use "$version"
+gh workflow run update-blood.yml --repo sc-frederick/tsdraft-blood -f again=true
 ```
 
-Repeat the checks above and commit the updated pin with the subtree update.
+It skips a release that already has a PR here, open or closed, from a branch
+ending in `blood-<version>`, so an update made by hand is left alone.
+
+The version is in [package.blood](package.blood), its checksum is in
+[toolchain.sha256](toolchain.sha256), and the sources are the subtree. To change
+all three by hand, run this on a clean branch. It runs nothing from the release:
+
+```sh
+blood/update-toolchain.sh 0.0.22
+```
+
+Nothing needs installing after an update. The first `blood` command in a checkout
+that has it downloads the pinned compiler beside the ones you have. Checkouts on
+an older version keep using theirs. To download it ahead of time, run
+`blood toolchain install 0.0.22`.
