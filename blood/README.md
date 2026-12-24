@@ -4,6 +4,9 @@ tsdraft makes 2D drawings as code: render them, check them, plot them, export DX
 and edit existing files. This is all of it in [Blood](../.repos/blood/README.md), with no Node and
 no npm. [Install](#install) it to use it. [Build](#build-and-verify) it to change it.
 
+A comment that names a file of `src/`, `cli/` or `test/` means tsdraft 0.9.1's TypeScript, which is on the
+branch `blood`.
+
 Blood is early pre-alpha. Its ownership checker has [known
 gaps](../.repos/blood/.github/SECURITY.md#what-blood-does-and-doesnt-protect), so a memory error in
 the command is possible. Don't use this in production or on files you don't trust. Nothing here is
@@ -47,8 +50,12 @@ They are artifacts of its runs, because this experiment releases nothing.
 A Blood program that draws can depend on the package by git or by path:
 
 ```sh
-blood pkg add https://github.com/sc-frederick/tsdraft-blood --path blood --name tsdraft --allow-ffi
+blood pkg add https://github.com/sc-frederick/tsdraft-blood --branch experiment/all-blood --path blood --name tsdraft --allow-ffi
 ```
+
+In that program, name your own files to the checks: `blood check main.blood`, `blood test main.blood`.
+Without a name Blood also takes the files of the package. The check then refuses tsdraft's own tests, and
+`blood test` runs them. `blood build` and `blood run` need no name.
 
 `--allow-ffi` is for the one system call that puts a finished job in place without replacing
 another.

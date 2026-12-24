@@ -1,6 +1,6 @@
 # The drawing tests, case by case
 
-Made by `library-tests/tests.mjs` from a run of `tsdraft.library_check.main`. A replayed case makes
+A script made this from a run of `tsdraft.library_check.main`, and it is kept by hand now. A replayed case makes
 the calls of the TypeScript test in Blood and compares every answer and error text.
 `tsdraft.library_speed.main` holds the calls that have a time limit to it, in a release build.
 `library-tests/by-hand.json` lists the cases written by hand, those not ported, and the calls that

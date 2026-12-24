@@ -2,23 +2,12 @@
 
 `data/` holds inputs and the output TypeScript 0.9.1 gave for them. Blood tests compare with it.
 
+The TypeScript and the scripts that recorded it are gone, so these answers stay as they are. A new test
+either works out what is right by hand, or keeps output of Blood's own that somebody checked.
+
 ## Add a case
 
-1. Add a line to your track's file in `capture/`, such as `capture/drawing.mjs`. Any file there runs.
-
-   ```js
-   import { drawing, input, refused, save, tsdraft } from "../save.mjs";
-
-   drawing("drawing/arc", (d) => d.arc([0, 0], 5, 0, 90)); // the drawing and all its outputs
-   save("drawing/width.json", tsdraft.measureText("Note", 0.25)); // text, bytes, or a value as JSON
-   refused("drawing/no-radius.txt", () => tsdraft.createDrawing().circle([0, 0], 0)); // the message
-   input("reading/plan.dxf", bytes); // something a test reads back
-   ```
-
-2. Run `node blood/reference/capture.mjs drawing`. With no name it runs every file and removes stale
-   data. Start names with your track or subject. Commit the data with the test.
-
-3. Compare in a `*_tests.blood` file in `blood/`:
+1. Write the test in a `*_tests.blood` file in `blood/`:
 
    ```blood
    test "arc" {
@@ -30,8 +19,33 @@
    }
    ```
 
-   Then run `blood test my_tests.blood` from `blood/`. Tests always see the current data. The lint rule
+2. Make each output with the command, look at it, and save it. The program picks how to store it:
+
+   ```sh
+   blood build tsdraft.reference.main --dev -o dist/reference
+   dist/reference --save drawing/arc/out.dxf /tmp/arc.dxf
+   ```
+
+3. Run `blood test my_tests.blood` from `blood/`. Tests always see the current data. The lint rule
    `unwired_export` is off, since drawings outside this package call the public functions.
+
+To change a saved answer on purpose, save the new one the same way, with `--accept` for
+[calls](#library-calls) and [runs](#program-runs), and give the reason in [CHANGED.md](CHANGED.md). An
+answer in the [recordings of the TypeScript's tests](#the-typescript-librarys-own-tests) stays. List the
+call in the test's `but` with the reason in `library-tests/by-hand.json`.
+
+## Record more of 0.9.1
+
+Commit `fd9287ed` is the last with the TypeScript and the recorders beside this folder. It needs Node 24
+and pnpm, on a machine of your choice. No check here does.
+
+```sh
+git worktree add ../tsdraft-0.9.1 fd9287ed
+cd ../tsdraft-0.9.1 && pnpm install
+node blood/reference/capture.mjs drawing     # runs capture/drawing.mjs. Its README there says how to write one
+```
+
+Copy the new files of its `blood/reference/data/` here.
 
 ## The Blood side
 
@@ -44,8 +58,8 @@
 | `reference.names(folder)`                  | Loop over the saved names in a folder                                        |
 | `reference.compare...`                     | The same comparisons for a check program. They return the message or `.None` |
 
-A failure gives the byte and line, or the JSON path, with both sides. `drawing(...)` in the capture
-files writes `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
+A failure gives the byte and line, or the JSON path, with both sides. `same_drawing` compares with
+each of `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
 `lint.json`, `text.json` and `dimensions.json`. A refused output has its message in `NAME.error`.
 
 ## Library calls
@@ -69,8 +83,7 @@ that a viewport shows none of it.
 
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
 input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
-keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
-them out again, from the inputs alone.
+keys in another order, never give another value.
 
 Blood gives nothing for 4,924 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
 each, and a test holds that page to the calls.
@@ -100,7 +113,7 @@ which `repeat` counts apart, and it fails when a run listed there starts to pass
 ## The TypeScript library's own tests
 
 `data/library/FILE/NN.zst` is one test of `test/FILE.test.ts`: every call it made, with the answer or
-the whole error text, and the large values among them. [pack.mjs](library-tests/pack.mjs) says how.
+the whole error text, and the large values among them.
 [library-replay.blood](../library-replay.blood) makes the same calls in Blood and compares the answers. To see what differs, from the repository root:
 
 ```
@@ -124,12 +137,11 @@ a release build:
 With no name it times them all. A call that Blood takes longer over is in `SPEED_ALLOWED` in
 [library-speed.blood](../library-speed.blood) with its time and the reason.
 
-`LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
 `python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
 builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
 
-Cases of our own, for what the library's tests leave out, are written the same way in
-`library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
+Cases of our own, for what the library's tests leave out, were recorded the same way in
+`data/library/edit-standard/`. They are not in the count of the library's.
 
 `data/library/declined-builder/` holds 1,193 requests that the old bridge declined, with odd numbers after them.
 They were recorded the same way from a script that read the saved calls, which isn't kept.
@@ -147,7 +159,6 @@ model space and of each sheet. npm drew the model space of 8,260 of the drawings
 The test compares Blood's with them.
 
 To list what differs, build `tsdraft.sweep_check.main` and run it with a share, such as `1 7`.
-`node blood/reference/capture.mjs sweep` records it again.
 
 ## What the comparisons let pass
 
@@ -222,9 +233,8 @@ Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB
 Larger output becomes `NAME.sum`: its length, SHA-256 and 8 digits per 4 KB, which find the first
 wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB.
 
-To see a full output kept as hashes, run the capture line on the `blood` branch, where the
-TypeScript stays. `examples/copperleaf` and `examples/copperleaf-titled` have no capture file here: their
-TypeScript is deleted, and a full run leaves them alone.
+To see a full output kept as hashes, [record it again](#record-more-of-091). The TypeScript of
+`examples/copperleaf` and `examples/copperleaf-titled` went earlier. It is on the branch `blood`.
 
 `examples/copperleaf-changed` is that set with the kitchen island and the primary bed moved, drawn by the
 TypeScript at commit `c4cd68fa`. In `examples/copperleaf` there, set `island` under `assumptions` in both
