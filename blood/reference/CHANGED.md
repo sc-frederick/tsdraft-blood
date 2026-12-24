@@ -200,6 +200,9 @@ only that:
 
 - `live-render` 264 265 266 267 268 269 270 271 272 273: paragraphs lint refuses, which toSVG and toPDF still draw
 - `output` 163 164: a picture of 14,122,237 bytes, with a list or a drawing that holds nothing in place of its xrefs
+- `dimension-api` 476: a dimension that measures nothing. All 66 values of its picture are the same
+- `live-render` 47: a block with an entity lint refuses, which toSVG still draws
+- `inspect-live` 66: `inspectText` of a drawing lint refuses
 
 `lint` declined these and answers them in full now, word for word as TypeScript 0.9.1 does:
 

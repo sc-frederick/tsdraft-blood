@@ -72,7 +72,7 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood gives nothing for 4,936 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
+Blood gives nothing for 4,933 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
 each, and a test holds that page to the calls.
 
 ## Program runs
