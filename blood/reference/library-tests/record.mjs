@@ -11,10 +11,10 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import nodeTest from "node:test";
 import { types } from "node:util";
+import { inflateSync } from "node:zlib";
 
 const root = new URL("../../../", import.meta.url).href;
-const { toSVG, textFontOf } = await import(new URL("src/index.ts", root).href);
-const { textInk } = await import(new URL("src/text-font.ts", root).href);
+const { toSVG } = await import(new URL("src/index.ts", root).href);
 const { READ_PAPER, READ_PLOT_SCALE } = await import(new URL("src/picture-marks.ts", root).href);
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
@@ -99,16 +99,6 @@ class Large extends Error {}
 // names Blood's picture of a read uses. A result is left as the test sees it.
 let shown = false;
 
-// `withTextFonts` ties a measured face to a text style where no key shows it. An argument, and what
-// that function returns, show it as `$face`. A face it can use, not a copy of one, has `$ttf`.
-let facing = false;
-
-function faceOf(value) {
-  if (!facing) return {};
-  const face = textFontOf(value);
-  return { ...(face && { $face: { ...face, $ttf: true } }), ...(facing === "withTextFonts" && textInk(value) && { $ttf: true }) };
-}
-
 function paperOf(value) {
   const paper = value[READ_PAPER];
   if (!shown || !paper) return {};
@@ -120,16 +110,17 @@ function paperOf(value) {
   };
 }
 
-/** A value as JSON, or {"$": "large"}, with the hash of a text. */
+/** A value as JSON, or {"$": "large"}. */
 function encode(value, notes, argument = false) {
-  room = MOST;
+  // A long text or file the reference gives is kept as its hashes.
+  room = !argument && (typeof value === "string" || value instanceof Uint8Array) ? Infinity : MOST;
   shown = argument;
   try {
     return coded(value, notes, []);
   } catch (error) {
     if (!(error instanceof Large)) throw error;
     notes.add("large");
-    return { $: "large", ...(typeof value === "string" && { bytes: Buffer.byteLength(value), sha: sha(value) }) };
+    return { $: "large" };
   }
 }
 
@@ -169,8 +160,6 @@ function coded(value, notes, seen) {
     if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
     if (Object.keys(value).length > value.length) notes.add("keys");
-    if (Object.getPrototypeOf(value) !== Array.prototype) notes.add("prototype");
-    if (Object.getOwnPropertySymbols(value).length) notes.add("symbol");
     for (let i = 0; i < value.length; i++) {
       if (value.length < 10_000 && Object.getOwnPropertyDescriptor(value, i)?.get) {
         notes.add("getter");
@@ -194,12 +183,8 @@ function coded(value, notes, seen) {
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
     fields[key] = coded(own.value, notes, under);
   }
-  Object.assign(fields, paperOf(value), faceOf(value));
+  Object.assign(fields, paperOf(value));
   const proto = Object.getPrototypeOf(value);
-  // A face is frozen where it is measured. A copy of one has no measurements, and Blood can't make one.
-  if (Object.keys(value).join() === "file,family,capHeight" && !Object.isFrozen(value)) notes.add("unmeasured");
-  // An object made from another object holds nothing itself.
-  if (proto?.constructor === Object && proto !== Object.prototype) notes.add("prototype");
   if (live || (proto !== Object.prototype && proto !== null)) {
     const id = ids.get(value) ?? "o" + ++made;
     ids.set(value, id);
@@ -293,9 +278,7 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
-  facing = name;
   const encoded = args.map((a) => pooled(encode(real(a), notes, true)));
-  facing = false;
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
@@ -330,9 +313,9 @@ function step(name, owner, args, run) {
   const finish = (result) => {
     const kinds = new Set();
     if (result === owner?.self) return result;
-    facing = name === "withTextFonts" && name;
-    mine.result = pooled(encode(result, kinds));
-    facing = false;
+    const packed = result instanceof Uint8Array && typeof args[1]?.deflate === "function";
+    if (packed) mine.inflated = true;
+    mine.result = pooled(encode(packed ? pdfPlain(result) : result, kinds));
     if (kinds.size) mine.resultNotes = [...kinds];
     if (!owner) count();
     return result;
@@ -360,6 +343,35 @@ function step(name, owner, args, run) {
     });
   }
   return finish(result);
+}
+
+// A PDF up to its table of objects, with each stream inflated and without the length of each, so
+// that two compressors can be told apart from two pictures. pdf_plain in Blood has the same.
+function pdfPlain(bytes) {
+  const pdf = Buffer.from(bytes);
+  const end = pdf.lastIndexOf("\nxref\n");
+  const out = [];
+  let from = 0;
+  for (let at; (at = pdf.indexOf("\nstream\n", from)) >= 0 && at < end; ) {
+    const head = pdf.subarray(from, at).toString("latin1");
+    const size = Number(/\/Length (\d+)/.exec(head)[1]);
+    const start = at + 8;
+    const data = pdf.subarray(start, start + size);
+    const packed = head.includes("/FlateDecode");
+    out.push(Buffer.from((packed ? head.replace(/\/Length \d+/, "/Length ") : head) + "\nstream\n", "latin1"));
+    out.push(packed ? inflated(data) : data);
+    from = start + size;
+  }
+  return new Uint8Array(Buffer.concat([...out, pdf.subarray(from, end)]));
+}
+
+// The data of a broken PNG goes into the PDF as it is.
+function inflated(data) {
+  try {
+    return inflateSync(data);
+  } catch {
+    return data;
+  }
 }
 
 const draws = (g) =>

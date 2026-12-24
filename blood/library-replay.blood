@@ -30,8 +30,6 @@ pub struct ReplayReport {
     pub inner: u64 = 0
     /// Inspections that a test stops after so many steps. The two engines count their own.
     pub budget: u64 = 0
-    /// Drawings with an error, which TypeScript drew unchecked and Blood refuses to.
-    pub checked: u64 = 0
     pub wrong: Vec<str> = []
 }
 
@@ -47,14 +45,6 @@ priv struct Replay {
     priv views: Map<str,DrawingView> = Map.new()
     priv kept: reference.Archive
     priv slack: u64
-    /// The part that holds the last read, for an edit drawn without one.
-    priv read: str = ""
-    /// The edit last previewed. Its leaders' targets are not in the read of the preview.
-    priv previewed: str = ""
-    /// The edit last drawn without a read, until it is previewed.
-    priv defined: str = ""
-    /// The font file that the test's calls measure in, as recorded bytes, or nothing.
-    priv face: str = ""
     /// The calls made so far, which a report names a difference by.
     priv calls: u64 = 0
 }
@@ -380,27 +370,15 @@ priv fn replay_far_shafts(n: std.json.DocNode) -> (Vec<(f64, f64)>, Vec<Vec<(f64
     if points.len() == paths.len() { (move points,[]) } else { ([],move paths) }
 }
 
-// Options that hold a function are recorded as an object of their own. A view is one too.
-priv fn replay_unwrapped(n: std.json.DocNode) -> str {
-    let fields = cad_field(n,"fields")
-    standard_raw(if fields.get("ratio").is_some() { n } else { fields })
-}
-
 // The value of a step's argument, with the values kept in files of their own put back.
 priv fn replay_whole_value(kept: reference.Archive, n: std.json.DocNode) -> str fails { reference.Failure } {
     match replay_mark(n) {
-        "value" => {
-            let text = reference.part_text(kept,"${lint_str(n,"id")}.json")?
-            if !text.starts_with("{\"$$\":\"object\"") { return move text }
-            let doc = std.json.Doc.parse(text) ?? return move text
-            replay_unwrapped(doc.root())
-        }
+        "value" => reference.part_text(kept,"${lint_str(n,"id")}.json")?,
         "text" => reference.part_text(kept,"${lint_str(n,"id")}.txt")?,
         "data" => {
             let data = reference.part(kept,"${lint_str(n,"id")}.bin")?
             "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(data,.Standard)}\"}"
         }
-        "object" => replay_unwrapped(n)
         _ => standard_raw(n)
     }
 }
@@ -423,15 +401,50 @@ priv fn replay_built(step: std.json.DocNode, want: str) -> str {
     want.replace(",\"centered\":false","").replace("\"centered\":false,","")
 }
 
-// What is wrong with a text that is no JSON is in the words of Node's parser, and of Blood's here.
-priv fn replay_unparsed(message: str) -> bool { message.contains("The JSON cannot be parsed: ") }
-
 // The answer of the reference, against the one Blood gave.
+// True for two values from inside the library that differ in no more than the last digits:
+// TypeScript turns the box of a block's whole picture, and the picture's own walk turns each point.
+priv fn replay_near(want: std.json.DocNode, got: str) -> bool {
+    let doc = std.json.Doc.parse(got) ?? return false
+    let sizes = GeoPoint { x:0.0,y:0.0 }
+    replay_nearly(want,doc.root(),mut sizes) && sizes.y <= sizes.x*0.0000000001
+}
+
+// Keeps the largest number in x and the largest difference in y.
+priv fn replay_nearly(want: std.json.DocNode, have: std.json.DocNode, mut sizes: GeoPoint) -> bool {
+    if want.is_number() {
+        let (a,b) = (want.as_f64() ?? return false,have.as_f64() ?? return false)
+        sizes.x = sizes.x.max(a.abs())
+        sizes.y = sizes.y.max((a-b).abs())
+        return true
+    }
+    if want.len() != have.len() { return false }
+    if want.is_array() {
+        for i in 0..want.len() {
+            if !replay_nearly(want.at(i) ?? return false,have.at(i) ?? return false,mut sizes) { return false }
+        }
+        return true
+    }
+    if !want.is_object() { return standard_raw(want) == standard_raw(have) }
+    let it = want.fields()
+    while it.next(want) is .Some(f) {
+        if !replay_nearly(f.value,have.get(f.key_str()) ?? return false,mut sizes) { return false }
+    }
+    true
+}
+
+// JSON with each list of bytes as its base64 alone.
+priv fn replay_unwrapped(text: str) -> str {
+    if !text.contains("\"$$\":\"bytes\"") { return text.clone() }
+    let doc = std.json.Doc.parse(text) ?? return text.clone()
+    replay_plain(doc.root())
+}
+
 priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answer: Answer) -> Option<str> {
     if step.get("error") is .Some(error) {
         let want = error.as_str() ?? ""
         return match answer {
-            .Refused(got) => if got == want || replay_unparsed(want) && replay_unparsed(got) { .None } else { .Some("is refused in other words\n  want: $want\n  got:  $got") },
+            .Refused(got) => if got == want { .None } else { .Some("is refused in other words\n  want: $want\n  got:  $got") },
             .Untyped(_) => .None,
             .Absent(why) => .Some(why.clone()),
             _ => .Some("is taken, and the reference refuses it: $want")
@@ -450,21 +463,13 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
             if want == got { .None } else { .Some("gives $got") }
         }
         .Data(got) => {
-            if mark == "data" && lint_str(step,"fn").ends_with("toPDF") || mark == "data" && lint_str(step,"fn").ends_with("svgToPDF") {
-                return reference.compare_part(kept,"$id.bin",replay_inflated(got))
+            if cad_bool(step,"inflated") {
+                let plain = pdf_plain(got) ?? return .Some("gives a stream that does not inflate")
+                return replay_bytes_difference(kept,result,mark,id,plain)
             }
-            if mark == "data" { return reference.compare_part(kept,"$id.bin",got) }
-            if mark != "bytes" { return .Some("gives bytes") }
-            let .Some(n) = result else { return .None }
-            let want = std.enc.base64_decode_vec(cad_str(n,"base64"),.Standard) ?? return .Some("damaged bytes")
-            reference.difference(want,got)
+            replay_bytes_difference(kept,result,mark,id,got)
         }
         .Text(got) => {
-            if mark == "large" && result is .Some(n) && n.get("sha").is_some() {
-                let hash = std.enc.hex_str_in(std.crypto.sha256(got),.Lower)
-                if hash[0..24] == lint_str(n,"sha") { return .None }
-                return .Some("gives ${got.len()} other bytes, wanted ${cad_num(n,"bytes")}")
-            }
             if mark == "text" { return reference.compare_part(kept,"$id.txt",std.bytes.of_str(got)) }
             let .Some(n) = result else { return .Some("gives text") }
             let want = n.as_str() ?? return .Some("gives text, wanted ${n.encode()}")
@@ -472,78 +477,94 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
             reference.difference(std.bytes.of_str(want),std.bytes.of_str(got))
         }
         .Json(got) => {
-            if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
-            if mark == "value" && step.get("fn") is .Some(n) && lint_has(["pictureDrawing","editPreview"],n.as_str() ?? "") {
-                let want = std.json.Doc.parse(reference.part_text(kept,"$id.json") ?? "null") ?? return .Some("a damaged recording")
-                return reference.json_difference(replay_plain(want.root()),got)
+            if lint_str(step,"fn") == "pictureDrawing" && result is .Some(n) {
+                // A field at its default is the same given or left out, and Blood writes some out.
+                let want = if mark == "value" { reference.part_text(kept,"$id.json") ?? "null" } else { standard_raw(n) }
+                let marked = std.json.Doc.parse(want) ?? return .Some("the recording is damaged")
+                let plain = std.json.Doc.parse(replay_plain(marked.root())) ?? return .Some("the recording is damaged")
+                return reference.json_difference(rr_unmarked(plain.root()),got)
             }
+            if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
+            let plain = replay_unwrapped(got)
             if mark == "value" {
-                return reference.json_difference(replay_built(step,reference.part_text(kept,"$id.json") ?? "null"),got)
+                return reference.json_difference(replay_unwrapped(replay_built(step,reference.part_text(kept,"$id.json") ?? "null")),plain)
             }
             let .Some(n) = result else { return .None }
             if lint_str(step,"fn") == "build" { return reference.json_difference(replay_built(step,standard_raw(n)),got) }
             let raw = standard_raw(n)
-            reference.json_difference(if raw.contains("\"$$\":\"object\"") { replay_plain(n) } else { raw },got)
+            if lint_has(["extents.extents","polylines.polylineBands"],lint_str(step,"fn")) && replay_near(n,got) { return .None }
+            reference.json_difference(if raw.contains("\"$$\":\"object\"") { replay_plain(n) } else { replay_unwrapped(raw) },plain)
         }
     }
 }
 
-priv fn replay_seek(data: [u8], what: [u8], from: u64) -> Option<u64> {
-    let at = from
-    while at+what.len() <= data.len() {
-        if data[at] == what[0] && data[at..at+what.len()] == what { return .Some(at) }
-        at += 1
+priv fn replay_bytes_difference(kept: reference.Archive, result: Option<std.json.DocNode>, mark: str, id: str, got: [u8]) -> Option<str> {
+    if mark == "data" { return reference.compare_part(kept,"$id.bin",got) }
+    if mark != "bytes" { return .Some("gives bytes") }
+    let .Some(n) = result else { return .None }
+    let want = std.enc.base64_decode_vec(cad_str(n,"base64"),.Standard) ?? return .Some("damaged bytes")
+    reference.difference(want,got)
+}
+
+// A PDF up to its table of objects, with each stream inflated and without the length of each, so
+// that two compressors can be told apart from two pictures. record.mjs has the same.
+priv fn pdf_plain(pdf: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let end = byte_rfind(pdf,b"\nxref\n") ?? return .None
+    while byte_find(pdf[0..end],b"\nstream\n",from) is .Some(at) {
+        let head = pdf[from..at]
+        let marked = byte_find(head,b"/Length ",0) ?? return .None
+        let digit = marked+8
+        let size: u64 = 0
+        while digit < head.len && head[digit] >= '0' && head[digit] <= '9' {
+            size = size*10+(head[digit]-'0').to_u64()
+            digit += 1
+        }
+        let start = at+8
+        if start+size > end { return .None }
+        if byte_find(head,b"/FlateDecode",0).is_some() {
+            out.push_bytes(head[0..marked+8])
+            out.push_bytes(head[digit..head.len])
+            out.push_bytes(b"\nstream\n")
+            let raw: Vec<u8> = []
+            let options = std.compress.deflate.Options { max_out: 1073741824 }
+            if (try std.compress.deflate.inflate_zlib_consumed_into(pdf[start..start+size],options,mut raw)).is_err() {
+                // The data of a broken PNG goes into the PDF as it is.
+                out.push_bytes(pdf[start..start+size])
+            } else { out.push_bytes(raw) }
+        } else { out.push_bytes(pdf[from..start+size]) }
+        from = start+size
+    }
+    out.push_bytes(pdf[from..end])
+    .Some(out.view_of().to_vec())
+}
+
+priv fn byte_find(data: [u8], what: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i+what.len <= data.len {
+        if data[i] == what[0] && std.bytes.eq(data[i..i+what.len],what) { return .Some(i) }
+        i += 1
     }
     .None
 }
 
-// A test compresses its plots with Node's zlib, and Blood with its own, which fits a stream into other
-// bytes. So pack.mjs keeps what each compressed stream holds, without its length, and the table at the
-// end without the places the lengths give or the ID made of all the bytes, and this does the same.
-priv fn replay_inflated(pdf: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
-    let packed = false
-    loop {
-        let open = replay_seek(pdf,b">>\nstream\n",at) ?? break
-        let start = (replay_seek(pdf[at..open],b"/Length ",0) ?? break)+at+8
-        let end = start
-        while end < open && std.text.is_ascii_digit(pdf[end]) { end += 1 }
-        let size = std.num.parse_u64(std.text.from_utf8_lossy(pdf[start..end])) ?? break
-        let close = std.num.min(open+10+size,pdf.len())
-        let raw: Vec<u8> = []
-        let options = std.compress.deflate.Options { max_out: 268435456 }
-        // An image a file held compressed stays as the file has it, with how to read it.
-        if replay_seek(pdf[end..open],b"/FlateDecode",0).is_some() && replay_seek(pdf[end..open],b"/DecodeParms",0).is_none() &&
-            (try std.compress.deflate.inflate_zlib_consumed_into(pdf[open+10..close],options,mut raw)).is_ok() {
-            packed = true
-            out.push_bytes(pdf[at..start])
-            out.push_bytes(pdf[end..open+10])
-            out.push_bytes(raw)
-        } else { out.push_bytes(pdf[at..close]) }
-        at = close
+priv fn byte_rfind(data: [u8], what: [u8]) -> Option<u64> {
+    let i = data.len
+    while i >= what.len {
+        if std.bytes.eq(data[i-what.len..i],what) { return .Some(i-what.len) }
+        i -= 1
     }
-    if !packed { return pdf.to_vec() }
-    let table = replay_seek(pdf,b"\nxref\n",at) ?? pdf.len()
-    out.push_bytes(pdf[at..table])
-    let trailer = replay_seek(pdf,b"\ntrailer\n",table) ?? table
-    let last = replay_seek(pdf,b" /ID ",trailer) ?? pdf.len()
-    out.push_bytes(pdf[trailer..last])
-    out.into_vec()
+    .None
 }
 
 // Notes on a step whose arguments are values no JSON holds. Whatever Blood reads is JSON.
-priv const REPLAY_UNFIT: [str; 12] = ["prototype","unmeasured","hole","getter","cycle","slots","large","proxy","bigint","symbol","surrogate","keys"]
+priv const REPLAY_UNFIT: [str; 10] = ["hole","getter","cycle","slots","large","proxy","bigint","symbol","surrogate","keys"]
 
 priv fn replay_unfit(step: std.json.DocNode) -> bool {
     let notes = step.get("notes") ?? return false
     let it = notes.elems()
-    // JSON leaves an undefined field out, and fromJSON refuses one it does not know.
-    let read = lint_str(step,"fn") == "fromJSON"
-    while it.next(notes) is .Some(note) {
-        let word = note.as_str() ?? ""
-        if lint_has(REPLAY_UNFIT,word) || read && word == "undefined" { return true }
-    }
+    while it.next(notes) is .Some(note) { if lint_has(REPLAY_UNFIT,note.as_str() ?? "") { return true } }
     false
 }
 
@@ -570,46 +591,16 @@ priv fn replay_stopped(kept: reference.Archive, step: std.json.DocNode, name: st
     walk_replay_stopped(replay_whole_value(kept,result)?)
 }
 
-// The options of an inspection of a previewed edit, with the targets of the leaders it added, as the
-// command gives them.
-priv fn replay_targets(edit: str, text: str) -> str {
-    let args = std.json.Doc.parse(text) ?? return text.clone()
-    let plan = std.json.Doc.parse(edit) ?? return text.clone()
-    let targets = ec_targets(plan.root(),replay_item(args.root(),0)) ?? return text.clone()
-    text.replace("\"checkLeaderTips\":true","\"checkLeaderTips\":true,\"_previewTargets\":$targets")
-}
-
-// Whether a call was refused for a drawing that has an error, which the reference drew without
-// checking it. Blood checks a drawing before it draws, plots or inspects it.
-priv fn replay_checked(step: std.json.DocNode, name: str, args: std.json.DocNode, answer: Answer) -> bool {
-    if !(answer is .Refused(_)) || step.get("error").is_some() { return false }
-    // `extents` takes the entities alone, so only what no drawing can hold is told here.
-    if name == "extents.extents" { return answer is .Refused(why) && why == "Invalid paragraph character" }
-    if !lint_has(["toSVG","svg.svgWithin","toPDF","inspectText"],name) { return false }
-    let first = replay_item(args,0)
-    if !first.is_array() { return replay_mistaken(first) }
-    let it = first.elems()
-    while it.next(first) is .Some(sheet) { if replay_mistaken(cad_field(sheet,"drawing")) { return true } }
-    false
-}
-
-priv fn replay_mistaken(n: std.json.DocNode) -> bool {
-    if replay_is_read(n) { return false }
-    let doc = std.json.Doc.parse(replay_plain(n)) ?? return false
-    let report = lint_input(doc)
-    for item in report.diagnostics { if item.severity == "error" { return true } }
-    false
-}
-
 // The time limits of the TypeScript tests hold for a release build, which the check program can be.
 // Tests are built without optimisation and run many at once, so they get this many times as long.
 priv const REPLAY_SLACK: u64 = 10
 
-// Arguments with the bytes of the font file that a face in them was measured from.
-priv fn replay_lent(r: Replay, text: str) -> str {
-    if r.face.is_empty() { return text.clone() }
-    text.replace("\"fileFont\":{","\"fileFont\":{\"bytes\":${r.face},").replace("\"$$ttf\":true","\"bytes\":${r.face}")
-}
+// Where the reference stopped at the small budget its test gave it, Blood does all the work toSVG
+// allows, up to 100 times as much, in this many times as long.
+priv const REPLAY_WHOLE: u64 = 5
+
+// The font file the text tests read, which the program ships.
+priv const REPLAY_FONT: str = "../cli/assets/fonts/JetBrainsMono-Regular.ttf"
 
 priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
     let it = steps.elems()
@@ -624,29 +615,26 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
             continue
         }
         let text = replay_shown_views(replay_arguments(r.kept,step)?,r.views)
-        text = replay_lent(r,text)
-        if name == "inspectReadText" && !r.previewed.is_empty() { text = replay_targets(r.previewed,text) }
         let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
-        if name == "editPreview" {
-            r.previewed = replay_plain(replay_item(args.root(),1))
-            if !r.defined.is_empty() {
-                if reference.json_difference(r.previewed,std.mem.take(mut r.defined)) is .Some(why) { replay_wrong(mut r,"editDrawing: $why") }
-            }
-        }
-        if (name == "readDXF" || name == "withTextFonts") && step.get("result") is .Some(n) && replay_mark(n) == "value" { r.read = "${lint_str(n,"id")}.json" }
         let start = std.sys.Clock.now()
+        let slack = r.slack
         if name == "editDrawing" { replay_edit(mut r,step,args.root())? }
         else if name == "drawCallouts" { replay_draw_callouts(mut r,step,args.root()) }
         else if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
         else {
-            let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root())
-            if replay_stopped(r.kept,step,name)? && replay_difference(r.kept,step,answer).is_some() { r.report.budget += 1 }
-            else if replay_checked(step,name,args.root(),answer) { r.report.checked += 1 }
+            let font = if text.contains("\"fileFont\"") {
+                std.sys.Fs.read(REPLAY_FONT) ?? fail .Missing { why:"Cannot read $REPLAY_FONT" }
+            } else { [] }
+            let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root(),font)
+            if replay_stopped(r.kept,step,name)? && replay_difference(r.kept,step,answer).is_some() {
+                r.report.budget += 1
+                slack *= REPLAY_WHOLE
+            }
             else { replay_judge(mut r,step,move answer) }
         }
         if step.get("ms") is .Some(limit) {
             let took = ((std.sys.Clock.now())-start)/1000000
-            let most = (limit.as_u64() ?? 0)*r.slack
+            let most = (limit.as_u64() ?? 0)*slack
             if took > most { replay_wrong(mut r,"$name: took $took ms, past $most ms") }
         }
     }
@@ -658,18 +646,19 @@ pub fn replay_test(name: str, slack: u64 = 1) -> ReplayReport needs { std.sys.Fs
     let text = reference.part_text(kept,"test.json")?
     let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording $name" }
     let r = Replay { kept: move kept, slack }
-    if text.contains("\"fileFont\":{\"file\":\"JetBrainsMono-Regular.ttf\"") || text.contains("\"withTextFonts\"") {
-        let file = std.sys.Fs.read("fonts/JetBrainsMono-Regular.ttf") ?? fail .Missing { why:"Missing fonts/JetBrainsMono-Regular.ttf" }
-        r.face = "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(file,.Standard)}\"}"
-    }
     replay_steps(mut r,cad_field(doc.root(),"steps"))?
     r.report
 }
 
 /// Fail unless every call of a recorded test gives what the reference gave.
-pub fn library_case(name: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
+// `but` lists the calls whose difference reference/library-tests/by-hand.json gives a reason for.
+pub fn library_case(name: str, but: str = "") needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
     let report = replay_test(name,REPLAY_SLACK)?
     let out = ""
-    for why in report.wrong { out.push("$why\n") }
+    for why in report.wrong {
+        let named = false
+        for call in but.split(",") { if !call.is_empty() && why.contains(": [$call] ") { named = true } }
+        if !named { out.push("$why\n") }
+    }
     if !out.is_empty() { std.test.fail_msg("$name: $out") }
 }

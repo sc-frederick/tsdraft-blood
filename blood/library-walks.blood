@@ -4,7 +4,7 @@ namespace tsdraft
 
 // Steps of TypeScript's own work that have no call of their own in Blood. Their answers feed a
 // later call of the same test, which is replayed. reference/DROPPED.md says which.
-priv const REPLAY_INNER: [str; 20] = ["textFontOf","inspect-read-text.readTextFrame","inspect.inspectObstacles",
+priv const REPLAY_INNER: [str; 17] = [
     "blocks.referencedByKey","blocks.blocksByKey","blocks.eachDrawn","blocks.mapPoint","measure.measurer","paragraphs.paragraphMeasurer",
     "extents.boxer","paragraphInStyle","leader-walks.leaderPlacesBlock","colors.storedColor",
     "transparency.storedTransparency","transparency.readAlpha","linetypes.entityLinetype","linetypes.lineweightCode",
@@ -20,10 +20,7 @@ priv fn walk_replay_extents(args: std.json.DocNode) -> Answer fails { Untyped, D
     o.text("dxf","R2018")
     let layers: Map<str,bool> = Map.new()
     let o_layers: Vec<str> = []
-    let drawn: Vec<str> = []
-    let list = entities.elems()
-    while list.next(entities) is .Some(e) { if walk_replay_known(args,e) { drawn.push(replay_plain(e)) } }
-    o.array("entities",drawn)
+    o.put("entities",replay_plain(entities))
     for (i,key) in [(1u64,"textStyles"),(2,"blocks"),(6,"dimensionStyles"),(7,"leaderStyles"),(9,"tableStyles")] {
         let .Some(n) = args.at(i) else { continue }
         if replay_mark(n) == "undefined" { continue }
@@ -39,54 +36,55 @@ priv fn walk_replay_extents(args: std.json.DocNode) -> Answer fails { Untyped, D
             o.put(key,list)
         } else { o.put(key,replay_plain(n)) }
     }
-    // A drawing lists the xrefs it places. The call was given only what they hold.
-    let held = if args.at(5) is .Some(n) && replay_mark(n) == "map" { replay_parse(replay_plain(n))? } else { replay_parse("{}")? }
-    let xrefs: Vec<str> = []
-    let it = held.root().fields()
-    while it.next(held.root()) is .Some(f) {
-        let name = std.json.encode(cad_str(f.value,"name"))
-        xrefs.push("{\"name\":$name,\"path\":$name}")
+    // Each xref is given with its drawing by its name.
+    let refs = "{}"
+    if args.at(5) is .Some(n) && replay_mark(n) == "map" {
+        let rows: Vec<str> = []
+        refs = walk_replay_refs(n,mut rows)
+        o.array("xrefs",rows)
     }
-    if !xrefs.is_empty() { o.array("xrefs",xrefs) }
     o_layers.push("{\"name\":\"0\",\"color\":7}")
     let _ = layers.insert("0",true)
     let draft = replay_parse(o.json())?
     walk_replay_layers(draft.root(),mut layers,mut o_layers)
     o.array("layers",o_layers)
     let doc = replay_parse(o.json())?
-    let root = doc.root()
-    if !xrefs.is_empty() {
-        // The DXF gives an xref no box, so the box is the one its picture is framed by.
-        let library: Vec<Scene> = []
-        let s = scene_plan(root,held.root(),0,mut library,SceneOptions {},.None,false)?
-        let pass = ScenePass { media: scene_media(root), shapes: scene_shapes(.None)? }
-        let box = cad_empty()
-        scene_entities(mut pass,root,root,s,root,s,held.root(),library,SceneLook { measure: true, dash: 1.0 },ScenePlace {},mut box,true)?
-        return .Json(walk_replay_box(box))
+    if refs == "{}" && (try walk_replay_written(doc)) is .Ok(b) { return .Json(walk_replay_box(b)) }
+    // No file holds an insert of a block in itself, or a name the drawing lacks. What TypeScript
+    // gives for such a drawing is the box its picture is drawn in.
+    .Json(walk_replay_box(scene_reach(doc,replay_parse(refs)?)?))
+}
+
+// The drawings of a map of xrefs as the picture takes them, and in `rows` the xrefs as a drawing lists them.
+priv fn walk_replay_refs(given: std.json.DocNode, mut rows: Vec<str>) -> str {
+    let out = "{"
+    let entries = cad_field(given,"entries")
+    let it = entries.elems()
+    while it.next(entries) is .Some(entry) {
+        let of = entry.at(1) ?? continue
+        let name = std.json.encode(cad_str(of,"name"))
+        rows.push("{\"name\":$name,\"path\":$name}")
+        let below: Vec<str> = []
+        let inner = if of.get("xrefs") is .Some(n) { walk_replay_refs(n,mut below) } else { "{}" }
+        if out.len() > 1 { out.push(",") }
+        out.push("$name:{\"drawing\":${replay_plain(cad_field(of,"drawing"))},\"xrefs\":$inner}")
     }
+    "$out}"
+}
+
+priv fn walk_replay_written(doc: std.json.Doc) -> GeoBox fails { DrawingError } {
+    let root = doc.root()
     let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(),
         claimed: std.BTreeSet.new(), seed: 7 }
     let plan = cad_plan(root,mut w)?
     cad_write_tables(mut w,root,mut plan)?
     let boxes = cad_write_spaces(mut w,root,mut plan)?
-    .Json(walk_replay_box(boxes[0]))
+    boxes[0]
 }
 
 priv fn walk_replay_box(b: GeoBox) -> str {
     if b.low.x > b.high.x { return "[0,0,1,1]" }
     "[${model_number(b.low.x)},${model_number(b.low.y)},${model_number(b.high.x)},${model_number(b.high.y)}]"
-}
-
-// Whether the lists given with an entity hold the style it names. TypeScript's extents pass over
-// a leader, a dimension or a table without its style, where a drawing is refused for one.
-priv fn walk_replay_known(args: std.json.DocNode, e: std.json.DocNode) -> bool {
-    let kind = cad_str(e,"kind")
-    let at: u64 = if kind == "leader" { 7 } else if kind == "table" { 9 } else if kind.ends_with("-dimension") { 6 } else { return true }
-    let styles = args.at(at) ?? return false
-    let name = author_key(cad_str(e,"style"))
-    let it = styles.elems()
-    while it.next(styles) is .Some(style) { if author_key(cad_str(style,"name")) == name { return true } }
-    false
 }
 
 priv fn walk_replay_layers(n: std.json.DocNode, mut seen: Map<str,bool>, mut out: Vec<str>) {
@@ -248,12 +246,12 @@ priv fn walk_replay_bands(list: std.json.DocNode, closed: bool) -> str {
         if !s.wide || s.chord == 0.0 { out.push("null"); continue }
         let square = [scene_side_point(s,0.0,1.0),scene_side_point(s,0.0,-1.0),scene_side_point(s,1.0,1.0),scene_side_point(s,1.0,-1.0)]
         let (sl,sr,el,er) = (square[0],square[1],square[2],square[3])
-        // Beside an arc only the straight side is cut to meet it.
-        if (i > 0 || closed) && n > 1 && s.arc.is_none() {
-            if scene_join(sides[(i+n-1)%n],s) is .Some((l,r)) { sl = l; sr = r }
+        if (i > 0 || closed) && n > 1 {
+            // Only a straight side is cut at a join with an arc.
+            if s.arc.is_none() && scene_join(sides[(i+n-1)%n],s) is .Some((l,r)) { sl = l; sr = r }
         }
-        if (i+1 < n || closed) && n > 1 && s.arc.is_none() {
-            if scene_join(s,sides[(i+1)%n]) is .Some((l,r)) { el = l; er = r }
+        if (i+1 < n || closed) && n > 1 {
+            if s.arc.is_none() && scene_join(s,sides[(i+1)%n]) is .Some((l,r)) { el = l; er = r }
         }
         let o = DxJson {}
         o.put("side",standard_raw(list.at(i) ?? list))
@@ -318,16 +316,48 @@ priv fn walk_replay_table(args: std.json.DocNode) -> Answer fails { Untyped, Dra
     o.put("blocks",if figure_given(args,3) { replay_plain(replay_given(args,3)?) } else { "[]" })
     o.put("layers","[{\"name\":\"0\",\"color\":7}]")
     let doc = replay_parse(o.json())?
-    .Json(ta_operation(doc.root())?)
+    // The caller has the widths of the columns, and the answer repeats them.
+    let made = ta_operation(doc.root())?
+    let widths = replay_plain(cad_field(replay_given(args,0)?,"columns"))
+    .Json("${made[0..made.len()-1]},\"columns\":$widths}")
 }
 
 priv fn replay_walk_answer(name: str, args: std.json.DocNode) -> Option<Answer> fails { Untyped, DrawingError } {
     .Some(match name {
         "extents.extents" => walk_replay_extents(args)?
+        "joinPicture" => {
+            let o = DxJson {}
+            o.put("pieces",replay_plain(replay_given(args,0)?))
+            o.put("defs",replay_plain(replay_given(args,1)?))
+            Answer.Text(mod_join(replay_parse(o.json())?.root())?)
+        }
+        "findLeaderStyle" => {
+            let styles = cad_field(replay_given(args,0)?,"leaderStyles")
+            let key = author_key(replay_str(replay_given(args,1)?)?)
+            let it = styles.elems()
+            while it.next(styles) is .Some(style) {
+                if author_key(cad_str(style,"name")) == key { return .Some(.Json(replay_plain(style))) }
+            }
+            Answer.Json("null")
+        }
+        "layouts.viewReaches" => {
+            let v = replay_given(args,0)?
+            let b = replay_given(args,1)?
+            let scale = cad_num(v,"scale")
+            let center = cad_point(v,"center")
+            let turn = cad_turn(cad_num(v,"twist"))
+            let box = LintBox { low: LintPoint { x:cad_at(b,0),y:cad_at(b,1) }, high: LintPoint { x:cad_at(b,2),y:cad_at(b,3) } }
+            Answer.Yes(lint_reaches(.Some(box),center.x,center.y,cad_num(v,"width")/scale/2.0,cad_num(v,"viewHeight")/2.0,turn.x,turn.y))
+        }
+        "underlays.pictureFits" => {
+            let size = replay_given(args,2)?
+            let picture = SceneRaster { width:replay_f64(replay_given(args,0)?)?.to_u64(),height:replay_f64(replay_given(args,1)?)?.to_u64() }
+            Answer.Yes((try scene_asset_size(picture,cad_pair(size),true,"")).is_ok())
+        }
         // The number they take is the steps TypeScript may count. The engine counts its own.
         "svg.svgWithin" => replay_to_svg(args)?
         "lint.lintWithin" => replay_lint(args)?
-        "pdf.svgToPDF" => replay_call_checked("svgToPDF",args)?
+        "pdf.svgToPDF" => replay_call_checked("svgToPDF",args,[])?
         "dimensions.isDimension" => {
             Answer.Yes(cad_str(replay_given(args,0)?,"kind").ends_with("-dimension"))
         }
@@ -351,27 +381,14 @@ priv fn replay_walk_answer(name: str, args: std.json.DocNode) -> Option<Answer> 
         "polylines.polylineSides" => Answer.Json(walk_replay_sides(replay_given(args,0)?))
         "polylines.polylineBands" => Answer.Json(walk_replay_bands(replay_given(args,0)?,replay_bool(replay_given(args,1)?)?))
         "truetype.readTrueType" => walk_replay_font(replay_bytes(replay_given(args,0)?)?)
-        "pdfFace" => {
-            let file: Vec<u8> = []
-            if figure_given(args,1) { file = replay_bytes(replay_given(args,1)?)? }
-            Answer.Text(fta_pdf(replay_name(args)?,file,false))
-        }
+        "pdfFace" => Answer.Text(fta_pdf(replay_name(args)?,replay_bytes(replay_given(args,1)?)?,false))
         "pointStyleOf" => Answer.Json(walk_replay_point_style(args)?)
         "measureTable" => walk_replay_table(args)?
         "layoutMtext" | "measureMtext" => {
             let label = sdk_label(replay_given(args,0)?,"mtext")
             let style: Option<ReadTextStyle> = if replay_options(args,1) is .Some(n) { .Some(sdk_text_style(n)) } else { .None }
-            let face: Option<MtextFace> = .None
-            let family = ""
-            let shown = ""
-            if replay_options(args,1) is .Some(n) && n.get("$$face") is .Some(given) {
-                let bytes = replay_bytes(cad_field(given,"bytes"))?
-                face = .Some(MtextFace.from_font(truetype_read(bytes)?)?)
-                family = cad_str(given,"family")
-                shown = replay_face_json(cad_str(given,"file"),bytes)?
-            }
-            if name == "layoutMtext" { Answer.Json(replay_layout_json(layout_mtext(label,style,face)?,family,shown)) }
-            else { Answer.Json(replay_measure_json(measure_mtext(label,style,face)?)) }
+            if name == "layoutMtext" { Answer.Json(replay_layout_json(layout_mtext(label,style)?)) }
+            else { Answer.Json(replay_measure_json(measure_mtext(label,style)?)) }
         }
         "dxf-r2018.toDXFR2018" => {
             let doc = replay_parse(replay_plain(replay_given(args,0)?))?
@@ -422,7 +439,7 @@ priv fn walk_replay_map(mut f: WalkFiles, given: std.json.DocNode) -> u64 {
         let more = ""
         if nested.is_some() {
             for key in ["images","underlays"] {
-                if n.get(key) is .Some(v) { more.push(",\"$key\":${standard_raw(v)}") }
+                if n.get(key) is .Some(v) { more.push(",\"$key\":${replay_plain(v)}") }
             }
         }
         let slot = f.slots.len()

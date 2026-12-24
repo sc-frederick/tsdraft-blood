@@ -1,0 +1,144 @@
+// Tests of the TypeScript library that a replay of its calls can't hold: they look inside, or build
+// a value too large to record. Each names its test in reference/library-tests/by-hand.json.
+namespace tsdraft
+
+priv fn hand_drawing_model(entities: str, more: str = "") -> str {
+    "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}]$more,\"entities\":[$entities]}"
+}
+
+priv fn hand_metric(face: u64, row: u64, column: u64) -> f64 {
+    let held = LAY_COLUMN[face*8+column].to_u64()
+    LAY_VALUE[LAY_FIRST[held].to_u64()+LAY_PLACE[held*LAY_ROWS+row].to_u64()]
+}
+
+test "measure: every font has a number for each character it measures, and only TrueType a bold face" {
+    for face in 0..LAY_FACE {
+        for row in 0..LAY_ROWS {
+            for column in 0..8 { assert hand_metric(face,row,column).is_finite() }
+            // A line rises at least a height, and its box never ends above the baseline.
+            assert hand_metric(face,row,LAY_TOP) >= 1.0
+            assert hand_metric(face,row,LAY_BOTTOM) <= 0.0
+        }
+        assert LAY_BELOW[face] > 0.0 && LAY_BELOW[face] < 1.0
+        assert LAY_AFTER_STACK[face] > 0.0 && LAY_AFTER_STACK[face] < 1.0
+    }
+    for font in 0..RULE_FONTS.len() { assert (LAY_BOLD[font] != 0) == !RULE_FONTS[font].ends_with(".shx") }
+}
+
+test "tables: a table of no columns costs nothing, however many rows it has" {
+    let rows = ",[]".repeat(1999999)
+    let table = std.json.Doc.parse("{\"kind\":\"table\",\"layer\":\"0\",\"style\":\"S\",\"at\":[0,0],\"columns\":[],\"rows\":[[]$rows]}")?
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert lint_table_cost(table.root()) == 0
+        assert (std.sys.Clock.now()-start)/1000000 < 1000
+    }
+}
+
+priv fn hand_seen(entity: str) -> bool fails { DrawingError } {
+    let doc = read_json(entity)?
+    let at = GeoPoint { x: 6.25,y: 6.25 }
+    let frame = GeoBox { low: GeoPoint { x: 6.0,y: 6.0 },high: GeoPoint { x: 6.5,y: 6.5 } }
+    let view = InspectView { frame,clip: frame,paper: at,center: at,dir: GeoPoint { x: 1.0,y: 0.0 },scale: 1.0 }
+    let index = FirmIndex { title: "",paper: "",one: false }
+    let log = LintLog { diagnostics: [] }
+    firm_geometry(doc.root(),FirmWindow { shown: "",view: .Some(view) },mut index,mut log)
+}
+
+test "standard-lint: a wrong view shows part of a fill or an attachment, past a hole or an inverted clip" {
+    let round = "{\"points\":[[10,0],[0,10],[-10,0],[0,-10]],\"bulges\":[0.41421356237309503,0.41421356237309503,0.41421356237309503,0.41421356237309503]}"
+    let outer = "[[-50,-50],[50,-50],[50,50],[-50,50]]"
+    let image = "\"kind\":\"image\",\"layer\":\"0\",\"at\":[0,0],\"path\":\"photo.png\",\"pixels\":[200,200],\"width\":20,\"height\":20,\"clip\":[[1,1],[5,5]]"
+    let page = "\"kind\":\"underlay\",\"layer\":\"0\",\"at\":[0,0],\"path\":\"sheet.pdf\",\"pageSize\":[20,20],\"clip\":[[4,4],[8,8]]"
+    assert hand_seen("{\"kind\":\"hatch\",\"layer\":\"0\",\"loops\":[$round]}")?
+    assert !hand_seen("{\"kind\":\"hatch\",\"layer\":\"0\",\"loops\":[{\"points\":$outer},$round]}")?
+    assert hand_seen("{\"kind\":\"wipeout\",\"layer\":\"0\",\"points\":$outer}")?
+    assert !hand_seen("{$image}")?
+    assert hand_seen("{$image,\"invertClip\":true}")?
+    assert hand_seen("{$page}")?
+    assert !hand_seen("{$page,\"invertClip\":true}")?
+}
+
+test "rules: a refusal counts its problems, lists ten and names no file format" {
+    let one = drawing_problems(["text #0: bad"])
+    assert one.message == "The drawing has 1 problem:\n- text #0: bad"
+    let list: Vec<str> = []
+    for i in 0..12 { list.push("circle #$i: bad") }
+    let many = drawing_problems(list)
+    assert many.message.starts_with("The drawing has 12 problems:\n- circle #0: bad\n")
+    assert many.message.ends_with("\n- and 2 more")
+    assert !many.message.contains("DXF")
+    // The same words come from the calls that refuse a drawing.
+    let circles: Vec<str> = []
+    for _ in 0..12 { circles.push("{\"kind\":\"circle\",\"layer\":\"0\",\"center\":[0,0],\"radius\":0}") }
+    let why = match (try DrawingModel.from_json(hand_drawing_model(std.text.join(circles,",")))) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert why.starts_with("The drawing has 12 problems:\n- circle #0: ")
+    assert why.ends_with("\n- and 2 more")
+}
+
+test "intent: the example's residence keeps out of its setbacks, and moved into two is warned of twice" {
+    provide { std.sys.Host } {
+        let text = reference.text("examples/site-plan/drawing.json")?
+        let d = DrawingModel.from_json(text.clone())?
+        let rules = Intent { setbacks:[Setback { property:"lot",footprints:["residence"],distance:.PerSide([25.0,7.5,20.0,7.5]) }] }
+        assert d.check_intent(rules)?.is_empty()
+        // 12 ft toward the street and 20 ft to the left: 18 ft from the front, 4 ft from the side.
+        let doc = read_json(text)?
+        let entities = cad_field(doc.root(),"entities")
+        let was = ""
+        let points: Vec<str> = []
+        let it = entities.elems()
+        while it.next(entities) is .Some(e) {
+            if cad_str(e,"id") != "residence" { continue }
+            was = standard_raw(cad_field(e,"points"))
+            let list = cad_field(e,"points")
+            let each = list.elems()
+            while each.next(list) is .Some(p) { points.push("[${model_number(lint_xy(p,0)-20.0)},${model_number(lint_xy(p,1)-12.0)}]") }
+        }
+        assert !points.is_empty()
+        let changed = DrawingModel.from_json(text.replace(was,"[${std.text.join(points,",")}]"))?
+        let found = changed.check_intent(rules)?
+        assert found.len() == 2
+        let front = found[0]
+        assert front.rule == "footprint-in-setback" && front.severity == "warning"
+        assert front.item == .Some("setbacks[0]") && front.occurrence is .Some(o) && o.id == .Some("residence") && front.layer == .Some("C-BLDG")
+        assert front.side == .Some(0) && front.required == .Some(25.0) && front.provided == .Some(18.0)
+        assert front.message == "Footprint \"residence\" is 18 from side 0 of property line \"lot\", from [0, 0] to [100, 0], whose setback is 25. Move the footprint back from that side or make it smaller"
+        assert found[1].side == .Some(3) && found[1].required == .Some(7.5) && found[1].provided == .Some(4.0)
+    }
+}
+
+test "leader-tips: a handle names the same switch in a preview of additions" {
+    provide { std.sys.Host } {
+        // The preview keeps a leader's target beside its data, so the recorded one has none.
+        let kept = reference.archive("library/leader-tips/02")?
+        let recorded = std.json.Doc.parse(reference.part_text(kept,"test.json")?)?
+        let steps = cad_field(recorded.root(),"steps")
+        let shown = "{}"
+        let targets = "{}"
+        let checked: u64 = 0
+        let it = steps.elems()
+        while it.next(steps) is .Some(step) {
+            let name = cad_str(step,"fn")
+            if name != "editPreview" && (name != "inspectReadText" || shown == "{}") { continue }
+            let given = std.json.Doc.parse(replay_arguments(kept,step)?)?
+            let options = given.root().at(1) ?? given.root()
+            if name == "editPreview" {
+                let read = read_json(standard_raw(given.root().at(0) ?? given.root()))?
+                let edit = read_json(standard_raw(options))?
+                let made = read_json(edit_preview(edit,read)?)?
+                shown = standard_raw(cad_field(made.root(),"edited"))
+                targets = ec_targets(edit.root(),cad_field(made.root(),"edited"))?
+                continue
+            }
+            let asked = PvPatch {}
+            asked.put("handles",standard_raw(cad_field(cad_field(options,"handles"),"items")))
+            let own = asked.apply(options)
+            let found = read_json(inspect_read_text(read_json(shown)?,read_json("${own[0..own.len()-1]},\"_previewTargets\":$targets}")?)?)?
+            let wanted = cad_field(step,"result")
+            if reference.json_difference(standard_raw(wanted),standard_raw(found.root())) is .Some(why) { std.test.fail_msg(why) }
+            checked += 1
+        }
+        assert checked == 3
+    }
+}

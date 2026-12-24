@@ -917,7 +917,7 @@ function replacements(drawing: Field, path: Path): Swept[] {
  * A standard whose title block is the full drawing's block `TREE` on its sheet, so that `lint`
  * walks every rule of a standard over the drawing, its title block and its fields among them.
  */
-const treeStandard = defineStandard({
+export const treeStandard = defineStandard({
   id: "tree",
   version: "1",
   paperUnits: "in",

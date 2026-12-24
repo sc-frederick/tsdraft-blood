@@ -101,7 +101,7 @@ priv fn scene_dash_round(mut path: std.bytes.Bytes, p: SceneDashes, m: CadMatrix
     let arc = "A ${scene_number(rx)?} ${scene_number(ry)?} ${scene_number(angle)?}"
     let way: f64 = if sweep < 0.0 { -1.0 } else { 1.0 }
     for span in scene_cut(p,length,closed)? {
-        if path.len() > 500000000 { fail drawing_error("SVG dash path exceeds output limit") }
+        if path.len() > SCENE_CHARACTERS { fail drawing_error(SCENE_LONG) }
         let from = span.x*k
         let to = span.y*k
         let a = scene_pair(m,l,cad_shift(center,cad_vector(start+way*from/radius),radius))?
@@ -218,7 +218,7 @@ priv fn scene_marked(mut shx: SceneShapes, mut letters: Vec<str>, root: std.json
                 if item.glyph is .Some((file,index)) {
                     let path = scene_shape_path(shx.parsed[file].glyphs[index],mark,l,pen,x,y,u,v,flip)?
                     shx.written += path.len()
-                    if shx.written > 500000000 { fail drawing_error("SVG exceeds output limit") }
+                    if shx.written > SCENE_CHARACTERS { fail drawing_error(SCENE_LONG) }
                     letters.push(move path)
                     continue
                 }
@@ -283,6 +283,35 @@ priv fn scene_course(mut path: std.bytes.Bytes, p: SceneDashes, pts: [GeoPoint],
     }
 }
 
+// The ends of an entity's sides in the order its linetype runs along them.
+priv fn scene_side_points(e: std.json.DocNode, kind: str, flat: [GeoPoint], closed: bool, continuous: bool) -> Vec<GeoPoint> {
+    let pts: Vec<GeoPoint> = []
+    if flat.len() > 0 { for pt in flat { pts.push(pt) } }
+    else if kind == "line" { pts.push(cad_point(e,"from")); pts.push(cad_point(e,"to")) }
+    else {
+        let list = cad_field(e,"points")
+        let it = list.elems()
+        // A side of no length is no side, so a closed course starts where the first side ends.
+        while it.next(list) is .Some(v) {
+            let p = cad_pair(v)
+            if pts.is_empty() { pts.push(p); continue }
+            let d = scene_minus(p,pts[pts.len()-1])
+            if js_hypot(d.x,d.y) != 0.0 { pts.push(p) }
+        }
+        if closed && pts.len() > 0 {
+            let first = pts[0]
+            if continuous && pts.len() > 1 {
+                let second = pts[1]
+                for i in 1..pts.len() { let next = pts[i]; pts[i-1] = next }
+                let last = pts.len()-1
+                pts[last] = first
+                pts.push(second)
+            } else { pts.push(first) }
+        }
+    }
+    pts
+}
+
 // The course a linetype runs along: an arc, or points in order.
 priv struct SceneLine {
     priv pts: Vec<GeoPoint> = []
@@ -295,7 +324,7 @@ priv struct SceneLine {
 
 // The dashes of an entity, or nothing where its solid picture stands.
 priv fn scene_dashed(mut shx: SceneShapes, root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, m: CadMatrix, l: SceneLook,
-    pen: ScenePen, mark: SceneTag, flat: [GeoPoint]) -> Option<str> fails { DrawingError } {
+    pen: ScenePen, mark: SceneTag, flat: [GeoPoint], sides: [GeoPoint]) -> Option<str> fails { DrawingError } {
     if kind == "arc" || kind == "circle" {
         let start = cad_num(e,"startAngle")
         let sweep = if kind == "circle" { 360.0 } else { author_turn(cad_num(e,"endAngle")-start) }
@@ -305,27 +334,18 @@ priv fn scene_dashed(mut shx: SceneShapes, root: std.json.DocNode, e: std.json.D
     }
     let line = SceneLine { flat: flat.len() > 0, continuous: cad_bool(e,"linetypeGeneration"),
         closed: cad_bool(e,"closed") || (kind == "ellipse" && e.get("startParameter").is_none()) }
-    if line.flat { for pt in flat { line.pts.push(pt) } }
-    else if kind == "line" { line.pts.push(cad_point(e,"from")); line.pts.push(cad_point(e,"to")) }
-    else {
-        let list = cad_field(e,"points")
-        let it = list.elems()
-        while it.next(list) is .Some(v) { line.pts.push(cad_pair(v)) }
-        if line.closed && line.pts.len() > 0 {
-            let first = line.pts[0]
-            if line.continuous && line.pts.len() > 1 {
-                let second = line.pts[1]
-                for i in 1..line.pts.len() { let next = line.pts[i]; line.pts[i-1] = next }
-                let last = line.pts.len()-1
-                line.pts[last] = first
-                line.pts.push(second)
-            } else { line.pts.push(first) }
-        }
-    }
+    if !sides.is_empty() { return scene_dash_course(mut shx,root,line,sides,s,m,l,pen,mark)? }
+    line.pts = scene_side_points(e,kind,flat,line.closed,line.continuous)
     scene_dash_line(mut shx,root,line,s,m,l,pen,mark)?
 }
 
 priv fn scene_dash_line(mut shx: SceneShapes, root: std.json.DocNode, line: SceneLine, s: Scene, m: CadMatrix, l: SceneLook,
+    pen: ScenePen, mark: SceneTag) -> Option<str> fails { DrawingError } {
+    scene_dash_course(mut shx,root,line,line.pts.view_of(),s,m,l,pen,mark)?
+}
+
+// The dashes of a line along `pts`, which may be kept apart from it.
+priv fn scene_dash_course(mut shx: SceneShapes, root: std.json.DocNode, line: SceneLine, pts: [GeoPoint], s: Scene, m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: SceneTag) -> Option<str> fails { DrawingError } {
     let .Some(values) = s.patterns.get_view(pen.line) else { return .None }
     let shrink = (m.a*m.d-m.b*m.c).abs().sqrt()
@@ -351,12 +371,12 @@ priv fn scene_dash_line(mut shx: SceneShapes, root: std.json.DocNode, line: Scen
     } else {
         let ends: Vec<f64> = [0.0]
         let clean: Vec<GeoPoint> = []
-        if line.pts.len() < 2 { return .None }
-        clean.push(line.pts[0])
+        if pts.len() < 2 { return .None }
+        clean.push(pts[0])
         let length = 0.0
-        for j in 1..line.pts.len() {
-            let a = line.pts[j-1]
-            let b = line.pts[j]
+        for j in 1..pts.len() {
+            let a = pts[j-1]
+            let b = pts[j]
             let d = scene_minus(b,a)
             let size = js_hypot(d.x,d.y)
             if size == 0.0 { continue }

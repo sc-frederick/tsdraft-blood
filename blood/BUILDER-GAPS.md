@@ -79,7 +79,7 @@ each version, taking turns on one core:
 | `idHandle`, `sweep`, `rasterSize`, `bulgeThrough` | 9 | `id_handle`, `sweep`, `raster_size`, `bulge_through` | ok |
 | `readDXF`, `readDWG`, `sheetShows`, `nearPoint`, `xrefAreas`, `readPicture`, `pictureDrawing` | 25 | `ReadDrawing` | ok |
 | `parseLinetypes`, `parsePatterns` | 3 | `d.linetypes`, `d.patterns`, or `parse_definitions` for JSON | ok |
-| `readTextFont`, `withTextFonts` | 2 | `TextFace`, given to a measuring call | ok |
+| `readTextFont`, `withTextFonts` | 2 | `TextFace`, given to a measuring call or in `fonts` of `ReadOptions` | ok |
 
 The remaining exports of `src/index.ts` read, edit or write files, or are parts of the renderer. They
 belong to the reading, command and tools tracks.
@@ -109,6 +109,7 @@ These differ by design, and the replay allows for them:
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
 | A view of another drawing is told by the line that started that drawing | TypeScript compares objects. Two drawings started by one line, as in a loop, are not told apart |
 | `lint` runs before a drawing is plotted, drawn or inspected | A drawing with an error is refused with that error, where TypeScript's functions drew it |
+| A picture of many inserts of long splines is refused, where TypeScript draws it | Each insert of a spline counts by the spline's length. 3,000 inserts of a block of 40 dashed splines, each through 2,000 points, are refused in under 4 seconds with the insert it stopped at and what to do: `Draw a part of it with view, or insert the block fewer times`. TypeScript writes 324 MB |
 
 ## From writing the examples (track 7)
 

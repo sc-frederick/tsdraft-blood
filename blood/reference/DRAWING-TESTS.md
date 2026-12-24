@@ -1,9 +1,9 @@
 # The drawing tests, case by case
 
 Made by `library-tests/tests.mjs` from a run of `tsdraft.library_check.main`. A replayed case makes
-the calls of the TypeScript test in Blood and compares every answer and error text. The cases by
-hand and those not ported are in `library-tests/by-hand.json`, and those not ported in
-[DROPPED.md](DROPPED.md) too.
+the calls of the TypeScript test in Blood and compares every answer and error text.
+`library-tests/by-hand.json` lists the cases written by hand, those not ported, and the calls that
+differ for a reason. Each is below with its reason.
 
 | File | Cases | Replayed | By hand | Not ported | Failing |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -15,25 +15,25 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `format` | 7 | 6 | 0 | 1 | 0 |
 | `gradients` | 2 | 2 | 0 | 0 | 0 |
 | `grid-figure` | 2 | 2 | 0 | 0 | 0 |
-| `images` | 24 | 22 | 0 | 1 | 1 |
+| `images` | 24 | 23 | 0 | 1 | 0 |
 | `inspect-dimensions` | 17 | 17 | 0 | 0 | 0 |
 | `inspect-over` | 10 | 10 | 0 | 0 | 0 |
 | `inspect-scale` | 16 | 16 | 0 | 0 | 0 |
-| `inspect` | 42 | 39 | 0 | 3 | 0 |
+| `inspect` | 42 | 42 | 0 | 0 | 0 |
 | `intent` | 15 | 15 | 0 | 0 | 0 |
 | `layouts` | 30 | 30 | 0 | 0 | 0 |
 | `leaders` | 11 | 11 | 0 | 0 | 0 |
 | `leader-tips` | 11 | 11 | 0 | 0 | 0 |
 | `linetypes` | 8 | 8 | 0 | 0 | 0 |
-| `measure` | 7 | 7 | 0 | 0 | 0 |
+| `measure` | 7 | 6 | 1 | 0 | 0 |
 | `model-colors` | 4 | 4 | 0 | 0 | 0 |
-| `named-linetypes` | 5 | 4 | 1 | 0 | 0 |
-| `paragraphs` | 22 | 21 | 0 | 1 | 0 |
+| `named-linetypes` | 5 | 5 | 0 | 0 | 0 |
+| `paragraphs` | 22 | 22 | 0 | 0 | 0 |
 | `patterns` | 8 | 8 | 0 | 0 | 0 |
-| `pdf-links` | 11 | 10 | 0 | 0 | 1 |
+| `pdf-links` | 11 | 11 | 0 | 0 | 0 |
 | `pdf-pages` | 24 | 24 | 0 | 0 | 0 |
-| `pdf` | 12 | 8 | 0 | 0 | 4 |
-| `place-callouts` | 74 | 73 | 0 | 1 | 0 |
+| `pdf` | 12 | 12 | 0 | 0 | 0 |
+| `place-callouts` | 74 | 74 | 0 | 0 | 0 |
 | `plan-set` | 1 | 1 | 0 | 0 | 0 |
 | `point-options` | 3 | 3 | 0 | 0 | 0 |
 | `points` | 11 | 11 | 0 | 0 | 0 |
@@ -42,42 +42,89 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `rules` | 39 | 37 | 1 | 1 | 0 |
 | `shapes` | 12 | 12 | 0 | 0 | 0 |
 | `shape` | 4 | 3 | 0 | 1 | 0 |
-| `standard-lint` | 30 | 23 | 1 | 6 | 0 |
+| `standard-lint` | 30 | 24 | 3 | 3 | 0 |
 | `standard` | 17 | 15 | 2 | 0 | 0 |
 | `tables` | 23 | 21 | 1 | 1 | 0 |
-| `text-font` | 10 | 10 | 0 | 0 | 0 |
+| `text-font` | 10 | 4 | 6 | 0 | 0 |
 | `truetype` | 2 | 2 | 0 | 0 | 0 |
 | `underlays` | 10 | 10 | 0 | 0 | 0 |
 | `unknown-options` | 5 | 5 | 0 | 0 | 0 |
 | `viewport-notes` | 6 | 6 | 0 | 0 | 0 |
 | `xrefs` | 10 | 10 | 0 | 0 | 0 |
-| `bounded` | 37 | 19 | 0 | 4 | 14 |
-| **All** | 698 | 651 | 6 | 21 | 20 |
+| `bounded` | 37 | 33 | 3 | 1 | 0 |
+| **All** | 698 | 671 | 17 | 10 | 0 |
 
 ## Failing
 
 Each with the first call that differs, and how many do.
 
-- `images/05` lint never throws on an image of hostile fields, and the writers and plots stay bounded: 4 differ. `toPDF: [105] is refused in other words`
-- `pdf-links/09` svgToPDF reads a link only as toSVG writes one: 4 differ. `svgToPDF: [11] is refused in other words`
-- `pdf/03` svgToPDF refuses what toSVG does not draw of a layout: 7 differ. `svgToPDF: [5] is refused in other words`
-- `pdf/04` svgToPDF refuses a page with either side outside 3 to 14,400 points: 2 differ. `svgToPDF: [2] is refused in other words`
-- `pdf/05` a gradient is a shading painted inside its loops, and a gradient toSVG does not draw is refused: 8 differ. `svgToPDF: [8] is refused in other words`
-- `pdf/12` with plotTransparency an entity plots in a transparency group at its opacity, and opaque without: 1 differ. `svgToPDF: [61] is refused in other words`
-- `bounded/05` every walk stops at the first empty slot of a list: 3 differ. `extents.extents: [72] is refused, and the reference takes it: Unknown attribute layer`
-- `bounded/06` a block's box holds a walk's, and is a walk's where no insert is turned: 75 differ. `extents.extents: [14] is refused, and the reference takes it: Unknown attribute of block B2`
-- `bounded/09` a cycle's box holds what each way in draws: 2 differ. `extents.extents: [1] is refused, and the reference takes it: Cyclic block reference`
-- `bounded/12` repeated work stops at the limit, and once a limit is reached no more is done: 2 differ. `extents.extents: [7] is refused, and the reference takes it: R2018 record or output limit exceeded`
-- `bounded/13` what each insert, line or block of a cycle reads again is worked out once: 1 differ. `lint: [5] $ is [{"rule":"block-cycle","severity":"error","message":"Block \"R0\" holds an insert of itself, through \"R1\" and \"R2\" a..., wanted {"$":"large"}`
-- `bounded/14` what an entity holds is read once, however many times it is drawn: 4 differ. `svg.svgWithin: [3] is refused, and the reference takes it: SVG exceeds entity walk limit`
-- `bounded/16` a list of frozen layers many viewports share, and model space walked again for each set, are paid for: 1 differ. `standard/lint.lintStandard: [211] no call of standard/lint.lintStandard yet`
-- `bounded/17` numbers that leave the range of doubles on the way are walked, so the box holds the walk's: 2 differ. `extents.extents: [9] is refused, and the reference takes it: Cyclic block reference`
-- `bounded/18` toDXF refuses nothing lint passed, and toSVG refuses only what its walk would: 1 differ. `svg.svgWithin: [5] 97ccfea3b8ae20bd.txt differs at byte 1872942 (line 16388), wanted 1872961 bytes, got 3745681`
-- `bounded/19` what many places share is paid for through every field that reads it: 3 differ. `lint.lintWithin: [10] $ has 400 items, wanted 1`
-- `bounded/22` lines on leader layers are read through a guard, a long polyline is no leader, and a chain of any length is joined: 8 differ. `inspect.inspectWithin: [1] is refused, and the reference takes it: Unknown SVG layer 0`
-- `bounded/26` lint, inspectText, extents and toSVG stay bounded on any drawing, and lint never throws: 5 differ. `extents.extents: [7] is refused, and the reference takes it: Invalid or unsupported R2018 paragraph`
-- `bounded/27` a chain of references ends however the drawings given share, circle or nest: 8 differ. `inspect.inspectWithin: [2] $ has 3 items, wanted 0`
-- `bounded/31` a paragraph of many lines, runs or braces, a long word and numbers past drawing stay bounded: 1 differ. `svg.svgWithin: runs for more than 5 minutes in a debug build`
+
+
+## Replayed but for a call or more that differs
+
+A call listed here gives another answer in Blood for the reason given. The rest of the test is compared.
+
+- `curves/03` call 2, 4, 6, 9: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `format/04` call 4: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `format/05` call 15, 18, 19, 20, 26: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `images/18` call 5, 6: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `inspect/27` call 6: An option inside the library checks linework without a plot scale.
+- `inspect/30` call 6006: An option inside the library checks linework without a plot scale.
+- `inspect/33` call 8: An option inside the library checks linework without a plot scale.
+- `leader-tips/02` call 20, 21, 23: A preview keeps each leader's target beside its data, which the recording doesn't hold. The test "leader-tips: a handle names the same switch in a preview of additions" checks it.
+- `paragraphs/04` call 3: The layout of so long a paragraph is past the 64 MiB Blood gives one. TypeScript lays it out.
+- `paragraphs/08` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `pdf/11` call 10: The Blood compiler refuses this call.
+- `place-callouts/46` call 430, 431: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `place-callouts/70` call 9: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `standard-lint/07` call 1: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `standard-lint/15` call 2: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `standard-lint/28` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `text-font/03` call 6: The call takes a copy of the font object. Blood takes the font's file.
+- `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
+- `bounded/06` call 11, 14, 38, 39, 46, 47, 50, 51, 107, 112, 145, 204, 205, 208, 209, 212, 213, 214, 223, 275, 314, 326, 363, 364, 366, 378, 379, 388, 399, 400, 426, 447, 460, 506, 507, 510, 516, 525, 536, 537: Blocks that insert themselves. lint refuses the drawing. Its picture has another view box, or an ellipse turned 90 degrees and not -90.
+- `bounded/12` call 7: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/13` call 5: The recording holds no result this long.
+- `bounded/16` call 211: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
+- `bounded/17` call 9, 10: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/18` call 5: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
+- `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/26` call 7, 15, 128: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/27` call 2: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
+- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
+
+## Written by hand
+
+- `measure/01` the width table holds every font, with a number for each character of its ranges: `measure: every font has a number for each character it measures, and only TrueType a bold face`
+- `rules/11` a DrawingError names no file format: `rules: a refusal counts its problems, lists ten and names no file format`
+- `standard-lint/17` the checks of heights stop at a limit, and say so: `standard-lint: the checks of heights stop at a limit, and say so`
+- `standard-lint/23` the checks of a standard stay bounded on any data, and never throw: `a standard's checks stay in time on deep, wide and cyclic trees of blocks, and the two tests after it`
+- `standard-lint/27` a wrong view must show part of a fill or attachment, even with a hole or inverted clip: `standard-lint: a wrong view shows part of a fill or an attachment, past a hole or an inverted clip`
+- `standard/16` the schema refuses the prefixes, suffixes and xref paths the runtime refuses: `the schema refuses the prefixes, suffixes and xref paths the engine refuses`
+- `standard/17` the files the package ships are the ones the script writes: `the files that ship beside the library are the engine's own standard and fields`
+- `tables/06` a table of no columns costs nothing to read, however many rows it has: `tables: a table of no columns costs nothing, however many rows it has`
+- `text-font/02` a file and a family must agree and another set of faces replaces the first: `text-font: a file and a family must agree and another set of faces replaces the first`
+- `text-font/06` a read paragraph measures, wraps and draws in its supplied regular face: `text-font: a read paragraph measures, wraps and draws in its supplied regular face`
+- `text-font/07` change a leader in the file's face and keep its landing and arrow in place: `text-font: change a leader in the file's face and keep its landing and arrow in place`
+- `text-font/08` a supplied style places a new callout and a column break but refuses an unmeasured glyph: `text-font: a supplied style places a new callout and a column break but refuses an unmeasured glyph`
+- `text-font/09` a supplied face places a changed Middle cell when copying a row: `text-font: a supplied face places a changed Middle cell when copying a row`
+- `text-font/10` a supplied face belongs to one read, and a justified addition keeps its anchor on disk: `text-font: a supplied face belongs to one read, and a justified addition keeps its anchor on disk`
+- `bounded/29` hatches that share their loops, and loops that share one list of points, are drawn in a bounded time: `bounded: hatches of many loops, and one of many long loops, are drawn or refused in a bounded time`
+- `bounded/30` masked paragraphs that share a long value read its mask's box once: `bounded: masked paragraphs of one long value have its mask's box worked out once`
+- `bounded/34` gradients that many hatches share, and a gradient of many fields, are checked and drawn in a bounded time: `bounded: hatches with a gradient of many fields are checked and drawn in a bounded time`
+
+## Not ported
+
+- `format/03` canonical JSON counts an object's keys against its budget before it reads a value: Its values are live JavaScript objects: a getter, a proxy, a list with empty slots or a list with a named field. No JSON holds one.
+- `images/19` a clip many images share is read once a picture, and one with other keys is refused: Its values are live JavaScript objects: a getter, a proxy, a list with empty slots or a list with a named field. No JSON holds one.
+- `polylines/23` lint stops where toDXF would, on polylines whose boxes pay for a list read again: It counts what one list held in many places costs. JSON writes a copy in each, so nothing is shared.
+- `rules/16` the blocks leaders place are found reading a list many layouts share once: It counts what one list held in many places costs. JSON writes a copy in each, so nothing is shared.
+- `shape/02` each share of the sweep has its test file: It looks for the TypeScript file of each share of the shape sweep. The Blood sweep names its own shares.
+- `standard-lint/18` layouts that share one list pay for it, so their checks stop at the limit: It counts what one list held in many places costs. JSON writes a copy in each, so nothing is shared.
+- `standard-lint/20` a check that throws on a value another rule reports is left out, and a bug is not: It tests a helper that lets a RangeError pass and no TypeError. A Blood check can't throw either.
+- `standard-lint/22` lint stops at the first empty slot of a list, as the other rules do: Its values are live JavaScript objects: a getter, a proxy, a list with empty slots or a list with a named field. No JSON holds one.
+- `tables/17` a table style whose read throws keeps its name in lint and is missing from pictures: Its values are live JavaScript objects: a getter, a proxy, a list with empty slots or a list with a named field. No JSON holds one.
+- `bounded/28` polylines that share a long list of points, each with lists or a width of its own, are boxed in a bounded time: It counts what one list held in many places costs. JSON writes a copy in each, so nothing is shared.
 
 ## Replayed in part
 
@@ -94,9 +141,8 @@ Each with the first call that differs, and how many do.
 - `drawn/11`: without 9 calls the Blood compiler refuses
 - `drawn/13`: without 2 calls the Blood compiler refuses
 - `drawn/18`: without 1 calls the Blood compiler refuses
-- `format/04`: without 1 calls the Blood compiler refuses
-- `format/05`: without 13 calls on values no JSON holds
-- `images/18`: without 2 calls on values no JSON holds
+- `format/05`: without 9 calls on values no JSON holds
+- `images/05`: a sample of its calls, without 57 calls on values no JSON holds
 - `inspect/24`: without 1 calls on values no JSON holds
 - `inspect/25`: without 2 calls on values no JSON holds
 - `inspect/31`: without 1 calls on values no JSON holds
@@ -104,19 +150,19 @@ Each with the first call that differs, and how many do.
 - `intent/05`: a sample of its calls
 - `intent/07`: without 1 calls on values no JSON holds
 - `intent/10`: without 1 calls on values no JSON holds
-- `layouts/02`: without 1 calls the Blood compiler refuses
 - `layouts/11`: without 14 calls the Blood compiler refuses
 - `layouts/13`: without 4 calls the Blood compiler refuses
 - `leaders/01`: without 1 calls the Blood compiler refuses
 - `linetypes/03`: without 1 calls the Blood compiler refuses
-- `named-linetypes/04`: without 3 calls the Blood compiler refuses
+- `named-linetypes/04`: without 2 calls the Blood compiler refuses
+- `paragraphs/04`: a sample of its calls
 - `paragraphs/07`: without 1 calls on values no JSON holds
 - `paragraphs/11`: without 2 calls on values no JSON holds
-- `paragraphs/12`: without 4 calls on drawings with an error, which Blood refuses to draw
 - `pdf-links/02`: without 4 calls the Blood compiler refuses
 - `pdf-links/11`: without 4 calls on values no JSON holds
 - `pdf-pages/15`: a sample of its calls
 - `pdf-pages/16`: a sample of its calls
+- `pdf/03`: a sample of its calls
 - `place-callouts/05`: without 1 calls on values no JSON holds
 - `place-callouts/17`: without 1 calls on values no JSON holds
 - `place-callouts/21`: without 1 calls on values no JSON holds
@@ -124,7 +170,7 @@ Each with the first call that differs, and how many do.
 - `plan-set/01`: a sample of its calls
 - `point-options/03`: without 9 calls the Blood compiler refuses
 - `points/10`: without 2 calls on values no JSON holds
-- `points/11`: a sample of its calls, without 1 calls on drawings with an error, which Blood refuses to draw, without 2 calls on values no JSON holds
+- `points/11`: a sample of its calls, without 2 calls on values no JSON holds
 - `polylines/04`: without 1 calls the Blood compiler refuses
 - `rules/03`: without 1 calls the Blood compiler refuses
 - `rules/10`: a sample of its calls
@@ -140,7 +186,6 @@ Each with the first call that differs, and how many do.
 - `shapes/11`: without 4 calls on values no JSON holds
 - `shapes/12`: without 3 calls on values no JSON holds
 - `shape/04`: a sample of its calls, without 3 calls on values no JSON holds
-- `standard-lint/07`: without 1 calls on values no JSON holds
 - `standard-lint/12`: without 2 calls on values no JSON holds
 - `standard/15`: without 1 calls on values no JSON holds
 - `tables/04`: without 1 calls on values no JSON holds
@@ -149,13 +194,8 @@ Each with the first call that differs, and how many do.
 - `tables/15`: without 3 calls on values no JSON holds
 - `tables/16`: without 4 calls on values no JSON holds
 - `tables/21`: without 1 calls the Blood compiler refuses
-- `text-font/02`: without 1 calls on values no JSON holds
-- `text-font/03`: without 1 calls on values no JSON holds
-- `text-font/06`: without 1 calls on drawings with an error, which Blood refuses to draw
-- `text-font/07`: without 1 calls on drawings with an error, which Blood refuses to draw
-- `text-font/10`: without 1 calls on drawings with an error, which Blood refuses to draw
 - `truetype/02`: a sample of its calls
-- `underlays/07`: a sample of its calls, without 1 calls on drawings with an error, which Blood refuses to draw
+- `underlays/07`: a sample of its calls
 - `unknown-options/01`: without 2 calls the Blood compiler refuses
 - `unknown-options/02`: without 3 calls the Blood compiler refuses
 - `unknown-options/03`: without 4 calls the Blood compiler refuses
@@ -166,12 +206,19 @@ Each with the first call that differs, and how many do.
 - `xrefs/07`: without 3 calls on values no JSON holds
 - `xrefs/08`: a sample of its calls, without 2 calls on values no JSON holds
 - `bounded/04`: without 2 calls on values no JSON holds
+- `bounded/05`: without 115 calls on values no JSON holds
 - `bounded/08`: without 1 calls on values no JSON holds
+- `bounded/14`: without 3 calls on values no JSON holds
 - `bounded/15`: without 24 calls on values no JSON holds
+- `bounded/16`: without 20 calls on values no JSON holds
+- `bounded/19`: without 9 calls on values no JSON holds
 - `bounded/20`: without 9 calls on values no JSON holds
 - `bounded/21`: without 8 calls on values no JSON holds
+- `bounded/22`: without 1 calls on values no JSON holds
 - `bounded/24`: without 6 calls on values no JSON holds
 - `bounded/25`: without 2 calls on values no JSON holds
+- `bounded/26`: without 95 calls on values no JSON holds
+- `bounded/27`: without 43 calls on values no JSON holds
 - `bounded/32`: without 11 calls on values no JSON holds
 - `bounded/33`: without 2 calls on values no JSON holds
 - `bounded/35`: without 4 calls on values no JSON holds

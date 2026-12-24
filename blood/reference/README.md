@@ -63,12 +63,15 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
+16 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
+error. TypeScript also warned that a viewport shows none of it, or threw a `TypeError` on a null entity.
+
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
 input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood declined 6,095 of the 127,700 calls, 4.8%, and TypeScript is no longer there to answer them.
+Blood declines 4,931 of the 127,700 calls, 3.9%, and TypeScript is no longer there to answer them.
 The [scoreboard](SCOREBOARD.md#calls-blood-declined) says which.
 
 ## Program runs
@@ -113,6 +116,21 @@ Cases of our own, for what the library's tests leave out, are written the same w
 
 `data/library/declined-builder/` holds 1,193 requests that the old bridge declined, with odd numbers after them.
 They were recorded the same way from a script that read the saved calls, which isn't kept.
+
+## The shape sweep
+
+`data/library/sweep.zst` has what lint, `toSVG` and `toDXF` said of 13,181 drawings, each with one wrong
+value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, and each call must end
+within its time. TypeScript's sweep had 3,433 more, with values no JSON holds. The comparison lets this pass:
+
+- `1e999`. JavaScript reads it as Infinity and Blood as no number, so both must refuse it, in any words.
+- In a drawing with an error, the warning that a viewport shows none of it.
+- In a drawing with an error, 34 lines on how small or large an item plots, for an item the error names.
+  The tests count them.
+- What `toSVG` draws of a drawing that `toDXF` refuses. It must only end in time.
+
+To list what differs, build `tsdraft.sweep_check.main` and run it with a share, such as `1 7`.
+`node blood/reference/capture.mjs sweep` records it again.
 
 ## Storage
 

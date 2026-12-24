@@ -26,12 +26,28 @@ priv struct FirmIndex {
     priv paper: str
     priv one: bool
     priv left: u64 = 96000000
+    // Where the checks of what a drawing plots are, and whether they ran out of work there.
+    priv place: str = ""
+    priv spent: bool = false
 }
 
 priv fn firm_spend(cost: u64, mut f: FirmIndex, mut log: LintLog) -> bool {
-    if !log.complete || cost > f.left { log.complete = false; return false }
+    if !log.complete { return false }
+    if cost > f.left { firm_stop(mut f,mut log); return false }
     f.left -= cost
     true
+}
+
+// Ends the checks. In the views it is a warning with the place, not a report without a verdict.
+priv fn firm_stop(mut f: FirmIndex, mut log: LintLog) {
+    f.spent = !f.place.is_empty()
+    log.complete = false
+}
+
+priv fn firm_capped(place: str, mut log: LintLog) {
+    log.complete = true
+    log.left = 4096+2*place.len()
+    lint_warn(mut log,LintAt {},"standard-check-capped","lint stopped its checks of the heights texts plot at and the scales dimensions are shown at their limit, at $place: the drawing draws more than they look through, so a text or a dimension past that point may break the standard with no error")
 }
 
 priv fn firm_list(items: [str]) -> str {
@@ -65,7 +81,7 @@ priv fn firm_override(n: std.json.DocNode, groups: std.json.DocNode, discipline:
     n
 }
 
-priv fn firm_init(root: std.json.DocNode, s: std.json.DocNode, discipline: Option<str>, mut f: FirmIndex, mut log: LintLog) {
+priv fn firm_init(root: std.json.DocNode, s: std.json.DocNode, r12: bool, discipline: Option<str>, mut f: FirmIndex, mut log: LintLog) {
     let pens: Vec<str> = []
     for group in ["disciplines","pens","layers","linetypes","textRoles","scales","dimensionStyles","leaderStyles","titleBlocks","sheetFormats"] {
         let .Some(entries) = s.get(group) else { log.complete = false; return }
@@ -102,7 +118,7 @@ priv fn firm_init(root: std.json.DocNode, s: std.json.DocNode, discipline: Optio
     }
     f.pens = firm_list(pens)
     let at = LintAt {}
-    if cad_str(root,"dxf") == "R12" {
+    if r12 {
         lint_error(mut log,at,"standard","Under a standard a drawing is R2018: a standard gives its layers linetypes and pens, which R12 cannot hold")
     }
     if discipline is .Some(d) {
@@ -136,10 +152,20 @@ priv fn firm_init(root: std.json.DocNode, s: std.json.DocNode, discipline: Optio
 /// Unsupported measurements or exhausted budgets invalidate the whole report.
 pub fn lint_standard(doc: std.json.Doc, standard: std.json.Doc, discipline: Option<str> = .None) -> LintResult {
     if standard.is_empty() { return LintResult { complete: false, diagnostics: [] } }
-    lint_adopt(doc,standard.root(),discipline,lint_model(doc)) ?? LintResult { complete: false, diagnostics: [] }
+    lint_adopt(doc,standard.root(),discipline,lint_input(doc)) ?? LintResult { complete: false, diagnostics: [] }
 }
 
-priv fn lint_standard_rules(doc: std.json.Doc, standard: std.json.Doc, discipline: Option<str>, move report: LintResult) -> LintResult {
+// Invalid viewport dimensions have a diagnostic in the base lint.
+// A sheet's area still applies, but it has no model projection to check.
+priv fn firm_invalid(found: [LintDiagnostic], mut f: FirmIndex) {
+    for item in found {
+        if item.rule == "viewport" && item.severity == "error" {
+            if item.item is .Some(path) { let _ = f.seen.insert("invalid/$path") }
+        }
+    }
+}
+
+priv fn lint_standard_rules(doc: std.json.Doc, standard: std.json.Doc, discipline: Option<str>, move report: LintResult, version: str = "") -> LintResult {
     if !report.complete || standard.is_empty() || standard.raw().len > 4194304 {
         return LintResult { complete: false, diagnostics: [] }
     }
@@ -152,16 +178,13 @@ priv fn lint_standard_rules(doc: std.json.Doc, standard: std.json.Doc, disciplin
         title.len() > 1024 || cad_str(s,"hash").len() != 64 || cad_num(s,"minTextHeight") <= 0.0 {
         return LintResult { complete: false, diagnostics: [] }
     }
+    // The errors of the drawing itself, which come before those of the standard.
+    let own = report.diagnostics.len()
     let log = LintLog { diagnostics: report.diagnostics }
-    let f = FirmIndex { title, paper, one: files == "one-drawing" }
-    firm_init(root,s,discipline,mut f,mut log)
-    // Invalid viewport dimensions have a diagnostic in the base lint.
-    // A sheet's area still applies, but it has no model projection to check.
-    for item in log.diagnostics {
-        if item.rule == "viewport" && item.severity == "error" {
-            if item.item is .Some(path) { let _ = f.seen.insert("invalid/$path") }
-        }
-    }
+    let r12 = version == "R12" || version.is_empty() && cad_str(root,"dxf") == "R12"
+    let f = FirmIndex { title: title.clone(), paper: paper.clone(), one: files == "one-drawing" }
+    firm_init(root,s,r12,discipline,mut f,mut log)
+    firm_invalid(log.diagnostics,mut f)
     let titles = LintLog { diagnostics: [] }
     if log.complete { firm_titles(root,s,mut f,mut titles) }
     if !titles.complete { log.complete = false }
@@ -170,9 +193,37 @@ priv fn lint_standard_rules(doc: std.json.Doc, standard: std.json.Doc, disciplin
         for item in titles.diagnostics { log.diagnostics.push(item.clone()) }
     }
     if log.complete { firm_entities(root,mut f,mut log) }
-    if log.complete && cad_count(root,"layouts") == 0 { let _ = firm_model_walk(root,mut f,mut log) }
+    if log.complete && cad_count(root,"layouts") == 0 {
+        let _ = firm_model_walk(root,mut f,mut log)
+        if !log.complete && (f.spent || log.full.is_some()) { firm_capped(f.place,mut log) }
+    }
     if log.complete && cad_count(root,"layouts") > 0 {
+        let kept = log.diagnostics.len()
         firm_views(root,s,mut f,mut log) catch { DrawingError { .. } => { log.complete = false } }
+        if !log.complete && (f.spent || log.full.is_some()) { firm_capped(f.place,mut log) }
+        // What an error names may be past drawing. The views are then checked without it, and where
+        // even that can't be drawn, the report has the errors there are.
+        if !log.complete && lint_has_error(log.diagnostics[0..own]) {
+            log.complete = true
+            while log.diagnostics.len() > kept { let _ = log.diagnostics.pop() ?? break }
+            let left = lint_drawable(root,log.diagnostics[0..own])
+            if (try std.json.Doc.parse(left)) is .Ok(drawable) {
+                let again = FirmIndex { title: title.clone(), paper: paper.clone(), one: files == "one-drawing" }
+                firm_init(drawable.root(),s,r12,discipline,mut again,mut LintLog { diagnostics: [] })
+                firm_invalid(log.diagnostics,mut again)
+                if !lint_has(["in","ft","mm","cm","m"],cad_str(root,"units")) { let _ = again.seen.insert("unitless") }
+                let settled = LintLog { diagnostics: [] }
+                firm_titles(drawable.root(),s,mut again,mut settled)
+                firm_tables(drawable.root(),s,mut again,mut settled)
+                firm_views(drawable.root(),s,mut again,mut log) catch { DrawingError { .. } => { log.complete = false } }
+                if !log.complete && (again.spent || log.full.is_some()) { firm_capped(again.place,mut log) }
+                if log.complete { for what in again.skipped { if !f.skipped.contains(what) { f.skipped.push(what.clone()) } } }
+            }
+            if !log.complete {
+                log.complete = true
+                while log.diagnostics.len() > kept { let _ = log.diagnostics.pop() ?? break }
+            }
+        }
     }
     if log.complete && !f.skipped.is_empty() {
         let verb = if f.skipped.len() == 1 { "has" } else { "have" }

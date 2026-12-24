@@ -19,20 +19,28 @@ Of the `check-*.mjs` comparisons:
 
 ## 2 drawing-tests
 
-Of the 698 library tests about making, checking and drawing, 21. `library-tests/by-hand.json` holds the
-same list, which `tests.mjs` counts from.
+12 cases. Their ids are the ones in [DRAWING-TESTS.md](DRAWING-TESTS.md).
 
-- `bounded` 28 29 30 34, `polylines` 23, `rules` 16 and `standard-lint` 18 made one list in memory that many
-  entities share, and counted the reads. JSON, which is all Blood reads, writes each list out.
-- `format` 3, `images` 19, `standard-lint` 20 and 22 and `tables` 17 gave values only JavaScript has: getters, a
-  Proxy, functions that throw and arrays with empty slots.
-- `inspect` 27, 30 and 33 asked an internal function for the linework checks without a plot scale. Every
-  call a program can make checks linework at a scale.
-- `standard-lint` 15, 23 and 28 called the checks of a standard on malformed drawings, or with a budget of
-  TypeScript's own steps. Blood names what is malformed and stops, before any standard.
-- `place-callouts` 70 gave an internal check a note's own path. Blood's search checks its notes itself.
-- `paragraphs` 4 laid out 2,000,000 characters. Blood stops at 64 MiB of layout and says so.
-- `shape` 2 checked that each share of the shape sweep had a TypeScript test file.
+- `bounded/28`, "polylines that share a long list of points, each with lists or a width of its own, are
+  boxed in a bounded time". 2,000 polylines hold one list of 1,000,000 points. JSON would write each
+  polyline a copy.
+- `polylines/23`, "lint stops where toDXF would, on polylines whose boxes pay for a list read again".
+  The limit counts a list each time another polyline shares it. TypeScript has no limit on copies of
+  the list, nor does Blood.
+- `rules/16`, "the blocks leaders place are found reading a list many layouts share once", and
+  `standard-lint/18`, "layouts that share one list pay for it, so their checks stop at the limit". Both
+  count the reads of one list that 1,000 or more layouts share.
+- `format/03`, "canonical JSON counts an object's keys against its budget before it reads a value", and
+  `tables/17`, "a table style whose read throws keeps its name in lint and is missing from pictures".
+  Both give an object with getters.
+- `images/19`, "a clip many images share is read once a picture, and one with other keys is refused". It
+  counts reads through a proxy, and gives a list with a named field.
+- `standard-lint/22`, "lint stops at the first empty slot of a list, as the other rules do". No JSON list
+  has an empty slot.
+- `standard-lint/20`, "a check that throws on a value another rule reports is left out, and a bug is not".
+  It tests a helper that catches a RangeError and passes on a TypeError.
+- `shape/02`, "each share of the sweep has its test file". It looks for the TypeScript files.
+- `time-limit`, both cases. They test the helper that scaled the TypeScript tests' time limits.
 
 ## 3 reading-tests
 

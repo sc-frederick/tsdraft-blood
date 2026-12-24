@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-375 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+347 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -96,11 +96,6 @@ not written either way:
 npm could not write a paragraph of over 64 slants as DWG. Blood can, and the text reads back as it was given:
 
 - calls of `dwg` 231
-
-The refusal of a picture that a PDF cannot take names the sheet and the element. `svgToPDF` of TypeScript 0.9.1 was given
-each of the 28 pictures and refuses all of them, in other words that name a character by its number:
-
-- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65
 
 ### Runs of npm's own command
 
@@ -198,9 +193,21 @@ Only the command's name in a message changed, from `tsdraft-blood` to npm's `tsd
 - `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29
 - `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
 
+Saved library calls that Blood declined, and now answers as TypeScript 0.9.1 does. Each answer was compared
+with TypeScript's: the same bytes for the pictures and PDFs, and the same length for `output`, which gives
+only that:
+
+- `live-render` 264 265 266 267 268 269 270 271 272 273: paragraphs lint refuses, which toSVG and toPDF still draw
+- `output` 163 164: a picture of 14,122,237 bytes, with a list or a drawing that holds nothing in place of its xrefs
+
 `lint` declined these and answers them in full now, word for word as TypeScript 0.9.1 does:
 
 - calls of `model` 617 619 621 691 765 842 844 888 890 956 966 1017 1019 1026 1056 1062 1064 1086 1147 1199 1212 1226 1259 1261 1263 1267 1269 1276 1279 1281 1286 1288 1290 1293 1295 1472 1476 1498 1502 1504 1507 1510 1531 1533 1537 1542
+
+A sheet the `pdf` command can't write is refused in the words of `svgToPDF`, where Blood had two sentences for
+everything. All 30 were compared with TypeScript 0.9.1 on the same sheets, and are word for word the same:
+
+- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65 68 69
 
 The paragraph parser declined numbers of over 96 characters, and a font name with a line's end or a Kelvin
 sign. The layout declined over 64 slants. All were for TypeScript to answer. TypeScript 0.9.1's own

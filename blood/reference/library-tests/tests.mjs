@@ -20,13 +20,20 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   else if (line.startsWith("     ")) current.why.push(line.trim());
 }
 
-/** Tests written by hand, or not ported, by their place in data/library/, with the reason. */
-const other = JSON.parse(readFileSync(join(import.meta.dirname, "by-hand.json"), "utf8"));
+// By a test's place in data/library/: {"hand": the Blood test's name} for one written by hand, {"drop":
+// why} for one not ported, and {"calls": {"12": why}} for one replayed but for the calls it numbers. A
+// reason is a sentence, or the name of one in "reasons".
+const { reasons, tests: other } = JSON.parse(readFileSync(join(import.meta.dirname, "by-hand.json"), "utf8"));
+const reason = (why) => reasons[why] ?? why;
+const callOf = (why) => /^[\w./$-]+: \[(\d+)\]/.exec(why)?.[1];
 
 const quoted = (text) => '"' + text.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "$$$$") + '"';
 const table = [];
 const failing = [];
 const partial = [];
+const apart = [];
+const written = [];
+const dropped = [];
 for (const file of files) {
   const tests = [];
   const row = { file, cases: 0, replayed: 0, hand: 0, dropped: 0, failing: 0 };
@@ -40,12 +47,23 @@ for (const file of files) {
     const found = report.get(id);
     if (!found) throw new Error(`No report of ${id}`);
     row.cases++;
-    if (other[id]) {
-      row[other[id].drop ? "dropped" : "hand"]++;
+    const entry = other[id] ?? {};
+    if (entry.drop) {
+      row.dropped++;
+      dropped.push(`\`${id}\` ${title}: ${reason(entry.drop)}`);
+      continue;
+    }
+    if (entry.hand) {
+      row.hand++;
+      written.push(`\`${id}\` ${title}: \`${entry.hand}\``);
       continue;
     }
     const same = Number(/(\d+) the same/.exec(found.counts)?.[1] ?? 0);
-    if (!found.ok || same === 0) {
+    const but = entry.calls ?? {};
+    for (const call of Object.keys(but)) {
+      if (!found.why.some((why) => callOf(why) === call)) throw new Error(`${id}: call ${call} no longer differs`);
+    }
+    if (found.why.some((why) => !(callOf(why) in but)) || same === 0) {
       row.failing++;
       failing.push({ id, title, why: found.why.length ? found.why : ["nothing of it is replayed: " + found.counts] });
       continue;
@@ -55,12 +73,18 @@ for (const file of files) {
     if (text.includes('"$more"')) left.push("a sample of its calls");
     const unfit = /(\d+) not JSON/.exec(found.counts);
     const untyped = /(\d+) untyped/.exec(found.counts);
-    const checked = /(\d+) checked first/.exec(found.counts);
-    if (checked) left.push(`without ${checked[1]} calls on drawings with an error, which Blood refuses to draw`);
     if (unfit) left.push(`without ${unfit[1]} calls on values no JSON holds`);
     if (untyped && untyped[1] !== "0") left.push(`without ${untyped[1]} calls the Blood compiler refuses`);
+    const calls = Object.keys(but);
+    if (calls.length) {
+      const why = new Map();
+      for (const call of calls) why.set(but[call], [...(why.get(but[call]) ?? []), call]);
+      apart.push(`\`${id}\` ${[...why].map(([w, c]) => `call ${c.join(", ")}: ${reason(w)}`).join(" ")}`);
+    }
     if (left.length) partial.push(`${id}: ${left.join(", ")}`);
-    tests.push(`test ${quoted(`${file}: ${title}`)} { provide { std.sys.Host } { library_case("${id}")? } }`);
+    // Hostile input takes a development build past the 30 s a test gets. The recorded limits hold inside.
+    const long = file === "bounded" ? "@timeout(secs: 300)\n" : "";
+    tests.push(`${long}test ${quoted(`${file}: ${title}`)} { provide { std.sys.Host } { library_case("${id}"${calls.length ? `, "${calls.join(",")}"` : ""})? } }`);
   }
   table.push(row);
   const out = join(blood, `library-${file}_tests.blood`);
@@ -75,9 +99,9 @@ writeFileSync(
   `# The drawing tests, case by case
 
 Made by \`library-tests/tests.mjs\` from a run of \`tsdraft.library_check.main\`. A replayed case makes
-the calls of the TypeScript test in Blood and compares every answer and error text. The cases by
-hand and those not ported are in \`library-tests/by-hand.json\`, and those not ported in
-[DROPPED.md](DROPPED.md) too.
+the calls of the TypeScript test in Blood and compares every answer and error text.
+\`library-tests/by-hand.json\` lists the cases written by hand, those not ported, and the calls that
+differ for a reason. Each is below with its reason.
 
 | File | Cases | Replayed | By hand | Not ported | Failing |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -90,9 +114,24 @@ Each with the first call that differs, and how many do.
 
 ${failing.map((f) => `- \`${f.id}\` ${f.title.replaceAll("<", "&lt;")}: ${f.why.length} differ. \`${cut(f.why[0]).replaceAll("`", "'")}\``).join("\n")}
 
+## Replayed but for a call or more that differs
+
+A call listed here gives another answer in Blood for the reason given. The rest of the test is compared.
+
+${apart.map((line) => `- ${line}`).join("\n")}
+
+## Written by hand
+
+${written.map((line) => `- ${line}`).join("\n")}
+
+## Not ported
+
+${dropped.map((line) => `- ${line}`).join("\n")}
+
 ## Replayed in part
 
 ${partial.map((line) => `- \`${line.replace(":", "\`:")}`).join("\n")}
 `,
 );
+console.log(`${apart.length} but for some calls`);
 console.log(keys.map((k) => `${sum(k)} ${k}`).join(", "));
