@@ -4,42 +4,36 @@ Use `d.paragraph` for a note that wraps, a multiline callout or a block of speci
 stores it as one `MTEXT` object you can select, move and edit. Use `d.text` for a single line that
 never wraps.
 
-**Requires R2018.** TypeScript and `lint` both reject paragraphs in R12.
+**Requires R2018.**
 
 ## Placing a paragraph
 
-```ts
-d.paragraph("ALL WORK SHALL COMPLY WITH THE CODES IN FORCE.", {
-  at: [1, 20],
-  width: 4,
-  height: 0.1,
-});
+```blood
+d.paragraph("ALL WORK SHALL COMPLY WITH THE CODES IN FORCE.", at: (1.0, 20.0), width: 4.0, height: 0.1)
 ```
 
-The note starts at the upper left corner `[1, 20]`. Its capitals are 0.1 drawing units tall and its
-lines wrap at 4 units.
+The note starts at the upper left corner `(1.0, 20.0)`. Its capitals are 0.1 drawing units tall and
+its lines wrap at 4 units.
 
 Omit `width` to break only at explicit line feeds and fit the box to the widest line.
 
-| Option             | How it places the note                                                          | Default                                |
-| ------------------ | ------------------------------------------------------------------------------- | -------------------------------------- |
-| `align`            | Horizontal anchor and line alignment. Choose `"left"`, `"center"` or `"right"`. | `"left"`                               |
-| `valign`           | Vertical anchor at `at`. Choose `"top"`, `"middle"` or `"bottom"`.              | `"top"`                                |
-| `height`           | Capital height                                                                  | 0.125                                  |
-| `rotation`         | Degrees counterclockwise around `at`                                            | 0                                      |
-| `lineSpacing`      | Spacing factor from 0.25 to 4                                                   | 1                                      |
-| `lineSpacingStyle` | Minimum spacing or fixed baselines                                              | `"at-least"` or explicitly `"exactly"` |
+| Option               | How it places the note                                                          | Default      |
+| -------------------- | ------------------------------------------------------------------------------- | ------------ |
+| `align`              | Horizontal anchor and line alignment. Choose `"left"`, `"center"` or `"right"`. | `"left"`     |
+| `valign`             | Vertical anchor at `at`. Choose `"top"`, `"middle"` or `"bottom"`.              | `"top"`      |
+| `height`             | Capital height                                                                  | 0.125        |
+| `rotation`           | Degrees counterclockwise around `at`                                            | 0            |
+| `line_spacing`       | Spacing factor from 0.25 to 4                                                   | 1            |
+| `line_spacing_style` | Minimum spacing `"at-least"` or fixed baselines `"exactly"`                     | `"at-least"` |
 
-Supply a defined text style or its definition in `style`. The layout and both writers use
-`paragraphDirection` for the line direction, with rotation normalized to one turn and rounded to
-six decimals.
+Name a defined text style in `style`.
 
 ### Columns
 
-```ts
-d.paragraph(notes, { at: [1, 20], width: 3, columns: { count: 2, height: 6 } });
-d.paragraph(notes, { at: [1, 12], width: 3, columns: { height: 6 } });
-d.paragraph(notes, { at: [1, 4], width: 3, columns: { heights: [6, 4] } });
+```blood
+d.paragraph("NOTES\n1. VERIFY.", at: (1.0, 20.0), width: 3.0, column_count: 2, column_height: 6.0)
+d.paragraph("NOTES\n1. VERIFY.", at: (1.0, 12.0), width: 3.0, column_height: 6.0)
+d.paragraph("NOTES\n1. VERIFY.", at: (1.0, 4.0), width: 3.0, columns: [6.0, 4.0])
 ```
 
 Set `width` for **one column**. A line that would extend below its column's height moves to the top
@@ -48,16 +42,16 @@ of the next one.
 Use `\N` to force a column break. In a final column that takes all remaining lines, `\N` just breaks
 the line.
 
-| `columns`           | What happens when the text runs long                                                                                           |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `{ count, height }` | The last column extends past its height. The box reserves space for every column, even empty ones.                             |
-| `{ height }`        | Adds as many columns of that height as needed.                                                                                 |
-| `{ heights }`       | Fills the given heights in order and adds one column for the rest. Only heights reached by the text survive a file round trip. |
+| Options                         | What happens when the text runs long                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `column_count`, `column_height` | The last column extends past its height. The box reserves space for every column, even empty ones.                             |
+| `column_height`                 | Adds as many columns of that height as needed.                                                                                 |
+| `columns`                       | Fills the given heights in order and adds one column for the rest. Only heights reached by the text survive a file round trip. |
 
-- **Gap.** Set `gutter` in drawing units. It defaults to five times the text height.
+- **Gap.** Set `column_gutter` in drawing units. It defaults to five times the text height.
 - **Anchor.** `align` and `valign` apply to each column separately. With `valign: "bottom"` each
   last line ends at the height of `at`.
-- **Inspect.** `layoutParagraph` returns the boxes in `columns` and a `column` for each line.
+- **Inspect.** `layout_paragraph` returns the boxes in `columns` and a `column` for each line.
 
 ### Other entity options
 
@@ -68,16 +62,16 @@ a `role` for height and style, plus the `view` in model space.
 
 ### Write and read line breaks
 
-| Where                 | How to represent a break                                                                                               |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `paragraph()`         | A line feed outside an inline code becomes `\P`.                                                                       |
-| Drawing built as data | Use `\P`. `lint` rejects bare line feeds.                                                                              |
-| File from CAD         | A bare line feed lays out like `\P`. A stored `\P` reads back as `\P`.                                                 |
-| Edit                  | `{ replace: [from, to] }` preserves existing line feeds. A whole new value replaces them along with the original text. |
+| Where         | How to represent a break                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------- |
+| `paragraph()` | A line feed outside an inline code becomes `\P`.                                                              |
+| File from CAD | A bare line feed lays out like `\P`. A stored `\P` reads back as `\P`.                                        |
+| Edit          | Replacing a part preserves existing line feeds. A whole new value replaces them along with the original text. |
 
 ### Breaks, escapes and groups
 
-Use these `MTEXT` codes inside the value. To draw an input string literally, pass it to `plain`.
+Use these `MTEXT` codes inside the value. To draw an input string literally, pass it to
+`paragraph_plain`. In a Blood string, write each backslash twice: `"\\PNEXT"`.
 
 | Code             | Draws                                                                 |
 | ---------------- | --------------------------------------------------------------------- |
@@ -89,18 +83,18 @@ Use these `MTEXT` codes inside the value. To draw an input string literally, pas
 
 ### Character formatting
 
-| Code              | Draws                                                                            |
-| ----------------- | -------------------------------------------------------------------------------- |
-| `\L` and `\l`     | Underline on and off                                                             |
-| `\K` and `\k`     | Strike-through on and off                                                        |
-| `\H0.2;`, `\H2x;` | The height of the characters after it, in drawing units or times the last        |
-| `\W0.8;`          | Their width factor, in the place of the style's                                  |
-| `\Q15;`           | Their oblique angle in degrees, -85 to 85, in the place of the style's           |
-| `\A0;` to `\A2;`  | Baseline, center or top of line                                                  |
-| `\C1;`            | Color index. `\C0;` is ByBlock and `\C256;` is ByLayer. See [Colors](colors.md). |
-| `\c255;`          | True color with blue first. 255 gives red with no effect on layout.              |
-| `\fArial\|b1;`    | TrueType member of `FONTS`, bold with `b1`. `i0`, `c` and `p` pass through.      |
-| `\Fromans.shx;`   | SHX member of `FONTS`                                                            |
+| Code              | Draws                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `\L` and `\l`     | Underline on and off                                                                                   |
+| `\K` and `\k`     | Strike-through on and off                                                                              |
+| `\H0.2;`, `\H2x;` | The height of the characters after it, in drawing units or times the last                              |
+| `\W0.8;`          | Their width factor, in the place of the style's                                                        |
+| `\Q15;`           | Their oblique angle in degrees, -85 to 85, in the place of the style's                                 |
+| `\A0;` to `\A2;`  | Baseline, center or top of line                                                                        |
+| `\C1;`            | Color index. `\C0;` is ByBlock and `\C256;` is ByLayer. See [Colors](colors.md).                       |
+| `\c255;`          | True color with blue first. 255 gives red with no effect on layout.                                    |
+| `\fArial\|b1;`    | One of the [TrueType fonts](text.md#styles-and-fonts), bold with `b1`. `i0`, `c` and `p` pass through. |
+| `\Fromans.shx;`   | One of the SHX fonts                                                                                   |
 
 ### Stacks, symbols and tabs
 
@@ -123,70 +117,62 @@ text. Use spaces alone below a superscript or an empty top above a subscript.
 
 ### Write formatting with helpers
 
-```ts
-import { bold, list, plain, stack, subscript, superscript, underline } from "tsdraft";
-
-d.paragraph(
-  `${bold("GENERAL NOTES", "Arial")}
-1. ${underline("VERIFY")} ALL DIMENSIONS IN THE FIELD.
-2. GAP 3${stack("1", "2")}", AREA 12 FT${superscript("2")}.
-3. OWNER: ${plain(owner)}`,
-  { at: [1, 20], width: 4, height: 0.1 },
-);
+```blood
+let owner = "SMITH & JONES"
+let heading = paragraph_bold("GENERAL NOTES", "Arial")
+let verify = paragraph_underline("VERIFY")
+let half = paragraph_stack("1", "2")?
+let square = paragraph_superscript("2")?
+let name = paragraph_plain(owner)?
+d.paragraph("$heading\n1. $verify ALL DIMENSIONS IN THE FIELD.\n2. GAP 3$half\", AREA 12 FT$square.\n3. OWNER: $name",
+    at: (1.0, 20.0), width: 4.0, height: 0.1)
 ```
 
-| Helper                                 | Result                                                                                                     |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `underline(text)`                      | Underlined group                                                                                           |
-| `bold(text, font)`                     | Bold TrueType face from `FONTS`, measured with its own widths. The code names its font.                    |
-| `stack(top, bottom, divider)`          | Horizontal bar by default (`"/"`), slash (`"#"`) or no bar (`"^"`)                                         |
-| `superscript(text)`, `subscript(text)` | Raised or lowered part                                                                                     |
-| `plain(text)`                          | Escapes backslashes and braces. Replaces the second percent sign in `%%d`, `%%p` and `%%c` with `\U+0025`. |
+| Helper                                                       | Result                                                                                                     |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `paragraph_underline(text)`                                  | Underlined group                                                                                           |
+| `paragraph_bold(text, font)`                                 | Bold TrueType face, measured with its own widths. The code names its font.                                 |
+| `paragraph_stack(top, bottom, separator: "/")?`              | Horizontal bar by default (`"/"`), slash (`"#"`) or no bar (`"^"`)                                         |
+| `paragraph_superscript(text)?`, `paragraph_subscript(text)?` | Raised or lowered part                                                                                     |
+| `paragraph_plain(text)?`                                     | Escapes backslashes and braces. Replaces the second percent sign in `%%d`, `%%p` and `%%c` with `\U+0025`. |
 
 ### Start a list and reset the indent
 
-`list(items, { marks, subMarks, indent })` writes a mark, a tab and text for each item. It joins
-the paragraphs with `\P`.
+`paragraph_list(items, marks: "1.", sub_marks: "A.", indent: 3.0)?` writes a mark, a tab and text
+for each item. It joins the paragraphs with `\P`.
 
-- Pass a string for one item or `{ text, items }` to add a second level.
-- Choose `"1."`, `"1)"`, `"A."` or `"a."`. Defaults are `"1."` for `marks` and `"A."` for
-  `subMarks`.
+- Each item is a `ParagraphItem { text: "..." }`, and `items` adds a second level.
+- Choose marks from `"1."`, `"1)"`, `"A."` or `"a."`.
 - `indent` defaults to three text heights. Each level adds the same hanging indent.
 
-A `\p` code affects its entire paragraph and all following paragraphs until another code changes
-it. **Reset the list settings** with `paragraphFormat({ indent: 0, left: 0, tabs: [] })` before
-the next note.
+A `\p` code affects its entire paragraph and all following paragraphs until another code changes it.
+**Reset the list settings** with `paragraph_format` before the next note, as here.
 
-```ts
-d.paragraph(
-  `GENERAL NOTES\\P${list([
-    "VERIFY ALL DIMENSIONS IN THE FIELD.",
-    {
-      text: "DO NOT SCALE THE DRAWINGS.",
-      items: ["USE THE DIMENSIONS SHOWN.", "ASK THE ENGINEER."],
-    },
-  ])}\\P${paragraphFormat({ indent: 0, left: 0, tabs: [] })}END OF NOTES`,
-  { at: [1, 20], width: 4, height: 0.1 },
-);
+```blood
+let notes = paragraph_list([
+    ParagraphItem { text: "VERIFY ALL DIMENSIONS IN THE FIELD." },
+    ParagraphItem { text: "DO NOT SCALE THE DRAWINGS.", items: ["USE THE DIMENSIONS SHOWN.", "ASK THE ENGINEER."] },
+])?
+let reset = paragraph_format(ParagraphSettings { indent: .Some(0.0), left: .Some(0.0), tabs: .Some([]) })?
+d.paragraph("GENERAL NOTES\n$notes\n${reset}END OF NOTES", at: (1.0, 20.0), width: 4.0, height: 0.1)
 ```
 
 ### Paragraph formatting
 
-`paragraphFormat(properties)` writes a `\p` code with `x` for units of text height. In a file,
-numbers start in drawing units and stay in heights after the first `x`.
+`paragraph_format(ParagraphSettings { ... })?` writes a `\p` code with `x` for units of text height.
+In a file, numbers start in drawing units and stay in heights after the first `x`.
 
-| Property                  | Meaning                                                                           | Reset in a file              |
-| ------------------------- | --------------------------------------------------------------------------------- | ---------------------------- |
-| `indent`, `left`, `right` | First line relative to left indent, then left and right indents                   | `i*`, `l*`, `r*`             |
-| `tabs`                    | Stops from the left of the box, `[]` for none                                     | `t` or `t*` for defaults     |
-| `justification`           | `"left"`, `"center"`, `"right"`, `"justified"` or `"distributed"`                 | `q*` for inherited alignment |
-| `before`, `after`         | Extra room before and after                                                       | `b*`, `a*`                   |
-| `spacing`                 | `{ style: "m", value }` for a factor or `{ style: "e", value }` for exact spacing | `s*`                         |
+| Property                  | Meaning                                                           | Reset in a file              |
+| ------------------------- | ----------------------------------------------------------------- | ---------------------------- |
+| `indent`, `left`, `right` | First line relative to left indent, then left and right indents   | `i*`, `l*`, `r*`             |
+| `tabs`                    | Stops from the left of the box, `[]` for none                     | `t` or `t*` for defaults     |
+| `justification`           | `"left"`, `"center"`, `"right"`, `"justified"` or `"distributed"` | `q*` for inherited alignment |
+| `before`, `after`         | Extra room before and after                                       | `b*`, `a*`                   |
+| `spacing`                 | `("m", value)` for a factor or `("e", value)` for exact spacing   | `s*`                         |
 
-## What `lint` refuses
+## What is refused
 
-The builder checks at runtime. TypeScript catches many errors in literal values sooner. For
-formatting errors, start with the code named in the message.
+For formatting errors, start with the code named in the message.
 
 ### Syntax
 
@@ -198,17 +184,11 @@ formatting errors, start with the code named in the message.
 
 | Problem                           | How to fix it                                                                                                  |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Unknown `\f` or `\F` font         | Choose a member of `FONTS`.                                                                                    |
+| Unknown `\f` or `\F` font         | Choose one of the [fonts](text.md#styles-and-fonts).                                                           |
 | Italic (`\f...\|i1;`) or bold SHX | Remove italic. For bold, select a TrueType face.                                                               |
 | Repeated or unknown option        | Use `b0` or `b1`, `i0`, and `c` or `p` followed by digits. Avoid conflicting settings like `\fArial\|b1\|b0;`. |
 | `%%c` in SHX                      | Use TrueType for the diameter sign `Ø`. The narrower SHX symbol measures approximately when read.              |
 | Invalid character                 | Remove U+0000–U+001F except tab, U+007F, characters above U+FFFF and private-use U+E800–U+E8FF.                |
-
-TypeScript catches `%%c` under an explicit SHX code. Only the builder and `lint` know the style's
-font.
-
-The builder and `lint` also reject characters above U+FFFF. TypeScript template literal types keep
-surrogate pairs together.
 
 #### Unknown fonts in existing files
 
@@ -236,28 +216,26 @@ font code. A font named only in a style gets no such allowance.
    length from 1 to 1,000.
 2. Check that height and any width stay positive when written. The spacing factor must already be
    0.25–4 before rounding.
-3. Verify `align`, `valign` and `lineSpacingStyle` against the placement options and check that
+3. Verify `align`, `valign` and `line_spacing_style` against the placement options and check that
    the drawing defines the style.
 
 Without columns, `\N` triggers a warning and breaks the line like `\P`.
 
 ## How a paragraph is laid out
 
-Use `measureParagraph` to reserve space for the finished note. Use `layoutParagraph` for
+Use `measure_paragraph` to reserve space for the finished note. Use `layout_paragraph` for
 individual runs, bars and underlines before rotation and placement.
 
-The extents, `toSVG`, `toPDF`, `inspectText` and initial DXF view share this layout. It uses
-`measureText` widths and ink bounds from `FONT_METRICS`.
+The extents, pictures, PDFs, checks of text and initial DXF view share this layout. It uses
+`measure_text` widths and ink bounds.
 
 Height, width, spacing, style width factor and oblique angle use the writers' six-decimal precision.
 
-```ts
-const { lines, corners, frame } = measureParagraph({
-  value: "ALL WORK SHALL COMPLY WITH THE CODES IN FORCE.",
-  height: 0.1,
-  width: 1.5,
-  font: "Arial",
-});
+```blood
+let note = measure_paragraph(ParagraphToMeasure {
+    value: "ALL WORK SHALL COMPLY WITH THE CODES IN FORCE.", height: 0.1, width: 1.5, font: "Arial",
+})?
+let count = note.lines.len() // 3
 ```
 
 **Check the example.** The 1.5-unit-wide note wraps into three lines in Arial. Its frame spans the
@@ -269,10 +247,10 @@ full width. Its ink occupies a different box.
 | `corners`    | Corners enclosing everything drawn                         |
 | `frame`      | Box placed by `align` and `valign`                         |
 | `box`        | `[left, bottom, right, top]` enclosing the rotated corners |
+| `bottom`     | The lowest Y of what is drawn                              |
 | `height`     | Extent along the drawing's Y axis                          |
 
-To stack notes, subtract your gap from the last `bottom`. Use `paragraphInStyle(paragraph, style)`
-to obtain the styled input.
+To stack notes, give each its `at` and subtract your gap from the last `bottom`.
 
 A blank paragraph has no `box`, zero height and `bottom` equal to the Y coordinate of `at` (zero at
 the origin).
@@ -364,7 +342,7 @@ override sets its own line box.
 With `"at-least"`, the first line starts at the top of the box. The box ends at the bottom of the
 last line's ink.
 
-Each line takes `lineSpacing × (ascent + allowance + h/3)`. A plain line at the default spacing
+Each line takes `line_spacing × (ascent + allowance + h/3)`. A plain line at the default spacing
 takes `5h/3`.
 
 | Term      | How to measure it                                                                                                 |
@@ -375,7 +353,7 @@ takes `5h/3`.
 #### Fixed baselines
 
 With `"exactly"`, the first baseline sits `h` below the box top. Each subsequent baseline sits
-`lineSpacing × 5h/3` lower regardless of content. The box ends `h/3` below the last baseline.
+`line_spacing × 5h/3` lower regardless of content. The box ends `h/3` below the last baseline.
 
 #### Paragraph spacing overrides
 
@@ -433,40 +411,36 @@ a stack to the next character.
 
 Check `approximate` before relying on a tight fit. It can be true in these cases.
 
-- Unknown codes, characters outside the metrics, or a font outside `FONTS`.
+- Unknown codes, characters outside the metrics, or an unlisted font.
 - SHX slant, `%%c`, justified or distributed SHX text, or stacked TrueType text outside Arial.
 - Negative indents or room, unordered tab stops or a `\p` size above `1e15` drawing units, where
   the value is capped.
 - Paragraph spacing factor outside 0.25–4 or exact spacing at or below zero.
 
-Run `inspectText` to check individual lines for text collisions, crossing the outline they start
-in or extending off the paper.
+Each render checks individual lines for text collisions, crossing the outline they start in or
+extending off the paper.
 
 ## In the picture and the plot
 
-`toSVG` emits a `data-paragraph` group with separate runs for stack parts and pen lines for
+An SVG has a `data-paragraph` group with separate runs for stack parts and pen lines for
 underlines, strike-throughs, bars and slashes.
 
 - TrueType uses the starting point and advances.
 - SHX uses the laid-out endpoints.
-- Bold runs use `font-weight="bold"` and the bold capital height from `capHeightOf(font, true)`.
+- Bold runs use `font-weight="bold"` and the bold face's capital height.
 
-**PDF.** Supply the bold file under the key from `boldFontKey`, for example
-`{ "Arial Bold": bytes }` in `fonts`. Otherwise `toPDF` falls back to Helvetica-Bold, Times-Bold
-or Courier-Bold.
-
-**CLI.** `tsdraft render` and `tsdraft dev` look beside the regular file for the bold filename
-listed in `FONTS`, such as `arialbd.ttf`.
+The command looks for the bold file, such as `arialbd.ttf`, beside the regular one. Without it a PDF
+falls back to Helvetica-Bold, Times-Bold or Courier-Bold.
 
 ## Reading
 
-`readDXF` reads the `MTEXT` point, height, width, attachment, rotation, style, value and line
-spacing settings. For columns, it reads the trailing embedded object and uses `width` for each
+A [read](reading.md) gives the `MTEXT` point, height, width, attachment, rotation, style, value and
+line spacing settings. For columns, it reads the trailing embedded object and uses `width` for each
 column.
 
 - **Rotation.** Prefer the direction in groups 11 and 21. The fallback reads group 50 in degrees
   as CAD does, despite radians in the DXF Reference. tsdraft writes the direction.
-- **Layout.** `layoutMtext(mtext, style)` and `measureMtext` use the nearest member of `FONTS`. A
+- **Layout.** An unlisted font is laid out as the nearest listed one. A
   substitute font or an unsupported code marks the result approximate.
 
 See [Reading drawing files](reading.md) for the rest.

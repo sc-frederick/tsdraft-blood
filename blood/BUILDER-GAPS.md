@@ -28,7 +28,7 @@ TypeScript's own tests make, as `reference/library-tests` recorded them, and `bu
 | `build`, `units`, `dxf`, `linetypeScale` | 36 | `build` or `into_model`, `units`, `dxf`, `linetype_scale` | ok |
 | `sheet.viewport`, `titleBlock`, `zone`, `link` | 75 | `viewport`, `title_block`, `zone`, `link`, `link_area` | ok |
 | `sheet.width`, `height`, `name`, `paper`, `units`, `drawingArea` | 28 | Fields of the `sheet` a layout's closure gets, or of `d.sheet()` | ok |
-| `createDrawing` with `units`, `dxf`, `linetypeScale`, `pointStyle` | | `create_drawing` | ok |
+| `createDrawing` with `units`, `dxf`, `linetypeScale`, `pointStyle`, and a picture's frames | | `create_drawing` | ok |
 | `createDrawing` with `standard`, `discipline`, `fields` | | `standard.drawing` | ok |
 | `createDrawing` with `linetypes` | | `d.linetype`, `d.linetypes`, `d.known_linetype` | A call each, not an option |
 

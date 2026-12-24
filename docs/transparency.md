@@ -1,22 +1,14 @@
 # Transparency
 
-Set `transparency: 50` to fade the canopy halfway. Use a whole percent, so `0.5` is invalid. To
+Set `transparency: 50` to fade the canopy halfway. It is a whole percent. To
 see the effect in a PDF or SVG, also [enable transparency when plotting](#how-it-plots).
 
-```ts
-const d = createDrawing({ units: "ft" });
-d.layer("L-PLNT", { color: 3 }, () => {
-  // The tree's canopy, half transparent over the walk beneath it.
-  d.hatch(
-    [
-      [0, 0],
-      [20, 0],
-      [20, 20],
-      [0, 20],
-    ],
-    { transparency: 50 },
-  );
-});
+```blood
+let d = create_drawing(units: "ft")
+d.on("L-PLNT", color: 3) { d =>
+    // The tree's canopy, half transparent over the walk beneath it.
+    d.hatch([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)], transparency: 50)
+}
 ```
 
 ## Choose a value
@@ -24,10 +16,10 @@ d.layer("L-PLNT", { color: 3 }, () => {
 | Value       | Effect                                                                                    |
 | ----------- | ----------------------------------------------------------------------------------------- |
 | `0` to `90` | Percent transparent. Explicit `0` means opaque and stays distinct from ByLayer.           |
-| `"ByLayer"` | Opaque. This default is omitted from the drawing. Layers in tsdraft have no transparency. |
-| `"ByBlock"` | Use the transparency of the insert that places the block.                                 |
+| `BY_LAYER`  | Opaque. This default is omitted from the drawing. Layers in tsdraft have no transparency. |
+| `BY_BLOCK`  | Use the transparency of the insert that places the block.                                 |
 
-Use R2018 for transparency. The builder and `lint` accept only `"ByLayer"` in R12. Check
+Use R2018 for transparency. The builder accepts only `BY_LAYER` in R12. Check
 `entity-transparency` for invalid values.
 
 **Exceptions.** Tables reject a transparency setting because their grids plot opaque. A wipeout
@@ -35,7 +27,7 @@ fades both the white mask and its frame.
 
 ## ByBlock
 
-An insert fades only entities marked `"ByBlock"`. If the insert is also ByBlock, follow the next
+An insert fades only entities marked `BY_BLOCK`. If the insert is also ByBlock, follow the next
 outer insert. A ByBlock entity outside any block is opaque.
 
 ## A block a leader places
@@ -50,19 +42,15 @@ Even 0 triggers `entity-transparency`.
 
 ## How it plots
 
-The page setups tsdraft writes leave plot transparency off. By default, `toPDF` and `toSVG` draw
-opaque entities to match the plot.
+The page setups tsdraft writes leave plot transparency off, so pictures and PDFs draw opaque
+entities to match the plot.
 
-Pass `plotTransparency: true` to honor entity settings. In a CAD program, also enable plot
-transparency in the page setup or plot dialog.
-
-```ts
-const pdf = toPDF(d.build(), { plotTransparency: true, deflate });
-const svg = toSVG(d.build(), { layout: "L-101", plotTransparency: true });
-```
+To see the settings, save the drawing with `tsdraft render plan.blood --drawing-json` and plot that:
+`tsdraft plot --transparent out/plan.drawing.json > plan.pdf`, or `tsdraft svg --transparent`. In a
+CAD program, also enable plot transparency in the page setup or plot dialog.
 
 Each entity fades as a unit, so overlapping parts such as wide polyline corners stay evenly
-shaded. `toSVG` groups the parts with `opacity`. `toPDF` creates a transparency group.
+shaded.
 
 **If an arrowhead stays opaque**, check whether the CAD program draws it from a block.
 Architectural ticks and oblique strokes on dimensions, and open or dot arrowheads on leaders, plot

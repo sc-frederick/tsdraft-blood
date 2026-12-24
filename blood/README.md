@@ -77,8 +77,8 @@ blood run tsdraft.pack.main -- dist/tsdraft linux-x64
 blood run tsdraft.pack.check.main -- dist/tsdraft-0.9.1-linux-x64.tar.gz
 ```
 
-The try-out unpacks the archive, writes a drawing, renders, plots, exports, reads the DWG back,
-edits it, serves the preview and calls the MCP server. It uses only what the archive holds.
+The try-out unpacks the archive and uses only what it holds. It writes a drawing, renders, plots and
+exports it, reads the DXF and DWG back, edits the DWG, prints the guide and lists the MCP tools.
 
 The tests compare with [the reference](reference/README.md), the recorded output of the TypeScript
 tsdraft 0.9.1. Until they cover everything, `node verify.mjs` also runs the older comparisons with
