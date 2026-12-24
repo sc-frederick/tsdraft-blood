@@ -195,53 +195,28 @@ export const svgToPDF = (pictures, options = {}) => plots.document(pictures, opt
   );
   importParts(stage, new Set(overrides));
 
-  // Keep constants and the original host functions available to each
-  // wrapper. Positional parameters include optional arguments left out by
-  // a caller, so the last argument always names the reference function.
-  function dispatch(file, methods, dependency = "") {
-    const folder = dirname(join(cli, file));
-    const original = "reference-" + posix.basename(file) + ".js";
-    const entry = posix.relative(posix.dirname("cli/dist/" + file), "blood/node.js");
-    renameSync(join(cli, file + ".js"), join(folder, original));
+  // Blood takes the worker's large jobs: whole pictures, texts and dimensions. Smaller ones, and all
+  // that the other processes do, finish in TypeScript before a request is packed, and a process that
+  // never calls Blood doesn't load it. `library` is always the first parameter. The last argument
+  // always names the reference function.
+  function dispatch(file, methods) {
+    const path = join(cli, "worker", file + ".js");
+    const original = "reference-" + file + ".js";
+    renameSync(path, join(cli, "worker", original));
 
-    const installed =
-      file.startsWith("worker/") &&
-      Object.values(methods).some((params) => params.startsWith("library, "));
-
-    if (installed) dependency += `import * as installed from "../../../blood/index.js";\n`;
-
-    const exports = Object.entries(methods).map(([name, params]) => {
-      const args = [params];
-
-      const signature =
-        file === "fonts" ? params.replace(/\bknown$/, "known = reference.faces()") : params;
-
-      if (name === "renderInput") args.push("reference.InputError");
-
-      if (name === "brief") args.push("relative");
-
-      if (name === "workbookKey") args.push("realPath");
-
-      if (name === "docs") args.push("readBook");
-
-      if (name === "sizesFromReport") args.push("readReport");
-      args.push("reference." + name);
-
-      if (name === "xrefParts") args.push("reference.together");
-
-      if (installed && params.startsWith("library, ")) {
-        return `export const ${name} = (${signature}) => library === installed
-  ? engine.${name}(${args.join(", ")})
-  : reference.${name}(${params});`;
-      }
-
-      return `export const ${name} = (${signature}) => engine.${name}(${args.join(", ")});`;
-    });
+    const exports = Object.entries(methods).map(([name, params]) =>
+      params.startsWith("library, ")
+        ? `export const ${name} = (${params}) => library === installed
+  ? engine.${name}(${params}, reference.${name})
+  : reference.${name}(${params});`
+        : `export const ${name} = (${params}) => engine.${name}(${params}, reference.${name});`,
+    );
 
     writeFileSync(
-      join(cli, file + ".js"),
-      `import { engine } from "${entry}";
-${dependency}import * as reference from "./${original}";
+      path,
+      `import * as installed from "../../../blood/index.js";
+import { engine } from "../../../blood/node.js";
+import * as reference from "./${original}";
 export * from "./${original}";
 ${exports.join("\n")}
 `,
@@ -256,15 +231,7 @@ ${exports.join("\n")}
     `import * as installed from "../../../blood/index.js";
 import { engine } from "../../../blood/node.js";
 import * as reference from "./reference-set.js";
-import { LEFT_OUT } from "../omit.js";
-import { withPath } from "./errors.js";
-export { errorsFirst } from "./reference-set.js";
-
-export function drawingDiagnostics(library, drawing, refs, found) {
-  const fallback = () => reference.drawingDiagnostics(library, drawing, refs, found);
-  if (library !== installed) return fallback();
-  return engine.linted(drawing, refs, found, LEFT_OUT, withPath, fallback);
-}
+export { drawingDiagnostics, errorsFirst } from "./reference-set.js";
 
 export function drawingPictures(library, drawing, options, sheets) {
   if (library === installed) {
@@ -291,14 +258,8 @@ export function drawingSummaries(library, drawing) {
 `,
   );
 
-  dispatch("cli-options", { parseCli: "args", cliOptions: "stage, parsed" });
-  dispatch("worker/one-run", { inOneRun: "library, drawing, given, job" });
-  dispatch("worker/exports", {
-    exportedXrefs: "library, drawing, referenced",
-    givenDrawings: "library, drawing, referenced, previews",
-    givenErrors: "given, chain",
-  });
-  dispatch("worker/edit-checks", {
+  dispatch("one-run", { inOneRun: "library, drawing, given, job" });
+  dispatch("edit-checks", {
     ofChangedBlocks: "library, read, after",
     changedInPlace: "read, after",
     placedOnly: "read, after, handles",
@@ -309,82 +270,12 @@ export function drawingSummaries(library, drawing) {
     editDimensionWarnings: "library, after, handles, options",
     editTextWarnings: "library, after, handles, drawn, options",
   });
-  dispatch("worker/read-set", { readSet: "library, read, options, fontsOf, width" });
-  dispatch("worker/sheet-set", { layoutPictures: "library, read, options" });
-  dispatch("framed", { framed: "svg", fitted: "svg, width" });
-  renameSync(join(cli, "omit.js"), join(cli, "reference-omit.js"));
-  writeFileSync(
-    join(cli, "omit.js"),
-    `import { engine } from "../../blood/node.js";
-import * as reference from "./reference-omit.js";
-export { LEFT_OUT } from "./reference-omit.js";
-
-export function without(drawing, items) {
-  return engine.without(drawing, items, reference.LEFT_OUT, () => reference.without(drawing, items));
-}
-`,
-  );
-  dispatch("worker/diagnostics", {
-    farFromOrigin: "min, max, svg, width, older",
+  dispatch("read-set", { readSet: "library, read, options, fontsOf, width" });
+  dispatch("sheet-set", { layoutPictures: "library, read, options" });
+  dispatch("diagnostics", {
     textWarnings: "library, drawing, referenced, drawNoPlot, checked",
     dimensionWarnings: "library, drawing, referenced, drawNoPlot",
-    intentWarnings: "library, drawing, intent",
   });
-  dispatch("worker/summaries", {
-    textSizes: "library, units, layouts, ratio, paperUnits, minimum, issueSize",
-    xrefSummaries: "library, drawing, given",
-  });
-  dispatch(
-    "docs",
-    { docs: "topic", sizesFromReport: "file" },
-    `import { readFileSync, statSync } from "node:fs";
-function readBook(name) {
-  const path = name === "builder" ? "dist/builder.md" : name === "command" ? "docs/command.md" : "docs/guide.md";
-  return readFileSync(new URL("../../" + path, import.meta.url));
-}
-
-function readReport(path) {
-  const stat = statSync(path);
-  if (!stat.isFile()) return;
-  return stat.size < 64 * 1024 * 1024 ? readFileSync(path) : null;
-}
-`,
-  );
-  dispatch("mcp-protocol", { routeMcp: "line, host", renderInput: "options" });
-  dispatch("font-metadata", { familyName: "bytes", capHeight: "bytes" });
-  dispatch("font-choice", {
-    projectFace: "name, path, capHeight, bold",
-    systemCap: "font, face, measured, bold",
-  });
-  dispatch("fonts", {
-    pictureFaces: "svg, known",
-    pngFonts: "fonts, svg, known",
-    pdfFiles: "known",
-  });
-  dispatch("brief", { brief: "state, code, cwd" }, 'import { relative } from "node:path";\n');
-  dispatch("brief-check", { diagnosticsOf: "output", checkOutput: "output, code, version" });
-  dispatch("brief-mcp", { programResult: "done, log", renderResult: "made, code, images, read" });
-  dispatch("xref-areas", { together: "a, b, limit", xrefParts: "library, read, incoming" });
-  dispatch("xref-hint", { pastBlocks: "read", sheetHint: "read, most" });
-  dispatch("sheet-names", {
-    sheetStem: "folder, name, layout, taken",
-    layoutFile: "name, layout, taken",
-    pictureTwin: "own, stem, others",
-  });
-  dispatch("sheet-preview", { sheetPreview: "library, read, options, names" });
-  dispatch("fields-preview", { fieldsMove: "before, read, after" });
-  dispatch(
-    "workbook-key",
-    { workbookKey: "frame" },
-    'import { realPath } from "./xref-file.js";\n',
-  );
-  dispatch("workbooks", {
-    hasWorkbook: "read",
-    workbookViews: "file, found, shown",
-    workbookCrop: "svg, frame",
-  });
-  dispatch("png-input", { pngInput: "svg, width, faces, capHeight" });
-  dispatch("sheet-coverage", { sheetCoverage: "pixels, width, height, across, down" });
   writeFileSync(
     join(dir, "wasm.d.mts"),
     `type Cells = readonly (string | null)[];

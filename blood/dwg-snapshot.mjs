@@ -6,6 +6,7 @@ import { fileOutsideText } from "../src/dimensions.ts";
 import { isBoolean, isNumber, isObjectOrArray, isRecord, isString } from "../src/guards.ts";
 import { lintWithin } from "../src/lint.ts";
 import { textFontOf } from "../src/text-font.ts";
+import { origins } from "./origins.mjs";
 import { isProxy } from "./proxy.mjs";
 import { isReadHandleList } from "./read-guard-lists.mjs";
 

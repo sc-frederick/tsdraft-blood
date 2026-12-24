@@ -271,8 +271,10 @@ export { createSession, toPNG, fromBytes, dxf };
       ok: true, file: "/tmp/test/plan.ts", ms: 0.125, log: "", diagnostics: [], error: null, drawing: null,
       outputs: { svg:null, png:null, pngError:null, pdf:null, pdfError:null, layouts:[], view:null, changes:null, pngFonts:[] },
     };
+    // The command's small steps are the repo's own modules, with the library's parts imported alone.
+    const compiled = (name) => import(${JSON.stringify(pathToFileURL(join(root, "cli/dist")).href)} + "/" + name + ".js");
     const checkWorker = async (source, method, ...args) => {
-      const before = await worker("reference-" + source);
+      const before = await compiled(source);
       const after = await worker(source);
       assert.deepEqual(after[method](...args), before[method](...args));
     };
@@ -308,12 +310,12 @@ export { createSession, toPNG, fromBytes, dxf };
     await checkWorker("fonts", "pdfFiles", chosen);
     const { pngInput } = await worker("png-input");
     const svg = [pictures[0], 128, [], 0.7];
-    assert.deepEqual(pngInput(...svg), (await worker("reference-png-input")).pngInput(...svg));
+    assert.deepEqual(pngInput(...svg), (await compiled("png-input")).pngInput(...svg));
     const { sheetCoverage } = await worker("sheet-coverage");
     const pixels = new Uint8Array(48 * 32 * 4).fill(255);
     pixels.fill(0, 0, 3);
     const image = [pixels, 48, 32, 9, 6];
-    assert.deepEqual(sheetCoverage(...image), (await worker("reference-sheet-coverage")).sheetCoverage(...image));
+    assert.deepEqual(sheetCoverage(...image), (await compiled("sheet-coverage")).sheetCoverage(...image));
     const read = await api.readDXF(dxf, { geometry: true });
     const { fieldsMove, SPENT_FIELD } = await worker("fields-preview");
     const before = { notes: { approximate: {} } };
@@ -409,7 +411,7 @@ export { createSession, toPNG, fromBytes, dxf };
 
   const guide = execFileSync(process.execPath, [cli, "docs", "guide"], traced);
   assert.equal(guide, readFileSync(join(root, "docs/guide.md"), "utf8"));
-  assert.ok(read("calls").split("\n").includes("tsdraft_cli_docs"), "CLI docs ran in Blood");
+  assert.equal(read("calls"), "", "docs made no call to Blood");
   write("calls", "");
 
   const state = render("plan.ts", "--dxf", "plan.dxf");
@@ -513,8 +515,7 @@ export default sheet.build();
   assert.match(answers[4].result.content[0].text, /pdf plots whole sheets/);
   assert.ok(answers[5].result.skills.length > 0);
   assert.equal(answers[6].result.isError, true);
-  assert.ok(read("calls").split("\n").includes("tsdraft_protocol"), "MCP routed in Blood");
-  assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Blood");
+  assert.equal(read("calls"), "", "the MCP server made no call to Blood");
   write("calls", "");
 
   const plot = render("sheet.ts", "--pdf");
@@ -524,14 +525,7 @@ export default sheet.build();
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
 
-  for (const name of [
-    "tsdraft_output:pictures",
-    "tsdraft_cli_frame",
-    "tsdraft_cli_summaries",
-    "tsdraft_cli_omit",
-    "tsdraft_cli_review",
-    "tsdraft_cli_listed",
-  ]) {
+  for (const name of ["tsdraft_output:pictures", "tsdraft_cli_summaries", "tsdraft_cli_review"]) {
     assert.ok(plotted.includes(name), "the installed render worker completed " + name);
   }
 
