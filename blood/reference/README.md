@@ -111,4 +111,5 @@ Larger output becomes `NAME.sum`: its length, SHA-256 and 8 digits per 4 KB, whi
 wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB.
 
 To see a full output kept as hashes, run the capture line on the `blood` branch, where the
-TypeScript stays.
+TypeScript stays. `examples/copperleaf` and `examples/copperleaf-titled` have no capture file here: their
+TypeScript is deleted, and a full run leaves them alone.

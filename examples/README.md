@@ -14,8 +14,7 @@ tsdraft dev examples/site-plan/site-plan.blood
 | [Site plan](#site-plan) | `site-plan/site-plan.blood` | One sheet to a standard. **Copy this one to start a drawing** |
 | [Permit set](#permit-set) | `plan-set/set.blood` | 15 sheets of one house |
 | [Recessed shower](#recessed-shower) | `shower/shower.blood` | Three sheets of details |
-
-[Copperleaf](#copperleaf-bungalow), a set of 29 sheets, is still in TypeScript.
+| [Copperleaf](#copperleaf-bungalow) | `copperleaf/copperleaf.blood` | 29 sheets of one house, with its site |
 
 ## Outdoor kitchen
 
@@ -225,21 +224,15 @@ sheets, six building sheets, eleven structural sheets, and the mechanical,
 electrical and plumbing sheets. The set is unsealed. It shows what tsdraft can
 draw and is never for construction.
 
-It is a project of its own, unlike the examples above, and isn't in Blood yet. It installs the TypeScript
-tsdraft from npm, so run it in its folder:
-
 ```sh
-cd examples/copperleaf
-npm install
-node build.mjs
+tsdraft render examples/copperleaf/copperleaf.blood --pdf --dxf copperleaf.dxf
 ```
 
-The build checks the set with `lint`, `readDXF`, `inspectDimensions` and
-`inspectText`, then writes `Copperleaf-Site.dxf` and `Copperleaf-Site.pdf`. Each
-sheet draws its links with `sheet.link` as the last thing it draws: the sheet
-index on every page, the cover's list of drawings, the section and detail
+Compiling its 21,600 lines and drawing every sheet takes about 14 seconds the first time and 6 after that.
+Each sheet draws its links with `link_area` as the last thing it draws: the
+sheet index on every page, the cover's list of drawings, the section and detail
 callouts, the civil sheets' zoom windows and the sheet numbers printed in the
 notes, 1,282 links in all. The engineering numbers come from calculations kept
-outside the example, stored as JSON that the sheets read.
+outside the example, stored in the set's data files.
 [Its README](copperleaf/README.md) says what tsdraft does there and what it
 does not.

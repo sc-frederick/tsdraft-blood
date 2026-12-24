@@ -10,7 +10,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
 | 5 command       |      |         |             |                                                        |
 | 6 agents        |      |         |             |                                                        |
-| 7 examples      | 5    | 0       | 1           | Kitchen, site plan, shower (2) and the 15-sheet plan set. Copperleaf is left |
+| 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf. Tests still import the TypeScript of the first four |
 | 8 tools         | 2    | 0       | 120 scripts | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
 TypeScript, JavaScript and npm files left: 915 (started at 915)
