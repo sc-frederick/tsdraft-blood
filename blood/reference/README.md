@@ -65,6 +65,20 @@ dist/reference schedule 12 out   # writes out.input, out.want and out.got
 
 A change that is meant to alter output needs new calls. Until the TypeScript goes, run
 `node --experimental-ffi blood/reference/record.mjs check-schedule.mjs` with a built library.
+## The TypeScript library's own tests
+
+`data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
+the whole error text. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
+To see what differs, from the repository root:
+
+```
+(cd blood && blood build tsdraft.library_check.main --dev -o /tmp/library-check)
+/tmp/library-check drawn leaders/08
+```
+
+`LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
+`python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
+builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
 
 ## Storage
 
