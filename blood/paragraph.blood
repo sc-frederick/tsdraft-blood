@@ -7,9 +7,6 @@ priv const PARA_NONE: u32 = 0xffffffff
 priv const PARA_LITERAL: u32 = 0x80000000
 priv const PARA_HEADER: u64 = 16
 
-// The longest number read here. JavaScript reads anything longer.
-priv const PARA_DIGITS: u64 = 96
-
 // A format's word, as its record holds it above the tag.
 priv const PARA_UNDERLINE: u32 = 0x10
 priv const PARA_OVERLINE: u32 = 0x20
@@ -71,7 +68,7 @@ priv const PARA_FILES: [str; 22] = [
     "tahoma", "times", "trebuc", "verdana",
 ]
 
-/// The output is full, or the value holds something the reference must read.
+/// The output is full, or the input is not one of this file's.
 @derive(Copy)
 priv struct ParaRefused {}
 
@@ -124,7 +121,11 @@ priv fn para_unit(text: [u8], i: u64) -> u32 {
 
 priv fn para_digit(c: u32) -> bool { c >= '0' && c <= '9' }
 
-priv fn para_lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+/// JavaScript lowers a Kelvin sign to a k.
+priv fn para_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c == 0x212a { 'k' } else { c }
+}
 
 priv fn para_find(text: [u8], from: u64, to: u64, c: u32) -> u64 {
     let i = from
@@ -310,10 +311,9 @@ priv fn para_hex(text: [u8], at: u64) -> u32 {
 
 /// The number written from `from` to `to`, which a caller has held to digits and a point.
 priv fn para_read(text: [u8], from: u64, to: u64) -> f64 fails { ParaRefused } {
-    if to - from > PARA_DIGITS { fail ParaRefused {} }
-    let digits = [0u8; 96]
-    for i in from..to { digits[i - from] = para_unit(text, i).to_u8() }
-    std.num.parse_f64_bytes(digits[0..to - from]) catch { std.Malformed { .. } => fail ParaRefused {} }
+    let digits = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to { digits.push_byte(para_unit(text, i).to_u8()) }
+    std.num.parse_f64_bytes(digits.view_of()) catch { std.Malformed { .. } => fail ParaRefused {} }
 }
 
 /// Whether 1 to `most` digits, and a point and 1 to 64 digits or neither, fill the stretch.
@@ -407,8 +407,8 @@ priv fn ParaParser.argument(mut p: ParaParser, text: [u8], letter: u32, from: u6
 }
 
 /// The font of FONTS nearest a name it does not hold, from 1, and whether it is that font by
-/// its file or in another case. JavaScript trims and lowers a few names in ways of its own.
-priv fn para_nearest(text: [u8], start: u64, stop: u64) -> (u32, bool) fails { ParaRefused } {
+/// its file or in another case, as JavaScript trims and lowers names.
+priv fn para_nearest(text: [u8], start: u64, stop: u64) -> (u32, bool) {
     let from = start
     let to = stop
     while from < to && para_space(para_unit(text, from)) { from += 1 }
@@ -416,8 +416,8 @@ priv fn para_nearest(text: [u8], start: u64, stop: u64) -> (u32, bool) fails { P
     let key = from
     for i in from..to {
         let c = para_unit(text, i)
-        // A line's end stops the search for a folder, and a Kelvin sign lowers to a k.
-        if c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 || c == 0x212a { fail ParaRefused {} }
+        // A line's end stops the search for a folder.
+        if c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 { break }
         if c == '\\' || c == '/' { key = i + 1 }
     }
     for i in 0..PARA_NAMES.len() {
@@ -469,7 +469,7 @@ priv fn ParaParser.font(mut p: ParaParser, text: [u8], mut out: [u8], letter: u3
     let drawn = known
     if known == 0 {
         p.refuse(PARA_UNKNOWN_FONT, letter, from, stop)
-        let (nearest, exact) = para_nearest(text, from, stop)?
+        let (nearest, exact) = para_nearest(text, from, stop)
         let around = (p.format.flags & PARA_FONT) >> 16
         drawn = nearest
         // A `\F` names an SHX font, so one stands in for it: the one around it, or simplex.
@@ -645,6 +645,13 @@ priv fn para_number_end(text: [u8], from: u64, to: u64) -> u64 {
     if whole { i } else { from }
 }
 
+/// The number of an option, or NaN for none and infinity for one past the largest, which
+/// refuse the option.
+priv fn para_option(text: [u8], from: u64, end: u64) -> f64 fails { ParaRefused } {
+    if end == from { return std.f64.NAN }
+    para_read(text, from, end)?
+}
+
 /// The options of a `\p` code, each as a word of its letter and what follows it, and its number.
 /// They keep their order: a later one takes the place of an earlier one.
 priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from: u64, to: u64) fails { ParaRefused } {
@@ -669,9 +676,10 @@ priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from
         problem = PARA_PROPERTY
         if letter == 'i' || letter == 'l' || letter == 'r' || letter == 'b' || letter == 'a' {
             let end = para_number_end(text, k, to)
-            if star || end > k {
+            let read = if star { 0.0 } else { para_option(text, k, end)? }
+            if read.is_finite() {
                 p.w.word(mut out, letter)?
-                p.w.number(mut out, if star { 0.0 } else { para_read(text, k, end)? })?
+                p.w.number(mut out, read)?
                 k = if star { k + 1 } else { end }
                 problem = 0
             }
@@ -690,9 +698,10 @@ priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from
                 problem = PARA_AT_LEAST
             } else if c == 'm' || c == 'e' {
                 let end = para_number_end(text, k + 1, to)
-                if end > k + 1 {
+                let read = para_option(text, k + 1, end)?
+                if read.is_finite() {
                     p.w.word(mut out, letter | (c << 8))?
-                    p.w.number(mut out, para_read(text, k + 1, end)?)?
+                    p.w.number(mut out, read)?
                     k = end
                     problem = 0
                 }
@@ -709,7 +718,7 @@ priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from
             }
         }
         if problem != 0 {
-            // The reference reads the options before the run closes, so their problem comes first.
+            // TypeScript reads the options before the run closes, so their problem comes first.
             if clean { p.problem = 0 }
             let end = std.num.min(start + 2, to)
             p.refuse(problem, 0, start, end)
@@ -722,13 +731,14 @@ priv fn ParaParser.properties(mut p: ParaParser, text: [u8], mut out: [u8], from
 /// before a bad one still stand.
 priv fn ParaParser.tabs(mut p: ParaParser, text: [u8], mut out: [u8], mut k: u64, to: u64) -> u32 fails { ParaRefused } {
     let end = para_number_end(text, k, to)
-    if end == k { return PARA_PROPERTY }
+    let read = para_option(text, k, end)?
+    if !read.is_finite() { return PARA_PROPERTY }
     let head = p.w.at
     let count: u32 = 0
     let problem: u32 = 0
     p.w.word(mut out, 0)?
     loop {
-        p.w.number(mut out, para_read(text, k, end)?)?
+        p.w.number(mut out, read)?
         count += 1
         k = end
         if k + 1 >= to || para_unit(text, k) != ',' { break }
@@ -740,7 +750,8 @@ priv fn ParaParser.tabs(mut p: ParaParser, text: [u8], mut out: [u8], mut k: u64
         if c != '-' && c != '.' && !para_digit(c) { break }
         k += 1
         end = para_number_end(text, k, to)
-        if end == k {
+        read = para_option(text, k, end)?
+        if !read.is_finite() {
             problem = PARA_PROPERTY
             break
         }
@@ -1021,7 +1032,7 @@ priv fn para_list(data: [u8], mut out: [u8]) -> u64 fails { ParaRefused } {
 /// Little-endian words. The first picks parse 0, plain 1, a stack's part 2, a format 3 or a
 /// list 4. The first three take UTF-16 units after it. A parse gives its problem and flags, the
 /// letter and the stretch the message quotes, then records. The rest give text after a zero
-/// word. Discard the output on zero and call the reference.
+/// word. Discard the output on zero.
 pub fn paragraph(data: [u8], mut out: [u8]) -> u32 {
     if data.len() < 4 || data.len() > 0x3fffffff || out.len() < 4 { return 0 }
     let op = std.bytes.load_u32_le(data, 0)
@@ -1074,13 +1085,19 @@ test "the first problem of a paragraph stands" {
     assert std.bytes.load_u32_le(out, 12) == 7
 }
 
-test "numbers and names left to the reference" {
-    let out = [0u8; 4096]
+test "long numbers, and names with a line's end or a Kelvin sign" {
+    let out = [0u8; 8192]
     let long = "\\pi"
     for _ in 0..97 { long.push("0") }
-    long.push(";")
-    assert paragraph(para_input(0, long), mut out) == 0
-    assert paragraph(para_input(0, "\\fa\nb;"), mut out) == 0
+    long.push("7;")
+    assert paragraph(para_input(0, long), mut out) == 16 + 8 + 12
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 28)) == 7.0
+    for (name, font) in [("a\nb", 12u32), ("x/arial", 12), ("a\n/arial", 12), ("a/tahoma\n/arial", 19), ("Bas\u{212a}erville", 14), ("\u{212a}/isocp", 10)] {
+        let units = std.bytes.Bytes.new()
+        dwg_units(mut units, name, false)
+        let (found, _) = para_nearest(units, 0, units.len() / 2)
+        assert found == font
+    }
     assert paragraph(para_input(5, ""), mut out) == 0
     assert paragraph(para_input(1, "a"), mut out[0..11]) == 0
     assert paragraph(para_input(1, "a"), mut out) == 12
