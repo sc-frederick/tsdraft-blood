@@ -86,9 +86,20 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of TypeScript's 661 recorded tests, 531 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
-have other words, 11 are missing, 2 are false, and 18 results differ or can't be written. The rows below explain all 37.
-Most of the other failures are functions the replay doesn't call yet.
+Of TypeScript's 661 recorded tests outside `bounded`, 529 replay whole, with 163,143 calls the same, and 2 more are
+tested by hand. The other 130, by case in [DRAWING-TESTS.md](reference/DRAWING-TESTS.md):
+
+| Tests | What they need | Whose |
+| ---: | --- | --- |
+| 29 | A call of the builder that differs. The table below explains every one | builder |
+| 22 | A function the replay can't call yet, such as `withTextFonts`, `readTextFont`, `lintStandard` or `splinePieces`. 9 of them differ in another call too | drawing-tests, whose replay it is |
+| 11 | Something to replay: all they do is on values JSON can't hold, on a work budget, or inside the library | drawing-tests |
+| 2 | A font read from a file (`text-font/03`, `/04`) | drawing-tests |
+| 60 | The same answer from a drawing function: `lint`, `toPDF`, `toSVG`, `toDXF`, `extents` and others | drawing-tests |
+| 6 | The same answer from a reading function: `dimensions/15`, `inspect/19`, `/20`, `paragraphs/12`, `polylines/22`, `underlays/04` | reading-tests has the functions, drawing-tests the cases |
+
+In the 29 tests, 36 calls differ: 5 refusals have other words, 12 are missing, 6 calls can't be written and 13 drawings
+differ. Another 23 calls only follow from one of those, on a builder the replay couldn't make.
 
 | Difference | Why |
 | --- | --- |
@@ -101,8 +112,8 @@ Most of the other failures are functions the replay doesn't call yet.
 | A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
 | Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
 | A view of another drawing is refused as "This view", where TypeScript names it | As above. The view carries no name |
-| `createDrawing({ linetypes })`, and the 6 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
-| 2 calls on a read that the test changed by hand | The replay can't make them. The rule has a test of its own |
+| `createDrawing({ linetypes })`, and the 23 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
+| 3 calls on a read that the test changed by hand | The replay can't make them. The rule has tests of its own, with and without a standard |
 
 ## From writing the examples (track 7)
 
