@@ -1,12 +1,8 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
-import { isString } from "../src/guards.ts";
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
-import { toDXFR2018 } from "./dxf-r2018.mjs";
-import { toSVG } from "./render.mjs";
 import { inOneRun } from "./dwg-snapshot.mjs";
-import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
@@ -20,8 +16,6 @@ import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
 import { reviewAPI } from "./review.mjs";
 import { lintAPI } from "./lint.mjs";
-import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
-import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { toDXFR12 } from "./dxf-r12.mjs";
 
@@ -71,8 +65,6 @@ export const symbols = [
   "tsdraft_object_read",
   "tsdraft_read_container",
   "tsdraft_measure",
-  "tsdraft_paragraph",
-  "tsdraft_paragraph_layout",
   "tsdraft_container",
   "tsdraft_sections",
   "tsdraft_handles",
@@ -93,9 +85,6 @@ export const symbols = [
   "tsdraft_rewrite_dwg",
   "tsdraft_rewrite_dxf",
   "tsdraft_rewrite_supported",
-  "tsdraft_render",
-  "tsdraft_views",
-  "tsdraft_dxf_r2018",
   "tsdraft_raster",
   "tsdraft_output",
   "tsdraft_held",
@@ -220,37 +209,10 @@ export function createAdapters(call) {
 
   const { editDXF, dxfEditor } = dxfEdits(call);
   const preview = previewAPI(call, tsdraft);
-  const codes = paragraphAPI(call);
   const plots = plotAPI(call);
   const output = liveOutput(call, plots);
   const reader = objectReader(call);
   const decodeContainer = containerReader(call);
-  const { within, ...paragraphs } = paragraphLayoutAPI(call);
-
-  // Sheet labels, dimensions and table cells repeat across viewports. Keep
-  // parsed codes private to one plot. Layout still uses each instance's style.
-  function renderer() {
-    const views = modelViews(call);
-    const labels = new Map();
-    let remaining = 65536;
-
-    function parse(value) {
-      if (!isString(value) || value.length > 256) return codes.parseParagraph(value);
-      const held = labels.get(value);
-
-      if (held) return held;
-      const parsed = codes.parseParagraph(value);
-
-      if (labels.size < 2048 && remaining >= value.length) {
-        remaining -= value.length;
-        labels.set(value, parsed);
-      }
-
-      return parsed;
-    }
-
-    return (drawing, options) => toSVG(drawing, options, call, parse, views(drawing, options));
-  }
 
   // The drawings that JSON can't carry to Blood, and the ones it finds a fault
   // in. TypeScript draws their sheets, as toSVG does, and Blood plots those.
@@ -306,17 +268,15 @@ export function createAdapters(call) {
     ...editAuditAPI(call),
     ...measureAPI(call),
     ...rasterAPI(call),
-    ...codes,
     ...dwgEdits(call, storedPage, reader, decodeContainer),
-    ...paragraphs,
     deflatePDF: plots.deflatePDF,
     compressPage,
     decompressPage,
     dwgJSON(json) {
-      return within(() => dwgJSON(json, call));
+      return dwgJSON(json, call);
     },
     toDWG(drawing) {
-      return within(() => toDWG(drawing, call));
+      return toDWG(drawing, call);
     },
     async readDWG(input, options) {
       const read = await readDWGDocument(
@@ -355,7 +315,7 @@ export function createAdapters(call) {
       return (
         output("svg", drawing, options) ??
         importedSVG(drawing, options) ??
-        within(() => renderer()(drawing, options))
+        tsdraft.toSVG(drawing, options)
       );
     },
     toDXFR12: r12,
@@ -365,9 +325,7 @@ export function createAdapters(call) {
       if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12"
-        ? r12(drawing)
-        : within(() => toDXFR2018(drawing, options, call, validation.lint));
+      return version === "R12" ? r12(drawing) : tsdraft.toDXF(drawing, options);
     },
     toPDF(drawing, options = {}) {
       return output("pdf", drawing, options) ?? plotSheets(drawing, options);

@@ -5,8 +5,9 @@ import { readFileSync } from "node:fs";
 import * as ts from "../src/index.ts";
 import { pictureDrawing } from "../src/read/picture.ts";
 import { READ_PAPER, READ_PLOT_SCALE } from "../src/picture-marks.ts";
-import { attachTextFont, registerTextFont } from "../src/text-font.ts";
+import { withFace } from "../src/text-font.ts";
 import { outputBytes } from "./export-model.mjs";
+import { measuredStyle } from "./measured-style.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { reviewAPI } from "./review.mjs";
 
@@ -519,8 +520,7 @@ export async function checkInspectLive(call) {
     marker,
   );
 
-  const face = registerTextFont({ file: "test.shx" }, {});
-  attachTextFont(read.textStyles[0], face);
+  withFace(read.textStyles[0], measuredStyle);
   assert.equal(review.inspectText(drawing, options), marker);
   assert.equal(operations.placeCallouts(host, [note], withRefs), marker);
 
