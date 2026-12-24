@@ -43,6 +43,9 @@ priv struct Replay {
     priv behind: Set<str> = Set.new()
     priv reads: ReplayReads = ReplayReads {}
     priv kept: reference.Archive
+    priv slack: u64
+    /// The calls made so far, which a report names a difference by.
+    priv calls: u64 = 0
 }
 
 priv fn replay_known(n: std.json.DocNode, names: [str]) fails { Untyped } {
@@ -417,17 +420,38 @@ priv fn replay_unfit(step: std.json.DocNode) -> bool {
     false
 }
 
+// Notes a difference, with the number of the call in the test.
+priv fn replay_wrong(mut r: Replay, what: str) {
+    let cut = std.text.find(what,": ") ?? 0
+    r.report.wrong.push("${what[0..cut]}: [${r.calls}]${if cut == 0 { " $what" } else { what[cut+1..what.len()].clone() }}")
+}
+
 priv fn replay_judge(mut r: Replay, step: std.json.DocNode, move answer: Answer) {
     if replay_difference(r.kept,step,answer) is .Some(why) {
-        r.report.wrong.push("${lint_str(step,"fn")}: $why")
+        replay_wrong(mut r,"${lint_str(step,"fn")}: $why")
     } else if answer is .Untyped(_) { r.report.untyped += 1 }
     else { r.report.same += 1 }
 }
+
+// Whether the reference stopped at a budget in a call, where Blood may do the whole of it.
+priv fn replay_stopped(kept: reference.Archive, step: std.json.DocNode, name: str) -> bool fails { reference.Failure } {
+    if step.get("error") is .Some(error) { return walk_replay_refused(error.as_str() ?? "") }
+    if !name.ends_with("Within") && name != "lint" && name != "inspectText" { return false }
+    let result = step.get("result") ?? return false
+    // A picture is a text, and one the reference stopped has no text.
+    if replay_mark(result) == "text" { return false }
+    walk_replay_stopped(replay_whole_value(kept,result)?)
+}
+
+// The time limits of the TypeScript tests hold for a release build, which the check program can be.
+// Tests are built without optimisation and run many at once, so they get this many times as long.
+priv const REPLAY_SLACK: u64 = 10
 
 priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
     let it = steps.elems()
     while it.next(steps) is .Some(step) {
         let name = lint_str(step,"fn")
+        r.calls += 1
         if name == "$$limit" || name == "$$more" { continue }
         if lint_has(REPLAY_INNER,name) { r.report.inner += 1; continue }
         if replay_unfit(step) {
@@ -444,33 +468,30 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
         else if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
         else {
             let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root())
-            if name.ends_with("Within") && name.starts_with("inspect") && step.get("result") is .Some(result) {
-                if walk_replay_stopped(replay_whole_value(r.kept,result)?) && !(answer is .Refused(_)) {
-                    if replay_difference(r.kept,step,answer).is_some() { r.report.budget += 1; continue }
-                }
-            }
-            replay_judge(mut r,step,move answer)
+            if replay_stopped(r.kept,step,name)? && replay_difference(r.kept,step,answer).is_some() { r.report.budget += 1 }
+            else { replay_judge(mut r,step,move answer) }
         }
         if step.get("ms") is .Some(limit) {
             let took = ((std.sys.Clock.now())-start)/1000000
-            if took > (limit.as_u64() ?? 0) { r.report.wrong.push("$name: took $took ms, past ${limit.encode()} ms") }
+            let most = (limit.as_u64() ?? 0)*r.slack
+            if took > most { replay_wrong(mut r,"$name: took $took ms, past $most ms") }
         }
     }
 }
 
-/// Run a recorded test by its place in data/library/.
-pub fn replay_test(name: str) -> ReplayReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+/// Run a recorded test by its place in data/library/, with its time limits times `slack`.
+pub fn replay_test(name: str, slack: u64 = 1) -> ReplayReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
     let kept = reference.archive("library/$name")?
     let text = reference.part_text(kept,"test.json")?
     let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording $name" }
-    let r = Replay { kept: move kept }
+    let r = Replay { kept: move kept, slack }
     replay_steps(mut r,cad_field(doc.root(),"steps"))?
     r.report
 }
 
 /// Fail unless every call of a recorded test gives what the reference gave.
 pub fn library_case(name: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
-    let report = replay_test(name)?
+    let report = replay_test(name,REPLAY_SLACK)?
     let out = ""
     for why in report.wrong { out.push("$why\n") }
     if !out.is_empty() { std.test.fail_msg("$name: $out") }
