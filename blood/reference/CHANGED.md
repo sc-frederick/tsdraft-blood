@@ -80,7 +80,7 @@ Runs that were in the first list and changed again, each looked at:
 The saved output was Blood's own words or order. These still match, so they are not differences.
 
 The refusal is TypeScript's text now. It was asked for each: `defineStandard` for `standard`, `toDWG` for
-the two `attributes` files, and the source of the library for the others:
+the two `attributes` files, and the source of the library for the others, such as `src/edit/revision.ts`:
 
 - `callouts` 12 21
 - `cli-shows` 15 31 32 33
@@ -90,7 +90,7 @@ the two `attributes` files, and the source of the library for the others:
 - `job-xrefs` 9
 - `many-attributes` 15 17
 - `plot` 6
-- `reader-sdk` 46 93 171
+- `reader-sdk` 42 46 89 93 115 116 117 133 134 135 151 152 153 171
 - `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 62 64 65 66 67 68 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101
 - `write-dwg` 39
 

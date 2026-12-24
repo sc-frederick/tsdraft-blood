@@ -13,7 +13,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
 | 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
-TypeScript, JavaScript and npm files left: 457 (started at 915)
+TypeScript, JavaScript and npm files left: 458 (started at 915)
 
 ## The check scripts
 
@@ -33,7 +33,7 @@ with them. CI doesn't run them, since they need Node and the adapters.
 
 ### Calls Blood declined
 
-Of the 127,981 saved library calls, 121,879 give the saved output. Blood declined the other 6,102, as
+Of the 127,700 saved library calls, 121,605 give the saved output. Blood declined the other 6,095, as
 it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
 declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
 them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
@@ -52,7 +52,7 @@ them. The library's own tests, which the other tracks replay, are the better mea
 | `live-render` | 93 | 294 |
 | `pdf-pages` | 70 | 88 |
 | `path` | 37 | 65 |
-| 85 others | 305 | 73,322 |
+| 85 others | 298 | 73,041 |
 
 ## Which track has each library test file
 
