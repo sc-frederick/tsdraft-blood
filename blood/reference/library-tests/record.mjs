@@ -13,6 +13,7 @@ import nodeTest from "node:test";
 import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
+const { toSVG } = await import(new URL("src/index.ts", root).href);
 const { READ_PAPER, READ_PLOT_SCALE } = await import(new URL("src/picture-marks.ts", root).href);
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
@@ -34,13 +35,13 @@ const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 2
 
 
 // The most a value may hold. Tests of bounded work share one list between thousands of places,
-// which JSON writes out. Their Blood tests make their input themselves.
-const MOST = testFile.endsWith("/bounded.test.ts") ? 34_000_000 : 6_000_000;
+// which JSON writes out. Blood reads no drawing of more than 16 MiB.
+const MOST = testFile.endsWith("/bounded.test.ts") ? 16_000_000 : 6_000_000;
 let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = testFile.endsWith("/bounded.test.ts") ? 20_000_000 : 500_000;
+const SHARE = testFile.endsWith("/bounded.test.ts") ? 1e9 : 500_000;
 let spent = new Map();
 
 // The tests of bounded work check the library's boxes with walks of their own. What those walks ask
@@ -55,20 +56,40 @@ function boxed(boxer) {
     const [textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, , , tableStyles] = given;
     return new Proxy(boxer(...given), {
       apply(box, _, [entities]) {
+        const off = layersOf(isHidden, entities, blocks);
+        const frozen = layersOf(isFrozen, entities, blocks);
+        // The DXF's extents hold every layer. A box without some is the one a picture is drawn in.
+        if (off.length || frozen.length) {
+          pictured({ textStyles, blocks, dimensionStyles, leaderStyles, tableStyles, entities }, off, frozen);
+          return box(entities);
+        }
         let own;
-        const args = [entities, textStyles, blocks, isHidden, isFrozen, xrefs, dimensionStyles, leaderStyles, undefined, tableStyles];
+        const args = [entities, textStyles, blocks, undefined, undefined, xrefs, dimensionStyles, leaderStyles, undefined, tableStyles];
         step("extents.extents", undefined, args, () => (own = box(entities)) ?? [0, 0, 1, 1]);
-        if (box.capped && steps) steps.at(-1).capped = true;
         return own;
       },
     });
   };
 }
 
-// Which layers a function of a layer says yes to, of those a list of entities and blocks names.
+function pictured(parts, off, frozen) {
+  const names = layersOf(() => true, parts.entities, parts.blocks);
+  const layers = [...new Set(["0", ...names])].map((name) => ({
+    name, color: 7, ...(off.includes(name) && { off: true }), ...(frozen.includes(name) && { frozen: true }),
+  }));
+  const drawing = JSON.parse(JSON.stringify({ format: 0, units: "in", dxf: "R2018", layers, ...parts }));
+  try {
+    step("toSVG", undefined, [drawing], ([d]) => toSVG(d));
+  } catch {
+    // The refusal is recorded.
+  }
+}
+
+// The layers a function of a layer says yes to, of those a list of entities and blocks names.
 function layersOf(fn, ...lists) {
+  if (!fn) return [];
   const names = new Set(JSON.stringify(lists).match(/(?<="layer":")[^"]*/g));
-  return { $: "layers", names: [...names].filter((name) => fn({ name })) };
+  return [...names].filter((name) => fn({ name }));
 }
 
 class Large extends Error {}
@@ -243,10 +264,7 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
-  const encoded = args.map((a, i) =>
-    WALKS.length && name === "extents.extents" && typeof a === "function"
-      ? layersOf(a, args[0], args[2])
-      : pooled(encode(real(a), notes, true)));
+  const encoded = args.map((a) => pooled(encode(real(a), notes, true)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
@@ -264,7 +282,7 @@ function step(name, owner, args, run) {
           // the builder does.
           return fn.apply(
             this,
-            given.map((g) => (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
+            given.map((g) => proxies.get(g) ?? (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
           );
         } finally {
           [steps, depth] = saved;
@@ -315,6 +333,8 @@ const draws = (g) =>
   g !== null && typeof g === "object" && !refs.has(g) && (typeof g.viewport === "function" || typeof g.leaderStyle === "function");
 
 let builders = 0;
+// An edit gives the same builder to each callback that draws in one space.
+const proxies = new WeakMap();
 
 // The library reads where a call was made from the stack. The frames of this file are left out.
 let outer;
@@ -355,6 +375,7 @@ function builderProxy(target, id) {
   refs.set(target, id);
   refs.set(proxy, id);
   targets.set(proxy, target);
+  if (id.startsWith("s")) proxies.set(target, proxy);
   return proxy;
 }
 
