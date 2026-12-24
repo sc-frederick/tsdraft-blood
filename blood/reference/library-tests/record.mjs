@@ -37,6 +37,11 @@ const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 2
 const MOST = 6_000_000;
 let room = 0;
 
+// The most text one function's calls may take in one test. A test that makes thousands of random
+// calls keeps this much of them and the number left out.
+const SHARE = 1_500_000;
+let spent = new Map();
+
 class Large extends Error {}
 
 /** A value as JSON, or {"$": "large"}. */
@@ -121,6 +126,8 @@ function coded(value, notes, seen) {
 let made = 0;
 const ids = new WeakMap();
 
+let cost = 0;
+
 // Values of some size are kept once, by hash.
 function pooled(value) {
   const text = JSON.stringify(value);
@@ -128,6 +135,7 @@ function pooled(value) {
   const id = sha(text);
   if (!written.has(id)) {
     written.add(id);
+    cost += text.length;
     emit({ value: id, json: value });
   }
   return { $: "value", id };
@@ -145,7 +153,14 @@ function unproxied(value, wrapFn) {
 function step(name, owner, args, run) {
   // A call from inside the library, or outside any test, is not the test's own.
   if (!steps || depth > 0 || name.startsWith("guards.")) return run(args);
+  const share = owner ? undefined : spent.get(name);
+  if (share && share.used > SHARE) {
+    share.more ??= steps[steps.push({ fn: "$more", of: name, count: 0 }) - 1];
+    share.more.count++;
+    return run(args);
+  }
   const notes = new Set();
+  cost = 0;
   const encoded = args.map((a) => pooled(encode(real(a), notes)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
@@ -172,16 +187,23 @@ function step(name, owner, args, run) {
     ),
   );
   if (notes.size) mine.notes = [...notes];
+  const count = () => {
+    const now = spent.get(name) ?? { used: 0 };
+    now.used += cost + JSON.stringify(mine).length;
+    spent.set(name, now);
+  };
   const finish = (result) => {
     const kinds = new Set();
     if (result === owner?.self) return result;
     mine.result = pooled(encode(result, kinds));
     if (kinds.size) mine.resultNotes = [...kinds];
+    if (!owner) count();
     return result;
   };
   const failed = (error) => {
     mine.error = { name: error?.name, message: String(error?.message ?? error) };
     if (error?.diagnostics) mine.error.diagnostics = pooled(encode(error.diagnostics, new Set()));
+    if (!owner) count();
   };
   depth++;
   let result;
@@ -303,6 +325,7 @@ if (active && out) {
         current = name;
         steps = [];
         depth = 0;
+        spent = new Map();
         const mine = steps;
         let failure;
         try {
