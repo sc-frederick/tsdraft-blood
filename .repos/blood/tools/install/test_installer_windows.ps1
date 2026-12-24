@@ -131,11 +131,11 @@ function Find-TestClangExe {
         $cands.Add((Join-Path $env:USERPROFILE "scoop\apps\llvm\current\bin\clang.exe"))
     }
     $cands.Add("C:\Program Files\LLVM\bin\clang.exe")
-    foreach ($year in @("2026", "2022")) {
-        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
-            $cands.Add("C:\Program Files\Microsoft Visual Studio\$year\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise", "Insiders")) {
+            $cands.Add("C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
         }
-        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$year\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
+        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
     }
     $cands.Add("C:\Program Files (x86)\LLVM\bin\clang.exe")
     foreach ($c in $cands) {
@@ -872,6 +872,51 @@ try {
     }
     Assert-True $emptyReleaseThrewExpected "Resolve-BloodReleaseDownloadUrls emits clean diagnostic (no StrictMode PropertyNotFoundException) on empty GitHub releases"
 
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }))) "Select-BloodReleaseTag returns null when only prerelease releases exist"
+    Assert-True ((Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }, [pscustomobject]@{ tag_name = "v0.0.3" })) -eq "v0.0.3") "Select-BloodReleaseTag skips prerelease and accepts stable release"
+    $winCandidates = @(
+        [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+        [pscustomobject]@{ tag_name = "v0.0.17"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.17-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.16"; draft = $true;  prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.16-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.15"; draft = $false; prerelease = $false },
+        [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+    )
+    Assert-True ((Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "x86_64") -eq "v0.0.12") "Select-BloodReleaseTag -WindowsArch skips missing-zip, prerelease, draft, and assetless releases"
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "aarch64")) "Select-BloodReleaseTag -WindowsArch returns null when no release matches arch"
+    $script:seenFallback = $false
+    $script:fallbackUri = $null
+    $fallbackResolved = & {
+        function Invoke-RestMethod {
+            param($Uri, $Headers, [switch]$UseBasicParsing)
+            if ($Uri -like '*/releases/latest') {
+                return [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) }
+            }
+            $script:seenFallback = $true
+            $script:fallbackUri = $Uri
+            return @(
+                [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+                [pscustomobject]@{ tag_name = "v0.0.13"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.13-windows-x86_64.zip" }) },
+                [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+            )
+        }
+        Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl ""
+    }
+    Assert-True ($script:seenFallback -and $script:fallbackUri -eq 'https://api.github.com/repos/anomalyco/blood/releases?per_page=100' -and $fallbackResolved.Version -eq "0.0.12" -and $fallbackResolved.ArchiveName -eq "blood-0.0.12-windows-x86_64.zip") "Resolve-BloodReleaseDownloadUrls falls back past latest without Windows ZIP to latest stable with ZIP"
+    $smartSample = "C:\Users\O'Brien" + [char]0x2019 + "s\Blood\bin"
+    $smartEscaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($smartSample)
+    $smartParsed = [scriptblock]::Create("'$smartEscaped'").Invoke()[0]
+    Assert-True ($smartParsed -eq $smartSample) "EscapeSingleQuotedStringContent preserves ASCII and Unicode smart single quotes"
+    $unitRegSubKey = "Software\BloodInstallerUnitTest-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $prevProcPath = $env:Path
+        $unitBin = Join-Path $WorkDir "unit-path-bin"
+        $u1 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        $u2 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        Assert-True ($u1.Changed -eq $true -and $u1.ProcessChanged -eq $false -and $u2.Changed -eq $false -and $u2.ProcessChanged -eq $false -and $env:Path -eq $prevProcPath) "Update-BloodUserPathRegistry reports ProcessChanged=$false on isolated subkey without mutating process PATH"
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($unitRegSubKey, $false)
+    }
+
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $true })) "PATH removal enabled when path_updated=true"
     Assert-True (-not (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $false }))) "PATH removal skipped when path_updated=false"
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ product = "blood" })) "PATH removal enabled for legacy manifest lacking path_updated"
@@ -880,6 +925,39 @@ try {
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "") -eq $hostCanonArch) "Resolve-BloodCanonicalArch auto-detects host arch ($hostCanonArch) when omitted"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "arm64") -eq "aarch64") "Resolve-BloodCanonicalArch maps arm64 -> aarch64"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "x64") -eq "x86_64") "Resolve-BloodCanonicalArch maps x64 -> x86_64"
+
+    # Visual Studio 2026 ("18") toolchain discovery regression tests (#144)
+    $prevProcArch = $env:PROCESSOR_ARCHITECTURE
+    $prevProcArchW64 = $env:PROCESSOR_ARCHITEW6432
+    try {
+        $env:PROCESSOR_ARCHITECTURE = "AMD64"
+        $env:PROCESSOR_ARCHITEW6432 = ""
+        $x64LlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs18X64Comm = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin"
+        $vs18X64Ins  = "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\Llvm\x64\bin"
+        $vs26X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs22X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+        $idx18 = [Array]::IndexOf($x64LlvmDirs, $vs18X64Bt86)
+        $idx26 = [Array]::IndexOf($x64LlvmDirs, $vs26X64Bt86)
+        $idx22 = [Array]::IndexOf($x64LlvmDirs, $vs22X64Bt86)
+        Assert-True (($x64LlvmDirs -contains $vs18X64Comm) -and ($x64LlvmDirs -contains $vs18X64Ins) -and ($idx18 -ge 0) -and ($idx18 -lt $idx26) -and ($idx26 -lt $idx22)) "Get-BloodStandardLlvmDirs (x64) probes Visual Studio 18 before 2026 and 2022"
+
+        $env:PROCESSOR_ARCHITECTURE = "ARM64"
+        $armLlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18ArmBt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\ARM64\bin"
+        Assert-True ($armLlvmDirs -contains $vs18ArmBt86) "Get-BloodStandardLlvmDirs (ARM64) probes Visual Studio 18 BuildTools ARM64 bin"
+    } finally {
+        $env:PROCESSOR_ARCHITECTURE = $prevProcArch
+        $env:PROCESSOR_ARCHITEW6432 = $prevProcArchW64
+    }
+    $vsMockPf64 = Join-Path $WorkDir "vs-mock-pf64"
+    $vsMockPf86 = Join-Path $WorkDir "vs-mock-pf86"
+    $vsMock18Bt = Join-Path $vsMockPf86 "Microsoft Visual Studio\18\BuildTools"
+    $vsMock22Cm = Join-Path $vsMockPf64 "Microsoft Visual Studio\2022\Community"
+    New-Item -ItemType Directory -Force -Path $vsMock18Bt, $vsMock22Cm | Out-Null
+    $vsFallback = @(Get-BloodVisualStudioFallbackRoots -ProgramFilesRoots @($vsMockPf64, $vsMockPf86, $vsMockPf86))
+    Assert-True ($vsFallback.Count -eq 2 -and $vsFallback[0] -eq $vsMock18Bt -and $vsFallback[1] -eq $vsMock22Cm) "Get-BloodVisualStudioFallbackRoots orders Visual Studio 18 (x86 BuildTools) ahead of 2022 (Program Files) without duplicates"
 
     # Verify install.ps1 and uninstall.ps1 NEVER call [Environment]::SetEnvironmentVariable via PowerShell AST
     $instTokens = $null; $instErrs = $null
@@ -1202,6 +1280,10 @@ try {
     )
     if ($v1Run.ExitCode -ne 0) { Write-Host "V1 STDOUT: $($v1Run.Stdout)"; Write-Host "V1 STDERR: $($v1Run.Stderr)" }
     Assert-True ($v1Run.ExitCode -eq 0) "Clean v1 install into bracketed/spaced/Unicode root exits 0"
+    $v1NormOut = ConvertTo-NormalizedProcessOutput $v1Run.Stdout
+    $v1HasRefresh = ($v1NormOut -match '\$env:Path = ''[^'']*install \[live\] [^'']*\\bin;'' \+ \$env:Path')
+    if (-not $v1HasRefresh) { Write-Host "V1 STDOUT: $($v1Run.Stdout)" }
+    Assert-True $v1HasRefresh "Clean v1 install prints current-session PATH refresh command"
     $liveBlood = Join-Path $installRoot "bin\blood.exe"
     $liveLegacy = Join-Path $installRoot "bin\legacy.exe"
     $currentPtr = Join-Path $installRoot "share\blood\std-store.current"
