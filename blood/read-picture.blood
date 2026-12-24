@@ -68,6 +68,31 @@ priv fn rp_counts(counts: Map<str,u64>) -> str {
     out
 }
 
+// A name as the picture holds it: as the file does, or, for one longer than
+// the readers make, a key of its length and its ends.
+priv fn rp_drawn(move name: str) -> str {
+    if name.len() <= 2049 { return name }
+    let units: u64 = 0
+    let count: u64 = 0
+    for c in name.chars() { units += if c > 65535 { 2 } else { 1 }; count += 1 }
+    if units <= 2049 { return name }
+    let head = ""
+    let tail = ""
+    let i: u64 = 0
+    for c in name.chars() {
+        if i < 64 { head.push(std.text.from_scalar(c)) }
+        if i+64 >= count { tail.push(std.text.from_scalar(c)) }
+        i += 1
+    }
+    "\x01$units\x01${author_key(head)}\x01${author_key(tail)}"
+}
+
+priv fn rp_name(item: std.json.DocNode, key: str, fallback: str) -> str {
+    let .Some(value) = item.get(key) else { return fallback.clone() }
+    let raw = standard_raw(value)
+    if raw.len() <= 2051 { raw } else { std.json.encode(rp_drawn(cad_str(item,key))) }
+}
+
 priv fn rp_raw(item: std.json.DocNode, key: str, fallback: str = "null") -> str {
     if item.get(key) is .Some(value) { return standard_raw(value) }
     fallback.clone()
@@ -81,6 +106,35 @@ priv fn rp_fields(item: std.json.DocNode, keys: [str]) -> str {
     out
 }
 
+// The bulges and widths of a run of points with one for each side. A list of
+// another length is read as none, and a width below 0 as 0.
+priv fn rp_sides(item: std.json.DocNode, closed: bool) -> str {
+    let points = cad_count(item,"points")
+    let count = if closed { points } else if points > 0 { points-1 } else { 0u64 }
+    let out = ""
+    if item.get("bulges") is .Some(list) {
+        if count > 0 && list.len() == count { out.push(",\"bulges\":${standard_raw(list)}") }
+    }
+    if item.get("widths") is .Some(list) {
+        if count > 0 && list.len() == count {
+            let below = false
+            let pairs: Vec<str> = []
+            let scan = list.elems()
+            while scan.next(list) is .Some(v) {
+                let pair = cad_pair(v)
+                if pair.x < 0.0 || pair.y < 0.0 { below = true }
+                pairs.push(rp_pair(GeoPoint { x: pair.x.max(0.0),y: pair.y.max(0.0) }))
+            }
+            out.push(",\"widths\":${if below { rp_array(pairs) } else { standard_raw(list) }}")
+            return out
+        }
+    }
+    if item.get("width") is .Some(width) {
+        if count > 0 && (width.as_f64() ?? 0.0) >= 0.0 { out.push(",\"width\":${standard_raw(width)}") }
+    }
+    out
+}
+
 priv fn rp_pair(p: GeoPoint) -> str { "[${model_number(p.x)},${model_number(p.y)}]" }
 
 priv fn rp_rgb(rgb: u64) -> str { "[${(rgb >> 16) & 255},${(rgb >> 8) & 255},${rgb & 255}]" }
@@ -88,15 +142,15 @@ priv fn rp_rgb(rgb: u64) -> str { "[${(rgb >> 16) & 255},${(rgb >> 8) & 255},${r
 priv fn rp_color(e: std.json.DocNode) -> str {
     if e.get("trueColor") is .Some(c) { return ",\"color\":${rp_rgb(c.as_u64() ?? 0)}" }
     let .Some(c) = e.get("color") else { return "" }
-    let index = c.as_u64() ?? 256
-    if index == 0 { return ",\"color\":\"ByBlock\"" }
-    if index >= 256 { return "" }
-    ",\"color\":$index"
+    let index = c.as_f64() ?? 256.0
+    if index == 0.0 { return ",\"color\":\"ByBlock\"" }
+    if index == 256.0 { return "" }
+    ",\"color\":${model_number(index)}"
 }
 
 priv fn rp_pen(e: std.json.DocNode, id: str, insert: bool = false, ink: str = "") -> str {
     let color = if ink.is_empty() { rp_color(e) } else { ink.clone() }
-    let out = ",\"layer\":${rp_raw(e,"layer","\"0\"")}$color"
+    let out = ",\"layer\":${rp_name(e,"layer","\"0\"")}$color"
     if !id.is_empty() { out.push(",\"id\":\"$id\"") }
     rp_line_pen(e,insert,out)
 }
@@ -110,7 +164,8 @@ priv fn rp_line_pen(e: std.json.DocNode,insert: bool,move out: str) -> str {
         }
     }
     if insert { return out }
-    out.push(rp_fields(e,["linetype","linetypeScale"]))
+    if e.get("linetype").is_some() { out.push(",\"linetype\":${rp_name(e,"linetype","")}") }
+    out.push(rp_fields(e,["linetypeScale"]))
     let weight = cad_num(e,"lineweight",-1.0)
     if weight >= 0.0 { out.push(",\"lineweight\":${model_number(weight/100.0)}") }
     if weight == -2.0 { out.push(",\"lineweight\":\"ByBlock\"") }
@@ -123,7 +178,7 @@ priv fn rp_block(b: ReadBuild, e: std.json.DocNode) -> str {
     let key = author_key(name)
     let handle = dx_key(dx_handle(cad_str(e,"blockHandle")))
     if b.handles.get_cloned(handle) is .Some((original,drawn)) && original == key { return drawn.clone() }
-    b.blocks.get_cloned(key) ?? name.clone()
+    b.blocks.get_cloned(key) ?? rp_drawn(name)
 }
 
 priv fn rp_order(list: std.json.DocNode, order: std.json.DocNode) -> Vec<u64> {
@@ -249,6 +304,7 @@ priv fn rp_build(root: std.json.DocNode, given: std.json.DocNode, pages: std.jso
     while it.next(list) is .Some(block) {
         let name = cad_str(block,"name")
         let key = author_key(name)
+        name = rp_drawn(name)
         let h = dx_handle(cad_str(block,"handle"))
         if b.blocks.contains(key) { name.push("\x01"); name.push(if h.is_empty() { "${b.names.len()}" } else { h.clone() }) }
         // Of two records of one name and one handle the first is the block, and
