@@ -5,8 +5,8 @@ has the rules that hold for every change. Paths are from `blood/`.
 
 ## Clean-room rules for DWG
 
-These rules apply to `dwg*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `rewrite-dwg*.blood`,
-`object-read*.blood`, `read-container*.blood`, their callers, documentation and tests.
+These rules apply to `dwg*.blood`, `object-read*.blood`, `read-container*.blood`, their callers,
+documentation and tests.
 
 - Use the ODA's published _Open Design Specification for .dwg files_, the DXF Reference and independent
   experiments with drawings created for that purpose. Use the published MS-CFB and MS-OLEDS

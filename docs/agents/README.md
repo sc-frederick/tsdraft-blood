@@ -16,7 +16,7 @@ All paths are from `blood/`. `scene*.blood` means every file whose name starts s
 | The text and dimension warnings, callouts and the checks of intent | `inspect*.blood`, `callouts*.blood`, `intent*.blood` | [checks.md](checks.md) |
 | A standard, and what the builder and `lint` do under one | `standard*.blood`, `builder-standard*.blood`, `lint-standard*.blood` | [standard.md](standard.md) |
 | Any walk of a drawing, which must stay bounded, and data of the wrong shape | `lint*.blood`, `model-schema.blood`, `scene-boxes.blood` | [bounded.md](bounded.md) |
-| The readers | `import-dxf*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `read-part*.blood` | [reading.md](reading.md) |
+| The readers | `import-dxf*.blood`, `dwg-read*.blood`, `dwg-decode.blood`, `read-part*.blood` | [reading.md](reading.md) |
 | The DWG writer and the editors | `dwg*.blood`, `dxf-edit*.blood`, `edit-additions*.blood` | [reading.md](reading.md#clean-room-rules-for-dwg) |
 | Images, PDF underlays, hatches, gradients, wipeouts and masks | `raster.blood`, `scene-hatch.blood`, `scene-gradient.blood`, `scene-figures.blood` | [images-fills.md](images-fills.md) |
 | The plot to PDF and the TrueType reader | `plot*.blood`, `page*.blood`, `pdf.blood`, `truetype*.blood` | [pdf.md](pdf.md) |
