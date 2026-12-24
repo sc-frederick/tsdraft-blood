@@ -40,6 +40,31 @@ be done well in Blood, say so with the evidence.
   Look for ways to cut that: short imports, plain numbers for optional fields if Blood allows it,
   helpers for common shapes. An error in a drawing should name the file and line.
 
+## The agent loop (added after the first hour)
+
+The command no longer copies the npm command. Drawing output stays identical to 0.9.1: JSON, DXF, DWG,
+SVG, PDF, and the rules and words of a refusal. How an agent works with the command is ours to redesign.
+
+Compiling is the slow step and running is nearly free, so:
+
+1. **Compile while the agent thinks.** A background session watches a drawing's sources and compiles on
+   save. `tsdraft render` uses that result, or waits for the one in progress. An agent shouldn't have to
+   manage the session, and every command still works without one. It never answers from old sources.
+2. **Report what changed.** A render compares itself with the last one of that drawing. It says per sheet
+   what was added, removed, moved or reworded, which problems are new or fixed, and that the other sheets
+   are unchanged, with a before-and-after picture of just the changed area. The full report is there when
+   asked for. A first render has nothing to compare with and says so.
+
+A session listens only to its own user on this machine, runs only drawings that user has named, keeps
+the checks on what a drawing may do, and ends by itself when idle. It leaves no process behind.
+
+Later, if 1 and 2 work: named dimensions that change without compiling, asking which line drew a point
+on a sheet, and one answer with compile errors, refusals and warnings together. Don't start these yet.
+
+Track 5 owns the design and writes it in `blood/AGENT-LOOP.md`. Track 6 teaches it. A `cli/test` case
+that only fixes npm's flags, layout or wording may go in `DROPPED.md`, naming what replaces it. Cases about
+safety, lost work, broken files or drawing output still get ported.
+
 ## Tracks
 
 | Track | Owns |
