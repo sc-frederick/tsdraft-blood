@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { createRequire } from "node:module";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
+import { decompress } from "../src/read/dwg/lz77.ts";
 import { addonEngine } from "./addon.mjs";
 import { addonName } from "./build-addon.mjs";
 import { symbols } from "./engine.mjs";
@@ -55,7 +56,7 @@ for (let round = 1; round <= 20; round++) {
   const shared = new Uint8Array(new SharedArrayBuffer(size));
   shared.set(page);
   assert.deepEqual(engine.compressPage(shared), encoded);
-  assert.deepEqual(engine.decompressPage(encoded, size), page);
+  assert.deepEqual(decompress(encoded, size).data, page);
   assert.deepEqual(encoded, saved);
 }
 

@@ -62,7 +62,6 @@ import { checkLintContext } from "./check-lint-context.mjs";
 import { checkLint } from "./check-lint.mjs";
 import { checkModel } from "./check-model.mjs";
 import { checkMeasure } from "./check-measure.mjs";
-import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkParagraphs } from "./check-paragraphs.mjs";
 import { checkPath } from "./check-path.mjs";
@@ -196,7 +195,6 @@ for (const engine of engines) {
   checkModel(engine);
   checkLint(engine);
   checkMeasure(engine);
-  checkDecode(engine);
   checkPath(engine);
   checkPDF(engine);
   checkTold(engine);
