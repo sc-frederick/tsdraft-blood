@@ -1,6 +1,8 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { readDWGDocument } from "../src/read/dwg/reader.ts";
+import { toDXFR2018 } from "../src/dxf-r2018.ts";
+import { DrawingError } from "../src/lint.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { inOneRun } from "./dwg-snapshot.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
@@ -325,7 +327,18 @@ export function createAdapters(call) {
       if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : tsdraft.toDXF(drawing, options);
+      if (version === "R12") return r12(drawing);
+
+      if (version !== "R2018") return tsdraft.toDXF(drawing, options);
+
+      // As `toDXF` in src/dxf.ts, but Blood finds a plain drawing's errors.
+      const errors = validation
+        .lint(drawing, options)
+        .filter((d) => d.severity === "error" || d.rule === "check-capped");
+
+      if (errors.length > 0) throw new DrawingError(errors);
+
+      return toDXFR2018(drawing);
     },
     toPDF(drawing, options = {}) {
       return output("pdf", drawing, options) ?? plotSheets(drawing, options);

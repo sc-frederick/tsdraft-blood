@@ -369,7 +369,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "object_read",
     "quick",
     "handles",
-    "dxf_r2018",
     "dxf_read",
     "sections",
     "container",
