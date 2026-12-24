@@ -51,18 +51,194 @@ priv fn pv_copy(r:std.json.DocNode,x:LeIndex,at:LeLocation,h:str,s:std.json.DocN
     v.spaces[idx].more.push(PvMore { source:h.clone(),entity:patch.apply(moved.root()),scale:t.scale })
 }
 
-priv struct PvLibrary {
-    name:str
-    wanted:std.BTreeSet<str> = std.BTreeSet.new()
-    seen:std.BTreeSet<str> = std.BTreeSet.new()
-    entries:Vec<(str,str)> = []
-    // Handles are assigned by table, while the edit lists marks per space.
-    order:Vec<(str,str)> = []
-    inserts:Vec<(u64,u64,str)> = []
-    offset:u64=0
-    pictures:Vec<(u64,u64,str)> = []
-    media:PvMedia = PvMedia {}
-    work:RwDxfWork=RwDxfWork { next:0 }
+// What a read tells of the file the additions go into. A handle it does not
+// state stands as unknown, and the dictionaries of styles and of images and PDF
+// pages stand for those of the file. readAdditionsFile of src/edit/added.ts is
+// the reference.
+priv const AD_UNKNOWN:u64 = 0xffffffffffffffff
+
+priv fn ad_read_file(r:std.json.DocNode,seed:u64) -> AdFile {
+    let f=AdFile { seed,model:AD_UNKNOWN,root:AD_UNKNOWN-1 }
+    let lists=[("LAYER","layers"),("LTYPE","linetypes"),("STYLE","textStyles"),("DIMSTYLE","dimensionStyles"),("BLOCK_RECORD","blocks"),("BLOCK_RECORD","xrefs")]
+    for name in ["LTYPE:bylayer","LTYPE:byblock","LTYPE:continuous","STYLE:standard","APPID:acad","VPORT:*active"] { f.records.insert(name.clone(),AD_UNKNOWN) }
+    // A DWG of tsdraft's with no dimension style holds no Standard one.
+    if cad_str(r,"fileFormat")!="dwg" { f.records.insert("DIMSTYLE:standard",AD_UNKNOWN) }
+    for (table,field) in lists {
+        let list=cad_field(r,field)
+        let it=list.elems()
+        while it.next(list) is .Some(n) {
+            if field=="blocks" && cad_bool(n,"anonymous") { continue }
+            f.records.insert("$table:${author_key(cad_str(n,"name"))}",ad_known(n))
+        }
+    }
+    for table in ["LAYER","LTYPE","STYLE","DIMSTYLE","APPID","BLOCK_RECORD","VPORT","VIEW","UCS"] { f.controls.insert(table.clone(),AD_UNKNOWN) }
+    let sheets=cad_field(r,"layouts")
+    let it=sheets.elems()
+    while it.next(sheets) is .Some(l) { f.layouts.insert(author_key(cad_str(l,"name")),AD_UNKNOWN) }
+    let root:Vec<(str,u64)> = []
+    let next=AD_UNKNOWN-2
+    for (label,field) in [("ACAD_MLEADERSTYLE","leaderStyles"),("ACAD_TABLESTYLE","tableStyles"),("ACAD_IMAGE_DICT","images"),("ACAD_PDFDEFINITIONS","underlays")] {
+        let list=cad_field(r,field)
+        if cad_count(r,field)==0 { continue }
+        let held:Vec<(str,u64)> = []
+        let each=list.elems()
+        while each.next(list) is .Some(n) { held.push((cad_str(n,"name"),ad_known(n))) }
+        root.push((label.clone(),next))
+        f.dictionaries.insert(next,move held)
+        next-=1
+    }
+    f.dictionaries.insert(f.root,move root)
+    f
+}
+
+priv fn ad_known(n:std.json.DocNode) -> u64 {
+    let h=ad_hex(cad_str(n,"handle"))
+    if h==0 { AD_UNKNOWN } else { h }
+}
+
+// A justified text as the copy stores it: where it starts, worked out from
+// the widths of its font.
+priv fn ad_started(e:std.json.DocNode) -> str {
+    let patch=PvPatch {}
+    if cad_str(e,"startFrom")=="widths" {
+        patch.text("startFrom","file")
+        patch.put("stored",standard_raw(cad_field(e,"at")))
+    }
+    if cad_str(e,"kind")=="insert" && e.get("attributes") is .Some(list) {
+        let tags:Vec<str> = []
+        let it=list.elems()
+        while it.next(list) is .Some(tag) { tags.push(ad_started(tag)) }
+        patch.put("attributes",dx_array(tags))
+    }
+    patch.apply(e)
+}
+
+priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) fails { DrawingError } {
+    let d=LeDrawing {}
+    let log=LeLog {}
+    let add=cad_field(a,"additions")
+    le_collect(cad_field(add,"model"),"",mut d)?
+    let layouts=cad_field(add,"layouts")
+    for m in ad_sheets(a) {
+        let cursor=m.cursor
+        let field=cursor.next(layouts) ?? fail drawing_error("Missing paper additions")
+        le_collect(field.value,m.key,mut d)?
+    }
+    if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
+    if log.errors!=0 && !v.live { fail drawing_error("Unresolved previous edit marks") }
+    let reuse:std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for item in d.items { if !item.handle.is_empty() { reuse.insert(item.id.ascii_lower_str(),ad_hex(item.handle)) } }
+    let why=if p.extra { le_plan_add(a,r,x,d)? } else { "" }
+    let plans:Vec<AdPlan> = []
+    if why.is_empty() {
+        pv_added(a,r,x,reuse,v,mut plans) catch { DrawingError { message, .. } => { why=message.clone() } }
+    }
+    if !why.is_empty() {
+        if !v.live { fail drawing_error(why) }
+        v.refused=true
+        return
+    }
+    v.going=move d.going
+    for plan in plans { pv_overlay(plan,cad_str(a,"name"),mut v)? }
+}
+
+priv fn pv_added(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,reuse:std.BTreeMap<str,u64>,v:PvPlan,mut out:Vec<AdPlan>) fails { DrawingError } {
+    let copies=DeCopyPlan { next:v.seed }
+    for (letter,n) in v.high.entries_cloned() { copies.high.insert(letter[1..letter.len()].clone(),n) }
+    let (spaces,_)=ad_spaces(a,r,x,cad_str(r,"fileFormat")=="dwg")?
+    let plan=ad_plan(move spaces,ad_read_file(r,v.seed),reuse,copies)?
+    plan.mark()?
+    out.push(move plan)
+}
+
+// The additions of a plan put into the preview: each entity in its space,
+// each definition the file lacks, and the record of the edit.
+priv fn pv_overlay(p:AdPlan,name:str,mut v:PvPlan) fails { DrawingError } {
+    let marks:std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for k in 0..p.marks.len() {
+        marks.insert(p.marks[k].handle,k)
+        v.record.push(pv_record(p.marks[k].id,dg_hex(p.marks[k].handle)))
+    }
+    let first:std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let reused:std.BTreeSet<u64> = std.BTreeSet.new()
+    for t in p.takes {
+        if !first.contains(t.handle) { first.insert(t.handle,t.space) }
+        if t.reused && p.ids.contains(t.handle) { let _=reused.insert(t.handle) }
+    }
+    for s in 0..p.spaces.len() {
+        let space=p.spaces[s]
+        v.charge(space.geometry.len())?
+        let doc=read_json(space.geometry)?
+        let root=doc.root()
+        let model=cad_field(root,"model")
+        let rows:std.BTreeMap<u64,str> = std.BTreeMap.new()
+        for field in ["texts","inserts","dimensions"] {
+            let list=cad_field(cad_field(model,"census"),field)
+            let it=list.elems()
+            while it.next(list) is .Some(n) { rows.insert(ad_hex(cad_str(n,"handle")),space.in_file(n)) }
+        }
+        let i=v.space(space.layout)
+        let list=cad_field(model,"entities")
+        let it=list.elems()
+        while it.next(list) is .Some(e) {
+            let made=read_json(space.in_file(e))?
+            let started=read_json(ad_started(made.root()))?
+            let h=ad_hex(cad_str(started.root(),"handle"))
+            let patch=PvPatch {}
+            if marks.get_cloned(h) is .Some(k) {
+                let mark=DxJson {}
+                mark.text("format","1")
+                mark.text("name",name)
+                mark.text("id",p.marks[k].id)
+                mark.text("handle",dg_hex(h))
+                mark.text("hash",p.marks[k].hash)
+                patch.put("mark",mark.json())
+            }
+            let text=patch.apply(started.root())
+            let row=if rows.get_cloned(ad_hex(cad_str(e,"handle"))) is .Some(raw) {
+                let entry=read_json(raw)?
+                pv_census_item(entry.root(),text,false,1.0)?
+            } else { "" }
+            let reuse=reused.contains(h)
+            if reuse { v.spaces[i].reused.insert(dg_hex(h),v.spaces[i].more.len()) }
+            pv_use(started.root(),mut v)
+            v.spaces[i].more.push(PvMore { entity:move text,census:move row,reuse })
+        }
+        for field in ["layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","images","underlays","blocks"] {
+            let items=cad_field(root,field)
+            let each=items.elems()
+            while each.next(items) is .Some(n) {
+                let own=ad_hex(cad_str(n,"handle"))
+                let h=space.handles.get_cloned(own) ?? continue
+                // A definition two spaces need is the first's.
+                if (first.get_cloned(h) ?? continue)!=s { continue }
+                let made=read_json(space.in_file(n))?
+                let patch=PvPatch {}
+                if space.files.get_cloned(own) is .Some(label) { patch.text("name",label) }
+                let text=patch.apply(made.root())
+                if field=="blocks" {
+                    let entities=cad_field(made.root(),"entities")
+                    let inner=entities.elems()
+                    while inner.next(entities) is .Some(e) { pv_use(e,mut v) }
+                    v.made.push(move text)
+                    continue
+                }
+                let held=v.definitions.remove(field) ?? []
+                held.push(move text)
+                v.definitions.insert(field.clone(),move held)
+            }
+        }
+    }
+    v.seed=p.seed
+}
+
+// One more placement of an image or a PDF page.
+priv fn pv_use(e:std.json.DocNode,mut v:PvPlan) {
+    let kind=cad_str(e,"kind")
+    let h=le_handle(e,"definition")
+    if (kind!="image" && kind!="underlay") || h.is_empty() { return }
+    let count=v.uses.get_cloned("${kind}s/$h") ?? 0
+    v.uses.insert("${kind}s/$h",count+1)
 }
 
 priv fn pv_record(id:str,handle:str) -> str {
@@ -70,280 +246,4 @@ priv fn pv_record(id:str,handle:str) -> str {
     out.text("id",id)
     out.text("handle",handle)
     out.json()
-}
-
-priv fn pv_add_space(r:std.json.DocNode,x:LeIndex,defs:std.json.DocNode,list:std.json.DocNode,units:str,d:LeDrawing,mut lib:PvLibrary,mut v:PvPlan) fails { DrawingError } {
-    if list.len()==0 { return }
-    v.charge(r.raw_bytes().len()+defs.raw_bytes().len()+list.raw_bytes().len())?
-    let file=rw_dxf_draw(r,defs,units,list,mut lib.work)?
-    v.charge(file.len())?
-    let json=import_dxf_geometry(file)?
-    let read=read_json(json)?
-    let root=read.root()
-    let model=cad_field(root,"model")
-    let entities=cad_field(model,"entities")
-    if list.len()!=entities.len() { fail drawing_error("Incomplete addition geometry") }
-    pv_media_space(r,x,root,mut lib)?
-    let census=cad_field(model,"census")
-    let items:std.BTreeMap<str,str> = std.BTreeMap.new()
-    for field in ["texts","inserts","dimensions"] {
-        let records=cad_field(census,field)
-        let cursor=records.elems()
-        while cursor.next(records) is .Some(item) { items.insert(le_handle(item),standard_raw(item)) }
-    }
-    let pictures:std.BTreeMap<str,(u64,u64)> = std.BTreeMap.new()
-    let it=entities.elems()
-    while it.next(entities) is .Some(e) {
-        if lib.offset>=d.items.len() { fail drawing_error("Missing addition id") }
-        let item=d.items[lib.offset]
-        v.charge(lib.name.len()+e.raw_bytes().len()+128)?
-        lib.offset+=1
-        let reuse=!item.handle.is_empty()
-        let h=if reuse { item.handle.clone() } else { v.next()? }
-        let patch=PvPatch {}
-        patch.text("handle",h)
-        if cad_str(e,"style")==RW_DXF_STANDARD { patch.text("style","Standard") }
-        if item.kind=="multileader" && e.get("blockHandle").is_some() {
-            fail drawing_error("Unmapped block handle in added leader")
-        }
-        if item.kind=="multileader" && e.get("block") is .Some(b) {
-            let key="blocks/${author_key(cad_str(b,"name"))}"
-            if !lib.wanted.contains(key) { fail drawing_error("Leader needs the original block geometry") }
-        }
-        if item.kind=="multileader" || item.kind=="table" {
-            let field=if item.kind=="multileader" { "leaderStyles" } else { "tableStyles" }
-            let key="$field/${author_key(cad_str(e,"style"))}"
-            if lib.media.styles.contains(key) {
-                let n=lib.media.pending.len()
-                lib.media.pending[n-1].placements.push((LE_GLOBAL,0,move key))
-            }
-        }
-        if cad_str(e,"startFrom")=="widths" {
-            patch.text("startFrom","file")
-            patch.put("stored",standard_raw(cad_field(e,"at")))
-        }
-        if item.kind=="insert" {
-            let name=author_key(cad_str(e,"block"))
-            if x.names.get_cloned("blocks/$name") is .Some(pos) {
-                let existing=le_node(cad_field(r,"blocks"),pos)?
-                if cad_str(existing,"name").starts_with("*") || existing.get("handle").is_none() {
-                    fail drawing_error("Unsupported insertion block")
-                }
-                if e.get("blockHandle").is_some() { patch.text("blockHandle",cad_str(existing,"handle")) }
-            } else {
-                if !lib.wanted.contains("blocks/$name") { fail drawing_error("Missing insertion block") }
-                let space=v.space(item.space)
-                lib.inserts.push((space,v.spaces[space].more.len(),"@blocks/${cad_str(e,"block")}"))
-            }
-            if e.get("attributes") is .Some(attrs) {
-                let attrsOut:Vec<str> = []
-                let each=attrs.elems()
-                while each.next(attrs) is .Some(attr) {
-                    let updated=PvPatch {}
-                    if attr.get("handle").is_none() { fail drawing_error("Unnumbered attribute") }
-                    updated.text("handle",v.next()?)
-                    if cad_str(attr,"startFrom")=="widths" {
-                        updated.text("startFrom","file")
-                        updated.put("stored",standard_raw(cad_field(attr,"at")))
-                    }
-                    attrsOut.push(updated.apply(attr))
-                }
-                if !attrsOut.is_empty() { let _=v.next()? }
-                patch.put("attributes",dx_array(attrsOut))
-            }
-        }
-        let mark=DxJson {}
-        mark.text("format","1")
-        mark.text("name",lib.name)
-        mark.text("id",item.id)
-        mark.text("handle",h)
-        mark.text("hash",rw_dxf_hash(e)?)
-        patch.put("mark",mark.json())
-        let text=patch.apply(e)
-        let row=if items.get_cloned(le_handle(e)) is .Some(raw) {
-            let entry=read_json(raw)?
-            pv_census_item(entry.root(),text,false,1.0)?
-        } else { "" }
-        let i=v.space(item.space)
-        if le_dimension(item.kind) || item.kind=="table" {
-            let block=le_handle(e,"blockHandle")
-            if block.is_empty() || pictures.contains(block) { fail drawing_error("Ambiguous addition picture") }
-            pictures.insert(move block,(i,v.spaces[i].more.len()))
-        }
-        if item.kind=="image" || item.kind=="underlay" {
-            let n=lib.media.pending.len()
-            if n==0 || cad_count(root,"${item.kind}s")==0 { fail drawing_error("Missing media definitions") }
-            lib.media.pending[n-1].placements.push((i,v.spaces[i].more.len(),le_handle(e,"definition")))
-        }
-        if reuse { v.spaces[i].reused.insert(h.clone(),v.spaces[i].more.len()) }
-        lib.order.push((item.id.clone(),h.clone()))
-        v.spaces[i].more.push(PvMore { entity:move text,census:move row,reuse })
-    }
-    let blocks=cad_field(root,"blocks")
-    let each=blocks.elems()
-    let named:Vec<str> = []
-    while each.next(blocks) is .Some(b) {
-        let name=cad_str(b,"name")
-        if !cad_bool(b,"anonymous") {
-            let key="blocks/${author_key(name)}"
-            if x.names.contains(key) {
-                if lib.wanted.contains(key) { fail drawing_error("Conflicting block definition") }
-                continue
-            }
-            if !lib.wanted.contains(key) && !lint_has(["_Open","_Dot","_None","_ArchTick"],name) {
-                fail drawing_error("Unknown dependent block")
-            }
-            let _=lib.wanted.insert(key.clone())
-            if !lib.seen.insert(move key) { continue }
-            if cad_count(b,"other")>0 || b.get("drawOrder").is_some() {
-                fail drawing_error("Incomplete dependent block")
-            }
-            named.push("@blocks/$name")
-            lib.pictures.push((LE_GLOBAL,0,standard_raw(b)))
-            continue
-        }
-        let (space,slot)=pictures.remove(le_handle(b)) ?? fail drawing_error("Unsupported new block")
-        if !(name.starts_with("*D") || name.starts_with("*T")) || cad_count(b,"other")>0 || cad_count(b,"attributeDefinitions")>0 {
-            fail drawing_error("Incomplete addition picture")
-        }
-        lib.pictures.push((space,slot,standard_raw(b)))
-    }
-    if pictures.len()>0 { fail drawing_error("Missing addition picture") }
-    for field in ["layers","linetypes","textStyles","dimensionStyles"] {
-        let records=cad_field(root,field)
-        let cursor=records.elems()
-        while cursor.next(records) is .Some(record) {
-            let key="$field/${author_key(cad_str(record,"name"))}"
-            if field=="dimensionStyles" && key=="dimensionStyles/standard" && !x.names.contains(key) &&
-                cad_count(root,field)>1 {
-                let _=lib.wanted.insert(key.clone())
-            }
-            if !lib.wanted.contains(key) || !lib.seen.insert(key.clone()) { continue }
-            lib.entries.push((field.clone(),standard_raw(record)))
-            lib.order.push(("@$field/${cad_str(record,"name")}",""))
-        }
-    }
-    for id in named { lib.order.push((id.clone(),"")) }
-    // A definition that nothing uses is left out of the file. One in use has to be there.
-    let used=list.elems()
-    while used.next(list) is .Some(e) {
-        for (field,name) in [("layers","layer"),("linetypes","linetype"),(pv_styles(cad_str(e,"kind")),"style"),("blocks","block")] {
-            let key="$field/${author_key(cad_str(e,name))}"
-            if lib.wanted.contains(key) && !lib.seen.contains(key) { fail drawing_error("Incomplete definition transfer") }
-        }
-    }
-}
-
-priv fn pv_styles(kind:str) -> str {
-    if kind.ends_with("-dimension") { return "dimensionStyles" }
-    match kind { "multileader" | "leader" => "leaderStyles", "table" => "tableStyles", _ => "textStyles" }
-}
-
-priv fn pv_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut v:PvPlan) fails { DrawingError } {
-    let d=LeDrawing {}
-    let log=LeLog {}
-    let add=cad_field(a,"additions")
-    let defs=cad_field(add,"definitions")
-    let model=cad_field(add,"model")
-    let layouts=cad_field(add,"layouts")
-    let members=edit_members(layouts)
-    le_collect(model,"",mut d)?
-    for m in members {
-        let cursor=m.cursor
-        let field=cursor.next(layouts) ?? fail drawing_error("Missing paper additions")
-        le_collect(field.value,m.key,mut d)?
-    }
-    if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
-    if log.errors!=0 && !v.live { fail drawing_error("Unresolved previous edit marks") }
-    if !p.extra { v.going=move d.going; return }
-    // Composite definitions use the same per-space model and semantic
-    // checks as the writer, including the file's placement styles.
-    let composite=cad_count(defs,"dimensionStyles")+cad_count(defs,"leaderStyles")+
-        cad_count(defs,"tableStyles")+cad_count(defs,"blocks")>0
-    let why=if composite && !v.live { le_add_shape(d,defs)? } else { le_plan_add(a,r,x,d)? }
-    if why.is_empty() { why=d.invalid.clone() }
-    if !why.is_empty() {
-        if !v.live { fail drawing_error(why) }
-        v.refused=true
-        return
-    }
-    if composite && !v.font_error && !v.live { rw_check_fonts(r,defs,d)? }
-    let lib=PvLibrary { name:cad_str(a,"name") }
-    // Keep the original handle only for an in-place replacement. Extra
-    // records such as owned blocks need a separate numbering pass.
-    for item in d.items {
-        if !le_dimension(item.kind) && !lint_has(["line","arc","circle","polyline","text","mtext","point","solid","ellipse","spline","insert","image","underlay","hatch","wipeout","multileader","table"],item.kind) {
-            fail drawing_error("Unsupported addition kind")
-        }
-    }
-    for field in ["layers","linetypes","textStyles","dimensionStyles","leaderStyles","tableStyles","blocks"] {
-        let list=cad_field(defs,field)
-        let it=list.elems()
-        while it.next(list) is .Some(item) {
-            let key="$field/${author_key(cad_str(item,"name"))}"
-            if x.names.contains(key) {
-                if composite { fail drawing_error("Conflicting addition definition") }
-            } else if !lib.wanted.insert(move key) { fail drawing_error("Duplicate addition definition") }
-        }
-    }
-    let units=match cad_num(cad_field(r,"header"),"insunits").to_u64() {
-        1=>"in",2=>"ft",4=>"mm",5=>"cm",6=>"m",_=>cad_str(a,"units","in")
-    }
-    pv_add_space(r,x,defs,model,units,d,mut lib,mut v)?
-    for m in members {
-        let cursor=m.cursor
-        let field=cursor.next(layouts) ?? fail drawing_error("Missing layout additions")
-        if field.value.len()==0 { continue }
-        let pos=x.names.get_cloned("layouts/${author_key(m.key)}") ?? fail drawing_error("Unknown addition layout")
-        let layout=le_node(cad_field(r,"layouts"),pos)?
-        let paper=if cad_num(layout,"paperUnits")==1.0 { "mm" } else { "in" }
-        pv_add_space(r,x,defs,field.value,paper,d,mut lib,mut v)?
-    }
-    v.going=move d.going
-    if lib.offset!=d.items.len() { fail drawing_error("Incomplete definition transfer") }
-    // The record order is all main entities, then their anonymous
-    // pictures across the spaces, then tables and dictionary objects.
-    let zero=GeoPoint { x:0.0,y:0.0 }
-    let identity=RwDxfTransform { about:zero,by:zero,scale:1.0,degrees:0.0 }
-    let handles:std.BTreeMap<str,str> = std.BTreeMap.new()
-    for (space,slot,raw) in lib.pictures {
-        let doc=read_json(raw)?
-        let patch=PvPatch {}
-        if space==LE_GLOBAL {
-            handles.insert("@blocks/${cad_str(doc.root(),"name")}",cad_hex(v.seed))
-            pv_picture(r,x,doc.root(),identity,mut patch,mut v,true,true)?
-            continue
-        }
-        pv_picture(r,x,doc.root(),identity,mut patch,mut v,true)?
-        let entity=read_json(v.spaces[space].more[slot].entity)?
-        let placed=patch.apply(entity.root())
-        v.spaces[space].more[slot].entity=move placed
-    }
-    // New block records are numbered after the additions that use them.
-    for (space,slot,key) in lib.inserts {
-        let h=handles.get_cloned(key) ?? fail drawing_error("Unallocated insertion block")
-        let entity=read_json(v.spaces[space].more[slot].entity)?
-        let patch=PvPatch {}
-        patch.text("blockHandle",h)
-        let placed=patch.apply(entity.root())
-        v.spaces[space].more[slot].entity=move placed
-    }
-    for key in ["layers","linetypes","textStyles","dimensionStyles"] {
-        let list:Vec<str> = []
-        for (field,raw) in lib.entries {
-            if field!=key { continue }
-            let doc=read_json(raw)?
-            let h=v.next()?
-            let patch=PvPatch {}
-            patch.text("handle",h)
-            list.push(patch.apply(doc.root()))
-            handles.insert("@$field/${cad_str(doc.root(),"name")}",move h)
-        }
-        v.definitions.insert(key.clone(),move list)
-    }
-    pv_media_finish(mut lib.media,mut v)?
-    for (id,h) in lib.order {
-        let handle=if h.is_empty() { handles.get_cloned(id) ?? fail drawing_error("Unallocated definition") } else { h.clone() }
-        v.record.push(pv_record(id,handle))
-    }
 }
