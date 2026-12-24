@@ -79,6 +79,20 @@ Steps inside TypeScript that have no call in Blood, but whose results are replay
 `arcPoint`, `costOf`, `dxfEditor.links`, `dxfEditor.records`, `fieldReachOf`, `leaderCount`,
 `replacement` and `sideArc`. `activeView`, `partFilter`, `plotGrays` and `readDXFDocument` are tested by hand.
 
+Random files and edits, answered by both libraries, show these differences that stay:
+
+- An edit that catches the refusal of `row` or `revision_row` and carries on: TypeScript keeps the copies drawn
+  before the refusal and refuses the row a second time. Blood leaves the edit as it was.
+- Two layers in a DWG whose names differ only by the Greek final sigma, `ΟΔΟΣ` and `οδοσ`: TypeScript writes both,
+  which AutoCAD takes as one. Blood takes them as one.
+- Pictures of damaged files: a coordinate that is not a finite number, a stretched circle whose first turn is
+  written `-90` or `90`, and a point drawn at no size.
+- Edits of damaged DWG files, 5 of 12,620: which of two problems is named first, and a copy in a file with two
+  layouts of one name.
+- Names in damaged files: a `\U+` escape in a layout's name, and bytes that are no text in the name of a block.
+- A read of more than 64 MiB as JSON is refused. TypeScript has no such limit in memory.
+- Letters added in Unicode 16 and 17 may match in one library and not in the other, by the table each holds.
+
 ## 4 builder
 
 ## 5 command

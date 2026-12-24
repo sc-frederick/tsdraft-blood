@@ -53,7 +53,7 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
     // still rejects every number at or above 1e100, including the label height.
     let probe = s.lint_dimension && value.len() <= 4100 && note.width == 0.0 &&
         note.columns == 0 && note.flags == 1 && note.height <= 1e120
-    if value.len() > 1000000 || note.width >= 1e100 || (note.height >= 1e100 && !probe) { fail drawing_error("Paragraph exceeds native layout limits") }
+    if note.width >= 1e100 || (note.height >= 1e100 && !probe) { fail drawing_error("Paragraph exceeds native layout limits") }
     let breaks = allow_file_breaks && cad_plain_file_breaks(value)
     let text = std.bytes.Bytes.with_capacity(2*value.len())
     for c in value.chars() {
@@ -61,37 +61,15 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
         if !allow_file_breaks && !s.loose && (c > 65535 || (c < 32 && c != '\t' && !line_break)) { fail drawing_error("Invalid paragraph character") }
         cad_push_unit(mut text,c)
     }
-    let angles: Vec<f64> = []
-    let pos: u64 = 0
-    loop {
-        let i = value.find_from("\\Q", pos) ?? break
-        pos = i + 2
-        let stop = pos
-        while stop < value.len() && stop < pos + 32 {
-            let b = value.byte(stop)
-            if b == ';' {
-                let a = std.num.parse_f64(value[pos..stop]) ?? 0.0
-                if a.abs() <= 85.0 && !angles.contains(a) { angles.push(a) }
-                break
-            }
-            if !std.text.is_ascii_digit(b) && b != '.' && b != '-' { break }
-            stop += 1
-        }
-        if angles.len() > 64 { fail drawing_error("Too many paragraph angles") }
-    }
-    let data = std.bytes.Bytes.with_capacity(168+8*note.heights.len()+16*angles.len()+metrics.len+text.len())
+    let data = std.bytes.Bytes.with_capacity(168+8*note.heights.len()+metrics.len+text.len())
     let slant = cad_round(s.slant)
     let supplied = metrics.len == TEXT_FACE+LAY_FACE_SIZE
     let flags = if supplied { note.flags.to_u32() | LAY_SUPPLIED } else { note.flags.to_u32() }
     for v in [0.0f64, flags.to_f64(), s.font.to_f64(), note.align.to_f64(), note.down.to_f64(),
         cad_round(note.height), cad_round(s.width), slant, js_tan(slant * std.f64.PI / 180.0), cad_round(note.width),
-        cad_round(note.spacing), note.columns.to_f64(), note.gutter, note.heights.len().to_f64(), angles.len().to_f64(),
+        cad_round(note.spacing), note.columns.to_f64(), note.gutter, note.heights.len().to_f64(), 0.0,
         22.0, 0.0, 0.0, 1.0, 0.0, (text.len()/2).to_f64()] { data.push_u64_le(v.to_bits()) }
     for h in note.heights { data.push_u64_le(h.to_bits()) }
-    for a in angles {
-        data.push_u64_le(a.to_bits())
-        data.push_u64_le(js_tan(a * std.f64.PI / 180.0).to_bits())
-    }
     if supplied { data.push_bytes(metrics[TEXT_FACE..metrics.len]) }
     data.push_bytes(text)
     let capacity: u64 = 8192 + 16 * value.len()
@@ -99,7 +77,7 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
     let size = lay_run(data, mut out.slice_mut(0, capacity)) ?? 0
     if size == 8 {
         capacity = lay_number(out, 0).to_u64()
-        if capacity > 64000000 || capacity < 8 { fail drawing_error("Paragraph layout limit exceeded") }
+        if capacity > 1073741824 || capacity < 8 { fail drawing_error("Paragraph layout limit exceeded") }
         out = std.bytes.Bytes.zeroed(capacity)
         size = lay_run(data, mut out.slice_mut(0, capacity)) ?? 0
     }
@@ -170,13 +148,8 @@ priv fn cad_mask(e: std.json.DocNode, loose: bool = false) -> (u8, f64) fails { 
     (color.to_u8(), offset)
 }
 
-priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: GeoBox) fails { DrawingError } {
-    let i = cad_style(p, cad_str(e, "style", "Standard"))?
-    let at = cad_point(e, "at")
-    let dir = cad_turn(cad_num(e, "rotation"))
-    let turned = dir.x != 1.0 || dir.y != 0.0
-    let value = cad_str(e, "value")
-    let (color, offset) = cad_mask(e)?
+/// The size, place and columns of a paragraph, as the writers round them.
+priv fn cad_note(e: std.json.DocNode) -> CadNote from {} fails { DrawingError } {
     let exactly = cad_str(e, "lineSpacingStyle") == "exactly"
     let note = CadNote { height: cad_num(e, "height"), width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0),
         flags: cad_flag(exactly, 4), align: match cad_str(e, "align", "left") {
@@ -203,19 +176,57 @@ priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: 
         if note.heights.is_empty() || note.gutter < 0.0 || note.gutter >= 1e100 { fail drawing_error("Invalid paragraph column dimensions") }
         for h in note.heights { if h < 0.0 || h >= 1e100 { fail drawing_error("Invalid column height") } }
     }
+    move note
+}
+
+/// A paragraph's columns as a file holds them.
+priv struct CadColumns {
+    /// A count was given. Without one there are as many as the text took.
+    priv fixed: bool,
+    priv count: u64,
+    priv width: f64,
+    priv gutter: f64,
+    priv height: f64,
+    /// Columns that are all one height and grow in number.
+    priv auto: bool,
+    /// The height of each, for columns with one of their own.
+    priv heights: Vec<f64>,
+    priv total: f64,
+    priv tallest: f64,
+}
+
+priv fn cad_columns(note: CadNote, l: CadLayout) -> CadColumns from {} {
+    let fixed = note.flags & 32 != 0
+    let repeat = note.flags & 64 != 0
+    let count = if fixed { note.columns } else { std.num.max(1u64, l.count) }
+    let width = cad_round(note.width)
+    let heights: Vec<f64> = []
+    if !repeat { for k in 0..count { heights.push(note.heights.get_cloned(k) ?? 0.0) } }
+    CadColumns { fixed, count, width, gutter: note.gutter, height: note.heights[0], auto: repeat && !fixed, heights: move heights,
+        total: cad_round(count.to_f64()*width + (count-1).to_f64()*note.gutter), tallest: cad_readable(l.tallest) }
+}
+
+priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: GeoBox) fails { DrawingError } {
+    let i = cad_style(p, cad_str(e, "style", "Standard"))?
+    let at = cad_point(e, "at")
+    let dir = cad_turn(cad_num(e, "rotation"))
+    let turned = dir.x != 1.0 || dir.y != 0.0
+    let value = cad_str(e, "value")
+    let (color, offset) = cad_mask(e)?
+    let exactly = cad_str(e, "lineSpacingStyle") == "exactly"
+    let note = cad_note(e)?
     let l = cad_layout(p.styles[i], value, note)?
     cad_add_box(mut box, l.ink, at, dir)
     if offset > 0.0 { cad_add_box(mut box, l.mask, at, dir, (offset-1.0)*note.height) }
     let columns = note.columns > 0
-    let fixed = note.flags & 32 != 0
-    let count = if fixed { note.columns } else { std.num.max(1u64, l.count) }
     cad_write_byte(mut w, cad_flag(turned, 1) | cad_flag(offset > 0.0, 2) | cad_flag(color != 0, 4) | cad_flag(exactly, 8) | cad_flag(columns, 16))
     cad_write_byte(mut w, 1 + note.align + 3*note.down)
     cad_write_point(mut w, at)
     cad_write_number(mut w, note.height)
     if columns {
-        cad_write_number(mut w, cad_round(count.to_f64()*cad_round(note.width) + (count-1).to_f64()*note.gutter))
-        cad_write_number(mut w, note.heights[0])
+        let c = cad_columns(note, l)
+        cad_write_number(mut w, c.total)
+        cad_write_number(mut w, c.height)
     } else { cad_write_number(mut w, note.width) }
     cad_write_string(mut w, value)
     cad_write_name(mut w, p.styles[i].name)
@@ -225,17 +236,15 @@ priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: 
     if offset > 0.0 { cad_write_number(mut w, offset) }
     if columns {
         w.capacity += 512
-        cad_write_number(mut w, cad_readable(l.tallest))
-        cad_write_byte(mut w, if fixed { 1 } else { 2 })
-        cad_write_word(mut w, count)
-        cad_write_number(mut w, cad_round(note.width))
-        cad_write_number(mut w, note.gutter)
-        let repeat = note.flags & 64 != 0
-        cad_write_byte(mut w, cad_flag(repeat && !fixed, 1))
-        cad_write_word(mut w, if repeat { 0 } else { count })
-        if !repeat {
-            for k in 0..count { cad_write_number(mut w, note.heights.get_cloned(k) ?? 0.0) }
-        }
+        let c = cad_columns(note, l)
+        cad_write_number(mut w, c.tallest)
+        cad_write_byte(mut w, if c.fixed { 1 } else { 2 })
+        cad_write_word(mut w, c.count)
+        cad_write_number(mut w, c.width)
+        cad_write_number(mut w, c.gutter)
+        cad_write_byte(mut w, cad_flag(c.auto, 1))
+        cad_write_word(mut w, c.heights.len())
+        for h in c.heights { cad_write_number(mut w, h) }
     }
 }
 
