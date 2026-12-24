@@ -103,6 +103,18 @@ priv struct MctInput {
     current: u64 = 0
     eof: bool = false
     closed: bool = false
+    /// Readable once a signal has asked the server to end, or -1.
+    stop: i32 = -1
+}
+
+// Wait up to "ms" (-1 for ever) for either descriptor, and say whether the
+// server was asked to end.
+priv fn mct_stopped(stop: i32,input: i32,ms: i32) -> bool needs { std.os.Libc } {
+    if stop < 0 { return false }
+    let waits = std.os.poll_batch(stop,std.os.POLLIN)
+    waits.items[1] = std.os.PollFd { fd:input,events:std.os.POLLIN,revents:0 }
+    if (std.os.Libc.poll(mut waits,std.ffi.CNfds.from_u64(if input < 0 { 1 } else { 2 }),ms) ?? 0) == 0 { return false }
+    waits.items[0].revents != 0
 }
 
 priv fn mct_consume(mut line: MctLine,chunk: [u8],host: std.json.DocNode,mut batch: MctBatch) -> bool
@@ -124,6 +136,7 @@ priv fn mct_consume(mut line: MctLine,chunk: [u8],host: std.json.DocNode,mut bat
 priv fn mct_poll(mut input: MctInput)
     needs { std.sys.Stdio,std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if input.host.is_empty() { return }
+    if mct_stopped(input.stop,-1,0) { input.closed = true }
     if input.closed || input.batch.jobs[input.current].cancelled { fail drawing_error("Cancelled MCP request") }
     if !input.eof {
         let chunk = std.bytes.Bytes.new()
@@ -187,16 +200,17 @@ priv fn mct_advance(mut input: MctInput) {
     input.current = 0
 }
 
-priv fn mct_loop(host: std.json.DocNode,registration: McpRegistration,live: bool) -> u8
+priv fn mct_loop(host: std.json.DocNode,execute: bool,live: bool,stop: i32) -> u8
     needs { McpFeedback,std.sys.Stdio,std.sys.Fs,std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let input = MctInput {}
+    let input = MctInput { stop }
     if live && !(std.os.target() is .Windows | .Wasm) { input.host = standard_raw(host) }
     let filed = 0u64
     let chunk = std.bytes.Bytes.with_capacity(MCT_CHUNK)
     while !input.eof {
-        input.batch = MctBatch { execute:registration.execute }
+        input.batch = MctBatch { execute }
         input.current = 0
         chunk.clear()
+        if mct_stopped(stop,0,-1) { return 0 }
         input.eof = std.sys.Stdio.read_in_max(mut chunk,MCT_CHUNK)? == 0
         if !mct_consume(mut input.line,chunk.view_of(),host,mut input.batch)? { break }
         while input.current<input.batch.jobs.len() {
@@ -207,7 +221,7 @@ priv fn mct_loop(host: std.json.DocNode,registration: McpRegistration,live: bool
                 let answer = try {
                     mct_poll(mut input)?
                     let doc = mct_packet(route)?
-                    mct_answer(doc.root(),host,id,registration,mut filed,mut input)?
+                    mct_answer(doc.root(),host,id,mut filed,mut input)?
                 } catch {
                     DrawingError { message } => mct_error(id,-32603,message)
                     _ => ?
@@ -225,17 +239,17 @@ priv fn mct_loop(host: std.json.DocNode,registration: McpRegistration,live: bool
 /// without a newline is delivered exactly once when the client closes stdin.
 pub fn cli_mcp_serve(host: std.json.Doc) -> u8
     needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
-    provide { NoFeedback } { mct_serve(host,McpRegistration {})? }
+    provide { NoFeedback } { mct_serve(host,false,false)? }
 }
 
-priv fn mct_serve(host: std.json.Doc,registration: McpRegistration,live: bool = false) -> u8
+priv fn mct_serve(host: std.json.Doc,execute: bool,live: bool,stop: i32 = -1) -> u8
     needs { McpFeedback,std.sys.Stdio,std.sys.Fs,std.sys.Clock, std.sys.Process, std.os.Libc } fails { DrawingError,std.sys.IoError } {
     if host.is_empty() || !host.root().is_object() || host.raw().len > DRAWING_JSON_LIMIT || cad_bool(host.root(),"renderOnly") {
         fail drawing_error("Invalid MCP host")
     }
     if host.root().get("empty") is .Some(empty) && empty.is_object() && empty.len() == 0 {
-        return mct_loop(host.root(),registration,live)?
+        return mct_loop(host.root(),execute,live,stop)?
     }
     let config = mct_packet(inspect_replace(host.root(),"empty","{}"))?
-    mct_loop(config.root(),registration,live)?
+    mct_loop(config.root(),execute,live,stop)?
 }

@@ -1,75 +1,105 @@
-// Only the operator's --execute starts a fresh process per tool call.
-// The pipe is an IPC boundary, not a sandbox. Fully trusted programs have
-// the operator's permissions, including access to files and Node imports.
+// execute compiles a Blood program and runs it as a process of its own. The
+// program's package declares no capability but Stdio, so the compiler refuses
+// files, processes, the network, the environment and C, and Cad is all it can
+// reach. That is a check of the compiler, not a sandbox of the system.
 namespace tsdraft
 
-priv fn mxe_schema() -> str {
+priv const MXE_API: str = """
+    pub struct CadRender { view: Vec<f64> = [], layout: str = "", pngs: u64 = 0, width: u64 = 1600, pdf: bool = false, drawing_json: bool = false, draw_no_plot: bool = false, dxf: str = "", dwg: str = "", timeout_ms: u64 = 10000 }
+    pub struct CadShows { sheet: str = "", layout: str = "", near: Vec<f64> = [], within: Option<f64> = .None, xrefs: Vec<(str, str)> = [] }
+    tsdraft.Cad.render(file: str, options: CadRender = .{}) -> CadAnswer
+    tsdraft.Cad.shows(file: str, options: CadShows = .{}) -> CadAnswer
+    tsdraft.Cad.edit(file: str, find: str, replace: str)
+    tsdraft.Cad.show(png: str)
+    tsdraft.Cad.log(line: str)
+    answer.at(path) -> CadAnswer, .list(path) -> Vec<CadAnswer>, .text(path) -> str, .num(path) -> f64, .flag(path) -> bool, .has(path) -> bool
     """
-    ,{
-      "name":"execute",
-      "description":"Run a JavaScript async function body with the operator's full OS permissions. No sandbox. Only for fully trusted clients. Use await render(file, options) for a build state, brief(state), await shows(file, options), await check() with --check, edit({file,find,replace}), show(png) and the tsdraft library. Render uses registered modules or saved drawings. Return up to 40000 JSON characters. Up to eight PNGs.",
-      "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
-      "inputSchema":{"type":"object","required":["code"],"additionalProperties":false,"properties":{
-        "code":{"type":"string","minLength":1},
-        "timeout":{"type":"integer","minimum":1,"maximum":600000,"default":120000}
-      }}
+
+priv const MXE_EXAMPLE: str = """
+    pub fn run() -> Vec<str> needs { tsdraft.Cad } fails { tsdraft.DrawingError } {
+        let state = tsdraft.Cad.render("plan.json")?
+        let found: Vec<str> = []
+        for d in state.list("diagnostics")? {
+            if d.text("severity")? == "error" { found.push(d.text("message")?) }
+        }
+        found
     }
+    """
+
+priv fn mxe_schema(cwd: str) -> str {
+    let about = "Runs a Blood program over builds and CAD files, and answers with what it returns, as JSON of at most 40000 characters. Use it to measure, to compare several builds, or to read one part of a whole report. The program is a file of Blood with a function run, which returns text, a number, a list or a struct with @derive(std.Json):\n\n$MXE_EXAMPLE\n\nIt can call these, and each one can fail, so follow it with ?:\n\n$MXE_API\n\nrender gives the whole report of a build, and brief in it is what the render tool answers. shows gives what the shows tool lists. A path such as \"drawing.layouts.0.name\" picks a part, and one that is not there fails and says what is. edit replaces text that is in a file once. show attaches a PNG that a render wrote, at most 8.\n\nThe program has no files, network, processes or environment of its own: the compiler refuses them. Paths are from $cwd, and one outside it is refused."
+    """
+      ,{
+        "name":"execute",
+        "title":"Run a program over drawings",
+        "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},
+        "description":${mcp_text(about)},
+        "inputSchema":{"type":"object","required":["code"],"additionalProperties":false,"properties":{
+          "code":{"type":"string","minLength":1,"description":"The program: Blood source with pub fn run()."},
+          "timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"How long it may compile and run, in ms. Default 120000."}
+        }}
+      }
     """
 }
 
-priv fn mxe_error(kind: str,message: str) -> str {
+priv fn mxe_error(kind: str,message: str,line: u64 = 0,column: u64 = 0,log: str = "") -> str {
     let problem = DxJson {}
     problem.text("kind",kind)
     problem.text("message",message)
+    if line > 0 { problem.put("line","$line") }
+    if column > 0 { problem.put("column","$column") }
     let body = DxJson {}
     body.flag("ok",false)
     body.put("error",problem.json())
+    if !log.is_empty() { body.put("logs",brief_tail(log,4000,"…")) }
     "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body.json())}}]}"
 }
 
-// The child can write arbitrary bytes. Never forward an unchecked JSON
-// fragment, identifier, log or image from that pipe to the MCP client.
-priv fn mxe_result(done: std.json.DocNode) -> str fails { DrawingError } {
+// What the program has asked for so far.
+priv struct MxeState {
+    calls: u64 = 0
+    log: str = ""
+    images: Vec<str> = []
+}
+
+priv fn mxe_log(mut state: MxeState,line: str) {
+    state.log.push(line)
+    if !line.ends_with("\n") { state.log.push("\n") }
+    if state.log.len() > 65536 {
+        // Only the end is shown. Cut at a line, which is never inside a character.
+        let from = state.log.len()-32768
+        while from < state.log.len() && state.log[from-1..from] != "\n" { from += 1 }
+        state.log = state.log[from..].clone()
+    }
+}
+
+// Which part of a value is the large one.
+priv fn mxe_held(what: CadAnswer) -> str {
+    let .Object { keys, .. } = what.value else { return "It ${cad_holds(what.value)}." }
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(keys.len(),12) {
+        let part = what.at(keys[i]) ?? continue
+        let held = if part.value.is_array() || part.value.is_object() { cad_holds(part.value) } else { "is ${part.value.encode().len()} characters" }
+        parts.push("${keys[i]} $held")
+    }
+    "In it, ${std.text.join(parts,", ")}."
+}
+
+// The child can write any bytes. Never pass on JSON it has not been checked for.
+priv fn mxe_result(value: std.json.DocNode,state: MxeState) -> str fails { DrawingError } {
+    let raw = standard_raw(value)
+    let size = std.utf16.utf8_to_utf16(raw).len()
+    if size>40000 {
+        let what = CadAnswer { value:std.json.Value.parse(raw) ?? fail drawing_error("Invalid program result") }
+        return mxe_error("TooLarge","The program returned $size characters of JSON, and an answer holds 40000. ${mxe_held(what)} Return less: a count, or the items that matter.",0,0,state.log)
+    }
     let request = DxJson {}
-    let bad = drawing_error("Invalid program result")
-    if done.get("json") is .Some(value) {
-        let raw = value.as_str() ?? fail bad
-        if raw.len()>160000 || std.utf16.utf8_to_utf16(raw).len()>40000 {
-            return mxe_error("TooLarge","The program returned over 40000 characters of JSON")
-        }
-        let _ = read_json(raw) ?? fail bad
-        request.text("json",raw)
-    } else {
-        let error = done.get("error") ?? fail bad
-        let item = DxJson {}
-        for key in ["kind","message"] {
-            let text = cad_field(error,key).as_str() ?? fail bad
-            if text.len()>262144 { fail bad }
-            item.text(key,text)
-        }
-        for key in ["line","column"] {
-            if error.get(key) is .Some(where) { item.put(key,"${where.as_u64() ?? fail bad}") }
-        }
-        request.text("error",item.json())
-    }
-    let log = cad_str(done,"log")
-    if log.len()>32768 { fail bad }
-    request.text("log",log)
+    request.text("json",raw)
+    request.text("log",state.log)
     let report = read_json(brief_program(read_json(request.json())?.root()))?
-    let text = cad_str(report.root(),"text")
-    let content: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode(text)}}"]
-    let images = done.get("images") ?? fail bad
-    if !images.is_array() || images.len()>8 { fail bad }
-    let it = images.elems()
-    while it.next(images) is .Some(image) {
-        let data = image.as_str() ?? fail bad
-        if data.len()>22369624 { fail bad }
-        let png = std.enc.base64_decode_vec(data,.Standard) ?? fail bad
-        if png.len()<8 || png.len()>16777216 || !std.bytes.eq(png[0..8],b"\x89PNG\r\n\x1a\n") { fail bad }
-        content.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${std.json.encode(data)}}")
-    }
+    let content: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode(cad_str(report.root(),"text"))}}"]
+    for image in state.images { content.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$image\"}") }
     let result = DxJson {}
-    if cad_bool(report.root(),"isError") { result.flag("isError",true) }
     result.array("content",content)
     result.json()
 }
@@ -80,64 +110,120 @@ priv fn mxe_left(until: u64) -> u64 needs { std.sys.Clock } fails { DrawingError
     until-now
 }
 
-priv fn mxe_run(code: str,until: u64,host: std.json.DocNode,registration: McpRegistration,mut stream: MctInput) -> str
-    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
-    let cmd = std.sys.command("node")
-    let script = std.path.join(cad_str(host,"folder"),"execute-host.mjs")
-    cmd.args = ["--max-old-space-size=512",move script]
+// "blood trap: bounds_check in prog:prog.run#09cf... at prog/program.blood:4: index 7 out of bounds"
+priv fn mxe_trap(text: str) -> ProgramProblem {
+    let found = ProgramProblem { message:"The program ended before it returned." }
+    for line in text.split("\n") {
+        let rest = line.strip_prefix("blood trap: ") ?? continue
+        found.message = rest.clone()
+        let name = rest.split_once(" in ") ?? break
+        let place = rest.split_once(" at prog/program.blood:") ?? break
+        let why = place.after.split_once(": ") ?? break
+        found.line = std.num.parse_u64(why.before) ?? 0
+        found.message = "${name.before}: ${why.after}"
+        break
+    }
+    found
+}
+
+priv const MXE_MEMORY_KB: u64 = 2097152
+priv const MXE_STDERR: u64 = 1048576
+
+// The shell sets the limits that the system has: memory, and the size of a
+// file, which is the one that stderr goes to.
+priv fn mxe_spawn(program: str,dir: str,until: u64) -> std.sys.IoChild
+    needs { std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let windows = std.os.target() is .Windows
+    // If the server is killed, a loop that reads nothing still ends.
+    let seconds = mxe_left(until)?/1000000000+2
+    let cmd = std.sys.command(if windows { program } else { "/bin/sh" })
+    if !windows {
+        cmd.args = ["-c","ulimit -v $MXE_MEMORY_KB 2>/dev/null; ulimit -f 4096 2>/dev/null; ulimit -c 0; ulimit -t $seconds; exec \"$0\"".clone(),program.clone()]
+        cmd.env = .Some([])
+    }
+    cmd.cwd = dir.clone()
     cmd.timeout_ns = mxe_left(until)?
     let pipes = std.sys.SpawnOptions.piped()
-    pipes.stderr = .Null
-    let child = std.sys.spawn_io(cmd,pipes)?
-    // End the whole child group on success too: timers, a blocked event
-    // loop or an early reply must not keep this process around.
+    pipes.stderr = .File { path:std.path.join(dir,"stderr") }
+    std.sys.spawn_io(cmd,pipes)?
+}
+
+// One request, or the last line. A line that is neither is the program's own
+// print, and goes to the log.
+priv fn mxe_line(line: str,mut child: std.sys.IoChild,mut state: MxeState,until: u64,host: std.json.DocNode,mut stream: MctInput) -> Option<str>
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let packet = std.json.Doc.parse_with(line,std.json.ParseOptions { surrogates:.Reject }) ?? { mxe_log(mut state,line); return .None }
+    let n = packet.root()
+    if n.is_object() {
+        if n.get("done") is .Some(value) { mct_poll(mut stream)?; return .Some(mxe_result(value,state)?) }
+        if n.get("failed") is .Some(why) { return .Some(mxe_error("Uncaught",why.as_str() ?? "",0,0,state.log)) }
+    }
+    if !n.is_object() || n.get("name").is_none() || n.get("options").is_none() { mxe_log(mut state,line); return .None }
+    state.calls += 1
+    if state.calls > 256 { return .Some(mxe_error("TooLarge","A program can make at most 256 calls",0,0,state.log)) }
+    let answer = try {
+        if line.len() > MCT_LINE_LIMIT { fail drawing_error("A request must fit in 4 MiB") }
+        "{\"ok\":${mxe_call(n,mut state,host,until,mut stream)?}}"
+    } catch {
+        DrawingError { message } => "{\"error\":${std.json.encode(message)}}"
+        std.sys.IoError { kind,path } => "{\"error\":${std.json.encode("$path: ${kind.message()}")}}"
+    }
+    mct_poll(mut stream)?
+    let _ = mxe_left(until)?
+    child.write_all("$answer\n")?
+    .None
+}
+
+priv fn mxe_converse(program: str,dir: str,mut state: MxeState,until: u64,host: std.json.DocNode,mut stream: MctInput) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let child = mxe_spawn(program,dir,until)?
     defer child.abort()
-    child.write_all("{\"type\":\"run\",\"code\":${std.json.encode(code)}}\n")?
-    let count = 0u64
     let bytes = std.bytes.Bytes.new()
+    let start: u64 = 0
     loop {
-        bytes.clear()
-        loop {
-            let _ = mxe_left(until)?
-            if mct_read(mut child,mut bytes,mut stream,until)?==0 { fail drawing_error("The program's process ended before it answered.") }
-            if bytes.len()>DRAWING_JSON_LIMIT { return mxe_error("TooLarge","Program messages must fit in 64 MiB") }
-            if bytes.view_of()[bytes.len()-1]==10 { break }
-        }
-        let packet = std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Malformed program message")
-        let n = packet.root()
-        let kind = cad_str(n,"type")
-        if kind=="done" { mct_poll(mut stream)?; return mxe_result(n)? }
-        count+=1
-        if kind!="call" || (cad_field(n,"id").as_u64() ?? 0)!=count || bytes.len()>MCT_LINE_LIMIT {
-            fail drawing_error("Invalid program callback")
-        }
-        if count>256 { return mxe_error("TooLarge","A program can make at most 256 calls") }
-        let payload = mxe_call(n,host,registration,until,mut stream) catch {
-            DrawingError { message } => "\"message\":${std.json.encode(message)}"
-            std.sys.IoError { kind,path } => "\"message\":${std.json.encode("$path: ${kind.message()}")}"
-        }
-        mct_poll(mut stream)?
+        let seen = bytes.len()
         let _ = mxe_left(until)?
-        if payload.len()+64>DRAWING_JSON_LIMIT { fail drawing_error("Program callback exceeds 64 MiB") }
-        child.write_all("{\"type\":\"answer\",\"id\":$count,$payload}\n")?
+        if mct_read(mut child,mut bytes,mut stream,until)? == 0 { break }
+        if bytes.len() > DRAWING_JSON_LIMIT { return mxe_error("TooLarge","Program messages must fit in 64 MiB",0,0,state.log) }
+        for i in seen..bytes.len() {
+            if bytes.view_of()[i] != 10 { continue }
+            let line = bytes.to_str_range(start,i) ?? fail drawing_error("The program wrote text that is not UTF-8")
+            start = i+1
+            if line.is_empty() { continue }
+            if mxe_line(line,mut child,mut state,until,host,mut stream)? is .Some(done) { return move done }
+        }
+        if start == bytes.len() { bytes.clear(); start = 0 }
+    }
+    let wrote = std.sys.Fs.read_regular_bounded(std.path.join(dir,"stderr"),MXE_STDERR) ?? std.bytes.Bytes.new()
+    let why = mxe_trap(wrote.to_str() ?? "")
+    mxe_error("Trap",why.message,why.line,0,state.log)
+}
+
+priv fn mxe_run(code: str,mut state: MxeState,until: u64,host: std.json.DocNode,mut stream: MctInput) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let home = BloodHome { blood:cad_str(host,"blood"),library:cad_str(host,"sources"),cache:cad_str(host,"cache") }
+    let (dir,lock) = program_room(home)?
+    defer std.os.close_quiet(move lock)
+    match program_build(home,dir,code,until,mut stream)? {
+        .Err(problem) => mxe_error("Compile",problem.message,problem.line,problem.column),
+        .Ok(program) => mxe_converse(program,dir,mut state,until,host,mut stream)?,
     }
 }
 
-priv fn mxe_execute(tool: std.json.DocNode,host: std.json.DocNode,registration: McpRegistration,mut stream: MctInput) -> str
+priv fn mxe_execute(tool: std.json.DocNode,host: std.json.DocNode,mut stream: MctInput) -> str
     needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } {
     let timeout = cad_field(tool,"timeout").as_u64() ?? 120000
     let until = std.sys.Clock.now()+timeout*1000000
+    let state = MxeState {}
     let why = try {
-        let response = mxe_run(cad_str(tool,"code"),until,host,registration,mut stream)?
-        if std.sys.Clock.now()<until { return move response }
-        "Program timed out"
+        return mxe_run(cad_str(tool,"code"),mut state,until,host,mut stream)?
     } catch {
         DrawingError { message } => message
         std.sys.IoError { kind:.TimedOut,.. } => "Program timed out"
-        std.sys.IoError { kind,.. } => "The program process failed: ${kind.message()}"
+        std.sys.IoError { kind,path } => "$path: ${kind.message()}"
     }
     if std.sys.Clock.now()>=until || why=="Program timed out" {
-        return mxe_error("Timeout","The program ran for longer than $timeout ms and was ended. A render it started may have written its pictures.")
+        return mxe_error("Timeout","The program ran for longer than $timeout ms and was ended. A render it started may have written its pictures.",0,0,state.log)
     }
-    mxe_error("Exit",why)
+    mxe_error("Exit",why,0,0,state.log)
 }

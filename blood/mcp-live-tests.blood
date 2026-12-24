@@ -1,0 +1,277 @@
+// The cases of cli/test/mcp.test.ts that end, cancel or cut off a server while
+// something runs. They start the built command, given as the one argument:
+//
+//   blood build tsdraft.mcp_live_check --dev -o dist/mcp-live-check
+//   dist/mcp-live-check dist/tsdraft-blood
+namespace tsdraft
+
+priv struct LiveServer {
+    child: std.sys.IoChild
+    bytes: std.bytes.Bytes
+    lines: Vec<CadAnswer>
+    /// Unique to this server, so that its programs can be told from others.
+    cache: str
+    dir: str
+}
+
+priv const LIVE_WAIT: u64 = 60000000000
+
+priv fn live_start(exe: str,dir: str,name: str,extra: Vec<(str,str)> = [],shell: str = "exec \"$$0\" mcp") -> LiveServer
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env } fails { std.sys.IoError } {
+    let place = "$dir/$name"
+    std.sys.Fs.make_dir_all("$place/work")?
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",shell.clone(),exe.clone()]
+    cmd.cwd = "$place/work"
+    cmd.timeout_ns = LIVE_WAIT
+    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}","HOME=$place/home","XDG_CACHE_HOME=$place/cache",
+        "TSDRAFT_BLOOD=${std.sys.Env.var("TSDRAFT_BLOOD") ?? "blood"}","TSDRAFT_LIBRARY=${std.sys.Fs.resolve(".")?}",
+        "TSDRAFT_FEEDBACK_DIR=$place/feedback"]
+    for (key,value) in extra { env.push("$key=$value") }
+    cmd.env = .Some(move env)
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    LiveServer { child:std.sys.spawn_io(cmd,pipes)?,bytes:std.bytes.Bytes.new(),lines:[],cache:"$place/cache",dir:move place }
+}
+
+priv fn LiveServer.send(mut s: LiveServer,id: u64,method: str,params: str) needs {} fails { std.sys.IoError } {
+    s.child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n")?
+}
+
+priv fn LiveServer.call(mut s: LiveServer,id: u64,tool: str,args: str) fails { std.sys.IoError } {
+    s.send(id,"tools/call","{\"name\":\"$tool\",\"arguments\":$args}")?
+}
+
+// The reply to "id", or none once the server has closed its output.
+priv fn LiveServer.reply(mut s: LiveServer,id: u64) -> Option<CadAnswer>
+    needs { std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let until = std.sys.Clock.now()+LIVE_WAIT
+    loop {
+        for line in s.lines { if (line.num("id") ?? 0.0) == id.to_f64() { return .Some(line.clone()) } }
+        let now = std.sys.Clock.now()
+        if now >= until { fail drawing_error("No reply to $id") }
+        if s.child.read_stdout_within(mut s.bytes,until-now)? == 0 { return .None }
+        let text = s.bytes.to_str() ?? continue
+        let end = (text.rfind("\n") ?? continue)+1
+        for line in text[0..end].clone().split("\n") { if !line.is_empty() { s.lines.push(cad_answer(line)?) } }
+        let rest = text[end..].clone()
+        s.bytes.clear()
+        s.bytes.push_str(rest)
+    }
+}
+
+// How many processes of this server's programs or compiler there are.
+priv fn LiveServer.running(s: LiveServer,mark: str = "/program") -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let _ = std.num.parse_u64(entry.name) ?? continue
+        let raw = std.sys.Fs.read("/proc/${entry.name}/cmdline") ?? continue
+        let words = std.text.from_utf8_slice(raw) ?? continue
+        if words.contains(s.cache) && words.contains(mark) { count += 1 }
+    }
+    count
+}
+
+priv fn LiveServer.settles(s: LiveServer,some: bool,mark: str = "/program") -> bool needs { std.sys.Fs,std.sys.Clock } {
+    for _ in 0..1500 {
+        if (s.running(mark) > 0) == some { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn live_signal(pid: u32,name: str) needs { std.sys.Process } fails { DrawingError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c","kill -$name $pid"]
+    let _ = std.sys.Process.run(cmd) ?? fail drawing_error("Cannot signal the server")
+}
+
+priv const LIVE_LOOP: str = "pub fn run() -> u64 needs { tsdraft.Cad } fails { tsdraft.DrawingError } { let n: u64 = 0; while true { n = n.wrapping_add(1) }; n }"
+priv const LIVE_TWO: str = "pub fn run() -> u64 needs { tsdraft.Cad } fails { tsdraft.DrawingError } { 2 }"
+
+priv fn live_code(code: str) -> str { "{\"code\":${std.json.encode(code)}}" }
+
+priv fn live_ends(mut s: LiveServer,mark: str = "/program") -> str needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError } {
+    let exit = s.child.wait_within(LIVE_WAIT)?
+    if exit.is_none() { return "The server did not end" }
+    if !s.settles(false,mark) { return "What the server started did not end" }
+    ""
+}
+
+// Each gives what went wrong, or nothing.
+priv fn live_cancel(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let s = live_start(exe,dir,"cancel")?
+    defer s.child.abort()
+    s.call(1,"execute",live_code(LIVE_LOOP))?
+    if !s.settles(true) { return "The program never ran" }
+    // A ping is answered while the program runs, and "1" is not 1.
+    s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"1\"}}\n")?
+    s.send(3,"ping","{}")?
+    let _ = s.reply(3)? ?? return "The server ended"
+    if s.running() == 0 { return "A cancellation of \"1\" ended 1" }
+    s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")?
+    s.call(2,"execute",live_code(LIVE_TWO))?
+    let next = s.reply(2)? ?? return "The server ended"
+    if mcpt_text(next)?.num("value")? != 2.0 { return "The next program gave ${next.value.encode()}" }
+    for line in s.lines { if line.num("id")? == 1.0 { return "The cancelled call was answered" } }
+    if s.running() != 0 { return "The cancelled program still runs" }
+    // The end of its input still delivers a last line with no newline, and
+    // a call that waited. Then the server ends, with nothing left.
+    s.call(4,"execute",live_code(LIVE_LOOP))?
+    if !s.settles(true) { return "The second program never ran" }
+    s.call(5,"execute",live_code(LIVE_TWO))?
+    s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":4}}")?
+    s.child.close_stdin()
+    if s.reply(5)?.is_none() { return "The call that waited was dropped" }
+    live_ends(mut s)?
+}
+
+priv fn live_killed(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let s = live_start(exe,dir,"killed")?
+    defer s.child.abort()
+    s.call(1,"execute",live_code(LIVE_LOOP))?
+    if !s.settles(true) { return "The program never ran" }
+    live_signal(s.child.pid(),"TERM")?
+    live_ends(mut s)?
+}
+
+// A compiler that starts a process of its own, as a launcher may.
+priv fn live_compiler(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let fake = "$dir/fake-compiler"
+    let file = std.sys.AtomicFile.create(fake,493)?
+    file.write_all("#!/bin/sh\nsh -c 'while :; do sleep 1; done' \"$$PWD/launched\" &\nwait\n") catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    std.sys.AtomicFile.commit(move file)?
+    let s = live_start(exe,dir,"compiler",[("TSDRAFT_BLOOD",fake)])?
+    defer s.child.abort()
+    s.call(1,"execute",live_code(LIVE_TWO))?
+    if !s.settles(true,"/launched") { return "The compiler never ran" }
+    live_signal(s.child.pid(),"TERM")?
+    live_ends(mut s,"/launched")?
+}
+
+priv fn live_hang_up(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    // The server writes to head, which ends after one line and closes the pipe.
+    let s = live_start(exe,dir,"hang-up",[],"\"$$0\" mcp | head -n 1")?
+    defer s.child.abort()
+    s.send(1,"ping","{}")?
+    let _ = s.reply(1)? ?? return "The server ended before it answered"
+    s.call(2,"execute",live_code(LIVE_LOOP))?
+    if !s.settles(true) { return "The program never ran" }
+    s.send(3,"ping","{}")?
+    live_ends(mut s)?
+}
+
+priv fn live_quiet(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let s = live_start(exe,dir,"quiet",[],"exec \"$$0\" mcp 2>&-")?
+    defer s.child.abort()
+    let d = DrawingBuilder.new()?
+    d.layer("A")?
+    d.use_layer("A")?
+    d.line(xy(0.0,0.0),xy(1.0,0.0))?
+    std.sys.Fs.write_atomic("${s.dir}/work/plan.json",d.build()?)?
+    s.call(1,"render","{\"file\":\"plan.json\",\"images\":1}")?
+    let first = s.reply(1)? ?? return "The server ended"
+    if !mcpt_text(first)?.flag("ok")? { return first.value.encode() }
+    s.child.close_stdin()
+    let exit = s.child.wait_within(LIVE_WAIT)? ?? return "The server did not end"
+    if exit is std.sys.Exit.Code { code:0 } { "" } else { "The server ended with $exit" }
+}
+
+priv fn live_set_mode(exe: str,home: str,mode: str) needs { std.sys.Process } fails { DrawingError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["feedback","mode",mode.clone()]
+    cmd.env = .Some(["HOME=$home"])
+    let _ = std.sys.Process.run(cmd) ?? fail drawing_error("feedback mode $mode failed")
+}
+
+// The mode is read again before a report is sent. Port 9 answers no one, so
+// an attempt to send would say "failed".
+priv fn live_mode(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let home = "$dir/mode/home"
+    std.sys.Fs.make_dir_all(home)?
+    live_set_mode(exe,home,"on")?
+    let s = live_start(exe,dir,"mode",[("TSDRAFT_FEEDBACK_URL","http://127.0.0.1:9/feedback")])?
+    defer s.child.abort()
+    s.send(1,"tools/list","{}")?
+    let tools = s.reply(1)? ?? return "The server ended"
+    if tools.list("result.tools")?.len() != 4 { return "No feedback tool" }
+    live_set_mode(exe,home,"off")?
+    s.call(2,"feedback","{\"kind\":\"bug\",\"subject\":\"render\",\"expected\":\"a wall\"}")?
+    let receipt = mcpt_text(s.reply(2)? ?? return "The server ended")?
+    if receipt.flag("sent")? || receipt.text("status")? != "not sent" || !receipt.text("reason")?.contains("off now") {
+        return receipt.value.encode()
+    }
+    let saved = fbt_saved("$dir/mode")
+    if saved.len() != 1 || !saved[0].contains("a wall") || !saved[0].contains("off now") { return "The copy was not kept" }
+    s.child.close_stdin()
+    live_ends(mut s)?
+}
+
+// The firm's text stays in the copy, and a session files at most three.
+priv fn live_reports(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Net } fails { DrawingError,std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/feedback"
+    let s = live_start(exe,dir,"reports",[("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL",url)])?
+    defer s.child.abort()
+    s.call(1,"feedback","{\"kind\":\"missing_capability\",\"subject\":\"execute\",\"unknown\":\"dropped\",\"expected\":${std.json.encode(FIRM)}}")?
+    for id in 2..5 { s.call(id,"feedback","{\"kind\":\"bug\",\"subject\":\"render\"}")? }
+    let posts = fbt_answer(listener,3,"204 No Content") catch {
+        std.Malformed { .. } => fail drawing_error("A post is not UTF-8")
+        e => fail e
+    }
+    let ids: Vec<str> = []
+    for id in 1..4 {
+        let receipt = mcpt_text(s.reply(id)? ?? return "The server ended")?
+        if !receipt.flag("sent")? || receipt.value.encode().contains("North West") { return receipt.value.encode() }
+        let (kind,subject) = if id == 1 { ("missing_capability","execute") } else { ("bug","render") }
+        let own = receipt.text("id")?
+        if ids.contains(own) || !fbt_only(posts[id-1],own,kind,subject) { return "Post $id held more than the four fields: ${posts[id-1]}" }
+        ids.push(move own)
+    }
+    let fourth = s.reply(4)? ?? return "The server ended"
+    if !(fourth.flag("result.isError") ?? false) || !fourth.text("result.content.0.text")?.contains("already filed 3 reports") { return fourth.value.encode() }
+    let saved = fbt_saved("$dir/reports")
+    let whole = 0u64
+    for text in saved {
+        if text.contains("North West") { whole += 1 }
+        if text.contains("dropped") { return "The copy has a field that is not on the list" }
+    }
+    if saved.len() == 3 && whole == 1 { "" } else { "${saved.len()} copies, $whole with the text" }
+}
+
+pub fn mcp_live_check(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Net } {
+    if args.len() != 1 { std.sys.Stdio.eprintln("Give the built command"); return 64 }
+    live_all(args[0]) catch {
+        std.sys.IoError { kind,path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+    }
+}
+
+priv fn live_all(command: str) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Net } fails { std.sys.IoError } {
+    let exe = std.sys.Fs.resolve(command)?
+    let tmp = std.r#test.TempDir.with_prefix("tsdraft-live")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let failed = 0u8
+    let names = ["a cancelled program is ended and gets no answer, and the end of input ends the server",
+        "SIGTERM ends the server and a program that never yields",
+        "SIGTERM ends a compiler, and what it started",
+        "a client that closes the server's output ends the server and its program",
+        "a closed stderr never ends the server",
+        "feedback turned off after the server started is not sent",
+        "feedback sends the four fields alone, three times a session"]
+    for i in 0..names.len() {
+        let why = try {
+            match i {
+                0 => live_cancel(exe,dir)?, 1 => live_killed(exe,dir)?, 2 => live_compiler(exe,dir)?, 3 => live_hang_up(exe,dir)?,
+                4 => live_quiet(exe,dir)?, 5 => live_mode(exe,dir)?, _ => live_reports(exe,dir)?,
+            }
+        } catch {
+            DrawingError { message } => message
+            std.sys.IoError { kind,path } => "$path: ${kind.message()}"
+        }
+        if !why.is_empty() { failed = 1 }
+        std.sys.Stdio.eprintln(if why.is_empty() { "ok ${names[i]}" } else { "FAILED ${names[i]}: $why" })
+    }
+    failed
+}

@@ -1,0 +1,197 @@
+// Compiles a program against the installed library, in a folder of the cache
+// that is kept between runs, so that a second build takes a fraction of the
+// first. The program's package declares no capability but Stdio, and the
+// compiler refuses it anything else.
+namespace tsdraft
+
+priv struct BloodHome {
+    blood: str = ""
+    library: str = ""
+    cache: str = ""
+}
+
+/// One line and column of the program, or line 0 when none is to blame.
+priv struct ProgramProblem {
+    message: str
+    line: u64 = 0
+    column: u64 = 0
+}
+
+/// The compiler, the library's sources and the cache. TSDRAFT_BLOOD and
+/// TSDRAFT_LIBRARY name the first two when they are not where they usually are.
+priv fn blood_home(folder: str) -> BloodHome needs { std.sys.Env,std.sys.Fs } {
+    let home = BloodHome { blood:std.sys.Env.var("TSDRAFT_BLOOD") ?? "blood" }
+    let named = std.sys.Env.var("TSDRAFT_LIBRARY") ?? ""
+    if !named.is_empty() { home.library = move named } else {
+        // Installed, the sources are in library beside the executable. In
+        // a checkout the executable is in dist, under the sources.
+        for place in [std.path.join(folder,"library"),std.path.parent(folder) ?? folder.clone()] {
+            if std.sys.Fs.exists(std.path.join(place,"program-build.blood")) ?? false { home.library = place.clone(); break }
+        }
+    }
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !std.path.is_abs_in(std.path.host_flavor(),cache) {
+        let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("LOCALAPPDATA") ?? ""
+        cache = if user.is_empty() { "" } else { std.path.join(user,".cache") }
+    }
+    if !cache.is_empty() { home.cache = std.path.join(cache,"tsdraft/programs") }
+    home
+}
+
+priv fn library_file(name: str) -> bool {
+    if name.starts_with(".") || !name.ends_with(".blood") { return false }
+    !name.ends_with("tests.blood") && !name.ends_with("-test-kit.blood")
+}
+
+// A package that another one names can't choose the toolchain.
+priv fn library_package(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { if !line.trim().starts_with("toolchain:") { lines.push(line.clone()) } }
+    std.text.join(lines,"\n")
+}
+
+priv fn library_toolchain(text: str) -> str {
+    for line in text.split("\n") {
+        if (try line.trim().strip_prefix("toolchain:")) is .Ok(rest) { return rest.replace("\"","").replace(",","").trim().clone() }
+    }
+    ""
+}
+
+// Copy the library when its files have changed. The stamp holds each file's
+// name, size and time, and is written last.
+priv fn library_copy(from: str,into: str) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    let names: Vec<str> = []
+    let stamp = VERSION.clone()
+    for entry in std.sys.Fs.list(from)? { if library_file(entry.name) { names.push(entry.name.clone()) } }
+    names.sort()
+    for name in names {
+        let info = std.sys.Fs.stat(std.path.join(from,name))?
+        stamp.push("\n$name ${info.len} ${info.modified.ns}")
+    }
+    let mark = std.path.join(into,"stamp")
+    if (try std.sys.Fs.read(mark)) is .Ok(old) && std.bytes.eq(old,stamp) { return }
+    if std.sys.Fs.exists(into)? { std.sys.Fs.remove_tree(into)? }
+    std.sys.Fs.make_dir_all(into)?
+    for name in names {
+        let source = std.path.join(from,name)
+        let target = std.path.join(into,name)
+        if name == "package.blood" {
+            let text = std.text.from_utf8_slice(std.sys.Fs.read(source)?) ?? fail drawing_error("$source is not UTF-8")
+            std.sys.Fs.write(target,std.slice.to_vec(library_package(text)))?
+        } else { let _ = std.sys.Fs.copy_file(source,target)? }
+    }
+    std.sys.Fs.write(mark,std.slice.to_vec(stamp))?
+}
+
+// A folder to build in, held by this process until its lock is closed. Servers can run side by side. Each takes the first folder no other holds.
+priv fn program_room(home: BloodHome) -> (str,std.os.Fd) needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    if home.library.is_empty() { fail drawing_error("Cannot find tsdraft's library. Set TSDRAFT_LIBRARY to the folder of its Blood sources.") }
+    if home.cache.is_empty() { fail drawing_error("Cannot find a cache folder. Set HOME or XDG_CACHE_HOME.") }
+    std.sys.Fs.make_dir_all(home.cache)?
+    for i in 0..16 {
+        let lock = std.os.lock_file(std.path.join(home.cache,"$i.lock")) ?? continue
+        return (std.path.join(home.cache,"$i"),move lock)
+    }
+    fail drawing_error("16 programs are already running")
+}
+
+priv const PROGRAM_MAIN: str = """
+    namespace prog
+    pub fn main() -> u8 {
+        provide { std.sys.SystemStdio, tsdraft.CadPipe } {
+            let done = try { tsdraft.cad_done(prog.run()?) } catch { tsdraft.DrawingError { message } => tsdraft.cad_failed(message) }
+            std.sys.Stdio.write_out(done) ?? return 1
+            0
+        }
+    }
+    """
+
+priv const PROGRAM_SHAPE: str = "The program is a file of Blood with this function, where T is the type it returns, such as str, f64, Vec<str> or a struct with @derive(std.Json):\npub fn run() -> T needs { tsdraft.Cad } fails { tsdraft.DrawingError } { ... }"
+
+priv fn program_lay_out(home: BloodHome,dir: str,code: str) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    let library = std.path.join(dir,"tsdraft")
+    library_copy(home.library,library)?
+    let program = std.path.join(dir,"prog")
+    std.sys.Fs.make_dir_all(program)?
+    let held = std.text.from_utf8_slice(std.sys.Fs.read(std.path.join(home.library,"package.blood"))?) ?? ""
+    let version = library_toolchain(held)
+    let pin = if version.is_empty() { "" } else { ", toolchain: \"$version\"" }
+    let caps = "caps: [.Stdio]"
+    let dep = "Dep { name: \"tsdraft\", source: .Path { path: \"../tsdraft\" }, $caps }"
+    let files: [(str,str)] = [
+        ("workspace.blood","Workspace { members: [\"prog\", \"tsdraft\"]$pin }\n"),
+        ("prog/package.blood","Package { name: \"prog\", entry: \"prog.main\", $caps, deps: [$dep] }\n"),
+        ("prog/main.blood",PROGRAM_MAIN),
+        // On one line, so that the lines the compiler names are the caller's.
+        ("prog/program.blood","$PROGRAM_HEAD$code\n"),
+    ]
+    for (name,text) in files { std.sys.Fs.write(std.path.join(dir,name),std.slice.to_vec(text))? }
+}
+
+priv const PROGRAM_HEAD: str = "namespace prog; "
+
+// "[check] rejected type_mismatch: why (prog.run) at prog/program.blood:4:7 (expr 7)",
+// then the place again and the source line. Keep why, the place and the line.
+priv fn program_problem(text: str) -> ProgramProblem {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(line.clone()) }
+    let why = lines[0].clone()
+    if (try why.find("] rejected ")) is .Ok(i) { why = why[i+11..].clone() }
+    let problem = ProgramProblem { message:"" }
+    if (try why.find(" at prog/")) is .Ok(i) {
+        let place = why[i+4..].clone()
+        why = why[0..i].clone()
+        if why.ends_with(")") && (try why.rfind(" (")) is .Ok(j) { why = why[0..j].clone() }
+        if (try place.strip_prefix("prog/program.blood:")) is .Ok(rest) {
+            let numbers: Vec<u64> = []
+            for part in rest.replace(" ",":").split(":") { numbers.push(std.num.parse_u64(part) ?? 0) }
+            if numbers.len() > 1 { problem.line = numbers[0]; problem.column = numbers[1] }
+            if problem.line == 1 { problem.column = problem.column.saturating_sub(PROGRAM_HEAD.len()) }
+        } else { why = "$why\n$PROGRAM_SHAPE" }
+    }
+    problem.message = move why
+    if problem.line > 0 {
+        for line in lines { if line.starts_with("${problem.line} |") {
+            problem.message.push("\n")
+            problem.message.push(line.replace(PROGRAM_HEAD,""))
+        } }
+    }
+    problem
+}
+
+// Read a child's whole stdout while the client can still cancel.
+priv fn program_drain(mut child: std.sys.IoChild,mut stream: MctInput,until: u64,limit: u64) -> str
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while mct_read(mut child,mut out,mut stream,until)? > 0 {
+        if out.len() > limit { fail drawing_error("The compiler wrote too much") }
+    }
+    out.to_str() ?? fail drawing_error("The compiler's answer is not UTF-8")
+}
+
+/// The executable, or the first problem in the program.
+priv fn program_build(home: BloodHome,dir: str,code: str,until: u64,mut stream: MctInput) -> Result<str,ProgramProblem>
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    program_lay_out(home,dir,code)?
+    let made = std.path.join(dir,"program")
+    let cmd = std.sys.command(home.blood)
+    cmd.args = ["build","prog.main","--dev","--json","-o",made.clone()]
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = mxe_left(until)?
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd,pipes) catch {
+        std.sys.IoError { kind,.. } => fail drawing_error("Cannot start the Blood compiler ${home.blood}: ${kind.message()}. Install Blood, or set TSDRAFT_BLOOD to its path.")
+    }
+    defer child.abort()
+    child.close_stdin()
+    let text = program_drain(mut child,mut stream,until,16777216)?
+    let answer = read_json(text)?
+    if cad_bool(answer.root(),"ok") { return .Ok(move made) }
+    let list = cad_field(answer.root(),"diagnostics")
+    if list.at(0) is .Some(first) { return .Err(program_problem(first.as_str() ?? "")) }
+    // A refusal of the whole package has no diagnostics.
+    let why = cad_str(answer.root(),"message")
+    if why.is_empty() { fail drawing_error("The compiler failed and said nothing") }
+    .Err(ProgramProblem { message:why })
+}

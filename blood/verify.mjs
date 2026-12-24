@@ -50,10 +50,12 @@ const helpers = {
   "edit-pictures-check": "tsdraft.edit_pictures_check.main",
   "edit-plan-check": "tsdraft.edit_plan_check.main",
   "plot-pair-check": "tsdraft.plot_pair_check.main",
+  "mcp-live-check": "tsdraft.mcp_live.main",
 };
 
 // A check names its arguments as it would on the command line. "needs" is a
-// helper it opens by itself. "resvg" needs the optional PNG renderer.
+// helper it opens by itself. "resvg" needs the optional PNG renderer, and
+// "blood" is a built program, not a script.
 const checks = [
   { run: "check-truetype.mjs dist/ttf-check" },
   { run: "check-builder.mjs" },
@@ -65,12 +67,7 @@ const checks = [
   { run: "check-data.mjs dist/tsdraft-blood" },
   { run: "check-lint-standard.mjs dist/tsdraft-blood --examples" },
   { run: "check-command.mjs" },
-  { run: "check-mcp-transport.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-skills.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-native.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-modules.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-reader.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-execute.mjs dist/tsdraft-blood" },
+  { run: "dist/mcp-live-check dist/tsdraft-blood", blood: true },
   { run: "check-command-feedback.mjs dist/tsdraft-blood" },
   { run: "check-cli-raster.mjs", needs: "raster-check", resvg: true },
   { run: "check-cli-project-fonts.mjs", needs: "project-fonts-check", resvg: true },
@@ -232,7 +229,8 @@ function compare() {
     }
 
     const start = performance.now();
-    const { status } = spawnSync("node", words(check.run), { cwd: here, env, stdio: "inherit" });
+    const [command, ...args] = check.blood ? words(check.run) : ["node", ...words(check.run)];
+    const { status } = spawnSync(command, args, { cwd: here, env, stdio: "inherit" });
     const seconds = ((performance.now() - start) / 1000).toFixed(1);
     console.log((status === 0 ? "ok " : "FAILED ") + seconds + "s " + check.run);
 

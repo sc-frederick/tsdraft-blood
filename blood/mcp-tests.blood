@@ -1,0 +1,622 @@
+// The cases of cli/test/mcp.test.ts that need no live client: a whole session
+// is fed at once, and the replies are read back. The cases that cancel, kill
+// or close things while a program runs are in mcp-live-check.blood.
+namespace tsdraft
+
+// A server's folder, with a project in it and the docs a server serves.
+priv struct Mcpt {
+    dir: str
+    lines: Vec<str> = []
+}
+
+priv fn mcpt_new(dir: str) -> Mcpt needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/work")?
+    std.sys.Fs.make_dir_all("$dir/app/skills/draw")?
+    for entry in std.sys.Fs.list("../docs")? {
+        if entry.name.ends_with(".md") { let _ = std.sys.Fs.copy_file("../docs/${entry.name}","$dir/app/skills/draw/${entry.name}")? }
+    }
+    let _ = std.sys.Fs.copy_file("../cli/assets/skills/draw/SKILL.md","$dir/app/skills/draw/SKILL.md")?
+    Mcpt { dir:dir.clone() }
+}
+
+/// Queue a request. Its id is its place, from 1.
+priv fn Mcpt.ask(mut s: Mcpt,method: str,params: str = "{}") {
+    s.lines.push("{\"jsonrpc\":\"2.0\",\"id\":${s.lines.len()+1},\"method\":\"$method\",\"params\":$params}")
+}
+
+priv fn Mcpt.call(mut s: Mcpt,tool: str,args: str) {
+    s.ask("tools/call","{\"name\":\"$tool\",\"arguments\":$args}")
+}
+
+priv fn Mcpt.program(mut s: Mcpt,code: str,timeout: u64 = 120000) {
+    s.call("execute","{\"timeout\":$timeout,\"code\":${std.json.encode(code)}}")
+}
+
+priv fn Mcpt.file(s: Mcpt,name: str,text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("${s.dir}/work/$name",text)?
+}
+
+/// Run the session, and give the replies in the order of the requests.
+priv fn Mcpt.run(s: Mcpt,extra: Vec<(str,str)> = []) -> Vec<CadAnswer>
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Env,std.os.Libc }
+    fails { DrawingError,std.sys.IoError,std.Malformed } {
+    let pairs: Vec<(str,str)> = [("HOME","${s.dir}/home"),("XDG_CACHE_HOME",std.path.join(std.sys.Fs.resolve(".")?,"dist/test-cache")),
+        ("TSDRAFT_FEEDBACK","off"),("TSDRAFT_FEEDBACK_DIR","${s.dir}/feedback"),
+        ("TSDRAFT_BLOOD",std.sys.Env.var("TSDRAFT_BLOOD") ?? "blood"),("TSDRAFT_LIBRARY",std.sys.Fs.resolve(".")?)]
+    for (name,value) in extra {
+        for i in 0..pairs.len() { if pairs[i].0 == name { pairs[i] = (name.clone(),value.clone()); break } }
+        pairs.push((name.clone(),value.clone()))
+    }
+    let env = command_env(pairs)?
+    let (text,code) = provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${std.text.join(s.lines,"\n")}\n")
+        let host = read_document(mcp_host(McpStart { cwd:std.sys.Fs.resolve("${s.dir}/work")?,folder:"${s.dir}/app" }))?
+        let code = mcp_session(host,true,false,-1)?
+        (std.sys.Stdio.Capture.stdout_text()?,code)
+    }
+    if code != 0 { fail drawing_error("The server ended with $code") }
+    // A refusal is written at once, before the calls ahead of it have run.
+    let replies: Vec<CadAnswer> = []
+    let answers: Vec<CadAnswer> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let reply = cad_answer(line)?
+        if reply.at("id")?.value.as_f64().is_some() { answers.push(move reply) } else { replies.push(move reply) }
+    }
+    for id in 1..s.lines.len()+1 {
+        for reply in answers { if reply.num("id")? == id.to_f64() { replies.push(reply.clone()) } }
+    }
+    move replies
+}
+
+/// The JSON in a tool's first block.
+priv fn mcpt_text(reply: CadAnswer) -> CadAnswer fails { DrawingError } {
+    cad_answer(reply.text("result.content.0.text")?)?
+}
+
+priv fn mcpt_texts(list: Vec<CadAnswer>,key: str) -> Vec<str> fails { DrawingError } {
+    let out: Vec<str> = []
+    for item in list { out.push(item.text(key)?) }
+    move out
+}
+
+priv const MCPT_INIT: str = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}"
+
+/// What a client of a stateless version sends with each request.
+priv fn mcpt_meta(version: str,more: str = "") -> str {
+    """
+    {$more"_meta":{"io.modelcontextprotocol/protocolVersion":"$version","io.modelcontextprotocol/clientInfo":{"name":"test","version":"0"},"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}}}}
+    """.trim().clone()
+}
+
+priv const MCPT_NOW: str = "2026-07-28"
+
+/// A sheet with one viewport, as drawing JSON.
+priv fn mcpt_sheet() -> str fails { DrawingError } {
+    let d = DrawingBuilder.new(DrawingOptions { units:"ft" })?
+    d.layer("C-PROP",LayerOptions { color:.Some(7) })?
+    d.layer("G-ANNO-NPLT")?
+    d.use_layer("C-PROP")?
+    d.rect(xy(0.0,0.0),100.0,140.0)?
+    d.begin_layout("C-101","ARCH D",.None)?
+    d.rect(xy(0.5,0.5),35.0,23.0)?
+    d.text(xy(1.0,1.0),"SITE PLAN",TextOptions { height:0.25 })?
+    d.use_layer("G-ANNO-NPLT")?
+    d.viewport(Viewport { id:.Some("plan"),corner:xy(1.0,2.0),width:26.0,height:21.0,center:xy(50.0,70.0),ratio:120.0 })?
+    d.end_layout()?
+    d.build()?
+}
+
+/// A line on WALLS, as a DXF.
+priv fn mcpt_plan() -> str fails { DrawingError } {
+    let d = DrawingBuilder.new(DrawingOptions { units:"ft" })?
+    d.layer("WALLS",LayerOptions { color:.Some(3) })?
+    d.use_layer("WALLS")?
+    d.line(xy(0.0,0.0),xy(10.0,0.0))?
+    model_dxf(read_document(d.build()?)?)?
+}
+
+priv fn mcpt_skill_files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("../docs")? { if entry.name.ends_with(".md") { names.push("skill://draw/${entry.name}") } }
+    names.sort()
+    let all: Vec<str> = ["skill://draw/SKILL.md"]
+    for name in names { all.push(name.clone()) }
+    move all
+}
+
+test "initialize names the server, and tools/list gives its tools" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.ask("initialize",MCPT_INIT)
+        s.ask("tools/list")
+        s.ask("initialize","{\"protocolVersion\":\"1999-01-01\"}")
+        let got = s.run()?
+        assert got[0].text("result.protocolVersion")? == "2025-06-18"
+        let tools = got[1].list("result.tools")?
+        assert mcpt_texts(tools,"name")? == ["render","shows","execute"]
+        // render writes files and execute can edit them. shows only reads.
+        for (i,reads) in [(0u64,false),(1,true),(2,false)] {
+            assert tools[i].flag("annotations.readOnlyHint")? == reads
+            assert tools[i].flag("annotations.destructiveHint")? != reads
+        }
+        assert got[2].text("result.serverInfo.name")? == "tsdraft" && got[2].text("result.serverInfo.version")? == VERSION
+        // A version the server does not speak is answered with its newest.
+        assert got[2].text("result.protocolVersion")?.len() == 10 && got[2].text("result.protocolVersion")? != "1999-01-01"
+        assert got[2].text("result.instructions")?.contains("skills/draw/guide.md")
+    }
+}
+
+test "server/discover offers the stateless version with the skills extension, and each answer is whole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.ask("server/discover",mcpt_meta(MCPT_NOW))
+        s.ask("tools/list",mcpt_meta(MCPT_NOW))
+        let code = std.json.encode("pub fn run() -> u64 needs { tsdraft.Cad } fails { tsdraft.DrawingError } { 6 * 7 }")
+        s.ask("tools/call",mcpt_meta(MCPT_NOW,"\"name\":\"execute\",\"arguments\":{\"code\":$code},"))
+        s.ask("tools/list",mcpt_meta("2099-01-01"))
+        let got = s.run()?
+        assert got[0].at("result.supportedVersions")?.value.encode() == "[\"$MCPT_NOW\"]"
+        let can = got[0].at("result.capabilities")?
+        assert can.value.encode() == "{\"tools\":{},\"resources\":{},\"extensions\":{\"io.modelcontextprotocol/skills\":{}}}"
+        assert got[0].text("result.instructions")?.contains("skill://draw/SKILL.md")
+        assert mcpt_texts(got[1].list("result.tools")?,"name")? == ["render","shows","execute"]
+        for i in 0..2 {
+            assert got[i].text("result.resultType")? == "complete" && got[i].num("result.ttlMs")? == 0.0
+            assert got[i].text("result.cacheScope")? == "private"
+        }
+        assert got[2].text("result.resultType")? == "complete"
+        assert mcpt_text(got[2])?.num("value")? == 42.0
+        // A version it does not speak is refused with the ones it does.
+        assert got[3].num("error.code")? == -32022.0
+        assert got[3].at("error.data")?.value.encode() == "{\"supported\":[\"$MCPT_NOW\"],\"requested\":\"2099-01-01\"}"
+    }
+}
+
+test "the skill draw is served whole, and each of its files is what its manifest says" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let files = mcpt_skill_files()?
+        s.ask("skills/list",mcpt_meta(MCPT_NOW))
+        s.ask("skills/get",mcpt_meta(MCPT_NOW,"\"uri\":\"skill://draw/SKILL.md\","))
+        s.ask("skills/get",mcpt_meta(MCPT_NOW,"\"uri\":\"skill://nope/SKILL.md\","))
+        for uri in files { s.ask("resources/read",mcpt_meta(MCPT_NOW,"\"uri\":\"$uri\",")) }
+        let got = s.run()?
+        let skills = got[0].list("result.skills")?
+        assert got[0].text("result.resultType")? == "complete" && skills.len() == 1
+        assert skills[0].text("uri")? == "skill://draw/SKILL.md"
+        let resources = skills[0].list("resources")?
+        assert mcpt_texts(resources,"uri")? == files
+        let texts: Vec<str> = []
+        for i in 0..resources.len() {
+            let text = got[i+3].text("result.contents.0.text")?
+            assert text.len().to_f64() == resources[i].num("size")?
+            assert "sha256:${std.enc.hex_str_in(std.crypto.sha256(text),.Lower)}" == resources[i].text("digest")?
+            texts.push(move text)
+        }
+        // A host compares the frontmatter it parses with the entry's.
+        let head = texts[0].clone().split("\n---\n")[0]
+        assert head.starts_with("---\n") && skills[0].text("frontmatter.name")? == "draw"
+        let fields = 0u64
+        for line in head[4..].clone().split("\n") {
+            let field = line.split_once(": ")?
+            assert skills[0].text("frontmatter.${field.before}")? == field.after
+            fields += 1
+        }
+        let .Object { keys, .. } = skills[0].at("frontmatter")?.value else { fail drawing_error("No frontmatter") }
+        assert keys.len() == fields
+        // The skill is the guide, and every page the guide links to is a file of the skill.
+        assert texts[0].ends_with(std.sys.Fs.read_text("../docs/guide.md")?)
+        for part in texts[0].split("](") {
+            let page = part.split(")")[0].clone().split("#")[0].clone()
+            if page.ends_with(".md") && !page.contains("/") { assert files.contains("skill://draw/$page") }
+        }
+        assert got[1].at("result.skill")?.value.encode() == skills[0].value.encode()
+        assert got[2].num("error.code")? == -32602.0
+    }
+}
+
+test "after initialize, the skill's files are resources an older client can read" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.ask("initialize",MCPT_INIT)
+        s.ask("resources/list")
+        s.ask("resources/templates/list")
+        s.ask("resources/read","{\"uri\":\"skill://draw/SKILL.md\"}")
+        s.ask("resources/read","{\"uri\":\"skill://draw/nope.md\"}")
+        let got = s.run()?
+        assert mcpt_texts(got[1].list("result.resources")?,"uri")? == mcpt_skill_files()?
+        // An older client gets the result it knows, with nothing newer added.
+        assert !got[1].has("result.resultType") && !got[2].has("error")
+        assert got[3].text("result.contents.0.text")?.starts_with("---\nname: draw\n")
+        assert got[4].num("error.code")? == -32602.0
+    }
+}
+
+test "render answers with a brief, and writes the DXF a call names" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("sheet.json",mcpt_sheet()?)?
+        s.call("render","{\"file\":\"sheet.json\",\"images\":0,\"dxf\":\"sheet.dxf\"}")
+        let got = s.run()?
+        let brief = mcpt_text(got[0])?
+        assert brief.flag("ok")? && brief.flag("success")? && brief.num("code")? == 0.0
+        assert brief.text("file")? == "sheet.json"
+        assert brief.at("layouts")?.value.encode() == "[\"C-101: ARCH D, 1 viewport\"]"
+        assert got[0].list("result.content")?.len() == 1
+        assert mcpt_texts(brief.list("pictures")?,"shows")? == ["layout C-101","model"]
+        assert brief.text("dxf")? == "sheet.dxf"
+        let dxf = std.sys.Fs.read_text("${s.dir}/work/sheet.dxf")?
+        assert dxf.replace("\r","").starts_with("0\nSECTION")
+    }
+}
+
+test "a brief lists the errors first, wherever the build put them" {
+    let state = DxJson {}
+    let rows: Vec<str> = []
+    for _ in 0..12 { rows.push("{\"rule\":\"image\",\"severity\":\"warning\",\"message\":\"a warning\"}") }
+    rows.push("{\"rule\":\"image\",\"severity\":\"error\",\"message\":\"an error\"}")
+    state.flag("ok",true)
+    state.put("code","2")
+    state.text("file","plan.dxf")
+    state.array("diagnostics",rows)
+    state.put("outputs","{\"layouts\":[]}")
+    let made = cad_answer(brief_build(read_document(state.json())?.root(),"/")?)?
+    assert made.text("diagnostics.0.message")? == "an error"
+    assert made.num("more")? == 1.0
+}
+
+test "render refuses input it cannot use as the tool's own error" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let cases: [(str,str)] = [
+            ("{}","Give file"),
+            ("{\"file\":\"a.blood\",\"view\":[0,0,-1,1]}","view is"),
+            ("{\"file\":\"a.blood\",\"layout\":\"C-101\"}","layout goes with view"),
+            ("{\"file\":\"a.blood\",\"pdf\":true,\"view\":[0,0,1,1]}","pdf plots whole sheets"),
+            ("{\"file\":\"a.blood\",\"images\":9}","images must be"),
+            ("{\"file\":\"a.blood\",\"timeout\":600001}","timeout is at most"),
+            ("{\"file\":\"a.blood\",\"dxf\":\"\"}","dxf is the path"),
+            ("{\"file\":\"a.txt\"}",".blood drawing"),
+            ("{\"file\":\"../a.blood\"}","is outside"),
+            ("{\"file\":\"a.blood\",\"dxf\":\"/tmp/a.dxf\"}","is outside"),
+            ("{\"file\":\"a.blood\",\"check\":true}","check"),
+        ]
+        for (args,_) in cases { s.call("render",args) }
+        let got = s.run()?
+        for i in 0..cases.len() {
+            assert got[i].flag("result.isError")?
+            assert got[i].text("result.content.0.text")?.contains(cases[i].1)
+        }
+    }
+}
+
+test "the server answers a bad message with JSON-RPC's errors, and a notification never" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        for line in ["{not json","{\"jsonrpc\":\"2.0\",\"method\":\"notifications/whatever\"}",
+            "{\"id\":\"a\",\"method\":\"ping\"}","{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"b\",\"method\":\"ping\",\"params\":[1]}"] { s.lines.push(line.clone()) }
+        s.ask("no/such/method")
+        s.ask("tools/call","{\"name\":\"nope\"}")
+        s.ask("tools/call","{\"name\":{\"toString\":1}}")
+        let codes: Vec<str> = []
+        for reply in s.run()? { codes.push("${reply.at("id")?.value.encode()} ${reply.num("error.code")?.to_i64()}") }
+        assert codes == ["null -32700","\"a\" -32600","null -32600","\"b\" -32600","6 -32601","7 -32602","8 -32602"]
+    }
+}
+
+priv const MCPT_RUN: str = "needs { tsdraft.Cad } fails { tsdraft.DrawingError }"
+
+test "execute returns only what the program returns, with what it logged and showed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("sheet.json",mcpt_sheet()?)?
+        std.sys.Fs.make_dir_all("${s.dir}/work/out")?
+        std.sys.Fs.write_atomic("${s.dir}/work/out/sheet.layout-C-101.png",b"\x89PNG\r\n\x1a\nrest")?
+        s.program("""
+            @derive(std.Json)
+            struct Seen { ratios: Vec<f64>, code: f64, wide: bool }
+            pub fn run() -> Seen $MCPT_RUN {
+                tsdraft.Cad.show("out/sheet.layout-C-101.png")?
+                let state = tsdraft.Cad.render("sheet.json")?
+                let ratios: Vec<f64> = []
+                for v in state.list("drawing.layouts.0.viewports")? { ratios.push(v.num("ratio")?) }
+                tsdraft.Cad.log("built $${state.flag("ok")?}")?
+                Seen { ratios, code: state.num("brief.code")?, wide: state.has("outputs.layouts.0.png") }
+            }
+            """)
+        let got = s.run()?
+        assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":{\"ratios\":[120.0],\"code\":0.0,\"wide\":false},\"logs\":\"built true\\n\"}"
+        let blocks = got[0].list("result.content")?
+        assert blocks.len() == 2 && blocks[1].text("type")? == "image" && blocks[1].text("mimeType")? == "image/png"
+        assert blocks[1].text("data")? == std.enc.base64_str(b"\x89PNG\r\n\x1a\nrest",.Standard)
+    }
+}
+
+test "execute says where a program failed, and the next one still runs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.program("pub fn run() -> str $MCPT_RUN {\n    fail tsdraft.DrawingError { message: \"boom\" }\n}")
+        s.program("// A comment\npub fn run() -> u64 $MCPT_RUN {\n    let n: u64 = \"a\"\n    n\n}")
+        s.program("\n\npub fn run() -> u64 { )")
+        s.program("pub fn run() -> u64 $MCPT_RUN {\n    let list: Vec<u64> = [1]\n    let i: u64 = 7\n    list[i]\n}")
+        s.program("pub fn run() -> u64 $MCPT_RUN { let n: u64 = 0; while true { n = n.wrapping_add(1) }; n }",3000)
+        s.program("struct Plain { x: f64 }\npub fn run() -> Plain $MCPT_RUN { Plain { x: 1.0 } }")
+        s.program("pub fn start() -> u64 { 1 }")
+        s.program("pub fn run() -> Vec<str> $MCPT_RUN { let rows: Vec<str> = []; for _ in 0..20000 { rows.push(\"abcdef\") }; rows }")
+        s.program("pub fn run() -> f64 $MCPT_RUN { tsdraft.Cad.shows(\"../plan.dxf\")?.num(\"x\")? }")
+        s.program("pub fn run() -> u64 $MCPT_RUN { 2 }")
+        let got = s.run()?
+        let errors: Vec<CadAnswer> = []
+        for i in 0..9 { assert got[i].flag("result.isError")?; errors.push(mcpt_text(got[i])?.at("error")?) }
+        assert errors[0].value.encode() == "{\"kind\":\"Uncaught\",\"message\":\"boom\"}"
+        assert errors[1].text("kind")? == "Compile" && errors[1].num("line")? == 3.0 && errors[1].num("column")? == 18.0
+        assert errors[1].text("message")? == "type_mismatch: expected `u64`, found `str`\n3 |     let n: u64 = \"a\""
+        assert errors[2].text("kind")? == "Compile" && errors[2].num("line")? == 3.0
+        assert errors[3].text("kind")? == "Trap" && errors[3].num("line")? == 4.0
+        assert errors[3].text("message")? == "bounds_check: index 7 out of bounds for len 1"
+        assert errors[4].text("kind")? == "Timeout"
+        for i in 5..7 { assert errors[i].text("message")?.contains("pub fn run() -> T") }
+        assert errors[7].text("kind")? == "TooLarge"
+        assert errors[7].text("message")?.contains("180001 characters") && errors[7].text("message")?.contains("a list of 20000")
+        assert errors[8].text("kind")? == "Uncaught" && errors[8].text("message")?.contains("is outside")
+        assert mcpt_text(got[9])?.num("value")? == 2.0 && !got[9].has("result.isError")
+    }
+}
+
+// Each of these reaches past Cad. The compiler refuses the program.
+test "execute compiles no program that asks for more than Cad" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let bodies: [str] = [
+            "provide { std.sys.Host } { std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\" }",
+            "provide { std.sys.SystemFs } { std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\" }",
+            "provide { std.sys.SystemEnv } { std.sys.Env.var(\"HOME\") ?? \"no\" }",
+            "provide { std.os.Libc } { \"$${std.os.Libc.getpid()}\" }",
+            "std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\"",
+            "tsdraft.cli_mcp_skills(\"/etc\") ?? \"no\"",
+            "tsdraft.main(); \"ran\"",
+        ]
+        for body in bodies { s.program("pub fn run() -> str $MCPT_RUN { $body }") }
+        s.program("pub fn run() -> str needs { tsdraft.Cad, std.sys.Fs } fails { tsdraft.DrawingError } { std.sys.Fs.read_text(\"/etc/hostname\") ?? \"no\" }")
+        s.program("extern service C { fn getpid() -> i32 = \"getpid\"; }\npub fn run() -> str $MCPT_RUN { provide { C } { \"$${C.getpid()}\" } }")
+        s.program("@export(\"getpid\")\nfn mine() -> i32 { 1 }\npub fn run() -> str $MCPT_RUN { \"x\" }")
+        let got = s.run()?
+        assert got.len() == bodies.len()+3
+        for reply in got { assert mcpt_text(reply)?.text("error.kind")? == "Compile" }
+    }
+}
+
+test "execute runs a turn of the loop, and edit changes text found once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("sheet.json",mcpt_sheet()?.replace("\"units\":\"ft\"","\"units\":\"yd\""))?
+        s.file("a.txt","const a = 1;\nconst b = 1;\n")?
+        s.file("b.txt","aaaa")?
+        s.program("""
+            pub fn run() -> Vec<bool> $MCPT_RUN {
+                let before = tsdraft.Cad.render("sheet.json")?.flag("ok")?
+                tsdraft.Cad.edit("sheet.json", "\\"units\\":\\"yd\\"", "\\"units\\":\\"ft\\"")?
+                [before, tsdraft.Cad.render("sheet.json")?.flag("ok")?]
+            }
+            """)
+        s.program("""
+            pub fn run() -> Vec<str> $MCPT_RUN {
+                let said: Vec<str> = []
+                for (file, find) in [("a.txt", "= 1"), ("a.txt", "= 3"), ("b.txt", "aaa"), ("../b.txt", "a")] {
+                    try { tsdraft.Cad.edit(file, find, "X")? } catch { tsdraft.DrawingError { message } => said.push(message) }
+                }
+                tsdraft.Cad.edit("a.txt", "a = 1", "a = '$$&'")?
+                said
+            }
+            """)
+        let got = s.run()?
+        assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":[false,true]}"
+        let said = mcpt_text(got[1])?
+        assert said.text("value.0")?.contains("found \"= 1\" more than once in a.txt")
+        assert said.text("value.1")?.contains("found no \"= 3\" in a.txt")
+        assert said.text("value.2")?.contains("more than once") && said.text("value.3")?.contains("is outside")
+        assert std.sys.Fs.read_text("${s.dir}/work/a.txt")? == "const a = '$$&';\nconst b = 1;\n"
+        assert std.sys.Fs.read_text("${s.dir}/work/b.txt")? == "aaaa"
+    }
+}
+
+test "execute and render read a DXF and a DWG" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("plan.dxf",mcpt_plan()?)?
+        let _ = std.sys.Fs.copy_file("../test/workshop.dwg","${s.dir}/work/plan.dwg")?
+        s.program("""
+            pub fn run() -> Vec<str> $MCPT_RUN {
+                let seen: Vec<str> = []
+                let near = tsdraft.Cad.shows("plan.dxf", tsdraft.CadShows { near: [5.0, 0.0], within: .Some(1.0) })?
+                for e in near.list("entities")? { seen.push("$${e.text("kind")?} $${e.text("layer")?}") }
+                let sheet = tsdraft.Cad.shows("plan.dwg", tsdraft.CadShows { sheet: "A-101" })?
+                for e in sheet.list("entities")? { if e.has("viewport") && e.has("text") { seen.push(e.text("text")?) } }
+                seen
+            }
+            """)
+        s.call("render","{\"file\":\"plan.dwg\",\"images\":0}")
+        s.call("render","{\"file\":\"plan.dxf\",\"images\":0}")
+        s.call("shows","{\"file\":\"plan.dxf\"}")
+        let got = s.run()?
+        assert mcpt_text(got[0])?.value.encode() == "{\"ok\":true,\"value\":[\"line WALLS\",\"WORKSHOP\"]}"
+        assert mcpt_texts(mcpt_text(got[1])?.list("pictures")?,"shows")? == ["layout A-101","model"]
+        // Model space comes before the blank sheet that a DXF carries.
+        let pictures = mcpt_text(got[2])?.list("pictures")?
+        assert mcpt_texts(pictures,"shows")? == ["model","layout Layout1"]
+        assert pictures[1].at("blank")?.value.encode() == "true" && !pictures[0].has("blank")
+        assert mcpt_text(got[3])?.list("entities")?.len() == 1
+    }
+}
+
+test "a call cancelled before it starts gets no answer, and the ones after it do" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.file("a.txt","one")?
+        s.program("pub fn run() -> u64 $MCPT_RUN { tsdraft.Cad.edit(\"a.txt\", \"one\", \"two\")?; 0 }")
+        s.lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")
+        for n in 1..4 { s.program("pub fn run() -> u64 $MCPT_RUN { $n }") }
+        let values: Vec<f64> = []
+        for reply in s.run()? { values.push(mcpt_text(reply)?.num("value")?) }
+        assert values == [1.0,2.0,3.0] && std.sys.Fs.read_text("${s.dir}/work/a.txt")? == "one"
+    }
+}
+
+test "a program's log keeps its end, however much it wrote" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.program("""
+            pub fn run() -> u64 needs { tsdraft.Cad, std.sys.Stdio } fails { tsdraft.DrawingError } {
+                std.sys.Stdio.write_out(std.text.repeat("x", 8388608)) ?? ()
+                std.sys.Stdio.write_out("\\nTHE END\\n") ?? ()
+                1
+            }
+            """)
+        let got = mcpt_text(s.run()?[0])?
+        assert got.num("value")? == 1.0 && got.text("logs")?.ends_with("THE END\n")
+    }
+}
+
+priv fn mcpt_report(kind: str,subject: str,text: str = "") -> str {
+    let more = if text.is_empty() { "" } else { ",\"unknown\":\"dropped\",\"expected\":${std.json.encode(text)}" }
+    "{\"kind\":\"$kind\",\"subject\":\"$subject\"$more}"
+}
+
+test "off: the server lists no feedback tool, mentions none and keeps nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.ask("tools/list")
+        s.ask("initialize",MCPT_INIT)
+        s.call("feedback",mcpt_report("bug","render"))
+        let got = s.run()?
+        assert mcpt_texts(got[0].list("result.tools")?,"name")? == ["render","shows","execute"]
+        assert !got[1].text("result.instructions")?.contains("feedback")
+        assert got[2].num("error.code")? == -32602.0
+        assert fbt_saved(s.dir).is_empty()
+    }
+}
+
+test "on over MCP: the tool says what is sent, and an opt-out keeps the copy" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        s.ask("tools/list")
+        s.ask("initialize",MCPT_INIT)
+        s.call("feedback",mcpt_report("bug","render",FIRM))
+        let got = s.run([("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL","http://127.0.0.1:9/feedback"),("DO_NOT_TRACK","1")])?
+        let tools = got[0].list("result.tools")?
+        assert tools.len() == 4 && tools[3].text("name")? == "feedback"
+        assert tools[3].at("annotations")?.value.encode() == "{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":true}"
+        assert tools[3].text("description")?.contains("are never sent")
+        assert got[1].text("result.instructions")?.contains("call feedback")
+        let kept = mcpt_text(got[2])?
+        assert !kept.flag("sent")? && kept.text("reason")?.contains("DO_NOT_TRACK")
+        assert !kept.value.encode().contains("North West") && fbt_saved(s.dir).len() == 1
+    }
+}
+
+// From check-mcp-native.mjs: nothing a client names is outside the project,
+// whichever way it gets there, and no refusal leaves a file behind.
+test "every path a client names stays in the project" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let plan = mcpt_plan()?
+        s.file("plan.dxf",plan)?
+        s.file("plan.json",mcpt_sheet()?)?
+        s.file("made.dwg","taken")?
+        std.sys.Fs.write_atomic("${s.dir}/outside.dxf",plan)?
+        std.sys.Fs.symlink("..","${s.dir}/work/up")?
+        std.sys.Fs.symlink("new.dwg","${s.dir}/work/link.dwg")?
+        std.sys.Fs.make_dir_all("${s.dir}/work/nested")?
+        s.file("nested/plan.dxf",plan)?
+        std.sys.Fs.symlink("../..","${s.dir}/work/nested/out")?
+        let refused: [(str,str)] = [
+            ("{\"file\":\"-\"}","Give the path of a file"),
+            ("{\"file\":\"${s.dir}/outside.dxf\"}","is outside"),
+            ("{\"file\":\"up/outside.dxf\"}","is outside"),
+            ("{\"file\":\"nested/plan.dxf\"}","is outside"),
+            ("{\"file\":\"plan.dxf\",\"xrefs\":{\"A\":\"../outside.dxf\"}}","is outside"),
+            ("{\"file\":\"plan.dxf\",\"xrefs\":{\"A=B\":\"plan.dxf\"}}","without '='"),
+            ("{\"file\":\"plan.dxf\",\"xrefs\":{\"A\":\"plan.txt\"}}","Expected a DXF or DWG"),
+            ("{\"file\":\"plan.json\",\"dxf\":\"../spill.dxf\"}","is outside"),
+            ("{\"file\":\"plan.json\",\"dwg\":\"up/spill.dwg\"}","is outside"),
+            ("{\"file\":\"plan.json\",\"dwg\":\"made.dwg\"}","already exists"),
+            ("{\"file\":\"plan.json\",\"dwg\":\"link.dwg\"}","is a link"),
+            ("{\"file\":\"plan.json\",\"dxf\":\"made.txt\"}","ends in .dxf"),
+            ("{\"file\":\"plan.json\",\"out\":\"../\"}","Unsupported render option: out"),
+            ("{\"file\":\"plan.json\",\"pngz\":1}","Unsupported render option: pngz"),
+        ]
+        for (args,_) in refused { s.call("render",args) }
+        s.call("shows","{\"file\":\"plan.dxf\",\"xrefs\":{\"other\":\"../outside.dxf\"}}")
+        s.call("shows","{\"file\":\"plan.dxf\",\"within\":2}")
+        s.call("shows","{\"file\":\"up/outside.dxf\"}")
+        s.call("render","{\"file\":\"plan.json\",\"images\":0,\"dwg\":\"new-copy.dwg\"}")
+        let got = s.run()?
+        let accepted: Vec<str> = []
+        for i in 0..refused.len() {
+            let said = got[i].text("result.content.0.text")?
+            if !got[i].has("result.isError") || !said.contains(refused[i].1) { accepted.push("${refused[i].0} $said") }
+        }
+        for i in refused.len()..refused.len()+3 { assert got[i].flag("result.isError")? }
+        assert std.text.join(accepted,"\n") == ""
+        assert mcpt_text(got[refused.len()+3])?.at("dwg")?.value.encode() == "\"new-copy.dwg\""
+        assert std.sys.Fs.exists("${s.dir}/work/new-copy.dwg")?
+        for name in ["spill.dxf","spill.dwg","plan.dxf.svg","work/new.dwg"] { assert !std.sys.Fs.exists("${s.dir}/$name")? }
+        assert std.sys.Fs.read_text("${s.dir}/outside.dxf")? == plan && std.sys.Fs.read_text("${s.dir}/work/made.dwg")? == "taken"
+    }
+}
+
+// From check-mcp-transport.mjs.
+test "lines may end in CR, LF or the input's end, and one over 4 MiB is refused once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = mcpt_new(tmp.path())?
+        let ping = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":"
+        s.lines.push("\n \t\r")
+        s.lines.push("$ping 1}\r$ping 2}")
+        s.lines.push("$ping \"a\\\"漢🖊\"}")
+        s.lines.push("${std.text.repeat(" ",4194305)}$ping 9}")
+        s.lines.push("$ping 5}")
+        s.lines.push("{\"id\":1,\"result\":{}}")
+        s.lines.push("$ping 7}")
+        let seen: Vec<str> = []
+        for reply in s.run()? { seen.push("${reply.at("id")?.value.encode()} ${if reply.has("error") { "${reply.num("error.code")?.to_i64()}" } else { "ok" }}") }
+        assert seen == ["\"a\\\"漢🖊\" ok","null -32600","1 ok","2 ok","5 ok","7 ok"]
+    }
+}
