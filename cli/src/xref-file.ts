@@ -1,7 +1,8 @@
 // Where the command finds the file an xref's path names: from the folder of the file that holds
 // it, or else by its name in that folder, where CAD programs look next. An absolute path, from
 // `/`, `\` or a drive, and a network path are looked up by the file's name alone, since a path of
-// another machine finds nothing on this one.
+// another machine finds nothing on this one. A path that ends in neither `.dwg` nor `.dxf` is
+// looked for with `.dwg` added first, as CAD programs add it.
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -25,7 +26,12 @@ export function xrefFile(
     join(dirname(from), name),
   ]);
 
-  return [...places].find((at) => {
+  // A path that ends in a folder names no file to add `.dwg` to.
+  const tried = /\.(dwg|dxf)$|^\.{0,2}$/i.test(name)
+    ? [...places]
+    : [...places].flatMap((at) => [`${at}.dwg`, at]);
+
+  return tried.find((at) => {
     if (existsSync(at) && statSync(at).isFile()) return true;
     passed(at);
 
