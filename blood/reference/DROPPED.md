@@ -87,7 +87,7 @@ Random files and edits, answered by both libraries, show these differences that 
   which AutoCAD takes as one. Blood takes them as one.
 - Pictures of damaged files: a coordinate that is not a finite number, a stretched circle whose first turn is
   written `-90` or `90`, and a point drawn at no size.
-- Edits of damaged DWG files, 5 of 12,620: which of two problems is named first, and a copy in a file with two
+- Edits of damaged DWG files, 9 of 30,852: which of two problems is named first, and a copy in a file with two
   layouts of one name.
 - Names in damaged files: a `\U+` escape in a layout's name, and bytes that are no text in the name of a block.
 - A read of more than 128 MB as JSON is refused, the limit of npm's command. TypeScript's library had none.
@@ -146,7 +146,7 @@ Random files and edits, answered by both libraries, show these differences that 
   - `read-cache`: all 12 cases.
 - It tested npm's reading and drawing of parts of a file for speed. Blood reads and draws whole files, and saved runs hold the pictures.
   - `xref-reads`: "a partial edit suggests blocks to the sheet reader without supplying its geometry"; "an edited attachment shares a complete read but keeps only its own window"; "a missed layout, refusal, missing block or capped model falls back to a fresh read"; "xrefDeadline keeps 30 s or a quarter of the edit's time for the edit and its checks"; "editXrefs caps one read at 120 s and skips the reads the shared deadline reaches".
-  - `xref-areas`: all 4 cases.
+  - `xref-areas`: all 4 cases. Blood reads by area only a file that holds more than a read keeps. `media-size-tests.blood` checks that through `write`.
   - `sheet-preview`: all 4 cases.
   - `fields`: "the preview keeps fragments only while no picture ran out of its work on fields, and no text of fields is new".
 

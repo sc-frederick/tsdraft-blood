@@ -443,4 +443,5 @@ each font.
 | One run of a drawing                     | 10 seconds, or `--timeout`                  |
 | One edit in `tsdraft write`              | 5 minutes, or `--timeout`                   |
 | Pictures and other outputs of one render | 512 MiB                                     |
+| Image, PDF and shape files it shows      | 384 MiB                                     |
 | One PNG                                  | 16 million pixels. A tall one gets narrower |
