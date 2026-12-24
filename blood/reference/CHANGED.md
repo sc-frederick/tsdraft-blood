@@ -320,3 +320,4 @@ Limits that are gone, and other answers that were looked at one by one:
 - `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
 - `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
 - `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
+- Runs `command-write` 16 17 18 46 47 48: The usage line names a plan written in Blood, `--module plan.blood`, where TypeScript 0.9.1 names `plan.ts`
