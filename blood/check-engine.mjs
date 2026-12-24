@@ -114,7 +114,7 @@ function checkOwners(call) {
     return call(...args);
   });
 
-  for (const name of ["createDrawing", "DrawingBuilder", "editDrawing", "statementCall"])
+  for (const name of ["createDrawing", "DrawingBuilder", "editDrawing", "statementCall", "toSVG"])
     assert.equal(engine[name], reference[name], name + " must stay in TypeScript");
 
   const d = engine.createDrawing({ units: "in" });

@@ -188,8 +188,10 @@ export function drawingDiagnostics(library, drawing, refs, found) {
 }
 
 export function drawingPictures(library, drawing, options, sheets) {
-  if (sheets && library === installed) {
-    const pictures = engine.drawingPictures(drawing, { margin: 0, ...options });
+  if (library === installed) {
+    // The picture of a large model space takes half as long this way as in toSVG.
+    const drawn = sheets ? drawing : { ...drawing, layouts: [] };
+    const pictures = engine.drawingPictures(drawn, { margin: 0, ...options });
     if (pictures) {
       for (const [i, sheet] of pictures.layouts.entries()) {
         const layout = drawing.layouts[i];

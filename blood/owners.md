@@ -1,6 +1,6 @@
 # Who answers each public call
 
-`createEngine` in [engine.mjs](engine.mjs) sends 22 public calls to Blood. TypeScript answers the rest,
+`createEngine` in [engine.mjs](engine.mjs) sends 21 public calls to Blood. TypeScript answers the rest,
 including `createDrawing`, `DrawingBuilder` and `editDrawing`.
 
 A call goes to Blood when it does enough work at once to repay packing the drawing, and it is
@@ -35,13 +35,12 @@ or from the library's tests.
 | `toDWG`            |               8.5 |   2.5 |    0.9 |                   2011 |  274 |    215 |
 | `toDXF`            |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
 | `toPDF`            |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
-| `toSVG`            |               0.1 |   0.2 |    0.2 |                     17 |  101 |    104 |
 
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
 
-`lintEdit`, `toSVG`, `checkDrawingRead` and `checkEditedCopy` are still slower in Blood on the permit
-set. They stay because linting, editing and plotting belong to Blood, and packing takes most of that time.
+`lintEdit`, `checkDrawingRead` and `checkEditedCopy` are still slower in Blood on the permit set. They
+stay because linting and editing belong to Blood, and packing takes most of that time.
 
 ## TypeScript, over 1 ms in either language
 
@@ -71,6 +70,12 @@ set. They stay because linting, editing and plotting belong to Blood, and packin
 | `tableBox`\*            |             0.044 | 0.078 |  0.067 |                    0.8 |  1.1 |    1.3 |
 | `tablePicture`\*        |             0.052 |   0.1 |    0.1 |                    0.8 |  2.0 |    1.5 |
 | `toJSON`                |             0.015 | 0.027 |  0.022 |                    6.3 |   24 |     23 |
+| `toSVG`                 |               0.1 |   0.2 |    0.2 |                     17 |  101 |    104 |
+
+`toSVG` draws one picture, and TypeScript is quicker for each of the permit set's 15 sheets. Blood is
+quicker at a set of pictures, and at the whole model space of a large drawing. The command gets both
+from Blood's `drawingPictures`. On a laptop, the permit set's model takes 91 ms there and 168 ms in `toSVG`, and with
+all 15 sheets 123 ms against 550. Pictures it needs one at a time, such as a `--view`, come from `toSVG`.
 
 ## TypeScript, small answers
 
@@ -92,7 +97,6 @@ about 130 ms for Wasm, 89 ms for the native library and 83 ms for the Node addon
 | `toDWG`   |               100 |   36 |    3.1 |   3.0 |                   2249 |  506 |    194 |   206 |
 | `toDXF`   |                19 |   30 |    3.0 |   3.3 |                    730 |  329 |    153 |   144 |
 | `toPDF`   |                28 |   38 |    3.2 |   3.2 |                   1418 |  370 |    136 |   160 |
-| `toSVG`   |                11 |   28 |    3.2 |   3.4 |                     28 |  274 |    141 |   129 |
 
 For one small drawing in a fresh process, TypeScript finishes before the engine has loaded. `toDWG`
 is the exception, and about even.

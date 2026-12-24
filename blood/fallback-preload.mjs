@@ -20,7 +20,6 @@ const jobs = new Set([
   "toDXF",
   "toDWG",
   "toPDF",
-  "toSVG",
   "svgToPDF",
   "readDXF",
   "readDWG",

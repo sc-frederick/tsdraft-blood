@@ -87,8 +87,8 @@ favor one side. Each is 1.3 times the highest ratio in two or three runs of the
 same code. Such runs have differed by 12%, so less room would fail at random. A
 limit catches a job that gets clearly slower, such as the builder going back
 through Blood, and not a few percent. For those, time both versions in turn on
-one machine. `toSVG`, `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are
-measured but have no limit yet.
+one machine. `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured
+but have no limit yet.
 
 A change that makes a job faster should lower its limit in the same PR, or the
 gain can be lost without anyone noticing. Once CI has run twice on that code, on

@@ -78,7 +78,7 @@ function checkCalls() {
   const calls = read("calls").split("\n");
   assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
   assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
-  assert.ok(calls.includes("tsdraft_output"), "Blood rendered the drawing");
+  assert.ok(calls.includes("tsdraft_output"), "Blood wrote the DXF and PDF");
 }
 
 try {
@@ -248,6 +248,8 @@ export { createSession, toPNG, fromBytes, dxf };
     const external = batch.drawingPictures(other, sheet, {}, true);
     assert.equal(external.model, "foreign model");
     assert.equal(external.layouts[0].svg, "foreign A");
+    const alone = batch.drawingPictures(api, sheet, {}, false);
+    assert.deepEqual(alone, { model: original.toSVG(sheet, { margin: 0 }), layouts: [] });
     const warnings = await worker("worker/diagnostics");
     other.inspectText = () => [{ rule: "custom", message: "used caller's library", severity: "warning" }];
     assert.equal(warnings.textWarnings(other, sheet, {}, false)[0].rule, "custom");
@@ -318,6 +320,10 @@ export { createSession, toPNG, fromBytes, dxf };
     const callbacks = { fonts:{}, missing() {} };
     assert.deepEqual(api.svgToPDF(pictures, callbacks), original.svgToPDF(pictures, callbacks));
     assert.deepEqual(api.svgToPDF([special], callbacks), original.svgToPDF([special], callbacks));
+    // A drawing with an accessor is not packed whole. Its PDF is the one caller
+    // left of the renderer that draws a sheet's marks in Blood.
+    const accessor = { ...sheet, get entities() { return sheet.entities; } };
+    assert.deepEqual(api.toPDF(accessor), original.toPDF(sheet));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
     assert.deepEqual(api.layoutParagraph(paragraph), original.layoutParagraph(paragraph));
     assert.deepEqual(api.fromJSON(JSON.stringify(sheet)), sheet);
