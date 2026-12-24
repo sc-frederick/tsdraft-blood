@@ -41,6 +41,8 @@ priv struct Replay {
     priv open: u64 = 0
     /// Builders that a call the driver cannot make left behind the reference.
     priv behind: Set<str> = Set.new()
+    /// The views that view() returned, by the recorded object of each.
+    priv views: Map<str,DrawingView> = Map.new()
     priv kept: reference.Archive
     priv slack: u64
     /// The calls made so far, which a report names a difference by.
@@ -197,9 +199,23 @@ priv fn replay_weight(n: std.json.DocNode) -> f64 fails { Untyped } {
     replay_unnamed(replay_f64(n)?)?
 }
 
-// A definition given in place of its name is defined as it is used.
+// A definition given in place of its name is defined as it is used. In Blood that is a call of its own,
+// which may define the name again, so there is no such call to make where the drawing holds another.
+priv fn replay_held_other(d: DrawingBuilder, group: str, n: std.json.DocNode, keys: [str]) -> bool fails { Untyped } {
+    let record = d.records.get_view(author_record_key(group,replay_str(replay_need(n,"name")?)?)) ?? return false
+    let held = replay_parse(record)?
+    for key in keys {
+        let ours = if held.root().get(key) is .Some(v) { canonical_value(v) ?? "" } else { "" }
+        let given = if n.get(key) is .Some(v) { canonical_value(v) ?? "" } else { "" }
+        let plain = if key == "widthFactor" { "1" } else if key == "obliqueAngle" { "0" } else if key == "description" { "\"\"" } else { "" }
+        if (if ours.is_empty() { plain.clone() } else { ours }) != (if given.is_empty() { plain } else { given }) { return true }
+    }
+    false
+}
+
 priv fn replay_line_name(mut d: DrawingBuilder, n: std.json.DocNode) -> str fails { Untyped } {
     if !n.is_object() { return replay_str(n)? }
+    if d.standard.is_none() && replay_held_other(d,"linetypes",n,["description","pattern","marks"])? { fail Untyped { why:"another definition of a linetype, in an option" } }
     replay_linetype_call(mut d,n)?
     replay_str(replay_need(n,"name")?)?
 }
@@ -211,6 +227,7 @@ priv fn replay_linetype_call(mut d: DrawingBuilder, n: std.json.DocNode) fails {
 
 priv fn replay_style_name(mut d: DrawingBuilder, n: std.json.DocNode) -> str fails { Untyped } {
     if !n.is_object() { return replay_str(n)? }
+    if d.standard.is_none() && replay_held_other(d,"textStyles",n,["font","widthFactor","obliqueAngle"])? { fail Untyped { why:"another definition of a text style, in an option" } }
     replay_text_style_call(mut d,n)?
     replay_str(replay_need(n,"name")?)?
 }
@@ -220,11 +237,27 @@ priv fn replay_text_style_call(mut d: DrawingBuilder, n: std.json.DocNode) fails
     d.text_style(replay_str(replay_need(n,"name")?)?,replay_str(replay_need(n,"font")?)?,o)
 }
 
-// The view of this drawing with the recorded one's id.
+// Mark each view object among a call's arguments with the view it stands for.
+priv fn replay_shown_views(text: str, views: Map<str,DrawingView>) -> str {
+    let out = text.clone()
+    for id in views.keys_view() {
+        let head = "\"$$\":\"object\",\"id\":\"$id\","
+        if !out.contains(head) { continue }
+        let v = views.lookup(id) ?? continue
+        out = out.replace(head,"$head\"shown\":[${v.slot},${std.json.encode(v.ratio)},${v.metric},${v.units},${v.mark}],")
+    }
+    move out
+}
+
+// The view a recorded object stands for, or the view of this drawing with its id.
 priv fn replay_view(d: DrawingBuilder, n: std.json.DocNode) -> DrawingView fails { Untyped } {
     let id = replay_str(n)?
+    if n.get("shown") is .Some(v) {
+        return DrawingView { slot:cad_at(v,0).to_u64(),ratio:cad_at(v,1),metric:(if v.at(2) is .Some(m) { m.as_bool() ?? false } else { false }),
+            units:cad_at(v,3).to_u8(),mark:cad_at(v,4).to_u64(),name:view_name(id) }
+    }
     for i in 0..d.views.len() { if d.views[i].id == id { return d.views[i].shown } }
-    DrawingView { slot:d.views.len()+1 }
+    DrawingView { slot:d.views.len()+1,name:view_name(id) }
 }
 
 priv fn replay_mask(n: std.json.DocNode) -> (bool, i64, f64) fails { Untyped } {
@@ -265,6 +298,8 @@ priv fn replay_table_cell(n: std.json.DocNode) -> TableCell fails { Untyped } {
     if n.is_null() { return covered() }
     if n.as_str() is .Some(s) { return cell(s) }
     let spare = create_drawing()
+    // cell("A") is the plain text "A". A cell of nothing but its text is a value of its own.
+    if n.len() == 1 && n.get("text") is .Some(v) { return .Content(TableCellContent { text:.Some(replay_str(v)?) }) }
     let o = replay_cell_options(mut spare,n,["text"])?
     cell(if n.get("text") is .Some(v) { replay_str(v)? } else { UNSET_TEXT },o)
 }
@@ -360,6 +395,12 @@ priv fn replay_arguments(kept: reference.Archive, step: std.json.DocNode) -> str
     move out
 }
 
+// `centered: false` on a gradient is what leaving it out means, and in Blood the two are one option.
+priv fn replay_built(step: std.json.DocNode, want: str) -> str {
+    if lint_str(step,"fn") != "build" || !want.contains("\"centered\":false") { return want.clone() }
+    want.replace(",\"centered\":false","").replace("\"centered\":false,","")
+}
+
 // The answer of the reference, against the one Blood gave.
 priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answer: Answer) -> Option<str> {
     if step.get("error") is .Some(error) {
@@ -399,10 +440,11 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
         }
         .Json(got) => {
             if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
-            if mark == "value" { 
-                return reference.json_difference(reference.part_text(kept,"$id.json") ?? "null",got)
+            if mark == "value" {
+                return reference.json_difference(replay_built(step,reference.part_text(kept,"$id.json") ?? "null"),got)
             }
             let .Some(n) = result else { return .None }
+            if lint_str(step,"fn") == "build" { return reference.json_difference(replay_built(step,standard_raw(n)),got) }
             let raw = standard_raw(n)
             reference.json_difference(if raw.contains("\"$$\":\"object\"") { replay_plain(n) } else { raw },got)
         }
@@ -458,7 +500,7 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
             if step.get("on") is .Some(on) && step.get("error").is_none() { let _ = r.behind.insert(on.as_str() ?? "") }
             continue
         }
-        let text = replay_arguments(r.kept,step)?
+        let text = replay_shown_views(replay_arguments(r.kept,step)?,r.views)
         let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
         let start = std.sys.Clock.now()
         if name == "editDrawing" { replay_edit(mut r,step,args.root())? }

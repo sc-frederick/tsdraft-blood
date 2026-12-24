@@ -1,0 +1,590 @@
+// The fuzz of both readers, the picture and the editors: files bent group by group, bit by bit and
+// record by record. Each read gives what check_drawing_read passes, or a refusal, and nothing
+// else. Each picture is drawn or refused. An edit of a bent file is written and checked, or refused.
+// reading-fuzz-driver.blood runs many. A few runs are a test.
+namespace tsdraft
+
+/// The numbers of a run, the same for a seed.
+priv struct FzRandom { state: u32 }
+
+priv fn fz_random(seed: u64) -> FzRandom {
+    let state = (seed.wrapping_mul(2654435761) & 0xffffffff).to_u32()
+    FzRandom { state:if state == 0 { 1 } else { state } }
+}
+
+pub fn FzRandom.next(mut r: FzRandom) -> f64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    r.state.to_f64()/4294967296.0
+}
+
+pub fn FzRandom.index(mut r: FzRandom, n: u64) -> u64 { std.num.min((r.next()*n.to_f64()).to_u64(),if n == 0 { 0 } else { n-1 }) }
+
+pub fn FzRandom.pick(mut r: FzRandom, items: [str]) -> str { items[r.index(items.len())].clone() }
+
+priv struct FzGroup { code: str, value: str }
+
+priv fn fz_text(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? dx_ansi(bytes) }
+
+priv fn fz_groups(bytes: [u8]) -> Vec<FzGroup> {
+    let text = fz_text(bytes)
+    let lines = text.lines()
+    let out: Vec<FzGroup> = []
+    let i = 0u64
+    while i+1 < lines.len() { out.push(FzGroup { code:lines[i].clone(),value:lines[i+1].clone() }); i += 2 }
+    out
+}
+
+priv fn fz_copy(g: FzGroup) -> FzGroup { FzGroup { code:g.code.clone(),value:g.value.clone() } }
+
+/// `list` without the groups from `from` to `to`, and with `count` copies of `more` in their place.
+priv fn fz_splice(list: [FzGroup], from: u64, to: u64, more: [FzGroup], count: u64 = 1) -> Vec<FzGroup> {
+    let out: Vec<FzGroup> = []
+    for i in 0..from { out.push(fz_copy(list[i])) }
+    for _ in 0..count { for g in more { out.push(fz_copy(g)) } }
+    for i in to..list.len() { out.push(fz_copy(list[i])) }
+    out
+}
+
+const FZ_NUMBERS: [str; 10] = ["0","1","-1","4294967295","1e308","-1e308","1e999","NaN","","1.#QNAN"]
+const FZ_HANDLES: [str; 5] = ["0","FFFFFFFFFFFFFFFF","DEADBEEF","11111111111111111","zz"]
+const FZ_CODES: [str; 34] = ["0","1","2","5","8","10","11","40","41","42","66","70","71","72","73","90","102","76","170","172",
+    "177","290","296","300","301","302","303","304","305","330","340","341","360","1001"]
+const FZ_KINDS: [str; 28] = ["LINE","TEXT","INSERT","ATTRIB","SEQEND","POLYLINE","LWPOLYLINE","VERTEX","MTEXT","DIMENSION",
+    "MULTILEADER","LEADER","HATCH","WIPEOUT","SORTENTSTABLE","DICTIONARYVAR","SECTION","ENDSEC","BLOCK","ENDBLK","DICTIONARY",
+    "EOF","IMAGE","PDFUNDERLAY","OLE2FRAME","SPLINE","ACAD_TABLE","FIELD"]
+
+/// Bytes: bits flipped, a range zeroed, or the file cut.
+priv fn fz_bytes(bytes: [u8], mut r: FzRandom) -> Vec<u8> {
+    let out = bytes.to_vec()
+    let kind = r.index(3)
+    if kind == 0 {
+        for _ in 0..1+r.index(20) { if !out.is_empty() { let at = r.index(out.len()); out[at] = out[at]^(1u8 << r.index(8).to_u8()) } }
+    } else if kind == 1 {
+        let (a,b) = (r.index(out.len()+1),r.index(out.len()+1))
+        for i in std.num.min(a,b)..std.num.max(a,b) { out[i] = 0 }
+    } else { out.truncate(r.index(out.len()+1)) }
+    out
+}
+
+/// A record's groups: from one group 0 to the next.
+priv fn fz_record(groups: [FzGroup], mut r: FzRandom) -> (u64,u64) {
+    let start = r.index(groups.len())
+    while start > 0 && groups[start].code.trim() != "0" { start -= 1 }
+    let end = start+1
+    while end < groups.len() && groups[end].code.trim() != "0" { end += 1 }
+    (start,std.num.min(end,groups.len()))
+}
+
+/// One DXF bent from `bytes`, by a few steps each of a kind `r` picks.
+priv fn fz_bend(bytes: [u8], mut r: FzRandom) -> Vec<u8> {
+    if r.next() < 0.15 { return fz_bytes(bytes,mut r) }
+    let groups = fz_groups(bytes)
+    for _ in 0..1+r.index(4) {
+        if groups.is_empty() { break }
+        let at = r.index(groups.len())
+        match r.index(12) {
+            0 => {
+                let other = r.index(groups.len())
+                let code = groups[at].code.clone()
+                groups[at].code = groups[other].code.clone()
+                groups[other].code = move code
+            }
+            1 => {
+                let (from,to) = fz_record(groups,mut r)
+                let copies = std.num.min(1+r.index(200),1000000/std.num.max(1u64,to-from))
+                groups = fz_splice(groups,to,to,groups[from..to],copies)
+            }
+            2 => {
+                let value = groups[at].value.clone()
+                let end = r.index(value.len()+1)
+                while end > 0 && end < value.len() && (value.byte(end) & 192) == 128 { end -= 1 }
+                groups[at].value = value[0..end].clone()
+            }
+            3 => { groups[at].value = groups[at].value.repeat(1+r.index(if r.next() < 0.1 { 5000 } else { 50 })) }
+            4 => { groups[at].value = r.pick(FZ_NUMBERS) }
+            5 => {
+                let own = for g in groups { if g.code.trim() == "5" { break g.value.clone() } } else { "" }
+                groups[at].value = if r.next() < 0.5 && !own.is_empty() { move own } else { r.pick(FZ_HANDLES) }
+            }
+            6 => {
+                if r.next() < 0.5 { groups = fz_splice(groups,at,at+1,[]) }
+                else { let (from,to) = fz_record(groups,mut r); groups = fz_splice(groups,from,to,[]) }
+            }
+            7 => { groups[at].code = if r.next() < 0.03 { "${r.index(1100)}" } else { r.pick(FZ_CODES) } }
+            8 => {
+                let more: Vec<FzGroup> = []
+                more.push(FzGroup { code:"  0",value:r.pick(FZ_KINDS) })
+                groups = fz_splice(groups,at,at,more)
+            }
+            9 => {
+                // Blocks that insert themselves, nested deep.
+                let start = for i in 1..groups.len() { if groups[i].value == "BLOCKS" && groups[i-1].value == "SECTION" { break i+1 } } else { 0u64 }
+                let depth = if r.next() < 0.2 { 10000 } else { 1+r.index(10) }
+                if start > 0 { groups = fz_splice(groups,start,start,fz_blocks(depth)) }
+            }
+            10 => {
+                let handles: Vec<u64> = []
+                for i in 0..groups.len() { if groups[i].code.trim() == "5" { handles.push(i) } }
+                if handles.len() > 1 {
+                    let value = groups[handles[r.index(handles.len())]].value.clone()
+                    groups[handles[r.index(handles.len())]].value = move value
+                }
+            }
+            _ => {
+                // A run of a record's groups repeated, up to a million groups in all.
+                let (from,to) = fz_record(groups,mut r)
+                let start = from+r.index(to-from)
+                let end = std.num.min(to,start+1+r.index(std.num.min(40u64,to-start)))
+                let copies = std.num.min(1+r.index(2000),1000000/std.num.max(1u64,end-start))
+                groups = fz_splice(groups,end,end,groups[start..end],copies)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for g in groups { out.push_bytes(std.bytes.of_str("${g.code}\r\n${g.value}\r\n")) }
+    out.view_of().to_vec()
+}
+
+/// A chain of blocks each inserting the next, the last one itself.
+priv fn fz_blocks(depth: u64) -> Vec<FzGroup> {
+    let out: Vec<FzGroup> = []
+    for i in 0..depth {
+        let next = if i+1 == depth { i } else { i+1 }
+        for (code,value) in [("  0","BLOCK"),("  2","B$i"),(" 70","0"),(" 10","0"),(" 20","0"),("  0","INSERT"),("  8","0"),
+            ("  2","B$next"),(" 10","0"),(" 20","0"),("  0","ENDBLK")] { out.push(FzGroup { code:code.clone(),value:value.clone() }) }
+    }
+    out
+}
+
+priv fn fz_flip(mut data: Vec<u8>, from: u64, to: u64, mut r: FzRandom) {
+    if to <= from { return }
+    for _ in 0..1+r.index(8) {
+        let at = from+r.index(to-from)
+        data[at] = if r.next() < 0.7 { data[at]^(1u8 << r.index(8).to_u8()) } else { [0u8,255,128,85,1][r.index(5)] }
+    }
+}
+
+/// One DWG bent from `bytes`: its records under a checksum that matches, a section, or its bytes.
+priv fn fz_bend_dwg(bytes: [u8], mut r: FzRandom) -> Vec<u8> fails { DrawingError } {
+    let way = r.next()
+    let version = if bytes.len() > 6 && bytes[0] == 'A' { (std.num.parse_u64(dx_ansi(bytes[4..6])) ?? 0).to_u8() } else { 0u8 }
+    if way < 0.2 || version == 21 {
+        if r.next() < 0.5 { return fz_bytes(bytes,mut r) }
+        let out = bytes.to_vec()
+        fz_flip(mut out,0,if r.next() < 0.3 { std.num.min(1024u64,out.len()) } else { out.len() },mut r)
+        return move out
+    }
+    let file = dg_open(bytes)?
+    if version == 15 {
+        // The records stand in the file as they are.
+        let bad = 0u64
+        let map = dg_map(file.sound("AcDb:Handles")?,mut bad)?
+        let out = bytes.to_vec()
+        fz_records(mut out,map,false,mut r)
+        return move out
+    }
+    let names: Vec<str> = []
+    let parts: Vec<Vec<u8>> = []
+    for part in mut file.parts {
+        if part.name.is_empty() || !part.problem.is_empty() { continue }
+        names.push(part.name.clone())
+        parts.push(std.mem.replace(mut part.data,[]))
+    }
+    let objects = for i in 0..names.len() { if names[i] == "AcDb:AcDbObjects" { break i } } else { names.len() }
+    let handles = for i in 0..names.len() { if names[i] == "AcDb:Handles" { break i } } else { names.len() }
+    if objects == names.len() || handles == names.len() { fail drawing_error("No objects") }
+    if r.next() < 0.85 {
+        let bad = 0u64
+        let map = dg_map(parts[handles],mut bad)?
+        fz_records(mut parts[objects],map,version >= 24,mut r)
+    } else {
+        let at = r.index(parts.len())
+        let end = parts[at].len()
+        fz_flip(mut parts[at],0,end,mut r)
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(names.len().to_u32())
+    for i in 0..names.len() { container_record(mut data,(i+1).to_u32(),std.bytes.of_str(names[i]),parts[i]) }
+    let out: Vec<u8> = Vec.filled(data.len()*2+65536,0)
+    let size = container(data,mut out.view_of_mut()).to_u64()
+    if size == 0 { fail drawing_error("No container") }
+    out.truncate(size)
+    for i in 0..6 { out[i] = bytes[i] }
+    move out
+}
+
+/// Bits of a few records turned, and each record's checksum made to match again.
+priv fn fz_records(mut data: Vec<u8>, map: [DgEntry], sized: bool, mut r: FzRandom) {
+    if map.is_empty() { return }
+    let table = object_crc_table()
+    for _ in 0..1+r.index(5) {
+        let entry = map[r.index(map.len())]
+        if entry.offset < 0.0 || entry.offset+8.0 > data.len().to_f64() { continue }
+        let start = entry.offset.to_u64()
+        let at = start
+        let size = 0u64
+        let shift = 0u64
+        loop {
+            if at+2 > data.len() || shift > 45 { break }
+            let word = std.bytes.load_u16_le(data,at).to_u64()
+            size |= (word & 0x7fff) << shift
+            shift += 15
+            at += 2
+            if (word & 0x8000) == 0 { break }
+        }
+        if sized {
+            // The size of the handles stands before the data.
+            while at < data.len() && (data[at] & 128) != 0 { at += 1 }
+            at += 1
+        }
+        let end = at+size
+        if end+2 > data.len() { continue }
+        fz_flip(mut data,if r.next() < 0.1 { start } else { at },end,mut r)
+        if r.next() < 0.92 {
+            let sum = object_crc(data[start..end],table)
+            data[end] = (sum & 255).to_u8()
+            data[end+1] = (sum >> 8).to_u8()
+        }
+    }
+}
+
+/// How one run went. A copy that fails a check is what TypeScript gives of such a file as well.
+@derive(Copy)
+pub enum FzOutcome { Read, Refused, Edited, Failed }
+
+/// What is wrong with a read of `bytes`, or empty.
+priv fn fz_problem(bytes: [u8], dwg: bool, options: str, mut r: FzRandom, mut how: FzOutcome, mut note: str) -> str {
+    let settings = std.json.Doc.parse(options) ?? return "bad options $options"
+    how = .Refused
+    let text = read_file_with(bytes,settings,dwg) catch {
+        DrawingError { message, .. } => { return if message.is_empty() { "a refusal with no words" } else { "" } }
+    }
+    how = .Read
+    if text.len() > 134217728 { return "its answer is ${text.len()} bytes" }
+    if text.len() > DRAWING_JSON_LIMIT { return "" }
+    let read = std.json.Doc.parse_with(text,std.json.ParseOptions { surrogates:.Reject }) ?? return "its answer is no JSON"
+    let problems = check_drawing_read(read)
+    if !problems.is_empty() { return "its answer is no read: ${problems[0]}" }
+    if !dwg {
+        let f = xe_open(bytes)
+        let at = 0u64
+        for i in 0..f.records.len() {
+            if f.records[i].start != at { return "record $i starts at ${f.records[i].start}, not $at" }
+            at = f.records[i].end
+        }
+        if at != bytes.len() && !f.capped { return "its records hold $at of ${bytes.len()} bytes" }
+    }
+    if !cad_bool(settings.root(),"geometry") { return "" }
+    let layouts = cad_field(read.root(),"layouts")
+    let none = std.json.Doc.parse("{}") ?? return "bad"
+    for i in 0..std.num.min(5u64,layouts.len()+1) {
+        let name: Option<str> = if i == 0 { .None } else { .Some(cad_str(layouts.at(i-1) ?? break,"name")) }
+        // A picture is drawn or refused.
+        let _ = try read_picture(read,name,none,.None,SceneOptions { file:"a-101.dxf" })
+    }
+    let edit = fz_edit(read.root(),mut r)
+    if edit.is_empty() { return "" }
+    fz_try(bytes,read,dwg,options,edit,mut how,mut note)
+}
+
+/// Makes one edit of a file and checks the copy. Gives what is wrong, and in `note` what came of it.
+priv fn fz_try(bytes: [u8], read: std.json.Doc, dwg: bool, options: str, edit: str, mut how: FzOutcome, mut note: str) -> str {
+    let plan = std.json.Doc.parse(edit) ?? return "bad edit $edit"
+    let _ = try edit_preview(plan,read,true)
+    let given = "{\"options\":$options,\"edit\":$edit"
+    let written = edit_copy(bytes,plan,read,dwg) catch { DrawingError { message, .. } => {
+        note = "$given,\"refused\":${std.json.encode(message)}}"
+        return if message.is_empty() { "an edit refused with no words" } else { "" }
+    } }
+    how = .Edited
+    let checks = check_edited_copy(bytes,read,plan,written,dwg) catch { DrawingError { message, .. } => { return "the check of the copy stopped: $message" } }
+    let made = std.json.Doc.parse(checks) ?? return "the checks are no JSON"
+    let it = made.root().elems()
+    while it.next(made.root()) is .Some(check) { if !cad_bool(check,"passed") { how = .Failed } }
+    note = "$given,\"sha256\":\"${std.enc.hex_str_in(std.crypto.sha256(written),.Lower)}\",\"checks\":$checks}"
+    ""
+}
+
+/// An entity an edit may name: its handle, its kind, a point it holds and its attributes' tags.
+priv struct FzPick { handle: str, kind: str, at: GeoPoint, tags: Vec<str> = [] }
+
+priv fn fz_picks(list: std.json.DocNode, mut out: Vec<FzPick>) {
+    if !list.is_array() { return }
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let handle = cad_str(e,"handle")
+        if handle.is_empty() { continue }
+        let at = GeoPoint { x:0.0,y:0.0 }
+        for key in ["at","from","center","points","corners","paperCenter"] {
+            let p = e.get(key) ?? continue
+            if p.at(0) is .Some(first) { if first.is_array() { p = first } }
+            at = cad_pair(p)
+            break
+        }
+        let pick = FzPick { handle,kind:cad_str(e,"kind"),at }
+        let tags = cad_field(e,"attributes")
+        let scan = tags.elems()
+        while scan.next(tags) is .Some(a) { pick.tags.push(cad_str(a,"tag")) }
+        out.push(move pick)
+    }
+}
+
+/// A number near what files hold: often small and whole, now and then far or bad.
+priv fn fz_size(mut r: FzRandom) -> str {
+    match r.index(12) {
+        0 => "0", 1 => "1", 2 => "-1", 3 => "1e12", 4 => "90", 5 => "0.001",
+        6 => "360", 7 => model_number((r.next()*8.0).floor()), _ => model_number((r.next()-0.5)*60.0),
+    }
+}
+
+priv fn fz_pair(mut r: FzRandom) -> str { "[${fz_size(mut r)},${fz_size(mut r)}]" }
+
+priv fn fz_near(p: GeoPoint, by: f64) -> str { "[${model_number(p.x+by)},${model_number(p.y+by)}]" }
+
+priv fn fz_pick_text(mut r: FzRandom, list: [str]) -> str { list[r.index(list.len())].clone() }
+
+/// The names a read's list holds, as JSON strings, and one it does not hold.
+priv fn fz_names(read: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = ["\"NONE\""]
+    let list = cad_field(read,key)
+    let it = list.elems()
+    while it.next(list) is .Some(n) { out.push(std.json.encode(cad_str(n,"name"))) }
+    out
+}
+
+priv fn fz_transform(mut r: FzRandom) -> str {
+    match r.index(6) {
+        0 => "{\"by\":${fz_pair(mut r)}}"
+        1 => "{\"about\":${fz_pair(mut r)},\"rotate\":${fz_pick_text(mut r,["90","180","45","-30","360","0"])}}"
+        2 => "{\"about\":${fz_pair(mut r)},\"scale\":${fz_pick_text(mut r,["2","0.5","1","-1","0"])}}"
+        3 => "{\"mirror\":[${fz_pair(mut r)},${fz_pair(mut r)}]}"
+        4 => "{\"about\":${fz_pair(mut r)},\"rotate\":30,\"scale\":1.5,\"by\":${fz_pair(mut r)}}"
+        _ => "{\"by\":[1,2]}"
+    }
+}
+
+priv fn fz_words(mut r: FzRandom) -> str {
+    fz_pick_text(mut r,["\"NEW\"","\"\"","\"%%c12 é\"","\"\\\\PA\\\\H2x;B\"","\"{x\"","{\"replace\":[\"A\",\"B\"]}","{\"replace\":[\"\",\"B\"]}"])
+}
+
+/// The changes a statement asks for: one or two of an entity's.
+priv fn fz_changes(read: std.json.DocNode, p: FzPick, mut r: FzRandom) -> str {
+    let out: Vec<str> = []
+    for _ in 0..1+r.index(2) {
+        let (key,value) = match r.index(12) {
+            0 => ("color",fz_pick_text(mut r,["1","0","256","7","300"]))
+            1 => { let names = fz_names(read,"layers"); ("layer",names[r.index(names.len())].clone()) }
+            2 => { let names = fz_names(read,"linetypes"); ("linetype",names[r.index(names.len())].clone()) }
+            3 => ("lineweight",fz_pick_text(mut r,["0.25","\"ByLayer\"","\"Default\"","0.3","13"]))
+            4 => ("linetypeScale",fz_size(mut r))
+            5 => ("height",fz_size(mut r))
+            6 => ("width",fz_size(mut r))
+            7 => ("trueColor",fz_pick_text(mut r,["255","16777215","-1"]))
+            8 => ("move",fz_transform(mut r))
+            9 => {
+                if p.tags.is_empty() { ("text",fz_words(mut r)) }
+                else { ("attributes","{${std.json.encode(p.tags[r.index(p.tags.len())])}:${fz_words(mut r)}}") }
+            }
+            _ => ("text",fz_words(mut r))
+        }
+        let name = "\"$key\":"
+        let held = for text in out { if text.starts_with(name) { break true } } else { false }
+        if !held { out.push("$name$value") }
+    }
+    "{${std.text.join(out,",")}}"
+}
+
+/// A statement about an entity, a layer, a viewport or an xref.
+priv fn fz_statement(read: std.json.DocNode, picks: [FzPick], views: [FzPick], mut r: FzRandom) -> str {
+    let p = picks[r.index(picks.len())]
+    let handles = "[${std.json.encode(p.handle)}]"
+    if r.next() < 0.2 { handles = "[${std.json.encode(p.handle)},${std.json.encode(picks[r.index(picks.len())].handle)}]" }
+    match r.index(13) {
+        0 => "{\"kind\":\"erase\",\"handles\":$handles}"
+        1 | 2 => "{\"kind\":\"move\",\"handles\":$handles,\"transform\":${fz_transform(mut r)}}"
+        3 | 4 => "{\"kind\":\"copy\",\"handles\":$handles,\"transform\":${fz_transform(mut r)}}"
+        5 => "{\"kind\":\"stretch\",\"handles\":$handles,\"window\":[${fz_near(p.at,-0.01)},${fz_near(p.at,if r.next() < 0.5 { 0.01 } else { 100.0 })}],\"by\":${fz_pair(mut r)}}"
+        6 => {
+            let points: Vec<str> = []
+            for _ in 0..1+r.index(5) { points.push(fz_near(p.at,(r.next()*10.0).floor())) }
+            let bulges = if r.next() < 0.3 { ",\"bulges\":[0.5,0]" } else { "" }
+            "{\"kind\":\"vertices\",\"handle\":${std.json.encode(p.handle)},\"points\":${dx_array(points)}$bulges}"
+        }
+        7 => {
+            let names = fz_names(read,"layers")
+            let change = fz_pick_text(mut r,["\"color\":1","\"on\":false","\"frozen\":true","\"locked\":true,\"plot\":false","\"lineweight\":0.5","\"linetype\":\"Continuous\"","\"trueColor\":255"])
+            "{\"kind\":\"layer\",\"name\":${names[r.index(names.len())]},\"changes\":{$change}}"
+        }
+        8 => {
+            let h = if views.is_empty() { p.handle.clone() } else { views[r.index(views.len())].handle.clone() }
+            let change = match r.index(6) {
+                0 => "\"center\":${fz_pair(mut r)}", 1 => "\"ratio\":${fz_size(mut r)}", 2 => "\"twist\":${fz_size(mut r)}",
+                3 => "\"on\":false", 4 => "\"width\":${fz_size(mut r)},\"height\":2", _ => "\"freeze\":[\"0\"]",
+            }
+            "{\"kind\":\"viewport\",\"handle\":${std.json.encode(h)},\"changes\":{$change}}"
+        }
+        9 => {
+            let names = fz_names(read,"xrefs")
+            "{\"kind\":\"xref\",\"name\":${names[r.index(names.len())]},\"changes\":{\"path\":\"new/a.dwg\"}}"
+        }
+        _ => "{\"kind\":\"change\",\"handle\":${std.json.encode(p.handle)},\"changes\":${fz_changes(read,p,mut r)}}"
+    }
+}
+
+/// What an edit adds: lines, notes, a dimension and an insert, by a definition the file may hold.
+priv fn fz_additions(read: std.json.DocNode, mut r: FzRandom) -> str {
+    let some: Vec<str> = []
+    let blocks = fz_names(read,"blocks")
+    let styles = fz_names(read,"textStyles")
+    let layer = if r.next() < 0.7 { "0" } else { "NEW" }
+    for n in 0..1+r.index(3) {
+        let head = "\"layer\":\"$layer\",\"id\":\"a$n\""
+        some.push(match r.index(5) {
+            0 => "{\"kind\":\"text\",$head,\"at\":${fz_pair(mut r)},\"height\":0.2,\"value\":\"HI é\",\"style\":${styles[r.index(styles.len())]}}"
+            1 => "{\"kind\":\"circle\",$head,\"center\":${fz_pair(mut r)},\"radius\":2}"
+            2 => "{\"kind\":\"insert\",$head,\"block\":${blocks[r.index(blocks.len())]},\"at\":${fz_pair(mut r)},\"scale\":[1,1],\"rotation\":0}"
+            3 => "{\"kind\":\"polyline\",$head,\"points\":[[0,0],${fz_pair(mut r)},[1,1]],\"closed\":true}"
+            _ => "{\"kind\":\"line\",$head,\"from\":[0,0],\"to\":${fz_pair(mut r)}}"
+        })
+    }
+    let sheets = fz_names(read,"layouts")
+    let layouts = if r.next() < 0.3 { "${sheets[r.index(sheets.len())]}:[{\"kind\":\"line\",\"layer\":\"0\",\"from\":[0,0],\"to\":[1,1],\"id\":\"b\"}]" } else { "" }
+    let definitions = if layer == "NEW" && r.next() < 0.8 { "\"layers\":[{\"name\":\"NEW\",\"color\":3}]" } else { "" }
+    "{\"model\":${dx_array(some)},\"layouts\":{$layouts},\"definitions\":{$definitions}}"
+}
+
+/// An edit of a few of the entities a read holds, or empty where it holds none.
+priv fn fz_edit(read: std.json.DocNode, mut r: FzRandom) -> str {
+    let picks: Vec<FzPick> = []
+    let views: Vec<FzPick> = []
+    fz_picks(cad_field(cad_field(read,"model"),"entities"),mut picks)
+    for key in ["layouts","blocks"] {
+        let spaces = cad_field(read,key)
+        let it = spaces.elems()
+        while it.next(spaces) is .Some(space) {
+            fz_picks(cad_field(space,"entities"),mut picks)
+            fz_picks(cad_field(space,"viewports"),mut views)
+        }
+    }
+    if picks.is_empty() { return "" }
+    let steps: Vec<str> = []
+    for _ in 0..1+r.index(3) { steps.push(fz_statement(read,picks,views,mut r)) }
+    let only = if read.get("only") is .Some(part) { ",\"only\":${standard_raw(part)}" } else { "" }
+    let more = if r.next() < 0.3 { ",\"additions\":${fz_additions(read,mut r)}" } else { "" }
+    let units = if r.next() < 0.5 { ",\"units\":\"in\"" } else { "" }
+    "{\"format\":0,\"file\":\"a.dxf\",\"sha256\":${std.json.encode(cad_str(read,"sha256"))},\"name\":\"r1\"$units$only,\"statements\":${dx_array(steps)}$more}"
+}
+
+/// The options of one read. A fifth of those with geometry keep a layout and an area.
+priv fn fz_options(bytes: [u8], dwg: bool, mut r: FzRandom) -> str {
+    let out: Vec<str> = []
+    if r.next() < 0.7 {
+        out.push("\"geometry\":true")
+        if r.next() < 0.2 {
+            let empty = std.json.Doc.parse("{}") ?? return "{}"
+            let names: Vec<str> = []
+            let text = read_file_with(bytes,empty,dwg) ?? ""
+            let read = std.json.Doc.parse(if text.is_empty() { "{}" } else { text }) ?? return "{}"
+            {
+                let list = cad_field(read.root(),"layouts")
+                let it = list.elems()
+                while it.next(list) is .Some(layout) { names.push(std.json.encode(cad_str(layout,"name"))) }
+            }
+            let sheet = if names.is_empty() { "" } else { "\"layouts\":[${names[r.index(names.len())]}]," }
+            let at: Vec<str> = []
+            for _ in 0..4 { at.push(model_number((r.next()-0.5)*10000.0)) }
+            out.push("\"only\":{$sheet\"areas\":[[[${at[0]},${at[1]}],[${at[2]},${at[3]}]]]}")
+        }
+    }
+    for key in ["oleObjects","olePictures","fieldText"] { if r.next() < 0.3 { out.push("\"$key\":true") } }
+    "{${std.text.join(out,",")}}"
+}
+
+/// `count` edits of one file bent as `fuzz_run` bends it, each on its own, with no pictures between.
+/// `notes` takes what came of each.
+pub fn fuzz_edits(files: [Vec<u8>], seed: u64, count: u64, mut how: FzOutcome, mut bent: Vec<u8>, mut notes: Vec<str>) -> str {
+    let r = fz_random(seed)
+    bent = files[r.index(files.len())].clone()
+    let dwg = bent.len() > 6 && bent[0] == 'A' && bent[1] == 'C'
+    for _ in 0..r.index(3) {
+        let next = if dwg { fz_bend_dwg(bent,mut r) ?? break } else { fz_bend(bent,mut r) }
+        bent = move next
+    }
+    let options = fz_options(bent,dwg,mut r)
+    if !options.contains("geometry") { options = "{\"geometry\":true}" }
+    let settings = std.json.Doc.parse(options) ?? return "bad options $options"
+    how = .Refused
+    let text = read_file_with(bent,settings,dwg) ?? return ""
+    how = .Read
+    if text.len() > DRAWING_JSON_LIMIT { return "" }
+    let read = std.json.Doc.parse(text) ?? return "its answer is no JSON"
+    for _ in 0..count {
+        let edit = fz_edit(read.root(),mut r)
+        if edit.is_empty() { return "" }
+        let note = ""
+        let one = FzOutcome.Read
+        let why = fz_try(bent,read,dwg,options,edit,mut one,mut note)
+        if !why.is_empty() { return "$why, by $edit, read with $options" }
+        match one { .Failed => { how = .Failed }, .Edited => { if how is .Read { how = .Edited } }, _ => {} }
+        notes.push(move note)
+    }
+    ""
+}
+
+/// The pictures of one file bent as `fuzz_run` bends it: model space and its first layouts.
+/// `notes` takes the hash of each, or why it is refused.
+pub fn fuzz_pictures(files: [Vec<u8>], seed: u64, mut how: FzOutcome, mut bent: Vec<u8>, mut notes: Vec<str>, whole: bool = false) -> str {
+    let r = fz_random(seed)
+    bent = files[r.index(files.len())].clone()
+    let dwg = bent.len() > 6 && bent[0] == 'A' && bent[1] == 'C'
+    for _ in 0..1+r.index(3) {
+        let next = if dwg { fz_bend_dwg(bent,mut r) ?? break } else { fz_bend(bent,mut r) }
+        bent = move next
+    }
+    let options = "{\"geometry\":true,\"olePictures\":true,\"fieldText\":true}"
+    let settings = std.json.Doc.parse(options) ?? return "bad options $options"
+    how = .Refused
+    let text = read_file_with(bent,settings,dwg) ?? return ""
+    how = .Read
+    if text.len() > DRAWING_JSON_LIMIT { return "" }
+    let read = std.json.Doc.parse(text) ?? return "its answer is no JSON"
+    let none = std.json.Doc.parse("{}") ?? return "bad"
+    let layouts = cad_field(read.root(),"layouts")
+    for i in 0..std.num.min(5u64,layouts.len()+1) {
+        let name: Option<str> = if i == 0 { .None } else { .Some(cad_str(layouts.at(i-1) ?? break,"name")) }
+        let said = if name is .Some(n) { ",\"layout\":${std.json.encode(n)}" } else { "" }
+        let answer = ""
+        let svg = read_picture(read,name,none,.None,SceneOptions { file:"a-101.dxf" }) catch { DrawingError { message, .. } => { answer = "\"refused\":${std.json.encode(message)}"; "" } }
+        if answer.is_empty() { answer = "\"size\":${svg.len()},\"sha256\":\"${std.enc.hex_str_in(std.crypto.sha256(std.bytes.of_str(svg)),.Lower)}\"" }
+        if whole { answer.push(",\"svg\":${std.json.encode(svg)}") }
+        notes.push("{\"options\":$options$said,$answer}")
+    }
+    ""
+}
+
+/// One run: a file of `files` bent up to three times, read, drawn and edited. Gives what is wrong,
+/// and in `note` its edit and what came of it.
+pub fn fuzz_run(files: [Vec<u8>], seed: u64, mut how: FzOutcome, mut bent: Vec<u8>, mut note: str) -> str {
+    let r = fz_random(seed)
+    bent = files[r.index(files.len())].clone()
+    let dwg = bent.len() > 6 && bent[0] == 'A' && bent[1] == 'C'
+    for _ in 0..1+r.index(3) {
+        let next = if dwg { fz_bend_dwg(bent,mut r) ?? break } else { fz_bend(bent,mut r) }
+        bent = move next
+    }
+    let options = fz_options(bent,dwg,mut r)
+    let why = fz_problem(bent,dwg,options,mut r,mut how,mut note)
+    if why.is_empty() { "" } else { "$why, read with $options" }
+}
+
+/// The files the fuzz starts from: what toDXF and toDWG write of drawings made to hold each kind.
+pub fn fuzz_seeds() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { DrawingError } {
+    let out: Vec<Vec<u8>> = []
+    for name in ["01.dxf","02.dxf","03.dxf","04.dxf","05.dxf","06.dxf","07.dxf","08.dxf","09.dxf","10.dxf",
+        "01-32.dwg","02-15.dwg","03-27.dwg","04-24.dwg","05-18.dwg","06-21.dwg"] {
+        out.push(reference.bytes("reading-files/seeds/$name") ?? fail drawing_error("No seed $name"))
+    }
+    move out
+}

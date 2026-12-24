@@ -143,6 +143,46 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
     }
 }
 
+// Whether the lines of a read hatch's pattern draw: none does of a pattern
+// that gives a number too large, or over a million lines.
+priv fn scene_pattern_drawn(e: std.json.DocNode, lines: std.json.DocNode) -> bool {
+    let box = cad_empty()
+    let loops = cad_field(e,"loops")
+    let scan = loops.elems()
+    while scan.next(loops) is .Some(ring) {
+        let points = scene_corner_list(ring)
+        let bulges = cad_field(ring,"bulges")
+        let arcs = bulges.elems()
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i+1)%points.len()]
+            let bend = if arcs.next(bulges) is .Some(v) { (v.as_f64() ?? 0.0).abs() } else { 0.0 }
+            let grow = bend*js_hypot(b.x-a.x,b.y-a.y)/2.0
+            for pt in [a,b] {
+                cad_include(mut box,GeoPoint { x: pt.x-grow,y: pt.y-grow })
+                cad_include(mut box,GeoPoint { x: pt.x+grow,y: pt.y+grow })
+            }
+        }
+    }
+    if !(box.low.x <= box.high.x && box.low.y <= box.high.y) { return false }
+    let reach: f64 = 0.0
+    let count: f64 = 0.0
+    let each = lines.elems()
+    while each.next(lines) is .Some(line) {
+        let angle = cad_num(line,"angle")
+        let base = cad_point(line,"base")
+        let offset = cad_point(line,"offset")
+        reach = reach.max(angle.abs()).max(base.x.abs()+base.y.abs()).max(offset.x.abs()+offset.y.abs())
+        let dashes = cad_field(line,"dashes")
+        let runs = dashes.elems()
+        while runs.next(dashes) is .Some(dash) { reach = reach.max((dash.as_f64() ?? 0.0).abs()) }
+        let d = cad_direction(angle)
+        let across = (box.high.x-box.low.x)*d.y.abs()+(box.high.y-box.low.y)*d.x.abs()
+        count += (across/offset.y.abs()).floor()+1.0
+    }
+    reach < 1e100 && count <= 1000000.0
+}
+
 priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
     pen: ScenePen, tag: SceneTag, gradient: u64, scope: str, mut definition: str, mut box: GeoBox) -> str fails { DrawingError } {
     let shade = SceneShade {}
@@ -172,8 +212,9 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
             let v = cad_rounded(pt)
             all.push(v)
         }
-        if all.len() < 2 { fail drawing_error("Invalid hatch loop") }
-        if ring.get("bulges").is_some() {
+        if p.reading && all.is_empty() { continue }
+        if all.len() < 2 && !p.reading { fail drawing_error("Invalid hatch loop") }
+        if all.len() > 1 && ring.get("bulges").is_some() {
             let scratch = scene_scratch()
             cad_polyline(mut scratch,ring,true,mut box)?
         }
@@ -207,6 +248,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         if definition.is_empty() { return "<g $mark/>" }
         return "<path d=\"${scene_str(move path)}\" fill=\"url(#$id)\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\" data-gradient=\"\"/>"
     }
+    if p.reading && !patterned && path.is_empty() { return "<g $mark/>" }
     if !patterned { return "<path d=\"${scene_str(move path)}\" fill=\"${pen.color}\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\"/>" }
     let pattern = cad_field(e,"pattern")
     let user = pattern.get("spacing").is_some()
@@ -221,6 +263,7 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
     let lines = cad_field(source,"lines")
     let count: u64 = if user { if cad_bool(pattern,"crossed") { 2 } else { 1 } } else { lines.len() }
     let it = lines.elems()
+    if p.reading && !scene_pattern_drawn(e,lines) { return "<g $mark/>" }
     let budget: u64 = 2000000
     for i in 0..count {
         let line = it.next(lines) ?? root

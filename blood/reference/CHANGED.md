@@ -87,6 +87,12 @@ it is refused:
 - `cli-shows` 31
 - `command` 13 14 15 16 17 18 19 20 21 22 23 24
 
+`lint` declined two calls and gives TypeScript's error for them now. It leaves out the warning TypeScript
+adds, that a viewport shows none of the drawing, until the error is fixed. A drawing with an error is
+not written either way:
+
+- calls of `model` 1284 1427
+
 ### Runs of npm's own command
 
 The 186 runs in the `npm-*` files are commands that npm's tests in `cli/test` ran. npm 0.9.1 was
@@ -182,6 +188,10 @@ Only the command's name in a message changed, from `tsdraft-blood` to npm's `tsd
 - `write-dwg` 33 34 35 36 37 38
 - `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29
 - `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+
+`lint` declined these and answers them in full now, word for word as TypeScript 0.9.1 does:
+
+- calls of `model` 617 619 621 691 765 842 844 888 890 956 966 1017 1019 1026 1056 1062 1064 1086 1147 1199 1212 1226 1259 1261 1263 1267 1269 1276 1279 1281 1286 1288 1290 1293 1295 1472 1476 1498 1502 1504 1507 1510 1531 1533 1537 1542
 
 ## Removed runs
 

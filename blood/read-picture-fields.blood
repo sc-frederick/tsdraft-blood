@@ -42,29 +42,86 @@ priv fn rp_part(code: str,evaluation: f64) -> str {
     ""
 }
 
-// Do not introduce a name into a formatting escape or a partially written
-// Unicode sequence. A name adjacent to an incomplete code stays saved.
-priv fn rp_literal_place(before: str) -> bool {
-    if before.ends_with("%") { return false }
-    let escape = false
-    let formatting = false
-    for c in before.chars() {
-        if formatting {
-            if c == ';' { formatting = false }
-        } else if escape {
-            escape = false
-            if c == 'f' || c == 'F' || c == 'C' || c == 'c' || c == 'H' || c == 'W' || c == 'Q' ||
-                c == 'A' || c == 'p' || c == 'S' || c == 'T' { formatting = true }
-        } else if c == '\\' { escape = true }
+// How deep the groups of a paragraph go. A deeper one is malformed.
+priv const RP_NESTING: u64 = 16
+
+/// Whether the text before `at`, back to `from`, could join with a value put there into a code: an
+/// escape `\U+XXXX` or `\M+NXXXX` with fewer digits than it needs, a backslash not itself escaped,
+/// or a `%`, which a value's `%d` could make a degree sign.
+priv fn rp_unfinished(value: str, at: u64, from: u64) -> bool {
+    if at == from { return false }
+    if value.byte(at-1) == '%' { return true }
+    let start = at
+    while start > from && at-start < 8 && value.byte(start-1) != '\\' { start -= 1 }
+    if start == from || value.byte(start-1) != '\\' { return false }
+    let text: view str = value[start..at]
+    let letter = if text.is_empty() { 0u8 } else { text.byte(0) }
+    let digits: view str = value[std.num.min(start+2,at)..at]
+    let bare = text.len() == 1 && (letter == 'U' || letter == 'u' || letter == 'M' || letter == 'm')
+    if !text.is_empty() && !bare {
+        if text.len() < 2 || text.byte(1) != '+' || !rp_hex(digits) { return false }
+        if letter == 'U' || letter == 'u' { if digits.len() > 3 { return false } }
+        else if letter == 'M' || letter == 'm' {
+            if digits.len() > 4 || (!digits.is_empty() && (digits.byte(0) < '1' || digits.byte(0) > '5')) { return false }
+        } else { return false }
     }
-    if formatting || escape { return false }
-    for marker in ["\\U","\\u","\\M","\\m"] {
-        if before.ends_with(marker) { return false }
-        let at = before.find_from("$marker+",if before.len() < 7 { 0 } else { before.len()-7 }) ?? continue
-        let tail = before[at+3..before.len()].clone()
-        if tail.len() < 4 && (tail.is_empty() || !dx_handle(tail).is_empty()) { return false }
+    // Only a backslash that starts a code: one after an even run of them.
+    let run = 0u64
+    while start-1-run > from && value.byte(start-2-run) == '\\' { run += 1 }
+    run%2 == 0
+}
+
+priv fn rp_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false }
     }
     true
+}
+
+/// Whether every span stands in literal text, where a value put in it can form no code with what is
+/// around it, and the codes and groups of the text are whole.
+priv fn rp_literal_places(value: str, spans: [(u64,u64)]) -> bool {
+    // Each span is one letter here, which the parser passes as it would the span.
+    let text = ""
+    let marks: Vec<u64> = []
+    let from = 0u64
+    for (start,end) in spans {
+        if rp_unfinished(value,start,from) { return false }
+        text.push(value[from..start])
+        marks.push(text.len())
+        text.push("x")
+        from = end
+    }
+    text.push(value[from..value.len()])
+    let next = 0u64
+    let depth = 0u64
+    let seen = ""
+    let i = 0u64
+    while i < text.len() {
+        let (end,code) = le_read_code(text,i,mut seen) catch { DrawingError { .. } => (i+7,0u8) }
+        if next < marks.len() && marks[next] == i && end == i+1 { next += 1 }
+        if code == '{' { depth += 1; if depth > RP_NESTING { return false } }
+        if code == '}' { if depth == 0 { return false }; depth -= 1 }
+        if text.byte(i) == '\\' {
+            if i+1 == text.len() { return false }
+            let letter = text.byte(i+1)
+            let ends = letter == 'S' || (code == 1 && !(letter == 'L' || letter == 'l' || letter == 'O' || letter == 'o' || letter == 'K' || letter == 'k'))
+            if ends && !rp_ended(text,i+2,letter == 'S') { return false }
+        }
+        i = end
+    }
+    depth == 0 && next == marks.len()
+}
+
+/// Whether a code whose argument starts at `at` has its `;`.
+priv fn rp_ended(text: str, at: u64, escapes: bool) -> bool {
+    let i = at
+    while i < text.len() {
+        if text.byte(i) == ';' { return true }
+        i += if escapes && text.byte(i) == '\\' { 2 } else { 1 }
+    }
+    false
 }
 
 // A repeated read visits exactly the same MTEXT tape in the same order.
@@ -117,7 +174,7 @@ priv fn rp_decide(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
     let original = ""
     let out = ""
     let fallback = false
-    let allow = true
+    let spans: Vec<(u64,u64)> = []
     loop {
         let at = template.find_from(marker,from) ?? break
         let start = at+marker.len()
@@ -128,6 +185,7 @@ priv fn rp_decide(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
         let before = template[from..at]
         let (kind,text) = tokens[index]
         original.push(before)
+        let place = original.len()
         original.push(text)
         out.push(before)
         if original.len() > value.len() { break }
@@ -135,7 +193,7 @@ priv fn rp_decide(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
         else if host || kind.is_empty() || (kind != "layout" && notes.file.is_empty()) ||
             (kind == "capitals" && !notes.ascii) { fallback = true; out.push(text) }
         else {
-            if !rp_literal_place(before) { allow = false }
+            spans.push((place,original.len()))
             if kind == "layout" { out.push(rp_literal(notes.layout)) }
             else if kind == "file" { out.push(rp_literal(notes.file)) }
             else { out.push(rp_literal(notes.file.ascii_upper_str())) }
@@ -143,7 +201,7 @@ priv fn rp_decide(mut notes: ReadNotes,host: bool,e: std.json.DocNode) -> str {
         from = end+2
     }
     original.push(template[from..template.len()])
-    if seen.len() != parts.len() || original != value || !allow { rp_count(mut notes.near,saved); return value }
+    if seen.len() != parts.len() || original != value || !(spans.is_empty() || rp_literal_places(value,spans)) { rp_count(mut notes.near,saved); return value }
     if fallback { rp_count(mut notes.near,saved) }
     if !rp_field_name(notes.layout) { return value }
     out.push(template[from..template.len()])
