@@ -131,11 +131,11 @@ function Find-TestClangExe {
         $cands.Add((Join-Path $env:USERPROFILE "scoop\apps\llvm\current\bin\clang.exe"))
     }
     $cands.Add("C:\Program Files\LLVM\bin\clang.exe")
-    foreach ($year in @("2026", "2022")) {
-        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
-            $cands.Add("C:\Program Files\Microsoft Visual Studio\$year\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise", "Insiders")) {
+            $cands.Add("C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
         }
-        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$year\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
+        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
     }
     $cands.Add("C:\Program Files (x86)\LLVM\bin\clang.exe")
     foreach ($c in $cands) {
@@ -412,13 +412,57 @@ try {
     $shaLockPath = Join-Path $WorkDir "archive-hash-lock.bin"
     [System.IO.File]::WriteAllBytes($shaLockPath, [byte[]]@(1, 2, 3, 4, 5))
     $shaLockExpected = Get-BloodFileSha256 -Path $shaLockPath
+    $shaLockSums = Join-Path $WorkDir "archive-hash-lock-sums.txt"
+    $shaLockRoot = Join-Path $WorkDir "install-archive-hash-lock"
+    [System.IO.File]::WriteAllText($shaLockSums, "$shaLockExpected  archive-hash-lock.bin`n")
     $shaWriter = [System.IO.File]::Open($shaLockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
     try {
         $shaShareRejected = $false
         try { [void](Get-BloodFileSha256 -Path $shaLockPath) } catch { $shaShareRejected = $true }
         Assert-True $shaShareRejected "Get-BloodFileSha256 rejects concurrent writer during archive verification"
+        $copyShareRejected = $false
+        try {
+            [void](Invoke-BloodInstall -ArchivePath $shaLockPath -ChecksumsPath $shaLockSums -InstallRoot $shaLockRoot -NoPathUpdate -SkipDoctor)
+        } catch { $copyShareRejected = ($_.Exception.GetBaseException() -is [System.IO.IOException]) }
+        Assert-True $copyShareRejected "Offline archive snapshot rejects an already open writer"
+        Assert-True (-not (Test-Path -LiteralPath $shaLockRoot)) "Concurrent writer refusal leaves install root absent"
     } finally { $shaWriter.Dispose() }
     Assert-True ((Get-BloodFileSha256 -Path $shaLockPath) -eq $shaLockExpected) "Get-BloodFileSha256 hashes after writer closes"
+
+    # Mark the oversized fixture sparse through its owned handle; this needs no
+    # elevation and avoids allocating a real 512 MiB file for the refusal test.
+    if (-not ('BloodInstallerTestSparse' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class BloodInstallerTestSparse {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(SafeFileHandle file, uint code,
+        IntPtr input, uint inputSize, IntPtr output, uint outputSize,
+        out uint returned, IntPtr overlapped);
+}
+'@
+    }
+    $largeArchive = Join-Path $WorkDir "blood-0.0.1-windows-x86_64.zip"
+    $largeSums = Join-Path $WorkDir "large-archive-sums.txt"
+    $largeRoot = Join-Path $WorkDir "install-large-archive"
+    $largeFile = [System.IO.File]::Create($largeArchive)
+    try {
+        $returned = [uint32]0
+        if (-not [BloodInstallerTestSparse]::DeviceIoControl($largeFile.SafeFileHandle, 0x900c4,
+                [IntPtr]::Zero, 0, [IntPtr]::Zero, 0, [ref]$returned, [IntPtr]::Zero)) {
+            throw [System.ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        $largeFile.SetLength(512MB + 1)
+    } finally { $largeFile.Dispose() }
+    [System.IO.File]::WriteAllText($largeSums, ("0" * 64) + "  " + [System.IO.Path]::GetFileName($largeArchive) + "`n")
+    $largeRejected = $false
+    try {
+        [void](Invoke-BloodInstall -ArchivePath $largeArchive -ChecksumsPath $largeSums -InstallRoot $largeRoot -NoPathUpdate -SkipDoctor)
+    } catch { $largeRejected = ($_.Exception.Message -match 'Archive exceeds maximum size of 536870912 bytes') }
+    Assert-True $largeRejected "Offline archive snapshot rejects a sparse file above 512 MiB before hashing"
+    Assert-True (-not (Test-Path -LiteralPath $largeRoot)) "Oversized offline archive leaves install root absent"
 
     Assert-True ($null -ne (Assert-BloodHttpsUrl -Url "https://github.com/anomalyco/blood/releases/download/v0.0.2/blood-0.0.2-windows-x86_64.zip")) "Assert-BloodHttpsUrl accepts https:// URL"
     $httpRejected = $false
@@ -872,6 +916,51 @@ try {
     }
     Assert-True $emptyReleaseThrewExpected "Resolve-BloodReleaseDownloadUrls emits clean diagnostic (no StrictMode PropertyNotFoundException) on empty GitHub releases"
 
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }))) "Select-BloodReleaseTag returns null when only prerelease releases exist"
+    Assert-True ((Select-BloodReleaseTag -Releases @([pscustomobject]@{ prerelease = $true; tag_name = "v0.0.4" }, [pscustomobject]@{ tag_name = "v0.0.3" })) -eq "v0.0.3") "Select-BloodReleaseTag skips prerelease and accepts stable release"
+    $winCandidates = @(
+        [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+        [pscustomobject]@{ tag_name = "v0.0.17"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.17-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.16"; draft = $true;  prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.16-windows-x86_64.zip" }) },
+        [pscustomobject]@{ tag_name = "v0.0.15"; draft = $false; prerelease = $false },
+        [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+    )
+    Assert-True ((Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "x86_64") -eq "v0.0.12") "Select-BloodReleaseTag -WindowsArch skips missing-zip, prerelease, draft, and assetless releases"
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases $winCandidates -WindowsArch "aarch64")) "Select-BloodReleaseTag -WindowsArch returns null when no release matches arch"
+    $script:seenFallback = $false
+    $script:fallbackUri = $null
+    $fallbackResolved = & {
+        function Invoke-RestMethod {
+            param($Uri, $Headers, [switch]$UseBasicParsing)
+            if ($Uri -like '*/releases/latest') {
+                return [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) }
+            }
+            $script:seenFallback = $true
+            $script:fallbackUri = $Uri
+            return @(
+                [pscustomobject]@{ tag_name = "v0.0.18"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.18-linux-x86_64.tar.gz" }) },
+                [pscustomobject]@{ tag_name = "v0.0.13"; draft = $false; prerelease = $true;  assets = @([pscustomobject]@{ name = "blood-0.0.13-windows-x86_64.zip" }) },
+                [pscustomobject]@{ tag_name = "v0.0.12"; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = "blood-0.0.12-windows-x86_64.zip" }) }
+            )
+        }
+        Resolve-BloodReleaseDownloadUrls -Version "latest" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl ""
+    }
+    Assert-True ($script:seenFallback -and $script:fallbackUri -eq 'https://api.github.com/repos/anomalyco/blood/releases?per_page=100' -and $fallbackResolved.Version -eq "0.0.12" -and $fallbackResolved.ArchiveName -eq "blood-0.0.12-windows-x86_64.zip") "Resolve-BloodReleaseDownloadUrls falls back past latest without Windows ZIP to latest stable with ZIP"
+    $smartSample = "C:\Users\O'Brien" + [char]0x2019 + "s\Blood\bin"
+    $smartEscaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($smartSample)
+    $smartParsed = [scriptblock]::Create("'$smartEscaped'").Invoke()[0]
+    Assert-True ($smartParsed -eq $smartSample) "EscapeSingleQuotedStringContent preserves ASCII and Unicode smart single quotes"
+    $unitRegSubKey = "Software\BloodInstallerUnitTest-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $prevProcPath = $env:Path
+        $unitBin = Join-Path $WorkDir "unit-path-bin"
+        $u1 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        $u2 = Update-BloodUserPathRegistry -PathToken $unitBin -ExpandedBinDir $unitBin -RegistrySubKey $unitRegSubKey
+        Assert-True ($u1.Changed -eq $true -and $u1.ProcessChanged -eq $false -and $u2.Changed -eq $false -and $u2.ProcessChanged -eq $false -and $env:Path -eq $prevProcPath) "Update-BloodUserPathRegistry reports ProcessChanged=$false on isolated subkey without mutating process PATH"
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($unitRegSubKey, $false)
+    }
+
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $true })) "PATH removal enabled when path_updated=true"
     Assert-True (-not (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ path_updated = $false }))) "PATH removal skipped when path_updated=false"
     Assert-True (Test-BloodShouldRemoveUserPath -Manifest ([pscustomobject]@{ product = "blood" })) "PATH removal enabled for legacy manifest lacking path_updated"
@@ -880,6 +969,39 @@ try {
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "") -eq $hostCanonArch) "Resolve-BloodCanonicalArch auto-detects host arch ($hostCanonArch) when omitted"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "arm64") -eq "aarch64") "Resolve-BloodCanonicalArch maps arm64 -> aarch64"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "x64") -eq "x86_64") "Resolve-BloodCanonicalArch maps x64 -> x86_64"
+
+    # Visual Studio 2026 ("18") toolchain discovery regression tests (#144)
+    $prevProcArch = $env:PROCESSOR_ARCHITECTURE
+    $prevProcArchW64 = $env:PROCESSOR_ARCHITEW6432
+    try {
+        $env:PROCESSOR_ARCHITECTURE = "AMD64"
+        $env:PROCESSOR_ARCHITEW6432 = ""
+        $x64LlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs18X64Comm = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin"
+        $vs18X64Ins  = "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\Llvm\x64\bin"
+        $vs26X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs22X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+        $idx18 = [Array]::IndexOf($x64LlvmDirs, $vs18X64Bt86)
+        $idx26 = [Array]::IndexOf($x64LlvmDirs, $vs26X64Bt86)
+        $idx22 = [Array]::IndexOf($x64LlvmDirs, $vs22X64Bt86)
+        Assert-True (($x64LlvmDirs -contains $vs18X64Comm) -and ($x64LlvmDirs -contains $vs18X64Ins) -and ($idx18 -ge 0) -and ($idx18 -lt $idx26) -and ($idx26 -lt $idx22)) "Get-BloodStandardLlvmDirs (x64) probes Visual Studio 18 before 2026 and 2022"
+
+        $env:PROCESSOR_ARCHITECTURE = "ARM64"
+        $armLlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18ArmBt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\ARM64\bin"
+        Assert-True ($armLlvmDirs -contains $vs18ArmBt86) "Get-BloodStandardLlvmDirs (ARM64) probes Visual Studio 18 BuildTools ARM64 bin"
+    } finally {
+        $env:PROCESSOR_ARCHITECTURE = $prevProcArch
+        $env:PROCESSOR_ARCHITEW6432 = $prevProcArchW64
+    }
+    $vsMockPf64 = Join-Path $WorkDir "vs-mock-pf64"
+    $vsMockPf86 = Join-Path $WorkDir "vs-mock-pf86"
+    $vsMock18Bt = Join-Path $vsMockPf86 "Microsoft Visual Studio\18\BuildTools"
+    $vsMock22Cm = Join-Path $vsMockPf64 "Microsoft Visual Studio\2022\Community"
+    New-Item -ItemType Directory -Force -Path $vsMock18Bt, $vsMock22Cm | Out-Null
+    $vsFallback = @(Get-BloodVisualStudioFallbackRoots -ProgramFilesRoots @($vsMockPf64, $vsMockPf86, $vsMockPf86))
+    Assert-True ($vsFallback.Count -eq 2 -and $vsFallback[0] -eq $vsMock18Bt -and $vsFallback[1] -eq $vsMock22Cm) "Get-BloodVisualStudioFallbackRoots orders Visual Studio 18 (x86 BuildTools) ahead of 2022 (Program Files) without duplicates"
 
     # Verify install.ps1 and uninstall.ps1 NEVER call [Environment]::SetEnvironmentVariable via PowerShell AST
     $instTokens = $null; $instErrs = $null
@@ -1129,6 +1251,160 @@ try {
     Assert-True ($expectedOkRun.ExitCode -eq 0) "Matching -ExpectedSha256 (uppercase) succeeds"
     Assert-True (Test-Path -LiteralPath (Join-Path $expectedOkRoot "bin\blood.exe")) "Matching -ExpectedSha256 extracted bin\blood.exe"
 
+    # Replace the caller's archive after hashing but before extraction.
+    $swapDir = Join-Path $WorkDir "archive-swap"
+    $swapTemp = Join-Path $swapDir "temp"
+    $swapTempTarget = Join-Path $swapDir "temp-target"
+    New-Item -ItemType Directory -Force -Path $swapTempTarget | Out-Null
+    New-Item -ItemType Junction -Path $swapTemp -Target $swapTempTarget | Out-Null
+    $swapAcl = Get-Acl -LiteralPath $swapTempTarget
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::WorldSid, $null)
+    $swapAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $everyone, 'Modify', 'ContainerInherit, ObjectInherit', 'InheritOnly', 'Allow'))
+    $swapAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $everyone, 'ReadAndExecute, CreateFiles, CreateDirectories', 'None', 'None', 'Allow'))
+    Set-Acl -LiteralPath $swapTempTarget -AclObject $swapAcl
+    $swapSource = Join-Path $swapDir $pkg1.ArchiveName
+    [System.IO.File]::Copy($pkg1.ArchivePath, $swapSource)
+    $swapRoot = Join-Path $WorkDir "install-archive-swap"
+    $swapState = @{ Source = $swapSource; Replacement = $pkg2.ArchivePath; Temp = $swapTemp; Swapped = $false; Private = $false }
+    $swapAction = {
+        [System.IO.File]::Copy($swapState.Replacement, $swapState.Source, $true)
+        $swapState.Swapped = $true
+        $files = @(Get-ChildItem -LiteralPath $swapState.Temp -File -Force)
+        if ($files.Count -eq 1) {
+            $probe = $null
+            try {
+                $probe = [System.IO.File]::Open($files[0].FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite,
+                    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            } catch {
+                $swapState.Private = ($_.Exception.GetBaseException() -is [System.IO.IOException])
+            } finally {
+                if ($null -ne $probe) { $probe.Dispose() }
+            }
+        }
+    }.GetNewClosure()
+    $swapBreakpoint = Set-PSBreakpoint -Command Expand-BloodVerifiedArchive -Action $swapAction
+    $savedTemp = $env:TEMP
+    $savedTmp = $env:TMP
+    try {
+        $env:TEMP = $swapTemp
+        $env:TMP = $swapTemp
+        & $installScript -ArchivePath $swapSource -ChecksumsPath $pkg1.ChecksumsPath -ExpectedSha256 $pkg1Sha -InstallRoot $swapRoot -NoPathUpdate -SkipDoctor
+    } finally {
+        $env:TEMP = $savedTemp
+        $env:TMP = $savedTmp
+        Remove-PSBreakpoint -Breakpoint $swapBreakpoint
+    }
+    Assert-True ($swapState.Swapped -and (Get-BloodFileSha256 -Path $swapSource) -eq $pkg2.Sha256) "Caller archive was replaced between verification and extraction"
+    Assert-True $swapState.Private "Snapshot excludes other opens even under permissive temporary-directory ACLs"
+    $swapManifest = [System.IO.File]::ReadAllText((Join-Path $swapRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+    Assert-True ($swapManifest.archive -eq $pkg1.ArchiveName -and $swapManifest.sha256 -eq $pkg1Sha) "Manifest records original archive name and trusted digest"
+    Assert-True ($swapManifest.version_banner -eq "blood 0.0.1 (mock-v1)" -and (& (Join-Path $swapRoot "bin\blood.exe") --version) -eq "blood 0.0.1 (mock-v1)") "Installer smoke-ran and installed the verified payload"
+    Assert-True (@(Get-ChildItem -LiteralPath $swapTemp -Force).Count -eq 0) "Archive swap left no temporary files"
+
+    # Exercise the real download entry point, with only the HTTP transport mocked.
+    & {
+        $mock = @{ ArchiveUrl = "https://fixture.invalid/$($pkg1.ArchiveName)"; SumsUrl = "https://fixture.invalid/SHA256SUMS.txt" }
+        $pathLikeName = "escaped-windows-$hostCanonArch.zip"
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $mock.User = $identity.User } finally { $identity.Dispose() }
+        function Invoke-WebRequest {
+            param($Uri, $OutFile, $Headers, [switch]$UseBasicParsing)
+            if ($Uri -eq $mock.SumsUrl) {
+                $mock.Sums = $OutFile
+                $acl = Get-Acl -LiteralPath ([System.IO.Path]::GetDirectoryName($OutFile))
+                $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+                $mock.Private = ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and
+                    $rules[0].IdentityReference.Equals($mock.User) -and $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Equals($mock.User))
+                if ($mock.Mode -eq 'pathlike-name') {
+                    [System.IO.File]::WriteAllText($OutFile, "$pkg1Sha  $pathLikeName`n", [System.Text.UTF8Encoding]::new($false))
+                } else {
+                    [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg1.ChecksumsPath))
+                }
+            } elseif ($Uri -eq $mock.ArchiveUrl) {
+                $mock.ArchiveRequests++
+                $mock.Archive = $OutFile
+                if ([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($OutFile)) -ne [System.IO.Path]::GetDirectoryName($mock.Sums)) {
+                    throw "Archive download escaped private staging: $OutFile"
+                }
+                $acl = Get-Acl -LiteralPath $mock.Sums
+                $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+                $mock.SumsPrivate = ($rules.Count -eq 1 -and $rules[0].IdentityReference.Equals($mock.User))
+                if ($mock.Mode -eq 'rewrite-sums') {
+                    # Even the installer identity replacing staged sums cannot change
+                    # the digest already obtained before the archive request.
+                    [System.IO.File]::WriteAllText($mock.Sums, "$($pkg2.Sha256)  $($pkg1.ArchiveName)`n", [System.Text.UTF8Encoding]::new($false))
+                    [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg2.ArchivePath))
+                } else {
+                    [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg1.ArchivePath))
+                }
+            } else { throw "Unexpected mock download: $Uri" }
+        }
+        $savedTemp = $env:TEMP
+        $savedTmp = $env:TMP
+        try {
+            $env:TEMP = $swapTemp
+            $env:TMP = $swapTemp
+            foreach ($mode in @('post-hash', 'rewrite-sums', 'pin-mismatch', 'pathlike-name')) {
+                $mock.Mode = $mode
+                $mock.ArchiveRequests = 0
+                $mock.Private = $false
+                $mock.SumsPrivate = $false
+                $mock.Blocked = $false
+                $mock.Replacement = $pkg2.ArchivePath
+                $downloadRoot = Join-Path $WorkDir "install-download-$mode"
+                $downloadArgs = @{ Version = "0.0.1"; ArchiveUrl = $mock.ArchiveUrl; ChecksumsUrl = $mock.SumsUrl
+                    InstallRoot = $downloadRoot; NoPathUpdate = $true; SkipDoctor = $true }
+                $breakpoint = $null
+                if ($mode -eq 'post-hash') {
+                    $action = {
+                        try { [System.IO.File]::Copy($mock.Replacement, $mock.Archive, $true) } catch {
+                            $mock.Blocked = (($_.Exception.GetBaseException().HResult -band 0xffff) -eq 32)
+                        }
+                    }.GetNewClosure()
+                    $breakpoint = Set-PSBreakpoint -Command Expand-BloodVerifiedArchive -Action $action
+                } elseif ($mode -eq 'pin-mismatch') {
+                    $downloadArgs.ExpectedSha256 = "0" * 64
+                } elseif ($mode -eq 'pathlike-name') {
+                    $downloadArgs.Remove('ArchiveUrl')
+                    $downloadArgs.Version = 'test/../../escaped'
+                    $downloadArgs.Repo = 'example-org/blood'
+                    $mock.ArchiveUrl = "https://github.com/example-org/blood/releases/download/vtest/../../escaped/blood-test/../../$pathLikeName"
+                }
+                $failure = ""
+                try {
+                    & $installScript @downloadArgs
+                } catch {
+                    $failure = $_.Exception.Message
+                } finally {
+                    if ($null -ne $breakpoint) { Remove-PSBreakpoint -Breakpoint $breakpoint }
+                }
+                Assert-True $mock.Private "Download staging is owner-only before writing sums ($mode)"
+                if ($mode -eq 'pin-mismatch') {
+                    Assert-True ($mock.ArchiveRequests -eq 0 -and $failure -match 'Aborting before download' -and -not (Test-Path -LiteralPath $downloadRoot)) "Mismatched pinned download digest aborts before requesting archive"
+                } else {
+                    Assert-True ($mock.SumsPrivate -and $mock.ArchiveRequests -eq 1) "Downloaded sums exclude other principals before archive request ($mode)"
+                    if ($mode -eq 'post-hash') {
+                        Assert-True ($failure -eq "" -and $mock.Blocked) "Downloaded archive rejects actual post-hash replacement with a sharing violation"
+                        $manifest = [System.IO.File]::ReadAllText((Join-Path $downloadRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+                        Assert-True ($manifest.archive -eq $pkg1.ArchiveName -and $manifest.sha256 -eq $pkg1Sha -and $manifest.version_banner -eq "blood 0.0.1 (mock-v1)") "Downloaded archive retains trusted name, digest and smoke-run payload"
+                    } elseif ($mode -eq 'pathlike-name') {
+                        Assert-True ($failure -eq "") "Path-like release tag keeps the archive inside private staging"
+                        $manifest = [System.IO.File]::ReadAllText((Join-Path $downloadRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+                        Assert-True ($manifest.archive -eq $pathLikeName -and $manifest.sha256 -eq $pkg1Sha) "Path-like release tag retains the published checksum basename"
+                    } else {
+                        Assert-True ($failure -match 'SHA-256 mismatch' -and $failure.Contains($pkg1Sha) -and -not (Test-Path -LiteralPath $downloadRoot)) "Changing staged sums and archive without a pin still rejects the replacement"
+                    }
+                }
+                Assert-True (@(Get-ChildItem -LiteralPath $swapTemp -Force).Count -eq 0) "Download temp junction is clean after $mode"
+            }
+        } finally {
+            $env:TEMP = $savedTemp
+            $env:TMP = $savedTmp
+        }
+    }
+
     # Mismatched -ExpectedSha256 fails closed BEFORE extraction and leaves InstallRoot absent
     $expectedMismatchSha = "0000000000000000000000000000000000000000000000000000000000000001"
     $expectedMismatchRoot = Join-Path $WorkDir "install-expected-sha-mismatch"
@@ -1202,6 +1478,10 @@ try {
     )
     if ($v1Run.ExitCode -ne 0) { Write-Host "V1 STDOUT: $($v1Run.Stdout)"; Write-Host "V1 STDERR: $($v1Run.Stderr)" }
     Assert-True ($v1Run.ExitCode -eq 0) "Clean v1 install into bracketed/spaced/Unicode root exits 0"
+    $v1NormOut = ConvertTo-NormalizedProcessOutput $v1Run.Stdout
+    $v1HasRefresh = ($v1NormOut -match '\$env:Path = ''[^'']*install \[live\] [^'']*\\bin;'' \+ \$env:Path')
+    if (-not $v1HasRefresh) { Write-Host "V1 STDOUT: $($v1Run.Stdout)" }
+    Assert-True $v1HasRefresh "Clean v1 install prints current-session PATH refresh command"
     $liveBlood = Join-Path $installRoot "bin\blood.exe"
     $liveLegacy = Join-Path $installRoot "bin\legacy.exe"
     $currentPtr = Join-Path $installRoot "share\blood\std-store.current"
