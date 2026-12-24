@@ -135,6 +135,7 @@ const values = [
   "scale(1e-200)",
   "scale(0)",
   "scale(1e14)",
+  "rotate(1e8)",
   "rotate(1e9)",
   "rotate(12 3)",
   "rotate(-7e5 1 2)",
