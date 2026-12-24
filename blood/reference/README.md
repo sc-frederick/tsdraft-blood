@@ -32,7 +32,9 @@ either works out what is right by hand, or keeps output of Blood's own that some
 To change a saved answer on purpose, save the new one the same way, with `--accept` for
 [calls](#library-calls) and [runs](#program-runs), and give the reason in [CHANGED.md](CHANGED.md). An
 answer in the [recordings of the TypeScript's tests](#the-typescript-librarys-own-tests) stays. List the
-call in the test's `but` with the reason in `library-tests/by-hand.json`.
+call in the test's `but` with the reason in `library-tests/by-hand.json`. Where npm's message showed
+TypeScript, `replay_words` in [library-words.blood](../library-words.blood) says it as Blood does, and
+the replay takes either. Add the words there when you change such a message.
 
 ## Record more of 0.9.1
 
@@ -214,6 +216,7 @@ The saved library calls, 127,700 in `calls/`:
 | `tsdraft_import_*`, compared with keys sorted | 906 |
 | Outputs over 8 KB, compared by SHA-256, which lets nothing pass | 1,405 |
 | Calls Blood gives nothing for, by [reason](DECLINED.md) | 4,924 |
+| Messages in Blood's words where npm's showed TypeScript, by [reason](CHANGED.md#accepted-differences-from-typescript-091) | 1,752 |
 
 The saved runs, 5,323 in `runs/`:
 

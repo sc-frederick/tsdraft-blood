@@ -26,7 +26,8 @@ All paths are from `blood/`. `scene*.blood` means every file whose name starts s
 ## Output is fixed
 
 - A drawing makes the JSON, DXF, DWG, SVG and PDF that tsdraft 0.9.1 made from the same calls, and is
-  refused by the same rule in the same words. The answers of 0.9.1 are recorded in
+  refused by the same rule. Its messages are 0.9.1's, with [Blood](agent-text.md#what-a-message-shows)
+  where those showed TypeScript. The answers of 0.9.1 are recorded in
   [blood/reference](../../blood/reference/README.md). Never edit a recorded answer to make a test
   pass. Where 0.9.1 was wrong, fix it, record the new answer and say why in
   [CHANGED.md](../../blood/reference/CHANGED.md).

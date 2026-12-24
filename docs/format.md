@@ -296,6 +296,9 @@ A drawing read back from its JSON gives the same DXF. Of a repeated key, the las
 Every diagnostic has a `rule`, a `severity` and a `message`. Entity diagnostics also identify the
 affected entity.
 
+A message names a field as Blood's calls do: `text_height` is `textHeight` in the JSON. A key in quotes
+is a key of a standard's JSON.
+
 | Field    | Meaning                                                                    |
 | -------- | -------------------------------------------------------------------------- |
 | `entity` | Index in `drawing.entities` or the containing block's or layout's entities |

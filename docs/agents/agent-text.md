@@ -67,6 +67,16 @@ When a line goes in, look for one to take out.
 - Say what a check does not establish, beside what it does.
 - Keep a fact's condition with it. "Only where…" and "unless…" are what a short line drops first.
 
+## What a message shows
+
+`blood/message-words_tests.blood` reads every message in the sources and fails when one breaks these.
+
+- A message shows Blood that compiles when it is pasted into a drawing: `d.text_style("NOTES", "Arial")`, not
+  `d.text_style(name, font)`. Each call and option a message shows is also in the samples at the end of that
+  test, which build.
+- An option has the name its call gives it. A key of a standard's JSON is in quotes, such as `"textRoles"`.
+- No message shows TypeScript: a name in camel case, options in braces, `[x, y]` or `undefined`.
+
 ## A rewrite
 
 A rewrite is the guide or a section of it written again, a method changed, or a section cut.
