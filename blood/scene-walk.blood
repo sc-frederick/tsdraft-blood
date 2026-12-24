@@ -5,7 +5,9 @@ priv fn scene_child(e: std.json.DocNode, record: std.json.DocNode, s: Scene, l: 
     relative: bool) -> ScenePlace fails { DrawingError } {
     if scale.x == 0.0 || scale.y == 0.0 { fail drawing_error("Collapsed SVG insert scale") }
     let m = cad_matrix(origin,scale,angle,b.base)
-    let child = ScenePlace { matrix: scene_compose(at.matrix,m), depth: at.depth+1, layer: layer.clone(),
+    // Composing with a matrix that moves nothing would still make its -0 a 0, and an ellipse's turn takes
+    // the sign of that zero.
+    let child = ScenePlace { matrix: if at.depth == 0 { m } else { scene_compose(at.matrix,m) }, depth: at.depth+1, layer: layer.clone(),
         block: color.clone(), prefix: at.prefix.clone(), layer_prefix: at.layer_prefix.clone() }
     if l.transparency {
         // Generated table and leader placements draw their symbols opaque.
@@ -55,9 +57,11 @@ priv fn scene_attributes(mut pass: ScenePass,e: std.json.DocNode,record: std.jso
     }
     let set = cad_field(e, "attributes")
     let bare = set.len() == 0
-    // An insert that turns nothing maps the box of the values as it maps each, to the last bit.
-    let straight = bare && l.measure && l.frozen.len() == 0 &&
-        ((child.matrix.b == 0.0 && child.matrix.c == 0.0) || (child.matrix.a == 0.0 && child.matrix.d == 0.0))
+    // The values of an insert in a block count as one box, in the coordinates of the block it places.
+    let joined = l.measure && !place.is_empty()
+    // An insert that turns nothing maps that box as it maps each value, to the last bit.
+    let straight = bare && l.measure && l.frozen.len() == 0 && (joined ||
+        (child.matrix.b == 0.0 && child.matrix.c == 0.0) || (child.matrix.a == 0.0 && child.matrix.d == 0.0))
     let side = slot*2+(if child.layer.off { 1 } else { 0 })
     if straight && pass.tags.whole.get_cloned(side) is .Some(all) {
         pass.work += scene_tags_cost(count)
@@ -80,13 +84,16 @@ priv fn scene_attributes(mut pass: ScenePass,e: std.json.DocNode,record: std.jso
         let tag = cad_str(attr, "tag")
         let own_value = bare || set.get(tag).is_none()
         if own_value && l.measure && pass.tags.corners[slot][i] is .Some(points) {
-            for p in points { cad_include(mut bounds,cad_map(child.matrix,p)); cad_include(mut whole,p) }
+            for p in points {
+                if !joined { cad_include(mut bounds,cad_map(child.matrix,p)) }
+                cad_include(mut whole,p)
+            }
             continue
         }
         // An insert in a block gives its values again each time the block is placed.
         let again = if own_value { "a:$key:$i" } else if place.is_empty() { "" } else { "g:$place:$i" }
         if !own_value && l.measure && pass.tags.given.get_cloned(again) is .Some(points) {
-            for p in points { cad_include(mut bounds,cad_map(child.matrix,p)) }
+            for p in points { cad_include(mut whole,p) }
             continue
         }
         let value = cad_str(set, tag, cad_str(attr, "value"))
@@ -102,11 +109,15 @@ priv fn scene_attributes(mut pass: ScenePass,e: std.json.DocNode,record: std.jso
             scene_attribute(mut pass.body,attr,move t,s.plan,base,origin,scale,angle,parent,l,attr_pen,part,mut pass.layouts,again,mut bounds)?
         } else if !again.is_empty() && l.measure {
             let points = scene_text_corners(scene_text_layout(t,s.plan)?,t.height)
-            for p in points { cad_include(mut bounds,cad_map(child.matrix,p)); cad_include(mut whole,p) }
+            for p in points {
+                if !joined { cad_include(mut bounds,cad_map(child.matrix,p)) }
+                cad_include(mut whole,p)
+            }
             if own_value { pass.tags.corners[slot][i] = .Some(points) } else { pass.tags.given.insert(move again,points) }
         } else { scene_text(mut pass.body,t,s.plan,child.matrix,l,attr_pen.color,part,mut bounds)? }
         if !l.measure { scene_check_size(pass)?; pass.count += 1 }
     }
+    if joined { scene_corners(child.matrix,whole,mut bounds,true)? }
     if straight && whole.low.x.is_finite() && whole.low.y.is_finite() && whole.high.x.is_finite() && whole.high.y.is_finite() {
         pass.tags.whole.insert(side,whole)
     }
@@ -133,12 +144,23 @@ priv fn scene_record(root: std.json.DocNode, s: Scene, k: u64) -> std.json.DocNo
     cursor.next(root) ?? fail drawing_error("Missing block definition")
 }
 
-// Resume the parent just after an insert, retaining its local geometry
-// box. Descendants already contribute to the same world-space union.
-// Only the caller owns the outer group and any read-picture fragments.
+// The writer of a line knows that it is too long for the picture, and not whose line it is.
 priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
     layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, mut box: GeoBox,
     twice: bool = false) fails { DrawingError } {
+    scene_entities_of(mut pass,root,space,s,layer_root,layer_scene,refs,library,l,at,mut box,twice) catch {
+        DrawingError { message, rule, site } => {
+            fail if message == SCENE_LONG { scene_too_large(pass,true) } else { DrawingError { message, rule, site } }
+        }
+    }
+}
+
+// Resume the parent just after an insert, retaining its local geometry
+// box. Descendants already contribute to the same world-space union.
+// Only the caller owns the outer group and any read-picture fragments.
+priv fn scene_entities_of(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
+    layer_root: std.json.DocNode, layer_scene: Scene, refs: std.json.DocNode, library: [Scene], l: SceneLook, at: ScenePlace, mut box: GeoBox,
+    twice: bool) fails { DrawingError } {
     let blocks = cad_field(root,"blocks")
     let stack: Vec<SceneEntry> = []
     let resume: Option<ScenePause> = .None
@@ -179,4 +201,36 @@ priv fn scene_entities(mut pass: ScenePass, root: std.json.DocNode, space: std.j
         }
         resume = .Some(move done.saved)
     }
+}
+
+priv fn walk_picture(blocks: str, scale: str, at: str = "0,0") -> str fails { DrawingError } {
+    let empty = std.json.Doc.parse("{}") ?? fail drawing_error("Bad test")
+    live_svg_model("{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"textStyles\":[],\"blocks\":[$blocks],\"entities\":[{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"O\",\"at\":[$at]$scale}]}","{}","{}",empty.root())?
+}
+
+test "a picture has the box that tsdraft 0.9.1 gives the texts, attributes and arcs of a block" {
+    // The attributes of an insert in a block, as one box that the outer insert turns.
+    let nested = walk_picture("""
+        {"name":"T","attributes":[{"tag":"T","value":"DEFAULT","layer":"0","at":[3,1],"height":2,"rotation":30}],"entities":[]},
+        {"name":"O","entities":[{"kind":"insert","layer":"0","block":"T","at":[0,0],"rotation":45}]}
+    ""","","5,5")?
+    assert nested.contains("viewBox=\"-0.54078 -22.476982 16.073006 16.073006\"")
+    // A text turned by its rotation to six decimals.
+    let text = walk_picture("""
+        {"name":"O","entities":[{"kind":"text","layer":"0","at":[-26.0716,5.133722],"height":2.4,"value":"Ag 12","rotation":33.123456789}]}
+    """,",\"scale\":[30,30]")?
+    assert text.contains("viewBox=\"-827.767175 -391.077251 326.307457 263.440616\"")
+    // The points of a polyline with an arc, before they are rounded.
+    let arc = walk_picture("""
+        {"name":"O","entities":[{"kind":"polyline","layer":"0","points":[[0.0000004,0],[2,1.0000004],[4.0000006,0]],"bulges":[0.5,0]}]}
+    """,",\"scale\":[3,-3]")?
+    assert arc.contains("viewBox=\"-0.24 -0.682627 12.480002 3.922629\"")
+}
+
+test "a mirrored circle in a stretched block turns the way tsdraft 0.9.1 turns it" {
+    let svg = walk_picture("""
+        {"name":"C","entities":[{"kind":"circle","layer":"0","center":[2,1],"radius":1}]},
+        {"name":"O","entities":[{"kind":"insert","layer":"0","block":"C","at":[0,0],"scale":[-1,1]}]}
+    """,",\"scale\":[1,3]")?
+    assert svg.contains("transform=\"rotate(-90 -2 3)\"")
 }
