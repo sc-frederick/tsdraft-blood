@@ -21,6 +21,9 @@ priv struct PxGroup {
     cap: svg.LineCap = .Butt
     join: svg.LineJoin = .Miter
     held: bool = false
+    // The color of what an edit erases or moves, over each entity's own.
+    mark: Option<u32> = .None
+    dash: Option<(f64,f64)> = .None
 }
 
 @derive(Copy)
@@ -89,6 +92,17 @@ priv fn px_child(parent: PxGroup, data: [u8], t: PageTag) -> PxGroup fails { Pag
         let join = page_bytes(data,t.join)
         child.join = if std.bytes.eq(join,b"round") { .Round } else if std.bytes.eq(join,b"bevel") { .Bevel } else { .Miter }
     }
+    if t.class != 0 {
+        let name = page_bytes(data,t.class)
+        child.mark = if std.bytes.eq(name,b"tsdraft-erased") { .Some(0xe5484d) }
+            else if std.bytes.eq(name,b"tsdraft-moved-from") { .Some(0xf5a524) } else { fail PageError {} }
+    }
+    if t.dash != 0 {
+        let raw = page_bytes(data,t.dash)
+        let gap = std.bytes.find_byte(raw,0,raw.len(),' ')
+        if gap == raw.len() { fail PageError {} }
+        child.dash = .Some((page_number(raw[0..gap])?,page_number(raw[gap+1..raw.len()])?))
+    }
     child
 }
 
@@ -114,9 +128,9 @@ priv fn px_clip_shape(mut scan: PageScan, data: [u8]) -> PageRectangle fails { P
 
 priv fn px_figure(mut p: Px, data: [u8], t: PageTag, group: PxGroup) fails { PageError } {
     if t.hidden { return }
-    let shade = group.fill != 0 && page_bytes(data,group.fill).len() > 0 && page_bytes(data,group.fill)[0] == 'u'
-    let fill = if shade { PAGE_NONE } else { px_ink(data,group.fill)? }
-    let stroke = px_ink(data,group.stroke)?
+    let shade = group.mark.is_none() && group.fill != 0 && page_bytes(data,group.fill).len() > 0 && page_bytes(data,group.fill)[0] == 'u'
+    let fill = if shade || group.mark.is_some() { PAGE_NONE } else { px_ink(data,group.fill)? }
+    let stroke = group.mark ?? px_ink(data,group.stroke)?
     let pen = group.width*p.units*group.scale
     if !pen.is_finite() { fail PageError {} }
     if fill == PAGE_NONE && !shade && (stroke == PAGE_NONE || pen <= 0.0) { return }
@@ -126,6 +140,7 @@ priv fn px_figure(mut p: Px, data: [u8], t: PageTag, group: PxGroup) fails { Pag
         if fill != PAGE_NONE { px_fill(mut p,px_color(fill),t.even) }
     }
     if stroke != PAGE_NONE && pen > 0.0 {
+        if group.dash is .Some((on,off)) { px_dash(mut p,on*group.scale,off*group.scale) }
         px_stroke(mut p,svg.StrokeStyle { width:pen, cap:group.cap, join:group.join, miter_limit:4.0 },px_color(stroke))
     }
 }
@@ -138,6 +153,12 @@ priv fn px_content(mut p: Px, data: [u8], root: PageMatrix) fails { PageError } 
     let stack: Vec<PxGroup> = []
     let clips: Map<str,PageRectangle> = Map.new()
     loop {
+        page_spaces(mut scan,data)
+        if page_after(data,scan.at,b"<style>") {
+            // An edit's picture has this one sheet of styles. px_child knows its classes.
+            if !page_after(data,scan.at,CHANGE_STYLE) { fail PageError {} }
+            scan.at += CHANGE_STYLE.len()
+        }
         let t = page_tag(mut scan,data)?
         if t.closing {
             if t.kind == .Root && stack.is_empty() {
