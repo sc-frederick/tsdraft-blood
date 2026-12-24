@@ -307,7 +307,7 @@ d.hatch_loops([
 | `crossed` | True to cross them with as many square to them. |
 | `angle` | Turns the pattern, the lines or the gradient, in degrees. |
 | `origin` | A point the pattern or the lines start from. |
-| `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"invcylinder"`, `"spherical"`, `"invspherical"`, `"hemispherical"`, `"invhemispherical"`, `"curved"` or `"invcurved"`. |
+| `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"inverted-cylinder"`, `"spherical"`, `"inverted-spherical"`, `"hemispherical"`, `"inverted-hemispherical"`, `"curved"` or `"inverted-curved"`. |
 | `rgb1` | The gradient's first color, as `(red, green, blue)`. |
 | `rgb2` | Its second color. |
 | `tint` | In place of a second color, how light the first becomes, from 0.0 to 1.0. |
@@ -496,7 +496,7 @@ d.dimension_style("PLAN", text_height: 0.1, arrow_size: 0.1, extension_offset: 0
 | `text_gap` | **Required.** The gap between the dimension line and its text. |
 | `precision` | **Required.** 0 to 8: the decimals of a decimal measurement, or in architectural units the least fraction of an inch as a power of 2, so 4 is 1/16". |
 | `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
-| `arrowhead` | Defaults to `"closed-filled"`. [Dimensions](dimensions.md) lists them. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Dimensions](../docs/dimensions.md) lists them. |
 | `scale` | Multiplies every size. Defaults to 1.0. |
 | `units` | `"decimal"`, the default, or `"architectural"`, feet and inches from a length in inches. |
 | `measurement_scale` | Multiplies a length before it is written, such as 12.0 for architectural units in a drawing in feet. |
@@ -615,7 +615,7 @@ d.leader("EXISTING WINDOW\nTO BE REPLACED", style: "NOTES", at: (4.0, 3.0), to: 
 | `landing` | **Required.** The length of the landing, or 0.0 for none. |
 | `gap` | **Required.** The gap between the landing and the note. |
 | `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
-| `arrowhead` | Defaults to `"closed-filled"`. [Leaders](leaders.md) lists them. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Leaders](../docs/leaders.md) lists them. |
 | `attachment` | Where the landing meets the side of the note. Defaults to `"first-line"`. |
 | `direction` | `"horizontal"`, the default, or `"vertical"`, for a landing that meets the note's top or bottom. |
 | `vertical_attachment` | Where it then meets the note: `"center"`, the default, or `"line"`. |

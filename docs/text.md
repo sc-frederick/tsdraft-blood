@@ -6,21 +6,18 @@ Use `d.text` for a single label. For a note that wraps or includes inline format
 
 ## Styles and fonts
 
-Set the font, width factor and slant once with `textStyle()` and the height on each label. The first
-label below uses a named style. The second defines its style in place.
+Set the font, width factor and slant once with `d.text_style()` and the height on each label.
 
-```ts
-import { createDrawing, FONTS } from "tsdraft";
-
-const d = createDrawing({ units: "ft" });
-d.textStyle({ name: "NOTES", font: "Arial" });
-d.textStyle({ name: "NARROW", font: "romans.shx", widthFactor: 0.8, obliqueAngle: 15 });
-d.text([0, 0], "GENERAL NOTES", { height: 1, style: "NOTES" });
-d.text([0, 2], "TITLE", { height: 2, style: { name: "TITLE", font: "Arial" } });
+```blood
+let d = create_drawing(units: "ft")
+d.text_style("NOTES", "Arial")
+d.text_style("NARROW", "romans.shx", width_factor: 0.8, oblique_angle: 15.0)
+d.text((0.0, 0.0), "GENERAL NOTES", height: 1.0, style: "NOTES")
+d.text((0.0, 2.0), "TITLE", height: 2.0, style: "NARROW")
 ```
 
 Without `style`, the drawing uses `Standard` in `txt.shx`. For a different face, choose an SHX
-filename or a TrueType family name from `FONTS`. The type of those names is `Font`.
+filename or a TrueType family name from this list.
 
 | Kind     | Fonts                                                                                                                                                  |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -30,22 +27,21 @@ filename or a TrueType family name from `FONTS`. The type of those names is `Fon
 The SHX drafting alphabets ship with the 2025 release of the leading CAD app. The TrueType faces
 ship with Windows.
 
-CAD can silently substitute a missing font without an `AUDIT` warning. TypeScript rejects unlisted
-literals. The builder and `lint` check dynamic names too.
+CAD can silently substitute a missing font without an `AUDIT` warning, so the builder refuses
+other names.
 
 ### Adjust width and slant
 
-| Setting        | Written range | Effect                                                               |
-| -------------- | ------------- | -------------------------------------------------------------------- |
-| `widthFactor`  | 0.01–100      | Widens or narrows characters before applying slant. Matches `STYLE`. |
-| `obliqueAngle` | −85° to 85°   | Positive angles lean forward. Negative angles lean back.             |
+| Setting         | Written range | Effect                                                               |
+| --------------- | ------------- | -------------------------------------------------------------------- |
+| `width_factor`  | 0.01–100      | Widens or narrows characters before applying slant. Matches `STYLE`. |
+| `oblique_angle` | −85° to 85°   | Positive angles lean forward. Negative angles lean back.             |
 
 Check both values at six decimals. `AUDIT` flags excessive slant and invalid factors such as 0,
 0.0001 and 1000000.
 
-For a height of 1 the top moves by the tangent of the angle, regardless of width factor. `toSVG`
-and the drawing extents include that lean. A label takes its style's width and slant when written,
-so changing a style with `textStyle()` changes subsequent files.
+For a height of 1 the top moves by the tangent of the angle, regardless of width factor. Pictures
+and the drawing extents include that lean.
 
 **Measuring capitals.** TrueType uses the capital `A` for height. An `H` can be slightly shorter
 in Times New Roman, Georgia and Trebuchet MS.
@@ -56,35 +52,9 @@ For labels, paragraphs and multileader notes **in an existing drawing**, supply 
 The [command](command.md#supplying-a-projects-fonts) searches the project's `fonts` folder, the
 standard's `fontFiles` and `TSDRAFT_FONTS`.
 
-In a script, pass the bytes to `readTextFont` and use the copy returned by `withTextFonts`.
-
-```ts
-import { readFileSync } from "node:fs";
-import {
-  measureParagraph,
-  measureText,
-  pictureDrawing,
-  readDXF,
-  readTextFont,
-  withTextFonts,
-} from "tsdraft";
-
-const face = readTextFont("notes.ttf", readFileSync("fonts/notes.ttf"));
-const file = await readDXF(readFileSync("plan.dxf"), { geometry: true });
-const read = withTextFonts(file, [face]);
-const picture = pictureDrawing(read);
-const size = measureText({ value: "LEVEL 2", height: 0.125, fileFont: face });
-const note = measureParagraph({ value: "SEE PLAN ABOVE", height: 0.125, width: 1, fileFont: face });
-```
-
-1. Match both family and filename when present. Paths and case do not matter. Use a static,
-   regular TrueType face that permits subset embedding.
-2. Build, check and write from `read` in the example. The original drawing and global font list stay
-   unchanged.
-3. For PDF, pass the same bytes in `fonts` under `face.family`. An SVG viewer needs access to the
-   font. New text styles remain limited to `FONTS`.
-
-The copy retains measurements only. Supply the faces again after another read or a JSON reload.
+The match is by family and filename when both are present. Paths and case do not matter. Use a
+static, regular TrueType face that permits subset embedding. New text styles remain limited to the
+fonts above. An SVG viewer needs access to the font.
 
 ### When a supplied font gives an estimate
 
@@ -92,25 +62,23 @@ The copy retains measurements only. Supply the faces again after another read or
 may differ from CAD by a few font units. A capital A sets height, the Windows descent sets bottom
 alignment and the actual letters set Middle.
 
-`textStartOffset` returns the first point relative to the alignment point before rotation. It
-returns `undefined` for unreliable placement. Look for missing glyphs, control codes, spaces
-around centered text or a spacing accent in a Middle label.
+Look for missing glyphs, control codes, spaces around centered text or a spacing accent in a Middle
+label.
 
-**Wrapping.** Pass the returned style to `layoutMtext` or `measureMtext`. The file supplies
-advances, end-letter bounds, underline descent and line and column heights. A font code in the
-note can still select a different face.
+**Wrapping.** The file supplies advances, end-letter bounds, underline descent and line and column
+heights. A font code in the note can still select a different face.
 
-Check `notes.approximate` for notes laid out with a supplied file. A letter's stored bounds can
-extend past its ink and move the last word to another line. Stacks such as `\S1/2;` are estimates.
+A letter's stored bounds can extend past its ink and move the last word to another line. Stacks such
+as `\S1/2;` are estimates.
 
 ## Justification
 
 Use `align` to choose the point along the label and `valign` for its vertical position.
 
-```ts
-d.text([50, 20], "LOT 12", { height: 2, align: "center", valign: "middle" });
-d.text([100, 0], "CENTERLINE", { height: 1, align: "right" });
-d.text([50, 10], "Dog", { height: 1, style: "NOTES", align: "middle" });
+```blood
+d.text((50.0, 20.0), "LOT 12", height: 2.0, align: "center", valign: "middle")
+d.text((100.0, 0.0), "CENTERLINE", height: 1.0, align: "right")
+d.text((50.0, 10.0), "Dog", height: 1.0, align: "middle")
 ```
 
 | `align`    | The point is                                    |
@@ -138,33 +106,22 @@ The builder omits the CAD modes "aligned" and "fit", which stretch a label betwe
 
 ## How long a text is
 
-Use `measureText` for column widths and line breaks. A capital in `txt.shx` advances a full
+Use `measure_text` for column widths and line breaks. A capital in `txt.shx` advances a full
 height, while an Arial capital advances about 0.9 heights.
 
-```ts
-import { measureText } from "tsdraft";
-
-measureText({ value: "GENERAL NOTES", height: 0.125 }).length; // 1.583 in txt.shx
-const { length, corners, descent, approximate } = measureText({
-  value: "LOT 12",
-  height: 2,
-  font: "Arial",
-  widthFactor: 0.9,
-  obliqueAngle: 15,
-  at: [50, 20],
-  rotation: 30,
-  align: "center",
-  valign: "middle",
-});
+```blood
+let title = measure_text(TextToMeasure { value: "GENERAL NOTES", height: 0.125 })
+let across = title.length // 1.583 in txt.shx
+let lot = measure_text(TextToMeasure { value: "LOT 12", height: 2.0, font: "Arial", width_factor: 0.9,
+    oblique_angle: 15.0, at: xy(50.0, 20.0), rotation: 30.0, align: .Center, valign: .Middle })
 ```
 
 The second label, `LOT 12`, measures about **8.386 drawing units** along its rotated baseline. Its
 `approximate` flag is `false`.
 
-Only `value` and `height` are required, and the font defaults to `txt.shx`. To include the other
-fields, spread a `Text` and its `TextStyle` into one object.
+Only `value` and `height` are required, and the font defaults to `txt.shx`.
 
-Extents, `toSVG` and `inspectText` all use the resulting box.
+Extents, pictures and the checks of text all use the resulting box.
 
 | Result        | How to read it                                                                                   |
 | ------------- | ------------------------------------------------------------------------------------------------ |
@@ -186,14 +143,14 @@ shifts the top by height times the tangent of the angle.
 
 ### Recognize an estimate
 
-- `FONT_METRICS` covers U+0020–U+007E and U+00A0–U+00FF. Other characters use the width of `?`.
+- The metrics cover U+0020–U+007E and U+00A0–U+00FF. Other characters use the width of `?`.
 - `%%d`, `%%p` and `%%c` count as one character each (degree, plus-or-minus and diameter). Any
   `%%` sequence makes the result approximate.
 - Leading or trailing spaces make centered and right-justified measurements approximate.
 
 ## Text as it plots
 
-`toSVG` preserves spaces, starts each text at the measured position and sets `textLength`. Look
+An SVG preserves spaces, starts each text at the measured position and sets `textLength`. Look
 for `data-height` to see the requested height. Control codes `%%d`, `%%p` and `%%c` draw as their
 symbols.
 
@@ -205,31 +162,29 @@ symbols.
 
 ### Find plotting problems
 
-Use `inspectText(drawing)` for conditions a valid file can still plot badly. These warnings do not
-appear in `lint` and do not block `toDXF`.
+A valid file can still plot badly. Each render warns of these conditions. They don't keep a file
+from being written.
 
 | Rule                     | When it warns                                                   |
 | ------------------------ | --------------------------------------------------------------- |
-| `text-too-small`         | Below 3/32 in at full size with `checkTextSize: true`           |
+| `text-too-small`         | Below 3/32 in at full size, in a drawing without a standard     |
 | `text-overlaps-text`     | Overlap exceeds a tenth of the smaller height.                  |
 | `text-leaves-boundary`   | A label extends past the closed polyline containing its point.  |
 | `text-off-paper`         | A layout label extends off its paper.                           |
 | `text-crossed-by-leader` | A leader shaft penetrates more than a tenth of the text height. |
 | `leader-crosses-leader`  | Two shafts cross away from their ends.                          |
 
-For drawings without a standard, call `inspectText(drawing, { checkTextSize: true })`. This checks
-paper at 1:1, every
-viewport showing the text and model space at a supplied `scale`. One warning per entity names the
-smallest printed line and the required height.
+The size check looks at paper at 1:1, every viewport showing the text and model space at the scale
+that `--ratio` gives. One warning per entity names the smallest printed line and the required
+height.
 
-With a standard, use `lint(drawing, { standard })` for role heights and minima.
+With a [standard](standard.md), its role heights and minima apply instead.
 
 ### Check where an arrow lands
 
-Set `checkLeaderTips: true` on `inspectText` or `inspectReadText`. A miss of more than **0.05 in
-on paper** gives `leader-tip-off-target`. Change the distance with `leaderTipTolerance` in inches.
+An arrow that misses by more than **0.05 in on paper** gives `leader-tip-off-target`.
 
-- A model arrow has to land at the supplied `scale` and in every viewport showing its tip.
+- A model arrow has to land at the scale of `--ratio` and in every viewport showing its tip.
 - A paper arrow can land on its layout or through a viewport.
 - Each tip can get its own warning. The `bounds` mark the tip.
 
@@ -237,13 +192,13 @@ By default any visible entity except the leader and its note counts. At 1:12, an
 short of a switch might hit the symbol beside it. Give the switch an ID to check that specific
 connection.
 
-```ts
-d.rect([1, -3], 6, 6, { id: "switch" });
-d.leader("DISCONNECT", { style: "NOTES", at: [-12, 10], to: [1, 0], target: "switch" });
+```blood
+d.rect((1.0, -3.0), 6.0, 6.0, id: "switch")
+d.leader("DISCONNECT", style: "NOTES", at: (-12.0, 10.0), to: (1.0, 0.0), target: "switch")
 ```
 
-The tip at `[1, 0]` lies on the switch's left edge. For an edit or `over`, use the file handle as
-`target`. The hint applies to source and edit previews and disappears on reopening the file.
+The tip at `(1.0, 0.0)` lies on the switch's left edge. For an edit or `--over`, use the file handle
+as `target`. The hint applies to source and edit previews and disappears on reopening the file.
 
 The check follows insert strokes, hatch outlines and fills, and letter boxes. It skips off, frozen
 and nonplotting layers. It ignores individual dashes, hatch gaps, image pixels and masks placed
@@ -261,7 +216,7 @@ at top and bottom and along it at each end. Text wholly outside always warns.
 
 #### Leader shafts
 
-Trace from tip through bends to the landing or note. The same checks apply to `leader()` output
+Trace from tip through bends to the landing or note. The same checks apply to `d.leader()`
 and file geometry.
 
 | Situation                   | Decision                                                                                                                     |
@@ -285,8 +240,8 @@ encloses the crossing with the relevant text height around it.
 
 ### Check text through a viewport
 
-Only plotted geometry counts. Off and frozen layers stay out. Use `drawNoPlot` to include
-nonplotting layers as in `toSVG`.
+Only plotted geometry counts. Off and frozen layers stay out. Use `--draw-no-plot` to include
+nonplotting layers.
 
 Model space and layouts are checked separately, with one exception. Each line of a paper
 multileader note is checked against text, lines, polylines, circles and arcs visible through
@@ -295,8 +250,7 @@ rectangular viewports. Scale, twist and frozen layers apply.
 - `text-overlaps-text` and `text-over-linework` identify the paper leader, zero-based `viewport`
   and model entity in `other`. Bounds are on paper. File reads can also carry `viewportHandle` and
   `otherHandle`.
-- A mask hides linework. To flag strokes covered even by the margin, set `warnOnScreening: true`
-  on either inspector. Look for `text-mask-covers-linework`.
+- A mask hides linework, so nothing under one is reported.
 
 #### If checks stop early
 
@@ -312,35 +266,22 @@ leading to them. A block of linework with one label costs two steps. Each visite
 relevant item counts, and text counts by length.
 
 Each insert gets 64 free steps. Together the walks also get the cost of visiting each block and
-xref once, so a large xref placed once can be checked in full. `inspectText` accepts the same
-`xrefs` as `toSVG` and can throw on an invalid drawing.
+xref once, so a large xref placed once can be checked in full.
 
 ### Check additions to an existing drawing
 
-Read with `geometry` and call `inspectReadText(read, { handles })`. This covers paragraphs,
-attributes, dimension labels, multileader notes and both new and old leaders.
-
-| Input                  | What gets checked                                                                                                                                           |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `handles`              | Problems involving a named text or leader. A pre-existing collision cannot hide a new one. Unselected entities are compared only with selected ones.        |
-| `drawn`                | Include internal collisions for the listed inserts, such as new ones. Normally a block's own labels, leaders and outlines are exempt unless named directly. |
-| `scale` with `handles` | Also report `text-over-linework` for model text. `otherHandle` gives the earliest nearby linework.                                                          |
-| `added` with `handles` | Check printed size for new entities among the selection, including insert attributes.                                                                       |
-
-For example, `inspectReadText(read, { handles, added })` checks printed size only for new entities
-in the selection.
+[Rendering an edit](editing.md) checks the texts and leaders it adds or changes against the rest of
+the file: paragraphs, attributes, dimension labels, multileader notes and both new and old leaders.
+A collision the file already had cannot hide a new one, and one between two untouched entities isn't
+reported. A block's own labels, leaders and outlines are exempt.
 
 The result identifies the text with `handle` and the other text or leader with `otherHandle`.
-Attributes count with their insert unless selected directly. Leader crossings count if either
-leader is selected.
-
-Edit renders supply the handles, additions and edit units. Use
-[`placeCallouts`](editing.md#callouts-placed-clear) to find clear positions.
+Use [`place_callouts`](editing.md#callouts-placed-clear) to find clear positions.
 
 #### Compare new notes with existing ones
 
 - `text-too-small` checks for print below 3/32 in on a layout, through a visible viewport or at
-  the given model `scale`. For unitless models, supply `units` directly or in `scale`.
+  the model scale of `--ratio`.
 - `text-smaller-than-notes` can warn even without a known scale. It compares the first line of each
   existing single-line text, paragraph or multileader note.
 
@@ -352,12 +293,10 @@ set no height.
 
 #### Draw over a separate file
 
-For a plan over a survey, use `inspectText(drawing, { over: { read, skipLayers } })` or `--over`
-in [`tsdraft render`](command.md#the-json).
+For a plan over a survey, run `tsdraft render plan.blood --over survey.dwg`.
 
-1. Read the underlying file with `geometry`. If its `$INSUNITS` disagrees with the drawing, the
-   check throws `RangeError`.
-2. Exclude whole file layers such as contours in `skipLayers`.
+1. The file's `$INSUNITS` has to agree with the drawing's units.
+2. Exclude whole file layers such as contours with `--over-skip`.
 3. Read `overHandle` for the file entity. If your leader approaches the file's text, the warning
    belongs to your leader.
 
@@ -366,8 +305,8 @@ collisions internal to the file.
 
 ### Treat linework as leaders
 
-In `leaderLayers`, name layers where lines and open polylines form leaders directly in model space
-or on a layout. Join consecutive segments only where exactly two written ends meet.
+With `--leader-layers`, name layers where lines and open polylines form leaders directly in model
+space or on a layout. Join consecutive segments only where exactly two written ends meet.
 
 Exclude closed chains such as triangular arrowheads, polylines over 64 points or with bulges, and
 lines or polylines with invalid coordinates. The remaining chains count for
@@ -375,27 +314,22 @@ lines or polylines with invalid coordinates. The remaining chains count for
 
 ### Clear on paper, under a plot scale
 
-Supply the model plot `scale` in the form `fromPaper` takes. At 1" = 20' in feet,
-`{ ratio: 240, units: "ft" }` turns 1/32 in on paper into **0.625 ft** in the model. Half that
-clearance, 1/64 in, is 0.3125 ft.
+Give the model's plot scale with `--ratio`. At 1" = 20' in feet, `--ratio 240` turns 1/32 in on
+paper into **0.625 ft** in the model. Half that clearance, 1/64 in, is 0.3125 ft.
 
-```ts
-inspectReadText(read, { handles, scale: { ratio: 240, units: "ft" } });
-```
 
 A line or polyline more than a tenth of the text height inside a dimension label triggers
 `text-over-linework`. The warning names the dimension and identifies the stroke in `other`. Break
 the grid line around the number to clear it.
 
-With a scale, `inspectText` and `inspectReadText` also report how far the model falls short of
-these paper clearances.
+With a scale, the checks also report how far the model falls short of these paper clearances.
 
 | Rule                     | Check on paper                                                                                                |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------- |
 | `text-overlaps-text`     | Keep 1/32 in between boxes.                                                                                   |
 | `text-crossed-by-leader` | Keep 1/32 in from text along the whole leader, including tip, bends and landing. Only its own note is exempt. |
 | `leader-crosses-leader`  | Warn on crossings more than 1/64 in from all four ends, or over 1/64 in of total collinear overlap.           |
-| `text-over-linework`     | With `handles`, keep 1/32 in from file and edit linework. With `over`, check the underlying file only.        |
+| `text-over-linework`     | In an edit, keep 1/32 in from file and edit linework. With `--over`, check the underlying file only.          |
 
 #### Identify a leader's own note
 
@@ -403,8 +337,8 @@ A multileader carries its note. For an old leader, use the text in group 340 reg
 group 73. Otherwise look for the nearest relevant unclaimed text box within its own height of the
 end.
 
-A chain from `leaderLayers` has no designated tip. Use the closest text or paragraph at either end
-that belongs directly to that space. An inserted symbol's name cannot become its note.
+A chain from `--leader-layers` has no designated tip. Use the closest text or paragraph at either
+end that belongs directly to that space. An inserted symbol's name cannot become its note.
 
 #### What counts as linework
 
@@ -420,12 +354,10 @@ including for `text-leaves-boundary`. A short line below a long one inherits the
 
 #### Check units and scope
 
-Layouts keep their usual rules. Without `scale` the ordinary checks still include
+Layouts keep their usual rules. Without `--ratio` the ordinary checks still include
 `leader-crosses-leader`.
 
-Use `PLOT_RATIOS` from 0.01 to 1,000,000 and match drawing units to avoid `RangeError`. On a read
-with missing, zero or unsupported `$INSUNITS` (such as 3 for miles), scale units apply. In an edit
-file set `ratio` in the source for [the render](command.md#the-json).
+The ratio is from 0.01 to 1,000,000. An edit file can give it as `ratio` in its `source()`.
 
 ## Escapes
 
