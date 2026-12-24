@@ -65,46 +65,22 @@ Each with the first call that differs, and how many do.
 A call listed here gives another answer in Blood for the reason given. The rest of the test is compared.
 
 - `curves/03` call 2, 4, 6, 9: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `dimensions/09` call 10: The Blood checker takes a smaller range of numbers here and gives no verdict past it.
-- `dimensions/39` call 6: The Blood checker takes a smaller range of numbers here and gives no verdict past it.
-- `drawn/01` call 19: An option left out and one given its default are the same in Blood. call 21: Blood refuses a changed standard when it reads it, before a drawing is made with it.
-- `drawn/05` call 25: The test changes a view it was given. In Blood a view is its entry in the drawing's list, checked by its id and scale.
-- `drawn/14` call 12: In Blood the first refusal ends the drawing, where TypeScript goes on with the builder after it.
-- `drawn/17` call 18: In Blood the first refusal ends the drawing, where TypeScript goes on with the builder after it.
 - `format/04` call 4: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `format/05` call 15, 18, 19, 20, 26: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
-- `gradients/01` call 4: An option left out and one given its default are the same in Blood.
 - `images/18` call 5, 6: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `inspect/27` call 6: An option inside the library checks linework without a plot scale.
 - `inspect/30` call 6006: An option inside the library checks linework without a plot scale.
 - `inspect/33` call 8: An option inside the library checks linework without a plot scale.
-- `leaders/01` call 33, 36: An option left out and one given its default are the same in Blood.
 - `leader-tips/02` call 20, 21, 23: A preview keeps each leader's target beside its data, which the recording doesn't hold. The test "leader-tips: a handle names the same switch in a preview of additions" checks it.
-- `leader-tips/04` call 13: An option left out and one given its default are the same in Blood.
-- `linetypes/03` call 5: Two definitions of one name. A TypeScript drawing holds both, and the Blood builder holds a definition by its name.
-- `named-linetypes/04` call 8: The Blood compiler refuses this call.
 - `paragraphs/04` call 3: The layout of so long a paragraph is past the 64 MiB Blood gives one. TypeScript lays it out.
 - `paragraphs/08` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `patterns/04` call 13: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `pdf/11` call 10: The Blood compiler refuses this call.
-- `place-callouts/36` call 13: The test changes a view it was given. In Blood a view is its entry in the drawing's list, checked by its id and scale.
 - `place-callouts/46` call 430, 431: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
 - `place-callouts/70` call 9: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `polylines/04` call 2: The Blood compiler refuses this call.
-- `printed-heights/02` call 25: An option left out and one given its default are the same in Blood.
-- `rules/15` call 19: Blood writes a cell given as { text } alone as the text, which draws the same.
-- `rules/20` call 14, 15: Two definitions of one name. A TypeScript drawing holds both, and the Blood builder holds a definition by its name.
-- `rules/23` call 37, 41: Two definitions of one name. A TypeScript drawing holds both, and the Blood builder holds a definition by its name.
-- `rules/38` call 4: An option left out and one given its default are the same in Blood.
 - `standard-lint/07` call 1: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `standard-lint/15` call 2: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
-- `standard-lint/25` call 23: An option left out and one given its default are the same in Blood.
 - `standard-lint/28` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `standard-lint/29` call 5: The test changes a view it was given. In Blood a view is its entry in the drawing's list, checked by its id and scale.
-- `tables/21` call 5: Blood writes a cell given as { text } alone as the text, which draws the same.
 - `text-font/03` call 6: The call takes a copy of the font object. Blood takes the font's file.
-- `unknown-options/05` call 3: The Blood compiler refuses this call.
-- `viewport-notes/03` call 24: An option left out and one given its default are the same in Blood.
 - `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
 - `bounded/06` call 11, 14, 38, 39, 46, 47, 50, 51, 107, 112, 145, 204, 205, 208, 209, 212, 213, 214, 223, 275, 314, 326, 363, 364, 366, 378, 379, 388, 399, 400, 426, 447, 460, 506, 507, 510, 516, 525, 536, 537: Blocks that insert themselves. lint refuses the drawing. Its picture has another view box, or an ellipse turned 90 degrees and not -90.
 - `bounded/12` call 7: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
@@ -115,7 +91,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/26` call 7, 15, 128: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/27` call 2: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
-- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same. call 83, 89, 101, 107, 113, 126: The layout of so long a paragraph is past the 64 MiB Blood gives one. TypeScript lays it out.
+- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
 
 ## Written by hand
 
@@ -177,7 +153,8 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `layouts/11`: without 14 calls the Blood compiler refuses
 - `layouts/13`: without 4 calls the Blood compiler refuses
 - `leaders/01`: without 1 calls the Blood compiler refuses
-- `named-linetypes/04`: without 1 calls the Blood compiler refuses
+- `linetypes/03`: without 1 calls the Blood compiler refuses
+- `named-linetypes/04`: without 2 calls the Blood compiler refuses
 - `paragraphs/04`: a sample of its calls
 - `paragraphs/07`: without 1 calls on values no JSON holds
 - `paragraphs/11`: without 2 calls on values no JSON holds
@@ -194,10 +171,13 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `point-options/03`: without 9 calls the Blood compiler refuses
 - `points/10`: without 2 calls on values no JSON holds
 - `points/11`: a sample of its calls, without 2 calls on values no JSON holds
+- `polylines/04`: without 1 calls the Blood compiler refuses
 - `rules/03`: without 1 calls the Blood compiler refuses
 - `rules/10`: a sample of its calls
 - `rules/15`: without 4 calls the Blood compiler refuses
 - `rules/19`: without 2 calls the Blood compiler refuses
+- `rules/20`: without 2 calls the Blood compiler refuses
+- `rules/23`: without 1 calls the Blood compiler refuses
 - `rules/27`: a sample of its calls
 - `rules/28`: a sample of its calls
 - `rules/35`: without 1 calls the Blood compiler refuses
@@ -220,7 +200,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `unknown-options/02`: without 3 calls the Blood compiler refuses
 - `unknown-options/03`: without 4 calls the Blood compiler refuses
 - `unknown-options/04`: without 9 calls the Blood compiler refuses
-- `unknown-options/05`: without 1 calls on values no JSON holds
+- `unknown-options/05`: without 1 calls on values no JSON holds, without 1 calls the Blood compiler refuses
 - `xrefs/01`: without 1 calls the Blood compiler refuses
 - `xrefs/02`: without 2 calls the Blood compiler refuses
 - `xrefs/07`: without 3 calls on values no JSON holds
