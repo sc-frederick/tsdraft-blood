@@ -1,0 +1,203 @@
+// New points of one DXF record, as a stretch or a vertices statement gives
+// them: a light polyline's vertices and bulges, a heavy one's vertex records,
+// an arc through its new ends, and a hatch's loops. Only what changes is
+// written again, but for a light polyline of another number of vertices, whose
+// vertices are written anew. src/edit/dxf-points.ts is the reference.
+namespace tsdraft
+
+// A record's own groups, in order.
+priv fn xe_owned(groups: Vec<XeGroup>) -> Vec<XeGroup> {
+    let out: Vec<XeGroup> = []
+    for g in groups { if g.own { out.push(g.clone()) } }
+    out
+}
+
+// Sets the first of the groups of a code, and says whether there is one.
+priv fn xe_put(mut out: Vec<XeSplice>, groups: Vec<XeGroup>, code: i64, x: f64) -> bool fails { DrawingError } {
+    let i = xe_find(groups,code)
+    if i == XE_NONE { return false }
+    xe_change(mut out,groups[i],x)?
+    true
+}
+
+priv struct XeVertex { at: u64, bulge: u64 = XE_NONE, last: u64 }
+
+priv fn xe_light_points(groups: Vec<XeGroup>, e: std.json.DocNode) -> XeMade fails { DrawingError } {
+    let face = xe_facing(groups)
+    if face == 0.0 { return xe_no("the LWPOLYLINE is not in the plan's plane") }
+    let held = xe_owned(groups)
+    let vertices: Vec<XeVertex> = []
+    let k: u64 = 0
+    while k < held.len() {
+        let c = held[k].code
+        if c == 10 {
+            if k+1 >= held.len() || held[k+1].code != 20 { return xe_no("the record holds a vertex whose group 10 has no 20 after it") }
+            vertices.push(XeVertex { at:k,last:k+1 })
+            k += 2
+            continue
+        }
+        let n = vertices.len()
+        if n > 0 && (c == 40 || c == 41 || c == 91 || c == 42) {
+            vertices[n-1].last = k
+            if c == 42 { vertices[n-1].bulge = k }
+        }
+        k += 1
+    }
+    if vertices.is_empty() { return xe_no("the LWPOLYLINE holds no vertices") }
+    if xe_value(held,90,std.f64.NAN) != vertices.len().to_f64() { return xe_no("the record's count of vertices, group 90, is not the vertices it holds") }
+    let eol = xe_eol(groups)
+    let points = de_pairs(cad_field(e,"points"))
+    let n = points.len()
+    let bulges = de_bulges(e,n,if cad_bool(e,"closed") { n } else { n-1 },face)
+    let out: Vec<XeSplice> = []
+    if vertices.len() == n {
+        for i in 0..n {
+            let v = vertices[i].clone()
+            let p = de_own(points[i],face)
+            xe_change(mut out,held[v.at],p.x)?
+            xe_change(mut out,held[v.at+1],p.y)?
+            if v.bulge != XE_NONE { xe_change(mut out,held[v.bulge],bulges[i])? }
+            else if bulges[i] != 0.0 { out.push(xe_add(held[v.last].end,xe_pair(42,xe_shortest(bulges[i]),eol))) }
+        }
+        return XeMade { list:move out }
+    }
+    for g in held {
+        if g.code == 40 || g.code == 41 || g.code == 91 {
+            return xe_no("the record holds widths or ids of each vertex, which another count of vertices would part from them")
+        }
+    }
+    let text = ""
+    for i in 0..n {
+        let p = de_own(points[i],face)
+        text.push(xe_pair(10,xe_shortest(p.x),eol))
+        text.push(xe_pair(20,xe_shortest(p.y),eol))
+        if bulges[i] != 0.0 { text.push(xe_pair(42,xe_shortest(bulges[i]),eol)) }
+    }
+    xe_set(mut out,held[xe_find(held,90)],n.to_f64())?
+    out.push(XeSplice { from:held[vertices[0].at].start,to:held[vertices[vertices.len()-1].last].end,text:move text })
+    XeMade { list:move out }
+}
+
+// A heavy polyline's vertex records, one for each point, in its coordinates.
+pub fn XeFile.vertex_points(f: XeFile, polyline: Vec<XeGroup>, records: Vec<u64>, e: std.json.DocNode, mut out: Vec<(u64,Vec<XeSplice>)>) -> str fails { DrawingError } {
+    let face = xe_vertex_face(polyline)
+    if face == 0.0 { return "the POLYLINE is not in the plan's plane" }
+    let points = de_pairs(cad_field(e,"points"))
+    let n = points.len()
+    if records.len() != n { return "the heavy polyline holds another number of vertex records than it is given points" }
+    let flags = xe_bits(xe_value(polyline,70))
+    if (flags & 6) != 0 { return "the heavy polyline is fitted, by a curve or a spline" }
+    let bulges = de_bulges(e,n,if cad_bool(e,"closed") { n } else { n-1 },face)
+    if (flags & 8) != 0 { for b in bulges { if b != 0.0 { return "a 3D polyline holds no bulges" } } }
+    for i in 0..n {
+        let held = xe_owned(f.groups(records[i])?)
+        let list: Vec<XeSplice> = []
+        let p = de_own(points[i],face)
+        let _ = xe_put(mut list,held,10,p.x)?
+        let _ = xe_put(mut list,held,20,p.y)?
+        if !xe_put(mut list,held,42,bulges[i])? && bulges[i] != 0.0 {
+            for c in [41i64,40i64,30i64,20i64] {
+                let k = xe_find(held,c)
+                if k == XE_NONE { continue }
+                list.push(xe_add(held[k].end,xe_pair(42,xe_shortest(bulges[i]),if held[k].crlf { "\r\n" } else { "\n" })))
+                break
+            }
+        }
+        out.push((records[i],move list))
+    }
+    ""
+}
+
+// An arc through its new ends: its center, radius and angles.
+priv fn xe_arc_points(groups: Vec<XeGroup>, e: std.json.DocNode) -> XeMade fails { DrawingError } {
+    if xe_facing(groups) != 1.0 { return xe_no("the ARC is not seen from above, +Z") }
+    let center = cad_point(e,"center")
+    let out: Vec<XeSplice> = []
+    for (c,x) in [(10i64,center.x),(20i64,center.y),(40i64,cad_num(e,"radius")),(50i64,cad_num(e,"start")),(51i64,cad_num(e,"end"))] {
+        if !xe_put(mut out,groups,c,x)? { return xe_no("the ARC lacks one of its groups 10, 20, 40, 50 and 51") }
+    }
+    XeMade { list:move out }
+}
+
+// The groups of a hatch's loops, taken one after another.
+priv struct XeLoops { groups: Vec<XeGroup>, at: u64 }
+
+pub fn XeLoops.next(mut l: XeLoops, code: i64) -> u64 {
+    if l.at >= l.groups.len() || l.groups[l.at].code != code { return XE_NONE }
+    l.at += 1
+    l.at-1
+}
+
+pub fn XeLoops.number(mut l: XeLoops, code: i64) -> Option<f64> {
+    let i = l.next(code)
+    if i == XE_NONE { .None } else { .Some(xe_number(l.groups[i])) }
+}
+
+pub fn XeLoops.point(mut l: XeLoops, code: i64, p: GeoPoint, mut out: Vec<XeSplice>) -> Option<GeoPoint> fails { DrawingError } {
+    let x = l.next(code)
+    let y = l.next(code+10)
+    if x == XE_NONE || y == XE_NONE { return .None }
+    xe_change(mut out,l.groups[x],p.x)?
+    xe_change(mut out,l.groups[y],p.y)?
+    .Some(GeoPoint { x:xe_number(l.groups[x]),y:xe_number(l.groups[y]) })
+}
+
+priv fn xe_far(a: GeoPoint, b: GeoPoint) -> bool { (a.x-b.x).abs() > 1e-6 || (a.y-b.y).abs() > 1e-6 }
+
+// A hatch's loops: a polyline loop's points and bulges, or the ends of a loop
+// of lines, each as the read holds it after the stretch.
+priv fn xe_loop_points(groups: Vec<XeGroup>, e: std.json.DocNode) -> XeMade fails { DrawingError } {
+    if xe_facing(groups) != 1.0 { return xe_no("the HATCH is not seen from above, +Z") }
+    let held = xe_owned(groups)
+    let loops = cad_field(e,"loops")
+    let from = xe_find(held,91)
+    if from == XE_NONE || xe_number(held[from]) != loops.len().to_f64() { return xe_no("the HATCH holds another number of loops than its read") }
+    let l = XeLoops { groups:move held,at:from+1 }
+    let out: Vec<XeSplice> = []
+    let it = loops.elems()
+    while it.next(loops) is .Some(run) {
+        let flags = l.number(92) ?? return xe_no("a loop of the HATCH does not start with its group 92")
+        let points = de_pairs(cad_field(run,"points"))
+        let n = points.len()
+        if (xe_bits(flags) & 2) != 0 {
+            let bulged = (l.number(72) ?? 0.0) == 1.0
+            let counted = l.next(73) != XE_NONE && (l.number(93) ?? std.f64.NAN) == n.to_f64()
+            if !counted { return xe_no("a polyline loop of the HATCH holds another number of points than its read") }
+            let bulges = de_bulges(run,n,n,1.0)
+            for i in 0..n {
+                if l.point(10,points[i],mut out)?.is_none() { return xe_no("a polyline loop's point is not 10 and 20") }
+                if bulged {
+                    let g = l.next(42)
+                    if g == XE_NONE { return xe_no("a polyline loop's point has no bulge, 42") }
+                    xe_change(mut out,l.groups[g],bulges[i])?
+                } else if bulges[i] != 0.0 { return xe_no("a polyline loop with no bulges would take one") }
+            }
+        } else {
+            if (l.number(93) ?? std.f64.NAN) != n.to_f64() { return xe_no("a loop of the HATCH holds another number of sides") }
+            let first = GeoPoint { x:0.0,y:0.0 }
+            let end = first
+            for i in 0..n {
+                if (l.number(72) ?? 0.0) != 1.0 {
+                    return xe_no("a loop of the HATCH holds an edge that is not a line: move the hatch whole, or erase it and draw it again")
+                }
+                let a = l.point(10,points[i],mut out)?
+                let b = l.point(11,points[(i+1)%n],mut out)?
+                let start = a ?? return xe_no("a line of a loop of the HATCH is not 10, 20, 11 and 21")
+                let stop = b ?? return xe_no("a line of a loop of the HATCH is not 10, 20, 11 and 21")
+                if i == 0 { first = start }
+                if (i > 0 && xe_far(end,start)) || (i+1 == n && xe_far(stop,first)) {
+                    return xe_no("a line in a loop of the HATCH does not end at the next line's start: move the hatch whole, or erase it and draw it again")
+                }
+                end = stop
+            }
+        }
+        // Its boundaries' count and handles, which stay.
+        let bounds = l.number(97) ?? 0.0
+        let b = 0.0
+        while b < bounds {
+            if l.next(330) == XE_NONE { return xe_no("a loop's boundary is not 330") }
+            b += 1.0
+        }
+    }
+    XeMade { list:move out }
+}

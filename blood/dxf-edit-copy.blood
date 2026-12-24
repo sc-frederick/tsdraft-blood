@@ -1,0 +1,476 @@
+// An edit's copies in a DXF. Each record a copy takes, the entity, what follows
+// it to its SEQEND, what it owns at any depth and a dimension's picture, is
+// written again at the handle the plan gives it, or after those. Each reference
+// to a record the same statement copies names that record's copy. A reactor
+// that names a record outside the copy is left out, an associative hatch whose
+// boundaries are not all copied is made one of none, and a DIMASSOC and an
+// addition's mark are left out. src/edit/dxf-copy.ts is the reference.
+namespace tsdraft
+
+// Where new records go: the end of a section, of a table and of a block.
+pub struct XePlaces { sections: std.BTreeMap<str,u64>, tables: std.BTreeMap<str,u64>, blocks: std.BTreeMap<u64,u64>, paper: Option<u64> = .None, rows: Option<u64> = .None }
+
+priv fn xe_places(f: XeFile) -> XePlaces fails { DrawingError } {
+    let p = XePlaces { sections:std.BTreeMap.new(),tables:std.BTreeMap.new(),blocks:std.BTreeMap.new() }
+    let table: Option<str> = .None
+    let block: Option<u64> = .None
+    for i in 0..f.records.len() {
+        let r = f.records[i]
+        if r.kind == "ENDSEC" { if i > 0 { p.sections.insert(f.records[i-1].section.clone(),i) } }
+        else if r.section == "TABLES" {
+            if r.kind == "TABLE" {
+                table = xe_get(f.groups(i)?,2)
+                if p.rows.is_none() && table is .Some(name) && name == "BLOCK_RECORD" { p.rows = .Some(i) }
+            }
+            else if r.kind == "ENDTAB" { if table is .Some(name) { p.tables.insert(name.clone(),i) } }
+            else if r.kind == "BLOCK_RECORD" && p.paper.is_none() && r.handled {
+                if author_key(xe_get(f.groups(i)?,2) ?? "") == "*paper_space" { p.paper = .Some(r.handle) }
+            }
+        } else if r.section == "BLOCKS" {
+            if r.kind == "BLOCK" { block = xe_handle(xe_get(f.groups(i)?,330) ?? "0") }
+            else if r.kind == "ENDBLK" { if block is .Some(h) { p.blocks.insert(h,i) } }
+        }
+    }
+    p
+}
+
+// The records one copy takes, in the file's order.
+priv struct XeTaken {
+    statement: u64
+    entity: u64
+    of: str
+    picture: Option<u64> = .None
+    // The name each block it copies takes, by its source's name.
+    renamed: std.BTreeMap<str,str> = std.BTreeMap.new()
+    // Whether it makes an insert's anonymous blocks anew, and their records.
+    anew: bool = false
+    inside: std.BTreeSet<u64> = std.BTreeSet.new()
+    records: Vec<u64> = []
+    left: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+// The handle each copied record takes: by its statement, and by its own copy.
+priv struct XeKeys { all: std.BTreeMap<str,u64> = std.BTreeMap.new() }
+
+pub fn XeKeys.of(k: XeKeys, t: XeTaken, h: u64) -> Option<u64> {
+    let own = cad_hex(h)
+    if k.all.get_cloned("${t.statement}/${t.of}/$own") is .Some(to) { .Some(to) } else { k.all.get_cloned("${t.statement}/$own") }
+}
+
+pub fn XeFile.reach(mut f: XeFile, mut queue: Vec<u64>) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let at: u64 = 0
+    while at < queue.len() {
+        let k = queue[at]
+        at += 1
+        if !out.insert(k) { continue }
+        for c in f.owns(k) { queue.push(c) }
+    }
+    out
+}
+
+priv fn xe_taken(mut f: XeFile, c: DeCopied) -> XeTaken fails { DrawingError } {
+    let s = c.statement
+    let i = f.at(c.of) ?? fail de_error("The file holds no record ${c.of}",s)
+    let queue: Vec<u64> = [i]
+    for k in f.followers(i)? { queue.push(k) }
+    let t = XeTaken { statement:s,entity:i,of:c.of.clone(),anew:!c.blocks.is_empty() }
+    if !c.picture.is_empty() {
+        let missing = "${c.of} names a picture the file holds no record of"
+        let name = xe_get(f.groups(i)?,2) ?? fail de_error(missing,s)
+        let record = f.block(name)? ?? fail de_error(missing,s)
+        queue.push(record)
+        t.picture = .Some(record)
+        t.renamed.insert(author_key(name),c.picture.clone())
+    }
+    let inner: Vec<u64> = []
+    for (h,new) in c.blocks {
+        let missing = "${c.of} shows a block the file holds no record of"
+        let record = f.at(h) ?? fail de_error(missing,s)
+        let name = xe_get(f.groups(record)?,2) ?? fail de_error(missing,s)
+        inner.push(record)
+        t.renamed.insert(author_key(name),new.clone())
+    }
+    let set = f.reach(mut queue)
+    for k in f.reach(mut inner).to_vec_cloned() { if !set.contains(k) { let _ = t.inside.insert(k) } }
+    for k in t.inside.to_vec_cloned() { let _ = set.insert(k) }
+    t.records = set.to_vec_cloned()
+    t
+}
+
+// Leaves out each DIMASSOC, what it owns, and a dictionary that names nothing
+// else: a copy of a dimension is not associative.
+priv fn xe_leave(f: XeFile, mut t: XeTaken) fails { DrawingError } {
+    for k in t.records { if f.records[k].kind == "DIMASSOC" && f.records[k].handled { let _ = t.left.insert(f.records[k].handle) } }
+    if t.left.is_empty() { return }
+    for k in t.records {
+        if f.records[k].kind != "DICTIONARY" || !f.records[k].handled { continue }
+        let some = false
+        let all = true
+        for g in f.groups(k)? {
+            if g.code != 350 && g.code != 360 { continue }
+            some = true
+            if xe_handle(g.text) is .Some(h) { if !t.left.contains(h) { all = false } } else { all = false }
+        }
+        if some && all { let _ = t.left.insert(f.records[k].handle) }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for k in t.records {
+            let o = f.owner(k) ?? continue
+            if t.left.contains(o) && f.records[k].handled && t.left.insert(f.records[k].handle) { grew = true }
+        }
+    }
+    let kept: Vec<u64> = []
+    for k in t.records { if !f.records[k].handled || !t.left.contains(f.records[k].handle) { kept.push(k) } }
+    t.records = move kept
+}
+
+// What only the records tell of a copy: a field, a member of an associative
+// network, and an annotative entity's scale contexts.
+priv fn xe_copy_check(f: XeFile, t: XeTaken, mut refusals: DeRefusals) fails { DrawingError } {
+    let contexts: Vec<str> = []
+    for k in t.records {
+        let kind = f.records[k].kind
+        if kind == "DICTIONARY" {
+            for g in f.groups(k)? {
+                if g.code != 3 || g.text.trim() != "ACAD_FIELD" { continue }
+                refusals.add("${t.of} holds a field, in ${f.name(k)}, which no copy is made of",t.statement)
+                break
+            }
+        }
+        if kind.starts_with("ACDB_") && kind.ends_with("OBJECTCONTEXTDATA_CLASS") { contexts.push(f.name(k)) }
+        let end = if k+1 < f.records.len() { f.records[k+1].first } else { f.references.len() }
+        for n in f.records[k].first..end {
+            let r = f.references[n]
+            let j = f.by.get_cloned(r.handle) ?? continue
+            // A copy whose anonymous blocks are made anew holds no association:
+            // what names the network is a reactor, left out with every one outside the copy.
+            if !f.records[j].kind.starts_with("ACDBASSOC") || (t.anew && r.code == 330) { continue }
+            refusals.add("${t.of} is held by the ${f.records[j].kind} ${cad_hex(r.handle)} of an associative network, which no edit changes",t.statement)
+        }
+    }
+    if !contexts.is_empty() {
+        refusals.add("${t.of} is annotative, and no copy is made of its scale contexts, ${std.text.join(contexts,", ")}",t.statement)
+    }
+}
+
+// Whether a statement copies each boundary of an associative hatch.
+priv fn xe_bound(groups: Vec<XeGroup>, copied: std.BTreeSet<u64>) -> bool {
+    let bounds = xe_boundaries(groups)
+    for b in bounds { if xe_handle(b) is .Some(h) { if !copied.contains(h) { return false } } else { return false } }
+    !bounds.is_empty()
+}
+
+// The copies' records, written before what ends the places they go in.
+pub struct XeCopies {
+    before: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    // The handles each record of the file lists more, how many block records
+    // the copies make, and the sort tables they add with their entries.
+    listed: Vec<(u64,u64)> = []
+    pictures: u64 = 0
+    tables: u64 = 0
+    entries: u64 = 0
+}
+
+pub fn XeCopies.put(mut c: XeCopies, at: Option<u64>, text: str, what: str) fails { DrawingError } {
+    let i = at ?? fail drawing_error("The file has no place for $what")
+    let held = c.before.remove(i) ?? ""
+    held.push(text)
+    c.before.insert(i,move held)
+}
+
+// Writes each copy the plan names. What a copy takes that the read does not
+// show is numbered from `next`.
+priv fn xe_copies(mut f: XeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, plan: DeCopyPlan, places: XePlaces, mut next: u64) -> XeCopies fails { DrawingError } {
+    let out = XeCopies {}
+    let taken: Vec<XeTaken> = []
+    for c in plan.copies { taken.push(xe_taken(mut f,c)?) }
+    // What each statement copies, before anything is left out.
+    let copied: std.BTreeMap<u64,std.BTreeSet<u64>> = std.BTreeMap.new()
+    for t in taken {
+        let set = copied.remove(t.statement) ?? std.BTreeSet.new()
+        for k in t.records { if f.records[k].handled { let _ = set.insert(f.records[k].handle) } }
+        copied.insert(t.statement,move set)
+    }
+    for t in mut taken { xe_leave(f,mut t)? }
+    // The hatches a statement copies as hatches of none, which a boundary's copy no longer names.
+    let unbound: std.BTreeSet<(u64,u64)> = std.BTreeSet.new()
+    for t in taken {
+        if f.records[t.entity].kind != "HATCH" { continue }
+        let groups = f.groups(t.entity)?
+        let set = copied.get_view(t.statement) ?? continue
+        if xe_value(groups,71) == 1.0 && !xe_bound(groups,set.to_owned()) { let _ = unbound.insert((t.statement,f.records[t.entity].handle)) }
+    }
+    let keys = XeKeys {}
+    for t in taken {
+        for k in t.records {
+            if !f.records[k].handled { continue }
+            let h = f.records[k].handle
+            if f.twice.contains(h) { fail de_error("The file holds ${cad_hex(h)} in more than one record, so no copy takes it",t.statement) }
+            let key = if t.inside.contains(k) { "${t.statement}/${t.of}/${cad_hex(h)}" } else { "${t.statement}/${cad_hex(h)}" }
+            if keys.all.contains(key) { continue }
+            let to = plan.handles.get_cloned(key) ?? { next = next.wrapping_add(1); next.wrapping_sub(1) }
+            keys.all.insert(move key,to)
+        }
+    }
+    let refusals = DeRefusals {}
+    for t in taken { xe_copy_check(f,t,mut refusals)? }
+    refusals.finish()?
+
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    let transforms: Vec<Xf> = []
+    let moving: Vec<std.BTreeSet<u64>> = []
+    for t in taken {
+        let s = cad_field(a,"statements").at(t.statement) ?? fail drawing_error("Missing edit statement")
+        let by = de_applied(cad_field(s,"transform"))?
+        let set: std.BTreeSet<u64> = std.BTreeSet.new()
+        if by.mirror || by.scale != 1.0 || by.rotate != 0.0 || by.moves { set = xe_copy_moves(mut f,t)? }
+        if by.mirror { for k in set.to_vec_cloned() { if f.records[k].handled { let _ = wanted.insert(cad_hex(f.records[k].handle)) } } }
+        transforms.push(move by)
+        moving.push(move set)
+    }
+    let inks = de_inks(r,x,wanted)?
+    for n in 0..taken.len() {
+        let t = taken[n].clone()
+        let set = copied.get_cloned(t.statement) ?? std.BTreeSet.new()
+        let followers = f.followers(t.entity)?
+        let owner = xe_handle(xe_get(f.groups(t.entity)?,330) ?? "0") ?? 0
+        let space = if f.records[t.entity].section == "ENTITIES" || places.paper == .Some(owner) { places.sections.get_cloned("ENTITIES") }
+            else { places.blocks.get_cloned(owner) }
+        for k in t.records {
+            let text = xe_copy_record(mut f,t,k,if moving[n].contains(k) { .Some(transforms[n].clone()) } else { .None },inks,keys,set,unbound,mut out)?
+            let section = f.records[k].section
+            if k == t.entity || followers.contains(k) { out.put(space,text,"a copy in its space")? }
+            else if section == "TABLES" && f.records[k].kind == "BLOCK_RECORD" {
+                out.put(places.tables.get_cloned("BLOCK_RECORD"),text,"a picture's block record")?
+                out.pictures += 1
+            }
+            else if section == "BLOCKS" { out.put(places.sections.get_cloned("BLOCKS"),text,"a picture")? }
+            else if section == "OBJECTS" { out.put(places.sections.get_cloned("OBJECTS"),text,"a copy's object")? }
+            else {
+                fail de_error("A copy takes the ${f.records[k].kind} ${if f.records[k].handled { cad_hex(f.records[k].handle) } else { "?" }}, which tsdraft does not place",t.statement)
+            }
+        }
+    }
+    // Each copied insert joins its block's list of inserts, but one of a block
+    // the copy takes, whose own copy lists it.
+    for t in taken {
+        for k in t.records {
+            if f.records[k].kind != "INSERT" { continue }
+            let name = xe_get(f.groups(k)?,2) ?? continue
+            if t.renamed.contains(author_key(name)) { continue }
+            let record = f.block(name)? ?? continue
+            out.listed.push((record,keys.of(t,f.records[k].handle) ?? continue))
+        }
+    }
+    out
+}
+
+// The records a copy transforms: the entity, what follows it, and its
+// picture's entities.
+priv fn xe_copy_moves(mut f: XeFile, t: XeTaken) -> std.BTreeSet<u64> fails { DrawingError } {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let _ = out.insert(t.entity)
+    for k in f.followers(t.entity)? { let _ = out.insert(k) }
+    let block = t.picture ?? return out
+    for k in t.records {
+        let r = f.records[k]
+        if r.section != "BLOCKS" || r.kind == "BLOCK" || r.kind == "ENDBLK" || f.owner(k) != .Some(f.records[block].handle) { continue }
+        let _ = out.insert(k)
+        for j in f.followers(k)? { let _ = out.insert(j) }
+    }
+    out
+}
+
+// One record of a copy as it is written.
+priv fn xe_copy_record(mut f: XeFile, t: XeTaken, k: u64, by: Option<Xf>, inks: std.BTreeMap<str,DeInk>, keys: XeKeys, copied: std.BTreeSet<u64>,
+    unbound: std.BTreeSet<(u64,u64)>, mut made: XeCopies) -> str fails { DrawingError } {
+    let r = f.records[k].clone()
+    let s = t.statement
+    let own = if r.handled { cad_hex(r.handle) } else { "?" }
+    let splices: Vec<XeSplice> = []
+    if by is .Some(transform) {
+        let moved = f.move_record(k,transform,inks)?
+        if !moved.why.is_empty() { fail de_error("$own: ${moved.why}",s) }
+        splices = moved.list.clone()
+    }
+    let bytes = xe_spliced(f.data.view_of(),r.start,r.end,splices)?
+    let groups = xe_groups(bytes.view_of(),0,bytes.len()) ?? fail de_error("The copy of $own does not read as groups",s)
+    let body = std.text.from_utf8_slice(bytes.view_of()) ?? fail de_error("A record a copy takes is not UTF-8, as the 2018 format holds its text",s)
+    let hatch = r.kind == "HATCH" && xe_value(f.groups(k)?,71) == 1.0
+    let loose = hatch && !xe_bound(f.groups(k)?,copied)
+    let named = r.kind == "BLOCK_RECORD" || r.kind == "BLOCK" || r.kind == "INSERT" || k == t.entity
+    let out = ""
+    let braces = ""
+    let extended = false
+    let marked = false
+    let subclass = ""
+    let sorted = false
+    // A list's opening group is held until an item of it is written: one whose
+    // every item is left out is left out whole.
+    let opened = ""
+    let dropped = false
+    let n: u64 = 0
+    while n < groups.len() {
+        let g = groups[n]
+        n += 1
+        let c = g.code
+        let v = g.text.trim()
+        if c == 1001 { extended = true; marked = v == "TSDRAFT" }
+        // A copy holds no mark of an addition: it is not what the edit added.
+        if marked { continue }
+        if c == 100 { subclass = v.clone() }
+        if c == 102 && !extended {
+            if v.starts_with("{") {
+                braces = v.ascii_upper_str()
+                opened = body[g.start..g.end].clone()
+                dropped = false
+                continue
+            }
+            if opened.is_empty() || !dropped { out.push(opened); out.push(body[g.start..g.end]) }
+            braces = ""
+            opened = ""
+            continue
+        }
+        let line = body[g.start..g.end].clone()
+        let value: Option<str> = .None
+        let after = ""
+        let sort = r.kind == "SORTENTSTABLE" && subclass == "AcDbSortentsTable" && !extended
+        let handle = xe_handle(v)
+        if sort && (c == 331 || c == 5) { continue }
+        // A copied block's sort table is written anew, after the block it orders.
+        if sort && c == 330 {
+            if handle is .Some(h) {
+                if keys.of(t,h) is .Some(to) { value = .Some(cad_hex(to)) }
+                if !sorted { after = xe_sorted(mut f,t,groups,h,keys,mut made)? }
+            }
+            sorted = true
+        } else if c == 5 || (c == 105 && r.kind == "DIMSTYLE") {
+            if handle is .Some(h) { if keys.of(t,h) is .Some(to) { value = .Some(cad_hex(to)) } }
+        } else {
+            // A dictionary's entry of what the copy leaves out goes with it.
+            if r.kind == "DICTIONARY" && c == 3 && !extended && n < groups.len() && (groups[n].code == 350 || groups[n].code == 360) {
+                if xe_handle(groups[n].text) is .Some(h) { if t.left.contains(h) { n += 1; continue } }
+            }
+            // An associative hatch made one of none: no boundary, and its count of them 0.
+            if loose && subclass == "AcDbHatch" && !extended && (c == 71 || c == 97 || c == 330) {
+                if c == 330 { continue }
+                value = .Some(if c == 71 { g.text.replace("1","0") } else { xe_counted(g.text,0.0,false) })
+            } else if xe_refers(c) && !extended && (handle ?? 0) != 0 {
+                let h = handle ?? 0
+                let to = keys.of(t,h)
+                // A reactor that names a record outside the copy, one of what the copy leaves
+                // and of a hatch copied as one of none, and an insert the block's record lists
+                // that this copy does not make are left out.
+                let mine = false
+                if braces == "{BLKREFS" && c == 331 { if f.by.get_cloned(h) is .Some(j) { mine = t.records.contains(j) } }
+                if t.left.contains(h) || (braces == "{ACAD_REACTORS" && c == 330 && (to.is_none() || unbound.contains((s,h)))) ||
+                    (braces == "{BLKREFS" && c == 331 && !mine) {
+                    dropped = true
+                    continue
+                }
+                if to is .Some(new) { value = .Some(cad_hex(new)) }
+            } else if named && (c == 2 || (c == 3 && r.kind == "BLOCK")) { value = t.renamed.get_cloned(author_key(v)) }
+        }
+        out.push(opened)
+        opened = ""
+        if value is .Some(text) { out.push(body[g.start..g.value]); out.push(text); out.push(body[g.stop..g.end]) } else { out.push(line) }
+        out.push(after)
+    }
+    out
+}
+
+// A count with `by` more, or `by` itself, in place of its digits.
+priv fn xe_counted(text: str, by: f64, more: bool) -> str {
+    let from: u64 = 0
+    while from < text.len() && !std.text.is_ascii_digit(text.byte(from)) { from += 1 }
+    let end = from
+    while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+    if from == end { return text.clone() }
+    "${text[0..from]}${xe_js(if more { (dx_js(text) ?? std.f64.NAN)+by } else { by })}${text[end..text.len()]}"
+}
+
+// The entries of the copy of a block's sort table: each entity of the block in
+// the order the source draws them, with the copies' own handles in rising order
+// as sort handles, since the copies' handles need not keep the source's order.
+priv fn xe_sorted(mut f: XeFile, t: XeTaken, groups: Vec<XeGroup>, block: u64, keys: XeKeys, mut made: XeCopies) -> str fails { DrawingError } {
+    let b = f.by.get_cloned(block) ?? return ""
+    made.tables += 1
+    let sorts: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let inside = false
+    for i in 1..groups.len() {
+        let g = groups[i-1]
+        if g.code == 1001 { break }
+        if g.code == 100 { inside = g.text.trim() == "AcDbSortentsTable" }
+        if !inside || g.code != 331 || groups[i].code != 5 { continue }
+        let e = xe_handle(g.text) ?? continue
+        sorts.insert(e,xe_handle(groups[i].text) ?? continue)
+    }
+    let drawn: Vec<(u64,u64,u64)> = []
+    let made_handles: Vec<u64> = []
+    for e in f.owns(b) {
+        let r = f.records[e]
+        if r.section != "BLOCKS" || r.kind == "BLOCK" || r.kind == "ENDBLK" { continue }
+        let to = keys.of(t,r.handle) ?? r.handle
+        drawn.push((sorts.get_cloned(r.handle) ?? r.handle,drawn.len(),to))
+        made_handles.push(to)
+    }
+    drawn.sort_by() { a,b => if a.0 == b.0 { std.Ord.cmp(a.1,b.1) } else { std.Ord.cmp(a.0,b.0) } }
+    made_handles.sort_by() { a,b => std.Ord.cmp(a,b) }
+    made.entries += drawn.len()
+    let out = ""
+    for i in 0..drawn.len() {
+        out.push(xe_pair(331,cad_hex(drawn[i].2),f.eol))
+        out.push(xe_pair(5,cad_hex(made_handles[i]),f.eol))
+    }
+    out
+}
+
+// A handle's digits with no white space, as the reader takes a sort table's.
+priv fn xe_bare(text: str) -> Option<u64> { if text.trim() == text { xe_handle(text) } else { .None } }
+
+// A read keeps sort tables and their entries only up to its limits, past which
+// the copies' tables would read otherwise than they are written.
+priv fn xe_sort_limit(f: XeFile, made: XeCopies, w: XeWork) fails { DrawingError } {
+    if made.tables == 0 { return }
+    let blocks: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..f.records.len() {
+        if w.erased.at.contains(i) || f.records[i].section != "TABLES" || f.records[i].kind != "BLOCK_RECORD" { continue }
+        for code in [5i64,105i64] {
+            let own = for g in f.groups(i)? { if g.code == code { break xe_bare(g.text) } } else { .None }
+            if own is .Some(h) { let _ = blocks.insert(h); break }
+        }
+    }
+    let owners: std.BTreeSet<u64> = std.BTreeSet.new()
+    let entries = made.entries
+    for i in 0..f.records.len() {
+        if w.erased.at.contains(i) || f.records[i].section != "OBJECTS" || f.records[i].kind != "SORTENTSTABLE" { continue }
+        let groups = f.groups(i)?
+        if w.splices.get_cloned(i) is .Some(list) {
+            let bytes = xe_spliced(f.data.view_of(),f.records[i].start,f.records[i].end,list)?
+            groups = xe_groups(bytes.view_of(),0,bytes.len()) ?? fail drawing_error("The record ${f.name(i)} does not read as groups")
+        }
+        let inside = false
+        let seen = false
+        let owner: Option<u64> = .None
+        let held: u64 = 0
+        let last: Option<u64> = .None
+        for g in groups {
+            if g.code == 100 { inside = g.text == "AcDbSortentsTable"; continue }
+            if !inside { continue }
+            if !seen && g.code == 330 { seen = true; owner = xe_handle(g.text) }
+            if last.is_some() && g.code == 5 && xe_handle(g.text).is_some() { held += 1 }
+            last = if g.code == 331 { xe_handle(g.text) } else { .None }
+        }
+        let h = owner ?? continue
+        if !blocks.contains(h) { continue }
+        let _ = owners.insert(h)
+        entries += held
+    }
+    let tables = made.tables+owners.len()
+    if tables > 200000 || entries > 400000 {
+        fail drawing_error("The copies would leave the file $tables sort tables of $entries entries, more than a read keeps: 200000 tables and 400000 entries")
+    }
+}

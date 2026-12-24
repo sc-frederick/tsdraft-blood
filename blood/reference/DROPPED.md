@@ -5,9 +5,29 @@ One line per case, with the reason. A failing case is not dropped: count it as f
 
 ## 1 reference
 
+Of the `check-*.mjs` comparisons:
+
+- `snapshot` and `engine`: how JavaScript packed a drawing for the library, and that the native and
+  WebAssembly builds answered alike. There is one program now, and it reads the drawing itself.
+- The fallback cases in the `-api` scripts, where a Proxy, a getter or an iterator made the JavaScript
+  adapter call TypeScript instead. No such values reach Blood.
+- `corpus` and `preview-corpus`: they ran the TypeScript library's tests on both. Those tests are
+  recorded in `data/library`, and tracks 2, 3 and 4 replay them.
+- `cli-project-fonts` 1 3 5 14: they ran resvg. `pixels_tests.blood` compares with its pictures.
+- Runs whose drawing, edit or reader was a JavaScript or TypeScript module. Blood files replace them.
+- `command-feedback` 24: it depended on the time of day. `command-feedback-tests.blood` tests that limit.
+
 ## 2 drawing-tests
 
 ## 3 reading-tests
+
+Of the recorded library calls:
+
+- `tsdraft_rewrite_supported`, 269 calls in `live-rewrite` and `edit-dwg`: a JavaScript adapter asked
+  whether Blood could make an edit, and called TypeScript if not. Blood now makes them all.
+- `tsdraft_edit_dxf`, 12 calls in `live-rewrite`, `edit-dxf` and `lint-edit`: TypeScript worked out each record's
+  changes and Blood only joined the bytes. `dxf-edit.blood` does both, and the calls that give a whole
+  edit and its file are kept.
 
 ## 4 builder
 

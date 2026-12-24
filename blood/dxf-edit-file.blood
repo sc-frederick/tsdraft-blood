@@ -1,0 +1,514 @@
+// A DXF as an edit changes one: where each record is, its handle, its owner
+// and what it refers to, its groups by their bytes, and the text put before,
+// into and in place of its records. Every byte no change names is copied.
+// src/read/document.ts and src/edit/dxf-groups.ts are the reference.
+namespace tsdraft
+
+priv const XE_NONE: u64 = std.u64.MAX
+
+// The most records, references and names an edit's file holds.
+priv const XE_RECORDS: u64 = 4194304
+priv const XE_REFERENCES: u64 = 8388608
+priv const XE_NAMES: u64 = 65536
+// The most groups of one record.
+priv const XE_GROUPS: u64 = 1048576
+
+pub struct XeGroup {
+    code: i64
+    start: u64
+    value: u64
+    stop: u64
+    end: u64
+    text: str
+    // Outside the braces of a group 102 and the record's extended data.
+    own: bool
+    crlf: bool
+}
+
+pub struct XeRecord {
+    start: u64
+    end: u64 = 0
+    kind: str
+    section: str
+    handled: bool = false
+    handle: u64 = 0
+    owned: bool = false
+    owner: u64 = 0
+    // Its references among the file's.
+    first: u64 = 0
+}
+
+@derive(Copy)
+pub struct XeReference { code: i64, handle: u64 }
+
+pub struct XeVariable { name: str, start: u64, end: u64 = 0 }
+
+// Text in place of a record's bytes.
+pub struct XeSplice { from: u64, to: u64, text: str }
+
+pub struct XeFile {
+    data: std.bytes.Bytes
+    records: Vec<XeRecord> = []
+    references: Vec<XeReference> = []
+    header: Vec<XeVariable> = []
+    capped: bool = false
+    eol: str = "\n"
+    // The first record of each handle, and the handles more than one holds.
+    by: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    twice: std.BTreeSet<u64> = std.BTreeSet.new()
+    // What is worked out once it is asked for: each block record by its name,
+    // how often the file inserts and names each block, and what each owns.
+    blocked: bool = false
+    blocks: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    counted: bool = false
+    inserts: std.BTreeMap<str,f64> = std.BTreeMap.new()
+    named: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    owning: bool = false
+    children: std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+}
+
+priv fn xe_text(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? dx_ansi(bytes) }
+
+// The handle a group's text names, past white space at either end.
+priv fn xe_handle(text: str) -> Option<u64> {
+    let digits = text.trim()
+    if digits.is_empty() || digits.len() > 16 { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() { n = (n << 4) | (std.enc.hex_nibble(digits.byte(i)) ?? return .None).to_u64() }
+    .Some(n)
+}
+
+// A group code a DXF gives a handle by. dxf-additions.ts names the same.
+priv fn xe_refers(c: i64) -> bool {
+    (c >= 320 && c <= 369) || (c >= 390 && c <= 399) || c == 480 || c == 481 || c == 1005
+}
+
+// A line's end without its line end, and where the next starts.
+priv fn xe_line(data: [u8], at: u64, end: u64) -> (u64,u64) {
+    let i = at
+    while i < end && data[i] != 10 { i += 1 }
+    (if i > at && data[i-1] == 13 { i-1 } else { i },if i < end { i+1 } else { i })
+}
+
+// The groups from `start` to `end`, or none where a code is no whole number.
+priv fn xe_groups(data: [u8], start: u64, end: u64) -> Option<Vec<XeGroup>> {
+    let out: Vec<XeGroup> = []
+    let at = start
+    let braces = false
+    let extended = false
+    while at < end {
+        if out.len() >= XE_GROUPS { return .None }
+        let (code_stop,value) = xe_line(data,at,end)
+        if value >= end && code_stop == at { break }
+        // A byte order mark before the first group is none of its code.
+        let code = dx_js(xe_text(data[at..code_stop])) ?? return .None
+        if !code.is_finite() || code != code.trunc() || code.abs() > 1e15 { return .None }
+        let c = code.to_i64()
+        let (stop,next) = xe_line(data,value,end)
+        let text = xe_text(data[value..stop])
+        if c == 1001 { extended = true }
+        if c == 102 { braces = text.trim().starts_with("{") }
+        out.push(XeGroup { code:c,start:at,value,stop,end:next,own:!extended && !braces && c != 102,crlf:value-code_stop == 2,text:move text })
+        at = next
+    }
+    .Some(move out)
+}
+
+// A line's first bytes, which is as much of it as tells what it is.
+priv fn xe_head(data: [u8], from: u64, stop: u64) -> str {
+    let end = if stop-from > 64 { from+64 } else { stop }
+    if end > from && data[end-1] == 13 { end -= 1 }
+    xe_text(data[from..end])
+}
+
+// A group code of up to six digits, or none.
+priv fn xe_code(head: str) -> Option<i64> {
+    let text = head.trim()
+    let digits = if text.starts_with("-") { text.len()-1 } else { text.len() }
+    if digits == 0 || digits > 6 { return .None }
+    for i in text.len()-digits..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    try std.num.parse_i64(text)
+}
+
+pub fn XeFile.record(mut f: XeFile, start: u64, kind: str, section: str) {
+    if f.records.len() >= XE_RECORDS { f.capped = true; return }
+    f.records.push(XeRecord { start,kind:kind.clone(),section:section.clone(),first:f.references.len() })
+}
+
+pub fn XeFile.close_variable(mut f: XeFile, end: u64) {
+    let n = f.header.len()
+    if n > 0 && f.header[n-1].end == 0 { f.header[n-1].end = end }
+}
+
+// Lists the records of a file. Its last line may have no line end.
+priv fn xe_open(data: [u8]) -> XeFile {
+    let f = XeFile { data:std.bytes.Bytes.from_vec(data.to_vec()) }
+    for j in 1..std.num.min(64u64,data.len()) { if data[j-1] == 13 && data[j] == 10 { f.eol = "\r\n"; break } }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let section = ""
+    let sectioned = false
+    let braces = false
+    let at: u64 = 0
+    while at < data.len() && !f.capped {
+        let start = at
+        let stop = at
+        while stop < data.len() && data[stop] != 10 { stop += 1 }
+        let from = if start == 0 && data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3u64 } else { start }
+        let code = xe_code(xe_head(data,from,stop))
+        if stop >= data.len() { break }
+        let value = stop+1
+        stop = value
+        while stop < data.len() && data[stop] != 10 { stop += 1 }
+        if value == data.len() { break }
+        at = if stop < data.len() { stop+1 } else { stop }
+        let c = code ?? continue
+        // Most groups name nothing a record is listed by.
+        if c != 0 && c != 2 && c != 9 && c != 5 && c != 102 && c != 105 && !xe_refers(c) { continue }
+        let text = xe_head(data,value,stop)
+        let word = text.trim()
+        if c == 0 {
+            if f.records.is_empty() && start > 0 { f.record(0,"","") }
+            if text == "ENDSEC" { f.close_variable(start) }
+            f.record(start,text,section)
+            braces = false
+            if text == "SECTION" { sectioned = true }
+            else if text == "ENDSEC" { section = "" }
+            else if word == "EOF" { break }
+            if !names.contains(text) { let _ = names.insert(text.clone()) }
+            if names.len() >= XE_NAMES { f.capped = true }
+            continue
+        }
+        if f.records.is_empty() { continue }
+        let i = f.records.len()-1
+        if sectioned && c == 2 {
+            sectioned = false
+            section = word.ascii_upper_str()
+            f.records[i].section = section.clone()
+            continue
+        }
+        let header = section == "HEADER"
+        if header && c == 9 {
+            f.close_variable(start)
+            if f.header.len() >= XE_NAMES { f.capped = true } else { f.header.push(XeVariable { name:word.clone(),start }) }
+            continue
+        }
+        if c == 102 { braces = word.starts_with("{"); continue }
+        if !header && c == (if f.records[i].kind == "DIMSTYLE" { 105 } else { 5 }) && !f.records[i].handled {
+            if xe_handle(word) is .Some(h) { f.records[i].handled = true; f.records[i].handle = h }
+            continue
+        }
+        if !xe_refers(c) { continue }
+        let h = xe_handle(word) ?? continue
+        if c == 330 && !braces && !f.records[i].owned { f.records[i].owned = true; f.records[i].owner = h }
+        if f.references.len() >= XE_REFERENCES { f.capped = true; break }
+        f.references.push(XeReference { code:c,handle:h })
+    }
+    if f.records.is_empty() { f.record(0,"","") }
+    f.close_variable(data.len())
+    let n = f.records.len()
+    for i in 0..n {
+        f.records[i].end = if i+1 < n { f.records[i+1].start } else { data.len() }
+        if !f.records[i].handled { continue }
+        let h = f.records[i].handle
+        if f.by.contains(h) { let _ = f.twice.insert(h) } else { f.by.insert(h,i) }
+    }
+    f
+}
+
+pub fn XeFile.kind(f: XeFile, i: u64) -> str { f.records[i].kind.clone() }
+
+pub fn XeFile.owner(f: XeFile, i: u64) -> Option<u64> { if f.records[i].owned { .Some(f.records[i].owner) } else { .None } }
+
+pub fn XeFile.owner_at(f: XeFile, i: u64) -> Option<u64> { if f.records[i].owned { f.by.get_cloned(f.records[i].owner) } else { .None } }
+
+// The record a group's text names.
+pub fn XeFile.at(f: XeFile, text: str) -> Option<u64> {
+    if xe_handle(text) is .Some(h) { f.by.get_cloned(h) } else { .None }
+}
+
+// What an error calls a record.
+pub fn XeFile.name(f: XeFile, i: u64) -> str {
+    let r = f.records[i]
+    if r.handled { cad_hex(r.handle) } else { "the ${r.kind} at byte ${r.start}" }
+}
+
+pub fn XeFile.groups(f: XeFile, i: u64) -> Vec<XeGroup> fails { DrawingError } {
+    let r = f.records[i]
+    xe_groups(f.data.view_of(),r.start,r.end) ?? {
+        fail drawing_error("The record ${if r.handled { cad_hex(r.handle) } else { "at byte ${r.start}" }} does not read as groups")
+    }
+}
+
+// The first of a record's own groups of a code, from a place on.
+priv fn xe_find(groups: Vec<XeGroup>, code: i64, from: u64 = 0) -> u64 {
+    for i in from..groups.len() { if groups[i].own && groups[i].code == code { return i } }
+    XE_NONE
+}
+
+priv fn xe_get(groups: Vec<XeGroup>, code: i64) -> Option<str> {
+    let i = xe_find(groups,code)
+    if i == XE_NONE { .None } else { .Some(groups[i].text.trim()) }
+}
+
+// A group's number as JavaScript reads it.
+priv fn xe_number(g: XeGroup) -> f64 { dx_js(g.text) ?? std.f64.NAN }
+
+priv fn xe_value(groups: Vec<XeGroup>, code: i64, fallback: f64 = 0.0) -> f64 {
+    let i = xe_find(groups,code)
+    if i == XE_NONE { fallback } else { xe_number(groups[i]) }
+}
+
+priv fn xe_eol(groups: Vec<XeGroup>) -> str { if groups.is_empty() || groups[0].crlf { "\r\n" } else { "\n" } }
+
+// The handle of a record's extension dictionary.
+priv fn xe_extension(groups: Vec<XeGroup>) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].code != 102 || groups[i].text.trim() != "{ACAD_XDICTIONARY" { continue }
+        return if i+1 < groups.len() { xe_handle(groups[i+1].text) } else { .None }
+    }
+    .None
+}
+
+// The handle a dictionary's entry of a name gives.
+priv fn xe_entry(groups: Vec<XeGroup>, name: str) -> Option<u64> {
+    for i in 1..groups.len() {
+        if groups[i-1].code != 3 || groups[i-1].text.trim() != name { continue }
+        if groups[i].code == 350 || groups[i].code == 360 { return xe_handle(groups[i].text) }
+    }
+    .None
+}
+
+// The record that an entry of a record's extension dictionary names.
+pub fn XeFile.extension(f: XeFile, i: u64, name: str) -> Option<u64> fails { DrawingError } {
+    let h = xe_extension(f.groups(i)?) ?? return .None
+    let x = f.by.get_cloned(h) ?? return .None
+    let entry = xe_entry(f.groups(x)?,name) ?? return .None
+    f.by.get_cloned(entry)
+}
+
+// The records that follow an insert with attributes or a heavy polyline, up
+// to its SEQEND.
+pub fn XeFile.followers(f: XeFile, i: u64) -> Vec<u64> fails { DrawingError } {
+    let kind = f.records[i].kind
+    let out: Vec<u64> = []
+    if kind != "INSERT" && kind != "POLYLINE" { return out }
+    if kind == "INSERT" && xe_value(f.groups(i)?,66) != 1.0 { return out }
+    for j in i+1..f.records.len() {
+        let k = f.records[j].kind
+        if k != "ATTRIB" && k != "VERTEX" && k != "SEQEND" { break }
+        out.push(j)
+        if k == "SEQEND" { break }
+    }
+    out
+}
+
+// The block record of a name, the last the file holds of it.
+pub fn XeFile.block(mut f: XeFile, name: str) -> Option<u64> fails { DrawingError } {
+    if !f.blocked {
+        f.blocked = true
+        for i in 0..f.records.len() {
+            if f.records[i].kind != "BLOCK_RECORD" || f.records[i].section != "TABLES" { continue }
+            if xe_get(f.groups(i)?,2) is .Some(held) { f.blocks.insert(author_key(held),i) }
+        }
+    }
+    f.blocks.get_cloned(author_key(name))
+}
+
+// The kinds whose group 2 names the block of their picture.
+priv fn xe_pictured(kind: str) -> bool { xe_dimension(kind) || kind == "ACAD_TABLE" }
+
+priv fn xe_dimension(kind: str) -> bool { kind == "DIMENSION" || kind == "ARC_DIMENSION" || kind == "LARGE_RADIAL_DIMENSION" }
+
+// Counts every insert of each block, one in rows and columns once for each,
+// and every record that names one.
+pub fn XeFile.count_blocks(mut f: XeFile) fails { DrawingError } {
+    if f.counted { return }
+    f.counted = true
+    for i in 0..f.records.len() {
+        let insert = f.records[i].kind == "INSERT"
+        if !insert && !xe_pictured(f.records[i].kind) { continue }
+        let groups = f.groups(i)?
+        let key = author_key(xe_get(groups,2) ?? continue)
+        f.named.insert(key.clone(),(f.named.get_cloned(key) ?? 0)+1)
+        if !insert { continue }
+        let columns = xe_value(groups,70,1.0)
+        let rows = xe_value(groups,71,1.0)
+        let times = if columns.is_nan() || rows.is_nan() { 2.0 } else { columns.max(1.0)*rows.max(1.0) }
+        f.inserts.insert(key.clone(),(f.inserts.get_cloned(key) ?? 0.0)+(if times.is_finite() { times } else { 2.0 }))
+    }
+}
+
+pub fn XeFile.uses(mut f: XeFile, name: str) -> u64 fails { DrawingError } {
+    f.count_blocks()?
+    f.named.get_cloned(author_key(name)) ?? 0
+}
+
+// The records each record owns, in the file's order.
+pub fn XeFile.owns(mut f: XeFile, i: u64) -> Vec<u64> {
+    if !f.owning {
+        f.owning = true
+        for k in 0..f.records.len() {
+            let o = f.owner_at(k) ?? continue
+            if o == k { continue }
+            let list = f.children.remove(o) ?? []
+            list.push(k)
+            f.children.insert(o,move list)
+        }
+    }
+    f.children.get_cloned(i) ?? []
+}
+
+// Whether a block record is of a dynamic block's definition.
+pub fn XeFile.dynamic(f: XeFile, record: u64) -> bool fails { DrawingError } {
+    let groups = f.groups(record)?
+    for g in groups { if g.code == 1001 && g.text.trim() == "AcDbDynamicBlockGUID" { return true } }
+    let h = xe_extension(groups) ?? return false
+    let d = f.by.get_cloned(h) ?? return false
+    for g in f.groups(d)? { if g.code == 3 && g.text.trim() == "ACAD_ENHANCEDBLOCK" { return true } }
+    false
+}
+
+// The value of a header variable, past any comment.
+pub fn XeFile.variable(f: XeFile, name: str) -> Option<str> {
+    for v in f.header {
+        if v.name != name { continue }
+        let lines = xe_text(f.data.view_of()[v.start..std.num.min(v.end,v.start+1048576)]).split("\n")
+        let i: u64 = 2
+        while i+1 < lines.len() {
+            if lines[i].trim() != "999" { return .Some(lines[i+1].trim()) }
+            i += 2
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn xe_pad(text: str, width: u64) -> str {
+    let out = ""
+    while out.len()+text.len() < width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+// A group as a DXF writes one, its code right-aligned in three columns.
+priv fn xe_pair(code: i64, value: str, eol: str) -> str { "${xe_pad("$code",3)}$eol$value$eol" }
+
+// A number in fixed notation with the fewest digits that read back as the
+// same one, under 1e100, with 0 for -0.
+priv fn xe_shortest(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    let v = x.max(-9.99999999999999e99).min(9.99999999999999e99)
+    if v == 0.0 { return "0" }
+    let s = model_number(v)
+    let e = s.find("e") ?? return s.clone()
+    let sign = if s.starts_with("-") { "-" } else { "" }
+    let mantissa = s[sign.len()..e].clone()
+    let exponent = std.num.parse_i64(s[e+1..s.len()].clone().replace("+","")) ?? 0
+    let digits = mantissa.replace(".","")
+    let place = (mantissa.find(".") ?? mantissa.len()).to_i64()+exponent
+    let out = sign.clone()
+    if place <= 0 {
+        out.push("0.")
+        for _ in 0..(-place).to_u64() { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let whole = place.to_u64()
+    if whole >= digits.len() {
+        out.push(digits)
+        for _ in digits.len()..whole { out.push("0") }
+        return out
+    }
+    out.push(digits[0..whole])
+    out.push(".")
+    out.push(digits[whole..digits.len()])
+    out
+}
+
+// A number group's new value, after the padding the file gives it. The leading
+// CAD app misreads a number of 1e100 or more from a DXF.
+priv fn xe_set(mut out: Vec<XeSplice>, g: XeGroup, x: f64) fails { DrawingError } {
+    if x.abs() >= 1e100 { fail drawing_error("its group ${g.code} would come to ${xe_js(x)}, past what a DXF holds") }
+    let lead: u64 = 0
+    while lead < g.text.len() && (g.text.byte(lead) == 32 || (g.text.byte(lead) >= 9 && g.text.byte(lead) <= 13)) { lead += 1 }
+    out.push(XeSplice { from:g.value,to:g.stop,text:"${g.text[0..lead]}${xe_shortest(x)}" })
+}
+
+priv fn xe_js(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_finite() { model_number(x) } else if x > 0.0 { "Infinity" } else { "-Infinity" }
+}
+
+// Sets a number group where its value changes.
+priv fn xe_change(mut out: Vec<XeSplice>, g: XeGroup, x: f64) fails { DrawingError } { if xe_number(g) != x { xe_set(mut out,g,x)? } }
+
+priv fn xe_out(g: XeGroup) -> XeSplice { XeSplice { from:g.start,to:g.end,text:"" } }
+
+priv fn xe_add(at: u64, text: str) -> XeSplice { XeSplice { from:at,to:at,text:text.clone() } }
+
+// The bytes from `start` to `end` with each splice made. Added text goes
+// before what is replaced at the same place, and keeps its order.
+priv fn xe_spliced(data: [u8], start: u64, end: u64, splices: Vec<XeSplice>) -> std.bytes.Bytes fails { DrawingError } {
+    let order: Vec<u64> = []
+    for i in 0..splices.len() { order.push(i) }
+    order.sort_by() { a,b =>
+        let x = splices[a]
+        let y = splices[b]
+        if x.from != y.from { std.Ord.cmp(x.from,y.from) }
+        else if (x.to > x.from) != (y.to > y.from) { std.Ord.cmp(x.to > x.from,y.to > y.from) }
+        else { std.Ord.cmp(a,b) }
+    }
+    let out = std.bytes.Bytes.new()
+    let at = start
+    for i in order {
+        let s = splices[i]
+        if s.from < at || s.to < s.from || s.to > end { fail drawing_error("two changes of the record overlap at byte ${s.from}") }
+        out.push_bytes(data[at..s.from])
+        out.push_str(s.text)
+        at = s.to
+    }
+    out.push_bytes(data[at..end])
+    out
+}
+
+// What an edit makes of a file's records.
+pub struct XeWork {
+    // The statement that erases each record, and that moves it.
+    erased: DeNames = DeNames {}
+    moved: DeNames = DeNames {}
+    splices: std.BTreeMap<u64,Vec<XeSplice>> = std.BTreeMap.new()
+    // The text before a record, and a record's text written whole.
+    before: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    whole: std.BTreeMap<u64,str> = std.BTreeMap.new()
+}
+
+pub fn XeWork.add(mut w: XeWork, i: u64, move list: Vec<XeSplice>) {
+    if list.is_empty() { return }
+    let held = w.splices.remove(i) ?? []
+    for s in list { held.push(s.clone()) }
+    w.splices.insert(i,move held)
+}
+
+pub fn XeWork.put(mut w: XeWork, at: Option<u64>, text: str, what: str) fails { DrawingError } {
+    let i = at ?? fail drawing_error("The file has no place for $what")
+    let held = w.before.remove(i) ?? ""
+    held.push(text)
+    w.before.insert(i,move held)
+}
+
+// The file with the edit's changes made.
+priv fn xe_write(f: XeFile, w: XeWork) -> std.bytes.Bytes fails { DrawingError } {
+    let data = f.data.view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0..f.records.len() {
+        if w.before.get_view(i) is .Some(text) { out.push_str(text) }
+        if w.erased.at.contains(i) { continue }
+        let r = f.records[i]
+        if w.whole.get_view(i) is .Some(text) { out.push_str(text) }
+        else if w.splices.get_view(i) is .Some(list) {
+            let made = xe_spliced(data,r.start,r.end,list.to_owned())?
+            out.push_bytes(made.view_of())
+        } else { out.push_bytes(data[r.start..r.end]) }
+    }
+    out
+}

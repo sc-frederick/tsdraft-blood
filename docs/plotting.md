@@ -6,9 +6,19 @@ no CAD program. A drawing on layouts plots with every sheet in tab order.
 
 ## What a page holds
 
-A page is the sheet as its picture shows it. Each PDF page has its layout name as a
-bookmark and page label. PDF layers use the picture's names, including `XREF|LAYER`, so you can
-hide them individually in a viewer.
+A page is the sheet as its picture shows it. Each PDF page has its layout name as its page label
+and its bookmark. PDF layers use the picture's names, including `XREF|LAYER`, so you can hide them
+individually in a viewer.
+
+`bookmark` gives a sheet's bookmark words of its own. The page label stays the layout name:
+
+```blood
+d.layout("C-3", paper: "ARCH D", bookmark: "C-3   DRAINAGE & GRADING") { d, sheet =>
+    d.text((1.0, 1.0), "DRAINAGE & GRADING", height: 0.25)
+}
+```
+
+DXF and DWG don't store it, so a PDF plotted from one of those has the layout names.
 
 ### Paper and viewports
 

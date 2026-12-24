@@ -139,7 +139,7 @@ out, such as extents or counts. It prints
 | `--view x0,y0,x1,y1`, `--layout <name>`   | Draw [one rectangle](#a-closer-look), of model space or of a sheet.                        |
 | `--draw-no-plot`                          | Include layers set not to plot.                                                            |
 | `--pdf`                                   | Plot each sheet and the set. See [Plotting](plotting.md).                                  |
-| `--dxf <path>`, `--dwg <path>`            | Write the drawing for CAD. Nothing is written while the drawing has errors.                |
+| `--dxf <path>`, `--dwg <path>`            | Write the drawing for CAD. A drawing with errors writes none and removes an older one.     |
 | `--drawing-json`                          | Save the whole drawing as data. **Check it before sharing:** it holds every path and text. |
 | `--check`                                 | Have the compiler check every function in the file, also those that nothing calls.         |
 | `--ratio <n>`                             | Check model text at 1:n. 240 is 1" = 20'.                                                  |

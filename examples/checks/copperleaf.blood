@@ -1,0 +1,201 @@
+// Draws Copperleaf, then checks it the way its designer would check a plot. The DXF is written and read
+// back, and what comes back is measured against the plan and the calculation results: the sheets and
+// their scales, the elevations, the structural details, the links and the text.
+//
+//   tsdraft render examples/checks/copperleaf.blood
+//
+// It draws what copperleaf.blood draws. A failed check stops it with a list of faults.
+// include ../copperleaf/set.blood
+// include readback.blood
+// include copperleaf-structure.blood
+
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = copperleaf()?
+    let json = d.dwg.build()?
+    let doc = std.json.Doc.parse(json) ?? fail drawing_error("The drawing is not JSON")
+    let model = DrawingModel.from_json(json.clone())?
+    let dxf = model.to_dxf()?
+    let bytes: [u8] = std.bytes.of_str(dxf)
+    let read = ReadDrawing.open("copperleaf.dxf", bytes.to_vec())?
+    let inserts: Vec<Placed> = []
+    for e in read.query(EntityQuery { kind: .Some("insert") })? {
+        if e.geometry is .Insert(place) { inserts.push(Placed { block: place.block.clone(), x: place.at.x, y: place.at.y, full: place.scale.x == 1.0 && place.scale.y == 1.0 }) }
+    }
+    let layouts = read.layouts()
+    let back = ReadBack { read, layouts, inserts }
+    let log = Checks {}
+    check_sheets(mut log, back)
+    log.report()?
+    check_links(mut log, back, mut d, doc.root())
+    check_elevations(mut log, back, mut d)?
+    check_structure(mut log, back)?
+    check_civil(mut log, back, doc.root())
+    check_text(mut log, back, model, doc.root())?
+    log.report()?
+    dbg("${log.count} checks of the DXF hold")
+    d.dwg
+}
+
+fn child(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } { n.get(key) ?? n }
+fn raw(n: std.json.DocNode) -> str { std.text.from_utf8_lossy(n.raw_bytes()) }
+fn numbers(n: std.json.DocNode) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(x.as_f64() ?? 0.0) }
+    out
+}
+fn names(n: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(x.as_str() ?? "") }
+    out.sort()
+    out
+}
+fn same_box(box: [f64], area: (f64, f64, f64, f64)) -> bool {
+    box.len() == 4 && box[0] == area.0 && box[1] == area.1 && box[2] == area.2 && box[3] == area.3
+}
+
+/// Every sheet is in the file, in order and with its own lineweights, and the reader took everything.
+fn check_sheets(mut log: Checks, back: ReadBack) {
+    let found: Vec<str> = [layout.name.clone() for layout in back.layouts]
+    log.expect(found == links_sheets(), "the DXF has the sheets ${std.text.join(found, ", ")}")
+    let plots: Vec<str> = [layout.plot_style.clone() for layout in back.layouts]
+    for i in 0..plots.len() { log.expect(plots[i] == "acad.ctb", "${found[i]} plots with ${plots[i]}") }
+    let read = std.json.Doc.parse(std.text.from_utf8_lossy(back.read.json())) ?? std.json.Doc.new()
+    for kind in ["entities", "objects", "malformed"] {
+        let root = read.root()
+        let unread = child(root, "unread")
+        let left = if unread.get(kind) is .Some(kinds) { kinds.len() } else { 1 }
+        log.expect(left == 0, "the reader left out some $kind")
+    }
+}
+
+/// Each sheet has all its links. A sheet that links before its last tag or title is drawn lacks some.
+fn check_links(mut log: Checks, back: ReadBack, mut d: Sheets, drawing: std.json.DocNode) {
+    let windows: u64 = 0
+    for (_, views) in panels() { windows += views.len() }
+    log.expect(d.view_titles.len() == windows, "${d.view_titles.len()} structural views have a title and $windows a window")
+    let sheets = links_sheets()
+    let i: u64 = 0
+    let layouts = child(drawing, "layouts")
+    let each = layouts.elems()
+    while each.next(layouts) is .Some(layout) {
+        let id = sheets[i].clone()
+        let wanted = d.sheet_links(id)
+        let drawn = child(layout, "links")
+        log.expect(drawn.len() == wanted.len(), "$id has ${drawn.len()} links, and should have ${wanted.len()}")
+        let n: u64 = 0
+        let it = drawn.elems()
+        while it.next(drawn) is .Some(link) {
+            if n == wanted.len() { break }
+            let w = wanted[n].clone()
+            let title = if link.get("title") is .Some(text) { text.as_str() ?? "" } else { UNSET_TEXT }
+            let view = if link.get("view") is .Some(box) { same_box(numbers(box), w.window) } else { w.window == UNSET_AREA }
+            log.expect(same_box(numbers(child(link, "at")), w.at) && child(link, "layout").as_str() == .Some(sheets[w.to.to_u64()].clone())
+                && title == w.title && view, "link $n of $id is ${raw(link)}")
+            n += 1
+        }
+        i += 1
+    }
+}
+
+/// Where a point along a wall stands in the elevation of it, seen from outside.
+fn facing(face: str, t: f64) -> f64 {
+    if face == "EAST" { t } else if face == "WEST" { 56.0 - t } else if face == "NORTH" { 12.0 + t } else { 36.0 - t }
+}
+
+/// The four elevations stand square to their viewports, with every opening where the plan has it.
+fn check_elevations(mut log: Checks, back: ReadBack, mut d: Sheets) fails { DrawingError } {
+    for (i, face, width, count) in [(0u64, "EAST", 56.0f64, 7u64), (1, "WEST", 56.0, 5), (2, "NORTH", 48.0, 4), (3, "SOUTH", 48.0, 5)] {
+        let name = "EXTERIOR $face"
+        log.trace(back, name)?
+        let block = log.block(name)
+        let at = log.placed(back, name)
+        let view = back.view(12 + i / 2, i % 2)
+        log.expect(view.twist == 0.0 && near(view.ratio, 0.375, 0.000001) && near(view.height / view.view_height, 0.375, 0.000001),
+            "$name is at ${view.ratio}, turned ${view.twist}")
+        log.expect(view.view_center.x == at.0 + width / 2.0 && view.view_center.y == at.1 + 10.5, "$name is off the middle of its viewport")
+        let left = if face == "NORTH" { 12.0 } else { 0.0 }
+        log.expect(block.has_rect(left, -2.0, if face == "SOUTH" { 36.0 } else { width }, 0.0, 0.000001), "$name lacks its floor datum")
+        let ridge_found = false
+        for outline in block.loops { for (_, z) in outline { if near(z, 21.0, 0.000001) { ridge_found = true } } }
+        log.expect(ridge_found, "$name lacks the main ridge")
+        let cuts: Vec<(f64, f64)> = [(std.num.min(facing(face, c.a), facing(face, c.b)), std.num.max(facing(face, c.a), facing(face, c.b)))
+            for c in d.exterior_cuts if c.face == face]
+        cuts.sort_by { a, b => order(a.0 + a.1, b.0 + b.1) }
+        log.expect(cuts.len() == count, "$name has ${cuts.len()} openings")
+        let openings = d.openings_for(face)
+        for j in 0..cuts.len() {
+            let (a, b) = cuts[j]
+            let o = openings[j].clone()
+            log.expect(near(o.left, a, 0.000001) && near(o.width, b - a, 0.000001), "$name opening $j is not where the plan has it")
+            let units = if o.door { 1.0 } else { ((b - a) / 3.4).ceil() }
+            let step = (b - a) / units
+            for k in 0..units.to_u64() {
+                let x = a + k.to_f64() * step
+                log.expect(block.has_rect(x, if o.room == "SIDELIGHT" { 0.0 } else { o.sill }, x + step, o.head, 0.000001),
+                    "$name opening $j lacks frame $k")
+            }
+        }
+    }
+}
+
+/// The civil windows plot at their scales and hide what the drawing hides.
+fn check_civil(mut log: Checks, back: ReadBack, drawing: std.json.DocNode) {
+    for (index, feet) in [(1u64, 12.0f64), (2, 10.0), (3, 10.0), (5, 4.0)] {
+        let sheet = back.layouts[index].clone()
+        let layouts = child(drawing, "layouts")
+        let own = layouts.at(index) ?? drawing
+        let sources = child(own, "viewports")
+        log.expect(sheet.viewports.len() == (if index == 2 { 2 } else { 1 }), "${sheet.name} has ${sheet.viewports.len()} viewports")
+        for i in 0..sheet.viewports.len() {
+            let v = sheet.viewports[i].clone()
+            let source = sources.at(i) ?? drawing
+            // The north yard on C-2 is four times the size of the plan beside it.
+            let scale = if i == 1 { 4.0 } else { feet }
+            log.expect(near(v.height / v.view_height, 1.0 / scale, 0.000001) && near(v.ratio, 1.0 / scale, 0.000001) &&
+                child(source, "ratio").as_f64() == .Some(12.0 * scale), "viewport $i of ${sheet.name} is at ${v.ratio}")
+            let hidden = v.frozen_layers.clone()
+            hidden.sort()
+            log.expect(hidden == names(child(source, "frozenLayers")), "viewport $i of ${sheet.name} hides other layers than drawn")
+            if index == 2 { log.expect(one_of<str>("C-YARD-DTL", hidden) == (i == 0), "viewport $i of C-2 shows the wrong yard") }
+        }
+    }
+}
+
+/// Every dimension touches what it measures, and no text on a sheet meets another. The civil sheets
+/// are checked with the site they show. The others draw all their text on the sheet.
+fn check_text(mut log: Checks, back: ReadBack, model: DrawingModel, drawing: std.json.DocNode) fails { DrawingError } {
+    log.expect(model.lint().diagnostics.is_empty(), "lint finds something")
+    let loose = model.inspect_dimensions()?
+    log.expect(loose == "[]", "a dimension has come off its feature: $loose")
+    let layouts = child(drawing, "layouts")
+    let papers: Vec<str> = []
+    let i: u64 = 0
+    let each = layouts.elems()
+    while each.next(layouts) is .Some(layout) {
+        if i == 1 || i == 2 || i == 3 || i == 5 {
+            let frozen = names(child(child(layout, "viewports").at(0) ?? layout, "frozenLayers"))
+            let shown: Vec<str> = []
+            let entities = child(drawing, "entities")
+            let it = entities.elems()
+            while it.next(entities) is .Some(e) { if !one_of<str>(child(e, "layer").as_str() ?? "", frozen) { shown.push(raw(e)) } }
+            log.no_text_flags(drawing, back.layouts[i].name.clone(), [raw(layout)], shown)?
+        } else { papers.push(raw(layout)) }
+        i += 1
+    }
+    log.no_text_flags(drawing, "a sheet", papers, [])?
+}
+
+/// Inspects the drawing with only these layouts and entities in it.
+fn Checks.no_text_flags(mut log: Checks, drawing: std.json.DocNode, where: str, layouts: [str], entities: [str]) fails { DrawingError } {
+    let fields: Vec<str> = []
+    let it = drawing.fields()
+    while it.next(drawing) is .Some(f) {
+        let key = f.key_str()
+        let value = if key == "layouts" { "[${std.text.join(layouts.to_vec(), ",")}]" } else if key == "entities" { "[${std.text.join(entities.to_vec(), ",")}]" } else { raw(f.value) }
+        fields.push("${std.json.encode(key)}:$value")
+    }
+    let found = DrawingModel.from_json("{${std.text.join(fields, ",")}}")?.inspect()?
+    log.expect(found == "[]", "text on $where meets something: $found")
+}

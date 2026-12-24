@@ -1,9 +1,7 @@
 # What happens to each script
 
 Every `.mjs`, `.ts`, `.sh` and `.c` file that was in `blood/`, `scripts/` and `tools/` when the experiment
-started, except the `check-*.mjs` comparisons, which are track 1's. There were 192. 72 are gone and
-120 are left. Nothing outside the comparisons uses any of those that are left, except where
-the last table says so.
+started, except the `check-*.mjs` comparisons, which are track 1's. There were 192.
 
 ## Gone
 
@@ -20,15 +18,19 @@ the last table says so.
 | `blood/bench-*.mjs` (7), `collect-drawings.mjs`, `reference-tests.mjs` | Dropped. They timed or tested Blood behind the JavaScript library |
 | `scripts/readme-drawing.ts` | Dropped. It drew the README's picture with the TypeScript |
 | `tools/oxlint/` (38) | Dropped. It linted TypeScript |
+| The adapters: `engine`, `native`, `wasm` and about 90 files that encode a call for them. `exports.blood` and its FFI symbols | Dropped with the comparisons they served. The saved calls go straight to the Blood functions |
+| Test inputs such as `dwg-cases.mjs` and `legacy-dwg-fixtures.mjs` | In the saved calls and runs |
+| `generate-read-guard.mjs`, `read-guard-lists.mjs`, `paragraph-fonts.mjs` | Unnecessary. The Blood files they wrote are source now |
+| `verify.mjs`, `build.sh` | Replaced by the jobs of `all-blood.yml` and `blood run tsdraft.pack.main -- stage` |
 
 ## Left, and what each waits for
 
 | Files | Waits for |
 | --- | --- |
-| The adapters: `engine`, `native`, `wasm` and the 90 or so `.mjs` files that encode a call for them. `blood/exports.blood` and its FFI symbols in `package.blood` go too | Track 1 to replace the comparisons that import them |
-| Test inputs such as `dwg-cases.mjs` and `legacy-dwg-fixtures.mjs` | The same comparisons |
-| `generate-read-guard.mjs`, `read-guard-lists.mjs`, `paragraph-fonts.mjs` | The same comparisons. Their Blood output is final |
-| `build.sh`, `verify.mjs`, `install-toolchain.sh` | The `build` and `compare` jobs in CI, which run the comparisons. The third is there for Clang 20, which only Wasm needs |
-| `module-host.mjs`, `reader-host.mjs`, `build-module-host.mjs` | Track 5. `command-render-exceptions.blood` and `command-reader.blood` still name two of them |
+| `module-host.mjs`, `reader-host.mjs`, `build-module-host.mjs`, 13 `check-*.mjs` | Track 5. `command-render-exceptions.blood` and `command-reader.blood` still name two of them |
+| `dwg-read-plans.mjs`, `object-read-fields.mjs` | Track 3, which still changes the plans they write |
+| `reference/**/*.mjs` (16) | The last TypeScript answers other tracks want to record |
 | `scripts/standard-files.ts` | Track 2's port of `test/standard.test.ts` |
-| `scripts/test-reporter.ts` | The end of the TypeScript tests in CI |
+| `scripts/test-reporter.ts` | The end of the TypeScript tests |
+
+`install-toolchain.sh` stays for CI. It installs only Blood and LLD now.
