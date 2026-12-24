@@ -83,7 +83,7 @@ the right and got another label.
 lot.blood: drawn in 1.3 s. 4 changes since the last render, 1 s ago
 model
   moved     rect on A-BLDG #house by 6,0  lot.blood:24
-  changed   text on A-BLDG at 40,41: at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE (guess)  lot.blood:25
+  reworded  text on A-BLDG "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE", and moved by 6,0  lot.blood:25
   moved     line on C-PAVE by 6,0  lot.blood:28
   moved     line on C-PAVE by 6,0  lot.blood:29
   picture   out/lot.changed.png
@@ -104,15 +104,19 @@ model
 A place with more than 12 changes is summed up by layer. The first render of a file says
 `First render, nothing to compare with` and lists the model and the sheets with their pictures.
 
+When nothing changed, the pictures of the last change stay, and the first line names them.
+
 The first render of an edit file compares with the drawing it edits.
 
-A file that does not build gives the problem and its place. The next good render compares with the
-last good one. `--check` has the compiler look at every function and lists all of its errors at
-once.
+A file that does not build gives its problems and their places. Fix them all, then render. If there may
+be more, the last line says so.
+
+The next good render compares with the last good one.
 
 ```text
-plan.blood: not built, 1 problem
-  plan.blood:10:47  type_mismatch: expected `f64`, found `u64`: a length or an angle has a decimal point, such as 12.0
+plan.blood: not built, 2 problems
+  error type_mismatch: expected `f64`, found `u64`: a length or an angle has a decimal point, such as 12.0  plan.blood:3:13
+  error extra_struct_field: There is no option heigth. Run tsdraft docs with the call's name to list its options  plan.blood:4:40
 ```
 
 **When to ask for the whole report.** Use `--json` for a value the text leaves
@@ -141,7 +145,7 @@ out, such as extents or counts. It prints
 | `--ratio <n>`                             | Check model text at 1:n. 240 is 1" = 20'.                                                  |
 | `--over <file>`, `--over-skip <layers>`   | Check text against [another drawing under yours](#notes-over-another-drawing).             |
 | `--leader-layers <layers>`                | Treat lines on these layers as leaders.                                                    |
-| `--xref <name>=<file>`, `--project-xrefs` | Give the drawings behind xrefs, or find them in the project.                               |
+| `--xref <name>=<file>`                    | Give the drawing behind an xref whose path finds none, and draw no other.                  |
 | `--timeout <ms>`                          | How long the drawing may run, 10 seconds by default. Compiling doesn't count.              |
 
 `render` also takes a DXF, a DWG, a drawing's JSON or a folder with a `main.blood`.
@@ -152,7 +156,7 @@ out, such as extents or counts. It prints
 | ------------------------------------------------- | ------------------------------------------------------------------------ |
 | `lot.svg`, `lot.png`                              | Model space                                                              |
 | `lot.layout-C-101.svg` and `.png`                 | One sheet as it plots                                                    |
-| `lot.changed.png`, `lot.layout-C-101.changed.png` | What changed there: before on the left, after on the right, at one scale |
+| `lot.changed.png`, `lot.layout-C-101.changed.png` | What changed there: before on the left, after on the right, each change in an orange box |
 | `lot.view.svg` and `.png`                         | The rectangle of `--view`                                                |
 | `lot.changes.svg`, `lot.layout-C-101.changes.svg` | For an edit file, [the marked changes](editing.md#compare-the-pictures)  |
 
@@ -174,7 +178,7 @@ It ends 15 minutes after the last
 render or save.
 
 ```sh
-tsdraft session           # which drawings it compiles
+tsdraft session           # which drawings it compiles, and which wait for a save
 tsdraft session stop      # end it now
 TSDRAFT_SESSION=off tsdraft render lot.blood   # render without starting one
 ```

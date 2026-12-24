@@ -704,7 +704,7 @@ under `unread.malformed`.
 ## The picture of a read file
 
 ```sh
-tsdraft render A-101.dwg --project-xrefs
+tsdraft render A-101.dwg
 ```
 
 `render` draws model space and each layout, with viewport scale, twist and frozen layers. If a plot
@@ -712,8 +712,8 @@ style table is unavailable or unnamed, `acad.ctb` uses each pen's own color.
 
 | To supply                | Use                                                                                                     |
 | ------------------------ | ------------------------------------------------------------------------------------------------------- |
-| Attached drawings        | `--project-xrefs` to find them in the project, or `--xref NAME=FILE` for each. Host layer states apply. |
-| Images, PDF pages, fonts | Files beside the drawing, or `--project-dir DIR`                                                        |
+| Attached drawings        | Found by their paths from the drawing, or `--xref NAME=FILE` for each. Host layer states apply.         |
+| Images, PDF pages, fonts | Found from the drawing's folder, and a project's `fonts/`                                               |
 
 ### Title block fields on a sheet
 

@@ -1,0 +1,145 @@
+// What the ported cases of cli/test share: a folder with a drawing or an edit
+// file in it, and the command run on it as a user would.
+namespace tsdraft
+
+pub struct Cases {
+    dir: str
+    /// Settings for the next runs, over the usual ones.
+    extra: Vec<(str,str)> = []
+}
+
+priv fn cases_new(dir: str) -> Cases needs { std.sys.Fs } fails { std.sys.IoError } { Cases { dir:std.sys.Fs.resolve(dir)? } }
+
+pub fn Cases.path(c: Cases, name: str) -> str { std.path.join(c.dir,name) }
+
+pub fn Cases.put(c: Cases, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = c.path(name)
+    if (try std.path.parent(at)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.write_atomic(at,text)?
+}
+
+pub fn Cases.text(c: Cases, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(c.path(name))?) }
+
+pub fn Cases.has(c: Cases, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(c.path(name)) ?? false }
+
+/// The names in a folder, sorted.
+pub fn Cases.names(c: Cases, folder: str = "") -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(if folder.is_empty() { c.dir } else { c.path(folder) })? { out.push(entry.name.clone()) }
+    out.sort()
+    move out
+}
+
+/// Run the command. A relative path after a flag or alone is in the folder.
+pub fn Cases.run(c: Cases, args: Vec<str>) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, JobRename, std.sys.Env }
+    fails { std.Malformed, std.sys.IoError } {
+    let here = std.sys.Fs.resolve(".")?
+    let env: Vec<(str,str)> = [("HOME",c.path("home")),("TSDRAFT_CACHE",std.path.join(here,"dist/test-cache")),("TSDRAFT_SESSION","off"),
+        ("TSDRAFT_SYSTEM_FONTS","0"),("TSDRAFT_LIBRARY",here.clone()),("TSDRAFT_BLOOD",std.sys.Env.var("TSDRAFT_BLOOD") ?? "blood"),
+        ("PATH",std.sys.Env.var("PATH") ?? "")]
+    for (name,value) in c.extra { env.push((name.clone(),value.clone())) }
+    let ran = command_ran(args,env)?
+    // Shown for a case that fails, or with --show-output.
+    dbg("${std.text.join(args," ")}\nexit ${ran.code} ${ran.err}${ran.out}")
+    ran
+}
+
+/// Render a file of the folder into it, and give the exit code and the full report.
+pub fn Cases.render(c: Cases, file: str, flags: Vec<str> = []) -> (u8,CadAnswer)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, JobRename, std.sys.Env }
+    fails { std.Malformed, std.sys.IoError, DrawingError } {
+    let args: Vec<str> = ["render",c.path(file),"--json","--out",c.dir.clone(),"--width","400"]
+    for flag in flags { args.push(flag.clone()) }
+    let ran = c.run(args)?
+    (ran.code,cad_answer(ran.out) catch { DrawingError { message } => { dbg("exit ${ran.code}: ${ran.err}${ran.out}"); fail drawing_error(message) } })
+}
+
+/// Run `tsdraft write` on a file of the folder.
+pub fn Cases.write(c: Cases, file: str, flags: Vec<str> = []) -> (u8,CadAnswer)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, JobRename, std.sys.Env }
+    fails { std.Malformed, std.sys.IoError, DrawingError } {
+    let args: Vec<str> = ["write",c.path(file)]
+    for flag in flags { args.push(flag.clone()) }
+    let ran = c.run(args)?
+    (ran.code,cad_answer(ran.out) catch { DrawingError { message } => { dbg("exit ${ran.code}: ${ran.err}${ran.out}"); fail drawing_error(message) } })
+}
+
+/// A field of a report by its path. A missing one prints why and gives nothing.
+pub fn CadAnswer.s(a: CadAnswer, path: str) -> str { a.text(path) catch { DrawingError { message } => { dbg(message); "" } } }
+pub fn CadAnswer.n(a: CadAnswer, path: str) -> f64 { a.num(path) catch { DrawingError { message } => { dbg(message); -1.0 } } }
+pub fn CadAnswer.b(a: CadAnswer, path: str) -> bool { a.flag(path) catch { DrawingError { message } => { dbg(message); false } } }
+pub fn CadAnswer.all(a: CadAnswer, path: str) -> Vec<CadAnswer> { a.list(path) catch { DrawingError { message } => { dbg(message); [] } } }
+pub fn CadAnswer.raw(a: CadAnswer, path: str) -> str { let v = a.at(path) catch { DrawingError { message } => { dbg(message); return "" } }; v.value.encode() }
+
+/// Change a file's mode, written as chmod takes it.
+priv fn cases_mode(path: str, mode: str) needs { std.sys.Process } { let _ = sess_sh("chmod $mode \"$$0\"",path) }
+
+priv fn cases_sha(bytes: [u8]) -> str { std.enc.hex_str_in(std.crypto.sha256(bytes),.Lower) }
+
+/// The drawing as the bytes of a DXF.
+priv fn cases_dxf(d: DrawingBuilder) -> str fails { DrawingError } { model_dxf(read_document(d.build()?)?)? }
+
+/// The handles of a file's model entities, in order.
+priv fn cases_handles(dxf: str, block: str = "") -> Vec<str> fails { DrawingError } {
+    let out: Vec<str> = []
+    let raw: [u8] = dxf
+    let read = ReadDrawing.open("plan.dxf",raw.to_vec())?
+    let root = read.data.root()
+    let owner = if block.is_empty() { cad_field(root,"model") } else { sdk_named(cad_field(root,"blocks"),"blocks",block)? }
+    let list = cad_field(owner,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) { out.push(cad_str(e,"handle")) }
+    move out
+}
+
+/// The words of a file's texts in model space, in order.
+priv fn cases_words(dxf: str) -> Vec<str> fails { DrawingError } {
+    let out: Vec<str> = []
+    let raw: [u8] = dxf
+    let read = ReadDrawing.open("plan.dxf",raw.to_vec())?
+    let list = cad_field(cad_field(read.data.root(),"model"),"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) { if cad_str(e,"kind") == "text" { out.push(cad_str(e,"value")) } }
+    move out
+}
+
+/// An edit file of plan.dxf. Its first statement is on line 3.
+priv fn cases_edit(sha: str, body: str, params: str = "", more: str = "", file: str = "plan.dxf") -> str {
+    "pub fn source() -> EditSource { EditSource { file: \"$file\", sha256: \"$sha\", name: \"rev-1\"$more } }\npub fn edit(mut e: EditBuilder$params) fails { DrawingError } {\n$body\n}\n"
+}
+
+/// The plan most edits are of: a wall, a tag and a circle, and a sheet that shows them.
+pub struct CasePlan { sha: str, dxf: str, wall: str, tag: str, circle: str }
+
+priv fn cases_plan() -> CasePlan fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.layer("A-WALL",color: 1)
+    d.layer("A-ANNO",color: 3)
+    d.on("A-WALL") { d => d.rect((0.0,0.0),100.0,60.0) }
+    d.on("A-ANNO") { d =>
+        d.text((10.0,50.0),"TAG",height: 2.0)
+        d.circle((50.0,30.0),5.0)
+    }
+    d.layout("Sheet",paper: "ARCH D") { d, _ => d.viewport((2.0,2.0),20.0,16.0,center: (50.0,30.0),ratio: 120.0) }
+    let dxf = cases_dxf(d)?
+    let ids = cases_handles(dxf)?
+    CasePlan { sha:cases_sha(dxf),wall:ids[0].clone(),tag:ids[1].clone(),circle:ids[2].clone(),dxf:move dxf }
+}
+
+/// The diagnostics of a report with this rule, or whose rule starts so when it ends in a dash.
+priv fn cases_rules(report: CadAnswer, rule: str) -> Vec<CadAnswer> fails { DrawingError } {
+    let out: Vec<CadAnswer> = []
+    for d in report.list("diagnostics")? {
+        let have = d.text("rule")?
+        if have == rule || (rule.ends_with("-") && have.starts_with(rule)) { out.push(CadAnswer { value:d.value.clone() }) }
+    }
+    move out
+}
+
+/// Whether anything of the report failed to be drawn, printed so that a failure says why.
+priv fn cases_fine(got: (u8,CadAnswer)) -> bool {
+    if got.0 == 0 { return true }
+    dbg("exit ${got.0}: ${std.json.encode(got.1.value)}")
+    false
+}

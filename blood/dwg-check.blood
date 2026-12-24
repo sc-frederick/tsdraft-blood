@@ -1,0 +1,194 @@
+// The check of a DWG's structure, as the leading CAD app's AUDIT would find a
+// fault: the container's checksums, every record's frame and CRC, every handle
+// once and below HANDSEED, every reference naming a record, every block record
+// listing what it owns and every insert of it, and every layer with its plot
+// style. A defect names handles, never offsets, so the defects of a file and
+// of its edited copy compare. src/write/dwg/structure.ts and editor.ts are the
+// reference.
+namespace tsdraft
+
+pub fn dwg_structure(input: [u8]) -> str fails { DrawingError } {
+    let report = EaDefects {}
+    let files: Vec<DeFile> = []
+    files.push(de_open(input) catch {
+        DrawingError { message, .. } => {
+            ea_defect(mut report,"unreadable","the file does not read: $message")
+            return ea_report(report)
+        }
+    })
+    for f in mut files { report = ea_dwg_defects(mut f)? }
+    ea_report(report)
+}
+
+priv fn ea_dwg_defects(mut f: DeFile) -> EaDefects fails { DrawingError } {
+    let out = EaDefects {}
+    if !f.file.header_ok { ea_defect(mut out,"container","the file header's CRC does not match") }
+    if !f.file.page_map_ok { ea_defect(mut out,"container","the page map's checksum does not match") }
+    if !f.file.section_map_ok { ea_defect(mut out,"container","the section map's checksum does not match") }
+    for s in f.file.parts {
+        if !s.problem.is_empty() && s.encrypted != 2 { ea_defect(mut out,"container","the section ${s.name} does not read") }
+        if !s.sound { ea_defect(mut out,"container","a page of the section ${s.name} has a checksum that does not match") }
+    }
+    if f.doc.map_bad > 0 { ea_defect(mut out,"object-map","a part of the object map has a CRC that does not match") }
+    for i in 0..f.count() {
+        let at = f.hex(i)
+        let flags = f.doc.flags[i]
+        if (flags & DG_REPLACED) != 0 { ea_defect(mut out,"handle-twice","the object map names $at twice") }
+        if (flags & DG_BROKEN) != 0 { ea_defect(mut out,"record-broken","the record of $at does not read") }
+        else if (flags & DG_ANYTHING) != 0 { ea_defect(mut out,"record-references","the references of $at do not read") }
+        if (flags & DG_CRC) != 0 { ea_defect(mut out,"record-crc","the record of $at's CRC does not match") }
+        if (flags & DG_OTHER_HANDLE) != 0 { ea_defect(mut out,"record-handle","the record the map gives $at holds another handle") }
+    }
+    if f.vars.get("HANDSEED") is .Some(v) {
+        let seed = v.h
+        for h in f.doc.by_handle.keys_cloned() {
+            if h >= seed { ea_defect(mut out,"handle-past-seed","the handle ${dg_hex(h)} is not below HANDSEED ${dg_hex(seed)}") }
+        }
+    } else { ea_defect(mut out,"handle-seed","the header's HANDSEED does not read") }
+    for i in 0..f.count() {
+        if (f.doc.flags[i] & DG_REPLACED) != 0 { continue }
+        for k in f.doc.refs.starts[i]..f.doc.refs.starts[i+1] {
+            let to = f.doc.refs.handles[k]
+            // One held in data that names an object only as data need not resolve.
+            let group = f.doc.refs.groups[k]
+            if f.doc.by_handle.contains(to) || (group >= 320 && group <= 329) || group == 1005 { continue }
+            ea_defect(mut out,"reference","${f.hex(i)} refers to ${dg_hex(to)} by code ${f.doc.refs.codes[k]}, which no record holds")
+        }
+    }
+    for v in f.vars.children {
+        if v.h == 0 || v.y < 2.0 || v.y > 5.0 || f.doc.by_handle.contains(v.h) { continue }
+        ea_defect(mut out,"reference","the header refers to ${dg_hex(v.h)}, which no record holds")
+    }
+    ea_dwg_lists(mut f,mut out)?
+    out
+}
+
+// What a block record lists: its place, and the handles in their order.
+priv struct EaListed { block: u64, handles: Vec<u64>, held: std.BTreeSet<u64> }
+
+priv fn ea_listed(f: DeFile, i: u64, r: DgValue, key: str) -> EaListed {
+    let out = EaListed { block:f.doc.handles[i],handles:[],held:std.BTreeSet.new() }
+    for v in r.list(key) {
+        let h = f.key(i,v)
+        if h != 0 && out.held.insert(h) { out.handles.push(h) }
+    }
+    out
+}
+
+// What each block record lists, and each layer's plot style.
+priv fn ea_dwg_lists(mut f: DeFile, mut out: EaDefects) fails { DrawingError } {
+    // A file that names no dictionary of plot styles holds layers that name none.
+    let plots = !f.vars.has("HANDSEED") || f.variable("plotStyleDictionary") != 0
+    let owned: Vec<EaListed> = []
+    let place: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let lists: Vec<EaListed> = []
+    let inserts: std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+    for i in 0..f.count() {
+        if (f.doc.flags[i] & (DG_REPLACED | DG_BROKEN)) != 0 { continue }
+        let kind = f.kind(i)
+        if kind != "BLOCK_RECORD" && kind != "LAYER" && f.doc.kinds[i] != 7 && f.doc.kinds[i] != 8 { continue }
+        let .Some(r) = f.loose(i)? else { continue }
+        let own = f.doc.handles[i]
+        if kind == "BLOCK_RECORD" {
+            if r.n("isXref") != 1.0 { place.insert(own,owned.len()); owned.push(ea_listed(f,i,r,"ownedEntities")) }
+            lists.push(ea_listed(f,i,r,"inserts"))
+        } else if kind == "LAYER" {
+            if plots && f.field_key(i,r,"plotStyle") == 0 { ea_defect(mut out,"layer-plot-style","the layer ${dg_hex(own)} names no plot style") }
+        } else {
+            let block = f.field_key(i,r,"block")
+            if block == 0 { continue }
+            let all = inserts.remove(block) ?? []
+            all.push(own)
+            inserts.insert(block,move all)
+        }
+    }
+    if f.file.part("AcDb:Classes") is .Some(part) {
+        if part.problem.is_empty() && f.class_records()?.is_none() { ea_defect(mut out,"classes","the class list does not read") }
+    }
+    for i in 0..f.count() {
+        if (f.doc.flags[i] & (DG_REPLACED | DG_BROKEN)) != 0 { continue }
+        let .Some(k) = place.get_cloned(f.doc.owners[i]) else { continue }
+        // Its BLOCK and ENDBLK are in fields of their own.
+        if f.doc.kinds[i] == 4 || f.doc.kinds[i] == 5 || !f.doc.is_entity(i) || owned[k].held.contains(f.doc.handles[i]) { continue }
+        ea_defect(mut out,"owner-list","the block record ${dg_hex(f.doc.owners[i])} does not list ${f.hex(i)}, which it owns")
+    }
+    for list in owned {
+        for h in list.handles {
+            let i = f.index(h) ?? continue
+            if f.doc.owners[i] != list.block { ea_defect(mut out,"owner-list","the block record ${dg_hex(list.block)} lists ${dg_hex(h)}, which another owns") }
+        }
+    }
+    for list in lists {
+        let given = inserts.get_cloned(list.block) ?? []
+        let made: std.BTreeSet<u64> = std.BTreeSet.new()
+        for h in given {
+            let _ = made.insert(h)
+            if !list.held.contains(h) { ea_defect(mut out,"insert-list","the block record ${dg_hex(list.block)} does not list its insert ${dg_hex(h)}") }
+        }
+        // A table draws its picture's block, and the block's list names it with the inserts.
+        for h in list.handles {
+            let i = f.index(h) ?? continue
+            if f.kind(i) == "ACAD_TABLE" || made.contains(h) { continue }
+            ea_defect(mut out,"insert-list","the block record ${dg_hex(list.block)} lists ${dg_hex(h)}, which does not insert it")
+        }
+    }
+}
+
+// The file's records as the check of a copy compares them, in the bytes
+// returned: each record, then each section a copy keeps as the file holds it.
+priv fn ea_dwg_file(mut f: DeFile, input: [u8], reseed: bool) -> (std.bytes.Bytes,EaFile) fails { DrawingError } {
+    let out = EaFile { report:ea_dwg_defects(mut f)? }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(f.doc.objects)
+    for i in 0..f.count() {
+        if (f.doc.flags[i] & DG_REPLACED) != 0 { continue }
+        let row = EaRecord { key:f.hex(i),kind:f.kind(i),start:f.doc.offsets[i],end:f.doc.offsets[i]+f.doc.lengths[i] }
+        if f.doc.owners[i] != 0 { row.owner = dg_hex(f.doc.owners[i]) }
+        for k in f.doc.refs.starts[i]..f.doc.refs.starts[i+1] { row.refs.push(dg_hex(f.doc.refs.handles[k])) }
+        if row.kind == "DICTIONARY" {
+            if f.loose(i)? is .Some(r) {
+                let names = r.list("names")
+                let held = r.list("entries")
+                for k in 0..std.num.min(names.len(),held.len()) {
+                    let h = f.key(i,held[k])
+                    if h != 0 && names[k].text == "ACAD_FIELD" { row.field = dg_hex(h) }
+                }
+            }
+        }
+        out.index.insert(row.key.clone(),out.records.len())
+        out.records.push(move row)
+    }
+    for s in f.file.parts {
+        if de_left_out(s.name) || lint_has(["AcDb:AcDbObjects","AcDb:Handles","AcDb:ObjFreeSpace"],s.name) { continue }
+        let row = EaRecord { key:"section ${s.name}",start:bytes.len() }
+        for n in [s.size,s.page,s.packed.to_u64(),s.encrypted.to_u64()] { bytes.push_u64_le(n) }
+        // One that does not read is compared by its stored pages and their places.
+        if s.problem.is_empty() { bytes.push_bytes(s.data) }
+        else { for p in s.pages { bytes.push_u64_le(p.start); bytes.push_u64_le(p.count); bytes.push_bytes(input[p.at..p.at+p.count]) } }
+        row.end = bytes.len()
+        out.index.insert(row.key.clone(),out.records.len())
+        out.records.push(move row)
+    }
+    if reseed {
+        let aux = f.second_header(0) ?? []
+        for keep in [true,false] {
+            let all = f.header_with(0,keep)?
+            for b in aux { all.push(b) }
+            let digest = std.enc.hex_str_in(std.crypto.sha256(all),.Lower)
+            if keep { out.header = move digest } else { out.retained = move digest }
+        }
+    }
+    (move bytes,move out)
+}
+
+// Whether the copy's record of an xref is the source's with its new path, and
+// nothing else.
+priv fn ea_path_only(mut f: DeFile, key: str, copy: [u8], may: EaAllowed) -> bool fails { DrawingError } {
+    let path = may.paths.get_cloned(key) ?? return false
+    let i = f.index_hex(key) ?? return false
+    if f.kind(i) != "BLOCK_RECORD" || !f.why(i)?.is_empty() { return false }
+    let d = f.held.get_cloned(i) ?? return false
+    if d.rec.n("isXref") != 1.0 { return false }
+    d.rec.put_s("xrefPath",de_stored(path,key,DE_NONE)?)
+    std.bytes.eq(f.encode_as(i,d.rec,d.ones)?,copy)
+}

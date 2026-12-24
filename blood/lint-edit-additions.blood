@@ -161,63 +161,69 @@ priv fn le_add_shape(d:LeDrawing,defs:std.json.DocNode) -> str fails { DrawingEr
     "The additions are malformed: ${std.text.join(shown,"; ")}"
 }
 
-priv fn le_check_space(r:std.json.DocNode,defs:std.json.DocNode,list:std.json.DocNode,space:str,units:str,mut w:RwDxfWork) -> str fails { DrawingError } {
-    if list.len()==0 { return "" }
-    let o=DxJson {}
-    o.num("format",0.0)
-    o.text("units",units)
-    o.text("dxf","R2018")
-    le_draw_tables(mut o,r,defs,list,mut w)?
-    o.put("entities",rw_dxf_entities(list,w.fits)?)
-    let raw=o.json()
-    let doc=read_json(raw)?
-    let report=lint_model(doc)
-    if !report.complete { fail drawing_error("Incomplete addition drawing check") }
-    let problems:Vec<str> = []
-    let count=0u64
-    for issue in report.diagnostics {
-        if issue.rule=="check-capped" { fail drawing_error("Incomplete addition diagnostic list") }
-        if issue.severity=="error" {
-            count+=1
-            if count<=10 { problems.push("- ${issue.message}") }
-        }
-    }
-    if count==0 { return "" }
-    if count>10 { problems.push("- and ${count-10} more") }
-    let place=if space.is_empty() { "model space" } else { "the layout ${std.json.encode(space)}" }
-    let noun=if count==1 { "problem" } else { "problems" }
-    let details=std.text.join(problems,"\n")
-    "The additions of $place cannot be written: The drawing has $count $noun:\n$details"
-}
-
+// What is wrong with the additions as the plan of a writer meets it: a name
+// they define that the file holds otherwise, an id given twice, and what the
+// drawing of each space cannot be written with.
 priv fn le_plan_add(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,d:LeDrawing) -> str fails { DrawingError } {
     let .Some(add)=a.get("additions") else { return "" }
     let defs=cad_field(add,"definitions")
     let why=le_add_shape(d,defs)?
     if !why.is_empty() { return why }
-    let conflict=le_definitions(r,x,defs)?
+    let source=read_json(eb_tables_of(r)?)?
+    let tables=cad_field(source.root(),"tables")
+    let conflict=le_conflict(tables,defs)?
     if !conflict.is_empty() { return conflict }
     if !d.invalid.is_empty() { return d.invalid.clone() }
-    let units=match cad_num(cad_field(r,"header"),"insunits").to_u64() {
-        1=>"in",2=>"ft",4=>"mm",5=>"cm",6=>"m",_=>cad_str(a,"units","in")
-    }
-    let work=RwDxfWork { next:0 }
-    let model=le_check_space(r,defs,cad_field(add,"model"),"",units,mut work)?
-    if !model.is_empty() { return model }
-    let layouts=cad_field(add,"layouts")
-    let missing=""
-    for m in edit_members(layouts) {
-        let cursor=m.cursor
-        let f=cursor.next(layouts) ?? continue
-        if f.value.len()==0 { continue }
-        let paper=if x.names.get_cloned("layouts/${author_key(m.key)}") is .Some(pos) {
-            if cad_num(le_node(cad_field(r,"layouts"),pos)?,"paperUnits")==1.0 { "mm" } else { "in" }
-        } else {
-            if missing.is_empty() { missing="The file has no layout ${std.json.encode(m.key)}" }
-            "in"
+    let names=ad_tables(tables,defs)?
+    let dwg=cad_str(r,"fileFormat")=="dwg"
+    for item in ad_lists(a,r,x)? {
+        let cursor=item.cursor
+        let layouts=cad_field(add,"layouts")
+        let list=if item.paper { (cursor.next(layouts) ?? fail drawing_error("Missing paper additions")).value } else { cad_field(add,"model") }
+        let fits=AdFits {}
+        let doc=read_json(ad_drawing(list,item.units,names,tables,defs,r,x,mut fits)?)?
+        let problem=""
+        export_refuse(lint_model(doc)) catch { DrawingError { message, .. } => { problem=message.clone() } }
+        if !problem.is_empty() {
+            let place=if item.paper { "of the layout ${std.json.encode(item.layout)}" } else { "of model space" }
+            return "The additions $place cannot be written: $problem"
         }
-        let problem=le_check_space(r,defs,f.value,m.key,paper,mut work)?
-        if !problem.is_empty() { return problem }
+        if !dwg { continue }
+        export_refuse(lint_dwg(doc)?) catch { DrawingError { message, .. } => { problem=message.clone() } }
+        if !problem.is_empty() { return "The additions cannot be written as DWG: $problem" }
     }
-    missing
+    for item in ad_lists(a,r,x)? {
+        if item.paper && !x.names.contains("layouts/${author_key(item.layout)}") { return "The file has no layout ${std.json.encode(item.layout)}" }
+    }
+    ""
+}
+
+// A name the file holds is the file's: a definition of it has to be the same.
+priv fn le_conflict(tables:std.json.DocNode,defs:std.json.DocNode) -> str fails { DrawingError } {
+    for (field,what) in [("layers","layer"),("linetypes","linetype"),("textStyles","text style"),("dimensionStyles","dimension style"),
+        ("leaderStyles","leader style"),("tableStyles","table style"),("blocks","block")] {
+        let own=cad_field(defs,field)
+        if own.len()==0 { continue }
+        let held:std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+        let list=cad_field(tables,field)
+        let it=list.elems()
+        loop {
+            let cursor=it
+            let n=it.next(list) ?? break
+            held.insert(author_key(cad_str(n,"name")),cursor)
+        }
+        let each=own.elems()
+        while each.next(own) is .Some(n) {
+            let name=cad_str(n,"name")
+            let pos=held.get_cloned(author_key(name)) ?? continue
+            let theirs=std.bytes.Bytes.new()
+            let mine=std.bytes.Bytes.new()
+            dwg_canonical(mut theirs,le_node(list,pos)?)?
+            dwg_canonical(mut mine,n)?
+            if !std.bytes.eq(theirs,mine) {
+                return "The additions define the $what ${std.json.encode(name)}, which the file holds otherwise: an edit uses the file's"
+            }
+        }
+    }
+    ""
 }

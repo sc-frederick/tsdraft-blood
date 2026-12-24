@@ -1,0 +1,455 @@
+// The plan of an edit's additions, which both formats follow. Each record of a
+// space's drawing is the file's record of the same name, or new: an entity, a
+// block, a table record or an object the additions need, which takes a handle
+// counted from the file's HANDSEED. The spaces' entities take theirs first,
+// then the blocks, the table records and the objects.
+// src/edit/additions.ts is the reference.
+namespace tsdraft
+
+// What a writer can tell of the file it adds to.
+pub struct AdFile {
+    seed: u64
+    // The first record of each table's name, by the table and the name's key.
+    records: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    // The tables with a record that does not read.
+    unread: std.BTreeSet<str> = std.BTreeSet.new()
+    controls: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    // The block record of model space, and of each layout by its name's key.
+    model: u64 = 0
+    layouts: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    root: u64 = 0
+    dictionaries: std.BTreeMap<u64,Vec<(str,u64)>> = std.BTreeMap.new()
+    classes: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn AdFile.record(f: AdFile, table: str, name: str) -> Option<u64> fails { DrawingError } {
+    // The record of a shape file has no name, and tsdraft 0.9.1 takes the
+    // table itself for it.
+    if name.is_empty() { return f.controls.get_cloned(table) }
+    if f.records.get_cloned("$table:${author_key(name)}") is .Some(h) { return .Some(h) }
+    if f.unread.contains(table) {
+        fail drawing_error("A record of the file's table $table does not read, so a name the additions define may be its own")
+    }
+    .None
+}
+
+pub fn AdFile.entry(f: AdFile, dictionary: u64, name: str) -> Option<u64> {
+    let list = f.dictionaries.get_cloned(dictionary) ?? return .None
+    let key = author_key(name)
+    for (held,h) in list { if author_key(held) == key { return .Some(h) } }
+    .None
+}
+
+// One space's additions as a drawing of their own, and that drawing's records.
+pub struct AdSpace {
+    paper: bool
+    layout: str
+    target: u64 = 0
+    drawing: str
+    source: RwDxfDoc
+    geometry: str
+    fits: AdFits
+    // Each record's handle and owner in the drawing, or 0.
+    own: Vec<u64> = []
+    owners: Vec<u64> = []
+    at: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    // The handle the file gives each of them.
+    handles: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    names: std.BTreeMap<str,str> = std.BTreeMap.new()
+    files: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    // The records the DWG of the drawing holds, where that is what is written.
+    written: std.BTreeSet<u64> = std.BTreeSet.new()
+    ids: Vec<str> = []
+    entities: Vec<u64> = []
+    blocks: Vec<Vec<u64>> = []
+    tables: Vec<u64> = []
+    objects: Vec<u64> = []
+}
+
+// A record the file takes. Its phase is 0 for an entity, 1 for a block, 2 for
+// a table record and 3 for an object.
+@derive(Copy)
+pub struct AdTake { space: u64, record: u64, handle: u64, phase: u8, reused: bool = false }
+
+// A change to one of the file's records, or to one an earlier space makes.
+pub enum AdPatch {
+    Entry(u64,str,u64,i64),
+    List(u64,str,i64,u64),
+    Count(str,u64)
+}
+
+pub struct AdMark { handle: u64, id: str, hash: str }
+
+pub struct AdPlan {
+    spaces: Vec<AdSpace>
+    takes: Vec<AdTake> = []
+    patches: Vec<AdPatch> = []
+    // The classes the file lacks: the space and its CLASS record.
+    classes: Vec<(u64,u64)> = []
+    seed: u64
+    ids: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    marks: Vec<AdMark> = []
+}
+
+// The letter of an anonymous block's name with a number, or an empty text.
+priv fn ad_letter(name: str) -> str {
+    if name.len() < 3 || name.byte(0) != '*' { return "" }
+    let c = name[1..2].clone().ascii_upper_str()
+    if c.byte(0) < 'A' || c.byte(0) > 'Z' { return "" }
+    for i in 2..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return "" } }
+    c
+}
+
+priv fn ad_hex(text: str) -> u64 { dg_parse_hex(text.trim()) ?? 0 }
+
+// The records of a space's drawing.
+priv fn ad_space(paper: bool, layout: str, drawing: str, move fits: AdFits, list: std.json.DocNode) -> AdSpace fails { DrawingError } {
+    let doc = read_json(drawing)?
+    let text = model_dxf(doc) catch {
+        DrawingError { message, .. } => {
+            let place = if paper { "of the layout ${std.json.encode(layout)}" } else { "of model space" }
+            fail drawing_error("The additions $place cannot be written: $message")
+        }
+    }
+    let source = rw_dxf_scan(text)?
+    let geometry = import_dxf_geometry(text)?
+    let s = AdSpace { paper,layout:layout.clone(),drawing:drawing.clone(),source:move source,geometry:move geometry,fits:move fits }
+    for i in 0..s.source.records.len() {
+        let h = ad_hex(s.source.records[i].handle)
+        s.own.push(h)
+        s.owners.push(ad_hex(s.source.records[i].owner))
+        if h != 0 { s.at.insert(h,i) }
+    }
+    let it = list.elems()
+    let n: u64 = 0
+    while it.next(list) is .Some(e) {
+        s.ids.push(rw_dxf_id(e,n,if paper { layout } else { "" }))
+        n += 1
+    }
+    s
+}
+
+// The entries of a drawing's dictionary: the group of each name, and the code
+// and handle of its record.
+priv fn ad_entries(r: RwDxfRecord) -> Vec<(str,i64,u64)> {
+    let out: Vec<(str,i64,u64)> = []
+    if r.kind != "DICTIONARY" && r.kind != "ACDBDICTIONARYWDFLT" { return out }
+    for i in 1..r.groups.len() {
+        if r.groups[i-1].code != 3 { continue }
+        let code = r.groups[i].code
+        if code == 350 || code == 360 { out.push((r.groups[i-1].text.clone(),code,ad_hex(r.groups[i].text))) }
+    }
+    out
+}
+
+// The path of names by which the drawing's dictionaries name each object.
+pub fn AdSpace.paths(s: AdSpace) -> std.BTreeMap<u64,str> {
+    let out: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    let root = s.source.root
+    if root == RW_DXF_NONE { return out }
+    let queue: Vec<(u64,str)> = [(root,"")]
+    let at: u64 = 0
+    while at < queue.len() && at < s.source.records.len() {
+        let (i,path) = queue[at].clone()
+        at += 1
+        for (name,_,h) in ad_entries(s.source.records[i]) {
+            if out.contains(h) { continue }
+            let own = s.files.get_cloned(h) ?? ad_named(name)
+            let full = "$path/${own.ascii_upper_str()}"
+            out.insert(h,full.clone())
+            if s.at.get_cloned(h) is .Some(k) { queue.push((k,full)) }
+        }
+    }
+    out
+}
+
+// Whether two records hold the same but for their handles and references.
+priv fn ad_same(a: RwDxfRecord, b: RwDxfRecord) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while true {
+        while i < a.groups.len() && ad_refers(a.groups[i].code) { i += 1 }
+        while j < b.groups.len() && ad_refers(b.groups[j].code) { j += 1 }
+        if i == a.groups.len() || j == b.groups.len() { break }
+        if a.groups[i].code != b.groups[j].code || a.groups[i].text != b.groups[j].text { return false }
+        i += 1
+        j += 1
+    }
+    i == a.groups.len() && j == b.groups.len()
+}
+
+priv fn ad_refers(code: i64) -> bool { code == 5 || code == 105 || rw_dxf_ref(code) }
+
+priv struct AdWork {
+    high: std.BTreeMap<str,u64>
+    // What an earlier space made, by its table or path and its name.
+    made: std.BTreeMap<str,u64> = std.BTreeMap.new()
+}
+
+// The records of one space's drawing by what the file makes of them.
+priv fn ad_sort(mut s: AdSpace, f: AdFile, mut w: AdWork) fails { DrawingError } {
+    let target = if s.paper { f.layouts.get_cloned(author_key(s.layout)) ?? 0 } else { f.model }
+    if target == 0 {
+        fail drawing_error(if s.paper { "The file has no layout ${std.json.encode(s.layout)}" } else { "The file has no model space" })
+    }
+    s.target = target
+    let rows: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let fresh: Vec<u64> = []
+    let new: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..s.source.records.len() {
+        let h = s.own[i]
+        if s.source.records[i].section != "TABLES" || h == 0 { continue }
+        let kind = s.source.records[i].kind
+        let name = rw_dxf_get(s.source.records[i],2)
+        if kind == "TABLE" {
+            if f.controls.get_cloned(name) is .Some(to) { s.handles.insert(h,to) }
+            continue
+        }
+        if kind == "BLOCK_RECORD" {
+            rows.insert(h,i)
+            let key = author_key(name)
+            if key == "*model_space" { s.handles.insert(h,target); continue }
+            if key.starts_with("*paper_space") { continue }
+            if ad_letter(name).is_empty() {
+                let own = f.record("BLOCK_RECORD",key)?
+                if own is .Some(to) { s.handles.insert(h,to); continue }
+            }
+            if new.insert(h) { fresh.push(h) }
+            continue
+        }
+        if !lint_has(["LAYER","LTYPE","STYLE","DIMSTYLE","APPID","VPORT","VIEW","UCS"],kind) { continue }
+        let label = if kind == "DIMSTYLE" { s.fits.original.get_cloned(name) ?? name } else { name }
+        if f.record(kind,ad_named(label))? is .Some(to) { s.handles.insert(h,to) }
+        else if s.written.contains(h) { s.tables.push(i) }
+    }
+    // The anonymous blocks take names the file does not hold.
+    for h in fresh {
+        let i = rows.get_cloned(h) ?? continue
+        let name = rw_dxf_get(s.source.records[i],2)
+        let letter = ad_letter(name)
+        if letter.is_empty() { continue }
+        let n = (w.high.get_cloned(letter) ?? 0)+1
+        w.high.insert(letter.clone(),n)
+        s.names.insert(author_key(name),"*$letter$n")
+    }
+    // Each new block's record with its BLOCK, entities and ENDBLK, in their order.
+    let current: Vec<u64> = []
+    for i in 0..s.source.records.len() {
+        if s.source.records[i].section != "BLOCKS" { continue }
+        let kind = s.source.records[i].kind
+        if kind == "BLOCK" {
+            current = []
+            if new.contains(s.owners[i]) { if rows.get_cloned(s.owners[i]) is .Some(row) { current.push(row) } }
+        }
+        if !current.is_empty() { current.push(i) }
+        if kind == "ENDBLK" && !current.is_empty() { s.blocks.push(std.mem.replace(mut current,[])) }
+    }
+    for i in 0..s.source.records.len() {
+        if s.source.records[i].section == "ENTITIES" && s.own[i] != 0 { s.entities.push(i) }
+    }
+    // The objects the file's own dictionaries name, from the root down.
+    if s.source.root == RW_DXF_NONE || f.root == 0 { return }
+    let queue: Vec<(u64,u64)> = [(s.own[s.source.root],f.root)]
+    let at: u64 = 0
+    while at < queue.len() {
+        let (mine,theirs) = queue[at]
+        at += 1
+        s.handles.insert(mine,theirs)
+        let i = s.at.get_cloned(mine) ?? continue
+        for (name,_,h) in ad_entries(s.source.records[i]) {
+            if s.handles.contains(h) { continue }
+            let label = s.files.get_cloned(h) ?? ad_named(name)
+            if f.entry(theirs,label) is .Some(to) { queue.push((h,to)) }
+        }
+    }
+}
+
+// What the new records need of the drawing's objects that the file lacks.
+priv fn ad_needed(mut s: AdSpace) {
+    let queue: Vec<u64> = s.entities.clone()
+    for block in s.blocks { for i in block { queue.push(i) } }
+    for i in s.tables { queue.push(i) }
+    let needed: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in queue { let _ = needed.insert(s.own[i]) }
+    let at: u64 = 0
+    while at < queue.len() {
+        let r = s.source.records[queue[at]].clone()
+        at += 1
+        for g in r.groups {
+            if !rw_dxf_ref(g.code) { continue }
+            let h = ad_hex(g.text)
+            if h == 0 || s.handles.contains(h) || needed.contains(h) { continue }
+            let i = s.at.get_cloned(h) ?? continue
+            if s.source.records[i].section != "OBJECTS" || !s.written.contains(h) { continue }
+            let _ = needed.insert(h)
+            s.objects.push(i)
+            queue.push(i)
+        }
+    }
+}
+
+pub fn AdPlan.next(mut p: AdPlan) -> u64 { p.seed += 1; p.seed-1 }
+
+pub fn AdPlan.take(mut p: AdPlan, space: u64, record: u64, handle: u64, phase: u8, reused: bool = false) {
+    p.spaces[space].handles.insert(p.spaces[space].own[record],handle)
+    p.takes.push(AdTake { space,record,handle,phase,reused })
+}
+
+// What the file takes of the spaces' drawings and with what handles, and what
+// of its own records changes. An addition over an earlier one keeps its handle.
+priv fn ad_plan(move spaces: Vec<AdSpace>, f: AdFile, reuse: std.BTreeMap<str,u64>, copies: DeCopyPlan) -> AdPlan fails { DrawingError } {
+    let w = AdWork { high:copies.high.clone() }
+    let p = AdPlan { spaces:move spaces,seed:copies.next }
+    for s in mut p.spaces { ad_sort(mut s,f,mut w)? }
+    for s in mut p.spaces { ad_needed(mut s) }
+    for s in 0..p.spaces.len() {
+        let n: u64 = 0
+        let over = false
+        for i in p.spaces[s].entities.clone() {
+            let kind = p.spaces[s].source.records[i].kind
+            if kind == "ATTRIB" || kind == "SEQEND" { let h = p.next(); p.take(s,i,h,0,over); continue }
+            let id = if n < p.spaces[s].ids.len() { p.spaces[s].ids[n].clone() } else { "" }
+            n += 1
+            let was = reuse.get_cloned(id.ascii_lower_str())
+            over = was.is_some()
+            let h = was ?? p.next()
+            p.take(s,i,h,0,over)
+            p.ids.insert(h,id)
+        }
+    }
+    for s in 0..p.spaces.len() {
+        for block in p.spaces[s].blocks.clone() {
+            let name = author_key(rw_dxf_get(p.spaces[s].source.records[block[0]],2))
+            let key = "BLOCK_RECORD:$name"
+            if w.made.get_cloned(key) is .Some(h) {
+                p.spaces[s].handles.insert(p.spaces[s].own[block[0]],h)
+                continue
+            }
+            if !name.starts_with("*") { w.made.insert(key,p.seed) }
+            for i in block { let h = p.next(); p.take(s,i,h,1) }
+        }
+    }
+    let counts: Vec<(str,u64)> = []
+    for table in ["LAYER","LTYPE","STYLE","DIMSTYLE","APPID","BLOCK_RECORD","VPORT","VIEW","UCS"] {
+        let count: u64 = 0
+        for s in 0..p.spaces.len() {
+            for i in p.spaces[s].tables.clone() {
+                if p.spaces[s].source.records[i].kind != table { continue }
+                let key = "$table:${author_key(ad_named(rw_dxf_get(p.spaces[s].source.records[i],2)))}"
+                if w.made.get_cloned(key) is .Some(h) { p.spaces[s].handles.insert(p.spaces[s].own[i],h); continue }
+                let h = p.next()
+                w.made.insert(key,h)
+                p.take(s,i,h,2)
+                count += 1
+            }
+        }
+        if count > 0 { counts.push((table.clone(),count)) }
+    }
+    let blocks: u64 = 0
+    for t in p.takes { if p.spaces[t.space].source.records[t.record].kind == "BLOCK_RECORD" { blocks += 1 } }
+    if blocks > 0 { counts.push(("BLOCK_RECORD",blocks)) }
+    for (table,n) in counts { p.patches.push(.Count(table.clone(),n)) }
+    ad_objects(mut p,mut w)?
+    ad_links(mut p,f)?
+    let names = f.classes.clone()
+    for s in 0..p.spaces.len() {
+        for i in 0..p.spaces[s].source.records.len() {
+            if p.spaces[s].source.records[i].kind != "CLASS" || p.spaces[s].source.records[i].section != "CLASSES" { continue }
+            let name = rw_dxf_get(p.spaces[s].source.records[i],1)
+            if !name.is_empty() && names.insert(name.clone()) { p.classes.push((s,i)) }
+        }
+    }
+    p
+}
+
+// The objects, the styles and definitions of files first. One a dictionary
+// names, such as a new leader style, is one for all the spaces.
+priv fn ad_objects(mut p: AdPlan, mut w: AdWork) fails { DrawingError } {
+    let first: std.BTreeMap<u64,(u64,u64)> = std.BTreeMap.new()
+    for s in 0..p.spaces.len() {
+        let paths = p.spaces[s].paths()
+        let all = std.mem.replace(mut p.spaces[s].objects,[])
+        for listed in [true,false] {
+            for i in all {
+                let kind = p.spaces[s].source.records[i].kind.clone()
+                if lint_has(["MLEADERSTYLE","TABLESTYLE","IMAGEDEF","PDFDEFINITION"],kind) != listed { continue }
+                let path = paths.get_cloned(p.spaces[s].own[i]) ?? ""
+                if !path.is_empty() && w.made.get_cloned("OBJECT:$path") is .Some(h) {
+                    let (t,j) = first.get_cloned(h) ?? fail drawing_error("An object of the additions has no first record")
+                    if !kind.contains("DICTIONARY") && !ad_same(p.spaces[t].source.records[j],p.spaces[s].source.records[i]) {
+                        fail drawing_error("The additions of two spaces define the $kind $path otherwise: define it once, the same in both")
+                    }
+                    p.spaces[s].handles.insert(p.spaces[s].own[i],h)
+                    continue
+                }
+                let h = p.next()
+                p.take(s,i,h,3)
+                first.insert(h,(s,i))
+                p.spaces[s].objects.push(i)
+                if !path.is_empty() { w.made.insert("OBJECT:$path",h) }
+            }
+        }
+    }
+}
+
+// The records of the file, and those an earlier space makes, that name a new
+// one: a dictionary's entries, lists in 102 groups and a block's inserts.
+priv fn ad_links(mut p: AdPlan, f: AdFile) fails { DrawingError } {
+    let made: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let within: std.BTreeSet<(u64,u64)> = std.BTreeSet.new()
+    for t in p.takes {
+        if !made.contains(t.handle) { made.insert(t.handle,t.space) }
+        let _ = within.insert((t.space,t.handle))
+    }
+    for s in 0..p.spaces.len() {
+        let added: std.BTreeSet<u64> = std.BTreeSet.new()
+        for i in p.spaces[s].objects { let _ = added.insert(p.spaces[s].own[i]) }
+        for i in 0..p.spaces[s].source.records.len() {
+            let h = p.spaces[s].own[i]
+            if h == 0 { continue }
+            let own = p.spaces[s].handles.get_cloned(h) ?? continue
+            if within.contains((s,own)) { continue }
+            let r = p.spaces[s].source.records[i].clone()
+            for (name,code,to) in ad_entries(r) {
+                if !added.contains(to) { continue }
+                let label = p.spaces[s].files.get_cloned(to) ?? dx_text(name)?
+                p.patches.push(.Entry(own,label,p.spaces[s].handles.get_cloned(to) ?? 0,code))
+            }
+            // A definition the model added also lists the reactors of placements on paper.
+            if made.contains(own) && r.kind != "IMAGEDEF" && r.kind != "PDFDEFINITION" { continue }
+            let list = ""
+            for g in r.groups {
+                if g.code == 102 { list = if g.text.trim().starts_with("{") { g.text.trim() } else { "" }; continue }
+                if list.is_empty() || !rw_dxf_ref(g.code) { continue }
+                let to = p.spaces[s].handles.get_cloned(ad_hex(g.text)) ?? continue
+                if within.contains((s,to)) { p.patches.push(.List(own,list.clone(),g.code,to)) }
+            }
+        }
+    }
+    // Each new insert of a block the file holds joins the block record's list
+    // of its inserts, and one of a block another space makes joins that one's.
+    let rows: Vec<std.BTreeMap<str,u64>> = []
+    for s in p.spaces {
+        let names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+        for i in 0..s.source.records.len() {
+            if s.source.records[i].kind != "BLOCK_RECORD" { continue }
+            let key = author_key(rw_dxf_get(s.source.records[i],2))
+            if !names.contains(key) { names.insert(key,s.own[i]) }
+        }
+        rows.push(move names)
+    }
+    for k in 0..p.takes.len() {
+        let t = p.takes[k]
+        if p.spaces[t.space].source.records[t.record].kind != "INSERT" { continue }
+        let name = author_key(rw_dxf_get(p.spaces[t.space].source.records[t.record],2))
+        if name.is_empty() { continue }
+        if f.record("BLOCK_RECORD",name)? is .Some(block) {
+            if !made.contains(block) { p.patches.push(.List(block,"{BLKREFS",331,t.handle)) }
+            continue
+        }
+        let own = p.spaces[t.space].handles.get_cloned(rows[t.space].get_cloned(name) ?? 0) ?? continue
+        if made.get_cloned(own) is .Some(by) {
+            if by != t.space { p.patches.push(.List(own,"{BLKREFS",331,t.handle)) }
+        }
+    }
+}

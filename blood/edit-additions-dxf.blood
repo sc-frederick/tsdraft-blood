@@ -1,0 +1,341 @@
+// An edit's additions in a DXF: each record the plan takes from the drawings of
+// the additions, written into its place with the file's handles, and what of
+// the file's own records names it: a dictionary's entries, a list in a 102
+// group, a table's count. The record of the edit comes last.
+// src/edit/dxf-additions.ts is the reference.
+namespace tsdraft
+
+priv struct AxWork {
+    plan: AdPlan
+    seed: u64
+    // What each record takes, by its handle: a dictionary's new entries, and
+    // the handles of each of its lists.
+    entries: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    lists: std.BTreeMap<u64,Vec<(str,str)>> = std.BTreeMap.new()
+    counts: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    made: std.BTreeSet<u64> = std.BTreeSet.new()
+    marks: std.BTreeMap<u64,str> = std.BTreeMap.new()
+}
+
+// The file's own records, as the plan asks of them.
+priv fn ax_file(d: RwDxfDoc) -> AdFile fails { DrawingError } {
+    let out = AdFile { seed:d.seed }
+    for r in d.records {
+        let h = ad_hex(r.handle)
+        if r.section == "CLASSES" && r.kind == "CLASS" { let _ = out.classes.insert(rw_dxf_get(r,1)) }
+        if r.section != "TABLES" || h == 0 { continue }
+        let name = rw_dxf_get(r,2)
+        if r.kind == "TABLE" { out.controls.insert(name,h); continue }
+        let key = "${r.kind}:${author_key(name)}"
+        if !out.records.contains(key) { out.records.insert(key,h) }
+    }
+    out.model = out.records.get_cloned("BLOCK_RECORD:*model_space") ?? 0
+    for (name,owner) in d.layouts.entries_cloned() { out.layouts.insert(author_key(name),ad_hex(owner)) }
+    if d.root == RW_DXF_NONE { return out }
+    out.root = ad_hex(d.records[d.root].handle)
+    let list = ax_entries(d.records[d.root])?
+    for (_,h) in list {
+        let i = d.handles.get_cloned(cad_hex(h)) ?? continue
+        let inner = ax_entries(d.records[i])?
+        if !inner.is_empty() { out.dictionaries.insert(h,move inner) }
+    }
+    out.dictionaries.insert(out.root,move list)
+    out
+}
+
+// A dictionary's entries, the last of a name in place of those before it.
+priv fn ax_entries(r: RwDxfRecord) -> Vec<(str,u64)> fails { DrawingError } {
+    let out: Vec<(str,u64)> = []
+    let at: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for (text,_,h) in ad_entries(r) {
+        let name = dx_text(text)?
+        if at.get_cloned(name) is .Some(k) { out[k] = (move name,h); continue }
+        at.insert(name.clone(),out.len())
+        out.push((move name,h))
+    }
+    out
+}
+
+// The group a dictionary's new entry goes before: after its last entry, and
+// before an empty one, as a reader reads a list to its first empty slot, its
+// extended data and a default entry.
+priv fn ax_entry_place(r: RwDxfRecord) -> u64 {
+    let at = RW_DXF_NONE
+    for i in 0..r.groups.len() {
+        let code = r.groups[i].code
+        if code == 1001 { return if at == RW_DXF_NONE { i } else { at } }
+        if code != 3 || i+1 == r.groups.len() { continue }
+        let next = r.groups[i+1].code
+        if next != 350 && next != 360 { continue }
+        if r.groups[i].text.is_empty() || r.groups[i+1].text.trim() == "0" { return i }
+        at = i+2
+    }
+    if at == RW_DXF_NONE { r.groups.len() } else { at }
+}
+
+// The group a list's new handle goes before, and whether the record holds the
+// list. One it lacks goes after the record's handle, and a block record that
+// keeps no list of its inserts keeps none.
+priv fn ax_list_place(r: RwDxfRecord, list: str) -> Option<(u64,bool)> {
+    let open = false
+    for i in 0..r.groups.len() {
+        if r.groups[i].code != 102 { continue }
+        let text = r.groups[i].text.trim()
+        if text == list { open = true }
+        else if open && text == "}" { return .Some((i,true)) }
+    }
+    if list == "{BLKREFS" { return .None }
+    let last: Option<(u64,bool)> = .None
+    for code in [5i64,105i64] {
+        for i in 0..r.groups.len() {
+            if r.groups[i].code != code { continue }
+            if last is .Some(held) && held.0 > i { break }
+            last = .Some((i+1,false))
+            break
+        }
+    }
+    last
+}
+
+// What a record takes, by the group it goes before.
+pub fn AxWork.extras(w: AxWork, h: u64, r: RwDxfRecord, eol: str) -> std.BTreeMap<u64,str> {
+    let out: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    if w.entries.get_cloned(h) is .Some(text) { out.insert(ax_entry_place(r),move text) }
+    for (list,text) in w.lists.get_cloned(h) ?? [] {
+        let .Some(place) = ax_list_place(r,list) else { continue }
+        let (at,held) = place
+        let more = out.get_cloned(at) ?? ""
+        if held { more.push(text) }
+        else {
+            more.push(rw_dxf_pair(102,list,eol))
+            more.push(text)
+            more.push(rw_dxf_pair(102,"}",eol))
+        }
+        out.insert(at,move more)
+    }
+    out
+}
+
+pub fn AxWork.enter(mut w: AxWork, dictionary: u64, name: str, code: i64, h: u64, eol: str) {
+    let text = w.entries.get_cloned(dictionary) ?? ""
+    text.push(rw_dxf_pair(3,cad_escape(name),eol))
+    text.push(rw_dxf_pair(code,cad_hex(h),eol))
+    w.entries.insert(dictionary,move text)
+}
+
+pub fn AxWork.list(mut w: AxWork, record: u64, list: str, code: i64, h: u64, eol: str) {
+    let all = w.lists.get_cloned(record) ?? []
+    let line = rw_dxf_pair(code,cad_hex(h),eol)
+    for item in mut all { if item.0 == list { item.1.push(line); w.lists.insert(record,move all); return } }
+    all.push((list.clone(),line))
+    w.lists.insert(record,move all)
+}
+
+pub fn AxWork.count(mut w: AxWork, table: str, by: u64) {
+    w.counts.insert(table.clone(),(w.counts.get_cloned(table) ?? 0)+by)
+}
+
+priv fn ax_mark(name: str, m: AdMark, eol: str) -> str {
+    let text = rw_dxf_pair(1001,"TSDRAFT",eol)
+    for v in ["1",name.clone(),m.id.clone(),cad_hex(m.handle),m.hash.clone()] { text.push(rw_dxf_pair(1000,v,eol)) }
+    text
+}
+
+// A record of a space's drawing in the file's terms.
+pub fn AxWork.text(w: AxWork, d: RwDxfDoc, t: AdTake, starts: std.BTreeMap<str,GeoPoint>) -> str fails { DrawingError } {
+    let s = w.plan.spaces[t.space]
+    let r = s.source.records[t.record]
+    let extras = w.extras(t.handle,r,d.eol)
+    let paper = s.paper && t.phase == 0
+    let start: Option<GeoPoint> = if t.phase == 0 { starts.get_cloned(r.handle) } else { .None }
+    let out = ""
+    for i in 0..r.groups.len() {
+        if extras.get_cloned(i) is .Some(more) { out.push(more) }
+        let g = r.groups[i]
+        let c = g.code
+        let value = g.text.clone()
+        if c == 5 || c == 105 || rw_dxf_ref(c) {
+            let h = ad_hex(g.text)
+            if h != 0 {
+                let own = s.handles.get_cloned(h) ?? fail drawing_error("An addition's ${r.kind} names the record ${g.text.trim().ascii_upper_str()} of its drawing, which the plan gives no handle")
+                value = cad_hex(own)
+            }
+        } else if c == 2 || c == 3 {
+            if s.names.get_cloned(author_key(g.text.trim())) is .Some(name) { value = move name }
+            if c == 3 && r.kind.ends_with("DIMENSION") {
+                let style = s.fits.original.get_cloned(value.trim()) ?? value.clone()
+                if ad_stand_in(style.trim()) { style = "Standard" }
+                value = move style
+            }
+        } else if c == 10 || c == 20 {
+            if start is .Some(p) { value = rw_dxf_decimal(if c == 10 { p.x } else { p.y })? }
+        }
+        out.push(rw_dxf_pair(c,value,d.eol))
+        if paper && c == 100 && g.text.trim() == "AcDbEntity" { out.push(rw_dxf_pair(67,"1",d.eol)) }
+    }
+    if extras.get_cloned(r.groups.len()) is .Some(more) { out.push(more) }
+    if t.phase < 3 && w.marks.get_view(t.handle) is .Some(mark) { out.push(mark) }
+    out
+}
+
+priv fn ax_put(mut p: RwDxfPlan, at: u64, text: str, what: str) fails { DrawingError } {
+    if at == RW_DXF_NONE { fail drawing_error("The file has no place for $what") }
+    rw_dxf_put(mut p,at,at,text)?
+}
+
+// The start of each justified text and attribute of a space, by its handle.
+priv fn ax_starts(root: std.json.DocNode) -> std.BTreeMap<str,GeoPoint> {
+    let starts: std.BTreeMap<str,GeoPoint> = std.BTreeMap.new()
+    let list = cad_field(cad_field(root,"model"),"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e,"kind")
+        if kind == "text" { ax_start(e,mut starts) }
+        if kind != "insert" { continue }
+        let .Some(tags) = e.get("attributes") else { continue }
+        let each = tags.elems()
+        while each.next(tags) is .Some(tag) { ax_start(tag,mut starts) }
+    }
+    starts
+}
+
+priv fn ax_start(n: std.json.DocNode, mut starts: std.BTreeMap<str,GeoPoint>) {
+    if n.get("alignAt").is_some() { starts.insert(dx_key(cad_str(n,"handle")),cad_point(n,"at")) }
+}
+
+// Writes the additions of an edit into the file's records.
+priv fn ax_add(d: RwDxfDoc, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, copies: DeCopyPlan, reuse: std.BTreeMap<str,u64>, mut w: RwDxfWork) fails { DrawingError } {
+    let file = ax_file(d)?
+    let (spaces,_) = ad_spaces(a,r,x,false)?
+    let plan = ad_plan(move spaces,file,reuse,copies)?
+    plan.mark()?
+    let work = AxWork { seed:plan.seed,plan:move plan }
+    let name = cad_str(a,"name")
+    for m in work.plan.marks { work.marks.insert(m.handle,ax_mark(name,m,d.eol)) }
+    for t in work.plan.takes { let _ = work.made.insert(t.handle) }
+    for p in work.plan.patches.clone() {
+        match p {
+            .Count(table,n) => work.count(table,n)
+            .Entry(dictionary,label,h,code) => work.enter(dictionary,label,code,h,d.eol)
+            .List(record,list,code,h) => {
+                if !work.made.contains(record) || list == "{ACAD_REACTORS" { work.list(record,list,code,h,d.eol) }
+            }
+        }
+    }
+    let starts: Vec<std.BTreeMap<str,GeoPoint>> = []
+    for i in 0..work.plan.spaces.len() {
+        let doc = read_json(work.plan.spaces[i].geometry.clone())?
+        let own = ax_starts(doc.root())
+        if w.styles.ink.len() != 0 { rw_dxf_ink_texts(r,w.styles,doc.root(),mut work.plan.spaces[i].source,mut own)? }
+        starts.push(move own)
+    }
+    let sheet = file.records.get_cloned("BLOCK_RECORD:*paper_space") ?? 0
+    let at = RW_DXF_NONE
+    for t in work.plan.takes.clone() {
+        let s = work.plan.spaces[t.space]
+        let kind = s.source.records[t.record].kind.clone()
+        let text = work.text(d,t,starts[t.space])?
+        let (place,what) = match t.phase {
+            0 => {
+                // What follows an insert goes with it.
+                let what = if s.paper && s.target != sheet { "the layout ${s.layout}'s entities" } else { "model space's entities" }
+                if kind != "ATTRIB" && kind != "SEQEND" {
+                    if t.reused {
+                        let i = d.handles.get_cloned(cad_hex(t.handle)) ?? fail drawing_error("The file has no place for the place of ${cad_hex(t.handle)}")
+                        at = d.records[i].start
+                    }
+                    else if s.paper && s.target != sheet { at = d.ends.get_cloned(cad_hex(s.target)) ?? RW_DXF_NONE }
+                    else { at = d.entities }
+                }
+                (at,what)
+            }
+            1 => if kind == "BLOCK_RECORD" { (d.table_ends.get_cloned("BLOCK_RECORD") ?? RW_DXF_NONE,"a block record") } else { (d.blocks,"a block") }
+            2 => (d.table_ends.get_cloned(kind) ?? RW_DXF_NONE,"a $kind")
+            _ => (d.objects,"an object")
+        }
+        ax_put(mut w.plan,place,text,what)?
+    }
+    for (s,i) in work.plan.classes.clone() {
+        let text = work.text(d,AdTake { space:s,record:i,handle:0,phase:3 },starts[s])?
+        ax_put(mut w.plan,d.classes,text,"a class")?
+    }
+    ax_record(d,file,name,mut work,mut w)?
+    ax_patches(d,file,work,mut w)?
+    w.next = work.seed
+}
+
+// The edit's record: the application TSDRAFT in its table, the dictionary
+// TSDRAFT in the named object dictionary, and in it the XRECORD of the edit's
+// name with each addition's id and handle.
+priv fn ax_record(d: RwDxfDoc, f: AdFile, name: str, mut w: AxWork, mut out: RwDxfWork) fails { DrawingError } {
+    let table = f.controls.get_cloned("APPID") ?? 0
+    if table == 0 || f.root == 0 { fail drawing_error("The file has no table of applications or no named object dictionary") }
+    let eol = d.eol
+    let app = f.record("APPID","TSDRAFT")?
+    if app.is_none() {
+        let text = rw_dxf_pair(0,"APPID",eol)
+        for (code,value) in [(5i64,cad_hex(w.seed)),(330i64,cad_hex(table)),(100i64,"AcDbSymbolTableRecord"),
+            (100i64,"AcDbRegAppTableRecord"),(2i64,"TSDRAFT"),(70i64,"     0")] { text.push(rw_dxf_pair(code,value,eol)) }
+        w.seed += 1
+        ax_put(mut out.plan,d.app_end,text,"the mark's application")?
+        w.count("APPID",1)
+    }
+    let (dictionary,record) = de_edit_record(f,name)
+    let new = dictionary == 0
+    if new { dictionary = w.seed; w.seed += 1 }
+    let fresh = record == 0
+    if fresh { record = w.seed; w.seed += 1 }
+    if new {
+        let text = ax_owned("DICTIONARY",dictionary,f.root,"AcDbDictionary",eol)
+        text.push(rw_dxf_pair(281,"     1",eol))
+        text.push(rw_dxf_pair(3,name,eol))
+        text.push(rw_dxf_pair(350,cad_hex(record),eol))
+        ax_put(mut out.plan,d.objects,text,"the edits' dictionary")?
+        w.enter(f.root,"TSDRAFT",350,dictionary,eol)
+    } else if fresh { w.enter(dictionary,name,350,record,eol) }
+    let text = ax_owned("XRECORD",record,dictionary,"AcDbXrecord",eol)
+    text.push(rw_dxf_pair(280,"     1",eol))
+    text.push(rw_dxf_pair(70,"     1",eol))
+    for m in w.plan.marks {
+        text.push(rw_dxf_pair(1,m.id,eol))
+        text.push(rw_dxf_pair(2,cad_hex(m.handle),eol))
+    }
+    if fresh { ax_put(mut out.plan,d.objects,text,"the edit's record")?; return }
+    let i = d.handles.get_cloned(cad_hex(record)) ?? fail drawing_error("The file has no record ${cad_hex(record)}")
+    rw_dxf_put(mut out.plan,d.records[i].start,d.records[i].end,text)?
+}
+
+priv fn ax_owned(kind: str, h: u64, owner: u64, subclass: str, eol: str) -> str {
+    let text = ""
+    for (code,value) in [(0i64,kind.clone()),(5i64,cad_hex(h)),(102i64,"{ACAD_REACTORS"),(330i64,cad_hex(owner)),
+        (102i64,"}"),(330i64,cad_hex(owner)),(100i64,subclass.clone())] { text.push(rw_dxf_pair(code,value,eol)) }
+    text
+}
+
+// The file's own records the additions change.
+priv fn ax_patches(d: RwDxfDoc, f: AdFile, w: AxWork, mut out: RwDxfWork) fails { DrawingError } {
+    // The table of blocks counts what the copies add too.
+    for (table,n) in w.counts.entries_cloned() {
+        let i = d.handles.get_cloned(cad_hex(f.controls.get_cloned(table) ?? 0)) ?? fail drawing_error("The file has no table $table")
+        let by = n
+        if table == "BLOCK_RECORD" { by += out.copy_count; out.copy_count = 0 }
+        let k = rw_dxf_find(d.records[i],70)
+        if k == RW_DXF_NONE { continue }
+        let g = d.records[i].groups[k]
+        rw_dxf_set(mut out.plan,g,rw_dxf_number(g)?+by.to_f64())?
+    }
+    let all: std.BTreeSet<u64> = std.BTreeSet.new()
+    for h in w.entries.keys_cloned() { let _ = all.insert(h) }
+    for h in w.lists.keys_cloned() { let _ = all.insert(h) }
+    for h in all.to_vec_cloned() {
+        if w.made.contains(h) { continue }
+        let what = if w.entries.contains(h) { "dictionary" } else { "record" }
+        let i = d.handles.get_cloned(cad_hex(h)) ?? fail drawing_error("The file has no $what ${cad_hex(h)}")
+        let r = d.records[i]
+        if out.erased.contains(i) { fail drawing_error("The record ${r.handle} is erased by a statement and changed by the additions") }
+        for (k,text) in w.extras(h,r,d.eol).entries_cloned() {
+            let at = if k < r.groups.len() { r.groups[k].start } else { r.end }
+            rw_dxf_put(mut out.plan,at,at,text)?
+        }
+    }
+}

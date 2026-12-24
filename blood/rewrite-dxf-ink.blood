@@ -15,7 +15,10 @@ pub fn edit_dxf_read(data: [u8], mut out: [u8]) -> u32 {
     let edit = edit_document(text) ?? return 0
     if !check_edit(edit).is_empty() { return 0 }
     if cad_str(edit.root(),"sha256") != std.enc.hex_str_in(std.crypto.sha256(file),.Lower) { return 0 }
-    let result = rw_dxf_write(file,edit,ink) ?? return 0
+    let part = rw_part(edit.root(),false) ?? return 0
+    let raw = dx_read(file,file,move part) ?? return 0
+    let read = read_document(raw) ?? return 0
+    let result = rw_dxf_write(file,edit,read,ink) ?? return 0
     export_bytes(result,mut out)
 }
 
@@ -40,9 +43,7 @@ priv fn rw_dxf_measured(edit: std.json.Doc, read: std.json.Doc, ink: str, mut w:
     }
     if root.get("additions") is .Some(a) {
         let defs = cad_field(a,"definitions")
-        rw_unique_map(defs)?
         let layouts = cad_field(a,"layouts")
-        rw_unique_map(layouts)?
         if layouts.len() != 0 || (defs.len() > 0 && (defs.len() != 1 || defs.get("leaderStyles").is_none())) { fail bad }
         let list = cad_field(a,"model")
         let items = list.elems()
@@ -59,7 +60,7 @@ priv fn rw_dxf_measured(edit: std.json.Doc, read: std.json.Doc, ink: str, mut w:
     le_ink(mut w.styles,faces.root())?
     if w.styles.ink.len() == 0 { fail bad }
     w.indexed = true
-    let raw = le_lint(edit,read,false,LeOptions { format:"dxf",ink:ink.clone() })?
+    let raw = le_lint(edit,read,LeOptions { format:"dxf",ink:ink.clone() })?
     let report = read_document(raw)?
     let results = report.root()
     let issues = results.elems()
@@ -100,18 +101,25 @@ priv fn rw_dxf_ink_start(e: std.json.DocNode, metrics: [u8]) -> GeoPoint fails {
 
 // The mark keeps the leader's roots and column settings, not cached ink
 // extents. Update only those derived groups in the temporary records.
-priv fn rw_dxf_ink_groups(read: std.json.DocNode, x: LeIndex, e: std.json.DocNode,
-    mut scene: RwDxfScene) fails { DrawingError } {
+priv fn rw_dxf_ink_texts(read: std.json.DocNode, x: LeIndex, root: std.json.DocNode, mut d: RwDxfDoc,
+    mut starts: std.BTreeMap<str,GeoPoint>) fails { DrawingError } {
+    let list = cad_field(cad_field(root,"model"),"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) { rw_dxf_ink_groups(read,x,e,mut d,mut starts)? }
+}
+
+priv fn rw_dxf_ink_groups(read: std.json.DocNode, x: LeIndex, e: std.json.DocNode, mut d: RwDxfDoc,
+    mut starts: std.BTreeMap<str,GeoPoint>) fails { DrawingError } {
     let kind = cad_str(e,"kind")
     let style = cad_str(e,if kind == "multileader" { "textStyle" } else { "style" })
     let metrics = le_face_metrics(x,author_key(style))
     if metrics.len() == 0 { return }
     let h = le_handle(e)
     if kind == "text" && e.get("alignAt").is_some() {
-        scene.starts.insert(h.clone(),rw_dxf_ink_start(e,metrics)?)
+        starts.insert(h.clone(),rw_dxf_ink_start(e,metrics)?)
         return
     }
-    let i = scene.source.handles.get_cloned(h) ?? fail drawing_error("Missing generated DXF record")
+    let i = d.handles.get_cloned(h) ?? fail drawing_error("Missing generated DXF record")
     if kind == "multileader" {
         if !cad_bool(e,"vertical") || cad_num(e,"textAttachment") != 1.0 || cad_count(e,"roots") != 1 {
             fail drawing_error("Unsupported measured leader landing")
@@ -119,17 +127,17 @@ priv fn rw_dxf_ink_groups(read: std.json.DocNode, x: LeIndex, e: std.json.DocNod
         let size = ch_size(read,x,style,cad_str(e,"text"),cad_num(e,"textHeight"),cad_num(e,"width"),0.0)?
         if !size.problem.is_empty() { fail drawing_error(size.problem) }
         let at = cad_point(e,"at")
-        let a = rw_dxf_find(scene.source.records[i],12)
-        let b = rw_dxf_find(scene.source.records[i],22)
+        let a = rw_dxf_find(d.records[i],12)
+        let b = rw_dxf_find(d.records[i],22)
         if a == RW_DXF_NONE || b == RW_DXF_NONE { fail drawing_error("Missing measured leader placement") }
-        scene.source.records[i].groups[a].text = rw_dxf_decimal(cad_round(at.x-size.wide/2.0))?
-        scene.source.records[i].groups[b].text = rw_dxf_decimal(cad_round(at.y+cad_num(e,"landingGap")-size.bottom))?
+        d.records[i].groups[a].text = rw_dxf_decimal(cad_round(at.x-size.wide/2.0))?
+        d.records[i].groups[b].text = rw_dxf_decimal(cad_round(at.y+cad_num(e,"landingGap")-size.bottom))?
     } else if kind == "mtext" && e.get("columns") is .Some(cols) {
         let layout = le_column_layout(read,x,e,cad_str(e,"value"),cad_num(e,"height"),
             cad_num(e,"width"),cad_num(cols,"height"),true)?
-        let marker = rw_dxf_find(scene.source.records[i],101)
-        let k = rw_dxf_find(scene.source.records[i],43)
+        let marker = rw_dxf_find(d.records[i],101)
+        let k = rw_dxf_find(d.records[i],43)
         if k == RW_DXF_NONE || k < marker { fail drawing_error("Missing DXF column extent") }
-        scene.source.records[i].groups[k].text = rw_dxf_decimal(cad_round(layout.tallest))?
+        d.records[i].groups[k].text = rw_dxf_decimal(cad_round(layout.tallest))?
     }
 }
