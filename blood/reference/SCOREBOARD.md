@@ -11,7 +11,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 5 command       |      |         |             |                                                        |
 | 6 agents        |      |         |             |                                                        |
 | 7 examples      | 5    | 0       | 1           | Kitchen, site plan, shower (2) and the 15-sheet plan set. Copperleaf is left |
-| 8 tools         |      |         |             |                                                        |
+| 8 tools         | 2    | 0       | 120 scripts | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
 TypeScript, JavaScript and npm files left: 915 (started at 915)
 
