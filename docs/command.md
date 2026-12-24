@@ -93,7 +93,7 @@ model
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | First line                     | The file, then `drawn` or `not built`. No change is this line alone, with any problems that remain.              |
 | `model`, a sheet, `block NAME` | Where the changes under it are. Each line ends in the line of the file that drew it.                             |
-| `definitions`                  | Layers, styles and the like that were added, removed or changed.                                                 |
+| `definitions`                  | Layers, styles, units and the like that were added, removed or changed.                                          |
 | `#house`                       | The entity's `id`.                                                                                               |
 | `(guess)`                      | The old entity was picked by its place or its neighbours. Give the entity an `id` for a certain answer.          |
 | `picture`                      | [Before and after](#the-pictures), only the changed areas. At most four, the places with the most changes first. |
@@ -101,7 +101,10 @@ model
 | `unchanged`                    | Sheets that look the same. Their pictures were not drawn again.                                                  |
 | `problems`                     | [What the checks found](rules.md): new and fixed ones, and every error until it is gone. The rest are counted.   |
 
-A place with more than 12 changes is summed up by layer. The first render of a file says
+Every field that differs is named, and an entity's values past the third by name only: `also view`. A
+`draw order` line lists what is now drawn over or under other things.
+
+A place with more than 12 changes is summed up by layer, with the fields that differ. The first render of a file says
 `First render, nothing to compare with` and lists the model and the sheets with their pictures.
 
 When nothing changed, the pictures of the last change stay, and the first line names them.

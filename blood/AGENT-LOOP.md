@@ -38,9 +38,14 @@ problems: 0 new, 0 fixed, 722 as before
 ```
 
 - **Places.** `added`, `removed`, `moved`, `reworded` and `changed` lines sit under `model`, a sheet's
-  name, `block NAME` or `definitions` (layers, styles and the like). A line ends with the source line
+  name, `block NAME` or `definitions` (layers, styles, units and the like). A line ends with the source line
   that drew it. Sheets that only show a change made elsewhere say so: `A-101, S-101: show changes of
   the model`.
+- **Every field.** The comparison goes over whatever the two drawings hold, not over a list of fields. A
+  field it has no words for is named by its path: `changed   sheet paper ANSI D was ANSI B`. An entity shows three
+  values and then names the rest: `also rotation, view`. Entities drawn in another order get a `draw order`
+  line. So `Nothing changed` and `The same data` mean that the two are equal in every field. A test changes
+  each field of the format in turn, taken from the tables that check it.
 - **Pictures.** A `changed` picture is only the changed areas, headed `before` on the left and `after` on
   the right, at one scale, with an orange box around each change. At most four, the places with the most
   changes first. The model's shows its three busiest areas and says how many there are. More than 12 boxes,
@@ -53,8 +58,11 @@ problems: 0 new, 0 fixed, 722 as before
   entity could have made. The only one of its kind on its layer, before and after, is no guess. Give an entity an `id` for a certain answer.
 - **Problems.** New and fixed ones are listed, and errors every time until they are gone. The same
   problem with other numbers in it counts as before. More than 10 warnings are counted by rule.
-- **Length.** A place with more than 12 changes is summed up by layer. After 40 lines a place gets one
-  line. `--json` has every change under `changed`, and all problems.
+- **Length.** A place with more than 12 changes is summed up by layer with the fields that differ, such
+  as `A-GLAZ: 36 changed (color, linetype)`. What changed about the sheet itself still has its line. After
+  40 lines a place gets one line. `--json` has every change with every value under `changed`, and all problems.
+- **A read** of a DXF or DWG file also holds its own hash and counts. They are named only when nothing
+  else differs, as any other change alters them.
 - **A first render** says `First render, nothing to compare with`, then one line for the model and each
   sheet with its size, entities and picture. The first render of an edit file compares with the
   drawing it edits.

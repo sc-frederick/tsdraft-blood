@@ -1,0 +1,218 @@
+// What differs between two values, field by field. It goes by what the two hold, never by a list of
+// fields, so a field that nobody thought of is named too.
+namespace tsdraft
+
+priv struct ChangeNote {
+    /// Where it is, without the places in lists, such as "columns.width".
+    path: str
+    /// The field of the record it is in.
+    field: str
+    /// What to say of it, with the value now and before.
+    text: str
+    /// How many more values differ at that path.
+    more: u64 = 0
+    /// Whether both are texts.
+    words: bool = false
+}
+
+priv struct ChangeNotes {
+    list: Vec<ChangeNote> = []
+    index: Map<str,u64> = Map.new()
+}
+
+/// Fields with their values in a line of the report. The rest are named.
+priv const CHANGE_VALUES: u64 = 3
+/// What a read of a file counts or signs. It differs when anything else does.
+priv const CHANGE_COUNTED: [str; 4] = ["census","inserts","sha256","bytes"]
+
+priv struct ChangeMember { key: str, at: u64, cursor: std.json.DocFields }
+
+// The members of a record by key, for a search. JSON's rule is that the last of a repeated key counts.
+priv fn change_members(n: std.json.DocNode) -> Vec<ChangeMember> {
+    let all: Vec<ChangeMember> = []
+    let it = n.fields()
+    loop {
+        let before = it
+        let f = it.next(n) ?? break
+        all.push(ChangeMember { key:f.key_str(),at:all.len(),cursor:before })
+    }
+    all.sort_by() { a,b => if a.key == b.key { b.at.cmp(a.at) } else { a.key.cmp(b.key) } }
+    let out: Vec<ChangeMember> = []
+    for m in move all { if out.is_empty() || out[out.len()-1].key != m.key { out.push(move m) } }
+    move out
+}
+
+priv fn change_member(list: [ChangeMember], key: str) -> Option<u64> {
+    let low = 0u64
+    let high = list.len
+    while low < high {
+        let mid = (low+high)/2
+        if list[mid].key == key { return .Some(mid) }
+        if list[mid].key < key { low = mid+1 } else { high = mid }
+    }
+    .None
+}
+
+/// Whether two values hold the same. How a number is spelled and the order of a record's fields don't count.
+priv fn change_equal(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    if std.bytes.eq(a.raw_bytes(),b.raw_bytes()) { return true }
+    if a.is_number() && b.is_number() {
+        let x = a.as_f64() ?? return false
+        let y = b.as_f64() ?? return false
+        return x == y
+    }
+    if a.is_str() && b.is_str() { return a.as_str() == b.as_str() }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        let x = a.elems()
+        let y = b.elems()
+        while x.next(a) is .Some(p) { if !change_equal(p,y.next(b) ?? return false) { return false } }
+        return true
+    }
+    if !a.is_object() || !b.is_object() { return false }
+    let was = change_members(a)
+    let now = change_members(b)
+    if was.len() != now.len() { return false }
+    for i in 0..was.len() {
+        if was[i].key != now[i].key { return false }
+        let x = was[i].cursor
+        let y = now[i].cursor
+        let p = x.next(a) ?? return false
+        let q = y.next(b) ?? return false
+        if !change_equal(p.value,q.value) { return false }
+    }
+    true
+}
+
+priv fn change_add(mut out: ChangeNotes, path: str, field: str, move text: str, words: bool = false) {
+    if out.index.get_cloned(path) is .Some(i) { out.list[i].more += 1; return }
+    out.index.insert(path.clone(),out.list.len())
+    out.list.push(ChangeNote { path:path.clone(),field:field.clone(),text:move text,words })
+}
+
+// Two texts from where they start to differ, when they are too long to show whole.
+priv fn change_two(was: str, now: str) -> (str,str) {
+    if was.len() <= 48 && now.len() <= 48 { return (change_quote(was),change_quote(now)) }
+    let same = change_common(was,now)
+    let from = same.saturating_sub(18)
+    // Start at a word where one is near.
+    if from > 0 { let at = was.find_from(" ",was.floor_char_boundary(from)) ?? same; if at < same { from = at+1 } }
+    (change_part(was,from),change_part(now,from))
+}
+
+priv fn change_exact(v: std.json.DocNode) -> str {
+    if v.as_f64() is .Some(x) { return model_number(x) }
+    if change_pair(v) is .Some(p) && v.len() == 2 { return "${model_number(p.x)},${model_number(p.y)}" }
+    ""
+}
+
+/// The value now and the value before, in words that are never the same.
+priv fn change_versus(was: std.json.DocNode, now: std.json.DocNode, listed: bool) -> str {
+    if was.as_str() is .Some(a) && now.as_str() is .Some(b) && (listed || a.len() > 48 || b.len() > 48) {
+        let (x,y) = change_two(change_plain(a),change_plain(b))
+        if x != y { return "$y was $x" }
+    } else {
+        let x = change_value(was)
+        let y = change_value(now)
+        if x != y { return "$y was $x" }
+    }
+    let x = change_exact(was)
+    let y = change_exact(now)
+    if x != y && !x.is_empty() && !y.is_empty() { return "$y was $x" }
+    let (a,b) = change_two(standard_raw(was),standard_raw(now))
+    "$b was $a"
+}
+
+priv fn change_plain(text: str) -> str { text.replace("\\P"," / ").replace("\n"," / ") }
+
+// A list that grew or shrank: its length, and what came or went where that is one or two.
+priv fn change_listed(a: std.json.DocNode, b: std.json.DocNode) -> str {
+    let was: Vec<str> = []
+    let now: Vec<str> = []
+    change_items(a,mut was)
+    change_items(b,mut now)
+    let front = 0u64
+    while front < was.len() && front < now.len() && was[front] == now[front] { front += 1 }
+    let back = 0u64
+    while back < was.len()-front && back < now.len()-front && was[was.len()-1-back] == now[now.len()-1-back] { back += 1 }
+    let out = "now ${now.len()}, were ${was.len()}"
+    for (word,list) in [("with",now[front..now.len()-back]),("without",was[front..was.len()-back])] {
+        if list.is_empty() || list.len() > 2 { continue }
+        let shown: Vec<str> = []
+        for raw in list { let doc = std.json.Doc.parse(raw) ?? continue; shown.push(change_value(doc.root())) }
+        out.push(", $word ${std.text.join(shown," and ")}")
+    }
+    move out
+}
+
+priv fn change_compare(a: std.json.DocNode, b: std.json.DocNode, path: str, field: str, listed: bool, mut out: ChangeNotes) {
+    if change_equal(a,b) { return }
+    if a.is_object() && b.is_object() { change_record(a,b,path,field,[],mut out); return }
+    if a.is_array() && b.is_array() && (change_pair(a).is_none() || change_pair(b).is_none()) {
+        if a.len() != b.len() { change_add(mut out,path,field,change_listed(a,b)); return }
+        let x = a.elems()
+        let y = b.elems()
+        while x.next(a) is .Some(p) { change_compare(p,y.next(b) ?? return,path,field,true,mut out) }
+        return
+    }
+    change_add(mut out,path,field,change_versus(a,b,listed),a.is_str() && b.is_str())
+}
+
+// The fields of two records, but for those lists of `but` that are compared one by one elsewhere.
+priv fn change_record(a: std.json.DocNode, b: std.json.DocNode, path: str, top: str, but: [str], mut out: ChangeNotes) {
+    let was = change_members(a)
+    let now = change_members(b)
+    let it = b.fields()
+    while it.next(b) is .Some(f) {
+        let key = f.key_str()
+        let here = if path.is_empty() { key.clone() } else { "$path.$key" }
+        let field = if top.is_empty() { key.clone() } else { "$top" }
+        let list = lint_has(but,key) && f.value.is_array()
+        let .Some(i) = change_member(was,key) else {
+            if !list || f.value.len() == 0 { change_add(mut out,here,field,change_value(f.value)) }
+            continue
+        }
+        let cursor = was[i].cursor
+        let old = cursor.next(a) ?? continue
+        if list && old.value.is_array() { continue }
+        change_compare(old.value,f.value,here,field,false,mut out)
+    }
+    let left = a.fields()
+    while left.next(a) is .Some(f) {
+        let key = f.key_str()
+        if change_member(now,key).is_some() || lint_has(but,key) && f.value.is_array() && f.value.len() > 0 { continue }
+        change_add(mut out,if path.is_empty() { key.clone() } else { "$path.$key" },if top.is_empty() { key.clone() } else { "$top" },
+            "gone, was ${change_value(f.value)}")
+    }
+}
+
+priv fn change_notes(a: std.json.DocNode, b: std.json.DocNode, but: [str]) -> Vec<ChangeNote> {
+    let out = ChangeNotes {}
+    if a.is_object() && b.is_object() { change_record(a,b,"","",but,mut out) }
+    else if !change_equal(a,b) { change_add(mut out,"value","value",change_versus(a,b,false)) }
+    // What a file counts comes after what was counted.
+    let first: Vec<ChangeNote> = []
+    let last: Vec<ChangeNote> = []
+    for note in move out.list { if lint_has(CHANGE_COUNTED,note.field) { last.push(move note) } else { first.push(move note) } }
+    for note in move last { first.push(move note) }
+    move first
+}
+
+priv fn change_note(n: ChangeNote) -> str { "${n.path} ${n.text}${if n.more > 0 { " and ${n.more} more" } else { "" }}" }
+
+/// The first `most` with their values, and the names of the others.
+priv fn change_say(notes: [ChangeNote], most: u64) -> str {
+    let out: Vec<str> = []
+    let rest: Vec<str> = []
+    for n in notes { if out.len() < most { out.push(change_note(n)) } else { rest.push(n.path.clone()) } }
+    let text = std.text.join(out,", ")
+    if !rest.is_empty() { text.push(", also ${std.text.join(rest,", ")}") }
+    move text
+}
+
+/// Fill in what a row says of its fields, in short and in full.
+priv fn change_fill(mut row: ChangeRow, before: str, notes: [ChangeNote]) {
+    row.text = "$before${change_say(notes,CHANGE_VALUES)}"
+    row.whole = "$before${change_say(notes,notes.len)}"
+    for n in notes { if !row.fields.contains(n.field) { row.fields.push(n.field.clone()) } }
+}
