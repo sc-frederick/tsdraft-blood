@@ -19,6 +19,9 @@ file may hold.
 - **Never answer from old sources.** A program is kept in the user's cache under a hash of every source,
   the library and the compiler (`command-blood-build.blood`). `render` and `dev` compare the sources
   again after a build. If one changed meanwhile, they start over.
+- A drawing compiles against the part of the library that its words lead to (`command-blood-trim.blood`).
+  What is left out can stop a build but never change a drawing: a name the compiler doesn't know, or a fault
+  in the library's files, has it compile again with more of the library or all of it. Keep it so.
 - The cache and the session's folder must belong to the user and be closed to others. Don't use one that
   isn't.
 - The session only compiles. It never runs a drawing, answers nothing and ends when idle. Every command

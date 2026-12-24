@@ -128,10 +128,12 @@ priv fn blood_library_mark(folder: str) -> str needs { std.sys.Fs } fails { std.
     move out
 }
 
-priv fn blood_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Whether the file had another text before.
+priv fn blood_put(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let old = std.sys.Fs.read_regular_bounded(path,BLOOD_BYTES) ?? std.bytes.Bytes.new()
-    if old.len() > 0 && std.bytes.eq(old,text) { return }
+    if old.len() > 0 && std.bytes.eq(old,text) { return false }
     std.sys.Fs.write_atomic(path,text)?
+    true
 }
 
 // Names and folders of the packages that package.lock pins. An installed
@@ -176,38 +178,45 @@ priv fn blood_copy_package(from: str, to: str) needs { std.sys.Fs } fails { Draw
         let target = std.path.join(to,item.name)
         if item.kind == .Dir {
             if item.name != "fixtures" { blood_copy_package(source,target)? }
-        } else if item.name == "package.blood" { blood_put(target,blood_manifest(blood_text(source)?))? }
-        else if blood_library_file(item.name) { blood_put(target,blood_text(source)?)? }
+        } else if item.name == "package.blood" { let _ = blood_put(target,blood_manifest(blood_text(source)?))? }
+        else if blood_library_file(item.name) { let _ = blood_put(target,blood_text(source)?)? }
     }
 }
 
 // The compiler wants every package as real files in its workspace.
 priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    if blood_stamp(work) == mark { return }
+    let _ = blood_spread(folder,work,trim_library(folder)?,mark)?
+}
+
+/// Which library the workspace has, and how much of it.
+priv fn blood_stamp(work: str) -> str needs { std.sys.Fs } { blood_text(std.path.join(work,"library.txt")) ?? "" }
+
+/// Make these the library's files in the workspace. Whether any changed.
+priv fn blood_spread(folder: str, work: str, files: Vec<TrimFile>, stamp: str) -> bool needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
     let place = std.path.join(work,"tsdraft")
-    let stamp = std.path.join(work,"library.txt")
-    let old = std.sys.Fs.read_regular_bounded(stamp,4194304) ?? std.bytes.Bytes.new()
-    if std.bytes.eq(old,mark) { return }
     std.sys.Fs.make_dir_all(place)?
+    // The stamp goes first, so a command that is ended here leaves none that is wrong.
+    let _ = try std.sys.Fs.remove(std.path.join(work,"library.txt"))
     let packages = library_packages(folder)?
     let members = "\"tsdraft\", \"drawing\""
     for (name,from) in packages {
         blood_copy_package(from,std.path.join(work,name))?
         members.push(", \"$name\"")
     }
-    blood_put(std.path.join(work,"workspace.blood"),"Workspace { members: [$members] }\n")?
+    let changed = blood_put(std.path.join(work,"workspace.blood"),"Workspace { members: [$members] }\n")?
     let wanted: Set<str> = Set.new()
-    for item in std.sys.Fs.list(folder)? {
-        if !blood_library_file(item.name) { continue }
-        if item.name == "package.lock" { continue }
-        let _ = wanted.insert(item.name.clone())
-        let text = blood_text(std.path.join(folder,item.name))?
-        if item.name == "package.blood" { text = blood_manifest(text) }
-        blood_put(std.path.join(place,item.name),text)?
+    for file in files {
+        let _ = wanted.insert(file.name.clone())
+        if blood_put(std.path.join(place,file.name),file.text)? { changed = true }
     }
     for item in std.sys.Fs.list(place)? {
-        if !wanted.contains(item.name) && blood_name(item.name) { std.sys.Fs.remove(std.path.join(place,item.name))? }
+        if wanted.contains(item.name) || !blood_name(item.name) { continue }
+        std.sys.Fs.remove(std.path.join(place,item.name))?
+        changed = true
     }
-    std.sys.Fs.write_atomic(stamp,mark)?
+    std.sys.Fs.write_atomic(std.path.join(work,"library.txt"),stamp)?
+    changed
 }
 
 // The package declares no capability but Stdio, so the compiler refuses the
@@ -215,10 +224,10 @@ priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fa
 priv fn blood_stage(work: str, sources: [BloodSource], entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let place = std.path.join(work,"drawing")
     std.sys.Fs.make_dir_all(place)?
-    blood_put(std.path.join(place,"package.blood"),
+    let _ = blood_put(std.path.join(place,"package.blood"),
         "Package {\n    name: \"drawing\"\n    entry: \"tsdraft_run.main\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"tsdraft\", source: .Path { path: \"../tsdraft\" }, caps: [.Stdio] }]\n}\n")?
-    blood_put(std.path.join(place,"entry.blood"),entry)?
-    for i in 0..sources.len() { blood_put(std.path.join(place,"s$i.blood"),sources[i].text)? }
+    let _ = blood_put(std.path.join(place,"entry.blood"),entry)?
+    for i in 0..sources.len() { let _ = blood_put(std.path.join(place,"s$i.blood"),sources[i].text)? }
     for item in std.sys.Fs.list(place)? {
         if !item.name.starts_with("s") || !blood_name(item.name) { continue }
         let index = std.num.parse_u64(item.name[1..item.name.len()-6]) ?? continue
@@ -384,9 +393,11 @@ priv fn blood_run(compiler: str, work: str, args: [str], watch: bool, mut input:
 
 // This leaves the compiler on LLVM. Its own x64 backend is no faster when a
 // number changes and takes twice as long when a function is added or removed.
+priv fn blood_args(out: str) -> Vec<str> { ["build","tsdraft_run.main","--dev","-o",out.clone()] }
+
 priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
-    blood_run(compiler,work,["build","tsdraft_run.main","--dev","-o",out.clone()],watch,mut input,limit)?
+    blood_run(compiler,work,blood_args(out),watch,mut input,limit)?
 }
 
 // Two compilers must not write in one workspace. The lock keeps commands
@@ -504,6 +515,10 @@ priv struct BloodTask {
     key: str = ""
 }
 
+priv fn blood_asked(task: BloodTask, work: str) -> BloodAsk {
+    BloodAsk { compiler:task.compiler.clone(),library:task.library.clone(),mark:task.mark.clone(),work:work.clone(),entry:task.entry.clone() }
+}
+
 priv fn blood_task(path: str, folder: str, mut files: RenderQueue) -> BloodTask
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DrawingError, std.sys.IoError } {
     let trouble = BloodProblem { file:path.clone() }
@@ -570,10 +585,8 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
         }
         mct_poll(mut files.mcp)?
         blood_alone(work)
-        blood_install(task.library,work,task.mark)?
-        blood_stage(work,task.sources,task.entry)?
         let made = std.path.join(work,if edits { "edit" } else { "out" })
-        let output = blood_compile(task.compiler,work,made,watch,mut files.mcp)?
+        let output = blood_ask(blood_asked(task,work),task.sources,blood_args(made),watch,mut files.mcp,BLOOD_LIMIT_NS)?
         if output.ok {
             // The next build patches this file, whichever drawing it is for.
             // Without the file it would generate the whole library again.
