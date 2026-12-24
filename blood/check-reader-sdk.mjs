@@ -537,6 +537,7 @@ for (const [options, encode, decode] of [
   );
 
   const missing = ["Missing", ...where.slice(1)];
+
   const flat = [
     [0, 0],
     [0, 1],

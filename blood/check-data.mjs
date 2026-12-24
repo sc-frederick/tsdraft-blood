@@ -96,7 +96,7 @@ const temporary = mkdtempSync(join(tmpdir(), "tsdraft-data-"));
 
 try {
   // A compiled shapes 1.0 file with one glyph, CIRC1.
-  const shapes = Buffer.concat([
+  const compiled = Buffer.concat([
     Buffer.from("Test-86 shapes 1.0\r\n\x1a"),
     Uint8Array.of(133, 0, 133, 0, 1, 0, 133, 0, 10, 0),
     Buffer.from("CIRC1\0"),
@@ -105,9 +105,9 @@ try {
   ]);
 
   const library = join(temporary, "shapes.json");
-  writeFileSync(library, JSON.stringify({ FENCE: shapes.toString("base64") }));
+  writeFileSync(library, JSON.stringify({ FENCE: compiled.toString("base64") }));
   const args = ["parse-lin", "--shx", library, "-"];
-  const parse = (text) => parseLinetypes(text, { shx: { FENCE: shapes } });
+  const parse = (text) => parseLinetypes(text, { shx: { FENCE: compiled } });
   const fence = "*FENCE\nA,.25,-.1,[CIRC1,fence.shx,x=-.1,s=.1,r=1.5708r],-.1,1";
   const out = spawnSync(executable, args, { input: fence, encoding: "utf8" });
   assert.equal(out.status, 0, out.stderr);
