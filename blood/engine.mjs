@@ -18,26 +18,12 @@ import { toDXFR12 } from "./dxf-r12.mjs";
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
-import { protocolAPI } from "./mcp-protocol.mjs";
-import { cliOptionsAPI } from "./cli-options.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
-import { pngInputAPI } from "./png-input.mjs";
-import { sheetPreviewAPI } from "./sheet-preview.mjs";
-import { briefAPI } from "./brief.mjs";
-import { cliPlanAPI } from "./cli-plan.mjs";
-import { cliFontsAPI } from "./cli-fonts.mjs";
-import { cliWorkbookAPI } from "./cli-workbook.mjs";
-import { cliDocsAPI } from "./cli-docs.mjs";
 import { cliSummariesAPI } from "./cli-summaries.mjs";
-import { cliFrameAPI } from "./cli-frame.mjs";
-import { cliListedAPI } from "./cli-listed.mjs";
-import { cliOmitAPI } from "./cli-omit.mjs";
 import { cliReviewAPI } from "./cli-review.mjs";
-import { cliMediaAPI } from "./cli-media.mjs";
 import { cliReadSetAPI } from "./cli-read-set.mjs";
 import { cliEditChecksAPI } from "./cli-edit-checks.mjs";
-import { cliGivenAPI } from "./cli-given.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -134,26 +120,12 @@ export function createAdapters(call) {
     ...readOperations(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
-    ...cliGivenAPI(call),
     ...cliEditChecksAPI(call),
     ...cliReadSetAPI(call),
-    ...cliMediaAPI(call),
     ...cliReviewAPI(call),
-    ...cliOmitAPI(call),
-    ...cliListedAPI(call),
-    ...cliFrameAPI(call),
     ...cliSummariesAPI(call),
-    ...cliDocsAPI(call),
-    ...cliWorkbookAPI(call),
-    ...cliFontsAPI(call),
-    ...cliPlanAPI(call),
-    ...briefAPI(call),
-    ...sheetPreviewAPI(call),
-    ...pngInputAPI(call),
     ...markupAPI(call),
     ...auxiliaryAPI(call),
-    ...cliOptionsAPI(call),
-    ...protocolAPI(call),
     ...editAuditAPI(call),
     ...measureAPI(call),
     ...rasterAPI(call),
