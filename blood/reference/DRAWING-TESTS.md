@@ -51,8 +51,8 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `unknown-options` | 5 | 5 | 0 | 0 | 0 |
 | `viewport-notes` | 6 | 6 | 0 | 0 | 0 |
 | `xrefs` | 10 | 10 | 0 | 0 | 0 |
-| `bounded` | 37 | 19 | 0 | 4 | 14 |
-| **All** | 698 | 651 | 6 | 21 | 20 |
+| `bounded` | 37 | 18 | 0 | 4 | 15 |
+| **All** | 698 | 650 | 6 | 21 | 21 |
 
 ## Failing
 
@@ -78,6 +78,7 @@ Each with the first call that differs, and how many do.
 - `bounded/26` lint, inspectText, extents and toSVG stay bounded on any drawing, and lint never throws: 5 differ. `extents.extents: [7] is refused, and the reference takes it: Invalid or unsupported R2018 paragraph`
 - `bounded/27` a chain of references ends however the drawings given share, circle or nest: 8 differ. `inspect.inspectWithin: [2] $ has 3 items, wanted 0`
 - `bounded/31` a paragraph of many lines, runs or braces, a long word and numbers past drawing stay bounded: 1 differ. `svg.svgWithin: runs for more than 5 minutes in a debug build`
+- `bounded/37` a dashed spline a block holds is placed by each insert in time in proportion to what it writes: 1 differ. `svg.svgWithin: [2] took 7835 ms in a release build, past 3000 ms`
 
 ## Replayed in part
 
