@@ -189,8 +189,6 @@ function checkCrops(api) {
       svg,
       "",
       "<svg/>",
-      svg.replace("<svg ", '<svg data-layout="A" data-plot-scale="25.4" '),
-      "<svg/>" + svg.replace("<svg ", '<svg data-plot-scale="25.4" '),
       "\ufeff🖋" + svg + svg,
       'viewBox=""' + svg,
       "<svg viewBox='a'></svg>",
@@ -202,6 +200,17 @@ function checkCrops(api) {
   const frame = { handle: "00af", box: [3, 5, 9, 12] };
   const big = svg.replace("AAAA", "A".repeat(180000));
   assert.equal(api.workbookCrop(big, frame, decline), reference.workbookCrop(big, frame));
+
+  // A box is in layout coordinates, and the picture in those of the page.
+  const scaled = svg.replace("<svg ", '<svg data-layout="A" data-plot-scale="25.4" ');
+
+  for (const text of [scaled, scaled.replace("25.4", "0.0393700787402"), "<svg/>" + scaled])
+    assert.equal(api.workbookCrop(text, frame, decline), reference.workbookCrop(text, frame));
+
+  const wide = { ...frame, box: [0, 0, 1.5e308, 1] };
+
+  for (const crop of [reference.workbookCrop, api.workbookCrop])
+    assert.throws(() => crop(scaled, wide, decline), /has no usable frame on the sheet/);
 
   for (const invalid of [
     { handle: "F</text>" },
