@@ -29,6 +29,8 @@ priv struct RenderQueue {
     copy: Option<RenderCopy> = .None
     png_ms: f64 = 0.0
     warnings: Vec<str> = []
+    /// CAD files the caller named that this drawing's errors keep from being written.
+    stale: Vec<str> = []
     reserved: std.BTreeSet<str> = std.BTreeSet.new()
 }
 
@@ -77,21 +79,43 @@ priv fn render_queue_text(mut files: RenderQueue, path: str, data: [u8]) -> str 
     render_queue_add(mut files,path,move bytes)?
 }
 
-priv fn render_queue_commit(files: RenderQueue, req: RenderRequest) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+priv fn render_queue_commit(files: RenderQueue, req: RenderRequest) needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    for (_,why) in render_queue_write(files,req)? { fail drawing_error(why) }
+}
+
+// Write what the report names, and say which files could not be. The first
+// picture that can't be is the last tried.
+priv fn render_queue_write(files: RenderQueue, req: RenderRequest) -> Vec<(str,str)> needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
     if files.memory { fail drawing_error("A live preview cannot write files") }
+    let failed: Vec<(str,str)> = []
     for item in files.items {
-        let dir = std.path.parent(item.path) ?? fail drawing_error("Missing output directory")
-        if files.copy is .Some(checked) && item.path==checked.path {
-            write_publish(item.path,item.data,checked.source,checked.input,.Some(checked.id),files.sources.entries)?
-        } else if req.new_cad && (item.path == req.dwg || item.path == req.dxf) {
-            write_publish(item.path,item.data,"",b"",.None,[])?
-        } else {
-            std.sys.Fs.make_dir_all(dir)?
-            if std.sys.Fs.resolve(dir)? != dir { fail drawing_error("Output directory changed: $dir") }
-            std.sys.Fs.write_atomic(item.path,item.data)?
+        let copy = files.copy is .Some(checked) && item.path==checked.path
+        let why = try { render_queue_put(files,req,item)?; "" } catch {
+            DrawingError { message } => message
+            std.sys.IoError { path,kind } => "$path: ${kind.message()}"
         }
+        if why.is_empty() { continue }
+        failed.push((item.path.clone(),if !copy { "Could not write ${item.path}: $why" }
+            else if why.contains("holds the copy") { why } else { "The edited copy could not be written: $why" }))
+        if !copy && !item.path.ends_with(".drawing.json") && item.path != req.dxf && item.path != req.dwg { return move failed }
     }
     render_queue_clear(files,req)?
+    move failed
+}
+
+priv fn render_queue_put(files: RenderQueue, req: RenderRequest, item: RenderFile) needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    if files.copy is .Some(checked) && item.path==checked.path {
+        owned_publish(item.path,item.data,checked,files.sources.entries)?
+        return
+    }
+    if req.new_cad && (item.path == req.dwg || item.path == req.dxf) {
+        write_publish(item.path,item.data,"",b"",.None,[])?
+        return
+    }
+    let dir = std.path.parent(item.path) ?? fail drawing_error("Missing output directory")
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.resolve(dir)? != dir { fail drawing_error("Output directory changed: $dir") }
+    std.sys.Fs.write_atomic(item.path,item.data)?
 }
 
 // An earlier render's picture would pass for this one's, so what this run didn't write
@@ -110,15 +134,28 @@ priv fn render_queue_clear(files: RenderQueue, req: RenderRequest) needs { std.s
             }
         }
     }
+    // An older DXF would pass for this drawing's, which has errors.
+    for path in files.stale {
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.kind == .File && !files.reserved.contains(std.sys.Fs.resolve(path)?.ascii_lower_str()) {
+            std.sys.Fs.remove(path) catch { _ => { fail drawing_error("Could not remove the old $path") } }
+        }
+    }
     // Written files are kept by their resolved paths, and out/ can be a link.
-    let dir = std.sys.Fs.resolve(req.dir)?
+    let dir = std.sys.Fs.resolve(req.dir) ?? return
     for name in old {
         let path = std.path.join(dir,name)
+        if lint_has(files.track.seen,path) { continue }
         if files.reserved.contains(path.ascii_lower_str()) || !(std.sys.Fs.exists(path) ?? false) { continue }
         std.sys.Fs.remove(path) catch {
             _ => { fail drawing_error("Could not remove the old $path") }
         }
     }
+}
+
+priv fn render_stale(req: RenderRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in [req.dxf.clone(),req.dwg.clone()] { if !path.is_empty() { out.push(path.clone()) } }
+    move out
 }
 
 priv fn render_png(mut obj: DxJson) {
@@ -155,7 +192,7 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
     let blank = model+1
     render_raster(req,mut files,mut outputs,framed.svg,name,model,false)?
     last_picture(mut files.track,"",name,framed.svg)
-    let plotting = req.pdf && blocked.is_empty()
+    let plotting = req.pdf && blocked.is_empty() && !pictures.layouts.is_empty()
     let set = if plotting { render_plot(files.fonts)? } else { Plotter {} }
     for i in 0..pictures.layouts.len() {
         let item = pictures.layouts[i]
@@ -186,7 +223,6 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
         sheets.push(entry.json())
     }
     if plotting {
-        if sheets.is_empty() { fail drawing_error("The drawing has no layout to plot. Add a layout before requesting a PDF") }
         let pdf = set.finish()?
         outputs.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$name.pdf"),std.bytes.Bytes.from_vec(move pdf))?)
     } else { outputs.put("pdf","null") }

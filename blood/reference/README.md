@@ -68,23 +68,28 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-A change that is meant to alter other output needs new calls. Until the TypeScript goes, run
-`node --experimental-ffi --import ./reference/record.mjs check-schedule.mjs` with a built library.
+Blood declined 6,109 of the 131,298 calls, 4.7%, and TypeScript is no longer there to answer them.
+The [scoreboard](SCOREBOARD.md#calls-blood-declined) says which.
 
 ## Program runs
 
 `runs/` has whole runs of `tsdraft-blood` and the `*-check` programs: arguments, input and files, then
-the exit status, output and files made. They were saved like the calls, and only if a second run in
-another folder with no Node gave the same. Folders, times and sessions are replaced by fixed names.
+the exit status, output and files made. Folders, times and sessions are replaced by fixed names. The
+runs were saved after the old comparison with TypeScript had passed. Reads, edits and DWG writes hold
+TypeScript's own answer.
 
 ```sh
 blood build tsdraft.reference.repeat.main --dev -o dist/repeat
-dist/repeat dist               # every file, or add 1/4 for a share
-dist/repeat dist inspect 12    # one run, keeping its folder to look at
+sh reference/programs.sh                 # builds the other programs into dist/
+dist/repeat dist                         # every file, or add 1/4 for a share
+dist/repeat dist inspect 12              # one run, keeping its folder to look at
+dist/repeat dist inspect 12 --accept     # take what Blood gives now as the wanted output
+dist/repeat dist inspect 12 --drop       # remove the run
 ```
 
-`cd blood && node --experimental-ffi --import ./reference/record.mjs check-inspect.mjs dist/tsdraft-blood` records
-both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
+`--accept` needs a line in [CHANGED.md](CHANGED.md) with the reason the new output is right. Use it only
+for a change you meant to make. A run that should pass and doesn't goes in [FAILING.md](FAILING.md),
+which `repeat` counts apart, and it fails when a run listed there starts to pass.
 
 ## The TypeScript library's own tests
 
@@ -113,3 +118,15 @@ wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB
 To see a full output kept as hashes, run the capture line on the `blood` branch, where the
 TypeScript stays. `examples/copperleaf` and `examples/copperleaf-titled` have no capture file here: their
 TypeScript is deleted, and a full run leaves them alone.
+
+`examples/copperleaf-changed` is that set with the kitchen island and the primary bed moved, drawn by the
+TypeScript at commit `c4cd68fa`. In `examples/copperleaf` there, set `island` under `assumptions` in both
+`services/basis.json` and `services/results.json` to `x` 20.75, `y` 24.5, `w` 8.75 and `h` 3.625, and the
+`y` of the primary bed in `ref/Copperleaf/bedrooms.mts` from 28.875 to 28.625. The test compares with the
+`.sum`. The whole drawing JSON is kept as its difference from the unchanged one:
+
+```
+cd blood/reference/data/examples
+zstd -d copperleaf/drawing.json.zst -o /tmp/drawing.json
+zstd -d --long=27 --patch-from=/tmp/drawing.json copperleaf-changed/drawing.json.patch -o /tmp/changed.json
+```

@@ -80,7 +80,7 @@ pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
 ```
 
 ```sh
-tsdraft render revise.blood                  # the edited sheets, with the changes marked
+tsdraft render revise.blood                  # the edited sheets, and what changed. --changes also marks it
 tsdraft write revise.blood --out revised     # a checked copy. --in-place replaces the original
 ```
 
@@ -110,5 +110,6 @@ On omabox, for the agents of this experiment:
 
 ```sh
 export TSDRAFT_BLOOD=~/.local/share/tsdraft-all-blood/bin/blood
-cd blood && ./build.sh command && dist/tsdraft render ../examples/shower/shower.blood
+cd blood && blood build tsdraft.main --dev -o dist/tsdraft && blood run tsdraft.pack.main -- stage
+dist/tsdraft render ../examples/shower/shower.blood
 ```

@@ -1,5 +1,5 @@
 // Make TypeScript's own answer the wanted output of every saved run of read-dxf, read-dwg,
-// edit-dxf and edit-dwg.
+// edit-dxf, edit-dwg and write-dwg, but for a drawing over 300 KB.
 //   node blood/reference/record-read-runs.mjs [names...]
 // As record-reads.mjs does for calls: Blood's readers list some keys in another order, so
 // the wanted JSON has its keys sorted and "repeat" sorts Blood's before it compares. An edit is
@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { editDWG, editDXF, readDWG, readDXF } from "../../src/index.ts";
+import { editDWG, editDXF, readDWG, readDXF, toDWG } from "../../src/index.ts";
 
 const folder = join(import.meta.dirname, "runs");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -55,7 +55,7 @@ for (const name of names) {
   let count = 0;
   for (const run of runs) {
     const [command] = run.args;
-    if (run.program !== "tsdraft-blood" || !/^(read|edit)-(dxf|dwg)$/.test(command)) continue;
+    if (run.program !== "tsdraft-blood" || !/^((read|edit)-(dxf|dwg)|write-dwg)$/.test(command)) continue;
     const at = (file) => parts[run.files.find((f) => `{root}/${f.path}` === file).blob];
     const source = run.args.at(-1);
     const given = run.args.indexOf("--options");
@@ -68,6 +68,27 @@ for (const name of names) {
     }
     if (run.args.includes("--geometry")) options.geometry = true;
     const file = new Uint8Array(source === "-" ? parts[run.stdin] : at(source));
+    if (command === "write-dwg") {
+      if (run.args.length !== 2 || file.length > 300_000) continue;
+      let drawing;
+      try {
+        drawing = JSON.parse(Buffer.from(file).toString());
+      } catch {
+        // The words of JSON.parse are the engine's, not the library's.
+        continue;
+      }
+      count++;
+      try {
+        run.stdout = keep(Buffer.from(toDWG(drawing)), 2048);
+        run.status = 0;
+        run.stderr = keep(Buffer.alloc(0));
+      } catch (error) {
+        run.status = 1;
+        run.stdout = keep(Buffer.alloc(0));
+        run.stderr = keep(Buffer.from(`tsdraft: ${error.message}\n`));
+      }
+      continue;
+    }
     count++;
     if (command.startsWith("edit-")) {
       const dwg = command === "edit-dwg";

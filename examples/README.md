@@ -4,11 +4,9 @@ Each of these is a drawing file. Render one to get its pictures in `out/` beside
 `--dxf` or `--dwg` for a plot or a CAD file:
 
 ```sh
-tsdraft render examples/site-plan/site-plan.blood --project-dir examples/site-plan --pdf --dxf site-plan.dxf
+tsdraft render examples/site-plan/site-plan.blood --pdf --dxf site-plan.dxf
 tsdraft dev examples/site-plan/site-plan.blood
 ```
-
-`--project-dir` is where the drawing finds its images. Of these, only the site plan has one, its vicinity map.
 
 | Example | File | Holds |
 | --- | --- | --- |
@@ -17,6 +15,9 @@ tsdraft dev examples/site-plan/site-plan.blood
 | [Permit set](#permit-set) | `plan-set/set.blood` | 15 sheets of one house |
 | [Recessed shower](#recessed-shower) | `shower/shower.blood` | Three sheets of details |
 | [Copperleaf](#copperleaf-bungalow) | `copperleaf/copperleaf.blood` | 29 sheets of one house, with its site |
+
+[`checks/copperleaf.blood`](checks/copperleaf.blood) shows how to check a finished set. It draws Copperleaf,
+reads the DXF back and measures it.
 
 ## Outdoor kitchen
 

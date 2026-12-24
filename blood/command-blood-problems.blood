@@ -1,0 +1,138 @@
+// The compiler stops at the first problem of each function. To tell an author
+// of all of them at once, the refused call is left out of a copy and the rest
+// is compiled again.
+namespace tsdraft
+
+/// So many more compiles, and none begun after this long.
+priv const BLOOD_ROUNDS: u64 = 8
+priv const BLOOD_ROUNDS_NS: u64 = 4000000000
+
+/// The first line of the text when the search ended early, so there may be more.
+priv const BLOOD_CUT: str = "search cut short\n"
+
+// The byte at a line and column, both from 1, or the end of the text.
+priv fn blood_offset(text: str, line: u64, column: u64) -> u64 {
+    let at = 0u64
+    for _ in 1..line { at = (text.find_from("\n",at) ?? return text.len())+1 }
+    std.num.min(at+column.saturating_sub(1),text.len())
+}
+
+priv fn blood_ident(c: u8) -> bool { std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '_' }
+
+// Where the brackets opened at `at` close, past strings and comments.
+priv fn blood_closes(text: str, at: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let depth = 0u64
+    let i = at
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == '"' {
+            i += 1
+            while i < bytes.len && bytes[i] != '"' && bytes[i] != '\n' { i += if bytes[i] == '\\' { 2u64 } else { 1 } }
+        } else if c == '/' && i+1 < bytes.len && bytes[i+1] == '/' {
+            while i < bytes.len && bytes[i] != '\n' { i += 1 }
+        } else if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 { return .Some(i+1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The text with the innermost call statement around this place blank, or
+/// nothing where the place is in no such statement. Every line stays where it is.
+priv fn blood_blank(text: str, line: u64, column: u64) -> Option<str> {
+    let bytes: [u8] = text
+    let spot = blood_offset(text,line,column)
+    let start = blood_offset(text,line,1)
+    for _ in 0..40 {
+        let at = start
+        while at < bytes.len && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+        let end = at
+        while end < bytes.len && blood_ident(bytes[end]) { end += 1 }
+        // A method's call, such as `d.text(`. Its value goes nowhere, so nothing after needs it.
+        if end > at && end < bytes.len && bytes[end] == '.' {
+            let open = end+1
+            while open < bytes.len && blood_ident(bytes[open]) { open += 1 }
+            if open > end+1 && open < bytes.len && bytes[open] == '(' && at <= spot {
+                let close = blood_closes(text,open) ?? return .None
+                // A closure after the brackets is part of the call.
+                let next = close
+                while next < bytes.len && bytes[next] == ' ' { next += 1 }
+                if next < bytes.len && bytes[next] == '{' { close = blood_closes(text,next) ?? return .None }
+                while close < bytes.len && bytes[close] == '?' { close += 1 }
+                let after = close
+                while after < bytes.len && bytes[after] == ' ' { after += 1 }
+                if spot < close && (after == bytes.len || bytes[after] == '\n' || bytes[after] == '}' || bytes[after] == '/') {
+                    let out = text[0..at].clone()
+                    for i in at..close { out.push(if bytes[i] == '\n' { "\n" } else { " " }) }
+                    out.push(text[close..text.len()])
+                    return .Some(move out)
+                }
+            }
+        }
+        if start < 2 { return .None }
+        let before = text[0..start-1].rfind("\n") ?? { start = 0; continue }
+        start = before+1
+    }
+    .None
+}
+
+// Which of the staged files a message is about, and its line and column.
+priv fn blood_spot(message: str) -> Option<(u64,u64,u64)> {
+    let at = message.find("--> drawing/s") ?? return .None
+    let end = message.find_from("\n",at) ?? message.len()
+    let place = message[at+13..end].clone()
+    let parts = place.split(":")
+    if parts.len() != 3 || !parts[0].ends_with(".blood") { return .None }
+    let file = std.num.parse_u64(parts[0][0..parts[0].len()-6]) ?? return .None
+    .Some((file,std.num.parse_u64(parts[1]) ?? return .None,std.num.parse_u64(def_trim(parts[2])) ?? return .None))
+}
+
+// Compile again and again without the calls refused so far, and give what the compiler said each
+// time. The workspace is left with the copy, which the next build replaces.
+priv fn blood_others(task: BloodTask, work: str, watch: bool, first: str, mut files: RenderQueue) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let begun = std.sys.Clock.now()
+    let sources: Vec<BloodSource> = []
+    for s in task.sources { sources.push(BloodSource { path:s.path.clone(),text:s.text.clone(),shift:s.shift,space:s.space.clone() }) }
+    let all = first.clone()
+    let last = first.clone()
+    let cut = false
+    for round in 0..BLOOD_ROUNDS+1 {
+        let blanked = false
+        for message in blood_messages(last) {
+            let (i,line,column) = blood_spot(message) ?? continue
+            if i >= sources.len() { continue }
+            sources[i].text = blood_blank(sources[i].text,line,column) ?? continue
+            blanked = true
+        }
+        if !blanked { break }
+        if round == BLOOD_ROUNDS || std.sys.Clock.now()-begun > BLOOD_ROUNDS_NS { cut = true; break }
+        blood_stage(work,sources,task.entry)?
+        // A check makes no program, and looks at the functions a failed build never came to.
+        let output = blood_run(task.compiler,work,["check","drawing","--all-errors"],watch,mut files.mcp,BLOOD_CHECK_NS)?
+        if output.ok || output.timed_out { cut = output.timed_out; break }
+        last = output.text.clone()
+        let fresh = false
+        for message in blood_messages(last) {
+            // One that no call was left out for comes back each time.
+            if all.contains(message) { continue }
+            all.push("\n$message")
+            fresh = true
+        }
+        if !fresh { break }
+    }
+    if cut { "$BLOOD_CUT$all" } else { move all }
+}
+
+test "a refused call is left out and every other line stays" {
+    let text = "a\n    d.text((0.0, 0.0),\n        \"(\", heigth: 2.0)\n    d.line(x)\n"
+    assert (blood_blank(text,3,14) ?? "") == "a\n                      \n                         \n    d.line(x)\n"
+    assert blood_blank("    let a = d.b(1)\n",1,15) is .None
+    assert (blood_blank("d.on(\"A\") { d =>\n  d.rect(q)\n}\n",2,10) ?? "") == "d.on(\"A\") { d =>\n           \n}\n"
+    assert (blood_blank("d.on(\"A\", x: 1) { d =>\n  d.rect(q)\n}\nk\n",1,11) ?? "") == "${" ".repeat(22)}\n${" ".repeat(11)}\n \nk\n"
+}

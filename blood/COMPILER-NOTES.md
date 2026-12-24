@@ -84,3 +84,8 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
 
   An archive member refers to the thread-local symbol as an ordinary one. LLD accepts it, so install
   the package `lld`. Blood's own hint for a missing compiler asks for it, but nothing checks.
+
+- A `--dev` build of the whole library for `wasm32-unknown-unknown` (0.0.19, Clang 20) linked, but the module
+  didn't validate: `i64.load[0] expected type i32` in `blood$std.rt.str_block_take…`. The `--release --opt 3`
+  build was valid. A function that only appends to a `str` is valid too, so there is no small case yet. Nothing
+  here builds for Wasm any more.

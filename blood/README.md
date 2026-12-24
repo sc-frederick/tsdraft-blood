@@ -51,8 +51,7 @@ blood pkg add https://github.com/sc-frederick/tsdraft-blood --path blood --name 
 ```
 
 `--allow-ffi` is for the one system call that puts a finished job in place without replacing
-another. Until the exports for the old JavaScript adapters are removed, Blood also asks for an
-`--allow-callback` for each of them, about 96.
+another.
 
 ## Build and verify
 
@@ -83,8 +82,7 @@ exports it, reads the DXF and DWG back, edits the DWG, prints the guide and runs
 MCP.
 
 The tests compare with [the reference](reference/README.md), the recorded output of the TypeScript
-tsdraft 0.9.1. Until they cover everything, `node verify.mjs` also runs the older comparisons with
-the TypeScript itself. Those need Node 26, pnpm and Clang 20, and go with it.
+tsdraft 0.9.1.
 
 To change the version, edit `package.blood` and `TSDRAFT_VERSION` in
 [command-home.blood](command-home.blood), then the manifests and the skill that
@@ -97,6 +95,7 @@ reads. Its [typed records](builder-records.blood) cover R2018 entities, layers,
 blocks, layouts, viewports and styles. The [mounting plate](examples/author/main.blood)
 shows how to create a block, place it four times and add a dimension, leader
 and sheet. Use `catalog` for more [entity examples](examples/author/catalog.blood).
+Whole drawings, up to a set of 29 sheets, are in [examples](../examples/README.md).
 
 ```sh
 cd blood
@@ -139,16 +138,13 @@ For placement and annotation, see the [callout example](examples/annotate/main.b
 
 ## Standalone command
 
-Build and plot the [permit set](examples/author/main.blood) from the repository
-root. Its model and external border are both authored in Blood. These commands
-use only local files after the build.
+Build and plot the [permit set](../examples/README.md#permit-set) from the repository
+root. Its house, its sheets and its external border are all drawn in Blood. These commands
+use only local files, and the first needs Blood on your `PATH`.
 
 ```sh
 cli=blood/dist/tsdraft
-author=blood/dist/author
-"$author" permit > blood/dist/permit.json
-"$author" permit-xrefs > blood/dist/refs.json
-"$cli" render blood/dist/permit.json --xrefs blood/dist/refs.json \
+"$cli" render examples/plan-set/set.blood \
   --out blood/dist/sheets --pdf --json \
   --dxf blood/dist/permit.dxf --dwg blood/dist/permit.dwg > blood/dist/report.json
 "$cli" docs text-sizes blood/dist/report.json
@@ -315,11 +311,12 @@ The standalone renderer takes explicit reference and asset maps. Pass a JSON
 map with `--xrefs FILE` and a JSON object with `--assets FILE`. A reference may
 wrap the model in `drawing` and supply its own nested `xrefs` and media.
 The renderer checks supplied media before drawing and reports substitutions
-without changing the authored model or CAD exports. By default it opens
-only the files on the command line.
+without changing the authored model or CAD exports.
 
-Pass `--project-dir DIR` to `render` or `dev` to look up local media on a
-POSIX filesystem. Keep the drawing inside this directory. For example,
+`render` and `dev` find the images, PDF pages, shapes and xrefs of a drawing
+by their paths from its folder. Pass `--project-dir DIR` to read none outside
+DIR, as the MCP server does with the folder it started in. Keep the drawing
+inside this directory. For example,
 
 ```sh
 "$cli" render plans/permit.json --project-dir . --pdf --out out
@@ -327,9 +324,9 @@ POSIX filesystem. Keep the drawing inside this directory. For example,
 ```
 
 Images, PDF page sizes, prerendered `file.pdf.page1.png` pages and SHX shapes
-are resolved relative to each drawing. Add `--project-xrefs` to discover
-DXF and DWG attachments under that directory. Paths in a drawing cannot
-select files outside the project. An explicit
+are resolved relative to each drawing. With `--project-dir`, add
+`--project-xrefs` to discover DXF and DWG attachments under that directory. Paths in a drawing cannot
+then select files outside the project. An explicit
 `--assets` entry wins for its image or PDF page. A supplied SHX map replaces
 the whole discovered map so its alias indices stay valid.
 
@@ -349,7 +346,7 @@ For automatic discovery use `--project-dir DIR --project-xrefs` with the
 original DXF or DWG, or with an edit module. The first matching file for
 each reference name wins, starting with direct attachments. Windows path
 separators work on POSIX. An absolute CAD path can supply a basename beside
-its parent drawing. Discovery skips symlinks, cycles and nested overlays.
+its parent drawing. Discovery follows a link only to a file inside the project, and skips cycles and nested overlays.
 Choose one source for CAD references per command.
 
 ### Run a trusted drawing program

@@ -41,15 +41,16 @@ problems: 0 new, 0 fixed, 722 as before
   name, `block NAME` or `definitions` (layers, styles and the like). A line ends with the source line
   that drew it. Sheets that only show a change made elsewhere say so: `A-101, S-101: show changes of
   the model`.
-- **Pictures.** A `changed` picture is only the changed areas, with before on the left and after on the
-  right at one scale. At most four, the places with the most changes first. The model's shows its three
-  busiest areas and says how many there are. The rest of the pictures are
-  where they always were: `out/set.svg`, `out/set.png` and one of each per sheet. A PNG that would come
-  out the same isn't drawn again.
+- **Pictures.** A `changed` picture is only the changed areas, headed `before` on the left and `after` on
+  the right, at one scale, with an orange box around each change. At most four, the places with the most
+  changes first. The model's shows its three busiest areas and says how many there are. More than 12 boxes,
+  or one around the whole picture, are left out. The rest of the pictures are where they always were:
+  `out/set.svg`, `out/set.png` and one of each per sheet. A PNG that would come out the same isn't drawn
+  again.
 - **Identity.** An entity with an `id` or a handle keeps it. Without one, equal entities pair first, then
   the same shape moved, the same text place reworded, one of its kind in the same place, and last one
   redrawn between the same neighbours. `(guess)` marks that last kind, and any pair that more than one
-  entity could have made. Give an entity an `id` for a certain answer.
+  entity could have made. The only one of its kind on its layer, before and after, is no guess. Give an entity an `id` for a certain answer.
 - **Problems.** New and fixed ones are listed, and errors every time until they are gone. The same
   problem with other numbers in it counts as before. More than 10 warnings are counted by rule.
 - **Length.** A place with more than 12 changes is summed up by layer. After 40 lines a place gets one
@@ -58,12 +59,14 @@ problems: 0 new, 0 fixed, 722 as before
   sheet with its size, entities and picture. The first render of an edit file compares with the
   drawing it edits.
 - **No change** is one line, `drawn in 0.1 s. Nothing changed since the last render, 5 s ago`, and the
-  problems that remain.
+  problems that remain. The pictures of the change before stay in place, and the line names them.
 - `--pdf`, `--dxf` and `--dwg` add `wrote out/set.pdf`, or `no DXF:` with the reason.
 
-A build that fails gives the problem with its place, and exit code 1. `--check` has the compiler look at
-every function and gives all of its errors. Nothing is compared, and the next
-good render compares with the last good one.
+A build that fails gives its problems with their places, and exit code 1. The compiler stops at the first
+error of a function. So the refused call is left out of a copy and the rest compiled again, up to 8
+times and for about 4 seconds. If that ends early, a last line says there may be more. `--check` also
+looks at functions that nothing calls. Nothing is compared, and the next good render compares with the
+last good one.
 
 ```text
 lot.blood: not built, 1 problem
@@ -89,6 +92,9 @@ usually there.
   drawing runs, never kept.
 - **It never runs a drawing.** It only compiles. A drawing runs when its user renders it.
 - **It gives up a stale compile.** A save during a compile stops it and starts on the new text.
+- **It never keeps a render waiting.** On starting it compiles only the drawing rendered last. Others say
+  `watched, and compiled once saved` in `tsdraft session`. A `render` of another drawing ends the compile
+  in progress, and a note older than 15 minutes is removed.
 - **It finds drawings** by the notes `render` leaves in `session/` in the cache, a folder only its
   user may open. A folder that belongs to another user, or that others may write, isn't used.
 - **It ends** 15 minutes after the last render or save, on `tsdraft session stop`, or when the command
@@ -97,28 +103,16 @@ usually there.
 
 `tsdraft mcp` uses the same session, and its `render` tool gives the same text with the pictures as images.
 
-## What reads badly
+## Notes from the first reader
 
-Notes from track 6, the first reader, after about 25 renders of a small plan and the site plan. The
-settled loop is good: 0.1 s for a render after a save, against 0.8 s without the session, and the
-report named each side effect.
+Track 6 left eight notes after about 25 renders. All are acted on.
 
-1. **The session makes the first minutes slower.** On starting it compiles every drawing that has a note
-   in the cache, one at a time, whatever its age. With eight old files there, a one-line save waited
-   17.2 s, then 4.9 s and 4.1 s, against 0.8 s with `TSDRAFT_SESSION=off`. Leave out notes older than the
-   15 minutes, and don't start on another drawing while one that is being edited waits.
-2. **`(guess)` where nothing else fits.** The only rectangle on `C-SETB` changed its size, and its line
-   says `(guess)`. An agent learns to skip the word.
-3. **A text that moved and was reworded** takes a line of coordinates: `changed text on A-BLDG at 40,41:
-   at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE`. Better: `reworded text on A-BLDG
-   "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE", and moved by 6,0`.
-4. **Layer 0 in a sum** is `0: 30 added`, which reads as a count of nothing. `layer 0: 30 added`.
-5. **Two kinds of `#`.** `#walk` in the changes is an `id`, and `line #4` in the problem on the same line
-   is a number no one can look up. The problem could say `line #walk`.
-6. **The pictures don't say where to look.** The halves have no `before` and `after`, and nothing marks
-   the change. On the site plan `25.0'` became `30.0'` in a picture of nine rows of figures. A thin box
-   around each change would do.
-7. **`changed.png` goes on the next render.** An agent that renders twice before it looks has lost the
-   picture, and the report says only that nothing changed.
-8. **One compile error at a time.** Two misspelled options in two calls took two rounds. `--check` found
-   one of them too, and printed it twice: under the first line and again under `check: 1 problem`.
+1. A session compiled every old drawing before the one asked for. Now the one asked for comes first.
+2. `(guess)` stood where nothing else fitted. The only one of its kind on its layer is certain.
+3. A text both moved and reworded is one `reworded` line that ends in `, and moved by 6,0`.
+4. Layer 0 in a sum is `layer 0: 30 added`.
+5. A problem names its entity by `id` where it has one: `line #walk`, not `line #4`. Without an `id` it
+   is still a number, and the line of the file at the end is what to follow.
+6. The pictures have `before` and `after` headings and a box around each change.
+7. `changed.png` stays until the drawing changes again, and the report names it.
+8. A failed build lists every compile error it finds, and `--check` doesn't repeat them.

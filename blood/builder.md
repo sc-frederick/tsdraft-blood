@@ -787,6 +787,7 @@ d.layout("A-101", paper: "ARCH D") { d, sheet =>
 | `paper` | A size such as `"ARCH D"`, `"ANSI B"` or `"ISO A1"`. **Required** without a standard. |
 | `plot_style` | `"monochrome.ctb"`, the default, which plots every color in black, `"acad.ctb"`, `"Grayscale.ctb"` or `"DWF Virtual Pens.ctb"`. Not with a standard. |
 | `sheet_format` | With a standard, a sheet format of it. Defaults to its `defaultSheetFormat`. |
+| `bookmark` | What the sheet's bookmark in the PDF reads, such as `"A-101   FLOOR PLAN"`. Defaults to the layout's name, which stays the page label. |
 
 ## d.begin_layout(name)
 
