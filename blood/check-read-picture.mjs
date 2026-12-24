@@ -352,6 +352,21 @@ try {
 
   check("fields", imported, { BASE: withModel(mtext) }, undefined, { file: "s-1.dxf" });
   check("host fields", withModel(mtext));
+
+  for (const [code, evaluation] of [
+    ["\u3000\\AcVar\u00a0ctab", 63],
+    ["\\AcVar\u200bctab", 63],
+    ["\\AcVar\u2003Date", 32],
+    ["\\AcVar Date\u0085", 32],
+    ["\\AcVar Dates", 32],
+  ])
+    check("field code " + JSON.stringify(code), {
+      ...withModel({
+        ...mtext,
+        value: "old",
+        fieldText: { template: "%<\\_FldIdx 0>%", parts: [{ code, value: "old", evaluation }] },
+      }),
+    });
   const inner = createDrawing({ units: "in" });
   inner.xref("ATTACHED", "drawing.dwg", { attach: true });
   inner.insert("ATTACHED", [0, 0]);

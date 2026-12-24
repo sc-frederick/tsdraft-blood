@@ -189,6 +189,15 @@ export async function checkAuditReports(call) {
 
   for (const [label, bytes] of auditStructures()) structure(label, bytes);
 
+  // Past the first record, which Blood leaves to TypeScript when it is odd.
+  for (const s of ["\u00a0", "\u3000", "\ufeff", "\u0085", "\u200b"]) {
+    const name = "space " + s.codePointAt(0).toString(16);
+    const start = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n";
+    structure(name + " by a code", encode(start + s + "0" + s + "\nENDSEC\n0\nEOF\n"));
+    structure(name + " by a value", encode(start + "0\n" + s + "ENDSEC" + s + "\n0\nEOF\n"));
+    structure(name + " by the end", encode(start + "0\nENDSEC\n0\nEOF" + s + "\n"));
+  }
+
   const many = Array.from(
     { length: 10012 },
     (_, i) => "0\nLINE\n5\n" + (i + 1).toString(16) + "\n8\nMissing\n",

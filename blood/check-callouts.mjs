@@ -128,6 +128,14 @@ try {
       { to: [1e26, 0] },
     ].map((v, i) => ({ ...leader, ...v, id: "bad-" + i })),
   ]);
+  compare("wide spaces", file, [
+    { ...leader, text: "\u3000" },
+    { ...leader, id: "two", text: ["\u3000", "\u3000"] },
+    { ...leader, id: "spaces", text: "  " },
+    { ...leader, id: "vertical", style: "VERT", text: "\u3000" },
+    { ...leader, id: "edge", style: "N\u3000" },
+    { ...leader, id: "blank", style: "\u3000" },
+  ]);
   const blocked = createDrawing({ units: "in" });
   blocked.leaderStyle(style);
   blocked.text([-0.1, -0.04], "BOX", { height: 0.1 });
@@ -183,6 +191,7 @@ try {
       { ...leader, style: "notes" },
       { ...leader, id: "bad", style: "missing", view },
       { ...leader, id: "height", style: "notes", view, textHeight: 0.5 },
+      { ...leader, id: "wide", style: "\u3000", view },
     ],
     { ratio: 120, standard },
   );
@@ -198,7 +207,11 @@ try {
       { ...label, id: "turn", turn: "either" },
       { ...label, id: "missing", textStyle: "MISSING" },
       { ...label, id: "empty", text: "" },
+      { ...label, id: "wide", text: "\u3000" },
+      { ...label, id: "wides", text: ["\u3000", "\u00a0"] },
+      { ...label, id: "feed", text: "a\nb" },
     ]);
+    compare("label with a tab", file, [{ ...label, text: "A\tB" }]);
     compare("rotated", file, [{ ...label, rotation: 30 }]);
     compare("shorter", file, [{ ...leader, style: "LONG", reachInches: 0.4 }]);
     compare("no room", file, [{ ...leader, style: "LONG", landing: 0.5, reachInches: 0.4 }]);
