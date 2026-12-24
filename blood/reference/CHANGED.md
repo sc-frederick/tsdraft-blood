@@ -89,3 +89,19 @@ say what makes the new output right.
 - Runs `rewrite-scope` 96 97 98: The refusal is now readDWG's and readDXF's text, in src/read
 - Runs `cli-shows` 32 33: The refusal is now readDWG's and readDXF's text, in src/read
 - Runs `import-dwg` 314: The command reads at most 16 MiB of a file and says so. readDWG has no such limit
+- Runs `render-command` 0 3 20: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-review` 0 1 2 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `command` 13 14 15 25 26 27 46 48 54 55: Help and usage of render --json and of docs with any page, which npm does not have
+- Runs `mcp-native` 0 2 4: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-edit` 0 1 2 3 6 7 8 9 10 11 14 15 16 17 18 19: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-media-ready` 0 1 2 3 4 5 6: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-render-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-program` 0 1 11: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `cli-given` 0 1 2 3 4 5 6 7 8 9 10 11 12 15 16 17 18 19 20 21 22: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `edit-module` 0 1 2: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-png` 0 1 2 3 4 5: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `dev-command` 0 1 2 3 4: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `project-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `render-project` 0 1 2 7 8 9 10 11 12 13 14 15: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
+- Runs `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour

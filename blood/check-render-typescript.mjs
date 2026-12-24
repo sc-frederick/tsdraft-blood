@@ -214,7 +214,7 @@ function dataInputs() {
     ["sample.json", "--input", "module"],
     ["sample.dwg", "--input", "edit-module"],
   ]) {
-    const result = invoke(true, ["render", ...args, "--check"]);
+    const result = invoke(true, ["render", "--json", ...args, "--check"]);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /--check/);
     assert.equal(existsSync(marker), false);
