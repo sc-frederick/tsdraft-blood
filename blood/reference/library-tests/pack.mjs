@@ -4,6 +4,7 @@
 // in data/library/values/ID.json, or ID.txt for a text the engine writes.
 import { createHash } from "node:crypto";
 import { input, save } from "../save.mjs";
+import { byHand } from "./files.mjs";
 
 const kept = new Set();
 
@@ -52,6 +53,7 @@ export function pack(file, recording) {
   });
 
   tests.forEach((t, i) => {
+    if (byHand[file]?.some((title) => t.test.startsWith(title))) return;
     const name = `library/${file}/${String(i + 1).padStart(2, "0")}.json`;
     input(name, json({ test: t.test, steps: t.steps.map(step) }));
   });
