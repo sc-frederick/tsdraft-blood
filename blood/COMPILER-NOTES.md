@@ -178,6 +178,19 @@ the command reads them several times.
 - Numbers in a tuple or a list of tuples kept in a local have no type until one is written:
   `let p: (f64, f64) = (0.0, 0.0)`. As an argument they take the parameter's.
 - Labels at a call fill only a last parameter that is a struct. `f(b: 1)` for a plain parameter `b` is refused.
+- A plain `false` for a label that takes `Option<bool>` is refused as `type_mismatch` alone when the call is a method's.
+  The same call of a plain function says ``expected `std.Option<bool>`, found `bool` ``. `tsdraft` adds what to write.
+
+  ```blood
+  pub struct O { pub off: Option<bool> = .None }
+  pub struct D { pub n: u64 = 0 }
+  pub fn D.layer(mut d: D, name: str, o: O = O {}) { d.n += 1 }
+  fn go() { let d = D {}; d.layer("A", off: false) }
+  ```
+
+- No option can tell a plain `false` from nothing. A field of a generic type with a default from a function comes close:
+  `struct O<A: Flag + Discard = Unsaid> { off: A = left_out() }` works for `layer("A", off: false)` and `layer("A", color: 4)`.
+  Then `layer("A")` is refused, because a parameter's own default gives `A` no type.
 - `std.dbg_site()` as a parameter's default is the place of the call, as a number. Only `std.dbg` turns it into a file and
   line, on stderr, and only in a build with `--dev` or `--symbols`. It has no column.
 

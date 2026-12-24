@@ -135,19 +135,27 @@ Defines a layer, or changes one. `wall` and `WALL` are one layer, as in CAD, and
 spelling. To a standard, `name` is a layer of the standard, and only `off`, `frozen` and `locked`
 can be given.
 
-A call without options changes nothing. A call with any option keeps the color, linetype and lineweight it
-leaves out, and says all of `off`, `frozen`, `locked` and `plot`: those left out get their defaults. To
-add a color to a layer that is off, give both: `d.layer("SURVEY", color: 4, off: true)`.
+A later call changes only what it gives, so `d.layer("SURVEY", color: 4)` leaves a layer that is off as it is.
+
+`off`, `frozen`, `locked` and `plot` take `.Some(true)` or `.Some(false)`. To hide a layer and show it again:
+
+```blood
+d.layer("SURVEY", color: 3, off: .Some(true))
+d.layer("SURVEY", off: .Some(false))
+```
+
+A plain `off: false` is a compile error, `type_mismatch`. Blood can't tell a plain `false` from an option that was
+left out.
 
 | Option | Meaning |
 | --- | --- |
 | `color` | 1 to 255 in CAD's color index. |
 | `linetype` | Defaults to `"Continuous"`. R2018 only. |
 | `lineweight` | In millimeters. Defaults to `LINEWEIGHT_DEFAULT`, which is 0.25 mm. R2018 only. |
-| `off` | True to hide the layer, false to show it again. R2018 only. |
+| `off` | `.Some(true)` hides the layer and `.Some(false)` shows it again. R2018 only. |
 | `frozen` | Hides it and leaves it out of regeneration. Layer `0` can't be. R2018 only. |
 | `locked` | Keeps its entities from being edited in CAD. R2018 only. |
-| `plot` | False for a layer that doesn't plot. R2018 only. |
+| `plot` | `.Some(false)` for a layer that doesn't plot. R2018 only. |
 
 ## d.on(name) { d => ... }
 
@@ -752,7 +760,7 @@ d.table(style: "SCHEDULE", at: (1.0, 6.0), columns: [1.0, 1.0],
 | `header` | The header row's texts. |
 | `header_cells` | The header row as cells. |
 | `header_height` | Its least height. |
-| `row_heights` | The least height of each row, or 0.0 for as tall as its cells need. |
+| `row_heights` | The least height of each row, or `FIT_HEIGHT` for as tall as its cells need. |
 | `rotation` | In degrees counterclockwise. |
 | `id` | As every entity takes it. |
 
@@ -779,7 +787,7 @@ standard, `drawing_area`. A layout is defined once, and not inside a block or an
 ```blood
 d.layout("A-101", paper: "ARCH D") { d, sheet =>
     d.rect((0.5, 0.5), sheet.width - 1.0, sheet.height - 1.0)
-    d.on("VIEWPORTS", plot: false) { d => d.viewport((1.0, 1.0), 20.0, 20.0, center: (30.0, 20.0), ratio: 48.0) }
+    d.on("VIEWPORTS", plot: .Some(false)) { d => d.viewport((1.0, 1.0), 20.0, 20.0, center: (30.0, 20.0), ratio: 48.0) }
 }
 ```
 

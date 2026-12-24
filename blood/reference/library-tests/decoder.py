@@ -132,20 +132,19 @@ for name in OPTIONS:
         keys.append("bulges")
         lines.append(("bulges", "o.bulges = replay_numbers(v)?"))
         taken.add("bulges")
-    if "bare" in held:
-        # A call without options leaves the states as they are.
-        lines.append(("", "o.bare = n.len() == 0"))
-        taken.add("bare")
     required = []
     for f, t, default in found:
         if default is None:
             required.append((f, camel(f), t))
         if f in taken:
             continue
-        if t not in READERS:
+        # `Option<bool>` is an option whose false isn't the same as nothing.
+        kind = re.sub(r"^Option<(\w+)>$", r"\1", t)
+        if kind not in READERS:
             raise SystemExit(f"{name}.{f}: {t}")
         keys.append(camel(f))
-        lines.append((camel(f), f"o.{f} = {READERS[t]}(v)?"))
+        value = f"{READERS[kind]}(v)?"
+        lines.append((camel(f), f"o.{f} = " + (value if kind == t else f".Some({value})")))
     text = [f"priv fn replay_{snake(name)}(mut d: DrawingBuilder, n: std.json.DocNode, leave: [str]) -> {name} fails {{ Untyped }} {{"]
     text.append("    replay_known_but(n,[" + ",".join(f'"{k}"' for k in keys) + "],leave)?")
     for f, key, _ in required:

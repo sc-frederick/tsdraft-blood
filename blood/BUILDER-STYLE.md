@@ -26,7 +26,8 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 
 - **A point is a tuple**, `(x, y)`, typed `(f64, f64)`. Its parts are `p.0` and `p.1`.
 - **Options are labels** after the positional arguments. Values are plain: `color: 3`, `rgb: (128, 128, 128)`,
-  `lineweight: 0.35`, `align: "center"`. No `.Some(...)` and no struct names. Names are TypeScript's in snake case.
+  `lineweight: 0.35`, `align: "center"`. No struct names. Names are TypeScript's in snake case. Only a layer's `off`,
+  `frozen`, `locked` and `plot` need `.Some(true)` or `.Some(false)`.
 - **No `?` on a drawing call.** The first refused call stays in the drawing with its message, rule and place, later calls
   do nothing, and `build()` or `into_model()` fails with it. `d.problem()` returns it earlier. Calls that return a
   value of their own, such as `ModelStandard.define(...)?` and `bulge_through(...)?`, still need `?`.
@@ -42,6 +43,8 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | `createDrawing({ standard, units })` | `standard.drawing(units: "ft")`, from `ModelStandard.named("tsdraft/standard.json")?` or `.define(json)?` |
 | `color: [128, 0, 0]`, `"ByBlock"` | `rgb: (128, 0, 0)`, `color: BY_BLOCK` |
 | `lineweight: "Default"` | `lineweight: LINEWEIGHT_DEFAULT` |
+| `layer("A", { off: false })` | `layer("A", off: .Some(false))`. A state left out stays as it was |
+| `rowHeights: [0.5, null]` | `row_heights: [0.5, FIT_HEIGHT]` |
 | `leader(["A", "B"], { to: [p, q] })` | `leader("A\nB", to_all: [p, q])`. One point is `to: p`, paths are `shafts: [[...]]` |
 | `leader({ block, attributes }, ...)` | `leader_block("TAG", attributes: [("NO", "3")], ...)` |
 | `insert(name, at, { scale: [2, 1] })` | `insert(name, at, scale_xy: (2.0, 1.0))` |
