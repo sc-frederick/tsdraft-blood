@@ -1,0 +1,542 @@
+// The calls about figures for library-calls.blood: handles, dimensions, leaders, layouts, blocks,
+// images, fills, curves and polylines.
+namespace tsdraft
+
+priv fn figure_given(args: std.json.DocNode, i: u64) -> bool {
+    let n = args.at(i) ?? return false
+    let mark = replay_mark(n)
+    mark != "undefined" && mark != "function"
+}
+
+/// The arguments under these names, with those left out left out.
+priv fn figure_ask(args: std.json.DocNode, names: [str]) -> DxJson {
+    let o = DxJson {}
+    for i in 0..names.len() {
+        if !names[i].is_empty() && figure_given(args,i) { o.put(names[i],replay_plain(replay_item(args,i))) }
+    }
+    move o
+}
+
+priv fn figure_dimension(args: std.json.DocNode, op: str, names: [str]) -> str fails { Untyped, DrawingError } {
+    let o = figure_ask(args,names)
+    o.text("op",op)
+    let doc = replay_parse(o.json())?
+    dim_command(doc.root())?
+}
+
+priv fn figure_leader(args: std.json.DocNode, op: str, names: [str]) -> str fails { Untyped, DrawingError } {
+    let o = figure_ask(args,names)
+    o.text("op",op)
+    let doc = replay_parse(o.json())?
+    la_command(doc.root())?
+}
+
+priv fn figure_media(op: u8, value: str) -> str fails { Untyped, DrawingError } {
+    let doc = replay_parse(value)?
+    media_record(op,doc.root())?
+}
+
+/// The record of a drawing's list that a name finds.
+priv fn figure_find(args: std.json.DocNode, op: u8, key: str) -> str fails { Untyped, DrawingError } {
+    let drawing = replay_given(args,0)?
+    let o = DxJson {}
+    o.text("name",replay_str(replay_given(args,1)?)?)
+    let names: Vec<str> = []
+    let records: Vec<str> = []
+    if drawing.get(key) is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(record) {
+            names.push(std.json.encode(cad_str(record,"name")))
+            records.push(replay_plain(record))
+        }
+    }
+    o.array("names",names)
+    let found = lya_operation(op,o.json())?
+    if found == "null" { return found }
+    let index = std.num.parse_u64(found) ?? fail drawing_error("No place in the list: $found")
+    records[index].clone()
+}
+
+/// A record without the fields the engine adds for its callers.
+priv fn figure_without(n: std.json.DocNode, names: [str]) -> str {
+    let o = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) { if !lint_has(names,f.key_str()) { o.put(f.key_str(),standard_raw(f.value)) } }
+    o.json()
+}
+
+priv fn figure_numbers(values: [f64]) -> str {
+    let out: Vec<str> = []
+    for value in values { out.push(model_number(value)) }
+    dx_array(out)
+}
+
+priv fn figure_reads(data: [u8], from: u64, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..count { out.push(curve_number(data,from+8*i)) }
+    move out
+}
+
+priv fn figure_put(mut b: std.bytes.Bytes, x: f64) { b.push_u64_le(x.to_bits()) }
+
+priv fn figure_put_point(mut b: std.bytes.Bytes, p: Point) { figure_put(mut b,p.x); figure_put(mut b,p.y) }
+
+priv fn figure_f64s(n: std.json.DocNode) -> Vec<f64> fails { Untyped } {
+    let out: Vec<f64> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(replay_f64(x)?) }
+    move out
+}
+
+priv fn figure_ellipse(args: std.json.DocNode, box: bool) -> Answer fails { Untyped, DrawingError } {
+    let start = if figure_given(args,3) { replay_f64(replay_item(args,3))? } else { 0.0 }
+    let whole = box && (!figure_given(args,3) || !figure_given(args,4))
+    let end = if box && !whole { replay_f64(replay_item(args,4))? } else { 0.0 }
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(if !box { 1u64 } else if whole { 2 } else { 3 })
+    figure_put_point(mut data,replay_point(replay_given(args,0)?)?)
+    figure_put_point(mut data,replay_point(replay_given(args,1)?)?)
+    figure_put(mut data,replay_f64(replay_given(args,2)?)?)
+    figure_put(mut data,start)
+    figure_put(mut data,end)
+    let out = [0u8;32]
+    let size = curves(data,mut out)
+    if size == 0 { return .Absent("the engine draws no such ellipse") }
+    .Json(figure_numbers(figure_reads(out,0,size.to_u64()/8)))
+}
+
+// The spline functions of the reference share one refusal.
+priv const FIGURE_SPLINE: str = "A B-spline needs a whole degree from 1 to 11, more control points than its degree, as many knots as its control points and its degree and one more, and a weight for each control point or none"
+
+/// Mode 4 is a point, 5 the box and 6 the clamped spline.
+priv fn figure_spline(mode: u8, degree: f64, knots: [f64], points: std.json.DocNode, weights: Option<std.json.DocNode>, at: f64) -> Answer fails { Untyped, DrawingError } {
+    let n = points.len()
+    let held: Option<Vec<f64>> = .None
+    if weights is .Some(w) { held = .Some(figure_f64s(w)?) }
+    let weighted = if held is .Some(w) { w.len() } else { n }
+    if !(degree >= 1.0 && degree <= 11.0) || degree.floor() != degree || n.to_f64() <= degree ||
+        knots.len() != n+degree.to_u64()+1 || weighted != n { fail drawing_error(FIGURE_SPLINE) }
+    let d = degree.to_u64()
+    let first: u64 = 0
+    let count = n
+    if mode == 4 {
+        first = figure_span(d,knots,n,at)
+        count = d+1
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_byte(mode)
+    data.push_byte(d.to_u8())
+    for _ in 0..6 { data.push_byte(0) }
+    figure_put(mut data,at)
+    for i in 0..count+d+1 { figure_put(mut data,knots[first+i]) }
+    for i in first..first+count {
+        figure_put_point(mut data,replay_point(points.at(i) ?? points)?)
+        figure_put(mut data,if held is .Some(w) { w[i] } else { 1.0 })
+    }
+    let out = std.bytes.Bytes.zeroed(data.len()+64)
+    let size = curves(data,mut out.slice_mut(0,data.len()+64)).to_u64()
+    if size == 0 { return .Absent("the engine draws no such spline") }
+    if mode != 6 { return .Json(if size == 1 { "null" } else { figure_numbers(figure_reads(out,0,size/8)) }) }
+    let poles = (size-8*(d+1))/32
+    let offset = 8*(poles+d+1)
+    let o = DxJson {}
+    o.num("degree",degree)
+    o.put("knots",figure_numbers(figure_reads(out,0,poles+d+1)))
+    let list: Vec<str> = []
+    let own: Vec<f64> = []
+    for i in 0..poles {
+        list.push(figure_numbers(figure_reads(out,offset+24*i,2)))
+        own.push(curve_number(out,offset+24*i+16))
+    }
+    o.array("controlPoints",list)
+    if held.is_some() { o.put("weights",figure_numbers(own)) }
+    .Json(o.json())
+}
+
+// Where the poles that draw a parameter start.
+priv fn figure_span(degree: u64, knots: [f64], n: u64, u: f64) -> u64 {
+    if u >= knots[n] {
+        let k = n-1
+        while k > degree && knots[k] >= knots[n] { k -= 1 }
+        return k-degree
+    }
+    let lo = degree
+    let hi = n
+    while hi-lo > 1 {
+        let mid = (lo+hi)/2
+        if u < knots[mid] { hi = mid } else { lo = mid }
+    }
+    lo-degree
+}
+
+priv fn figure_spline_call(args: std.json.DocNode, mode: u8) -> Answer fails { Untyped, DrawingError } {
+    if mode == 6 {
+        let s = replay_given(args,0)?
+        return figure_spline(6,replay_f64(replay_need(s,"degree")?)?,figure_f64s(replay_need(s,"knots")?)?,replay_need(s,"controlPoints")?,s.get("weights"),0.0)?
+    }
+    let weights = if figure_given(args,3) { args.at(3) } else { Option<std.json.DocNode>.None }
+    let at = if figure_given(args,4) { replay_f64(replay_item(args,4))? } else { 0.0 }
+    figure_spline(mode,replay_f64(replay_given(args,0)?)?,figure_f64s(replay_given(args,1)?)?,replay_given(args,2)?,weights,at)?
+}
+
+priv fn figure_fit(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let points = replay_given(args,0)?
+    let spacing = replay_str(replay_given(args,1)?)?
+    let closed = figure_given(args,4) && replay_bool(replay_item(args,4))?
+    let data = std.bytes.Bytes.new()
+    for b in [7u8,if spacing == "chord" { 0 } else if spacing == "square-root" { 1 } else { 2 },if closed { 1 } else { 0 },0,0,0,0,0] { data.push_byte(b) }
+    for i in 2..4 {
+        figure_put_point(mut data,if !closed && figure_given(args,i) { replay_point(replay_item(args,i))? } else { xy(0.0,0.0) })
+    }
+    let it = points.elems()
+    while it.next(points) is .Some(p) { figure_put_point(mut data,replay_point(p)?) }
+    let count = points.len()+2+(if closed { 1u64 } else { 0u64 })
+    let offset = 8*(count+4)
+    let size = offset+16*(count+(if closed { 1u64 } else { 0u64 }))
+    let out = std.bytes.Bytes.zeroed(size)
+    if curves(data,mut out.slice_mut(0,size)).to_u64() != size { return .Absent("the engine fits no such spline") }
+    let o = DxJson {}
+    o.put("knots",figure_numbers(figure_reads(out,0,count+4)))
+    let list: Vec<str> = []
+    for i in 0..count { list.push(figure_numbers(figure_reads(out,offset+16*i,2))) }
+    o.array("controlPoints",list)
+    if closed { o.put("tangent",figure_numbers(figure_reads(out,size-16,2))) }
+    .Json(o.json())
+}
+
+priv fn figure_bulge(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(2)
+    for i in 0..3 { figure_put_point(mut data,replay_point(replay_given(args,i)?)?) }
+    let out = [0u8;8]
+    let size = geometry(data,mut out)
+    if size == 0 { fail drawing_error("The engine takes no such points") }
+    if size == 1 {
+        fail drawing_error(if out[0] == 1 { "An arc through three points needs three different points" }
+            else { "No arc passes through three points on one line, the middle one not between the others" })
+    }
+    model_number(curve_number(out,0))
+}
+
+priv fn figure_polyline_box(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let e = replay_given(args,0)?
+    let points = replay_need(e,"points")?
+    if points.len() == 0 { return .Json("null") }
+    let closed = cad_bool(e,"closed")
+    let sides = points.len()-(if closed { 0u64 } else { 1u64 })
+    let constant = cad_round(cad_num(e,"width"))
+    let bulges = cad_field(e,"bulges")
+    let widths = cad_field(e,"widths")
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(if closed { 1 } else { 0 })
+    for i in 0..points.len() {
+        let p = replay_point(points.at(i) ?? points)?
+        figure_put_point(mut data,p)
+        figure_put_point(mut data,xy(cad_round(p.x),cad_round(p.y)))
+        figure_put(mut data,if i < sides && bulges.is_array() && bulges.len() == sides { cad_round(cad_at(bulges,i)) } else { 0.0 })
+        let pair = if i < sides && widths.is_array() && widths.len() == sides { widths.at(i) } else { Option<std.json.DocNode>.None }
+        if pair is .Some(w) && w.is_array() { figure_put_point(mut data,xy(cad_round(cad_at(w,0)),cad_round(cad_at(w,1)))) }
+        else { figure_put_point(mut data,if i < sides { xy(constant,constant) } else { xy(0.0,0.0) }) }
+    }
+    let out = [0u8;32]
+    if geometry(data,mut out) == 0 { return .Absent("the engine bounds no such polyline") }
+    .Json(figure_numbers(figure_reads(out,0,4)))
+}
+
+priv fn figure_transform(args: std.json.DocNode, op: u8) -> str fails { Untyped, DrawingError } {
+    let values = std.bytes.Bytes.new()
+    for i in 0..4 { figure_put_point(mut values,replay_point(replay_given(args,i)?)?) }
+    let out = [0u8;16]
+    if media_numeric(op,values,mut out) != 16 { fail drawing_error("The engine takes no such page") }
+    figure_numbers(figure_reads(out,0,2))
+}
+
+priv fn figure_place_attribute(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let definition = replay_given(args,0)?
+    let insert = replay_given(args,2)?
+    let tag = cad_str(definition,"tag")
+    let paragraph = cad_str(definition,"kind") == "paragraph"
+    let style = figure_given(args,1)
+    let o = DxJson {}
+    for (key,from) in [("at","at"),("scale","scale"),("rotation","rotation")] {
+        if insert.get(from) is .Some(v) { o.put(key,standard_raw(v)) }
+    }
+    if insert.get("scale").is_none() { o.put("scale","[1,1]") }
+    if insert.get("rotation").is_none() { o.put("rotation","0") }
+    o.put("point",rp_raw(definition,"at"))
+    o.put("height",rp_raw(definition,"height"))
+    o.put("angle",rp_raw(definition,"rotation"))
+    o.put("base",if figure_given(args,3) { standard_raw(replay_item(args,3)) } else { "[0,0]" })
+    o.flag("paragraph",paragraph)
+    o.num("factor",if paragraph || !style { 1.0 } else { cad_num(replay_item(args,1),"widthFactor",1.0) })
+    o.num("slant",if paragraph || !style { 0.0 } else { cad_num(replay_item(args,1),"obliqueAngle") })
+    if paragraph && definition.get("width") is .Some(w) { o.put("width",standard_raw(w)) }
+    let placed = replay_parse(lya_operation(14,o.json())?)?
+    let g = placed.root()
+    let value = cad_field(insert,"attributes").get(tag) ?? definition.get("value") ?? args
+    let r = DxJson {}
+    r.text("tag",tag)
+    if !value.is_array() { r.put("value",standard_raw(value)) }
+    if definition.get("layer") is .Some(v) { r.put("layer",standard_raw(v)) }
+    for key in ["at","mirrored","height","rotation","widthFactor","obliqueAngle"] {
+        if g.get(key) is .Some(v) { r.put(key,standard_raw(v)) }
+    }
+    r.put("definition",replay_plain(definition))
+    if paragraph {
+        let own = cad_field(g,"paragraph")
+        let p = DxJson {}
+        if own.get("width") is .Some(w) && !w.is_null() { p.put("width",standard_raw(w)) }
+        p.text("value","${cad_str(own,"prefix")}${value.as_str() ?? ""}")
+        p.put("uneven",rp_raw(own,"uneven"))
+        r.put("paragraph",p.json())
+    }
+    r.json()
+}
+
+priv const FIGURE_ATTRIBUTE: [str; 11] = ["layer","style","width","align","valign","lineSpacing","lineSpacingStyle","at","height","rotation","value"]
+
+priv fn figure_attribute_paragraph(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let placed = replay_given(args,0)?
+    let paragraph = placed.get("paragraph") ?? return "null"
+    let definition = cad_field(placed,"definition")
+    let width = paragraph.get("width")
+    let own: u64 = 0
+    for i in 0..7 { if definition.get(FIGURE_ATTRIBUTE[i]).is_some() { own |= 1u64<<i } }
+    let order = replay_parse(lya_operation(16,"{\"paragraph\":true,\"own\":$own,\"width\":${width.is_some()}}")?)?
+    let o = DxJson {}
+    o.text("kind","paragraph")
+    let list = order.root()
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let i = item.as_u64() ?? 0
+        let key = FIGURE_ATTRIBUTE[i]
+        let v = if key == "width" { width } else if key == "value" { paragraph.get(key) } else if i < 7 { definition.get(key) } else { placed.get(key) }
+        if v is .Some(x) { o.put(key,replay_plain(x)) }
+    }
+    o.json()
+}
+
+priv fn figure_text_start(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let definition = replay_given(args,0)?
+    let style = figure_given(args,1)
+    let o = DxJson {}
+    for key in ["at","height","rotation"] {
+        let own = if figure_given(args,2) { replay_item(args,2).get(key) } else { Option<std.json.DocNode>.None }
+        o.put(key,if own is .Some(v) { standard_raw(v) } else { rp_raw(definition,key) })
+    }
+    o.text("valign",cad_str(definition,"valign","top"))
+    o.text("font",if style { cad_str(replay_item(args,1),"font","txt.shx") } else { "txt.shx" })
+    lya_operation(15,o.json())?
+}
+
+priv fn figure_view(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let view = replay_given(args,0)?
+    let o = DxJson {}
+    o.text("paper",replay_str(replay_given(args,1)?)?)
+    o.text("units",replay_str(replay_given(args,2)?)?)
+    for key in ["corner","width","height","center","ratio","twist","frozenLayers"] {
+        if view.get(key) is .Some(v) { o.put(key,standard_raw(v)) }
+    }
+    figure_checked(lya_operation(13,o.json())?)?
+}
+
+// These answers carry a refusal in a field.
+priv fn figure_checked(answer: str) -> str fails { Untyped, DrawingError } {
+    if answer.starts_with("{\"problem\":") {
+        let doc = replay_parse(answer)?
+        fail drawing_error(cad_str(doc.root(),"problem"))
+    }
+    answer.clone()
+}
+
+priv fn figure_from_paper(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let view = replay_given(args,2)?
+    let o = DxJson {}
+    o.put("length",standard_raw(replay_given(args,0)?))
+    o.put("paper",standard_raw(replay_given(args,1)?))
+    if view.get("ratio") is .Some(v) { o.put("ratio",standard_raw(v)) }
+    if view.get("units") is .Some(v) { o.put("units",standard_raw(v)) }
+    figure_checked(lya_operation(12,o.json())?)?
+}
+
+priv fn figure_pair(args: std.json.DocNode) -> str fails { Untyped } {
+    let o = DxJson {}
+    o.text("name",replay_str(replay_given(args,0)?)?)
+    o.text("tag",replay_str(replay_given(args,1)?)?)
+    o.json()
+}
+
+priv fn figure_hash(args: std.json.DocNode) -> Vec<u8> fails { Untyped } {
+    let given = replay_given(args,0)?
+    if given.as_str() is .Some(s) { return std.bytes.of_str(s) }
+    replay_bytes(given)?
+}
+
+priv fn figure_raster(info: RasterInfo) -> str {
+    let o = DxJson {}
+    o.text("kind",if info.jpeg { "jpeg" } else { "png" })
+    o.num("width",info.width.to_f64())
+    o.num("height",info.height.to_f64())
+    if info.jpeg {
+        o.num("components",info.components.to_f64())
+        o.flag("inverted",info.inverted)
+        return o.json()
+    }
+    o.num("depth",info.depth.to_f64())
+    o.num("color",info.color.to_f64())
+    o.flag("interlaced",info.interlaced)
+    for (key,data) in [("data",info.data.view_of()),("palette",info.palette.view_of()),("transparency",info.transparency.view_of())] {
+        if data.len() > 0 || key == "data" { o.put(key,figure_bytes(data)) }
+    }
+    o.json()
+}
+
+priv fn replay_figure_answer(name: str, args: std.json.DocNode) -> Option<Answer> fails { Untyped, DrawingError } {
+    .Some(match name {
+        "idHandle" | "handles.idHandle" => {
+            let id = replay_str(replay_given(args,0)?)?
+            let problem = rule_id(id)
+            if name == "idHandle" && !problem.is_empty() { fail drawing_error(problem) }
+            Answer.Text(cad_hash("",id))
+        }
+        "layers.layerKey" => .Text(author_key(replay_str(replay_given(args,0)?)?)),
+        "layers.layoutNameKey" => .Text(author_fold(replay_str(replay_given(args,0)?)?,AUTHOR_LAYOUT_FOLDS)),
+        "layers.layerAuditKey" => {
+            let log = LintLog { diagnostics: [] }
+            .Text(rule_name(replay_str(replay_given(args,0)?)?,mut log).audit.clone())
+        }
+        "blockHandle" => .Json(lya_operation(2,replay_str(replay_given(args,0)?)?)?),
+        "attributesEndHandle" => .Json(lya_operation(3,replay_str(replay_given(args,0)?)?)?),
+        "layoutHandles" => .Json(lya_operation(4,replay_str(replay_given(args,0)?)?)?),
+        "attributeDefinitionHandle" => .Json(lya_operation(5,figure_pair(args)?)?),
+        "attributeHandle" => .Json(lya_operation(6,figure_pair(args)?)?),
+        "blocks.insertAttributeHandle" => .Text(cad_attribute_handle("attrib:",replay_str(replay_given(args,0)?)?,replay_str(replay_given(args,1)?)?)),
+        "findXref" => .Json(figure_find(args,8,"xrefs")?),
+        "layouts.findLayout" => .Json(figure_find(args,9,"layouts")?),
+        "placeAttribute" | "blocks.placeAttribute" => .Json(figure_place_attribute(args)?),
+        "attributeParagraph" => .Json(figure_attribute_paragraph(args)?),
+        "blocks.attributeTextStart" => .Json(figure_text_start(args)?),
+        "viewportView" => .Json(figure_view(args)?),
+        "fromPaper" => .Json(figure_from_paper(args)?),
+        "sweep" => .Json(model_number(author_turn(replay_f64(replay_given(args,1)?)?-replay_f64(replay_given(args,0)?)?))),
+        "drawing.isFitSpline" => .Yes(replay_given(args,0)?.get("fitPoints").is_some()),
+        "format.written" => .Json(model_number(cad_round(replay_f64(replay_given(args,0)?)?))),
+        "format.writtenAngle" => {
+            let x = cad_round(replay_f64(replay_given(args,0)?)?)
+            .Json(model_number(if x >= 360.0 { x-360.0 } else { x }))
+        }
+        "sha256.sha256" | "sha256.sha256Text" => .Text(std.enc.hex_str_in(std.crypto.sha256(figure_hash(args)?),.Lower)),
+        "curves.ellipsePoint" => figure_ellipse(args,false)?,
+        "curves.ellipseBox" => figure_ellipse(args,true)?,
+        "curves.splinePoint" => figure_spline_call(args,4)?,
+        "curves.splineBox" => figure_spline_call(args,5)?,
+        "curves.clamped" => figure_spline_call(args,6)?,
+        "curves.fitSpline" => figure_fit(args)?,
+        "bulgeThrough" => .Json(figure_bulge(args)?),
+        "polylineBox" => figure_polyline_box(args)?,
+        "toPage" => .Json(figure_transform(args,3)?),
+        "fromPage" => .Json(figure_transform(args,4)?),
+        "tintColor" => {
+            let rgb = replay_given(args,0)?
+            .Json(figure_numbers(cad_tint([cad_at(rgb,0),cad_at(rgb,1),cad_at(rgb,2)],replay_f64(replay_given(args,1)?)?)))
+        }
+        "underlayColor" => {
+            let rgb = replay_given(args,0)?
+            let look = replay_given(args,1)?
+            .Json(figure_numbers(media_adjust([cad_at(rgb,0),cad_at(rgb,1),cad_at(rgb,2)],cad_num(look,"fade"),cad_num(look,"contrast"),cad_bool(look,"monochrome"))))
+        }
+        "underlayVectors" => .Json(figure_media(31,replay_plain(replay_given(args,0)?))?),
+        "underlayDefinitions" => .Json(figure_media(23,replay_plain(replay_given(args,0)?))?),
+        "arrowheadHandles" => .Json(figure_dimension(args,"arrow",["arrowhead"])?),
+        "dimensionStyleHandle" => .Json(figure_dimension(args,"style",["name"])?),
+        "dimensionPictureHandles" => .Json(figure_dimension(args,"handles",["place"])?),
+        "dimensionPicture" => .Json(figure_dimension(args,"picture",["dimension","style","font"])?),
+        "dimensions.angleNumber" => .Json(figure_dimension(args,"angle",["radians","style"])?),
+        "leaderPicture" => {
+            let made = replay_parse(figure_leader(args,"picture",["leader","style","font"])?)?
+            .Json(figure_without(made.root(),["_split","_links"]))
+        }
+        "rasterSize" => {
+            let bytes = replay_bytes(replay_given(args,0)?)?
+            if raster_info(bytes,false) is .Some(info) { Answer.Json("[${info.width},${info.height}]") } else { Answer.Json("null") }
+        }
+        "raster.rasterInfo" => {
+            let bytes = replay_bytes(replay_given(args,0)?)?
+            if raster_info(bytes) is .Some(info) { Answer.Json(figure_raster(info)) } else { Answer.Json("null") }
+        }
+        "raster.pngPixels" => figure_pixels(args)?,
+        "raster.inflate" => figure_inflate(args)?,
+        "raster.withoutExif" => .Data(raster_without_exif(replay_bytes(replay_given(args,0)?)?).into_vec()),
+        "raster.base64" => .Text(std.enc.base64_str(replay_bytes(replay_given(args,0)?)?,.Standard)),
+        "raster.storedPng" => {
+            let samples = replay_bytes(replay_given(args,3)?)?
+            .Data(stored_png(replay_u64(replay_given(args,0)?)?,replay_u64(replay_given(args,1)?)?,replay_u64(replay_given(args,2)?)?,samples).into_vec())
+        }
+        "parseShx" => .Json(shx_json(replay_bytes(replay_given(args,0)?)?)?),
+        "hatchPatternOf" => {
+            let found = def_hatch(std.bytes.of_str(replay_plain(replay_given(args,0)?)))?
+            .Json(if found == DEF_MISSING { "null" } else { found })
+        }
+        "papers.paperInfo" => .Json(figure_paper(replay_str(replay_given(args,0)?)?)),
+        "paragraphs.paragraphDirection" => {
+            let d = cad_turn(replay_f64(replay_given(args,0)?)?)
+            .Json(figure_numbers([d.x,d.y]))
+        }
+        "paragraphs.paragraphTurn" => .Json(model_number(paragraph_turn(replay_f64(replay_given(args,0)?)?))),
+        _ => return .None
+    })
+}
+
+priv fn paragraph_turn(degrees: f64) -> f64 {
+    let turned = cad_round(author_turn(degrees))
+    if turned == 360.0 { 0.0 } else { turned }
+}
+
+priv fn figure_paper(name: str) -> str {
+    if rule_paper(name).0.is_empty() { return "null" }
+    let p = cad_paper(name) ?? return "null"
+    let units = if p.inches { "in" } else { "mm" }
+    let (w,h) = if p.rotated { (p.height,p.width) } else { (p.width,p.height) }
+    let o = DxJson {}
+    o.text("media",p.media)
+    o.text("units",units)
+    o.num("width",p.width)
+    o.num("height",p.height)
+    o.put("medium","{\"width\":${model_number(w)},\"height\":${model_number(h)},\"rotation\":${if p.rotated { "1" } else { "0" }}}")
+    o.put("printable",figure_numbers([0.0,0.0,p.width,p.height]))
+    o.json()
+}
+
+priv fn figure_part(n: std.json.DocNode, key: str) -> std.bytes.Bytes fails { Untyped } {
+    let v = n.get(key) ?? return std.bytes.Bytes.new()
+    if replay_mark(v) == "undefined" { return std.bytes.Bytes.new() }
+    std.bytes.Bytes.from_vec(replay_bytes(v)?)
+}
+
+priv fn figure_pixels(args: std.json.DocNode) -> Answer fails { Untyped } {
+    let n = replay_given(args,0)?
+    if cad_str(n,"kind") != "png" { fail Untyped { why:"a picture that is no PNG" } }
+    let color = replay_u64(replay_need(n,"color")?)?
+    let info = RasterInfo { width:replay_u64(replay_need(n,"width")?)?,height:replay_u64(replay_need(n,"height")?)?,
+        depth:replay_u64(replay_need(n,"depth")?)?,color,interlaced:cad_bool(n,"interlaced"),
+        components:if color == 2 { 3 } else if color == 4 { 2 } else if color == 6 { 4 } else { 1 },
+        data:figure_part(n,"data")?,palette:figure_part(n,"palette")?,transparency:figure_part(n,"transparency")? }
+    info.alpha = color >= 4 || info.transparency.len() > 0
+    let pixels = png_pixels(info) ?? return .Json("null")
+    let o = DxJson {}
+    o.num("width",pixels.width.to_f64())
+    o.num("height",pixels.height.to_f64())
+    o.num("channels",pixels.channels.to_f64())
+    o.put("samples",figure_bytes(pixels.samples))
+    .Json(o.json())
+}
+
+priv fn figure_bytes(data: [u8]) -> str { "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(data,.Standard)}\"}" }
+
+priv fn figure_inflate(args: std.json.DocNode) -> Answer fails { Untyped } {
+    let data = replay_bytes(replay_given(args,0)?)?
+    let options = std.compress.deflate.Options { max_out: replay_u64(replay_given(args,1)?)? }
+    let raw: Vec<u8> = []
+    if (try std.compress.deflate.inflate_zlib_consumed_into(data,options,mut raw)).is_err() { return .Json("null") }
+    .Data(move raw)
+}
