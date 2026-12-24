@@ -7,31 +7,27 @@ For a standalone PNG or JPEG, use [an image](images.md).
 
 ## Drawing one
 
-`d.underlay(path, at, options)` places the lower-left corner of a PDF page at `at`. Here page 2
+`d.underlay(path, at, ...)` places the lower-left corner of a PDF page at `at`. Here page 2
 of the architect's plan starts at the origin with a 50% fade.
-`pdfPageSize` reads the page width and height in inches.
+`pdfinfo -f 2 -l 2 arch/A-101.pdf` prints the page's width and height in points, 72 to an inch.
 
-```ts
-import { readFileSync } from "node:fs";
-import { createDrawing, pdfPageSize } from "tsdraft";
-
-const pageSize = pdfPageSize(readFileSync("arch/A-101.pdf"), 2)!;
-const d = createDrawing({ units: "ft" });
-d.layer("X-ARCH", { color: 8 }, () => {
-  d.underlay("arch/A-101.pdf", [0, 0], { page: "2", pageSize, scale: 48, fade: 50 });
-});
+```blood
+let d = create_drawing(units: "ft")
+d.on("X-ARCH", color: 8) { d =>
+    d.underlay("arch/A-101.pdf", (0.0, 0.0), page: "2", page_size: (36.0, 24.0), scale: 48.0, fade: 50.0)
+}
 ```
 
 ### Set the insertion and scale
 
-| Argument   | Value                                                                                        |
-| ---------- | -------------------------------------------------------------------------------------------- |
-| `path`     | Relative to the drawing file. Use `/` or `\`. Writers store `\`. Absolute paths are refused. |
-| `at`       | Lower-left corner of the page                                                                |
-| `page`     | Page number as a string, starting at `"1"` (the default)                                     |
-| `pageSize` | Original page width and height in inches                                                     |
-| `scale`    | Drawing units per inch of the PDF. At 1, one inch covers one drawing unit.                   |
-| `rotation` | Degrees counterclockwise about the lower-left corner                                         |
+| Argument    | Value                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------- |
+| `path`      | Relative to the drawing file. Use `/` or `\`. Writers store `\`. Absolute paths are refused. |
+| `at`        | Lower-left corner of the page                                                                |
+| `page`      | Page number as a string, starting at `"1"` (the default)                                     |
+| `page_size` | Original page width and height in inches                                                     |
+| `scale`     | Drawing units per inch of the PDF. At 1, one inch covers one drawing unit.                   |
+| `rotation`  | Degrees counterclockwise about the lower-left corner                                         |
 
 An insert scales and rotates an underlay with the rest of the block. To check scale, compare a
 known length on the page with the same distance in drawing units.
@@ -50,7 +46,7 @@ stem.
 | Goal                                           | Option                                                                                 |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Show a rectangle or polygon                    | Set `clip` in drawing coordinates. Two corners define a rectangle aligned to the page. |
-| Hide the clipped part instead                  | `invertClip: true`                                                                     |
+| Hide the clipped part instead                  | `invert_clip: true`                                                                    |
 | Fade toward white                              | `fade` from 0 to 80, whole numbers                                                     |
 | Move lightness toward middle gray, keeping hue | `contrast` from 20 to 100. The default 100 leaves colors unchanged.                    |
 | Convert colors to grays of equal lightness     | `monochrome: true`                                                                     |
@@ -61,28 +57,24 @@ white background hides it.
 
 ### Hide the outline
 
-A frame follows the page or its clip in the underlay's layer, color and lineweight. Set
-`underlayFrame` once for the whole drawing.
+A frame follows the page or its clip in the underlay's layer, color and lineweight. Give
+`create_drawing` an `underlay_frame` once for the whole drawing.
 
 | Setting          | CAD screen | Plot, preview, SVG and PDF |
 | ---------------- | ---------- | -------------------------- |
-| `true` (default) | Visible    | Visible                    |
+| `"on"` (default) | Visible    | Visible                    |
 | `"screen"`       | Visible    | Hidden                     |
-| `false`          | Hidden     | Hidden                     |
+| `"off"`          | Hidden     | Hidden                     |
 
 ## Plotting
 
-Render the PDF page to a transparent PNG first. For example, use `pdftocairo`. Then pass the bytes
-to `toSVG` or `toPDF` in `underlays`, keyed by the exact path and page.
+Make a transparent PNG of the page and keep it beside the PDF, as `<file>.page<N>.png`. The
+commands that draw look for it there.
 
 ```sh
 pdftocairo -png -transp -cropbox -r 150 -f 2 -l 2 -singlefile arch/A-101.pdf arch/A-101.pdf.page2
 ```
 
-```ts
-const page2 = new Uint8Array(readFileSync("arch/A-101.pdf.page2.png"));
-toPDF(drawing, { underlays: { "arch/A-101.pdf": { "2": page2 } }, deflate: zlib.deflateSync });
-```
 
 ### Choose the PNG resolution
 
@@ -95,44 +87,29 @@ SVG stores a copy per page and set of colors. PDF stores the picture once.
 
 ### Diagnose a missing page
 
-| Symptom                        | Check                                                                                                                          |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `RangeError` from `toSVG`      | Match the PDF page proportions to within one pixel.                                                                            |
-| `Missing or invalid reference` | Supply the page picture and keep it within 100,000,000 pixels.                                                                 |
-| CLI warning                    | `tsdraft render` and `tsdraft dev` expect `<file>.page<N>.png` next to the PDF. The warning includes the command to create it. |
-| CLI size error                 | When the PDF is present, verify `pageSize` against the requested page. A nonexistent page appears as missing.                  |
+| Symptom                        | Check                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| A refused picture              | Match the PDF page proportions to within one pixel.                                                            |
+| `Missing or invalid reference` | Supply the page picture and keep it within 100,000,000 pixels.                                                 |
+| CLI warning                    | The page's PNG is not beside the PDF. The warning includes the command to create it.                           |
+| CLI size error                 | When the PDF is present, verify `page_size` against the requested page. A nonexistent page appears as missing. |
 
 For a missing or invalid reference, the plot shows the message, file and page at the insertion
 point. The text has no frame and measures 1/5 in high at scale 1.
 
 ### Plot a referenced sheet
 
-Keep the PDF and PNG beside the drawing that places the page. A same-named file in the host
-drawing's folder cannot replace a missing PDF in an attachment.
+A referenced drawing finds its PDF and PNG in its own folder, so keep them beside the drawing that
+places the page. A same-named file in the host drawing's folder cannot replace a missing PDF in an
+attachment.
 
-Give the attachment its own `underlays` map for `toSVG` or `toPDF`. Supply page sizes in inches to
-`readPicture` as well. The saved drawing has the page number and scale, and the PDF supplies the
-size.
+The saved drawing has the page number and scale, and the PDF supplies the size.
 
-```ts
-readPicture(sheet, {
-  layout: "Plan",
-  xrefs: {
-    BASE: {
-      read: model,
-      pageSizes: { "arch.pdf": { "1": [11, 8.5] } },
-      underlays: { "arch.pdf": { "1": pagePng } },
-    },
-  },
-});
-```
 
 ## A page's size
 
-`pdfPageSize(bytes, page)` returns the width and height in inches as a viewer displays the page.
-Pass a page number starting at 1, either as a number or a string such as `"2"`.
-
-An invalid page value or a page beyond the end of the file returns `undefined`.
+`tsdraft render` reads the page's size from the PDF as a viewer displays the page, and reports a
+`page_size` that differs.
 
 | PDF setting | How the reader calculates size                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------------------ |
@@ -144,35 +121,33 @@ An invalid page value or a page beyond the end of the file returns `undefined`.
 
 ### Supported PDF structures
 
-`pdfPageSize` reads cross-reference tables, streams and hybrids, preferring newer appended
-updates. It handles packed objects in object streams and FlateDecode with or without a PNG
+It reads cross-reference tables, streams and hybrids, preferring newer appended
+updates, and handles packed objects in object streams and FlateDecode with or without a PNG
 predictor.
 
-If cross-references are broken, the function scans for object headers. Encrypted files work when the
+If cross-references are broken, it scans for object headers. Encrypted files work when the
 pages are outside object streams.
-
-`pdfPageSize` never throws on untrusted bytes. Its work stays proportional to file size.
 
 ## Reading
 
-`readDXF` and `readDWG` return the path and page. Read the PDF itself for the page size.
+A [read](reading.md) returns the path and page. Read the PDF itself for the page size.
 
 - **Placement** includes the corner, scale on each axis, rotation from 0° up to 360° and clip in
   drawing coordinates.
 - **Appearance** includes fade, contrast, monochrome and visibility.
 
-`underlays` includes unused definitions that CAD programs preserve through a save and purge.
-`underlayFrame` tells you when frames do not plot.
+Its `underlays` include unused definitions that CAD programs preserve through a save and purge.
+Its `underlay_frame` tells you when frames do not plot.
 
-## What lint refuses
+## What is refused
 
-`lint` rejects underlays in R12 drawings. For R2018, check these limits.
+R12 drawings hold no underlays. For R2018, check these limits.
 
-| Setting             | Requirement                                                                                                      |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Path                | Relative, 1–32,000 characters. Omit `* ? < > \| : "`, multibyte escapes and characters invalid in text.          |
-| `page`              | A string of digits from `"1"` to `"2147483647"`, without leading zeros.                                          |
-| `pageSize`, `scale` | Both dimensions and the scale must stay positive when written. Keep them and the scaled dimensions below 1e100.  |
-| `fade`, `contrast`  | Whole numbers from 0 to 80 for fade and 20 to 100 for contrast                                                   |
-| `clip`              | 2–10,000 points. Rectangles need width and height along the page axes. Polygons need at least 3 distinct points. |
-| `invertClip`        | Requires a clip                                                                                                  |
+| Setting              | Requirement                                                                                                      |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Path                 | Relative, 1–32,000 characters. Omit `* ? < > \| : "`, multibyte escapes and characters invalid in text.          |
+| `page`               | A string of digits from `"1"` to `"2147483647"`, without leading zeros.                                          |
+| `page_size`, `scale` | Both dimensions and the scale must stay positive when written. Keep them and the scaled dimensions below 1e100.  |
+| `fade`, `contrast`   | Whole numbers from 0 to 80 for fade and 20 to 100 for contrast                                                   |
+| `clip`               | 2–10,000 points. Rectangles need width and height along the page axes. Polygons need at least 3 distinct points. |
+| `invert_clip`        | Requires a clip                                                                                                  |

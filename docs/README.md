@@ -1,15 +1,16 @@
 # tsdraft docs
 
-Choose what you want to draw, change or check. Each link opens a page you can also read in
-`node_modules/tsdraft/docs/`.
+Choose what you want to draw, change or check. `tsdraft docs leaders` prints a page, and
+`tsdraft docs d.leader` a call with its options.
 
 ## Start here
 
-- [Draw with an agent](guide.md) — set up the project, build a drawing and inspect the result.
+- [Blood for drawings](blood.md) — what to know of the language to write a drawing, on one page.
+- [Draw with an agent](guide.md) — write a drawing and inspect the result.
 - [Run `tsdraft`](command.md) — choose `render`, `dev`, `write` or the MCP tools.
 - [Read a build report](command.md#the-json) — find counts, bounds and diagnostics.
-- [Save or load a `Drawing`](format.md) — use format 0, entity IDs, `toJSON` and `fromJSON`.
-- [Look up a `lint` rule](rules.md) — find what triggered a warning or stopped a build.
+- [The drawing's data](format.md) — read its JSON, and what an entity ID keeps.
+- [Look up a rule](rules.md) — find what triggered a warning or stopped a build.
 
 ## Drawing
 
@@ -28,33 +29,30 @@ Choose what you want to draw, change or check. Each link opens a page you can al
 
 ## Text, dimensions and tables
 
-| Task                                                                   | Open                                                                      |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Measure a label with `measureText` or find overlaps with `inspectText` | [Text](text.md)                                                           |
-| Wrap notes, write a list or set columns                                | [Paragraphs](paragraphs.md)                                               |
-| Show a length, radius, diameter, angle or coordinate                   | [Dimensions](dimensions.md)                                               |
-| Find a dimension on blank paper with `inspectDimensions`               | [Inspect dimensions](dimensions.md#a-dimension-that-measures-blank-paper) |
-| Point to a feature with a note or symbol                               | [Leaders](leaders.md)                                                     |
-| Lay out a schedule or legend                                           | [Tables](tables.md)                                                       |
+| Task                                                 | Open                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------- |
+| Measure a label or find overlaps                     | [Text](text.md)                                                           |
+| Wrap notes, write a list or set columns              | [Paragraphs](paragraphs.md)                                               |
+| Show a length, radius, diameter, angle or coordinate | [Dimensions](dimensions.md)                                               |
+| Find a dimension on blank paper                      | [Inspect dimensions](dimensions.md#a-dimension-that-measures-blank-paper) |
+| Point to a feature with a note or symbol             | [Leaders](leaders.md)                                                     |
+| Lay out a schedule or legend                         | [Tables](tables.md)                                                       |
 
 ## Sheets
 
 - [Layouts](layouts.md) — choose paper, place viewports and set their scale.
 - [Title blocks](title-blocks.md) — fill in sheet fields or reuse a border from an xref.
-- [Plotting](plotting.md) — make a sheet or set with `toPDF` or `svgToPDF`.
+- [Plotting](plotting.md) — make a PDF of a sheet or a set.
 
 ## Standards and checks
 
-- [Standards](standard.md) — define layers, pens and styles with `defineStandard` and export
-  `standard`.
+- [Standards](standard.md) — define layers, pens and styles, and check a drawing against them.
 - [Layer names](layer-names.md) — check characters and find duplicates reported by `AUDIT`.
-- [Checks of intent](intent.md) — export `intent` and check setbacks with `checkIntent`.
+- [Checks of intent](intent.md) — check a footprint against its setbacks on every build.
 
 ## A firm's files
 
-- [Read a DXF or DWG](reading.md) — inspect sheets with `readDXF` and `readDWG`.
+- [Read a DXF or DWG](reading.md) — see what is on its sheets.
 - [Edit an existing drawing](editing.md) — change entities and check a copy with `tsdraft write`.
-- [Fit notes around a crowded sheet](editing.md#callouts-placed-clear) — use `drawCallouts` or
-  `placeCallouts`.
-
-Read the same pages at [tsdraft.com/docs](https://tsdraft.com/docs).
+- [Fit notes around a crowded sheet](editing.md#callouts-placed-clear) — find clear positions for
+  callouts.

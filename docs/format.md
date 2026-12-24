@@ -1,22 +1,19 @@
 # The Drawing format
 
-A `Drawing` is plain data. It holds units, layers, linetypes, text styles and entities without
-methods. `lint`, `toDXF` and `toSVG` all accept it.
+A drawing is plain data. Its JSON holds units, layers, linetypes, text styles and entities. The
+builder makes it, and every check and writer works from it. The field names below are those of the
+JSON, which are the builder's options in camel case.
 
-To save a copy, call `toJSON`. Load it with `fromJSON` using the same tsdraft version. The example
-checks that both drawings produce identical DXF.
+`tsdraft render plan.blood --drawing-json` saves it as `out/plan.drawing.json`. `tsdraft render`
+draws that file again, and `tsdraft write`, `write-dwg`, `plot`, `svg` and `lint` take it too.
 
-```ts
-import { createDrawing, fromJSON, toDXF, toJSON } from "tsdraft";
+```blood
+let d = create_drawing(units: "ft")
+d.on("A-WALL", color: 1) { d => d.line((0.0, 0.0), (10.0, 0.0), id: "wall-north") }
+```
 
-const d = createDrawing({ units: "ft" });
-d.layer("A-WALL", { color: 1 }, () => d.line([0, 0], [10, 0], { id: "wall-north" }));
-const drawing = d.build();
-
-const json = toJSON(drawing);
-// {"dxf":"R2018","entities":[{"from":[0,0],"id":"wall-north","kind":"line","layer":"A-WALL","to":[10,0]}],"format":0,…}
-const read = fromJSON(json);
-toDXF(read) === toDXF(drawing); // true
+```json
+{"dxf":"R2018","entities":[{"from":[0,0],"id":"wall-north","kind":"line","layer":"A-WALL","to":[10,0]}],"format":0,"layers":[{"color":7,"name":"0"},{"color":1,"name":"A-WALL"}],"linetypeScale":1,"linetypes":[],"units":"ft"}
 ```
 
 ## Format 0
@@ -27,16 +24,14 @@ tsdraft may add, rename or remove fields and fail to read earlier JSON.
 Use JSON for same-version copies until a stable format above 0 supports round trips with blocks and
 layouts.
 
-| Field       | Meaning                                                             |
-| ----------- | ------------------------------------------------------------------- |
-| `format: 0` | Required shape of the `Drawing` data, even for hand-written objects |
-| `dxf`       | DXF version for output                                              |
+| Field       | Meaning                                                     |
+| ----------- | ----------------------------------------------------------- |
+| `format: 0` | Required shape of the data, even for a hand-written drawing |
+| `dxf`       | DXF version for output                                      |
 
-`lint` checks plain data without throwing. Like [`fromJSON`](#fromjson), it identifies invalid
-values by path. `toDXF` refuses invalid data.
-
-The `format` rule covers unsupported versions, unknown `kind` values, lists that aren't arrays and
-missing, unexpected or mistyped fields.
+The checks identify invalid values by path. The `format` rule covers unsupported versions, unknown
+`kind` values, lists that aren't arrays and missing, unexpected or mistyped fields. For example,
+`entities[3]: unknown field "thickness"`. A drawing with an error isn't written.
 
 ### Fields omitted at defaults
 
@@ -155,7 +150,7 @@ placement settings include `rotation`, a `clip` point list and `invertClip`.
 | [`"image"`](images.md)       | File `pixels` and drawing `width` and `height`. Optional `transparent` and `invertClip` appear when true. |
 | [`"underlay"`](underlays.md) | `pageSize` in inches. Optional `page`, `scale`, `fade`, `contrast`, `monochrome` and `on`.                |
 
-Images can appear in model space, blocks or layouts. Set `imageFrame: false` on the drawing to hide
+Images can appear in model space, blocks or layouts. `imageFrame: false` on the drawing hides
 all image frames. When present, the drawing's `underlayFrame` is `false` or `"screen"`.
 
 ### Hatches, wipeouts and masks
@@ -171,7 +166,7 @@ or `gradient`.
 | Drawing `patterns` | Each definition has `name`, optional `description` and `lines`. Each line has `angle`, `base`, `offset` and optional `dashes`. |
 | Gradient           | `colors` as two RGB triples, or `color` and `tint`, plus `name`, `angle` and `centered` where set                              |
 
-A `"wipeout"` carries `layer` and `points`. Set `wipeoutFrame: false` to hide all wipeout frames.
+A `"wipeout"` carries `layer` and `points`. `wipeoutFrame: false` hides all wipeout frames.
 
 For text backgrounds, paragraphs can set `mask` and dimension styles can set `textMask`. See [Fills,
 wipeouts and masks](fills.md).
@@ -192,8 +187,8 @@ These entities carry `layer` and can have `linetype` and `lineweight`. See
 
 To name an entity, pass `id` to the call that draws it.
 
-```ts
-d.circle([5, 5], 2, { id: "column-A1" });
+```blood
+d.circle((5.0, 5.0), 2.0, id: "column-A1")
 ```
 
 An id stays with the entity even if edits change its index in `drawing.entities`. Diagnostics
@@ -204,8 +199,7 @@ include the id. In SVG, look for `data-id` beside `data-entity` on the entity's 
   as the same id.
 - If you omit the id, the builder leaves it unset.
 
-An invalid literal id causes a compile error. The builder checks every id at runtime, and `lint`
-reports problems under `id` and `duplicate-id`. DXF writers omit ids.
+The rules `id` and `duplicate-id` report a problem with one. DXF writers omit ids.
 
 ### An id gives a handle
 
@@ -217,13 +211,8 @@ handle of the entity it measures in yours.
 
 #### What stays linked
 
-With an id, the entity's handle depends on that id alone.
-
-```ts
-import { idHandle } from "tsdraft";
-
-idHandle("column-A1"); // "1C53484D4C9BAB"
-```
+With an id, the entity's handle depends on that id alone. For `column-A1` it is always
+`1C53484D4C9BAB`.
 
 The entity keeps its handle even when you change the entity itself. Adding, removing or reordering
 other entities, layers, linetypes or text styles also leaves the handle unchanged.
@@ -250,7 +239,7 @@ If no entity has an id, the writer counts every handle and sets `$HANDSEED` to t
 
 #### Derive a stable handle
 
-To reproduce `idHandle`, start with the lowercase id.
+To work out an id's handle, start with the lowercase id.
 
 1. Hash its ASCII bytes with 64-bit FNV-1a. Use `cbf29ce484222325` as the offset basis and
    `100000001b3` as the prime.
@@ -262,8 +251,7 @@ To reproduce `idHandle`, start with the lowercase id.
 
 For `column-A1`, `h` is the hash of `column-a1` and the handle is `1C53484D4C9BAB`.
 
-Future versions of tsdraft will keep returning the same handle because other drawings may depend on
-it. For an invalid id, `idHandle` throws.
+Future versions of tsdraft will keep giving the same handle because other drawings may depend on it.
 
 These objects also derive stable handles from names.
 
@@ -282,76 +270,40 @@ that seed upward.
 Among a million ids, the chance of two sharing a handle is about 1 in 10,000. The app discards
 drawings with duplicate handles.
 
-The builder refuses the second id. If `lint` reports `id-handle`, change one of the two ids it
+The builder refuses the second id. For `id-handle`, change one of the two ids it
 names.
 
 The R12 writer writes no handles. The rule holds for a drawing made for R12 all the same, because
-`toDXF` can write any drawing as R2018.
+any drawing can be written as R2018.
 
-## toJSON
+## Canonical JSON
 
-`toJSON(drawing)` returns the drawing as canonical JSON, so that equal drawings give the same
-string:
+The JSON of equal drawings is the same text. `tsdraft canonical drawing.json` puts a file in this
+form.
 
 - No whitespace between tokens.
-- Object keys sorted by UTF-16 code unit, independent of insertion order.
-- The shortest round-tripping number, as in `JSON.stringify`, except negative zero stays `-0`.
-- Fields with `undefined` values omitted.
+- Object keys sorted by UTF-16 code unit.
+- The shortest number that reads back the same, except negative zero stays `-0`.
+- Nothing written for a field at its default.
 
-It writes the drawing as it is and does not run `lint`. It throws when the drawing holds a value
-JSON cannot, such as `NaN`.
-
-## fromJSON
-
-Pass a JSON string or the value from `JSON.parse` to `fromJSON(json)`. It returns a valid
-`Drawing` directly, without copying it. A `DrawingError` lists each problem in `diagnostics`.
-
-| Check                    | Causes of rejection                                                                                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Version                  | `format` is anything other than the number 0.                                                                                         |
-| Shape                    | Missing, unknown or mistyped fields at any level, or an unknown entity `kind`. For example, `entities[3]: unknown field "thickness"`. |
-| Object supplied directly | Non-plain object, inherited or hidden field, getter or setter. Arrays with gaps, non-index keys or missing `Array` methods.           |
-| Drawing validity         | Every lint error, plus `check-capped` when lint could not finish. `toDXF` refuses that case too.                                      |
-
-The first three checks use the `format` rule. `fromJSON` neither drops fields nor fills in defaults.
-
-A `toJSON` and `fromJSON` round trip preserves the DXF. The drawing matches the original except that
-`toJSON` omits fields with `undefined` values.
-
-Like `JSON.parse`, `fromJSON` keeps the last value of a repeated key in JSON text. For example,
-`{"format":1,"format":0, …}` means format 0.
+A drawing read back from its JSON gives the same DXF. Of a repeated key, the last value counts.
 
 ## What a diagnostic carries
 
-Every `Diagnostic` from `lint` has a `rule`, a `severity` and a `message`. Entity diagnostics also
-identify the affected entity.
+Every diagnostic has a `rule`, a `severity` and a `message`. Entity diagnostics also identify the
+affected entity.
 
-| Field    | Meaning                                                                     |
-| -------- | --------------------------------------------------------------------------- |
-| `entity` | Index in `drawing.entities` or the containing block's or layout's entities  |
-| `block`  | Name of the containing block, if any                                        |
-| `layout` | Name of the containing layout, if any                                       |
-| `id`     | Entity id, if set                                                           |
-| `call`   | Builder call that drew the entity, as `{ file, line, column }`, if recorded |
+| Field    | Meaning                                                                    |
+| -------- | -------------------------------------------------------------------------- |
+| `entity` | Index in `drawing.entities` or the containing block's or layout's entities |
+| `block`  | Name of the containing block, if any                                       |
+| `layout` | Name of the containing layout, if any                                      |
+| `id`     | Entity id, if set                                                          |
+| `call`   | The file and line of the call that drew it, where the build knows it       |
 
-```ts
-const d = createDrawing({ recordCalls: true });
-d.line([1, 1], [1, 1], { id: "stub" });
-lint(d.build());
-// [{ rule: "zero-length", severity: "warning", message: "line #0: the line has no length",
-//    entity: 0, id: "stub", call: { file: "file:///home/you/plan.ts", line: 2, column: 3 } }]
+```json
+{"rule":"zero-length","severity":"warning","message":"line #1: the line has no length","entity":1,"id":"stub"}
 ```
-
-### Record the source location
-
-Recording every call more than doubles builder time, so it defaults to off. An explicit drawing
-option takes precedence.
-
-- For one drawing, use `createDrawing({ recordCalls: true })`.
-- For a tool, set `globalThis.TSDRAFT_RECORD_CALLS = true` before running files.
-
-`callOf(list, index)` returns the recorded call or `undefined`. For example, use
-`callOf(drawing.entities, 12)` or `callOf(drawing.layouts[0].viewports, 1)`.
 
 | Problem location     | Diagnostic fields                          |
 | -------------------- | ------------------------------------------ |
@@ -362,26 +314,6 @@ option takes precedence.
 
 ### Trace a failed call
 
-When a call breaks a rule, the builder throws a `DrawingError` describing the problem. This applies
-to `layer`, `linetype`, `textStyle`, `block`, `attribute`, `layout`, `viewport` and entity methods.
-
-The error carries one diagnostic with the `rule` and the `id` or `layer` the call named. Even with
-recording off, the builder looks up `call` on failure at no cost to successful calls.
-
-`call` points to the line that invoked `d.line()` or another builder method. If a helper or package
-drew the entity, look inside that helper or package.
-
-The builder reads the JavaScript stack through `Error.captureStackTrace` when available. Otherwise
-it reads a new error's `stack`.
-
-| Environment    | `file` from the stack |
-| -------------- | --------------------- |
-| Node ES module | `file://` URL         |
-| CommonJS       | Path                  |
-| Browser        | URL                   |
-
-The builder omits `call` if the stack is unusable or it can't distinguish the caller's line from its
-own.
-
-Recorded calls contain local paths, so the builder stores them separately from drawing data.
-`toJSON` omits them, `fromJSON` restores none and copying `drawing.entities` loses them.
+When a drawing call breaks a rule, the build fails with one diagnostic: its `rule`, a message and
+the file and line of the call. That is the first call that was refused. Nothing after it was drawn,
+so other problems can follow once it is fixed.

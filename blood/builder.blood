@@ -27,7 +27,17 @@ priv struct LayerState {
     priv plot: Option<bool> = .None
 }
 
+// The sites of the calls that drew a space's records, in the order of the records.
+priv struct AuthorCalls {
+    kind: str = ""
+    name: str = ""
+    entities: Vec<u64> = []
+    viewports: Vec<u64> = []
+    attributes: Vec<(str, u64)> = []
+}
+
 priv struct AuthorSpace {
+    priv calls: AuthorCalls = AuthorCalls {}
     priv sheet: AuthorSheet = AuthorSheet {}
     priv name: str = ""
     priv previous: str = "0"
@@ -59,6 +69,8 @@ pub struct DrawingBuilder {
     priv underlay_frame: str = ""
     priv current: str = "0"
     priv names: Map<str, str> = Map.new()
+    // The blocks that hold texts with roles.
+    priv role_blocks: Set<str> = Set.new()
     priv records: Map<str, str> = Map.new()
     priv layers: Map<str, LayerState> = Map.new()
     priv ids: Set<str> = Set.new()
@@ -71,8 +83,22 @@ pub struct DrawingBuilder {
     priv views: Vec<AuthorView> = []
     // The first refusal. Every later call finds it and draws nothing.
     priv problem: Option<DrawingError> = .None
-    // The line that made the call being drawn.
+    // The line that made the call being drawn, and those that drew what the drawing holds.
     priv site: u64 = 0
+    // The edit this draws an addition of.
+    priv edit: Option<EditSpace> = .None
+    priv calls: AuthorCalls = AuthorCalls {}
+    priv traced: Vec<AuthorCalls> = []
+}
+
+// What an edit tells the callouts drawn in it: the layout it draws on, "" for model space, its
+// plot ratio, 0 when it gives none, and its layer changes so far, each {"name":..,"changes":..}.
+priv struct EditSpace {
+    priv layout: str
+    priv ratio: f64
+    priv layers: Vec<str>
+    /// The records that are the file's own, so are no part of what the edit adds.
+    priv seeded: Vec<str> = []
 }
 
 pub fn xy(x: f64, y: f64) -> Point { Point { x, y } }
@@ -106,7 +132,7 @@ priv fn blank_drawing(options: DrawingOptions = DrawingOptions {}) -> DrawingBui
 
 priv fn author_outside_block(d: DrawingBuilder, feature: str) fails { DrawingError } {
     if !d.space.name.is_empty() && d.space.paper.is_empty() {
-        fail refusal(feature, capitalized(if feature == "table" { RULE_TABLE_IN_BLOCK } else if feature == "leader" { RULE_LEADER_IN_BLOCK } else { RULE_DIMENSION_IN_BLOCK }))
+        fail refusal(feature, if feature == "table" { RULE_TABLE_IN_BLOCK } else if feature == "leader" { RULE_LEADER_IN_BLOCK } else { RULE_DIMENSION_IN_BLOCK })
     }
 }
 
@@ -352,9 +378,9 @@ priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, v
         if !viewport && !d.space.paper.is_empty() { d.space.ids.insert(move key, name.clone()) }
     }
     let kept = author_fitted(mut d, move record)
-    if viewport { d.space.viewports.push(move kept) }
-    else if d.space.name.is_empty() { d.model.push(move kept) }
-    else { d.space.entities.push(move kept) }
+    if viewport { d.space.viewports.push(move kept); d.space.calls.viewports.push(d.site) }
+    else if d.space.name.is_empty() { d.model.push(move kept); d.calls.entities.push(d.site) }
+    else { d.space.entities.push(move kept); d.space.calls.entities.push(d.site) }
 }
 
 priv const AUTHOR_DRAFT: u64 = 4096
@@ -413,8 +439,10 @@ priv fn put_end_block(mut d: DrawingBuilder) fails { DrawingError } {
     out.push("}")
     let name = d.space.name.clone()
     let key = author_key(name)
+    if d.space.roles { let _ = d.role_blocks.insert(key.clone()) }
     if !d.space.tags.is_empty() { d.tags.insert(move key, d.space.tags.clone()) }
     author_store_record(mut d, "blocks", name, move out)
+    author_trace(mut d, "blocks")
     d.current = d.space.previous.clone()
     d.space = AuthorSpace {}
 }
@@ -451,10 +479,12 @@ priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move 
     author_definition_handle(mut d,name,tag)?
     d.space.tags.insert(tag.clone(), paragraph)
     d.space.attributes.push(move record)
+    d.space.calls.attributes.push((tag.clone(), d.site))
 }
 
 priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, leader: bool) -> str fails { DrawingError } {
     if !leader && values.len() == 0 { return "" }
+    if !leader && d.names.contains(author_record_key("xrefs", block)) { fail refusal("undefined-attribute", RULE_XREF_ATTRIBUTES) }
     let out = "{"
     let key = author_key(block)
     let tags: Vec<str> = []
@@ -479,10 +509,15 @@ priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, 
     move out
 }
 
-priv fn put_begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
-    author_modern(d, "layout", author_about("layouts", name, RULE_R12_LAYOUTS))?
+priv fn author_layout_new(d: DrawingBuilder, name: str) -> RuleName fails { DrawingError } {
     let k = author_layout_open(d, name)?
     if d.names.lookup("layouts/${k.layout}") is .Some(other) { fail author_named("layouts", name, "duplicate-layout", author_twin("layouts", name, other, false)) }
+    k
+}
+
+priv fn put_begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
+    author_modern(d, "layout", author_about("layouts", name, RULE_R12_LAYOUTS))?
+    let _ = author_layout_new(d, name)?
     let first = name.clone()
     try {
         let _ = author_paper(paper)?
@@ -511,6 +546,7 @@ priv fn put_end_layout(mut d: DrawingBuilder) fails { DrawingError } {
     out.push("}")
     let name = d.space.name.clone()
     author_store_record(mut d, "layouts", name, move out)
+    author_trace(mut d, "layouts")
     d.current = d.space.previous.clone()
     d.space = AuthorSpace {}
 }
@@ -579,6 +615,13 @@ priv fn author_table_into(mut out: str, d: DrawingBuilder, group: str) {
     }
     if count > 0 { out.push("]") }
     else if group == "linetypes" { author_field(mut out, group, "[]") }
+}
+
+priv fn author_trace(mut d: DrawingBuilder, kind: str) {
+    let calls = std.mem.replace(mut d.space.calls, AuthorCalls {})
+    calls.kind = kind.clone()
+    calls.name = d.space.name.clone()
+    d.traced.push(move calls)
 }
 
 /// Version-zero Drawing JSON, ready for decode_model or tsdraft.fromJSON.
