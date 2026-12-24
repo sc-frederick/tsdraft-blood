@@ -8,11 +8,25 @@ priv struct SceneFlat {
     lengths: Vec<f64> = []
 }
 
+priv struct SceneSides {
+    points: Vec<GeoPoint> = []
+    box: GeoBox
+    /// What an insert pays that reads the polyline again.
+    cost: u64
+}
+
+// A polyline of fewer points is read again at each insert.
+priv const SCENE_LONG_SIDES: u64 = 256
+
 priv struct SceneCurves {
     costs: Map<str,u64> = Map.new()
     boxes: Map<str,GeoBox> = Map.new()
     flats: Map<str,SceneFlat> = Map.new()
+    /// The sides of long polylines that have a length, and the box of each.
+    sides: Map<str,SceneSides> = Map.new()
     samples: u64 = 0
+    /// What the last insert has yet to pay, where the dashes of a kept polyline did not fit.
+    owed: u64 = 0
 }
 
 priv fn scene_spline_key(at: ScenePlace, index: u64) -> str {
@@ -22,8 +36,11 @@ priv fn scene_spline_key(at: ScenePlace, index: u64) -> str {
 // raw_bytes scans to the closing brace, including every knot and pole.
 // Charge the full cost at every placement, but measure each spline once.
 priv fn scene_visit_cost(mut cache: SceneCurves, e: std.json.DocNode, kind: str, at: ScenePlace, index: u64) -> u64 {
-    if kind != "spline" { return 1+e.raw_bytes().len()/128 }
+    let long = kind == "polyline" && cad_count(e,"points") > SCENE_LONG_SIDES
+    if kind != "spline" && !long { return 1+e.raw_bytes().len()/128 }
     let key = scene_spline_key(at,index)
+    // Its sides are kept, so an insert pays for those it places.
+    if long && cache.sides.get_view(key) is .Some(kept) { return 1+kept.points.len()/16 }
     if cache.costs.get_cloned(key) is .Some(cost) { return cost }
     let cost = 1+e.raw_bytes().len()/128
     if cache.costs.len() < 8192 { cache.costs.insert(move key,cost) }
@@ -50,16 +67,15 @@ priv fn scene_sample_spline(e: std.json.DocNode, m: CadMatrix, l: SceneLook) -> 
     flat
 }
 
-priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut cache: SceneCurves, key: str, e: std.json.DocNode, s: Scene,
+priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut cache: SceneCurves, key: str, root: std.json.DocNode, e: std.json.DocNode, s: Scene,
     m: CadMatrix, l: SceneLook, pen: ScenePen, mark: SceneTag, factor: f64) -> bool fails { DrawingError } {
-    if s.marked.contains(pen.line) { return false }
     let .Some(pattern) = s.patterns.get_view(pen.line) else { return false }
     let grow = (m.a*m.d-m.b*m.c).abs().sqrt()
     // Rotation, uniform scaling and reflection preserve the block-space
     // arc lengths. Skew and anisotropic scaling require a fresh measure.
     let eps = 1e-12*grow
-    if !(((m.a-m.d).abs() <= eps && (m.b+m.c).abs() <= eps) ||
-         ((m.a+m.d).abs() <= eps && (m.b-m.c).abs() <= eps)) { return false }
+    let even = !s.marked.contains(pen.line) && (((m.a-m.d).abs() <= eps && (m.b+m.c).abs() <= eps) ||
+        ((m.a+m.d).abs() <= eps && (m.b-m.c).abs() <= eps))
     let dash = scene_dashes(pattern.view_of(),l.dash*factor/grow,false)
     if dash.total <= 0.0 { return false }
     if !cache.flats.contains(key) {
@@ -73,6 +89,15 @@ priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut cache: SceneCurves, ke
     }
     let .Some(flat) = cache.flats.get_view(key) else { return false }
     if flat.points.len() < 2 { return false }
+    if !even {
+        // Each such insert measures every sample.
+        cache.owed = flat.points.len()/32
+        let look = l.clone()
+        look.dash *= factor
+        let .Some(marks) = scene_dashed(mut shx,root,e,"spline",s,m,look,pen,mark,flat.points.view_of(),[])? else { return false }
+        out.push_str(marks)
+        return true
+    }
     let path = std.bytes.Bytes.new()
     scene_course(mut path,dash,flat.points.view_of(),flat.lengths.view_of(),cad_bool(e,"closed"),true,m,l)?
     if path.is_empty() { return false }
@@ -88,8 +113,8 @@ priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut cache: SceneCurves, ke
 
 // Draw a spline of a block from what is known of it. Where that is not
 // enough, the caller draws it afresh.
-priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut cache: SceneCurves, e: std.json.DocNode, index: u64, s: Scene,
-    inherited: Scene, at: ScenePlace, l: SceneLook, pen: ScenePen, mark: SceneTag,
+priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut cache: SceneCurves, root: std.json.DocNode,
+    e: std.json.DocNode, index: u64, s: Scene, layer_root: std.json.DocNode, inherited: Scene, at: ScenePlace, l: SceneLook, pen: ScenePen, mark: SceneTag,
     mut box: GeoBox) -> bool fails { DrawingError } {
     let key = scene_spline_key(at,index)
     if cache.boxes.get_cloned(key) is .Some(b) { scene_merge(mut box,b) }
@@ -102,8 +127,44 @@ priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut cache: SceneCurves, e:
     if l.measure { return true }
     let scale = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
     let factor = if scale > 0.0 { scale } else { 1.0 }
-    if pen.inherited { return scene_cached_dashes(mut out,mut cache,key,e,inherited,at.matrix,l,pen,mark,factor)? }
-    scene_cached_dashes(mut out,mut cache,key,e,s,at.matrix,l,pen,mark,factor)?
+    if pen.inherited { return scene_cached_dashes(mut out,mut shx,mut cache,key,layer_root,e,inherited,at.matrix,l,pen,mark,factor)? }
+    scene_cached_dashes(mut out,mut shx,mut cache,key,root,e,s,at.matrix,l,pen,mark,factor)?
+}
+
+// Draw the dashes of a long straight polyline of a block from its sides, read once. Many inserts of a
+// contour or a boundary then cost what each writes. Where no dash fits, the caller draws it solid.
+priv fn scene_placed_sides(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut cache: SceneCurves, root: std.json.DocNode,
+    e: std.json.DocNode, index: u64, s: Scene, layer_root: std.json.DocNode, inherited: Scene, at: ScenePlace, l: SceneLook,
+    pen: ScenePen, mark: SceneTag, mut box: GeoBox) -> bool fails { DrawingError } {
+    if l.measure || cad_count(e,"points") <= SCENE_LONG_SIDES { return false }
+    if !(if pen.inherited { inherited.patterns.contains(pen.line) } else { s.patterns.contains(pen.line) }) { return false }
+    let key = scene_spline_key(at,index)
+    if !cache.sides.contains(key) {
+        if e.get("widths").is_some() || e.get("bulges").is_some() || scene_has_bands(e,true) || cache.samples >= 2097152 { return false }
+        let all = scene_side_points(e,"polyline",[],cad_bool(e,"closed"),cad_bool(e,"linetypeGeneration"))
+        let kept = SceneSides { box:cad_empty(),cost:e.raw_bytes().len()/128 }
+        for p in all {
+            cad_include(mut kept.box,p)
+            if !kept.points.is_empty() {
+                let d = scene_minus(p,kept.points[kept.points.len()-1])
+                if js_hypot(d.x,d.y) == 0.0 { continue }
+            }
+            kept.points.push(p)
+        }
+        if kept.points.len() < 2 || cache.samples+kept.points.len() > 2097152 { return false }
+        cache.samples += kept.points.len()
+        cache.sides.insert(key.clone(),move kept)
+    }
+    let .Some(kept) = cache.sides.get_view(key) else { return false }
+    let scale = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
+    let look = l.clone()
+    if scale > 0.0 { look.dash *= scale }
+    let marks = if pen.inherited { scene_dashed(mut shx,layer_root,e,"polyline",inherited,at.matrix,look,pen,mark,[],kept.points.view_of())? }
+        else { scene_dashed(mut shx,root,e,"polyline",s,at.matrix,look,pen,mark,[],kept.points.view_of())? }
+    let .Some(path) = marks else { cache.owed = kept.cost; return false }
+    scene_merge(mut box,kept.box)
+    out.push_str(path)
+    true
 }
 
 test "spline visit charges include repeated placements and distinguish xrefs and blocks" {
@@ -123,4 +184,24 @@ test "spline visit charges include repeated placements and distinguish xrefs and
     assert scene_visit_cost(mut cache,short,"spline",ScenePlace { source: 2, owner: "B" },0) == 1
     assert scene_visit_cost(mut cache,long,"spline",at,0) == cost
     assert cache.costs.len() == 4
+}
+
+// The hashes are of the pictures TypeScript's toSVG draws.
+test "a long dashed polyline and a dashed spline of a block are drawn from what is kept as TypeScript draws them" {
+    let points = ""
+    let fit = ""
+    let bulges = ""
+    for i in 0..600 {
+        let comma = if i == 0 { "" } else { "," }
+        points.push("$comma[${i/2},${(i/2)%7}]")
+        fit.push("$comma[$i,${i%7}]")
+        bulges.push("$comma${if i == 9 { "1" } else { "0" }}")
+    }
+    for (more,scale,want) in [("","[1,1]","1016a1f5f7a8b95c670ddb95"),(",\"linetypeGeneration\":true","[2,1]","71f39dbd9aa50d300384c5bd"),(",\"bulges\":[$bulges]","[-1,3]","61f67a645daf10e43b551dc6")] {
+        let shapes = "{\"kind\":\"polyline\",\"layer\":\"0\",\"linetype\":\"D\",\"points\":[$points],\"closed\":true$more},{\"kind\":\"spline\",\"layer\":\"0\",\"linetype\":\"D\",\"fitPoints\":[$fit]}"
+        let insert = "\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B\",\"rotation\":30,\"scale\":$scale"
+        let text = "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"linetypes\":[{\"name\":\"D\",\"description\":\"\",\"pattern\":[0.5,-0.25]}],\"blocks\":[{\"name\":\"B\",\"base\":[0,0],\"entities\":[$shapes]}],\"entities\":[{$insert,\"at\":[0,0]},{$insert,\"at\":[1,0]}]}"
+        let svg = live_svg_model(text,b"",b"",read_json("{}")?.root())?
+        assert std.enc.hex_str_in(std.crypto.sha256(std.bytes.of_str(svg)),.Lower)[0..24] == want
+    }
 }
