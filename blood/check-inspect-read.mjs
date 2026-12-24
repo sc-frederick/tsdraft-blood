@@ -345,6 +345,33 @@ try {
       });
     }
 
+    // A mirrored attribute is drawn as an insert of its own, and keeps its own handle.
+    const pair = createDrawing({ units: "in" });
+    pair.block("PAIR", {}, () => {
+      pair.circle([0, 0], 1);
+      pair.attribute("A", [0, 0], { value: "a", height: 0.5 });
+      pair.attribute("B", [0, 1], { value: "b", height: 0.5 });
+    });
+    pair.insert("PAIR", [3, 3], { attributes: { A: "FIRST", B: "SECOND" } });
+
+    for (const x of [1.4, 3.2])
+      for (const y of [3.1, 4.1]) pair.text([x, y], "OVER", { height: 0.5 });
+    const twins = await load(pair.build());
+    const owner = twins.model.entities[0];
+
+    for (const mirrored of [[0], [1], [0, 1]]) {
+      const read = structuredClone(twins);
+
+      for (const i of mirrored) read.model.entities[0].attributes[i].backward = true;
+
+      const label = format + " mirrored attributes " + mirrored;
+      ok(inspectReadText(read).some((w) => w.otherHandle === owner.attributes[mirrored[0]].handle));
+      compare(label, "inspect-read", read);
+
+      for (const { handle } of [owner, ...owner.attributes])
+        compare(label + " " + handle, "inspect-read", read, { handles: new Set([handle]) });
+    }
+
     const civil = createDrawing({ units: "ft" });
     civil.layer("SURVEY", {}, () => civil.text([0, 0], "15.43", { height: 3.75 }));
     civil.layer("CONTOUR", {}, () => civil.line([0, 20], [200, 20]));
