@@ -1,0 +1,164 @@
+// What the command starts must end with it, however it ends: finished, told to,
+// killed, or its terminal closed. Two forms, both of the hidden `tsdraft hold`:
+//
+//   hold PARENT PROGRAM ARGS   becomes the program, which the system ends with its
+//                              parent. For what can start nothing itself: a drawing
+//                              or a program of `execute`.
+//   hold - PROGRAM ARGS        stays, and ends the program and all it started once
+//                              its own standard input closes, as it does when the
+//                              command goes. For a compiler or a given executable.
+namespace tsdraft
+
+pub shareable extern service DrawingHold {
+    @target(os = "linux")
+    priv fn prctl(nr: i64, ...option: i64, value: i64) -> i64 fails { std.os.Errno } = "syscall"
+    @target(os = "linux")
+    priv fn parent(nr: i64) -> i64 = "syscall"
+}
+
+// The installed command, or nothing in a test that runs it in memory under another name.
+priv fn hold_self() -> str needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    if (std.path.file_name(me) ?? "") == "tsdraft" && !(std.os.target() is .Windows | .Wasm) { move me } else { "" }
+}
+
+/// The same command, ending with this process where the system can see to that.
+priv fn hold_tied(cmd: std.sys.Command) -> std.sys.Command needs { std.sys.Process } {
+    let out = cmd.clone()
+    let me = hold_self()
+    if me.is_empty() || !(std.os.target() is .Linux) { return move out }
+    out.program = move me
+    out.args = ["hold","${std.sys.Process.pid()}",cmd.program.clone()]
+    for arg in cmd.args { out.args.push(arg.clone()) }
+    move out
+}
+
+/// Start a program that may start others. It gets no input. End it with `hold_end` or
+/// `hold_wait`, which leave nothing behind. A limit is for the caller to keep.
+priv fn hold_start(cmd: std.sys.Command, stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = stderr.clone()
+    let me = hold_self()
+    let run = cmd.clone()
+    if me.is_empty() { options.stdin = .Null } else {
+        run.program = move me
+        run.args = ["hold","-",cmd.program.clone()]
+        for arg in cmd.args { run.args.push(arg.clone()) }
+    }
+    std.sys.spawn_io(run,options)?
+}
+
+/// End it and what it started.
+priv fn hold_end(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    if !hold_self().is_empty() { let _ = try child.wait_within(HOLD_ENDS_NS) }
+    child.abort()
+}
+
+/// Wait for it to exit, up to `until`.
+priv fn hold_wait(move child: std.sys.IoChild, until: u64) -> std.sys.Exit needs { std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let exit = child.wait_within(until.saturating_sub(std.sys.Clock.now())) catch { e => { hold_end(move child); fail e } }
+    hold_end(move child)
+    exit ?? fail std.sys.io(.TimedOut,"program")
+}
+
+priv const HOLD_ENDS_NS: u64 = 5000000000
+priv const HOLD_LOOK_NS: u64 = 10000000
+
+// System call numbers of prctl and getppid.
+priv fn hold_calls() -> (i64,i64) fails { std.os.Errno } {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => (157i64,110i64)
+        .Some(.Aarch64) => (167i64,173i64)
+        .None => fail std.os.Errno { code:std.os.ENOSYS }
+    }
+}
+
+priv fn hold_command(args: [str]) -> u8 needs { std.sys.Env,std.sys.ProcSys,std.sys.Process,std.sys.Fs,std.sys.Clock,std.os.Libc,DrawingHold } {
+    if args[1] == "-" { return hold_stay(args[2],args[3..]) }
+    let parent = std.num.parse_u64(args[1]) ?? return 2
+    let why = try {
+        if std.os.target() is .Linux {
+            let (option,asked) = hold_calls()?
+            let _ = DrawingHold.prctl(option,1,9)? // PR_SET_PDEATHSIG, SIGKILL
+            // It may have ended before that.
+            if DrawingHold.parent(asked) != parent.to_i64() { return 2 }
+        }
+        std.sys.exec_replace(args[2],args[2..].to_vec(),std.sys.Env.snapshot())?
+        0i64
+    } catch { std.os.Errno { code } => code.to_i64() }
+    // The command that started this one tells the user the exit code.
+    if why == std.os.ENOENT.to_i64() { 127 } else { 2 }
+}
+
+// Nothing is ever written to this input, so anything to see is its end.
+priv fn hold_let_go() -> bool needs { std.os.Libc } {
+    let input = std.os.poll_batch(0i32,std.os.POLLIN)
+    (std.os.Libc.poll(mut input,std.ffi.CNfds.from_u64(1),0) ?? 0) > 0
+}
+
+priv fn hold_stay(program: str, args: [str]) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Clock,std.os.Libc,DrawingHold } {
+    let linux = std.os.target() is .Linux
+    if linux {
+        // What the program started and left behind becomes this process's child, not the system's.
+        let _: Option<()> = try { let _ = DrawingHold.prctl(hold_calls()?.0,36,1)? } // PR_SET_CHILD_SUBREAPER
+    }
+    if hold_let_go() { return 2 }
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,options) catch { std.sys.IoError { kind, .. } => return if kind is .NotFound { 127 } else { 2 } }
+    loop {
+        let ended = child.wait_within(HOLD_LOOK_NS) catch { std.sys.IoError { .. } => { child.abort(); if linux { hold_rest() }; return 2 } }
+        if ended is .Some(exit) {
+            let _ = child.wait() ?? exit
+            return match exit {
+                .Code { code } => code
+                .Signal { number } => 128u8.wrapping_add(number)
+                .Unknown => 2
+            }
+        }
+        if hold_let_go() {
+            child.abort()
+            if linux { hold_rest() }
+            return 2
+        }
+    }
+}
+
+// Kill what is left under this process until nothing is. A compiler puts each
+// of its helpers in a process group of its own, so killing its group misses them.
+priv fn hold_rest() needs { std.sys.Process,std.sys.Fs,std.sys.Clock } {
+    let me = std.sys.Process.pid().to_u64()
+    for _ in 0..400 {
+        let up: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+        let all: Vec<u64> = []
+        for entry in std.sys.Fs.list("/proc") ?? [] {
+            let pid = std.num.parse_u64(entry.name) ?? continue
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/stat") ?? continue)
+            // "PID (name) S PPID ...", and a name can hold anything.
+            let after = text[(text.rfind(")") ?? continue)+1..text.len()].trim().clone()
+            if after.starts_with("Z") || after.starts_with("X") { continue }
+            let words = std.text.split(after," ")
+            if words.len() < 2 { continue }
+            up.insert(pid,std.num.parse_u64(words[1]) ?? continue)
+            all.push(pid)
+        }
+        let left = false
+        for pid in all {
+            let at = up.get_cloned(pid) ?? continue
+            for _ in 0..64 {
+                if at == me { break }
+                at = up.get_cloned(at) ?? break
+            }
+            if at != me { continue }
+            left = true
+            let _ = try std.sys.Process.kill(pid,9)
+        }
+        if !left { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
