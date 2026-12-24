@@ -88,8 +88,8 @@ both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
 
 ## The TypeScript library's own tests
 
-`data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
-the whole error text. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
+`data/library/FILE/NN.zst` is one test of `test/FILE.test.ts`: every call it made, with the answer or
+the whole error text, and the large values among them. [pack.mjs](library-tests/pack.mjs) says how. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
 To see what differs, from the repository root:
 
 ```
@@ -100,6 +100,9 @@ To see what differs, from the repository root:
 `LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
 `python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
 builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
+
+Cases of our own, for what the library's tests leave out, are written the same way in
+`library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
 
 ## Storage
 

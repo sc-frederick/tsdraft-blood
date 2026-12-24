@@ -1,13 +1,13 @@
 // Write library-FILE_tests.blood, one Blood test for each recorded test that passes, and
 // reference/DRAWING-TESTS.md with what doesn't. Give it the output of the replay:
 //
-//   dist/library-check $(ls reference/data/library | grep -v values) > dist/library.txt
+//   dist/library-check $(ls reference/data/library) > dist/library.txt
 //   node reference/library-tests/tests.mjs dist/library.txt
 //
 // This goes with src/ and test/.
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { zstdDecompressSync } from "node:zlib";
 import { files } from "./files.mjs";
 
 const blood = join(import.meta.dirname, "../..");
@@ -32,8 +32,10 @@ for (const file of files) {
   const row = { file, cases: 0, replayed: 0, hand: 0, dropped: 0, failing: 0 };
   for (const name of readdirSync(join(data, file)).sort()) {
     const id = `${file}/${name.split(".")[0]}`;
-    const raw = readFileSync(join(data, file, name));
-    const text = (name.endsWith(".gz") ? gunzipSync(raw) : raw).toString();
+    const whole = zstdDecompressSync(readFileSync(join(data, file, name)));
+    const head = whole.indexOf("\n") + 1;
+    const [at, length] = JSON.parse(whole.subarray(0, head))["test.json"];
+    const text = whole.subarray(head + at, head + at + length).toString();
     const title = JSON.parse(text).test;
     const found = report.get(id);
     if (!found) throw new Error(`No report of ${id}`);

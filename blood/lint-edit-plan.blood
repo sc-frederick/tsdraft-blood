@@ -150,70 +150,80 @@ priv fn le_composite(defs:std.json.DocNode,d:LeDrawing) -> bool fails { DrawingE
     false
 }
 
-priv fn le_additions(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,mut log:LeLog) fails { DrawingError } {
+priv fn le_additions(edit:std.json.Doc,r:std.json.DocNode,x:LeIndex,p:LePlan,mut log:LeLog) fails { DrawingError } {
+    let a=edit.root()
     let extra=p.extra || p.prior
-    let before=log.errors
     let revision=a.get("revision").is_some()
     if !extra && !revision && !p.copies { return }
     let (seed,why)=le_seed(r,x)
     if p.copies && !why.is_empty() { le_report(mut log,"edit-copy",why) }
     if !extra && !revision { return }
     let d=LeDrawing {}
-    let preview=PvPlan {}
-    let defs=cad_field(cad_field(a,"additions"),"definitions")
-    if extra {
-        if cad_field(r,"header").get("handseed").is_none() {
-            le_report(mut log,"edit-addition",why)
-            if revision { fail drawing_error("Unresolved revision seed") }
-            return
-        }
-        if a.get("additions") is .Some(add) {
-            le_collect(cad_field(add,"model"),"",mut d)?
-            let layouts=cad_field(add,"layouts")
-            for m in edit_members(layouts) {
-                let cursor=m.cursor
-                let f=cursor.next(layouts) ?? continue
-                le_collect(f.value,m.key,mut d)?
-            }
-        }
-        if p.prior { le_prior(a,r,x,p,mut d,mut log)? }
-        let problem=if !why.is_empty() { why.clone() } else { le_plan_add(a,r,x,d)? }
-        if !problem.is_empty() {
-            if revision { fail drawing_error("Cannot place invalid revision additions") }
-            le_report(mut log,"edit-addition",problem)
-            return
-        }
-        if !d.items.is_empty() {
-            if p.copies && before>0 { fail drawing_error("Unresolved copy allocation") }
-            // Inserts may allocate attributes and a sequence terminator.
-            // Use the actual transplant plan for those handles, and require
-            // the same style and layout checks as the geometry preview.
-            let composite=le_composite(defs,d)?
-            if composite || (for item in d.items { if le_dimension(item.kind) { break true } } else { false }) {
-                preview.font_error=!(le_can_layout(r,defs,d) ?? false)
-            }
-            if composite || revision || preview.font_error {
-                pv_prepare(a,r,x,p,mut preview)?
-                for raw in preview.record {
-                    let rec=read_json(raw)?
-                    let id=cad_str(rec.root(),"id")
-                    let n=d.ids.get_cloned(id.ascii_lower_str()) ?? continue
-                    d.items[n].handle=cad_str(rec.root(),"handle")
-                }
-                for item in d.items {
-                    if item.handle.is_empty() { fail drawing_error("Unallocated addition handle") }
-                }
-            } else { le_number(seed,log.copied,mut d)? }
+    if a.get("additions") is .Some(add) {
+        le_collect(cad_field(add,"model"),"",mut d)?
+        let layouts=cad_field(add,"layouts")
+        for m in edit_members(layouts) {
+            let cursor=m.cursor
+            let f=cursor.next(layouts) ?? continue
+            le_collect(f.value,m.key,mut d)?
         }
     }
+    let refused=false
+    if extra {
+        let seedless=cad_field(r,"header").get("handseed").is_none()
+        if !seedless && p.prior { le_prior(a,r,x,p,mut d,mut log)? }
+        let problem=if !why.is_empty() { why.clone() } else { le_plan_add(a,r,x,d)? }
+        refused=!problem.is_empty()
+        if refused { le_report(mut log,"edit-addition",problem) }
+        if refused && !revision { return }
+    }
+    // A refused statement leaves the others and the additions to be judged.
+    if log.errors>0 {
+        let (kept,preview)=pv_plan(edit,r,x,true)?
+        le_drawn(a,r,x,p,kept,mut d,mut preview,seed,refused,mut log)?
+    } else {
+        let preview=PvPlan {}
+        le_drawn(a,r,x,p,p,mut d,mut preview,seed,refused,mut log)?
+    }
+}
+
+priv fn le_drawn(a:std.json.DocNode,r:std.json.DocNode,x:LeIndex,p:LePlan,kept:LePlan,mut d:LeDrawing,mut preview:PvPlan,
+    seed:u64,refused:bool,mut log:LeLog) fails { DrawingError } {
+    let revision=a.get("revision").is_some()
+    let defs=cad_field(cad_field(a,"additions"),"definitions")
+    if !refused && !d.items.is_empty() {
+        // Inserts may allocate attributes and a sequence terminator.
+        // Use the actual transplant plan for those handles, and require
+        // the same style and layout checks as the geometry preview.
+        let composite=le_composite(defs,d)?
+        let font=false
+        if composite || (for item in d.items { if le_dimension(item.kind) { break true } } else { false }) {
+            font=!(le_can_layout(r,defs,d) ?? false)
+        }
+        if composite || revision || font || preview.live {
+            preview.font_error=font
+            if !preview.live { pv_prepare(a,r,x,p,mut preview)? }
+            for raw in preview.record {
+                let rec=read_json(raw)?
+                let id=cad_str(rec.root(),"id")
+                let n=d.ids.get_cloned(id.ascii_lower_str()) ?? continue
+                d.items[n].handle=cad_str(rec.root(),"handle")
+            }
+            for item in d.items {
+                if item.handle.is_empty() { fail drawing_error("Unallocated addition handle") }
+            }
+        } else { le_number(seed,log.copied,mut d)? }
+    }
     le_layers(a,r,p,mut d)?
-    le_add_warnings(r,x,d,defs,preview,mut log)?
     // Rendering consumes the preview plan once. A revision can judge the
     // same edited read that supplied the sheet's visible pens.
     let rendered=""
-    if !d.items.is_empty() { le_plot(a,r,x,p,d,mut preview,mut rendered,mut log)? }
+    if !refused {
+        le_add_warnings(r,x,d,defs,preview,mut log)?
+        if !d.items.is_empty() { le_plot(a,r,x,kept,d,mut preview,mut rendered,mut log)? }
+    }
     if revision {
-        if !preview.active { pv_prepare(a,r,x,p,mut preview)? }
-        le_revision(a,r,x,p,d,mut preview,mut rendered,mut log)?
+        if !preview.active && !preview.live { pv_prepare(a,r,x,p,mut preview)? }
+        le_revision(a,r,x,p,kept,d,refused,mut preview,mut rendered,mut log)?
     }
 }

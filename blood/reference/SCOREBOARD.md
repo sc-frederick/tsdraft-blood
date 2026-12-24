@@ -5,7 +5,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
-| 2 drawing-tests | 515  | 146     | 55          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `bounded` (37), `intent` (1), the shape sweep (7 shares), `guide`, `docs-prose` and `time-limit` |
+| 2 drawing-tests | 545  | 153     | 15          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares), `guide` (3), `docs-prose` (2) and `time-limit` (2) |
 | 3 reading-tests | 0    | 22      | 387         | None is a Blood test yet. 414 recorded cases replay through `dist/replay`: 392 match TypeScript in every call it can replay, 22 do not. Calls to edit, picture and SVG functions are not replayed yet. All 97 `calls` files pass |
 | 4 builder       | 531  | 37      | 0           | Of 661 replayed tests, those that pass whole, and the builder's calls that differ. [BUILDER-GAPS.md](../BUILDER-GAPS.md) says why |
 | 5 command       |      |         |             |                                                        |

@@ -5,7 +5,7 @@ Compare the numbers within a table, not with other machines.
 
 ## What a drawing costs to compile
 
-`tsdraft render` compiles a drawing in a workspace of its own, `~/.cache/tsdraft/programs-1/work`,
+`tsdraft render` compiles a drawing in a workspace of its own, `~/.cache/tsdraft/programs-2/work`,
 which holds a copy of the library. Times are in milliseconds for the shower example.
 
 | Change | x64 backend | LLVM, `--dev` |
