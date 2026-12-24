@@ -116,6 +116,10 @@ const stateBytes = 36;
 const binaryHead = 18;
 const headerWait = 16 * 1024 * 1024;
 const shortLine = 1024 * 1024;
+const longLine = 4 * shortLine;
+
+// The largest file Blood reads, DX_INPUT_LIMIT.
+const largest = 1024 * shortLine;
 
 // The states Blood gives of a stream, which `phase` holds.
 const HEADER = 0;
@@ -132,6 +136,9 @@ class DXFStream {
   #checked = 0;
   // The pieces whose encoding is not known yet, by where they were copied to.
   #waiting = [];
+  // Where the line now open starts, and its length when it was last checked.
+  #line = 0;
+  #seen = 0;
   #first;
   #header = 0;
   #copied;
@@ -146,6 +153,9 @@ class DXFStream {
     const at = this.#size;
     this.#size += chunk.length;
 
+    // Past the end of the DXF only the digest needs the bytes, and Blood is not asked.
+    if (this.#size > largest) throw new ReadError(`The DXF is larger than ${largest} bytes`);
+
     if (this.#size > this.#file.length) {
       const file = new Uint8Array(Math.max(this.#size, 2 * this.#file.length));
       file.set(this.#file.subarray(0, at));
@@ -153,7 +163,7 @@ class DXFStream {
     }
 
     this.#file.set(chunk, at);
-    const [, phase, , , , , from] = this.#state;
+    const [, phase] = this.#state;
 
     if (phase === PAST_END || chunk.length === 0) return;
 
@@ -163,8 +173,22 @@ class DXFStream {
       if (this.#checked < binaryHead || this.#size >= headerWait) return this.#check(false);
     }
 
-    // A piece with no line end only grows the line it is in.
-    if (chunk.includes(10) || this.#size - from > shortLine) this.#check(false);
+    const feed = chunk.lastIndexOf(10);
+
+    if (feed >= 0) {
+      this.#line = at + feed + 1;
+      this.#seen = 0;
+
+      return this.#check(false);
+    }
+
+    // A piece with no line end only grows the line it is in. Blood looks at one that may be too
+    // long, and again once it has grown by an eighth, as a character may take several bytes.
+    const open = this.#size - this.#line;
+
+    if (open <= Math.max(phase === HEADER ? longLine : shortLine, (this.#seen * 9) / 8)) return;
+    this.#seen = open;
+    this.#check(false);
   }
 
   end() {

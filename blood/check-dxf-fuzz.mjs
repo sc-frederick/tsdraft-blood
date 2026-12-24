@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { isObjectOrArray } from "../src/guards.ts";
-import { fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
+import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
 import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 import { createEngine } from "./engine.mjs";
@@ -259,6 +259,50 @@ function engineOf(call) {
   });
 }
 
+const dxf = (...lines) => new TextEncoder().encode(lines.join("\n") + "\n");
+
+const section = (name, ...lines) => ["0", "SECTION", "2", name, ...lines, "0", "ENDSEC"];
+
+// An insert with a color of a book, on the second of two sheets.
+const bookColor = (() => {
+  const d = createDrawing();
+  d.block("PART", {}, () => d.line([0, 0], [1, 1]));
+  d.layout("One", { paper: "ARCH D" }, () => d.line([0, 0], [3, 4]));
+  d.layout("Two", { paper: "ARCH D" }, () => d.insert("PART", [1, 1]));
+
+  return new TextEncoder().encode(
+    toDXF(d.build()).replace(
+      /(\n *0\r?\nINSERT\r?\n[^]*?\n *8\r?\n[^\n]*\n)/,
+      "$1 62\r\n1\r\n420\r\n16711680\r\n430\r\nPANTONE$$Red\r\n",
+    ),
+  );
+})();
+
+// Files that once read otherwise, with their options and form.
+const fixed = [
+  [bookColor, { geometry: true, only: { layouts: ["One"] } }, 0],
+  [bookColor, { only: { layouts: ["One"] } }, 0],
+  [
+    // The height of a linetype's text past the doubles.
+    dxf(
+      ...section(
+        "TABLES",
+        ...["0", "TABLE", "2", "STYLE", "0", "STYLE", "5", "A1", "100", "AcDbTextStyleTableRecord"],
+        ...["2", "TALL", "40", "1e200", "3", "txt", "0", "ENDTAB"],
+        ...["0", "TABLE", "2", "LTYPE", "0", "LTYPE", "5", "A2", "100", "AcDbLinetypeTableRecord"],
+        ...["2", "GAS", "70", "0", "73", "2", "40", "1", "49", "0.5", "74", "2", "75", "0"],
+        ...["340", "A1", "46", "1e200", "9", "GAS", "49", "-0.5", "74", "0", "0", "ENDTAB"],
+      ),
+      ...["0", "EOF"],
+    ),
+    { geometry: true },
+    0,
+  ],
+  // Lines too long for a read, which arrive in many pieces.
+  [dxf("9".repeat(4_200_000)), {}, 65_536],
+  [dxf(...section("ENTITIES", "0", "TEXT", "1", "x".repeat(1_100_000))), {}, 16_384],
+];
+
 const engines = [];
 
 if (given.backend !== "wasm") engines.push(["native", nativeEngine(engineOf)]);
@@ -299,7 +343,7 @@ if (given.again) {
 } else {
   // The writer's fixtures have what the seeds lack, such as gradients.
   const written = cadFixtures.map(([, json]) => Buffer.from(toDXF(fromJSON(json))));
-  const files = [...seedFiles(), ...written];
+  const files = [...seedFiles(), ...written, bookColor];
   // A string and a stream of one-byte pieces of a large file take most of the time.
   const small = files.filter((f) => f.length < 100_000);
 
@@ -307,6 +351,12 @@ if (given.again) {
     const next = random(Number(given.seed));
     const end = performance.now() + 1000 * Number(given.seconds);
     const count = { reads: 0, errors: 0 };
+
+    for (const [bytes, options, form] of fixed) {
+      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+
+      if (found) keep(found, bytes, options, form);
+    }
 
     while (performance.now() < end) {
       const list = next() < 0.8 ? small : files;
