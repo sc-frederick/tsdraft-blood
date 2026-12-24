@@ -31,7 +31,7 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 ### Calls Blood declined
 
-Of the 127,700 saved library calls, 121,677 give the saved output. Blood declined the other 6,023, as
+Of the 127,700 saved library calls, 122,769 give the saved output. Blood declined the other 4,931, as
 it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
 declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
 them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
@@ -39,7 +39,6 @@ them. The library's own tests, which the other tracks replay, are the better mea
 | Calls | Declined | Of |
 | ----- | -------- | -- |
 | `author-api` | 1,227 | 2,841 |
-| `paragraph` | 1,099 | 40,217 |
 | `dxf-r2018` | 812 | 1,037 |
 | `model` | 782 | 2,165 |
 | `raster` | 470 | 702 |
@@ -49,8 +48,8 @@ them. The library's own tests, which the other tracks replay, are the better mea
 | `lint-input` | 99 | 496 |
 | `live-render` | 71 | 294 |
 | `pdf-pages` | 70 | 88 |
-| `path` | 37 | 65 |
-| 85 others | 296 | 73,041 |
+| `path` | 35 | 65 |
+| 86 others | 305 | 113,258 |
 
 ## Which track has each library test file
 
