@@ -75,12 +75,16 @@ export function save(name, value, { keep = false } = {}) {
   return value;
 }
 
+/** Saved from TypeScript that is only on the `blood` branch now, so no capture file here writes it. */
+const KEPT = /^examples\/copperleaf/;
+
 /** Remove data no capture file writes any more. Only right after a full run. */
 export function prune() {
   for (const entry of readdirSync(DATA, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
     const name = relative(DATA, path);
+    if (KEPT.test(name)) continue;
     if (!saved.has(name) && !saved.has(name.replace(/\.(gz|zst|sum)$/, ""))) rmSync(path);
   }
 }

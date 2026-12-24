@@ -18,6 +18,10 @@ The last column is the same Blood file before the builder took plain values (`BU
 | Site plan         |              954 |     40,684 |         561 |     29,801 |  0.73 | 31,418 |
 | Shower            |            2,106 |     61,176 |       1,308 |     67,359 |  1.10 | 69,433 |
 | Plan set, 27 files |           12,591 |    428,695 |       6,684 |    367,065 |  0.86 | 376,973 |
+| Copperleaf, code  |           20,294 |    739,029 |      16,929 |    934,076 |  1.26 |       - |
+| Copperleaf, data  |           33,161 |  1,791,790 |       4,691 |    488,760 |  0.27 |       - |
+
+Copperleaf's data was JSON. The Blood data has only the fields a sheet reads.
 
 ## Compile errors
 
@@ -28,6 +32,7 @@ The last column is the same Blood file before the builder took plain values (`BU
 | Shower                             |                        3 |      9 | 5 coordinates in the last digit |
 | Plan set, 15 sheets                |                        - |     36 | See below                       |
 | Plan set, to the new builder style |                       15 |     43 | None                            |
+| Copperleaf, 29 sheets              |                        - |    271 | 18 places, from 2 causes        |
 
 What the errors were:
 
@@ -64,6 +69,42 @@ sheet's origin, dimensions the TypeScript left on layer 0, two notes' wording, a
 and last digits on the one-line diagram. The layer 0 dimensions, in the opening elevation on S-102,
 are a slip in the TypeScript. They are kept, with a comment, so that the bytes match.
 
+## Copperleaf was converted, not written
+
+20,000 lines were too many to write again by hand, so this one says less about writing Blood than the
+others. It went in four steps:
+
+1. The TypeScript was reworked, checked at every step against its own frozen drawing. It read its own
+   drawing back, changed lists from many modules and kept functions in records. Afterwards one struct
+   carries the drawing and what the sheets share, and the sheets run in the order they are bound.
+2. A script turned that into Blood, with types worked out from use. It began with 1,345 places it could
+   not convert and ended with none. The script is not kept.
+3. The first full type check gave 271 reports, most of them numbers that are counts in one place and
+   lengths in another, and optional values. They took the counts 271, 199, 80, 39, 11, 9 and 0.
+4. It then stopped six times while it ran: three reads past the end of a list, a missing name, a search
+   that found nothing and a layer's lineweight. The first drawing it finished had 19 of 7,427 model
+   entities missing and 5 sheets different, from two causes: a change made to a copy of a list, and an
+   optional flag read as true when it was set to false.
+
+About 200 names were then chosen by hand, since the files share one namespace and each had its own `r`,
+`w` and `B`. The result still shows its origin: the longest function is 675 lines, as it was.
+
+All 38 frozen outputs match, and so does the DXF hash in the old README. A changed set matches too: with
+the kitchen island and the primary bed moved in both versions, 41 entities change and the drawing JSON
+is the same. A higher ridge, a wider overhang and a moved bath wall are refused by both, by the same checks.
+That comparison was made once by hand and is not a test.
+
+These checks of the TypeScript are gone:
+
+- `build.mjs` and `plot.mjs` read the DXF back and held its elevations, openings and structural blocks
+  against the model. The frozen DXF stands in for them, until someone changes the set.
+- Two checks that the inputs of the calculations are the ones their results were made with, a list of table
+  columns that overflow, and three warnings about text fit on the civil sheets.
+- `bookmarks.mjs` put the sheet's title in each PDF bookmark. They now hold the number alone.
+
+It found one fault in the engine. The text check walked every insert of model space again for every viewport,
+used its 16 million steps and stopped at B-4. It now skips inserts that reach no note, as TypeScript does.
+
 ## What was awkward
 
 - `height += a + b` is `height + (a + b)`, and TypeScript had `height + a + b`. The last digit
@@ -84,6 +125,11 @@ are a slip in the TypeScript. They are kept, with a comment, so that the bytes m
   the wrong one on gets `Linetype "\u0000"` from the build.
 - Files under the package folder are compiled, whatever they are for. Copies of the examples that a test
   wrote to `dist/` broke every later build with `duplicate_definition`.
+- All files of a set share one namespace, `priv` names too. Two sheets can't each have a `const w`, and a
+  short constant in one file makes every other file's local `w` a clash.
+- A record can't be read by a name held in a string. Data looked up both ways needs a list of pairs beside it.
+- A loop variable, an element of a list and a field are copies. Changing one changes nothing, with no warning.
+  This was one of the two differences in Copperleaf.
 - `blood check` and `blood lint` can't run at once: the second one ends the first.
 
 What the new style improved: no `.Some(...)`, no `?` on drawing calls, tuples for points, and wrappers
