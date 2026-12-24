@@ -25,6 +25,7 @@ import type {
 import type { EditPlan } from "./worker/protocol.ts";
 import { layoutFile, pictureTwin } from "./sheet-names.ts";
 import { writeWhole } from "./write-whole.ts";
+import type { Plotted } from "./pdf.ts";
 
 export interface RenderOptions {
   /** Working folder for paths supplied by the caller. */
@@ -142,16 +143,26 @@ export function dxfPathProblem(file: string, dxf: string, over?: string): string
 
 /** Builds `file`, a real path, once and writes its pictures, as `tsdraft render` does. */
 export async function render(file: string, options: RenderOptions): Promise<Rendered> {
+  // The plotter loads only for --pdf, and before anything is built or written, as a static
+  // import would: a plotter that fails to load stops the command first.
+  const pdf = options.pdf ? await import("./pdf.ts") : undefined;
   // The compiler never outlives the render that started it, whatever ends the render.
   const stopCheck = new AbortController();
   const stop = (): void => stopCheck.abort();
   options.signal?.addEventListener("abort", stop, { once: true });
 
+  const release = pdf?.holdPlotter();
+  // Aborted once the render is over, for a plot it never came to. A cancel still finishes the plot
+  // the command is waiting for.
+  const unread = new AbortController();
+
   try {
-    return await rendered(file, options, stopCheck.signal);
+    return await rendered(file, options, stopCheck.signal, unread.signal, pdf);
   } finally {
     options.signal?.removeEventListener("abort", stop);
     stopCheck.abort();
+    unread.abort();
+    await release?.();
   }
 }
 
@@ -159,6 +170,8 @@ async function rendered(
   file: string,
   options: RenderOptions,
   stopCheck: AbortSignal,
+  unread: AbortSignal,
+  pdf: typeof import("./pdf.ts") | undefined,
 ): Promise<Rendered> {
   const { builder, width, view } = options;
   let pngFailure: { kind: "png-unavailable" | "png-failed"; message: string } | undefined;
@@ -167,10 +180,6 @@ async function rendered(
     pngFailure ??= { kind, message };
     options.warn?.(message);
   };
-
-  // The plotter loads only for --pdf, and before anything is built or written, as a static
-  // import would: a plotter that fails to load stops the command first.
-  const pdf = options.pdf ? await import("./pdf.ts") : undefined;
 
   // The renderer's process starts while the drawing is built, unless no PNG is wanted. Its
   // modules load before the build starts, so their load time never counts against --timeout.
@@ -184,8 +193,9 @@ async function rendered(
   let pngMs: number | undefined;
   const root = projectRoot(file);
   const building = builder.build(file, root, width);
-  // The machine's fonts are looked for while the drawing is built.
+  // The machine's fonts are looked for, and the plotter's process starts, while the drawing is built.
   faces();
+  pdf?.startPlotter();
   const outcome = await building;
 
   if (options.closeBuilder) builder.close();
@@ -198,6 +208,18 @@ async function rendered(
   }
 
   const known = projectFaces(root, outcome.fontFiles, options.cwd);
+
+  const unplot = options.interrupt ? AbortSignal.any([unread, options.interrupt]) : unread;
+
+  // The sheets are plotted while their PNGs are drawn, and their PDFs are written after those.
+  const plots =
+    pdf && outcome.ok && outcome.svg && !outcome.view && !outcome.drawing?.omitted?.length
+      ? plotSheets(
+          (pictures) => pdf.plot(pictures, known, unplot),
+          outcome.layouts.map((sheet) => sheet.svg),
+          () => options.signal?.aborted === true || stopCheck.aborted,
+        )
+      : undefined;
 
   type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -448,12 +470,9 @@ async function rendered(
           "The drawing has no layout to plot. Add a layout before requesting a PDF";
       } else if (pdf) {
         options.interrupt?.throwIfAborted();
-        const { plot } = pdf;
-        const omitted = outcome.drawing?.omitted?.length ?? 0;
-
         const cancelled = () => options.signal?.aborted === true;
 
-        if (omitted > 0) {
+        if (!plots) {
           outputs.pdfError =
             "The build left out what lint refused, which drawing.omitted lists, so its sheets are not plotted";
 
@@ -463,13 +482,13 @@ async function rendered(
           for (const [i, sheet] of sheets.entries()) {
             options.interrupt?.throwIfAborted();
             const made = layouts[i]!;
+            const plotted = cancelled() ? undefined : await plots.sheets[i];
 
-            if (cancelled()) {
+            if (!plotted) {
               made.pdfError = PDF_CANCELLED;
               continue;
             }
 
-            const plotted = await plot([sheet.svg], known, options.interrupt);
             made.pdfError = plotted.error;
 
             if (plotted.pdf) {
@@ -482,18 +501,13 @@ async function rendered(
 
           options.interrupt?.throwIfAborted();
           const unplotted = layouts.find((made) => made.pdf === null);
+          const plotted = cancelled() || unplotted ? undefined : await plots.set;
 
-          if (cancelled()) {
-            outputs.pdfError = PDF_CANCELLED;
-          } else if (unplotted) {
+          if (unplotted && !cancelled()) {
             outputs.pdfError = `The sheet ${JSON.stringify(unplotted.name)} could not be plotted, so the set is not`;
+          } else if (!plotted) {
+            outputs.pdfError = PDF_CANCELLED;
           } else {
-            const plotted = await plot(
-              sheets.map((sheet) => sheet.svg),
-              known,
-              options.interrupt,
-            );
-
             outputs.pdfError = plotted.error;
 
             if (plotted.pdf) {
@@ -656,6 +670,46 @@ async function rendered(
   if (outputs.pdfError) return { kind: "pdf-failed", state: result, message: outputs.pdfError };
 
   return { kind: "ok", state: result };
+}
+
+/** The plots of a render: undefined for one a cancel left unplotted. */
+interface Plots {
+  readonly sheets: readonly Promise<Plotted | undefined>[];
+  /** The set, a page for each sheet. Undefined too when a sheet has no PDF. */
+  readonly set: Promise<Plotted | undefined>;
+}
+
+/** Plots each sheet, one after another, and then the set. None begins once `ended` gives true. */
+function plotSheets(
+  plot: (pictures: readonly string[]) => Promise<Plotted>,
+  pictures: readonly string[],
+  ended: () => boolean,
+): Plots {
+  const sheets: Promise<Plotted | undefined>[] = [];
+
+  for (const picture of pictures) {
+    const before = sheets.at(-1);
+
+    sheets.push(
+      (async () => {
+        await before;
+
+        return ended() ? undefined : plot([picture]);
+      })(),
+    );
+  }
+
+  const set = Promise.all(sheets).then((made) => {
+    // The set of one sheet is that sheet.
+    if (made.length === 1) return made[0];
+
+    return ended() || made.some((one) => !one?.pdf) ? undefined : plot(pictures);
+  });
+
+  // One that is interrupted rejects, maybe before the render comes to it.
+  for (const made of [...sheets, set]) made.catch(() => {});
+
+  return { sheets, set };
 }
 
 /**
