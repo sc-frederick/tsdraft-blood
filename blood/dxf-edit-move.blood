@@ -1,0 +1,467 @@
+// A move, a turn and a scale of one DXF record: the values of the groups that
+// hold its points, angles and sizes written again, by what each group holds in
+// each kind, and every other byte copied. Points held in the entity's own
+// coordinates go through its extrusion, which must be +Z or -Z.
+// src/edit/dxf-move.ts is the reference.
+namespace tsdraft
+
+// The splices a change of a record makes, or why it cannot be made.
+pub struct XeMade { list: Vec<XeSplice> = [], why: str = "" }
+
+priv fn xe_no(why: str) -> XeMade { XeMade { why:why.clone() } }
+
+// What a group holds: a point in the world's coordinates (pw) or the entity's
+// own (po), its X with Y and Z at 10 and 20 past it, a vector turned and
+// scaled (vw and vo), a direction turned (dw and do, and dx, where 0, 0 runs
+// along X), an angle in degrees, in degrees clockwise or in radians, a size,
+// three sizes, or a point whose Z alone is scaled, as a heavy polyline's.
+priv fn xe_role(kind: str, subclass: str, embedded: bool, c: i64) -> str {
+    let role = match kind {
+        "LINE" => match c { 10 | 11 => "pw",39 => "size",_ => "" }
+        "POINT" => match c { 10 => "pw",39 => "size",50 => "deg",_ => "" }
+        "CIRCLE" => match c { 10 => "po",39 | 40 => "size",_ => "" }
+        "ARC" => match c { 10 => "po",39 | 40 => "size",50 | 51 => "deg",_ => "" }
+        "ELLIPSE" => match c { 10 => "pw",11 => "vw",_ => "" }
+        "SPLINE" => match c { 10 | 11 => "pw",12 | 13 => "dw",_ => "" }
+        "LWPOLYLINE" => match c { 10 => "po",38 | 39 | 40 | 41 | 43 => "size",_ => "" }
+        "POLYLINE" => match c { 10 => "z",39 | 40 | 41 => "size",_ => "" }
+        "VERTEX" => match c { 10 => "po",40 | 41 => "size",50 => "deg",_ => "" }
+        "TEXT" => xe_text_role(c)
+        "ATTRIB" | "ATTDEF" => {
+            if embedded { match c { 10 => "pw",11 => "dx",40 | 41 | 46 => "size",_ => "" } }
+            else if subclass == "AcDbText" { xe_text_role(c) } else { "" }
+        }
+        "INSERT" => match c { 10 => "po",41 | 42 | 43 | 44 | 45 => "size",50 => "deg",_ => "" }
+        // Its embedded object holds its direction at 10, and its columns' sizes from 40 on.
+        "MTEXT" => {
+            if embedded { if c == 10 { "dw" } else if c == 11 { "pw" } else if c >= 40 && c <= 46 { "size" } else { "" } }
+            else { match c { 10 => "pw",11 => "dw",40 | 41 | 42 | 43 | 46 | 48 | 49 => "size",50 => "deg",_ => "" } }
+        }
+        "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" => if embedded { "" } else { xe_dimension_role(kind,subclass,c) }
+        "LEADER" => match c { 10 => "pw",40 | 41 => "size",211 => "dw",212 | 213 => "vw",_ => "" }
+        "SOLID" | "TRACE" => match c { 10 | 11 | 12 | 13 => "po",39 => "size",_ => "" }
+        "IMAGE" | "WIPEOUT" => match c { 10 => "pw",11 | 12 => "vw",_ => "" }
+        "PDFUNDERLAY" => match c { 10 => "pw",41 | 42 | 43 => "size",50 => "deg",_ => "" }
+        "ACAD_TABLE" => match subclass {
+            "AcDbBlockReference" => match c { 10 => "po",50 => "deg",_ => "" }
+            "AcDbTable" => match c { 10 => "pw",11 => "dw",_ => "" }
+            _ => ""
+        }
+        "VIEWPORT" => if subclass == "AcDbViewport" && c == 10 { "pw" } else { "" }
+        _ => ""
+    }
+    // Only these hold an embedded object a move reads.
+    if embedded && kind != "ATTRIB" && kind != "ATTDEF" && kind != "MTEXT" { "" } else { role.clone() }
+}
+
+priv fn xe_text_role(c: i64) -> str { match c { 10 | 11 => "po",39 | 40 => "size",50 => "deg",_ => "" } }
+
+priv fn xe_dimension_role(kind: str, subclass: str, c: i64) -> str {
+    if subclass == "AcDbDimension" { return match c { 10 => "pw",11 | 12 => "po",_ => "" } }
+    // The groups 40 and 41 of an arc's run along it from its own start, so a turn leaves them.
+    if kind == "ARC_DIMENSION" { return if subclass == "AcDbArcDimension" && c >= 13 && c <= 17 { "pw" } else { "" } }
+    if kind != "DIMENSION" { return if subclass == "AcDbRadialDimensionLarge" && c >= 13 && c <= 15 { "pw" } else { "" } }
+    match subclass {
+        "AcDbAlignedDimension" => match c { 13 | 14 => "pw",50 => "deg",_ => "" }
+        "AcDb2LineAngularDimension" => match c { 13 | 14 | 15 => "pw",16 => "po",_ => "" }
+        "AcDb3PointAngularDimension" => match c { 13 | 14 | 15 => "pw",_ => "" }
+        "AcDbOrdinateDimension" => match c { 13 | 14 => "pw",_ => "" }
+        "AcDbRadialDimension" | "AcDbDiametricDimension" => if c == 15 { "pw" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn xe_moves(kind: str) -> bool {
+    match kind {
+        "LINE" | "POINT" | "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE" | "LWPOLYLINE" | "POLYLINE" | "VERTEX" | "TEXT" | "ATTRIB" | "ATTDEF" |
+        "INSERT" | "MTEXT" | "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" | "LEADER" | "SOLID" | "TRACE" | "IMAGE" | "WIPEOUT" |
+        "PDFUNDERLAY" | "ACAD_TABLE" | "VIEWPORT" | "SEQEND" => true
+        _ => false
+    }
+}
+
+// The extrusion of a record: 1 for +Z, -1 for -Z, and 0 for any other.
+priv fn xe_facing(groups: Vec<XeGroup>) -> f64 {
+    let x = 0.0
+    let y = 0.0
+    let z = 1.0
+    for g in groups {
+        if g.code == 1001 { break }
+        if g.code == 210 { x = xe_number(g) } else if g.code == 220 { y = xe_number(g) } else if g.code == 230 { z = xe_number(g) }
+    }
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || x.abs() > 1e-12 || y.abs() > 1e-12 { return 0.0 }
+    if z > 0.0 { 1.0 } else if z < 0.0 { -1.0 } else { 0.0 }
+}
+
+// The face a heavy polyline gives its vertices. A 3D one's are the world's
+// whatever extrusion it holds.
+priv fn xe_vertex_face(polyline: Vec<XeGroup>) -> f64 {
+    for g in polyline { if g.own && g.code == 70 && (xe_bits(xe_number(g)) & 8) != 0 { return 1.0 } }
+    xe_facing(polyline)
+}
+
+// A number as JavaScript's bitwise operators take it.
+priv fn xe_bits(x: f64) -> i64 { if x.is_finite() { dx_int32(x) } else { 0 } }
+
+priv struct XeMover { t: Xf, face: f64, out: Vec<XeSplice> = [], problem: str = "" }
+
+pub fn XeMover.done(move m: XeMover) -> XeMade {
+    if m.problem.is_empty() { XeMade { list:std.mem.replace(mut m.out,[]) } } else { xe_no("the record holds ${m.problem}") }
+}
+
+pub fn XeMover.whole(m: XeMover) -> bool { m.t.rotate%360.0 == 0.0 }
+
+pub fn XeMover.fault(mut m: XeMover, why: str) { if m.problem.is_empty() { m.problem = why.clone() } }
+
+pub fn XeMover.point(mut m: XeMover, x: XeGroup, y: XeGroup, world: bool) fails { DrawingError } {
+    let p = GeoPoint { x:xe_number(x),y:xe_number(y) }
+    let q = if world { xf_point(m.t,p) } else { de_own(xf_point(m.t,de_own(p,m.face)),m.face) }
+    if q.x != p.x { xe_set(mut m.out,x,q.x)? }
+    if q.y != p.y { xe_set(mut m.out,y,q.y)? }
+}
+
+pub fn XeMover.vector(mut m: XeMover, x: XeGroup, y: XeGroup, world: bool, scaled: bool, along: bool = false) fails { DrawingError } {
+    let held = GeoPoint { x:xe_number(x),y:xe_number(y) }
+    let v = if along && held.x == 0.0 && held.y == 0.0 && !m.whole() { GeoPoint { x:1.0,y:0.0 } } else { held }
+    if !world { v = de_own(v,m.face) }
+    let q = if scaled { xf_vector(m.t,v) } else { xf_direction(m.t,v) }
+    if !world { q = de_own(q,m.face) }
+    if q.x != held.x { xe_set(mut m.out,x,q.x)? }
+    if q.y != held.y { xe_set(mut m.out,y,q.y)? }
+}
+
+pub fn XeMover.angle(mut m: XeMover, g: XeGroup, clockwise: bool = false) fails { DrawingError } {
+    let a = xe_number(g)
+    if m.whole() || !a.is_finite() { return }
+    xe_set(mut m.out,g,xf_degrees(a+(if clockwise { -m.face } else { m.face })*m.t.rotate))?
+}
+
+pub fn XeMover.radians(mut m: XeMover, g: XeGroup) fails { DrawingError } {
+    let a = xe_number(g)
+    if m.whole() || !a.is_finite() { return }
+    let turn = 2.0*std.f64.PI
+    let kept = (a+m.face*(m.t.rotate*std.f64.PI/180.0))%turn
+    xe_set(mut m.out,g,if kept < 0.0 { kept+turn } else { kept })?
+}
+
+pub fn XeMover.size(mut m: XeMover, g: XeGroup) fails { DrawingError } {
+    if m.t.scale != 1.0 { xe_set(mut m.out,g,xe_number(g)*m.t.scale)? }
+}
+
+// Whether a point's Z comes later in the record than right after its Y.
+priv fn xe_apart(groups: Vec<XeGroup>, from: u64, code: i64) -> bool {
+    for k in from..groups.len() {
+        if groups[k].code == code { break }
+        if groups[k].code == code+20 { return true }
+    }
+    false
+}
+
+// Applies a role to the group at `i`, and returns how many groups it took.
+pub fn XeMover.apply(mut m: XeMover, groups: Vec<XeGroup>, i: u64, role: str) -> u64 fails { DrawingError } {
+    let c = groups[i].code
+    let paired = i+1 < groups.len() && groups[i+1].code == c+10
+    let deep = paired && i+2 < groups.len() && groups[i+2].code == c+20
+    let took: u64 = if deep { 3 } else if paired { 2 } else { 1 }
+    match role {
+        "pw" | "po" => {
+            if !paired { m.fault("a point whose group $c has no ${c+10} after it"); return 1 }
+            // A scale changes the Z, which must then be found where it belongs, after its Y.
+            if !deep && m.t.scale != 1.0 && xe_apart(groups,i+2,c) { m.fault("a point whose group ${c+20} is not after its ${c+10}") }
+            m.point(groups[i],groups[i+1],role == "pw")?
+            if deep { m.size(groups[i+2])? }
+        }
+        "vw" | "vo" | "dw" | "dx" | "do" => {
+            if !paired { m.fault("a vector whose group $c has no ${c+10} after it"); return 1 }
+            m.vector(groups[i],groups[i+1],role != "vo" && role != "do",role == "vw" || role == "vo",role == "dx")?
+        }
+        "deg" | "cw" => { m.angle(groups[i],role == "cw")?; return 1 }
+        "rad" => { m.radians(groups[i])?; return 1 }
+        "size" => { m.size(groups[i])?; return 1 }
+        "s3" => { for k in 0..took { m.size(groups[i+k])? } }
+        "z" => { if deep { m.size(groups[i+2])? } }
+        _ => { return 1 }
+    }
+    took
+}
+
+// A group the file leaves out at its default, written when the edit makes it
+// another value: after the last group of its subclass that `after` names.
+priv struct XeOptional { subclass: str, marker: str = "", code: i64, size: bool = false, after: Vec<i64> }
+
+priv fn xe_optional(kind: str) -> Vec<XeOptional> {
+    let out: Vec<XeOptional> = []
+    match kind {
+        "INSERT" | "PDFUNDERLAY" => {
+            let subclass = if kind == "INSERT" { "AcDbBlockReference" } else { "AcDbUnderlayReference" }
+            out.push(XeOptional { subclass:subclass.clone(),code:41,size:true,after:[30,20] })
+            out.push(XeOptional { subclass:subclass.clone(),code:42,size:true,after:[41,30,20] })
+            out.push(XeOptional { subclass:subclass.clone(),code:43,size:true,after:[42,41,30,20] })
+            out.push(XeOptional { subclass:subclass.clone(),code:50,after:[43,42,41,30,20] })
+        }
+        "TEXT" | "ATTRIB" | "ATTDEF" => { out.push(XeOptional { subclass:"AcDbText",code:50,after:[1,40] }) }
+        "POINT" => { out.push(XeOptional { subclass:"AcDbPoint",code:50,after:[230,30,20,39] }) }
+        "MTEXT" => { out.push(XeOptional { subclass:"AcDbMText",code:50,after:[43,42,31,21,7] }) }
+        "DIMENSION" => { out.push(XeOptional { subclass:"AcDbAlignedDimension",marker:"AcDbRotatedDimension",code:50,after:[34,24,14] }) }
+        _ => {}
+    }
+    out
+}
+
+// Moves one record. `owner` holds the groups of the heavy polyline a vertex is
+// in, whose coordinates it holds its point in, and `inks` the ink of each text
+// a mirror turns.
+priv fn xe_move(kind: str, held: Vec<XeGroup>, t: Xf, owner: Vec<XeGroup>, inks: std.BTreeMap<str,DeInk>) -> XeMade fails { DrawingError } {
+    // A comment may sit between a point's X and its Y. The splices go by place, so it is left out.
+    let groups: Vec<XeGroup> = []
+    for g in held { if g.code != 999 { groups.push(g.clone()) } }
+    if t.mirror { return xe_mirror(kind,groups,t,owner,inks)? }
+    if kind == "HATCH" { return xe_move_hatch(groups,t)? }
+    if kind == "MULTILEADER" { return xe_move_leader(groups,t)? }
+    if kind == "OLE2FRAME" { return xe_move_ole(groups,t)? }
+    if !xe_moves(kind) { return xe_no("a $kind is not moved by this version of tsdraft") }
+    let face = if owner.is_empty() { xe_facing(groups) } else { xe_vertex_face(owner) }
+    if face == 0.0 { return xe_no("the $kind is not in the plan's plane") }
+    let m = XeMover { t:t.clone(),face }
+    // The end of the last group of each code, by its subclass, and in the embedded object.
+    let last: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let inner: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    let subclass = ""
+    let embedded = false
+    let skip: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !g.own { continue }
+        if embedded { inner.insert(g.code,g.end) }
+        else { last.insert(if g.code == 100 { "${g.text.trim()}:100" } else { "$subclass:${g.code}" },g.end) }
+        if skip > 0 { skip -= 1; continue }
+        if g.code == 100 { subclass = g.text.trim() }
+        if g.code == 101 { embedded = true }
+        if g.code == 0 || g.code == 100 || g.code == 101 { continue }
+        let role = xe_role(kind,subclass,embedded,g.code)
+        if !role.is_empty() { skip = m.apply(groups,i,role)?-1 }
+    }
+    if kind == "SPLINE" && t.scale != 1.0 { xe_knots(groups,t.scale,mut m.out)? }
+    let eol = xe_eol(groups)
+    // An embedded paragraph that leaves out its direction runs along X: a turn writes one.
+    if (kind == "ATTRIB" || kind == "ATTDEF") && !inner.is_empty() && !inner.contains(11) && !m.whole() {
+        for c in [46i64,41i64,40i64,10i64] {
+            let at = inner.get_cloned(c) ?? continue
+            let d = xf_direction(t,GeoPoint { x:1.0,y:0.0 })
+            m.out.push(xe_add(at,"${xe_pair(11,xe_shortest(d.x),eol)}${xe_pair(21,xe_shortest(d.y),eol)}${xe_pair(31,"0",eol)}"))
+            break
+        }
+    }
+    for o in xe_optional(kind) {
+        if last.contains("${o.subclass}:${o.code}") || !last.contains("${o.subclass}:100") { continue }
+        if !o.marker.is_empty() && !last.contains("${o.marker}:100") { continue }
+        let value = if o.size { t.scale } else { xf_degrees(face*t.rotate) }
+        if value == (if o.size { 1.0 } else { 0.0 }) { continue }
+        let at = last.get_cloned("${o.subclass}:100") ?? 0
+        for c in o.after { if last.get_cloned("${o.subclass}:$c") is .Some(end) { at = end; break } }
+        m.out.push(xe_add(at,xe_pair(o.code,xe_shortest(value),eol)))
+    }
+    m.done()
+}
+
+// The knots of a spline by fit points, scaled as the readers fit them again.
+priv fn xe_knots(groups: Vec<XeGroup>, scale: f64, mut out: Vec<XeSplice>) fails { DrawingError } {
+    if xe_find(groups,11) == XE_NONE { return }
+    let flags = xe_bits(xe_value(groups,70))
+    let by = if (flags & 64) != 0 { scale.sqrt() } else if (flags & 128) == 0 && (flags & 32) != 0 { scale } else { 1.0 }
+    if by == 1.0 { return }
+    for g in groups { if g.own && g.code == 40 { xe_set(mut out,g,xe_number(g)*by)? } }
+}
+
+// An arc edge's start and end: turned the way the edge runs, with its span
+// kept, so a whole circle from 0 to 360 stays one.
+pub fn XeMover.arc_edge(mut m: XeMover, groups: Vec<XeGroup>, i: u64) -> u64 fails { DrawingError } {
+    if i+1 >= groups.len() || groups[i+1].code != 51 { return 0 }
+    if m.whole() { return 1 }
+    let clockwise = false
+    for k in i+2..groups.len() {
+        let c = groups[k].code
+        if c == 72 || c == 92 || c == 97 { break }
+        if c == 73 { clockwise = xe_number(groups[k]) == 0.0 }
+    }
+    let a = xe_number(groups[i])
+    let b = xe_number(groups[i+1])
+    if !a.is_finite() || !b.is_finite() { return 1 }
+    let turned = xf_degrees(a+(if clockwise { -m.face } else { m.face })*m.t.rotate)
+    xe_set(mut m.out,groups[i],turned)?
+    xe_set(mut m.out,groups[i+1],turned+(b-a))?
+    1
+}
+
+// A hatch: its loops' points and edges, its pattern's lines, its seed points
+// and its gradient.
+priv fn xe_move_hatch(groups: Vec<XeGroup>, t: Xf) -> XeMade fails { DrawingError } {
+    let face = xe_facing(groups)
+    if face == 0.0 { return xe_no("the HATCH is not in the plan's plane") }
+    let m = XeMover { t:t.clone(),face }
+    let inside = false
+    let elevation = true
+    let edge: f64 = 0.0
+    let polyline = false
+    let after = false
+    let skip: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !g.own { continue }
+        if skip > 0 { skip -= 1; continue }
+        let c = g.code
+        if c == 100 { inside = g.text.trim() == "AcDbHatch"; continue }
+        if !inside { continue }
+        let role = ""
+        match c {
+            10 => { role = if elevation { "z" } else { "po" }; elevation = false }
+            92 => { polyline = (xe_bits(xe_number(g)) & 2) != 0; edge = 0.0 }
+            72 => { if !polyline { edge = xe_number(g) } }
+            11 => { role = if edge == 3.0 { "vo" } else { "po" } }
+            12 | 13 => { if edge == 4.0 { role = "do" } }
+            40 => { if edge == 2.0 && !after { role = "size" } }
+            50 => { if edge == 2.0 && !after { skip = m.arc_edge(groups,i)? } }
+            75 => { after = true; edge = 0.0 }
+            // The pattern's angle is the world's, each line's the hatch's own.
+            52 => { role = if face == 1.0 { "deg" } else { "cw" } }
+            53 => { role = "deg" }
+            41 => { if after { role = "size" } }
+            // A pattern line's base point, X at 43 and Y at 44, and its offset at 45 and 46.
+            43 => { if i+1 < groups.len() && groups[i+1].code == 44 { m.point(g,groups[i+1],false)?; skip = 1 } }
+            45 => { if i+1 < groups.len() && groups[i+1].code == 46 { m.vector(g,groups[i+1],false,true)?; skip = 1 } }
+            49 => { role = "size" }
+            460 => { role = "rad" }
+            _ => {}
+        }
+        if !role.is_empty() { skip = m.apply(groups,i,role)?-1 }
+    }
+    m.done()
+}
+
+// What each group of a multileader holds in each of its sections.
+priv fn xe_leader_role(section: str, c: i64) -> str {
+    match section {
+        "context" => match c {
+            10 | 12 | 15 | 110 => "pw"
+            13 | 111 | 112 => "dw"
+            16 => "s3"
+            42 | 46 => "rad"
+            41 | 43 | 44 | 140 | 142 | 143 | 145 => "size"
+            _ => ""
+        }
+        "leader" => match c { 10 | 12 | 13 => "pw",11 => "dw",40 => "size",_ => "" }
+        "line" => match c { 10 | 11 | 12 => "pw",_ => "" }
+        "after" => match c { 41 | 42 => "size",43 => "rad",_ => "" }
+        _ => ""
+    }
+}
+
+// A multileader: its context, and in it each leader and leader line, each with
+// its own meaning of a code, and its block content's matrix, row by row.
+priv fn xe_move_leader(groups: Vec<XeGroup>, t: Xf) -> XeMade fails { DrawingError } {
+    let m = XeMover { t:t.clone(),face:1.0 }
+    let section = "entity"
+    let cells: Vec<u64> = []
+    let skip: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !g.own { continue }
+        if skip > 0 { skip -= 1; continue }
+        let v = g.text.trim()
+        let c = g.code
+        if c == 300 && v == "CONTEXT_DATA{" { section = "context" }
+        else if c == 302 && v == "LEADER{" { section = "leader" }
+        else if c == 304 && v == "LEADER_LINE{" { section = "line" }
+        else if c == 305 { section = "leader" }
+        else if c == 303 { section = "context" }
+        else if c == 301 { section = "after" }
+        else if c == 47 && section == "context" { cells.push(i) }
+        else {
+            let role = xe_leader_role(section,c)
+            if !role.is_empty() { skip = m.apply(groups,i,role)?-1 }
+        }
+    }
+    if cells.len() == 16 {
+        for j in 0..4 {
+            let from = GeoPoint { x:xe_number(groups[cells[j]]),y:xe_number(groups[cells[4+j]]) }
+            let p = if j < 3 { xf_vector(t,from) } else { xf_point(t,from) }
+            xe_change(mut m.out,groups[cells[j]],p.x)?
+            xe_change(mut m.out,groups[cells[4+j]],p.y)?
+            xe_change(mut m.out,groups[cells[8+j]],xe_number(groups[cells[8+j]])*t.scale)?
+        }
+    } else if !cells.is_empty() { return xe_no("the MULTILEADER's block matrix is not of 16 values") }
+    m.done()
+}
+
+// Where an OLE frame's data is among its groups: its groups 310 in order, the
+// digits of its head and its corners.
+priv struct XeOle { data: Vec<u64> = [], place: std.BTreeMap<i64,u64> = std.BTreeMap.new(), head: Vec<u8> = [], lower: bool = false }
+
+priv fn xe_ole(groups: Vec<XeGroup>) -> Option<XeOle> {
+    let out = XeOle {}
+    let inside = false
+    let stated: Option<str> = .None
+    let digits: u64 = 0
+    let text = ""
+    for i in 0..groups.len() {
+        let c = groups[i].code
+        if c == 1001 { break }
+        if c == 100 { inside = groups[i].text == "AcDbOle2Frame"; continue }
+        if !inside { continue }
+        if c == 90 { if stated.is_none() { stated = .Some(groups[i].text.trim()) } }
+        else if c == 310 && stated.is_some() {
+            let v = groups[i].text
+            for k in 0..v.len() { if std.enc.hex_nibble(v.byte(k)).is_none() { return .None } }
+            out.data.push(i)
+            digits += v.len()
+            if text.len() < 196 { text.push(v[0..std.num.min(v.len(),196-text.len())]) }
+        } else if (c == 10 || c == 20 || c == 30 || c == 11 || c == 21 || c == 31) && !out.place.contains(c) { out.place.insert(c,i) }
+    }
+    let word = stated ?? return .None
+    for k in 0..word.len() { if !std.text.is_ascii_digit(word.byte(k)) { return .None } }
+    let size = std.num.parse_u64(word) ?? return .None
+    if size < 98 || size > XE_RECORDS*64 || digits != 2*size { return .None }
+    out.head = std.enc.hex_decode_vec(text) ?? return .None
+    out.lower = text != text.ascii_upper_str()
+    if ole_word(out.head,0) != 0x5580 { return .None }
+    for k in 0..12 { if !(std.f64.from_bits(std.bytes.load_u64_le(out.head,2+8*k)).abs() <= DE_OLE_MOST) { return .None } }
+    .Some(move out)
+}
+
+// An OLE frame: the corners its data holds, and its groups 10 and 11 made from
+// the first and the third.
+priv fn xe_move_ole(groups: Vec<XeGroup>, t: Xf) -> XeMade fails { DrawingError } {
+    let .Some(held) = xe_ole(groups) else { return xe_no("the OLE frame's data is not one CAD programs place") }
+    let corners: Vec<f64> = []
+    let digits = held.lower
+    let made = std.enc.hex_str(held.head[0..2]).ascii_upper_str()
+    for k in 0..4 {
+        let at = 2+24*k
+        let p = xf_point(t,GeoPoint { x:std.f64.from_bits(std.bytes.load_u64_le(held.head,at)),y:std.f64.from_bits(std.bytes.load_u64_le(held.head,at+8)) })
+        for v in [p.x,p.y,std.f64.from_bits(std.bytes.load_u64_le(held.head,at+16))*t.scale] {
+            // A reader leaves a frame unread past the bound, so the edit would write one it cannot read.
+            if !(v.abs() <= DE_OLE_MOST) {
+                return xe_no("the OLE frame's corners would pass ${model_number(DE_OLE_MOST)}, past which a read leaves a frame unread")
+            }
+            corners.push(v)
+            for b in 0..8 { made.push(std.text.fmt_hex_u64_upper((v.to_bits() >> (8*b)) & 255,2)) }
+        }
+    }
+    if digits { made = made.ascii_lower_str() }
+    let out: Vec<XeSplice> = []
+    let at: u64 = 0
+    // The head may run over groups of any length, an empty one among them.
+    for i in held.data {
+        if at >= made.len() { break }
+        let g = groups[i]
+        let take = std.num.min(g.text.len(),made.len()-at)
+        if made[at..at+take] != g.text[0..take] {
+            out.push(XeSplice { from:g.value,to:g.stop,text:"${made[at..at+take]}${g.text[take..g.text.len()]}" })
+        }
+        at += take
+    }
+    for (code,k) in [(10i64,0u64),(11i64,2u64)] {
+        for a in 0..3 { if held.place.get_cloned(code+10*a.to_i64()) is .Some(i) { xe_change(mut out,groups[i],corners[3*k+a])? } }
+    }
+    XeMade { list:move out }
+}

@@ -1,0 +1,247 @@
+// A mirror of one DXF record: the values of the groups that hold its points,
+// angles and bulges written again, by kind, and every other byte copied. A
+// record seen from below is mirrored in its own coordinates.
+// src/edit/dxf-mirror.ts is the reference.
+namespace tsdraft
+
+priv fn xe_mirrored(kind: str) -> bool {
+    match kind {
+        "LINE" | "POINT" | "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE" | "LWPOLYLINE" | "POLYLINE" | "VERTEX" | "SOLID" | "TRACE" | "TEXT" |
+        "ATTRIB" | "MTEXT" | "INSERT" | "SEQEND" => true
+        _ => false
+    }
+}
+
+priv struct XeMirrorer { groups: Vec<XeGroup>, classes: Vec<str> = [], embedded: Vec<bool> = [], out: Vec<XeSplice> = [], problem: str = "" }
+
+priv fn xe_mirrorer(groups: Vec<XeGroup>) -> XeMirrorer {
+    let m = XeMirrorer { groups:groups.clone() }
+    let subclass = ""
+    let embedded = false
+    for g in groups {
+        if g.own && g.code == 100 { subclass = g.text.trim() }
+        if g.own && g.code == 101 { embedded = true }
+        m.classes.push(subclass.clone())
+        m.embedded.push(embedded)
+    }
+    m
+}
+
+// The first of the record's own groups of a code in a subclass, or in any.
+pub fn XeMirrorer.at(m: XeMirrorer, code: i64, subclass: str = "", embedded: bool = false) -> u64 {
+    for i in 0..m.groups.len() {
+        if m.groups[i].own && m.groups[i].code == code && m.embedded[i] == embedded && (subclass.is_empty() || m.classes[i] == subclass) { return i }
+    }
+    XE_NONE
+}
+
+// The first of the codes the record holds, in their order.
+pub fn XeMirrorer.first(m: XeMirrorer, codes: [i64], subclass: str = "") -> u64 {
+    for c in codes { let i = m.at(c,subclass); if i != XE_NONE { return i } }
+    XE_NONE
+}
+
+pub fn XeMirrorer.value(m: XeMirrorer, i: u64, fallback: f64 = 0.0) -> f64 { if i == XE_NONE { fallback } else { xe_number(m.groups[i]) } }
+
+// The point whose X is at place `i`, its Y after it.
+pub fn XeMirrorer.held(mut m: XeMirrorer, i: u64) -> Option<GeoPoint> {
+    let c = m.groups[i].code
+    if i+1 < m.groups.len() && m.groups[i+1].code == c+10 { return .Some(GeoPoint { x:xe_number(m.groups[i]),y:xe_number(m.groups[i+1]) }) }
+    if m.problem.is_empty() { m.problem = "a point whose group $c has no ${c+10} after it" }
+    .None
+}
+
+pub fn XeMirrorer.point(mut m: XeMirrorer, i: u64, to: GeoPoint) fails { DrawingError } {
+    let p = m.held(i) ?? return
+    if to.x != p.x { xe_set(mut m.out,m.groups[i],to.x)? }
+    if to.y != p.y { xe_set(mut m.out,m.groups[i+1],to.y)? }
+}
+
+pub fn XeMirrorer.number(mut m: XeMirrorer, i: u64, x: f64) fails { DrawingError } { xe_change(mut m.out,m.groups[i],x)? }
+
+// A group the record leaves out at its default, written after another.
+pub fn XeMirrorer.insert(mut m: XeMirrorer, after: u64, code: i64, x: f64) {
+    m.out.push(xe_add(m.groups[after].end,xe_pair(code,xe_shortest(x),xe_eol(m.groups))))
+}
+
+priv fn xe_among(codes: [i64], code: i64) -> bool { for c in codes { if c == code { return true } }; false }
+
+// Each of the record's points of the codes, mirrored.
+pub fn XeMirrorer.points(mut m: XeMirrorer, t: Xf, codes: [i64], direction: bool = false) fails { DrawingError } {
+    for i in 0..m.groups.len() {
+        if !m.groups[i].own || !xe_among(codes,m.groups[i].code) { continue }
+        let p = m.held(i) ?? continue
+        m.point(i,if direction { xf_direction(t,p) } else { xf_point(t,p) })?
+    }
+}
+
+pub fn XeMirrorer.done(move m: XeMirrorer) -> XeMade {
+    if m.problem.is_empty() { XeMade { list:std.mem.replace(mut m.out,[]) } } else { xe_no("the record holds ${m.problem}") }
+}
+
+priv fn xe_mirror(kind: str, groups: Vec<XeGroup>, world: Xf, owner: Vec<XeGroup>, inks: std.BTreeMap<str,DeInk>) -> XeMade fails { DrawingError } {
+    if !xe_mirrored(kind) { return xe_no("a $kind is not mirrored by this version of tsdraft") }
+    let face = if owner.is_empty() { xe_facing(groups) } else { xe_vertex_face(owner) }
+    if face == 0.0 { return xe_no("the $kind is not in the plan's plane") }
+    let t = de_frame_of(world,face)?
+    let m = xe_mirrorer(groups)
+    if kind != "MTEXT" {
+        for i in 0..groups.len() {
+            if groups[i].own && m.embedded[i] {
+                return xe_no("the $kind holds an embedded object, paragraph text, which this version of tsdraft does not mirror")
+            }
+        }
+    }
+    match kind {
+        "LINE" => { m.points(world,[10,11])? }
+        "POINT" => {
+            m.points(world,[10])?
+            // Group 50 is reflected in the point's own coordinates.
+            let g = m.at(50)
+            let turned = xf_degrees(t.rotate-m.value(g))
+            if g != XE_NONE { m.number(g,turned)? }
+            else if turned != 0.0 {
+                let after = m.first([230,30,20,39])
+                if after == XE_NONE { return xe_no("the POINT holds no place for its group 50") }
+                m.insert(after,50,turned)
+            }
+        }
+        "CIRCLE" => { m.points(t,[10])? }
+        "ARC" => {
+            m.points(t,[10])?
+            let a = m.at(50,"AcDbArc")
+            let b = m.at(51,"AcDbArc")
+            if a == XE_NONE || b == XE_NONE { return xe_no("the ARC holds no angles") }
+            m.number(a,xf_degrees(xf_angle(t,m.value(b))))?
+            m.number(b,xf_degrees(xf_angle(t,m.value(a))))?
+        }
+        "ELLIPSE" => {
+            m.points(world,[10])?
+            let axis = m.at(11)
+            if axis == XE_NONE { return xe_no("the ELLIPSE holds no major axis") }
+            if m.held(axis) is .Some(v) { m.point(axis,xf_vector(world,v))? }
+            let a = m.at(41)
+            let b = m.at(42)
+            // A whole ellipse stays one.
+            if a != XE_NONE && b != XE_NONE && !(m.value(b)-m.value(a) >= 2.0*std.f64.PI-1e-12) {
+                let from = m.value(a)
+                m.number(a,de_radians(-m.value(b)))?
+                m.number(b,de_radians(-from))?
+            }
+        }
+        "SPLINE" => { m.points(world,[10,11])?; m.points(world,[12,13],true)? }
+        "LWPOLYLINE" => {
+            m.points(t,[10])?
+            for i in 0..groups.len() { if groups[i].own && groups[i].code == 42 { m.number(i,-m.value(i))? } }
+        }
+        "VERTEX" => {
+            m.points(t,[10])?
+            let bulge = m.at(42)
+            if bulge != XE_NONE { m.number(bulge,-m.value(bulge))? }
+            let tangent = m.at(50)
+            if tangent != XE_NONE { m.number(tangent,xf_degrees(xf_angle(t,m.value(tangent))))? }
+        }
+        "SOLID" | "TRACE" => { m.points(t,[10,11,12,13])? }
+        "TEXT" | "ATTRIB" => { return xe_mirror_text(kind,move m,t,face,inks)? }
+        "MTEXT" => { return xe_mirror_paragraph(move m,world)? }
+        "INSERT" => { return xe_mirror_insert(move m,t)? }
+        _ => {}
+    }
+    m.done()
+}
+
+// A single-line text or an attribute, whose ink is mirrored and which reads
+// the right way.
+priv fn xe_mirror_text(kind: str, move m: XeMirrorer, t: Xf, face: f64, inks: std.BTreeMap<str,DeInk>) -> XeMade fails { DrawingError } {
+    let handle = for g in m.groups { if g.code == 5 { break dx_key(g.text.trim()) } } else { "" }
+    let .Some(ink) = inks.get_cloned(handle) else { return xe_no("the $kind is not one the edit's read holds") }
+    let start = m.at(10,"AcDbText")
+    if start == XE_NONE { return xe_no("the $kind holds no point") }
+    let anchor = m.at(11,"AcDbText")
+    let angle = m.at(50,"AcDbText")
+    let flags = xe_bits(m.value(m.at(71,"AcDbText")))
+    let align = m.value(m.at(72,"AcDbText"))
+    // A text's vertical justification is its second AcDbText's 73, an attribute's its 74.
+    let valign = m.value(if kind == "TEXT" { m.at(73,"AcDbText") } else { m.at(74,"AcDbAttribute") })
+    let justified = align != 0.0 || valign != 0.0
+    if justified && anchor == XE_NONE { return xe_no("the justified $kind holds no alignment point") }
+    let to = GeoPoint { x:0.0,y:0.0 }
+    if justified { to = GeoPoint { x:m.value(anchor),y:if anchor+1 < m.groups.len() { xe_number(m.groups[anchor+1]) } else { std.f64.NAN } } }
+    // Where it starts as the read gives it, which a justified text's file may not hold.
+    ink.start = de_own(ink.start,face)
+    let made = de_placed(ink,to,justified,align,valign,m.value(angle),(flags & 2) != 0,(flags & 4) != 0,t)?
+    m.point(start,made.at)?
+    if justified { m.point(anchor,made.anchor)? }
+    if angle != XE_NONE { m.number(angle,made.rotation)? }
+    else if made.rotation != 0.0 {
+        let after = m.first([1,40],"AcDbText")
+        if after == XE_NONE { return xe_no("the $kind holds no place for its group 50") }
+        m.insert(after,50,made.rotation)
+    }
+    m.done()
+}
+
+// Paragraph text: its point and direction mirrored, its attachment the other way.
+priv fn xe_mirror_paragraph(move m: XeMirrorer, t: Xf) -> XeMade fails { DrawingError } {
+    let point = m.at(10,"AcDbMText")
+    let along = m.at(11,"AcDbMText")
+    let angle = m.at(50,"AcDbMText")
+    let attachment = m.at(71,"AcDbMText")
+    if point == XE_NONE || attachment == XE_NONE { return xe_no("the MTEXT holds no point") }
+    // Its direction, where it holds one, or else its angle.
+    let rotation = m.value(angle)
+    if along != XE_NONE {
+        let y = if along+1 < m.groups.len() { xe_number(m.groups[along+1]) } else { std.f64.NAN }
+        rotation = xf_degrees(js_atan2(y,m.value(along))*180.0/std.f64.PI)
+    }
+    let reversed = xf_reverse(rotation,t)?
+    let turned = xf_degrees(t.rotate-rotation+(if reversed { 180.0 } else { 0.0 }))
+    if m.held(point) is .Some(p) { m.point(point,xf_point(t,p))? }
+    // Its embedded object holds its attachment again at 70, its direction at 10 and its point at 11.
+    let again = m.at(70,"",true)
+    let inner = m.at(10,"",true)
+    let place = m.at(11,"",true)
+    if along != XE_NONE { if m.held(along) is .Some(v) { m.point(along,xe_turned(t,v,reversed))? } }
+    if angle != XE_NONE { m.number(angle,turned)? }
+    else if along == XE_NONE && turned != 0.0 {
+        let after = m.first([43,42,31,21,7,30],"AcDbMText")
+        if after == XE_NONE { return xe_no("the MTEXT holds no place for its group 50") }
+        m.insert(after,50,turned)
+    }
+    m.number(attachment,xf_attachment(m.value(attachment),reversed))?
+    if again != XE_NONE { m.number(again,xf_attachment(m.value(again),reversed))? }
+    if inner != XE_NONE { if m.held(inner) is .Some(v) { m.point(inner,xe_turned(t,v,reversed))? } }
+    if place != XE_NONE { if m.held(place) is .Some(p) { m.point(place,xf_point(t,p))? } }
+    m.done()
+}
+
+priv fn xe_turned(t: Xf, v: GeoPoint, reversed: bool) -> GeoPoint {
+    let d = xf_direction(t,v)
+    if reversed { GeoPoint { x:-d.x,y:-d.y } } else { d }
+}
+
+// An insert: its point mirrored, its X scale the other way, and its turn.
+priv fn xe_mirror_insert(move m: XeMirrorer, t: Xf) -> XeMade fails { DrawingError } {
+    let class = "AcDbBlockReference"
+    let point = m.at(10,class)
+    if point == XE_NONE { return xe_no("the INSERT holds no point") }
+    if m.value(m.at(70,class)) > 1.0 || m.value(m.at(71,class)) > 1.0 {
+        return xe_no("the INSERT is in rows and columns, which this version of tsdraft does not mirror")
+    }
+    if m.held(point) is .Some(p) { m.point(point,xf_point(t,p))? }
+    let scale = m.at(41,class)
+    let rotation = m.at(50,class)
+    let turned = xf_degrees(t.rotate-m.value(rotation)+180.0)
+    if scale != XE_NONE { m.number(scale,-m.value(scale))? }
+    else {
+        let after = m.first([30,20],class)
+        m.insert(if after == XE_NONE { point } else { after },41,-1.0)
+    }
+    // Texts added at one place keep their order, so a 50 the record lacks follows the 41 written.
+    if rotation != XE_NONE { m.number(rotation,turned)? }
+    else if turned != 0.0 {
+        let after = m.first([43,42,41,30,20],class)
+        m.insert(if after == XE_NONE { point } else { after },50,turned)
+    }
+    m.done()
+}
