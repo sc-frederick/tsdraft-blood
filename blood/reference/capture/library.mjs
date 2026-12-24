@@ -5,13 +5,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { files, own } from "../library-tests/files.mjs";
+import { edits, files, own } from "../library-tests/files.mjs";
 import { pack } from "../library-tests/pack.mjs";
 
 const root = join(import.meta.dirname, "../../..");
 const given = process.env.LIBRARY_RECORDED;
 const folder = given ?? mkdtempSync(join(tmpdir(), "tsdraft-library-"));
-const wanted = process.env.LIBRARY?.split(" ") ?? [...files, ...own];
+const wanted = process.env.LIBRARY?.split(" ") ?? [...files, ...own, ...edits];
 // The tests of bounded work take minutes in all, so each is recorded by itself.
 const titles = [
   ...readFileSync(join(root, "test/bounded.test.ts"), "utf8").matchAll(/^test\("([^"]*)"/gm),
