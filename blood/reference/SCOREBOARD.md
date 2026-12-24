@@ -6,7 +6,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
 | 2 drawing-tests | 515  | 146     | 55          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `bounded` (37), `intent` (1), the shape sweep (7 shares), `guide`, `docs-prose` and `time-limit` |
-| 3 reading-tests |      |         |             |                                                        |
+| 3 reading-tests | 0    | 22      | 387         | None is a Blood test yet. 414 recorded cases replay through `dist/replay`: 392 match TypeScript in every call it can replay, 22 do not. Calls to edit, picture and SVG functions are not replayed yet. All 97 `calls` files pass |
 | 4 builder       |      |         |             |                                                        |
 | 5 command       |      |         |             |                                                        |
 | 6 agents        |      |         |             |                                                        |
