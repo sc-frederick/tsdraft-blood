@@ -69,6 +69,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `format/04` call 4: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `format/05` call 15, 18, 19, 20, 26: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `images/18` call 5, 6: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
+- `inspect/19` call 11: TypeScript works out which end of a read leader's block its landing meets, and writes it in the style. Blood keeps where the file holds the block beside the leader.
 - `inspect/27` call 6: An option inside the library checks linework without a plot scale.
 - `inspect/30` call 6006: An option inside the library checks linework without a plot scale.
 - `inspect/33` call 8: An option inside the library checks linework without a plot scale.
