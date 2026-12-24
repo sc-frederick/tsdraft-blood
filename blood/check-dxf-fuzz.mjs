@@ -101,9 +101,11 @@ function leftOut(next) {
   const kinds = ["3DFACE", "TOLERANCE", "SHAPE", "XLINE", "ACAD_PROXY_ENTITY"];
 
   const records = Array.from({ length: 3 + Math.floor(next() * 8) }, (_, i) => [
-    ...["0", kinds[Math.floor(next() * kinds.length)]],
+    "0",
+    kinds[Math.floor(next() * kinds.length)],
     ...(next() < 0.7 ? ["5", `A${i}`] : []),
-    ...["8", "0"],
+    "8",
+    "0",
     ...(next() < 0.2 ? ["67", "1"] : []),
   ]);
 
