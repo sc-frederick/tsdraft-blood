@@ -132,6 +132,24 @@ export async function checkDXFRead(engine) {
   await compare(encoder.encode(padded));
   await compare(encoder.encode(padded), {}, 1);
 
+  // A number that is only white space, in any script, is one not given. A color
+  // and a linetype scale then take their defaults instead of zero.
+  const blanks = [
+    "",
+    " ",
+    "\u00a0",
+    "\u1680",
+    "\u2003",
+    "\u202f",
+    "\u205f",
+    "\u3000",
+    "\ufeff",
+    "é",
+  ];
+
+  const points = blanks.map((v) => "\n0\nPOINT\n10\n1\n20\n2\n48\n" + v + "\n62\n" + v);
+  await compare("0\nSECTION\n2\nENTITIES" + points.join("") + end, { geometry: true });
+
   // Strings are already UTF-8, even with a legacy header. Split the BOM,
   // CRLF, whitespace around a signed code, and a four-byte scalar.
   await compare(header + "DOS850" + layer + "é 雪🧭" + end);
