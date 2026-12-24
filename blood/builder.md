@@ -144,8 +144,8 @@ d.layer("SURVEY", color: 3, off: .Some(true))
 d.layer("SURVEY", off: .Some(false))
 ```
 
-A plain `off: false` is a compile error that says it expected `Option<bool>`. Blood can't tell a plain `false`
-from an option that was left out.
+A plain `off: false` is a compile error, `type_mismatch`. Blood can't tell a plain `false` from an option that was
+left out.
 
 | Option | Meaning |
 | --- | --- |
