@@ -270,9 +270,9 @@ control code in any text.
 
 ## Handles
 
-These handles stay the same across edits and versions: a style's, from its name with A–Z lowercased,
-the style dictionary's, a leader's with an ID, and those of an open, dot or no-arrowhead block, from
-its name.
+A style's handle comes from its name with A–Z lowercased. It stays the same across edits and versions,
+as do the style dictionary's and a leader's with an ID. So do those of an open, dot or no-arrowhead block,
+from its name.
 
 ## What a file holds
 

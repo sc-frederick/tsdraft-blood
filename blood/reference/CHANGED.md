@@ -105,3 +105,4 @@ say what makes the new output right.
 - Runs `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
 - Runs `render-project` 0 1 2 7 8 9 10 11 12 13 14 15: A feature npm does not have: the report says what changed since the last render, with a picture of it. PDFs are always compressed. The 23 saved whole hold the same streams once inflated
 - Runs `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
+- Runs `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them

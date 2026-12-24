@@ -1,0 +1,225 @@
+// The edited copy of a DWG of the 2018 format: first the refusals the check of
+// an edit gives, then what only the records tell, then each erasure, move and
+// change made in them. edit.ts is the reference.
+namespace tsdraft
+
+// The first error of an edit's check, or none.
+priv fn de_first_error(edit: std.json.Doc, read: std.json.Doc) -> Option<DrawingError> fails { DrawingError } {
+    let report = read_document(le_lint(edit,read,false)?)?
+    let list = report.root()
+    let it = list.elems()
+    while it.next(list) is .Some(issue) {
+        if cad_str(issue,"severity") != "error" { continue }
+        let error = drawing_error(cad_str(issue,"message"))
+        if issue.get("statement") is .Some(n) { error.site = (n.as_f64() ?? 0.0).to_u64()+1 }
+        return .Some(move error)
+    }
+    .None
+}
+
+// Whether each statement names the path its xref already holds.
+priv fn de_paths_held(a: std.json.DocNode, r: std.json.DocNode) -> bool {
+    let list = cad_field(a,"statements")
+    let it = list.elems()
+    while it.next(list) is .Some(s) {
+        if cad_str(s,"kind") != "xref" { return false }
+        let (_,path) = de_xref(r,cad_str(s,"name"))
+        if path != cad_str(cad_field(s,"changes"),"path") { return false }
+    }
+    list.len() > 0
+}
+
+// The ink of each text and attribute a mirror reaches.
+priv fn de_inks(r: std.json.DocNode, x: LeIndex, wanted: std.BTreeSet<str>) -> std.BTreeMap<str,DeInk> fails { DrawingError } {
+    let out: std.BTreeMap<str,DeInk> = std.BTreeMap.new()
+    if wanted.is_empty() { return out }
+    de_space_inks(cad_field(r,"model"),r,x,wanted,mut out)?
+    for name in ["layouts","blocks"] {
+        let list = cad_field(r,name)
+        let it = list.elems()
+        while it.next(list) is .Some(space) { de_space_inks(space,r,x,wanted,mut out)? }
+    }
+    out
+}
+
+priv fn de_space_inks(space: std.json.DocNode, r: std.json.DocNode, x: LeIndex, wanted: std.BTreeSet<str>, mut out: std.BTreeMap<str,DeInk>) fails { DrawingError } {
+    let list = cad_field(space,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e,"kind")
+        if kind == "text" { de_ink(e,r,x,wanted,mut out)? }
+        if kind != "insert" { continue }
+        let tags = cad_field(e,"attributes")
+        let each = tags.elems()
+        while each.next(tags) is .Some(v) { de_ink(v,r,x,wanted,mut out)? }
+    }
+}
+
+priv fn de_ink(e: std.json.DocNode, r: std.json.DocNode, x: LeIndex, wanted: std.BTreeSet<str>, mut out: std.BTreeMap<str,DeInk>) fails { DrawingError } {
+    if e.get("handle").is_none() { return }
+    let h = le_handle(e)
+    if !wanted.contains(h) { return }
+    let name = if x.names.get_cloned("textStyles/${author_key(cad_str(e,"style"))}") is .Some(pos) {
+        let style = le_node(cad_field(r,"textStyles"),pos)?
+        cad_str(style,"family",cad_str(style,"font","txt.shx"))
+    } else { "txt.shx" }
+    let (family,_) = le_font(name)?
+    let doc = read_json(rw_dxf_ink(e,family)?)?
+    out.insert(h,DeInk { along:cad_point(doc.root(),"along"),up:cad_point(doc.root(),"up"),start:cad_point(e,"at") })
+}
+
+// What a stretch and a vertices statement make of each entity: the handles
+// one moves whole, and the entities given new points.
+priv struct DeStretch { moved: std.BTreeMap<str,u64> = std.BTreeMap.new(), points: Vec<DePointed> = [] }
+
+priv fn de_stretches(f: DeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, p: LePlan) -> DeStretch fails { DrawingError } {
+    let out = DeStretch {}
+    for n in 0..p.steps.len() {
+        let kind = p.steps[n].kind
+        if kind != "stretch" && kind != "vertices" { continue }
+        let s = le_node(cad_field(a,"statements"),p.steps[n].cursor)?
+        for h in p.steps[n].names {
+            let j = x.handles.get_cloned(h) ?? continue
+            let at = x.records[j]
+            if at.kind != "entity" { continue }
+            let was = pv_source(r,at)?
+            let row = DxJson {}
+            row.put("e",was)
+            row.text("space",at.space)
+            row.text("name",at.parent)
+            let doc = read_json(row.json())?
+            let answer = read_json(xf_stretch(s,doc.root())?)?
+            let made = answer.root()
+            if made.as_str() is .Some(word) {
+                if word == "move" { out.moved.insert(h.clone(),n) }
+                continue
+            }
+            let now = de_patched(cad_field(doc.root(),"e"),made)?
+            out.points.push(DePointed { at:f.record_of(h,n)?,statement:n,was,now })
+        }
+    }
+    out
+}
+
+// An entity with the fields a stretch gives it, a hatch's loop by loop.
+priv fn de_patched(e: std.json.DocNode, made: std.json.DocNode) -> str fails { DrawingError } {
+    let patch = PvPatch {}
+    let it = made.fields()
+    while it.next(made) is .Some(v) {
+        let key = v.key_str()
+        if key != "loops" { patch.put(key,if v.value.is_null() { "" } else { standard_raw(v.value) }); continue }
+        let olds = cad_field(e,"loops")
+        let old = olds.elems()
+        let news = v.value.elems()
+        let list: Vec<str> = []
+        while old.next(olds) is .Some(run) { list.push(de_patched(run,news.next(v.value) ?? run)?) }
+        patch.put(key,dx_array(list))
+    }
+    patch.apply(e)
+}
+
+priv struct DeNames { at: std.BTreeMap<u64,u64> = std.BTreeMap.new(), list: Vec<(u64,u64)> = [] }
+
+pub fn DeNames.add(mut n: DeNames, i: u64, s: u64) {
+    if n.at.get_cloned(i) is .Some(k) { n.list[k] = (i,s); return }
+    n.at.insert(i,n.list.len())
+    n.list.push((i,s))
+}
+
+pub fn dwg_edit(input: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
+    let version = if input.len() < 6 { std.text.from_utf8_lossy(input) } else { std.text.from_utf8_lossy(input[0..6]) }
+    if version != "AC1032" {
+        fail drawing_error("The file is of the format ${std.json.encode(version)}, and an edit writes only the 2018 format, AC1032")
+    }
+    de_edited(input,edit) catch {
+        DrawingError { message, rule, site } => {
+            fail DrawingError { message:if de_worded(message) { message.clone() } else { "The edit could not be made: $message" },rule:rule.clone(),site }
+        }
+    }
+}
+
+// Whether a message is one of the edit's own, which start with a capital, a
+// handle or a quote.
+priv fn de_worded(message: str) -> bool {
+    if message.is_empty() { return false }
+    let c = message.byte(0)
+    (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 34
+}
+
+priv fn de_edited(input: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { DrawingError } {
+    let a = edit.root()
+    let read = read_document(dg_read(input,rw_part(a,true)?)?)?
+    let r = read.root()
+    let p = le_steps(edit,r)?
+    let f = de_open(input)?
+    let changes = DeChanges {}
+    if p.steps.is_empty() && !p.extra && !p.prior { return f.copy_of(input,mut changes)? }
+    let why = f.refusal()
+    if !why.is_empty() { fail drawing_error(why) }
+    if de_first_error(edit,read)? is .Some(error) { fail error }
+    if de_paths_held(a,r) { return std.bytes.Bytes.from_vec(input.to_vec()) }
+    if p.extra || p.prior { return rw_dwg_write(input,edit)? }
+
+    let x = le_index(r)?
+    let log = LeLog {}
+    le_reach(a,r,x,mut p,mut log)?
+    let stretch = de_stretches(f,a,r,x,p)?
+    for n in 0..p.steps.len() {
+        let kind = p.steps[n].kind
+        let verb = match kind { "erase" => "erases","move" => "moves","stretch" => "stretches",_ => "" }
+        if verb.is_empty() { continue }
+        for h in p.steps[n].names {
+            if kind != "stretch" || stretch.moved.get_cloned(h) == .Some(n) { f.check_block(f.record_of(h,n)?,n,verb)? }
+        }
+    }
+    let erased = DeNames {}
+    let moved: Vec<DeNamed> = []
+    let mirrored: std.BTreeSet<str> = std.BTreeSet.new()
+    let transforms: Vec<Option<Xf>> = []
+    for n in 0..p.steps.len() {
+        let kind = p.steps[n].kind
+        let s = le_node(cad_field(a,"statements"),p.steps[n].cursor)?
+        let t: Option<Xf> = if kind == "move" { .Some(de_applied(cad_field(s,"transform"))?) }
+            else if kind == "stretch" { .Some(de_shift(cad_point(s,"by"))) } else { .None }
+        transforms.push(move t)
+    }
+    for h in p.order {
+        let n = p.first.get_cloned(h) ?? continue
+        let kind = p.steps[n].kind
+        if kind == "erase" { erased.add(f.record_of(h,n)?,n); continue }
+        if kind != "move" && kind != "stretch" { continue }
+        if kind == "stretch" && stretch.moved.get_cloned(de_root(x,h)) != .Some(n) { continue }
+        let t = transforms[n] ?? continue
+        if t.mirror { let _ = mirrored.insert(h.clone()) }
+        moved.push(DeNamed { at:f.record_of(h,n)?,statement:n,by:t.clone() })
+    }
+    // The fields a whole value takes out of its text go as an erasure takes them.
+    for (i,n) in de_field_erasures(mut f,a,r,x)? { erased.add(i,n) }
+    let inks: std.BTreeMap<u64,DeInk> = std.BTreeMap.new()
+    for (h,ink) in de_inks(r,x,mirrored)?.entries_cloned() { inks.insert(f.record_of(h,0)?,ink) }
+
+    let gone = de_erase(mut f,erased.list)?
+    de_moves(mut f,moved,gone,inks)?
+    de_give_points(mut f,a,x,r,stretch.points,gone)?
+    de_changes(mut f,a,r,x)?
+    if p.copies {
+        let seed = if f.vars.get("HANDSEED") is .Some(v) { v.h } else { 0 }
+        if seed == 0 { fail drawing_error("The file states no HANDSEED, which a copy's handle is counted from") }
+        let plan = de_copy_plan(r,x,p,seed)?
+        de_new_seed(plan.next)?
+        let next = plan.next
+        changes.added = de_copies(mut f,a,r,x,plan,mut next)?
+        f.seed_sections(next,mut changes)?
+    }
+    for i in gone.order { let _ = changes.erased.insert(i) }
+    for k in 0..f.places.len() { changes.records.insert(f.places[k],f.encoded(k)?) }
+    f.copy_of(input,mut changes)?
+}
+
+// The entity a handle moves with: an attribute's insert, or the dimension or
+// table whose picture holds it.
+priv fn de_root(x: LeIndex, h: str) -> str {
+    let j = x.handles.get_cloned(h) ?? return h.clone()
+    let at = x.records[j]
+    if at.kind == "attribute" || at.kind == "picture" { at.parent.clone() } else { h.clone() }
+}

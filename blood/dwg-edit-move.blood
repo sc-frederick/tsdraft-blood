@@ -1,0 +1,197 @@
+// What a move, a turn, a scale or new points reach in a DWG, and the refusals
+// only its records tell. edit-move.ts and edit-points.ts are the reference.
+namespace tsdraft
+
+priv struct DeMove { statement: u64, world: Xf, own: Xf }
+
+// The records a list of handles of record i names.
+pub fn DeFile.targets(f: DeFile, i: u64, r: DgValue, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in r.list(key) { if f.index(f.key(i,h)) is .Some(t) { out.push(t) } }
+    out
+}
+
+pub fn DeFile.target(f: DeFile, i: u64, r: DgValue, key: str) -> Option<u64> {
+    let h = f.field_key(i,r,key)
+    if h == 0 { .None } else { f.index(h) }
+}
+
+// The entry of a dictionary by its name, or none.
+pub fn DeFile.entry(mut f: DeFile, dictionary: Option<u64>, name: str) -> Option<u64> fails { DrawingError } {
+    let i = dictionary ?? return .None
+    if !f.why(i)?.is_empty() { return .None }
+    let r = f.was(i)?
+    let names = r.list("names")
+    let entries = r.list("entries")
+    for k in 0..names.len() {
+        if names[k].text != name { continue }
+        if k >= entries.len() { return .None }
+        return f.index(f.key(i,entries[k]))
+    }
+    .None
+}
+
+// Refuses an entity of a block that the block's record lists more than one
+// insert of, or of a dynamic block.
+pub fn DeFile.check_block(mut f: DeFile, i: u64, s: u64, verb: str) fails { DrawingError } {
+    let owner = f.index(f.doc.owners[i]) ?? return
+    if f.doc.kinds[owner] != 49 || !f.why(owner)?.is_empty() { return }
+    let r = f.old(owner)?
+    let name = r.s("name")
+    let upper = name.ascii_upper_str()
+    if upper.starts_with("*MODEL_SPACE") || upper.starts_with("*PAPER_SPACE") { return }
+    let inserts = f.targets(owner,r,"inserts").len()
+    if inserts > 1 {
+        fail de_error("The edit $verb ${f.hex(i)} of the block ${std.json.encode(name)}, which the file inserts $inserts times: changing it would change every insert of it",s)
+    }
+    let dictionary = f.target(owner,r,"xDictionary") ?? return
+    if !f.why(dictionary)?.is_empty() { return }
+    for n in f.was(dictionary)?.list("names") {
+        if n.text == "ACAD_ENHANCEDBLOCK" {
+            fail de_error("The edit $verb ${f.hex(i)} of the dynamic block ${std.json.encode(name)}, whose definition no edit changes",s)
+        }
+    }
+}
+
+priv struct DeMoves { by: std.BTreeMap<u64,u64> = std.BTreeMap.new(), order: Vec<u64> = [], moves: Vec<DeMove> = [] }
+
+pub fn DeMoves.statement(m: DeMoves, i: u64) -> Option<u64> {
+    let k = m.by.get_cloned(i) ?? return .None
+    .Some(m.moves[k].statement)
+}
+
+pub fn DeMoves.reach(mut m: DeMoves, f: DeFile, gone: DeGone, i: u64, move by: DeMove) fails { DrawingError } {
+    if m.statement(i) is .Some(was) {
+        if was != by.statement { fail de_error("Statements $was and ${by.statement} both move the ${f.what(i)}",by.statement) }
+        return
+    }
+    if gone.by.get_cloned(i) is .Some(s) {
+        fail de_error("The ${f.what(i)} is moved by statement ${by.statement} and erased by statement $s",by.statement)
+    }
+    m.by.insert(i,m.moves.len())
+    m.order.push(i)
+    m.moves.push(move by)
+}
+
+// Whether what a statement moves goes with another record: moved by the same
+// statement, or erased.
+pub fn DeMoves.together(m: DeMoves, gone: DeGone, i: u64, s: u64) -> bool { m.statement(i) == .Some(s) || gone.has(i) }
+
+pub struct DeNamed { at: u64, statement: u64, by: Xf }
+
+// Moves each record named, and what moves with it: an insert's attributes, a
+// polyline's vertices, a dimension's picture and a viewport's clip.
+priv fn de_moves(mut f: DeFile, named: Vec<DeNamed>, gone: DeGone, inks: std.BTreeMap<u64,DeInk>) fails { DrawingError } {
+    let m = DeMoves {}
+    for n in named { m.reach(f,gone,n.at,DeMove { statement:n.statement,world:n.by.clone(),own:n.by.clone() })? }
+    let at: u64 = 0
+    while at < m.order.len() {
+        let i = m.order[at]
+        let s = m.moves[at].statement
+        let world = m.moves[at].world.clone()
+        at += 1
+        let kind = f.kind(i)
+        let code = f.doc.kinds[i]
+        let heavy = code == 15 || code == 16
+        if kind != "INSERT" && !heavy && !de_dimension(kind) && kind != "VIEWPORT" { continue }
+        f.need(i,"The move",s)?
+        let r = f.old(i)?
+        if kind == "INSERT" {
+            for a in f.targets(i,r,"attributes") { m.reach(f,gone,a,DeMove { statement:s,world:world.clone(),own:world.clone() })? }
+        } else if heavy {
+            let own = de_frame_of(world,r.face())?
+            for v in f.targets(i,r,"vertices") { m.reach(f,gone,v,DeMove { statement:s,world:world.clone(),own:own.clone() })? }
+        } else if kind == "VIEWPORT" {
+            if (r.bits("status") & 0x10000) != 0 {
+                if f.target(i,r,"clipBoundary") is .Some(c) { m.reach(f,gone,c,DeMove { statement:s,world:world.clone(),own:world.clone() })? }
+            }
+        } else if f.target(i,r,"block") is .Some(b) {
+            // Its picture is in the world's coordinates, inserted at the world's origin.
+            if !f.why(b)?.is_empty() { continue }
+            for (from,_) in f.referrers(b) {
+                let k = f.kind(from)
+                if from == i || (!de_dimension(k) && k != "INSERT") { continue }
+                let with = for n in named { if n.at == from && n.statement == s { break true } } else { false }
+                if !with {
+                    fail de_error("The ${f.what(i)} shares its picture, the block ${f.hex(b)}, with the ${f.what(from)}, which the move would move too",s)
+                }
+            }
+            let block = f.old(b)?
+            for e in f.targets(b,block,"ownedEntities") { m.reach(f,gone,e,DeMove { statement:s,world:world.clone(),own:world.clone() })? }
+        }
+    }
+    for k in 0..m.order.len() { de_move_links(mut f,m,m.order[k],m.moves[k].statement,gone)? }
+    for k in 0..m.order.len() {
+        let i = m.order[k]
+        let s = m.moves[k].statement
+        if !f.slots.contains(i) { f.need(i,"The move",s)? }
+        let kind = f.kind(i)
+        // An old leader with a note draws its hook line at its style's length, which a scale leaves.
+        if kind == "LEADER" && m.moves[k].world.scale != 1.0 && !f.now(i)?.is("annotationType",3.0) {
+            fail de_error("The ${f.what(i)} is an old leader with a note, whose hook line keeps its style's length: a scale of it is refused",s)
+        }
+        if m.moves[k].world.mirror {
+            let dictionary = f.target(i,f.now(i)?,"xDictionary")
+            if f.entry(dictionary,"AcDbContextDataManager")?.is_some() {
+                fail de_error("The ${f.what(i)} is annotative, and no mirror is made of its scale contexts",s)
+            }
+        }
+        let slot = f.touch(i,"The move",s)?
+        let why = de_transform(mut f.changed[slot].rec,kind,f.doc.kinds[i].to_u64(),m.moves[k].own,inks.get_cloned(i))?
+        if !why.is_empty() { fail de_error("The move of the ${f.what(i)}: $why",s) }
+    }
+}
+
+// What depends on a record that moves, and what it depends on.
+priv fn de_move_links(mut f: DeFile, m: DeMoves, i: u64, s: u64, gone: DeGone) fails { DrawingError } {
+    f.need(i,"The move",s)?
+    let r = f.old(i)?
+    let reactors = f.targets(i,r,"reactors")
+    for t in reactors {
+        let kind = f.kind(t)
+        if kind == "DIMASSOC" {
+            if f.measured(t) is .Some(d) {
+                if !m.together(gone,d,s) {
+                    fail de_error("The ${f.what(i)} is named by the associative ${f.what(d)}: move both in one statement, by a move alone, or erase the dimension",s)
+                }
+            }
+        } else if kind == "HATCH" {
+            if f.associative(t)? && !m.together(gone,t,s) {
+                fail de_error("The ${f.what(i)} bounds the associative ${f.what(t)}, which the same statement does not move or the edit erase",s)
+            }
+        } else if kind.starts_with("ACDBASSOC") {
+            fail de_error("The ${f.what(i)} is held by the $kind ${f.hex(t)} of an associative network, which no edit changes",s)
+        }
+    }
+    let kind = f.kind(i)
+    if de_dimension(kind) {
+        let dictionary = f.target(i,r,"xDictionary") ?? return
+        for a in f.children(dictionary) {
+            if f.kind(a) != "DIMASSOC" { continue }
+            for k in f.doc.refs.starts[a]..f.doc.refs.starts[a+1] {
+                let g = f.index(f.doc.refs.handles[k]) ?? continue
+                if g == i || !f.doc.is_entity(g) || m.together(gone,g,s) { continue }
+                fail de_error("The associative ${f.what(i)} names the ${f.what(g)}, which the same statement does not move or the edit erase",s)
+            }
+        }
+    } else if kind == "HATCH" && r.is("associative",1.0) {
+        for path in r.list("paths") {
+            for g in f.targets(i,path,"boundaries") {
+                if m.together(gone,g,s) { continue }
+                fail de_error("The associative ${f.what(i)} is bounded by the ${f.what(g)}, which the same statement does not move or the edit erase",s)
+            }
+        }
+    }
+}
+
+// The dimension whose dictionary holds an association.
+pub fn DeFile.measured(f: DeFile, i: u64) -> Option<u64> {
+    let dictionary = f.index(f.doc.owners[i]) ?? return .None
+    f.index(f.doc.owners[dictionary])
+}
+
+// Whether a record is a hatch that follows its boundaries.
+pub fn DeFile.associative(mut f: DeFile, i: u64) -> bool fails { DrawingError } {
+    if !f.why(i)?.is_empty() { return false }
+    f.was(i)?.is("associative",1.0)
+}

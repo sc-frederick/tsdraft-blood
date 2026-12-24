@@ -1,0 +1,517 @@
+// A move, a turn, a scale and a mirror of one decoded record: every point,
+// angle and size its kind holds. An entity seen from below holds them in its
+// own coordinates, where the world's X runs the other way, and the transform is
+// taken there. edit-transform.ts and edit-mirror.ts are the reference.
+namespace tsdraft
+
+// Past this a read leaves an OLE frame unread.
+priv const DE_OLE_MOST: f64 = 1000000000000000.0
+
+// Where the ink of a single-line text lies, and where the text starts.
+@derive(Copy)
+priv struct DeInk { along: GeoPoint, up: GeoPoint, start: GeoPoint }
+
+priv fn de_shift(by: GeoPoint) -> Xf {
+    Xf { about:GeoPoint { x:0.0,y:0.0 },by,rotate:0.0,scale:1.0,axis:GeoPoint { x:1.0,y:0.0 },mirror:false,moves:by.x != 0.0 || by.y != 0.0 }
+}
+
+// The transform of a move or a copy, ready to apply.
+priv fn de_applied(n: std.json.DocNode) -> Xf fails { DrawingError } {
+    let by = cad_point(n,"by")
+    if n.get("mirror") is .Some(line) {
+        return de_reflection(by,cad_pair(line.at(0) ?? n),cad_pair(line.at(1) ?? n))
+    }
+    de_turning(by,cad_point(n,"about"),cad_num(n,"rotate"),cad_num(n,"scale",1.0))?
+}
+
+priv fn de_turning(by: GeoPoint, about: GeoPoint, rotate: f64, scale: f64) -> Xf fails { DrawingError } {
+    // Less whole turns, so a point and an angle turn alike.
+    let angle = rotate%360.0
+    Xf { about,by,rotate:angle,scale,axis:xf_turn(angle)?,mirror:false,moves:by.x != 0.0 || by.y != 0.0 }
+}
+
+priv fn de_reflection(by: GeoPoint, a: GeoPoint, b: GeoPoint) -> Xf {
+    // Divided by the larger part, so two points very close still give a unit direction.
+    let most = (b.x-a.x).abs().max((b.y-a.y).abs())
+    let dx = (b.x-a.x)/most
+    let dy = (b.y-a.y)/most
+    let length = dx*dx+dy*dy
+    let x = if dx == 0.0 { -1.0 } else if dy == 0.0 { 1.0 } else { (dx*dx-dy*dy)/length }
+    let y = if dx == 0.0 || dy == 0.0 { 0.0 } else { 2.0*dx*dy/length }
+    let rotate = if y == 0.0 { if x > 0.0 { 0.0 } else { 180.0 } } else if x == 0.0 { if y > 0.0 { 90.0 } else { 270.0 } }
+        else {
+            let d = js_atan2(y,x)*180.0/std.f64.PI
+            if d < 0.0 { d+360.0 } else { d }
+        }
+    Xf { about:a,by,rotate,scale:1.0,axis:GeoPoint { x,y },mirror:true,moves:by.x != 0.0 || by.y != 0.0,line:b }
+}
+
+// The transform in the coordinates of an entity that faces `face`.
+priv fn de_frame_of(t: Xf, face: f64) -> Xf fails { DrawingError } {
+    if face != -1.0 { return t.clone() }
+    let by = GeoPoint { x:-t.by.x,y:t.by.y }
+    let about = GeoPoint { x:-t.about.x,y:t.about.y }
+    if t.mirror { return de_reflection(by,about,GeoPoint { x:-t.line.x,y:t.line.y }) }
+    de_turning(by,about,-t.rotate,t.scale)?
+}
+
+// An angle in radians turned, kept from 0 up to a whole turn.
+priv fn de_turned(a: f64, degrees: f64) -> f64 {
+    let d = a*180.0/std.f64.PI
+    if degrees%360.0 == 0.0 && d >= 0.0 && d < 360.0 { return a }
+    xf_degrees(d+degrees)*std.f64.PI/180.0
+}
+
+priv fn de_radians(a: f64) -> f64 {
+    let turn = 2.0*std.f64.PI
+    let r = a%turn
+    if r < 0.0 { r+turn } else { r }
+}
+
+priv fn de_reflected(t: Xf, a: f64) -> f64 { de_radians(xf_angle(t,a,true)) }
+
+priv fn de_negated(b: f64) -> f64 { if b == 0.0 { 0.0 } else { -b } }
+
+// A point moved, its height scaled about 0.
+priv fn de_moved(t: Xf, mut v: DgValue) {
+    let p = xf_point(t,GeoPoint { x:v.x,y:v.y })
+    v.x = p.x
+    v.y = p.y
+    v.z *= t.scale
+}
+
+priv fn de_vectored(t: Xf, mut v: DgValue, unit: bool) {
+    let from = GeoPoint { x:v.x,y:v.y }
+    let p = if unit { xf_direction(t,from) } else { xf_vector(t,from) }
+    v.x = p.x
+    v.y = p.y
+}
+
+priv fn de_points(mut r: DgValue, t: Xf, keys: [str]) {
+    for k in keys { let i = r.find(k); if i < r.children.len() { de_moved(t,mut r.children[i]) } }
+}
+
+priv fn de_vectors(mut r: DgValue, t: Xf, keys: [str], unit: bool = false) {
+    for k in keys { let i = r.find(k); if i < r.children.len() { de_vectored(t,mut r.children[i],unit) } }
+}
+
+priv fn de_point_list(mut r: DgValue, t: Xf, key: str) {
+    let i = r.find(key)
+    if i < r.children.len() { for p in mut r.children[i].children { de_moved(t,mut p) } }
+}
+
+// Sizes, of a number, a point or each number of a list.
+priv fn de_sizes(mut r: DgValue, t: Xf, keys: [str]) {
+    for k in keys {
+        let i = r.find(k)
+        if i == r.children.len() { continue }
+        r.children[i].x *= t.scale
+        r.children[i].y *= t.scale
+        r.children[i].z *= t.scale
+        for v in mut r.children[i].children { v.x *= t.scale; v.y *= t.scale }
+    }
+}
+
+priv fn de_angles(mut r: DgValue, by: f64, keys: [str], given: bool = false) {
+    for k in keys {
+        let i = r.find(k)
+        if i < r.children.len() && !(given && r.children[i].x == 0.0) { r.children[i].x = de_turned(r.children[i].x,by) }
+    }
+}
+
+// The face of a text, an attribute or an attribute definition (20.4.3).
+priv fn de_text_face(r: DgValue) -> f64 { if r.is("extrusionIsDefault",0.0) { r.face() } else { 1.0 } }
+
+priv fn de_turn_text(mut r: DgValue, rotation: f64, flags: i64) {
+    if rotation == 0.0 { r.drop("rotation"); r.put_n("dataFlags",(flags | 8).to_f64()) }
+    else { r.put_n("rotation",rotation); r.put_n("dataFlags",(flags & ~8).to_f64()) }
+}
+
+// A text's, an attribute's or an attribute definition's data (20.4.3).
+priv fn de_text_moved(mut r: DgValue, world: Xf) fails { DrawingError } {
+    let t = de_frame_of(world,de_text_face(r))?
+    let flags = r.bits("dataFlags")
+    de_points(mut r,t,["insertion"])
+    let justified = r.n("horizontalAlignment") != 0.0 || r.n("verticalAlignment") != 0.0
+    if (flags & 2) == 0 || justified {
+        let at = xf_point(t,GeoPoint { x:r.n("alignmentX"),y:r.n("alignmentY") })
+        r.put_n("alignmentX",at.x)
+        r.put_n("alignmentY",at.y)
+        flags &= ~2
+    }
+    de_turn_text(mut r,de_turned(r.n("rotation"),t.rotate),flags)
+    de_sizes(mut r,t,["height"])
+    let p = r.find("paragraph")
+    if p < r.children.len() { de_paragraph_moved(mut r.children[p],world) }
+}
+
+// Paragraph text's data (20.4.46), its columns' sizes with it.
+priv fn de_paragraph_moved(mut r: DgValue, t: Xf) {
+    de_points(mut r,t,["insertion","insertionAgain"])
+    de_vectors(mut r,t,["xAxis","xAxisAgain"],true)
+    de_sizes(mut r,t,["rectWidth","rectHeight","textHeight","extentsHeight","extentsWidth","rectWidthAgain","rectHeightAgain",
+        "extentsWidthAgain","extentsHeightAgain","columnWidth","gutter","columnHeights"])
+}
+
+// An insert's three scales, and the flags they are stored by (20.4.9).
+priv fn de_scales(r: DgValue) -> (f64,f64,f64) {
+    let flags = r.bits("scaleFlags")
+    let x = if (flags & 1) == 0 { r.n("scaleX") } else { 1.0 }
+    if (flags & 2) == 0 { return (x,r.n("scaleY"),r.n("scaleZ")) }
+    if flags == 3 { (x,1.0,1.0) } else { (x,x,x) }
+}
+
+priv fn de_put_scales(mut r: DgValue, x: f64, y: f64, z: f64) {
+    let flags: i64 = if x == 1.0 && y == 1.0 && z == 1.0 { 3 } else if y == x && z == x { 2 } else if x == 1.0 { 1 } else { 0 }
+    for k in ["scaleX","scaleY","scaleZ"] { r.drop(k) }
+    r.put_n("scaleFlags",flags.to_f64())
+    if (flags & 1) == 0 { r.put_n("scaleX",x) }
+    if (flags & 2) == 0 { r.put_n("scaleY",y); r.put_n("scaleZ",z) }
+}
+
+// An insert's point, scales and turn, and a table's, which starts as one.
+priv fn de_insert_moved(mut r: DgValue, world: Xf) fails { DrawingError } {
+    let t = de_frame_of(world,r.face())?
+    de_points(mut r,t,["insertion"])
+    r.put_n("rotation",de_turned(r.n("rotation"),t.rotate))
+    if t.scale == 1.0 { return }
+    let (x,y,z) = de_scales(r)
+    de_put_scales(mut r,x*t.scale,y*t.scale,z*t.scale)
+}
+
+// What a dimension holds (20.4.22), in its own plane, which faces up.
+priv fn de_dimension_moved(mut r: DgValue, t: Xf, kind: str, code: u64) {
+    de_points(mut r,t,["textMidpoint"])
+    de_angles(mut r,t.rotate,["textRotation"],true)
+    // The angles of an arc dimension stay, as a turn in the leading CAD app leaves them.
+    if kind == "ARC_DIMENSION" { de_points(mut r,t,["definitionPoint","firstPoint","secondPoint","center","leaderStart","leaderEnd"]); return }
+    if kind == "LARGE_RADIAL_DIMENSION" { de_points(mut r,t,["definitionPoint","chordPoint","start","jog"]); return }
+    match code {
+        0x14 => { de_points(mut r,t,["origin","feature","leaderEnd"]) }
+        0x15 | 0x16 => {
+            de_points(mut r,t,["firstPoint","secondPoint","definitionPoint"])
+            if code == 0x15 { de_angles(mut r,t.rotate,["rotation"]) }
+            de_angles(mut r,t.rotate,["extensionLineRotation"],true)
+        }
+        0x17 => { de_points(mut r,t,["arcPoint","firstPoint","secondPoint","vertex"]) }
+        0x18 => { de_points(mut r,t,["arcPoint","firstStart","firstEnd","secondStart","secondEnd"]) }
+        0x19 | 0x1a => { de_points(mut r,t,["definitionPoint","chordPoint"]) }
+        _ => {}
+    }
+}
+
+priv fn de_edge_moved(mut e: DgValue, t: Xf) {
+    de_points(mut e,t,["start","end","center"])
+    de_sizes(mut e,t,["radius"])
+    de_vectors(mut e,t,["majorEnd"])
+    // An arc that runs clockwise holds its angles negated. Both turn by as
+    // much, unbounded, so a whole circle stays one.
+    if e.is("type",2.0) && t.rotate%360.0 != 0.0 {
+        let by = (if e.is("counterclockwise",1.0) { 1.0 } else { -1.0 })*t.rotate*std.f64.PI/180.0
+        e.put_n("startAngle",e.n("startAngle")+by)
+        e.put_n("endAngle",e.n("endAngle")+by)
+    }
+    if e.is("type",4.0) {
+        let i = e.find("controls")
+        if i < e.children.len() { for c in mut e.children[i].children { de_points(mut c,t,["point"]) } }
+        de_point_list(mut e,t,"fitPoints")
+        de_vectors(mut e,t,["startTangent","endTangent"],true)
+    }
+}
+
+// A hatch's paths, pattern and seeds (20.4.75), in its own coordinates.
+priv fn de_hatch_moved(mut r: DgValue, world: Xf) fails { DrawingError } {
+    let t = de_frame_of(world,r.face())?
+    let i = r.find("paths")
+    if i < r.children.len() {
+        for path in mut r.children[i].children {
+            for key in ["points","edges"] {
+                let k = path.find(key)
+                if k == path.children.len() { continue }
+                for item in mut path.children[k].children { if key == "points" { de_points(mut item,t,["point"]) } else { de_edge_moved(mut item,t) } }
+            }
+        }
+    }
+    // The pattern's angle is the world's, its lines' angles the hatch's own.
+    if r.is("solid",0.0) {
+        de_angles(mut r,world.rotate,["patternAngle"])
+        de_sizes(mut r,t,["patternScale"])
+        let k = r.find("patternLines")
+        if k < r.children.len() {
+            for line in mut r.children[k].children {
+                de_angles(mut line,t.rotate,["angle"])
+                de_points(mut line,t,["through"])
+                de_vectors(mut line,t,["offset"])
+                de_sizes(mut line,t,["dashes"])
+            }
+        }
+    }
+    if !r.is("gradient",0.0) { de_angles(mut r,t.rotate,["gradientAngle"]) }
+    de_point_list(mut r,t,"seeds")
+}
+
+// A multileader's content and its own sizes (20.4.48 and 20.4.86).
+priv fn de_leader_moved(mut r: DgValue, t: Xf) {
+    let at = r.find("context")
+    if at < r.children.len() {
+        let i = r.children[at].find("roots")
+        if i < r.children[at].children.len() {
+            for root in mut r.children[at].children[i].children {
+                de_points(mut root,t,["connection"])
+                de_vectors(mut root,t,["direction"],true)
+                de_sizes(mut root,t,["landing"])
+                let b = root.find("breaks")
+                if b < root.children.len() { for item in mut root.children[b].children { de_points(mut item,t,["start","end"]) } }
+                let l = root.find("lines")
+                if l == root.children.len() { continue }
+                for line in mut root.children[l].children {
+                    de_point_list(mut line,t,"points")
+                    let k = line.find("breaks")
+                    if k < line.children.len() {
+                        for item in mut line.children[k].children {
+                            let p = item.find("pairs")
+                            if p < item.children.len() { for pair in mut item.children[p].children { de_points(mut pair,t,["start","end"]) } }
+                        }
+                    }
+                    de_sizes(mut line,t,["arrowSize"])
+                }
+            }
+        }
+        de_content_moved(mut r.children[at],t)
+    }
+    de_sizes(mut r,t,["doglegLength","arrowSize","blockScale"])
+}
+
+priv fn de_content_moved(mut c: DgValue, t: Xf) {
+    de_points(mut c,t,["contentBase","location","blockLocation","base"])
+    de_sizes(mut c,t,["textHeight","arrowSize","landingGap","boundaryWidth","boundaryHeight","columnWidth","columnGutter","columnSizes",
+        "blockScale"])
+    de_vectors(mut c,t,["direction","baseDirection","baseVertical"],true)
+    de_angles(mut c,t.rotate,["blockRotation"])
+    de_angles(mut c,t.rotate,["rotation"],true)
+    // The block's matrix, four rows of four, with the transform after it.
+    let i = c.find("blockMatrix")
+    if i == c.children.len() || c.children[i].children.len() != 16 { return }
+    for col in 0..4 {
+        let from = GeoPoint { x:c.children[i].children[col].x,y:c.children[i].children[4+col].x }
+        let p = if col < 3 { xf_vector(t,from) } else { xf_point(t,from) }
+        c.children[i].children[col].x = p.x
+        c.children[i].children[4+col].x = p.y
+    }
+}
+
+priv fn de_line_moved(mut r: DgValue, t: Xf) {
+    for (x,y) in [("startX","startY"),("endX","endY")] {
+        let p = xf_point(t,GeoPoint { x:r.n(x),y:r.n(y) })
+        r.put_n(x,p.x)
+        r.put_n(y,p.y)
+    }
+}
+
+// The points of a light polyline, which holds each past the first against the one before.
+priv fn de_run_moved(mut r: DgValue, world: Xf) fails { DrawingError } {
+    let t = de_frame_of(world,if (r.bits("flag") & 1) != 0 { r.face() } else { 1.0 })?
+    let i = r.find("points")
+    if i < r.children.len() {
+        for k in 0..r.children[i].children.len() {
+            let (x,y) = if k == 0 { ("x","y") } else { ("dx","dy") }
+            let p = xf_point(t,GeoPoint { x:r.children[i].children[k].n(x),y:r.children[i].children[k].n(y) })
+            r.children[i].children[k].put_n(x,p.x)
+            r.children[i].children[k].put_n(y,p.y)
+        }
+    }
+}
+
+// Moves the record of a kind in place, or says why the kind does not move.
+priv fn de_transform(mut r: DgValue, kind: str, code: u64, t: Xf, ink: Option<DeInk>) -> str fails { DrawingError } {
+    if t.mirror { return de_mirror(mut r,kind,t,ink)? }
+    if t.scale != 1.0 { de_sizes(mut r,t,["thickness","elevation","startZ","endZ"]) }
+    match kind {
+        "LINE" => { de_line_moved(mut r,t) }
+        "CIRCLE" | "ARC" => {
+            let o = de_frame_of(t,r.face())?
+            de_points(mut r,o,["center"])
+            de_sizes(mut r,o,["radius"])
+            de_angles(mut r,o.rotate,["startAngle","endAngle"])
+        }
+        "POINT" => {
+            let face = r.face()
+            if face == 0.0 { return "the POINT is not in the plan's plane" }
+            de_points(mut r,t,["at"])
+            de_angles(mut r,de_frame_of(t,face)?.rotate,["xAngle"])
+        }
+        "ELLIPSE" => { de_points(mut r,t,["center"]); de_vectors(mut r,t,["majorAxis"]) }
+        "SPLINE" => {
+            de_controls(mut r,t)
+            de_point_list(mut r,t,"fitPoints")
+            de_vectors(mut r,t,["startTangent","endTangent"],true)
+        }
+        "LWPOLYLINE" => { de_run_moved(mut r,t)?; de_sizes(mut r,t,["constantWidth","widths"]) }
+        "POLYLINE" => { de_sizes(mut r,t,["startWidth","endWidth"]) }
+        // In the coordinates of its polyline, whose face the transform is given in.
+        "VERTEX" => {
+            de_points(mut r,t,["point"])
+            de_sizes(mut r,t,["startWidth","endWidth"])
+            if (r.bits("flags") & 2) != 0 { de_angles(mut r,t.rotate,["tangent"]) }
+        }
+        "TEXT" | "ATTRIB" | "ATTDEF" => { de_text_moved(mut r,t)? }
+        "MTEXT" => { de_paragraph_moved(mut r,t) }
+        "INSERT" => { de_insert_moved(mut r,t)? }
+        "ACAD_TABLE" => { de_insert_moved(mut r,t)?; de_vectors(mut r,t,["direction"],true) }
+        "DIMENSION" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" => { de_dimension_moved(mut r,t,kind,code) }
+        "LEADER" => {
+            de_point_list(mut r,t,"points")
+            de_points(mut r,t,["origin"])
+            de_vectors(mut r,t,["xDirection"],true)
+            de_vectors(mut r,t,["blockOffset","endOffset"])
+        }
+        "MULTILEADER" => { de_leader_moved(mut r,t) }
+        "HATCH" => { de_hatch_moved(mut r,t)? }
+        "IMAGE" | "WIPEOUT" => { de_points(mut r,t,["at"]); de_vectors(mut r,t,["u","v"]) }
+        "PDFUNDERLAY" => {
+            de_points(mut r,t,["at"])
+            de_angles(mut r,t.rotate,["rotation"])
+            de_sizes(mut r,t,["scaleX","scaleY","scaleZ"])
+        }
+        "SOLID" | "TRACE" => { de_points(mut r,de_frame_of(t,r.face())?,["corner1","corner2","corner3","corner4"]) }
+        // Its corners, in the world's coordinates. Its object is kept as it is.
+        "OLE2FRAME" => {
+            if r.list("corners").len() != 4 { return "the OLE frame's data holds no corners" }
+            de_point_list(mut r,t,"corners")
+            for p in r.list("corners") {
+                if !(p.x.abs() <= DE_OLE_MOST && p.y.abs() <= DE_OLE_MOST && p.z.abs() <= DE_OLE_MOST) {
+                    return "the OLE frame's corners would pass ${dx_number(DE_OLE_MOST)}, past which a read leaves a frame unread"
+                }
+            }
+        }
+        "VIEWPORT" => { de_points(mut r,t,["center"]) }
+        _ => { return "tsdraft does not move the kind $kind" }
+    }
+    ""
+}
+
+priv fn de_controls(mut r: DgValue, t: Xf) {
+    let i = r.find("controls")
+    if i < r.children.len() { for c in mut r.children[i].children { de_points(mut c,t,["point"]) } }
+}
+
+// Mirrors the record of a kind in place, or says why the kind is not mirrored.
+priv fn de_mirror(mut r: DgValue, kind: str, t: Xf, ink: Option<DeInk>) -> str fails { DrawingError } {
+    match kind {
+        "LINE" => { de_line_moved(mut r,t) }
+        "CIRCLE" => { de_points(mut r,de_frame_of(t,r.face())?,["center"]) }
+        "ARC" => {
+            let o = de_frame_of(t,r.face())?
+            let a = r.n("startAngle")
+            let b = r.n("endAngle")
+            de_points(mut r,o,["center"])
+            r.put_n("startAngle",de_reflected(o,b))
+            r.put_n("endAngle",de_reflected(o,a))
+        }
+        "POINT" => {
+            let face = r.face()
+            if face == 0.0 { return "the POINT is not in the plan's plane" }
+            de_points(mut r,t,["at"])
+            r.put_n("xAngle",de_reflected(de_frame_of(t,face)?,r.n("xAngle")))
+        }
+        "ELLIPSE" => {
+            de_points(mut r,t,["center"])
+            de_vectors(mut r,t,["majorAxis"])
+            let a = r.n("startParameter")
+            let b = r.n("endParameter")
+            // A whole ellipse stays one.
+            if !(b-a >= 2.0*std.f64.PI-1e-12) {
+                r.put_n("startParameter",de_radians(-b))
+                r.put_n("endParameter",de_radians(-a))
+            }
+        }
+        "SPLINE" => {
+            de_controls(mut r,t)
+            de_point_list(mut r,t,"fitPoints")
+            de_vectors(mut r,t,["startTangent","endTangent"],true)
+        }
+        "LWPOLYLINE" => {
+            de_run_moved(mut r,t)?
+            let i = r.find("bulges")
+            if i < r.children.len() { for b in mut r.children[i].children { b.x = de_negated(b.x) } }
+        }
+        "POLYLINE" | "SEQEND" => {}
+        "VERTEX" => {
+            de_points(mut r,t,["point"])
+            r.put_n("bulge",de_negated(r.n("bulge")))
+            if (r.bits("flags") & 2) != 0 { r.put_n("tangent",de_reflected(t,r.n("tangent"))) }
+        }
+        "SOLID" | "TRACE" => { de_points(mut r,de_frame_of(t,r.face())?,["corner1","corner2","corner3","corner4"]) }
+        "TEXT" | "ATTRIB" => { return de_text_mirrored(mut r,kind,t,ink)? }
+        "MTEXT" => { return de_paragraph_mirrored(mut r,t)? }
+        // Its point mirrored, its X scale the other way, and its turn.
+        "INSERT" => {
+            let o = de_frame_of(t,r.face())?
+            de_points(mut r,o,["insertion"])
+            r.put_n("rotation",de_radians(xf_angle(o,r.n("rotation"),true)+std.f64.PI))
+            let (x,y,z) = de_scales(r)
+            de_put_scales(mut r,de_negated(x),y,z)
+        }
+        _ => { return "tsdraft does not mirror the kind $kind" }
+    }
+    ""
+}
+
+// A single-line text, whose ink is mirrored and which reads the right way.
+priv fn de_text_mirrored(mut r: DgValue, kind: str, world: Xf, held: Option<DeInk>) -> str fails { DrawingError } {
+    if r.has("paragraph") { return "the $kind is of paragraph text, which this version of tsdraft does not mirror" }
+    let .Some(ink) = held else { return "the $kind is not one the edit's read holds" }
+    let face = de_text_face(r)
+    if face == 0.0 { return "the $kind is not in the plan's plane" }
+    let t = de_frame_of(world,face)?
+    let align = r.n("horizontalAlignment")
+    let valign = r.n("verticalAlignment")
+    let justified = align != 0.0 || valign != 0.0
+    let start = GeoPoint { x:if face == -1.0 { -ink.start.x } else { ink.start.x },y:ink.start.y }
+    let angle = xf_degrees(r.n("rotation")*180.0/std.f64.PI)
+    let generation = r.bits("generation")
+    let reversed = xf_reverse(angle,t)?
+    let rotation = xf_degrees(t.rotate-angle+(if reversed { 180.0 } else { 0.0 }))
+    let u = xf_turn(angle)?
+    let v = xf_turn(rotation)?
+    let rel = GeoPoint { x:0.0,y:0.0 }
+    if justified {
+        let d = scene_minus(GeoPoint { x:r.n("alignmentX"),y:r.n("alignmentY") },start)
+        rel = GeoPoint { x:d.x*u.x+d.y*u.y,y:-d.x*u.y+d.y*u.x }
+    }
+    let m = xf_point(t,start)
+    let at = m
+    if reversed {
+        let swapped = justified && (align == 3.0 || align == 5.0 || (align == 2.0 && valign == 0.0))
+        let along = if swapped { rel.x } else if (generation & 2) != 0 { -(ink.along.x+ink.along.y) } else { ink.along.x+ink.along.y }
+        at = GeoPoint { x:m.x-along*v.x,y:m.y-along*v.y }
+    } else {
+        let up = if (generation & 4) != 0 { -(ink.up.x+ink.up.y) } else { ink.up.x+ink.up.y }
+        at = GeoPoint { x:m.x+up*v.y,y:m.y-up*v.x }
+    }
+    r.put_xy("insertion",at.x,at.y)
+    let flags = r.bits("dataFlags")
+    if justified {
+        r.put_n("alignmentX",at.x+rel.x*v.x-rel.y*v.y)
+        r.put_n("alignmentY",at.y+rel.x*v.y+rel.y*v.x)
+        flags &= ~2
+    }
+    de_turn_text(mut r,rotation*std.f64.PI/180.0,flags)
+    ""
+}
+
+// Paragraph text (20.4.46): its point and direction, and its attachment the other way.
+priv fn de_paragraph_mirrored(mut r: DgValue, t: Xf) -> str fails { DrawingError } {
+    if r.face() != 1.0 { return "the MTEXT is not seen from above, which this version of tsdraft does not mirror" }
+    let rotation = 0.0
+    if r.get("xAxis") is .Some(axis) { rotation = xf_degrees(js_atan2(axis.y,axis.x)*180.0/std.f64.PI) }
+    let reversed = xf_reverse(rotation,t)?
+    de_points(mut r,t,["insertion","insertionAgain"])
+    de_vectors(mut r,t,["xAxis","xAxisAgain"],true)
+    for key in ["xAxis","xAxisAgain"] {
+        let i = r.find(key)
+        if i < r.children.len() && reversed { r.children[i].x = -r.children[i].x; r.children[i].y = -r.children[i].y }
+    }
+    for key in ["attachment","attachmentAgain"] { if r.has(key) { r.put_n(key,xf_attachment(r.n(key),reversed)) } }
+    ""
+}

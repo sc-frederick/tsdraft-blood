@@ -4,8 +4,8 @@
 [`--in-place`](#writing-into-the-firms-file---in-place) to replace the source and save a backup. A
 SHA-256 check ensures edits apply only to the bytes you reviewed.
 
-**DXF and DWG.** An edit can change a DXF or a DWG of the 2018 format. tsdraft
-[reads and previews DWG files](reading.md#dwg) of 2000 through 2018.
+**DXF and DWG.** An edit can change a DXF or a DWG of the 2018 format. You can also
+[read and preview](reading.md#dwg) a DWG of 2000 through 2018.
 
 ## Choose an operation
 
@@ -694,13 +694,19 @@ Name a layer on every addition. You can add entities to existing spaces. You can
 viewports here.
 
 Reuse the source file's layers, linetypes, blocks and styles. For `file-definition`, remove the
-conflicting options or define a missing name. A layer name alone reuses the file's definition, and
+conflicting options or define a missing name.
+
+A layer name alone reuses the file's definition, and
 so do the properties the layer has in the file. Any other property is refused.
 
 With a `standard`, additions take their layers, pens, roles and styles from it. Where the file has a
-layer of the standard, the two must agree. Text, leaders and dimensions need a view in every space, a
-sheet too: `let paper = batch.drawing.view("sheet", scale: "full")`, if the standard's scale `full`
-has a ratio of 1. A view stays declared for later batches of its space. `cloud` and `delta` need the
+layer of the standard, the two must agree.
+
+Text, leaders and dimensions need a view in every space, a sheet too. Use
+`let paper = batch.drawing.view("sheet", scale: "full")`, if the standard's scale `full` has a ratio
+of 1. A view stays declared for later batches of its space.
+
+`cloud` and `delta` need the
 revision layer in the standard. `row` can't copy a row with text, since a copied text has no role.
 
 Use `Standard` for the file's standard multileader, dimension or table style. A standard's text
@@ -950,7 +956,9 @@ about 15 notes over 400 entities. Longer retries can take up to three times as l
 #### Include visible xrefs
 
 Pass the third parameter of `edit`, `xrefs`, to keep notes clear of the attached files too. It holds
-the reads that rendering uses. Call from model space with the edit's `ratio`. Calls on a layout or
+the reads that rendering uses.
+
+Call from model space with the edit's `ratio`. Calls on a layout or
 with a missing or mismatched ratio are refused.
 
 Attachments can extend 16 drawings deep, with 32 total reads. Missing or unreadable files are left

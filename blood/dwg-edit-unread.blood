@@ -1,0 +1,143 @@
+// Why the references of a record do not all read, in the words of the
+// reference, `unreadOf` in document.ts. A read only marks such a record.
+namespace tsdraft
+
+priv const DE_PAST: str = "it holds references past the most a read lists"
+
+// The reason, and the data of an XRECORD that is all that does not read: a
+// handle in it can be looked for as bytes.
+pub fn DeFile.unread(mut f: DeFile, i: u64) -> (str,Option<Vec<u8>>) fails { DrawingError } {
+    let data = f.doc.data(i)
+    let begin = f.doc.begins[i].to_u64()
+    let handles = f.doc.streams[i]
+    let plan = f.decoder.layouts.of(if f.doc.is_entity(i) { "entity-start" } else { "object-start" }) ?? fail drawing_error("no layout of a record's start")
+    let .Some(start) = f.decoder.record(data,begin,handles,plan)? else { return ("its start does not read: it does not read to its end",.None) }
+    let own = if start.rec.get("handle") is .Some(h) { h.h } else { 0 }
+    let listed = f.doc.refs.starts[i+1]-f.doc.refs.starts[i]
+    let refs = DgRefs { keep:true,most:listed }
+    let why = f.stream_problem(i,data,handles,own,mut refs)?
+    if !why.is_empty() { return (if why == DE_PAST { why } else { "its handle stream does not read: $why" },.None) }
+    let eight = f.decoder.version < 21
+    why = de_extended_problem(start.rec.list("eed"),own,eight,mut refs,mut f.decoder.budget)?
+    if !why.is_empty() { return (if why == DE_PAST { why } else { "its extended data does not read: $why" },.None) }
+    if f.kind(i) == "XRECORD" {
+        let layout = f.decoder.layouts.of("xrecord-start") ?? fail drawing_error("no layout of an XRECORD's start")
+        let .Some(d) = f.decoder.record(data,begin,handles,layout)? else { return ("its data does not read: it does not read to its end",.None) }
+        let bytes = if d.rec.get("data") is .Some(v) { v.bytes.clone() } else { [] }
+        let whole = refs.count == listed && !d.rec.is("hasDataStoreData",1.0)
+        why = de_group_problem(bytes,eight)
+        if why.is_empty() && !dg_group_references(bytes,eight,mut refs,mut f.decoder.budget)? { why = de_group_handle(bytes,eight,mut f.decoder.budget)? }
+        if !why.is_empty() {
+            return (if why == DE_PAST { why.clone() } else { "its data does not read: $why" },if whole && why != DE_PAST { .Some(move bytes) } else { .None })
+        }
+    }
+    (DE_PAST,.None)
+}
+
+pub fn DeFile.stream_problem(f: DeFile, i: u64, data: [u8], handles: u64, own: u64, mut refs: DgRefs) -> str fails { DrawingError } {
+    let base = 8*(f.doc.offsets[i]+f.doc.heads[i].to_u64())
+    let end = data.len()*8
+    let at = end-handles
+    while end-at >= 8 {
+        let head = dg_bit_byte(data,at)
+        if head == 255 {
+            for p in at..end { if dg_bit(data,p) == 0 { return "the handle stream's padding holds a zero" } }
+            break
+        }
+        let count = (head & 15).to_u64()
+        let code = head >> 4
+        if count > 8 { return "a handle of $count bytes at bit ${base+at+4}" }
+        at += 8
+        let h: u64 = 0
+        for _ in 0..count {
+            if at+8 > end { return "read past the end at bit ${base+at}" }
+            h = (h << 8) | dg_bit_byte(data,at).to_u64()
+            at += 8
+        }
+        if h >= 1u64 << 54 { return "a handle of $h, past 2^54" }
+        let .Some(target) = dg_absolute(DgValue { h,y:code.to_f64() },own) else { return "a reference of code $code in the handle stream" }
+        if !refs.add(target,code.to_f64(),DG_IN_HANDLES) { return DE_PAST }
+    }
+    ""
+}
+
+priv fn de_extended_problem(chunks: [DgValue], own: u64, eight: bool, mut refs: DgRefs, mut budget: DgBudget) -> str fails { DrawingError } {
+    for c in chunks {
+        let .Some(app) = dg_absolute(c,own) else { return "an application of code ${c.y.to_u64()}" }
+        if !refs.add(app,c.y,DG_IN_EXTENDED) { return DE_PAST }
+        let .Some(items) = dg_extended_items(c.bytes,eight,mut budget)? else { return de_item_problem(c.bytes,eight) }
+        for item in items {
+            if item.code != 3 && item.code != 5 { continue }
+            let h = std.bytes.load_u64_be(c.bytes,item.at)
+            if h >= 1u64 << 54 { return "a handle of $h, past 2^54" }
+            if !refs.add(h,if item.code == 3 { 5.0 } else { 4.0 },DG_IN_EXTENDED,1000+item.code.to_u64()) { return DE_PAST }
+        }
+    }
+    ""
+}
+
+priv fn de_item_problem(data: [u8], eight: bool) -> str {
+    let at: u64 = 0
+    while at < data.len() {
+        let code = data[at]
+        at += 1
+        let left = data.len()-at
+        let size: u64 = 0
+        match code {
+            0 => {
+                if left < (if eight { 1 } else { 2 }) { return "an extended string's length runs past it" }
+                size = if eight { 3+data[at].to_u64() } else { 2+2*std.bytes.load_u16_le(data,at).to_u64() }
+            }
+            2 => { size = 1 }
+            3 | 5 | 40 | 41 | 42 => { size = 8 }
+            4 => { if left < 1 { return "an extended binary chunk's length runs past it" }; size = 1+data[at].to_u64() }
+            70 => { size = 2 }
+            71 => { size = 4 }
+            10 | 11 | 12 | 13 => { size = 24 }
+            _ => { return "extended data code $code" }
+        }
+        if size > left { return "an extended value runs past its data" }
+        at += size
+    }
+    "an extended value runs past its data"
+}
+
+// Why the groups of an XRECORD's data do not parse, and where.
+priv fn de_group_problem(data: [u8], eight: bool) -> str {
+    let at: u64 = 0
+    while at < data.len() {
+        let place = ", at byte $at of ${data.len()}"
+        if at+2 > data.len() { return "an XRECORD's data ends inside a code$place" }
+        let code = signed_field(std.bytes.load_u16_le(data,at).to_u64(),65536).to_i64()
+        at += 2
+        let left = data.len()-at
+        let .Some(kind) = dg_kind(code) else { return "group code $code in an XRECORD$place" }
+        let size: u64 = 0
+        match kind {
+            .Text => {
+                if left < 2 { return "a string's length runs past its data$place" }
+                let n = std.bytes.load_u16_le(data,at).to_u64()
+                size = if eight { 3+n } else { 2+2*n }
+            }
+            .Binary => { if left < 1 { return "a binary chunk's length runs past its data$place" }; size = 1+data[at].to_u64() }
+            .Point => { size = 24 }
+            .Double | .Huge | .Handle => { size = 8 }
+            .Short => { size = 2 }
+            .Long => { size = 4 }
+            .Byte => { size = 1 }
+        }
+        if size > left { return "an XRECORD's value runs past its data$place" }
+        at += size
+    }
+    ""
+}
+
+priv fn de_group_handle(data: [u8], eight: bool, mut budget: DgBudget) -> str fails { DrawingError } {
+    for item in dg_placed(data,eight,mut budget)? ?? [] {
+        if item.kind is .Handle {
+            let h = std.bytes.load_u64_le(data,item.at)
+            if h >= 1u64 << 54 { return "a handle of $h, past 2^54" }
+        }
+    }
+    DE_PAST.clone()
+}
