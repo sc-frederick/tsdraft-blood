@@ -17,6 +17,7 @@ import * as lib from "../src/index.ts";
 import { storedPng } from "../src/raster.ts";
 import { preview } from "../cli/src/worker/preview.ts";
 import { layoutFile } from "../cli/src/sheet-names.ts";
+import { unsearched } from "./unsearched.mjs";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { BORDER, BORDER_PATH } from "../examples/plan-set/lib/frame.ts";
 
@@ -204,7 +205,8 @@ async function fixture(file, bytes) {
       plain({ ...expected.edit, source: here(input) }),
       label + " statements",
     );
-    assert.deepEqual(report.diagnostics, plain(expected.diagnostics), label + " diagnostics");
+    const found = refs ? expected.diagnostics : unsearched(expected.diagnostics, read.xrefs.length);
+    assert.deepEqual(report.diagnostics, plain(found), label + " diagnostics");
     assert.deepEqual(report.drawing, plain(expected.drawing), label + " drawing");
     checkOutputs(label, report.outputs, expected, here(destination), parse(input).name, view, pdf);
     assert.equal(readFileSync(here("plan.json"), "utf8"), text);

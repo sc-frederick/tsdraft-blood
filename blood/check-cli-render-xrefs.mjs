@@ -19,6 +19,7 @@ import { BORDER, BORDER_PATH } from "../examples/plan-set/lib/frame.ts";
 import { framed } from "../cli/src/framed.ts";
 import { collect } from "../cli/src/worker/imports.ts";
 import { pictured, readContext, readSummary } from "../cli/src/worker/reads.ts";
+import { unsearched } from "./unsearched.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const root = mkdtempSync(join(tmpdir(), "render-xrefs-"));
@@ -104,18 +105,9 @@ async function compare(file, read, assignments, tree, worker = true, extra = [])
 
     const context = await readContext(lib, readers, abs(file), read, false);
     options = context.options;
-    // The worker finds each file by its path, and names the ones it can't
-    // draw. Here files are given by name, so there is no path to explain,
-    // and the picture's own count of the missing ones stands.
-    const others = context.diagnostics.filter((d) => !d.message.startsWith("The xref "));
-    const left = lib.pictureDrawing(read, options).notes.notDrawn[ABSENT];
-
-    if (left)
-      others.push({
-        rule: "read-picture",
-        severity: "warning",
-        message: `The pictures draw nothing for ${left} of "${ABSENT}", which the read does not keep or the picture cannot draw`,
-      });
+    // Files are given by name here, so there is no path to explain.
+    const { notDrawn } = lib.pictureDrawing(read, options).notes;
+    const others = unsearched(context.diagnostics, notDrawn[ABSENT]);
     assert.deepEqual(
       actual.diagnostics.filter((d) => d.rule !== "picture-far-from-origin"),
       others,
