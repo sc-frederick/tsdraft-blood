@@ -6,7 +6,7 @@
 //   node blood/speed.mjs limits 123 456  set the limits from the CI runs with those ids
 //
 // The first needs blood/dist from build.sh native and wasm, and pnpm build.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   mkdirSync,
@@ -14,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +27,15 @@ const list = join(import.meta.dirname, "speed-limits.json");
 const result = join(import.meta.dirname, "dist/speed.json");
 const engines = ["wasm", "native"];
 const rounds = 15;
+
+// The installed command on the permit set, a new process each time, as a user runs it. Only Wasm:
+// this job has no addon.
+const commands = {
+  "command render": ["--out", "out"],
+  "command render --pdf --dxf": ["--pdf", "--dxf", "out/set.dxf", "--out", "out"],
+};
+
+const commandRounds = 5;
 
 // Room over the highest ratio of a few CI runs before a job fails. The same
 // code has differed by 12% from one CI run to another.
@@ -68,9 +78,76 @@ import { lazyCaller } from "./load.mjs";
 export const call = lazyCaller(() => nativeEngine((call) => call));
 `,
   );
+
+  const command = join(folder, "command");
+  install(command, "published", published, "dist/index.js");
+  install(command, "wasm", join(folder, "wasm/package"), "blood/index.js");
 }
 
-function measure(folder, jobs = []) {
+// The command finds the library and the PNG renderer where npm puts them.
+function install(folder, side, from, entry) {
+  const modules = join(folder, side, "node_modules");
+  mkdirSync(join(modules, "@resvg"), { recursive: true });
+  cpSync(from, join(modules, "tsdraft"), { recursive: true });
+  const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
+  symlinkSync(renderer, join(modules, "@resvg/resvg-js"));
+  place(folder, side, join(modules, "tsdraft", entry));
+}
+
+function runCommand(folder, side, name) {
+  const cwd = join(folder, "command", side);
+  rmSync(join(cwd, "out"), { recursive: true, force: true });
+  mkdirSync(join(cwd, "out"));
+  const cli = join(cwd, "node_modules/tsdraft/cli/dist/cli.js");
+  const args = [cli, "render", "examples/plan-set/set.ts", ...commands[name]];
+  const env = { ...process.env, XDG_CACHE_HOME: join(cwd, "cache") };
+  const start = performance.now();
+  const options = { cwd, env, encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024 };
+  const { status, stderr } = spawnSync(process.execPath, args, options);
+  const ms = performance.now() - start;
+
+  if (status !== 0) throw new Error(`${name} on ${side} ended with ${status}: ${stderr}`);
+
+  return ms;
+}
+
+// The two take turns, and the first round is left out.
+function measureCommands(folder, only) {
+  const sides = ["published", "wasm"];
+  const results = {};
+
+  for (const name of Object.keys(commands)) {
+    if (only.length && !only.includes(name)) continue;
+    const times = { published: [], wasm: [] };
+
+    for (let round = 0; round <= commandRounds; round++) {
+      for (const side of round % 2 ? sides : sides.toReversed()) {
+        const ms = runCommand(folder, side, name);
+
+        if (round) times[side].push(ms);
+      }
+    }
+
+    const ratios = times.wasm.map((ms, i) => ms / times.published[i]);
+    results[name] = {
+      published: { ms: median(times.published), ratio: 1 },
+      wasm: { ms: median(times.wasm), ratio: median(ratios) },
+    };
+  }
+
+  return results;
+}
+
+const median = (list) => list.toSorted((a, b) => a - b)[list.length >> 1];
+
+function measure(folder, only = []) {
+  const jobs = only.filter((name) => !commands[name]);
+  const library = only.length && !jobs.length ? {} : measureLibrary(folder, jobs);
+
+  return { ...library, ...measureCommands(folder, only) };
+}
+
+function measureLibrary(folder, jobs) {
   const args = ["--expose-gc", "--experimental-ffi", "--no-warnings"];
   const run = join(import.meta.dirname, "speed-run.mjs");
 
@@ -85,16 +162,16 @@ function measure(folder, jobs = []) {
 
 function table(results, limits) {
   const row = (cells) =>
-    console.log(cells.map((cell, i) => (i ? cell.padStart(10) : cell.padEnd(18))).join(""));
+    console.log(cells.map((cell, i) => (i ? cell.padStart(10) : cell.padEnd(28))).join(""));
 
   const heads = engines.flatMap((engine) => [engine, "ratio", "limit"]);
   row(["ms", "published", ...heads]);
 
   for (const [name, sides] of Object.entries(results)) {
     const ours = engines.flatMap((engine) => [
-      sides[engine].ms.toFixed(1),
-      sides[engine].ratio.toFixed(3),
-      limits[engine][name]?.toFixed(2) ?? "none",
+      sides[engine]?.ms.toFixed(1) ?? "",
+      sides[engine]?.ratio.toFixed(3) ?? "",
+      limits[engine][name]?.toFixed(2) ?? (sides[engine] ? "none" : ""),
     ]);
 
     row([name, sides.published.ms.toFixed(1), ...ours]);
@@ -166,7 +243,9 @@ function setLimits(runs) {
   for (const engine of engines) {
     for (const [name, limit] of Object.entries(limits[engine])) {
       const ratios = results.map((result) => result[name][engine].ratio);
-      const next = Math.ceil(Math.max(...ratios) * room * 100) / 100;
+      const highest = Math.ceil(Math.max(...ratios) * room * 100) / 100;
+      // The command is never slower than the published one.
+      const next = commands[name] ? Math.min(1, highest) : highest;
       const from = ratios.map((ratio) => ratio.toFixed(3)).join(", ");
       console.log(`${name} on ${engine}: ${limit} to ${next}, from ${from}`);
       limits[engine][name] = next;

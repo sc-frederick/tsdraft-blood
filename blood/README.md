@@ -127,6 +127,11 @@ It sets every limit, up or down, and prints the ratios behind each. Put any that
 go up in the PR, with the reason. To give another job a limit, add its name to
 [speed-limits.json](speed-limits.json) with any number, and run this.
 
+The installed command is timed too, with a new process each time: `render` and
+`render --pdf --dxf` of the permit set, PNGs and all, on Wasm, median of 5. These
+two limits are never over 1, whatever the CI runs gave: the command must not be
+slower than the published one.
+
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
 
@@ -145,7 +150,7 @@ in that PR:
    above, and give the old and new ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
-It takes about three minutes and needs a machine that is otherwise idle.
+It takes about six minutes and needs a machine that is otherwise idle.
 [speed.mjs](speed.mjs) prepares the packages and
 [speed-run.mjs](speed-run.mjs) times them.
 
