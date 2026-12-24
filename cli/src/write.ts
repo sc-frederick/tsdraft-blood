@@ -29,10 +29,10 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { EditCheck, EditDiagnostic, EditSheet } from "tsdraft";
 import { isJsonObject, isString, TIMER_MAX, type Json } from "./guards.ts";
-import { plot } from "./pdf.ts";
+import { holdPlotter, plot, startPlotter } from "./pdf.ts";
 import { projectFaces } from "./fonts.ts";
 import { RendererCrashed } from "./png-errors.ts";
-import { pngUnavailable, toPNG } from "./png.ts";
+import { pngUnavailable, startRenderer, toPNG } from "./png.ts";
 import { builtInEditor, editorFor, noReader, ReaderRefusal, type Readers } from "./readers.ts";
 import { locks } from "./locks.ts";
 import { drawSheets, sheetStem } from "./sheets.ts";
@@ -1348,32 +1348,45 @@ export async function writeEdits(
       for (const p of made)
         if (p.done.workbooks) reviews.add(p.edit, [p.source, ...p.sheets], p.done.workbooks);
 
-      const pictures = await sheetPictures(
-        drawing.length === 0
-          ? []
-          : await drawSheets({
-              files,
-              copies: Object.fromEntries(
-                drawing.map((p) => [
-                  p.source,
-                  { copy: p.temporary, blocks: p.done.blocks, hint: p.done.hint },
-                ]),
-              ),
-              shows: shownBy(drawing),
-              fontRoot,
-              fontFiles,
-              reader: options.reader,
-              cwd: options.cwd ?? process.cwd(),
-              timeoutMs: Math.min(limits.timeoutMs * files.length, TIMER_MAX),
-            }),
-        swept,
-        reviews,
-        root,
-        fontRoot,
-        fontFiles,
-        out,
-        record,
-      );
+      // The processes that draw the PNGs and the PDFs start while the sheets are drawn.
+      const release = holdPlotter();
+      let pictures: Map<string, FilePictures>;
+
+      try {
+        if (drawing.length > 0) {
+          startRenderer();
+          startPlotter();
+        }
+
+        pictures = await sheetPictures(
+          drawing.length === 0
+            ? []
+            : await drawSheets({
+                files,
+                copies: Object.fromEntries(
+                  drawing.map((p) => [
+                    p.source,
+                    { copy: p.temporary, blocks: p.done.blocks, hint: p.done.hint },
+                  ]),
+                ),
+                shows: shownBy(drawing),
+                fontRoot,
+                fontFiles,
+                reader: options.reader,
+                cwd: options.cwd ?? process.cwd(),
+                timeoutMs: Math.min(limits.timeoutMs * files.length, TIMER_MAX),
+              }),
+          swept,
+          reviews,
+          root,
+          fontRoot,
+          fontFiles,
+          out,
+          record,
+        );
+      } finally {
+        await release();
+      }
 
       const passed: Checked[] = [];
 
@@ -1911,8 +1924,21 @@ async function sheetPictures(
       }
 
       if (!sheet.unchanged) {
-        const image = await render(sheet.svg, SHEET_WIDTH);
-        const plotted = await plot([sheet.svg], known);
+        // Each in a process of its own, at once. The reason a sheet has no PNG comes first.
+        const unread = new AbortController();
+        const plotting = plot([sheet.svg], known, unread.signal);
+        plotting.catch(() => {});
+
+        let image: Uint8Array;
+
+        try {
+          image = await render(sheet.svg, SHEET_WIDTH);
+        } catch (error) {
+          unread.abort();
+          throw error;
+        }
+
+        const plotted = await plotting;
 
         if (plotted.pdf === null) throw new Error(plotted.error);
         save(png, image);

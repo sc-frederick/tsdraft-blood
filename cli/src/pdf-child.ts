@@ -1,6 +1,6 @@
-// The process that plots pictures of layouts to one PDF for the command. `pdf.ts` starts one
-// for each plot and ends it once it has answered, or at its deadline, so a plot too large for
-// its time or for the machine's memory ends this process alone.
+// The process that plots pictures of layouts to PDFs for the command, one after another. `pdf.ts`
+// starts it and ends it once a job has its plots, or at the deadline of one, so a plot too large
+// for its time or for the machine's memory ends this process alone.
 import { readFileSync, writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { svgToPDF } from "tsdraft";
@@ -29,7 +29,7 @@ try {
 // The command ends this process once it has the answer; it ends itself if the command goes.
 process.once("disconnect", () => process.exit(0));
 
-process.once("message", ({ pictures, fonts }: PdfRequest) => {
+process.on("message", ({ pictures, fonts }: PdfRequest) => {
   let answer: PdfAnswer;
 
   try {
