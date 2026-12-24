@@ -66,6 +66,7 @@ import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
+import { checkParagraphs } from "./check-paragraphs.mjs";
 import { checkPath } from "./check-path.mjs";
 import { checkTold } from "./check-told.mjs";
 import { createAdapters, createEngine } from "./engine.mjs";
@@ -126,6 +127,7 @@ async function checkedEngine(call) {
   await checkRewrite(call);
   checkReadContainer(call);
   checkOutput(call);
+  checkParagraphs(call);
   checkDrawingPictures(call);
   checkDWG(call);
   checkStandard(call);
