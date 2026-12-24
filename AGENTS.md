@@ -1,8 +1,12 @@
 # tsdraft-blood
 
-Work on the port in `blood/`, from the `blood` branch. `main` mirrors upstream. Use the existing TypeScript library and tests as
-the reference for tsdraft behavior. Read [the tsdraft rules](docs/agents/README.md)
-before changing the TypeScript implementation.
+tsdraft makes 2D drawings as code. All of it is Blood, in `blood/`. Read
+[the rules for each part](docs/agents/README.md) before changing one. On `experiment/all-blood`, read
+[PORT.md](PORT.md) first: it says who owns what and which TypeScript is still there. Write no new
+TypeScript, and depend on none.
+
+A drawing must come out as tsdraft 0.9.1 made it. Its recorded output in
+[blood/reference](blood/reference/README.md) is what the tests compare with.
 
 Before writing Blood, read [the Blood skill](.repos/blood/skills/blood/SKILL.md).
 The subtree in `.repos/blood/` matches the compiler pinned in `blood/package.blood`.
@@ -14,13 +18,12 @@ Use it for reference only. Keep local changes and imports out of that tree.
   [blood-sd](.repos/blood/apps/blood-sd/) for in-place edits.
 - For binary formats and rendering see [binfmt](.repos/blood/pkg/binfmt/),
   [pdf](.repos/blood/pkg/pdf/) and [svg](.repos/blood/pkg/svg/), including their tests.
-- For WebAssembly exports and JavaScript callers see [bench/wasm](.repos/blood/bench/wasm/).
-  Use `blood guide ffi` and `blood guide std` to check signatures.
+- Use `blood guide std` to check the signatures of the standard library, and `blood guide ffi` for C.
 
 Run Blood commands from `blood/`. Iterate with `blood test FILE`, then run
 `blood check`, `blood lint`, `blood test` and the [build](blood/README.md#build-and-verify).
 After a change to what is installed, pack an archive and try it with `tsdraft.pack.check`.
 
-On `experiment/all-blood`, [PORT.md](PORT.md) says which TypeScript goes and when. Elsewhere, keep
-the TypeScript in `src/` and `cli/src/`: the Blood adapters import all of `src/` for the cases Blood
-declines, and the checks compare against both.
+Changing what a person or an agent reads? Follow [agent-text.md](docs/agents/agent-text.md). The tests
+build every `blood` sample in the pages, the skills and the readmes. To check one page, run
+`blood build tsdraft.doc_samples.main --dev -o dist/doc-samples`, then `dist/doc-samples ../docs/leaders.md`.
