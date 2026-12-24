@@ -109,7 +109,7 @@ function paperOf(value) {
   };
 }
 
-/** A value as JSON, or {"$": "large"}. */
+/** A value as JSON, or {"$": "large"}, with the hash of a text. */
 function encode(value, notes, argument = false) {
   room = MOST;
   shown = argument;
@@ -118,7 +118,7 @@ function encode(value, notes, argument = false) {
   } catch (error) {
     if (!(error instanceof Large)) throw error;
     notes.add("large");
-    return { $: "large" };
+    return { $: "large", ...(typeof value === "string" && { bytes: Buffer.byteLength(value), sha: sha(value) }) };
   }
 }
 
@@ -158,6 +158,8 @@ function coded(value, notes, seen) {
     if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
     if (Object.keys(value).length > value.length) notes.add("keys");
+    if (Object.getPrototypeOf(value) !== Array.prototype) notes.add("prototype");
+    if (Object.getOwnPropertySymbols(value).length) notes.add("symbol");
     for (let i = 0; i < value.length; i++) {
       if (value.length < 10_000 && Object.getOwnPropertyDescriptor(value, i)?.get) {
         notes.add("getter");
@@ -183,6 +185,10 @@ function coded(value, notes, seen) {
   }
   Object.assign(fields, paperOf(value));
   const proto = Object.getPrototypeOf(value);
+  // A face is frozen where it is measured. A copy of one has no measurements, and Blood can't make one.
+  if (Object.keys(value).join() === "file,family,capHeight" && !Object.isFrozen(value)) notes.add("unmeasured");
+  // An object made from another object holds nothing itself.
+  if (proto?.constructor === Object && proto !== Object.prototype) notes.add("prototype");
   if (live || (proto !== Object.prototype && proto !== null)) {
     const id = ids.get(value) ?? "o" + ++made;
     ids.set(value, id);

@@ -49,7 +49,7 @@ priv fn files_conversion(args: std.json.DocNode) -> str fails { Untyped, Drawing
 }
 
 /// The picture of a read's model space, or of one of its layouts.
-priv fn files_picture_text(args: std.json.DocNode, move sheet: Option<str>) -> str fails { Untyped, DrawingError } {
+priv fn files_picture_text(args: std.json.DocNode, move sheet: Option<str>, pieces: bool = false) -> str fails { Untyped, DrawingError } {
     let o = replay_files(replay_options(args,1),"svg")
     if replay_options(args,1) is .Some(n) && n.get("pageSizes") is .Some(v) { o.files.put("pageSizes",replay_plain(v)) }
     let doc = replay_parse(replay_plain(replay_given(args,0)?))?
@@ -61,7 +61,7 @@ priv fn files_picture_text(args: std.json.DocNode, move sheet: Option<str>) -> s
     let options = scene_options(node.root())?
     let name = sheet
     if name.is_none() && layout is .Some(given) { name = .Some(replay_str(given)?) }
-    read_picture(doc,name,refs,assets,options)?
+    read_picture(doc,name,refs,assets,options,pieces)?
 }
 
 /// toPDF of a read: its layouts, or those the options name.
@@ -86,16 +86,50 @@ priv fn files_read_plot(args: std.json.DocNode) -> Vec<u8> fails { Untyped, Draw
     plot.finish()?
 }
 
-/// `readPicture`: that picture with its notes.
-priv fn files_picture(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
-    let r = DxJson {}
-    r.text("svg",files_picture_text(args,.None)?)
-    let made = replay_parse(files_conversion(args)?)?
-    r.put("notes",standard_raw(cad_field(made.root(),"notes")))
-    .Json(r.json())
+/// `joinPicture`: the parts `readPicture` gives, put together again.
+priv fn files_joined(args: std.json.DocNode) -> str fails { Untyped } {
+    let pieces = replay_given(args,0)?
+    let out = ""
+    let it = pieces.elems()
+    while it.next(pieces) is .Some(piece) {
+        if piece.as_str() is .Some(text) { out.push(text); continue }
+        if cad_str(piece,"kind") == "defs" { continue }
+        let list = cad_field(piece,"fragments")
+        let parts = list.elems()
+        let drawn: Vec<str> = []
+        while parts.next(list) is .Some(part) {
+            drawn.push(cad_str(part,"svg"))
+            if cad_count(part,"defs") > 0 { fail Untyped { why:"shared definitions" } }
+        }
+        if drawn.is_empty() { out.push(cad_str(piece,"empty")); continue }
+        out.push(cad_str(piece,"open"))
+        out.push(std.text.join(drawn,cad_str(piece,"between")))
+        out.push(cad_str(piece,"close"))
+    }
+    out
 }
 
-// The engine marks what a drawing keeps outside its fields with names that start with a line.
+/// `readPicture`: that picture with its notes and its parts.
+priv fn files_picture(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    .Json(files_picture_text(args,.None,true)?)
+}
+
+// The engine gives an entity its index and handle in the read. `pictureDrawing` told them beside
+// the drawing, in `sources`.
+priv fn files_sources(entities: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    let it = entities.elems()
+    while it.next(entities) is .Some(e) {
+        let one = DxJson {}
+        one.put("index",model_number(cad_num(e,"_index")))
+        if e.get("handle") is .Some(handle) { one.put("handle",standard_raw(handle)) }
+        out.push(one.json())
+    }
+    dx_array(out)
+}
+
+// A drawing without what the engine marks. TypeScript left out a justification and a
+// line spacing that are the default, and wrote out how a leader's block connects.
 priv fn files_unmarked(n: std.json.DocNode, mut out: str) {
     if n.is_array() {
         out.push("[")
@@ -115,20 +149,38 @@ priv fn files_unmarked(n: std.json.DocNode, mut out: str) {
     let it = n.fields()
     while it.next(n) is .Some(f) {
         let key = f.key_str()
-        if key.starts_with("_") { continue }
+        if key.starts_with("_") || key == "handle" { continue }
+        if key == "align" && f.value.as_str() == .Some("left") || key == "valign" && f.value.as_str() == .Some("top") ||
+            key == "lineSpacingStyle" && f.value.as_str() == .Some("at-least") || key == "lineSpacing" && f.value.as_f64() == .Some(1.0) { continue }
         if !first { out.push(",") }
         first = false
         out.push("${std.json.encode(key)}:")
         files_unmarked(f.value,mut out)
+        if key == "block" && n.get("textHeight").is_some() && n.get("blockConnection").is_none() {
+            out.push(",\"blockConnection\":\"extents\"")
+        }
     }
     out.push("}")
 }
 
 priv fn files_converted(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
     let made = replay_parse(files_conversion(args)?)?
+    let o = DxJson {}
+    let drawing = cad_field(made.root(),"drawing")
     let out = ""
-    files_unmarked(made.root(),mut out)
-    .Json(out)
+    files_unmarked(drawing,mut out)
+    o.put("drawing",out)
+    let sources = DxJson {}
+    sources.put("model",files_sources(cad_field(drawing,"entities")))
+    let sheets: Vec<str> = []
+    let layouts = cad_field(drawing,"layouts")
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(layout) { sheets.push(files_sources(cad_field(layout,"entities"))) }
+    sources.array("layouts",sheets)
+    o.put("sources",sources.json())
+    o.put("handles","{\"$$class\":\"WeakMap\"}")
+    for key in ["notes","xrefs"] { o.put(key,standard_raw(cad_field(made.root(),key))) }
+    .Json(o.json())
 }
 
 priv fn files_edit(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
@@ -150,7 +202,12 @@ priv fn replay_file_answer(name: str, args: std.json.DocNode) -> Option<Answer> 
             let options = replay_parse(files_options(args,1)?)?
             Answer.Json(import_dxf_with(files_data(replay_given(args,0)?)?,options)?)
         }
-        "toJSON" => .Text(canonical_json(std.bytes.of_str(replay_plain(replay_given(args,0)?)))?),
+        "toJSON" => {
+            let given = replay_given(args,0)?
+            // A drawing here is JSON or the builder's, and neither holds such a number.
+            if standard_raw(given).contains("{\"$$\":\"NaN\"}") { fail Untyped { why:"NaN" } }
+            .Text(canonical_json(std.bytes.of_str(replay_plain(given)))?)
+        }
         "checkDrawingRead" => {
             let doc = replay_parse(replay_plain(replay_given(args,0)?))?
             .Json(std.json.encode(check_drawing_read(doc)))
@@ -171,6 +228,11 @@ priv fn replay_file_answer(name: str, args: std.json.DocNode) -> Option<Answer> 
             let options = replay_parse(files_options(args,1)?)?
             .Json(inspect_read_dimensions(read,options)?)
         }
+        "editPreview" => {
+            let read = replay_parse(replay_plain(replay_given(args,0)?))?
+            let edit = replay_parse(replay_plain(replay_given(args,1)?))?
+            .Json(edit_preview(edit,read)?)
+        }
         "lintEdit" => {
             let edit = replay_parse(replay_plain(replay_given(args,0)?))?
             let read = replay_parse(replay_plain(replay_given(args,1)?))?
@@ -179,6 +241,7 @@ priv fn replay_file_answer(name: str, args: std.json.DocNode) -> Option<Answer> 
         }
         "svgToPDF" => .Data(files_plot(args)?),
         "readPicture" => files_picture(args)?,
+        "joinPicture" => .Text(files_joined(args)?),
         "pictureDrawing" => files_converted(args)?,
         "editDXF" => files_edit(args)?,
         "checkEditedCopy" => files_checked(args)?,

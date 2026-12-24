@@ -30,6 +30,8 @@ pub struct ReplayReport {
     pub inner: u64 = 0
     /// Inspections that a test stops after so many steps. The two engines count their own.
     pub budget: u64 = 0
+    /// Drawings with an error, which TypeScript drew unchecked and Blood refuses to.
+    pub checked: u64 = 0
     pub wrong: Vec<str> = []
 }
 
@@ -45,6 +47,14 @@ priv struct Replay {
     priv views: Map<str,DrawingView> = Map.new()
     priv kept: reference.Archive
     priv slack: u64
+    /// The part that holds the last read, for an edit drawn without one.
+    priv read: str = ""
+    /// The edit last previewed. Its leaders' targets are not in the read of the preview.
+    priv previewed: str = ""
+    /// The edit last drawn without a read, until it is previewed.
+    priv defined: str = ""
+    /// The font file that the test's calls measure in, as recorded bytes, or nothing.
+    priv face: str = ""
     /// The calls made so far, which a report names a difference by.
     priv calls: u64 = 0
 }
@@ -413,12 +423,15 @@ priv fn replay_built(step: std.json.DocNode, want: str) -> str {
     want.replace(",\"centered\":false","").replace("\"centered\":false,","")
 }
 
+// What is wrong with a text that is no JSON is in the words of Node's parser, and of Blood's here.
+priv fn replay_unparsed(message: str) -> bool { message.contains("The JSON cannot be parsed: ") }
+
 // The answer of the reference, against the one Blood gave.
 priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answer: Answer) -> Option<str> {
     if step.get("error") is .Some(error) {
         let want = error.as_str() ?? ""
         return match answer {
-            .Refused(got) => if got == want { .None } else { .Some("is refused in other words\n  want: $want\n  got:  $got") },
+            .Refused(got) => if got == want || replay_unparsed(want) && replay_unparsed(got) { .None } else { .Some("is refused in other words\n  want: $want\n  got:  $got") },
             .Untyped(_) => .None,
             .Absent(why) => .Some(why.clone()),
             _ => .Some("is taken, and the reference refuses it: $want")
@@ -447,6 +460,11 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
             reference.difference(want,got)
         }
         .Text(got) => {
+            if mark == "large" && result is .Some(n) && n.get("sha").is_some() {
+                let hash = std.enc.hex_str_in(std.crypto.sha256(got),.Lower)
+                if hash[0..24] == lint_str(n,"sha") { return .None }
+                return .Some("gives ${got.len()} other bytes, wanted ${cad_num(n,"bytes")}")
+            }
             if mark == "text" { return reference.compare_part(kept,"$id.txt",std.bytes.of_str(got)) }
             let .Some(n) = result else { return .Some("gives text") }
             let want = n.as_str() ?? return .Some("gives text, wanted ${n.encode()}")
@@ -455,6 +473,10 @@ priv fn replay_difference(kept: reference.Archive, step: std.json.DocNode, answe
         }
         .Json(got) => {
             if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
+            if mark == "value" && step.get("fn") is .Some(n) && lint_has(["pictureDrawing","editPreview"],n.as_str() ?? "") {
+                let want = std.json.Doc.parse(reference.part_text(kept,"$id.json") ?? "null") ?? return .Some("a damaged recording")
+                return reference.json_difference(replay_plain(want.root()),got)
+            }
             if mark == "value" {
                 return reference.json_difference(replay_built(step,reference.part_text(kept,"$id.json") ?? "null"),got)
             }
@@ -511,12 +533,17 @@ priv fn replay_inflated(pdf: [u8]) -> Vec<u8> {
 }
 
 // Notes on a step whose arguments are values no JSON holds. Whatever Blood reads is JSON.
-priv const REPLAY_UNFIT: [str; 10] = ["hole","getter","cycle","slots","large","proxy","bigint","symbol","surrogate","keys"]
+priv const REPLAY_UNFIT: [str; 12] = ["prototype","unmeasured","hole","getter","cycle","slots","large","proxy","bigint","symbol","surrogate","keys"]
 
 priv fn replay_unfit(step: std.json.DocNode) -> bool {
     let notes = step.get("notes") ?? return false
     let it = notes.elems()
-    while it.next(notes) is .Some(note) { if lint_has(REPLAY_UNFIT,note.as_str() ?? "") { return true } }
+    // JSON leaves an undefined field out, and fromJSON refuses one it does not know.
+    let read = lint_str(step,"fn") == "fromJSON"
+    while it.next(notes) is .Some(note) {
+        let word = note.as_str() ?? ""
+        if lint_has(REPLAY_UNFIT,word) || read && word == "undefined" { return true }
+    }
     false
 }
 
@@ -543,6 +570,37 @@ priv fn replay_stopped(kept: reference.Archive, step: std.json.DocNode, name: st
     walk_replay_stopped(replay_whole_value(kept,result)?)
 }
 
+// The options of an inspection of a previewed edit, with the targets of the leaders it added, as the
+// command gives them.
+priv fn replay_targets(edit: str, text: str) -> str {
+    let args = std.json.Doc.parse(text) ?? return text.clone()
+    let plan = std.json.Doc.parse(edit) ?? return text.clone()
+    let targets = ec_targets(plan.root(),replay_item(args.root(),0)) ?? return text.clone()
+    text.replace("\"checkLeaderTips\":true","\"checkLeaderTips\":true,\"_previewTargets\":$targets")
+}
+
+// Whether a call was refused for a drawing that has an error, which the reference drew without
+// checking it. Blood checks a drawing before it draws, plots or inspects it.
+priv fn replay_checked(step: std.json.DocNode, name: str, args: std.json.DocNode, answer: Answer) -> bool {
+    if !(answer is .Refused(_)) || step.get("error").is_some() { return false }
+    // `extents` takes the entities alone, so only what no drawing can hold is told here.
+    if name == "extents.extents" { return answer is .Refused(why) && why == "Invalid paragraph character" }
+    if !lint_has(["toSVG","svg.svgWithin","toPDF","inspectText"],name) { return false }
+    let first = replay_item(args,0)
+    if !first.is_array() { return replay_mistaken(first) }
+    let it = first.elems()
+    while it.next(first) is .Some(sheet) { if replay_mistaken(cad_field(sheet,"drawing")) { return true } }
+    false
+}
+
+priv fn replay_mistaken(n: std.json.DocNode) -> bool {
+    if replay_is_read(n) { return false }
+    let doc = std.json.Doc.parse(replay_plain(n)) ?? return false
+    let report = lint_input(doc)
+    for item in report.diagnostics { if item.severity == "error" { return true } }
+    false
+}
+
 // The time limits of the TypeScript tests hold for a release build, which the check program can be.
 // Tests are built without optimisation and run many at once, so they get this many times as long.
 priv const REPLAY_SLACK: u64 = 10
@@ -560,7 +618,16 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
             continue
         }
         let text = replay_shown_views(replay_arguments(r.kept,step)?,r.views)
+        if !r.face.is_empty() { text = text.replace("\"fileFont\":{","\"fileFont\":{\"bytes\":${r.face},") }
+        if name == "inspectReadText" && !r.previewed.is_empty() { text = replay_targets(r.previewed,text) }
         let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
+        if name == "editPreview" {
+            r.previewed = replay_plain(replay_item(args.root(),1))
+            if !r.defined.is_empty() {
+                if reference.json_difference(r.previewed,std.mem.take(mut r.defined)) is .Some(why) { replay_wrong(mut r,"editDrawing: $why") }
+            }
+        }
+        if name == "readDXF" && step.get("result") is .Some(n) && replay_mark(n) == "value" { r.read = "${lint_str(n,"id")}.json" }
         let start = std.sys.Clock.now()
         if name == "editDrawing" { replay_edit(mut r,step,args.root())? }
         else if name == "drawCallouts" { replay_draw_callouts(mut r,step,args.root()) }
@@ -568,6 +635,7 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
         else {
             let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root())
             if replay_stopped(r.kept,step,name)? && replay_difference(r.kept,step,answer).is_some() { r.report.budget += 1 }
+            else if replay_checked(step,name,args.root(),answer) { r.report.checked += 1 }
             else { replay_judge(mut r,step,move answer) }
         }
         if step.get("ms") is .Some(limit) {
@@ -584,6 +652,10 @@ pub fn replay_test(name: str, slack: u64 = 1) -> ReplayReport needs { std.sys.Fs
     let text = reference.part_text(kept,"test.json")?
     let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording $name" }
     let r = Replay { kept: move kept, slack }
+    if text.contains("\"fileFont\":{\"file\":\"JetBrainsMono-Regular.ttf\"") {
+        let file = std.sys.Fs.read("fonts/JetBrainsMono-Regular.ttf") ?? fail .Missing { why:"Missing fonts/JetBrainsMono-Regular.ttf" }
+        r.face = "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(file,.Standard)}\"}"
+    }
     replay_steps(mut r,cad_field(doc.root(),"steps"))?
     r.report
 }
