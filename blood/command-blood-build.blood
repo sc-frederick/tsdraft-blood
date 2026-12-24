@@ -53,8 +53,11 @@ priv fn blood_compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
     fail drawing_error("Drawing files are written in Blood, and no Blood compiler was found. Install it, or set TSDRAFT_BLOOD to its path")
 }
 
+/// Whether an installed library needs this file.
+pub fn library_file(name: str) -> bool { blood_library_file(name) }
+
 priv fn blood_library_file(name: str) -> bool {
-    name == "package.blood" || (blood_name(name) && !name.ends_with("_tests.blood") && !name.ends_with("-tests.blood") &&
+    name == "package.blood" || name == "package.lock" || (blood_name(name) && !name.ends_with("_tests.blood") && !name.ends_with("-tests.blood") &&
         name != "workspace.blood")
 }
 
@@ -107,6 +110,53 @@ priv fn blood_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.write_atomic(path,text)?
 }
 
+// Names and folders of the packages that package.lock pins. An installed
+// library has them in packages/, a checkout where the compiler put them.
+pub fn library_packages(folder: str) -> Vec<(str,str)> needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let found: Vec<(str,str)> = []
+    let name = ""
+    let lock = std.path.join(folder,"package.lock")
+    if !std.sys.Fs.exists(lock)? { return move found }
+    for line in blood_text(lock)?.split("\n") {
+        let parts = line.split("\"")
+        if parts.len() != 3 { continue }
+        let field = def_trim(parts[0])
+        if field == "name:" { name = parts[1].clone() }
+        if field != "hash:" { continue }
+        let place = std.path.join(folder,"packages/$name")
+        if !std.sys.Fs.exists(place)? { place = std.path.join(folder,".blood/pkgs/${parts[1].replace("blake3:","")}") }
+        if !std.sys.Fs.exists(place)? { fail drawing_error("tsdraft's library lacks the package $name. Reinstall tsdraft, or run blood check in $folder") }
+        found.push((name.clone(),move place))
+    }
+    move found
+}
+
+// Only the workspace may pin the toolchain, and it holds every package. Blood's
+// own packages also name their test files by their place in Blood's repository.
+priv fn blood_manifest(text: str) -> str {
+    let kept: Vec<str> = []
+    let batches = false
+    for line in text.split("\n") {
+        let row = def_trim(line)
+        if row == "batches: [" { batches = true }
+        if !batches && !row.starts_with("toolchain:") && !row.starts_with("test_") { kept.push(line.replace(", source: .Blood","")) }
+        if row == "]" { batches = false }
+    }
+    std.text.join(kept,"\n")
+}
+
+priv fn blood_copy_package(from: str, to: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for item in std.sys.Fs.list(from)? {
+        let source = std.path.join(from,item.name)
+        let target = std.path.join(to,item.name)
+        if item.kind == .Dir {
+            if item.name != "fixtures" { blood_copy_package(source,target)? }
+        } else if item.name == "package.blood" { blood_put(target,blood_manifest(blood_text(source)?))? }
+        else if blood_library_file(item.name) { blood_put(target,blood_text(source)?)? }
+    }
+}
+
 // The compiler wants every package as real files in its workspace.
 priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
     let place = std.path.join(work,"tsdraft")
@@ -114,17 +164,20 @@ priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fa
     let old = std.sys.Fs.read_regular_bounded(stamp,4194304) ?? std.bytes.Bytes.new()
     if std.bytes.eq(old,mark) { return }
     std.sys.Fs.make_dir_all(place)?
+    let packages = library_packages(folder)?
+    let members = "\"tsdraft\", \"drawing\""
+    for (name,from) in packages {
+        blood_copy_package(from,std.path.join(work,name))?
+        members.push(", \"$name\"")
+    }
+    blood_put(std.path.join(work,"workspace.blood"),"Workspace { members: [$members] }\n")?
     let wanted: Set<str> = Set.new()
     for item in std.sys.Fs.list(folder)? {
         if !blood_library_file(item.name) { continue }
+        if item.name == "package.lock" { continue }
         let _ = wanted.insert(item.name.clone())
         let text = blood_text(std.path.join(folder,item.name))?
-        if item.name == "package.blood" {
-            // Only the workspace may pin the toolchain.
-            let kept: Vec<str> = []
-            for line in text.split("\n") { if !def_trim(line).starts_with("toolchain:") { kept.push(line.clone()) } }
-            text = std.text.join(kept,"\n")
-        }
+        if item.name == "package.blood" { text = blood_manifest(text) }
         blood_put(std.path.join(place,item.name),text)?
     }
     for item in std.sys.Fs.list(place)? {
@@ -133,12 +186,13 @@ priv fn blood_install(folder: str, work: str, mark: str) needs { std.sys.Fs } fa
     std.sys.Fs.write_atomic(stamp,mark)?
 }
 
+// The package declares no capability but Stdio, so the compiler refuses the
+// file the network, other files, processes and C.
 priv fn blood_stage(work: str, sources: [BloodSource], entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let place = std.path.join(work,"drawing")
     std.sys.Fs.make_dir_all(place)?
-    blood_put(std.path.join(work,"workspace.blood"),"Workspace { members: [\"tsdraft\", \"drawing\"] }\n")?
     blood_put(std.path.join(place,"package.blood"),
-        "Package {\n    name: \"drawing\"\n    entry: \"tsdraft_run.main\"\n    deps: [Dep { name: \"tsdraft\", source: .Path { path: \"../tsdraft\" } }]\n}\n")?
+        "Package {\n    name: \"drawing\"\n    entry: \"tsdraft_run.main\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"tsdraft\", source: .Path { path: \"../tsdraft\" }, caps: [.Stdio] }]\n}\n")?
     blood_put(std.path.join(place,"entry.blood"),entry)?
     for i in 0..sources.len() { blood_put(std.path.join(place,"s$i.blood"),sources[i].text)? }
     for item in std.sys.Fs.list(place)? {
@@ -227,22 +281,59 @@ priv fn blood_problem_json(p: BloodProblem, name: str) -> str {
     out.json()
 }
 
+priv struct BloodReply {
+    ok: bool = false
+    timed_out: bool = false
+    text: str = ""
+}
+
 // This leaves the compiler on LLVM. Its own x64 backend is no faster when a
 // number changes and takes twice as long when a function is added or removed.
-priv fn blood_compile(compiler: str, work: str, out: str, watch: bool) -> std.sys.BytesOutput
-    needs { std.sys.Env, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+// Its --json doubles the time of a build, so the messages come from stderr.
+// A client that cancels an MCP call ends the compiler too.
+priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     let cmd = std.sys.command("/usr/bin/env")
     cmd.cwd = work.clone()
     if watch { cmd.args.push("BLOOD_DAEMON=1") }
     for arg in [compiler.clone(),"build","tsdraft_run.main","--dev","-o",out.clone()] { cmd.args.push(arg.clone()) }
-    cmd.timeout_ns = BLOOD_LIMIT_NS
-    std.sys.run_bytes(cmd,DRAWING_JSON_LIMIT)?
+    cmd.timeout_ns = limit
+    let said = std.path.join(work,"stderr.txt")
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .File { path:said.clone() }
+    let until = std.sys.Clock.now()+limit
+    let child = std.sys.spawn_io(cmd,options)?
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    let reply = BloodReply {}
+    try {
+        while mct_read(mut child,mut bytes,mut input,until)? > 0 {
+            if bytes.len() > DRAWING_JSON_LIMIT { fail drawing_error("The compiler wrote more than 64 MiB") }
+        }
+    } catch {
+        std.sys.IoError { kind:.TimedOut, .. } => { reply.timed_out = true }
+        e => { child.abort(); fail e }
+    }
+    if reply.timed_out { child.abort(); return move reply }
+    reply.ok = child.wait()? is .Code { code:0 }
+    if !reply.ok {
+        reply.text = std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(said,1048576) ?? std.bytes.Bytes.new()).view_of())
+        reply.text.push(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    move reply
+}
+
+// The compiler's messages, or whatever it said in their place.
+priv fn blood_diagnostics(text: str) -> Vec<str> {
+    let list = blood_messages(text)
+    if list.is_empty() { list.push(def_trim(text)) }
+    move list
 }
 
 priv fn blood_shape(name: str) -> str {
     if name == "edit" {
-        "Expected pub fn source() -> tsdraft.EditSource and pub fn edit(mut e: tsdraft.EditBuilder, read: tsdraft.ReadDrawing) fails { tsdraft.DrawingError }"
-    } else { "Expected pub fn drawing() -> tsdraft.DrawingBuilder fails { tsdraft.DrawingError }" }
+        "Expected pub fn source() -> EditSource and pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError }"
+    } else { "Expected pub fn drawing() -> DrawingBuilder fails { DrawingError }" }
 }
 
 // Old programs go when there are too many. The newest are the likeliest to be asked for again.
@@ -272,7 +363,7 @@ priv fn blood_failed(mut defaults: RenderDefaults, problem: BloodProblem, name: 
 
 /// Give the program for a drawing file, compiling it if its sources changed.
 priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodProgram
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     let start = std.sys.Clock.now()
     let trouble = BloodProblem { file:path.clone() }
     let sources = blood_gather(path,folder,mut files.sources,mut trouble) catch {
@@ -310,12 +401,12 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     let edits = blood_has(form,"edit")
     let output = std.sys.Fs.with_lock(std.path.join(root,"lock"),.Exclusive) {
         // Another command may have built the same drawing while this one waited.
-        if std.sys.Fs.exists(exe)? { return Option<std.sys.BytesOutput>.None }
+        if std.sys.Fs.exists(exe)? { return Option<BloodReply>.None }
         blood_install(library,work,mark)?
         blood_stage(work,sources,entry)?
         let made = std.path.join(work,if edits { "edit" } else { "out" })
-        let output = blood_compile(compiler,work,made,watch)?
-        if output.status is .Code { code:0 } {
+        let output = blood_compile(compiler,work,made,watch,mut files.mcp)?
+        if output.ok {
             // The next build patches this file, whichever drawing it is for.
             // Without the file it would generate the whole library again.
             blood_publish(made,exe)?
@@ -326,13 +417,9 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     result.ms = render_elapsed(start)
     result.fresh = true
     let .Some(reply) = output else { return move result }
-    if reply.status is .Code { code:0 } { return move result }
+    if reply.ok { return move result }
     if reply.timed_out { fail drawing_error("Compiling the drawing took longer than 5 minutes") }
-    let list = blood_messages(std.text.from_utf8_lossy(reply.stderr))
-    if list.is_empty() {
-        let other = "${std.text.from_utf8_lossy(reply.stdout)}\n${std.text.from_utf8_lossy(reply.stderr)}"
-        list.push(def_trim(other))
-    }
+    let list = blood_diagnostics(reply.text)
     let problem = blood_problem(list,result.names,result.shifts)
     if !problem.missing.is_empty() {
         let place = blood_definer(path,problem.missing,result.names)
@@ -371,4 +458,9 @@ test "a compiler error becomes the user's file and line" {
     assert p.message == "expected `f64`, found `u64`. write 4.0"
     assert p.rule == "type_mismatch" && p.file == "/home/a/plan.blood" && p.line == 1 && p.column == 40
     assert p.text.contains("--> /home/a/plan.blood:1:59")
+}
+
+test "a staged manifest leaves the toolchain, tests and sources to the workspace" {
+    let text = "Package {\n    name: \"svg\"\n    toolchain: \"0.0.19\"\n    deps: [Dep { name: \"xml\", source: .Blood }]\n    batches: [\n        Batch { name: \"svg\" }\n    ]\n    test_caps: [.Fs]\n    caps: []\n}"
+    assert blood_manifest(text) == "Package {\n    name: \"svg\"\n    deps: [Dep { name: \"xml\" }]\n    caps: []\n}"
 }

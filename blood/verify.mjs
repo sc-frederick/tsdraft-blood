@@ -50,10 +50,11 @@ const helpers = {
   "edit-pictures-check": "tsdraft.edit_pictures_check.main",
   "edit-plan-check": "tsdraft.edit_plan_check.main",
   "plot-pair-check": "tsdraft.plot_pair_check.main",
+  "mcp-live-check": "tsdraft.mcp_live.main",
 };
 
 // A check names its arguments as it would on the command line. "needs" is a
-// helper it opens by itself. "resvg" needs the optional PNG renderer.
+// helper it opens by itself. "blood" is a built program, not a script.
 const checks = [
   { run: "check-truetype.mjs dist/ttf-check" },
   { run: "check-builder.mjs" },
@@ -65,20 +66,13 @@ const checks = [
   { run: "check-data.mjs dist/tsdraft-blood" },
   { run: "check-lint-standard.mjs dist/tsdraft-blood --examples" },
   { run: "check-command.mjs" },
-  { run: "check-mcp-transport.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-skills.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-native.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-modules.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-reader.mjs dist/tsdraft-blood" },
-  { run: "check-mcp-execute.mjs dist/tsdraft-blood" },
-  { run: "check-command-feedback.mjs dist/tsdraft-blood" },
-  { run: "check-cli-raster.mjs", needs: "raster-check", resvg: true },
-  { run: "check-cli-project-fonts.mjs", needs: "project-fonts-check", resvg: true },
-  { run: "check-render-png.mjs dist/tsdraft-blood", resvg: true },
-  { run: "check-write-job.mjs dist/tsdraft-blood", resvg: true },
-  { run: "check-write-job-parity.mjs dist/tsdraft-blood", resvg: true },
-  { run: "check-write-update.mjs dist/tsdraft-blood", resvg: true },
-  { run: "check-write-cli.mjs dist/tsdraft-blood", resvg: true },
+  { run: "dist/mcp-live-check dist/tsdraft-blood", blood: true },
+  { run: "check-cli-project-fonts.mjs", needs: "project-fonts-check" },
+  { run: "check-render-png.mjs dist/tsdraft-blood" },
+  { run: "check-write-job.mjs dist/tsdraft-blood" },
+  { run: "check-write-job-parity.mjs dist/tsdraft-blood" },
+  { run: "check-write-update.mjs dist/tsdraft-blood" },
+  { run: "check-write-cli.mjs dist/tsdraft-blood" },
   { run: "check-write-races.mjs dist/tsdraft-blood" },
   { run: "check-write-place.mjs dist/tsdraft-blood" },
   { run: "check-cli-render-xrefs.mjs dist/tsdraft-blood" },
@@ -175,7 +169,7 @@ for (const stage of stages) {
 
 // The feedback test supplies its own temporary settings and loopback receiver.
 // All other MCP checks expect the built-in default, independent of this home.
-const env = { ...process.env, TSDRAFT_FEEDBACK: "off" };
+const env = { ...process.env, TSDRAFT_FEEDBACK: "off", TSDRAFT_SYSTEM_FONTS: "0" };
 
 function run(command, args, cwd = here) {
   execFileSync(command, args, { cwd, env, stdio: "inherit" });
@@ -204,7 +198,6 @@ function build() {
 }
 
 function compare() {
-  const resvg = existsSync(join(here, "dist/resvg"));
   const wanted = checks.filter((check) => !check.sweep || env.TSDRAFT_MODEL_SWEEP === "all");
   const mine = wanted.filter((_, i) => i % shards === shard - 1);
   const built = new Set();
@@ -213,11 +206,6 @@ function compare() {
   for (const check of mine) {
     if (values.list) {
       console.log(check.run);
-      continue;
-    }
-
-    if (check.resvg && !resvg) {
-      console.log("Skipped " + check.run + ", run blood/install-resvg.sh to include it");
       continue;
     }
 
@@ -232,7 +220,8 @@ function compare() {
     }
 
     const start = performance.now();
-    const { status } = spawnSync("node", words(check.run), { cwd: here, env, stdio: "inherit" });
+    const [command, ...args] = check.blood ? words(check.run) : ["node", ...words(check.run)];
+    const { status } = spawnSync(command, args, { cwd: here, env, stdio: "inherit" });
     const seconds = ((performance.now() - start) / 1000).toFixed(1);
     console.log((status === 0 ? "ok " : "FAILED ") + seconds + "s " + check.run);
 

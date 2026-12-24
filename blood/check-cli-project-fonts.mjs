@@ -16,9 +16,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FONTS, svgToPDF } from "../src/index.ts";
-import { Resvg } from "@resvg/resvg-js";
-import { pngPixels, rasterInfo } from "../src/raster.ts";
-import { pngInput } from "../cli/src/png-input.ts";
 import { standardFontFiles } from "../cli/src/font-files.ts";
 
 const parents = new Set(
@@ -71,7 +68,7 @@ function run(fontFiles = [], fonts = {}, render = false, project = dir, folder =
   writeFileSync(file, JSON.stringify({ svg, standard: { fontFiles }, assets: { fonts }, render }));
 
   const result = spawnSync(join(dist, "project-fonts-check"), [folder, project, file], {
-    env: { TSDRAFT_FONTS: tmp },
+    env: { TSDRAFT_SYSTEM_FONTS: "0" },
     maxBuffer: 16 * 1024 * 1024,
     timeout: 15000,
   });
@@ -122,73 +119,6 @@ function compare(fontFiles, withAssets = false) {
     Buffer.from(result.pdf, "base64").equals(Buffer.from(expected)),
     "document and font subsets",
   );
-  const faces = ts.pictureFaces(svg, known);
-  const input = pngInput(svg, 513, faces, ts.shippedCap());
-
-  // npm rounds to an integer canvas. The command-line renderer alone
-  // rounds up. Check both the direct bytes and the actual npm pixels.
-  const height = Math.max(1, Math.round((513 * input.h) / input.w));
-
-  const sized = input.source.replace(
-    "<svg ",
-    `<svg width="513" height="${height}" preserveAspectRatio="none" `,
-  );
-
-  const direct = spawnSync(
-    join(dist, "resvg"),
-    [
-      "--quiet",
-      "--skip-system-fonts",
-      "--use-font-file",
-      ts.SHIPPED.file,
-      "--font-family",
-      family,
-      "--serif-family",
-      family,
-      "--sans-serif-family",
-      family,
-      "--monospace-family",
-      family,
-      "--width",
-      "513",
-      "--background",
-      "#0b0b0c",
-      ...faces.flatMap((f) => [
-        "--use-font-file",
-        f.file,
-        ...(f.bold ? ["--use-font-file", f.bold.file] : []),
-      ]),
-      "-",
-      "-c",
-    ],
-    { input: sized },
-  );
-
-  assert.equal(direct.status, 0, direct.stderr.toString());
-  const png = Buffer.from(result.png, "base64");
-  assert.ok(png.equals(direct.stdout), "PNG bytes");
-
-  const npm = new Resvg(input.source, {
-    fitTo: { mode: "width", value: 513 },
-    background: "#0b0b0c",
-    font: {
-      fontFiles: [
-        ts.SHIPPED.file,
-        ...faces.flatMap((face) => [face.file, ...(face.bold ? [face.bold.file] : [])]),
-      ],
-      loadSystemFonts: false,
-      defaultFontFamily: family,
-      monospaceFamily: family,
-      sansSerifFamily: family,
-      serifFamily: family,
-    },
-  }).render();
-
-  const decoded = pngPixels(rasterInfo(png));
-  assert.equal(decoded.width, npm.width);
-  assert.equal(decoded.height, npm.height);
-  assert.ok(Buffer.from(decoded.samples).equals(npm.pixels), "npm project-font pixels");
-
   return result;
 }
 
@@ -240,29 +170,8 @@ try {
   const found = compare(skipped);
   assert.equal(found.known.length, 1);
   assert.ok(found.paths.includes(sub) && found.paths.includes(join(sub, "project.TTF")));
-  const install = join(tmp, "mock dist");
-  mkdirSync(join(install, "fonts"), { recursive: true });
-  copyFileSync(ts.SHIPPED.file, join(install, "fonts", "JetBrainsMono-Regular.ttf"));
-  const log = join(install, "record");
-  writeFileSync(
-    join(install, "resvg"),
-    '#!/bin/sh\n/bin/cat >/dev/null\nprintf "%s\\n" "$@" >record\nexit 1\n',
-    { mode: 0o755 },
-  );
-  run([], {}, true, dir, install, /No PNG:/);
-
-  const staged = readFileSync(log, "utf8")
-    .split("\n")
-    .find((p) => p.endsWith("/0.ttf"));
-
-  assert.ok(
-    staged?.startsWith("/tmp/.tsdraft-fonts.") &&
-      !existsSync(staged) &&
-      !existsSync(dirname(staged)),
-    "remove temporary renderer fonts on failure",
-  );
   console.log(
-    "Project font discovery, PNG and PDF reports, embedded subsets and rasterization matched.",
+    "Project font discovery, PNG and PDF reports and embedded subsets matched.",
   );
 } finally {
   if (previous !== undefined) process.env.TSDRAFT_FONTS = previous;

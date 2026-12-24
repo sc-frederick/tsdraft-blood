@@ -29,8 +29,8 @@ const MAX_WAIT_MS = 120_000;
 /** PNGs kept for the drawing on screen, the most recently asked for first. */
 const PNG_CACHE = 2;
 
-const pagePath = new URL("../assets/page.html", import.meta.url);
-const markPath = new URL("../assets/mark.svg", import.meta.url);
+const pagePath = new URL("../../blood/page.html", import.meta.url);
+const markPath = new URL("../../blood/mark.svg", import.meta.url);
 
 /** What the page receives for each build. `svg` is null when the picture did not change. */
 interface BuildEvent {
