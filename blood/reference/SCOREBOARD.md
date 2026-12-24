@@ -33,3 +33,11 @@ Track 3, reading-tests: 24 files with 409 cases.
 A file goes with what it asserts, not what it calls: `inspect-over` checks a new drawing over a
 file, so it is track 2's, and `export` checks the written DXF, so it is track 3's. The helpers in
 `test/` without `.test.ts` hold no cases and go with the files that import them.
+
+## What the recorded library tests need from the builder
+
+For track 4. Each line of `/tmp/library-check rules drawn leaders blocks drawing format` that names a
+builder call and an error text is a refusal the builder words otherwise or does not make. The
+[README](README.md) says how to run it. The largest groups are paragraph codes, records a standard
+rules out, names (the reference starts with `Layer "A":`), undefined linetypes and pens, and an
+insert's scale on its attributes.

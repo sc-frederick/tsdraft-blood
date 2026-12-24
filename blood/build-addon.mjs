@@ -42,7 +42,7 @@ export function buildAddon() {
     "blood",
     [
       "build",
-      "tsdraft.compress_page",
+      "tsdraft.exports.compress_page",
       "--release",
       "--opt",
       "3",

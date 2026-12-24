@@ -43,7 +43,7 @@ node blood/verify.mjs checks --shard 1/6
 ```
 
 Use [build.sh](build.sh) alone to rebuild. All generated files go in `blood/dist/`.
-The build names `tsdraft.compress_page` as its entry point. Blood includes all
+The build names `tsdraft.exports.compress_page` as its entry point. Blood includes all
 exports listed in the manifest. The header in `dist/tsdraft.h` describes the
 native ABI.
 
