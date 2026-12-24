@@ -9,7 +9,7 @@ import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgEdits } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
-import { deferredDXF, readDXF } from "./dxf-read.mjs";
+import { readDXF } from "./dxf-read.mjs";
 import { editDXF } from "./edit-dxf.mjs";
 import { curvesAPI } from "./curves.mjs";
 import { containerReader } from "./read-container.mjs";
@@ -387,16 +387,11 @@ export function createAdapters(call) {
           ...(fieldText !== undefined && { fieldText }),
         };
 
-        return readObject(call, bytes, options) ?? readDXF(bytes, options, call);
+        return await readDXF(bytes, options, call);
       },
     },
     async readDXF(input, options) {
-      const whole = readObject(call, input, options);
-
-      if (whole) return whole;
-      const stream = deferredDXF(call, input, options);
-
-      return stream ? stream.finish(await stream.pending) : readDXF(input, options, call);
+      return readDXF(input, options, call);
     },
     drawingPictures(drawing, options) {
       return output("pictures", drawing, options);

@@ -1,8 +1,15 @@
-import { isBoolean, isPlainRecord, isString } from "../src/guards.ts";
-import { isProxy } from "./dwg-snapshot.mjs";
-import { finishDXF, readObject } from "./read-objects.mjs";
+import {
+  isBigint,
+  isBoolean,
+  isFunction,
+  isNumber,
+  isObjectOrArray,
+  isString,
+} from "../src/guards.ts";
+import { dxfSettings, settingsText } from "./dxf-settings.mjs";
+import { dxfObject, readObject } from "./read-objects.mjs";
 import { READ_LIMITS, readDXFWithin } from "../src/read/dxf.ts";
-import { badCode, missingValue, tooLong } from "../src/read/groups.ts";
+import { badCode, missingValue, ReadError, tooLong } from "../src/read/groups.ts";
 
 const kinds = ["value", "section", "end", "mleader", "record", "binary", "xdata"];
 
@@ -96,137 +103,196 @@ function scanner(call, group, header, limit) {
   };
 }
 
-export function readDXF(input, options = {}, call) {
+// Only a library that gives no answer at all to an import leaves the read here.
+function hostRead(input, options, call) {
   return readDXFWithin(input, options, READ_LIMITS, (group, header, limit) =>
     scanner(call, group, header, limit),
   );
 }
 
-// Defer only the record sink. GroupReader still owns the iterator, header,
-// decoder and digest. Check every piece before requesting the next one.
-// Every list that can throw mid-stream grows by at most one per record.
-// Even the shortest record needs "0\n\n", so this prefix cannot exhaust one.
-const prefixLimit = Math.min(256 * 1024, 2 * READ_LIMITS.census);
-const flags = new Set(["geometry", "fieldText", "olePictures", "oleObjects"]);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const stateBytes = 36;
+const binaryHead = 18;
+const headerWait = 16 * 1024 * 1024;
+const shortLine = 1024 * 1024;
 
-// This is only a sufficient condition for a safe prefix. Any unfamiliar
-// code or padding goes to the ordinary Blood scanner before the next pull.
-// The common case passes each group to the file importer just once.
-const pairs = /^(?:[ \t]*-?\d{1,6}[ \t]*\r?\n(?![^\S\n]*EOF[^\S\n]*\n)[^\n]*\n)+/;
-const eof = /^[ \t]*-?0{1,6}[ \t]*\r?\n[^\S\n]*EOF[^\S\n]*\n/;
+// The states Blood gives of a stream, which `phase` holds.
+const HEADER = 0;
+const PAST_END = 2;
+const END = 256;
 
-function boundedBody(call, group, limit, options, save) {
-  let prefix = "";
-  let carry = "";
-  let live;
+// Holds a DXF as it arrives, and has Blood check each piece before the next is
+// asked for. Blood keeps no state of its own between the calls.
+class DXFStream {
+  #call;
+  #file = new Uint8Array(65536);
+  #size = 0;
+  #state = new Uint32Array(stateBytes / 4);
+  #checked = 0;
+  // The pieces whose encoding is not known yet, by where they were copied to.
+  #waiting = [];
+  #first;
+  #header = 0;
+  #copied;
 
-  function resume() {
-    live = scanner(call, group, false, limit);
-    carry = "";
-    let ended = false;
-
-    // Keep the ordinary scanner's batch bound even on a late refusal.
-    for (let at = 0; !ended && at < prefix.length; at += 32768)
-      ended = live.push(prefix.slice(at, at + 32768));
-    prefix = "";
-
-    return ended;
+  constructor(call, copied) {
+    this.#call = call;
+    this.#copied = copied;
+    this.#state[0] = 2;
   }
 
-  function check(piece) {
-    carry += piece;
+  push(chunk) {
+    const at = this.#size;
+    this.#size += chunk.length;
 
-    if (!piece.includes("\n")) return false;
-    const complete = pairs.exec(carry);
-
-    if (complete) carry = carry.slice(complete[0].length);
-
-    if (eof.test(carry)) {
-      carry = "";
-
-      return true;
+    if (this.#size > this.#file.length) {
+      const file = new Uint8Array(Math.max(this.#size, 2 * this.#file.length));
+      file.set(this.#file.subarray(0, at));
+      this.#file = file;
     }
 
-    const first = carry.indexOf("\n");
+    this.#file.set(chunk, at);
+    const [, phase, , , , , from] = this.#state;
 
-    return first >= 0 && carry.includes("\n", first + 1) && resume();
+    if (phase === PAST_END || chunk.length === 0) return;
+
+    if (phase === HEADER) {
+      if (!this.#copied) this.#waiting.push({ chunk, at });
+
+      if (this.#checked < binaryHead || this.#size >= headerWait) return this.#check(false);
+    }
+
+    // A piece with no line end only grows the line it is in.
+    if (chunk.includes(10) || this.#size - from > shortLine) this.#check(false);
   }
 
-  return {
-    push(piece) {
-      if (!live && prefix.length + piece.length > prefixLimit) resume();
+  end() {
+    this.#check(true);
 
-      if (live) return live.push(piece);
-      prefix += piece;
-
-      return check(piece);
-    },
-    end() {
-      if (!live && carry.length && !carry.endsWith("\n")) check("\n");
-
-      if (live) return live.end();
-
-      // The decoder already removed a possible BOM. Do not let a second
-      // leading BOM be removed again by a whole-file import.
-      const read = !carry && !prefix.startsWith("\ufeff") && readObject(call, prefix, options);
-
-      if (read) save(read);
-      else {
-        resume();
-        live.end();
-      }
-    },
-  };
-}
-
-// A custom iterator getter can change options between checking "only"
-// and creating the reader. Keep such inputs on the original scanner.
-function ordinaryIterator(input) {
-  if (!isProxy || isString(input) || ArrayBuffer.isView(input)) return false;
-
-  for (let at = input; at != null; at = Object.getPrototypeOf(at)) {
-    if (isProxy(at)) return false;
-    const field = Object.getOwnPropertyDescriptor(at, Symbol.asyncIterator);
-
-    if (field) return "value" in field;
+    return { file: this.#file.subarray(0, this.#size), first: this.#first, header: this.#header };
   }
 
-  return false;
+  // Shows Blood what it has not passed, about a megabyte at a time.
+  #check(end) {
+    this.#checked = this.#size;
+    let room = shortLine;
+
+    for (;;) {
+      const [, phase, , , , , from] = this.#state;
+
+      if (phase === PAST_END) return;
+      const to = Math.min(this.#size, from + room);
+      const last = to === this.#size;
+      const request = new Uint8Array(stateBytes + to - from);
+      this.#state[1] = phase + (end && last ? END : 0);
+      this.#state[7] = last ? this.#size : 0;
+      request.set(new Uint8Array(this.#state.buffer));
+      request.set(this.#file.subarray(from, to), stateBytes);
+      const reply = answer(this.#call, request);
+      this.#state = new Uint32Array(reply.buffer, reply.byteOffset, stateBytes / 4);
+
+      if (phase === HEADER && this.#state[1] !== HEADER) this.#decided(end);
+      else if (last) return;
+      else room = this.#state[6] === from ? 2 * room : shortLine;
+    }
+  }
+
+  // The text is decoded from here on, and from the pieces as they are now: a
+  // producer may have written over one since. The digest is of what it gave.
+  // A read of a part takes a copy of each piece as it comes instead.
+  #decided(end) {
+    const length = this.#size;
+    let first;
+
+    // The last piece has only just come.
+    if (!end) this.#waiting.pop();
+
+    for (const { chunk, at } of this.#waiting) {
+      const held = this.#file.subarray(at, at + chunk.length);
+
+      if (chunk.length === held.length && chunk.every((byte, i) => byte === held[i])) continue;
+      first ??= this.#file.slice(0, length);
+      held.set(chunk);
+    }
+
+    this.#first = first;
+
+    // The header ends where Blood stopped looking, unless the file did first.
+    if (!end) this.#header = this.#state[8];
+    this.#waiting = [];
+  }
 }
 
-export function deferredDXF(call, input, options = {}) {
-  if (
-    !ordinaryIterator(input) ||
-    isProxy(options) ||
-    !isPlainRecord(options) ||
-    "only" in options ||
-    "blocks" in options ||
-    !Object.keys(options).every((key) => flags.has(key) && isBoolean(options[key])) ||
-    [...flags].some((key) => key in options && !Object.hasOwn(options, key))
-  )
-    return;
+// What a caller gave in place of bytes, for the message that refuses it.
+const kindOf = [
+  [(value) => value === undefined, "undefined"],
+  [(value) => value === null, "null"],
+  [isString, "string"],
+  [isNumber, "number"],
+  [isBoolean, "boolean"],
+  [isBigint, "bigint"],
+  [isFunction, "function"],
+  [Array.isArray, "Array"],
+  [(value) => value instanceof ArrayBuffer, "ArrayBuffer"],
+  [(value) => value instanceof DataView, "DataView"],
+  [(value) => value instanceof Promise, "Promise"],
+  [ArrayBuffer.isView, "another typed array"],
+  [isObjectOrArray, "object"],
+  [() => true, "symbol"],
+];
 
-  // The constructor takes its settings before the iterator starts. Changes
-  // while yielding chunks must not affect the import at the end.
-  const settings = { ...options };
-  let whole;
+const given = (value) => kindOf.find(([is]) => is(value))[1];
 
-  const pending = readDXFWithin(input, options, READ_LIMITS, (group, header, limit) =>
-    header
-      ? scanner(call, group, true, limit)
-      : boundedBody(call, group, limit, settings, (read) => {
-          whole = read;
-        }),
+function pieceOf(chunk) {
+  if (!(chunk instanceof Uint8Array))
+    throw new ReadError(
+      `readDXF expects a Uint8Array from the async iterable. It yielded ${given(chunk)}`,
+    );
+
+  return chunk;
+}
+
+function answer(call, request) {
+  const reply = call("tsdraft_dxf_read", request, 1024);
+
+  if (reply[0] === 33) throw new ReadError(decoder.decode(reply.subarray(1)));
+
+  return reply;
+}
+
+function checkBlocks(call, blocks) {
+  answer(call, encoder.encode(`\x03\0\0\0${settingsText({ blocks })}`));
+}
+
+async function reading(input, options, call) {
+  if (isString(input) || input instanceof Uint8Array)
+    return readObject(call, input, options) ?? (await hostRead(input, options, call));
+
+  // A caller can see its options and its iterator read, so they are read as
+  // often and in the order the reference does: once to choose how to read.
+  const part = options.geometry === true && options.only !== undefined;
+
+  if (input == null || !isFunction(input[Symbol.asyncIterator]))
+    throw new ReadError(
+      `readDXF expects a string, a Uint8Array or an async iterable of Uint8Array chunks. It received ${given(input)}`,
+    );
+
+  const settings = dxfSettings(options);
+
+  // Blocks that are no handles stop a read before it asks for a piece.
+  if (settings.blocks !== undefined) checkBlocks(call, settings.blocks);
+  const stream = new DXFStream(call, part);
+
+  for await (const chunk of input) stream.push(pieceOf(chunk));
+  const { file, first, header } = stream.end();
+
+  return (
+    dxfObject(call, file, settings, { stream: true, first, header }) ??
+    (await hostRead(file, options, call))
   );
+}
 
-  return {
-    pending,
-    finish(stream) {
-      if (!whole) return stream;
-
-      // The decoded prefix can omit a BOM or bytes after EOF. The stream
-      // also determined its encoding from the original header bytes.
-      return finishDXF(whole, stream);
-    },
-  };
+export async function readDXF(input, options = {}, call) {
+  return await reading(input, options, call);
 }
