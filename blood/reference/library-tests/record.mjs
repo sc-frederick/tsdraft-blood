@@ -283,7 +283,7 @@ function step(name, owner, args, run) {
           // the builder does.
           return fn.apply(
             this,
-            given.map((g) => (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
+            given.map((g) => proxies.get(g) ?? (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
           );
         } finally {
           [steps, depth] = saved;
@@ -356,6 +356,8 @@ const draws = (g) =>
   g !== null && typeof g === "object" && !refs.has(g) && (typeof g.viewport === "function" || typeof g.leaderStyle === "function");
 
 let builders = 0;
+// An edit gives the same builder to each callback that draws in one space.
+const proxies = new WeakMap();
 
 // The library reads where a call was made from the stack. The frames of this file are left out.
 let outer;
@@ -396,6 +398,7 @@ function builderProxy(target, id) {
   refs.set(target, id);
   refs.set(proxy, id);
   targets.set(proxy, target);
+  if (id.startsWith("s")) proxies.set(target, proxy);
   return proxy;
 }
 

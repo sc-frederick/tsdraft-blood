@@ -44,9 +44,25 @@ output or the message that TypeScript gives. `library_check` also replays the ca
 The location is a number the compiler passes in for a parameter's default, `std.dbg_site()`. Only the compiler's
 own message can turn it into a file and line, in a build with `--dev` or `--symbols`, so a plain `--release` program
 reports the message alone.
-In Boat, building the permit set of 15 sheets took a median of 12.2 ms before this work and 14.2 ms after, for the
-same bytes. Taking the locations out changed no time that could be measured, and 124 KB of a 7.8 MB program. The rest
-of the 2 ms is the added options and checks. Memory went from 13.9 to 14.4 MB.
+## What the permit set lost
+
+The permit set of 15 sheets builds to the same bytes as before this work, and slower. In Boat, 60 runs of 20 sets of
+each version, taking turns on one core:
+
+| Version | Instructions per set | Median per set |
+| --- | ---: | ---: |
+| Before | 136.2 million | 12.4 ms |
+| With every option and check | 149.4 million | 14.1 ms |
+| Now | 144.6 million | 13.7 ms |
+
+- One cause was clear and is fixed. The text check passed ASCII from its bytes and walked the characters of anything
+  else, up to three times a text, so each label with a degree sign or a dash paid for it. The bytes also show that a
+  text has no private-use or astral character, so now only a text that might be refused is walked.
+- What is left is about 600 instructions for each of the 13,777 entities. They go to turning plain options into a
+  record, one field at a time (`author_common`, `opt_*` and `put_line`). No one function has more than 2 million, and
+  the only way found to avoid it is a second path for lines beside the generated records.
+- The locations cost no time that could be measured, and 124 KB of a 7.8 MB program.
+- Memory went from 13.9 to 14.4 MB, measured before the fix.
 
 ## Other exports a drawing file uses
 
@@ -70,9 +86,20 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of TypeScript's 661 recorded tests, 531 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
-have other words, 11 are missing, 2 are false, and 18 results differ or can't be written. The rows below explain all 37.
-Most of the other failures are functions the replay doesn't call yet.
+Of TypeScript's 661 recorded tests outside `bounded`, 529 replay whole, with 163,143 calls the same, and 2 more are
+tested by hand. The other 130, by case in [DRAWING-TESTS.md](reference/DRAWING-TESTS.md):
+
+| Tests | What they need | Whose |
+| ---: | --- | --- |
+| 29 | A call of the builder that differs. The table below explains every one | builder |
+| 22 | A function the replay can't call yet, such as `withTextFonts`, `readTextFont`, `lintStandard` or `splinePieces`. 9 of them differ in another call too | drawing-tests, whose replay it is |
+| 11 | Something to replay: all they do is on values JSON can't hold, on a work budget, or inside the library | drawing-tests |
+| 2 | A font read from a file (`text-font/03`, `/04`) | drawing-tests |
+| 60 | The same answer from a drawing function: `lint`, `toPDF`, `toSVG`, `toDXF`, `extents` and others | drawing-tests |
+| 6 | The same answer from a reading function: `dimensions/15`, `inspect/19`, `/20`, `paragraphs/12`, `polylines/22`, `underlays/04` | reading-tests has the functions, drawing-tests the cases |
+
+In the 29 tests, 36 calls differ: 5 refusals have other words, 12 are missing, 6 calls can't be written and 13 drawings
+differ. Another 23 calls only follow from one of those, on a builder the replay couldn't make.
 
 | Difference | Why |
 | --- | --- |
@@ -84,10 +111,9 @@ Most of the other failures are functions the replay doesn't call yet.
 | Two dimensions with coordinates past 1e90 are refused in other words | The checker's own range is smaller |
 | A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
 | Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
-| An edit can't be drawn to a standard: no view, role or pen in one (4 calls) | `EditOptions` takes no standard. This is left, with the edit SDK of the reading track |
-| A layer of the file given other properties by an addition isn't refused | Left, as above. The replay doesn't reach it |
-| `createDrawing({ linetypes })`, and the 6 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
-| 2 calls on a read that the test changed by hand | The replay can't make them. The rule has a test of its own |
+| A view of another drawing is refused as "This view", where TypeScript names it | As above. The view carries no name |
+| `createDrawing({ linetypes })`, and the 23 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
+| 3 calls on a read that the test changed by hand | The replay can't make them. The rule has tests of its own, with and without a standard |
 
 ## From writing the examples (track 7)
 

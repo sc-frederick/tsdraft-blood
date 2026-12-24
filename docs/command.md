@@ -73,48 +73,43 @@ the largest ratio that shows the text.
 
 ### Render a drawing
 
-`tsdraft render plan.blood` draws the file, compares it with the last render of the same file and
-says what changed.
+`tsdraft render lot.blood` draws the file, compares it with the last render of the same file and
+says what changed. Here the house of [the lot in the readme](../README.md#a-drawing) went 6 ft to
+the right and got another label.
 
 ```text
-lot.blood: drawn in 0.3 s. 4 changes since the render of 12:04:10
-
+lot.blood: drawn in 1.3 s. 4 changes since the last render, 1 s ago
 model
-  moved     rect on A-BLDG by 6,0  lot.blood:24
-  reworded  text on A-BLDG "RESIDENCE, 2 STORY" was "PROPOSED RESIDENCE"  lot.blood:25
-  changed   line on C-PAVE from 86,30 to 86,-12 was 80,30 to 80,-12 (guess)  lot.blood:30
-  added     circle on L-PLNT at 12,40 radius 3  lot.blood:35
+  moved     rect on A-BLDG #house by 6,0  lot.blood:24
+  changed   text on A-BLDG at 40,41: at 40,41 was 34,41, value RESIDENCE, 2 STORY was PROPOSED RESIDENCE (guess)  lot.blood:25
+  moved     line on C-PAVE by 6,0  lot.blood:28
+  moved     line on C-PAVE by 6,0  lot.blood:29
   picture   out/lot.changed.png
-C-101
-  shows changes of the model
-  picture   out/lot.layout-C-101.changed.png
-unchanged: C-102, C-103 and 12 more sheets
-
-problems: 1 new, 1 fixed, 2 as before
-  new       warning text-overlap on C-101: "RESIDENCE, 2 STORY" overlaps "SETBACK"  lot.blood:25
-  fixed     error undefined-block: Block "TREE" is not defined
 ```
 
-| Part                           | How to read it                                                                                      |
-| ------------------------------ | --------------------------------------------------------------------------------------------------- |
-| First line                     | The file, then `drawn` or `not built`. No change is this line alone, with any problems that remain. |
-| `model`, a sheet, `block NAME` | Where the changes under it are. Each line ends in the line of the file that drew it.                |
-| `(guess)`                      | More than one entity could be the old one. Give the entity an `id` for a certain answer.            |
-| `picture`                      | [Before and after](#the-pictures), only the changed area. At most four, the largest changes first.  |
-| `unchanged`                    | Sheets that look the same. Their pictures were not drawn again.                                     |
-| `problems`                     | [What the checks found](rules.md), new ones in full.                                                |
+| Part                           | How to read it                                                                                                   |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| First line                     | The file, then `drawn` or `not built`. No change is this line alone, with any problems that remain.              |
+| `model`, a sheet, `block NAME` | Where the changes under it are. Each line ends in the line of the file that drew it.                             |
+| `definitions`                  | Layers, styles and the like that were added, removed or changed.                                                 |
+| `#house`                       | The entity's `id`.                                                                                               |
+| `(guess)`                      | The old entity was picked by its place or its neighbours. Give the entity an `id` for a certain answer.          |
+| `picture`                      | [Before and after](#the-pictures), only the changed areas. At most four, the places with the most changes first. |
+| `show changes of the model`    | Sheets that changed only through their viewports.                                                                |
+| `unchanged`                    | Sheets that look the same. Their pictures were not drawn again.                                                  |
+| `problems`                     | [What the checks found](rules.md): new and fixed ones, and every error until it is gone. The rest are counted.   |
 
 A place with more than 12 changes is summed up by layer. The first render of a file says
 `First render, nothing to compare with` and lists the model and the sheets with their pictures. The
 first render of an edit file compares with the drawing it edits.
 
-A file that does not build gives every problem and its place. The next good render compares with the
-last good one.
+A file that does not build gives the problem and its place. The next good render compares with the
+last good one. `--check` has the compiler look at every function and lists all of its errors at
+once.
 
 ```text
-lot.blood: not built, 2 problems
-  lot.blood:12:9  type_mismatch: expected `f64`, found `u64`. write 4.0
-  lib/house.blood:4  geometry: radius: This value must be greater than 0
+plan.blood: not built, 1 problem
+  plan.blood:10:47  type_mismatch: expected `f64`, found `u64`: a length or an angle has a decimal point, such as 12.0
 ```
 
 **When to ask for the whole report.** Use `--json` for a value the text leaves out: extents, counts,

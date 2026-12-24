@@ -2,83 +2,79 @@
 
 These rules hold for every change. The rules of one part of the library are in a page of its
 own, and each is as binding as these: before you change a part, read its page. A change to
-`lint`, to `toSVG` or to a writer often touches several.
+`lint`, to the pictures or to a writer often touches several.
 
-| Part                                                                                                           | Its files, among them                                                                                                      | Page                                                                                                                           |
-| -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Handles from ids and names, blocks, inserts, attributes and xrefs                                              | `src/handles.ts`, `src/blocks.ts`                                                                                          | [handles.md](handles.md)                                                                                                       |
-| The DXF writers: what each kind of thing writes, and which handles must never change                           | `src/dxf.ts`, `src/dxf-r2018.ts`, `src/dxf-r12.ts`                                                                         | [handles.md](handles.md), then the page of each kind written                                                                   |
-| Layouts, viewports, papers, dimensions, leaders and arrowheads                                                 | `src/layouts.ts`, `src/papers.ts`, `src/dimensions.ts`, `src/leaders.ts`, `src/arrowheads.ts`                              | [sheets.md](sheets.md)                                                                                                         |
-| What `toSVG` draws: a view's clip and cull, the measure of a text, paragraphs, fonts, dashes, marks and shapes | `src/svg.ts`, `src/extents.ts`, `src/measure.ts`, `src/paragraphs.ts`, `src/fonts.ts`, `src/linetypes.ts`, `src/shapes.ts` | [pictures.md](pictures.md); for a sheet's picture also [pdf.md](pdf.md)                                                        |
-| The text and dimension warnings and the checks of intent                                                       | `src/inspect.ts`, `src/inspect-dimensions.ts`, `src/intent.ts`                                                             | [checks.md](checks.md)                                                                                                         |
-| A standard, and what the builder and `lint` do under one                                                       | `src/standard/`                                                                                                            | [standard.md](standard.md); for `styleNameAt` also [sheets.md](sheets.md)                                                      |
-| Any walk of a drawing, which must stay bounded, and data of the wrong shape                                    | `src/lint.ts`, `src/shape.ts`, `src/inspect.ts`, `src/extents.ts`, `src/svg.ts`                                            | [bounded.md](bounded.md)                                                                                                       |
-| The readers                                                                                                    | `src/read/`                                                                                                                | [reading.md](reading.md); images and fills also [images-fills.md](images-fills.md), paragraphs also [pictures.md](pictures.md) |
-| The DWG writer and editor                                                                                      | `src/write/dwg/`                                                                                                           | [reading.md](reading.md#clean-room-rules-for-dwg)                                                                              |
-| Images, PDF underlays, hatches, gradients, wipeouts and masks                                                  | `src/images.ts`, `src/raster.ts`, `src/underlays.ts`, `src/fills.ts`                                                       | [images-fills.md](images-fills.md)                                                                                             |
-| The plot to PDF and the TrueType reader                                                                        | `src/pdf.ts`, `src/truetype.ts`                                                                                            | [pdf.md](pdf.md); fills and masks in a plot also [images-fills.md](images-fills.md)                                            |
-| What an agent using tsdraft reads: the skill, the guide, `--help` and the messages of refusals                 | `cli/assets/skills/`, `docs/guide.md`, `cli/src/mcp.ts`, wherever a message is made                                        | [agent-text.md](agent-text.md); for the command also [command.md](command.md)                                                  |
+All paths are from `blood/`. `scene*.blood` means every file whose name starts so.
 
+| Part | Its files, among them | Page |
+| --- | --- | --- |
+| The builder, and what it refuses | `builder*.blood`, `author-*.blood` | [builder.md](../../blood/builder.md), then the page of what it builds |
+| Handles from ids and names, blocks, inserts, attributes and xrefs | `rules.blood`, `builder-handles.blood`, `block-walks.blood` | [handles.md](handles.md) |
+| The DXF writers: what each kind of thing writes, and which handles must never change | `cad-dxf*.blood`, `dxf-r2018.blood`, `dxf-r12.blood` | [handles.md](handles.md), then the page of each kind written |
+| Layouts, viewports, papers, dimensions, leaders and arrowheads | `cad-dxf-layouts.blood`, `cad-dxf-dimensions.blood`, `cad-dxf-leaders.blood` | [sheets.md](sheets.md) |
+| The pictures: a view's clip and cull, the measure of a text, paragraphs, fonts, dashes, marks and shapes | `scene*.blood`, `text-measure.blood`, `paragraph-layout.blood`, `shx.blood` | [pictures.md](pictures.md), for a sheet also [pdf.md](pdf.md) |
+| The text and dimension warnings, callouts and the checks of intent | `inspect*.blood`, `callouts*.blood`, `intent*.blood` | [checks.md](checks.md) |
+| A standard, and what the builder and `lint` do under one | `standard*.blood`, `builder-standard*.blood`, `lint-standard*.blood` | [standard.md](standard.md) |
+| Any walk of a drawing, which must stay bounded, and data of the wrong shape | `lint*.blood`, `model-schema.blood`, `scene-boxes.blood` | [bounded.md](bounded.md) |
+| The readers | `import-dxf*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `read-part*.blood` | [reading.md](reading.md) |
+| The DWG writer and the editors | `dwg*.blood`, `rewrite-dwg*.blood`, `rewrite-dxf*.blood` | [reading.md](reading.md#clean-room-rules-for-dwg) |
+| Images, PDF underlays, hatches, gradients, wipeouts and masks | `raster.blood`, `scene-hatch.blood`, `scene-gradient.blood`, `scene-figures.blood` | [images-fills.md](images-fills.md) |
+| The plot to PDF and the TrueType reader | `plot*.blood`, `page*.blood`, `pdf.blood`, `truetype*.blood` | [pdf.md](pdf.md) |
+| The command, its preview server and MCP | `command*.blood`, `cli-*.blood` | [command.md](command.md) |
+| What an agent using tsdraft reads: the skill, the guide, `--help` and the words of a refusal | `docs/`, `cli/assets/skills/`, `command-help.blood`, `command-mcp.blood` | [agent-text.md](agent-text.md) |
+
+## Output is fixed
+
+- A drawing makes the JSON, DXF, DWG, SVG and PDF that tsdraft 0.9.1 made from the same calls, and is
+  refused by the same rule in the same words. The answers of 0.9.1 are recorded in
+  [blood/reference](../../blood/reference/README.md). Never edit a recorded answer to make a test
+  pass. Where 0.9.1 was wrong, fix it, record the new answer and say why in
+  [CHANGED.md](../../blood/reference/CHANGED.md).
+- Floating point is part of the output. Blood's own `sin`, `cos`, `atan2` and `hypot` differ from the
+  reference in the last digit for some arguments, so use the ones in `js-math.blood`. Keep the order
+  of a sum: another order gives other bits.
 - Before finishing a change, run the commands in
-  [Build and verify](../../blood/README.md#build-and-verify).
-- A test that bounds how long something takes must allow for a loaded machine.
-- Change the keys in `src/builder-options.ts` with a builder call's options. A title block checks
-  its fields against its standard's own tags.
-- Source files import each other with `.ts` extensions. Node runs them directly,
-  and `tsc` rewrites the extensions to `.js` when it builds `dist/`.
-- Keep syntax erasable: no enums, namespaces or parameter properties.
-  `erasableSyntaxOnly` enforces this, because Node only strips types.
-- Official `tsc` from `typescript` is the gate for checks and builds. `tsrs` is
-  informational until it tracks the same TypeScript version.
-- Model coordinates have Y pointing up and angles in degrees counterclockwise,
-  matching DXF. Only `toSVG` flips Y.
-- DXF has one writer per version: `src/dxf-r12.ts` (AC1009) and
-  `src/dxf-r2018.ts` (AC1032, the default). R12 is frozen: a new feature is
-  R2018 only, and `lint` refuses an R12 drawing that uses it. Check that an
-  entity or header variable exists in the target version before writing it.
-  `src/dxf.ts` picks the writer.
+  [Build and verify](../../blood/README.md#build-and-verify). A test that bounds how long something
+  takes must allow for a loaded machine.
+
+## Rules for every part
+
+- Model coordinates have Y up and angles in degrees counterclockwise, as DXF has. Only the pictures
+  flip Y.
+- DXF has one writer for each version: `dxf-r12.blood` for AC1009, and `cad-dxf*.blood` over
+  `dxf-r2018.blood` for AC1032, the default. R12 is frozen. A new feature is for R2018 only, and `lint`
+  refuses an R12 drawing that uses it. Check that an entity or header variable exists in the version
+  before writing it.
 - AC1032 needs every handle unique, every owner (330) and pointer (340, 350, 390) to resolve, and
-  `$HANDSEED` above the highest handle. The leading CAD app also discards the whole file if a LAYER
-  has no 390 plot style pointer. The tests check all of this.
-- `examples/site-plan.ts` is the sheet an agent copies, so it must read as a model: the site
-  in model space at its true size, with the annotation that is read in the plan sized by the
-  view it names, and everything that belongs to the paper inside `d.layout`, in paper units.
-  Its layout is on its standard's sheet format and laid out by its zones, and its border and
-  title block are the standard's, placed by `sheet.titleBlock()`. Never draw a sheet in model
-  space there.
-- A rule the leading CAD app enforces lives in `src/rules.ts` twice: as a type, so a wrong
-  literal is a compile error, and as a runtime check with the same message. The
-  builder calls the runtime check, and `lint()` in `src/lint.ts` repeats it for
-  drawings built another way. `toDXF` refuses to write a drawing with lint
-  errors. Test a new rule with `@ts-expect-error` inside `assert.throws`, as
-  `test/rules.test.ts` does, so both halves are proven.
-- The writers print numbers with 6 decimals. `written` in `src/format.ts` is that
-  rounding, and `lint` judges sizes, points and arc angles as written. A new
-  check on a number must do the same. One exception: a paragraph's line-spacing factor is judged
-  as given, from 0.25 to 4, as its type holds a literal, which cannot round. Both ends have 6
-  decimals, so no factor in the range rounds out of it when written, and the type and the runtime
-  check agree.
-- The leading CAD app reads two exponent digits from DXF, so no number may be written as
-  1e100 or more. `lint` refuses those in a drawing. A number a writer works out
-  for itself, such as an extent, must go through `readable` in `src/format.ts`.
-- `src/layers.ts` holds what the leading CAD app does with layer-name characters: the ones
-  it refuses, the capitals it lower-cases to compare names, and the pairs only
-  `AUDIT` calls duplicates. Never compare layer names with `toLowerCase()`.
-- The leading CAD app holds linetype and text style names to the layer-name rules and compares
-  them the same way, so both use `layerKey`, `layerAuditKey` and the name checks of layers. A
-  text holds its own width factor and oblique angle in the file, so the writers copy them from
-  its style.
-- `layerAuditKey` follows only the kinds of pair `docs/layer-names.md` lists,
-  and must never call two names duplicates when `AUDIT` does not. Add a kind
-  only when `AUDIT` reports every pair of that kind as a duplicate.
-- Passing ezdxf or another parser proves little: the leading CAD app discards files they
-  accept.
-- The published library must run on Node 22. The command needs 22.18, checks it at start and
-  says so. Only development tooling may need
-  Node 24; on Node 22, development needs 22.18 or later for type stripping.
-- `src/` is the library and `cli/` is the `tsdraft` command, with notes of its own in
-  [command.md](command.md). A change to what `toSVG` writes or to a diagnostic can break the command.
+  `$HANDSEED` above the highest handle. The leading CAD app also discards the whole file if a LAYER has
+  no 390 plot style pointer.
+- A rule the leading CAD app enforces has its words once, in `rules-data.blood`. The builder checks it
+  at the call, so the refusal names the caller's line, and `lint` checks it again for a drawing that
+  came as JSON. The writers refuse a drawing with a lint error. Test a new rule both ways.
+- The writers print numbers with 6 decimals. `lint_written` is that rounding, and `lint` judges sizes,
+  points and arc angles as written. A new check on a number must do the same. One exception: a
+  paragraph's line-spacing factor is judged as given, from 0.25 to 4, since both ends have 6 decimals
+  and no factor in the range rounds out of it.
+- The leading CAD app reads two exponent digits from DXF, so no number may be written as 1e100 or
+  more. `lint` refuses one in a drawing. A number a writer works out for itself, such as an extent,
+  goes through `cad_readable` in `cad-dxf-spaces.blood`.
+- `rule_name` in `rules.blood` holds what the leading CAD app does with the characters of a name. It
+  gives a `key`, which decides whether two names are the same, an `audit` key, which decides whether
+  that app's `AUDIT` calls two names duplicates, and a key for a layout's name. Names of layers,
+  linetypes and text styles all go through it. Never compare them with `ascii_lower_str()`.
+- The `audit` key follows only the kinds of pair [layer-names.md](../layer-names.md) lists, and must
+  never call two names duplicates when `AUDIT` does not. Add a kind only when `AUDIT` reports every pair
+  of that kind.
+- A text holds its own width factor and oblique angle in the file, so the writers copy them from its
+  style.
+- Passing ezdxf or another parser proves little: the leading CAD app discards files they accept.
+- Every file, font, picture and CAD drawing is untrusted input. Check a count, an offset and a length
+  against the bytes before using it, and fail with a `DrawingError` that says what is wrong. Never trap.
 - The command draws its own PNGs and needs no program but the Blood toolchain. Add no dependency
   outside Blood's own packages.
-- `blood` is the branch to work from and `main` mirrors upstream, as
-  `CONTRIBUTING.md` says. This fork publishes nothing to npm.
+- `examples/site-plan` is the sheet an agent copies, so it must read as a model: the site in model
+  space at its true size, annotation sized by the view it names, and everything that belongs to the
+  paper inside the layout, in paper units. Its border and title block are the standard's, placed by
+  `title_block()`. Never draw a sheet in model space there.
+- Blood is young. When the compiler is wrong, put the smallest case in
+  [COMPILER-NOTES.md](../../blood/COMPILER-NOTES.md) and work around it.

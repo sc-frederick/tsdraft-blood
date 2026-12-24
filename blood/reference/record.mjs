@@ -166,6 +166,8 @@ function saveRuns() {
     files: [...c.files].map(([path, f]) => ({
       path,
       ...(f.link === undefined ? {} : { link: f.link.replaceAll(base, "{root}") }),
+      ...(f.hard && { hard: f.hard }),
+      ...(f.fifo && { fifo: true }),
       ...(f.program && { program: f.program }),
       ...(f.bytes &&
         !f.program && { blob: blob(moved(f.bytes)), ...(f.mode !== 0o644 && { mode: f.mode }) }),

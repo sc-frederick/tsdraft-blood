@@ -101,6 +101,9 @@ To see what differs, from the repository root:
 `python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
 builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
 
+Cases of our own, for what the library's tests leave out, are written the same way in
+`library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
+
 ## Storage
 
 Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.gz`.

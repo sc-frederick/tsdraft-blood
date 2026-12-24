@@ -4,6 +4,8 @@ namespace tsdraft
 
 priv struct ReplayReads {
     priv texts: Map<str,str> = Map.new()
+    /// The last edit built here, until a call of the test takes it.
+    priv edit: str = ""
 }
 
 priv fn edits_keep(mut r: ReplayReads, kept: reference.Archive, step: std.json.DocNode) needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
@@ -132,12 +134,10 @@ priv fn edits_source(reads: ReplayReads, args: std.json.DocNode) -> str fails { 
     reads.texts.get_cloned(cad_str(n,"sha256")) ?? fail Untyped { why:"no read of the file" }
 }
 
-priv fn edits_options(args: std.json.DocNode) -> EditOptions fails { Untyped } {
+priv fn edits_set(mut o: EditOptions, args: std.json.DocNode) fails { Untyped } {
     let n = replay_given(args,0)?
-    let o = EditOptions {}
     if n.get("units") is .Some(v) { o.units = .Some(replay_str(v)?) }
     if n.get("ratio") is .Some(v) { o.ratio = .Some(replay_f64(v)?) }
-    move o
 }
 
 priv fn edits_layer_change(text: str) -> (str,LayerChange) fails { Untyped } {
@@ -165,7 +165,14 @@ priv fn replay_edit(mut r: Replay, reads: ReplayReads, step: std.json.DocNode, a
     let source = edits_source(reads,args) catch { Untyped { why } => { replay_wrong(mut r,"editDrawing: $why"); return } }
     let file = cad_str(args.at(0) ?? args,"file")
     let read = edits_read(source,file) catch { Untyped { why } => { replay_wrong(mut r,"editDrawing: $why"); return } }
-    let options = edits_options(args) catch { Untyped { why } => { replay_judge(mut r,step,.Untyped(why)); return } }
+    let options = EditOptions {}
+    edits_set(mut options,args) catch { Untyped { why } => { replay_judge(mut r,step,.Untyped(why)); return } }
+    if (args.at(0) ?? args).get("standard") is .Some(given) {
+        let standard = ModelStandard.from_json(replay_plain(given)) catch {
+            DrawingError { message, .. } => { replay_wrong(mut r,"editDrawing: $message"); return }
+        }
+        options.standard = .Some(move standard)
+    }
     let e = read.edit(cad_str(args.at(0) ?? args,"name"),options) catch {
         DrawingError { message, .. } => { replay_judge(mut r,step,.Refused(message)); return }
     }
@@ -178,8 +185,13 @@ priv fn replay_edit(mut r: Replay, reads: ReplayReads, step: std.json.DocNode, a
             else { replay_wrong(mut r,"editDrawing: a layer change is refused") }
             continue
         }
-        if name != "model" { replay_wrong(mut r,"editDrawing: no $name of an edit yet"); continue }
-        let batch = e.model() catch { DrawingError { message, .. } => { replay_judge(mut r,inner,.Refused(message)); continue } }
+        if name != "model" && name != "layout" { replay_wrong(mut r,"editDrawing: no $name of an edit yet"); continue }
+        let sheet = if name == "layout" { let given = cad_field(inner,"args"); (given.at(0) ?? given).as_str() ?? "" } else { "" }
+        let opened = if name == "layout" { try e.layout(sheet) } else { try e.model() }
+        let .Ok(batch) = opened else {
+            if opened is .Err(why) { replay_judge(mut r,inner,.Refused(why.message)) }
+            continue
+        }
         let before = r.open
         r.open = r.builders.len()
         r.builders.push(batch.drawing.clone())
@@ -194,5 +206,17 @@ priv fn replay_edit(mut r: Replay, reads: ReplayReads, step: std.json.DocNode, a
     if step.get("error").is_some() { r.report.same += 1; return }
     let made = try e.build()
     if made is .Err(why) { replay_wrong(mut r,"editDrawing: is refused, and the reference takes it: ${why.message}") }
+    else {
+        r.report.same += 1
+        if made is .Ok(plan) { r.reads.edit = standard_raw(plan.plan.root()) }
+    }
+}
+
+// The edit a test hands to lintEdit is the one TypeScript built from the calls just replayed.
+priv fn edits_compare(mut r: Replay, args: std.json.DocNode) {
+    if r.reads.edit.is_empty() { return }
+    let made = std.mem.replace(mut r.reads.edit,"")
+    let want = replay_plain(args.at(0) ?? args)
+    if reference.json_difference(want,made) is .Some(why) { replay_wrong(mut r,"editDrawing: gives another edit: $why") }
     else { r.report.same += 1 }
 }

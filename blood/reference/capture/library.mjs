@@ -5,13 +5,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { files } from "../library-tests/files.mjs";
+import { files, own } from "../library-tests/files.mjs";
 import { pack } from "../library-tests/pack.mjs";
 
 const root = join(import.meta.dirname, "../../..");
 const given = process.env.LIBRARY_RECORDED;
 const folder = given ?? mkdtempSync(join(tmpdir(), "tsdraft-library-"));
-const wanted = process.env.LIBRARY?.split(" ") ?? files;
+const wanted = process.env.LIBRARY?.split(" ") ?? [...files, ...own];
 // The tests of bounded work take minutes in all, so each is recorded by itself.
 const titles = [
   ...readFileSync(join(root, "test/bounded.test.ts"), "utf8").matchAll(/^test\("([^"]*)"/gm),
@@ -30,7 +30,7 @@ async function record({ file, title, name }) {
       "--import",
       "./blood/reference/library-tests/record.mjs",
       ...(title ? [`--test-name-pattern=^${title.replace(/[^A-Za-z0-9 ]/g, ".")}$`] : []),
-      `test/${file}.test.ts`,
+      own.includes(file) ? `blood/reference/library-tests/test/${file}.test.ts` : `test/${file}.test.ts`,
     ],
     { cwd: root, env: { ...process.env, TSDRAFT_RECORD: out }, maxBuffer: 1 << 28 },
   ).catch((error) => {

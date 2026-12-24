@@ -1,8 +1,21 @@
 # Examples
 
-Run `pnpm example` for the kitchen, site plan, permit set and shower details.
-It writes DXF files and SVG or PDF previews to `examples/out/`.
-[Copperleaf](#copperleaf-bungalow) has its own build.
+Each of these is a drawing file. Render one to get its pictures in `out/` beside it, and add `--pdf`,
+`--dxf` or `--dwg` for a plot or a CAD file:
+
+```sh
+tsdraft render examples/site-plan/site-plan.blood --pdf --dxf site-plan.dxf
+tsdraft dev examples/site-plan/site-plan.blood
+```
+
+| Example | File | Holds |
+| --- | --- | --- |
+| [Outdoor kitchen](#outdoor-kitchen) | `outdoor-kitchen/outdoor-kitchen.blood` | An elevation and a wall section, worked out from a few sizes |
+| [Site plan](#site-plan) | `site-plan/site-plan.blood` | One sheet to a standard. **Copy this one to start a drawing** |
+| [Permit set](#permit-set) | `plan-set/set.blood` | 15 sheets of one house |
+| [Recessed shower](#recessed-shower) | `shower/shower.blood` | Three sheets of details |
+
+[Copperleaf](#copperleaf-bungalow), a set of 29 sheets, is still in TypeScript.
 
 ## Outdoor kitchen
 
@@ -15,20 +28,16 @@ An elevation of an outdoor kitchen wall and a wall section through its grill,
 at 3/8" = 1'-0". The section runs from the footing and its reinforcing, through
 the masonry wall and the cabinet, to the hood's duct, the ceilings and the
 insulation above them. The wall, the counter and the run of cabinets are
-parameters at the top of [`outdoor-kitchen.ts`](outdoor-kitchen.ts), and every
+constants at the top of [`outdoor-kitchen.blood`](outdoor-kitchen/outdoor-kitchen.blood), and every
 position, dimension and size in a note is worked out from them. Change the
 grill from 36 to 42 inches and the cabinets move, the dimensions change and the
 note says 42".
-
-```sh
-node examples/outdoor-kitchen.ts
-```
 
 The dimensions are dimension objects in one style, in feet and inches with
 architectural ticks, and the notes are leaders in one leader style, so CAD
 measures the dimensions again when their points move and moves each note as
 one. The stucco stipple, hatching, earth, insulation, dashed lines, break lines
-and view titles come from [`lib/drafting.ts`](lib/drafting.ts). Each function
+and view titles come from [`lib/drafting.blood`](lib/drafting.blood). Each function
 takes the drawing builder and draws lines, polylines, circles, arcs and text,
 so a CAD program opens them as plain geometry.
 
@@ -42,7 +51,7 @@ so a CAD program opens them as plain geometry.
 The example sheet: a permit-style site plan on an ARCH D sheet, 36 by 24 inches,
 at 1" = 10'. It is the file to copy to start a drawing.
 
-[`site-plan.ts`](site-plan.ts) keeps two spaces, as a drafter does:
+[`site-plan.blood`](site-plan/site-plan.blood) keeps two spaces, as a drafter does:
 
 - **Model space** holds the site at its true size, in feet: the lot from its
   plat dimensions, the setbacks, the building footprint, the driveway, the
@@ -62,7 +71,7 @@ at 1" = 10'. It is the file to copy to start a drawing.
 One viewport shows the view on the layout at its scale. A second shows the
 view `key-plan` of the same model space, at 1" = 40' and turned 30 degrees with
 `twist`, and freezes the layers that are sized for the plan or run to its
-edges with `frozenLayers`: the dimensions, the text, the revision, the property
+edges with `frozen_layers`: the dimensions, the text, the revision, the property
 corners, the adjoining lot lines, the pavement and the centerline. So the key plan shows the
 lot, its setbacks, the building and the trees, and the plan's viewport still
 shows everything. The key plan's north arrow is turned as far as its view. Both
@@ -91,11 +100,11 @@ inside it: the leading CAD app plots a line on the left, bottom or right edge of
 with half its width off the page, and does not plot a line on the top edge.
 
 The border and the title block are the standard's, one block, `TITLE BLOCK`,
-which `sheet.titleBlock()` places. Its fields are attributes: the project, the
+which `title_block()` places. Its fields are attributes: the project, the
 sheet's title and number, the date, the scale, and who drew and checked it. It
 also has a table for revisions and an area for a seal. The title comes from the
-call, the project, the date and who drew and checked it from `createDrawing`'s
-`fields`, the number from the layout's name and the scale from the viewport,
+call, the project, the date and who drew and checked it from the `fields` of
+`create_drawing`, the number from the layout's name and the scale from the viewport,
 and in CAD each stays an attribute. The view title's attributes have tags of
 their own, `VIEW_TITLE` and `VIEW_SCALE`, so no tag names two fields.
 [Title blocks](../docs/title-blocks.md) has more, and the way to use a firm's
@@ -107,8 +116,7 @@ which CAD programs fill. The tree and the property corner are in the plan and in
 each is inserted in model space and on the layout: the tree at each tree's
 radius in the plan and at 3/16 inch in the legend.
 
-The sheet is drawn to a standard of its own, `standard`, which extends
-`BUILT_IN_STANDARD` with the layers `V-TREE` and `C-ANNO-REVS`. Each layer is named, and its color,
+The sheet is drawn to a standard of its own, which extends the built-in one with the layers `V-TREE` and `C-ANNO-REVS`. Each layer is named, and its color,
 linetype, pen and plot flag are the standard's. The standard's linetype scale
 is a length of paper, 1/2. Each text names a role of the standard, which gives
 its text style and the height it plots at; the title block's texts are in a
@@ -118,33 +126,13 @@ and nothing on the sheet moves: the plan is half as large in its viewport, and
 its text keeps its plotted height. The sheet holds the plan at 1" = 10' and at
 1" = 20'. At a larger scale the plan is taller than its viewport.
 
-The picture is the layout, as `toSVG(drawing, { layout: "C-101" })` draws the
-sheet, in the page's colors. `sitePlan(scale)` builds the sheet at a scale of
-the standard and returns the drawing with where its parts lie: `drawingArea`,
-`titleBlock`, the box of each of its `fields`, the `viewport` and the
-`keyPlan` on the paper, in inches, and `view`, the part of model space the
-plan's viewport shows. A test
-builds it at `1in-10ft` and at `1in-20ft`. It holds model space inside the
-view, the sheet inside the border,
-everything but the title block out of the title block's space and off the
-viewports, the texts of each space off one another, and each field inside its
-box.
+`site_plan(scale)` builds the sheet at a scale of the standard, and `drawing()` returns it at `1in-10ft`.
 
-The file's default export is the drawing, and it writes its DXF, the SVG of
-model space and the SVG of the sheet only when it is run:
-
-```sh
-node examples/site-plan.ts
-```
-
-It also exports `intent`: the residence keeps out of the setbacks, 25 feet at
-the front, 20 at the rear and 7 1/2 at each side, measured from the lot's
-sides in the order `rect` draws them. The lot and the residence have the ids
-`lot` and `residence`, by which the intent names them. `tsdraft render` and
-`tsdraft dev` check it on each build, and a run of the file prints the result.
-Move the residence toward the street and the command warns that it is in the
-front setback, with the distance it keeps. [Checks of intent](../docs/intent.md)
-has more.
+The file also exports `intent()`: the residence keeps out of the setbacks, 25 feet at the front, 20 at
+the rear and 7 1/2 at each side, measured from the lot's sides in the order `rect` draws them. The lot
+and the residence have the ids `lot` and `residence`, by which the intent names them. `render` and `dev`
+check it on each build. Move the residence toward the street and the command warns that it is in the front
+setback, with the distance it keeps. [Checks of intent](../docs/intent.md) has more.
 
 ## Permit set
 
@@ -170,20 +158,12 @@ set shows how a whole set is drawn with tsdraft. It is not a design to build
 from: no engineer designed it, and its seal reads "DEMONSTRATION SET, NOT FOR
 CONSTRUCTION".
 
-```sh
-node examples/plan-set/set.ts
-```
-
-It writes the set to `examples/out/plan-set/plan-set.dxf`, the border to
-`Set up/TB-ARCHD.dxf` beside it and an SVG of each sheet with its border.
-The file's default export is the drawing, so `tsdraft render` and `tsdraft dev`
-take it too. It also exports the border's
-drawing as `xrefs`, which the pictures draw on each sheet, and `intent`, the
-zoning setbacks, which `tsdraft render` and `tsdraft dev` check on each build.
+[`set.blood`](plan-set/set.blood) has the drawing. It also exports the border's drawing as `xrefs()`,
+which the pictures draw on each sheet, and `intent()`, the zoning setbacks.
 
 How it is put together:
 
-- [`model/house.ts`](plan-set/model/house.ts) is the house, once: its walls,
+- [`model/house.blood`](plan-set/model/house.blood) is the house, once: its walls,
   openings, rooms, plate heights, floor depth and roof, in inches from the
   southwest corner of the main block. Every sheet reads it. The floor plans, the
   foundation and framing plans and the mechanical and electrical plans draw the
@@ -193,34 +173,25 @@ How it is put together:
   list the openings of the model, with each window's design pressure. The cover
   adds up the areas of the house. The panel schedule and the service load count
   the devices the power plan places. The plumbing fixture schedule adds up the
-  fixture units of its fixtures. [`project.ts`](plan-set/project.ts) holds the
+  fixture units of its fixtures. [`project.blood`](plan-set/project.blood) holds the
   project, the firm and the design criteria that the cover, the notes and the
   title block read.
-- [`lib/kit.ts`](plan-set/lib/kit.ts) defines the layers, the text styles, the
+- [`lib/kit.blood`](plan-set/lib/kit.blood) defines the layers, the text styles, the
   symbols as blocks and the helpers the sheets share, and
-  [`lib/plan.ts`](plan-set/lib/plan.ts) draws a floor plan of a level at any
+  [`lib/plan.blood`](plan-set/lib/plan.blood) draws a floor plan of a level at any
   origin. Each sheet draws its views in model space at an origin of its own, so
   no viewport shows another sheet's views, and sizes their annotation for the
-  view's scale with `fromPaper`.
-- The border is a drawing of its own, `borderDrawing()` in
-  [`lib/titleblock.ts`](plan-set/lib/titleblock.ts). Each layout places it as the
+  view's scale with `View.p`.
+- The border is a drawing of its own, `border()` in
+  [`lib/titleblock.blood`](plan-set/lib/titleblock.blood). Each layout places it as the
   xref `TB-ARCHD`, from the path `Set up/TB-ARCHD.dwg`, the way a firm keeps its
   border in a file of its own. The sheet's fields, such as its title, number,
   date and scale, are the attributes of a block, `SHEET FIELDS`, inserted over
-  the border. To load the border in CAD, save its DXF as that DWG, in a
-  `Set up` folder beside the set's file.
+  the border. To load the border in CAD, give a drawing file of your own a `drawing()` that
+  returns `border()`, render it with `--dwg`, and put that DWG in a `Set up` folder beside the set's file.
 
-What the set does not do yet, because tsdraft cannot:
-
-- Hatches and fills are loose lines: earth, insulation and stipple from
-  [`lib/drafting.ts`](lib/drafting.ts), and concrete, batt insulation and fill
-  from [`sheets/elevations-lib.ts`](plan-set/sheets/elevations-lib.ts).
-- A note is single-line texts, one for each line, broken with `measureText`.
-- The title block's fields are attributes the code sets, not fields that CAD
-  fills from the file and the layout.
-
-The set is also drawn without a standard. Its layers, text styles and text
-heights are its own, in `lib/kit.ts`, and its border is an xref and a block of
+The set is drawn without a standard. Its layers, text styles and text
+heights are its own, in `lib/kit.blood`, and its border is an xref and a block of
 its own rather than a standard's title block. To draw a sheet of your own, start
 from the [site plan](#site-plan), which takes its sheet format, title block,
 layers and text roles from a standard.
@@ -229,9 +200,9 @@ layers and text roles from a standard.
 
 [![Bonded membrane at the drain flange and sill](../docs/assets/shower-bonded.png)](https://tsdraft.com/drawings/shower-bonded.pdf#page=2)
 
-Run `node examples/shower/shower.ts` from the package root. The
-[model](shower/shower.ts) writes a DXF and a three-page PDF per system in
-`examples/out/shower/`. These are drafting examples only. Do not build from them.
+[`shower.blood`](shower/shower.blood) draws one system on three sheets. `drawing()` returns
+`shower(false)`, the PVC liner. Change it to `shower(true)` for the bonded membrane. These are drafting
+examples only. Do not build from them.
 
 | System                                                            | Section | Drain and sill | Grading plan |
 | ----------------------------------------------------------------- | ------- | -------------- | ------------ |
@@ -254,8 +225,8 @@ sheets, six building sheets, eleven structural sheets, and the mechanical,
 electrical and plumbing sheets. The set is unsealed. It shows what tsdraft can
 draw and is never for construction.
 
-It is a project of its own, unlike the examples above. It installs tsdraft from
-npm, so run it in its folder:
+It is a project of its own, unlike the examples above, and isn't in Blood yet. It installs the TypeScript
+tsdraft from npm, so run it in its folder:
 
 ```sh
 cd examples/copperleaf
