@@ -12,6 +12,7 @@ import { DrawingError } from "../src/lint.ts";
 import { createAdapters } from "./engine.mjs";
 import { measuredStyle } from "./measured-style.mjs";
 import * as current from "./dwg-snapshot.mjs";
+import { bloodsJobs, quickest } from "./quickest.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
 let compared = 0;
@@ -117,6 +118,83 @@ assert.throws(
   () => engine.toDXF(drawing),
   (error) => error instanceof DrawingError && capped(error.diagnostics).length === 1,
 );
+
+// The package gives each job of a drawing to the quicker engine. It decides that without packing
+// the drawing or running its code.
+const plain = (entities, viewports = 0) => ({
+  ...drawing,
+  entities,
+  blocks: [],
+  layouts: [{ name: "A", entities: [], viewports: Array(viewports).fill({}) }],
+  xrefs: [],
+});
+
+const some = (length, item) => Array.from({ length }, () => ({ layer: "0", at: [0, 0], ...item }));
+const texts = (length) => some(12_000, { kind: "text", value: "x".repeat(length) });
+
+const table = {
+  kind: "table",
+  columns: Array(5).fill(1),
+  rows: Array(1000).fill(Array(5).fill("A")),
+};
+
+const dimensions = some(2000, { kind: "linear-dimension" });
+const [bloods, ours] = [true, false];
+
+const cases = [
+  ["plain texts", plain(texts(1)), [ours, ours, ours]],
+  ["texts in many viewports", plain(texts(1000), 9), [ours, bloods, ours]],
+  ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours]],
+  ["a table", plain([table]), [bloods, bloods, bloods]],
+  ["dimensions", plain(dimensions), [bloods, ours, ours]],
+  ["dimensions in many viewports", plain(dimensions, 9), [bloods, bloods, ours]],
+  ["leaders", plain(some(1000, { kind: "leader" })), [bloods, bloods, bloods]],
+  ["patterned hatches", plain(some(40, { kind: "hatch", pattern: {} })), [ours, bloods, ours]],
+  ["solid hatches", plain(some(3000, { kind: "hatch" })), [ours, ours, ours]],
+  ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours]],
+  ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
+];
+
+for (const [name, value, expected] of cases) {
+  const { text, pictures, checks } = bloodsJobs(value);
+  assert.deepEqual([text, pictures, checks], expected, name);
+}
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 1)).plot, ours);
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 2)).plot, bloods);
+
+const guarded = {
+  ...plain([]),
+  get entities() {
+    return assert.fail("ran a getter");
+  },
+};
+
+assert.ok(Object.values(bloodsJobs(guarded)).every(Boolean));
+
+assert.ok(current.drawingBytes(cases[1][1], omit));
+
+assert.equal(current.drawingBytes(cases[2][1], omit), undefined);
+
+const calls = [];
+const record = (name) => (_library, _drawing, _given, job) => (calls.push(name), job?.());
+
+const routed = quickest({
+  ...engine,
+  inOneRun: record("inOneRun"),
+  dimensionWarnings: record("dimensionWarnings"),
+  drawingSummaries: record("drawingSummaries"),
+});
+
+for (const [, value] of [cases[0], cases[2], cases[5]]) {
+  routed.inOneRun(undefined, value, [], () => {
+    routed.dimensionWarnings(undefined, value, {}, false, () => calls.push("ours"));
+    routed.drawingSummaries(undefined, value, () => calls.push("ours"));
+  });
+}
+
+assert.deepEqual(calls, ["ours", "ours", "ours", "ours", "inOneRun", "ours", "drawingSummaries"]);
 
 const short = points.slice(0, 63);
 const edge = points.slice(0, 64);

@@ -79,7 +79,7 @@ function checkCommand(manifest) {
 
 function checkCalls() {
   const calls = read("calls").split("\n");
-  assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
+  assert.ok(!calls.includes("tsdraft_drawing_r12"), "TypeScript wrote R12 DXF");
   assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
   assert.ok(calls.includes("tsdraft_output"), "Blood wrote the DXF and PDF");
 }
@@ -114,10 +114,25 @@ try {
     `import "./trace.mjs";
 import { createDrawing, type Drawing } from "tsdraft";
 const d = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]);
-// TypeScript answers a small drawing, so that Blood doesn't load for it.
 for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
 const drawing: Drawing = d.build();
 export default drawing;
+`,
+  );
+
+  // Blood answers a drawing that viewports draw many times over, and TypeScript the rest.
+  write(
+    "set.ts",
+    `import "./trace.mjs";
+import { createDrawing } from "tsdraft";
+const d = createDrawing();
+for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
+for (let i = 0; i < 9; i++) {
+  d.layout("S" + i, { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([1, 1], 6, 6, { center: [3, 3], ratio: 1 });
+  });
+}
+export default d.build();
 `,
   );
 
@@ -193,10 +208,13 @@ export { createSession, toPNG, fromBytes, dxf };
     import { writeFileSync } from "node:fs";
     import { dxf } from "./consumer.ts";
     import drawing from "./plan.ts";
+    import set from "./set.ts";
     import * as api from "tsdraft";
     import * as original from "./node_modules/tsdraft/dist/index.js";
     assert.deepEqual(Object.keys(api), Object.keys(original));
     assert.equal(dxf, original.toDXF(drawing));
+    assert.equal(api.toDXF(set), original.toDXF(set));
+    assert.deepEqual(api.lint(set), original.lint(set));
     assert.equal(api.toSVG(drawing), original.toSVG(drawing));
     const indirect = { ...drawing, get entities(){return drawing.entities;} };
     assert.equal(api.toSVG(indirect), original.toSVG(drawing));
@@ -433,7 +451,11 @@ export default createDrawing().line([0, 0], [3, 4]).build();
   assert.equal(state.ok, true);
   assert.match(read("plan.dxf"), /AC1009/);
   assert.match(readFileSync(state.outputs.svg, "utf8"), /^<svg /);
+  assert.equal(read("calls"), "", "a drawing without viewports made no call to Blood");
+
+  assert.equal(render("set.ts", "--dxf", "set.dxf").ok, true);
   checkCalls();
+  assert.ok(read("calls").split("\n").includes("tsdraft_output:pictures"), "Blood drew the set");
 
   write("calls", "");
   write(
@@ -535,10 +557,18 @@ export default sheet.build();
   assert.equal(read("calls"), "", "the MCP server made no call to Blood");
   write("calls", "");
 
-  const plot = render("sheet.ts", "--pdf");
+  const page = render("sheet.ts", "--pdf");
+
+  assert.equal(page.ok, true);
+  assert.equal(page.outputs.layouts.length, 1);
+  assert.match(readFileSync(page.outputs.pdf, "latin1"), /^%PDF-1.7/);
+  assert.ok(!read("calls").includes("tsdraft_cli_"), "TypeScript checked a plain sheet");
+  write("calls", "");
+
+  const plot = render("set.ts", "--pdf");
 
   assert.equal(plot.ok, true);
-  assert.equal(plot.outputs.layouts.length, 1);
+  assert.equal(plot.outputs.layouts.length, 9);
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
 
@@ -553,8 +583,8 @@ export default sheet.build();
     // The same installed tarball remains usable without native addons.
     const program = `
       import { toDXF } from "tsdraft";
-      import sheet from "./plan.ts";
-      if (!toDXF(sheet).includes("AC1009")) throw new Error("Expected R12 DXF");
+      import set from "./set.ts";
+      if (!toDXF(set).includes("AC1032")) throw new Error("Expected R2018 DXF");
     `;
 
     for (const [flags, backend] of [

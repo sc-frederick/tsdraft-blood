@@ -105,7 +105,10 @@ export function checkCliReview(call) {
       settings.intent === undefined ? [] : intentWarnings(library, model, settings.intent);
 
     const refuse = () => assert.fail(name + " unexpectedly called the reference worker");
-    assert.deepStrictEqual(api.textWarnings(...text, refuse), expected, name + " text");
+    const found = api.textWarnings(...text, refuse);
+    assert.deepStrictEqual(found, expected, name + " text");
+    // A report prints the fields in this order.
+    assert.deepEqual(found.map(Object.keys), expected.map(Object.keys), name + " fields");
     assert.deepStrictEqual(
       api.dimensionWarnings(...base, refuse),
       dimensions,
