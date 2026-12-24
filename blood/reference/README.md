@@ -1,0 +1,58 @@
+# The TypeScript 0.9.1 reference
+
+`data/` holds inputs and the output TypeScript 0.9.1 gave for them. Blood tests compare with it.
+
+## Add a case
+
+1. Add a line to your track's file in `capture/`, such as `capture/drawing.mjs`. Any file there runs.
+
+   ```js
+   import { drawing, input, refused, save, tsdraft } from "../save.mjs";
+
+   drawing("drawing/arc", (d) => d.arc([0, 0], 5, 0, 90)); // the drawing and all its outputs
+   save("drawing/width.json", tsdraft.measureText("Note", 0.25)); // text, bytes, or a value as JSON
+   refused("drawing/no-radius.txt", () => tsdraft.createDrawing().circle([0, 0], 0)); // the message
+   input("reading/plan.dxf", bytes); // something a test reads back
+   ```
+
+2. Run `node blood/reference/capture.mjs drawing`. With no name it runs every file and removes stale
+   data. Start names with your track or subject. Commit the data with the test.
+
+3. Compare in a `*_tests.blood` file in `blood/`:
+
+   ```blood
+   test "arc" {
+       provide { std.sys.Host } {
+           let d = DrawingBuilder.new(DrawingOptions { units: "in" })?
+           d.arc(xy(0.0,0.0),5.0,0.0,90.0)?
+           reference.same_drawing("drawing/arc",d.build()?)
+       }
+   }
+   ```
+
+   Then run `blood test my_tests.blood` from `blood/`. Tests always see the current data. The lint rule
+   `unwired_export` is off, since drawings outside this package call the public functions.
+
+## The Blood side
+
+| Function                                   | Use                                                                          |
+| ------------------------------------------ | ---------------------------------------------------------------------------- |
+| `reference.same_drawing(folder, json)`     | The drawing's JSON and each output saved in the folder                       |
+| `reference.same(name, bytes)`, `same_text` | Every byte                                                                   |
+| `reference.same_json(name, text)`          | Values in any key order                                                      |
+| `reference.bytes(name)`, `text(name)`      | Read an input                                                                |
+| `reference.names(folder)`                  | Loop over the saved names in a folder                                        |
+| `reference.compare...`                     | The same comparisons for a check program. They return the message or `.None` |
+
+A failure gives the byte and line, or the JSON path, with both sides. `drawing(...)` in the capture
+files writes `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
+`lint.json`, `text.json` and `dimensions.json`. A refused output has its message in `NAME.error`.
+
+## Storage
+
+Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.gz`.
+Larger output becomes `NAME.sum`: its length, SHA-256 and 8 digits per 4 KB, which find the first
+wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB.
+
+To see a full output kept as hashes, run the capture line on the `blood` branch, where the
+TypeScript stays.
