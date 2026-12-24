@@ -1,0 +1,578 @@
+// Starting a drawing, its layers, styles, blocks and sheets. Like the drawing
+// methods, these take plain values and never fail: the first refusal stays in
+// the drawing, later calls do nothing, and build() fails with it.
+namespace tsdraft
+
+/// `point_style` is "dot", "none", "plus", "cross" or "tick", with a circle or a square
+/// around it. A point's size is in drawing units, or in percent of the view.
+pub struct NewDrawing {
+    pub units: str = "in"
+    pub dxf: str = "R2018"
+    pub linetype_scale: f64 = 1.0
+    pub point_style: str = UNSET_TEXT
+    pub point_circle: bool = false
+    pub point_square: bool = false
+    pub point_size: f64 = UNSET
+    pub point_percent: f64 = UNSET
+}
+
+/// `fields` gives what every sheet's title block shares, such as ("project", "HOUSE").
+pub struct StandardDrawing {
+    pub units: str = "in"
+    pub discipline: str = ""
+    pub fields: Vec<(str, str)> = []
+    pub point_style: str = UNSET_TEXT
+    pub point_circle: bool = false
+    pub point_square: bool = false
+    pub point_size: f64 = UNSET
+    pub point_percent: f64 = UNSET
+}
+
+priv fn opt_point_style(figure: str, circle: bool, square: bool, size: f64, percent: f64) -> Option<PointStyle> {
+    if !given(figure) && !circle && !square && size == UNSET && percent == UNSET { return .None }
+    let extent: Option<PointSize> = if size != UNSET { .Some(.Length(size)) } else if percent != UNSET { .Some(.Percent(percent)) } else { .None }
+    .Some(PointStyle { figure: if given(figure) { figure.clone() } else { "dot" }, circle: opt_flag(circle), square: opt_flag(square), size: extent })
+}
+
+priv fn author_refused(message: str, rule: str, site: u64) -> DrawingBuilder {
+    DrawingBuilder { units: "in", dxf: "R2018", scale: "1", problem: .Some(DrawingError { message: message.clone(), rule: rule.clone(), site }) }
+}
+
+/// Start a drawing of its own layers and styles.
+pub fn create_drawing(o: NewDrawing = NewDrawing {}, site: u64 = std.dbg_site()) -> DrawingBuilder {
+    let d = blank_drawing(DrawingOptions { units: o.units.clone(), dxf: o.dxf.clone(), linetype_scale: o.linetype_scale,
+        point_style: opt_point_style(o.point_style, o.point_circle, o.point_square, o.point_size, o.point_percent) }) catch {
+        DrawingError { message, rule, .. } => author_refused(message, rule, site)
+    }
+    d
+}
+
+/// Start a drawing to a standard, which supplies its layers, pens, styles, scales and sheets.
+pub fn ModelStandard.drawing(standard: ModelStandard, o: StandardDrawing = StandardDrawing {}, site: u64 = std.dbg_site()) -> DrawingBuilder {
+    let settings = DrawingOptions { units: o.units.clone(),
+        point_style: opt_point_style(o.point_style, o.point_circle, o.point_square, o.point_size, o.point_percent) }
+    standard_builder(standard.doc, settings, o.discipline, text_values(o.fields)) catch {
+        DrawingError { message, rule, .. } => author_refused(message, rule, site)
+    }
+}
+
+/// The first call that was refused, and why. Nothing after it was drawn.
+pub fn DrawingBuilder.problem(d: DrawingBuilder) -> Option<DrawingError> { d.problem.clone() }
+
+priv fn refusal(rule: str, message: str) -> DrawingError { DrawingError { message: message.clone(), rule: rule.clone() } }
+
+priv fn author_go(mut d: DrawingBuilder, site: u64) -> bool {
+    if d.problem.is_some() { return false }
+    d.site = site
+    true
+}
+
+priv fn author_refuse(mut d: DrawingBuilder, message: str, rule: str) {
+    if d.problem.is_none() { d.problem = .Some(DrawingError { message: message.clone(), rule: rule.clone(), site: d.site }) }
+}
+
+// What every entity checks first, in TypeScript's order: its id, its color,
+// its transparency, and then the view it is read in.
+priv fn author_common(mut d: DrawingBuilder, call: str, id: str, color: i64, rgb: (i64, i64, i64), transparency: i64,
+    view: DrawingView) -> (Option<EntityColor>, Option<EntityTransparency>, Option<str>) fails { DrawingError } {
+    if given(id) {
+        let issue = rule_id(id)
+        if !issue.is_empty() { fail refusal("id", issue) }
+        if d.ids.contains(author_key(id)) { fail author_twin_id(d, id) }
+    }
+    let ink = opt_color(d, color, rgb)?
+    let clear = opt_transparency(d, transparency)?
+    (ink, clear, author_shown_id(d, view, call)?)
+}
+
+// The id of the view an entity names, which only model space has.
+priv fn author_shown_id(d: DrawingBuilder, view: DrawingView, call: str) -> Option<str> fails { DrawingError } {
+    if view.slot == 0 { return .None }
+    if d.standard.is_none() { fail refusal("role", DRAWN_VIEW_WITHOUT_STANDARD) }
+    if !d.space.name.is_empty() {
+        fail refusal("role", match call {
+            "insert" => DRAWN_INSERT_VIEW_ON_PAPER,
+            "text" => DRAWN_ROLE_VIEW_ON_PAPER,
+            "paragraph" => DRAWN_ROLE_VIEW_ON_PAPER,
+            "leader" => DRAWN_LEADER_VIEW_ON_PAPER,
+            _ => if call.ends_with("dimension") { DRAWN_DIMENSION_VIEW_ON_PAPER }
+                else { "Only model space can name a view. Leave view out in a block or on a layout" }
+        })
+    }
+    .Some(author_view_entry(d, view)?.id)
+}
+
+priv fn author_view_entry(d: DrawingBuilder, view: DrawingView) -> AuthorView fails { DrawingError } {
+    if view.slot == 0 || view.slot > d.views.len() { fail refusal("role", "This view is not a view of this drawing. Declare it with view(), and give what view() returns") }
+    d.views[view.slot-1].clone()
+}
+
+// Height and style as given, or as the role of a standard has them.
+priv fn author_lettering(mut d: DrawingBuilder, role: str, view: Option<str>, style: str, height: f64) -> (Option<str>, f64) fails { DrawingError } {
+    if !given(role) {
+        if d.standard.is_some() {
+            if view.is_some() { fail refusal("role", DRAWN_VIEW_WITHOUT_ROLE) }
+            fail refusal("text-style-outside-standard", DRAWN_TEXT_WITHOUT_ROLE)
+        }
+        return (opt_text(style), if height == UNSET { 0.125 } else { height })
+    }
+    if d.standard.is_none() { fail refusal("role", DRAWN_ROLE_WITHOUT_STANDARD) }
+    if height != UNSET { fail refusal("role", DRAWN_ROLE_AND_HEIGHT) }
+    if given(style) { fail refusal("role", DRAWN_ROLE_AND_STYLE) }
+    if !d.space.name.is_empty() && d.space.paper.is_empty() { d.space.roles = true }
+    let (name, size, _) = author_role_fields(mut d, role, view)?
+    (.Some(name), size)
+}
+
+priv fn author_dimension_name(mut d: DrawingBuilder, style: str, view: Option<str>) -> str fails { DrawingError } {
+    if d.dxf == "R12" { fail refusal("dimension", RULE_R12_DIMENSIONS) }
+    author_outside_block(d, "dimension")?
+    if d.standard.is_some() { return put_standard_dimension_style(mut d, view ?? "", if given(style) { style } else { "" })? }
+    if given(style) { style.clone() } else { "" }
+}
+
+priv fn author_leader_name(mut d: DrawingBuilder, style: str, view: Option<str>) -> str fails { DrawingError } {
+    if d.dxf == "R12" { fail refusal("leader", RULE_R12_LEADERS) }
+    author_outside_block(d, "leader")?
+    if d.standard.is_some() { return put_standard_leader_style(mut d, view ?? "", if given(style) { style } else { "" })? }
+    if given(style) { style.clone() } else { "" }
+}
+
+// A role gives a leader's text its style and height where it differs from
+// the role of the leader's own style, whose scale then sizes it.
+priv fn author_leader_text(mut d: DrawingBuilder, o: LeaderOptions) -> (Option<str>, Option<f64>) fails { DrawingError } {
+    if d.standard.is_none() {
+        if given(o.role) { fail refusal("role", DRAWN_ROLE_WITHOUT_STANDARD) }
+        return (opt_text(o.text_style), opt_number(o.text_height))
+    }
+    if given(o.text_style) || o.text_height != UNSET { fail refusal("role", DRAWN_LEADER_ROLE_AND_TEXT) }
+    if !given(o.role) { return (.None, .None) }
+    let (_, entry) = author_standard_entry(d, "leaderStyles", if given(o.style) { o.style } else { "" })?
+    let spec = read_json(entry)?
+    if standard_key("textRoles", o.role) == standard_key("textRoles", cad_str(spec.root(), "role")) { return (.None, .None) }
+    let (style, height) = author_role(mut d, o.role)?
+    (.Some(style), .Some(height))
+}
+
+priv fn draw_attribute(mut d: DrawingBuilder, tag: str, at: (f64, f64), o: AttributeOptions) fails { DrawingError } {
+    if d.dxf == "R12" { fail refusal("attribute", RULE_R12_BLOCKS) }
+    author_check_tag(d, tag, opt_text(o.prompt))?
+    if o.kind == "paragraph" {
+        let (style, height) = author_lettering(mut d, o.role, .None, o.style, o.height)?
+        return put_paragraph_attribute(mut d, ParagraphAttribute { tag: tag.clone(), prompt: opt_text(o.prompt), value: o.value.clone(),
+            at: pair(at), height, rotation: o.rotation, style, width: opt_number(o.width), align: opt_text(o.align), valign: opt_text(o.valign),
+            line_spacing: opt_number(o.line_spacing), line_spacing_style: opt_text(o.line_spacing_style) })?
+    }
+    if o.kind != "text" { fail refusal("attribute", RULE_ATTRIBUTE_KIND) }
+    for (key, held) in [("width", o.width != UNSET), ("lineSpacing", o.line_spacing != UNSET), ("lineSpacingStyle", given(o.line_spacing_style))] {
+        if held { fail refusal("attribute", "$key is for an attribute of kind \"paragraph\"") }
+    }
+    let (style, height) = author_lettering(mut d, o.role, .None, o.style, o.height)?
+    put_attribute(mut d, Attribute { tag: tag.clone(), prompt: opt_text(o.prompt), value: o.value.clone(), at: pair(at), height,
+        rotation: o.rotation, style, align: opt_text(o.align), valign: opt_text(o.valign) })?
+}
+
+/// A layer keeps what an earlier call gave it and this one leaves out. To show a layer that was
+/// `off`, thaw or unlock it, give `reset: true` and the states it still has.
+pub struct LayerOptions {
+    pub color: i64 = BY_LAYER
+    pub linetype: str = UNSET_TEXT
+    pub lineweight: f64 = LINEWEIGHT_BY_LAYER
+    pub off: bool = false
+    pub frozen: bool = false
+    pub locked: bool = false
+    pub plot: bool = true
+    pub reset: bool = false
+}
+
+priv fn draw_layer(mut d: DrawingBuilder, name: str, o: LayerOptions) -> str fails { DrawingError } {
+    let held = LayerState { linetype: opt_text(o.linetype), off: opt_flag(o.off), frozen: opt_flag(o.frozen), locked: opt_flag(o.locked),
+        plot: if o.plot { .None } else { .Some(false) } }
+    if o.reset { held.off = .Some(o.off); held.frozen = .Some(o.frozen); held.locked = .Some(o.locked); held.plot = .Some(o.plot) }
+    if o.color != BY_LAYER {
+        if o.color < 1 || o.color > 255 { fail refusal("layer-color", "Layer ${std.json.encode(name)}: ${RULE_COLOR}") }
+        held.color = .Some(o.color.to_u8())
+    }
+    if o.lineweight != LINEWEIGHT_BY_LAYER {
+        held.lineweight = .Some(if o.lineweight == LINEWEIGHT_DEFAULT { .Default } else if o.lineweight == LINEWEIGHT_BY_BLOCK { .ByBlock } else { .Mm(o.lineweight) })
+    }
+    if d.standard.is_some() { put_standard_layer(mut d, name, held)? } else { put_layer(mut d, name, held)? }
+}
+
+/// Define a layer, or change one. Under a standard this takes one of the standard's.
+pub fn DrawingBuilder.layer(mut d: DrawingBuilder, name: str, o: LayerOptions = LayerOptions {}, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { let _ = draw_layer(mut d, name, o)? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define a layer, or take one that is, and draw on it.
+pub fn DrawingBuilder.on(mut d: DrawingBuilder, name: str, o: LayerOptions = LayerOptions {}, site: u64 = std.dbg_site(),
+    draw: (mut DrawingBuilder) -> () fails E) fails { E } {
+    if !author_go(mut d, site) { return }
+    let layer = draw_layer(mut d, name, o) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); return } }
+    let previous = std.mem.replace(mut d.current, move layer)
+    defer { d.current = move previous }
+    draw(mut d)?
+}
+
+/// Draw on a layer from here on, for a drawing written in one long run.
+pub fn DrawingBuilder.use_layer(mut d: DrawingBuilder, name: str, o: LayerOptions = LayerOptions {}, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { d.current = draw_layer(mut d, name, o)? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define a linetype. A dash is positive, a gap negative and a dot zero.
+pub fn DrawingBuilder.linetype(mut d: DrawingBuilder, name: str, pattern: Vec<f64>, description: str = "", marks: Vec<LinetypeMark> = [], site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        if d.standard.is_some() { fail refusal("linetype-outside-standard", DRAWN_LINETYPE_DEFINED) }
+        put_linetype(mut d, Linetype { name: name.clone(), description: description.clone(), pattern: pattern.clone(),
+            marks: if marks.is_empty() { .None } else { .Some(marks.clone()) } })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define a text style: a font such as "Arial" or "romans.shx".
+pub fn DrawingBuilder.text_style(mut d: DrawingBuilder, name: str, font: str, width_factor: f64 = 1.0, oblique_angle: f64 = 0.0, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        if d.standard.is_some() { fail refusal("text-style-outside-standard", DRAWN_TEXT_STYLE_DEFINED) }
+        put_text_style(mut d, TextStyle { name: name.clone(), font: font.clone(), width_factor: .Some(width_factor), oblique_angle: .Some(oblique_angle) })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// One family of lines in a hatch pattern: `offset` leads from each line to the next.
+pub fn pattern_line(angle: f64, offset: (f64, f64), base: (f64, f64) = (0.0, 0.0), dashes: Vec<f64> = []) -> PatternLine {
+    PatternLine { angle, base: pair(base), offset: pair(offset), dashes: opt_list(dashes) }
+}
+
+/// Define a hatch pattern from its families of lines.
+pub fn DrawingBuilder.pattern(mut d: DrawingBuilder, name: str, lines: Vec<PatternLine>, description: str = UNSET_TEXT, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { put_pattern(mut d, HatchPattern { name: name.clone(), description: opt_text(description), lines: lines.clone() })? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define every pattern in the text of a .pat file.
+pub fn DrawingBuilder.patterns(mut d: DrawingBuilder, file: str, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { put_patterns(mut d, file)? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define an xref by its relative path. `attach` brings it along when this drawing is an xref.
+pub fn DrawingBuilder.xref(mut d: DrawingBuilder, name: str, path: str, attach: bool = false, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { put_xref(mut d, Xref { name: name.clone(), path: path.clone(), attach: opt_flag(attach) })? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// The sizes are at `scale` 1. `text_mask` hides what is behind the text, in `mask_color` if given.
+pub struct DimensionStyleOptions {
+    pub text_height: f64
+    pub arrow_size: f64
+    pub extension_offset: f64
+    pub extension_beyond: f64
+    pub text_gap: f64
+    pub precision: i64
+    pub text_style: str = UNSET_TEXT
+    pub arrowhead: str = UNSET_TEXT
+    pub scale: f64 = UNSET
+    pub units: str = UNSET_TEXT
+    pub prefix: str = UNSET_TEXT
+    pub suffix: str = UNSET_TEXT
+    pub suppress_zeros: str = UNSET_TEXT
+    pub feet_inch_zeros: str = UNSET_TEXT
+    pub measurement_scale: f64 = UNSET
+    pub fraction: str = UNSET_TEXT
+    pub fraction_scale: f64 = UNSET
+    pub text_placement: str = UNSET_TEXT
+    pub text_fit: str = UNSET_TEXT
+    pub text_move: str = UNSET_TEXT
+    pub dimension_lineweight: f64 = UNSET
+    pub extension_lineweight: f64 = UNSET
+    pub radial_text: str = UNSET_TEXT
+    pub jog_angle: f64 = UNSET
+    pub angle_units: str = UNSET_TEXT
+    pub angle_precision: i64 = UNSET_COUNT
+    pub suppress_angle_zeros: str = UNSET_TEXT
+    pub text_mask: bool = false
+    pub mask_color: i64 = UNSET_COUNT
+    pub arc_symbol: str = UNSET_TEXT
+}
+
+/// Define a dimension style.
+pub fn DrawingBuilder.dimension_style(mut d: DrawingBuilder, name: str, o: DimensionStyleOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        if d.standard.is_some() { fail refusal("dimension-style-outside-standard", DRAWN_DIMENSION_STYLE_DEFINED) }
+        put_dimension_style(mut d, DimensionStyle {
+            name: name.clone(), text_style: opt_text(o.text_style), text_height: o.text_height, arrowhead: opt_text(o.arrowhead),
+            arrow_size: o.arrow_size, extension_offset: o.extension_offset, extension_beyond: o.extension_beyond, text_gap: o.text_gap,
+            scale: opt_number(o.scale), units: opt_text(o.units), precision: o.precision.to_f64(), prefix: opt_text(o.prefix),
+            suffix: opt_text(o.suffix), suppress_zeros: opt_text(o.suppress_zeros), feet_inch_zeros: opt_text(o.feet_inch_zeros),
+            measurement_scale: opt_number(o.measurement_scale), fraction: opt_text(o.fraction), fraction_scale: opt_number(o.fraction_scale),
+            text_placement: opt_text(o.text_placement), text_fit: opt_text(o.text_fit), text_move: opt_text(o.text_move),
+            dimension_lineweight: opt_number(o.dimension_lineweight), extension_lineweight: opt_number(o.extension_lineweight),
+            radial_text: opt_text(o.radial_text), jog_angle: opt_number(o.jog_angle), angle_units: opt_text(o.angle_units),
+            angle_precision: opt_count(o.angle_precision), suppress_angle_zeros: opt_text(o.suppress_angle_zeros),
+            text_mask: opt_mask(o.text_mask, o.mask_color, UNSET)?, arc_symbol: opt_text(o.arc_symbol)
+        })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// The sizes are at `scale` 1.
+pub struct LeaderStyleOptions {
+    pub text_height: f64
+    pub arrow_size: f64
+    pub landing: f64
+    pub gap: f64
+    pub text_style: str = UNSET_TEXT
+    pub arrowhead: str = UNSET_TEXT
+    pub attachment: str = UNSET_TEXT
+    pub direction: str = UNSET_TEXT
+    pub vertical_attachment: str = UNSET_TEXT
+    pub frame: bool = false
+    pub shaft: str = UNSET_TEXT
+    pub block: str = UNSET_TEXT
+    pub block_connection: str = UNSET_TEXT
+    pub block_scale: f64 = UNSET
+    pub scale: f64 = UNSET
+}
+
+/// Define a leader style.
+pub fn DrawingBuilder.leader_style(mut d: DrawingBuilder, name: str, o: LeaderStyleOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        if d.standard.is_some() { fail refusal("leader-style-outside-standard", DRAWN_LEADER_STYLE_DEFINED) }
+        put_leader_style(mut d, LeaderStyle {
+            name: name.clone(), text_style: opt_text(o.text_style), text_height: o.text_height, arrowhead: opt_text(o.arrowhead),
+            arrow_size: o.arrow_size, landing: o.landing, gap: o.gap, attachment: opt_text(o.attachment), direction: opt_text(o.direction),
+            vertical_attachment: opt_text(o.vertical_attachment), frame: opt_flag(o.frame), shaft: opt_text(o.shaft), block: opt_text(o.block),
+            block_connection: opt_text(o.block_connection), block_scale: opt_number(o.block_scale), scale: opt_number(o.scale)
+        })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// How a table style draws its title, its header or its data. What is left out is the table's.
+pub struct CellStyle {
+    pub text_style: str = UNSET_TEXT
+    pub text_height: f64 = UNSET
+    pub align: str = UNSET_TEXT
+    pub valign: str = UNSET_TEXT
+    pub color: i64 = UNSET_COUNT
+    pub fill: i64 = UNSET_COUNT
+    pub lineweight: f64 = UNSET
+}
+
+priv fn CellStyle.plain(s: CellStyle) -> Option<TableCellStyle> {
+    let out = TableCellStyle { text_style: opt_text(s.text_style), text_height: opt_number(s.text_height), align: opt_text(s.align),
+        valign: opt_text(s.valign), color: opt_count(s.color), fill: opt_count(s.fill), lineweight: opt_number(s.lineweight) }
+    if out.text_style.is_none() && out.text_height.is_none() && out.align.is_none() && out.valign.is_none() && out.color.is_none()
+        && out.fill.is_none() && out.lineweight.is_none() { return .None }
+    .Some(move out)
+}
+
+pub struct TableStyleOptions {
+    pub text_height: f64
+    pub text_style: str = UNSET_TEXT
+    pub horizontal_margin: f64 = UNSET
+    pub vertical_margin: f64 = UNSET
+    pub title: CellStyle = CellStyle {}
+    pub header: CellStyle = CellStyle {}
+    pub data: CellStyle = CellStyle {}
+}
+
+/// Define a table style.
+pub fn DrawingBuilder.table_style(mut d: DrawingBuilder, name: str, o: TableStyleOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        put_table_style(mut d, TableStyle { name: name.clone(), text_style: opt_text(o.text_style), text_height: o.text_height,
+            horizontal_margin: opt_number(o.horizontal_margin), vertical_margin: opt_number(o.vertical_margin),
+            title: o.title.plain(), header: o.header.plain(), data: o.data.plain() })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Define a block. `base` is the point its inserts place.
+pub fn DrawingBuilder.block(mut d: DrawingBuilder, name: str, base: (f64, f64) = (0.0, 0.0), site: u64 = std.dbg_site(),
+    draw: (mut DrawingBuilder) -> () fails E) fails { E } {
+    if !author_go(mut d, site) { return }
+    put_begin_block(mut d, name, pair(base)) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); return } }
+    errdefer { author_discard_space(mut d) }
+    draw(mut d)?
+    if d.problem.is_some() { author_discard_space(mut d); return }
+    d.site = site
+    put_end_block(mut d) catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// `paper` is a sheet size such as "ANSI B" or "ARCH D". Under a standard give `sheet_format`,
+/// or leave it out for the standard's own.
+pub struct LayoutOptions {
+    pub paper: str = UNSET_TEXT
+    pub plot_style: str = UNSET_TEXT
+    pub sheet_format: str = UNSET_TEXT
+}
+
+/// A sheet's size in the units of its paper, and under a standard its `drawing_area`.
+pub struct Sheet {
+    pub name: str
+    pub paper: str
+    pub units: str
+    pub width: f64
+    pub height: f64
+    pub drawing_area: SheetZone
+}
+
+priv const NO_ZONE: SheetZone = SheetZone { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0, width: 0.0, height: 0.0 }
+
+priv fn draw_begin_layout(mut d: DrawingBuilder, name: str, o: LayoutOptions) -> Sheet fails { DrawingError } {
+    if d.standard.is_some() {
+        if given(o.paper) || given(o.plot_style) { fail refusal("sheet-format-outside-standard", "Layout ${std.json.encode(name)}: ${DRAWN_LAYOUT_PAPER}") }
+        put_begin_standard_layout(mut d, name, if given(o.sheet_format) { o.sheet_format } else { "" })?
+    } else {
+        if given(o.sheet_format) { fail refusal("sheet-format-outside-standard", "Layout ${std.json.encode(name)}: ${DRAWN_SHEET_FORMAT_WITHOUT_STANDARD}") }
+        if !given(o.paper) { fail refusal("layout", "Layout ${std.json.encode(name)}: ${DRAWN_LAYOUT_WITHOUT_PAPER}") }
+        put_begin_layout(mut d, name, o.paper, opt_text(o.plot_style))?
+    }
+    author_sheet(d)?
+}
+
+priv fn author_sheet(d: DrawingBuilder) -> Sheet fails { DrawingError } {
+    author_require_sheet(d)?
+    let (units, width, height) = rule_paper(d.space.paper)
+    let area = if d.space.sheet.format.is_empty() { NO_ZONE } else { author_drawing_area(d)? }
+    Sheet { name: d.space.name.clone(), paper: d.space.paper.clone(), units: move units, width, height, drawing_area: area }
+}
+
+/// Draw a sheet, in the units of its paper from its lower left corner.
+pub fn DrawingBuilder.layout(mut d: DrawingBuilder, name: str, o: LayoutOptions = LayoutOptions {}, site: u64 = std.dbg_site(),
+    draw: (mut DrawingBuilder, Sheet) -> () fails E) fails { E } {
+    if !author_go(mut d, site) { return }
+    let sheet = draw_begin_layout(mut d, name, o) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); return } }
+    errdefer { author_discard_space(mut d) }
+    draw(mut d, sheet)?
+    if d.problem.is_some() { author_discard_space(mut d); return }
+    d.site = site
+    put_end_layout(mut d) catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// The sheet being drawn.
+pub fn DrawingBuilder.sheet(mut d: DrawingBuilder, site: u64 = std.dbg_site()) -> Sheet {
+    let none = Sheet { name: "", paper: "", units: "in", width: 0.0, height: 0.0, drawing_area: NO_ZONE }
+    if !author_go(mut d, site) { return none }
+    author_sheet(d) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); none } }
+}
+
+/// A zone of a sheet format: of the sheet being drawn, or of `sheet_format` before one is.
+pub fn DrawingBuilder.zone(mut d: DrawingBuilder, name: str, sheet_format: str = UNSET_TEXT, site: u64 = std.dbg_site()) -> SheetZone {
+    if !author_go(mut d, site) { return NO_ZONE }
+    try { if given(sheet_format) { put_standard_zone(d, sheet_format, name)? } else { put_zone(d, name)? } }
+    catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); NO_ZONE } }
+}
+
+/// `center` is the model point in the middle. `ratio` is model size over paper size in the same
+/// unit, so 1:20 is 20.0. Under a standard give the `view`, which has its scale.
+pub struct ViewportOptions {
+    pub center: (f64, f64)
+    pub ratio: f64 = UNSET
+    pub view: DrawingView = NO_VIEW
+    pub id: str = UNSET_TEXT
+    pub frozen_layers: Vec<str> = []
+    pub twist: f64 = UNSET
+}
+
+/// A window on the model, from its lower left corner on the sheet.
+pub fn DrawingBuilder.viewport(mut d: DrawingBuilder, corner: (f64, f64), across: f64, up: f64, o: ViewportOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        author_require_sheet(d)?
+        let frozen: Option<Vec<str>> = if o.frozen_layers.is_empty() { .None } else { .Some(o.frozen_layers.clone()) }
+        if d.standard.is_some() {
+            if o.view.slot == 0 || o.ratio != UNSET { fail refusal("viewport", DRAWN_VIEWPORT_RATIO) }
+            put_standard_viewport(mut d, author_view_entry(d, o.view)?.id, pair(corner), across, up, pair(o.center),
+                StandardViewport { id: opt_text(o.id), frozen_layers: frozen, twist: opt_number(o.twist) })?
+        } else {
+            if o.view.slot != 0 { fail refusal("viewport", DRAWN_VIEW_WITHOUT_STANDARD) }
+            put_viewport(mut d, Viewport { id: opt_text(o.id), corner: pair(corner), width: across, height: up, center: pair(o.center),
+                ratio: if o.ratio == UNSET { 0.0 } else { o.ratio }, frozen_layers: frozen, twist: opt_number(o.twist) })?
+        }
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// `view` is the part of the other sheet to show, as (left, bottom, right, top).
+pub struct LinkOptions {
+    pub layout: str
+    pub view: (f64, f64, f64, f64) = UNSET_AREA
+    pub title: str = UNSET_TEXT
+}
+
+priv fn opt_area(r: (f64, f64, f64, f64)) -> Option<PaperRect> {
+    if r.0 == UNSET { .None } else { .Some(PaperRect { low: xy(r.0, r.1), high: xy(r.2, r.3) }) }
+}
+
+/// Make an entity of this sheet, by its id, a link to another sheet in the PDF.
+pub fn DrawingBuilder.link(mut d: DrawingBuilder, id: str, o: LinkOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try { put_link(mut d, SheetLink { at: .Entity(id.clone()), layout: o.layout.clone(), view: opt_area(o.view), title: opt_text(o.title) })? }
+    catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Make a part of this sheet, as (left, bottom, right, top), a link to another sheet.
+pub fn DrawingBuilder.link_area(mut d: DrawingBuilder, area: (f64, f64, f64, f64), o: LinkOptions, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    try {
+        put_link(mut d, SheetLink { at: .Area(PaperRect { low: xy(area.0, area.1), high: xy(area.2, area.3) }), layout: o.layout.clone(),
+            view: opt_area(o.view), title: opt_text(o.title) })?
+    } catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// What a sheet's title block says. `fields` gives the others by their tags.
+pub struct TitleFields {
+    pub number: str = UNSET_TEXT
+    pub title: str = UNSET_TEXT
+    pub project: str = UNSET_TEXT
+    pub date: str = UNSET_TEXT
+    pub scale: str = UNSET_TEXT
+    pub drawn_by: str = UNSET_TEXT
+    pub checked_by: str = UNSET_TEXT
+    pub fields: Vec<(str, str)> = []
+}
+
+/// Place the title block of the sheet's format.
+pub fn DrawingBuilder.title_block(mut d: DrawingBuilder, o: TitleFields = TitleFields {}, site: u64 = std.dbg_site()) {
+    if !author_go(mut d, site) { return }
+    let values = text_values(o.fields)
+    for (key, value) in [("number", o.number), ("title", o.title), ("project", o.project), ("date", o.date), ("scale", o.scale),
+        ("drawnBy", o.drawn_by), ("checkedBy", o.checked_by)] {
+        if given(value) { values.insert(key.clone(), value.clone()) }
+    }
+    put_title_block(mut d, values) catch { DrawingError { message, rule, .. } => author_refuse(mut d, message, rule) }
+}
+
+/// Declare a view of the model at one of the standard's scales. Texts, dimensions and
+/// viewports name it, which sizes them.
+pub fn DrawingBuilder.view(mut d: DrawingBuilder, id: str, scale: str, site: u64 = std.dbg_site()) -> DrawingView {
+    if !author_go(mut d, site) { return NO_VIEW }
+    put_view(mut d, id, scale) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); NO_VIEW } }
+}
+
+/// A view's scale as a title writes it, such as 1/4" = 1'-0".
+pub fn DrawingBuilder.scale_label(d: DrawingBuilder, view: DrawingView) -> str {
+    if view.slot == 0 || view.slot > d.views.len() { return "" }
+    d.views[view.slot-1].label.clone()
+}
+
+/// The metrics of a text role, for a layout that depends on the width of its text.
+pub fn DrawingBuilder.text_role(mut d: DrawingBuilder, role: str, site: u64 = std.dbg_site()) -> DrawingRole {
+    if !author_go(mut d, site) { return NO_ROLE }
+    put_text_role(d, role) catch { DrawingError { message, rule, .. } => { author_refuse(mut d, message, rule); NO_ROLE } }
+}
+
+priv fn author_twin_id(d: DrawingBuilder, id: str) -> DrawingError {
+    let what = d.handles.get_view(rule_key_handle(std.text.ascii_lower_str(id))) ?? ""
+    let first = if what.starts_with("the id ") { what[7..what.len()] } else { std.json.encode(id) }
+    let shown = std.json.encode(id)
+    let spelled = if first == shown { "" } else { ", as $first" }
+    refusal("duplicate-id", "The id $shown is already used$spelled. An id names one entity, and ids are compared without regard to case")
+}
