@@ -124,6 +124,17 @@ priv fn cad_repeats(space: std.json.DocNode, names: std.BTreeMap<str, u64>, bloc
     total
 }
 
+// An attribute of a block, read once for the inserts of it. `text` has the definition's own value, for
+// one of a line once an insert has drawn it, and `points` the corners of that in the block.
+priv struct CadTag {
+    priv from: std.json.DocElems
+    priv paragraph: bool
+    priv tag: str
+    priv layer: str
+    priv text: Option<CadText> = .None
+    priv points: [GeoPoint; 6] = [GeoPoint { x: 0.0, y: 0.0 }; 6]
+}
+
 priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.json.DocNode,
     id: str, mut space: CadSpace) fails { DrawingError } {
     let name = cad_str(e, "block")
@@ -159,21 +170,38 @@ priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.js
     let defs = cad_field(block, "attributes")
     let it = defs.elems()
     let used: u64 = 0
-    while it.next(defs) is .Some(d) {
-        let paragraph = cad_str(d, "kind") == "paragraph"
-        let tag = cad_str(d, "tag")
-        let value = if values.get_cloned(tag) is .Some(v) { used += 1; v } else { cad_str(d, "value") }
-        let t = cad_text(d, p, move value)?
-        cad_write_name(mut w, cad_str(d, "layer"))
+    let tags = w.tags.remove(i) ?? []
+    let still = CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
+    for j in 0..count {
+        if j == tags.len() {
+            let from = it
+            let d = it.next(defs) ?? break
+            tags.push(CadTag { from, paragraph: cad_str(d, "kind") == "paragraph", tag: cad_str(d, "tag"), layer: cad_str(d, "layer") })
+        }
+        let paragraph = tags[j].paragraph
+        let tag = tags[j].tag.clone()
+        let given = values.get_cloned(tag)
+        let set = given.is_some()
+        if set { used += 1 }
+        let known: Option<CadText> = if set { .None } else { tags[j].text.clone() }
+        let points = tags[j].points
+        let from = tags[j].from
+        let d = if known.is_some() { block } else { from.next(defs) ?? break }
+        let own = !set && known.is_none() && !paragraph
+        let value = if given is .Some(v) { v.clone() } else if known.is_some() { "" } else { cad_str(d, "value") }
+        let t = known ?? cad_text(d, p, move value)?
+        cad_write_name(mut w, tags[j].layer)
         cad_write_string(mut w, tag)
         if b.embedded { cad_write_byte(mut w, cad_flag(paragraph, 1)) }
         if paragraph {
             let uneven = cad_round(scale.x).abs() != cad_round(scale.y).abs()
             cad_embedded_insert(mut w, d, mut t, p, placed, uneven, mut notes)?
         } else {
-            if space.nested {
-                cad_text_bounds(t, p, CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }, mut attrs)
-            } else { cad_text_bounds(t, p, matrix, mut space.box) }
+            if own || set { points = cad_text_points(t, p) }
+            if own { tags[j].text = .Some(t.clone()); tags[j].points = points }
+            for pt in points {
+                if space.nested { cad_include(mut attrs, cad_map(still, pt)) } else { cad_include(mut space.box, cad_map(matrix, pt)) }
+            }
             let _ = cad_place(mut t, placed)?
             cad_write_text_fields(mut w, t, p)
         }
@@ -182,6 +210,7 @@ priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.js
         cad_write_check(w)?
     }
     if used != values.len() { fail drawing_error("Unknown attribute of block $name") }
+    w.tags.insert(i, move tags)
     if count > 0 {
         if id.is_empty() { w.seed += count + 1 }
         else { cad_write_claim(mut w, cad_hash("attrib-end:", id)) }
@@ -191,4 +220,27 @@ priv fn cad_insert(mut w: CadFile, root: std.json.DocNode, p: CadPlan, e: std.js
         cad_include(mut space.box, notes.high)
     }
     space.children.push(CadInsert { index: i, matrix, attrs, notes })
+}
+
+test "an insert that gives a block's own values writes what one that gives none does" {
+    let start = """
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],"textStyles":[],
+         "blocks":[{"name":"TAG","base":[1,2],"entities":[],"attributes":[
+            {"tag":"A","value":"ONE","layer":"0","at":[3,1],"height":2,"rotation":30},
+            {"tag":"B","value":"TWO","layer":"0","at":[0,-4],"height":1,"rotation":0,"align":"center","valign":"top"},
+            {"kind":"paragraph","tag":"C","value":"Three\\\\Pfour","layer":"0","at":[5,5],"height":1,"rotation":0}]}],
+         "entities":[
+        """
+    let files: Vec<str> = []
+    for given in ["", "\"A\":\"ONE\"", "\"A\":\"ONE\",\"B\":\"TWO\",\"C\":\"Three\\\\Pfour\""] {
+        let items: Vec<str> = []
+        for (x,scale) in [(0u64,"[1,1]"),(9,"[-2,2]"),(20,"[3,3]")] {
+            items.push("{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"TAG\",\"at\":[$x,1],\"rotation\":15,\"scale\":$scale${if given.is_empty() { "" } else { ",\"attributes\":{$given}" }}}")
+        }
+        // One value of its own between two that take the block's.
+        items[1] = items[1].replace("\"A\":\"ONE\"","\"A\":\"1\"")
+        if given.is_empty() { items[1] = items[1].replace(",\"scale\"",",\"attributes\":{\"A\":\"1\"},\"scale\"") }
+        files.push(model_dxf(decode_model("$start${std.text.join(items,",")}]}")?)?)
+    }
+    assert files[0] == files[1] && files[1] == files[2]
 }
