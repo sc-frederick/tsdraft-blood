@@ -28,6 +28,9 @@ env:
   GH_REPO: ${{ github.repository }}
   # The schedule runs on the default branch. A run by hand updates its own.
   BASE: ${{ github.ref_name }}
+  # The version goes on the end. Each base has its own, or a run by hand on
+  # another branch would use up the tries of this one.
+  UPDATE: ${{ github.ref_name == 'blood' && 'update/blood-' || format('update/{0}/blood-', github.ref_name) }}
   BOT: 41898282+github-actions[bot]@users.noreply.github.com
 
 jobs:
@@ -63,21 +66,28 @@ jobs:
             # Count only this repository's branches, so a fork can't hold back an update.
             pr=$(gh api --paginate "repos/$GH_REPO/pulls?state=all&base=$BASE&per_page=100" |
               jq -r --arg end "blood-$new" '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | endswith($end)) | .html_url' |
-              head -1)
+              sed -n 1p)
             if [ -n "$pr" ]; then
               say "Blood $new already has a PR: $pr"
               exit
             fi
-            tried=$(gh api "repos/$GH_REPO/git/matching-refs/heads/update/blood-$new" |
-              jq -r --arg ref "refs/heads/update/blood-$new" '.[] | select(.ref == $ref) | .object.sha')
+            branch=$UPDATE$new
+            tried=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$branch" |
+              jq -r --arg ref "refs/heads/$branch" '.[] | select(.ref == $ref) | .object.sha')
             if [ -z "$tried" ]; then
               try=1
             else
-              once=$(gh api "repos/$GH_REPO/git/commits/$tried" |
-                jq '.committer.email == env.BOT and (.message | split("\n") | any(. == "Try: 2") | not)')
-              if [ "$once" != true ]; then
-                say "Blood $new was tried twice, or someone is working on it. See the branch update/blood-$new."
+              tip=$(gh api "repos/$GH_REPO/git/commits/$tried" | jq -r '
+                if .committer.email != env.BOT then "person"
+                elif .message | split("\n") | any(. == "Try: 2") then "second"
+                else "first" end')
+              if [ "$tip" = person ]; then
+                say "Someone is working on Blood $new, on the branch $branch."
                 exit
+              elif [ "$tip" = second ]; then
+                # A second try that fails opens a PR, so this one never finished.
+                say "Blood $new was tried twice, but the second try was cut short before it opened a PR. Run this by hand with \"Try again\" ticked, or open a PR from $branch."
+                exit 1
               fi
             fi
           fi
@@ -105,18 +115,23 @@ jobs:
           fetch-depth: 0
       - id: update
         run: |
-          branch=update/blood-$VERSION
+          branch=$UPDATE$VERSION
           git config user.name 'github-actions[bot]'
           git config user.email "$BOT"
-          if git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
-            git log --format=%ce "$GITHUB_SHA..origin/$branch" | grep -Fvxq "$BOT"; then
-            echo "::error::$branch holds someone's work. Finish it there, or delete the branch first."
-            exit 1
+          seen=$(git rev-parse --verify --quiet "origin/$branch" || true)
+          if [ -n "$seen" ]; then
+            # In a pipe, grep -q would end git log early, and that counts as no match.
+            git log --format=%ce "$GITHUB_SHA..$seen" >"$RUNNER_TEMP/committers"
+            if grep -Fvxq "$BOT" "$RUNNER_TEMP/committers"; then
+              echo "::error::$branch holds someone's work. Finish it there, or delete the branch first."
+              exit 1
+            fi
           fi
           blood/update-toolchain.sh "$VERSION"
           # Recorded before the test, so a run that dies can't lose count.
           [ "$TRY" = 1 ] || git commit --amend --no-edit --trailer "Try: 2"
-          git push --force origin "HEAD:refs/heads/$branch"
+          # Refused if anyone has pushed since the checkout. Empty means no such branch.
+          git push --force-with-lease="refs/heads/$branch:$seen" origin "HEAD:refs/heads/$branch"
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
 
   # The new compiler runs only in here, where the token can only read.
@@ -144,27 +159,38 @@ jobs:
       AGAIN: ${{ inputs.again }}
     steps:
       - run: |
+          # Delete the update's branch, but only while it is still at the tested commit.
+          drop() {
+            # shellcheck disable=SC2016 # These are GraphQL's variables.
+            gh api graphql -f repo="$(gh api "repos/$GH_REPO" --jq .node_id)" -f ref="refs/heads/$UPDATE$VERSION" -f sha="$SHA" -f query='
+              mutation($repo: ID!, $ref: GitRefname!, $sha: GitObjectID!) {
+                updateRefs(input: {repositoryId: $repo, refUpdates: [
+                  {name: $ref, beforeOid: $sha, afterOid: "0000000000000000000000000000000000000000"}
+                ]}) { clientMutationId }
+              }' >/dev/null
+          }
+          kept="The branch $UPDATE$VERSION was kept, because it isn't at the tested commit any more or couldn't be deleted."
+
           # GitHub refuses this when the branch has moved on since the test.
           if ! gh api --method PATCH "repos/$GH_REPO/git/refs/heads/$BASE" -f sha="$SHA" -F force=false >/dev/null; then
             next="Run it by hand again."
             if [ "$AGAIN" != true ]; then
               # Without its branch the release counts as new.
-              gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
-              next="The next run tries again."
+              if drop; then next="The next run tries again."; else next=$kept; fi
             fi
             echo "Blood $VERSION passed, but \`$BASE\` has changed since. $next" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "\`$BASE\` now uses Blood $VERSION, at $SHA." | tee -a "$GITHUB_STEP_SUMMARY"
-          gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
+          drop || echo "$kept" | tee -a "$GITHUB_STEP_SUMMARY"
       - &replace
         name: Close the PRs of older releases
         if: needs.test.result == 'success' || needs.find.outputs.try == '2'
         run: |
           gh api --paginate "repos/$GH_REPO/pulls?state=open&base=$BASE&per_page=100" |
-            jq -r '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | startswith("update/blood-")) | "\(.number) \(.head.ref)"' |
+            jq -r '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | startswith(env.UPDATE)) | "\(.number) \(.head.ref)"' |
             while read -r number ref; do
-              [ "$ref" = "update/blood-$VERSION" ] && continue
+              [ "$ref" = "$UPDATE$VERSION" ] && continue
               gh pr close "$number" --comment "Blood $VERSION replaces this one."
             done
 
@@ -196,14 +222,14 @@ jobs:
               echo "The next run tries it once more, in case a test was flaky."
             elif [ -n "$SHA" ]; then
               echo
-              echo "The update is on \`update/blood-$VERSION\` at $SHA. Push the fixes there and merge it as usual."
+              echo "The update is on \`$UPDATE$VERSION\` at $SHA. Push the fixes there and merge it as usual."
             fi
           } >body.md
           tee -a "$GITHUB_STEP_SUMMARY" <body.md
       - name: Open its PR
         if: needs.prepare.outputs.sha && needs.find.outputs.try == '2'
         run: |
-          branch=update/blood-$VERSION
+          branch=$UPDATE$VERSION
           number=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%/*}:$branch" --jq '.[0].number // empty')
           if [ -n "$number" ]; then
             gh pr edit "$number" --body-file body.md
