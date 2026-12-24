@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
-import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
+import { createDrawing, toPDF, toSVG, svgToPDF } from "../src/index.ts";
 
 export function checkPage(engine) {
   const plan = createDrawing({ units: "in" });
@@ -79,6 +79,12 @@ export function checkPage(engine) {
 
       return file;
     },
+    get "Arial Bold"() {
+      return assert.fail("no text is bold");
+    },
+    get Missing() {
+      return assert.fail("no text is in this font");
+    },
   };
 
   assert.deepEqual(
@@ -86,6 +92,16 @@ export function checkPage(engine) {
     svgToPDF([embedded[0]], { fonts }),
   );
   assert.equal(loaded, 1);
+  const lettered = createDrawing({ units: "in" });
+  lettered.textStyle({ name: "NOTE", font: "Arial" });
+  lettered.layout("A", { paper: "ANSI A" }, () => {
+    lettered.text([1, 2], "45° ø", { height: 0.25, style: "NOTE" });
+  });
+  assert.deepEqual(
+    engine.toPDF(lettered.build(), { fonts: lazy }),
+    toPDF(lettered.build(), { fonts }),
+  );
+  assert.equal(loaded, 2);
   const bytes = new Uint8Array(131071);
   let seed = 1842;
 

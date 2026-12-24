@@ -259,10 +259,13 @@ export function createAdapters(call) {
     try {
       for (const picture of sheetPictures(drawing, options)) pictures.push(picture);
     } catch (error) {
-      // A sheet that is drawn but can't be plotted is the first at fault.
-      if (pictures.length) plots.document(pictures, options);
+      function next() {
+        throw error;
+      }
 
-      throw error;
+      // A sheet that is drawn but can't be plotted is the first at fault.
+      if (pictures.length) plots.document(pictures, options, next);
+      next();
     }
 
     return plots.document(pictures, options);

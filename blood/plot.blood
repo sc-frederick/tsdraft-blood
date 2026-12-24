@@ -5,11 +5,11 @@ namespace tsdraft
 priv const PLOT_LIMIT: u64 = 268435456
 priv const PLOT_INPUT: u64 = 67108864
 priv const PLOT_RETAIN: u64 = 4194304
-// The most bytes that svgToPDF writes for one page.
-priv const PAGE_MOST: u64 = 1000000000
 // In place of an object's number, after the last event of a file, and before why there is none.
 priv const PLOT_DONE: u32 = 0xffffffff
 priv const PLOT_REFUSED: u32 = 0xfffffffe
+// The whole reply, and a zero, for a file of more than PLOT_LIMIT bytes.
+priv const PLOT_LARGE: u32 = 0xfffffffd
 
 priv struct PlotPage {
     title: str
@@ -27,8 +27,9 @@ pub struct Plotter {
     // Hex of UTF-16BE sorts in the same order as the source JS strings.
     priv groups: Map<str, u32> = Map.new()
     priv size: u64 = 0
-    // The most bytes of the file and of one page's content.
+    // The most bytes of the file, of its objects for the host, and of one page's content.
     priv most: u64 = PLOT_LIMIT
+    priv large: bool = false
     // For document.mjs: the objects one by one, for a host that has its own compressor or
     // listens for missing characters, and why svgToPDF refuses a picture, in its words.
     priv events: bool = false
@@ -66,7 +67,7 @@ priv fn Plotter.record(mut p: Plotter, number: u32, body: str, stream: [u8]) fai
     if p.events { p.event(number, body, "", stream, 0)?; return }
     if p.bytes.len() == 0 { p.bytes.push_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n") }
     if number < 1 || number >= p.w.next || p.bytes.len() + body.len() + stream.len() + 64 > p.most {
-        p.told = page_long_file(p.pages.len() + 1)
+        p.large = true
         fail drawing_error("The PDF exceeds its object or byte limit")
     }
     while p.offsets.len() <= number.to_u64() { p.offsets.push(0) }
@@ -89,7 +90,7 @@ priv fn Plotter.record(mut p: Plotter, number: u32, body: str, stream: [u8]) fai
 priv fn Plotter.event(mut p: Plotter, number: u32, head: [u8], tail: [u8], stream: [u8], flag: u32) fails { DrawingError } {
     let size = head.len() + tail.len() + stream.len()
     if p.bytes.len() + size + 64 > p.most {
-        p.told = page_long_file(p.pages.len() + 1)
+        p.large = true
         fail drawing_error("The PDF exceeds its object or byte limit")
     }
     p.bytes.push_u32_le(number)
@@ -219,17 +220,18 @@ priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { Dra
     let page = p.pages.len() + 1
     // Pairing only reuses a retained buffer. Skip the trace on larger sheets.
     if picture.len() * 3 > PLOT_RETAIN { p.w.capture = false }
-    p.w.limit = std.num.min(p.most, PAGE_MOST)
+    p.w.limit = p.most
     // A sheet seldom takes half the length of its SVG.
     raw.reserve(picture.len()/2)
     page_content(mut p.w, mut raw, picture[paper.body..picture.len()], paper.matrix) catch {
         PageError { kind, value } => {
             p.told = page_told(kind,value,page)
+            p.large = kind == .Large
             fail plot_vector_error(page,paper)
         }
     }
     if raw.len() + p.w.paint.size > p.w.limit {
-        p.told = page_told(if raw.len() > p.w.limit { .Long } else { .LongPage },0.0,page)
+        p.large = true
         fail drawing_error("Vector stream for sheet $page is too large")
     }
     plot_commit(mut p,paper,raw.view_of(),b"")?
@@ -257,6 +259,7 @@ priv fn plot_begin(mut p: Plotter, picture: [u8], limit: u64) -> PlotSheet fails
     p.w.images.clear()
     p.w.paint = PagePaint { resources, width: paper.point_width,height: paper.point_height }
     p.w.used = Set.new()
+    p.w.long_names.clear()
     p.w.absent = Set.new()
     p.w.missing = ""
     paper
@@ -356,7 +359,7 @@ pub fn Plotter.finish(mut p: Plotter) -> Vec<u8> fails { DrawingError } {
     let start = p.bytes.len()
     let capacity = start + p.offsets.len()*20 + 512
     if capacity > p.most {
-        p.told = page_long_file(p.pages.len() + 1)
+        p.large = true
         fail drawing_error("The PDF exceeds 256 MiB")
     }
     p.bytes.resize(capacity, 0)

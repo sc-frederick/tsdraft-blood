@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
-import { createDrawing, svgToPDF, toSVG } from "../src/index.ts";
+import { createDrawing, svgToPDF, toPDF, toSVG } from "../src/index.ts";
 import { rasterSamples } from "./check-raster-samples.mjs";
 
 const font = readFileSync(
@@ -298,8 +298,83 @@ function checkCalls(engine, [plain, , every]) {
   return calls.length;
 }
 
+// Small faults that damage at random seldom makes.
+function checkFaults(engine, [, , every]) {
+  const link = '<rect visibility="hidden" x="1" y="-2" width="3" height="1" data-link="any"';
+
+  const faults = [
+    ['href="#i" transform', 'href="#" transform'],
+    [/"i"|#i(?=")/g, (id) => id.replace("i", "")],
+    [/"g"|#g(?=\))/g, (id) => id.replace("g", "a)")],
+    ...["\n", "\r", "\u2028", "\u2029", "a)", "&quot;"].map((id) => [
+      /"i"|#i(?=")/g,
+      (name) => name.replace("i", id),
+    ]),
+    [link, link.replace('visibility="hidden"', 'data-paper-sheet=""')],
+    [link, link.replace("<rect ", '<rect data-paper-sheet="" ')],
+    ['stroke-width="1"', 'stroke-width="1e15"'],
+    ['fill="none">', 'fill="none" stroke-width="1e15">'],
+  ];
+
+  for (const [from, to] of faults) {
+    const picture = every.replace(from, to);
+    assert.notEqual(picture, every, String(from));
+    const found = samePicture(engine, [every, picture]);
+    assert.ok(found.same, JSON.stringify({ from: String(from), to: String(to), ...found }));
+  }
+
+  // Names that nest, and attributes no reader uses, take time in proportion to their length.
+  const name = "L".repeat(200_000);
+  const line = '<path d="M 0 0 L 1 1" stroke="#000000"/>';
+  const notes = Array.from({ length: 40_000 }, (_, i) => ` data-n${i}=""`).join("");
+
+  for (const body of [
+    `<g data-layer="${name}">${line.repeat(4_000)}</g>`,
+    `<g${notes}>${line}</g>`,
+    `<g${notes}><x/></g>`,
+  ]) {
+    const picture = every.slice(0, every.indexOf(">") + 1) + body + "</svg>";
+    const start = performance.now();
+    engine.svgToPDF([picture.replace("<x/>", line)]);
+    const spent = performance.now() - start;
+    const found = samePicture(engine, [picture]);
+    assert.ok(found.same, found.want);
+    assert.ok(spent < 2_000, `${Math.round(spent)} ms for ${body.slice(0, 20)}`);
+  }
+
+  // A sheet that can't be drawn ends the file where TypeScript ends it.
+  const d = createDrawing({ units: "in" });
+  d.layout("A", { paper: "ANSI A" }, () => d.text([1, 2], "Café ✔", { height: 0.25 }));
+  const drawing = d.build();
+
+  const [want, got] = [toPDF, engine.toPDF].map((plot) => {
+    const told = [];
+
+    const { error } = outcome(() =>
+      plot(drawing, {
+        layouts: ["A", "zz"],
+        fonts: { Arial: font },
+        missing: (...args) => told.push(args),
+        deflate(bytes) {
+          told.push(bytes.length);
+
+          return bytes;
+        },
+      }),
+    );
+
+    assert.ok(error);
+
+    return [error, told];
+  });
+
+  assert.ok(want[1].length > 0);
+  assert.deepEqual(got, want);
+}
+
 export function checkTold(engine, count = 1500, seed = 7) {
   const base = sheets();
+  checkFaults(engine, base);
   const calls = checkCalls(engine, base);
 
   // Numerical Recipes' generator, so a failure can be found again.
