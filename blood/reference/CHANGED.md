@@ -165,6 +165,9 @@ Two of these runs changed again:
 
 - Runs `npm-write` 10: Each edit is judged by itself without --in-place, as in `writeEdits` of TypeScript 0.9.1: the copy that passes is written and the refused one has its own reason. Copies compared with npm's, byte for byte
 - Runs `npm-write-in-place` 1: The edit held back names the one that was refused, as npm 0.9.1 does
+
+These report more than npm does, or refuse what it passed over:
+
 - Runs `npm-edit` 0 6 10 11 12 13 14 15 16 17 18 19 20 23 25 28 29: The change report names every field that differs, lists the names under fields, and counts what an edit adds. It isn't in npm
 - Runs `render-edit` 1 2 9 10: The change report names every field that differs, lists the names under fields, and counts what an edit adds. It isn't in npm
 - Runs `npm-write-sheets` 1 4 6: The change report names every field that differs, lists the names under fields, and counts what an edit adds. It isn't in npm
