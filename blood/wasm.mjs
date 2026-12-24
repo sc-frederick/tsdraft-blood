@@ -1,4 +1,5 @@
 import { createEngine, result, symbols } from "./engine.mjs";
+import { holding } from "./held.mjs";
 
 // Accept bytes so the application controls loading in a browser or in Node.
 // The instance owns a reusable pair of page buffers. Larger requests are
@@ -17,7 +18,7 @@ export async function wasmEngine(bytes, make = createEngine) {
 
   if (!scratch) throw new RangeError("Cannot allocate Blood page buffers");
 
-  return make((symbol, input, capacity, optional) => {
+  const call = holding((symbol, input, capacity, optional) => {
     const size = input.length + capacity;
 
     if (size > 0xffffffff) throw new RangeError("Request exceeds WebAssembly address space");
@@ -36,4 +37,6 @@ export async function wasmEngine(bytes, make = createEngine) {
       if (size > scratchSize) wasm.blood_free(ptr, size);
     }
   });
+
+  return make(call);
 }

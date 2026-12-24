@@ -4,7 +4,6 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
-import { holding } from "./held.mjs";
 import { inOneRun } from "./dwg-snapshot.mjs";
 import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
@@ -182,9 +181,7 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
-export function createEngine(plain) {
-  const call = holding(plain);
-
+export function createEngine(call) {
   function compressPage(page) {
     if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
       throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");

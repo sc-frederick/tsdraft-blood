@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { types } from "node:util";
 import { isFunction } from "../src/guards.ts";
 import { createEngine, result, symbols } from "./engine.mjs";
+import { holding } from "./held.mjs";
 
 export function addonEngine(path, make = createEngine) {
   const library = createRequire(import.meta.url)(path);
@@ -16,7 +17,7 @@ export function addonEngine(path, make = createEngine) {
   // copies every answer before passing it back to the drawing.
   const scratch = new Uint8Array(65536);
 
-  return make((symbol, input, capacity, optional) => {
+  const call = holding((symbol, input, capacity, optional) => {
     const output =
       capacity <= scratch.length ? scratch.subarray(0, capacity) : new Uint8Array(capacity);
 
@@ -25,6 +26,8 @@ export function addonEngine(path, make = createEngine) {
 
     return result(symbol, output, written, optional);
   });
+
+  return make(call);
 }
 
 // Portable installs never enter this path. A tarball with a Linux addon

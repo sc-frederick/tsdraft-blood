@@ -199,17 +199,18 @@ const answers = (engine, drawing) =>
 
 let held = 0;
 
+// The loader's own wrapper hides its calls, so this puts another one in front of it to count them.
 const counted = (call) =>
-  createEngine((symbol, ...rest) => {
-    if (symbol === "tsdraft_held") held++;
+  createEngine(
+    holding((symbol, ...rest) => {
+      if (symbol === "tsdraft_held") held++;
 
-    return call(symbol, ...rest);
-  });
+      return call(symbol, ...rest);
+    }),
+  );
 
-const engines = {
-  wasm: await wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)), counted),
-  native: nativeEngine(counted),
-};
+const bytes = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
+const engines = { wasm: await wasmEngine(bytes, counted), native: nativeEngine(counted) };
 
 // An assertion would describe the difference between two whole plots.
 function same(actual, expected, what) {
@@ -238,6 +239,32 @@ for (const [what, change, effect] of [...givenChanges, ...changes]) {
 
   assert.equal(isDeepStrictEqual(expected, before), effect === "same", "Output after " + what);
   before = expected;
+}
+
+// The loaders hold a drawing without being asked to.
+{
+  const Registry = globalThis.FinalizationRegistry;
+  const d = build();
+  const expected = answers(ts, d);
+  let registered = 0;
+
+  globalThis.FinalizationRegistry = class extends Registry {
+    register(...given) {
+      registered++;
+      super.register(...given);
+    }
+  };
+
+  try {
+    for (const engine of [await wasmEngine(bytes), nativeEngine()]) {
+      registered = 0;
+      same(answers(engine, d), expected, "loading an engine");
+      same(answers(engine, d), expected, "a second run on it");
+      assert.equal(registered, 1);
+    }
+  } finally {
+    globalThis.FinalizationRegistry = Registry;
+  }
 }
 
 // A run gives the same answers from one snapshot.

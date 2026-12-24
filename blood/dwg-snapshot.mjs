@@ -82,6 +82,10 @@ const chargeAt = new Map([
 const splineLists = new Set(["fitPoints", "controlPoints", "knots", "weights"]);
 const declined = Symbol("declined");
 
+// A drawing with a shorter JSON is written as it is checked, which is quicker than two passes.
+const small = 16384;
+const long = Symbol("long");
+
 // Most requests are small, and clearing a buffer this large takes longer than writing one.
 let spare = new Uint8Array(65536);
 
@@ -101,6 +105,15 @@ function held(value, key) {
 function written(source, depth, mode, options, facts) {
   if (!isProxy || "toJSON" in arrays) return walked(source, depth, mode, options);
   const { limit = drawingLimit, liveLint = false, omitUndefined = false } = options;
+
+  if (limit > small) {
+    try {
+      return walked(source, depth, mode, options, undefined, facts, true);
+    } catch (error) {
+      if (error !== long) throw error;
+    }
+  }
+
   // The records and lists that hold a value JSON.stringify writes another way.
   const apart = new Set();
   const least = walked(source, depth, mode, options, apart, facts);
@@ -153,7 +166,7 @@ function numeral(value) {
 
 // Checks plain data and writes the bytes of its JSON. Given a set of what is `apart`, it writes
 // nothing, fills the set and returns a length that the JSON has at least. A string built in pieces
-// this small would keep each one alive to the end.
+// this small would keep each one alive to the end. A `short` walk throws `long` past `small` bytes.
 function walked(
   source,
   depth,
@@ -161,7 +174,7 @@ function walked(
   {
     omitUndefined = false,
     dictionaries = false,
-    limit = drawingLimit,
+    limit: most = drawingLimit,
     stats,
     initial = 65536,
     checkSharedSplines = false,
@@ -170,7 +183,10 @@ function walked(
   },
   apart,
   facts,
+  short = false,
 ) {
+  const limit = short ? small : most;
+  const over = short ? long : declined;
   let inserts = 0;
   let dictionary = false;
   let omitted = 0;
@@ -199,7 +215,7 @@ function walked(
     if (at + size <= room) return;
 
     // Shared values are written each time they are met, so this also bounds the walk.
-    if (at + size > limit) throw declined;
+    if (at + size > limit) throw over;
     const grown = new Uint8Array(Math.min(limit, Math.max(at + size, 2 * out.length)));
     grown.set(out);
     out = grown;
@@ -242,7 +258,7 @@ function walked(
   }
 
   function string(value, key) {
-    if (value.length > limit) throw declined;
+    if (value.length > limit) throw over;
 
     if (!value.isWellFormed()) {
       if (mode !== "editPaths" || key !== "path") throw declined;
@@ -305,7 +321,7 @@ function walked(
 
     // Only live lint can represent a missing coordinate. Reject inherited
     // values and any extra keys, including one that balances a missing slot.
-    if (length > limit) throw declined;
+    if (length > limit) throw over;
     const size = ownKeys(value).length;
     // Reading a descriptor takes three times as long as asking for a getter.
     const direct = apart !== undefined && keysOf(value).length === length;
@@ -383,7 +399,7 @@ function walked(
 
       if (item === undefined && (omitUndefined || (field === readItem && key === "handle"))) {
         // They add no text, so they count on their own towards the bound of the walk.
-        if (++omitted > limit) throw declined;
+        if (++omitted > limit) throw over;
         continue;
       }
 
