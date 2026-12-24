@@ -91,8 +91,9 @@ import { checkDXFR12 } from "./check-dxf-r12.mjs";
 import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
 import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
-import { createEngine } from "./engine.mjs";
-import { checkPage, tracedEngine } from "./check-page.mjs";
+import { checkTold } from "./check-told.mjs";
+import { createAdapters, createEngine } from "./engine.mjs";
+import { checkPage } from "./check-page.mjs";
 import { checkPDFPages } from "./check-pdf-pages.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
@@ -205,7 +206,7 @@ async function checkedEngine(call) {
   const scalar = [];
   const built = [];
 
-  const engine = tracedEngine((name, input, ...args) => {
+  const engine = createAdapters((name, input, ...args) => {
     const result = call(name, input, ...args);
 
     if (name === "tsdraft_scalar" && result?.length) scalar.push(input[0]);
@@ -286,6 +287,7 @@ for (const engine of engines) {
   checkPath(engine);
   checkPDF(engine);
   checkPDFPages(engine);
+  checkTold(engine);
 }
 
 async function* chunks(bytes) {
