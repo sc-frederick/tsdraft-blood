@@ -51,8 +51,7 @@ blood pkg add https://github.com/sc-frederick/tsdraft-blood --path blood --name 
 ```
 
 `--allow-ffi` is for the one system call that puts a finished job in place without replacing
-another. Until the exports for the old JavaScript adapters are removed, Blood also asks for an
-`--allow-callback` for each of them, about 96.
+another.
 
 ## Build and verify
 

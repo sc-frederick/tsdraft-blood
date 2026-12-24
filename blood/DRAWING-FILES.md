@@ -110,5 +110,6 @@ On omabox, for the agents of this experiment:
 
 ```sh
 export TSDRAFT_BLOOD=~/.local/share/tsdraft-all-blood/bin/blood
-cd blood && ./build.sh command && dist/tsdraft render ../examples/shower/shower.blood
+cd blood && blood build tsdraft.main --dev -o dist/tsdraft && blood run tsdraft.pack.main -- stage
+dist/tsdraft render ../examples/shower/shower.blood
 ```
