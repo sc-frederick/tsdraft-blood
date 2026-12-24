@@ -1,20 +1,26 @@
-// A self-contained plot from SVG pages. Little endian header: compression
-// level (zero for plain streams, bit 8 for font files), sheet count, title length (0xffffffff for
-// absent), title bytes, optional fonts and a length-prefixed SVG per sheet.
-// A binary font table avoids inflating the caller's memory with base64 data.
+// A self-contained plot from SVG pages. Little endian header: compression level and flags, sheet
+// count, title length (0xffffffff for absent), title bytes, optional fonts and a length-prefixed
+// SVG per sheet. A binary font table avoids inflating the caller's memory with base64 data.
 namespace tsdraft
+
+priv const DOCUMENT_FONTS: u32 = 256
+// Give the file's objects one by one, their streams as they are if there is a level, for a host
+// that compresses them or listens for missing characters.
+priv const DOCUMENT_EVENTS: u32 = 512
+// The text holds unpaired surrogates, as page_units reads them.
+priv const DOCUMENT_LONE: u32 = 1024
+priv const DOCUMENT_MOST: u64 = 2000000000
 
 priv fn document_fonts(data: [u8], start: u64, mut w: PageWriter) -> u64 fails { DrawingError } {
     if start + 4 > data.len() { fail drawing_error("Missing PDF font count") }
     let count = std.bytes.load_u32_le(data,start).to_u64()
-    if count > 4096 { fail drawing_error("Too many PDF fonts") }
     let at = start+4
     for _ in 0..count {
         if at+8 > data.len() { fail drawing_error("Missing PDF font header") }
         let n = std.bytes.load_u32_le(data,at).to_u64()
         let size = std.bytes.load_u32_le(data,at+4).to_u64()
         at += 8
-        if at+n+size > data.len() || at+n+size-start > PLOT_INPUT { fail drawing_error("Invalid font file size") }
+        if at+n+size > data.len() { fail drawing_error("Invalid font file size") }
         let name = std.text.from_utf8_slice(data[at..at+n]) ?? { fail drawing_error("Invalid font name") }
         if w.embeds.files.contains(name) { fail drawing_error("Duplicate PDF font name") }
         at += n
@@ -27,39 +33,56 @@ priv fn document_fonts(data: [u8], start: u64, mut w: PageWriter) -> u64 fails {
     at
 }
 
-priv fn document_plot(data: [u8], mut out: [u8]) -> u32 fails { DrawingError } {
-    if data.len() < 12 || data.len() > 2*PLOT_INPUT + 2097152 || out.len() < 4 { return 0 }
+// Every sheet is first left to the quick reader. If it declines one the whole file starts again
+// with page_told, as a sheet it began may have reserved objects.
+priv fn document_plot(data: [u8], told: bool, mut p: Plotter) -> Vec<u8> fails { DrawingError } {
     let flags = std.bytes.load_u32_le(data,0)
     let level = flags & 255
-    if flags > 511 { return 0 }
     let sheets = std.bytes.load_u32_le(data, 4).to_u64()
     let title = std.bytes.load_u32_le(data, 8).to_u64()
-    if level > 9 || sheets == 0 || sheets > 4096 { return 0 }
-    let p = Plotter { compress: level != 0, level: level.to_u8() }
+    if flags > 2047 || level > 9 || sheets == 0 { fail drawing_error("Invalid plot header") }
+    p = Plotter { compress: level != 0, level: level.to_u8(), most: DOCUMENT_MOST, events: (flags & DOCUMENT_EVENTS) != 0 }
+    p.w.lone = (flags & DOCUMENT_LONE) != 0
     let at: u64 = 12
     if title != 0xffffffff {
-        if title > 1048576 || at + title > data.len() { return 0 }
-        let value = std.text.from_utf8_slice(data[at..at+title]) ?? return 0
-        p.title = .Some(move value)
+        if at + title > data.len() { fail drawing_error("Missing title") }
+        p.title = .Some(std.text.from_utf8_slice(data[at..at+title]) ?? { fail drawing_error("Invalid title") })
         at += title
     }
-    if (flags & 256) != 0 { at = document_fonts(data,at,mut p.w)? }
+    if (flags & DOCUMENT_FONTS) != 0 { at = document_fonts(data,at,mut p.w)? }
     for _ in 0..sheets {
-        if at + 4 > data.len() { return 0 }
+        if at + 4 > data.len() { fail drawing_error("Missing sheet") }
         let length = std.bytes.load_u32_le(data, at).to_u64()
         at += 4
-        if at + length > data.len() { return 0 }
-        p.sheet(data[at..at+length])?
+        if at + length > data.len() { fail drawing_error("Missing sheet") }
+        if told { plot_told_sheet(mut p,data[at..at+length],std.u64.MAX)? }
+        else { plot_append_sheet(mut p,data[at..at+length],std.u64.MAX)? }
         at += length
     }
-    if at != data.len() { return 0 }
-    let bytes = p.finish()?
-    export_bytes(bytes,mut out)
+    if at != data.len() { fail drawing_error("Extra bytes after the last sheet") }
+    p.finish()?
 }
 
+/// The file, or its events, or why svgToPDF refuses it after PLOT_REFUSED: in events, that comes
+/// after those of the sheets before. Zero is for input the adapter never makes.
 @export("tsdraft_plot")
 pub fn plot(data: [u8], mut out: [u8]) -> u32 {
-    document_plot(data, mut out) ?? 0
+    if data.len() < 12 || data.len() > 0xffffffff || out.len() < 4 { return 0 }
+    for told in [false, true] {
+        let p = Plotter {}
+        let file = document_plot(data, told, mut p) catch {
+            DrawingError { .. } => {
+                if !told { continue }
+                if p.told.is_empty() { return 0 }
+                let reply = if p.events { std.mem.replace(mut p.bytes, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+                reply.push_u32_le(PLOT_REFUSED)
+                reply.push_str(p.told)
+                return export_bytes(reply, mut out)
+            }
+        }
+        return export_bytes(file, mut out)
+    }
+    0
 }
 
 // Byte zero is the zlib compression level. A well-formed compressed

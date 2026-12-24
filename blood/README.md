@@ -745,10 +745,12 @@ application needs a bundler that handles them. The comparison tests run in Node.
 It defaults to level 5. For a custom level use `deflate: bytes => draft.deflatePDF(bytes, 3)`.
 Leaving out `deflate` keeps the original plain streams. A custom callback,
 including Node's `deflateSync`, retains control over the compressed bytes.
-For standard vector sheets, `draft.svgToPDF` with plain streams or
-`deflate: draft.deflatePDF` can plot the [entire document](document.blood)
-in one call. Fonts, missing-character callbacks and unsupported features
-use the general page writer.
+`draft.svgToPDF` plots the [entire document](document.blood) in one call, and
+gives the bytes or the error of `src/pdf.ts` for any picture. A `deflate` or
+`missing` of the caller runs after that call, on the objects Blood hands back.
+`draft.toPDF` draws and plots in one call as well. A drawing that JSON can't
+carry, or that has an error, is drawn by TypeScript's `toSVG` and plotted from
+those pictures.
 
 ## Plot a saved drawing from npm
 

@@ -1,10 +1,77 @@
 import { requestBytes } from "./response.mjs";
-import { isPlainRecord, isString } from "../src/guards.ts";
+import { isObjectOrArray, isString } from "../src/guards.ts";
 
 const encode = new TextEncoder();
-const limit = 64 * 1024 * 1024;
-const titleLimit = 1024 * 1024;
+const decode = new TextDecoder("utf-8", { ignoreBOM: true });
 const level = 5;
+const maximum = 2_000_000_000;
+const absent = 0xffffffff;
+
+// See document.blood for these, and plot.blood for the two numbers that end a reply.
+const withFonts = 256;
+const withEvents = 512;
+const withLone = 1024;
+const done = 0xffffffff;
+const refused = 0xfffffffe;
+
+// UTF-8 has no room for half of a surrogate pair. Each travels as a character
+// of its own from the end of Unicode's private use. Only a call that holds both
+// such a half and one of those 2,048 characters gives another PDF than TypeScript.
+const lone = (text) =>
+  text.replace(/\p{Surrogate}/gu, (c) => String.fromCodePoint(c.charCodeAt(0) + 0x102000));
+
+const unlone = (text) =>
+  text.replace(/[\u{10f800}-\u{10ffff}]/gu, (c) =>
+    String.fromCharCode(c.codePointAt(0) - 0x102000),
+  );
+
+// The host's part in a file: its compressor and its listener. They run once
+// Blood has drawn every sheet, in the order TypeScript calls them.
+class Host {
+  constructor({ deflate, missing, title, fonts }) {
+    this.deflate = deflate;
+    this.missing = missing;
+    this.title = isString(title) ? title : undefined;
+    this.fonts = isObjectOrArray(fonts) ? fonts : undefined;
+  }
+
+  // The objects of a file, as Plotter.event writes them.
+  replay(bytes, text, write) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    const objects = [];
+    let at = 0;
+
+    const word = () => view.getUint32((at += 4) - 4, true);
+    const take = (length) => bytes.subarray(at, (at += length));
+
+    for (;;) {
+      const number = word();
+
+      if (number === done) return write(objects, word());
+
+      if (number === refused) throw new RangeError(text(bytes.subarray(at)));
+      const [head, tail, size, compress] = [word(), word(), word(), word()];
+
+      if (!number) {
+        // A page's missing characters, with its place where an object has its flag.
+        const [layout, characters] = [text(take(head)), text(take(tail))];
+        this.missing?.(layout, characters, compress);
+        continue;
+      }
+
+      let body = [take(head), take(tail)];
+      let stream = size === absent ? undefined : take(size);
+
+      if (compress) {
+        // A copy, since the callback may keep it.
+        stream = this.deflate(stream.slice());
+        body = [body[0], encode.encode(`${stream.length} /Filter /FlateDecode`), body[1]];
+      }
+
+      objects.push({ number, body, stream });
+    }
+  }
+}
 
 export function plotAPI(call) {
   // An opt-in zlib callback suitable for both toPDF and svgToPDF, including
@@ -27,109 +94,145 @@ export function plotAPI(call) {
     return call("tsdraft_deflate", input, bytes.length + Math.ceil(bytes.length / 8192) * 8 + 64);
   }
 
+  // One call for the file's cross-references, once every stream has its length.
+  function finish(objects, info) {
+    let size = 12;
+
+    for (const { body, stream } of objects) {
+      size += 12 + (stream?.length ?? 0);
+
+      for (const part of body) size += part.length;
+    }
+
+    const input = new Uint8Array(size);
+    const view = new DataView(input.buffer);
+    let at = 0;
+
+    function word(value) {
+      view.setUint32(at, value, true);
+      at += 4;
+    }
+
+    function put(bytes) {
+      input.set(bytes, at);
+      at += bytes.length;
+    }
+
+    word(objects.length);
+    word(1);
+    word(info);
+
+    for (const { number, body, stream } of objects) {
+      word(number);
+      word(body.reduce((sum, part) => sum + part.length, 0));
+      word(stream?.length ?? absent);
+      body.forEach(put);
+
+      if (stream) put(stream);
+    }
+
+    // Each object adds up to ten digits, delimiters and a 20-byte xref row.
+    // The header, free entry and trailer fit in 256 bytes.
+    const capacity = Math.min(maximum, size + 64 * objects.length + 256);
+
+    return call("tsdraft_pdf", input, capacity);
+  }
+
+  /** svgToPDF, with the bytes and the errors of src/pdf.ts for every input. */
   function document(pictures, options) {
-    if (!Array.isArray(pictures) || pictures.length === 0 || pictures.length > 4096) return;
+    if (pictures.length === 0) throw new RangeError("A PDF needs at least one picture");
+    const host = new Host(options);
+    const compress = host.deflate && host.deflate !== deflatePDF;
+    const events = compress || host.missing !== undefined;
+    let pages = [];
 
-    if (pictures[Symbol.iterator] !== Array.prototype[Symbol.iterator]) return;
-
-    if (!options || Object.getPrototypeOf(options) !== Object.prototype) return;
-
-    for (const key of ["deflate", "title", "fonts", "missing"]) {
-      const own = Object.getOwnPropertyDescriptor(options, key);
-
-      if (own ? !Object.hasOwn(own, "value") : key in options) return;
+    for (const svg of pictures) {
+      // What is no string is read as one, but for this first look at it.
+      if (host.fonts) svg.includes("<text");
+      pages.push(`${svg}`);
     }
 
-    const { deflate, title, fonts, missing } = options;
+    let title = host.title;
+    const broken = ![title ?? "", ...pages].every((text) => text.isWellFormed());
 
-    if (missing || (deflate && deflate !== deflatePDF)) return;
-
-    const files = [];
-    let total = 0;
-
-    if (fonts !== undefined) {
-      if (!isPlainRecord(fonts)) return;
-      total = 4;
-
-      for (const [key, file] of Object.entries(fonts)) {
-        if (
-          files.length >= 4096 ||
-          !key.isWellFormed() ||
-          key.length > 4096 ||
-          !(file instanceof Uint8Array)
-        )
-          return;
-        const name = encode.encode(key);
-
-        total += 8 + name.length + file.length;
-
-        if (total > limit) return;
-        files.push([name, file]);
-      }
-
-      if (!files.length) total = 0;
+    if (broken) {
+      pages = pages.map(lone);
+      title = title && lone(title);
     }
 
-    if (
-      title !== undefined &&
-      (!isString(title) || title.length > titleLimit || !title.isWellFormed())
-    )
-      return;
+    // Read each once, as a map can load its files as it is asked. A file that is
+    // no bytes, or for a font no file can be named for, is not embedded.
+    const fonts = Object.getOwnPropertyNames(host.fonts ?? {}).flatMap((name) => {
+      const file = name.isWellFormed() ? host.fonts[name] : undefined;
 
-    // Avoid evaluating an indexed getter twice if the document is declined.
-    // A single deferred or malformed sheet returns the entire array to the
-    // general writer, which produces the original page-specific diagnostics.
-    const pages = [];
-    let characters = 0;
-
-    for (let i = 0; i < pictures.length; i++) {
-      const svg = Object.getOwnPropertyDescriptor(pictures, i)?.value;
-
-      if (!isString(svg) || !svg.isWellFormed() || (characters += svg.length) > limit) return;
-      pages.push(svg);
-    }
+      return file instanceof Uint8Array ? [[encode.encode(name), file]] : [];
+    });
 
     const name = title === undefined ? undefined : encode.encode(title);
+    let size = 16 + (name?.length ?? 0);
 
-    if (name && name.length > titleLimit) return;
-    const n = name?.length ?? 0;
-    const header = 12 + n + 4 * pages.length + total;
-    const memory = new Uint8Array(header + Math.min(limit, characters * 3));
-    const view = new DataView(memory.buffer);
-    view.setUint32(0, (deflate ? level : 0) | (total ? 256 : 0), true);
-    view.setUint32(4, pages.length, true);
-    view.setUint32(8, name === undefined ? 0xffffffff : n, true);
+    for (const [key, file] of fonts) size += 8 + key.length + file.length;
 
-    if (name) memory.set(name, 12);
+    for (const page of pages) size += 4 + 3 * page.length;
+    const input = new Uint8Array(size);
+    const view = new DataView(input.buffer);
+    let at = 0;
 
-    let at = 12 + n;
-
-    if (total) {
-      view.setUint32(at, files.length, true);
+    function word(value) {
+      view.setUint32(at, value, true);
       at += 4;
+    }
 
-      for (const [key, file] of files) {
-        view.setUint32(at, key.length, true);
-        view.setUint32(at + 4, file.length, true);
-        memory.set(key, at + 8);
-        memory.set(file, at + 8 + key.length);
-        at += 8 + key.length + file.length;
-      }
+    function put(bytes) {
+      input.set(bytes, at);
+      at += bytes.length;
+    }
+
+    word(
+      (host.deflate ? level : 0) |
+        (fonts.length ? withFonts : 0) |
+        (events ? withEvents : 0) |
+        (broken ? withLone : 0),
+    );
+    word(pages.length);
+    word(name === undefined ? absent : name.length);
+
+    if (name) put(name);
+
+    if (fonts.length) word(fonts.length);
+
+    for (const [key, file] of fonts) {
+      word(key.length);
+      word(file.length);
+      put(key);
+      put(file);
     }
 
     for (const page of pages) {
-      if (at + 4 > memory.length) return;
-      const { read, written } = encode.encodeInto(page, memory.subarray(at + 4));
-
-      if (read !== page.length) return;
-      view.setUint32(at, written, true);
-      at += 4 + written;
+      const { written } = encode.encodeInto(page, input.subarray(at + 4));
+      word(written);
+      at += written;
     }
 
-    const capacity = Math.min(256 * 1024 * 1024, 32768 + at * 2 + n * 2 + pages.length * 1024);
+    const bytes = requestBytes(
+      call,
+      "tsdraft_plot",
+      input.subarray(0, at),
+      Math.min(maximum, 32768 + at * 2 + pages.length * 1024),
+      maximum + 2 ** 27,
+    );
 
-    return requestBytes(call, "tsdraft_plot", memory.subarray(0, at), capacity);
+    if (!bytes) throw new Error("Blood gave no PDF and no reason");
+    const text = (part) => (broken ? unlone(decode.decode(part)) : decode.decode(part));
+
+    if (!events && bytes[0] === 0x25) return bytes;
+
+    return host.replay(bytes, text, finish);
   }
 
-  return { deflatePDF, document };
+  /** The file of a reply that lists its objects, once the caller's functions have run. */
+  const replay = (bytes, options) =>
+    new Host(options).replay(bytes, (part) => decode.decode(part), finish);
+
+  return { deflatePDF, document, replay };
 }

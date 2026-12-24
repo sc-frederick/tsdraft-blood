@@ -5,6 +5,11 @@ namespace tsdraft
 priv const PLOT_LIMIT: u64 = 268435456
 priv const PLOT_INPUT: u64 = 67108864
 priv const PLOT_RETAIN: u64 = 4194304
+// The most bytes that svgToPDF writes for one page.
+priv const PAGE_MOST: u64 = 1000000000
+// In place of an object's number, after the last event of a file, and before why there is none.
+priv const PLOT_DONE: u32 = 0xffffffff
+priv const PLOT_REFUSED: u32 = 0xfffffffe
 
 priv struct PlotPage {
     title: str
@@ -22,6 +27,12 @@ pub struct Plotter {
     // Hex of UTF-16BE sorts in the same order as the source JS strings.
     priv groups: Map<str, u32> = Map.new()
     priv size: u64 = 0
+    // The most bytes of the file and of one page's content.
+    priv most: u64 = PLOT_LIMIT
+    // For document.mjs: the objects one by one, for a host that has its own compressor or
+    // listens for missing characters, and why svgToPDF refuses a picture, in its words.
+    priv events: bool = false
+    priv told: str = ""
     priv failed: bool = false
     priv scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
     priv encoded: Vec<u8> = []
@@ -34,10 +45,10 @@ pub struct Plotter {
 /// Start a document. Pass true to compress the content streams of each sheet.
 pub fn Plotter.new(compress: bool = false) -> Plotter { Plotter { compress } }
 
-priv fn plot_hex(text: str) -> str {
+priv fn plot_hex(text: str, lone: bool = false) -> str {
     let b = std.bytes.Bytes.new()
     b.reserve(text.len()*2)
-    for unit in std.utf16.utf8_to_utf16(text) { b.push_u16_be(unit) }
+    for unit in page_units(text, lone) { b.push_u16_be(unit) }
     std.enc.hex_str_in(b.view_of(), .Upper)
 }
 
@@ -52,8 +63,10 @@ priv fn Plotter.object(mut p: Plotter, number: u32, body: str) fails { DrawingEr
 }
 
 priv fn Plotter.record(mut p: Plotter, number: u32, body: str, stream: [u8]) fails { DrawingError } {
+    if p.events { p.event(number, body, "", stream, 0)?; return }
     if p.bytes.len() == 0 { p.bytes.push_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n") }
-    if number < 1 || number >= p.w.next || p.bytes.len() + body.len() + stream.len() + 64 > PLOT_LIMIT {
+    if number < 1 || number >= p.w.next || p.bytes.len() + body.len() + stream.len() + 64 > p.most {
+        p.told = page_long_file(p.pages.len() + 1)
         fail drawing_error("The PDF exceeds its object or byte limit")
     }
     while p.offsets.len() <= number.to_u64() { p.offsets.push(0) }
@@ -67,6 +80,27 @@ priv fn Plotter.record(mut p: Plotter, number: u32, body: str, stream: [u8]) fai
         p.bytes.push_bytes(b"\nendstream")
     }
     p.bytes.push_bytes(b"\nendobj\n")
+}
+
+// Five words, then the bytes that the second to the fourth count: the object's number, the
+// start and the end of its dictionary, its stream, and whether the host is to compress that.
+// Its new length then goes between the two. Number 0 is for the characters a page lacks: the
+// layout's name, the characters, no stream, and the page.
+priv fn Plotter.event(mut p: Plotter, number: u32, head: [u8], tail: [u8], stream: [u8], flag: u32) fails { DrawingError } {
+    let size = head.len() + tail.len() + stream.len()
+    if p.bytes.len() + size + 64 > p.most {
+        p.told = page_long_file(p.pages.len() + 1)
+        fail drawing_error("The PDF exceeds its object or byte limit")
+    }
+    p.bytes.push_u32_le(number)
+    p.bytes.push_u32_le(head.len().to_u32())
+    p.bytes.push_u32_le(tail.len().to_u32())
+    // An object without a stream is not one with an empty stream.
+    p.bytes.push_u32_le(if stream.is_empty() && flag == 0 { 0xffffffff } else { stream.len().to_u32() })
+    p.bytes.push_u32_le(flag)
+    p.bytes.push_bytes(head)
+    p.bytes.push_bytes(tail)
+    p.bytes.push_bytes(stream)
 }
 
 // Build dictionaries in order of first use on *this* page. A single
@@ -94,7 +128,7 @@ priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingErro
             let name = std.text.from_utf8_slice(data[at..end]) ?? { fail drawing_error("Invalid layer name in PDF") }
             at = end
             let n = p.w.layers.get(name) ?? { fail drawing_error("Missing layer number in PDF") }
-            if n >= first { p.groups.insert(plot_hex(name), n) }
+            if n >= first { p.groups.insert(plot_hex(name, p.w.lone), n) }
             if layers.is_empty() { layers.push("/Properties <<") }
             layers.push(" /oc$n $n 0 R")
         }
@@ -138,6 +172,10 @@ priv fn Plotter.resources(mut p: Plotter, first: u32) -> str fails { DrawingErro
 priv fn Plotter.stream(mut p: Plotter, number: u32, raw: [u8], entries: str = "", form: bool = false) fails { DrawingError } {
     let prefix = if form { "$entries " } else { "" }
     let suffix = if form { "" } else { entries }
+    if p.events && p.compress {
+        p.event(number, "<< ${prefix}/Length ", "$suffix >>", raw, 1)?
+        return
+    }
     if p.compress {
         p.encoded.clear()
         let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, p.level, mut p.scratch, mut p.encoded)
@@ -179,18 +217,21 @@ priv fn plot_append_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { Dra
     let raw = std.mem.replace(mut p.content_buffer,std.bytes.Bytes.new())
     raw.clear()
     let page = p.pages.len() + 1
-    let multiplier = if p.w.embeds.files.is_empty() { 3u64 } else { 5u64 }
-    let capacity = std.num.min(PLOT_LIMIT,std.num.max(8192u64, picture.len()*multiplier))
     // Pairing only reuses a retained buffer. Skip the trace on larger sheets.
-    if capacity > PLOT_RETAIN { p.w.capture = false }
-    // The budget includes the eight bytes ahead of the host's stream.
+    if picture.len() * 3 > PLOT_RETAIN { p.w.capture = false }
+    p.w.limit = std.num.min(p.most, PAGE_MOST)
     // A sheet seldom takes half the length of its SVG.
-    p.w.limit = capacity - 8
     raw.reserve(picture.len()/2)
     page_content(mut p.w, mut raw, picture[paper.body..picture.len()], paper.matrix) catch {
-        PageError {} => { fail plot_vector_error(page,paper) }
+        PageError { kind, value } => {
+            p.told = page_told(kind,value,page)
+            fail plot_vector_error(page,paper)
+        }
     }
-    if raw.len() > p.w.limit { fail drawing_error("Vector stream for sheet $page is too large") }
+    if raw.len() + p.w.paint.size > p.w.limit {
+        p.told = page_told(if raw.len() > p.w.limit { .Long } else { .LongPage },0.0,page)
+        fail drawing_error("Vector stream for sheet $page is too large")
+    }
     plot_commit(mut p,paper,raw.view_of(),b"")?
     if p.w.capture || raw.cap() <= PLOT_RETAIN { p.content_buffer = move raw }
 }
@@ -202,7 +243,7 @@ priv fn plot_vector_error(page: u64, paper: PlotSheet) -> DrawingError {
 priv fn plot_begin(mut p: Plotter, picture: [u8], limit: u64) -> PlotSheet fails { DrawingError } {
     if p.failed { fail drawing_error("A previous sheet failed") }
     p.failed = true
-    if p.pages.len() >= 4096 || p.size > limit || picture.len() > limit - p.size {
+    if (p.pages.len() >= 4096 && limit <= PLOT_LIMIT) || p.size > limit || picture.len() > limit - p.size {
         if limit == PLOT_LIMIT { fail drawing_error("A plot accepts up to 4096 sheets and 256 MiB of generated SVG") }
         fail drawing_error("A plot accepts up to 4096 sheets and 64 MiB of SVG")
     }
@@ -233,7 +274,11 @@ priv fn plot_commit(mut p: Plotter, paper: PlotSheet, raw: [u8], encoded: [u8]) 
     let annots = page_target(mut p,paper,obj)
     let rotation = if paper.upright { " /Rotate 270" } else { "" }
     p.object(obj, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${paper.width} ${paper.height}]$rotation /Resources $resources 0 R /Contents $content 0 R$annots >>")?
-    p.pages.push(PlotPage { title:plot_hex(paper.layout), object:obj })
+    if p.events && !p.w.missing.is_empty() {
+        let missing = std.mem.replace(mut p.w.missing, "")
+        p.event(0, paper.layout, missing, "", p.pages.len().to_u32())?
+    }
+    p.pages.push(PlotPage { title:plot_hex(paper.layout, p.w.lone), object:obj })
     p.failed = false
 }
 
@@ -300,13 +345,20 @@ pub fn Plotter.finish(mut p: Plotter) -> Vec<u8> fails { DrawingError } {
     let info = p.reserve()
     let title = ""
     if p.title is .Some(value) {
-        if value.len() > 1048576 { fail drawing_error("The PDF title is too long") }
-        title = " /Title <FEFF${plot_hex(value)}>"
+        title = " /Title <FEFF${plot_hex(value, p.w.lone)}>"
     }
     p.object(info, "<< /Producer (tsdraft)$title >>")?
+    if p.events {
+        p.bytes.push_u32_le(PLOT_DONE)
+        p.bytes.push_u32_le(info)
+        return std.mem.replace(mut p.bytes, std.bytes.Bytes.new()).into_vec()
+    }
     let start = p.bytes.len()
     let capacity = start + p.offsets.len()*20 + 512
-    if capacity > PLOT_LIMIT { fail drawing_error("The PDF exceeds 256 MiB") }
+    if capacity > p.most {
+        p.told = page_long_file(p.pages.len() + 1)
+        fail drawing_error("The PDF exceeds 256 MiB")
+    }
     p.bytes.resize(capacity, 0)
     let end = pdf_finish(mut p.bytes.slice_mut(0, capacity), start, p.offsets, 1, info.to_u64())
     if end == 0 { fail drawing_error("Cannot write the PDF trailer") }
@@ -337,22 +389,4 @@ test "only internally drawn sheets can exceed the external SVG limit" {
         DrawingError { message } => { assert message.contains("256 MiB of generated SVG") }
     }
     assert full.failed
-}
-
-test "a sheet writes up to three times its own length" {
-    // Arcs outgrow their markup. Spaces bring the markup up to its stream.
-    let head = "<svg data-picture=\"3\" data-layout=\"A\" data-paper=\"ANSI A\" viewBox=\"0 -8 11 8\"><path stroke=\"#880000\" d=\"M 1 0"
-    for i in 0..150 { head.push(" A 1 1 0 1 1 ${i % 2} 1") }
-    head.push("\"/>")
-    let full = Plotter {}
-    full.sheet("$head${std.text.repeat(" ",40000)}</svg>")?
-    let least = (full.content_buffer.len() + 8 + 2) / 3
-    assert least > head.len() + 6 && least > 2731
-    for (length, fits) in [(least, true), (least - 1, false)] {
-        let p = Plotter {}
-        let ok = true
-        p.sheet("$head${std.text.repeat(" ",length - head.len() - 6)}</svg>") catch { DrawingError { .. } => { ok = false } }
-        assert ok == fits
-        if fits { assert std.bytes.eq(p.content_buffer.view_of(), full.content_buffer.view_of()) }
-    }
 }

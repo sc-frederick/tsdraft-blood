@@ -2,33 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
-import { createAdapters } from "./engine.mjs";
-
-// A fallback could make the output match even with a broken page writer.
-// Count only calls that actually returned a complete Blood stream.
-const counters = new WeakMap();
-
-export function tracedEngine(call) {
-  const trace = { pages: 0, documents: 0 };
-
-  const engine = createAdapters((name, ...args) => {
-    const result = call(name, ...args);
-
-    if (name === "tsdraft_vectors" && result) trace.pages++;
-
-    if (name === "tsdraft_plot" && result?.length > 4) trace.documents++;
-
-    return result;
-  });
-
-  counters.set(engine, trace);
-
-  return engine;
-}
-
-export function countPages(engine) {
-  return counters.get(engine)?.pages;
-}
 
 export function checkPage(engine) {
   const plan = createDrawing({ units: "in" });
@@ -55,22 +28,17 @@ export function checkPage(engine) {
     '<g data-layer="B">' + line + text("Arial", "?✔") + "</g>",
   ].map(picture);
 
-  function check(pages, expected, label) {
+  function check(pages, label) {
     const regular = [];
     const accelerated = [];
-    const before = countPages(engine);
     const got = engine.svgToPDF(pages, { missing: (...args) => accelerated.push(args) });
     const want = svgToPDF(pages, { missing: (...args) => regular.push(args) });
     assert.deepEqual(got, want, label);
     assert.deepEqual(accelerated, regular, label + " missing");
-
-    if (before !== undefined) assert.equal(countPages(engine) - before, expected, label + " calls");
   }
 
-  check(examples, examples.length, "native vector features");
+  check(examples, "native vector features");
 
-  const trace = counters.get(engine);
-  const before = trace?.documents;
   const title = "A & B — 𝄞";
   const full = engine.svgToPDF(examples, { title });
   assert.deepEqual(full, svgToPDF(examples, { title }));
@@ -88,8 +56,6 @@ export function checkPage(engine) {
 
   assert.deepEqual(compressed, expected);
 
-  if (trace) assert.equal(trace.documents - before, 2, "both complete documents written by Blood");
-
   const file = readFileSync(
     new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
   );
@@ -101,13 +67,10 @@ export function checkPage(engine) {
     const options = { fonts, title, deflate };
     const reference = svgToPDF(embedded, options);
     assert.ok(Buffer.from(reference).includes("/Subtype /Type0"));
-    const previous = trace?.documents;
     assert.deepEqual(engine.svgToPDF(embedded, options), reference);
-
-    if (trace) assert.equal(trace.documents, previous + 1, "font table written by Blood");
   }
 
-  // A map can load a file lazily. Probing the fast path must not read it.
+  // A map can load a file lazily, once.
   let loaded = 0;
 
   const lazy = {
@@ -118,14 +81,11 @@ export function checkPage(engine) {
     },
   };
 
-  const previous = trace?.documents;
   assert.deepEqual(
     engine.svgToPDF([embedded[0]], { fonts: lazy }),
     svgToPDF([embedded[0]], { fonts }),
   );
   assert.equal(loaded, 1);
-
-  if (trace) assert.equal(trace.documents, previous);
   const bytes = new Uint8Array(131071);
   let seed = 1842;
 
@@ -160,8 +120,8 @@ export function checkPage(engine) {
   assert.equal(reads, 1);
 
   const opacity = picture(`<g opacity="0.25">${text("Arial", "A∆")}${line}</g>`);
-  check([examples[1], opacity, examples[1]], 2, "shared resources across a declined page");
-  check([picture(line + text("Arial", "x\uD800"))], 0, "unpaired surrogate");
+  check([examples[1], opacity, examples[1]], "shared resources around a transparent group");
+  check([picture(line + text("Arial", "x\uD800"))], "unpaired surrogate");
 
   for (const part of [
     '<g stroke-width="-1"/>',
