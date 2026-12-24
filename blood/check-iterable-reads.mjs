@@ -126,7 +126,7 @@ export async function checkIterableReads(call, identities) {
           blocks: ["00a", "b", "A"],
         },
       ],
-      dwg ? "_with" : undefined,
+      "_with",
     );
 
     await compare(
@@ -280,8 +280,7 @@ export async function checkIterableReads(call, identities) {
         return [reused(), { geometry: true }];
       }, "_with");
 
-      // Replaying a bounded prefix must keep the record and partial value
-      // that began before the handoff. The rest is still a live stream.
+      // A value in many pieces must not send Blood the line again for each.
       async function* large() {
         yield Buffer.from("0\nENDSEC\n");
         yield head;
@@ -290,9 +289,9 @@ export async function checkIterableReads(call, identities) {
         yield end;
       }
 
-      await compare(() => [large(), { geometry: true }]);
-      assert.equal(attempts, 0);
-      assert.ok(batches > 0, "a fragmented prefix past the bound must switch to the scanner");
+      await compare(() => [large(), { geometry: true }], "_with");
+      assert.equal(attempts, 1);
+      assert.equal(batches, 0, "a long stream is still one import");
 
       const tiny = Buffer.concat([head, end]);
 

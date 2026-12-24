@@ -91,7 +91,12 @@ export async function checkReadModel(call) {
     call("tsdraft_import_dxf_with", packet, exact),
     call("tsdraft_import_dxf", tiny, exact),
   );
-  assert.equal(call("tsdraft_import_dxf_with", packet.subarray(0, 6), exact, true), undefined);
+  // A file of no bytes is a drawing with nothing in it.
+  assert.deepEqual(
+    JSON.parse(await engine.readDXFJSON(new Uint8Array())),
+    JSON.parse(JSON.stringify(await readDXF(new Uint8Array()))),
+  );
+  assert.ok(call("tsdraft_import_dxf_with", packet.subarray(0, 6), 4096, true));
   await assert.rejects(engine.readDWGJSON(tiny), ReadError);
   await assert.rejects(engine.readDXFJSON("not bytes"), TypeError);
   await assert.rejects(engine.readDXFJSON(tiny, { geometry: 5 }), TypeError);

@@ -1,0 +1,348 @@
+// A hatch's groups count what follows them: loops, sides, edges, knots,
+// pattern lines and dashes. Take each by that order, as src/read/entities.ts
+// does, since the same code means another thing in another place.
+namespace tsdraft
+
+priv const DX_ELLIPSE_STEPS: f64 = 64.0
+priv const DX_SPLINE_STEPS: u64 = 16
+
+/// Where a hatch is read to, and whether a number on the way was not finite.
+priv struct DxTake { at: u64 = 0, broken: bool = false }
+
+pub fn DxTake.value(mut t: DxTake, r: DxRecord) -> f64 {
+    let n = dx_js(r.groups[t.at].value)
+    if !n.is_finite() || dx_blank(r.groups[t.at].value) { t.broken = true }
+    t.at += 1
+    n
+}
+
+pub fn DxTake.next(t: DxTake, r: DxRecord, code: i64) -> bool { t.at < r.groups.len() && r.groups[t.at].code == code }
+
+pub fn DxTake.take(mut t: DxTake, r: DxRecord, code: i64) -> Option<f64> {
+    if t.next(r,code) { .Some(t.value(r)) } else { .None }
+}
+
+pub fn DxTake.n(mut t: DxTake, r: DxRecord, code: i64) -> f64 { t.take(r,code) ?? 0.0 }
+
+pub fn DxTake.point(mut t: DxTake, r: DxRecord, code: i64) -> GeoPoint {
+    let x = t.n(r,code)
+    GeoPoint { x, y:t.n(r,code+10) }
+}
+
+/// The sides a loop is drawn as, and its edges as the file holds them.
+priv struct DxLoop {
+    points: Vec<str> = []
+    bulges: Vec<str> = []
+    bent: bool = false
+    edges: Vec<str> = []
+    face: f64
+    height: f64
+}
+
+pub fn DxLoop.side(mut path: DxLoop, x: f64, y: f64, bulge: f64 = 0.0) {
+    path.points.push(dx_xy(path.face*x,y))
+    if bulge != 0.0 { path.bent = true }
+    path.bulges.push(dx_number(path.face*bulge+0.0))
+}
+
+pub fn DxLoop.world(path: DxLoop, p: GeoPoint) -> str {
+    "[${dx_number(path.face*p.x)},${dx_number(p.y)},${dx_number(path.height)}]"
+}
+
+/// JavaScript's rounding: a half goes up.
+priv fn dx_round(x: f64) -> f64 {
+    let down = x.floor()
+    if x-down >= 0.5 { down+1.0 } else { down }
+}
+
+pub fn DxLoop.arc(mut path: DxLoop, mut t: DxTake, r: DxRecord) {
+    let center = t.point(r,10)
+    let radius = t.n(r,40)
+    let start = t.n(r,50)
+    let end = t.n(r,51)
+    let ccw = (t.take(r,73) ?? 1.0) != 0.0
+    // A clockwise arc holds its angles as they turn clockwise: the world's are less 360.
+    let from = if ccw { start } else { 360.0-start }
+    let to = if ccw { end } else { 360.0-end }
+    let sweep = if ccw { to-from } else { -(from-to) }
+    if ccw && sweep <= 0.0 { sweep += 360.0 }
+    if !ccw && sweep >= 0.0 { sweep -= 360.0 }
+    let whole = start == end || ((end-start).abs()-360.0).abs() <= 1e-9
+    let o = DxJson {}
+    o.text("kind","ellipse")
+    o.put("center",path.world(center))
+    o.put("majorAxis","[${dx_number(path.face*radius)},0,0]")
+    o.put("normal","[0,0,${if ccw == (path.face > 0.0) { "1" } else { "-1" }}]")
+    o.num("ratio",1.0)
+    o.num("startParameter",start)
+    o.num("endParameter",if whole { start+360.0 } else { end })
+    path.edges.push(o.json())
+    // A whole circle is two halves, since one side cannot end where it starts.
+    let pieces: u64 = if sweep.abs() >= 360.0-1e-9 { 2 } else { 1 }
+    let part = if pieces == 2 { sweep/2.0 } else { sweep }
+    for i in 0..pieces {
+        let angle = (if i == 0 { from } else { from+part })*std.f64.PI/180.0
+        path.side(center.x+radius*js_cos(angle),center.y+radius*js_sin(angle),js_tan(part*std.f64.PI/720.0))
+    }
+}
+
+priv fn dx_turned(angle: f64, ratio: f64) -> f64 {
+    let r = (angle%360.0)*std.f64.PI/180.0
+    let t = js_atan2(js_sin(r),ratio*js_cos(r))*180.0/std.f64.PI
+    t+360.0*dx_round((angle-t)/360.0)
+}
+
+pub fn DxLoop.ellipse(mut path: DxLoop, mut t: DxTake, r: DxRecord) {
+    let center = t.point(r,10)
+    let major = t.point(r,11)
+    let ratio = t.n(r,40)
+    let start = t.n(r,50)
+    let end = t.n(r,51)
+    let ccw = (t.take(r,73) ?? 1.0) != 0.0
+    let sweep = ((end-start)%360.0+360.0)%360.0
+    if sweep == 0.0 && end != start { sweep = 360.0 }
+    let first = dx_turned(start,ratio)
+    let o = DxJson {}
+    o.text("kind","ellipse")
+    o.put("center",path.world(center))
+    o.put("majorAxis","[${dx_number(path.face*major.x)},${dx_number(major.y)},0]")
+    o.put("normal","[0,0,${if ccw == (path.face > 0.0) { "1" } else { "-1" }}]")
+    o.num("ratio",ratio)
+    o.num("startParameter",first)
+    o.num("endParameter",if ((end-start).abs()-360.0).abs() <= 1e-9 { first+360.0 } else { dx_turned(end,ratio) })
+    path.edges.push(o.json())
+    if !sweep.is_finite() { return }
+    let steps = (DX_ELLIPSE_STEPS*sweep/360.0).ceil().max(1.0).to_u64()
+    let sign = if ccw { 1.0 } else { -1.0 }
+    let from = if ccw { start } else { -start }
+    for i in 0..steps {
+        let angle = (from+sign*sweep*i.to_f64()/steps.to_f64())*std.f64.PI/180.0
+        let p = scene_ellipse_point(center,major,ratio,angle)
+        path.side(p.x,p.y)
+    }
+}
+
+/// The span of a B-spline's knots that holds `u`, among those the curve runs over.
+priv fn dx_span_of(degree: u64, knots: [f64], count: u64, u: f64) -> u64 {
+    if u >= knots[count] {
+        let k = count-1
+        while k > degree && knots[k] >= knots[count] { k -= 1 }
+        return k
+    }
+    let low = degree
+    let high = count
+    while high-low > 1 {
+        let mid = (low+high)/2
+        if u < knots[mid] { high = mid } else { low = mid }
+    }
+    low
+}
+
+/// False for a B-spline that cannot be drawn.
+pub fn DxLoop.spline(mut path: DxLoop, mut t: DxTake, r: DxRecord) -> bool {
+    let degree = t.n(r,94)
+    let rational = t.n(r,73) == 1.0
+    let _ = t.n(r,74)
+    let knot_count = t.n(r,95)
+    let count = t.n(r,96)
+    let knots: Vec<f64> = []
+    while knots.len().to_f64() < knot_count && t.next(r,40) { knots.push(t.value(r)) }
+    let poles: Vec<CurvePole> = []
+    let controls: Vec<str> = []
+    let weights: Vec<str> = []
+    while poles.len().to_f64() < count && t.next(r,10) {
+        let p = t.point(r,10)
+        let w = if rational { t.take(r,42) ?? 1.0 } else { 1.0 }
+        if rational { weights.push(dx_number(w)) }
+        controls.push(path.world(p))
+        poles.push(CurvePole { x:p.x*w, y:p.y*w, w })
+    }
+    let fit_count = t.n(r,97)
+    let fit: f64 = 0.0
+    while fit < fit_count && t.next(r,11) { let _ = t.point(r,11); fit += 1.0 }
+    if t.next(r,12) { let _ = t.point(r,12) }
+    if t.next(r,13) { let _ = t.point(r,13) }
+    if degree < 1.0 || degree > 11.0 || degree.trunc() != degree || poles.len().to_f64() <= degree ||
+        knots.len().to_f64() != poles.len().to_f64()+degree+1.0 { return false }
+    let d = degree.to_u64()
+    let breaks: Vec<f64> = []
+    for k in d..=poles.len() {
+        let u = knots[k]
+        if !u.is_finite() { return false }
+        if breaks.is_empty() || u > breaks[breaks.len()-1] { breaks.push(u) }
+    }
+    if breaks.len() < 2 { return false }
+    let o = DxJson {}
+    o.text("kind","spline")
+    o.num("degree",degree)
+    let listed: Vec<str> = []
+    for u in knots { listed.push(dx_number(u)) }
+    o.array("knots",listed)
+    o.array("controlPoints",controls)
+    if rational { o.array("weights",weights) }
+    path.edges.push(o.json())
+    for b in 0..breaks.len()-1 {
+        let width = breaks[b+1]-breaks[b]
+        for step in 0..DX_SPLINE_STEPS {
+            let u = breaks[b]+width*step.to_f64()/DX_SPLINE_STEPS.to_f64()
+            let p = curve_blossom(knots,poles,d,dx_span_of(d,knots,poles.len(),u),u,0.0,0)
+            path.side(p.x/p.w,p.y/p.w)
+        }
+    }
+    true
+}
+
+priv fn dx_hatch(mut o: DxJson, r: DxRecord, sign: f64) -> DxReading fails { DrawingError } {
+    let t = DxTake { at:r.find(91) }
+    if t.at == r.groups.len() { return .Malformed("HATCH with no count of loops") }
+    let count = t.value(r)
+    let associative = r.number(71) == .Some(1.0)
+    let elevation = sign*r.n(30)
+    let loops: Vec<str> = []
+    while loops.len().to_f64() < count && t.at < r.groups.len() {
+        let .Some(kind) = t.take(r,92) else { return .Malformed("HATCH whose loops do not follow its count") }
+        let flags = dx_int(kind)
+        let path = DxLoop { face:sign, height:elevation }
+        let k: f64 = 0.0
+        if (flags & 2) != 0 {
+            let bulged = t.n(r,72) == 1.0
+            let _ = t.n(r,73)
+            let n = t.n(r,93)
+            while k < n && t.next(r,10) {
+                let p = t.point(r,10)
+                path.side(p.x,p.y,if bulged { t.n(r,42) } else { 0.0 })
+                k += 1.0
+            }
+        } else {
+            let n = t.n(r,93)
+            while k < n && t.next(r,72) {
+                k += 1.0
+                let edge = t.value(r)
+                if edge == 1.0 {
+                    let from = t.point(r,10)
+                    let to = t.point(r,11)
+                    let line = DxJson {}
+                    line.text("kind","line")
+                    line.put("from",path.world(from))
+                    line.put("to",path.world(to))
+                    path.edges.push(line.json())
+                    path.side(from.x,from.y)
+                } else if edge == 2.0 { path.arc(mut t,r) }
+                else if edge == 3.0 { path.ellipse(mut t,r) }
+                else if edge == 4.0 {
+                    if !path.spline(mut t,r) {
+                        return .Malformed("HATCH with a spline edge whose knots do not match its degree and control points")
+                    }
+                } else { return .Malformed("HATCH with an edge of no known kind") }
+            }
+        }
+        // The handles of the entities it is made from, which an associative hatch names.
+        let objects = t.n(r,97)
+        let boundaries: Vec<str> = []
+        while boundaries.len().to_f64() < objects && t.next(r,330) {
+            boundaries.push(std.json.encode(std.text.upper(def_trim(r.groups[t.at].value))))
+            t.at += 1
+        }
+        let item = DxJson {}
+        item.array("points",path.points)
+        if path.bent { item.array("bulges",path.bulges) }
+        item.num("flags",kind)
+        if associative && !boundaries.is_empty() { item.array("boundaries",boundaries) }
+        if (flags & 2) == 0 { item.array("edges",path.edges) }
+        loops.push(item.json())
+    }
+    let solid = r.number(70) == .Some(1.0)
+    o.text("kind","hatch")
+    o.text("pattern",r.name(2)?)
+    o.flag("solid",solid)
+    o.text("style",if r.n(75) == 1.0 { "outer" } else if r.n(75) == 2.0 { "ignore" } else { "normal" })
+    if associative { o.flag("associative",true) }
+    o.array("loops",loops)
+    if !solid && !dx_pattern(mut o,mut t,r,sign) {
+        return .Malformed("HATCH whose pattern lines do not follow their counts")
+    }
+    if t.broken { return .Malformed("HATCH with a number that is not finite") }
+    if !dx_gradient(mut o,r,t.at,sign) { return .Malformed("HATCH with a number past the doubles") }
+    .Good
+}
+
+/// A pattern's kind, angle, scale, crossing and lines, after the loops.
+/// False where what follows a count is not as many as it says.
+priv fn dx_pattern(mut o: DxJson, mut t: DxTake, r: DxRecord, sign: f64) -> bool {
+    while t.at < r.groups.len() && r.groups[t.at].code != 76 { t.at += 1 }
+    for (code,key) in [(76i64,"patternType"),(52,"patternAngle"),(41,"patternScale")] {
+        if t.take(r,code) is .Some(n) { o.num(key,n) }
+    }
+    if t.n(r,77) == 1.0 { o.flag("crossed",true) }
+    let count = t.n(r,78)
+    let lines: Vec<str> = []
+    while lines.len().to_f64() < count && t.next(r,53) {
+        let item = DxJson {}
+        let angle = t.value(r)
+        // Seen from below, a line's direction is mirrored too.
+        item.num("angle",if sign < 0.0 { 180.0-angle } else { angle })
+        let base = GeoPoint { x:t.n(r,43), y:t.n(r,44) }
+        item.put("base",dx_xy(sign*base.x,base.y))
+        let offset = GeoPoint { x:t.n(r,45), y:t.n(r,46) }
+        item.put("offset",dx_xy(sign*offset.x,offset.y))
+        let expected = t.n(r,79)
+        let dashes: Vec<str> = []
+        while dashes.len().to_f64() < expected && t.next(r,49) { dashes.push(dx_number(t.value(r))) }
+        if dashes.len().to_f64() != expected || t.next(r,49) { return false }
+        if !dashes.is_empty() { item.array("dashes",dashes) }
+        lines.push(item.json())
+    }
+    if lines.len().to_f64() != count || t.next(r,53) { return false }
+    o.array("patternLines",lines)
+    true
+}
+
+/// Radians in degrees, to JavaScript's `toPrecision(12)`. Both round a half away from 0.
+priv fn dx_degrees(radians: f64) -> f64 {
+    let n = radians*(180.0/std.f64.PI)
+    if n == 0.0 { return 0.0 }
+    if n.is_finite() { dx_js(std.text.fmt_f64_sci(n,11)) } else { n }
+}
+
+test "degrees round as toPrecision does" {
+    assert dx_degrees(std.f64.PI/4.0) == 45.0
+    assert dx_degrees(-1.0) == -57.2957795131
+    assert dx_degrees(1.0e300).is_finite()
+    // An exact half in the 13th digit.
+    assert dx_js(std.text.fmt_f64_sci(100000000002.5,11)) == 100000000003.0
+}
+
+/// A gradient, from its group 450 on, after the loops. False where a number of it is past the doubles.
+priv fn dx_gradient(mut o: DxJson, r: DxRecord, start: u64, sign: f64) -> bool {
+    let at = r.find(450,start)
+    if at == r.groups.len() || dx_js(r.groups[at].value) == 0.0 { return true }
+    let name = ""
+    let radians: f64 = 0.0
+    let shift: f64 = 0.0
+    let single: f64 = 0.0
+    let tint: f64 = 0.0
+    let colors: Vec<str> = []
+    for i in at+1..r.groups.len() {
+        let value = r.groups[i].value
+        let n = dx_js(value)
+        if n.is_nan() { n = 0.0 }
+        match r.groups[i].code {
+            460 => { radians = n }
+            461 => { shift = n }
+            452 => { single = n }
+            462 => { tint = n }
+            421 => { if colors.len() < 2 { colors.push(model_number((dx_int(n) & 0xffffff).to_f64())) } }
+            470 => { name = value.clone() }
+            _ => {}
+        }
+    }
+    let angle = dx_degrees(radians)
+    let g = DxJson {}
+    g.text("name",name)
+    g.num("angle",if sign < 0.0 { 180.0-angle } else { angle })
+    g.flag("centered",shift == 0.0)
+    g.array("colors",colors)
+    if single == 1.0 { g.num("tint",tint.to_f32().to_f64()) }
+    o.put("gradient",g.json())
+    !g.fields.contains(DX_PAST)
+}

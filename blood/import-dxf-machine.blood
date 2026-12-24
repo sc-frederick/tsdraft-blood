@@ -1,0 +1,303 @@
+// Read records in the order they come, as src/read/dxf.ts does. A space,
+// a block, or an insert or polyline still open waits here for its end.
+namespace tsdraft
+
+priv const DX_NO_SPACE: u64 = std.u64.MAX
+priv const DX_LISTED: u64 = 200000
+
+priv fn dx_room(held: u64, what: str) fails { DrawingError } {
+    if held >= DX_LISTED { fail drawing_error("The file holds more than 200000 $what, more than a read keeps") }
+}
+
+priv enum DxBlockKind { Long, Space, Xref, Picture, Own }
+
+/// What a BLOCK record opens, kept in the scanner, which passes over what is in some.
+pub fn DxScan.open(mut s: DxScan, r: DxRecord, name: str) -> DxBlockKind {
+    s.block = false
+    s.passing = true
+    if lint_units16(name) > DX_NAME { return .Long }
+    let upper = std.text.upper(name)
+    if upper == "*MODEL_SPACE" || upper.starts_with("*PAPER_SPACE") { s.passing = false; return .Space }
+    if (r.bits() & 4) != 0 { return .Xref }
+    if !s.geometry && dx_picture(upper) { return .Picture }
+    s.passing = false
+    s.block = true
+    .Own
+}
+
+priv fn dx_block_title(r: DxRecord) -> str fails { DrawingError } {
+    if r.has(2) { r.name(2)? } else { r.name(3)? }
+}
+
+/// How an entity's own plane lies: 1 as the world's, -1 seen from below, 0 any other.
+priv fn dx_face(r: DxRecord) -> f64 {
+    if r.kind == "LINE" || r.kind == "MTEXT" || r.kind == "MULTILEADER" { return 1.0 }
+    dx_facing(r)
+}
+
+priv fn dx_facing(r: DxRecord) -> f64 {
+    if dx_tilted(r) { 0.0 } else if r.n(230,1.0) > 0.0 { 1.0 } else { -1.0 }
+}
+
+/// A first pass names what records later in the file hold. A line that is no
+/// group ends it, for the second pass to meet where the reader would.
+priv fn dx_index_all(input: [u8], mut s: DxSymbols, geometry: bool, field_text: bool, page: u64) -> DxFieldRead fails { DrawingError } {
+    let scan = DxScan { legacy:s.legacy, indexing:true, geometry }
+    let checked = true
+    s.fields.kept = field_text
+    let space = ""
+    let block: Option<str> = .None
+    while !scan.eof {
+        let r = scan.read(input,page) catch { DrawingError { .. } => { break } }
+        if !r.record || lint_units16(r.kind) > DX_NAME { continue }
+        if r.overflow && r.kind != "BLOCK" && r.kind != "ENDBLK" { continue }
+        if scan.section == "TABLES" { s.record(r)?; continue }
+        if scan.section == "OBJECTS" { dx_object_record(mut s,r)?; continue }
+        if scan.section != "BLOCKS" && scan.section != "ENTITIES" { continue }
+        if checked && dx_broken(r) { checked = false }
+        if scan.section == "ENTITIES" {
+            scan.block = false
+            block = .None
+            if r.kind != "MTEXT" { continue }
+            space = dx_owner_space(r,s.lookup("BLOCK_RECORD",r.owner()))
+        } else if r.kind == "BLOCK" {
+            let name = dx_block_title(r)?
+            let kind = scan.open(r,name)
+            block = .None
+            match kind {
+                .Space => { space = std.text.upper(name) }
+                .Own => { block = .Some(move name) }
+                _ => {}
+            }
+            continue
+        } else if r.kind == "ENDBLK" {
+            scan.block = false
+            scan.passing = false
+            block = .None
+            space = ""
+            continue
+        } else if scan.passing { continue }
+        if r.kind == "ATTDEF" && scan.block && lint_units16(r.name(8)?) <= DX_NAME && dx_attdef_problem(r).is_empty() { s.tag(r)? }
+        if r.kind == "MTEXT" { dx_field_place(mut s,r,space,block)? }
+    }
+    s.checked_numbers = checked
+    dx_walk_fields(mut s)?
+}
+
+priv fn dx_owner_space(r: DxRecord, owner: str) -> str {
+    let upper = std.text.upper(owner)
+    if upper.starts_with("*PAPER_SPACE") { return upper }
+    if r.n(67) == 1.0 { "*PAPER_SPACE" } else { "*MODEL_SPACE" }
+}
+
+priv fn dx_read_all(input: [u8], mut d: DxImport, mut s: DxSymbols, page: u64) fails { DrawingError } {
+    let scan = DxScan { legacy:s.legacy, geometry:d.geometry }
+    while !scan.eof {
+        let r = scan.read(input,page)?
+        if !r.record { continue }
+        if lint_units16(r.kind) > DX_NAME {
+            s.malformed.add("a record whose kind is longer than $DX_NAME characters")
+            continue
+        }
+        if r.overflow {
+            s.malformed.add("${r.kind} of more than $DX_GROUPS groups")
+            if r.kind != "BLOCK" && r.kind != "ENDBLK" { continue }
+        }
+        s.r12 = scan.r12
+        match scan.section {
+            "TABLES" => {
+                if r.kind == "BLOCK_RECORD" { d.record(r,s)? }
+                else { dx_metadata(mut d,r,mut s,true)? }
+            }
+            "OBJECTS" => { dx_metadata(mut d,r,mut s,false)? }
+            "BLOCKS" => { d.block_record(move r,mut s,mut scan)? }
+            "ENTITIES" => { d.entity_record(move r,mut s,mut scan)? }
+            "CLASSES" | "THUMBNAILIMAGE" | "ACDSDATA" => {}
+            _ => { s.malformed.add(r.kind) }
+        }
+        if d.size > DX_OUTPUT_LIMIT { fail drawing_error("The read of the DXF is too large") }
+    }
+    s.r12 = scan.r12
+    d.close_owner(mut s)?
+    d.close_block(s)?
+    dx_header(mut s,scan)?
+}
+
+/// A block record, whose name an entity after it may go by.
+pub fn DxImport.record(mut d: DxImport, r: DxRecord, s: DxSymbols) fails { DrawingError } {
+    dx_room(d.records.len(),"block records")?
+    let h = dx_key(r.table_handle())
+    if h.is_empty() || !d.records.insert(h.clone()) { return }
+    let upper = std.text.upper(s.lookup("BLOCK_RECORD",h))
+    if upper.starts_with("*PAPER_SPACE") { d.papers.insert(move h,move upper) }
+}
+
+pub fn DxImport.block_record(mut d: DxImport, move r: DxRecord, mut s: DxSymbols, mut scan: DxScan) fails { DrawingError } {
+    if r.kind == "BLOCK" {
+        d.close_owner(mut s)?
+        d.close_block(s)?
+        d.space = DX_NO_SPACE
+        let name = dx_block_title(r)?
+        let flags = r.bits()
+        let owner = r.owner()
+        match scan.open(r,name) {
+            .Long => { s.malformed.add("BLOCK with a name longer than $DX_NAME characters") }
+            .Space => {
+                d.space_name = std.text.upper(name)
+                d.space = dx_index(mut d,d.space_name.clone())?
+            }
+            .Xref => {
+                dx_room(d.xrefs.len(),"xrefs")?
+                let info = DxJson {}
+                if r.has_owner() { info.text("handle",owner) }
+                info.text("name",name)
+                info.text("path",r.name(1)?)
+                info.flag("overlay",(flags & 8) != 0)
+                let count: u64 = 0
+                for p in r.groups { if p.code == 1 { count += 1 } }
+                if count > 1 { info.num("paths",count.to_f64()) }
+                d.xrefs.push(info.json())
+            }
+            .Picture => {}
+            .Own => {
+                let info = DxJson {}
+                let handle = dx_handle(owner)
+                if r.has_owner() { info.text("handle",owner) }
+                info.text("name",name)
+                info.put("base",r.xy(10))
+                if d.records.contains(dx_key(handle)) { info.optional("stateOf",s.lookup("STATE",handle)) }
+                info.flag("anonymous",(flags & 1) != 0 || name.starts_with("*"))
+                dx_room(d.blocks.len(),"blocks")?
+                d.asked = !handle.is_empty() && d.part.own.contains(dx_key(handle))
+                d.info = move info
+                d.block_name = move name
+                d.block = DxSpace {}
+                d.in_block = true
+            }
+        }
+        return
+    }
+    if r.kind == "ENDBLK" {
+        d.close_owner(mut s)?
+        d.close_block(s)?
+        d.space = DX_NO_SPACE
+        d.space_name = ""
+        scan.block = false
+        scan.passing = false
+        return
+    }
+    if scan.passing {
+        if !dx_known(r.kind) { d.unknown.add(r.kind) }
+        return
+    }
+    d.entity(move r,mut s)?
+}
+
+pub fn DxImport.close_block(mut d: DxImport, s: DxSymbols) fails { DrawingError } {
+    if !d.in_block { return }
+    d.in_block = false
+    let info = std.mem.replace(mut d.info,DxJson {})
+    dx_draw_order(mut info,s,d.block_name,d.block.entities)?
+    info.array("entities",d.block.entities)
+    info.array("attributeDefinitions",d.block.definitions)
+    info.put("other",d.block.other.json())
+    d.blocks.push(info.json())
+}
+
+/// True of a table that names the block of its picture by handle.
+priv fn dx_own_picture(r: DxRecord) -> bool {
+    if r.kind != "ACAD_TABLE" { return false }
+    for p in r.table {
+        if p.code == 171 { return false }
+        if p.code == 343 && !dx_handle(def_trim(p.value)).is_empty() { return true }
+    }
+    false
+}
+
+pub fn DxImport.entity_record(mut d: DxImport, move r: DxRecord, mut s: DxSymbols, mut scan: DxScan) fails { DrawingError } {
+    d.close_block(s)?
+    scan.block = false
+    // The records that follow an insert or a polyline are its own, whatever their owner says.
+    if !(d.owning && (r.kind == "ATTRIB" || r.kind == "VERTEX" || r.kind == "SEQEND")) {
+        d.close_owner(mut s)?
+        let owner = d.papers.get_cloned(dx_key(dx_handle(r.owner()))) ?? ""
+        d.space_name = dx_owner_space(r,owner)
+        d.space = dx_index(mut d,d.space_name.clone())?
+    }
+    d.entity(move r,mut s)?
+}
+
+pub fn DxImport.entity(mut d: DxImport, move r: DxRecord, mut s: DxSymbols) fails { DrawingError } {
+    if d.owning {
+        if r.kind == (if d.owner.kind == "INSERT" { "ATTRIB" } else { "VERTEX" }) { d.owned.push(move r); return }
+        d.close_owner(mut s)?
+        if r.kind == "SEQEND" { return }
+    }
+    if r.kind == "ATTRIB" || r.kind == "VERTEX" || r.kind == "SEQEND" { s.malformed.add(r.kind); return }
+    let layer = r.name(8,"0")?
+    if lint_units16(layer) > DX_NAME {
+        s.malformed.add("${r.kind} on a layer longer than $DX_NAME characters")
+        return
+    }
+    if r.kind == "POLYLINE" || (r.kind == "INSERT" && r.n(66) == 1.0) {
+        if d.space != DX_NO_SPACE && r.kind == "POLYLINE" { dx_count(mut d.spaces[d.space],r,layer,dx_face(r))? }
+        d.owner = move r
+        d.owning = true
+        return
+    }
+    d.place(r,[],mut s,layer)?
+}
+
+pub fn DxImport.close_owner(mut d: DxImport, mut s: DxSymbols) fails { DrawingError } {
+    if !d.owning { return }
+    d.owning = false
+    let r = std.mem.replace(mut d.owner,DxRecord {})
+    let owned = std.mem.replace(mut d.owned,[])
+    let layer = r.name(8,"0")?
+    d.place(r,owned,mut s,layer)?
+}
+
+/// Read one entity, with the records of its own, into its block or space.
+pub fn DxImport.place(mut d: DxImport, r: DxRecord, owned: [DxRecord], mut s: DxSymbols, layer: str) fails { DrawingError } {
+    let ole: Vec<u8> = if r.kind == "OLE2FRAME" { dx_ole_data(r) } else { [] }
+    if !dx_known(r.kind) || (r.kind == "OLE2FRAME" && ole.is_empty()) { d.unknown.add(r.kind) }
+    if r.kind == "IMAGE" || r.kind == "PDFUNDERLAY" { s.uses(r) }
+    if !d.in_block && d.space == DX_NO_SPACE { return }
+    let dictionary = if r.kind == "MTEXT" && d.part.field_text { dx_in_group(r,"{ACAD_XDICTIONARY",360) } else { Option<str>.None }
+    if !d.in_block {
+        let i = d.space
+        let paper = d.space_name != "*MODEL_SPACE"
+        let geometry = d.geometry && (!d.part.active || !paper || d.papers_kept.contains(d.space_name))
+        d.size += dx_entity(mut d.spaces[i],r,owned,mut s,geometry,false,paper,ole,d.part,layer)?
+        // Defer the shared geometry budget until the selected windows are known.
+        if !d.spaces[i].entities.is_empty() {
+            let value = d.spaces[i].entities.pop() ?? ""
+            let cost = if d.part.active { 0u8 } else { dx_fixed_cost(r) }
+            d.order.push(DxQueued { target:i, value:move value, cost, dictionary, own_picture:dx_own_picture(r) })
+        } else if !d.spaces[i].unread.is_empty() {
+            let value = d.spaces[i].unread.pop() ?? ""
+            d.order.push(DxQueued { target:i, value:move value, unread:true })
+        }
+        return
+    }
+    let entities = d.block.entities.len()
+    let defs = d.block.definitions.len()
+    d.size += dx_entity(mut d.block,r,owned,mut s,d.geometry,true,false,ole,d.part,layer)?
+    if d.block.entities.len() > entities {
+        let doc = read_json(d.block.entities[entities])?
+        if !d.room.take(read_entity_cost(doc.root()),d.asked) {
+            let _ = d.block.entities.pop() ?? ""
+            d.block.other.add("past the limit")
+        } else if dictionary is .Some(held) {
+            let kept = d.block.entities.pop() ?? ""
+            dx_fields(mut kept,mut d.fields,s,held)?
+            d.block.entities.push(move kept)
+        }
+    } else if d.block.definitions.len() > defs {
+        let doc = read_json(d.block.definitions[defs])?
+        if !d.room.take(read_definition_cost(doc.root()),d.asked) {
+            let _ = d.block.definitions.pop() ?? ""
+            d.block.other.add("past the limit")
+        }
+    }
+}
