@@ -127,19 +127,26 @@ async function comparePages() {
   ]);
 
   const prev = first.indexOf("xref\n");
+  const update = classic([[5, "[0 0 144 216]"]], first, `/Prev ${prev}`);
   const modern = packed();
+  // No table lists this page. Only a reader that gives up on the tables finds it.
+  const stray = "3 0 obj\n<< /Type /Page /MediaBox [0 0 72 72] >>\nendobj\n";
 
   // Name, file and, where it is known, the size of page 1. A null size can't be read.
   const files = [
     ["site", lib.toPDF(sitePlan)],
     ["sheets", lib.toPDF(plan.build(), { deflate: deflateSync })],
     ["first", first, [12, 20]],
-    ["update", classic([[5, "[0 0 144 216]"]], first, `/Prev ${prev}`), [6, 4]],
+    ["update", update, [6, 4]],
+    ["first-stray", first + stray, [12, 20]],
+    ["update-stray", update + stray, [6, 4]],
+    ["modern-stray", modern + stray, [22, 17]],
     ["hex", first.replace("1224 792", "0x48 072")],
     ["generation", first.replace("00000 n ", "00001 n ")],
     ["far", first.replace(/startxref\n\d+/, "startxref\n9999999999")],
     ["loop", first.replace("3 0 R 4 0 R", "2 0 R 4 0 R")],
     ["chain", streamChain(8), [1, 2]],
+    ["chain-stray", streamChain(8) + "2 0 obj\n[0 0 72 72]\nendobj\n", [1, 2]],
     ["long-chain", streamChain(256), null],
     ["modern", modern, [22, 17]],
     ["start", modern.replace(/startxref\n\d+/, "startxref\n1")],
