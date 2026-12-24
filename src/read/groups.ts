@@ -106,41 +106,6 @@ const MAX_LINE = 1 << 20;
  */
 const HEADER_SCAN_LINE = 4 * MAX_LINE;
 
-/** Bound the text and group offsets passed to a batch scanner, even for a whole byte array. */
-const SCAN_BYTES = 32768;
-
-/** Record boundaries and payloads classified by a scanner. */
-export type GroupKind = "section" | "end" | "mleader" | "record" | "binary" | "xdata" | "value";
-
-type GroupSink = (code: number, value: string, kind?: GroupKind) => void;
-
-/** An optional scanner for the preliminary Latin-1 header and the decoded groups. */
-export type GroupScanner = (
-  group: GroupSink,
-  header: boolean,
-  limit: number,
-) => {
-  /** Returns true at the end of the header or the file. */
-  push(text: string): boolean;
-  end(): void;
-};
-
-export function tooLong(line: number): never {
-  throw new ReadError(`Line ${line} is longer than ${MAX_LINE} UTF-16 code units`);
-}
-
-export function badCode(line: number): never {
-  throw new ReadError(
-    `Line ${line} should hold a group code, an integer, and holds something else`,
-  );
-}
-
-export function missingValue(code: string): never {
-  throw new ReadError(
-    `The file ends after group code ${JSON.stringify(code.trim().slice(0, 80))}, with no value`,
-  );
-}
-
 /** What a read of the whole input gives once it ends: its SHA-256 and its length in bytes. */
 export interface ReadEnd {
   readonly sha256: string;
@@ -149,13 +114,11 @@ export interface ReadEnd {
 
 /**
  * Splits a DXF into groups and hands each to `group`. Feed it the bytes with `push`, then call
- * `end`. It hashes every byte. Between chunks it keeps at most an unfinished pair besides
- * the bytes that wait for the header.
+ * `end`. It hashes every byte, and holds at most a line of text besides the bytes that wait for
+ * the header.
  */
 export class GroupReader {
-  readonly #group: GroupSink;
-  #headerScan: ReturnType<GroupScanner> | undefined;
-  readonly #bodyScan: ReturnType<GroupScanner> | undefined;
+  readonly #group: (code: number, value: string) => void;
   readonly #hash = new Sha256();
   #bytes = 0;
   #waiting: Uint8Array[] | undefined = [];
@@ -177,15 +140,9 @@ export class GroupReader {
   readonly #text8: boolean;
 
   /** With `utf8`, the bytes are UTF-8 whatever the header says, as a string's are. */
-  constructor(group: GroupSink, utf8 = false, scan?: GroupScanner) {
+  constructor(group: (code: number, value: string) => void, utf8 = false) {
     this.#group = group;
     this.#text8 = utf8;
-    this.#headerScan = scan?.(
-      (code, value) => this.#scanGroup(code, value),
-      true,
-      HEADER_SCAN_LINE,
-    );
-    this.#bodyScan = scan?.(group, false, MAX_LINE);
   }
 
   push(chunk: Uint8Array): void {
@@ -194,9 +151,10 @@ export class GroupReader {
 
     if (this.#waiting) {
       this.#waiting.push(chunk);
+      const text = latin1(chunk);
 
       if (this.#starts.length < BINARY.length)
-        this.#starts += latin1(chunk.subarray(0, BINARY.length - this.#starts.length));
+        this.#starts = (this.#starts + text).slice(0, BINARY.length);
 
       if (this.#starts.startsWith(BINARY)) {
         throw new ReadError(
@@ -204,14 +162,11 @@ export class GroupReader {
         );
       }
 
-      if (this.#headerScan) {
-        for (let i = 0; i < chunk.length && !this.#headerEnded; i += SCAN_BYTES)
-          this.#headerEnded = this.#headerScan.push(latin1(chunk.subarray(i, i + SCAN_BYTES)));
-      } else this.#scanHeader(latin1(chunk));
+      this.#scanHeader(text);
 
       if (!this.#headerSaid() && this.#bytes < HEADER_WAIT) return;
       this.#start();
-    } else if (!this.#ended) this.#decode(chunk);
+    } else if (!this.#ended) this.#text(this.#decoder!.decode(chunk, { stream: true }));
   }
 
   /** Ends the input. Returns the SHA-256 and the length of what was read. */
@@ -223,17 +178,19 @@ export class GroupReader {
         );
       }
 
-      if (this.#headerScan) this.#headerScan.end();
-      else if (this.#scanCarry !== "") this.#scanLine(this.#scanCarry);
+      if (this.#scanCarry !== "") this.#scanLine(this.#scanCarry);
       this.#start();
     }
 
     this.#text(this.#decoder!.decode());
 
-    if (this.#bodyScan) this.#bodyScan.end();
-    else if (this.#carry !== "") this.#text("\n");
+    if (this.#carry !== "") this.#text("\n");
 
-    if (this.#code !== undefined && this.#code.trim() !== "") missingValue(this.#code);
+    if (this.#code !== undefined && this.#code.trim() !== "") {
+      throw new ReadError(
+        `The file ends after group code ${JSON.stringify(this.#code.trim().slice(0, 80))}, with no value`,
+      );
+    }
 
     return { sha256: this.#hash.digest(), bytes: this.#bytes };
   }
@@ -244,7 +201,7 @@ export class GroupReader {
     if (!text.includes("\n")) {
       this.#scanCarry += text;
 
-      if (this.#scanCarry.length > HEADER_SCAN_LINE) tooLong(this.#scanLines + 1);
+      if (this.#scanCarry.length > HEADER_SCAN_LINE) this.#tooLong(this.#scanLines + 1);
 
       return;
     }
@@ -258,7 +215,7 @@ export class GroupReader {
     }
 
     if (!this.#headerEnded && this.#scanCarry.length > HEADER_SCAN_LINE)
-      tooLong(this.#scanLines + 1);
+      this.#tooLong(this.#scanLines + 1);
   }
 
   /** Reads one header line as ASCII: a group code line, then its value. */
@@ -266,7 +223,7 @@ export class GroupReader {
     if (this.#headerEnded) return;
     this.#scanLines++;
 
-    if (line.length > HEADER_SCAN_LINE) tooLong(this.#scanLines);
+    if (line.length > HEADER_SCAN_LINE) this.#tooLong(this.#scanLines);
 
     if (line.endsWith("\r")) line = line.slice(0, -1);
 
@@ -280,10 +237,9 @@ export class GroupReader {
     this.#scanCode = undefined;
 
     if (!/^\s*-?\d{1,6}\s*$/.test(code)) return;
-    this.#scanGroup(Number(code), line.trim());
-  }
+    const group = Number(code);
+    const value = line.trim();
 
-  #scanGroup(group: number, value: string): void {
     if (group === 0 && (value === "ENDSEC" || value === "EOF")) {
       this.#headerEnded = true;
 
@@ -314,36 +270,26 @@ export class GroupReader {
     this.#decoder = decoderOf(this.encoding);
     const waiting = this.#waiting!;
     this.#waiting = undefined;
-    this.#headerScan = undefined;
     this.#scanCarry = "";
     this.#scanLines = 0;
     this.#scanCode = undefined;
     this.#scanAfter = undefined;
 
-    for (const chunk of waiting) this.#decode(chunk);
+    for (const chunk of waiting) this.#text(this.#decoder.decode(chunk, { stream: true }));
   }
 
-  #decode(chunk: Uint8Array): void {
-    if (!this.#bodyScan) return this.#text(this.#decoder!.decode(chunk, { stream: true }));
-
-    for (let i = 0; i < chunk.length && !this.#ended; i += SCAN_BYTES)
-      this.#text(this.#decoder!.decode(chunk.subarray(i, i + SCAN_BYTES), { stream: true }));
+  #tooLong(line: number): never {
+    throw new ReadError(`Line ${line} is longer than ${MAX_LINE} UTF-16 code units`);
   }
 
   #text(text: string): void {
     if (this.#ended) return;
 
-    if (this.#bodyScan) {
-      this.#ended = this.#bodyScan.push(text);
-
-      return;
-    }
-
     // Text with no line end only grows the line it is in, so the line is split once.
     if (!text.includes("\n")) {
       this.#carry += text;
 
-      if (this.#carry.length > MAX_LINE) tooLong(this.#line + 1);
+      if (this.#carry.length > MAX_LINE) this.#tooLong(this.#line + 1);
 
       return;
     }
@@ -354,7 +300,7 @@ export class GroupReader {
     for (let line of lines) {
       this.#line++;
 
-      if (line.length > MAX_LINE) tooLong(this.#line);
+      if (line.length > MAX_LINE) this.#tooLong(this.#line);
 
       if (line.endsWith("\r")) line = line.slice(0, -1);
 
@@ -363,7 +309,11 @@ export class GroupReader {
         continue;
       }
 
-      if (!/^\s*-?\d{1,6}\s*$/.test(this.#code)) badCode(this.#line - 1);
+      if (!/^\s*-?\d{1,6}\s*$/.test(this.#code)) {
+        throw new ReadError(
+          `Line ${this.#line - 1} should hold a group code, an integer, and holds something else`,
+        );
+      }
 
       const code = Number(this.#code);
       this.#code = undefined;
@@ -377,7 +327,7 @@ export class GroupReader {
       }
     }
 
-    if (this.#carry.length > MAX_LINE) tooLong(this.#line + 1);
+    if (this.#carry.length > MAX_LINE) this.#tooLong(this.#line + 1);
   }
 }
 
