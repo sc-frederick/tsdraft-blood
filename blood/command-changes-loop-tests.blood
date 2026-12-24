@@ -1,0 +1,130 @@
+// The agent's loop through the whole command: render, change, render again.
+namespace tsdraft
+
+priv struct Loop { dir: str, env: Vec<(str,str)> }
+
+priv fn loop_new(dir: str) -> Loop {
+    let env: Vec<(str,str)> = [("HOME","$dir/home"),("TSDRAFT_CACHE","$dir/cache"),("TSDRAFT_SESSION","off"),("TSDRAFT_SYSTEM_FONTS","0")]
+    Loop { dir:dir.clone(),env:move env }
+}
+
+priv fn Loop.render(l: Loop, flags: Vec<str> = []) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, JobRename }
+    fails { std.Malformed } {
+    let args: Vec<str> = ["render","${l.dir}/plan.json"]
+    for flag in flags { args.push(flag.clone()) }
+    command_ran(args,l.env)?
+}
+
+priv fn Loop.save(l: Loop, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic("${l.dir}/plan.json",text)? }
+
+// Two sheets. The first shows the model and the second has only its own text.
+priv fn loop_plan(width: f64, note: str) -> str fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.layer("WALLS",color: 1)
+    d.on("WALLS") { d => d.rect((0.0,0.0),width,10.0) }
+    d.layout("A-101",paper: "ANSI B") { d, _ => d.viewport((1.0,1.0),14.0,8.0,center: (10.0,5.0),ratio: 24.0) }
+    d.layout("A-102",paper: "ANSI B") { d, _ => d.text((1.0,1.0),note,height: 0.25) }
+    d.build()?
+}
+
+@timeout(secs: 60)
+test "each render says what changed since the last one that was answered" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = loop_new(tmp.path())
+        l.save(loop_plan(20.0,"NOTES")?)?
+        let first = l.render()?
+        assert first.code == 0 && first.err == ""
+        assert first.out.contains(". First render, nothing to compare with\nmodel, 20 x 10 ft, 1 entity  ")
+        assert first.out.contains("\nA-102, 17 x 11 in, 1 entity, 0 viewports  ")
+        let same = l.render()?
+        assert same.out.contains(". Nothing changed since the last render, ") && same.out.trim().split("\n").len() == 1
+
+        l.save(loop_plan(20.0,"NOTES AND LEGEND")?)?
+        let reworded = l.render()?
+        assert reworded.out.contains(". 1 change since the last render, ")
+        assert reworded.out.contains("\nA-102\n  reworded  text on 0 \"NOTES AND LEGEND\" was \"NOTES\"\n  picture   ")
+        assert reworded.out.contains("\nunchanged: model, A-101")
+        assert std.sys.Fs.exists("${l.dir}/out/plan.layout-A-102.changed.png")?
+
+        l.save(loop_plan(21.0,"NOTES AND LEGEND")?)?
+        let wider = l.render()?
+        assert wider.out.contains("\nmodel\n  changed   rect on WALLS at 0,0: size 21 x 10 was 20 x 10\n  picture   ")
+        assert wider.out.contains("\nA-101\n  shows changes of the model\n  picture   ") && wider.out.contains("\nunchanged: A-102")
+        // The last render's picture of a change would pass for this one's.
+        assert !std.sys.Fs.exists("${l.dir}/out/plan.layout-A-102.changed.png")?
+    }
+}
+
+@timeout(secs: 60)
+test "a build that fails is not the last render" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = loop_new(tmp.path())
+        l.save(loop_plan(20.0,"NOTES")?)?
+        assert l.render()?.code == 0
+        l.save("{\"format\":0")?
+        let broken = l.render()?
+        assert broken.code == 1 && !broken.err.is_empty()
+        l.save(loop_plan(22.0,"NOTES")?)?
+        assert l.render()?.out.contains("size 22 x 10 was 20 x 10")
+        // A view is a look at one part, so it isn't the last render either.
+        l.save(loop_plan(23.0,"NOTES")?)?
+        let view = l.render(["--view","0,0,5,5"])?
+        assert view.code == 0 && view.out.contains(" s\nview  ")
+        let json = cad_answer(l.render(["--json"])?.out)?
+        assert json.text("changed.places.0.changes.0.text")? == "at 0,0: size 23 x 10 was 22 x 10"
+        assert json.at("changed.unchanged")?.value.encode() == "[\"A-102\"]"
+        assert json.num("changed.problems.same")? == 0.0
+    }
+}
+
+// A PNG kept from the last render has to be the one this render would draw.
+@timeout(secs: 60)
+test "a picture that was changed or lost is drawn again" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = loop_new(tmp.path())
+        l.save(loop_plan(20.0,"NOTES")?)?
+        assert l.render()?.code == 0
+        let png = "${l.dir}/out/plan.layout-A-101.png"
+        let good = std.sys.Fs.read(png)?
+        std.sys.Fs.write_atomic(png,"not a picture")?
+        std.sys.Fs.remove("${l.dir}/out/plan.png")?
+        assert l.render()?.code == 0
+        assert std.sys.Fs.read(png)? == good && std.sys.Fs.exists("${l.dir}/out/plan.png")?
+        assert l.render(["--width","400"])?.code == 0
+        assert std.sys.Fs.read(png)? != good
+        assert l.render()?.code == 0
+        assert std.sys.Fs.read(png)? == good
+        // A broken record is no record.
+        for item in std.sys.Fs.list("${l.dir}/cache/last-1")? { std.sys.Fs.write_atomic("${l.dir}/cache/last-1/${item.name}","junk")? }
+        assert l.render()?.out.contains("First render") && std.sys.Fs.read(png)? == good
+    }
+}
+
+@timeout(secs: 60)
+test "many changes are counted by layer, and problems are new, fixed or as before" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = loop_new(tmp.path())
+        for shift in [0.0f64,3.0] {
+            let d = create_drawing(units: "ft")
+            d.layer("DOTS",color: 1)
+            for i in 0..40 { d.on("DOTS") { d => d.circle((i.to_f64()*(2.0+shift),0.0),0.5+i.to_f64()*0.01) } }
+            // One line without length, in the first and then in another way in the second.
+            d.line((50.0,50.0),(if shift > 0.0 { 51.0 } else { 50.0 },50.0),id: "stub")
+            d.line((60.0,60.0),(60.0,60.0),id: "dot")
+            l.save(d.build()?)?
+            let ran = l.render()?
+            if shift == 0.0 { assert ran.out.contains("\nproblems: 2\n"); continue }
+            assert ran.out.contains("\nmodel: 40 changes, by layer\n  DOTS: 39 moved\n  0: 1 changed\n")
+            assert ran.out.contains("\nproblems: 0 new, 1 fixed, 1 as before\n  fixed     warning zero-length: ")
+        }
+    }
+}

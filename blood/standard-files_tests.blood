@@ -1,0 +1,305 @@
+// The two files of a standard that ship beside the library: standard.json, the built-in standard,
+// and standard.schema.json, which an editor checks a firm's standard with. Both must say what the
+// engine does. Ported from the last two tests of test/standard.test.ts.
+namespace tsdraft
+
+// A JSON Schema pattern, matched over the set of places it can have reached. It reads what the
+// schema's patterns use: classes, groups, choices, repeats and looks ahead.
+priv struct PatternRun {
+    priv pattern: Vec<u32>
+    priv at: u64 = 0
+    priv text: Vec<u32>
+}
+
+priv fn pattern_text(text: str, units: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        if units && c > 65535 { out.push(0xd800+((c-0x10000)>>10)); out.push(0xdc00+((c-0x10000)&1023)) }
+        else { let one: u32 = c; out.push(one) }
+    }
+    move out
+}
+
+priv fn pattern_next(r: PatternRun) -> u32 { if r.at < r.pattern.len() { r.pattern[r.at] } else { 0 } }
+
+priv fn pattern_char(mut r: PatternRun) -> u32 {
+    let c = r.pattern[r.at]
+    r.at += 1
+    if c != '\\' { return c }
+    let e = r.pattern[r.at]
+    r.at += 1
+    if e != 'u' { return e }
+    let code: u32 = 0
+    for _ in 0..4 {
+        let d = r.pattern[r.at]
+        r.at += 1
+        code = code*16+(if d <= '9' { d-'0' } else { (d|32)-'a'+10 })
+    }
+    code
+}
+
+// The ranges of a class, or of one character. `[\s\S]` is any character.
+priv fn pattern_class(mut r: PatternRun) -> Vec<(u32,u32)> {
+    if pattern_next(r) != '[' { let c = pattern_char(mut r); return [(c,c)] }
+    r.at += 1
+    let out: Vec<(u32,u32)> = []
+    while pattern_next(r) != ']' {
+        if pattern_next(r) == '\\' && (r.pattern[r.at+1]|32) == 's' { r.at += 2; out.push((0,0x10ffff)); continue }
+        let low = pattern_char(mut r)
+        let high = low
+        if pattern_next(r) == '-' && r.pattern[r.at+1] != ']' { r.at += 1; high = pattern_char(mut r) }
+        out.push((low,high))
+    }
+    r.at += 1
+    move out
+}
+
+priv fn pattern_step(text: Vec<u32>, ranges: Vec<(u32,u32)>, i: u64) -> bool {
+    if i >= text.len() { return false }
+    for j in 0..ranges.len() { let (low,high) = ranges[j]; if text[i] >= low && text[i] <= high { return true } }
+    false
+}
+
+priv fn pattern_none(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..n { out.push(false) }
+    move out
+}
+
+priv fn pattern_any(places: Vec<bool>) -> bool {
+    for i in 0..places.len() { if places[i] { return true } }
+    false
+}
+
+priv fn pattern_repeat(mut r: PatternRun, ranges: Vec<(u32,u32)>, from: Vec<bool>) -> Vec<bool> {
+    let n = r.text.len()
+    let least: u64 = 1
+    let most: u64 = 1
+    let q = pattern_next(r)
+    if q == '*' || q == '+' { least = if q == '*' { 0 } else { 1 }; most = n+1; r.at += 1 }
+    if q == '{' {
+        r.at += 1
+        least = 0
+        while pattern_next(r) != ',' && pattern_next(r) != '}' { least = least*10+(pattern_next(r)-'0').to_u64(); r.at += 1 }
+        most = if pattern_next(r) == '}' { least } else { 0 }
+        if most == 0 { r.at += 1 }
+        while pattern_next(r) != '}' { most = most*10+(pattern_next(r)-'0').to_u64(); r.at += 1 }
+        r.at += 1
+    }
+    // The fewest and the most steps that reach each place, which are all there is to know: every
+    // number of steps between is one of a later start.
+    let now = from.clone()
+    for _ in 0..least {
+        let next = pattern_none(n+1)
+        for i in 0..n { if now[i] && pattern_step(r.text,ranges,i) { next[i+1] = true } }
+        now = move next
+    }
+    if most > n {
+        for i in 0..n { if now[i] && pattern_step(r.text,ranges,i) { now[i+1] = true } }
+        return move now
+    }
+    let reached = now.clone()
+    for _ in least..most {
+        let next = pattern_none(n+1)
+        for i in 0..n { if now[i] && pattern_step(r.text,ranges,i) { next[i+1] = true; reached[i+1] = true } }
+        now = move next
+    }
+    move reached
+}
+
+priv fn pattern_choices(mut r: PatternRun, from: Vec<bool>) -> Vec<bool> {
+    let out = pattern_sequence(mut r,from)
+    while pattern_next(r) == '|' {
+        r.at += 1
+        let more = pattern_sequence(mut r,from)
+        for i in 0..out.len() { if more[i] { out[i] = true } }
+    }
+    move out
+}
+
+priv fn pattern_sequence(mut r: PatternRun, from: Vec<bool>) -> Vec<bool> {
+    let now = from.clone()
+    let n = r.text.len()
+    while r.at < r.pattern.len() && pattern_next(r) != '|' && pattern_next(r) != ')' {
+        let c = pattern_next(r)
+        if c == '^' { r.at += 1; for i in 1..n+1 { now[i] = false } }
+        else if c == 36 { r.at += 1; for i in 0..n { now[i] = false } }
+        else if c == '(' {
+            let look = r.pattern[r.at+2]
+            r.at += 3
+            let start = r.at
+            if look == ':' { now = pattern_choices(mut r,now); r.at += 1; continue }
+            // Read past the look first, which no place may need.
+            let _ = pattern_choices(mut r,pattern_none(n+1))
+            let end = r.at
+            for i in 0..n+1 {
+                if !now[i] { continue }
+                r.at = start
+                let one = pattern_none(n+1)
+                one[i] = true
+                now[i] = pattern_any(pattern_choices(mut r,one)) == (look == '=')
+            }
+            r.at = end+1
+        } else {
+            let ranges = pattern_class(mut r)
+            now = pattern_repeat(mut r,ranges,now)
+        }
+    }
+    move now
+}
+
+priv fn pattern_allows(pattern: str, value: str, units: bool) -> bool {
+    let r = PatternRun { pattern:pattern_text(pattern,false),text:pattern_text(value,units) }
+    let from: Vec<bool> = []
+    for _ in 0..r.text.len()+1 { from.push(true) }
+    pattern_any(pattern_choices(mut r,from))
+}
+
+priv fn schema_holds(yes: bool, what: str) needs { std.test.Asserts } { if !yes { std.test.fail_msg(what) } }
+
+priv fn schema_agrees(schema: std.json.DocNode, record: str, field: str, values: [str]) needs { std.test.Asserts } fails { DrawingError } {
+    let rule = cad_field(cad_field(cad_field(cad_field(schema,"\x24defs"),record),"properties"),field)
+    let pattern = cad_str(rule,"pattern")
+    assert !pattern.is_empty()
+    for value in values {
+        let length: u64 = 0
+        for _ in value.chars() { length += 1 }
+        let given = std.json.encode(value)
+        let doc = std.json.Doc.parse(given) ?? fail drawing_error("a JSON string")
+        let refused = !standard_value_problem(field,doc.root(),"string",record).is_empty()
+        for units in [false,true] {
+            let allowed = pattern_allows(pattern,value,units) && length.to_f64() <= cad_num(rule,"maxLength",1e9)
+            schema_holds(allowed == !refused,"$record.$field $given")
+        }
+    }
+}
+
+test "the schema refuses the prefixes, suffixes and xref paths the engine refuses" {
+    // TypeScript also tried half of a surrogate pair, which no string in Blood holds.
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("../standard.schema.json")?)?
+        let schema = doc.root()
+        schema_agrees(schema,"writing","prefix",["","Ø","a\x07","\u{e800}","😀","\\P","{","}","a\x7f","R=","<>","a<>b","<"])?
+        schema_agrees(schema,"writing","suffix",["","Ø","a\x07","\u{e800}","😀","\\P","{","}","a\x7f","'","<>"])?
+        schema_agrees(schema,"xref","path",["b.dwg","dir/b.dwg","dir\\b.dwg","b.dwg.","B.DWG.","Ø.dwg","","b.dxf",
+            "B.DXF","b.","b..","/b.dwg","\\b.dwg","c:b.dwg","a*b","a\"b","x\\M+12345","x\\m+62345","a\x01","\u{e800}","😀",
+            "x".repeat(32000),"x".repeat(32001)])?
+    }
+}
+
+priv fn schema_same(a: std.json.DocNode, b: Option<std.json.DocNode>, what: str) needs { std.test.Asserts } fails { DrawingError } {
+    let .Some(other) = b else { fail drawing_error("the schema has no $what") }
+    let left = canonical_json(a.raw_bytes()) ?? "?"
+    let right = canonical_json(other.raw_bytes()) ?? "!"
+    schema_holds(left == right,what)
+}
+
+// A record of the engine's own table beside what the schema file gives for it.
+priv fn schema_record(spec: std.json.DocNode, given: std.json.DocNode, definitions: std.json.DocNode, mut seen: std.Set<str>) -> u64 needs { std.test.Asserts } fails { DrawingError } {
+    let name = cad_str(spec,"name")
+    let count: u64 = 0
+    let properties = cad_field(given,"properties")
+    let required: Vec<str> = []
+    let roots: Vec<str> = []
+    let names = "\x24comment"
+    let fields = cad_field(spec,"fields")
+    let it = fields.fields()
+    while it.next(fields) is .Some(f) {
+        let key = f.key_str()
+        names.push(" $key")
+        if cad_bool(f.value,"required") { required.push(std.json.encode(key)) }
+        if cad_bool(f.value,"root") { roots.push(std.json.encode(key)) }
+        let rule = properties.get(key) ?? fail drawing_error("the schema has no $name.$key")
+        if f.value.get("default") is .Some(value) { schema_same(value,rule.get("default"),"$name.$key's default")? }
+        else { schema_holds(rule.get("default").is_none(),"$name.$key has no default") }
+        count += 1+ schema_value(f.value,rule,definitions,mut seen,"$name.$key")?
+    }
+    let shown: Vec<str> = []
+    let own = properties.fields()
+    while own.next(properties) is .Some(f) { shown.push(f.key_str()) }
+    schema_holds(std.text.join(shown," ") == names,"the fields of $name")
+    if required.len() > 0 {
+        let list = std.json.Doc.parse(dx_array(required)) ?? fail drawing_error("a list")
+        schema_same(list.root(),given.get("required"),"what $name requires")?
+    } else { assert given.get("required").is_none() }
+    if roots.len() > 0 {
+        let list = std.json.Doc.parse(dx_array(roots)) ?? fail drawing_error("a list")
+        let choices = cad_field(given,"anyOf")
+        let alone = choices.at(1) ?? fail drawing_error("what $name needs without a parent")
+        schema_same(list.root(),alone.get("required"),"what $name needs without a parent")?
+    }
+    schema_holds(!cad_bool(given,"additionalProperties",true),"$name takes no other field")
+    count
+}
+
+priv fn schema_value(spec: std.json.DocNode, rule: std.json.DocNode, definitions: std.json.DocNode, mut seen: std.Set<str>, what: str) -> u64 needs { std.test.Asserts } fails { DrawingError } {
+    let kind = cad_str(spec,"kind")
+    if spec.get("values") is .Some(values) { schema_same(values,rule.get("enum"),"$what's values")? }
+    let kinds = match kind {
+        "string" | "number" | "boolean" => kind.clone(), "extends" => "string",
+        "numbers" | "font-files" => "array", "map" => "object", _ => "",
+    }
+    let type = cad_str(rule,"type")
+    if kind == "number" && type == "integer" { kinds = "integer" }
+    schema_holds(type == kinds,"$what's type")
+    if spec.get("size") is .Some(size) { schema_same(size,rule.get("minItems"),"$what's size")? }
+    if kind == "number" {
+        for (field,value) in [("minimum",cad_num(rule,"minimum",1.0)),("maximum",cad_num(rule,"maximum",1.0))] {
+            // The engine must take the ends the schema names, and nothing past them.
+            if rule.get(field).is_none() { continue }
+            let name = what[(std.text.find(what,".") ?? 0)+1..what.len()].clone()
+            let record = what[0..std.text.find(what,".") ?? 0].clone()
+            for (x,good) in [(value,true),(if field == "minimum" { value-1.0 } else { value+1.0 },false)] {
+                let doc = std.json.Doc.parse(model_number(x)) ?? fail drawing_error("a number")
+                schema_holds(standard_value_problem(name,doc.root(),"number",record).is_empty() == good,"$what at ${model_number(x)}")
+            }
+        }
+    }
+    if kind == "record" {
+        let name = cad_str(spec,"name")
+        schema_holds(cad_str(rule,"\x24ref") == "#/\x24defs/$name","$what's definition")
+        if !seen.insert(name.clone()) { return 0 }
+        return schema_record(spec,cad_field(definitions,name),definitions,mut seen)?
+    }
+    if kind == "map" {
+        let element = cad_field(rule,"additionalProperties")
+        if cad_bool(spec,"nullable") {
+            let choices = cad_field(element,"anyOf")
+            schema_holds(choices.at(1).is_some(),"$what may be null")
+            let one = choices.at(0) ?? fail drawing_error("$what may only be null")
+            return schema_value(cad_field(spec,"element"),one,definitions,mut seen,what)?
+        }
+        return schema_value(cad_field(spec,"element"),element,definitions,mut seen,what)?
+    }
+    0
+}
+
+test "the files that ship beside the library are the engine's own standard and fields" {
+    provide { std.sys.Host } {
+        let url = "https://cdn.jsdelivr.net/npm/tsdraft@$TSDRAFT_VERSION/standard.schema.json"
+        let shipped = std.json.Doc.parse(std.sys.Fs.read_text("../standard.json")?)?
+        // The shipped document is the built-in standard whole, without its hash and chain.
+        let source = standard_parse(STANDARD_DOCUMENT)?
+        let none = standard_parse("{}")?
+        let text = define_standard(source,none)?
+        let built = standard_parse(text)?
+        let out = DxJson {}
+        out.text("\x24schema",url)
+        let it = built.root().fields()
+        while it.next(built.root()) is .Some(f) {
+            if !f.key_eq("hash") && !f.key_eq("chain") { out.put(f.key_str(),standard_raw(f.value)) }
+        }
+        let whole = standard_parse(out.json())?
+        schema_same(whole.root(),.Some(shipped.root()),"standard.json")?
+        let file = std.json.Doc.parse(std.sys.Fs.read_text("../standard.schema.json")?)?
+        let schema = file.root()
+        assert cad_str(schema,"\x24id") == url
+        let table = standard_parse(STANDARD_SCHEMA)?
+        let definitions = cad_field(schema,"\x24defs")
+        let seen: std.Set<str> = std.Set.new()
+        assert schema_record(table.root(),schema,definitions,mut seen)? > 100
+        // Every definition of the file is one the engine reads.
+        let each = definitions.fields()
+        while each.next(definitions) is .Some(f) { schema_holds(seen.contains(f.key_str()),f.key_str()) }
+    }
+}

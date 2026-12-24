@@ -23,7 +23,7 @@ const save = (file, value) =>
 const plain = (input) => JSON.parse(JSON.stringify(input));
 
 function command(args, status) {
-  const run = spawnSync(binary, ["render", ...args], {
+  const run = spawnSync(binary, ["render", "--json", ...args], {
     cwd,
     encoding: "utf8",
     env: { ...process.env, PATH: "" },

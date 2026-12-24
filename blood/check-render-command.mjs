@@ -51,7 +51,7 @@ function run(args, input = "", fails = false, path = "") {
 }
 
 function render(args, input) {
-  return JSON.parse(run(["render", ...args], input));
+  return JSON.parse(run(["render", "--json", ...args], input));
 }
 
 function compare(path, bytes) {
@@ -175,7 +175,7 @@ function authored() {
     ["--input", "ts"],
     ["--compress"],
   ])
-    run(["render", file, "--out", unique, ...bad], "", true);
+    run(["render", "--json", file, "--out", unique, ...bad], "", true);
 
   run(["render", "-", "--xrefs", "-", "--out", unique], text, true);
   run(["render", "-", "--out", unique], "{}", true);

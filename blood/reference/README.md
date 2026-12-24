@@ -88,8 +88,8 @@ both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
 
 ## The TypeScript library's own tests
 
-`data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
-the whole error text. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
+`data/library/FILE/NN.zst` is one test of `test/FILE.test.ts`: every call it made, with the answer or
+the whole error text, and the large values among them. [pack.mjs](library-tests/pack.mjs) says how. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
 To see what differs, from the repository root:
 
 ```
