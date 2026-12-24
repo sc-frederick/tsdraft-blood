@@ -84,7 +84,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `standard-lint/28` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
 - `text-font/03` call 6: The call takes a copy of the font object. Blood takes the font's file.
 - `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
-- `bounded/06` call 11, 14, 38, 39, 46, 47, 50, 51, 107, 112, 145, 204, 205, 208, 209, 212, 213, 214, 223, 275, 314, 326, 363, 364, 366, 378, 379, 388, 399, 400, 426, 447, 460, 506, 507, 510, 516, 525, 536, 537: Blocks that insert themselves. lint refuses the drawing. Its picture has another view box, or an ellipse turned 90 degrees and not -90.
+- `bounded/06` call 11, 14, 107, 145, 212, 223, 275, 314, 326, 366, 388, 426, 447, 460, 510, 516, 525: A block that holds itself, which lint refuses. TypeScript turns the box of each block at each insert, so its box is larger than what is drawn. Blood boxes what is drawn.
 - `bounded/12` call 7: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/13` call 5: The recording holds no result this long.
 - `bounded/16` call 211: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
