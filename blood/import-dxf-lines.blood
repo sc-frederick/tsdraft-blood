@@ -1,0 +1,253 @@
+// The groups of a DXF as a read takes them. A read refuses a file only for
+// a line it cannot take as a group: every other fault is counted or left
+// out, whatever order the sections and records come in. The edit scanner in
+// import-dxf-records.blood needs exact records instead.
+namespace tsdraft
+
+priv const DX_LINE: u64 = 1048576
+// The scan for the encoding holds a character a byte, four a UTF-16 unit.
+priv const DX_HEADER_LINE: u64 = 4194304
+priv const DX_GROUPS: u64 = 1000000
+/// The longest name a map of the file's names is keyed by, in UTF-16 units.
+priv const DX_NAME: u64 = 2049
+
+/// The most a read keeps of each list.
+@derive(Copy)
+pub struct ReadLimits {
+    /// Texts, dimensions, inserts and viewports of a space, and fields in all.
+    pub census: u64 = 200000
+    /// Items the blocks keep in all.
+    pub block_items: u64 = 400000
+    /// Items the spaces keep in all.
+    pub geometry_items: u64 = 400000
+}
+
+/// What a record keeps of its groups.
+pub enum DxKeep { Nothing, Visibility, Census, All }
+
+pub struct DxLines {
+    at: u64 = 0
+    line: u64 = 0
+    page: u64 = 0
+    legacy: bool = false
+    section: str = ""
+    /// The section the record given last is in.
+    held: str = ""
+    variable: str = ""
+    ended: bool = false
+    header: Map<str,str> = Map.new()
+    // Where the reader is, which decides what a record keeps.
+    indexing: bool = false
+    geometry: bool = false
+    block: bool = false
+    picture: bool = false
+}
+
+priv fn dx_too_long(line: u64) -> DrawingError {
+    drawing_error("Line $line is longer than $DX_LINE UTF-16 code units")
+}
+
+pub fn DxLines.end(mut s: DxLines, input: [u8]) -> u64 {
+    let start = s.at
+    let end = start
+    while end < input.len() && input[end] != '\n' { end += 1 }
+    s.at = if end < input.len() { end+1 } else { end }
+    s.line += 1
+    if end > start && input[end-1] == '\r' { end -= 1 }
+    end
+}
+
+pub fn DxLines.decode(s: DxLines, bytes: [u8]) -> str {
+    if s.page == 0 || std.bytes.is_ascii(bytes) { return std.text.from_utf8_lossy(bytes) }
+    if s.legacy { return dx_ansi(bytes) }
+    dx_decode_bytes(bytes,s.page)
+}
+
+// A line counts the CR before its LF.
+pub fn DxLines.fits(s: DxLines, input: [u8], start: u64, end: u64) fails { DrawingError } {
+    if s.at-start <= DX_LINE { return }
+    let whole = if end < input.len() && input[end] == '\r' { end+1 } else { end }
+    if lint_units16(s.decode(input[start..whole])) > DX_LINE { fail dx_too_long(s.line) }
+}
+
+pub fn DxLines.code(s: DxLines, raw: [u8]) -> Option<i64> {
+    let key = std.bytes.trim_ascii(raw)
+    if dx_group_number(key) is .Some(n) { return .Some(n) }
+    if std.bytes.is_ascii(raw) { return .None }
+    dx_group_number(def_trim(s.decode(raw)))
+}
+
+/// The next group's code and the ends of its value, or none at the file's end.
+pub fn DxLines.group(mut s: DxLines, input: [u8]) -> Option<(i64,u64,u64)> fails { DrawingError } {
+    if s.at == 0 && s.page == 0 && input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { s.at = 3 }
+    if s.ended || s.at >= input.len() { return .None }
+    let start = s.at
+    let end = s.end(input)
+    s.fits(input,start,end)?
+    let raw = input[start..end]
+    let code = s.code(raw)
+    if s.at >= input.len() {
+        let text = def_trim(s.decode(raw))
+        if text.is_empty() { return .None }
+        let units: u64 = 0
+        let stop: u64 = 0
+        for (i,c) in text.char_indices() {
+            units += if c > 65535 { 2 } else { 1 }
+            if units > 80 { break }
+            stop = i+std.text.scalar_len(text.byte(i))
+        }
+        fail drawing_error("The file ends after group code ${std.json.encode(text[0..stop])}, with no value")
+    }
+    let value = s.at
+    let stop = s.end(input)
+    s.fits(input,value,stop)?
+    let n = code ?? fail drawing_error("Line ${s.line-1} should hold a group code, an integer, and holds something else")
+    .Some((n,value,stop))
+}
+
+priv fn dx_block_reads(kind: str) -> bool { dx_known(kind) }
+
+priv fn dx_space_reads(kind: str) -> bool {
+    match kind {
+        "ATTRIB" | "DIMENSION" | "IMAGE" | "INSERT" | "LARGE_RADIAL_DIMENSION" | "ARC_DIMENSION" |
+        "MTEXT" | "OLE2FRAME" | "PDFUNDERLAY" | "POLYLINE" | "SEQEND" | "TEXT" | "VIEWPORT" => true
+        _ => false
+    }
+}
+
+priv fn dx_object_reads(kind: str) -> bool {
+    match kind {
+        "DICTIONARY" | "FIELD" | "LAYOUT" | "IMAGEDEF" | "PDFDEFINITION" | "DICTIONARYVAR" |
+        "SORTENTSTABLE" | "TABLESTYLE" | "MLEADERSTYLE" | "XRECORD" | "SPATIAL_FILTER" => true
+        _ => false
+    }
+}
+
+pub fn DxLines.keep(s: DxLines, kind: str) -> DxKeep {
+    if s.section == "TABLES" { return if s.indexing { .All } else { .Nothing } }
+    if s.section == "OBJECTS" { return if s.indexing && dx_object_reads(kind) { .All } else { .Nothing } }
+    let blocks = s.section == "BLOCKS"
+    if !blocks && s.section != "ENTITIES" { return .Nothing }
+    if blocks && (kind == "BLOCK" || kind == "ENDBLK") { return .All }
+    if blocks && s.picture { return .Nothing }
+    // The index needs only the tags a multileader's block names.
+    if s.indexing { return if blocks && s.block && kind == "ATTDEF" { .All } else { .Nothing } }
+    if blocks && s.block { return if dx_block_reads(kind) { .All } else { .Visibility } }
+    if s.geometry { return if dx_block_reads(kind) { .All } else { .Census } }
+    if dx_space_reads(kind) { return .All }
+    if kind == "VERTEX" { .Nothing } else { .Census }
+}
+
+priv fn dx_keeps(keep: DxKeep, code: i64) -> bool {
+    match keep {
+        .Nothing => false
+        .Visibility => code == 60
+        .Census => match code { 5 | 6 | 8 | 60 | 62 | 67 | 102 | 330 | 370 | 420 => true, _ => false }
+        .All => true
+    }
+}
+
+priv fn dx_read_variable(name: str) -> bool {
+    match name {
+        "\x24INSUNITS" | "\x24MEASUREMENT" | "\x24LTSCALE" | "\x24PSLTSCALE" | "\x24MSLTSCALE" |
+        "\x24DIMSCALE" | "\x24PDMODE" | "\x24PDSIZE" | "\x24DIMSTYLE" | "\x24TEXTSTYLE" |
+        "\x24CLAYER" | "\x24TILEMODE" | "\x24ACADVER" | "\x24HANDSEED" => true
+        _ => false
+    }
+}
+
+/// The next whole record, whose section is then `held`.
+pub fn DxLines.record(mut s: DxLines, input: [u8]) -> Option<DxRecord> fails { DrawingError } {
+    let r = DxRecord { codes:0 }
+    let open = false
+    let keep = DxKeep.Nothing
+    let table = false
+    loop {
+        let start = s.at
+        let line = s.line
+        let .Some((code,from,to)) = s.group(input)? else { break }
+        if code == 0 {
+            if open {
+                s.at = start
+                s.line = line
+                return .Some(r)
+            }
+            let value = s.decode(input[from..to])
+            if def_trim(value) == "EOF" { s.ended = true }
+            if value == "SECTION" { s.section = "?"; continue }
+            if value == "ENDSEC" || value == "EOF" { s.section = ""; continue }
+            s.held = s.section.clone()
+            r.at = start
+            r.kind = if value == "MLEADER" { "MULTILEADER" } else { move value }
+            open = true
+            keep = s.keep(r.kind)
+            continue
+        }
+        if s.section == "?" {
+            if code == 2 { s.section = def_trim(s.decode(input[from..to])).ascii_upper_str() }
+            continue
+        }
+        if s.section == "HEADER" {
+            if !s.indexing { continue }
+            if code == 9 { s.variable = def_trim(s.decode(input[from..to])).ascii_upper_str() }
+            else if dx_read_variable(s.variable) && !s.header.contains(s.variable) {
+                s.header.insert(s.variable.clone(),s.decode(input[from..to]))
+            }
+            continue
+        }
+        if !open || !dx_keeps(keep,code) { continue }
+        if (code == 310 || code == 311) && r.kind != "OLE2FRAME" { continue }
+        // A table's own groups are read apart from those before them.
+        if table {
+            r.table.push(DxPair { code,value:s.decode(input[from..to]) })
+            continue
+        }
+        if r.kind == "ACAD_TABLE" && code == 100 && std.bytes.eq(std.bytes.trim_ascii(input[from..to]),"AcDbTable") {
+            table = true
+            r.has_table = true
+            continue
+        }
+        if r.groups.len() >= DX_GROUPS { r.over = true; continue }
+        r.codes |= 1u64 << (code & 63).to_u64()
+        // Keep the place of binary xdata in its application's list.
+        r.groups.push(DxPair { code,value:if code == 1004 { "" } else { s.decode(input[from..to]) } })
+    }
+    if open { .Some(r) } else { .None }
+}
+
+/// The version and code page the header states, found before its encoding is known.
+priv fn dx_header_encoding(input: [u8]) -> (Option<str>,Option<str>) fails { DrawingError } {
+    let binary = "AutoCAD Binary DXF"
+    if input.len() >= binary.len() && std.bytes.eq(input[0..binary.len()],binary) {
+        fail drawing_error("This is a binary DXF, which tsdraft does not read. Save it as an ASCII DXF")
+    }
+    let s = DxLines {}
+    let version: Option<str> = .None
+    let page: Option<str> = .None
+    let after = 0i64
+    while s.at < input.len() {
+        let start = s.at
+        let key_end = s.end(input)
+        if s.at-start > DX_HEADER_LINE+1 { fail dx_too_long(s.line) }
+        if s.at >= input.len() { break }
+        let value = s.at
+        let end = s.end(input)
+        if s.at-value > DX_HEADER_LINE+1 { fail dx_too_long(s.line) }
+        let raw = input[start..key_end]
+        let code = dx_group_number(std.bytes.trim_ascii(raw)) ?? (dx_group_number(dx_header_token(raw)) ?? continue)
+        if code != 0 && code != 9 && after == 0 { continue }
+        let token = dx_header_token(input[value..end])
+        if code == 0 && (token == "ENDSEC" || token == "EOF") { break }
+        if after != 0 {
+            if code == after {
+                if code == 1 && version.is_none() { version = .Some(move token) }
+                else if code == 3 && page.is_none() { page = .Some(move token) }
+            }
+            after = 0
+        } else if code == 9 {
+            if token == "\x24ACADVER" { after = 1 }
+            if token == "\x24DWGCODEPAGE" { after = 3 }
+        }
+    }
+    (move version,move page)
+}
