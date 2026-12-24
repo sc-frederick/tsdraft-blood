@@ -23,9 +23,11 @@ tsdraft render plate.blood --pdf --dxf plate.dxf --dwg plate.dwg
 tsdraft dev plate.blood             # live preview in a browser
 ```
 
-**A drawing file is a program and runs with your rights.** Naming one on the
-command line runs it. Only render files you trust. A name inside a drawing, a
-CAD file or an MCP request never runs anything.
+**A drawing file is a program, and naming one runs it.** The compiler refuses one that
+asks for files, the network, other processes, the environment or C code, so it can only draw,
+edit and print. That is a check on the source and not a sandbox around the process: a
+fault in the compiler or its libraries would run with your rights. A name inside a
+drawing, a CAD file or an MCP request never runs anything.
 
 ## Rules
 
