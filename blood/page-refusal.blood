@@ -1,0 +1,412 @@
+// Why a picture is not one the plotter draws. The plotter stops at a problem without naming it.
+// This reads the picture again, once, and words the first problem as toPDF's callers know it.
+namespace tsdraft
+
+priv struct PageDoubt {
+    page: u64
+    names: Vec<str> = []
+    maps: Vec<PageMatrix> = []
+    gradients: std.Set<str> = std.Set.new()
+    clips: std.Set<str> = std.Set.new()
+    rasters: std.Set<str> = std.Set.new()
+    clip: Option<str> = .None
+    gradient: Option<str> = .None
+    gradient_tag: str = ""
+    stops: Vec<f64> = []
+    text: bool = false
+    paper: bool = false
+    ended: bool = false
+}
+
+priv const PAGE_ELEMENTS: [str; 17] = ["svg","g","clipPath","rect","line","polyline","polygon","circle","ellipse","path","text","defs","image",
+    "use","linearGradient","radialGradient","stop"]
+priv const PAGE_ATTRIBUTES: [str; 42] = ["xmlns","viewBox","transform","fill","stroke","stroke-width","stroke-linecap","stroke-linejoin",
+    "visibility","clip-path","id","x","y","width","height","x1","y1","x2","y2","points","cx","cy","r","rx","ry","d","font-size","font-family",
+    "textLength","lengthAdjust","xml:space","font-weight","href","opacity","preserveAspectRatio","clip-rule","fill-rule","gradientUnits",
+    "gradientTransform","spreadMethod","offset","stop-color"]
+
+priv fn page_doubt(what: str, place: str) -> DrawingError {
+    drawing_error("svgToPDF draws only what toSVG draws of a layout, and not $what, in $place")
+}
+
+priv fn PageDoubt.where(d: PageDoubt, tag: str) -> str { "the element <$tag> of picture ${d.page}" }
+
+priv fn page_numeral(text: str) -> Option<f64> {
+    let value = page_number(std.bytes.of_str(text)) catch { PageError {} => { return .None } }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+// The numbers of a list apart by spaces, and by commas where SVG allows them.
+priv fn page_numerals(text: str, commas: bool = false) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for word in page_words(text,commas) { out.push(page_numeral(word) ?? return .None) }
+    .Some(move out)
+}
+
+priv fn page_words(text: str, commas: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: Option<u64> = .None
+    for i in 0..text.len()+1 {
+        let gap = i == text.len() || std.bytes.is_space(text.byte(i)) || commas && text.byte(i) == ','
+        if gap {
+            if from is .Some(start) { out.push(text[start..i].clone()); from = .None }
+        } else if from.is_none() { from = .Some(i) }
+    }
+    move out
+}
+
+priv struct PageFields {
+    names: Vec<str> = []
+    values: Map<str,str> = Map.new()
+}
+
+priv fn PageFields.get(f: PageFields, name: str) -> Option<str> { f.values.get_cloned(name) }
+priv fn PageFields.quoted(f: PageFields, name: str) -> str {
+    if f.get(name) is .Some(v) { std.json.encode(v) } else { "undefined" }
+}
+priv fn PageFields.other(f: PageFields, allowed: [str]) -> Option<str> {
+    for name in f.names { if !lint_has(allowed,name) { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn PageDoubt.number(d: PageDoubt, f: PageFields, tag: str, name: str) -> f64 fails { DrawingError } {
+    page_numeral(f.get(name) ?? "") ?? { fail page_doubt("the $name ${f.quoted(name)}",d.where(tag)) }
+}
+
+priv fn page_unescape(raw: [u8], place: str) -> str fails { DrawingError } {
+    page_str(raw) catch { PageError {} => { fail page_doubt("an & that is not one toSVG writes",place) } }
+}
+
+priv fn page_fits(value: f64) fails { DrawingError } {
+    if !(value.abs() < 1000000000000000.0) {
+        fail drawing_error("svgToPDF cannot write ${model_number(value)}: a page holds numbers under 10^15")
+    }
+}
+
+priv fn page_fits_at(m: PageMatrix, x: f64, y: f64) fails { DrawingError } {
+    let p = page_apply(m,x,y)
+    page_fits(p.x)?
+    page_fits(p.y)?
+}
+
+/// The refusal of a picture the plotter stopped at. Empty when the picture itself reads well.
+priv fn page_refusal(data: [u8], page: u64) -> str {
+    let d = PageDoubt { page }
+    page_walk(data,mut d) catch { DrawingError { message, .. } => { return message } }
+    ""
+}
+
+priv fn page_walk(data: [u8], mut d: PageDoubt) fails { DrawingError } {
+    let at: u64 = 0
+    let picture = "picture ${d.page}"
+    while at < data.len() {
+        if data[at] != '<' {
+            let end = std.bytes.find_byte(data,at,data.len(),'<')
+            if d.text { let _ = page_unescape(data[at..end],picture)? }
+            else {
+                for i in at..end { if !std.bytes.is_space(data[i]) { fail page_doubt("text outside a text element",picture) } }
+            }
+            at = end
+            continue
+        }
+        let start = at
+        let unread = "what it reads at character ${std.utf16.utf8_to_utf16(std.text.from_utf8_slice(data[0..start]) ?? "").len()}"
+        at += 1
+        let closing = at < data.len() && data[at] == '/'
+        if closing { at += 1 }
+        let from = at
+        while at < data.len() && svg_name(data[at]) { at += 1 }
+        let tag = (std.text.from_utf8_slice(data[from..at]) ?? "").clone()
+        if tag.is_empty() || !std.text.is_ascii_alpha(tag.byte(0)) { fail page_doubt(unread,picture) }
+        let spans: Vec<(str,u64,u64)> = []
+        loop {
+            let before = at
+            while at < data.len() && std.bytes.is_space(data[at]) { at += 1 }
+            let key = at
+            while at < data.len() && svg_name(data[at]) { at += 1 }
+            if at == key { break }
+            if before == key || at+2 > data.len() || data[at] != '=' || data[at+1] != '"' { fail page_doubt(unread,picture) }
+            let end = std.bytes.find_byte(data,at+2,data.len(),'"')
+            if end == data.len() { fail page_doubt(unread,picture) }
+            spans.push(((std.text.from_utf8_slice(data[key..at]) ?? "").clone(),at+2,end))
+            at = end+1
+        }
+        let single = at < data.len() && data[at] == '/'
+        if single { at += 1 }
+        if at >= data.len() || data[at] != '>' { fail page_doubt(unread,picture) }
+        at += 1
+        page_judge(data,tag,closing,single,spans,mut d)?
+    }
+    if !d.paper || !d.maps.is_empty() || d.text || d.clip.is_some() || d.gradient.is_some() {
+        fail page_doubt("a picture that ends before its last element closes",picture)
+    }
+}
+
+priv fn page_judge(data: [u8], tag: str, closing: bool, single: bool, spans: [(str,u64,u64)], mut d: PageDoubt) fails { DrawingError } {
+    let picture = "picture ${d.page}"
+    if !lint_has(PAGE_ELEMENTS,tag) { fail page_doubt("the element <$tag>",picture) }
+    let last = d.names.len() > 0 && d.names[d.names.len()-1] == tag
+    let ends = if tag == "text" { d.text } else if d.text { false }
+        else if tag == "clipPath" { d.clip.is_some() }
+        else if tag == "linearGradient" || tag == "radialGradient" { d.gradient.is_some() && d.gradient_tag == tag }
+        else { d.clip.is_none() && d.gradient.is_none() && last }
+    if d.ended || closing && (!ends || spans.len() > 0) || !closing && d.text {
+        fail page_doubt("<${if closing { "/" } else { "" }}$tag> where it is",picture)
+    }
+    let place = d.where(tag)
+    if closing {
+        if tag == "text" { d.text = false }
+        else if tag == "clipPath" { d.clip = .None }
+        else if d.gradient is .Some(id) {
+            let n = d.stops.len()
+            let sound = n >= 2 && d.stops[0] == 0.0 && d.stops[n-1] == 1000000000.0
+            for i in 1..n { if !(d.stops[i] > d.stops[i-1]) { sound = false } }
+            if !sound { fail page_doubt("the stops of the gradient ${std.json.encode(id)}",place) }
+            let _ = d.gradients.insert(id.clone())
+            d.gradient = .None
+        } else {
+            let _ = d.names.pop() ?? ""
+            if tag != "defs" {
+                let _ = d.maps.pop() ?? PageMatrix {}
+                d.ended = d.names.is_empty()
+            }
+        }
+        return
+    }
+    let f = PageFields {}
+    for (name,from,end) in spans {
+        if !lint_has(PAGE_ATTRIBUTES,name) && !name.starts_with("data-") { fail page_doubt("the attribute $name",place) }
+        if !f.values.contains(name) { f.names.push(name.clone()) }
+        let value = page_unescape(data[from..end],place)?
+        f.values.insert(name.clone(),value)
+    }
+    if f.get("opacity").is_some() && tag != "g" { fail page_doubt("the opacity of <$tag>",place) }
+    if tag == "svg" { page_judge_root(f,single,mut d)?; return }
+    if d.maps.is_empty() { fail page_doubt("<$tag> outside the picture",picture) }
+    let inside = false
+    for name in d.names { if name == "defs" { inside = true } }
+    if tag == "defs" {
+        if inside || d.clip.is_some() || f.names.len() > 0 { fail page_doubt("<defs> where it is",place) }
+        if !single { d.names.push("defs") }
+        return
+    }
+    if inside { page_judge_definition(f,tag,single,mut d)?; return }
+    if d.clip is .Some(id) {
+        if tag == "path" {
+            if f.other(["d","clip-rule"]) is .Some(name) { fail page_doubt("the attribute $name of a clip",place) }
+            if f.get("clip-rule") is .Some(rule) { if rule != "evenodd" { fail page_doubt("the clip-rule $rule",place) } }
+            page_judge_path(f.get("d") ?? "",place,.None)?
+        } else {
+            if tag != "rect" { fail page_doubt("<$tag> in a clip path",place) }
+            if f.other(["x","y","width","height"]) is .Some(name) { fail page_doubt("the attribute $name of a clip",place) }
+            for name in ["x","y","width","height"] { let _ = d.number(f,tag,name)? }
+        }
+        let _ = d.clips.insert(id.clone())
+        return
+    }
+    if tag == "clipPath" {
+        let id = f.get("id") ?? { fail page_doubt("a clip path with no id",place) }
+        if f.other(["id"]) is .Some(name) { fail page_doubt("the attribute $name of a clip path",place) }
+        if !single { d.clip = .Some(id) }
+        return
+    }
+    page_judge_shape(f,tag,single,mut d)?
+}
+
+priv fn page_judge_root(f: PageFields, single: bool, mut d: PageDoubt) fails { DrawingError } {
+    let picture = "picture ${d.page}"
+    let format = f.get("data-picture")
+    if (format ?? "") != "3" {
+        let given = if format is .Some(v) { std.json.encode(v) } else { "null" }
+        fail page_doubt("a picture of format $given, where this copy of tsdraft reads format 3",picture)
+    }
+    let box = page_numerals(f.get("viewBox") ?? "") ?? []
+    let paper = f.get("data-paper")
+    if paper is .Some(name) && f.get("data-layout") is .Some(layout) {
+        if name.is_empty() && box.len() == 4 && box[2] == 0.0 && box[3] == 0.0 {
+            fail drawing_error("Layout ${std.json.encode(layout)} has no page setup. Choose a paper size for that layout before plotting")
+        }
+    }
+    let info: Option<CadPaper> = .None
+    if paper is .Some(name) && (try cad_paper(name)) is .Ok(known) { info = .Some(known) }
+    let units = f.get("data-paper-units") ?? (if info is .Some(i) { if i.inches { "in" } else { "mm" } } else { "" })
+    let rotation = f.get("data-medium-rotation") ?? (if info is .Some(i) { if i.rotated { "1" } else { "0" } } else { "" })
+    if !d.maps.is_empty() || d.paper || f.get("data-layout").is_none() || paper.is_none() || units != "in" && units != "mm" ||
+        rotation != "0" && rotation != "1" || box.len() != 4 || !(box[2] > 0.0 && box[3] > 0.0) {
+        fail page_doubt("a picture that is not one of a layout",picture)
+    }
+    let k = if units == "in" { 72.0 } else { 72.0/25.4 }
+    for side in [box[2]*k,box[3]*k] {
+        page_fits(side)?
+        let points = (side*1000.0).round()
+        if points < 3000.0 || points > 14400000.0 { fail page_doubt("a page with a width or height outside 3 to 14,400 points",picture) }
+    }
+    d.paper = true
+    if single { d.ended = true; return }
+    let flat = PageMatrix { a:k,d:-k,x:-box[0]*k,y:(box[1]+box[3])*k }
+    d.maps.push(if rotation == "1" { page_compose(PageMatrix { a:0.0,b:-1.0,c:1.0,d:0.0,y:box[2]*k },flat) } else { flat })
+    d.names.push("svg")
+}
+
+priv fn page_hex(text: str, lower: bool) -> bool {
+    if text.len() != 7 || text.byte(0) != '#' { return false }
+    for i in 1..7u64 {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || !lower && c >= 'A' && c <= 'F') { return false }
+    }
+    true
+}
+
+priv fn page_judge_definition(f: PageFields, tag: str, single: bool, mut d: PageDoubt) fails { DrawingError } {
+    let place = d.where(tag)
+    if d.gradient.is_some() {
+        if tag != "stop" || !single || d.stops.len() == 33 { fail page_doubt("<$tag> in a gradient",place) }
+        if f.other(["offset","stop-color"]) is .Some(name) { fail page_doubt("the attribute $name of a stop",place) }
+        if !page_hex(f.get("stop-color") ?? "",true) { fail page_doubt("the stop-color ${f.quoted("stop-color")}",place) }
+        // The bounds of the function that draws it have nine decimals.
+        d.stops.push((d.number(f,tag,"offset")?*1000000000.0).round())
+        return
+    }
+    if tag == "linearGradient" || tag == "radialGradient" {
+        let wanted: Vec<(str,str)> = if tag == "linearGradient" { [("x1","0"),("y1","0"),("x2","1"),("y2","0")] } else { [("cx","0"),("cy","0"),("r","1")] }
+        wanted.push(("gradientUnits","userSpaceOnUse"))
+        wanted.push(("spreadMethod","pad"))
+        let transform = f.get("gradientTransform") ?? ""
+        let inner = transform.starts_with("matrix(") && transform.ends_with(")") && !transform[7..transform.len()-1].contains(")") &&
+            !transform[7..transform.len()-1].contains("(")
+        let id = f.get("id") ?? ""
+        let sound = !single && f.get("id").is_some() && inner && !d.gradients.contains(id) && f.names.len() == wanted.len()+2
+        for (name,value) in wanted { if (f.get(name) ?? "") != value { sound = false } }
+        if !sound { fail page_doubt("a gradient that is not one of gradientPicture's",place) }
+        let _ = page_judge_transform(transform,place)?
+        d.gradient = .Some(id)
+        d.gradient_tag = tag.clone()
+        d.stops = []
+        return
+    }
+    let id = f.get("id")
+    if tag != "image" || !single || id.is_none() { fail page_doubt("<$tag> in the definitions",place) }
+    let href = f.get("href") ?? ""
+    let kind = href.starts_with("data:image/png;base64,") || href.starts_with("data:image/jpeg;base64,")
+    if !kind || (f.get("width") ?? "") != "1" || (f.get("height") ?? "") != "1" || (f.get("preserveAspectRatio") ?? "") != "none" {
+        fail page_doubt("an image that is not a PNG or a JPEG of the unit square",place)
+    }
+    let _ = d.rasters.insert(id ?? "")
+}
+
+priv fn page_judge_transform(text: str, place: str) -> PageMatrix fails { DrawingError } {
+    page_transform(std.bytes.of_str(text)) catch { PageError {} => {
+        // One function of a list is named by itself. A list that is none is given whole.
+        let raw = text.trim()
+        let open = std.text.find(raw,"(") ?? 0
+        let one = open > 0 && raw.ends_with(")") && !raw[0..raw.len()-1].contains(")") && !raw[open+1..raw.len()-1].trim().is_empty()
+        fail page_doubt("the transform ${if one { raw.clone() } else { std.json.encode(text) }}",place)
+    } }
+}
+
+// Each command of a path, with its points where `m` puts them on the page.
+priv fn page_judge_path(text: str, place: str, m: Option<PageMatrix>) fails { DrawingError } {
+    let words = page_words(text,true)
+    let i: u64 = 0
+    while i < words.len() || words.is_empty() {
+        let command = if words.is_empty() { "" } else { words[i].clone() }
+        i += 1
+        let count: u64 = match command { "M" | "L" => 2, "Z" => 0, "C" => 6, "A" => 7, _ => { fail page_doubt("the path command ${std.json.encode(command)}",place) } }
+        if i+count > words.len() { fail page_doubt("the path $text",place) }
+        let values: Vec<f64> = []
+        for word in words[i..i+count] { values.push(page_numeral(word) ?? { fail page_doubt("the path $text",place) }) }
+        i += count
+        if m is .Some(map) && count > 0 { page_fits_at(map,values[count-2],values[count-1])? }
+    }
+}
+
+priv fn page_judge_color(value: Option<str>, place: str) fails { DrawingError } {
+    let .Some(color) = value else { return }
+    if color != "none" && color != "currentColor" && !page_hex(color,false) { fail page_doubt("the color ${std.json.encode(color)}",place) }
+}
+
+priv fn page_judge_shape(f: PageFields, tag: str, single: bool, mut d: PageDoubt) fails { DrawingError } {
+    let place = d.where(tag)
+    let m = d.maps[d.maps.len()-1]
+    if f.get("transform") is .Some(text) { m = page_compose(m,page_judge_transform(text,place)?) }
+    let width: f64 = 0.0
+    if f.get("stroke-width").is_some() {
+        width = d.number(f,tag,"stroke-width")?
+        if width < 0.0 { fail page_doubt("the stroke-width ${f.get("stroke-width") ?? ""}",place) }
+    }
+    if tag == "g" {
+        if single { return }
+        let clip = f.get("clip-path")
+        if clip.is_some() && f.get("opacity").is_some() { fail page_doubt("a group with both a clip and an opacity",place) }
+        if clip is .Some(text) {
+            let id = if text.starts_with("url(#") && text.ends_with(")") { text[5..text.len()-1].clone() } else { "" }
+            if !d.clips.contains(id) { fail page_doubt("the clip ${std.json.encode(text)}",place) }
+        }
+        if f.get("opacity") is .Some(text) {
+            if !page_opacity(std.bytes.of_str(text)) { fail page_doubt("the opacity ${std.json.encode(text)}",place) }
+        }
+        d.maps.push(m)
+        d.names.push("g")
+        return
+    }
+    if tag == "text" { if !single { d.text = true }; return }
+    if !single { fail page_doubt("<$tag> with something inside it",place) }
+    if tag == "use" {
+        let href = f.get("href") ?? ""
+        if !href.starts_with("#") || !d.rasters.contains(href[1..href.len()]) { fail page_doubt("the use of ${f.quoted("href")}",place) }
+        let placed = page_compose(m,PageMatrix { d: -1.0,y: 1.0 })
+        for value in [placed.a,placed.b,placed.c,placed.d,placed.x,placed.y] { page_fits(value)? }
+        return
+    }
+    if f.get("data-link").is_some() {
+        if tag != "rect" || (f.get("visibility") ?? "") != "hidden" || d.names.len() != 2 {
+            fail page_doubt("a link that is not a hidden rectangle of the sheet",place)
+        }
+        for name in ["x","y"] { let _ = d.number(f,tag,name)? }
+        let w = d.number(f,tag,"width")?
+        let h = d.number(f,tag,"height")?
+        if !(w > 0.0 && h > 0.0) { fail page_doubt("a link of width ${model_number(w)} and height ${model_number(h)}",place) }
+        if f.get("data-link-view") is .Some(text) {
+            let v = page_numerals(text) ?? []
+            if v.len() != 4 || !(v[0] < v[2] && v[1] < v[3]) { fail page_doubt("the data-link-view ${std.json.encode(text)}",place) }
+        }
+        return
+    }
+    if (f.get("visibility") ?? "") == "hidden" || f.get("data-paper-sheet").is_some() { return }
+    let fill = f.get("fill") ?? ""
+    let rule = f.get("fill-rule")
+    let shade = fill.starts_with("url(#") && fill.ends_with(")") && fill.len() > 6 && !fill[5..fill.len()-1].contains(")")
+    if shade {
+        if tag != "path" || !d.gradients.contains(fill[5..fill.len()-1]) || (f.get("stroke") ?? "") != "none" {
+            fail page_doubt("the fill ${std.json.encode(fill)}",place)
+        }
+    } else {
+        page_judge_color(f.get("stroke"),place)?
+        page_judge_color(f.get("fill"),place)?
+    }
+    if rule is .Some(text) { if text != "evenodd" { fail page_doubt("the fill rule ${std.json.encode(text)}",place) } }
+    match tag {
+        "path" => { page_judge_path(f.get("d") ?? "",place,.Some(m))? }
+        "polyline" | "polygon" => {
+            let list = page_numerals(f.get("points") ?? "",true) ?? [0.0]
+            if list.len()%2 != 0 { fail page_doubt("the points ${std.json.encode(f.get("points") ?? "")}",place) }
+            for i in 0..list.len()/2 { page_fits_at(m,list[2*i],list[2*i+1])? }
+        }
+        "line" => {
+            page_fits_at(m,d.number(f,tag,"x1")?,d.number(f,tag,"y1")?)?
+            page_fits_at(m,d.number(f,tag,"x2")?,d.number(f,tag,"y2")?)?
+        }
+        "rect" => {
+            let (x,y) = (d.number(f,tag,"x")?,d.number(f,tag,"y")?)
+            let (w,h) = (d.number(f,tag,"width")?,d.number(f,tag,"height")?)
+            page_fits_at(m,x,y)?
+            page_fits_at(m,x+w,y+h)?
+        }
+        "circle" | "ellipse" => {
+            let (x,y) = (d.number(f,tag,"cx")?,d.number(f,tag,"cy")?)
+            let r = d.number(f,tag,if tag == "circle" { "r" } else { "rx" })?
+            page_fits_at(m,x+r,y)?
+        }
+        _ => { fail page_doubt("<$tag> as a shape",place) }
+    }
+}
