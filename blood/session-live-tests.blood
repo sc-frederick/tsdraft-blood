@@ -1,0 +1,338 @@
+// The background session with a built command: that it is only ever quicker,
+// never wrong, and that it leaves nothing running.
+//
+//   blood build tsdraft.session_live.main --dev -o dist/session-live-check
+//   dist/session-live-check dist/tsdraft
+namespace tsdraft
+
+priv struct Sess {
+    dir: str
+    exe: str
+    cache: str
+    env: Vec<str>
+    /// Extra settings for the next runs.
+    extra: Vec<str> = []
+}
+
+priv const SESS_PLAN: str = """
+    // include lib/border.blood
+
+    pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+        let d = create_drawing()
+        d.rect((0.0, 0.0), 8.0, 4.0)
+        d.line((5.0, 5.0), (5.0, 5.0), id: "stub")
+        border(mut d)
+        d
+    }
+    """
+
+priv const SESS_BORDER: str = "pub fn border(mut d: DrawingBuilder) { d.rect((-1.0, -1.0), 10.0, 6.0) }\n"
+
+priv const SESS_JSON: str = "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"entities\":[{\"kind\":\"line\",\"layer\":\"0\",\"from\":[0,0],\"to\":[4,0]}]}"
+
+priv fn sess_new(exe: str, dir: str) -> Sess needs { std.sys.Fs,std.sys.Process,std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    std.sys.Fs.make_dir_all("$dir/lib")?
+    let _ = std.sys.Fs.copy_file(exe,"$dir/bin/tsdraft")?
+    let _ = sess_sh("chmod 755 \"$$0\"","$dir/bin/tsdraft")
+    std.sys.Fs.write_atomic("$dir/lib/border.blood",SESS_BORDER)?
+    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}","HOME=$dir/home","TSDRAFT_CACHE=$dir/cache",
+        "TSDRAFT_BLOOD=${std.sys.Env.var("TSDRAFT_BLOOD") ?? "blood"}","TSDRAFT_LIBRARY=${std.sys.Fs.resolve(".")?}"]
+    Sess { dir:dir.clone(),exe:"$dir/bin/tsdraft",cache:"$dir/cache",env:move env }
+}
+
+// A shell script's output, or none if it failed.
+priv fn sess_sh(script: str, arg: str) -> Option<str> needs { std.sys.Process } {
+    let ran = std.sys.run_bytes(sess_shell(script,arg),1048576) ?? return .None
+    if ran.status is std.sys.Exit.Code { code:0 } { .Some(std.text.from_utf8_lossy(ran.stdout)) } else { .None }
+}
+
+priv fn sess_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return ""
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn sess_shell(script: str, arg: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",script.clone(),arg.clone()]
+    cmd
+}
+
+priv fn Sess.save(s: Sess, width: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("${s.dir}/plan.blood",SESS_PLAN.replace("8.0",width))?
+}
+
+priv fn Sess.start(s: Sess, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(s.exe)
+    cmd.args = args.clone()
+    cmd.cwd = s.dir.clone()
+    cmd.timeout_ns = 100000000000
+    let env = s.env.clone()
+    for item in s.extra { env.push(item.clone()) }
+    cmd.env = .Some(move env)
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stdin = .Null
+    pipes.stderr = .Null
+    std.sys.spawn_io(cmd,pipes)?
+}
+
+priv fn sess_end(move child: std.sys.IoChild) -> (str,bool) needs { std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while (child.read_stdout_within(mut bytes,100000000000) catch { e => { child.abort(); fail e } }) > 0 {}
+    let exit = child.wait()?
+    (std.text.from_utf8_lossy(bytes.view_of()),exit is std.sys.Exit.Code { code:0 })
+}
+
+priv fn Sess.run(s: Sess, args: Vec<str>) -> (str,bool) needs { std.sys.Process,std.sys.Clock } fails { std.sys.IoError } { sess_end(s.start(args)?)? }
+
+// Render, and say what is wrong unless the picture has this width.
+priv fn Sess.draws(s: Sess, width: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let (text,ok) = s.run(["render","plan.blood","--pngs","0"])?
+    if !ok { return "Not drawn: $text" }
+    let svg = sess_file("${s.dir}/out/plan.svg")
+    if svg.contains("0,0 $width,0 ") { "" } else { "An old answer: $width isn't in the picture" }
+}
+
+// The processes of this test: a session, or a compiler with this cache.
+priv fn Sess.running(s: Sess, session: bool) -> Vec<u32> needs { std.sys.Fs } {
+    let out: Vec<u32> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? continue
+        let raw = std.sys.Fs.read("/proc/$pid/cmdline") ?? continue
+        let words = std.text.from_utf8_lossy(raw)
+        let mine = if session { words.contains(s.exe) && words.contains("session\x00run") } else { words.contains(s.cache) && !words.contains("session\x00run") }
+        if mine { out.push(pid.to_u32()) }
+    }
+    move out
+}
+
+priv fn Sess.settles(s: Sess, session: bool, count: u64, seconds: u64 = 20) -> bool needs { std.sys.Fs,std.sys.Clock } {
+    for _ in 0..seconds*50 {
+        if s.running(session).len() == count { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn Sess.says(s: Sess, state: str) -> bool needs { std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..600 {
+        let (text,_) = s.run(["session"])?
+        if text.contains("${s.dir}/plan.blood  ($state)") { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn Sess.kill(s: Sess) needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    for pid in s.running(true) { let _ = sess_sh("kill -9 $pid","") }
+}
+
+// Each gives what went wrong, or nothing.
+priv fn sess_ready(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    s.save("8.125")?
+    let first = s.draws("8.125")?
+    if !first.is_empty() { return first }
+    if !s.settles(true,1) { return "${s.running(true).len()} sessions after the first render" }
+    if !s.says("compiled")? { return "The session doesn't list the drawing" }
+    s.save("8.25")?
+    std.sys.Clock.sleep(std.time.millis(200))
+    if !s.says("compiled")? { return "A save wasn't compiled" }
+    let (json,_) = s.run(["render","plan.blood","--pngs","0","--json"])?
+    let compile = cad_answer(json)?.num("timings.compile")?
+    let svg = sess_file("${s.dir}/out/plan.svg")
+    if !svg.contains("0,0 8.25,0 ") { return "An old answer" }
+    if compile > 150.0 { return "The program wasn't ready: $compile ms" }
+    if s.running(true).len() == 1 { "" } else { "A second session" }
+}
+
+priv fn sess_during(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    for i in 0..4 {
+        s.save("7.${i+1}25")?
+        std.sys.Clock.sleep(std.time.millis((90+i*110).to_i64()))
+        s.save("6.${i+1}25")?
+        let why = s.draws("6.${i+1}25")?
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+priv fn sess_both(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    s.save("5.125")?
+    let a = s.start(["render","plan.blood","--pngs","0","--out","one"])?
+    let b = s.start(["render","plan.blood","--pngs","0","--out","two"]) catch { e => { a.abort(); fail e } }
+    let one = try sess_end(move a)
+    let two = try sess_end(move b)
+    let (_,first) = one?
+    let (_,second) = two?
+    if !first || !second { return "One of them failed" }
+    for name in ["one","two"] { if !sess_file("${s.dir}/$name/plan.svg").contains("0,0 5.125,0 ") { return "$name has an old picture" } }
+    ""
+}
+
+priv fn sess_mended(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    s.save("4")?
+    if !s.says("does not compile")? { return "The session didn't try it" }
+    let (text,ok) = s.run(["render","plan.blood","--pngs","0"])?
+    if ok || !text.starts_with("plan.blood: not built, 1 problem\n  plan.blood:5:") { return "Told: $text" }
+    s.save("4.125")?
+    s.draws("4.125")?
+}
+
+priv fn sess_missing(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let lib = "${s.dir}/lib/border.blood"
+    std.sys.Fs.rename(lib,"${s.dir}/lib/edge.blood")?
+    let (text,ok) = s.run(["render","plan.blood","--pngs","0"])?
+    if ok || !text.contains("border.blood") { return "With no include: $text" }
+    std.sys.Fs.write_atomic(lib,SESS_BORDER.replace("10.0","11.0"))?
+    let why = s.draws("4.125")?
+    if !why.is_empty() { return why }
+    if !sess_file("${s.dir}/out/plan.svg").contains("10,-1 ") { return "The old include was drawn" }
+    std.sys.Fs.remove("${s.dir}/plan.blood")?
+    std.sys.Clock.sleep(std.time.millis(200))
+    let (_,gone) = s.run(["render","plan.blood","--pngs","0"])?
+    if gone { return "A deleted drawing was drawn" }
+    if s.running(true).len() != 1 { return "The session ended with the file" }
+    s.save("4.25")?
+    s.draws("4.25")?
+}
+
+priv fn sess_killed(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    for i in 0..6 {
+        s.save("3.${i+1}25")?
+        std.sys.Clock.sleep(std.time.millis((i*97).to_i64()))
+        s.kill()?
+        let why = s.draws("3.${i+1}25")?
+        if !why.is_empty() { return why }
+    }
+    // Killed while it compiles, it leaves a compiler that the next render waits for.
+    if !s.settles(true,1) { return "No session after the last render" }
+    s.save("3.75")?
+    std.sys.Clock.sleep(std.time.millis(150))
+    s.kill()?
+    let why = s.draws("3.75")?
+    if !why.is_empty() { return why }
+    if !s.says("compiled")? { return "The session didn't come back" }
+    if s.settles(false,0) { "" } else { "A compiler was left behind" }
+}
+
+priv fn sess_replaced(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    if !s.settles(true,1) { return "No session" }
+    let old = s.running(true)[0]
+    let next = "${s.exe}.new"
+    let _ = std.sys.Fs.copy_file(s.exe,next)?
+    let _ = sess_sh("chmod 755 \"$$0\"",next)
+    std.sys.Fs.rename(next,s.exe)?
+    for _ in 0..500 { if !(std.sys.Fs.exists("/proc/$old")?) { break }; std.sys.Clock.sleep(std.time.millis(20)) } else { return "It runs on from a command that was replaced" }
+    s.save("2.125")?
+    let why = s.draws("2.125")?
+    if !why.is_empty() { return why }
+    if s.settles(true,1) { "" } else { "The new command started none" }
+}
+
+priv fn sess_ends(mut s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let (_,stopped) = s.run(["session","stop"])?
+    if !stopped || s.running(true).len() != 0 { return "It didn't stop when told to" }
+    s.extra = ["TSDRAFT_SESSION=off".clone()]
+    let off = s.draws("2.125")?
+    if !off.is_empty() { return off }
+    std.sys.Clock.sleep(std.time.millis(300))
+    if s.running(true).len() != 0 { return "It started though it is off" }
+    s.extra = ["TSDRAFT_SESSION_IDLE_MS=2000".clone()]
+    let why = s.draws("2.125")?
+    if !why.is_empty() { return why }
+    if !s.settles(true,1,2) { return "It didn't start" }
+    let gone = s.settles(true,0,10)
+    s.extra = []
+    if !gone { return "It didn't end when idle" }
+    if s.settles(false,0) { "" } else { "It left something running" }
+}
+
+// What the second record of a small drawing holds was once lost, depending on timing.
+priv fn sess_lines(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    for i in 0..12 {
+        let (json,_) = s.run(["render","plan.blood","--pngs","0","--json"])?
+        if (cad_answer(json)?.num("diagnostics.0.call.line") ?? 0.0) != 6.0 { return "Render $i didn't name the line" }
+    }
+    ""
+}
+
+// A real second user, from the ids a system lets a user hand out. "skip" where it doesn't.
+priv fn sess_other(s: Sess) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let probe = sess_sh("unshare -U --map-auto --map-root-user setpriv --reuid=1 --regid=1 --clear-groups id -u","") ?? return "skip"
+    if probe.trim() != "1" { return "skip" }
+    // Their command, library and cache are the same paths, open to both.
+    let place = "/tmp/tsdraft-both-${std.sys.Clock.now()}"
+    let lib = "$place/library"
+    std.sys.Fs.make_dir_all(lib)?
+    let script = """
+        exec 2> "$place/why.txt"
+        set -e
+        chmod 777 "$place"
+        cp "${s.exe}" "$place/tsdraft"
+        cp package.blood package.lock builder.blood "$lib/"
+        printf 'pub fn drawing() -> DrawingBuilder { create_drawing() }' > "$place/plan.blood"
+        cat "$$0" > "$place/plan.json"
+        chmod -R a+rX "$lib" "$place/tsdraft" "$place/plan.blood" "$place/plan.json"
+        mkdir -m 1777 "$place/cache"
+        export HOME="$place/home" TSDRAFT_CACHE="$place/cache" TSDRAFT_BLOOD=/bin/true TSDRAFT_LIBRARY="$lib"
+        cd "$place"
+        ./tsdraft render plan.json --out one --pngs 0 > first.txt
+        ./tsdraft render plan.blood --out one --pngs 0 > mine.txt || true
+        ls -ld cache/last-1 cache/programs-2 | cut -c1-10 > modes.txt
+        them() { unshare -U --map-auto --map-root-user setpriv --reuid=1 --regid=1 --clear-groups "$$@"; }
+        mkdir -m 777 two
+        them ./tsdraft render plan.json --out two --pngs 0 > theirs.txt || echo "failed $$?" >> theirs.txt
+        them ./tsdraft render plan.blood --out two --pngs 0 > theirs2.txt 2>&1 || true
+        them ./tsdraft session > theirs3.txt 2>&1 || true
+        """
+    let given = "$place-plan.json"
+    std.sys.Fs.write_atomic(given,SESS_JSON)?
+    let ran = sess_sh(script,given)
+    std.sys.Fs.remove_tree(given)?
+    let stopped = sess_file("$place/why.txt")
+    let modes = sess_file("$place/modes.txt")
+    let theirs = sess_file("$place/theirs.txt")
+    let compile = sess_file("$place/theirs2.txt")
+    let session = sess_file("$place/theirs3.txt")
+    std.sys.Fs.remove_tree(place)?
+    if ran.is_none() { return "The setup failed: $stopped" }
+    if modes != "drwx------\ndrwx------\n" { return "Others can open the cache: $modes" }
+    if !theirs.contains("drawn in") || theirs.contains("last render") { return "Their render: $theirs" }
+    if !compile.contains("must be a folder that only you can open") { return "Their program: $compile" }
+    if session.contains("No session is running") { "" } else { "Their session: $session" }
+}
+
+pub fn session_live_check(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
+    if args.len() != 1 { std.sys.Stdio.eprintln("Give the built command"); return 64 }
+    sess_all(args[0]) catch {
+        std.sys.IoError { kind,path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+    }
+}
+
+priv fn sess_all(command: str) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("tsdraft-session")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let s = sess_new(std.sys.Fs.resolve(command)?,std.sys.Fs.resolve(tmp.path())?)?
+    let failed = 0u8
+    let names = ["one session starts, and the next program is ready","a save during a compile is what gets drawn",
+        "two renders at once are both right","a compile error is told, and its fix is drawn",
+        "a renamed include and a deleted drawing are never drawn from old text","a killed session costs time and nothing else",
+        "a session ends when its command is replaced","it stops when told, stays off when off and ends when idle",
+        "every render names the line of a warning","another user gets none of this user's cache or session"]
+    for i in 0..names.len() {
+        let why = try {
+            match i {
+                0 => sess_ready(s)?, 1 => sess_during(s)?, 2 => sess_both(s)?, 3 => sess_mended(s)?, 4 => sess_missing(s)?,
+                5 => sess_killed(s)?, 6 => sess_replaced(s)?, 7 => sess_ends(mut s)?, 8 => sess_lines(s)?, _ => sess_other(s)?,
+            }
+        } catch {
+            DrawingError { message } => message
+            std.sys.IoError { kind,path } => "$path: ${kind.message()}"
+        }
+        if !why.is_empty() && why != "skip" { failed = 1 }
+        std.sys.Stdio.eprintln(if why.is_empty() { "ok ${names[i]}" } else if why == "skip" { "SKIPPED ${names[i]}: this system gives out no second user" } else { "FAILED ${names[i]}: $why" })
+    }
+    let _ = s.run(["session","stop"])?
+    if !s.settles(true,0) || !s.settles(false,0) { failed = 1; std.sys.Stdio.eprintln("FAILED Something is still running") }
+    failed
+}

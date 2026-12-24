@@ -39,6 +39,7 @@ const helpers = {
   "edit-plan-check": "tsdraft.edit_plan_check.main",
   "plot-pair-check": "tsdraft.plot_pair_check.main",
   "mcp-live-check": "tsdraft.mcp_live.main",
+  "session-live-check": "tsdraft.session_live.main",
 };
 
 // A check names its arguments as it would on the command line. "needs" is a
@@ -55,6 +56,7 @@ const checks = [
   { run: "check-lint-standard.mjs dist/tsdraft-blood --examples" },
   { run: "check-command.mjs" },
   { run: "dist/mcp-live-check dist/tsdraft-blood", blood: true },
+  { run: "dist/session-live-check dist/tsdraft-blood", blood: true },
   { run: "check-cli-project-fonts.mjs", needs: "project-fonts-check" },
   { run: "check-render-png.mjs dist/tsdraft-blood" },
   { run: "check-write-job.mjs dist/tsdraft-blood" },
