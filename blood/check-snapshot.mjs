@@ -365,8 +365,14 @@ for (const kind of ["dimensionStyles", "textStyles"]) {
 const url = new URL("./dwg-snapshot.mjs?browser", import.meta.url).href;
 
 const hook = registerHooks({
+  resolve(specifier, context, next) {
+    const found = next(specifier, context);
+    const detects = context.parentURL === url && specifier === "./proxy.mjs";
+
+    return detects ? { ...found, url: found.url + "?browser" } : found;
+  },
   load(specifier, context, next) {
-    if (specifier !== url) return next(specifier, context);
+    if (!specifier.endsWith("?browser")) return next(specifier, context);
     const loaded = next(specifier, context);
 
     return { ...loaded, source: "const globalThis = {};\n" + loaded.source };
