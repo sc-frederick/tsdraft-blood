@@ -158,9 +158,56 @@ priv fn de_edited(input: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     if !why.is_empty() { fail drawing_error(why) }
     if de_first_error(edit,read)? is .Some(error) { fail error }
     if de_paths_held(a,r) { return std.bytes.Bytes.from_vec(input.to_vec()) }
-    if p.extra || p.prior { return rw_dwg_write(input,edit)? }
-
     let x = le_index(r)?
+    let adds = p.extra || p.prior
+    // A later edit of the same name erases the earlier additions it replaces
+    // or drops, as a statement after the others would.
+    let reuse: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let stated = read_document(if adds { de_replaced(a,r,x,p,mut reuse)? } else { standard_raw(a) })?
+    if adds { p = le_steps(stated,r)? }
+    de_made(input,a,stated.root(),r,x,mut p,mut f,reuse,adds)?
+}
+
+// The edit with an erasure of each earlier addition it replaces or drops, and
+// the handle of each it replaces in its place, by the addition's id.
+priv fn de_replaced(a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, p: LePlan, mut reuse: std.BTreeMap<str,u64>) -> str fails { DrawingError } {
+    if !p.prior { return standard_raw(a) }
+    let d = LeDrawing {}
+    let log = LeLog {}
+    let add = cad_field(a,"additions")
+    le_collect(cad_field(add,"model"),"",mut d)?
+    let layouts = cad_field(add,"layouts")
+    for m in ad_sheets(a) {
+        let cursor = m.cursor
+        let sheet = cursor.next(layouts) ?? continue
+        le_collect(sheet.value,m.key,mut d)?
+    }
+    le_prior(a,r,x,p,mut d,mut log)?
+    let handles: Vec<str> = []
+    for item in d.items {
+        if item.handle.is_empty() { continue }
+        reuse.insert(item.id.ascii_lower_str(),ad_hex(item.handle))
+        let _ = d.going.remove(item.handle)
+        handles.push(std.json.encode(item.handle))
+    }
+    let all: Vec<str> = []
+    for h in d.going.to_vec_cloned() { all.push(std.json.encode(h)) }
+    for h in handles { all.push(h.clone()) }
+    if all.is_empty() { return standard_raw(a) }
+    let list: Vec<str> = []
+    let statements = cad_field(a,"statements")
+    let it = statements.elems()
+    while it.next(statements) is .Some(s) { list.push(standard_raw(s)) }
+    list.push("{\"kind\":\"erase\",\"handles\":${dx_array(all)}}")
+    let patch = PvPatch {}
+    patch.put("statements",dx_array(list))
+    patch.apply(a)
+}
+
+// The copy: each erasure, move and change made, then the copies and the
+// additions, of the edit `given` with what `a` adds to its statements.
+priv fn de_made(input: [u8], given: std.json.DocNode, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut p: LePlan, mut f: DeFile, reuse: std.BTreeMap<str,u64>, adds: bool) -> std.bytes.Bytes fails { DrawingError } {
+    let changes = DeChanges {}
     let log = LeLog {}
     le_reach(a,r,x,mut p,mut log)?
     let stretch = de_stretches(f,a,r,x,p)?
@@ -202,17 +249,29 @@ priv fn de_edited(input: [u8], edit: std.json.Doc) -> std.bytes.Bytes fails { Dr
     de_moves(mut f,moved,gone,inks)?
     de_give_points(mut f,a,x,r,stretch.points,gone)?
     de_changes(mut f,a,r,x)?
-    if p.copies {
-        let seed = if f.vars.get("HANDSEED") is .Some(v) { v.h } else { 0 }
+    if p.copies || adds {
+        // The copies' handles come first, then the additions', then those of
+        // what a copy takes that the read does not show.
+        let seed = f.variable("HANDSEED")
         if seed == 0 { fail drawing_error("The file states no HANDSEED, which a copy's handle is counted from") }
         let plan = de_copy_plan(r,x,p,seed)?
         de_new_seed(plan.next)?
         let next = plan.next
-        changes.added = de_copies(mut f,a,r,x,plan,mut next)?
+        let planned: Vec<DeAdditions> = []
+        if adds {
+            let file = f.additions_file()?
+            let made = de_plan_additions(mut f,given,r,x,plan,move file,reuse)?
+            next = made.seed
+            planned.push(move made)
+        }
+        if p.copies { changes.added = de_copies(mut f,a,r,x,plan,mut next)? }
+        for more in mut planned { de_add(mut f,mut more,cad_str(given,"name"),mut changes)? }
         f.seed_sections(next,mut changes)?
     }
     for i in gone.order { let _ = changes.erased.insert(i) }
-    for k in 0..f.places.len() { changes.records.insert(f.places[k],f.encoded(k)?) }
+    for k in 0..f.places.len() {
+        if !changes.records.contains(f.places[k]) { changes.records.insert(f.places[k],f.encoded(k)?) }
+    }
     f.copy_of(input,mut changes)?
 }
 

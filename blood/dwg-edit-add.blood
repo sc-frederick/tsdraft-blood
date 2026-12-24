@@ -1,0 +1,516 @@
+// An edit's additions in a DWG. Each space's additions are written as a DWG of
+// their own, whose records have the handles its DXF gives them. Each record
+// the plan takes is decoded there, its handles and class made the file's, its
+// mark added, and encoded at its new handle. The file's records that name the
+// additions take them in their lists. src/write/dwg/edit-add.ts is the
+// reference.
+namespace tsdraft
+
+pub struct DeAdditions {
+    file: AdFile
+    plan: AdPlan
+    drawn: Vec<DeFile> = []
+    // The mark's application, the dictionary of edits and this edit's record.
+    app: u64 = 0
+    app_new: bool = false
+    dictionary: u64 = 0
+    dictionary_new: bool = false
+    record: u64 = 0
+    record_new: bool = false
+    seed: u64 = 0
+}
+
+priv fn de_table_of(table: str) -> str {
+    match table {
+        "BLOCK_RECORD" => "blockControl", "LAYER" => "layerControl", "STYLE" => "styleControl",
+        "LTYPE" => "linetypeControl", "VIEW" => "viewControl", "UCS" => "ucsControl",
+        "VPORT" => "vportControl", "APPID" => "appidControl", "DIMSTYLE" => "dimstyleControl",
+        _ => "",
+    }
+}
+
+pub fn DeFile.variable(f: DeFile, name: str) -> u64 { if f.vars.get(name) is .Some(v) { v.h } else { 0 } }
+
+// A dictionary's entries, or none where record i is no dictionary that reads.
+pub fn DeFile.entries(mut f: DeFile, i: u64) -> Vec<(str,u64)> fails { DrawingError } {
+    let out: Vec<(str,u64)> = []
+    if !f.kind(i).contains("DICTIONARY") || !f.why(i)?.is_empty() { return out }
+    let r = f.old(i)?
+    let names = r.list("names")
+    let held = r.list("entries")
+    let at: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for k in 0..std.num.min(names.len(),held.len()) {
+        let h = f.key(i,held[k])
+        if h == 0 { continue }
+        if at.get_cloned(names[k].text) is .Some(j) { out[j] = (names[k].text.clone(),h); continue }
+        at.insert(names[k].text.clone(),out.len())
+        out.push((names[k].text.clone(),h))
+    }
+    out
+}
+
+// The file's own records as the plan asks of them.
+pub fn DeFile.additions_file(mut f: DeFile) -> AdFile fails { DrawingError } {
+    let out = AdFile { seed:f.variable("HANDSEED"),root:f.variable("namedObjectsDictionary") }
+    for i in 0..f.count() {
+        let kind = f.kind(i)
+        let sheet = kind == "LAYOUT"
+        if !sheet && de_table_of(kind).is_empty() { continue }
+        if !f.why(i)?.is_empty() { if !sheet { let _ = out.unread.insert(kind) }; continue }
+        let r = f.old(i)?
+        let key = author_key(r.s("name"))
+        if sheet {
+            let block = f.field_key(i,r,"blockRecord")
+            if block != 0 { out.layouts.insert(key,block) }
+            continue
+        }
+        let h = f.doc.handles[i]
+        if kind == "BLOCK_RECORD" && key == "*model_space" { out.model = h }
+        if !out.records.contains("$kind:$key") { out.records.insert("$kind:$key",h) }
+    }
+    for table in ["BLOCK_RECORD","LAYER","STYLE","LTYPE","VIEW","UCS","VPORT","APPID","DIMSTYLE"] {
+        let h = f.variable(de_table_of(table))
+        if h != 0 { out.controls.insert(table.clone(),h) }
+    }
+    if out.root != 0 && f.index(out.root) is .Some(i) {
+        let list = f.entries(i)?
+        for (_,h) in list {
+            let j = f.index(h) ?? continue
+            let inner = f.entries(j)?
+            if !inner.is_empty() { out.dictionaries.insert(h,move inner) }
+        }
+        out.dictionaries.insert(out.root,move list)
+    }
+    for (_,c) in f.doc.classes.entries_cloned() { let _ = out.classes.insert(c.name.clone()) }
+    out
+}
+
+// The plan of the additions, worked out before anything is written.
+priv fn de_plan_additions(mut f: DeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, copies: DeCopyPlan, move file: AdFile, reuse: std.BTreeMap<str,u64>) -> DeAdditions fails { DrawingError } {
+    let (spaces,drawn) = ad_spaces(a,r,x,true)?
+    let plan = ad_plan(move spaces,file,reuse,copies)?
+    plan.mark()?
+    let seed = plan.seed
+    let out = DeAdditions { file:move file,plan:move plan,drawn:move drawn }
+    // The record goes where the file holds one of this edit's name, or after
+    // every other addition.
+    let app = out.file.record("APPID","TSDRAFT")?
+    out.app_new = app.is_none()
+    out.app = app ?? { seed += 1; seed-1 }
+    let (dictionary,held) = de_edit_record(out.file,cad_str(a,"name"))
+    out.dictionary_new = dictionary == 0
+    out.dictionary = if dictionary != 0 { dictionary } else { seed += 1; seed-1 }
+    out.record_new = held == 0
+    out.record = if held != 0 { held } else { seed += 1; seed-1 }
+    out.seed = seed
+    de_new_seed(seed)?
+    out
+}
+
+// The dictionary of the file's edits and the record of one, or 0 for none.
+priv fn de_edit_record(f: AdFile, name: str) -> (u64,u64) {
+    let dictionary: u64 = 0
+    for (held,h) in f.dictionaries.get_cloned(f.root) ?? [] { if held == "TSDRAFT" { dictionary = h; break } }
+    if dictionary == 0 { return (0,0) }
+    for (held,h) in f.dictionaries.get_cloned(dictionary) ?? [] { if held == name { return (dictionary,h) } }
+    (dictionary,0)
+}
+
+// A dictionary's new entry goes before its first empty one, where a reader of
+// the list stops.
+pub fn DgValue.enter(mut r: DgValue, name: str, h: u64) {
+    let names = r.at_list("names")
+    let held = r.at_list("entries")
+    let n = r.children[held].children.len()
+    let at = n
+    for k in 0..n {
+        let empty = k < r.children[names].children.len() && r.children[names].children[k].text.is_empty() && r.children[names].children[k].bytes.is_empty()
+        if r.children[held].children[k].h == 0 || empty { at = k; break }
+    }
+    r.children[names].children.push(DgValue { text:name.clone() })
+    r.children[held].children.push(DgValue { h,y:2.0 })
+    let k = n
+    while k > at {
+        r.children[names].children.swap(k,k-1)
+        r.children[held].children.swap(k,k-1)
+        k -= 1
+    }
+    r.put_n("entryCount",(n+1).to_f64())
+}
+
+// A list of a space with each addition over an earlier one put back where that
+// one was: after the entities before it in the file's list that are still there.
+priv fn de_in_place(held: [DgValue], was: [DgValue], back: std.BTreeSet<u64>) -> Vec<DgValue> {
+    let at: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for k in 0..was.len() { if !at.contains(was[k].h) { at.insert(was[k].h,k) } }
+    let rest: Vec<DgValue> = []
+    for h in held { if !back.contains(h.h) { rest.push(h.clone()) } }
+    let kept: Vec<(u64,u64)> = []
+    for k in 0..rest.len() { if at.get_cloned(rest[k].h) is .Some(a) { kept.push((a,k)) } }
+    kept.sort_by() { a,b => std.Ord.cmp(a.0,b.0) }
+    let moved: Vec<(u64,u64)> = []
+    for h in back.to_vec_cloned() { moved.push((if at.get_cloned(h) is .Some(a) { a+1 } else { 0 },h)) }
+    moved.sort_by() { a,b => std.Ord.cmp(a.0,b.0) }
+    // Those after the entity at k-1 of the rest, or before all of them for 0.
+    let after: std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+    let last: u64 = 0
+    let j: u64 = 0
+    for (a,h) in moved {
+        while j < kept.len() && kept[j].0+1 < a { last = std.num.max(last,kept[j].1+1); j += 1 }
+        let list = after.remove(last) ?? []
+        list.push(h)
+        after.insert(last,move list)
+    }
+    let out: Vec<DgValue> = []
+    for h in after.get_cloned(0) ?? [] { out.push(DgValue { h,y:3.0 }) }
+    for k in 0..rest.len() {
+        out.push(rest[k].clone())
+        for h in after.get_cloned(k+1) ?? [] { out.push(DgValue { h,y:3.0 }) }
+    }
+    out
+}
+
+// The head of an entity on layer 0 whose block's record is `owner`.
+priv fn de_block_end(own: u64, layer: u64, owner: u64) -> DgValue {
+    let r = DgValue {}
+    r.put_h("handle",0.0,own)
+    for key in ["hasGraphics","entityMode","reactorCount","hasDataStoreData","linetypeFlags","materialFlags","plotStyleFlags","shadowFlags",
+        "hasFullVisualStyle","hasFaceVisualStyle","hasEdgeVisualStyle","invisible"] { r.put_n(key,0.0) }
+    r.put_n("noXDictionary",1.0)
+    r.put_n("color",256.0)
+    r.put_n("linetypeScale",1.0)
+    r.put_n("lineweight",29.0)
+    r.put("eed",DgValue {})
+    r.put_h("layer",5.0,layer)
+    // One past 2^53 is named as it is, as tsdraft has always written it.
+    if owner >= 1u64 << 53 || own >= 1u64 << 53 { r.put_h("owner",4.0,owner) }
+    else if owner == own+1 { r.put_h("owner",6.0,0) } else if owner+1 == own { r.put_h("owner",8.0,0) }
+    else if owner > own { r.put_h("owner",10.0,owner-own) } else { r.put_h("owner",4.0,owner) }
+    r
+}
+
+// The class list's records, or none where it does not read.
+pub fn DeFile.class_records(mut f: DeFile) -> Option<Vec<DgValue>> fails { DrawingError } {
+    let part = f.file.part("AcDb:Classes") ?? return .None
+    if !part.problem.is_empty() { return .None }
+    let frame = dg_framed(part.data,true,f.file.version,f.file.maintenance) ?? return .None
+    f.decoder.class_list(part.data.view_of()[frame.start..frame.start+frame.size],frame.begin,frame.handles)?
+}
+
+pub fn DeFile.class_section(mut f: DeFile, classes: [DgValue]) -> Vec<u8> fails { DrawingError } {
+    let head = DgValue {}
+    let most = 499.0
+    for c in classes { most = std.num.max(most,c.n("classNumber")) }
+    head.put_n("maxClassNumber",most)
+    head.put_n("zero1",0.0)
+    head.put_n("zero2",0.0)
+    head.put_n("trueBit",1.0)
+    let first = f.decoder.layouts.of("classes") ?? fail drawing_error("no layout of the class list")
+    let each = f.decoder.layouts.of("class") ?? fail drawing_error("no layout of a class")
+    let values = std.bytes.Bytes.new()
+    de_values(mut values,f.decoder.layouts.plans[first].fields,head,head)?
+    for c in classes { de_values(mut values,f.decoder.layouts.plans[each].fields,c,c)? }
+    let made = de_framed(values,0x10001,[],255,f.crc)?
+    let out: Vec<u8> = Vec.filled(made.len()+50,0)
+    section_wrap(mut out.view_of_mut(),b"\x8d\xa1\xc4\xb8\xc4\xa9\xf8\xc5\xc0\xdc\xf4\x5f\xe7\xcf\xb6\x8a",made)
+    out
+}
+
+// What the additions make of the file's records, by the handle of each.
+priv struct DeLinks {
+    entries: std.BTreeMap<u64,Vec<(str,u64)>> = std.BTreeMap.new()
+    inserts: std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+    reactors: std.BTreeMap<u64,Vec<u64>> = std.BTreeMap.new()
+}
+
+priv struct DeWriting {
+    links: DeLinks = DeLinks {}
+    classes: Vec<DgValue>
+    numbers: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    grew: bool = false
+    marks: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    // The new records of each table, by its control.
+    listed: std.BTreeMap<u64,Vec<(str,u64)>> = std.BTreeMap.new()
+    // The additions over earlier ones, by the space that lists them.
+    back: std.BTreeMap<u64,std.BTreeSet<u64>> = std.BTreeMap.new()
+}
+
+pub fn DeFile.adding(mut f: DeFile, h: u64, what: str) -> u64 fails { DrawingError } {
+    let i = f.index(h) ?? fail drawing_error("The file holds no record ${dg_hex(h)} the additions name")
+    f.touch(i,what,DE_NONE)?
+}
+
+// The file's number of a class the additions use, a new one after its last.
+pub fn DeWriting.class(mut w: DeWriting, name: str, from: [DgValue]) -> u64 fails { DrawingError } {
+    if w.numbers.get_cloned(name) is .Some(n) { return n }
+    let most: u64 = 499
+    for (_,n) in w.numbers.entries_cloned() { most = std.num.max(most,n) }
+    for c in from {
+        if c.s("dxfName") != name { continue }
+        let made = c.clone()
+        made.put_n("classNumber",(most+1).to_f64())
+        w.classes.push(move made)
+        w.numbers.insert(name.clone(),most+1)
+        w.grew = true
+        return most+1
+    }
+    fail drawing_error("The DWG of the additions lacks the class $name")
+}
+
+// The records the additions write, and those of the file they change.
+priv fn de_add(mut f: DeFile, mut p: DeAdditions, name: str, mut changes: DeChanges) fails { DrawingError } {
+    let classes = f.class_records()? ?? fail drawing_error("The file's class list does not read")
+    let w = DeWriting { classes:move classes }
+    for c in w.classes { w.numbers.insert(c.s("dxfName"),c.n("classNumber").to_u64()) }
+    for k in 0..p.plan.marks.len() { w.marks.insert(p.plan.marks[k].handle,k) }
+    let made: std.BTreeSet<u64> = std.BTreeSet.new()
+    for t in p.plan.takes { let _ = made.insert(t.handle) }
+    for patch in p.plan.patches {
+        match patch {
+            .Entry(d,label,h,_) => {
+                let list = w.links.entries.remove(d) ?? []
+                list.push((label.clone(),h))
+                w.links.entries.insert(d,move list)
+            }
+            .List(r,list,_,h) => {
+                if list == "{BLKREFS" { de_list_into(mut w.links.inserts,r,h) }
+                else if list == "{ACAD_REACTORS" { de_list_into(mut w.links.reactors,r,h) }
+            }
+            .Count(_,_) => {}
+        }
+    }
+    for s in 0..p.plan.spaces.len() { de_add_space(mut f,mut p,s,name,mut w,mut changes)? }
+    for (h,back) in w.back.entries_cloned() {
+        let slot = f.adding(h,"An addition")?
+        let was = f.old(f.places[slot])?
+        let list = de_in_place(f.changed[slot].rec.list("ownedEntities"),was.list("ownedEntities"),back)
+        f.changed[slot].rec.put_n("ownedCount",list.len().to_f64())
+        f.changed[slot].rec.put("ownedEntities",DgValue { children:move list })
+    }
+    for patch in p.plan.patches {
+        match patch {
+            .Entry(d,label,h,_) => {
+                if made.contains(d) { continue }
+                let slot = f.adding(d,"An addition")?
+                f.changed[slot].rec.enter(label,h)
+            }
+            .List(r,list,_,h) => {
+                if made.contains(r) { continue }
+                if list == "{BLKREFS" {
+                    let slot = f.adding(r,"An insert of a block")?
+                    f.changed[slot].rec.list_insert(h)
+                } else if list == "{ACAD_REACTORS" {
+                    let slot = f.adding(r,"An addition")?
+                    f.changed[slot].rec.append("reactors","reactorCount",DgValue { h,y:4.0 })
+                }
+            }
+            .Count(_,_) => {}
+        }
+    }
+    de_add_record(mut f,p,name,mut w,mut changes)?
+    for (control,list) in w.listed.entries_cloned() {
+        let slot = f.adding(control,"A table's new record")?
+        for (table,h) in list {
+            f.changed[slot].rec.append("entries","entryCount",DgValue { h,y:2.0 })
+            if table == "DIMSTYLE" { f.changed[slot].rec.append("pointers","pointerCount",DgValue { h,y:5.0 }) }
+        }
+    }
+    if w.grew { changes.sections.insert("AcDb:Classes",f.class_section(w.classes)?) }
+}
+
+priv fn de_list_into(mut map: std.BTreeMap<u64,Vec<u64>>, key: u64, h: u64) {
+    let list = map.remove(key) ?? []
+    list.push(h)
+    map.insert(key,move list)
+}
+
+// The BLOCK and ENDBLK of a block a space's drawing adds, and its name.
+priv struct DeEnds { block: u64 = 0, end: u64 = 0, name: str = "" }
+
+priv fn de_add_space(mut f: DeFile, mut p: DeAdditions, s: u64, edit: str, mut w: DeWriting, mut changes: DeChanges) fails { DrawingError } {
+    let from = p.drawn[s].class_records()? ?? fail drawing_error("The DWG of the additions has no class list")
+    let target = p.plan.spaces[s].target
+    // A DWG of tsdraft's writes no BLOCK or ENDBLK, and the leading CAD app's
+    // files hold both.
+    let ends: std.BTreeMap<u64,DeEnds> = std.BTreeMap.new()
+    let row_of: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for t in p.plan.takes {
+        if t.space != s { continue }
+        let kind = p.plan.spaces[s].source.records[t.record].kind
+        if kind != "BLOCK" && kind != "ENDBLK" { continue }
+        let row = p.plan.spaces[s].handles.get_cloned(p.plan.spaces[s].owners[t.record]) ?? continue
+        let held = ends.get_cloned(row) ?? DeEnds {}
+        if kind == "BLOCK" {
+            held.block = t.handle
+            let own = rw_dxf_get(p.plan.spaces[s].source.records[t.record],2)
+            held.name = p.plan.spaces[s].names.get_cloned(author_key(own)) ?? own
+        } else { held.end = t.handle }
+        ends.insert(row,move held)
+        row_of.insert(t.handle,row)
+    }
+    let layer = p.file.records.get_cloned("LAYER:0") ?? 0
+    let keys = DeKeys { own:std.BTreeMap.new(),all:p.plan.spaces[s].handles.clone(),strict:true }
+    for t in p.plan.takes {
+        if t.space != s { continue }
+        let r = p.plan.spaces[s].source.records[t.record].clone()
+        let own = t.handle
+        let found = p.drawn[s].index(p.plan.spaces[s].own[t.record])
+        if found.is_none() && (r.kind == "BLOCK" || r.kind == "ENDBLK") {
+            let row = row_of.get_cloned(own) ?? 0
+            if row == 0 || layer == 0 { fail drawing_error("An addition's ${r.kind} has no block record or layer 0") }
+            let rec = de_block_end(own,layer,row)
+            let kind: u64 = if r.kind == "BLOCK" { 4 } else { 5 }
+            if kind == 4 { rec.put_s("name",(ends.get_cloned(row) ?? DeEnds {}).name) }
+            let plan = f.decoder.layouts.of("#$kind") ?? fail drawing_error("tsdraft has no layout for the kind ${r.kind}")
+            changes.added.push((own,de_encoded(kind,f.decoder.layouts.plans[plan].fields,rec,true,f.crc)?))
+            continue
+        }
+        let i = found ?? fail drawing_error("The DWG of the additions holds no record ${r.handle}, the ${r.kind} its DXF holds")
+        let kind = p.drawn[s].kind(i)
+        let why = p.drawn[s].why(i)?
+        if !why.is_empty() { fail drawing_error("An addition's $kind: $why") }
+        let held = p.drawn[s].held.get_cloned(i) ?? fail drawing_error("An addition's $kind is not decoded")
+        let rec = held.rec.clone()
+        let layout = p.drawn[s].plan(i)?
+        de_remapped(mut rec,p.drawn[s].decoder.layouts.plans[layout].fields,p.drawn[s].doc.handles[i],own,keys)?
+        rec.put_h("handle",0.0,own)
+        let label = rw_dxf_get(r,2)
+        if kind == "BLOCK_RECORD" && !label.is_empty() {
+            // An anonymous block's record holds its letter alone, and its BLOCK the number.
+            let letter = ad_letter(label)
+            rec.put_s("name",if letter.is_empty() { label } else { "*$letter" })
+            if !letter.is_empty() { rec.put_n("anonymous",1.0) }
+            if ends.get_cloned(own) is .Some(end) {
+                if end.block != 0 { rec.put_h("blockEntity",3.0,end.block) }
+                if end.end != 0 { rec.put_h("endBlock",3.0,end.end) }
+            }
+        }
+        // A layer names the plot style its DXF does, which a DWG of tsdraft's
+        // leaves out, where the file holds it.
+        if kind == "LAYER" {
+            for g in r.groups {
+                if g.code != 390 { continue }
+                let style = p.plan.spaces[s].handles.get_cloned(ad_hex(g.text)) ?? 0
+                let zero = if rec.get("plotStyle") is .Some(v) { v.h == 0 } else { false }
+                if style != 0 && zero { rec.put_h("plotStyle",5.0,style) }
+                break
+            }
+        }
+        // On the paper the file opens, or owned by the layout's block.
+        if t.phase == 0 && p.plan.spaces[s].paper && rec.n("entityMode") == 2.0 {
+            if target == f.paper_space()? { rec.put_n("entityMode",1.0) }
+            else { rec.put_n("entityMode",0.0); rec.put_h("owner",4.0,target) }
+        }
+        if w.marks.get_cloned(own) is .Some(k) {
+            let m = p.plan.marks[k].clone()
+            let data = std.bytes.Bytes.new()
+            for text in ["1",edit.clone(),m.id,dg_hex(own),m.hash] { de_mark_text(mut data,0,text) }
+            rec.append("eed","",DgValue { h:p.app,y:5.0,bytes:data.into_vec() })
+        }
+        let type = p.drawn[s].doc.kinds[i].to_u64()
+        let key = "#$type"
+        if p.drawn[s].doc.classes.get_cloned(type) is .Some(c) {
+            type = w.class(c.name,from)?
+            key = "@${c.name}"
+        }
+        for (name,h) in w.links.entries.get_cloned(own) ?? [] { rec.enter(name,h) }
+        for h in w.links.inserts.get_cloned(own) ?? [] { rec.list_insert(h) }
+        for h in w.links.reactors.get_cloned(own) ?? [] { rec.append("reactors","reactorCount",DgValue { h,y:4.0 }) }
+        let plan = f.decoder.layouts.of(key) ?? fail drawing_error("tsdraft has no layout for the kind $kind")
+        changes.added.push((own,de_encoded(type,f.decoder.layouts.plans[plan].fields,rec,held.ones,f.crc)?))
+        if t.phase == 0 && kind != "ATTRIB" && kind != "SEQEND" && kind != "VERTEX" {
+            let slot = f.adding(target,"An addition")?
+            if t.reused {
+                let set = w.back.remove(target) ?? std.BTreeSet.new()
+                let _ = set.insert(own)
+                w.back.insert(target,move set)
+            } else { f.changed[slot].rec.append("ownedEntities","ownedCount",DgValue { h:own,y:3.0 }) }
+        }
+        if !de_table_of(kind).is_empty() { de_listed(mut w,p.file,kind,own)? }
+    }
+}
+
+priv fn de_listed(mut w: DeWriting, f: AdFile, table: str, h: u64) fails { DrawingError } {
+    let control = f.controls.get_cloned(table) ?? fail drawing_error("The file has no table of $table")
+    let list = w.listed.remove(control) ?? []
+    list.push((table.clone(),h))
+    w.listed.insert(control,move list)
+}
+
+// The block record of the paper the file opens, as the table of blocks names it.
+pub fn DeFile.paper_space(mut f: DeFile) -> u64 fails { DrawingError } {
+    let i = f.index(f.variable("blockControl")) ?? return 0
+    if !f.why(i)?.is_empty() { return 0 }
+    if f.was(i)?.get("paperSpace") is .Some(v) { v.h } else { 0 }
+}
+
+// A string of a mark, or of the edit's record after its group code.
+priv fn de_mark_text(mut b: std.bytes.Bytes, code: u8, text: str) {
+    let units = std.utf16.utf8_to_utf16(text)
+    b.push_byte(code)
+    if code != 0 { b.push_byte(0) }
+    b.push_u16_le((units.len() & 0xffff).to_u16())
+    for u in units { b.push_u16_le(u) }
+}
+
+// The mark's application, the dictionary TSDRAFT and the record of the edit.
+priv fn de_add_record(mut f: DeFile, p: DeAdditions, name: str, mut w: DeWriting, mut changes: DeChanges) fails { DrawingError } {
+    if p.app_new {
+        let acad = p.file.record("APPID","ACAD")? ?? fail drawing_error("The file has no application ACAD to make TSDRAFT's like")
+        let i = f.index(acad) ?? fail drawing_error("The file has no application ACAD to make TSDRAFT's like")
+        f.need(i,"The mark's application",DE_NONE)?
+        let rec = f.old(i)?
+        let layout = f.plan(i)?
+        let same = DeKeys { own:std.BTreeMap.new(),all:std.BTreeMap.new() }
+        de_remapped(mut rec,f.decoder.layouts.plans[layout].fields,acad,p.app,same)?
+        rec.put_h("handle",0.0,p.app)
+        rec.put_s("name","TSDRAFT")
+        rec.put("eed",DgValue {})
+        changes.added.push((p.app,f.encode_as(i,rec,true)?))
+        de_listed(mut w,p.file,"APPID",p.app)?
+    }
+    let root = p.file.root
+    if root == 0 { fail drawing_error("The file has no named object dictionary") }
+    if p.dictionary_new {
+        let rec = de_owned(p.dictionary,root)
+        rec.put_n("cloning",1.0)
+        rec.put_n("hardOwner",0.0)
+        rec.enter(name,p.record)
+        let plan = f.decoder.layouts.of("#42") ?? fail drawing_error("tsdraft has no layout for the kind DICTIONARY")
+        changes.added.push((p.dictionary,de_encoded(42,f.decoder.layouts.plans[plan].fields,rec,true,f.crc)?))
+        let slot = f.adding(root,"The edits' dictionary")?
+        f.changed[slot].rec.enter("TSDRAFT",p.dictionary)
+    } else if p.record_new {
+        let slot = f.adding(p.dictionary,"The edit's record")?
+        f.changed[slot].rec.enter(name,p.record)
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\x46\x00\x01\x00")
+    for m in p.plan.marks { de_mark_text(mut data,1,m.id); de_mark_text(mut data,2,dg_hex(m.handle)) }
+    let plan = f.decoder.layouts.of("xrecord") ?? fail drawing_error("tsdraft has no layout for the kind XRECORD")
+    let rec = de_owned(p.record,p.dictionary)
+    rec.put_n("cloning",1.0)
+    let held: u64 = 0
+    if !p.record_new {
+        // The record of an earlier edit of this name is written again in its place.
+        held = f.index(p.record) ?? fail drawing_error("The file has no record ${dg_hex(p.record)}")
+        let d = f.decoder.record(f.doc.data(held),f.doc.begins[held].to_u64(),f.doc.streams[held],plan)?
+        rec = (d ?? fail drawing_error("The edit's record ${dg_hex(p.record)} does not read")).rec
+    }
+    rec.put_n("size",data.len().to_f64())
+    rec.put("data",DgValue { bytes:data.into_vec() })
+    let bytes = de_encoded(79,f.decoder.layouts.plans[plan].fields,rec,true,f.crc)?
+    if p.record_new { changes.added.push((p.record,move bytes)) } else { changes.records.insert(held,move bytes) }
+}
+
+// The start of an object that belongs to a dictionary.
+priv fn de_owned(own: u64, owner: u64) -> DgValue {
+    let r = DgValue {}
+    r.put_h("handle",0.0,own)
+    r.put("eed",DgValue {})
+    r.put_n("noXDictionary",1.0)
+    r.put_n("hasDataStoreData",0.0)
+    r.put_h("owner",4.0,owner)
+    r.append("reactors","reactorCount",DgValue { h:owner,y:4.0 })
+    r
+}

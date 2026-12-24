@@ -6,7 +6,7 @@ import { objectPlan } from "./object-read-fields.mjs";
 import { HEADER_FIELDS } from "../src/read/dwg/header-schema.ts";
 import { CLASS_FIELDS, CLASSES_HEAD_FIELDS } from "../src/read/dwg/class-schema.ts";
 import { XRECORD_START } from "../src/read/dwg/document.ts";
-import { DIMENSION_LINEAR_FIELDS } from "../src/read/dwg/object-schemas.ts";
+import { DIMENSION_LINEAR_FIELDS, object } from "../src/read/dwg/object-schemas.ts";
 import {
   ENTITY_COMMON,
   FIELDS_BY_CLASS,
@@ -15,7 +15,7 @@ import {
   MODELER_START,
   OLE2FRAME_PLACE,
 } from "../src/read/dwg/schemas.ts";
-import { f, equalTo, graphicsCount, R2007, R2010 } from "../src/read/dwg/schema.ts";
+import { countOf, f, equalTo, graphicsCount, R2007, R2010 } from "../src/read/dwg/schema.ts";
 import { compressQuickly } from "../src/write/dwg/lz77.ts";
 
 const ENTITY_START = [
@@ -74,6 +74,8 @@ function table(version) {
   add("entity-start", ENTITY_START);
   add("object-start", [f("handle", "XH"), f("eed", "EED")]);
   add("xrecord-start", XRECORD_START);
+  // The record of an edit, whose data holds no handle.
+  add("xrecord", object(f("size", "BL"), f("data", "RC", { count: countOf("size") }), f("cloning", "BS")));
   add("entity", ENTITY_COMMON);
   add("dimension", DIMENSION_START);
   add("modeler", MODELER_START);

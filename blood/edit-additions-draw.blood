@@ -1,0 +1,283 @@
+// The drawing each space's additions are written as: the additions of model
+// space or of a layout, over the definitions of the file and of the edit they
+// name and nothing else. src/edit/additions.ts and file-tables.ts are the
+// reference.
+namespace tsdraft
+
+// The definitions an edit may name: the file's, as the builder draws them,
+// then its own, which take the place of the file's of the same name.
+priv struct AdTables {
+    order: Vec<str> = []
+    held: std.BTreeMap<str,std.json.DocElems> = std.BTreeMap.new()
+    own: std.BTreeSet<str> = std.BTreeSet.new()
+    // The name each table's Standard is drawn under.
+    aliases: std.BTreeMap<str,str> = std.BTreeMap.new()
+}
+
+priv fn ad_tables(tables: std.json.DocNode, defs: std.json.DocNode) -> AdTables fails { DrawingError } {
+    let out = AdTables {}
+    for field in RW_DXF_LISTS.split(" ") {
+        for own in [false,true] {
+            let list = if own { cad_field(defs,field) } else { cad_field(tables,field) }
+            let it = list.elems()
+            loop {
+                let at = it
+                let .Some(n) = it.next(list) else { break }
+                let id = "$field:${author_key(cad_str(n,"name"))}"
+                if !out.held.contains(id) { out.order.push(id.clone()) }
+                if own { let _ = out.own.insert(id.clone()) }
+                out.held.insert(id,at)
+            }
+        }
+    }
+    let list = cad_field(tables,"aliases")
+    let it = list.elems()
+    while it.next(list) is .Some(pair) {
+        let (from,to) = (pair.at(0) ?? continue,pair.at(1) ?? continue)
+        out.aliases.insert(from.as_str() ?? "",to.as_str() ?? "")
+    }
+    out
+}
+
+priv struct AdWanted { seen: std.BTreeSet<str> = std.BTreeSet.new(), queue: Vec<str> = [] }
+
+pub fn AdWanted.add(mut w: AdWanted, field: str, n: std.json.DocNode, key: str) {
+    let .Some(name) = cad_field(n,key).as_str() else { return }
+    let id = "$field:${author_key(name)}"
+    if w.seen.insert(id.clone()) { w.queue.push(move id) }
+}
+
+pub fn AdWanted.walk(mut w: AdWanted, list: std.json.DocNode) {
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        w.add("layers",e,"layer")
+        w.add("linetypes",e,"linetype")
+        let kind = cad_str(e,"kind")
+        if kind == "text" || kind == "paragraph" { w.add("textStyles",e,"style") }
+        else if kind == "insert" { w.add("blocks",e,"block") }
+        else if kind == "table" { w.add("tableStyles",e,"style") }
+        else if kind.ends_with("-dimension") { w.add("dimensionStyles",e,"style") }
+        else if kind == "leader" {
+            w.add("leaderStyles",e,"style")
+            w.add("textStyles",e,"textStyle")
+            w.add("blocks",e,"block")
+        }
+    }
+}
+
+// The file's dimension styles whose text moves outside for some dimensions
+// and stays inside for others, which the style alone cannot say. A dimension
+// whose text stays inside is drawn in a second style, read back as the first.
+priv struct AdFits { alias: std.BTreeMap<str,str> = std.BTreeMap.new(), original: std.BTreeMap<str,str> = std.BTreeMap.new() }
+
+// Whether a dimension of a file's style keeps its text inside where the style
+// moves it outside.
+priv fn ad_inside(e: std.json.DocNode, t: AdTables, tables: std.json.DocNode, read: std.json.DocNode, x: LeIndex) -> bool fails { DrawingError } {
+    if !cad_str(e,"kind").ends_with("-dimension") { return false }
+    let key = author_key(cad_str(e,"style"))
+    let id = "dimensionStyles:$key"
+    if t.own.contains(id) { return false }
+    let at = t.held.get_cloned(id) ?? return false
+    if cad_str(le_node(cad_field(tables,"dimensionStyles"),at)?,"textFit") != "outside" { return false }
+    if author_key(t.aliases.get_cloned("dimensionStyles:standard") ?? "") == key { key = "standard" }
+    let pos = x.names.get_cloned("dimensionStyles/$key") ?? return false
+    !rw_dxf_file_outside(le_node(cad_field(read,"dimensionStyles"),pos)?,e)?
+}
+
+// Entities as the drawing holds them, each of the file's Standard style under
+// its other name.
+priv fn ad_entities(list: std.json.DocNode, top: bool, t: AdTables, tables: std.json.DocNode, read: std.json.DocNode, x: LeIndex, mut fits: AdFits) -> str fails { DrawingError } {
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let kind = cad_str(e,"kind")
+        let style = cad_str(e,"style")
+        let table = if kind == "leader" { "leaderStyles" } else if kind == "table" { "tableStyles" } else { "dimensionStyles" }
+        if top && kind != "text" && kind != "paragraph" && author_key(style) == "standard" {
+            style = t.aliases.get_cloned("$table:standard") ?? style
+        }
+        let patch = PvPatch {}
+        if style != cad_str(e,"style") { patch.text("style",style) }
+        let raw = if style == cad_str(e,"style") { standard_raw(e) } else { patch.apply(e) }
+        let doc = read_json(raw)?
+        if ad_inside(doc.root(),t,tables,read,x)? {
+            let key = author_key(style)
+            let name = fits.alias.get_cloned(key) ?? {
+                let n = fits.alias.len()+1
+                while t.held.contains("dimensionStyles:tsdraft-fit-$n") { n += 1 }
+                "TSDRAFT-FIT-$n"
+            }
+            fits.alias.insert(key,name.clone())
+            fits.original.insert(name.clone(),style.clone())
+            let inside = PvPatch {}
+            inside.text("style",name)
+            out.push(inside.apply(doc.root()))
+        } else { out.push(move raw) }
+    }
+    dx_array(out)
+}
+
+// The drawing of one space's additions, as JSON.
+priv fn ad_drawing(list: std.json.DocNode, units: str, t: AdTables, tables: std.json.DocNode, defs: std.json.DocNode, read: std.json.DocNode, x: LeIndex, mut fits: AdFits) -> str fails { DrawingError } {
+    let entities = ad_entities(list,true,t,tables,read,x,mut fits)?
+    let doc = read_json(entities)?
+    let w = AdWanted {}
+    let _ = w.seen.insert("layers:0")
+    w.queue.push("layers:0")
+    w.walk(doc.root())
+    // A dimension in a second style is in the first, which the walk of the
+    // renamed entities misses.
+    for key in fits.alias.keys_cloned() {
+        let id = "dimensionStyles:$key"
+        if w.seen.insert(id.clone()) { w.queue.push(move id) }
+    }
+    let at: u64 = 0
+    while at < w.queue.len() {
+        let id = w.queue[at].clone()
+        at += 1
+        let pos = t.held.get_cloned(id) ?? continue
+        let field = id[0..id.find(":") ?? 0].clone()
+        let list = if t.own.contains(id) { cad_field(defs,field) } else { cad_field(tables,field) }
+        let n = le_node(list,pos)?
+        if field == "layers" { w.add("linetypes",n,"linetype") }
+        else if field == "blocks" {
+            let tags = cad_field(n,"attributes")
+            let it = tags.elems()
+            while it.next(tags) is .Some(tag) { w.add("layers",tag,"layer"); w.add("textStyles",tag,"style") }
+            w.walk(cad_field(n,"entities"))
+        } else if field.ends_with("Styles") && field != "textStyles" {
+            w.add("textStyles",n,"textStyle")
+            if field == "leaderStyles" { w.add("blocks",n,"block") }
+            if field == "tableStyles" { for part in ["title","header","data"] { w.add("textStyles",cad_field(n,part),"textStyle") } }
+        }
+    }
+    let o = DxJson {}
+    o.num("format",0.0)
+    o.text("units",units)
+    o.text("dxf","R2018")
+    o.put("entities",entities)
+    for field in RW_DXF_LISTS.split(" ") {
+        // The blocks come last, whose dimensions may add a style; the styles
+        // are made after them.
+        if field == "dimensionStyles" || field == "blocks" { continue }
+        o.array(field,ad_kept(field,w,t,tables,defs)?)
+    }
+    let blocks: Vec<str> = []
+    for raw in ad_kept("blocks",w,t,tables,defs)? {
+        let block = read_json(raw)?
+        let n = block.root()
+        let patch = PvPatch {}
+        patch.put("entities",ad_entities(cad_field(n,"entities"),false,t,tables,read,x,mut fits)?)
+        blocks.push(patch.apply(n))
+    }
+    o.array("blocks",blocks)
+    let styles: Vec<str> = []
+    for raw in ad_kept("dimensionStyles",w,t,tables,defs)? {
+        let style = read_json(raw)?
+        let name = fits.alias.get_cloned(author_key(cad_str(style.root(),"name"))) ?? ""
+        if !name.is_empty() {
+            let patch = PvPatch {}
+            patch.text("name",name)
+            patch.text("textFit","inside")
+            styles.push(patch.apply(style.root()))
+        }
+        styles.push(raw.clone())
+    }
+    o.array("dimensionStyles",styles)
+    if defs.get("patterns") is .Some(v) { o.put("patterns",standard_raw(v)) }
+    o.json()
+}
+
+priv fn ad_kept(field: str, w: AdWanted, t: AdTables, tables: std.json.DocNode, defs: std.json.DocNode) -> Vec<str> fails { DrawingError } {
+    let out: Vec<str> = []
+    let prefix = "$field:"
+    for id in t.order {
+        if !id.starts_with(prefix) || !w.seen.contains(id) { continue }
+        let pos = t.held.get_cloned(id) ?? continue
+        out.push(standard_raw(le_node(cad_field(if t.own.contains(id) { defs } else { tables },field),pos)?))
+    }
+    out
+}
+
+// The stand-in of a file's Standard: the name, or it with a number of 2 or more.
+priv fn ad_stand_in(name: str) -> bool {
+    let key = name.ascii_upper_str()
+    if !key.starts_with(RW_DXF_STANDARD) { return false }
+    let rest = key[RW_DXF_STANDARD.len()..key.len()].clone()
+    if rest.is_empty() { return true }
+    if rest.len() < 2 || rest.byte(0) != '-' || rest.byte(1) == '0' || rest == "-1" { return false }
+    for i in 1..rest.len() { if rest.byte(i) < '0' || rest.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn ad_named(name: str) -> str { if ad_stand_in(name) { "Standard" } else { name.clone() } }
+
+// One space's list of additions: model space's, or a layout's by its place
+// among the layouts of the edit.
+priv struct AdList { paper: bool, layout: str, units: str, cursor: std.json.DocFields }
+
+// The layouts an edit adds to, in the order it holds them.
+priv fn ad_sheets(a: std.json.DocNode) -> Vec<ModelMember> {
+    let .Some(add) = a.get("additions") else { return [] }
+    let .Some(layouts) = add.get("layouts") else { return [] }
+    edit_members(layouts)
+}
+
+// The spaces an edit adds to: model space first, then each layout.
+priv fn ad_lists(a: std.json.DocNode, r: std.json.DocNode, x: LeIndex) -> Vec<AdList> fails { DrawingError } {
+    let additions = cad_field(a,"additions")
+    let layouts = cad_field(additions,"layouts")
+    let out: Vec<AdList> = []
+    if a.get("additions").is_some() && cad_count(additions,"model") > 0 {
+        let units = match cad_num(cad_field(r,"header"),"insunits").to_u64() {
+            1 => "in", 2 => "ft", 4 => "mm", 5 => "cm", 6 => "m", _ => cad_str(a,"units","in"),
+        }
+        out.push(AdList { paper:false,layout:"",units,cursor:layouts.fields() })
+    }
+    for m in ad_sheets(a) {
+        let cursor = m.cursor
+        let sheet = cursor.next(layouts) ?? continue
+        if sheet.value.len() == 0 { continue }
+        let units = "in"
+        if x.names.get_cloned("layouts/${author_key(m.key)}") is .Some(pos) {
+            if cad_num(le_node(cad_field(r,"layouts"),pos)?,"paperUnits") == 1.0 { units = "mm" }
+        }
+        out.push(AdList { paper:true,layout:m.key.clone(),units,cursor:m.cursor })
+    }
+    out
+}
+
+// Each space's additions drawn. With `dwg` the plan takes only what the DWG
+// of each drawing holds, whose files come with it.
+priv fn ad_spaces(a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, dwg: bool) -> (Vec<AdSpace>,Vec<DeFile>) fails { DrawingError } {
+    let additions = cad_field(a,"additions")
+    let layouts = cad_field(additions,"layouts")
+    let defs = cad_field(additions,"definitions")
+    let source = read_json(eb_tables_of(r)?)?
+    let tables = cad_field(source.root(),"tables")
+    let names = ad_tables(tables,defs)?
+    let spaces: Vec<AdSpace> = []
+    let drawn: Vec<DeFile> = []
+    let files = RwDxfMedia {}
+    rw_dxf_media_index(r,mut files)
+    let work = RwDxfWork { next:0 }
+    for item in ad_lists(a,r,x)? {
+        let cursor = item.cursor
+        let list = if item.paper { (cursor.next(layouts) ?? continue).value } else { cad_field(additions,"model") }
+        let fits = AdFits {}
+        let drawing = ad_drawing(list,item.units,names,tables,defs,r,x,mut fits)?
+        let s = ad_space(item.paper,item.layout,drawing,move fits,list)?
+        let geometry = read_json(s.geometry)?
+        for (h,name) in rw_dxf_media_names(geometry.root(),mut files,mut work)?.entries_cloned() { s.files.insert(ad_hex(h),name.clone()) }
+        if dwg {
+            let bytes = dwg_drawing(drawing) catch {
+                DrawingError { message, .. } => { fail drawing_error("The additions cannot be written as DWG: $message") }
+            }
+            let w = de_open(bytes)?
+            for h in w.doc.handles { let _ = s.written.insert(h) }
+            drawn.push(move w)
+        } else { for h in s.own { let _ = s.written.insert(h) } }
+        spaces.push(move s)
+    }
+    (move spaces,move drawn)
+}
