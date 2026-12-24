@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   createDrawing,
+  dwgEditor,
+  dxfEditor,
+  editDrawing,
   inspectReadDimensions,
   inspectReadText,
   readPicture,
@@ -10,6 +13,7 @@ import {
   readDWG,
   toDXF,
   toDWG,
+  toPDF,
   toSVG,
   withTextFonts,
   readTextFont,
@@ -17,13 +21,41 @@ import {
 import { leaderTargets } from "../src/picture-marks.ts";
 import { createAdapters } from "./engine.mjs";
 
+const fontFile = readFileSync(
+  new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
+);
+
+// The font with its PostScript name written over in place.
+function renamed(font, name) {
+  const file = Buffer.from(font);
+  const tables = Array.from({ length: file.readUInt16BE(4) }, (_, i) => 12 + 16 * i);
+  const table = tables.find((at) => file.toString("latin1", at, at + 4) === "name");
+  const start = file.readUInt32BE(table + 8);
+  const strings = start + file.readUInt16BE(start + 4);
+
+  for (let i = 0; i < file.readUInt16BE(start + 2); i++) {
+    const record = start + 6 + 12 * i;
+
+    if (file.readUInt16BE(record + 6) !== 6) continue;
+    const at = strings + file.readUInt16BE(record + 10);
+    assert.ok(2 * name.length <= file.readUInt16BE(record + 8));
+
+    for (let k = 0; k < name.length; k++) file.writeUInt16BE(name.charCodeAt(k), at + 2 * k);
+  }
+
+  return file;
+}
+
 export async function checkImported(call) {
+  // Pictures, PDFs and edited files Blood answered, rather than TypeScript.
   let pictures = 0;
 
   const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_output" && result && result.length !== 4) pictures++;
+
+    if (/^tsdraft_rewrite_d(xf|wg)$/.test(name) && result) pictures++;
 
     return result;
   });
@@ -150,6 +182,62 @@ export async function checkImported(call) {
     () => engine.readPictureJSON(json, options),
     readPicture(source, { xrefs }),
   );
+
+  // The reference has no linetypes of its own: its layer 0 takes the dashes
+  // of the host's layer, each line at its own scale. Its texts stand furthest
+  // out on every side, and its sheet is plotted at 270 degrees.
+  const plain = createDrawing({ units: "in" });
+  plain.line([0, 0], [6, 0], { linetypeScale: 0.5 });
+  plain.line([0, 0], [0, 6]);
+
+  for (const [i, rotation] of [0, 40, 130, 200, 290].entries()) {
+    const at = [9 * Math.cos(1.3 * i), 9 * Math.sin(1.3 * i)];
+    plain.text(at, "Room", { height: 0.3, rotation });
+  }
+
+  const dashed = createDrawing({ units: "in" });
+  dashed.linetype({ name: "DASHY", pattern: [0.5, -0.25] });
+  dashed.xref("BASE", "base.dwg", { attach: true });
+  dashed.layer("WALLS", { linetype: "DASHY", color: 3 }, () => dashed.insert("BASE", [5, 5]));
+  dashed.layout("P-1", { paper: "ANSI B" }, () => dashed.circle([3, 3], 0.5));
+  const outer = await readDXF(toDXF(dashed.build()), { geometry: true });
+  const inner = await readDXF(toDXF(plain.build()), { geometry: true });
+  const turned = { ...outer, layouts: outer.layouts.map((l) => ({ ...l, plotRotation: 3 })) };
+
+  for (const layout of [undefined, "P-1"]) {
+    const options = { xrefs: { BASE: inner }, layout };
+    check("dashes", () => engine.readPicture(turned, options), readPicture(turned, options));
+  }
+
+  const single = createDrawing({ units: "in" });
+  single.textStyle({ name: "BODY", font: "Arial" });
+  single.layout("A", { paper: "ANSI A" }, () => single.text([1, 2], "45° Ø", { style: "BODY" }));
+  const noted = single.build();
+  const fonts = { Arial: renamed(fontFile, "Jet Bräins(M)/") };
+  check("font name", () => engine.toPDF(noted, { fonts }), toPDF(noted, { fonts }));
+
+  // A note keeps the paragraph and font codes its new text gives, and words
+  // replaced in a paragraph stay words. The editor writes a file in Blood
+  // when it has read it there too.
+  marked.paragraph("SEE PLANS", { at: [1, 20], height: 0.5 });
+  const marks = marked.build();
+  const path = { replace: ["PLANS", "C:\\Plans {A}"] };
+
+  const dxf = new TextEncoder().encode(toDXF(marks));
+
+  for (const [name, host, bytes, kind, text] of [
+    ["dxfEditor", dxfEditor, dxf, "multileader", "\\pi1;NEW"],
+    ["dxfEditor", dxfEditor, dxf, "multileader", "\\fArial|b1;NEW"],
+    ["dxfEditor", dxfEditor, dxf, "mtext", path],
+    ["dwgEditor", dwgEditor, toDWG(marks), "mtext", path],
+  ]) {
+    const editor = engine[name];
+    const read = await editor.read(bytes);
+    const { handle } = read.model.entities.find((e) => e.kind === kind);
+    const from = { file: "plan", name: "revision", sha256: read.sha256 };
+    const edit = editDrawing(from, (e) => e.change(handle, { text })).build(read);
+    check(name + " " + kind, () => editor.edit(bytes, edit, read), host.edit(bytes, edit, read));
+  }
 
   const map = readFileSync(new URL("../examples/vicinity-map.png", import.meta.url));
   const maps = { xrefs: {}, pageSizes: Object.create(null) };
@@ -315,10 +403,7 @@ export async function checkImported(call) {
     assert.deepEqual(engine.readPicture(base, { pageSizes }), readPicture(base, { pageSizes }));
   }
 
-  const font = readTextFont(
-    "test.ttf",
-    readFileSync(new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url)),
-  );
+  const font = readTextFont("test.ttf", fontFile);
 
   const attached = withTextFonts(
     {
