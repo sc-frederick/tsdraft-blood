@@ -152,6 +152,7 @@ await compare(
     end,
 );
 
+// Broken files read as TypeScript reads them, or are refused in its words.
 for (const input of [
   "",
   "AutoCAD Binary DXF\r\n",
@@ -168,10 +169,20 @@ for (const input of [
   start + "0\nVERTEX\n" + end,
   start + "0\nTEXT\n1\n" + "x".repeat(1048577) + "\n" + end,
 ]) {
+  const refused = await readDXF(input, { geometry: true }).then(
+    () => undefined,
+    (error) => error.message,
+  );
+
+  if (refused === undefined) {
+    await compare(JSON.stringify(input.slice(0, 60)), input);
+    continue;
+  }
+
   const result = run(input, true);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, "");
-  assert.match(result.stderr, /DXF/i);
+  assert.equal(result.stderr, `tsdraft-blood: ${refused}\n`);
 }
 
 for (const path of process.argv.slice(3)) {

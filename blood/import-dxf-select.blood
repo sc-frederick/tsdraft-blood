@@ -4,7 +4,9 @@ priv struct DxQueued {
     target: u64
     value: str
     unread: bool = false
+    own_picture: bool = false
     cost: u8 = 0
+    dictionary: Option<str> = .None
 }
 
 // For fixed-size geometry we already know the read_entity_cost without
@@ -24,46 +26,88 @@ priv fn dx_fixed_cost(r: DxRecord) -> u8 {
     1+points
 }
 
-priv fn dx_windows(mut d: DxImport) fails { DrawingError } {
-    let by_name: std.BTreeMap<str,u64> = std.BTreeMap.new()
-    for i in 0..d.layouts.len() {
-        let layout = d.layouts[i]
-        if layout.space == "*MODEL_SPACE" || layout.name.ascii_upper_str() == "MODEL" { continue }
-        let key = author_record_key("layouts",layout.name)
-        if !by_name.contains(key) { by_name.insert(move key,i) }
+/// The paper spaces of the layouts `only` names, the first of each name in tab order.
+priv fn dx_papers(part: ReadPart, s: DxSymbols) -> std.BTreeSet<str> fails { DrawingError } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let layouts: Vec<DxLayout> = []
+    for r in s.layouts { layouts.push(dx_layout(r,s)?) }
+    if layouts.is_empty() { layouts.push(DxLayout { name:"Layout1",tab:1.0,space:"*PAPER_SPACE" }) }
+    layouts.sort_by() { a,b => if a.tab < b.tab { .Less } else if a.tab > b.tab { .Greater } else { .Equal } }
+    let spelled: std.BTreeSet<str> = std.BTreeSet.new()
+    for layout in layouts {
+        if layout.space == "*MODEL_SPACE" || std.text.upper(layout.name) == "MODEL" || !spelled.insert(layout.name.clone()) { continue }
+        if part.kept.contains(author_record_key("layouts",layout.name)) { out.insert(layout.space.clone()) }
     }
-    for i in 0..d.part.requested.len() {
-        let name = d.part.requested[i]
-        let key = author_record_key("layouts",name)
-        let index = by_name.get_cloned(key) ?? fail drawing_error("No DXF paper layout named $name")
-        let layout = d.layouts[index]
-        d.part.spelled.push(std.json.encode(layout.name))
-        let id = d.index.get_cloned(layout.space) ?? 0
-        if id == 0 { continue }
-        d.spaces[id].selected = true
-        if layout.shared { continue }
-        for j in 0..d.spaces[id].viewports.len() {
-            if j == 0 && d.spaces[id].skip_first { continue }
-            let doc = read_json(d.spaces[id].viewports[j])?
-            d.part.viewport(doc.root())?
-        }
-    }
+    out
 }
 
-priv fn dx_select(mut d: DxImport) fails { DrawingError } {
+priv fn dx_no_layout(name: str, mut listed: Vec<str>) -> DrawingError {
+    let more = if listed.len() > 50 { ", and ${listed.len()-50} more" } else { "" }
+    listed.truncate(50)
+    let held = if listed.is_empty() { "none" } else { std.text.join(listed,", ") }
+    drawing_error("the file has no layout named $name; it has $held$more")
+}
+
+/// What the layouts `only` names show, by the file's paper layouts in tab order.
+priv fn dx_windows(mut d: DxImport) fails { DrawingError } {
+    if !d.part.problem.is_empty() { fail drawing_error(d.part.problem) }
+    let by_name: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    // A layout's own view of its paper is numbered 1 only where the file
+    // opens, so the first viewport of each space is no window either.
+    let own: std.BTreeSet<str> = std.BTreeSet.new()
+    let listed: Vec<str> = []
+    for i in 0..d.layouts.len() {
+        let layout = d.layouts[i]
+        if layout.space == "*MODEL_SPACE" || std.text.upper(layout.name) == "MODEL" { continue }
+        listed.push(std.json.encode(layout.name))
+        let key = author_record_key("layouts",layout.name)
+        if !by_name.contains(key) { by_name.insert(move key,i) }
+        if layout.shared { continue }
+        if d.index.get_cloned(layout.space) is .Some(id) {
+            if !d.spaces[id].own.is_empty() { own.insert(d.spaces[id].own.clone()) }
+        }
+    }
+    for i in 0..d.part.requested.len() {
+        if d.part.odd == .Some(i) { break }
+        let name = d.part.requested[i]
+        let key = author_record_key("layouts",name)
+        let index = by_name.get_cloned(key) ?? {
+            if key == author_record_key("layouts","Model") {
+                fail drawing_error("`only` names `Model`: model space is read as the layouts show it, or whole without `only`")
+            }
+            fail dx_no_layout(std.json.encode(name),mut listed)
+        }
+        d.part.spelled.push(std.json.encode(d.layouts[index].name))
+        if !d.layouts[index].shared && d.index.get_cloned(d.layouts[index].space) is .Some(id) {
+            for j in 0..d.spaces[id].viewports.len() {
+                let doc = read_json(d.spaces[id].viewports[j])?
+                if !own.contains(dx_key(cad_str(doc.root(),"handle"))) { d.part.viewport(doc.root()) }
+            }
+        }
+        if d.part.windows.len()-d.part.areas.len() > 1024 {
+            fail drawing_error("the layouts `only` names hold more than 1024 viewports; read them a few at a time")
+        }
+    }
+    if !d.part.broken.is_empty() { fail dx_no_layout(d.part.broken,mut listed) }
+    if d.part.odd.is_some() { fail drawing_error("`only` names a layout by a value that is not a string") }
+    if d.part.flawed { fail drawing_error("an area of `only` is not two corners whose numbers are finite") }
+    d.part.fits()?
+}
+
+priv fn dx_select(mut d: DxImport, s: DxSymbols) fails { DrawingError } {
     let index = ReadBoxes {}
     if d.part.active {
         dx_windows(mut d)?
         if !d.part.everything {
             index = read_boxes(d.styles,d.dims,d.blocks)?
-            index.late_leader_blocks = true
-            index.fields = std.mem.replace(mut d.fields.reached,std.BTreeMap.new())
+            index.late_blocks = true
+            if d.part.field_text { index.fields = std.mem.replace(mut d.fields.reached,std.BTreeMap.new()) }
         }
     }
+    let model = d.index.get_cloned("*MODEL_SPACE") ?? DX_NO_SPACE
     let room = ReadRoom {}
     for item in mut d.order {
         let id = item.target
-        if d.part.active && id != 0 && !d.spaces[id].selected { continue }
         let value = std.mem.replace(mut item.value,"")
         if item.cost != 0 {
             if room.take(item.cost.to_u64(),false) { d.spaces[id].entities.push(move value) }
@@ -72,12 +116,14 @@ priv fn dx_select(mut d: DxImport) fails { DrawingError } {
         }
         let doc = read_json(value)?
         let e = doc.root()
-        if d.part.active && id == 0 && !d.part.everything && !item.unread && !d.part.keeps(index.entity(d.blocks,e)?) {
+        index.own_picture = item.own_picture
+        if d.part.active && id == model && !d.part.everything && !item.unread && !d.part.keeps(index.entity(d.blocks,e)?) {
             d.spaces[id].other.add("outside what was read")
             continue
         }
         let cost = if item.unread { 3+read_chars(e,"kind")+read_chars(e,"layer") } else { read_entity_cost(e) }
         if !room.take(cost,false) { d.spaces[id].other.add("past the limit"); continue }
+        if item.dictionary is .Some(dictionary) { dx_fields(mut value,mut d.fields,s,dictionary)? }
         if item.unread { d.spaces[id].unread.push(move value) }
         else { d.spaces[id].entities.push(move value) }
     }
@@ -94,7 +140,7 @@ test "DXF import fixed costs agree with the complete geometry model" {
         ] }
         let space = DxSpace {}
         let symbols = DxSymbols {}
-        let _ = dx_entity(mut space,r,[],mut symbols,true,false,false,"",b"",ReadPart {})?
+        let _ = dx_entity(mut space,r,[],mut symbols,true,false,false,b"",ReadPart {},r.name(8,"0")?)?
         assert space.entities.len() == 1
         let doc = read_json(space.entities[0])?
         assert dx_fixed_cost(r).to_u64() == read_entity_cost(doc.root())

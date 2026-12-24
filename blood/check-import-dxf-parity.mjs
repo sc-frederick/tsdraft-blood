@@ -227,10 +227,7 @@ for (const record of [
   groups(0, "POLYLINE", 0, "VERTEX", 70, "bad", 0, "SEQEND"),
   groups(0, "LINE") + groups(8, "layer").repeat(200001),
 ]) {
-  const input = Buffer.from(drawing(record));
-
-  for (const geometry of [false, true])
-    assert.equal(readSnapshot(call, symbol, input, geometry), undefined);
+  await compare("numbers and counts past what an edit takes", drawing(record));
 }
 
 const mlineVertex = (x, start) =>
@@ -532,9 +529,12 @@ for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLIN
 
   for (const input of [source, bytes]) {
     const options = { geometry: true };
-    assert.equal(readObject(call, input, options), undefined);
     const expected = await readDXF(input, options).catch((error) => error);
     assert.equal(expected.name, "ReadError");
+    assert.throws(() => readObject(call, input, options), {
+      name: expected.name,
+      message: expected.message,
+    });
     await assert.rejects(engine.readDXF(input, options), {
       name: expected.name,
       message: expected.message,

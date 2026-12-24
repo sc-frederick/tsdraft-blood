@@ -9,7 +9,7 @@ priv struct DxLayer {
     priv weights: DxCounts = DxCounts {},
 }
 
-priv struct DxSpace {
+pub struct DxSpace {
     priv layers: Vec<DxLayer> = [],
     priv index: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     priv texts: Vec<str> = [],
@@ -22,8 +22,20 @@ priv struct DxSpace {
     priv unread: Vec<str> = [],
     priv other: DxCounts = DxCounts {},
     priv sheet: DxJson = DxJson {},
-    priv skip_first: bool = false,
-    priv selected: bool = false,
+    // The handle of the first viewport, where it is the paper's own.
+    priv own: str = "",
+    // What the census counts past the most it lists.
+    priv counts: [u64; 3] = [0u64; 3],
+    priv views: u64 = 0,
+    priv capped: bool = false,
+}
+
+pub fn DxSpace.list(mut space: DxSpace, kind: u64, move item: str) {
+    space.counts[kind] += 1
+    if space.counts[kind] > DX_LISTED { space.capped = true; return }
+    if kind == 0 { space.texts.push(move item) }
+    else if kind == 1 { space.dimensions.push(move item) }
+    else { space.inserts.push(move item) }
 }
 
 priv fn dx_census(space: DxSpace) -> str {
@@ -38,20 +50,21 @@ priv fn dx_census(space: DxSpace) -> str {
         layers.put(row.name, item.json())
     }
     let counts = DxJson {}
-    counts.num("texts", space.texts.len().to_f64())
-    counts.num("dimensions", space.dimensions.len().to_f64())
-    counts.num("inserts", space.inserts.len().to_f64())
+    counts.num("texts", space.counts[0].to_f64())
+    counts.num("dimensions", space.counts[1].to_f64())
+    counts.num("inserts", space.counts[2].to_f64())
     let o = DxJson {}
     o.put("layers", layers.json())
     o.array("texts", space.texts)
     o.array("dimensions", space.dimensions)
     o.array("inserts", space.inserts)
     o.put("counts", counts.json())
-    o.flag("capped", false)
+    o.flag("capped", space.capped)
     o.json()
 }
 
-priv fn dx_count(mut space: DxSpace, r: DxRecord, layer: str, sign: f64) fails { DrawingError } {
+priv fn dx_count(mut space: DxSpace, r: DxRecord, layer: str, face: f64) fails { DrawingError } {
+    let sign = if face < 0.0 { -1.0 } else { 1.0 }
     let i = space.index.get_cloned(layer) ?? space.layers.len()
     if i == space.layers.len() {
         space.index.insert(layer.clone(), i)
@@ -59,7 +72,7 @@ priv fn dx_count(mut space: DxSpace, r: DxRecord, layer: str, sign: f64) fails {
     }
     space.layers[i].kinds.add(r.kind)
     if r.n(62, 256.0) != 256.0 || r.has(420) { space.layers[i].color += 1 }
-    if r.has(6) && r.raw(6).trim().ascii_upper_str() != "BYLAYER" { space.layers[i].linetype += 1 }
+    if r.has(6) && std.text.upper(def_trim(r.raw(6))) != "BYLAYER" { space.layers[i].linetype += 1 }
     if r.n(370, -1.0) != -1.0 {
         space.layers[i].weight += 1
         space.layers[i].weights.add(model_number(r.n(370)))
@@ -76,25 +89,25 @@ priv fn dx_count(mut space: DxSpace, r: DxRecord, layer: str, sign: f64) fails {
             o.text("style", r.name(7, "Standard")?)
             o.put("at", r.xy(10, sign))
             o.num("height", r.n(40))
-            if r.kind == "MTEXT" && !dx_long_paragraph(r) { dx_heights(mut o, dx_mtext(r)?, r.n(40)) }
-            space.texts.push(o.json())
+            if r.kind == "MTEXT" && !dx_long_paragraph(r) { dx_heights(mut o, dx_mtext_raw(r), r.n(40)) }
+            space.list(0,o.json())
         }
         "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
             o.text("style", r.name(3, "Standard")?)
             o.put("at", if r.has(11) { r.xy(11, sign) } else { r.xy(10) })
-            let acad = r.section("ACAD", 1001)
+            let acad = dx_xdata(r,"ACAD")
             let overrides = false
             for p in acad.groups {
                 if p.code == 1000 && p.value == "DSTYLE" { overrides = true }
             }
             o.flag("overrides", overrides)
-            space.dimensions.push(o.json())
+            space.list(1,o.json())
         }
         "INSERT" => {
             o.text("block", r.name(2)?)
             o.put("at", r.xy(10, sign))
             o.put("scale", dx_xy(sign*r.n(41, 1.0), r.n(42, 1.0)))
-            space.inserts.push(o.json())
+            space.list(2,o.json())
         }
         _ => {}
     }
@@ -107,43 +120,46 @@ priv fn dx_view_center(r: DxRecord) -> str {
     dx_xy(r.n(17)+x*js_cos(t)-y*js_sin(t), r.n(27)+x*js_sin(t)+y*js_cos(t))
 }
 
-priv fn dx_viewport(mut space: DxSpace, r: DxRecord, layer: str, s: DxSymbols) fails { DrawingError } {
+/// False for a view whose numbers go past the doubles.
+priv fn dx_viewport(mut space: DxSpace, r: DxRecord, layer: str, s: DxSymbols) -> bool fails { DrawingError } {
     let o = DxJson {}
     let height = r.n(41)
     let view = r.n(45)
+    let ratio = if view > 0.0 { height/view } else { 0.0 }
+    let center = dx_view_center(r)
+    if !ratio.is_finite() || center.contains(DX_PAST) { return false }
+    if space.views >= DX_LISTED { space.capped = true; return true }
+    space.views += 1
     if r.n(69) == 1.0 {
         if space.sheet.fields.is_empty() {
-            space.sheet.put("center", dx_view_center(r))
+            let width = if height > 0.0 { view*r.n(40)/height } else { 0.0 }
+            space.sheet.put("center", center)
             space.sheet.num("height", view)
-            space.sheet.num("width", if height > 0.0 { view*r.n(40)/height } else { 0.0 })
+            space.sheet.num("width", width)
         }
-        return
+        return true
     }
     o.optional("handle", r.handle())
     o.text("layer", layer)
     o.put("center", r.xy(10))
     o.num("width", r.n(40))
     o.num("height", height)
-    o.put("viewCenter", dx_view_center(r))
+    o.put("viewCenter", center)
     o.num("viewHeight", view)
-    o.num("ratio", if view > 0.0 { height/view } else { 0.0 })
+    o.num("ratio", ratio)
     o.num("twist", r.n(51))
     let flags = r.bits(90)
-    o.flag("on", if r.has(90) { (flags & 0x20000) == 0 } else { r.n(68, 1.0) != 0.0 })
+    o.flag("on", if r.number(90).is_some() { (flags & 0x20000) == 0 } else { r.n(68, 1.0) != 0.0 })
     o.flag("turnedView", r.n(16) != 0.0 || r.n(26) != 0.0 || r.n(36, 1.0) <= 0.0)
     if (flags & 0x10000) != 0 { o.optional("clipBy", r.handle(340)) }
     let names: Vec<str> = []
-    let size: u64 = 0
     for p in r.groups {
-        if p.code != 331 { continue }
-        let name = s.lookup("LAYER", p.value)
-        size += name.len()
-        if size > 1048576 { fail drawing_error("DXF viewport layer names exceed limit") }
-        names.push(std.json.encode(if name.is_empty() { p.value.clone() } else { name.clone() }))
+        if p.code == 331 { names.push(std.json.encode(s.found("LAYER",p.value) ?? p.value.clone())) }
     }
     o.array("frozenLayers", names)
-    if space.sheet.fields.is_empty() && space.viewports.is_empty() && r.n(69) == 0.0 && !r.handle().is_empty() { space.skip_first = true }
+    if space.views == 1 && r.n(69) == 0.0 { space.own = dx_key(r.handle()) }
     space.viewports.push(o.json())
+    true
 }
 
 priv struct DxLayout {
@@ -155,18 +171,22 @@ priv struct DxLayout {
 }
 
 priv fn dx_layout(r: DxRecord, s: DxSymbols) -> DxLayout fails { DrawingError } {
-    let layout = r.section("AcDbLayout")
-    let plot = r.section("AcDbPlotSettings")
+    let layout = dx_subclass(r,"AcDbLayout")
+    let plot = dx_subclass(r,"AcDbPlotSettings")
     let o = DxJson {}
     o.optional("handle", r.handle())
     if plot.has(4) { o.text("media", plot.name(4)?) }
     if plot.has(2) { o.text("plotter", plot.name(2)?) }
-    if plot.has(44) && plot.has(45) { o.put("paperSize", dx_xy(plot.n(44), plot.n(45))) }
+    if plot.number(44).is_some() && plot.number(45).is_some() { o.put("paperSize", dx_xy(plot.n(44), plot.n(45))) }
     o.number("paperUnits", plot, 72)
-    if plot.has(142) && plot.n(143) > 0.0 { o.num("plotScale", plot.n(142)/plot.n(143)) }
-    o.optional("plotStyleTable", plot.name(7)?)
+    if plot.number(142) is .Some(paper) {
+        let scale = paper/plot.n(143)
+        if plot.n(143) > 0.0 && scale.is_finite() { o.num("plotScale", scale) }
+    }
+    if !plot.raw(7).is_empty() { o.text("plotStyleTable", plot.name(7)?) }
     o.num("plotRotation", plot.n(73))
-    DxLayout { info: move o, name: layout.name(1)?, tab: layout.n(71), space: s.lookup("BLOCK_RECORD", layout.raw(330)).ascii_upper_str() }
+    let space = std.text.upper(s.lookup("BLOCK_RECORD", layout.raw(330)))
+    DxLayout { info: move o, name: layout.name(1)?, tab: layout.n(71), space: move space }
 }
 
 priv fn dx_space_json(mut o: DxJson, space: DxSpace, geometry: bool, paper: bool) {

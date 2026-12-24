@@ -1,7 +1,8 @@
 namespace tsdraft
 
-priv fn dx_color(bits: i64) -> str {
-    if bits < -2147483648 || bits > 4294967295 { return "" }
+priv fn dx_color(value: f64) -> str {
+    if !value.is_finite() || value != value.trunc() || value < -2147483648.0 || value > 4294967295.0 { return "" }
+    let bits = value.to_i64()
     let o = DxJson {}
     match (bits >> 24) & 255 {
         192 => {}
@@ -14,112 +15,127 @@ priv fn dx_color(bits: i64) -> str {
 }
 
 priv fn dx_note_color(mut o: DxJson, field: str, r: DxRecord, code: i64) {
-    let color = dx_color(r.bits(code))
+    if !r.has(code) { return }
+    let color = dx_color(dx_js(r.raw(code)))
     if !color.is_empty() { o.put(field,color) }
 }
 
 priv fn dx_leader(mut o: DxJson, r: DxRecord) fails { DrawingError } {
     o.text("kind","leader")
     o.text("style",r.name(3,"Standard")?)
-    o.array("points",dx_points(r,10))
+    o.array("points",dx_points(dx_pairs(r,10)))
     o.text("shaft",if r.n(72) == 1.0 { "curved" } else { "straight" })
     o.flag("arrowhead",r.n(71,1.0) != 0.0)
     o.optional(if r.n(73,3.0) == 3.0 { "annotation" } else { "note" },r.handle(340))
     o.number("annotationType",r,73)
-    if r.has(75) { o.flag("hook",r.n(75) == 1.0) }
-    if r.has(74) { o.flag("hookWithHorizontal",r.n(74) == 1.0) }
-    if r.has(211) || r.has(221) { o.put("horizontal",dx_xy(r.n(211,1.0),r.n(221))) }
+    if r.number(75) is .Some(n) { o.flag("hook",n == 1.0) }
+    if r.number(74) is .Some(n) { o.flag("hookWithHorizontal",n == 1.0) }
+    if r.number(211).is_some() || r.number(221).is_some() { o.put("horizontal",dx_xy(r.n(211,1.0),r.n(221))) }
 }
 
-priv fn dx_root(mut o: DxJson, root: DxRecord, shafts: Vec<str>) {
-    o.put("at",root.xy(10))
-    o.put("direction",if root.has(11) { root.xy(11) } else { "[1,0]" })
-    o.num("landing",root.n(40))
-    o.array("shafts",shafts)
+/// A root of a multileader: the first value of each of its groups, and each of its leader lines.
+priv struct DxRoot { groups: DxRecord = DxRecord {}, shafts: Vec<str> = [], colors: Vec<str> = [] }
+
+pub fn DxRoot.write(root: DxRoot, mut o: DxJson) {
+    let r = root.groups
+    o.put("at",r.pair(10,"[0,0]"))
+    o.put("direction",r.pair(11,"[1,0]"))
+    o.num("landing",r.n(40))
+    o.array("shafts",root.shafts)
 }
 
 // In a multileader the same codes mean different things in a root, a
 // shaft, the surrounding context, and the record after that context.
 priv fn dx_multileader(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool fails { DrawingError } {
     let context = DxRecord {}
-    let root = DxRecord {}
-    let line = DxRecord {}
     let after = DxRecord {}
-    let roots: Vec<str> = []
-    let shafts: Vec<str> = []
-    let colors: Vec<str> = []
+    let labels = DxRecord {}
+    let roots: Vec<DxRoot> = []
+    let line: Vec<str> = []
+    let color: Option<str> = .None
     let state = "before"
     let app = false
-    for p in r.groups {
-        let c = p.code
-        if c == 102 { app = p.value.trim().starts_with("{"); continue }
+    for i in 0..r.groups.len() {
+        let c = r.groups[i].code
+        let value = r.groups[i].value
+        if c == 102 { app = def_trim(value).starts_with("{"); continue }
         if app { continue }
+        // The groups that open and close a part may carry spaces.
+        let mark = if c >= 300 && c <= 305 { def_trim(value) } else { "" }
         if state == "before" {
-            if c == 300 && p.value.trim() == "CONTEXT_DATA{" { state = "context" }
-        } else if state == "context" {
-            if c == 301 && p.value.trim() == "}" { state = "after" }
-            else if c == 302 && p.value.trim() == "LEADER{" {
-                state = "root"
-                root.groups.clear()
-                shafts.clear()
-                colors.clear()
-            } else { context.groups.push(DxPair { code:c,value:p.value.clone() }) }
-        } else if state == "root" {
-            if c == 304 && p.value.trim() == "LEADER_LINE{" {
-                state = "line"
-                line.groups.clear()
-            } else if c == 303 {
-                state = "context"
-                let a = DxJson {}
-                dx_root(mut a,root,shafts)
-                if roots.is_empty() { dx_root(mut o,root,shafts) }
-                a.array("shaftColors",colors)
-                if root.n(291) == 1.0 { a.flag("hasDirection",true) }
-                if root.n(271) == 1.0 { a.flag("vertical",true) }
-                if root.n(31) != 0.0 { a.num("directionZ",root.n(31)) }
-                roots.push(a.json())
-            } else { root.groups.push(DxPair { code:c,value:p.value.clone() }) }
-        } else if state == "line" {
+            if c == 300 && mark == "CONTEXT_DATA{" { state = "context" }
+            continue
+        }
+        if state == "context" && c == 301 && mark == "}" { state = "after"; continue }
+        if state == "context" && c == 302 && mark == "LEADER{" { state = "root"; roots.push(DxRoot {}); continue }
+        if state == "root" && c == 304 && mark == "LEADER_LINE{" {
+            state = "line"
+            line = []
+            color = .None
+            continue
+        }
+        if state == "line" {
             if c == 305 {
                 state = "root"
-                shafts.push(dx_array(dx_points(line,10)))
-                let color = dx_color(line.bits(92))
-                colors.push(if color.is_empty() { "null" } else { color.clone() })
-            } else { line.groups.push(DxPair { code:c,value:p.value.clone() }) }
-        } else { after.groups.push(DxPair { code:c,value:p.value.clone() }) }
+                let last = roots.len()-1
+                roots[last].shafts.push(dx_array(line))
+                let shown = if color is .Some(held) { dx_color(dx_js(held)) } else { "" }
+                roots[last].colors.push(if shown.is_empty() { "null" } else { shown })
+            } else if c == 10 && i+1 < r.groups.len() && r.groups[i+1].code == 20 {
+                line.push(dx_xy(dx_js(value),dx_js(r.groups[i+1].value)))
+            } else if c == 92 && color.is_none() { color = .Some(value.clone()) }
+            continue
+        }
+        if state == "root" && c == 303 { state = "context"; continue }
+        let pair = DxPair { code:c, value:value.clone() }
+        if state == "root" { let last = roots.len()-1; roots[last].groups.groups.push(move pair) }
+        else if state == "context" { context.groups.push(move pair) }
+        else if c == 330 || (c == 302 && !labels.groups.is_empty()) { labels.groups.push(move pair) }
+        else { after.groups.push(move pair) }
     }
-    if state != "after" { fail drawing_error("Incomplete DXF MULTILEADER context") }
-    let note = context.n(290,if after.n(172,2.0) == 2.0 { 1.0 } else { 0.0 }) == 1.0
-    let block = !note && context.n(296,if after.n(172,2.0) == 1.0 { 1.0 } else { 0.0 }) == 1.0
-    if block { dx_leader_block(mut o,context,after,s)? }
-    if note && (context.n(11).abs() > 1e-9 || context.n(21).abs() > 1e-9 || context.n(31,1.0) <= 0.0) {
+    let content = after.n(172,2.0)
+    let note = context.n(290,if content == 2.0 { 1.0 } else { 0.0 }) == 1.0
+    let block = !note && context.n(296,if content == 1.0 { 1.0 } else { 0.0 }) == 1.0
+    // The normal of the note is groups 11, 21 and 31 of the context, and of the block 14, 24 and 34.
+    let up = if note { 11i64 } else { 14 }
+    if (note || block) && !(context.n(up).abs() <= 1e-9 && context.n(up+10).abs() <= 1e-9 && context.n(up+20,1.0) > 0.0) {
         return false
     }
-    let text_at = context.xy(if block { 15 } else if note && context.has(12) { 12 } else { 10 })
+    if block { dx_leader_block(mut o,context,after,labels,s)? }
+    let text_at = context.pair(if block { 15 } else if note && context.has(12) { 12 } else { 10 },"[0,0]")
     if roots.is_empty() {
         o.put("at",text_at)
         o.put("direction","[1,0]")
         o.put("shafts","[]")
         o.num("landing",0.0)
-    }
+    } else { roots[0].write(mut o) }
     o.text("kind","multileader")
-    o.array("roots",roots)
-    let shaft = dx_shaft(if after.has(170) { after.bits(170) } else { 1 })
+    let list: Vec<str> = []
+    for root in roots {
+        let a = DxJson {}
+        root.write(mut a)
+        a.array("shaftColors",root.colors)
+        if root.groups.n(291) == 1.0 { a.flag("hasDirection",true) }
+        if root.groups.n(271) == 1.0 { a.flag("vertical",true) }
+        if root.groups.n(31) != 0.0 { a.num("directionZ",root.groups.n(31)) }
+        list.push(a.json())
+    }
+    o.array("roots",list)
+    let shaft = dx_shaft(after.n(170,1.0))
     o.text("shaft",shaft)
     o.text("text",if note { dx_text(context.raw(304))? } else { "" })
     o.put("textAt",text_at)
-    o.num("textAttachment",context.n(171,1.0))
-    o.num("width",context.n(43))
-    o.put("textDirection",if note && context.has(13) { context.xy(13) } else { "[1,0]" })
-    o.num("lineSpacing",context.n(45,1.0))
+    o.num("textAttachment",if note { context.n(171,1.0) } else { 1.0 })
+    o.num("width",if note { context.n(43) } else { 0.0 })
+    o.put("textDirection",if note { context.pair(13,"[1,0]") } else { "[1,0]" })
+    o.num("lineSpacing",if note { context.n(45,1.0) } else { 1.0 })
     o.text("lineSpacingStyle",if note && context.n(170) == 2.0 { "exactly" } else { "at-least" })
     if note { dx_note_color(mut o,"textColor",context,90) }
     o.num("overallScale",context.n(40,1.0))
-    o.number("landingGap",context,145)
-    if context.n(44) > 0.0 { o.num("boxHeight",context.n(44)) }
+    if context.has(145) { o.num("landingGap",context.n(145)) }
+    if note && context.n(44) > 0.0 { o.num("boxHeight",context.n(44)) }
     o.num("textHeight",context.n(41))
-    let style = s.lookup("STYLE",if note { context.handle(340) } else { after.handle(343) })
-    o.text("textStyle",if style.is_empty() { "Standard" } else { style.clone() })
+    o.text("textStyle",s.found("STYLE",if note { context.raw(340) } else { after.raw(343) }) ?? "Standard")
     o.num("arrowSize",context.n(140))
     let attach = DxJson {}
     attach.num("left",context.n(174,1.0))
@@ -133,7 +149,7 @@ priv fn dx_multileader(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool fails {
         let mask = DxJson {}
         mask.num("offsetFactor",context.n(141,1.5))
         if context.n(291) != 1.0 {
-            let bits = context.bits(91)
+            let bits = dx_int(context.n(91,3221225472.0))
             let tag = (bits >> 24) & 255
             mask.num("color",if tag == 193 { 0.0 } else if tag == 195 { (bits & 255).to_f64() } else { 256.0 })
         }
@@ -143,83 +159,181 @@ priv fn dx_multileader(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool fails {
     if after.has(170) { stated.text("shaft",shaft) }
     if after.has(291) { stated.flag("dogleg",after.n(291) == 1.0) }
     dx_note_color(mut stated,"shaftColor",after,91)
-    stated.number("shaftLineweight",after,171)
+    if after.has(171) { stated.num("shaftLineweight",after.n(171)) }
     dx_note_color(mut stated,"textColor",after,92)
     dx_note_color(mut stated,"blockColor",after,93)
-    stated.optional("shaftLinetype",s.lookup("LTYPE",after.handle(341)))
+    if s.found("LTYPE",after.raw(341)) is .Some(line) { stated.text("shaftLinetype",line) }
     if !stated.fields.is_empty() { o.put("stated",stated.json()) }
-    o.optional("style",s.lookup("DICT",after.handle(340)))
+    if s.found("LEADERSTYLE",after.raw(340)) is .Some(style) { o.text("style",style) }
     true
 }
 
-priv fn dx_grid(mut o: DxJson, r: DxRecord, s: DxSymbols) fails { DrawingError } {
-    let t = r.section("AcDbTable")
-    let pos = t.find(171)
-    let head = t.part(0,pos)
-    let rows = dx_values(head,141)
-    let cols = dx_values(head,142)
-    if head.n(91) != rows.len().to_f64() || head.n(92) != cols.len().to_f64() || cols.is_empty() || cols.len() > 1000 ||
-        rows.len()*cols.len() > 100000 { fail drawing_error("Inconsistent DXF ACAD_TABLE dimensions") }
-    let cells: Vec<str> = []
-    let index: u64 = 0
-    let size: u64 = 0
-    while pos < t.groups.len() {
-        let end = t.find(171,pos+1)
-        let cell = t.part(pos,end)
-        pos = end
-        let i = index
-        index += 1
-        if cell.n(173) != 0.0 { continue }
-        let item = DxJson {}
-        item.num("row",(i/cols.len()).to_f64())
-        item.num("column",(i%cols.len()).to_f64())
-        item.num("rowSpan",std.num.max(1.0,cell.n(176)))
-        item.num("columnSpan",std.num.max(1.0,cell.n(175)))
-        if cell.n(171) == 2.0 {
-            let block = s.lookup("BLOCK_RECORD",cell.handle(340))
-            item.optional("block",block)
-            if !block.is_empty() && cell.n(174) == 0.0 { item.num("blockScale",cell.n(144,1.0)) }
-        } else {
-            let text = ""
-            let shown = ""
-            for p in cell.groups {
-                if p.code == 1 || p.code == 2 { text.push(p.value) }
-                if p.code == 302 || p.code == 303 { shown.push(p.value) }
-            }
-            item.optional("text",dx_text(if text.is_empty() { shown.clone() } else { text.clone() })?)
+/// A cell while its groups arrive. `text` is what it holds, and `shown` what its value shows.
+priv struct DxCell {
+    block: bool = false
+    merged: bool = false
+    flags: i64 = 0
+    fit: bool = false
+    columns: f64 = 1.0
+    rows: f64 = 1.0
+    record: str = ""
+    own: DxRecord = DxRecord {}
+    no_fill: bool = false
+    has_text: bool = false
+    text: str = ""
+    shown: str = ""
+}
+
+/// Give a code the last value it has, not its first.
+pub fn DxRecord.set(mut r: DxRecord, code: i64, value: str) {
+    let at = r.find(code)
+    if at < r.groups.len() { r.groups[at].value = value.clone() }
+    else { r.groups.push(DxPair { code, value:value.clone() }) }
+}
+
+priv fn dx_span(n: f64) -> f64 { if n > 0.0 && n <= 9007199254740991.0 && n == n.trunc() { n } else { 1.0 } }
+
+priv fn dx_table_double(code: i64) -> bool { (code >= 10 && code <= 59) || (code >= 110 && code <= 149) }
+
+/// A table by the groups every save holds of it: its head, the height of each
+/// row and the width of each column, then each cell, up to ACVALUE_END.
+priv fn dx_grid(mut o: DxJson, r: DxRecord, s: DxSymbols) -> DxReading fails { DrawingError } {
+    let rows: Vec<f64> = []
+    let columns: Vec<f64> = []
+    let cells: Vec<DxCell> = []
+    let row_count: Option<f64> = .None
+    let column_count: Option<f64> = .None
+    let versions = 0u64
+    let no_title: Option<bool> = .None
+    let no_header: Option<bool> = .None
+    let style = ""
+    let record = ""
+    let x: f64 = 1.0
+    let y: f64 = 0.0
+    let broken = false
+    let mismatched = false
+    let stage = 0u64
+    for g in r.table {
+        let c = g.code
+        let value = g.value
+        let n = dx_js(value)
+        if dx_table_double(c) && !n.is_finite() { broken = true; continue }
+        if c == 171 {
+            stage = 1
+            let most = if row_count is .Some(a) { if column_count is .Some(b) { (a*b).min(100000.0) } else { 100000.0 } } else { 100000.0 }
+            if cells.len().to_f64() >= most { mismatched = true; stage = 3; continue }
+            cells.push(DxCell { block:n == 2.0 })
+            continue
         }
-        let flags = cell.bits(91)
-        if (flags & 1) != 0 { item.number("alignment",cell,170) }
-        if (flags & 32) != 0 { item.number("textHeight",cell,140) }
-        if (flags & 8) != 0 { item.number("color",cell,64) }
-        if (flags & 4) != 0 && cell.n(283) == 0.0 { item.number("fill",cell,63) }
-        size += item.fields.len()
-        if size > 8388608 { fail drawing_error("DXF table exceeds output limit") }
-        cells.push(item.json())
+        if stage == 3 { continue }
+        if stage == 0 {
+            match c {
+                280 => { if versions > 0 { no_title = .Some(n == 1.0) }; versions += 1 }
+                281 => { no_header = .Some(n == 1.0) }
+                342 => { let h = def_trim(value); if !dx_handle(h).is_empty() { style = move h } }
+                343 => { let h = def_trim(value); if !dx_handle(h).is_empty() { record = move h } }
+                11 => { x = n }
+                21 => { y = n }
+                91 | 92 => {
+                    if n < 0.0 || !(n <= 9007199254740991.0) || n != n.trunc() {
+                        return .Malformed("ACAD_TABLE whose rows or columns are no whole number")
+                    }
+                    if c == 91 { row_count = .Some(n) } else { column_count = .Some(n) }
+                    let a = row_count ?? 0.0
+                    let b = column_count ?? 0.0
+                    if b > 1000.0 { return .Other("ACAD_TABLE of more than 1000 columns") }
+                    if a*b > 100000.0 { return .Other("ACAD_TABLE of more than 100000 cells") }
+                    if a > 400000.0 { return .Other("ACAD_TABLE of more than 400000 rows") }
+                }
+                141 => { if rows.len().to_f64() >= (row_count ?? 400000.0) { mismatched = true } else { rows.push(n) } }
+                142 => { if columns.len().to_f64() >= (column_count ?? 1000.0) { mismatched = true } else { columns.push(n) } }
+                _ => {}
+            }
+            continue
+        }
+        let last = cells.len()-1
+        if c == 1 || c == 2 { cells[last].has_text = true; cells[last].text.push(value); continue }
+        if stage == 2 {
+            if (c == 302 || c == 303) && cells[last].text.is_empty() { cells[last].shown.push(value) }
+            else if c == 304 { stage = 1 }
+            continue
+        }
+        match c {
+            91 => { if n.abs() <= 9007199254740991.0 && n == n.trunc() { cells[last].flags = dx_int(n) } }
+            173 => { cells[last].merged = n != 0.0 }
+            174 => { cells[last].fit = n != 0.0 }
+            175 => { cells[last].columns = dx_span(n) }
+            176 => { cells[last].rows = dx_span(n) }
+            340 => { let h = def_trim(value); if !dx_handle(h).is_empty() { cells[last].record = move h } }
+            283 => { cells[last].no_fill = n == 1.0 }
+            144 | 170 | 140 | 64 | 63 => {
+                if n.is_finite() { cells[last].own.set(c,value) }
+            }
+            301 => { if def_trim(value) == "CELL_VALUE" { stage = 2 } }
+            _ => {}
+        }
     }
-    if index != rows.len()*cols.len() { fail drawing_error("Inconsistent DXF ACAD_TABLE cell count") }
+    if broken { return .Malformed("ACAD_TABLE with a number that is not finite") }
+    let width = column_count ?? columns.len().to_f64()
+    let height = row_count ?? rows.len().to_f64()
+    if mismatched || rows.len().to_f64() != height || columns.len().to_f64() != width || cells.len().to_f64() != height*width {
+        return .Malformed("ACAD_TABLE whose rows, columns or cells are not as many as it says")
+    }
+    let list: Vec<str> = []
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        if cell.merged { continue }
+        let item = DxJson {}
+        item.num("row",(i/columns.len()).to_f64())
+        item.num("column",(i%columns.len()).to_f64())
+        item.num("rowSpan",cell.rows)
+        item.num("columnSpan",cell.columns)
+        if cell.block {
+            if s.found("BLOCK_RECORD",cell.record) is .Some(block) {
+                item.text("block",block)
+                if !cell.fit { item.num("blockScale",if cell.own.has(144) { dx_js(cell.own.raw(144)) } else { 1.0 }) }
+            }
+        } else { item.optional("text",dx_text(if cell.text.is_empty() { cell.shown.clone() } else { cell.text.clone() })?) }
+        if (cell.flags & 1) != 0 && cell.own.has(170) { item.num("alignment",dx_js(cell.own.raw(170))) }
+        if (cell.flags & 32) != 0 && cell.own.has(140) { item.num("textHeight",dx_js(cell.own.raw(140))) }
+        if (cell.flags & 8) != 0 && cell.own.has(64) { item.num("color",dx_js(cell.own.raw(64))) }
+        if (cell.flags & 4) != 0 && cell.own.has(63) && !cell.no_fill { item.num("fill",dx_js(cell.own.raw(63))) }
+        list.push(item.json())
+    }
     o.text("kind","table")
     o.put("at",r.xy(10))
-    let x = head.n(11)
-    let y = head.n(21)
     let length = js_hypot(x,y)
-    o.put("direction",if length == 0.0 { "[1,0]" } else if (length-1.0).abs() > 1e-9 { dx_xy(x/length,y/length) } else { dx_xy(x,y) })
-    o.array("rows",rows)
-    o.array("columns",cols)
-    o.array("cells",cells)
-    let version = head.find(280)
-    let hidden = if version < head.groups.len() { head.find(280,version+1) } else { version }
-    let style_handle = head.handle(342)
-    let no_title = if hidden < head.groups.len() { dx_num(head.groups[hidden].value) } else { dx_num(s.lookup("TITLE",style_handle)) }
-    let title = !rows.is_empty() && no_title != 1.0
+    o.put("direction",if !length.is_finite() || length == 0.0 { "[1,0]" } else if (length-1.0).abs() > 1e-9 { dx_xy(x/length,y/length) } else { dx_xy(x,y) })
+    let sizes: Vec<str> = []
+    for n in rows { sizes.push(dx_number(n)) }
+    o.array("rows",sizes)
+    sizes = []
+    for n in columns { sizes.push(dx_number(n)) }
+    o.array("columns",sizes)
+    o.array("cells",list)
+    let own: Option<DxTableStyle> = .None
+    let key = dx_key(style)
+    if !style.is_empty() && s.held.find("TABLESTYLE",key) is .Some(at) {
+        for e in s.held.tables {
+            if e.key != key { continue }
+            o.text("style",e.name)
+            own = .Some(dx_table_style(s.held.objects[at]))
+            break
+        }
+    }
+    let hides_title = false
+    let hides_header = false
+    if own is .Some(held) { hides_title = held.no_title; hides_header = held.no_header }
+    let title = !(no_title ?? hides_title) && !rows.is_empty()
     o.flag("title",title)
-    o.flag("header",head.n(281,dx_num(s.lookup("HEADER",style_handle))) != 1.0 && rows.len() > (if title { 1 } else { 0 }))
+    o.flag("header",!(no_header ?? hides_header) && rows.len() > (if title { 1 } else { 0 }))
     let name = r.name(2)?
-    o.optional("block",name)
-    let handle = head.handle(343)
-    o.optional("blockHandle",if handle.is_empty() { s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") ?? "" } else { handle.clone() })
-    // A dictionary entry without a corresponding TABLESTYLE has no name.
-    if s.names.contains("HEADER:${dx_key(style_handle)}") { o.optional("style",s.lookup("DICT",style_handle)) }
+    if !name.is_empty() { o.text("block",name) }
+    if !record.is_empty() { o.text("blockHandle",record) }
+    else if !name.is_empty() && lint_units16(name) <= DX_NAME {
+        if s.handles.get_cloned("BLOCK_RECORD:${author_key(name)}") is .Some(h) { o.text("blockHandle",h) }
+    }
+    .Good
 }
 
 priv struct DxLeaderLabel {
@@ -235,35 +349,31 @@ priv fn dx_label_order(key: str, i: u64) -> u64 {
     if n < 4294967295 { n } else { 4294967295+i }
 }
 
-priv fn dx_leader_block(mut o: DxJson, c: DxRecord, after: DxRecord, s: DxSymbols) fails { DrawingError } {
-    if c.n(14).abs() > 1e-9 || c.n(24).abs() > 1e-9 || c.n(34,1.0) <= 0.0 {
-        fail drawing_error("Unsupported 3D DXF MULTILEADER block")
-    }
+priv fn dx_leader_block(mut o: DxJson, c: DxRecord, after: DxRecord, texts: DxRecord, s: DxSymbols) fails { DrawingError } {
     let block = DxJson {}
     block.text("name",s.lookup("BLOCK_RECORD",c.raw(341,after.raw(344))))
-    block.put("at",c.xy(15))
+    block.put("at",c.pair(15,"[0,0]"))
     block.num("scale",c.n(16,1.0))
     block.num("rotation",c.n(46)*180.0/std.f64.PI)
-    let color = c.bits(93)
-    let tag = (color >> 24) & 255
-    if tag == 193 { block.num("color",0.0) }
-    if tag == 194 { block.num("trueColor",(color & 0xffffff).to_f64()) }
-    if tag == 195 { block.num("color",(color & 255).to_f64()) }
+    if c.has(93) {
+        let color = dx_color(dx_js(c.raw(93)))
+        if color.len() > 2 { block.fields.push(","); block.fields.push(color[1..color.len()-1]) }
+    }
     // Charge each distinct non-null definition, including ones the file
     // never resolves. A later tag cannot fill a slot already spent.
     let held: Vec<DxLeaderLabel> = []
     let used: std.BTreeMap<str,bool> = std.BTreeMap.new()
-    let pos = after.find(330)
-    while pos < after.groups.len() && held.len() < 1000 {
-        let key = dx_key(dx_handle(after.groups[pos].value.trim()))
-        let end = after.find(330,pos+1)
+    let pos = texts.find(330)
+    while pos < texts.groups.len() && held.len() < 1000 {
+        let key = dx_key(dx_handle(def_trim(texts.groups[pos].value)))
+        let end = texts.find(330,pos+1)
         let start = pos+1
         pos = end
         if key.is_empty() || key == "0" || used.contains(key) { continue }
         used.insert(key.clone(),true)
         let value = ""
         for i in start..end {
-            if after.groups[i].code == 302 { value = after.groups[i].value.clone() }
+            if texts.groups[i].code == 302 { value = texts.groups[i].value.clone() }
         }
         let order = dx_label_order(key,held.len())
         held.push(DxLeaderLabel { handle:move key,value:move value,order })
@@ -300,35 +410,42 @@ priv fn dx_override(code: i64) -> str {
 }
 
 priv fn dx_overrides(mut o: DxJson, r: DxRecord, s: DxSymbols) {
-    let data = r.section("ACAD",1001)
+    let data = dx_xdata(r,"ACAD")
     let n = data.groups.len()
     let i: u64 = 0
-    while i < n && !(data.groups[i].code == 1000 && data.groups[i].value.trim() == "DSTYLE") { i += 1 }
-    if i+1 >= n || data.groups[i+1].code != 1002 || data.groups[i+1].value.trim() != "{" { return }
+    while i < n && !(data.groups[i].code == 1000 && def_trim(data.groups[i].value) == "DSTYLE") { i += 1 }
+    if i+1 >= n || data.groups[i+1].code != 1002 || def_trim(data.groups[i+1].value) != "{" { return }
     i += 2
     let values = DxJson {}
+    let handles = DxJson {}
     let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
     while i+1 < n && data.groups[i].code == 1070 && data.groups[i+1].code != 1002 {
-        let code = std.num.parse_i64(data.groups[i].value.trim()) ?? -1
+        let number = dx_js(data.groups[i].value)
+        let code = if number == number.trunc() && number.abs() < 1000.0 { number.to_i64() } else { -1 }
         let key = dx_override(code)
         let group = data.groups[i+1].code
         let value = data.groups[i+1].value.clone()
         i += 2
-        if key.is_empty() || seen.contains(key) { continue }
+        if key.is_empty() { continue }
+        let string = code == 3 || code >= 5 && code <= 7
+        let handle = code >= 340 && code <= 345
+        // A value of another type may be a stray group, after which each pair is in doubt.
+        if string && group != 1000 || handle && group != 1005 || !string && !handle && group != 1070 && group != 1040 { break }
+        if seen.contains(key) { continue }
         seen.insert(key.clone(),true)
-        if code < 10 {
-            if group != 1000 { break }
-            values.text(key,value)
-        } else if code >= 340 && code <= 345 {
-            if group != 1005 { break }
+        if string { values.text(key,value) }
+        else if handle {
             let kind = if code == 340 { "STYLE" } else if code == 345 { "LTYPE" } else { "BLOCK_RECORD" }
-            let h = dx_key(dx_handle(value.trim()))
-            if h == "0" && kind == "BLOCK_RECORD" { values.text(key,"") }
-            else { values.optional(key,s.lookup(kind,h)) }
-        } else {
-            if group != 1070 && group != 1040 { break }
-            if dx_optional_number(value) is .Some(number) { values.num(key,number) }
-        }
+            let h = dx_key(dx_handle(def_trim(value)))
+            if h == "0" && kind == "BLOCK_RECORD" { handles.text(key,"") }
+            else if s.found(kind,h) is .Some(name) {
+                if !name.is_empty() || kind != "BLOCK_RECORD" { handles.text(key,name) }
+            }
+        } else if dx_optional_number(value) is .Some(n) { values.num(key,n) }
+    }
+    if !handles.fields.is_empty() {
+        if !values.fields.is_empty() { values.fields.push(",") }
+        values.fields.push(handles.fields)
     }
     if !values.fields.is_empty() { o.put("overrides",values.json()) }
 }
