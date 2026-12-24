@@ -1544,7 +1544,7 @@ models and sheets.
 **This replaces the originals and overwrites older backups.** Each source moves to a sibling
 `<name>.bak`.
 
-Only here does a job write every file or none: if one edit is refused, the others are held back, and
+Only here does a job write every file or none. If one edit is refused, the others are held back, and
 the `reason` of each names the file that stopped it.
 
 | `refusedBy`          | What to check                                                                                                                          |

@@ -96,6 +96,28 @@ What the command said, the pictures and the DXF were the same each time.
 - With the object cache (`~/.cache/blood`) turned off, a first build took about 1 s longer for the shower and 1 to
   2 s for the 15 sheets, trimmed or not. So the very first render on a machine takes that much more than this table.
 
+## Against npm on large files
+
+Seconds in a release build, on one Boat machine with 4 virtual CPUs. It ran Node 24 for tsdraft 0.9.1, with
+the session off. Both commands read the same files, twice each, and gave the same pictures and copies byte
+for byte.
+
+| Work | Blood | npm 0.9.1 |
+| --- | --- | --- |
+| `render` a DWG with eight xrefs of 125,000 lines each | 17.9, 17.6 | 57.3, 44.0 |
+| The same as DXF | 17.1, 16.6 | 50.9, 42.7 |
+| `write` an edit of a DWG of 5 polylines, 90,000 points each | 2.8, 3.1 | 7.0, 4.4 |
+| The same as DXF | 2.0, 2.0 | 9.7, 6.6 |
+| `write` an edit of a DWG of 300,000 lines | 15.4, 16.1 | 24.6, 15.8 |
+| The same as DXF | 12.5, 13.7 | 31.5, 24.3 |
+
+Each `write` also redraws a sheet that shows the edited file. Both files hold more than one read keeps, so
+the command reads them several times.
+
+- A debug build is several times slower. It took 62 s for eight large xrefs where npm took 39 s.
+- A new edit file is compiled first. That took 13 s more when the compiler's own cache was cold.
+- The eight xrefs took 1.1 to 1.5 GB of memory, and 2.3 to 2.5 GB in npm.
+
 ## Surprises
 
 - The x64 backend can't emit the CPU's CRC-32 instruction, so one call to `std.hash.crc32` sends the
