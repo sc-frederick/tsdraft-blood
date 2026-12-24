@@ -80,26 +80,27 @@ CI times our package and a published `tsdraft`, now 0.9.2, on the permit set, ta
 turns in one process, and divides each time of ours by the one beside it. A job
 fails when the median of 15 rounds is over its limit in
 [speed-limits.json](speed-limits.json), and again in a new process. Only the
-ratio counts, so the machine's own speed doesn't matter. The same code has
-measured within 5% from run to run in a sandbox.
+ratio counts, so the machine's own speed matters little.
 
-Each limit is about 1.3 times the ratio when it was set. It catches a job that
-gets clearly slower, such as the builder going back through Blood, and not a
-few percent. For those, compare the ratios in the logs of two runs. `toSVG`,
-`lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured but have no
-limit yet.
+Limits come from CI runs, never from a sandbox or a laptop, because some machines
+favor one side. Each is 1.3 times the highest ratio in two or three runs of the
+same code. Such runs have differed by 12%, so less room would fail at random. A
+limit catches a job that gets clearly slower, such as the builder going back
+through Blood, and not a few percent. For those, time both versions in turn on
+one machine. `toSVG`, `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are
+measured but have no limit yet.
 
 A change that makes a job faster should lower its limit in the same PR, or the
-gain can be lost without anyone noticing. This takes the result of that PR's
-run, and only ever lowers a limit:
+gain can be lost without anyone noticing. Once CI has run twice on that code, on
+the PR or on `blood`, give it those runs:
 
 ```sh
-node blood/speed.mjs tighten <run id>
+node blood/speed.mjs limits <run id> <run id>
 ```
 
-To hold a job tighter than that, or to give one its first limit, edit the file.
-Leave at least 15% over the highest ratio you see in three runs. Raising a
-limit is an edit too, so the PR has to say why.
+It sets every limit, up or down, and prints the ratios behind each. Put any that
+go up in the PR, with the reason. To give another job a limit, add its name to
+[speed-limits.json](speed-limits.json) with any number, and run this.
 
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
@@ -115,8 +116,8 @@ in that PR:
    old unless [pnpm-workspace.yaml](../pnpm-workspace.yaml) lists it. If no release
    has the call yet, leave it out of the plan set until one does.
 2. Compare the new ratios with the last run on `blood`. They move if tsdraft's own
-   speed changed between the two releases. Set each limit that no longer fits to
-   1.3 times its new ratio, and give both ratios in the PR.
+   speed changed between the two releases. If they did, set the limits again as
+   above, and give the old and new ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
 It takes about three minutes and needs a machine that is otherwise idle.

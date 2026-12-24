@@ -2,9 +2,8 @@
 // TypeScript one on the same machine and compares their ratio with the limits
 // in speed-limits.json. A time in ms would depend on the machine.
 //
-//   node blood/speed.mjs              measure, and fail when a job is over its limit
-//   node blood/speed.mjs tighten      lower the limits to suit the last result
-//   node blood/speed.mjs tighten 123  the same, from the CI run with that id
+//   node blood/speed.mjs                 measure, and fail when a job is over its limit
+//   node blood/speed.mjs limits 123 456  set the limits from the CI runs with those ids
 //
 // The first needs blood/dist from build.sh native and wasm, and pnpm build.
 import { execFileSync } from "node:child_process";
@@ -28,8 +27,8 @@ const result = join(import.meta.dirname, "dist/speed.json");
 const engines = ["wasm", "native"];
 const rounds = 15;
 
-// Room over a typical ratio before a job fails. The same build measures
-// within a tenth from run to run.
+// Room over the highest ratio of a few CI runs before a job fails. The same
+// code has differed by 12% from one CI run to another.
 const room = 1.3;
 
 const jsonOf = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -142,32 +141,33 @@ async function check() {
   }
 }
 
-function tighten(run) {
-  if (run) {
-    const folder = mkdtempSync(join(tmpdir(), "tsdraft-speed-"));
+function resultOf(run) {
+  const folder = mkdtempSync(join(tmpdir(), "tsdraft-speed-"));
 
-    try {
-      // In a fork, gh looks for the run upstream unless it is told the repository.
-      const git = ["remote", "get-url", "origin"];
-      const origin = execFileSync("git", git, { cwd: root, encoding: "utf8" }).trim();
-      const args = ["run", "download", run, "--repo", origin, "--name", "speed"];
-      execFileSync("gh", [...args, "--dir", folder], { stdio: "inherit" });
-      mkdirSync(join(root, "blood/dist"), { recursive: true });
-      cpSync(join(folder, "speed.json"), result);
-    } finally {
-      rmSync(folder, { recursive: true, force: true });
-    }
+  try {
+    // In a fork, gh looks for the run upstream unless it is told the repository.
+    const git = ["remote", "get-url", "origin"];
+    const origin = execFileSync("git", git, { cwd: root, encoding: "utf8" }).trim();
+    const args = ["run", "download", run, "--repo", origin, "--name", "speed", "--dir", folder];
+    execFileSync("gh", args, { stdio: "inherit" });
+
+    return jsonOf(join(folder, "speed.json"));
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
+}
 
+function setLimits(runs) {
+  if (new Set(runs).size < 2) throw new Error("Give at least two CI runs of the same code");
+  const results = runs.map(resultOf);
   const limits = jsonOf(list);
-  const results = jsonOf(result);
 
   for (const engine of engines) {
     for (const [name, limit] of Object.entries(limits[engine])) {
-      const next = Math.ceil(results[name][engine].ratio * room * 100) / 100;
-
-      if (next >= limit) continue;
-      console.log(`${name} on ${engine}: ${limit} to ${next}`);
+      const ratios = results.map((result) => result[name][engine].ratio);
+      const next = Math.ceil(Math.max(...ratios) * room * 100) / 100;
+      const from = ratios.map((ratio) => ratio.toFixed(3)).join(", ");
+      console.log(`${name} on ${engine}: ${limit} to ${next}, from ${from}`);
       limits[engine][name] = next;
     }
   }
@@ -175,8 +175,8 @@ function tighten(run) {
   save(list, limits);
 }
 
-const [command, run] = process.argv.slice(2);
+const [command, ...runs] = process.argv.slice(2);
 
-if (command === "tighten") tighten(run);
+if (command === "limits") setLimits(runs);
 else if (command === undefined) await check();
-else throw new Error("Use node blood/speed.mjs, with tighten to lower the limits");
+else throw new Error("Use node blood/speed.mjs, or node blood/speed.mjs limits <run id> <run id>");
