@@ -191,6 +191,7 @@ import {
   OWN_LINETYPE_SCALE,
   READ_INSERT_CLIP,
   READ_PAPER,
+  READ_PLOT_SCALE,
   READ_SOURCES,
   type OwnLinetypeScale,
   type PictureFragment,
@@ -204,7 +205,7 @@ import {
 } from "./picture-marks.ts";
 import { sha256Text } from "./sha256.ts";
 import type { DrawingRead } from "./read/model.ts";
-import { readPicture, type ReadSvgOptions } from "./read/picture.ts";
+import { layoutPaper, readPicture, type ReadSvgOptions } from "./read/picture.ts";
 
 /**
  * ACI, the color index CAD programs share: the color the leading CAD app plots each index in, from
@@ -412,7 +413,8 @@ export interface SvgOptions {
   readonly layout?: string;
   /**
    * The part to draw, in place of the whole: the rectangle `[x0, y0, x1, y1]` from its
-   * lower-left corner to its upper-right, in drawing units, or in paper units with `layout`.
+   * lower-left corner to its upper-right, in drawing units, or in layout coordinates with `layout`.
+   * On an imported sheet, both `view` and `margin` use the coordinates before the plot scale.
    * `margin` then defaults to 0. A view of model space is written from its lower-left corner,
    * which is 0,0 in the picture, so a renderer that keeps numbers in single precision draws a
    * view far from the origin as it draws one near it.
@@ -2747,7 +2749,8 @@ export function svgWithin(
     const layout = findLayout(drawing, options.layout);
     // SAFETY: only the picture of a read sets `READ_PAPER`, as the layout's paper; no caller can
     // name it.
-    const readPaper = layout && (layout as ReadPaperLayout)[READ_PAPER];
+    const readLayout = layout as ReadPaperLayout | undefined;
+    const readPaper = readLayout?.[READ_PAPER];
     const paper = readPaper ?? (layout && paperInfo(layout.paper));
 
     if (!layout || !paper) {
@@ -2760,10 +2763,13 @@ export function svgWithin(
     const color = (index: number): string => plottedColor(table, index);
     const pen = table === "DWF Virtual Pens.ctb" ? VIRTUAL_PEN_WIDTH : undefined;
     const base = pen ?? DEFAULT_LINEWEIGHT;
-    // Hundredths of a millimetre in paper units.
-    const perHundredth = paper.units === "in" ? 1 / 2540 : 1 / 100;
+    // Keep the page in physical units. The outer group maps the layout to the page,
+    // so a pen and the clip of a viewport must first be measured in layout units.
+    const sheet = layoutPaper(paper, readLayout?.[READ_PLOT_SCALE]);
+    const perHundredth = (paper.units === "in" ? 1 / 2540 : 1 / 100) / sheet.scale;
+    const penWidth = sheet.scale === 1 ? fmt : precise;
 
-    /** A look whose lines are as wide as they plot, in a space `scale` paper units to one. */
+    /** A look in a space with `scale` layout units to one. */
     // A read file whose $PSLTSCALE is 0 sizes a viewport's dashes in model units.
     // SAFETY: only the picture of a read sets `MODEL_DASHES`, as true; no caller can name it.
     const modelDashes = (drawing as { readonly [MODEL_DASHES]?: true })[MODEL_DASHES] === true;
@@ -2774,7 +2780,7 @@ export function svgWithin(
       color,
       background: "#ffffff",
       dashScale: modelDashes ? linetypeScale : linetypeScale / scale,
-      chord: (paper.units === "in" ? 1 : 25.4) / 1200 / scale,
+      chord: (paper.units === "in" ? 1 : 25.4) / 1200 / sheet.scale / scale,
       indent,
       points,
       stroke: (lineweight) =>
@@ -2783,16 +2789,19 @@ export function svgWithin(
           : ` stroke-width="${precise((Math.max(lineweight, 5) * perHundredth) / scale)}"${lineweight === 0 ? THINNEST : ""}`,
     });
 
-    const onPaper = plotted(1, "    ", { style: pointStyle, height: paper.height, up: [0, 1] });
+    const onPaper = plotted(1, "    ", { style: pointStyle, height: sheet.height, up: [0, 1] });
     // A viewport's border plots as the thinnest line, or as the one pen a table gives every line.
-    const thin = fmt((pen ?? 5) * perHundredth);
+    const thin = penWidth((pen ?? 5) * perHundredth);
     const thinnest = pen === undefined ? THINNEST : "";
     // A drawing in units tsdraft does not know is drawn as one in inches, as `lint` judges it.
     const units = isUnits(drawing.units) ? drawing.units : "in";
-    // The picture: the paper, or the view asked for, and the margin around it, in paper units
-    // and as written.
-    const margin = options.margin ?? 0;
-    const [left, bottom, right, top] = view ?? [0, 0, paper.width, paper.height];
+    // A crop can come straight from a statement or warning, in layout coordinates.
+    // The SVG frame is on the physical page. Clip against it as written below.
+    const margin = (options.margin ?? 0) * sheet.scale;
+    const left = view ? view[0] * sheet.scale : 0;
+    const bottom = view ? view[1] * sheet.scale : 0;
+    const right = view ? view[2] * sheet.scale : paper.width;
+    const top = view ? view[3] * sheet.scale : paper.height;
 
     const frame = [
       written(left - margin),
@@ -2801,7 +2810,13 @@ export function svgWithin(
       written(top - bottom + margin * 2),
     ] as const;
 
-    const picture = [frame[0], -(frame[1] + frame[3]), frame[0] + frame[2], -frame[1]] as const;
+    const picture = [
+      frame[0] / sheet.scale,
+      -(frame[1] + frame[3]) / sheet.scale,
+      (frame[0] + frame[2]) / sheet.scale,
+      -frame[1] / sheet.scale,
+    ] as const;
+
     const parts: (string | PictureRun)[] = [];
     const space = `layout ${quoted(layout.name)}`;
 
@@ -2891,8 +2906,8 @@ export function svgWithin(
       const seen = [
         written(Math.max(x, 0, picture[0])),
         written(Math.max(y, 0, picture[1])),
-        written(Math.min(x + view.width, paper.width, picture[2])),
-        written(Math.min(y + view.height, paper.height, picture[3])),
+        written(Math.min(x + view.width, sheet.width, picture[2])),
+        written(Math.min(y + view.height, sheet.height, picture[3])),
       ] as const;
 
       const [seenWidth, seenHeight] = [written(seen[2] - seen[0]), written(seen[3] - seen[1])];
@@ -3034,10 +3049,13 @@ export function svgWithin(
         ? ` data-paper-units="${readPaper.units}" data-medium-rotation="${readPaper.medium.rotation}"`
         : "";
 
+    // A workbook crop needs the same conversion from layout to page coordinates.
+    const plotScale = sheet.scale === 1 ? "" : ` data-plot-scale="${precise(sheet.scale)}"`;
+
     const head = [
-      `<svg xmlns="http://www.w3.org/2000/svg" data-picture="${SHEET_PICTURE}" viewBox="${frame.join(" ")}" data-layout="${esc(layout.name)}" data-paper="${esc(layout.paper)}"${readMedium}>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" data-picture="${SHEET_PICTURE}" viewBox="${frame.join(" ")}" data-layout="${esc(layout.name)}" data-paper="${esc(layout.paper)}"${readMedium}${plotScale}>`,
       `  <rect x="0" y="${fmt(-paper.height)}" width="${fmt(paper.width)}" height="${fmt(paper.height)}" fill="#ffffff" data-paper-sheet=""/>`,
-      `  <g transform="scale(1 -1)" fill="none" stroke-width="${fmt(base * perHundredth)}" stroke-linecap="round" stroke-linejoin="round">`,
+      `  <g transform="scale(${precise(sheet.scale)} ${precise(-sheet.scale)})" fill="none" stroke-width="${penWidth(base * perHundredth)}" stroke-linecap="round" stroke-linejoin="round">`,
     ];
 
     const tail = [`  </g>`, `</svg>`, ``];

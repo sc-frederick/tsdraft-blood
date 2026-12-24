@@ -29,7 +29,7 @@ export function addonEngine(path, make = createEngine) {
 
 // Portable installs never enter this path. A tarball with a Linux addon
 // also contains Wasm for other platforms, libc versions and Node policies.
-export function preferredAddon(file) {
+export function preferredAddon(file, make = createEngine) {
   const backend = process.env.TSDRAFT_BACKEND;
 
   if (backend === "wasm") return;
@@ -41,7 +41,7 @@ export function preferredAddon(file) {
   }
 
   try {
-    return addonEngine("./" + file);
+    return addonEngine("./" + file, make);
   } catch (error) {
     // Old libc, --no-addons, and Node's permission model can prevent
     // loading a compatible package. Never hide a missing ABI operation.

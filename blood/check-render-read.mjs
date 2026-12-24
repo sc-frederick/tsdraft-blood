@@ -9,6 +9,7 @@ import * as library from "../src/index.ts";
 import { collect } from "../cli/src/worker/imports.ts";
 import { framed } from "../cli/src/framed.ts";
 import { pictured, readContext, readSummary } from "../cli/src/worker/reads.ts";
+import { unsearched } from "./unsearched.mjs";
 import permit from "../examples/plan-set/set.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
@@ -75,7 +76,8 @@ async function compare(label, data) {
   assert.equal(state.schema, 3, label);
   assert.equal(state.ok, true, label);
   const findings = state.diagnostics.filter((item) => item.rule !== "picture-far-from-origin");
-  assert.deepEqual(findings, diagnostics, label + " read diagnostics");
+  const wanted = unsearched(diagnostics, read.xrefs.length);
+  assert.deepEqual(findings, wanted, label + " read diagnostics");
   notes += findings.length;
 
   if (label === "warnings.dxf") {

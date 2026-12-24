@@ -15,12 +15,12 @@ import {
   readTextFont,
 } from "../src/index.ts";
 import { leaderTargets } from "../src/picture-marks.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 export async function checkImported(call) {
   let pictures = 0;
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_output" && result && result.length !== 4) pictures++;
@@ -437,6 +437,6 @@ export async function checkImported(call) {
 
   assert.equal(pictures, before);
 
-  const fallback = createEngine(() => undefined);
+  const fallback = createAdapters(() => undefined);
   assert.deepEqual(fallback.readPictureJSON(json, options), readPicture(source, { xrefs }));
 }

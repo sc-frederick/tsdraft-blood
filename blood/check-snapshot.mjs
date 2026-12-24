@@ -10,7 +10,7 @@ import { buildSet, xrefs } from "../examples/plan-set/set.ts";
 import site from "../examples/site-plan.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import { DrawingError } from "../src/lint.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import * as current from "./dwg-snapshot.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
@@ -108,7 +108,7 @@ assert.equal(current.drawingBytes(drawing, omit), undefined);
 
 // This script also runs before the native build. Neither live call may
 // send a request with the shared list expanded into independent copies.
-const engine = createEngine((name) => assert.fail("unexpected native call " + name));
+const engine = createAdapters((name) => assert.fail("unexpected native call " + name));
 const capped = (diagnostics) => diagnostics.filter((d) => d.rule === "check-capped");
 
 assert.equal(capped(engine.lint(drawing)).length, 1);

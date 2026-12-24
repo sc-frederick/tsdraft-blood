@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createDrawing, readDXF, toDWG } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
 import { readObject } from "./read-objects.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -91,7 +91,7 @@ for (const [name, source] of [
 {
   let packet;
 
-  const old = createEngine((key, data, ...args) => {
+  const old = createAdapters((key, data, ...args) => {
     if (key === "tsdraft_dxf_read") return call(key, data, ...args);
     assert.equal(key, symbol + "_with");
     assert.equal(packet, undefined);
@@ -525,7 +525,7 @@ for (const [page, bytes] of pages) {
   );
 }
 
-const engine = createEngine(call);
+const engine = createAdapters(call);
 
 for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n"]) {
   const bytes = Buffer.from(source);

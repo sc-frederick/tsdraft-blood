@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { createDrawing, toSVG, svgToPDF } from "../src/index.ts";
-import { createEngine } from "./engine.mjs";
+import { createAdapters } from "./engine.mjs";
 
 // A fallback could make the output match even with a broken page writer.
 // Count only calls that actually returned a complete Blood stream.
@@ -11,7 +11,7 @@ const counters = new WeakMap();
 export function tracedEngine(call) {
   const trace = { pages: 0, documents: 0 };
 
-  const engine = createEngine((name, ...args) => {
+  const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_vectors" && result) trace.pages++;

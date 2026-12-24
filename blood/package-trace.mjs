@@ -53,6 +53,17 @@ WebAssembly.instantiate = async (...args) => {
   return { ...result, instance: { exports: trace(wasm, "wasm") } };
 };
 
+// The package loads Wasm on the first call, without waiting for a promise.
+const Instance = WebAssembly.Instance;
+
+WebAssembly.Instance = function (...args) {
+  const instance = new Instance(...args);
+
+  if (!instance.exports.tsdraft_drawing_r12) return instance;
+
+  return { exports: trace(instance.exports, "wasm") };
+};
+
 const dlopen = process.dlopen;
 
 process.dlopen = function (mod, ...rest) {

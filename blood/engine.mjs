@@ -48,17 +48,14 @@ import { cliOptionsAPI } from "./cli-options.mjs";
 import { scalarAPI } from "./scalar-api.mjs";
 import { copyAPI } from "./copy-api.mjs";
 import { additionsAPI } from "./additions-api.mjs";
-import { editBuilderAPI } from "./edit-builder.mjs";
 import { pictureAPI } from "./picture-api.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
-import { authorAPI } from "./author-api.mjs";
 import { dimensionAPI } from "./dimension-api.mjs";
 import { pngInputAPI } from "./png-input.mjs";
 import { sheetPreviewAPI } from "./sheet-preview.mjs";
 import { briefAPI } from "./brief.mjs";
 import { cliPlanAPI } from "./cli-plan.mjs";
-import { revisionKitAPI } from "./revision-kit.mjs";
 import { cliFontsAPI } from "./cli-fonts.mjs";
 import { cliWorkbookAPI } from "./cli-workbook.mjs";
 import { cliDocsAPI } from "./cli-docs.mjs";
@@ -182,7 +179,46 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
+// The public calls that run in Blood. Each does a lot of work at once. The rest
+// are quicker in TypeScript, mostly because they finish sooner than a request
+// can be packed. See owners.md for the timings.
+const bloodCalls = new Set([
+  "OlePictures",
+  "checkDrawingRead",
+  "checkEditedCopy",
+  "drawCallouts",
+  "dwgEditor",
+  "dxfEditor",
+  "dxfStructure",
+  "editDWG",
+  "editDXF",
+  "fromJSON",
+  "lint",
+  "lintDWG",
+  "lintEdit",
+  "placeCallouts",
+  "readDWG",
+  "readDXF",
+  "readPicture",
+  "svgToPDF",
+  "toDWG",
+  "toDXF",
+  "toPDF",
+  "toSVG",
+]);
+
 export function createEngine(call) {
+  const engine = createAdapters(call);
+
+  for (const name of Object.keys(tsdraft)) {
+    if (!bloodCalls.has(name)) engine[name] = tsdraft[name];
+  }
+
+  return engine;
+}
+
+/** Every call Blood implements, for the checks that compare them with TypeScript. */
+export function createAdapters(call) {
   function compressPage(page) {
     if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
       throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
@@ -226,7 +262,6 @@ export function createEngine(call) {
   }
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
-  const author = authorAPI(call);
   const preview = previewAPI(call, tsdraft);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
@@ -287,17 +322,14 @@ export function createEngine(call) {
     ...cliDocsAPI(call),
     ...cliWorkbookAPI(call),
     ...cliFontsAPI(call),
-    ...revisionKitAPI(call),
     ...cliPlanAPI(call),
     ...briefAPI(call),
     ...sheetPreviewAPI(call),
     ...pngInputAPI(call),
     ...dimensionAPI(call),
-    ...author,
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...pictureAPI(call),
-    ...editBuilderAPI(call, author.DrawingBuilder, preview.editedRead),
     ...additionsAPI(call),
     ...copyAPI(call),
     ...cliOptionsAPI(call),

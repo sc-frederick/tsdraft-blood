@@ -77,7 +77,7 @@ function checkCommand(manifest) {
 function checkCalls() {
   const calls = read("calls").split("\n");
   assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
-  assert.ok(calls.includes("tsdraft_author"), "Blood built the line");
+  assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
   assert.ok(calls.includes("tsdraft_output"), "Blood rendered the drawing");
 }
 
@@ -328,19 +328,29 @@ export { createSession, toPNG, fromBytes, dxf };
   `,
   );
   checkCalls();
+
+  // A program that only builds a drawing must not wait for the engine.
+  run(
+    process.execPath,
+    "--input-type=module",
+    "-e",
+    `
+    import assert from "node:assert/strict";
+    const loaded = () => assert.fail("building loaded the engine");
+    WebAssembly.Module = WebAssembly.instantiate = process.dlopen = loaded;
+    const { createDrawing, measureText } = await import("tsdraft");
+    const { length } = measureText({ value: "NOTE", height: 1 });
+    assert.equal(createDrawing().line([0, 0], [length, 0]).build().entities.length, 1);
+  `,
+  );
   const reached = new Set(read("calls").trim().split("\n"));
 
   for (const name of [
     "output",
     "rewrite_dxf",
     "rewrite_dwg",
-    "scalar",
     "render",
     "dwg",
-    "measure",
-    "curves",
-    "paragraph",
-    "paragraph_layout",
     "lint",
     "vectors",
     "plot",
@@ -351,7 +361,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "edit_dxf",
     "operators",
     "path",
-    "geometry",
     "dxf_r2018",
     "dxf_read",
     "sections",
@@ -369,6 +378,10 @@ export { createSession, toPNG, fromBytes, dxf };
   ]) {
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
+
+  // The library answers small questions itself. See owners.md.
+  for (const name of ["scalar", "measure", "curves", "paragraph", "paragraph_layout", "geometry"])
+    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
 
   write("calls", "");
 

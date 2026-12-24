@@ -466,6 +466,41 @@ for (const [units, per, paperUnits, plotScale] of [
   ["in", 1, 1, 25.4],
   ["mm", 25.4, 0, 1 / 25.4],
 ] as const) {
+  test(`new notes (${units}) use the printed height on the layout and through a viewport`, async () => {
+    const d = createDrawing({ units });
+    d.text([0, 0], "MODEL", { height: per / 8 });
+    d.text([0, per], "MODEL OK", { height: per / 4 });
+    d.layout("Notes", { paper: units === "in" ? "ANSI B" : "A3" }, (s) => {
+      s.viewport([12 * per, 2 * per], 4 * per, 4 * per, { center: [0, 0], ratio: 2 });
+      d.text([per, per], "SHEET", { height: per / 16 });
+      d.text([per, 2 * per], "SHEET OK", { height: per / 8 });
+    });
+    const read = await readDXF(toDXF(d.build()), { geometry: true });
+
+    const layout = {
+      ...read.layouts[0]!,
+      media: "CUSTOM",
+      paperSize: [431.8, 279.4] as const,
+      plotRotation: 0,
+      paperUnits,
+      plotScale,
+    };
+
+    const added = new Set([...read.model.entities!, ...layout.entities!].map((e) => e.handle!));
+
+    const found = inspectReadText({ ...read, layouts: [layout] }, { added }).filter(
+      (w) => w.rule === "text-too-small",
+    );
+
+    assert.equal(found.length, 2);
+    const model = found.find((w) => w.layout === undefined)!;
+    const sheet = found.find((w) => w.layout === "Notes")!;
+    assert.match(model.message, /"MODEL" .* at 1:2$/);
+    assert.ok(model.message.includes(`at least ${units === "in" ? "0.1875 in" : "4.7625 mm"}`));
+    assert.match(sheet.message, /"SHEET" /);
+    assert.ok(sheet.message.includes(paperUnits === 1 ? "1.5875 mm tall" : "0.0625 in tall"));
+  });
+
   test(`layout text (${units}) keeps its printed gap and paper edges at plot scale ${plotScale}`, async () => {
     const d = createDrawing({ units: "ft" });
     d.layout("Notes", { paper: "ARCH D" }, () => {

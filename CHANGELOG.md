@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.3
+
+Find out which background is missing from a sheet, and why. Render a DXF or DWG with xrefs and
+read the `read-picture` warnings. The pictures change only where a path has no `.dwg` ending.
+
+- Each xref that is not drawn has its own warning with its name, the file that holds it, its path
+  and the reason, such as a missing or damaged file. Before, a count said how many were left out.
+  Past 16 warnings, one gives the number left.
+- A warning says when two files share one xref name. CAD programs load one file for each name, so
+  the other never shows. See [One name for two files](docs/xrefs.md#one-name-for-two-files).
+- `tsdraft write` gives these warnings for edit functions that take `xrefs`. Before, it warned
+  only about reads that ran out of time. The same limit of 16 applies.
+- An xref whose path leaves out `.dwg`, such as `base`, now finds `base.dwg`, as in CAD programs.
+
+## 0.9.2
+
+Imported sheets now use the plot scale saved in the page setup. Drawings created in code
+and layouts plotted at 1:1 need no changes.
+
+- A 15-inch line on a sheet set to 25.4 mm per drawing unit measures 381 mm in SVG and PDF.
+  Dash patterns scale with the drawing. The paper size and pen widths stay the same, and
+  PNG previews keep the correct line thickness.
+- On imported sheets, pass the box from a warning or edit directly to `--view`. The box and
+  margin use layout coordinates before plotting. Workbook previews also follow the plot scale.
+- Leader checks now use the printed distance from the arrow tip to its target, whether the
+  target is on the layout or visible through a viewport. Text-size warnings use the printed
+  height and report the viewport scale as it plots.
+
 ## 0.9.1
 
 Print one model on office or large-format paper in either orientation. Try the
