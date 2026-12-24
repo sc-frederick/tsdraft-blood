@@ -209,6 +209,26 @@ priv fn blood_names(text: str, names: [str]) -> str {
     move out
 }
 
+// Each message starts with its stage: "[check] rejected type_mismatch: ...".
+// The compiler's --json holds the same text but makes a build twice as long.
+priv fn blood_messages(text: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let open = false
+    for line in text.split("\n") {
+        let close = line.find("] ") ?? 0
+        if line.starts_with("[") && close > 1 && !line[1..close].contains(" ") {
+            list.push(line.clone())
+            open = true
+        } else if line.starts_with("root cause: ") { open = false }
+        else if open && list.len() > 0 {
+            let at = list.len()-1
+            list[at].push("\n$line")
+        }
+    }
+    for i in 0..list.len() { while list[i].ends_with("\n") { list[i] = list[i][0..list[i].len()-1].clone() } }
+    move list
+}
+
 priv fn blood_problem(diagnostics: [str], names: [str], shifts: [u64]) -> BloodProblem {
     let result = BloodProblem {}
     let all: Vec<str> = []
@@ -261,32 +281,22 @@ priv fn blood_problem_json(p: BloodProblem, name: str) -> str {
     out.json()
 }
 
-// The compiler's own machine code backend skips LLVM. It falls back to LLVM
-// for code it cannot handle.
-priv fn blood_backend() -> str needs { std.sys.Env } {
-    let named = blood_env("BLOOD_DEV_BACKEND")
-    if !named.is_empty() { return move named }
-    match std.os.host_arch_raw() ?? return "" {
-        .X86_64 => if std.os.linux() { "x64" } else { "" },
-        .Aarch64 => if std.os.target() is .MacOs { "arm64" } else { "" }
-    }
-}
-
 priv struct BloodReply {
     ok: bool = false
     timed_out: bool = false
     text: str = ""
 }
 
+// This leaves the compiler on LLVM. Its own x64 backend is no faster when a
+// number changes and takes twice as long when a function is added or removed.
+// Its --json doubles the time of a build, so the messages come from stderr.
 // A client that cancels an MCP call ends the compiler too.
 priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     let cmd = std.sys.command("/usr/bin/env")
     cmd.cwd = work.clone()
-    let backend = blood_backend()
-    if !backend.is_empty() { cmd.args.push("BLOOD_DEV_BACKEND=$backend") }
     if watch { cmd.args.push("BLOOD_DAEMON=1") }
-    for arg in [compiler.clone(),"--json","build","tsdraft_run.main","--dev","-o",out.clone()] { cmd.args.push(arg.clone()) }
+    for arg in [compiler.clone(),"build","tsdraft_run.main","--dev","-o",out.clone()] { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = limit
     let said = std.path.join(work,"stderr.txt")
     let options = std.sys.SpawnOptions.piped()
@@ -306,29 +316,24 @@ priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input
     }
     if reply.timed_out { child.abort(); return move reply }
     reply.ok = child.wait()? is .Code { code:0 }
-    reply.text = std.text.from_utf8_lossy(bytes.view_of())
-    if bytes.len() == 0 { reply.text = std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(said,1048576) ?? std.bytes.Bytes.new()).view_of()) }
+    if !reply.ok {
+        reply.text = std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(said,1048576) ?? std.bytes.Bytes.new()).view_of())
+        reply.text.push(std.text.from_utf8_lossy(bytes.view_of()))
+    }
     move reply
 }
 
-// The compiler's diagnostics, or whatever it said in their place.
+// The compiler's messages, or whatever it said in their place.
 priv fn blood_diagnostics(text: str) -> Vec<str> {
-    let list: Vec<str> = []
-    if (try std.json.Doc.parse(text)) is .Ok(doc) {
-        let found = cad_field(doc.root(),"diagnostics")
-        let it = found.elems()
-        while it.next(found) is .Some(item) { list.push(item.as_str() ?? continue) }
-        // A refusal of the whole package has a message alone.
-        if list.is_empty() { list.push(cad_str(doc.root(),"message")) }
-    }
-    if list.is_empty() || list[0].is_empty() { list = [def_trim(text)] }
+    let list = blood_messages(text)
+    if list.is_empty() { list.push(def_trim(text)) }
     move list
 }
 
 priv fn blood_shape(name: str) -> str {
     if name == "edit" {
-        "Expected pub fn source() -> tsdraft.EditSource and pub fn edit(mut e: tsdraft.EditBuilder, read: tsdraft.ReadDrawing) fails { tsdraft.DrawingError }"
-    } else { "Expected pub fn drawing() -> tsdraft.DrawingBuilder fails { tsdraft.DrawingError }" }
+        "Expected pub fn source() -> EditSource and pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError }"
+    } else { "Expected pub fn drawing() -> DrawingBuilder fails { DrawingError }" }
 }
 
 // Old programs go when there are too many. The newest are the likeliest to be asked for again.
@@ -342,6 +347,12 @@ priv fn blood_prune(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     if items.len() <= BLOOD_KEEP { return }
     items.sort_by(|a: (u64,str), b: (u64,str)| -> Ordering { a.0.cmp(b.0) })
     for i in 0..items.len()-BLOOD_KEEP/2 { let _ = try std.sys.Fs.remove(items[i].1) }
+}
+
+priv fn blood_publish(made: str, exe: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let draft = "$exe.part"
+    let _ = std.sys.Fs.copy_file_with(made,draft,std.sys.CopyOptions {})?
+    std.sys.Fs.rename(draft,exe)?
 }
 
 priv fn blood_failed(mut defaults: RenderDefaults, problem: BloodProblem, name: str) -> DrawingError {
@@ -367,7 +378,7 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     let library = blood_library()?
     let mark = blood_library_mark(library)?
     let hash = std.hash.Blake3.new()
-    for part in [BLOOD_FORMAT.clone(),compiler.clone(),blood_mark(compiler),blood_backend(),mark.clone(),entry.clone()] {
+    for part in [BLOOD_FORMAT.clone(),compiler.clone(),blood_mark(compiler),mark.clone(),entry.clone()] {
         hash.update("${part.len()}:$part")
     }
     let result = BloodProgram {}
@@ -387,15 +398,18 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     std.sys.Fs.make_dir_all(work)?
     let exe = result.exe.clone()
     let watch = files.memory
+    let edits = blood_has(form,"edit")
     let output = std.sys.Fs.with_lock(std.path.join(root,"lock"),.Exclusive) {
         // Another command may have built the same drawing while this one waited.
         if std.sys.Fs.exists(exe)? { return Option<BloodReply>.None }
         blood_install(library,work,mark)?
         blood_stage(work,sources,entry)?
-        let made = std.path.join(work,"out")
+        let made = std.path.join(work,if edits { "edit" } else { "out" })
         let output = blood_compile(compiler,work,made,watch,mut files.mcp)?
         if output.ok {
-            std.sys.Fs.rename(made,exe)?
+            // The next build patches this file, whichever drawing it is for.
+            // Without the file it would generate the whole library again.
+            blood_publish(made,exe)?
             blood_prune(programs)?
         }
         Option.Some(move output)
@@ -430,6 +444,12 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
         problem.message = "${blood_shape(name)}. ${problem.message}"
     }
     fail blood_failed(mut files.defaults,problem,"CompileError")
+}
+
+test "the compiler's text splits into its messages" {
+    let list = blood_messages("[load] rejected a: x\n --> drawing/s0.blood:1:2\n\n[check] rejected b: [y] z\nroot cause: 1 file\nok: no")
+    assert list.len() == 2
+    assert list[0] == "[load] rejected a: x\n --> drawing/s0.blood:1:2" && list[1] == "[check] rejected b: [y] z"
 }
 
 test "a compiler error becomes the user's file and line" {

@@ -1,103 +1,357 @@
+// What a read keeps of a DXF's section OBJECTS. Dictionaries name the
+// styles and the definitions the rest of the file finds by handle.
 namespace tsdraft
 
-priv fn dx_shaft(n: i64) -> str {
-    if n == 0 { "none" } else if n == 2 { "curved" } else { "straight" }
+/// A dictionary's entry: a name, and a handle as the dictionary spells it.
+pub struct DxEntry { name: str, handle: str }
+
+/// The dictionaries the root names, by canonical handle, and what they list.
+pub struct DxDictionaries {
+    count: u64 = 0
+    /// True once one was past the most a read keeps, so a text's may be missing.
+    past: bool = false
+    root: str = ""
+    edits: str = ""
+    leaders: str = ""
+    tables: str = ""
+    images: str = ""
+    pdfs: str = ""
+    variables: str = ""
+    pdf_frame: str = ""
+    wipeout_frame: str = ""
+    edit_entries: Vec<DxEntry> = []
+    leader_entries: Vec<DxEntry> = []
+    table_entries: Vec<DxEntry> = []
+    image_entries: Vec<DxEntry> = []
+    pdf_entries: Vec<DxEntry> = []
+    /// The additions each record of an edit lists, by handle.
+    additions: std.BTreeMap<str,str> = std.BTreeMap.new()
+    leader_styles: u64 = 0
+    table_styles: std.BTreeMap<str,DxTableStyle> = std.BTreeMap.new()
+    /// Each definition's own fields, by handle, and their handles in the order of the file.
+    images_held: std.BTreeMap<str,str> = std.BTreeMap.new()
+    pdfs_held: std.BTreeMap<str,str> = std.BTreeMap.new()
+    image_order: Vec<str> = []
+    pdf_order: Vec<str> = []
+    variables_held: u64 = 0
+    filters: u64 = 0
 }
 
-priv fn dx_image_definition(r: DxRecord) -> DxRecord {
-    dx_subclass(r,if r.kind == "IMAGEDEF" { "AcDbRasterImageDef" } else { "AcDbUnderlayDefinition" })
+pub struct DxTableStyle { fields: str, no_title: bool, no_header: bool }
+
+pub fn DxSymbols.dictionary(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let handle = dx_key(r.handle())
+    if handle.is_empty() { return }
+    if s.names.contains("DICTIONARY:$handle") {
+        s.malformed.add("DICTIONARY of a handle another has")
+        return
+    }
+    if s.dictionaries.count >= 2*s.census {
+        s.dictionaries.past = true
+        s.objects.add("DICTIONARY past the limit")
+        return
+    }
+    s.dictionaries.count += 1
+    s.names.insert("DICTIONARY:$handle","")
+    // The first dictionary of the section is the named object dictionary.
+    if s.dictionaries.root.is_empty() { s.dictionaries.root = handle.clone() }
+    for i in 1..r.groups.len() {
+        if r.groups[i-1].code != 3 || (r.groups[i].code != 350 && r.groups[i].code != 360) { continue }
+        let key = r.groups[i-1].value
+        let value = r.groups[i].value
+        let entry = dx_key(dx_handle(value))
+        if entry.is_empty() { continue }
+        if entry == handle { s.malformed.add("DICTIONARY entry that points at itself"); continue }
+        let short = key.len() <= DX_NAME || lint_units16(key) <= DX_NAME
+        if handle == s.dictionaries.tables {
+            if short && s.dictionaries.table_entries.len() < s.census {
+                s.dictionaries.table_entries.push(DxEntry { name:dx_name(key)?,handle:value.clone() })
+            }
+        } else if handle == s.dictionaries.edits {
+            if s.dictionaries.edit_entries.len() < s.census {
+                s.dictionaries.edit_entries.push(DxEntry { name:dx_name(key)?,handle:value.clone().ascii_upper_str() })
+            }
+        } else if handle == s.dictionaries.pdfs {
+            if short && s.dictionaries.pdf_entries.len() < s.census {
+                s.dictionaries.pdf_entries.push(DxEntry { name:dx_name(key)?,handle:value.clone() })
+            }
+        } else if handle == s.dictionaries.images {
+            if short && s.dictionaries.image_entries.len() < s.census {
+                s.dictionaries.image_entries.push(DxEntry { name:dx_name(key)?,handle:value.clone() })
+            }
+        } else if handle == s.dictionaries.leaders {
+            if short && !s.names.contains("LEADERNAME:$entry") && s.dictionaries.leader_entries.len() < s.census {
+                let name = dx_name(key)?
+                s.names.insert("LEADERNAME:$entry",name.clone())
+                s.dictionaries.leader_entries.push(DxEntry { name:move name,handle:value.clone() })
+            }
+        } else if handle == s.dictionaries.root && key == "TSDRAFT" { dx_once(mut s.dictionaries.edits,entry) }
+        else if handle == s.dictionaries.root && key == "ACAD_MLEADERSTYLE" { dx_once(mut s.dictionaries.leaders,entry) }
+        else if handle == s.dictionaries.root && key == "ACAD_TABLESTYLE" { dx_once(mut s.dictionaries.tables,entry) }
+        else if handle == s.dictionaries.root && key == "ACAD_IMAGE_DICT" { dx_once(mut s.dictionaries.images,entry) }
+        else if handle == s.dictionaries.root && key == "ACAD_PDFDEFINITIONS" { dx_once(mut s.dictionaries.pdfs,entry) }
+        else if handle == s.dictionaries.variables && key == "PDFFRAME" { dx_once(mut s.dictionaries.pdf_frame,entry) }
+        else if handle == s.dictionaries.root && key == "AcDbVariableDictionary" { dx_once(mut s.dictionaries.variables,entry) }
+        else if handle == s.dictionaries.variables && key == "WIPEOUTFRAME" { dx_once(mut s.dictionaries.wipeout_frame,entry) }
+        else if key == "ACAD_FIELD" || key == "TEXT" || key == "ACAD_FILTER" || key == "SPATIAL" {
+            s.names.insert("$key:$handle",move entry)
+        }
+    }
 }
 
-priv fn dx_object(r: DxRecord, s: DxSymbols) -> str fails { DrawingError } {
-    let h = r.handle()
-    let o = DxJson {}
-    let style = r.kind == "MLEADERSTYLE" || r.kind == "TABLESTYLE"
-    let spelling = if style { s.lookup("SPELL",h) } else { "" }
-    o.optional("handle", if spelling.is_empty() { h.clone() } else { spelling })
-    o.text("name", s.lookup("DICT", h))
+priv fn dx_once(mut slot: str, value: str) { if slot.is_empty() { slot = value.clone() } }
+
+/// The additions an edit's record lists: each id, group 1, and its handle, group 2.
+priv fn dx_additions(r: DxRecord) -> str {
+    let out: Vec<str> = []
+    let id = ""
+    for p in r.groups {
+        if p.code == 1 { id = p.value.clone() }
+        else if p.code == 2 && !id.is_empty() {
+            let handle = dx_handle(def_trim(p.value))
+            if !handle.is_empty() {
+                let o = DxJson {}
+                o.text("id",id)
+                o.text("handle",dx_key(handle))
+                out.push(o.json())
+            }
+            id = ""
+        }
+    }
+    dx_array(out)
+}
+
+/// Keeps what one object of the section OBJECTS holds.
+pub fn DxSymbols.object(mut s: DxSymbols, r: DxRecord) fails { DrawingError } {
+    let handle = r.handle()
+    let key = dx_key(handle)
     match r.kind {
+        "DICTIONARY" => { s.dictionary(r)? }
+        "DICTIONARYVAR" => {
+            let variable = dx_subclass(r,"DictionaryVariables")
+            if key.is_empty() || !variable.has(1) { return }
+            if s.names.contains("VAR:$key") { s.malformed.add("DICTIONARYVAR of a handle another has") }
+            else if s.dictionaries.variables_held < s.census {
+                s.dictionaries.variables_held += 1
+                s.names.insert("VAR:$key",variable.raw(1))
+            }
+        }
+        "SORTENTSTABLE" => { dx_sort_table(mut s,r) }
+        "XRECORD" => {
+            let owner = dx_key(dx_handle(r.owner()))
+            if key.is_empty() || owner.is_empty() || owner != s.dictionaries.edits { return }
+            if s.dictionaries.additions.contains(key) { s.malformed.add("XRECORD of a handle another has") }
+            else if s.dictionaries.additions.len() < s.census { s.dictionaries.additions.insert(move key,dx_additions(r)) }
+        }
         "MLEADERSTYLE" => {
-            o.optional("textStyle", s.lookup("STYLE",r.handle(342)))
-            o.optional("arrowheadBlock", s.lookup("BLOCK_RECORD",r.handle(341)))
-            o.num("textHeight", r.n(45,0.18))
-            o.num("arrowSize", r.n(44,0.18))
-            o.num("landing", r.n(43,0.36))
-            o.num("gap", r.n(42,0.09))
-            o.num("scale", r.n(142,1.0))
-            o.num("attachment", r.n(174,1.0))
-            o.flag("frame", r.n(292) != 0.0)
-            o.num("direction", r.n(271))
-            if r.has(173) { o.text("shaft",dx_shaft(r.bits(173))) }
-            if r.has(291) { o.flag("dogleg",r.n(291) == 1.0) }
+            if key.is_empty() || s.dictionaries.leader_styles >= s.census { return }
+            if s.names.contains("LEADERSTYLE:$key") { s.malformed.add("MLEADERSTYLE of a handle another has"); return }
+            s.dictionaries.leader_styles += 1
+            s.names.insert("LEADERSTYLE:$key",dx_leader_style(r,s))
         }
         "TABLESTYLE" => {
-            o.num("horizontalMargin",r.n(40,0.06))
-            o.num("verticalMargin",r.n(41,0.06))
-            let pos = r.find(7)
-            for role in ["data","title","header"] {
-                let end = if pos == r.groups.len() { pos } else { r.find(7,pos+1) }
-                let row = r.part(pos,end)
-                let a = DxJson {}
-                a.text("textStyle",row.name(7,"Standard")?)
-                a.num("textHeight",row.n(140,if role == "title" { 0.25 } else { 0.18 }))
-                a.num("alignment",row.n(170,if role == "data" { 2.0 } else { 5.0 }))
-                a.num("color",row.n(62))
-                if row.n(283) == 1.0 { a.num("fill",row.n(63,7.0)) }
-                a.num("lineweight",row.n(274,-2.0))
-                o.put(role,a.json())
-                pos = end
+            if key.is_empty() || s.dictionaries.table_styles.len() >= s.census { return }
+            if s.dictionaries.table_styles.contains(key) { s.malformed.add("TABLESTYLE of a handle another has") }
+            else { s.dictionaries.table_styles.insert(move key,dx_table_style(r)?) }
+        }
+        "IMAGEDEF" => {
+            if key.is_empty() || s.dictionaries.images_held.len() >= s.census { return }
+            if s.dictionaries.images_held.contains(key) { s.malformed.add("IMAGEDEF of a handle another has"); return }
+            let own = dx_subclass(r,"AcDbRasterImageDef")
+            let path = own.name(1)?
+            let o = DxJson {}
+            o.text("path",path)
+            o.put("pixels",own.xy(10))
+            o.flag("loaded",own.n(280,1.0) != 0.0)
+            s.names.insert("IMAGEDEF:$key",move path)
+            s.dictionaries.image_order.push(move handle)
+            s.dictionaries.images_held.insert(move key,o.fields)
+        }
+        "PDFDEFINITION" => {
+            if key.is_empty() || s.dictionaries.pdfs_held.len() >= s.census { return }
+            if s.dictionaries.pdfs_held.contains(key) { s.malformed.add("PDFDEFINITION of a handle another has"); return }
+            let own = dx_subclass(r,"AcDbUnderlayDefinition")
+            let path = own.name(1)?
+            let page = own.name(2)?
+            let o = DxJson {}
+            o.text("path",path)
+            o.text("page",page)
+            s.names.insert("PDFDEFINITION:$key",move path)
+            s.names.insert("PAGE:$key",move page)
+            s.dictionaries.pdf_order.push(move handle)
+            s.dictionaries.pdfs_held.insert(move key,o.fields)
+        }
+        "SPATIAL_FILTER" => {
+            let clip = dx_spatial(dx_subclass(r,"AcDbSpatialFilter"))
+            if key.is_empty() || clip.is_empty() { return }
+            if s.names.contains("CLIP:$key") { s.malformed.add("SPATIAL_FILTER of a handle another has") }
+            else if s.dictionaries.filters < s.census {
+                s.dictionaries.filters += 1
+                s.names.insert("CLIP:$key",move clip)
             }
         }
-        "IMAGEDEF" | "PDFDEFINITION" => {
-            let definition = dx_image_definition(r)
-            o.text("path",definition.name(1)?)
-            let used = (s.uses.by_name.get_cloned(dx_key(h)) ?? 0).to_f64()
-            if r.kind == "IMAGEDEF" {
-                o.put("pixels",definition.xy(10))
-                o.flag("loaded",definition.n(280,1.0) != 0.0)
-                o.num("images",used)
-            } else {
-                o.text("page",definition.name(2)?)
-                o.num("underlays",used)
-            }
+        "FIELD" => { dx_field_record(mut s,r)? }
+        "LAYOUT" => {
+            dx_room(s.layouts.len(),s.census,"layouts")?
+            s.layouts.push(dx_layout(r)?)
         }
-        _ => {}
+        _ => { if !dx_housekeeping(r.kind) { s.objects.add(r.kind) } }
     }
-    o.json()
+}
+
+priv fn dx_shaft(n: f64) -> str {
+    if n == 0.0 { "none" } else if n == 2.0 { "curved" } else { "straight" }
+}
+
+/// A multileader style's own fields, without the names its dictionary gives.
+priv fn dx_leader_style(r: DxRecord, s: DxSymbols) -> str {
+    let o = DxJson {}
+    if s.find("STYLE",r.handle(342)) is .Some(style) { o.text("textStyle",style) }
+    if s.find("BLOCK_RECORD",r.handle(341)) is .Some(block) { o.text("arrowheadBlock",block) }
+    o.num("textHeight",r.n(45,0.18))
+    o.num("arrowSize",r.n(44,0.18))
+    o.num("landing",r.n(43,0.36))
+    o.num("gap",r.n(42,0.09))
+    o.num("scale",r.n(142,1.0))
+    o.num("attachment",r.n(174,1.0))
+    o.flag("frame",r.n(292) != 0.0)
+    o.num("direction",r.n(271))
+    if r.first(173) is .Some(shaft) { o.text("shaft",dx_shaft(shaft)) }
+    if r.first(291) is .Some(dogleg) { o.flag("dogleg",dogleg == 1.0) }
+    o.fields
+}
+
+// A table style holds a cell style for each kind of row, in the order data,
+// title, header. One starts at its text style, group 7, or at a field the one
+// before already holds.
+priv fn dx_table_style(r: DxRecord) -> DxTableStyle fails { DrawingError } {
+    let own = dx_subclass(r,"AcDbTableStyle")
+    let margins = [0.06f64,0.06]
+    let versions: u64 = 0
+    let title = false
+    let header = false
+    let cells: Vec<DxRecord> = []
+    for p in own.groups {
+        match p.code {
+            7 | 140 | 170 | 62 | 63 | 283 | 274 => {
+                if cells.is_empty() || p.code == 7 || cells[cells.len()-1].has(p.code) {
+                    if cells.len() == 3 { break }
+                    cells.push(DxRecord {})
+                }
+                cells[cells.len()-1].groups.push(DxPair { code:p.code,value:p.value.clone() })
+                continue
+            }
+            _ => {}
+        }
+        if !cells.is_empty() { continue }
+        let n = dx_js(p.value) ?? std.f64.NAN
+        if (p.code == 40 || p.code == 41) && n.is_finite() { margins[(p.code-40).to_u64()] = n }
+        if p.code == 280 { if versions > 0 { title = n == 1.0 }; versions += 1 }
+        if p.code == 281 { header = n == 1.0 }
+    }
+    for _ in cells.len()..3 { cells.push(DxRecord {}) }
+    let o = DxJson {}
+    o.num("horizontalMargin",margins[0])
+    o.num("verticalMargin",margins[1])
+    let roles = ["data","title","header"]
+    for i in 0..3 {
+        let role = roles[i]
+        let cell = cells[i]
+        let a = DxJson {}
+        let style = cell.name(7)?
+        a.text("textStyle",if style.is_empty() { "Standard" } else { move style })
+        a.num("textHeight",cell.n(140,if i == 1 { 0.25 } else { 0.18 }))
+        a.num("alignment",cell.n(170,if i == 0 { 2.0 } else { 5.0 }))
+        a.num("color",cell.n(62))
+        if cell.n(283) == 1.0 { a.num("fill",cell.n(63,7.0)) }
+        a.num("lineweight",cell.n(274,-2.0))
+        o.put(role,a.json())
+    }
+    DxTableStyle { fields:o.fields,no_title:title,no_header:header }
 }
 
 priv fn dx_housekeeping(kind: str) -> bool {
     match kind {
         "DICTIONARY" | "ACDBDETAILVIEWSTYLE" | "ACDBDICTIONARYWDFLT" | "ACDBPLACEHOLDER" |
         "ACDBSECTIONVIEWSTYLE" | "CELLSTYLEMAP" | "DICTIONARYVAR" | "FIELDLIST" |
-        "IMAGEDEF_REACTOR" | "MATERIAL" | "MLINESTYLE" | "PLOTSETTINGS" | "RASTERVARIABLES" |
+        "IMAGEDEF_REACTOR" | "MATERIAL" | "MLEADERSTYLE" | "MLINESTYLE" | "PLOTSETTINGS" | "RASTERVARIABLES" |
         "SCALE" | "SUN" | "TABLECONTENT" | "TABLEGEOMETRY" | "VISUALSTYLE" |
         "WIPEOUTVARIABLES" | "XRECORD" => true
         _ => false
     }
 }
 
-// Definitions are listed in dictionary order, followed by any not named.
-priv struct DxDefinition {
-    priv order: u64,
-    priv value: str,
+/// The definitions a dictionary names, in its order, then any it does not,
+/// each with how many entities of the drawing name it.
+priv fn dx_definitions(entries: [DxEntry], held: std.BTreeMap<str,str>, order: [str], uses: DxCounts, used: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let spelled: std.BTreeMap<str,str> = std.BTreeMap.new()
+    for handle in order { spelled.insert(dx_key(handle),handle.clone()) }
+    for i in 0..entries.len()+order.len() {
+        let key = dx_key(if i < entries.len() { entries[i].handle } else { order[i-entries.len()] })
+        let fields = held.get_cloned(key) ?? continue
+        if !seen.insert(key.clone()) { continue }
+        let o = DxJson {}
+        o.text("handle",spelled.get_cloned(key) ?? "")
+        o.text("name",if i < entries.len() { entries[i].name } else { "" })
+        o.fields.push(",")
+        o.fields.push(fields)
+        o.num(used,uses.count(key).to_f64())
+        out.push(o.json())
+    }
+    out
 }
 
-priv fn dx_definition(r: DxRecord, s: DxSymbols) -> DxDefinition fails { DrawingError } {
-    let order = s.order.get_cloned(dx_key(r.handle())) ?? s.order.len()
-    DxDefinition { order, value: dx_object(r,s)? }
+/// The multileader styles or the table styles their dictionary names, in its order.
+priv fn dx_leader_styles(s: DxSymbols) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in s.dictionaries.leader_entries {
+        let fields = s.find("LEADERSTYLE",entry.handle) ?? continue
+        let o = DxJson {}
+        o.text("handle",entry.handle)
+        o.text("name",entry.name)
+        o.fields.push(",")
+        o.fields.push(fields)
+        out.push(o.json())
+    }
+    out
 }
 
-priv fn dx_definitions(mut items: Vec<DxDefinition>) -> Vec<str> {
-    items.sort_by() { a,b => std.Ord.cmp(a.order,b.order) }
-    let values: Vec<str> = []
-    for item in items { values.push(item.value.clone()) }
-    values
+/// Names each table style once, for the tables that name it by handle.
+priv fn dx_table_styles(mut s: DxSymbols) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in s.dictionaries.table_entries {
+        let key = dx_key(entry.handle)
+        if !s.dictionaries.table_styles.contains(key) || s.names.contains("TABLENAME:$key") { continue }
+        s.names.insert("TABLENAME:$key",entry.name.clone())
+        let o = DxJson {}
+        o.text("handle",entry.handle)
+        o.text("name",entry.name)
+        o.fields.push(",")
+        if s.dictionaries.table_styles.get_view(key) is .Some(style) { o.fields.push(style.fields) }
+        out.push(o.json())
+    }
+    out
 }
 
-priv fn dx_underlay(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool {
+priv fn dx_edits(s: DxSymbols) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in s.dictionaries.edit_entries {
+        let additions = s.dictionaries.additions.get_cloned(dx_key(entry.handle)) ?? continue
+        let o = DxJson {}
+        o.text("name",entry.name)
+        o.text("handle",entry.handle)
+        o.put("additions",additions)
+        out.push(o.json())
+    }
+    out
+}
+
+priv fn dx_underlay(mut o: DxJson, r: DxRecord, s: DxSymbols) -> DxOutcome {
+    if dx_plane(r) != 1.0 { return .Other("PDFUNDERLAY in 3D") }
     let h = r.handle(340)
-    let flags = if r.has(280) { r.bits(280) } else { 2 }
+    let flags = r.bits(280,2.0)
     let rotation = lint_angle(r.n(50))
     let turn = rotation*std.f64.PI/180.0
     let cos = js_cos(turn)
@@ -120,7 +374,7 @@ priv fn dx_underlay(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool {
         let y = if i+1 < r.groups.len() && r.groups[i+1].code == 21 { dx_num(r.groups[i+1].value)*sy } else { 0.0 }
         let a = x0+x*cos-y*sin
         let b = y0+x*sin+y*cos
-        if !a.is_finite() || !b.is_finite() { return false }
+        if !a.is_finite() || !b.is_finite() { return .Malformed("PDFUNDERLAY whose clip is past the doubles") }
         clip.push(dx_xy(a,b))
     }
     if clip.len() >= 2 {
@@ -132,31 +386,28 @@ priv fn dx_underlay(mut o: DxJson, r: DxRecord, s: DxSymbols) -> bool {
     if (flags & 2) == 0 { o.flag("hidden",true) }
     if r.n(282,25.0) != 0.0 { o.num("fade",r.n(282,25.0)) }
     if r.n(281,75.0) != 100.0 { o.num("contrast",r.n(281,75.0)) }
-    true
+    .Entity
 }
 
-priv fn dx_wipeout(mut o: DxJson, r: DxRecord) fails { DrawingError } {
-    let points: Vec<str> = []
-    let x0 = r.n(10)
-    let y0 = r.n(20)
-    let ux = r.n(11)
-    let uy = r.n(21)
-    let vx = r.n(12)
-    let vy = r.n(22)
-    let first_x = r.n(14)+0.5
-    let first_y = 0.5-r.n(24)
-    let rectangle = r.n(71) == 1.0
-    for i in 0..r.groups.len() {
-        if r.groups[i].code != 14 { continue }
-        if i+1 == r.groups.len() || r.groups[i+1].code != 24 { fail drawing_error("Incomplete DXF WIPEOUT clip") }
-        let x = dx_num(r.groups[i].value)+0.5
-        let y = 0.5-dx_num(r.groups[i+1].value)
-        let opposite = rectangle && points.len() == 1
-        if opposite { points.push(dx_xy(x0+x*ux+first_y*vx,y0+x*uy+first_y*vy)) }
-        points.push(dx_xy(x0+x*ux+y*vx,y0+x*uy+y*vy))
-        if opposite { points.push(dx_xy(x0+first_x*ux+y*vx,y0+first_x*uy+y*vy)) }
+priv fn dx_wipeout(mut o: DxJson, r: DxRecord) -> DxOutcome {
+    if r.n(30).abs() > 1e-9 || r.n(31).abs() > 1e-9 || r.n(32).abs() > 1e-9 { return .Other("WIPEOUT in 3D") }
+    let held = dx_pairs(r,14)
+    if r.n(71,2.0) == 1.0 && held.len() == 2 {
+        // A rectangle holds two opposite corners.
+        let a = held[0]
+        let b = held[1]
+        held = [a,GeoPoint { x:b.x,y:a.y },b,GeoPoint { x:a.x,y:b.y }]
+    } else if held.len() > 1 {
+        let last = held[held.len()-1]
+        if held[0].x == last.x && held[0].y == last.y { let _ = held.pop() ?? last }
     }
-    if points.len() > 1 && points[0] == points[points.len()-1] { let _ = points.pop() ?? "" }
+    let points: Vec<str> = []
+    for p in held {
+        let x = p.x+0.5
+        let y = 0.5-p.y
+        points.push(dx_xy(r.n(10)+x*r.n(11)+y*r.n(12),r.n(20)+x*r.n(21)+y*r.n(22)))
+    }
     o.text("kind","wipeout")
     o.array("points",points)
+    .Entity
 }

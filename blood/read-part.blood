@@ -16,14 +16,18 @@ pub struct ReadPart {
     spelled: Vec<str> = []
     areas: Vec<str> = []
     windows: Vec<ReadBox> = []
+    /// What `only` asks, until the file's layouts are read.
+    only: Option<str> = .None
 }
+
+/// A layout of the file and the viewports of it that show the model.
+pub struct ReadChoice { name: str, windows: Vec<str> }
 
 priv fn read_json(value: str) -> std.json.Doc fails { DrawingError } {
     std.json.Doc.parse(value) ?? fail drawing_error("Invalid record in read model")
 }
 
 pub fn ReadPart.window(mut part: ReadPart, box: ReadBox) fails { DrawingError } {
-    if part.windows.len() >= 1024 { fail drawing_error("only exceeds 1024 windows and areas") }
     let by_size = (box.x1-box.x0).max(box.y1-box.y0)/50.0
     let by_value = box.x0.abs().max(box.x1.abs()).max(box.y0.abs()).max(box.y1.abs()).max(1.0)*1e-9
     let pad = by_size.max(by_value)
@@ -40,22 +44,18 @@ priv fn read_corner(area: std.json.DocNode, index: u64) -> GeoPoint fails { Draw
     GeoPoint { x:a, y:b }
 }
 
-priv fn read_options(n: std.json.DocNode) -> ReadPart fails { DrawingError } {
-    if !n.is_object() { fail drawing_error("Expected a read options object") }
-    let options = n.fields()
-    while options.next(n) is .Some(f) {
-        if f.key_eq("only") || f.key_eq("blocks") { continue }
-        if !(f.key_eq("geometry") || f.key_eq("fieldText") || f.key_eq("oleObjects") || f.key_eq("olePictures")) ||
-            f.value.as_bool().is_none() { fail drawing_error("Unsupported read option or invalid flag") }
-    }
+/// The options of a read, as TypeScript's `readDXF` takes them: a flag of
+/// another type is off, and a name it does not know is passed over. `only` is
+/// worked out here, or by `choose` once the file's layouts are known.
+priv fn read_options(n: std.json.DocNode, eager: bool = true) -> ReadPart fails { DrawingError } {
     let part = ReadPart { geometry:cad_bool(n,"geometry"), field_text:cad_bool(n,"fieldText",true),
         ole_objects:cad_bool(n,"oleObjects"), ole_pictures:cad_bool(n,"olePictures") }
     if n.get("blocks") is .Some(blocks) {
-        if !blocks.is_array() || blocks.len() > 6000 { fail drawing_error("blocks must list at most 6000 handles") }
+        if !blocks.is_array() || blocks.len() > 6000 { fail drawing_error("`blocks` is a list of at most 6000 handles") }
         let it = blocks.elems()
         while it.next(blocks) is .Some(v) {
             let h = v.as_str() ?? ""
-            if dx_handle(h).is_empty() { fail drawing_error("Invalid block handle") }
+            if dx_handle(h).is_empty() { fail drawing_error("`blocks` names a block by a value that is not a handle") }
             let key = dx_key(h)
             if !part.own.contains(key) {
                 part.asked.push(std.json.encode(key))
@@ -65,6 +65,10 @@ priv fn read_options(n: std.json.DocNode) -> ReadPart fails { DrawingError } {
     }
     if !part.geometry { return part }
     let .Some(only) = n.get("only") else { return part }
+    if !eager {
+        part.only = .Some(standard_raw(only))
+        return part
+    }
     if !only.is_object() { fail drawing_error("Expected an object of layouts and areas for only") }
     for key in ["layouts","areas"] {
         if only.get(key) is .Some(list) {
@@ -96,6 +100,77 @@ priv fn read_options(n: std.json.DocNode) -> ReadPart fails { DrawingError } {
         part.window(box)?
     }
     part
+}
+
+/// The corners of an area `only` names, or none where they are not four finite numbers.
+priv fn read_area(area: std.json.DocNode) -> Option<ReadBox> {
+    let box = ReadBox {}
+    for i in 0..2 {
+        let p = area.at(i) ?? return .None
+        if !p.is_array() { return .None }
+        let x = (p.at(0) ?? return .None).as_f64() ?? return .None
+        let y = (p.at(1) ?? return .None).as_f64() ?? return .None
+        if !x.is_finite() || !y.is_finite() { return .None }
+        box.point(GeoPoint { x,y })
+    }
+    .Some(box)
+}
+
+pub fn ReadPart.keeps_layout(part: ReadPart, name: str) -> bool { part.kept.contains(author_record_key("layouts",name)) }
+
+/// Works out what `only` keeps from the file's layouts, or says why it keeps nothing.
+pub fn ReadPart.choose(mut part: ReadPart, layouts: [ReadChoice]) fails { DrawingError } {
+    let doc = read_json(part.only ?? "{}")?
+    let only = doc.root()
+    if !only.is_object() { fail drawing_error("`only` is an object of layouts and areas") }
+    for key in ["layouts","areas"] {
+        if only.get(key) is .Some(list) {
+            if !list.is_null() && !list.is_array() { fail drawing_error("`only` gives its layouts and its areas each as a list") }
+        }
+    }
+    let names = cad_field(only,"layouts")
+    let areas = cad_field(only,"areas")
+    let count = names.len()+areas.len()
+    if count > 1024 { fail drawing_error("`only` names more than 1024 layouts and areas in all") }
+    if count == 0 { fail drawing_error("`only` names no layout and no area, so it would keep nothing") }
+    part.active = true
+    let by_name: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for i in 0..layouts.len() {
+        let key = author_record_key("layouts",layouts[i].name)
+        if !by_name.contains(key) { by_name.insert(move key,i) }
+    }
+    let it = names.elems()
+    while it.next(names) is .Some(v) {
+        let name = v.as_str() ?? fail drawing_error("`only` names a layout by a value that is not a string")
+        let key = author_record_key("layouts",name)
+        let .Some(i) = by_name.get_cloned(key) else {
+            if key == author_record_key("layouts","Model") {
+                fail drawing_error("`only` names `Model`: model space is read as the layouts show it, or whole without `only`")
+            }
+            let held: Vec<str> = []
+            for k in 0..std.num.min(layouts.len(),50) { held.push(std.json.encode(layouts[k].name)) }
+            let list = if held.is_empty() { "none" } else { std.text.join(held,", ") }
+            let more = if layouts.len() > 50 { ", and ${layouts.len()-50} more" } else { "" }
+            fail drawing_error("the file has no layout named ${std.json.encode(name)}; it has $list$more")
+        }
+        if part.kept.contains(key) { continue }
+        part.kept.insert(move key,true)
+        part.spelled.push(std.json.encode(layouts[i].name))
+        for window in layouts[i].windows {
+            let view = read_json(window)?
+            part.viewport(view.root())?
+        }
+        if part.windows.len() > 1024 {
+            fail drawing_error("the layouts `only` names hold more than 1024 viewports; read them a few at a time")
+        }
+    }
+    let each = areas.elems()
+    while each.next(areas) is .Some(area) {
+        let box = read_area(area) ?? fail drawing_error("an area of `only` is not two corners whose numbers are finite")
+        part.areas.push("[${dx_xy(box.x0,box.y0)},${dx_xy(box.x1,box.y1)}]")
+        part.window(box)?
+    }
+    if part.windows.len() > 1024 { fail drawing_error("`only` holds more than 1024 windows and areas in all") }
 }
 
 pub fn ReadPart.viewport(mut part: ReadPart, v: std.json.DocNode) fails { DrawingError } {
