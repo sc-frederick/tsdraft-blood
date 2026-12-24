@@ -14,9 +14,6 @@
 //
 namespace tsdraft
 
-// Past this an angle needs more of pi than three parts of it. Its sine, cosine and tangent are NaN
-// here, so that a caller that checks its numbers declines it.
-priv const JS_MOST_ANGLE: f64 = 800000.0
 priv const JS_NAN: u64 = 0x7ff8_0000_0000_0000
 
 priv const JS_PIO2_1: f64 = 1.5707963267341256
@@ -59,7 +56,8 @@ priv fn js_turn(x: f64) -> JsTurn {
         return JsTurn { quarter: if x > 0.0 { 1 } else { 3 }, x: a, y: z - a - sign * t }
     }
     let t = x.abs()
-    if !(t <= JS_MOST_ANGLE) { return JsTurn { quarter: 0, x: std.f64.from_bits(JS_NAN), y: 0.0 } }
+    // Past half a million quarter turns an angle needs more of pi than three parts of it.
+    if size >= 0x413921fb { return js_turn_far(x) }
     let count = (t * JS_INVPIO2 + 0.5).trunc()
     let r = t - count * JS_PIO2_1
     let w = count * JS_PIO2_1T
@@ -82,6 +80,84 @@ priv fn js_turn(x: f64) -> JsTurn {
     let b = r - a - w
     let n = count.to_u64() & 3
     if x < 0.0 { JsTurn { quarter: (4 - n) & 3, x: -a, y: -b } } else { JsTurn { quarter: n, x: a, y: b } }
+}
+
+// 2/pi, in words of 32 bits after the point: enough for the largest double.
+priv const JS_TWO_OVER_PI: [u64; 38] = [
+    0xa2f9836e, 0x4e441529, 0xfc2757d1, 0xf534ddc0, 0xdb629599, 0x3c439041, 0xfe5163ab, 0xdebbc561,
+    0xb7246e3a, 0x424dd2e0, 0x06492eea, 0x09d1921c, 0xfe1deb1c, 0xb129a73e, 0xe88235f5, 0x2ebb4484,
+    0xe99c7026, 0xb45f7e41, 0x3991d639, 0x835339f4, 0x9c845f8b, 0xbdf9283b, 0x1ff897ff, 0xde05980f,
+    0xef2f118b, 0x5a0a6d1f, 0x6d367ecf, 0x27cb09b7, 0x4f463f66, 0x9e5fea2d, 0x7527bac7, 0xebe5f17b,
+    0x3d0739f7, 0x8a5292ea, 0x6bfb5fb1, 0x1f8d5d08, 0x56033046, 0xfc7b6bab
+]
+// pi/4, in 128 bits after the point.
+priv const JS_QUARTER_PI: (u64, u64) = (0xc90fdaa22168c234, 0xc4c6628b80dc1cd1)
+
+priv fn js_bit(q: [u64; 10], at: i64) -> u64 {
+    if at < 0 { return 0 }
+    let k = at.to_u64()
+    (q[k >> 5] >> (k & 31)) & 1
+}
+
+/// Reduces a large angle: the angle times 2/pi in whole numbers, less the turns that change nothing.
+priv fn js_turn_far(x: f64) -> JsTurn {
+    let bits = x.to_bits()
+    let power = ((bits >> 52) & 0x7ff).to_i64() - 1075
+    if power == 972 { return JsTurn { quarter: 0, x: std.f64.from_bits(JS_NAN), y: 0.0 } }
+    let whole = (bits & 0xfffffffffffff) | 0x10000000000000
+    let parts: [u64; 2] = [whole & 0xffffffff, whole >> 32]
+    // The words before this give multiples of 4 quarter turns.
+    let from: u64 = if power > 2 { ((power - 2) / 32).to_u64() } else { 0 }
+    let q: [u64; 10] = [0; 10]
+    for i in 0u64..2 {
+        let carry: u64 = 0
+        for j in 0u64..8 {
+            let t = parts[i] * JS_TWO_OVER_PI[from + 7 - j] + q[i + j] + carry
+            q[i + j] = t & 0xffffffff
+            carry = t >> 32
+        }
+        q[i + 8] = carry
+    }
+    let point = 32 * (from.to_i64() + 8) - power
+    // The nearest quarter turn, and what is left of the angle on either side of it.
+    let over = js_bit(q, point - 1)
+    let quarter = (js_bit(q, point) + 2 * js_bit(q, point + 1) + over) & 3
+    let top = point - 1
+    while top > 0 && js_bit(q, top) == over { top -= 1 }
+    let high: u64 = 0
+    let low: u64 = 0
+    for k in 0i64..64 {
+        high = (high << 1) | (js_bit(q, top - k) ^ over)
+        low = (low << 1) | (js_bit(q, top - 64 - k) ^ over)
+    }
+    // Its product with pi/4, to 128 bits, and those as two doubles.
+    let (c, d) = JS_QUARTER_PI
+    let main = high.mul_wide(c)
+    let first = main.lo.wrapping_add(high.mul_hi(d))
+    let up: u64 = if first < main.lo { 1 } else { 0 }
+    let rest = first.wrapping_add(low.mul_hi(c))
+    if rest < first { up += 1 }
+    let most = main.hi + up
+    let scale = top + 2 - point
+    if most >> 63 == 0 {
+        most = (most << 1) | (rest >> 63)
+        rest <<= 1
+        scale -= 1
+    }
+    let kept = most >> 11
+    let left = ((most & 0x7ff) << 53) | (rest >> 11)
+    let small = left.to_f64()
+    if left >> 63 == 1 {
+        kept += 1
+        small = -(0u64.wrapping_sub(left)).to_f64()
+    }
+    let sign = if (x < 0.0) != (over == 1) { -1.0 } else { 1.0 }
+    let unit = std.f64.from_bits((scale + 1023 - 53).to_u64() << 52)
+    JsTurn {
+        quarter: if x < 0.0 { (4 - quarter) & 3 } else { quarter },
+        x: sign * kept.to_f64() * unit,
+        y: sign * small * unit * 5.421010862427522e-20
+    }
 }
 
 priv fn js_sin_kernel(x: f64, y: f64, whole: bool) -> f64 {
@@ -107,11 +183,8 @@ priv fn js_cos_kernel(x: f64, y: f64) -> f64 {
     a - (half - (z * r - x * y))
 }
 
-// Point and extent queries allow a few ulps even for angles too large for
-// js_turn. Use Blood's full range reduction there. For ordinary angles share
-// one reduction and keep the exact js_sin and js_cos results for plotting.
+/// The sine and cosine of an angle, from one reduction of it.
 priv fn geometry_sin_cos(x: f64) -> (f64, f64) {
-    if x.abs() > JS_MOST_ANGLE { return x.sin_cos() }
     let t = js_turn(x)
     let s = js_sin_kernel(t.x, t.y, js_size(x) <= 0x3fe921fb)
     let c = js_cos_kernel(t.x, t.y)
@@ -334,6 +407,30 @@ test "JavaScript math keeps every bit" {
     assert js_hypot(0.1, -0.7).to_bits() == 0x3fe6a09e667f3bcd
     assert js_hypot(1e200, 1e200).to_bits() == 0x697d8f9811335b57
     assert js_hypot(0.0, 0.0).to_bits() == 0x0000000000000000
-    assert js_sin(1e9) != js_sin(1e9)
+    assert js_sin(1000000000.0).to_bits() == 0x3fe1778cae83c69b
+    assert js_cos(1000000000.0).to_bits() == 0x3feacff8c7364234
+    assert js_tan(1000000000.0).to_bits() == 0x3fe4d8b249e3dba7
+    assert js_sin(-74961320.6).to_bits() == 0x3fef3178304baca1
+    assert js_cos(-74961320.6).to_bits() == 0xbfcc8f83f008f25a
+    assert js_tan(-74961320.6).to_bits() == 0xc011798eab4d62d4
+    assert js_sin(1647099.5).to_bits() == 0x3fc5c2b9114232e8
+    assert js_cos(1647099.5).to_bits() == 0x3fef88c02ffc9f9e
+    assert js_tan(1647099.5).to_bits() == 0x3fc615033e3aea12
+    assert js_sin(823550.25).to_bits() == 0x3fe1ae77a781d905
+    assert js_cos(823550.25).to_bits() == 0x3feaabe17f472e74
+    assert js_tan(823550.25).to_bits() == 0x3fe536cb82e11140
+    assert js_sin(1e22).to_bits() == 0xbfeb453ab76bf397
+    assert js_cos(1e22).to_bits() == 0x3fe0be2cef01c8f4
+    assert js_tan(1e22).to_bits() == 0xbffa0f79c1b6b258
+    assert js_sin(5.319372648326541e255).to_bits() == 0x3ff0000000000000
+    assert js_cos(5.319372648326541e255).to_bits() == 0xbc214ae72e6ba22f
+    assert js_tan(5.319372648326541e255).to_bits() == 0xc3bd9ba9a7975636
+    assert js_sin(1.7976931348623157e308).to_bits() == 0x3f7452fc98b34e97
+    assert js_cos(1.7976931348623157e308).to_bits() == 0xbfefffe62ecfab75
+    assert js_tan(1.7976931348623157e308).to_bits() == 0xbf74530cfe729484
+    assert js_sin(-3e150).to_bits() == 0xbfda6f0516b9968d
+    assert js_cos(-3e150).to_bits() == 0x3fed249c8da1556c
+    assert js_tan(-3e150).to_bits() == 0xbfdd0669cb032948
+    assert js_sin(std.f64.INFINITY) != js_sin(std.f64.INFINITY)
     assert js_asin(1.5) != js_asin(1.5)
 }
