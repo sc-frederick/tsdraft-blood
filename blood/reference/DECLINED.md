@@ -261,6 +261,7 @@ could take over. All are fixed, and compared with the npm command on the same fi
 | The SVG a PNG is drawn from | 32 MiB | 512 MiB | a 60 MB picture |
 | The SVG of a sheet set | 256 MiB, then not drawn | 1 GiB | a set of 50 sheets, 596 MB |
 | A picture `dev` serves | 64 MiB, then a blank page | 512 MiB | the same 81 MB picture from `render` |
+| Blocks inside blocks that `inspect` follows | 64 levels, then an error | 512 levels | `inspect_tests.blood` |
 
 ## Real gap
 
@@ -282,3 +283,4 @@ messages and the same files. Of the drawings:
 - 7 of 600 with a wrong value are not drawn at all, each with a message. TypeScript drew the rest of the drawing.
 
 A drawing as JSON may still hold 64 MiB, as in the npm command. The TypeScript library had no limit.
+`inspect` says that blocks nested more than 512 deep are too deep. TypeScript 0.9.1 answered at 20,000.
