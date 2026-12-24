@@ -79,7 +79,7 @@ Random files and edits, answered by both libraries, show these differences that 
   which AutoCAD takes as one. Blood takes them as one.
 - Pictures of damaged files: a coordinate that is not a finite number, a stretched circle whose first turn is
   written `-90` or `90`, and a point drawn at no size.
-- Edits of damaged DWG files, 5 of 12,620: which of two problems is named first, and a copy in a file with two
+- Edits of damaged DWG files, 9 of 30,852: which of two problems is named first, and a copy in a file with two
   layouts of one name.
 - Names in damaged files: a `\U+` escape in a layout's name, and bytes that are no text in the name of a block.
 - A read of more than 128 MB as JSON is refused, the limit of npm's command. TypeScript's library had none.
