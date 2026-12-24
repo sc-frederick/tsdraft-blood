@@ -1,0 +1,618 @@
+// The builder's calls of a recorded test, made on DrawingBuilder.
+namespace tsdraft
+
+priv fn replay_given(args: std.json.DocNode, i: u64) -> std.json.DocNode from { args } fails { Untyped } {
+    args.at(i) ?? fail Untyped { why:"argument ${i+1} is not given" }
+}
+
+// The options at a place, or none. Undefined and a callback are no options.
+priv fn replay_options(args: std.json.DocNode, i: u64) -> Option<std.json.DocNode> from { args } {
+    let n = args.at(i) ?? return .None
+    let mark = replay_mark(n)
+    if mark == "undefined" || mark == "function" { return .None }
+    .Some(n)
+}
+
+// One record from the arguments and the options after them.
+priv struct ReplayRecord { priv text: str = "{" }
+
+priv fn ReplayRecord.put(mut o: ReplayRecord, key: str, raw: str) {
+    if o.text.len() > 1 { o.text.push(",") }
+    o.text.push(std.json.encode(key))
+    o.text.push(":")
+    o.text.push(raw)
+}
+
+priv fn ReplayRecord.arg(mut o: ReplayRecord, key: str, args: std.json.DocNode, i: u64) fails { Untyped } {
+    o.put(key,standard_raw(replay_given(args,i)?))
+}
+
+priv fn ReplayRecord.rest(mut o: ReplayRecord, options: Option<std.json.DocNode>, leave: [str]) fails { Untyped } {
+    let .Some(n) = options else { return }
+    if !n.is_object() { fail Untyped { why:"options that are no object" } }
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let key = field.key_str()
+        if !lint_has(leave,key) { o.put(key,standard_raw(field.value)) }
+    }
+}
+
+priv fn ReplayRecord.read(o: ReplayRecord) -> str { "${o.text}}" }
+
+priv fn replay_parse(text: str) -> std.json.Doc from {} fails { Untyped } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(text) catch { std.json.Bad { .. } => { fail Untyped { why:"a damaged record" } } }
+    move doc
+}
+
+// The argument at `i`, or the argument list itself, which has no fields, when it was left out.
+priv fn replay_item(args: std.json.DocNode, i: u64) -> std.json.DocNode from { args } { args.at(i) ?? args }
+
+// A style given in place of its name is defined as it is used.
+priv fn replay_inline(mut d: DrawingBuilder, args: std.json.DocNode, i: u64) -> str fails { Untyped, DrawingError } {
+    let out = ReplayRecord {}
+    if replay_item(args,i).get("linetype") is .Some(n) && n.is_object() {
+        let line = replay_linetype(n)?
+        d.linetype(line)?
+        out.put("linetype",standard_raw(replay_need(n,"name")?))
+    }
+    if replay_item(args,i).get("style") is .Some(n) && n.is_object() {
+        let style = replay_text_style(n)?
+        d.text_style(style)?
+        out.put("style",standard_raw(replay_need(n,"name")?))
+    }
+    out.text
+}
+
+// The record of a call with options, its inline definitions named.
+priv fn replay_record(mut d: DrawingBuilder, args: std.json.DocNode, names: [str], leave: [str]) -> str fails { Untyped, DrawingError } {
+    let options = replay_options(args,names.len)
+    let inline = replay_inline(mut d,args,names.len)?
+    let named = replay_parse("$inline}")?
+    let o = ReplayRecord {}
+    for i in 0..names.len { o.arg(names[i],args,i)? }
+    let skip: Vec<str> = []
+    for key in leave { skip.push(key.clone()) }
+    let root = named.root()
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        skip.push(field.key_str())
+        o.put(field.key_str(),standard_raw(field.value))
+    }
+    let pen = replay_item(args,names.len).get("pen")
+    if pen is .Some(name) && !lint_has(leave,"pen") {
+        skip.push("pen")
+        let weight = d.standard_pen(replay_str(name)?)?
+        if weight is .Mm(mm) { o.put("lineweight",model_number(mm)) }
+    }
+    o.rest(options,skip)?
+    o.read()
+}
+
+priv fn replay_name(args: std.json.DocNode) -> str fails { Untyped } { replay_str(replay_given(args,0)?)? }
+priv fn replay_number(args: std.json.DocNode, i: u64) -> f64 fails { Untyped } { replay_f64(replay_given(args,i)?)? }
+
+// The shafts a leader is given: a point, or a list of points and of lists of points.
+priv fn replay_shafts(to: std.json.DocNode) -> str fails { Untyped } {
+    if !to.is_array() { fail Untyped { why:"a list of shafts" } }
+    if to.at(0) is .Some(first) && (first.is_number() || !replay_mark(first).is_empty()) { return "[[${standard_raw(to)}]]" }
+    let out = "["
+    let it = to.elems()
+    while it.next(to) is .Some(shaft) {
+        if out.len() > 1 { out.push(",") }
+        let bare = if shaft.at(0) is .Some(x) { x.is_number() || !replay_mark(x).is_empty() } else { false }
+        if bare { out.push("[${standard_raw(shaft)}]") } else { out.push(standard_raw(shaft)) }
+    }
+    out.push("]")
+    move out
+}
+
+priv fn replay_leader_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let text = replay_given(args,0)?
+    let options = replay_options(args,1)
+    let o = ReplayRecord {}
+    if text.is_str() { o.put("text","[${standard_raw(text)}]") }
+    else if text.is_array() { o.put("text",standard_raw(text)) }
+    else { o.rest(.Some(text),[])? }
+    let .Some(n) = options else { fail Untyped { why:"options are not given" } }
+    o.put("shafts",replay_shafts(replay_need(n,"to")?)?)
+    if n.get("toFarSide") is .Some(far) { o.put("farShafts",replay_shafts(far)?) }
+    if d.standard.is_some() {
+        let view = if n.get("view") is .Some(v) { replay_str(v)? } else { "" }
+        let style = if n.get("style") is .Some(v) { replay_str(v)? } else { "" }
+        o.put("style",std.json.encode(d.standard_leader_style(view,style)?))
+        if n.get("role") is .Some(role) {
+            let (name,height) = author_role(mut d,replay_str(role)?)?
+            o.put("textStyle",std.json.encode(name))
+            o.put("textHeight",model_number(height))
+        }
+        o.rest(options,["to","toFarSide","style","role"])?
+    } else { o.rest(options,["to","toFarSide"])? }
+    let doc = replay_parse(o.read())?
+    let leader = replay_leader(doc.root())?
+    d.leader(leader)?
+}
+
+// A dimension under a standard takes its style from the view it is read in.
+priv fn replay_dimension(mut d: DrawingBuilder, args: std.json.DocNode, names: [str]) -> str fails { Untyped, DrawingError } {
+    let options = replay_options(args,names.len)
+    let o = ReplayRecord {}
+    for i in 0..names.len { o.arg(names[i],args,i)? }
+    if d.standard.is_some() {
+        let view = if replay_item(args,names.len).get("view") is .Some(v) { replay_str(v)? } else { "" }
+        let style = if replay_item(args,names.len).get("style") is .Some(v) { replay_str(v)? } else { "" }
+        o.put("style",std.json.encode(d.standard_dimension_style(view,style)?))
+        o.rest(options,["style","along"])?
+    } else { o.rest(options,["along"])? }
+    if replay_item(args,names.len).get("along") is .Some(along) {
+        let angle = match along.as_str() ?? "" { "x" => "0", "y" => "90", _ => standard_raw(along) }
+        o.put("angle",angle)
+    }
+    o.read()
+}
+
+// Text and attributes in a role of the standard take their style and height from it.
+priv fn replay_text_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    if replay_item(args,2).get("role") is .Some(role) && d.standard.is_some() {
+        let doc = replay_parse(replay_record(mut d,args,["at","value"],["role"])?)?
+        let t = replay_text(doc.root())?
+        let o = TextOptions { id:t.id.clone(),color:t.color,transparency:t.transparency,view:t.view.clone(),
+            linetype:t.linetype.clone(),lineweight:t.lineweight,linetype_scale:t.linetype_scale,height:t.height,
+            rotation:t.rotation,style:t.style.clone(),align:t.align.clone(),valign:t.valign.clone() }
+        d.role_text(t.at,t.value,replay_str(role)?,o)?
+        return
+    }
+    let doc = replay_parse(replay_record(mut d,args,["at","value"],[])?)?
+    let t = replay_text(doc.root())?
+    d.add_text(t)?
+}
+
+priv fn replay_paragraph_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    if replay_item(args,1).get("role") is .Some(role) && d.standard.is_some() {
+        let doc = replay_parse(replay_record(mut d,args,["value"],["role"])?)?
+        let p = replay_paragraph(doc.root())?
+        d.role_paragraph(replay_str(role)?,p)?
+        return
+    }
+    let doc = replay_parse(replay_record(mut d,args,["value"],[])?)?
+    let p = replay_paragraph(doc.root())?
+    d.paragraph(p)?
+}
+
+priv fn replay_attribute_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let options = replay_options(args,2)
+    let kind = if replay_item(args,2).get("kind") is .Some(v) { replay_str(v)? } else { "text" }
+    let role = replay_item(args,2).get("role")
+    let doc = replay_parse(replay_record(mut d,args,["tag","at"],["kind","role"])?)?
+    if kind == "paragraph" {
+        let o = replay_paragraph_attribute(doc.root())?
+        if role is .Some(name) { d.role_paragraph_attribute(replay_str(name)?,o)? } else { d.paragraph_attribute(o)? }
+        return
+    }
+    if kind != "text" { fail Untyped { why:"attribute() for $kind" } }
+    let o = replay_attribute(doc.root())?
+    if role is .Some(name) { d.role_attribute(replay_str(name)?,o)? } else { d.attribute(o)? }
+}
+
+priv fn replay_insert_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let options = replay_options(args,2)
+    let o = ReplayRecord {}
+    o.arg("block",args,0)?
+    o.arg("at",args,1)?
+    o.rest(options,["scale","view"])?
+    if replay_item(args,2).get("scale") is .Some(scale) {
+        if scale.is_number() { o.put("scale","[${standard_raw(scale)},${standard_raw(scale)}]") }
+        else { o.put("scale",standard_raw(scale)) }
+    }
+    let doc = replay_parse(o.read())?
+    let insert = replay_insert(doc.root())?
+    if replay_item(args,2).get("view") is .Some(view) && d.standard.is_some() {
+        let own = InsertOptions { id:insert.id.clone(),color:insert.color,transparency:insert.transparency,
+            scale:insert.scale,rotation:insert.rotation,attributes:insert.attributes.clone() }
+        d.view_insert(insert.block,insert.at,replay_str(view)?,own)?
+        return
+    }
+    if replay_item(args,2).get("view") is .Some(view) { insert.view = .Some(replay_str(view)?) }
+    d.add_insert(insert)?
+}
+
+// The options of a call that draws a polyline from something else, read as a polyline's.
+priv fn replay_outline(mut d: DrawingBuilder, args: std.json.DocNode, i: u64, leave: [str]) -> PolylineOptions fails { Untyped, DrawingError } {
+    let options = if replay_options(args,i) is .Some(n) { standard_raw(n) } else { "{}" }
+    let given = std.json.Doc.parse("[$options]") ?? fail Untyped { why:"damaged options" }
+    let doc = replay_parse(replay_record(mut d,given.root(),[],leave)?)?
+    replay_polyline_options(doc.root())?
+}
+
+priv fn replay_polyline_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    // Whether it closes is an argument of its own, or is left out.
+    let second = args.at(1)
+    let place: u64 = if second is .Some(n) && n.is_object() && replay_mark(n).is_empty() { 1 } else { 2 }
+    let o = replay_outline(mut d,args,place,[])?
+    if second is .Some(n) && n.as_bool() is .Some(closed) { o.closed = closed }
+    d.polyline(replay_vec_point(replay_given(args,0)?)?,o)?
+}
+
+priv fn replay_viewport_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let options = replay_options(args,3)
+    if d.standard.is_some() {
+        let view = replay_item(args,3).get("view") ?? fail Untyped { why:"a viewport without its view" }
+        if replay_item(args,3).get("ratio").is_some() { fail Untyped { why:"a ratio beside the view" } }
+        let o = ViewportOptions {}
+        if replay_item(args,3).get("id") is .Some(v) { o.id = .Some(replay_str(v)?) }
+        if replay_item(args,3).get("frozenLayers") is .Some(v) { o.frozen_layers = .Some(replay_vec_str(v)?) }
+        if replay_item(args,3).get("twist") is .Some(v) { o.twist = .Some(replay_f64(v)?) }
+        let center = replay_item(args,3).get("center") ?? fail Untyped { why:"a viewport without its center" }
+        d.standard_viewport(replay_str(view)?,replay_point(replay_given(args,0)?)?,replay_number(args,1)?,
+            replay_number(args,2)?,replay_point(center)?,o)?
+        return
+    }
+    let o = ReplayRecord {}
+    o.arg("corner",args,0)?
+    o.arg("width",args,1)?
+    o.arg("height",args,2)?
+    o.rest(options,[])?
+    let doc = replay_parse(o.read())?
+    let v = replay_viewport(doc.root())?
+    d.viewport(v)?
+}
+
+priv fn replay_rect_value(n: std.json.DocNode) -> PaperRect fails { Untyped } {
+    if !n.is_array() || n.len() != 4 { fail Untyped { why:"a rectangle" } }
+    PaperRect { low:xy(replay_f64(n.at(0) ?? n)?,replay_f64(n.at(1) ?? n)?),high:xy(replay_f64(n.at(2) ?? n)?,replay_f64(n.at(3) ?? n)?) }
+}
+
+priv fn replay_link_call(mut d: DrawingBuilder, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let at = replay_given(args,0)?
+    let .Some(options) = replay_options(args,1) else { fail Untyped { why:"options are not given" } }
+    replay_known(options,["layout","view","title"])?
+    let area: LinkArea = if at.as_str() is .Some(id) { .Entity(id) } else { .Area(replay_rect_value(at)?) }
+    let link = SheetLink { at:move area,layout:replay_str(replay_need(options,"layout")?)? }
+    if options.get("view") is .Some(v) { link.view = .Some(replay_rect_value(v)?) }
+    if options.get("title") is .Some(v) { link.title = .Some(replay_str(v)?) }
+    d.link(link)?
+}
+
+priv fn replay_zone_json(z: SheetZone) -> str {
+    let o = DxJson {}
+    o.num("left",z.left)
+    o.num("bottom",z.bottom)
+    o.num("right",z.right)
+    o.num("top",z.top)
+    o.num("width",z.width)
+    o.num("height",z.height)
+    o.json()
+}
+
+priv fn replay_view_json(v: DrawingView) -> str {
+    let o = DxJson {}
+    o.text("id",v.id)
+    o.text("scale",v.scale)
+    o.text("label",v.label)
+    o.num("ratio",v.ratio)
+    o.json()
+}
+
+// One call that takes no callback.
+priv fn replay_op(mut d: DrawingBuilder, name: str, args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    match name {
+        "build" => { return .Json(d.build()?) }
+        "line" => {
+            let doc = replay_parse(replay_record(mut d,args,["from","to"],[])?)?
+            d.add_line(replay_line(doc.root())?)?
+        }
+        "circle" => {
+            let doc = replay_parse(replay_record(mut d,args,["center","radius"],[])?)?
+            d.add_circle(replay_circle(doc.root())?)?
+        }
+        "arc" => {
+            let doc = replay_parse(replay_record(mut d,args,["center","radius","startAngle","endAngle"],[])?)?
+            d.add_arc(replay_arc(doc.root())?)?
+        }
+        "ellipse" => {
+            let doc = replay_parse(replay_record(mut d,args,["center","majorAxis","ratio"],[])?)?
+            d.add_ellipse(replay_ellipse(doc.root())?)?
+        }
+        "point" => {
+            let doc = replay_parse(replay_record(mut d,args,["at"],[])?)?
+            d.add_point_entity(replay_point_entity(doc.root())?)?
+        }
+        "spline" => {
+            let doc = replay_parse(replay_record(mut d,args,["fitPoints"],[])?)?
+            d.add_fit_spline(replay_fit_spline(doc.root())?)?
+        }
+        "controlSpline" => {
+            let doc = replay_parse(replay_record(mut d,args,["controlPoints"],[])?)?
+            d.add_control_spline(replay_control_spline(doc.root())?)?
+        }
+        "polyline" => replay_polyline_call(mut d,args)?,
+        "rect" => {
+            let o = replay_outline(mut d,args,3,[])?
+            d.rect(replay_point(replay_given(args,0)?)?,replay_number(args,1)?,replay_number(args,2)?,o)?
+        }
+        "donut" => {
+            let o = replay_outline(mut d,args,2,["inside"])?
+            let inside = if replay_item(args,2).get("inside") is .Some(v) { replay_f64(v)? } else { 0.0 }
+            d.donut(replay_point(replay_given(args,0)?)?,replay_number(args,1)?,inside,o)?
+        }
+        "cloud" => {
+            let o = replay_outline(mut d,args,1,["arc"])?
+            let arc = replay_item(args,1).get("arc") ?? fail Untyped { why:"a cloud without its arc" }
+            d.cloud(replay_vec_point(replay_given(args,0)?)?,replay_f64(arc)?,o)?
+        }
+        "hatch" => {
+            let loops = replay_given(args,0)?
+            // One outline alone, or a list of them, each with its own bulges or a list of points.
+            let text = "["
+            if loops.is_array() {
+                let bare = if loops.at(0) is .Some(p) && p.is_array() && p.at(0) is .Some(x) { x.is_number() } else { false }
+                if bare { text.push("{\"points\":${standard_raw(loops)}}") }
+                else {
+                    let it = loops.elems()
+                    while it.next(loops) is .Some(item) {
+                        if text.len() > 1 { text.push(",") }
+                        if item.is_array() { text.push("{\"points\":${standard_raw(item)}}") } else { text.push(standard_raw(item)) }
+                    }
+                }
+            } else { fail Untyped { why:"a list of loops" } }
+            text.push("]")
+            let options = if replay_options(args,1) is .Some(n) { standard_raw(n) } else { "{}" }
+            let given = std.json.Doc.parse("[$text,$options]") ?? fail Untyped { why:"damaged options" }
+            let doc = replay_parse(replay_record(mut d,given.root(),["loops"],[])?)?
+            d.add_hatch(replay_hatch(doc.root())?)?
+        }
+        "wipeout" => {
+            let doc = replay_parse(replay_record(mut d,args,["points"],[])?)?
+            d.add_wipeout(replay_wipeout(doc.root())?)?
+        }
+        "text" => replay_text_call(mut d,args)?,
+        "paragraph" => replay_paragraph_call(mut d,args)?,
+        "attribute" => replay_attribute_call(mut d,args)?,
+        "insert" => replay_insert_call(mut d,args)?,
+        "leader" => replay_leader_call(mut d,args)?,
+        "image" => {
+            let doc = replay_parse(replay_record(mut d,args,["path","at"],[])?)?
+            d.image(replay_image(doc.root())?)?
+        }
+        "underlay" => {
+            let doc = replay_parse(replay_record(mut d,args,["path","at"],[])?)?
+            d.underlay(replay_underlay(doc.root())?)?
+        }
+        "linearDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["from","to","line"])?)?
+            d.linear_dimension(replay_linear_dimension(doc.root())?)?
+        }
+        "alignedDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["from","to","offset"])?)?
+            d.aligned_dimension(replay_aligned_dimension(doc.root())?)?
+        }
+        "radiusDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["center","point"])?)?
+            d.radius_dimension(replay_radius_dimension(doc.root())?)?
+        }
+        "diameterDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["center","point"])?)?
+            d.diameter_dimension(replay_diameter_dimension(doc.root())?)?
+        }
+        "joggedRadiusDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["center","point","start","jog"])?)?
+            d.jogged_radius_dimension(replay_jogged_radius_dimension(doc.root())?)?
+        }
+        "angularDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["vertex","from","to","at"])?)?
+            d.angular_dimension(replay_angular_dimension(doc.root())?)?
+        }
+        "arcLengthDimension" => {
+            let doc = replay_parse(replay_dimension(mut d,args,["center","radius","startAngle","endAngle","at"])?)?
+            d.arc_length_dimension(replay_arc_length_dimension(doc.root())?)?
+        }
+        "ordinateDimension" => {
+            let point = replay_parse(replay_record(mut d,args,["point","at"],["style","view"])?)?
+            let _ = point
+            let doc = replay_parse(replay_dimension(mut d,args,["point","at"])?)?
+            d.ordinate_dimension(replay_ordinate_dimension(doc.root())?)?
+        }
+        "table" => {
+            let o = replay_table(replay_given(args,0)?)?
+            d.table(o)?
+        }
+        "linetype" => {
+            let o = replay_linetype(replay_given(args,0)?)?
+            d.linetype(o)?
+        }
+        "textStyle" => {
+            let o = replay_text_style(replay_given(args,0)?)?
+            d.text_style(o)?
+        }
+        "dimensionStyle" => {
+            let o = replay_dimension_style(replay_given(args,0)?)?
+            d.dimension_style(o)?
+        }
+        "leaderStyle" => {
+            let o = replay_leader_style(replay_given(args,0)?)?
+            d.leader_style(o)?
+        }
+        "tableStyle" => {
+            let o = replay_table_style(replay_given(args,0)?)?
+            d.table_style(o)?
+        }
+        "patterns" => {
+            let file = replay_given(args,0)?
+            if file.as_str() is .Some(text) { d.patterns(text)? }
+            else {
+                let list = replay_vec_hatch_pattern(file)?
+                for item in list { d.pattern(item.clone())? }
+            }
+        }
+        "xref" => {
+            let o = ReplayRecord {}
+            o.arg("name",args,0)?
+            o.arg("path",args,1)?
+            o.rest(replay_options(args,2),[])?
+            let doc = replay_parse(o.read())?
+            d.xref(replay_xref(doc.root())?)?
+        }
+        "view" => {
+            let options = replay_given(args,1)?
+            replay_known(options,["scale"])?
+            let view = d.view(replay_name(args)?,replay_str(replay_need(options,"scale")?)?)?
+            return .Json(replay_view_json(view))
+        }
+        "viewport" => replay_viewport_call(mut d,args)?,
+        "link" => replay_link_call(mut d,args)?,
+        "zone" => { return .Json(replay_zone_json(d.zone(replay_name(args)?)?)) }
+        "titleBlock" => {
+            let values: Map<str,str> = if replay_options(args,0) is .Some(n) { replay_map_str_str(n)? } else { Map.new() }
+            d.title_block(values)?
+        }
+        "layer" => replay_layer_call(mut d,args,false)?,
+        "block" | "layout" => { fail Untyped { why:"a $name without its draw function" } }
+        _ => { return .Absent("the builder has no $name") }
+    }
+    .Drawn
+}
+
+// Define a layer, and select it when the call draws on it.
+priv fn replay_layer_call(mut d: DrawingBuilder, args: std.json.DocNode, select: bool) fails { Untyped, DrawingError } {
+    let name = replay_name(args)?
+    let options = replay_options(args,1)
+    let o = LayerOptions {}
+    if options is .Some(n) {
+        let inline = replay_inline(mut d,args,1)?
+        let record = ReplayRecord { text:move inline }
+        let known = replay_item(args,1).get("linetype") is .Some(line) && line.is_object()
+        if known { record.rest(options,["linetype"])? } else { record.rest(options,[])? }
+        let doc = replay_parse(record.read())?
+        o = replay_layer_options(doc.root())?
+    }
+    if d.standard.is_some() {
+        let before = d.current.clone()
+        d.standard_layer(name,o)?
+        if !select { d.current = move before }
+        return
+    }
+    d.layer(name,o)?
+    if select { d.use_layer(name)? }
+}
+
+// Open what a call with a callback draws in.
+priv fn replay_enter(mut d: DrawingBuilder, name: str, args: std.json.DocNode) fails { Untyped, DrawingError } {
+    let options = replay_options(args,1)
+    match name {
+        "layer" => replay_layer_call(mut d,args,true)?,
+        "block" => {
+            let base = xy(0.0,0.0)
+            if options is .Some(n) {
+                replay_known(n,["base"])?
+                if n.get("base") is .Some(v) { base = replay_point(v)? }
+            }
+            d.begin_block(replay_name(args)?,base)?
+        }
+        "layout" => {
+            if d.standard.is_some() {
+                let format = ""
+                if options is .Some(n) {
+                    replay_known(n,["sheetFormat"])?
+                    if n.get("sheetFormat") is .Some(v) { format = replay_str(v)? }
+                }
+                d.begin_standard_layout(replay_name(args)?,format)?
+                return
+            }
+            let .Some(n) = options else { fail Untyped { why:"a layout without its paper" } }
+            replay_known(n,["paper","plotStyle"])?
+            let plot: Option<str> = .None
+            if n.get("plotStyle") is .Some(v) { plot = .Some(replay_str(v)?) }
+            d.begin_layout(replay_name(args)?,replay_str(replay_need(n,"paper")?)?,plot)?
+        }
+        _ => { fail Untyped { why:"$name with a function" } }
+    }
+}
+
+priv fn replay_leave(mut d: DrawingBuilder, name: str, previous: str) fails { DrawingError } {
+    match name {
+        "block" => d.end_block()?,
+        "layout" => d.end_layout()?,
+        _ => { d.current = previous.clone() }
+    }
+}
+
+priv fn replay_abandon(mut d: DrawingBuilder, name: str, previous: str) {
+    if name == "layer" { d.current = previous.clone() } else { author_discard_space(mut d) }
+}
+
+priv fn replay_create(args: std.json.DocNode) -> DrawingBuilder fails { Untyped, DrawingError } {
+    let options = replay_options(args,0)
+    let given = replay_item(args,0).get("standard")
+    if given is .Some(s) {
+        let resolved = s.get("fields") ?? s
+        let o = ReplayRecord {}
+        o.rest(options,["standard","discipline","fields","recordCalls"])?
+        let doc = replay_parse(o.read())?
+        let discipline = if replay_item(args,0).get("discipline") is .Some(v) { replay_str(v)? } else { "" }
+        let fields: Map<str,str> = if replay_item(args,0).get("fields") is .Some(v) { replay_map_str_str(v)? } else { Map.new() }
+        return ModelStandard.from_json(standard_raw(resolved))?.builder(replay_drawing_options(doc.root())?,discipline,fields)?
+    }
+    let o = ReplayRecord {}
+    o.rest(options,["recordCalls"])?
+    let doc = replay_parse(o.read())?
+    DrawingBuilder.new(replay_drawing_options(doc.root())?)?
+}
+
+// Whether a refusal inside a callback is the one that ended it.
+priv fn replay_escapes(body: std.json.DocNode, error: str) -> bool {
+    let it = body.elems()
+    while it.next(body) is .Some(step) {
+        if lint_str(step,"error") == error { return true }
+        if step.get("body") is .Some(inner) { if replay_escapes(inner,error) { return true } }
+    }
+    false
+}
+
+priv fn replay_drawn(mut r: Replay, step: std.json.DocNode, name: str, on: str, args: std.json.DocNode)
+    needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    if name == "createDrawing" {
+        let made: Answer = .Drawn
+        let d = replay_create(args) catch {
+            Untyped { why } => { replay_judge(mut r,step,.Untyped(why)); return }
+            DrawingError { message, .. } => { replay_judge(mut r,step,.Refused(message)); return }
+        }
+        r.slots.insert(on.clone(),r.builders.len())
+        r.builders.push(move d)
+        replay_judge(mut r,step,move made)
+        return
+    }
+    let i = if on.starts_with("s") { r.open } else {
+        r.slots.lookup(on) ?? { r.report.wrong.push("$name: the builder was made outside the test, or not made"); return }
+    }
+    let .Some(body) = step.get("body") else {
+        let answer = replay_op(mut r.builders[i],name,args) catch {
+            Untyped { why } => Answer.Untyped(why)
+            DrawingError { message, .. } => Answer.Refused(message)
+        }
+        if name == "build" && r.behind.contains(on) { r.report.unfit += 1; return }
+        replay_judge(mut r,step,move answer)
+        return
+    }
+    let previous = r.builders[i].current.clone()
+    // A callback of a call that is refused never runs. If the reference ran it, the rest would
+    // only repeat this one difference.
+    replay_enter(mut r.builders[i],name,args) catch {
+        Untyped { why } => { replay_judge(mut r,step,.Untyped(why)); return }
+        DrawingError { message, .. } => { replay_judge(mut r,step,.Refused(message)); return }
+    }
+    let before = r.open
+    r.open = i
+    replay_steps(mut r,body)?
+    r.open = before
+    let error = lint_str(step,"error")
+    if step.get("error").is_some() && (replay_escapes(body,error) || lint_str(step,"refused") != "DrawingError") {
+        replay_abandon(mut r.builders[i],name,previous)
+        r.report.same += 1
+        return
+    }
+    let left = try replay_leave(mut r.builders[i],name,previous)
+    let answer: Answer = match left { .Ok(_) => .Drawn, .Err(e) => .Refused(e.message.clone()) }
+    if left.is_err() { replay_abandon(mut r.builders[i],name,previous) }
+    replay_judge(mut r,step,move answer)
+}
+
