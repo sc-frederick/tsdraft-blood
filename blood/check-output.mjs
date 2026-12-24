@@ -92,6 +92,12 @@ export function checkOutput(call) {
     "live xref layout",
   );
   compare(() => engine.toDXF(permit), toDXF(permit), "live permit DXF");
+
+  // A drawing made for R12 has every kind of entity in a newer file.
+  const older = { ...permit, dxf: "R12" };
+  const newer = { version: "R2018" };
+  compare(() => engine.toDXF(older, newer), toDXF(older, newer), "R12 drawing as R2018 DXF");
+  assert.throws(() => engine.toDXF(older), DrawingError);
   compare(
     () => engine.toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),
     toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),

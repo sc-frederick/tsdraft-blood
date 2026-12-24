@@ -204,11 +204,10 @@ function prepare(drawing, options, format, compress) {
   if (!sheets && Object.getOwnPropertyDescriptor(drawing, "format")?.value !== 0) return;
 
   if (format === "dxf") {
-    if (Object.getOwnPropertyDescriptor(drawing, "dxf")?.value === "R12") return;
-
     if (Object.keys(options).some((key) => key !== "version")) return;
+    const made = Object.getOwnPropertyDescriptor(drawing, "dxf")?.value;
 
-    if (options.version !== undefined && options.version !== "R2018") return;
+    if (options.version === undefined ? made === "R12" : options.version !== "R2018") return;
   } else {
     const allowed = format === "pdf" ? pdfFields : svgFields;
 
@@ -227,17 +226,7 @@ function prepare(drawing, options, format, compress) {
     if (options.layout !== undefined && !isString(options.layout)) return;
   }
 
-  const {
-    xrefs,
-    images,
-    underlays,
-    fonts,
-    shx,
-    deflate,
-    missing,
-    version: _version,
-    ...display
-  } = options;
+  const { xrefs, images, underlays, fonts, shx, deflate, missing, version, ...display } = options;
 
   const settings = {
     format,
@@ -245,6 +234,9 @@ function prepare(drawing, options, format, compress) {
     byNameOnly: true,
     compress: deflate !== undefined,
   };
+
+  // For a drawing that was made for R12.
+  if (format === "dxf" && version) settings.version = version;
 
   const live = format === "svg" || format === "pdf";
 
