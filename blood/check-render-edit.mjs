@@ -215,7 +215,7 @@ async function fixture(file, bytes) {
     return report;
   }
 
-  return { read, header, plan, compare };
+  return { source, read, header, plan, compare };
 }
 
 async function basic() {
@@ -353,10 +353,70 @@ async function planSet() {
   assert.equal(result.edit.moved, 1);
 }
 
+// The preview draws the file as it was before the edit, so toSVG refuses one that walks too much
+// even where the edit takes that out or a view leaves it out.
+async function tooMuch() {
+  const drawing = lib.createDrawing({ units: "in" }).build();
+  const line = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
+  const insert = (block) => ({ kind: "insert", block, at: [0, 0], layer: "0" });
+
+  const blocks = [
+    { name: "Fill", base: [0, 0], entities: Array(1000).fill({ ...line, layer: "Hidden" }) },
+    { name: "Many", base: [0, 0], entities: Array(2100).fill(insert("Fill")) },
+  ];
+
+  const { source, read, plan } = await fixture(
+    "Many.dxf",
+    lib.toDXF({
+      ...drawing,
+      layers: [...drawing.layers, { name: "Hidden", color: 1, off: true }],
+      blocks,
+      entities: [insert("Many"), line],
+    }),
+  );
+
+  const first = read.model.entities.find((e) => e.kind === "insert");
+  const shown = { kind: "layer", name: "0", changes: { color: 3 } };
+  writeFileSync(here("plan.json"), JSON.stringify(plan(erase(first.handle), shown)));
+
+  for (const view of [undefined, { box: [0, 0, 2, 2] }]) {
+    const label = view ? "view past the limit" : "original past the limit";
+
+    await assert.rejects(
+      preview({
+        id: ++cases,
+        type: "preview",
+        cwd,
+        width: 1600,
+        changes: false,
+        drawNoPlot: false,
+        view,
+        plan: {
+          source,
+          root: cwd,
+          edit: JSON.parse(readFileSync(here("plan.json"), "utf8")),
+          calls: [],
+          fontFiles: [],
+          sheets: [],
+        },
+      }),
+      /The picture walks more than toSVG does for one/,
+      label,
+    );
+
+    const args = ["Many.dxf", "--edit", "plan.json", "--out", "past"];
+    const result = invoke(view ? [...args, "--view", view.box.join(",")] : args);
+    assert.notEqual(result.status, 0, label);
+    assert.match(result.stderr, /walks more than toSVG/, label);
+    assert.equal(existsSync(here("past")), false, label);
+  }
+}
+
 try {
   await basic();
   await suppliedFiles();
   await planSet();
+  await tooMuch();
   const target = here("invalid");
   writeFileSync(here("bad.json"), "{");
 
