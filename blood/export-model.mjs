@@ -1,7 +1,7 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
-import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
+import { drawingLimit, inspectionBytes, origins } from "./dwg-snapshot.mjs";
 import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";
@@ -149,6 +149,8 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
 
   request.set(options, at);
   const input = request.subarray(0, at + options.length);
+
+  if (origins.has(json)) origins.set(input, origins.get(json));
 
   // Model space and every viewport can repeat the same paths. Reserve
   // for their expansion, with a cap on the speculative first allocation.
