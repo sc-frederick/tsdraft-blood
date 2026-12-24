@@ -186,3 +186,81 @@ test "render gives a sheet and the reopened DXF the same coverage, omitted witho
         assert !none.s("outputs.layouts.0.pngError").is_empty() && !none.raw("outputs.layouts.0").contains("coverage")
     }
 }
+
+test "coverage counts touched cells, not pixels, and gives large empty rectangles from the lower left" {
+    let page: Vec<u8> = []
+    for _ in 0u64..96*64*4 { page.push(255) }
+    assert png_coverage(page,96,64,36.0,24.0) == "{\"columns\":48,\"rows\":32,\"occupiedPercent\":0,\"empty\":[{\"min\":[0,0],\"max\":[36,24],\"percent\":100}]}"
+    // One yellow pixel in each cell of the top quarter.
+    for y in 0u64..8 { for x in 0u64..48 { page[4*(96*(2*y)+2*x)+2] = 0 } }
+    assert png_coverage(page,96,64,36.0,24.0) == "{\"columns\":48,\"rows\":32,\"occupiedPercent\":25,\"empty\":[{\"min\":[0,0],\"max\":[36,18],\"percent\":75}]}"
+    // A stroke with an empty rectangle on either side.
+    let tall: Vec<u8> = []
+    for _ in 0u64..24*48*4 { tall.push(255) }
+    for y in 0u64..48 { tall[4*(24*y+8)] = 0 }
+    assert png_coverage(tall,24,48,210.0,420.0) == "{\"columns\":24,\"rows\":48,\"occupiedPercent\":4.2,\"empty\":[{\"min\":[78.75,0],\"max\":[210,420],\"percent\":62.5},{\"min\":[0,0],\"max\":[70,420],\"percent\":33.3}]}"
+    // Neither a slim strip nor a tiny square is worth naming.
+    for i in 0u64..24*48*4 { tall[i] = if i < 24*2*4 { 255 } else { 0 } }
+    for y in 10u64..13 { for i in 0u64..12 { tall[24*y*4+i] = 255 } }
+    assert png_coverage(tall,24,48,210.0,420.0).ends_with("\"empty\":[]}")
+}
+
+@timeout(secs: 150)
+test "the edge of a blank page never counts as ink, at any width" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let d = create_drawing()
+        d.layout("Sheet",paper: "ANSI B") { _, _ => () }
+        c.put("plan.json",d.build()?)?
+        for width in ["1600","1601","237"] {
+            let ran = c.run(["render",c.path("plan.json"),"--json","--out",c.dir.clone(),"--width",width.clone()])?
+            let sheet = cad_answer(ran.out)?.raw("outputs.layouts.0.coverage")
+            assert sheet.contains("\"occupiedPercent\":0,\"empty\":[{\"min\":[0,0],\"max\":[17,11],\"percent\":100}]")
+        }
+    }
+}
+
+@timeout(secs: 150)
+test "an xref is found by a relative path from its drawing, and by its file name there from any other" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let base = create_drawing()
+        base.text((0.0,2.0),"BACKGROUND",height: 1.0)
+        c.put("model/plan.dxf",cases_dxf(base)?)?
+        c.put("sheets/new.dxf",cases_dxf(base)?)?
+        let host = create_drawing()
+        host.line((0.0,0.0),(4.0,0.0))
+        host.xref("BASE","base.dwg",attach: true)
+        host.insert("BASE",(0.0,0.0))
+        let dxf = cases_dxf(host)?
+        for (path,found) in [("..\\model\\plan.dxf",true),("C:new.dxf",true),("C:\\Jobs\\new.dxf",true),("c:/Jobs/new.dxf",true),("/mnt/jobs/new.dxf",true),
+            ("\\\\server\\jobs\\new.dxf",true),("gone/new.dxf",true),("C:plan.dxf",false)] {
+            c.put("sheets/A-101.dxf",dxf.replace("base.dwg",path))?
+            let (code,_) = c.render("sheets/A-101.dxf",["--pngs","0"])?
+            if code != 0 || c.text("A-101.svg")?.contains("BACKGROUND") != found { dbg("$path: $code"); assert false }
+        }
+    }
+}
+
+@timeout(secs: 150)
+test "xrefs whose drawing is missing or can't be read are counted, and shows gives the reason" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let host = create_drawing(units: "ft")
+        host.line((0.0,0.0),(10.0,0.0))
+        for name in ["BASE","GONE"] { host.xref(name,"${name.clone().ascii_lower_str()}.dwg",attach: true); host.insert(name,(0.0,0.0)) }
+        c.put("host.dxf",cases_dxf(host)?)?
+        c.put("base.dwg","not a drawing at all, and long enough to look at")?
+        let (code,state) = c.render("host.dxf",["--pngs","0"])?
+        assert code == 0
+        assert state.raw("diagnostics").contains("2 of \\\"an xref whose drawing is not given\\\"")
+        let shown = c.run(["shows",c.path("base.dwg")])?
+        assert shown.code == 1 && shown.out.contains("\"skipped\"")
+    }
+}
