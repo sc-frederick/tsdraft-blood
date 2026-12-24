@@ -21,8 +21,9 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
 }
 
 // By a test's place in data/library/: {"hand": the Blood test's name} for one written by hand, {"drop":
-// why} for one not ported, and {"calls": {"12": why}} for one replayed but for the calls it numbers. A
-// reason is a sentence, or the name of one in "reasons".
+// why} for one not ported, and {"calls": {"12": why}} for one replayed but for the calls it numbers, with
+// "parts" for the number of Blood tests that share its calls. A reason is a sentence, or the name of
+// one in "reasons".
 const { reasons, tests: other } = JSON.parse(readFileSync(join(import.meta.dirname, "by-hand.json"), "utf8"));
 const reason = (why) => reasons[why] ?? why;
 const callOf = (why) => /^[\w./$-]+: \[(\d+)\]/.exec(why)?.[1];
@@ -82,9 +83,15 @@ for (const file of files) {
       apart.push(`\`${id}\` ${[...why].map(([w, c]) => `call ${c.join(", ")}: ${reason(w)}`).join(" ")}`);
     }
     if (left.length) partial.push(`${id}: ${left.join(", ")}`);
-    // Hostile input takes a development build past the 30 s a test gets. The recorded limits hold inside.
+    // Hostile input takes a development build past the 30 s a test gets.
     const long = file === "bounded" ? "@timeout(secs: 300)\n" : "";
-    tests.push(`${long}test ${quoted(`${file}: ${title}`)} { provide { std.sys.Host } { library_case("${id}"${calls.length ? `, "${calls.join(",")}"` : ""})? } }`);
+const parts = entry.parts ?? 1;
+    for (let part = 0; part < parts; part++) {
+      const name = `${file}: ${title}${parts > 1 ? `, part ${part + 1} of ${parts}` : ""}`;
+      const args = [id, ...(calls.length || parts > 1 ? [calls.join(",")] : [])].map((v) => `"${v}"`);
+      if (parts > 1) args.push(part, parts);
+      tests.push(`${long}test ${quoted(name)} { provide { std.sys.Host } { library_case(${args.join(", ")})? } }`);
+    }
   }
   table.push(row);
   const out = join(blood, `library-${file}_tests.blood`);
@@ -100,6 +107,7 @@ writeFileSync(
 
 Made by \`library-tests/tests.mjs\` from a run of \`tsdraft.library_check.main\`. A replayed case makes
 the calls of the TypeScript test in Blood and compares every answer and error text.
+\`tsdraft.library_speed.main\` holds the calls that have a time limit to it, in a release build.
 \`library-tests/by-hand.json\` lists the cases written by hand, those not ported, and the calls that
 differ for a reason. Each is below with its reason.
 

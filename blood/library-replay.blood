@@ -31,6 +31,16 @@ pub struct ReplayReport {
     /// Inspections that a test stops after so many steps. The two engines count their own.
     pub budget: u64 = 0
     pub wrong: Vec<str> = []
+    /// The calls the TypeScript test gave a time limit.
+    pub times: Vec<ReplayTime> = []
+}
+
+/// How long a call took and the limit its TypeScript test gave it, in milliseconds.
+pub struct ReplayTime {
+    pub call: u64
+    pub name: str
+    pub took: u64
+    pub limit: u64
 }
 
 priv struct Replay {
@@ -44,7 +54,9 @@ priv struct Replay {
     /// The views that view() returned, by the recorded object of each.
     priv views: Map<str,DrawingView> = Map.new()
     priv kept: reference.Archive
-    priv slack: u64
+    /// The share of the calls to make, of so many.
+    priv share: u64 = 0
+    priv of: u64 = 1
     /// The calls made so far, which a report names a difference by.
     priv calls: u64 = 0
 }
@@ -591,14 +603,6 @@ priv fn replay_stopped(kept: reference.Archive, step: std.json.DocNode, name: st
     walk_replay_stopped(replay_whole_value(kept,result)?)
 }
 
-// The time limits of the TypeScript tests hold for a release build, which the check program can be.
-// Tests are built without optimisation and run many at once, so they get this many times as long.
-priv const REPLAY_SLACK: u64 = 10
-
-// Where the reference stopped at the small budget its test gave it, Blood does all the work toSVG
-// allows, up to 100 times as much, in this many times as long.
-priv const REPLAY_WHOLE: u64 = 5
-
 // The font file the text tests read, which the program ships.
 priv const REPLAY_FONT: str = "../cli/assets/fonts/JetBrainsMono-Regular.ttf"
 
@@ -607,7 +611,7 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
     while it.next(steps) is .Some(step) {
         let name = lint_str(step,"fn")
         r.calls += 1
-        if name == "$$limit" || name == "$$more" { continue }
+        if name == "$$limit" || name == "$$more" || r.calls%r.of != r.share { continue }
         if lint_has(REPLAY_INNER,name) { r.report.inner += 1; continue }
         if replay_unfit(step) {
             r.report.unfit += 1
@@ -617,7 +621,7 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
         let text = replay_shown_views(replay_arguments(r.kept,step)?,r.views)
         let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
         let start = std.sys.Clock.now()
-        let slack = r.slack
+        let end = 0u64
         if name == "editDrawing" { replay_edit(mut r,step,args.root())? }
         else if name == "drawCallouts" { replay_draw_callouts(mut r,step,args.root()) }
         else if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
@@ -626,34 +630,36 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
                 std.sys.Fs.read(REPLAY_FONT) ?? fail .Missing { why:"Cannot read $REPLAY_FONT" }
             } else { [] }
             let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root(),font)
+            end = std.sys.Clock.now()
             if replay_stopped(r.kept,step,name)? && replay_difference(r.kept,step,answer).is_some() {
+                // It stopped at the small budget its test gave it. Blood does all the work toSVG allows.
                 r.report.budget += 1
-                slack *= REPLAY_WHOLE
             }
             else { replay_judge(mut r,step,move answer) }
         }
         if step.get("ms") is .Some(limit) {
-            let took = ((std.sys.Clock.now())-start)/1000000
-            let most = (limit.as_u64() ?? 0)*slack
-            if took > most { replay_wrong(mut r,"$name: took $took ms, past $most ms") }
+            if end == 0 { end = std.sys.Clock.now() }
+            r.report.times.push(ReplayTime { call: r.calls, name, took: (end-start)/1000000, limit: limit.as_u64() ?? 0 })
         }
     }
 }
 
-/// Run a recorded test by its place in data/library/, with its time limits times `slack`.
-pub fn replay_test(name: str, slack: u64 = 1) -> ReplayReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+/// Run a recorded test by its place in data/library/, or each call whose number leaves `share` when
+/// divided by `of`, where no call builds on another.
+pub fn replay_test(name: str, share: u64 = 0, of: u64 = 1) -> ReplayReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
     let kept = reference.archive("library/$name")?
     let text = reference.part_text(kept,"test.json")?
     let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording $name" }
-    let r = Replay { kept: move kept, slack }
+    let r = Replay { kept: move kept, share, of }
     replay_steps(mut r,cad_field(doc.root(),"steps"))?
     r.report
 }
 
-/// Fail unless every call of a recorded test gives what the reference gave.
+/// Fail unless every call of a recorded test gives what the reference gave. How long the calls take
+/// is for library-speed.blood, which needs a release build.
 // `but` lists the calls whose difference reference/library-tests/by-hand.json gives a reason for.
-pub fn library_case(name: str, but: str = "") needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
-    let report = replay_test(name,REPLAY_SLACK)?
+pub fn library_case(name: str, but: str = "", share: u64 = 0, of: u64 = 1) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
+    let report = replay_test(name,share,of)?
     let out = ""
     for why in report.wrong {
         let named = false
