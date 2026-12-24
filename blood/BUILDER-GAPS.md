@@ -112,3 +112,37 @@ The leading CAD app's AUDIT reports an insert of a block ...` and Blood says
 `layer("STEAL", draw)` defines a layer it doesn't know, and Blood's `on_layer`
 refuses it. Each `text` and `part` row closes only when a Blood test holds the
 exact TypeScript message for the rules the call checks.
+
+## From writing the examples (track 7)
+
+The outdoor kitchen and the site plan are written on the builder as it was at `4d45367`, as a
+package of their own that depends on `tsdraft`. Both give the same bytes as TypeScript.
+
+Forms that already work and make a drawing much shorter. No builder change is needed:
+
+- A file in another package that starts with `namespace tsdraft` uses `DrawingBuilder`, `xy`,
+  `LineOptions` and the rest without a prefix. A sub-namespace such as `tsdraft.kitchen` doesn't.
+- Trailing labelled arguments fill the options struct: `d.rect(at, w, h, id: .Some("lot"))`,
+  `d.text(at, "NOTE", height: 0.25)`, `d.leader(style: "NOTES", at: at, shafts: [[to]], ...)`.
+- `.{ ... }` stands for the struct name wherever its type is known.
+- `d.on_layer("A-WALL") { d => ... }?`, and the same for `block` and `standard_layout`. The body can
+  change captured locals such as a running row.
+- A `const` can call functions and use other constants, so parameters and the positions worked out
+  from them can sit at the top of the file.
+
+Still missing or awkward, most felt first:
+
+| Wanted | Today |
+| --- | --- |
+| `align: "center"`, `color: 3` | Every optional field needs `.Some(...)`, and a color `.Some(.TrueColor(.{ ... }))` |
+| Whole numbers as lengths: `d.rect(at, 12, 8)` | `expected f64, found u64`. Every length needs `.0` |
+| `d.layer("NAME", color: 3, lineweight: 0.35)` | `lineweight: .Some(.Mm(0.35))` |
+| `d.line(..., layer: "A-WALL")` or a layer defined on first use | `on_layer` needs the layer first |
+| A style or view name used twice | `style: style.clone()`, since the options take the string. A borrowed name, or `view: plan`, would do |
+| `d.dimension(from, to, line)` in a view or the only style | `linear_dimension(style: ..., view: ..., from: ..., to: ..., line: ..., angle: .Some(90.0))` |
+| `d.leader(at, to, ["TWO", "LINES"])` | `shafts: [[to]], text: .Some([...])` |
+| Attribute values written inline | A `Map` built one `insert` at a time |
+| `role_text`, `role_paragraph`, `on_standard_layer`, `view_insert`, `standard_viewport` | One `text`, `layer`, `insert` and `viewport` for both kinds of drawing, as in TypeScript |
+| `list`, `paragraphFormat`, `layoutParagraph` | Codes written by hand. `DrawingRole.baselines` covers the last |
+| `rasterSize` | The pixel size of an image typed as a constant |
+| Public `sin`, `cos`, `tan`, `atan2` and `hypot` with JavaScript's digits | `unit_direction`, `angle_to` and `distance_to`. `std.f64.cos` can differ in the last digit |

@@ -1,0 +1,170 @@
+// Outlines in pixels, their fills and their pens.
+namespace tsdraft
+
+// pkg/svg stops a stroke at 262,144 points without a word. A hatch can have
+// more, so stroke a path in parts well below that.
+priv const PX_PART: u64 = 4096
+
+@inline
+priv fn px_move(mut path: svg.PathBuf, m: PageMatrix, x: f64, y: f64) {
+    let q = page_apply(m,x,y)
+    path.move_to(q.x,q.y)
+}
+
+@inline
+priv fn px_line(mut path: svg.PathBuf, m: PageMatrix, x: f64, y: f64) {
+    let q = page_apply(m,x,y)
+    path.line_to(q.x,q.y)
+}
+
+@inline
+priv fn px_cubic(mut path: svg.PathBuf, m: PageMatrix, c: [f64;6]) {
+    let a = page_apply(m,c[0],c[1])
+    let b = page_apply(m,c[2],c[3])
+    let q = page_apply(m,c[4],c[5])
+    path.cubic_to(a.x,a.y,b.x,b.y,q.x,q.y)
+}
+
+priv fn px_box_path(mut path: svg.PathBuf, m: PageMatrix, r: PageRectangle) {
+    px_move(mut path,m,r.x,r.y)
+    px_line(mut path,m,r.x+r.w,r.y)
+    px_line(mut path,m,r.x+r.w,r.y+r.h)
+    px_line(mut path,m,r.x,r.y+r.h)
+    path.close()
+}
+
+// The command stream of path.blood.
+priv fn px_pieces(mut path: svg.PathBuf, m: PageMatrix, pieces: [u8]) {
+    let i = 0u64
+    while i < pieces.len() {
+        let op = pieces[i]
+        i += 1
+        if op == 'Z' { path.close(); continue }
+        if op == 'R' { i += 24; continue }
+        if op == 'C' {
+            let c = [0.0f64;6]
+            for k in 0..6 { c[k] = svg_number(pieces,i+8*k) }
+            px_cubic(mut path,m,c)
+            i += 48
+            continue
+        }
+        let x = svg_number(pieces,i)
+        let y = svg_number(pieces,i+8)
+        if op == 'M' { px_move(mut path,m,x,y) } else { px_line(mut path,m,x,y) }
+        i += 16
+    }
+}
+
+// Points, and paths without arcs, straight into pixels.
+priv fn px_route(mut path: svg.PathBuf, m: PageMatrix, raw: [u8], points: bool) fails { PathError } {
+    let c = PathCursor { read:0, written:0 }
+    while c.read < raw.len() {
+        let kind = if !points { path_letter(mut c,raw)? } else if c.read == 0 { 'M' } else { 'L' }
+        if kind == 'Z' { path.close(); continue }
+        if kind == 'C' {
+            let v = [0.0f64;6]
+            for k in 0..6 { v[k] = path_plain(mut c,raw)? }
+            px_cubic(mut path,m,v)
+            continue
+        }
+        let x = path_plain(mut c,raw)?
+        let y = path_plain(mut c,raw)?
+        if kind == 'M' { px_move(mut path,m,x,y) }
+        else if kind == 'L' { px_line(mut path,m,x,y) }
+        else { fail PathError {} }
+    }
+}
+
+// The plotter refuses an arc of a radius past a million points. Fewer curves
+// still keep such an arc within a pixel, so ask again for less.
+priv fn px_curves(raw: [u8], round: Option<PageRectangle>, scale: f64, mut out: [u8]) -> u64 fails { PageError } {
+    let s = scale
+    for _ in 0..12 {
+        let n = if round is .Some(r) { try page_circle(r.x,r.y,r.w,r.h,s,mut out) } else { try page_pieces(raw,false,s,mut out) }
+        if n is .Ok(count) { return count }
+        s /= 8.0
+    }
+    fail PageError {}
+}
+
+priv fn px_path(mut p: Px, data: [u8], span: u64, points: bool, m: PageMatrix) fails { PageError } {
+    let raw = page_bytes(data,span)
+    if raw.is_empty() { return }
+    if points || std.bytes.find_byte(raw,0,raw.len(),'A') == raw.len() {
+        px_route(mut p.path,m,raw,points) ?? { fail PageError {} }
+        return
+    }
+    if raw.len() > 4194304 { fail PageError {} }
+    let want = std.num.max(4096u64,raw.len()*14+16)
+    if p.scratch.len() < want { p.scratch.resize(want,0) }
+    let n = px_curves(raw,.None,page_stretch(m),mut p.scratch.slice_mut(0,want))?
+    px_pieces(mut p.path,m,p.scratch.view_range(0,n))
+}
+
+priv fn px_shape(mut p: Px, data: [u8], t: PageTag, m: PageMatrix) fails { PageError } {
+    p.path.clear()
+    match t.kind {
+        .Line => {
+            let r = page_rectangle(data,t)?
+            px_move(mut p.path,m,r.x,r.y)
+            px_line(mut p.path,m,r.w,r.h)
+        }
+        .Rect => { px_box_path(mut p.path,m,page_rectangle(data,t)?) }
+        .Circle | .Ellipse => {
+            if p.scratch.len() < 4096 { p.scratch.resize(4096,0) }
+            let n = px_curves("",.Some(page_rectangle(data,t)?),page_stretch(m),mut p.scratch.slice_mut(0,p.scratch.len()))?
+            px_pieces(mut p.path,m,p.scratch.view_range(0,n))
+        }
+        .Path => { px_path(mut p,data,t.path,false,m)? }
+        .Polyline => { px_path(mut p,data,t.path,true,m)? }
+        .Polygon => {
+            px_path(mut p,data,t.path,true,m)?
+            p.path.close()
+        }
+        _ => { fail PageError {} }
+    }
+}
+
+priv fn px_fill(mut p: Px, color: u32, even: bool) {
+    svg.raster_fill_solid(mut p.canvas,p.path,svg.tf_identity(),if even { .EvenOdd } else { .NonZero },color,mut p.raster)
+}
+
+priv fn px_stroke_part(mut p: Px, style: svg.StrokeStyle, color: u32) {
+    svg.expand_stroke(p.part,style,0.1,mut p.pen,mut p.outline)
+    svg.raster_fill_solid(mut p.canvas,p.outline,svg.tf_identity(),.NonZero,color,mut p.raster)
+    p.part.clear()
+}
+
+priv fn px_stroke(mut p: Px, style: svg.StrokeStyle, color: u32) {
+    if p.path.cmds.len() <= PX_PART {
+        svg.expand_stroke(p.path,style,0.1,mut p.pen,mut p.outline)
+        svg.raster_fill_solid(mut p.canvas,p.outline,svg.tf_identity(),.NonZero,color,mut p.raster)
+        return
+    }
+    p.part.clear()
+    let start = svg.Pt { x:0.0, y:0.0 }
+    let last = start
+    // Where a long outline was cut, its closing line has to be drawn.
+    let cut = false
+    for i in 0..p.path.cmds.len() {
+        let next = p.path.cmds[i]
+        let full = p.part.cmds.len() >= PX_PART
+        if full && !(next is .Move { .. }) {
+            px_stroke_part(mut p,style,color)
+            p.part.move_to(last.x,last.y)
+            cut = true
+        } else if full { px_stroke_part(mut p,style,color) }
+        match next {
+            .Move { x,y } => { p.part.move_to(x,y); start = svg.Pt { x,y }; last = start; cut = false }
+            .Line { x,y } => { p.part.line_to(x,y); last = svg.Pt { x,y } }
+            .Quad { cx,cy,x,y } => { p.part.quad_to(cx,cy,x,y); last = svg.Pt { x,y } }
+            .Cubic { c1x,c1y,c2x,c2y,x,y } => { p.part.cubic_to(c1x,c1y,c2x,c2y,x,y); last = svg.Pt { x,y } }
+            .Close => {
+                if cut { p.part.line_to(start.x,start.y) } else { p.part.close() }
+                last = start
+                cut = false
+            }
+        }
+    }
+    if !p.part.cmds.is_empty() { px_stroke_part(mut p,style,color) }
+}
