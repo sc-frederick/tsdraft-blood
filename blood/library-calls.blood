@@ -33,10 +33,23 @@ priv fn replay_plain_into(n: std.json.DocNode, mut out: str) {
     if mark == "object" { replay_plain_into(cad_field(n,"fields"),mut out); return }
     out.push("{")
     let first = true
+    if mark == "map" {
+        let entries = cad_field(n,"entries")
+        let it = entries.elems()
+        while it.next(entries) is .Some(entry) {
+            let key = entry.at(0) ?? continue
+            if !first { out.push(",") }
+            first = false
+            out.push("${standard_raw(key)}:")
+            replay_plain_into(entry.at(1) ?? key,mut out)
+        }
+        out.push("}")
+        return
+    }
     let it = n.fields()
     while it.next(n) is .Some(field) {
         let kind = replay_mark(field.value)
-        if kind == "function" || kind == "undefined" { continue }
+        if kind == "function" || kind == "undefined" || field.key_eq("$$face") { continue }
         if !first { out.push(",") }
         first = false
         out.push("${std.json.encode(field.key_str())}:")
@@ -47,7 +60,7 @@ priv fn replay_plain_into(n: std.json.DocNode, mut out: str) {
 
 priv fn replay_plain(n: std.json.DocNode) -> str {
     let raw = standard_raw(n)
-    if !raw.contains("\"$$\":") { return raw }
+    if !raw.contains("\"$$") { return raw }
     let out = ""
     replay_plain_into(n,mut out)
     move out
@@ -73,6 +86,8 @@ priv fn replay_files(options: Option<std.json.DocNode>, format: str) -> ReplayFi
     while it.next(n) is .Some(field) {
         let key = field.key_str()
         let kind = replay_mark(field.value)
+        // A plot is compressed by the function a test gives, and here by an option.
+        if key == "deflate" && kind == "function" { o.node.flag("compress",true) }
         if kind == "function" || kind == "undefined" { continue }
         if lint_has(["images","underlays","fonts","shx"],key) { o.files.put(key,replay_plain(field.value)) }
         else if key == "xrefs" { o.refs = replay_plain(field.value) }
@@ -112,11 +127,19 @@ priv fn replay_to_dxf(args: std.json.DocNode) -> Answer fails { Untyped, Drawing
         let was = replay_parse(text)?
         text = inspect_replace(was.root(),"dxf",standard_raw(v))
     }
+    // toDXF refuses what lint does, in lint's words. fromJSON has words of its own.
+    let given = replay_parse(text)?
+    let report = lint_input(given)
+    if report.complete { export_refuse(report)? }
     let model = DrawingModel.from_json(text)?
     .Text(model.to_dxf()?)
 }
 
+// toSVG and toPDF take a drawing, or a read of a file.
+priv fn replay_is_read(n: std.json.DocNode) -> bool { n.get("model").is_some() && n.get("entities").is_none() }
+
 priv fn replay_to_svg(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    if replay_is_read(replay_given(args,0)?) { return .Text(files_picture_text(args,.None)?) }
     let o = replay_files(replay_options(args,1),"svg")
     let node = replay_parse(o.node.json())?
     .Text(live_svg_model(replay_plain(replay_given(args,0)?),o.refs,o.assets(),node.root())?)
@@ -124,6 +147,7 @@ priv fn replay_to_svg(args: std.json.DocNode) -> Answer fails { Untyped, Drawing
 
 priv fn replay_to_pdf(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
     let first = replay_given(args,0)?
+    if replay_is_read(first) { return .Data(files_read_plot(args)?) }
     let o = replay_files(replay_options(args,1),"pdf")
     let text = if first.is_array() {
         let sheets = "["
@@ -132,10 +156,10 @@ priv fn replay_to_pdf(args: std.json.DocNode) -> Answer fails { Untyped, Drawing
             if sheets.len() > 1 { sheets.push(",") }
             let own = replay_files(.Some(sheet),"")
             let one = DxJson {}
-            one.put("drawing",replay_plain(cad_field(sheet,"drawing")))
+            if sheet.get("drawing") is .Some(drawing) { one.put("drawing",replay_plain(drawing)) }
             one.put("layouts","[${rp_raw(sheet,"layout")}]")
-            one.put("refs",std.json.encode(if own.refs.is_empty() { "{}" } else { own.refs }))
-            one.put("files",std.json.encode(own.assets()))
+            one.put("refs",if own.refs.is_empty() { "{}" } else { own.refs })
+            one.put("files",if own.files.fields.is_empty() { "{}" } else { own.assets() })
             sheets.push(one.json())
         }
         sheets.push("]")
@@ -186,9 +210,14 @@ priv fn replay_call_checked(name: str, args: std.json.DocNode) -> Answer fails {
             .Json(check_intent(doc,intent)?)
         }
         "pdfPageSize" => {
-            let bytes = replay_bytes(replay_given(args,0)?)?
+            // What is no bytes is no PDF, and here the compiler says so.
+            let given = replay_given(args,0)?
+            if given.is_str() { return .Json("null") }
+            let bytes = replay_bytes(given)?
             let page = replay_given(args,1)?
-            let number = if page.as_str() is .Some(text) { std.num.parse_u64(text) ?? 0 } else { page.as_u64() ?? 0 }
+            let number = if page.as_str() is .Some(text) {
+                if text.starts_with("0") || text.starts_with("+") { 0 } else { std.num.parse_u64(text) ?? 0 }
+            } else { page.as_u64() ?? 0 }
             match pdf_page_size(bytes,number) {
                 .Some(size) => { let (w,h) = size; Answer.Json("[${model_number(w)},${model_number(h)}]") }
                 .None => .Json("null")

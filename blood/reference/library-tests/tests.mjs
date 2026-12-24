@@ -55,6 +55,8 @@ for (const file of files) {
     if (text.includes('"$more"')) left.push("a sample of its calls");
     const unfit = /(\d+) not JSON/.exec(found.counts);
     const untyped = /(\d+) untyped/.exec(found.counts);
+    const checked = /(\d+) checked first/.exec(found.counts);
+    if (checked) left.push(`without ${checked[1]} calls on drawings with an error, which Blood refuses to draw`);
     if (unfit) left.push(`without ${unfit[1]} calls on values no JSON holds`);
     if (untyped && untyped[1] !== "0") left.push(`without ${untyped[1]} calls the Blood compiler refuses`);
     if (left.length) partial.push(`${id}: ${left.join(", ")}`);

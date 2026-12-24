@@ -24,30 +24,54 @@ priv fn rk_at(p:GeoPoint,by:f64) -> str fails { DrawingError } {
     dx_xy(p.x,p.y+by)
 }
 
+// The measurements of a style whose font is a file of the project, or nothing.
+priv fn rk_face(read:std.json.DocNode,key:str) -> Vec<u8> fails { DrawingError } {
+    let faces=read.get("faces") ?? return []
+    let it=faces.elems()
+    while it.next(faces) is .Some(face) {
+        let names=cad_field(face,"styles")
+        let styles=names.elems()
+        while styles.next(names) is .Some(name) {
+            if author_key(name.as_str() ?? "")!=key { continue }
+            let metrics=std.enc.base64_decode_vec(cad_str(face,"metrics"),.Standard) ?? []
+            if metrics.len()!=TEXT_FACE+LAY_FACE_SIZE { fail drawing_error("Invalid font measurements") }
+            return metrics
+        }
+    }
+    []
+}
+
 priv fn rk_label(e:std.json.DocNode,words:str,read:std.json.DocNode) fails { DrawingError } {
     let align=cad_str(e,"align")
-    if align=="aligned" || align=="fit" || cad_bool(e,"backward") || cad_bool(e,"upsideDown") {
-        fail drawing_error("Uncopyable revision text")
-    }
+    let h=cad_str(e,"handle")
     let key=author_key(cad_str(e,"style"))
     let styles=cad_field(read,"textStyles")
     let it=styles.elems()
-    let found=false
+    let font:Option<str> = .None
     let width=1.0f64
     let slant=0.0f64
     while it.next(styles) is .Some(style) {
         if author_key(cad_str(style,"name"))!=key { continue }
-        found=true
         width=cad_num(style,"widthFactor",1.0)
         slant=cad_num(style,"oblique")
-        if align=="middle" {
-            let (name,exact)=le_font(cad_str(style,"family",cad_str(style,"font")))?
-            if !exact || le_metrics(words,name,align)?.approximate { fail drawing_error("Unknown Middle placement") }
-        }
+        font=.Some(cad_str(style,"family",cad_str(style,"font")))
         break
     }
-    if width!=cad_num(e,"widthFactor",1.0) || slant!=cad_num(e,"oblique") ||
-        (align=="middle" && (!found || e.get("alignAt").is_none())) { fail drawing_error("Unknown revision label placement") }
+    if align=="aligned" || align=="fit" || cad_bool(e,"backward") || cad_bool(e,"upsideDown") ||
+        width!=cad_num(e,"widthFactor",1.0) || slant!=cad_num(e,"oblique") {
+        fail sch_error("$h is a text aligned, fitted, mirrored, or of a width or slant its style does not give, which a row does not copy yet")
+    }
+    if align!="middle" { return }
+    let why=if e.get("alignAt").is_none() { "the read holds no alignment point for it" }
+        else if font is .Some(named) {
+            let (name,exact)=le_font(named)?
+            let face=rk_face(read,key)?
+            let run=if face.is_empty() { le_metrics(words,name,align)? } else { le_text_run(words,align,face) }
+            if !exact && face.is_empty() { "tsdraft does not measure the font ${std.json.encode(named)}" }
+            else if run.approximate { le_approximate(words,if face.is_empty() { name } else { named },align) }
+            else { "" }
+        } else { "the file holds no such style, so tsdraft does not know its font" }
+    if !why.is_empty() { fail sch_error("$h cannot be placed in the new row because $why") }
 }
 
 priv fn rk_command(e:std.json.DocNode,by:f64,replacement:Option<str>,read:std.json.DocNode) -> str fails { DrawingError } {
@@ -73,7 +97,7 @@ priv fn rk_command(e:std.json.DocNode,by:f64,replacement:Option<str>,read:std.js
         "circle"|"arc"|"ellipse"=>{
             args.push(rk_at(cad_point(e,"center"),by)?)
             if kind=="ellipse" {
-                if e.get("startParameter").is_some() || e.get("endParameter").is_some() { fail drawing_error("Partial ellipse in revision row") }
+                if e.get("startParameter").is_some() || e.get("endParameter").is_some() { fail sch_error("${cad_str(e,"handle")} is part of an ellipse, which a row does not copy yet") }
                 args.push(rp_raw(e,"majorAxis"))
                 args.push(rp_raw(e,"ratio"))
             } else {
@@ -112,14 +136,17 @@ priv fn rk_command(e:std.json.DocNode,by:f64,replacement:Option<str>,read:std.js
             eb_copy(mut pen,e,"lineSpacingStyle")
             eb_copy(mut pen,e,"columns")
             if e.get("mask") is .Some(m) {
-                if m.get("trueColor").is_some() { fail drawing_error("True color paragraph mask") }
+                if m.get("trueColor").is_some() { fail sch_error("${cad_str(e,"handle")} has a mask of a true color, which a row does not copy yet") }
                 let mask=DxJson {}
                 eb_copy(mut mask,m,"offsetFactor")
                 eb_copy(mut mask,m,"color")
                 pen.put("mask",mask.json())
             }
         },
-        _=>fail drawing_error("Unsupported schedule copy")
+        _=>{
+            let held=if kind=="ole-frame" { "an OLE frame" } else { "a $kind" }
+            fail sch_error("a row copies lines, polylines, circles, arcs, ellipses, texts and paragraph text, and its row holds $held, ${cad_str(e,"handle")}")
+        }
     }
     args.push(pen.json())
     let out=DxJson {}
@@ -130,6 +157,8 @@ priv fn rk_command(e:std.json.DocNode,by:f64,replacement:Option<str>,read:std.js
     out.json()
 }
 
+// A copy a row cannot take stands in the list as its problem, and ends it: the copies before it are
+// drawn first, and one of them may be refused for a reason of its own.
 priv fn rk_commands(plan:str,read:std.json.DocNode) -> str fails { DrawingError } {
     let doc=read_document(plan)?
     let p=doc.root()
@@ -141,7 +170,12 @@ priv fn rk_commands(plan:str,read:std.json.DocNode) -> str fails { DrawingError 
         let replacement:Option<str> = if c.get("value") is .Some(v) { v.as_str() } else { .None }
         let e=cad_field(c,"entity")
         if cad_str(e,"kind")=="text" { q_allow(mut left,cad_count(read,"textStyles"))? }
-        let cmd=rk_command(e,cad_num(c,"by"),replacement,read)?
+        let cmd=rk_command(e,cad_num(c,"by"),replacement,read) catch {
+            DrawingError { message, .. }=>{
+                commands.push(eb_problem("row: ${cad_str(e,"handle")} is not copied: $message"))
+                break
+            }
+        }
         q_allow(mut left,cmd.len()+1)?
         commands.push(move cmd)
     }

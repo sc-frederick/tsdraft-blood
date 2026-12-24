@@ -19,6 +19,21 @@ Of the `check-*.mjs` comparisons:
 
 ## 2 drawing-tests
 
+Of the 698 library tests about making, checking and drawing, 21. `library-tests/by-hand.json` holds the
+same list, which `tests.mjs` counts from.
+
+- `bounded` 28 29 30 34, `polylines` 23, `rules` 16 and `standard-lint` 18 made one list in memory that many
+  entities share, and counted the reads. JSON, which is all Blood reads, writes each list out.
+- `format` 3, `images` 19, `standard-lint` 20 and 22 and `tables` 17 gave values only JavaScript has: getters, a
+  Proxy, functions that throw and arrays with empty slots.
+- `inspect` 27, 30 and 33 asked an internal function for the linework checks without a plot scale. Every
+  call a program can make checks linework at a scale.
+- `standard-lint` 15, 23 and 28 called the checks of a standard on malformed drawings, or with a budget of
+  TypeScript's own steps. Blood names what is malformed and stops, before any standard.
+- `place-callouts` 70 gave an internal check a note's own path. Blood's search checks its notes itself.
+- `paragraphs` 4 laid out 2,000,000 characters. Blood stops at 64 MiB of layout and says so.
+- `shape` 2 checked that each share of the shape sweep had a TypeScript test file.
+
 ## 3 reading-tests
 
 Of the recorded library calls:
@@ -55,6 +70,20 @@ Of the cases that are replayed, these calls are left out:
 Steps inside TypeScript that have no call in Blood, but whose results are replayed in the same case:
 `arcPoint`, `costOf`, `dxfEditor.links`, `dxfEditor.records`, `fieldReachOf`, `leaderCount`,
 `replacement` and `sideArc`. `activeView`, `partFilter`, `plotGrays` and `readDXFDocument` are tested by hand.
+
+Random files and edits, answered by both libraries, show these differences that stay:
+
+- An edit that catches the refusal of `row` or `revision_row` and carries on: TypeScript keeps the copies drawn
+  before the refusal and refuses the row a second time. Blood leaves the edit as it was.
+- Two layers in a DWG whose names differ only by the Greek final sigma, `ΟΔΟΣ` and `οδοσ`: TypeScript writes both,
+  which AutoCAD takes as one. Blood takes them as one.
+- Pictures of damaged files: a coordinate that is not a finite number, a stretched circle whose first turn is
+  written `-90` or `90`, and a point drawn at no size.
+- Edits of damaged DWG files, 5 of 12,620: which of two problems is named first, and a copy in a file with two
+  layouts of one name.
+- Names in damaged files: a `\U+` escape in a layout's name, and bytes that are no text in the name of a block.
+- A read of more than 64 MiB as JSON is refused. TypeScript has no such limit in memory.
+- Letters added in Unicode 16 and 17 may match in one library and not in the other, by the table each holds.
 
 ## 4 builder
 
