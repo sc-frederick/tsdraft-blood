@@ -57,7 +57,7 @@ function sheets() {
 <path d="M 0 -1 L 4 -2 C 1 -2 3 -4 5 -6 A 3 2 20 1 0 1 -1 Z" fill="url(#g)" stroke="none" fill-rule="evenodd"/>
 <path d="M .9 -.2 A .419207 .458426 222.8054 1 0 -.491715 .888062" stroke="#123456" transform="matrix(2 0 1 2 .5 .25)"/>
 <polygon points="1,-2 3,-4 5,-1" fill="#123456" stroke="none"/><polyline points="0 0 1 -1" stroke="#000000"/>
-<g fill="#000000"><ellipse cx="5" cy="-5" rx="3" ry="1"/>${text("Courier New", "ABC", ' font-weight="bold" transform="rotate(30 1 0)"')}</g>
+<g fill="#000000"><ellipse cx="5" cy="-5" rx="3" ry="1" stroke-width="1"/>${text("Courier New", "ABC", ' font-weight="bold" transform="rotate(30 1 0)"')}</g>
 <g><rect visibility="hidden" x="1" y="-2" width="3" height="1" data-link="any" data-link-view="0 0 5 5" data-link-title="Self"/></g>
 <rect visibility="hidden" x="1" y="1" width="2" height="2"/>
 </svg>`;
