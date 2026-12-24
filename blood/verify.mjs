@@ -160,6 +160,7 @@ const checks = [
   { run: "--experimental-ffi check-json.mjs" },
   { run: "--experimental-ffi check-held.mjs" },
   { run: "check-plot-process.mjs" },
+  { run: "check-png-processes.mjs", resvg: true },
 ];
 
 const { values, positionals } = parseArgs({

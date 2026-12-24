@@ -12,7 +12,7 @@ import { faces, projectFaces, pdfFonts, pngFonts } from "./fonts.ts";
 import { editHash } from "./edit-hash.ts";
 import { isString } from "./guards.ts";
 import { PngTooLarge, RendererCrashed } from "./png-errors.ts";
-import { pngUnavailable, startRenderer, toPNG } from "./png.ts";
+import { drawTogether, pngUnavailable, startRenderer, toPNG } from "./png.ts";
 import type {
   BuildError,
   BuildState,
@@ -155,6 +155,7 @@ export async function render(file: string, options: RenderOptions): Promise<Rend
   // Aborted once the render is over, for a plot it never came to. A cancel still finishes the plot
   // the command is waiting for.
   const unread = new AbortController();
+  const drawApart = drawTogether();
 
   try {
     return await rendered(file, options, stopCheck.signal, unread.signal, pdf);
@@ -162,6 +163,7 @@ export async function render(file: string, options: RenderOptions): Promise<Rend
     options.signal?.removeEventListener("abort", stop);
     stopCheck.abort();
     unread.abort();
+    drawApart();
     await release?.();
   }
 }
@@ -209,13 +211,13 @@ async function rendered(
 
   const known = projectFaces(root, outcome.fontFiles, options.cwd);
 
-  const unplot = options.interrupt ? AbortSignal.any([unread, options.interrupt]) : unread;
+  const dropped = options.interrupt ? AbortSignal.any([unread, options.interrupt]) : unread;
 
   // The sheets are plotted while their PNGs are drawn, and their PDFs are written after those.
   const plots =
     pdf && outcome.ok && outcome.svg && !outcome.view && !outcome.drawing?.omitted?.length
       ? plotSheets(
-          (pictures) => pdf.plot(pictures, known, unplot),
+          (pictures) => pdf.plot(pictures, known, dropped),
           outcome.layouts.map((sheet) => sheet.svg),
           () => options.signal?.aborted === true || stopCheck.aborted,
         )
@@ -247,6 +249,23 @@ async function rendered(
 
   const drawn = new Set(options.pngs === undefined ? order : order.slice(0, options.pngs));
 
+  // Those pictures, in the order they are written below, each a few ahead of the one waited for.
+  const pictures = !outcome.ok
+    ? []
+    : outcome.view
+      ? [{ key: "view", svg: outcome.view.svg }]
+      : [
+          { key: "model", svg: outcome.svg },
+          ...outcome.layouts.map(({ svg }, i) => ({ key: `layout ${i}`, svg })),
+          { key: "changes", svg: outcome.changes?.svg },
+          ...(outcome.changes?.layouts ?? []).map(({ svg }, i) => ({ key: `changes ${i}`, svg })),
+        ];
+
+  const nextPng = ahead(
+    pictures.flatMap(({ key, svg }) => (svg && drawn.has(key) ? [{ key, svg }] : [])),
+    ({ key, svg }) => toPNG(svg, width, known, key.startsWith("layout "), dropped),
+  );
+
   const layouts: Mutable<LayoutOutput>[] = [];
 
   // A picture may have answered just before cancellation, while its write was still pending.
@@ -260,24 +279,14 @@ async function rendered(
    * hold it, gives the reason, and the rest of the run goes on: the SVG is written, and so is
    * every other picture.
    */
-  const drawPng = async (
-    svg: string,
-    to: string,
-    sheet?: Mutable<LayoutOutput>,
-  ): Promise<PngOutput> => {
+  const drawPng = async (to: string, sheet?: Mutable<LayoutOutput>): Promise<PngOutput> => {
     // A cancelled render draws no picture after the one in flight.
     if (options.signal?.aborted === true) return { png: null, pngError: PNG_CANCELLED };
 
     const t = performance.now();
 
     try {
-      const { png, coverage } = await toPNG(
-        svg,
-        width,
-        known,
-        sheet !== undefined,
-        options.interrupt,
-      );
+      const { png, coverage } = await nextPng();
 
       writePicture(to, png);
 
@@ -371,7 +380,7 @@ async function rendered(
         outputs.view = { ...made, pngError: PNG_SKIPPED };
       } else if (unavailable === null) {
         path = join(dir, `${name}.view.png`);
-        outputs.view = { ...made, ...(await drawPng(outcome.view.svg, path)) };
+        outputs.view = { ...made, ...(await drawPng(path)) };
       } else {
         warn("png-unavailable", unavailable);
       }
@@ -389,7 +398,7 @@ async function rendered(
         outputs.pngError = PNG_SKIPPED;
       } else if (outputs.pngError === null) {
         path = join(dir, `${name}.png`);
-        Object.assign(outputs, await drawPng(outcome.svg, path));
+        Object.assign(outputs, await drawPng(path));
       } else {
         warn("png-unavailable", outputs.pngError);
       }
@@ -421,7 +430,7 @@ async function rendered(
           made.pngError = PNG_SKIPPED;
         } else if (unavailable === null) {
           path = join(dir, `${stem}.png`);
-          Object.assign(made, await drawPng(sheet.svg, path, made));
+          Object.assign(made, await drawPng(path, made));
         }
 
         layouts.push(made);
@@ -440,7 +449,7 @@ async function rendered(
 
           path = join(dir, `${stem}.png`);
 
-          return { svg: svgPath, ...(await drawPng(svg, path)) };
+          return { svg: svgPath, ...(await drawPng(path)) };
         };
 
         const model =
@@ -670,6 +679,26 @@ async function rendered(
   if (outputs.pdfError) return { kind: "pdf-failed", state: result, message: outputs.pdfError };
 
   return { kind: "ok", state: result };
+}
+
+/** How many pictures are asked for at once: those the renderer's processes draw, and their next. */
+const AHEAD = 6;
+
+/** Gives the results in the order of `items`, each with the ones after it already begun. */
+function ahead<T, R>(items: readonly T[], begin: (item: T) => Promise<R>): () => Promise<R> {
+  const waiting = [...items];
+  const begun: Promise<R>[] = [];
+
+  return () => {
+    for (const item of waiting.splice(0, AHEAD - begun.length)) {
+      const one = begin(item);
+      // One that fails, or is cancelled, may do so before the render comes to it, or without that.
+      one.catch(() => {});
+      begun.push(one);
+    }
+
+    return begun.shift()!;
+  };
 }
 
 /** The plots of a render: undefined for one a cancel left unplotted. */
