@@ -68,6 +68,16 @@ const notes = [
   ]),
   // A stretched line takes the most room, since each of its characters is a run.
   ...["qj", "qd"].map((p) => ({ value: `\\p${p};${"AB C ".repeat(500)}`, width: 30 })),
+  // Characters of two UTF-16 units, which count as one on a stretched line too.
+  ...["😀", "A😀B", "𠮷野家"].flatMap((word) =>
+    ["", "\\pqj;", "\\pqd;"].flatMap((code) =>
+      [0, 1.5, 4, 12].map((width) => ({
+        value: `${code}${word} ${word} AB ${word} C\\P${word.repeat(9)}`,
+        width,
+        style: one(styles),
+      })),
+    ),
+  ),
   // Columns with no height, more than the text fills, or fewer.
   ...[
     {},
