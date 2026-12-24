@@ -30,6 +30,7 @@ import { RendererCrashed } from "../src/png-errors.ts";
 import { standardFontFiles } from "../src/font-files.ts";
 import { pngUnavailable, toPNG } from "../src/png.ts";
 import { decode, ink } from "./pixels.ts";
+import { timeLimit } from "../../test/time-limit.ts";
 
 test("a standard lists plain file names and does not invoke getters or proxies", () => {
   const fail = (): never => assert.fail("called user code");
@@ -160,12 +161,15 @@ test(
       return program;
     };
 
+    // The real renderer has as long to start and draw the pictures after it.
+    const deadline = timeLimit(500);
+
     const outcomes = (program: string): string[] => {
       const script = join(dir, "case.ts");
       writeFileSync(
         script,
         `import { renderLimits, toPNG } from ${png};
-renderLimits.deadlineMs = 500;
+renderLimits.deadlineMs = ${deadline};
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>';
 const node = process.execPath;
 // \`fork\` starts the renderer with this program, as the first picture is asked for.
@@ -192,7 +196,7 @@ process.stdout.write(JSON.stringify(settled.map((o) => o.status === "fulfilled" 
 
     // It heeds no SIGTERM, and ends when the script's channel closes, should the script be ended.
     assert.deepEqual(outcomes(stub("never", "process.on('SIGTERM', () => {});")), [
-      "No PNG: the renderer @resvg/resvg-js did not finish this picture within 0.5 s, and was " +
+      `No PNG: the renderer @resvg/resvg-js did not finish this picture within ${deadline / 1000} s, and was ` +
         "ended. Use the SVG. Other pictures are not affected",
       "drawn",
       "drawn",
