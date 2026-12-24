@@ -16,5 +16,6 @@ if [ "$only" = all ] || [ "$only" = wasm ]; then
 fi
 if [ "$only" = all ] || [ "$only" = command ]; then
     blood build tsdraft.main --release --opt 3 -o dist/tsdraft
-    ln -sf tsdraft dist/tsdraft-blood
+    # A hard link: the compiler refuses a package with a symbolic link in it.
+    ln -f dist/tsdraft dist/tsdraft-blood
 fi

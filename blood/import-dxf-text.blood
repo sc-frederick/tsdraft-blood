@@ -1,27 +1,29 @@
 namespace tsdraft
 
 priv fn dx_long_paragraph(r: DxRecord) -> bool {
-    let start: u64 = 0
-    if r.kind != "MTEXT" { start = r.find(101)+1 }
+    let mtext = r.kind == "MTEXT"
+    let start = if mtext { 0 } else { r.find(101)+1 }
     let units: u64 = 0
     for i in start..r.groups.len() {
         let code = r.groups[i].code
-        if code == 101 { break }
+        if code == 101 && mtext { break }
         if code == 1 || code == 3 { units += lint_units16(r.groups[i].value) }
         if units > 1048576 { return true }
     }
     false
 }
 
-priv fn dx_mtext(r: DxRecord) -> str fails { DrawingError } {
+/// An `MTEXT`'s groups 3 and 1 joined, before the embedded object that repeats them.
+priv fn dx_joined_text(r: DxRecord) -> str {
     let value = ""
     for p in r.groups {
         if p.code == 101 { break }
         if p.code == 1 || p.code == 3 { value.push(p.value) }
-        if value.len() > 3145728 { fail drawing_error("DXF MTEXT exceeds three MiB") }
     }
-    dx_text(value)?
+    value
 }
+
+priv fn dx_mtext(r: DxRecord) -> str fails { DrawingError } { dx_text(dx_joined_text(r))? }
 
 priv fn dx_heights(mut o: DxJson, value: str, height: f64) {
     let sizes: Vec<str> = []
@@ -57,7 +59,7 @@ priv fn dx_heights(mut o: DxJson, value: str, height: f64) {
 priv fn dx_columns(mut o: DxJson, after: DxRecord, width: f64) -> f64 {
     let kind = after.n(71)
     let gutter = after.n(45)
-    if (kind != 1.0 && kind != 2.0) || after.n(44) <= 0.0 || !after.has(41) || gutter < 0.0 { return width }
+    if (kind != 1.0 && kind != 2.0) || after.n(44) <= 0.0 || after.first(41).is_none() || gutter < 0.0 { return width }
     let columns = DxJson {}
     columns.num("gutter",gutter)
     if kind == 1.0 {
@@ -81,11 +83,11 @@ priv fn dx_columns(mut o: DxJson, after: DxRecord, width: f64) -> f64 {
     after.n(44)
 }
 
-priv fn dx_paragraph(mut o: DxJson, r: DxRecord, after: DxRecord) fails { DrawingError } {
-    let turn = if r.has(11) && r.has(21) && (r.n(11) != 0.0 || r.n(21) != 0.0) {
+priv fn dx_paragraph(mut o: DxJson, r: DxRecord, after: DxRecord, attribute: bool) fails { DrawingError } {
+    let turn = if r.first(11).is_some() && r.first(21).is_some() && (r.n(11) != 0.0 || r.n(21) != 0.0) {
         js_atan2(r.n(21), r.n(11))*180.0/std.f64.PI
-    } else { r.n(50) }
-    if after.has(10) && after.has(20) && (after.n(10) != 0.0 || after.n(20) != 0.0) {
+    } else if attribute { 0.0 } else { r.n(50) }
+    if after.first(10).is_some() && after.first(20).is_some() && (after.n(10) != 0.0 || after.n(20) != 0.0) {
         turn = js_atan2(after.n(20),after.n(10))*180.0/std.f64.PI
     }
     o.put("at", r.xy(10))
@@ -97,11 +99,12 @@ priv fn dx_paragraph(mut o: DxJson, r: DxRecord, after: DxRecord) fails { Drawin
     o.text("style", r.name(7, "Standard")?)
     o.num("lineSpacing", r.n(44, 1.0))
     o.text("lineSpacingStyle", if r.n(73) == 2.0 { "exactly" } else { "at-least" })
+    if attribute { return }
     let flags = r.bits(90)
     if (flags & 1) != 0 {
         let mask = DxJson {}
         if (flags & 2) == 0 {
-            if r.has(421) { mask.num("trueColor", r.n(421)) }
+            if r.first(421) is .Some(color) { mask.num("trueColor", color) }
             else { mask.number("color", r, 63) }
         }
         mask.num("offsetFactor", r.n(45, 1.5))
@@ -133,31 +136,37 @@ priv fn dx_start(r: DxRecord, value: str, face: [u8], align: i64, vertical: i64,
     .Some(dx_xy(sign*x,y))
 }
 
+/// A group's whole number from 0 up to `most`, or 0 for any other.
+priv fn dx_choice(r: DxRecord, code: i64, most: f64) -> u64 {
+    let n = r.n(code)
+    if n >= 0.0 && n <= most && n == n.trunc() { n.to_u64() } else { 0 }
+}
+
+// A justified text whose file holds its alignment point as its first point
+// too starts where tsdraft's widths of its font's characters say.
 priv fn dx_placement(mut o: DxJson, r: DxRecord, value: str, s: DxSymbols, sign: f64, attribute: bool, embedded: bool) fails { DrawingError } {
-    let align = r.bits(72)
-    if align < 0 || align > 5 { align = 0 }
-    let vertical = r.bits(if attribute { 74 } else { 73 })
-    if vertical < 0 || vertical > 3 || align > 2 { vertical = 0 }
+    let align = dx_choice(r,72,5.0).to_i64()
+    // A text fitted or aligned between its points, or set on its middle, has no vertical one.
+    let vertical = if align > 2 { 0i64 } else { dx_choice(r,if attribute { 74 } else { 73 },3.0).to_i64() }
     let flags = r.bits(71)
     let style = r.name(7, "Standard")?
     let stored = r.xy(10, sign)
     let at = stored.clone()
     let source = "file"
     if align != 0 || vertical != 0 {
-        // When group 11 is missing the two points can be the same object.
-        // That alias is indistinguishable from two equal points in a snapshot.
         let explicit = r.has(11)
-        if !explicit && sign > 0.0 { fail drawing_error("DXF justified text without alignment point") }
         let anchor = if explicit { r.xy(11, sign) } else { stored.clone() }
         o.put("alignAt", anchor)
         if !explicit || (r.n(10) == r.n(11) && r.n(20) == r.n(21)) {
             at = anchor.clone()
             source = "alignment"
-            if !embedded && align != 3 && align != 5 && (flags & 6) == 0 {
+            if !embedded && align != 3 && align != 5 && (flags & 6) == 0 && lint_units16(style) <= DX_NAME {
                 if s.fonts.get_cloned(author_key(style)) is .Some(i) {
                     if dx_start(r, value, s.faces[i], align, vertical, sign) is .Some(start) {
-                        at = start.clone()
-                        source = "widths"
+                        if !dx_past_doubles(start) {
+                            at = start.clone()
+                            source = "widths"
+                        }
                     }
                 }
             }
@@ -177,34 +186,88 @@ priv fn dx_placement(mut o: DxJson, r: DxRecord, value: str, s: DxSymbols, sign:
     if (flags & 4) != 0 { o.flag("upsideDown", true) }
 }
 
-priv fn dx_attribute(mut o: DxJson, r: DxRecord, s: DxSymbols, sign: f64) -> bool fails { DrawingError } {
-    let definition = r.kind == "ATTDEF"
-    let embedded = r.find(101)
+/// An `ATTRIB`'s or an `ATTDEF`'s own groups, without the flags its subclass
+/// holds for the paragraph after group 101.
+priv fn dx_attribute_text(r: DxRecord, embedded: u64) -> DxRecord {
     let text = DxRecord {}
     let subclass = false
     for i in 0..embedded {
         let code = r.groups[i].code
-        if code == 100 && (r.groups[i].value == "AcDbAttribute" || r.groups[i].value == "AcDbAttributeDefinition") { subclass = true }
         if embedded < r.groups.len() && subclass && (code == 71 || code == 72) { continue }
+        if code == 100 && (r.groups[i].value == "AcDbAttribute" || r.groups[i].value == "AcDbAttributeDefinition") { subclass = true }
         text.groups.push(DxPair { code, value: r.groups[i].value.clone() })
     }
-    let value = dx_text(text.raw(1), true)?
-    if embedded < r.groups.len() {
-        let para = r.part(embedded+1, r.groups.len())
-        value = dx_mtext(para)?
+    text
+}
+
+priv fn dx_paragraph_leaves(r: DxRecord) -> bool { r.n(210).abs() > 1e-9 || r.n(220).abs() > 1e-9 }
+
+/// Whether an attribute shows a text, for its insert's tags.
+priv fn dx_filled(r: DxRecord) -> bool fails { DrawingError } {
+    let embedded = r.find(101)
+    if embedded == r.groups.len() { return !r.raw(1).is_empty() }
+    let after = r.part(embedded+1,r.groups.len())
+    if !dx_paragraph_leaves(after) { return !dx_long_paragraph(r) && !dx_attribute_value(after)?.is_empty() }
+    !dx_attribute_text(r,embedded).raw(1).is_empty()
+}
+
+priv fn dx_attribute_value(after: DxRecord) -> str fails { DrawingError } {
+    let value = ""
+    for p in after.groups { if p.code == 1 || p.code == 3 { value.push(p.value) } }
+    dx_text(value)?
+}
+
+/// The text of an attribute or a definition, with its place and its paragraph.
+priv fn dx_labelled(mut o: DxJson, r: DxRecord, s: DxSymbols, face: f64, mut value: str) -> DxOutcome fails { DrawingError } {
+    let embedded = r.find(101)
+    let text = dx_attribute_text(r,embedded)
+    let paragraph = embedded < r.groups.len()
+    if paragraph {
+        let after = r.part(embedded+1,r.groups.len())
+        if dx_paragraph_leaves(after) { return .Other("${r.kind} of paragraph text in 3D") }
+        if dx_long_paragraph(r) { return .Malformed("${r.kind} of more than 1048576 characters") }
+        value = dx_attribute_value(after)?
         let p = DxJson {}
-        dx_paragraph(mut p, para, DxRecord {})?
-        if para.n(230, 1.0) < 0.0 { p.flag("mirrored", true) }
-        o.put("paragraph", p.json())
+        dx_paragraph(mut p,after,DxRecord {},true)?
+        if after.n(230,1.0) < 0.0 { p.flag("mirrored",true) }
+        o.put("paragraph",p.json())
+    } else { value = dx_text(text.raw(1),true)? }
+    dx_placement(mut o,text,value,s,if face < 0.0 { -1.0 } else { 1.0 },true,paragraph)?
+    o.text("tag",dx_text(text.raw(2),true)?)
+    .Entity
+}
+
+priv fn dx_attribute(mut o: DxJson, r: DxRecord, s: DxSymbols) -> DxOutcome fails { DrawingError } {
+    if dx_broken(r) { return .Malformed("ATTRIB with a number that is not finite") }
+    let face = dx_plane(r)
+    if face == 0.0 { return .Other("ATTRIB in 3D") }
+    dx_pen(mut o,r,r.name(8,"0")?)?
+    let value = ""
+    match dx_labelled(mut o,r,s,face,mut value)? {
+        .Entity => {}
+        why => return why
     }
-    dx_placement(mut o, text, value, s, sign, true, embedded < r.groups.len())?
-    o.text("tag", dx_text(text.raw(2), true)?)
-    let hidden = (text.bits() & 1) != 0 || text.n(60) == 1.0
-    if definition {
-        if text.has(3) { o.text("prompt", dx_text(text.raw(3), true)?) }
-        o.text("default", value)
-        o.flag("constant", (text.bits() & 2) != 0)
-    } else { o.text("value", value) }
-    if definition || hidden { o.flag("invisible", hidden) }
-    !value.is_empty()
+    o.text("value",value)
+    let end = r.find(101)
+    if (r.find(70) < end && (r.bits() & 1) != 0) || (r.find(60) < end && r.n(60) == 1.0) { o.flag("invisible",true) }
+    .Entity
+}
+
+priv fn dx_definition(mut o: DxJson, r: DxRecord, s: DxSymbols, layer: str, face: f64) -> DxOutcome fails { DrawingError } {
+    if face == 0.0 { return .Other("ATTDEF in 3D") }
+    if dx_broken(r) { return .Malformed("ATTDEF with a number that is not finite") }
+    o.optional("handle",r.handle())
+    o.text("layer",layer)
+    let value = ""
+    match dx_labelled(mut o,r,s,face,mut value)? {
+        .Entity => {}
+        why => return why
+    }
+    let end = r.find(101)
+    if r.find(3) < end { o.text("prompt",dx_text(r.raw(3),true)?) }
+    o.text("default",value)
+    let flags = if r.find(70) < end { r.bits() } else { 0 }
+    o.flag("constant",(flags & 2) != 0)
+    o.flag("invisible",(flags & 1) != 0 || r.n(60) == 1.0)
+    .Entity
 }
