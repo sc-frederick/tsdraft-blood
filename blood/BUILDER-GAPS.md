@@ -44,9 +44,25 @@ output or the message that TypeScript gives. `library_check` also replays the ca
 The location is a number the compiler passes in for a parameter's default, `std.dbg_site()`. Only the compiler's
 own message can turn it into a file and line, in a build with `--dev` or `--symbols`, so a plain `--release` program
 reports the message alone.
-In Boat, building the permit set of 15 sheets took a median of 12.2 ms before this work and 14.2 ms after, for the
-same bytes. Taking the locations out changed no time that could be measured, and 124 KB of a 7.8 MB program. The rest
-of the 2 ms is the added options and checks. Memory went from 13.9 to 14.4 MB.
+## What the permit set lost
+
+The permit set of 15 sheets builds to the same bytes as before this work, and slower. In Boat, 60 runs of 20 sets of
+each version, taking turns on one core:
+
+| Version | Instructions per set | Median per set |
+| --- | ---: | ---: |
+| Before | 136.2 million | 12.4 ms |
+| With every option and check | 149.4 million | 14.1 ms |
+| Now | 144.6 million | 13.7 ms |
+
+- One cause was clear and is fixed. The text check passed ASCII from its bytes and walked the characters of anything
+  else, up to three times a text, so each label with a degree sign or a dash paid for it. The bytes also show that a
+  text has no private-use or astral character, so now only a text that might be refused is walked.
+- What is left is about 600 instructions for each of the 13,777 entities. They go to turning plain options into a
+  record, one field at a time (`author_common`, `opt_*` and `put_line`). No one function has more than 2 million, and
+  the only way found to avoid it is a second path for lines beside the generated records.
+- The locations cost no time that could be measured, and 124 KB of a 7.8 MB program.
+- Memory went from 13.9 to 14.4 MB, measured before the fix.
 
 ## Other exports a drawing file uses
 
