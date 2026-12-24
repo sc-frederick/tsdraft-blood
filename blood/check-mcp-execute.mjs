@@ -186,7 +186,7 @@ try {
     run('return "recovered"'),
   ];
 
-  const png = existsSync(join(dirname(binary), "resvg"));
+  const png = true;
 
   if (png)
     jobs.push(

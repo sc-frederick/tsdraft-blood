@@ -33,7 +33,7 @@ const page = grayPng(110, 85);
 const path = (name) => join(sub, name);
 const encoded = (data) => Buffer.from(data).toString("base64");
 const flags = ["--project-dir", project];
-const png = existsSync(join(dirname(binary), "resvg"));
+const png = true;
 let count = 0;
 
 function run(name, args = flags, failure) {

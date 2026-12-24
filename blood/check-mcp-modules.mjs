@@ -214,7 +214,7 @@ try {
   assert.equal(get("source.dxf"), data);
   assert.equal(get("checked"), "!");
 
-  if (existsSync(join(dirname(binary), "resvg"))) {
+  {
     const before = marker();
 
     const [copy, collision] = serve(options, [

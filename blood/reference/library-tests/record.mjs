@@ -39,7 +39,7 @@ let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = 1_500_000;
+const SHARE = 500_000;
 let spent = new Map();
 
 class Large extends Error {}
@@ -105,6 +105,7 @@ function coded(value, notes, seen) {
   const fields = {};
   let live = false;
   for (const key of Object.keys(value)) {
+    room -= key.length + 4;
     const own = Object.getOwnPropertyDescriptor(value, key);
     if (own.get) { notes.add("getter"); fields[key] = { $: "getter" }; continue; }
     if (typeof own.value === "function") live = true;
@@ -131,7 +132,7 @@ let cost = 0;
 // Values of some size are kept once, by hash.
 function pooled(value) {
   const text = JSON.stringify(value);
-  if (text.length < 400) return value;
+  if (text.length < 1500) return value;
   const id = sha(text);
   if (!written.has(id)) {
     written.add(id);
@@ -227,6 +228,21 @@ function step(name, owner, args, run) {
 
 let builders = 0;
 
+// The library reads where a call was made from the stack. The frames of this file are left out.
+let outer;
+const capture = Error.captureStackTrace;
+Error.captureStackTrace = (held, method) => capture(held, outer ?? method);
+
+function from(method, run) {
+  const saved = outer;
+  outer = method;
+  try {
+    return run();
+  } finally {
+    outer = saved;
+  }
+}
+
 function builderProxy(target, id) {
   const cache = new Map();
   const proxy = new Proxy(target, {
@@ -234,15 +250,16 @@ function builderProxy(target, id) {
       const value = Reflect.get(t, key, t);
       if (typeof value !== "function" || typeof key === "symbol") return value;
       if (!cache.has(key)) {
-        cache.set(key, (...args) => {
+        const method = (...args) => {
           let same = false;
-          const got = step(String(key), id, args, (given) => {
+          const got = from(method, () => step(String(key), id, args, (given) => {
             const r = value.apply(t, given);
             same = r === t;
             return same ? undefined : r;
-          });
+          }));
           return same ? proxy : got;
-        });
+        };
+        cache.set(key, method);
       }
       return cache.get(key);
     },
@@ -260,9 +277,12 @@ function wrap(file, namespace) {
     else if (/^class\b/.test(Function.prototype.toString.call(value))) {
       wrapped[name] =
         name === "DrawingBuilder"
-          ? new Proxy(value, { construct: (t, args) => made_builder((a) => new t(...a), args) })
+          ? new Proxy(value, { construct: (t, args, own) => made_builder((a) => Reflect.construct(t, a, own), args) })
           : value;
-    } else if (name === "createDrawing") wrapped[name] = (...args) => made_builder((a) => value(...a), args);
+    } else if (name === "createDrawing") {
+      const method = (...args) => from(method, () => made_builder((a) => value(...a), args));
+      wrapped[name] = method;
+    }
     else {
       wrapped[name] = (...args) =>
         step(file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name, undefined, args, (a) => value(...a));

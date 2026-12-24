@@ -48,6 +48,23 @@ A failure gives the byte and line, or the JSON path, with both sides. `drawing(.
 files writes `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
 `lint.json`, `text.json` and `dimensions.json`. A refused output has its message in `NAME.error`.
 
+## Library calls
+
+`calls/` has the bytes in and out of each library call the old comparison scripts made, one file per
+script. A script saved its calls only after every comparison with TypeScript had passed, so the
+output is Blood's own where the two agreed. `reference-calls_tests.blood` replays them.
+
+A call that gave nothing was declined, and TypeScript answered or refused in its place. Those stay
+in the files too. When you teach Blood to answer one, check the answer against TypeScript.
+
+```sh
+blood test reference-calls_tests.blood -k "calls schedule"
+blood build tsdraft.reference.main --dev -o dist/reference
+dist/reference schedule 12 out   # writes out.input, out.want and out.got
+```
+
+A change that is meant to alter output needs new calls. Until the TypeScript goes, run
+`node --experimental-ffi blood/reference/record.mjs check-schedule.mjs` with a built library.
 ## The TypeScript library's own tests
 
 `data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
