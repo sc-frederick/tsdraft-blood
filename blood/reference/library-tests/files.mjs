@@ -21,3 +21,7 @@ export const byHand = {
 // Cases of our own in library-tests/test/, for what the library's tests leave out. Their Blood tests
 // are written by hand, and they are not in the count of the library's.
 export const own = ["edit-standard"];
+
+// Calls of the library's tests that were recorded again: values too large for the first recording, and
+// calls that stopped at a small limit, asked again without it. The script that made them isn't kept.
+export const again = ["large", "limits"];

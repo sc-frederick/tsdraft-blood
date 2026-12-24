@@ -6,55 +6,111 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-349 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+344 runs, 60 of them of npm's own command, and 2 library calls. The [scoreboard](SCOREBOARD.md)
+counts these apart from the runs that match.
 
-The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
+Each of the 284 runs of Blood's command was compared field by field with its first recording, which the old
+comparison with TypeScript had passed. Every field that differs is explained by the reason above its list. Where only a
+checksum had been saved, undoing the change named here gives the old checksum again: 6 reports, 4 font
+reports and 9 PDFs. The numbers are the runs' numbers now.
 
-- `cli-given` 0 1 2 3 4 5 6 7 8 9 10 11 12 15 16 17 18 19 20 21 22
-- `cli-media-ready` 0 1 2 3 4 5 6
-- `cli-render-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43
-- `command` 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 34 35 36 46 47 48 54 55 64
-- `dev-command` 0 1 2 3 4 6 7 8 9 10 11 12 13
-- `edit-module` 0 1 2
-- `mcp-native` 0 1 2 4
-- `project-xrefs` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 27 28 29 30 31
-- `render-command` 0 3 4 5 9 10 11 12 13 14 15 16 18 20
-- `render-edit` 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23
-- `render-png` 0 1 2 3 4 5
-- `render-program` 0 1 2 3 4 6 7 8 9 10 11 12
-- `render-project` 0 1 2 4 5 6 7 8 9 10 11 12 13 14 15
-- `render-read` 0 1 2 3 4 5 6 7 8 9 10 11 12
-- `render-review` 0 1 2 3 4 5 6 8 10 11 12
+The report of `render` has what npm's report has and Blood's lacked. It draws a PNG of each picture, so it has
+`png`, `pngSize`, `blank` and `coverage`. It leaves out `code`, which is the exit status. It also says what
+changed since the last render, in `changed` with a picture, which npm's doesn't. PDFs are compressed: all 29 are
+byte for byte the old ones once inflated. The SVG files and every other value are the same:
 
-Blood draws the PNG itself, not resvg. pixels_tests.blood compares 13 pictures with resvg's:
+- `cli-given` 0-12 15-22
+- `cli-media-ready` 0 2-6
+- `cli-render-xrefs` 0-37
+- `dev-command` 0-4
+- `edit-module` 0-2
+- `project-xrefs` 0-21 23 25
+- `render-command` 0 4 5 18 20
+- `render-edit` 0-16 18-20
+- `render-png` 0-2
+- `render-program` 0-4 12
+- `render-project` 0 1 7-15
+- `render-read` 0-12
+- `render-review` 0-2
 
-- `cli-project-fonts` 0 2 4 13
-- `dev-command` 0 4
-- `render-png` 1 2 3 4 5 6
-- `render-project` 13 15
-- `write-job` 13
-- `write-update` 0 1 2
+The help has npm's layout and names Blood files. There is no `--reader`, as Blood reads DXF and DWG files itself:
 
-A module is now a Blood file, so `--check` and the refusal of a JSON or DWG file name what it must export. The exit code for bad usage is npm's 64:
+- `cli-shows` 31
+- `command` 10-30 34-36
 
-- `render-typescript` 0 1 2 3 4
+Bad usage exits with 64 and a line that points to `--help`, as npm's does. It was 1, or 2 for an unknown command.
+Where npm has a sentence for the mistake, it is npm's:
 
-The command reads at most 64 MiB of a file and says so. readDWG has no such limit:
+- `cli-render-xrefs` 38-43
+- `command` 46 47 49 50 59
+- `dev-command` 6 7 9-13
+- `mcp-native` 1
+- `project-xrefs` 28-31
+- `render-command` 9-16
+- `render-edit` 22 23
+- `render-program` 6 7 9-11
+- `render-project` 4-6
+- `render-review` 3-6 8 10
+- `render-typescript` 0-2
 
-- `import-dwg` 314
-
-A render that fails gives its report on standard output with exit code 1, as npm's does (`cli/src/state.ts`),
-where Blood gave a line on standard error. npm took no JSON drawing, so the report itself is Blood's. As
-in npm, a drawing with no sheet is drawn with the reason in `pdfError`, and an `--over` file that can't
-be read is a warning:
+A render that fails gives its report on standard output, with exit code 1, as npm's does (`cli/src/state.ts`).
+Blood gave a line on standard error, and `error.message` has the same words. npm took no JSON drawing, so
+the report itself is Blood's. A module is a Blood file now, so `render-typescript` 3 4 name what it must export:
 
 - `cli-given` 13 14
 - `project-xrefs` 26
-- `render-command` 6 7 8 17 19
+- `render-command` 6-8 17
 - `render-edit` 21
 - `render-program` 5
 - `render-project` 3
-- `render-review` 7 9
+- `render-review` 9
+- `render-typescript` 3 4
+
+A drawing with no sheet is drawn, with the reason in `pdfError`, and an `--over` file that can't be read is a
+warning, both as in npm:
+
+- `render-command` 19
+- `render-review` 7
+
+`--brief` had a JSON report of its own. It is a text now, and with `--json` the full report comes. The repeat program
+adds `--json`. `mcp-native` 1 also gives `--view` as a JSON list, which npm refuses too:
+
+- `mcp-native` 0-2 4
+- `render-command` 3
+- `render-review` 12
+
+Blood draws the PNG itself, not resvg. `pixels_tests.blood` compares 13 pictures with resvg's. In these runs the
+picture, or the SHA-256 of it that a write records, is all that differs. `render-png` 5 is the MCP server's
+answer, whose text is `render`'s now:
+
+- `cli-project-fonts` 0-2 10
+- `render-png` 5
+- `write-job` 13
+- `write-update` 0-2
+
+The PNGs of `dev-command` 0 4, `render-png` 1 2 3 4 and `render-project` 13 15 above differ for the same reason.
+
+An image, a PDF page or an xref is found in the drawing's folder without `--project-dir`, as `cli/src/xref-file.ts`
+and `docs/images.md` say. So the picture has it, and the warning that it is missing is gone:
+
+- `cli-media-ready` 1
+- `project-xrefs` 22 24 27
+- `render-edit` 17
+- `render-project` 2
+
+An older file that this render would have replaced is removed, as `cli/src/render.ts` does: the DXF and DWG of a
+drawing with errors, and a PDF in the default folder when `--pdf` isn't given:
+
+- `render-png` 3 4
+- `render-review` 11
+
+`--timeout` takes any number of milliseconds a timer can hold, as npm's does. It stopped at 600,000:
+
+- `render-program` 8
+
+`dev --port 1` is refused in other words. npm would try the port, and the system refuses it:
+
+- `dev-command` 8
 
 A missing file is named with the system's reason. npm's `write` took no JSON:
 
@@ -65,37 +121,23 @@ out of the project is still not:
 
 - `job-xrefs` 14
 
-Runs that were in the first list and changed again, each looked at:
-
-- The picture of a change has headings and a box around each change. `render-edit` 0 to 3, 7 to 11, 15 to
-  18 and 20, `edit-module` 0 to 2, `dev-command` 2 and 3.
-- An image, a PDF page or an xref is found in the drawing's folder without `--project-dir`, as
-  `cli/src/xref-file.ts` and `docs/images.md` say. `render-edit` 17, `cli-media-ready` 1, `project-xrefs`
-  22 24 27, `render-project` 2.
-- `--dwg` and `--dxf` remove the older file when the drawing has errors, as `cli/src/render.ts` does with
-  a DXF. `render-review` 11 12.
-
 A write that finds a link, a folder or a second name in a file's place says which file and which of
 these it is, as `cli/src/write.ts` does. The rest of the report is as it was:
 
-- `write-update` 13 14 15 16 17 18 19 20
 - `write-job` 10
+- `write-update` 13-20
 
-There is no `--reader`, as Blood reads DXF and DWG files itself. The help leaves it out, and a run that gives
-it is refused:
+`lint` declined two calls, a table with an unknown block and a leader with no shaft, and gives TypeScript's error
+for them now, word for word. No file is written of either in both. Until the error is fixed, more differs:
 
-- `cli-shows` 31
-- `command` 13 14 15 16 17 18 19 20 21 22 23 24
+- Blood leaves the table or the leader out of the SVG and the PDF. npm drew what it could of it.
+- Blood stops the check of the text, and says so in the warning `text-check-capped`. So the three warnings of 1284 that a
+  text runs off the paper are missing.
+- The warning that a viewport shows none of the drawing is missing.
 
-`lint` declined two calls and gives TypeScript's error for them now. It leaves out the warning TypeScript
-adds, that a viewport shows none of the drawing, until the error is fixed. A drawing with an error is
-not written either way:
+The calls:
 
 - calls of `model` 1284 1427
-
-npm could not write a paragraph of over 64 slants as DWG. Blood can, and the text reads back as it was given:
-
-- calls of `dwg` 231
 
 ### Runs of npm's own command
 
@@ -125,6 +167,11 @@ In 126 runs the JSON report has the same values too. These 60 differ:
 - An output folder that is a link is named by the folder it leads to: `npm-write-sheets` 39 40.
 - A bad `$HANDSEED` stops the edit's named sheets, with a warning: `npm-fields` 2.
 
+Two of these runs changed again:
+
+- Runs `npm-write` 10: Each edit is judged by itself without --in-place, as in `writeEdits` of TypeScript 0.9.1: the copy that passes is written and the refused one has its own reason. Copies compared with npm's, byte for byte
+- Runs `npm-write-in-place` 1: The edit held back names the one that was refused, as npm 0.9.1 does
+
 ## Changes that match TypeScript
 
 The saved output was Blood's own words or order. These still match, so they are not differences.
@@ -133,16 +180,17 @@ The refusal is TypeScript's text now. It was asked for each: `defineStandard` fo
 the two `attributes` files, and the source of the library for the others, such as `src/edit/revision.ts`:
 
 - `callouts` 12 21
-- `cli-shows` 15 31 32 33
+- `cli-shows` 32 33
 - `cli-write` 14 16 38 40 97 110
-- `command` 73 74 75 76
+- `command` 68-71
 - `dwg-attributes` 1 12 19 20 22 25 34 35 37 38 40 42 46 52 63 71 74 75 81 83 87 91 95 96 98 111 112 114 121
 - `job-xrefs` 9
 - `many-attributes` 15 17
-- `plot` 6
-- `reader-sdk` 42 46 89 93 115 116 117 133 134 135 151 152 153 171
-- `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 62 64 65 66 67 68 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101
-- `write-dwg` 39
+- `plot` 2 6 18 21 25-30 33 37-40 43-51 54 60-62 65 68 69
+- `reader-sdk` 42 46 89 93 115-118 133-136 151-154 170 171
+- `rewrite-scope` 31 34 37-39 41 58 90 96-98 100
+- `standard` 14 19 21 22 24 26-33 38-43 62 64-68 70-101
+- `write-dwg` 35 36 38 39
 
 A write over its own source is refused in the words of `cli/src/write.ts`:
 
@@ -150,7 +198,7 @@ A write over its own source is refused in the words of `cli/src/write.ts`:
 
 `shows` names the package version, 0.9.1, as npm's recorded run does. It said 0.1.0:
 
-- `cli-shows` 0 1 2 3 4 5 6 7 8 9 10 12 13 15 16 32
+- `cli-shows` 0-10 12 13 15 16 32
 - `mcp-native` 3 5
 - `reader-host` 0
 
@@ -163,36 +211,37 @@ The report has its keys in another order. The values are the ones saved before, 
 
 Only the command's name in a message changed, from `tsdraft-blood` to npm's `tsdraft`:
 
-- `callouts` 12 21 22
-- `cli-given` 13 14
-- `cli-shows` 0 1 2 3 4 5 6 7 8 9 10 12 13 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32
-- `command` 4 5 9 31 32 33 37 38 39 40 41 42 43 44 45 46 54 55 58 59 60 61 62 63 72 73 74 75 76 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
+- `callouts` 22
+- `cli-shows` 17-30
+- `command` 4 5 9 31-33 37-45 53-58 67 74-91 96-111
 - `command-feedback` 12
-- `command-write` 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 28 29 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 52 53 54 55 56 57 58 59
-- `data` 10 11 12 13 14 15
+- `command-write` 3-20 22-29 33-50 52-59
+- `data` 10-15
 - `dev-command` 5
 - `edit-audit-cli` 14
-- `embed` 20 21 22
-- `inspect` 2 3 70 71 72 73
+- `embed` 20-22
+- `import-dwg` 311
+- `inspect` 2 3 70-73
 - `inspect-read` 78 79
-- `lint-context-cli` 133 134 135 136
-- `many-attributes` 18 19 20 21 22 23 24 25
-- `mcp-native` 3 5
-- `plot` 2 6 7 8 9 10 11 12 13 14 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65 66 67 68 69
-- `project-xrefs` 26
-- `questions-cli` 5 6 7
-- `reader-host` 0
-- `render-command` 6 7 8 17 19
-- `render-program` 5
-- `render-project` 3
-- `render-review` 7 9
-- `scene-options` 2 3 4 5 6 7
-- `schedule-cli` 2 3
-- `shx` 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 78
-- `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101
-- `write-dwg` 33 34 35 36 37 38
-- `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29
-- `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+- `lint-context-cli` 133-136
+- `many-attributes` 18-25
+- `plot` 7-14 66 67
+- `questions-cli` 5-7
+- `rewrite-dwg` 16 17 24-26 29-32 59 66 87 144 182 188 189 224 228-230 239 240
+- `rewrite-dxf` 17 18 20-22 43-45 72 73 78 82 86-88 92 97 100 144 172 181 222 225 227 234 249 250 253-257
+- `rewrite-scope` 5 23-30 32 33 35 36 40 47-52 64 82-89 91-95 99
+- `scene-options` 2-7
+- `schedule-cli` 2
+- `shx` 4-38 42-71 78
+- `standard` 44-61 63 69
+- `write-dwg` 33 34 37
+- `write-job` 1-9 17 22 23 28 29
+- `write-update` 6-12 21 22
+
+A paragraph of over 64 slants is written as DWG, where Blood declined. `toDWG` of TypeScript 0.9.1 writes the same
+3,725 bytes:
+
+- calls of `dwg` 231
 
 Saved library calls that Blood declined, and now answers as TypeScript 0.9.1 does. Each answer was compared
 with TypeScript's: the same bytes for the pictures and PDFs, and the same length for `output`, which gives
@@ -224,14 +273,23 @@ does:
 
 - calls of `path` 15 52
 
-## Removed runs
+The first recording had Blood's words, or its limit, where the old package let TypeScript answer. These hold
+TypeScript 0.9.1's own answer now, and Blood gives the same. For the reads it was saved from `readDXF` and
+`readDWG`. The other 76, and the 14 of `rewrite-scope` that changed in the same way, were put to TypeScript again.
+All 90 are the same words or bytes:
 
-- `mcp-skills`, `mcp-modules` and `mcp-execute`, all 7 removed: the MCP server has new tools, tested in mcp-tests.blood
-- `mcp-native` 1, removed: the MCP server has new tools, tested in mcp-tests.blood
-- `render-png` 3 7, removed: the MCP server has new tools, tested in mcp-tests.blood
-- `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
-- `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
-- `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
+- `import-dwg` 56 57 76-83 95 99 101 114 115 117-123 126-128 131-135 229 230 249-256 267 268 271-274 285-310 312-314
+- `import-dwg-legacy` 55 56 70-72 124 125 145 150-152 204 205 225 230-232 284 285 305 310-312 364 365 385 390-392 445 446 451 452 455-460
+- `import-dxf` 56 57 76-81 93 97 99 134-147 149-155
+- `import-dxf-options` 78 88-90 96 98 99 104-127
+- `import-dxf-parity` 106 107
+- `import-modeler` 4
+- `rewrite-dwg` 18-23 33 86 190 196 197 200 201 204 205
+- `rewrite-dxf` 26 113 119 157 158 182 183 191 195 196 198 199 201 202 243
+- `rewrite-scope` 18 77
+
+Limits that are gone, and other answers that were looked at one by one:
+
 - Calls `picture-api` 0, 10 and 11: a hatch loop has no `flags` in the drawing of a read, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same loops
 - Calls `table-api` 12 61 67 71 76 82 88 94 99 104 110 116 121 126 132 138 144 150 155 160 166 171 177 183 189 195 201 206 212 217: a measured table also gives its `columns`, as `measureTable` of TypeScript 0.9.1 does. They are the widths the table was given, and nothing else in the answers changed
 - Runs `cli-write` 126: the edit is no longer refused for the work its screening takes. `editDXF` of TypeScript 0.9.1 writes the same file, byte for byte
@@ -247,6 +305,13 @@ does:
 - Runs `cli-write` 22 46 66 86: A file that holds more than a read keeps is no longer refused. These ask to verify a read that was altered to say so, which the check of the read against the file now refuses
 - Runs `cli-write` 119: A file that holds more than a read keeps and has no sheets is read as it is. npm's sheet check reads it the same way and finds nothing to prove
 - Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps
-- Runs `npm-write` 10: Each edit is judged by itself without --in-place, as in `writeEdits` of TypeScript 0.9.1: the copy that passes is written and the refused one has its own reason. Copies compared with npm's, byte for byte
-- Runs `npm-write-in-place` 1: The edit held back names the one that was refused, as npm 0.9.1 does
 - Calls `picture-api` 0 6 12 18 19 20: a read paragraph is given without `align` left, `valign` top, `lineSpacing` 1 and `lineSpacingStyle` at-least, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same 23 paragraphs, and nothing else in the answers changed
+
+## Removed runs
+
+- `mcp-skills`, `mcp-modules` and `mcp-execute`, all 7 removed: the MCP server has new tools, tested in mcp-tests.blood
+- `mcp-native` 1, removed: the MCP server has new tools, tested in mcp-tests.blood
+- `render-png` 3 7, removed: the MCP server has new tools, tested in mcp-tests.blood
+- `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
+- `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
+- `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png

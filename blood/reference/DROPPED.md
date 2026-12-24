@@ -66,7 +66,6 @@ Of the cases that are replayed, these calls are left out:
 - `edit-xref/03` calls 40, 41, 43 and 44: paths and names with half of a surrogate pair, as above.
 - `edit/05` calls 10 and 11: TypeScript gave `Cannot read properties of undefined (reading 'entities')`
   for a read without geometry. Blood says that the read has no geometry.
-- `read-picture/12` call 2: an xref named `__proto__`, which the recording lost.
 - `read-picture/23` call 2 and `read-picture/25` call 1: reads that name each other in a cycle. In Blood
   the reads of xrefs are a tree of up to 256 reads and 16 levels. A nested attachment has a test by hand.
 - `read/39` calls 3 and 4: a getter and a hole in an array, which JSON can't hold.
