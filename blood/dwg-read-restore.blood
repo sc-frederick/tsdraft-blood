@@ -1,0 +1,447 @@
+// What a DWG of an older format keeps apart of what a newer one holds in the
+// record: round-trip data in XRECORDs of the record's extension dictionary, and
+// the columns of an MTEXT. reader.ts is the reference.
+namespace tsdraft
+
+priv struct DgTrip { name: str, groups: Vec<DgGroup> }
+
+priv fn dg_part(parts: [DgTrip], name: str) -> [DgGroup] from { parts } {
+    for i in 0..parts.len() { if parts[i].name == name { return parts[i].groups.view_of() } }
+    parts[0].groups.view_of()[0..0]
+}
+
+// The texts of groups 3 and 1, or none past the most round-trip data restores.
+priv fn DgReading.joined(mut d: DgReading, groups: [DgGroup]) -> Option<str> {
+    let text = ""
+    let units: u64 = 0
+    for g in groups {
+        if g.code != 3 && g.code != 1 { continue }
+        if g.text is .Some(more) {
+            units += lint_units16(more)
+            if units > 1048576 { d.malformed.add("round-trip text past 1048576 characters"); return .None }
+            text.push(more)
+        }
+    }
+    .Some(text)
+}
+
+// A record's round-trip data by part, each led by a group 102 of its name. The
+// first part is empty and has no name.
+priv fn DgReading.round_trip(mut d: DgReading, r: DgValue, own: u64) -> Vec<DgTrip> fails { DrawingError } {
+    let parts: Vec<DgTrip> = [DgTrip { name:"",groups:[] }]
+    let groups = d.claim(d.entry(r.target("xDictionary",own),"ACAD_XREC_ROUNDTRIP")?)? ?? return parts
+    for g in groups {
+        if g.code == 102 {
+            if g.text is .Some(name) {
+                let known = false
+                for i in 1..parts.len() { if parts[i].name == name { known = true } }
+                if !known { parts.push(DgTrip { name:name.clone(),groups:[] }); continue }
+            }
+        }
+        if parts.len() > 1 { let last = parts.len()-1; parts[last].groups.push(g.clone()) }
+    }
+    parts
+}
+
+// A record with what its format keeps apart put back.
+pub fn DgReading.restored(mut d: DgReading, move r: DgValue, kind: str, own: u64) -> DgValue fails { DrawingError } {
+    if d.decoder.version >= 32 { return r }
+    if kind == "ACAD_TABLE" && d.decoder.version < 24 { d.old_table(mut r,own); return r }
+    if kind == "MTEXT" {
+        d.restore_text(mut r,own)?
+        d.restore_columns(mut r,own)?
+        return r
+    }
+    if !r.is("noXDictionary",0.0) { return r }
+    match kind {
+        "ATTRIB" | "ATTDEF" => { d.restore_paragraph(mut r,own)? }
+        "IMAGE" | "WIPEOUT" => { d.restore_clip(mut r,own)? }
+        "MULTILEADER" => { d.restore_leader(mut r,own)? }
+        _ => {}
+    }
+    r
+}
+
+priv fn DgValue.take(r: DgValue, key: str, mut to: DgValue) { if r.get(key) is .Some(v) { to.put(key,v.to_owned()) } }
+
+// A table of the layout before 2010 as 2010's holds it: a title first unless
+// the table or its style suppresses it, and a header next unless the style does.
+priv fn DgReading.old_table(d: DgReading, mut r: DgValue, own: u64) {
+    let none = DgValue {}
+    let style = d.old_styles.get_view(r.target("tableStyle",own) ?? 0) ?? none
+    let overrides = r.flags("tableOverrides")
+    let no_title = if (overrides & 1) != 0 { r.is("suppressTitle",1.0) } else { style.is("suppressTitle",1.0) }
+    // Bit 2 of the table's overrides suppresses its header and holds nothing.
+    let no_header = (overrides & 2) != 0 || style.is("suppressHeader",1.0)
+    let widths = r.list("columnWidths")
+    let heights = r.list("rowHeights")
+    let cells = r.list("cells")
+    let rows = DgValue {}
+    let merged = DgValue {}
+    let columns = DgValue {}
+    for w in widths { let column = DgValue {}; column.put_n("width",w.x); columns.children.push(move column) }
+    let header: u64 = if no_title { 0 } else { 1 }
+    for y in 0..heights.len() {
+        let row = DgValue {}
+        row.put_n("height",heights[y].x)
+        row.put_n("styleId",if !no_title && y == 0 { 1.0 } else if !no_header && y == header { 2.0 } else { 3.0 })
+        let list = DgValue {}
+        for x in 0..widths.len() {
+            let c = if y*widths.len()+x < cells.len() { cells[y*widths.len()+x] } else { none }
+            let wide = c.num("mergedWidth",1.0)
+            let tall = c.num("mergedHeight",1.0)
+            if !c.is("merged",1.0) && (wide > 1.0 || tall > 1.0) {
+                let range = DgValue {}
+                range.put_n("top",y.to_f64())
+                range.put_n("left",x.to_f64())
+                range.put_n("bottom",y.to_f64()+tall-1.0)
+                range.put_n("right",x.to_f64()+wide-1.0)
+                merged.children.push(move range)
+            }
+            list.children.push(dg_old_cell(c))
+        }
+        row.put("cells",move list)
+        rows.children.push(move row)
+    }
+    let content = DgValue {}
+    content.put("rows",move rows)
+    content.put("columns",move columns)
+    content.put("merged",move merged)
+    r.take("tableStyle",mut content)
+    r.put("content",move content)
+}
+
+priv fn dg_old_cell(c: DgValue) -> DgValue {
+    let bits = c.flags("overrides")
+    let fits = c.is("autoFit",1.0)
+    let flags: i64 = 0
+    if (bits & 1) != 0 { flags |= 16 }
+    if (bits & 8) != 0 { flags |= 32 }
+    if (bits & 32) != 0 { flags |= 128 }
+    if fits { flags |= 256 }
+    let format = DgValue {}
+    format.put_n("overrides",flags.to_f64())
+    format.put_n("propertyFlags",if fits { 256.0 } else { 0.0 })
+    for key in ["alignment","color","textHeight","blockScale"] { c.take(key,mut format) }
+    let held = DgValue {}
+    if c.is("type",2.0) {
+        held.put_n("type",4.0)
+        if c.get("content") is .Some(v) { held.put("block",v.to_owned()) }
+    } else {
+        held.put_n("type",1.0)
+        // From 2007 the cell's value holds its text.
+        if c.get("value") is .Some(v) { held.put("value",v.to_owned()) }
+        else {
+            let value = DgValue {}
+            value.put("valueString",DgValue { text:c.s("text") })
+            held.put("value",move value)
+        }
+    }
+    held.put("format",move format)
+    let style = DgValue {}
+    if (bits & 4) != 0 && !((bits & 2) != 0 && c.is("noFill",1.0)) {
+        style.put_n("overrides",512.0)
+        if c.get("fillColor") is .Some(v) { style.put("background",v.to_owned()) }
+    }
+    let out = DgValue {}
+    out.put("contents",DgValue { children:[move held] })
+    out.put("style",move style)
+    out
+}
+
+// Before 2010 a multileader's line colors and content direction are kept
+// apart, and before 2018 its attachments and landings.
+priv fn DgReading.restore_leader(mut d: DgReading, mut r: DgValue, own: u64) fails { DrawingError } {
+    let version = d.decoder.version
+    let parts = d.round_trip(r,own)?
+    let content = dg_part(parts,"ROUNDTRIP_MLCONTEXT")
+    let leader = dg_part(parts,"ACAD_ROUNDTRIP_2010_MLEADER")
+    let context = std.mem.replace(mut r.children[r.find("context")],DgValue {})
+    let roots = DgValue {}
+    let at = context.find("roots")
+    if at < context.children.len() { roots = std.mem.replace(mut context.children[at],DgValue {}) }
+    if version < 24 {
+        // A line by the index it holds, which is the multileader's own across its roots.
+        for k in 1..parts.len() {
+            if !dg_leader_part(parts[k].name) { continue }
+            let index = dg_group_number(parts[k].groups,91) ?? continue
+            let color = dg_group_number(parts[k].groups,92) ?? continue
+            let found: Option<(u64,u64)> = .None
+            for i in 0..roots.children.len() {
+                let lines = roots.children[i].list("lines")
+                for j in 0..lines.len() { if lines[j].is("index",index) { found = .Some((i,j)) } }
+            }
+            let (i,j) = found ?? continue
+            let lines = roots.children[i].find("lines")
+            roots.children[i].children[lines].children[j].put("color",DgValue { y:(dx_int32(color) & 0xffffffff).to_f64() })
+        }
+    }
+    let by_index: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    for i in 0..roots.children.len() { if roots.children[i].has("index") { by_index.insert(roots.children[i].n("index").to_i64(),i) } }
+    let root: Option<u64> = .None
+    let direction: Option<f64> = .None
+    for g in content {
+        let value = g.number() ?? continue
+        if g.code == 91 {
+            root = by_index.get_cloned(value.to_i64())
+            if root.is_none() && value >= 0.0 && value < roots.children.len().to_f64() { root = .Some(value.to_u64()) }
+        } else if root is .Some(i) { if g.code == 40 { roots.children[i].put_n("landing",value) } }
+        else {
+            match g.code {
+                272 => { if version < 24 { direction = .Some(value) } }
+                174 => { context.put_n("leftAttachment",value) }
+                175 => { context.put_n("rightAttachment",value) }
+                273 => { context.put_n("topAttachment",value) }
+                274 => { context.put_n("bottomAttachment",value) }
+                _ => {}
+            }
+        }
+    }
+    if direction is .Some(value) { for i in 0..roots.children.len() { roots.children[i].put_n("attachmentDirection",value) } }
+    context.put("roots",move roots)
+    r.put("context",move context)
+    for g in leader {
+        let value = g.number() ?? continue
+        match g.code {
+            272 => { if version < 24 { r.put_n("attachmentDirection",value) } }
+            173 => { r.put_n("leftAttachment",value) }
+            174 => { r.put_n("rightAttachment",value) }
+            41 => { r.put_n("doglegLength",value) }
+            273 => { r.put_n("topAttachment",value) }
+            274 => { r.put_n("bottomAttachment",value) }
+            _ => {}
+        }
+    }
+}
+
+priv fn dg_leader_part(name: str) -> bool {
+    if !name.starts_with("Leaderline") || name.len() == 10 { return false }
+    for i in 10..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+// The first group of a code, where it holds a number.
+priv fn dg_group_number(groups: [DgGroup], code: i64) -> Option<f64> {
+    for g in groups { if g.code == code { return g.number() } }
+    .None
+}
+
+// The text of an MTEXT before 2018 that a program older than its features
+// could not show. From 2007 the newer entry comes first.
+priv fn DgReading.restore_text(mut d: DgReading, mut r: DgValue, own: u64) fails { DrawingError } {
+    if !r.is("noXDictionary",0.0) { return }
+    let dictionary = r.target("xDictionary",own)
+    let h: Option<u64> = if d.decoder.version < 21 { .None } else { d.entry(dictionary,"ACAD_MTEXT_2013_RT")? }
+    if h.is_none() { h = d.entry(dictionary,"ACAD_MTEXT_2008_RT")? }
+    let groups = d.claim(h)? ?? return
+    let text = d.joined(groups) ?? return
+    if !text.is_empty() { r.put("text",DgValue { text:move text }) }
+}
+
+// The handles of an MTEXT's further columns, where its extended data also
+// holds their settings.
+priv fn dg_columns_held(items: [DgSet]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let settings = false
+    for x in items { if x.code == 0 && x.says("ACAD_MTEXT_COLUMN_INFO_BEGIN") { settings = true } }
+    if !settings { return out }
+    let k: u64 = 0
+    while k < items.len() && !(items[k].code == 0 && items[k].says("ACAD_MTEXT_COLUMNS_BEGIN")) { k += 1 }
+    k += 1
+    while k < items.len() && items[k].code != 0 {
+        if items[k].code == 5 && items[k].text.is_none() { out.push(items[k].h) }
+        k += 1
+    }
+    out
+}
+
+// An MTEXT whose columns after its first are MTEXTs of their own, as one.
+priv fn DgReading.restore_columns(mut d: DgReading, mut r: DgValue, own: u64) fails { DrawingError } {
+    if r.list("eed").is_empty() { return }
+    let items = d.extended(r,"ACAD")?
+    let n = items.len()
+    let k: u64 = 0
+    while k < n && !(items[k].code == 0 && items[k].says("ACAD_MTEXT_COLUMN_INFO_BEGIN")) { k += 1 }
+    if k == n { return }
+    k += 1
+    let info: std.BTreeMap<i64,f64> = std.BTreeMap.new()
+    let heights = DgValue {}
+    while k+1 < n && items[k].code == 70 {
+        if items[k+1].text.is_some() { break }
+        let code = items[k].x.to_i64()
+        let value = items[k+1].x
+        info.insert(code,value)
+        if code == 50 {
+            let h: f64 = 0.0
+            while h < value && k+2 < n && items[k+2].code == 40 {
+                heights.children.push(DgValue { x:items[k+2].x })
+                h += 1.0
+                k += 1
+            }
+        }
+        k += 2
+    }
+    let defined: u64 = 0
+    while defined < n && !(items[defined].code == 0 && items[defined].says("ACAD_MTEXT_DEFINED_HEIGHT_BEGIN")) { defined += 1 }
+    let text = r.s("text")
+    let units = lint_units16(text)
+    for h in dg_columns_held(items) {
+        let i = d.index(.Some(h)) ?? continue
+        if h == own || d.kind(i) != "MTEXT" || d.columns_taken.contains(i) { continue }
+        d.columns_taken.insert(i)
+        let stored = d.peek(i)?
+        d.seen[i] = true
+        let .Some(column) = stored else {
+            if !d.lost[i] && !d.flagged(i) { d.malformed.add("MTEXT"); d.lose(i) }
+            continue
+        }
+        d.restore_text(mut column,h)?
+        let more = column.s("text")
+        units += lint_units16(more)
+        if units > 1048576 { d.malformed.add("round-trip text past 1048576 characters"); return }
+        text.push(more)
+    }
+    r.put("text",DgValue { text:move text })
+    r.put_n("columnType",info.get_cloned(75) ?? 0.0)
+    r.put_n("autoHeight",info.get_cloned(79) ?? 1.0)
+    r.put_n("columnHeightCount",info.get_cloned(76) ?? 0.0)
+    r.put_n("flowReversed",info.get_cloned(78) ?? 0.0)
+    r.put_n("columnWidth",info.get_cloned(48) ?? 0.0)
+    r.put_n("gutter",info.get_cloned(49) ?? 0.0)
+    r.put("columnHeights",move heights)
+    if defined+2 < n && items[defined+2].text.is_none() { r.put_n("rectHeight",items[defined+2].x) }
+}
+
+priv fn dg_part_points(groups: [DgGroup]) -> Vec<DgValue> {
+    let out: Vec<DgValue> = []
+    for g in groups { if g.code == 10 && g.point { out.push(DgValue { x:g.x,y:g.y }) } }
+    out
+}
+
+priv fn dg_closed(ring: [DgValue]) -> bool {
+    let n = ring.len()
+    n > 0 && ring[0].x == ring[n-1].x && ring[0].y == ring[n-1].y
+}
+
+// An inverted clip before 2010, which the record holds as a polygon around it,
+// and its round-trip data as the clip and the polygon it compares with.
+priv fn DgReading.restore_clip(mut d: DgReading, mut r: DgValue, own: u64) fails { DrawingError } {
+    let parts = d.round_trip(r,own)?
+    let clip = dg_part_points(dg_part(parts,"ACAD_INVERTEDCLIP_ROUNDTRIP"))
+    let compare = dg_part_points(dg_part(parts,"ACAD_INVERTEDCLIP_ROUNDTRIP_COMPARE"))
+    let held = r.list("clipPoints")
+    if clip.len() < 4 || !dg_closed(clip) || compare.len() != held.len()+1 || !dg_closed(compare) { return }
+    for k in 0..held.len() { if held[k].x != compare[k].x || held[k].y != compare[k].y { return } }
+    let _ = clip.pop() ?? DgValue {}
+    r.put_n("clipType",2.0)
+    r.put_n("clipCount",clip.len().to_f64())
+    r.put("clipPoints",DgValue { children:move clip })
+    r.put_n("clipMode",1.0)
+}
+
+// Where an attribute's groups start to be the multiline text's own, and its
+// tag. None for groups of no paragraph text.
+priv fn dg_embedded(groups: [DgGroup]) -> Option<(u64,str)> {
+    let at: u64 = 0
+    while at < groups.len() && !(groups[at].code == 1 && groups[at].says("Embedded Object")) { at += 1 }
+    if at == groups.len() || groups[0].code != 70 || (groups[0].x != 2.0 && groups[0].x != 4.0) { return .None }
+    for g in groups[0..at] { if g.code == 2 { return .Some((at,g.text.clone() ?? return .None)) } }
+    .None
+}
+
+// An attribute or a definition of paragraph text before 2018, which the record
+// holds as a single line under a tag of its own.
+priv fn DgReading.restore_paragraph(mut d: DgReading, mut r: DgValue, own: u64) fails { DrawingError } {
+    let groups = d.claim(d.entry(r.target("xDictionary",own),"ACAD_MLATT")?)? ?? return
+    let (start,tag) = dg_embedded(groups) ?? return
+    if d.index(.Some(own)) is .Some(by) { d.leave_out_named(groups.view_of()[0..start],by,true) }
+    let held = groups.view_of()[start+1..groups.len()]
+    let text = d.joined(held) ?? return
+    let p = DgValue {}
+    for (key,code,usual) in [("insertion",10i64,0.0f64),("extrusion",210,2.0),("xAxis",11,1.0)] {
+        let v = DgValue { x:if usual == 1.0 { 1.0 } else { 0.0 },z:if usual == 2.0 { 1.0 } else { 0.0 } }
+        for g in held { if g.code == code { if g.point { v.x = g.x; v.y = g.y; v.z = g.z }; break } }
+        p.put(key,move v)
+    }
+    for (key,code,usual) in [("rectWidth",41i64,0.0f64),("rectHeight",46,0.0),("textHeight",40,0.0),("attachment",71,1.0),
+        ("drawingDirection",72,1.0),("lineSpacingStyle",73,1.0),("lineSpacingFactor",44,1.0)] {
+        let n = dg_group_number(held,code) ?? usual
+        p.put_n(key,if n.is_finite() { n } else { usual })
+    }
+    let factor = r.n("widthFactor",1.0)
+    if factor != 1.0 && !text.starts_with("\\W") { text = "\\W${if factor.is_finite() { std.text.fmt_f64_fixed(factor,4) } else { "NaN" }};$text" }
+    p.put("text",DgValue { text:move text })
+    let style: Option<u64> = .None
+    for g in held { if g.code == 7 { if g.text is .Some(name) { style = d.styles_by_name.get_cloned(std.text.upper(name)) }; break } }
+    if style is .Some(h) { p.put("style",DgValue { h,y:5.0 }) } else { r.take("style",mut p) }
+    let at = p.point("insertion")
+    let attachment = p.num("attachment",1.0)-1.0
+    let column = attachment%3.0
+    let row = (attachment/3.0).floor()
+    r.put_n("attributeType",groups[0].x)
+    r.put("tag",DgValue { text:tag })
+    // The single line's points are in its own plane, which a mirrored one turns over.
+    r.put_n("alignmentX",if dg_text_face(r) == -1.0 { -at.x } else { at.x })
+    r.put_n("alignmentY",at.y)
+    r.put_n("horizontalAlignment",if column >= 0.0 && column <= 2.0 { column } else { 0.0 })
+    r.put_n("verticalAlignment",if row >= 0.0 && row <= 2.0 { 3.0-row } else { 0.0 })
+    r.put("paragraph",move p)
+}
+
+// Leaves out a record that round-trip data of record `by` names, where it is of
+// a kind such data names and has the same owner: a handle can name any record.
+priv fn DgReading.leave_out(mut d: DgReading, h: u64, by: u64, kinds: [str]) {
+    let i = d.index(.Some(h)) ?? return
+    if i == by || d.doc.owners[i] == 0 || d.doc.owners[i] != d.doc.owners[by] { return }
+    let kind = d.kind(i)
+    for k in kinds { if k == kind { d.copies.insert(i); return } }
+}
+
+priv fn DgReading.leave_out_named(mut d: DgReading, groups: [DgGroup], by: u64, attribute: bool) {
+    for g in groups {
+        if g.code != 340 || g.number().is_none() { continue }
+        if attribute { d.leave_out(g.h,by,["ATTRIB","ATTDEF","LINE"]) } else { d.leave_out(g.h,by,["LINE"]) }
+    }
+}
+
+// Before 2018, the records that draw for an older program the further lines of
+// a paragraph attribute, the lines of an MTEXT's strike-through and its further
+// columns, which the spaces and blocks leave out wherever they come.
+pub fn DgReading.paragraph_copies(mut d: DgReading) fails { DrawingError } {
+    if d.decoder.version >= 32 { return }
+    let done: std.BTreeSet<u64> = std.BTreeSet.new()
+    // The extension dictionary of each record that holds round-trip data, 0 for none.
+    let extensions: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for i in 0..d.doc.kinds.len() {
+        let kind = d.kind(i)
+        if kind == "MTEXT" {
+            // Only an MTEXT that reads whole, as the walk reads it, takes its columns.
+            let whole = d.peek(i)? ?? continue
+            if whole.list("eed").is_empty() { continue }
+            for h in dg_columns_held(d.extended(whole,"ACAD")?) { d.leave_out(h,i,["MTEXT"]) }
+            continue
+        }
+        if kind != "DICTIONARY" || d.flagged(i) { continue }
+        let by = d.index(.Some(d.doc.owners[i])) ?? continue
+        let holder = d.kind(by)
+        if holder != "ATTRIB" && holder != "ATTDEF" && holder != "MTEXT" { continue }
+        let extension = extensions.get_cloned(by) ?? {
+            let found: u64 = if d.peek(by)? is .Some(own) { own.target("xDictionary",d.doc.handles[by]) ?? 0 } else { 0 }
+            extensions.insert(by,found)
+            found
+        }
+        let h = d.doc.handles[i]
+        if extension == 0 || extension != h || !d.dictionary(.Some(h))? { continue }
+        let attribute = holder != "MTEXT"
+        let name = if attribute { "ACAD_MLATT" } else { "ACAD_MTEXT_STRIKE_RT" }
+        if !attribute && d.decoder.version < 21 { continue }
+        let at = d.entry(.Some(h),name)?
+        let record = d.index(at) ?? continue
+        if !done.insert(record) { continue }
+        let groups = d.xrecord(at)? ?? continue
+        if !attribute { d.leave_out_named(groups,by,false); continue }
+        // Only the lines of an attribute whose XRECORD the read takes the paragraph from.
+        let (start,_) = dg_embedded(groups) ?? continue
+        d.leave_out_named(groups.view_of()[0..start],by,true)
+    }
+}

@@ -1,0 +1,220 @@
+// What a render says about the last one of its drawing. The whole of it is in
+// the JSON report, and command-changes-text.blood prints the part to read.
+namespace tsdraft
+
+priv struct ChangedPlace {
+    place: ChangePlace
+    /// The line that drew each row's entity, or nothing.
+    sites: Vec<str> = []
+    /// Where nothing was drawn anew there, why its picture still differs.
+    why: str = ""
+    picture: str = ""
+}
+
+priv struct Changed {
+    /// Milliseconds since the last answer. An edit file's first render has none.
+    ago: Option<u64> = .None
+    places: Vec<ChangedPlace> = []
+    /// Sheets, and the model, whose pictures are as they were.
+    unchanged: Vec<str> = []
+    /// Places whose change picture was left out.
+    unpictured: u64 = 0
+    fresh: Vec<str> = []
+    fixed: Vec<str> = []
+    same: u64 = 0
+}
+
+/// At most so many change pictures.
+priv const CHANGED_PICTURES: u64 = 4
+
+// Entity numbers shift when one is added before them. They don't show.
+priv fn last_look(svg: str) -> str {
+    let key = " data-entity=\""
+    let out = std.text.with_capacity(svg.len())
+    let from = 0u64
+    loop {
+        let at = svg.find_from(key,from) ?? break
+        let end = svg.find_from("\"",at+key.len()) ?? break
+        out.push(svg[from..at])
+        from = end+1
+    }
+    out.push(svg[from..svg.len()])
+    move out
+}
+
+priv fn changed_site(raw: str, cwd: str) -> str {
+    let at = raw.rfind(":") ?? return ""
+    let file = raw[0..at].clone()
+    let whole = if std.path.is_abs_in(std.path.host_flavor(),file) { file.clone() } else { std.path.join(cwd,file) }
+    let local = std.path.relative(cwd,whole)
+    "${if local.is_empty() || local.starts_with("..") { whole } else { local }}${raw[at..raw.len()]}"
+}
+
+// The call lines of one place, in the order its rows count entities.
+priv fn changed_sites(table: std.json.DocNode, space: str) -> Vec<str> {
+    let one = if space == "m" { "" } else {
+        change_named(table,if space.starts_with("l") { "layouts" } else { "blocks" },space[1..space.len()].clone())
+    }
+    let part = std.json.Doc.parse(if one.is_empty() { "{}" } else { one }) ?? return []
+    let node = if one.is_empty() { table } else { part.root() }
+    let out: Vec<str> = []
+    for key in ["entities","viewports"] {
+        let list = cad_field(node,key)
+        if !list.is_array() { continue }
+        let it = list.elems()
+        while it.next(list) is .Some(n) { out.push(n.as_str() ?? "") }
+    }
+    move out
+}
+
+// The words of a problem without the numbers in it. A problem whose numbers
+// moved with the drawing is still the same problem.
+priv fn changed_problem(d: std.json.DocNode) -> str {
+    let out = "${cad_str(d,"severity")}|${cad_str(d,"rule")}|${cad_str(d,"layout")}|${cad_str(d,"block")}|"
+    for c in cad_str(d,"message").chars() {
+        if (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '#' { continue }
+        out.push(std.text.from_scalar(c))
+    }
+    move out
+}
+
+priv fn changed_problems(mut changed: Changed, old: str, new: str) fails { DrawingError } {
+    let was = read_json(old)?
+    let now = read_json(new)?
+    let held: Map<str,u64> = Map.new()
+    let a = was.root()
+    let it = a.elems()
+    while it.next(a) is .Some(d) { let key = changed_problem(d); held.insert(key.clone(),(held.get_cloned(key) ?? 0)+1) }
+    let b = now.root()
+    let scan = b.elems()
+    while scan.next(b) is .Some(d) {
+        let key = changed_problem(d)
+        let left = held.get_cloned(key) ?? 0
+        if left == 0 { changed.fresh.push(standard_raw(d)); continue }
+        changed.same += 1
+        held.insert(key,left-1)
+    }
+    let again = a.elems()
+    while again.next(a) is .Some(d) {
+        let key = changed_problem(d)
+        let left = held.get_cloned(key) ?? 0
+        if left == 0 { continue }
+        changed.fixed.push(standard_raw(d))
+        held.insert(key,left-1)
+    }
+}
+
+priv fn changed_why(places: [ChangePlace]) -> str {
+    let blocks: Vec<str> = []
+    for p in places {
+        if p.space == "m" { return "shows changes of the model" }
+        if p.space.starts_with("b") { blocks.push(p.name.clone()) }
+    }
+    if blocks.len() == 1 { return "shows changes of ${blocks[0]}" }
+    if !blocks.is_empty() { return "shows changes of blocks" }
+    for p in places { if p.space == "d" { return "shows changed definitions" } }
+    "looks different with the same data, so a font, an image or a referenced drawing changed"
+}
+
+priv fn changed_space(name: str) -> str { if name.is_empty() { "m" } else { "l$name" } }
+
+/// Compare what was just drawn with the last answer, and draw the pictures of what differs.
+priv fn render_compare(req: RenderRequest, doc: std.json.Doc, report: RenderDiagnostics, mut files: RenderQueue)
+    needs { std.sys.Fs, std.sys.Clock } fails { DrawingError, std.sys.IoError } {
+    if !files.track.on { return }
+    if files.track.whole.is_empty() { files.track.whole = standard_raw(doc.root()) }
+    files.track.problems = "[${report.items}]"
+    let .Some(last) = std.mem.replace(mut files.track.last,.None) else { return }
+    let changed = Changed {}
+    if last.at > 0 { changed.ago = .Some((std.sys.Clock.wall().ns/1000000).to_u64().saturating_sub(last.at)) }
+    changed_problems(mut changed,last.problems,files.track.problems)?
+    let places = if last.doc == files.track.whole { [] } else {
+        drawing_changes(read_document(last.doc)?,read_document(files.track.whole)?)
+    }
+    let cwd = if files.defaults.cwd.is_empty() { std.sys.Fs.resolve(".")? } else { files.defaults.cwd.clone() }
+    let table = read_document(if files.defaults.calls.is_empty() { "{}" } else { files.defaults.calls })?
+    let why = changed_why(places)
+    // Which pictures differ, by their place in the list of this render.
+    let differ: Vec<(u64,u64)> = []
+    for i in 0..files.track.pictures.len() {
+        let picture = files.track.pictures[i]
+        let k = for k in 0..last.pictures.len() { if last.pictures[k].name == picture.name { break k } } else { continue }
+        if last_look(last.pictures[k].svg) == last_look(picture.svg) {
+            let quiet = for p in places { if p.space == changed_space(picture.name) { break false } } else { true }
+            if quiet { changed.unchanged.push(if picture.name.is_empty() { "model" } else { picture.name.clone() }) }
+        } else { differ.push((i,k)) }
+    }
+    for place in move places {
+        let all = changed_sites(table.root(),place.space)
+        let sites: Vec<str> = []
+        for row in place.rows {
+            sites.push(if row.index is .Some(i) && i < all.len() && !all[i].is_empty() { changed_site(all[i],cwd) } else { "" })
+        }
+        changed.places.push(ChangedPlace { place:move place,sites:move sites })
+    }
+    let order: Vec<(u64,u64,u64)> = []
+    for (i,k) in differ {
+        let name = files.track.pictures[i].name
+        let space = changed_space(name)
+        let at = for p in 0..changed.places.len() { if changed.places[p].place.space == space { break p } } else {
+            changed.places.push(ChangedPlace { place:ChangePlace { name:if name.is_empty() { "model" } else { name.clone() },space:move space },why:why.clone() })
+            changed.places.len()-1
+        }
+        order.push((i,k,at))
+    }
+    // Sheets first where the entities themselves changed, and most of them first.
+    order.sort_by() { a,b => changed.places[b.2].place.rows.len().cmp(changed.places[a.2].place.rows.len()) }
+    let drawn = 0u64
+    for (i,k,at) in order {
+        if req.pngs == .Some(0) || req.pngs.is_none() { break }
+        let late = files.deadline > 0 && std.sys.Clock.now()+1000000000 > files.deadline
+        if drawn == CHANGED_PICTURES || late { changed.unpictured += 1; continue }
+        let picture = files.track.pictures[i]
+        let path = std.path.join(req.dir,"${picture.stem}.changed.png")
+        // A picture is a help. The drawing itself is fine without one.
+        let made = change_picture(last.pictures[k].svg,picture.svg,files.fonts) ?? .None
+        let .Some(bytes) = move made else {
+            changed.places[at].why = "looks the same"
+            continue
+        }
+        changed.places[at].picture = render_queue_add(mut files,path,move bytes)?
+        drawn += 1
+    }
+    files.track.changed = .Some(move changed)
+}
+
+/// The changes as the JSON report has them, with every row.
+priv fn changed_json(changed: Changed) -> str {
+    let out = DxJson {}
+    if changed.ago is .Some(ms) { out.put("ago","$ms") } else { out.put("ago","null") }
+    let places: Vec<str> = []
+    for p in changed.places {
+        let place = DxJson {}
+        place.text("name",p.place.name)
+        if !p.why.is_empty() { place.text("why",p.why) }
+        let rows: Vec<str> = []
+        for i in 0..p.place.rows.len() {
+            let r = p.place.rows[i]
+            let row = DxJson {}
+            row.text("change",r.change)
+            row.text("kind",r.kind)
+            if !r.layer.is_empty() { row.text("layer",r.layer) }
+            row.text("text",r.text)
+            if r.guess { row.flag("guess",true) }
+            if !p.sites[i].is_empty() { row.text("at",p.sites[i]) }
+            rows.push(row.json())
+        }
+        place.array("changes",rows)
+        if p.picture.is_empty() { place.put("picture","null") } else { place.text("picture",p.picture) }
+        places.push(place.json())
+    }
+    out.array("places",places)
+    out.put("unchanged",std.json.encode(changed.unchanged))
+    out.put("unpictured","${changed.unpictured}")
+    let problems = DxJson {}
+    problems.put("new",dx_array(changed.fresh))
+    problems.put("fixed",dx_array(changed.fixed))
+    problems.put("same","${changed.same}")
+    out.put("problems",problems.json())
+    out.json()
+}

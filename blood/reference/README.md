@@ -63,7 +63,12 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
-A change that is meant to alter output needs new calls. Until the TypeScript goes, run
+Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
+input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
+keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
+them out again, from the inputs alone.
+
+A change that is meant to alter other output needs new calls. Until the TypeScript goes, run
 `node --experimental-ffi --import ./reference/record.mjs check-schedule.mjs` with a built library.
 
 ## Program runs

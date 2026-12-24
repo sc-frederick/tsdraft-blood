@@ -112,8 +112,9 @@ dist/author catalog | dist/tsdraft shape -
 ```
 
 `shape` checks the fields and types of R12 and R2018 drawing JSON. It skips
-drawing rules such as whether a layer exists or a dimension fits. The builder
-takes resolved styles and view references. `check` applies the drawing rules.
+drawing rules such as whether a layer exists or a dimension fits. `check` applies them.
+The builder refuses a call that breaks a rule, in TypeScript's words, and names its line in a
+`--dev` build. [builder.md](builder.md) lists its calls and [BUILDER-GAPS.md](BUILDER-GAPS.md) what differs.
 `lint` prints the diagnostics as JSON and exits with status 1 for an error.
 The [standalone R2018 writer](cad-dxf.blood) checks the same rules before
 emitting DXF. Unsupported rules and entities stop the command before output.
@@ -148,19 +149,20 @@ author=blood/dist/author
 "$author" permit > blood/dist/permit.json
 "$author" permit-xrefs > blood/dist/refs.json
 "$cli" render blood/dist/permit.json --xrefs blood/dist/refs.json \
-  --out blood/dist/sheets --pdf --compress \
+  --out blood/dist/sheets --pdf --json \
   --dxf blood/dist/permit.dxf --dwg blood/dist/permit.dwg > blood/dist/report.json
 "$cli" docs text-sizes blood/dist/report.json
-"$cli" render blood/dist/permit.dwg --out blood/dist/reopened --brief
+"$cli" render blood/dist/permit.dwg --out blood/dist/reopened
 "$cli" read-dwg --geometry blood/dist/permit.dwg > blood/dist/read.json
 "$cli" inspect-read blood/dist/read.json > blood/dist/annotations.json
 "$cli" shows blood/dist/permit.dwg --near 10,20 --within 4
 ```
 
-`render` uses `out` beside the input by default. It returns a schema-3 JSON
-report with diagnostics, extents, layer and sheet summaries and absolute output
-paths. `--brief` returns a shorter report. The normal output is a model SVG
-and an SVG per layout. `--pdf` adds one PDF per layout and the combined set.
+`render` uses `out` beside the input by default. It prints what changed since the
+last render of the file, as [AGENT-LOOP.md](AGENT-LOOP.md) describes. `--json` prints
+a schema-3 JSON report instead, with diagnostics, extents, layer and sheet summaries
+and absolute output paths. The normal output is an SVG and a PNG of the model and of
+each layout. `--pdf` adds one PDF per layout and the combined set.
 For the combined PDF alone, use [plot](#draw-and-plot-r2018-models-without-node).
 A crop such as `--view 0,0,8,10 --layout A1` draws just the requested rectangle.
 `--drawing-json` adds a copy of the source model. CAD and model exports need an
@@ -420,10 +422,10 @@ project, then one installed on the system, then the built-in JetBrains Mono. Set
 `TSDRAFT_SYSTEM_FONTS=0` for the same picture on every machine.
 
 ```sh
-"$cli" render shop.dwg --pngs 2 --width 1200 --brief
+"$cli" render shop.dwg --pngs 2 --width 1200
 ```
 
-By default the command writes no PNGs. `--pngs N` requests up to N. Nonempty
+By default the command writes every PNG. `--pngs N` writes up to N. Nonempty
 layouts come first, followed by the model, then blank layouts. A cropped render
 has one candidate. Width defaults to 1600 pixels and can shrink to fit the image
 limits. The full report includes dimensions and sheet coverage. A failed raster
@@ -473,7 +475,7 @@ skill and its reference documents. The following are example arguments to the
 { "file": "shop.dwg", "near": [4, 3], "within": 2 }
 ```
 
-`render` returns the JSON brief as text. It writes the same previews into
+`render` answers with the lines the command prints. It writes the same previews into
 `out` beside the drawing and requires a new name for an explicit DXF or DWG
 export. A saved geometry read needs `"input": "read"`. For an edit preview,
 give `"edit": "revision.json"` with the original drawing. `shows` accepts the

@@ -29,6 +29,6 @@ the last table says so.
 | Test inputs such as `dwg-cases.mjs` and `legacy-dwg-fixtures.mjs` | The same comparisons |
 | `generate-read-guard.mjs`, `read-guard-lists.mjs`, `paragraph-fonts.mjs` | The same comparisons. Their Blood output is final |
 | `build.sh`, `verify.mjs`, `install-toolchain.sh` | The `build` and `compare` jobs in CI, which run the comparisons. The third is there for Clang 20, which only Wasm needs |
-| `module-host.mjs`, `module-guards.mjs`, `reader-host.mjs`, `build-module-host.mjs` | Track 5. `command-render-exceptions.blood` and `command-reader.blood` still name two of them |
+| `module-host.mjs`, `reader-host.mjs`, `build-module-host.mjs` | Track 5. `command-render-exceptions.blood` and `command-reader.blood` still name two of them |
 | `scripts/standard-files.ts` | Track 2's port of `test/standard.test.ts` |
 | `scripts/test-reporter.ts` | The end of the TypeScript tests in CI |

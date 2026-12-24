@@ -39,7 +39,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 
 - **The file** has `pub fn drawing()`, which returns `d` on its last line. It needs no imports, and no `namespace`.
 - **Numbers.** Lengths, angles and scales are `f64` and need a decimal point: `12.0`. Colors and counts are whole: `3`. `i.to_f64()`
-  turns a count into a length. Use `x.sqrt()`, `x.abs()`, `std.num.max(a, b)`, `std.f64.PI`, and `sin`, `cos`, `tan`, `atan2` and `hypot` in radians.
+  turns a count into a length. In text `12.0` reads "12.0": `std.text.fmt_f64_fixed(x, 0)` gives "12". Use `x.sqrt()`, `x.abs()`, `std.num.max(a, b)`, `std.f64.PI`, and `sin`, `cos`, `tan`, `atan2` and `hypot` in radians.
 - **Points** are `(x, y)`, with parts `p.0` and `p.1`. `ORIGIN` is `(0.0, 0.0)`.
 - **Options** follow the arguments as `name: value`, in any order, in snake case. There are no `{ }` or `.Some()` around them.
 - **Variables** are `let x = 1.0`, and can change: `x += 1.0`. A `const` at the top of the file needs its type.
@@ -48,7 +48,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 - **Loops**: `for x in list`, `for i in 0..5`, which stops at 4, and `while x < 9.0`. There is no `? :`, so use `if a { b } else { c }`.
 - **Text**: `"$name"` or `"${a * b}"` puts in a value. Write `$$` for a dollar sign, `\"` for an inch mark and `\n` for a new line.
 - **Blocks of code** given to a call name what they take: `d.on("WALL") { d => ... }`, `d.layout("A-1", paper: "ARCH D") { d, sheet => ... }`.
-- **Errors.** Drawing calls take no `?`. The first one refused ends the drawing, and the brief gives its line and reason. Stop for a reason of your own
+- **Errors.** Drawing calls take no `?`. The first one refused ends the drawing, and the render gives its line and reason. Stop for a reason of your own
   with `fail drawing_error("The stair does not fit")`.
 
 ## The five errors you are likeliest to see
@@ -57,8 +57,14 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | --- | --- |
 | ``expected `f64`, found `u64` `` | `12.0`, not `12`. For a count, `i.to_f64()` |
 | `This needs a type`, or `the float literal has no type from its slot` | `let a: (f64, f64) = (0.0, 0.0)`, `let p: Vec<(f64, f64)> = [...]`, and in a loop `for x in [0.5f64, 7.5]`. A point is `(0.0, 0.0)` and not `[0.0, 0.0]` |
-| `use of moved value` or `borrowed view` | `.clone()` on a text used twice or taken from a loop: `style: style.clone()`, `id: mark.clone()` |
+| `use of moved value` or `borrowed view` | `.clone()` on a text used twice or taken from a loop: `style: style.clone()`, `id: mark.clone()`, `sheet.name.clone()` |
 | `raises DrawingError, which is not handled` | `?` after the call: `from_paper(...)?`. A helper that uses it is `fn grid(...) fails { DrawingError }` |
 | ``takes argument 1 by `mut` `` | `post(mut d, at)`, and `mut d: DrawingBuilder` in the helper |
+
+## The loop
+
+Save, then `tsdraft render plan.blood` or the `render` tool. It says what changed since the last render and which problems are new,
+with the line of each. Look at the before-and-after picture it names, fix, and render again. `not built` lists compile errors: fix
+those first. Ask for `--json` only for a number the text leaves out.
 
 `tsdraft docs <call>` lists the options of a call, such as `tsdraft docs leader`.

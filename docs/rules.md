@@ -32,7 +32,7 @@ drawing if it encounters a forbidden character.
 - **Case.** `wall` and `WALL` name one layer. tsdraft keeps the first spelling and follows
   [CAD case rules](layer-names.md#layer-names-and-case), which differ from Unicode's.
 - **R12.** Use up to 31 characters from A–Z, a–z, digits, `$`, `_` or `-`. See
-  [DXF versions](../README.md#dxf-versions).
+  [DXF versions](../README.md#files).
 - **Color.** Choose a whole number from 1 to 255.
 
 ### Sizes and single-line text

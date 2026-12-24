@@ -1,0 +1,202 @@
+// The fields a DWG's MTEXTs show. reader.ts is the reference, and
+// import-dxf-fields.blood reads a DXF's by the same rules.
+namespace tsdraft
+
+pub struct DgField { root: bool, code: str, too_long: bool, value: str = "", saved: bool = false, spent: bool = false,
+    evaluation: f64 = -1.0, children: Vec<u64> = [], worked: bool = false }
+
+// An MTEXT whose extension dictionary may lead to fields.
+pub struct DgFieldText { handle: u64, dictionary: u64, store: u64, space: bool, text: DxJson }
+
+pub struct DgShown { store: u64, entity: u64, dictionary: u64 }
+
+pub struct DgFields {
+    texts: Vec<DgFieldText> = []
+    // The MTEXTs kept, which are given the text of their fields.
+    shown: Vec<DgShown> = []
+    held: std.BTreeMap<u64,DgField> = std.BTreeMap.new()
+    chars: u64 = 4000000
+    past: u64 = 0
+}
+
+pub fn DgReading.field_text(mut d: DgReading, r: DgValue, own: u64, layer: str, s: u64, space: bool) {
+    let dictionary = r.target("xDictionary",own) ?? return
+    // An annotative MTEXT has a dictionary too, so the list stops at the limit.
+    if d.fields.texts.len() >= d.rooms.limits.census { d.fields.past += 1; return }
+    let o = DxJson {}
+    o.text("handle",dg_hex(own))
+    o.put("at",r.at("insertion"))
+    o.num("height",r.num("textHeight"))
+    o.num("width",r.num("rectWidth"))
+    o.text("layer",layer)
+    d.fields.texts.push(DgFieldText { handle:own,dictionary,store:s,space,text:move o })
+}
+
+pub fn DgFields.show(mut f: DgFields, store: u64, entity: u64, dictionary: Option<u64>) {
+    if dictionary is .Some(h) { f.shown.push(DgShown { store,entity,dictionary:h }) }
+}
+
+// Decodes a field once. False for a handle that is none that reads.
+priv fn DgReading.field(mut d: DgReading, h: u64) -> bool fails { DrawingError } {
+    if d.fields.held.contains(h) { return true }
+    let i = d.index(.Some(h)) ?? return false
+    if d.kind(i) != "FIELD" { return false }
+    let r = d.decode(.Some(i),"field")? ?? return false
+    let code = r.s("code")
+    let field = DgField { root:r.s("evaluator") == "_text",code,too_long:true }
+    if r.get("code") is .Some(v) { field.too_long = v.x > 0.0 || lint_units16(field.code) > 4096 }
+    if field.too_long { field.code = "" }
+    let evaluation = r.n("evaluationOptions",-1.0)
+    if evaluation >= 0.0 && evaluation <= 9007199254740991.0 && evaluation == evaluation.trunc() { field.evaluation = evaluation }
+    field.worked = !field.too_long && evaluation == 63.0 && dx_worked(field.code)
+    field.children = r.targets("children",h)
+    if d.part.field_text {
+        if r.get("valueString") is .Some(v) {
+            let units = lint_units16(v.text)
+            if v.x == 0.0 && units <= 4096 {
+                if units > d.fields.chars { d.fields.chars = 0; field.spent = true }
+                else { d.fields.chars -= units; field.value = dw_held(v.text); field.saved = true }
+            }
+        }
+    }
+    d.fields.held.insert(h,move field)
+    true
+}
+
+// The first field of a text, by its extension dictionary.
+priv fn DgReading.first_field(mut d: DgReading, dictionary: u64) -> Option<u64> fails { DrawingError } {
+    d.entry(d.entry(.Some(dictionary),"ACAD_FIELD")?,"TEXT")?
+}
+
+// The text of the fields an MTEXT of `value` shows, "" where it shows none, and
+// the work it took.
+priv fn DgReading.text_of_fields(mut d: DgReading, value: str, dictionary: u64, mut work: i64, mut past: u64) -> str fails { DrawingError } {
+    let kept = "\"not kept\""
+    if work < 2 { return kept }
+    let list = d.entry(.Some(dictionary),"ACAD_FIELD")?
+    if list.is_none() { work -= 1; return "" }
+    let top = d.entry(list,"TEXT")?
+    if !d.field(top ?? 0)? { work -= 2; return kept }
+    let root = d.fields.held.get_cloned(top ?? 0) ?? return kept
+    let count = root.children.len()
+    if !root.root || count < 1 || count > 64 { work -= 2; return kept }
+    if work < 2+count.to_i64() { work = 0; return kept }
+    work -= 2+count.to_i64()
+    let parts = DxFieldIndex {}
+    let indexes: Vec<u64> = []
+    let spent = false
+    for h in root.children {
+        if !d.field(h)? { continue }
+        let child = d.fields.held.get_view(h) ?? continue
+        if child.spent { spent = true }
+        if !child.children.is_empty() || child.too_long || !child.saved || child.evaluation < 0.0 { continue }
+        indexes.push(parts.records.len())
+        parts.records.push(DxField { handle:"",root:false,code:child.code.clone(),value:child.value.clone(),evaluation:child.evaluation })
+    }
+    if spent { past += 1; return kept }
+    if parts.records.len() != count || root.too_long { return kept }
+    // Each text a field is given to is charged for it, before its template is compared.
+    let cost = lint_units16(root.code)
+    for p in parts.records { cost += lint_units16(p.code)+lint_units16(p.value) }
+    if cost > d.fields.chars { d.fields.chars = 0; past += 1; return kept }
+    d.fields.chars -= cost
+    let template = dw_held(root.code)
+    if !dx_placed(template,indexes,parts,value) { return kept }
+    let items: Vec<str> = []
+    for p in parts.records {
+        let o = DxJson {}
+        o.text("code",p.code)
+        o.text("value",p.value)
+        o.num("evaluation",p.evaluation)
+        items.push(o.json())
+    }
+    let o = DxJson {}
+    o.text("template",template)
+    o.array("parts",items)
+    o.json()
+}
+
+// How many of the fields each MTEXT shows a picture may work out, by handle.
+pub fn DgReading.field_reach(mut d: DgReading) -> std.BTreeMap<str,u64> fails { DrawingError } {
+    let reach: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let work: i64 = 1000000
+    for k in 0..d.fields.texts.len() {
+        let top = d.first_field(d.fields.texts[k].dictionary)? ?? continue
+        if !d.field(top)? { continue }
+        let children = (d.fields.held.get_view(top) ?? continue).children.clone()
+        if children.len() > 64 { continue }
+        work -= 1+children.len().to_i64()
+        if work < 0 { break }
+        let n: u64 = 0
+        for h in children { if d.field(h)? { if d.fields.held.get_view(h) is .Some(child) { if child.worked { n += 1 } } } }
+        if n > 0 { reach.insert(dg_hex(d.fields.texts[k].handle),n) }
+    }
+    reach
+}
+
+// The fields each MTEXT shows, walked from its dictionary within one budget,
+// and the text of those of each MTEXT kept.
+pub fn DgReading.read_fields(mut d: DgReading, mut o: DxJson, layouts: std.BTreeMap<u64,str>) fails { DrawingError } {
+    let out: Vec<str> = []
+    let other = DxCounts {}
+    let reached: std.BTreeSet<u64> = std.BTreeSet.new()
+    let work: i64 = 1000000
+    let exhausted = false
+    for k in 0..d.fields.texts.len() {
+        let stack: Vec<u64> = [d.first_field(d.fields.texts[k].dictionary)? ?? continue]
+        if work <= 0 { d.fields.past += 1; exhausted = true; continue }
+        let cut = false
+        while !stack.is_empty() && work > 0 {
+            let h = stack.pop() ?? break
+            if !reached.insert(h) { continue }
+            work -= 1
+            if !d.field(h)? { continue }
+            let field = d.fields.held.get_cloned(h) ?? continue
+            if !field.root {
+                let kind = dx_field_kind(field.code)
+                if field.too_long { other.add("other") }
+                else if kind.is_empty() { other.add(if field.code.is_empty() { "empty" } else { "other" }) }
+                else if !dx_field_kept(kind,field.code) { other.add(kind) }
+                else if out.len() >= d.rooms.limits.census { d.fields.past += 1 }
+                else { out.push(d.field_json(k,h,field.code,layouts)) }
+            }
+            let count = field.children.len()
+            if count > 0 && count.to_i64() >= work { cut = true }
+            work -= count.to_i64()
+            if work > 0 { for j in 0..count { stack.push(field.children[count-1-j]) } }
+        }
+        if !stack.is_empty() || cut { d.fields.past += 1; exhausted = true }
+    }
+    // A field of a TEXT or an attribute, or one nothing reaches, is counted, not read.
+    for i in 0..d.doc.kinds.len() {
+        if (d.doc.flags[i] & DG_REPLACED) != 0 || d.kind(i) != "FIELD" || reached.contains(d.doc.handles[i]) { continue }
+        if !d.field(d.doc.handles[i])? { continue }
+        if d.fields.held.get_view(d.doc.handles[i]) is .Some(field) {
+            if !field.root { other.add(if exhausted { "past the limit" } else { "not on an MTEXT" }) }
+        }
+    }
+    let past: u64 = 0
+    let shown = std.mem.replace(mut d.fields.shown,[])
+    for text in shown {
+        let json = d.stores[text.store].entities[text.entity].clone()
+        let doc = read_json(json)?
+        let found = d.text_of_fields(cad_str(doc.root(),"value"),text.dictionary,mut work,mut past)?
+        if !found.is_empty() { d.stores[text.store].entities[text.entity] = "${json[0..json.len()-1]},\"fieldText\":$found}" }
+    }
+    if past > 0 { other.add("field text past the limit",past) }
+    if d.fields.past > 0 { other.add("past the limit",d.fields.past) }
+    o.array("fields",out)
+    o.put("otherFields",other.json())
+}
+
+priv fn DgReading.field_json(d: DgReading, k: u64, h: u64, code: str, layouts: std.BTreeMap<u64,str>) -> str {
+    let held = d.fields.texts[k]
+    let text = DxJson { fields:held.text.fields.clone() }
+    if !held.space { text.text("block",d.stores[held.store].name) }
+    else if d.model != .Some(held.store) { if layouts.get_cloned(d.places[held.store].handle) is .Some(name) { text.text("layout",name) } }
+    let o = DxJson {}
+    o.text("handle",dg_hex(h))
+    o.text("code",code)
+    o.put("text",text.json())
+    o.json()
+}
