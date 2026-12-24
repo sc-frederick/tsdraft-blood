@@ -68,7 +68,7 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood declined 6,109 of the 131,298 calls, 4.7%, and TypeScript is no longer there to answer them.
+Blood declined 6,102 of the 127,981 calls, 4.8%, and TypeScript is no longer there to answer them.
 The [scoreboard](SCOREBOARD.md#calls-blood-declined) says which.
 
 ## Program runs
@@ -86,6 +86,8 @@ dist/repeat dist inspect 12              # one run, keeping its folder to look a
 dist/repeat dist inspect 12 --accept     # take what Blood gives now as the wanted output
 dist/repeat dist inspect 12 --drop       # remove the run
 ```
+
+An input that several files of runs use is once in `shared/`, named by its SHA-256.
 
 `--accept` needs a line in [CHANGED.md](CHANGED.md) with the reason the new output is right. Use it only
 for a change you meant to make. A run that should pass and doesn't goes in [FAILING.md](FAILING.md),

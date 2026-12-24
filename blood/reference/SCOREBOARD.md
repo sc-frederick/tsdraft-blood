@@ -26,14 +26,14 @@ with them. CI doesn't run them, since they need Node and the adapters.
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,863 |
-| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 269 |
+| Match the saved output                       | 4,855 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 277 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 16    |
 | All                                          | 5,148 |
 
 ### Calls Blood declined
 
-Of the 131,298 saved library calls, 125,189 give the saved output. Blood declined the other 6,109, as
+Of the 127,981 saved library calls, 121,879 give the saved output. Blood declined the other 6,102, as
 it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
 declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
 them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
@@ -52,7 +52,7 @@ them. The library's own tests, which the other tracks replay, are the better mea
 | `live-render` | 93 | 294 |
 | `pdf-pages` | 70 | 88 |
 | `path` | 37 | 65 |
-| 47 others | 312 | 21,913 |
+| 85 others | 305 | 73,322 |
 
 ## Which track has each library test file
 
