@@ -233,6 +233,7 @@ export function drawingSummaries(library, drawing) {
     editTextWarnings: "library, after, handles, drawn, options",
   });
   dispatch("worker/read-set", { readSet: "library, read, options, fontsOf, width" });
+  dispatch("worker/sheet-set", { layoutPictures: "library, read, options" });
   dispatch("framed", { framed: "svg", fitted: "svg, width" });
   renameSync(join(cli, "omit.js"), join(cli, "reference-omit.js"));
   writeFileSync(
