@@ -164,24 +164,55 @@ function file(map, objects = Uint8Array.of(0xca, 0x0d, 0, 0)) {
 export async function checkObjectRead(engine) {
   const workshop = readFileSync(new URL("../test/workshop.dwg", import.meta.url));
   const full = { geometry: true, fieldText: true };
-  const expectedDocument = readDWGBytes(workshop, full);
-  let decoded = 0;
+
+  // A read gives the same result without any of these parts, only later. Count their answers.
+  const answers = { fields: 0, frames: 0, finite: 0, dropped: 0 };
 
   const strict = {
-    ...reader,
     fields(raw, layout, left) {
       const result = reader.fields(raw, layout, left);
       assert.ok(result, "schema " + raw.type);
-      decoded++;
+      answers.fields++;
 
       return result;
     },
+    frames(...args) {
+      const frame = reader.frames(...args);
+
+      return (place) => {
+        const raw = frame(place);
+        assert.ok(raw, "frame " + place);
+        answers.frames++;
+
+        return raw;
+      };
+    },
+    finite(record) {
+      const finite = reader.finite(record);
+      answers.finite += finite;
+
+      return finite;
+    },
+    dropped(offset) {
+      reader.dropped(offset);
+      answers.dropped++;
+    },
   };
 
-  const direct = using(strict, () => readDWGBytes(workshop, full));
-  assert.ok(decoded > direct.document.count);
-  assert.deepEqual(direct.read, expectedDocument.read);
-  assert.equal(direct.decoded, expectedDocument.decoded);
+  // Only a read without geometry drops the entities it has no use for.
+  for (const options of [full, {}]) {
+    const expected = readDWGBytes(workshop, options);
+    const direct = using(strict, () => readDWGBytes(workshop, options));
+    assert.deepEqual(direct.read, expected.read);
+    assert.equal(direct.decoded, expected.decoded);
+
+    if (options === full) {
+      const { count } = direct.document;
+      assert.ok(answers.fields > count && answers.frames >= count, "fields and frames");
+      assert.ok(answers.finite > 0, "finite");
+    } else assert.ok(answers.dropped > 0, "dropped");
+  }
+
   const options = { geometry: true, only: { layouts: ["a-101"] } };
   assert.deepEqual(await engine.readDWG(workshop, options), await readDWG(workshop, options));
 
