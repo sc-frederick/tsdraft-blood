@@ -231,3 +231,4 @@ does:
 - Runs `rewrite-scope` 36 95: The edit is checked before its file is read, in the words TypeScript 0.9.1's own editDXF and editDWG give for this edit. The saved words came from the comparison script, which read the file first
 - Runs `reader-sdk` 118 136 154: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do
 - Runs `schedule-cli` 3: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do
+- Runs `plot-pair` 14 15: a set may have any number of layers. `svgToPDF` of TypeScript 0.9.1 makes the same three PDFs, byte for byte
