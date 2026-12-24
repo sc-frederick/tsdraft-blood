@@ -337,7 +337,7 @@ function checkFaults(engine, [, , every]) {
   const other = line.replace("/>", ' data-layer="A"/>');
   const head = every.slice(0, every.indexOf(">") + 1);
   const layered = (name, count) => `<g data-layer="${name}">${(line + other).repeat(count)}</g>`;
-  const notes = Array.from({ length: 40_000 }, (_, i) => ` data-n${i}=""`).join("");
+  const notes = Array.from({ length: 100_000 }, (_, i) => ` data-n${i}=""`).join("");
 
   for (const [label, ...bodies] of [
     ["long names", ...["B", "C"].map((end) => layered(layer(end), 4_000))],
