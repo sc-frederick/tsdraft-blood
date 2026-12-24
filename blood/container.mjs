@@ -5,6 +5,8 @@ import { fieldBatch } from "./fields.mjs";
 import { writeDwg } from "../src/write/dwg/writer.ts";
 import { isString } from "../src/guards.ts";
 import { fromJSON } from "../src/json.ts";
+import { DrawingError } from "../src/lint.ts";
+import { lintDWG } from "../src/write/dwg/to-dwg.ts";
 import { drawingBytes, drawingLimit } from "./dwg-snapshot.mjs";
 
 const limit = 2_000_000_000;
@@ -88,7 +90,15 @@ function standardDWG(drawing, call) {
 }
 
 export function toDWG(drawing, call) {
-  const json = drawingBytes(drawing, { checkSharedSplines: true });
+  const stats = {};
+  const json = drawingBytes(drawing, { omitUndefined: true, checkSharedSplines: true, stats });
+
+  // Blood is not told of undefined fields, so TypeScript's checks look at the drawing as it is.
+  if (json && stats.omitted > 0 && originalFaces()) {
+    const refused = lintDWG(drawing);
+
+    if (refused.length > 0) throw new DrawingError(refused);
+  }
 
   return (json && nativeDWG(json, call)) ?? standardDWG(drawing, call);
 }
