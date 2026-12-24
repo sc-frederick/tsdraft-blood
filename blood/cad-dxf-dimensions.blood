@@ -60,8 +60,8 @@ priv fn cad_dim_styles(mut w: CadFile, root: std.json.DocNode, mut p: CadPlan, s
         if block != "" && !p.ticks.contains(block) { p.ticks.push(block.clone()) }
         let style = cad_style(p, cad_str(s, "textStyle", "Standard"))?
         cad_write_record(mut w, "DIMSTYLE", cad_hash("dimension-style:", name), table, "DimStyle", name)
-        let prefix = cad_str(s, "prefix")
-        let suffix = cad_str(s, "suffix")
+        let prefix = cad_text_of(s, "prefix")
+        let suffix = cad_text_of(s, "suffix")
         let affix = "$prefix<>$suffix"
         if affix != "<>" { cad_write_group(mut w, 3, cad_escape(affix)) }
         cad_write_field(mut w, 40, cad_num(s, "scale", 1.0))
@@ -142,40 +142,47 @@ priv fn cad_tick_block(mut w: CadFile, block: str) {
 }
 
 priv fn cad_tolerance(value: f64) -> f64 {
-    if value < 1.0 { return 1e-10*value }
+    if !(value >= 1.0) { return 1e-10*value }
+    // As JavaScript counts the digits of Infinity.
+    if !value.is_finite() { return 1e-10+1.5*1e-16 }
     let n: f64 = 10.0
     while value >= n { n *= 10.0 }
     1e-10 + 1.5 * n * 1e-16
 }
 
-priv fn cad_measure(value: f64, s: std.json.DocNode) -> str fails { DrawingError } {
+// A picture draws a precision the rules refuse as the nearest one they take.
+priv fn cad_places(places: f64) -> u64 { if places.is_nan() { 0 } else { places.trunc().clamp(0.0,8.0).to_u64() } }
+
+priv fn cad_measure(value: f64, s: std.json.DocNode, drawn: bool = false) -> str fails { DrawingError } {
     let digits = cad_num(s, "precision")
-    if !(value >= 0.0 && value < 1e15 && digits >= 0.0 && digits <= 8.0 && digits.round() == digits) { fail drawing_error("Invalid dimension measurement or precision") }
-    let precision = digits.to_u64()
+    if !drawn && !(value >= 0.0 && value < 1e15 && digits >= 0.0 && digits <= 8.0 && digits.round() == digits) { fail drawing_error("Invalid dimension measurement or precision") }
+    let precision = cad_places(digits)
     if cad_str(s, "units") == "architectural" {
-        let per = 1u64 << precision
-        let rounded = value*per.to_f64()+0.5
-        let steps = (rounded+cad_tolerance(rounded)).floor().to_u64()
-        let feet = steps/(12*per)
-        let rest = steps%(12*per)
-        let inches = rest/per
-        let num = rest%per
+        // Whole numbers, kept as JavaScript keeps them, since a picture also draws a size past them.
+        let per = (1u64 << precision).to_f64()
+        let rounded = value*per+0.5
+        let steps = (rounded+cad_tolerance(rounded)).floor()
+        let feet = (steps/(12.0*per)).floor()
+        let rest = steps-feet*12.0*per
+        let inches = (rest/per).floor()
+        let num = rest-inches*per
         let den = per
-        while num > 0 && num%2 == 0 { num /= 2; den /= 2 }
+        while num > 0.0 && num%2.0 == 0.0 { num /= 2.0; den /= 2.0 }
         let zeros = cad_str(s, "feetInchZeros", "inches")
-        let show = feet > 0 || zeros == "feet" || zeros == "both"
-        if rest == 0 && show && zeros != "inches" && zeros != "both" { return "$feet'" }
-        let out = if show { "$feet'-" } else { "" }
-        if num == 0 || inches > 0 || show { out = "$out$inches" }
-        if num > 0 {
+        let show = feet > 0.0 || zeros == "feet" || zeros == "both"
+        let foot = js_shown(feet)
+        if !(rest > 0.0) && show && zeros != "inches" && zeros != "both" { return "$foot'" }
+        let out = if show { "$foot'-" } else { "" }
+        if num == 0.0 || inches > 0.0 || show { out = "$out${js_shown(inches)}" }
+        if num != 0.0 {
             let fraction = cad_str(s, "fraction", "inline")
-            if fraction == "inline" {
-                if inches > 0 || show { out = "$out " }
-                out = "$out$num/$den"
+            if fraction != "stacked" && fraction != "diagonal" {
+                if inches > 0.0 || show { out = "$out " }
+                out = "$out${js_shown(num)}/${js_shown(den)}"
             } else {
-                let height = model_number(cad_round(cad_num(s, "fractionScale", 1.0)))
+                let height = js_shown(cad_round(cad_num(s, "fractionScale", 1.0)))
                 let sep = if fraction == "stacked" { "/" } else { "#" }
-                out = "$out{\\H${height}x;\\S$num$sep$den;}"
+                out = "$out{\\H${height}x;\\S${js_shown(num)}$sep${js_shown(den)};}"
             }
         }
         return "$out\""
@@ -184,9 +191,9 @@ priv fn cad_measure(value: f64, s: std.json.DocNode) -> str fails { DrawingError
 }
 
 priv fn cad_decimal(value: f64, precision: u64, zeros: str) -> str {
-    let text = std.text.fmt_f64_fixed(value+cad_tolerance(value), precision)
+    let text = js_fixed(value+cad_tolerance(value), precision)
     let end = text.len()
-    if precision > 0 && (zeros == "trailing" || zeros == "both") {
+    if text.contains(".") && (zeros == "trailing" || zeros == "both") {
         while end > 1 && text.byte(end-1) == '0' { end -= 1 }
         if text.byte(end-1) == '.' { end -= 1 }
     }
@@ -236,10 +243,9 @@ priv fn cad_dim_mask(s: std.json.DocNode) -> (bool, u8) fails { DrawingError } {
 }
 
 priv fn cad_dim_file_text(e: std.json.DocNode) -> str {
-    let own = cad_str(e, "text", "<>")
-    if e.get("textBelow").is_none() { return own }
-    let lower = cad_str(e, "textBelow")
-    "$own\\X$lower"
+    let own = cad_text_of(e, "text", "<>")
+    let .Some(lower) = e.get("textBelow") else { return own }
+    "$own\\X${js_text(lower)}"
 }
 
 // What a dimension draws above its line and below it, each as an MTEXT holds
@@ -274,7 +280,7 @@ priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNo
     let diameter = kind == "diameter-dimension"
     let radial = diameter || jogged || kind == "radius-dimension"
     let movement = cad_text_move(e, s)
-    let c = if radial { cad_radial_course(e, diameter)? } else { cad_course(e, kind == "aligned-dimension", movement)? }
+    let c = if radial { cad_radial_course(e, diameter, w.collect)? } else { cad_course(e, kind == "aligned-dimension", movement, w.collect)? }
     let a = c.from
     let b = c.to
     let length = c.value
@@ -285,10 +291,10 @@ priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNo
     let measured = value*cad_round(cad_num(s, "measurementScale", 1.0))
     let rotation = cad_read_angle(angle)
     let f = cad_span(c, rotation)
-    cad_positive(f.length, "projected dimension span")?
+    if !w.collect { cad_positive(f.length, "projected dimension span")? }
     let run = f.run
     let mid = f.middle
-    let scale = cad_round(cad_num(e, "scale", cad_num(s, "scale", 1.0)))
+    let scale = cad_dim_scale(e, s)
     let size = cad_round(cad_num(s, "arrowSize"))*scale
     let gap = cad_round(cad_num(s, "textGap"))*scale
     let height = cad_round(cad_num(s, "textHeight"))*scale
@@ -297,13 +303,13 @@ priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNo
     let block = cad_tick(s,w.collect)?
     let tick = block != ""
     let reach = if tick { cad_round(cad_num(s, "lineExtension", cad_num(s, "arrowSize")))*scale } else { -size }
-    let centered = cad_str(e, "textPlacement", cad_str(s, "textPlacement")) == "centered"
+    let centered = cad_set(e, "textPlacement", cad_str(s, "textPlacement")) == "centered"
     let dir = f.quarter
     let up = f.above
-    let prefix = cad_str(s, "prefix")
-    let suffix = cad_str(s, "suffix")
+    let prefix = cad_text_of(s, "prefix")
+    let suffix = cad_text_of(s, "suffix")
     let radial_prefix = if diameter { "∅" } else if radial { "R" } else { "" }
-    let mark = "$radial_prefix$prefix${cad_measure(measured, s)?}$suffix"
+    let mark = "$radial_prefix$prefix${cad_measure(measured, s, w.collect)?}$suffix"
     let (label, lower, below) = cad_dim_labels(e, mark)
     let note = CadNote { height, flags: 1, align: 1, down: 1 }
     let l = cad_layout(face, label, note)?
@@ -345,7 +351,7 @@ priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNo
             let bend = cad_rounded(cad_point(e, "jog"))
             let across = cad_direction(angle+180.0-jog)
             let denom = across.x*run.y-across.y*run.x
-            if denom == 0.0 { fail drawing_error("Invalid jog angle") }
+            if denom == 0.0 && !w.collect { fail drawing_error("Invalid jog angle") }
             let t = ((a.x-bend.x)*run.y-(a.y-bend.y)*run.x)/denom
             let near = cad_shift(bend, across, t)
             let far = cad_shift(bend, across, -t)
@@ -421,7 +427,7 @@ priv fn cad_drawn_picture(mut w: CadFile, e: std.json.DocNode, s: std.json.DocNo
         let fit = CadFit { size, gap, beyond, width, half, tick, centered, below, movement,
             outside: cad_str(s, "textFit", "inside") != "inside",
             reach: cad_round(cad_num(s, "lineExtension", cad_num(s, "arrowSize")))*scale }
-        let drawn = if e.get("textAt").is_some() { cad_placed_strokes(cad_held_point(e, "textAt")?, f, fit) } else { cad_text_strokes(f, fit) }
+        let drawn = if e.get("textAt").is_some() { cad_placed_strokes(cad_held_point(e, "textAt", w.collect)?, f, fit) } else { cad_text_strokes(f, fit) }
         lines = move drawn.lines
         leaders = move drawn.leaders
         outward = drawn.outward
@@ -587,4 +593,9 @@ priv fn cad_dimension(mut w: CadFile, e: std.json.DocNode, p: CadPlan, op: u8, o
     if picture.horizontal {
         for code in [73u64, 74] { cad_write_word(mut w, code); cad_write_number(mut w, 1.0) }
     }
+}
+
+// A dimension's own scale, or its style's. One that is null is 1.
+priv fn cad_dim_scale(e: std.json.DocNode, s: std.json.DocNode) -> f64 {
+    cad_round(if e.get("scale").is_some() { cad_num(e, "scale", 1.0) } else { cad_num(s, "scale", 1.0) })
 }

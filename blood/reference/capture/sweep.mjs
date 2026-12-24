@@ -1,5 +1,6 @@
 // Record what lint, toSVG and toDXF say of every wrong value in test/shape-sweep.ts that JSON can hold.
 // blood/shape-sweep_tests.blood puts the same values in the same places.
+import { createHash } from "node:crypto";
 import { archive, tsdraft } from "../save.mjs";
 import { cases, HOLE, treeStandard } from "../../../test/shape-sweep.ts";
 
@@ -49,6 +50,29 @@ const reports = intern();
 const said = (diagnostics) =>
   reports.add(diagnostics.map((d) => `${d.severity} ${d.rule} ${d.item ?? "-"}: ${d.message}`));
 
+// Each picture as the first 16 digits of its SHA-256, or -1 for one that toSVG refuses.
+const pictures = intern();
+
+function drawn(drawing, options) {
+  try {
+    const svg = toSVG(drawing, options);
+    return pictures.add(createHash("sha256").update(svg).digest("hex").slice(0, 16));
+  } catch {
+    return -1;
+  }
+}
+
+/** The picture of model space, then of each layout, with null for a layout whose name is no string. */
+function drawnAll(drawing) {
+  const layouts = Array.isArray(drawing?.layouts) ? drawing.layouts : [];
+  return [
+    drawn(drawing),
+    ...layouts.map((layout) =>
+      typeof layout?.name === "string" ? drawn(drawing, { layout: layout.name }) : null,
+    ),
+  ];
+}
+
 function refusal(run) {
   try {
     run();
@@ -76,17 +100,17 @@ function answer(drawing) {
 }
 
 const all = [];
+const shown = [];
 for (const { drawing, path, value, smallest, whole } of cases()) {
   const text = written(value);
   const last = path.at(-1);
   // JSON has no list with an item left out.
   if (text === undefined || (text === "+" && typeof last !== "string")) continue;
-  const run = (from, at) => [
-    drawings.add(from),
-    at,
-    values.add(text),
-    answer(put(from, at, text)),
-  ];
+  const run = (from, at) => {
+    const changed = put(from, at, text);
+    shown.push(drawnAll(changed));
+    return [drawings.add(from), at, values.add(text), answer(changed)];
+  };
   all.push(run(smallest.drawing, smallest.path));
   if (whole) all.push(run(drawing, path));
 }
@@ -100,5 +124,8 @@ archive("library/sweep", [
     answers: answers.list,
     cases: all,
   })],
+]);
+archive("library/sweep-pictures", [
+  ["pictures.json", JSON.stringify({ pictures: pictures.list, cases: shown })],
 ]);
 console.log(all.length, drawings.list.length, values.list.length, reports.list.length, answers.list.length);

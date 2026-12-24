@@ -69,6 +69,7 @@ priv fn scene_table_spaces(root: std.json.DocNode, mut p: CadPlan, recovered: bo
     }
     if !needed { return [] }
     let scratch = scene_scratch()
+    scratch.collect = true
     cad_write_linetypes(mut scratch,root,mut p)?
     let layers = try cad_write_layers(mut scratch,root,mut p)
     if !recovered { layers? }
@@ -88,18 +89,59 @@ priv fn scene_table_spaces(root: std.json.DocNode, mut p: CadPlan, recovered: bo
     blocks
 }
 
+@derive(Copy, std.Eq)
+priv enum SceneGrid { Drawn, Empty, Refused }
+
+// What is drawn of a table. One the rules refuse draws nothing, and one they
+// refuse in its style alone draws a table with nothing in it.
+priv fn scene_grid(e: std.json.DocNode, style: std.json.DocNode) -> SceneGrid {
+    let at = cad_field(e,"at")
+    if !at.is_array() || at.len() != 2 || !scene_number_field(at.at(0)) || !scene_number_field(at.at(1)) { return .Refused }
+    if e.get("rotation") is .Some(turn) && !scene_number_field(.Some(turn)) { return .Refused }
+    let log = LintLog { diagnostics: [] }
+    let index = lint_bare_index()
+    let height = lint_num(style,"textHeight",0.0)
+    let vertical = lint_num(style,"verticalMargin",height/3.0)
+    let least = LintGridStyle { vertical,title: scene_grid_row(style,"title",height,vertical),
+        header: scene_grid_row(style,"header",height,vertical),data: scene_grid_row(style,"data",height,vertical) }
+    let columns = cad_field(e,"columns")
+    let fit = LintGridFit { style: least,drawn: true }
+    let name = cad_str(style,"name")
+    let sound = rule_name_problem(name,rule_name(name,mut log),RULE_TABLE_NAME,false).is_empty() &&
+        author_key(name) != "standard" && lint_grid_style_issue(style,mut log,true).is_empty()
+    if sound && lint_grid_problem(e,columns,least,index,mut fit,mut log).is_empty() { return .Drawn }
+    let bare = LintGridFit { style: LintGridStyle {},drawn: true }
+    if lint_grid_problem(e,columns,LintGridStyle {},index,mut bare,mut log).is_empty() { .Empty } else { .Refused }
+}
+
+priv fn scene_grid_row(style: std.json.DocNode, kind: str, height: f64, vertical: f64) -> f64 {
+    (4.0/3.0)*lint_num(cad_field(style,kind),"textHeight",height)+2.0*vertical
+}
+
 priv fn scene_table(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_root: std.json.DocNode, lines: Scene, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, blocks: [CadSpace], m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: SceneTag, mut inserts: Vec<SceneSymbol>, mut box: GeoBox) fails { DrawingError } {
     let name = cad_str(e,"style")
-    let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else { fail drawing_error("Unknown SVG table style $name") }
-    let style = cursor.next(cad_field(root,"tableStyles")) ?? root
+    let state = SceneGrid.Refused
+    let style = root
+    if p.table_styles.get_cloned(author_key(name)) is .Some(cursor) {
+        style = cursor.next(cad_field(root,"tableStyles")) ?? root
+        state = scene_grid(e,style)
+    }
+    if state != .Drawn {
+        if l.measure { return }
+        if state == .Refused { scene_empty(mut out,mark); return }
+        out.push_bytes(b"<g ")
+        scene_put_tag(mut out,mark)
+        out.push_str(" data-table=\"\">\n${l.indent}  \n${l.indent}</g>")
+        return
+    }
     let symbols: std.BTreeMap<u64,GeoBox> = std.BTreeMap.new()
     let budget: u64 = 2000000
     let g = cad_grid_shape(e,style,p,"","",blocks,mut symbols,mut budget,!l.measure)?
     let own = CadMatrix { a: g.dir.x, b: g.dir.y, c: -g.dir.y, d: g.dir.x, x: g.at.x, y: g.at.y }
     let placed = scene_compose(m,own)
     let rect = GeoBox { low: GeoPoint { x: 0.0, y: g.top[g.rows.len()] }, high: GeoPoint { x: g.left[g.cols.len()], y: 0.0 } }
-    scene_corners(own,rect,mut box)?
+    scene_corners(own,rect,mut box)
     let group = SceneGroup {}
     if !l.measure {
         out.push_bytes(b"<g ")
@@ -135,15 +177,14 @@ priv fn scene_table(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_root: s
                 if sy > 0.0 { fit = fit.min((top-bottom-2.0*g.vm)/sy) }
                 scale = if sx == 0.0 && sy == 0.0 { 1.0 } else { fit }
             }
-            cad_positive(scale,"fitted table block scale")?
             let lo = GeoPoint { x: cell.ink.low.x*scale,y: cell.ink.low.y*scale }
             let hi = GeoPoint { x: cell.ink.high.x*scale,y: cell.ink.high.y*scale }
             x -= match cell.note.align { 0 => lo.x, 2 => hi.x, _ => (lo.x+hi.x)/2.0 }
             y -= match cell.note.down { 0 => hi.y, 2 => lo.y, _ => (lo.y+hi.y)/2.0 }
             let rect = GeoBox { low: GeoPoint { x: x+lo.x,y: y+lo.y },high: GeoPoint { x: x+hi.x,y: y+hi.y } }
-            scene_corners(own,rect,mut box)?
+            if id < p.blocks.len() && !p.blocks[id].xref { scene_corners(own,rect,mut box) }
             let origin = cad_map(own,GeoPoint { x,y })
-            inserts.push(SceneSymbol { id, origin, scale, angle: g.angle })
+            inserts.push(SceneSymbol { id, lost: cell.lost.clone(), origin, scale, angle: g.angle })
             continue
         }
         let at = cad_map(own,GeoPoint { x,y })

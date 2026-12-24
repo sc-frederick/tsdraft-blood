@@ -2,13 +2,16 @@
 // toSVG and toDXF say of each with what tsdraft 0.9.1 said. reference/capture/sweep.mjs records it.
 namespace tsdraft
 
-/// `less` counts the lines Blood leaves out of a report on purpose. See `sweep_known`. `pictures` has a
-/// line for each picture of a drawing lint refuses that TypeScript draws and Blood doesn't, or the other
-/// way round, or that each refuses in its own words. `views` counts the lint answers where only one says
-/// that a viewport shows none of the drawing, and `infinite` those on 1e999 that otherwise differ.
-/// `slowest` is the call of its `calls` that took longest, in nanoseconds.
+/// `less` counts the lines Blood leaves out of a report on purpose. See `sweep_known`. `refused` counts
+/// the drawings with an error that npm draws, and `unlike` those of them that Blood draws in another
+/// way. `pictures` has a line for each picture of a drawing lint refuses that TypeScript draws and
+/// Blood doesn't, or the other way round, or that each refuses in its own words. `views` counts the lint
+/// answers where only one says that a viewport shows none of the drawing, and `infinite` those on 1e999
+/// that otherwise differ. `slowest` is the call of its `calls` that took longest, in nanoseconds.
 pub struct SweepReport {
     pub cases: u64 = 0
+    pub refused: u64 = 0
+    pub unlike: u64 = 0
     pub less: u64 = 0
     pub wrong: Vec<str> = []
     pub pictures: Vec<str> = []
@@ -95,10 +98,26 @@ priv fn sweep_lint(doc: std.json.Doc, standard: str, version: str) -> str {
     sweep_lines(lines)
 }
 
-priv fn sweep_svg(text: str, layout: Option<str>) -> str {
+// Why there is no picture, or nothing and the start of the picture's SHA-256.
+priv fn sweep_svg(text: str, layout: Option<str>) -> (str,str) {
     let options = if layout is .Some(name) { "{\"layout\":${std.json.encode(name)}}" } else { "{}" }
-    let node = std.json.Doc.parse(options) ?? return "no options"
-    match (try live_svg_model(text,"","",node.root())) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    let node = std.json.Doc.parse(options) ?? return ("no options","")
+    match (try live_svg_model(text,"","",node.root())) {
+        .Ok(svg) => ("",std.enc.hex_str_in(std.crypto.sha256(svg),.Lower)[0..16].clone()),
+        .Err(e) => (e.message.clone(),""),
+    }
+}
+
+// The cases whose picture differs, as reference/SWEEP-PICTURES.md lists them.
+priv fn sweep_listed() -> std.Set<u64> needs { std.sys.Fs } fails { reference.Failure } {
+    let page = std.text.from_utf8(std.sys.Fs.read("reference/SWEEP-PICTURES.md") ?? []) ?? ""
+    if page.is_empty() { fail .Missing { why:"No reference/SWEEP-PICTURES.md" } }
+    let out: std.Set<u64> = std.Set.new()
+    for line in page.split("\n") {
+        if !line.starts_with("- ") { continue }
+        for word in line.split(" ") { let n = std.num.parse_u64(word) ?? 0; if n > 0 { let _ = out.insert(n) } }
+    }
+    move out
 }
 
 priv fn sweep_dxf(doc: std.json.Doc, text: str) -> str {
@@ -108,6 +127,13 @@ priv fn sweep_dxf(doc: std.json.Doc, text: str) -> str {
 }
 
 priv fn sweep_text(n: std.json.DocNode, i: u64) -> str { (n.at(i) ?? return "").as_str() ?? "" }
+
+// What the reference drew: the digest of the picture at that place of a case's list, "" where it
+// drew none.
+priv fn sweep_wanted(pictures: std.json.DocNode, drew: std.json.DocNode, at: u64) -> str {
+    let place = drew.at(at) ?? return ""
+    sweep_text(pictures,place.as_u64() ?? return "")
+}
 
 priv struct Sweep { priv report: SweepReport = SweepReport {}, priv start: u64 = 0, priv where: str = "" }
 
@@ -150,11 +176,18 @@ pub fn shape_sweep(share: u64, of: u64, only: str = "") -> SweepReport needs { s
         reports.push(sweep_lines(lines))
     }
     let s = Sweep {}
+    let kept = reference.part_text(reference.archive("library/sweep-pictures")?,"pictures.json")?
+    let shown = std.json.Doc.parse(kept) ?? fail .Missing { why:"Damaged pictures of the sweep" }
+    let pictures = cad_field(shown.root(),"pictures")
+    let drawn = cad_field(shown.root(),"cases")
+    let drawns = drawn.elems()
+    let listed = sweep_listed()?
     let cases = cad_field(root,"cases")
     let it = cases.elems()
     let count: u64 = 0
     while it.next(cases) is .Some(one) {
         count += 1
+        let drew = drawns.next(drawn) ?? fail .Missing { why:"The sweep has more cases than pictures" }
         if if only.is_empty() { (count-1)%of != share-1 } else { !",$only,".contains(",$count,") } { continue }
         let drawing = drawings.at((one.at(0) ?? one).as_u64() ?? 0) ?? continue
         let path = one.at(1) ?? continue
@@ -185,10 +218,14 @@ pub fn shape_sweep(share: u64, of: u64, only: str = "") -> SweepReport needs { s
             }
             sweep_same(mut s,how,want,got)
         }
-        // toSVG takes a drawing lint refuses. Whether it draws one is counted apart.
+        // toSVG takes a drawing lint refuses. How it fails at one is counted apart, and what it draws
+        // is compared.
         let refused = !sweep_text(answer,7).is_empty()
-        let picture = sweep_svg(given,.None)
-        sweep_picture(mut s,refused,"toSVG",sweep_text(answer,5),picture)
+        let differs = ""
+        let (failed,picture) = sweep_svg(given,.None)
+        sweep_picture(mut s,refused,"toSVG",sweep_text(answer,5),failed)
+        let model = sweep_wanted(pictures,drew,0)
+        if !model.is_empty() && model != picture { differs.push(" model ${if failed.is_empty() { picture } else { failed }}") }
         let layouts = cad_field(changed.root(),"layouts")
         let sheets = answer.at(6) ?? answer
         let i: u64 = 0
@@ -196,11 +233,20 @@ pub fn shape_sweep(share: u64, of: u64, only: str = "") -> SweepReport needs { s
             let wanted = sheets.at(i) ?? answer
             if wanted.as_str() is .Some(want) {
                 let name = lint_str(layouts.at(i) ?? layouts,"name")
-                let sheet = sweep_svg(given,.Some(name.clone()))
-                sweep_picture(mut s,refused,"toSVG of the layout $name",want,sheet)
+                let (no,sheet) = sweep_svg(given,.Some(name.clone()))
+                sweep_picture(mut s,refused,"toSVG of the layout $name",want,no)
+                let there = sweep_wanted(pictures,drew,i+1)
+                if !there.is_empty() && there != sheet { differs.push(" layout $name ${if no.is_empty() { sheet } else { no }}") }
             }
             i += 1
         }
+        if refused && !model.is_empty() {
+            s.report.refused += 1
+            if !differs.is_empty() { s.report.unlike += 1 }
+        }
+        let known = refused && listed.contains(count)
+        if !differs.is_empty() && !known { s.report.wrong.push("${s.where} is drawn in another way:$differs") }
+        if differs.is_empty() && known { s.report.wrong.push("${s.where} is drawn the same, so take it out of reference/SWEEP-PICTURES.md") }
         let written = sweep_dxf(changed,given)
         sweep_same(mut s,"toDXF",if value == "1e999" && !written.is_empty() { written.clone() } else { sweep_text(answer,7) },written)
     }
