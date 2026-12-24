@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-269 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+263 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -42,15 +42,6 @@ A module is now a Blood file, so `--check` and the refusal of a JSON or DWG file
 The command reads at most 16 MiB of a file and says so. readDWG has no such limit:
 
 - `import-dwg` 314
-
-A key given twice in the edit's JSON is refused. JSON.parse keeps the last:
-
-- `rewrite-scope` 18
-
-The command reads the file itself, so it says that the edit could not be made and then gives readDWG's text:
-
-- `rewrite-dwg` 18
-- `rewrite-scope` 96 97 98 100
 
 ## Changes that match TypeScript
 
