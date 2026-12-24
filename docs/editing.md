@@ -1534,13 +1534,18 @@ models and sheets.
 - Unless reached through a link, the writer removes unreferenced pictures and recorded pictures of
   layouts that no longer change.
 
-**Exit status.** Expect 0 when every copy was written and 2 otherwise. Without a PNG renderer,
-nothing is written.
+**Several edits in one job.** Each copy is written or refused by itself, so read `written` and
+`reason` for each file. One refused edit doesn't stop the others.
+
+**Exit status.** Expect 0 when every copy was written and 2 otherwise.
 
 ### Writing into the firm's file: `--in-place`
 
 **This replaces the originals and overwrites older backups.** Each source moves to a sibling
-`<name>.bak`. A job writes every file or none.
+`<name>.bak`.
+
+Only here does a job write every file or none: if one edit is refused, the others are held back, and
+the `reason` of each names the file that stopped it.
 
 | `refusedBy`          | What to check                                                                                                                          |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1548,7 +1553,7 @@ nothing is written.
 | `path`               | Check links, multiple names for one file, read-only sources and unwritable folders. Check for a non-file or job file at a backup path. |
 | `path` for two edits | Avoid shared sources or backups. `PLAN.dwg` and `PLAN.dxf` would both need `PLAN.bak`.                                                 |
 | `sha256`             | The source changed. Plan a fresh edit against the current bytes.                                                                       |
-| `job`                | Another file failed or was refused. No source should change.                                                                           |
+| `job`                | The file that `reason` names was refused. No source changed.                                                                           |
 
 The writer tests temporary files beside each source. After all five checks pass, it rechecks locks
 and hashes.

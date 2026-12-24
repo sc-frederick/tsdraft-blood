@@ -102,7 +102,7 @@ npm could not write a paragraph of over 64 slants as DWG. Blood can, and the tex
 The 186 runs in the `npm-*` files are commands that npm's tests in `cli/test` ran. npm 0.9.1 was
 recorded first, with each drawing or edit file saved as JSON. The saved output is Blood's, compared
 with that recording file by file. All 170 SVG, 60 DXF and DWG files and 8 backups are the same byte for
-byte, except in `npm-render` 59 and `npm-write` 10 below. PDFs differ in how they are compressed.
+byte, except in `npm-render` 59 below. PDFs differ in how they are compressed.
 
 In 126 runs the JSON report has the same values too. These 60 differ:
 
@@ -121,8 +121,7 @@ In 126 runs the JSON report has the same values too. These 60 differ:
   under `checks`: `cli-write` 55 75.
 - A refused write gives the reason without npm's "The copy could not be written: ", and doesn't list the
   checks it never ran: `npm-write` 2 3 9 10 14 15, `npm-write-in-place` 1 4, `npm-write-sheets` 10 12 14
-  22 30 42 44 45 46. In `npm-write` 10 one refused file stops the whole job, so its other copy isn't
-  written.
+  22 30 42 44 45 46.
 - An output folder that is a link is named by the folder it leads to: `npm-write-sheets` 39 40.
 - A bad `$HANDSEED` stops the edit's named sheets, with a warning: `npm-fields` 2.
 
@@ -248,3 +247,5 @@ does:
 - Runs `cli-write` 22 46 66 86: A file that holds more than a read keeps is no longer refused. These ask to verify a read that was altered to say so, which the check of the read against the file now refuses
 - Runs `cli-write` 119: A file that holds more than a read keeps and has no sheets is read as it is. npm's sheet check reads it the same way and finds nothing to prove
 - Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps
+- Runs `npm-write` 10: Each edit is judged by itself without --in-place, as in `writeEdits` of TypeScript 0.9.1: the copy that passes is written and the refused one has its own reason. Copies compared with npm's, byte for byte
+- Runs `npm-write-in-place` 1: The edit held back names the one that was refused, as npm 0.9.1 does
