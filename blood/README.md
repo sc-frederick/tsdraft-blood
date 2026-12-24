@@ -74,6 +74,41 @@ node blood/fallbacks.mjs lower <run id>
 To count here instead, build Wasm and run `pnpm build:lib`, then run
 `node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.
 
+### Speed limits
+
+CI times our package and the published `tsdraft@0.9.2` on the permit set, taking
+turns in one process, and divides each time of ours by the one beside it. A job
+fails when the median of 15 rounds is over its limit in
+[speed-limits.json](speed-limits.json), and again in a new process. Only the
+ratio counts, so the machine's own speed doesn't matter. The same code has
+measured within 5% from run to run in a sandbox.
+
+Each limit is about 1.3 times the ratio when it was set. It catches a job that
+gets clearly slower, such as the builder going back through Blood, and not a
+few percent. For those, compare the ratios in the logs of two runs. `toSVG`,
+`lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured but have no
+limit yet.
+
+A change that makes a job faster should lower its limit in the same PR, or the
+gain can be lost without anyone noticing. This takes the result of that PR's
+run, and only ever lowers a limit:
+
+```sh
+node blood/speed.mjs tighten <run id>
+```
+
+To hold a job tighter than that, or to give one its first limit, edit the file.
+Leave at least 15% over the highest ratio you see in three runs. Raising a
+limit is an edit too, so the PR has to say why.
+
+Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
+for the lint, PDF and DWG, so work shared between them shows there.
+
+To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
+It takes about three minutes and needs a machine that is otherwise idle.
+[speed.mjs](speed.mjs) prepares the packages and
+[speed-run.mjs](speed-run.mjs) times them.
+
 ## Author a drawing in Blood
 
 The [builder](builder.blood) writes the same format-0 JSON that `fromJSON`
