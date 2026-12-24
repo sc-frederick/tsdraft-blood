@@ -171,7 +171,7 @@ async function exercise(format, editor, bytes) {
       stale +
       " the edit was planned on: it changed after the edit was planned",
   );
-  reject({ ...action, only: {} }, /only must name/);
+  reject({ ...action, only: {} }, /`only` names no layout and no area/);
   reject({ ...action, only: { areas: [[[1], [2, 3]]] } }, /malformed/);
   reject({ ...action, only: { layouts: ["missing"] } }, /layout/);
   reject({ ...action, sheets: ["must-not-open.dxf"] }, /external sheet/);
