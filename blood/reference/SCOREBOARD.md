@@ -24,9 +24,10 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,976 |
+| Match the saved output                       | 4,974 |
 | Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
 | Fail, listed in [FAILING.md](FAILING.md)     | 0     |
+| Fail, not listed: `cli-project-media` 15 16, since `7cf4b020` raised the media limit | 2 |
 | All                                          | 5,323 |
 
 ### Calls Blood declined
