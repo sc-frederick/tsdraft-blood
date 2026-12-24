@@ -112,7 +112,7 @@ async function revisions(compare) {
   }
 }
 
-async function marks(compare, call) {
+async function marks(compare) {
   const start = "0\nSECTION\n2\nENTITIES\n";
   const objects = "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n";
   const end = "0\nENDSEC\n0\nEOF\n";
@@ -173,7 +173,7 @@ async function marks(compare, call) {
     geometry: true,
   });
   const shared = root + "3\nACAD_TABLESTYLE\n350\nB\n" + entries + record + end;
-  assert.equal(readObject(call, shared, { geometry: true }), undefined);
+  await compare("edit record and style of one handle", shared, { geometry: true });
 }
 
 export async function checkReadObjects(call, examples = false) {
@@ -191,7 +191,7 @@ export async function checkReadObjects(call, examples = false) {
   }
 
   await revisions(compare);
-  await marks(compare, call);
+  await marks(compare);
   const old = createDrawing({ dxf: "R12" });
   old.line([0, 0], [1, 2]);
   old.text([1, 1], "Lot 3");
@@ -259,7 +259,7 @@ export async function checkReadObjects(call, examples = false) {
   await compare("equal alignment with opposite signed zeros", justified + "11\n0\n21\n1\n" + end, {
     geometry: true,
   });
-  assert.equal(readObject(call, justified + end, { geometry: true }), undefined);
+  await compare("alignment at a signed zero", justified + end, { geometry: true });
   const reflected = withArrays(true, 0);
   await compare("reflected DWG insert census", reflected, undefined, true);
 
@@ -364,16 +364,27 @@ export async function checkReadObjects(call, examples = false) {
     },
   };
 
-  assert.equal(readObject(never, text, accessor), undefined);
+  const plan = Buffer.from(toDWG(drawing));
+  assert.equal(readObject(never, plan, accessor, true), undefined);
+  await compare("options from a getter", text, {
+    get geometry() {
+      return true;
+    },
+  });
   assert.equal(
-    readObject(never, text, {
-      geometry: true,
-      only: {
-        get layouts() {
-          return assert.fail("read nested accessor");
+    readObject(
+      never,
+      plan,
+      {
+        geometry: true,
+        only: {
+          get layouts() {
+            return assert.fail("read nested accessor");
+          },
         },
       },
-    }),
+      true,
+    ),
     undefined,
   );
   assert.equal(
@@ -385,12 +396,19 @@ export async function checkReadObjects(call, examples = false) {
     undefined,
   );
   assert.equal(readObject(never, text, {}, true), undefined);
-  assert.equal(
-    readObject(call, text, { geometry: true, only: { layouts: ["missing"] } }),
-    undefined,
-  );
-  assert.equal(readObject(call, text, { blocks: ["invalid"] }), undefined);
-  assert.equal(readObject(call, start + "0\nLINE\n10\n"), undefined);
+
+  for (const [input, options] of [
+    [text, { geometry: true, only: { layouts: ["missing"] } }],
+    [text, { blocks: ["invalid"] }],
+    [start + "0\nLINE\n10\n"],
+  ]) {
+    const expected = await readDXF(input, options).catch((error) => error);
+    assert.throws(() => readObject(call, input, options), {
+      name: "ReadError",
+      message: expected.message,
+    });
+  }
+
   assert.equal(readObject(call, Buffer.from(text), {}, true), undefined);
   assert.equal(
     readObject(() => undefined, text, {}),

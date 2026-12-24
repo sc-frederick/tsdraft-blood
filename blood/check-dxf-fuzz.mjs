@@ -1,0 +1,347 @@
+// Read broken DXF files with Blood and with TypeScript, and expect the same
+// read or the same error. Blood must answer every one of them itself.
+//
+//   node --experimental-ffi check-dxf-fuzz.mjs                  20 s of each backend
+//   node --experimental-ffi check-dxf-fuzz.mjs --seed 7 --seconds 300 --backend native
+//   node --experimental-ffi check-dxf-fuzz.mjs --again DIR      files an earlier run kept
+//
+// A file that differs is kept in --keep DIR with its options, the smallest of each kind.
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { deserialize, serialize } from "node:v8";
+import { isObjectOrArray } from "../src/guards.ts";
+import { fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
+import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
+import { cadFixtures } from "./check-cad-dxf.mjs";
+import { createEngine } from "./engine.mjs";
+import { nativeEngine } from "./native.mjs";
+import { wasmEngine } from "./wasm.mjs";
+
+const latin1 = (bytes) => Buffer.from(bytes).toString("latin1");
+
+// Values and codes a reader treats in some special way.
+const values = (
+  "|\u0020|0|1|2|3|4|5|7|8|16|64|128|-1|1.5|0x10|1e300|-1e308|nan|9999999999|00| 1F|AB|{|}|" +
+  "*Paper_Space|*Model_Space|*D1|A^ B\\U+00E9|\\U+D800|ACVALUE_END|" +
+  "x".repeat(2050)
+).split("|");
+
+const codes = (
+  "0 1 2 3 5 6 7 8 10 11 12 13 14 20 21 30 31 40 41 42 43 44 45 46 48 49 50 51 53 60 62 66 67 69 " +
+  "70 71 72 73 74 75 76 77 78 79 90 91 92 93 94 95 96 97 100 101 102 105 140 170 171 172 173 174 " +
+  "210 220 230 280 281 290 300 301 302 303 304 305 310 330 340 341 342 343 350 360 370 420 430 " +
+  "440 450 452 460 461 462 470 1000 1001 1002 1005 1040 1070"
+).split(" ");
+
+/** Breaks one group or record in place, so that the rest of the file still means something. */
+function bend(bytes, next) {
+  const lines = latin1(bytes).split("\n");
+  const pairs = [];
+
+  for (let i = 0; i + 1 < lines.length; i += 2) pairs.push([lines[i], lines[i + 1]]);
+  const pick = (list) => list[Math.floor(next() * list.length)];
+  const starts = () => pairs.flatMap((p, i) => (p[0].trim() === "0" ? [i] : []));
+  const heads = starts();
+  const section = next() < 0.7 ? pick(["ENTITIES", "BLOCKS", "OBJECTS"]) : undefined;
+  const from = section ? pairs.findIndex((p) => p[1].trim() === section) : 0;
+  const at = pick(heads.filter((i) => i >= from)) ?? 0;
+  const end = heads.find((i) => i > at) ?? pairs.length;
+  const i = Math.min(pairs.length - 1, at + Math.floor(next() * (end - at)));
+  const record = () => pairs.slice(at, end).map((p) => [...p]);
+
+  switch (Math.floor(next() * 12)) {
+    case 0:
+      pairs.splice(i, 1);
+      break;
+    case 1:
+      pairs.splice(i, 0, [...pairs[i]]);
+      break;
+    case 2:
+      pairs[i] = [pick(codes), pairs[i][1]];
+      break;
+    case 3:
+      pairs.splice(i, 0, [pick(codes), pick(values)]);
+      break;
+    case 4:
+      [pairs[i], pairs[Math.min(pairs.length - 1, i + 1)]] = [
+        pairs[Math.min(pairs.length - 1, i + 1)],
+        pairs[i],
+      ];
+      break;
+    case 5:
+      pairs.splice(at, end - at);
+      break;
+    case 6:
+      pairs.splice(end, 0, ...record());
+      break;
+    case 7: {
+      const moved = pairs.splice(at, end - at);
+      pairs.splice(pick(starts()) ?? 0, 0, ...moved);
+      break;
+    }
+
+    case 8:
+      pairs[i] = [pairs[i][0], pick(pairs.filter((p) => p[0].trim() === pairs[i][0].trim()))[1]];
+      break;
+    default:
+      pairs[i] = [pairs[i][0], pick(values)];
+  }
+
+  return new Uint8Array(Buffer.from(pairs.map((p) => p.join("\n")).join("\n") + "\n", "latin1"));
+}
+
+/** Options that mostly name what the file has. */
+function optionsFor(bytes, next) {
+  const text = latin1(bytes);
+  const below = (n) => Math.floor(next() * n);
+  const pick = (list) => list[below(list.length)];
+  const handles = [...text.matchAll(/\n *330\r?\n([0-9A-F]+)/g)].map((m) => m[1]);
+
+  const layouts = [...text.matchAll(/AcDbLayout\r?\n *1\r?\n([^\r\n]*)/g)].map((m) =>
+    Buffer.from(m[1], "latin1").toString(),
+  );
+
+  const names = layouts.length > 0 ? layouts : ["Layout1"];
+  const options = { geometry: next() < 0.8 };
+
+  if (next() < 0.3) options.fieldText = next() < 0.5;
+
+  if (next() < 0.2) options.olePictures = true;
+
+  if (next() < 0.2) options.oleObjects = true;
+
+  if (next() < 0.3 && handles.length > 0)
+    options.blocks = Array.from({ length: below(4) }, () => (below(9) ? pick(handles) : "zz"));
+
+  if (next() < 0.2) return options;
+  options.only = {};
+
+  if (next() < 0.7)
+    options.only.layouts = Array.from({ length: 1 + below(2) }, () =>
+      below(12) ? pick(names) : pick(["nope\u2028\u0007", "\ud800", "Model", 5, null]),
+    );
+
+  if (next() < 0.5)
+    options.only.areas = Array.from({ length: 1 + below(2) }, () => {
+      const [x, y] = [next() * 60 - 10, next() * 60 - 10];
+
+      return below(12)
+        ? [
+            [x, y],
+            [x + next() * 20, below(9) ? y + next() * 20 : -0],
+          ]
+        : pick([
+            [[x], 3],
+            [[x, y]],
+            null,
+            [
+              [x, Number.NaN],
+              [x, y],
+            ],
+          ]);
+    });
+
+  if (below(30) === 0)
+    options.only = pick([3, null, [], { layouts: 4 }, { layouts: [], areas: [] }]);
+
+  return options;
+}
+
+/** Where two reads first differ, or nothing. Shared points must be shared in both. */
+function difference(expected, actual) {
+  const pairs = new Map();
+  const back = new Map();
+
+  function visit(a, b, path) {
+    if (Object.is(a, b)) return;
+
+    if (!isObjectOrArray(a) || !isObjectOrArray(b) || Array.isArray(a) !== Array.isArray(b))
+      return `${path}: want ${show(a)}, got ${show(b)}`;
+
+    if (pairs.has(a) || back.has(b))
+      return pairs.get(a) === b ? undefined : `${path}: shared with another field in one read only`;
+    pairs.set(a, b);
+    back.set(b, a);
+
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return `${path}: prototype`;
+    const keys = Object.keys(a);
+
+    if (keys.length !== Object.keys(b).length || !keys.every((key) => Object.hasOwn(b, key)))
+      return `${path}: want keys ${keys}, got ${Object.keys(b)}`;
+
+    for (const key of keys) {
+      const found = visit(a[key], b[key], `${path}.${Array.isArray(a) ? "#" : key}`);
+
+      if (found) return found;
+    }
+  }
+
+  return visit(expected, actual, "read");
+}
+
+const show = (value) =>
+  (Object.is(value, -0) ? "-0" : (JSON.stringify(value) ?? String(value))).slice(0, 80);
+
+/**
+ * A file in pieces, noting how many were asked for and whether the end was told. A size below 0
+ * gives each piece in the same buffer, as a reader of a socket may.
+ */
+async function* pieces(bytes, size, seen) {
+  const step = Math.abs(size);
+  const buffer = size < 0 && new Uint8Array(step);
+
+  try {
+    for (let at = 0; at < bytes.length; at += step) {
+      seen.push(at);
+      const piece = bytes.subarray(at, at + step);
+
+      if (buffer) buffer.set(piece);
+      yield buffer ? buffer.subarray(0, piece.length) : piece;
+    }
+  } finally {
+    seen.push("closed");
+  }
+}
+
+/** The file whole where `form` is 0, as a string where it is 1, or in pieces of `form` bytes. */
+function inputOf(bytes, form, seen) {
+  if (form === 0) return bytes;
+
+  return form === 1 ? new TextDecoder().decode(bytes) : pieces(bytes, form, seen);
+}
+
+async function outcome(read, bytes, options, form) {
+  const seen = [];
+  const input = inputOf(bytes, form, seen);
+
+  try {
+    return { read: await read(input, options), seen };
+  } catch (error) {
+    if (!(error instanceof ReadError)) throw error;
+
+    return { error: error.message, seen };
+  }
+}
+
+async function compare(read, bytes, options, form) {
+  const want = await outcome(readDXF, bytes, options, form);
+  const got = await outcome(read, bytes, options, form);
+
+  if (want.error !== got.error)
+    return { want, difference: `want ${want.error ?? "a read"}, got ${got.error ?? "a read"}` };
+
+  // A stream asks for no piece past the one that shows a file no read takes.
+  if (want.seen.join() !== got.seen.join())
+    return { want, difference: `want ${want.seen.length} pieces, got ${got.seen.length}` };
+
+  return { want, difference: want.read && difference(want.read, got.read) };
+}
+
+const { values: given } = parseArgs({
+  options: {
+    seed: { type: "string", default: "1" },
+    seconds: { type: "string", default: "20" },
+    backend: { type: "string", default: "both" },
+    keep: { type: "string" },
+    again: { type: "string" },
+  },
+});
+
+function engineOf(call) {
+  return createEngine((name, ...args) => {
+    const result = call(name, ...args);
+
+    if (name.startsWith("tsdraft_import_dxf") && !result) throw new Error("Blood declined a DXF");
+
+    return result;
+  });
+}
+
+const engines = [];
+
+if (given.backend !== "wasm") engines.push(["native", nativeEngine(engineOf)]);
+
+if (given.backend !== "native") {
+  const wasm = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
+  engines.push(["Wasm", await wasmEngine(wasm, engineOf)]);
+}
+
+const kept = new Map();
+
+function keep(found, bytes, options, form) {
+  const kind = found.replace(/[0-9a-f]{64}/g, "digest").replace(/\d+/g, "#");
+  const held = kept.get(kind);
+  kept.set(kind, {
+    count: (held?.count ?? 0) + 1,
+    ...(held && held.bytes.length <= bytes.length ? held : { found, bytes, options, form }),
+    ...(held && { count: held.count + 1 }),
+  });
+}
+
+if (given.again) {
+  for (const name of readdirSync(given.again).filter((n) => n.endsWith(".dxf"))) {
+    const bytes = new Uint8Array(readFileSync(join(given.again, name)));
+    const notes = join(given.again, name.replace(/dxf$/, "options"));
+
+    const { options, form = 0 } = existsSync(notes)
+      ? deserialize(readFileSync(notes))
+      : { options: { geometry: true } };
+
+    for (const [backend, engine] of engines) {
+      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+      console.log(`${backend} ${name}: ${found ?? "same"}`);
+
+      if (found) keep(found, bytes, options, form);
+    }
+  }
+} else {
+  // The writer's fixtures have what the seeds lack, such as gradients.
+  const written = cadFixtures.map(([, json]) => Buffer.from(toDXF(fromJSON(json))));
+  const files = [...seedFiles(), ...written];
+  // A string and a stream of one-byte pieces of a large file take most of the time.
+  const small = files.filter((f) => f.length < 100_000);
+
+  for (const [backend, engine] of engines) {
+    const next = random(Number(given.seed));
+    const end = performance.now() + 1000 * Number(given.seconds);
+    const count = { reads: 0, errors: 0 };
+
+    while (performance.now() < end) {
+      const list = next() < 0.8 ? small : files;
+      let bytes = list[Math.floor(next() * list.length)];
+
+      if (next() < 0.2) {
+        for (let i = Math.floor(next() * 4); i > 0; i--) bytes = mutate(bytes, next);
+      } else for (let i = 1 + Math.floor(next() * 6); i > 0; i--) bytes = bend(bytes, next);
+      const options = next() < 0.6 ? { geometry: next() < 0.6 } : optionsFor(bytes, next);
+      const coin = next();
+      const size = (coin < 0.8 ? -1 : 1) * (2 + Math.floor(next() ** 3 * 40_000));
+      const form = coin < 0.6 ? 0 : coin < 0.7 ? 1 : size;
+      const { want, difference: found } = await compare(engine.readDXF, bytes, options, form);
+      count[want.error === undefined ? "reads" : "errors"]++;
+
+      if (found) keep(found, bytes, options, form);
+    }
+
+    const total = count.reads + count.errors;
+    console.log(`${backend}: ${total} broken files, ${count.errors} of them no read takes`);
+    assert.ok(count.reads > 0 && count.errors > 0);
+  }
+}
+
+const list = [...kept].toSorted((a, b) => b[1].count - a[1].count);
+
+for (const [i, [, { count, found, bytes, options, form }]] of list.entries()) {
+  console.log(`${count} × ${found}`);
+
+  if (!given.keep) continue;
+  mkdirSync(given.keep, { recursive: true });
+  const name = join(given.keep, `${given.seed}-${i}-${found.replace(/[^\w]+/g, "-").slice(0, 60)}`);
+  writeFileSync(name + ".dxf", bytes);
+  // JSON would lose a -0, a NaN and an undefined.
+  writeFileSync(name + ".options", serialize({ options, form }));
+}
+
+assert.equal(list.length, 0, `seed ${given.seed}: Blood and TypeScript differ`);

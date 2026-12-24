@@ -129,6 +129,7 @@ const checks = [
   { run: "check-import-dxf-options.mjs dist/tsdraft-blood --examples" },
   { run: "check-import-dxf-codepages.mjs" },
   { run: "check-import-dxf-parity.mjs dist/tsdraft-blood dist/tsdraft.wasm" },
+  { run: "--experimental-ffi check-dxf-fuzz.mjs" },
   { run: "check-import-dwg.mjs dist/tsdraft-blood" },
   { run: "check-import-dwg-legacy.mjs dist/tsdraft-blood" },
   { run: "check-import-modeler.mjs dist/tsdraft-blood" },
