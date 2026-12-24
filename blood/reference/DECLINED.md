@@ -303,21 +303,21 @@ None is left among the calls. These were found and fixed:
 
 ## Drawings that lint refuses
 
-This is an open difference. The declined calls hold 1,752 different drawings with a fault, and both commands
-drew them with `render`. Both refuse them with the same exit code but for the 7 below, but the picture beside the
-messages isn't always the same. Of the first 1,611, with Blood at commit `35b38aea`:
+The declined calls hold 1,752 different drawings with a fault, and both commands drew them with `render`.
+At commit `61f1bed8`, 1,714 give the same pictures, messages, omissions and exit code. Each item Blood leaves
+out is named in the report. The other 38:
 
 | Blood gives | Drawings |
-| ----------- | -------: |
-| The same pictures, and leaves out the same items | 1,110 |
-| No picture, as npm | 21 |
-| Another picture. Most have a default or nothing where npm writes `NaN` or a value it converted | 227 |
-| A picture without an item npm draws, which it names. npm converts a size or place of the wrong type | 210 |
-| A picture with an item npm leaves out | 27 |
-| No picture, where npm draws one: 4 840 992 1084 1085 1093 1094 1101 1102 | 9 |
-| Another exit code: 834 836 926 976 980 981 997 | 7 |
-
-In 89 of them npm also gives a message that Blood doesn't.
+| ----------- | -------- |
+| The same pictures. npm lists a layer or an attribute that is `null` as left out | 837 848 1086 1087 1089 1090 1105 1106 |
+| The same pictures, and lists a block or an xref whose fault isn't in any picture as left out | 841 1147 |
+| The same pictures, and says why there is no PNG around `NaN` | 46 50 51 |
+| The same pictures, and other warnings on lettering of an attribute or a leader with a fault | 1118 1122 1123 1124 1285 1595 1621 |
+| Another picture, of an entity with a width of 1e100, a leader without a shaft, or a place that is no point | 129 829 1143 1184 1565 1571 |
+| A picture of the item, which npm leaves out. It has a `toString` where a number or a text belongs | 1317 1342 1441 1605 |
+| A picture without the insert, which npm draws as an empty group. Its `at` is `null` | 856 |
+| Exit code 2 and each error. npm says with exit code 1 that the file holds no drawing | 834 976 980 981 989 991 |
+| Exit code 2 and the other pictures. npm stops while it writes a PNG | 997 |
 
 ## Small differences that stay
 
