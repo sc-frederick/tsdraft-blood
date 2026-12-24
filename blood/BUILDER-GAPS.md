@@ -84,8 +84,7 @@ Most of the other failures are functions the replay doesn't call yet.
 | Two dimensions with coordinates past 1e90 are refused in other words | The checker's own range is smaller |
 | A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
 | Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
-| An edit can't be drawn to a standard: no view, role or pen in one (4 calls) | `EditOptions` takes no standard. This is left, with the edit SDK of the reading track |
-| A layer of the file given other properties by an addition isn't refused | Left, as above. The replay doesn't reach it |
+| A view of another drawing is refused as "This view", where TypeScript names it | As above. The view carries no name |
 | `createDrawing({ linetypes })`, and the 6 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
 | 2 calls on a read that the test changed by hand | The replay can't make them. The rule has a test of its own |
 

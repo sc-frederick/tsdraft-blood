@@ -11,3 +11,7 @@ truetype underlays unknown-options viewport-notes xrefs bounded
 export const byHand = {
   intent: ["what the work of a call could not take"],
 };
+
+// Cases of our own in library-tests/test/, for what the library's tests leave out. Their Blood tests
+// are written by hand, and they are not in the count of the library's.
+export const own = ["edit-standard"];
