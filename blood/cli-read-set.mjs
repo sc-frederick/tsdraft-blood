@@ -128,5 +128,27 @@ export function cliReadSetAPI(call) {
     return reference(library, read, options, fontsOf, width, prepared);
   }
 
-  return { readSet };
+  /** Every layout of a read is drawn at the first one asked for. `reference` draws what Blood refuses. */
+  function layoutPictures(library, read, options, reference) {
+    const alone = reference(library, read, options);
+    let drawn;
+
+    return (layout) => {
+      if (!drawn) {
+        let prepared;
+
+        try {
+          prepared = prepare(library, read, options);
+        } catch {
+          // As in readSet.
+        }
+
+        drawn = new Map(prepared?.layouts.map(({ name, svg }) => [name, svg]));
+      }
+
+      return drawn.get(layout) ?? alone(layout);
+    };
+  }
+
+  return { readSet, layoutPictures };
 }

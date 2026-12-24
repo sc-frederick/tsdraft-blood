@@ -4,6 +4,7 @@ import * as library from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 import { readSet as reference } from "../cli/src/worker/read-set.ts";
 import { readSummary } from "../cli/src/worker/reads.ts";
+import { layoutPictures } from "../cli/src/worker/sheet-set.ts";
 import { cliReadSetAPI } from "./cli-read-set.mjs";
 
 const symbol = "tsdraft_cli_read_set";
@@ -59,6 +60,16 @@ export async function checkCliReadSet(call) {
     assert.equal(result.svg, expected.svg, label + " model");
     assert.deepEqual(result.far, expected.far, label + " origin");
     assert.deepEqual(result.sheets, expected.sheets, label + " sheets");
+
+    // A write asks for each sheet by itself, and Blood draws them all at the first.
+    const asked = attempts;
+    const sheet = api.layoutPictures(library, read, options, layoutPictures);
+    assert.equal(attempts, asked, label + " drew before a sheet was asked for");
+
+    for (const { name, svg } of expected.sheets.toReversed())
+      assert.equal(sheet(name), svg, label + " sheet " + name);
+
+    assert.equal(batches, before + (expected.sheets.length ? 2 : 1), label + " one set of sheets");
   }
 
   const d = library.createDrawing({ units: "mm" });
@@ -221,6 +232,21 @@ export async function checkCliReadSet(call) {
       reference(library, read, options, fontsOf, 500),
     );
   }
+
+  // One sheet that can't be drawn doesn't keep the others from being drawn.
+  const torn = {
+    ...library,
+    readPicture(source, args) {
+      if (args.layout === "Plan") throw new Error("no Plan");
+
+      return library.readPicture(source, args);
+    },
+  };
+
+  const refusing = cliReadSetAPI(() => undefined);
+  const drawn = refusing.layoutPictures(torn, read, options, layoutPictures);
+  assert.throws(() => drawn("Plan"), /no Plan/);
+  assert.equal(drawn("Détail"), layoutPictures(library, read, options)("Détail"));
 
   let fonts = 0;
   assert.throws(
