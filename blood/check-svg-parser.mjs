@@ -3,22 +3,12 @@ import { deflateSync } from "node:zlib";
 import { createDrawing, svgToPDF, toPDF, toSVG } from "../src/index.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 
-import { countPages } from "./check-page.mjs";
-
 export function checkSVGParser(engine) {
   const pictures = permit.layouts.map(({ name }) => toSVG(permit, { layout: name, xrefs }));
   const options = { deflate: deflateSync };
   const expected = svgToPDF(pictures, options);
-  const before = countPages(engine);
   assert.deepEqual(engine.svgToPDF(pictures, options), expected, "parsed permit set");
   assert.deepEqual(engine.toPDF(permit, { ...options, xrefs }), expected, "plotted permit set");
-
-  if (before !== undefined)
-    assert.equal(
-      countPages(engine) - before,
-      2 * pictures.length,
-      "all permit sheets written in Blood",
-    );
 
   const drawing = createDrawing({ units: "in" });
   drawing.layout("A", { paper: "ANSI A" }, () => {

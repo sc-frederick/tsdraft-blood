@@ -118,6 +118,7 @@ const checks = [
   { run: "check-dwg-attributes.mjs dist/tsdraft-blood 120" },
   { run: "check-plot.mjs" },
   { run: "check-plot-pair.mjs", needs: "plot-pair-check" },
+  { run: "--experimental-ffi check-large.mjs" },
   { run: "check-embed.mjs dist/tsdraft-blood" },
   { run: "check-cad-dxf.mjs dist/tsdraft-blood dist/plate.json --examples" },
   { run: "check-scene.mjs dist/tsdraft-blood dist/plate.json --examples" },

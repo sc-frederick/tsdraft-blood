@@ -44,6 +44,8 @@ export function checkPath(engine) {
     path("M 1 2 A 3 4 5 0 1 6"),
     path("M 1 2 Z,"),
     path("M 0 0 A 1e30 1e30 0 1 1 1 1"),
+    // A clip is read even if nothing uses it.
+    '<clipPath id="c"><path d="M 1 2 L 3"/></clipPath>',
     '<polygon points="1,2 3"/>',
     '<polyline points=",1 2"/>',
     '<polygon points="1,2 3,1e999"/>',

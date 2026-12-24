@@ -2,6 +2,7 @@
 // fallback. An installed wrapper must not hide an unimplemented operation.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 import {
   createDrawing,
   checkIntent,
@@ -96,6 +97,41 @@ export function checkOutput(call) {
     toPDF(permit, { xrefs, title, layouts, deflate: engine.deflatePDF }),
     "live permit PDF",
   );
+
+  // The caller's own compressor and listener get the same calls, in the same order.
+  const noted = createDrawing().text([0, 0], "漢 A", { height: 1 });
+  noted.layout("A", { paper: "ANSI A" }, () => noted.text([1, 1], "字 é", { height: 0.2 }));
+  noted.layout("漢", { paper: "ANSI A" }, () => noted.text([1, 1], "✔", { height: 0.2 }));
+
+  for (const [drawing, options] of [
+    [permit, { xrefs, title }],
+    [noted.build(), {}],
+    [["漢", "A"].map((layout) => ({ drawing: noted.build(), layout })), {}],
+  ]) {
+    for (const given of [["deflate"], ["missing"], ["deflate", "missing"]]) {
+      const calls = [[], []];
+
+      const [expected, actual] = [toPDF, engine.toPDF].map((plot, i) => () => {
+        const functions = {
+          deflate(bytes) {
+            calls[i].push(Buffer.from(bytes).toString("latin1"));
+
+            return deflateSync(bytes);
+          },
+          missing: (...args) => calls[i].push(args),
+        };
+
+        const own = Object.fromEntries(given.map((name) => [name, functions[name]]));
+
+        return plot(drawing, { ...options, ...own });
+      });
+
+      compare(actual, expected(), "PDF with the caller's " + given.join(" and "));
+      assert.deepEqual(calls[1], calls[0]);
+      assert.ok(calls[0].length || drawing === permit);
+    }
+  }
+
   const mutable = createDrawing().line([0, 0], [19, 21]).build();
   const edit = JSON.parse(JSON.stringify(mutable));
   compare(() => engine.toSVG(edit), toSVG(edit), "initial model");

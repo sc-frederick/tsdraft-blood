@@ -762,14 +762,13 @@ export function checkLiveRender(call) {
 
   assert.deepEqual(render("pdf", overrides, files), toPDF(overrides, files));
 
-  const callback = () => assert.fail("unexpected callback");
-  assert.equal(unavailable("pdf", set, { deflate: callback }), undefined);
+  assert.equal(unavailable("pdf", set, { deflate: "zlib" }), undefined);
   assert.deepEqual(
     render("pdf", photo, { underlays: shared }),
     toPDF(photo, { underlays: shared }),
   );
   assert.equal(unavailable("pdf", photo, { images: 1 }), undefined);
-  assert.equal(unavailable("pdf", drawing, { missing: callback }), undefined);
+  assert.equal(unavailable("pdf", drawing, { missing: "all" }), undefined);
   assert.equal(unavailable("pdf", [{ drawing, layout: "S", images: accessor }]), undefined);
   const cycle = { drawing, layout: "S", xrefs: {} };
   cycle.xrefs.Loop = cycle;

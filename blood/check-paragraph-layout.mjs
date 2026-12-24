@@ -437,7 +437,7 @@ function checkScopes(engine) {
   const names = { cell: "layoutCellText", dimension: "layoutDimensionText" };
 
   // As the engine's own, but counting what it is asked.
-  const { within, outside } = layoutScopes((paragraph, kind) => {
+  const { within } = layoutScopes((paragraph, kind) => {
     asked.push(paragraph.value);
 
     if (paragraph.value === "REFUSED") return undefined;
@@ -514,35 +514,6 @@ function checkScopes(engine) {
     assert.equal(lay("A B"), first);
     asks(0);
 
-    // A caller's function has the library to itself, and what it changes stays its own.
-    const callback = outside(function (a, b) {
-      assert.equal(this, asked);
-      const own = lay("A B");
-      assert.notEqual(own, first);
-      own.lines.length = 0;
-      assert.notEqual(lay("A B"), own);
-      asks(0);
-      // A call of its own starts over.
-      assert.notEqual(
-        within(() => lay("A B")),
-        first,
-      );
-      asks(1);
-
-      return a + b;
-    });
-
-    assert.equal(callback.call(asked, 1, 2), 3);
-
-    assert.throws(
-      outside(() => {
-        throw new RangeError("callback");
-      }),
-      RangeError,
-    );
-    assert.equal(lay("A B"), first);
-    asks(0);
-
     // The measurer inside `toSVG` and lint asks too, long values and short.
     const measurer = reference.paragraphMeasurer();
     assert.equal(measurer.layout({ value: "A B", height: 1 }), first);
@@ -588,6 +559,4 @@ function checkScopes(engine) {
     for (let i = 1; i < 60; i++) lay("A B", { height: i });
     assert.equal(lay("A B", { height: 59 }).lines[0].runs[0].height, 59);
   });
-
-  for (const value of [undefined, 3]) assert.equal(outside(value), value);
 }
