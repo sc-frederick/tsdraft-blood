@@ -945,10 +945,14 @@ tries that release once more, in case a test was flaky. If it fails again, the
 workflow opens one PR with the list and leaves that release alone. A newer
 release replaces it. The update stays on its branch, `update/blood-<version>`,
 where the last commit says `Try: 2` once both tries are used. A run that can't
-fetch or apply the release has tested nothing, so it doesn't count.
+fetch or apply the release has tested nothing, so it doesn't count. If the second
+try is cut short before it opens a PR, later runs fail until someone tries again
+by hand or opens one.
 
 To finish an update that failed, push the fixes to its branch and merge its PR.
-A release isn't retried once someone else's commit is on its branch.
+No run replaces or deletes that branch once someone else's commit is on it. A run
+by hand on another branch, say `mine`, updates that branch and uses
+`update/mine/blood-<version>`.
 
 To try again from the start, run the workflow by hand with "Try again" ticked:
 
