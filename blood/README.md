@@ -11,9 +11,10 @@ published.
 
 ## Install
 
-You need Blood 0.0.19 and Clang, because the command compiles your drawings.
-[Blood's installer](../.repos/blood/README.md#get-started) gets the first. On macOS the second is in
-the Xcode command line tools, and on Linux it is the `clang` package. Clang 18 and later work.
+You need Blood 0.0.19, and the Clang and linker it uses, because the command compiles your drawings.
+[Blood's installer](../.repos/blood/README.md#get-started) gets the first. On macOS the rest is in the
+Xcode command line tools. On Linux it is the packages `clang` and `lld`, for example
+`sudo apt install clang lld`. Clang 18 and later work. Without LLD some programs don't link.
 
 ### The command
 
@@ -78,7 +79,8 @@ blood run tsdraft.pack.check.main -- dist/tsdraft-0.9.1-linux-x64.tar.gz
 ```
 
 The try-out unpacks the archive and uses only what it holds. It writes a drawing, renders, plots and
-exports it, reads the DXF and DWG back, edits the DWG, prints the guide and lists the MCP tools.
+exports it, reads the DXF and DWG back, edits the DWG, prints the guide and runs a program over
+MCP.
 
 The tests compare with [the reference](reference/README.md), the recorded output of the TypeScript
 tsdraft 0.9.1. Until they cover everything, `node verify.mjs` also runs the older comparisons with

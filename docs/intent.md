@@ -1,27 +1,31 @@
 # Checks of intent
 
-Use `checkIntent(drawing, intent)` to check whether a building footprint stays inside its property
-line and clears the setbacks. Setbacks are the only supported intent check.
+Write `intent()` beside a drawing to check on every build whether a building footprint stays inside
+its property line and clears the setbacks. Setbacks are the only supported intent check.
 
-The function returns warnings without changing `lint` results or `toDXF` output. It never throws on
-plain data.
+It gives warnings. They leave the drawing, its file and the exit code unchanged.
 
 ## Setbacks
 
-```ts
-import { checkIntent, createDrawing, type Intent } from "tsdraft";
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "ft")
+    d.on("C-PROP", color: 7) { d => d.rect((0.0, 0.0), 100.0, 140.0, id: "lot") }
+    d.on("C-BLDG", color: 5) { d => d.rect((25.0, 15.0), 50.0, 40.0, id: "house") }
+    d
+}
 
-const d = createDrawing({ units: "ft" });
-d.layer("C-PROP", { color: 7 }, () => d.rect([0, 0], 100, 140, { id: "lot" }));
-d.layer("C-BLDG", { color: 5 }, () => d.rect([25, 15], 50, 40, { id: "house" }));
-const drawing = d.build();
+pub fn intent() -> Intent {
+    Intent { setbacks: [
+        Setback { property: "lot", footprints: ["house"], distance: .PerSide([25.0, 7.5, 20.0, 7.5]) },
+    ] }
+}
+```
 
-const intent: Intent = {
-  setbacks: [{ property: "lot", footprints: ["house"], distance: [25, 7.5, 20, 7.5] }],
-};
+The house stands in the front setback, so the build warns.
 
-checkIntent(drawing, intent);
-// [{ rule: "footprint-in-setback", side: 0, required: 25, provided: 15, id: "house", … }]
+```json
+{ "rule": "footprint-in-setback", "side": 0, "required": 25, "provided": 15, "id": "house" }
 ```
 
 The warning identifies `house` and `side: 0`, the front line. Subtract `provided` (15 ft) from
@@ -30,11 +34,11 @@ The warning identifies `house` and `side: 0`, the front line. Subtract `provided
 ### Describe the lot
 
 1. Give the property line and each footprint an ID. Draw each as a closed model-space polyline
-   with `rect` or `polyline(points, true)`.
+   with `rect` or `polyline(points, closed: true)`.
 2. List the IDs in `property` and `footprints`. Matching ignores case. An ID repeated in one
    setback is checked once.
 3. Supply `distance` in the same drawing units as the points. The `units` label does not convert
-   it. Use one number for all sides or one per side in order.
+   it. Use `.Uniform(10.0)` for all sides or `.PerSide([...])` for one per side in order.
 
 ### Match a distance to a side
 
@@ -42,7 +46,8 @@ Side 0 runs from the first point to the second. The last side closes the outline
 adjacent points and a repeated closing point make no extra side.
 
 `rect` starts at the corner you give it and runs counterclockwise. Starting at the front left of
-this lot, `[25, 7.5, 20, 7.5]` sets the front, right, rear and left setbacks in that order.
+this lot, `.PerSide([25.0, 7.5, 20.0, 7.5])` sets the front, right, rear and left setbacks in that
+order.
 
 ### Interpret the warnings
 
@@ -60,9 +65,9 @@ side. For an off-property warning, it encloses the footprint.
 
 For `intent-unchecked`, look for these causes.
 
-- A required field is missing or an ID doesn't identify a closed model-space polyline.
+- An ID doesn't identify a closed model-space polyline.
 - An outline is too complex.
-- A distance is negative or nonnumeric, or the number of distances doesn't match the side count.
+- A distance is negative, or the number of distances doesn't match the side count.
 - The check reached a [work limit](#limits-on-a-large-site).
 
 ### What counts as inside
@@ -108,7 +113,7 @@ tolerance may pass.
 
 ### Limits on a large site
 
-Each call reads each distinct outline once and allows 4,000,000 steps. An outline with more than
+Each check reads each distinct outline once and allows 4,000,000 steps. An outline with more than
 200,000 points cannot fit.
 
 A round property with about 60,000 points and one rectangular footprint can use the whole budget.
@@ -124,29 +129,12 @@ More corners or more footprints reduce that limit.
 | Split a footprint side at the property outline       | Twice the property point count per additional piece |
 
 A setback that exceeds the remaining budget gets one `intent-unchecked` warning. It names the
-first unchecked part, counts the rest and identifies the largest cost. After 200 warnings the call
+first unchecked part, counts the rest and identifies the largest cost. After 200 warnings the check
 adds one final notice and stops.
 
-## In the command
+## In the preview
 
-Export `intent` beside the drawing to run the check on each build.
+Select a warning to locate the footprint.
 
-```ts
-export default d.build();
-
-export const intent: Intent = {
-  setbacks: [{ property: "lot", footprints: ["house"], distance: [25, 7.5, 20, 7.5] }],
-};
-```
-
-In `tsdraft render` and `tsdraft dev`, check `diagnostics` after the `inspectText` warnings. Each
-entry
-includes the entity `kind`. These warnings contribute to `drawing.counts.warnings` and leave the
-exit code unchanged.
-
-In the preview, select a warning to locate the footprint. If the drawing imports an older library
-without `checkIntent` or the call throws, a single `intent-unchecked` warning gives the reason or
-error message.
-
-In [`examples/site-plan.ts`](../examples/site-plan.ts), the residence clears all the exported
-setbacks and produces no warning.
+In [`examples/site-plan`](../examples/site-plan/site-plan.blood), the residence clears all the
+setbacks of its `intent()` and produces no warning.
