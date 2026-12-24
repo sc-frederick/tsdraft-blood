@@ -10,7 +10,7 @@ import {
   sabEdges,
   toJSON,
 } from "../src/index.ts";
-import { modelerText, modelerBinary } from "./check-modeler.mjs";
+import { modelerText, modelerBinary } from "./modeler-records.mjs";
 
 const executable = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
 
