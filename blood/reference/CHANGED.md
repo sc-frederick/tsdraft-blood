@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-263 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+347 runs, 60 of them of npm's own command. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -81,20 +81,20 @@ these it is, as `cli/src/write.ts` does. The rest of the report is as it was:
 - `write-update` 13 14 15 16 17 18 19 20
 - `write-job` 10
 
-A sheet the edit names is drawn in a render too. These name sheets but can't draw them, and a new warning
-says why:
+There is no `--reader`, as Blood reads DXF and DWG files itself. The help leaves it out, and a run that gives
+it is refused:
 
-- `edit-module` 0 1
-- `render-edit` 3 11
+- `cli-shows` 31
+- `command` 13 14 15 16 17 18 19 20 21 22 23 24
 
 ### Runs of npm's own command
 
-The 185 runs in the `npm-*` files are commands that npm's tests in `cli/test` ran. npm 0.9.1 was
+The 186 runs in the `npm-*` files are commands that npm's tests in `cli/test` ran. npm 0.9.1 was
 recorded first, with each drawing or edit file saved as JSON. The saved output is Blood's, compared
 with that recording file by file. All 170 SVG, 60 DXF and DWG files and 8 backups are the same byte for
 byte, except in `npm-render` 59 and `npm-write` 10 below. PDFs differ in how they are compressed.
 
-In 125 runs the JSON report has the same values too. These 60 differ:
+In 126 runs the JSON report has the same values too. These 60 differ:
 
 - `--brief` is Blood's own report of what changed: 16 runs.
 - `coverage` counts a few cells differently, as Blood draws the PNG itself: `npm-render` 16 17 19 26 29 66,
