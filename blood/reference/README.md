@@ -106,7 +106,7 @@ Cases of our own, for what the library's tests leave out, are written the same w
 
 ## Storage
 
-Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.gz`.
+Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.zst`.
 Larger output becomes `NAME.sum`: its length, SHA-256 and 8 digits per 4 KB, which find the first
 wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB.
 
