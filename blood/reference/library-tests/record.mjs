@@ -34,13 +34,13 @@ const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 2
 
 
 // The most a value may hold. Tests of bounded work share one list between thousands of places,
-// which JSON writes out. Their Blood tests make their input themselves.
-const MOST = testFile.endsWith("/bounded.test.ts") ? 34_000_000 : 6_000_000;
+// which JSON writes out. Blood reads no drawing of more than 16 MiB.
+const MOST = testFile.endsWith("/bounded.test.ts") ? 16_000_000 : 6_000_000;
 let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = testFile.endsWith("/bounded.test.ts") ? 20_000_000 : 500_000;
+const SHARE = testFile.endsWith("/bounded.test.ts") ? 1e9 : 500_000;
 let spent = new Map();
 
 // The tests of bounded work check the library's boxes with walks of their own. What those walks ask

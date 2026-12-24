@@ -44,14 +44,14 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `shape` | 4 | 1 | 0 | 0 | 3 |
 | `standard-lint` | 30 | 19 | 0 | 0 | 11 |
 | `standard` | 17 | 15 | 0 | 0 | 2 |
-| `tables` | 23 | 12 | 0 | 0 | 11 |
+| `tables` | 23 | 16 | 0 | 0 | 7 |
 | `text-font` | 10 | 0 | 0 | 0 | 10 |
 | `truetype` | 2 | 2 | 0 | 0 | 0 |
 | `underlays` | 10 | 6 | 0 | 0 | 4 |
 | `unknown-options` | 5 | 4 | 0 | 0 | 1 |
 | `viewport-notes` | 6 | 5 | 0 | 0 | 1 |
 | `xrefs` | 10 | 9 | 0 | 0 | 1 |
-| **All** | 661 | 515 | 0 | 0 | 146 |
+| **All** | 661 | 519 | 0 | 0 | 142 |
 
 ## Failing
 
@@ -175,14 +175,10 @@ Each with the first call that differs, and how many do.
 - `standard-lint/29` linework names a view of its own drawing in model space only: 1 differ. `line: is taken, and the reference refuses it: The view "south" is not a view of this drawing. Declare it with view(), and give what view() returns`
 - `standard/16` the schema refuses the prefixes, suffixes and xref paths the runtime refuses: 95 differ. `standard/shape.standardSchema: no call of standard/shape.standardSchema yet`
 - `standard/17` the files the package ships are the ones the script writes: 1 differ. `standard/shape.standardSchema: no call of standard/shape.standardSchema yet`
-- `tables/01` a referenced drawing's table draws and boxes the block in each of its cells: 3 differ. `table: cannot be written in Blood: no field blockScale`
-- `tables/03` a table's box holds what a cell's block draws through an xref: 3 differ. `table: cannot be written in Blood: no field blockScale`
+- `tables/01` a referenced drawing's table draws and boxes the block in each of its cells: 1 differ. `extents.extents: is refused, and the reference takes it: Unknown block BASE`
+- `tables/03` a table's box holds what a cell's block draws through an xref: 1 differ. `extents.extents: is refused, and the reference takes it: Unknown block FAR`
 - `tables/06` a table of no columns costs nothing to read, however many rows it has: 1 differ. `table-walks.tableRepeats: no call of table-walks.tableRepeats yet`
 - `tables/08` a line feed a file stores in a cell's text ends its line, as \P does: 4 differ. `toSVG: is refused, and the reference takes it: Invalid live SVG model`
-- `tables/10` a fitted block fits by each side it has a size along, from its base: 2 differ. `table: cannot be written in Blood: no field blockScale`
-- `tables/14` sharing a table style costs and reports its unknown keys once: 2 differ. `table: cannot be written in Blood: no field blockScale`
-- `tables/15` distinct table styles share one cell-style copy: 2 differ. `table: cannot be written in Blood: no field blockScale`
-- `tables/16` inherited table-style keys are budgeted in lint and not read for pictures: 2 differ. `table: cannot be written in Blood: no field blockScale`
 - `tables/17` a table style whose read throws keeps its name in lint and is missing from pictures: 1 differ. `nothing of it is replayed: 0 the same, 0 untyped, 3 not JSON`
 - `tables/21` a table takes no color of its own, from the builder or from lint: 2 differ. `table: cannot be written in Blood: no field color`
 - `tables/23` the boxes of tables' blocks in referenced drawings count against one limit: 2 differ. `extents.extents: is refused in other words`
@@ -245,6 +241,9 @@ Each with the first call that differs, and how many do.
 - `standard/15`: without 1 calls on values no JSON holds
 - `tables/04`: without 1 calls on values no JSON holds
 - `tables/13`: without 1 calls on values no JSON holds
+- `tables/14`: without 3 calls on values no JSON holds
+- `tables/15`: without 3 calls on values no JSON holds
+- `tables/16`: without 4 calls on values no JSON holds
 - `truetype/02`: a sample of its calls
 - `unknown-options/01`: without 2 calls the Blood compiler refuses
 - `unknown-options/02`: without 3 calls the Blood compiler refuses
