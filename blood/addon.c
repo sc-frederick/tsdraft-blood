@@ -3,6 +3,9 @@
 #define NAPI_VERSION 8
 #include <node_api.h>
 #include <stdint.h>
+#ifdef __linux__
+#include <gnu/libc-version.h>
+#endif
 #include "tsdraft-addon.h"
 
 typedef uint32_t (*operation)(const uint8_t *, size_t, uint8_t *, size_t);
@@ -65,6 +68,10 @@ static napi_value invoke(napi_env env, napi_callback_info info) {
 }
 
 NAPI_MODULE_INIT() {
+#ifdef __linux__
+    // Only glibc has this. On arm64, musl would otherwise load an addon built for glibc.
+    if (!*gnu_get_libc_version()) return NULL;
+#endif
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
         Entry *entry = &entries[i];
         napi_value fn;

@@ -1,5 +1,7 @@
 // Pack, install and exercise the local variant outside the checkout. No
 // registry, source imports, native library or optional PNG renderer needed.
+// --native takes the archive with the addon and the standalone command inside,
+// and --platform the addon's own package from pack.mjs --platform.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -13,11 +15,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { pack } from "./pack.mjs";
+import { pack, packPlatform } from "./pack.mjs";
 
 const root = dirname(import.meta.dirname);
 const native = process.argv.includes("--native");
-const tarball = await pack({ native });
+const platform = process.argv.includes("--platform");
+const tarballs = [await pack({ native }), ...(platform ? [packPlatform()] : [])];
 const project = mkdtempSync(join(tmpdir(), "tsdraft-blood-consumer-"));
 const installed = join(project, "node_modules/tsdraft");
 const write = (file, text) => writeFileSync(join(project, file), text);
@@ -91,7 +94,7 @@ try {
     "--no-audit",
     "--no-fund",
     "--omit=optional",
-    tarball,
+    ...tarballs,
   );
   assert.match(read("node_modules/tsdraft/blood/THIRD-PARTY-NOTICES.txt"), /Sun Microsystems/);
   const manifest = JSON.parse(read("node_modules/tsdraft/package.json"));
@@ -533,9 +536,9 @@ export default sheet.build();
   }
 
   const used = new Set(read("backends").trim().split("\n"));
-  assert.deepEqual([...used], [native ? "native" : "wasm"]);
+  assert.deepEqual([...used], [native || platform ? "native" : "wasm"]);
 
-  if (native) {
+  if (native || platform) {
     // The same installed tarball remains usable without native addons.
     const program = `
       import { toDXF } from "tsdraft";
@@ -615,7 +618,7 @@ export default sheet.build();
     join(root, "scripts/library-alone.ts"),
     join(installed, "dist"),
   );
-  console.log("Passed installed API, CLI, backend tracing, types and browser checks", tarball);
+  console.log("Passed installed API, CLI, backend tracing, types and browser checks", ...tarballs);
 } finally {
   rmSync(project, { recursive: true, force: true });
 }

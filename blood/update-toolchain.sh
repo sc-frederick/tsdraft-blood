@@ -11,16 +11,19 @@ fi
 cd "$(dirname "$0")/.."
 repo=anomalyco/blood
 tag=v$version
-archive=blood-$version-linux-x86_64.tar.gz
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# GitHub signs the release's commit and files when it is published. The archive
+# GitHub signs the release's commit and files when it is published. Each archive
 # must match that, and the checksum Blood publishes beside it.
-gh release download "$tag" --repo "$repo" --pattern "$archive" --pattern SHA256SUMS.txt --dir "$tmp"
-grep "  $archive\$" "$tmp/SHA256SUMS.txt" >"$tmp/sha256"
+gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --dir "$tmp"
+for host in linux-x86_64 linux-arm64 macos-arm64; do
+    archive=blood-$version-$host.tar.gz
+    gh release download "$tag" --repo "$repo" --pattern "$archive" --dir "$tmp"
+    grep "  $archive\$" "$tmp/SHA256SUMS.txt" >>"$tmp/sha256"
+    gh release verify-asset "$tag" "$tmp/$archive" --repo "$repo"
+done
 (cd "$tmp" && sha256sum -c sha256)
-gh release verify-asset "$tag" "$tmp/$archive" --repo "$repo"
 commit=$(gh release verify "$tag" --repo "$repo" --format json \
     --jq '[.. | .digest? | .sha1? // empty] | unique | if length == 1 then .[0] else error("Expected one commit") end')
 

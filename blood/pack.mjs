@@ -15,18 +15,23 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
+import { addonName, buildAddon, platform, platforms } from "./build-addon.mjs";
 import { writeModuleHost } from "./build-module-host.mjs";
 
 const blood = import.meta.dirname;
 const root = dirname(blood);
 const output = join(blood, "dist");
 
+function archive(stage) {
+  const args = ["pack", "--ignore-scripts", "--silent", "--pack-destination", output];
+
+  return join(output, execFileSync("npm", args, { cwd: stage, encoding: "utf8" }).trim());
+}
+
 // Follow static imports and re-exports from the Wasm and CLI adapters. Resolve
 // source imports to the same compiled modules as the public API.
-function copyAdapters(stage, native) {
-  const files = new Set(["blood/wasm.mjs", "blood/stream-read.mjs"]);
-
-  if (native) files.add("blood/addon.mjs");
+function copyAdapters(stage) {
+  const files = new Set(["blood/wasm.mjs", "blood/stream-read.mjs", "blood/addon.mjs"]);
 
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
@@ -61,8 +66,8 @@ function copyAdapters(stage, native) {
   }
 }
 
-async function addEngine(stage, native) {
-  copyAdapters(stage, native);
+async function addEngine(stage, native, version) {
+  copyAdapters(stage);
   const dir = join(stage, "blood");
   const binary = join(dir, "tsdraft.wasm");
   copyFileSync(join(output, "tsdraft.wasm"), binary);
@@ -74,23 +79,20 @@ async function addEngine(stage, native) {
   const { wasmEngine } = await import(pathToFileURL(join(dir, "wasm.mjs")));
   const engine = await wasmEngine(readFileSync(binary));
   const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
-  let choice = "";
-  let load = "wasm";
+  let addon = `platformAddon(${JSON.stringify(version)}, (call) => call)`;
 
   if (native) {
-    const { addonName, buildAddon } = await import("./build-addon.mjs");
     copyFileSync(buildAddon(), join(dir, addonName));
-    choice = `import { preferredAddon } from "./addon.mjs";
-`;
-    load = `() => preferredAddon(${JSON.stringify(addonName)}, (call) => call) ?? wasm()`;
+    addon = `preferredAddon(${JSON.stringify(addonName)}, (call) => call)`;
   }
 
   writeFileSync(
     join(dir, "node.js"),
     `import { readFileSync } from "node:fs";
+import { ${addon.slice(0, addon.indexOf("("))} } from "./addon.mjs";
 import { lazyEngine, wasmCaller } from "./load.mjs";
-${choice}const wasm = () => wasmCaller(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
-export const engine = lazyEngine(${load});
+const wasm = () => wasmCaller(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
+export const engine = lazyEngine(() => ${addon} ?? wasm());
 `,
   );
   writeFileSync(
@@ -412,6 +414,11 @@ export async function pack({ native = false } = {}) {
     manifest.files.push("blood");
 
     if (native) addCommand(stage, manifest);
+    else {
+      // npm installs the one that fits the machine, and none where none does.
+      for (const name of Object.keys(platforms))
+        manifest.optionalDependencies["@tsdraft/" + name] = manifest.version;
+    }
 
     const entry = manifest.exports["."];
     manifest.exports["."] = {
@@ -423,21 +430,59 @@ export async function pack({ native = false } = {}) {
     manifest.exports["./wasm"] = { types: "./blood/wasm.d.mts", default: "./blood/wasm.mjs" };
     manifest.exports["./tsdraft.wasm"] = "./blood/tsdraft.wasm";
     writeFileSync(join(stage, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
-    await addEngine(stage, native);
+    await addEngine(stage, native, manifest.version);
 
-    const filename = execFileSync(
-      "npm",
-      ["pack", "--ignore-scripts", "--silent", "--pack-destination", output],
-      {
-        cwd: stage,
-        encoding: "utf8",
-      },
-    ).trim();
-
-    return join(output, filename);
+    return archive(stage);
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
 }
 
-if (import.meta.main) console.log(await pack({ native: process.argv.includes("--native") }));
+/** Packs the addon that build-addon.mjs left in dist/ as this platform's own package. */
+export function packPlatform() {
+  const stage = mkdtempSync(join(tmpdir(), "tsdraft-blood-pack-"));
+
+  try {
+    const { version, license, author, repository, homepage, bugs, engines } = JSON.parse(
+      readFileSync(join(root, "package.json"), "utf8"),
+    );
+
+    const manifest = {
+      name: "@tsdraft/" + platform,
+      version: version + "-blood",
+      private: true,
+      description: `The part of tsdraft built for ${platform}. Install tsdraft, which picks it.`,
+      homepage,
+      bugs,
+      license,
+      author,
+      repository,
+      main: "tsdraft.node",
+      files: ["tsdraft.node", "THIRD-PARTY-NOTICES.txt"],
+      ...platforms[platform],
+      engines,
+      // Yarn otherwise keeps a package zipped, where an addon can't load.
+      preferUnplugged: true,
+    };
+
+    writeFileSync(join(stage, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+    writeFileSync(join(stage, "README.md"), `# ${manifest.name}\n\n${manifest.description}\n`);
+    copyFileSync(join(root, "LICENSE"), join(stage, "LICENSE"));
+    copyFileSync(join(blood, "THIRD-PARTY-NOTICES.txt"), join(stage, "THIRD-PARTY-NOTICES.txt"));
+    copyFileSync(join(output, addonName), join(stage, "tsdraft.node"));
+
+    return archive(stage);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  const { argv } = process;
+
+  console.log(
+    argv.includes("--platform")
+      ? packPlatform()
+      : await pack({ native: argv.includes("--native") }),
+  );
+}
