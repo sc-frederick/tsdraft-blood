@@ -4,7 +4,7 @@ import { crc16 } from "./checksum.ts";
 import type { Field, Rec } from "./schema.ts";
 import { BitReader, Malformed, modularChar, modularHandle, modularShort } from "./bits.ts";
 import { keyOf } from "./handles.ts";
-import { decodeFields, RECORD_WORDS, type DecodeBudget } from "./decode.ts";
+import { decodeFields, noteFinite, RECORD_WORDS, type DecodeBudget } from "./decode.ts";
 import { schemaFor } from "./schemas.ts";
 import { R2010 } from "./schema.ts";
 import {
@@ -41,6 +41,8 @@ export interface FieldsRead {
   layout: StreamLayout;
   /** What the fields charge a budget. */
   words: number;
+  /** True where every number the record holds was read and is finite. */
+  finite?: boolean;
 }
 
 /** The start of a record, with each reference its handle stream lists. */
@@ -242,6 +244,8 @@ export function decodeObject(
 
   if (result) {
     budget?.take(result.words, "");
+
+    if (result.finite) noteFinite(result.rec);
 
     return {
       raw,

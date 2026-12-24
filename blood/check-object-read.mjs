@@ -114,6 +114,7 @@ for (const version of [15, 18, 21, 24, 27, 32]) {
     rec: reference.rec,
     layout: reference.layout,
     words: cost,
+    finite: true,
   });
   assert.equal(reader.decode(raw, fields, cost - 1), undefined);
 

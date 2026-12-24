@@ -1,4 +1,3 @@
-import { finite } from "../src/read/dwg/entities.ts";
 import { holds, operandsOf, R2004, R2007 } from "../src/read/dwg/schema.ts";
 
 // Where the records of a file's objects lie, in the order of their offsets.
@@ -509,8 +508,8 @@ export function fieldReader(call) {
 
     if (most === 255 && values.p !== next) throw new RangeError("Invalid field result");
 
-    if (most === 255 && values.finite) finite(rec);
-    const result = { rec, layout, words: words + values.extra };
+    const finite = most === 255 && values.finite;
+    const result = { rec, layout, words: words + values.extra, finite };
 
     // A large record is read once, so its bytes need not wait for another.
     if (values.data.length > 48 * 1024) held.places.clear();
