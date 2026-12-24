@@ -31,8 +31,29 @@ function emit(line) {
 const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 24);
 
 
-// A value as JSON. What JSON has no form for is {"$": word}, and the word is noted on the step.
-function encode(value, notes, seen = []) {
+// The most a value may hold. Tests of bounded work share one list between thousands of places,
+// which JSON writes out. Their Blood tests make their input themselves.
+const MOST = 6_000_000;
+let room = 0;
+
+class Large extends Error {}
+
+/** A value as JSON, or {"$": "large"}. */
+function encode(value, notes) {
+  room = MOST;
+  try {
+    return coded(value, notes, []);
+  } catch (error) {
+    if (!(error instanceof Large)) throw error;
+    notes.add("large");
+    return { $: "large" };
+  }
+}
+
+// What JSON has no form for is {"$": word}, and the word is noted on the step.
+function coded(value, notes, seen) {
+  room -= typeof value === "string" ? value.length + 3 : 6;
+  if (room < 0) throw new Large();
   if (value === undefined) { notes.add("undefined"); return { $: "undefined" }; }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") {
@@ -49,18 +70,20 @@ function encode(value, notes, seen = []) {
   if (typeof value === "symbol") { notes.add("symbol"); return { $: "symbol" }; }
   if (typeof value === "function") { notes.add("function"); return { $: "function" }; }
   if (refs.has(value)) return { $: "ref", id: refs.get(value) };
+  if (value instanceof Uint8Array) room -= value.length;
+  if (room < 0) throw new Large();
   if (value instanceof Uint8Array) return { $: "bytes", base64: Buffer.from(value).toString("base64") };
   if (value instanceof Error) return { $: "error", name: value.name, message: value.message };
   if (seen.includes(value)) { notes.add("cycle"); return { $: "cycle" }; }
   const under = [...seen, value];
-  if (value instanceof Map) return { $: "map", entries: [...value].map((e) => encode(e, notes, under)) };
-  if (value instanceof Set) return { $: "set", items: [...value].map((e) => encode(e, notes, under)) };
+  if (value instanceof Map) return { $: "map", entries: [...value].map((e) => coded(e, notes, under)) };
+  if (value instanceof Set) return { $: "set", items: [...value].map((e) => coded(e, notes, under)) };
   if (value instanceof Promise) { notes.add("promise"); return { $: "promise" }; }
   if (Array.isArray(value)) {
-    if (value.length > 4_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
+    if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
     for (let i = 0; i < value.length; i++) {
-      if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(encode(value[i], notes, under));
+      if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(coded(value[i], notes, under));
     }
     return list;
   }
@@ -73,7 +96,7 @@ function encode(value, notes, seen = []) {
     // Where in this file a call was made says nothing about the test.
     if (key === "call" && own.value && typeof own.value === "object" && "line" in own.value) continue;
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
-    fields[key] = encode(own.value, notes, under);
+    fields[key] = coded(own.value, notes, under);
   }
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
@@ -110,7 +133,7 @@ function unproxied(value, wrapFn) {
 
 function step(name, owner, args, run) {
   // A call from inside the library, or outside any test, is not the test's own.
-  if (!steps || depth > 0) return run(args);
+  if (!steps || depth > 0 || name.startsWith("guards.")) return run(args);
   const notes = new Set();
   const encoded = args.map((a) => pooled(encode(real(a), notes)));
   const mine = { fn: name, args: encoded };
