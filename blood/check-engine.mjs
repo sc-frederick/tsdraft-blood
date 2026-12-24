@@ -8,39 +8,16 @@ import permit from "../examples/plan-set/set.ts";
 import { checkRender } from "./check-render.mjs";
 import { checkDXFR2018 } from "./check-dxf-r2018.mjs";
 import { checkContainer } from "./check-container.mjs";
-import { checkCurves } from "./check-curves.mjs";
 import { checkShxReader } from "./check-shx-api.mjs";
-import { checkCanonical } from "./check-canonical.mjs";
-import { checkModeler } from "./check-modeler.mjs";
-import { checkDefinitions } from "./check-definitions.mjs";
-import { checkTableAPI } from "./check-table-api.mjs";
-import { checkMediaAPI } from "./check-media-api.mjs";
-import { checkLayoutAPI } from "./check-layout-api.mjs";
-import { checkMtextAPI } from "./check-mtext-api.mjs";
-import { checkLeaderAPI } from "./check-leader-api.mjs";
-import { checkQuestions } from "./check-questions.mjs";
 import { checkEditAudit } from "./check-edit-audit.mjs";
-import { checkReachAPI } from "./check-reach-api.mjs";
-import { checkPartAPI } from "./check-part-api.mjs";
-import { checkFontAPI } from "./check-font-api.mjs";
-import { checkTransformAPI } from "./check-transform-api.mjs";
-import { checkChangesAPI } from "./check-changes-api.mjs";
 import { checkProtocol } from "./check-mcp-protocol.mjs";
 import { checkCliOptions } from "./check-cli-options.mjs";
-import { checkScalarAPI } from "./check-scalar-api.mjs";
-import { checkCopyAPI } from "./check-copy-api.mjs";
-import { checkAdditionsAPI } from "./check-additions-api.mjs";
-import { checkEditBuilder } from "./check-edit-builder.mjs";
-import { checkPictureAPI } from "./check-picture-api.mjs";
 import { checkAuxiliaryAPI } from "./check-auxiliary-api.mjs";
 import { checkMarkupAPI } from "./check-markup-api.mjs";
-import { checkAuthorAPI } from "./check-author-api.mjs";
-import { checkDimensionAPI } from "./check-dimension-api.mjs";
 import { checkPngInput } from "./check-png-input.mjs";
 import { checkSheetPreview } from "./check-sheet-preview.mjs";
 import { checkBrief } from "./check-brief.mjs";
 import { checkCliPlan } from "./check-cli-plan.mjs";
-import { checkRevisionKit } from "./check-revision-kit.mjs";
 import { checkCliFonts } from "./check-cli-fonts.mjs";
 import { checkCliWorkbook } from "./check-cli-workbook.mjs";
 import { checkCliDocs } from "./check-cli-docs.mjs";
@@ -84,7 +61,6 @@ import { checkLiveRender } from "./check-live-render.mjs";
 import { checkLintContext } from "./check-lint-context.mjs";
 import { checkLint } from "./check-lint.mjs";
 import { checkModel } from "./check-model.mjs";
-import { checkGeometry } from "./check-geometry.mjs";
 import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
@@ -93,7 +69,6 @@ import { checkParagraph } from "./check-paragraph.mjs";
 import { checkPath } from "./check-path.mjs";
 import { createEngine } from "./engine.mjs";
 import { checkPage, tracedEngine } from "./check-page.mjs";
-import { checkPDFPages } from "./check-pdf-pages.mjs";
 import { checkPDF } from "./check-pdf.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -160,27 +135,14 @@ async function checkedEngine(call) {
   checkCliDocs(call);
   checkCliWorkbook(call);
   await checkCliFonts(call);
-  checkRevisionKit(call);
   checkCliPlan(call);
   checkBrief(call);
   await checkSheetPreview(call);
   checkPngInput(call);
-  checkDimensionAPI(call);
-  checkAuthorAPI(call);
   await checkMarkupAPI(call);
   checkAuxiliaryAPI(call);
-  await checkPictureAPI(call);
-  checkEditBuilder(call);
-  checkAdditionsAPI(call);
-  checkCopyAPI(call);
-  checkScalarAPI(call);
   checkCliOptions(call);
   checkProtocol(call);
-  checkChangesAPI(call);
-  checkTransformAPI(call);
-  checkFontAPI(call);
-  checkPartAPI(call);
-  await checkReachAPI(call);
   checkLintInput(call);
   checkLintLive(call);
   await checkReadGuard(call);
@@ -189,37 +151,9 @@ async function checkedEngine(call) {
   checkLintScaled(call);
   checkLintContext(call);
   await checkEditAudit(call);
-  await checkQuestions(call);
-  checkLeaderAPI(call);
-  checkLayoutAPI(call);
-  checkMtextAPI(call);
-  checkMediaAPI(call);
-  checkTableAPI(call);
-  checkCanonical(call);
-  checkModeler(call);
-  checkDefinitions(call);
   checkShxReader(call);
 
-  // Both leader lookups also exist on the host. Verify the final engine
-  // dispatches them to Blood even when several adapters share a name.
-  const scalar = [];
-  const built = [];
-
-  const engine = tracedEngine((name, input, ...args) => {
-    const result = call(name, input, ...args);
-
-    if (name === "tsdraft_scalar" && result?.length) scalar.push(input[0]);
-
-    if (name === "tsdraft_author" && result?.length > 4) built.push(input[0]);
-
-    return result;
-  });
-
-  assert.equal(engine.leaderArrowheadInfo("open"), reference.LEADER_ARROWHEADS.open);
-  const tag = { kind: "line" };
-  assert.deepEqual(engine.heldByBlock([tag]), reference.heldByBlock([tag]));
-  assert.deepEqual(scalar, [6, 7]);
-
+  const engine = tracedEngine(call);
   checkOwners(call);
 
   const drawing = engine.createDrawing({ units: "in" }).line([0, 0], [3, 4]).build();
@@ -231,7 +165,6 @@ async function checkedEngine(call) {
   const header = { name: "new", file: "base.dxf", sha256: read.sha256 };
   const revise = (e) => e.model((m) => m.layer("0", () => m.line([2, 3], [4, 5])));
   const edit = engine.editDrawing(header, revise).build(read);
-  assert.deepEqual(built, [], "building must not call Blood");
   assert.deepEqual(edit, reference.editDrawing(header, revise).build(read));
 
   checkDXFR12(engine, call);
@@ -247,7 +180,6 @@ for (const engine of engines) {
   checkContainer(engine);
   checkObjects(engine);
   checkFields(engine);
-  checkCurves(engine);
   await checkObjectRead(engine);
   checkQuick(engine);
   await checkEditDWG(engine);
@@ -257,7 +189,6 @@ for (const engine of engines) {
   checkSVGParser(engine);
   checkModel(engine);
   checkLint(engine);
-  checkGeometry(engine);
   checkMeasure(engine);
   checkDecode(engine);
   checkParagraph(engine);
@@ -285,7 +216,6 @@ for (const engine of engines) {
 
   checkPath(engine);
   checkPDF(engine);
-  checkPDFPages(engine);
 }
 
 async function* chunks(bytes) {

@@ -13,7 +13,6 @@ import { READ_FORMAT } from "../src/read/model.ts";
 import { layerKey } from "../src/layers.ts";
 import { written } from "../src/format.ts";
 import { isString } from "../src/guards.ts";
-import { authoredPrototype } from "./author-api.mjs";
 import { drawingBytes, isProxy, readBytes } from "./dwg-snapshot.mjs";
 import { calloutList } from "./read-operations.mjs";
 import { requestBytes } from "./response.mjs";
@@ -128,8 +127,7 @@ function requestFor(d, read, callouts, options) {
   if (
     !d ||
     isProxy?.(d) ||
-    (Object.getPrototypeOf(d) !== DrawingBuilder.prototype &&
-      !authoredPrototype(Object.getPrototypeOf(d))) ||
+    Object.getPrototypeOf(d) !== DrawingBuilder.prototype ||
     get(read, "format") !== READ_FORMAT ||
     Object.hasOwn(d, "build") ||
     DrawingBuilder.prototype.build !== build ||

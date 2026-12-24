@@ -287,6 +287,26 @@ function annotations() {
   });
   d.leader("VALVE", { style: "N", at: [4, 2], to: [0, 0] });
   d.block("MARK", {}, () => d.circle([0, 0], 1));
+  // The polyline sets the symbol's left edge and the spline its right.
+  d.block("SYMBOL", {}, () => {
+    d.polyline(
+      [
+        [-4, 0],
+        [1, 0],
+        [1, 1],
+        [-4, 1],
+      ],
+      true,
+      { bulges: [0, 0, 0.5, 0] },
+    );
+    d.spline([
+      [-2, 0],
+      [0, 3],
+      [3, -1],
+    ]);
+  });
+  d.leader({ block: "SYMBOL" }, { style: "N", at: [4, 6], to: [0, 4] });
+  d.leader({ block: "SYMBOL" }, { style: "N", at: [-4, 6], to: [0, 4] });
   d.tableStyle({ name: "PARTS", textHeight: 0.1 });
   d.table({
     style: "PARTS",

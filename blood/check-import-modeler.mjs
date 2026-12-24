@@ -13,7 +13,7 @@ import { f } from "../src/read/dwg/schema.ts";
 import { copyOf } from "../src/write/dwg/edit.ts";
 import { Records } from "../src/write/dwg/edit-records.ts";
 import { encodeObject } from "../src/write/dwg/object-frame.ts";
-import { modelerBinary, modelerText } from "./check-modeler.mjs";
+import { modelerBinary, modelerText } from "./modeler-records.mjs";
 
 const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
 let checks = 0;

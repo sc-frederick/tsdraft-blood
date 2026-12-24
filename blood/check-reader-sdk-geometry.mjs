@@ -5,7 +5,7 @@ import { decipherSat, fromJSON, readDWG, readDXF, toDWG, toDXF } from "../src/in
 import { legacyDrawing } from "./legacy-dwg-fixtures.mjs";
 import { extraFile, heavy, multiline } from "./legacy-dwg-extra.mjs";
 import { cadFixtures } from "./check-cad-dxf.mjs";
-import { modelerText } from "./check-modeler.mjs";
+import { modelerText } from "./modeler-records.mjs";
 
 function measure(e) {
   switch (e.kind) {
