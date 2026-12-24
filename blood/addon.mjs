@@ -30,6 +30,15 @@ export function addonEngine(path, make = createEngine) {
   return make(call);
 }
 
+// Deno refuses to read the environment without --allow-env.
+function wanted() {
+  try {
+    return process.env.TSDRAFT_BACKEND;
+  } catch {
+    return undefined;
+  }
+}
+
 // Why a package's addon may not load here: it isn't installed, an old or other C library,
 // --no-addons, or Node's permission model. Never hide a missing ABI operation.
 const unavailable = [
@@ -43,13 +52,16 @@ function attempt(run) {
   try {
     return run();
   } catch (error) {
-    if (process.env.TSDRAFT_BACKEND === "native" || !unavailable.includes(error?.code)) throw error;
+    // Deno's error for a missing permission has no code.
+    const known = unavailable.includes(error?.code) || error?.name === "NotCapable";
+
+    if (wanted() === "native" || !known) throw error;
   }
 }
 
 // The addon in the native archive, which also holds Wasm for other platforms.
 export function preferredAddon(file, make = createEngine) {
-  const backend = process.env.TSDRAFT_BACKEND;
+  const backend = wanted();
 
   if (backend === "wasm") return;
 
@@ -65,7 +77,7 @@ export function preferredAddon(file, make = createEngine) {
 // The addon in this platform's own package, which npm installs beside this one where there is one.
 // Only the same version has the same operations, so any other is left alone.
 export function platformAddon(version, make = createEngine) {
-  const backend = process.env.TSDRAFT_BACKEND;
+  const backend = wanted();
 
   if (backend === "wasm") return;
   const name = `@tsdraft/${process.platform}-${process.arch}`;

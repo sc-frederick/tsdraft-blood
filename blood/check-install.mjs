@@ -87,6 +87,12 @@ assert.deepEqual(toDWG(drawing), expected(drawing));
 console.log(used);
 `;
 
+// Refuses the environment and the addon as Deno does without --allow-env and --allow-ffi.
+const refuse = `const no = () => { throw Object.assign(new Error("Requires access"), { name: "NotCapable" }); };
+process.env = new Proxy({}, { get: no });
+process.dlopen = no;
+`;
+
 async function install(name, ...options) {
   const project = join(folder, name);
   mkdirSync(project);
@@ -121,6 +127,8 @@ try {
   assert.equal(await engine(project, { backend: "wasm" }), "wasm");
   assert.equal(await engine(project, { flags: ["--no-addons"] }), "wasm");
   assert.equal(await engine(project, { flags: ["--permission", "--allow-fs-read=*"] }), "wasm");
+  writeFileSync(join(project, "refuse.mjs"), refuse);
+  assert.equal(await engine(project, { flags: ["--import", "./refuse.mjs"] }), "wasm");
 
   // What npm picks for other machines. Linux on Alpine has another C library.
   const machines = [
