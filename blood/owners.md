@@ -1,6 +1,6 @@
 # Who answers each public call
 
-`createEngine` in [engine.mjs](engine.mjs) sends 22 public calls to Blood. TypeScript answers the rest,
+`createEngine` in [engine.mjs](engine.mjs) sends 19 public calls to Blood. TypeScript answers the rest,
 including `createDrawing`, `DrawingBuilder` and `editDrawing`.
 
 A call goes to Blood when it does enough work at once to repay packing the drawing, and it is
@@ -15,33 +15,30 @@ or from the library's tests.
 
 ## Blood
 
-| Call               | Small: TypeScript |  Wasm | Native | Permit set: TypeScript | Wasm | Native |
-| ------------------ | ----------------: | ----: | -----: | ---------------------: | ---: | -----: |
-| `checkDrawingRead` |               0.1 |   0.1 |    0.1 |                    224 |  297 |    229 |
-| `checkEditedCopy`  |                27 |    27 |     22 |                   2712 | 2974 |   3066 |
-| `drawCallouts`     |               110 |    20 |     17 |                    523 |  354 |    302 |
-| `dxfStructure`     |               0.6 |   0.3 |  0.099 |                    325 |   63 |     37 |
-| `editDWG`          |                46 |    24 |     36 |                    574 |  393 |    441 |
-| `editDXF`          |                10 |   9.7 |    6.4 |                    289 |  302 |    301 |
-| `fromJSON`         |               0.4 |   0.2 |  0.066 |                    283 |   27 |     23 |
-| `lint`             |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
-| `lintDWG`          |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
-| `lintEdit`         |                11 |   1.7 |    0.3 |                     39 |  223 |    254 |
-| `placeCallouts`    |                72 |    20 |     15 |                    437 |  254 |    217 |
-| `readDWG`          |               5.6 |   1.3 |    1.9 |                    568 |  620 |    586 |
-| `readDXF`          |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
-| `readPicture`      |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
-| `svgToPDF`\*       |               1.2 |   1.1 |        |                        |      |        |
-| `toDWG`            |               8.5 |   2.5 |    0.9 |                   2011 |  274 |    215 |
-| `toDXF`            |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
-| `toPDF`            |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
-| `toSVG`            |               0.1 |   0.2 |    0.2 |                     17 |  101 |    104 |
+| Call            | Small: TypeScript |  Wasm | Native | Permit set: TypeScript | Wasm | Native |
+| --------------- | ----------------: | ----: | -----: | ---------------------: | ---: | -----: |
+| `drawCallouts`  |               110 |    20 |     17 |                    523 |  354 |    302 |
+| `dxfStructure`  |               0.6 |   0.3 |  0.099 |                    325 |   63 |     37 |
+| `editDWG`       |                46 |    24 |     36 |                    574 |  393 |    441 |
+| `editDXF`       |                10 |   9.7 |    6.4 |                    289 |  302 |    301 |
+| `fromJSON`      |               0.4 |   0.2 |  0.066 |                    283 |   27 |     23 |
+| `lint`          |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
+| `lintDWG`       |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
+| `placeCallouts` |                72 |    20 |     15 |                    437 |  254 |    217 |
+| `readDWG`       |               5.6 |   1.3 |    1.9 |                    568 |  620 |    586 |
+| `readDXF`       |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
+| `readPicture`   |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
+| `svgToPDF`\*    |               1.2 |   1.1 |        |                        |      |        |
+| `toDWG`         |               8.5 |   2.5 |    0.9 |                   2011 |  274 |    215 |
+| `toDXF`         |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
+| `toPDF`         |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
+| `toSVG`         |               0.1 |   0.2 |    0.2 |                     17 |  101 |    104 |
 
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
 
-`lintEdit`, `toSVG`, `checkDrawingRead` and `checkEditedCopy` are still slower in Blood on the permit
-set. They stay because linting, editing and plotting belong to Blood, and packing takes most of that time.
+`toSVG` is still slower in Blood on the permit set. It stays because plotting belongs to Blood, and
+packing takes most of that time.
 
 ## TypeScript, over 1 ms in either language
 
@@ -49,6 +46,8 @@ set. They stay because linting, editing and plotting belong to Blood, and packin
 | ----------------------- | ----------------: | ----: | -----: | ---------------------: | ---: | -----: |
 | `addedBlocks`           |            <0.001 | 0.011 |  0.014 |                    2.5 |  3.0 |    0.4 |
 | `addedOf`               |               2.7 |   6.3 |    4.2 |                    4.3 |  6.6 |    7.2 |
+| `checkDrawingRead`      |               0.1 |   0.1 |    0.1 |                    224 |  297 |    229 |
+| `checkEditedCopy`       |                27 |    27 |     22 |                   2712 | 2974 |   3066 |
 | `checkIntent`           |                   |       |        |                    1.0 |  149 |     70 |
 | `copyPlanOf`            |             0.028 | 0.049 |  0.025 |                    2.9 |  8.2 |    9.3 |
 | `drawingImages`         |            <0.001 | 0.020 |  0.010 |                    0.5 |  9.4 |    7.7 |
@@ -64,6 +63,7 @@ set. They stay because linting, editing and plotting belong to Blood, and packin
 | `joinPicture`           |             0.002 | 0.050 |  0.027 |                  0.013 |   13 |    2.8 |
 | `leaderCount`\*         |             0.002 |   0.2 |    0.2 |                    0.3 |   68 |     86 |
 | `leaderPlacesBlock`     |            <0.001 | 0.020 |  0.020 |                    0.1 |   23 |     20 |
+| `lintEdit`              |                11 |   1.7 |    0.3 |                     39 |  223 |    254 |
 | `pictureDrawing`        |             0.030 |   0.2 |    0.2 |                     57 |  418 |    260 |
 | `planAdditions`         |               9.5 |   7.8 |     14 |                    2.5 |  4.3 |    5.6 |
 | `readAdditionsFile`     |             0.012 | 0.058 |  0.041 |                    5.9 |   17 |     16 |
@@ -71,6 +71,11 @@ set. They stay because linting, editing and plotting belong to Blood, and packin
 | `tableBox`\*            |             0.044 | 0.078 |  0.067 |                    0.8 |  1.1 |    1.3 |
 | `tablePicture`\*        |             0.052 |   0.1 |    0.1 |                    0.8 |  2.0 |    1.5 |
 | `toJSON`                |             0.015 | 0.027 |  0.022 |                    6.3 |   24 |     23 |
+
+Blood is quicker for two of these in part. `checkEditedCopy` for a DXF takes half as long in Blood, but
+for a DWG three times as long, so over both it comes out even. `lintEdit` is quicker in Blood for a tiny
+drawing, or for an edit that adds thousands of entities to one. The standalone command and Blood's own
+edits keep Blood's copies.
 
 ## TypeScript, small answers
 

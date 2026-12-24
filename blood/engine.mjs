@@ -184,8 +184,6 @@ export const symbols = [
 // can be packed. See owners.md for the timings.
 const bloodCalls = new Set([
   "OlePictures",
-  "checkDrawingRead",
-  "checkEditedCopy",
   "drawCallouts",
   "dwgEditor",
   "dxfEditor",
@@ -195,7 +193,6 @@ const bloodCalls = new Set([
   "fromJSON",
   "lint",
   "lintDWG",
-  "lintEdit",
   "placeCallouts",
   "readDWG",
   "readDXF",
