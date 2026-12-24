@@ -2,7 +2,8 @@ name: Update Blood
 
 # Move to a new Blood release once all of CI passes on it. The update goes on a
 # branch, and this branch only moves to the commit that was tested. A release
-# that fails is left on its branch and not tried again by itself.
+# that fails is tried once more by the next run, in case a test was flaky. Its
+# second commit says "Try: 2", and one that says so is not tried again.
 on:
   schedule:
     - cron: "17 */6 * * *"
@@ -39,6 +40,7 @@ jobs:
       pull-requests: read
     outputs:
       version: ${{ steps.find.outputs.version }}
+      try: ${{ steps.find.outputs.try }}
     steps:
       - id: find
         env:
@@ -55,6 +57,8 @@ jobs:
             exit
           fi
 
+          # A try by hand is the last one too.
+          try=2
           if [ "$AGAIN" != true ]; then
             # Count only this repository's branches, so a fork can't hold back an update.
             pr=$(gh api --paginate "repos/$GH_REPO/pulls?state=all&base=$BASE&per_page=100" |
@@ -64,15 +68,22 @@ jobs:
               say "Blood $new already has a PR: $pr"
               exit
             fi
-            tried=$(gh api "repos/$GH_REPO/git/matching-refs/heads/update/blood-$new" --jq '.[].ref')
-            if grep -qx "refs/heads/update/blood-$new" <<<"$tried"; then
-              say "Blood $new was tried and is on the branch update/blood-$new."
-              exit
+            tried=$(gh api "repos/$GH_REPO/git/matching-refs/heads/update/blood-$new" |
+              jq -r --arg ref "refs/heads/update/blood-$new" '.[] | select(.ref == $ref) | .object.sha')
+            if [ -z "$tried" ]; then
+              try=1
+            else
+              once=$(gh api "repos/$GH_REPO/git/commits/$tried" |
+                jq '.committer.email == env.BOT and (.message | split("\n") | any(. == "Try: 2") | not)')
+              if [ "$once" != true ]; then
+                say "Blood $new was tried twice, or someone is working on it. See the branch update/blood-$new."
+                exit
+              fi
             fi
           fi
 
-          say "Updating Blood $now to $new."
-          echo "version=$new" >>"$GITHUB_OUTPUT"
+          say "Updating Blood $now to $new, try $try."
+          printf '%s\n' "version=$new" "try=$try" >>"$GITHUB_OUTPUT"
 
   # This checks the release and changes files. It runs nothing from the release.
   prepare:
@@ -87,6 +98,7 @@ jobs:
       sha: ${{ steps.update.outputs.sha }}
     env:
       VERSION: ${{ needs.find.outputs.version }}
+      TRY: ${{ needs.find.outputs.try }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,6 +114,8 @@ jobs:
             exit 1
           fi
           blood/update-toolchain.sh "$VERSION"
+          # Recorded before the test, so a run that dies can't lose count.
+          [ "$TRY" = 1 ] || git commit --amend --no-edit --trailer "Try: 2"
           git push --force origin "HEAD:refs/heads/$branch"
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
 
@@ -127,18 +141,25 @@ jobs:
     env:
       VERSION: ${{ needs.find.outputs.version }}
       SHA: ${{ needs.prepare.outputs.sha }}
+      AGAIN: ${{ inputs.again }}
     steps:
       - run: |
           # GitHub refuses this when the branch has moved on since the test.
           if ! gh api --method PATCH "repos/$GH_REPO/git/refs/heads/$BASE" -f sha="$SHA" -F force=false >/dev/null; then
-            gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
-            echo "Blood $VERSION passed, but \`$BASE\` has changed since. The next run tries again." | tee -a "$GITHUB_STEP_SUMMARY"
+            next="Run it by hand again."
+            if [ "$AGAIN" != true ]; then
+              # Without its branch the release counts as new.
+              gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
+              next="The next run tries again."
+            fi
+            echo "Blood $VERSION passed, but \`$BASE\` has changed since. $next" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "\`$BASE\` now uses Blood $VERSION, at $SHA." | tee -a "$GITHUB_STEP_SUMMARY"
           gh api --method DELETE "repos/$GH_REPO/git/refs/heads/update/blood-$VERSION"
       - &replace
         name: Close the PRs of older releases
+        if: needs.test.result == 'success' || needs.find.outputs.try == '2'
         run: |
           gh api --paginate "repos/$GH_REPO/pulls?state=open&base=$BASE&per_page=100" |
             jq -r '.[] | select(.head.repo.full_name == env.GH_REPO) | select(.head.ref | startswith("update/blood-")) | "\(.number) \(.head.ref)"' |
@@ -158,6 +179,7 @@ jobs:
       pull-requests: write
     env:
       VERSION: ${{ needs.find.outputs.version }}
+      TRY: ${{ needs.find.outputs.try }}
       SHA: ${{ needs.prepare.outputs.sha }}
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -169,14 +191,17 @@ jobs:
             gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
               jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") |
                 "- [\(.name)](\(.html_url)): " + (first(.steps[] | select(.conclusion == "failure") | .name) // .conclusion)'
-            if [ -n "$SHA" ]; then
+            if [ -n "$SHA" ] && [ "$TRY" = 1 ]; then
+              echo
+              echo "The next run tries it once more, in case a test was flaky."
+            elif [ -n "$SHA" ]; then
               echo
               echo "The update is on \`update/blood-$VERSION\` at $SHA. Push the fixes there and merge it as usual."
             fi
           } >body.md
           tee -a "$GITHUB_STEP_SUMMARY" <body.md
       - name: Open its PR
-        if: needs.prepare.outputs.sha
+        if: needs.prepare.outputs.sha && needs.find.outputs.try == '2'
         run: |
           branch=update/blood-$VERSION
           number=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%/*}:$branch" --jq '.[0].number // empty')

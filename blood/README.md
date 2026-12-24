@@ -76,32 +76,48 @@ To count here instead, build Wasm and run `pnpm build:lib`, then run
 
 ### Speed limits
 
-CI times our package and the published `tsdraft@0.9.2` on the permit set, taking
+CI times our package and a published `tsdraft`, now 0.9.2, on the permit set, taking
 turns in one process, and divides each time of ours by the one beside it. A job
 fails when the median of 15 rounds is over its limit in
 [speed-limits.json](speed-limits.json), and again in a new process. Only the
-ratio counts, so the machine's own speed doesn't matter. The same code has
-measured within 5% from run to run in a sandbox.
+ratio counts, so the machine's own speed matters little.
 
-Each limit is about 1.3 times the ratio when it was set. It catches a job that
-gets clearly slower, such as the builder going back through Blood, and not a
-few percent. For those, compare the ratios in the logs of two runs. `lintEdit`,
-`checkDrawingRead` and `checkEditedCopy` are measured but have no limit yet.
+Limits come from CI runs, never from a sandbox or a laptop, because some machines
+favor one side. Each is 1.3 times the highest ratio in two or three runs of the
+same code. Such runs have differed by 12%, so less room would fail at random. A
+limit catches a job that gets clearly slower, such as the builder going back
+through Blood, and not a few percent. For those, time both versions in turn on
+one machine. `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured
+but have no limit yet.
 
 A change that makes a job faster should lower its limit in the same PR, or the
-gain can be lost without anyone noticing. This takes the result of that PR's
-run, and only ever lowers a limit:
+gain can be lost without anyone noticing. Once CI has run twice on that code, on
+the PR or on `blood`, give it those runs:
 
 ```sh
-node blood/speed.mjs tighten <run id>
+node blood/speed.mjs limits <run id> <run id>
 ```
 
-To hold a job tighter than that, or to give one its first limit, edit the file.
-Leave at least 15% over the highest ratio you see in three runs. Raising a
-limit is an edit too, so the PR has to say why.
+It sets every limit, up or down, and prints the ratios behind each. Put any that
+go up in the PR, with the reason. To give another job a limit, add its name to
+[speed-limits.json](speed-limits.json) with any number, and run this.
 
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
+
+Both packages draw today's [plan set](../examples/plan-set/), so the published one
+must know every call the set makes. When a PR has the set use a newer call, the
+speed job stops with an error from the published package. A newer option can
+instead be ignored there, which shows as a sudden jump in the ratios. Either way,
+in that PR:
+
+1. Point `tsdraft-published` in [package.json](../package.json) at the first
+   release with the call and run `pnpm install`. pnpm refuses one less than a day
+   old unless [pnpm-workspace.yaml](../pnpm-workspace.yaml) lists it. If no release
+   has the call yet, leave it out of the plan set until one does.
+2. Compare the new ratios with the last run on `blood`. They move if tsdraft's own
+   speed changed between the two releases. If they did, set the limits again as
+   above, and give the old and new ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
 It takes about three minutes and needs a machine that is otherwise idle.
@@ -785,8 +801,7 @@ disk access and engine startup.
   intent, [text inspection](inspect.blood) and [dimension inspection](inspect-dimensions.blood).
   The npm library builds drawings and edits in TypeScript. A permit set takes
   about 16,000 small calls, and preparing each one for Blood costs more than
-  the work it does. The adapters for the [drawing builder](author-api.mjs) and
-  the [edit builder](edit-builder.mjs) are no longer connected.
+  the work it does. [Who answers each public call](owners.md) lists the rest.
 - **DWG** includes [AC1032 output](dwg.blood), [container and object
   reads](import-dwg.blood), [older formats](legacy-dwg.blood), compression,
   handle maps, checksums and supported edits. The format-specific test
@@ -923,12 +938,18 @@ clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
 for a newer release. It checks the release's signature and checksum, puts the
 update on a branch, runs the whole of CI on it and moves `blood` to that exact
-commit if everything passes. If something fails, the run fails, its summary lists
-what broke, and the update stays on its branch, `update/blood-<version>`. It also
-opens one PR with that list if the repository lets Actions open PRs (Settings,
-Actions, General). It doesn't try that release again. A newer release replaces it.
+commit if everything passes.
 
-To finish an update that failed, push the fixes to its branch and merge it with a PR.
+If something fails, the run fails and its summary lists what broke. The next run
+tries that release once more, in case a test was flaky. If it fails again, the
+workflow opens one PR with the list and leaves that release alone. A newer
+release replaces it. The update stays on its branch, `update/blood-<version>`,
+where the last commit says `Try: 2` once both tries are used. A run that can't
+fetch or apply the release has tested nothing, so it doesn't count.
+
+To finish an update that failed, push the fixes to its branch and merge its PR.
+A release isn't retried once someone else's commit is on its branch.
+
 To try again from the start, run the workflow by hand with "Try again" ticked:
 
 ```sh

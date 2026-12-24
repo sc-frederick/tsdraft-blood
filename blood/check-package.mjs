@@ -250,6 +250,13 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.equal(external.layouts[0].svg, "foreign A");
     const alone = batch.drawingPictures(api, sheet, {}, false);
     assert.deepEqual(alone, { model: original.toSVG(sheet, { margin: 0 }), layouts: [] });
+    // The picture of the model alone keeps the blocks a drawing inherits.
+    const doors = api.createDrawing();
+    doors.block("DOOR", {}, () => doors.line([0, 0], [50, 50]));
+    doors.insert("DOOR", [5, 5]);
+    const { blocks, ...own } = doors.build();
+    const heir = Object.assign(Object.create({ blocks }), own);
+    assert.equal(batch.drawingPictures(api, heir, {}, false).model, original.toSVG(heir, { margin: 0 }));
     const warnings = await worker("worker/diagnostics");
     other.inspectText = () => [{ rule: "custom", message: "used caller's library", severity: "warning" }];
     assert.equal(warnings.textWarnings(other, sheet, {}, false)[0].rule, "custom");

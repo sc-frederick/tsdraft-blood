@@ -4,19 +4,20 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import * as reference from "../src/index.ts";
 import { registerAuditEditors } from "./edit-audit.mjs";
+import { svgEngine } from "./svg-engine.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
 async function selected(backend) {
-  if (backend === "native") return (await import("./native.mjs")).nativeEngine();
+  if (backend === "native") return (await import("./native.mjs")).nativeEngine(svgEngine);
 
   if (backend === "addon") {
     const { addonEngine } = await import("./addon.mjs");
     const { addonName } = await import("./build-addon.mjs");
 
-    return addonEngine("./dist/" + addonName);
+    return addonEngine("./dist/" + addonName, svgEngine);
   }
 
-  return wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)));
+  return wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)), svgEngine);
 }
 
 const built = await selected(process.env.TSDRAFT_BACKEND);

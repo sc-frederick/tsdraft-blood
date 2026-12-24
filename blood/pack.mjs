@@ -190,8 +190,10 @@ export function drawingDiagnostics(library, drawing, refs, found) {
 export function drawingPictures(library, drawing, options, sheets) {
   if (library === installed) {
     // The picture of a large model space takes half as long this way as in toSVG.
+    // A copy would lose what a drawing inherits, so only a plain one is copied.
+    const plain = sheets || Object.getPrototypeOf(drawing) === Object.prototype;
     const drawn = sheets ? drawing : { ...drawing, layouts: [] };
-    const pictures = engine.drawingPictures(drawn, { margin: 0, ...options });
+    const pictures = plain && engine.drawingPictures(drawn, { margin: 0, ...options });
     if (pictures) {
       for (const [i, sheet] of pictures.layouts.entries()) {
         const layout = drawing.layouts[i];
