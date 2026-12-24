@@ -46,3 +46,14 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
   ```
 
 - A workspace may not hold symbolic links, and only `workspace.blood` may name the toolchain.
+- A type with a `[u8]` field counts as something that can keep a borrow, and `std.json.Doc` has one. So
+  this is refused as `LenderKilled`, though `put` copies the name and no `from` says otherwise:
+
+  ```blood
+  pub struct A { list: Vec<str> = [], doc: std.json.Doc }
+  pub fn A.put(mut a: A, name: str) { a.list.push(name.clone()) }
+  pub fn all(mut a: A) { for x in names() { a.put(x.name) } }
+  ```
+
+  `Box<Doc>` and `Vec<Doc>` don't help. A `Vec<u8>` or `str` does, so `EditBuilder` holds its read as text
+  and parses it when a call needs it. A type that callers pass borrowed names to can't hold a `Doc`.

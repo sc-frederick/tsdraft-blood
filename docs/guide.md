@@ -276,7 +276,7 @@ Inspect each nonempty sheet before model space, in the order shown. The brief re
 violations. Only the pictures show whether you drew what you meant.
 
 On each sheet, look for text cut by the viewport frame, upside-down labels (see
-[upright labels](editing.md#upright-labels)) and additions that clash with the viewport contents.
+rotated 180° with [`e.transform`](editing.md#erase-and-move)) and additions that clash with the viewport contents.
 
 ### 3. Look closer
 
@@ -440,7 +440,7 @@ Say what you made, which checks ran, what they showed and what no check covered.
 - A new drawing over a read file. It imports nothing from that file and its pictures omit the file.
 
 To keep notes clear of a read file, use
-[`draw_callouts`](editing.md#notes-over-a-file-you-do-not-deliver). For text clearance, use
+[`draw_callouts`](editing.md#callouts-placed-clear). For text clearance, use
 [`tsdraft render plan.blood --ratio 480 --over survey.dxf`](command.md#the-json).
 
 To change a firm's DXF or DWG, write an edit file.
