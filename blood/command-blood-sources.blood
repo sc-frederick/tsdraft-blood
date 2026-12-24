@@ -1,0 +1,251 @@
+// The files of one drawing. Only the operand and the files it includes are
+// compiled. Nothing is ever chosen by a drawing's data, a CAD file or a message.
+namespace tsdraft
+
+priv const BLOOD_FILES: u64 = 256
+priv const BLOOD_BYTES: u64 = 16777216
+priv const BLOOD_SPACE: str = "drawing"
+
+priv struct BloodSource {
+    priv path: str
+    priv text: str
+    // Bytes put in front of the first line so the file has a namespace.
+    priv shift: u64
+    priv space: str
+}
+
+priv struct BloodForm {
+    priv names: Map<str,str> = Map.new()
+    priv lines: Map<str,u64> = Map.new()
+}
+
+priv fn blood_name(path: str) -> bool { (std.path.extension(path) ?? "") == "blood" }
+
+// Only a declaration at the start of a line counts. A nested item is indented.
+priv fn blood_form(text: str) -> BloodForm {
+    let form = BloodForm {}
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        for name in ["drawing","edit","source","xrefs","intent","standard"] {
+            let head = "pub fn $name("
+            let at = if line.starts_with(head) { 0u64 } else if line.starts_with("namespace ") {
+                line.find("; $head") ?? continue
+            } else { continue }
+            // The signature ends at the first brace. It may span lines.
+            let sign = line[at..line.len()].clone()
+            let next = i+1
+            while !sign.contains("{") && next < lines.len() && next < i+20 {
+                sign.push(" ")
+                sign.push(lines[next])
+                next += 1
+            }
+            let end = sign.find("{") ?? sign.len()
+            if sign.contains("fails {") { end = std.num.max(end,(sign.find("fails {") ?? 0)+7) }
+            form.names.insert(name.clone(),sign[0..end].clone())
+            form.lines.insert(name.clone(),i+1)
+        }
+    }
+    move form
+}
+
+priv fn blood_has(form: BloodForm, name: str) -> bool { form.names.contains(name) }
+priv fn blood_fails(form: BloodForm, name: str) -> bool {
+    (form.names.get_cloned(name) ?? "").contains(" fails ")
+}
+
+// Two commas outside nested brackets make three parameters.
+priv fn blood_params(form: BloodForm, name: str) -> u64 {
+    let sign = form.names.get_cloned(name) ?? return 0
+    let start = sign.find("(") ?? return 0
+    let depth = 0u64
+    let count = 0u64
+    let filled = false
+    for i in start..sign.len() {
+        let c = sign.byte(i)
+        if c == '(' || c == '<' || c == '[' { depth += 1; continue }
+        if c == '>' && i > 0 && sign.byte(i-1) == '-' { continue }
+        if c == ')' || c == '>' || c == ']' {
+            if depth <= 1 { break }
+            depth -= 1
+            continue
+        }
+        if depth == 1 && c == ',' { count += 1; filled = false; continue }
+        if c != ' ' && c != '\n' && c != '\t' { filled = true }
+    }
+    if filled { count+1 } else { count }
+}
+
+// The namespace is optional. Adding it to the first line keeps every line
+// number, and a doc comment there becomes an ordinary comment.
+priv fn blood_source(path: str, text: str, space: str) -> BloodSource {
+    for line in text.split("\n") {
+        let row = def_trim(line)
+        if row.is_empty() || row.starts_with("//") { continue }
+        if row.starts_with("namespace ") {
+            let rest = row[10..row.len()].clone()
+            let end = rest.len()
+            for mark in [";"," ","/"] { end = std.num.min(end,rest.find(mark) ?? rest.len()) }
+            return BloodSource { path:path.clone(),text:text.clone(),shift:0,space:rest[0..end].clone() }
+        }
+        break
+    }
+    let head = "namespace $space; "
+    let body = if text.starts_with("///") { "// ${text[3..text.len()]}" } else { text.clone() }
+    BloodSource { path:path.clone(),text:"$head$body",shift:head.len(),space:space.clone() }
+}
+
+priv fn blood_text(path: str) -> str needs { std.sys.Fs } fails { DrawingError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path,1048576) catch {
+        std.sys.IoError { kind, .. } => fail drawing_error("Cannot read $path: ${kind.message()}")
+    }
+    std.text.from_utf8_slice(bytes) ?? fail drawing_error("Expected UTF-8 in $path")
+}
+
+// Skip output, hidden and test files. A file in a folder that is a drawing
+// or an edit of its own is another drawing, not a part of this one.
+priv fn blood_folder(folder: str, mut out: Vec<str>, mut sources: DevFiles, depth: u64 = 0)
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    if depth > 16 { fail drawing_error("Too many nested folders under $folder") }
+    dev_files_record(mut sources,folder,dev_version(folder))?
+    let names: Vec<str> = []
+    for item in std.sys.Fs.list(folder)? { names.push(item.name.clone()) }
+    names.sort()
+    for name in names {
+        if name.starts_with(".") || name == "out" { continue }
+        let path = std.path.join(folder,name)
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+        if info.kind == .Dir { blood_folder(path,mut out,mut sources,depth+1)?; continue }
+        if info.kind != .File || !blood_name(name) || name == "package.blood" || name == "workspace.blood" ||
+            name.ends_with("_tests.blood") || name.ends_with("-tests.blood") { continue }
+        if out.len() >= BLOOD_FILES { fail drawing_error("A drawing can have up to $BLOOD_FILES files") }
+        out.push(move path)
+    }
+}
+
+// "// include ../lib/border.blood" adds a file, "// include sheets/" a folder.
+priv fn blood_includes(line: str) -> str {
+    let row = def_trim(line)
+    if !row.starts_with("// include ") { return "" }
+    let name = def_trim(row[11..row.len()])
+    if name.ends_with(".blood") || name.ends_with("/") { name.clone() } else { "" }
+}
+
+priv fn blood_gather(main: str, folder: str, mut sources: DevFiles, mut problem: BloodProblem) -> Vec<BloodSource>
+    needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let queue: Vec<(str,bool)> = [(main.clone(),true)]
+    if !folder.is_empty() {
+        let found: Vec<str> = []
+        blood_folder(folder,mut found,mut sources)?
+        for path in found { queue.push((path.clone(),false)) }
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let result: Vec<BloodSource> = []
+    let space = BLOOD_SPACE.clone()
+    let bytes = 0u64
+    let at = 0u64
+    while at < queue.len() {
+        let (path,named) = queue[at].clone()
+        at += 1
+        if !seen.insert(path.clone()) { continue }
+        let version = dev_version(path)
+        let text = blood_text(path)?
+        dev_files_record(mut sources,path,move version)?
+        let form = blood_form(text)
+        if !named && (blood_has(form,"drawing") || blood_has(form,"edit")) { continue }
+        bytes += text.len()
+        if result.len() >= BLOOD_FILES || bytes > BLOOD_BYTES {
+            fail drawing_error("A drawing can have up to $BLOOD_FILES files and 16 MiB of text")
+        }
+        let parent = std.path.parent(path) ?? "/"
+        let number = 0u64
+        for line in text.split("\n") {
+            number += 1
+            let name = blood_includes(line)
+            if name.is_empty() { continue }
+            let target = shows_path(parent,name)
+            if !(std.sys.Fs.exists(target) ?? false) {
+                dev_files_record(mut sources,target,.None)?
+                problem.file = path.clone()
+                problem.line = number
+                fail drawing_error("$name does not exist")
+            }
+            if name.ends_with("/") {
+                let found: Vec<str> = []
+                blood_folder(target,mut found,mut sources)?
+                for item in found { queue.push((item.clone(),false)) }
+            } else { queue.push((move target,true)) }
+        }
+        let source = blood_source(path,text,space)
+        if result.is_empty() { space = source.space.clone() }
+        result.push(move source)
+    }
+    move result
+}
+
+// A folder stands for the one file in it that draws or edits.
+priv fn blood_main(folder: str) -> str needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let found: Vec<str> = []
+    let ignored = DevFiles {}
+    blood_folder(folder,mut found,mut ignored)?
+    let main = ""
+    for path in found {
+        let form = blood_form(blood_text(path)?)
+        if !blood_has(form,"drawing") && !blood_has(form,"edit") { continue }
+        if !main.is_empty() { fail drawing_error("$folder has several drawings, $main and $path. Name one of them") }
+        main = path.clone()
+    }
+    if main.is_empty() { fail drawing_error("No file in $folder has pub fn drawing() or pub fn edit()") }
+    move main
+}
+
+// A name that another file nearby defines most likely needs an include.
+priv fn blood_definer(main: str, name: str, used: [str]) -> str needs { std.sys.Fs } {
+    let folder = std.path.parent(main) ?? return ""
+    let found: Vec<str> = []
+    let ignored = DevFiles {}
+    blood_folder(folder,mut found,mut ignored) catch {
+        DrawingError { .. } => return ""
+        std.sys.IoError { .. } => return ""
+    }
+    for path in found {
+        if lint_has(used,path) { continue }
+        for line in (blood_text(path) ?? continue).split("\n") {
+            for kind in ["fn","const","struct","enum"] {
+                let start = "$kind $name"
+                let at = if line.starts_with(start) { 0u64 } else if line.starts_with("pub $start") { 4u64 } else { continue }
+                let end = at+start.len()
+                if end == line.len() || lint_has(["(",":"," ","<"],line[end..end+1]) {
+                    return std.path.relative(folder,path)
+                }
+            }
+        }
+    }
+    ""
+}
+
+// An edit file changes a CAD file. Any other .blood file draws one.
+priv fn blood_kind(path: str) -> str needs { std.sys.Fs } fails { DrawingError } {
+    if blood_has(blood_form(blood_text(path)?),"edit") { "edit-module" } else { "module" }
+}
+
+test "a drawing file names its functions and parameters" {
+    let form = blood_form("namespace a; pub fn drawing() -> X fails { E } {\n}\npub fn edit(mut e: E, read: Map<str,u64>,\n  refs: R) {\n}\n// pub fn source() {\n")
+    assert blood_has(form,"drawing") && blood_fails(form,"drawing") && blood_params(form,"drawing") == 0
+    assert blood_has(form,"edit") && !blood_fails(form,"edit") && blood_params(form,"edit") == 3
+    assert !blood_has(form,"source")
+}
+
+test "a namespace is added without moving a line" {
+    let a = blood_source("/a.blood","/// Plan\npub fn drawing() {}\n","drawing")
+    assert a.text == "namespace drawing; // Plan\npub fn drawing() {}\n" || a.text == "namespace drawing; //  Plan\npub fn drawing() {}\n"
+    assert a.shift == 19
+    let b = blood_source("/b.blood","// Plan\nnamespace house.plan\n","drawing")
+    assert b.space == "house.plan" && b.shift == 0
+}
+
+test "only a path makes an include" {
+    assert blood_includes("// include ../lib/a.blood") == "../lib/a.blood"
+    assert blood_includes("// include sheets/") == "sheets/"
+    assert blood_includes("// include the site notes") == ""
+}
