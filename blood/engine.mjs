@@ -204,7 +204,6 @@ const bloodCalls = new Set([
   "toDWG",
   "toDXF",
   "toPDF",
-  "toSVG",
 ]);
 
 export function createEngine(call) {

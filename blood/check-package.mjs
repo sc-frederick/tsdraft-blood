@@ -78,7 +78,7 @@ function checkCalls() {
   const calls = read("calls").split("\n");
   assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
   assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
-  assert.ok(calls.includes("tsdraft_output"), "Blood rendered the drawing");
+  assert.ok(calls.includes("tsdraft_output"), "Blood wrote the DXF and PDF");
 }
 
 try {
@@ -248,6 +248,8 @@ export { createSession, toPNG, fromBytes, dxf };
     const external = batch.drawingPictures(other, sheet, {}, true);
     assert.equal(external.model, "foreign model");
     assert.equal(external.layouts[0].svg, "foreign A");
+    const alone = batch.drawingPictures(api, sheet, {}, false);
+    assert.deepEqual(alone, { model: original.toSVG(sheet, { margin: 0 }), layouts: [] });
     const warnings = await worker("worker/diagnostics");
     other.inspectText = () => [{ rule: "custom", message: "used caller's library", severity: "warning" }];
     assert.equal(warnings.textWarnings(other, sheet, {}, false)[0].rule, "custom");
