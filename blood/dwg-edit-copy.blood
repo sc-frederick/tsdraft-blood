@@ -1,0 +1,591 @@
+// An edit's copies in a DWG. Each record a copy takes, the entity, its
+// attributes or vertices, what it owns at any depth and a dimension's picture,
+// is decoded, transformed and encoded again at the handle the plan gives it.
+// Each handle it holds is coded against its new one: a reference to a record
+// the same statement copies names that record's copy, and a reactor that names
+// a record outside the copy is left out. copy.ts and edit-copy.ts are the
+// reference.
+namespace tsdraft
+
+priv struct DeCopied {
+    statement: u64
+    of: str
+    picture: str = ""
+    // Each anonymous block an insert's copy makes anew, and its new name.
+    blocks: Vec<(str,str)> = []
+}
+
+priv struct DeCopyPlan {
+    copies: Vec<DeCopied> = []
+    // The handle of each record the read shows, by the statement and the
+    // record, and for one of a block made anew by the insert too.
+    handles: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    high: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    next: u64
+}
+
+pub fn DeCopyPlan.take(mut p: DeCopyPlan, scope: str, e: std.json.DocNode) {
+    if e.get("handle").is_none() { return }
+    p.handles.insert("$scope/${le_handle(e)}",p.next)
+    p.next += 1
+}
+
+// A block's record, its entities with their attributes, then its attribute definitions.
+pub fn DeCopyPlan.number(mut p: DeCopyPlan, scope: str, b: std.json.DocNode) {
+    p.take(scope,b)
+    let list = cad_field(b,"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        p.take(scope,e)
+        if cad_str(e,"kind") != "insert" { continue }
+        let tags = cad_field(e,"attributes")
+        let each = tags.elems()
+        while each.next(tags) is .Some(v) { p.take(scope,v) }
+    }
+    let defs = cad_field(b,"attributeDefinitions")
+    let each = defs.elems()
+    while each.next(defs) is .Some(v) { p.take(scope,v) }
+}
+
+pub fn DeCopyPlan.name(mut p: DeCopyPlan, letter: str) -> str {
+    let n = (p.high.get_cloned(letter) ?? 0)+1
+    p.high.insert(letter.clone(),n)
+    "*$letter$n"
+}
+
+// The `*U` blocks an insert shows, its own and those they insert, in the
+// order of the file's blocks.
+priv fn de_anonymous(r: std.json.DocNode, x: LeIndex, e: std.json.DocNode) -> Vec<std.json.DocElems> fails { DrawingError } {
+    let found: std.BTreeMap<u64,std.json.DocElems> = std.BTreeMap.new()
+    let stack: Vec<std.json.DocElems> = []
+    if cad_str(e,"kind") == "insert" { if le_block_pos(x,e) is .Some(pos) { stack.push(pos) } }
+    while !stack.is_empty() {
+        let pos = stack.pop() ?? break
+        let b = le_node(cad_field(r,"blocks"),pos)?
+        if rw_dxf_anon(cad_str(b,"name")).ascii_upper_str() != "*U" || b.get("handle").is_none() { continue }
+        let place = x.counts.get_cloned("place/${le_handle(b)}") ?? continue
+        if found.contains(place) { continue }
+        if found.len() == 1000 { return [] }
+        found.insert(place,pos)
+        let list = cad_field(b,"entities")
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            if cad_str(v,"kind") == "insert" { if le_block_pos(x,v) is .Some(inner) { stack.push(inner) } }
+        }
+    }
+    let out: Vec<std.json.DocElems> = []
+    for (_,pos) in found.entries_cloned() { out.push(pos) }
+    out
+}
+
+// The block of an entity's own picture, or none.
+priv fn de_picture(x: LeIndex, e: std.json.DocNode, h: str) -> Option<std.json.DocElems> {
+    let b = le_handle(e,"blockHandle")
+    if b.is_empty() || (x.links.get_cloned("picture/$b") ?? "") != h { return .None }
+    x.names.get_cloned("record/$b")
+}
+
+// The handles and names the copies take, statement by statement.
+priv fn de_copy_plan(r: std.json.DocNode, x: LeIndex, p: LePlan, seed: u64) -> DeCopyPlan fails { DrawingError } {
+    let out = DeCopyPlan { next:seed }
+    let blocks = cad_field(r,"blocks")
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(b) {
+        let name = cad_str(b,"name")
+        let letter = rw_dxf_anon(name).ascii_upper_str()
+        if letter.is_empty() || name.len() > 11 { continue }
+        letter = letter[1..2].clone()
+        let n = std.num.parse_u64(name[2..name.len()]) ?? 0
+        if n > (out.high.get_cloned(letter) ?? 0) { out.high.insert(move letter,n) }
+    }
+    for n in 0..p.steps.len() {
+        if p.steps[n].kind != "copy" { continue }
+        for h in p.steps[n].names {
+            let j = x.handles.get_cloned(h) ?? fail de_error("The file holds no record of the handle $h",n)
+            let doc = read_json(pv_source(r,x.records[j])?)?
+            let e = doc.root()
+            out.handles.insert("$n/$h",out.next)
+            out.next += 1
+            if cad_str(e,"kind") == "insert" {
+                let tags = cad_field(e,"attributes")
+                let each = tags.elems()
+                while each.next(tags) is .Some(v) { out.take("$n",v) }
+            }
+            if de_picture(x,e,h) is .Some(pos) { out.number("$n",le_node(blocks,pos)?) }
+            for pos in de_anonymous(r,x,e)? { out.number("$n/$h",le_node(blocks,pos)?) }
+        }
+    }
+    // The names follow every handle, each copy's picture before its blocks.
+    for n in 0..p.steps.len() {
+        if p.steps[n].kind != "copy" { continue }
+        for h in p.steps[n].names {
+            let j = x.handles.get_cloned(h) ?? continue
+            let doc = read_json(pv_source(r,x.records[j])?)?
+            let one = DeCopied { statement:n,of:h.clone() }
+            if de_picture(x,doc.root(),h) is .Some(pos) {
+                let prefix = rw_dxf_anon("${cad_str(le_node(blocks,pos)?,"name")}0").ascii_upper_str()
+                one.picture = out.name(if prefix.is_empty() { "D" } else { prefix[1..2].clone() })
+            }
+            for pos in de_anonymous(r,x,doc.root())? {
+                let made = out.name("U")
+                one.blocks.push((le_handle(le_node(blocks,pos)?),made))
+            }
+            out.copies.push(move one)
+        }
+    }
+    out
+}
+
+// The records one copy takes.
+priv struct DeTaken {
+    statement: u64
+    entity: u64
+    of: str
+    picture: Option<u64> = .None
+    renamed: std.BTreeMap<u64,str> = std.BTreeMap.new()
+    blocks: Vec<u64> = []
+    anew: bool = false
+    inside: std.BTreeSet<u64> = std.BTreeSet.new()
+    records: Vec<u64> = []
+    left: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+// The texts of what is refused, told at once, up to 20 of them.
+priv struct DeRefusals { list: Vec<str> = [], first: u64 = DE_NONE }
+
+pub fn DeRefusals.add(mut r: DeRefusals, text: str, s: u64) {
+    if r.list.is_empty() { r.first = s }
+    r.list.push(text.clone())
+}
+
+pub fn DeRefusals.finish(r: DeRefusals) fails { DrawingError } {
+    let n = r.list.len()
+    if n == 0 { return }
+    if n == 1 { fail de_error(r.list[0],r.first) }
+    let shown: Vec<str> = []
+    for k in 0..std.num.min(n,20u64) { shown.push(r.list[k].clone()) }
+    let more = if n > 20 { "; and ${n-20} more" } else { "" }
+    fail de_error("The copies are refused: ${std.text.join(shown,"; ")}$more",r.first)
+}
+
+// A block a copy takes: its record, its BLOCK and ENDBLK, and its entities.
+pub fn DeFile.take_block(mut f: DeFile, mut t: DeTaken, b: u64, name: str, mut into: Vec<u64>) fails { DrawingError } {
+    f.need(b,"The copy",t.statement)?
+    let r = f.old(b)?
+    into.push(b)
+    t.blocks.push(b)
+    t.renamed.insert(f.doc.handles[b],name.clone())
+    for key in ["blockEntity","endBlock"] { if f.target(b,r,key) is .Some(k) { into.push(k) } }
+    for k in f.targets(b,r,"ownedEntities") { into.push(k) }
+}
+
+pub fn DeFile.reach(mut f: DeFile, mut queue: Vec<u64>) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let at: u64 = 0
+    while at < queue.len() {
+        let k = queue[at]
+        at += 1
+        if !out.insert(k) { continue }
+        for c in f.children(k) { queue.push(c) }
+    }
+    out
+}
+
+priv fn de_taken(mut f: DeFile, c: DeCopied, mut refusals: DeRefusals) -> Option<DeTaken> fails { DrawingError } {
+    let s = c.statement
+    let i = f.record_of(c.of,s)?
+    let why = f.why(i)?
+    if !why.is_empty() { refusals.add("The copy of the ${f.kind(i)} ${c.of} is refused: $why",s); return .None }
+    let r = f.old(i)?
+    let kind = f.kind(i)
+    let heavy = f.doc.kinds[i] == 15 || f.doc.kinds[i] == 16
+    let queue: Vec<u64> = [i]
+    if kind == "INSERT" || heavy {
+        for k in f.targets(i,r,if heavy { "vertices" } else { "attributes" }) { queue.push(k) }
+        if f.target(i,r,"sequenceEnd") is .Some(k) { queue.push(k) }
+    }
+    let t = DeTaken { statement:s,entity:i,of:c.of.clone(),anew:!c.blocks.is_empty() }
+    if !c.picture.is_empty() && de_dimension(kind) {
+        let b = f.target(i,r,"block") ?? fail de_error("${c.of} names a picture the file holds no record of",s)
+        t.picture = .Some(b)
+        f.take_block(mut t,b,c.picture,mut queue)?
+    }
+    let inner: Vec<u64> = []
+    for (h,name) in c.blocks {
+        let k = f.index_hex(h) ?? fail de_error("${c.of} shows a block the file holds no record of",s)
+        f.take_block(mut t,k,name,mut inner)?
+    }
+    let set = f.reach(mut queue)
+    let more = f.reach(mut inner)
+    for k in more.to_vec_cloned() { if !set.contains(k) { let _ = t.inside.insert(k) } }
+    for k in t.inside.to_vec_cloned() { let _ = set.insert(k) }
+    t.records = set.to_vec_cloned()
+    .Some(move t)
+}
+
+// Leaves out each DIMASSOC, what it owns, and a dictionary that names nothing
+// else: a copy of a dimension is not associative.
+priv fn de_leave(mut f: DeFile, mut t: DeTaken) {
+    for k in t.records { if f.kind(k) == "DIMASSOC" { let _ = t.left.insert(k) } }
+    if t.left.is_empty() { return }
+    for k in t.records {
+        if f.doc.kinds[k] != 42 { continue }
+        let entries = f.children(k)
+        let all = !entries.is_empty()
+        for e in entries { if !t.left.contains(e) { all = false } }
+        if all { let _ = t.left.insert(k) }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for k in t.records {
+            let o = f.index(f.doc.owners[k]) ?? continue
+            if t.left.contains(o) && t.left.insert(k) { grew = true }
+        }
+    }
+    let kept: Vec<u64> = []
+    for k in t.records { if !t.left.contains(k) { kept.push(k) } }
+    t.records = move kept
+}
+
+// A record to copy. A SEQEND whose record holds more than an entity's own
+// fields is copied with those alone and its shadow flags 0.
+pub fn DeFile.to_copy(mut f: DeFile, i: u64, s: u64) -> DeRecord fails { DrawingError } {
+    if f.kind(i) == "SEQEND" && !f.why(i)?.is_empty() {
+        if f.head(i)? is .Some(head) {
+            let r = head.clone()
+            r.put_n("shadowFlags",0.0)
+            return DeRecord { rec:move r,ones:true }
+        }
+    }
+    f.need(i,"The copy",s)?
+    f.held.get_cloned(i) ?? fail drawing_error("The ${f.what(i)} is not decoded")
+}
+
+// What only the records tell of a copy.
+priv fn de_copy_check(mut f: DeFile, t: DeTaken, mut refusals: DeRefusals) fails { DrawingError } {
+    let what = f.what(t.entity)
+    let contexts: Vec<str> = []
+    for k in t.records {
+        let kind = f.kind(k)
+        if kind.starts_with("ACDB_") && kind.ends_with("OBJECTCONTEXTDATA_CLASS") { contexts.push(f.hex(k)); continue }
+        let why = f.why(k)?
+        if !why.is_empty() && kind != "SEQEND" { refusals.add("The copy of the $what takes the ${f.what(k)}, and $why",t.statement); continue }
+        let d = f.to_copy(k,t.statement)?
+        if kind == "DICTIONARY" {
+            for n in d.rec.list("names") { if n.text == "ACAD_FIELD" { refusals.add("The $what holds a field, which no copy is made of",t.statement); break } }
+        }
+        if d.rec.is("hasDataStoreData",1.0) {
+            refusals.add("The $what takes the ${f.what(k)}, whose data the file keeps apart, which no copy is made of",t.statement)
+        }
+        if t.anew { continue }
+        for r in f.targets(k,d.rec,"reactors") {
+            if f.kind(r).starts_with("ACDBASSOC") {
+                refusals.add("The $what is held by the ${f.what(r)} of an associative network, which no edit changes",t.statement)
+            }
+        }
+    }
+    if !contexts.is_empty() {
+        refusals.add("The $what is annotative, and no copy is made of its scale contexts, ${std.text.join(contexts,", ")}",t.statement)
+    }
+}
+
+// The handle each record takes: by its own copy, and by its statement.
+priv struct DeKeys { own: std.BTreeMap<u64,u64>, all: std.BTreeMap<u64,u64>, strict: bool = false }
+
+pub fn DeKeys.of(k: DeKeys, h: u64) -> Option<u64> { if k.own.get_cloned(h) is .Some(to) { .Some(to) } else { k.all.get_cloned(h) } }
+
+// A reference to `target` as the record `own` holds it, in the form it had.
+priv fn de_reference(mut v: DgValue, from: u64, own: u64, keys: DeKeys) fails { DrawingError } {
+    let h = dg_absolute(v,from) ?? 0
+    if h == 0 { if v.y >= 6.0 { v.y = 4.0; v.h = 0 }; return }
+    let to = keys.of(h) ?? h
+    if keys.strict && keys.of(h).is_none() {
+        fail drawing_error("An addition names the record ${dg_hex(h)} of its drawing, which the plan gives no handle")
+    }
+    if v.y >= 2.0 && v.y <= 5.0 { v.h = to; return }
+    // One past 2^53 is named as it is, as tsdraft has always written it.
+    if to >= 1u64 << 53 || own >= 1u64 << 53 { v.y = 4.0; v.h = to }
+    else if to == own+1 { v.y = 6.0; v.h = 0 }
+    else if to+1 == own { v.y = 8.0; v.h = 0 }
+    else if to > own { v.y = 10.0; v.h = to-own }
+    else { v.y = 4.0; v.h = to }
+}
+
+// Every handle a record holds but its own, coded again.
+priv fn de_remapped(mut r: DgValue, fields: Vec<DwField>, from: u64, own: u64, keys: DeKeys) fails { DrawingError } {
+    for v in mut r.children {
+        if v.key == "handle" { continue }
+        for g in fields {
+            if g.key != v.key { continue }
+            if g.kind == 25 { for chunk in mut v.children { de_reference(mut chunk,from,own,keys)? } }
+            else if g.list && (g.kind == 0 || g.kind == 20 || g.kind == 21) {
+                for item in mut v.children {
+                    if g.kind == 0 { de_remapped(mut item,g.nested,from,own,keys)? } else { de_reference(mut item,from,own,keys)? }
+                }
+            } else if g.kind == 0 { de_remapped(mut v,g.nested,from,own,keys)? }
+            else if g.kind == 20 || g.kind == 21 { de_reference(mut v,from,own,keys)? }
+            break
+        }
+    }
+}
+
+// The records of the entities a copy transforms, 1 by its transform and 2 by
+// the same in a heavy polyline's own coordinates.
+priv fn de_copy_moves(mut f: DeFile, t: DeTaken) -> std.BTreeMap<u64,u8> fails { DrawingError } {
+    let out: std.BTreeMap<u64,u8> = std.BTreeMap.new()
+    out.insert(t.entity,1u8)
+    let r = f.old(t.entity)?
+    if f.kind(t.entity) == "INSERT" { for k in f.targets(t.entity,r,"attributes") { out.insert(k,1u8) } }
+    else if f.doc.kinds[t.entity] == 15 || f.doc.kinds[t.entity] == 16 { for k in f.targets(t.entity,r,"vertices") { out.insert(k,2u8) } }
+    if t.picture is .Some(b) {
+        let block = f.old(b)?
+        for e in f.targets(b,block,"ownedEntities") {
+            out.insert(e,1u8)
+            if f.kind(e) != "INSERT" { continue }
+            f.need(e,"The copy",t.statement)?
+            let inner = f.old(e)?
+            for k in f.targets(e,inner,"attributes") { out.insert(k,1u8) }
+        }
+    }
+    out
+}
+
+// Whether a statement copies each boundary of an associative hatch.
+priv fn de_bound(f: DeFile, i: u64, r: DgValue, copied: std.BTreeSet<u64>) -> bool {
+    let any = false
+    for path in r.list("paths") {
+        for b in path.list("boundaries") {
+            any = true
+            if !copied.contains(f.key(i,b)) { return false }
+        }
+    }
+    any
+}
+
+// The records the copies write, by their handles, after those the read shows
+// from `next` on. The file's records that list them change too.
+priv fn de_copies(mut f: DeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, plan: DeCopyPlan, mut next: u64) -> Vec<(u64,Vec<u8>)> fails { DrawingError } {
+    let refusals = DeRefusals {}
+    let taken: Vec<DeTaken> = []
+    for c in plan.copies { if de_taken(mut f,c,mut refusals)? is .Some(t) { taken.push(t.clone()) } }
+    // What each statement copies, before anything is left out.
+    let copied: std.BTreeMap<u64,std.BTreeSet<u64>> = std.BTreeMap.new()
+    for t in taken {
+        let set = copied.get_cloned(t.statement) ?? std.BTreeSet.new()
+        for k in t.records { let _ = set.insert(f.doc.handles[k]) }
+        copied.insert(t.statement,move set)
+    }
+    for t in mut taken { de_leave(mut f,mut t) }
+    for t in taken { de_copy_check(mut f,t,mut refusals)? }
+    refusals.finish()?
+
+    // The hatches a statement copies as hatches of none, which a boundary's
+    // copy no longer names.
+    let unbound: std.BTreeSet<(u64,u64)> = std.BTreeSet.new()
+    for t in taken {
+        if f.kind(t.entity) != "HATCH" || !f.was(t.entity)?.is("associative",1.0) { continue }
+        let set = copied.get_view(t.statement) ?? continue
+        if !de_bound(f,t.entity,f.was(t.entity)?,set) { let _ = unbound.insert((t.statement,f.doc.handles[t.entity])) }
+    }
+
+    // The handle of each record a statement copies, and of each a copy makes for itself.
+    let all: std.BTreeMap<u64,std.BTreeMap<u64,u64>> = std.BTreeMap.new()
+    let own: Vec<std.BTreeMap<u64,u64>> = []
+    for t in taken {
+        let shared = all.remove(t.statement) ?? std.BTreeMap.new()
+        let mine: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+        for k in t.records {
+            let h = f.doc.handles[k]
+            let inside = t.inside.contains(k)
+            if if inside { mine.contains(h) } else { shared.contains(h) } { continue }
+            let given = if inside { "${t.statement}/${t.of}/${f.hex(k)}" } else { "${t.statement}/${f.hex(k)}" }
+            let to = plan.handles.get_cloned(given) ?? {
+                de_new_seed(next)?
+                next += 1
+                next-1
+            }
+            if inside { mine.insert(h,to) } else { shared.insert(h,to) }
+        }
+        all.insert(t.statement,move shared)
+        own.push(move mine)
+    }
+    let mark: u64 = 0
+    for k in 0..f.count() {
+        if f.kind(k) != "APPID" || !f.why(k)?.is_empty() || f.was(k)?.s("name") != "TSDRAFT" { continue }
+        mark = f.doc.handles[k]
+        break
+    }
+
+    // What each copy moves, and the ink of the texts a mirror turns.
+    let moves: Vec<std.BTreeMap<u64,u8>> = []
+    let transforms: Vec<Xf> = []
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in taken {
+        let s = cad_field(a,"statements").at(t.statement) ?? fail drawing_error("Missing edit statement")
+        let by = de_applied(cad_field(s,"transform"))?
+        let still = !by.mirror && by.scale == 1.0 && by.rotate == 0.0 && !by.moves
+        let set = if still { std.BTreeMap.new() } else { de_copy_moves(mut f,t)? }
+        if by.mirror { for (k,_) in set.entries_cloned() { let _ = wanted.insert(f.hex(k)) } }
+        moves.push(move set)
+        transforms.push(move by)
+    }
+    let inks = de_inks(r,x,wanted)?
+
+    let out: Vec<(u64,Vec<u8>)> = []
+    let blocks: Option<u64> = if f.vars.get("blockControl") is .Some(v) { f.index(v.h) } else { .None }
+    for n in 0..taken.len() {
+        let t = taken[n]
+        let keys = DeKeys { own:own[n].clone(),all:all.get_cloned(t.statement) ?? std.BTreeMap.new() }
+        for k in t.records {
+            let d = f.to_copy(k,t.statement)?
+            if moves[n].get_cloned(k) is .Some(how) {
+                let by = if how == 2 { de_frame_of(transforms[n],f.was(t.entity)?.face())? } else { transforms[n].clone() }
+                let why = de_transform(mut d.rec,f.kind(k),f.doc.kinds[k].to_u64(),by,inks.get_cloned(f.hex(k)))?
+                if !why.is_empty() { fail de_error("The copy of the ${f.what(k)}: $why",t.statement) }
+            }
+            de_copy_links(mut f,t,k,mut d.rec,keys,unbound,mark)?
+            let from = f.doc.handles[k]
+            let to = keys.of(from) ?? fail drawing_error("A copy of ${f.hex(k)} has no handle")
+            let layout = f.plan(k)?
+            de_remapped(mut d.rec,f.decoder.layouts.plans[layout].fields,from,to,keys)?
+            d.rec.put_h("handle",0.0,to)
+            out.push((to,f.encode_as(k,d.rec,d.ones)?))
+        }
+        de_copy_lists(mut f,t,keys,blocks)?
+    }
+    out
+}
+
+// A block record's list of its inserts, with one more at its end.
+pub fn DgValue.list_insert(mut r: DgValue, h: u64) {
+    let k = r.at_list("insertMarks")
+    r.children[k].bytes.push(1)
+    r.append("inserts","",DgValue { h,y:4.0 })
+}
+
+// The lists of the file that name a copy: its space's, its block's inserts
+// and the table of blocks.
+priv fn de_copy_lists(mut f: DeFile, t: DeTaken, keys: DeKeys, blocks: Option<u64>) fails { DrawingError } {
+    let own = keys.of(f.doc.handles[t.entity]) ?? 0
+    let space = f.index(f.doc.owners[t.entity]) ?? fail de_error("The ${f.what(t.entity)} is in no space a copy is made in",t.statement)
+    if f.doc.kinds[space] != 49 { fail de_error("The ${f.what(t.entity)} is in no space a copy is made in",t.statement) }
+    let slot = f.touch(space,"A copy",DE_NONE)?
+    f.changed[slot].rec.append("ownedEntities","ownedCount",DgValue { h:own,y:3.0 })
+    for k in t.records {
+        if f.kind(k) != "INSERT" { continue }
+        let r = f.old(k)?
+        let block = f.target(k,r,"block") ?? continue
+        if t.records.contains(block) { continue }
+        let one = f.touch(block,"An insert's copy",DE_NONE)?
+        f.changed[one].rec.list_insert(keys.of(f.doc.handles[k]) ?? 0)
+    }
+    for b in t.blocks {
+        let control = blocks ?? fail de_error("The file has no table of blocks",t.statement)
+        let one = f.touch(control,"A block's copy",DE_NONE)?
+        f.changed[one].rec.append("entries","entryCount",DgValue { h:keys.of(f.doc.handles[b]) ?? 0,y:2.0 })
+    }
+}
+
+// What a copied record no longer names, and the name of a copied block.
+priv fn de_copy_links(mut f: DeFile, t: DeTaken, k: u64, mut r: DgValue, keys: DeKeys, unbound: std.BTreeSet<(u64,u64)>, mark: u64) fails { DrawingError } {
+    let kind = f.doc.kinds[k]
+    let from = f.doc.handles[k]
+    if r.has("reactors") {
+        let kept: Vec<DgValue> = []
+        for v in r.list("reactors") {
+            let h = f.key(k,v)
+            if h == 0 || keys.of(h).is_none() || f.leaves(t,h) || unbound.contains((t.statement,h)) { continue }
+            kept.push(v.clone())
+        }
+        r.put_n("reactorCount",kept.len().to_f64())
+        let i = r.at_list("reactors")
+        r.children[i].children = move kept
+    }
+    if r.has("xDictionary") && f.leaves(t,f.field_key(k,r,"xDictionary")) { r.drop("xDictionary"); r.put_n("noXDictionary",1.0) }
+    if kind == 42 && !t.left.is_empty() {
+        let names: Vec<DgValue> = []
+        let entries: Vec<DgValue> = []
+        let was = r.list("entries")
+        let named = r.list("names")
+        for i in 0..std.num.max(was.len(),named.len()) {
+            if i < was.len() && f.leaves(t,f.key(k,was[i])) { continue }
+            if i < was.len() { entries.push(was[i].clone()); if i < named.len() { names.push(named[i].clone()) } }
+        }
+        r.put_n("entryCount",entries.len().to_f64())
+        let i = r.at_list("names")
+        r.children[i].children = move names
+        let j = r.at_list("entries")
+        r.children[j].children = move entries
+    }
+    if kind == 78 && unbound.contains((t.statement,from)) {
+        r.put_n("associative",0.0)
+        let i = r.at_list("paths")
+        for path in mut r.children[i].children {
+            let b = path.at_list("boundaries")
+            path.children[b].children = []
+            path.put_n("boundaryCount",0.0)
+        }
+    }
+    let header = kind == 49
+    let name: Option<str> = if header { t.renamed.get_cloned(from) } else if kind == 4 { t.renamed.get_cloned(f.doc.owners[k]) } else { .None }
+    if name is .Some(new) { if !header || !rw_dxf_anon(r.s("name")).is_empty() { r.put_s("name",new) } }
+    if header {
+        // A block's record lists the inserts this copy makes alone.
+        let kept: Vec<DgValue> = []
+        for v in r.list("inserts") {
+            if f.index(f.key(k,v)) is .Some(i) { if t.records.contains(i) { kept.push(v.clone()) } }
+        }
+        if kept.len() < r.list("inserts").len() {
+            let marks: Vec<u8> = Vec.filled(kept.len(),1)
+            let i = r.at_list("inserts")
+            r.children[i].children = move kept
+            let j = r.at_list("insertMarks")
+            r.children[j].bytes = move marks
+        }
+    }
+    if mark != 0 && !r.list("eed").is_empty() {
+        let kept: Vec<DgValue> = []
+        for chunk in r.list("eed") { if f.key(k,chunk) != mark { kept.push(chunk.clone()) } }
+        let i = r.at_list("eed")
+        r.children[i].children = move kept
+    }
+    if f.kind(k) == "SORTENTSTABLE" { de_copy_order(mut f,t,k,mut r,keys)? }
+}
+
+pub fn DeFile.leaves(f: DeFile, t: DeTaken, h: u64) -> bool {
+    if t.left.is_empty() || h == 0 { return false }
+    if f.index(h) is .Some(i) { t.left.contains(i) } else { false }
+}
+
+// A copied block's sort table names each entity's copy in the order the
+// source draws them, with the copies' own handles in rising order.
+priv fn de_copy_order(mut f: DeFile, t: DeTaken, k: u64, mut r: DgValue, keys: DeKeys) fails { DrawingError } {
+    let block = f.target(k,r,"block") ?? return
+    f.need(block,"The copy",t.statement)?
+    let sorts: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let by = r.list("sortHandles")
+    let entities = r.list("entities")
+    for i in 0..std.num.min(by.len(),entities.len()) {
+        let e = f.key(k,entities[i])
+        if e != 0 && !sorts.contains(e) { sorts.insert(e,by[i].h) }
+    }
+    let drawn: Vec<(u64,u64,u64)> = []
+    let rec = f.old(block)?
+    for e in f.targets(block,rec,"ownedEntities") {
+        let h = f.doc.handles[e]
+        drawn.push((sorts.get_cloned(h) ?? h,drawn.len(),h))
+    }
+    drawn.sort_by() { a,b => if a.0 == b.0 { std.Ord.cmp(a.1,b.1) } else { std.Ord.cmp(a.0,b.0) } }
+    let made: Vec<u64> = []
+    let list: Vec<DgValue> = []
+    for d in drawn { made.push(keys.of(d.2) ?? d.2); list.push(DgValue { h:d.2,y:4.0 }) }
+    made.sort_by() { a,b => std.Ord.cmp(a,b) }
+    let handles: Vec<DgValue> = []
+    for h in made { handles.push(DgValue { h }) }
+    r.put_n("entryCount",list.len().to_f64())
+    let i = r.at_list("entities")
+    r.children[i].children = move list
+    let j = r.at_list("sortHandles")
+    r.children[j].children = move handles
+}
