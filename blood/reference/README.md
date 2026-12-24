@@ -63,7 +63,7 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
-17 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
+16 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
 error. TypeScript also warned that a viewport shows none of it, or threw a `TypeError` on a null entity.
 
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved

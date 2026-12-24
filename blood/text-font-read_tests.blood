@@ -1,0 +1,203 @@
+// The fonts a caller gives a read, for its text styles: test/text-font.test.ts of TypeScript, whose
+// recording can't tell a read with fonts from the same read without them.
+namespace tsdraft
+
+priv const TFR_FILE: str = "JetBrainsMono-Regular.ttf"
+
+priv fn tfr_face(file: str = TFR_FILE) -> TextFace needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    TextFace.read(file,std.sys.Fs.read(REPLAY_FONT)?)?
+}
+
+// The drawing's DXF, with its style LABEL in the font the tests give.
+priv fn tfr_file(move d: DrawingBuilder) -> Vec<u8> fails { DrawingError } {
+    let text = d.into_model()?.to_dxf()?
+    std.bytes.of_str(text.replace("arial.ttf",TFR_FILE).replace("Arial","JetBrains Mono"))
+}
+
+priv fn tfr_sample() -> Vec<u8> fails { DrawingError } {
+    let d = create_drawing(units: "in")
+    d.text_style("LABEL","Arial")
+    d.layer("NOTES",LayerOptions { color:7 })
+    d.line((0.0,0.0),(25.0,0.0))
+    tfr_file(move d)?
+}
+
+// A call of open can't stand in a function of its own: see COMPILER-NOTES.md.
+priv fn tfr_with(file: str = TFR_FILE) -> ReadOptions needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    ReadOptions { fonts:[tfr_face(file)?] }
+}
+
+priv fn tfr_entity(r: ReadDrawing, kind: str, value: str = "") -> str fails { DrawingError } {
+    let list = cad_field(cad_field(r.data.root(),"model"),"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") == kind && (value.is_empty() || cad_str(e,"value") == value) { return standard_raw(e) }
+    }
+    fail drawing_error("No $kind in the read")
+}
+
+priv fn tfr_rules(list: [ReadDiagnostic], rule: str) -> u64 {
+    let n = 0u64
+    for one in list { if one.rule == rule { n += 1 } }
+    n
+}
+
+priv fn tfr_said(list: [ReadDiagnostic], part: str) -> u64 {
+    let n = 0u64
+    for one in list { if one.message.contains(part) { n += 1 } }
+    n
+}
+
+// The copy the edit writes, once every check of it has passed.
+priv fn tfr_copy(r: ReadDrawing, e: DrawingEdit) -> Vec<u8> needs { std.test.Asserts } fails { DrawingError } {
+    let copy = r.apply(e) catch { DrawingError { message, .. } => { std.test.fail_msg(message); [] } }
+    let checks = read_json(check_edited_copy(r.source,r.data,e.plan,copy,false,r.ink)?)?
+    let list = checks.root()
+    let it = list.elems()
+    while it.next(list) is .Some(c) { if !cad_bool(c,"passed") { std.test.fail_msg(standard_raw(c)) } }
+    copy
+}
+
+priv fn tfr_note(name: str, note: str, r: ReadDrawing, text: str) -> DrawingEdit from {} fails { DrawingError } {
+    let e = r.edit(name)?
+    e.change(note,EntityChange { text:.Some(.Value(text.clone())) })?
+    e.build()?
+}
+
+priv fn tfr_near(a: f64, b: f64) -> bool { std.f64.abs(a-b) < 1e-9 }
+
+test "text-font: a file and a family must agree and another set of faces replaces the first" {
+    provide { std.sys.Host } {
+        let sample = tfr_sample()?
+        let read = ReadDrawing.open("plan.dxf",sample.clone())?
+        assert read.ink.is_empty()
+        let given = ReadDrawing.open("plan.dxf",sample.clone(),tfr_with()?)?
+        assert given.ink.contains("[\"LABEL\"]")
+        assert std.bytes.eq(given.json(),read.json())
+        assert ReadDrawing.open("plan.dxf",sample.clone(),tfr_with("other.ttf")?)?.ink.is_empty()
+    }
+}
+
+test "text-font: a read paragraph measures, wraps and draws in its supplied regular face" {
+    provide { std.sys.Host } {
+        let d = create_drawing(units: "in")
+        d.text_style("LABEL","Arial")
+        d.layer("NOTES",LayerOptions { color:7 })
+        d.paragraph("Dog II",ParagraphOptions { at:(0.0,1.0),height:730.0,width:3000.0,style:"LABEL" })
+        let read = ReadDrawing.open("plan.dxf",tfr_file(move d)?,tfr_with()?)?
+        let svg = read.to_svg()?
+        assert svg.split("data-font=\"JetBrains Mono\"").len() == 3
+        assert svg.contains("textLength=\"1800\"") && svg.contains(">Dog<")
+        assert svg.contains("textLength=\"1200\"") && svg.contains(">II<")
+    }
+}
+
+test "text-font: change a leader in the file's face and keep its landing and arrow in place" {
+    provide { std.sys.Host } {
+        let d = create_drawing(units: "in")
+        d.text_style("LABEL","Arial")
+        d.leader_style("TAG",LeaderStyleOptions { text_style:"LABEL",text_height:0.73,arrow_size:0.1,gap:0.2,landing:0.4 })
+        d.leader("II",LeaderOptions { style:"TAG",at:(5.0,5.0),to:(0.0,0.0),side:"above",width:5.0 })
+        let original = tfr_file(move d)?
+        let plain = ReadDrawing.open("plan.dxf",original.clone())?
+        let read = ReadDrawing.open("plan.dxf",original.clone(),tfr_with()?)?
+        let was = read_json(tfr_entity(read,"multileader")?)?
+        let note = cad_str(was.root(),"handle")
+        let edit = tfr_note("notes",note,read,"IIII")?
+        assert tfr_rules(plain.lint_edit(edit)?,"edit-multileader") > 0
+        assert read.lint_edit(edit)?.is_empty()
+        assert tfr_rules(read.lint_edit(tfr_note("notes",note,read,"🙂")?)?,"edit-multileader") > 0
+        let after = ReadDrawing.open("plan.dxf",tfr_copy(read,edit)?,tfr_with()?)?
+        let now = read_json(tfr_entity(after,"multileader")?)?
+        assert rp_raw(now.root(),"roots") == rp_raw(was.root(),"roots")
+        assert tfr_near(cad_point(now.root(),"textAt").x-cad_point(was.root(),"textAt").x,-0.6)
+        let svg = after.to_svg()?
+        assert svg.contains("data-font=\"JetBrains Mono\"") && svg.contains("textLength=\"2.4\"") && svg.contains(">IIII<")
+    }
+}
+
+priv fn tfr_add(r: ReadDrawing, value: str) -> DrawingEdit from {} fails { DrawingError } {
+    let e = r.edit("notes")?
+    let batch = e.model()?
+    batch.drawing.leader_style("TAG",LeaderStyleOptions { text_style:"LABEL",text_height:0.73,arrow_size:0.1,gap:0.2,landing:0.4 })
+    batch.drawing.use_layer("NOTES")
+    batch.drawing.leader(value,LeaderOptions { style:"TAG",at:(5.0,5.0),to:(0.0,0.0),side:"above",width:5.0,id:"callout" })
+    batch.drawing.paragraph("$value\\NII",ParagraphOptions { at:(10.0,0.0),height:0.73,width:5.0,style:"LABEL",id:"columns",
+        column_count:2,column_height:2.0 })
+    e.append(batch)?
+    e.build()?
+}
+
+test "text-font: a supplied style places a new callout and a column break but refuses an unmeasured glyph" {
+    provide { std.sys.Host } {
+        let original = tfr_sample()?
+        let plain = ReadDrawing.open("plan.dxf",original.clone())?
+        let read = ReadDrawing.open("plan.dxf",original.clone(),tfr_with()?)?
+        let edit = tfr_add(read,"IIII")?
+        assert tfr_rules(plain.lint_edit(edit)?,"edit-addition") == 2
+        assert read.lint_edit(edit)?.is_empty()
+        assert tfr_said(read.lint_edit(tfr_add(read,"Ж")?)?,"supplied face") == 2
+        let after = ReadDrawing.open("plan.dxf",tfr_copy(read,edit)?,tfr_with()?)?
+        let note = read_json(tfr_entity(after,"multileader")?)?
+        assert cad_str(note.root(),"textStyle") == "LABEL"
+        // Four I's advance 2.4, with 0.105 blank at each end.
+        assert tfr_near(cad_point(note.root(),"textAt").x,5.0-2.19/2.0)
+        let svg = after.to_svg()?
+        assert svg.contains(">IIII<") && svg.contains(">II<")
+        let shorter = tfr_note("shorter",cad_str(note.root(),"handle"),after,"II")?
+        let last = ReadDrawing.open("plan.dxf",tfr_copy(after,shorter)?)?
+        let now = read_json(tfr_entity(last,"multileader")?)?
+        assert rp_raw(now.root(),"roots") == rp_raw(note.root(),"roots")
+        assert tfr_near(cad_point(now.root(),"textAt").x-cad_point(note.root(),"textAt").x,0.6)
+    }
+}
+
+test "text-font: a supplied face places a changed Middle cell when copying a row" {
+    provide { std.sys.Host } {
+        let d = create_drawing(units: "in")
+        d.text_style("LABEL","Arial")
+        for x in [0.0f64,10.0] { d.line((x,0.0),(x,20.0)) }
+        for y in [0.0f64,10.0,20.0] { d.line((0.0,y),(10.0,y)) }
+        d.text((5.0,15.0),"Dog",TextOptions { height:1.0,align:"middle",style:"LABEL" })
+        d.text((5.0,5.0),"Lot",TextOptions { height:1.0,align:"middle",style:"LABEL" })
+        let read = ReadDrawing.open("plan.dxf",tfr_file(move d)?,tfr_with()?)?
+        let e = read.edit("row")?
+        e.row(ScheduleWhere { window:(xy(-1.0,-1.0),xy(11.0,21.0)) },[ScheduleChange { row:.After(0),cells:[.Some("go")] }]) catch { DrawingError { message, .. } => { std.test.fail_msg(message); return } }
+        let edit = e.build()?
+        let copy = tfr_copy(read,edit) catch { DrawingError { message, .. } => { std.test.fail_msg(message); return } }
+        let back = ReadDrawing.open("plan.dxf",move copy)?
+        let label = read_json(tfr_entity(back,"text","go")?)?
+        assert cad_str(label.root(),"align") == "middle"
+        assert rp_raw(label.root(),"alignAt") == "[5,5]"
+        assert std.f64.abs(cad_point(label.root(),"at").y-(5.0-190.0/730.0)) < 1e-8
+    }
+}
+
+priv fn tfr_label(r: ReadDrawing, value: str) -> DrawingEdit from {} fails { DrawingError } {
+    let e = r.edit("review")?
+    let batch = e.model()?
+    batch.drawing.use_layer("NOTES")
+    batch.drawing.text((10.0,5.0),value,TextOptions { height:1.0,align:"center",valign:"bottom",style:"LABEL",id:"label" })
+    e.append(batch)?
+    e.build()?
+}
+
+test "text-font: a supplied face belongs to one read, and a justified addition keeps its anchor on disk" {
+    provide { std.sys.Host } {
+        let original = tfr_sample()?
+        let before = ReadDrawing.open("plan.dxf",original.clone())?
+        let read = ReadDrawing.open("plan.dxf",original.clone(),tfr_with()?)?
+        assert std.bytes.eq(read.json(),before.json())
+        let edit = tfr_label(read,"Dog")?
+        assert tfr_said(before.lint_edit(edit)?,"justify it left") == 1
+        assert read.lint_edit(edit)?.is_empty()
+        assert tfr_rules(read.lint_edit(tfr_label(read,"Ж")?)?,"edit-addition") > 0
+        let after = ReadDrawing.open("plan.dxf",tfr_copy(read,edit)?,tfr_with()?)?
+        let label = read_json(tfr_entity(after,"text")?)?
+        assert rp_raw(label.root(),"alignAt") == "[10,5]"
+        let at = cad_point(label.root(),"at")
+        assert tfr_near(at.x,10.0-900.0/730.0) && tfr_near(at.y,5.0+300.0/730.0)
+        let svg = after.to_svg()?
+        assert svg.contains("data-font=\"JetBrains Mono\"") && svg.contains("textLength=\"2.465753\"")
+    }
+}

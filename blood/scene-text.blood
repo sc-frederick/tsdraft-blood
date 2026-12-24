@@ -97,19 +97,26 @@ priv fn scene_text_layout(t: CadText, p: CadPlan) -> [u8; 144] fails { DrawingEr
     result
 }
 
+// The corners of a laid out text, and the ends of what hangs below its line.
+priv fn scene_text_corners(result: [u8; 144], height: f64) -> [GeoPoint; 6] {
+    let out = [GeoPoint { x: 0.0,y: 0.0 }; 6]
+    let below = text_number(result, 48)/height
+    for i in 0..4 {
+        let a = geo_point(result, 72+16*i)
+        out[i] = a
+        if i < 2 {
+            let b = geo_point(result, 120-16*i)
+            out[4+i] = cad_shift(a,scene_minus(b,a), -below)
+        }
+    }
+    out
+}
+
 priv fn scene_text(mut out: std.bytes.Bytes, t: CadText, p: CadPlan, m: CadMatrix, l: SceneLook, color: str, mark: SceneTag, mut box: GeoBox, placed: bool = true) fails { DrawingError } {
     let style = p.styles[t.style]
     let result = scene_text_layout(t,p)?
     let bounds = if placed { m } else { ScenePlace {}.matrix }
-    let below = text_number(result, 48)/t.height
-    for i in 0..4 {
-        let a = geo_point(result, 72+16*i)
-        cad_include(mut box, cad_map(bounds, a))
-        if i < 2 {
-            let b = geo_point(result, 120-16*i)
-            cad_include(mut box, cad_map(bounds, cad_shift(a,scene_minus(b,a), -below)))
-        }
-    }
+    for p in scene_text_corners(result,t.height) { cad_include(mut box, cad_map(bounds, p)) }
     if l.measure { return }
     let f = style.measured ?? scene_font(style.font)?
     let left = if f.ttf { text_number(result, 136) } else { text_number(result, 0) }
@@ -219,26 +226,26 @@ priv fn scene_para(mut out: std.bytes.Bytes, layout: CadLayout, value: str, at: 
 // Text laid out while measuring model space, by the index of its entity. A
 // view draws the same lines. Only a few megabytes are worth keeping.
 priv struct SceneLayouts {
-    priv held: Map<u64,CadLayout> = Map.new()
+    priv held: Map<str,CadLayout> = Map.new()
     priv size: u64 = 0
 }
 
-priv fn scene_take_layout(mut kept: SceneLayouts, index: Option<u64>) -> Option<CadLayout> {
-    let layout = kept.held.remove(index ?? return .None) ?? return .None
+priv fn scene_take_layout(mut kept: SceneLayouts, index: Option<str>) -> Option<CadLayout> {
+    let layout = kept.held.remove(index.clone() ?? return .None) ?? return .None
     kept.size -= layout.bytes.cap()+256
     .Some(move layout)
 }
 
-priv fn scene_keep_layout(mut kept: SceneLayouts, index: Option<u64>, move layout: CadLayout) {
+priv fn scene_keep_layout(mut kept: SceneLayouts, index: Option<str>, move layout: CadLayout) {
     let .Some(i) = index else { return }
     cad_compact_layout(mut layout)
     let size = layout.bytes.cap()+256
     if kept.size+size > 4194304 { return }
     kept.size += size
-    kept.held.insert(i,move layout)
+    kept.held.insert(i.clone(),move layout)
 }
 
-priv fn scene_paragraph(mut out: std.bytes.Bytes, mut kept: SceneLayouts, index: Option<u64>, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook, pen: ScenePen, mark: SceneTag, mut box: GeoBox, cell: bool, reading: bool) fails { DrawingError } {
+priv fn scene_paragraph(mut out: std.bytes.Bytes, mut kept: SceneLayouts, index: Option<str>, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook, pen: ScenePen, mark: SceneTag, mut box: GeoBox, cell: bool, reading: bool) fails { DrawingError } {
     let style = cad_style(p, cad_str(e, "style", "Standard"))?
     let at = cad_point(e, "at")
     let angle = cad_num(e, "rotation")
@@ -287,7 +294,7 @@ priv fn scene_paragraph(mut out: std.bytes.Bytes, mut kept: SceneLayouts, index:
 // line breaking is computed in the parent space before any outer insert.
 priv fn scene_attribute(mut out: std.bytes.Bytes, attr: std.json.DocNode, move t: CadText, p: CadPlan, base: GeoPoint,
     origin: GeoPoint, scale: GeoPoint, angle: f64, outer: CadMatrix, l: SceneLook,
-    pen: ScenePen, part: SceneTag, mut box: GeoBox) fails { DrawingError } {
+    pen: ScenePen, part: SceneTag, mut kept: SceneLayouts, key: str, mut box: GeoBox) fails { DrawingError } {
     let size = cad_rounded(scale)
     let m = cad_matrix(cad_rounded(origin),size,cad_round(angle),cad_rounded(base))
     let rise = cad_place(mut t,m)?
@@ -297,10 +304,14 @@ priv fn scene_attribute(mut out: std.bytes.Bytes, attr: std.json.DocNode, move t
         flags: cad_flag(cad_str(attr,"lineSpacingStyle") == "exactly",4) }
     let placed = outer
     if t.mirror { placed.a = -placed.a; placed.b = -placed.b }
-    let layout = cad_layout_file(p.styles[t.style],t.value,note,false,p.faces[p.styles[t.style].face])?
+    // The same value in inserts of one size and scale is laid out once.
+    let held: Option<str> = if key.is_empty() { .None } else { .Some("$key:${t.height}:${note.width}:${t.width}:${t.slant}:${t.align}:${t.vertical}") }
+    let layout = scene_take_layout(mut kept,held) ?? {
+        cad_layout_file(p.styles[t.style],t.value,note,false,p.faces[p.styles[t.style].face])?
+    }
     let local = cad_empty()
     cad_add_box(mut local,layout.ink,t.at,cad_turn(t.angle))
     scene_corners(placed,local,mut box)?
-    if l.measure { return }
-    scene_para(mut out,layout,t.value,t.at,t.angle,t.height,(0,0.0),placed,l,pen,part,p.styles[t.style].measured)?
+    if !l.measure { scene_para(mut out,layout,t.value,t.at,t.angle,t.height,(0,0.0),placed,l,pen,part,p.styles[t.style].measured)? }
+    scene_keep_layout(mut kept,held,move layout)
 }
