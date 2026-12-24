@@ -767,11 +767,11 @@ Three small packages hold only the addon: `@tsdraft/linux-x64`,
 optional dependencies and npm installs the one that fits the machine. There is no
 install script and nothing to download later. Nothing is published yet.
 
-| Package                 | Oldest system                           | CPU               |
-| ----------------------- | --------------------------------------- | ----------------- |
-| `@tsdraft/linux-x64`    | glibc 2.28                              | Any x86-64        |
-| `@tsdraft/linux-arm64`  | glibc 2.28                              | Any 64-bit Arm    |
-| `@tsdraft/darwin-arm64` | Built for macOS 11, tested on 15 and 26 | Any Apple silicon |
+| Package                 | Oldest system | CPU               |
+| ----------------------- | ------------- | ----------------- |
+| `@tsdraft/linux-x64`    | glibc 2.28    | Any x86-64        |
+| `@tsdraft/linux-arm64`  | glibc 2.28    | Any 64-bit Arm    |
+| `@tsdraft/darwin-arm64` | macOS 11      | Any Apple silicon |
 
 glibc 2.28 is also the oldest that Node's own builds run on. Wasm takes over, with no
 message, on an older glibc, on Alpine, on any other platform, with `--no-addons`,
@@ -791,6 +791,9 @@ builder's glibc. [check-install.mjs](check-install.mjs) serves the packages from
 registry on this machine, and checks what npm picks and each case above. CI builds
 and tests all three, on macOS 15 and 26, and on Ubuntu for both kinds of CPU. There
 the library's tests make each call to both the addon and Wasm, and the bytes must match.
+
+Before a release, all four "Install and compare" jobs must have passed on its commit.
+An update to a new Blood reaches `blood` before the Mac ones have run.
 
 On Arm, Node's own `Math.sin`, `Math.atan2` and a few others round some last digits
 another way than on x64. Blood always gives the digits of x64, on the addon and on Wasm.
@@ -1004,8 +1007,9 @@ clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 
 Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
 for a newer release. It checks the release's signature and checksum, puts the
-update on a branch, runs the whole of CI on it and moves `blood` to that exact
-commit if everything passes.
+update on a branch, runs CI on it and moves `blood` to that exact commit if
+everything passes. The Mac jobs are left out, because GitHub sometimes has no Mac
+free. The workflow then starts a full run on `blood`, which includes them.
 
 If something fails, the run fails and its summary lists what broke. The next run
 tries that release once more, in case a test was flaky. If it fails again, the
