@@ -363,6 +363,15 @@ export function readSummary(
   };
 }
 
+/** The summary a whole set of pictures came with, in the order `readSummary` prints. */
+function listedSummary(
+  { units, dxf, standard, counts, ...rest }: Omit<DrawingSummary, "extents">,
+  extents: DrawingSummary["extents"],
+  warnings: number,
+): DrawingSummary {
+  return { units, dxf, standard, extents, counts: { ...counts, warnings }, ...rest };
+}
+
 export { pictured } from "./read-set.ts";
 
 /** A build that failed to read or draw a read file. */
@@ -486,11 +495,7 @@ export async function buildRead({
       files: readFiles(file),
       timings,
       drawing: listing
-        ? {
-            ...listing,
-            extents: { min, max },
-            counts: { ...listing.counts, warnings: warnings.length },
-          }
+        ? listedSummary(listing, { min, max }, warnings.length)
         : readSummary(library, read, shown, { min, max }, warnings.length),
       diagnostics: warnings,
       svg,

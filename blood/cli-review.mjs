@@ -41,6 +41,13 @@ function paths(drawing, diagnostics) {
     }
 
     item.call = { ...item.call, file };
+
+    // It prints after the call, as the reference adds it.
+    if (item.kind !== undefined) {
+      const { kind } = item;
+      delete item.kind;
+      item.kind = kind;
+    }
   }
 
   return diagnostics;
