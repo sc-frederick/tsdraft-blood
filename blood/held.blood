@@ -1,0 +1,133 @@
+// What the drawing checks found, kept between the jobs of one drawing. Linting a drawing, plotting
+// it and writing its CAD files all start with the same checks. A caller sends the whole drawing each
+// time, and a finding counts only for exactly the bytes it came from.
+namespace tsdraft
+
+// Both answers depend on the document alone. Use one set for one document.
+priv struct ModelChecks {
+    priv clean: Option<bool> = .None
+    priv valid: Option<bool> = .None
+    priv report: Option<LintResult> = .None
+}
+
+// Whether the quick shape probe passed. It also stops at input that has no problem to report.
+priv fn model_clean(mut c: ModelChecks, doc: std.json.Doc) -> bool {
+    if c.clean is .Some(known) { return known }
+    let probe = ModelProblems { messages: [], remaining: 0, probing: true }
+    model_validate(doc,mut probe)
+    c.clean = .Some(!probe.overflow)
+    !probe.overflow
+}
+
+// The answer of `validate_model(doc).is_empty()`.
+priv fn model_valid(mut c: ModelChecks, doc: std.json.Doc) -> bool {
+    if model_clean(mut c,doc) { return true }
+    if c.valid is .Some(known) { return known }
+    let known = validate_model(doc).is_empty()
+    c.valid = .Some(known)
+    known
+}
+
+// The report of `lint_decoded(doc,r2018)` for a valid document. Only the version of an R12
+// drawing makes the two sets of rules differ.
+priv fn model_report(mut c: ModelChecks, doc: std.json.Doc, r2018: bool) -> LintResult {
+    if !r2018 && lint_str(doc.root(),"dxf") == "R12" { return lint_decoded(doc) }
+    if c.report is .Some(known) { return known.clone() }
+    let found = lint_decoded(doc,true)
+    c.report = .Some(found.clone())
+    found
+}
+
+priv fn model_accept(mut c: ModelChecks, doc: std.json.Doc, display: bool = false) fails { DrawingError } {
+    export_accept(model_report(mut c,doc,display),display)?
+}
+
+// Longer drawings are checked again each time, which bounds what a held one keeps.
+priv const HELD_BYTES: u64 = 8 * 1024 * 1024
+
+priv struct HeldDrawing {
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv checks: ModelChecks = ModelChecks {}
+}
+
+// Little-endian u64 handle and u32 job, then the job's own request.
+// Job 0 makes an empty place and writes its handle. Job 1 frees one.
+// The others are the exports of the same names, with the same replies.
+@export("tsdraft_held")
+pub fn held_job(input: [u8], mut out: [u8]) -> u32 {
+    if input.len < 12 || out.len < 8 { return 0 }
+    let handle = std.bytes.load_u64_le(input,0)
+    let job = std.bytes.load_u32_le(input,8)
+    if job == 0 {
+        let made = std.hot.try_box_new<HeldDrawing>(HeldDrawing {}).ok() ?? return 0
+        std.bytes.store_u64_le_slice(mut out,0,made)
+        return 8
+    }
+    if job == 1 { return if std.hot.try_box_drop<HeldDrawing>(handle) { 1 } else { 0 } }
+    let request = input[12..]
+    let text = if job == 2 { held_source(request) } else { request }
+    // A place that a trap left taken can't be used again. The checks still run.
+    let held = std.hot.try_box_take<HeldDrawing>(handle) ?? HeldDrawing {}
+    if !std.bytes.eq(held.text,text) {
+        held.checks = ModelChecks {}
+        held.text.clear()
+        if text.len <= HELD_BYTES { held.text.push_bytes(text) }
+    }
+    let written = held_run(job,request,mut held.checks,mut out)
+    if held.text.is_empty() { held.checks = ModelChecks {} }
+    let _ = std.hot.try_box_put<HeldDrawing>(handle,move held)
+    written
+}
+
+priv fn held_run(job: u32, request: [u8], mut checks: ModelChecks, mut out: [u8]) -> u32 {
+    if job == 2 { return output_job(request,mut checks,mut out) }
+    if job == 3 { return dwg_job(request,mut checks,mut out) }
+    if job == 4 { return lint_job(request,mut checks,mut out) }
+    0
+}
+
+// The drawing in a request of `tsdraft_output`.
+priv fn held_source(request: [u8]) -> [u8] from { request } {
+    if request.len < 14 { return request }
+    let n = std.bytes.load_u32_le(request,0).to_u64()
+    if n > request.len-12 { return request }
+    request[12..12+n]
+}
+
+test "a held drawing answers like the plain exports, before and after a change" {
+    let head = "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"entities\":[{\"kind\":\"line\",\"layer\":\""
+    let tail = "\",\"from\":[0,0],\"to\":[4,3]}]}"
+    let place = [0u8; 8]
+    let empty = [0u8; 12]
+    assert held_job(empty,mut place) == 8
+    // A clean drawing, the same one again, one with an undefined layer and the clean one.
+    for layer in ["0","0","GONE","0"] {
+        let model = "$head$layer$tail"
+        for job in 2..=4u32 {
+            let request = std.bytes.Bytes.new()
+            if job == 2 {
+                request.push_u32_le(model.len().to_u32())
+                request.push_u32_le(0)
+                request.push_u32_le(0)
+            }
+            request.push_str(model)
+            if job == 2 { request.push_str("{\"format\":\"dxf\"}") }
+            let ask = std.bytes.Bytes.new()
+            ask.push_bytes(place)
+            ask.push_u32_le(job)
+            ask.push_bytes(request)
+            let plain = std.bytes.Bytes.zeroed(65536)
+            let held = std.bytes.Bytes.zeroed(65536)
+            let checks = ModelChecks {}
+            let size = held_run(job,request,mut checks,mut plain.slice_mut(0,65536))
+            assert held_job(ask,mut held.slice_mut(0,65536)) == size
+            assert std.bytes.eq(plain,held)
+            assert (size == 0) == (layer == "GONE" && job != 4)
+        }
+    }
+    let release = std.bytes.Bytes.new()
+    release.push_bytes(place)
+    release.push_u32_le(1)
+    assert held_job(release,mut place) == 1
+    assert held_job(release,mut place) == 0
+}

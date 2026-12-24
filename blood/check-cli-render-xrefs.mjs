@@ -19,10 +19,12 @@ import { BORDER, BORDER_PATH } from "../examples/plan-set/lib/frame.ts";
 import { framed } from "../cli/src/framed.ts";
 import { collect } from "../cli/src/worker/imports.ts";
 import { pictured, readContext, readSummary } from "../cli/src/worker/reads.ts";
+import { unsearched } from "./unsearched.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const root = mkdtempSync(join(tmpdir(), "render-xrefs-"));
 const abs = (file) => join(root, file);
+const ABSENT = "an xref whose drawing is not given";
 let compared = 0;
 let renders = 0;
 let refusals = 0;
@@ -103,9 +105,12 @@ async function compare(file, read, assignments, tree, worker = true, extra = [])
 
     const context = await readContext(lib, readers, abs(file), read, false);
     options = context.options;
+    // Files are given by name here, so there is no path to explain.
+    const { notDrawn } = lib.pictureDrawing(read, options).notes;
+    const others = unsearched(context.diagnostics, notDrawn[ABSENT]);
     assert.deepEqual(
       actual.diagnostics.filter((d) => d.rule !== "picture-far-from-origin"),
-      context.diagnostics,
+      others,
       file,
     );
     const { min, max } = framed(lib.readPicture(read, { ...options, margin: 0 }).svg);
@@ -164,9 +169,7 @@ try {
     assert.notEqual(full.svgs[0], partial.svgs[0]);
     const none = await compare(host, read, ["Base=missing.dxf", given[1]], {}, false);
     assert.notEqual(none.svgs[0], partial.svgs[0]);
-    assert.ok(
-      none.diagnostics.some((d) => d.message.includes("an xref whose drawing is not given")),
-    );
+    assert.ok(none.diagnostics.some((d) => d.message.includes(ABSENT)));
     await compare(host, read, ["Base=missing.dxf", ...given, "Base=absent.dwg"], tree);
     writeFileSync(abs("snapshot.json"), JSON.stringify(read));
     await compare("snapshot.json", read, given, tree, false, ["--input", "read"]);
@@ -218,9 +221,7 @@ try {
     { First: first, ...direct },
   );
 
-  assert.ok(
-    capped.diagnostics.some((d) => d.message.includes("an xref whose drawing is not given")),
-  );
+  assert.ok(capped.diagnostics.some((d) => d.message.includes(ABSENT)));
 
   // The host is depth zero. The sixteenth attachment still draws,
   // and reports a missing seventeenth one even when its path is valid.
@@ -241,9 +242,7 @@ try {
 
   for (let i = 16; i > 0; i--) nested = { ["Level" + i]: { read: levels[i], xrefs: nested } };
   const chain = await compare("Level0.dwg", levels[0], mapped, nested);
-  assert.ok(
-    chain.diagnostics.some((d) => d.message.includes("an xref whose drawing is not given")),
-  );
+  assert.ok(chain.diagnostics.some((d) => d.message.includes(ABSENT)));
 
   const cyclic = await save("cycle.dwg", drawing([["First", "first.dwg"]]));
   await compare(

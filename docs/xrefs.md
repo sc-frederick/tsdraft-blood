@@ -144,6 +144,12 @@ load from there without showing where it looked.
 
 The app reports only the missing filename and still opens the host. `AUDIT` finds no error.
 
+`tsdraft render` and `dev` warn about each reference they could not draw in a DXF or DWG. The
+warning gives the xref's name, the file that holds it, its path and the reason. `write` gives the
+same warnings for an edit function that takes `xrefs`.
+
+Past 16 warnings, one gives the number left.
+
 ## Names
 
 Xrefs share the [block namespace](blocks.md#names). Case-only collisions can invalidate the drawing.
@@ -151,6 +157,25 @@ Xrefs share the [block namespace](blocks.md#names). Case-only collisions can inv
 - A block `TREE` conflicts with an xref `tree`.
 - Xrefs `BASE` and `base` conflict too.
 - The leading CAD app can silently merge names such as `straße` and `strasse`.
+
+### One name for two files
+
+The leading CAD app loads one file for each xref name in a drawing and everything it attaches.
+**Give each file its own name across the whole set.**
+
+Suppose a sheet references `survey.dwg` as `BASE`. It also attaches a model whose own `BASE` is
+`slab.dwg`. The survey appears in both places and the slab in neither.
+
+1. The sheet's own reference wins over a nested one.
+2. Between nested references, the one fewer drawings down wins, then the first listed.
+3. If the winning file is missing, the app uses the next file of that name.
+
+The previews follow the same order and warn about each file left out. They also pass over a damaged
+file for the next of its name. We have not checked whether the app does.
+
+**Saving in the app can switch the file.** This happens when the sheet lists the model before its
+own `BASE`. The app shows `survey.dwg` but stores the model's path. The next time the sheet opens,
+both places show `slab.dwg`.
 
 The app joins the xref and layer names with a bar, as in `BASE|C-BLDG`. Neither block names nor xref
 names can contain a bar.

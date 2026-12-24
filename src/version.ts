@@ -2,4 +2,4 @@
 // change to the version.
 
 /** The version of this copy of tsdraft. */
-export const VERSION = "0.9.2";
+export const VERSION = "0.9.3";

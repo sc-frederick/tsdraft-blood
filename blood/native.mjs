@@ -2,6 +2,7 @@
 import { dlopen } from "node:ffi";
 import { fileURLToPath } from "node:url";
 import { createEngine, result, symbols } from "./engine.mjs";
+import { holding } from "./held.mjs";
 
 export function nativeEngine(make = createEngine) {
   const path = fileURLToPath(new URL("./dist/tsdraft.so", import.meta.url));
@@ -14,7 +15,7 @@ export function nativeEngine(make = createEngine) {
   const library = dlopen(path, Object.fromEntries(symbols.map((name) => [name, signature])));
   const scratch = new Uint8Array(65536);
 
-  return make((symbol, input, capacity, optional) => {
+  const call = holding((symbol, input, capacity, optional) => {
     const output =
       capacity <= scratch.length ? scratch.subarray(0, capacity) : new Uint8Array(capacity);
 
@@ -27,4 +28,6 @@ export function nativeEngine(make = createEngine) {
 
     return result(symbol, output, written, optional);
   });
+
+  return make(call);
 }

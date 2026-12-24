@@ -46,9 +46,11 @@ import { ReaderRefusal, readerOrRefuse, type Readers } from "./readers.ts";
 import { standardInput } from "./stdio.ts";
 import {
   editXrefs,
+  quoted,
   sheetHint,
   xrefDeadline,
-  XREF_OUT_OF_TIME,
+  xrefProblem,
+  xrefWarnings,
   XREFS_NOT_TAKEN,
   type SheetHint,
 } from "./xref-reads.ts";
@@ -327,6 +329,8 @@ try {
   // is left of the edit's time, less the reserve the edit and its checks need.
   const xrefsEnd = xrefDeadline(go.deadline, go.timeoutMs);
 
+  const told = new Set<string>();
+
   const xrefs =
     file.takesXrefs === true
       ? await editXrefs({ layerKey, MOST_OWN_BLOCKS }, source, read, {
@@ -335,12 +339,13 @@ try {
           ReaderRefusal,
           limits: { maxMemoryMb: go.maxMemoryMb, maxFileBytes: go.maxFileBytes },
           deadline: xrefsEnd,
-          outOfTime: ({ name, found }) =>
-            warnings.push(
-              `The xref ${JSON.stringify(name)}, ${found}, is skipped: ${XREF_OUT_OF_TIME}`,
-            ),
+          skipped: ({ name, found }, why) =>
+            told.add(`The xref ${quoted(name)}, ${found}, is skipped: ${why}`),
+          report: (problem) => told.add(xrefProblem(problem, "is skipped")),
         })
       : XREFS_NOT_TAKEN;
+
+  warnings.push(...xrefWarnings(told, "are skipped"));
 
   const edit = file.build(read, xrefs);
   const xref = edit.statements.some((s) => s.kind === "xref");

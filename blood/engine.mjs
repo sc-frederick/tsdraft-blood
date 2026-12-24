@@ -4,6 +4,7 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
+import { inOneRun } from "./dwg-snapshot.mjs";
 import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
@@ -126,6 +127,7 @@ export const symbols = [
   "tsdraft_pdf_pages",
   "tsdraft_raster",
   "tsdraft_output",
+  "tsdraft_held",
   "tsdraft_dwg",
   "tsdraft_standard",
   "tsdraft_cli_given",
@@ -397,6 +399,7 @@ export function createAdapters(call) {
 
       return stream ? stream.finish(await stream.pending) : readDXF(input, options, call);
     },
+    inOneRun,
     drawingPictures(drawing, options) {
       return output("pictures", drawing, options);
     },
@@ -414,7 +417,9 @@ export function createAdapters(call) {
       if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
+      return version === "R12"
+        ? r12(drawing)
+        : within(() => toDXFR2018(drawing, options, call, validation.lint));
     },
     toPDF(drawing, options = {}) {
       return (
