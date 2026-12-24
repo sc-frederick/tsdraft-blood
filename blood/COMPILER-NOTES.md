@@ -46,3 +46,17 @@ which holds a copy of the library. Times are in milliseconds for the shower exam
   ```
 
 - A workspace may not hold symbolic links, and only `workspace.blood` may name the toolchain.
+
+- Without LLD, GNU `ld` 2.42 (Ubuntu 24.04) refuses some programs. This one is enough, built from
+  nothing with `--dev`. A drawing linked, and 4 of the 22 MCP tests didn't.
+
+  ```blood
+  namespace tls
+  pub fn main() -> u8 { 0 }
+  ```
+
+      ld: __blood_heap_allocs: TLS definition in ob8d66….o section .tbss.__blood_heap_allocs
+      mismatches non-TLS reference in libblood_std-….a
+
+  An archive member refers to the thread-local symbol as an ordinary one. LLD accepts it, so install
+  the package `lld`. Blood's own hint for a missing compiler asks for it, but nothing checks.
