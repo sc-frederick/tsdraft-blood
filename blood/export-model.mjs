@@ -163,7 +163,7 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
           ? 4
           : settings.format === "dxf"
             ? 3
-            : settings.compress
+            : settings.compress && !settings.events
               ? 0.5
               : 1.5;
 

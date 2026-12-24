@@ -43,7 +43,7 @@ const backends = [];
 const wasm = new URL("./dist/tsdraft.wasm", import.meta.url);
 
 function checks(call) {
-  const output = liveOutput(call, null);
+  const output = liveOutput(call);
 
   return (format, model, bytes) => {
     if (format === "dwg") return nativeDWG(bytes, call);
