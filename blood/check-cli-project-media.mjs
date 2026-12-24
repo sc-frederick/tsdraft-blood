@@ -12,6 +12,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { deflateSync } from "node:zlib";
+import sitePlan from "../examples/site-plan.ts";
 import * as lib from "../src/index.ts";
 import { collect } from "../cli/src/worker/imports.ts";
 import {
@@ -22,6 +24,7 @@ import {
 } from "../cli/src/worker/picture-files.ts";
 import { grayPng, pdfPage } from "../cli/test/pixels.ts";
 import { timeLimit } from "../test/time-limit.ts";
+import { classic, nested, packed, streamChain } from "./pdf-fixtures.mjs";
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/project-media-check"));
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "project media ")));
@@ -108,6 +111,74 @@ function compare(doc, authored = true) {
   if (!authored) assert.deepEqual(actual.assets.pageSizes, JSON.parse(JSON.stringify(pageSizes)));
 }
 
+// Measure pages of PDFs as other programs write them, with cross-reference tables and streams.
+async function comparePages() {
+  const plan = lib.createDrawing({ units: "ft" });
+  plan.layout("A", { paper: "ANSI B" }, () => {});
+  plan.layout("B", { paper: "ARCH E" }, () => {});
+
+  const first = classic([
+    [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+    [2, "<< /Kids [3 0 R 4 0 R] /Count 1 /MediaBox [0 0 1224 792] /Rotate 90 >>"],
+    [3, "<< /CropBox 5 0 R /Rotate null /UserUnit 2 >>"],
+    [4, "<< /Medi#61Box [612 792 0 0] /Rotate 0 >>"],
+    [5, "[-20 0 720 6 0 R]"],
+    [6, "432"],
+  ]);
+
+  const prev = first.indexOf("xref\n");
+  const modern = packed();
+
+  // Name, file and, where it is known, the size of page 1. A null size can't be read.
+  const files = [
+    ["site", lib.toPDF(sitePlan)],
+    ["sheets", lib.toPDF(plan.build(), { deflate: deflateSync })],
+    ["first", first, [12, 20]],
+    ["update", classic([[5, "[0 0 144 216]"]], first, `/Prev ${prev}`), [6, 4]],
+    ["hex", first.replace("1224 792", "0x48 072")],
+    ["generation", first.replace("00000 n ", "00001 n ")],
+    ["far", first.replace(/startxref\n\d+/, "startxref\n9999999999")],
+    ["loop", first.replace("3 0 R 4 0 R", "2 0 R 4 0 R")],
+    ["chain", streamChain(8), [1, 2]],
+    ["long-chain", streamChain(256), null],
+    ["modern", modern, [22, 17]],
+    ["start", modern.replace(/startxref\n\d+/, "startxref\n1")],
+    ["lzw", packed("LZWDecode")],
+    ["encrypted", packed("FlateDecode", true)],
+    ["columns", modern.replace("/Columns 4", "/Columns 9007199254740991")],
+    ["widths", modern.replace("/W [1 2 1]", "/W [9 9 9]")],
+    ["length", modern.replace("/Length ", "/OtherX ")],
+    ["nested", nested(126), [1, 2]],
+    ["too-nested", nested(128), null],
+    ["late-header", ".".repeat(1020) + first, null],
+    ["unclosed", "%PDF-1.5\n" + "(".repeat(4096), null],
+  ];
+
+  for (let end = 0; end < modern.length; end += 7) files.push(["cut" + end, modern.slice(0, end)]);
+
+  const sizes = {};
+
+  for (const [name, data, size] of files) {
+    const bytes = Buffer.from(data, "latin1");
+    writeFileSync(join(dir, name + ".pdf"), bytes);
+    const found = lib.pdfPageSize(bytes, 1);
+
+    if (size !== undefined) assert.deepEqual(found ?? null, size, name);
+
+    if (found) sizes[name] = found;
+  }
+
+  assert.deepEqual(lib.pdfPageSize(Buffer.from(first, "latin1"), "2"), [8.5, 11]);
+  assert.ok(sizes.site && sizes.sheets);
+
+  const pages = files.map(([name]) => page(name + ".pdf"));
+
+  for (const name of ["sheets", "first"])
+    for (const number of ["2", "3"]) pages.push(page(name + ".pdf", number));
+
+  compare(await lib.readDXF(lib.toDXF(drawing(...pages)), { geometry: true }), false);
+}
+
 try {
   const sub = join(dir, "sub");
   mkdirSync(sub, { recursive: true });
@@ -148,6 +219,8 @@ try {
     drawing(image("invalid.png"), image("logo.png", [3, 3]), page("bad.pdf"), page("wrong.pdf")),
   );
   compare(drawing(page("sheet.pdf"), page("sheet.pdf", "1", [8.5, 11]), page("sheet.pdf", "9")));
+
+  await comparePages();
 
   const lineStyles = {
     linetypes: [
