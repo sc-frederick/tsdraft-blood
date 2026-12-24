@@ -14,10 +14,6 @@ export function writeModuleHost(folder) {
   writeFileSync(join(folder, "module-guards.mjs"), stripTypeScriptTypes(types));
   writeFileSync(join(folder, "module-host.mjs"), deployed);
   copyFileSync(new URL("./reader-host.mjs", import.meta.url), join(folder, "reader-host.mjs"));
-  const runtime = readFileSync(new URL("../cli/src/program.ts", import.meta.url), "utf8");
-  const program = stripTypeScriptTypes(runtime).replace('"./guards.ts"', '"./module-guards.mjs"');
-  writeFileSync(join(folder, "execute-program.mjs"), program);
-  copyFileSync(new URL("./execute-host.mjs", import.meta.url), join(folder, "execute-host.mjs"));
 }
 
 if (import.meta.main) writeModuleHost(join(import.meta.dirname, "dist"));

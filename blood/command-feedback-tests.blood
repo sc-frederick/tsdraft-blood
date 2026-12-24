@@ -1,0 +1,346 @@
+// The cases of cli/test/feedback.test.ts, run in memory against real files
+// and a loopback endpoint. Whatever a report's texts hold, only its id,
+// kind, subject and the tsdraft version may be posted.
+namespace tsdraft
+
+priv const FIRM: str = "Client: North West, 17 Oak Lane, plans/WestWing.dwg"
+
+priv fn fbt_report() -> Vec<str> {
+    ["--kind","confusing","--subject","render","--expected",FIRM,"--actual",FIRM,"--workaround",FIRM]
+}
+
+// Its own home, config and report folders, with "extra" over them.
+priv fn fbt_env(dir: str,extra: Vec<(str,str)>) -> Vec<(str,str)> {
+    let env: Vec<(str,str)> = [("HOME","$dir/home"),("XDG_CONFIG_HOME","$dir/config"),("TSDRAFT_FEEDBACK_DIR","$dir/feedback")]
+    for (name,value) in extra { env.push((name.clone(),value.clone())) }
+    move env
+}
+
+priv fn fbt_run(dir: str,args: Vec<str>,extra: Vec<(str,str)> = []) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { std.Malformed } {
+    let all: Vec<str> = ["feedback"]
+    for a in args { all.push(a.clone()) }
+    let env = command_env(fbt_env(dir,extra))?
+    // Not through command_run: its signals can't cross into the tasks below.
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        let code = feedback_command(all) catch { DrawingError { .. } => 1u8 }
+        Ran { code, out:std.sys.Stdio.Capture.stdout_text()?, err:std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn fbt_saved(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    for f in std.sys.Fs.list("$dir/feedback") ?? [] { texts.push(std.sys.Fs.read_text("$dir/feedback/${f.name}") ?? "") }
+    move texts
+}
+
+// Answer "count" posts with "status", and give each request as it came.
+priv fn fbt_answer(listener: std.os.Fd,count: u64,status: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let posts: Vec<str> = []
+    for _ in 0..count {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Net.recv(fd,mut bytes)? == 0 { break }
+            let text = bytes.to_str()?
+            let head = text.find("\r\n\r\n") ?? continue
+            let at = text.find("Content-Length: ") ?? continue
+            let end = text.find_from("\r\n",at) ?? continue
+            let size = std.num.parse_u64(text[at+16..end]) ?? 0
+            if bytes.len() >= head+4+size { break }
+        }
+        std.sys.Net.send(fd,"HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        posts.push(bytes.to_str()?)
+    }
+    move posts
+}
+
+// The four fields alone, with nothing of the firm or the machine.
+priv fn fbt_only(post: str,id: str,kind: str,subject: str) -> bool {
+    let split = post.find("\r\n\r\n") ?? return false
+    if post[split+4..post.len()] != "{\"id\":\"$id\",\"kind\":\"$kind\",\"subject\":\"$subject\",\"tsdraft\":\"$TSDRAFT_VERSION\"}" { return false }
+    for line in post[0..split].clone().split("\r\n") {
+        let name = line[0..(line.find(":") ?? line.len())].clone().ascii_lower_str()
+        if !name.starts_with("post ") && !lint_has(["host","connection","content-type","content-length"],name) { return false }
+    }
+    true
+}
+
+priv fn fbt_field(json: str,key: str) -> str fails { DrawingError } {
+    cad_str(read_json(json)?.root(),key)
+}
+
+test "feedback is off by default: the command says how to turn it on and keeps nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let off = fbt_run(dir,fbt_report())?
+        assert off.code == 1 && off.out.is_empty() && off.err.contains("tsdraft feedback mode on")
+        assert fbt_saved(dir).is_empty()
+        let mode = fbt_run(dir,["mode"])?.out
+        assert fbt_field(mode,"mode")? == "off" && fbt_field(mode,"from")? == "default"
+        assert fbt_run(dir,["list"])?.out.starts_with("No reports")
+    }
+}
+
+test "feedback mode writes the config, and TSDRAFT_FEEDBACK wins over it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let on = fbt_run(dir,["mode","on"])?
+        assert on.code == 0 && fbt_field(on.out,"file")? == "$dir/config/tsdraft/feedback.json"
+        assert fbt_field(std.sys.Fs.read_text("$dir/config/tsdraft/feedback.json")?,"mode")? == "on"
+        assert fbt_field(fbt_run(dir,["mode"])?.out,"mode")? == "on"
+        let env = fbt_run(dir,["mode"],[("TSDRAFT_FEEDBACK","off")])?.out
+        assert fbt_field(env,"mode")? == "off" && fbt_field(env,"from")? == "TSDRAFT_FEEDBACK"
+        assert fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","off")])?.code == 1
+        let wrong = fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","auto")])?
+        assert wrong.code == 1 && wrong.err.contains("TSDRAFT_FEEDBACK is off, on or unset")
+        assert fbt_run(dir,["mode","auto"])?.code == 64
+        assert fbt_run(dir,["mode","on-request"])?.code == 64
+        assert fbt_run(dir,["mode","on","now"])?.code == 64
+    }
+}
+
+test "on, the command sends the four fields alone, and the firm's text stays in the copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/feedback"
+        // An environment that names a proxy changes nothing: port 9 answers no one.
+        let proxy = "http://127.0.0.1:9"
+        let (posts,first,second) = all {
+            fbt_answer(listener,2,"204 No Content")?,
+            fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL",url.clone()),("HTTP_PROXY",proxy.clone()),("http_proxy",proxy.clone())])?,
+            {
+                // The mode set by the command does the same.
+                let _ = fbt_run(dir,["mode","on"])?
+                fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK_URL",url.clone())])?
+            }
+        }
+        assert first.code == 0 && second.code == 0
+        assert fbt_field(first.out,"status")? == "sent" && !first.out.contains("North West")
+        let id = fbt_field(first.out,"id")?
+        let other = fbt_field(second.out,"id")?
+        assert posts.len() == 2 && id != other
+        assert fbt_only(posts[0],id,"confusing","render") || fbt_only(posts[1],id,"confusing","render")
+        assert fbt_only(posts[0],other,"confusing","render") || fbt_only(posts[1],other,"confusing","render")
+        let file = fbt_field(first.out,"saved")?
+        assert file == "$dir/feedback/$id.json"
+        let copy = std.sys.Fs.read_text(file)?
+        for key in ["expected","actual","workaround"] { assert fbt_field(copy,key)? == FIRM }
+        assert fbt_field(copy,"status")? == "sent"
+    }
+}
+
+test "DO_NOT_TRACK, TSDRAFT_TELEMETRY=0 and CI send nothing and keep the report" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        // Nothing listens on this port, so an attempt to send would be "failed".
+        for (name,value,why) in [("DO_NOT_TRACK","1","DO_NOT_TRACK"),("TSDRAFT_TELEMETRY","0","TSDRAFT_TELEMETRY"),
+            ("CI","true","CI"),("GITHUB_ACTIONS","true","CI")] {
+            let done = fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL","http://127.0.0.1:9/"),(name.clone(),value.clone())])?
+            assert done.code == 0 && fbt_field(done.out,"status")? == "not sent"
+            assert done.out.contains("\"sent\": false") && fbt_field(done.out,"reason")?.contains(why)
+        }
+        let saved = fbt_saved(dir)
+        assert saved.len() == 4
+        for text in saved { assert fbt_field(text,"status")? == "not sent" && fbt_field(text,"expected")? == FIRM }
+    }
+}
+
+test "DO_NOT_TRACK counts for any value but empty, 0 and false, as CI does" {
+    provide { std.sys.MemFs } {
+        for (name,value,stops) in [("DO_NOT_TRACK","1",true),("DO_NOT_TRACK","yes",true),("DO_NOT_TRACK","0",false),
+            ("DO_NOT_TRACK","false",false),("DO_NOT_TRACK","",false),("TSDRAFT_TELEMETRY","off",true),
+            ("CI","1",true),("CI","false",false),("OTHER","1",false)] {
+            let env = command_env([("TSDRAFT_FEEDBACK","on"),(name.clone(),value.clone())])?
+            provide { std.sys.Env.Fixed(move env) } { assert fb_stopped().is_empty() != stops }
+        }
+    }
+}
+
+test "TSDRAFT_FEEDBACK_URL may name this machine alone, by number, over http" {
+    assert fb_endpoint("http://127.0.0.1:4100/feedback").is_some() && fb_endpoint("http://[::1]:8080/").is_some()
+    for url in ["http://localhost/feedback","http://localhost:4100/","https://localhost/","https://127.0.0.1/","https://[::1]/",
+        "http://example.com/feedback","http://10.0.0.1/","http://127.0.0.2/","http://0.0.0.0/","http://127.0.0.1.example.com/",
+        "http://localhost.example.com/","http://127.0.0.1/feedback?client=north-west","http://127.0.0.1/feedback?",
+        "http://me:secret@127.0.0.1/","http://me@127.0.0.1/","http://127.0.0.1@example.com/","http://127.0.0.1/#north-west",
+        "ftp://127.0.0.1/","file:///tmp/feedback","not a url"] {
+        assert fb_endpoint(url).is_none()
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert fbt_field(fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on")])?.out,"reason")?.contains("no feedback endpoint yet")
+        for url in ["http://127.0.0.1:9/feedback?client=north-west","http://me:x@127.0.0.1:9/feedback","http://localhost:9/feedback",
+            "https://127.0.0.1:9/feedback"] {
+            let done = fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL",url.clone())])?
+            assert fbt_field(done.out,"status")? == "not sent" && fbt_field(done.out,"reason")?.contains("may only name this machine")
+        }
+    }
+}
+
+test "the payload's version is the leading major.minor.patch, else unknown" {
+    let report = fb_decode(read_json("{\"kind\":\"bug\",\"subject\":\"lint\"}")?.root())?
+    let id = "00000000-0000-4000-8000-000000000000"
+    for (given,sent) in [("0.6.0","0.6.0"),("123.456.789","123.456.789"),("0.6.0-beta.1","0.6.0"),("0.6.0+build.7","0.6.0"),
+        ("0.6.0 North West","0.6.0"),("1.2.3.4","1.2.3"),("","unknown"),("0.6","unknown"),("1000.0.0","unknown"),
+        ("0.6.1000","unknown"),("v0.6.0","unknown"),("North West 0.6.0","unknown")] {
+        assert fb_version(given) == sent
+        assert fb_payload(id,report,fb_version(given))? == "{\"id\":\"$id\",\"kind\":\"bug\",\"subject\":\"lint\",\"tsdraft\":\"$sent\"}"
+    }
+}
+
+priv fn fbt_refused(id: str,report: FeedbackReport,version: str) -> bool {
+    try { let _ = fb_payload(id,report,version)?; false } catch { DrawingError { .. } => true }
+}
+
+test "every payload is checked against the four fields before it is posted" {
+    let id = "00000000-0000-4000-8000-000000000000"
+    let ok = FeedbackReport { kind:"bug",subject:"lint",texts:[("expected","x")] }
+    // The payload is made of four arguments, so a fifth field has no way in.
+    assert !fb_payload(id,ok,"0.6.0")?.contains("expected")
+    assert fbt_refused(id,ok,"0.6.0-beta.1") && fbt_refused(id,ok,"0.6.0 North West") && fbt_refused("north-west",ok,"0.6.0")
+    assert fbt_refused(id,FeedbackReport { kind:"rant",subject:"lint",texts:[] },"0.6.0")
+    assert fbt_refused(id,FeedbackReport { kind:"bug",subject:"north-west",texts:[] },"0.6.0")
+}
+
+test "the report's decoder refuses what is not on its lists and drops unknown fields" {
+    let r = fb_decode(read_json("{\"kind\":\"bug\",\"subject\":\"tsdraft render\",\"actual\":\"  x  \",\"client\":\"North West\"}")?.root())?
+    assert r.kind == "bug" && r.subject == "render" && r.texts == [("actual","x")]
+    let long = std.text.repeat("é",300)
+    assert fb_decode(read_json("{\"kind\":\"bug\",\"subject\":\"lint\",\"actual\":\"$long\"}")?.root())?.texts == [("actual",long.clone())]
+    for wrong in ["null","[]","\"bug\"","{\"kind\":\"rant\",\"subject\":\"render\"}","{\"kind\":\"bug\",\"subject\":\"north-west\"}",
+        "{\"kind\":\"bug\"}","{\"kind\":\"bug\",\"subject\":\"lint\",\"actual\":\"${long}x\"}","{\"kind\":\"bug\",\"subject\":\"lint\",\"expected\":3}"] {
+        let doc = read_json(wrong)?
+        let refused = try { let _ = fb_decode(doc.root())?; false } catch { DrawingError { .. } => true }
+        assert refused
+    }
+}
+
+test "the command refuses a kind, a subject, a text or a flag out of place, with exit 64" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let on: Vec<(str,str)> = [("TSDRAFT_FEEDBACK","on")]
+        let long = std.text.repeat("x",301)
+        let send = "00000000-0000-4000-8000-000000000000"
+        let cases: Vec<Vec<str>> = [["--kind","rant","--subject","render"],["--kind","bug","--subject","my-client-job"],["--kind","bug"],
+            ["--kind","bug","--subject","lint","--actual",long],["--kind","bug","--subject","lint","--width","3"],
+            ["--kind","bug","--subject","lint","--json"],["list","--kind","bug"],["render","--json"],["send",send.clone()],["send"]]
+        for args in cases { assert fbt_run(dir,args,on)?.code == 64 }
+        assert fbt_run(dir,["send",send])?.code == 64
+        assert fbt_saved(dir).is_empty()
+    }
+}
+
+// Post to an endpoint that answers 503, then say whether it was tried again.
+priv fn fbt_failed(dir: str) -> (Vec<str>,Ran,bool,str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/feedback"
+    let env: Vec<(str,str)> = [("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL",url.clone())]
+    let (posts,done) = all { fbt_answer(listener,1,"503 No")?, fbt_run(dir,fbt_report(),env)? }
+    // One try: with the run over, no second connection waits.
+    std.sys.Net.set_nonblocking(listener,true)?
+    let more = try { let fd = std.sys.Net.accept(listener)?; std.sys.Net.close_quiet(move fd); true } catch { std.sys.IoError { .. } => false }
+    (move posts,move done,more,move url)
+}
+
+test "a send that fails is recorded in the copy, list shows it, and it is not tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let unsent = fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on")])?.out
+        assert fbt_field(unsent,"status")? == "not sent"
+        let (posts,done,more,url) = fbt_failed(dir)?
+        let env: Vec<(str,str)> = [("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_URL",url)]
+        assert posts.len() == 1 && !more
+        assert done.code == 0 && fbt_field(done.out,"status")? == "failed" && fbt_field(done.out,"reason")?.contains("503")
+        // An endpoint that is gone fails at once, and is recorded too.
+        let gone = fbt_run(dir,fbt_report(),env)?.out
+        assert fbt_field(gone,"status")? == "failed" && fbt_field(gone,"reason")? == "the endpoint could not be reached"
+        let id = fbt_field(done.out,"id")?
+        let copy = std.sys.Fs.read_text("$dir/feedback/$id.json")?
+        assert fbt_field(copy,"status")? == "failed" && fbt_field(copy,"expected")? == FIRM && fbt_field(copy,"reason")?.contains("503")
+        let list = fbt_run(dir,["list"])?.out
+        assert list.contains("$id  failed    confusing  render\n")
+        assert list.contains("${fbt_field(unsent,"id")?}  not sent  confusing  render\n")
+        // A file in the folder that is not a report of tsdraft's is passed over.
+        std.sys.write_text("$dir/feedback/00000000-0000-4000-8000-00000000000f.json","{}")?
+        let listed = read_json(fbt_run(dir,["list","--json"])?.out)?
+        assert listed.root().len() == 3
+        for i in 0u64..3 { assert cad_str(listed.root().at(i) ?? listed.root(),"expected") == FIRM }
+    }
+}
+
+priv fn fbt_hour(dir: str,times: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/home/.local/state/tsdraft")?
+    let list: Vec<str> = []
+    for t in times { list.push("$t") }
+    std.sys.write_text("$dir/home/.local/state/tsdraft/feedback-hour.json",dx_array(list))?
+}
+
+test "the hour's limit holds across runs, and a new feedback folder does not reset it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+        let full: Vec<u64> = []
+        for i in 0u64..10 { full.push(now-i) }
+        fbt_hour(dir,full)?
+        for folder in ["feedback","elsewhere"] {
+            let done = fbt_run(dir,fbt_report(),[("TSDRAFT_FEEDBACK","on"),("TSDRAFT_FEEDBACK_DIR","$dir/$folder")])?
+            assert done.code == 1 && done.err.contains("10 reports in the last hour")
+            assert !std.sys.Fs.exists("$dir/$folder")?
+        }
+    }
+}
+
+test "the hour's limit is approximate: one at a time it holds at 10, and a burst lets at least 10 through" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-feedback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let on: Vec<(str,str)> = [("TSDRAFT_FEEDBACK","on")]
+        let now = (std.sys.Clock.wall().ns/1000000).to_u64()
+        // Nine this hour, and one from more than an hour ago, which no longer counts.
+        let times: Vec<u64> = [now-3700000]
+        for i in 0u64..9 { times.push(now-i) }
+        fbt_hour(dir,times)?
+        assert fbt_run(dir,fbt_report(),on)?.code == 0
+        let over = fbt_run(dir,fbt_report(),on)?
+        assert over.code == 1 && over.err.contains("about 10 reports in the last hour")
+        // From an empty hour, 14 runs at once: no lock, so a few more may pass, never fewer.
+        fbt_hour(dir,[])?
+        let runs: Vec<u64> = []
+        for i in 0u64..14 { runs.push(i) }
+        let codes = std.tasks.par_map(runs) { _ =>
+            let r = fbt_run(dir,fbt_report(),on) catch { std.Malformed { .. } => return 9u8 }
+            if r.code != 0 && !r.err.contains("last hour") { 9u8 } else { r.code }
+        }
+        let passed = 0u64
+        for code in codes { assert code != 9; if code == 0 { passed += 1 } }
+        assert passed >= 10
+        let kept = read_json(std.sys.Fs.read_text("$dir/home/.local/state/tsdraft/feedback-hour.json")?)?.root().len()
+        assert kept >= 1 && kept <= passed
+        assert std.sys.Fs.list("$dir/home/.local/state/tsdraft")?.len() == 1
+    }
+}
