@@ -191,6 +191,16 @@ the command reads them several times.
 - No option can tell a plain `false` from nothing. A field of a generic type with a default from a function comes close:
   `struct O<A: Flag + Discard = Unsaid> { off: A = left_out() }` works for `layer("A", off: false)` and `layer("A", color: 4)`.
   Then `layer("A")` is refused, because a parameter's own default gives `A` no type.
+- A `?` in a closure given to a function that forwards its failures, `(mut D) -> () fails E) fails { E }`, needs a second
+  `?` on the call: `d.on("A") { d => d.n = risky(1)? }?`. Without it the compiler says the callee "forwards its caller's
+  failures, so `?` lets them escape", and to handle them inside the callback or with `catch`. That reads as if a `?` can't be
+  written there at all. `tsdraft` says where the second one goes.
+
+  ```blood
+  pub fn D.on(mut d: D, name: str, draw: (mut D) -> () fails E) fails { E } { draw(mut d)? }
+  fn go() fails { Bad } { let d = D {}; d.on("A") { d => d.n = risky(1)? } }
+  ```
+
 - `std.dbg_site()` as a parameter's default is the place of the call, as a number. Only `std.dbg` turns it into a file and
   line, on stderr, and only in a build with `--dev` or `--symbols`. It has no column.
 
