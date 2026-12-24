@@ -178,7 +178,8 @@ priv fn expr_label_follows(c: ParseCursor) -> bool {
     kind is WordName.Plain || kind is WordName.Escaped
 }
 
-/// `assert` takes an operand only before these tokens; `f(assert)` passes the local.
+/// `assert` unconditionally takes an operand before these tokens; `f(assert)` passes the local.
+/// Same-line detached `.` (`assert .Some(1)`) also starts an operand via `assert_takes_operand`.
 pub fn assert_operand_start(next: Tok) -> bool {
     next is Tok.Word || next is Tok.Context || next is Tok.TypeHead || next is Tok.ExprHead
         || next is Tok.Pin || next is Tok.Number || next is Tok.Quoted || next is Tok.Bytes || next is Tok.CStr || next is Tok.Char
@@ -186,6 +187,18 @@ pub fn assert_operand_start(next: Tok) -> bool {
             || k is Keyword.False || k is Keyword.If || k is Keyword.Match || k is Keyword.Loop || k is Keyword.Region))
         || (next is Tok.Punct { p } && (p is Punct.Bang || p is Punct.Minus || p is Punct.Tilde || p is Punct.LParen
             || p is Punct.LBracket || p is Punct.Dollar || p is Punct.Question))
+}
+
+/// Whether `assert` at `c` starts `assert <cond>` rather than naming a local or path
+/// (`f(assert)`, `assert.foo`, or `assert\n.foo`). Mirrors `fail_is_name` for `.`: a same-line
+/// detached dot (`assert .Some(1)`, `assert .{ a: 1 }`) begins an operand, while an attached dot
+/// (`assert.foo`) or newline-leading dot stays a member access or starts the next statement.
+pub fn assert_takes_operand(c: ParseCursor) -> bool {
+    if !(peek_kind(c) is Tok.ExprHead { k: ExprHead.Assert }) { return false }
+    let Option.Some(i) = next_token_index(c) else { return false }
+    let tok = c.tokens[i]
+    if assert_operand_start(tok.kind) { return true }
+    tok.kind is Tok.Punct { p: Punct.Dot } && !tok.newline && tok.span.lo > peek_span(c).hi
 }
 
 priv fn expr_word_primary(mut c: ParseCursor, mut tree: Surface, constructors: bool, tspan: TextSpan) -> SurfaceExprId fails { Rejected } {
@@ -282,7 +295,7 @@ priv fn expr_primary(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
         Tok.Punct { p: Punct.LBrace } => {
             let hdr = block_closure_header(c)
             if !(hdr is BlockHeader.None) { parse_block_closure_with(mut c, mut tree, hdr)? }
-            else { parse_control(mut c, mut tree)? }
+            else { parse_control(mut c, mut tree, constructors)? }
         },
         Tok.Punct { p: Punct.LParen } => {
             skip_token(mut c)
@@ -325,14 +338,14 @@ priv fn expr_primary(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
         Tok.Keyword { k: Keyword.SelfType } if next_kind(c) is Tok.Punct { p: Punct.Dot } => { skip_token(mut c); emit_expr(mut tree, tspan, move SurfaceExprKind.Path { name: "Self" }) },
         Tok.Keyword { k: Keyword.Recur } => fail parse_gap_span(tspan, Code.OldSyntax, "`recur` was removed; write `continue(args)` instead"),
         Tok.Keyword { k: Keyword.If | Keyword.Match | Keyword.For | Keyword.Loop | Keyword.While | Keyword.Continue | Keyword.Break | Keyword.Return } => {
-            parse_control(mut c, mut tree)?
+            parse_control(mut c, mut tree, constructors)?
         },
         Tok.Keyword { k: Keyword.Region } => fail parse_gap_span(tspan, Code.OldSyntax, "`region { .. }` was removed; write `provide { std.mem.Arena } { .. }` instead"),
-        Tok.ExprHead { k: ExprHead.Try } => parse_control(mut c, mut tree)?,
+        Tok.ExprHead { k: ExprHead.Try } => parse_control(mut c, mut tree, constructors)?,
         Tok.ExprHead { k: ExprHead.Assert } if c.pos + 1u64 < c.tokens.len() && !c.tokens[c.pos + 1u64].newline && next_kind(c) is Tok.Keyword { k: Keyword.Let } => {
             fail parse_gap_span(TextSpan { lo: tspan.lo, hi: c.tokens[c.pos + 1u64].span.hi }, Code.Syntax, "`assert let` is not valid syntax; write `let assert <pat> = <expr>` instead")
         },
-        Tok.ExprHead { k: ExprHead.Assert } if assert_operand_start(next_kind(c)) => parse_control(mut c, mut tree)?,
+        Tok.ExprHead { k: ExprHead.Assert } if assert_takes_operand(c) => parse_control(mut c, mut tree, constructors)?,
         Tok.ExprHead { k: ExprHead.Quote } if next_kind(c) is Tok.Punct { p: Punct.LBrace } => try_expr_head_cond(mut c, mut tree, constructors, ExprHead.Quote, tspan, false)?,
         Tok.ExprHead { k: ExprHead.Provide } => {
             skip_token(mut c)
@@ -723,7 +736,13 @@ pub fn parse_expr_range(mut c: ParseCursor, mut tree: Surface, constructors: boo
         let repeatable = expr_place_ok(tree, value, true);
         // Inside `quote { ... }`, `quote_lower` requires explicit types on every `let`, so keep
         // computed places refused instead of emitting untyped hoisted bindings.
-        if !repeatable && (c.quote_depth > 0 || !expr_place_ok(tree, value, false)) { fail parse_gap(tree.exprs[value.index()].span.lo, "compound assignment to a computed place") }
+        if !repeatable && (c.quote_depth > 0 || !expr_place_ok(tree, value, false)) {
+            fail parse_gap(tree.exprs[value.index()].span.lo, if c.quote_depth > 0 {
+                "inside `quote`, the left side of a compound assignment can only be a plain `x`, `x.f` or `v[i]`: no splice, call or computed index there"
+            } else {
+                "a compound assignment needs a place: a local, a field (`x.f += 1`) or an element (`v[i] += 1`), never a call result. If a call returns something you can write to, name it with `let` first and assign through that name"
+            })
+        }
         let rhs = parse_expr_range_in_cond(mut c, mut tree, constructors, range_allow)?;
         let hoists: Vec<CompoundHoist> = Vec.new();
         if !repeatable { expr_hoist_compound(mut tree, value, exprs_start, pats_start, mut hoists) }
@@ -751,7 +770,8 @@ pub fn parse_expr_range(mut c: ParseCursor, mut tree: Surface, constructors: boo
 
 /// Refuse `if f { x => ... } { ... }`, `while f { x => ... } { ... }`, and `for x in f { ... } { ... }`
 /// with a targeted hint: in `constructors == false` headers `{` starts the body, while `match`
-/// scrutinees (`start_pos - 1` is `match`, `range_allow` is `Allow`) leave `{ a => ... }` alone.
+/// scrutinees (`start_pos - 1` is `match`, `range_allow` is `Allow`) leave `{ a => ... }` alone
+/// until the arms are read ([[reject_match_trailing_closure]]).
 @inline
 priv fn reject_cond_trailing_closure(c: ParseCursor, tree: Surface, value: SurfaceExprId, start_pos: u64, range_allow: RangeAllow) fails { Rejected } {
     let is_for = range_allow is RangeAllow.Stop
@@ -770,9 +790,15 @@ priv fn expr_ends_in_call_head(tree: Surface, id: SurfaceExprId) -> bool {
             SurfaceExprKind.Path { .. } | SurfaceExprKind.Field { .. } | SurfaceExprKind.Applied { .. }
             | SurfaceExprKind.Call { .. } | SurfaceExprKind.DotCall { .. } => break true
             SurfaceExprKind.Binary { rhs, .. } => continue(rhs)
-            SurfaceExprKind.Unary { operand, .. } | SurfaceExprKind.Propagate { operand } => continue(operand)
+            SurfaceExprKind.Unary { operand, .. } | SurfaceExprKind.Propagate { operand }
+            | SurfaceExprKind.TryResult { operand } => continue(operand)
             SurfaceExprKind.Default { fallback, .. } => continue(fallback)
-            SurfaceExprKind.Move { value } => continue(value)
+            SurfaceExprKind.Move { value } | SurfaceExprKind.Fail { value } => continue(value)
+            SurfaceExprKind.Assert { cond } => continue(cond)
+            SurfaceExprKind.Return { value } | SurfaceExprKind.Break { value } => match value {
+                Option.Some(v) => continue(v)
+                Option.None => break false
+            }
             _ => break false
         }
     }
@@ -1008,7 +1034,7 @@ priv fn parse_conc_scope(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surf
     skip_token(mut c)
     let limit: Option<u64> = if eat_punct(mut c, Punct.LParen) {
         if parse_ident(mut c)? != "max_concurrency" { fail parse_gap(lo, "expected `max_concurrency = N`") }
-        expect_punct(mut c, Punct.Assign)?; let n = type_len_u64(mut c)?
+        expect_punct(mut c, Punct.Assign)?; let n = literal_u64(mut c, .ScopeMaxConcurrency)?
         expect_punct(mut c, Punct.RParen)?; Option.Some { value: n }
     } else { Option.None }
     let body = parse_braces(mut c, mut tree)?
