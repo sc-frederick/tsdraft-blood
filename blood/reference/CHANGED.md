@@ -43,14 +43,21 @@ The command reads at most 16 MiB of a file and says so. readDWG has no such limi
 
 - `import-dwg` 314
 
-A key given twice in the edit's JSON is refused. JSON.parse keeps the last:
+A failed render is a report on standard output with exit code 1, whatever failed. npm wrote some of these as a line on standard error:
 
-- `rewrite-scope` 18
+- `cli-given` 13 14
+- `project-xrefs` 26
+- `render-command` 6 7 8 17
+- `render-edit` 21
+- `render-program` 5
+- `render-project` 3
+- `render-review` 9
 
-The command reads the file itself, so it says that the edit could not be made and then gives readDWG's text:
+A picture of what changed shows the drawing before and after. An edit that names other sheets says when they are not drawn, as from a saved read:
 
-- `rewrite-dwg` 18
-- `rewrite-scope` 96 97 98 100
+- `dev-command` 2 3
+- `edit-module` 0 1 2
+- `render-edit` 0 1 2 3 7 8 9 10 11 15 16 18 20
 
 ## Changes that match TypeScript
 
@@ -110,6 +117,16 @@ Only the command's name in a message changed, from `tsdraft-blood` to npm's `tsd
 - `write-dwg` 33 34 35 36 37 38
 - `write-job` 1 2 3 4 5 6 7 8 9 10 11 12 17 22 23 28 29
 - `write-update` 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+
+Blood does what npm's command does now. Before, it did something of its own. Each was compared with npm's code or its recorded run:
+
+- images, PDF pages and xrefs beside the drawing load without `--project-dir`: `cli-media-ready` 1, `project-xrefs` 27, `render-edit` 17, `render-project` 2
+- a link is followed only to a file inside the project: `job-xrefs` 14, `project-xrefs` 22 24
+- `--pdf` without a sheet is `pdfError` in the report, and `--over` that can't be read is a warning: `render-command` 19, `render-review` 7
+- a drawing with errors removes an older DXF or DWG at the path, so no old copy stays: `render-review` 11 12
+- the refusal names the path or uses npm's words: `command` 73, `command-write` 1 2 31 32, `import-dwg` 314, `write-update` 13 16 19
+- the refusal of an edit is the library's text alone: `rewrite-dwg` 18, `rewrite-scope` 96 97 98 100
+- the last of two equal keys in an edit counts, as in JSON.parse: `rewrite-scope` 18
 
 ## Removed runs
 

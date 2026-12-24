@@ -340,7 +340,7 @@ tsdraft render plan.blood --ratio 480 --over inputs/survey.dxf --over-skip TOPO-
 
 With `--ratio`, text needs
 [1/32 in of clearance on paper](text.md#clear-on-paper-under-a-plot-scale). A background never warns
-about itself.
+about itself. For a DXF or DWG, `--ratio` only reports text over lines in model space.
 
 In a warning, `overHandle` names its entity. An edit file gives its `ratio` in
 `source()` and needs neither option.
