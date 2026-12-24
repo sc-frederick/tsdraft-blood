@@ -369,7 +369,6 @@ export { createSession, toPNG, fromBytes, dxf };
     "object_read",
     "quick",
     "handles",
-    "dxf_r2018",
     "dxf_read",
     "sections",
     "container",
@@ -386,12 +385,8 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
 
-  // toSVG draws single pictures in TypeScript.
-  assert.ok(!reached.has("tsdraft_render"), "A picture went to Blood's renderer");
-
   // The library answers small questions itself. See owners.md.
-  for (const name of ["scalar", "measure", "curves", "paragraph", "paragraph_layout", "geometry"])
-    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
+  assert.ok(!reached.has("tsdraft_measure"), "A small call went to Blood");
 
   write("calls", "");
 

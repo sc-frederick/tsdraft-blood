@@ -683,16 +683,6 @@ function faceWidths(face: Face): number[] {
   return widths;
 }
 
-/** Internal: the standard metrics and encodings, for the tables of Blood's own plotter. */
-export function pdfFontData() {
-  return {
-    faces: Object.values(FACES).map((face) => ({ ...face, widths: faceWidths(face) })),
-    fonts: [...FACE_OF_FONT].map(([name, face]) => [name, face.name]),
-    high: [...WIN_ANSI_HIGH],
-    substitutes: [...PLOTTED_AS],
-  };
-}
-
 /** A string as a PDF holds a text string: UTF-16 with its byte order mark, in hex. */
 function textString(value: string): string {
   let hex = "<FEFF";

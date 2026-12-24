@@ -1,5 +1,5 @@
 // The font tables of paragraph-layout.blood, from the metrics the TypeScript layout reads.
-// Run `node blood/paragraph-fonts.mjs` after changing them. check-paragraph-layout.mjs compares.
+// Run `node blood/paragraph-fonts.mjs` after changing them. check-paragraphs.mjs compares.
 import { writeFileSync } from "node:fs";
 import { FONT_METRICS } from "../src/font-metrics.ts";
 import { pathToFileURL } from "node:url";

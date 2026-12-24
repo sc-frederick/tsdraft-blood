@@ -1,16 +1,16 @@
 // Run directly, or pass a second copy of the module from the same folder
 // to compare bytes, refusals and omitted-field counts against that version.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { fileOutsideText } from "../src/dimensions.ts";
-import { attachTextFont, readTextFont } from "../src/text-font.ts";
+import { withFace } from "../src/text-font.ts";
 import { buildSet, xrefs } from "../examples/plan-set/set.ts";
 import site from "../examples/site-plan.ts";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import { DrawingError } from "../src/lint.ts";
 import { createAdapters } from "./engine.mjs";
+import { measuredStyle } from "./measured-style.mjs";
 import * as current from "./dwg-snapshot.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
@@ -352,13 +352,7 @@ for (const kind of ["dimensionStyles", "textStyles"]) {
   assert.ok(check("drawingBytes", drawing));
 
   if (kind === "dimensionStyles") fileOutsideText.add(style);
-  else {
-    const file = "JetBrainsMono-Regular.ttf";
-    attachTextFont(
-      style,
-      readTextFont(file, readFileSync(new URL("../cli/assets/fonts/" + file, import.meta.url))),
-    );
-  }
+  else withFace(style, measuredStyle);
 
   reject(drawing);
   const refs = { A: { drawing: {}, xrefs: { B: drawing } } };
