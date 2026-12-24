@@ -267,6 +267,65 @@ function checkSharedLists(check, strict) {
   assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
 }
 
+// Reports of Blood that TypeScript has to give, and one that a wrong match spoiled.
+function checkDoubtful(api) {
+  const layers = [{ name: "0", color: 7 }];
+  const line = { kind: "line", layer: "0", from: [0, 0], to: [1, 1] };
+  const base = { format: 0, units: "in", dxf: "R2018", layers, entities: [line] };
+
+  function same(drawing, options) {
+    assert.deepEqual(api.lint(drawing, options), lint(drawing, options));
+    assert.deepEqual(api.lintDWG(drawing), lintDWG(drawing));
+    const json = JSON.stringify(drawing);
+    assert.deepEqual(api.lintJSON(json, options), lint(JSON.parse(json), options));
+    assert.deepEqual(api.lintDWGJSON(json), lintDWG(JSON.parse(json)));
+  }
+
+  // A broken record is reported once, however many places hold it.
+  const broken = { ...line, to: [1, "1"] };
+  same({ ...base, entities: [broken, broken] });
+  const list = [broken];
+  same({ ...base, blocks: ["A", "B"].map((name) => ({ name, base: [0, 0], entities: list })) });
+
+  // Nothing is measured past 1e100.
+  const view = { layer: "0", corner: [1, 1], width: 4, height: 4, center: [0, 0], ratio: 1 };
+  const layouts = [{ name: "S", paper: "ANSI B", entities: [], viewports: [{ ...view, id: "a" }] }];
+  const spline = { kind: "spline", layer: "0", degree: 1, knots: [0, 0, 1, 1], view: "b" };
+  spline.controlPoints = [
+    [0, 0],
+    [1e100, 0],
+  ];
+  same({ ...base, entities: [line, spline], layouts }, { standard: BUILT_IN_STANDARD });
+
+  // A view is not empty when nobody knows where the only entity is.
+  same({ ...base, entities: [{ kind: "wipeout", layer: "0" }], layouts });
+
+  // An xref with no name is not the title block of a standard, which has a block and no xref.
+  const block = { ...base, entities: [], blocks: [{ name: "B", base: [0, 0], entities: [line] }] };
+
+  const standard = defineStandard({
+    id: "titled",
+    version: "1",
+    paperUnits: "in",
+    minTextHeight: 0.05,
+    layers: { T: { color: 1 } },
+    textRoles: {},
+    titleBlocks: {
+      sheet: {
+        paper: "ANSI B",
+        block,
+        blockName: "B",
+        layer: "T",
+        drawingArea: [1, 1, 10, 10],
+        fields: {},
+      },
+    },
+    sheetFormats: { b: { paper: "ANSI B", titleBlock: "sheet" } },
+  });
+
+  same({ ...base, xrefs: [{ name: "", path: "a.dwg" }] }, { standard });
+}
+
 function checkLiveArrays(check) {
   const d = createDrawing({ recordCalls: true });
   d.line([0, 0], [1, 1]);
@@ -550,6 +609,7 @@ export function checkLintLive(call) {
   checkExceptional(check);
   checkLiveArrays(check);
   checkSharedLists(check, strict);
+  checkDoubtful(api);
   checkRings(check);
   checkLeaderScale(check);
 
