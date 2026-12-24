@@ -53,7 +53,9 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 - **Blocks of code** given to a call name what they take: `d.on("WALL") { d => ... }`, `d.layout("A-1", paper: "ARCH D") { d, sheet => ... }`.
 - **Errors.** Drawing calls take no `?`. The first one refused ends the drawing, and the render gives its line and
   reason.
-- **Your own refusal.** Stop with `fail drawing_error("The stair does not fit")`.
+- **`?`** goes after a call that can fail: `from_paper(...)?`. Each block of code around it takes one too:
+  `d.on("NOTE") { d => post(mut d, at, from_paper(...)?) }?`.
+- **Your own refusal.** Stop with `fail drawing_error("The stair does not fit")`. A block of code around it takes a `?` too.
 
 ## The five errors you are likeliest to see
 
@@ -62,7 +64,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | ``expected `f64`, found `u64` `` | `12.0`, not `12`. For a count, `i.to_f64()` |
 | `This needs a type`, or `the float literal has no type from its slot` | `let a: (f64, f64) = (0.0, 0.0)`, `let p: Vec<(f64, f64)> = [...]`, or `for x in [0.5f64, 7.5]`. A point has round brackets |
 | `use of moved value` or `borrowed view` | `.clone()` on a text used twice or taken from a loop: `style: style.clone()`, `id: mark.clone()`, `sheet.name.clone()` |
-| `raises DrawingError, which is not handled` | `?` after the call: `from_paper(...)?`. A helper that uses it is `fn grid(...) fails { DrawingError }` |
+| `can fail, so write ?` | `?` after the call, and after each `{ d => ... }` around it. A helper is `fn grid(...) fails { DrawingError }` |
 | ``takes argument 1 by `mut` `` | `post(mut d, at)`, and `mut d: DrawingBuilder` in the helper |
 
 ## The loop
