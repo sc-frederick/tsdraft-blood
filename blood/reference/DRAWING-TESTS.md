@@ -46,14 +46,14 @@ differ for a reason. Each is below with its reason.
 | `standard-lint` | 30 | 24 | 3 | 3 | 0 |
 | `standard` | 17 | 15 | 2 | 0 | 0 |
 | `tables` | 23 | 21 | 1 | 1 | 0 |
-| `text-font` | 10 | 4 | 6 | 0 | 0 |
+| `text-font` | 10 | 3 | 7 | 0 | 0 |
 | `truetype` | 2 | 2 | 0 | 0 | 0 |
 | `underlays` | 10 | 10 | 0 | 0 | 0 |
 | `unknown-options` | 5 | 5 | 0 | 0 | 0 |
 | `viewport-notes` | 6 | 6 | 0 | 0 | 0 |
 | `xrefs` | 10 | 10 | 0 | 0 | 0 |
 | `bounded` | 37 | 33 | 3 | 1 | 0 |
-| **All** | 698 | 671 | 17 | 10 | 0 |
+| **All** | 698 | 670 | 18 | 10 | 0 |
 
 ## Failing
 
@@ -84,16 +84,34 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `standard-lint/28` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
 - `text-font/03` call 6: The call takes a copy of the font object. Blood takes the font's file.
 - `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
-- `bounded/06` call 11, 14, 38, 39, 46, 47, 50, 51, 107, 112, 145, 204, 205, 208, 209, 212, 213, 214, 223, 275, 314, 326, 363, 364, 366, 378, 379, 388, 399, 400, 426, 447, 460, 506, 507, 510, 516, 525, 536, 537: Blocks that insert themselves. lint refuses the drawing. Its picture has another view box, or an ellipse turned 90 degrees and not -90.
-- `bounded/12` call 7: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/06` call 11, 14, 107, 145, 212, 223, 275, 314, 326, 366, 388, 426, 447, 460, 510, 516, 525: A block that inserts itself. lint refuses the drawing. Each engine stops going round at another place, so the box of the picture differs. call 38, 39, 208, 209, 536, 537: The view box differs by 0.000001, in its last digit. call 46, 47, 50, 51, 204, 205: npm's view box is wider round a block inside a turned block: npm turns the box of a block's whole picture, and Blood each point of it. The items are the same. call 112, 213, 214, 363, 364, 378, 379, 399, 400, 506, 507: One ellipse, written with a turn of 90 degrees and not -90, from the sign of a rounding error. It draws the same.
+- `bounded/12` call 7: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `bounded/13` call 5: The recording holds no result this long.
 - `bounded/16` call 211: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `bounded/17` call 9, 10: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/17` call 9, 10: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both.
 - `bounded/18` call 5: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
-- `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
-- `bounded/26` call 7, 15, 128: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
+- `bounded/26` call 7, 15, 128: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `bounded/27` call 2: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
 - `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
+- `large/bounded-21` call 3: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
+- `large/bounded-26` call 8: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
+- `large/bounded-32` call 1, 2, 5, 9: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
+- `large/polylines-23` call 2: npm stops at its limit on one list that many polylines share. JSON holds a copy in each, so Blood has nothing shared to count.
+- `limits/bounded-01` call 1: The message leaves out the viewport and layout where it stopped. Not fixed yet.
+- `limits/bounded-05` call 1: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
+- `limits/bounded-06` call 1, 2, 3, 4: A block that inserts itself. lint refuses the drawing. Each engine stops going round at another place, so the box of the picture differs.
+- `limits/bounded-12` call 1: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both. call 2: The message leaves out the entity where it stopped. Not fixed yet.
+- `limits/bounded-17` call 1, 2: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both.
+- `limits/bounded-26` call 2, 3, 17, 18: inspectText refuses blocks nested more than 512 deep, and npm checks them. Known limit of Blood. call 9, 19: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both. call 11, 12, 21, 22: The message leaves out the viewport and layout where it stopped. Not fixed yet. call 13: Blood names a dimension's text by its first line alone, and npm by both. Not fixed yet. call 14, 15: Both refuse the picture, each at a limit of its own: npm's of 500,000,000 characters, or of its work on boxes, and Blood's of 32,000,000 steps, or of characters.
+- `limits/bounded-31` call 4, 7, 10, 13, 16, 27, 30, 33, 36, 39, 43, 47, 50, 54, 58, 62, 66, 75, 91, 95, 98, 101: The message leaves out the viewport and layout where it stopped. Not fixed yet. call 11, 18, 21, 22, 24, 41, 67, 76, 77, 79, 81, 82, 84, 85, 86, 88, 102, 104: One faulty paragraph makes Blood refuse the whole call, naming the fault. npm passes over it. lint refuses the drawing in both. Not fixed yet. call 80: npm says that its checks stopped, and where. Blood lists the paragraph's fault in that place. Both report the drawing.
+- `limits/bounded-32` call 1: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `limits/bounded-35` call 2: One hatch with no points makes Blood refuse the whole sheet. npm leaves the hatch out. Not fixed yet.
+- `limits/inspect-26` call 1: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `limits/large-bounded-19` call 1, 3: Each engine counts its own work, so they stop at different places. Both stop in time. call 2: npm's list of messages is over 70 MB. Blood gives no verdict on a list that long, so the drawing isn't passed.
+- `limits/large-bounded-26` call 2, 3: inspectText refuses blocks nested more than 512 deep, and npm checks them. Known limit of Blood.
+- `limits/large-bounded-32` call 1, 2, 4, 6, 7, 8: npm stops at its work limit. Blood finishes, as it lays each text out once. call 3: Each engine counts its own work, so they stop at different places. Both stop in time. call 5, 9: Both refuse the picture, each at a limit of its own: npm's of 500,000,000 characters, or of its work on boxes, and Blood's of 32,000,000 steps, or of characters.
+- `limits/standard-lint-17` call 1: Each engine counts its own work, so they stop at different places. Both stop in time.
 
 ## Written by hand
 
@@ -106,6 +124,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `standard/17` the files the package ships are the ones the script writes: `the files that ship beside the library are the engine's own standard and fields`
 - `tables/06` a table of no columns costs nothing to read, however many rows it has: `tables: a table of no columns costs nothing, however many rows it has`
 - `text-font/02` a file and a family must agree and another set of faces replaces the first: `text-font: a file and a family must agree and another set of faces replaces the first`
+- `text-font/05` a long paragraph cached with one supplied file never gives that face to another: `text-font: a long paragraph cached with one supplied file never gives that face to another`
 - `text-font/06` a read paragraph measures, wraps and draws in its supplied regular face: `text-font: a read paragraph measures, wraps and draws in its supplied regular face`
 - `text-font/07` change a leader in the file's face and keep its landing and arrow in place: `text-font: change a leader in the file's face and keep its landing and arrow in place`
 - `text-font/08` a supplied style places a new callout and a column break but refuses an unmeasured glyph: `text-font: a supplied style places a new callout and a column break but refuses an unmeasured glyph`
@@ -128,100 +147,172 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `tables/17` a table style whose read throws keeps its name in lint and is missing from pictures: Its values are live JavaScript objects: a getter, a proxy, a list with empty slots or a list with a named field. No JSON holds one.
 - `bounded/28` polylines that share a long list of points, each with lists or a width of its own, are boxed in a bounded time: It counts what one list held in many places costs. JSON writes a copy in each, so nothing is shared.
 
+## Stopped at a limit the test set
+
+A test may give a call a small limit. Each engine counts its work its own way, so where npm stopped, the
+replay lets Blood stop elsewhere or not at all. That was so for 152 calls of 27 tests. npm was asked each of them
+again with its own limits, and Blood is compared with that answer in `data/library/limits/`.
+
+- `blocks/10` call 16
+- `bounded/01` call 9
+- `bounded/08` calls 7, 10
+- `bounded/11` calls 2, 3, 6, 9, 12
+- `bounded/12` calls 10, 16
+- `bounded/14` call 14
+- `bounded/19` call 12
+- `bounded/26` calls 3, 4, 5, 8, 9, 10, 13, 16, 17, 18, 46, 50, 51, 124, 125, 126, 129, 130, 131
+- `bounded/27` call 62
+- `bounded/31` calls 1, 2, 5, 6, 7, 11, 12, 13, 17, 18, 20, 23, 24, 25, 29, 30, 31, 32, 35, 38, 39, 42, 43, 44, 48, 49, 50, 54, 55, 57, 60, 61, 62, 66, 67, 68, 72, 73, 74, 75, 78, 79, 80, 81, 84, 85, 86, 90, 91, 92, 93, 96, 97, 98, 99, 102, 103, 104, 105, 108, 109, 110, 111, 114, 115, 117, 120, 123, 124, 127, 128, 130, 133, 134, 136, 139, 140, 141, 142, 145, 146, 148, 151, 152, 154, 157, 158, 159, 160, 163, 164, 165, 169, 170, 171, 175, 176, 178, 181, 182
+- `bounded/32` calls 6, 21
+- `bounded/35` calls 1, 2
+- `bounded/37` call 2
+- `grid-figure/02` call 8
+- `images/23` call 12
+- `inspect/26` call 2006
+- `inspect/28` call 44
+- `inspect/32` call 306
+- `inspect-scale/13` call 516
+- `leader-tips/11` call 6
+- `patterns/06` call 4
+- `polylines/18` call 2
+- `printed-heights/05` call 50
+- `standard-lint/17` call 1
+- `tables/23` call 476
+- `viewport-notes/02` call 12
+- `viewport-notes/06` call 109
+
+## Recorded again
+
+`limits/` has the calls above, asked again with npm's own limits. No limit is let pass there: each call that
+still differs is listed with its reason, under "Replayed but for a call or more that differs".
+`large/` has the values of 7 tests that were too large for the first recording and that Blood
+can take. Both are named by the test they come from, and number their calls from 1.
+
+| Folder | Cases | Replayed | Failing |
+| --- | ---: | ---: | ---: |
+| `large` | 7 | 7 | 0 |
+| `limits` | 36 | 36 | 0 |
+
+## Calls inside the library
+
+The tests also call 16 functions inside the TypeScript library that Blood has no match for, 1089 times. The
+replay skips them.
+
+| Function | Calls | Tests | What it gives |
+| --- | ---: | --- | --- |
+| `blocks.blocksByKey` | 450 | `rules/27` `rules/28` | The test's own walk over the example sheets, to count what they draw. Blood has no part in it, and nothing here compares it. |
+| `blocks.eachDrawn` | 450 | `rules/27` `rules/28` | The other half of that walk. |
+| `colors.storedColor` | 28 | `curves/04` `paragraphs/13` `paragraphs/15` `paragraphs/17` `paragraphs/18` `points/04` | The test works out the color code it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `transparency.storedTransparency` | 28 | `curves/04` `paragraphs/13` `paragraphs/15` `paragraphs/17` `paragraphs/18` `points/04` | The test works out the transparency it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `transparency.readAlpha` | 28 | `curves/04` `paragraphs/13` `paragraphs/15` `paragraphs/17` `paragraphs/18` `points/04` | The test works out the transparency it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `linetypes.entityLinetype` | 22 | `curves/04` `paragraphs/13` `paragraphs/15` `points/04` | The test works out the linetype it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `linetypes.lineweightCode` | 22 | `curves/04` `paragraphs/13` `paragraphs/15` `points/04` | The test works out the lineweight it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `paragraphs.paragraphAttachment` | 22 | `paragraphs/13` `paragraphs/15` `paragraphs/17` `paragraphs/18` | The test works out the place a paragraph hangs from, as it expects in the file. The `readDXF` after it reads the file Blood wrote. |
+| `format.heldNumber` | 13 | `dimensions/37` | The number a dimension's file holds. The `dimensionPicture` after it is given that number, and is compared. |
+| `leader-walks.leaderPlacesBlock` | 7 | `curves/04` `paragraphs/13` `paragraphs/15` `paragraphs/17` `paragraphs/18` `points/04` | It gives a function that the test asks about its leaders. The recording doesn't hold what that gave. |
+| `paragraphInStyle` | 7 | `paragraphs/14` `paragraphs/15` | It gives the paragraph that the next `layoutParagraph` or `layoutMtext` lays out, which is compared. |
+| `blocks.referencedByKey` | 5 | `leaders/06` `tables/01` `tables/03` `tables/23` | It gives a map that the next `extents.extents` takes, which is compared. |
+| `extents.boxer` | 2 | `blocks/10` | It gives a function that stops at a limit. The recording doesn't hold what that gave, and nothing compares it. |
+| `paragraphs.paragraphMeasurer` | 2 | `paragraphs/08` `text-font/05` | It gives an object that keeps its layouts. `paragraphs/08` compares the layouts, and a test in `text-font-read_tests.blood` the case of `text-font/05`. |
+| `standard/lint.guarded` | 2 | `standard-lint/20` | Of `standard-lint/20`, which is not ported. |
+| `measure.measurer` | 1 | `measure/04` | It gives an object that keeps its measures. The `measureText` calls beside it are compared. |
+
 ## Replayed in part
 
-- `blocks/01`: without 5 calls the Blood compiler refuses
-- `blocks/02`: without 4 calls the Blood compiler refuses
+536 calls take or give a value the recording doesn't hold. 327 of those are values no JSON holds: lists
+with empty slots or fields of their own, proxies, getters, cycles, big integers and half characters. The
+other 209 were only too large to record. They run from 9 MB to no end, and Blood takes a drawing file of
+64 MiB at most. Those that fit are in `data/library/large/`.
+
+- `blocks/02`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `blocks/10`: a sample of its calls
 - `curves/06`: a sample of its calls
-- `dimensions/04`: without 1 calls the Blood compiler refuses
-- `dimensions/05`: without 1 calls the Blood compiler refuses
-- `dimensions/23`: without 2 calls the Blood compiler refuses
-- `dimensions/39`: without 1 calls the Blood compiler refuses
-- `drawn/01`: without 3 calls the Blood compiler refuses
-- `drawn/05`: without 2 calls the Blood compiler refuses
-- `drawn/11`: without 9 calls the Blood compiler refuses
-- `drawn/13`: without 2 calls the Blood compiler refuses
-- `drawn/18`: without 1 calls the Blood compiler refuses
+- `dimensions/04`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `dimensions/23`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `dimensions/39`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `drawn/01`: without 3 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `drawn/05`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `drawn/11`: without 4 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `drawn/13`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `format/05`: without 9 calls on values no JSON holds
 - `images/05`: a sample of its calls, without 57 calls on values no JSON holds
-- `inspect/24`: without 1 calls on values no JSON holds
+- `inspect/24`: without 1 call on values no JSON holds
 - `inspect/25`: without 2 calls on values no JSON holds
-- `inspect/31`: without 1 calls on values no JSON holds
+- `inspect/31`: without 1 call on values too large to record
 - `intent/04`: a sample of its calls
 - `intent/05`: a sample of its calls
-- `intent/07`: without 1 calls on values no JSON holds
-- `intent/10`: without 1 calls on values no JSON holds
-- `layouts/11`: without 14 calls the Blood compiler refuses
-- `layouts/13`: without 4 calls the Blood compiler refuses
-- `leaders/01`: without 1 calls the Blood compiler refuses
-- `linetypes/03`: without 1 calls the Blood compiler refuses
-- `named-linetypes/04`: without 2 calls the Blood compiler refuses
+- `intent/07`: without 1 call on values no JSON holds
+- `intent/10`: without 1 call on values no JSON holds
+- `layouts/11`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `layouts/13`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `leaders/01`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `linetypes/03`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `named-linetypes/04`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `paragraphs/04`: a sample of its calls
-- `paragraphs/07`: without 1 calls on values no JSON holds
+- `paragraphs/07`: without 1 call on values no JSON holds
 - `paragraphs/11`: without 2 calls on values no JSON holds
-- `pdf-links/02`: without 4 calls the Blood compiler refuses
-- `pdf-links/11`: without 4 calls on values no JSON holds
+- `pdf-links/02`: without 4 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `pdf-links/11`: without 4 calls on values too large to record
 - `pdf-pages/15`: a sample of its calls
 - `pdf-pages/16`: a sample of its calls
 - `pdf/03`: a sample of its calls
-- `place-callouts/05`: without 1 calls on values no JSON holds
-- `place-callouts/17`: without 1 calls on values no JSON holds
-- `place-callouts/21`: without 1 calls on values no JSON holds
-- `place-callouts/48`: without 2 calls the Blood compiler refuses
+- `place-callouts/05`: without 1 call on values no JSON holds
+- `place-callouts/17`: without 1 call on values no JSON holds
+- `place-callouts/21`: without 1 call on values no JSON holds
+- `place-callouts/48`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `plan-set/01`: a sample of its calls
-- `point-options/03`: without 9 calls the Blood compiler refuses
+- `point-options/03`: without 6 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `points/10`: without 2 calls on values no JSON holds
 - `points/11`: a sample of its calls, without 2 calls on values no JSON holds
-- `polylines/04`: without 1 calls the Blood compiler refuses
-- `rules/03`: without 1 calls the Blood compiler refuses
+- `polylines/04`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `rules/03`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `rules/10`: a sample of its calls
-- `rules/15`: without 4 calls the Blood compiler refuses
-- `rules/19`: without 2 calls the Blood compiler refuses
-- `rules/20`: without 2 calls the Blood compiler refuses
-- `rules/23`: without 1 calls the Blood compiler refuses
+- `rules/15`: without 4 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `rules/19`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `rules/20`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `rules/23`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `rules/27`: a sample of its calls
 - `rules/28`: a sample of its calls
-- `rules/35`: without 1 calls the Blood compiler refuses
-- `rules/38`: without 4 calls the Blood compiler refuses
+- `rules/35`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `rules/38`: without 4 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `shapes/05`: without 4 calls on values no JSON holds
 - `shapes/11`: without 4 calls on values no JSON holds
-- `shapes/12`: without 3 calls on values no JSON holds
+- `shapes/12`: without 3 calls on values too large to record
 - `shape/04`: a sample of its calls, without 3 calls on values no JSON holds
-- `standard-lint/12`: without 2 calls on values no JSON holds
-- `standard/15`: without 1 calls on values no JSON holds
-- `tables/04`: without 1 calls on values no JSON holds
-- `tables/13`: without 1 calls on values no JSON holds
+- `standard-lint/12`: without 2 calls on values too large to record
+- `standard/15`: without 1 call on values no JSON holds
+- `tables/04`: without 1 call on values too large to record
+- `tables/13`: without 1 call on values no JSON holds
 - `tables/14`: without 3 calls on values no JSON holds
 - `tables/15`: without 3 calls on values no JSON holds
 - `tables/16`: without 4 calls on values no JSON holds
-- `tables/21`: without 1 calls the Blood compiler refuses
+- `tables/21`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `truetype/02`: a sample of its calls
 - `underlays/07`: a sample of its calls
-- `unknown-options/01`: without 2 calls the Blood compiler refuses
-- `unknown-options/02`: without 3 calls the Blood compiler refuses
-- `unknown-options/03`: without 4 calls the Blood compiler refuses
-- `unknown-options/04`: without 9 calls the Blood compiler refuses
-- `unknown-options/05`: without 1 calls on values no JSON holds, without 1 calls the Blood compiler refuses
-- `xrefs/01`: without 1 calls the Blood compiler refuses
-- `xrefs/02`: without 2 calls the Blood compiler refuses
+- `unknown-options/01`: without 2 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `unknown-options/02`: without 3 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `unknown-options/03`: without 4 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `unknown-options/04`: without 9 calls of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `unknown-options/05`: without 1 call on values no JSON holds, without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `xrefs/01`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
+- `xrefs/02`: without 1 call of a kind in [REFUSED-CALLS.md](REFUSED-CALLS.md)
 - `xrefs/07`: without 3 calls on values no JSON holds
 - `xrefs/08`: a sample of its calls, without 2 calls on values no JSON holds
-- `bounded/04`: without 2 calls on values no JSON holds
+- `bounded/04`: without 2 calls on values too large to record
 - `bounded/05`: without 115 calls on values no JSON holds
-- `bounded/08`: without 1 calls on values no JSON holds
-- `bounded/14`: without 3 calls on values no JSON holds
-- `bounded/15`: without 24 calls on values no JSON holds
+- `bounded/08`: without 1 call on values too large to record
+- `bounded/14`: without 3 calls on values too large to record
+- `bounded/15`: without 3 calls on values no JSON holds, without 21 calls on values too large to record
 - `bounded/16`: without 20 calls on values no JSON holds
-- `bounded/19`: without 9 calls on values no JSON holds
-- `bounded/20`: without 9 calls on values no JSON holds
-- `bounded/21`: without 8 calls on values no JSON holds
-- `bounded/22`: without 1 calls on values no JSON holds
+- `bounded/19`: without 9 calls on values too large to record
+- `bounded/20`: without 9 calls on values too large to record
+- `bounded/21`: without 8 calls on values too large to record
+- `bounded/22`: without 1 call on values too large to record
 - `bounded/24`: without 6 calls on values no JSON holds
 - `bounded/25`: without 2 calls on values no JSON holds
-- `bounded/26`: without 95 calls on values no JSON holds
-- `bounded/27`: without 43 calls on values no JSON holds
-- `bounded/32`: without 11 calls on values no JSON holds
-- `bounded/33`: without 2 calls on values no JSON holds
-- `bounded/35`: without 4 calls on values no JSON holds
-- `bounded/36`: without 4 calls on values no JSON holds
+- `bounded/26`: without 15 calls on values no JSON holds, without 80 calls on values too large to record
+- `bounded/27`: without 16 calls on values no JSON holds, without 27 calls on values too large to record
+- `bounded/32`: without 11 calls on values too large to record
+- `bounded/33`: without 2 calls on values too large to record
+- `bounded/35`: without 3 calls on values no JSON holds
+- `bounded/36`: without 4 calls on values too large to record
