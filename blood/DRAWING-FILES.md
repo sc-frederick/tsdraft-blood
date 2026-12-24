@@ -8,14 +8,14 @@ runs it and draws the result.
 // include lib/border.blood
 
 pub fn drawing() -> DrawingBuilder fails { DrawingError } {
-    let d = DrawingBuilder.new()?
-    d.layer("STEEL", LayerOptions { color: .Some(3) })?
-    d.use_layer("STEEL")?
-    d.rect(xy(0.0, 0.0), 8.0, 4.0)?
-    border(mut d)?
+    let d = create_drawing()
+    d.on("STEEL", color: 3) { d => d.rect((0.0, 0.0), 8.0, 4.0) }
+    border(mut d)
     d
 }
 ```
+
+[BUILDER-STYLE.md](BUILDER-STYLE.md) says how the drawing calls are written.
 
 ```sh
 tsdraft render plate.blood          # pictures and a JSON report in out/
@@ -32,9 +32,9 @@ drawing, a CAD file or an MCP request never runs anything.
 ## Rules
 
 - Write no `package.blood` and no `namespace`. Every file is in the namespace
-  `tsdraft`, so `xy()`, `DrawingBuilder` and functions from your other files need no
+  `tsdraft`, so `create_drawing()`, `DrawingBuilder` and functions from your other files need no
   prefix. tsdraft's public names are taken. Its private ones don't clash with yours.
-  With a `namespace` line of your own, write `tsdraft.xy()`.
+  With a `namespace` line of your own, write `tsdraft.create_drawing()`.
 - The command checks and draws the builder you return. Don't call `build()`.
 - Compiling skips a file nobody names. List the others in comments at the start of a line.
   Paths start from the file with the comment, and included files can include more.

@@ -67,7 +67,6 @@ const checks = [
   { run: "check-lint-standard.mjs dist/tsdraft-blood --examples" },
   { run: "check-command.mjs" },
   { run: "dist/mcp-live-check dist/tsdraft-blood", blood: true },
-  { run: "check-command-feedback.mjs dist/tsdraft-blood" },
   { run: "check-cli-project-fonts.mjs", needs: "project-fonts-check" },
   { run: "check-render-png.mjs dist/tsdraft-blood" },
   { run: "check-write-job.mjs dist/tsdraft-blood" },

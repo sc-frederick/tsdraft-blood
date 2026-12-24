@@ -41,3 +41,7 @@ builder call and an error text is a refusal the builder words otherwise or does 
 [README](README.md) says how to run it. The largest groups are paragraph codes, records a standard
 rules out, names (the reference starts with `Layer "A":`), undefined linetypes and pens, and an
 insert's scale on its attributes.
+
+`parse_paragraph(value)?.problem` in `paragraph-text.blood` gives the reference's words for every
+paragraph the builder must refuse, about 28 of these refusals. `measure_text`, `layout_paragraph`
+and `measure_paragraph` in `text-measure.blood` measure as `measureText` and the rest do.

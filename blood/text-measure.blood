@@ -1,0 +1,192 @@
+// Measures a text or lays out a paragraph before it is drawn, from the fonts' own tables.
+namespace tsdraft
+
+/// Alignments a text takes about its point.
+pub enum MeasureAlign { Left, Center, Right, Middle }
+
+pub enum MeasureVertical { Baseline, Top, Middle, Bottom }
+
+/// A text to measure as it plots. `face` is a file's own font, in place of one the app installs.
+pub struct TextToMeasure {
+    pub value: str
+    pub height: f64
+    pub font: str = "txt.shx"
+    pub face: Option<TextFace> = .None
+    pub width_factor: f64 = 1.0
+    pub oblique_angle: f64 = 0.0
+    pub at: Point = xy(0.0,0.0)
+    pub rotation: f64 = 0.0
+    pub align: MeasureAlign = .Left
+    pub valign: MeasureVertical = .Baseline
+}
+
+/// How long a text plots, and the corners of its capitals from the lower left around.
+pub struct TextMeasure {
+    pub length: f64
+    pub corners: [Point;4]
+    /// How far its lowest letters reach below the baseline.
+    pub descent: f64
+    /// True when the font has no width for one of its characters.
+    pub approximate: bool
+}
+
+/// A TrueType file's measurements, for texts drawn in it.
+pub struct TextFace {
+    priv family: str
+    priv metrics: Vec<u8>
+}
+
+pub fn TextFace.family(f: TextFace) -> str { f.family.clone() }
+
+priv fn text_face(font: str, face: Option<TextFace>, mut unknown: bool) -> Vec<u8> {
+    if face is .Some(f) { return f.metrics.clone() }
+    let own = cad_font(font) ?? {
+        unknown = true
+        CadFont { index:0,file:"",pitch:0.0,data:"" }
+    }
+    if own.file.is_empty() { own = cad_font("txt.shx") ?? return [] }
+    cad_face(own).into_vec()
+}
+
+// The fifteen numbers of a text about its point, as text_layout gives them.
+priv fn text_run(t: TextToMeasure) -> [u8;144] {
+    let unknown = false
+    let face = text_face(t.font,t.face,mut unknown)
+    let units = std.utf16.utf8_to_utf16(t.value)
+    let record = std.bytes.Bytes.with_capacity(TEXT_HEADER+2*units.len())
+    record.push_u64_le(0)
+    record.push_byte(match t.align { .Left => 0, .Center => 1, .Right => 2, .Middle => 3 })
+    record.push_byte(match t.valign { .Baseline => 0, .Top => 1, .Middle => 2, .Bottom => 3 })
+    record.push_byte(if unknown { 1 } else { 0 })
+    for _ in 0..5 { record.push_byte(0) }
+    let turn = (if t.rotation.floor() == t.rotation { t.rotation } else { cad_round(t.rotation) })*std.f64.PI/180.0
+    let dir = cad_vector(turn)
+    for v in [t.height,t.width_factor,js_tan(t.oblique_angle*std.f64.PI/180.0),t.at.x,t.at.y,dir.x,dir.y] {
+        record.push_u64_le(v.to_bits())
+    }
+    for unit in units { record.push_u16_le(unit) }
+    let out = [0u8;144]
+    if face.len() >= TEXT_FACE { text_layout(record,face[0..TEXT_FACE],mut out) }
+    out
+}
+
+/// Measures a text where its justification, rotation, width factor and slant put it.
+pub fn measure_text(t: TextToMeasure) -> TextMeasure {
+    let out = text_run(t)
+    TextMeasure {
+        length:text_number(out,64),descent:text_number(out,48),approximate:text_number(out,56) != 0.0,
+        corners:[mt_point(out,9),mt_point(out,11),mt_point(out,13),mt_point(out,15)]
+    }
+}
+
+/// A label's first point from its alignment point, before rotation, or none when the font lacks a letter.
+pub fn text_start_offset(t: TextToMeasure) -> Option<Point> {
+    let out = text_run(t)
+    if text_number(out,56) != 0.0 { return .None }
+    .Some(xy(text_number(out,136),text_number(out,32)))
+}
+
+/// How far apart the lines of a note are, from one baseline to the next.
+pub fn line_spacing(height: f64) -> f64 { height*5.0/3.0 }
+
+pub enum ParagraphUse { Note, Dimension, Cell }
+
+pub struct MeasureColumns {
+    pub height: Option<f64> = .None
+    pub count: Option<f64> = .None
+    pub heights: Option<Vec<f64>> = .None
+    pub gutter: Option<f64> = .None
+}
+
+/// A paragraph to lay out. `width` of 0 wraps no line.
+pub struct ParagraphToMeasure {
+    pub value: str
+    pub height: f64
+    pub width: f64 = 0.0
+    pub font: str = "txt.shx"
+    pub face: Option<TextFace> = .None
+    pub width_factor: f64 = 1.0
+    pub oblique_angle: f64 = 0.0
+    pub at: Point = xy(0.0,0.0)
+    pub rotation: f64 = 0.0
+    pub align: MeasureAlign = .Left
+    pub valign: MeasureVertical = .Top
+    pub line_spacing: f64 = 1.0
+    pub exactly: bool = false
+    pub columns: Option<MeasureColumns> = .None
+}
+
+// A number as a file holds it, and `other` for one that is not finite.
+priv fn text_held(x: f64, other: f64) -> f64 { cad_round(if x.is_finite() { x } else { other }) }
+
+priv fn paragraph_engine(p: ParagraphToMeasure, kind: ParagraphUse, measure: bool) -> std.bytes.Bytes fails { DrawingError } {
+    let text = std.bytes.Bytes.new()
+    dwg_units(mut text,p.value,false)
+    if text.len()/2 > MTEXT_UNITS { fail drawing_error("The paragraph exceeds the layout limit") }
+    let height = std.f64.max(text_held(p.height,0.0),0.0)
+    let width = std.f64.max(text_held(p.width,0.0),0.0)
+    let factor = text_held(p.width_factor,1.0)
+    let angle = text_held(p.oblique_angle,0.0)
+    let spacing = text_held(p.line_spacing,1.0)
+    if !(spacing >= 0.25 && spacing <= 4.0) { spacing = 1.0 }
+    let lean = js_tan(angle*std.f64.PI/180.0)
+    if !lean.is_finite() { lean = 0.0 }
+    let flags = match kind { .Note => 0u32, .Dimension => LAY_DIMENSION, .Cell => LAY_CELL }
+    if p.exactly { flags = flags | LAY_EXACTLY }
+    let font = 0u64
+    let alias = LAY_REGULAR
+    let table: Vec<u8> = []
+    if p.face is .Some(f) {
+        table = f.metrics[TEXT_FACE..f.metrics.len()].to_vec()
+        flags = flags | LAY_SUPPLIED
+        for i in 0..LAY_REGULAR { if RULE_FONTS[i] == f.family { alias = i; break } }
+    } else {
+        let known = false
+        for i in 0..LAY_REGULAR { if RULE_FONTS[i] == p.font { font = i; known = true; break } }
+        if !known { flags = flags | LAY_UNKNOWN_FONT }
+    }
+    let count = 0u64
+    let gutter = 0.0
+    let heights: Vec<f64> = []
+    if p.columns is .Some(c) {
+        gutter = std.f64.max(text_held(c.gutter ?? (5.0*height),0.0),0.0)
+        count = MTEXT_COLUMNS
+        if c.heights is .Some(list) {
+            for h in list {
+                if heights.len() == MTEXT_COLUMNS { break }
+                heights.push(std.f64.max(text_held(h,0.0),0.0))
+            }
+        } else {
+            flags = flags | LAY_REPEAT
+            if c.count is .Some(k) {
+                flags = flags | LAY_FIXED
+                count = std.f64.min(1000.0,std.f64.max(1.0,(if k.is_finite() { k } else { 1000.0 }).floor())).to_u64()
+            }
+            heights.push(std.f64.max(text_held(c.height ?? 0.0,0.0),0.0))
+        }
+    }
+    let across = match p.align { .Center => 1.0, .Right => 2.0, _ => 0.0 }
+    let down = match p.valign { .Middle => 1.0, .Bottom => 2.0, _ => 0.0 }
+    let angles = mt_angles(text)?
+    let dir = cad_turn(if p.rotation.is_finite() { p.rotation } else { 0.0 })
+    let data = std.bytes.Bytes.with_capacity(8*(LAY_INPUT+heights.len()+2*angles.len())+table.len()+text.len())
+    for v in [lay_flag(measure),flags.to_f64(),font.to_f64(),across,down,height,factor,angle,lean,width,spacing,
+        count.to_f64(),gutter,heights.len().to_f64(),angles.len().to_f64(),alias.to_f64(),p.at.x,p.at.y,dir.x,dir.y,
+        (text.len()/2).to_f64()] { data.push_u64_le(v.to_bits()) }
+    for h in heights { data.push_u64_le(h.to_bits()) }
+    for a in angles { data.push_u64_le(a.to_bits()); data.push_u64_le(js_tan(a*std.f64.PI/180.0).to_bits()) }
+    data.push_bytes(table)
+    data.push_bytes(text)
+    mt_engine(data,p.value.len())?
+}
+
+/// Lays a paragraph out about its point: its lines, the runs of each and its strokes.
+pub fn layout_paragraph(p: ParagraphToMeasure, kind: ParagraphUse = .Note) -> MtextLayout fails { DrawingError } {
+    let family = if p.face is .Some(f) { f.family.clone() } else { "" }
+    mt_layout(paragraph_engine(p,kind,false)?,p.value,family)?
+}
+
+/// The ink, frame and lines of a paragraph where it plots.
+pub fn measure_paragraph(p: ParagraphToMeasure, kind: ParagraphUse = .Note) -> MtextMeasure fails { DrawingError } {
+    mt_measure(paragraph_engine(p,kind,true)?,p.value,p.at.y)?
+}
