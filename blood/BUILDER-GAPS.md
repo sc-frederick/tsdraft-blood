@@ -15,14 +15,14 @@ output or the message that TypeScript gives. `library_check` also replays the ca
 | --- | ---: | --- | --- |
 | `line`, `rect`, `polyline`, `circle`, `arc` | 1,561 | The same names | ok |
 | `layer(name, options, draw)` | 750 | `layer` defines, `on(name) { d => ... }` draws, `use_layer` stays | ok |
-| `leader` | 139 | `leader`, and `leader_block` for a symbol | ok, but `farShafts: []` |
+| `leader` | 139 | `leader`, and `leader_block` for a symbol | ok |
 | `block`, `insert`, `attribute` | 311 | The same names, and `begin_block`, `end_block` | ok |
 | `text`, `paragraph` | 121 | The same names, with a `height` or a `role` | ok, but inline text styles |
 | `hatch`, `wipeout` | 99 | `hatch`, `hatch_loops`, `wipeout` | ok |
 | `view`, `plan.paper`, `fromPaper`, `plan.label` | 124 | `view`, `paper`, `from_paper`, `scale_label` | ok |
 | `table` | 73 | `table`, with `cell`, `block_cell` and `covered` | ok |
 | `layout` | 39 | `layout`, and `begin_layout`, `end_layout` | ok |
-| `linearDimension` and the seven others | 51 | The same names in snake case | ok, but numbers near 1e100 |
+| `linearDimension` and the seven others | 51 | The same names in snake case | ok |
 | `ellipse`, `spline`, `controlSpline`, `cloud`, `donut`, `point` | 73 | The same names | ok |
 | `textStyle`, `leaderStyle`, `dimensionStyle`, `tableStyle`, `linetype`, `patterns` | 84 | The same names, `pattern` for one, `linetypes` for a `.lin` file | ok |
 | `xref`, `image`, `underlay` | 26 | The same names | ok |
@@ -86,34 +86,30 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of TypeScript's 661 recorded tests outside `bounded`, 529 replay whole, with 163,143 calls the same, and 2 more are
-tested by hand. The other 130, by case in [DRAWING-TESTS.md](reference/DRAWING-TESTS.md):
+Of TypeScript's 661 recorded tests outside `bounded`, 632 replay with every answer the same and 6 are
+tested by hand. 17 are [not ported](reference/DROPPED.md#2-drawing-tests), as most hold values only
+JavaScript has. No builder call differs in the other 6, by case in
+[DRAWING-TESTS.md](reference/DRAWING-TESTS.md):
 
 | Tests | What they need | Whose |
-| ---: | --- | --- |
-| 29 | A call of the builder that differs. The table below explains every one | builder |
-| 22 | A function the replay can't call yet, such as `withTextFonts`, `readTextFont`, `lintStandard` or `splinePieces`. 9 of them differ in another call too | drawing-tests, whose replay it is |
-| 11 | Something to replay: all they do is on values JSON can't hold, on a work budget, or inside the library | drawing-tests |
-| 2 | A font read from a file (`text-font/03`, `/04`) | drawing-tests |
-| 60 | The same answer from a drawing function: `lint`, `toPDF`, `toSVG`, `toDXF`, `extents` and others | drawing-tests |
-| 6 | The same answer from a reading function: `dimensions/15`, `inspect/19`, `/20`, `paragraphs/12`, `polylines/22`, `underlays/04` | reading-tests has the functions, drawing-tests the cases |
+| --- | --- | --- |
+| `images/05`, `pdf/03`, `pdf/04`, `pdf/05`, `pdf/12`, `pdf-links/09` | The words of `toPDF` and `svgToPDF` for a picture that was changed by hand. Both refuse it. TypeScript names the element, and Blood says that the content of the sheet is unsupported | drawing-tests |
 
-In the 29 tests, 36 calls differ: 5 refusals have other words, 12 are missing, 6 calls can't be written and 13 drawings
-differ. Another 23 calls only follow from one of those, on a builder the replay couldn't make.
+15 of the 37 tests in `bounded` fail too: 05, 06, 09, 12, 13, 14, 16, 17, 18, 19, 22, 26, 27, 31 and 37. They are
+drawing-tests' as well, and hold how much work `extents`, `lint`, `inspectText` and `toSVG` do on drawings
+with cycles, unknown names or millions of repeats. `bounded/31` runs for more than 5 minutes in a debug build, and a picture in
+`bounded/37` takes 7.8 seconds in a release build, where TypeScript's limit is 3.
+
+These differ by design, and the replay allows for them:
 
 | Difference | Why |
 | --- | --- |
-| A call's options hold a whole linetype or text style | Blood defines it first, by name. So there is no refusal for a second definition of one name |
-| `pen` together with `lineweight: "ByLayer"` isn't refused | An option left out and one given its default are the same in Blood |
-| `farShafts: []` isn't refused, `frozenLayers: []` and `gradient.centered: false` aren't written | As above. The drawing is the same |
-| A view of another drawing with the same id and scale is taken | A view is its entry in the drawing's list, checked by id and scale. TypeScript compares objects |
+| A linetype or text style written whole in another call's options | Blood defines it first, by name, in a call of its own |
+| `centered: false` on a gradient isn't written | It is the default, and in Blood leaving an option out is the same. The drawing is the same |
+| Unknown options and wrong types have no refusal | The compiler refuses them, at their line |
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
-| Two dimensions with coordinates past 1e90 are refused in other words | The checker's own range is smaller |
-| A changed standard is refused when it is read, not by `createDrawing` | `ModelStandard` can't be made from one that doesn't check |
-| Unknown options, wrong types, and a table's `color` and `transparency` have no refusal | The compiler refuses them, at their line |
-| A view of another drawing is refused as "This view", where TypeScript names it | As above. The view carries no name |
-| `createDrawing({ linetypes })`, and the 23 calls after it | `d.linetype` or `d.linetypes` after `create_drawing` |
-| 3 calls on a read that the test changed by hand | The replay can't make them. The rule has tests of its own, with and without a standard |
+| A view of another drawing is told by the line that started that drawing | TypeScript compares objects. Two drawings started by one line, as in a loop, are not told apart |
+| `lint` runs before a drawing is plotted, drawn or inspected | A drawing with an error is refused with that error, where TypeScript's functions drew it |
 
 ## From writing the examples (track 7)
 
