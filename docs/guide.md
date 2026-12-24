@@ -89,7 +89,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 ```
 
 The compiler lets a drawing file draw and print, and refuses it files, the network and other
-programs. `dbg(value)` prints a value with its line, which comes back in the brief's `log`.
+programs. `dbg(value)` prints a value with its line, and the render shows it.
 
 A longer drawing can be several files. Name the others in comments, such as
 `// include lib/border.blood`, or render the folder that holds them all.
@@ -200,133 +200,92 @@ Under a standard, lay out [a sheet](#a-sheet) with `d.view(id, scale: ...)`, `d.
 
 ## The loop
 
-Write and edit the drawing file with your own file tools.
+Save the file with your own file tools, render it, read what changed, look at the picture of the change,
+and fix. Render after every save. It costs little: the drawing compiles in the background while you think.
 
-### 1. Build and read the brief
+### 1. Save and render
 
-| With MCP                                                      | Without MCP                                                    |
-| ------------------------------------------------------------- | -------------------------------------------------------------- |
-| the `render` tool, `{ "file": "plan.blood" }`                 | `tsdraft render plan.blood --brief --pngs 2`                   |
-| the first pictures come as images                             | open each PNG at its path in `pictures`                        |
+Use the `render` tool with `{ "file": "plan.blood" }`, or run `tsdraft render plan.blood`. Both give the
+same text. For the example above, the first render says:
 
-For the example above, expect this brief. With `--pngs 1 --dxf plan.dxf`:
+```text
+plan.blood: drawn in 0.4 s. First render, nothing to compare with
 
-```json
-{
-  "ok": true,
-  "success": true,
-  "code": 0,
-  "file": "plan.blood",
-  "ms": 42.3,
-  "units": "ft",
-  "extents": { "min": [0, -3.3125], "max": [100, 140] },
-  "counts": {
-    "layers": 4,
-    "blocks": 0,
-    "entities": 5,
-    "layouts": 0,
-    "xrefs": 0,
-    "errors": 0,
-    "warnings": 1
-  },
-  "rules": { "zero-length": 1 },
-  "diagnostics": [
-    {
-      "severity": "warning",
-      "rule": "zero-length",
-      "message": "line #4: the line has no length",
-      "where": "entity 4 (line), id walk, layer A-BLDG",
-      "bounds": [50, 30, 50, 30]
-    }
-  ],
-  "more": 0,
-  "pictures": [
-    {
-      "shows": "model",
-      "svg": "out/plan.svg",
-      "png": "out/plan.png",
-      "width": 1600,
-      "height": 2255
-    }
-  ],
-  "dxf": "plan.dxf"
-}
+model  100 x 143.3 ft, 5 entities  out/plan.png
+
+problems: 1 new
+  new       warning zero-length in model: line "walk": the line has no length  plan.blood:19
 ```
 
-The command exits with the brief's `code`.
+### 2. Read what changed
 
-| Code | Meaning                                                                                                                |
-| ---- | ---------------------------------------------------------------------------------------------------------------------- |
-| 0    | Built with no errors. The example has one warning for the zero-length line named `walk`.                               |
-| 1    | The build failed. `error` has the reason, and `error.at` the file and line: a compile error, a refused call or a trap. |
-| 2    | The checks found errors in the drawing.                                                                                |
+Say `walk` now goes to `(50.0, 25.0)` and the lot's text says `LOT 14`. Save and render again.
 
-If `ok` is false, there is no drawing to inspect. The compiler stops at a few errors, so fix the one
-in `error` and build again. The first build of a file takes a few seconds, and the next ones less.
+```text
+plan.blood: drawn in 0.1 s. 2 changes since the render of 12:04:10
 
-`rules` counts all diagnostics. `more` counts those omitted from the brief. If the file printed
-anything, `log` shows the end of that output.
+model
+  reworded  text on C-PROP "LOT 14" was "LOT 12"  plan.blood:10
+  changed   line "walk" on A-BLDG from 50,30 to 50,25 was 50,30 to 50,30  plan.blood:19
+  picture   out/plan.changed.png
 
-**Check `success` before handing over files.** It is false when an output you asked for is missing,
-even where the drawing itself built.
+problems: 1 fixed
+  fixed     warning zero-length in model: line "walk": the line has no length
+```
 
-### 2. Look at the pictures
+**Compare the list with what you meant to do.** An extra line is a side effect, such as a note that moved
+because its anchor did. A missing one means the edit did not reach the drawing. Each line ends in the line
+of your file that drew it.
 
-Inspect each nonempty sheet before model space, in the order shown. The brief reports rule
-violations. Only the pictures show whether you drew what you meant.
+- `unchanged` names the sheets that look the same. You need not look at them again.
+- `(guess)` says more than one old entity fits. Give an entity an `id` to follow it for certain.
+- `new` problems came with this save. Fix them before you go on.
 
-On each sheet, look for text cut by the viewport frame, upside-down labels (turn
-them with [`e.transform`](editing.md#erase-and-move)) and additions that clash with the viewport contents.
+If the first line says `not built`, the lines under it are the problems, each with its place. Fix those
+and render again. Nothing is lost: the next good render compares with the last good one.
 
-### 3. Look closer
+### 3. Look at the picture
 
-At 1600 pixels wide an ARCH D sheet shows 3/32" text just 4 pixels high. Zoom in to read the
-title block and notes.
+Open the `picture` under each place, or look at the images that come with the `render` tool. The left half
+is before and the right half after, and only the changed area is drawn. On a first render, open each sheet
+and then model space.
 
-- Build again with `view` (`--view x0,y0,x1,y1`). Give the lower-left and upper-right corners of a
-  rectangle slightly larger than the diagnostic's `bounds`.
-- For a sheet, also set `layout` (`--layout`) and give the rectangle in paper units.
-- Inside a block, the diagnostic uses local coordinates. No view draws those bounds directly.
+The text says what the drawing holds. Only the picture shows whether it reads well. Look for text cut by
+a viewport's frame, labels upside down and new work on top of old.
 
-### 4. Repeat
+To read small text, draw a rectangle around it: `--view x0,y0,x1,y1`, or `view` in the tool, with
+`layout` for a sheet. At 1600 pixels wide, 3/32" text on an ARCH D sheet is only 4 pixels high.
 
-After each edit, check the brief and pictures again.
+### 4. Fix and repeat
 
-Pictures show the plot on a dark background. They omit off, frozen and nonplotting layers. Use
-`drawNoPlot` (`--draw-no-plot`) to include nonplotting layers.
+Stop when the last render changed only what you meant, no problem is new and the pictures look right.
 
-Text length and capital height match the plot. If text crosses a line in the PNG, it crosses it on
-paper.
+### When to ask for more
 
-Only letter shapes differ because the renderer substitutes its own typeface for SHX fonts.
-
-### Inspect a build with `execute`
-
-With MCP, `execute` runs a Blood program over builds and sends back only what it returns. Use it to
-inspect individual inserts, dimensions or viewports omitted from the brief.
-
-When you know the change, run a whole turn of the loop in one call.
+| You need                                                                | Use                                                                      |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Every change, where the text sums them up by layer                      | `tsdraft render plan.blood --json`, under `changed`                      |
+| Extents, counts, a viewport's box, an insert's attributes, a dimension's text | [The same JSON](command.md#the-json), with a program such as `jq`  |
+| The same through MCP, or to try several edits in one call               | [`execute`](command.md#combine-steps-with-execute)                       |
 
 ```blood
-pub fn run() -> CadAnswer needs { Cad } fails { DrawingError } {
-    Cad.edit("plan.blood", "(50.0, 30.0), (50.0, 30.0)", "(50.0, 30.0), (50.0, 25.0)")?
-    let made = Cad.render("plan.blood", CadRender { pngs: 1 })?
-    Cad.show(made.text("outputs.png")?)?
-    made.at("brief")?
+pub fn run() -> str needs { Cad } fails { DrawingError } {
+    let made = Cad.render("plan.blood")?
+    let size = made.at("drawing.extents.max")?
+    "${size.num("0")?} by ${size.num("1")?}"
 }
 ```
 
-Without MCP, run `tsdraft render plan.blood` without `--brief`. Read the full
-[JSON build](command.md#the-json) with a program such as `jq`.
+Don't read the whole report on every turn. It is long, and the text already has what changed.
 
 ## Check each change
 
 | Change                     | Check                                                                           | Limits                                                                               |
 | -------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Any edit                   | Read the brief's `success`, then each diagnostic.                               | A clean build only establishes validity. Check that the drawing matches your intent. |
-| Geometry, sizes, positions | The brief's `extents` and the picture                                           | Read measurements from code or with `execute`. Never measure by eye.                 |
+| Any edit                   | Read what changed and each new problem.                                         | A clean build only establishes validity. Check that the drawing matches your intent. |
+| Geometry, sizes, positions | The change lines and the picture                                                | Read measurements from code or with `execute`. Never measure by eye.                 |
 | Text, notes, title block   | `text-` warnings, then a full-size `view` of each                               | Check wording yourself.                                                              |
-| A sheet                    | Inspect the sheet (step 2) and each viewport's `shows` in the whole build.      | Judge dashes on the sheet. Linetypes can look different in model space.              |
+| A sheet                    | Look at the sheet, and at each viewport's `shows` in the JSON.                  | Judge dashes on the sheet. Linetypes can look different in model space.              |
 | Drawing contents           | Inspect inserts, attributes, dimensions and layouts with `execute` or the JSON. |                                                                                      |
 | Final DXF or DWG           | Write it. A drawing with errors isn't written.                                  | CAD programs can draw it differently beyond the rules tsdraft checks.                |
 
@@ -348,10 +307,10 @@ See [editing.md](editing.md) for checks against text, leaders and linework.
 On a crowded sheet, use [`draw_callouts`](editing.md#callouts-placed-clear) to place notes clear of
 obstacles by those rules. Keep the default reach of 3 in on paper.
 
-Only raise the reach for an individual callout that returns `no-room`. Never raise it for the
+Only raise the reach for an individual callout that returns `.NoRoom`. Never raise it for the
 whole call.
 
-For `work-limit`, retry with fewer callouts or increase reach only for those that need it.
+For `.WorkLimit`, retry with fewer callouts or increase reach only for those that need it.
 
 A `footprint-` warning says a building crosses a setback.
 
@@ -441,7 +400,7 @@ Say what you made, which checks ran, what they showed and what no check covered.
 
 To keep notes clear of a read file, use
 [`draw_callouts`](editing.md#callouts-placed-clear). For text clearance, use
-[`tsdraft render plan.blood --ratio 480 --over survey.dxf`](command.md#the-json).
+[`tsdraft render plan.blood --ratio 480 --over survey.dxf`](command.md#notes-over-another-drawing).
 
 To change a firm's DXF or DWG, write an edit file.
 
