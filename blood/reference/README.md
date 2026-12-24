@@ -63,6 +63,9 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
+17 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
+error. TypeScript also warned that a viewport shows none of it, or threw a `TypeError` on a null entity.
+
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
 input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
@@ -103,6 +106,21 @@ builder record gains a field. A new builder call goes in `replay_op` in `library
 
 Cases of our own, for what the library's tests leave out, are written the same way in
 `library-tests/test/` and named in `own` in `files.mjs`. They are not in the count of the library's.
+
+## The shape sweep
+
+`data/library/sweep.zst` has what lint, `toSVG` and `toDXF` said of 13,181 drawings, each with one wrong
+value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, and each call must end
+within its time. TypeScript's sweep had 3,433 more, with values no JSON holds. The comparison lets this pass:
+
+- `1e999`. JavaScript reads it as Infinity and Blood as no number, so both must refuse it, in any words.
+- In a drawing with an error, the warning that a viewport shows none of it.
+- In a drawing with an error, 34 lines on how small or large an item plots, for an item the error names.
+  The tests count them.
+- What `toSVG` draws of a drawing that `toDXF` refuses. It must only end in time.
+
+To list what differs, build `tsdraft.sweep_check.main` and run it with a share, such as `1 7`.
+`node blood/reference/capture.mjs sweep` records it again.
 
 ## Storage
 
