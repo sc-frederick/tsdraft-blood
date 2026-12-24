@@ -14,6 +14,7 @@ import type { GivenXrefs, PictureFiles, LintOptions, PictureOptions } from "./li
 import { moduleCounts, track, findLibrary, readFiles } from "./imports.ts";
 import { callTable, jsonOf, dxfOf } from "./output.ts";
 import { isEditFile, buildEdit } from "./edit.ts";
+import { inOneRun } from "./one-run.ts";
 import {
   farFromOrigin,
   writesViewsNearOrigin,
@@ -152,6 +153,21 @@ export async function buildCode(request: BuildRequest): Promise<WorkerResult> {
       const given = givenDrawings(library, shown, exported, previews);
       const drawn = drawnOf(given);
 
+      const others = [...given.values()].map((g) => g.drawing);
+
+      if (shown !== drawing) others.push(drawing);
+
+      return inOneRun(library, shown, [drawn, intent, ...others], () =>
+        reportGiven(shown, omitted, given, drawn),
+      );
+    };
+
+    const reportGiven = (
+      shown: Drawing,
+      omitted: readonly string[],
+      given: ReturnType<typeof givenDrawings>,
+      drawn: GivenXrefs,
+    ): WorkerResult => {
       const linted = drawingDiagnostics(library, shown, drawn, [
         ...found,
         ...givenErrors(given, []),
