@@ -9,12 +9,12 @@ import { isProxy } from "./proxy.mjs";
 import * as tsdraft from "../src/index.ts";
 
 /**
- * The time TypeScript takes to draw an entity, in that of a line. Others count as one. A hatch's
+ * The time Blood saves on drawing an entity, in that of a line. Others count as one. A hatch's
  * pattern can draw a few lines or many thousands, so it counts for many.
  */
-const weights = { insert: 2, dimension: 2.5, leader: 8, cell: 4, pattern: 1000 };
+const weights = { insert: 0.5, dimension: 2.5, leader: 8, cell: 4, pattern: 1000 };
 
-/** The lines that TypeScript draws while Blood loads, and while Blood packs one. */
+/** The lines it has to draw to win back its load, and the packing of each entity. */
 const load = 30_000;
 const pack = 2;
 
