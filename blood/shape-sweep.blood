@@ -1,0 +1,164 @@
+// Puts every wrong value of test/shape-sweep.ts in every place of two drawings, and compares what lint,
+// toSVG and toDXF say of each with what tsdraft 0.9.1 said. reference/capture/sweep.mjs records it.
+namespace tsdraft
+
+pub struct SweepReport { pub cases: u64 = 0, pub wrong: Vec<str> = [] }
+
+/// The time one call may take in milliseconds, as the TypeScript sweep has it.
+priv const SWEEP_LIMIT: u64 = 1000
+
+// The JSON of `n` with `value` at `path`, or without that field where the value is "+".
+priv fn sweep_put(n: std.json.DocNode, path: std.json.DocNode, step: u64, value: str, mut out: str) {
+    if step == path.len() { out.push(value); return }
+    let at = path.at(step) ?? return
+    let first = true
+    if n.is_array() {
+        let index = at.as_u64() ?? return
+        out.push("[")
+        let items = n.elems()
+        let i: u64 = 0
+        while items.next(n) is .Some(item) {
+            if i > 0 { out.push(",") }
+            if i == index { sweep_put(item,path,step+1,value,mut out) } else { out.push(standard_raw(item)) }
+            i += 1
+        }
+        out.push("]")
+        return
+    }
+    let name = at.as_str() ?? return
+    out.push("{")
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) {
+        let here = field.key_str() == name
+        if here && step+1 == path.len() && value == "+" { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(field.key_str()))
+        out.push(":")
+        if here { sweep_put(field.value,path,step+1,value,mut out) } else { out.push(standard_raw(field.value)) }
+    }
+    out.push("}")
+}
+
+priv fn sweep_lines(lines: [str]) -> str {
+    let out = ""
+    for line in lines { out.push("$line\n") }
+    out
+}
+
+priv fn sweep_unboxed(said: str) -> str {
+    let out = ""
+    for line in said.split("\n") {
+        if !line.is_empty() && !line.contains(": the viewport shows none of the drawing") { out.push("$line\n") }
+    }
+    out
+}
+
+priv fn sweep_lint(doc: std.json.Doc, standard: str, version: str) -> str {
+    let report = configured_lint(doc,standard,.None,version) catch {
+        DrawingError { message, .. } => { return "fails: $message" }
+    }
+    if !report.complete { return "no verdict" }
+    let lines: Vec<str> = []
+    for d in report.diagnostics { lines.push("${d.severity} ${d.rule} ${d.item ?? "-"}: ${d.message}") }
+    sweep_lines(lines)
+}
+
+priv fn sweep_svg(text: str, layout: Option<str>) -> str {
+    let options = if layout is .Some(name) { "{\"layout\":${std.json.encode(name)}}" } else { "{}" }
+    let node = std.json.Doc.parse(options) ?? return "no options"
+    match (try live_svg_model(text,"","",node.root())) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn sweep_dxf(doc: std.json.Doc, text: str) -> str {
+    match (try export_refuse(lint_input(doc))) { .Ok(_) => {}, .Err(e) => { return e.message.clone() } }
+    let model = DrawingModel.from_json(text.clone()) catch { DrawingError { message, .. } => { return message } }
+    match (try model.to_dxf()) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn sweep_text(n: std.json.DocNode, i: u64) -> str { (n.at(i) ?? return "").as_str() ?? "" }
+
+priv struct Sweep { priv report: SweepReport = SweepReport {}, priv start: u64 = 0, priv slack: u64, priv where: str = "" }
+
+priv fn sweep_same(mut s: Sweep, how: str, want: str, got: str) needs { std.sys.Clock } {
+    let took = (((std.sys.Clock.now())-s.start)/1000000)
+    if took > SWEEP_LIMIT*s.slack { s.report.wrong.push("${s.where} $how: took $took ms") }
+    if want != got { s.report.wrong.push("${s.where} $how\n  want: $want\n  got:  $got") }
+    s.start = std.sys.Clock.now()
+}
+
+/// Run each case whose place leaves `share` - 1 when divided by `of`, with the time limit times `slack`.
+pub fn shape_sweep(share: u64, of: u64, slack: u64 = 1) -> SweepReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let text = reference.part_text(reference.archive("library/sweep")?,"cases.json")?
+    let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording of the sweep" }
+    let root = doc.root()
+    let drawings = cad_field(root,"drawings")
+    let values = cad_field(root,"values")
+    let answers = cad_field(root,"answers")
+    let standards = cad_field(root,"standards")
+    let builtin = standard_raw(standards.at(0) ?? root)
+    let tree = standard_raw(standards.at(1) ?? root)
+    // What lint said of each kind of case, one text for each list.
+    let reports: Vec<str> = []
+    let lists = cad_field(root,"reports")
+    let each = lists.elems()
+    while each.next(lists) is .Some(list) {
+        let lines: Vec<str> = []
+        let it = list.elems()
+        while it.next(list) is .Some(line) { lines.push((line.as_str() ?? "").clone()) }
+        reports.push(sweep_lines(lines))
+    }
+    let s = Sweep { slack }
+    let cases = cad_field(root,"cases")
+    let it = cases.elems()
+    let count: u64 = 0
+    while it.next(cases) is .Some(one) {
+        count += 1
+        if (count-1)%of != share-1 { continue }
+        let drawing = drawings.at((one.at(0) ?? one).as_u64() ?? 0) ?? continue
+        let path = one.at(1) ?? continue
+        let value = sweep_text(values,(one.at(2) ?? one).as_u64() ?? 0)
+        let answer = answers.at((one.at(3) ?? one).as_u64() ?? 0) ?? continue
+        s.report.cases += 1
+        s.where = "case $count ${path.encode()} = $value"
+        let given = ""
+        sweep_put(drawing,path,0,value,mut given)
+        let changed = std.json.Doc.parse(given) ?? { s.report.wrong.push("${s.where}: is no JSON"); continue }
+        s.start = std.sys.Clock.now()
+        let said = [("lint","",""),("lint for R12","","R12"),("lint for R2018","","R2018"),("lint under the built-in standard",builtin.clone(),""),("lint under a standard",tree.clone(),"")]
+        for k in 0..said.len() {
+            let (how,standard,version) = said[k]
+            let want = reports[(answer.at(k) ?? answer).as_u64() ?? 0].clone()
+            let got = sweep_lint(changed,standard,version)
+            if want.starts_with("error") || want.contains("\nerror ") {
+                // No double holds 1e999. JavaScript reads it as Infinity and a rule names it, where
+                // here it is no number.
+                let named = got.starts_with("error") || got.contains("\nerror ")
+                if value == "1e999" && named { got = want.clone() }
+                // Whether a view shows nothing depends on the box of entities that can't be read.
+                want = sweep_unboxed(want)
+                got = sweep_unboxed(got)
+            }
+            sweep_same(mut s,how,want,got)
+        }
+        // toSVG takes a drawing lint refuses, and what it draws of it or how it fails is no part of
+        // the reference. It must end in time.
+        let refused = !sweep_text(answer,7).is_empty()
+        let picture = sweep_svg(given,.None)
+        sweep_same(mut s,"toSVG",if refused { picture.clone() } else { sweep_text(answer,5) },picture)
+        let layouts = cad_field(changed.root(),"layouts")
+        let sheets = answer.at(6) ?? answer
+        let i: u64 = 0
+        while i < sheets.len() {
+            let wanted = sheets.at(i) ?? answer
+            if wanted.as_str() is .Some(want) {
+                let name = lint_str(layouts.at(i) ?? layouts,"name")
+                let sheet = sweep_svg(given,.Some(name.clone()))
+                sweep_same(mut s,"toSVG of the layout $name",if refused { sheet.clone() } else { want.clone() },sheet)
+            }
+            i += 1
+        }
+        sweep_same(mut s,"toDXF",sweep_text(answer,7),sweep_dxf(changed,given))
+    }
+    s.report
+}
