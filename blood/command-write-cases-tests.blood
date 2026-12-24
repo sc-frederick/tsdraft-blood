@@ -35,12 +35,15 @@ test "write refuses an edit file that is not one, a second edit of a file, and a
         cases_moved(c,"c.blood",p,"PLAN.dgn","c")?
         c.put("d.blood","pub fn drawing() -> DrawingBuilder { create_drawing() }\n")?
         let both = c.run(["write",c.path("a.blood"),c.path("b.blood"),"--out",c.path("copies")])?
-        assert both.code != 0 && "${both.out}${both.err}".contains("Two edits name the same source")
+        // The first edit of the file is written, and the second is not.
+        let twice = cad_answer(both.out)?
+        assert both.code == 2 && twice.b("files.0.written") && !twice.b("files.1.written")
+        assert twice.s("files.1.reason").contains("Two edits name the same source") && c.has("copies/PLAN.dxf")
         let dgn = c.run(["write",c.path("c.blood"),"--out",c.path("copies")])?
         assert dgn.code != 0 && "${dgn.out}${dgn.err}".contains(".dgn")
         let drawing = c.run(["write",c.path("d.blood"),"--out",c.path("copies")])?
         assert drawing.code != 0 && "${drawing.out}${drawing.err}".contains("edit")
-        assert !c.has("copies/PLAN.dxf") && !c.has("copies/PLAN.dgn") && c.text("PLAN.dxf")? == p.dxf
+        assert !c.has("copies/PLAN.dgn") && c.text("PLAN.dxf")? == p.dxf
     }
 }
 
@@ -80,15 +83,73 @@ test "--in-place writes every file of a job or none" {
         // The edit of B names a sheet that is not there, and then a hash that is not the file's.
         cases_moved(c,"b.blood",p,"B.dxf","b","",", sheets: [\"A-102.dxf\"]")?
         cases_moved(c,"stale.blood",p,"B.dxf","s","0".repeat(64))?
-        for other in ["b.blood","stale.blood"] {
+        for (other,how) in [("b.blood","failed the check sheets"),("stale.blood","was refused")] {
             let ran = c.run(["write",c.path("a.blood"),c.path(other),"--in-place"])?
             assert ran.code == 2
+            // The edit that passed says which one held it back.
+            let state = cad_answer(ran.out)?
+            assert state.s("files.0.refusedBy") == "job" && state.s("files.0.copy") == c.path("A.dxf")
+            assert state.s("files.0.reason") == "${c.path("B.dxf")} $how, and a write in place writes every file of its job or none"
+            assert state.s("files.1.source") == c.path("B.dxf") && !state.s("files.1.reason").contains("every file")
             assert c.text("A.dxf")? == p.dxf && c.text("B.dxf")? == p.dxf && cases_held(c)? == ["A.dxf","B.dxf"]
         }
         cases_moved(c,"b.blood",p,"B.dxf","b")?
         let both = c.run(["write",c.path("a.blood"),c.path("b.blood"),"--in-place"])?
         assert both.code == 0
         assert c.text("A.bak")? == p.dxf && c.text("B.bak")? == p.dxf && c.text("A.dxf")? != p.dxf && c.text("B.dxf")? != p.dxf
+    }
+}
+
+@timeout(secs: 150)
+test "write makes the copy of each edit that passes, and gives each refused one its own reason" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"A.dxf")?
+        for name in ["B.dxf","C.dxf","D.dxf"] { c.put(name,p.dxf)? }
+        cases_moved(c,"a.blood",p,"A.dxf","a")?
+        c.put("b.blood",cases_edit(p.sha,"    e.erase([\"FFFF\"])?","","","B.dxf"))?
+        cases_moved(c,"c.blood",p,"C.dxf","c","",", sheets: [\"A-102.dxf\"]")?
+        cases_moved(c,"d.blood",p,"D.dxf","d")?
+        c.put("e.blood","pub fn source() -> EditSource { oops }\npub fn edit(mut e: EditBuilder) { }\n")?
+        // The copy of D would replace a file no write made.
+        c.put("out/D.dxf","the firm's")?
+        let args: Vec<str> = ["write"]
+        for name in ["e","b","a","c","d"] { args.push(c.path("$name.blood")) }
+        let ran = c.run(args)?
+        let state = cad_answer(ran.out)?
+        assert ran.code == 2 && state.list("files")?.len() == 5
+        assert state.b("files.2.written") && state.s("files.2.edit") == c.path("a.blood") && c.has("out/A.dxf") && c.has("out/A.layout-Sheet.png")
+        assert state.s("files.0.reason").contains("oops") && state.s("files.1.reason").contains("The edit erases FFFF")
+        assert state.s("files.3.reason").contains("A-102.dxf") && state.s("files.4.reason").contains("is a file a write did not make")
+        for i in [0u64,1,3,4] { assert !state.b("files.$i.written") }
+        for (i,name) in [(1u64,"B"),(3,"C"),(4,"D")] { assert state.s("files.$i.source") == c.path("$name.dxf") && state.s("files.$i.copy") == c.path("out/$name.dxf") }
+        assert !c.has("out/B.dxf") && !c.has("out/C.dxf") && c.text("out/D.dxf")? == "the firm's"
+        let record = c.text("out/.tsdraft-write.json")?
+        assert record.contains("\"A.dxf\"") && !record.contains("B.dxf") && !record.contains("C.dxf") && !record.contains("D.dxf")
+        // A folder the write makes, and one that none passes for.
+        let fresh = c.run(["write",c.path("c.blood"),c.path("a.blood"),"--out",c.path("fresh")])?
+        assert fresh.code == 2 && c.names("fresh")? == [".tsdraft-write.json","A.dxf","A.layout-Sheet.pdf","A.layout-Sheet.png"]
+        let none = c.run(["write",c.path("b.blood"),c.path("c.blood"),"--out",c.path("none")])?
+        assert none.code == 2 && !c.has("none") && !cad_answer(none.out)?.b("files.1.written")
+    }
+}
+
+@timeout(secs: 150)
+test "an edit with a revision cloud still names each statement that is refused" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"plan.dxf")?
+        let body = "    e.translate([\"${p.circle}\"], xy(1.0, 0.0))?\n    e.erase([\"FFFF\"])?\n    e.translate([\"EEEE\"], xy(1.0, 0.0))?\n    e.revision(RevisionRecord { number: \"2\", layer: .Some(\"A-ANNO\") })?\n    let _ = e.cloud(.Handles([\"${p.circle}\"]))?"
+        c.put("rev.blood",cases_edit(p.sha,body))?
+        let (code,state) = c.write("rev.blood")?
+        assert code == 2 && state.s("files.0.reason").contains("lintEdit gives 2 errors for the edit") && state.s("files.0.reason").contains("The edit erases FFFF")
+        let found = state.list("files.0.diagnostics")?
+        assert found.len() >= 2 && found[0].n("statement") == 1.0 && found[0].n("call.line") == 4.0
+        assert found[1].n("statement") == 2.0 && found[1].text("handle")? == "EEEE" && found[1].n("call.line") == 5.0
     }
 }
 

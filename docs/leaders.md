@@ -109,7 +109,8 @@ follow when a drafter moves the note.
 
 ### Override one style
 
-- `attachment`, `vertical_attachment`, `frame`, `no_frame` and `shaft` replace their style settings.
+- `attachment`, `vertical_attachment` and `shaft` replace their style settings, and so does `frame`, as
+  `"on"` or `"off"`.
 - `width` sets a positive wrap width multiplied by the style scale.
 - `mask: true` clears the background. `mask_color` takes an index 1–255 or 256 for the layer, and
   `mask_offset` a factor from 1 to 5, default 1.5.

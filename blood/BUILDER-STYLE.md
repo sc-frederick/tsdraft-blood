@@ -61,7 +61,7 @@ Pass the view itself, `view: plan`. `plan.paper(0.125)` and `d.text_role("note")
   `ORIGIN` is `(0.0, 0.0)`. The first number of a list you loop over needs a suffix: `[0.5f64, 7.5]`.
 - A `str` parameter passed on as an option needs `.clone()`: `style: style.clone()`. A positional one doesn't.
 - A helper that passes an option on defaults it to `UNSET`, `UNSET_TEXT`, `UNSET_POINT`, `UNSET_RGB`, `BY_LAYER` or `NO_VIEW`.
-- An option you leave out and an empty list mean the same.
+- An empty list is a list somebody gave: `clip: []` is refused, as in TypeScript. Leave the option out for none.
 
 ## Size
 

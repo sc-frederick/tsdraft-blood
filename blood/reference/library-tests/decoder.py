@@ -72,7 +72,6 @@ SHAPES = [
             o.rgb1 = replay_rgb(x.at(0) ?? x)?
             o.rgb2 = replay_rgb(x.at(1) ?? x)?
         }"""),
-    ("frame", {"frame", "no_frame"}, "if replay_bool(v)? { o.frame = true } else { o.no_frame = true }"),
     ("to", {"to", "to_all", "shafts"}, "(o.to,o.to_all,o.shafts) = replay_shafts(v)?"),
     ("toFarSide", {"to_far_side", "far_shafts"}, "(o.to_far_side,o.far_shafts) = replay_far_shafts(v)?"),
     ("title", {"title", "title_cell"}, "if v.is_str() { o.title = replay_str(v)? } else { o.title_cell = [replay_table_cell(v)?] }"),
@@ -126,18 +125,17 @@ for name in OPTIONS:
             # The scale of a cell's block only tells a cell's options from the others.
             taken |= {n.split(":")[0] for n in needs} - ({"linetype"} if key == "lineweight" else {"block_scale"})
     if name == "LeaderOptions":
-        lines.append(("mask", "if v.as_bool() == .Some(false) { o.no_mask = true }"))
+        keys.append("frame")
+        lines.append(("frame", 'o.frame = if replay_bool(v)? { "on" } else { "off" }'))
+        taken.add("frame")
     if name == "HatchOptions":
         keys.append("bulges")
         lines.append(("bulges", "o.bulges = replay_numbers(v)?"))
         taken.add("bulges")
-    if "reset" in held:
-        # A recorded false says so, where Blood says which states are left.
-        keys += ["off", "frozen", "locked", "plot"]
-        for key in ["off", "frozen", "locked", "plot"]:
-            normal = "false" if key == "plot" else "true"
-            lines.append((key, f"o.{key} = replay_bool(v)?; if o.{key} != {normal} {{ o.reset = true }}"))
-        taken |= {"off", "frozen", "locked", "plot", "reset"}
+    if "bare" in held:
+        # A call without options leaves the states as they are.
+        lines.append(("", "o.bare = n.len() == 0"))
+        taken.add("bare")
     required = []
     for f, t, default in found:
         if default is None:
@@ -155,7 +153,7 @@ for name in OPTIONS:
         text.append(f'    let _ = replay_need(n,"{key}")?')
     text.append(f"    let o = {name} {{" + ", ".join(f" {f}: {EMPTY[t]}" for f, _, t in required) + " }")
     for key, read in lines:
-        text.append(f'    if n.get("{key}") is .Some(v) {{ {spread(read)} }}')
+        text.append(f'    if n.get("{key}") is .Some(v) {{ {spread(read)} }}' if key else f"    {read}")
     text += ["    move o", "}\n"]
     out.append("\n".join(text))
 
