@@ -54,7 +54,8 @@ widths. A test does the last, so the `toDWG` line stays in [fallbacks.txt](fallb
 `toDXF` writes every plain drawing in Blood, also one made for R12 that is saved as R2018. It leaves
 the same odd values, and a drawing with an error, to TypeScript's writer, with the errors from the
 engine's own `lint`. In the library's tests that is 417 drawings that are refused and two files of
-images with a field set to `undefined`. An adapter used to walk such a drawing in TypeScript and
+images with a field set to `undefined`. A `version` that no DXF is written for goes there too. Those
+are the three `toDXF` lines in [fallbacks.txt](fallbacks.txt). An adapter used to walk such a drawing in TypeScript and
 write it in Blood. It took 1,285 lines and changes to `src/`, for drawings this rare. Milliseconds for
 the first call in a new process, for the permit set with one such value on Wasm, measured 2026-12-24:
 
