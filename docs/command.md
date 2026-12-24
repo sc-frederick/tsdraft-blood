@@ -439,7 +439,7 @@ each font.
 | ---------------------------------------- | ------------------------------------------- |
 | A drawing file with its includes         | 16 MiB of text                              |
 | A drawing                                | 64 MiB as JSON                              |
-| A DXF or DWG to read                     | 64 MiB                                      |
+| A DXF or DWG to read                     | 1 GB, and 128 MB as the JSON of its read    |
 | One run of a drawing                     | 10 seconds, or `--timeout`                  |
 | One edit in `tsdraft write`              | 5 minutes, or `--timeout`                   |
 | Pictures and other outputs of one render | 512 MiB                                     |

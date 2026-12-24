@@ -135,6 +135,8 @@ to on in the SDK. [Query](reader-sdk-query.blood) or inspect a small region with
 `near` and `shown` before making changes. The [edit builder](reader-sdk-edit.blood)
 ties edits to the source drawing. Finish the plan with `build()`, check it
 with `lint_edit`, then use `apply` to get new bytes. Keep the original file.
+`check_copy` compares those bytes with the plan and says what else changed, and `picture`
+draws a layout and lists what it leaves out or draws in another font.
 For placement and annotation, see the [callout example](examples/annotate/main.blood).
 
 ## Standalone command

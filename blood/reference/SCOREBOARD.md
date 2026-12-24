@@ -13,7 +13,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
 | 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
-TypeScript, JavaScript and npm files left: 455 (started at 915)
+TypeScript, JavaScript and npm files left: 426 (started at 915)
 
 ## The check scripts
 
@@ -24,9 +24,9 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,972 |
+| Match the saved output                       | 4,970 |
 | Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
-| Fail, listed in [FAILING.md](FAILING.md)     | 4     |
+| Fail, listed in [FAILING.md](FAILING.md)     | 6     |
 | All                                          | 5,323 |
 
 ### Calls Blood declined
@@ -63,7 +63,7 @@ Track 2, drawing-tests: 45 files with 698 cases, the seven shares of `test/shape
 
 `blocks` 13, `bounded` 37, `curves` 8, `dimensions` 39, `drawing` 7, `drawn` 19, `format` 7, `gradients` 2, `grid-figure` 2, `images` 24, `inspect-dimensions` 17, `inspect-over` 10, `inspect-scale` 16, `inspect` 42, `intent` 16, `layouts` 30, `leaders` 11, `leader-tips` 11, `linetypes` 8, `measure` 7, `model-colors` 4, `named-linetypes` 5, `paragraphs` 22, `patterns` 8, `pdf-links` 11, `pdf-pages` 24, `pdf` 12, `place-callouts` 74, `plan-set` 1, `point-options` 3, `points` 11, `polylines` 25, `printed-heights` 5, `rules` 38, `shapes` 12, `shape` 4, `standard-lint` 30, `standard` 17, `tables` 23, `text-font` 10, `truetype` 2, `underlays` 10, `unknown-options` 5, `viewport-notes` 6, `xrefs` 10.
 
-Track 3, reading-tests: 24 files with 409 cases.
+Track 3, reading-tests: 24 files with 409 cases, all replaced and deleted.
 
 `edit-additions` 24, `edit-change` 26, `edit-copy` 30, `edit-mirror` 7, `edit-notes` 3, `edit-revision` 40, `edit-upright` 4, `edit-xref` 16, `edit` 19, `export` 27, `inspect-read-text` 15, `modeler` 5, `ole-picture` 8, `plot-ink` 5, `read-dwg` 3, `read-fields` 23, `read-fuzz` 16, `read-kept` 6, `read-leader-fields` 14, `read-part` 12, `read-picture` 28, `read-questions` 10, `read` 62, `write-dwg` 6.
 

@@ -205,9 +205,9 @@ only that:
 - calls of `model` 617 619 621 691 765 842 844 888 890 956 966 1017 1019 1026 1056 1062 1064 1086 1147 1199 1212 1226 1259 1261 1263 1267 1269 1276 1279 1281 1286 1288 1290 1293 1295 1472 1476 1498 1502 1504 1507 1510 1531 1533 1537 1542
 
 A sheet the `pdf` command can't write is refused in the words of `svgToPDF`, where Blood had two sentences for
-everything. All 29 were compared with TypeScript 0.9.1 on the same sheets:
+everything. All 30 were compared with TypeScript 0.9.1 on the same sheets, and are word for word the same:
 
-- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 43 44 45 46 47 48 49 50 51 54 60 61 62 65 68 69
+- `plot` 2 18 21 25 26 27 28 29 30 33 37 38 39 40 43 44 45 46 47 48 49 50 51 54 60 61 62 65 68 69
 
 The paragraph parser declined numbers of over 96 characters, and a font name with a line's end or a Kelvin
 sign. The layout declined over 64 slants. All were for TypeScript to answer. TypeScript 0.9.1's own
@@ -233,3 +233,8 @@ does:
 - `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
 - Calls `picture-api` 0, 10 and 11: a hatch loop has no `flags` in the drawing of a read, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same loops
 - Calls `table-api` 12 61 67 71 76 82 88 94 99 104 110 116 121 126 132 138 144 150 155 160 166 171 177 183 189 195 201 206 212 217: a measured table also gives its `columns`, as `measureTable` of TypeScript 0.9.1 does. They are the widths the table was given, and nothing else in the answers changed
+- Runs `cli-write` 126: the edit is no longer refused for the work its screening takes. `editDXF` of TypeScript 0.9.1 writes the same file, byte for byte
+- Runs `plot-pair` 16 17: a sheet's stream may be of any size. `svgToPDF` of TypeScript 0.9.1 makes the same three PDFs, byte for byte
+- Runs `rewrite-scope` 36 95: The edit is checked before its file is read, in the words TypeScript 0.9.1's own editDXF and editDWG give for this edit. The saved words came from the comparison script, which read the file first
+- Runs `reader-sdk` 118 136 154: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do
+- Runs `schedule-cli` 3: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do

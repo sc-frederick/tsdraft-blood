@@ -158,7 +158,7 @@ priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, 
     if !l.measure { out.push_byte('"') }
 }
 
-priv fn scene_dimension(mut out: std.bytes.Bytes, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, at: ScenePlace, index: u64, l: SceneLook,
+priv fn scene_dimension(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_root: std.json.DocNode, lines: Scene, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, at: ScenePlace, index: u64, l: SceneLook,
     pen: ScenePen, mark: SceneTag, mut box: GeoBox) fails { DrawingError } {
     let .Some(i) = p.picture_index.get_cloned("${at.owner}/$index") else {
         if l.measure { return }
@@ -190,20 +190,22 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, root: std.json.DocNode, e: std
     let group = SceneGroup { alpha: pen.alpha }
     for (a,b) in pic.geometry.extensions {
         scene_next(mut group,mut out,l)
-        scene_line(mut out,m,l,a,b,pen.color,ext,"extension-line")?
+        scene_part_line(mut out,mut shx,line_root,lines,m,l,a,b,pen,ext,"extension-line")?
     }
     for (a,b) in pic.geometry.lines {
         scene_next(mut group,mut out,l)
-        scene_line(mut out,m,l,a,b,pen.color,dim,"dimension-line")?
+        scene_part_line(mut out,mut shx,line_root,lines,m,l,a,b,pen,dim,"dimension-line")?
     }
     for (center,r,start,end) in pic.geometry.arcs {
         scene_next(mut group,mut out,l)
+        let arc = SceneArc { center,radius: r,start: start*std.f64.PI/180.0,sweep: author_turn(end-start)*std.f64.PI/180.0 }
+        if scene_part(mut out,mut shx,line_root,lines,m,l,SceneLine { arc: .Some(arc) },pen,dim,"dimension-line")? { continue }
         scene_arc(mut out,m,l,center,r,start,end,false)?
         out.push_str(" stroke=\"${pen.color}\"${scene_stroke(l,dim)?} data-part=\"dimension-line\"/>")
     }
     for (a,b) in pic.geometry.leaders {
         scene_next(mut group,mut out,l)
-        scene_line(mut out,m,l,a,b,pen.color,dim,"leader")?
+        scene_part_line(mut out,mut shx,line_root,lines,m,l,a,b,pen,dim,"leader")?
     }
     let arrow = cad_str(s, "arrowhead")
     let thin = arrow == "oblique"
@@ -211,8 +213,8 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, root: std.json.DocNode, e: std
     // Crossing strokes would show through each other under the veil.
     let solid = std.bytes.Bytes.new()
     let after = SceneGroup { any: true }
-    if apart { scene_dim_arrows(mut solid,mut after,pic.geometry.arrows,thin,dim,m,l,pen)? }
-    else { scene_dim_arrows(mut out,mut group,pic.geometry.arrows,thin,dim,m,l,pen)? }
+    if apart { scene_dim_arrows(mut solid,mut after,mut shx,line_root,lines,pic.geometry.arrows,thin,dim,m,l,pen)? }
+    else { scene_dim_arrows(mut out,mut group,mut shx,line_root,lines,pic.geometry.arrows,thin,dim,m,l,pen)? }
     let (masked, color) = cad_dim_mask(s)?
     for t in pic.geometry.labels {
         scene_next(mut group,mut out,l)
@@ -223,15 +225,21 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, root: std.json.DocNode, e: std
     scene_finish(mut group,mut out,l)
 }
 
-priv fn scene_dim_arrows(mut out: std.bytes.Bytes, mut group: SceneGroup, arrows: [Vec<GeoPoint>], thin: bool, weight: f64,
+priv fn scene_dim_arrows(mut out: std.bytes.Bytes, mut group: SceneGroup, mut shx: SceneShapes, line_root: std.json.DocNode, lines: Scene, arrows: [Vec<GeoPoint>], thin: bool, weight: f64,
     m: CadMatrix, l: SceneLook, pen: ScenePen) fails { DrawingError } {
     for corners in arrows {
         scene_next(mut group,mut out,l)
-        if thin { scene_line(mut out,m,l,corners[0],corners[1],pen.color,weight,"arrowhead")?; continue }
+        if thin { scene_part_line(mut out,mut shx,line_root,lines,m,l,corners[0],corners[1],pen,weight,"arrowhead")?; continue }
         out.push_bytes(b"<polygon points=\"")
         scene_put_points(mut out,m,l,corners)?
         out.push_str("\" fill=\"${pen.color}\" stroke=\"none\" data-part=\"arrowhead\"/>")
     }
+}
+
+// Where the layout of a paragraph or a leader's text is kept for its next use. Model space is
+// measured before it is drawn, and a block again at each insert of it.
+priv fn scene_layout_key(at: ScenePlace, index: u64) -> Option<str> {
+    if !at.cells && (at.depth > 0 || at.owner == "5") { .Some(scene_spline_key(at,index)) } else { .None }
 }
 
 // The picture of any entity but an insert or a file, appended to out. When
@@ -239,9 +247,6 @@ priv fn scene_dim_arrows(mut out: std.bytes.Bytes, mut group: SceneGroup, arrows
 priv fn scene_figure(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: SceneLayouts, root: std.json.DocNode, e: std.json.DocNode, f: SceneFields, kind: str, s: Scene,
     layer_root: std.json.DocNode, layer_scene: Scene, l: SceneLook, at: ScenePlace, pen: ScenePen, mark: SceneTag, index: u64, mut symbols: Vec<SceneSymbol>, gradient: u64, scope: str, mut definition: str, mut box: GeoBox) fails { DrawingError } {
     let m = at.matrix
-    // Model space is measured before it is drawn, and a block again at each insert of it.
-    let lays = kind == "paragraph" || kind == "leader"
-    let held: Option<str> = if lays && !at.cells && (at.depth > 0 || at.owner == "5") { .Some(scene_spline_key(at,index)) } else { .None }
     if kind == "text" {
         let t = cad_text(e, s.plan, cad_str(e,"value"))?
         if s.reading {
@@ -262,21 +267,41 @@ priv fn scene_figure(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: S
     }
     if kind == "point" { out.push_str(scene_point(e,m,l,pen,mark,mut box)?); return }
     if kind == "wipeout" { out.push_str(scene_wipeout(root,e,m,l,pen,mark,mut box)?); return }
-    if kind == "table" { scene_table(mut out,root,e,s.plan,s.spaces,m,l,pen,mark,mut symbols,mut box)?; return }
     if kind == "hatch" { out.push_str(scene_hatch(root,e,s.plan,m,l,pen,mark,gradient,scope,mut definition,mut box)?); return }
-    if kind == "leader" { scene_leader(mut out,mut kept,held,root,e,s.plan,m,l,pen,mark,mut symbols,mut box)?; return }
-    if kind == "paragraph" { scene_paragraph(mut out,mut kept,held,e,s.plan,m,l,pen,mark,mut box,at.cells,s.reading)?; return }
-    if kind.ends_with("-dimension") { scene_dimension(mut out,root,e,s.plan,at,index,l,pen,mark,mut box)?; return }
+    if kind == "paragraph" { scene_paragraph(mut out,mut kept,scene_layout_key(at,index),e,s.plan,m,l,pen,mark,mut box,at.cells,s.reading)?; return }
     let factor = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
     if factor > 0.0 && factor != 1.0 {
         let look = l.clone()
         look.dash *= factor
-        if pen.inherited { scene_curve(mut out,mut shx,layer_root,e,f,kind,layer_scene,m,look,pen,mark,mut box)? }
-        else { scene_curve(mut out,mut shx,root,e,f,kind,s,m,look,pen,mark,mut box)? }
+        scene_drawn(mut out,mut shx,mut kept,root,e,f,kind,s,layer_root,layer_scene,look,at,pen,mark,index,mut symbols,mut box)?
+        return
+    }
+    scene_drawn(mut out,mut shx,mut kept,root,e,f,kind,s,layer_root,layer_scene,l,at,pen,mark,index,mut symbols,mut box)?
+}
+
+// The picture of an entity whose lines take a linetype.
+priv fn scene_drawn(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: SceneLayouts, root: std.json.DocNode, e: std.json.DocNode, f: SceneFields, kind: str, s: Scene,
+    layer_root: std.json.DocNode, layer_scene: Scene, l: SceneLook, at: ScenePlace, pen: ScenePen, mark: SceneTag, index: u64, mut symbols: Vec<SceneSymbol>, mut box: GeoBox) fails { DrawingError } {
+    let m = at.matrix
+    if kind == "table" || kind == "leader" || kind.ends_with("-dimension") {
+        if pen.inherited { scene_note(mut out,mut shx,mut kept,layer_root,layer_scene,root,e,kind,s,l,at,pen,mark,index,mut symbols,mut box)? }
+        else { scene_note(mut out,mut shx,mut kept,root,s,root,e,kind,s,l,at,pen,mark,index,mut symbols,mut box)? }
         return
     }
     if pen.inherited { scene_curve(mut out,mut shx,layer_root,e,f,kind,layer_scene,m,l,pen,mark,mut box)? }
     else { scene_curve(mut out,mut shx,root,e,f,kind,s,m,l,pen,mark,mut box)? }
+}
+
+priv fn scene_note(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: SceneLayouts, line_root: std.json.DocNode, lines: Scene, root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene,
+    l: SceneLook, at: ScenePlace, pen: ScenePen, mark: SceneTag, index: u64, mut symbols: Vec<SceneSymbol>, mut box: GeoBox) fails { DrawingError } {
+    let m = at.matrix
+    if kind == "table" { scene_table(mut out,mut shx,line_root,lines,root,e,s.plan,s.spaces,m,l,pen,mark,mut symbols,mut box)?; return }
+    if kind == "leader" {
+        let held = scene_layout_key(at,index)
+        scene_leader(mut out,mut shx,line_root,lines,mut kept,held,root,e,s.plan,m,l,pen,mark,mut symbols,mut box)?
+        return
+    }
+    scene_dimension(mut out,mut shx,line_root,lines,root,e,s.plan,at,index,l,pen,mark,mut box)?
 }
 
 // The mark of an entity that draws nothing.

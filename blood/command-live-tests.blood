@@ -24,6 +24,25 @@ priv const DLV_START: str = """
     }
     end() { kill "$$pid"; wait "$$pid"; pid=; }
     status() { curl -s -o body.txt -w '%{http_code}' "$$url$$1"; }
+    starts() { for i in $$(seq 300); do pgrep -f "$$PWD/[^ ]*$$1" > left.txt && return; sleep 0.1; done; fail "$$1 never started: $$(cat out.txt)"; }
+    gone() { for i in $$(seq 50); do pgrep -a -f "$$PWD/[^ ]*$$1" > left.txt || return; sleep 0.1; done; fail "$$2 leaves $$(cat left.txt)"; }
+    # Run a command until a process with the mark is there, then end it in each way.
+    ends() {
+        mark=$$1; shift
+        for signal in TERM HUP KILL terminal; do
+            if [ $$signal = terminal ]; then
+                command -v script > kill.txt || return
+                script -q -c "exec $$*" screen.txt < /dev/null > out.txt 2>&1 &
+            else "$$@" > out.txt 2>&1 & fi
+            pid=$$!
+            starts "$$mark"
+            # Without its program, a terminal closes and hangs up what runs in it.
+            if [ $$signal = terminal ]; then kill -s KILL "$$pid"; else kill -s $$signal "$$pid"; fi
+            wait "$$pid" 2> kill.txt
+            pid=
+            gone "$$mark" "$$signal"
+        done
+    }
 
     """
 
@@ -176,17 +195,71 @@ priv fn dlv_checks() -> Vec<(str,str)> { [
             case "$$name" in small/plan.png|small/plan.svg|small/.|small/..|'small/.*') ;; *) fail "It left $$name";; esac
         done
         """),
-    ("a drawing that never ends goes with the command, however that goes", """
-        for signal in KILL HUP TERM; do
-            bin/tsdraft render loop.blood --timeout 600000 > out.txt 2>&1 &
+    ("a drawing that never ends goes with render, however that goes", """
+        ends built/ bin/tsdraft render loop.blood --timeout 600000
+        """),
+    ("a drawing that never ends goes with dev, however that goes", """
+        ends built/ bin/tsdraft dev loop.blood --timeout 600000 --port 0
+        """),
+    ("a given program and what it started go with the command, however that goes", """
+        ends launched bin/tsdraft render given --input program --timeout 600000
+        """),
+    ("a given program that runs out of time leaves nothing it started", """
+        bin/tsdraft render given --input program --timeout 500 > out.txt 2>&1
+        [ $$? = 1 ] || fail "It has another exit code: $$(cat out.txt)"
+        has "$$(cat out.txt)" "took longer than 500 ms" "The report"
+        gone launched "The time limit"
+        """),
+    ("a compiler and what it started go with render, however that goes", """
+        export TSDRAFT_BLOOD="$$PWD/fake"
+        ends launched bin/tsdraft render sheet.blood
+        """),
+    ("a compiler and what it started go with dev, however that goes", """
+        export TSDRAFT_BLOOD="$$PWD/fake"
+        ends launched bin/tsdraft dev sheet.blood --timeout 600000 --port 0
+        """),
+    ("a compiler and what it started go with the session, however that goes", """
+        export TSDRAFT_BLOOD="$$PWD/fake" TSDRAFT_SESSION=on
+        bin/tsdraft render sheet.blood > out.txt 2>&1 &
+        pid=$$!
+        starts launched
+        kill -s KILL "$$pid"; wait "$$pid" 2> kill.txt; pid=
+        gone launched "The render before it"
+        ends launched bin/tsdraft session run
+        """),
+    ("a drawing that never ends is ended after 10 s when nothing says otherwise, in render and in dev", """
+        bin/tsdraft render loop.blood --pngs 0 > first.txt 2>&1 # Compiled, so that the time below is the drawing's.
+        has "$$(cat first.txt)" "took longer than 10000 ms" "render"
+        : > err.txt
+        start=$$(date +%s%N)
+        bin/tsdraft dev loop.blood --port 0 > loop.txt 2>&1 &
+        pid=$$!
+        bin/tsdraft render loop.blood > out.txt 2>&1
+        code $$? 1 "render"
+        took=$$(( ($$(date +%s%N)-start)/1000000 ))
+        [ $$took -ge 10000 ] && [ $$took -lt 14000 ] || fail "render took $$took ms"
+        for i in $$(seq 40); do grep -q '^build 1 .*took longer than 10000 ms' loop.txt && break; sleep 0.1; done
+        has "$$(cat loop.txt)" "took longer than 10000 ms" "dev"
+        gone built/ "The limit"
+        end
+        """),
+    ("the real compiler goes with render, with its own helpers", """
+        export BLOOD_OBJ_CACHE=0 # Or the compiler takes what an earlier build on this machine made.
+        for signal in TERM KILL; do
+            TSDRAFT_CACHE="$$PWD/cache/$$signal" bin/tsdraft render sheet.blood > out.txt 2>&1 &
             pid=$$!
-            for i in $$(seq 300); do pgrep -f "$$PWD/cache/programs-2/built/" > left.txt && break; sleep 0.1; done
-            [ -s left.txt ] || fail "It never started: $$(cat out.txt)"
-            kill -s $$signal "$$pid" 2> kill.txt
-            wait "$$pid" 2> kill.txt
-            pid=
-            for i in $$(seq 50); do pgrep -f "$$PWD/cache/programs-2/built/" > left.txt || break; sleep 0.1; done
-            [ ! -s left.txt ] || fail "SIG$$signal leaves the drawing running"
+            helpers=
+            for i in $$(seq 1000); do
+                holder=$$(cat "cache/$$signal/programs-2/work/compiler.txt" 2> kill.txt) && compiler=$$(pgrep -P "$$holder") && helpers=$$(pgrep -P "$$compiler" clang) && break
+                sleep 0.02
+            done
+            [ -n "$$helpers" ] || fail "No helper ever ran: $$(cat out.txt)"
+            kill -s $$signal "$$pid"; wait "$$pid" 2> kill.txt; pid=
+            sleep 0.2
+            for one in $$helpers; do
+                [ ! -e "/proc/$$one" ] || grep -q '^State:.Z' "/proc/$$one/status" || fail "SIG$$signal leaves the helper $$one"
+            done
+            gone "cache/$$signal/" "SIG$$signal"
         done
         """),
     ("a render that is ended keeps a DXF that is there whole", """
@@ -216,7 +289,7 @@ priv const DLV_SHEET: str = """
     }
     """
 
-priv fn dlv_files(dir: str) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+priv fn dlv_files(dir: str) needs { std.sys.Fs,std.sys.Process } fails { DrawingError,std.sys.IoError } {
     for name in ["project","shared","locked"] { std.sys.Fs.make_dir_all("$dir/$name")? }
     let line = "pub fn drawing() -> DrawingBuilder {\n    let d = create_drawing()\n    d.line((0.0, 0.0), (WIDE, 0.0))\n    d\n}\n"
     let plan = cases_plan()?
@@ -236,6 +309,12 @@ priv fn dlv_files(dir: str) needs { std.sys.Fs } fails { DrawingError,std.sys.Io
         ("sheet.blood",DLV_SHEET),("firm.dxf",plan.dxf),("host.dxf",cases_dxf(host)?.replace("base.dwg","base.dxf")),("later.dxf",cases_dxf(base)?),
         ("rev.blood",cases_edit(plan.sha,"    e.erase([\"${plan.tag}\"])?","","","firm.dxf")),("plan.json",small.build()?)] {
         std.sys.Fs.write_atomic("$dir/$name",text)?
+    }
+    // Both start a process in a session of its own, as the compiler does with its helpers.
+    let away = "#!/bin/sh\nsetsid sh -c 'while :; do sleep 1; done' \"$$PWD/launched\" &\n"
+    for (name,rest) in [("fake","wait\n"),("given","while :; do :; done\n")] {
+        std.sys.Fs.write_atomic("$dir/$name","$away$rest")?
+        let _ = sess_sh("chmod 755 \"$$0\"","$dir/$name")
     }
 }
 
@@ -268,6 +347,7 @@ priv fn dlv_all(command: str) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.E
     for (name,why) in write_live(s)? {
         if why.is_empty() { std.sys.Stdio.eprintln("ok $name") } else { failed = 1; std.sys.Stdio.eprintln("FAILED $name: $why") }
     }
+    if !s.nodes().is_empty() { failed = 1; std.sys.Stdio.eprintln("FAILED Something started ${s.nodes()}") }
     if !s.settles(false,0) { failed = 1; std.sys.Stdio.eprintln("FAILED Something is still running") }
     failed
 }
