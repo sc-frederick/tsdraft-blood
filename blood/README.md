@@ -936,12 +936,18 @@ clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
 for a newer release. It checks the release's signature and checksum, puts the
 update on a branch, runs the whole of CI on it and moves `blood` to that exact
-commit if everything passes. If something fails, the run fails, its summary lists
-what broke, and the update stays on its branch, `update/blood-<version>`. It also
-opens one PR with that list if the repository lets Actions open PRs (Settings,
-Actions, General). It doesn't try that release again. A newer release replaces it.
+commit if everything passes.
 
-To finish an update that failed, push the fixes to its branch and merge it with a PR.
+If something fails, the run fails and its summary lists what broke. The next run
+tries that release once more, in case a test was flaky. If it fails again, the
+workflow opens one PR with the list and leaves that release alone. A newer
+release replaces it. The update stays on its branch, `update/blood-<version>`,
+where the last commit says `Try: 2` once both tries are used. A run that can't
+fetch or apply the release has tested nothing, so it doesn't count.
+
+To finish an update that failed, push the fixes to its branch and merge its PR.
+A release isn't retried once someone else's commit is on its branch.
+
 To try again from the start, run the workflow by hand with "Try again" ticked:
 
 ```sh
