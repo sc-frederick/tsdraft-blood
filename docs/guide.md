@@ -6,7 +6,9 @@ Your drawing file calls a builder. tsdraft compiles it, checks the drawing again
 a preview and writes a DXF or DWG.
 
 If you have never written Blood, read [blood.md](blood.md) first. It is one page and has all you
-need. Then start here for every drawing, and use the tables below to open only the references you
+need.
+
+Then start here for every drawing, and use the tables below to open only the references you
 need. `tsdraft docs <call>` prints one builder call with its options.
 
 ## Start with the task
@@ -51,7 +53,9 @@ need. `tsdraft docs <call>` prints one builder call with its options.
 
 The command is one program, `tsdraft`, with its library and these pages beside it. It needs the
 Blood compiler to build drawing files, and finds it in `TSDRAFT_BLOOD`, on `PATH`, in `~/.blood/bin`
-or in `~/.local/blood`. There is no project to set up: a drawing is one `.blood` file in any folder.
+or in `~/.local/blood`.
+
+There is no project to set up: a drawing is one `.blood` file in any folder.
 
 ### Connect the MCP server
 
@@ -115,8 +119,8 @@ Under a standard, several viewports can show one view, as in a plan split across
 annotation appears in each viewport.
 
 - Measure plotted length with
-  `measure_text(TextToMeasure { value: "LOT 12", height: note }).length`. Never guess. The
-  `Standard` font, `txt.shx`, has wider capitals than most screen fonts, so notes sized by eye run
+  `measure_text(TextToMeasure { value: "LOT 12", height: note }).length`. Never guess.
+- The `Standard` font, `txt.shx`, has wider capitals than most screen fonts, so notes sized by eye run
   long.
 - Use one `d.paragraph` per multiline note. It wraps at its width. Never split it into separate
   single-line text objects.
@@ -232,8 +236,10 @@ problems: 0 new, 1 fixed, 0 as before
   fixed     warning zero-length: line #4: the line has no length  plan.blood:17
 ```
 
-**Compare the list with what you meant to do.** An extra line is a side effect, such as a note that
-moved because its anchor did. A missing one means the edit did not reach the drawing. Each line ends
+**Compare the list with what you meant to do.** An extra line is a side effect: a note
+moved because its anchor did. A missing one means the edit did not reach the drawing.
+
+Each line ends
 in the line of your file that drew it.
 
 - `unchanged` names the sheets that look the same. You need not look at them again.
