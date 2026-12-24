@@ -11,104 +11,119 @@ priv const SCENE_LONG: str = "The picture is longer than toSVG writes, 500000000
 // no cost to predict, and the renderer passes over the insert that closes the circle.
 priv const SCENE_COST_OPEN: u64 = 18446744073709551615
 
-// A lower bound on pass.work for an uncropped walk. An insert's transform
+// What a walk of a block or a space costs at the least: the entities it visits, the blocks its
+// inserts enter, the entities in them that draw nothing, and the inserts it reads in them.
+@derive(Copy, Eq)
+priv struct SceneCost { visits: u64 = 0, blocks: u64 = 0, hidden: u64 = 0, reads: u64 = 0 }
+
+priv fn scene_cost_add(mut to: SceneCost, c: SceneCost) {
+    to.visits += c.visits
+    to.blocks += c.blocks
+    to.hidden += c.hidden
+    to.reads += c.reads
+}
+
+// Whether a walk is sure to visit too much. A measure keeps the box of each block, so only a
+// picture pays for the inserts it reads in blocks.
+priv fn scene_cost_past(c: SceneCost, drawn: bool) -> bool {
+    c.visits > SCENE_WORK_LIMIT || c.blocks+c.hidden+(if drawn { c.reads } else { 0 }) > SCENE_IDLE_LIMIT
+}
+
+// The cost of an uncropped walk. An insert's transform
 // changes its box, but not which layers are walked. Frozen inserts stop
 // here. Off inserts still walk their children, with layer 0 inheriting
 // the off bit. Generated table and leader symbols can only add work.
-//
-// With it comes how many blocks the inserts enter and how many entities in them draw nothing.
-//
-// Only descend on a cache miss. Source 0 is the host, and block 0 in the
-// key denotes model space of a loaded drawing. Both indices fit comfortably
-// under 31 bits in the bounded input. Aliases of one xref share its slot.
 priv fn scene_walk_cost(root: std.json.DocNode, space: std.json.DocNode, s: Scene,
-    refs: std.json.DocNode, library: [Scene], source: u64, depth: u64, off: bool,
-    mut costs: Map<u64,(u64,u64)>, mut stop: (u64, bool)) -> Option<(u64,u64)> {
+    refs: std.json.DocNode, library: [Scene], source: u64, depth: u64, off: bool, drawn: bool,
+    mut costs: Map<u64,SceneCost>, mut stop: (u64, bool)) -> Option<SceneCost> {
     let at = ScenePlace { depth, layer: SceneLayer { off } }
     let style = SceneStyle {}
     let look = SceneLook { measure: true }
     let list = cad_field(space,"entities")
     let it = list.elems()
-    let count: u64 = 0
-    let idle: u64 = 0
+    let cost = SceneCost {}
     let index: u64 = 0
     while it.next(list) is .Some(e) {
         let f = scene_fields(e)
         let insert = scene_field_str(f.kind) == "insert"
         if depth == 0 { stop = (index, insert); index += 1 }
+        else if insert { cost.reads += 1 }
         scene_style_layer(mut style,s,look,at,scene_field_str(f.layer)) ?? return .None
         let layer = style.layer
         if layer.frozen || (layer.off && !insert) {
-            if depth > 0 { idle += 1 }
+            if depth > 0 && !insert { cost.hidden += 1 }
             continue
         }
-        count += 1
-        if count > SCENE_WORK_LIMIT { return .Some((count,idle)) }
-        if !insert { continue }
-        // Leave malformed or excessively deep chains to the renderer.
-        if depth >= 64 { return .None }
-        let .Some(k) = s.plan.by_name.get_cloned(author_key(cad_str(e,"block"))) else {
-            // The insert itself was counted. A missing definition draws an
-            // empty group, and cannot exempt the rest of this walk.
-            if s.authored_svg { continue }
-            return .None
+        cost.visits += 1
+        if insert {
+            scene_cost_add(mut cost,scene_insert_cost(root,e,s,refs,library,source,depth,layer.off,drawn,mut costs,mut stop) ?? return .None)
         }
-        let b = s.plan.blocks[k]
-        let inherited = if layer.off { 1u64 } else { 0u64 }
-        if b.xref {
-            let (name,slot) = s.loaded.get_cloned(k) ?? continue
-            let key = ((slot+1) << 32) | inherited
-            if costs.get_cloned(key) is .Some(known) {
-                if known.0 == SCENE_COST_OPEN { return .None }
-                count += known.0
-                idle += known.1+1
-            }
-            else {
-                costs.insert(key,(SCENE_COST_OPEN,0u64))
-                let given = refs.get(name) ?? return .None
-                let child = given.get("drawing") ?? given
-                let n = scene_walk_cost(child,child,library[slot],cad_field(given,"xrefs"),
-                    library,slot+1,depth+1,layer.off,mut costs,mut stop) ?? return .None
-                costs.insert(key,n)
-                count += n.0
-                idle += n.1+1
-            }
-        } else {
-            let key = (source << 32) | ((k+1) << 1) | inherited
-            if costs.get_cloned(key) is .Some(known) {
-                if known.0 == SCENE_COST_OPEN { return .None }
-                count += known.0
-                idle += known.1+1
-            }
-            else {
-                costs.insert(key,(SCENE_COST_OPEN,0u64))
-                let cursor = b.cursor
-                let block = cursor.next(cad_field(root,"blocks")) ?? return .None
-                let n = scene_walk_cost(root,block,s,refs,library,source,depth+1,layer.off,mut costs,mut stop) ?? return .None
-                costs.insert(key,n)
-                count += n.0
-                idle += n.1+1
-            }
-        }
-        if count > SCENE_WORK_LIMIT || idle > SCENE_IDLE_LIMIT { return .Some((count,idle)) }
+        if scene_cost_past(cost,drawn) { return .Some(cost) }
     }
-    .Some((count,idle))
+    .Some(cost)
+}
+
+// What an insert on a layer that is not frozen adds to the walk that reads it.
+//
+// Only descend on a cache miss. Source 0 is the host, and block 0 in the
+// key denotes model space of a loaded drawing. Both indices fit comfortably
+// under 31 bits in the bounded input. Aliases of one xref share its slot.
+priv fn scene_insert_cost(root: std.json.DocNode, e: std.json.DocNode, s: Scene,
+    refs: std.json.DocNode, library: [Scene], source: u64, depth: u64, off: bool, drawn: bool,
+    mut costs: Map<u64,SceneCost>, mut stop: (u64, bool)) -> Option<SceneCost> {
+    // Leave malformed or excessively deep chains to the renderer.
+    if depth >= 64 { return .None }
+    let .Some(k) = s.plan.by_name.get_cloned(author_key(cad_str(e,"block"))) else {
+        // A missing definition draws an empty group, and cannot exempt the
+        // rest of this walk.
+        return if s.authored_svg { .Some(SceneCost {}) } else { .None }
+    }
+    let b = s.plan.blocks[k]
+    let place: Option<(str,u64)> = if b.xref { s.loaded.get_cloned(k) } else { .None }
+    if b.xref && place.is_none() { return .Some(SceneCost {}) }
+    let held = if place is .Some((_,slot)) { (slot+1) << 32 } else { (source << 32) | ((k+1) << 1) }
+    let key = held | (if off { 1u64 } else { 0u64 })
+    if costs.get_cloned(key) is .Some(known) {
+        return if known.visits == SCENE_COST_OPEN { .None } else { .Some(known) }
+    }
+    costs.insert(key,SceneCost { visits: SCENE_COST_OPEN })
+    let cost = if place is .Some((name,slot)) {
+        let given = refs.get(name) ?? return .None
+        let child = given.get("drawing") ?? given
+        scene_walk_cost(child,child,library[slot],cad_field(given,"xrefs"),library,slot+1,depth+1,off,drawn,mut costs,mut stop) ?? return .None
+    } else {
+        let cursor = b.cursor
+        let block = cursor.next(cad_field(root,"blocks")) ?? return .None
+        scene_walk_cost(root,block,s,refs,library,source,depth+1,off,drawn,mut costs,mut stop) ?? return .None
+    }
+    cost.blocks += 1
+    costs.insert(key,cost)
+    .Some(cost)
 }
 
 // Measurement always walks the full model. Only an uncropped model
 // picture is certain to walk it again. Never predict a viewport's work
 // from its model, or charge predicted visits to the running counter.
 priv fn scene_check_cost(mut pass: ScenePass, root: std.json.DocNode, space: std.json.DocNode, s: Scene,
-    refs: std.json.DocNode, library: [Scene], twice: bool) fails { DrawingError } {
+    refs: std.json.DocNode, library: [Scene], twice: bool, drawn: bool) fails { DrawingError } {
     if s.plan.blocks.is_empty() { return }
-    let costs: Map<u64,(u64,u64)> = Map.new()
+    let costs: Map<u64,SceneCost> = Map.new()
     let stop = (0u64, false)
-    let (n, idle) = scene_walk_cost(root,space,s,refs,library,0,0,false,mut costs,mut stop) ?? return
-    if idle > SCENE_IDLE_LIMIT || pass.work+n+(if twice { n } else { 0 }) > SCENE_WORK_LIMIT {
+    let cost = scene_walk_cost(root,space,s,refs,library,0,0,false,drawn,mut costs,mut stop) ?? return
+    if scene_cost_past(cost,drawn) || pass.work+cost.visits*(if twice { 2 } else { 1 }) > SCENE_WORK_LIMIT {
         pass.at = stop.0
         pass.at_insert = stop.1
         fail scene_too_large(pass,false)
     }
+}
+
+// A crop leaves out what it does not reach, so only an insert that enters too much by itself is
+// sure to be refused, as toSVG refuses it before it walks it.
+priv fn scene_check_insert(mut pass: ScenePass, root: std.json.DocNode, e: std.json.DocNode, s: Scene,
+    refs: std.json.DocNode, library: [Scene], off: bool) fails { DrawingError } {
+    let stop = (0u64, false)
+    let cost = scene_insert_cost(root,e,s,refs,library,0,0,off,true,mut pass.costs,mut stop) ?? return
+    if cost.blocks+cost.reads > SCENE_IDLE_LIMIT { fail scene_too_large(pass,false) }
 }
 
 test "scene cost counts inherited layers and includes the last allowed visit" {
@@ -126,16 +141,16 @@ test "scene cost counts inherited layers and includes the last allowed visit" {
     let root = doc.root()
     let s = scene_prepare(root,SceneOptions {})?
     let library: Vec<Scene> = []
-    let costs: Map<u64,(u64,u64)> = Map.new()
+    let costs: Map<u64,SceneCost> = Map.new()
     let stop = (0u64, false)
-    assert scene_walk_cost(root,root,s,root,library,0,0,false,mut costs,mut stop) == .Some((3,5))
+    assert scene_walk_cost(root,root,s,root,library,0,0,false,false,mut costs,mut stop) == .Some(SceneCost { visits: 3, blocks: 2, hidden: 3 })
     assert costs.len() == 2
     let pass = ScenePass { work: SCENE_WORK_LIMIT-3 }
-    scene_check_cost(mut pass,root,root,s,root,library,false)?
+    scene_check_cost(mut pass,root,root,s,root,library,false,false)?
     pass.work = SCENE_WORK_LIMIT-6
-    scene_check_cost(mut pass,root,root,s,root,library,true)?
+    scene_check_cost(mut pass,root,root,s,root,library,true,true)?
     pass.work = SCENE_WORK_LIMIT-5
-    assert (try scene_check_cost(mut pass,root,root,s,root,library,true)).is_err()
+    assert (try scene_check_cost(mut pass,root,root,s,root,library,true,true)).is_err()
     assert (pass.at, pass.at_insert) == (2, true)
 }
 
@@ -153,10 +168,10 @@ test "scene cost bounds exponential fanout by the number of definitions" {
     let root = doc.root()
     let s = scene_prepare(root,SceneOptions {})?
     let library: Vec<Scene> = []
-    let costs: Map<u64,(u64,u64)> = Map.new()
+    let costs: Map<u64,SceneCost> = Map.new()
     let stop = (0u64, false)
-    let (_, idle) = scene_walk_cost(root,root,s,root,library,0,0,false,mut costs,mut stop) ?? (0u64, 0u64)
-    assert idle > SCENE_IDLE_LIMIT
+    let cost = scene_walk_cost(root,root,s,root,library,0,0,false,false,mut costs,mut stop) ?? SceneCost {}
+    assert scene_cost_past(cost,false)
     assert costs.len() == 25
 
     let missing = text.replace("\"block\":\"B24\"","\"block\":\"Pending\",\"at\":[0,0]},{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B24\"")
@@ -164,6 +179,24 @@ test "scene cost bounds exponential fanout by the number of definitions" {
     let view = scene_prepare(both.root(),SceneOptions {})?
     view.authored_svg = true
     let pass = ScenePass {}
-    assert (try scene_check_cost(mut pass,both.root(),both.root(),view,both.root(),library,false)).is_err()
+    assert (try scene_check_cost(mut pass,both.root(),both.root(),view,both.root(),library,false,false)).is_err()
     assert pass.at == 1
+}
+
+test "a picture is refused before it walks blocks that read more inserts than it allows, as a box is not" {
+    let text = "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"blocks\":[{\"name\":\"B0\",\"entities\":[{\"kind\":\"line\",\"layer\":\"0\",\"from\":[0,0],\"to\":[1,0]}]}"
+    for i in 1..20 {
+        let child = "{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B${i-1}\",\"at\":[0,0]}"
+        text.push(",{\"name\":\"B$i\",\"entities\":[$child,$child]}")
+    }
+    text.push("],\"entities\":[{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B19\",\"at\":[0,0]}]}")
+    let doc = decode_model(text)?
+    let root = doc.root()
+    let s = scene_prepare(root,SceneOptions {})?
+    let library: Vec<Scene> = []
+    let pass = ScenePass {}
+    // It enters 1,048,575 blocks and reads 1,048,574 inserts in them.
+    scene_check_cost(mut pass,root,root,s,root,library,false,false)?
+    assert (try scene_check_cost(mut pass,root,root,s,root,library,true,true)).is_err()
+    assert (pass.at, pass.at_insert) == (0, true)
 }
