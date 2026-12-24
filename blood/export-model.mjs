@@ -1,7 +1,8 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
-import { drawingLimit, inspectionBytes, origins } from "./dwg-snapshot.mjs";
+import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
+import { origins } from "./origins.mjs";
 import { requestBytes } from "./response.mjs";
 import { fromBase64 } from "../src/raster.ts";
 import { isBoolean, isRecord, isString } from "../src/guards.ts";

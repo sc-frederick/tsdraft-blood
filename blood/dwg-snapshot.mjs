@@ -6,14 +6,13 @@ import { fileOutsideText } from "../src/dimensions.ts";
 import { isBoolean, isNumber, isObjectOrArray, isRecord, isString } from "../src/guards.ts";
 import { lintWithin } from "../src/lint.ts";
 import { textFontOf } from "../src/text-font.ts";
+import { isProxy } from "./proxy.mjs";
 import { isReadHandleList } from "./read-guard-lists.mjs";
+
+export { isProxy };
 
 const { getOwnPropertyDescriptor, getPrototypeOf, ownKeys } = Reflect;
 
-// A proxy can observe even a descriptor read. Where the host can
-// identify one, leave its reads to the original consumer. There is no
-// standard browser equivalent, so the adapter has no required import.
-export const isProxy = globalThis.process?.getBuiltinModule?.("util")?.types?.isProxy;
 const { getOwnPropertyNames, getOwnPropertySymbols } = Object;
 const { stringify } = JSON;
 const { keys: keysOf } = Object;
@@ -544,8 +543,6 @@ export function drawingBytes(drawing, options = {}) {
   return bytes;
 }
 
-// The drawing that a long snapshot is of, for what is kept as long as the drawing is.
-export const origins = new WeakMap();
 const largeDrawing = 65536;
 
 // The snapshots of the run in progress, by drawing.

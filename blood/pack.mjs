@@ -31,7 +31,14 @@ function archive(stage) {
 // Follow static imports and re-exports from the Wasm and CLI adapters. Resolve
 // source imports to the same compiled modules as the public API.
 function copyAdapters(stage) {
-  const files = new Set(["blood/wasm.mjs", "blood/stream-read.mjs", "blood/addon.mjs"]);
+  const files = new Set([
+    "blood/wasm.mjs",
+    "blood/addon.mjs",
+    "blood/document.mjs",
+    "blood/dxf-read.mjs",
+    "blood/read-dwg.mjs",
+    "blood/stream-read.mjs",
+  ]);
 
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
@@ -66,6 +73,49 @@ function copyAdapters(stage) {
   }
 }
 
+// The library's entry takes a fifth of a second to load. Most of the command's processes need a few
+// of its modules, so each imports what it uses from the module that has it. The same modules serve
+// the entry. A process that needs a call Blood overrides keeps the entry, except the plotter.
+function importParts(stage, overrides) {
+  const cli = join(stage, "cli/dist");
+  const entry = readFileSync(join(stage, "dist/index.js"), "utf8");
+  const modules = new Map();
+
+  for (const [, names, from] of entry.matchAll(/^export \{([^}]*)\} from "\.\/([^"]+)";/gm)) {
+    for (const name of names.split(",").map((text) => text.trim()))
+      if (name) modules.set(name.split(" as ").at(-1), { from, name: name.split(" as ")[0] });
+  }
+
+  for (const file of globSync("**/*.js", { cwd: cli })) {
+    const path = join(cli, file);
+    const source = readFileSync(path, "utf8");
+
+    const parts = source.replace(/^import \{([^}]*)\} from "tsdraft";/gm, (whole, list) => {
+      const names = list.split(",").map((text) => text.trim());
+
+      if (file === "pdf-child.js" && list.trim() === "svgToPDF")
+        return 'import { svgToPDF } from "./plot.js";';
+
+      if (names.some((name) => overrides.has(name.split(" as ")[0]))) return whole;
+
+      return names
+        .map((text) => {
+          const [name, local = name] = text.split(" as ");
+          const found = modules.get(name);
+
+          if (!found) throw new Error(`No module in dist/ exports ${name}, for ${file}`);
+          const taken = found.name === local ? local : `${found.name} as ${local}`;
+          const folder = posix.join("cli/dist", posix.dirname(file));
+
+          return `import { ${taken} } from "${posix.relative(folder, "dist/" + found.from)}";`;
+        })
+        .join("\n");
+    });
+
+    if (parts !== source) writeFileSync(path, parts);
+  }
+}
+
 async function addEngine(stage, native, version) {
   copyAdapters(stage);
   const dir = join(stage, "blood");
@@ -79,20 +129,28 @@ async function addEngine(stage, native, version) {
   const { wasmEngine } = await import(pathToFileURL(join(dir, "wasm.mjs")));
   const engine = await wasmEngine(readFileSync(binary));
   const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
-  let addon = `platformAddon(${JSON.stringify(version)}, (call) => call)`;
+  let addon = `platformAddon(${JSON.stringify(version)})`;
 
   if (native) {
     copyFileSync(buildAddon(), join(dir, addonName));
-    addon = `preferredAddon(${JSON.stringify(addonName)}, (call) => call)`;
+    addon = `preferredAddon(${JSON.stringify(addonName)})`;
   }
 
+  // A process that makes one kind of call imports this and the adapter of that call alone.
   writeFileSync(
-    join(dir, "node.js"),
+    join(dir, "call.js"),
     `import { readFileSync } from "node:fs";
 import { ${addon.slice(0, addon.indexOf("("))} } from "./addon.mjs";
-import { lazyEngine, wasmCaller } from "./load.mjs";
+import { lazyCaller, wasmCaller } from "./load.mjs";
 const wasm = () => wasmCaller(readFileSync(new URL("./tsdraft.wasm", import.meta.url)));
-export const engine = lazyEngine(() => ${addon} ?? wasm());
+export const call = lazyCaller(() => ${addon} ?? wasm());
+`,
+  );
+  writeFileSync(
+    join(dir, "node.js"),
+    `import { call } from "./call.js";
+import { createEngine } from "./engine.mjs";
+export const engine = createEngine(call);
 `,
   );
   writeFileSync(
@@ -109,14 +167,33 @@ export const { ${overrides.join(", ")} } = engine;
   const cli = join(stage, "cli/dist");
   writeFileSync(
     join(cli, "read-built-in.js"),
-    `import { engine } from "../../blood/node.js";
+    `import { call } from "../../blood/call.js";
 import { streamRead } from "../../blood/stream-read.mjs";
-export function readDrawingFile(chunks, name, options) {
-  const dwg = /\\.dwg$/i.test(name);
-  return streamRead(dwg ? engine.readDWG : engine.readDXF, chunks, options, dwg);
+// read-child.ts has the file's name as its first argument. Loading the one reader here, before
+// any read, keeps a module that can't load a failed load.
+const dwg = /\\.dwg$/i.test(process.argv[2] ?? "");
+async function reader() {
+  if (!dwg) {
+    const { readDXF } = await import("../../blood/dxf-read.mjs");
+    return (input, options) => readDXF(input, options, call);
+  }
+  const { dwgReader, readParts } = await import("../../blood/read-dwg.mjs");
+  const read = dwgReader(readParts(call));
+  return async (input, options) => (await read(input, options)).read;
 }
+const read = await reader();
+export const readDrawingFile = (chunks, _name, options) => streamRead(read, chunks, options, dwg);
 `,
   );
+  writeFileSync(
+    join(cli, "plot.js"),
+    `import { call } from "../../blood/call.js";
+import { plotAPI } from "../../blood/document.mjs";
+const plots = plotAPI(call);
+export const svgToPDF = (pictures, options = {}) => plots.document(pictures, options);
+`,
+  );
+  importParts(stage, new Set(overrides));
 
   // Keep constants and the original host functions available to each
   // wrapper. Positional parameters include optional arguments left out by

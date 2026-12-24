@@ -1,4 +1,3 @@
-// All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { toDXFR2018 } from "../src/dxf-r2018.ts";
 import { DrawingError } from "../src/lint.ts";
@@ -46,66 +45,6 @@ import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
 import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
-
-export const symbols = [
-  "tsdraft_compress_page",
-  "tsdraft_dxf_r12",
-  "tsdraft_drawing_r12",
-  "tsdraft_model",
-  "tsdraft_lint",
-  "tsdraft_lint_input",
-  "tsdraft_lint_dwg",
-  "tsdraft_object_read",
-  "tsdraft_read_container",
-  "tsdraft_measure",
-  "tsdraft_handles",
-  "tsdraft_quick",
-  "tsdraft_import_dwg_with",
-  "tsdraft_import_dxf_with",
-  "tsdraft_check_read",
-  "tsdraft_import_dwg",
-  "tsdraft_import_dwg_geometry",
-  "tsdraft_import_dxf",
-  "tsdraft_import_dxf_geometry",
-  "tsdraft_dxf_read",
-  "tsdraft_dxf_document",
-  "tsdraft_sha256",
-  "tsdraft_check_edit",
-  "tsdraft_rewrite_dwg",
-  "tsdraft_rewrite_dxf",
-  "tsdraft_rewrite_supported",
-  "tsdraft_raster",
-  "tsdraft_output",
-  "tsdraft_held",
-  "tsdraft_dwg",
-  "tsdraft_standard",
-  "tsdraft_cli_given",
-  "tsdraft_cli_edit_checks",
-  "tsdraft_cli_read_set",
-  "tsdraft_cli_media",
-  "tsdraft_cli_review",
-  "tsdraft_cli_omit",
-  "tsdraft_cli_listed",
-  "tsdraft_cli_frame",
-  "tsdraft_cli_summaries",
-  "tsdraft_cli_docs",
-  "tsdraft_cli_workbook",
-  "tsdraft_cli_fonts",
-  "tsdraft_cli_plan",
-  "tsdraft_brief",
-  "tsdraft_sheet_preview",
-  "tsdraft_png_input",
-  "tsdraft_coverage",
-  "tsdraft_markup",
-  "tsdraft_auxiliary",
-  "tsdraft_cli_options",
-  "tsdraft_protocol",
-  "tsdraft_edit_audit",
-  "tsdraft_schedule",
-  "tsdraft_plot",
-  "tsdraft_deflate",
-  "tsdraft_pdf",
-];
 
 // The public calls that run in Blood. Each does a lot of work at once. The rest
 // are quicker in TypeScript, mostly because they finish sooner than a request
@@ -292,12 +231,4 @@ export function createAdapters(call) {
   registerAuditEditors(engine.dxfEditor, engine.dwgEditor);
 
   return engine;
-}
-
-export function result(symbol, output, written, optional) {
-  if (written === 0 && optional) return undefined;
-
-  if (!written || written > output.length) throw new RangeError("Blood refused " + symbol);
-
-  return output.slice(0, written);
 }

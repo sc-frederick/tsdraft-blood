@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { addonEngine } from "./addon.mjs";
-import { symbols } from "./engine.mjs";
+import { symbols } from "./calls.mjs";
 
 const here = import.meta.dirname;
 const dist = join(here, "dist");

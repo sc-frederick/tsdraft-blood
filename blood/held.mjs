@@ -1,6 +1,6 @@
 // Lets Blood keep what it found about the last large drawing. Every job still sends the drawing as it
 // is now, and Blood uses the findings only for exactly the same bytes, so a change can't be missed.
-import { origins } from "./dwg-snapshot.mjs";
+import { origins } from "./origins.mjs";
 
 // The numbers of the jobs in held.blood.
 const jobs = new Map([

@@ -2,7 +2,7 @@
 // The incremental DXF reader handles its own bounded import and fallback.
 // Only DWG needs a random-access buffer. A third-party reader gets stdin itself.
 import { isBoolean, isFunction, isPlainRecord } from "../src/guards.ts";
-import { isProxy } from "./dwg-snapshot.mjs";
+import { isProxy } from "./proxy.mjs";
 
 // Match readObject's byte ceilings. Bound the number of views as well,
 // including when the input yields empty or very small pieces.
