@@ -140,6 +140,8 @@ A write over its own source is refused in the words of `cli/src/write.ts`:
 `shows` names the package version, 0.9.1, as npm's recorded run does. It said 0.1.0:
 
 - `cli-shows` 0 1 2 3 4 5 6 7 8 9 10 12 13 15 16 32
+- `mcp-native` 3 5
+- `reader-host` 0
 
 The report has its keys in another order. The values are the ones saved before, compared as JSON:
 
