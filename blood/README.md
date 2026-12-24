@@ -55,6 +55,25 @@ for native. Direct internal imports keep using the reference implementation.
 node --import ./blood/reference-tests.mjs --test --test-reporter=./scripts/test-reporter.ts test/*.test.ts
 ```
 
+### Fallbacks to TypeScript
+
+Lint, DXF, DWG, PDF and SVG belong to Blood, but some inputs still go to the
+TypeScript version. [fallbacks.txt](fallbacks.txt) lists them, one line for each
+public call and the function in `src/` it reaches. CI runs the library tests on
+Wasm through [fallbacks.mjs](fallbacks.mjs), prints the list and fails if a line
+is missing from the file. Builders, small calls and the helpers that pack a
+drawing run in TypeScript on purpose, so they are not listed.
+
+When a fallback is gone, CI prints the command that drops its line. It
+downloads the result from that run, so it needs no local build:
+
+```sh
+node blood/fallbacks.mjs lower <run id>
+```
+
+To count here instead, build Wasm and run `pnpm build:lib`, then run
+`node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.
+
 ## Author a drawing in Blood
 
 The [builder](builder.blood) writes the same format-0 JSON that `fromJSON`
@@ -629,8 +648,8 @@ offline in a temporary directory, runs API and CLI examples, checks the types
 and browser entry point and traces calls to the selected engine. Use
 `node blood/pack.mjs` or `node blood/pack.mjs --native` to pack only.
 
-- `tsdraft-0.9.1-blood.tgz` uses Wasm in Node.
-- `tsdraft-0.9.1-blood.native.tgz` includes Wasm, a Node-API addon and
+- `tsdraft-0.9.2-blood.tgz` uses Wasm in Node.
+- `tsdraft-0.9.2-blood.native.tgz` includes Wasm, a Node-API addon and
   the standalone `tsdraft-blood` command for the builder's Linux architecture.
   The [build](build-addon.mjs) supports
   x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
@@ -638,7 +657,7 @@ and browser entry point and traces calls to the selected engine. Use
   We tested the Linux x64 archive on Node 22, 24 and 26. The addon can depend on
   the builder's glibc version. There is no consumer install script.
 
-Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.1-blood.native.tgz`.
+Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.2-blood.native.tgz`.
 The package name remains `tsdraft`. Node tries the addon included in a native
 archive first and uses Wasm if the platform or runtime cannot load it.
 `TSDRAFT_BACKEND=wasm` selects Wasm. `TSDRAFT_BACKEND=native` on a native

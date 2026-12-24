@@ -13,6 +13,7 @@ import {
   readDWG,
   readDXF,
   readPicture,
+  statementPlace,
   svgToPDF,
   toDWG,
   toDXF,
@@ -56,6 +57,88 @@ test("DXF and DWG preserve every paper, including both orientations of the same 
     assert.equal(toSVG(dxf, { layout }), drawn, `DXF ${layout}`);
     assert.equal(toSVG(dwg, { layout }), drawn, `DWG ${layout}`);
   }
+});
+
+for (const [units, per, paperUnits, plotScale] of [
+  ["in", 1, 1, 25.4],
+  ["mm", 25.4, 0, 1 / 25.4],
+] as const) {
+  test(`a layout (${units}) plots lines and a clipped viewport at scale ${plotScale}`, async () => {
+    const d = createDrawing({ units });
+    d.line([-per, 0], [per / 2, 0]);
+    d.layout("Plan", { paper: units === "in" ? "ANSI B" : "A3" }, (s) => {
+      s.viewport([14 * per, 2 * per], 4 * per, 4 * per, { center: [0, 0], ratio: 1 });
+      d.line([per, per], [16 * per, per], { lineweight: 0.5 });
+    });
+    const source = await readDXF(toDXF(d.build()), { geometry: true });
+
+    const layout = {
+      ...source.layouts[0]!,
+      media: "CUSTOM",
+      paperSize: [431.8, 279.4] as const,
+      plotRotation: 0,
+      paperUnits,
+      plotScale,
+    };
+
+    const file = { ...source, layouts: [layout] };
+    const svg = toSVG(file, { layout: "Plan" });
+    const pdf = Buffer.from(svgToPDF([svg])).toString("latin1");
+
+    const k = paperUnits === 1 ? 25.4 : 1;
+    const scale = Number(svg.match(/<g transform="scale\(([^ ]+)/)?.[1]);
+    const line = svg.match(/<line x1="([^"]+)" y1="[^"]+" x2="([^"]+)"[^>]*stroke-width="([^"]+)"/);
+
+    assert.ok(line);
+    assert.ok(Math.abs((Number(line[2]) - Number(line[1])) * scale - 15 * k) < 1e-6);
+    assert.ok(Math.abs(Number(line[3]) * scale * (25.4 / k) - 0.5) < 1e-6);
+    assert.match(pdf, /\/MediaBox \[0 0 1224 792\]/);
+    assert.ok(pdf.includes("72 72 m\n1152 72 l"), "15 in layout line");
+    assert.ok(pdf.includes("1080 288 m\n1188 288 l"), "model line through the viewport");
+    assert.ok(
+      pdf.includes("1008 144 m\n1224 144 l\n1224 432 l\n1008 432 l"),
+      "clip at the right edge",
+    );
+    assert.ok(pdf.includes("1.417 w"), "0.5 mm pen");
+
+    const cropped = toSVG(file, { layout: "Plan", view: [15 * per, 3 * per, 16 * per, 5 * per] });
+
+    assert.ok(
+      cropped.includes(
+        `<clipPath id="tsdraft-viewport-0"><rect x="${15 * per}" y="${per === 1 ? 3 : 76.2}" width="${per}" height="${2 * per}"`,
+      ),
+    );
+  });
+}
+
+test("an imported sheet plots dashes and crops a statement box in layout units", async () => {
+  const d = createDrawing({ units: "in" });
+  d.line([-2, 0], [2, 0], { linetype: "HIDDEN" });
+  d.layout("Plan", { paper: "ANSI B" }, (s) => {
+    s.viewport([2, 2], 4, 4, { center: [0, 0], ratio: 2 });
+    d.line([3, 1], [5, 1], { linetype: "HIDDEN" });
+    d.rect([3, 3], 2, 2);
+  });
+  const source = await readDXF(toDXF(d.build()), { geometry: true });
+
+  const layout = { ...source.layouts[0]!, paperUnits: 1, plotScale: 25.4 };
+  const file = { ...source, layouts: [layout] };
+  const svg = toSVG(file, { layout: "Plan" });
+  const pdf = Buffer.from(svgToPDF([svg])).toString("latin1");
+
+  // Interior dashes measure 1/4 inch (18 points) on paper in both spaces.
+  assert.ok(svg.includes("M 3.3125 1 L 3.5625 1"));
+  assert.ok(svg.includes("M 0.125 0 L 0.625 0"));
+  assert.ok(pdf.includes("238.5 72 m\n256.5 72 l"));
+  assert.ok(pdf.includes("238.5 288 m\n256.5 288 l"));
+
+  const handles = [layout.entities![1]!.handle!];
+  const [place] = statementPlace(file, { kind: "erase", handles }).layouts;
+  assert.deepEqual(place?.box, [3, 3, 5, 5]);
+
+  const crop = toSVG(file, { layout: "Plan", view: place!.box, margin: 0.25 });
+  assert.ok(crop.includes('viewBox="69.85 -133.35 63.5 63.5"'));
+  assert.ok(crop.includes('<rect x="2.75" y="2.75" width="2.5" height="2.5"'));
 });
 
 test("a layout turned on a medium that PAPERS holds unturned is read at its turned size", async () => {

@@ -1,4 +1,5 @@
 // Prepare the command's SVG for resvg without loading a font or drawing pixels.
+import { sheetPlotScale } from "./framed.ts";
 import type { PngRequest } from "./png-child.ts";
 
 const FOREGROUND = "#f2f2f3";
@@ -21,7 +22,7 @@ export function pngInput(
   // A layout's lines are as wide as their lineweights on the paper. They are kept, and all
   // widened alike only where the default pen would come out under a pixel wide.
   const toUnits = / data-layout="/.test(svg)
-    ? Math.max(1, 1 / (base * (fitted / w)))
+    ? Math.max(1, 1 / (base * sheetPlotScale(svg) * (fitted / w)))
     : Math.max(1, fitted / 1200) / (fitted / w) / base;
 
   // `toSVG` gives each text the height of its capitals, and sizes it for the font it names.

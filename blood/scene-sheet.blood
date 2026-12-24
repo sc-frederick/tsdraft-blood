@@ -4,10 +4,22 @@ priv fn scene_rect(x: f64, y: f64, width: f64, height: f64) -> str fails { Drawi
     "x=\"${coordinate(x)?}\" y=\"${coordinate(y)?}\" width=\"${coordinate(width)?}\" height=\"${coordinate(height)?}\""
 }
 
+/// The paper of a read layout, with the plot scale of its page setup.
+priv fn scene_read_paper(layout: std.json.DocNode, given: CadPaper) -> CadPaper {
+    let paper = if layout.get("_media").is_some() {
+        CadPaper { media: cad_str(layout,"_media"),width: cad_num(layout,"_w"),
+            height: cad_num(layout,"_h"),inches: cad_bool(layout,"_in"),rotated: cad_bool(layout,"_turn") }
+    } else { given.clone() }
+    let plot = cad_num(layout,"_plot",1.0)
+    paper.plot = if plot > 0.0 && plot.is_finite() && (25.4/plot).is_finite() { plot } else { 1.0 }
+    paper
+}
+
 priv fn scene_view(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: std.json.DocNode, library: [Scene],
     sheet: CadSheet, v: std.json.DocNode, index: u64, unit: f64, base: f64,
     picture: GeoBox, transparency: bool) fails { DrawingError } {
     let paper = sheet.paper
+    let edge = cad_layout_edge(paper)
     let corner = cad_rounded(cad_point(v, "corner"))
     let w = cad_round(cad_num(v,"width"))
     let h = cad_round(cad_num(v,"height"))
@@ -35,8 +47,8 @@ priv fn scene_view(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: 
     if twist != 0.0 { place.push(" rotate(${coordinate(twist)?})") }
     let x0 = cad_round(left.max(0.0).max(picture.low.x))
     let y0 = cad_round(bottom.max(0.0).max(picture.low.y))
-    let x1 = cad_round((left+w).min(paper.width).min(picture.high.x))
-    let y1 = cad_round((bottom+h).min(paper.height).min(picture.high.y))
+    let x1 = cad_round((left+w).min(edge.x).min(picture.high.x))
+    let y1 = cad_round((bottom+h).min(edge.y).min(picture.high.y))
     let id = scene_id(v)
     let viewport = "data-viewport=\"$index\"$id"
     let before = pass.count
@@ -55,7 +67,7 @@ priv fn scene_view(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: 
         open.push("\n      <g transform=\"$place\" stroke-width=\"${scene_precise(base*unit/scale)}\">")
         pass.body.push_str(open)
         pass.first = pass.body.len()
-        let look = SceneLook { table: sheet.plot.clone(), unit, scale, dash: cad_num(root,"linetypeScale",1.0)/(if s.reading && cad_bool(root,"_modelDashes") { 1.0 } else { scale }),
+        let look = SceneLook { table: sheet.plot.clone(), unit, chord: scene_chord(paper), scale, dash: cad_num(root,"linetypeScale",1.0)/(if s.reading && cad_bool(root,"_modelDashes") { 1.0 } else { scale }),
             origin, view: true, transparency, reach: 211.0*unit/scale, up: GeoPoint { x: d.y, y: d.x }, indent: "        ",
             points: scene_points_of(root,h/scale) }
         for px in [x0,x1] {
@@ -92,12 +104,20 @@ priv fn scene_view(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs: 
         let ink = scene_ink(SceneLook { table: sheet.plot.clone() },layer.color)
         let fixed = sheet.plot == "DWF Virtual Pens.ctb"
         let thin = if fixed { "" } else { " data-thinnest=\"\"" }
-        let width = coordinate((if fixed { 25.4 } else { 5.0 })*unit)?
+        let width = scene_page_pen((if fixed { 25.4 } else { 5.0 })*unit,paper.plot)?
         let coords = scene_rect(left,bottom,w,h)?
         let border = "\n    <rect $coords stroke=\"$ink\" stroke-width=\"$width\"$thin data-layer=\"${scene_xml(layer.name)}\" data-viewport-border=\"$index\"$id/>"
         if pass.read.collect { pass.read.pieces.push(std.json.encode(border)) }
         scene_push(mut pass,border)?
     }
+}
+
+// The longest piece an arc is measured in, a 1200th of an inch on the page.
+priv fn scene_chord(paper: CadPaper) -> f64 { (if paper.inches { 1.0 } else { 25.4 })/1200.0/paper.plot }
+
+// A pen on a scaled page needs more figures than a coordinate has.
+priv fn scene_page_pen(width: f64, plot: f64) -> str fails { DrawingError } {
+    if plot == 1.0 { coordinate(width)? } else { scene_precise(width) }
 }
 
 priv fn scene_links(mut pass: ScenePass, layout: std.json.DocNode, paper: CadPaper) fails { DrawingError } {
@@ -150,11 +170,11 @@ priv fn scene_sheet(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs:
         if author_record_key("layouts",actual) != key { continue }
         let sheet = original.clone()
         let custom = s.reading && layout.get("_media").is_some()
-        if custom {
-            sheet.paper = CadPaper { media: cad_str(layout,"_media"),width: cad_num(layout,"_w"),
-                height: cad_num(layout,"_h"),inches: cad_bool(layout,"_in"),rotated: cad_bool(layout,"_turn") }
-        }
-        let unit = if sheet.paper.inches { 1.0/2540.0 } else { 0.01 }
+        if s.reading { sheet.paper = scene_read_paper(layout,sheet.paper) }
+        // The page stays in physical units. The outer group maps the layout to the
+        // page, so pens and viewport clips are measured in layout units first.
+        let plot = sheet.paper.plot
+        let unit = (if sheet.paper.inches { 1.0/2540.0 } else { 0.01 })/plot
         let base = if sheet.plot == "DWF Virtual Pens.ctb" { 25.4 } else { 25.0 }
         let w = coordinate(sheet.paper.width)?
         let h = coordinate(sheet.paper.height)?
@@ -162,19 +182,24 @@ priv fn scene_sheet(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs:
         let units = if sheet.paper.inches { "in" } else { "mm" }
         let turn = if sheet.paper.rotated { "1" } else { "0" }
         let medium = if custom { " data-paper-units=\"$units\" data-medium-rotation=\"$turn\"" } else { "" }
-        let window = options.view ?? GeoBox { low: GeoPoint { x: 0.0,y: 0.0 }, high: GeoPoint { x: sheet.paper.width,y: sheet.paper.height } }
-        let pad = options.margin ?? 0.0
+        // A crop can come from a warning, in layout coordinates.
+        let window = if options.view is .Some(v) {
+            GeoBox { low: GeoPoint { x: v.low.x*plot,y: v.low.y*plot }, high: GeoPoint { x: v.high.x*plot,y: v.high.y*plot } }
+        } else { GeoBox { low: GeoPoint { x: 0.0,y: 0.0 }, high: GeoPoint { x: sheet.paper.width,y: sheet.paper.height } } }
+        let pad = (options.margin ?? 0.0)*plot
         let x = cad_round(window.low.x-pad)
         let y = cad_round(-window.high.y-pad)
         let width = cad_round(window.high.x-window.low.x+pad*2.0)
         let height = cad_round(window.high.y-window.low.y+pad*2.0)
-        let picture = GeoBox { low: GeoPoint { x,y: -(y+height) }, high: GeoPoint { x: x+width,y: -y } }
+        let picture = GeoBox { low: GeoPoint { x: x/plot,y: -(y+height)/plot }, high: GeoPoint { x: (x+width)/plot,y: -y/plot } }
         let frame = "${model_number(x)} ${model_number(y)} ${model_number(width)} ${model_number(height)}"
+        // A workbook crop needs the same conversion from layout to page coordinates.
+        let scaled = if plot == 1.0 { "" } else { " data-plot-scale=\"${scene_precise(plot)}\"" }
         // Start with the sheet as it is without definitions, which few have.
-        let opening = "<svg xmlns=\"http://www.w3.org/2000/svg\" data-picture=\"3\" viewBox=\"$frame\" data-layout=\"${scene_xml(actual)}\" data-paper=\"$paper\"$medium>"
+        let opening = "<svg xmlns=\"http://www.w3.org/2000/svg\" data-picture=\"3\" viewBox=\"$frame\" data-layout=\"${scene_xml(actual)}\" data-paper=\"$paper\"$medium$scaled>"
         let head = opening.len()
         opening.push("\n  <rect x=\"0\" y=\"-$h\" width=\"$w\" height=\"$h\" fill=\"#ffffff\" data-paper-sheet=\"\"/>")
-        opening.push("\n  <g transform=\"scale(1 -1)\" fill=\"none\" stroke-width=\"${coordinate(base*unit)?}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">")
+        opening.push("\n  <g transform=\"scale(${scene_precise(plot)} ${scene_precise(-plot)})\" fill=\"none\" stroke-width=\"${scene_page_pen(base*unit,plot)?}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">")
         pass.body.push_str(opening)
         pass.first = opening.len()
         let views = cad_field(layout,"viewports")
@@ -184,7 +209,7 @@ priv fn scene_sheet(mut pass: ScenePass, root: std.json.DocNode, s: Scene, refs:
             scene_view(mut pass,root,s,refs,library,sheet,v,i,unit,base,picture,options.transparency)?
             i += 1
         }
-        let look = SceneLook { table: sheet.plot.clone(), unit, transparency: options.transparency, points: scene_points_of(root,sheet.paper.height), dash: cad_num(root,"linetypeScale",1.0) }
+        let look = SceneLook { table: sheet.plot.clone(), unit, chord: scene_chord(sheet.paper), transparency: options.transparency, points: scene_points_of(root,cad_layout_edge(sheet.paper).y), dash: cad_num(root,"linetypeScale",1.0) }
         let box = cad_empty()
         scene_entities(mut pass,root,layout,s,root,s,refs,library,look,ScenePlace { owner: sheet.record.clone() },mut box)?
         scene_links(mut pass,layout,sheet.paper)?

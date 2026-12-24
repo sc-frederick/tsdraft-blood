@@ -37,6 +37,7 @@ For other agents, connect `npx tsdraft mcp` and read [the guide for agents](docs
 
 [![npm](https://img.shields.io/npm/v/tsdraft?color=1aafc8)](https://www.npmjs.com/package/tsdraft)
 [![License](https://img.shields.io/npm/l/tsdraft?color=1aafc8)](LICENSE)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-1aafc8)](https://deepwiki.com/Surfside-Software/tsdraft)
 
 <a href="https://github.com/Surfside-Software/tsdraft/tree/main/examples">
   <picture>

@@ -1,6 +1,11 @@
 // The frame the command gives a model-space picture, which `tsdraft/png` gives it too, and the
 // size its PNG is drawn at.
 
+/** Physical page units for each layout unit in a sheet SVG. */
+export function sheetPlotScale(svg: string): number {
+  return Number(/^<svg [^>]* data-plot-scale="([^"]+)"/.exec(svg)?.[1] ?? 1);
+}
+
 /** The most pixels one PNG may have: 16 million, 64 MB while it is drawn. */
 export const MAX_PIXELS = 16_000_000;
 
