@@ -95,10 +95,9 @@ These differ by design, and the replay allows for them:
 | Difference | Why |
 | --- | --- |
 | A linetype or text style written whole in another call's options | Blood defines it first, by name, in a call of its own |
-| A layer call with an option says `off`, `frozen`, `locked` and `plot` too | [Below](#options-written-at-their-defaults) |
 | Unknown options and wrong types have no refusal | The compiler refuses them, at their line |
 | Nothing is drawn after a refused call | The first refusal ends the drawing. TypeScript can catch one and go on |
-| A view of another drawing is told by the line that started that drawing | TypeScript compares objects. Two drawings started by one line, as in a loop, are not told apart |
+| A view of another drawing is told by the line that started that drawing, its id, its scale and its units | TypeScript compares objects. Two drawings started by one line, as in a loop, take each other's view only where it is the same view, and it then draws the same |
 | `lint` runs before a drawing is plotted, drawn or inspected | A drawing with an error is refused with that error, where TypeScript's functions drew it |
 | A picture of many inserts of long splines is refused, where TypeScript draws it | Each insert of a spline counts by the spline's length. 3,000 inserts of a block of 40 dashed splines, each through 2,000 points, are refused in under 4 seconds with the insert it stopped at and what to do: `Draw a part of it with view, or insert the block fewer times`. TypeScript writes 324 MB |
 
@@ -106,8 +105,8 @@ These differ by design, and the replay allows for them:
 
 In TypeScript an option that is left out is `undefined`, so `off: false` is told from no `off`. In Blood both give the
 callee `false`: an options struct holds only values, its fields' defaults must be constants, `Option<bool>` takes no plain
-`false`, and there are no trait objects. A parameter's own default can differ from its struct's, which tells a call without
-options from one with any, and no more.
+`false`, and there are no trait objects. A field of a generic type could tell them apart, but then the compiler can't infer
+the type of a call without options, such as `d.on("WALL") { d => ... }`.
 
 So each option whose default is a value that somebody could write was checked: 84 names in 184 places, in every options
 struct of `builder*.blood`. TypeScript drew each twice, with the value written and with the option left out, and the two
@@ -119,7 +118,12 @@ Fixed, since writing the value should do something else:
 | Option | Written | Before | Now |
 | --- | --- | --- | --- |
 | `centered` of a gradient | `false` | Ignored | Moves the gradient, as in TypeScript. The default is true |
-| `off`, `frozen`, `locked`, `plot` of a layer | `false`, or `true` for `plot` | Ignored without `reset: true` | Works, and `reset` is gone. See below |
+| `off`, `frozen`, `locked`, `plot` of a layer | `false`, or `true` for `plot` | Ignored without `reset: true` | `off: .Some(false)` and so on. One left out stays as it was. A plain `true` or `false` doesn't compile, and `reset` is gone |
+| `plot` of a standard's layer | `true` | Drawn as the standard says | Refused in TypeScript's words |
+| `color` of a layer | `BY_LAYER` | Kept the layer's color | Refused in TypeScript's words |
+| `row_heights` | `0.0` for a row | As tall as its text | Refused in TypeScript's words. `FIT_HEIGHT` is TypeScript's `null` |
+| `color`, `transparency` | `-1`, `-2` | Taken for `BY_LAYER` and `BY_BLOCK` | Refused in TypeScript's words. The constants are numbers nobody writes |
+| `lineweight` | `-1.0`, `-2.0`, `-3.0` | Taken for the layer's, the insert's and the app's default | Refused in TypeScript's words |
 | `frame` of a leader | `false` | Ignored, so a style's frame stayed | `frame: "on"` or `"off"`. `true` and `false` don't compile, and `no_frame` is gone |
 | `mask` of a leader | `false` | Ignored | The same drawing as without it, so `no_mask` is gone |
 | `bulges` of `polyline`, `hatch` and `outline`, `widths` | `[]` | Ignored | Refused in TypeScript's words |
@@ -132,19 +136,15 @@ Fixed, since writing the value should do something else:
 | `discipline` of `standard.drawing` | `""` | Ignored | Refused in TypeScript's words |
 | `ratio` of `draw_callouts` | `0.0` | Took the edit's ratio | Refused in TypeScript's words |
 
-A layer call can't say which of its options were written, so a call with any option says all four states. `d.on("A",
-color: 4)` on a layer that is off switches it on, where TypeScript leaves it off. Write `d.on("A", color: 4, off: true)` to
-keep it. A call without options changes nothing, as in TypeScript. An edit refuses such a call on a layer of the file
-that is off, as it refuses any change to one.
+A layer call changes only what it gives, as in TypeScript. [builder-layers_tests.blood](builder-layers_tests.blood) makes
+each of the 81 first calls that give or leave out the four states with each of the 81 second calls, and the DXF is
+TypeScript's, byte for byte. It does the same under a standard, for layer `0`, in R12 and for the layers of an edited file.
 
-Still different, and Blood can't tell:
+Still different. None of these changes a drawing:
 
 | Option | Written | What happens |
 | --- | --- | --- |
-| `crossed` with a named `pattern` | `false` | Drawn. TypeScript refuses `crossed` with a name, whatever its value |
-| `plot` of a standard's layer | `true` | Drawn as the standard says. TypeScript refuses `plot` there |
-| `color` of a layer | `BY_LAYER` | Keeps the layer's color. TypeScript refuses `"ByLayer"` there |
-| `row_heights` | `0.0` for a row | As tall as its text, which is TypeScript's `null`. TypeScript refuses 0 |
+| `crossed` with a named `pattern` | `false` | Drawn without a second set of lines, as it says. TypeScript refuses `crossed` with a name, whatever its value. `crossed: true` is refused in both |
 | `centered`, `crossed`, `point_circle`, `point_square`, `mask` of a leader, `attributes` of `leader_block`, `dashes` | Their defaults | The same drawing, DXF and picture. TypeScript's JSON also holds the field |
 
 The same drawing in TypeScript, given or left out, so nothing to fix:

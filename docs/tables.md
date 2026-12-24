@@ -84,7 +84,7 @@ Override them separately in `title`, `header` or `data`, each a `CellStyle { ...
 | `cells`         | Data rows of [cells](#fill-a-cell-or-span), below any `rows`.                    |
 | `title_height`  | The least height of the title row.                                               |
 | `header_height` | The least height of the header row.                                              |
-| `row_heights`   | The least height of each data row, or 0.0 for as tall as its cells need.         |
+| `row_heights`   | The least height of each data row, or `FIT_HEIGHT` for what its cells need.      |
 
 ### Fill a cell or span
 
