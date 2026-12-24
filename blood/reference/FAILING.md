@@ -11,8 +11,3 @@ Both refuse, in other words, for track 3:
 
 - `rewrite-scope` 31: an edit erases a record the read leaves out
 - `rewrite-scope` 36 95: an area that is not two corners
-
-Blood refuses a value that is not a drawing without saying why. TypeScript lists the problems. For
-track 4, with the other checks of a drawing:
-
-- `write-dwg` 35 36 38: "Native DWG cannot check all of this drawing"

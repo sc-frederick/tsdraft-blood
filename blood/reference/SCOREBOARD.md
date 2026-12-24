@@ -26,9 +26,9 @@ with them. CI doesn't run them, since they need Node and the adapters.
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,864 |
+| Match the saved output                       | 4,867 |
 | Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 277 |
-| Fail, listed in [FAILING.md](FAILING.md)     | 7     |
+| Fail, listed in [FAILING.md](FAILING.md)     | 4     |
 | All                                          | 5,148 |
 
 ### Calls Blood declined
