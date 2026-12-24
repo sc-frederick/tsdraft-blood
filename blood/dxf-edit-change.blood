@@ -1,0 +1,397 @@
+// A change of one DXF record: the values of the groups that hold a text's
+// value, its height and first point, an entity's pen, a layer's state and a
+// viewport's view written again, a group the record lacks added where the
+// leading CAD app writes it, and every other byte copied.
+// src/edit/dxf-change.ts is the reference.
+namespace tsdraft
+
+// The subclass each of the record's own groups is in, `embedded` past a group 101.
+priv fn xe_classes(groups: Vec<XeGroup>) -> Vec<str> {
+    let out: Vec<str> = []
+    let subclass = ""
+    for g in groups {
+        if g.own && g.code == 100 { subclass = g.text.trim() } else if g.own && g.code == 101 { subclass = "embedded" }
+        out.push(subclass.clone())
+    }
+    out
+}
+
+// The codes whose integers the leading CAD app writes six wide.
+priv fn xe_short(c: i64) -> bool { (c >= 60 && c <= 79) || (c >= 170 && c <= 179) || (c >= 270 && c <= 289) || (c >= 370 && c <= 389) }
+
+// A group's lines as the record writes a number.
+priv fn xe_numbered(code: i64, x: f64, eol: str) -> str {
+    let text = if x == x.trunc() && x.is_finite() { xe_pad(model_number(x),if xe_short(code) { 6 } else { 9 }) } else { xe_shortest(x) }
+    xe_pair(code,text,eol)
+}
+
+// What a group is set to: a text, a number, or left out.
+priv enum XeNew { Out, Text(str), Number(f64) }
+
+pub struct XeOrder { code: i64, value: XeNew }
+
+// Sets groups of one subclass in the order the leading CAD app writes them: a
+// group the record holds is written again, and a missing one added after the
+// last group of the order before it, or after `start`.
+priv fn xe_ordered(groups: Vec<XeGroup>, subclass: str, order: [i64], values: Vec<XeOrder>, start: u64, mut out: Vec<XeSplice>) fails { DrawingError } {
+    let held: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    let classes = xe_classes(groups)
+    for i in 0..groups.len() {
+        if groups[i].own && classes[i] == subclass && xe_among(order,groups[i].code) && !held.contains(groups[i].code) { held.insert(groups[i].code,i) }
+    }
+    let eol = xe_eol(groups)
+    for v in values {
+        let at = start
+        for c in order {
+            if c == v.code { break }
+            if held.get_cloned(c) is .Some(i) { at = i }
+        }
+        let own = held.get_cloned(v.code) ?? XE_NONE
+        match v.value {
+            .Out => { if own != XE_NONE { out.push(xe_out(groups[own])) } }
+            .Text(text) => {
+                if own != XE_NONE { out.push(XeSplice { from:groups[own].value,to:groups[own].stop,text:text.clone() }) }
+                else { out.push(xe_add(groups[at].end,xe_pair(v.code,text,eol))) }
+            }
+            .Number(x) => {
+                if own != XE_NONE { xe_set(mut out,groups[own],x)? }
+                else { out.push(xe_add(groups[at].end,xe_numbered(v.code,x,eol))) }
+            }
+        }
+    }
+}
+
+// The color index a true color is drawn as where only an index is held.
+priv fn xe_matched(rgb: f64) -> f64 fails { DrawingError } {
+    let v = rgb.to_u64()
+    let (index,_) = cad_channels([((v >> 16) & 255).to_f64(),((v >> 8) & 255).to_f64(),(v & 255).to_f64()])?
+    index.to_f64()
+}
+
+// The groups of an entity's pen a change sets.
+priv fn xe_pen(c: std.json.DocNode, r: std.json.DocNode, x: LeIndex) -> Vec<XeOrder> fails { DrawingError } {
+    let out: Vec<XeOrder> = []
+    if c.get("layer").is_some() { out.push(XeOrder { code:8,value:.Text(pv_named(r,x,"layers",cad_str(c,"layer"))?) }) }
+    if c.get("trueColor").is_some() {
+        let rgb = cad_num(c,"trueColor")
+        out.push(XeOrder { code:62,value:.Number(xe_matched(rgb)?) })
+        out.push(XeOrder { code:420,value:.Number(rgb) })
+        out.push(XeOrder { code:430,value:.Out })
+    } else if c.get("color").is_some() {
+        let index = cad_num(c,"color")
+        out.push(XeOrder { code:62,value:if index == 256.0 { .Out } else { .Number(index) } })
+        out.push(XeOrder { code:420,value:.Out })
+        out.push(XeOrder { code:430,value:.Out })
+    }
+    if c.get("linetype").is_some() {
+        let name = pv_named(r,x,"linetypes",cad_str(c,"linetype"))?
+        out.push(XeOrder { code:6,value:if name == "ByLayer" { .Out } else { .Text(name) } })
+    }
+    if c.get("lineweight") is .Some(w) {
+        let word = w.as_str() ?? ""
+        out.push(XeOrder { code:370,value:if word == "ByLayer" { .Out } else if word == "ByBlock" { .Number(-2.0) }
+            else if word == "Default" { .Number(-3.0) } else { .Number(w.as_f64() ?? -3.0) } })
+    }
+    if c.get("linetypeScale").is_some() {
+        let scale = cad_num(c,"linetypeScale")
+        out.push(XeOrder { code:48,value:if scale == 1.0 { .Out } else { .Number(scale) } })
+    }
+    out
+}
+
+priv fn xe_pen_set(groups: Vec<XeGroup>, pen: Vec<XeOrder>) -> XeMade fails { DrawingError } {
+    if pen.is_empty() { return XeMade {} }
+    let start = for i in 0..groups.len() { if groups[i].own && groups[i].code == 100 && groups[i].text.trim() == "AcDbEntity" { break i } } else { XE_NONE }
+    if start == XE_NONE { return xe_no("the record holds no AcDbEntity subclass") }
+    let out: Vec<XeSplice> = []
+    xe_ordered(groups,"AcDbEntity",[8,6,62,420,430,440,48,370],pen,start,mut out)?
+    XeMade { list:move out }
+}
+
+// A control character as a DXF holds it: a caret and the character 64 past it.
+priv fn xe_controls(value: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..value.len() {
+        if value.byte(i) >= 32 { continue }
+        out.push(value[from..i])
+        out.push("^")
+        out.push_scalar((value.byte(i)+64).to_u32())
+        from = i+1
+    }
+    if from == 0 { return value.clone() }
+    out.push(value[from..value.len()])
+    out
+}
+
+// A paragraph's value cut into the groups 3 and a last 1 a DXF holds a long
+// text in, 250 characters each. A pair of surrogates is never cut, nor a caret
+// from what it escapes.
+priv fn xe_chunks(value: str, eol: str) -> str {
+    let text = xe_controls(cad_escape(value))
+    let out = ""
+    let left = lint_units16(text)
+    let at: u64 = 0
+    while left > 250 {
+        let i = at
+        let units: u64 = 0
+        while true {
+            let b = text.byte(i)
+            let size: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let wide: u64 = if size == 4 { 2 } else { 1 }
+            if units+wide > 250 || (units+wide == 250 && b == '^') { break }
+            units += wide
+            i += size
+            if units == 250 { break }
+        }
+        out.push(xe_pair(3,text[at..i],eol))
+        left -= units
+        at = i
+    }
+    out.push(xe_pair(1,text[at..text.len()],eol))
+    out
+}
+
+// What a change writes of a text, in the subclass that holds it: its value, its
+// height, its first point and width factor, and a paragraph's width.
+priv fn xe_text_set(groups: Vec<XeGroup>, place: str, was: std.json.DocNode, now: std.json.DocNode, valued: bool, widened: bool) -> XeMade fails { DrawingError } {
+    let classes = xe_classes(groups)
+    let eol = xe_eol(groups)
+    let out: Vec<XeSplice> = []
+    let held: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    let parts: Vec<u64> = []
+    for i in 0..groups.len() {
+        if !groups[i].own || classes[i] != place { continue }
+        if !held.contains(groups[i].code) { held.insert(groups[i].code,i) }
+        if groups[i].code == 1 || groups[i].code == 3 { parts.push(i) }
+    }
+    if valued && now.get("value").is_some() {
+        if parts.is_empty() { return xe_no("the record holds no value in its $place") }
+        let value = cad_str(now,"value")
+        let text = if place == "AcDbText" { xe_pair(1,xe_controls(cad_escape(value,true)),eol) } else { xe_chunks(value,eol) }
+        for k in 0..parts.len() {
+            let g = groups[parts[k]]
+            out.push(XeSplice { from:g.start,to:g.end,text:if k == 0 { text.clone() } else { "" } })
+        }
+    }
+    if now.get("height").is_some() && was.get("height").is_some() && cad_num(now,"height") != cad_num(was,"height") {
+        let i = held.get_cloned(40) ?? return xe_no("the record holds no height in its $place")
+        xe_set(mut out,groups[i],cad_num(now,"height"))?
+    }
+    if now.get("stored").is_some() && was.get("stored").is_some() {
+        let a = cad_point(was,"stored")
+        let b = cad_point(now,"stored")
+        if a.x != b.x || a.y != b.y {
+            let i = held.get_cloned(10) ?? return xe_no("the record holds no first point")
+            let j = held.get_cloned(20) ?? return xe_no("the record holds no first point")
+            xe_change(mut out,groups[i],b.x)?
+            xe_change(mut out,groups[j],b.y)?
+        }
+        let factor = cad_num(now,"widthFactor",1.0)
+        if factor != cad_num(was,"widthFactor",1.0) {
+            if held.get_cloned(41) is .Some(i) { xe_set(mut out,groups[i],factor)? }
+            else if factor != 1.0 { if held.get_cloned(1) is .Some(i) { out.push(xe_add(groups[i].end,xe_numbered(41,factor,eol))) } }
+        }
+    }
+    if widened && now.get("width").is_some() {
+        let i = held.get_cloned(41) ?? return xe_no("the record holds no width")
+        xe_set(mut out,groups[i],cad_num(now,"width"))?
+        // A column's width and the width of all of one column, in its embedded object.
+        for c in [40i64,42i64,44i64] {
+            for k in 0..groups.len() {
+                if !groups[k].own || classes[k] != "embedded" || groups[k].code != c { continue }
+                xe_set(mut out,groups[k],cad_num(now,"width"))?
+                break
+            }
+        }
+    }
+    XeMade { list:move out }
+}
+
+// A multileader's own groups by where they are: the picture saved with it, its
+// context outside each leader, and what follows the context.
+priv struct XeNote { picture: Vec<u64> = [], context: std.BTreeMap<i64,u64> = std.BTreeMap.new(), after: std.BTreeMap<i64,u64> = std.BTreeMap.new(), scaled: bool = false }
+
+priv fn xe_note(groups: Vec<XeGroup>) -> XeNote {
+    let n = XeNote {}
+    let classes = xe_classes(groups)
+    let place: u8 = 0
+    let depth: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !g.own { continue }
+        let mark = g.text.trim()
+        if classes[i] == "AcDbEntity" && (g.code == 92 || g.code == 160 || g.code == 310) { n.picture.push(i) }
+        else if place == 0 { if g.code == 300 && mark == "CONTEXT_DATA{" { place = 1 } }
+        else if place == 2 {
+            if g.code == 293 && xe_number(g) == 1.0 { n.scaled = true }
+            if !n.after.contains(g.code) { n.after.insert(g.code,i) }
+        } else if g.code == 302 && mark.ends_with("{") { depth += 1 }
+        else if depth > 0 { if g.code == 303 { depth -= 1 } }
+        else if g.code == 301 { place = 2 }
+        else if !n.context.contains(g.code) { n.context.insert(g.code,i) }
+    }
+    n
+}
+
+priv fn xe_noted(groups: Vec<XeGroup>, map: std.BTreeMap<i64,u64>, code: i64) -> f64 {
+    if map.get_cloned(code) is .Some(i) { xe_number(groups[i]) } else { std.f64.NAN }
+}
+
+// Fits a multileader's note box to its text: its context's own group 44 set to
+// 0, as the leading CAD app writes a new note that does not wrap.
+priv fn xe_box_set(groups: Vec<XeGroup>) -> XeMade fails { DrawingError } {
+    let n = xe_note(groups)
+    if n.scaled { return xe_no("it is annotative, with a note box for each scale") }
+    let box = n.context.get_cloned(44) ?? XE_NONE
+    if xe_noted(groups,n.context,290) != 1.0 || box == XE_NONE { return xe_no("the multileader holds no note box") }
+    if n.context.contains(173) && xe_noted(groups,n.context,173) != 0.0 {
+        return xe_no("its note is in columns, whose box a fit to the text is not made for")
+    }
+    let out: Vec<XeSplice> = []
+    xe_change(mut out,groups[box],0.0)?
+    XeMade { list:move out }
+}
+
+priv fn xe_note_put(groups: Vec<XeGroup>, map: std.BTreeMap<i64,u64>, code: i64, x: f64, what: str, mut out: Vec<XeSplice>, mut why: str) fails { DrawingError } {
+    if map.get_cloned(code) is .Some(i) { xe_change(mut out,groups[i],x)? }
+    else if why.is_empty() { why = "the multileader holds no $what" }
+}
+
+// Changes a multileader's note in its context: its value, its text height,
+// which the multileader then holds as its own, its width, its place and its
+// content base, and its box, fitted to its text. The picture saved with it
+// would show the note as it was, and goes.
+priv fn xe_note_set(groups: Vec<XeGroup>, c: std.json.DocNode, was: std.json.DocNode, now: std.json.DocNode, placed: std.json.DocNode) -> XeMade fails { DrawingError } {
+    let n = xe_note(groups)
+    let held = n.context.clone()
+    if xe_noted(groups,n.after,293) == 1.0 { return xe_no("it is annotative, with a note for each scale") }
+    let text = held.get_cloned(304) ?? XE_NONE
+    if xe_noted(groups,held,290) != 1.0 || text == XE_NONE { return xe_no("the multileader holds no note") }
+    if held.contains(173) && xe_noted(groups,held,173) != 0.0 { return xe_no("its note is in columns, which a change of it is not made for") }
+    let up = xe_noted(groups,held,23)
+    if up.abs() > 1e-9 || !(xe_noted(groups,held,13) > 0.0) { return xe_no("its note is turned, which a change of it is not placed for") }
+    if held.contains(45) && xe_noted(groups,held,45) != 1.0 { return xe_no("its note's line spacing is not 1, which a change of it is not placed for") }
+    let out: Vec<XeSplice> = []
+    let why = ""
+    if cad_str(now,"text") != cad_str(was,"text") {
+        out.push(XeSplice { from:groups[text].value,to:groups[text].stop,text:xe_controls(cad_escape(cad_str(now,"text"))) })
+    }
+    if c.get("height").is_some() { xe_note_put(groups,held,41,cad_num(now,"textHeight"),"text height",mut out,mut why)? }
+    if c.get("width").is_some() { xe_note_put(groups,held,43,cad_num(now,"width"),"width",mut out,mut why)? }
+    if !placed.is_str() {
+        let at = cad_point(now,"textAt")
+        xe_note_put(groups,held,12,at.x,"note's place",mut out,mut why)?
+        xe_note_put(groups,held,22,at.y,"note's place",mut out,mut why)?
+        let shift = cad_point(placed,"baseShift")
+        if shift.x != 0.0 { xe_note_put(groups,held,10,xe_noted(groups,held,10)+shift.x,"content base",mut out,mut why)? }
+        if shift.y != 0.0 { xe_note_put(groups,held,20,xe_noted(groups,held,20)+shift.y,"content base",mut out,mut why)? }
+    }
+    if !why.is_empty() { return xe_no(why) }
+    if held.get_cloned(44) is .Some(i) { xe_change(mut out,groups[i],0.0)? }
+    if c.get("height").is_some() {
+        let i = n.after.get_cloned(90) ?? return xe_no("the multileader holds no flags of its own properties")
+        // The bit of its own properties for its text height.
+        let flags = xe_bits(xe_number(groups[i]))
+        if (flags & 0x10000) == 0 { xe_set(mut out,groups[i],(flags | 0x10000).to_f64())? }
+    }
+    for i in n.picture { out.push(xe_out(groups[i])) }
+    XeMade { list:move out }
+}
+
+// A layer's change. A host marks each property of an xref's layer it overrides,
+// so a reload of the xref keeps it. `registered` says whether the file
+// registers the application of that mark.
+priv fn xe_layer_set(groups: Vec<XeGroup>, c: std.json.DocNode, linetype: str, xref: bool, registered: bool) -> XeMade fails { DrawingError } {
+    let class = "AcDbLayerTableRecord"
+    let classes = xe_classes(groups)
+    let held: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    for i in 0..groups.len() { if groups[i].own && classes[i] == class && !held.contains(groups[i].code) { held.insert(groups[i].code,i) } }
+    let flags = held.get_cloned(70) ?? XE_NONE
+    let color = held.get_cloned(62) ?? XE_NONE
+    if flags == XE_NONE || color == XE_NONE { return xe_no("the layer's record holds no flags or color") }
+    let out: Vec<XeSplice> = []
+    let bits = xe_number(groups[flags])
+    if c.get("frozen").is_some() { bits = (if cad_bool(c,"frozen") { xe_bits(bits) | 1 } else { xe_bits(bits) & ~1 }).to_f64() }
+    if c.get("locked").is_some() { bits = (if cad_bool(c,"locked") { xe_bits(bits) | 4 } else { xe_bits(bits) & ~4 }).to_f64() }
+    xe_change(mut out,groups[flags],bits)?
+    let was = xe_number(groups[color])
+    let index = was.abs()
+    let rgb = c.get("trueColor").is_some()
+    if c.get("color").is_some() { index = cad_num(c,"color") }
+    if rgb { index = xe_matched(cad_num(c,"trueColor"))? }
+    if !cad_bool(c,"on",!(was < 0.0)) { index = -index }
+    let values: Vec<XeOrder> = []
+    if index != was { values.push(XeOrder { code:62,value:.Number(index) }) }
+    if rgb || c.get("color").is_some() {
+        values.push(XeOrder { code:430,value:.Out })
+        values.push(XeOrder { code:420,value:if rgb { .Number(cad_num(c,"trueColor")) } else { .Out } })
+    }
+    if !linetype.is_empty() { values.push(XeOrder { code:6,value:.Text(linetype.clone()) }) }
+    if c.get("plot").is_some() { values.push(XeOrder { code:290,value:if cad_bool(c,"plot") { .Out } else { .Number(0.0) } }) }
+    if c.get("lineweight") is .Some(w) { values.push(XeOrder { code:370,value:.Number(w.as_f64() ?? -3.0) }) }
+    let start = held.get_cloned(2) ?? return xe_no("the layer's record holds no name")
+    xe_ordered(groups,class,[2,70,62,420,430,440,6,290,370,390,347,348],values,start,mut out)?
+    if !xref { return XeMade { list:move out } }
+    let mask: i64 = 0
+    for (key,bit) in [("on",1i64),("frozen",2i64),("locked",4i64),("plot",8i64),("linetype",32i64),("lineweight",64i64),("color",0x110i64),("trueColor",0x110i64)] {
+        if c.get(key).is_some() { mask |= bit }
+    }
+    for i in 0..groups.len() {
+        if groups[i].code != 1001 || groups[i].text.trim() != DE_OVERRIDE { continue }
+        if i+1 == groups.len() || groups[i+1].code != 1071 { break }
+        let old = xe_bits(xe_number(groups[i+1]))
+        if (old | mask) != old { xe_set(mut out,groups[i+1],(old | mask).to_f64())? }
+        return XeMade { list:move out }
+    }
+    if !registered {
+        return xe_no("the xref's layer holds no AcXRefLayerPropertyOverride, which a host's change of it sets, and the file registers no such application")
+    }
+    let at = groups[groups.len()-1].end
+    let eol = xe_eol(groups)
+    out.push(xe_add(at,xe_pair(1001,DE_OVERRIDE,eol)))
+    out.push(xe_add(at,xe_numbered(1071,mask.to_f64(),eol)))
+    XeMade { list:move out }
+}
+
+// A viewport's change: its view in the coordinates of its display, its frame on
+// the paper, its state, and the handles of the layers frozen in it.
+priv struct XeView { center: Option<GeoPoint> = .None, numbers: Vec<(i64,f64)> = [], on: Option<bool> = .None, frozen: Option<Vec<str>> = .None }
+
+priv fn xe_view_set(groups: Vec<XeGroup>, v: XeView) -> XeMade fails { DrawingError } {
+    let classes = xe_classes(groups)
+    let held: std.BTreeMap<i64,u64> = std.BTreeMap.new()
+    let out: Vec<XeSplice> = []
+    let was: Vec<u64> = []
+    for i in 0..groups.len() {
+        if !groups[i].own || classes[i] != "AcDbViewport" { continue }
+        if !held.contains(groups[i].code) { held.insert(groups[i].code,i) }
+        if groups[i].code == 331 { was.push(i) }
+    }
+    if v.center is .Some(p) {
+        let x = held.get_cloned(12) ?? return xe_no("the viewport holds no view center")
+        let y = held.get_cloned(22) ?? return xe_no("the viewport holds no view center")
+        xe_change(mut out,groups[x],p.x)?
+        xe_change(mut out,groups[y],p.y)?
+    }
+    for (code,x) in v.numbers {
+        let i = held.get_cloned(code) ?? return xe_no("the viewport holds no group $code")
+        xe_set(mut out,groups[i],x)?
+    }
+    if v.on is .Some(on) {
+        let status = held.get_cloned(90) ?? return xe_no("the viewport holds no status")
+        let stack = held.get_cloned(68) ?? return xe_no("the viewport holds no status")
+        let id = held.get_cloned(69) ?? return xe_no("the viewport holds no status")
+        let s = xe_bits(xe_number(groups[status]))
+        let next = if on { s & ~0x20000 } else { s | 0x20000 }
+        if next != s { xe_set(mut out,groups[status],next.to_f64())? }
+        let order = xe_number(groups[stack])
+        xe_change(mut out,groups[stack],if !on { 0.0 } else if order > 0.0 { order } else { xe_number(groups[id]) })?
+    }
+    if v.frozen is .Some(list) {
+        for i in was { out.push(xe_out(groups[i])) }
+        let i = held.get_cloned(72) ?? held.get_cloned(51) ?? return xe_no("the viewport holds no place for its frozen layers")
+        for h in list { out.push(xe_add(groups[i].end,xe_pair(331,h,xe_eol(groups)))) }
+    }
+    XeMade { list:move out }
+}

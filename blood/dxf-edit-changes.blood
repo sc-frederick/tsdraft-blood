@@ -1,0 +1,295 @@
+// The changes of a DXF: for each change of an entity, of a layer, of a viewport
+// and of an xref's path, the records it writes again, and the fields a whole
+// value takes out. Each value is the one the read of the copy shows.
+// src/edit/dxf-changes.ts is the reference.
+namespace tsdraft
+
+pub fn XeWork.make(mut w: XeWork, i: u64, move made: XeMade, what: str, s: u64) fails { DrawingError } {
+    if !made.why.is_empty() { fail de_error("$what: ${made.why}",s) }
+    w.add(i,std.mem.replace(mut made.list,[]))
+}
+
+// The record a statement names. One of a block that is inserted more than once
+// would change every insert, and one of a dynamic block is never changed.
+pub fn XeFile.record_of(mut f: XeFile, h: str, s: u64) -> u64 fails { DrawingError } {
+    let i = f.at(h) ?? fail de_error("The file holds no record $h",s)
+    if f.twice.contains(f.records[i].handle) { fail de_error("The file holds $h in more than one record, so no edit names it",s) }
+    if f.records[i].section != "BLOCKS" { return i }
+    let record = f.owner_at(i) ?? fail de_error("$h is in a block whose record the file lacks",s)
+    if f.dynamic(record)? { fail de_error("$h is of a dynamic block's definition, which no edit changes",s) }
+    // The read may not see every insert: one in a dimension's picture, or outside its part.
+    let name = xe_get(f.groups(record)?,2) ?? ""
+    f.count_blocks()?
+    let times = f.inserts.get_cloned(author_key(name)) ?? 0.0
+    if times > 1.0 {
+        fail de_error("$h is of the block ${std.json.encode(name)}, which the file inserts ${model_number(times)} times: changing it would change every insert of it",s)
+    }
+    i
+}
+
+// A whole value takes out the fields of its text. A replacement in one is refused.
+priv fn xe_fields(f: XeFile, i: u64, change: std.json.DocNode, h: str, s: u64, mut out: DeNames) fails { DrawingError } {
+    let field = f.extension(i,"ACAD_FIELD")? ?? return
+    if !change.is_str() {
+        fail de_error("$h shows a field, which writes its own value back over a part of it: give it a whole value, which takes the field out",s)
+    }
+    out.add(field,s)
+}
+
+// A justified text seen from below places its start in its own coordinates by a
+// rule the widths of the read do not hold.
+priv fn xe_below(groups: Vec<XeGroup>, was: std.json.DocNode, now: std.json.DocNode, h: str, s: u64) fails { DrawingError } {
+    if was.get("stored").is_none() || now.get("stored").is_none() { return }
+    let a = cad_point(was,"stored")
+    let b = cad_point(now,"stored")
+    let moves = a.x != b.x || a.y != b.y || cad_num(was,"widthFactor",1.0) != cad_num(now,"widthFactor",1.0)
+    if moves && xe_facing(groups) != 1.0 { fail de_error("$h is a justified text seen from below, whose start a change of it is not placed again for",s) }
+}
+
+// The one group that holds an xref's path, in the BLOCK its block record owns
+// that has its name, or why there is none.
+priv fn xe_path(f: XeFile, handle: str, name: str) -> (u64,XeSplice,str) fails { DrawingError } {
+    let none = XeSplice { from:0,to:0,text:"" }
+    let label = std.json.encode(name)
+    let owner = xe_handle(handle)
+    let found: Vec<u64> = []
+    for i in 0..f.records.len() {
+        if f.records[i].kind != "BLOCK" || f.records[i].section != "BLOCKS" || owner.is_none() || f.owner(i) != owner { continue }
+        let groups = f.groups(i)?
+        let g = for g in groups { if g.code == 2 { break g.text.clone() } } else { for g in groups { if g.code == 3 { break g.text.clone() } } else { continue } }
+        if dx_text(g)? == name { found.push(i) }
+    }
+    if found.is_empty() { return (0,move none,"The file holds no BLOCK of the xref $label") }
+    if found.len() > 1 { return (0,move none,"The file holds ${found.len()} BLOCKs of the xref $label, which the edit cannot tell apart") }
+    let held: Vec<XeSplice> = []
+    for g in f.groups(found[0])? { if g.code == 1 { held.push(XeSplice { from:g.value,to:g.stop,text:"" }) } }
+    if held.is_empty() { return (0,move none,"The BLOCK of the xref $label holds no path") }
+    if held.len() > 1 { return (0,move none,"The BLOCK of the xref $label states ${held.len()} paths, so the edit cannot tell which one CAD programs load") }
+    (found[0],held[0].clone(),"")
+}
+
+// The source with each xref's path made the edit's, and no other byte changed.
+priv fn xe_repathed(source: [u8], may: EaAllowed) -> Option<std.bytes.Bytes> fails { DrawingError } {
+    if may.unclear { return .None }
+    let f = xe_open(source)
+    let list: Vec<XeSplice> = []
+    for (h,path) in may.paths.entries_cloned() {
+        let (_,at,why) = xe_path(f,h,may.names.get_cloned(h) ?? "")?
+        if !why.is_empty() { return .None }
+        list.push(XeSplice { from:at.from,to:at.to,text:cad_escape(path) })
+    }
+    .Some(xe_spliced(source,0,source.len(),list)?)
+}
+
+// The splices of each change of the edit, and the fields it erases.
+priv fn xe_changes(mut f: XeFile, a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut w: XeWork) -> DeNames fails { DrawingError } {
+    let erased = DeNames {}
+    let retain = false
+    let list = cad_field(a,"statements")
+    let it = list.elems()
+    let n: u64 = 0
+    while it.next(list) is .Some(s) {
+        let c = cad_field(s,"changes")
+        match cad_str(s,"kind") {
+            "xref" => { xe_change_path(f,s,c,r,mut w,n)? }
+            "change" => { xe_change_entity(mut f,s,c,r,x,mut w,mut erased,n)? }
+            "layer" => { if xe_change_layer(f,s,c,r,x,mut w,n)? { retain = true } }
+            "viewport" => { xe_change_view(f,s,c,r,x,mut w,n)? }
+            _ => {}
+        }
+        n += 1
+    }
+    // A host keeps its changes of an xref's layers only at VISRETAIN 1.
+    if retain { xe_retain(f,mut w) }
+    erased
+}
+
+priv fn xe_retain(f: XeFile, mut w: XeWork) {
+    if (f.variable("\x24VISRETAIN") ?? "") == "1" { return }
+    for v in f.header {
+        if v.name != "\x24VISRETAIN" { continue }
+        let data = f.data.view_of()
+        let at = v.start
+        for _ in 0..3 {
+            let (_,next) = xe_line(data,at,v.end)
+            if next == v.end { return }
+            at = next
+        }
+        let (stop,_) = xe_line(data,at,v.end)
+        while at < stop && (data[at] == 32 || data[at] == 9) { at += 1 }
+        for i in 0..f.records.len() {
+            if f.records[i].end <= v.start { continue }
+            let made: Vec<XeSplice> = [XeSplice { from:at,to:stop,text:"1" }]
+            w.add(i,move made)
+            return
+        }
+        return
+    }
+}
+
+priv fn xe_change_path(f: XeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, mut w: XeWork, n: u64) fails { DrawingError } {
+    let key = author_key(cad_str(s,"name"))
+    let list = cad_field(r,"xrefs")
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if author_key(cad_str(e,"name")) != key { continue }
+        // The two texts name the xref as the edit and as the file do.
+        let name = cad_str(e,"name")
+        let (i,at,why) = xe_path(f,cad_str(e,"handle"),name)?
+        if !why.is_empty() {
+            fail de_error(if why.starts_with("The file") { why.replace(std.json.encode(name),std.json.encode(cad_str(s,"name"))) } else { why.clone() },n)
+        }
+        let path = cad_str(c,"path")
+        // A path the file already holds is no change.
+        if path == cad_str(e,"path") { return }
+        let made: Vec<XeSplice> = [XeSplice { from:at.from,to:at.to,text:cad_escape(path) }]
+        w.add(i,move made)
+        return
+    }
+    fail de_error("The file holds no BLOCK of the xref ${std.json.encode(cad_str(s,"name"))}",n)
+}
+
+priv fn xe_change_entity(mut f: XeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut w: XeWork, mut erased: DeNames, n: u64) fails { DrawingError } {
+    let h = le_handle(s)
+    let at = x.handles.get_cloned(h) ?? fail de_error("$h is not an entity the read keeps",n)
+    if x.records[at].kind != "entity" { fail de_error("$h is not an entity the read keeps",n) }
+    let i = f.record_of(h,n)?
+    let before = read_json(pv_source(r,x.records[at])?)?
+    let was = before.root()
+    let text = pv_change(was,c,r,x) catch { DrawingError { message, .. } => { fail de_error("$h: $message",n) } }
+    let after = read_json(text)?
+    let now = after.root()
+    let kind = f.kind(i)
+    let shape = cad_str(was,"kind")
+    let groups = f.groups(i)?
+    let pen = xe_pen(c,r,x)?
+    w.make(i,xe_pen_set(groups,pen)?,h,n)?
+    // A heavy polyline's vertices and its SEQEND, and an insert's SEQEND, take its pen.
+    if !pen.is_empty() { for k in f.followers(i)? { if f.records[k].kind != "ATTRIB" { w.make(k,xe_pen_set(f.groups(k)?,pen)?,h,n)? } } }
+    let texted = c.get("text")
+    let widened = c.get("width").is_some()
+    let note = texted.is_some() || c.get("height").is_some() || widened
+    if note && shape == "multileader" {
+        if kind != "MULTILEADER" { fail de_error("$h is a $kind, which holds no note",n) }
+        if f.extension(i,"AcDbContextDataManager")?.is_some() { fail de_error("$h is annotative, with a note for each scale",n) }
+        if texted is .Some(change) { xe_fields(f,i,change,h,n,mut erased)? }
+        let placed = read_json(ch_placement(r,x,was,now)?)?
+        w.make(i,xe_note_set(groups,c,was,now,placed.root())?,h,n)?
+    } else if note {
+        let place = match kind { "TEXT" | "ATTRIB" => "AcDbText","MTEXT" => "AcDbMText",_ => "" }
+        if place.is_empty() { fail de_error("$h is a $kind, which holds no text",n) }
+        if texted is .Some(change) { xe_fields(f,i,change,h,n,mut erased)? }
+        if place == "AcDbText" { xe_below(groups,was,now,h,n)? }
+        w.make(i,xe_text_set(groups,place,was,now,texted.is_some(),widened)?,h,n)?
+    }
+    // A change of the note fits its box itself.
+    if c.get("boxHeight").is_some() && !note {
+        if kind != "MULTILEADER" { fail de_error("$h is a $kind, which holds no note box",n) }
+        if f.extension(i,"AcDbContextDataManager")?.is_some() { fail de_error("$h is annotative, with a note box for each scale",n) }
+        w.make(i,xe_box_set(groups)?,h,n)?
+    }
+    let tags = c.get("attributes") ?? return
+    if shape != "insert" { return }
+    let olds = cad_field(was,"attributes")
+    let news = cad_field(now,"attributes")
+    let each = tags.fields()
+    while each.next(tags) is .Some(t) {
+        let tag = t.key_str().ascii_upper_str()
+        let k: u64 = 0
+        let found = olds
+        let some = olds.elems()
+        while some.next(olds) is .Some(v) { if cad_str(v,"tag").ascii_upper_str() == tag { found = v; break }; k += 1 }
+        let next = news.at(k) ?? fail de_error("$h holds no attribute ${std.json.encode(t.key_str())}",n)
+        if found.get("handle").is_none() { fail de_error("$h holds no attribute ${std.json.encode(t.key_str())}",n) }
+        let own = cad_str(found,"handle")
+        let j = f.at(own) ?? fail de_error("The file holds no record of the attribute $own",n)
+        xe_fields(f,j,t.value,own,n,mut erased)?
+        let line = found.get("paragraph").is_none()
+        let held = f.groups(j)?
+        if line { xe_below(held,found,next,own,n)? }
+        w.make(j,xe_text_set(held,if line { "AcDbText" } else { "embedded" },found,next,true,false)?,own,n)?
+    }
+}
+
+// Changes a layer, and says whether it is an xref's.
+priv fn xe_change_layer(f: XeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut w: XeWork, n: u64) -> bool fails { DrawingError } {
+    let missing = de_error("The file holds no record of the layer ${std.json.encode(cad_str(s,"name"))}",n)
+    let pos = x.names.get_cloned("layers/${author_key(cad_str(s,"name"))}") ?? fail missing
+    let layer = le_node(cad_field(r,"layers"),pos)?
+    let i = f.at(cad_str(layer,"handle")) ?? fail missing
+    if f.records[i].kind != "LAYER" { fail missing }
+    let xref = cad_bool(layer,"xref")
+    let registered = false
+    if xref {
+        for k in 0..f.records.len() {
+            if registered || f.records[k].kind != "APPID" || f.records[k].section != "TABLES" { continue }
+            for g in f.groups(k)? { if g.code == 2 && g.text.trim() == DE_OVERRIDE { registered = true } }
+        }
+    }
+    let linetype = if c.get("linetype").is_some() { pv_named(r,x,"linetypes",cad_str(c,"linetype"))? } else { "" }
+    w.make(i,xe_layer_set(f.groups(i)?,c,linetype,xref,registered)?,cad_str(layer,"name"),n)?
+    xref
+}
+
+// The handle of a layer the read names, as the file spells it.
+priv fn xe_layer(r: std.json.DocNode, x: LeIndex, name: str) -> str fails { DrawingError } {
+    let pos = x.names.get_cloned("layers/${author_key(name)}") ?? return ""
+    cad_str(le_node(cad_field(r,"layers"),pos)?,"handle")
+}
+
+priv fn xe_change_view(f: XeFile, s: std.json.DocNode, c: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut w: XeWork, n: u64) fails { DrawingError } {
+    let h = le_handle(s)
+    let at = x.handles.get_cloned(h) ?? fail de_error("$h is not a viewport the read keeps",n)
+    let i = f.at(h) ?? fail de_error("$h is not a viewport the read keeps",n)
+    if x.records[at].kind != "viewport" { fail de_error("$h is not a viewport the read keeps",n) }
+    let before = read_json(pv_source(r,x.records[at])?)?
+    let doc = read_json(pv_view(before.root(),c,r,x)?)?
+    let after = doc.root()
+    let groups = f.groups(i)?
+    let v = XeView {}
+    let target = GeoPoint { x:0.0,y:0.0 }
+    for back in 0..groups.len() {
+        let g = groups[groups.len()-1-back]
+        if g.code == 17 { target.x = xe_number(g) } else if g.code == 27 { target.y = xe_number(g) }
+    }
+    if c.get("center").is_some() || c.get("twist").is_some() {
+        // In the coordinates of the display, which turn with its twist from its target.
+        let t = cad_num(after,"twist")*std.f64.PI/180.0
+        let center = cad_point(after,"viewCenter")
+        let (dx,dy) = (center.x-target.x,center.y-target.y)
+        v.center = .Some(GeoPoint { x:dx*js_cos(t)-dy*js_sin(t),y:dx*js_sin(t)+dy*js_cos(t) })
+    }
+    let framed = c.get("corner").is_some() || c.get("width").is_some() || c.get("height").is_some()
+    if framed {
+        let center = cad_point(after,"center")
+        v.numbers = [(10i64,center.x),(20i64,center.y),(40i64,cad_num(after,"width")),(41i64,cad_num(after,"height"))]
+    }
+    if framed || c.get("ratio").is_some() { v.numbers.push((45i64,cad_num(after,"viewHeight"))) }
+    if c.get("twist").is_some() { v.numbers.push((51i64,cad_num(after,"twist"))) }
+    if c.get("on").is_some() { v.on = .Some(cad_bool(c,"on")) }
+    if c.get("freeze").is_some() || c.get("thaw").is_some() {
+        let thaw: std.BTreeSet<str> = std.BTreeSet.new()
+        let names = cad_field(c,"thaw")
+        if c.get("thaw").is_some() {
+            let each = names.elems()
+            while each.next(names) is .Some(name) { let _ = thaw.insert(dx_key(xe_layer(r,x,name.as_str() ?? "")?)) }
+        }
+        let held: std.BTreeSet<str> = std.BTreeSet.new()
+        let list: Vec<str> = []
+        for g in groups {
+            if g.code != 331 || thaw.contains(dx_key(g.text.trim())) { continue }
+            let _ = held.insert(dx_key(g.text.trim()))
+            list.push(g.text.trim())
+        }
+        if c.get("freeze") is .Some(more) {
+            let each = more.elems()
+            while each.next(more) is .Some(name) {
+                let own = xe_layer(r,x,name.as_str() ?? "")?
+                if own.is_empty() { fail de_error("The file holds no layer ${std.json.encode(name.as_str() ?? "")}",n) }
+                if held.insert(dx_key(own)) { list.push(own) }
+            }
+        }
+        v.frozen = .Some(move list)
+    }
+    w.make(i,xe_view_set(groups,v)?,h,n)?
+}
