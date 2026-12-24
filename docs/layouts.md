@@ -11,7 +11,7 @@ half-inch margin belongs to the paper.
 pub fn drawing() -> DrawingBuilder fails { DrawingError } {
     let d = create_drawing(units: "ft")
     d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
-    d.layer("G-ANNO-NPLT", color: 8, plot: false)
+    d.layer("G-ANNO-NPLT", color: 8, plot: .Some(false))
 
     d.layout("C-101", paper: "ARCH D") { d, sheet =>
         // On the sheet, lengths are inches of paper from its lower-left corner.
@@ -110,7 +110,7 @@ the same point in model inches, while its margin uses the units of its sheet.
 pub fn drawing() -> DrawingBuilder fails { DrawingError } {
     let d = create_drawing(units: "in")
     d.rect((0.0, 0.0), 96.0, 36.0)
-    d.layer("VIEWPORTS", color: 8, plot: false)
+    d.layer("VIEWPORTS", color: 8, plot: .Some(false))
 
     let sizes: Vec<(str, f64)> = [("ARCH D", 4.0), ("Tabloid", 8.0), ("A4", 12.0)]
     for (paper, ratio) in sizes {

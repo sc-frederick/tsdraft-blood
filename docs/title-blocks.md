@@ -23,7 +23,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
     let d = create_drawing(units: "ft")
     d.text_style("TITLE", "Arial")
     d.layer("G-ANNO-TTLB", color: 7, lineweight: 0.35)
-    d.layer("G-ANNO-NPLT", color: 8, plot: false)
+    d.layer("G-ANNO-NPLT", color: 8, plot: .Some(false))
     d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
 
     // An ARCH D sheet is 36 by 24 inches. The border is half an inch inside the paper.
@@ -104,7 +104,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
     let d = create_drawing(units: "ft")
     d.text_style("TITLE", "Arial")
     d.layer("X-BORD", color: 7, lineweight: 0.35)
-    d.layer("G-ANNO-NPLT", color: 8, plot: false)
+    d.layer("G-ANNO-NPLT", color: 8, plot: .Some(false))
     d.on("C-PROP", color: 2, lineweight: 0.5) { d => d.rect((0.0, 0.0), 100.0, 140.0) }
 
     d.xref("BORDER", "border.dwg")
