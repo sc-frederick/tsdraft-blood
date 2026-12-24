@@ -4,6 +4,8 @@ import { isString } from "../src/guards.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
+import { holding } from "./held.mjs";
+import { inOneRun } from "./dwg-snapshot.mjs";
 import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
@@ -129,6 +131,7 @@ export const symbols = [
   "tsdraft_pdf_pages",
   "tsdraft_raster",
   "tsdraft_output",
+  "tsdraft_held",
   "tsdraft_dwg",
   "tsdraft_standard",
   "tsdraft_cli_given",
@@ -182,7 +185,9 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
-export function createEngine(call) {
+export function createEngine(plain) {
+  const call = holding(plain);
+
   function compressPage(page) {
     if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
       throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
@@ -366,6 +371,7 @@ export function createEngine(call) {
 
       return stream ? stream.finish(await stream.pending) : readDXF(input, options, call);
     },
+    inOneRun,
     drawingPictures(drawing, options) {
       return output("pictures", drawing, options);
     },

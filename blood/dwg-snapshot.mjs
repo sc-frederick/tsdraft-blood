@@ -16,6 +16,8 @@ const { getOwnPropertyDescriptor, getPrototypeOf, ownKeys } = Reflect;
 export const isProxy = globalThis.process?.getBuiltinModule?.("util")?.types?.isProxy;
 const { getOwnPropertyNames, getOwnPropertySymbols } = Object;
 const { stringify } = JSON;
+const { keys: keysOf } = Object;
+const lookupGetter = Object.prototype.__lookupGetter__;
 const encoder = new TextEncoder();
 const { isArray } = Array;
 const objects = Object.prototype;
@@ -92,9 +94,67 @@ function held(value, key) {
   return property.value;
 }
 
-// Writes plain data as the bytes of its JSON. Every other kind of value throws `declined`. A
-// string built in pieces this small would keep each one alive to the end.
-function written(
+// The bytes of plain data's JSON, or `declined` thrown for every other kind of value. Where the host
+// can tell a proxy, one walk checks each value and the host's own serializer then writes them, which
+// is quicker than a write from here. Nothing the walk accepts can run code, so both read the same
+// values. Elsewhere a proxy may answer the second read differently, so the walk writes what it reads.
+function written(source, depth, mode, options, facts) {
+  if (!isProxy || "toJSON" in arrays) return walked(source, depth, mode, options);
+  const { limit = drawingLimit, liveLint = false, omitUndefined = false } = options;
+  // The records and lists that hold a value JSON.stringify writes another way.
+  const apart = new Set();
+  const least = walked(source, depth, mode, options, apart, facts);
+  const nulls = liveLint && !omitUndefined;
+
+  // A large drawing goes a field at a time. One field that V8's quick serializer can't take would
+  // otherwise send all of them through the slow one.
+  if (least > 65536 && isObjectOrArray(source)) apart.add(source);
+  const bytes = encoder.encode(piece(source, apart, nulls));
+
+  if (bytes.length > limit) throw declined;
+
+  return bytes;
+}
+
+// JSON.stringify of a checked value, apart from what live lint and a negative zero need.
+function piece(value, apart, nulls) {
+  if (isNumber(value)) return numeral(value);
+
+  if (!isObjectOrArray(value) || !apart.has(value)) return stringify(value) ?? "null";
+  let text = "";
+
+  if (isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) text += ",";
+      text += piece(value[i], apart, nulls);
+    }
+
+    return "[" + text + "]";
+  }
+
+  for (const key of getOwnPropertyNames(value)) {
+    const item = value[key];
+
+    if (item === undefined && !nulls) continue;
+
+    if (text) text += ",";
+    text += stringify(key) + ":" + piece(item, apart, nulls);
+  }
+
+  return "{" + text + "}";
+}
+
+// An overflowing exponent is still a number, which only live lint accepts.
+function numeral(value) {
+  if (!Number.isFinite(value)) return "1e999";
+
+  return value === 0 && 1 / value < 0 ? "-0" : String(value);
+}
+
+// Checks plain data and writes the bytes of its JSON. Given a set of what is `apart`, it writes
+// nothing, fills the set and returns a length that the JSON has at least. A string built in pieces
+// this small would keep each one alive to the end.
+function walked(
   source,
   depth,
   mode,
@@ -108,7 +168,11 @@ function written(
     liveLint = false,
     picture,
   },
+  apart,
+  facts,
 ) {
+  let inserts = 0;
+  let dictionary = false;
   let omitted = 0;
   let exceptional = 0;
   let broken = 0;
@@ -124,11 +188,11 @@ function written(
   }
 
   // A nested call, from a proxy that this host can't tell, finds no spare one.
-  const reuse = initial <= 65536 ? spare : undefined;
+  const reuse = !apart && initial <= 65536 ? spare : undefined;
 
   if (reuse) spare = undefined;
-  let out = reuse ?? new Uint8Array(Math.min(limit, initial));
-  let room = Math.min(limit, out.length);
+  let out = reuse ?? new Uint8Array(apart ? 0 : Math.min(limit, initial));
+  let room = apart ? limit : Math.min(limit, out.length);
   let at = 0;
 
   function reserve(size) {
@@ -144,6 +208,13 @@ function written(
 
   function byte(value) {
     if (at === room) reserve(1);
+
+    if (apart) {
+      at++;
+
+      return;
+    }
+
     out[at++] = value;
   }
 
@@ -156,6 +227,12 @@ function written(
   // The text of a number or a word.
   function plain(value) {
     reserve(value.length);
+
+    if (apart) {
+      at += value.length;
+
+      return;
+    }
 
     let cursor = at;
 
@@ -173,6 +250,13 @@ function written(
     }
 
     reserve(value.length + 2);
+
+    if (apart) {
+      at += value.length + 2;
+
+      return;
+    }
+
     let cursor = at;
 
     out[cursor++] = 0x22;
@@ -223,6 +307,9 @@ function written(
     // values and any extra keys, including one that balances a missing slot.
     if (length > limit) throw declined;
     const size = ownKeys(value).length;
+    // Reading a descriptor takes three times as long as asking for a getter.
+    const direct = apart !== undefined && keysOf(value).length === length;
+    let special = false;
     byte(0x5b);
 
     if (size !== length + 1) {
@@ -233,7 +320,7 @@ function written(
       for (let i = 0; i < length; i++) {
         if (i > 0) byte(0x2c);
 
-        if (Object.hasOwn(value, i)) write(held(value, i), depth, member);
+        if (Object.hasOwn(value, i)) special = write(held(value, i), depth, member) || special;
         else {
           if (Object.hasOwn(arrays, i)) throw declined;
           holes++;
@@ -246,19 +333,34 @@ function written(
     } else {
       for (let i = 0; i < length; i++) {
         if (i > 0) byte(0x2c);
-        write(held(value, i), depth, member);
+        const item = direct && lookupGetter.call(value, i) === undefined ? value[i] : undefined;
+
+        // Most of a drawing is coordinates.
+        if (isNumber(item) && item !== 0 && Number.isFinite(item)) {
+          byte(0x30);
+          continue;
+        }
+
+        special = write(item === undefined ? held(value, i) : item, depth, member) || special;
       }
     }
 
     byte(0x5d);
+
+    if (special) apart?.add(value);
+
+    return special;
   }
 
   function record(value, depth, field) {
     const proto = getPrototypeOf(value);
 
     if (proto !== objects && !(dictionaries && proto === null)) throw declined;
+
+    if (proto === null) dictionary = true;
     byte(0x7b);
     let more = false;
+    let special = false;
 
     // With proxy detection we know that this is an ordinary record. Its
     // string names (including hidden ones) can use the VM's cached key
@@ -277,7 +379,7 @@ function written(
       if (!isString(key)) throw declined;
       const item = held(value, key);
 
-      if (picture && key === "kind" && item === "insert") picture.inserts++;
+      if (key === "kind" && item === "insert") inserts++;
 
       if (item === undefined && (omitUndefined || (field === readItem && key === "handle"))) {
         // They add no text, so they count on their own towards the bound of the walk.
@@ -288,26 +390,36 @@ function written(
       if (more) byte(0x2c);
       more = true;
       name(key);
-      write(item, depth, key);
+      special = write(item, depth, key) || special;
     }
 
     byte(0x7d);
+
+    if (special) apart?.add(value);
+
+    return special;
   }
 
+  // Whether JSON.stringify would write the value another way.
   function write(value, depth, key) {
     if (isNumber(value)) {
-      // An overflowing exponent is still a number. Only live lint can
-      // use this encoding, and only after accounting for every occurrence.
-      if (!Number.isFinite(value)) {
-        if (!liveLint) throw declined;
-        exceptional++;
-        plain("1e999");
+      if (Number.isFinite(value)) {
+        // A digit stands for the number when nothing is written.
+        plain(apart ? "0" : numeral(value));
 
-        return;
+        return value === 0 && 1 / value < 0;
       }
 
-      plain(value === 0 && 1 / value < 0 ? "-0" : String(value));
-    } else if (isString(value)) string(value, key);
+      // Only live lint can use an exponent that overflows, and only
+      // after accounting for every occurrence.
+      if (!liveLint) throw declined;
+      exceptional++;
+      plain(numeral(value));
+
+      return true;
+    }
+
+    if (isString(value)) string(value, key);
     else if (isBoolean(value)) plain(String(value));
     // In the read guard a present undefined record fails the same
     // rule as null. Only live lint can accept other undefined slots.
@@ -315,9 +427,13 @@ function written(
     else if (value === undefined && liveLint) {
       exceptional++;
       plain("null");
+
+      return true;
     } else if (!isObjectOrArray(value) || depth === 0 || isProxy?.(value)) throw declined;
-    else if (isArray(value)) list(value, depth - 1, key);
-    else record(value, depth - 1, key);
+    else if (isArray(value)) return list(value, depth - 1, key);
+    else return record(value, depth - 1, key);
+
+    return false;
   }
 
   try {
@@ -330,11 +446,20 @@ function written(
       throw declined;
     }
 
+    if (picture) picture.inserts = inserts;
+
+    if (facts) {
+      facts.inserts = inserts;
+      facts.plain = !omitted && !exceptional && !dictionary && !sharedSpline;
+    }
+
     if (stats) stats.omitted = omitted;
 
     if (liveLint) stats.exceptional = exceptional;
 
     if (mode === "editPaths") stats.broken = broken;
+
+    if (apart) return at;
 
     return out === reuse ? out.slice(0, at) : out.subarray(0, at);
   } finally {
@@ -358,10 +483,10 @@ function attachedXrefs(xrefs) {
   );
 }
 
-function snapshot(source, depth, hidden, options, mode) {
+function snapshot(source, depth, hidden, options, mode, facts) {
   try {
     if (!ownKeys(objects).every((key) => standard.has(key))) return undefined;
-    const json = written(source, depth, mode, options);
+    const json = written(source, depth, mode, options, facts);
 
     return hidden(source) ? undefined : json;
   } catch {
@@ -379,7 +504,62 @@ function snapshot(source, depth, hidden, options, mode) {
  * `limit` is the most bytes of JSON.
  */
 export function drawingBytes(drawing, options = {}) {
-  return snapshot(drawing, deepest, attached, options, "drawing");
+  const { limit = drawingLimit, stats, picture } = options;
+  const known = run?.get(drawing);
+
+  if (known && known.bytes.length <= limit) {
+    if (picture) picture.inserts = known.inserts;
+
+    if (stats) stats.omitted = 0;
+
+    if (options.liveLint) stats.exceptional = 0;
+
+    return known.bytes;
+  }
+
+  const facts = {};
+  const bytes = snapshot(drawing, deepest, attached, options, "drawing", facts);
+
+  if (bytes?.length >= largeDrawing && isObjectOrArray(drawing)) origins.set(bytes, drawing);
+
+  // Every caller's options give a plain drawing the same bytes.
+  if (run && bytes && facts.plain) run.set(drawing, { bytes, inserts: facts.inserts });
+
+  return bytes;
+}
+
+// The drawing that a long snapshot is of, for what is kept as long as the drawing is.
+export const origins = new WeakMap();
+const largeDrawing = 65536;
+
+// The snapshots of the run in progress, by drawing.
+let run;
+
+/**
+ * Runs a job that uses one drawing many times and takes one snapshot of it. A drawing can change
+ * in too many ways to notice cheaply, so nothing is shared unless nothing can change it: `job`
+ * has to be synchronous and must not change the drawing, and the drawing and all of `given`, which
+ * is everything else of the user's that the job reads, have to be plain data, which runs no code.
+ */
+export function inOneRun(_library, drawing, given, job) {
+  if (run || !isProxy) return job();
+  const options = { omitUndefined: true, dictionaries: true, limit: 64 * 1024 * 1024 };
+
+  const plain = given.every(
+    (value) =>
+      value === undefined || snapshot(value, deepestXrefs, () => false, options) !== undefined,
+  );
+
+  if (!plain) return job();
+  run = new Map();
+
+  try {
+    if (!drawingBytes(drawing, { omitUndefined: true })) run = undefined;
+
+    return job();
+  } finally {
+    run = undefined;
+  }
 }
 
 /**
