@@ -152,8 +152,7 @@ export const call = lazyCaller(() => ${addon} ?? wasm());
     `import { call } from "./call.js";
 import { createEngine } from "./engine.mjs";
 import { quickest } from "./quickest.mjs";
-export const blood = createEngine(call);
-export const engine = quickest(blood);
+export const engine = quickest(createEngine(call));
 `,
   );
   writeFileSync(
@@ -197,24 +196,6 @@ export const svgToPDF = (pictures, options = {}) => plots.document(pictures, opt
 `,
   );
   importParts(stage, new Set(overrides));
-
-  // A process that waits for a build loads Blood too, after it has warmed up the library.
-  renameSync(join(cli, "warmup.js"), join(cli, "reference-warmup.js"));
-  writeFileSync(
-    join(cli, "warmup.js"),
-    `import { blood } from "../../blood/node.js";
-import * as reference from "./reference-warmup.js";
-export * from "./reference-warmup.js";
-export function librarySteps(library) {
-  const drawing = library.createDrawing().line([0, 0], [1, 1]).build();
-  return [
-    ...reference.librarySteps(library),
-    () => blood.lint(drawing),
-    () => blood.drawingPictures(drawing, { margin: 0 }),
-  ];
-}
-`,
-  );
 
   // Blood takes the worker's large jobs: whole pictures, texts and dimensions. Smaller ones, and all
   // that the other processes do, finish in TypeScript before a request is packed, and a process that
