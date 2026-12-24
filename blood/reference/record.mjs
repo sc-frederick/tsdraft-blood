@@ -2,7 +2,7 @@
 // on each case and asserts they agree. This records the bytes in and out of each
 // library call, and saves them only when the whole script passes.
 //
-//   node --experimental-ffi blood/reference/record.mjs check-schedule.mjs [args]
+//   node --experimental-ffi --import ./blood/reference/record.mjs blood/check-schedule.mjs [args]
 //
 // Calls are grouped by the outermost check-*.mjs on the stack, so check-engine.mjs
 // gives one file per check it imports. Blood tests replay them: see README.md.
@@ -10,17 +10,16 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sum } from "./save.mjs";
 import { constants, zstdCompressSync } from "node:zlib";
 
 const here = import.meta.dirname;
-const blood = dirname(here);
 const LARGE = 8192;
 const CHUNK = 4096;
 
-const [script, ...args] = process.argv.slice(2);
+const script = basename(process.argv[1]);
 const groups = new Map();
 const digest = (bytes) => createHash("sha256").update(bytes).digest();
 
@@ -115,7 +114,6 @@ registerHooks({
   },
 });
 
-process.argv = [process.argv[0], join(blood, script), ...args];
 process.on("exit", (code) => {
   if (process.env.UNSTABLE)
     for (const [name, given, why] of unstable)
@@ -194,4 +192,3 @@ function saveRuns() {
   console.log(`${name}: ${runs.length} runs, ${raw.length} bytes, ${small.length} packed`);
 }
 
-await import(pathToFileURL(join(blood, script)).href);

@@ -13,9 +13,7 @@ import nodeTest from "node:test";
 import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
-const testFile = process.argv[1]
-  ? new URL(process.argv[1], "file://" + process.cwd() + "/").href
-  : "";
+const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
 const out = process.env.TSDRAFT_RECORD;
 
@@ -33,6 +31,7 @@ function emit(line) {
 
 const sha = (data) => createHash("sha256").update(data).digest("hex").slice(0, 24);
 
+
 // The most a value may hold. Tests of bounded work share one list between thousands of places,
 // which JSON writes out. Their Blood tests make their input themselves.
 const MOST = 6_000_000;
@@ -40,7 +39,7 @@ let room = 0;
 
 // The most text one function's calls may take in one test. A test that makes thousands of random
 // calls keeps this much of them and the number left out.
-const SHARE = 1_500_000;
+const SHARE = 500_000;
 let spent = new Map();
 
 class Large extends Error {}
@@ -61,19 +60,10 @@ function encode(value, notes) {
 function coded(value, notes, seen) {
   room -= typeof value === "string" ? value.length + 3 : 6;
   if (room < 0) throw new Large();
-  if (value === undefined) {
-    notes.add("undefined");
-    return { $: "undefined" };
-  }
+  if (value === undefined) { notes.add("undefined"); return { $: "undefined" }; }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") {
-    if (!value.isWellFormed()) {
-      notes.add("surrogate");
-      return {
-        $: "surrogate",
-        units: [...Array(value.length).keys()].map((i) => value.charCodeAt(i)),
-      };
-    }
+    if (!value.isWellFormed()) { notes.add("surrogate"); return { $: "surrogate", units: [...Array(value.length).keys()].map((i) => value.charCodeAt(i)) }; }
     return value;
   }
   if (typeof value === "number") {
@@ -82,48 +72,24 @@ function coded(value, notes, seen) {
     notes.add("number");
     return { $: String(value) };
   }
-  if (typeof value === "bigint") {
-    notes.add("bigint");
-    return { $: "bigint", value: String(value) };
-  }
-  if (typeof value === "symbol") {
-    notes.add("symbol");
-    return { $: "symbol" };
-  }
-  if (typeof value === "function") {
-    notes.add("function");
-    return { $: "function" };
-  }
+  if (typeof value === "bigint") { notes.add("bigint"); return { $: "bigint", value: String(value) }; }
+  if (typeof value === "symbol") { notes.add("symbol"); return { $: "symbol" }; }
+  if (typeof value === "function") { notes.add("function"); return { $: "function" }; }
   if (refs.has(value)) return { $: "ref", id: refs.get(value) };
   // A test that counts reads must not count this one.
-  if (types.isProxy(value)) {
-    notes.add("proxy");
-    return { $: "proxy" };
-  }
+  if (types.isProxy(value)) { notes.add("proxy"); return { $: "proxy" }; }
   if (value instanceof Uint8Array) room -= value.length;
   if (room < 0) throw new Large();
-  if (value instanceof Uint8Array)
-    return { $: "bytes", base64: Buffer.from(value).toString("base64") };
+  if (value instanceof Uint8Array) return { $: "bytes", base64: Buffer.from(value).toString("base64") };
   if (value instanceof Error) return { $: "error", name: value.name, message: value.message };
-  if (seen.includes(value)) {
-    notes.add("cycle");
-    return { $: "cycle" };
-  }
+  if (seen.includes(value)) { notes.add("cycle"); return { $: "cycle" }; }
   const under = [...seen, value];
-  if (value instanceof Map)
-    return { $: "map", entries: [...value].map((e) => coded(e, notes, under)) };
-  if (value instanceof Set)
-    return { $: "set", items: [...value].map((e) => coded(e, notes, under)) };
-  if (value instanceof Promise) {
-    notes.add("promise");
-    return { $: "promise" };
-  }
+  if (value instanceof Map) return { $: "map", entries: [...value].map((e) => coded(e, notes, under)) };
+  if (value instanceof Set) return { $: "set", items: [...value].map((e) => coded(e, notes, under)) };
+  if (value instanceof Promise) { notes.add("promise"); return { $: "promise" }; }
   if (Array.isArray(value)) {
     if (value.length * 6 > room && value.length <= 100_000_000) throw new Large();
-    if (value.length > 100_000_000) {
-      notes.add("slots");
-      return { $: "slots", length: value.length };
-    }
+    if (value.length > 100_000_000) { notes.add("slots"); return { $: "slots", length: value.length }; }
     const list = [];
     if (Object.keys(value).length > value.length) notes.add("keys");
     for (let i = 0; i < value.length; i++) {
@@ -132,39 +98,27 @@ function coded(value, notes, seen) {
         list.push({ $: "getter" });
         continue;
       }
-      if (!(i in value)) {
-        notes.add("hole");
-        list.push({ $: "hole" });
-      } else list.push(coded(value[i], notes, under));
+      if (!(i in value)) { notes.add("hole"); list.push({ $: "hole" }); } else list.push(coded(value[i], notes, under));
     }
     return list;
   }
   const fields = {};
   let live = false;
   for (const key of Object.keys(value)) {
+    room -= key.length + 4;
     const own = Object.getOwnPropertyDescriptor(value, key);
-    if (own.get) {
-      notes.add("getter");
-      fields[key] = { $: "getter" };
-      continue;
-    }
+    if (own.get) { notes.add("getter"); fields[key] = { $: "getter" }; continue; }
     if (typeof own.value === "function") live = true;
     // Where in this file a call was made says nothing about the test.
-    if (key === "call" && own.value && typeof own.value === "object" && "line" in own.value)
-      continue;
-    if (own.value === undefined) {
-      notes.add("undefined");
-      fields[key] = { $: "undefined" };
-      continue;
-    }
+    if (key === "call" && own.value && typeof own.value === "object" && "line" in own.value) continue;
+    if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
     fields[key] = coded(own.value, notes, under);
   }
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
     const id = ids.get(value) ?? "o" + ++made;
     ids.set(value, id);
-    if (proto !== Object.prototype && proto !== null && !live)
-      fields.$class = proto.constructor?.name;
+    if (proto !== Object.prototype && proto !== null && !live) fields.$class = proto.constructor?.name;
     return { $: "object", id, fields };
   }
   return fields;
@@ -178,7 +132,7 @@ let cost = 0;
 // Values of some size are kept once, by hash.
 function pooled(value) {
   const text = JSON.stringify(value);
-  if (text.length < 400) return value;
+  if (text.length < 1500) return value;
   const id = sha(text);
   if (!written.has(id)) {
     written.add(id);
@@ -189,9 +143,7 @@ function pooled(value) {
 }
 
 function real(value) {
-  return value !== null && typeof value === "object" && targets.has(value)
-    ? targets.get(value)
-    : value;
+  return value !== null && typeof value === "object" && targets.has(value) ? targets.get(value) : value;
 }
 
 function unproxied(value, wrapFn) {
@@ -217,28 +169,22 @@ function step(name, owner, args, run) {
   const list = steps;
   list.push(mine);
   const callbacks = args.map((a) =>
-    unproxied(
-      a,
-      (fn) =>
-        function (...given) {
-          const saved = [steps, depth];
-          const body = (mine.body ??= []);
-          steps = body;
-          depth = 0;
-          try {
-            // The sheet a layout gives its callback takes calls as the builder does.
-            return fn.apply(
-              this,
-              given.map((g) =>
-                g !== null && typeof g === "object" && typeof g.viewport === "function"
-                  ? builderProxy(g, "s" + ++builders)
-                  : g,
-              ),
-            );
-          } finally {
-            [steps, depth] = saved;
-          }
-        },
+    unproxied(a, (fn) =>
+      function (...given) {
+        const saved = [steps, depth];
+        const body = (mine.body ??= []);
+        steps = body;
+        depth = 0;
+        try {
+          // The sheet a layout gives its callback takes calls as the builder does.
+          return fn.apply(
+            this,
+            given.map((g) => (g !== null && typeof g === "object" && typeof g.viewport === "function" ? builderProxy(g, "s" + ++builders) : g)),
+          );
+        } finally {
+          [steps, depth] = saved;
+        }
+      },
     ),
   );
   if (notes.size) mine.notes = [...notes];
@@ -282,6 +228,21 @@ function step(name, owner, args, run) {
 
 let builders = 0;
 
+// The library reads where a call was made from the stack. The frames of this file are left out.
+let outer;
+const capture = Error.captureStackTrace;
+Error.captureStackTrace = (held, method) => capture(held, outer ?? method);
+
+function from(method, run) {
+  const saved = outer;
+  outer = method;
+  try {
+    return run();
+  } finally {
+    outer = saved;
+  }
+}
+
 function builderProxy(target, id) {
   const cache = new Map();
   const proxy = new Proxy(target, {
@@ -289,15 +250,16 @@ function builderProxy(target, id) {
       const value = Reflect.get(t, key, t);
       if (typeof value !== "function" || typeof key === "symbol") return value;
       if (!cache.has(key)) {
-        cache.set(key, (...args) => {
+        const method = (...args) => {
           let same = false;
-          const got = step(String(key), id, args, (given) => {
+          const got = from(method, () => step(String(key), id, args, (given) => {
             const r = value.apply(t, given);
             same = r === t;
             return same ? undefined : r;
-          });
+          }));
           return same ? proxy : got;
-        });
+        };
+        cache.set(key, method);
       }
       return cache.get(key);
     },
@@ -315,18 +277,15 @@ function wrap(file, namespace) {
     else if (/^class\b/.test(Function.prototype.toString.call(value))) {
       wrapped[name] =
         name === "DrawingBuilder"
-          ? new Proxy(value, { construct: (t, args) => made_builder((a) => new t(...a), args) })
+          ? new Proxy(value, { construct: (t, args, own) => made_builder((a) => Reflect.construct(t, a, own), args) })
           : value;
-    } else if (name === "createDrawing")
-      wrapped[name] = (...args) => made_builder((a) => value(...a), args);
+    } else if (name === "createDrawing") {
+      const method = (...args) => from(method, () => made_builder((a) => value(...a), args));
+      wrapped[name] = method;
+    }
     else {
       wrapped[name] = (...args) =>
-        step(
-          file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name,
-          undefined,
-          args,
-          (a) => value(...a),
-        );
+        step(file === "src/index.ts" ? name : file.replace(/^src\/|\.ts$/g, "") + "." + name, undefined, args, (a) => value(...a));
       Object.assign(wrapped[name], value);
     }
   }
@@ -347,10 +306,7 @@ const scanned = new Map();
 if (active && out) {
   const text = readFileSync(new URL(testFile), "utf8");
   // The helpers tests share are part of the test: what they call is recorded too.
-  const files = [
-    testFile,
-    ...[...text.matchAll(/from "(\.\/[^"]+)"/g)].map((m) => new URL(m[1], testFile).href),
-  ];
+  const files = [testFile, ...[...text.matchAll(/from "(\.\/[^"]+)"/g)].map((m) => new URL(m[1], testFile).href)];
   for (const f of files) {
     if (f.endsWith("time-limit.ts")) continue;
     const src = readFileSync(new URL(f), "utf8");
@@ -398,20 +354,14 @@ if (active && out) {
           failure = error;
         }
         steps = undefined;
-        emit({
-          test: name,
-          file: testFile.slice(root.length),
-          steps: mine,
-          ...(failure && { failed: String(failure.message) }),
-        });
+        emit({ test: name, file: testFile.slice(root.length), steps: mine, ...(failure && { failed: String(failure.message) }) });
         if (failure) throw failure;
       });
     }, nodeTest),
   };
 
   const module = (expression, names) =>
-    "data:text/javascript," +
-    encodeURIComponent(`const m = ${expression}; export const { ${names.join(", ")} } = m;`);
+    "data:text/javascript," + encodeURIComponent(`const m = ${expression}; export const { ${names.join(", ")} } = m;`);
 
   registerHooks({
     resolve(specifier, context, next) {
@@ -420,19 +370,13 @@ if (active && out) {
       if (specifier === "node:test" && parent === testFile)
         return { shortCircuit: true, url: module("{ test: globalThis.recorder.test }", ["test"]) };
       if (specifier.endsWith("/time-limit.ts"))
-        return {
-          shortCircuit: true,
-          url: module("globalThis.recorder.limits", ["within", "timeLimit", "cpuMs"]),
-        };
+        return { shortCircuit: true, url: module("globalThis.recorder.limits", ["within", "timeLimit", "cpuMs"]) };
       if (specifier.startsWith(".")) {
         const url = new URL(specifier, parent).href;
         if (scanned.has(url))
           return {
             shortCircuit: true,
-            url: module(
-              `globalThis.recorder.modules.get(${JSON.stringify(url)})`,
-              Object.keys(scanned.get(url)),
-            ),
+            url: module(`globalThis.recorder.modules.get(${JSON.stringify(url)})`, Object.keys(scanned.get(url))),
           };
       }
       return next(specifier, context);

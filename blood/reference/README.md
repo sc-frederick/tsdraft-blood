@@ -64,7 +64,7 @@ dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
 A change that is meant to alter output needs new calls. Until the TypeScript goes, run
-`node --experimental-ffi blood/reference/record.mjs check-schedule.mjs` with a built library.
+`node --experimental-ffi --import ./reference/record.mjs check-schedule.mjs` with a built library.
 
 ## Program runs
 
@@ -78,7 +78,7 @@ dist/repeat dist               # every file, or add 1/4 for a share
 dist/repeat dist inspect 12    # one run, keeping its folder to look at
 ```
 
-`node --experimental-ffi blood/reference/record.mjs check-inspect.mjs dist/tsdraft-blood` records
+`cd blood && node --experimental-ffi --import ./reference/record.mjs check-inspect.mjs dist/tsdraft-blood` records
 both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
 
 ## The TypeScript library's own tests
