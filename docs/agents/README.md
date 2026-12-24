@@ -21,7 +21,7 @@ All paths are from `blood/`. `scene*.blood` means every file whose name starts s
 | Images, PDF underlays, hatches, gradients, wipeouts and masks | `raster.blood`, `scene-hatch.blood`, `scene-gradient.blood`, `scene-figures.blood` | [images-fills.md](images-fills.md) |
 | The plot to PDF and the TrueType reader | `plot*.blood`, `page*.blood`, `pdf.blood`, `truetype*.blood` | [pdf.md](pdf.md) |
 | The command, its preview server and MCP | `command*.blood`, `cli-*.blood` | [command.md](command.md) |
-| What an agent using tsdraft reads: the skill, the guide, `--help` and the words of a refusal | `docs/`, `cli/assets/skills/`, `command-help.blood`, `command-mcp.blood` | [agent-text.md](agent-text.md) |
+| What an agent using tsdraft reads: the skill, the guide, `--help` and the words of a refusal | `docs/`, `blood/skills/`, `command-help.blood`, `command-mcp.blood` | [agent-text.md](agent-text.md) |
 
 ## Output is fixed
 

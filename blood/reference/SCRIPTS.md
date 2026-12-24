@@ -29,7 +29,7 @@ started, except the `check-*.mjs` comparisons, which are track 1's. There were 1
 | --- | --- |
 | `module-host.mjs`, `reader-host.mjs`, `build-module-host.mjs`, 13 `check-*.mjs` | Track 5. `command-render-exceptions.blood` and `command-reader.blood` still name two of them |
 | `dwg-read-plans.mjs`, `object-read-fields.mjs` | Track 3, which still changes the plans they write |
-| `reference/**/*.mjs` (17) | The last TypeScript answers other tracks want to record |
+| `reference/**/*.mjs` (16) | The last TypeScript answers other tracks want to record |
 | `scripts/standard-files.ts` | Track 2's port of `test/standard.test.ts` |
 | `scripts/test-reporter.ts` | The end of the TypeScript tests |
 
