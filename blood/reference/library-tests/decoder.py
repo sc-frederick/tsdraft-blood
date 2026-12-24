@@ -123,7 +123,8 @@ for name in OPTIONS:
         if key == "lineweight" and name == "LayerOptions" or needs <= held:
             keys.append(key)
             lines.append((key, read))
-            taken |= {n.split(":")[0] for n in needs} - ({"linetype"} if key == "lineweight" else set())
+            # The scale of a cell's block only tells a cell's options from the others.
+            taken |= {n.split(":")[0] for n in needs} - ({"linetype"} if key == "lineweight" else {"block_scale"})
     if name == "LeaderOptions":
         lines.append(("mask", "if v.as_bool() == .Some(false) { o.no_mask = true }"))
     if name == "HatchOptions":

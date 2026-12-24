@@ -5,8 +5,7 @@ so you can hide them or change their lineweight together.
 
 ## Layer name examples
 
-These four layers come from the
-[office plan in the DXF guide](https://tsdraft.com/guides/javascript-dxf-library#a-drawing-in-typescript-start-to-finish).
+An office plan could have these four layers.
 
 | Layer name    | What goes on it                 |
 | ------------- | ------------------------------- |
@@ -20,14 +19,14 @@ Here `A` means architectural. Your project may use different names. Check the
 
 ## Put geometry on a layer
 
-```ts
-import { createDrawing } from "tsdraft";
-
-const d = createDrawing({ units: "in" });
-d.layer("A-WALL", { color: 7, lineweight: 0.5 }, () => {
-  d.line([0, 0], [192, 0]);
-});
-export default d.build();
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let d = create_drawing(units: "in")
+    d.on("A-WALL", color: 7, lineweight: 0.5) { d =>
+        d.line((0.0, 0.0), (192.0, 0.0))
+    }
+    d
+}
 ```
 
 The 192-inch line belongs to `A-WALL`. Hide that layer in CAD and the line disappears. To add
@@ -61,7 +60,7 @@ as layers.
 ## Layer names and case
 
 The leading CAD app lowercases one character at a time using a smaller, older table than
-Unicode's. `lint` follows that lookup.
+Unicode's. The checks follow that lookup.
 
 | Declared layer | Spelling on the entity | Lookup          |
 | -------------- | ---------------------- | --------------- |
@@ -85,13 +84,13 @@ then reports a duplicate name.
 
 ## Layer names that AUDIT calls duplicates
 
-`AUDIT` can report “Duplicate name” for two layers that the app keeps separate. `lint` flags the
+`AUDIT` can report “Duplicate name” for two layers that the app keeps separate. The checks flag the
 second declaration as an error for the pairs below.
 
 The comparison applies in either case and inside longer names. For example, `Hauptstraße 12`
 collides with `HAUPTSTRASSE 12`.
 
-### Pairs caught by lint
+### Pairs caught here
 
 - Single letters: `σ` and `ς`, `Ÿ` and `ÿ`, `ß` and `ẞ`, a title-case digraph such as `ǅ` and `ǆ`,
   and a few others.
@@ -110,7 +109,7 @@ collides with `HAUPTSTRASSE 12`.
 
 ### Pairs only AUDIT may catch
 
-A clean lint result can still lead to a duplicate-name warning in `AUDIT`. The lint rule leaves
+A clean build can still lead to a duplicate-name warning in `AUDIT`. The rule leaves
 these cases out to avoid false reports.
 
 - A soft hyphen at the end of only one name or before a combining mark or a Hangul jamo. `AUDIT`
@@ -125,7 +124,7 @@ these cases out to avoid false reports.
 ## Layer name characters
 
 **Check R2018 names before export.** The leading CAD app discards the entire drawing for every
-range below except the last. `lint` rejects all of them. These are non-ASCII characters, so they
+range below except the last. The checks reject all of them. These are non-ASCII characters, so they
 affect R2018 only.
 
 | Characters                                                                 | What they are                                              |
@@ -144,5 +143,3 @@ affect R2018 only.
 | U+2D30 to U+2D65, U+2D6F                                                   | Tifinagh                                                   |
 | Letters in U+2D80 to U+2DDE                                                | Ethiopic Extended                                          |
 | U+E800 to U+E8FF                                                           | Private use. That app replaces them and keeps the drawing. |
-
-[`src/layers.ts`](../src/layers.ts) has the exact list.
