@@ -922,18 +922,20 @@ clone includes the [agent skill](../.repos/blood/skills/blood/SKILL.md),
 Every six hours, [update-blood.yml](../.github/workflows/update-blood.yml) looks
 for a newer release. It checks the release's signature and checksum, puts the
 update on a branch, runs the whole of CI on it and moves `blood` to that exact
-commit if everything passes. If something fails, it opens one PR that lists what
-failed, and doesn't try that release again. A newer release replaces it.
+commit if everything passes. If something fails, the run fails, its summary lists
+what broke, and the update stays on its branch, `update/blood-<version>`. It also
+opens one PR with that list if the repository lets Actions open PRs (Settings,
+Actions, General). It doesn't try that release again. A newer release replaces it.
 
-To finish an update that failed, push the fixes to its PR and merge it as usual.
+To finish an update that failed, push the fixes to its branch and merge it with a PR.
 To try again from the start, run the workflow by hand with "Try again" ticked:
 
 ```sh
 gh workflow run update-blood.yml --repo sc-frederick/tsdraft-blood -f again=true
 ```
 
-It skips a release that already has a PR here from a branch ending in
-`blood-<version>`, so an update made by hand is left alone.
+It skips a release that already has a PR here, open or closed, from a branch
+ending in `blood-<version>`, so an update made by hand is left alone.
 
 The version is in [package.blood](package.blood), its checksum is in
 [toolchain.sha256](toolchain.sha256), and the sources are the subtree. To change
@@ -943,9 +945,7 @@ all three by hand, run this on a clean branch. It runs nothing from the release:
 blood/update-toolchain.sh 0.0.22
 ```
 
-After an update reaches `blood`, install that compiler on each machine you work
-from, or `blood` refuses to build the package. Older versions can stay:
-
-```sh
-blood toolchain install 0.0.22
-```
+Nothing needs installing after an update. The first `blood` command in a checkout
+that has it downloads the pinned compiler beside the ones you have. Checkouts on
+an older version keep using theirs. To download it ahead of time, run
+`blood toolchain install 0.0.22`.
