@@ -13,7 +13,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
 | 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
-TypeScript, JavaScript and npm files left: 458 (started at 915)
+TypeScript, JavaScript and npm files left: 455 (started at 915)
 
 ## The check scripts
 
