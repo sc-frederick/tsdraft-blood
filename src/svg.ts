@@ -1,5 +1,5 @@
 import { alphaOf, entityTransparencyProblem } from "./transparency.ts";
-import { TRUE_COLOR, parseParagraph } from "./paragraph-codes.ts";
+import { TRUE_COLOR } from "./paragraph-codes.ts";
 import { isRgb } from "./colors.ts";
 import {
   blocksByKey,
@@ -153,7 +153,8 @@ import {
 import { builtInLinetype, LINEWEIGHTS, lineweightCode } from "./linetypes.ts";
 import { drawnValue, inStyle, layoutText } from "./measure.ts";
 import {
-  layoutWithCodes,
+  layoutCellText,
+  layoutDimensionText,
   paragraphInStyle,
   paragraphMeasurer,
   paragraphTurn,
@@ -889,57 +890,13 @@ export function toSVG(
   drawing: Drawing | DrawingRead,
   options: SvgOptions | ReadSvgOptions = {},
 ): string {
-  return renderSvg(drawing, options);
-}
-
-type Solid = Extract<Figure, { kind: "line" | "polyline" | "circle" | "arc" }>;
-
-interface Primitive {
-  readonly entity: Solid;
-  readonly matrix: Placing | undefined;
-  readonly axes: Rounded | undefined;
-}
-
-/** One SVG opening tag through its geometry attributes per solid, in drawing order. */
-type GeometryRenderer = (items: readonly Primitive[]) => readonly string[] | undefined;
-
-interface BoxedModelItem {
-  readonly shown: [number, Entity];
-  readonly box: readonly [number, number, number, number];
-  readonly slack: number;
-  readonly figure: FigureReach;
-}
-
-interface ViewIndex {
-  readonly count: number;
-  select(rect: readonly number[], pen: number, reach: number): [number, Entity][];
-}
-
-/** The same model can be seen through many viewports in a single plot. */
-interface ModelViews {
-  prepared?: ViewIndex;
-  build(
-    items: readonly [number, Entity][],
-    measure: (shown: [number, Entity]) => BoxedModelItem | undefined,
-    relative: boolean,
-  ): ViewIndex | undefined;
-}
-
-/** Supply a geometry renderer for one picture. Reads keep their fragment-aware walk. */
-export function renderSvg(
-  drawing: Drawing | DrawingRead,
-  options: SvgOptions | ReadSvgOptions = {},
-  render?: GeometryRenderer,
-  parse = parseParagraph,
-  model?: ModelViews,
-): string {
   if (isDrawingRead(drawing)) {
     // SAFETY: the overloads give a read the options of a read, and a drawing a drawing's.
     return readPicture(drawing, options as ReadSvgOptions).svg;
   }
 
   // SAFETY: as above: what is not a read is a drawing, given a drawing's options.
-  return svgWithin(drawing, options as SvgOptions, MAX_WALKED, undefined, render, parse, model);
+  return svgWithin(drawing, options as SvgOptions, MAX_WALKED);
 }
 
 /** A picture of a drawing `toSVG` draws in full, with its pieces kept in `parts`. */
@@ -967,9 +924,6 @@ export function svgWithin(
   options: SvgOptions,
   most: number,
   collected?: PictureParts,
-  render?: GeometryRenderer,
-  parse = parseParagraph,
-  model?: ModelViews,
 ): string {
   const xrefs = referencedByKey(drawing, options.xrefs);
 
@@ -1234,7 +1188,7 @@ export function svgWithin(
   };
 
   /** The layout of each paragraph, a long value laid out once for the picture. */
-  const paragraphs = paragraphMeasurer(parse);
+  const paragraphs = paragraphMeasurer();
 
   /**
    * Each raster file the picture holds, by the files it was given in and the path it was given
@@ -1729,7 +1683,7 @@ export function svgWithin(
       // A table's cell in a read file's picture breaks a word wider than its width.
       // SAFETY: only the picture of a read sets `CELL_TEXT`, as true; no caller can name it.
       const layout = (e as { readonly [CELL_TEXT]?: true })[CELL_TEXT]
-        ? () => layoutWithCodes(paragraphInStyle(e, style), parse, "cell")
+        ? () => layoutCellText(paragraphInStyle(e, style))
         : () => paragraphs.layout(paragraphInStyle(e, style));
 
       return paragraphToSvg(e, layout, mark, drawnPen, look, matrix, room);
@@ -2149,79 +2103,10 @@ export function svgWithin(
     /** The run of the xref the last insert drawn places, for a read's picture. */
     let nested: PictureRun | undefined;
 
-    const out: string[] = [];
-    const pending: (Primitive & { finish(geometry: string | undefined): void })[] = [];
-    let vertices = 0;
-
-    function flush(): void {
-      if (!pending.length) return;
-      const tags = render?.(pending);
-
-      pending.forEach((item, i) => item.finish(tags?.[i]));
-      pending.length = vertices = 0;
-    }
-
-    // Keep the same walk, pens and character accounting for either renderer. Only plain
-    // solids can wait for their neighbours. Bound both the batch and the work ahead of write().
-    function paint(
-      e: Drawn,
-      mark: string,
-      own: Pen,
-      alpha: number,
-      emit: (element: string) => void,
-      from?: Referenced,
-      placed?: Matrix,
-    ): void {
-      if (
-        render &&
-        !run &&
-        !own.dashes &&
-        mark.length <= 1024 &&
-        (e.kind === "line" ||
-          e.kind === "circle" ||
-          e.kind === "arc" ||
-          (e.kind === "polyline" &&
-            !mayCurve(e) &&
-            Array.isArray(e.points) &&
-            e.points.length <= 4096))
-      ) {
-        const matrix = fromOrigin(look.origin, placed);
-
-        const axes =
-          e.kind === "circle" || e.kind === "arc" ? rounded(e.radius, matrix) : undefined;
-
-        pending.push({
-          entity: e,
-          matrix,
-          axes,
-          finish(geometry) {
-            const element =
-              geometry === undefined
-                ? drawn(e, mark, own, look, from, placed)
-                : `${geometry} ${strokeAttributes(own, look, mark)}/>`;
-
-            emit(faded(element, alpha));
-          },
-        });
-        vertices += e.kind === "polyline" ? e.points.length : 2;
-
-        if (pending.length >= 256 || vertices >= 4096) flush();
-
-        return;
-      }
-
-      flush();
-      emit(faded(drawn(e, mark, own, look, from, placed), alpha));
-    }
-
-    if (run === undefined) {
-      for (const item of shown) draw(item);
-      flush();
-
-      return out;
-    }
-
+    if (run === undefined) return shown.map(draw);
     // The elements made from one entity of the read are one fragment, its ids its own.
+    const out: string[] = [];
+
     let open:
       | {
           source: ReadSource;
@@ -2258,8 +2143,8 @@ export function svgWithin(
         [gradients, clips, using] = [0, 0, open.uses];
       }
 
-      draw(item);
-      open!.parts.push(out.at(-1)!);
+      const element = draw(item);
+      open!.parts.push(element);
 
       if (nested !== undefined) {
         for (const fragment of nested.fragments) {
@@ -2268,6 +2153,8 @@ export function svgWithin(
 
         [open!.nested, nested] = [nested, undefined];
       }
+
+      out.push(element);
     }
 
     close();
@@ -2275,29 +2162,25 @@ export function svgWithin(
 
     return out;
 
-    function draw([i, e]: readonly [number, Entity]): void {
+    function draw([i, e]: readonly [number, Entity]): string {
       const where = () => entityAt(i, e, space);
       drawingAt = where;
 
       if (e.kind !== "insert") {
         // A dimension's texts are joined before it is drawn, so their length is paid for first.
         if (isDimension(e)) {
-          flush();
-
           if (!write((e.text?.length ?? 0) + (e.textBelow?.length ?? 0))) refuse(where());
         }
 
         const alpha = alphaFor(e.transparency, undefined, e.kind);
         const own = fadedPen(e, pen(look, styled(e), { name: e.layer }, where), alpha);
-        paint(e, marks(e, i), own, groupAlpha(e, alpha), (element) => {
-          if (!write(element.length + line)) refuse(where());
-          out.push(element);
-        });
+        const element = faded(drawn(e, marks(e, i), own, look), groupAlpha(e, alpha));
 
-        return;
+        if (!write(element.length + line)) refuse(where());
+
+        return element;
       }
 
-      flush();
       // A walk that would spend more than is left is refused before it is taken.
       const boxes = boxesOf();
 
@@ -2486,24 +2369,19 @@ export function svgWithin(
             }
           }
 
-          paint(
-            held,
-            mark,
-            fadedPen(held, heldPen, alpha),
+          const part = faded(
+            drawn(held, mark, fadedPen(held, heldPen, alpha), look, at.from, at.matrix),
             groupAlpha(held, alpha),
-            (part) => {
-              if (!write(part.length + line + 2)) return;
-              parts.push(part);
-
-              if (top !== undefined) subs.at(-1)?.parts.push(part);
-              else if (parts.length === JOINED) {
-                joined.push(parts.join(between));
-                parts = [];
-              }
-            },
-            at.from,
-            at.matrix,
           );
+
+          if (!write(part.length + line + 2)) return;
+          parts.push(part);
+
+          if (top !== undefined) subs.at(-1)?.parts.push(part);
+          else if (parts.length === JOINED) {
+            joined.push(parts.join(between));
+            parts = [];
+          }
 
           // What is drawn counts against the characters, so it gives back its step of the walk.
           work--;
@@ -2542,8 +2420,6 @@ export function svgWithin(
         culling,
         cull === undefined ? undefined : insertClip,
       );
-
-      flush();
 
       if (top !== undefined) ({ scope, using, gradients, clips } = outer);
 
@@ -2585,7 +2461,7 @@ export function svgWithin(
         };
       }
 
-      out.push(`${open}${inside}</g>`);
+      return `${open}${inside}</g>`;
     }
   };
 
@@ -2595,32 +2471,16 @@ export function svgWithin(
    * reach past its box, as one that hangs below the baseline does, and so may the texts of a
    * block.
    */
-  let indexed = model?.prepared;
-  let boxed: BoxedModelItem[] | undefined;
+  let boxed:
+    | {
+        shown: [number, Entity];
+        box: readonly [number, number, number, number];
+        slack: number;
+        figure: FigureReach;
+      }[]
+    | undefined;
+
   const figures = figureReaches(drawing);
-
-  const measureModel = (shown: [number, Entity]): BoxedModelItem | undefined => {
-    const box = boxOf([shown[1]], (e) => entityAt(shown[0], e, "model space"));
-
-    if (!box) return undefined;
-
-    const lettered =
-      shown[1].kind === "text" ||
-      shown[1].kind === "paragraph" ||
-      shown[1].kind === "insert" ||
-      isDimension(shown[1]) ||
-      shown[1].kind === "leader";
-
-    const slack = lettered
-      ? Math.max(box[2] - box[0], box[3] - box[1])
-      : // The lines of a missing file reach from the page's corner past its box.
-        shown[1].kind === "underlay"
-        ? missingReach(shown[1])
-        : 0;
-
-    return { shown, box, slack, figure: figures(shown[1]) };
-  };
-
   /** How many times model space has been looked through. */
   let views = 0;
 
@@ -2634,39 +2494,36 @@ export function svgWithin(
     where: string,
     height: number,
   ): [number, Entity][] => {
-    const relative = !isNumber(pointStyle.size);
+    if (!boxed) {
+      boxed = shownOf(drawing.entities).flatMap((shown) => {
+        const box = boxOf([shown[1]], (e) => entityAt(shown[0], e, "model space"));
 
-    if (!indexed && !boxed) {
-      const before = work;
-      const shown = shownOf(drawing.entities);
+        if (!box) return [];
 
-      indexed = model?.build(shown, measureModel, relative);
+        const lettered =
+          shown[1].kind === "text" ||
+          shown[1].kind === "paragraph" ||
+          shown[1].kind === "insert" ||
+          isDimension(shown[1]) ||
+          shown[1].kind === "leader";
 
-      // Share only a completed projection of the model. A walk that spent
-      // units placing table cells or exceeded the free depth of an insert
-      // must be accounted for afresh against each picture's limits.
-      if (indexed && model && work === before && !boxes?.walked) model.prepared = indexed;
+        const slack = lettered
+          ? Math.max(box[2] - box[0], box[3] - box[1])
+          : // The lines of a missing file reach from the page's corner past its box.
+            shown[1].kind === "underlay"
+            ? missingReach(shown[1])
+            : 0;
 
-      if (!indexed) {
-        boxed = [];
-
-        for (const item of shown) {
-          const measured = measureModel(item);
-
-          if (measured) boxed.push(measured);
-        }
-      }
+        return [{ shown, box, slack, figure: figures(shown[1]) }];
+      });
     }
 
-    const count = indexed?.count ?? boxed!.length;
-
-    if (++views > FREE_VIEWS && !spend(Math.floor(count / 64))) refuse(where);
+    if (++views > FREE_VIEWS && !spend(Math.floor(boxed.length / 64))) refuse(where);
     // A point's figure reaches past its point, by a share of the view for a relative size.
     const reach = pointReach(pointStyle, height) ?? 0;
+    const relative = !isNumber(pointStyle.size);
 
-    if (indexed) return indexed.select(rect, pen, reach);
-
-    return boxed!
+    return boxed
       .filter(({ box: b, slack, figure }) => {
         const by = pen + slack + reach * (relative ? figure.relative : figure.absolute);
 
@@ -2775,7 +2632,6 @@ export function svgWithin(
     const modelDashes = (drawing as { readonly [MODEL_DASHES]?: true })[MODEL_DASHES] === true;
 
     const plotted = (scale: number, indent: string, points: PointLook, origin?: Point): Look => ({
-      parse,
       ...(origin !== undefined && { origin }),
       color,
       background: "#ffffff",
@@ -3118,7 +2974,6 @@ export function svgWithin(
   // On a screen each layer draws in its own color, and every line keeps its width in pixels
   // however far the picture is zoomed.
   const onScreen: Look = {
-    parse,
     color: (index) => (index === 7 && ink !== undefined ? ink : aciColor(index)),
     background: background ?? "#ffffff",
     dashScale: linetypeScale,
@@ -3213,7 +3068,6 @@ function runColor(color: number, pen: Pen, look: Look): string {
 
 /** How a space is drawn: on a screen, or as it plots on paper. */
 interface Look {
-  readonly parse: typeof parseParagraph;
   /** The color of an ACI index. */
   readonly color: (index: number) => string;
   /** The color of a wipeout or a text mask without a color of its own. */
@@ -3694,8 +3548,7 @@ function tableToSvg(
     add((left) =>
       paragraphToSvg(
         paragraph,
-        () =>
-          layoutWithCodes(paragraphInStyle(paragraph, styleOf(text.textStyle)), look.parse, "cell"),
+        () => layoutCellText(paragraphInStyle(paragraph, styleOf(text.textStyle))),
         `data-part="text"`,
         lettered,
         look,
@@ -4108,7 +3961,7 @@ function dimensionToSvg(
 
       return paragraphToSvg(
         mask === undefined ? drawn : { ...drawn, mask },
-        () => layoutWithCodes(text, look.parse, "dimension"),
+        () => layoutDimensionText(text),
         `data-part="text"`,
         pen,
         look,
@@ -4383,10 +4236,6 @@ function preciseValue(value: number): number {
   return Number(value.toPrecision(12));
 }
 
-function strokeAttributes(pen: Pen, look: Look, mark: string): string {
-  return `stroke="${pen.color}"${look.stroke(pen.lineweight)} ${mark}`;
-}
-
 /**
  * @param mark - The data attributes of the element.
  * @param matrix - Where an insert puts the entity, for one that a block holds.
@@ -4404,7 +4253,7 @@ function entityToSvg(
   sides: Known = knowing(),
 ): string {
   // A lineweight of 0 draws as the thinnest line, as in the leading CAD app.
-  const s = strokeAttributes(pen, look, mark);
+  const s = `stroke="${pen.color}"${look.stroke(pen.lineweight)} ${mark}`;
   const at = (p: Point): Point => placePoint(matrix, p);
 
   if (e.kind === "point") return pointToSvg(e, mark, pen, look, matrix);

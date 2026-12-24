@@ -64,8 +64,7 @@ import { checkModel } from "./check-model.mjs";
 import { checkMeasure } from "./check-measure.mjs";
 import { checkDecode } from "./check-decode.mjs";
 import { checkDXFR12 } from "./check-dxf-r12.mjs";
-import { checkParagraphLayout } from "./check-paragraph-layout.mjs";
-import { checkParagraph } from "./check-paragraph.mjs";
+import { checkParagraphs } from "./check-paragraphs.mjs";
 import { checkPath } from "./check-path.mjs";
 import { checkTold } from "./check-told.mjs";
 import { createAdapters, createEngine } from "./engine.mjs";
@@ -126,6 +125,9 @@ async function checkedEngine(call) {
   await checkRewrite(call);
   checkReadContainer(call);
   checkOutput(call);
+  checkRender(call);
+  checkDXFR2018(call);
+  checkParagraphs(call);
   checkDrawingPictures(call);
   checkDWG(call);
   checkStandard(call);
@@ -181,8 +183,6 @@ async function checkedEngine(call) {
 const engines = [await nativeEngine(checkedEngine), await wasmEngine(wasm, checkedEngine)];
 
 for (const engine of engines) {
-  checkDXFR2018(engine);
-  checkRender(engine);
   checkContainer(engine);
   checkObjects(engine);
   checkFields(engine);
@@ -197,29 +197,6 @@ for (const engine of engines) {
   checkLint(engine);
   checkMeasure(engine);
   checkDecode(engine);
-  checkParagraph(engine);
-  checkParagraphLayout(engine);
-
-  for (const value of [
-    "",
-    "Note",
-    "Line 1\\PLine 2",
-    "a {\\H0.6x;small} fraction \\S1/2;",
-    "a".repeat(650),
-  ]) {
-    const note = { value, at: [0, 1], rotation: 15, height: 0.25, width: 2 };
-
-    for (const key of [
-      "measureParagraph",
-      "layoutParagraph",
-      "layoutCellText",
-      "layoutDimensionText",
-      "measureDimensionText",
-    ]) {
-      assert.deepEqual(engine[key](note), reference[key](note), key);
-    }
-  }
-
   checkPath(engine);
   checkPDF(engine);
   checkTold(engine);

@@ -33,6 +33,7 @@ const generated = [
 // Programs that exercise one Blood module, built when a check needs them.
 const helpers = {
   "ttf-check": "tsdraft.truetype_check.main",
+  "mtext-check": "tsdraft.mtext_check.main",
   reader: "tsdraft.reader.main",
   "model-review": "tsdraft.review.main",
   annotate: "tsdraft.annotate.main",
@@ -56,6 +57,7 @@ const helpers = {
 // helper it opens by itself. "resvg" needs the optional PNG renderer.
 const checks = [
   { run: "check-truetype.mjs dist/ttf-check" },
+  { run: "check-mtext.mjs dist/mtext-check" },
   { run: "check-builder.mjs" },
   { run: "check-builder-permit.mjs dist/author" },
   { run: "check-reader-sdk.mjs dist/reader" },
