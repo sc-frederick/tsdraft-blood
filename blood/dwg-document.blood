@@ -1,0 +1,382 @@
+// Every record a DWG's object map names: its frame, its kind, its owner and
+// whether it can be trusted. document.ts and objects.ts are the reference.
+namespace tsdraft
+
+// What a record's flags say of it.
+pub const DG_BROKEN: u8 = 1
+pub const DG_CRC: u8 = 2
+pub const DG_REPLACED: u8 = 4
+pub const DG_OTHER_HANDLE: u8 = 16
+
+priv const DG_MOST_OBJECTS: u64 = 4194304
+priv const DG_MOST_REFERENCES: u64 = 33554432
+
+pub struct DgClass { name: str, entity: bool }
+
+pub struct DgDocument {
+    version: u8
+    objects: Vec<u8>
+    handles: Vec<u64> = []
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    kinds: Vec<u16> = []
+    owners: Vec<u64> = []
+    flags: Vec<u8> = []
+    by_handle: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    classes: std.BTreeMap<u64,DgClass> = std.BTreeMap.new()
+    paper_space: u64 = 0
+    model_space: u64 = 0
+    // Records with more references than a read lists, and map parts whose CRC
+    // does not match.
+    past: u64 = 0
+    map_bad: u64 = 0
+    references: u64 = 0
+}
+
+priv fn dg_entity_type(kind: u16) -> bool {
+    (kind >= 1 && kind <= 0x2f && kind != 0x2a) || kind == 0x4a || kind == 0x4d || kind == 0x4e || kind == 0x1f2
+}
+
+pub fn DgDocument.is_entity(d: DgDocument, i: u64) -> bool {
+    if d.classes.get_view(d.kinds[i].to_u64()) is .Some(c) { return c.entity }
+    dg_entity_type(d.kinds[i])
+}
+
+// The key of a record's own layout.
+pub fn DgDocument.layout(d: DgDocument, i: u64) -> str {
+    let kind = d.kinds[i].to_u64()
+    if d.classes.get_view(kind) is .Some(c) { return "@${c.name}" }
+    "#$kind"
+}
+
+priv struct DgEntry { handle: u64, offset: f64, at: u64, replaced: bool }
+
+priv fn dg_map_part(data: [u8], at: u64, held: u64, mut buffer: Vec<u8>, mut out: Vec<DgEntry>) -> bool fails { DrawingError } {
+    let size = std.bytes.load_u16_be(data,at).to_u64()
+    let n = read_map_part(data[at..at+size+2],mut buffer.view_of_mut()).to_u64()
+    if n == 0 { dg_map_problem(data[at..at+size])? }
+    for k in 0..n/16 {
+        if held+k >= DG_MOST_OBJECTS { fail drawing_error("the object map lists more than $DG_MOST_OBJECTS objects") }
+        out.push(DgEntry { handle:dw_handle(std.f64.from_bits(std.bytes.load_u64_le(buffer,1+16*k))),
+            offset:std.f64.from_bits(std.bytes.load_u64_le(buffer,9+16*k)),at:held+k,replaced:false })
+    }
+    buffer[0] == 1
+}
+
+// Why a part of the map does not read.
+priv fn dg_map_problem(part: [u8]) fails { DrawingError } {
+    let at: u64 = 2
+    let handle: u64 = 0
+    while at < part.len() {
+        for signed in [false,true] {
+            let from = at
+            let most: u64 = if signed { 8 } else { 9 }
+            if read_modular(part,mut at,most,signed) is .Some(n) { if !signed { handle += n } }
+            else if part.len()-from < most { fail drawing_error("a modular char runs off the end") }
+            else { fail drawing_error("a modular char of more than $most bytes") }
+        }
+        if handle >= 1u64 << 54 { fail drawing_error("a handle of $handle, past 2^54") }
+    }
+    fail drawing_error("a part of the object map does not read")
+}
+
+priv fn dg_map(data: [u8], mut bad: u64) -> Vec<DgEntry> fails { DrawingError } {
+    let entries: Vec<DgEntry> = []
+    let buffer: Vec<u8> = Vec.filled(524289,0)
+    let at: u64 = 0
+    while true {
+        if at+2 > data.len() { fail drawing_error("the object map has no empty part to end it") }
+        let size = std.bytes.load_u16_be(data,at).to_u64()
+        if size < 2 || at+size+2 > data.len() { fail drawing_error("a part of the object map at $at runs past the map") }
+        if !dg_map_part(data,at,entries.len(),mut buffer,mut entries)? { bad += 1 }
+        at += size+2
+        if size == 2 { break }
+    }
+    entries
+}
+
+pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, paper_space: u64, model_space: u64, mut decoder: DgDecoder) -> DgDocument fails { DrawingError } {
+    let bad: u64 = 0
+    let entries = dg_map(file.sound("AcDb:Handles")?,mut bad) catch {
+        DrawingError { message } => { fail drawing_error("the object map cannot be read: $message") }
+    }
+    let objects: Vec<u8> = []
+    for part in mut file.parts {
+        if part.name == "AcDb:AcDbObjects" && objects.is_empty() { objects = std.mem.replace(mut part.data,[]) }
+    }
+    let doc = DgDocument { version:file.version,objects:move objects,classes:move classes,paper_space,model_space,map_bad:bad }
+    // The last entry of a handle takes its place.
+    let last: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for e in entries { last.insert(e.handle,e.at) }
+    for e in mut entries { e.replaced = last.get_cloned(e.handle) != .Some(e.at) }
+    entries.sort_by() { a,b =>
+        if a.offset < b.offset { .Less } else if a.offset > b.offset { .Greater }
+        else if a.replaced != b.replaced { if b.replaced { .Less } else { .Greater } }
+        else { std.Ord.cmp(a.at,b.at) }
+    }
+    let table = object_crc_table()
+    let entity = decoder.layouts.of("entity-start") ?? fail drawing_error("no layout of an entity's start")
+    let object = decoder.layouts.of("object-start") ?? fail drawing_error("no layout of an object's start")
+    let xrecord = decoder.layouts.of("xrecord-start") ?? fail drawing_error("no layout of an XRECORD's start")
+    let reached: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        doc.handles.push(e.handle)
+        doc.owners.push(0)
+        doc.kinds.push(0)
+        doc.lengths.push(0)
+        let flags = 0u8
+        if e.replaced { flags |= DG_REPLACED } else { doc.by_handle.insert(e.handle,i) }
+        let whole = e.offset >= 0.0 && e.offset < doc.objects.len().to_f64()
+        let offset = if whole { e.offset.to_u64() } else { 0 }
+        doc.offsets.push(offset)
+        let frame = [0u8; 16]
+        let length: u64 = 0
+        if whole && offset >= reached {
+            let part = doc.objects.view_of()[offset..doc.objects.len()]
+            length = read_frame(part,part.len(),doc.version >= 24,table,mut frame)
+        }
+        if length == 0 { doc.flags.push(flags | DG_BROKEN); continue }
+        reached = offset+length
+        let kind = std.bytes.load_u16_le(frame,12)
+        doc.lengths[i] = length
+        doc.kinds[i] = kind
+        if frame[15] >= 128 { flags |= DG_CRC }
+        let is_entity = doc.is_entity(i)
+        let data = doc.objects.view_of()[offset+frame[14].to_u64()..offset+length-2]
+        let begin = (frame[15] & 127).to_u64()
+        let handles = std.bytes.load_u64_le(frame,4)
+        let start = decoder.record(data,begin,handles,if is_entity { entity } else { object })?
+        let .Some(d) = start else { doc.flags.push(flags | DG_BROKEN); continue }
+        let own = if d.rec.get("handle") is .Some(h) { h.h } else { 0 }
+        if own != e.handle { flags |= DG_OTHER_HANDLE }
+        doc.flags.push(flags)
+        let first: Option<u64> = .None
+        let held = doc.references
+        let read = dg_stream_references(data,handles,own,mut held,mut decoder.budget,mut first)?
+        if read {
+            let mode = if is_entity { d.rec.n("entityMode") } else { 0.0 }
+            doc.owners[i] = if mode == 1.0 { paper_space } else if mode == 2.0 { model_space } else { first ?? 0 }
+            read = dg_extended_references(d.rec.list("eed"),own,doc.version < 21,mut held,mut decoder.budget)?
+        }
+        let named = if doc.classes.get_view(kind.to_u64()) is .Some(c) { c.name == "XRECORD" } else { kind == 0x4f }
+        if read && (named || kind == 0x4f) {
+            read = false
+            if decoder.record(data,begin,handles,xrecord)? is .Some(x) {
+                if x.rec.get("data") is .Some(v) {
+                    decoder.budget.take(9+(v.bytes.len()+7)/8,"data")?
+                    read = dg_group_references(v.bytes,doc.version < 21,mut held,mut decoder.budget)?
+                }
+            }
+        }
+        doc.references = held
+        if !read && held >= DG_MOST_REFERENCES { doc.past += 1 }
+    }
+    doc
+}
+
+priv fn dg_refer(h: u64, mut held: u64) -> bool {
+    if h == 0 { return true }
+    if held >= DG_MOST_REFERENCES { return false }
+    held += 1
+    true
+}
+
+// The references after a record's data, to its padding: up to seven bits of
+// any value, or more that are all ones. False for a stream that does not read.
+priv fn dg_stream_references(data: [u8], handles: u64, own: u64, mut held: u64, mut budget: DgBudget, mut first: Option<u64>) -> bool fails { DrawingError } {
+    let end = data.len()*8
+    let at = end-handles
+    let any = false
+    while end-at >= 8 {
+        let ones: u64 = 0
+        while ones < 8 && dg_bit(data,at+ones) == 1 { ones += 1 }
+        if ones == 8 {
+            for p in at..end { if dg_bit(data,p) == 0 { return false } }
+            break
+        }
+        let ref = DgValue {}
+        if !dg_bit_handle(data,mut at,end,mut ref) { return false }
+        let .Some(h) = dg_absolute(ref,own) else { return false }
+        budget.take(9,"references")?
+        if !any { first = .Some(h); any = true }
+        if !dg_refer(h,mut held) { first = .None; return false }
+    }
+    true
+}
+
+priv fn dg_f64(data: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(data,at)) }
+
+priv fn dg_bit(data: [u8], p: u64) -> u8 { ((data[p >> 3].to_u64() >> (7-(p & 7))) & 1).to_u8() }
+
+priv fn dg_bit_byte(data: [u8], at: u64) -> u8 {
+    let i = at >> 3
+    let shift = at & 7
+    if shift == 0 { return data[i] }
+    (((data[i].to_u64() << shift) | (data[i+1].to_u64() >> (8-shift))) & 255).to_u8()
+}
+
+priv fn dg_bit_handle(data: [u8], mut at: u64, end: u64, mut out: DgValue) -> bool {
+    if at+8 > end { return false }
+    let head = dg_bit_byte(data,at)
+    let n = (head & 15).to_u64()
+    if n > 8 || at+8+8*n > end { return false }
+    at += 8
+    for _ in 0..n { out.h = (out.h << 8) | dg_bit_byte(data,at).to_u64(); at += 8 }
+    out.y = (head >> 4).to_f64()
+    out.h < 1u64 << 54
+}
+
+@derive(Copy)
+pub struct DgItem { code: i64, at: u64 }
+
+// Each item of an application's extended data (chapter 28), its code less 1000
+// and where its value starts. None for data that does not parse.
+pub fn dg_extended_items(data: [u8], eight: bool, mut budget: DgBudget) -> Option<Vec<DgItem>> fails { DrawingError } {
+    let items: Vec<DgItem> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let code = data[at]
+        at += 1
+        let left = data.len()-at
+        let size: u64 = match code {
+            0 => if eight {
+                if left < 1 { return .None }
+                3+data[at].to_u64()
+            } else {
+                if left < 2 { return .None }
+                2+2*std.bytes.load_u16_le(data,at).to_u64()
+            },
+            2 => 1, 3 | 5 => 8,
+            4 => { if left < 1 { return .None }; 1+data[at].to_u64() },
+            70 => 2, 71 => 4, 10 | 11 | 12 | 13 => 24, 40 | 41 | 42 => 8,
+            _ => { return .None },
+        }
+        if size > left { return .None }
+        budget.take(11,"eed")?
+        items.push(DgItem { code:code.to_i64(),at })
+        at += size
+    }
+    .Some(items)
+}
+
+priv fn dg_extended_references(chunks: [DgValue], own: u64, eight: bool, mut held: u64, mut budget: DgBudget) -> bool fails { DrawingError } {
+    for c in chunks {
+        let .Some(app) = dg_absolute(c,own) else { return false }
+        if !dg_refer(app,mut held) { return false }
+        let .Some(items) = dg_extended_items(c.bytes,eight,mut budget)? else { return false }
+        for item in items {
+            if item.code != 3 && item.code != 5 { continue }
+            let h = std.bytes.load_u64_be(c.bytes,item.at)
+            if h >= 1u64 << 54 || !dg_refer(h,mut held) { return false }
+        }
+    }
+    true
+}
+
+// What the value of a DXF group code is held as in an XRECORD.
+@derive(Copy)
+enum DgKind { Text, Point, Double, Short, Long, Huge, Byte, Binary, Handle }
+
+priv fn dg_kind(c: i64) -> Option<DgKind> {
+    if (c >= 0 && c <= 9) || c == 100 || c == 102 || c == 105 || (c >= 300 && c <= 309) || (c >= 410 && c <= 419) ||
+        (c >= 430 && c <= 439) || (c >= 470 && c <= 479) || c == 999 || (c >= 1000 && c <= 1009) { return .Some(.Text) }
+    if (c >= 10 && c <= 39) || (c >= 110 && c <= 139) || (c >= 210 && c <= 239) || (c >= 1010 && c <= 1039) { return .Some(.Point) }
+    if (c >= 40 && c <= 59) || (c >= 140 && c <= 149) || (c >= 460 && c <= 469) || (c >= 1040 && c <= 1059) { return .Some(.Double) }
+    if (c >= 60 && c <= 79) || (c >= 170 && c <= 179) || (c >= 270 && c <= 279) { return .Some(.Short) }
+    if c >= 280 && c <= 299 { return .Some(.Byte) }
+    if (c >= 370 && c <= 389) || (c >= 400 && c <= 409) || (c >= 1060 && c <= 1070) { return .Some(.Short) }
+    if (c >= 90 && c <= 99) || (c >= 420 && c <= 429) || (c >= 440 && c <= 459) || c == 1071 { return .Some(.Long) }
+    if c >= 160 && c <= 169 { return .Some(.Huge) }
+    if c >= 310 && c <= 319 { return .Some(.Binary) }
+    if (c >= 320 && c <= 369) || (c >= 390 && c <= 399) || c == 480 || c == 481 { return .Some(.Handle) }
+    .None
+}
+
+@derive(Copy)
+struct DgPlaced { code: i64, kind: DgKind, at: u64, size: u64 }
+
+// The groups of an XRECORD's data (20.4.104): a short code and its value.
+priv fn dg_placed(data: [u8], eight: bool, mut budget: DgBudget) -> Option<Vec<DgPlaced>> fails { DrawingError } {
+    let items: Vec<DgPlaced> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if at+2 > data.len() { return .None }
+        let code = signed_field(std.bytes.load_u16_le(data,at).to_u64(),65536).to_i64()
+        at += 2
+        let left = data.len()-at
+        let .Some(kind) = dg_kind(code) else { return .None }
+        let size: u64 = match kind {
+            .Text => {
+                if left < 2 { return .None }
+                let n = std.bytes.load_u16_le(data,at).to_u64()
+                if eight { 3+n } else { 2+2*n }
+            },
+            .Binary => { if left < 1 { return .None }; 1+data[at].to_u64() },
+            .Point => 24, .Double | .Huge | .Handle => 8, .Short => 2, .Long => 4, .Byte => 1,
+        }
+        if size > left { return .None }
+        budget.take(11,"data")?
+        items.push(DgPlaced { code,kind,at,size })
+        at += size
+    }
+    .Some(items)
+}
+
+priv fn dg_group_references(data: [u8], eight: bool, mut held: u64, mut budget: DgBudget) -> bool fails { DrawingError } {
+    let .Some(items) = dg_placed(data,eight,mut budget)? else { return false }
+    for item in items {
+        if item.kind is .Handle {
+            let h = std.bytes.load_u64_le(data,item.at)
+            if h >= 1u64 << 54 || !dg_refer(h,mut held) { return false }
+        }
+    }
+    true
+}
+
+// A group's value: a text, a number, a point or a handle.
+pub struct DgGroup { code: i64, text: Option<str> = .None, point: bool = false, binary: bool = false, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, h: u64 = 0 }
+
+pub fn DgGroup.number(g: DgGroup) -> Option<f64> { if g.text.is_some() || g.point || g.binary { .None } else { .Some(g.x) } }
+pub fn DgGroup.says(g: DgGroup, text: str) -> bool { if g.text is .Some(t) { t == text } else { false } }
+
+pub fn dg_groups(data: [u8], mut d: DgDecoder) -> Option<Vec<DgGroup>> fails { DrawingError } {
+    let eight = d.version < 21
+    d.budget.take(9+(data.len()+7)/8,"data")?
+    let .Some(items) = dg_placed(data,eight,mut d.budget)? else { return .None }
+    let out: Vec<DgGroup> = []
+    for i in items {
+        let g = DgGroup { code:i.code }
+        let words: u64 = match i.kind { .Text => 4+(i.size+3)/4, .Binary => 6+i.size, .Point => 9, .Double | .Huge => 2, _ => 0 }
+        d.budget.take(11+words,"data")?
+        match i.kind {
+            .Text => { g.text = .Some(d.held_text(data[i.at+(if eight { 3 } else { 2 })..i.at+i.size])) }
+            .Binary => { g.binary = true }
+            .Handle => {
+                g.h = std.bytes.load_u64_le(data,i.at)
+                if g.h >= 1u64 << 54 { return .None }
+                g.x = g.h.to_f64()
+            }
+            .Point => {
+                g.point = true
+                g.x = dg_f64(data,i.at)
+                g.y = dg_f64(data,i.at+8)
+                g.z = dg_f64(data,i.at+16)
+            }
+            .Double => { g.x = dg_f64(data,i.at) }
+            .Huge => { g.x = std.bytes.load_i64_le(data,i.at).to_f64() }
+            .Long => { g.x = signed_field(std.bytes.load_u32_le(data,i.at).to_u64(),4294967296) }
+            .Short => { g.x = signed_field(std.bytes.load_u16_le(data,i.at).to_u64(),65536) }
+            .Byte => { g.x = data[i.at].to_f64() }
+        }
+        out.push(move g)
+    }
+    .Some(out)
+}
+
+// A text of extended or XRECORD data, which ends where its count says.
+pub fn DgDecoder.held_text(mut d: DgDecoder, held: [u8]) -> str {
+    if d.version >= 21 { return dg_utf16(held) }
+    if d.foreign_page { for c in held { if c >= 128 { d.foreign += 1; break } } }
+    legacy_text(held) ?? ""
+}

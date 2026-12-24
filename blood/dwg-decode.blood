@@ -1,0 +1,289 @@
+// Records of a DWG as trees of values, decoded by the layouts in
+// dwg-read-plans.blood. A record that does not read is no value, and a file
+// that asks for more than its size allows fails the read. decode.ts is the
+// reference for both, and for what each value is charged.
+namespace tsdraft
+
+pub struct DgValue {
+    key: str = ""
+    // A number, or the first of a point. A color holds its index, its color
+    // and its flags, and an entity's color its raw word, color and transparency.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    // A handle, whose code is in y.
+    h: u64 = 0
+    // A text. One too long to keep has its length in x.
+    text: str = ""
+    bytes: Vec<u8> = []
+    children: Vec<DgValue> = []
+}
+
+pub fn DgValue.find(r: DgValue, key: str) -> u64 {
+    for i in 0..r.children.len() { if r.children[i].key == key { return i } }
+    r.children.len()
+}
+
+pub fn DgValue.has(r: DgValue, key: str) -> bool { r.find(key) < r.children.len() }
+
+pub fn DgValue.get(r: DgValue, key: str) -> Option<view DgValue> from { r } { r.children.get_view(r.find(key)) }
+
+pub fn DgValue.n(r: DgValue, key: str, fallback: f64 = 0.0) -> f64 {
+    let i = r.find(key)
+    if i < r.children.len() { r.children[i].x } else { fallback }
+}
+
+pub fn DgValue.bits(r: DgValue, key: str) -> i64 { dx_int32(r.n(key)) }
+
+pub fn DgValue.is(r: DgValue, key: str, n: f64) -> bool { r.has(key) && r.n(key) == n }
+
+pub fn DgValue.s(r: DgValue, key: str) -> str {
+    let i = r.find(key)
+    if i < r.children.len() { r.children[i].text.clone() } else { "" }
+}
+
+pub fn DgValue.list(r: DgValue, key: str) -> [DgValue] from { r } {
+    let i = r.find(key)
+    if i == r.children.len() { return r.children.view_of()[0..0] }
+    r.children[i].children.view_of()
+}
+
+// A field replaced by what another record restores, or added.
+pub fn DgValue.put(mut r: DgValue, key: str, move v: DgValue) {
+    v.key = key.clone()
+    let i = r.find(key)
+    if i < r.children.len() { r.children[i] = move v } else { r.children.push(move v) }
+}
+
+pub fn DgValue.put_n(mut r: DgValue, key: str, n: f64) { r.put(key,DgValue { x:n }) }
+
+// A reference against the handle of the record that holds it (section 2.13).
+// Zero stands for none, and so for a code that is no reference's.
+priv fn dg_absolute(v: DgValue, own: u64) -> Option<u64> {
+    let most = (1u64 << 54)-1
+    let (h,code) = (v.h,v.y)
+    if code >= 2.0 && code <= 5.0 { return .Some(h) }
+    if code == 6.0 || code == 10.0 {
+        let by = if code == 6.0 { 1u64 } else { h }
+        return if own+by > most { .None } else { .Some(own+by) }
+    }
+    if code == 8.0 || code == 12.0 {
+        let by = if code == 8.0 { 1u64 } else { h }
+        return if by > own { .None } else { .Some(own-by) }
+    }
+    .None
+}
+
+// What decoding may still build, in units of about 8 bytes of memory.
+pub struct DgBudget { units: u64, left: u64, refused: u64 = 0 }
+
+pub fn DgBudget.take(mut b: DgBudget, n: u64, name: str) fails { DrawingError } {
+    if n > b.left {
+        let what = if name.is_empty() { "a record" } else { "the field $name" }
+        fail drawing_error("decoding $what needs $n units, past the ${b.units} units a read of this file may build")
+    }
+    b.left -= n
+}
+
+pub struct DgLayouts {
+    table: Vec<u8> = []
+    places: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    built: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    plans: Vec<DwPlan> = []
+}
+
+pub fn dg_layout_table(version: u8) -> DgLayouts fails { DrawingError } {
+    let l = DgLayouts { table:dg_layouts(version)? }
+    let at: u64 = 0
+    while at+4 <= l.table.len() {
+        let label = std.bytes.load_u16_le(l.table,at).to_u64()
+        let end = at+4
+        while end < at+4+label && l.table[end] != ' ' { end += 1 }
+        l.places.insert(std.text.from_utf8_slice(l.table.view_of()[at+4..end]) ?? "",at)
+        at += 4+label+std.bytes.load_u16_le(l.table,at+2).to_u64()
+    }
+    l
+}
+
+// The index of a layout, built when a record first needs it.
+pub fn DgLayouts.of(mut l: DgLayouts, key: str) -> Option<u64> {
+    if l.built.get_cloned(key) is .Some(i) { return .Some(i) }
+    let at = l.places.get_cloned(key) ?? return .None
+    let label = std.bytes.load_u16_le(l.table,at).to_u64()
+    let names = std.text.from_utf8_slice(l.table.view_of()[at+4+key.len()..at+4+label]) ?? return .None
+    let code = l.table.view_of()[at+4+label..at+4+label+std.bytes.load_u16_le(l.table,at+2).to_u64()]
+    l.plans.push(dw_plan(key,code,names.trim_start()))
+    l.built.insert(key.clone(),l.plans.len()-1)
+    .Some(l.plans.len()-1)
+}
+
+pub struct DgDecoder {
+    version: u8
+    // Text in another code page than ANSI_1252, which it is read as.
+    foreign_page: bool = false
+    foreign: u64 = 0
+    layouts: DgLayouts
+    budget: DgBudget
+    buffer: Vec<u8> = []
+}
+
+pub struct DgDecoded {
+    rec: DgValue
+    // Bits from the start of the record's data: where its data was read to,
+    // where the data ends, and whether text and handles were read whole.
+    end: u64 = 0
+    stop: u64 = 0
+    // Where a string stream starts, or no such stream.
+    text: Option<u64> = .None
+    rest: bool = false
+}
+
+priv fn DgDecoder.settle(mut d: DgDecoder, r: FieldReport, plan: u64) fails { DrawingError } {
+    if r.over > 0 {
+        d.budget.left -= std.num.min(r.words,d.budget.left)
+        d.budget.take(r.over,dg_field_name(d.layouts.plans[plan].fields,r))?
+    }
+    d.budget.left -= std.num.min(r.words,d.budget.left)
+    d.foreign += r.foreign
+    if r.refused { d.budget.refused += 1 }
+}
+
+priv fn dg_field_name(fields: Vec<DwField>, r: FieldReport) -> str {
+    if r.deep == 0 { return "" }
+    let list = fields.view_of()
+    for k in 0..r.deep-1 { list = list[r.path[k].to_u64()].nested.view_of() }
+    list[r.path[r.deep-1].to_u64()].key.clone()
+}
+
+// A record's data, from `begin` to its last handle, by a layout. None for one
+// that does not read, whose reading is charged all the same.
+pub fn DgDecoder.record(mut d: DgDecoder, data: [u8], begin: u64, handles: u64, plan: u64) -> Option<DgDecoded> fails { DrawingError } {
+    if d.buffer.len() == 0 { d.buffer = Vec.filled(65536,0) }
+    let eight = d.version < 21
+    while true {
+        let report = FieldReport {}
+        let w = FieldOutput { limit:d.budget.left,charge:true,page:d.foreign_page }
+        let done = try read_reported_fields(data,d.layouts.plans[plan].code,d.version,eight,begin,handles,w,mut d.buffer.view_of_mut(),mut report)
+        if report.full {
+            d.buffer = Vec.filled(d.buffer.len()*4,0)
+            continue
+        }
+        d.settle(report,plan)?
+        if done.is_err() { return .None }
+        break
+    }
+    let rec = DgValue {}
+    let cursor = DgCursor { version:d.version }
+    cursor.record(d.buffer,d.layouts.plans[plan].fields,mut rec)
+    let word = [0u64; 8]
+    for i in 0..8 { word[i] = std.bytes.load_u32_le(d.buffer,4*i).to_u64() }
+    let text = word[3]
+    let stop = if eight { data.len()*8-handles } else if word[4] == 0 { data.len()*8-handles-1 } else { text }
+    .Some(DgDecoded { rec,end:word[2],stop,text:if word[4] == 0 { .None } else { .Some(text) },
+        rest:word[5] == word[4] && word[6]+8 > data.len()*8 })
+}
+
+// The whole record reads to the end of its data, its text and its handles.
+pub fn DgDecoded.whole(d: DgDecoded, end: u64) -> bool { end == d.stop && d.rest }
+
+@derive(Copy)
+priv struct DgCursor { at: u64 = 32, version: u8 }
+
+priv fn DgCursor.eight(c: DgCursor) -> bool { c.version < 21 }
+
+priv fn DgCursor.byte(mut c: DgCursor, data: [u8]) -> u8 { c.at += 1; data[c.at-1] }
+priv fn DgCursor.word(mut c: DgCursor, data: [u8]) -> u64 { c.at += 4; std.bytes.load_u32_le(data,c.at-4).to_u64() }
+priv fn DgCursor.number(mut c: DgCursor, data: [u8]) -> f64 {
+    c.at += 8
+    std.f64.from_bits(std.bytes.load_u64_le(data,c.at-8))
+}
+
+priv fn DgCursor.text(mut c: DgCursor, data: [u8], mut v: DgValue) {
+    let n = c.word(data)
+    if n >= 65536 { v.x = (n-65536).to_f64(); return }
+    let size = if c.eight() { n } else { 2*n }
+    let held = data[c.at..c.at+size]
+    c.at += size
+    v.text = if c.eight() { dg_text8(held) } else { dg_utf16(held) }
+}
+
+// Before 2007 a text may count the zero that ends it.
+priv fn dg_text8(held: [u8]) -> str {
+    let n = held.len()
+    legacy_text(if n > 0 && held[n-1] == 0 { held[0..n-1] } else { held }) ?? ""
+}
+
+priv fn DgCursor.scalar(mut c: DgCursor, data: [u8], f: DwField, mut v: DgValue) {
+    match f.kind {
+        0 => { c.record(data,f.nested,mut v) }
+        1 | 2 | 7 => { v.x = c.byte(data).to_f64() }
+        5 => { c.at += 8; v.x = std.bytes.load_u64_le(data,c.at-8).to_f64() }
+        11 | 12 | 13 | 14 | 15 => {
+            v.x = c.number(data)
+            v.y = c.number(data)
+            if f.kind != 11 && f.kind != 13 { v.z = c.number(data) }
+        }
+        18 | 19 => { c.text(data,mut v) }
+        20 | 21 => { c.handle(data,mut v) }
+        22 | 23 => {
+            v.x = signed_field(c.word(data) & 0xffff,65536)
+            v.y = c.word(data).to_f64()
+            let flags = c.byte(data)
+            v.z = flags.to_f64()
+            if (flags & 1) != 0 { c.text(data,mut v) }
+            if (flags & 2) != 0 {
+                let book = DgValue { key:"book" }
+                c.text(data,mut book)
+                v.children.push(move book)
+            }
+        }
+        24 => {
+            let raw = c.word(data)
+            v.x = raw.to_f64()
+            if c.version < 18 { return }
+            if (raw & 0xc000) == 0x8000 { v.y = c.word(data).to_f64() }
+            if (raw & 0x2000) != 0 { v.z = c.word(data).to_f64() }
+        }
+        25 => {
+            while true {
+                let n = c.word(data)
+                if n == 0 { break }
+                let chunk = DgValue {}
+                c.handle(data,mut chunk)
+                chunk.bytes = data[c.at..c.at+n].to_vec()
+                c.at += n
+                v.children.push(move chunk)
+            }
+        }
+        _ => { v.x = c.number(data) }
+    }
+}
+
+priv fn DgCursor.handle(mut c: DgCursor, data: [u8], mut v: DgValue) {
+    v.y = c.byte(data).to_f64()
+    v.h = dw_handle(c.number(data))
+}
+
+priv fn DgCursor.record(mut c: DgCursor, data: [u8], fields: Vec<DwField>, mut r: DgValue) {
+    while true {
+        let i = c.byte(data).to_u64()
+        if i == 255 { return }
+        let f = fields.get_view(i) ?? return
+        let v = DgValue { key:f.key.clone() }
+        if !f.list { c.scalar(data,f,mut v) }
+        else {
+            let n = c.word(data)
+            if f.kind == 7 {
+                v.bytes = data[c.at..c.at+n].to_vec()
+                c.at += n
+            } else {
+                for _ in 0..n {
+                    let item = DgValue {}
+                    c.scalar(data,f,mut item)
+                    v.children.push(move item)
+                }
+            }
+        }
+        r.children.push(move v)
+    }
+}
