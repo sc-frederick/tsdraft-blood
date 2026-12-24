@@ -76,7 +76,7 @@ To count here instead, build Wasm and run `pnpm build:lib`, then run
 
 ### Speed limits
 
-CI times our package and the published `tsdraft@0.9.2` on the permit set, taking
+CI times our package and a published `tsdraft`, now 0.9.2, on the permit set, taking
 turns in one process, and divides each time of ours by the one beside it. A job
 fails when the median of 15 rounds is over its limit in
 [speed-limits.json](speed-limits.json), and again in a new process. Only the
@@ -103,6 +103,20 @@ limit is an edit too, so the PR has to say why.
 
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
+
+Both packages draw today's [plan set](../examples/plan-set/), so the published one
+must know every call the set makes. When a PR has the set use a newer call, the
+speed job stops with an error from the published package. A newer option can
+instead be ignored there, which shows as a sudden jump in the ratios. Either way,
+in that PR:
+
+1. Point `tsdraft-published` in [package.json](../package.json) at the first
+   release with the call and run `pnpm install`. pnpm refuses one less than a day
+   old unless [pnpm-workspace.yaml](../pnpm-workspace.yaml) lists it. If no release
+   has the call yet, leave it out of the plan set until one does.
+2. Compare the new ratios with the last run on `blood`. They move if tsdraft's own
+   speed changed between the two releases. Set each limit that no longer fits to
+   1.3 times its new ratio, and give both ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
 It takes about three minutes and needs a machine that is otherwise idle.
