@@ -95,3 +95,7 @@ say what makes the new output right.
 - Runs `render-review` 0 1 2 3 4 5 6 8 10 11 12: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
 - Runs `rewrite-scope` 37 38 39: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
 - Runs `write-dwg` 39: Options, help, exit codes, refusals, report fields and default PNGs now match npm's
+- Runs `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 62 64 65 66 67 68 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101: The refusal is now TypeScript's, word for word: defineStandard gives the same text for all 57
+- Runs `plot` 6: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts
+- Runs `callouts` 12 21: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts
+- Runs `reader-sdk` 46 93: The refusal is now TypeScript's text, in src/svg.ts and src/place-callouts.ts

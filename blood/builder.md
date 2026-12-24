@@ -8,6 +8,9 @@ Starts a drawing without a standard.
 | `dxf` | The DXF version it is checked against and written as: `"R2018"`, the default, or `"R12"`. |
 | `linetype_scale` | Multiplies every linetype's pattern. Defaults to 1.0. |
 | `point_style` | The figure every point plots as. Defaults to a dot. With it come `point_circle` and `point_square`, true to draw either around the figure, and its size as `point_size` in drawing units or `point_percent` of the screen. R2018 only. |
+| `image_frame` | False for no frame around the drawing's images. Defaults to true. |
+| `wipeout_frame` | False for no frame around its wipeouts. Defaults to true. |
+| `underlay_frame` | `"on"`, the default, `"screen"` for frames that show in CAD and don't plot, or `"off"`. |
 
 ## ModelStandard.drawing()
 
@@ -35,6 +38,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 | `discipline` | The discipline of a model drawing, or of a sheet under `sheetFiles` `"sheet-per-file"`. An entry of the standard with `byDiscipline` takes that discipline's fields. |
 | `fields` | What the drawing's sheets share in their title blocks, as `(name, value)`: what a field fills, such as `project`, or its tag. `title_block()` gives a sheet's own. Under `sheetFiles` `"one-drawing"` a sheet's number is its layout's name, and `fields` gives none. |
 | `point_style` | With `point_circle`, `point_square`, `point_size` and `point_percent`, as `create_drawing` takes them. |
+| `image_frame` | With `wipeout_frame` and `underlay_frame`, as `create_drawing` takes them. |
 
 ## Options of every entity
 
@@ -70,6 +74,24 @@ d.linetype("GAS", [0.5, -0.2], marks: [linetype_text("GAS", after: 1.0, height: 
 | --- | --- |
 | `description` | Shown beside the name in CAD. |
 | `marks` | Texts and shapes in the pattern, from `linetype_text(text, after:, height:)` and `linetype_shape(file, after:, scale:)`. Each follows the length of the pattern at index `after`, from 0. |
+
+## d.known_linetype(name)
+
+Defines `DASHED`, `HIDDEN`, `CENTER`, `PHANTOM`, `DOT` or `DASHDOT` ahead of its first use, for a drawing that lists its
+linetypes in an order of its own. A layer or an entity that names one defines it too.
+
+## d.linetypes(file)
+
+Adds the linetypes in the text of a `.lin` file.
+
+```blood
+d.linetypes("*GAS,Gas ----GAS----\nA,.5,-.2,[\"GAS\",STANDARD,S=.1,X=-0.1,Y=-.05],-.25\n")
+d.layer("C-GAS", linetype: "GAS")
+```
+
+| Option | Meaning |
+| --- | --- |
+| `shx` | The compiled shape files it takes shapes from, each a name and its bytes. A shape by its name needs its file. |
 
 ## d.patterns(file)
 
@@ -303,7 +325,7 @@ d.hatch_loops([
 | `crossed` | True to cross them with as many square to them. |
 | `angle` | Turns the pattern, the lines or the gradient, in degrees. |
 | `origin` | A point the pattern or the lines start from. |
-| `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"invcylinder"`, `"spherical"`, `"invspherical"`, `"hemispherical"`, `"invhemispherical"`, `"curved"` or `"invcurved"`. |
+| `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"inverted-cylinder"`, `"spherical"`, `"inverted-spherical"`, `"hemispherical"`, `"inverted-hemispherical"`, `"curved"` or `"inverted-curved"`. |
 | `rgb1` | The gradient's first color, as `(red, green, blue)`. |
 | `rgb2` | Its second color. |
 | `tint` | In place of a second color, how light the first becomes, from 0.0 to 1.0. |
@@ -492,7 +514,7 @@ d.dimension_style("PLAN", text_height: 0.1, arrow_size: 0.1, extension_offset: 0
 | `text_gap` | **Required.** The gap between the dimension line and its text. |
 | `precision` | **Required.** 0 to 8: the decimals of a decimal measurement, or in architectural units the least fraction of an inch as a power of 2, so 4 is 1/16". |
 | `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
-| `arrowhead` | Defaults to `"closed-filled"`. [Dimensions](dimensions.md) lists them. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Dimensions](../docs/dimensions.md) lists them. |
 | `scale` | Multiplies every size. Defaults to 1.0. |
 | `units` | `"decimal"`, the default, or `"architectural"`, feet and inches from a length in inches. |
 | `measurement_scale` | Multiplies a length before it is written, such as 12.0 for architectural units in a drawing in feet. |
@@ -611,7 +633,7 @@ d.leader("EXISTING WINDOW\nTO BE REPLACED", style: "NOTES", at: (4.0, 3.0), to: 
 | `landing` | **Required.** The length of the landing, or 0.0 for none. |
 | `gap` | **Required.** The gap between the landing and the note. |
 | `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
-| `arrowhead` | Defaults to `"closed-filled"`. [Leaders](leaders.md) lists them. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Leaders](../docs/leaders.md) lists them. |
 | `attachment` | Where the landing meets the side of the note. Defaults to `"first-line"`. |
 | `direction` | `"horizontal"`, the default, or `"vertical"`, for a landing that meets the note's top or bottom. |
 | `vertical_attachment` | Where it then meets the note: `"center"`, the default, or `"line"`. |
@@ -733,6 +755,19 @@ d.table(style: "SCHEDULE", at: (1.0, 6.0), columns: [1.0, 1.0],
 | `rotation` | In degrees counterclockwise. |
 | `id` | As every entity takes it. |
 
+## d.measure_table()
+
+The size `d.table` would draw a table at, without drawing it, for placing what goes below or beside it. It takes the
+options of `table`, and returns `width`, `height` and `rows`, the height of each row from the top.
+
+```blood
+d.table_style("S", text_height: 0.1)
+let schedule = TableOptions { style: "S", at: (1.0, 9.0), columns: [0.5, 2.0], rows: [["1", "DOOR"]] }
+let size = d.measure_table(schedule)
+d.table(schedule)
+d.line((1.0, 8.5 - size.height), (3.5, 8.5 - size.height))
+```
+
 ## d.layout(name) { d, sheet => ... }
 
 Adds a sheet, which CAD shows as a tab and plots as one page at 1:1. What it draws is in the paper's units
@@ -824,6 +859,28 @@ Makes a part of this sheet, as `(left, bottom, right, top)`, go to another sheet
 The first refused call as an `Option<DrawingError>`, or `.None`. Calls after it did nothing. The command reports
 it, so a drawing file seldom asks.
 
+## d.units()
+
+The drawing's units, such as `"in"`. `d.dxf()` is its version and `d.linetype_scale()` its linetype scale.
+
+## d.dxf()
+
+`"R2018"` or `"R12"`.
+
+## d.linetype_scale()
+
+The scale every linetype is drawn at.
+
+## d.call_of(entity)
+
+The call that drew an entity, by its index in model space, as a number. `show_call(site, note)` prints the note after
+the call's file and line. It is 0 where nothing drew it.
+
+| Option | Meaning |
+| --- | --- |
+| `layout` | The sheet the entity is on. |
+| `block` | The block the entity is in. |
+
 ## d.build()?
 
 The drawing as JSON, or the first problem. A drawing file returns `d` and doesn't call it.
@@ -831,3 +888,17 @@ The drawing as JSON, or the first problem. A drawing file returns `d` and doesn'
 ## d.into_model()?
 
 The drawing as a `DrawingModel`, for a program of your own: `to_dxf()?`, `to_dwg()?`, `to_svg()?`, `to_pdf()?` and `lint()`.
+
+## Before drawing
+
+| Call | Returns |
+| --- | --- |
+| `paper_size("ARCH D")` | A paper's `units`, `width` and `height`, or `.None`. `PAPERS` lists the names. |
+| `cap_height_of("Arial")` | How tall a TrueType font's capitals are, as a share of its size. `FONTS` lists the fonts. |
+| `measure_text(TextToMeasure { value, height })` | A text's `length` and corners. `measure_paragraph` and `layout_paragraph` do the same for a paragraph. |
+| `TextFace.read(name, bytes)?` | A font file's measurements, for the `face` of a text to measure. |
+| `raster_size(bytes)` | An image file's width and height in pixels, or `.None`. |
+| `sweep(start, end)` | The counterclockwise turn from one angle to another, in degrees. |
+| `bulge_through(from, through, to)?` | The bulge of the arc through three points. |
+| `id_handle(id)?` | The handle an entity with this id has in every file. |
+| `PLOT_STYLE_TABLES`, `LINEWEIGHTS` | What a layout and an entity take. |
