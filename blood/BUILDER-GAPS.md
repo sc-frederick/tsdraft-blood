@@ -70,7 +70,7 @@ belong to the reading, command and tools tracks.
 
 ## What still differs, and why
 
-Of TypeScript's 661 recorded tests, 530 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
+Of TypeScript's 661 recorded tests, 531 pass whole and 163,129 calls give the same. In the builder's own calls, 6 refusals
 have other words, 11 are missing, 2 are false, and 18 results differ or can't be written. The rows below explain all 37.
 Most of the other failures are functions the replay doesn't call yet.
 
