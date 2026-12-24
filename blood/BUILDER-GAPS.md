@@ -169,6 +169,51 @@ options, and their defaults are what the value says.
 Every other option starts as `UNSET`, `UNSET_TEXT`, `UNSET_POINT`, `UNSET_COUNT`, `UNSET_RGB`, `NO_VIEW` or `.None`, which nobody
 writes as a value, so 0.0, `""` and `(0.0, 0.0)` are taken as given.
 
+## Options that don't go together
+
+TypeScript puts options that belong together in one object, such as `gradient: { name, colors }`, and takes one option in
+two forms, such as `scale: 2` or `scale: [2, 1]`. Blood's are flat, so a call can give two that don't go together. Each of
+these once drew with one of them left out and said nothing. Now the call is refused and the message names both:
+
+| Call | Given | The message |
+| --- | --- | --- |
+| `hatch`, `hatch_loops` | `rgb1`, `rgb2`, `tint` or `centered: false` without `gradient` | Says to add `gradient`, with TypeScript's list of names, or to use `color` or `rgb` |
+| `hatch`, `hatch_loops` | The same four with `pattern` or `spacing` | TypeScript's `A hatch has a pattern or a gradient, not both`, and which to leave out |
+| `hatch`, `hatch_loops` | `gradient` with `crossed`, `scale` or `origin` | The same |
+| `hatch_loops` | `bulges` | Each outline has its own, as `outline(points, bulges: [...])` |
+| Every entity, dimension and leader | `color` with `rgb` | One or the other |
+| `insert` | `scale` with `scale_xy` | One or the other. With a `view`, TypeScript's words |
+| `linear_dimension` | `along` with `angle`, `along: "x"` too | One or the other |
+| `table`, `measure_table` | `title` with `title_cell`, `header` with `header_cells` | One or the other |
+| `table`, `measure_table` | More than one `title_cell` | A title is one cell |
+| `insert`, `leader_block` | A tag twice in `attributes` | The tag and both values |
+| `standard.drawing`, `title_block` | A name twice in `fields` | The name and both values |
+| `title_block` | An option and the same field in `fields`, such as `drawn_by` and `"drawnBy"` | One or the other |
+| `create_drawing`, `standard.drawing` | `point_size` with `point_percent` | One or the other |
+| `linetype_shape` | `glyph` with `number`, or neither | Give `number`. `linetype` refuses it, since `linetype_shape` can't |
+| `block_cell` | `block` | Doesn't compile: `BlockCellOptions` has no `block` |
+| `call_of` | `layout` with `block` | No message. It is 0, which stands for no call |
+
+[builder-conflicts_tests.blood](builder-conflicts_tests.blood) writes each of them.
+
+How the others were found: a program made 38,398 calls and compared their drawings and DXF files. It covers the 46 structs
+of the drawing calls that have options to combine, and `RenderOptions`. Each option was given alone and with each other one,
+in model space, in a block, on a layout, in R12, and under the built-in standard in its model space and on a layout. In model
+space, a call with ten options or more also got the ones of its own in threes. Any option that could be taken away with no
+change to the drawing was looked at. Read instead of run: `CalloutOptions`, `Callout`, `Label`, `PdfOptions`,
+`LinetypeFileOptions`, `OutlineOptions`, `ViewOptions` and `CallPlace`.
+
+These are left as they are:
+
+| Option | What happens |
+| --- | --- |
+| `mask` with `mask_color` or `mask_offset`, and `text_mask` with `mask_color` | Either of the others already asks for a mask, so `mask: true` adds nothing. `mask: false` beside them can't be told from no `mask`, and draws the mask |
+| `color: BY_LAYER` with `rgb` | Draws the true color. A helper that passes both on gives `BY_LAYER` for no color |
+| `rows` with `cells` | Both are drawn, `rows` first |
+| `to`, `to_all` and `shafts` of a leader | Each adds its arrows |
+| `color`, `rgb`, `transparency` and `linetype_scale` of an `underlay`, and `linetype_scale` of an `image` | In the drawing's JSON and not in the DXF, as in TypeScript |
+| `image_frame`, `wipeout_frame` and `underlay_frame` | Change the DXF only where the drawing has one to frame |
+
 ## From writing the examples (track 7)
 
 The kitchen, the site plan, the shower, the 15-sheet plan set and Copperleaf's 29 sheets are written in the

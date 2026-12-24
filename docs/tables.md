@@ -78,8 +78,8 @@ Override them separately in `title`, `header` or `data`, each a `CellStyle { ...
 | `columns`       | The width of each column, from the left.                                         |
 | `title`         | The title, in one cell across every column. Missing, the table has no title row. |
 | `header`        | The header row, a text for each column. Missing, the table has no header row.    |
-| `header_cells`  | The header row as cells.                                                         |
-| `title_cell`    | The title as a list of one cell.                                                 |
+| `header_cells`  | In place of `header`, the header row as cells.                                   |
+| `title_cell`    | In place of `title`, a list of one cell.                                         |
 | `rows`          | The data rows, from the top, each a text for each column.                        |
 | `cells`         | Data rows of [cells](#fill-a-cell-or-span), below any `rows`.                    |
 | `title_height`  | The least height of the title row.                                               |

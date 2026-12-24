@@ -180,7 +180,8 @@ renderer use `(0, 0, 1)` instead.
 
 ### Validate and read a gradient
 
-- Choose a gradient or a pattern, never both. Use a supported name and fields.
+- Choose a gradient or a pattern, never both. `rgb1`, `rgb2`, `tint` and `centered` need a `gradient`. `scale`,
+  `crossed` and `origin` go with a pattern alone.
 - Check RGB channels, a tint from 0 through 1 only with a single color, and a finite angle below
   the 1e100 limit.
 

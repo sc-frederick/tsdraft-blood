@@ -35,6 +35,8 @@ The ring and box are each as wide as that size.
 - **View percentage.** `point_percent: 5.0`, the default, means 5% of half the view height. An
   insert still turns, mirrors or skews the mark but leaves that size unchanged.
 
+Give one of the two.
+
 Use the sheet height for paper space, the model view height through a viewport and the picture
 height in a model-space picture.
 
